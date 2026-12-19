@@ -8,8 +8,10 @@
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
+#include "jit_veclift_pullbacks.hpp"
 #include "jit_veclift_linalg.hpp"
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
@@ -35,6 +37,9 @@ const Sig kSigUnary{Type::F64, {Type::F64}};
 const Sig kSigBinary{Type::F64, {Type::F64, Type::F64}};
 const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 constexpr double kInf = std::numeric_limits<double>::infinity();
+
+double cold_std_exp(double x) noexcept { return std::exp(x); }
+double cold_std_log1p(double x) noexcept { return std::log1p(x); }
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -224,6 +229,139 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
 // Unary and binary
 // ---------------------------------------------------------------------------
 
+Value Emitter::emit_exp_scalar(Value x) {
+  const auto bm_madd = [&](Value a, Value c, Value d) {
+    return block_math::kBlockMathUseFma ? b().fma(a, c, d)
+                                        : b().add(b().mul(a, c), d);
+  };
+  const Value ok = b().cmp(Cond::Le, b().abs(x), cf(block_math::kExpTabMaxAbs));
+  const mj::Block cold = block({}, true);
+  const mj::Block hot = block();
+  const mj::Block done = block({Type::F64});
+  b().br_cond(ok, hot, {}, cold, {});
+
+  b().set_block(cold);
+  const Value r_cold =
+      b().call((const void*)&cold_std_exp, kSigUnary, {x}, /*nomem=*/true);
+  b().br(done, {r_cold});
+
+  b().set_block(hot);
+  // Mirror block_math::exp_tab op-for-op (unfused z and r; madd matches
+  // block_math::madd via kBlockMathUseFma) for bitwise parity with interpreter.
+  const Value z = b().add(b().mul(x, cf(block_math::kExpInvLn2N)),
+                          cf(block_math::kRoundShift));
+  const Value kd = b().sub(z, cf(block_math::kRoundShift));
+  const Value round_bits =
+      ci((int64_t)block_math::double_bits(block_math::kRoundShift));
+  const Value ki = b().sub(b().bitcast(z, Type::I64), round_bits);
+  const Value r = b().sub(b().sub(x, b().mul(kd, cf(block_math::kExpTabHi))),
+                          b().mul(kd, cf(block_math::kExpTabLo)));
+  const Value idx = b().band(ki, ci(127));
+  const Value entry = b().add(ptr(block_math::kExpTab), b().shl(idx, ci(4)));
+  const Value tail = b().load(Type::F64, entry, 0, kConstTag);
+  const Value sbits = b().load(Type::I64, entry, 8, kConstTag);
+  const Value s = b().bitcast(b().add(sbits, b().shl(ki, ci(45))), Type::F64);
+  const Value r2 = b().mul(r, r);
+  const Value c23 = bm_madd(r, cf(block_math::kExpC3), cf(block_math::kExpC2));
+  const Value c45 = bm_madd(r, cf(block_math::kExpC5), cf(block_math::kExpC4));
+  const Value p = b().add(b().add(b().add(tail, r), b().mul(r2, c23)),
+                          b().mul(b().mul(r2, r2), c45));
+  const Value r_hot = bm_madd(s, p, s);
+  b().br(done, {r_hot});
+
+  b().set_block(done);
+  return b().param(done, 0);
+}
+
+Value Emitter::emit_log1p_scalar(Value x) {
+  const auto bm_madd = [&](Value a, Value c, Value d) {
+    return block_math::kBlockMathUseFma ? b().fma(a, c, d)
+                                        : b().add(b().mul(a, c), d);
+  };
+  const Value in_dom =
+      b().band(b().cmp(Cond::Gt, x, cf(-1.0)), b().cmp(Cond::Lt, x, cf(kInf)));
+  const mj::Block cold = block({}, true);
+  const mj::Block fast = block();
+  const mj::Block tiny = block();
+  const mj::Block tab = block();
+  const mj::Block done = block({Type::F64});
+  b().br_cond(in_dom, fast, {}, cold, {});
+
+  b().set_block(cold);
+  const Value r_cold =
+      b().call((const void*)&cold_std_log1p, kSigUnary, {x}, /*nomem=*/true);
+  b().br(done, {r_cold});
+
+  // Mirror block_math::log1p_scalar op-for-op (division-free).
+  b().set_block(fast);
+  const Value is_tiny =
+      b().cmp(Cond::Lt, b().abs(x), cf(block_math::kLog1pTinyMax));
+  b().br_cond(is_tiny, tiny, {}, tab, {});
+
+  b().set_block(tiny);
+  const Value x2 = b().mul(x, x);
+  const Value x4 = b().mul(x2, x2);
+  const Value p23 =
+      bm_madd(x, cf(block_math::kLog1pT3), cf(block_math::kLog1pT2));
+  const Value p45 =
+      bm_madd(x, cf(block_math::kLog1pT5), cf(block_math::kLog1pT4));
+  const Value p67 =
+      bm_madd(x, cf(block_math::kLog1pT7), cf(block_math::kLog1pT6));
+  const Value p89 =
+      bm_madd(x, cf(block_math::kLog1pT9), cf(block_math::kLog1pT8));
+  const Value p1011 =
+      bm_madd(x, cf(block_math::kLog1pT11), cf(block_math::kLog1pT10));
+  const Value p1213 =
+      bm_madd(x, cf(block_math::kLog1pT13), cf(block_math::kLog1pT12));
+  const Value q25 = bm_madd(x2, p45, p23);
+  const Value q69 = bm_madd(x2, p89, p67);
+  const Value q1013 = bm_madd(x2, p1213, p1011);
+  const Value pt = bm_madd(x4, bm_madd(x4, q1013, q69), q25);
+  b().br(done, {bm_madd(x2, pt, x)});
+
+  b().set_block(tab);
+  const Value one = cf(1.0);
+  const Value u = b().add(one, x);
+  const Value c_gt = b().sub(one, b().sub(u, x));
+  const Value c_le = b().sub(x, b().sub(u, one));
+  const Value c = b().select(b().cmp(Cond::Gt, x, one), c_gt, c_le);
+  const Value ix = b().bitcast(u, Type::I64);
+  const Value k = b().sub(b().band(b().lshr(ix, ci(52)), ci(0x7ff)), ci(1023));
+  const Value mant = b().band(ix, ci(0x000fffffffffffffLL));
+  const Value idx = b().band(b().lshr(mant, ci(45)), ci(127));
+  const Value one_bits = ci(0x3ff0000000000000LL);
+  const Value m = b().bitcast(b().bor(mant, one_bits), Type::F64);
+  const Value ci_val = b().bitcast(
+      b().bor(b().bor(one_bits, b().shl(idx, ci(45))), ci(1LL << 44)),
+      Type::F64);
+  const Value off = b().shl(b().add(idx, b().shl(idx, ci(1))), ci(3));
+  const Value entry = b().add(ptr(block_math::kLogTab), off);
+  const Value inv_c = b().load(Type::F64, entry, 0, kConstTag);
+  const Value log_hi = b().load(Type::F64, entry, 8, kConstTag);
+  const Value log_lo = b().load(Type::F64, entry, 16, kConstTag);
+  const Value r = b().mul(b().sub(m, ci_val), inv_c);
+  const Value inv2k =
+      b().bitcast(b().shl(b().sub(ci(1023), k), ci(52)), Type::F64);
+  const Value cu = b().mul(b().mul(c, inv2k), inv_c);
+  const Value r2 = b().mul(r, r);
+  const Value p = b().mul(
+      r2,
+      b().add(bm_madd(r, cf(block_math::kLog1pT3), cf(block_math::kLog1pT2)),
+              b().mul(r2, b().add(bm_madd(r, cf(block_math::kLog1pT5),
+                                          cf(block_math::kLog1pT4)),
+                                  b().mul(r2, cf(block_math::kLog1pT6))))));
+  const Value dk = b().i64_to_f64(k);
+  const Value hi = b().add(b().mul(dk, cf(block_math::kLn2Hi)), log_hi);
+  const Value lo = b().add(
+      b().add(b().add(b().add(b().mul(dk, cf(block_math::kLn2Lo)), log_lo), cu),
+              r),
+      p);
+  b().br(done, {b().add(hi, lo)});
+
+  b().set_block(done);
+  return b().param(done, 0);
+}
+
 bool Emitter::lower_unary(const Op& op) {
   const UnaryOp u = (UnaryOp)op.sub;
   const int64_t n = elementwise_len(op);
@@ -304,9 +442,17 @@ bool Emitter::lower_unary(const Op& op) {
           fail_now();
           b().set_block(cont);
           const Value arg = checked_log1p ? x : b().neg(x);
-          const Value r = call_pure((const void*)log1p_fn, kSigUnary, {arg});
+          const Value r =
+              n == 1 ? emit_log1p_scalar(arg)
+                     : call_pure((const void*)log1p_fn, kSigUnary, {arg});
           put(out(op), k, b().select(b().cmp(Cond::Ne, x, x), arg, r));
         }
+        return true;
+      }
+      if (n == 1 && (u == UnaryOp::Exp || u == UnaryOp::Log1p)) {
+        const Value x = el(in(op, 0), 0);
+        put(out(op), 0,
+            u == UnaryOp::Exp ? emit_exp_scalar(x) : emit_log1p_scalar(x));
         return true;
       }
       // A libm function that cannot throw: call it directly, as the
@@ -681,65 +827,19 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 }
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
-  return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
-         u == UnaryOp::Square || u == UnaryOp::Sqrt || u == UnaryOp::Atan ||
-         u == UnaryOp::Erfc;
+  return u != UnaryOp::Log1m && has_inline_unary_pullback(u);
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
                                    const ValueFn& x, const ValueFn& y) {
   if (!has_unary_pullback_into(u)) return Value{};
-  switch (u) {
-    case UnaryOp::Neg:
-      return b().sub(acc(), s);
-    case UnaryOp::Exp:
-      return b().add(acc(), b().mul(s, y()));
-    case UnaryOp::Log:
-      return b().add(acc(), b().div(s, x()));
-    case UnaryOp::Square:
-      return b().add(acc(), b().mul(b().mul(s, cf(2.0)), x()));
-    case UnaryOp::Sqrt: {
-      // acc += s / (2 y) unless y == 0 (then acc keeps its value).
-      const Value a = acc(), ry = y();
-      const Value t = b().add(a, b().div(s, b().mul(cf(2.0), ry)));
-      return b().select(b().cmp(Cond::Eq, ry, cf(0.0)), a, t);
-    }
-    case UnaryOp::Atan: {
-      // The OP_ATAN row: s / (1 + x x) while x x is finite, else s / x / x.
-      const Value a = acc(), rx = x();
-      const Value xx = b().mul(rx, rx);
-      const Value fin = b().cmp(Cond::Lt, b().abs(xx), cf(kInf));
-      const Value t = b().select(fin, b().div(s, b().add(cf(1.0), xx)),
-                                 b().div(b().div(s, rx), rx));
-      return b().add(a, t);
-    }
-    case UnaryOp::Erfc: {
-      // The OP_ERFC row: s * erfc_slope(x) (optable.hpp), operation for
-      // operation. The slope is -2/sqrt(pi) * exp(-x x); for |x| > 2 the
-      // rounding error e of x x is put back as exp(-x x) * (1 - e). It is
-      // -0.0 where exp(-x x) underflows.
-      const Value a = acc(), rx = x();
-      const Value xx = b().mul(rx, rx);
-      const PureUnary exp_fn = pure_unary((uint16_t)UnaryOp::Exp, 0);
-      const Value ex =
-          call_pure((const void*)exp_fn, mj::sig_of(exp_fn), {b().neg(xx)});
-      const Value k = cf(-kTwoOverSqrtPi);
-      const Value c = b().mul(cf(134217729.0), rx);
-      const Value xh = b().sub(c, b().sub(c, rx));
-      const Value xl = b().sub(rx, xh);
-      const Value e = b().add(b().add(b().sub(b().mul(xh, xh), xx),
-                                      b().mul(b().mul(cf(2.0), xh), xl)),
-                              b().mul(xl, xl));
-      const Value far = b().mul(k, b().mul(ex, b().sub(cf(1.0), e)));
-      const Value near = b().mul(k, ex);
-      Value slope =
-          b().select(b().cmp(Cond::Le, b().abs(rx), cf(2.0)), near, far);
-      slope = b().select(b().cmp(Cond::Eq, ex, cf(0.0)), cf(-0.0), slope);
-      return b().add(a, b().mul(s, slope));
-    }
-    default:
-      return Value{};
-  }
+  return emit_unary_pullback_into(
+      b(), Type::F64, [this](double c) { return cf(c); }, u, s, acc, x, y,
+      [this](Value arg) {
+        // Match optable.hpp erfc_slope()'s std::exp(-(x * x)) bitwise.
+        return b().call((const void*)&cold_std_exp, kSigUnary, {arg},
+                        /*nomem=*/true);
+      });
 }
 
 Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
@@ -981,51 +1081,27 @@ bool Emitter::lower_adj_accum(const Op& op) {
         if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
         return true;
       }
-      if (bop == BinaryOp::MultiplyLog) {
-        // lmultiply_rule: da = t log(b), db = t a / b. The rule adds each to
-        // -0.0, which changes nothing; an overwritten cell starts at 0.0.
-        const Value t = get(s), rb = get(vb);
+      if (bop == BinaryOp::MultiplyLog || bop == BinaryOp::Div) {
+        const Value t = get(s);
+        Value pa, pb;
+        emit_binary_partials(
+            b(), Type::F64, [this](double c) { return cf(c); }, bop, op.law, t,
+            [&] { return get(va); }, [&] { return get(vb); },
+            [&] { return get(vy); },
+            [&](Value rb) {
+              return call_pure(
+                  (const void*)pure_unary((uint16_t)UnaryOp::Log, 0), kSigUnary,
+                  {rb});
+            },
+            ca >= 0 ? &pa : nullptr, cb >= 0 ? &pb : nullptr, nullptr);
         const auto into = [&](int64_t c, Value x) {
           if (ow)
             store_adj(c, b().add(cf(0.0), x));
           else
             acc_adj(c, x, false, false);
         };
-        if (ca >= 0)
-          into(ca, b().mul(t, call_pure((const void*)pure_unary(
-                                            (uint16_t)UnaryOp::Log, 0),
-                                        kSigUnary, {rb})));
-        if (cb >= 0) into(cb, b().div(b().mul(t, get(va)), rb));
-        return true;
-      }
-      if (bop == BinaryOp::Div) {
-        // binary_pullback_of<Div>: div_partials (kDivSafeGrouping) or
-        // div_partials_replay, each partial added to its cell (to 0.0 when
-        // the op overwrites).
-        const Value t = get(s), rb = get(vb), ret = b().div(t, rb);
-        Value db;
-        if (op.law == kDivSafeGrouping) {
-          // -out * (out == 0 ? t : ret)
-          const Value y = get(vy);
-          db = b().mul(b().neg(y),
-                       b().select(b().cmp(Cond::Eq, y, cf(0.0)), t, ret));
-        } else {
-          // b2 finite and nonzero ? -(t a) / b2 : -(t / b) (a / b)
-          const Value ra = get(va), b2 = b().mul(rb, rb);
-          const Value squared = b().div(b().neg(b().mul(t, ra)), b2);
-          const Value split = b().mul(b().neg(ret), b().div(ra, rb));
-          const Value fin = b().band(b().cmp(Cond::Gt, b2, cf(0.0)),
-                                     b().cmp(Cond::Lt, b2, cf(HUGE_VAL)));
-          db = b().select(fin, squared, split);
-        }
-        const auto into = [&](int64_t c, Value x) {
-          if (ow)
-            store_adj(c, b().add(cf(0.0), x));
-          else
-            acc_adj(c, x, false, false);
-        };
-        if (ca >= 0) into(ca, ret);
-        if (cb >= 0) into(cb, db);
+        if (ca >= 0) into(ca, pa);
+        if (cb >= 0) into(cb, pb);
         return true;
       }
       auto rule = std::make_unique<BinRule>();
@@ -1298,83 +1374,6 @@ void Emitter::set_src(KernelSlot& k, int q, ValueId v) {
   k.in_aux[q] = sop.aux;
 }
 
-// apply_dynamic_range inline: each ranged input's view (and, in a backward
-// call, its adjoint's) moves to elements lo..hi, or to none when hi < lo
-// (NaN included), and the context takes dyn_extent_in inputs. h_fill_ctxs
-// stored the rest of the context. A range that apply_dynamic_range rejects
-// takes h_kernel_dyn, which raises its error. Only ranged inputs in vals
-// fit, since a view in the pool or the data starts elsewhere.
-bool Emitter::ranged_call(const Op& op, const KernelSlot& k,
-                          const KernelSite& site, Value ctx, const void* fn,
-                          Value* rc) {
-  if (!(site.dyn_lengths & kDynamicRange)) return false;
-  const int e = k.dyn_extent_in;
-  const bool backward = k.call >= (uint8_t)KernelCall::BackwardPop;
-  // The primal values follow the originals in a backward call's inputs.
-  const int first = backward ? k.n : 0;
-  std::vector<int> ranged;
-  for (int q = 0; q < e && q < 6; ++q)
-    if (site.dyn_lengths & (1u << q)) {
-      if (k.in_src[q]) return false;
-      ranged.push_back(q);
-    }
-  if (e < 0 || e + 2 * (int)ranged.size() > k.n) return false;
-  for (size_t j = 0; j < 2 * ranged.size(); ++j)
-    if (L(in(op, first + e + (int)j)) != 1) return false;
-  // Every range is checked before any view moves.
-  std::vector<Value> begin, len;
-  Value bad = ci32(0);
-  for (size_t j = 0; j < ranged.size(); ++j) {
-    const Value lo = get(in(op, first + e + 2 * (int)j));
-    const Value hi = get(in(op, first + e + 2 * (int)j + 1));
-    const Value some = b().cmp(Cond::Ge, hi, lo);
-    const Value ok = b().band(
-        b().band(b().cmp(Cond::Ge, lo, cf(1.0)),
-                 b().cmp(Cond::Le, hi, cf((double)k.in_len[ranged[j]]))),
-        b().band(b().cmp(Cond::Eq, b().trunc(lo), lo),
-                 b().cmp(Cond::Eq, b().trunc(hi), hi)));
-    bad = b().bor(bad, b().band(some, b().cmp(Cond::Eq, ok, ci32(0))));
-    const Value l = b().f64_to_i64(lo), h = b().f64_to_i64(hi);
-    begin.push_back(b().select(some, b().sub(l, ci(1)), ci(0)));
-    len.push_back(b().select(some, b().add(b().sub(h, l), ci(1)), ci(0)));
-  }
-  const mj::Block cold = block({}, true), go = block(),
-                  done = block({Type::I32});
-  b().br_cond(bad, cold, {}, go, {});
-  b().set_block(go);
-  const auto view = [&](int32_t at, Value base, Value b0, Value n) {
-    store_ptr(b0.valid() ? b().add(base, b().shl(b0, ci(3))) : base, ctx, at,
-              kCtxTag);
-    b().store(n, ctx, at + (int32_t)offsetof(Desc, len), kCtxTag);
-  };
-  for (size_t j = 0; j < ranged.size(); ++j) {
-    const int q = ranged[j];
-    const int32_t at =
-        (int32_t)(offsetof(KernelCtx, in) + (size_t)q * sizeof(Desc));
-    view(at, b().add(V_, ci(k.in_off[q] * 8)), begin[j], len[j]);
-    if (backward) {
-      const int32_t aat =
-          (int32_t)(offsetof(KernelCtx, in_adj) + (size_t)q * sizeof(Desc));
-      if (k.in_adj[q] >= 0)
-        view(aat, b().add(A_, ci(k.in_adj[q] * 8)), begin[j], len[j]);
-      else
-        view(aat, ci(0), Value{}, len[j]);
-    }
-  }
-  b().store(ci32(e), ctx, (int32_t)offsetof(KernelCtx, n_in), kCtxTag);
-  const Value r = b().call((const void*)&stanli_ir_call,
-                           mj::sig_of(&stanli_ir_call), {ctx, ptr(fn), F_});
-  b().br(done, {r});
-  b().set_block(cold);
-  const Value rs =
-      b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
-               {F_, ptr((const void*)&k), ptr(fn)});
-  b().br(done, {rs});
-  b().set_block(done);
-  *rc = b().param(done, 0);
-  return true;
-}
-
 bool Emitter::lower_kernel(OpId oi, const Op& op) {
   if (op.sub > (uint16_t)KernelCall::BackwardRead) return false;
   if ((op.flags & kCompensated) && op.sub < (uint16_t)KernelCall::BackwardPop)
@@ -1383,11 +1382,6 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   const KernelSite& site = m_.sites[op.aux];
   auto ks = std::make_unique<KernelSlot>();
   KernelSlot& k = *ks;
-  k.dyn_lengths = site.dyn_lengths;
-  if (site.dyn_lengths) {
-    k.dyn_extent_in = site.dyn_extent_in;
-    k.dyn_capacity = site.dyn_capacity;
-  }
   k.site = op.aux;
   k.call = (uint8_t)op.sub;
   k.unit_seed = (uint8_t)((site.unit_seed ? kCtxUnitSeed : 0) |
@@ -1465,16 +1459,13 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   };
   // The fast path calls the site's entry with the op's own context, which
   // h_fill_ctxs filled; only the output adjoints and the scratch change
-  // from call to call (and, at a site with run-time lengths, the views,
-  // which h_kernel_dyn narrows). A compensated call, scratch in a call
-  // other than a saving forward or a popping backward (the pairs that
-  // lowering emits for scratch), or scratch at a site with run-time
-  // lengths goes through h_kernel, which sets up the context on every call.
-  const bool scratch_ok =
-      k.scratch_len == 0 ||
-      (!site.dyn_lengths &&
-       (op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
-        op.sub == (uint16_t)KernelCall::BackwardPop));
+  // from call to call. A compensated call, scratch in a call other than a
+  // saving forward or a popping backward (the pairs that lowering emits for
+  // scratch), or a state-stack site goes through h_kernel, which sets up the
+  // context on every call.
+  const bool scratch_ok = k.scratch_len == 0 ||
+                          op.sub == (uint16_t)KernelCall::ForwardSaveScratch ||
+                          op.sub == (uint16_t)KernelCall::BackwardPop;
   const bool fast =
       fill_ != nullptr && k.n_fold == 0 && scratch_ok && !site.state_stack;
   if (!fast) {
@@ -1547,21 +1538,6 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                 ctx, (int32_t)offsetof(KernelCtx, out2_adj), kCtxTag);
   }
   const KernelFn fn = backward ? site.backward : site.forward;
-  if (site.dyn_lengths) {
-    Value rc;
-    if (ranged_call(op, k, site, ctx, (const void*)fn, &rc)) {
-      code_.kernels.push_back(std::move(ks));
-      after();
-      check_rc(rc);
-      return true;
-    }
-    rc = b().call((const void*)&h_kernel_dyn, mj::sig_of(&h_kernel_dyn),
-                  {F_, ptr(ks.get()), ptr((const void*)fn)});
-    code_.kernels.push_back(std::move(ks));
-    after();
-    check_rc(rc);
-    return true;
-  }
   const bool nothrow = fn != nullptr && calls_directly(site);
   const KernelSlot* slot = ks.get();
   code_.kernels.push_back(std::move(ks));

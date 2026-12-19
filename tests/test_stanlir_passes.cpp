@@ -2345,7 +2345,7 @@ void test_collapse_idempotent_loops() {
   check_parity("two loops, passes twice", two, t, tpts);
 }
 
-// A kernel call over a runtime range (KernelSite kDynamicRange), with the
+// A kernel call over a runtime range (3-input OP_PROD_VEC), with the
 // bound checks that Lowerer::runtime_range emits before it: generated code
 // points the kernel at elements lo..hi (none when hi < lo) and calls it
 // directly. prod(v[lo:hi]) with lo, hi read from parameters.
@@ -2371,9 +2371,6 @@ void test_ranged_kernel_native() {
     site.primal_reads = nullptr;
     site.primal_read_mask = 0x47;
     site.adjoint_mask = 0x1;
-    site.dyn_lengths = (uint8_t)(0x1u | kDynamicRange);
-    site.dyn_extent_in = 1;
-    site.dyn_capacity = 6;
     const uint32_t at = b.add_site(std::move(site));
     const ValueId pr = b.call_kernel(at, {v, lo, hi}, {Type::scalar()})[0];
     b.target_add(mul(b, pr, b.constant(1.5)));
@@ -12887,6 +12884,85 @@ void test_vectorize_strip_mine() {
   }
 }
 
+void test_dot_rule_signed_zero() {
+  // Verify signed-zero consistency between dot_pullback (interpreter and JIT
+  // when !comp && n >= 8) and the scalar inline JIT loop (comp || n < 8):
+  // destination = -0.0, seed = -0.0, operand = 1.0 => (-0.0) + (-0.0 * 1.0)
+  // preserves -0.0 on both engines at lengths 7 and 8, plain and compensated.
+  for (int64_t n : {int64_t{7}, int64_t{8}}) {
+    for (bool comp : {false, true}) {
+      const std::string tag = "dot_rule_signed_zero n=" + std::to_string(n) +
+                              (comp ? " comp" : " plain");
+      Module m;
+      Builder b(m);
+      const uint32_t fn_idx = b.begin_function(FunctionRole::FwdBwd);
+      const ValueId a = b.param(Type::vec(n));
+      const ValueId a_comp = comp ? b.new_value(Type::vec(n)) : ValueId{kNone};
+      const ValueId x = b.constant_vec(std::vector<double>((size_t)n, 1.0));
+      const ValueId neg0_vec =
+          b.constant_vec(std::vector<double>((size_t)n, -0.0));
+      const ValueId zero_i = b.constant(0.0);
+      const ValueId seed = b.constant(-0.0);
+      b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {a, neg0_vec}, {}, 0,
+             0, kEffect);
+      if (comp) {
+        b.emit(OpKind::AdjZero, 0, {a_comp}, {}, 0, 0, kEffect);
+      }
+      b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::DotRule,
+             {a, a, a, zero_i, x, zero_i, seed}, {}, (uint32_t)n, 0x1u,
+             kEffect | (comp ? kCompensated : 0u));
+      Function& fn = m.functions[fn_idx];
+      fn.val_to_adj_cell.assign(m.types.size(), kNone);
+      fn.val_to_adj_cell[a.v] = 0;
+      if (comp) {
+        fn.val_to_adj_cell[a_comp.v] = 1;
+        fn.adj_cell_offset = {0, n};
+        fn.n_adj_cells = 2;
+        fn.n_adj = 2 * n;
+        fn.comp_cell = {1, kNone};
+      } else {
+        fn.adj_cell_offset = {0};
+        fn.n_adj_cells = 1;
+        fn.n_adj = n;
+        fn.comp_cell = {kNone};
+      }
+      fn.n_adj_entry = 0;
+      layout_values(m);
+      assert_module_valid(m, IrStage::Core, tag.c_str());
+
+      const std::vector<double> a0((size_t)n, 1.0);
+      std::vector<double> g_int((size_t)n, 1.0), g_jit((size_t)n, 1.0);
+      AdResult ad_only;
+      ad_only.fwdbwd_fn = fn_idx;
+      for (bool native : {false, true}) {
+        if (native && !jit_available()) continue;
+        InterpRunner r(m, ad_only);
+        if (native) {
+          JitPolicy policy;
+          policy.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = fn_idx;
+          auto code = JitRunner::compile(m, e, policy, tag);
+          expect_true(tag + " jit compiled", code && code->compiled());
+          if (!code || !code->compiled()) continue;
+          r.set_jit(code);
+        }
+        r.gradient(a0.data(), 1.0, native ? g_jit.data() : g_int.data());
+      }
+      for (int64_t i = 0; i < n; ++i) {
+        expect_true(tag + " interp -0.0 signbit",
+                    g_int[(size_t)i] == 0.0 && std::signbit(g_int[(size_t)i]));
+        if (jit_available()) {
+          uint64_t bi = 0, bj = 0;
+          std::memcpy(&bi, &g_int[(size_t)i], sizeof bi);
+          std::memcpy(&bj, &g_jit[(size_t)i], sizeof bj);
+          expect_true(tag + " interp==jit bits", bi == bj);
+        }
+      }
+    }
+  }
+}
+
 void test_prove_no_throw_log1p_log1m() {
   auto count_may_throw_unary = [](const Module& m, uint32_t fn_idx,
                                   UnaryOp uop) {
@@ -17863,6 +17939,7 @@ int main() {
       {"merge_check_loops_keeps_proved_domains",
        test_merge_check_loops_keeps_proved_domains},
       {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
+      {"dot_rule_signed_zero", test_dot_rule_signed_zero},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

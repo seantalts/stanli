@@ -6,13 +6,17 @@
 #include "env_helpers.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/model_adapter.hpp>
 #include <stanli/nuts.hpp>
+#include <stanli/rejection.hpp>
 #include <stanli/rng_draw.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/callbacks/structured_writer.hpp>
 #include <stan/io/array_var_context.hpp>
 #include <stan/io/empty_var_context.hpp>
+#include <stan/math.hpp>
+#include <stan/model/gradient.hpp>
+#include <stan/model/log_prob_propto.hpp>
 #include <stan/services/sample/hmc_nuts_dense_e.hpp>
 #include <stan/services/sample/hmc_nuts_dense_e_adapt.hpp>
 #include <stan/services/sample/hmc_nuts_diag_e.hpp>
@@ -29,6 +33,122 @@
 #include <sstream>
 #include <utility>
 #include <vector>
+
+namespace stanli {
+
+// Test-only Stan model adapter for comparing run_nuts against Stan's services.
+class ExecutorModel {
+ public:
+  explicit ExecutorModel(Executor& ex) : ex_(&ex) {}
+  size_t num_params_r() const { return static_cast<size_t>(ex_->n_params()); }
+  Executor& executor() const { return *ex_; }
+
+  template <bool propto, bool jacobian, typename T>
+  T log_prob(Eigen::Matrix<T, -1, 1>& q, std::ostream*) const {
+    const int64_t n = ex_->n_params();
+    if constexpr (std::is_same_v<T, double>) {
+      for (int64_t i = 0; i < n; ++i) ex_->params_data()[i] = q(i);
+      try {
+        return ex_->forward();
+      } catch (const std::exception& e) {
+        if (ends_run(e)) throw;
+        return -std::numeric_limits<double>::infinity();
+      }
+    } else {
+      Eigen::Map<Eigen::VectorXd>(ex_->params_data(), n) =
+          stan::math::value_of(q);
+      double* grad =
+          stan::math::ChainableStack::instance_->memalloc_.alloc_array<double>(
+              n);
+      double value;
+      try {
+        value = ex_->gradient(grad);
+      } catch (const std::exception& e) {
+        if (ends_run(e)) throw;
+        return T(-std::numeric_limits<double>::infinity());
+      }
+      stan::math::vari** varis =
+          stan::math::ChainableStack::instance_->memalloc_
+              .alloc_array<stan::math::vari*>(n);
+      for (int64_t i = 0; i < n; ++i) varis[i] = q(i).vi_;
+      return stan::math::var(new stan::math::precomputed_gradients_vari(
+          value, (size_t)n, varis, grad));
+    }
+  }
+  template <bool propto, bool jacobian, typename T>
+  T log_prob(std::vector<T>& params_r, std::vector<int>&,
+             std::ostream* msgs) const {
+    Eigen::Matrix<T, -1, 1> q = Eigen::Map<Eigen::Matrix<T, -1, 1>>(
+        params_r.data(), (Eigen::Index)params_r.size());
+    return log_prob<propto, jacobian, T>(q, msgs);
+  }
+  void unconstrained_param_names(std::vector<std::string>& names, bool = true,
+                                 bool = true) const {
+    for (int64_t i = 0; i < ex_->n_params(); ++i)
+      names.push_back("q." + std::to_string(i + 1));
+  }
+  void constrained_param_names(std::vector<std::string>& names, bool = true,
+                               bool = true) const {
+    unconstrained_param_names(names);
+  }
+  void get_param_names(std::vector<std::string>& names, bool = true,
+                       bool = true) const {
+    unconstrained_param_names(names);
+  }
+  void get_dims(std::vector<std::vector<size_t>>& dims, bool = true,
+                bool = true) const {
+    dims.assign((size_t)ex_->n_params(), std::vector<size_t>{});
+  }
+  template <typename RNG>
+  void write_array(RNG&, std::vector<double>& params_r, std::vector<int>&,
+                   std::vector<double>& values, bool = true, bool = true,
+                   std::ostream* = nullptr) const {
+    values.assign(params_r.begin(), params_r.end());
+  }
+  template <typename RNG>
+  void write_array(RNG&, Eigen::Matrix<double, -1, 1>& params_r,
+                   Eigen::Matrix<double, -1, 1>& values, bool = true,
+                   bool = true, std::ostream* = nullptr) const {
+    values = params_r;
+  }
+  template <typename Context>
+  void transform_inits(const Context&, std::vector<int>&, std::vector<double>&,
+                       std::ostream* = nullptr) const {
+    throw std::runtime_error("test adapter does not take constrained inits");
+  }
+
+ private:
+  Executor* ex_;
+};
+
+}  // namespace stanli
+
+namespace stan::model {
+template <>
+inline void gradient<stanli::ExecutorModel>(const stanli::ExecutorModel& model,
+                                            const Eigen::VectorXd& x, double& f,
+                                            Eigen::VectorXd& grad_f,
+                                            callbacks::logger& logger) {
+  stanli::Executor& ex = model.executor();
+  const int64_t n = ex.n_params();
+  Eigen::Map<Eigen::VectorXd>(ex.params_data(), n) = x;
+  if (grad_f.size() != n) grad_f.resize(n);
+  try {
+    f = ex.gradient(grad_f.data());
+  } catch (const std::exception& e) {
+    if (stanli::ends_run(e)) throw;
+    logger.error(e.what());
+    f = -std::numeric_limits<double>::infinity();
+    grad_f.setZero();
+  }
+}
+template <>
+inline double log_prob_propto<true, stanli::ExecutorModel>(
+    const stanli::ExecutorModel& model, Eigen::VectorXd& params_r,
+    std::ostream* msgs) {
+  return model.template log_prob<true, true, double>(params_r, msgs);
+}
+}  // namespace stan::model
 
 namespace {
 

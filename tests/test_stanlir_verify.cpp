@@ -2325,171 +2325,6 @@ void test_custom_vjp_rules() {
   }
 }
 
-// A kernel site of runtime ranges (kDynamicRange): dot_product(a[lo:hi],
-// b[lo:hi]) as the lowering builds it, with bounds in inputs 2..5. The
-// verifier checks the range mask, the site's n_in and the call's arity
-// dyn_extent_in + 2 * ranges, that the bounds are scalars and that the
-// result is a scalar. A one-element vector is not a scalar. For a backward
-// call it checks the primal copies of the bounds, which the interpreter
-// reads, and requires the pair of the result and its saved value.
-void test_dynamic_range_site_layout() {
-  enum Defect {
-    kNone,
-    kNoRange,
-    kPastExtent,
-    kArity,
-    kSiteArity,
-    kDynamicOutput,
-    kVectorBound,
-    kOneElementBound,
-    kVectorResult,
-    kOneElementResult
-  };
-  // The extra parameters give a backward defect values of the wrong shape
-  // that are defined before the call.
-  struct Built {
-    uint32_t fn = 0;
-    uint32_t site = 0;
-    ValueId empty, one;
-  };
-  const auto build = [](Defect d, Module* m) {
-    Builder b(*m);
-    Built out;
-    out.fn = b.begin_function(FunctionRole::LogProb);
-    const ValueId a = b.param(Type::vec(5));
-    const ValueId bv = b.param(Type::vec(4));
-    out.empty = b.param(Type::vec(0));
-    out.one = b.param(Type::vec(1));
-    std::vector<ValueId> bounds;
-    for (int k = 0; k < 4; ++k)
-      bounds.push_back(b.cast(CastOp::ToF64, b.constant_i32(1 + k % 2)));
-    if (d == kVectorBound) bounds[3] = b.param(Type::vec(2));
-    if (d == kOneElementBound) bounds[3] = out.one;
-    KernelSite site;
-    expect(bind_kernel_site(stanli::OP_DOT, 0, {5, 4, 1, 1, 1, 1}, 1, {},
-                            nullptr, &site),
-           "bind ranged OP_DOT");
-    site.primal_reads = nullptr;
-    site.primal_read_mask = 0x3F;
-    site.adjoint_mask = 0x3;
-    site.dyn_lengths = 0x3 | stanli::kDynamicRange;
-    site.dyn_extent_in = 2;
-    site.dyn_capacity = 5;
-    if (d == kNoRange) site.dyn_lengths = stanli::kDynamicRange;
-    if (d == kPastExtent) site.dyn_extent_in = 1;
-    if (d == kArity) {
-      // A site of one range, called with the inputs of two.
-      site.dyn_lengths = 0x1 | stanli::kDynamicRange;
-      site.n_in = 4;
-    }
-    if (d == kSiteArity) site.n_in = 5;
-    if (d == kDynamicOutput) site.dyn_lengths |= stanli::kDynamicLengthOutput;
-    out.site = b.add_site(std::move(site));
-    const Type result = d == kVectorResult       ? Type::vec(2)
-                        : d == kOneElementResult ? Type::vec(1)
-                                                 : Type::scalar();
-    const ValueId y = b.call_kernel(
-        out.site, {a, bv, bounds[0], bounds[1], bounds[2], bounds[3]},
-        {result})[0];
-    b.target_add(result.rank ? b.reduce(ReduceOp::Sum, y) : y);
-    return out;
-  };
-  // A valid module after reverse AD, and the backward call of its ranged
-  // site.
-  const auto build_ad = [&](Module* m, Built* out) {
-    *out = build(kNone, m);
-    AdOptions jopt;
-    jopt.joint = true;
-    (void)build_reverse_ad(*m, out->fn, jopt);
-    for (uint32_t i = 0; i < m->num_ops(); ++i) {
-      const Op op = m->op(OpId{i});
-      if (op.kind == OpKind::CallKernel && op.aux == out->site &&
-          is_backward_kernel_call(op.sub))
-        return OpId{i};
-    }
-    expect(false, "dynamic-range OP_DOT has a backward call");
-    return OpId{0};
-  };
-  {
-    Module m;
-    (void)build(kNone, &m);
-    expect_valid(m, IrStage::High, "dynamic-range OP_DOT High valid");
-    Module ad;
-    Built built;
-    (void)build_ad(&ad, &built);
-    expect_valid(ad, IrStage::PostAD,
-                 "dynamic-range OP_DOT FwdBwd PostAD valid");
-  }
-  const struct {
-    Defect d;
-    const char* label;
-    const char* message;
-  } bad[] = {
-      {kNoRange, "dynamic-range site without a range", "flags no range"},
-      {kPastExtent, "dynamic-range flag past dyn_extent_in",
-       "flags an input past dyn_extent_in"},
-      {kArity, "dynamic-range arity", "arity is not dyn_extent_in + 2"},
-      {kSiteArity, "dynamic-range site n_in", "site's n_in is not"},
-      {kDynamicOutput, "dynamic-range dynamic output",
-       "cannot have a dynamic output"},
-      {kVectorBound, "dynamic-range vector bound",
-       "bound is not a numeric scalar"},
-      {kOneElementBound, "dynamic-range one-element vector bound",
-       "bound is not a numeric scalar"},
-      {kVectorResult, "dynamic-range vector result", "result is not a scalar"},
-      {kOneElementResult, "dynamic-range one-element vector result",
-       "result is not a scalar"},
-  };
-  for (const auto& c : bad) {
-    Module m;
-    (void)build(c.d, &m);
-    expect_invalid(m, IrStage::High, c.label, c.message);
-  }
-  // The backward: replace input k of the call with v, in a fresh copy of
-  // its operands.
-  const auto replace_input = [](Module* m, OpId oi, int k, ValueId v) {
-    const Op op = m->op(oi);
-    const uint32_t first = static_cast<uint32_t>(m->operands.size());
-    for (int j = 0; j < op.n_in; ++j)
-      m->operands.push_back(j == k ? v : m->in(op, j));
-    m->set_op_inputs(oi, first, op.n_in);
-  };
-  const int n_fwd = 6;
-  for (int k = 2; k < n_fwd; ++k) {
-    for (const bool zero_length : {true, false}) {
-      Module m;
-      Built built;
-      const OpId oi = build_ad(&m, &built);
-      replace_input(&m, oi, n_fwd + k, zero_length ? built.empty : built.one);
-      expect_invalid(m, IrStage::PostAD,
-                     zero_length
-                         ? "dynamic-range backward zero-length saved bound"
-                         : "dynamic-range backward one-element saved bound",
-                     "bound is not a numeric scalar");
-    }
-  }
-  {
-    Module m;
-    Built built;
-    const OpId oi = build_ad(&m, &built);
-    const Op op = m.op(oi);
-    expect(op.n_in == 2 * n_fwd + 2, "dynamic-range backward has 14 inputs");
-    m.set_op_inputs(oi, op.first_in, static_cast<uint16_t>(op.n_in - 2));
-    expect_invalid(m, IrStage::PostAD,
-                   "dynamic-range backward without its result pair",
-                   "arity is not dyn_extent_in + 2");
-  }
-  for (const int k : {2 * n_fwd, 2 * n_fwd + 1}) {
-    Module m;
-    Built built;
-    const OpId oi = build_ad(&m, &built);
-    replace_input(&m, oi, k, built.one);
-    expect_invalid(m, IrStage::PostAD,
-                   "dynamic-range backward one-element result",
-                   "result is not a scalar");
-  }
-}
-
 // Wrappers that count the calls of the kernel that they stand in for, one
 // slot per site, so a test can see that an engine called a site's kernel and
 // did not compute the op some other way.
@@ -2544,7 +2379,6 @@ void test_noexcept_call_sites() {
   const std::vector<Exclusion> exclusions = {
       {"noexcept_call unset", [](KernelSite& s) { s.noexcept_call = false; }},
       {"may_throw", [](KernelSite& s) { s.may_throw = true; }},
-      {"dyn_lengths", [](KernelSite& s) { s.dyn_lengths = 1; }},
       {"stateful", [](KernelSite& s) { s.stateful = true; }},
       {"make_state", [&](KernelSite& s) { s.make_state = no_state; }},
       {"scratch_len", [](KernelSite& s) { s.scratch_len = 2; }},
@@ -2696,7 +2530,6 @@ int main() {
   test_for_chunk_reduce_flag_legality();
   test_for_block_and_keep_unread_invariants();
   test_custom_vjp_rules();
-  test_dynamic_range_site_layout();
   test_noexcept_call_sites();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");

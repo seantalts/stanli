@@ -1,0 +1,632 @@
+// Single source of truth for StanLIR op kinds, sub-ops, effect traits,
+// legal stages, pullback metadata, and BLOCK_* JIT callout descriptors.
+// Hand-authored in C++17 (no code generator).
+#ifndef STANLI_STANLIR_OPS_HPP
+#define STANLI_STANLIR_OPS_HPP
+
+#include <stanli/kernel_types.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanli_jit.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace stanli {
+namespace ir {
+
+// The primal values that a pullback reads: bit 0 the first operand (x or
+// a), bit 1 the second (b), bit 2 the result, bit 3 a third operand (c).
+inline constexpr uint8_t kReadsA = 1, kReadsB = 2, kReadsY = 4, kReadsC = 8;
+
+enum ForLaw : uint8_t {
+  kForReverse = 1u << 0,
+  kLoopPushTrip = 1u << 1,
+  kForBlock = 1u << 2,
+  kForChunkReduce = 1u << 3,
+};
+
+inline constexpr uint8_t kIfPushBit = 1u << 1;
+inline constexpr uint8_t kInsertSaveOld = 1u << 0;
+inline constexpr uint8_t kInsertRun = 1u << 1;
+inline constexpr uint8_t kAdjZeroPrefix = 1u << 2;
+inline constexpr uint8_t kDescending = 1u << 0;
+inline constexpr uint8_t kGatherRun = 1u << 1;
+
+inline constexpr uint32_t kLog1pChecked = 1;
+inline constexpr uint32_t kFmaContracted = 1;
+inline constexpr uint32_t kFmaNegProduct = 2;
+inline constexpr uint32_t kFmaNegAddend = 4;
+inline constexpr uint32_t kRuleNegProduct = 1u << 19;
+inline constexpr uint32_t kRuleNegAddend = 1u << 20;
+
+enum OpFlags : uint8_t {
+  kNoOpFlags = 0,
+  kEffect = 1u << 0,
+  kMayThrow = 1u << 1,
+  kNoAdjoint = 1u << 2,
+  kAdjOverwrite = 1u << 3,
+  kKeepUnread = 1u << 4,
+  kCompensated = 1u << 5,
+  kRequiresCompensatedAdjoint = 1u << 6,
+};
+
+inline constexpr int64_t kFoldMinTerms = 256;
+inline constexpr int64_t kShortLogSumExp = 8;
+
+enum StageMask : uint8_t {
+  kStageHigh = 1u << 0,
+  kStagePostAD = 1u << 1,
+  kStageCore = 1u << 2,
+};
+
+enum OpTrait : uint16_t {
+  kTraitNone = 0,
+  kTraitPure = 1u << 0,
+  kTraitMayThrow = 1u << 1,
+  kTraitNonDet = 1u << 2,
+  kTraitTerminator = 1u << 3,
+  kTraitHasRegions = 1u << 4,
+  kTraitWritesAdj = 1u << 5,
+  kTraitReadsTape = 1u << 6,
+  kTraitPassesPointers = 1u << 7,
+  kTraitSideEffect = 1u << 8,
+};
+
+struct OpTraits {
+  uint8_t stages;
+  uint16_t traits;
+  int8_t min_in;
+  int8_t max_in;
+  int8_t min_out;
+  int8_t max_out;
+  int8_t regions;
+};
+
+// clang-format off
+// X(name, id, stages, traits, min_in, max_in, min_out, max_out, regions)
+#define STANLI_IR_OPS(X)                                                                           \
+  X(Const,        0,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                0,  0, 1,  1, 0) \
+  X(Arg,          1,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                0,  0, 1,  1, 0) \
+  X(Unary,        2,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(Binary,       3,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                2,  2, 1,  1, 0) \
+  X(Ternary,      4,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                3,  3, 1,  1, 0) \
+  X(Cmp,          5,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                2,  2, 1,  1, 0) \
+  X(Select,       6,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                3,  3, 1,  1, 0) \
+  X(Cast,         7,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(Extract,      8,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                2,  5, 1,  1, 0) \
+  X(Insert,       9,  kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                3,  6, 1,  1, 0) \
+  X(Gather,       10, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                2,  2, 1,  1, 0) \
+  X(ScatterAdd,   11, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                3,  3, 1,  1, 0) \
+  X(Broadcast,    12, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(Reshape,      13, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(Concat,       14, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                                0, -1, 1,  1, 0) \
+  X(Reduce,       15, kStageHigh | kStagePostAD,              kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(CallKernel,   16, kStageHigh | kStagePostAD | kStageCore, kTraitPassesPointers,                                      0, -1, 0, -1, 0) \
+  X(For,          17, kStageHigh | kStagePostAD | kStageCore, kTraitHasRegions,                                          1, -1, 0, -1, 1) \
+  X(While,        18, kStageHigh | kStagePostAD | kStageCore, kTraitHasRegions,                                          0, -1, 0, -1, 2) \
+  X(If,           19, kStageHigh | kStagePostAD | kStageCore, kTraitHasRegions,                                          1,  1, 0, -1, 2) \
+  X(Yield,        20, kStageHigh | kStagePostAD | kStageCore, kTraitTerminator,                                          0, -1, 0,  0, 0) \
+  X(TargetAdd,    21, kStageHigh | kStagePostAD | kStageCore, kTraitSideEffect,                                          1,  1, 0,  0, 0) \
+  X(Reject,       22, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitSideEffect,                         0, -1, 0,  0, 0) \
+  X(FatalError,   23, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitSideEffect,                         0, -1, 0,  0, 0) \
+  X(Print,        24, kStageHigh | kStagePostAD | kStageCore, kTraitPassesPointers | kTraitSideEffect,                   0, -1, 0,  0, 0) \
+  X(Rng,          25, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitNonDet | kTraitPassesPointers | kTraitSideEffect, 0, -1, 0, -1, 0) \
+  X(TapePushF64,  26, kStagePostAD | kStageCore,              kTraitSideEffect,                                          1, -1, 0,  0, 0) \
+  X(TapePopF64,   27, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1, -1, 0) \
+  X(TapePushBit,  28, kStagePostAD | kStageCore,              kTraitSideEffect,                                          1,  1, 0,  0, 0) \
+  X(TapePopBit,   29, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
+  X(TapePushTrip, 30, kStagePostAD | kStageCore,              kTraitSideEffect,                                          1,  1, 0,  0, 0) \
+  X(TapePopTrip,  31, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
+  X(TapeReadF64,  32, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1, -1, 0) \
+  X(TapeReadBit,  33, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
+  X(TapeReadTrip, 34, kStagePostAD | kStageCore,              kTraitReadsTape | kTraitSideEffect,                        0,  0, 1,  1, 0) \
+  X(AdjAccum,     35, kStagePostAD | kStageCore,              kTraitWritesAdj | kTraitSideEffect,                        1,  8, 0,  0, 0) \
+  X(AdjZero,      36, kStagePostAD | kStageCore,              kTraitWritesAdj | kTraitSideEffect,                        0,  5, 0,  0, 0) \
+  X(AdjRead,      37, kStagePostAD | kStageCore,              kTraitNone,                                                1,  5, 1,  1, 0) \
+  X(Copy,         38, kStageHigh | kStagePostAD,              kTraitPure,                                                1,  1, 1,  1, 0) \
+  X(CheckIndex,   39, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                            1,  1, 1,  1, 0) \
+  X(DotRun,       40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                         4,  4, 1,  1, 0) \
+  X(CustomVjp,    41, kStageHigh,                             kTraitHasRegions,                                          2, -1, 1, -1, 1)
+
+// X(name, id, reads, has_pullback, overwrites)
+#define STANLI_IR_UNARY_OPS(X)                 \
+  X(Neg,      0,  0,                 true,  true)  \
+  X(Exp,      1,  kReadsY,           true,  true)  \
+  X(Log,      2,  kReadsA,           true,  true)  \
+  X(Log1p,    3,  kReadsA,           true,  true)  \
+  X(Expm1,    4,  kReadsA | kReadsY, true,  true)  \
+  X(Sin,      5,  kReadsA,           true,  true)  \
+  X(Cos,      6,  kReadsA,           true,  true)  \
+  X(Tan,      7,  kReadsY,           true,  true)  \
+  X(Sqrt,     8,  kReadsY,           true,  true)  \
+  X(Square,   9,  kReadsA,           true,  true)  \
+  X(Fabs,     10, kReadsA,           true,  true)  \
+  X(Tanh,     11, kReadsA,           true,  true)  \
+  X(Sinh,     12, kReadsA,           true,  true)  \
+  X(Cosh,     13, kReadsA,           true,  true)  \
+  X(Atan,     14, kReadsA,           true,  true)  \
+  X(Asin,     15, kReadsA,           true,  true)  \
+  X(Acos,     16, kReadsA,           true,  true)  \
+  X(Lgamma,   17, kReadsA,           true,  true)  \
+  X(Erf,      18, kReadsA,           true,  true)  \
+  X(Erfc,     19, kReadsA,           true,  true)  \
+  X(Floor,    20, 0,                 false, false) \
+  X(Ceil,     21, 0,                 false, false) \
+  X(Trunc,    22, 0,                 false, false) \
+  X(Round,    23, 0,                 false, false) \
+  X(Inv,      24, kReadsA,           true,  true)  \
+  X(InvLogit, 25, kReadsA | kReadsY, true,  true)  \
+  X(Logit,    26, kReadsA,           true,  true)  \
+  X(INeg,     27, 0,                 false, false) \
+  X(Not,      28, 0,                 false, false) \
+  X(Log1m,    29, kReadsA,           true,  true)  \
+  X(IAbs,     30, 0,                 false, false) \
+  X(Table,    31, kReadsA | kReadsY, true,  true)  \
+  X(Digamma,  32, kReadsA,           true,  true)  \
+  X(Log1pExp, 33, kReadsA,           true,  true)
+
+// X(name, id, reads, has_pullback, overwrites)
+#define STANLI_IR_BINARY_OPS(X)                           \
+  X(Add,         0,  0,                           true,  true)  \
+  X(Sub,         1,  0,                           true,  true)  \
+  X(Mul,         2,  kReadsA | kReadsB,           true,  true)  \
+  X(Div,         3,  kReadsA | kReadsB | kReadsY, true,  true)  \
+  X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true)  \
+  X(Fmax,        5,  kReadsA | kReadsB,           true,  false) \
+  X(Fmin,        6,  kReadsA | kReadsB,           true,  false) \
+  X(Atan2,       7,  kReadsA | kReadsB,           true,  true)  \
+  X(Hypot,       8,  kReadsA | kReadsB | kReadsY, true,  true)  \
+  X(IAdd,        9,  0,                           false, false) \
+  X(ISub,        10, 0,                           false, false) \
+  X(IMul,        11, 0,                           false, false) \
+  X(IDiv,        12, 0,                           false, false) \
+  X(IMod,        13, 0,                           false, false) \
+  X(And,         14, 0,                           false, false) \
+  X(Or,          15, 0,                           false, false) \
+  X(TripCount,   16, 0,                           false, false) \
+  X(LogSumExp,   17, kReadsA | kReadsB,           true,  true)  \
+  X(LogDiffExp,  18, kReadsA | kReadsB,           true,  true)  \
+  X(MultiplyLog, 19, kReadsA | kReadsB,           true,  true)  \
+  X(Lbeta,       20, kReadsA | kReadsB,           true,  true)
+
+// X(name, id, reads)
+#define STANLI_IR_TERNARY_OPS(X)            \
+  X(Fma,    0, kReadsA | kReadsB)           \
+  X(LogMix, 1, kReadsA | kReadsB | kReadsC)
+
+#define STANLI_IR_CMP_OPS(X) \
+  X(Lt, 0) X(Le, 1) X(Gt, 2) X(Ge, 3) X(Eq, 4) X(Ne, 5)
+
+// X(name, id, reads)
+#define STANLI_IR_REDUCE_OPS(X)      \
+  X(Sum,       0, 0)                 \
+  X(Max,       1, kReadsA | kReadsY) \
+  X(Min,       2, kReadsA | kReadsY) \
+  X(LogSumExp, 3, kReadsA | kReadsY)
+
+#define STANLI_IR_CAST_OPS(X) \
+  X(ToF64, 0) X(ToI32, 1) X(ToI1, 2)
+
+// X(name, id, supports_overwrite)
+#define STANLI_IR_ADJ_MODES(X) \
+  X(Whole,       0,  true)     \
+  X(Assign,      1,  false)    \
+  X(Index,       2,  false)    \
+  X(Slice,       3,  true)     \
+  X(Scatter,     4,  false)    \
+  X(GatherFrom,  5,  false)    \
+  X(InsertPull,  6,  false)    \
+  X(Lp,          7,  true)     \
+  X(SelectRoute, 8,  false)    \
+  X(UnaryRule,   9,  false)    \
+  X(BinaryRule,  10, false)    \
+  X(TernaryRule, 11, true)     \
+  X(ReduceRule,  12, false)    \
+  X(DotRule,     13, false)
+// clang-format on
+
+#define STANLI_ENUM_ENTRY_ID(name, id, ...) name = id,
+#define STANLI_ENUM_CASE_NAME(name, ...) \
+  case EnumT::name:                      \
+    return #name;
+
+enum class OpKind : uint16_t {
+  STANLI_IR_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr size_t kOpKindCount = static_cast<size_t>(OpKind::Count_);
+
+inline constexpr const char* op_kind_name(OpKind v) {
+  using EnumT = OpKind;
+  switch (v) {
+    STANLI_IR_OPS(STANLI_ENUM_CASE_NAME)
+    case OpKind::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class UnaryOp : uint16_t {
+  STANLI_IR_UNARY_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* unary_op_name(UnaryOp v) {
+  using EnumT = UnaryOp;
+  switch (v) {
+    STANLI_IR_UNARY_OPS(STANLI_ENUM_CASE_NAME)
+    case UnaryOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class BinaryOp : uint16_t {
+  STANLI_IR_BINARY_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* binary_op_name(BinaryOp v) {
+  using EnumT = BinaryOp;
+  switch (v) {
+    STANLI_IR_BINARY_OPS(STANLI_ENUM_CASE_NAME)
+    case BinaryOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class TernaryOp : uint16_t {
+  STANLI_IR_TERNARY_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* ternary_op_name(TernaryOp v) {
+  using EnumT = TernaryOp;
+  switch (v) {
+    STANLI_IR_TERNARY_OPS(STANLI_ENUM_CASE_NAME)
+    case TernaryOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class CmpOp : uint16_t {
+  STANLI_IR_CMP_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* cmp_op_name(CmpOp v) {
+  using EnumT = CmpOp;
+  switch (v) {
+    STANLI_IR_CMP_OPS(STANLI_ENUM_CASE_NAME)
+    case CmpOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class ReduceOp : uint16_t {
+  STANLI_IR_REDUCE_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* reduce_op_name(ReduceOp v) {
+  using EnumT = ReduceOp;
+  switch (v) {
+    STANLI_IR_REDUCE_OPS(STANLI_ENUM_CASE_NAME)
+    case ReduceOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class CastOp : uint16_t {
+  STANLI_IR_CAST_OPS(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* cast_op_name(CastOp v) {
+  using EnumT = CastOp;
+  switch (v) {
+    STANLI_IR_CAST_OPS(STANLI_ENUM_CASE_NAME)
+    case CastOp::Count_:
+      break;
+  }
+  return "?";
+}
+
+enum class KernelCall : uint16_t {
+  Forward = 0,
+  ForwardSaveScratch = 1,
+  BackwardPop = 2,
+  BackwardRead = 3,
+  DensityBackwardPop = 4,
+  DensityBackwardRead = 5,
+};
+inline constexpr size_t kKernelCallCount = 6;
+
+enum class AdjMode : uint16_t {
+  STANLI_IR_ADJ_MODES(STANLI_ENUM_ENTRY_ID) Count_,
+};
+inline constexpr const char* adj_mode_name(AdjMode v) {
+  using EnumT = AdjMode;
+  switch (v) {
+    STANLI_IR_ADJ_MODES(STANLI_ENUM_CASE_NAME)
+    case AdjMode::Count_:
+      break;
+  }
+  return "?";
+}
+
+inline constexpr uint8_t unary_reads(UnaryOp op) {
+  switch (op) {
+#define STANLI_UNARY_READS(name, id, reads, pb, ow) \
+  case UnaryOp::name:                               \
+    return static_cast<uint8_t>(reads);
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_READS)
+#undef STANLI_UNARY_READS
+    case UnaryOp::Count_:
+      return 0;
+  }
+  return kReadsA;
+}
+
+inline constexpr bool unary_has_pullback(UnaryOp op) {
+  switch (op) {
+#define STANLI_UNARY_PB(name, id, reads, pb, ow) \
+  case UnaryOp::name:                            \
+    return pb;
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_PB)
+#undef STANLI_UNARY_PB
+    case UnaryOp::Count_:
+      return false;
+  }
+  return true;
+}
+
+inline constexpr uint8_t binary_reads(BinaryOp op) {
+  switch (op) {
+#define STANLI_BINARY_READS(name, id, reads, pb, ow) \
+  case BinaryOp::name:                               \
+    return static_cast<uint8_t>(reads);
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_READS)
+#undef STANLI_BINARY_READS
+    case BinaryOp::Count_:
+      return 0;
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsB | kReadsY);
+}
+
+inline constexpr bool binary_has_pullback(BinaryOp op) {
+  switch (op) {
+#define STANLI_BINARY_PB(name, id, reads, pb, ow) \
+  case BinaryOp::name:                            \
+    return pb;
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_PB)
+#undef STANLI_BINARY_PB
+    case BinaryOp::Count_:
+      return false;
+  }
+  return false;
+}
+
+inline constexpr uint8_t ternary_reads(TernaryOp op) {
+  switch (op) {
+#define STANLI_TERNARY_READS(name, id, reads) \
+  case TernaryOp::name:                       \
+    return static_cast<uint8_t>(reads);
+    STANLI_IR_TERNARY_OPS(STANLI_TERNARY_READS)
+#undef STANLI_TERNARY_READS
+    case TernaryOp::Count_:
+      return static_cast<uint8_t>(kReadsA | kReadsB | kReadsC);
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsB | kReadsC);
+}
+
+inline constexpr uint8_t reduce_reads(ReduceOp op) {
+  switch (op) {
+#define STANLI_REDUCE_READS(name, id, reads) \
+  case ReduceOp::name:                       \
+    return static_cast<uint8_t>(reads);
+    STANLI_IR_REDUCE_OPS(STANLI_REDUCE_READS)
+#undef STANLI_REDUCE_READS
+    case ReduceOp::Count_:
+      return static_cast<uint8_t>(kReadsA | kReadsY);
+  }
+  return static_cast<uint8_t>(kReadsA | kReadsY);
+}
+
+// Whether a UnaryRule or BinaryRule AdjAccum may store its result in
+// full (kAdjOverwrite): the rule has a pullback that writes every
+// active operand's cell.
+inline constexpr bool unary_rule_overwrites(UnaryOp op) {
+  switch (op) {
+#define STANLI_UNARY_OW(name, id, reads, pb, ow) \
+  case UnaryOp::name:                            \
+    return ow;
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_OW)
+#undef STANLI_UNARY_OW
+    case UnaryOp::Count_:
+      return false;
+  }
+  return true;
+}
+
+inline constexpr bool binary_rule_overwrites(BinaryOp op) {
+  switch (op) {
+#define STANLI_BINARY_OW(name, id, reads, pb, ow) \
+  case BinaryOp::name:                            \
+    return ow;
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_OW)
+#undef STANLI_BINARY_OW
+    case BinaryOp::Count_:
+      return false;
+  }
+  return false;
+}
+
+// Whether an AdjAccum in `mode`, with the op's aux, may store its
+// result in full (kAdjOverwrite) instead of adding it.
+inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {
+  switch (mode) {
+    case AdjMode::UnaryRule:
+      return unary_rule_overwrites(static_cast<UnaryOp>(aux & 0xFFFFu));
+    case AdjMode::BinaryRule:
+      return binary_rule_overwrites(static_cast<BinaryOp>(aux & 0xFFFFu));
+    case AdjMode::Whole:
+    case AdjMode::Slice:
+    case AdjMode::Lp:
+    case AdjMode::TernaryRule:
+      return true;
+    case AdjMode::Assign:
+    case AdjMode::Index:
+    case AdjMode::Scatter:
+    case AdjMode::GatherFrom:
+    case AdjMode::InsertPull:
+    case AdjMode::SelectRoute:
+    case AdjMode::ReduceRule:
+    case AdjMode::DotRule:
+    case AdjMode::Count_:
+      return false;
+  }
+  return false;
+}
+
+inline constexpr OpTraits kOpTraits[kOpKindCount] = {
+#define STANLI_OP_TRAIT_ROW(name, id, stages, traits, min_in, max_in, min_out, \
+                            max_out, regions)                                  \
+  {static_cast<uint8_t>(stages),                                               \
+   static_cast<uint16_t>(traits),                                              \
+   min_in,                                                                     \
+   max_in,                                                                     \
+   min_out,                                                                    \
+   max_out,                                                                    \
+   regions},
+    STANLI_IR_OPS(STANLI_OP_TRAIT_ROW)
+#undef STANLI_OP_TRAIT_ROW
+};
+
+#undef STANLI_ENUM_ENTRY_ID
+#undef STANLI_ENUM_CASE_NAME
+#undef STANLI_IR_OPS
+#undef STANLI_IR_UNARY_OPS
+#undef STANLI_IR_BINARY_OPS
+#undef STANLI_IR_TERNARY_OPS
+#undef STANLI_IR_CMP_OPS
+#undef STANLI_IR_REDUCE_OPS
+#undef STANLI_IR_CAST_OPS
+#undef STANLI_IR_ADJ_MODES
+
+inline constexpr const OpTraits& op_traits(OpKind kind) {
+  return kOpTraits[static_cast<size_t>(kind)];
+}
+inline constexpr bool op_has_trait(OpKind kind, OpTrait trait) {
+  return (kOpTraits[static_cast<size_t>(kind)].traits &
+          static_cast<uint16_t>(trait)) != 0;
+}
+inline constexpr bool op_legal_in(OpKind kind, StageMask stage) {
+  return (kOpTraits[static_cast<size_t>(kind)].stages &
+          static_cast<uint8_t>(stage)) != 0;
+}
+
+struct BlockCalloutInfo {
+  const char* name;
+  OpKind op_kind;
+  uint16_t sub;
+  uint32_t jit_fn_id;
+  uint8_t arity;
+  bool for_block_req_aux0;
+  bool vec_callout;
+  int32_t adj_slope_fn_id;  // -1 if none
+  // True for a slope callout that only a pullback uses, never an op.
+  bool slope_only;
+};
+
+inline constexpr size_t kBlockCalloutCount = 12;
+inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
+    {"BLOCK_LOG", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log),
+     STANLI_JIT_FN_BLOCK_LOG, 1, false, false, -1, false},
+    {"BLOCK_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Exp),
+     STANLI_JIT_FN_BLOCK_EXP, 1, false, false, -1, false},
+    {"BLOCK_LOG1P", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1p),
+     STANLI_JIT_FN_BLOCK_LOG1P, 1, true, false, -1, false},
+    {"BLOCK_POW", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Pow),
+     STANLI_JIT_FN_BLOCK_POW, 2, false, false, -1, false},
+    {"BLOCK_LOG1M", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1m),
+     STANLI_JIT_FN_BLOCK_LOG1M, 1, false, false, -1, false},
+    {"BLOCK_LGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Lgamma),
+     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 6, false},
+    {"BLOCK_DIGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Digamma),
+     STANLI_JIT_FN_BLOCK_DIGAMMA, 1, false, true, -1, false},
+    {"BLOCK_ERFC", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
+     STANLI_JIT_FN_BLOCK_ERFC, 1, false, true, 11, false},
+    {"BLOCK_LOG1P_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1pExp),
+     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 9, false},
+    {"BLOCK_INV_LOGIT", OpKind::Unary, static_cast<uint16_t>(UnaryOp::InvLogit),
+     STANLI_JIT_FN_BLOCK_INV_LOGIT, 1, false, true, -1, false},
+    {"BLOCK_LBETA", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Lbeta),
+     STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1, false},
+    {"BLOCK_ERFC_SLOPE", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
+     STANLI_JIT_FN_BLOCK_ERFC_SLOPE, 1, false, false, -1, true},
+};
+
+static_assert(STANLI_JIT_FN_COUNT == 12,
+              "JIT_FNS count must match stanli_jit.h");
+static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
+              "JIT_SPECIAL must match stanli_jit.h");
+static_assert(stanli::kDivSafeGrouping == 1,
+              "DIV_SAFE_GROUPING must match optable.hpp");
+static_assert(STANLI_JIT_FN_BLOCK_LOG == 0,
+              "BLOCK_LOG id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_EXP == 1,
+              "BLOCK_EXP id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_LOG1P == 2,
+              "BLOCK_LOG1P id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_POW == 3,
+              "BLOCK_POW id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_LOG1M == 4,
+              "BLOCK_LOG1M id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_LGAMMA == 5,
+              "BLOCK_LGAMMA id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_DIGAMMA == 6,
+              "BLOCK_DIGAMMA id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_ERFC == 7,
+              "BLOCK_ERFC id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_LOG1P_EXP == 8,
+              "BLOCK_LOG1P_EXP id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 9,
+              "BLOCK_INV_LOGIT id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_LBETA == 10,
+              "BLOCK_LBETA id must match stanli_jit.h");
+static_assert(STANLI_JIT_FN_BLOCK_ERFC_SLOPE == 11,
+              "BLOCK_ERFC_SLOPE id must match stanli_jit.h");
+static_assert(stanli::kCtxUnitSeed == 1u << 0,
+              "kCtxUnitSeed must match kernel_types.hpp");
+static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
+              "kCtxAdjOverwrite must match kernel_types.hpp");
+
+}  // namespace ir
+}  // namespace stanli
+
+// X-macros for single-source BLOCK_* JIT callout wiring.
+// clang-format off
+#define STANLI_BLOCK_UNARY_CALLOUTS(X) \
+  X(BLOCK_LOG, jit_block_log, block_log, Log) \
+  X(BLOCK_EXP, jit_block_exp, block_exp, Exp) \
+  X(BLOCK_LOG1P, jit_block_log1p, block_log1p_unchecked, Log1p) \
+  X(BLOCK_LOG1M, jit_block_log1m, block_log1m_unchecked, Log1m) \
+  X(BLOCK_LGAMMA, jit_block_lgamma, block_lgamma, Lgamma) \
+  X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, Digamma) \
+  X(BLOCK_ERFC, jit_block_erfc, block_erfc, Erfc) \
+  X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, Log1pExp) \
+  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, InvLogit) \
+  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Erfc)
+
+#define STANLI_BLOCK_BINARY_CALLOUTS(X) \
+  X(BLOCK_POW, jit_block_pow, block_pow, Pow) \
+  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, Lbeta)
+
+#define STANLI_BLOCK_CALLOUTS(X) \
+  X(BLOCK_LOG, jit_block_log, block_log, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_EXP, jit_block_exp, block_exp, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_LOG1P, jit_block_log1p, block_log1p_unchecked, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_POW, jit_block_pow, block_pow, 2, stanli_jit_block_binary_fn) \
+  X(BLOCK_LOG1M, jit_block_log1m, block_log1m_unchecked, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_LGAMMA, jit_block_lgamma, block_lgamma, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_ERFC, jit_block_erfc, block_erfc, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, 1, stanli_jit_block_unary_fn) \
+  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, 2, stanli_jit_block_binary_fn) \
+  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, 1, stanli_jit_block_unary_fn)
+// clang-format on
+
+#endif

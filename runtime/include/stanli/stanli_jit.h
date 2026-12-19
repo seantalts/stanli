@@ -76,7 +76,7 @@ typedef struct stanli_jit_jacobian_io {
 /* The 64-lane block math callouts, indexed by stanli_jit_fn_id in the
  * table that stanli_jit_default_fns() returns. compile_block_prog reads
  * them (and the slopes of their pullbacks) for the lane loops that the
- * interpreter and the JIT share. tools/ir_schema/ops.py (BLOCK_CALLOUTS)
+ * interpreter and the JIT share. stanlir_ops.hpp (STANLI_BLOCK_CALLOUTS)
  * lists the same ids. */
 typedef enum stanli_jit_fn_id {
   STANLI_JIT_FN_BLOCK_LOG = 0,    /* stanli_jit_block_unary_fn */

@@ -2396,6 +2396,186 @@ void test_cleanup_passes() {
   expect_true("printed", printed == "theta = 2\n");
 }
 
+void test_scalar_exp_log1p_jit_parity() {
+  if (!jit_available()) return;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kMin = std::numeric_limits<double>::min();
+  constexpr double kDen = std::numeric_limits<double>::denorm_min();
+
+  auto check_op = [&](const char* label, UnaryOp u, uint32_t aux,
+                      const std::vector<double>& xs) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y =
+        b.emit1(OpKind::Unary, (uint16_t)u, {x}, Type::scalar(), aux);
+    b.set_results({y});
+    b.target_add(y);
+    layout_values(m);
+
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = fn_idx;
+    auto code = JitRunner::compile(m, e, pol, label);
+    expect_true(std::string(label) + " JIT compiles", code && code->compiled());
+    if (!code || !code->compiled()) return;
+
+    const size_t y_off = (size_t)m.val_offset[y.v];
+    int bad = 0;
+    for (double xv : xs) {
+      std::vector<double> vi((size_t)m.n_vals, 0.0), vj;
+      vi[(size_t)m.val_offset[x.v]] = xv;
+      vj = vi;
+      IrFrame fi, fj;
+      fi.vals = vi.data();
+      fi.n_vals = m.n_vals;
+      fi.pool = m.pool.data();
+      fj.vals = vj.data();
+      fj.n_vals = m.n_vals;
+      fj.pool = m.pool.data();
+      const int32_t rci = interpret(m, fn_idx, fi);
+      const int32_t rcj = code->run(m, fn_idx, fj);
+      if (rci != rcj) {
+        ++bad;
+        continue;
+      }
+      const double yi = vi[y_off], yj = vj[y_off];
+      if (rci == 0 && ((!same_bits(fi.lp, fj.lp) && !both_nan(fi.lp, fj.lp)) ||
+                       (!same_bits(yi, yj) && !both_nan(yi, yj)))) {
+        if (bad < 5)
+          std::printf("MISMATCH %s x=%a interp=%a/%a jit=%a/%a\n", label, xv,
+                      fi.lp, yi, fj.lp, yj);
+        ++bad;
+      }
+      if (rci == 0 && u == UnaryOp::Log1p && same_bits(xv, -0.0) &&
+          !same_bits(yj, -0.0)) {
+        if (bad < 5)
+          std::printf("SIGNBIT MISMATCH %s x=-0.0 jit=%a\n", label, yj);
+        ++bad;
+      }
+    }
+    expect_eq(std::string(label) + " interp==JIT bits", (double)bad, 0.0);
+  };
+
+  std::vector<double> exp_xs = {kNaN,
+                                kInf,
+                                -kInf,
+                                0.0,
+                                -0.0,
+                                -700.0,
+                                700.0,
+                                std::nextafter(-700.0, -kInf),
+                                std::nextafter(700.0, kInf),
+                                -708.0,
+                                708.0,
+                                -745.0,
+                                745.0,
+                                kMin,
+                                -kMin,
+                                kDen,
+                                -kDen,
+                                1e-16,
+                                -1e-16,
+                                -0.5,
+                                0.5,
+                                1.0,
+                                -1.0,
+                                kMax,
+                                -kMax};
+  std::vector<double> log1p_xs = {
+      kNaN,
+      kInf,
+      -kInf,
+      0.0,
+      -0.0,
+      -1.0,
+      std::nextafter(-1.0, -kInf),
+      std::nextafter(-1.0, kInf),
+      -1.5,
+      -0.5,
+      block_math::kLog1pTinyMax,
+      -block_math::kLog1pTinyMax,
+      std::nextafter(block_math::kLog1pTinyMax, -kInf),
+      std::nextafter(-block_math::kLog1pTinyMax, kInf),
+      0.5,
+      1.0,
+      std::nextafter(1.0, -kInf),
+      std::nextafter(1.0, kInf),
+      kMin,
+      -kMin,
+      kDen,
+      -kDen,
+      1e-16,
+      -1e-16,
+      0x1.0p-54,
+      -0x1.0p-54,
+      0x1.0p53,
+      1e100,
+      kMax};
+  std::vector<double> log1m_xs = {kNaN,
+                                  kInf,
+                                  -kInf,
+                                  0.0,
+                                  -0.0,
+                                  1.0,
+                                  std::nextafter(1.0, -kInf),
+                                  std::nextafter(1.0, kInf),
+                                  1.5,
+                                  0.5,
+                                  -block_math::kLog1pTinyMax,
+                                  block_math::kLog1pTinyMax,
+                                  -0.5,
+                                  -1.0,
+                                  std::nextafter(-1.0, -kInf),
+                                  std::nextafter(-1.0, kInf),
+                                  kMin,
+                                  -kMin,
+                                  kDen,
+                                  -kDen,
+                                  1e-16,
+                                  -1e-16,
+                                  -0x1.0p53,
+                                  -1e100,
+                                  -kMax};
+
+  uint64_t state = 0x123456789abcdef0ull;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    exp_xs.push_back(1454.0 * u - 745.0);
+    double lx;
+    switch (i & 3) {
+      case 0:
+        lx = -1.0 + std::exp2(53.0 * u - 53.0);
+        break;
+      case 1:
+        lx = (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(60.0 * u - 60.0);
+        break;
+      case 2:
+        lx = 3.0 * u - 1.0;
+        break;
+      default:
+        lx = std::exp2(1000.0 * u);
+        break;
+    }
+    log1p_xs.push_back(lx);
+    log1m_xs.push_back(-lx);
+  }
+
+  check_op("scalar_exp_parity", UnaryOp::Exp, 0, exp_xs);
+  check_op("scalar_log1p_unchecked_parity", UnaryOp::Log1p, 0, log1p_xs);
+  check_op("scalar_log1p_checked_parity", UnaryOp::Log1p, kLog1pChecked,
+           log1p_xs);
+  check_op("scalar_log1m_parity", UnaryOp::Log1m, 0, log1m_xs);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -10946,6 +11126,7 @@ int main() {
       {"sroa_escapes", test_sroa_escapes},
       {"remat_cmp_overwritten_vector", test_remat_cmp_overwritten_vector},
       {"sroa_truncated_index", test_sroa_truncated_index},
+      {"scalar_exp_log1p_jit_parity", test_scalar_exp_log1p_jit_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -253,38 +253,280 @@ OuterValue matrix_in(int64_t r, int64_t c) {
 
 struct Island {
   LowerResult res;
+  LowerResult wa_res;
   std::map<std::string, std::vector<double>> values;
-  // The flat input vector, in the program's input order.
-  // A live-in that the program reads only in a window takes that window
-  // (LowerResult::in_offsets).
+  std::map<std::string, std::pair<int64_t, int64_t>> param_spans;
+  std::vector<std::string> param_order;
+  std::vector<bool> param_active;
+  std::vector<std::string> outs;
+  std::vector<int64_t> out_lens;
+  std::vector<bool> out_is_int;
+  int64_t seed_len = 0;
+
+  // The flat input vector, in parameter declaration order.
   std::vector<double> inputs() const {
     std::vector<double> in;
-    for (size_t k = 0; k < res.program->ins.size(); ++k) {
-      const LiveIn& li = res.program->ins[k];
-      const auto& v = values.at(li.name);
-      const int64_t at = k < res.in_offsets.size() ? res.in_offsets[k] : 0;
-      in.insert(in.end(), v.begin() + at, v.begin() + at + li.len);
+    for (const std::string& name : param_order) {
+      const auto& v = values.at(name);
+      in.insert(in.end(), v.begin(), v.end());
     }
     return in;
   }
 };
 
+inline mir::Stmt make_param_read(const std::string& name,
+                                 const OuterValue& ov) {
+  const std::string base = ov.kind == ViewKind::Matrix      ? "SMatrix"
+                           : ov.kind == ViewKind::Vector    ? "SVector"
+                           : ov.kind == ViewKind::RowVector ? "SRowVector"
+                                                            : "SReal";
+  mir::Stmt st = decl(name, base);
+  mir::Transform rt;
+  rt.kind = mir::Transform::Identity;
+  st.read_transform = rt;
+  return st;
+}
+
+inline mir::Expr var_for_outer(const std::string& name, const OuterValue& ov) {
+  UnsizedView uv;
+  uv.leaf = ov.is_int                        ? mir::UnsizedLeaf::Int
+            : ov.kind == ViewKind::Matrix    ? mir::UnsizedLeaf::Matrix
+            : ov.kind == ViewKind::Vector    ? mir::UnsizedLeaf::Vector
+            : ov.kind == ViewKind::RowVector ? mir::UnsizedLeaf::RowVector
+                                             : mir::UnsizedLeaf::Real;
+  uv.depth = ov.kind == ViewKind::Array ? ov.dims.size() : 0;
+  return var(name, uv, !ov.static_var);
+}
+
+inline mir::Stmt make_write_param(const std::string& name,
+                                  const OuterValue& ov) {
+  mir::Stmt st = internal("FnWriteParam", {var_for_outer(name, ov)});
+  st.raw = name;
+  return st;
+}
+
+inline void append_seed_target(std::vector<mir::Stmt>& body,
+                               const std::string& out_name,
+                               const std::string& seed_name,
+                               const OuterValue& ov) {
+  if (ov.is_int || ov.len == 0) return;
+  mir::Expr a = var_for_outer(out_name, ov);
+  mir::Expr b = var_for_outer(seed_name, ov);
+  mir::Expr term =
+      ov.kind == ViewKind::Flat
+          ? mul(a, b, kReal)
+          : fun("dot_product",
+                {fun("to_vector", {a}, kVec), fun("to_vector", {b}, kVec)},
+                kReal);
+  if (ov.kind == ViewKind::Flat) {
+    body.push_back(
+        if_(cmp("NEquals__", b, lit_int(0)), {target(std::move(term))}));
+  } else {
+    body.push_back(target(std::move(term)));
+  }
+}
+
+inline std::set<std::string> stmt_assigned_names(
+    const std::vector<mir::Stmt>& body) {
+  std::set<std::string> out;
+  std::function<void(const mir::Stmt&)> walk = [&](const mir::Stmt& st) {
+    if (st.kind == mir::Stmt::Assignment) out.insert(st.lhs);
+    for (const auto& ch : st.body) walk(ch);
+  };
+  for (const auto& st : body) walk(st);
+  return out;
+}
+
+inline Island lower_model_body(
+    const std::vector<mir::Stmt>& body,
+    const std::map<std::string, OuterValue>& ext,
+    const std::map<std::string, std::vector<double>>& values,
+    const std::vector<std::string>& outs, const FunMap* funs,
+    const ModelPasses& passes,
+    const std::map<std::string, std::vector<long>>& ints = {},
+    std::function<bool(const mir::Expr&, std::vector<long>*,
+                       std::vector<int64_t>*)>
+        extra_extern_ints = nullptr,
+    std::function<bool(const mir::Expr&, long*)> extra_extern_int = nullptr) {
+  Island is;
+  is.values = values;
+  is.outs = outs;
+  const std::set<std::string> written = stmt_assigned_names(body);
+  const std::set<std::string> out_set(outs.begin(), outs.end());
+
+  std::vector<mir::Stmt> full_body, wa_body;
+  std::map<std::string, ParamRead> param_reads, wa_reads;
+  int64_t off = 0, wa_off = 0;
+  std::map<std::string, std::vector<double>> data_vals;
+  std::map<std::string, OuterValue> data_views;
+  std::map<std::string, std::vector<long>> int_vals = ints;
+
+  for (const auto& [name, ov] : ext) {
+    const bool mutated = written.count(name) != 0 || out_set.count(name) != 0;
+    if (ov.is_int && !mutated) {
+      // Explicit compile-time ints stay on extern_int(s); dynamic int_in()
+      // values pass through kParamsIn via to_int() so tests can vary them.
+      if (ints.count(name)) continue;
+      const std::string rname = "__pwc_int_" + name;
+      OuterValue rv;
+      rv.active = false;
+      rv.static_var = false;
+      ParamRead pr;
+      pr.offset = off;
+      pr.raw_len = 1;
+      pr.con = rv;
+      param_reads[rname] = pr;
+      is.param_spans[name] = {off, 1};
+      is.param_order.push_back(name);
+      is.param_active.push_back(false);
+      full_body.push_back(make_param_read(rname, rv));
+      full_body.push_back(decl(name, "SInt"));
+      full_body.push_back(assign(name, fun("to_int", {var(rname)}, kInt)));
+      off += 1;
+
+      ParamRead wpr = pr;
+      wpr.offset = wa_off;
+      wa_reads[rname] = wpr;
+      wa_body.push_back(make_param_read(rname, rv));
+      wa_body.push_back(decl(name, "SInt"));
+      wa_body.push_back(assign(name, fun("to_int", {var(rname)}, kInt)));
+      wa_off += 1;
+      continue;
+    }
+    if (!ov.active && !ov.is_int && !mutated && values.count(name)) {
+      data_views[name] = ov;
+      data_vals[name] = values.at(name);
+      continue;
+    }
+    if (ov.is_int) {
+      mir::Stmt d = decl(name, "SInt");
+      full_body.push_back(d);
+      wa_body.push_back(d);
+      if (values.count(name) && !values.at(name).empty()) {
+        mir::Stmt as = assign(name, lit_int((long)values.at(name)[0]));
+        full_body.push_back(as);
+        wa_body.push_back(as);
+      }
+      continue;
+    }
+    const int64_t len = ov.kind == ViewKind::Flat ? 1 : ov.len;
+    ParamRead pr;
+    pr.offset = off;
+    pr.raw_len = len;
+    pr.con = ov;
+    param_reads[name] = pr;
+    is.param_spans[name] = {off, len};
+    is.param_order.push_back(name);
+    for (int64_t k = 0; k < len; ++k) is.param_active.push_back(ov.active);
+    full_body.push_back(make_param_read(name, ov));
+    off += len;
+
+    ParamRead wpr = pr;
+    wpr.offset = wa_off;
+    wa_reads[name] = wpr;
+    wa_body.push_back(make_param_read(name, ov));
+    wa_off += len;
+  }
+
+  for (const mir::Stmt& st : body) {
+    full_body.push_back(st);
+    wa_body.push_back(st);
+  }
+
+  for (size_t k = 0; k < outs.size(); ++k) {
+    const std::string& name = outs[k];
+    const auto it = ext.find(name);
+    if (it == ext.end()) continue;
+    const OuterValue& ov = it->second;
+    const int64_t len = ov.kind == ViewKind::Flat ? 1 : ov.len;
+    is.out_lens.push_back(len);
+    is.out_is_int.push_back(ov.is_int);
+    wa_body.push_back(make_write_param(name, ov));
+    if (!ov.is_int && len > 0) {
+      const std::string sname = "__pwc_seed_" + std::to_string(k);
+      ParamRead spr;
+      spr.offset = off;
+      spr.raw_len = len;
+      spr.con = ov;
+      spr.con.active = true;
+      spr.con.static_var = true;
+      param_reads[sname] = spr;
+      full_body.insert(full_body.begin(), make_param_read(sname, ov));
+      append_seed_target(full_body, name, sname, ov);
+      off += len;
+      is.seed_len += len;
+    }
+  }
+
+  ModelLowerOptions o;
+  o.funs = funs;
+  o.params_len = off;
+  o.read_param = [&param_reads](const mir::Stmt& st, ParamRead* pr) {
+    auto it = param_reads.find(st.decl_id);
+    if (it == param_reads.end()) return false;
+    *pr = it->second;
+    return true;
+  };
+  o.bind_data = [&data_views, &data_vals](const std::string& name,
+                                          OuterValue* ov,
+                                          std::vector<double>* vals) {
+    auto it = data_views.find(name);
+    if (it == data_views.end()) return false;
+    *ov = it->second;
+    *vals = data_vals.at(name);
+    return true;
+  };
+  o.extern_int = [&int_vals, &extra_extern_int](const mir::Expr& e, long* out) {
+    if (extra_extern_int && extra_extern_int(e, out)) return true;
+    if (e.kind == mir::Expr::Var) {
+      auto it = int_vals.find(e.name);
+      if (it != int_vals.end() && it->second.size() == 1) {
+        *out = it->second[0];
+        return true;
+      }
+    }
+    return false;
+  };
+  o.extern_ints = [&int_vals, &extra_extern_ints](const mir::Expr& e,
+                                                  std::vector<long>* vals,
+                                                  std::vector<int64_t>* dims) {
+    if (extra_extern_ints && extra_extern_ints(e, vals, dims)) return true;
+    if (e.kind == mir::Expr::Var) {
+      auto it = int_vals.find(e.name);
+      if (it != int_vals.end()) {
+        *vals = it->second;
+        *dims = {(int64_t)it->second.size()};
+        return true;
+      }
+    }
+    return false;
+  };
+  is.res = lower_mir_model(full_body, o, passes);
+
+  if (!outs.empty()) {
+    ModelLowerOptions wo = o;
+    wo.in_write_array = true;
+    wo.write_columns = true;
+    wo.params_len = wa_off;
+    wo.read_param = [&wa_reads](const mir::Stmt& st, ParamRead* pr) {
+      auto it = wa_reads.find(st.decl_id);
+      if (it == wa_reads.end()) return false;
+      *pr = it->second;
+      return true;
+    };
+    ModelPasses wp;
+    wp.enabled = false;
+    is.wa_res = lower_mir_model(wa_body, wo, wp);
+  }
+  return is;
+}
+
 Island lower(const Stmt& s, const std::map<std::string, OuterValue>& ext,
              const std::map<std::string, std::vector<double>>& values,
              std::vector<std::string> outs, const FunMap* funs = nullptr) {
-  MirIslandOptions o;
-  o.funs = funs;
-  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
-    auto it = ext.find(name);
-    if (it == ext.end()) return false;
-    *ov = it->second;
-    return true;
-  };
-  o.live_out_names = std::move(outs);
-  Island is;
-  is.res = lower_mir_island(&s, nullptr, o);
-  is.values = values;
-  return is;
+  ModelPasses passes;
+  passes.enabled = false;
+  return lower_model_body({s}, ext, values, outs, funs, passes);
 }
 
 bool lowered(const std::string& what, const Island& is) {
@@ -308,18 +550,57 @@ struct Run {
   std::vector<double> grad;
 };
 Run run(const Island& is, const std::vector<double>& in,
-        const std::vector<double>& w) {
-  StanLirRunner r(is.res.program, false);
+        const std::vector<double>& w, bool native = false,
+        Engine* eng_out = nullptr) {
   Run res;
-  res.out.assign((size_t)is.res.program->n_outputs(), 0.0);
-  res.lp = r.forward(in.data(), res.out.data());
-  res.grad.assign(in.size(), 0.0);
-  r.reverse(w.data(), 1.0, res.grad.data());
+  if (!is.outs.empty() && is.wa_res.ok) {
+    StanLirRunner wr(is.wa_res.program, native);
+    res.out.assign((size_t)is.wa_res.program->n_outputs(), 0.0);
+    wr.forward_values(in.data(), res.out.data());
+  } else if (!is.outs.empty() && is.seed_len == (int64_t)is.outs.size()) {
+    StanLirRunner wr(is.res.program, native);
+    std::vector<double> tmp_out((size_t)is.res.program->n_outputs(), 0.0);
+    res.out.assign(is.outs.size(), 0.0);
+    for (size_t k = 0; k < is.outs.size(); ++k) {
+      std::vector<double> unit_in = in;
+      unit_in.resize(in.size() + (size_t)is.seed_len, 0.0);
+      unit_in[in.size() + k] = 1.0;
+      res.out[k] = wr.forward_values(unit_in.data(), tmp_out.data());
+    }
+  }
+  StanLirRunner r(is.res.program, native);
+  std::vector<double> full_in = in;
+  if (is.seed_len > 0) {
+    full_in.insert(full_in.end(), w.begin(), w.end());
+    if ((int64_t)w.size() < is.seed_len)
+      full_in.resize(in.size() + (size_t)is.seed_len, 0.0);
+  }
+  std::vector<double> out((size_t)is.res.program->n_outputs(), 0.0);
+  const double seeded_lp = r.forward(full_in.data(), out.data());
+  if (eng_out) *eng_out = r.engine();
+  std::vector<double> full_grad(full_in.size(), 0.0);
+  r.reverse(nullptr, 1.0, full_grad.data());
+  res.grad.assign(full_grad.begin(), full_grad.begin() + (ptrdiff_t)in.size());
+  if (is.seed_len > 0) {
+    bool any_nonzero = false;
+    for (double wk : w) any_nonzero = any_nonzero || wk != 0.0;
+    if (any_nonzero) {
+      std::vector<double> zero_in = in;
+      zero_in.resize(in.size() + (size_t)is.seed_len, 0.0);
+      res.lp = r.forward_values(zero_in.data(), out.data());
+    } else {
+      res.lp = seeded_lp;
+    }
+  } else {
+    res.lp = seeded_lp;
+  }
   return res;
 }
 
 // The gradient entry of the input `name` (its first element).
 double grad_of(const Island& is, const Run& r, const std::string& name) {
+  auto it = is.param_spans.find(name);
+  if (it != is.param_spans.end()) return r.grad[(size_t)it->second.first];
   size_t at = 0;
   for (const LiveIn& li : is.res.program->ins) {
     if (li.name == name) return r.grad[at];
@@ -334,10 +615,14 @@ double grad_of(const Island& is, const Run& r, const std::string& name) {
 double objective(const Island& is, const std::vector<double>& in,
                  const std::vector<double>& w) {
   StanLirRunner r(is.res.program, false);
+  std::vector<double> full_in = in;
+  if (is.seed_len > 0) {
+    full_in.insert(full_in.end(), w.begin(), w.end());
+    if ((int64_t)w.size() < is.seed_len)
+      full_in.resize(in.size() + (size_t)is.seed_len, 0.0);
+  }
   std::vector<double> out((size_t)is.res.program->n_outputs());
-  double lp = r.forward_values(in.data(), out.data());
-  for (size_t k = 0; k < out.size(); ++k) lp += w[k] * out[k];
-  return lp;
+  return r.forward_values(full_in.data(), out.data());
 }
 
 void check_fd(const std::string& what, const Island& is,
@@ -345,17 +630,10 @@ void check_fd(const std::string& what, const Island& is,
               double rtol = 1e-6) {
   const Run r = run(is, in, w);
   for (size_t k = 0; k < in.size(); ++k) {
-    if (!is.res.program->ins.empty()) {
-      // Inactive inputs (integers, data) get no derivative.
-      size_t at = 0, i = 0;
-      while (i < is.res.program->ins.size() &&
-             at + (size_t)is.res.program->ins[i].len <= k)
-        at += (size_t)is.res.program->ins[i++].len;
-      if (i < is.res.program->ins.size() && !is.res.program->ins[i].active) {
-        expect_eq(what + " inactive grad[" + std::to_string(k) + "]",
-                  r.grad[k] + 0.0, 0.0);
-        continue;
-      }
+    if (k < is.param_active.size() && !is.param_active[k]) {
+      expect_eq(what + " inactive grad[" + std::to_string(k) + "]",
+                r.grad[k] + 0.0, 0.0);
+      continue;
     }
     const double h = 1e-6 * std::max(1.0, std::fabs(in[k]));
     std::vector<double> hi = in, lo = in;
@@ -412,8 +690,7 @@ void test_loops() {
       close("for_known grad", grad_of(is, r, "x"), 15.0);
     }
   }
-  // Nested loops with known bounds unroll until the module passes the op
-  // budget; past it the island is lowered again with its loops rolled.
+  // Nested loops with known bounds stay rolled in lower_mir_model.
   for (long n : {20L, 200L}) {
     Stmt s = block(
         {assign("s", lit_real(0)),
@@ -432,7 +709,7 @@ void test_loops() {
       fors += m.op(OpId{oi}).kind == OpKind::For;
     expect_true(what + ": " + std::to_string(m.num_ops()) + " ops, " +
                     std::to_string(fors) + " For",
-                n == 20 ? fors == 0 : fors > 0 && m.num_ops() < 1000);
+                fors > 0 && m.num_ops() < 1000);
     const double tri = n * (n + 1) / 2.0;
     const Run r = run(is, is.inputs(), {1.0});
     close(what + " value", r.out[0], 1.5 * tri * tri);
@@ -470,9 +747,8 @@ void test_loops() {
       if (!lowered("while", is)) return;
       const Run r = run(is, is.inputs(), {1.0});
       close("while value", r.out[0], c.y);
-      for (size_t k = 0; k < is.res.program->ins.size(); ++k)
-        close("while grad " + is.res.program->ins[k].name, r.grad[k],
-              is.res.program->ins[k].name == "x" ? c.dx : c.dy0);
+      close("while grad x", grad_of(is, r, "x"), c.dx);
+      close("while grad y", grad_of(is, r, "y"), c.dy0);
       check_fd("while", is, is.inputs(), {1.0});
     }
   }
@@ -515,13 +791,25 @@ void test_model_loop_refusal_no_tls() {
     return e;
   };
   auto make_x_opts = []() {
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name != "x") return false;
-      *ov = scalar_in();
+    ModelLowerOptions o;
+    o.params_len = 1;
+    o.read_param = [](const mir::Stmt& st, ParamRead* pr) {
+      if (st.decl_id != "x") return false;
+      pr->offset = 0;
+      pr->raw_len = 1;
+      pr->con = scalar_in();
       return true;
     };
     return o;
+  };
+  auto with_x = [](std::vector<Stmt> body) {
+    body.insert(body.begin(), make_param_read("x", scalar_in()));
+    return body;
+  };
+  auto lower_x = [&](const std::vector<Stmt>& body, const ModelPasses& passes,
+                     const FunMap* funs = nullptr, double xval = 0.0) {
+    return lower_model_body(body, {{"x", scalar_in()}}, {{"x", {xval}}}, {},
+                            funs, passes);
   };
   auto count_fors = [](const Module& m) {
     size_t fors = 0;
@@ -547,9 +835,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(make_nested_int_loop(), make_x_opts(), passes);
-    is.values = {{"x", {0.7}}};
+    Island is = lower_x(make_nested_int_loop(), passes, nullptr, 0.7);
     if (lowered("nested int-loop refusal", is)) {
       const size_t fors = count_fors(*is.res.program->module);
       expect_true("nested int-loop keeps outer For rolled", fors >= 1);
@@ -574,9 +860,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(make_version_stmt(), make_x_opts(), passes);
-    is.values = {{"x", {0.5}}};
+    Island is = lower_x(make_version_stmt(), passes, nullptr, 0.5);
     if (lowered("version_stmt in rolled loop", is)) {
       const size_t fors = count_fors(*is.res.program->module);
       expect_true("version_stmt keeps outer For rolled", fors >= 1);
@@ -604,9 +888,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(make_outer_int_loop(), make_x_opts(), passes);
-    is.values = {{"x", {0.4}}};
+    Island is = lower_x(make_outer_int_loop(), passes, nullptr, 0.4);
     if (lowered("outer int-loop refusal", is)) {
       const size_t fors = count_fors(*is.res.program->module);
       expect_true("outer int-loop unrolled", fors == 0);
@@ -642,9 +924,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(make_multi_local_retry(), make_x_opts(), passes);
-    is.values = {{"x", {0.5}}};
+    Island is = lower_x(make_multi_local_retry(), passes, nullptr, 0.5);
     if (lowered("multi local retry from one snapshot", is)) {
       const size_t fors = count_fors(*is.res.program->module);
       expect_true("multi local retry keeps outer For rolled", fors >= 1);
@@ -687,11 +967,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    MirIslandOptions o = make_x_opts();
-    o.funs = &helper_funs;
-    Island is;
-    is.res = lower_mir_model(make_repeated_callee(), o, passes);
-    is.values = {{"x", {0.6}}};
+    Island is = lower_x(make_repeated_callee(), passes, &helper_funs, 0.6);
     if (lowered("repeated callee across snapshot boundary", is)) {
       const Module& m = *is.res.program->module;
       std::vector<OpId> fn_fors;
@@ -744,9 +1020,7 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(make_while_in_for(), make_x_opts(), passes);
-    is.values = {{"x", {0.3}}};
+    Island is = lower_x(make_while_in_for(), passes, nullptr, 0.3);
     if (lowered("while_loop version_stmt inside rolled for", is)) {
       expect_true("while_loop version_stmt avoids whole-model restart",
                   is.res.restarts == 0);
@@ -789,13 +1063,9 @@ void test_model_loop_refusal_no_tls() {
   {
     ModelPasses passes;
     passes.enabled = false;
-    MirIslandOptions o = make_x_opts();
-    o.funs = &rec_funs;
     std::vector<Stmt> body = {target(fun("rec_loop", {var("x"), lit_int(1)},
                                          kReal, Expr::Lib::UserDefined))};
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
-    is.values = {{"x", {0.4}}};
+    Island is = lower_x(body, passes, &rec_funs, 0.4);
     if (lowered("recursive active self loop refusal", is)) {
       // Inner recursive occurrence of `self` declines local retry because an
       // earlier occurrence is active on stmt_stack_; the outermost `self`
@@ -821,29 +1091,30 @@ void test_model_loop_refusal_no_tls() {
     workers.emplace_back([&, tid]() {
       ModelPasses passes;
       passes.enabled = false;
-      MirIslandOptions o = make_x_opts();
+      ModelLowerOptions o = make_x_opts();
       o.funs = &helper_funs;
       for (int iter = 0; iter < 24; ++iter) {
         const int mode = (tid + iter) % 6;
         if (mode == 0) {
-          auto res = lower_mir_model(make_nested_int_loop(), o, passes);
+          auto res = lower_mir_model(with_x(make_nested_int_loop()), o, passes);
           if (!res.ok || count_fors(*res.program->module) < 1) ++thread_errors;
         } else if (mode == 1) {
-          auto res = lower_mir_model(make_multi_local_retry(), o, passes);
+          auto res =
+              lower_mir_model(with_x(make_multi_local_retry()), o, passes);
           if (!res.ok || count_fors(*res.program->module) < 1) ++thread_errors;
         } else if (mode == 2) {
-          auto res = lower_mir_model(make_repeated_callee(), o, passes);
+          auto res = lower_mir_model(with_x(make_repeated_callee()), o, passes);
           if (!res.ok) ++thread_errors;
         } else if (mode == 3) {
-          auto res = lower_mir_model(make_while_in_for(), o, passes);
+          auto res = lower_mir_model(with_x(make_while_in_for()), o, passes);
           if (!res.ok) ++thread_errors;
         } else if (mode == 4) {
-          auto res = lower_mir_model(make_outer_int_loop(), o, passes);
+          auto res = lower_mir_model(with_x(make_outer_int_loop()), o, passes);
           if (!res.ok || count_fors(*res.program->module) != 0) ++thread_errors;
         } else {
           // Genuine refusal unwinding through an active rolled loop.
-          std::vector<Stmt> bad = {for_("i", lit_int(1), lit_int(3),
-                                        {assign("no_such_var", var("x"))})};
+          std::vector<Stmt> bad = with_x({for_(
+              "i", lit_int(1), lit_int(3), {assign("no_such_var", var("x"))})});
           auto res = lower_mir_model(bad, o, passes);
           if (res.ok) ++thread_errors;
         }
@@ -874,9 +1145,7 @@ void test_break_continue() {
     if (!lowered(what, is)) return;
     const Run r = run(is, is.inputs(), {1.0});
     close(what + " value", r.out[0], 6.0);
-    for (size_t k = 0; k < is.res.program->ins.size(); ++k)
-      if (is.res.program->ins[k].name == "x")
-        close(what + " grad", r.grad[k], 3.0);
+    close(what + " grad", grad_of(is, r, "x"), 3.0);
     check_fd(what, is, is.inputs(), {1.0});
   }
   // for (i in 1:N) { if (x * i > 5) continue; s = s + x * i; }
@@ -1014,8 +1283,9 @@ void test_indexing() {
   close("indexing b", r.out[1], 1 + 2 * 1 + 3 * 2);
   check_fd("indexing", is, is.inputs(), {1.0, 1.0});
   // A runtime index out of range throws Stan's out_of_range.
-  Island bad = is;
-  bad.values["k"] = {5};
+  auto bad_vals = vals;
+  bad_vals["k"] = {5};
+  Island bad = lower(s, ext, bad_vals, {"a", "b"});
   expect_true("index out of range", throws<std::out_of_range>([&] {
                 run(bad, bad.inputs(), {1.0, 1.0});
               }));
@@ -1048,14 +1318,18 @@ void test_chained_single_index() {
   if (!lowered("chained index", chained) || !lowered("flat index", flat))
     return;
   int gathers = 0;
-  for (uint32_t oi = 0; oi < chained.res.program->module->num_ops(); ++oi)
-    gathers += chained.res.program->module->op(OpId{oi}).kind == OpKind::Gather;
+  for (uint32_t oi = 0; oi < chained.res.program->module->num_ops(); ++oi) {
+    const ir::Op op = chained.res.program->module->op(OpId{oi});
+    if (op.kind == OpKind::Gather && !(op.law & ir::kGatherRun)) ++gathers;
+  }
   expect_eq("chained index: no row gather", gathers, 0);
   const Run r = run(chained, chained.inputs(), {1.0});
   close("chained index value", r.out[0], 36);
   check_fd("chained index", chained, chained.inputs(), {1.0});
-  const auto message = [](Island is, const char* name, double v) {
-    is.values[name] = {v};
+  const auto message = [&](bool ch, const char* name, double v) {
+    auto bv = vals;
+    bv[name] = {v};
+    Island is = lower(read(ch), ext, bv, {"a"});
     try {
       run(is, is.inputs(), {1.0});
     } catch (const std::out_of_range& e) {
@@ -1067,9 +1341,9 @@ void test_chained_single_index() {
   };
   for (const auto& [name, v] : std::vector<std::pair<const char*, double>>{
            {"k", 3}, {"k", 0}, {"j", 4}, {"j", 0}}) {
-    const std::string got = message(chained, name, v);
+    const std::string got = message(true, name, v);
     expect_true(std::string("chained index error: ") + got,
-                got == message(flat, name, v) && got != "no exception");
+                got == message(false, name, v) && got != "no exception");
   }
 }
 
@@ -1149,12 +1423,9 @@ void test_checks_and_matrix_functions() {
   close("target", r.lp, 2.0 * 179.0);
   check_fd("checks and matrix functions", is, is.inputs(), {1.0, 1.0});
   std::vector<double> in = is.inputs();
-  in[0] = -1.0;
-  StanLirRunner runner(is.res.program, false);
-  std::vector<double> out(2);
+  in[(size_t)is.param_spans.at("x").first] = -1.0;
   expect_true("FnCheck rejects a negative x",
-              throws<std::domain_error>(
-                  [&] { runner.forward(in.data(), out.data()); }, "x"));
+              throws<std::domain_error>([&] { run(is, in, {1.0, 1.0}); }, "x"));
 }
 
 Stmt fn_check(mir::Transform::Kind kind, std::vector<Expr> args,
@@ -1238,18 +1509,11 @@ void test_more_checks_and_kernels() {
   for (double b : big) sum_big += b;
   close("scalar times vector", r.out[2], 0.5 * sum_big, 1e-14);
   check_fd("more checks and kernels", is, is.inputs(), {1.0, 1.0, 1.0});
-  StanLirRunner runner(is.res.program, false);
-  std::vector<double> out(3);
   {
     std::vector<double> in = is.inputs();
-    int64_t at = 0;
-    for (const LiveIn& li : is.res.program->ins) {
-      if (li.name == "x") break;
-      at += li.len;
-    }
-    in[(size_t)at] = 2.0;
+    in[(size_t)is.param_spans.at("x").first] = 2.0;
     expect_true("upper bound rejects x > 1", throws<std::domain_error>([&] {
-                  runner.forward(in.data(), out.data());
+                  run(is, in, {1.0, 1.0, 1.0});
                 }));
   }
   Island simplex =
@@ -1281,6 +1545,7 @@ void test_more_checks_and_kernels() {
   if (!lowered("check_matching_dims of different sizes", mismatch)) return;
   StanLirRunner bad(mismatch.res.program, false);
   std::vector<double> in((size_t)mismatch.res.program->n_inputs(), 0.25);
+  std::vector<double> out((size_t)mismatch.res.program->n_outputs(), 0.0);
   expect_true("check_matching_dims rejects different sizes",
               throws<std::invalid_argument>(
                   [&] { bad.forward(in.data(), out.data()); }) ||
@@ -1295,13 +1560,16 @@ void test_dot_self_variant() {
   Stmt s = block(
       {assign("d", fun("dot_self", {var("v", kVec)})),
        assign("e", fun("dot_product", {var("v", kVec), var("w", kVec)}))});
-  Island is =
-      lower(s,
-            {{"v", vector_in(3)},
-             {"w", vector_in(3)},
-             {"d", scalar_in()},
-             {"e", scalar_in()}},
-            {{"v", {0.5, -1.25, 2.0}}, {"w", {1.0, 2.0, 3.0}}}, {"d", "e"});
+  Island is = lower(s,
+                    {{"v", vector_in(3)},
+                     {"w", vector_in(3)},
+                     {"d", scalar_in()},
+                     {"e", scalar_in()}},
+                    {{"v", {0.5, -1.25, 2.0}},
+                     {"w", {1.0, 2.0, 3.0}},
+                     {"d", {0.0}},
+                     {"e", {0.0}}},
+                    {"d", "e"});
   if (!lowered("dot_self", is)) return;
   int self = 0, pair = 0;
   for (const KernelSite& site : is.res.program->module->sites) {
@@ -1344,25 +1612,31 @@ void test_static_var() {
   expect_true("fmax lowered", found);
   const Run r = run(is, is.inputs(), {1.0, 1.0});
   // fmax(1, 1) with x the only var: the tie sends the adjoint to x.
-  for (size_t k = 0; k < is.res.program->ins.size(); ++k) {
-    const std::string& n = is.res.program->ins[k].name;
-    if (n == "x") close("fmax tie grad + q", r.grad[k], 1.0 + 4.0);
-    if (n == "q") expect_eq("inactive live-in grad", r.grad[k] + 0.0, 0.0);
-  }
+  close("fmax tie grad + q", grad_of(is, r, "x"), 1.0 + 4.0);
   const Function& plain = m.functions[is.res.program->plain_fn];
-  for (size_t k = 0; k < is.res.program->ins.size(); ++k)
-    if (is.res.program->ins[k].name == "q") {
-      const Type& t = m.type(plain.params[k]);
-      expect_true("inactive param keeps kStaticVar", t.has(kStaticVar));
-      expect_true("inactive param has no adjoint", !t.has(kNeedsAdjoint));
-    }
+  expect_true("params keep kStaticVar",
+              m.type(plain.params[0]).has(kStaticVar));
+  // An inactive parameter with kStaticVar keeps kStaticVar across activity
+  // analysis without receiving kNeedsAdjoint.
+  {
+    Module m2;
+    Builder b2(m2);
+    const uint32_t f2 = b2.begin_function(FunctionRole::LogProb);
+    const ValueId x2 = b2.param(Type::scalar(), true, true);
+    const ValueId q2 = b2.param(Type::scalar(), true, false);
+    b2.set_results({b2.binary(BinaryOp::Mul, q2, x2)});
+    compute_activity(m2, f2);
+    const Type& qt = m2.type(m2.functions[f2].params[1]);
+    expect_true("inactive param keeps kStaticVar", qt.has(kStaticVar));
+    expect_true("inactive param has no adjoint", !qt.has(kNeedsAdjoint));
+  }
 }
 
 void test_refusals() {
-  // target() is outside the covered language: the caller keeps its path.
+  // target() works in whole-model scope; rng inside log_prob is refused.
   Stmt s = block({assign("y", fun("target", {}))});
   Island is = lower(s, {{"y", scalar_in()}}, {{"y", {0}}}, {"y"});
-  expect_true("target() refused", !is.res.ok && !is.res.why.empty());
+  expect_true("target() compiles in model", is.res.ok);
   Stmt r = block({assign("y", fun("normal_rng", {lit_real(0), lit_real(1)}))});
   r.body[0].rhs.fn_suffix = mir::FnSuffix::Rng;
   Island rng = lower(r, {{"y", scalar_in()}}, {{"y", {0}}}, {"y"});
@@ -1379,7 +1653,8 @@ void test_reads_before_write() {
     Island is = lower(*st, {{"x", scalar_in()}, {"s", scalar_in()}},
                       {{"x", {0.25}}, {"s", {4.0}}}, {"s"});
     if (!lowered("reads_before_write", is)) return;
-    expect_true("s is a live-in", is.res.program->ins.size() == 2);
+    expect_true("s is a live-in", is.param_spans.count("s") == 1 &&
+                                      is.param_spans.count("x") == 1);
     const Run r = run(is, is.inputs(), {1.0});
     close("s + x value", r.out[0], 4.0 + n * 0.25);
     close("s + x grad s", grad_of(is, r, "s"), 1.0);
@@ -1533,17 +1808,22 @@ void test_lgamma_bits() {
     if (native && !jit_available()) break;
     if (native) test_setenv("STANLI_JIT_FORCE", "1");
     const std::string tag = native ? " native" : " interp";
-    const auto eval = [&](const Island& is, const std::vector<double>& in,
+    const auto eval = [&](const Island& is, const std::vector<double>& xvals,
                           std::vector<double>* out, std::vector<double>* g) {
-      StanLirRunner r(is.res.program, native != 0);
-      out->assign((size_t)is.res.program->n_outputs(), 0.0);
-      r.forward(in.data(), out->data());
-      const std::vector<double> seed(out->size(), 1.0);
-      g->assign(in.size(), 0.0);
-      r.reverse(seed.data(), 0.0, g->data());
+      std::vector<double> in = is.inputs();
+      const auto sp = is.param_spans.count("v") ? is.param_spans.at("v")
+                                                : is.param_spans.at("x");
+      for (size_t k = 0; k < xvals.size(); ++k)
+        in[(size_t)sp.first + k] = xvals[k];
+      const std::vector<double> seed((size_t)is.seed_len, 1.0);
+      Engine eng = Engine::Interp;
+      const Run r = run(is, in, seed, native != 0, &eng);
+      *out = r.out;
+      g->assign(r.grad.begin() + sp.first,
+                r.grad.begin() + sp.first + sp.second);
       if (native)
         expect_true("lgamma" + tag + " runs generated code",
-                    r.engine() == Engine::Native);
+                    eng == Engine::Native);
     };
     std::vector<double> out, g;
     eval(vec, xs, &out, &g);
@@ -1619,15 +1899,10 @@ void test_transforms_extrema() {
   close("lower_bound jacobian", r.lp, 0.4);
   close("max value", r.out[1], 3);
   // The tie sends the adjoint to the first maximum.
-  size_t at = 0;
-  for (const LiveIn& li : is.res.program->ins) {
-    if (li.name == "v") {
-      expect_eq("max grad v[1]", r.grad[at + 0] + 0.0, 0.0);
-      expect_eq("max grad v[2]", r.grad[at + 1], 1.0);
-      expect_eq("max grad v[3]", r.grad[at + 2] + 0.0, 0.0);
-    }
-    at += (size_t)li.len;
-  }
+  const size_t at = (size_t)is.param_spans.at("v").first;
+  expect_eq("max grad v[1]", r.grad[at + 0] + 0.0, 0.0);
+  expect_eq("max grad v[2]", r.grad[at + 1], 1.0);
+  expect_eq("max grad v[3]", r.grad[at + 2] + 0.0, 0.0);
   close("lower_bound grad x", grad_of(is, r, "x"), std::exp(0.4) + 1.0);
 }
 
@@ -2661,26 +2936,33 @@ void test_reentrant_runners() {
                     {{"x", {0}}, {"y", {0}}}, {"y"});
   if (!lowered("reentrant", is)) return;
   StanLirRunner a(is.res.program, false), b(is.res.program, false);
-  double xa = 0.5, xb = 1.5, ya = 0, yb = 0, ga = 0, gb = 0;
-  const double seed = 1.0;
-  a.forward(&xa, &ya);
-  b.forward(&xb, &yb);
-  double bad = -1, ybad = 0;
+  StanLirRunner wa(is.wa_res.program, false), wb(is.wa_res.program, false);
+  const std::vector<double> xa{0.5, 0.0, 1.0}, xb{1.5, 0.0, 1.0};
+  const std::vector<double> bad{-1.0, 0.0, 1.0}, xc{2.0, 0.0, 1.0};
+  std::vector<double> oa((size_t)is.res.program->n_outputs()),
+      ob((size_t)is.res.program->n_outputs()), ga(xa.size()), gb(xb.size());
+  double ya = 0, yb = 0, ybad = 0, yc = 0;
+  a.forward(xa.data(), oa.data());
+  wa.forward_values(xa.data(), &ya);
+  b.forward(xb.data(), ob.data());
+  wb.forward_values(xb.data(), &yb);
   StanLirRunner c(is.res.program, false);
-  expect_true(
-      "nested activation throws",
-      throws<std::domain_error>([&] { c.forward(&bad, &ybad); }, "negative"));
-  b.reverse(&seed, 0.0, &gb);
-  a.reverse(&seed, 0.0, &ga);
+  std::vector<double> oc((size_t)is.res.program->n_outputs()), gc(xc.size());
+  expect_true("nested activation throws",
+              throws<std::domain_error>(
+                  [&] { c.forward(bad.data(), oc.data()); }, "negative"));
+  b.reverse(nullptr, 1.0, gb.data());
+  a.reverse(nullptr, 1.0, ga.data());
   close("runner a value", ya, 0.5 * std::exp(0.5));
   close("runner b value", yb, 1.5 * std::exp(1.5));
-  close("runner a grad", ga, (1 + 0.5) * std::exp(0.5));
-  close("runner b grad", gb, (1 + 1.5) * std::exp(1.5));
+  close("runner a grad", ga[0], (1 + 0.5) * std::exp(0.5));
+  close("runner b grad", gb[0], (1 + 1.5) * std::exp(1.5));
   // The runner that threw runs again normally.
-  double xc = 2.0, yc = 0, gc = 0;
-  c.forward(&xc, &yc);
-  c.reverse(&seed, 0.0, &gc);
-  close("runner c after throw", gc, 3 * std::exp(2.0));
+  c.forward(xc.data(), oc.data());
+  c.reverse(nullptr, 1.0, gc.data());
+  (void)ybad;
+  (void)yc;
+  close("runner c after throw", gc[0], 3 * std::exp(2.0));
 }
 
 void test_kernel_call() {
@@ -2708,18 +2990,23 @@ void same_on_engines(const std::string& what, const Island& is) {
     const std::vector<double> in = is.inputs();
     // A program keeps the JIT slot (and policy) of its first native runner,
     // so each engine runs its own copy.
+    Island copy = is;
     auto program = std::make_shared<StanLirProgram>(*is.res.program);
     program->native_code = nullptr;
+    copy.res.program = program;
+    if (copy.wa_res.program) {
+      auto wa_program = std::make_shared<StanLirProgram>(*is.wa_res.program);
+      wa_program->native_code = nullptr;
+      copy.wa_res.program = wa_program;
+    }
     try {
-      StanLirRunner r(program, native);
-      e.out.assign((size_t)program->n_outputs(), 0.0);
-      r.forward(in.data(), e.out.data());
+      const std::vector<double> seed((size_t)copy.seed_len, 0.75);
+      Engine eng = Engine::Interp;
+      const Run r = run(copy, in, seed, native, &eng);
+      e.out = r.out;
+      e.grad = r.grad;
       if (native)
-        expect_true(what + " runs generated code",
-                    r.engine() == Engine::Native);
-      const std::vector<double> seed(e.out.size(), 0.75);
-      e.grad.assign(in.size(), 0.0);
-      r.reverse(seed.data(), 0.0, e.grad.data());
+        expect_true(what + " runs generated code", eng == Engine::Native);
     } catch (const std::exception& x) {
       e.error = x.what();
     }
@@ -2754,7 +3041,7 @@ void same_on_engines(const std::string& what, const Island& is) {
 }
 
 // prod(v[k:j]) and log_sum_exp(v[k:4]) with a runtime k: one kernel call over
-// the range (KernelSite kDynamicRange), no masked full-length copy.
+// the range (ranged 3-input call), no masked full-length copy.
 //   for (j in 1:4) p = p + prod(v[k:j]);   l = log_sum_exp(v[k:4])
 // A range with j < k is empty: prod 1. k = 0 fails Stan's min check.
 void test_runtime_range_kernels() {
@@ -2786,14 +3073,15 @@ void test_runtime_range_kernels() {
   const Module& m = *is.res.program->module;
   int ranged_prod = 0, ranged_lse = 0;
   for (const KernelSite& site : m.sites)
-    if (site.dyn_lengths & kDynamicRange) {
+    if (site.n_in == 3 &&
+        (site.opcode == OP_PROD_VEC || site.opcode == OP_LOG_SUM_EXP)) {
       ranged_prod += site.opcode == OP_PROD_VEC;
       ranged_lse += site.opcode == OP_LOG_SUM_EXP;
       expect_true("ranged site reads its bounds",
                   (site.primal_read_mask & 0x6u) == 0x6u);
     }
-  // The j loop unrolls: one ranged prod per trip.
-  expect_eq("ranged prod sites", ranged_prod, 4);
+  // The j loop stays rolled in lower_mir_model: one ranged prod site.
+  expect_eq("ranged prod sites", ranged_prod, 1);
   expect_eq("ranged log_sum_exp sites", ranged_lse, 1);
   int selects = 0;
   for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
@@ -2886,7 +3174,7 @@ void test_checked_log1p_log1m() {
 }
 
 // dot_product of ranges with runtime bounds: one OP_DOT over both ranges in
-// place (KernelSite kDynamicRange with two ranges), so a convolution's loop
+// place (ranged 6-input OP_DOT), so a convolution's loop
 // stays rolled:
 //   for (s in 1:5)
 //     p = p + s * dot_product(x[max(1, s - 2):s], y[max(1, 4 - s):3])
@@ -2910,30 +3198,30 @@ void test_runtime_range_dot() {
   auto rolled = [](const Stmt& s, std::map<std::string, OuterValue> ext,
                    std::map<std::string, std::vector<double>> values,
                    std::vector<std::string> outs) {
-    MirIslandOptions o;
-    o.roll_loops = true;
-    o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
-      auto it = ext.find(name);
-      if (it == ext.end()) return false;
-      *ov = it->second;
-      return true;
-    };
-    o.live_out_names = std::move(outs);
-    Island is;
-    is.res = lower_mir_island(&s, nullptr, o);
-    is.values = std::move(values);
-    return is;
+    ModelPasses passes;
+    passes.enabled = false;
+    return lower_model_body({s}, ext, values, outs, nullptr, passes);
   };
   auto ranged_dots = [](const Module& m) {
     int n = 0;
     for (const KernelSite& site : m.sites)
-      if (site.opcode == OP_DOT && (site.dyn_lengths & kDynamicRange)) {
+      if (site.opcode == OP_DOT && site.n_in == 6) {
         ++n;
-        expect_eq("ranged dot flags both inputs", site.dyn_lengths & 0x3F, 0x3);
-        expect_eq("ranged dot bounds start at input 2", site.dyn_extent_in, 2);
         expect_true("ranged dot reads its bounds",
                     (site.primal_read_mask & 0x3Cu) == 0x3Cu);
       }
+    for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+      const Op op = m.op(OpId{oi});
+      if (op.kind != OpKind::CallKernel) continue;
+      if (op.aux >= m.sites.size()) continue;
+      const KernelSite& site = m.sites[op.aux];
+      const KernelCall call = (KernelCall)op.sub;
+      const bool bwd =
+          call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
+      if (bwd && site.opcode == OP_DOT && site.n_in == 6)
+        expect_true("ranged dot backward never carries kAdjOverwrite",
+                    (op.flags & kAdjOverwrite) == 0);
+    }
     return n;
   };
   const auto bits = [](double a, double b) {
@@ -2956,15 +3244,13 @@ void test_runtime_range_dot() {
       Eval& e = by_engine[native];
       const std::vector<double> in = is.inputs();
       try {
-        StanLirRunner r(is.res.program, native != 0);
-        e.out.assign((size_t)is.res.program->n_outputs(), 0.0);
-        r.forward(in.data(), e.out.data());
+        const std::vector<double> seed((size_t)is.seed_len, 0.75);
+        Engine eng = Engine::Interp;
+        const Run r = run(is, in, seed, native != 0, &eng);
+        e.out = r.out;
+        e.grad = r.grad;
         if (native)
-          expect_true(what + " runs generated code",
-                      r.engine() == Engine::Native);
-        const std::vector<double> seed(e.out.size(), 0.75);
-        e.grad.assign(in.size(), 0.0);
-        r.reverse(seed.data(), 0.0, e.grad.data());
+          expect_true(what + " runs generated code", eng == Engine::Native);
       } catch (const std::out_of_range& x) {
         e.error = std::string("out_of_range: ") + x.what();
       } catch (const std::invalid_argument& x) {
@@ -3044,7 +3330,13 @@ void test_runtime_range_dot() {
       expect_eq(what + ": one ranged dot", ranged_dots(m), 1);
       expect_true(what + ": the loop stays rolled",
                   count_ops(m, OpKind::For) >= 1);
-      expect_eq(what + ": no slice copies", count_ops(m, OpKind::Gather), 0);
+      int slice_gathers = 0;
+      for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+        const ir::Op op = m.op(OpId{oi});
+        if (op.kind == OpKind::Gather && !(op.law & ir::kGatherRun))
+          ++slice_gathers;
+      }
+      expect_eq(what + ": no slice copies", slice_gathers, 0);
       bool folded = false;
       for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
         const ir::Op op = m.op(OpId{oi});
@@ -3075,16 +3367,16 @@ void test_runtime_range_dot() {
       expect_true(what + " runs: " + e.error, e.error.empty());
       if (!e.error.empty()) continue;
       close(what + " value", e.out[0], want, 1e-11);
-      size_t at = 0;
-      for (const LiveIn& li : is.res.program->ins) {
-        const std::vector<double>* d = li.name == "x"   ? &dx
-                                       : li.name == "y" ? &dy
-                                                        : nullptr;
-        for (int64_t k = 0; d && k < li.len; ++k)
-          close(what + " d" + li.name + "[" + std::to_string(k) + "]",
-                e.grad[at + (size_t)k],
-                li.active ? 0.75 * (*d)[(size_t)k] : 0.0, 1e-12);
-        at += (size_t)li.len;
+      for (const auto& [name, sp] : is.param_spans) {
+        const std::vector<double>* d = name == "x"   ? &dx
+                                       : name == "y" ? &dy
+                                                     : nullptr;
+        for (int64_t k = 0; d && k < sp.second; ++k)
+          close(what + " d" + name + "[" + std::to_string(k) + "]",
+                e.grad[(size_t)(sp.first + k)],
+                is.param_active[(size_t)(sp.first + k)] ? 0.75 * (*d)[(size_t)k]
+                                                        : 0.0,
+                1e-12);
       }
     }
   }
@@ -3248,8 +3540,7 @@ SourceRun run_source(const std::string& name, const std::string& code,
     CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
     const Module& m = *cm.program.program->module;
     for (const KernelSite& site : m.sites)
-      r.ranged_dots +=
-          site.opcode == OP_DOT && (site.dyn_lengths & kDynamicRange) != 0;
+      r.ranged_dots += site.opcode == OP_DOT && site.n_in == 6;
     for (uint32_t oi = 0; oi < m.num_ops(); ++oi)
       r.loops += m.op(OpId{oi}).kind == OpKind::For;
     Executor ex(std::move(cm.program));
@@ -3604,6 +3895,138 @@ model {
       same = bits(a.grad[k], b.grad[k]);
     expect_true(std::string(c.name) + ": same bits on both engines", same);
   }
+
+  // Repeated evaluations of ranged dot_product over computed intermediates
+  // (exp and softmax) with full, partial, and empty slices. If ranged OP_DOT
+  // ever claimed kAdjOverwrite, adjoints outside the slice (or for empty
+  // slices) would be left stale/uninitialized across evaluations.
+  const struct InterpCase {
+    const char* name;
+    std::string code;
+  } interp_cases[] = {
+      {"ranged dot over exp intermediate", R"(
+data { int T; int k; vector[T] w; }
+parameters { vector[T] theta; }
+model {
+  vector[T] v = exp(theta);
+  int lo = k;
+  if (theta[1] > 1e9) lo = k == 1 ? 2 : 1;
+  target += dot_product(v[lo:T], w[lo:T]);
+}
+)"},
+      {"ranged dot over softmax intermediate", R"(
+data { int T; int k; vector[T] w; }
+parameters { vector[T] theta; }
+model {
+  vector[T] v = softmax(theta);
+  int lo = k;
+  if (theta[1] > 1e9) lo = k == 1 ? 2 : 1;
+  target += dot_product(v[lo:T], w[lo:T]);
+}
+)"},
+  };
+  const std::vector<std::vector<double>> qs = {
+      {0.2, -0.5, 0.7, -0.1, 0.4, -0.3},
+      {-0.6, 0.3, -0.2, 0.9, -0.4, 0.5},
+      {0.1, 0.8, -0.7, 0.2, -0.5, 0.3},
+  };
+  const int ks[] = {1, 3, 7};  // full, partial non-empty, empty (k > T)
+  for (const InterpCase& ic : interp_cases) {
+    for (int k : ks) {
+      const std::string data = "{\"T\": 6, \"k\": " + std::to_string(k) +
+                               ", \"w\": [1.2, -0.7, 0.5, 1.8, -1.1, 0.4]}";
+      const StancResult sr = embedded_stanc_compile(
+          ic.code.c_str(), "ranged_dot_intermediate.stan", nullptr, 0, 0);
+      expect_true(std::string(ic.name) + ": stanc3 ok: " + sr.error,
+                  sr.mir.has_value());
+      if (!sr.mir) continue;
+      std::vector<std::vector<double>> grads_by_engine[2];
+      std::vector<double> lps_by_engine[2];
+      for (int native = 0; native < 2; ++native) {
+        if (native && !jit_available()) break;
+        const std::string tag = std::string(ic.name) +
+                                " k=" + std::to_string(k) +
+                                (native ? " (native)" : " (interp)");
+        if (native) {
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_setenv("STANLI_JIT_FORCE", "1");
+          test_setenv("STANLI_JIT_SYNC", "1");
+        } else {
+          test_setenv("STANLI_DISABLE_JIT", "1");
+        }
+        CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+        const Module& m = *cm.program.program->module;
+        bool found_ranged_dot_bwd = false;
+        for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
+          const Op op = m.op(OpId{oi});
+          if (op.kind != OpKind::CallKernel || op.aux >= m.sites.size())
+            continue;
+          const KernelSite& site = m.sites[op.aux];
+          const KernelCall call = (KernelCall)op.sub;
+          const bool bwd = call == KernelCall::BackwardPop ||
+                           call == KernelCall::BackwardRead;
+          if (bwd && site.opcode == OP_DOT && site.n_in == 6) {
+            found_ranged_dot_bwd = true;
+            expect_true(tag + ": ranged OP_DOT backward has no kAdjOverwrite",
+                        (op.flags & kAdjOverwrite) == 0);
+          }
+        }
+        expect_true(tag + ": ranged OP_DOT backward present",
+                    found_ranged_dot_bwd);
+        Executor ex(std::move(cm.program));
+        // Repeated evaluations on the same Executor with distinct params.
+        for (size_t qi = 0; qi < qs.size(); ++qi) {
+          const std::vector<double>& q = qs[qi];
+          std::vector<double> grad(q.size(), 1234.5);
+          for (size_t j = 0; j < q.size(); ++j) ex.params_data()[j] = q[j];
+          const double lp = ex.gradient(grad.data());
+          expect_eq(tag + " rep=" + std::to_string(qi) + ": engine",
+                    ex.runs_native(), native != 0);
+          lps_by_engine[native].push_back(lp);
+          grads_by_engine[native].push_back(grad);
+          // Central finite differences on the same Executor.
+          const double eps = 1e-6;
+          for (size_t j = 0; j < q.size(); ++j) {
+            std::vector<double> q_hi = q, q_lo = q;
+            q_hi[j] += eps;
+            q_lo[j] -= eps;
+            for (size_t t = 0; t < q.size(); ++t) ex.params_data()[t] = q_hi[t];
+            const double lp_hi = ex.forward_value_only();
+            for (size_t t = 0; t < q.size(); ++t) ex.params_data()[t] = q_lo[t];
+            const double lp_lo = ex.forward_value_only();
+            const double fd = (lp_hi - lp_lo) / (2.0 * eps);
+            close(tag + " rep=" + std::to_string(qi) + " fd[" +
+                      std::to_string(j) + "]",
+                  grad[j], fd, 1e-6);
+          }
+          // For empty slice, exact gradient is 0.0 everywhere.
+          if (k > 6) {
+            for (size_t j = 0; j < q.size(); ++j)
+              expect_true(
+                  tag + " rep=" + std::to_string(qi) + " empty slice zero grad",
+                  grad[j] == 0.0);
+          }
+        }
+      }
+      test_unsetenv("STANLI_DISABLE_JIT");
+      test_unsetenv("STANLI_JIT_FORCE");
+      test_unsetenv("STANLI_JIT_SYNC");
+      if (jit_available()) {
+        expect_eq(std::string(ic.name) + " k=" + std::to_string(k) + " reps",
+                  (int)lps_by_engine[0].size(), (int)lps_by_engine[1].size());
+        for (size_t qi = 0; qi < lps_by_engine[0].size(); ++qi) {
+          expect_true(std::string(ic.name) + " k=" + std::to_string(k) +
+                          " lp bits parity",
+                      bits(lps_by_engine[0][qi], lps_by_engine[1][qi]));
+          for (size_t j = 0; j < grads_by_engine[0][qi].size(); ++j)
+            expect_true(
+                std::string(ic.name) + " k=" + std::to_string(k) +
+                    " grad bits parity",
+                bits(grads_by_engine[0][qi][j], grads_by_engine[1][qi][j]));
+        }
+      }
+    }
+  }
 }
 #endif
 
@@ -3667,23 +4090,17 @@ void test_log_sum_exp_nan() {
             tag + (ranged ? " ranged" : "") + (native ? " native" : " interp");
         Island is = lower(s, ext, {{"v", x}, {"k", {1}}, {"l", {0}}}, {"l"});
         if (!lowered(at, is)) return;
-        StanLirRunner r(is.res.program, native != 0);
         const std::vector<double> in = is.inputs();
-        std::vector<double> out(1), all(in.size(), 0.0);
         const double w = 0.75;
-        r.forward(in.data(), out.data());
-        r.reverse(&w, 0.0, all.data());
+        Engine eng = Engine::Interp;
+        const Run r = run(is, in, {w}, native != 0, &eng);
+        const size_t at_v = (size_t)is.param_spans.at("v").first;
         std::vector<double> grad((size_t)n);
-        size_t at_v = 0;
-        for (const LiveIn& li : is.res.program->ins) {
-          if (li.name == "v") break;
-          at_v += (size_t)li.len;
-        }
-        for (int64_t k = 0; k < n; ++k) grad[(size_t)k] = all[at_v + (size_t)k];
+        for (int64_t k = 0; k < n; ++k)
+          grad[(size_t)k] = r.grad[at_v + (size_t)k];
         if (native)
-          expect_true(at + " runs generated code",
-                      r.engine() == Engine::Native);
-        const double y = out[0];
+          expect_true(at + " runs generated code", eng == Engine::Native);
+        const double y = r.out[0];
         const auto bits = [](double a, double b) {
           return std::memcmp(&a, &b, sizeof a) == 0 ||
                  (std::isnan(a) && std::isnan(b));
@@ -3719,7 +4136,7 @@ void test_log_sum_exp_nan() {
               close(pk, grad[(size_t)k], want, 1e-14);
           }
         }
-        by_engine[native] = out;
+        by_engine[native] = r.out;
         grad_by_engine[native] = grad;
       }
       if (!by_engine[1].empty()) {
@@ -3763,12 +4180,16 @@ void test_slice_assign_in_place() {
   if (!lowered("slice_assign_in_place", is)) return;
   const Module& m = *is.res.program->module;
   int gathers = 0, concats = 0, runs = 0;
-  for (uint32_t oi = 0; oi < m.num_ops(); ++oi) {
-    const ir::Op op = m.op(OpId{oi});
-    gathers += op.kind == OpKind::Gather;
-    concats += op.kind == OpKind::Concat;
-    runs += op.kind == OpKind::Insert && (op.law & ir::kInsertRun) != 0;
-  }
+  const std::function<void(RegionId)> walk_fn = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      const ir::Op op = m.op(oi);
+      if (op.kind == OpKind::Gather && !(op.law & ir::kGatherRun)) ++gathers;
+      concats += op.kind == OpKind::Concat;
+      runs += op.kind == OpKind::Insert && (op.law & ir::kInsertRun) != 0;
+      for (int k = 0; k < op.n_regions; ++k) walk_fn(op.region_id(k));
+    }
+  };
+  walk_fn(m.functions[is.res.program->plain_fn].body);
   expect_eq("no gather rebuild", gathers, 0);
   expect_eq("no concat rebuild", concats, 0);
   expect_eq("one run insert", runs, 1);
@@ -3790,8 +4211,9 @@ void test_slice_assign_in_place() {
       {{"v", v}, {"u", u30}, {"a", {0}}}, {"a"});
   if (!lowered("slice_assign_most", bis)) return;
   int big_runs = 0;
-  for (uint32_t oi = 0; oi < bis.res.program->module->num_ops(); ++oi) {
-    const ir::Op op = bis.res.program->module->op(OpId{oi});
+  const Module& bm = *bis.res.program->module;
+  for (OpId oi : bm.region(bm.functions[bis.res.program->plain_fn].body).ops) {
+    const ir::Op op = bm.op(oi);
     big_runs += op.kind == OpKind::Insert && (op.law & ir::kInsertRun) != 0;
   }
   expect_eq("most of the container: one run insert", big_runs, 1);
@@ -3851,18 +4273,11 @@ void test_shifted_column_slice_insert() {
                                         {"c", vector_in(K)},
                                         {"d", vec_data(M)},
                                         {"a", scalar_in()}};
-  MirIslandOptions o;
-  o.roll_loops = true;
-  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
-    auto it = ext.find(name);
-    if (it == ext.end()) return false;
-    *ov = it->second;
-    return true;
-  };
-  o.live_out_names = {"a"};
-  Island is;
-  is.res = lower_mir_island(&s, nullptr, o);
-  is.values = {{"m0", m0}, {"v", v}, {"c", c}, {"d", d}, {"a", {0}}};
+  ModelPasses passes;
+  passes.enabled = false;
+  Island is = lower_model_body(
+      {s}, ext, {{"m0", m0}, {"v", v}, {"c", c}, {"d", d}, {"a", {0}}}, {"a"},
+      nullptr, passes);
   if (!lowered("shifted_column_slice_insert", is)) return;
   const Module& m = *is.res.program->module;
   ir::VerifyError verr;
@@ -3936,17 +4351,10 @@ void test_model_loop_refusal() {
              {assign("s", add(var("s"),
                               mul(mul(var("x"), var("x")), var("k", kInt))))}),
         target(var("s"))};
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name != "x") return false;
-      *ov = scalar_in();
-      return true;
-    };
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
-    is.values = {{"x", {0.7}}};
+    Island is = lower_model_body(body, {{"x", scalar_in()}}, {{"x", {0.7}}}, {},
+                                 nullptr, passes);
     if (!lowered(what, is)) continue;
     const Module& m = *is.res.program->module;
     size_t fors = 0;
@@ -3985,39 +4393,13 @@ void test_model_loop_snapshot_unroll() {
     lp_call.fn_suffix = mir::FnSuffix::Lpmf;
     std::vector<Stmt> body = {
         for_("i", lit_int(1), lit_int(2), {target(lp_call)})};
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name != "m") return false;
-      *ov = matrix_in(2, 2);
-      return true;
-    };
-    o.extern_ints = [](const Expr& e, std::vector<long>* vals,
-                       std::vector<int64_t>* dims) {
-      if (e.kind != Expr::Var) return false;
-      if (e.name == "y") {
-        *vals = {0, 11};
-        *dims = {2};
-        return true;
-      }
-      if (e.name == "r") {
-        *vals = {1, 2};
-        *dims = {2};
-        return true;
-      }
-      if (e.name == "c") {
-        *vals = {2, 1};
-        *dims = {2};
-        return true;
-      }
-      return false;
-    };
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
     // Column-major 2x2: m[1,1]=0.4, m[2,1]=-0.3, m[1,2]=0.8, m[2,2]=0.2.
     const std::vector<double> mv{0.4, -0.3, 0.8, 0.2};
-    is.values = {{"m", mv}};
+    Island is = lower_model_body(
+        body, {{"m", matrix_in(2, 2)}}, {{"m", mv}}, {}, nullptr, passes,
+        {{"y", {0, 11}}, {"r", {1, 2}}, {"c", {2, 1}}});
     if (lowered("loop snapshot poisson_log", is)) {
       const Run r = run(is, is.inputs(), {});
       const double want_lp = stan::math::poisson_log_lpmf(0, mv[2]) +
@@ -4042,26 +4424,10 @@ void test_model_loop_snapshot_unroll() {
              {decl("v", "SVector", {ki}),
               assign("v", fun("rep_vector", {var("x"), ki}, kVec)),
               target(fun("sum", {var("v", kVec)}))})};
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name != "x") return false;
-      *ov = scalar_in();
-      return true;
-    };
-    o.extern_ints = [](const Expr& e, std::vector<long>* vals,
-                       std::vector<int64_t>* dims) {
-      if (e.kind == Expr::Var && e.name == "k") {
-        *vals = {2, 3};
-        *dims = {2};
-        return true;
-      }
-      return false;
-    };
     ModelPasses passes;
     passes.enabled = false;
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
-    is.values = {{"x", {0.7}}};
+    Island is = lower_model_body(body, {{"x", scalar_in()}}, {{"x", {0.7}}}, {},
+                                 nullptr, passes, {{"k", {2, 3}}});
     if (lowered("loop snapshot dynamic vec", is)) {
       const Run r = run(is, is.inputs(), {});
       close("loop snapshot dynamic vec lp", r.lp, 5.0 * 0.7);
@@ -4143,33 +4509,6 @@ void test_model_rolled_discrete_outcomes() {
     const std::string what = "rolled discrete outcomes " + cv.name;
     std::vector<Stmt> body = {
         for_("i", lit_int(1), lit_int(N), {target(cv.call)})};
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name == "a") {
-        *ov = scalar_in();
-        return true;
-      }
-      if (name == "x") {
-        *ov = vector_in(N);
-        return true;
-      }
-      if (name == "c") {
-        *ov = vector_in(2);
-        return true;
-      }
-      return false;
-    };
-    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
-                        std::vector<int64_t>* dims) {
-      if (e.kind != Expr::Var) return false;
-      const std::map<std::string, const std::vector<long>*> ints = {
-          {"y01", &y01}, {"yb", &yb}, {"trials", &trials}, {"yo", &yo}};
-      const auto it = ints.find(e.name);
-      if (it == ints.end()) return false;
-      *vals = *it->second;
-      *dims = {N};
-      return true;
-    };
     ModelPasses passes;
     passes.enabled = true;
     passes.vectorize_for_interp = true;
@@ -4201,9 +4540,10 @@ void test_model_rolled_discrete_outcomes() {
       }
       (stage == "lower" ? lowered_runtime : vectorized_runtime) = runtime;
     };
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
-    is.values = {{"a", {a}}, {"x", xs}, {"c", cuts}};
+    Island is = lower_model_body(
+        body, {{"a", scalar_in()}, {"x", vector_in(N)}, {"c", vector_in(2)}},
+        {{"a", {a}}, {"x", xs}, {"c", cuts}}, {}, nullptr, passes,
+        {{"y01", y01}, {"yb", yb}, {"trials", trials}, {"yo", yo}});
     if (!lowered(what, is)) continue;
     expect_true(what + ": the loop stays rolled", lowered_runtime >= 1);
     expect_eq(what + ": no runtime outcome after vectorizing",
@@ -4228,19 +4568,6 @@ void test_model_rolled_discrete_outcomes() {
         for_("i", lit_int(1), lit_int(N),
              {if_(cmp("Equals__", at_i("y01", kIntArr, true), lit_int(1)),
                   {target(call)})})};
-    MirIslandOptions o;
-    o.bind_extern = [](const std::string& name, OuterValue* ov) {
-      if (name != "x") return false;
-      *ov = vector_in(N);
-      return true;
-    };
-    o.extern_ints = [&](const Expr& e, std::vector<long>* vals,
-                        std::vector<int64_t>* dims) {
-      if (e.kind != Expr::Var || e.name != "y01") return false;
-      *vals = y01;
-      *dims = {N};
-      return true;
-    };
     ModelPasses passes;
     passes.enabled = true;
     passes.vectorize_for_interp = true;
@@ -4258,9 +4585,8 @@ void test_model_rolled_discrete_outcomes() {
       };
       walk(m.functions[fn].body);
     };
-    Island is;
-    is.res = lower_mir_model(body, o, passes);
-    is.values = {{"x", xs}};
+    Island is = lower_model_body(body, {{"x", vector_in(N)}}, {{"x", xs}}, {},
+                                 nullptr, passes, {{"y01", y01}});
     if (lowered(what, is)) {
       expect_eq(what + ": the loop unrolls", runtime, 0);
       double lp = 0;
@@ -4314,23 +4640,6 @@ RolledOutcomeModel lower_rolled_outcomes(
     const std::map<std::string, std::vector<double>>& values, bool vectorize,
     uint16_t opcode = 0, const FunMap* funs = nullptr) {
   RolledOutcomeModel out;
-  MirIslandOptions o;
-  o.funs = funs;
-  o.bind_extern = [ext](const std::string& name, OuterValue* ov) {
-    const auto it = ext.find(name);
-    if (it == ext.end()) return false;
-    *ov = it->second;
-    return true;
-  };
-  o.extern_ints = [ints](const Expr& e, std::vector<long>* vals,
-                         std::vector<int64_t>* dims) {
-    if (e.kind != Expr::Var) return false;
-    const auto it = ints.find(e.name);
-    if (it == ints.end()) return false;
-    *vals = it->second;
-    *dims = {(int64_t)it->second.size()};
-    return true;
-  };
   ModelPasses passes;
   passes.enabled = true;
   passes.vectorize_for_interp = vectorize;
@@ -4353,8 +4662,7 @@ RolledOutcomeModel lower_rolled_outcomes(
     };
     walk(m.functions[fn].body);
   };
-  out.is.res = lower_mir_model(body, o, passes);
-  out.is.values = values;
+  out.is = lower_model_body(body, ext, values, {}, funs, passes, ints);
   if (out.is.res.ok) {
     const Module& m = *out.is.res.program->module;
     for (const auto& f : m.functions)
@@ -4691,14 +4999,6 @@ void test_post_stdlib_target_fold() {
   call.fn_suffix = mir::FnSuffix::Lpdf;
   std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(N), {target(call)})};
 
-  MirIslandOptions o;
-  o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-    if (name == "mu") {
-      *ov = scalar_in();
-      return true;
-    }
-    return false;
-  };
   ModelPasses passes;
   passes.enabled = true;
   passes.vectorize_for_interp = false;
@@ -4713,9 +5013,8 @@ void test_post_stdlib_target_fold() {
       saw_post_stdlib_fold = true;
   };
 
-  Island is;
-  is.res = lower_mir_model(body, o, passes);
-  is.values = {{"mu", {0.4}}};
+  Island is = lower_model_body(body, {{"mu", scalar_in()}}, {{"mu", {0.4}}}, {},
+                               nullptr, passes);
   if (!lowered("post_stdlib_target_fold", is)) return;
   expect_true("post_stdlib_target_fold saw inline_stdlib_densities",
               saw_inlined);
@@ -4751,20 +5050,14 @@ void test_post_stdlib_unswitch_von_mises() {
       fun("von_mises_lpdf", {var("y", kVec, true), var("mu"), var("kappa")});
   call.fn_suffix = mir::FnSuffix::Lpdf;
   const std::vector<Stmt> body = {target(call)};
-  MirIslandOptions o;
-  o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-    if (name == "y") {
-      *ov = vector_in(N);
-      ov->active = false;
-      ov->static_var = false;
-      return true;
-    }
-    if (name == "mu" || name == "kappa") {
-      *ov = scalar_in();
-      return true;
-    }
-    return false;
-  };
+  OuterValue y_data = vector_in(N);
+  y_data.active = false;
+  y_data.static_var = false;
+  const std::map<std::string, OuterValue> vm_ext{
+      {"y", y_data}, {"mu", scalar_in()}, {"kappa", scalar_in()}};
+  std::vector<double> y;
+  for (int k = 0; k < N; ++k) y.push_back(-3.0 + 0.8 * k);
+  y[3] = 0.25;  // y == mu
   ModelPasses p_off;
   p_off.enabled = false;
   ModelPasses p_on;
@@ -4773,16 +5066,16 @@ void test_post_stdlib_unswitch_von_mises() {
   p_on.after_stage = [&](const char* name, const Module&, uint32_t) {
     if (std::string(name) == "unswitch_post_stdlib") unswitched = true;
   };
-  Island base, opt;
-  base.res = lower_mir_model(body, o, p_off);
-  opt.res = lower_mir_model(body, o, p_on);
+  Island base = lower_model_body(body, vm_ext,
+                                 {{"y", y}, {"mu", {0.25}}, {"kappa", {0.0}}},
+                                 {}, nullptr, p_off);
+  Island opt = lower_model_body(body, vm_ext,
+                                {{"y", y}, {"mu", {0.25}}, {"kappa", {0.0}}},
+                                {}, nullptr, p_on);
   if (!lowered("unswitch von_mises base", base) ||
       !lowered("unswitch von_mises opt", opt))
     return;
   expect_true("von_mises fired unswitch_post_stdlib", unswitched);
-  std::vector<double> y;
-  for (int k = 0; k < N; ++k) y.push_back(-3.0 + 0.8 * k);
-  y[3] = 0.25;  // y == mu
   const double dmax = std::numeric_limits<double>::max();
   // Every y at mu keeps lp finite at extreme kappa.
   const std::vector<double> y_mu(N, 0.25);
@@ -4806,9 +5099,11 @@ void test_post_stdlib_unswitch_von_mises() {
                                   {0.25, 7.8, true},
                                   {0.25, 1e300, true},
                                   {0.25, dmax, true}};
-  const auto eval = [&](Island& is, double mu, double kappa,
+  const auto eval = [&](const ModelPasses& mp, double mu, double kappa,
                         const std::vector<double>& yv, std::string* error) {
-    is.values = {{"y", yv}, {"mu", {mu}}, {"kappa", {kappa}}};
+    Island is = lower_model_body(body, vm_ext,
+                                 {{"y", yv}, {"mu", {mu}}, {"kappa", {kappa}}},
+                                 {}, nullptr, mp);
     try {
       return run(is, is.inputs(), {});
     } catch (const std::exception& e) {
@@ -4822,8 +5117,8 @@ void test_post_stdlib_unswitch_von_mises() {
                   pt.kappa, pt.at_mu ? " y at mu" : "");
     const std::vector<double>& yv = pt.at_mu ? y_mu : y;
     std::string eb, eo;
-    const Run rb = eval(base, pt.mu, pt.kappa, yv, &eb);
-    const Run ro = eval(opt, pt.mu, pt.kappa, yv, &eo);
+    const Run rb = eval(p_off, pt.mu, pt.kappa, yv, &eb);
+    const Run ro = eval(p_on, pt.mu, pt.kappa, yv, &eo);
     if (!eb.empty() || !eo.empty()) {
       ++failures;
       std::printf("FAIL %s threw: '%s' / '%s'\n", at, eb.c_str(), eo.c_str());
@@ -4877,8 +5172,8 @@ void test_post_stdlib_unswitch_von_mises() {
     std::snprintf(at, sizeof at, "von_mises mu %g kappa %g%s", b.mu, b.kappa,
                   b.nan_y ? " y NaN" : "");
     std::string eb, eo;
-    eval(base, b.mu, b.kappa, b.nan_y ? y_nan : y, &eb);
-    eval(opt, b.mu, b.kappa, b.nan_y ? y_nan : y, &eo);
+    eval(p_off, b.mu, b.kappa, b.nan_y ? y_nan : y, &eb);
+    eval(p_on, b.mu, b.kappa, b.nan_y ? y_nan : y, &eo);
     expect_true(std::string(at) + " throws", !eb.empty() && !eo.empty());
     if (eb != eo) {
       ++failures;
@@ -4920,7 +5215,7 @@ void test_m3_shipped_pipeline_parity() {
     return n;
   };
   auto run_both = [&](const std::string& tag, const std::vector<Stmt>& body,
-                      const MirIslandOptions& o,
+                      const std::map<std::string, OuterValue>& ext,
                       const std::map<std::string, std::vector<double>>& vals,
                       bool expect_throw, double want_lp = 0.0,
                       bool check_want = false,
@@ -4936,11 +5231,8 @@ void test_m3_shipped_pipeline_parity() {
         saw_target_fold = true;
     };
 
-    Island base, opt;
-    base.res = lower_mir_model(body, o, p_off);
-    opt.res = lower_mir_model(body, o, p_on);
-    base.values = vals;
-    opt.values = vals;
+    Island base = lower_model_body(body, ext, vals, {}, nullptr, p_off);
+    Island opt = lower_model_body(body, ext, vals, {}, nullptr, p_on);
     if (!lowered((tag + " base").c_str(), base)) return;
     if (!lowered((tag + " opt").c_str(), opt)) return;
 
@@ -4990,14 +5282,6 @@ void test_m3_shipped_pipeline_parity() {
   //     shape budget so ifs_to_selects lowers them to Select and
   //     fold_loop_target_terms Rule C folds the entire loop away.
   {
-    MirIslandOptions o;
-    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-      if (name == "p") {
-        *ov = scalar_in();
-        return true;
-      }
-      return false;
-    };
     Expr c1 = cmp("Leq__", var("i", kInt, true), lit_int(3));
     Expr c2 = cmp("Leq__", var("i", kInt, true), lit_int(6));
     Expr c3 = cmp("Equals__",
@@ -5017,65 +5301,38 @@ void test_m3_shipped_pipeline_parity() {
               if_(c3, {assign("v3", var("lp"))}, {assign("v3", var("l1mp"))}),
               target(add(add(var("v1"), var("v2")), var("v3")))}),
     };
-    run_both("shipped Rule C safe", body, o, {{"p", {0.35}}}, false, 0.0, false,
-             true);
+    run_both("shipped Rule C safe", body, {{"p", scalar_in()}}, {{"p", {0.35}}},
+             false, 0.0, false, true);
   }
 
   // 1b) Rule C unsafe alternating +/-1e308 Select -> stays finite 0.0.
   {
-    MirIslandOptions o;
-    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-      if (name == "x") {
-        *ov = scalar_in();
-        return true;
-      }
-      return false;
-    };
     Expr is_odd = cmp("Equals__",
                       fun("Modulo__", {var("i", kInt, true), lit_int(2)}, kInt),
                       lit_int(1));
     Expr sel = make_ternary(is_odd, var("x"), fun("PMinus__", {var("x")}));
     std::vector<Stmt> body = {for_("i", lit_int(1), lit_int(8), {target(sel)})};
-    run_both("shipped Rule C +/-1e308", body, o, {{"x", {1e308}}}, false, 0.0,
-             true);
+    run_both("shipped Rule C +/-1e308", body, {{"x", scalar_in()}},
+             {{"x", {1e308}}}, false, 0.0, true);
   }
 
   // 2) Directly nested For loops with TargetAdd.
   {
-    MirIslandOptions o;
-    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-      if (name == "p") {
-        *ov = scalar_in();
-        return true;
-      }
-      return false;
-    };
     std::vector<Stmt> body = {
         for_("i", lit_int(1), lit_int(3),
              {for_("j", lit_int(1), lit_int(4),
                    {target(fun("log", {var("p")}))}),
               target(fun("log1m", {var("p")}))}),
     };
-    run_both("shipped nested For", body, o, {{"p", {0.4}}}, false);
+    run_both("shipped nested For", body, {{"p", scalar_in()}}, {{"p", {0.4}}},
+             false);
   }
 
   // 3) Failing CheckIndex inside a check-only loop (no TargetAdd inside loop).
   {
-    MirIslandOptions o;
-    o.bind_extern = [&](const std::string& name, OuterValue* ov) {
-      if (name == "x") {
-        *ov = scalar_in();
-        return true;
-      }
-      if (name == "v") {
-        OuterValue vv = vector_in(3);
-        vv.active = false;
-        vv.static_var = false;
-        *ov = vv;
-        return true;
-      }
-      return false;
-    };
+    OuterValue vv = vector_in(3);
+    vv.active = false;
+    vv.static_var = false;
     // Loop i = 1..4 reads v[i] into a local (triggers CheckIndex bound 3 at
     // i = 4) with NO TargetAdd inside the loop.
     std::vector<Stmt> body = {
@@ -5086,7 +5343,8 @@ void test_m3_shipped_pipeline_parity() {
                                   {single(var("i", kInt, true))}))}),
         target(var("x")),
     };
-    run_both("shipped failing check-only CheckIndex", body, o,
+    run_both("shipped failing check-only CheckIndex", body,
+             {{"x", scalar_in()}, {"v", vv}},
              {{"x", {1.0}}, {"v", {10.0, 20.0, 30.0}}}, true);
   }
 }

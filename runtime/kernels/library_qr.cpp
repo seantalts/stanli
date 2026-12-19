@@ -14,6 +14,7 @@
 // matrix_power's backward is the pullback of Stan Math's reverse mode.
 #include "library_double.hpp"
 
+#include <stanli/jit_blas.hpp>
 #include <stan/math/prim/fun/matrix_power.hpp>
 #include <stan/math/prim/fun/qr.hpp>
 #include <stan/math/prim/fun/qr_Q.hpp>
@@ -214,13 +215,52 @@ void qr_reverse(const libdbl::CMat& a, const libdbl::CMat* q_adj,
 // idata = {m, n} throughout.
 template <bool Full>
 void qr_q_fwd(KernelCtx& ctx) {
-  const auto a = libdbl::in_mat(ctx, 0, ctx.idata[0], ctx.idata[1]);
+  const int64_t m = ctx.idata[0], n = ctx.idata[1];
+  const auto a = libdbl::in_mat(ctx, 0, m, n);
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+  if constexpr (!Full) {
+    if (m >= n && n > 0 && jit_blas::use_qr(m, n)) {
+      MatD q = a;
+      std::vector<double> tau(static_cast<size_t>(n));
+      if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+        std::vector<bool> neg(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i)
+          neg[static_cast<size_t>(i)] = q(i, i) < 0.0;
+        if (jit_blas::orgqr(m, n, n, q.data(), m, tau.data()) == 0) {
+          for (int64_t i = 0; i < n; ++i) {
+            if (neg[static_cast<size_t>(i)]) q.col(i) *= -1.0;
+          }
+          libdbl::store_out(ctx, 0, q);
+          return;
+        }
+      }
+    }
+  }
+#endif
   libdbl::store_out(ctx, 0,
                     Full ? stan::math::qr_Q(a) : stan::math::qr_thin_Q(a));
 }
 template <bool Full>
 void qr_r_fwd(KernelCtx& ctx) {
-  const auto a = libdbl::in_mat(ctx, 0, ctx.idata[0], ctx.idata[1]);
+  const int64_t m = ctx.idata[0], n = ctx.idata[1];
+  const auto a = libdbl::in_mat(ctx, 0, m, n);
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+  if constexpr (!Full) {
+    if (m >= n && n > 0 && jit_blas::use_qr(m, n)) {
+      MatD q = a;
+      std::vector<double> tau(static_cast<size_t>(n));
+      if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+        MatD r = q.topLeftCorner(n, n);
+        r.template triangularView<Eigen::StrictlyLower>().setZero();
+        for (int64_t i = 0; i < n; ++i) {
+          if (r(i, i) < 0.0) r.row(i) *= -1.0;
+        }
+        libdbl::store_out(ctx, 0, r);
+        return;
+      }
+    }
+  }
+#endif
   libdbl::store_out(ctx, 0,
                     Full ? stan::math::qr_R(a) : stan::math::qr_thin_R(a));
 }

@@ -65,9 +65,7 @@ inline uint64_t program_hash(const ModelProgram& mp) {
   for (const ir::Type& t : m.types) {
     f.pod(t.elem);
     f.pod(t.rank);
-    f.pod(t.layout);
     f.pod(t.flags);
-    f.pod(t.size_class);
     f.pod(t.dims);
   }
   f.pod(m.num_ops());

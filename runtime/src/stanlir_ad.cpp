@@ -460,9 +460,8 @@ bool is_inplace_linear_kernel(const Module& m, const Op& op) {
     return false;
   const KernelSite& s = m.sites[op.aux];
   if ((s.opcode != OP_ADD && s.opcode != OP_SUB) || s.variant != 0 ||
-      s.dyn_lengths != 0 || s.stateful || s.scratch_len != 0 ||
-      s.forward == nullptr || s.backward == nullptr ||
-      (s.adjoint_mask & 1u) == 0)
+      s.stateful || s.scratch_len != 0 || s.forward == nullptr ||
+      s.backward == nullptr || (s.adjoint_mask & 1u) == 0)
     return false;
   const Kernel* k = find_kernel(s.opcode);
   if (k == nullptr || k->forward != s.forward || k->backward != s.backward)
@@ -985,7 +984,7 @@ using ValueMap = std::unordered_map<uint32_t, ValueId>;
 // and 210 at 1000; a compensated one stays within 4. The line sits where
 // the LDA loop (400 terms per element, 4110 ULP sequential) and the pilots
 // (1000) fold, and where the cost of folding a sum stays under 1%.
-// kFoldMinTerms (stanlir_ops_gen.hpp) is 256.
+// kFoldMinTerms (stanlir_ops.hpp) is 256.
 
 // A For loop's trip count, or a bound on it, from what preparation knows:
 // constant and data bounds, and a bound that reads an element of a
@@ -4143,7 +4142,7 @@ bool summed_density_pullback(const Module& m, const Op& op) {
   if (!is_density_pullback(m, op)) return false;
   const KernelSite& s = m.sites[op.aux];
   if (DensityMode::of(s.variant).elementwise || s.unit_seed || s.stateful ||
-      s.make_state || s.dyn_lengths != 0 || m.type(m.out(op)).size() != 1)
+      s.make_state || m.type(m.out(op)).size() != 1)
     return false;
   int64_t partials = 0;
   for (int k = 0; k < op.n_in; ++k) partials += m.type(m.in(op, k)).size();

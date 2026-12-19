@@ -48,6 +48,154 @@ void check_exp_tab() {
   expect_true("exp_tab within 1 ulp", worst <= 1);
 }
 
+void check_exp_log1p_scalar() {
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kMin = std::numeric_limits<double>::min();
+  constexpr double kDen = std::numeric_limits<double>::denorm_min();
+  const double exp_specials[] = {kNaN,
+                                 kInf,
+                                 -kInf,
+                                 0.0,
+                                 -0.0,
+                                 -700.0,
+                                 700.0,
+                                 std::nextafter(-700.0, -kInf),
+                                 std::nextafter(700.0, kInf),
+                                 -708.0,
+                                 708.0,
+                                 -709.0,
+                                 709.0,
+                                 -745.0,
+                                 745.0,
+                                 kMin,
+                                 -kMin,
+                                 kDen,
+                                 -kDen,
+                                 1e-16,
+                                 -1e-16,
+                                 1e-8,
+                                 -1e-8,
+                                 -0.5,
+                                 0.5,
+                                 1.0,
+                                 -1.0,
+                                 kMax,
+                                 -kMax};
+  for (double x : exp_specials) {
+    const double got = exp_scalar(x);
+    const double want = std::exp(x);
+    if (both_nan(got, want)) continue;
+    if (std::fabs(x) <= kExpTabMaxAbs)
+      expect_true("exp_scalar special within 1 ulp", ulps(got, want) <= 1);
+    else
+      expect_true("exp_scalar fallback exact bits", same_bits(got, want));
+  }
+  expect_true("exp_scalar(+-0) == 1", same_bits(exp_scalar(0.0), 1.0) &&
+                                          same_bits(exp_scalar(-0.0), 1.0));
+
+  const double log1p_specials[] = {kNaN,
+                                   kInf,
+                                   -kInf,
+                                   0.0,
+                                   -0.0,
+                                   -1.0,
+                                   std::nextafter(-1.0, -kInf),
+                                   std::nextafter(-1.0, kInf),
+                                   -1.5,
+                                   -0.5,
+                                   kLog1pTinyMax,
+                                   -kLog1pTinyMax,
+                                   std::nextafter(kLog1pTinyMax, -kInf),
+                                   std::nextafter(kLog1pTinyMax, kInf),
+                                   std::nextafter(-kLog1pTinyMax, -kInf),
+                                   std::nextafter(-kLog1pTinyMax, kInf),
+                                   0.5,
+                                   1.0,
+                                   std::nextafter(1.0, -kInf),
+                                   std::nextafter(1.0, kInf),
+                                   kMin,
+                                   -kMin,
+                                   kDen,
+                                   -kDen,
+                                   1e-16,
+                                   -1e-16,
+                                   0x1.0p-54,
+                                   -0x1.0p-54,
+                                   0x1.0p-53,
+                                   -0x1.0p-53,
+                                   0x1.0p-26,
+                                   -0x1.0p-26,
+                                   0x1.0p52,
+                                   0x1.0p53,
+                                   0x1.0p54,
+                                   1e100,
+                                   1e300,
+                                   kMax};
+  for (double x : log1p_specials) {
+    const double got = log1p_scalar(x);
+    const double want = std::log1p(x);
+    if (both_nan(got, want)) continue;
+    if (x == 0.0)
+      expect_true("log1p_scalar preserves signed zero", same_bits(got, x));
+    else if (x > -1.0 && x < kInf)
+      expect_true("log1p_scalar special within 1 ulp", ulps(got, want) <= 1);
+    else
+      expect_true("log1p_scalar fallback exact bits", same_bits(got, want));
+  }
+
+  // Dense sweeps against libm (200k points each).
+  uint64_t state = 0x9e3779b97f4a7c15ull;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  uint64_t worst_exp = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double x;
+    switch (i & 3) {
+      case 0:
+        x = 1454.0 * u - 745.0;
+        break;
+      case 1:
+        x = 20.0 * u - 10.0;
+        break;
+      case 2:
+        x = (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(60.0 * u - 60.0);
+        break;
+      default:
+        x = (uniform() < 0.5 ? -1.0 : 1.0) * (699.0 + 11.0 * u);
+        break;
+    }
+    worst_exp = std::max(worst_exp, ulps(exp_scalar(x), std::exp(x)));
+  }
+  print_ulp_measure(kTest, "exp_scalar vs libm", (double)worst_exp, 1);
+  expect_true("exp_scalar within 1 ulp of libm", worst_exp <= 1);
+
+  uint64_t worst_log1p = 0;
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double x;
+    switch (i & 3) {
+      case 0:
+        x = -1.0 + std::exp2(53.0 * u - 53.0);
+        break;
+      case 1:
+        x = (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(60.0 * u - 60.0);
+        break;
+      case 2:
+        x = 3.0 * u - 0.999999;
+        break;
+      default:
+        x = std::exp2(1023.0 * u);
+        break;
+    }
+    worst_log1p = std::max(worst_log1p, ulps(log1p_scalar(x), std::log1p(x)));
+  }
+  print_ulp_measure(kTest, "log1p_scalar vs libm", (double)worst_log1p, 1);
+  expect_true("log1p_scalar within 1 ulp of libm", worst_log1p <= 1);
+}
+
 void check_erfc() {
   uint64_t worst_pos = 0, worst_neg = 0, worst_slope = 0;
   std::vector<double> xs;
@@ -69,8 +217,11 @@ void check_erfc() {
   // the points (so each block holds its own mix of regions), against the
   // lane, bit for bit; and in place. Builds without the lanes
   // (kBlockErfcLanes) give libm's bits instead.
-  const auto want_erfc = [](double x) {
-    return kBlockErfcLanes ? erfc_lane(x) : std::erfc(x);
+  const bool jit_erfc = stanli::jit_tier1::has_block_erfc();
+  const auto want_erfc = [jit_erfc](double x, int nb) {
+    const bool use_lanes =
+        kBlockErfcLanes || (jit_erfc && nb >= stanli::jit_tier1::kMinBlockN);
+    return use_lanes ? erfc_lane(x) : std::erfc(x);
   };
   const auto want_slope = [](double x) {
     return kBlockErfcLanes ? erfc_slope_lane(x) : stanli::erfc_slope(x);
@@ -83,8 +234,8 @@ void check_erfc() {
       block_erfc(xs.data() + at, out.data(), nb);
       block_erfc_slope(xs.data() + at, slope.data(), nb);
       for (int i = 0; i < nb; ++i) {
-        mismatches += !same_bits(out[i], want_erfc(xs[at + i])) &&
-                      !both_nan(out[i], want_erfc(xs[at + i]));
+        mismatches += !same_bits(out[i], want_erfc(xs[at + i], nb)) &&
+                      !both_nan(out[i], want_erfc(xs[at + i], nb));
         mismatches += !same_bits(slope[i], want_slope(xs[at + i])) &&
                       !both_nan(slope[i], want_slope(xs[at + i]));
       }
@@ -93,8 +244,9 @@ void check_erfc() {
   std::vector<double> inplace = xs;
   block_erfc(inplace.data(), inplace.data(), (int)inplace.size());
   for (size_t i = 0; i < xs.size(); ++i)
-    mismatches += !same_bits(inplace[i], want_erfc(xs[i])) &&
-                  !both_nan(inplace[i], want_erfc(xs[i]));
+    mismatches +=
+        !same_bits(inplace[i], want_erfc(xs[i], (int)inplace.size())) &&
+        !both_nan(inplace[i], want_erfc(xs[i], (int)inplace.size()));
   expect_eq("block_erfc and block_erfc_slope give the expected bits",
             (double)mismatches, 0.0);
 
@@ -238,6 +390,7 @@ void check_short_lse() {
 
 int main() {
   check_exp_tab();
+  check_exp_log1p_scalar();
   check_erfc();
   check_lgamma();
   check_short_lse();

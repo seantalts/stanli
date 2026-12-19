@@ -210,9 +210,7 @@ class UniqueRows {
         op.n_out != 1 || op.n_regions != 0)
       return false;
     const KernelSite& s = m_.site(op.site_id());
-    if (s.opcode != OP_MATVEC || s.dyn_lengths != 0 || s.dyn_extent_in >= 0 ||
-        s.idata.size() != 2)
-      return false;
+    if (s.opcode != OP_MATVEC || s.idata.size() != 2) return false;
     *rows = s.idata[0];
     *cols = s.idata[1];
     return *rows > 0 && *cols > 0 && len(m_.in(op, 0)) == *rows * *cols &&
@@ -229,8 +227,7 @@ class UniqueRows {
         (KernelCall)op.sub != KernelCall::Forward || op.n_regions != 0)
       return false;
     const KernelSite& s = m_.site(op.site_id());
-    return s.opcode == OP_ADD && s.variant == 0 && s.dyn_lengths == 0 &&
-           s.dyn_extent_in < 0;
+    return s.opcode == OP_ADD && s.variant == 0;
   }
 
   // Whether a, an operand of the location's chain, is a scalar or a finite
@@ -291,9 +288,7 @@ class UniqueRows {
         len(m_.out(op, 0)) != 1)
       return false;
     const KernelSite& s = m_.site(op.site_id());
-    if (s.stateful || s.make_state || s.udata || s.dyn_lengths != 0 ||
-        s.dyn_extent_in >= 0)
-      return false;
+    if (s.stateful || s.make_state || s.udata) return false;
     t->op = oi;
     t->mode = DensityMode::of(s.variant);
     if (t->mode.elementwise || t->mode.active == 0) return false;

@@ -55,10 +55,6 @@ struct OpListOp {
   const int* idata = nullptr;
   int64_t n_idata = 0;
   const void* udata = nullptr;
-  // KernelSite::dyn_capacity, dyn_extent_in and dyn_lengths.
-  int64_t dyn_capacity = 0;
-  int8_t dyn_extent_in = -1;
-  uint8_t dyn_lengths = 0;
   uint8_t unit_seed = 0;
 };
 
@@ -301,9 +297,6 @@ inline ModelProgram lower_oplist(const OpList& g,
       if (k && k->scratch_size)
         site.scratch_len = k->scratch_size(op_shape(op, g.slots.data()));
     }
-    site.dyn_lengths = op.dyn_lengths;
-    site.dyn_extent_in = op.dyn_extent_in;
-    site.dyn_capacity = op.dyn_capacity;
     std::vector<ir::Type> outs{type_of(g.slots[(size_t)op.out].len)};
     if (op.out2 >= 0) outs.push_back(type_of(g.slots[(size_t)op.out2].len));
     const std::vector<ir::ValueId> ys =

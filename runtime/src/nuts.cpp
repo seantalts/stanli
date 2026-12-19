@@ -2,19 +2,13 @@
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
-#include <stanli/row_kernel.hpp>
-#include <stanli/model_adapter.hpp>
 #include <stanli/rng_draw.hpp>
-
+#include <stanli/row_kernel.hpp>
 #include "initialize.hpp"
+#include "pure_executor_model.hpp"
+#include "pure_nuts.hpp"
 
 #include <stan/callbacks/logger.hpp>
-#include <stan/math/rev/core/chainablestack.hpp>
-#include <stan/mcmc/hmc/nuts/adapt_dense_e_nuts.hpp>
-#include <stan/mcmc/hmc/nuts/adapt_diag_e_nuts.hpp>
-#include <stan/mcmc/hmc/nuts/adapt_unit_e_nuts.hpp>
-#include <stan/mcmc/hmc/nuts/dense_e_nuts.hpp>
-#include <stan/mcmc/hmc/nuts/diag_e_nuts.hpp>
 #include <stan/mcmc/stepsize_adapter.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <stan/services/util/validate_dense_inv_metric.hpp>
@@ -219,17 +213,17 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   using rng_t = stan::rng_t;
   switch (cfg.metric) {
     case Metric::Unit:
-      return run_nuts_with<Metric::Unit,
-                           stan::mcmc::adapt_unit_e_nuts<ExecutorModel, rng_t>>(
+      return run_nuts_with<
+          Metric::Unit, pure_mcmc::adapt_unit_e_nuts<PureExecutorModel, rng_t>>(
           ex, cfg, stats, observe, progress, report);
     case Metric::Dense:
       if (cfg.adapt && !cfg.adapt_metric)
-        return run_nuts_with<
-            Metric::Dense, adapt_stepsize_only_nuts<
-                               stan::mcmc::dense_e_nuts<ExecutorModel, rng_t>>>(
+        return run_nuts_with<Metric::Dense,
+                             adapt_stepsize_only_nuts<pure_mcmc::dense_e_nuts<
+                                 PureExecutorModel, rng_t>>>(
             ex, cfg, stats, observe, progress, report);
-      return run_nuts_with<
-          Metric::Dense, stan::mcmc::adapt_dense_e_nuts<ExecutorModel, rng_t>>(
+      return run_nuts_with<Metric::Dense, pure_mcmc::adapt_dense_e_nuts<
+                                              PureExecutorModel, rng_t>>(
           ex, cfg, stats, observe, progress, report);
     case Metric::Diag:
       break;
@@ -237,10 +231,10 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   if (cfg.adapt && !cfg.adapt_metric)
     return run_nuts_with<Metric::Diag,
                          adapt_stepsize_only_nuts<
-                             stan::mcmc::diag_e_nuts<ExecutorModel, rng_t>>>(
+                             pure_mcmc::diag_e_nuts<PureExecutorModel, rng_t>>>(
         ex, cfg, stats, observe, progress, report);
   return run_nuts_with<Metric::Diag,
-                       stan::mcmc::adapt_diag_e_nuts<ExecutorModel, rng_t>>(
+                       pure_mcmc::adapt_diag_e_nuts<PureExecutorModel, rng_t>>(
       ex, cfg, stats, observe, progress, report);
 }
 
@@ -263,7 +257,7 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   // samplers. With the stream matched and the same draw order below, the
   // initial point is the same one CmdStan starts from.
   using rng_t = stan::rng_t;
-  ExecutorModel model(ex);
+  PureExecutorModel model(ex);
   WaRng chain_rng(cfg.seed, cfg.chain_id);
   rng_t& rng = chain_rng.gen();
   Sampler sampler(model, rng);
@@ -611,16 +605,6 @@ std::vector<ChainResult> run_nuts_chains(
       pool.emplace_back([&] {
         const ScopedThreadMessageQueue scoped_message_queue(
             parent_message_queue);
-        // stan-math REQUIRES this. Under STAN_THREADS its autodiff stack
-        // pointer is thread_local and starts null in every new thread;
-        // constructing a ChainableStack is what allocates that thread's
-        // tape, and the destructor frees it when the thread exits.
-        // CmdStan never writes this line because TBB's scheduler-entry
-        // hook (ad_tape_observer, init_chainablestack.hpp) does it for
-        // every worker -- and this build stubs TBB out. Without it the
-        // first nested_rev_autodiff on a worker dereferences null inside
-        // start_nested(), which is a segfault, not a wrong number.
-        stan::math::ChainableStack ad_tape_for_this_thread;
         const ParallelChainsScope parallel_chains(threads);
         for (size_t c = next++; c < n_chains; c = next++) {
           ProgressObserver one_progress;

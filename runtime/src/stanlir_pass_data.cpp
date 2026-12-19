@@ -2862,8 +2862,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
 }
 namespace pass_detail {
 bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
-  if (s.stateful || s.make_state != nullptr || s.dyn_lengths != 0 ||
-      s.may_throw || !s.idata.empty() || s.udata != nullptr || s.n_in != 1 ||
+  if (s.stateful || s.make_state != nullptr || s.may_throw ||
+      !s.idata.empty() || s.udata != nullptr || s.n_in != 1 ||
       s.in_len[0] != s.out_len)
     return false;
   switch (s.opcode) {
@@ -2907,7 +2907,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
   };
 
   auto const_max_abs = [&](ValueId v) -> double {
-    if (m.type(v).size_class != SizeClass::Static) return kInf;
     const double* p = const_data(m, I, v);
     if (!p) return kInf;
     const int64_t n = len(m, v);
@@ -2920,7 +2919,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
   };
 
   auto const_max_inv = [&](ValueId v) -> double {
-    if (m.type(v).size_class != SizeClass::Static) return kInf;
     const double* p = const_data(m, I, v);
     if (!p) return kInf;
     const int64_t n = len(m, v);
@@ -2955,8 +2953,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
     memo[v.v] = -1.0;
 
     const RegionId def_r = I.region_of(v);
-    const bool v_static = m.type(v).size_class == SizeClass::Static;
-    const int64_t lv = v_static ? len(m, v) : -1;
+    const int64_t lv = len(m, v);
     double total = 0.0;
 
     for (const auto& u : I.users[v.v]) {
@@ -2987,9 +2984,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         case OpKind::Broadcast: {
           const ValueId out = m.out(uop, 0);
-          if (m.type(out).size_class == SizeClass::Static) {
-            contrib = (double)len(m, out) * bound_of(out, depth + 1);
-          }
+          contrib = (double)len(m, out) * bound_of(out, depth + 1);
           break;
         }
         case OpKind::Extract:
@@ -3007,9 +3002,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             contrib = 0.0;
           } else {
             const ValueId out = m.out(uop, 0);
-            if (m.type(out).size_class == SizeClass::Static) {
-              contrib = (double)len(m, out) * bound_of(out, depth + 1);
-            }
+            contrib = (double)len(m, out) * bound_of(out, depth + 1);
           }
           break;
         }
@@ -3043,11 +3036,8 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
         case OpKind::Binary: {
           const ValueId out = m.out(uop, 0);
           double bcast = 1.0;
-          if (v_static && lv == 1 &&
-              m.type(out).size_class == SizeClass::Static && len(m, out) > 1) {
+          if (lv == 1 && len(m, out) > 1) {
             bcast = (double)len(m, out);
-          } else if (!v_static || m.type(out).size_class != SizeClass::Static) {
-            break;
           }
           switch ((BinaryOp)uop.sub) {
             case BinaryOp::Add:
@@ -3079,7 +3069,6 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
         }
         case OpKind::Ternary: {
           const ValueId out = m.out(uop, 0);
-          if (!v_static || m.type(out).size_class != SizeClass::Static) break;
           const double bcast =
               (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
           if ((TernaryOp)uop.sub == TernaryOp::Fma) {
@@ -3116,9 +3105,8 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             contrib = 0.0;
             break;
           }
-          if (s.dyn_lengths != 0) break;
+          if (s.opcode == OP_LOG_SUM_EXP && uop.n_in != 1) break;
           const ValueId out = m.out(uop, 0);
-          if (!v_static || m.type(out).size_class != SizeClass::Static) break;
           const double bcast =
               (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
           switch (s.opcode) {
@@ -3226,9 +3214,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
 
     const ValueId g_val = m.in(op, 0);
     const ValueId y = m.out(op, 0);
-    if (m.type(g_val).elem != Elem::F64 || m.type(y).elem != Elem::F64 ||
-        m.type(g_val).size_class != SizeClass::Static ||
-        m.type(y).size_class != SizeClass::Static)
+    if (m.type(g_val).elem != Elem::F64 || m.type(y).elem != Elem::F64)
       continue;
     const int64_t ny = len(m, y);
     if (ny <= 1 || len(m, g_val) != ny || !fits_i32(ny)) continue;
@@ -3250,9 +3236,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         g_op.n_in == 2 && g_op.n_out == 1 && g_op.n_regions == 0) {
       x = m.in(g_op, 0);
       orig_idx = m.in(g_op, 1);
-      if (m.type(x).elem != Elem::F64 ||
-          m.type(x).size_class != SizeClass::Static || len(m, orig_idx) != ny)
-        continue;
+      if (m.type(x).elem != Elem::F64 || len(m, orig_idx) != ny) continue;
       const int64_t nx = len(m, x);
       if (nx <= 0 || !fits_i32(nx)) continue;
       const double* p = const_data(m, I, orig_idx);
@@ -3330,9 +3314,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
           gs.n_in != 1 || (int64_t)gs.idata.size() != ny)
         continue;
       x = m.in(g_op, 0);
-      if (m.type(x).elem != Elem::F64 ||
-          m.type(x).size_class != SizeClass::Static)
-        continue;
+      if (m.type(x).elem != Elem::F64) continue;
       const int64_t nx = len(m, x);
       if (nx <= 0 || !fits_i32(nx)) continue;
       at = gs.idata;
@@ -3536,10 +3518,7 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
     const ValueId b = m.in(op, 1);
     const ValueId y = m.out(op, 0);
     if (m.type(a).elem != Elem::F64 || m.type(b).elem != Elem::F64 ||
-        m.type(y).elem != Elem::F64 ||
-        m.type(a).size_class != SizeClass::Static ||
-        m.type(b).size_class != SizeClass::Static ||
-        m.type(y).size_class != SizeClass::Static)
+        m.type(y).elem != Elem::F64)
       continue;
     const int64_t ny = len(m, y);
     const int64_t na = len(m, a);
@@ -3853,9 +3832,7 @@ bool try_elementwise_kernel_op(const Module& m, const FnInfo& I, const Op& op,
       op.n_out != 1 || op.n_regions != 0)
     return false;
   const KernelSite& s = m.site(op.site_id());
-  if (s.stateful || s.make_state != nullptr || s.dyn_lengths != 0 ||
-      s.dyn_extent_in >= 0)
-    return false;
+  if (s.stateful || s.make_state != nullptr) return false;
   for (int k = 0; k < op.n_in; ++k) {
     if (I.act(m.in(op, k)) && ((s.adjoint_mask >> k) & 1u) == 0) return false;
   }
@@ -3980,9 +3957,7 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 
       const ValueId vec = m.out(prod, 0);
       const Type vt = m.type(vec);
-      if (vt.size_class != SizeClass::Static || vt.rank != 1 ||
-          vt.elem != Elem::F64)
-        continue;
+      if (vt.rank != 1 || vt.elem != Elem::F64) continue;
       const int64_t vec_len = vt.size();
       if (vec_len <= 1) continue;
 
@@ -4020,10 +3995,6 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
       for (int k = 0; k < prod.n_in; ++k) {
         const ValueId in_k = m.in(prod, k);
         const Type it = m.type(in_k);
-        if (it.size_class != SizeClass::Static) {
-          ins_ok = false;
-          break;
-        }
         const int64_t in_len = it.size();
         if (in_len == 1) continue;
         if (it.rank == 1 && in_len == vec_len) {
@@ -4343,10 +4314,8 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
       return false;
     const ValueId x = m.in(bop, 0);
     const ValueId d = m.in(bop, 1);
-    if (m.type(d).elem != Elem::F64 ||
-        m.type(d).size_class != SizeClass::Static || m.type(d).size() != 1 ||
-        m.type(x).elem != Elem::F64 ||
-        m.type(x).size_class != SizeClass::Static || m.type(x).size() != 1 ||
+    if (m.type(d).elem != Elem::F64 || m.type(d).size() != 1 ||
+        m.type(x).elem != Elem::F64 || m.type(x).size() != 1 ||
         I.within(I.region_of(d), body) || !I.within(I.region_of(x), body))
       return false;
     return div_uses_only_smooth_lp(body, m.out(bop, 0));

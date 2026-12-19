@@ -42,15 +42,22 @@ double lse_fwd_partials(const double* data, int64_t len, double* partials) {
 }
 
 void lse_fwd(KernelCtx& ctx) {
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
   ctx.out.data[0] =
-      lse_fwd_partials(ctx.in[0].data, ctx.in[0].len, ctx.scratch);
+      lse_fwd_partials(ctx.in[0].data + r.begin, r.len, ctx.scratch);
 }
 
 void lse_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  const int64_t n = ctx.in[0].len;
-  Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data, n) +=
-      ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch, n);
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[0].data + r.begin, r.len) +=
+      ctx.out_adj * Eigen::Map<const Eigen::ArrayXd>(ctx.scratch, r.len);
 }
 
 // ---- a StanLIR reduction over rows ---------------------------------------

@@ -9,8 +9,6 @@
 #include <stanli/large_stack.hpp>
 #include <stanli/threading.hpp>
 
-#include <stan/math/rev/core/chainablestack.hpp>
-
 #include <cstring>
 
 namespace stanli {
@@ -123,9 +121,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
 }
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed, const CompileOptions& options) {
-  std::optional<stan::math::ChainableStack> autodiff_stack_of_caller;
-  if (thread_safe_build() && stan::math::ChainableStack::instance_ == nullptr)
-    autodiff_stack_of_caller.emplace();
   // The program without the Jacobian is a second compile of a model that
   // was reported already.
   const bool report_enabled =

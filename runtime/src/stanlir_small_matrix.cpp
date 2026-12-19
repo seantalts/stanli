@@ -81,8 +81,7 @@ struct Call {
 
 bool static_f64(const Module& m, ValueId v) {
   const Type& t = m.type(v);
-  return t.size_class == SizeClass::Static && t.elem == Elem::F64 &&
-         t.rank <= 2 && (t.rank < 2 || t.layout == 0);
+  return t.elem == Elem::F64 && t.rank <= 2;
 }
 
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
@@ -93,9 +92,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       op.n_regions != 0 || (op.flags & (kEffect | kKeepUnread | kCompensated)))
     return std::nullopt;
   const KernelSite& s = m.site(op.site_id());
-  if (s.stateful || s.make_state != nullptr || s.dyn_lengths != 0 ||
-      s.dyn_extent_in >= 0)
-    return std::nullopt;
+  if (s.stateful || s.make_state != nullptr) return std::nullopt;
   const ValueId y = m.out(op, 0);
   if (!static_f64(m, y)) return std::nullopt;
   // Only parameter-dependent calls: a call on data runs at preparation.
@@ -217,7 +214,7 @@ int64_t const_element(const Module& m, const FnInfo& I, const Op& r) {
   }
   if (count == 1 && t.rank != 1)
     return at[0] >= 0 && at[0] < t.size() ? at[0] : -1;
-  if (count != t.rank || t.layout != 0) return -1;
+  if (count != t.rank) return -1;
   int64_t flat = 0, stride = 1;
   for (int d = 0; d < count; ++d) {
     if (at[(size_t)d] < 0 || at[(size_t)d] >= t.dims[(size_t)d]) return -1;

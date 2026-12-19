@@ -17,12 +17,6 @@ case "$machine" in
   x86_64* | amd64* | i?86*) arch_cppflags= ;;
   *) arch_cppflags=-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false ;;
 esac
-# The package ships Eigen's SIMD code only for x86 and arm64. Eigen on other
-# CPUs uses its portable scalar code.
-case "$machine" in
-  x86_64* | amd64* | i?86* | aarch64* | arm64*) ;;
-  *) arch_cppflags="$arch_cppflags -DEIGEN_DONT_VECTORIZE" ;;
-esac
 # The runtime's interpreter and its JIT must give the same bits, because a
 # chain switches from one to the other mid-run. The JIT emits a multiply and
 # an add as two instructions, so the C++ compiler must not fuse a * b + c into

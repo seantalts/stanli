@@ -4,6 +4,7 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
+#include <stanli/jit_tier1.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -397,6 +398,25 @@ void pow_int_bwd(KernelCtx& ctx) {
 }
 
 void dot_fwd(KernelCtx& ctx) {
+  if (ctx.n_in == 6) {
+    const CheckedRange r0 =
+        checked_range(ctx.in[2].data[0], ctx.in[3].data[0], ctx.in[0].len);
+    const CheckedRange r1 =
+        checked_range(ctx.in[4].data[0], ctx.in[5].data[0], ctx.in[1].len);
+    if (ctx.variant == 1) {
+      double sum = 0;
+      for (int64_t i = 0; i < r0.len; ++i) {
+        const double x = ctx.in[0].data[r0.begin + i];
+        sum += x * x;
+      }
+      ctx.out.data[0] = sum;
+      return;
+    }
+    ctx.out.data[0] =
+        ir::dot_value(ctx.in[0].data + r0.begin, ctx.in[1].data + r1.begin,
+                      r0.len, ctx.variant);
+    return;
+  }
   if (ctx.variant == 1) {
     double sum = 0;
     for (int64_t i = 0; i < ctx.in[0].len; ++i)
@@ -409,26 +429,41 @@ void dot_fwd(KernelCtx& ctx) {
 }
 void dot_bwd(KernelCtx& ctx) {
   const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  CheckedRange r0{0, ctx.in[0].len};
+  CheckedRange r1{0, ctx.n_in > 1 ? ctx.in[1].len : 0};
+  if (ctx.n_in == 6) {
+    r0 = checked_range(ctx.in[2].data[0], ctx.in[3].data[0], ctx.in[0].len);
+    r1 = checked_range(ctx.in[4].data[0], ctx.in[5].data[0], ctx.in[1].len);
+  }
+  const int64_t n = r0.len;
+  const double* x0 = ctx.in[0].data + r0.begin;
   if (ctx.variant == 1) {
     if (ctx.in_adj[0].data) {
+      MapA d0(ctx.in_adj[0].data + r0.begin, n);
+      CMapA a0(x0, n);
       if (ow)
-        dx_a(ctx, 0) = (2.0 * ctx.out_adj) * in_a(ctx, 0);
+        d0 = (2.0 * ctx.out_adj) * a0;
       else
-        dx_a(ctx, 0) += (2.0 * ctx.out_adj) * in_a(ctx, 0);
+        d0 += (2.0 * ctx.out_adj) * a0;
     }
     return;
   }
+  const double* x1 = ctx.in[1].data + r1.begin;
   if (ctx.in_adj[0].data) {
+    MapA d0(ctx.in_adj[0].data + r0.begin, n);
+    CMapA a1(x1, n);
     if (ow)
-      dx_a(ctx, 0) = ctx.out_adj * in_a(ctx, 1);
+      d0 = ctx.out_adj * a1;
     else
-      dx_a(ctx, 0) += ctx.out_adj * in_a(ctx, 1);
+      d0 += ctx.out_adj * a1;
   }
   if (ctx.in_adj[1].data) {
+    MapA d1(ctx.in_adj[1].data + r1.begin, n);
+    CMapA a0(x0, n);
     if (ow)
-      dx_a(ctx, 1) = ctx.out_adj * in_a(ctx, 0);
+      d1 = ctx.out_adj * a0;
     else
-      dx_a(ctx, 1) += ctx.out_adj * in_a(ctx, 0);
+      d1 += ctx.out_adj * a0;
   }
 }
 
@@ -893,11 +928,13 @@ bool dot_adj_overwrite(uint8_t variant, int k, int64_t orig_len,
                        int64_t out_len, const int64_t* in_len, int n_in,
                        int64_t* written_len) {
   (void)out_len;
-  if (k < 0 || k >= n_in || orig_len <= 0) return false;
+  // Ranged OP_DOT (n_in == 6) writes only the selected slice (or nothing for
+  // an empty slice), so it must never claim full-vector kAdjOverwrite.
+  if (n_in != 2 || k < 0 || k >= n_in || orig_len <= 0) return false;
   if (variant == 1) {
     if (k != 0) return false;
   } else {
-    if (k >= 2 || n_in < 2 || !in_len || in_len[0] != in_len[1]) return false;
+    if (!in_len || in_len[0] != in_len[1]) return false;
   }
   if (written_len) *written_len = orig_len;
   return true;
@@ -970,8 +1007,14 @@ void register_eltwise_kernels() {
 
 namespace ir {
 
-double dot_value(const double* a, const double* b, int64_t n,
-                 uint32_t variant) noexcept {
+STANLI_ALIGN_FUNCTION_64 double dot_value(const double* __restrict a,
+                                          const double* __restrict b, int64_t n,
+                                          uint32_t variant) noexcept {
+  if (n >= jit_tier1::kMinDotN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      return k->dot_value(a, b, n);
+    }
+  }
   if (variant == kDotEigen)
     return Eigen::Map<const Eigen::VectorXd>(a, n).dot(
         Eigen::Map<const Eigen::VectorXd>(b, n));

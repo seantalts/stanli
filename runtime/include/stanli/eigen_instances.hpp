@@ -102,12 +102,20 @@
   X(triangular_solve_vector<double, double, Index, 1, 5, false, 0>)           \
   X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)
 
+#if EIGEN_VERSION_AT_LEAST(5, 0, 0)
+#define STANLI_EIGEN_PARTIAL_PIV_LU(P) \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>, int>;
+#else
+#define STANLI_EIGEN_PARTIAL_PIV_LU(P) \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>>;
+#endif
+
 // The factorizations' out-of-line steps, applied to an explicit-instantiation
 // prefix P (`template` or `extern template`), inside namespace Eigen: the
 // partial-pivoting LU of a dense matrix and the Cholesky (LLT) and LDLT
 // factorizations of its lower triangle.
 #define STANLI_EIGEN_DOUBLE_FACTORIZATIONS(P)                                  \
-  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>, int>;                 \
+  STANLI_EIGEN_PARTIAL_PIV_LU(P)                                               \
   P bool internal::ldlt_inplace<Lower>::unblocked<                             \
       Matrix<double, Dynamic, Dynamic>, Transpositions<Dynamic, Dynamic, int>, \
       Matrix<double, Dynamic, 1>>(Matrix<double, Dynamic, Dynamic>&,           \

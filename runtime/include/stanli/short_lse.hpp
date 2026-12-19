@@ -1,5 +1,5 @@
 // The short log_sum_exp: log_sum_exp of n <= kShortLogSumExp (8) elements
-// (stanlir_ops_gen.hpp), over one row or over many rows at once.
+// (stanlir_ops.hpp), over one row or over many rows at once.
 //
 // The value of x[0, n): n == 0 gives -inf. Otherwise m is x[0], replaced in
 // order of k by each x[k] > m. When m is not finite, the value is the first

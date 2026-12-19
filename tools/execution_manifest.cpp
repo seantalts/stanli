@@ -62,8 +62,7 @@ std::string bits(double v) {
 
 std::string type_text(const stanli::ir::Type& t) {
   std::ostringstream o;
-  o << "e" << (int)t.elem << "r" << (int)t.rank << "l" << (int)t.layout << "f"
-    << (int)t.flags << "s" << (int)t.size_class;
+  o << "e" << (int)t.elem << "r" << (int)t.rank << "f" << (int)t.flags;
   for (int k = 0; k < t.rank; ++k) o << (k ? "x" : "[") << t.dims[(size_t)k];
   if (t.rank) o << "]";
   return o.str();

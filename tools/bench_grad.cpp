@@ -9,7 +9,7 @@
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_profile.hpp>
-#include <stanli/model_adapter.hpp>
+#include <stanli/rejection.hpp>
 
 #include <stan/math.hpp>
 #include "benchmark_timer.hpp"
@@ -198,9 +198,17 @@ int benchmark_main(int argc, char** argv) {
   Eigen::VectorXd grad(n);
   double sink = 0;
   double lp = 0;
-  stanli::ExecutorModel model(ex);
-  stan::callbacks::logger logger;
-  const auto one = [&]() { stan::model::gradient(model, q, lp, grad, logger); };
+  const auto one = [&]() {
+    Eigen::Map<Eigen::VectorXd>(ex.params_data(), n) = q;
+    if (grad.size() != n) grad.resize(n);
+    try {
+      lp = ex.gradient(grad.data());
+    } catch (const std::exception& e) {
+      if (stanli::ends_run(e)) throw;
+      lp = -std::numeric_limits<double>::infinity();
+      grad.setZero();
+    }
+  };
   if (profile) {
     // The first point of the file (the corpus's reference run), or the
     // fixed first point. One gradient first, so that the profile leaves

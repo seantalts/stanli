@@ -75,8 +75,12 @@ struct GemvArith {
 constexpr GemvArith eigen_gemv_arith() {
   using Traits = Eigen::internal::packet_traits<double>;
   using Half = Eigen::internal::unpacket_traits<typename Traits::half>;
+#ifdef EIGEN_SCALAR_MADD_USE_FMA
   if (!Traits::Vectorizable)
     return GemvArith{1, EIGEN_SCALAR_MADD_USE_FMA != 0};
+#else
+  if (!Traits::Vectorizable) return GemvArith{1, false};
+#endif
 #ifdef EIGEN_VECTORIZE_FMA
   constexpr bool fused = true;
 #else
@@ -96,8 +100,8 @@ constexpr GemvArith eigen_gemv_arith() {
 // them before it writes.
 inline bool matvec_takes(const KernelSite& site, const KernelSlot& k,
                          bool backward, int64_t* rows_out, int64_t* cols_out) {
-  if (site.opcode != OP_MATVEC || site.udata || site.dyn_lengths ||
-      site.scratch_len != 0 || site.idata.size() != 2 || k.n != 2)
+  if (site.opcode != OP_MATVEC || site.udata || site.scratch_len != 0 ||
+      site.idata.size() != 2 || k.n != 2)
     return false;
   const int64_t rows = site.idata[0], cols = site.idata[1];
   // Above 128 rows, Eigen's cache-blocked GEMV beats the unblocked inline loop
@@ -139,8 +143,8 @@ inline bool matvec_takes(const KernelSite& site, const KernelSlot& k,
 // the pullback's three adjoint cells.
 inline bool gemm_takes(const KernelSite& site, const KernelSlot& k,
                        bool backward, int64_t* rows_out, int64_t* cols_out) {
-  if (site.opcode != OP_GEMM || site.udata || site.dyn_lengths ||
-      site.scratch_len != 0 || site.idata.size() != 3 || k.n != 2)
+  if (site.opcode != OP_GEMM || site.udata || site.scratch_len != 0 ||
+      site.idata.size() != 3 || k.n != 2)
     return false;
   const int64_t rows = site.idata[0], cols = site.idata[1];
   if (site.idata[2] != 1 || rows < 2 || rows > 128 || cols < 2 || cols >= 128 ||

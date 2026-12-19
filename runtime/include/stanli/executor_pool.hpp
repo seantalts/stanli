@@ -35,7 +35,6 @@ namespace stanli {
 class ExecutorPool {
   struct Entry;
   struct Slot;
-  struct Stack;
   struct Tls;
 
  public:
@@ -61,23 +60,17 @@ class ExecutorPool {
 
    private:
     friend class ExecutorPool;
-    Lease(Executor* ex, Entry* entry, Slot* slot, bool counted)
-        : ex_(ex), entry_(entry), slot_(slot), counted_(counted) {}
+    Lease(Executor* ex, Entry* entry, Slot* slot)
+        : ex_(ex), entry_(entry), slot_(slot) {}
 
     Executor* ex_;
     Entry* entry_;
     Slot* slot_;
-    bool counted_;
   };
 
-  // An executor for the duration of one evaluation. Also makes sure the
-  // calling thread has an autodiff stack, which stan-math requires of
-  // every thread that builds a nested tape and does not create by itself:
-  // a thread without one gets a pool-owned stack for as long as it holds
-  // any lease, and must release every lease on the thread that acquired it.
-  // Leases of several pools on one thread share that stack. It is counted,
-  // so a pool may be destroyed once its own leases have ended, even while a
-  // lease of another pool still uses the stack that it lent.
+  // An executor for the duration of one evaluation. A lease must be released
+  // on the thread that acquired it, because it holds a pointer to that
+  // thread's TLS slot.
   Lease acquire();
 
   uint64_t generation() const { return gen_; }

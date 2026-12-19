@@ -610,8 +610,7 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
     int64_t primal_lens[6] = {};
     for (int j = 0; j < n && j < 6 && n + j < op.n_in; ++j)
       primal_lens[j] = val_len(m.in(op, n + j));
-    bool shape_ok =
-        site.dyn_lengths == 0 && (is_dens || site.adj_overwrite != nullptr);
+    bool shape_ok = is_dens || site.adj_overwrite != nullptr;
 
     for (int k = 0; k < n && k < op.n_in; ++k) {
       if (((site.adjoint_mask >> k) & 1u) == 0) continue;

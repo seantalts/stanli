@@ -86,7 +86,9 @@ set(STANLI_IR_SOURCES
   runtime/src/stanlir_builder.cpp
   runtime/src/stanlir_stage.cpp
   runtime/src/stanlir_jit_runner.cpp
-  runtime/src/stanlir_profile.cpp)
+  runtime/src/stanlir_profile.cpp
+  runtime/src/jit_tier1.cpp
+  runtime/src/jit_blas.cpp)
 
 # The JIT (runtime/src/jit_veclift.hpp): a StanLIR frontend in plain C++17
 # over libs/veclift. Natively (STANLI_ENABLE_JIT) it generates ARM64 or

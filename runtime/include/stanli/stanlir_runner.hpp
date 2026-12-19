@@ -38,11 +38,10 @@ namespace stanli {
 namespace ir {
 
 enum class ProgramKind : uint8_t {
-  Island,     // a region of a model block: live-ins -> live-outs (+ target)
+  Model,      // a whole model's log_prob or write_array (lower_mir_model)
   Callback,   // a solver callback: (t, y[, y'], theta..., x_r...) -> f
   RegionMap,  // a mapped loop body: live-ins -> live-outs (+ target)
-  Function,   // a standalone function, or a whole model's log_prob or
-              // write_array (lower_mir_model)
+  Function,   // a standalone function (e.g., reduce_sum chunk)
 };
 
 // One flat input of the program, in parameter order.
@@ -78,18 +77,17 @@ struct CallbackLayout {
 struct StanLirProgram {
   std::shared_ptr<const Module> module;
   // The Fwd/Bwd pair of the function that takes a gradient. Absent
-  // (kNone) for a forward-only program, such as a generated-quantities
-  // island.
+  // (kNone) for a forward-only program, such as write_array.
   AdResult ad;
   // The plain function before AD: log_prob<double>, and the callback value
   // when no derivative is needed.
   uint32_t plain_fn = kNone;
   // A forward-only function of generated quantities.
   uint32_t wa_fn = kNone;
-  ProgramKind kind = ProgramKind::Island;
+  ProgramKind kind = ProgramKind::Model;
   std::vector<LiveIn> ins;
   std::vector<LiveOut> outs;
-  // The function adds to the target (islands and region maps); the delta
+  // The function adds to the target (region maps); the delta
   // is returned beside the outputs.
   bool has_target = false;
   // print, reject or fatal_error: the program runs even when no output is

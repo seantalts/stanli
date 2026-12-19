@@ -12,6 +12,7 @@
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
+#include "jit_veclift_pullbacks.hpp"
 
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/kernel_types.hpp>
@@ -718,13 +719,18 @@ struct VecGen {
       const Value cb = aaddr(e.coff(d));
       lanes(n, [&](Value k, Type t) {
         const Value sk = elem(s, Value{}, k, t);
-        const Value v = u == UnaryOp::Exp ? b().mul(sk, elem(y, Value{}, k, t))
-                                          : b().div(sk, elem(x, Value{}, k, t));
         const Value a = at(cb, k);
         const Value base =
             ow ? (t == Type::F64 ? e.cf(0.0) : b().splat(e.cf(0.0)))
                : b().load(t, a, 0, ct(d, n));
-        b().store(b().add(base, v), a, 0, ct(d, n));
+        const Value r = emit_unary_pullback_into(
+            b(), t,
+            [&](double c) {
+              return t == Type::F64 ? e.cf(c) : b().splat(e.cf(c));
+            },
+            u, sk, [&] { return base; }, [&] { return elem(x, Value{}, k, t); },
+            [&] { return elem(y, Value{}, k, t); }, nullptr);
+        b().store(r, a, 0, ct(d, n));
       });
       wrote_adj();
       return true;
@@ -1364,7 +1370,7 @@ struct VecGen {
       // Class 0: the run starts sa and sb are not checked here.
       loop(n, [&](Value k) {
         const Value p = at(xb, k);
-        Value x = b().add(e.cf(0.0), b().mul(t, b().load(Type::F64, p)));
+        Value x = b().mul(t, b().load(Type::F64, p));
         if (comp) {
           fold_at(cb, mj::MemTag{}, eb, mj::MemTag{}, k,
                   b().add(e.cf(-0.0), x));

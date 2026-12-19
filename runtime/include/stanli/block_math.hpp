@@ -11,6 +11,7 @@
 
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
+#include <stanli/jit_tier1.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -63,6 +64,18 @@ inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
   }
 }
 
+STANLI_BLOCK_NOINLINE inline double stan_inv_logit_fallback(double x) noexcept {
+  return stan::math::inv_logit(x);
+}
+
+STANLI_BLOCK_NOINLINE inline double stan_log1p_exp_fallback(double x) noexcept {
+  return stan::math::log1p_exp(x);
+}
+
+STANLI_BLOCK_NOINLINE inline double stan_lgamma_fallback(double x) noexcept {
+  return stan::math::lgamma(x);
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -92,6 +105,12 @@ STANLI_BLOCK_NOINLINE inline void block_log(const double* in, double* out,
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_log);
     return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_log(in, out, nb);
+      return;
+    }
   }
 #if STANLI_BLOCK_POLY
   constexpr double kMinNorm = 2.2250738585072014e-308;
@@ -127,6 +146,12 @@ STANLI_BLOCK_NOINLINE inline void block_exp(const double* in, double* out,
     detail::run_unary_overlap(in, out, nb, block_exp);
     return;
   }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_exp(in, out, nb);
+      return;
+    }
+  }
 #if STANLI_BLOCK_POLY
   int special = 0;
   STANLI_LANES
@@ -160,6 +185,12 @@ STANLI_BLOCK_NOINLINE inline void block_log1p_unchecked(const double* in,
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_log1p_unchecked);
     return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_log1p_unchecked(in, out, nb);
+      return;
+    }
   }
 #if STANLI_BLOCK_POLY
   // log1p_unit covers [0, 1], the range of log1p(exp(-|z|)) in the logit
@@ -318,6 +349,12 @@ STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
     return;
   }
   const double* tbl = stan_lgamma_int_table();
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_lgamma(in, out, nb, tbl, &detail::stan_lgamma_fallback);
+      return;
+    }
+  }
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
     const double* x = in + off;
@@ -417,6 +454,12 @@ STANLI_BLOCK_NOINLINE inline void block_log1p_exp(const double* in, double* out,
     detail::run_unary_overlap(in, out, nb, block_log1p_exp);
     return;
   }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_log1p_exp(in, out, nb, &detail::stan_log1p_exp_fallback);
+      return;
+    }
+  }
   // Split exp_normal and log1p_unit into two chunked loops over a small L1
   // buffer so neither loop spills vector constants on 32-register targets.
   alignas(64) double u[kB];
@@ -453,6 +496,12 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_inv_logit);
     return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_inv_logit(in, out, nb, &detail::stan_inv_logit_fallback);
+      return;
+    }
   }
   int special = 0;
   STANLI_LANES
@@ -491,6 +540,12 @@ STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_erfc);
     return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      k->block_erfc(in, out, nb);
+      return;
+    }
   }
   if constexpr (!kBlockErfcLanes) {
     for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);

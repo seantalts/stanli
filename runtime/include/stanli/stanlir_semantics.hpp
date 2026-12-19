@@ -90,11 +90,15 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   if constexpr (op == UnaryOp::Neg) {
     return -x;
   } else if constexpr (op == UnaryOp::Exp) {
-    return std::exp(x);
+    return stanli::block_math::exp_scalar(x);
   } else if constexpr (op == UnaryOp::Log) {
     return std::log(x);
   } else if constexpr (op == UnaryOp::Log1p) {
-    return aux == kLog1pChecked ? stan::math::log1p(x) : std::log1p(x);
+    if (aux == kLog1pChecked) {
+      if (std::isnan(x)) return x;
+      if (x < -1.0) return stan::math::log1p(x);
+    }
+    return stanli::block_math::log1p_scalar(x);
   } else if constexpr (op == UnaryOp::Expm1) {
     return std::expm1(x);
   } else if constexpr (op == UnaryOp::Sin) {
@@ -146,7 +150,9 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Not) {
     return x == 0.0 ? 1.0 : 0.0;
   } else if constexpr (op == UnaryOp::Log1m) {
-    return stan::math::log1m(x);
+    if (std::isnan(x)) return -x;
+    if (x > 1.0) return stan::math::log1m(x);
+    return stanli::block_math::log1p_scalar(-x);
   } else if constexpr (op == UnaryOp::IAbs) {
     return (double)int_abs(to_int(x));
   } else if constexpr (op == UnaryOp::Table) {

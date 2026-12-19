@@ -18,6 +18,15 @@
 #include <type_traits>
 #include <vector>
 
+#ifndef STANLI_ALIGN_FUNCTION_64
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && \
+    !defined(__wasm__)
+#define STANLI_ALIGN_FUNCTION_64 __attribute__((aligned(64)))
+#else
+#define STANLI_ALIGN_FUNCTION_64
+#endif
+#endif
+
 namespace stanli {
 
 class WaRng;
@@ -364,17 +373,9 @@ struct SolverActivity {
 // except under values_only. Zero is today's single-input op.
 inline constexpr uint8_t kEigFromPair = 1u;
 
-// Bit 6 of a dynamic-length mask names the output; bits 0..5 name inputs.
-inline constexpr uint8_t kDynamicLengthOutput = 1u << 6;
-// Bit 7: the flagged inputs are runtime ranges `x[lo:hi]` of their slots.
-// The j-th flagged input (in input order) takes its bounds from
-// in[dyn_extent_in + 2j] (lo) and in[dyn_extent_in + 2j + 1] (hi), both
-// 1-based; it (and its adjoint) becomes the view of its elements lo..hi,
-// empty when hi < lo. The lowering has already checked the bounds in
-// Stan's order, and that ranges a kernel pairs up have equal lengths.
-inline constexpr uint8_t kDynamicRange = 1u << 7;
+// Bit 0..5 of a mask name inputs.
 static_assert(sizeof(KernelShape::in_len) / sizeof(int64_t) == 6,
-              "a dynamic-length mask has one bit per input");
+              "an input mask has one bit per input");
 
 // Per-call view handed to kernels. Assembled by the executor; kernels never
 // see slots or arenas directly.
@@ -395,9 +396,6 @@ struct KernelCtx {
   double out_adj = 0;            // scalar-output ops
   Desc out_adj_vec{nullptr, 0};  // vector-output ops
   double out2_adj = 0;           // adjoint of the second output
-  int64_t dyn_capacity = 0;
-  int8_t dyn_extent_in = -1;
-  uint8_t dyn_lengths = 0;
   // Bit 0: KernelSite::unit_seed (copied by the executor).
   // Bit 1 (kCtxAdjOverwrite): backward call's first-write overwrite flag
   // (the op's kAdjOverwrite flag); kernels that support overwrite may store
@@ -420,7 +418,7 @@ inline ScratchArena* ctx_scratch(const KernelCtx& ctx) noexcept {
 
 // Copied per call on hot paths; the typed views above decode the existing
 // byte rather than widening the struct.
-static_assert(sizeof(void*) != 8 || sizeof(KernelCtx) == 336, "KernelCtx grew");
+static_assert(sizeof(void*) != 8 || sizeof(KernelCtx) == 328, "KernelCtx grew");
 
 inline DensityMode density_mode(const KernelCtx& c) {
   return DensityMode::of(c.variant);
@@ -441,90 +439,22 @@ inline SolverActivity solver_activity(const KernelShape& shape) {
   return SolverActivity::of(shape.variant);
 }
 
-inline void apply_dynamic_range(KernelCtx& c, bool forward) {
-  constexpr int kMaxIn = static_cast<int>(sizeof(c.in) / sizeof(c.in[0]));
-  int64_t begin[kMaxIn] = {}, len[kMaxIn] = {};
-  int bound = c.dyn_extent_in;
-  // Every range is checked before any view moves.
-  for (int k = 0; k < c.dyn_extent_in; ++k) {
-    if (!(c.dyn_lengths & (1u << k))) continue;
-    assert(bound + 1 < kMaxIn && c.in[bound].len == 1 &&
-           c.in[bound + 1].len == 1);
-    const double lo = c.in[bound].data[0];
-    const double hi = c.in[bound + 1].data[0];
-    bound += 2;
-    if (!(hi >= lo)) continue;
-    if (!(lo >= 1) || !(hi <= static_cast<double>(c.in[k].len)) ||
-        lo != static_cast<double>(static_cast<int64_t>(lo)) ||
-        hi != static_cast<double>(static_cast<int64_t>(hi)))
-      throw std::domain_error("logical range exceeds graph capacity");
-    begin[k] = static_cast<int64_t>(lo) - 1;
-    len[k] = static_cast<int64_t>(hi) - begin[k];
-  }
-  for (int k = 0; k < c.dyn_extent_in; ++k)
-    if (c.dyn_lengths & (1u << k)) {
-      if (c.in[k].data) c.in[k].data += begin[k];
-      c.in[k].len = len[k];
-      if (!forward) {
-        if (c.in_adj[k].data) c.in_adj[k].data += begin[k];
-        c.in_adj[k].len = len[k];
-      }
-    }
-  c.n_in = c.dyn_extent_in;
-}
+struct CheckedRange {
+  int64_t begin = 0;
+  int64_t len = 0;
+};
 
-// A logical extent read from a double: a whole number in [0, capacity].
-// The range check runs before the cast, which is undefined for NaN,
-// infinities and values outside int64_t.
-inline int64_t checked_live_extent(double raw, int64_t capacity) {
-  if (!(raw >= 0) || !(raw < 0x1p63))
-    throw std::domain_error("logical extent exceeds graph capacity");
-  const int64_t live = static_cast<int64_t>(raw);
-  if (live > capacity || static_cast<double>(live) != raw)
-    throw std::domain_error("logical extent exceeds graph capacity");
-  return live;
-}
-
-// `forward`: a forward call, whose in_adj the kernel does not read.
-inline void apply_dynamic_length(KernelCtx& c, bool forward) {
-  if (c.dyn_lengths & kDynamicRange) {
-    apply_dynamic_range(c, forward);
-    return;
-  }
-  assert(c.in[c.dyn_extent_in].len == 1);
-  const double raw = c.in[c.dyn_extent_in].data[0];
-  const int64_t live = checked_live_extent(raw, c.dyn_capacity);
-  for (size_t k = 0; k < sizeof(c.in) / sizeof(c.in[0]); ++k)
-    if (c.dyn_lengths & (1u << k)) {
-      c.in[k].len = live;
-      c.in_adj[k].len = live;
-    }
-  if (c.dyn_lengths & kDynamicLengthOutput) {
-    c.out.len = live;
-    c.out_adj_vec.len = live;
-  }
-  c.n_in = c.dyn_extent_in;
-}
-
-// A matrix-vector product with dynamic lengths may also have runtime columns,
-// flagged by idata[flag]. in[3] then holds the column count and in[4] the
-// vector's live length.
-inline int64_t live_product_cols(const KernelCtx& c, int64_t flag) {
-  if (!c.dyn_lengths || c.n_idata <= flag || !c.idata[flag]) return c.idata[1];
-  const double cols = c.in[3].data[0], rows = c.in[4].data[0];
-  const int64_t live = checked_live_extent(cols, c.idata[1]);
-  if (rows != cols) {
-    // rows may be any double here; cast it only when that is exact.
-    const bool whole =
-        rows >= -0x1p63 && rows < 0x1p63 && rows == std::trunc(rows);
-    throw std::invalid_argument(
-        "multiply: Columns of m1 (" + std::to_string(live) +
-        ") and Rows of m2 (" +
-        (whole ? std::to_string(static_cast<int64_t>(rows))
-               : std::to_string(rows)) +
-        ") must match in size");
-  }
-  return live;
+// Check a 1-based runtime range [lo, hi] against a vector of length `size`;
+// empty when hi < lo (NaN included). Both range checks run before any
+// double-to-int64_t cast so UBSan float-cast-overflow cannot fire.
+inline CheckedRange checked_range(double lo, double hi, int64_t size) {
+  if (!(hi >= lo)) return {};
+  if (!(lo >= 1) || !(hi <= static_cast<double>(size)) || !(lo < 0x1p63) ||
+      !(hi < 0x1p63) || lo != static_cast<double>(static_cast<int64_t>(lo)) ||
+      hi != static_cast<double>(static_cast<int64_t>(hi)))
+    throw std::domain_error("logical range exceeds graph capacity");
+  const int64_t begin = static_cast<int64_t>(lo) - 1;
+  return {begin, static_cast<int64_t>(hi) - begin};
 }
 
 }  // namespace stanli

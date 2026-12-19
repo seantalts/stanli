@@ -315,6 +315,7 @@ class Emitter {
   static constexpr mj::MemTag kFramePtrTag{kAliasFrame, true, true};
   static constexpr mj::MemTag kTapeTag{kAliasTape, false, false};
   static constexpr mj::MemTag kCtxTag{kAliasCtx, false, false};
+  static constexpr mj::MemTag kConstTag{kAliasConst, true, false};
 
   int64_t voff(ValueId v) const { return m_.val_offset[v.v]; }
   int64_t L(ValueId v) const { return m_.types[v.v].size(); }
@@ -509,6 +510,8 @@ class Emitter {
 
   bool lower_unary(const Op& op);
   bool lower_binary(const Op& op);
+  mj::Value emit_exp_scalar(mj::Value x);
+  mj::Value emit_log1p_scalar(mj::Value x);
   bool lower_extract(OpId oi, const Op& op, int depth);
   bool lower_check_index(OpId oi, const Op& op, int depth);
   bool lower_insert(OpId oi, const Op& op, int depth);
@@ -529,11 +532,6 @@ class Emitter {
   bool lower_push_f64(const Op& op);
   bool lower_pop_f64(OpId oi, const Op& op, int depth);
   bool lower_kernel(OpId oi, const Op& op);
-  // A call at a site with run-time ranges, apply_dynamic_range inline (see
-  // jit_veclift_ops.cpp); false when the call does not fit, before any
-  // code is emitted.
-  bool ranged_call(const Op& op, const KernelSlot& k, const KernelSite& site,
-                   mj::Value ctx, const void* fn, mj::Value* rc);
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);

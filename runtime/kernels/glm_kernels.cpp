@@ -623,10 +623,9 @@ bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
                       int64_t rows, int64_t cols, bool row_x) {
 #ifdef STANLI_ACCELERATE
   const blas::Thresholds& t = blas::thresholds();
-  return !ctx.dyn_lengths && !row_x && !mode.is_active(0) &&
-         !mode.is_active(1) && mode.is_active(3) &&
-         ctx.in[1].len == rows * cols && rows >= t.glm_min_rows &&
-         cols >= t.glm_min_cols && blas::active();
+  return !row_x && !mode.is_active(0) && !mode.is_active(1) &&
+         mode.is_active(3) && ctx.in[1].len == rows * cols &&
+         rows >= t.glm_min_rows && cols >= t.glm_min_cols && blas::active();
 #else
   (void)ctx;
   (void)mode;

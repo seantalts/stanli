@@ -2,6 +2,7 @@
 // matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/jit_blas.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/dot_product.hpp>
@@ -78,7 +79,7 @@ double mn_single_fwd(KernelCtx& ctx) {
   // LAPACK dpotrf + dpotri when the matrix is well-conditioned enough that
   // Stan Math's LDLT check would also accept it; otherwise fall through to the
   // LDLT path for Stan Math's exact result and error message.
-  if (!ctx.dyn_lengths && (mask & 4u) && !mode.elementwise &&
+  if ((mask & 4u) && !mode.elementwise &&
       n >= blas::thresholds().mn_cov_min_n && blas::active()) {
     MatD inverse = MatD::Zero(n, n);
     inverse.triangularView<Eigen::Lower>() =
@@ -116,6 +117,55 @@ double mn_single_fwd(KernelCtx& ctx) {
           if (record && (mask & 2u))
             Eigen::Map<VecD>(ctx.scratch + n, n) += half;
           return logp;
+        }
+      }
+    }
+  }
+#elif defined(STANLI_HAS_JIT_BLAS)
+  // Mirror the Accelerate fast path via pure-double jit_blas potrf + trsm +
+  // syrk when Sigma is well-conditioned; otherwise fall through to Stan Math's
+  // LDLT path for exact error messages and ill-conditioned behavior.
+  if ((mask & 4u) && !mode.elementwise && jit_blas::use_cholesky(n)) {
+    MatD L = MatD::Zero(n, n);
+    L.triangularView<Eigen::Lower>() = sigma.triangularView<Eigen::Lower>();
+    if (jit_blas::potrf_lower(n, L.data(), n) == 0) {
+      double log_det = 0.0;
+      for (int64_t i = 0; i < n; ++i) log_det += std::log(L(i, i));
+      log_det *= 2.0;
+      MatD inv_L = MatD::Identity(n, n);
+      if (jit_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
+                               inv_L.data(), n)) {
+        MatD inverse = MatD::Zero(n, n);
+        if (jit_blas::syrk(true, true, n, n, 1.0, inv_L.data(), n, 0.0,
+                           inverse.data(), n)) {
+          inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
+          const double smax = sigma.cwiseAbs().maxCoeff();
+          const double imax = inverse.cwiseAbs().maxCoeff();
+          const double cond =
+              (smax > 0.0 && imax > 0.0 && std::isfinite(smax) &&
+               std::isfinite(imax))
+                  ? ((sigma / smax).norm() * (inverse / imax).norm()) *
+                        (smax * imax)
+                  : std::numeric_limits<double>::infinity();
+          const double cond_limit =
+              1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
+          if (cond < cond_limit && std::isfinite(log_det)) {
+            if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+            double logp = 0.0;
+            if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+            VecD difference = (y - mu).eval();
+            VecD half = inverse * difference;
+            logp += -0.5 * log_det;
+            if (record)
+              MapM(ctx.scratch + 2 * n, n, n) +=
+                  0.5 * (half * half.transpose() - inverse);
+            logp += -0.5 * stan::math::dot_product(difference, half);
+            if (record && (mask & 1u))
+              Eigen::Map<VecD>(ctx.scratch, n) += -half;
+            if (record && (mask & 2u))
+              Eigen::Map<VecD>(ctx.scratch + n, n) += half;
+            return logp;
+          }
         }
       }
     }
@@ -264,7 +314,7 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   if (propto && mask == 0) return logp;
 
 #ifdef STANLI_ACCELERATE
-  if (!ctx.dyn_lengths && propto && !mode.elementwise && mask == 0x4u &&
+  if (propto && !mode.elementwise && mask == 0x4u &&
       n >= blas::thresholds().tri_inverse_min_n && blas::active()) {
     VecD y_minus_mu = y - mu;
     MatD inv_L = MatD::Zero(n, n);
@@ -321,8 +371,14 @@ double mnc_direct_fwd(KernelCtx& ctx) {
     Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
                            n);
     inv_L.setIdentity();
-    if (small)
-      lower_solve_small(L.data(), n, inv_L.data(), n);
+    if (small) lower_solve_small(L.data(), n, inv_L.data(), n);
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
+    else if (jit_blas::use_cholesky(n) &&
+             jit_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
+                                  inv_L.data(), n)) {
+      // Solved via jit_blas.
+    }
+#endif
     else
       lower.solveInPlace(inv_L);
     // partial starts at zero, so this is partial += s h' - inv_L', without

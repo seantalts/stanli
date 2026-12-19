@@ -3,9 +3,9 @@
 #include <stanli/rng_draw.hpp>
 
 #include "initialize.hpp"
-#include "service_model.hpp"
-
-#include <stan/optimization/bfgs.hpp>
+#include "pure_bfgs.hpp"
+#include "pure_executor_model.hpp"
+#include "service_poll.hpp"
 
 #include <sstream>
 
@@ -14,19 +14,16 @@ namespace stanli {
 namespace {
 
 // The executor's program alone decides whether the density has the
-// Jacobian: ExecutorModel ignores Stan's jacobian template flag, so one
-// instantiation serves both settings, and has_jacobian_setting() is the
-// only check.
-int run_lbfgs(ExecutorModel& model, std::vector<double>& cont,
+// Jacobian: has_jacobian_setting() is the only check.
+int run_lbfgs(PureExecutorModel& model, std::vector<double>& cont,
               const OptimizeConfig& cfg, detail::ThrottledPoll& poll,
               double* lp_out, std::string* msg) {
+  using Adaptor = pure_opt::ExecutorAdaptor<PureExecutorModel>;
   using Optimizer =
-      stan::optimization::BFGSLineSearch<ExecutorModel,
-                                         stan::optimization::LBFGSUpdate<>,
-                                         double, Eigen::Dynamic, true>;
-  std::vector<int> disc;
+      pure_opt::BFGSMinimizer<Adaptor, stan::optimization::LBFGSUpdate<>,
+                              double, Eigen::Dynamic>;
   std::stringstream ss;
-  Optimizer opt(model, cont, disc, &ss);
+  Optimizer opt(Adaptor(model, &ss));
   opt.get_qnupdate().set_history_size(cfg.history_size);
   opt._ls_opts.alpha0 = cfg.init_alpha;
   opt._conv_opts.tolAbsF = cfg.tol_obj;
@@ -35,25 +32,20 @@ int run_lbfgs(ExecutorModel& model, std::vector<double>& cont,
   opt._conv_opts.tolRelGrad = cfg.tol_rel_grad;
   opt._conv_opts.tolAbsX = cfg.tol_param;
   opt._conv_opts.maxIts = cfg.iter;
+  opt.initialize(cont);
 
   int ret = 0;
   while (ret == 0) {
     poll.check();
     ret = opt.step();
-    // The optimizer's own message stream carries the line-search
-    // diagnostics; keep the last of them for a failure report.
     if (!ss.str().empty()) {
       *msg = ss.str();
       ss.str("");
     }
   }
-  opt.params_r(cont);
-  // BFGSLineSearch::logp() already returns -(curr_f()), so it IS the log
-  // density; negating it again would report the objective the optimizer
-  // minimizes rather than the lp the caller asked for.
-  *lp_out = opt.logp();
-  // A positive code is a convergence condition (a satisfied tolerance);
-  // only a negative one is a failure.
+  const Eigen::VectorXd& cx = opt.curr_x();
+  cont.assign(cx.data(), cx.data() + cx.size());
+  *lp_out = -opt.curr_f();
   return ret < 0 ? ret : 0;
 }
 
@@ -75,14 +67,15 @@ OptimizeResult run_optimize(Executor& ex, const AlgorithmHost& host,
     out.message = jacobian_mismatch("optimize", cfg.jacobian);
     return out;
   }
-  ExecutorModel model(ex);
+  PureExecutorModel model(ex);
   WaRng rng(cfg.seed, (unsigned)cfg.chain_id);
   std::vector<double> cont((size_t)ex.n_params());
-  initialize_point(ex, rng.gen(), cfg.init_radius, cfg.init, cont.data());
 
   detail::ThrottledPoll poll(&host.poll);
   try {
     poll.check();
+    initialize_point(ex, rng.gen(), cfg.init_radius, cfg.init, cont.data(),
+                     [&] { poll.check(); });
     out.return_code = run_lbfgs(model, cont, cfg, poll, &out.lp, &out.message);
   } catch (const detail::Interrupted&) {
     out.interrupted = true;

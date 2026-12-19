@@ -59,9 +59,7 @@ bool overlap(const double* a, int64_t na, const double* b, int64_t nb) {
 const SparseDataMatrix* sparse_of(const KernelCtx& ctx, int64_t rows,
                                   int64_t cols) {
   const auto* s = static_cast<const SparseDataMatrix*>(ctx.udata);
-  if (s == nullptr || ctx.dyn_lengths != 0 || s->rows != rows ||
-      s->cols != cols)
-    return nullptr;
+  if (s == nullptr || s->rows != rows || s->cols != cols) return nullptr;
   if (s->from_data && ctx.eval_state != nullptr && ctx.eval_state->data_rebound)
     return nullptr;
   return s;
