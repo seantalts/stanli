@@ -506,7 +506,10 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
  * where q is `inner`'s unconstrained vector and L is a lower triangular
  * Cholesky factor with P Q P^T = L L^T for some precision Q (typically the
  * negative Hessian at q_hat). The new model's log density is the inner one at
- * q(z) with the constant log|det L| dropped, so every entry point that takes
+ * q(z) plus the constant log|det dq/dz| = -log|det L| (with
+ * stanli_model_whiten_lowrank, also minus the sum of log|c[j]|), so it is a
+ * density over z with the inner model's normalizing constant. The constant
+ * is included with either jacobian setting. Every entry point that takes
  * the unconstrained vector (stanli_grad, stanli_hessian, the samplers,
  * stanli_optimize, ...) works on z unchanged.
  *

@@ -31,8 +31,11 @@ A new model over coordinates `z` with `q = q_hat + P' L^-T z`, where `q` is
 the unconstrained vector of `model`, `(P v)[i] = v[perm[i]]`, and `L` is a
 lower triangular factor with `P Q P' = L L'`. `Q` is usually the negative
 Hessian of the log density at `q_hat`, so `z` is close to standard normal.
-The log density is that of `model` at `q(z)` with the constant `log|det L|`
-dropped. Every algorithm runs on `z` unchanged; sample with
+The log density is that of `model` at `q(z)` plus the constant
+`log|det(dq/dz)| = -log|det L|` (and `- sum(log(abs(c)))` with `lowrank`),
+so it is a density over `z` with the same normalizing constant:
+[log_prob_grad()], `lp__`, bridge sampling and [as_stanfit()] all include
+it. Every algorithm runs on `z` unchanged; sample with
 `metric = "unit_e"`. Columns, constrained names and output rows are those of
 `model`. [unconstrain()] returns `z`, and unconstrained inits, modes and
 Hessians are in `z`. The result does not depend on `model` afterwards, and

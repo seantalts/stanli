@@ -51,7 +51,8 @@ struct ModelProgram {
   // while the chains leave cores free (stanli/dense_blas.hpp).
   bool parallel_blas = false;
   // The change of variables of whiten_program: slot 0 then holds z, and the
-  // executor gives the program q = q_hat + P^T L^{-T} z.
+  // executor gives the program q = q_hat + P^T L^{-T} z and adds the
+  // constant log|det dq/dz| to the log density (stanli/whiten.hpp).
   std::shared_ptr<const WhitenSpec> whiten;
   // log_prob: whether the model has Jacobian terms (ir::LowerResult::
   // jacobian_terms), and whether this program leaves them out
@@ -124,6 +125,7 @@ class Executor {
   double* slot_data_(int slot) const;
   const double* params_();
   void unwhiten_(double* grad);
+  double whiten_log_jacobian_() const;
 
   std::shared_ptr<const ModelProgram> model_;
   std::unique_ptr<ir::StanLirRunner> runner_;

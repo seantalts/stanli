@@ -261,8 +261,8 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
     coda::mcmc(matrix(u[, chain, ], ncol = n_par, dimnames = list(NULL, p)))))
   ahead <- if (plan$native > 1L && identical(method, "normal"))
     bridge_draws_ahead(model, u, plan$native)
-  log_posterior <- bridge_log_posterior(
-    whitening_log_jacobian(model$whitening, n_par), ahead)
+  # A whitened model's log density already includes log|det dq/dz|.
+  log_posterior <- bridge_log_posterior(ahead)
   bridgesampling::bridge_sampler(
     chains, log_posterior = log_posterior, data = model,
     lb = stats::setNames(rep(-Inf, n_par), p),
@@ -313,7 +313,7 @@ bridge_draws_ahead <- function(model, u, cores) {
 # with exactly the next expected point takes its value; any other point is
 # evaluated here, so a different order in bridgesampling costs only time.
 # A point that cannot be evaluated has log density -Inf either way.
-bridge_log_posterior <- function(log_jacobian, ahead = NULL) {
+bridge_log_posterior <- function(ahead = NULL) {
   next_point <- 1L
   function(pars, data) {
     pars <- as.double(pars)
@@ -325,7 +325,7 @@ bridge_log_posterior <- function(log_jacobian, ahead = NULL) {
       lp <- tryCatch(.Call("stanli_r_log_prob", data$ptr, pars),
                      error = function(e) -Inf)
     }
-    if (is.na(lp)) -Inf else lp + log_jacobian
+    if (is.na(lp)) -Inf else lp
   }
 }
 

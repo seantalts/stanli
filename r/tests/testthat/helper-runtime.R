@@ -87,3 +87,14 @@ log_lik_model <- function(prior_sd = 1) {
     }", data = list(N = 12L, y = seq(-1, 1, length.out = 12),
                      prior_sd = prior_sd))
 }
+
+# log|det dq/dz| of a model's whitening arrays, worked out here rather than
+# read from the runtime: q = q_hat + P' L^-T C^-T z, with C = diag(c) plus a
+# strictly lower part, so it is -(sum(log|diag(L)|) + sum(log|c|)). Each
+# column of L starts with its diagonal entry.
+whitening_log_det <- function(w) {
+  n <- length(w$q_hat)
+  diagonal <- w$values[w$col_ptr[seq_len(n)] + 1]
+  -(sum(log(abs(diagonal))) +
+      if (is.null(w$lowrank)) 0 else sum(log(abs(w$lowrank$c))))
+}

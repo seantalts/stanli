@@ -1,5 +1,6 @@
 # EXPERIMENTAL. Laplace whitening: a model over coordinates z with
-# q = q_hat + P' L^-T z, where q is the original unconstrained vector.
+# q = q_hat + P' L^-T z, where q is the original unconstrained vector. The
+# runtime adds the constant log|det dq/dz| to the log density.
 # whiten() applies a given factor; laplace_whiten() finds q_hat and the factor
 # for a model with random effects, with the runtime's builder
 # (stanli_laplace_whiten). Neither needs the Matrix package: laplace_whiten()
@@ -18,17 +19,6 @@ apply_whitening <- function(ptr, w) {
   low <- w$lowrank
   .Call("stanli_r_model_whiten", ptr, w$q_hat, w$perm, w$col_ptr, w$row_idx,
         w$values, low$c, low$b, low$w)
-}
-
-# log|dq/dz| of a whitening w, which a whitened model's log density drops:
-# q = q_hat + P' L^-T C^-T z, with C = diag(c) + tril(w b', -1), so the
-# determinant is 1 / (prod(diag(L)) prod(c)). The runtime checks that each
-# column of L starts with its diagonal entry.
-whitening_log_jacobian <- function(w, n) {
-  if (is.null(w)) return(0)
-  diagonal <- w$values[w$col_ptr[seq_len(n)] + 1]
-  -(sum(log(abs(diagonal))) +
-      if (is.null(w$lowrank)) 0 else sum(log(abs(w$lowrank$c))))
 }
 
 # Whiten model by w, the 0-based arrays that apply_whitening() takes, and keep
@@ -94,8 +84,11 @@ laplace_whitening_notice <- function() {
 #' the unconstrained vector of `model`, `(P v)[i] = v[perm[i]]`, and `L` is a
 #' lower triangular factor with `P Q P' = L L'`. `Q` is usually the negative
 #' Hessian of the log density at `q_hat`, so `z` is close to standard normal.
-#' The log density is that of `model` at `q(z)` with the constant `log|det L|`
-#' dropped. Every algorithm runs on `z` unchanged; sample with
+#' The log density is that of `model` at `q(z)` plus the constant
+#' `log|det(dq/dz)| = -log|det L|` (and `- sum(log(abs(c)))` with `lowrank`),
+#' so it is a density over `z` with the same normalizing constant:
+#' [log_prob_grad()], `lp__`, bridge sampling and [as_stanfit()] all include
+#' it. Every algorithm runs on `z` unchanged; sample with
 #' `metric = "unit_e"`. Columns, constrained names and output rows are those of
 #' `model`. [unconstrain()] returns `z`, and unconstrained inits, modes and
 #' Hessians are in `z`. The result does not depend on `model` afterwards, and

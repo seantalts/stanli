@@ -1702,6 +1702,7 @@ set(STANLI_TESTS
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
   test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_kernel_dynamic_length
   test_sum_accuracy
   test_lower
   test_lower_views
