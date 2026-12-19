@@ -48,19 +48,44 @@ void table_pullback(uint32_t opcode, double x, double y, double seed,
 
 inline int to_int(double x) { return static_cast<int>(x); }
 
+// Whether std::fma rounds once as IEEE 754 requires (matching hardware FMA
+// instructions emitted by veclift). mingw-w64's libmingwex fma.c (linked by
+// Rtools on Windows when built without -mfma) uses a Dekker split that
+// double-rounds by 1 ULP even when a = -0.5, so probe std::fma once before
+// letting the interpreter and JIT assume libm's fma matches vfmadd213sd.
+inline bool libm_fma_is_exact() {
+#if defined(__aarch64__) || defined(__FMA__)
+  return true;
+#else
+  static const bool exact = [] {
+    volatile double a1 = -0.5;
+    volatile double b1 = 0.81;  // (-0.9) * (-0.9)
+    volatile double c1 = -0.918938533204672741780329736405617639;
+    volatile double a2 = 1.0 + 0x1p-52;
+    volatile double b2 = 1.0 + 0x1p-52;
+    volatile double c2 = -(1.0 + 0x1p-51);
+    return std::fma(a1, b1, c1) == (a1 * b1 + c1) &&
+           std::fma(a2, b2, c2) == 0x1p-104;
+  }();
+  return exact;
+#endif
+}
+
 // A contracted multiply-add (kFmaContracted): one rounding where the
 // hardware fuses, two where it cannot. The JIT fuses on x86-64 when CPUID
 // reports FMA3 and AVX, even in a baseline SSE2
 // build, so the interpreter asks the CPU the same question to give the same
-// bits. It then calls libm's fma, which rounds once as the instruction does;
-// compiling the instruction into this file would put an FMA instruction in
-// the baseline library (tools/check_isa_baseline.py).
+// bits. It then calls libm's fma, which rounds once as the instruction does
+// (when libm_fma_is_exact() confirms it); compiling the instruction into this
+// file would put an FMA instruction in the baseline library
+// (tools/check_isa_baseline.py).
 #if !defined(__aarch64__) && !defined(__FMA__) && defined(__x86_64__) && \
     (defined(__clang__) || defined(__GNUC__))
 #define STANLI_INTERP_RUNTIME_FMA 1
 inline bool cpu_has_fma() {
   __builtin_cpu_init();
-  return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx");
+  return __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx") &&
+         libm_fma_is_exact();
 }
 #endif
 

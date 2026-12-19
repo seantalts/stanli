@@ -650,6 +650,9 @@ class Emitter {
   // a*b + c as the VM computes a contracted multiply-add (contracted_fma):
   // one rounding where the host fuses, two where it cannot.
   mj::Value contracted(mj::Value a, mj::Value b, mj::Value c);
+  // Whether libm's std::fma matches hardware single-rounding FMA (for
+  // explicit non-contracted TernaryOp::Fma).
+  bool explicit_fma_ok() const;
 
   // Developer switches (debug_env).
   int64_t native_limit_ = -1, native_count_ = 0;

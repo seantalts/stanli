@@ -87,6 +87,8 @@ Value Emitter::contracted(Value a, Value x, Value c) {
   return b().add(b().mul(a, x), c);
 }
 
+bool Emitter::explicit_fma_ok() const { return libm_fma_is_exact(); }
+
 bool Emitter::lower(OpId oi, const Op& op, int depth) {
   switch (op.kind) {
     case OpKind::Const: {
@@ -102,6 +104,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       const int64_t n = elementwise_len(op);
       if (n < 0 || (TernaryOp)op.sub != TernaryOp::Fma) return false;
       const bool contracted = (op.aux & kFmaContracted) != 0;
+      if (!contracted && !libm_fma_is_exact()) return false;
       for (int64_t k = 0; k < n; ++k) {
         Value a = el(in(op, 0), k), bb = el(in(op, 1), k), c = el(in(op, 2), k);
         if (contracted && (op.aux & kFmaNegProduct)) a = b().neg(a);
