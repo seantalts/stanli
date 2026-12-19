@@ -196,26 +196,55 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 200;
       return 0;
     },
-    // As in capi.cpp: the worker asks for no stats and no init, and the
-    // start radius of NUTS.
-    _stanli_sample_walnuts_stats_init: (_m, _seed, chainId, warmup, samples,
-                                        _me, initRadius, initPtr, drawsPtr,
-                                        statsPtr, cbPtr, _u, errPtr,
-                                        errLen) => {
+    // As in capi.cpp: the worker asks for no draws, no stats, and no init,
+    // and writes output rows into valuesPtr BEFORE firing the draw callback.
+    _stanli_sample_walnuts_values_with_poll: (_m, _seed, chainId, warmup,
+                                              samples, _me, initRadius,
+                                              initPtr, drawsPtr, statsPtr,
+                                              valuesPtr, cbPtr, _u, pollPtr,
+                                              _pu, interruptedPtr, errPtr,
+                                              errLen) => {
       sawChain("walnuts", chainId);
       assert.equal(initRadius, 2);
       assert.equal(initPtr, 0);
+      assert.equal(drawsPtr, 0);
       assert.equal(statsPtr, 0);
       if (overrides.failWalnuts) {
         writeCString(errPtr, "walnuts failed", errLen);
         return -1;
       }
+      if (overrides.failWaRow) {
+        writeCString(errPtr, "write_array failed on draw 0", errLen);
+        return 1;
+      }
       const cb = cbPtr ? liveFns.get(cbPtr) : null;
-      for (let i = 0; i < warmup; ++i) if (cb) cb(i, 1);
+      const poll = pollPtr ? liveFns.get(pollPtr) : null;
+      const checkPoll = () => {
+        if (overrides.cancelAtPoll !== undefined &&
+            overrides.cancelAtPoll === 0 && overrides.cancelView)
+          Atomics.store(overrides.cancelView, 0, 1);
+        if (poll && poll(0)) {
+          if (interruptedPtr) new Int32Array(buf, interruptedPtr, 1)[0] = 1;
+          return true;
+        }
+        return false;
+      };
+      if (checkPoll()) return 0;
+      for (let i = 0; i < warmup; ++i) {
+        if (overrides.cancelAtWarmup === i && overrides.cancelView)
+          Atomics.store(overrides.cancelView, 0, 1);
+        if (checkPoll()) return 0;
+        if (cb) cb(i, 1);
+      }
       for (let i = 0; i < samples; ++i) {
-        if (drawsPtr) {
-          f64[drawsPtr / 8 + 2 * i] = i;
-          f64[drawsPtr / 8 + 2 * i + 1] = i * 2;
+        if (checkPoll()) return 0;
+        if (overrides.failWalnutsRowAt === i) {
+          writeCString(errPtr, "constrain failed on draw " + i, errLen);
+          return 1;
+        }
+        if (valuesPtr) {
+          f64[valuesPtr / 8 + 2 * i] = i + (overrides.useWa ? 100 : 10);
+          f64[valuesPtr / 8 + 2 * i + 1] = i * 2 + (overrides.useWa ? 200 : 20);
         }
         if (cb) cb(i, 0);
       }
@@ -256,8 +285,9 @@ function makeMockWasm(overrides = {}) {
     // As in capi.cpp: null stats and values are optional, so a null buffer
     // is skipped and the call still succeeds.
     _stanli_sample_multi_metric: (_m, optsPtr, _metric, _refresh, _draws,
-                                  statsPtr, valuesPtr, cbPtr, _u, _p, _pu,
-                                  _i, reportsPtr, errPtr, errLen) => {
+                                  statsPtr, valuesPtr, cbPtr, _u, pollPtr,
+                                  _pu, interruptedPtr, reportsPtr, errPtr,
+                                  errLen) => {
       // The worker reads no per-chain report, so it passes none rather
       // than a buffer whose size it would have to know.
       assert.equal(reportsPtr, 0, "stanli_sample_report buffer passed");
@@ -273,10 +303,24 @@ function makeMockWasm(overrides = {}) {
       const warmup = o[3], samples = o[4];
       sawChain("nuts", o[2]);
       const cb = cbPtr ? liveFns.get(cbPtr) : null;
+      const poll = pollPtr ? liveFns.get(pollPtr) : null;
+      const checkPoll = () => {
+        if (poll && poll(0)) {
+          if (interruptedPtr) new Int32Array(buf, interruptedPtr, 1)[0] = 1;
+          return true;
+        }
+        return false;
+      };
       const total = BigInt(warmup + samples);
-      for (let i = 0; i < warmup; ++i)
+      if (checkPoll()) return 0;
+      for (let i = 0; i < warmup; ++i) {
+        if (overrides.cancelAtWarmup === i && overrides.cancelView)
+          Atomics.store(overrides.cancelView, 0, 1);
+        if (checkPoll()) return 0;
         if (cb) cb(1n, BigInt(i + 1), total, 1);
+      }
       for (let i = 0; i < samples; ++i) {
+        if (checkPoll()) return 0;
         if (valuesPtr) {
           f64[valuesPtr / 8 + 2 * i] = i + 0.5;
           f64[valuesPtr / 8 + 2 * i + 1] = -i;
@@ -353,9 +397,11 @@ function openWorker(overrides) {
         context.createStanli = () => Promise.resolve(mock.M);
       } else if (asset === "stanli-compiler.js") {
         // The code "bad" does not compile; any other compiles to its MIR.
-        context.stanli_compile = (_name, code) => code === "bad"
+        const compileStub = (_name, code) => code === "bad"
             ? { errors: ["Syntax error"] }
             : { result: "STANLI5:" + code, warnings: [] };
+        context.stanli_compile = compileStub;
+        context.stanli_compile_model = compileStub;
       } else {
         throw new Error("unexpected asset: " + asset);
       }
@@ -369,7 +415,7 @@ function openWorker(overrides) {
       const before = messages.length;
       await context.onmessage({ data: req });
       const mine = messages.slice(before);
-      const finals = mine.filter((m) => m.done || m.error);
+      const finals = mine.filter((m) => m.done || m.error || m.cancelled);
       assert.equal(finals.length, 1);
       return { final: finals[0], messages: mine };
     },
@@ -444,18 +490,19 @@ function openWorker(overrides) {
     mock.assertClean("failWaRow");
   }
 
-  // 6. Live WALNUTS without write_array calls _stanli_constrain ONCE per draw.
+  // 6. Live WALNUTS without write_array reads pre-written values and never
+  // calls _stanli_constrain (zero callback re-entrancy on the handle).
   {
     const { final, mock } = await runWorker({ useWa: false }, {
       mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
       warmup: 3, samples: 5, sampler: "walnuts", live: true,
     });
     assert.ok(final.done, "expected done, got: " + JSON.stringify(final));
-    assert.equal(mock.stats().constrainCalls, 5,
-                 "live WALNUTS should call _stanli_constrain once per draw");
+    assert.equal(mock.stats().constrainCalls, 0,
+                 "live WALNUTS must not call _stanli_constrain");
     const cols = new Float64Array(final.done.columns);
     assert.deepEqual(Array.from(cols), [10, 11, 12, 13, 14, 20, 22, 24, 26, 28]);
-    mock.assertClean("liveWalnutsSingleConstrain");
+    mock.assertClean("liveWalnutsNoConstrain");
   }
 
   // 7. A null malloc anywhere is out of memory: the run fails, nothing is
@@ -554,16 +601,18 @@ function openWorker(overrides) {
 
   // 10. A failed constrain call fails the run, live or not, and leaks
   // nothing. The live one stops streaming at the failed draw.
+  // WALNUTS surfaces row failures from C++ before invoking the draw callback;
+  // Pathfinder still runs post-sampling _stanli_constrain in JS.
   const constrainCases = [
-    ["walnuts live", 2, { ...run, warmup: 2, samples: 5, sampler: "walnuts",
-                          live: true }],
-    ["walnuts", 1, { ...run, warmup: 2, samples: 5, sampler: "walnuts" }],
-    ["pathfinder", 0, { ...run, warmup: 0, samples: 5,
-                        sampler: "pathfinder" }],
+    ["walnuts live", { failWalnutsRowAt: 2 }, 2,
+     { ...run, warmup: 2, samples: 5, sampler: "walnuts", live: true }],
+    ["walnuts", { failWalnutsRowAt: 1 }, 1,
+     { ...run, warmup: 2, samples: 5, sampler: "walnuts" }],
+    ["pathfinder", { failConstrainAt: 0 }, 0,
+     { ...run, warmup: 0, samples: 5, sampler: "pathfinder" }],
   ];
-  for (const [label, at, req] of constrainCases) {
-    const { final, messages, mock } = await runWorker(
-        { failConstrainAt: at }, req);
+  for (const [label, overrides, at, req] of constrainCases) {
+    const { final, messages, mock } = await runWorker(overrides, req);
     assert.match(String(final.error), new RegExp(
         "constrain failed on draw " + at), label + ": " +
         JSON.stringify(final));
@@ -595,8 +644,9 @@ function openWorker(overrides) {
             return new Promise((_, reject) => { rejectFirst = reject; });
           };
         } else if (asset === "stanli-compiler.js") {
-          context.stanli_compile = () => ({ result: "STANLI5:dummy",
-                                            warnings: [] });
+          const compileStub = () => ({ result: "STANLI5:dummy", warnings: [] });
+          context.stanli_compile = compileStub;
+          context.stanli_compile_model = compileStub;
         } else {
           throw new Error("unexpected asset: " + asset);
         }
@@ -647,7 +697,7 @@ function openWorker(overrides) {
       ["nuts", {}, { sampler: "nuts", pathfinderInit: pfInit },
        ["pathfinder_inits", "nuts"]],
       ["walnuts", { useWa: true }, { sampler: "walnuts", live: true },
-       ["walnuts", "wa_seed_chain"]],
+       ["walnuts"]],
       ["pathfinder", { useWa: true }, { sampler: "pathfinder" },
        ["pathfinder", "wa_seed_chain"]],
     ];
@@ -701,7 +751,8 @@ function openWorker(overrides) {
       }
       assert.equal(w.mock.stats().modelsBuilt, 1);
       assert.equal(w.mock.stats().lastModelOptsSeed, 1);
-      assert.deepEqual(w.mock.stats().chainIds.wa_seed_chain, [3, 1]);
+      assert.deepEqual(w.mock.stats().chainIds.walnuts, [3]);
+      assert.deepEqual(w.mock.stats().chainIds.wa_seed_chain, [1]);
       w.mock.assertClean("reuse", 1);
     }
     // With transformed data RNG, another seed builds another model; another
@@ -782,6 +833,37 @@ function openWorker(overrides) {
               "the run after a compile failure builds its model again");
     assert.equal(w.mock.stats().modelsBuilt, 2);
     w.mock.assertClean("compile failure, rebuilt", 1);
+  }
+
+  // 15. Cooperative SharedArrayBuffer abort cleans up all WASM buffers and
+  // function-table entries, emits cancelReady true/false, posts {cancelled},
+  // and keeps the cached model alive for the next run.
+  for (const sampler of ["nuts", "walnuts"]) {
+    const cancel = new SharedArrayBuffer(4);
+    const cancelView = new Int32Array(cancel);
+    const opts = { cancelAtWarmup: 1, cancelView };
+    const w = openWorker(opts);
+    const { final, messages } = await w.send({
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 4, samples: 3,
+      sampler, live: true, cancel,
+    });
+    assert.equal(final.cancelled, true, sampler);
+    assert.equal(final.tdRng, false, sampler);
+    const readies = messages.filter((m) => typeof m.cancelReady === "boolean")
+        .map((m) => m.cancelReady);
+    assert.deepEqual(readies, [true, false], sampler);
+    w.mock.assertClean("cooperative cancel " + sampler, 1);
+
+    // Clear flag and run again on the same worker: cached model is reused.
+    opts.cancelAtWarmup = -1;
+    Atomics.store(cancelView, 0, 0);
+    const second = await w.send({
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+      sampler, cancel,
+    });
+    assert.ok(second.final.done, sampler);
+    assert.equal(w.mock.stats().modelsBuilt, 1, sampler);
+    w.mock.assertClean("after cooperative cancel " + sampler, 1);
   }
 
   console.log("test_worker_leaks OK");

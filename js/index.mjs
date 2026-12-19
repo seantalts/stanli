@@ -123,6 +123,7 @@ function nextWaiter() {
 function keepsModel(slot, key) {
   const m = slot.model;
   return !!m && m.mir === key.mir && m.code === key.code &&
+      m.modelOnly === key.modelOnly &&
       m.dataJson === key.dataJson && (m.seed === null || m.seed === key.seed);
 }
 
@@ -137,9 +138,10 @@ function release(slot) {
   else slot.busy = false;
 }
 
-// Nothing can interrupt a worker in the middle of a run, so cancelling
-// terminates it and frees its place in the pool. The handlers come off
-// first, so a reply that the worker already queued is dropped.
+// Nothing can interrupt a worker in the middle of a run without a shared
+// cancel flag, so cancelling terminates it and frees its place in the pool.
+// The handlers come off first, so a reply that the worker already queued is
+// dropped.
 function discard(slot) {
   slot.dead = true;
   slot.cancel = null;
@@ -149,6 +151,29 @@ function discard(slot) {
   slot.worker.terminate();
   const k = pool.indexOf(slot);
   if (k >= 0) pool.splice(k, 1);
+}
+
+// Grace period for a cooperatively-cancelled worker to exit its C poll_cb
+// before falling back to worker.terminate().
+const CANCEL_FALLBACK_MS = 5000;
+
+// Opportunistic 4-byte SharedArrayBuffer flag for cooperative abort via
+// Atomics.store / Atomics.load inside stanli_sample_poll_cb. Returns null
+// when SharedArrayBuffer is unavailable (e.g. non-isolated static hosts),
+// in which case cancellation falls back to worker.terminate().
+function createCancelBuffer() {
+  if (typeof SharedArrayBuffer !== "function" ||
+      typeof Atomics === "undefined" ||
+      typeof Atomics.store !== "function" ||
+      typeof Atomics.load !== "function")
+    return null;
+  try {
+    const sab = new SharedArrayBuffer(4);
+    Atomics.store(new Int32Array(sab), 0, 0);
+    return sab;
+  } catch {
+    return null;
+  }
 }
 
 // Fresh workers take the free places for the requests in the queue; each
@@ -198,8 +223,18 @@ function request(msg, opts) {
       throw signal.reason;
     }
     const w = slot.worker;
+    const cancelBuf = signal && msg.cmd === "run" &&
+        msg.sampler !== "pathfinder" ? createCancelBuffer() : null;
+    const cancelView = cancelBuf ? new Int32Array(cancelBuf) : null;
+    let cancelReady = false;
+    let cancelSent = false;
+    let cancelTimer = null;
     let onAbort = null;
     const detach = () => {
+      if (cancelTimer !== null) {
+        clearTimeout(cancelTimer);
+        cancelTimer = null;
+      }
       if (onAbort) signal.removeEventListener("abort", onAbort);
       onAbort = null;
       w.onmessage = null;
@@ -214,12 +249,24 @@ function request(msg, opts) {
       };
       w.onmessage = (e) => {
         const m = e.data;
+        if (typeof m.cancelReady === "boolean") {
+          cancelReady = m.cancelReady;
+          return;
+        }
         if (m.status) {
-          if (opts.onProgress) opts.onProgress(m.status);
+          if (!cancelSent && opts.onProgress) opts.onProgress(m.status);
           return;
         }
         if (m.liveMeta || m.live) {
-          if (opts.onLive) opts.onLive(m);
+          if (!cancelSent && opts.onLive) opts.onLive(m);
+          return;
+        }
+        if (m.cancelled) {
+          if (m.stanc === true) slot.hasStanc = true;
+          if (key && typeof m.tdRng === "boolean")
+            slot.model = { ...key, seed: m.tdRng ? key.seed : null };
+          settle(reject, signal && signal.aborted
+              ? signal.reason : new Error("stanli: the run was cancelled"));
           return;
         }
         // An error reply says whether the worker has the compiler, since
@@ -229,12 +276,16 @@ function request(msg, opts) {
         if (m.error) {
           if (m.stanc === true) slot.hasStanc = true;
           if (key) slot.model = null;
-          settle(reject, new Error(m.error));
+          settle(reject, cancelSent && signal && signal.aborted
+              ? signal.reason : new Error(m.error));
         } else {
           if (loadsStanc) slot.hasStanc = true;
           if (key)
             slot.model = { ...key, seed: m.done.tdRng ? key.seed : null };
-          settle(resolve, m.done);
+          if (cancelSent && signal && signal.aborted)
+            settle(reject, signal.reason);
+          else
+            settle(resolve, m.done);
         }
       };
       // A worker that fails, whether it never loaded or it cannot deliver
@@ -256,12 +307,22 @@ function request(msg, opts) {
       if (signal) {
         onAbort = () => {
           if (!signal.aborted) return;
+          if (cancelView) Atomics.store(cancelView, 0, 1);
+          if (cancelView && cancelReady) {
+            if (cancelSent) return;
+            cancelSent = true;
+            cancelTimer = setTimeout(() => {
+              cancelTimer = null;
+              fail(signal.reason);
+            }, CANCEL_FALLBACK_MS);
+            return;
+          }
           fail(signal.reason);
         };
         signal.addEventListener("abort", onAbort);
       }
       slot.cancel = fail;
-      w.postMessage(msg);
+      w.postMessage(cancelBuf ? { ...msg, cancel: cancelBuf } : msg);
     }).finally(() => {
       detach();
       unmark();
@@ -335,13 +396,18 @@ export function dispose(reason) {
 /** Compile Stan source to portable MIR (one worker loads stanc3).
  * @param {Object} opts
  * @param {string} opts.code
+ * @param {boolean} [opts.modelOnly=true]  When true (default), allow the
+ *   compiler to prune user-defined functions unreachable from the model.
+ *   Pass false to keep standalone functions for export.
  * @param {AbortSignal} [opts.signal]  Aborting it stops the compile, as
  *   in sample().
  * @returns {Promise<{mir: string, warnings: string[],
  *                    ms: {stanc: number}}>}
  *   `warnings` are the compiler's warnings. */
 export function compile(opts) {
-  return request({ cmd: "compile", code: opts.code, stanc: true }, opts);
+  const modelOnly = opts.modelOnly !== false;
+  return request({ cmd: "compile", code: opts.code, modelOnly, stanc: true },
+                 opts);
 }
 
 // A chain id as CmdStan takes it: an integer from 0 to 2^31 - 1.
@@ -380,6 +446,9 @@ function pathfinderInitOptions(value) {
  * @param {Object} opts
  * @param {string} [opts.code]     Stan source (compiled in the worker by
  *   stanc3, which loads lazily on first use).
+ * @param {boolean} [opts.modelOnly=true]  When compiling `opts.code`, allow
+ *   stanc3 to prune unreachable user-defined functions (default true). Pass
+ *   false to keep standalone functions.
  * @param {string} [opts.mir]      Precompiled MIR (from `compile()`, or
  *   from `stan_to_mir()` in the Python package). When given, the compiler
  *   does not load: the runtime alone is ~1.5 MB gzipped.
@@ -421,10 +490,12 @@ function pathfinderInitOptions(value) {
  *   Pathfinder streams {live: {phase: "path", iter, lp}} instead, one
  *   message per L-BFGS iterate.
  * @param {AbortSignal} [opts.signal]  Aborting it stops the run: the
- *   promise rejects with the signal's reason (an AbortError by default)
- *   and the worker that runs the chain is terminated, so the pool
- *   replaces it with a fresh one. A call still waiting for a worker
- *   never starts.
+ *   promise rejects with the signal's reason (an AbortError by default).
+ *   When SharedArrayBuffer is available and the worker is inside a polling
+ *   sampler loop (NUTS or WALNUTS), Stop cancels cooperatively via Atomics so
+ *   the warmed worker stays alive and reusable; otherwise (or before polling
+ *   begins / on timeout) the worker is terminated and replaced. A call still
+ *   waiting for a worker never starts.
  * @returns {Promise<{names: string[], samples: number, generatedStart: number,
  *                    columns: Object<string, Float64Array>,
  *                    exactLp: boolean,
@@ -465,12 +536,14 @@ export function sample(opts) {
   // The model a run needs. Stan source compiles to the same MIR every time,
   // so either one names it. The worker builds the model from the seed as
   // an unsigned 32-bit integer.
+  const modelOnly = opts.mir ? null : opts.modelOnly !== false;
   const modelKey = { mir: opts.mir || null, code: opts.mir ? null : opts.code,
-                     dataJson, seed: seed >>> 0 };
+                     modelOnly, dataJson, seed: seed >>> 0 };
   return request({
     cmd: "run",
     code: opts.code,
     mir: opts.mir,
+    modelOnly: modelOnly !== false,
     stanc: !opts.mir,  // without MIR, the worker compiles with stanc3
     live: !!opts.onLive,
     dataJson,

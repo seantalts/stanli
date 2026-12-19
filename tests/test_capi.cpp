@@ -1957,6 +1957,152 @@ void expect_walnuts_chain_and_stats() {
   stanli_model_free(model);
 }
 
+void expect_walnuts_values_and_poll() {
+  const std::string mir = slurp("tests/fixtures/es.mir");
+  const std::string data = slurp("tests/fixtures/es.json");
+  char err[8192]{};
+  auto* model = stanli_model_new_with_opts(mir.c_str(), data.c_str(), nullptr,
+                                           err, sizeof err);
+  expect_true("walnuts values model", model != nullptr);
+  if (!model) return;
+  const int warmup = 40, samples = 25;
+  const int64_t n = stanli_n_unconstrained(model);
+  const int64_t width = stanli_n_output_columns(model);
+  std::vector<double> draws((size_t)(samples * n));
+  std::vector<double> expected((size_t)(samples * width));
+  expect_true("walnuts values baseline",
+              stanli_sample_walnuts_stats_init(
+                  model, 31, 1, warmup, samples, 0, 2, nullptr, draws.data(),
+                  nullptr, nullptr, nullptr, err, sizeof err) == 0);
+  const bool use_wa = stanli_wa_n_columns(model) > 0;
+  if (use_wa) stanli_wa_seed_chain(model, 31, 1);
+  for (int s = 0; s < samples; ++s) {
+    double* row = expected.data() + s * width;
+    const int rc = use_wa ? stanli_wa_row(model, draws.data() + s * n, row)
+                          : stanli_constrain(model, draws.data() + s * n, row);
+    expect_true("walnuts expected row " + std::to_string(s), rc == 0);
+  }
+
+  // Every post-warmup row is written into `values` BEFORE `cb` fires, so a
+  // streaming consumer reads rows [0, i] without re-entering the handle.
+  struct CbState {
+    const double* values;
+    const double* expected;
+    int64_t width;
+    int warm_seen = 0;
+    int samp_seen = 0;
+    bool all_match = true;
+  } cb_state{nullptr, expected.data(), width};
+  std::vector<double> values((size_t)(samples * width),
+                             std::numeric_limits<double>::quiet_NaN());
+  cb_state.values = values.data();
+  auto cb = [](int32_t i, int32_t wu, void* user) {
+    auto* st = static_cast<CbState*>(user);
+    if (wu) {
+      ++st->warm_seen;
+      return;
+    }
+    ++st->samp_seen;
+    for (int64_t j = 0; j < st->width; ++j) {
+      const double got = st->values[(int64_t)i * st->width + j];
+      const double exp = st->expected[(int64_t)i * st->width + j];
+      if (got != exp) st->all_match = false;
+    }
+  };
+  int interrupted = -1;
+  expect_true("walnuts values_with_poll succeeds with null draws",
+              stanli_sample_walnuts_values_with_poll(
+                  model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
+                  nullptr, values.data(), cb, &cb_state, nullptr, nullptr,
+                  &interrupted, err, sizeof err) == 0);
+  expect_true("walnuts values_with_poll not interrupted", interrupted == 0);
+  expect_true("walnuts values_with_poll warmup callback count",
+              cb_state.warm_seen == warmup);
+  expect_true("walnuts values_with_poll sample callback count",
+              cb_state.samp_seen == samples);
+  expect_true("walnuts values written before callback and match baseline",
+              cb_state.all_match && values == expected);
+
+  // Without callback, values are still populated.
+  std::vector<double> values_nocb((size_t)(samples * width), 0.0);
+  expect_true("walnuts values_with_poll without callback",
+              stanli_sample_walnuts_values_with_poll(
+                  model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
+                  nullptr, values_nocb.data(), nullptr, nullptr, nullptr,
+                  nullptr, nullptr, err, sizeof err) == 0);
+  expect_true("walnuts values without callback match", values_nocb == expected);
+
+  // Cooperative poll returning nonzero abandons the run cleanly.
+  int poll_calls = 0;
+  auto stop_now = [](void* user) -> int {
+    ++(*static_cast<int*>(user));
+    return 1;
+  };
+  interrupted = 0;
+  expect_true("walnuts values_with_poll interrupts cleanly",
+              stanli_sample_walnuts_values_with_poll(
+                  model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
+                  nullptr, values.data(), nullptr, nullptr, stop_now,
+                  &poll_calls, &interrupted, err, sizeof err) == 0);
+  expect_true("walnuts values_with_poll set interrupted=1", interrupted == 1);
+  expect_true("walnuts values_with_poll called poll", poll_calls >= 1);
+
+  // Handle remains usable after cooperative interrupt.
+  std::vector<double> after((size_t)(samples * width), 0.0);
+  interrupted = -1;
+  expect_true("walnuts values_with_poll reusable after interrupt",
+              stanli_sample_walnuts_values_with_poll(
+                  model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
+                  nullptr, after.data(), nullptr, nullptr, nullptr, nullptr,
+                  &interrupted, err, sizeof err) == 0);
+  expect_true("walnuts values_with_poll after interrupt matches",
+              interrupted == 0 && after == expected);
+  stanli_model_free(model);
+
+  // Generated quantities model: write_array runs before callback with
+  // (seed, chain_id) stream.
+  if (stanli_has_embedded_stanc()) {
+    const std::string gq_stan = R"(
+      parameters { real mu; }
+      model { mu ~ normal(0, 1); }
+      generated quantities { real y_rep = normal_rng(mu, 1); }
+    )";
+    char cerr[8192]{};
+    auto* gq_model = stanli_model_new_from_stan_with_opts(
+        gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    expect_true(std::string("walnuts gq model compiled: ") + cerr,
+                gq_model != nullptr);
+    if (gq_model != nullptr) {
+      const int64_t gn = stanli_n_unconstrained(gq_model);
+      const int64_t gwidth = stanli_n_output_columns(gq_model);
+      expect_true("walnuts gq model uses write_array",
+                  stanli_wa_n_columns(gq_model) > 0);
+      std::vector<double> gdraws((size_t)(10 * gn));
+      std::vector<double> gexp((size_t)(10 * gwidth));
+      expect_true("walnuts gq baseline",
+                  stanli_sample_walnuts_stats_init(
+                      gq_model, 17, 2, 20, 10, 0, 2, nullptr, gdraws.data(),
+                      nullptr, nullptr, nullptr, cerr, sizeof cerr) == 0);
+      stanli_wa_seed_chain(gq_model, 17, 2);
+      for (int s = 0; s < 10; ++s)
+        expect_true("walnuts gq wa_row " + std::to_string(s),
+                    stanli_wa_row(gq_model, gdraws.data() + s * gn,
+                                  gexp.data() + s * gwidth) == 0);
+      std::vector<double> gvals((size_t)(10 * gwidth),
+                                std::numeric_limits<double>::quiet_NaN());
+      CbState gcb{gvals.data(), gexp.data(), gwidth};
+      expect_true("walnuts gq values_with_poll",
+                  stanli_sample_walnuts_values_with_poll(
+                      gq_model, 17, 2, 20, 10, 0, 2, nullptr, nullptr, nullptr,
+                      gvals.data(), cb, &gcb, nullptr, nullptr, nullptr, cerr,
+                      sizeof cerr) == 0);
+      expect_true("walnuts gq values match write_array before callback",
+                  gcb.samp_seen == 10 && gcb.all_match && gvals == gexp);
+      stanli_model_free(gq_model);
+    }
+  }
+}
+
 void expect_sample_options_validated() {
   const std::string mir = slurp("tests/fixtures/es.mir");
   const std::string data = slurp("tests/fixtures/es.json");
@@ -7542,6 +7688,7 @@ int main() {
   expect_sampling_warnings_api();
   expect_streaming_stats();
   expect_walnuts_chain_and_stats();
+  expect_walnuts_values_and_poll();
   expect_sample_options_validated();
   expect_summary_stats();
   expect_diagnose_text();
