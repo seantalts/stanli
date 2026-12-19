@@ -127,10 +127,52 @@ bool inline_categorical(const Module& m, const Op& op) {
          m.type(m.out(op, 0)).size() == 1;
 }
 
+bool index_bounds(const Module& m, const FnInfo& I, ValueId v, int64_t* lo,
+                  int64_t* hi, int depth = 0);
+
+// The range of the elements of a constant or of the bound data x, when they
+// are all finite and within 1e9 of zero.
+const ValueFacts* table_facts(const Module& m, const FnInfo& I, ValueId x) {
+  const ValueFacts* f = value_facts(m, I, x);
+  if (!f || !f->finite() || !(f->lo <= f->hi) || std::fabs(f->lo) > 1e9 ||
+      std::fabs(f->hi) > 1e9)
+    return nullptr;
+  return f;
+}
+
+// [lo, hi] of the real value v: an element of a constant or of the bound
+// data, or an integer that index_bounds bounds.
+bool real_bounds(const Module& m, const FnInfo& I, ValueId v, double* lo,
+                 double* hi, int depth) {
+  if (depth > 8 || len(m, v) != 1) return false;
+  const OpId d = I.def(v);
+  if (d.valid()) {
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Copy)
+      return real_bounds(m, I, m.in(op, 0), lo, hi, depth + 1);
+    if ((op.kind == OpKind::Extract || op.kind == OpKind::Gather) &&
+        m.type(m.in(op, 0)).elem == Elem::F64) {
+      const ValueFacts* f = table_facts(m, I, m.in(op, 0));
+      if (!f) return false;
+      *lo = f->lo;
+      *hi = f->hi;
+      return true;
+    }
+  }
+  int64_t ilo = 0, ihi = 0;
+  if (!index_bounds(m, I, v, &ilo, &ihi, depth + 1)) return false;
+  *lo = (double)ilo;
+  *hi = (double)ihi;
+  return true;
+}
+
 // [lo, hi] of the integer index v: affine index arithmetic, or an integer
 // that the program reads from a constant or the bound data, plus constants.
+// A real value has bounds here only when it holds an integer (a ToF64 of
+// one); a ToI32 of a real x truncates toward zero, to between trunc(lo) and
+// trunc(hi) for x in [lo, hi], since trunc does not decrease.
 bool index_bounds(const Module& m, const FnInfo& I, ValueId v, int64_t* lo,
-                  int64_t* hi, int depth = 0) {
+                  int64_t* hi, int depth) {
   if (depth > 8 || len(m, v) != 1) return false;
   Affine a;
   if (m.type(v).elem == Elem::I32 && affine_of(m, I, v, &a)) {
@@ -148,10 +190,22 @@ bool index_bounds(const Module& m, const FnInfo& I, ValueId v, int64_t* lo,
       *lo = 1;
       *hi = (int64_t)op.aux;
       return op.aux >= 1;
-    case OpKind::Cast:
-      if ((CastOp)op.sub != CastOp::ToI32 && (CastOp)op.sub != CastOp::ToF64)
+    case OpKind::Cast: {
+      const ValueId x = m.in(op, 0);
+      if ((CastOp)op.sub == CastOp::ToF64)
+        return m.type(x).elem == Elem::I32 &&
+               index_bounds(m, I, x, lo, hi, depth + 1);
+      if ((CastOp)op.sub != CastOp::ToI32) return false;
+      if (m.type(x).elem == Elem::I32)
+        return index_bounds(m, I, x, lo, hi, depth + 1);
+      double xlo = 0.0, xhi = 0.0;
+      if (!real_bounds(m, I, x, &xlo, &xhi, depth + 1) ||
+          std::fabs(xlo) > 1e9 || std::fabs(xhi) > 1e9)
         return false;
-      return index_bounds(m, I, m.in(op, 0), lo, hi, depth + 1);
+      *lo = (int64_t)std::trunc(xlo);
+      *hi = (int64_t)std::trunc(xhi);
+      return true;
+    }
     case OpKind::Binary: {
       const BinaryOp b = (BinaryOp)op.sub;
       double c = 0.0;
@@ -167,11 +221,10 @@ bool index_bounds(const Module& m, const FnInfo& I, ValueId v, int64_t* lo,
     }
     case OpKind::Extract:
     case OpKind::Gather: {
-      // Any element of a constant or of the bound data.
-      const ValueFacts* f = value_facts(m, I, m.in(op, 0));
-      if (!f || !f->finite() || !(f->lo <= f->hi) || std::fabs(f->lo) > 1e9 ||
-          std::fabs(f->hi) > 1e9)
-        return false;
+      // Any element of an integer constant or of the bound integer data.
+      if (m.type(m.in(op, 0)).elem != Elem::I32) return false;
+      const ValueFacts* f = table_facts(m, I, m.in(op, 0));
+      if (!f) return false;
       *lo = (int64_t)std::ceil(f->lo);
       *hi = (int64_t)std::floor(f->hi);
       return true;

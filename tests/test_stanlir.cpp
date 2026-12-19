@@ -10723,6 +10723,150 @@ void test_sroa_escapes() {
   sroa_check("sroa K=9", c, {sroa_point(c, 0.3, 1.7)}, 0);
 }
 
+// The Bwd may compute integer ops again instead of saving their results,
+// but only on scalars. An integer vector v, carried by a loop of two trips,
+// is overwritten in place by v[0] = 1 at the end of each trip; a Bwd that
+// recomputed from v would read the v of the last trip. With theta = [2, 3]:
+// - sum(v == [0, 0] ? theta : [0, 0]) from v = [0, 0]: 5 + 3 = 8, gradient
+//   [1, 2] (a recomputed comparison gives [0, 2]);
+// - sum(theta[v + [0, 0]]) and sum(theta[v]) from v = [0, 1]: 5 + 6 = 11,
+//   gradient [1, 3];
+// - sum([10, 20][v] .* theta) from v = [0, 1]: 80 + 100 = 180, gradient
+//   [30, 40].
+void test_remat_cmp_overwritten_vector() {
+  struct Shape {
+    const char* name;
+    std::vector<int32_t> v0;
+    double lp, g0, g1;
+  };
+  const Shape shapes[] = {{"cmp", {0, 0}, 8, 1, 2},
+                          {"gather v + 0", {0, 1}, 11, 1, 3},
+                          {"gather v", {0, 1}, 11, 1, 3},
+                          {"table gather", {0, 1}, 180, 30, 40}};
+  for (int s = 0; s < 4; ++s)
+    for (const bool joint : {false, true}) {
+      const Shape& sh = shapes[s];
+      const std::string name =
+          std::string("remat ") + sh.name + (joint ? " joint" : " fwd/bwd");
+      AdOptions opt;
+      opt.joint = joint;
+      auto M = make(
+          [&](Builder& b) {
+            const ValueId th = b.param(Type::vec(2));
+            // An immutable table outside the loop, which the Bwd may read
+            // again.
+            const ValueId table = b.constant_vec({10.0, 20.0});
+            b.for_loop(
+                b.constant_i32(0), b.constant_i32(1), {b.constant_ivec(sh.v0)},
+                [&](ValueId, const std::vector<ValueId>& cv) {
+                  const ValueId v = cv[0];
+                  const ValueId zeros = b.constant_ivec({0, 0});
+                  ValueId picked;
+                  if (s == 0)
+                    picked = b.select(b.cmp(CmpOp::Eq, v, zeros), th,
+                                      b.constant_vec({0.0, 0.0}));
+                  else if (s == 1)
+                    picked = b.gather(th, b.binary(BinaryOp::IAdd, v, zeros));
+                  else if (s == 2)
+                    picked = b.gather(th, v);
+                  else
+                    picked = b.binary(BinaryOp::Mul, b.gather(table, v), th);
+                  b.target_add(b.reduce(ReduceOp::Sum, picked));
+                  return std::vector<ValueId>{
+                      b.insert(v, {b.constant_i32(0)}, b.constant_i32(1))};
+                });
+          },
+          opt);
+      VerifyError err;
+      expect_true(name + ": verifies (" + err.message + ")",
+                  verify_module(M->m, IrStage::Core, &err));
+      auto r = runner(*M);
+      const std::vector<double> x{2.0, 3.0};
+      std::vector<double> g(2, 0.0);
+      double lp = 0.0;
+      if (M->ad.fwdbwd_fn != kNone) {
+        lp = r->gradient(x.data(), 1.0, g.data());
+      } else {
+        lp = r->forward(x.data());
+        r->backward(g.data());
+      }
+      expect_eq(name + ": lp", lp, sh.lp);
+      expect_eq(name + ": grad[0]", g[0], sh.g0);
+      expect_eq(name + ": grad[1]", g[1], sh.g1);
+    }
+}
+
+// An index read from real data truncates toward zero. With
+// idx = ToI32(x[t]) - 1 and x = [0.5, 1.5], idx is -1 and then 0, so the
+// first read of a 2-element vector is out of range and the pass must keep
+// its check (rounding 0.5 up and 1.5 down would prove [0, 0]). Each case
+// lists x, the offset subtracted, and whether the program throws.
+void test_sroa_truncated_index() {
+  struct Case {
+    std::vector<double> x;
+    int32_t off;
+    bool throws;
+  };
+  const Case cases[] = {
+      {{0.5, 1.5}, 1, true},     // indexes -1, 0
+      {{1.5, 2.5}, 1, false},    // 0, 1
+      {{2.5, 1.5}, 0, true},     // 2, 1
+      {{-0.5, 1.5}, 0, false},   // 0, 1
+      {{-1.5, 0.5}, 0, true},    // -1, 0
+      {{0.75, -0.75}, 0, false}  // 0, 0
+  };
+  // Extracts left after the pass, for the cases whose indexes it proves
+  // (all the same program) and those it keeps checked.
+  int proved = -1, checked = -1;
+  for (const Case& k : cases) {
+    std::string name = "sroa truncated index x=[";
+    for (double v : k.x) name += std::to_string(v) + " ";
+    name += "] - " + std::to_string(k.off);
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = 1;
+    const ValueId th = b.param(Type::vec(1));
+    const ValueId rate = b.extract(th, {b.constant_i32(0)});
+    const ValueId xs = b.constant_vec(k.x);
+    const std::vector<ValueId> fin = b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)k.x.size() - 1),
+        {b.constant_vec({0.25, -0.5})},
+        [&](ValueId t, const std::vector<ValueId>& cv) {
+          const ValueId ev = cv[0];
+          const ValueId idx = b.binary(
+              BinaryOp::ISub, b.cast(CastOp::ToI32, b.extract(xs, {t})),
+              b.constant_i32(k.off));
+          b.target_add(b.reduce(ReduceOp::LogSumExp, ev));
+          const ValueId old = b.extract(ev, {idx});
+          return std::vector<ValueId>{
+              b.insert(ev, {idx}, b.binary(BinaryOp::Add, old, rate))};
+        });
+    b.target_add(b.reduce(ReduceOp::Sum, fin[0]));
+    SroaProg after = p;
+    expect_eq(name + ": vectors replaced",
+              pass_sroa_small_vectors(after.m, after.fn), 1);
+    VerifyError err;
+    expect_true(
+        name + ": verifies (" + err.message + ")",
+        verify_function(after.m, FuncId{after.fn}, IrStage::High, &err));
+    auto a = sroa_run(p, false);
+    auto c = sroa_run(after, false);
+    const std::vector<double> x{0.3};
+    const SroaOutcome want = sroa_eval(*a, x);
+    const SroaOutcome got = sroa_eval(*c, x);
+    expect_eq(name + ": throws", !want.error.empty(), k.throws);
+    sroa_compare(name, got, want, 1e-12);
+    const int extracts =
+        count_kind(after.m, after.m.functions[after.fn].body, OpKind::Extract);
+    int& seen = k.throws ? checked : proved;
+    if (seen < 0) seen = extracts;
+    expect_eq(name + ": Extracts", extracts, seen);
+  }
+  expect_true("sroa truncated index: an unproved index keeps its check",
+              checked > proved);
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -10800,6 +10944,8 @@ int main() {
       {"sroa_errors", test_sroa_errors},
       {"sroa_shapes", test_sroa_shapes},
       {"sroa_escapes", test_sroa_escapes},
+      {"remat_cmp_overwritten_vector", test_remat_cmp_overwritten_vector},
+      {"sroa_truncated_index", test_sroa_truncated_index},
   };
   for (const auto& c : cases) {
     const int before = failures;
