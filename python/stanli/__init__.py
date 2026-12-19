@@ -5,7 +5,7 @@ or a bundled compiler executable as a subprocess where it is not), lowers it
 to an op graph in-process, and samples with NUTS. No C++ toolchain, no model
 compilation on this machine.
 """
-from . import _abi
+from . import _abi, _model
 from ._compile import (
     _compile_stan,
     _compiler_command,
@@ -21,7 +21,6 @@ from ._function import Function
 from ._model import (
     _FORK_ERROR,
     _MODELS,
-    _MODELS_LOCK,
     _NUTS_ONLY,
     _REENTERED,
     _SAMPLE_DEFAULTS,
@@ -66,7 +65,7 @@ from ._runtime import (
     runtime_path,
     thread_safe,
 )
-from ._variables import _variable_columns
+from ._variables import _TupleArray, _variable_columns
 from .laplace import LaplaceWhitenReport, laplace_whiten
 
 __all__ = ["Model", "Function", "Fit", "Summary", "OptimizeResult",
@@ -78,3 +77,9 @@ __all__ = ["Model", "Function", "Fit", "Summary", "OptimizeResult",
 # The one place the version lives. setup.py and the release workflow both
 # read it from here.
 __version__ = "0.39.0"
+
+
+def __getattr__(name):
+    if name == "_MODELS_LOCK":
+        return _model._MODELS_LOCK
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

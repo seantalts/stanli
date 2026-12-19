@@ -1828,6 +1828,7 @@ fit = m.sample(chains=2, seed=11, warmup=100, samples=50, refresh=0)
 pid = os.fork()
 if pid == 0:
     assert m._fork_error is None and m._m is not None
+    assert stanli._MODELS_LOCK is stanli._model._MODELS_LOCK
     assert stanli._model._MODELS_LOCK.acquire(timeout=5)
     stanli._model._MODELS_LOCK.release()
     acquire_on_new_thread(m._lock)
@@ -5063,6 +5064,54 @@ def test_legacy_fit_unpickles_without_warmup_count():
     restored = pickle.loads(pickle.dumps(legacy))
     assert restored.warmup_draws == 0
     assert _same_bits(restored.summary().stats, fit.summary().stats)
+
+
+def test_legacy_tuple_array_unpickles():
+    # Pre-refactor pickles reference stanli._TupleArray rather than
+    # stanli._variables._TupleArray.
+    assert stanli._TupleArray is stanli._variables._TupleArray
+    m = stanli.Model(stan_code="""
+        parameters { real x; }
+        model { x ~ normal(0, 1); }
+        generated quantities {
+            array[2] tuple(real, int) g;
+            for (i in 1:2) g[i] = (x * i, i);
+        }
+        """)
+    fit = m.sample(chains=1, seed=1, warmup=10, samples=5, refresh=0)
+    payload = pickle.dumps(fit, protocol=0)
+    new_ref = b"cstanli._variables\n_TupleArray\n"
+    old_ref = b"cstanli\n_TupleArray\n"
+    assert new_ref in payload
+    legacy = payload.replace(new_ref, old_ref)
+    assert new_ref not in legacy
+    restored = pickle.loads(legacy)
+    assert np.array_equal(restored.draws(), fit.draws())
+    got = restored.stan_variable("g")
+    want = fit.stan_variable("g")
+    assert got.shape == want.shape
+    assert _same_value(got, want)
+
+
+def test_models_lock_follows_post_fork_rebind():
+    import threading
+
+    original = stanli._model._MODELS_LOCK
+    assert stanli._MODELS_LOCK is original
+    replacement = threading.RLock()
+    try:
+        stanli._model._MODELS_LOCK = replacement
+        assert stanli._MODELS_LOCK is replacement
+        assert stanli._MODELS_LOCK is not original
+    finally:
+        stanli._model._MODELS_LOCK = original
+    assert stanli._MODELS_LOCK is original
+    try:
+        getattr(stanli, "_definitely_not_a_stanli_attr")
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("expected AttributeError for unknown attribute")
 
 
 def test_to_arviz_separates_saved_warmup():
