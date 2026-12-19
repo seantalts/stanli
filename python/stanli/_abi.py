@@ -61,6 +61,61 @@ STANLI_STAT_RHAT = 9
 STANLI_N_SUMMARY_STATS = 10
 
 
+# Struct classes; their _fields_ are set after the callback types.
+
+
+class stanli_model_opts(ctypes.Structure):
+    """Mirrors stanli_model_opts in stanli/capi.h."""
+
+
+class stanli_laplace_whiten_opts(ctypes.Structure):
+    """Mirrors stanli_laplace_whiten_opts in stanli/capi.h."""
+
+
+class stanli_whitening_report(ctypes.Structure):
+    """Mirrors stanli_whitening_report in stanli/capi.h."""
+
+
+class stanli_sample_opts(ctypes.Structure):
+    """Mirrors stanli_sample_opts in stanli/capi.h."""
+
+
+class stanli_sample_report(ctypes.Structure):
+    """Mirrors stanli_sample_report in stanli/capi.h."""
+
+
+class stanli_metric_opts(ctypes.Structure):
+    """Mirrors stanli_metric_opts in stanli/capi.h."""
+
+
+class stanli_optimize_opts(ctypes.Structure):
+    """Mirrors stanli_optimize_opts in stanli/capi.h."""
+
+
+class stanli_fixed_param_opts(ctypes.Structure):
+    """Mirrors stanli_fixed_param_opts in stanli/capi.h."""
+
+
+class stanli_laplace_opts(ctypes.Structure):
+    """Mirrors stanli_laplace_opts in stanli/capi.h."""
+
+
+class stanli_pathfinder_opts(ctypes.Structure):
+    """Mirrors stanli_pathfinder_opts in stanli/capi.h."""
+
+
+class stanli_variational_opts(ctypes.Structure):
+    """Mirrors stanli_variational_opts in stanli/capi.h."""
+
+
+class stanli_field_layout(ctypes.Structure):
+    """Mirrors stanli_field_layout in stanli/capi.h."""
+
+
+class stanli_function_argument(ctypes.Structure):
+    """Mirrors stanli_function_argument in stanli/function.hpp."""
+
+
 # Callback types.
 stanli_sample_poll_cb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 stanli_sample_progress_cb = ctypes.CFUNCTYPE(
@@ -84,212 +139,176 @@ stanli_function_result_writer = ctypes.CFUNCTYPE(
 )
 
 
-class stanli_model_opts(ctypes.Structure):
-    """Mirrors stanli_model_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("threads_per_chain", ctypes.c_int),
-        ("allow_interpreter", ctypes.c_int),
-        ("execution_report", ctypes.c_int),
-        ("parallel_write_array", ctypes.c_int),
-        ("parallel_blas", ctypes.c_int),
-    ]
+# Struct fields.
 
+stanli_model_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("threads_per_chain", ctypes.c_int),
+    ("allow_interpreter", ctypes.c_int),
+    ("execution_report", ctypes.c_int),
+    ("parallel_write_array", ctypes.c_int),
+    ("parallel_blas", ctypes.c_int),
+]
 
-class stanli_laplace_whiten_opts(ctypes.Structure):
-    """Mirrors stanli_laplace_whiten_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("max_outer", ctypes.c_int),
-        ("inner_iter", ctypes.c_int),
-        ("pattern_tolerance", ctypes.c_double),
-        ("threshold", ctypes.c_double),
-        ("repair", ctypes.c_int),
-        ("clip", ctypes.c_double),
-        ("dense_pattern", ctypes.c_int),
-        ("dense_hessian", ctypes.c_int),
-        ("keep_precision", ctypes.c_int),
-    ]
+stanli_laplace_whiten_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("max_outer", ctypes.c_int),
+    ("inner_iter", ctypes.c_int),
+    ("pattern_tolerance", ctypes.c_double),
+    ("threshold", ctypes.c_double),
+    ("repair", ctypes.c_int),
+    ("clip", ctypes.c_double),
+    ("dense_pattern", ctypes.c_int),
+    ("dense_hessian", ctypes.c_int),
+    ("keep_precision", ctypes.c_int),
+]
 
+stanli_whitening_report._fields_ = [
+    ("n", ctypes.c_int64),
+    ("n_latent", ctypes.c_int64),
+    ("n_theta", ctypes.c_int64),
+    ("nnz", ctypes.c_int64),
+    ("rank", ctypes.c_int64),
+    ("n_clipped", ctypes.c_int64),
+    ("has_spectrum", ctypes.c_int),
+    ("min_eigenvalue", ctypes.c_double),
+    ("max_eigenvalue", ctypes.c_double),
+    ("n_colors", ctypes.c_int64),
+    ("pattern_gradients", ctypes.c_int64),
+    ("marginal_gradients", ctypes.c_int64),
+    ("final_gradients", ctypes.c_int64),
+    ("outer_iterations", ctypes.c_int64),
+    ("outer_evaluations", ctypes.c_int64),
+    ("pattern_fallback", ctypes.c_int),
+    ("has_precision", ctypes.c_int),
+]
 
-class stanli_whitening_report(ctypes.Structure):
-    """Mirrors stanli_whitening_report in stanli/capi.h."""
-    _fields_ = [
-        ("n", ctypes.c_int64),
-        ("n_latent", ctypes.c_int64),
-        ("n_theta", ctypes.c_int64),
-        ("nnz", ctypes.c_int64),
-        ("rank", ctypes.c_int64),
-        ("n_clipped", ctypes.c_int64),
-        ("has_spectrum", ctypes.c_int),
-        ("min_eigenvalue", ctypes.c_double),
-        ("max_eigenvalue", ctypes.c_double),
-        ("n_colors", ctypes.c_int64),
-        ("pattern_gradients", ctypes.c_int64),
-        ("marginal_gradients", ctypes.c_int64),
-        ("final_gradients", ctypes.c_int64),
-        ("outer_iterations", ctypes.c_int64),
-        ("outer_evaluations", ctypes.c_int64),
-        ("pattern_fallback", ctypes.c_int),
-        ("has_precision", ctypes.c_int),
-    ]
+stanli_sample_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("chains", ctypes.c_int),
+    ("chain_id", ctypes.c_int),
+    ("warmup", ctypes.c_int),
+    ("samples", ctypes.c_int),
+    ("thin", ctypes.c_int),
+    ("delta", ctypes.c_double),
+    ("max_depth", ctypes.c_int),
+    ("save_warmup", ctypes.c_int),
+    ("init_radius", ctypes.c_double),
+    ("inits", ctypes.POINTER(ctypes.c_double)),
+    ("num_threads", ctypes.c_int),
+    ("resume_in", ctypes.POINTER(ctypes.c_void_p)),
+    ("resume_in_len", ctypes.POINTER(ctypes.c_size_t)),
+    ("resume_out", ctypes.c_void_p),
+]
 
+stanli_sample_report._fields_ = [
+    ("warmup_seconds", ctypes.c_double),
+    ("sampling_seconds", ctypes.c_double),
+    ("n_divergent", ctypes.c_int64),
+    ("n_max_treedepth", ctypes.c_int64),
+]
 
-class stanli_sample_opts(ctypes.Structure):
-    """Mirrors stanli_sample_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chains", ctypes.c_int),
-        ("chain_id", ctypes.c_int),
-        ("warmup", ctypes.c_int),
-        ("samples", ctypes.c_int),
-        ("thin", ctypes.c_int),
-        ("delta", ctypes.c_double),
-        ("max_depth", ctypes.c_int),
-        ("save_warmup", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("num_threads", ctypes.c_int),
-        ("resume_in", ctypes.POINTER(ctypes.c_void_p)),
-        ("resume_in_len", ctypes.POINTER(ctypes.c_size_t)),
-        ("resume_out", ctypes.c_void_p),
-    ]
+stanli_metric_opts._fields_ = [
+    ("metric", ctypes.c_int),
+    ("inv_metric", ctypes.POINTER(ctypes.c_double)),
+    ("step_size", ctypes.c_double),
+    ("adapt_engaged", ctypes.c_int),
+    ("adapt_metric", ctypes.c_int),
+    ("adapted_step_size", ctypes.POINTER(ctypes.c_double)),
+    ("adapted_inv_metric", ctypes.POINTER(ctypes.c_double)),
+]
 
+stanli_optimize_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("chain_id", ctypes.c_int),
+    ("iter", ctypes.c_int),
+    ("jacobian", ctypes.c_int),
+    ("init_alpha", ctypes.c_double),
+    ("tol_obj", ctypes.c_double),
+    ("tol_rel_obj", ctypes.c_double),
+    ("tol_grad", ctypes.c_double),
+    ("tol_rel_grad", ctypes.c_double),
+    ("tol_param", ctypes.c_double),
+    ("history_size", ctypes.c_int),
+    ("init_radius", ctypes.c_double),
+    ("init", ctypes.POINTER(ctypes.c_double)),
+]
 
-class stanli_sample_report(ctypes.Structure):
-    """Mirrors stanli_sample_report in stanli/capi.h."""
-    _fields_ = [
-        ("warmup_seconds", ctypes.c_double),
-        ("sampling_seconds", ctypes.c_double),
-        ("n_divergent", ctypes.c_int64),
-        ("n_max_treedepth", ctypes.c_int64),
-    ]
+stanli_fixed_param_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("chains", ctypes.c_int),
+    ("chain_id", ctypes.c_int),
+    ("samples", ctypes.c_int),
+    ("thin", ctypes.c_int),
+    ("init_radius", ctypes.c_double),
+    ("inits", ctypes.POINTER(ctypes.c_double)),
+    ("refresh", ctypes.c_int),
+]
 
+stanli_laplace_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("draws", ctypes.c_int),
+    ("jacobian", ctypes.c_int),
+    ("calculate_lp", ctypes.c_int),
+    ("refresh", ctypes.c_int),
+]
 
-class stanli_metric_opts(ctypes.Structure):
-    """Mirrors stanli_metric_opts in stanli/capi.h."""
-    _fields_ = [
-        ("metric", ctypes.c_int),
-        ("inv_metric", ctypes.POINTER(ctypes.c_double)),
-        ("step_size", ctypes.c_double),
-        ("adapt_engaged", ctypes.c_int),
-        ("adapt_metric", ctypes.c_int),
-        ("adapted_step_size", ctypes.POINTER(ctypes.c_double)),
-        ("adapted_inv_metric", ctypes.POINTER(ctypes.c_double)),
-    ]
+stanli_pathfinder_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("chain_id", ctypes.c_int),
+    ("num_paths", ctypes.c_int),
+    ("num_draws", ctypes.c_int),
+    ("num_psis_draws", ctypes.c_int),
+    ("num_elbo_draws", ctypes.c_int),
+    ("max_lbfgs_iters", ctypes.c_int),
+    ("history_size", ctypes.c_int),
+    ("init_alpha", ctypes.c_double),
+    ("tol_obj", ctypes.c_double),
+    ("tol_rel_obj", ctypes.c_double),
+    ("tol_grad", ctypes.c_double),
+    ("tol_rel_grad", ctypes.c_double),
+    ("tol_param", ctypes.c_double),
+    ("init_radius", ctypes.c_double),
+    ("inits", ctypes.POINTER(ctypes.c_double)),
+    ("psis_resample", ctypes.c_int),
+    ("calculate_lp", ctypes.c_int),
+    ("refresh", ctypes.c_int),
+]
 
+stanli_variational_opts._fields_ = [
+    ("seed", ctypes.c_uint32),
+    ("chain_id", ctypes.c_int),
+    ("algorithm", ctypes.c_int),
+    ("iter", ctypes.c_int),
+    ("grad_samples", ctypes.c_int),
+    ("elbo_samples", ctypes.c_int),
+    ("eta", ctypes.c_double),
+    ("adapt_engaged", ctypes.c_int),
+    ("adapt_iter", ctypes.c_int),
+    ("tol_rel_obj", ctypes.c_double),
+    ("eval_elbo", ctypes.c_int),
+    ("output_samples", ctypes.c_int),
+    ("init_radius", ctypes.c_double),
+    ("init", ctypes.POINTER(ctypes.c_double)),
+]
 
-class stanli_optimize_opts(ctypes.Structure):
-    """Mirrors stanli_optimize_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("iter", ctypes.c_int),
-        ("jacobian", ctypes.c_int),
-        ("init_alpha", ctypes.c_double),
-        ("tol_obj", ctypes.c_double),
-        ("tol_rel_obj", ctypes.c_double),
-        ("tol_grad", ctypes.c_double),
-        ("tol_rel_grad", ctypes.c_double),
-        ("tol_param", ctypes.c_double),
-        ("history_size", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("init", ctypes.POINTER(ctypes.c_double)),
-    ]
+stanli_field_layout._fields_ = [
+    ("type", ctypes.c_char_p),
+    ("field", ctypes.c_char_p),
+    ("offset", ctypes.c_size_t),
+    ("size", ctypes.c_size_t),
+    ("type_size", ctypes.c_size_t),
+]
 
-
-class stanli_fixed_param_opts(ctypes.Structure):
-    """Mirrors stanli_fixed_param_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chains", ctypes.c_int),
-        ("chain_id", ctypes.c_int),
-        ("samples", ctypes.c_int),
-        ("thin", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-class stanli_laplace_opts(ctypes.Structure):
-    """Mirrors stanli_laplace_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("draws", ctypes.c_int),
-        ("jacobian", ctypes.c_int),
-        ("calculate_lp", ctypes.c_int),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-class stanli_pathfinder_opts(ctypes.Structure):
-    """Mirrors stanli_pathfinder_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("num_paths", ctypes.c_int),
-        ("num_draws", ctypes.c_int),
-        ("num_psis_draws", ctypes.c_int),
-        ("num_elbo_draws", ctypes.c_int),
-        ("max_lbfgs_iters", ctypes.c_int),
-        ("history_size", ctypes.c_int),
-        ("init_alpha", ctypes.c_double),
-        ("tol_obj", ctypes.c_double),
-        ("tol_rel_obj", ctypes.c_double),
-        ("tol_grad", ctypes.c_double),
-        ("tol_rel_grad", ctypes.c_double),
-        ("tol_param", ctypes.c_double),
-        ("init_radius", ctypes.c_double),
-        ("inits", ctypes.POINTER(ctypes.c_double)),
-        ("psis_resample", ctypes.c_int),
-        ("calculate_lp", ctypes.c_int),
-        ("refresh", ctypes.c_int),
-    ]
-
-
-class stanli_variational_opts(ctypes.Structure):
-    """Mirrors stanli_variational_opts in stanli/capi.h."""
-    _fields_ = [
-        ("seed", ctypes.c_uint32),
-        ("chain_id", ctypes.c_int),
-        ("algorithm", ctypes.c_int),
-        ("iter", ctypes.c_int),
-        ("grad_samples", ctypes.c_int),
-        ("elbo_samples", ctypes.c_int),
-        ("eta", ctypes.c_double),
-        ("adapt_engaged", ctypes.c_int),
-        ("adapt_iter", ctypes.c_int),
-        ("tol_rel_obj", ctypes.c_double),
-        ("eval_elbo", ctypes.c_int),
-        ("output_samples", ctypes.c_int),
-        ("init_radius", ctypes.c_double),
-        ("init", ctypes.POINTER(ctypes.c_double)),
-    ]
-
-
-class stanli_field_layout(ctypes.Structure):
-    """Mirrors stanli_field_layout in stanli/capi.h."""
-    _fields_ = [
-        ("type", ctypes.c_char_p),
-        ("field", ctypes.c_char_p),
-        ("offset", ctypes.c_size_t),
-        ("size", ctypes.c_size_t),
-        ("type_size", ctypes.c_size_t),
-    ]
-
-
-class stanli_function_argument(ctypes.Structure):
-    """Mirrors stanli_function_argument in stanli/function.hpp."""
-    _fields_ = [
-        ("name", ctypes.c_char_p),
-        ("is_int", ctypes.c_int),
-        ("reals", ctypes.POINTER(ctypes.c_double)),
-        ("ints", ctypes.POINTER(ctypes.c_int)),
-        ("size", ctypes.c_size_t),
-        ("dims", ctypes.POINTER(ctypes.c_int64)),
-        ("dim_size", ctypes.c_size_t),
-    ]
+stanli_function_argument._fields_ = [
+    ("name", ctypes.c_char_p),
+    ("is_int", ctypes.c_int),
+    ("reals", ctypes.POINTER(ctypes.c_double)),
+    ("ints", ctypes.POINTER(ctypes.c_int)),
+    ("size", ctypes.c_size_t),
+    ("dims", ctypes.POINTER(ctypes.c_int64)),
+    ("dim_size", ctypes.c_size_t),
+]
 
 
 # Every struct above, by its C name.

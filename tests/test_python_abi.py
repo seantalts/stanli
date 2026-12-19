@@ -95,6 +95,64 @@ class GeneratedModuleTest(unittest.TestCase):
         with self.assertRaises(gen.AbiError):
             gen.parse_statement("int stanli_g(unknown_t* x)", "x.h", h)
 
+    def test_trailing_const_char_return_is_a_string(self):
+        h = gen.Header()
+        for spec in ("const char*", "char const*", "const char* const",
+                     "char const* const"):
+            with self.subTest(spec=spec):
+                self.assertEqual(gen.ctype(spec, h, "return"),
+                                 "ctypes.c_char_p")
+        # Only the pointer is const: the caller frees the string.
+        for spec in ("char*", "char* const"):
+            with self.subTest(spec=spec):
+                self.assertEqual(gen.ctype(spec, h, "return"),
+                                 "ctypes.c_void_p")
+
+    def test_callbacks_and_structs_may_refer_to_each_other(self):
+        # A struct that holds a callback, and a later callback that takes
+        # a pointer to that struct: the module must import either way.
+        h = gen.Header()
+        for stmt in [
+                "typedef void (*stanli_t_cb)(void* user)",
+                "struct stanli_t_a { stanli_t_cb cb; int n; }",
+                "typedef int (*stanli_t_cb2)(const struct stanli_t_a* a, "
+                "void* user)",
+                "int stanli_t_run(struct stanli_t_a* a, stanli_t_cb2 f)"]:
+            gen.parse_statement(stmt, "t.h", h)
+        h.structs = [(n, f, "include/stanli/t.h") for n, f, _ in h.structs]
+        module = {}
+        exec(compile(gen.render(h), "<generated>", "exec"), module)
+        a = module["stanli_t_a"]
+        self.assertEqual(module["stanli_t_cb2"]._argtypes_,
+                         (ctypes.POINTER(a), ctypes.c_void_p))
+        self.assertIs(dict(a._fields_)["cb"], module["stanli_t_cb"])
+        self.assertEqual(module["PROTOTYPES"]["stanli_t_run"],
+                         (ctypes.c_int,
+                          [ctypes.POINTER(a), module["stanli_t_cb2"]]))
+
+    def test_integer_literals_follow_c_bases(self):
+        for literal, value in [("0", 0), ("10", 10), ("-7", -7),
+                               ("010", 8), ("-010", -8), ("0x1F", 31),
+                               ("0X10", 16), ("0b101", 5), ("0B11", 3)]:
+            with self.subTest(literal=literal):
+                self.assertEqual(gen.c_int(literal, "t.h"), value)
+        for literal in ("09", "08", "0x", "0b2", "1u", "12abc"):
+            with self.subTest(literal=literal):
+                with self.assertRaises(gen.AbiError):
+                    gen.c_int(literal, "t.h")
+        h = gen.Header()
+        gen.defines("#define STANLI_T_OCT 010\n#define STANLI_T_HEX 0x10\n",
+                    "t.h", h)
+        gen.parse_statement("enum { STANLI_T_E = 010, STANLI_T_F }", "t.h", h)
+        self.assertEqual(h.constants, [
+            ("STANLI_T_OCT", 8, "t.h"), ("STANLI_T_HEX", 16, "t.h"),
+            ("STANLI_T_E", 8, "t.h"), ("STANLI_T_F", 9, "t.h")])
+        with self.assertRaises(gen.AbiError):
+            gen.defines("#define STANLI_T_BAD 09\n", "t.h", gen.Header())
+        with self.assertRaises(gen.AbiError):
+            gen.parse_statement("enum { STANLI_T_BAD = 09 }", "t.h",
+                                gen.Header())
+
     def test_output_does_not_depend_on_where_it_runs(self):
         text = gen.render(gen.parse())
         self.assertNotIn(str(ROOT), text)

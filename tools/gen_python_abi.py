@@ -84,11 +84,36 @@ def extern_c_block(text, path):
     return text[m.end():i - 1]
 
 
+def c_int(literal, where):
+    """The value of a C integer literal: decimal, 0x hex, 0b binary or 0
+    octal, with an optional leading minus. Suffixes are not supported.
+
+    Python's int() would read '010' as ten, where C reads eight, so the base
+    comes from the prefix, and a malformed literal such as '09' is an error.
+    """
+    m = re.fullmatch(r"(-?)(?:0[xX]([0-9a-fA-F]+)|0[bB]([01]+)|(0[0-7]*)"
+                     r"|([1-9][0-9]*))", literal.strip())
+    if not m:
+        raise AbiError(f"{where}: cannot read the integer literal "
+                       f"{literal.strip()!r}")
+    sign, hexa, binary, octal, decimal = m.groups()
+    if hexa is not None:
+        value = int(hexa, 16)
+    elif binary is not None:
+        value = int(binary, 2)
+    elif octal is not None:
+        value = int(octal, 8)
+    else:
+        value = int(decimal)
+    return -value if sign else value
+
+
 def defines(text, header, out):
     for name, value in re.findall(
-            r"^[ \t]*#[ \t]*define[ \t]+(STANLI_\w+)[ \t]+(-?\d+)[ \t]*$",
+            r"^[ \t]*#[ \t]*define[ \t]+(STANLI_\w+)[ \t]+(-?[0-9]\w*)"
+            r"[ \t]*$",
             text, flags=re.M):
-        out.constants.append((name, int(value), header))
+        out.constants.append((name, c_int(value, f"{header}: {name}"), header))
 
 
 def statements(text):
@@ -142,7 +167,9 @@ def ctype(spec, h, role):
         return "ctypes.c_void_p"
     stars = spec.count("*")
     words = spec.replace("*", " ").split()
-    base_const = bool(words) and words[0] == "const"
+    # The pointee is const when 'const' comes before the first '*', as in
+    # both 'const char*' and 'char const*'.
+    base_const = "const" in spec.split("*", 1)[0].split()
     words = [w for w in words if w not in ("const", "struct")]
     if len(words) != 1:
         raise AbiError(f"unsupported C type {spec!r}")
@@ -193,10 +220,11 @@ def parse_enum(body, header, h):
         item = item.strip()
         if not item:
             continue
-        m = re.fullmatch(r"(STANLI_\w+)(?:\s*=\s*(-?\d+))?", item)
+        m = re.fullmatch(r"(STANLI_\w+)(?:\s*=\s*(-?[0-9]\w*))?", item)
         if not m:
             raise AbiError(f"{header}: cannot read the enum member {item!r}")
-        value = int(m.group(2)) if m.group(2) is not None else value + 1
+        value = (c_int(m.group(2), f"{header}: {m.group(1)}")
+                 if m.group(2) is not None else value + 1)
         h.constants.append((m.group(1), value, header))
 
 
@@ -325,16 +353,23 @@ def render(h):
             out.append(f"# {src}")
             header = src
         out.append(f"{name} = {value}")
+    # The struct classes come first and their fields last, so that a
+    # callback can take a pointer to a struct and a struct can hold a
+    # callback, in any order.
+    out += ["", "", "# Struct classes; their _fields_ are set after the "
+            "callback types."]
+    for name, fields, src in h.structs:
+        out += ["", "", f"class {name}(ctypes.Structure):",
+                f'    """Mirrors {name} in {short(src)}."""']
     out += ["", "", "# Callback types."]
     for name, res, args, src in h.callbacks:
         out += wrap(f"{name} = ctypes.CFUNCTYPE(", [res] + args, ")", 0)
+    out += ["", "", "# Struct fields."]
     for name, fields, src in h.structs:
-        out += ["", "", f"class {name}(ctypes.Structure):",
-                f'    """Mirrors {name} in {short(src)}."""',
-                "    _fields_ = ["]
+        out += ["", f"{name}._fields_ = ["]
         for field, ct in fields:
-            out.append(f'        ("{field}", {ct}),')
-        out.append("    ]")
+            out.append(f'    ("{field}", {ct}),')
+        out.append("]")
     out += ["", "",
             "# Every struct above, by its C name.",
             "STRUCTS = {"]
