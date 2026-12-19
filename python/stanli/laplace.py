@@ -14,69 +14,15 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import _lib, _dptr, _register_mirror, _SamplePollCallback, _as_aligned_f64
+from . import _abi, _lib, _dptr, _as_aligned_f64
 from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
 
-_lib.stanli_pathfinder_mean_with_poll.restype = ctypes.c_int
-_lib.stanli_pathfinder_mean_with_poll.argtypes = [
-    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-    ctypes.POINTER(ctypes.c_double), _SamplePollCallback, ctypes.c_void_p,
-    ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
-
-_REPAIRS = {"abs": 0, "abs_dense": 1, "clip": 2}
-
-
-@_register_mirror("stanli_laplace_whiten_opts")
-class _Opts(ctypes.Structure):
-    _fields_ = [("seed", ctypes.c_uint32), ("max_outer", ctypes.c_int),
-                ("inner_iter", ctypes.c_int),
-                ("pattern_tolerance", ctypes.c_double),
-                ("threshold", ctypes.c_double), ("repair", ctypes.c_int),
-                ("clip", ctypes.c_double), ("dense_pattern", ctypes.c_int),
-                ("dense_hessian", ctypes.c_int),
-                ("keep_precision", ctypes.c_int)]
-
-
-@_register_mirror("stanli_whitening_report")
-class _Report(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_int64) for name in (
-        "n", "n_latent", "n_theta", "nnz", "rank", "n_clipped")] + [
-        ("has_spectrum", ctypes.c_int),
-        ("min_eigenvalue", ctypes.c_double),
-        ("max_eigenvalue", ctypes.c_double)] + [
-        (name, ctypes.c_int64) for name in (
-            "n_colors", "pattern_gradients", "marginal_gradients",
-            "final_gradients", "outer_iterations", "outer_evaluations")] + [
-        ("pattern_fallback", ctypes.c_int), ("has_precision", ctypes.c_int)]
-
-
+_REPAIRS = {"abs": _abi.STANLI_WHITEN_REPAIR_ABS,
+            "abs_dense": _abi.STANLI_WHITEN_REPAIR_ABS_DENSE,
+            "clip": _abi.STANLI_WHITEN_REPAIR_CLIP}
+_Opts = _abi.stanli_laplace_whiten_opts
+_Report = _abi.stanli_whitening_report
 _I64 = ctypes.POINTER(ctypes.c_int64)
-_F64 = ctypes.POINTER(ctypes.c_double)
-_lib.stanli_laplace_whiten_opts_init.restype = None
-_lib.stanli_laplace_whiten_opts_init.argtypes = [ctypes.POINTER(_Opts)]
-_lib.stanli_laplace_whiten.restype = ctypes.c_void_p
-_lib.stanli_laplace_whiten.argtypes = [
-    ctypes.c_void_p, _F64, ctypes.c_int64, _I64, ctypes.POINTER(_Opts),
-    _SamplePollCallback, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-    ctypes.c_char_p, ctypes.c_size_t]
-_lib.stanli_whitening_get_report.restype = None
-_lib.stanli_whitening_get_report.argtypes = [ctypes.c_void_p,
-                                             ctypes.POINTER(_Report)]
-_lib.stanli_whitening_get_spec.restype = None
-_lib.stanli_whitening_get_spec.argtypes = [
-    ctypes.c_void_p, _F64, _I64, _I64, _I64, _F64, _F64, _F64, _F64]
-_lib.stanli_whitening_get_theta.restype = None
-_lib.stanli_whitening_get_theta.argtypes = [ctypes.c_void_p, _F64, _F64]
-_lib.stanli_whitening_outer_message.restype = ctypes.c_char_p
-_lib.stanli_whitening_outer_message.argtypes = [ctypes.c_void_p]
-_lib.stanli_whitening_n_warnings.restype = ctypes.c_int64
-_lib.stanli_whitening_n_warnings.argtypes = [ctypes.c_void_p]
-_lib.stanli_whitening_warning.restype = ctypes.c_char_p
-_lib.stanli_whitening_warning.argtypes = [ctypes.c_void_p, ctypes.c_int64]
-_lib.stanli_whitening_get_precision.restype = ctypes.c_int
-_lib.stanli_whitening_get_precision.argtypes = [ctypes.c_void_p, _F64]
-_lib.stanli_whitening_free.restype = None
-_lib.stanli_whitening_free.argtypes = [ctypes.c_void_p]
 
 
 @dataclass

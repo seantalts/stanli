@@ -4,32 +4,15 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from . import _lib, _native_output, _register_mirror, _resolve_program
+from . import _abi, _lib, _native_output, _resolve_program
 
 
 _INT_MIN = np.iinfo(np.intc).min
 _INT_MAX = np.iinfo(np.intc).max
 
 
-@_register_mirror("stanli_function_argument")
-class _Argument(ctypes.Structure):
-    """Mirrors stanli_function_argument in stanli/function.hpp."""
-    _fields_ = [
-        ("name", ctypes.c_char_p),
-        ("is_int", ctypes.c_int),
-        ("reals", ctypes.POINTER(ctypes.c_double)),
-        ("ints", ctypes.POINTER(ctypes.c_int)),
-        ("size", ctypes.c_size_t),
-        ("dims", ctypes.POINTER(ctypes.c_int64)),
-        ("dim_size", ctypes.c_size_t),
-    ]
-
-
-_ResultWriter = ctypes.CFUNCTYPE(
-    ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
-    ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_int), ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t)
+_Argument = _abi.stanli_function_argument
+_ResultWriter = _abi.stanli_function_result_writer
 
 
 @_ResultWriter
@@ -54,17 +37,6 @@ def _write_result(context, is_int, reals, real_size, ints, int_size,
     except BaseException as exc:
         result["error"] = exc
         return 1
-
-
-_lib.stanli_function_new_from_mir.restype = ctypes.c_void_p
-_lib.stanli_function_new_from_mir.argtypes = [
-    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
-_lib.stanli_function_free.argtypes = [ctypes.c_void_p]
-_lib.stanli_function_free.restype = None
-_lib.stanli_function_call_values.restype = ctypes.c_int
-_lib.stanli_function_call_values.argtypes = [
-    ctypes.c_void_p, ctypes.POINTER(_Argument), ctypes.c_size_t,
-    _ResultWriter, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
 
 
 class Function:

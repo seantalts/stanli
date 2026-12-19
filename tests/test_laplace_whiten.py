@@ -516,8 +516,8 @@ def test_default_pathfinder_draws_come_from_the_runtime():
         interrupted = ctypes.c_int(0)
         rc = lp._lib.stanli_pathfinder_mean_with_poll(
             m._handle, 3, 1, num_draws, lp._dptr(out),
-            lp._SamplePollCallback(), None, ctypes.byref(interrupted), err,
-            len(err))
+            lp._abi.stanli_sample_poll_cb(), None, ctypes.byref(interrupted),
+            err, len(err))
         assert rc == 0, err.value
         return out
 

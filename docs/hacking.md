@@ -374,7 +374,10 @@ STANLI_RUNTIME="$PWD/build-rel/libstanli.so" R CMD INSTALL r
 
 On macOS replace `.so` with `.dylib`. If you edit `runtime/include/stanli/capi.h`,
 sync the R package's copy (`cp runtime/include/stanli/capi.h r/src/stanli_capi.h`)
-and run `tools/check_r_capi_copy.sh`.
+and run `tools/check_r_capi_copy.sh`. Then regenerate the Python package's
+ctypes bindings (`python3 tools/gen_python_abi.py`), which writes
+`python/stanli/_abi.py` from `capi.h`, `cli.h` and the `extern "C"` block of
+`function.hpp`. Do the same after editing either of those two headers.
 
 ### Developer switches (`STANLI_DEBUG_SWITCHES`)
 
@@ -537,6 +540,7 @@ python3 tools/ir_schema/gen_ir.py --check
 python3 tools/gen_docs.py --check
 python3 tools/stdlib_emit/gen_stdlib_mir.py --check
 tools/check_r_capi_copy.sh
+python3 tools/gen_python_abi.py --check
 python3 tools/check_isa_baseline.py build-rel/libstanli.so
 ```
 

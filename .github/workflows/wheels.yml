@@ -241,6 +241,10 @@ jobs:
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
       - name: Check the R package's copy of capi.h
         run: bash tools/check_r_capi_copy.sh
+      - name: Check the Python package's ctypes bindings against the C headers
+        run: |
+          python3 tools/gen_python_abi.py --check
+          python3 tests/test_python_abi.py
       - name: Verify the bundled JavaScript compiler provenance
         run: bash tools/check_bundled_stanc_js.sh
       - name: Check that the package versions agree
