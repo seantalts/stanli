@@ -1,3 +1,5 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include "dlm_obs_impl.hpp"
 
 #include <stan/math/prim/err/check_pos_semidefinite.hpp>

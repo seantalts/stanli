@@ -919,14 +919,8 @@ void ode_fwd(KernelCtx& ctx) {
       values_only(ctx)
           ? 0
           : static_cast<uint8_t>(solver_activity(ctx).byte() & 0xfu);
-  // An autodiff t0 or ts makes both of them var. A time that is a parameter
-  // is rare, and each case compiles the whole Stan solver again. The extra
-  // var leaves the states and the other gradients unchanged; ode_bwd reads
-  // only the Jacobian columns of active inputs.
-  const uint8_t mask3 =
-      static_cast<uint8_t>((mask & 0x3u) | ((mask & 0xcu) ? 0x4u : 0u));
-  dispatch_bool_mask<3>(mask3, [&](auto y, auto th, auto times) {
-    ode_fwd_typed<y.value, th.value, times.value, times.value>(ctx, s);
+  dispatch_bool_mask<4>(mask, [&](auto y, auto th, auto t0, auto ts) {
+    ode_fwd_typed<y.value, th.value, t0.value, ts.value>(ctx, s);
   });
 }
 
