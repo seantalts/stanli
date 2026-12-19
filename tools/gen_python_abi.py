@@ -194,6 +194,9 @@ def ctype(spec, h, role):
             return "ctypes.c_void_p"
         if stars == 2:
             return "ctypes.POINTER(ctypes.c_void_p)"
+    elif base in h.struct_names:
+        if stars == 1:
+            return f"ctypes.POINTER({base})"
     elif base in h.opaque or base in OPAQUE_CXX:
         if stars == 1:
             return "ctypes.c_void_p"
@@ -203,9 +206,6 @@ def ctype(spec, h, role):
     elif base in h.callback_names:
         if stars == 0:
             return base
-    elif base in h.struct_names:
-        if stars == 1:
-            return f"ctypes.POINTER({base})"
     elif base in SCALARS and base != "char":
         if stars == 0:
             return SCALARS[base]
@@ -288,8 +288,20 @@ def parse_statement(stmt, header, h):
     raise AbiError(f"{header}: cannot read the declaration {stmt!r}")
 
 
+def collect_struct_names(stmts, h):
+    """Record every concrete struct name before resolving signatures, so a
+    forward declaration ahead of a callback still produces POINTER(struct)."""
+    for stmt in stmts:
+        m = (re.fullmatch(r"typedef struct \{(.*)\} (\w+)", stmt)
+             or re.fullmatch(r"struct (\w+) \{(.*)\}", stmt))
+        if m:
+            name = m.group(2) if stmt.startswith("typedef") else m.group(1)
+            h.struct_names.add(name)
+
+
 def parse(root=ROOT):
     h = Header()
+    parsed_headers = []
     for header, extern_only in HEADERS:
         raw = (root / header).read_text(encoding="utf-8")
         text = strip_comments(raw)
@@ -299,7 +311,11 @@ def parse(root=ROOT):
             h.opaque.update(re.findall(r"^struct (stanli_\w+);", text,
                                        flags=re.M))
             text = extern_c_block(text, header)
-        for stmt in statements(text):
+        stmts = statements(text)
+        collect_struct_names(stmts, h)
+        parsed_headers.append((header, stmts))
+    for header, stmts in parsed_headers:
+        for stmt in stmts:
             parse_statement(stmt, header, h)
     names = [n for n, *_ in h.constants]
     dupes = sorted({n for n in names if names.count(n) > 1})

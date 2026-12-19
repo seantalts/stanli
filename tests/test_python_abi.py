@@ -130,6 +130,23 @@ class GeneratedModuleTest(unittest.TestCase):
                          (ctypes.c_int,
                           [ctypes.POINTER(a), module["stanli_t_cb2"]]))
 
+    def test_forward_declared_struct_keeps_pointer_type_in_callback(self):
+        h = gen.Header()
+        stmts = [
+            "struct stanli_t_fwd",
+            "typedef int (*stanli_t_fwd_cb)(const struct stanli_t_fwd* a)",
+            "struct stanli_t_fwd { int n; }",
+        ]
+        gen.collect_struct_names(stmts, h)
+        for stmt in stmts:
+            gen.parse_statement(stmt, "t.h", h)
+        h.structs = [(n, f, "include/stanli/t.h") for n, f, _ in h.structs]
+        module = {}
+        exec(compile(gen.render(h), "<generated>", "exec"), module)
+        fwd = module["stanli_t_fwd"]
+        self.assertEqual(module["stanli_t_fwd_cb"]._argtypes_,
+                         (ctypes.POINTER(fwd),))
+
     def test_integer_literals_follow_c_bases(self):
         for literal, value in [("0", 0), ("10", 10), ("-7", -7),
                                ("010", 8), ("-010", -8), ("0x1F", 31),
