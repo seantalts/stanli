@@ -7,10 +7,7 @@
 #include <stan/math/prim/fun/inverse.hpp>
 #include <stan/math/prim/fun/inverse_spd.hpp>
 #include <stan/math/prim/fun/log_determinant.hpp>
-#include <stan/math/rev/fun/abs.hpp>
 #include <stan/math/rev/fun/cholesky_decompose.hpp>
-#include <stan/math/rev/fun/inverse.hpp>
-#include <stan/math/rev/fun/log_determinant.hpp>
 
 namespace stanli {
 namespace {
@@ -165,21 +162,21 @@ void chol_bwd(KernelCtx& ctx) {
 }
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------
-// All three use Stan Math itself in both sweeps. Inverse and log_determinant
-// have specialized rev overloads whose forward values are their double
-// implementations. inverse_spd is a scalar-templated LDLT, so its active
-// forward must run on Matrix<var> too: Eigen can otherwise choose different
-// packet arithmetic from the CmdStan expression.
+// The forwards are Stan Math's double overloads. The backwards are Stan
+// Math's closed-form adjoints in double, with no nested var tape: the
+// inverse's backward reads its saved output, and log_determinant's
+// recomputes the column-pivoted QR that its rev overload keeps.
 void inverse_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   MapM(ctx.out.data, n, n) = stan::math::inverse(CMapM(ctx.in[0].data, n, n));
 }
+// For Y = A^-1: adj(A) -= Y' adj(Y) Y', as stan/math/rev/fun/inverse.hpp.
 void inverse_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::inverse(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const CMapM y(ctx.out.data, n, n);
+  const CMapM g(ctx.out_adj_vec.data, n, n);
+  MapM(ctx.in_adj[0].data, n, n) -= y.transpose() * g * y.transpose();
 }
 
 void inverse_spd_fwd(KernelCtx& ctx) {
@@ -187,24 +184,30 @@ void inverse_spd_fwd(KernelCtx& ctx) {
   MapM(ctx.out.data, n, n) =
       stan::math::inverse_spd(CMapM(ctx.in[0].data, n, n));
 }
+// inverse_spd inverts M = (A + A') / 2, so with Y = M^-1 the adjoint of M is
+// -Y' adj(Y) Y', and A takes its symmetric part. Stan Math's var overload
+// differentiates the LDLT solve step by step; this is the same derivative
+// without the tape, and it agrees to rounding.
 void inverse_spd_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::inverse_spd(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const CMapM y(ctx.out.data, n, n);
+  const CMapM g(ctx.out_adj_vec.data, n, n);
+  const MatD adj_m = -(y.transpose() * g * y.transpose());
+  MapM(ctx.in_adj[0].data, n, n) += 0.5 * (adj_m + adj_m.transpose());
 }
 
 void log_det_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   ctx.out.data[0] = stan::math::log_determinant(CMapM(ctx.in[0].data, n, n));
 }
+// adj(A) += adj(out) A^-T, with A^-1 from the column-pivoted QR, as
+// stan/math/rev/fun/log_determinant.hpp.
 void log_det_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  nary_bwd(ctx, [n](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), n, n);
-    return stan::math::log_determinant(a);
-  });
+  if (!ctx.in_adj[0].data || n == 0) return;
+  const MatD inv = CMapM(ctx.in[0].data, n, n).colPivHouseholderQr().inverse();
+  MapM(ctx.in_adj[0].data, n, n) += ctx.out_adj * inv.transpose();
 }
 
 // ---- ldlt_d(matrix): the D of Eigen's pivoted LDLT (stdlib_ldlt_d) -----
@@ -222,10 +225,10 @@ void register_matrix_factor_kernels() {
   register_kernel(OP_CHOLESKY, Kernel{chol_fwd, chol_bwd, nullptr, nullptr,
                                       backward_reads_out0_only});
   register_kernel(OP_INVERSE, Kernel{inverse_fwd, inverse_bwd, nullptr, nullptr,
-                                     backward_reads_in0_only});
+                                     backward_reads_out0_only});
   register_kernel(OP_INVERSE_SPD,
                   Kernel{inverse_spd_fwd, inverse_spd_bwd, nullptr, nullptr,
-                         backward_reads_in0_only});
+                         backward_reads_out0_only});
   register_kernel(OP_LOG_DETERMINANT, Kernel{log_det_fwd, log_det_bwd, nullptr,
                                              nullptr, backward_reads_in0_only});
 }

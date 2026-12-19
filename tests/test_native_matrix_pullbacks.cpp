@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <vector>
 #include <string>
 
@@ -659,6 +660,348 @@ static void matrix_exp_case(int n, bool active, unsigned seed_val,
         "FAIL matrix_exp fd%s kernel_rel=%.3e tape_rel=%.3e fd=%.10Lg\n",
         tag.c_str(), kernel_rel, tape_rel, fd_dot);
   }
+}
+
+// matrix_exp on matrices built to reach each branch of the forward: every
+// Pade order, scaling-and-squaring counts s = 0, 1, 2, 5 and 10, both 2 x 2
+// branches and the closed form's NaN fallback. `kind` 0 is a skew-symmetric
+// matrix plus a small random part (its exponential stays O(1) at any norm),
+// 1 a non-normal upper triangular one, 2 a fully random one. The matrix is
+// scaled to 1-norm `norm`. The kernel's backward is checked against Stan
+// Math's var tape (relative to the largest adjoint, bound `max_rel`) and
+// against central differences of the kernel's own forward: within 1e-6, or
+// where the difference itself is noisier than that, within twice the
+// difference's distance from the tape's gradient.
+double g_max_mexp_stress_rel = 0, g_max_mexp_stress_fd = 0,
+       g_max_mexp_stress_tape_fd = 0;
+// The (Pade order, squarings) pairs that the stress cases reached, by
+// matrix_exp_computeUV's rule on the final matrix.
+std::set<std::pair<int, int>> g_mexp_branches;
+static std::pair<int, int> pade_branch(const Mat& a) {
+  const double l1 = a.cwiseAbs().colwise().sum().maxCoeff();
+  if (l1 < 1.495585217958292e-002) return {3, 0};
+  if (l1 < 2.539398330063230e-001) return {5, 0};
+  if (l1 < 9.504178996162932e-001) return {7, 0};
+  if (l1 < 2.097847961257068e+000) return {9, 0};
+  int s = 0;
+  std::frexp(l1 / 5.371920351148152, &s);
+  return {13, std::max(s, 0)};
+}
+static void matrix_exp_stress(int n, int kind, double norm, unsigned seed_val,
+                              double max_rel) {
+  using namespace stanli;
+  std::mt19937 rng(seed_val);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  Mat a(n, n), seed(n, n);
+  for (int i = 0; i < n * n; ++i) seed.data()[i] = u(rng);
+  for (int i = 0; i < n * n; ++i) a.data()[i] = u(rng);
+  if (kind == 0) a = (0.5 * (a - a.transpose())).eval();
+  if (kind == 1)
+    for (int c = 0; c < n; ++c)
+      for (int r = c; r < n; ++r) a(r, c) = 0;
+  const double l1 = n > 0 ? a.cwiseAbs().colwise().sum().maxCoeff() : 0.0;
+  if (l1 > 0) a *= norm / l1;
+  // An O(1) part that does not grow with the norm: a small random matrix
+  // for the skew case, the diagonal (the eigenvalues) for the triangular
+  // one, so that exp(A) stays inside the double range.
+  if (kind == 0) a += 0.05 * Mat::NullaryExpr(n, n, [&] { return u(rng); });
+  if (kind == 1)
+    for (int i = 0; i < n; ++i) a(i, i) = u(rng);
+  // A 2 x 2 matrix may take the closed form instead.
+  if (n > 0 && n != 2) g_mexp_branches.insert(pade_branch(a));
+  const Kernel& k = *find_kernel(OP_MATRIX_EXP);
+  const auto run = [&](const Mat& x, Mat* adj) {
+    Mat out(n, n);
+    KernelCtx ctx;
+    int dims[] = {n};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {const_cast<double*>(x.data()), n * n};
+    ctx.in_adj[0] = {adj ? adj->data() : nullptr, n * n};
+    ctx.out = {out.data(), n * n};
+    ctx.out_adj_vec = {seed.data(), n * n};
+    k.forward(ctx);
+    if (adj) k.backward(ctx);
+    return out;
+  };
+  Mat adj = Mat::Zero(n, n);
+  run(a, &adj);
+  const std::string tag =
+      " kind=" + std::to_string(kind) + " n=" + std::to_string(n) +
+      " norm=" + std::to_string(norm) + " seed=" + std::to_string(seed_val);
+
+  stan::math::nested_rev_autodiff scope;
+  Eigen::Matrix<Var, -1, -1> av(n, n);
+  for (int i = 0; i < n * n; ++i) av.data()[i] = a.data()[i];
+  Eigen::Matrix<Var, -1, -1> ex = stan::math::matrix_exp(av);
+  Var objective = stan::math::sum(stan::math::elt_multiply(ex, seed));
+  stan::math::grad(objective.vi_);
+  double scale = 0;
+  for (int i = 0; i < n * n; ++i)
+    scale = std::max(scale, std::abs(av.data()[i].adj()));
+  for (int i = 0; i < n * n; ++i) {
+    const double want = av.data()[i].adj();
+    const double rel = std::abs(adj.data()[i] - want) / std::max(scale, 1e-300);
+    g_max_mexp_stress_rel = std::max(g_max_mexp_stress_rel, rel);
+    if (!(rel <= max_rel) && ++failures < 12)
+      std::printf(
+          "FAIL matrix_exp stress adj%s i=%d got %.17g want %.17g "
+          "(%.3g of scale)\n",
+          tag.c_str(), i, adj.data()[i], want, rel);
+  }
+  // A central difference along a random direction. The non-normal
+  // matrices' exponential has curvature that grows like a power of the
+  // norm, so their step shrinks with it. At s = 10 (norm 3800) the
+  // forward's own rounding, about norm * eps relative, makes the difference
+  // noisier than 1e-6; there it is compared with the tape's distance from
+  // the same difference.
+  Mat dir(n, n);
+  for (int i = 0; i < n * n; ++i) dir.data()[i] = u(rng);
+  const double h = kind == 1 ? 1e-6 / std::max(1.0, norm) : 1e-6;
+  const Mat ep = run((a + h * dir).eval(), nullptr);
+  const Mat em = run((a - h * dir).eval(), nullptr);
+  const double fd = ((ep - em).array() * seed.array()).sum() / (2 * h);
+  const double got = (adj.array() * dir.array()).sum();
+  double tape_got = 0;
+  for (int i = 0; i < n * n; ++i)
+    tape_got += av.data()[i].adj() * dir.data()[i];
+  const double denom = std::max({1.0, std::abs(fd), scale});
+  const double fd_rel = std::abs(got - fd) / denom;
+  const double tape_fd_rel = std::abs(tape_got - fd) / denom;
+  g_max_mexp_stress_fd = std::max(g_max_mexp_stress_fd, fd_rel);
+  g_max_mexp_stress_tape_fd = std::max(g_max_mexp_stress_tape_fd, tape_fd_rel);
+  if (!(fd_rel <= std::max(1e-6, 2 * tape_fd_rel)) && ++failures < 12)
+    std::printf(
+        "FAIL matrix_exp stress fd%s got %.17g fd %.17g rel %.3g "
+        "(tape rel %.3g)\n",
+        tag.c_str(), got, fd, fd_rel, tape_fd_rel);
+}
+
+static void test_matrix_exp_stress() {
+  // 1-norms that select Pade order 3, 5, 7 and 9 with no squarings, then
+  // order 13 with s = 0, 1, 2, 5 and 10 (s = exponent of norm / 5.37).
+  const double norms[] = {0.01, 0.2, 0.9, 2.0, 4.0, 8.0, 16.0, 120.0, 3800.0};
+  for (int n : {1, 2, 4, 8, 9, 16, 32})
+    for (int kind : {0, 1, 2})
+      for (double norm : norms) {
+        // A random matrix of large norm has an exponential far outside the
+        // double range; skew-dominated and triangular ones do not.
+        if (kind == 2 && norm > 16) continue;
+        // The non-normal case amplifies rounding by about exp(norm)-sized
+        // factors in both algorithms; compare at a looser bound there.
+        const double bound = kind == 1 && norm > 2 ? 1e-9 : 1e-12;
+        matrix_exp_stress(n, kind, norm, 7u + n, bound);
+      }
+  for (int n : {64, 128})
+    for (double norm : {0.2, 2.0, 120.0})
+      matrix_exp_stress(n, 0, norm, 3, 1e-12);
+  std::printf(
+      "matrix_exp stress: max adj rel vs tape=%.3e max fd rel=%.3e "
+      "(tape's max fd rel=%.3e)\n",
+      g_max_mexp_stress_rel, g_max_mexp_stress_fd, g_max_mexp_stress_tape_fd);
+  for (std::pair<int, int> want : {std::pair{3, 0},
+                                   {5, 0},
+                                   {7, 0},
+                                   {9, 0},
+                                   {13, 0},
+                                   {13, 1},
+                                   {13, 2},
+                                   {13, 5},
+                                   {13, 10}})
+    if (!g_mexp_branches.count(want) && ++failures < 12)
+      std::printf("FAIL matrix_exp stress never reached order %d with s=%d\n",
+                  want.first, want.second);
+}
+
+// The 2 x 2 branches of stan::math::matrix_exp: the closed form for a
+// positive discriminant, Pade for a negative one, and Pade again when the
+// closed form's cosh and sinh overflow to a NaN.
+static void test_matrix_exp_2x2_branches() {
+  using namespace stanli;
+  struct Case {
+    double a, b, c, d;
+    bool closed_form;  // the forward keeps the closed form's result
+    const char* what;
+  };
+  const Case cases[] = {
+      {0.3, 0.7, 0.5, -0.2, true, "closed form"},
+      {0.3, -0.7, 0.5, -0.2, false, "complex eigenvalues (Pade)"},
+      {1e-9, 2e-9, 3e-9, 4e-9, true, "closed form, tiny"},
+      {5.0, 3.0, 2.0, -4.0, true, "closed form, large delta"},
+      {500.0, 0.0, 0.0, -1000.0, false, "closed form NaN, Pade fallback"},
+  };
+  const Kernel& k = *find_kernel(OP_MATRIX_EXP);
+  for (const Case& t : cases) {
+    Mat a(2, 2), seed(2, 2), out(2, 2), adj = Mat::Zero(2, 2);
+    a << t.a, t.b, t.c, t.d;
+    // The branch, by matrix_exp and matrix_exp_2x2's own tests.
+    const double q = (t.a - t.d) * (t.a - t.d) + 4 * t.b * t.c;
+    bool closed = q > 0;
+    if (closed) {
+      const double delta = std::sqrt(q), sh = std::sinh(0.5 * delta);
+      const double e = std::exp(0.5 * (t.a + t.d));
+      const double dc = delta * std::cosh(0.5 * delta), ads = (t.a - t.d) * sh;
+      closed = !std::isnan(e * (dc + ads)) && !std::isnan(e * (dc - ads)) &&
+               !std::isnan(t.b * 2 * e * sh) && !std::isnan(t.c * 2 * e * sh);
+    }
+    if (closed != t.closed_form && ++failures < 12)
+      std::printf("FAIL matrix_exp 2x2 %s takes the other branch\n", t.what);
+    seed << 0.3, -0.4, 0.7, 0.2;
+    if (t.a == 500.0) seed *= 1e-200;  // exp(500) ~ 1e217
+    KernelCtx ctx;
+    int dims[] = {2};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {a.data(), 4};
+    ctx.in_adj[0] = {adj.data(), 4};
+    ctx.out = {out.data(), 4};
+    ctx.out_adj_vec = {seed.data(), 4};
+    k.forward(ctx);
+    k.backward(ctx);
+    stan::math::nested_rev_autodiff scope;
+    Eigen::Matrix<Var, -1, -1> av(2, 2);
+    for (int i = 0; i < 4; ++i) av.data()[i] = a.data()[i];
+    Eigen::Matrix<Var, -1, -1> ex = stan::math::matrix_exp(av);
+    Var objective = stan::math::sum(stan::math::elt_multiply(ex, seed));
+    stan::math::grad(objective.vi_);
+    double scale = 0;
+    for (int i = 0; i < 4; ++i)
+      scale = std::max(scale, std::abs(av.data()[i].adj()));
+    for (int i = 0; i < 4; ++i) {
+      const double want = av.data()[i].adj();
+      if (!std::isfinite(adj.data()[i]) ||
+          std::abs(adj.data()[i] - want) > 1e-14 * scale) {
+        if (++failures < 12)
+          std::printf("FAIL matrix_exp 2x2 %s i=%d got %.17g want %.17g\n",
+                      t.what, i, adj.data()[i], want);
+      }
+    }
+  }
+}
+
+// inverse, inverse_spd and log_determinant: the double adjoints against
+// Stan Math's var overloads and against central differences of the
+// kernel's forward. cond sets the condition number of the test matrix
+// (eigenvalues or singular values spread geometrically from 1 to 1/cond).
+double g_max_inv_rel = 0, g_max_inv_fd = 0;
+static void inverse_family_case(uint16_t opcode, int n, double cond,
+                                unsigned seed_val, double max_rel) {
+  using namespace stanli;
+  std::mt19937 rng(seed_val);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  Mat g(n, n);
+  for (int i = 0; i < n * n; ++i) g.data()[i] = u(rng);
+  Mat q = n > 0 ? Mat(Eigen::HouseholderQR<Mat>(g).householderQ()) : Mat(0, 0);
+  Vec spread(n);
+  for (int i = 0; i < n; ++i)
+    spread(i) = n > 1 ? std::pow(cond, -double(i) / (n - 1)) : 1.0;
+  Mat a;
+  if (opcode == OP_INVERSE_SPD) {
+    a = q * spread.asDiagonal() * q.transpose();
+    a = (0.5 * (a + a.transpose())).eval();  // exactly symmetric
+  } else {
+    Mat q2 = n > 0 ? Mat(Eigen::HouseholderQR<Mat>(
+                             Mat::NullaryExpr(n, n, [&] { return u(rng); }))
+                             .householderQ())
+                   : Mat(0, 0);
+    a = q * spread.asDiagonal() * q2.transpose();
+  }
+  const bool scalar_out = opcode == OP_LOG_DETERMINANT;
+  const int64_t out_len = scalar_out ? 1 : n * n;
+  Mat seed(n, n);
+  for (int i = 0; i < n * n; ++i) seed.data()[i] = u(rng);
+  const double seed_scalar = 0.7;
+  const Kernel& k = *find_kernel(opcode);
+  const auto run = [&](const Mat& x, Mat* adj) {
+    std::vector<double> out(std::max<int64_t>(out_len, 1));
+    KernelCtx ctx;
+    int dims[] = {n};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {const_cast<double*>(x.data()), n * n};
+    ctx.in_adj[0] = {adj ? adj->data() : nullptr, n * n};
+    ctx.out = {out.data(), out_len};
+    if (scalar_out)
+      ctx.out_adj = seed_scalar;
+    else
+      ctx.out_adj_vec = {seed.data(), n * n};
+    k.forward(ctx);
+    if (adj) k.backward(ctx);
+    // The objective: <seed, out>.
+    if (scalar_out) return seed_scalar * out[0];
+    double s = 0;
+    for (int64_t i = 0; i < out_len; ++i) s += seed.data()[i] * out[i];
+    return s;
+  };
+  Mat adj = Mat::Constant(n, n, 0.125);
+  run(a, &adj);
+  if (n == 0) return;
+  const char* name = opcode == OP_INVERSE_SPD ? "inverse_spd"
+                     : opcode == OP_INVERSE   ? "inverse"
+                                              : "log_determinant";
+  const std::string tag = std::string(name) + " n=" + std::to_string(n) +
+                          " cond=" + std::to_string(cond) +
+                          " seed=" + std::to_string(seed_val);
+
+  stan::math::nested_rev_autodiff scope;
+  Eigen::Matrix<Var, -1, -1> av(n, n);
+  for (int i = 0; i < n * n; ++i) av.data()[i] = a.data()[i];
+  Var objective;
+  if (opcode == OP_INVERSE_SPD)
+    objective = stan::math::sum(
+        stan::math::elt_multiply(stan::math::inverse_spd(av), seed));
+  else if (opcode == OP_INVERSE)
+    objective = stan::math::sum(
+        stan::math::elt_multiply(stan::math::inverse(av), seed));
+  else
+    objective = seed_scalar * stan::math::log_determinant(av);
+  stan::math::grad(objective.vi_);
+  double scale = 0;
+  for (int i = 0; i < n * n; ++i)
+    scale = std::max(scale, std::abs(av.data()[i].adj()));
+  for (int i = 0; i < n * n; ++i) {
+    const double want = 0.125 + av.data()[i].adj();
+    const double rel = std::abs(adj.data()[i] - want) / scale;
+    g_max_inv_rel = std::max(g_max_inv_rel, rel);
+    if (!(rel <= max_rel) && ++failures < 12)
+      std::printf("FAIL %s adj i=%d got %.17g want %.17g (%.3g of scale)\n",
+                  tag.c_str(), i, adj.data()[i], want, rel);
+  }
+  // Central difference along a direction that keeps the matrix symmetric
+  // for inverse_spd (whose input must be). Only for well-conditioned
+  // matrices: the forward's own rounding, about cond * eps * |f|, divided by
+  // the step swamps the difference quotient at cond = 1e6, so there the var
+  // tape above is the oracle.
+  if (cond > 100) return;
+  Mat dir(n, n);
+  for (int i = 0; i < n * n; ++i) dir.data()[i] = u(rng);
+  if (opcode == OP_INVERSE_SPD) dir = (0.5 * (dir + dir.transpose())).eval();
+  const double h = 1e-5 / cond;
+  const double fd = (run((a + h * dir).eval(), nullptr) -
+                     run((a - h * dir).eval(), nullptr)) /
+                    (2 * h);
+  const double got = ((adj.array() - 0.125) * dir.array()).sum();
+  const double fd_rel = std::abs(got - fd) / std::max({1.0, std::abs(fd)});
+  g_max_inv_fd = std::max(g_max_inv_fd, fd_rel);
+  if (!(fd_rel <= 1e-5) && ++failures < 12)
+    std::printf("FAIL %s fd got %.17g fd %.17g rel %.3g\n", tag.c_str(), got,
+                fd, fd_rel);
+}
+
+static void test_inverse_family() {
+  using namespace stanli;
+  for (uint16_t op : {OP_INVERSE_SPD, OP_INVERSE, OP_LOG_DETERMINANT})
+    for (int n : {0, 1, 2, 4, 8, 9, 16, 32, 64, 128}) {
+      inverse_family_case(op, n, 10.0, 11u + n, 1e-13);
+      // Ill-conditioned: both algorithms lose about cond * eps relative to
+      // the largest adjoint.
+      if (n >= 2) inverse_family_case(op, n, 1e6, 13u + n, 1e-9);
+    }
+  std::printf("inverse family: max adj rel vs tape=%.3e max fd rel=%.3e\n",
+              g_max_inv_rel, g_max_inv_fd);
 }
 
 enum class SolveKindTag { Plain, Spd, TriLow };
@@ -1459,7 +1802,7 @@ int main(int argc, char** argv) {
   for (double sigma : {1e-155, 1e-100, 1e100, 1e150})
     gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, sigma);
   gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, 1e150, 1e100);
-  for (int n : {0, 1, 5, 35, 36, 80})
+  for (int n : {0, 1, 2, 4, 5, 8, 9, 16, 32, 35, 36, 63, 64, 80, 128})
     if (!unblocked_only || n <= 35) chol(n);
   for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
     for (int misalign : {0, 1})
@@ -1469,6 +1812,9 @@ int main(int argc, char** argv) {
     for (bool active : {false, true})
       for (unsigned seed_val = 1; seed_val <= 4; ++seed_val)
         matrix_exp_case(n, active, seed_val, 1e-14);
+  test_matrix_exp_stress();
+  test_matrix_exp_2x2_branches();
+  test_inverse_family();
   std::printf(
       "matrix_exp: max adj rel=%.3e max value rel=%.3e "
       "max kernel fd_rel=%.3e max tape fd_rel=%.3e\n",
@@ -1482,6 +1828,14 @@ int main(int argc, char** argv) {
   solve_family(false, SolveKindTag::Spd, OP_MDIVIDE_RIGHT_SPD, 16);
   solve_family(true, SolveKindTag::TriLow, OP_MDIVIDE_LEFT_TRI_LOW, 16);
   solve_family(false, SolveKindTag::TriLow, OP_MDIVIDE_RIGHT_TRI_LOW, 16);
+  // Larger orders for the SPD and lower-triangular left solves: past the
+  // bounded storage, and at the sizes of the GP and state-space models.
+  for (auto [kind, op] : {std::pair{SolveKindTag::Spd, OP_MDIVIDE_LEFT_SPD},
+                          {SolveKindTag::TriLow, OP_MDIVIDE_LEFT_TRI_LOW}})
+    for (int n : {16, 32, 64, 128})
+      for (int k : {1, 4})
+        for (int activity : {0, 1, 2})
+          solve_case(true, kind, op, n, k, false, activity, 5, 16);
   std::printf("solve: max adj ulp=%.0f\n", g_max_solve_ulp);
 
   qf_family(false, OP_QUAD_FORM, 2);
