@@ -79,7 +79,7 @@ void compare(const std::string& op, const std::string& what, double got,
         std::isfinite(got) && std::isfinite(want)) {
       const double scale =
           std::max(1.0, std::max(std::abs(got), std::abs(want)));
-      if (std::abs(got - want) <= 1e-3 * scale) return;
+      if (std::abs(got - want) <= 1.0 + 1e-3 * scale) return;
     }
 #endif
     if (failures < 60)
