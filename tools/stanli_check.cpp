@@ -299,6 +299,11 @@ int main(int argc, char** argv) {
                    "stanli_check: --fast-math was removed; stanli runs in a "
                    "single accurate default mode\n");
       return 2;
+    } else if (a == "--interp") {
+      std::fprintf(stderr,
+                   "stanli_check: --interp was removed; use CmdStan reference "
+                   "verification or --cross instead\n");
+      return 2;
     } else if (a == "--stanli-compile" && i + 1 < argc)
       compiler = argv[++i];
     else if (a == "--mir" && i + 1 < argc)
@@ -312,6 +317,10 @@ int main(int argc, char** argv) {
       }
     } else if (a == "--sweep" && i + 1 < argc)
       sweep = std::atoi(argv[++i]);
+    else {
+      std::fprintf(stderr, "stanli_check: unknown option '%s'\n", a.c_str());
+      return 2;
+    }
   }
   if (!compiler.empty() && !mir_path.empty()) {
     std::fprintf(stderr,
