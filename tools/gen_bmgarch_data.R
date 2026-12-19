@@ -36,17 +36,11 @@ source(file.path(dirname(script), "stan_data_json.R"))
 stopifnot(read.dcf(file.path(PKG, "DESCRIPTION"), "Version")[1] == "2.1.0")
 STAN <- file.path(PKG, "inst", "stan")
 
-inline <- function(path) {
-  out <- character()
-  for (line in readLines(path)) {
-    m <- regmatches(line, regexec("^\\s*#include\\s+(\\S+)\\s*$", line))[[1]]
-    if (length(m)) {
-      out <- c(out, inline(file.path(STAN, sub("^/", "", m[2]))))
-    } else {
-      out <- c(out, line)
-    }
-  }
-  out
+inline <- function(rel) {
+  inline_stan_includes(
+    function(r) readLines(file.path(STAN, r), warn = FALSE),
+    rel,
+    recursive = TRUE)
 }
 
 exprs <- parse(file.path(PKG, "R", "bmgarch.R"), keep.source = FALSE)
@@ -63,7 +57,7 @@ MODELS <- list(
 
 for (name in names(MODELS)) {
   m <- MODELS[[name]]
-  code <- inline(file.path(STAN, m$file))
+  code <- inline(m$file)
   stan <- file.path(OUT, paste0("bmgarch_", name, ".stan"))
   writeLines(code, stan)
   data <- standat(panas, NULL, 1, 1, FALSE, distribution = 1,

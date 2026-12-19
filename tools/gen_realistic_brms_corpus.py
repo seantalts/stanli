@@ -75,6 +75,7 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import kernel_census  # noqa: E402  (unique-row counts of the generated data)
+import stan_source  # noqa: E402
 
 SEED = 20261206
 SIZES = (1000, 10000, 100000)
@@ -355,54 +356,20 @@ MODELS = {
 
 
 # ---- checking a data file against the Stan data block --------------------
-DECL = re.compile(
-    r"^(?:array\s*\[(?P<arr>[^\]]*)\]\s*)?"
-    r"(?P<type>int|real|vector|row_vector|matrix|simplex|ordered|"
-    r"positive_ordered|unit_vector|cov_matrix|corr_matrix|"
-    r"cholesky_factor_cov|cholesky_factor_corr)"
-    r"\s*(?:<(?P<bounds>[^>]*)>)?\s*(?:\[(?P<dims>[^\]]*)\])?\s+"
-    r"(?P<name>[A-Za-z_]\w*)$")
-
-
 def data_decls(stan):
-    code = kernel_census.strip_comments(stan)
-    block = kernel_census.split_blocks(code).get("data", "")
     out = []
-    for stmt in block.split(";"):
-        stmt = " ".join(stmt.split())
-        if not stmt:
+    for d in stan_source.parse_data_block(stan):
+        if d.unsupported:
+            out.append({"name": d.name, "text": d.text, "unparsed": True})
             continue
-        m = DECL.match(stmt)
-        if not m:
-            out.append({"name": stmt, "unparsed": True})
-            continue
-        out.append({"name": m.group("name"), "type": m.group("type"),
-                    "arr": split_top(m.group("arr")),
-                    "dims": split_top(m.group("dims")),
-                    "bounds": bounds_of(m.group("bounds"))})
-    return out
-
-
-def split_top(text):
-    if not text:
-        return []
-    parts, depth, cur = [], 0, ""
-    for c in text:
-        depth += (c in "([") - (c in ")]")
-        if c == "," and depth == 0:
-            parts.append(cur.strip())
-            cur = ""
-        else:
-            cur += c
-    return parts + [cur.strip()]
-
-
-def bounds_of(text):
-    out = {}
-    for part in split_top(text or ""):
-        m = re.match(r"(lower|upper)\s*=\s*(.+)$", part)
-        if m:
-            out[m.group(1)] = m.group(2).strip()
+        bounds = {}
+        if d.lower is not None:
+            bounds["lower"] = d.lower
+        if d.upper is not None:
+            bounds["upper"] = d.upper
+        out.append({"name": d.name, "type": d.basetype,
+                    "arr": d.array_dims, "dims": d.type_dims,
+                    "axes": d.axes, "bounds": bounds})
     return out
 
 
@@ -453,13 +420,7 @@ def check_data(stan, data):
             errors.append("missing variable " + name)
             continue
         val = data[name]
-        want = [evaluate(e, env) for e in d["arr"]]
-        if d["type"] == "matrix" or d["type"].endswith("_matrix") or \
-                d["type"].startswith("cholesky"):
-            want += [evaluate(e, env) for e in d["dims"][:2]] or [None, None]
-        elif d["type"] in ("vector", "row_vector", "simplex", "ordered",
-                           "positive_ordered", "unit_vector"):
-            want += [evaluate(e, env) for e in d["dims"][:1]] or [None]
+        want = [evaluate(e, env) for e in d["axes"]]
         have = shape_of(val)
         if val == [] and 0 in want:
             continue          # an empty array or matrix is written as []

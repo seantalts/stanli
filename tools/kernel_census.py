@@ -42,8 +42,21 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-BLOCK_NAMES = ("functions", "data", "transformed data", "parameters",
-               "transformed parameters", "model", "generated quantities")
+try:
+    from stan_source import (
+        BLOCK_NAMES,
+        blocks as split_blocks,
+        function_body,
+        strip_comments,
+    )
+except ImportError:
+    from .stan_source import (
+        BLOCK_NAMES,
+        blocks as split_blocks,
+        function_body,
+        strip_comments,
+    )
+
 DENSITY = re.compile(r"\b([A-Za-z_]\w*?)_(lpdf|lpmf|lupdf|lupmf|lccdf|lcdf)"
                      r"\s*\(")
 RESPONSE_TOKEN = re.compile(r"^(Y|y|Yl|Y_\w+|Yl_\w+)$")
@@ -83,27 +96,6 @@ EXTRAS = (
 )
 
 
-def strip_comments(src):
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    return re.sub(r"//[^\n]*", "", src)
-
-
-def split_blocks(src):
-    """Top-level blocks of a Stan program, by name."""
-    blocks, pos = {}, 0
-    head = re.compile(r"(?m)^\s*(" + "|".join(BLOCK_NAMES) + r")\s*\{")
-    while True:
-        m = head.search(src, pos)
-        if not m:
-            return blocks
-        depth, i = 1, m.end()
-        while depth and i < len(src):
-            depth += {"{": 1, "}": -1}.get(src[i], 0)
-            i += 1
-        blocks[m.group(1)] = src[m.end():i - 1]
-        pos = i
-
-
 def first_argument(text, open_paren):
     """Text of the first argument of the call whose '(' is at open_paren."""
     depth, i = 1, open_paren + 1
@@ -117,17 +109,6 @@ def first_argument(text, open_paren):
             return text[open_paren + 1:i]
         i += 1
     return text[open_paren + 1:i - 1]
-
-
-def function_body(functions, name):
-    m = re.search(r"\b" + re.escape(name) + r"\s*\([^)]*\)\s*\{", functions)
-    if not m:
-        return ""
-    depth, i = 1, m.end()
-    while depth and i < len(functions):
-        depth += {"{": 1, "}": -1}.get(functions[i], 0)
-        i += 1
-    return functions[m.end():i - 1]
 
 
 def response_calls(text):

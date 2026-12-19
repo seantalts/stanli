@@ -75,27 +75,10 @@ suppressPackageStartupMessages({
 stopifnot(packageDescription("multinma")$Version == "0.9.1")
 
 stan_dir <- system.file("stan", package = "multinma")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed multinma has no inst/stan/", rel)
-  if (is.na(SHA256[rel])) stop("no recorded hash for inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed multinma's ", rel, " does not match 0.9.1\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed multinma 0.9.1")
 
 inline <- function(rel) {
-  out <- character(0)
-  for (line in read_checked(rel)) {
-    m <- regmatches(line, regexec("^\\s*#include\\s+/?(\\S+)\\s*$", line))[[1]]
-    out <- c(out, if (length(m) == 2) inline(m[2]) else line)
-  }
-  out
+  inline_stan_includes(read_checked, rel, recursive = TRUE)
 }
 
 model_lines <- function(file) {

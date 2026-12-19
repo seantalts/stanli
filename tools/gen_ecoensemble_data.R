@@ -49,13 +49,8 @@ if (!requireNamespace("EcoEnsemble", quietly = TRUE)) {
 stopifnot(packageDescription("EcoEnsemble")$Version == "1.2.0")
 suppressPackageStartupMessages(library(EcoEnsemble))
 
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-sha256 <- function(path) {
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-}
 check_sha <- function(path, expected, what) {
-  actual <- sha256(path)
+  actual <- sha256_file(path)
   if (actual != expected) {
     stop(what, " does not match EcoEnsemble 1.2.0\n",
          "  expected sha256 ", expected, "\n  actual   sha256 ", actual)

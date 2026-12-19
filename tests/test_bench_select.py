@@ -183,7 +183,7 @@ class CompilerResolutionTests(unittest.TestCase):
                              (probe, ["--vectorize-loops", "on"]))
             cli = embed / "stanli-compile"
             cli.write_text("#!/bin/sh\n")
-            self.assertEqual(select.resolve_compiler(embed), (cli, []))
+            self.assertEqual(select.resolve_compiler(embed), (cli, ["--model-only"]))
 
 if __name__ == "__main__":
     unittest.main()
