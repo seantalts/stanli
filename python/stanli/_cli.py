@@ -33,8 +33,6 @@ def run(args):
             f"stanli: the runtime at {stanli.runtime_path()} has no command "
             "line (stanli_cli_run); reinstall stanli\n")
         return 1
-    entry.restype = ctypes.c_int
-    entry.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
     argv = ["stanli", *args]
     c_argv = (ctypes.c_char_p * (len(argv) + 1))(
         *[_encode(a) for a in argv], None)

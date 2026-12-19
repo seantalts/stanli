@@ -85,7 +85,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
 <line class="medline" stroke-dasharray="4 3" x1="162.9" x2="162.9" y1="88" y2="372"/>
 <text class="ink" x="168.9" y="104" font-size="12" font-weight="600" text-anchor="start">median +3.3s saved</text>
 <rect class="card" x="446" y="100" width="398" height="80" rx="6"/>
-<text class="ink" x="458" y="122" font-size="12.5" font-weight="600">All 404 models: 25h → 5.5h (19.3h saved, 78%)</text>
+<text class="ink" x="458" y="122" font-size="12.5" font-weight="600">All 404 models: 24.8h → 5.5h (19.3h saved, 78%)</text>
 <text class="ink2" x="458" y="143" font-size="11.5">Time saved: 29m from skipping compile + 18.8h from faster sampling</text>
 <text class="ink2" x="458" y="164" font-size="11.5">404/404 faster · 0 slower · min +1.2s · 24 save ≥ 1m · max +9.3h</text>
 <text class="ink2" x="829.7" y="358" font-size="10.5" text-anchor="end">ctsem_ctsm_400 +9.3h</text>

@@ -3642,6 +3642,23 @@ def test_struct_mirrors_are_checked_against_the_runtime():
         raise AssertionError("a wrong struct mirror was accepted")
 
 
+def test_the_runtime_exports_every_generated_prototype():
+    # stanli/_abi.py is generated from the C headers (tests/test_python_abi.py
+    # checks it against them). Here: the library exports each function, and
+    # loading it set the generated restype and argtypes.
+    for name, (restype, argtypes) in stanli._abi.PROTOTYPES.items():
+        fn = getattr(stanli._lib, name)
+        assert fn.restype is restype, name
+        assert fn.argtypes == argtypes, name
+    assert set(stanli._MIRRORS) == (set(stanli._abi.STRUCTS)
+                                    - {"stanli_field_layout"})
+    assert stanli._lib.stanli_abi_version() == stanli._abi.STANLI_ABI_VERSION
+    assert (stanli._lib.stanli_n_sampler_columns()
+            == stanli._abi.STANLI_N_SAMPLER_COLS)
+    assert (stanli._lib.stanli_n_summary_stats()
+            == stanli._abi.STANLI_N_SUMMARY_STATS)
+
+
 def test_variables_come_from_the_runtime():
     code = """
     parameters { real mu; vector[2] v; }
