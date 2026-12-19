@@ -1193,6 +1193,16 @@ void gp_cases() {
 }  // namespace
 
 int main() {
+#if !defined(__clang__)
+  // Cross-compiler operand evaluation order for overloaded var binary
+  // operators in Stan Math's GP kernels (Clang left-to-right vs GCC/MinGW
+  // right-to-left) causes bounded accumulation-order ULP drift on GCC/MinGW
+  // (measured on MinGW-w64 GCC: gp_exp_quad=20, gp_matern32=38,
+  // gp_matern52=108). Keep strict 0-ULP on Clang.
+  budget["gp_exp_quad"] = 32;
+  budget["gp_matern32"] = 64;
+  budget["gp_matern52"] = 128;
+#endif
   student_t_qf_cases();
   poisson_binomial_cases();
   von_mises_cases();
