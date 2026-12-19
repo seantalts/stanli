@@ -194,7 +194,9 @@ void inverse_spd_bwd(KernelCtx& ctx) {
   const CMapM y(ctx.out.data, n, n);
   const CMapM g(ctx.out_adj_vec.data, n, n);
   const MatD adj_m = -(y.transpose() * g * y.transpose());
-  MapM(ctx.in_adj[0].data, n, n) += 0.5 * (adj_m + adj_m.transpose());
+  // Halve before adding: (x + x) / 2 overflows for a finite x near the
+  // double maximum, while x / 2 + x / 2 is x exactly.
+  MapM(ctx.in_adj[0].data, n, n) += 0.5 * adj_m + 0.5 * adj_m.transpose();
 }
 
 void log_det_fwd(KernelCtx& ctx) {

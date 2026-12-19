@@ -119,56 +119,79 @@ void matrix_exp_fwd(KernelCtx& ctx) {
 // Math's var overload takes on its tape, at about a fifth of the cost of the
 // exponential of the 2n x 2n block [[A', G], [0, A']] that this used before.
 
-// The forward's 2 x 2 closed form and its reverse. Returns false, with no
+// f0(z) = cosh(sqrt(z)) and f1(z) = sinh(sqrt(z)) / sqrt(z), with
+// cos and sin for z < 0, and f1'(z). All three are entire functions of z.
+// Writing A = mu I + N with mu = (a + d) / 2 gives N^2 = z I for
+// z = ((a - d) / 2)^2 + b c, so exp(A) = e^mu (f0(z) I + f1(z) N).
+// f0'(z) = f1(z) / 2 and f1'(z) = (f0(z) - f1(z)) / (2 z). Near z = 0 that
+// quotient cancels, so for |z| < 1 f1' is its Taylor series
+// sum_k (k + 1) z^k / (2k + 3)!, whose terms fall below 1e-22 by k = 10.
+void exp_2x2_coefs(double z, double* f0, double* f1, double* f1p) {
+  if (z > 0) {
+    const double r = std::sqrt(z);
+    *f0 = std::cosh(r);
+    *f1 = std::sinh(r) / r;
+  } else if (z < 0) {
+    const double r = std::sqrt(-z);
+    *f0 = std::cos(r);
+    *f1 = std::sin(r) / r;
+  } else {
+    *f0 = 1;
+    *f1 = 1;
+  }
+  if (std::abs(z) >= 1) {
+    *f1p = (*f0 - *f1) / (2 * z);
+    return;
+  }
+  double sum = 0, zk = 1, fact = 6;  // fact = (2k + 3)!
+  for (int k = 0; k <= 10; ++k) {
+    sum += (k + 1) * zk / fact;
+    zk *= z;
+    fact *= (2 * k + 4) * (2 * k + 5);
+  }
+  *f1p = sum;
+}
+
+// The reverse of the forward's 2 x 2 closed form. Returns false, with no
 // adjoint added, when the closed form gives a NaN and the forward fell back
-// to the Pade approximant.
+// to the Pade approximant. The closed form divides by delta = 2 sqrt(z), and
+// differentiating through delta divides by it again, which loses all
+// accuracy as the eigenvalues meet (z -> 0). This differentiates
+// e^mu (f0(z) I + f1(z) N) in z instead, which has no such division.
 bool matrix_exp_2x2_bwd(const double* m, const double* g, double* adj) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  const double q = (a - d) * (a - d) + 4 * b * c;
-  const double delta = std::sqrt(q);
-  const double h = 0.5 * delta;
-  const double ch = std::cosh(h), sh = std::sinh(h);
+  {
+    // The forward's NaN test (stan/math/prim/fun/matrix_exp_2x2.hpp).
+    const double delta = std::sqrt((a - d) * (a - d) + 4 * b * c);
+    const double h = 0.5 * delta;
+    const double ch = std::cosh(h), sh = std::sinh(h);
+    const double e = std::exp(0.5 * (a + d));
+    const double tes = 2 * e * sh, dc = delta * ch, ads = (a - d) * sh;
+    if (std::isnan(e * (dc + ads)) || std::isnan(b * tes) ||
+        std::isnan(c * tes) || std::isnan(e * (dc - ads)))
+      return false;
+  }
+  const double half_diff = 0.5 * (a - d);
+  const double z = half_diff * half_diff + b * c;
+  double f0, f1, f1p;
+  exp_2x2_coefs(z, &f0, &f1, &f1p);
   const double e = std::exp(0.5 * (a + d));
-  const double tes = 2 * e * sh;
-  const double dc = delta * ch;
-  const double ads = (a - d) * sh;
-  const double p00 = e * (dc + ads), p01 = b * tes, p10 = c * tes,
-               p11 = e * (dc - ads);
-  if (std::isnan(p00) || std::isnan(p01) || std::isnan(p10) || std::isnan(p11))
-    return false;
-  // out = p / delta.
+  // L = <G, exp(A)> = e^mu (f0 s + f1 t), s = tr G,
+  // t = <G, N> = half_diff (g00 - g11) + b g01 + c g10.
   const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
-  const double pb00 = g00 / delta, pb01 = g01 / delta, pb10 = g10 / delta,
-               pb11 = g11 / delta;
-  double delta_b = -(pb00 * p00 + pb01 * p01 + pb10 * p10 + pb11 * p11) / delta;
-  double a_b = 0, b_b = 0, c_b = 0, d_b = 0;
-  double e_b = pb00 * (dc + ads) + pb11 * (dc - ads);
-  const double dc_b = (pb00 + pb11) * e;
-  const double ads_b = (pb00 - pb11) * e;
-  b_b += pb01 * tes;
-  c_b += pb10 * tes;
-  const double tes_b = pb01 * b + pb10 * c;
-  a_b += ads_b * sh;
-  d_b -= ads_b * sh;
-  double sh_b = ads_b * (a - d);
-  delta_b += dc_b * ch;
-  const double ch_b = dc_b * delta;
-  e_b += tes_b * 2 * sh;
-  sh_b += tes_b * 2 * e;
-  a_b += 0.5 * e_b * e;
-  d_b += 0.5 * e_b * e;
-  const double h_b = sh_b * ch + ch_b * sh;
-  delta_b += 0.5 * h_b;
-  const double q_b = delta_b / (2 * delta);
-  a_b += q_b * 2 * (a - d);
-  d_b -= q_b * 2 * (a - d);
-  b_b += q_b * 4 * c;
-  c_b += q_b * 4 * b;
-  adj[0] += a_b;
-  adj[1] += c_b;
-  adj[2] += b_b;
-  adj[3] += d_b;
+  const double gd = g00 - g11;
+  const double s = g00 + g11;
+  const double t = half_diff * gd + b * g01 + c * g10;
+  const double mu_b = e * (f0 * s + f1 * t);        // dL/dmu
+  const double z_b = e * (0.5 * f1 * s + f1p * t);  // dL/dz
+  const double ef1 = e * f1;                        // dL/dN, times G
+  // mu = (a + d) / 2, z = half_diff^2 + b c, N = [[hd, b], [c, -hd]].
+  const double hd_b = 2 * half_diff * z_b + ef1 * gd;
+  adj[0] += 0.5 * mu_b + 0.5 * hd_b;
+  adj[1] += z_b * b + ef1 * g10;
+  adj[2] += z_b * c + ef1 * g01;
+  adj[3] += 0.5 * mu_b - 0.5 * hd_b;
   return true;
 }
 
@@ -230,7 +253,7 @@ void pade_order(double l1norm, int* order, int* squarings) {
 
 // adj(A) += the reverse of exp(A) by scaling and squaring, for output
 // adjoint g.
-void matrix_exp_pade_bwd(const CMapM& a_in, const MatD& g, MapM adj) {
+void matrix_exp_pade_bwd(const CMapM& a_in, const CMapM& g, MapM adj) {
   const int64_t n = a_in.rows();
   const MatD id = MatD::Identity(n, n);
   int order, s;
@@ -275,7 +298,25 @@ void matrix_exp_pade_bwd(const CMapM& a_in, const MatD& g, MapM adj) {
   for (int k = 1; k < s; ++k) r[k] = r[k - 1] * r[k - 1];
 
   // Reverse: r[k] = r[k-1]^2, so adj r[k-1] = G r[k-1]' + r[k-1]' G.
-  MatD gk = g;
+  // The reverse is linear in G, so an exact power-of-2 scale of G is free,
+  // and it absorbs the 2^-s of A = 2^-s A_in. The adjoints move from about
+  // |G| toward |G| |exp(A)| as they run back through the squarings, and the
+  // Pade adjoints scale them by up to 6e16 either way. A fixed target for G
+  // fails at one end of the range: scaling G to 1 overflowed for A = 709,
+  // G = 1e-200 (pullback 8.2e107), and leaving G alone overflowed for
+  // A = 700, G = 1.5e4 (pullback 1.5e308) once the squarings had grown it
+  // by 2^s. So G is scaled until |G| and |G| |exp(A)| sit either side of
+  // 1, with log2 |exp(A)| estimated from the approximant squared s - 1
+  // times. Both then lie within about 2^±520 of 1.
+  const double rmax = r[s > 0 ? s - 1 : 0].cwiseAbs().maxCoeff();
+  const double gmax = g.cwiseAbs().maxCoeff();
+  int log2_exp = 0;
+  if (rmax > 0 && std::isfinite(rmax))
+    log2_exp = (s > 0 ? 2 : 1) * std::ilogb(rmax);
+  int exp_g = 0;  // G is scaled by 2^-exp_g
+  if (gmax > 0 && std::isfinite(gmax))
+    exp_g = std::ilogb(gmax) + log2_exp / 2 + s;
+  MatD gk = g.unaryExpr([exp_g](double x) { return std::ldexp(x, -exp_g); });
   for (int k = s; k >= 1; --k) {
     const MatD& prev = r[k - 1];
     gk = (gk * prev.transpose() + prev.transpose() * gk).eval();
@@ -305,11 +346,9 @@ void matrix_exp_pade_bwd(const CMapM& a_in, const MatD& g, MapM adj) {
   }
   // A2 = A A.
   a_b += p_b[1] * a.transpose() + a.transpose() * p_b[1];
-  // A = 2^-s A_in.
-  if (s > 0)
-    adj += a_b.unaryExpr([s](double x) { return std::ldexp(x, -s); });
-  else
-    adj += a_b;
+  // A = 2^-s A_in, and G was scaled by 2^-exp_g.
+  const int back = exp_g - s;
+  adj += a_b.unaryExpr([back](double x) { return std::ldexp(x, back); });
 }
 
 void matrix_exp_bwd(KernelCtx& ctx) {
@@ -321,19 +360,8 @@ void matrix_exp_bwd(KernelCtx& ctx) {
   if (n == 2 && (m[0] - m[3]) * (m[0] - m[3]) + 4 * m[2] * m[1] > 0 &&
       matrix_exp_2x2_bwd(m, ctx.out_adj_vec.data, ctx.in_adj[0].data))
     return;
-  const CMapM g(ctx.out_adj_vec.data, n, n);
-  // The reverse is linear in G: an exact power-of-2 scale of G keeps the
-  // squarings' adjoints from overflowing when G is near the double range.
-  const double gmax = g.cwiseAbs().maxCoeff();
-  int exp_g = 0;
-  if (gmax > 0.0 && std::isfinite(gmax))
-    exp_g = std::clamp(std::ilogb(gmax), -1000, 1000);
-  MatD adj = MatD::Zero(n, n);
-  matrix_exp_pade_bwd(
-      a, g.unaryExpr([exp_g](double x) { return std::ldexp(x, -exp_g); }),
-      MapM(adj.data(), n, n));
-  MapM(ctx.in_adj[0].data, n, n) +=
-      adj.unaryExpr([exp_g](double x) { return std::ldexp(x, exp_g); });
+  matrix_exp_pade_bwd(a, CMapM(ctx.out_adj_vec.data, n, n),
+                      MapM(ctx.in_adj[0].data, n, n));
 }
 
 }  // namespace

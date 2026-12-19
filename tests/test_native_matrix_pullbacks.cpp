@@ -869,6 +869,10 @@ static void test_matrix_exp_2x2_branches() {
     double scale = 0;
     for (int i = 0; i < 4; ++i)
       scale = std::max(scale, std::abs(av.data()[i].adj()));
+    // At an eigenvalue gap of 1e-9 the tape, which differentiates through
+    // the gap, is wrong in the eighth digit; test_matrix_pullback_edges
+    // checks this case against the block exponential instead.
+    if (t.a == 1e-9) continue;
     for (int i = 0; i < 4; ++i) {
       const double want = av.data()[i].adj();
       if (!std::isfinite(adj.data()[i]) ||
@@ -879,6 +883,135 @@ static void test_matrix_exp_2x2_branches() {
       }
     }
   }
+}
+
+// The kernel's adjoint of A for <G, f(A)>, with A and G given row by row.
+static Mat square_pullback(uint16_t opcode, int n,
+                           std::initializer_list<double> a_rows,
+                           std::initializer_list<double> g_rows) {
+  using namespace stanli;
+  Mat a(n, n), g(n, n), out(n, n), adj = Mat::Zero(n, n);
+  auto ai = a_rows.begin(), gi = g_rows.begin();
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < n; ++c) {
+      a(r, c) = *ai++;
+      g(r, c) = *gi++;
+    }
+  KernelCtx ctx;
+  int dims[] = {n};
+  ctx.n_in = 1;
+  ctx.idata = dims;
+  ctx.n_idata = 1;
+  ctx.in[0] = {a.data(), n * n};
+  ctx.in_adj[0] = {adj.data(), n * n};
+  ctx.out = {out.data(), n * n};
+  ctx.out_adj_vec = {g.data(), n * n};
+  const Kernel& k = *find_kernel(opcode);
+  k.forward(ctx);
+  k.backward(ctx);
+  return adj;
+}
+
+// Compares adj, row by row, with want, relative to the largest |want|.
+static void expect_pullback(const char* what, const Mat& adj,
+                            std::initializer_list<double> want_rows,
+                            double max_rel) {
+  const int n = (int)adj.rows();
+  Mat want(n, n);
+  auto wi = want_rows.begin();
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < n; ++c) want(r, c) = *wi++;
+  const double scale = want.cwiseAbs().maxCoeff();
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < n; ++c) {
+      const double rel = std::abs(adj(r, c) - want(r, c)) / scale;
+      if (!(rel <= max_rel) && ++failures < 12)
+        std::printf("FAIL %s (%d,%d) got %.17g want %.17g (%.3g of scale)\n",
+                    what, r, c, adj(r, c), want(r, c), rel);
+    }
+}
+
+// Exact pullbacks at the edges of the matrix_exp and inverse_spd
+// backwards. The matrix_exp values are the upper right block of the
+// exponential of [[A', G], [0, A']], computed with mpmath at 80 digits.
+static void test_matrix_pullback_edges() {
+  using namespace stanli;
+  // Nearly repeated real eigenvalues: the forward takes the 2 x 2 closed
+  // form, whose own derivative divides by the eigenvalue gap twice (it gave
+  // -0.7 for A(1, 0) at 1e-8 and 4.9e8 at 1e-12). Stan Math's var tape has
+  // the same problem, so the oracle here is the block exponential.
+  const std::initializer_list<double> g = {1, 1.3, -0.7, 0.4};
+  expect_pullback("matrix_exp near-defective 1e-8",
+                  square_pullback(OP_MATRIX_EXP, 2, {1e-8, 1, 0, 0}, g),
+                  {1.6500000143333334218, 1.3000000065000000661,
+                   0.21666666825000006866, 1.0500000021666667165},
+                  4e-16);
+  expect_pullback("matrix_exp near-defective 1e-12",
+                  square_pullback(OP_MATRIX_EXP, 2, {1e-12, 1, 0, 0}, g),
+                  {1.6500000000014333555, 1.3000000000006500444,
+                   0.21666666666682506291, 1.0500000000002167111},
+                  4e-16);
+  expect_pullback("matrix_exp closed form, tiny",
+                  square_pullback(OP_MATRIX_EXP, 2, {1e-9, 2e-9, 3e-9, 4e-9},
+                                  {0.3, -0.4, 0.7, 0.2}),
+                  {0.30000000094999999115, -0.40000000025000002155,
+                   0.70000000224999996037, 0.20000000145000001535},
+                  4e-16);
+  // Nearly repeated complex eigenvalues take the Pade approximant.
+  expect_pullback("matrix_exp near-defective complex 1e-12",
+                  square_pullback(OP_MATRIX_EXP, 2, {0, 1, -1e-12, 0}, g),
+                  {1.6499999999998416889, 1.2999999999988667111,
+                   0.21666666666676172958, 1.0499999999999417111},
+                  4e-16);
+  expect_pullback("matrix_exp near-defective complex 1e-16",
+                  square_pullback(OP_MATRIX_EXP, 2, {0, 1, -1e-16, 0}, g),
+                  {1.6500000000000000064, 1.2999999999999999311,
+                   0.21666666666666673908, 1.0500000000000000386},
+                  4e-16);
+  // A tiny seed against an exponential near the double maximum: the
+  // pullback G exp(A) is finite, and scaling G up toward 1 before the
+  // squarings overflowed it to a NaN. Then a huge seed against a tiny
+  // exponential, which scaling G down to 1 pushed into the subnormals
+  // (5e-6 relative error), and subnormal seeds. The bound is the Pade
+  // approximant's own error after 7 or 8 squarings: the forward is 1.4e-13
+  // from exp(709), 8.6e-14 from exp(-700) and 9.8e-14 from exp(700).
+  const Mat big = square_pullback(OP_MATRIX_EXP, 1, {709}, {1e-200});
+  expect_pullback("matrix_exp A=709 G=1e-200", big,
+                  {8.2184074615549720421e+107}, 5e-13);
+  {
+    // Stan Math's tape takes the derivative of the same approximant.
+    stan::math::nested_rev_autodiff scope;
+    Eigen::Matrix<Var, -1, -1> av(1, 1);
+    av(0, 0) = 709.0;
+    Var objective = stan::math::matrix_exp(av)(0, 0) * 1e-200;
+    stan::math::grad(objective.vi_);
+    expect_pullback("matrix_exp A=709 G=1e-200 vs tape", big, {av(0, 0).adj()},
+                    1e-15);
+  }
+  expect_pullback("matrix_exp A=-700 G=1e300",
+                  square_pullback(OP_MATRIX_EXP, 1, {-700}, {1e300}),
+                  {0.000098596765437597713744}, 5e-13);
+  expect_pullback("matrix_exp A=709 G=1e-320",
+                  square_pullback(OP_MATRIX_EXP, 1, {709}, {1e-320}),
+                  {8.2183159675260660725e-13}, 5e-13);
+  expect_pullback("matrix_exp A=700 G=1e-310",
+                  square_pullback(OP_MATRIX_EXP, 1, {700}, {1e-310}),
+                  {1.0142320547350014109e-6}, 5e-13);
+  // A seed above 1 against an exponential near the double maximum: the
+  // adjoints grow by 2^s through the squarings, so leaving G at 1.5e4
+  // overflowed even though the pullback is finite.
+  expect_pullback("matrix_exp A=700 G=1.5e4",
+                  square_pullback(OP_MATRIX_EXP, 1, {700}, {1.5e4}),
+                  {1.5213480821025067642e+308}, 5e-13);
+  expect_pullback("matrix_exp A=709 G=1",
+                  square_pullback(OP_MATRIX_EXP, 1, {709}, {1}),
+                  {8.2184074615549724e+307}, 5e-13);
+  // inverse_spd symmetrizes its adjoint; (x + x) / 2 overflowed a finite
+  // diagonal adjoint near the double maximum.
+  const Mat spd = square_pullback(OP_INVERSE_SPD, 1, {1}, {1e308});
+  if (spd(0, 0) != -1e308 && ++failures < 12)
+    std::printf("FAIL inverse_spd A=1 G=1e308 got %.17g want -1e308\n",
+                spd(0, 0));
 }
 
 // inverse, inverse_spd and log_determinant: the double adjoints against
@@ -1814,6 +1947,7 @@ int main(int argc, char** argv) {
         matrix_exp_case(n, active, seed_val, 1e-14);
   test_matrix_exp_stress();
   test_matrix_exp_2x2_branches();
+  test_matrix_pullback_edges();
   test_inverse_family();
   std::printf(
       "matrix_exp: max adj rel=%.3e max value rel=%.3e "
