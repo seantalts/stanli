@@ -58,6 +58,7 @@
 #include <cstring>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace veclift {
@@ -325,9 +326,14 @@ struct Function {
   uint32_t* edge_args_mut(const Inst& term, int which, uint32_t* n);
 };
 
-// Calls f(value_id) for each value operand of `in`.
-template <class F>
-void for_each_operand(const Function& fn, const Inst& in, F&& f) {
+namespace detail {
+// The operand layout of every op, once: Fn and In are Function and Inst,
+// both const (f receives each operand id) or neither (f receives a
+// reference to each operand field, to rewrite it).
+template <class Fn, class In, class F>
+void for_each_operand_impl(Fn& fn, In& in, F&& f) {
+  static_assert(std::is_const<Fn>::value == std::is_const<In>::value,
+                "Function and Inst must be both const or both mutable");
   switch (in.op) {
     case Op::Param:
     case Op::ConstI32:
@@ -344,63 +350,24 @@ void for_each_operand(const Function& fn, const Inst& in, F&& f) {
       if (in.aux2 & kMemIndexed) f(in.b);
       f(in.c);
       return;
-    case Op::Call: {
-      const uint32_t* a = fn.call_args(in);
-      for (uint32_t i = 0; i < in.b; ++i) f(a[i]);
-      return;
-    }
-    case Op::Br:
-    case Op::BrCond: {
-      if (in.op == Op::BrCond) f(in.a);
-      Function::Edge e[2];
-      const int n = fn.succs(in, e);
-      for (int k = 0; k < n; ++k)
-        for (uint32_t i = 0; i < e[k].n; ++i) f(e[k].args[i]);
-      return;
-    }
-    case Op::Ret:
-      if (in.a != kNone) f(in.a);
-      return;
-    case Op::TrapIf:
-      f(in.a);
-      return;
-    default:
-      if (in.a != kNone) f(in.a);
-      if (in.b != kNone) f(in.b);
-      if (in.c != kNone) f(in.c);
-      return;
-  }
-}
-// The same for mutation (operand rewriting).
-template <class F>
-void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
-  switch (in.op) {
-    case Op::Param:
-    case Op::ConstI32:
-    case Op::ConstI64:
-    case Op::ConstF64:
-    case Op::Alloca:
-      return;
-    case Op::Load:
-      f(in.a);
-      if (in.aux2 & kMemIndexed) f(in.b);
-      return;
-    case Op::Store:
-      f(in.a);
-      if (in.aux2 & kMemIndexed) f(in.b);
-      f(in.c);
-      return;
-    case Op::Call:
+    case Op::Call:  // the arguments follow the target in fn.extra
       for (uint32_t i = 0; i < in.b; ++i) f(fn.extra[in.a + 2 + i]);
       return;
     case Op::Br:
     case Op::BrCond: {
       if (in.op == Op::BrCond) f(in.a);
-      const int ns = in.op == Op::Br ? 1 : 2;
-      for (int k = 0; k < ns; ++k) {
-        uint32_t n = 0;
-        uint32_t* a = fn.edge_args_mut(in, k, &n);
-        for (uint32_t i = 0; i < n; ++i) f(a[i]);
+      if constexpr (std::is_const<Fn>::value) {
+        Function::Edge e[2];
+        const int n = fn.succs(in, e);
+        for (int k = 0; k < n; ++k)
+          for (uint32_t i = 0; i < e[k].n; ++i) f(e[k].args[i]);
+      } else {
+        const int ns = in.op == Op::Br ? 1 : 2;
+        for (int k = 0; k < ns; ++k) {
+          uint32_t n = 0;
+          uint32_t* a = fn.edge_args_mut(in, k, &n);
+          for (uint32_t i = 0; i < n; ++i) f(a[i]);
+        }
       }
       return;
     }
@@ -416,6 +383,18 @@ void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
       if (in.c != kNone) f(in.c);
       return;
   }
+}
+}  // namespace detail
+
+// Calls f(value_id) for each value operand of `in`.
+template <class F>
+void for_each_operand(const Function& fn, const Inst& in, F&& f) {
+  detail::for_each_operand_impl(fn, in, std::forward<F>(f));
+}
+// The same for mutation (operand rewriting): f(uint32_t&).
+template <class F>
+void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
+  detail::for_each_operand_impl(fn, in, std::forward<F>(f));
 }
 
 inline bool is_terminator(Op op) {
