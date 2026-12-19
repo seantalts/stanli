@@ -240,20 +240,20 @@ class A64Emitter final : public Emitter {
 
   void mem(int sz, bool load, int t, int n, int64_t off) {
     if (as_.mem_imm(sz, load, t, n, off)) return;
-    // A slot beyond the immediate range of sp. Every scratch register may
-    // hold an operand here, so borrow x29: point it at the 4 KB page of
-    // the slot, access the slot, then set x29 back to sp + frame_.
+    // A slot beyond the immediate range of sp. Every scratch register
+    // (x15-x17) may hold an operand here, and x29 must keep pointing at
+    // the frame record for profilers and unwinders, so the address goes in
+    // x30: the prologue saved it, the epilogue reloads it, the allocator
+    // never assigns it, and in the body only a call (blr) writes it.
     if (n != SP || off < 0 || off >= (int64_t)1 << 24) {
       as_.fail("frame offset out of range (frame too large)");
       return;
     }
-    as_.add_imm(true, 29, SP, (uint32_t)(off & ~(int64_t)0xFFF));
-    as_.mem_imm(sz, load, t, 29, off & 0xFFF);
-    const uint32_t hi = (uint32_t)frame_ & ~0xFFFu,
-                   lo = (uint32_t)frame_ & 0xFFFu;
-    as_.add_imm(true, 29, SP, hi);
-    if (lo) as_.add_imm(true, 29, 29, lo);
+    as_.add_imm(true, kFarBase, SP, (uint32_t)(off & ~(int64_t)0xFFF));
+    if (!as_.mem_imm(sz, load, t, kFarBase, off & 0xFFF))
+      as_.fail("misaligned frame slot");
   }
+  static constexpr int kFarBase = 30;  // x30 (lr), see mem()
   void fconst(int d, uint64_t bits);
   // d = sp + off (an alloca's address), with no other register: an offset
   // beyond add's immediate goes into d first (add with an extended
