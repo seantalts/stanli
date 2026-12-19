@@ -14,7 +14,6 @@
 
 #include <stanli/algorithms.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/model_adapter.hpp>
 
 #include <cstdint>
 #include <functional>

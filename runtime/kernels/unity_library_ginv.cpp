@@ -7,5 +7,7 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include "library_ginv.cpp"      // NOLINT(bugprone-suspicious-include)
 #include "library_spectral.cpp"  // NOLINT(bugprone-suspicious-include)

@@ -1,0 +1,139 @@
+// Eigen's dense double kernels, compiled once for the whole runtime.
+//
+// Solves, triangular products, matrix products and LU factorizations on
+// double matrices instantiate the same few Eigen kernels in most of the
+// runtime's sources, and each instantiation costs compile time (the blocked
+// kernels under them, gebp_kernel and the packing routines, are large).
+// Eigen keeps these kernels out of line (most are EIGEN_DONT_INLINE) so that
+// a library can instantiate them once. A source that includes this header
+// before it uses them declares them `extern template`, and
+// runtime/kernels/eigen_instances.cpp instantiates them; the generated code
+// is the same Eigen code, only compiled in one place. The SIMD-dependent
+// kernels (gebp_kernel and the packing routines, whose template arguments
+// depend on the target's packet size) are only reached from inside the
+// kernels listed here, so they are instantiated only in that one source too,
+// with whatever -m flags every source shares.
+//
+// The list holds the instantiations that the runtime's sources use. One that
+// is missing costs nothing but compile time: the sources that use it
+// instantiate it themselves, as before. The template arguments read as in
+// Eigen's own declarations: the storage orders are ColMajor (0) or RowMajor
+// (1); Side is OnTheLeft (1) or OnTheRight (2); Mode is Lower (1), Upper (2),
+// UnitLower (5) or UnitUpper (6).
+//
+// General matrix-vector products (general_matrix_vector_product) are left
+// out on purpose: their run() is inline, and the hot kernels call them on
+// small matrices, so they stay where GCC can specialize them per caller.
+//
+// Only GCC and Clang (including MinGW and Emscripten) use the declarations.
+// Under MSVC, which treats explicit instantiation of inline members
+// differently, every source keeps instantiating its own copies.
+#ifndef STANLI_EIGEN_INSTANCES_HPP
+#define STANLI_EIGEN_INSTANCES_HPP
+
+#include <stan/math/prim/fun/Eigen.hpp>
+
+#if defined(__GNUC__) && !defined(_MSC_VER)
+
+// X(...) is applied to each template-id, inside namespace Eigen::internal.
+// NOLINTBEGIN(bugprone-macro-parentheses)
+#define STANLI_EIGEN_DOUBLE_INSTANCES(X)                                      \
+  X(general_matrix_matrix_product<Index, double, 0, false, double, 0, false,  \
+                                  0, 1>)                                      \
+  X(general_matrix_matrix_product<Index, double, 0, false, double, 1, false,  \
+                                  0, 1>)                                      \
+  X(general_matrix_matrix_product<Index, double, 1, false, double, 0, false,  \
+                                  0, 1>)                                      \
+  X(general_matrix_matrix_product<Index, double, 1, false, double, 1, false,  \
+                                  0, 1>)                                      \
+  X(general_matrix_matrix_triangular_product<Index, double, 0, false, double, \
+                                             1, false, 0, 1, 1, 0>)           \
+  X(general_matrix_matrix_triangular_product<Index, double, 1, false, double, \
+                                             0, false, 0, 1, 1, 0>)           \
+  X(general_matrix_matrix_triangular_product<Index, double, 1, false, double, \
+                                             0, false, 0, 1, 2, 0>)           \
+  X(partial_lu_impl<double, 0, int, Dynamic>)                                 \
+  X(partial_lu_impl<double, 1, int, Dynamic>)                                 \
+  X(product_triangular_matrix_matrix<double, Index, 1, false, 0, false, 0,    \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 1, false, 1, false, 0,    \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 1, true, 0, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 1, true, 0, false, 1,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 2, false, 0, false, 1,    \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 2, true, 0, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 2, true, 0, false, 1,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 2, true, 1, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 5, true, 0, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 6, true, 1, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(triangular_matrix_vector_product<Index, 1, double, false, double, false,  \
+                                     0, 0>)                                   \
+  X(triangular_matrix_vector_product<Index, 2, double, false, double, false,  \
+                                     0, 0>)                                   \
+  X(triangular_matrix_vector_product<Index, 2, double, false, double, false,  \
+                                     1, 0>)                                   \
+  X(triangular_matrix_vector_product<Index, 6, double, false, double, false,  \
+                                     1, 0>)                                   \
+  X(triangular_solve_matrix<double, Index, 1, 1, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 1, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 2, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 2, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 5, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 5, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 1, 6, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 1, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 1, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 2, false, 1, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 5, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 6, false, 0, 0, 1>)             \
+  X(triangular_solve_matrix<double, Index, 2, 6, false, 1, 0, 1>)             \
+  X(triangular_solve_vector<double, double, Index, 1, 1, false, 0>)           \
+  X(triangular_solve_vector<double, double, Index, 1, 1, false, 1>)           \
+  X(triangular_solve_vector<double, double, Index, 1, 2, false, 0>)           \
+  X(triangular_solve_vector<double, double, Index, 1, 2, false, 1>)           \
+  X(triangular_solve_vector<double, double, Index, 1, 5, false, 0>)           \
+  X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)
+
+// The factorizations' out-of-line steps, applied to an explicit-instantiation
+// prefix P (`template` or `extern template`), inside namespace Eigen: the
+// partial-pivoting LU of a dense matrix and the Cholesky (LLT) and LDLT
+// factorizations of its lower triangle.
+#define STANLI_EIGEN_DOUBLE_FACTORIZATIONS(P)                                  \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>, int>;                 \
+  P bool internal::ldlt_inplace<Lower>::unblocked<                             \
+      Matrix<double, Dynamic, Dynamic>, Transpositions<Dynamic, Dynamic, int>, \
+      Matrix<double, Dynamic, 1>>(Matrix<double, Dynamic, Dynamic>&,           \
+                                  Transpositions<Dynamic, Dynamic, int>&,      \
+                                  Matrix<double, Dynamic, 1>&,                 \
+                                  internal::SignMatrix&);                      \
+  P Index internal::llt_inplace<double, Lower>::blocked<                       \
+      Matrix<double, Dynamic, Dynamic>>(Matrix<double, Dynamic, Dynamic>&);    \
+  P Index internal::llt_inplace<double, Lower>::unblocked<                     \
+      Matrix<double, Dynamic, Dynamic>>(Matrix<double, Dynamic, Dynamic>&);    \
+  P Index internal::llt_inplace<double, Lower>::unblocked<                     \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>>(       \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&);
+// NOLINTEND(bugprone-macro-parentheses)
+
+#ifndef STANLI_EIGEN_INSTANCES_DEFINE
+namespace Eigen {
+namespace internal {
+#define STANLI_EIGEN_EXTERN(...) extern template struct __VA_ARGS__;
+STANLI_EIGEN_DOUBLE_INSTANCES(STANLI_EIGEN_EXTERN)
+#undef STANLI_EIGEN_EXTERN
+}  // namespace internal
+STANLI_EIGEN_DOUBLE_FACTORIZATIONS(extern template)
+}  // namespace Eigen
+#endif
+
+#endif  // defined(__GNUC__) && !defined(_MSC_VER)
+
+#endif  // STANLI_EIGEN_INSTANCES_HPP

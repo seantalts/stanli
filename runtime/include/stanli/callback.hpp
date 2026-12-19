@@ -3,12 +3,10 @@
 #ifndef STANLI_CALLBACK_HPP
 #define STANLI_CALLBACK_HPP
 
-#include <stanli/callback_runner.hpp>
 #include <stanli/container_shape.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/rhs_arg.hpp>
-
-#include <stan/math/rev/fun/value_of.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <memory>
 
@@ -73,8 +71,8 @@ struct RetainedCallback {
   std::vector<RhsArg> args;
   std::vector<double> x_r;
   std::vector<int> x_i;
-  // The compiled callback (callback_runner.hpp), or null when the compiler
-  // refused it; `prog_why` then says why.
+  // The compiled callback (callback_runner.hpp runs it), or null when the
+  // compiler refused it; `prog_why` then says why.
   std::shared_ptr<const ir::StanLirProgram> prog;
   std::string prog_why;
 

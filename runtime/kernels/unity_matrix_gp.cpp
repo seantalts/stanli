@@ -7,5 +7,8 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
+#include "matrix_wiener.cpp"    // NOLINT(bugprone-suspicious-include)
 #include "matrix_gp.cpp"        // NOLINT(bugprone-suspicious-include)
 #include "matrix_tail_cdf.cpp"  // NOLINT(bugprone-suspicious-include)

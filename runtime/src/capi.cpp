@@ -30,9 +30,11 @@
 #include "lent_stack.hpp"
 #include "data_document.hpp"
 #include "rapidjson.hpp"
-#include "service_model.hpp"
+#include "service_poll.hpp"
 
 #include <stan/math/prim/fun/finite_diff_stepsize.hpp>
+#include <stan/math/rev/core/empty_nested.hpp>
+#include <stan/math/rev/core/recover_memory.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -2055,17 +2057,25 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
   try {
     const HandleStack stack(*m);
     try {
-      const int64_t n = m->ex->n_params();
-      stanli::detail::ServiceHooks hooks;
+      stanli::Executor& ex = *m->ex;
+      const int64_t n = ex.n_params();
+      std::function<bool()> ask;
       if (poll != nullptr)
-        hooks.poll = [poll, poll_user] { return poll(poll_user) != 0; };
-      const stanli::detail::ServiceModel model(*m->ex, hooks);
-      model.check_interrupt();
+        ask = [poll, poll_user] { return poll(poll_user) != 0; };
+      stanli::detail::ThrottledPoll throttle(&ask);
+      throttle.check();
+      // What the services' model does for a gradient: ask about a stop,
+      // then evaluate at x.
+      const auto value_and_gradient = [&](const double* x, double* g) {
+        throttle.check();
+        for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = x[i];
+        return ex.gradient(g);
+      };
       // Central finite differences of direct double gradients: matches
       // stan::math::internal::finite_diff_hessian_auto's stepsize and
       // symmetrization without 2n+1 nested reverse-mode var tapes.
       Eigen::VectorXd g(n);
-      const double value = model.value_and_gradient(q, g.data());
+      const double value = value_and_gradient(q, g.data());
       // One pair of gradients per coordinate k, with O(n) scratch. Write
       // T(k, j) = (g+_k[j] - g-_k[j]) / (4 eps_k). Each cell (i, j), i <= j,
       // is T(j, i) + T(i, j) in that operand order, as in the dense two-pass
@@ -2080,9 +2090,9 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
       for (int64_t k = 0; k < n; ++k) {
         const double eps = stan::math::finite_diff_stepsize(q[k]);
         x[(size_t)k] = q[k] + eps;
-        (void)model.value_and_gradient(x.data(), gp.data());
+        (void)value_and_gradient(x.data(), gp.data());
         x[(size_t)k] = q[k] - eps;
-        (void)model.value_and_gradient(x.data(), gm.data());
+        (void)value_and_gradient(x.data(), gm.data());
         x[(size_t)k] = q[k];
         const double d = 4.0 * eps;
         double* row = hessian + (size_t)k * (size_t)n;

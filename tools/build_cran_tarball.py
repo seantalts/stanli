@@ -119,6 +119,11 @@ KNOWN_UNSTAGED_INCLUDES = {
     "src/FFT/duccfft_impl.h", "src/FFT/fftw_impl.h", "src/FFT/imklfft_impl.h",
     "src/FFT/pocketfft_impl.h",
 }
+# Runtime files that a source includes only on some CPUs, so the trace on
+# the host that builds the tarball may not reach them. The package stages
+# them on every host. fused_glm_math.hpp includes the table only for ARM64 or
+# a compiler that targets FMA, which a baseline x86-64 host does not.
+ALWAYS_STAGED = ["runtime/kernels/fused_glm_tables.inc"]
 # Eigen's back ends for an external BLAS or LAPACKE, which are also behind
 # EIGEN_USE_BLAS, EIGEN_USE_LAPACKE or EIGEN_USE_MKL_ALL.
 KNOWN_UNSTAGED_SUFFIXES = ("_BLAS.h", "_LAPACKE.h")
@@ -690,7 +695,12 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
                     in EXCLUDED_HEADERS:
                 continue
             staged[staged_path(path.resolve(), mapping)] = path.resolve()
-    arch = pinned_dir(repo, "deps/math/lib/eigen_*") / "Eigen/src/Core/arch"
+    for rel in ALWAYS_STAGED:
+        path = (repo / rel).resolve()
+        if not path.is_file():
+            raise PackagingError(f"missing file to stage: {rel}")
+        staged[staged_path(path, mapping)] = path
+    arch =pinned_dir(repo, "deps/math/lib/eigen_*") / "Eigen/src/Core/arch"
     for cpu in EIGEN_ARCH_STAGED:
         for path in sorted((arch / cpu).rglob("*")):
             if path.is_file():

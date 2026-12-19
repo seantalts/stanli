@@ -17,9 +17,10 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/unity_matrix_gp.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/unity_matrix_glm.cpp
-  runtime/kernels/matrix_wiener.cpp
-  runtime/kernels/unity_matrix_solve_a.cpp
-  runtime/kernels/unity_matrix_solve_b.cpp)
+  runtime/kernels/unity_matrix_solve.cpp
+  # The one copy of Eigen's dense double kernels (see stanli/eigen_instances.hpp),
+  # listed here so that it compiles with the same options as the kernels above.
+  runtime/kernels/eigen_instances.cpp)
 
 # Unity bundles: a runtime/{kernels,src}/unity_*.cpp file #includes several
 # sources that share most of their headers and template instantiations, so the
@@ -44,11 +45,14 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # gradient (compiled alone it adds about 8 s to the serial GCC -g -O2 build).
 # Before adding a hot kernel to a bundle, compare instructions per gradient on
 # Linux GCC with perf stat.
+# The heavier sources and bundles include stanli/eigen_instances.hpp first, so
+# that Eigen's dense double kernels (solves, triangular and general matrix
+# products, LU) compile once, in runtime/kernels/eigen_instances.cpp, instead
+# of in each of them. The hot single sources above do not include it.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
-  runtime/src/unity_runtime_misc.cpp
   runtime/src/unity_services.cpp
   runtime/kernels/unity_probability.cpp
   runtime/kernels/unity_kernels_misc.cpp
