@@ -4,6 +4,7 @@
 #include "solver_common.hpp"
 
 #include <stanli/dae.hpp>
+#include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 

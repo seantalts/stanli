@@ -27,6 +27,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/fixed_nvector.hpp>
 #include <stanli/ode.hpp>
+#include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>

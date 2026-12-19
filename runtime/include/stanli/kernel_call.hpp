@@ -9,7 +9,7 @@
 #include <stanli/callable_transform.hpp>
 #include <stanli/kernel_types.hpp>
 
-#include <stan/math/rev/core.hpp>
+#include <stan/math/rev/core/var_value_fwd_declare.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -102,7 +102,9 @@ void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,
               EvalState* state);
 
 void run_transform_call(const TransformCall& tr, double* reg);
-void run_transform_call(const TransformCall& tr, stan::math::var* reg);
+// stan::math::var, which only the definition needs complete.
+void run_transform_call(const TransformCall& tr,
+                        stan::math::var_value<double>* reg);
 
 }  // namespace stanli
 

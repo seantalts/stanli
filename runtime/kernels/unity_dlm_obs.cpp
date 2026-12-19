@@ -7,6 +7,7 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include "dlm_obs_mat.cpp"  // NOLINT(bugprone-suspicious-include)
 #include "dlm_obs_vec.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "dlm_obs.cpp"      // NOLINT(bugprone-suspicious-include)

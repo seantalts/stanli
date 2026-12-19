@@ -4,8 +4,11 @@
 #define STANLI_TESTS_CALLBACK_ORACLE_HPP
 
 #include <stanli/callback.hpp>
+#include <stanli/callback_runner.hpp>
 #include <stanli/container_shape.hpp>
 #include <stanli/mir_interp.hpp>
+
+#include <stan/math/rev/fun/value_of.hpp>
 
 #include <vector>
 

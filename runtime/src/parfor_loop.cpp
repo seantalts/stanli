@@ -1081,7 +1081,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
 
     Op call_op;
     call_op.kind = OpKind::CallKernel;
-    call_op.sub = (uint16_t)KernelCall::Forward;
+    call_op.sub = (uint16_t)ir::KernelCall::Forward;
     call_op.aux = site_idx;
     call_op.flags = kEffect | kMayThrow;
     call_op.first_in = (uint32_t)m.operands.size();

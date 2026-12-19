@@ -9,6 +9,7 @@
 
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
+#include <stanli/callback_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math/prim/err/check_less_or_equal.hpp>

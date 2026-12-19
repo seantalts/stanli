@@ -1,3 +1,5 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/laplace.hpp>
 
 #include <stan/optimization/bfgs.hpp>
