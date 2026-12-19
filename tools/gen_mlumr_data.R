@@ -57,33 +57,10 @@ suppressPackageStartupMessages(library(mlumr))
 stopifnot(packageDescription("mlumr")$Version == "0.2.0")
 
 stan_dir <- system.file("stan", package = "mlumr")
-sha_tool <- if (nzchar(Sys.which("shasum"))) "shasum" else "sha256sum"
-read_checked <- function(rel) {
-  path <- file.path(stan_dir, rel)
-  if (!file.exists(path)) stop("installed mlumr has no inst/stan/", rel)
-  if (is.na(SHA256[rel])) stop("no recorded hash for inst/stan/", rel)
-  sha_args <- if (sha_tool == "shasum") c("-a", "256", path) else path
-  actual <- strsplit(system2(sha_tool, sha_args, stdout = TRUE), " ")[[1]][1]
-  if (actual != SHA256[[rel]]) {
-    stop("installed mlumr's ", rel, " does not match 0.2.0\n",
-         "  expected sha256 ", SHA256[[rel]], "\n  actual   sha256 ", actual)
-  }
-  readLines(path, warn = FALSE)
-}
+read_checked <- make_checked_reader(stan_dir, SHA256, "installed mlumr 0.2.0")
 
 flatten <- function(model_file) {
-  out <- character(0)
-  for (l in read_checked(model_file)) {
-    if (grepl("^\\s*#include", l)) {
-      rel <- sub("^/", "", trimws(sub("^\\s*#include", "", l)))
-      inc <- read_checked(rel)
-      if (any(grepl("^\\s*#include", inc))) stop(rel, " has nested includes")
-      out <- c(out, inc)
-    } else {
-      out <- c(out, l)
-    }
-  }
-  out
+  inline_stan_includes(read_checked, model_file, recursive = FALSE)
 }
 
 capture_stan_data <- function(expr) {

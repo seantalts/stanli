@@ -406,7 +406,7 @@ def materialize_case(case: ResolvedCase, compiler: Path, work_dir: Path,
     case_dir.mkdir(parents=True, exist_ok=True)
     data_key = _file_sha256(case.data_path)[:12]
     mir_key = hashlib.sha256(
-        f"{_file_sha256(case.stan_path)}:{_file_sha256(compiler)}".encode()
+        f"{_file_sha256(case.stan_path)}:{_file_sha256(compiler)}:--model-only".encode()
     ).hexdigest()[:12]
     mir_path = case_dir / f"{case.model_name}.{mir_key}.mir"
     data_path = case_dir / f"{case.data_name}.{data_key}.json"
@@ -418,9 +418,9 @@ def materialize_case(case: ResolvedCase, compiler: Path, work_dir: Path,
             payload = case.data_path.read_bytes()
         _atomic_write_bytes(data_path, payload)
     if not mir_path.is_file():
-        # Default compiler mode only.
+        # Match the shipped compilation pipeline.
         proc = _run_subprocess(
-            [str(compiler), str(case.stan_path)],
+            [str(compiler), "--model-only", str(case.stan_path)],
             context=f"{case.name} [compile]",
             timeout=timeout,
             text=False,
