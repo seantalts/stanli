@@ -2499,8 +2499,11 @@ bool ReverseAd::remat_op(OpId oi) const {
       return true;
     }
     case OpKind::Binary:
-      // Scalars only, for the same reason.
-      if (m_.type(m_.out(op)).rank != 0) return false;
+      // Scalars only (check operand ranks too, since length-1 vector operands
+      // can yield a scalar result type).
+      if (m_.type(m_.out(op)).rank != 0 || m_.type(m_.in(op, 0)).rank != 0 ||
+          m_.type(m_.in(op, 1)).rank != 0)
+        return false;
       switch ((BinaryOp)op.sub) {
         case BinaryOp::IAdd:
         case BinaryOp::ISub:
@@ -2511,8 +2514,9 @@ bool ReverseAd::remat_op(OpId oi) const {
       }
     case OpKind::Const:
     case OpKind::Arg:
-    case OpKind::CheckIndex:
       return true;
+    case OpKind::CheckIndex:
+      return m_.type(m_.in(op, 0)).rank == 0;
     case OpKind::Cmp: {
       // Scalars only, for the same reason.
       const Type& a = m_.type(m_.in(op, 0));
