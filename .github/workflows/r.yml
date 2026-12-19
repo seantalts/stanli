@@ -120,7 +120,7 @@ jobs:
       # The packager traces includes against the LinkingTo packages.
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          packages: any::BH, any::RcppParallel, any::StanHeaders
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders
       - run: python3 tools/build_cran_tarball.py --out cran --check
       - uses: actions/upload-artifact@v4
         with:
