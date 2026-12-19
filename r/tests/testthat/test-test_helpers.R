@@ -111,6 +111,13 @@ test_that("draws_close reports variables missing from the fit", {
   expect_match(attr(res, "message"),
                "not found in fit: sigma, theta\\[1\\] \\(fit has: mu, tau\\)")
   expect_equal(attr(res, "details")$ok, c(TRUE, FALSE, FALSE))
+
+  empty <- data.frame(variable = character(0), mean = numeric(0),
+                      mcse_mean = numeric(0), stringsAsFactors = FALSE)
+  res_empty <- stanli_check_draws_close(empty, c(mu = 0, tau = 1))
+  expect_false(isTRUE(res_empty))
+  expect_match(attr(res_empty, "message"), "not found in fit: mu, tau")
+  expect_equal(attr(res_empty, "details")$ok, c(FALSE, FALSE))
 })
 
 test_that("draws_close takes unnamed expected values with variables", {
@@ -302,6 +309,10 @@ test_that("log_prob_close validates its arguments", {
   expect_error(stanli_check_log_prob_close(1, 1, abs_tol = -1), "abs_tol")
   expect_error(stanli_check_log_prob_close(1, 1, rel_tol = NA), "rel_tol")
   expect_true(isTRUE(stanli_check_log_prob_close(numeric(0), numeric(0))))
+  m0 <- matrix(numeric(0), 0, 0)
+  res_m0 <- stanli_check_log_prob_close(m0, m0)
+  expect_true(isTRUE(res_m0))
+  expect_equal(nrow(attr(res_m0, "details")), 0L)
 })
 
 test_that("expect_stanli_log_prob_close reports to testthat", {
@@ -364,6 +375,17 @@ test_that("fit_ok counts divergences", {
   expect_match(attr(res, "message"), "3 divergent transitions > 0")
   expect_true(isTRUE(stanli_check_fit_ok(draws, max_divergences = 3)))
   expect_false(isTRUE(stanli_check_fit_ok(draws, max_divergences = 2)))
+
+  for (bad_val in list(NA_real_, NaN, Inf)) {
+    draws_bad <- synthetic_draws(extra = list(divergent__ = c(1, bad_val)))
+    res_bad <- stanli_check_fit_ok(draws_bad)
+    expect_false(isTRUE(res_bad))
+    expect_false(isTRUE(stanli_check_fit_ok(draws_bad, max_divergences = 10)))
+    d_bad <- attr(res_bad, "details")
+    expect_false(d_bad$ok[d_bad$check == "divergences"])
+    expect_match(attr(res_bad, "message"),
+                 "divergent__ has values that are NA, NaN or infinite")
+  }
 })
 
 test_that("fit_ok fails on draws that are not finite", {

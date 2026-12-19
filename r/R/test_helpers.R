@@ -362,7 +362,8 @@ summary_table <- function(df) {
          paste(missing, collapse = ", "), call. = FALSE)
   data.frame(variable = as.character(df$variable),
              mean = as.double(df$mean), mcse_mean = as.double(df$mcse_mean),
-             sd = if ("sd" %in% names(df)) as.double(df$sd) else NA_real_,
+             sd = if ("sd" %in% names(df)) as.double(df$sd) else
+               rep(NA_real_, nrow(df)),
              stringsAsFactors = FALSE)
 }
 
@@ -472,7 +473,9 @@ flatten_leaf <- function(x, what) {
     stop(what, " must be numeric (a vector, matrix or array) or a list of ",
          "numeric values", call. = FALSE)
   d <- dim(x)
-  labels <- if (length(d) > 1L) {
+  labels <- if (!length(x)) {
+    character(0)
+  } else if (length(d) > 1L) {
     idx <- arrayInd(seq_along(x), d)
     paste0("[", apply(idx, 1L, paste, collapse = ","), "]")
   } else if (!is.null(names(x))) {
@@ -578,26 +581,28 @@ fit_health <- function(fit, variables) {
     columns <- dimnames(fit$draws)[[3L]]
     n_draws <- length(rows) * d[2L]
     get_draws <- function(v) fit$draws[rows, , v]
-    divergent <- if ("divergent__" %in% dimnames(fit$sampler)[[3L]])
-      sum(fit$sampler[rows, , "divergent__"] != 0) else NA_integer_
+    div <- if ("divergent__" %in% dimnames(fit$sampler)[[3L]])
+      fit$sampler[rows, , "divergent__"]
   } else if (is_posterior_draws(fit)) {
     fit <- posterior::as_draws_array(fit)
     columns <- posterior::variables(fit)
     n_draws <- posterior::ndraws(fit)
     get_draws <- function(v) unclass(fit[, , v])
-    divergent <- if ("divergent__" %in% columns)
-      sum(get_draws("divergent__") != 0) else NA_integer_
+    div <- if ("divergent__" %in% columns) get_draws("divergent__")
   } else {
     stop("fit must be a stanli_fit or a 'posterior' draws object; got an ",
          "object of class ", paste(class(fit), collapse = "/"),
          call. = FALSE)
   }
+  has_divergent <- !is.null(div)
+  divergent <- if (!has_divergent || !all(is.finite(div))) NA_integer_ else
+    sum(div != 0)
   vars <- select_variables(columns, variables)
   finite <- vapply(vars, function(v) all(is.finite(get_draws(v))), TRUE)
   stats <- if (n_draws > 0L && length(vars)) fit_summary(fit) else NULL
   list(n_draws = n_draws, variables = vars, finite = finite,
        stats = stats[match(vars, stats$variable), , drop = FALSE],
-       divergent = divergent)
+       has_divergent = has_divergent, divergent = divergent)
 }
 
 select_variables <- function(columns, variables) {
@@ -634,14 +639,15 @@ fit_ok_result <- function(h, max_rhat, min_ess, max_divergences) {
     add(ifelse(constant, "ess (constant)", "ess"), h$variables, ess,
         min_ess, ess_ok)
   }
-  add("divergences", "", h$divergent, max_divergences,
-      is.na(h$divergent) || h$divergent <= max_divergences)
+  div_ok <- !h$has_divergent ||
+    (!is.na(h$divergent) && h$divergent <= max_divergences)
+  add("divergences", "", h$divergent, max_divergences, div_ok)
   details <- do.call(rbind, rows)
   details$ok[is.na(details$ok)] <- FALSE
   rownames(details) <- NULL
   limits <- paste0("max_rhat = ", max_rhat, ", min_ess = ", min_ess,
                    ", max_divergences = ", max_divergences)
-  div_note <- if (is.na(h$divergent)) "; this fit records no divergences"
+  div_note <- if (!h$has_divergent) "; this fit records no divergences"
   if (all(details$ok))
     return(check_result(TRUE, paste0(
       "fit is healthy: ", h$n_draws, " draws, ", length(h$variables),
@@ -656,7 +662,10 @@ fit_ok_result <- function(h, max_rhat, min_ess, max_divergences) {
       rhat = paste0(r$variable, ": R-hat ", fmt(r$value), " > ", r$limit),
       ess = paste0(r$variable, ": min(ess_bulk, ess_tail) ", fmt(r$value),
                    " < ", r$limit),
-      divergences = paste0(r$value, " divergent transitions > ", r$limit))
+      divergences = if (is.na(r$value))
+        "divergent__ has values that are NA, NaN or infinite"
+      else
+        paste0(r$value, " divergent transitions > ", r$limit))
   }, "")
   shown <- utils::head(lines, 10L)
   if (length(lines) > length(shown))
