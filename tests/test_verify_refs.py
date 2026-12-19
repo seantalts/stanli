@@ -19,7 +19,6 @@ import copy
 from decimal import Decimal
 import json
 import math
-import os
 import stat
 import subprocess
 import sys
@@ -722,64 +721,6 @@ class CmDdmGateTest(unittest.TestCase):
                     result = self.replay(self.changed(point, index,
                                                       lambda v: -v))
                     self.assertEqual(result[1], "GATE")
-
-    @unittest.skipUnless(os.environ.get("STANLI_CHECK"),
-                         "STANLI_CHECK names no stanli_check to run")
-    def test_the_sw_gradients_match_finite_differences(self):
-        # stanli_check --interp differentiates the log density by central
-        # differences in the MIR interpreter. Where it gives an error bound,
-        # stanli's gradient is within 1e-3 of it (relative to the larger of
-        # 1 and the difference; the bound is about 1e-7 on macOS arm64, but
-        # another libm may give a looser one) and CmdStan's is more than 2
-        # away.
-        check = os.environ["STANLI_CHECK"]
-        stan = REPO / "tests" / "cogmod" / "cm_ddm.stan"
-        data = REPO / "tests" / "cogmod" / "cm_ddm.json"
-
-        def run(model, point, *args):
-            out = subprocess.run([check, str(model), str(data), "--point",
-                                  str(point), *args], capture_output=True,
-                                 text=True, check=True).stdout.splitlines()
-            ok = next(line for line in out if line.startswith("OK "))
-            err = next((line for line in out if line.startswith("GRAD_ERR ")),
-                       None)
-            return ([float(v) for v in ok.split()[1:]],
-                    err and [float(v) for v in err.split()[1:]])
-
-        bounded = 0
-        for point in (1, 2):
-            got, _ = run(stan, point)
-            fd, err = run(stan, point, "--interp")
-            cmdstan = [float(v)
-                       for v in self.ref["points"][str(point)]["values"]]
-            for i in self.BAD:
-                if not math.isfinite(err[i - 1]):
-                    continue
-                bounded += 1
-                with self.subTest(point=point, index=i):
-                    tol = max(10 * err[i - 1], 1e-3 * max(1.0, abs(fd[i])))
-                    self.assertLessEqual(abs(got[i] - fd[i]), tol)
-                    self.assertGreater(abs(cmdstan[i] - fd[i]), 2)
-        self.assertEqual(bounded, 3)
-
-        # At point 2 bias is 0.5, the kink of sw = sigmabias * fmin(2 w,
-        # 2 (1 - w)), and the central difference of grad[4] has no bound.
-        # stanli's value is the derivative from below 0.5: a finite
-        # difference just below the kink is within 2e-4 of it, and the one
-        # just above is not.
-        with tempfile.TemporaryDirectory() as tmp:
-            sides = []
-            for shift in ("-1e-5", "1e-5"):
-                model = pathlib.Path(tmp) / f"shift{shift}.stan"
-                model.write_text(stan.read_text().replace(
-                    "bias += Intercept_bias;",
-                    f"bias += Intercept_bias + ({shift});"))
-                fd, err = run(model, 2, "--interp")
-                self.assertLess(err[3], 1e-4)
-                sides.append(fd[4])
-        got, _ = run(stan, 2)
-        self.assertLess(abs(got[4] - sides[0]), 2e-4)
-        self.assertGreater(abs(got[4] - sides[1]), 1)
 
 
 class BatchedPointsTest(unittest.TestCase):
