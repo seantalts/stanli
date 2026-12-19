@@ -53,6 +53,8 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1824,6 +1826,168 @@ int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
 
 int stanli_grad(stanli_model* m, const double* q, double* lp, double* grad) {
   return stanli_grad_err(m, q, lp, grad, nullptr, 0) == STANLI_EVAL_OK ? 0 : 1;
+}
+
+namespace {
+
+// One point of stanli_log_prob_batch: stanli_grad_err without a gradient, on
+// an executor the caller owns for the call. The first failure's message
+// goes to *why when why is not null.
+int batch_point(stanli::Executor& ex, const double* q, int64_t n, double* lp,
+                std::string* why) {
+  copy_doubles(ex.params_data(), q, n);
+  int status = STANLI_EVAL_OK;
+  try {
+    *lp = ex.forward();
+    return STANLI_EVAL_OK;
+  } catch (const std::domain_error& e) {
+    status = STANLI_EVAL_REJECTED;
+    if (why) *why = e.what();
+  } catch (const std::exception& e) {
+    status = stanli::is_internal_error(e) ? STANLI_EVAL_INTERNAL_ERROR
+                                          : STANLI_EVAL_FAILED;
+    if (why) *why = e.what();
+  } catch (...) {
+    status = STANLI_EVAL_INTERNAL_ERROR;
+    if (why) *why = "unknown error in stanli_log_prob_batch";
+  }
+  *lp = -std::numeric_limits<double>::infinity();
+  return status;
+}
+
+// The lowest-numbered failure that one thread saw.
+struct BatchFailure {
+  int64_t index = -1;
+  int status = STANLI_EVAL_OK;
+  std::string message;
+};
+
+}  // namespace
+
+int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
+                          int jacobian, int n_threads, double* lp, int* status,
+                          char* err, size_t err_len) {
+  if (m == nullptr || n_draws < 0 || (n_draws > 0 && lp == nullptr)) {
+    put_err(err, err_len,
+            m == nullptr  ? "null model in stanli_log_prob_batch"
+            : n_draws < 0 ? "negative n_draws in stanli_log_prob_batch"
+                          : "null lp in stanli_log_prob_batch");
+    return STANLI_EVAL_FAILED;
+  }
+  const int64_t n = m->ex->n_params();
+  if (n_draws > 0 && n > 0 && q == nullptr) {
+    put_err(err, err_len, "null parameter matrix in stanli_log_prob_batch");
+    return STANLI_EVAL_FAILED;
+  }
+  if (n_draws == 0) return STANLI_EVAL_OK;
+  const auto fail_all = [&](int code, const char* message) {
+    std::fill(lp, lp + n_draws, -std::numeric_limits<double>::infinity());
+    if (status != nullptr) std::fill(status, status + n_draws, code);
+    put_err(err, err_len, message);
+    return code;
+  };
+  // The executor's stack goes with the calling thread's evaluations, and
+  // compiling without the Jacobian can need it as well.
+  try {
+    const HandleStack stack(*m);
+    stanli::Executor& base = m->executor(jacobian != 0);
+
+    int threads = n_threads < 1 ? 1 : n_threads;
+    if ((int64_t)threads > n_draws) threads = (int)n_draws;
+    if (!stanli::thread_safe_build()) threads = 1;
+
+    // Copies for the extra threads, each with its own team when the model
+    // runs loops on one; a copy that cannot be made means fewer threads.
+    std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> teams;
+    std::vector<std::unique_ptr<stanli::Executor>> clones;
+    for (int t = 1; t < threads; ++t) {
+      try {
+        auto clone = std::make_unique<stanli::Executor>(base);
+        if (m->wants_team()) {
+          teams.push_back(std::make_unique<stanli::ReduceExecutionContext>(
+              m->threads_per_chain));
+          clone->set_reduce_context(teams.back().get());
+        }
+        clones.push_back(std::move(clone));
+      } catch (const std::bad_alloc&) {
+        break;
+      }
+    }
+    threads = 1 + (int)clones.size();
+
+    std::vector<BatchFailure> failures((size_t)threads);
+    std::atomic<int64_t> next{0};
+    const auto work = [&](stanli::Executor& ex, BatchFailure& failure) {
+      for (int64_t d = next++; d < n_draws; d = next++) {
+        const int code =
+            batch_point(ex, q + d * n, n, &lp[d],
+                        failure.index < 0 ? &failure.message : nullptr);
+        if (status != nullptr) status[d] = code;
+        if (code != STANLI_EVAL_OK && failure.index < 0) {
+          failure.index = d;
+          failure.status = code;
+        }
+      }
+    };
+
+    if (threads == 1) {
+      work(base, failures[0]);
+    } else {
+      stanli::MessageQueue* const messages =
+          stanli::current_thread_message_queue();
+      // Declared after everything the workers use, so unwinding joins them
+      // first.
+      std::vector<std::thread> pool;
+      struct JoinAll {
+        std::vector<std::thread>& pool;
+        ~JoinAll() {
+          for (auto& th : pool)
+            if (th.joinable()) th.join();
+        }
+      } join_all{pool};
+      pool.reserve(clones.size());
+      for (size_t c = 0; c < clones.size(); ++c) {
+        try {
+          pool.emplace_back([&, c] {
+            // A worker that cannot set itself up leaves its share to the
+            // others: points are handed out one at a time.
+            try {
+              const stanli::ScopedThreadMessageQueue scoped(messages);
+              // A new thread has no autodiff stack under STAN_THREADS; see
+              // run_nuts_chains.
+              stan::math::ChainableStack ad_tape_for_this_thread;
+              const stanli::ParallelChainsScope parallel(threads);
+              work(*clones[c], failures[c + 1]);
+            } catch (...) {
+            }
+          });
+        } catch (const std::system_error&) {
+          // The threads that did start, and this one, take the rest.
+          break;
+        }
+      }
+      {
+        const stanli::ParallelChainsScope parallel(threads);
+        work(base, failures[0]);
+      }
+      for (auto& th : pool) th.join();
+    }
+
+    const BatchFailure* first = nullptr;
+    for (const BatchFailure& f : failures)
+      if (f.index >= 0 && (first == nullptr || f.index < first->index))
+        first = &f;
+    if (first == nullptr) return STANLI_EVAL_OK;
+    put_err(err, err_len, first->message.c_str());
+    return first->status;
+  } catch (const std::exception& e) {
+    return fail_all(stanli::is_internal_error(e) ? STANLI_EVAL_INTERNAL_ERROR
+                                                 : STANLI_EVAL_FAILED,
+                    e.what());
+  } catch (...) {
+    return fail_all(STANLI_EVAL_INTERNAL_ERROR,
+                    "unknown error in stanli_log_prob_batch");
+  }
 }
 
 int stanli_hessian(stanli_model* m, const double* q, double* lp, double* grad,

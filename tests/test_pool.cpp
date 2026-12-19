@@ -252,6 +252,86 @@ int main() {
     }
   }
 
+  // The stack that a stackless thread borrows comes from the entry of the
+  // pool it leased from first. That pool can be destroyed while a lease of
+  // another pool still uses the stack: the stack must stay alive until the
+  // last lease ends, and freeing the pool must not leave anything that the
+  // surviving lease touches later. Under ASan the old layout failed here
+  // with a heap-use-after-free.
+  {
+    int good = 0;
+    std::thread([&] {
+      using stan::math::ChainableStack;
+      bool ok = ChainableStack::instance_ == nullptr;
+      int destructor_calls = 0;
+      auto p1 = std::make_unique<ExecutorPool>(proto);
+      auto p2 = std::make_unique<ExecutorPool>(proto);
+      auto a = std::make_unique<ExecutorPool::Lease>(p1->acquire());
+      auto* stack = ChainableStack::instance_;
+      auto b = std::make_unique<ExecutorPool::Lease>(p2->acquire());
+      a.reset();
+      p1.reset();
+      ok &= stack != nullptr && ChainableStack::instance_ == stack;
+      new CountingAlloc(&destructor_calls);
+      std::vector<double> g((size_t)n);
+      for (int64_t i = 0; i < n; ++i) (*b)->params_data()[i] = point(i, 5);
+      ok &= (*b)->gradient(g.data()) == want_lp[5] && g == want_g[5];
+      b.reset();
+      ok &= ChainableStack::instance_ == nullptr && destructor_calls == 1;
+      {
+        auto c = p2->acquire();
+        for (int64_t i = 0; i < n; ++i) c->params_data()[i] = point(i, 6);
+        ok &= c->gradient(g.data()) == want_lp[6] && g == want_g[6];
+      }
+      p2.reset();
+      ok &= ChainableStack::instance_ == nullptr;
+      good = ok;
+    }).join();
+    if (!good) {
+      ++failures;
+      std::printf("FAIL a lease outlived the pool that lent its stack\n");
+    }
+  }
+
+  // The same with many threads at once and a shared pool. A thread that
+  // leases the shared pool first borrows the stack of a shared entry, then
+  // gives that entry back while the stack is still in use, so another
+  // thread may take the entry before the stack comes back.
+  {
+    ExecutorPool shared(proto);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 16; ++t) {
+      workers.emplace_back([&, t] {
+        std::vector<double> g((size_t)n);
+        for (int it = 0; it < 100; ++it) {
+          const int k = (it * 5 + t) % kIters;
+          auto local = std::make_unique<ExecutorPool>(proto);
+          const bool shared_first = (it + t) % 2 == 0;
+          auto first = std::make_unique<ExecutorPool::Lease>(
+              (shared_first ? shared : *local).acquire());
+          auto second = std::make_unique<ExecutorPool::Lease>(
+              (shared_first ? *local : shared).acquire());
+          first.reset();
+          if (!shared_first) local.reset();
+          for (int64_t i = 0; i < n; ++i)
+            (*second)->params_data()[i] = point(i, k);
+          if ((*second)->gradient(g.data()) != want_lp[(size_t)k] ||
+              g != want_g[(size_t)k])
+            ++bad;
+          second.reset();
+          if (stan::math::ChainableStack::instance_ != nullptr) ++bad;
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    if (bad != 0) {
+      ++failures;
+      std::printf("FAIL pools destroyed under shared stacks: %d bad\n",
+                  bad.load());
+    }
+  }
+
   // Many threads, leases on two pools at once, every answer checked.
   {
     ExecutorPool p2(proto);

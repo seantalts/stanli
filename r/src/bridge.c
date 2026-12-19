@@ -101,7 +101,8 @@ static int g_mode = RUNTIME_NONE;
  * to load. Older runtimes lack the OPTIONAL ones, and the calls that need
  * one say so: the data declarations (without them, data is written without
  * its declarations), stanli_compile_stan_for_model (stanli_compile_stan
- * instead), the experimental Laplace whitening and the WALNUTS statistics. */
+ * instead), stanli_log_prob_batch (one point at a time on this thread), the
+ * experimental Laplace whitening and the WALNUTS statistics. */
 #define STANLI_ENTRY_POINTS(REQUIRED, OPTIONAL) \
   REQUIRED(abi_version)                         \
   REQUIRED(n_field_layouts)                     \
@@ -149,6 +150,7 @@ static int g_mode = RUNTIME_NONE;
   OPTIONAL(model_bridgestan_data)               \
   REQUIRED(n_unconstrained)                     \
   REQUIRED(grad_err)                            \
+  OPTIONAL(log_prob_batch)                      \
   REQUIRED(hessian_with_poll)                   \
   OPTIONAL(model_whiten_lowrank)                \
   OPTIONAL(laplace_whiten_opts_init)            \
@@ -843,6 +845,72 @@ SEXP stanli_r_log_prob(SEXP m, SEXP q) {
   flush_messages();
   if (status != 0) eval_error(status, err);
   return ScalarReal(lp);
+}
+
+/* The log density at the columns of q, an n_unconstrained x n_draws matrix,
+ * on `threads` native threads (never a fork). Returns list(lp, status,
+ * message): a failed point has lp -Inf and its stanli_eval_status, and
+ * message is that of the lowest-numbered failure, or "". A runtime without
+ * stanli_log_prob_batch evaluates the points one at a time on this thread,
+ * and only with the Jacobian. */
+SEXP stanli_r_log_prob_batch(SEXP m, SEXP q, SEXP jacobian, SEXP threads) {
+  require_loaded();
+  stanli_model* mm = model_ptr(m);
+  const int64_t n = p_n_unconstrained(mm);
+  if (TYPEOF(q) != REALSXP) error("the points must be a double matrix");
+  if (n == 0 ? XLENGTH(q) != 0 : XLENGTH(q) % n != 0)
+    error("each point must have %lld unconstrained values", (long long)n);
+  const int use_jacobian = asLogical(jacobian);
+  if (use_jacobian == NA_LOGICAL) error("jacobian must be TRUE or FALSE");
+  const int n_threads = asInteger(threads);
+  if (n_threads == NA_INTEGER) error("cores must be a count");
+  R_xlen_t n_draws = 0;
+  if (n > 0) {
+    n_draws = XLENGTH(q) / n;
+  } else {
+    SEXP dim = getAttrib(q, R_DimSymbol);
+    if (TYPEOF(dim) == INTSXP && XLENGTH(dim) == 2) n_draws = INTEGER(dim)[1];
+  }
+  SEXP lp = PROTECT(allocVector(REALSXP, n_draws));
+  SEXP status = PROTECT(allocVector(INTSXP, n_draws));
+  char err[4096];
+  err[0] = '\0';
+  int rc = STANLI_EVAL_OK;
+  if (p_log_prob_batch != NULL) {
+    rc =
+        p_log_prob_batch(mm, REAL(q), (int64_t)n_draws, use_jacobian, n_threads,
+                         REAL(lp), INTEGER(status), err, sizeof err);
+  } else {
+    if (!use_jacobian) {
+      UNPROTECT(2);
+      error(
+          "jacobian = FALSE needs a newer stanli runtime; run "
+          "stanli::install_stanli() to update it");
+    }
+    char why[4096];
+    for (R_xlen_t d = 0; d < n_draws; ++d) {
+      const int s =
+          p_grad_err(mm, REAL(q) + d * n, REAL(lp) + d, NULL, why, sizeof why);
+      INTEGER(status)[d] = s;
+      if (s != STANLI_EVAL_OK && rc == STANLI_EVAL_OK) {
+        rc = s;
+        snprintf(err, sizeof err, "%s", why);
+      }
+    }
+  }
+  flush_messages();
+  if (rc == STANLI_EVAL_OK) err[0] = '\0';
+  SEXP out = PROTECT(allocVector(VECSXP, 3));
+  SET_VECTOR_ELT(out, 0, lp);
+  SET_VECTOR_ELT(out, 1, status);
+  SET_VECTOR_ELT(out, 2, mkString(err));
+  SEXP names = PROTECT(allocVector(STRSXP, 3));
+  SET_STRING_ELT(names, 0, mkChar("lp"));
+  SET_STRING_ELT(names, 1, mkChar("status"));
+  SET_STRING_ELT(names, 2, mkChar("message"));
+  setAttrib(out, R_NamesSymbol, names);
+  UNPROTECT(4);
+  return out;
 }
 
 SEXP stanli_r_transformed_data_rng(SEXP m) {

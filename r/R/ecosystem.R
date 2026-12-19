@@ -105,7 +105,14 @@ sampler_long <- function(object, pars, inc_warmup = FALSE, parameter = TRUE) {
 #'   statements: `~` drops normalizing constants, as in rstan, and the
 #'   estimate is then wrong. It needs the fit's live model, so a fit restored
 #'   with `readRDS()` must be sampled again from a new [stanli_model()].
-#'   On Windows, `cores` is set to 1.
+#'   With `cores > 1`, bridgesampling forks this R session with
+#'   `parallel::mclapply()`. A forked process cannot use threads that the
+#'   model runs (`threads_per_chain > 1`, `reduce_sum` or
+#'   `parallel_blas = TRUE`). For such a model, and on Windows, stanli passes
+#'   `cores = 1` to bridgesampling instead (with a warning on Unix) and
+#'   evaluates the posterior draws ahead of time with [log_prob_batch()] on
+#'   `cores` native threads. The estimate is the same as with `cores = 1`,
+#'   except that with `parallel_blas = TRUE` it can differ by rounding.
 #' @name stanli-ecosystem
 NULL
 
@@ -239,11 +246,6 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
     stop("This fit has no live stanli model (saveRDS does not preserve native ",
          "handles). Recreate stanli_model() with the original code and data ",
          "and sample again.", call. = FALSE)
-  if (.Platform$OS.type != "unix" && cores != 1) {
-    warning("cores > 1 is not supported on Windows; using cores = 1.",
-            call. = FALSE)
-    cores <- 1
-  }
   du <- dim(samples$unconstrained)
   if (length(du) != 3L || du[1L] != dim(samples$draws)[1L] || du[1L] == 0L)
     stop("bridge_sampler() needs the unconstrained draws that NUTS stores; ",
@@ -251,23 +253,80 @@ bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal
          call. = FALSE)
   if (du[3L] == 0L)
     stop("bridge_sampler() needs a model with parameters", call. = FALSE)
+  plan <- bridge_cores(model, cores)
   u <- samples$unconstrained[post_warmup_rows(samples), , , drop = FALSE]
   n_par <- dim(u)[3L]
   p <- paste0("x", seq_len(n_par))
   chains <- coda::mcmc.list(lapply(seq_len(dim(u)[2L]), function(chain)
     coda::mcmc(matrix(u[, chain, ], ncol = n_par, dimnames = list(NULL, p)))))
-  log_jacobian <- whitening_log_jacobian(model$whitening, n_par)
-  log_posterior <- function(pars, data) {
-    lp <- tryCatch(.Call("stanli_r_log_prob", data$ptr, as.double(pars)),
-                   error = function(e) -Inf)
-    if (is.na(lp)) -Inf else lp + log_jacobian
-  }
+  ahead <- if (plan$native > 1L && identical(method, "normal"))
+    bridge_draws_ahead(model, u, plan$native)
+  log_posterior <- bridge_log_posterior(
+    whitening_log_jacobian(model$whitening, n_par), ahead)
   bridgesampling::bridge_sampler(
     chains, log_posterior = log_posterior, data = model,
     lb = stats::setNames(rep(-Inf, n_par), p),
     ub = stats::setNames(rep(Inf, n_par), p),
-    repetitions = repetitions, method = method, cores = cores,
+    repetitions = repetitions, method = method, cores = plan$fork,
     use_neff = use_neff, maxiter = maxiter, silent = silent, verbose = verbose)
+}
+
+# Whether a model runs threads of its own, which a forked child does not get.
+model_runs_threads <- function(model) {
+  isTRUE(model$threads_per_chain > 1L) ||
+    isTRUE(model$reduce_sum_count > 0L) || isTRUE(model$parallel_blas)
+}
+
+# How bridge_sampler() uses `cores`: `fork` goes to bridgesampling, which
+# forks with parallel::mclapply() when it is above 1 on Unix (and starts a
+# PSOCK cluster on Windows, which cannot reach the model). `native` is the
+# number of threads for log_prob_batch().
+bridge_cores <- function(model, cores, os = .Platform$OS.type) {
+  check_integer(cores, "cores", min = 1L)
+  cores <- as.integer(cores)
+  if (cores == 1L) return(list(fork = 1L, native = 1L))
+  if (os == "unix" && !model_runs_threads(model))
+    return(list(fork = cores, native = 1L))
+  if (os == "unix")
+    warning("bridge_sampler() does not fork this R session for cores = ",
+            cores, ": the model runs threads of its own (threads_per_chain, ",
+            "reduce_sum or parallel_blas), which a forked process cannot ",
+            "use. Using cores = 1 in bridgesampling and ", cores,
+            " native threads for the posterior draws instead.", call. = FALSE)
+  list(fork = 1L, native = cores)
+}
+
+# The posterior draws whose log density bridgesampling's normal method asks
+# for first, in the order it asks: the second half of each chain, chain after
+# chain (bridge_sampler.mcmc.list). Evaluated now on native threads.
+bridge_draws_ahead <- function(model, u, cores) {
+  nr <- dim(u)[1L]
+  later <- !(seq_len(nr) %in% seq_len(round(nr / 2)))
+  points <- do.call(rbind, lapply(seq_len(dim(u)[2L]), function(chain)
+    matrix(u[later, chain, ], ncol = dim(u)[3L])))
+  res <- log_prob_batch_raw(model, points, TRUE, cores)
+  list(points = t(points), lp = res$lp)
+}
+
+# bridgesampling's log_posterior. `ahead`, from bridge_draws_ahead(), holds
+# values for the points that it expects to be asked for, in order. A call
+# with exactly the next expected point takes its value; any other point is
+# evaluated here, so a different order in bridgesampling costs only time.
+# A point that cannot be evaluated has log density -Inf either way.
+bridge_log_posterior <- function(log_jacobian, ahead = NULL) {
+  next_point <- 1L
+  function(pars, data) {
+    pars <- as.double(pars)
+    if (!is.null(ahead) && next_point <= length(ahead$lp) &&
+        identical(pars, ahead$points[, next_point])) {
+      lp <- ahead$lp[[next_point]]
+      next_point <<- next_point + 1L
+    } else {
+      lp <- tryCatch(.Call("stanli_r_log_prob", data$ptr, pars),
+                     error = function(e) -Inf)
+    }
+    if (is.na(lp)) -Inf else lp + log_jacobian
+  }
 }
 
 #' @rdname stanli-ecosystem

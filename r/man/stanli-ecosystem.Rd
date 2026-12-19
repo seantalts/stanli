@@ -96,5 +96,12 @@ R-hat and effective sample size use [summary.stanli_fit()].
   statements: `~` drops normalizing constants, as in rstan, and the
   estimate is then wrong. It needs the fit's live model, so a fit restored
   with `readRDS()` must be sampled again from a new [stanli_model()].
-  On Windows, `cores` is set to 1.
+  With `cores > 1`, bridgesampling forks this R session with
+  `parallel::mclapply()`. A forked process cannot use threads that the
+  model runs (`threads_per_chain > 1`, `reduce_sum` or
+  `parallel_blas = TRUE`). For such a model, and on Windows, stanli passes
+  `cores = 1` to bridgesampling instead (with a warning on Unix) and
+  evaluates the posterior draws ahead of time with [log_prob_batch()] on
+  `cores` native threads. The estimate is the same as with `cores = 1`,
+  except that with `parallel_blas = TRUE` it can differ by rounding.
 }
