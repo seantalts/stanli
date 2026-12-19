@@ -5,11 +5,8 @@
 
 #include <stan/math/prim/err/check_multiplicable.hpp>
 #include <stan/math/prim/err/check_symmetric.hpp>
-#include <stan/math/prim/fun/crossprod.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
 #include <stan/math/prim/fun/quad_form_sym.hpp>
-#include <stan/math/prim/fun/tcrossprod.hpp>
-#include <stan/math/rev/fun/tcrossprod.hpp>
 
 namespace stanli {
 namespace {
@@ -165,12 +162,17 @@ void crossprod_fwd(KernelCtx& ctx) {
   const CMapM a(ctx.in[0].data, rows, cols);
   MapM(ctx.out.data, cols, cols) = a.transpose() * a;
 }
+// Stan Math's crossprod(A) is tcrossprod(A'), whose reverse pass adds
+// (G + G') A' to the adjoint of A'. The same product, transposed into the
+// adjoint of A; G is not assumed symmetric, so no factor of 1/2.
 void crossprod_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  nary_bwd(ctx, [rows, cols](std::vector<VarV>& xs) {
-    Eigen::Map<VarM> a(xs[0].data(), rows, cols);
-    return stan::math::crossprod(a);
-  });
+  if (rows == 0 || cols == 0) return;
+  const CMapM a(ctx.in[0].data, rows, cols);
+  const CMapM g(ctx.out_adj_vec.data, cols, cols);
+  const Eigen::MatrixXd at_adj = (g + g.transpose()) * a.transpose();
+  MapM(ctx.in_adj[0].data, rows, cols) += at_adj.transpose();
 }
 
 // ---- multiply_lower_tri_self_transpose(L): out = tril(L) * tril(L)' -------

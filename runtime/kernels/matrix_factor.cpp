@@ -7,7 +7,6 @@
 #include <stan/math/prim/fun/inverse.hpp>
 #include <stan/math/prim/fun/inverse_spd.hpp>
 #include <stan/math/prim/fun/log_determinant.hpp>
-#include <stan/math/rev/fun/cholesky_decompose.hpp>
 
 namespace stanli {
 namespace {
@@ -107,14 +106,6 @@ void chol_fwd(KernelCtx& ctx) {
                                    " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
-// Minimal adjoint views let the pinned Stan Math pullbacks operate directly
-// on the saved factor and executor adjoints, with no vari or nested tape.
-struct MatrixAdjointView {
-  MapM storage;
-  Eigen::Index rows() const { return storage.rows(); }
-  Eigen::Index cols() const { return storage.cols(); }
-  MapM& adj() { return storage; }
-};
 // Stan Math's unblocked_cholesky_lambda step for step, with its two working
 // matrices in the scratch arena instead of on the heap.
 void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
@@ -145,6 +136,48 @@ void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
   double* adj = ctx.in_adj[0].data;
   for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
 }
+// Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
+// the Cholesky decomposition", 2016) expression for expression, on the
+// saved factor and the executor's adjoints.
+void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
+  using Eigen::Lower;
+  using Eigen::StrictlyUpper;
+  using Eigen::Upper;
+  const CMapM L_A(ctx.out.data, n, n);
+  Eigen::MatrixXd L_adj = Eigen::MatrixXd::Zero(n, n);
+  L_adj.triangularView<Lower>() = CMapM(ctx.out_adj_vec.data, n, n);
+  const int M_ = static_cast<int>(n);
+  int block_size_ = std::max(M_ / 8, 8);
+  block_size_ = std::min(block_size_, 128);
+  for (int k = M_; k > 0; k -= block_size_) {
+    int j = std::max(0, k - block_size_);
+    auto R = L_A.block(j, 0, k - j, j);
+    auto D = L_A.block(j, j, k - j, k - j).eval();
+    auto B = L_A.block(k, 0, M_ - k, j);
+    auto C = L_A.block(k, j, M_ - k, k - j);
+    auto R_adj = L_adj.block(j, 0, k - j, j);
+    auto D_adj = L_adj.block(j, j, k - j, k - j);
+    auto B_adj = L_adj.block(k, 0, M_ - k, j);
+    auto C_adj = L_adj.block(k, j, M_ - k, k - j);
+    D.transposeInPlace();
+    if (C_adj.size() > 0) {
+      C_adj = D.template triangularView<Upper>()
+                  .solve(C_adj.transpose())
+                  .transpose();
+      B_adj.noalias() -= C_adj * R;
+      D_adj.noalias() -= C_adj.transpose() * C;
+    }
+    D_adj = (D * D_adj.template triangularView<Lower>()).eval();
+    D_adj.template triangularView<StrictlyUpper>() =
+        D_adj.adjoint().template triangularView<StrictlyUpper>();
+    D.template triangularView<Upper>().solveInPlace(D_adj);
+    D.template triangularView<Upper>().solveInPlace(D_adj.transpose());
+    R_adj.noalias() -= C_adj.transpose() * B;
+    R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
+    D_adj.diagonal() *= 0.5;
+  }
+  MapM(ctx.in_adj[0].data, n, n).triangularView<Lower>() += L_adj;
+}
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
@@ -155,10 +188,7 @@ void chol_bwd(KernelCtx& ctx) {
   }
 #endif
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
-  CMapM factor(ctx.out.data, n, n);
-  MatrixAdjointView out{MapM(ctx.out_adj_vec.data, n, n)};
-  MatrixAdjointView in{MapM(ctx.in_adj[0].data, n, n)};
-  stan::math::internal::cholesky_lambda(factor, out, in)();
+  chol_bwd_blocked(ctx, n);
 }
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------

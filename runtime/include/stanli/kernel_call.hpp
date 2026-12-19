@@ -9,8 +9,6 @@
 #include <stanli/callable_transform.hpp>
 #include <stanli/kernel_types.hpp>
 
-#include <stan/math/rev/core/var_value_fwd_declare.hpp>
-
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -39,7 +37,7 @@ struct KernelCall {
 };
 
 // A callable constraint transform. Its kind comes from the same descriptor
-// graph lowering uses; it runs on double and on var.
+// graph lowering uses.
 struct TransformCall {
   CallableTransformKind kind = CallableTransformKind::Ordered;
   TransformDirection direction = TransformDirection::Constrain;
@@ -102,9 +100,6 @@ void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,
               EvalState* state);
 
 void run_transform_call(const TransformCall& tr, double* reg);
-// stan::math::var, which only the definition needs complete.
-void run_transform_call(const TransformCall& tr,
-                        stan::math::var_value<double>* reg);
 
 }  // namespace stanli
 

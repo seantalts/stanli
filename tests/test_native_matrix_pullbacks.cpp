@@ -1253,6 +1253,53 @@ static void inverse_family_case(uint16_t opcode, int n, double cond,
                 fd, fd_rel);
 }
 
+// OP_CROSSPROD's backward against Stan Math's var crossprod on an
+// asymmetric seed, which tells adj(A) = A (G + G') from A (G + G') / 2 and
+// from A G. Square, tall, wide and empty shapes, with an inactive input.
+static void crossprod_case(int rows, int cols, bool exact) {
+  using namespace stanli;
+  Mat a(rows, cols), seed(cols, cols), out(cols, cols);
+  for (int i = 0; i < rows; ++i)
+    for (int j = 0; j < cols; ++j) a(i, j) = std::sin(0.37 * (i + 1) + 0.9 * j);
+  for (int i = 0; i < cols; ++i)
+    for (int j = 0; j < cols; ++j)
+      seed(i, j) = std::cos(0.53 * (i + 2) * (j + 1)) + 0.25 * (i - 2 * j);
+  Mat adj = Mat::Constant(rows, cols, 0.125);
+  int dims[] = {rows, cols};
+  KernelCtx ctx;
+  ctx.n_in = 1;
+  ctx.idata = dims;
+  ctx.n_idata = 2;
+  ctx.in[0] = {a.data(), int64_t{rows} * cols};
+  ctx.in_adj[0] = {adj.data(), int64_t{rows} * cols};
+  ctx.out = {out.data(), int64_t{cols} * cols};
+  ctx.out_adj_vec = {seed.data(), int64_t{cols} * cols};
+  const Kernel& k = *find_kernel(OP_CROSSPROD);
+  k.forward(ctx);
+  k.backward(ctx);
+  stan::math::nested_rev_autodiff scope;
+  Eigen::Matrix<Var, -1, -1> av = a;
+  Eigen::Matrix<Var, -1, -1> prod = stan::math::crossprod(av);
+  Var objective = 0;
+  for (int i = 0; i < cols * cols; ++i)
+    objective += prod.data()[i] * seed.data()[i];
+  stan::math::grad(objective.vi_);
+  for (int i = 0; i < cols * cols; ++i)
+    check(out.data()[i], prod.data()[i].val(), "crossprod value", exact);
+  for (int i = 0; i < rows * cols; ++i)
+    check(adj.data()[i], 0.125 + av.data()[i].adj(), "crossprod adjoint",
+          exact);
+  ctx.in_adj[0].data = nullptr;
+  k.backward(ctx);
+}
+
+static void test_crossprod() {
+  for (auto [r, c] :
+       {std::pair{0, 0}, std::pair{3, 0}, std::pair{0, 3}, std::pair{1, 1},
+        std::pair{3, 3}, std::pair{5, 2}, std::pair{2, 5}, std::pair{40, 17}})
+    crossprod_case(r, c, true);
+}
+
 static void test_inverse_family() {
   using namespace stanli;
   for (uint16_t op : {OP_INVERSE_SPD, OP_INVERSE, OP_LOG_DETERMINANT})
@@ -2078,6 +2125,7 @@ int main(int argc, char** argv) {
   test_matrix_exp_2x2_branches();
   test_matrix_pullback_edges();
   test_inverse_family();
+  test_crossprod();
   std::printf(
       "matrix_exp: max adj rel=%.3e max value rel=%.3e "
       "max kernel fd_rel=%.3e max tape fd_rel=%.3e\n",

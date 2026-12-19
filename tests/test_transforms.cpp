@@ -5,6 +5,7 @@
 
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
+#include <stanli/bound_transform.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/pairwise_sum.hpp>
 
@@ -1202,8 +1203,9 @@ static void test_long_jacobian_sums() {
 
 // A callable bound transform (lower_bound_jacobian, ...) runs on the graph
 // kernel, or through run_transform_call in an island or the interpreter,
-// and both must give the same bits: the values, the log Jacobian and, on
-// vars, the adjoints of x and of each bound. The cases cover a scalar and a
+// and both must give the same bits: the values and the log Jacobian. The
+// kernels' adjoints are checked against Stan Math by run_case and
+// run_bound_case. The cases cover a scalar and a
 // container longer than kPairwiseBlock, shared and per-element bounds,
 // bounds -c and c, values near zero and both tails.
 struct PathCase {
@@ -1214,7 +1216,6 @@ struct PathCase {
 
 static void check_paths(const PathCase& c) {
   using namespace stanli;
-  using stan::math::var;
   const int64_t n = static_cast<int64_t>(c.x.size());
   const bool two = c.kind == CallableTransformKind::LowerUpper ||
                    c.kind == CallableTransformKind::OffsetMultiplier;
@@ -1223,13 +1224,8 @@ static void check_paths(const PathCase& c) {
       : c.kind == CallableTransformKind::Upper      ? OP_CONSTRAIN_UPPER
       : c.kind == CallableTransformKind::LowerUpper ? OP_CONSTRAIN_LU
                                                     : OP_CONSTRAIN_OFFSET_MULT;
-  std::vector<double> dout(n);
-  for (int64_t i = 0; i < n; ++i) dout[i] = 0.75 + 0.125 * double(i % 5);
-  const double jac_adj = 1.0;
   // The graph kernel.
   std::vector<double> x = c.x, b1 = c.b1, b2 = c.b2, out(n), scratch(n + 1);
-  std::vector<double> x_adj(n, 0.0), b1_adj(b1.size(), 0.0),
-      b2_adj(b2.size(), 0.0);
   double jac = 0.0;
   KernelCtx ctx;
   ctx.n_in = two ? 3 : 2;
@@ -1241,12 +1237,6 @@ static void check_paths(const PathCase& c) {
   ctx.scratch = scratch.data();
   const Kernel& k = *find_kernel(opcode);
   k.forward(ctx);
-  ctx.in_adj[0] = {x_adj.data(), n};
-  ctx.in_adj[1] = {b1_adj.data(), static_cast<int64_t>(b1.size())};
-  ctx.in_adj[2] = {b2_adj.data(), static_cast<int64_t>(b2.size())};
-  ctx.out_adj_vec = {dout.data(), n};
-  ctx.out2_adj = jac_adj;
-  k.backward(ctx);
   // The register program: x, the bounds, the result and the Jacobian in one
   // register file.
   TransformCall tr;
@@ -1277,29 +1267,6 @@ static void check_paths(const PathCase& c) {
     expect_eq(tag + " double value " + std::to_string(i), dreg[tr.out + i],
               out[i]);
   expect_eq(tag + " double jacobian", dreg[tr.jac], jac);
-  {
-    stan::math::nested_rev_autodiff nested;
-    std::vector<var> vreg(tr.jac + 1, var(0.0));
-    fill(vreg.data());
-    run_transform_call(tr, vreg.data());
-    var objective = jac_adj * vreg[tr.jac];
-    for (int64_t i = 0; i < n; ++i)
-      objective = objective + dout[i] * vreg[tr.out + i];
-    objective.grad();
-    for (int64_t i = 0; i < n; ++i) {
-      expect_eq(tag + " var value " + std::to_string(i), vreg[tr.out + i].val(),
-                out[i]);
-      expect_eq(tag + " var x adjoint " + std::to_string(i), vreg[i].adj(),
-                x_adj[i]);
-    }
-    expect_eq(tag + " var jacobian", vreg[tr.jac].val(), jac);
-    for (int32_t i = 0; i < nb1; ++i)
-      expect_eq(tag + " var bound adjoint " + std::to_string(i),
-                vreg[tr.in[1] + i].adj(), b1_adj[i]);
-    for (int32_t i = 0; i < nb2; ++i)
-      expect_eq(tag + " var second bound adjoint " + std::to_string(i),
-                vreg[tr.in[2] + i].adj(), b2_adj[i]);
-  }
 }
 
 // free_leaf_shape against the sizes that Stan Math's *_free functions take.
@@ -1485,6 +1452,28 @@ static void test_free_structured_kernel_sizes() {
   }
 }
 
+// The structured branch of run_transform_call, on Stan Math's vars: the
+// shared transform code (bound_transform.hpp) taped by Stan Math, as an
+// oracle for the structured kernels' hand-written adjoints.
+static void structured_transform_var(const stanli::TransformCall& tr,
+                                     stan::math::var* reg) {
+  using namespace stanli;
+  structured::Shape s;
+  s.batch = tr.batch;
+  s.in_rows = tr.in_rows;
+  s.in_cols = tr.in_cols;
+  s.out_rows = tr.out_rows;
+  s.out_cols = tr.out_cols;
+  s.inner_in = tr.inner_raw;
+  s.is_matrix = tr.matrix;
+  stan::math::var lp = 0.0;
+  if (tr.direction == TransformDirection::Unconstrain)
+    structured::unconstrain_span(tr.kind, s, reg + tr.in[0], reg + tr.out);
+  else
+    structured::constrain_span(tr.kind, s, reg + tr.in[0], reg + tr.out, lp);
+  reg[tr.jac] = lp;
+}
+
 // Verify OP_FREE_STRUCTURED (all 12 structured transforms, plus SumToZeroMat)
 // forward + backward gradients + edge cases, and OP_CONSTRAIN_SUM_TO_ZERO_MAT
 // through the unified structured transform helper.
@@ -1645,7 +1634,7 @@ static void test_structured_free_kernel() {
     ck.forward(con_ctx);
 
     // For SumToZeroMat, also verify constrain backward gradients against
-    // run_transform_call(var*) and confirm non-finite out2_adj is ignored.
+    // Stan Math's vars and confirm non-finite out2_adj is ignored.
     if (c.kind == K::SumToZero && c.in_cols != 0) {
       expect_eq("sum_to_zero_mat jac is 0", jac, 0.0);
       std::vector<double> dout(static_cast<size_t>(con_len));
@@ -1676,7 +1665,7 @@ static void test_structured_free_kernel() {
       std::vector<var> vreg(static_cast<size_t>(ctr.jac + 1), var(0.0));
       for (int i = 0; i < free_len; ++i)
         vreg[static_cast<size_t>(i)] = c.raw[static_cast<size_t>(i)];
-      run_transform_call(ctr, vreg.data());
+      structured_transform_var(ctr, vreg.data());
       var obj = 0.0;
       for (int i = 0; i < con_len; ++i)
         obj += dout[static_cast<size_t>(i)] *
@@ -1743,7 +1732,8 @@ static void test_structured_free_kernel() {
     free_k.forward(fctx);
     free_k.backward(fctx);
 
-    // 3. Compare against run_transform_call (double and var) and round-trip.
+    // 3. Compare against run_transform_call and Stan Math's vars, and
+    // round-trip.
     TransformCall ftr;
     ftr.kind = c.kind;
     ftr.direction = TransformDirection::Unconstrain;
@@ -1782,7 +1772,7 @@ static void test_structured_free_kernel() {
       std::vector<var> vreg(static_cast<size_t>(ftr.jac + 1), var(0.0));
       for (int i = 0; i < con_len; ++i)
         vreg[static_cast<size_t>(i)] = con[static_cast<size_t>(i)];
-      run_transform_call(ftr, vreg.data());
+      structured_transform_var(ftr, vreg.data());
       var obj = 0.0;
       for (int i = 0; i < free_len; ++i)
         obj += seed[static_cast<size_t>(i)] *
@@ -1833,8 +1823,8 @@ static void test_structured_free_kernel() {
   }
 
   // Edge case: 1x3 and 3x1 SumToZero matrix have empty raw input (0x2 / 2x0).
-  // Verify graph kernel AND callable double/var paths fill all 3 zeros with no
-  // OOB read from Stan Math rev 1x1 empty-input return.
+  // Verify the graph kernel, the callable path and Stan Math's vars fill all 3
+  // zeros with no OOB read from Stan Math rev 1x1 empty-input return.
   for (const auto& rc : std::vector<std::pair<int, int>>{{1, 3}, {3, 1}}) {
     const int R = rc.first, C = rc.second;
     const std::string tag =
@@ -1883,7 +1873,7 @@ static void test_structured_free_kernel() {
     {
       stan::math::nested_rev_autodiff nested;
       std::vector<var> vreg(static_cast<size_t>(tr.jac + 1), var(1.0));
-      run_transform_call(tr, vreg.data());
+      structured_transform_var(tr, vreg.data());
       expect_eq(tag + " var jac", vreg[static_cast<size_t>(tr.jac)].val(), 0.0);
       for (int i = 0; i < R * C; ++i)
         expect_eq(tag + " var out " + std::to_string(i),

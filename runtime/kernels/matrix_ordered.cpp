@@ -19,10 +19,6 @@
 #include <stan/math/prim/prob/ordered_logistic_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_probit_lpmf.hpp>
 #include <stan/math/prim/prob/std_normal_lcdf.hpp>
-#include <stan/math/rev/fun/log_diff_exp.hpp>
-#include <stan/math/rev/fun/value_of_rec.hpp>
-#include <stan/math/rev/functor/operands_and_partials.hpp>
-#include <stan/math/rev/functor/partials_propagator.hpp>
 #include "std_normal_lcdf.hpp"
 
 namespace stanli {
