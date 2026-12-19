@@ -107,6 +107,20 @@ class RenderTests(unittest.TestCase):
                      if e.get("class") == "loss" and e.get("rx") == "1"]
         self.assertEqual(len(loss_bars), 1)
 
+    def test_hours_keep_one_decimal_below_100h(self):
+        # A summed total keeps the precision of its parts: 5.5h + 19.3h
+        # renders as 24.8h, not 25h.
+        hour = 3600
+        self.assertEqual(charts.format_duration(5.5 * hour), "5.5h")
+        self.assertEqual(charts.format_duration(19.3 * hour), "19.3h")
+        self.assertEqual(charts.format_duration(24.8 * hour), "24.8h")
+        self.assertEqual(charts.format_duration(36.3 * hour), "36.3h")
+        self.assertEqual(charts.format_duration(24.8 * hour, signed=True),
+                         "+24.8h")
+        self.assertEqual(charts.format_duration(99.94 * hour), "99.9h")
+        self.assertEqual(charts.format_duration(123.4 * hour), "123h")
+        self.assertEqual(charts.format_duration(25 * hour, tick=True), "25h")
+
     def test_by_category_orders_rows_by_median(self):
         text = self.out["benchmark-by-category.svg"]
         self.assertLess(text.index("GLMs"), text.index("ODEs and solvers"))
