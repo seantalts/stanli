@@ -14,8 +14,15 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from . import _abi, _lib, _dptr, _as_aligned_f64
-from . import _experimental, _LAPLACE_WHITENING_ADVICE, _resolve_seed
+from . import _abi
+from ._runtime import (
+    _LAPLACE_WHITENING_ADVICE,
+    _as_aligned_f64,
+    _dptr,
+    _experimental,
+    _lib,
+    _resolve_seed,
+)
 
 _REPAIRS = {"abs": _abi.STANLI_WHITEN_REPAIR_ABS,
             "abs_dense": _abi.STANLI_WHITEN_REPAIR_ABS_DENSE,

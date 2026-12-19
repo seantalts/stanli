@@ -4,7 +4,10 @@ from collections.abc import Mapping
 
 import numpy as np
 
-from . import _abi, _lib, _native_output, _resolve_program
+from . import _abi
+from ._compile import _resolve_program
+from ._output import _native_output
+from ._runtime import _lib
 
 
 _INT_MIN = np.iinfo(np.intc).min
