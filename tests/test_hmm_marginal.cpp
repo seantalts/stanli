@@ -95,7 +95,7 @@ HmmCase make_random_hmm(int K, int T, uint64_t seed, double lo_min = -4.0,
 
 void run_oracle_check(const std::string& name, const HmmCase& c,
                       unsigned active_mask, double out_adj,
-                      bool values_only_first = false) {
+                      bool values_only_first = false, bool no_scratch = false) {
   using namespace stanli;
   const Kernel* k = find_kernel(OP_HMM_MARGINAL);
   expect_true(name + ": kernel registered", k != nullptr);
@@ -132,7 +132,7 @@ void run_oracle_check(const std::string& name, const HmmCase& c,
   ctx.in[1] = {G.data(), c.K * c.K};
   ctx.in[2] = {r.data(), c.K};
   ctx.out = {&out_val, 1};
-  ctx.scratch = scratch.empty() ? nullptr : scratch.data();
+  ctx.scratch = scratch.empty() || no_scratch ? nullptr : scratch.data();
   ctx.in_adj[0] = {(active_mask & 1u) ? d_lo.data() : nullptr, c.K * c.T};
   ctx.in_adj[1] = {(active_mask & 2u) ? d_G.data() : nullptr, c.K * c.K};
   ctx.in_adj[2] = {(active_mask & 4u) ? d_r.data() : nullptr, c.K};
@@ -365,6 +365,18 @@ void test_extreme_and_nonfinite() {
     HmmCase c = make_random_hmm(3, 10, 512, -3.0, 0.0);
     c.Gamma = {0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0};
     run_oracle_check("permutation_gamma", c, 7u, 1.0);
+  }
+
+  // Without scratch the forward keeps no alphas, so the backward recomputes
+  // them: one step, several steps, and each argument alone.
+  {
+    for (int T : {1, 2, 6}) {
+      const HmmCase c = make_random_hmm(3, T, 600 + T, -3.0, 0.0);
+      for (unsigned mask : {1u, 2u, 4u, 7u})
+        run_oracle_check("no_scratch T=" + std::to_string(T) +
+                             " mask=" + std::to_string(mask),
+                         c, mask, -0.75, false, true);
+    }
   }
 }
 

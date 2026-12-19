@@ -77,9 +77,6 @@ def main() -> int:
     parser.add_argument("case", type=pathlib.Path)
     parser.add_argument("stanli_check", type=pathlib.Path)
     parser.add_argument("--discover", action="store_true")
-    parser.add_argument("--interp", action="store_true",
-                        help="run the whole model through the MIR "
-                        "interpreter (stanli_check --interp)")
     args = parser.parse_args()
 
     try:
@@ -118,8 +115,6 @@ def main() -> int:
         source.write_text(source_text, encoding="utf-8")
         data_path.write_text(json.dumps(data), encoding="utf-8")
         command = [str(args.stanli_check), str(source), str(data_path)]
-        if args.interp:
-            command.append("--interp")
         if want_names is not None:
             command.append("--wa-values")
         try:

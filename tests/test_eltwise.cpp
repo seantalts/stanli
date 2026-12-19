@@ -1458,6 +1458,53 @@ int main() {
       expect_eq_or_both_nan("prod bwd 0-len untouched", dummy, 1.0);
     }
 
+    // The fallback's adjoints with no, one and two zeros, by hand. An
+    // infinite seed or a partial product that overflows refuses the guarded
+    // paths, and the fallback forms the tape's products: prefix p and a
+    // suffix s that starts at the seed, adj[i] = s * p[i - 1] from the right
+    // and adj[0] = the final s.
+    {
+      struct Named {
+        const char* name;
+        std::vector<double> x;
+        double dout;
+        std::vector<double> want;
+      };
+      const std::vector<Named> named = {
+          // p = {2, 6, 24}: every product is inf times a finite nonzero.
+          {"no zero, inf seed", {2.0, 3.0, 4.0}, inf, {inf, inf, inf}},
+          // p = {2, 0, 0}: adj[2] = inf * 0, then s = inf * 3, adj[1] =
+          // inf * 2, then s = inf * 0 = NaN reaches adj[0].
+          {"one zero, inf seed", {2.0, 0.0, 3.0}, inf, {nan, inf, nan}},
+          // p = {0, 0, 0}: adj[2] = inf * 0, and every later s is NaN.
+          {"two zeros, inf seed", {0.0, 2.0, 0.0}, inf, {nan, nan, nan}},
+          // p = {1e200, inf, inf * 0}: adj[2] = 1 * inf, then s = 0.
+          {"overflow before a zero", {1e200, 1e200, 0.0}, 1.0, {0.0, 0.0, inf}},
+          // p = {1e200, -0, -0, -0}: adj[3] and adj[2] are 0, s overflows
+          // to -inf, adj[1] = -inf * 1e200, and s = -inf * -0 = NaN.
+          {"signed zero, overflow after it",
+           {1e200, -0.0, 1e200, 1e200},
+           -2.0,
+           {nan, -inf, 0.0, 0.0}},
+      };
+      for (const Named& c : named) {
+        std::vector<double> got(c.x.size(), 0.0);
+        KernelCtx ctx;
+        ctx.n_in = 1;
+        ctx.in[0] = Desc{const_cast<double*>(c.x.data()), (int64_t)c.x.size()};
+        ctx.in_adj[0] = Desc{got.data(), (int64_t)got.size()};
+        ctx.out_adj = c.dout;
+        prod_k.backward(ctx);
+        const auto want = prod_oracle(c.x, c.dout, 1);
+        for (size_t i = 0; i < c.x.size(); ++i) {
+          const std::string tag = std::string("prod bwd fallback ") + c.name +
+                                  " i=" + std::to_string(i);
+          expect_eq_or_both_nan(tag, got[i], c.want[i]);
+          expect_eq_or_both_nan(tag + " vs Stan Math", got[i], want[i]);
+        }
+      }
+    }
+
     std::vector<std::vector<double>> bwd_cases = {
         {0.5},
         {0.0},

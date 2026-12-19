@@ -1,7 +1,7 @@
 #include "hmm_marginal.hpp"
 
-#include <stanli/legacy.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/err/check_consistent_size.hpp>
@@ -10,10 +10,6 @@
 #include <stan/math/prim/functor/operands_and_partials.hpp>
 #include <stan/math/prim/functor/partials_propagator.hpp>
 #include <stan/math/prim/prob/hmm_marginal.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/functor/operands_and_partials.hpp>
-#include <stan/math/rev/functor/partials_propagator.hpp>
-#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +21,6 @@
 namespace stanli {
 namespace {
 
-using stan::math::var;
 using CMapMat = Eigen::Map<const Eigen::MatrixXd>;
 using CMapVec = Eigen::Map<const Eigen::VectorXd>;
 
@@ -49,15 +44,90 @@ void hmm_marginal_fwd_fallback(KernelCtx& ctx, int64_t states, int64_t steps) {
   ctx.out.data[0] = stan::math::hmm_marginal(log_omega, Gamma, rho);
 }
 
+// Stan Math's partials for hmm_marginal (prim/prob/hmm_marginal.hpp) in
+// double, expression for expression, for the inputs that the cached backward
+// below refuses: no forward cache, a forward that fell back, a non-finite
+// seed, or one step whose likelihood is not a normal number. Each adjoint
+// gains the seed times its partial, as on Stan Math's tape. The emission
+// exponentials are scalar std::exp, as Stan Math takes them from vars.
 void hmm_marginal_bwd_fallback(KernelCtx& ctx) {
+  using Mat = Eigen::MatrixXd;
+  using Vec = Eigen::VectorXd;
   const int64_t states = ctx.idata[0];
   const int64_t steps = ctx.idata[1];
-  nary_bwd(ctx, [states, steps](auto& xs) {
-    using Mat = Eigen::Matrix<var, -1, -1>;
-    return stan::math::hmm_marginal(
-        Eigen::Map<Mat>(xs[0].data(), states, steps),
-        Eigen::Map<Mat>(xs[1].data(), states, states), xs[2]);
-  });
+  // The forward rejects these before any backward runs.
+  if (states <= 0 || steps <= 0)
+    throw std::invalid_argument("hmm_marginal: invalid op metadata");
+  const Mat Gamma_val = CMapMat(ctx.in[1].data, states, states);
+  const Vec rho_val = CMapVec(ctx.in[2].data, states);
+  const int n_transitions = static_cast<int>(steps) - 1;
+
+  Mat omegas(states, steps);
+  for (int64_t i = 0; i < states * steps; ++i)
+    omegas.data()[i] = std::exp(ctx.in[0].data[i]);
+  Mat alphas(states, n_transitions + 1);
+  Vec alpha_log_norms(n_transitions + 1);
+  double norm_norm = 0.0;
+  const double log_marginal_density = stan::math::hmm_marginal_val(
+      omegas, Gamma_val, rho_val, alphas, alpha_log_norms, norm_norm);
+  const double unnormed_marginal = alphas.col(n_transitions).sum();
+
+  std::vector<Vec> kappa(static_cast<size_t>(n_transitions));
+  Vec kappa_log_norms(n_transitions);
+  std::vector<double> grad_corr(static_cast<size_t>(n_transitions), 0.0);
+  if (n_transitions > 0) {
+    kappa[n_transitions - 1] = Vec::Ones(states);
+    kappa_log_norms(n_transitions - 1) = 0;
+    grad_corr[n_transitions - 1] =
+        std::exp(alpha_log_norms(n_transitions - 1) - norm_norm);
+  }
+  for (int n = n_transitions - 1; n-- > 0;) {
+    kappa[n] = Gamma_val * (omegas.col(n + 2).cwiseProduct(kappa[n + 1]));
+    const double norm = kappa[n].maxCoeff();
+    kappa[n] /= norm;
+    kappa_log_norms[n] = std::log(norm) + kappa_log_norms[n + 1];
+    grad_corr[n] =
+        std::exp(alpha_log_norms[n] + kappa_log_norms[n] - norm_norm);
+  }
+
+  const double out_adj = ctx.out_adj;
+  const auto accumulate = [out_adj](double* adj, const auto& partials) {
+    for (Eigen::Index i = 0; i < partials.size(); ++i)
+      adj[i] += out_adj * partials.data()[i];
+  };
+  if (ctx.in_adj[1].data) {
+    Mat partials = Mat::Zero(states, states);
+    for (int n = n_transitions - 1; n >= 0; --n) {
+      partials += grad_corr[n] * alphas.col(n) *
+                  kappa[n].cwiseProduct(omegas.col(n + 1)).transpose() /
+                  unnormed_marginal;
+    }
+    accumulate(ctx.in_adj[1].data, partials);
+  }
+  if (!ctx.in_adj[0].data && !ctx.in_adj[2].data) return;
+  Mat log_omega_partials;
+  Vec rho_partials;
+  if (n_transitions == 0) {
+    log_omega_partials =
+        omegas.cwiseProduct(rho_val) / std::exp(log_marginal_density);
+    rho_partials = omegas.col(0) / std::exp(log_marginal_density);
+  } else {
+    const double grad_corr_boundary = std::exp(kappa_log_norms(0) - norm_norm);
+    const Vec C = Gamma_val * omegas.col(1).cwiseProduct(kappa[0]);
+    Mat log_omega_jacad = Mat::Zero(states, n_transitions + 1);
+    for (int n = n_transitions - 1; n >= 0; --n) {
+      log_omega_jacad.col(n + 1) =
+          grad_corr[n] *
+          kappa[n].cwiseProduct(Gamma_val.transpose() * alphas.col(n));
+    }
+    log_omega_jacad.col(0) = grad_corr_boundary * C.cwiseProduct(rho_val);
+    log_omega_partials =
+        log_omega_jacad.cwiseProduct(omegas / unnormed_marginal);
+    rho_partials =
+        grad_corr_boundary * C.cwiseProduct(omegas.col(0)) / unnormed_marginal;
+  }
+  if (ctx.in_adj[0].data) accumulate(ctx.in_adj[0].data, log_omega_partials);
+  if (ctx.in_adj[2].data) accumulate(ctx.in_adj[2].data, rho_partials);
 }
 
 inline double max_coeff(const double* v, int64_t n) {

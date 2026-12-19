@@ -29,6 +29,9 @@ using MatV = Eigen::Matrix<Var, Eigen::Dynamic, Eigen::Dynamic>;
 using VecV = Eigen::Matrix<Var, Eigen::Dynamic, 1>;
 
 constexpr double kAdjSeed = 0.125;
+// Adjoints for which Stan Math's tape gives NaN under a non-finite seed and
+// the reference is the seed times the gradient (check_differential).
+int g_seed_nan_excused = 0;
 
 void check_close(const std::string& tag, double got, double want,
                  double tol = 1e-11) {
@@ -228,7 +231,8 @@ void check_packed_adjoints(const DlmInputs& d, const std::vector<double>& got,
 
 void check_differential(const DlmInputs& d, bool propto, bool active_flag,
                         bool y_active, bool packed_active, double out_adj,
-                        const std::string& label, double grad_tol = 1e-11) {
+                        const std::string& label, double grad_tol = 1e-11,
+                        bool no_scratch = false) {
   using namespace stanli;
   const Kernel* k = find_kernel(OP_GAUSSIAN_DLM_OBS_LPDF);
   if (!k) {
@@ -263,7 +267,7 @@ void check_differential(const DlmInputs& d, bool propto, bool active_flag,
                static_cast<int64_t>(packed.size())};
   ctx.out = {&out, 1};
   ctx.variant = variant;
-  ctx.scratch = scratch.empty() ? nullptr : scratch.data();
+  ctx.scratch = scratch.empty() || no_scratch ? nullptr : scratch.data();
   ctx.idata = idata;
   ctx.n_idata = 4;
   ctx.in_adj[0] = {y_active && !y_buf.empty() ? y_adj.data() : nullptr,
@@ -308,7 +312,28 @@ void check_differential(const DlmInputs& d, bool propto, bool active_flag,
     return;
   }
 
-  const OracleResult oracle = run_stan_oracle(d, propto, out_adj);
+  OracleResult oracle = run_stan_oracle(d, propto, out_adj);
+  // One exception for a non-finite seed. Stan Math's tape carries an
+  // infinite seed through its intermediate sums, where it can meet another
+  // infinity and give NaN for an adjoint whose gradient is finite and
+  // nonzero. The kernel multiplies the gradient by the seed, so there the
+  // reference is the seed times Stan Math's gradient at seed 1. Everywhere
+  // else the reference is Stan Math's tape.
+  if (!std::isfinite(out_adj)) {
+    const OracleResult unit = run_stan_oracle(d, propto, 1.0);
+    const auto excuse = [&](std::vector<double>& want,
+                            const std::vector<double>& grad) {
+      for (size_t i = 0; i < want.size(); ++i) {
+        const double scaled = out_adj * grad[i];
+        if (std::isnan(want[i]) && !std::isnan(scaled)) {
+          want[i] = scaled;
+          ++g_seed_nan_excused;
+        }
+      }
+    };
+    excuse(oracle.y_adj, unit.y_adj);
+    excuse(oracle.packed_adj, unit.packed_adj);
+  }
   check_close(label + " lp", out, oracle.lp, 1e-12);
   if (y_active) {
     for (size_t i = 0; i < y_adj.size(); ++i) {
@@ -405,7 +430,7 @@ void test_differential_grid() {
         v_matrix ? "psd_W0_C0_0_1x1_matV" : "psd_W0_C0_0_1x1_vecV");
   }
 
-  // Non-finite out_adj (NaN and +Inf) must match Stan Math fallback.
+  // Non-finite out_adj (NaN and +Inf) against Stan Math's tape.
   for (bool v_matrix : {true, false}) {
     const DlmInputs d = make_random_inputs(2, 3, 2, v_matrix, 7777);
     check_differential(d, false, false, true, true,
@@ -414,6 +439,31 @@ void test_differential_grid() {
     check_differential(d, false, false, true, true,
                        std::numeric_limits<double>::infinity(),
                        v_matrix ? "inf_adj_matV" : "inf_adj_vecV");
+  }
+
+  // Without scratch the forward stashes nothing, so the backward replays it.
+  // Every specialized shape, matrix and vector V, finite and NaN seeds.
+  {
+    struct NoScratch {
+      int r, T, n;
+    };
+    for (const NoScratch s :
+         {NoScratch{1, 4, 1}, NoScratch{1, 4, 2}, NoScratch{2, 3, 2},
+          NoScratch{3, 3, 3}, NoScratch{2, 4, 3}, NoScratch{3, 2, 1}}) {
+      for (bool v_matrix : {true, false}) {
+        const DlmInputs d =
+            make_random_inputs(s.r, s.T, s.n, v_matrix, 7100 + s.r * 10 + s.n);
+        const std::string tag = "no_scratch r" + std::to_string(s.r) + "n" +
+                                std::to_string(s.n) +
+                                (v_matrix ? "_matV" : "_vecV");
+        check_differential(d, false, false, true, true, -0.6, tag, 1e-11, true);
+        check_differential(d, true, true, true, true, 1.0, tag + "_propto",
+                           1e-11, true);
+        check_differential(d, false, false, true, true,
+                           std::numeric_limits<double>::quiet_NaN(),
+                           tag + "_nan_adj", 1e-11, true);
+      }
+    }
   }
 
   // Vector V where Q0 > 0 at i=0, then C collapses to 0 so Q=0 at i=1
@@ -884,5 +934,9 @@ int main() {
   test_zero_len_and_errors();
   test_executor_reuse_and_threads();
   test_program_call_var_replay();
+  std::printf(
+      "test_dlm_obs: %d adjoints take seed times gradient where "
+      "Stan Math's tape gives NaN\n",
+      g_seed_nan_excused);
   return finish("test_dlm_obs");
 }

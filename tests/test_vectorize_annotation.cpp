@@ -6,24 +6,25 @@
 // ctest runs this file with the interpreter (test_vectorize_annotation)
 // and with every program on the JIT (test_vectorize_annotation_jit), both
 // with STANLI_VERIFY_IR=1. engines_match compiles each model once per
-// engine in one process and compares the bits. The MIR interpreter
-// (tools/interp_oracle.hpp) gives a third value for each log density.
+// engine in one process and compares the bits.
 
 #include "expect.hpp"
 #include "env_helpers.hpp"
-
-#include "../tools/interp_oracle.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace stanli;
@@ -104,14 +105,6 @@ Run run(const std::string& name, const std::string& src,
   return gradient(compile_source(name, src, data_json).program, q);
 }
 
-// The log density through the MIR interpreter.
-double interp_lp(const std::string& name, const std::string& src,
-                 const std::string& data_json, const std::vector<double>& q) {
-  const auto m =
-      oracle::prepare(stanc(name, src), DataMap::from_json(data_json), 1);
-  return oracle::log_density(*m, q);
-}
-
 void near(const std::string& what, double got, double want,
           double rel = 1e-13) {
   const double tol = rel * std::max(1.0, std::fabs(want));
@@ -188,8 +181,6 @@ model {
   const Run r = run("density_sum", model, kNormalData, {mu});
   near("density sum: log density", r.lp, lp);
   near("density sum: gradient", r.grad[0], g);
-  near("density sum: MIR interpreter",
-       interp_lp("density_sum", model, kNormalData, {mu}), lp);
 }
 
 // `~` and _lupdf drop the terms that read no parameter and cannot throw.
@@ -217,11 +208,7 @@ parameters { real mu; }
         {"lupdf", lupdf}}) {
     const Run r = run(name, src, data, {mu});
     same(name + ": drops exactly N * c", r.lp - lp_full, 4 * 0.75);
-    same(name + ": MIR interpreter agrees", interp_lp(name, src, data, {mu}),
-         r.lp);
   }
-  same("full: MIR interpreter agrees", interp_lp("full", full, data, {mu}),
-       lp_full);
   // With c a parameter nothing is dropped.
   const std::string active = R"(
 functions {
@@ -237,8 +224,6 @@ model { y ~ q(mu, c); }
   const char* adata = R"({"N": 4, "y": [0.5, -1.25, 2, 0.75]})";
   const Run r = run("active", active, adata, {mu, 0.75});
   same("active c: nothing dropped", r.lp, lp_full);
-  same("active c: MIR interpreter agrees",
-       interp_lp("active", active, adata, {mu, 0.75}), lp_full);
 }
 
 // The normal density with data sigma: `~` drops log(sigma) and the
@@ -260,14 +245,9 @@ parameters { real mu; }
   near("normal ~: the dropped constants", t.lp - f.lp,
        4 * (std::log(s) + 0.5 * std::log(2 * M_PI)), 1e-14);
   same("normal ~: same gradient", t.grad[0], f.grad[0]);
-  near("normal ~: MIR interpreter",
-       interp_lp("tilde", tilde, kNormalData, {mu}), t.lp);
   const char* bad = R"({"N": 4, "y": [0.5, -1.25, 2, 0.75], "s": -1})";
   expect_contains("normal ~: the support check rejects",
                   error_of([&] { (void)run("tilde", tilde, bad, {mu}); }),
-                  "sigma must be positive");
-  expect_contains("normal ~: MIR interpreter rejects",
-                  error_of([&] { (void)interp_lp("tilde", tilde, bad, {mu}); }),
                   "sigma must be positive");
 }
 
@@ -290,14 +270,9 @@ model { y ~ r(mu, c); }
   const char* bad = R"({"N": 2, "y": [1, 2], "c": 2})";
   const double mu = 0.5;
   same("log1m's value dropped", run("keep", src, good, {mu}).lp, -2.5);
-  same("log1m's value dropped in the MIR interpreter",
-       interp_lp("keep", src, good, {mu}), -2.5);
   expect_contains("log1m rejects",
                   error_of([&] { (void)run("keep", src, bad, {mu}); }),
                   "log1m");
-  expect_true(
-      "log1m rejects in the MIR interpreter",
-      !error_of([&] { (void)interp_lp("keep", src, bad, {mu}); }).empty());
 }
 
 // A density whose element calls return -inf for out-of-support data under
@@ -326,7 +301,7 @@ model { y ~ e(lambda); }
 
 // Cases from review. For each density body: under propto, the log density
 // differs from the unnormalized one by the same constant at two parameter
-// values, and the MIR interpreter gives the lowering's value.
+// values.
 void propto_review_cases() {
   struct Case {
     std::string name, body;
@@ -363,10 +338,7 @@ void propto_review_cases() {
       const std::string at = c.name + " at mu = " + std::to_string(mu);
       const double t = run("tilde", tilde, data, {mu}).lp;
       offset[i++] = t - run("full", full, data, {mu}).lp;
-      same(at + ": MIR interpreter", interp_lp("tilde", tilde, data, {mu}), t);
-      same(at + ": nested, MIR interpreter",
-           interp_lp("nested", nested, data, {mu}),
-           run("nested", nested, data, {mu}).lp);
+      near(at + ": nested", run("nested", nested, data, {mu}).lp, mu * t);
     }
     same(c.name + ": a constant difference", offset[0], offset[1]);
   }
@@ -407,10 +379,6 @@ model { y ~ d(mu, c); }
   expect_contains("guard on an accumulator",
                   error_of([&] { (void)run("guard", guard, gdata, {0.1}); }),
                   "z must not be positive");
-  expect_contains("guard on an accumulator: MIR interpreter", error_of([&] {
-                    (void)interp_lp("guard", guard, gdata, {0.1});
-                  }),
-                  "z must not be positive");
   const std::string div = R"(
 functions {
   @vectorize
@@ -420,15 +388,9 @@ data { int n; }
 parameters { real mu; }
 model { 0 ~ d(mu, n); }
 )";
-  for (const bool interp : {false, true})
-    expect_true(std::string("integer division by zero rejects") +
-                    (interp ? ": MIR interpreter" : ""),
-                !error_of([&] {
-                   if (interp)
-                     (void)interp_lp("div", div, R"({"n": 0})", {0.1});
-                   else
-                     (void)run("div", div, R"({"n": 0})", {0.1});
-                 }).empty());
+  expect_true(
+      "integer division by zero rejects",
+      !error_of([&] { (void)run("div", div, R"({"n": 0})", {0.1}); }).empty());
   // A data variable named like a generated local.
   const std::string clash = R"(
 functions {
@@ -457,8 +419,6 @@ model { target += d_lpmf(y | n__0, mu) + 0 * n_0; }
   const Run m = run("many", many, "{}", {0.1});
   near("33 arguments", m.lp, -0.01);
   near("33 arguments: gradient", m.grad[0], -0.2);
-  near("33 arguments: MIR interpreter", interp_lp("many", many, "{}", {0.1}),
-       -0.01);
 }
 
 // Matching sizes are checked on each engine with Stan's message.
@@ -474,9 +434,6 @@ model { target += my_normal_lpdf(y | mu, s); }
       "the same size.";
   expect_contains("density sizes",
                   error_of([&] { (void)run("sizes", src, data, {0.5}); }),
-                  want);
-  expect_contains("density sizes in the MIR interpreter",
-                  error_of([&] { (void)interp_lp("sizes", src, data, {0.5}); }),
                   want);
   const std::string bsrc = R"(
 functions {
@@ -772,8 +729,6 @@ model {
   // lgamma(k + 1) stays: lgamma(3) = log(2) for k = 2.
   lp -= std::log(2.0);
   near("control flow", run("cf", src, data, {0.25}).lp, lp, 1e-12);
-  near("control flow: MIR interpreter", interp_lp("cf", src, data, {0.25}), lp,
-       1e-12);
 }
 
 // A branch on a parameter keeps the data terms on both of its arms:
@@ -797,9 +752,6 @@ parameters { real mu; }
     const std::string at = " at mu = " + std::to_string(mu);
     same("parameter branch" + at, run("tilde", tilde, data, {mu}).lp,
          run("full", full, data, {mu}).lp);
-    same("parameter branch: MIR interpreter" + at,
-         interp_lp("tilde", tilde, data, {mu}),
-         interp_lp("full", full, data, {mu}));
   }
 }
 

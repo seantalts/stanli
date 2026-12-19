@@ -24,21 +24,6 @@
 #include <stan/math/prim/fun/value_of.hpp>
 #include <stan/math/prim/fun/value_of_rec.hpp>
 #include <stan/math/prim/functor/apply_scalar_unary.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/fun/abs.hpp>
-#include <stan/math/rev/fun/atanh.hpp>
-#include <stan/math/rev/fun/exp.hpp>
-#include <stan/math/rev/fun/fabs.hpp>
-#include <stan/math/rev/fun/log.hpp>
-#include <stan/math/rev/fun/log1m.hpp>
-#include <stan/math/rev/fun/logit.hpp>
-#include <stan/math/rev/fun/sqrt.hpp>
-#include <stan/math/rev/fun/sum.hpp>
-#include <stan/math/rev/fun/tanh.hpp>
-#include <stan/math/rev/fun/value_of.hpp>
-#include <stan/math/rev/fun/value_of_rec.hpp>
-#include <stan/math/rev/functor/apply_scalar_unary.hpp>
-#include <stan/math/rev/meta.hpp>
 
 #include <algorithm>
 
@@ -49,36 +34,31 @@ namespace {
 // Stan Math, which names the bad element ("Lower bounded variable[1, 1]");
 // per-element bounds or non-Eigen inputs reach the scalar overloads, which
 // name nothing.
-template <typename T, typename Check>
-void check_eigen_input(const TransformCall& tr, const T* reg, Check&& check) {
+template <typename Check>
+void check_eigen_input(const TransformCall& tr, const double* reg,
+                       Check&& check) {
   if (tr.eigen == 0 || tr.out_len == 0 || tr.in_len[1] != 1 ||
       (tr.n_in > 2 && tr.in_len[2] != 1))
     return;
-  std::vector<double> y(static_cast<size_t>(tr.out_len));
-  for (int i = 0; i < tr.out_len; ++i)
-    y[static_cast<size_t>(i)] = stan::math::value_of(reg[tr.in[0] + i]);
-  const auto bound = [&](int k) { return stan::math::value_of(reg[tr.in[k]]); };
+  const double* y = reg + tr.in[0];
+  const auto bound = [&](int k) { return reg[tr.in[k]]; };
   if (tr.eigen == 1)
-    check(Eigen::Map<const Eigen::VectorXd>(y.data(), tr.out_len), bound);
+    check(Eigen::Map<const Eigen::VectorXd>(y, tr.out_len), bound);
   else if (tr.eigen == 2)
-    check(Eigen::Map<const Eigen::RowVectorXd>(y.data(), tr.out_len), bound);
+    check(Eigen::Map<const Eigen::RowVectorXd>(y, tr.out_len), bound);
   else
-    check(Eigen::Map<const Eigen::MatrixXd>(y.data(), tr.rows,
-                                            tr.out_len / tr.rows),
+    check(Eigen::Map<const Eigen::MatrixXd>(y, tr.rows, tr.out_len / tr.rows),
           bound);
 }
 
 // The constrain direction of the lower, upper, lower-upper and
 // offset-multiplier transforms, with the constraint kernels' arithmetic
 // (bound_transform.hpp), so a callable transform gives the same bits as the
-// kernels. On vars the values and the
-// Jacobian are new vars, and one reverse callback runs the kernels' reverse
-// pass over their adjoints.
+// kernels.
 using BoundForward = void (*)(const bound::Args&);
-using BoundBackward = void (*)(const bound::Args&, const bound::Adjoints&);
 
-void bound_constrain(const TransformCall& tr, double* reg, BoundForward forward,
-                     BoundBackward) {
+void bound_constrain(const TransformCall& tr, double* reg,
+                     BoundForward forward) {
   const int64_t n = tr.out_len;
   const auto copy = [&](int32_t at, int64_t len) {
     return std::vector<double>(reg + at, reg + at + len);
@@ -106,82 +86,10 @@ void bound_constrain(const TransformCall& tr, double* reg, BoundForward forward,
   reg[tr.jac] = jac;
 }
 
-void bound_constrain(const TransformCall& tr, stan::math::var* reg,
-                     BoundForward forward, BoundBackward backward) {
-  using stan::math::var;
-  using stan::math::vari;
-  using ArenaDoubles = stan::arena_t<std::vector<double>>;
-  using ArenaVaris = stan::arena_t<std::vector<vari*>>;
-  const int64_t n = tr.out_len;
-  const int64_t a_len = tr.in_len[1], b_len = tr.n_in > 2 ? tr.in_len[2] : 0;
-  const auto values = [&](int32_t at, int64_t len) {
-    ArenaDoubles v(static_cast<size_t>(len));
-    for (int64_t i = 0; i < len; ++i) v[i] = reg[at + i].val();
-    return v;
-  };
-  const auto varis = [&](int32_t at, int64_t len) {
-    ArenaVaris v(static_cast<size_t>(len));
-    for (int64_t i = 0; i < len; ++i) v[i] = reg[at + i].vi_;
-    return v;
-  };
-  ArenaDoubles x = values(tr.in[0], n), a = values(tr.in[1], a_len),
-               b = values(tr.n_in > 2 ? tr.in[2] : 0, b_len);
-  ArenaVaris x_vi = varis(tr.in[0], n), a_vi = varis(tr.in[1], a_len),
-             b_vi = varis(tr.n_in > 2 ? tr.in[2] : 0, b_len);
-  ArenaDoubles scratch(static_cast<size_t>(n)), out(static_cast<size_t>(n));
-  double jac = 0.0;
-  bound::Args c;
-  c.n = n;
-  c.x = x.data();
-  c.a = a.data();
-  c.a_len = a_len;
-  if (tr.n_in > 2) {
-    c.b = b.data();
-    c.b_len = b_len;
-  }
-  c.out = out.data();
-  c.jac = &jac;
-  c.scratch = scratch.data();
-  forward(c);
-  ArenaVaris out_vi(static_cast<size_t>(n));
-  for (int64_t i = 0; i < n; ++i) {
-    const var v(out[i]);
-    out_vi[i] = v.vi_;
-    reg[tr.out + i] = v;
-  }
-  const var jac_var(jac);
-  reg[tr.jac] = jac_var;
-  vari* jac_vi = jac_var.vi_;
-  const bool has_b = tr.n_in > 2;
-  stan::math::reverse_pass_callback([=]() mutable {
-    std::vector<double> dout(static_cast<size_t>(n)), dx(x.size(), 0.0),
-        da(a.size(), 0.0), db(b.size(), 0.0);
-    for (int64_t i = 0; i < n; ++i) dout[i] = out_vi[i]->adj_;
-    bound::Args args = c;
-    args.x = x.data();
-    args.a = a.data();
-    args.b = has_b ? b.data() : nullptr;
-    args.out = nullptr;
-    args.jac = nullptr;
-    args.scratch = scratch.data();
-    bound::Adjoints adj;
-    adj.dout = dout.data();
-    adj.jac_adj = jac_vi->adj_;
-    adj.x = dx.data();
-    adj.a = da.data();
-    adj.b = has_b ? db.data() : nullptr;
-    backward(args, adj);
-    for (size_t i = 0; i < dx.size(); ++i) x_vi[i]->adj_ += dx[i];
-    for (size_t i = 0; i < da.size(); ++i) a_vi[i]->adj_ += da[i];
-    for (size_t i = 0; i < db.size(); ++i) b_vi[i]->adj_ += db[i];
-  });
-}
-
-template <typename T>
-void run_transform(const TransformCall& tr, T* reg) {
-  T lp = 0.0;
+void run_transform(const TransformCall& tr, double* reg) {
+  double lp = 0.0;
   const bool unconstrain = tr.direction == TransformDirection::Unconstrain;
-  const auto bound = [&](int k, int i) -> const T& {
+  const auto bound = [&](int k, int i) -> const double& {
     return reg[tr.in[k] + (tr.in_len[k] == 1 ? 0 : i)];
   };
   switch (tr.kind) {
@@ -193,7 +101,7 @@ void run_transform(const TransformCall& tr, T* reg) {
                 "lb_free", "Lower bounded variable", y, bound(1));
         });
       if (!unconstrain) {
-        bound_constrain(tr, reg, bound::lower_forward, bound::lower_backward);
+        bound_constrain(tr, reg, bound::lower_forward);
         return;
       }
       for (int i = 0; i < tr.out_len; ++i)
@@ -207,7 +115,7 @@ void run_transform(const TransformCall& tr, T* reg) {
                                             y, bound(1));
         });
       if (!unconstrain) {
-        bound_constrain(tr, reg, bound::upper_forward, bound::upper_backward);
+        bound_constrain(tr, reg, bound::upper_forward);
         return;
       }
       for (int i = 0; i < tr.out_len; ++i)
@@ -215,8 +123,7 @@ void run_transform(const TransformCall& tr, T* reg) {
       break;
     case CallableTransformKind::LowerUpper:
       if (!unconstrain) {
-        bound_constrain(tr, reg, bound::lower_upper_forward,
-                        bound::lower_upper_backward);
+        bound_constrain(tr, reg, bound::lower_upper_forward);
         return;
       }
       for (int i = 0; i < tr.out_len; ++i)
@@ -235,8 +142,7 @@ void run_transform(const TransformCall& tr, T* reg) {
           bound::check_offset_multiplier(reg + tr.in[1], tr.in_len[1],
                                          reg + tr.in[2], tr.in_len[2], 0,
                                          false);
-        bound_constrain(tr, reg, bound::offset_multiplier_forward,
-                        bound::offset_multiplier_backward);
+        bound_constrain(tr, reg, bound::offset_multiplier_forward);
         return;
       }
       for (int i = 0; i < tr.out_len; ++i)
@@ -266,10 +172,6 @@ void run_transform(const TransformCall& tr, T* reg) {
 }  // namespace
 
 void run_transform_call(const TransformCall& tr, double* reg) {
-  run_transform(tr, reg);
-}
-
-void run_transform_call(const TransformCall& tr, stan::math::var* reg) {
   run_transform(tr, reg);
 }
 

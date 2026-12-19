@@ -6,18 +6,17 @@
 // shapes, the log density and its gradient must agree with Stan Math called
 // with the same var and double arguments; and for arguments that Stan Math
 // rejects, the error class (std::domain_error or std::invalid_argument) and
-// the message must be the same. The MIR interpreter (mir_interp.hpp), which
-// runs the same Stan functions, must give the same log density and errors.
+// the message must be the same.
 // stdlib_matrix_overloads_<density>.stan do the same for the other overloads
 // of the multivariate densities, stdlib_matrix_ported.stan for categorical,
 // the ordered densities and dirichlet, and stdlib_runtime_counts.stan checks
 // the discrete densities on counts that are known only as the program runs.
 #include "expect.hpp"
-#include "../tools/interp_oracle.hpp"
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
 #include <stanli/rejection.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math.hpp>
@@ -296,28 +295,6 @@ Outcome run_stanli(int family, const std::vector<Arg>& args, int mask,
     std::copy(q.begin(), q.end(), ex.params_data());
     out.grad.assign(q.size(), 0.0);
     out.lp = ex.gradient(out.grad.data());
-  } catch (const std::domain_error& e) {
-    out.status = 1;
-    out.message = e.what();
-  } catch (const std::invalid_argument& e) {
-    out.status = 2;
-    out.message = e.what();
-  } catch (const std::exception& e) {
-    out.status = 3;
-    out.message = e.what();
-  }
-  return out;
-}
-
-// The same through the MIR interpreter, on doubles: no gradient.
-Outcome run_interp(int family, const std::vector<Arg>& args, int mask,
-                   bool propto) {
-  Outcome out;
-  try {
-    const auto m = stanli::oracle::prepare(
-        fixture_mir(family),
-        stanli::DataMap::from_json(data_json(family, args, mask, propto)), 1);
-    out.lp = stanli::oracle::evaluate(*m, point(args), false).lp;
   } catch (const std::domain_error& e) {
     out.status = 1;
     out.message = e.what();
@@ -680,16 +657,7 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
                          (propto ? " propto" : "");
   const Outcome got = run_stanli(family, args, mask, propto);
   const Outcome want = run_stan_math(family, args, mask, propto);
-  const Outcome interp = run_interp(family, args, mask, propto);
   ++compared;
-  if (interp.status != want.status || interp.message != want.message) {
-    ++failures;
-    std::printf(
-        "FAIL %s interpreted: got status %d \"%s\", want status %d "
-        "\"%s\"\n",
-        at.c_str(), interp.status, interp.message.c_str(), want.status,
-        want.message.c_str());
-  }
   if (got.status != want.status || got.message != want.message) {
     ++failures;
     std::printf("FAIL %s: got status %d \"%s\", want status %d \"%s\"\n",
@@ -723,11 +691,6 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       std::printf("FAIL %s: lp got %.17g want %.17g\n", at.c_str(), got.lp,
                   want.lp);
     }
-    if (interp.status == 0 && !near(interp.lp, want.lp)) {
-      ++failures;
-      std::printf("FAIL %s interpreted: lp got %.17g want %.17g\n", at.c_str(),
-                  interp.lp, want.lp);
-    }
   } else {
     // When a data-only argument contains NaN/Inf (e.g. wishart_cholesky
     // below-diagonal NaN/Inf with only nu active), Stage::Data pruning may
@@ -751,13 +714,6 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
         ++failures;
         std::printf("FAIL %s: propto nonfinite lp got %.17g want %.17g\n",
                     at.c_str(), got.lp, want.lp);
-      }
-      if (interp.status == 0 && !nonfinite_match(interp.lp, want.lp)) {
-        ++failures;
-        std::printf(
-            "FAIL %s interpreted: propto nonfinite lp got %.17g want "
-            "%.17g\n",
-            at.c_str(), interp.lp, want.lp);
       }
     } else {
       ++propto_nonfinite_data_skipped;
@@ -1178,41 +1134,32 @@ void multi_gps() {
 }
 
 // A user function's fatal_error() in an argument of a stdlib density stays
-// a FatalError in both engines: only the density's own fatal_error() is
+// a FatalError: only the density's own fatal_error() is
 // std::invalid_argument (stdlib_mir.hpp).
 void user_fatal_error() {
   const std::string mir = slurp("tests/fixtures/stdlib_matrix_fatal_error.mir");
   const auto run = [&](const char* what, double l11, double eta,
                        const std::string& want) {
     const std::string data = "{\"L\":[[" + number(l11) + ",0],[0.6,0.8]]}";
-    for (bool interpreted : {false, true}) {
-      const std::string at = std::string("user fatal_error ") + what +
-                             (interpreted ? " interpreted" : "");
-      std::string got = "value";
-      try {
-        if (interpreted) {
-          const auto m =
-              stanli::oracle::prepare(mir, stanli::DataMap::from_json(data), 1);
-          stanli::oracle::evaluate(*m, {eta}, false);
-        } else {
-          stanli::CompiledModel cm =
-              stanli::compile_model(mir, stanli::DataMap::from_json(data));
-          stanli::Executor ex(std::move(cm.program));
-          ex.params_data()[0] = eta;
-          std::vector<double> grad(1);
-          ex.gradient(grad.data());
-        }
-      } catch (const stanli::FatalError& e) {
-        got = std::string("FatalError: ") + e.what();
-      } catch (const std::exception& e) {
-        got = std::string("other: ") + e.what();
-      }
-      ++compared;
-      if (got != want) {
-        ++failures;
-        std::printf("FAIL %s: got \"%s\", want \"%s\"\n", at.c_str(),
-                    got.c_str(), want.c_str());
-      }
+    const std::string at = std::string("user fatal_error ") + what;
+    std::string got = "value";
+    try {
+      stanli::CompiledModel cm =
+          stanli::compile_model(mir, stanli::DataMap::from_json(data));
+      stanli::Executor ex(std::move(cm.program));
+      ex.params_data()[0] = eta;
+      std::vector<double> grad(1);
+      ex.gradient(grad.data());
+    } catch (const stanli::FatalError& e) {
+      got = std::string("FatalError: ") + e.what();
+    } catch (const std::exception& e) {
+      got = std::string("other: ") + e.what();
+    }
+    ++compared;
+    if (got != want) {
+      ++failures;
+      std::printf("FAIL %s: got \"%s\", want \"%s\"\n", at.c_str(), got.c_str(),
+                  want.c_str());
     }
   };
   run("none", 1, 2, "value");
@@ -1256,9 +1203,8 @@ void multi_normal_precs() {
 // multi_normal and multi_normal_cholesky with one y and one mu run their
 // C++ kernels (only the overloads with an array are in runtime/stdlib), so
 // their size checks are the density registry's, which differ from Stan
-// Math's in two ways that this test does not cover: the MIR interpreter
-// raises a mismatch as a compile error rather than std::invalid_argument,
-// and a non-square matrix is refused when the model is lowered. mv_overloads
+// Math's in a way that this test does not cover: a non-square matrix is
+// refused when the model is lowered. mv_overloads
 // checks the sizes of the overloads with an array.
 void multi_normals() {
   for (int family : {kMultiNormal, kMultiNormalChol}) {
@@ -1916,20 +1862,15 @@ void infinite_observations() {
                                (propto ? " propto" : "");
         const Outcome want = run_stan_math(family, args, mask, propto);
         ++compared;
-        for (const auto& [engine, o] :
-             {std::pair<const char*, Outcome>{
-                  "", run_stanli(family, args, mask, propto)},
-              {" interpreted", run_interp(family, args, mask, propto)}}) {
-          const bool same =
-              o.status == want.status &&
-              (o.lp == want.lp || (std::isnan(o.lp) && std::isnan(want.lp)));
-          if (!same) {
-            ++failures;
-            std::printf(
-                "FAIL %s%s: got status %d lp %.17g, want status %d "
-                "lp %.17g\n",
-                at.c_str(), engine, o.status, o.lp, want.status, want.lp);
-          }
+        const Outcome o = run_stanli(family, args, mask, propto);
+        const bool same =
+            o.status == want.status &&
+            (o.lp == want.lp || (std::isnan(o.lp) && std::isnan(want.lp)));
+        if (!same) {
+          ++failures;
+          std::printf(
+              "FAIL %s: got status %d lp %.17g, want status %d lp %.17g\n",
+              at.c_str(), o.status, o.lp, want.status, want.lp);
         }
       }
 }
@@ -2049,34 +1990,6 @@ void runtime_counts() {
   check("lp", ex.gradient(grad.data()), want_val, scale);
   for (size_t i = 0; i < grad.size(); ++i)
     check("gradient " + std::to_string(i), grad[i], want_grad[i], scale);
-  // MirInterp evaluates matrix densities without Stage::Data propto pruning,
-  // so verify its lp difference across two parameter points matches Stan Math.
-  const auto interp = stanli::oracle::prepare(mir, data, 1);
-  std::vector<double> q2 = q;
-  for (double& x : q2) x += 0.1;
-  VecV b2(K), la2(K);
-  for (int i = 0; i < K; ++i) {
-    b2(i) = q2[(size_t)i];
-    la2(i) = q2[(size_t)(K + i)];
-  }
-  const VecV theta2 = sm::softmax(b2);
-  const VecV alpha2 = sm::exp(la2);
-  var want2 = 0;
-  for (int n = 0; n < N; ++n) {
-    const std::vector<int> y = row(n);
-    want2 += sm::multinomial_lpmf<false>(y, theta2) +
-             sm::multinomial_logit_lpmf<false>(y, b2) +
-             sm::dirichlet_multinomial_lpmf<false>(y, alpha2) +
-             sm::multinomial_lpmf<true>(y, theta2) +
-             sm::multinomial_logit_lpmf<true>(y, b2) +
-             sm::dirichlet_multinomial_lpmf<true>(y, alpha2);
-  }
-  const double want2_val = want2.val();
-  stan::math::recover_memory();
-  const double ilp1 = stanli::oracle::evaluate(*interp, q, false).lp;
-  const double ilp2 = stanli::oracle::evaluate(*interp, q2, false).lp;
-  check("lp interpreted diff", ilp2 - ilp1, want2_val - want_val,
-        std::max(scale, std::fabs(want2_val)));
 
   // write_array: the lpmfs of the draws, against Stan Math on the counts
   // that were drawn.

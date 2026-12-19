@@ -260,9 +260,9 @@ preallocated register/slot machine** from millisecond zero:
 
 Alongside StanLIR, a double-only tree-walking MIR interpreter, **`MirInterp`**
 ([`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)), handles
-`transformed data`, constrained initial values, data-only lowering probes,
-standalone tuple-returning functions, and `stanli_check --interp`—and never
-runs in the sampler's `log_prob` gradient hot loop.
+`transformed data`, constrained initial values, data-only lowering probes and
+standalone tuple-returning functions, and never runs in the sampler's
+`log_prob` gradient hot loop.
 
 ## Two JITs over the same Core IR, with no C++ compiler
 

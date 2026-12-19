@@ -2422,11 +2422,6 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_interp_oracle
-           COMMAND ${Python3_EXECUTABLE} tools/check_interp.py
-                   --check $<TARGET_FILE:stanli_check> --jobs 4
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_interp_oracle PROPERTIES PROCESSORS 4 TIMEOUT 600)
   if(STANLI_ENABLE_JIT)
     add_test(NAME test_jit_bits
              COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
@@ -2462,13 +2457,6 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
       "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
   endif()
-  add_test(NAME test_check_interp
-           COMMAND ${Python3_EXECUTABLE} tests/test_check_interp.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_interp_assign_shapes
-           COMMAND ${Python3_EXECUTABLE} tests/test_interp_assign_shapes.py
-                   $<TARGET_FILE:stanli_check>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_scale_data
            COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -2648,7 +2636,6 @@ set(STANLI_LONG_TESTS
   test_blas_chains_gp_parallel_filled 150
   test_blas_chains_gp 120
   test_wa_parallel 60
-  test_interp_oracle 50
   test_write_array 45
   test_cross_path 40
   test_lower 35
