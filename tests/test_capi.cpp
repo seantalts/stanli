@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <new>
 #include <random>
 #include <sstream>
 #include <string>
@@ -31,6 +33,45 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// operator new counts the requests whose size is g_watch_size_a or
+// g_watch_size_b, on every thread, and throws std::bad_alloc for the one
+// whose 1-based number is g_fail_at (0 never throws). The replacement routes
+// every form through malloc and free so that allocations inside the runtime
+// library are seen too. Tests use it to make copying one message fail.
+static std::atomic<std::size_t> g_watch_size_a{0};
+static std::atomic<std::size_t> g_watch_size_b{0};
+static std::atomic<int64_t> g_watched_allocs{0};
+static std::atomic<int64_t> g_fail_at{0};
+static void* test_alloc(std::size_t n) {
+  if (n != 0 && (n == g_watch_size_a.load(std::memory_order_relaxed) ||
+                 n == g_watch_size_b.load(std::memory_order_relaxed))) {
+    const int64_t k = ++g_watched_allocs;
+    if (k == g_fail_at.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  }
+  if (void* p = std::malloc(n == 0 ? 1 : n)) return p;
+  throw std::bad_alloc();
+}
+void* operator new(std::size_t n) { return test_alloc(n); }
+void* operator new[](std::size_t n) { return test_alloc(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  try {
+    return test_alloc(n);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+void* operator new[](std::size_t n, const std::nothrow_t& tag) noexcept {
+  return operator new(n, tag);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept {
+  std::free(p);
+}
 
 namespace {
 
@@ -6176,6 +6217,119 @@ void test_log_prob_batch() {
                               sizeof err) == STANLI_EVAL_FAILED &&
             std::string(err).find("null parameter") != std::string::npos &&
             untouched());
+  }
+
+  // Counts whose buffers could not exist fail before any buffer is touched.
+  // lp and status hold two elements, so a write past them is a bug that
+  // ASan reports. The second count fits by itself but n_draws * n does not.
+  {
+    double lp[2] = {7.0, 7.0};
+    int status[2] = {-7, -7};
+    const int64_t too_many_points =
+        (int64_t)(std::min<uint64_t>(SIZE_MAX, PTRDIFF_MAX) / sizeof(double) /
+                  (uint64_t)n) +
+        1;
+    for (int64_t count : {INT64_MAX, too_many_points}) {
+      err[0] = '\0';
+      expect_true(
+          "log_prob_batch refuses n_draws = " + std::to_string(count),
+          stanli_log_prob_batch(m, q.data(), count, 1, 4, lp, status, err,
+                                sizeof err) == STANLI_EVAL_FAILED &&
+              std::string(err).find("too large") != std::string::npos &&
+              lp[0] == 7.0 && lp[1] == 7.0 && status[0] == -7 &&
+              status[1] == -7);
+    }
+  }
+
+  // When copying a point's error message runs out of memory, that point
+  // still gets -inf and a failing status, and the call does not report OK.
+  // Point 9 rejects with a long message, and allocations of the sizes that
+  // libc++ and libstdc++ request to copy it fail.
+  if (stanli_has_embedded_stanc()) {
+    const std::string tail(300, 'z');
+    const std::string code =
+        "parameters { real x; }\n"
+        "model {\n"
+        "  if (x > 1) reject(\"" +
+        tail +
+        "\");\n"
+        "  x ~ normal(0, 1);\n"
+        "}\n";
+    stanli_model* long_reject = from_stan(code.c_str());
+    if (long_reject != nullptr) {
+      std::vector<double> pts(16);
+      for (size_t d = 0; d < pts.size(); ++d) pts[d] = -0.5 + 0.05 * (double)d;
+      pts[9] = 1.5;
+      std::string want_err;
+      {
+        double one_lp = 0;
+        char one_err[1024];
+        stanli_grad_err(long_reject, &pts[9], &one_lp, nullptr, one_err,
+                        sizeof one_err);
+        want_err = one_err;
+      }
+      // Count the requests of the message's size that one batch makes; the
+      // last of them is the copy into the batch's failure record.
+      // libstdc++ asks for length + 1 bytes; libc++ rounds that up to a
+      // multiple of 16.
+      const auto run = [&](int threads, int64_t fail_at,
+                           std::vector<double>& lp, std::vector<int>& status) {
+        g_watched_allocs = 0;
+        g_fail_at = fail_at;
+        g_watch_size_a = want_err.size() + 1;
+        g_watch_size_b = (want_err.size() + 1 + 15) / 16 * 16;
+        const int rc = stanli_log_prob_batch(
+            long_reject, pts.data(), (int64_t)pts.size(), 1, threads, lp.data(),
+            status.data(), err, sizeof err);
+        g_watch_size_a = 0;
+        g_watch_size_b = 0;
+        g_fail_at = 0;
+        return rc;
+      };
+      // Other threads (a background compile, say) can make requests of the
+      // same size, so the count varies a little between calls. Fail each
+      // request in turn: whichever one fails, every point is written and
+      // point 9 fails, and failing the copy gives the fixed message.
+      for (int threads : {1, 4}) {
+        std::vector<double> lp(pts.size());
+        std::vector<int> status(pts.size());
+        run(threads, 0, lp, status);
+        run(threads, 0, lp, status);
+        const int64_t requests = g_watched_allocs.load();
+        const std::string label = "log_prob_batch on " +
+                                  std::to_string(threads) +
+                                  " threads when a message cannot be copied";
+        bool all_written = true;
+        bool saw_fixed = false;
+        for (int64_t k = 1; k <= requests + 2; ++k) {
+          std::fill(lp.begin(), lp.end(), 12345.0);
+          std::fill(status.begin(), status.end(), -7);
+          std::snprintf(err, sizeof err, "untouched");
+          const int rc = run(threads, k, lp, status);
+          bool written = rc != STANLI_EVAL_OK && status[9] != STANLI_EVAL_OK &&
+                         lp[9] == -std::numeric_limits<double>::infinity() &&
+                         std::string(err) != "untouched" && err[0] != '\0';
+          for (size_t d = 0; d < pts.size(); ++d)
+            written = written && status[d] != -7 && lp[d] != 12345.0 &&
+                      (status[d] == STANLI_EVAL_OK) == std::isfinite(lp[d]);
+          if (!written)
+            std::printf(
+                "  failing request %lld of %lld left a point "
+                "unwritten or OK: %s\n",
+                (long long)k, (long long)requests, err);
+          all_written = all_written && written;
+          saw_fixed = saw_fixed || std::string(err).find("could not record") !=
+                                       std::string::npos;
+        }
+        expect_true(label + " writes every point", all_written);
+        // The replacement operator new reaches the library only when both
+        // share one C++ runtime: not on Windows, nor on Linux, where the
+        // library links libstdc++ statically.
+        if (requests > 0)
+          expect_true(label + " reports the fixed message", saw_fixed);
+      }
+      stanli_model_free(long_reject);
+    }
   }
   stanli_model_free(m);
 

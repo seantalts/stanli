@@ -458,12 +458,14 @@ int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
  * status of the lowest-numbered point that failed and writes that point's
  * message into err, so the answer does not depend on which thread got there
  * first. err is not touched on success. Arguments that cannot be used (a
- * null m, a negative n_draws, a null lp with n_draws > 0, or a null q with
- * n_draws > 0 and n > 0) return STANLI_EVAL_FAILED with a message and write
- * nothing else. When the call cannot evaluate at all (the model cannot
- * compile its density without the Jacobian, say), it returns that error's
- * status with its message, and every point fails with that status. n_draws
- * 0 returns STANLI_EVAL_OK and writes nothing. */
+ * null m, a negative n_draws, a null lp with n_draws > 0, a null q with
+ * n_draws > 0 and n > 0, or an n_draws so large that n_draws * n doubles,
+ * n_draws doubles or n_draws ints would not fit in size_t or ptrdiff_t)
+ * return STANLI_EVAL_FAILED with a message and write nothing else. When the
+ * call cannot evaluate at all (the model cannot compile its density without the
+ * Jacobian, say), it returns that error's status with its message, and every
+ * point fails with that status. n_draws 0 returns STANLI_EVAL_OK and writes
+ * nothing. */
 int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
                           int jacobian, int n_threads, double* lp, int* status,
                           char* err, size_t err_len);

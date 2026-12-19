@@ -42,6 +42,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -1855,12 +1856,32 @@ int batch_point(stanli::Executor& ex, const double* q, int64_t n, double* lp,
   return status;
 }
 
-// The lowest-numbered failure that one thread saw.
+// The lowest-numbered failure that one thread saw. When copying the message
+// runs out of memory, `fixed` holds a static message instead.
 struct BatchFailure {
   int64_t index = -1;
   int status = STANLI_EVAL_OK;
   std::string message;
+  const char* fixed = nullptr;
+
+  const char* what() const noexcept {
+    return fixed != nullptr ? fixed : message.c_str();
+  }
 };
+
+// The most points stanli_log_prob_batch accepts with n parameters each: the
+// n_draws * n points, the n_draws log densities and the n_draws statuses must
+// all have sizes that size_t and ptrdiff_t can hold, on 32-bit targets too.
+bool batch_dims_fit(int64_t n_draws, int64_t n) {
+  constexpr uint64_t max_bytes = (uint64_t)SIZE_MAX < (uint64_t)PTRDIFF_MAX
+                                     ? (uint64_t)SIZE_MAX
+                                     : (uint64_t)PTRDIFF_MAX;
+  constexpr uint64_t max_elems =
+      max_bytes / (sizeof(double) > sizeof(int) ? sizeof(double) : sizeof(int));
+  const uint64_t draws = (uint64_t)n_draws;
+  if (draws > max_elems) return false;
+  return n <= 0 || draws <= max_elems / (uint64_t)n;
+}
 
 }  // namespace
 
@@ -1875,6 +1896,12 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
     return STANLI_EVAL_FAILED;
   }
   const int64_t n = m->ex->n_params();
+  if (!batch_dims_fit(n_draws, n)) {
+    put_err(err, err_len,
+            "n_draws in stanli_log_prob_batch is too large: the buffers it "
+            "needs would not fit in memory");
+    return STANLI_EVAL_FAILED;
+  }
   if (n_draws > 0 && n > 0 && q == nullptr) {
     put_err(err, err_len, "null parameter matrix in stanli_log_prob_batch");
     return STANLI_EVAL_FAILED;
@@ -1917,13 +1944,26 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
 
     std::vector<BatchFailure> failures((size_t)threads);
     std::atomic<int64_t> next{0};
-    const auto work = [&](stanli::Executor& ex, BatchFailure& failure) {
+    // Writes every point that it claims, even when batch_point throws (as
+    // copying a message can), so no point is left unwritten or reads as OK.
+    const auto work = [&](stanli::Executor& ex,
+                          BatchFailure& failure) noexcept {
       for (int64_t d = next++; d < n_draws; d = next++) {
-        const int code =
-            batch_point(ex, q + d * n, n, &lp[d],
-                        failure.index < 0 ? &failure.message : nullptr);
+        const bool first = failure.index < 0;
+        int code;
+        try {
+          code = batch_point(ex, q + d * n, n, &lp[d],
+                             first ? &failure.message : nullptr);
+        } catch (...) {
+          lp[d] = -std::numeric_limits<double>::infinity();
+          code = STANLI_EVAL_FAILED;
+          if (first)
+            failure.fixed =
+                "stanli_log_prob_batch could not record a point's error "
+                "(out of memory?)";
+        }
         if (status != nullptr) status[d] = code;
-        if (code != STANLI_EVAL_OK && failure.index < 0) {
+        if (code != STANLI_EVAL_OK && first) {
           failure.index = d;
           failure.status = code;
         }
@@ -1950,7 +1990,9 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
         try {
           pool.emplace_back([&, c] {
             // A worker that cannot set itself up leaves its share to the
-            // others: points are handed out one at a time.
+            // others: points are handed out one at a time, and work() writes
+            // every point that it claims without throwing, so this catch
+            // only sees failures from before any point was claimed.
             try {
               const stanli::ScopedThreadMessageQueue scoped(messages);
               // A new thread has no autodiff stack under STAN_THREADS; see
@@ -1978,7 +2020,7 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
       if (f.index >= 0 && (first == nullptr || f.index < first->index))
         first = &f;
     if (first == nullptr) return STANLI_EVAL_OK;
-    put_err(err, err_len, first->message.c_str());
+    put_err(err, err_len, first->what());
     return first->status;
   } catch (const std::exception& e) {
     return fail_all(stanli::is_internal_error(e) ? STANLI_EVAL_INTERNAL_ERROR
