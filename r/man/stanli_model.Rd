@@ -99,3 +99,16 @@ An object of class `stanli_model` whose `columns` name every
 \description{
 Compile a Stan model
 }
+\section{Numerical stability}{
+
+  The model's log density and gradient are accurate to within the
+  tolerances documented in \link{stanli_testing}, not bit for bit: their
+  last bits can change between stanli versions, compilers and CPUs. Test
+  them with \code{\link{stanli_check_log_prob_close}()} rather than
+  exact equality.
+}
+
+\seealso{
+\link{stanli_testing} for the numerical stability contract and
+  the helpers that downstream tests must use.
+}

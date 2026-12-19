@@ -73,6 +73,47 @@ Pass `code =` instead of `file =` to compile from a string. For `#include`
 directives, pass `include_paths = c("shared", "vendor/stan")` (also supported
 by `sample_cstan()` and `cstan_model()`).
 
+## Numerical Stability & Downstream Testing Contract
+
+stanli guarantees **distributional correctness** and **mathematical accuracy
+within documented tolerances**. It does **not** guarantee bit-exact draws,
+sampler trajectories or rounding of single values across stanli versions,
+compilers, operating systems or CPUs. A release may reorder sums, change the
+width of SIMD vectors, let the compiler fuse a multiply and an add (FMA), or
+rewrite a kernel. Each of these changes the last bits of a log density, and
+under NUTS that changes every later draw, though not their distribution.
+The bit-for-bit claims elsewhere in this README, such as a seed giving the
+same draws, hold within one installation (the same stanli version, runtime
+build and machine), not across upgrades.
+
+Downstream packages, including CRAN packages, that test numeric output from
+stanli **must** use stanli's test helpers or strictly looser tolerances.
+Tests that assert tighter tolerances or compare draws with a stored snapshot
+are **unsupported** and may break with any stanli release. The helpers need
+no extra dependencies; the `expect_stanli_*()` forms need `testthat`, which
+your package already has in `Suggests`.
+
+```r
+test_that("the model recovers its parameters", {
+  skip_on_cran()                            # MCMC fits are slow
+  fit <- sample_model(m, seed = 1, refresh = 0)
+  expect_stanli_fit_ok(fit)                 # R-hat, ESS, divergences, finite draws
+  expect_stanli_draws_close(fit, c(mu = 1, sigma = 2))  # within z * MCSE
+})
+
+test_that("the log density matches the closed form", {
+  lg <- log_prob_grad(m, q)
+  expect_stanli_log_prob_close(lg$lp, closed_form_lp(q))  # abs 1e-6, rel 1e-5
+})
+```
+
+Each `expect_stanli_*()` has a `stanli_check_*()` form that returns `TRUE` or
+`FALSE`, with the reason and a table of every value in its attributes, for use
+without `testthat` or in `stopifnot()`. Read results through `summary()`,
+`stanli_diagnose()` and the `posterior::as_draws_*()` methods rather than the
+fields of a fit object. See `?stanli_testing` for the full contract and the
+tolerances that each helper uses.
+
 ## Sampling and diagnostics
 
 Four chains run in parallel by default, each with its own RNG stream so
@@ -259,6 +300,13 @@ whiten(m, q_hat, perm, L, lowrank = NULL)
 bridgestan_data(m)
 
 summary(fit); stanli_diagnose(fit); log_lik(fit)
+
+# Downstream tests (see ?stanli_testing); each expect_*() has a stanli_check_*()
+expect_stanli_fit_ok(fit, max_rhat = 1.05, min_ess = 100,
+                     max_divergences = 0, variables = NULL)
+expect_stanli_draws_close(fit, expected, variables = NULL, z = 4.5,
+                          abs_tol = 1e-3, rel_tol = 1e-2)
+expect_stanli_log_prob_close(actual, expected, abs_tol = 1e-6, rel_tol = 1e-5)
 as_draws_array(fit, include_sampler = FALSE, inc_warmup = FALSE)
 as_stanfit(fit, plain = FALSE); as_rfit(fit); as_cstanfit(fit)
 as_stanmodel(code, model_name = NULL, include_paths = NULL)

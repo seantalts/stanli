@@ -246,6 +246,14 @@ read_utf8_file <- function(path) {
 #'   the much slower MIR interpreter; with `allow_interpreter = FALSE` (or the
 #'   environment variable `STANLI_NO_INTERPRETER` set) that is an error
 #'   instead. Either message is what to include in a bug report.
+#' @section Numerical stability:
+#'   The model's log density and gradient are accurate to within the
+#'   tolerances documented in \link{stanli_testing}, not bit for bit: their
+#'   last bits can change between stanli versions, compilers and CPUs. Test
+#'   them with \code{\link{stanli_check_log_prob_close}()} rather than
+#'   exact equality.
+#' @seealso \link{stanli_testing} for the numerical stability contract and
+#'   the helpers that downstream tests must use.
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
@@ -1002,6 +1010,16 @@ resolve_constrained_inits <- function(
 #'   mean(fit$step_size)` and `adapt_engaged = FALSE` to a later call reuses
 #'   an adapted metric and step size. `initial_step_size` is the step size the
 #'   chains started from: `step_size` as passed, or 1.
+#' @section Numerical stability:
+#'   stanli guarantees that the draws have the right distribution, not
+#'   that they are the same bit for bit across stanli versions, compilers
+#'   or CPUs. Reproducibility with a fixed seed, as described here, holds
+#'   within one installation; an upgrade can change every draw. Test fits with \code{\link{stanli_check_fit_ok}()} and compare
+#'   posterior means with \code{\link{stanli_check_draws_close}()}, which
+#'   allows for Monte Carlo error; tests that compare draws with a stored
+#'   snapshot are not supported.
+#' @seealso \link{stanli_testing} for the numerical stability contract and
+#'   the helpers that downstream tests must use.
 #' @export
 sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          samples = 1000, thin = 1, delta = 0.8,

@@ -169,3 +169,18 @@ Interrupting R (Ctrl-C, or the stop button in RStudio) stops
   An R error raised during the run, such as a time limit from
   setTimeLimit(), stops it the same way and is raised again as that error.
 }
+\section{Numerical stability}{
+
+  stanli guarantees that the draws have the right distribution, not
+  that they are the same bit for bit across stanli versions, compilers
+  or CPUs. Reproducibility with a fixed seed, as described here, holds
+  within one installation; an upgrade can change every draw. Test fits with \code{\link{stanli_check_fit_ok}()} and compare
+  posterior means with \code{\link{stanli_check_draws_close}()}, which
+  allows for Monte Carlo error; tests that compare draws with a stored
+  snapshot are not supported.
+}
+
+\seealso{
+\link{stanli_testing} for the numerical stability contract and
+  the helpers that downstream tests must use.
+}
