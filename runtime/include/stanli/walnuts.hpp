@@ -5,6 +5,7 @@
 #include <stanli/nuts.hpp>  // DrawObserver, shared with NUTS on purpose
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace stanli {
@@ -33,6 +34,10 @@ struct WalnutsConfig {
   // gradient required, or an explicit point.
   double init_radius = 2.0;
   const double* init = nullptr;
+  // Optional cooperative interrupt callback, asked periodically; returning
+  // true abandons the run cleanly and sets *interrupted (when non-null).
+  std::function<bool()> poll;
+  bool* interrupted = nullptr;
 };
 
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.

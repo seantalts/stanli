@@ -93,6 +93,31 @@ async function reply(request) {
       !warned.warnings[0].includes("chained comparison"))
     throw new Error("unexpected warnings: " + JSON.stringify(warned.warnings));
 
+  // Default compile uses stanli_compile_model (model_only: true), which
+  // prunes helper UDFs unreachable from the model; modelOnly: false keeps
+  // them via stanli_compile.
+  const udfCode = `
+functions {
+  real unreachable_helper_udf(real x) { return x + 42.0; }
+}
+parameters { real mu; }
+model { mu ~ normal(0, 1); }`;
+  const pruned = await reply({cmd: "compile", code: udfCode});
+  const kept = await reply({cmd: "compile", code: udfCode, modelOnly: false});
+  const decodeMir = (mir) => Buffer.from(mir.slice("STANLI6:".length), "base64")
+      .toString("latin1");
+  if (decodeMir(pruned.mir).includes("unreachable_helper_udf"))
+    throw new Error("default compile kept unreachable helper UDF");
+  if (!decodeMir(kept.mir).includes("unreachable_helper_udf"))
+    throw new Error("modelOnly: false dropped unreachable helper UDF");
+  // Also verify exact parity with the underlying compiler exports.
+  const directModel = globalThis.stanli_compile_model("embedded_model", udfCode);
+  const directFull = globalThis.stanli_compile("embedded_model", udfCode);
+  if (pruned.mir !== String(directModel.result))
+    throw new Error("default compile did not match stanli_compile_model()");
+  if (kept.mir !== String(directFull.result))
+    throw new Error("modelOnly: false did not match stanli_compile()");
+
   console.log("test_worker_compiler OK");
 })().catch((error) => {
   console.error("FAIL " + String(error && error.stack || error));

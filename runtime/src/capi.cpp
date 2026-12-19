@@ -2173,12 +2173,16 @@ int stanli_sample_stream_stats_init(stanli_model* m, uint32_t seed, int warmup,
   }
 }
 
-int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
-                                     int chain_id, int warmup, int samples,
-                                     double max_error, double init_radius,
-                                     const double* init, double* draws,
-                                     double* stats, stanli_draw_cb cb,
-                                     void* user, char* err, size_t err_len) {
+namespace {
+
+int sample_walnuts_impl(stanli_model* m, uint32_t seed, int chain_id,
+                        int warmup, int samples, double max_error,
+                        double init_radius, const double* init, double* draws,
+                        double* stats, double* values, bool require_draws,
+                        stanli_draw_cb cb, void* user,
+                        stanli_sample_poll_cb poll, void* poll_user,
+                        int* interrupted, char* err, size_t err_len) {
+  if (interrupted != nullptr) *interrupted = 0;
   try {
     if (m == nullptr) throw std::invalid_argument("null model");
     const HandleStack stack(*m);
@@ -2188,8 +2192,11 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
     r.at_least("samples", samples, 0);
     r.init_radius(init_radius);
     if (!r.ok()) throw std::invalid_argument(r.problem());
-    if (samples > 0 && m->ex->n_params() > 0 && draws == nullptr)
+    const int64_t n = m->ex->n_params();
+    if (require_draws && samples > 0 && n > 0 && draws == nullptr)
       throw std::invalid_argument("null draws buffer");
+    const int64_t width = row_width(*m);
+    bool was_interrupted = false;
     stanli::WalnutsConfig cfg;
     cfg.seed = seed;
     cfg.chain_id = chain_id;
@@ -2198,19 +2205,42 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
     if (max_error > 0) cfg.max_error = max_error;
     cfg.init_radius = init_radius;
     cfg.init = init;
-    const int64_t n = m->ex->n_params();
+    if (poll != nullptr)
+      cfg.poll = [poll, poll_user] { return poll(poll_user) != 0; };
+    cfg.interrupted = &was_interrupted;
+    stanli::WaRng wa_rng(seed, static_cast<unsigned>(chain_id));
     stanli::DrawObserver observe;
-    if (cb) {
+    const bool write_in_observe = (cb != nullptr) || (values != nullptr);
+    if (write_in_observe) {
       observe = [&](int64_t i, bool wu, const double* q) {
-        if (!wu) copy_doubles(draws + i * n, q, n);
-        cb((int32_t)i, wu ? 1 : 0, user);
+        if (!wu) {
+          if (draws != nullptr) copy_doubles(draws + i * n, q, n);
+          if (values != nullptr) {
+            double* row = values + i * width;
+            try {
+              write_row(*m, *m->ex, m->wa_ex.get(), q, row, wa_rng);
+            } catch (const std::domain_error&) {
+              std::fill(row, row + width,
+                        std::numeric_limits<double>::quiet_NaN());
+            } catch (const std::exception& e) {
+              throw std::runtime_error("write_array failed on draw " +
+                                       std::to_string(i) + ": " + e.what());
+            }
+          }
+        }
+        if (cb != nullptr) cb((int32_t)i, wu ? 1 : 0, user);
       };
     }
     stanli::SamplerStats sampler_stats;
     auto out = stanli::run_walnuts(*m->ex, cfg,
                                    stats ? &sampler_stats : nullptr, observe);
-    for (size_t s = 0; s < out.size(); ++s)
-      copy_doubles(draws + s * n, out[s].data(), n);
+    if (was_interrupted) {
+      if (interrupted != nullptr) *interrupted = 1;
+      return 0;
+    }
+    if (draws != nullptr && !write_in_observe)
+      for (size_t s = 0; s < out.size(); ++s)
+        copy_doubles(draws + s * n, out[s].data(), n);
     if (stats)
       for (size_t s = 0; s < sampler_stats.rows.size(); ++s)
         std::memcpy(stats + s * STANLI_N_SAMPLER_COLS,
@@ -2221,6 +2251,30 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
     put_err(err, err_len, e.what());
     return 1;
   }
+}
+
+}  // namespace
+
+int stanli_sample_walnuts_values_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int warmup, int samples,
+    double max_error, double init_radius, const double* init, double* draws,
+    double* stats, double* values, stanli_draw_cb cb, void* user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted, char* err,
+    size_t err_len) {
+  return sample_walnuts_impl(m, seed, chain_id, warmup, samples, max_error,
+                             init_radius, init, draws, stats, values, false, cb,
+                             user, poll, poll_user, interrupted, err, err_len);
+}
+
+int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
+                                     int chain_id, int warmup, int samples,
+                                     double max_error, double init_radius,
+                                     const double* init, double* draws,
+                                     double* stats, stanli_draw_cb cb,
+                                     void* user, char* err, size_t err_len) {
+  return sample_walnuts_impl(m, seed, chain_id, warmup, samples, max_error,
+                             init_radius, init, draws, stats, nullptr, true, cb,
+                             user, nullptr, nullptr, nullptr, err, err_len);
 }
 
 int stanli_sample_walnuts_stream(stanli_model* m, uint32_t seed, int warmup,

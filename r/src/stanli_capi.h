@@ -1131,6 +1131,26 @@ int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
                                      double* stats, stanli_draw_cb cb,
                                      void* user, char* err, size_t err_len);
 
+/* WALNUTS with pre-written output rows and cooperative polling.
+ * Same sampler contract as stanli_sample_walnuts_stats_init, plus:
+ * - `values`, when non-null, receives samples * stanli_n_output_columns(m)
+ *   doubles in row-major order (using write_array with the chain's
+ *   (seed, chain_id) stream when stanli_wa_n_columns(m) > 0, or constrained
+ *   parameters otherwise). A rejected write_array row fills that row with NaN,
+ *   matching stanli_sample_multi_metric. Each post-warmup row is written into
+ *   `values` (and `draws`, when non-null) BEFORE `cb` fires, so `cb` can read
+ *   rows [0, i] without re-entering the model handle.
+ * - `poll`, when non-null, is asked periodically on the calling thread; a
+ *   nonzero answer abandons the run, returning 0 with `*interrupted` set to 1.
+ *   `poll`, `poll_user`, and `interrupted` may be null.
+ * `draws`, `stats`, and `values` may each be null. */
+int stanli_sample_walnuts_values_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int warmup, int samples,
+    double max_error, double init_radius, const double* init, double* draws,
+    double* stats, double* values, stanli_draw_cb cb, void* user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted, char* err,
+    size_t err_len);
+
 /* Single-path Pathfinder: a normal approximation fitted along an L-BFGS
  * path, drawn from in milliseconds where a sampler takes seconds. Draws
  * come back UNCONSTRAINED, num_draws rows of stanli_n_unconstrained
