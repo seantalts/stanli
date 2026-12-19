@@ -234,7 +234,7 @@ void test_stale_read_dimensions(const std::string& mir) {
     fail("could not construct stale structured MIR fixture");
     return;
   }
-  const std::string stale = stanli::portable_writer::write_v2(program);
+  const std::string stale = stanli::portable_writer::write_portable(program);
   stanli::DataMap data;
   data.set_int("B", 1);
   try {
@@ -280,7 +280,8 @@ void test_malformed_vector_transform() {
     fail("could not replace malformed vector declaration");
     return;
   }
-  const std::string malformed = stanli::portable_writer::write_v2(program);
+  const std::string malformed =
+      stanli::portable_writer::write_portable(program);
   stanli::DataMap data;
   data.set_real("m", 0.0);
   data.set_real("s", 1.0);

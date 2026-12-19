@@ -90,7 +90,7 @@ Everything in stanli obeys three design principles from
   | KERNELS & RUNTIME                                                       |
   |  Pure-double BLAS/LAPACK primitives (Apple Accelerate on Apple silicon  |
   |  for selected dense kernels), fused GLMs, recording-scalar kernels,     |
-  |  & legacy.hpp fallback, per-runner EvalState + 64B-aligned ScratchArena |
+  |  pure-double solvers/pullbacks, per-runner EvalState + ScratchArena     |
   +-------------------------------------------------------------------------+
 ```
 
@@ -224,9 +224,8 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
   [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp))—alongside fused
   GLM kernels ([`fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
   [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), a recording-scalar
-  path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and a
-  localized Stan Math fallback ([`legacy.hpp`](../runtime/include/stanli/legacy.hpp))
-  for long-tail functions.
+  path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and
+  pure-double analytic pullbacks and solvers across every remaining kernel.
 
 ## The flat register/slot machine: `IrFrame` and the `VmFunc` bytecode VM
 

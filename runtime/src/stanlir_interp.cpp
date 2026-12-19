@@ -1472,10 +1472,12 @@ struct ColdCtx {
       return 0;
     }
     const KernelSite& site = m_.sites[op.aux];
-    KernelCtx& ctx = f_.ctxs[op.aux];
-    init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
-                         f_.states ? f_.states[op.aux] : nullptr);
     const KernelCall call = (KernelCall)op.sub;
+    bool pushed_state = false;
+    KernelState* const state =
+        acquire_kernel_state(f_, op.aux, site, call, pushed_state);
+    KernelCtx& ctx = f_.ctxs[op.aux];
+    init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state, state);
     const bool backward =
         call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
     TapeArena& tape = f_.tape;
@@ -1497,6 +1499,7 @@ struct ColdCtx {
     if (status != 0) return status;
     tape_commit_scratch(tape, saved_top, len, pad,
                         call == KernelCall::ForwardSaveScratch);
+    commit_kernel_state(f_, op.aux, pushed_state);
     return 0;
   }
 
@@ -3951,7 +3954,7 @@ class VmCompiler {
       return;
     }
     const KernelSite& site = m_.sites[op.aux];
-    if (site.dyn_lengths) {
+    if (site.dyn_lengths || site.state_stack) {
       emit_fallback(oi);
       return;
     }
@@ -5602,13 +5605,16 @@ SiteStorage::SiteStorage(const Module& m) {
   ctxs_.resize(m.sites.size() + kernel_call_ops(m));
   states_.resize(m.sites.size());
   state_ptrs_.assign(m.sites.size(), nullptr);
+  bool any_state_stack = false;
   for (size_t k = 0; k < m.sites.size(); ++k) {
     const KernelSite& s = m.sites[k];
     if (s.make_state) {
       states_[k].reset(s.make_state(kernel_shape(s)));
       state_ptrs_[k] = states_[k].get();
+      if (s.state_stack) any_state_stack = true;
     }
   }
+  if (any_state_stack) state_stacks_.resize(m.sites.size());
 }
 
 void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
@@ -5620,8 +5626,19 @@ void SiteStorage::bind(const Module& m, IrFrame& frame, EvalState& eval) {
   frame.n_ctxs = (int64_t)ctxs_.size();
   frame.eval_state = &eval;
   frame.states = state_ptrs_.data();
+  frame.state_stacks = state_stacks_.empty() ? nullptr : state_stacks_.data();
   frame.module = &m;
   frame.op_cache = &op_cache_;
+}
+
+void SiteStorage::reset_state_stacks() noexcept {
+  if (state_stacks_.empty()) return;
+  for (KernelStateStack& s : state_stacks_) s.reset();
+}
+
+void SiteStorage::rewind_state_stacks() noexcept {
+  if (state_stacks_.empty()) return;
+  for (KernelStateStack& s : state_stacks_) s.rewind_cursor();
 }
 
 FrameOpCache::~FrameOpCache() {
@@ -5746,6 +5763,7 @@ inline void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
 inline void InterpRunner::prepare(int32_t mode, bool values_only) {
   prepare_eval(mode, values_only);
   frame_.tape.reset();
+  sites_.reset_state_stacks();
   frame_.lp = 0.0;
   frame_.mode = mode;
 }
@@ -5818,6 +5836,7 @@ void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {
 
 void InterpRunner::throw_failure() {
   frame_.reverse_ready = false;
+  sites_.reset_state_stacks();
   // A failed C++ JIT entry returns without touching lp_comp; leave it as a
   // failed run_vm_function does.
   frame_.lp_comp = 0.0;
@@ -5949,10 +5968,12 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   const uint64_t zero_start = prof_ ? profile_ticks() : 0;
   zero_values(adj_.data(), (size_t)adj_zero_);
   if (prof_) note_zeroed(adj_zero_, zero_start);
-  if (frame_.multi_sweep)
+  if (frame_.multi_sweep) {
     frame_.tape.rewind_cursors();
-  else
+    sites_.rewind_state_stacks();
+  } else {
     frame_.reverse_ready = false;
+  }
   frame_.lp_adj = lp_adj;
   frame_.mode = 0;
   // adj_ is zero here, so each seed adds to its cell: a cell that several
@@ -6057,10 +6078,12 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
         }
       }
       if (prof_) note_zeroed(zeroed, zero_start);
-      if (frame_.multi_sweep)
+      if (frame_.multi_sweep) {
         frame_.tape.rewind_cursors();
-      else
+        sites_.rewind_state_stacks();
+      } else {
         frame_.reverse_ready = false;
+      }
       frame_.lp_adj = 0.0;
       frame_.mode = 0;
       if (r.off >= 0) adj[r.off + k] = 1.0;
@@ -6122,6 +6145,7 @@ double InterpRunner::forward_double(const double* params) {
   load_params(m_.functions[fn], params);
   run_or_throw(fn);
   frame_.tape.reset();
+  sites_.reset_state_stacks();
   return frame_.lp;
 }
 
@@ -6134,6 +6158,7 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
   load_params(fn, params);
   run_or_throw(wa_fn_);
   frame_.tape.reset();
+  sites_.reset_state_stacks();
   for (ValueId r : fn.results) {
     const int64_t len = m_.type(r).size();
     std::memcpy(out, vals_.data() + m_.val_offset[r.v],
@@ -6250,6 +6275,7 @@ STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
 #undef STANLI_JIT_CHECK_BLOCK_FN
 #undef STANLI_JIT_CHECK_FN
 static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
+                  offsetof(IrFrame, state_stacks) % alignof(void*) == 0 &&
                   offsetof(IrFrame, module) % alignof(void*) == 0 &&
                   offsetof(IrFrame, ctx_bound) % alignof(uint64_t) == 0 &&
                   offsetof(KernelCtx, state) % alignof(void*) == 0,

@@ -441,11 +441,13 @@ int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
   try {
     const Module& m = *static_cast<const Module*>(f->module);
     const KernelSite& site = m.sites[s->site];
-    KernelCtx& ctx = f->ctxs[s->site];
-    init_kernel_ctx_meta(ctx, site, s->unit_seed, f->eval_state,
-                         f->states ? f->states[s->site] : nullptr);
-    TapeArena& tape = f->tape;
     const KernelCall call = (KernelCall)s->call;
+    bool pushed_state = false;
+    KernelState* const state =
+        acquire_kernel_state(*f, s->site, site, call, pushed_state);
+    KernelCtx& ctx = f->ctxs[s->site];
+    init_kernel_ctx_meta(ctx, site, s->unit_seed, f->eval_state, state);
+    TapeArena& tape = f->tape;
     const bool backward =
         call != KernelCall::Forward && call != KernelCall::ForwardSaveScratch;
     bind_views(f, s, ctx, backward);
@@ -471,6 +473,7 @@ int32_t kernel_call(IrFrame* f, const KernelSlot* s) noexcept {
     if (status != 0) return status;
     tape_commit_scratch(tape, saved_top, len, pad,
                         call == KernelCall::ForwardSaveScratch);
+    commit_kernel_state(*f, s->site, pushed_state);
     return 0;
   } catch (...) {
     return store_exception(f);

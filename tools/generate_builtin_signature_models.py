@@ -49,7 +49,15 @@ from function_signature_common import (  # noqa: E402
 )
 
 
-DEFAULT_STANC = ROOT / "deps/stanc3/stanc"
+import toolchain  # noqa: E402
+
+DEFAULT_STANC = (
+    toolchain.stanli_compile()
+    if toolchain.stanli_compile().is_file()
+    else (ROOT / "deps/stanc3/stanli-compile"
+          if (ROOT / "deps/stanc3/stanli-compile").is_file()
+          else ROOT / "deps/stanc3/stanc")
+)
 DEFAULT_REGISTRY = ROOT / "build/dump_function_specs"
 DEFAULT_OUTPUT_DIR = ROOT / "tests/fixtures"
 DEFAULT_MANIFEST = ROOT / "tests/function_coverage/builtin_signatures_manifest.json"

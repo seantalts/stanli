@@ -12,7 +12,7 @@ import mptrans
 from mpfun import F, divide, minus, plus
 from mpvals import (TERM_LOG, Mat, Packed, RVec, StanReject, Unsupported, Vec, copy, flat, is_scalar, map1,
                     map2, mat_cols, matmul, to_real, transpose)
-from sexp import field
+from portable_mir import UnsizedView
 
 
 class Return(Exception):
@@ -65,29 +65,12 @@ def columns(name, val):
     return out
 
 
-def pat(n):
-    return n[0][1]
-
-
-def meta(n):
-    return n[1][1]
-
-
 def ty_of(n):
-    for item in meta(n):
-        if item[0] == "type_":
-            return item[1]
+    return n.unsized
 
 
 def ad_of(n):
-    for item in meta(n):
-        if item[0] == "adlevel":
-            return item[1] == "AutoDiffable"
-    return False
-
-
-def opt(x):
-    return x[0] if x else None
+    return not n.data_only
 
 
 def jflat(x, want_int):
@@ -225,17 +208,10 @@ def set_idx(base, idxs, val):
     return base
 
 
-def promote(v, ty):
-    if ty in ("UReal", "UVector", "URowVector", "UMatrix") or (
-            isinstance(ty, list) and _inner(ty) in ("UReal", "UVector", "URowVector", "UMatrix")):
+def promote(v, view):
+    if view.leaf in ("Real", "Vector", "RowVector", "Matrix"):
         return to_real(v)
     return v
-
-
-def _inner(t):
-    while isinstance(t, list) and t and t[0] == "UArray":
-        t = t[1]
-    return t
 
 
 def nan_fill(x):
@@ -262,11 +238,10 @@ class Interp:
         # wiener's series) that an evaluation has called: their values carry
         # CmdStan's method error (contract.check's `method`).
         self.methods = set()
-        for fd in field(mir, "functions_block"):
-            name = field(fd, "fdname")
-            self.funcs.setdefault(name, []).append(fd)
+        for fd in mir.fun_defs:
+            self.funcs.setdefault(fd.name, []).append(fd)
         self.env = {}
-        for s in field(mir, "prepare_data"):
+        for s in mir.prepare_data:
             self.stmt(s)(self.env)
 
     def logp(self, theta, record=False):
@@ -282,7 +257,7 @@ class Interp:
         TERM_LOG[0] = self.terms
         env = dict(self.env)
         try:
-            for s in field(self.mir, "log_prob"):
+            for s in self.mir.log_prob:
                 self.stmt(s)(env)
         finally:
             TERM_LOG[0] = None
@@ -324,7 +299,7 @@ class Interp:
         env["emit_transformed_parameters__"] = 1
         env["emit_generated_quantities__"] = 1
         try:
-            for s in field(self.mir, "generate_quantities"):
+            for s in self.mir.generate_quantities:
                 self.stmt(s)(env)
         except Return:
             pass
@@ -346,7 +321,7 @@ class Interp:
         self.terms = None
         self.theta = _Zeros()
         try:
-            for s in field(self.mir, "log_prob"):
+            for s in self.mir.log_prob:
                 self.stmt(s)(env)
         except (ArithmeticError, ValueError, StanReject):
             pass
@@ -394,33 +369,27 @@ class Interp:
         return c
 
     def idx(self, i):
-        if isinstance(i, str):
-            i = [i]
-        k = i[0]
-        if k == "Single":
-            e = self.expr(i[1])
+        k = i.kind
+        if k == "IndexSingle":
+            e = self.expr(i.args[0])
             return lambda env: ("S", e(env)) if not isinstance(e(env), list) else ("M", e(env))
-        if k == "All":
+        if k == "IndexAll":
             return lambda env: ("A",)
-        if k == "Upfrom":
-            e = self.expr(i[1])
+        if k == "IndexUpfrom":
+            e = self.expr(i.args[0])
             return lambda env: ("U", e(env))
-        if k == "Downfrom":
-            e = self.expr(i[1])
-            return lambda env: ("D", e(env))
-        if k == "Between":
-            a, b = self.expr(i[1]), self.expr(i[2])
+        if k == "IndexBetween":
+            a, b = self.expr(i.args[0]), self.expr(i.args[1])
             return lambda env: ("B", a(env), b(env))
-        if k == "MultiIndex":
-            e = self.expr(i[1])
+        if k == "IndexMulti":
+            e = self.expr(i.args[0])
             return lambda env: ("M", e(env))
         raise Unsupported("index kind " + k)
 
-    def _expr(self, node):
-        p = pat(node)
-        k = p[0]
+    def _expr_core(self, node):
+        k = node.kind
         if k == "Var":
-            name = p[1]
+            name = node.name
 
             def var(env):
                 try:
@@ -431,49 +400,38 @@ class Interp:
                     raise Draw(x.fn)
                 return x
             return var
-        if k == "Lit":
-            sort, val = p[1], p[2]
-            if sort == "Int":
-                v = int(val)
-            elif sort == "Real":
-                v = mpf(val)
-            else:
-                v = val
+        if k == "LitInt":
+            v = node.lit_i
             return lambda env: v
-        if k == "Promotion":
-            e = self.expr(p[1])
-            t = p[2]
-            return lambda env: promote(e(env), t)
-        if k == "Paren":
-            return self.expr(p[1])
+        if k == "LitReal":
+            v = mpf(node.lit_s) if node.lit_s else mpf(node.lit_f)
+            return lambda env: v
+        if k == "LitStr":
+            v = node.lit_s
+            return lambda env: v
         if k == "EAnd":
-            a, b = self.expr(p[1]), self.expr(p[2])
+            a, b = self.expr(node.args[0]), self.expr(node.args[1])
             return lambda env: int(bool(a(env)) and bool(b(env)))
         if k == "EOr":
-            a, b = self.expr(p[1]), self.expr(p[2])
+            a, b = self.expr(node.args[0]), self.expr(node.args[1])
             return lambda env: int(bool(a(env)) or bool(b(env)))
         if k == "TernaryIf":
-            c, a, b = self.expr(p[1]), self.expr(p[2]), self.expr(p[3])
+            c, a, b = self.expr(node.args[0]), self.expr(node.args[1]), self.expr(node.args[2])
             return lambda env: a(env) if c(env) else b(env)
         if k == "Indexed":
-            e = self.expr(p[1])
-            idxs = [self.idx(i) for i in p[2]]
+            e = self.expr(node.args[0])
+            idxs = [self.idx(i) for i in node.args[1:]]
             return lambda env: get_idx(e(env), [f(env) for f in idxs])
         if k == "FunApp":
-            return self.funapp(node, p)
-        if k == "ArrayLit" or k == "ArrayExpr":
-            es = [self.expr(e) for e in p[1]]
-            return lambda env: [f(env) for f in es]
-        if k == "RowVectorExpr":
-            es = [self.expr(e) for e in p[1]]
-
-            def rv(env):
-                vals = [f(env) for f in es]
-                if vals and isinstance(vals[0], RVec):
-                    return Mat([list(v) for v in vals])
-                return RVec(vals)
-            return rv
+            return self.funapp(node)
         raise Unsupported("expr " + k)
+
+    def _expr(self, node):
+        inner = self._expr_core(node)
+        if node.promoted:
+            view = node.unsized
+            return lambda env: promote(inner(env), view)
+        return inner
 
     def ad(self, node):
         """Whether `node` is an autodiff value at run time, as Stan's
@@ -485,77 +443,68 @@ class Interp:
         names = []
 
         def walk(n):
-            if isinstance(n, list):
-                if len(n) == 2 and isinstance(n[0], list) and n[0][:1] == ["pattern"]:
-                    if not ad_of(n):
-                        return
-                    if n[0][1][0] == "Var":
-                        names.append(n[0][1][1])
-                walk(n[0])
-                for e in n[1:]:
-                    walk(e)
+            if n.data_only:
+                return
+            if n.kind == "Var":
+                names.append(n.name)
+                return
+            for arg in n.args:
+                walk(arg)
         walk(node)
         frames, dyn = self.frames, self.dyn
         if not names:
             return lambda: dyn[-1]
         return lambda: any(frames[-1].get(nm, dyn[-1]) for nm in names)
 
-    def funapp(self, node, p):
-        fn = p[1]
-        args = p[2]
-        if isinstance(fn, str):
-            raise Unsupported("fn " + fn)
-        kind = fn[0]
+    def funapp(self, node):
+        kind = node.fn_lib
+        name = node.name
+        args = node.args
         ev = [self.expr(a) for a in args]
-        if kind == "CompilerInternal":
-            return self.internal(node, fn, args, ev)
-        if kind == "Operator":
-            return self.operator(fn[1] + "__", ev)
-        name = fn[1]
+        if kind == "Internal":
+            return self.internal(node, args, ev)
         if kind == "UserDefined":
-            return self.user_call(name, fn, args, ev)
-        if name in ("reduce_sum", "reduce_sum_static") and pat(args[0])[0] == "Var":
+            return self.user_call(name, args, ev)
+        if name in ("reduce_sum", "reduce_sum_static") and args[0].kind == "Var":
             sl = ev[1]
             ev2 = [sl, lambda env: 1, lambda env: len(sl(env))] + ev[3:]
             flags2 = [self.ad(args[1]), lambda: False, lambda: False] + [self.ad(a) for a in args[3:]]
-            return self.user_call(pat(args[0])[1], fn, None, ev2, flags2)
+            return self.user_call(args[0].name, None, ev2, flags2)
         if name in METHOD_FUNCTIONS:
-            inner = self._funapp_method(name, fn, args, ev)
+            inner = self._funapp_method(name, args, ev)
             methods = self.methods
 
             def marked(env):
                 methods.add(name)
                 return inner(env)
             return marked
-        suffix = fn[2]
-        return self._funapp_rest(node, fn, name, args, ev, suffix)
+        return self._funapp_rest(node, name, args, ev)
 
-    def _funapp_method(self, name, fn, args, ev):
-        if pat(args[0])[0] != "Var":
+    def _funapp_method(self, name, args, ev):
+        if args[0].kind != "Var":
             raise Unsupported("fn " + name)
+        udf = args[0].name
         if name in SOLVERS:
-            return self.solver(name, pat(args[0])[1], fn, ev[1:])
+            return self.solver(name, udf, ev[1:])
         if name in QUADRATURES:
-            return self.integrate_1d(name, pat(args[0])[1], fn, ev[1:])
-        return self.ode(name, pat(args[0])[1], fn, ev[1:])
+            return self.integrate_1d(name, udf, ev[1:])
+        return self.ode(name, udf, ev[1:])
 
-    def _funapp_rest(self, node, fn, name, args, ev, suffix):
-        if name == "map_rect" and pat(args[0])[0] == "Var":
-            return self.map_rect(pat(args[0])[1], fn, ev[1:])
+    def _funapp_rest(self, node, name, args, ev):
+        if name == "map_rect" and args[0].kind == "Var":
+            return self.map_rect(args[0].name, ev[1:])
         flags = [self.ad(a) for a in args]
-        if isinstance(suffix, list) and suffix[0] in ("FnDist", "FnLpdf", "FnLpmf"):
-            propto = (suffix[2] == "Unnormalized" if suffix[0] == "FnDist"
-                      else suffix[1] == "true")
+        if node.fn_suffix in ("Lpdf", "Lpmf"):
             base = name
             for s in ("_lpdf", "_lpmf", "_lupdf", "_lupmf"):
                 if base.endswith(s):
                     base = base[: -len(s)]
-            return self.density(base, ev, flags, propto)
+            return self.density(base, ev, flags, node.fn_propto)
         if name.endswith("__"):
             return self.operator(name, ev)
         if name.endswith(("_lpdf", "_lpmf", "_lupdf", "_lupmf")):
             base = name.rsplit("_", 1)[0]
-            return self.density(base, ev, flags, False)
+            return self.density(base, ev, flags, node.fn_propto)
         if name.endswith(("_lcdf", "_lccdf", "_cdf")):
             return self.cdf(name, ev)
         f = F.get(name)
@@ -565,7 +514,7 @@ class Interp:
             return draw
         if f is None:
             raise Unsupported("fn " + name)
-        if ty_of(node) == "UInt":
+        if ty_of(node) == UnsizedView(0, "Int"):
             # An int-valued call (the sum of an empty int array, say) can
             # come back as an mpf when the value alone does not show its type.
             def int_call(env):
@@ -574,13 +523,13 @@ class Interp:
             return int_call
         return lambda env: f(*[e(env) for e in ev])
 
-    def call_with(self, udf, fn, values):
+    def call_with(self, udf, values):
         """Call the user function udf with the given values as arguments."""
         ev = [(lambda env, x=x: x) for x in values]
         flags = [(lambda: True) for _ in values]
-        return self.user_call(udf, fn, None, ev, flags)({})
+        return self.user_call(udf, None, ev, flags)({})
 
-    def solver(self, name, udf, fn, ev):
+    def solver(self, name, udf, ev):
         """algebra_solver, solve_newton and solve_powell: the root of the
         system near the guess, by Newton's method at the working precision
         (mpsolve.newton). Stan's solvers stop at their tolerances; this one
@@ -604,11 +553,11 @@ class Interp:
             extra = [r(env) for r in rest]
 
             def f(x):
-                return flat(self.call_with(udf, fn, [Vec(x)] + extra))
+                return flat(self.call_with(udf, [Vec(x)] + extra))
             return Vec(mpsolve.newton(f, list(guess)))
         return run
 
-    def integrate_1d(self, name, udf, fn, ev):
+    def integrate_1d(self, name, udf, ev):
         """integrate_1d(f, a, b, theta, x_r, x_i[, rel_tol]) and the variadic
         integrate_1d_double_exponential and integrate_1d_gauss_kronrod
         (f, a, b, [rel_tol, abs_tol, max_steps,] args...) by mpmath's
@@ -637,14 +586,14 @@ class Interp:
                         xc = mpf("nan")
                     else:
                         xc = (lo - x) if x - lo < hi - x else (hi - x)
-                    return self.call_with(udf, fn, [x, xc] + extra)
+                    return self.call_with(udf, [x, xc] + extra)
                 return mp.quad(g, [lo, hi])
             if not infinite and a < 0 < b:
                 return piece(a, mpf(0)) + piece(mpf(0), b)
             return piece(a, b)
         return run
 
-    def ode(self, name, udf, fn, ev):
+    def ode(self, name, udf, ev):
         """The non-stiff and stiff ODE solvers (ode_rk45, ode_bdf, ode_adams,
         ode_ckrk, their _tol forms and integrate_ode_*): the solution at each
         output time by mpmath's Taylor-series integrator (mp.odefun) at the
@@ -675,7 +624,7 @@ class Interp:
 
             def F(t, y):
                 arg = list(y) if legacy else Vec(y)
-                return flat(self.call_with(udf, fn, [t, arg] + extra))
+                return flat(self.call_with(udf, [t, arg] + extra))
             sol = mp.odefun(F, t0, y0)
             ys = []
             for t in ts:
@@ -685,14 +634,14 @@ class Interp:
             return [list(y) if legacy else Vec(y) for y in ys]
         return run
 
-    def map_rect(self, udf, fn, ev):
+    def map_rect(self, udf, ev):
         """map_rect(f, shared, job_params, x_r, x_i): the concatenated f of
         each job."""
         def run(env):
             shared, jobs, xr, xi = [e(env) for e in ev]
             out = []
             for j in range(len(jobs)):
-                out.extend(flat(self.call_with(udf, fn, [shared, jobs[j], xr[j], xi[j]])))
+                out.extend(flat(self.call_with(udf, [shared, jobs[j], xr[j], xi[j]])))
             return Vec(out)
         return run
 
@@ -784,14 +733,11 @@ class Interp:
             return lambda env: int(f(a(env), b(env)))
         raise Unsupported("op " + name)
 
-    def internal(self, node, fn, args, ev):
-        what = fn[1]
-        if isinstance(what, list) and what[0] == "FnReadParam":
-            return self.read_param(node, what)
+    def internal(self, node, args, ev):
+        what = node.name
         if what == "FnReadData":
-            name = args[0][0][1][2]
-            t = ty_of(node)
-            want_int = _inner(t) == "UInt"
+            name = args[0].lit_s
+            want_int = node.unsized.leaf == "Int"
 
             def rd(env):
                 if name not in self.data:
@@ -811,19 +757,15 @@ class Interp:
                     return Mat([list(v) for v in vals])
                 return RVec(vals)
             return mk
-        raise Unsupported("internal " + (what if isinstance(what, str) else what[0]))
+        raise Unsupported("internal " + what)
 
-    def read_param(self, node, what):
-        cons = field(what, "constrain")
-        dims_e = [self.expr(d) for d in field(what, "dims")] if field(what, "dims") else []
-        t = ty_of(node)
-        kind = cons if isinstance(cons, str) else cons[0]
-        bexpr = [self.expr(b) for b in cons[1:]] if not isinstance(cons, str) else []
-        na = 0
-        bt = t
-        while isinstance(bt, list) and bt[0] == "UArray":
-            na += 1
-            bt = bt[1]
+    def read_param(self, node, trans, read_dims):
+        dims_e = [self.expr(d) for d in read_dims]
+        view = ty_of(node)
+        kind = trans.kind if trans is not None else "Identity"
+        bexpr = [self.expr(b) for b in trans.args] if trans is not None else []
+        na = view.depth
+        bt = view.leaf
         el = mptrans.elementwise(kind, bexpr)
 
         def run(env):
@@ -887,16 +829,16 @@ class Interp:
                 else:
                     raise Unsupported("transform " + kind)
                 self.add_target(j)
-                return Vec(x) if bt != "URowVector" else RVec(x)
+                return Vec(x) if bt != "RowVector" else RVec(x)
 
             def shape(xs):
-                if bt == "UReal":
+                if bt == "Real":
                     return xs[0]
-                if bt == "UVector":
+                if bt == "Vector":
                     return Vec(xs)
-                if bt == "URowVector":
+                if bt == "RowVector":
                     return RVec(xs)
-                if bt == "UMatrix":
+                if bt == "Matrix":
                     r, c = idims
                     return Mat([[xs[j * r + i] for j in range(c)] for i in range(r)])
                 raise Unsupported("shape " + str(bt))
@@ -911,29 +853,30 @@ class Interp:
     def overload(self, name, args):
         """The definition of `name` whose argument types match the call."""
         fds = self.funcs.get(name, [])
-        fds = [fd for fd in fds if field(fd, "fdbody")] or fds
+        fds = [fd for fd in fds if fd.body] or fds
         if len(fds) < 2:
             return fds[-1] if fds else None
         actual = [ty_of(a) for a in args]
+        real_v = UnsizedView(0, "Real")
+        int_v = UnsizedView(0, "Int")
         for promote in (False, True):
             for fd in fds:
-                formal = [a[2] for a in field(fd, "fdargs")]
+                formal = fd.arg_views
                 if len(formal) == len(actual) and all(
-                        f == a or (promote and (f, a) == ("UReal", "UInt"))
+                        f == a or (promote and f == real_v and a == int_v)
                         for f, a in zip(formal, actual)):
                     return fd
         raise Unsupported("no overload of %s for %s" % (name, actual))
 
-    def user_call(self, name, fn, args, ev, flags=None):
+    def user_call(self, name, args, ev, flags=None):
         fd = self.overload(name, args)
         if fd is None:
             raise Unsupported("udf " + name)
-        fargs = field(fd, "fdargs")
-        body = field(fd, "fdbody")
+        body = fd.body
         if flags is None:
             flags = [self.ad(a) for a in args]
-        names = [a[1] for a in fargs]
-        fad = [a[0] == "AutoDiffable" for a in fargs]
+        names = fd.arg_names
+        fad = [not d for d in fd.arg_data_only]
         # Compiled on the first call and shared, so a recursive function
         # does not compile its own body forever.
         compiled = self.bodies.setdefault(id(fd), [])
@@ -956,22 +899,19 @@ class Interp:
             return None
         return call
 
-    def decl_default(self, s):
-        if isinstance(s, str):
-            s = [s]
-        k = s[0]
-        if k == "SInt":
+    def _elem_default(self, elem_base, elem_dims):
+        if elem_base == "SInt":
             return lambda env: 0
-        if k == "SReal":
+        if elem_base == "SReal":
             return lambda env: mpf("nan")
-        if k == "SVector":
-            e = self.expr(s[2])
+        if elem_base == "SVector":
+            e = self.expr(elem_dims[0])
             return lambda env: Vec([mpf("nan")] * e(env))
-        if k == "SRowVector":
-            e = self.expr(s[2])
+        if elem_base == "SRowVector":
+            e = self.expr(elem_dims[0])
             return lambda env: RVec([mpf("nan")] * e(env))
-        if k == "SMatrix":
-            r, c = self.expr(s[2]), self.expr(s[3])
+        if elem_base == "SMatrix":
+            r, c = self.expr(elem_dims[0]), self.expr(elem_dims[1])
 
             def smat(env):
                 nr, nc = r(env), c(env)
@@ -979,37 +919,47 @@ class Interp:
                     return mpdense.DMat(mpdense.np.full((nr, nc), mpdense.np.nan))
                 return Mat([[mpf("nan")] * nc for _ in range(nr)])
             return smat
-        if k == "SArray":
-            inner = self.decl_default(s[1])
-            n = self.expr(s[2])
-            return lambda env: [inner(env) for _ in range(n(env))]
-        raise Unsupported("sized " + k)
+        raise Unsupported("sized " + elem_base)
+
+    def decl_default(self, s):
+        if s.base != "SArray":
+            return self._elem_default(s.base, s.dims)
+        elem_arity = {"SVector": 1, "SRowVector": 1, "SMatrix": 2}.get(s.elem_base, 0)
+        split = len(s.dims) - elem_arity
+        array_dims = [self.expr(d) for d in s.dims[:split]]
+        inner = self._elem_default(s.elem_base, s.dims[split:])
+        for dim_e in reversed(array_dims):
+            prev = inner
+            inner = (lambda env, p=prev, n=dim_e: [p(env) for _ in range(n(env))])
+        return inner
 
     def _stmt(self, node):
-        p = pat(node)
-        k = p[0]
+        k = node.kind
         if k == "Skip":
             return lambda env: None
-        if k == "Block" or k == "SList":
-            ss = [self.stmt(s) for s in p[1]]
+        if k in ("Block", "SList"):
+            ss = [self.stmt(s) for s in node.body]
 
             def blk(env):
                 for s in ss:
                     s(env)
             return blk
         if k == "Decl":
-            name = field(p, "decl_id")
-            dt = field(p, "decl_type")
-            init = field(p, "initialize")
-            if init == "Default" or init == "Uninit" or (isinstance(init, list) and init[0] == "Uninit"):
-                if dt[0] == "Sized":
-                    d = self.decl_default(dt[1])
+            name = node.decl_id
+            dt = node.decl_type
+            if not node.has_init:
+                if dt.is_sized:
+                    d = self.decl_default(dt.sized)
 
                     def decl(env):
                         env[name] = d(env)
                     return decl
                 return lambda env: env.__setitem__(name, None)
-            e = self.expr(init[1])
+            if (node.init.kind == "FunApp" and node.init.fn_lib == "Internal"
+                    and node.init.name == "FnReadParam"):
+                e = self.read_param(node.init, node.read_transform, node.read_dims)
+            else:
+                e = self.expr(node.init)
 
             def decl2(env):
                 try:
@@ -1018,12 +968,9 @@ class Interp:
                     env[name] = Drawn(d.fn)
             return decl2
         if k == "Assignment":
-            lv = p[1]
-            rhs = self.expr(p[3])
-            if lv[0][0] != "LVariable":
-                raise Unsupported("lvalue " + lv[0][0])
-            name = lv[0][1]
-            idxs = [self.idx(i) for i in lv[1]]
+            name = node.lhs
+            idxs = [self.idx(i) for i in node.lhs_indices]
+            rhs = self.expr(node.rhs)
             if not idxs:
                 def asg(env):
                     try:
@@ -1041,8 +988,17 @@ class Interp:
                 except Draw as d:
                     env[name] = Drawn(d.fn)
             return asg2
-        if k == "TargetPE" or k == "JacobianPE":
-            e = self.expr(p[1])
+        if k == "MultiAssign":
+            targets = node.targets
+            call_e = self.expr(node.call)
+
+            def masg(env):
+                vals = call_e(env)
+                for target, val in zip(targets, vals):
+                    env[target] = copy(val)
+            return masg
+        if k == "TargetPE":
+            e = self.expr(node.target)
 
             def tpe(env):
                 v = e(env)
@@ -1050,10 +1006,10 @@ class Interp:
                 self.add_target(mp.fsum(flat(v)) if isinstance(v, list) else v)
             return tpe
         if k == "For":
-            var = field(p, "loopvar")
-            lo = self.expr(field(p, "lower"))
-            hi = self.expr(field(p, "upper"))
-            body = self.stmt(field(p, "body"))
+            var = node.loopvar
+            lo = self.expr(node.lower)
+            hi = self.expr(node.upper)
+            body = self.stmt(node.body[0])
 
             def loop(env):
                 a, b = lo(env), hi(env)
@@ -1067,8 +1023,8 @@ class Interp:
                         break
             return loop
         if k == "While":
-            c = self.expr(p[1])
-            body = self.stmt(p[2])
+            c = self.expr(node.cond)
+            body = self.stmt(node.body[0])
 
             def wh(env):
                 while c(env):
@@ -1080,9 +1036,9 @@ class Interp:
                         break
             return wh
         if k == "IfElse":
-            c = self.expr(p[1])
-            a = self.stmt(p[2])
-            b = self.stmt(p[3][0]) if p[3] else None
+            c = self.expr(node.cond)
+            a = self.stmt(node.body[0])
+            b = self.stmt(node.body[1]) if len(node.body) > 1 else None
 
             def ife(env):
                 if c(env):
@@ -1091,11 +1047,19 @@ class Interp:
                     b(env)
             return ife
         if k == "Return":
-            e = self.expr(p[1][0]) if p[1] else None
+            if not node.values:
+                return lambda env: (_ for _ in ()).throw(Return(None))
+            if len(node.values) == 1:
+                e = self.expr(node.values[0])
 
-            def ret(env):
-                raise Return(e(env) if e else None)
-            return ret
+                def ret1(env):
+                    raise Return(e(env))
+                return ret1
+            es = [self.expr(v) for v in node.values]
+
+            def ret_n(env):
+                raise Return(tuple(e(env) for e in es))
+            return ret_n
         if k == "Break":
             def br(env):
                 raise Break()
@@ -1104,30 +1068,21 @@ class Interp:
             def co(env):
                 raise Continue()
             return co
-        if k == "Profile":
-            ss = [self.stmt(s) for s in p[2]]
-
-            def prof(env):
-                for s in ss:
-                    s(env)
-            return prof
         if k == "NRFunApp":
-            fn = p[1]
-            if fn[0] == "CompilerInternal":
-                what = fn[1]
-                nm = what if isinstance(what, str) else what[0]
+            if node.fn_lib == "Internal":
+                nm = node.fn_name
                 if nm == "FnReject" or nm == "FnFatalError":
                     def rj(env):
                         raise StanReject("reject")
                     return rj
                 if nm == "FnReadData":
-                    return self.read_data_stmt(p[2])
+                    return self.read_data_stmt(node.args)
                 if nm == "FnWriteParam":
-                    return self.write_param(field(what, "var"))
+                    return self.write_param(node.args[0])
                 return lambda env: None
-            if fn[0] == "UserDefined":
-                ev = self.funapp_node_nr(p)
-                return ev
+            if node.fn_lib == "UserDefined":
+                ev = [self.expr(a) for a in node.args]
+                return self.user_call(node.fn_name, node.args, ev)
             return lambda env: None
         raise Unsupported("stmt " + k)
 
@@ -1137,13 +1092,13 @@ class Interp:
         the variable and the element's indices."""
         e = self.expr(node)
         idxs = []
-        if pat(node)[0] == "Indexed":
-            idxs = [i for i in pat(node)[2]]
-            if any(i[0] != "Single" for i in idxs):
+        if node.kind == "Indexed":
+            idx_nodes = node.args[1:]
+            if any(i.kind != "IndexSingle" for i in idx_nodes):
                 raise Unsupported("write of a slice")
-            idxs = [self.expr(i[1]) for i in idxs]
-            node = pat(node)[1]
-        name = pat(node)[1]
+            idxs = [self.expr(i.args[0]) for i in idx_nodes]
+            node = node.args[0]
+        name = node.name
 
         def wr(env):
             try:
@@ -1158,8 +1113,8 @@ class Interp:
     def read_data_stmt(self, args):
         """FnReadData__(x, context__, "x"): the named input, whole, into the
         declared x, whose default value gives the shape to fill."""
-        var = args[0][0][1][1]
-        key = args[2][0][1][2]
+        var = args[0].name
+        key = args[2].lit_s
 
         def scalar(template, value):
             value = jflat(value, isinstance(template, int))[0]
@@ -1194,12 +1149,6 @@ class Interp:
                 raise RuntimeError("missing data " + key)
             env[var] = fill(env[var], self.data[key])
         return rd
-
-    def funapp_node_nr(self, p):
-        fn = p[1]
-        args = p[2]
-        ev = [self.expr(a) for a in args]
-        return self.user_call(fn[1], fn, args, ev)
 
 
 from mpextra import EXTRA_DENS  # noqa: E402

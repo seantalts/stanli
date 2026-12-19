@@ -61,9 +61,11 @@ if(NOT EMBEDDED)
     expect_tool(${tool} 1)
   endforeach()
 endif()
-# Stock stanc invoked with stanli-compile's argv emits C++, not portable MIR.
-# Embedded tools ignore this broken sidecar; standalone tools must fail.
-configure_file("${STANC}" "${portable}" COPYONLY)
+# Install a genuinely invalid sidecar executable at stanli-compile (never copy
+# ${STANC}, which may itself be a valid stanli-compile when stock stanc is
+# absent). Embedded tools ignore this broken sidecar; standalone tools must
+# fail rather than accept it.
+configure_file("${bin}/stanli_check${EXE_SUFFIX}" "${portable}" COPYONLY)
 foreach(tool stanli_check stanli_run)
   if(EMBEDDED)
     expect_tool(${tool} 0)

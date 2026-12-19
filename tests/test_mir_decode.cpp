@@ -98,7 +98,7 @@ size_t replace_assignment_with_all(std::string& text, const std::string& lhs,
       ++count;
     }
   });
-  text = write_v2(program);
+  text = write_portable(program);
   return count;
 }
 
@@ -495,7 +495,7 @@ void check_nullary_math_constants() {
     call.kind = mir::Expr::FunApp;
     call.name = item.first;
     CompiledModel model =
-        compile_model(write_v2(target_program(call)), DataMap{});
+        compile_model(write_portable(target_program(call)), DataMap{});
     Executor executor(std::move(model.program));
     check(executor.gradient(nullptr) == item.second,
           std::string(item.first) + " nullary constant decodes and evaluates");
@@ -504,7 +504,7 @@ void check_nullary_math_constants() {
     if (call.name == "log2" || call.name == "log10") {
       call.args = {literal(call.name == "log2" ? 8.0 : 1000.0)};
       CompiledModel unary =
-          compile_model(write_v2(target_program(call)), DataMap{});
+          compile_model(write_portable(target_program(call)), DataMap{});
       Executor unary_executor(std::move(unary.program));
       check(unary_executor.gradient(nullptr) == 3.0,
             call.name + " unary overload preserved");
@@ -512,7 +512,7 @@ void check_nullary_math_constants() {
     } else {
       call.args = {literal()};
     }
-    expect_error(write_v2(target_program(call)), call.name + " call",
+    expect_error(write_portable(target_program(call)), call.name + " call",
                  call.name + " wrong arity rejected");
   }
 }
@@ -558,7 +558,7 @@ mir::Program read_fixture(const std::string& path) {
 // A decoded fixture survives a round trip through the test writer.
 void check_round_trip(const std::string& path) {
   const mir::Program decoded = read_fixture(path);
-  const mir::Program again = decode_program(write_v2(decoded));
+  const mir::Program again = decode_program(write_portable(decoded));
   check(write_program_object(again) == write_program_object(decoded),
         path + " survives a round trip through the writer");
 }
@@ -567,7 +567,7 @@ void check_round_trip(const std::string& path) {
 // through the test writer.
 void check_round_trip_lowering() {
   const std::string text = slurp("tests/fixtures/es.mir");
-  const std::string again = write_v2(decode_program(text));
+  const std::string again = write_portable(decode_program(text));
 
   DataMap data;
   data.set_int("J", 8);
@@ -609,7 +609,7 @@ void check_full_span_assignment_lowering() {
   const auto decoded_pair = [](const std::string& fixture_text,
                                const std::string& what) {
     const mir::Program fixture_program = decode_program(fixture_text);
-    const std::string written_text = write_v2(fixture_program);
+    const std::string written_text = write_portable(fixture_program);
     const mir::Program written_program = decode_program(written_text);
     check(write_program_object(written_program) ==
               write_program_object(fixture_program),
@@ -721,7 +721,7 @@ void check_full_span_assignment_lowering() {
           "full-span mismatch fixture found its assignment");
     // stanc's C++ drops an lhs whose indexes are all `:` and assigns the
     // whole variable, so CmdStan reports the row vector's columns.
-    expect_eval_error(write_v2(mismatch),
+    expect_eval_error(write_portable(mismatch),
                       "vector assign columns: assigning variable x (4) and "
                       "right hand side columns (3) must match in size",
                       "full-span row-vector width mismatch");
@@ -743,7 +743,7 @@ void check_full_span_assignment_lowering() {
         };
     check(reorient(wrong_view.log_prob),
           "full-span view mismatch fixture found its assignment");
-    expect_compile_error(write_v2(wrong_view),
+    expect_compile_error(write_portable(wrong_view),
                          "assignment logical view mismatch for x",
                          "full-span vector orientation mismatch");
   }
@@ -874,7 +874,7 @@ void check_overload_finalization() {
       has_overloads |=
           unresolved.fun_defs[i].name == unresolved.fun_defs[j].name;
   check(has_overloads, "overload fixture contains pre-resolution collisions");
-  const mir::Program decoded = decode_program(write_v2(unresolved));
+  const mir::Program decoded = decode_program(write_portable(unresolved));
   check(write_program_object(decoded) == write_program_object(resolved),
         "portable decoder applies overload finalization once");
 }
@@ -1064,7 +1064,7 @@ void check_multi_results() {
   program.log_prob = {real_parameter("theta"), decl("a", sized("SReal")),
                       decl("b", sized("SVector", {2}))};
   for (mir::Stmt& s : use_f(var("theta", kReal))) program.log_prob.push_back(s);
-  const std::string wire = write_v2(program);
+  const std::string wire = write_portable(program);
   const mir::Program decoded = decode_program(wire);
   check(decoded.fun_defs.at(0).results.size() == 2 &&
             decoded.fun_defs[0].body.at(0).fn_args.size() == 2 &&
@@ -1089,7 +1089,7 @@ void check_multi_results() {
   loop.upper = integer(3);
   loop.body = {block(use_f(var("theta", kReal)))};
   looped.log_prob.push_back(loop);
-  const Density thrice = density(write_v2(looped), DataMap{}, 3.0);
+  const Density thrice = density(write_portable(looped), DataMap{}, 3.0);
   check(thrice.value == 45.0 && thrice.gradient == 24.0,
         "a MultiAssign in a loop assigns on every trip");
 
@@ -1111,7 +1111,7 @@ void check_multi_results() {
                    assign("k", var("a", kReal)),
                    target(call("sum", {var("b", kVector)}, kReal))})};
   dynamic.log_prob.push_back(w);
-  const Density looping = density(write_v2(dynamic), DataMap{}, 3.0);
+  const Density looping = density(write_portable(dynamic), DataMap{}, 3.0);
   check(looping.value == 24.0 && looping.gradient == 14.0,
         "a MultiAssign in a parameter-dependent while loop");
 
@@ -1133,7 +1133,7 @@ void check_multi_results() {
                   kReal))};
   data.log_prob.back().target.data_only = false;
   data.log_prob.back().target.args[1].data_only = false;
-  const Density prepared = density(write_v2(data), DataMap{}, 3.0);
+  const Density prepared = density(write_portable(data), DataMap{}, 3.0);
   check(prepared.value == 16.0 && prepared.gradient == 4.0,
         "the MIR interpreter assigns each result in transformed data");
 
@@ -1154,27 +1154,27 @@ void check_multi_results() {
   // Validation.
   mir::Program short_targets = program;
   short_targets.log_prob[3].fn_args.pop_back();
-  expect_error(write_v2(short_targets), "MultiAssign",
+  expect_error(write_portable(short_targets), "MultiAssign",
                "a MultiAssign of one value");
   mir::Program three = program;
   three.log_prob.push_back(decl("c", sized("SReal")));
   three.log_prob[3].fn_args.push_back(var("c", kReal));
   std::swap(three.log_prob[3], three.log_prob.back());
   std::swap(three.log_prob[3], three.log_prob[4]);
-  expect_error(write_v2(three), "f returns 2 values, not 3",
+  expect_error(write_portable(three), "f returns 2 values, not 3",
                "a MultiAssign with more targets than results");
   mir::Program in_expression = program;
   in_expression.log_prob.resize(3);
   in_expression.log_prob.push_back(target(call_f(var("theta", kReal))));
-  expect_error(write_v2(in_expression), "returns several values outside",
+  expect_error(write_portable(in_expression), "returns several values outside",
                "a call of a tuple function outside a MultiAssign");
   mir::Program bad_return = program;
   bad_return.fun_defs[0].body[0].fn_args.push_back(real(1));
-  expect_error(write_v2(bad_return), "gives 3 values, not 2",
+  expect_error(write_portable(bad_return), "gives 3 values, not 2",
                "a return with the wrong number of values");
   mir::Program undeclared = program;
   undeclared.log_prob.erase(undeclared.log_prob.begin() + 2);
-  expect_error(write_v2(undeclared), "target b is not declared",
+  expect_error(write_portable(undeclared), "target b is not declared",
                "a MultiAssign target without a declaration");
 }
 
@@ -1261,7 +1261,7 @@ void check_decompositions() {
     Density got{std::nan(""), std::nan("")};
     std::string error;
     try {
-      got = density(write_v2(program), data, 0.5);
+      got = density(write_portable(program), data, 0.5);
     } catch (const std::exception& e) {
       error = e.what();
     }
@@ -1305,7 +1305,7 @@ void check_decompositions() {
   Density folded{std::nan(""), std::nan("")};
   std::string csr_error;
   try {
-    folded = density(write_v2(csr), data, 2.0);
+    folded = density(write_portable(csr), data, 2.0);
   } catch (const std::exception& e) {
     csr_error = e.what();
   }
@@ -1322,7 +1322,7 @@ void check_decompositions() {
   for (mir::Expr& t : active.log_prob[4].fn_args) t.data_only = false;
   bool refused = false;
   try {
-    (void)compile_model(write_v2(active), data);
+    (void)compile_model(write_portable(active), data);
   } catch (const std::exception& e) {
     refused = std::string(e.what()).find(
                   "csr_extract: the number of nonzero entries depends on the "
@@ -1332,7 +1332,7 @@ void check_decompositions() {
   mir::Program short_qr = csr;
   short_qr.log_prob[4].rhs.name = "qr_thin";
   short_qr.log_prob[4].rhs.args = {var("S", kMatrix, true)};
-  expect_error(write_v2(short_qr), "qr_thin returns 2 values, not 3",
+  expect_error(write_portable(short_qr), "qr_thin returns 2 values, not 3",
                "a library decomposition with too many targets");
 }
 
@@ -1430,7 +1430,7 @@ void check_tuple_interface() {
           {call("sum", {var("d_a", ints, true)}, kInt), var("theta", kReal)},
           kReal))};
   program.log_prob.back().target.data_only = false;
-  const std::string text = write_v2(program, wire);
+  const std::string text = write_portable(program, wire);
   const mir::Program decoded = decode_program(text);
   check(decoded.input_vars.size() == 2 &&
             decoded.input_vars[0].first == "d_a" &&
@@ -1478,7 +1478,7 @@ void check_tuple_interface() {
   mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
   mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
   const mir::Program unmangled =
-      decode_program(write_v2(mangled, mangled_wire));
+      decode_program(write_portable(mangled, mangled_wire));
   const mir::detail::TupleLeaf* keyword =
       mir::detail::tuple_leaf(unmangled, "class.2");
   check(keyword && keyword->base == "class" && keyword->key == "class.2" &&
@@ -1487,19 +1487,19 @@ void check_tuple_interface() {
 
   WireTuples missing = wire;
   missing.leaves.pop_back();
-  expect_error(write_v2(program, missing), "a leaf of d has no variable",
+  expect_error(write_portable(program, missing), "a leaf of d has no variable",
                "a tuple leaf without a variable");
   WireTuples stray = wire;
   stray.leaves.push_back({"d_c", "d", {{1, 3}}});
-  expect_error(write_v2(program, stray), "no leaf of a tuple variable",
+  expect_error(write_portable(program, stray), "no leaf of a tuple variable",
                "a leaf the tuple type does not have");
   mir::Program wrong_key = program;
   wrong_key.prepare_data[3].fn_args[2].lit_s = "d_b";
-  expect_error(write_v2(wrong_key, wire), "not read under its key d.2",
+  expect_error(write_portable(wrong_key, wire), "not read under its key d.2",
                "a data leaf read under another key");
   mir::Program local = program;
   local.log_prob.push_back(decl("g", sized("STuple")));
-  expect_error(write_v2(local, wire), "a tuple type outside",
+  expect_error(write_portable(local, wire), "a tuple type outside",
                "a tuple type in a declaration");
 
   // An array of tuples prints as stan_print spells it.
@@ -1518,21 +1518,23 @@ void check_tuple_interface() {
   item.components.resize(2);
   print.print_layout = {mir::PrintItem{}, item};
   printed.log_prob.push_back(print);
-  const mir::Program decoded_print = decode_program(write_v2(printed, wire));
+  const mir::Program decoded_print =
+      decode_program(write_portable(printed, wire));
   check(
       decoded_print.log_prob.back().print_layout.size() == 2 &&
           decoded_print.log_prob.back().print_layout[1].components.size() == 2,
       "a print layout decodes");
   std::string message;
   try {
-    (void)density(write_v2(printed, wire), data, 2.0);
+    (void)density(write_portable(printed, wire), data, 2.0);
   } catch (const std::exception& error) {
     message = error.what();
   }
   check(message.find("d=[(1,[1,2]),(2,[3,4]),(3,[5,6])]") != std::string::npos,
         "an array of tuples is printed as stan_print spells it: " + message);
   printed.log_prob.back().print_layout[1].components.pop_back();
-  expect_error(write_v2(printed, wire), "print layout does not take every",
+  expect_error(write_portable(printed, wire),
+               "print layout does not take every",
                "a print layout that leaves an argument");
 }
 
@@ -1550,7 +1552,7 @@ void check_exact_float_bits() {
       0xfff0000000000000ULL, 0x7ff8000000000042ULL, 0x0000000000000001ULL};
   for (uint64_t bits : patterns) {
     std::memcpy(&program.log_prob[0].target.lit, &bits, sizeof(bits));
-    const mir::Program decoded = decode_program(write_v2(program));
+    const mir::Program decoded = decode_program(write_portable(program));
     uint64_t got = 0;
     std::memcpy(&got, &decoded.log_prob[0].target.lit, sizeof(got));
     check(got == bits,
@@ -1566,7 +1568,7 @@ void check_output_annotations() {
   if (annotated.output_vars.empty()) return;
   const std::vector<std::string> want = {"latent", "foo"};
   annotated.output_vars[0].annotations = want;
-  const std::string text = write_v2(annotated);
+  const std::string text = write_portable(annotated);
 
   const mir::Program portable = decode_program(text);
   check(portable.output_vars[0].annotations == want,
@@ -1597,7 +1599,7 @@ void check_function_annotations() {
   const std::vector<mir::FunAnnotation> want = {{"vjp", {"g_vjp"}},
                                                 {"extern", {}}};
   program.fun_defs[0].annotations = want;
-  const std::string text = write_v2(program);
+  const std::string text = write_portable(program);
   check(text.rfind("STANLI6:", 0) == 0, "the writer writes v6");
   const mir::Program decoded = decode_program(text);
   const mir::FunDef& f = decoded.fun_defs[0];
@@ -1615,7 +1617,7 @@ void check_function_annotations() {
       mir::Program bad = program;
       bad.fun_defs[0].annotations = {{name, args}};
       expect_error(
-          write_v2(bad),
+          write_portable(bad),
           "@" + name + " takes exactly one function name, found " +
               std::to_string(args.size()) + " arguments",
           "@" + name + " with " + std::to_string(args.size()) + " arguments");
@@ -1630,13 +1632,13 @@ void check_function_annotations() {
   // A program without functions has the same payload in both versions.
   mir::Program no_functions = program;
   no_functions.fun_defs.clear();
-  const std::string v6 = write_v2(no_functions);
+  const std::string v6 = write_portable(no_functions);
   check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
             write_program_object(decode_program(v6)),
         "a v5 document decodes as v6 without function annotations");
   // A v5 document with functions: the reader takes no annotation lists, and
   // every function decodes as it was written, without annotations.
-  const std::string v5 = write_v2(program, {}, 5);
+  const std::string v5 = write_portable(program, {}, 5);
   check(v5.rfind("STANLI5:", 0) == 0, "the writer writes v5 on request");
   const mir::Program from_v5 = decode_program(v5);
   check(from_v5.fun_defs.size() == program.fun_defs.size(),
@@ -1647,7 +1649,7 @@ void check_function_annotations() {
   mir::Program unannotated = program;
   for (mir::FunDef& g : unannotated.fun_defs) g.annotations.clear();
   check(write_program_object(from_v5) ==
-            write_program_object(decode_program(write_v2(unannotated))),
+            write_program_object(decode_program(write_portable(unannotated))),
         "a v5 document with functions decodes as v6 without annotations");
 }
 
@@ -1655,50 +1657,51 @@ void check_structural_rejections() {
   mir::Expr indexed;
   indexed.kind = mir::Expr::Indexed;
   indexed.unsized.leaf = mir::UnsizedLeaf::Real;
-  expect_compile_error(write_v2(target_program(indexed)),
+  expect_compile_error(write_portable(target_program(indexed)),
                        "Indexed expression arity",
                        "empty Indexed rejected at compile boundary");
 
   indexed.args.push_back(literal());
   const mir::Program base_only =
-      decode_program(write_v2(target_program(indexed)));
+      decode_program(write_portable(target_program(indexed)));
   check(base_only.log_prob[0].target.args.size() == 1,
         "base-only Indexed wrapper");
 
   mir::Expr bad_index;
   bad_index.kind = stanli::mir::Expr::IndexSingle;
   indexed.args.push_back(bad_index);
-  expect_error(write_v2(target_program(indexed)), "index arity",
+  expect_error(write_portable(target_program(indexed)), "index arity",
                "IndexSingle without operand");
 
   bad_index.kind = stanli::mir::Expr::IndexBetween;
   bad_index.args.push_back(literal());
   indexed.args[1] = bad_index;
-  expect_error(write_v2(target_program(indexed)), "IndexBetween arity",
+  expect_error(write_portable(target_program(indexed)), "IndexBetween arity",
                "IndexBetween with one endpoint");
 
   bad_index.kind = stanli::mir::Expr::IndexUpfrom;
   bad_index.args.clear();
   indexed.args[1] = bad_index;
-  expect_error(write_v2(target_program(indexed)), "index arity",
+  expect_error(write_portable(target_program(indexed)), "index arity",
                "IndexUpfrom without lower bound");
   bad_index.args.push_back(literal());
   indexed.args[1] = bad_index;
-  const mir::Program upfrom = decode_program(write_v2(target_program(indexed)));
+  const mir::Program upfrom =
+      decode_program(write_portable(target_program(indexed)));
   check(
       upfrom.log_prob[0].target.args[1].kind == stanli::mir::Expr::IndexUpfrom,
       "IndexUpfrom portable shape");
 
   bad_index.kind = stanli::mir::Expr::IndexAll;
   indexed.args[1] = bad_index;
-  expect_error(write_v2(target_program(indexed)), "IndexAll arity",
+  expect_error(write_portable(target_program(indexed)), "IndexAll arity",
                "IndexAll with an operand");
 
   bad_index.kind = mir::Expr::FunApp;
   bad_index.name = "IndexSingle";
   bad_index.args = {literal()};
   indexed.args[1] = bad_index;
-  expect_error(write_v2(target_program(indexed)), "index descriptor",
+  expect_error(write_portable(target_program(indexed)), "index descriptor",
                "a call in index position");
 
   for (const auto& test : std::vector<std::pair<mir::Expr::Kind, const char*>>{
@@ -1709,7 +1712,7 @@ void check_structural_rejections() {
     mir::Expr expression;
     expression.kind = test.first;
     expression.unsized.leaf = mir::UnsizedLeaf::Real;
-    expect_error(write_v2(target_program(expression)), test.second,
+    expect_error(write_portable(target_program(expression)), test.second,
                  test.second);
   }
 
@@ -1718,20 +1721,20 @@ void check_structural_rejections() {
   bad_call.name = "Plus__";
   bad_call.unsized.leaf = mir::UnsizedLeaf::Real;
   bad_call.args.push_back(literal());
-  expect_compile_error(write_v2(target_program(bad_call)), "Plus__ call",
+  expect_compile_error(write_portable(target_program(bad_call)), "Plus__ call",
                        "known function arity");
   for (const char* name :
        {"pow", "std_normal_qf", "trigamma", "is_nan", "tcrossprod", "diagonal",
         "matrix_exp", "append_array", "map_rect", "algebra_solver"}) {
     bad_call.name = name;
     bad_call.args.clear();
-    expect_error(write_v2(target_program(bad_call)),
+    expect_error(write_portable(target_program(bad_call)),
                  std::string(name) + " call",
                  std::string(name) + " malformed arity");
   }
   bad_call.name = "pow";
   bad_call.fn_lib = mir::Expr::Lib::Internal;
-  expect_error(write_v2(target_program(bad_call)), "pow call",
+  expect_error(write_portable(target_program(bad_call)), "pow call",
                "internal function cannot bypass name-dispatched arity");
 
   mir::Expr wiener;
@@ -1739,7 +1742,7 @@ void check_structural_rejections() {
   wiener.name = "wiener_lpdf";
   wiener.unsized.leaf = mir::UnsizedLeaf::Real;
   wiener.args.assign(7, literal());
-  const std::string extended_wiener = write_v2(target_program(wiener));
+  const std::string extended_wiener = write_portable(target_program(wiener));
   const mir::Program decoded_wiener = decode_program(extended_wiener);
   check(decoded_wiener.log_prob.size() == 1 &&
             decoded_wiener.log_prob[0].target.args.size() == 7,
@@ -1751,7 +1754,8 @@ void check_structural_rejections() {
           std::string("seven-argument wiener compiles: ") + error.what());
   }
   wiener.args.resize(10);
-  expect_error(write_v2(target_program(wiener)), "expected 5 to 9 argument(s)",
+  expect_error(write_portable(target_program(wiener)),
+               "expected 5 to 9 argument(s)",
                "ten-argument wiener rejected structurally");
 
   mir::Program bad_binding;
@@ -1763,7 +1767,7 @@ void check_structural_rejections() {
   x.unsized.leaf = mir::UnsizedLeaf::Int;
   bad_binding = target_program(x);
   bad_binding.input_vars.emplace_back("x", real_type);
-  expect_error(write_v2(bad_binding),
+  expect_error(write_portable(bad_binding),
                "variable type disagrees with its binding",
                "variable binding type mismatch");
 
@@ -1780,7 +1784,7 @@ void check_structural_rejections() {
   first_assignment.rhs.unsized = {1, mir::UnsizedLeaf::Real};
   unsized_assignment.log_prob.push_back(std::move(first_assignment));
   const mir::Program restored_unsized =
-      decode_program(write_v2(unsized_assignment));
+      decode_program(write_portable(unsized_assignment));
   check(restored_unsized.log_prob[0].decl_type.unsized.depth == 1 &&
             restored_unsized.log_prob[0].decl_type.unsized.leaf ==
                 mir::UnsizedLeaf::Real,
@@ -1788,12 +1792,12 @@ void check_structural_rejections() {
 
   mir::Program wrong_unsized_leaf = unsized_assignment;
   wrong_unsized_leaf.log_prob[1].rhs.unsized.leaf = mir::UnsizedLeaf::Int;
-  expect_error(write_v2(wrong_unsized_leaf),
+  expect_error(write_portable(wrong_unsized_leaf),
                "assignment type disagrees with its binding",
                "unsized first assignment leaf mismatch");
   mir::Program wrong_unsized_rank = unsized_assignment;
   wrong_unsized_rank.log_prob[1].rhs.unsized.depth = 2;
-  expect_error(write_v2(wrong_unsized_rank),
+  expect_error(write_portable(wrong_unsized_rank),
                "assignment type disagrees with its binding",
                "unsized first assignment rank mismatch");
   mir::Program wrong_unsized_initializer;
@@ -1801,7 +1805,7 @@ void check_structural_rejections() {
   initialized_unsized.has_init = true;
   initialized_unsized.init = wrong_unsized_leaf.log_prob[1].rhs;
   wrong_unsized_initializer.log_prob.push_back(std::move(initialized_unsized));
-  expect_error(write_v2(wrong_unsized_initializer),
+  expect_error(write_portable(wrong_unsized_initializer),
                "declaration initializer type disagrees with its binding",
                "unsized declaration initializer mismatch");
 
@@ -1818,7 +1822,7 @@ void check_structural_rejections() {
   add_function("f", mir::UnsizedLeaf::Real);
   add_function("f", mir::UnsizedLeaf::Int);
   add_function("f(int)", mir::UnsizedLeaf::Int);
-  expect_error(write_v2(colliding_functions),
+  expect_error(write_portable(colliding_functions),
                "duplicate function name after overload resolution",
                "overload suffix collision");
 
@@ -1830,15 +1834,15 @@ void check_structural_rejections() {
     program.log_prob.push_back(std::move(statement));
     return program;
   };
-  expect_error(write_v2(bad_body(mir::Stmt::For, 0)),
+  expect_error(write_portable(bad_body(mir::Stmt::For, 0)),
                "For statement body arity", "empty For body");
-  expect_error(write_v2(bad_body(mir::Stmt::For, 2)),
+  expect_error(write_portable(bad_body(mir::Stmt::For, 2)),
                "For statement body arity", "multiple For bodies");
-  expect_error(write_v2(bad_body(mir::Stmt::While, 0)),
+  expect_error(write_portable(bad_body(mir::Stmt::While, 0)),
                "While statement body arity", "empty While body");
-  expect_error(write_v2(bad_body(mir::Stmt::IfElse, 0)),
+  expect_error(write_portable(bad_body(mir::Stmt::IfElse, 0)),
                "IfElse statement body arity", "empty IfElse body");
-  expect_error(write_v2(bad_body(mir::Stmt::IfElse, 3)),
+  expect_error(write_portable(bad_body(mir::Stmt::IfElse, 3)),
                "IfElse statement body arity", "three IfElse bodies");
   mir::Program bad_transform;
   mir::Stmt declaration;
@@ -1847,7 +1851,7 @@ void check_structural_rejections() {
   declaration.read_transform = mir::Transform{};
   declaration.read_transform->kind = mir::Transform::Lower;
   bad_transform.log_prob.push_back(std::move(declaration));
-  expect_error(write_v2(bad_transform), "transform arity",
+  expect_error(write_portable(bad_transform), "transform arity",
                "transform argument arity");
 
   mir::Program bad_sized;
@@ -1855,14 +1859,14 @@ void check_structural_rejections() {
   matrix_type.base = "SMatrix";
   matrix_type.dims.push_back(literal());
   bad_sized.input_vars.emplace_back("M", std::move(matrix_type));
-  expect_error(write_v2(bad_sized), "SMatrix sized type dimensions",
+  expect_error(write_portable(bad_sized), "SMatrix sized type dimensions",
                "sized matrix dimensions");
   mir::Program incomplete_function;
   mir::FunDef incomplete_definition;
   incomplete_definition.name = "bad";
   incomplete_definition.arg_names.push_back("x");
   incomplete_function.fun_defs.push_back(std::move(incomplete_definition));
-  expect_error(write_v2(incomplete_function),
+  expect_error(write_portable(incomplete_function),
                "function argument field lengths disagree",
                "parallel function argument arrays");
 }
@@ -1886,7 +1890,7 @@ void check_v2_rejections() {
                "longer read",
                "stock stanc s-expression");
   expect_error(" \n\t", "empty input", "empty input");
-  const std::string empty_wire = v2_wire(empty_v2_payload());
+  const std::string empty_wire = wire_envelope(empty_v2_payload());
   const mir::Program empty = decode_program(empty_wire);
   check(empty.input_vars.empty() && empty.prepare_data.empty() &&
             empty.log_prob.empty() && empty.generate_quantities.empty() &&
@@ -1903,7 +1907,7 @@ void check_v2_rejections() {
   continue_statement.kind = mir::Stmt::Continue;
   loop_control.log_prob = {break_statement, continue_statement};
   const mir::Program decoded_loop_control =
-      decode_program(write_v2(loop_control));
+      decode_program(write_portable(loop_control));
   check(decoded_loop_control.log_prob.size() == 2 &&
             decoded_loop_control.log_prob[0].kind == mir::Stmt::Break &&
             decoded_loop_control.log_prob[1].kind == mir::Stmt::Continue,
@@ -1931,7 +1935,7 @@ void check_v2_rejections() {
   constrained_write.fn_name = "FnWriteParam";
   constrained_write.fn_lib = mir::Expr::Lib::Internal;
   inits.generate_quantities.push_back(constrained_write);
-  const mir::Program decoded_inits = decode_program(write_v2(inits));
+  const mir::Program decoded_inits = decode_program(write_portable(inits));
   check(
       decoded_inits.transform_inits.size() == 1 &&
           decoded_inits.transform_inits[0].write_transform.has_value() &&
@@ -1947,7 +1951,7 @@ void check_v2_rejections() {
 
   const auto check_real_bits = [](uint64_t expected, const std::string& what) {
     const mir::Program decoded =
-        decode_program(v2_wire(real_target_v2_payload(expected)));
+        decode_program(wire_envelope(real_target_v2_payload(expected)));
     uint64_t actual = 0;
     std::memcpy(&actual, &decoded.log_prob.at(0).target.lit, sizeof(actual));
     check(actual == expected, what);
@@ -1968,22 +1972,25 @@ void check_v2_rejections() {
 
   std::string truncated = empty_v2_payload();
   truncated.pop_back();
-  expect_error(v2_wire(truncated), "truncated input", "v2 truncated payload");
+  expect_error(wire_envelope(truncated), "truncated input",
+               "v2 truncated payload");
   std::string trailing = empty_v2_payload();
   append_u8(trailing, 0);
-  expect_error(v2_wire(trailing), "trailing bytes", "v2 trailing payload");
+  expect_error(wire_envelope(trailing), "trailing bytes",
+               "v2 trailing payload");
   std::string no_transform_inits = empty_v2_payload();
   no_transform_inits.resize(no_transform_inits.size() - 8);
-  expect_error(v2_wire(no_transform_inits), "truncated input",
+  expect_error(wire_envelope(no_transform_inits), "truncated input",
                "missing transform_inits section");
 
   std::string oversized_list;
   append_u32(oversized_list, 1000001);
-  expect_error(v2_wire(oversized_list), "list exceeds 1000000 items",
+  expect_error(wire_envelope(oversized_list), "list exceeds 1000000 items",
                "v2 per-list limit");
   std::string impossible_list;
   append_u32(impossible_list, 100);
-  expect_error(v2_wire(impossible_list), "list count exceeds remaining input",
+  expect_error(wire_envelope(impossible_list),
+               "list count exceeds remaining input",
                "v2 impossible list count");
   std::string oversized_list_storage;
   append_u32(oversized_list_storage, 0);  // input_vars
@@ -1991,20 +1998,20 @@ void check_v2_rejections() {
       static_cast<uint32_t>(268435456 / sizeof(mir::Stmt) + 1);
   append_u32(oversized_list_storage, statement_count);  // prepare_data
   oversized_list_storage.append(statement_count, '\0');
-  expect_error(v2_wire(oversized_list_storage),
+  expect_error(wire_envelope(oversized_list_storage),
                "decoded list storage exceeds 268435456 bytes",
                "v2 aggregate list storage limit");
   std::string oversized_string;
   append_u32(oversized_string, 1);         // one input
   append_u32(oversized_string, 16777217);  // its name
-  expect_error(v2_wire(oversized_string), "string exceeds 16777216 bytes",
+  expect_error(wire_envelope(oversized_string), "string exceeds 16777216 bytes",
                "v2 per-string limit");
   const auto invalid_utf8_name = [](std::initializer_list<uint8_t> bytes) {
     std::string payload;
     append_u32(payload, 1);  // one input variable
     append_u32(payload, static_cast<uint32_t>(bytes.size()));
     for (uint8_t byte : bytes) append_u8(payload, byte);
-    return v2_wire(payload);
+    return wire_envelope(payload);
   };
   expect_error(invalid_utf8_name({0xff}), "invalid UTF-8 string",
                "v2 invalid UTF-8 leading byte");
@@ -2024,7 +2031,7 @@ void check_v2_rejections() {
   append_u32(unknown_stmt, 0);
   append_u32(unknown_stmt, 1);
   append_u8(unknown_stmt, 0xff);
-  expect_error(v2_wire(unknown_stmt), "unknown statement tag",
+  expect_error(wire_envelope(unknown_stmt), "unknown statement tag",
                "v2 unknown statement tag");
 
   std::string unknown_expr;
@@ -2033,7 +2040,7 @@ void check_v2_rejections() {
   append_u32(unknown_expr, 1);
   append_u8(unknown_expr, 2);  // TargetPE
   append_u8(unknown_expr, 0xff);
-  expect_error(v2_wire(unknown_expr), "unknown expression tag",
+  expect_error(wire_envelope(unknown_expr), "unknown expression tag",
                "v2 unknown expression tag");
 
   std::string unknown_library;
@@ -2043,7 +2050,7 @@ void check_v2_rejections() {
   append_u8(unknown_library, 2);  // TargetPE
   append_u8(unknown_library, 4);  // FunApp
   append_u8(unknown_library, 0xff);
-  expect_error(v2_wire(unknown_library), "unknown function-library tag",
+  expect_error(wire_envelope(unknown_library), "unknown function-library tag",
                "v2 unknown function-library tag");
 
   const auto declaration_through_transform = [](uint8_t present,
@@ -2065,9 +2072,9 @@ void check_v2_rejections() {
     if (present == 1) append_u8(payload, transform_tag);
     return payload;
   };
-  expect_error(v2_wire(declaration_through_transform(2, 0)),
+  expect_error(wire_envelope(declaration_through_transform(2, 0)),
                "optional marker is not 0 or 1", "v2 invalid optional marker");
-  expect_error(v2_wire(declaration_through_transform(1, 0xff)),
+  expect_error(wire_envelope(declaration_through_transform(1, 0xff)),
                "unknown transform tag", "v2 unknown transform tag");
   std::string unknown_declaration_type;
   append_u32(unknown_declaration_type, 0);
@@ -2076,7 +2083,7 @@ void check_v2_rejections() {
   append_u8(unknown_declaration_type, 0);  // Decl
   append_string(unknown_declaration_type, "x");
   append_u8(unknown_declaration_type, 2);
-  expect_error(v2_wire(unknown_declaration_type),
+  expect_error(wire_envelope(unknown_declaration_type),
                "unknown declaration-type tag", "unknown declaration-type tag");
   std::string check_without_payload;
   append_u32(check_without_payload, 0);
@@ -2088,13 +2095,13 @@ void check_v2_rejections() {
   append_u8(check_without_payload, 0);   // FnPlain
   append_u32(check_without_payload, 0);  // arguments
   append_u8(check_without_payload, 0);   // no payload
-  expect_error(v2_wire(check_without_payload),
+  expect_error(wire_envelope(check_without_payload),
                "statement payload does not match its function",
                "FnCheck without its payload");
 
-  expect_error(v2_wire(real_target_v2_payload(0, 2)), "boolean is not 0 or 1",
-               "v2 invalid boolean");
-  expect_error(v2_wire(real_target_v2_payload(0, 1, 0xff)),
+  expect_error(wire_envelope(real_target_v2_payload(0, 2)),
+               "boolean is not 0 or 1", "v2 invalid boolean");
+  expect_error(wire_envelope(real_target_v2_payload(0, 1, 0xff)),
                "unknown unsized-view tag", "v2 unknown view tag");
 
   const auto nested_program = [](int block_count) {
@@ -2120,14 +2127,15 @@ void check_v2_rejections() {
     append_u32(program, 0);
     return program;
   };
-  const mir::Program legal_depth = decode_program(v2_wire(nested_program(200)));
+  const mir::Program legal_depth =
+      decode_program(wire_envelope(nested_program(200)));
   check(legal_depth.log_prob.size() == 1 &&
             legal_depth.log_prob.front().kind == mir::Stmt::Block,
         "v2 accepts a nested program on the calling thread");
-  const mir::Program deep = decode_program(v2_wire(nested_program(5000)));
+  const mir::Program deep = decode_program(wire_envelope(nested_program(5000)));
   check(deep.log_prob.size() == 1 && deep.nesting > 5000,
         "v2 decodes a program nested past the calling thread's limit");
-  expect_error(v2_wire(nested_program(100000)), "nested too deeply",
+  expect_error(wire_envelope(nested_program(100000)), "nested too deeply",
                "v2 nesting limit");
 }
 

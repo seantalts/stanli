@@ -266,11 +266,10 @@ struct BodyCheck {
             return ns;
           }
           const KernelSite& s = m.sites[op.aux];
-          // A runner has one state per kernel site, so a second trip would
-          // overwrite the state that the first trip's reverse sweep needs:
-          // reverse AD refuses a stateful kernel inside a loop, in a child
-          // program as in the parent. Every solver (ODE, DAE, algebra,
-          // quadrature) has such state.
+          // Stateful kernel sites keep their state (or per-trip state stack)
+          // per runner and site without cross-thread synchronization, so keep
+          // loops containing any solver (ODE, DAE, algebra, quadrature)
+          // sequential.
           if (s.stateful || s.make_state != nullptr) {
             refuse("body contains stateful kernel site");
             return ns;

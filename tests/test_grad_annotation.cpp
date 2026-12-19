@@ -688,7 +688,7 @@ model { target += sq(theta); }
     mir::Program program = decode_program(mir);
     for (mir::FunDef& g : program.fun_defs)
       if (g.name == "sq") g.annotations = {{name, args}};
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
   for (const std::string name : {"vjp", "grad"}) {
     for (const std::vector<std::string>& args :

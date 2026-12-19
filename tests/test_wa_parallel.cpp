@@ -362,7 +362,7 @@ void test_deep_nesting(const std::vector<Fixture>& fixtures) {
   }
   Fixture beyond;
   beyond.name = "beyond_inline_nesting";
-  beyond.mir = pw::write_v2(program);
+  beyond.mir = pw::write_portable(program);
   const Run beyond_seq = construct_sequential(beyond);
   expect(beyond_seq.has_write_array,
          "a model nested beyond kInlineNesting lowers: " + beyond_seq.text);

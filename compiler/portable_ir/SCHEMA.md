@@ -9,11 +9,11 @@ The canonical producer in `compiler/ocaml/portable_mir.ml` consumes stanc3's
 selected optimization policy. The decoder constructs `stanli::mir::Program`
 directly, validates it, then runs the overload and binding finalizer.
 
-Version 5 is a canonical ASCII envelope around a compact, fixed-layout binary
-payload. The envelope crosses native callbacks, subprocess output, V8,
-js_of_ocaml, Web Workers, and existing C-string APIs without transcoding or
-embedded-NUL problems. The payload avoids a JSON DOM, repeated field names,
-inactive fields, and decimal parsing.
+Version 6 (like version 5 before it) is a canonical ASCII envelope around a
+compact, fixed-layout binary payload. The envelope crosses native callbacks,
+subprocess output, V8, js_of_ocaml, Web Workers, and existing C-string APIs
+without transcoding or embedded-NUL problems. The payload avoids a JSON DOM,
+repeated field names, inactive fields, and decimal parsing.
 
 Portable MIR v1 was a pre-release JSON format.
 v2 (`STANLI2:`) was the layout before every stanc3 fact the runtime reads
@@ -89,6 +89,11 @@ the binary payload even though the canonical outer envelope itself contains
 only printable ASCII.
 
 ## Tag tables
+
+The canonical tag numbers and version constants are declared in
+`compiler/portable_ir/wire_spec.json`; `compiler/portable_ir/gen_wire_tags.py`
+generates both `compiler/ocaml/portable_mir_tags.ml` and
+`runtime/include/stanli/portable_mir_tags.hpp` from that specification.
 
 Tags are protocol numbers, not serialized C++ enum ordinals. The decoder maps
 each number explicitly so reordering an implementation enum does not change

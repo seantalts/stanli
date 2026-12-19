@@ -48,21 +48,6 @@
 #include <stan/math/prim/fun/dot_self.hpp>
 #include <stan/math/prim/fun/eigen_comparisons.hpp>
 #include <stan/math/prim/fun/value_of.hpp>
-#include <stan/math/rev/constraint/cholesky_corr_constrain.hpp>
-#include <stan/math/rev/constraint/cholesky_factor_constrain.hpp>
-#include <stan/math/rev/constraint/corr_matrix_constrain.hpp>
-#include <stan/math/rev/constraint/cov_matrix_constrain.hpp>
-#include <stan/math/rev/constraint/ordered_constrain.hpp>
-#include <stan/math/rev/constraint/positive_ordered_constrain.hpp>
-#include <stan/math/rev/constraint/simplex_constrain.hpp>
-#include <stan/math/rev/constraint/stochastic_column_constrain.hpp>
-#include <stan/math/rev/constraint/stochastic_row_constrain.hpp>
-#include <stan/math/rev/constraint/sum_to_zero_constrain.hpp>
-#include <stan/math/rev/constraint/unit_vector_constrain.hpp>
-#include <stan/math/rev/core.hpp>
-#include <stan/math/rev/fun/dot_self.hpp>
-#include <stan/math/rev/fun/value_of.hpp>
-#include <stan/math/rev/meta.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -592,7 +577,8 @@ inline void check_offset_multiplier(const T* mu, int64_t mu_len, const T* sigma,
                                     bool name_elements = true) {
   static constexpr const char* function = "offset_multiplier_constrain";
   for (int64_t i = 0; i < mu_len; ++i) {
-    const double v = stan::math::value_of(mu[i]);
+    using stan::math::value_of;  // unqualified, as in apply_constrain_leaf
+    const double v = value_of(mu[i]);
     if (!std::isfinite(v))
       stan::math::check_finite(
           function,
@@ -601,7 +587,8 @@ inline void check_offset_multiplier(const T* mu, int64_t mu_len, const T* sigma,
           v);
   }
   for (int64_t i = 0; i < sigma_len; ++i) {
-    const double v = stan::math::value_of(sigma[i]);
+    using stan::math::value_of;
+    const double v = value_of(sigma[i]);
     if (!(std::isfinite(v) && v > 0.0))
       stan::math::check_positive_finite(
           function,
@@ -656,21 +643,34 @@ template <CallableTransformKind K, bool IsMatrix = false, typename Y,
 inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
                                  int64_t out_cols,
                                  bool check_unit_vector_norm = true) {
+  // Unqualified calls: for an autodiff Y, argument-dependent lookup at the
+  // point of instantiation adds the autodiff overloads, which this header
+  // does not include. A caller that instantiates this with autodiff scalars
+  // includes them itself (runtime/src/program_transform.cpp).
+  using stan::math::cholesky_corr_constrain;
+  using stan::math::cholesky_factor_constrain;
+  using stan::math::corr_matrix_constrain;
+  using stan::math::cov_matrix_constrain;
+  using stan::math::ordered_constrain;
+  using stan::math::positive_ordered_constrain;
+  using stan::math::simplex_constrain;
+  using stan::math::stochastic_column_constrain;
+  using stan::math::stochastic_row_constrain;
+  using stan::math::sum_to_zero_constrain;
+  using stan::math::unit_vector_constrain;
   if constexpr (K == CallableTransformKind::Simplex)
-    return stan::math::simplex_constrain(y, lp);
+    return simplex_constrain(y, lp);
   else if constexpr (K == CallableTransformKind::Ordered)
-    return stan::math::ordered_constrain(y, lp);
+    return ordered_constrain(y, lp);
   else if constexpr (K == CallableTransformKind::PositiveOrdered)
-    return stan::math::positive_ordered_constrain(y, lp);
+    return positive_ordered_constrain(y, lp);
   else if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
-    return stan::math::cholesky_corr_constrain(y, static_cast<int>(out_rows),
-                                               lp);
+    return cholesky_corr_constrain(y, static_cast<int>(out_rows), lp);
   else if constexpr (K == CallableTransformKind::UnitVector) {
     if constexpr (!std::is_same_v<stan::value_type_t<Y>, double>) {
-      return stan::math::unit_vector_constrain(y, lp);
+      return unit_vector_constrain(y, lp);
     } else {
-      if (check_unit_vector_norm)
-        return stan::math::unit_vector_constrain(y, lp);
+      if (check_unit_vector_norm) return unit_vector_constrain(y, lp);
       stan::math::check_nonzero_size("unit_vector", "y", y);
       const double SN = stan::math::dot_self(y);
       lp -= 0.5 * SN;
@@ -678,30 +678,28 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
     }
   } else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
     // Volume preserving: intentionally leave lp untouched.
-    // Pinned Stan Math rev sum_to_zero_constrain(Matrix<var>) returns a 1x1
+    // The pinned autodiff sum_to_zero_constrain of a matrix returns a 1x1
     // zero matrix for empty (0xC or Rx0) input; return the full zero matrix
     // directly so callers copying out_rows * out_cols never read OOB.
     using Mat =
         Eigen::Matrix<stan::value_type_t<Y>, Eigen::Dynamic, Eigen::Dynamic>;
     if (y.rows() == 0 || y.cols() == 0)
       return Mat(Mat::Zero(out_rows, out_cols));
-    return Mat(stan::math::sum_to_zero_constrain(y));
+    return Mat(sum_to_zero_constrain(y));
   } else if constexpr (K == CallableTransformKind::SumToZero)
     // Volume preserving: intentionally leave lp untouched.
-    return stan::math::sum_to_zero_constrain(y);
+    return sum_to_zero_constrain(y);
   else if constexpr (K == CallableTransformKind::StochasticColumn)
-    return stan::math::stochastic_column_constrain(y, lp);
+    return stochastic_column_constrain(y, lp);
   else if constexpr (K == CallableTransformKind::StochasticRow)
-    return stan::math::stochastic_row_constrain(y, lp);
+    return stochastic_row_constrain(y, lp);
   else if constexpr (K == CallableTransformKind::CorrMatrix)
-    return stan::math::corr_matrix_constrain(
-        y, static_cast<Eigen::Index>(out_rows), lp);
+    return corr_matrix_constrain(y, static_cast<Eigen::Index>(out_rows), lp);
   else if constexpr (K == CallableTransformKind::CovMatrix)
-    return stan::math::cov_matrix_constrain(
-        y, static_cast<Eigen::Index>(out_rows), lp);
+    return cov_matrix_constrain(y, static_cast<Eigen::Index>(out_rows), lp);
   else
-    return stan::math::cholesky_factor_constrain(
-        y, static_cast<int>(out_rows), static_cast<int>(out_cols), lp);
+    return cholesky_factor_constrain(y, static_cast<int>(out_rows),
+                                     static_cast<int>(out_cols), lp);
 }
 
 // The same transforms through stan-math's overloads that take no log-density
@@ -711,38 +709,48 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
 template <CallableTransformKind K, bool IsMatrix = false, typename Y>
 inline auto apply_constrain_value_leaf(const Y& y, int64_t out_rows,
                                        int64_t out_cols) {
+  // Unqualified for the reason given in apply_constrain_leaf.
+  using stan::math::cholesky_corr_constrain;
+  using stan::math::cholesky_factor_constrain;
+  using stan::math::corr_matrix_constrain;
+  using stan::math::cov_matrix_constrain;
+  using stan::math::ordered_constrain;
+  using stan::math::positive_ordered_constrain;
+  using stan::math::simplex_constrain;
+  using stan::math::stochastic_column_constrain;
+  using stan::math::stochastic_row_constrain;
+  using stan::math::sum_to_zero_constrain;
+  using stan::math::unit_vector_constrain;
   if constexpr (K == CallableTransformKind::Simplex)
-    return stan::math::simplex_constrain(y);
+    return simplex_constrain(y);
   else if constexpr (K == CallableTransformKind::Ordered)
-    return stan::math::ordered_constrain(y);
+    return ordered_constrain(y);
   else if constexpr (K == CallableTransformKind::PositiveOrdered)
-    return stan::math::positive_ordered_constrain(y);
+    return positive_ordered_constrain(y);
   else if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
-    return stan::math::cholesky_corr_constrain(y, static_cast<int>(out_rows));
+    return cholesky_corr_constrain(y, static_cast<int>(out_rows));
   else if constexpr (K == CallableTransformKind::UnitVector)
-    return stan::math::unit_vector_constrain(y);
+    return unit_vector_constrain(y);
   else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
     // See apply_constrain_leaf: an empty input gives the full zero matrix.
     using Mat =
         Eigen::Matrix<stan::value_type_t<Y>, Eigen::Dynamic, Eigen::Dynamic>;
     if (y.rows() == 0 || y.cols() == 0)
       return Mat(Mat::Zero(out_rows, out_cols));
-    return Mat(stan::math::sum_to_zero_constrain(y));
+    return Mat(sum_to_zero_constrain(y));
   } else if constexpr (K == CallableTransformKind::SumToZero)
-    return stan::math::sum_to_zero_constrain(y);
+    return sum_to_zero_constrain(y);
   else if constexpr (K == CallableTransformKind::StochasticColumn)
-    return stan::math::stochastic_column_constrain(y);
+    return stochastic_column_constrain(y);
   else if constexpr (K == CallableTransformKind::StochasticRow)
-    return stan::math::stochastic_row_constrain(y);
+    return stochastic_row_constrain(y);
   else if constexpr (K == CallableTransformKind::CorrMatrix)
-    return stan::math::corr_matrix_constrain(
-        y, static_cast<Eigen::Index>(out_rows));
+    return corr_matrix_constrain(y, static_cast<Eigen::Index>(out_rows));
   else if constexpr (K == CallableTransformKind::CovMatrix)
-    return stan::math::cov_matrix_constrain(
-        y, static_cast<Eigen::Index>(out_rows));
+    return cov_matrix_constrain(y, static_cast<Eigen::Index>(out_rows));
   else
-    return stan::math::cholesky_factor_constrain(y, static_cast<int>(out_rows),
-                                                 static_cast<int>(out_cols));
+    return cholesky_factor_constrain(y, static_cast<int>(out_rows),
+                                     static_cast<int>(out_cols));
 }
 
 // WithJacobian selects the overloads that add the Jacobian to *lp. Without

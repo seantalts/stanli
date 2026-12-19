@@ -38,6 +38,34 @@ inline void init_kernel_ctx_meta(KernelCtx& ctx, const KernelSite& site,
   ctx.dyn_capacity = site.dyn_lengths ? site.dyn_capacity : 0;
 }
 
+// Acquires the KernelState for one kernel call. Non-loop stateful sites use
+// the single slot in f.states; sites with state_stack enabled acquire a pooled
+// LIFO slot on ForwardSaveScratch (committed only after forward succeeds) and
+// pop/read it on BackwardPop/BackwardRead. Plain Forward calls stay on the
+// single slot so inactive/values-only calls never push or clobber saved trips.
+inline KernelState* acquire_kernel_state(IrFrame& f, uint32_t site_idx,
+                                         const KernelSite& site,
+                                         KernelCall call, bool& pushed_state) {
+  pushed_state = false;
+  if (site.state_stack &&
+      (call == KernelCall::ForwardSaveScratch ||
+       call == KernelCall::BackwardPop || call == KernelCall::BackwardRead)) {
+    if (!f.state_stacks) [[unlikely]]
+      throw std::logic_error("StanLIR: missing kernel state stacks");
+    if (call == KernelCall::ForwardSaveScratch) {
+      pushed_state = true;
+      return f.state_stacks[site_idx].acquire_push_slot(site);
+    }
+    return f.state_stacks[site_idx].pop(call == KernelCall::BackwardRead);
+  }
+  return f.states ? f.states[site_idx] : nullptr;
+}
+
+inline void commit_kernel_state(IrFrame& f, uint32_t site_idx,
+                                bool pushed_state) noexcept {
+  if (pushed_state) f.state_stacks[site_idx].commit_push();
+}
+
 // A forward call's scratch: site.scratch_len doubles on the f64 tape,
 // aligned to kScratchAlignment after `pad` doubles of padding, with room for
 // the trailer that tape_commit_scratch writes. Null when len is 0.

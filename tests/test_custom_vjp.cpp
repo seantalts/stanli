@@ -1178,7 +1178,7 @@ model { target += f(theta); }
     mir::Program program = decode_program(mir);
     for (mir::FunDef& g : program.fun_defs)
       if (g.name == name) change(g);
-    return portable_writer::write_v2(program);
+    return portable_writer::write_portable(program);
   };
   const auto compile = [](const std::string& text) {
     return error_of([&] { (void)compile_model(text, DataMap{}); });
@@ -1205,7 +1205,8 @@ model { target += f_lp(theta); }
   mir::Program lp_program = decode_program(lp_mir);
   for (mir::FunDef& g : lp_program.fun_defs)
     if (g.name == "f_lp") g.annotations = {{"vjp", {"f_vjp"}}};
-  expect_refused("_lp primal", compile(portable_writer::write_v2(lp_program)),
+  expect_refused("_lp primal",
+                 compile(portable_writer::write_portable(lp_program)),
                  "@vjp function 'f_lp' adds to target or to the Jacobian");
 }
 

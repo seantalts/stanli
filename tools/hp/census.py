@@ -3,8 +3,9 @@
 
   tools/hp/census.py deps/posteriordb --out census.json
 
-The MIR comes from the pinned deps/stanc3/stanc (common.pinned_stanc());
---stanc names another compiler, which is not checked against the pins.
+The MIR comes from stanli-compile --passes none (common.pinned_compiler());
+--stanc names another stanli-compile executable, which is not checked against
+the pins.
 """
 import argparse
 import collections
@@ -16,8 +17,8 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from corpus_inventory import corpus_cases  # noqa: E402
-from common import mir_text, pinned_stanc  # noqa: E402
-from sexp import field, parse, walk  # noqa: E402
+from common import mir_text, pinned_compiler  # noqa: E402
+from portable_mir import decode_program, iter_stmt_exprs, walk_stmt  # noqa: E402
 
 SECTIONS = ("prepare_data", "log_prob", "generate_quantities")
 PROB = re.compile(r"_(lpdf|lpmf|lupdf|lupmf|cdf|lcdf|lccdf)$")
@@ -27,41 +28,37 @@ def norm(name):
     return re.sub(r"_lu(p[dm]f)$", r"_l\1", name)
 
 
-def constrain_name(node):
-    if isinstance(node, str):
-        return node
-    return node[0]
+def scan(stmts):
+    funcs, cons, stmts_count = collections.Counter(), collections.Counter(), collections.Counter()
+    for top in stmts:
+        for s in walk_stmt(top):
+            stmts_count[s.kind] += 1
+            if s.read_transform is not None:
+                cons[s.read_transform.kind] += 1
+            if s.kind == "NRFunApp":
+                if s.fn_lib == "StanLib":
+                    funcs[s.fn_name] += 1
+                elif s.fn_lib == "UserDefined":
+                    funcs["user:" + s.fn_name] += 1
+            for e in iter_stmt_exprs(s):
+                if e.kind == "FunApp":
+                    if e.fn_lib == "StanLib":
+                        funcs[e.name] += 1
+                    elif e.fn_lib == "UserDefined":
+                        funcs["user:" + e.name] += 1
+    return funcs, cons, stmts_count
 
 
-def scan(section):
-    funcs, cons, stmts = collections.Counter(), collections.Counter(), collections.Counter()
-    for n in walk(section):
-        if not isinstance(n, list) or not n:
-            continue
-        if n[0] == "StanLib" and len(n) > 1:
-            funcs[n[1]] += 1
-        elif n[0] == "Operator" and len(n) > 1:
-            funcs[n[1] + "__"] += 1
-        elif n[0] == "UserDefined" and len(n) > 1:
-            funcs["user:" + n[1]] += 1
-        elif n[0] == "constrain" and len(n) > 1:
-            cons[constrain_name(n[1])] += 1
-        elif n[0] == "pattern" and len(n) == 2 and isinstance(n[1], list) and n[1]:
-            stmts[n[1][0]] += 1
-    return funcs, cons, stmts
-
-
-def one(case, stanc):
+def one(case, compiler):
     try:
-        tree = parse(mir_text(pathlib.Path(case.source).read_bytes(), stanc))
-    except RuntimeError:
+        prog = decode_program(mir_text(pathlib.Path(case.source).read_bytes(), compiler))
+    except (RuntimeError, ValueError):
         return case.name, None
     out = {}
-    for s in SECTIONS + ("functions_block",):
-        try:
-            out[s] = scan(field(tree, s))
-        except KeyError:
-            out[s] = (collections.Counter(),) * 3
+    for s in SECTIONS:
+        out[s] = scan(getattr(prog, s))
+    fn_stmts = [s for fd in prog.fun_defs for s in fd.body]
+    out["functions_block"] = scan(fn_stmts)
     return case.name, out
 
 
@@ -73,10 +70,10 @@ def main():
     ap.add_argument("--out", type=pathlib.Path, required=True)
     a = ap.parse_args()
     cases = corpus_cases(a.pdb, "all", include_language=True)
-    stanc = a.stanc.resolve() if a.stanc else pinned_stanc()
+    compiler = a.stanc.resolve() if a.stanc else pinned_compiler()
     rows = {}
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        futs = [pool.submit(one, c, stanc) for c in cases.values()]
+        futs = [pool.submit(one, c, compiler) for c in cases.values()]
         for f in futs:
             name, out = f.result()
             rows[name] = out

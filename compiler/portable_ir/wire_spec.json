@@ -1,0 +1,108 @@
+{
+  "version": 6,
+  "min_version": 5,
+  "magic_size": 8,
+  "magic_v5": "STANLI5:",
+  "magic_v6": "STANLI6:",
+  "envelope_max_payload_bytes": 201326586,
+  "tables": {
+    "leaf": [
+      {"name": "Unknown", "tag": 0},
+      {"name": "Int", "tag": 1},
+      {"name": "Real", "tag": 2},
+      {"name": "Complex", "tag": 3},
+      {"name": "Vector", "tag": 4},
+      {"name": "RowVector", "tag": 5},
+      {"name": "Matrix", "tag": 6}
+    ],
+    "library": [
+      {"name": "StanLib", "tag": 0},
+      {"name": "Internal", "tag": 1},
+      {"name": "UserDefined", "tag": 2}
+    ],
+    "suffix": [
+      {"name": "Plain", "tag": 0},
+      {"name": "Rng", "tag": 1},
+      {"name": "Lpdf", "tag": 2},
+      {"name": "Lpmf", "tag": 3},
+      {"name": "Target", "tag": 4},
+      {"name": "Jacobian", "tag": 5}
+    ],
+    "expr": [
+      {"name": "Var", "tag": 0},
+      {"name": "LitInt", "tag": 1},
+      {"name": "LitReal", "tag": 2},
+      {"name": "LitStr", "tag": 3},
+      {"name": "FunApp", "tag": 4},
+      {"name": "Promotion", "tag": 5},
+      {"name": "Indexed", "tag": 6},
+      {"name": "TernaryIf", "tag": 7},
+      {"name": "EOr", "tag": 8},
+      {"name": "EAnd", "tag": 9},
+      {"name": "Unsupported", "tag": 10},
+      {"name": "IndexAll", "tag": 11},
+      {"name": "IndexSingle", "tag": 12},
+      {"name": "IndexUpfrom", "tag": 13},
+      {"name": "IndexBetween", "tag": 14},
+      {"name": "IndexMulti", "tag": 15}
+    ],
+    "transform": [
+      {"name": "Identity", "tag": 0},
+      {"name": "Lower", "tag": 1},
+      {"name": "Upper", "tag": 2},
+      {"name": "LowerUpper", "tag": 3},
+      {"name": "Offset", "tag": 4},
+      {"name": "Multiplier", "tag": 5},
+      {"name": "OffsetMultiplier", "tag": 6},
+      {"name": "Simplex", "tag": 7},
+      {"name": "Ordered", "tag": 8},
+      {"name": "PositiveOrdered", "tag": 9},
+      {"name": "CholeskyCorr", "tag": 10},
+      {"name": "UnitVector", "tag": 11},
+      {"name": "SumToZero", "tag": 12},
+      {"name": "Correlation", "tag": 13},
+      {"name": "Covariance", "tag": 14},
+      {"name": "CholeskyCov", "tag": 15},
+      {"name": "StochasticColumn", "tag": 16},
+      {"name": "StochasticRow", "tag": 17},
+      {"name": "Unsupported", "tag": 18}
+    ],
+    "decl_type": [
+      {"name": "Sized", "tag": 0},
+      {"name": "Unsized", "tag": 1}
+    ],
+    "print_item": [
+      {"name": "Arg", "tag": 0},
+      {"name": "Tuple", "tag": 1}
+    ],
+    "stmt_payload": [
+      {"name": "None", "tag": 0},
+      {"name": "Check", "tag": 1},
+      {"name": "WriteParam", "tag": 2},
+      {"name": "PrintLayout", "tag": 3}
+    ],
+    "stmt": [
+      {"name": "Decl", "tag": 0},
+      {"name": "Assignment", "tag": 1},
+      {"name": "TargetPE", "tag": 2},
+      {"name": "Block", "tag": 3},
+      {"name": "SList", "tag": 4},
+      {"name": "For", "tag": 5},
+      {"name": "IfElse", "tag": 6},
+      {"name": "While", "tag": 7},
+      {"name": "NRFunApp", "tag": 8},
+      {"name": "Return", "tag": 9},
+      {"name": "Break", "tag": 10},
+      {"name": "Continue", "tag": 11},
+      {"name": "Skip", "tag": 12},
+      {"name": "Unsupported", "tag": 13},
+      {"name": "JacobianPE", "tag": 14},
+      {"name": "MultiAssign", "tag": 15}
+    ],
+    "block": [
+      {"name": "Parameters", "tag": 0},
+      {"name": "TransformedParameters", "tag": 1},
+      {"name": "GeneratedQuantities", "tag": 2}
+    ]
+  }
+}

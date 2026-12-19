@@ -1,5 +1,6 @@
-// Regression tests for CallbackRunner / CallbackVjpVari lifetime across Stan
-// Math autodiff arena boundaries.
+// Regression tests for CallbackRunner lifetime, and for the var call of a
+// callback that the solver tests use as their oracle (callback_var_oracle.hpp,
+// CallbackVjpVari) across Stan Math autodiff arena boundaries.
 //
 // 1. Compile-time invariants: CallbackRunner is non-copyable and non-movable,
 //    and rvalue CallbackRunner&& calls to CallbackVjpVari / run_callback are
@@ -14,6 +15,7 @@
 //    (both state-backed and fallback), and quadrature (forced state-backed
 //    fallback) produce exact gradients and return StanLirProgram::use_count()
 //    to its exact pre-run baseline after Executor destruction.
+#include "callback_var_oracle.hpp"
 #include "expect.hpp"
 #include "stanlir_census.hpp"
 
@@ -54,9 +56,9 @@ static_assert(!std::is_copy_assignable_v<CallbackRunner>);
 static_assert(!std::is_move_constructible_v<CallbackRunner>);
 static_assert(!std::is_move_assignable_v<CallbackRunner>);
 static_assert(
-    !std::is_constructible_v<stanli::detail::CallbackVjpVari, CallbackRunner&&,
+    !std::is_constructible_v<stanli::testing::CallbackVjpVari, CallbackRunner&&,
                              int64_t, int64_t, int64_t>);
-static_assert(!std::is_constructible_v<stanli::detail::CallbackVjpVari,
+static_assert(!std::is_constructible_v<stanli::testing::CallbackVjpVari,
                                        const CallbackRunner&&, int64_t, int64_t,
                                        int64_t>);
 
@@ -65,14 +67,14 @@ struct CanRunCallbackVar : std::false_type {};
 
 template <typename RunnerRef>
 struct CanRunCallbackVar<
-    RunnerRef, std::void_t<decltype(stanli::run_callback<stan::math::var>(
-                   std::declval<RunnerRef>(), 0.0,
-                   static_cast<const stan::math::var*>(nullptr),
-                   static_cast<const double*>(nullptr),
-                   static_cast<const stan::math::var*>(nullptr),
-                   static_cast<const double*>(nullptr),
-                   static_cast<stan::math::var*>(nullptr)))>> : std::true_type {
-};
+    RunnerRef,
+    std::void_t<decltype(stanli::testing::run_callback_var<stan::math::var>(
+        std::declval<RunnerRef>(), 0.0,
+        static_cast<const stan::math::var*>(nullptr),
+        static_cast<const double*>(nullptr),
+        static_cast<const stan::math::var*>(nullptr),
+        static_cast<const double*>(nullptr),
+        static_cast<stan::math::var*>(nullptr)))>> : std::true_type {};
 
 static_assert(CanRunCallbackVar<CallbackRunner&>::value);
 static_assert(!CanRunCallbackVar<CallbackRunner&&>::value);
@@ -94,7 +96,7 @@ struct NonOwningFunctor {
   stan::math::var eval_scalar(double t, const stan::math::var& y,
                               const stan::math::var& theta) const {
     stan::math::var out = 0.0;
-    stanli::run_callback<stan::math::var>(
+    stanli::testing::run_callback_var<stan::math::var>(
         *runner, t, &y, static_cast<const double*>(nullptr), &theta, x_r, &out);
     return out;
   }
