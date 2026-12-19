@@ -753,6 +753,29 @@ void test_special() {
   }
 }
 
+// On Clang, the pure-double reverse sweeps match Stan Math's var tape
+// bitwise. On other compilers (GCC/MinGW), unsequenced binary var operators
+// in Stan Math headers (trigamma.hpp, wiener_lpdf.hpp) can push operands in
+// the opposite order, summing the same partials in reverse and shifting the
+// rounded result by ~1 ULP of the accumulated magnitude (which can look larger
+// in raw ULPs when kBase cancels against the adjoint near zero).
+void expect_adj_match(const std::string& label, double got, double want) {
+#if defined(__clang__)
+  expect_eq_or_both_nan(label, got, want);
+#else
+  if (!std::isfinite(got) || !std::isfinite(want)) {
+    expect_eq_or_both_nan(label, got, want);
+    return;
+  }
+  const double scale =
+      std::abs(kBase) + std::max(std::abs(got - kBase), std::abs(want - kBase));
+  const double tol = 4.0 * std::numeric_limits<double>::epsilon() * scale;
+  if (!(std::abs(got - want) <= tol)) {
+    report_mismatch(label, got, want, "operand-order tolerance");
+  }
+#endif
+}
+
 // ---- trigamma ---------------------------------------------------------------
 void test_trigamma() {
   using stanli::OP_TRIGAMMA;
@@ -781,8 +804,7 @@ void test_trigamma() {
     const double want = kBase + oracle(x, g);
     if (!(std::isnan(r.adj[0][0]) && std::isnan(want)))
       worst = std::max(worst, ulp_distance(r.adj[0][0], want));
-    expect_eq_or_both_nan("trigamma adj x=" + std::to_string(x), r.adj[0][0],
-                          want);
+    expect_adj_match("trigamma adj x=" + std::to_string(x), r.adj[0][0], want);
     expect_eq_or_both_nan("trigamma value x=" + std::to_string(x), r.out[0],
                           stan::math::trigamma(x));
   }
@@ -791,8 +813,8 @@ void test_trigamma() {
     Call c{OP_TRIGAMMA, {xs}, {}, (int64_t)xs.size()};
     const Run r = run_kernel(c, seed, {true});
     for (size_t i = 0; i < xs.size(); ++i)
-      expect_eq_or_both_nan("trigamma lanes x=" + std::to_string(xs[i]),
-                            r.adj[0][i], kBase + oracle(xs[i], seed[i]));
+      expect_adj_match("trigamma lanes x=" + std::to_string(xs[i]), r.adj[0][i],
+                       kBase + oracle(xs[i], seed[i]));
   }
   std::printf("trigamma: worst %llu ulp against the tape\n",
               (unsigned long long)worst);
@@ -871,7 +893,7 @@ void test_wiener_fallback() {
         const double a = n == 1                   ? scal[k].adj()
                          : cs.args[k].size() == 1 ? vecs[k](0).adj()
                                                   : vecs[k](i).adj();
-        expect_eq_or_both_nan(
+        expect_adj_match(
             tag + " adj " + std::to_string(k) + "." + std::to_string(i),
             got.adj[k][i], kBase + a);
       }

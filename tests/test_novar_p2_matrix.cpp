@@ -1177,6 +1177,15 @@ void gp_cases() {
 }  // namespace
 
 int main() {
+#if !defined(__clang__)
+  // vm_centered_bwd follows Clang's left-to-right operand order for the
+  // kappa in [49, 50) blend in stan/math/prim/prob/von_mises_cdf.hpp:
+  // (50.0 - k) * series(x, 49.0) + (k - 49.0) * normalapprox(x, 50.0).
+  // GCC/MinGW evaluates the two products right-to-left, so its var tape
+  // accumulates the blend partials in the opposite order (measured <= 8 ULP
+  // on MinGW-w64 GCC).
+  budget[kVm] = 8;
+#endif
   student_t_qf_cases();
   poisson_binomial_cases();
   von_mises_cases();
