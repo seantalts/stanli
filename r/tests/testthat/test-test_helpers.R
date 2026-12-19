@@ -474,7 +474,7 @@ test_that("the helpers accept real stanli fits", {
   skip_without_runtime()
   m <- stanli_model(code = "
     parameters { real mu; real<lower=0> sigma; }
-    model { mu ~ normal(1, 2); sigma ~ exponential(1); }
+    model { mu ~ normal(1, 2); sigma ~ lognormal(0, 0.5); }
     generated quantities { real c = 3; }")
   # Two chains, as CRAN allows two cores.
   fit <- sample_model(m, chains = 2, parallel_chains = 2, seed = 11,
@@ -484,12 +484,12 @@ test_that("the helpers accept real stanli fits", {
   d <- attr(res, "details")
   expect_equal(d$value[d$check == "divergences"], 0)
   expect_true("rhat (constant)" %in% d$check[d$variable == "c"])
-  expect_stanli_draws_close(fit, c(mu = 1, sigma = 1, c = 3))
+  expect_stanli_draws_close(fit, c(mu = 1, sigma = exp(0.125), c = 3))
   expect_false(isTRUE(stanli_check_draws_close(fit, c(mu = 1.5))))
   expect_stanli_draws_close(summary(fit), c(mu = 1))
   if (requireNamespace("posterior", quietly = TRUE)) {
     full <- posterior::as_draws_df(fit)
-    expect_stanli_draws_close(full, c(mu = 1, sigma = 1))
+    expect_stanli_draws_close(full, c(mu = 1, sigma = exp(0.125)))
     expect_stanli_fit_ok(posterior::as_draws_array(fit,
                                                    include_sampler = TRUE))
   }
@@ -498,7 +498,7 @@ test_that("the helpers accept real stanli fits", {
   q <- c(0.3, log(1.7))
   lg <- log_prob_grad(m, q)
   expect_stanli_log_prob_close(
-    lg$lp, -0.5 * ((0.3 - 1) / 2)^2 - 1.7 + log(1.7))
+    lg$lp, -0.5 * ((0.3 - 1) / 2)^2 - 0.5 * (log(1.7) / 0.5)^2)
   expect_stanli_log_prob_close(lg, log_prob_grad(m, q))
   expect_stanli_log_prob_close(log_prob_batch(m, rbind(q, q)),
                                rep(lg$lp, 2))
