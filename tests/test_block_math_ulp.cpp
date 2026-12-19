@@ -321,8 +321,16 @@ void check_exp_log1p_scalar() {
     }
     worst_expm1 = std::max(worst_expm1, ulps(expm1_scalar(x), std::expm1(x)));
   }
-  print_ulp_measure(kTest, "expm1_scalar vs libm", (double)worst_expm1, 1);
-  expect_true("expm1_scalar within 1 ulp of libm", worst_expm1 <= 1);
+#ifdef _WIN32
+  // Windows UCRT std::expm1 has up to ~1 ULP error of its own (vs ~0.5 ULP on
+  // glibc/Apple libm), so a <=1 ULP implementation can differ by up to 2 ULP.
+  constexpr uint64_t kExpm1LibmBound = 2;
+#else
+  constexpr uint64_t kExpm1LibmBound = 1;
+#endif
+  print_ulp_measure(kTest, "expm1_scalar vs libm", (double)worst_expm1,
+                    (double)kExpm1LibmBound);
+  expect_true("expm1_scalar within libm bound", worst_expm1 <= kExpm1LibmBound);
 
   const double sqrt_max = std::sqrt(kMax);
   const double cbrt_max = std::cbrt(kMax);
