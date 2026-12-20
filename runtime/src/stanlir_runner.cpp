@@ -692,6 +692,21 @@ double StanLirRunner::gradient(ReduceExecutionContext* context,
   return lp;
 }
 
+bool StanLirRunner::gradient_chunk_add(ReduceExecutionContext* context,
+                                       const double* in, bool reload_all,
+                                       bool skip_prefix,
+                                       double* const* dst_ptrs, size_t n_dsts,
+                                       double* lp_out, bool* prefix_clean_out) {
+  impl_->interp.set_reduce_context(context);
+  impl_->on_run();
+  return impl_->interp.gradient_chunk_add(in, reload_all, skip_prefix, dst_ptrs,
+                                          n_dsts, lp_out, prefix_clean_out);
+}
+
+std::vector<int64_t> StanLirRunner::param_lengths() const {
+  return impl_->interp.param_lengths();
+}
+
 FastGradFn StanLirRunner::fast_grad() const noexcept {
   if (impl_->slot && !impl_->attached[kMainGroup]) return FastGradFn{};
   return impl_->interp.fast_grad();

@@ -135,6 +135,15 @@ class StanLirRunner {
   // set_reduce_context(context), forward(in, out), reverse(nullptr, 1, grad).
   double gradient(ReduceExecutionContext* context, const double* in,
                   double* out, double* grad);
+  // Serial chunk gradient fast path (requires joint FwdBwd and matching
+  // parameter count): reloads all inputs when `reload_all` is true or only
+  // the first two scalar inputs (lo, hi) otherwise, and accumulates each
+  // parameter cell's adjoint directly into `dst_ptrs[i]` (+=) when non-null.
+  bool gradient_chunk_add(ReduceExecutionContext* context, const double* in,
+                          bool reload_all, bool skip_prefix,
+                          double* const* dst_ptrs, size_t n_dsts,
+                          double* lp_out, bool* prefix_clean_out);
+  std::vector<int64_t> param_lengths() const;
   // Direct function-pointer fast path for steady-state native gradient
   // evaluation once the main JIT group is attached. Empty when unavailable.
   FastGradFn fast_grad() const noexcept;

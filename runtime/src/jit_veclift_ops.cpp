@@ -195,10 +195,20 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::AdjZero: {
       if (op.law & kAdjZeroPrefix) {  // VmOp::AdjZeroPrefix: adj[0, aux)
         const int64_t n = (int64_t)op.aux;
-        if (n <= 64) {
-          for (int64_t k = 0; k < n; ++k) store_adj(k * 8, cf(0.0));
-        } else if (n > 0) {
-          call_pure((const void*)&h_zero, mj::sig_of(&h_zero), {A_, ci(n)});
+        if (n > 0) {
+          const Value skip =
+              b().load(Type::I32, F_, fo::skip_adj_zero_prefix, kFrameTag);
+          const mj::Block do_zero = block(), done = block();
+          b().br_cond(b().cmp(mj::Cond::Eq, skip, b().ci32(0)), do_zero, {},
+                      done, {});
+          b().set_block(do_zero);
+          if (n <= 64) {
+            for (int64_t k = 0; k < n; ++k) store_adj(k * 8, cf(0.0));
+          } else {
+            call_pure((const void*)&h_zero, mj::sig_of(&h_zero), {A_, ci(n)});
+          }
+          b().br(done, {});
+          b().set_block(done);
           last_adj_ = LastAdj{};
         }
         return true;

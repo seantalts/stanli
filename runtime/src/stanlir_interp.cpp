@@ -5017,10 +5017,12 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(AdjZeroPrefix)
-  if (ins.a <= 16) {
-    for (uint32_t k = 0; k < ins.a; ++k) adj[k] = 0.0;
-  } else {
-    std::memset(adj, 0, (size_t)ins.a * sizeof(double));
+  if (!f.skip_adj_zero_prefix) {
+    if (ins.a <= 16) {
+      for (uint32_t k = 0; k < ins.a; ++k) adj[k] = 0.0;
+    } else {
+      std::memset(adj, 0, (size_t)ins.a * sizeof(double));
+    }
   }
   VM_NEXT()
 
@@ -5760,6 +5762,40 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     };
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
+    if (ad.fwdbwd_fn != kNone && adj_zero_ == 0) {
+      int64_t max_prefix = 0;
+      std::function<void(RegionId)> find_prefix = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const Op& op = m.op(oi);
+          if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix))
+            max_prefix = std::max<int64_t>(max_prefix, (int64_t)op.aux);
+          for (int k = 0; k < op.n_regions; ++k) find_prefix(op.region_id(k));
+        }
+      };
+      find_prefix(m.functions[ad.fwdbwd_fn].body);
+      if (max_prefix > 0 && max_prefix <= (int64_t)adj_.size()) {
+        std::vector<uint8_t> covered((size_t)max_prefix, 0);
+        bool overlap = false;
+        int64_t count = 0;
+        for (const CellAt& p : param_cells_) {
+          if (p.off < 0) continue;
+          const int64_t end = std::min<int64_t>(p.off + p.len, max_prefix);
+          for (int64_t j = p.off; j < end; ++j) {
+            if (covered[(size_t)j]) {
+              overlap = true;
+              break;
+            }
+            covered[(size_t)j] = 1;
+            ++count;
+          }
+          if (overlap) break;
+        }
+        if (!overlap && count == max_prefix) {
+          az_prefix_ = max_prefix;
+          prefix_covered_by_params_ = true;
+        }
+      }
+    }
   }
   if (lp_fn_ != kNone) {
     const auto values = [&](const std::vector<ValueId>& vs) {
@@ -6273,6 +6309,76 @@ double InterpRunner::gradient(const double* params, double lp_adj,
     grad += p.len;
   }
   return frame_.lp;
+}
+
+std::vector<int64_t> InterpRunner::param_lengths() const {
+  std::vector<int64_t> out;
+  out.reserve(param_vals_.size());
+  for (const CellAt& p : param_vals_) out.push_back(p.len);
+  return out;
+}
+
+bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
+                                      bool skip_prefix, double* const* dst_ptrs,
+                                      size_t n_dsts, double* lp_out,
+                                      bool* prefix_clean_out) {
+  if (ad_.fwdbwd_fn == kNone || param_vals_.size() < 2 ||
+      param_vals_[0].len != 1 || param_vals_[1].len != 1 ||
+      n_dsts != param_cells_.size())
+    return false;
+  prepare(0, false);
+  if (reload_all) {
+    const double* src = params;
+    for (const CellAt& p : param_vals_) {
+      copy_values(vals_.data() + p.off, src, p.len);
+      src += p.len;
+    }
+  } else {
+    vals_[param_vals_[0].off] = params[0];
+    vals_[param_vals_[1].off] = params[1];
+  }
+  const uint64_t zero_start = prof_ ? profile_ticks() : 0;
+  zero_values(adj_.data(), (size_t)adj_zero_);
+  if (prof_) note_zeroed(adj_zero_, zero_start);
+  frame_.lp_adj = 1.0;
+  const bool use_skip = skip_prefix && prefix_covered_by_params_;
+  struct SkipGuard {
+    int32_t& flag;
+    ~SkipGuard() { flag = 0; }
+  };
+  frame_.skip_adj_zero_prefix = use_skip ? 1 : 0;
+  SkipGuard skip_guard{frame_.skip_adj_zero_prefix};
+  STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
+  if (prefix_covered_by_params_ && prefix_clean_out) {
+    for (size_t i = 0; i < n_dsts; ++i) {
+      const CellAt& p = param_cells_[i];
+      if (p.off < 0) continue;
+      double* src = adj_.data() + p.off;
+      double* dst = dst_ptrs[i];
+      if (dst) {
+        for (int64_t k = 0; k < p.len; ++k) {
+          dst[k] += src[k];
+          src[k] = 0.0;
+        }
+      } else if (p.off < az_prefix_) {
+        const int64_t zlen = std::min<int64_t>(p.len, az_prefix_ - p.off);
+        zero_values(src, (size_t)zlen);
+      }
+    }
+    *prefix_clean_out = true;
+  } else {
+    for (size_t i = 0; i < n_dsts; ++i) {
+      double* dst = dst_ptrs[i];
+      if (!dst) continue;
+      const CellAt& p = param_cells_[i];
+      if (p.off < 0) continue;
+      const double* src = adj_.data() + p.off;
+      for (int64_t k = 0; k < p.len; ++k) dst[k] += src[k];
+    }
+    if (prefix_clean_out) *prefix_clean_out = false;
+  }
+  *lp_out = frame_.lp;
+  return true;
 }
 
 void InterpRunner::run_backward(const double* seeds, double lp_adj,
