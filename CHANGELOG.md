@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.42.0
+
+`0.42.0` speeds up Python `log_prob_grad` FFI by `2.8x`, adds `Model.log_prob_batch()`,
+shrinks `stanli.wasm` by `~583 KB` (`~189 KB` gzipped) and `stanli-compile` by `1.01 MB`,
+unifies JS Pathfinder onto cooperative abortable polling, fixes an IEEE-754 signed-zero
+lowering bug in callback expressions, and cuts `~5,600` net lines of duplicated runtime,
+R, Python, and `veclift` code with zero gradient-performance cost across the 400-model
+corpus.
+
+### Performance
+
+- **2.8x faster Python `log_prob_grad` FFI & `Model.log_prob_batch()`:** Eliminated
+  per-call message-queue and native-guard overhead on message-free models (`185k -> 516k`
+  calls/sec for `log_prob_grad`, `1.26x` faster `Function` calls) and added batched
+  `Model.log_prob_batch()` evaluation (#918).
+- **Smaller binaries & fewer executable mappings:** Scoped `stanli_wasm` exports to the
+  symbols used by `js/` and retired the interpreter-only profiler (`stanli.wasm` down
+  `~583 KB` raw / `~189 KB` gzip-9 to `7.6 MiB` / `2.56 MiB`); dropped unused `stanc3`
+  backend code from `stanli-compile` (`-1.01 MB`, `-108` Dune targets); installed
+  `veclift` small-matrix kernels in one shared W^X slab (`41 -> 1` mapping, `-92.7%`
+  pages) (#917, #918).
+- **Reusable ODE steppers & smaller `ode.cpp`:** Cached reusable dynamic Boost.Odeint
+  `dopri5`/`cash_karp54` steppers in `DirectRkWorkspace` (zero heap reallocs on unchanged
+  coupled dimension) and dropped the dead `P` template axis when `!ThetaAutodiff`
+  (`128 -> 88` steppers, `-21.8%` `ode.cpp.o`, `-17.2%` compile time, `-7.9%` peak RSS,
+  bit-exact across all ODE models) (#918).
+
+### Features
+
+- **Python `variational()` shaped/tuple means & unified service wrappers:** Unified
+  `Model` inference-service wrappers, `Fit`/`Summary` metadata, and shaped/tuple
+  `variational().mean` access (#918).
+- **JS Pathfinder cooperative abort & C++ output rows:** Unified JS/WASM Pathfinder with
+  NUTS/WALNUTS on C++ output rows and cooperative polling via
+  `stanli_run_pathfinder_values_with_poll` (#917).
+- **C API latent-index & Pathfinder option unifications (ABI-8 additive):** Added
+  `stanli_resolve_latent_indices`, canonical repair-dependent negative-`clip` defaults,
+  and `stanli_pathfinder_init_opts` (`_init`/`_check`/layout table) across C API, R,
+  Python, and JS/WASM while maintaining backwards compatibility with older ABI-8
+  runtimes (#918).
+
+### Fixes
+
+- **IEEE-754 signed-zero lowering fix:** Restricted `Lowerer::elementwise_binary`
+  `Add`/`Sub` zero-identity folding to exact IEEE-754 identities (`x + (-0.0)`,
+  `(-0.0) + x`, `x - (+0.0)`), fixing `-0.0` vs `+0.0` drift in runtime-bounded loops
+  under the shipping `--passes o1` compiler policy (#918).
+- **Windows ARM64 CLI test & Windows R include test fixes:** Fixed `test_stanli_cli.py`
+  directory assertions on Windows ARM64 MSYS2 Python 3.14 (#917) and fixed Windows
+  path handling in `r/tests/testthat/test-includes.R` (#919).
+- **Block-SIMD & overflow-safe Dekker primitives:** Centralized all five block-SIMD op
+  allowlists in `stanlir_ops.hpp` and made non-FMA Dekker `two_prod` overflow-safe (#917).
+- **Standalone `veclift` MSVC compatibility:** Defined `NOMINMAX` before `<windows.h>`
+  in `libs/veclift/src/exec.cpp` (#919).
+
+### Docs and Internal
+
+- **Refreshed 404-model benchmark suite, charts & install-size docs:** Updated
+  `docs/benchmarks.md`, SVGs, `docs/interpreter-wasm-benchmarks.md`, and
+  `docs/install-size.md` with full 404/404 corpus measurements (`3.53x` median gradient
+  speedup, `4.34x` geomean, `36x` median total sampling speedup vs CmdStan) (#916).
+- **Architecture & packaging unifications (`~-5.6K` net LOC):** Unified `STANLI_ACCELERATE`
+  and `STANLI_HAS_JIT_BLAS` behind `dense_blas.hpp`, collapsed duplicated IR dispatch
+  switches and `BLOCK_*` callout tables, unified `OP_PAR_FOR` outliners, unified R
+  variable schemas (`r/R/variables.R`) and `r/R/stanc.R` `#include` lookup, split
+  optional `veclift::blas` and synced `seantalts/veclift` (`05a9efe`, 11/11 CI green),
+  added a single-source generator for `std_normal_lcdf` C++/Stan stdlib, and retired
+  legacy `O1_PASSES` test fixtures and dead tooling scripts (#917, #918, #919).
+
 ## 0.41.0
 
 `0.41.0` adds general data-segmented automatic within-chain parallelism for
