@@ -8,15 +8,6 @@ portable_payload <- function(mir) {
   jsonlite::base64_dec(substring(mir, 9L))
 }
 
-# What a fake stanli-compile writes for --messages-json.
-write_messages <- function(args, warnings = character()) {
-  path <- args[[which(args == "--messages-json") + 1L]]
-  path <- sub("^[\"'](.*)[\"']$", "\\1", path)
-  writeLines(jsonlite::toJSON(list(warnings = I(warnings)),
-                              auto_unbox = TRUE),
-             path, useBytes = TRUE)
-}
-
 raw_contains <- function(haystack, needle) {
   if (is.character(needle)) needle <- charToRaw(enc2utf8(needle))
   if (length(needle) == 0L) return(TRUE)
@@ -205,44 +196,7 @@ test_that("V8 and QuickJSR give the same MIR, warnings and errors", {
   expect_match(run(cases$syntax, "QuickJSR")$value, "models/broken.stan", fixed = TRUE)
 })
 
-test_that("the native compiler reports messages from its JSON file", {
-  seen <- NULL
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    seen <<- list(compiler = compiler, args = args,
-                  stdout = stdout, stderr = stderr,
-                  work = dirname(stdout))
-    source <- file.path(dirname(stdout), "model.stan")
-    source_bytes <- readBin(source, "raw", n = file.info(source)$size)
-    expect_identical(source_bytes,
-                     charToRaw(enc2utf8("model { // θ\r\n}\r\n")))
-    con <- file(stdout, open = "wb")
-    writeChar("STANLI5:dGhldGEgzrg=", con,
-              eos = NULL, useBytes = TRUE)
-    close(con)
-    writeLines("text for people on stderr", stderr, useBytes = TRUE)
-    write_messages(args, "a successful frontend warning θ")
-    0L
-  }
-
-  expect_warning(
-    mir <- stanli:::mir_from_binary(
-      "fake-stanli-compile", "model { // θ\r\n}\r\n",
-      run_stanc = run_stanc),
-    "a successful frontend warning θ", fixed = TRUE)
-  expect_identical(mir, "STANLI5:dGhldGEgzrg=")
-  expect_identical(seen$compiler, "fake-stanli-compile")
-  expect_length(seen$args, 3)
-  expect_identical(seen$args[[1]], "--messages-json")
-  expect_false(dir.exists(seen$work))
-
-  expect_warning(
-    stanli:::mir_from_binary("fake-stanli-compile", "model { // θ\r\n}\r\n",
-                             run_stanc = run_stanc, file = "dir/m.stan"),
-    "a successful frontend warning θ", fixed = TRUE)
-  expect_identical(seen$args[1:2], c("--filename", shQuote("dir/m.stan")))
-})
-
-test_that("UTF-8 Stan files survive locale-independent compiler staging", {
+test_that("UTF-8 Stan files survive locale-independent reads", {
   source_file <- tempfile(fileext = ".stan")
   on.exit(unlink(source_file), add = TRUE)
   source_text <- enc2utf8("transformed data { print(\"\u03b8\"); }\nmodel {}\n")
@@ -253,134 +207,7 @@ test_that("UTF-8 Stan files survive locale-independent compiler staging", {
   expect_true(nzchar(suppressWarnings(Sys.setlocale("LC_CTYPE", "C"))))
 
   code <- stanli:::read_utf8_file(source_file)
-  expected <- charToRaw(source_text)
-  expect_identical(charToRaw(code), expected)
-
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    staged <- file.path(dirname(stdout), "model.stan")
-    expect_identical(readBin(staged, "raw", n = file.info(staged)$size),
-                     expected)
-    writeChar("STANLI5:ZmFrZQ==", stdout, eos = NULL,
-              useBytes = TRUE)
-    file.create(stderr)
-    write_messages(args)
-    0L
-  }
-  expect_identical(
-    stanli:::mir_from_binary("fake-stanli-compile", code,
-                              run_stanc = run_stanc),
-    "STANLI5:ZmFrZQ==")
-})
-
-test_that("a failing compiler is not hidden by partial output", {
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    writeLines("partial portable output", stdout)
-    writeLines("source-bearing syntax error", stderr)
-    1L
-  }
-
-  expect_error(
-    stanli:::mir_from_binary("fake-stanli-compile", "bad model",
-                              run_stanc = run_stanc),
-    "source-bearing syntax error")
-})
-
-test_that("a compiler that never starts names its path, status and warning", {
-  compiler <- file.path("C:", "stanli", "lib", "stanli-compile.exe")
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    warning("running command 'x' had status 127")
-    127L
-  }
-
-  expect_no_warning(
-    err <- expect_error(
-      stanli:::mir_from_binary(compiler, "model {}", run_stanc = run_stanc)))
-  msg <- conditionMessage(err)
-  expect_match(msg, compiler, fixed = TRUE)
-  expect_match(msg, "status 127", fixed = TRUE)
-  expect_match(msg, "running command 'x' had status 127", fixed = TRUE)
-  expect_match(msg, "R could not run the program", fixed = TRUE)
-  expect_match(msg, "stanli::stanli_install(overwrite = TRUE)", fixed = TRUE)
-  expect_match(msg, "antivirus", fixed = TRUE)
-  expect_no_match(msg, "produced no MIR", fixed = TRUE)
-})
-
-test_that("a compiler that exits cleanly with no output names its path", {
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    file.create(stdout, stderr)
-    0L
-  }
-
-  err <- expect_error(
-    stanli:::mir_from_binary("/opt/stanli/stanli-compile", "model {}",
-                             run_stanc = run_stanc))
-  msg <- conditionMessage(err)
-  expect_match(msg, "/opt/stanli/stanli-compile", fixed = TRUE)
-  expect_match(msg, "status 0", fixed = TRUE)
-  expect_match(msg, "stanli::stanli_install(overwrite = TRUE)", fixed = TRUE)
-  expect_no_match(msg, "R could not run the program", fixed = TRUE)
-})
-
-test_that("compiler diagnostics on stderr are reported unchanged", {
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    warning("running command 'x' had status 1")
-    writeLines("Syntax error in 'model.stan', line 1", stderr)
-    1L
-  }
-
-  expect_no_warning(
-    err <- expect_error(
-      stanli:::mir_from_binary("fake-stanli-compile", "bad model",
-                               run_stanc = run_stanc)))
-  expect_identical(conditionMessage(err),
-                   "stanc failed:\nSyntax error in 'model.stan', line 1\n")
-})
-
-test_that("Windows line endings in compiler diagnostics become newlines", {
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    writeBin(charToRaw("Syntax error in 'model.stan', line 1\r\n"), stderr)
-    1L
-  }
-
-  err <- expect_error(
-    stanli:::mir_from_binary("fake-stanli-compile", "bad model",
-                             run_stanc = run_stanc))
-  expect_identical(conditionMessage(err),
-                   "stanc failed:\nSyntax error in 'model.stan', line 1\n")
-})
-
-test_that("a warning from a successful compiler run is not shown", {
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    warning("unrelated system2 warning")
-    writeChar("STANLI5:ZmFrZQ==", stdout, eos = NULL, useBytes = TRUE)
-    file.create(stderr)
-    write_messages(args)
-    0L
-  }
-
-  expect_no_warning(
-    stanli:::mir_from_binary("fake-stanli-compile", "model {}",
-                             run_stanc = run_stanc))
-})
-
-test_that("native discovery finds stanli-compile beside the runtime only", {
-  work <- tempfile("stanli-compiler-discovery-")
-  dir.create(work)
-  on.exit(unlink(work, recursive = TRUE), add = TRUE)
-  runtime <- file.path(work, "stanli.dll")
-  portable <- file.path(work, "stanli-compile.exe")
-  file.create(runtime, portable, file.path(work, "stanc.exe"))
-
-  found <- stanli:::find_native_compiler("Windows", runtime)
-  expect_identical(normalizePath(found, winslash = "/", mustWork = TRUE),
-                   normalizePath(portable, winslash = "/", mustWork = TRUE))
-
-  # A stock stanc beside the runtime is not a compiler stanli uses.
-  unlink(portable)
-  expect_null(stanli:::find_native_compiler("Windows", runtime))
-
-  file.create(portable)
-  expect_null(stanli:::find_native_compiler("Emscripten", runtime))
+  expect_identical(charToRaw(code), charToRaw(source_text))
 })
 
 test_that("the webR helper calls stanli_compile and reports its messages", {
@@ -704,22 +531,6 @@ test_that("QuickJS compiles a long else-if chain and stops a deeper one without 
   expect_identical(result$after, "compiled")
 })
 
-test_that("model_only reaches the native compiler as --model-only", {
-  seen <- NULL
-  run_stanc <- function(compiler, args, stdout, stderr) {
-    seen <<- args
-    writeLines("STANLI5:ZmFrZQ==", stdout)
-    write_messages(args)
-    0L
-  }
-  stanli:::mir_from_binary("fake-stanli-compile", "model {}",
-                           run_stanc = run_stanc, model_only = TRUE)
-  expect_identical(seen[[1]], "--model-only")
-  stanli:::mir_from_binary("fake-stanli-compile", "model {}",
-                           run_stanc = run_stanc)
-  expect_false("--model-only" %in% seen)
-})
-
 test_that("model_only selects the stanli_compile_model export in each JavaScript engine", {
   engines <- installed_js_engines()
   skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
@@ -818,19 +629,14 @@ test_that("model_only reaches every compiler that stanc_mir can choose", {
     seen[[backend]] <<- list(...)$model_only
     "STANLI5:ZmFrZQ=="
   }
-  local_mocked_bindings(mir_from_binary = record("binary"),
-                        mir_from_webr = record("webr"),
+  local_mocked_bindings(mir_from_webr = record("webr"),
                         mir_from_js = record("js"), .package = "stanli")
-  local_mocked_bindings(find_native_compiler = function() "stanli-compile",
-                        .package = "stanli")
-  stanli:::stanc_mir("model {}", model_only = TRUE)
-  local_mocked_bindings(find_native_compiler = function() NULL,
-                        webr_eval_js = function() function(script) NULL,
+  local_mocked_bindings(webr_eval_js = function() function(script) NULL,
                         .package = "stanli")
   stanli:::stanc_mir("model {}", model_only = TRUE)
   local_mocked_bindings(webr_eval_js = function() NULL, .package = "stanli")
   stanli:::stanc_mir("model {}", model_only = TRUE)
-  expect_identical(seen, list(binary = TRUE, webr = TRUE, js = TRUE))
+  expect_identical(seen, list(webr = TRUE, js = TRUE))
   stanli:::stanc_mir("model {}")
   expect_false(seen$js)
 })

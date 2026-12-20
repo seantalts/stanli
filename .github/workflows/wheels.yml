@@ -3995,8 +3995,7 @@ jobs:
       # An R package that needs a newer runtime than its pin fails here
       # instead of shipping. STANLI_REQUIRE_RUNTIME=1 makes a missing
       # runtime a failure. A few tests skip: the CSV oracle needs
-      # STANLI_RUN, one include test needs STANLI_TEST_PORTABLE_COMPILER,
-      # and the nutpieR and brms tests need packages not installed here.
+      # STANLI_RUN, and the nutpieR and brms tests need packages not installed here.
       - name: Run the installed tests against that runtime
         env:
           R_USER_CACHE_DIR: ${{ runner.temp }}/r-cache

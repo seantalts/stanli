@@ -274,8 +274,7 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     }
     # Compile once, to MIR, so that the data can be written from its
     # declarations; the model is then built from that MIR. A runtime
-    # without the embedded compiler uses stanli-compile beside it or the
-    # bundled JavaScript compiler.
+    # without the embedded compiler uses the bundled JavaScript compiler.
     mir <- compile_stan_mir(code, include_paths, file = source_file,
                             model_only = TRUE)
   }

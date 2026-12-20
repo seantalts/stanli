@@ -346,8 +346,7 @@ Run `?sample_model` (or any function's help page) for full argument details.
   (running the WebAssembly SIMD128 JIT, or the StanLIR bytecode interpreter
   when the page's Content-Security-Policy blocks `eval()`). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
-  compiler can use an external [stanli-compile](../docs/stanli-compile.md) or
-  V8 / QuickJSR.
+  compiler use the bundled `stanc.js` via V8 / QuickJSR.
 - **Multi-path Pathfinder:** `num_paths > 1` is an error because Stan 2.40's
   multi-path service reads past an array bound while resampling.
 - **Ahead-of-time R packages:** Packages that ship precompiled C++ models

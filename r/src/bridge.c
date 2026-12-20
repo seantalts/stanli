@@ -749,17 +749,6 @@ static SEXP take_owned_utf8(char* text) {
   return R_ExecWithCleanup(owned_utf8_to_sexp_body, &s, owned_utf8_cleanup, &s);
 }
 
-SEXP stanli_r_bridgestan_data(SEXP data, SEXP mir, SEXP name) {
-  require_loaded();
-  char err[8192] = {0};
-  char* payload = p_bridgestan_data(Rf_translateCharUTF8(STRING_ELT(data, 0)),
-                                    Rf_translateCharUTF8(STRING_ELT(mir, 0)),
-                                    Rf_translateCharUTF8(STRING_ELT(name, 0)),
-                                    err, sizeof err);
-  if (payload == NULL) error("%s", err[0] ? err : "bridgestan_data failed");
-  return take_owned_utf8(payload);
-}
-
 SEXP stanli_r_model_bridgestan_data(SEXP m, SEXP data, SEXP mir, SEXP name,
                                     SEXP is_whitened) {
   require_loaded();
@@ -1540,63 +1529,6 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   return out;
 }
 
-static SEXP pathfinder_mean_via_inits(stanli_model* mm, uint32_t u_seed,
-                                      int cid, int ndraw, int64_t n) {
-  char err[4096];
-  err[0] = '\0';
-  int interrupted = 0;
-  SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
-  double* raw = (double*)R_alloc((size_t)ndraw * (size_t)n, sizeof(double));
-  const int rc = p_pathfinder_inits_with_poll(
-      mm, u_seed, cid, ndraw, 1000, 25, 5, 2.0, raw, NULL, NULL, sample_poll,
-      NULL, &interrupted, err, sizeof err);
-  flush_messages();
-  if (rc != 0) {
-    UNPROTECT(1);
-    error("Pathfinder failed: %s", err[0] ? err : "unknown error");
-  }
-  if (interrupted) {
-    UNPROTECT(1);
-    return interrupted_result();
-  }
-  double* mean = REAL(out);
-  for (int64_t j = 0; j < n; ++j) mean[j] = 0.0;
-  int64_t n_finite = 0;
-  for (int c = 0; c < ndraw; ++c) {
-    int finite = 1;
-    for (int64_t j = 0; j < n; ++j) {
-      if (!R_FINITE(raw[(int64_t)c * n + j])) {
-        finite = 0;
-        break;
-      }
-    }
-    if (!finite) continue;
-    for (int64_t j = 0; j < n; ++j) mean[j] += raw[(int64_t)c * n + j];
-    ++n_finite;
-  }
-  if (n_finite == 0) {
-    UNPROTECT(1);
-    error(
-        "Pathfinder returned no finite draws; pass init to choose the "
-        "starting point");
-  }
-  for (int64_t j = 0; j < n; ++j) mean[j] /= (double)n_finite;
-  UNPROTECT(1);
-  return out;
-}
-
-/* The default draw count for a runtime that predates
- * stanli_pathfinder_start_draws (v0.37.0 and older), which refuses num_draws
- * 0. The runtime's stanli::laplace::pathfinder_start_draws is the policy;
- * delete this copy once the pinned runtime release exports that symbol. */
-static int legacy_start_draws(int64_t n) {
-  if (n <= 0) return 1000;
-  int64_t d = 20 * n;
-  if (d > 20000) d = 20000;
-  if (25000000 / n < d) d = 25000000 / n;
-  return (int)(d < 1000 ? 1000 : d);
-}
-
 SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
                               SEXP chain_id) {
   require_loaded();
@@ -1606,46 +1538,35 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
   /* 0 lets the runtime choose the count (laplace_whiten's default). */
   if (ndraw == NA_INTEGER || ndraw < 0)
     error("num_draws must be 0 (the default) or positive");
+  if (p_pathfinder_mean_with_poll == NULL)
+    error(
+        "this stanli runtime does not support pathfinder_mean(). "
+        OLDER_RUNTIME_ADVICE);
+  if (ndraw == 0 && p_pathfinder_start_draws == NULL)
+    error(
+        "this stanli runtime does not support default Pathfinder draw counts. "
+        OLDER_RUNTIME_ADVICE);
   const int64_t n = p_n_unconstrained(mm);
   const uint32_t u_seed = check_uint32_seed(seed, "seed");
   const int cid = asInteger(chain_id);
-  if (ndraw == 0 && p_pathfinder_start_draws == NULL)
-    ndraw = legacy_start_draws(n);
-  if (p_pathfinder_mean_with_poll != NULL) {
-    char err[4096];
-    err[0] = '\0';
-    int interrupted = 0;
-    SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
-    const int rc = p_pathfinder_mean_with_poll(
-        mm, u_seed, cid, ndraw, n > 0 ? REAL(out) : NULL, sample_poll, NULL,
-        &interrupted, err, sizeof err);
-    flush_messages();
-    if (rc != 0) {
-      UNPROTECT(1);
-      error("Pathfinder failed: %s", err[0] ? err : "unknown error");
-    }
-    if (interrupted) {
-      UNPROTECT(1);
-      return interrupted_result();
-    }
+  char err[4096];
+  err[0] = '\0';
+  int interrupted = 0;
+  SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
+  const int rc = p_pathfinder_mean_with_poll(
+      mm, u_seed, cid, ndraw, n > 0 ? REAL(out) : NULL, sample_poll, NULL,
+      &interrupted, err, sizeof err);
+  flush_messages();
+  if (rc != 0) {
     UNPROTECT(1);
-    return out;
+    error("Pathfinder failed: %s", err[0] ? err : "unknown error");
   }
-  /* Fallback for an older runtime without stanli_pathfinder_mean_with_poll. */
-  return pathfinder_mean_via_inits(mm, u_seed, cid, ndraw, n);
-}
-
-/* Exercises the older-runtime fallback directly for tests. */
-SEXP stanli_r_pathfinder_mean_fallback(SEXP m, SEXP seed, SEXP num_draws,
-                                       SEXP chain_id) {
-  require_loaded();
-  poll_reset();
-  stanli_model* mm = model_ptr(m);
-  const int ndraw = asInteger(num_draws);
-  if (ndraw <= 0) error("num_draws must be positive");
-  const int64_t n = p_n_unconstrained(mm);
-  const uint32_t u_seed = check_uint32_seed(seed, "seed");
-  return pathfinder_mean_via_inits(mm, u_seed, asInteger(chain_id), ndraw, n);
+  if (interrupted) {
+    UNPROTECT(1);
+    return interrupted_result();
+  }
+  UNPROTECT(1);
+  return out;
 }
 
 static void check_sample_opts(const stanli_sample_opts* o) {

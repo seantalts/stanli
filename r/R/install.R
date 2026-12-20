@@ -271,8 +271,7 @@ external_runtime_loaded <- function()
   identical(.Call("stanli_bridge_info")$mode, "external")
 
 # The runtime file this session uses or will load: NA once the built-in
-# runtime is in use, so that nothing beside a file that was passed over, such
-# as its stanli-compile, is used either.
+# runtime is in use.
 runtime_file_in_use <- function() {
   bridge <- .Call("stanli_bridge_info")
   switch(bridge$mode,
@@ -416,7 +415,7 @@ native_state <- new.env(parent = emptyenv())
 # FNV-1a 64-bit hash of the ordered CallEntries (name, NUL, uint32le arity)
 # in r/src/init.c. Verified against the live DLL and AST walker in
 # tests/testthat/test-native-routines.R.
-bridge_schema_id <- "179197e49e4ce524"
+bridge_schema_id <- "d9219721074ca16f"
 
 # Updating stanli while it is loaded can leave R code from the new install
 # calling compiled code from the old one, which fails with "not resolved

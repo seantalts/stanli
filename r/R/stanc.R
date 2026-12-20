@@ -1,18 +1,16 @@
-# Getting transformed MIR out of stanc3, four ways.
+# Getting transformed MIR out of stanc3, three ways.
 #
 # The runtime usually embeds stanc3 -- the released library links the
 # OCaml compiler in, so `stanli_model(code = ...)` hands the source
 # straight to it and none of this runs.
 #
-# When it does not (a source build without embedding), native hosts
-# first use the stanli-compile executable beside the runtime, which emits
-# portable MIR through the shared OCaml pipeline. Without it, the fallback is
-# the same compiler built to JavaScript and run through V8, or through
-# QuickJSR when V8 is not installed. js_of_ocaml turns the OCaml into one
-# 3.0 MB file with no toolchain or platform-specific binary, and the same
-# artifact can execute inside webR. CI checks that this generated file comes
-# from the exact configured stanc3 source revision, and the R tests compile
-# both valid and invalid models through it on every supported host.
+# When it does not (a source build without embedding), native hosts use the
+# same compiler built to JavaScript and run through V8, or through QuickJSR
+# when V8 is not installed. js_of_ocaml turns the OCaml into one 3.0 MB file
+# with no toolchain or platform-specific binary, and the same artifact can
+# execute inside webR. CI checks that this generated file comes from the exact
+# configured stanc3 source revision, and the R tests compile both valid and
+# invalid models through it on every supported host.
 #
 # Under webR there is no JavaScript package and no process to run a binary in,
 # but the host already IS a JavaScript engine: the webr support
@@ -98,8 +96,8 @@ default_js_engine <- function(
     installed = function(pkg) requireNamespace(pkg, quietly = TRUE)) {
   for (engine in js_engines) if (installed(engine)) return(engine)
   stop("compiling Stan source needs either a runtime with the embedded ",
-       "compiler, the stanli-compile executable beside the runtime, or the ",
-       "V8 or QuickJSR package for the bundled JavaScript compiler.",
+       "compiler or the V8 or QuickJSR package for the bundled JavaScript ",
+       "compiler.",
        call. = FALSE)
 }
 
@@ -389,29 +387,13 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   }
 }
 
-# The stanli-compile executable beside the runtime, or NULL. It is only
-# looked for there: its output is a versioned stanli/runtime contract, so an
-# unrelated stanli-compile on PATH must not pair with this library.
-# docs/stanli-compile.md describes the command line that mir_from_binary()
-# uses, for builds that supply their own compiler.
-# Not under webR: there are no processes to run.
-find_native_compiler <- function(
-    sysname = Sys.info()[["sysname"]],
-    runtime = runtime_file_in_use()) {
-  if (identical(sysname, "Emscripten") || is.na(runtime)) return(NULL)
-  suffix <- if (identical(sysname, "Windows")) ".exe" else ""
-  portable <- file.path(dirname(runtime), paste0("stanli-compile", suffix))
-  if (file.exists(portable) && !dir.exists(portable)) portable else NULL
-}
-
-# Read compiler output as explicit UTF-8 bytes. Captured system2 output is
-# otherwise converted through the native Windows locale before R sees it.
+# Read compiler output as explicit UTF-8 bytes (used by the webR path).
 read_compiler_output <- function(path) {
   size <- file.info(path)$size
   if (is.na(size) || size == 0) return("")
   value <- rawToChar(readBin(path, "raw", n = size))
   Encoding(value) <- "UTF-8"
-  # The Windows compiler writes CRLF line endings.
+  # Normalize CRLF line endings.
   gsub("\r\n", "\n", value, fixed = TRUE)
 }
 
@@ -424,74 +406,6 @@ write_utf8_file <- function(path, value) {
 
 js_string_literal <- function(value) {
   encodeString(enc2utf8(value), quote = "'")
-}
-
-# The compiler prints every error of its own to stderr, so a failure with
-# empty stderr means that the program did not run to completion.
-silent_compiler_failure <- function(compiler, status, r_warnings) {
-  status <- as.integer(status)
-  shown_status <- if (length(status) == 1L && !is.na(status))
-    as.character(status) else "unknown"
-  paste0(
-    "stanc failed: the Stan compiler exited with status ", shown_status,
-    " and printed no error message.\n",
-    "Compiler: ", compiler, "\n",
-    if (length(r_warnings))
-      paste0("R reported: ", paste(r_warnings, collapse = "\n"), "\n"),
-    if (identical(status, 127L))
-      "Status 127 means that R could not run the program.\n",
-    "The compiler prints an error for every problem that it finds, so this ",
-    "means that the program did not start or was stopped before it ",
-    "finished.\n",
-    "To fix this:\n",
-    "1. In a fresh R session, run stanli::stanli_install(overwrite = TRUE) ",
-    "to download the runtime again.\n",
-    "2. If it still fails, check whether security or antivirus software on ",
-    "this machine blocked or removed ", compiler, ", and allow it.")
-}
-
-mir_from_binary <- function(compiler, code, run_stanc = system2,
-                            include_paths = character(),
-                            file = NULL, model_only = FALSE) {
-  work <- tempfile("stanli-compile-")
-  if (!dir.create(work))
-    stop("could not create a temporary compiler directory", call. = FALSE)
-  on.exit(unlink(work, recursive = TRUE, force = TRUE), add = TRUE)
-
-  source <- file.path(work, "model.stan")
-  write_utf8_file(source, code)
-
-  stdout_file <- file.path(work, "stdout")
-  stderr_file <- file.path(work, "stderr")
-  messages_file <- file.path(work, "messages.json")
-  include_args <- as.vector(rbind(rep("--include-path", length(include_paths)),
-                                  shQuote(include_paths)))
-  name_args <- if (is.null(file)) character() else c("--filename", shQuote(file))
-  args <- c(if (isTRUE(model_only)) "--model-only", name_args, include_args,
-            "--messages-json", shQuote(messages_file), shQuote(source))
-  r_warnings <- character()
-  status <- tryCatch(
-    withCallingHandlers(
-      run_stanc(compiler, args, stdout = stdout_file, stderr = stderr_file),
-      warning = function(w) {
-        r_warnings <<- c(r_warnings, conditionMessage(w))
-        invokeRestart("muffleWarning")
-      }),
-    error = function(e) {
-      stop("could not run the bundled Stan compiler: ", conditionMessage(e),
-           call. = FALSE)
-    })
-  out <- read_compiler_output(stdout_file)
-  diagnostics <- read_compiler_output(stderr_file)
-  if (!identical(as.integer(status), 0L) || !nzchar(out)) {
-    if (nzchar(diagnostics))
-      stop("stanc failed:\n", diagnostics, call. = FALSE)
-    stop(silent_compiler_failure(compiler, status, r_warnings), call. = FALSE)
-  }
-  messages <- jsonlite::fromJSON(read_compiler_output(messages_file),
-                                 simplifyVector = TRUE)
-  warn_compiler(as.character(messages$warnings))
-  out
 }
 
 # The webR path. Source and MIR travel through the shared Emscripten
@@ -604,10 +518,6 @@ mir_from_webr <- function(eval_js, code, name = "stanli_model",
 
 stanc_mir <- function(code, include_paths = character(),
                       file = NULL, model_only = FALSE) {
-  compiler <- find_native_compiler()
-  if (!is.null(compiler))
-    return(mir_from_binary(compiler, code, include_paths = include_paths,
-                           file = file, model_only = model_only))
   ejs <- webr_eval_js()
   if (!is.null(ejs))
     return(mir_from_webr(ejs, code, include_paths = include_paths,
