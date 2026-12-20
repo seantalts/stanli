@@ -9,6 +9,9 @@
 #define STANLI_BLOCK_MATH_PRIM_HPP
 
 #include <cmath>
+#if !defined(_WIN32) && !defined(__MINGW32__)
+#include <math.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -584,6 +587,18 @@ STANLI_BLOCK_ALWAYS_INLINE double pow_scalar(double x, double y) noexcept {
 
 inline constexpr int kLgammaIntTableN = 513;
 
+// Thread-safe lgamma helper: glibc's std::lgamma writes the global signgam,
+// whereas POSIX lgamma_r stores the sign in a local variable. Windows/MinGW
+// lacks lgamma_r, and ucrt std::lgamma has no signgam.
+inline double lgamma_reentrant(double x) noexcept {
+#if !defined(_WIN32) && !defined(__MINGW32__)
+  int sign = 1;
+  return ::lgamma_r(x, &sign);
+#else
+  return std::lgamma(x);
+#endif
+}
+
 inline const double* lgamma_int_table() noexcept {
   struct Table {
     double v[kLgammaIntTableN];
@@ -592,7 +607,7 @@ inline const double* lgamma_int_table() noexcept {
     Table t{};
     t.v[0] = std::numeric_limits<double>::infinity();
     for (int k = 1; k < kLgammaIntTableN; ++k)
-      t.v[k] = std::lgamma(static_cast<double>(k));
+      t.v[k] = lgamma_reentrant(static_cast<double>(k));
     return t;
   }();
   return kLgammaIntTable.v;
@@ -604,7 +619,7 @@ inline const double* lgamma_int_table() noexcept {
 inline double lgamma_factorial(int y) noexcept {
   if (y >= 0 && y < kLgammaIntTableN - 1)
     return lgamma_int_table()[static_cast<size_t>(y + 1)];
-  return std::lgamma(static_cast<double>(y) + 1.0);
+  return lgamma_reentrant(static_cast<double>(y) + 1.0);
 }
 
 }  // namespace block_math

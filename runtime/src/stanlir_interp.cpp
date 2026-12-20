@@ -5763,23 +5763,58 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
     if (ad.fwdbwd_fn != kNone && adj_zero_ == 0) {
-      int64_t max_prefix = 0;
-      std::function<void(RegionId)> find_prefix = [&](RegionId r) {
+      // Only allow skipping AdjZero(kAdjZeroPrefix) when the function contains
+      // exactly one such op across all regions, that op is directly at the top
+      // level of the entry region, no preceding top-level op (or anything
+      // nested inside one) may touch adjoint state, and non-overlapping
+      // parameter cells cover every element in [0, single_prefix).
+      auto op_may_touch_adj = [&](auto&& self, const Op& op) -> bool {
+        if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
+            op.kind == OpKind::AdjAccum)
+          return true;
+        if (op.kind == OpKind::CallKernel &&
+            op.sub != (uint16_t)KernelCall::Forward &&
+            op.sub != (uint16_t)KernelCall::ForwardSaveScratch)
+          return true;
+        for (int k = 0; k < op.n_regions; ++k) {
+          for (OpId q : m.region(op.region_id(k)).ops)
+            if (self(self, m.op(q))) return true;
+        }
+        return false;
+      };
+      int64_t prefix_count = 0;
+      std::function<void(RegionId)> count_prefixes = [&](RegionId r) {
         for (OpId oi : m.region(r).ops) {
           const Op& op = m.op(oi);
           if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix))
-            max_prefix = std::max<int64_t>(max_prefix, (int64_t)op.aux);
-          for (int k = 0; k < op.n_regions; ++k) find_prefix(op.region_id(k));
+            ++prefix_count;
+          for (int k = 0; k < op.n_regions; ++k)
+            count_prefixes(op.region_id(k));
         }
       };
-      find_prefix(m.functions[ad.fwdbwd_fn].body);
-      if (max_prefix > 0 && max_prefix <= (int64_t)adj_.size()) {
-        std::vector<uint8_t> covered((size_t)max_prefix, 0);
+      const RegionId entry_body = m.functions[ad.fwdbwd_fn].body;
+      count_prefixes(entry_body);
+      int64_t single_prefix = 0;
+      bool safe_top_level = false;
+      if (prefix_count == 1) {
+        for (OpId oi : m.region(entry_body).ops) {
+          const Op& op = m.op(oi);
+          if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix)) {
+            single_prefix = (int64_t)op.aux;
+            safe_top_level = true;
+            break;
+          }
+          if (op_may_touch_adj(op_may_touch_adj, op)) break;
+        }
+      }
+      if (safe_top_level && single_prefix > 0 &&
+          single_prefix <= (int64_t)adj_.size()) {
+        std::vector<uint8_t> covered((size_t)single_prefix, 0);
         bool overlap = false;
         int64_t count = 0;
         for (const CellAt& p : param_cells_) {
           if (p.off < 0) continue;
-          const int64_t end = std::min<int64_t>(p.off + p.len, max_prefix);
+          const int64_t end = std::min<int64_t>(p.off + p.len, single_prefix);
           for (int64_t j = p.off; j < end; ++j) {
             if (covered[(size_t)j]) {
               overlap = true;
@@ -5790,8 +5825,8 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
           }
           if (overlap) break;
         }
-        if (!overlap && count == max_prefix) {
-          az_prefix_ = max_prefix;
+        if (!overlap && count == single_prefix) {
+          az_prefix_ = single_prefix;
           prefix_covered_by_params_ = true;
         }
       }

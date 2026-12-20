@@ -28,8 +28,9 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N) {
   FusedGlmOutcomeData out;
   // Match glm_kernels.cpp (block_math::lgamma_factorial), which sums
-  // lgamma(y + 1) row by row using the integer factorial table / std::lgamma
-  // so fused and unfused paths agree bit-for-bit on MinGW as well as POSIX.
+  // lgamma(y + 1) row by row using the integer factorial table /
+  // lgamma_reentrant so fused and unfused paths agree bit-for-bit on MinGW
+  // as well as POSIX.
   for (int64_t n = 0; n < N; ++n) {
     const double v = block_math::lgamma_factorial(y[n]);
     out.lgamma_y_sum = n == 0 ? v : out.lgamma_y_sum + v;
