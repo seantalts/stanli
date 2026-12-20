@@ -273,6 +273,41 @@ void test_ginv() {
             OP_GENERALIZED_INVERSE, {flat(cases[i].a)}, {m, n}, (int64_t)m * n},
         {0});
   }
+  // Pre-existing adjoint must survive cancelling pullback terms.
+  {
+    const stanli::Kernel* k = stanli::find_kernel(OP_GENERALIZED_INVERSE);
+    double g[2] = {1.0, 1.0};
+    double g_adj[2] = {1.0, 0.0};
+    double out[2] = {0.0, 0.0};
+    double seed[2] = {4e16, 0.0};
+    int idata[2] = {1, 2};
+    stanli::KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = {g, 2};
+    ctx.in_adj[0] = {g_adj, 2};
+    ctx.out = {out, 2};
+    ctx.out_adj_vec = {seed, 2};
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    k->forward(ctx);
+    k->backward(ctx);
+    expect_eq("ginv cancellation adj[0]", g_adj[0], 1.0);
+    expect_eq("ginv cancellation adj[1]", g_adj[1], -2e16);
+  }
+  // Left-to-right grouping must scale by seed before multiplying two inv_G
+  // factors (avoiding premature underflow to 0).
+  {
+    std::vector<double> g = {1e165, 0.0, 0.0, 0.0};
+    std::vector<double> seed = {0.0, 0.0, 1e300, 0.0};
+    const Run r = run_kernel(Call{OP_GENERALIZED_INVERSE, {g}, {2, 2}, 4}, seed,
+                             {true}, true, 0.0);
+    // Entry (1, 0) in col-major 2x2 is index 1: (1e-165 * 1e-165) * 1e300 =
+    // 1e-30.
+    const double want = 1e-30;
+    const double err = std::fabs(r.adj[0][1] - want) / want;
+    expect_true("ginv grouping avoids premature underflow",
+                std::isfinite(r.adj[0][1]) && r.adj[0][1] > 0.0 && err < 1e-12);
+  }
 }
 
 // ---- matrix_exp_multiply, scale_matrix_exp_multiply -----------------------

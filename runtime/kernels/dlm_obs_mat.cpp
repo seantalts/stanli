@@ -428,6 +428,10 @@ double mat_forward(KernelCtx& ctx, const DlmDims& d, bool need_stash,
     lp = forward_mat_1x1(d.T, d.include_const, need_stash, y_ptr, F_ptr[0],
                          G_ptr[0], V_ptr[0], W_ptr[0], m0_ptr[0], C0_ptr[0],
                          ctx.scratch);
+  } else if (d.n == 3 && d.r == 3) {
+    lp = forward_mat<3, 3>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
+                           F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+                           ctx.scratch);
   } else {
     lp = forward_mat<Eigen::Dynamic, Eigen::Dynamic>(
         d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr, G_ptr, V_ptr,
@@ -441,6 +445,9 @@ void mat_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,
   if (d.n == 1 && d.r == 1) {
     backward_mat_1x1(d.T, ctx.out_adj, F_ptr[0], G_ptr[0], ctx.scratch,
                      ctx.in_adj[0].data, ctx.in_adj[1].data);
+  } else if (d.n == 3 && d.r == 3) {
+    backward_mat<3, 3>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
+                       ctx.in_adj[0].data, ctx.in_adj[1].data);
   } else {
     backward_mat<Eigen::Dynamic, Eigen::Dynamic>(
         d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,

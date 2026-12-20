@@ -98,12 +98,13 @@ void svd_bwd(KernelCtx& ctx) {
   In_VVt.diagonal().array() += 1.0;
   const MatD v_adj_1 = (0.5 * U) * v_skew * V.transpose();
   const MatD v_adj_2 = U * d_inv * V_adj.transpose() * In_VVt;
-  libdbl::AdjMat adj = libdbl::adj_mat(ctx, 0, m, n);
-  adj += u_adj_1;
-  adj += u_adj_2;
-  adj += s_adj;
-  adj += v_adj_1;
-  adj += v_adj_2;
+  MatD u_adj = u_adj_1;
+  u_adj += u_adj_2;
+  MatD v_adj = v_adj_1;
+  v_adj += v_adj_2;
+  MatD delta = u_adj + s_adj;
+  delta += v_adj;
+  libdbl::adj_mat(ctx, 0, m, n) += delta;
 }
 
 }  // namespace
