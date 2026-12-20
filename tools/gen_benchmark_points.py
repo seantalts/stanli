@@ -35,6 +35,8 @@ import toolchain
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 STANLI_COMPILE = toolchain.stanli_compile()
+
+
 def _load_abi():
     spec = importlib.util.spec_from_file_location(
         "stanli_abi", REPO / "python/stanli/_abi.py")
@@ -102,9 +104,10 @@ def _sample(lib, handle, seed, warmup, draws, init_radius=DEFAULT_INIT_RADIUS):
     err = ctypes.create_string_buffer(ERR_LEN)
     interrupted = ctypes.c_int(0)
     failed = lib.stanli_sample_multi_metric(
-        handle, ctypes.byref(opts), ctypes.byref(metric), 0, chain, stats, values,
-        _abi.stanli_sample_progress_cb(), None, _abi.stanli_sample_poll_cb(), None,
-        ctypes.byref(interrupted), reports, err, ERR_LEN)
+        handle, ctypes.byref(opts), ctypes.byref(metric), 0, chain, stats,
+        values, _abi.stanli_sample_progress_cb(), None,
+        _abi.stanli_sample_poll_cb(), None, ctypes.byref(interrupted),
+        reports, err, ERR_LEN)
     if failed:
         raise RuntimeError("sampling failed: " + err.value.decode(errors="replace"))
     return n, rows, chain, stats, reports[0]

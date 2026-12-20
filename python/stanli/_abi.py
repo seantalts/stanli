@@ -820,10 +820,10 @@ def bind(lib):
 
 
 def check_layouts(lib, mirrors=None):
-    """Refuse a runtime whose structs differ from the ctypes mirrors.
+    """Refuse a runtime whose structs differ from the mirrors.
 
     Call bind(lib) first so the layout accessors have prototypes.
-    A mirror with a field at the wrong offset does not fail: the call
+    A mirror with a field at the wrong offset does not fail: it
     reads the wrong bytes and runs with the wrong settings.
     """
     if mirrors is None:
