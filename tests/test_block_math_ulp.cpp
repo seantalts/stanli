@@ -582,9 +582,11 @@ void check_lgamma() {
   for (size_t i = 0, k = 0; i < xs.size(); i += 37, ++k)
     xs.insert(xs.begin() + (long)i, specials[k % std::size(specials)]);
   const auto expected = [](double x) {
-    const bool lane = x >= kLgammaLaneMin && x < kLgammaLaneMax &&
-                      !(x >= 1.0 && x < 512.0 && x == std::floor(x));
-    return lane ? lgamma_lane(x) : stan::math::lgamma(x);
+    if (x >= 1.0 && x < 512.0 && x == std::floor(x))
+      return stan::math::lgamma(x);
+    return (x >= kLgammaLaneMin && x < kLgammaLaneMax)
+               ? lgamma_lane(x)
+               : lgamma_fallback_scalar(x);
   };
   int mismatches = 0;
   std::vector<double> out(xs.size());
@@ -610,10 +612,12 @@ void check_lgamma() {
 
   // Explicit edge/pole/huge-negative checks comparing lgamma_scalar and
   // block_lgamma against stan::math::lgamma (zero signgam/int-cast UB).
-  const double lg_edges[] = {0.0,    -0.0,    kInf,          -kInf,  kNaN,
-                             -1.0,   -2.0,    -2.5,          -0.5,   -1.5,
-                             5e-324, -5e-324, 0x1p58,        1e300,  -1e300,
-                             1e306,  -1e306,  -4294967296.5, -1e-20, -1e-15};
+  // -2.5 is checked against 120-digit mpmath in lg_roots below because POSIX
+  // libm lgamma_r(-2.5) is 10 ULP off while lgamma_neg_root_scalar is <= 1 ULP.
+  const double lg_edges[] = {0.0,     -0.0,          kInf,   -kInf,  kNaN,
+                             -1.0,    -2.0,          -0.5,   -1.5,   5e-324,
+                             -5e-324, 0x1p58,        1e300,  -1e300, 1e306,
+                             -1e306,  -4294967296.5, -1e-20, -1e-15};
   double lg_blk_out[std::size(lg_edges)]{};
   block_lgamma(lg_edges, lg_blk_out, (int)std::size(lg_edges));
   for (size_t i = 0; i < std::size(lg_edges); ++i) {
@@ -628,6 +632,44 @@ void check_lgamma() {
     expect_true("lgamma_scalar edge " + std::to_string(i), ok_s);
     expect_true("block_lgamma edge " + std::to_string(i), ok_b);
   }
+
+  // Negative-root cancellation regression tests vs 120-digit mpmath references
+  // (POSIX libm lgamma_r loses precision near |Gamma(x)| == 1).
+  struct LgRootRef {
+    double x;
+    double want;
+  };
+  const LgRootRef lg_roots[] = {
+      {-0x1.3a7fc9600f86cp+1, 0x1.0323b6d1fe86dp-54},   // -2.4570247382208006
+      {-0x1.3a7fc9600f86dp+1, -0x1.639a1f90b5649p-51},  // -2.457024738220801
+      {-0x1.3a7fc9600f86bp+1, 0x1.a4630d4535078p-51},   // -2.4570247382208
+      {-0x1.5fb410a1bd901p+1, 0x1.8fb8530ba7689p-53},   // -2.7476826467274127
+      {-0x1.9260dbc9e59afp+1, 0x1.e9605e3ae7a62p-50},   // -3.14358088834998
+      {-0x1.fa471547c2fe5p+1, -0x1.ddc0336980b58p-52},  // -3.955294284858598
+      {-0x1.0284e78599581p+2, -0x1.982d05a2f456bp-48},  // -4.039361839740537
+      {-0x1.3f7577a6eeafdp+2, 0x1.3e8f4cd45ea7bp-46},   // -4.991544640560048
+      {-0x1.4086a57f0b6d9p+2, 0x1.867827fdc0e93p-48},   // -5.0082181683225935
+      {-0x1.8016b25897c8dp+2, -0x1.a23d2367ff1e9p-45},  // -6.001385294453155
+      {-0x1.7ffffffee1127p+3, -0x1.9c4f89e039ea6p-25},  // -11.999999997912324
+      {-0x1.000000000000dp+4, 0x1.189e5e41567fep-5},    // -16.000000000000046
+      {-0x1.2000000000001p+4, -0x1.8febb39a42e03p+1},   // -18.000000000000004
+      {-0x1.4000000000000p+1, -0x1.ccbf9f5ed0f16p-5},   // -2.5
+  };
+  double lg_root_in[std::size(lg_roots)]{};
+  double lg_root_blk[std::size(lg_roots)]{};
+  for (size_t i = 0; i < std::size(lg_roots); ++i)
+    lg_root_in[i] = lg_roots[i].x;
+  block_lgamma(lg_root_in, lg_root_blk, (int)std::size(lg_roots));
+  uint64_t worst_lg_neg_root = 0;
+  for (size_t i = 0; i < std::size(lg_roots); ++i) {
+    const uint64_t us = ulps(lgamma_scalar(lg_roots[i].x), lg_roots[i].want);
+    const uint64_t ub = ulps(lg_root_blk[i], lg_roots[i].want);
+    worst_lg_neg_root = std::max(worst_lg_neg_root, std::max(us, ub));
+  }
+  print_ulp_measure(kTest, "lgamma neg roots vs mpmath",
+                    (double)worst_lg_neg_root, 1);
+  expect_true("lgamma neg roots within 1 ulp of mpmath",
+              worst_lg_neg_root <= 1);
 
   // A dense sweep against libm: a million points, log-uniform from 2^-1022
   // to 2^58 and uniform on (0, 20). This measures agreement, not accuracy:

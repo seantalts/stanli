@@ -328,6 +328,106 @@ STANLI_BLOCK_ALWAYS_INLINE double lgamma_pos_scalar(double x) noexcept {
   return lgamma_lane_big(x);
 }
 
+// Double-double evaluation of lgamma(x) = -log(|d| * (1/Gamma(1-d)) *
+// prod_{k=1..n}(k+d)) for negative x = -(n + d) near |Gamma(x)| == 1 roots
+// (2 <= n <= 24, d in [-0.5, 0.5] exact by Sterbenz). Avoids catastrophic
+// subtraction of log(pi/|sin(pi*d)|) - lgamma(1+|x|) and achieves <= 1 ULP
+// even at x = -2.4570247382208006 (where |lgamma(x)| ~ 5.6e-17).
+STANLI_BLOCK_NOINLINE inline double lgamma_neg_root_scalar(double rnd,
+                                                           double d) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  struct Dd {
+    double hi;
+    double lo;
+  };
+  const auto quick_two_sum = [](double a, double b) noexcept -> Dd {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    const double s = a + b;
+    return {s, b - (s - a)};
+  };
+  const auto two_sum = [](double a, double b) noexcept -> Dd {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    const double s = a + b;
+    const double bb = s - a;
+    return {s, (a - (s - bb)) + (b - bb)};
+  };
+  const auto two_prod = [](double a, double b) noexcept -> Dd {
+    const double p = a * b;
+    return {p, std::fma(a, b, -p)};
+  };
+  const auto dd_add = [&](Dd a, Dd b) noexcept -> Dd {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    Dd s = two_sum(a.hi, b.hi);
+    const Dd t = two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = quick_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return quick_two_sum(s.hi, s.lo);
+  };
+  const auto dd_sub = [&](Dd a, Dd b) noexcept -> Dd {
+    return dd_add(a, {-b.hi, -b.lo});
+  };
+  const auto dd_mul = [&](Dd a, Dd b) noexcept -> Dd {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    Dd p = two_prod(a.hi, b.hi);
+    p.lo += a.hi * b.lo + a.lo * b.hi;
+    return quick_two_sum(p.hi, p.lo);
+  };
+
+  // Degree-26 Chebyshev coefficients of 1 / Gamma(1 + t) on t in [-0.5, 0.5]
+  // (max truncation error 1.73e-34); terms j >= 15 fit in a single double.
+  static constexpr double kHi[27] = {
+      0x1.d7ff6214c3e59p-1,   0x1.22b08844b5552p-2,    -0x1.3aca0b6087615p-4,
+      -0x1.bf4c31e8cf957p-10, 0x1.4d6d95d1bdfa2p-10,   -0x1.4010ce76d2c0ep-14,
+      -0x1.4da5c944199c1p-18, 0x1.d0e33f9cf278fp-21,   -0x1.1c8d1b949d5dbp-25,
+      -0x1.dfb31050199c2p-30, 0x1.0a6c154682a64p-32,   -0x1.4252ba60b7496p-37,
+      -0x1.7f57641246e2fp-43, 0x1.318411d09c3fep-45,   -0x1.aeb8ccfdec4bbp-50,
+      0x1.4e69ce5be5443p-57,  0x1.5f9cea7ea10ffp-59,   -0x1.420d38f176227p-63,
+      0x1.b6806236029afp-69,  0x1.292dd3fd85080p-74,   -0x1.0609bbfd94ec4p-77,
+      0x1.1ab854fa9a858p-82,  -0x1.519f286f6af4cp-89,  -0x1.8e88317f9c669p-93,
+      0x1.620d8a5236372p-97,  -0x1.0ad27529c9759p-102, 0x1.d7a8888e6f39cp-112,
+  };
+  static constexpr double kLo[15] = {
+      -0x1.88537c4fb2ea7p-55, -0x1.411f7153a5e49p-57, 0x1.c5efc21de8981p-59,
+      0x1.1ee613ec28db0p-64,  0x1.f9e2ec9e46671p-64,  0x1.e0e8a5a35b27fp-69,
+      -0x1.b3a8b5db42a57p-72, -0x1.df66af84156d8p-75, 0x1.aefc9906ef53ep-81,
+      0x1.dba0559c856d9p-84,  0x1.609989d872a74p-86,  -0x1.0168f5d5bc0edp-92,
+      -0x1.00f431311a2e8p-99, 0x1.44797a8d3ddf5p-100, -0x1.6a09c1809ed20p-104,
+  };
+  const double t = -d;
+  const double u2 = 4.0 * t;  // exact: 2 * (2t)
+  Dd b1{0.0, 0.0};
+  Dd b2{0.0, 0.0};
+  for (int j = 26; j >= 1; --j) {
+    const double clo = j < 15 ? kLo[j] : 0.0;
+    const Dd b0 = dd_add(dd_sub(dd_mul({u2, 0.0}, b1), b2), {kHi[j], clo});
+    b2 = b1;
+    b1 = b0;
+  }
+  const Dd rg =
+      dd_add(dd_sub(dd_mul({2.0 * t, 0.0}, b1), b2), {kHi[0], kLo[0]});
+  Dd den = dd_mul(rg, {std::fabs(d), 0.0});
+  const int n = static_cast<int>(rnd);
+  for (int k = 1; k <= n; ++k) {
+    den = dd_mul(den, two_sum(static_cast<double>(k), d));
+  }
+  if (std::fabs(den.hi - 1.0) < 0.5) {
+    const Dd dm1 = dd_sub(den, {1.0, 0.0});
+    return -(std::log1p(dm1.hi) + dm1.lo / den.hi);
+  }
+  return -(std::log(den.hi) + den.lo / den.hi);
+}
+
 // Pure-double, reentrant lgamma fallback for values outside [kLgammaLaneMin,
 // kLgammaLaneMax) (subnormals, zero, negatives, huge, Inf, NaN). Uses exact
 // Sterbenz std::round() reduction (zero int cast UB, zero signgam data race,
@@ -359,7 +459,12 @@ STANLI_BLOCK_NOINLINE inline double lgamma_fallback_scalar(double x) noexcept {
   if (ax < 1e-16) return -std::log(ax);
   const double ad = std::fabs(d);
   const double s = ad > 0.25 ? std::cos(kPi * (0.5 - ad)) : std::sin(kPi * ad);
-  return std::log(kPi / s) - lgamma_pos_scalar(1.0 + ax);
+  const double b = lgamma_pos_scalar(1.0 + ax);
+  const double res = std::log(kPi / s) - b;
+  if (rnd >= 2.0 && rnd <= 24.0 && std::fabs(res) < 0.5 * b) {
+    return lgamma_neg_root_scalar(rnd, d);
+  }
+  return res;
 }
 
 // Pure-double scalar lgamma(x): lgamma_lane for positive doubles in
