@@ -1,6 +1,6 @@
 // Standalone unit tests for veclift Layer 2 headers and BLAS/small_linalg:
 //   - veclift/cache.hpp       (OwnedExecMem, EpochInitState, OnceCache)
-//   - veclift/loop.hpp        (emit_for_range, emit_for_simd, strided/hsum)
+//   - veclift/loop.hpp        (emit_for_simd, strided/hsum)
 //   - veclift/math_tables.hpp (kExpTab, kLogTab sanity)
 //   - veclift/math.hpp        (F64 & F64V emitters across W = 2, 4, 8)
 //   - veclift/blas.hpp        (0-spill codegen across all targets + native ops)
@@ -478,34 +478,8 @@ void test_blas() {
   }
 
 #if defined(VECLIFT_TEST_NATIVE)
-  // Scalar-only dot(n < 8) must work before JIT initialization.
-  {
-    const double xs[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
-    const double ys[7] = {7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0};
-    CHECK_NEAR(veclift::blas::dot(0, xs, ys), 0.0, 0.0);
-    CHECK_NEAR(veclift::blas::dot(7, xs, ys), 84.0, 0.0);
-  }
-
   CHECK(veclift::blas::active());
   CHECK(veclift::blas::small::active());
-
-  // dot & axpy
-  {
-    std::vector<double> x(37), y(37);
-    double ref_dot = 0.0;
-    for (size_t i = 0; i < x.size(); ++i) {
-      x[i] = 0.5 * static_cast<double>(i + 1);
-      y[i] = -0.25 * static_cast<double>(i + 3);
-      ref_dot += x[i] * y[i];
-    }
-    CHECK_NEAR(veclift::blas::dot(37, x.data(), y.data()), ref_dot, 1e-11);
-    std::vector<double> y_ref = y;
-    for (size_t i = 0; i < x.size(); ++i) y_ref[i] += 2.5 * x[i];
-    CHECK(veclift::blas::axpy(37, 2.5, x.data(), y.data()));
-    for (size_t i = 0; i < x.size(); ++i) {
-      CHECK_NEAR(y[i], y_ref[i], 1e-12);
-    }
-  }
 
   // gemm with beta=0 and NaN guard
   {
@@ -525,7 +499,8 @@ void test_blas() {
     }
   }
 
-  // small_linalg potrf_lower for n = 1..16
+  // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return -1.
+  CHECK(veclift::blas::small::info().num_kernels == 41);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
     for (int64_t j = 0; j < n; ++j) {
@@ -536,13 +511,22 @@ void test_blas() {
         a[j + i * n] = v;
       }
     }
-    CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) == 0);
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j; i < n; ++i) {
-        double s = 0.0;
-        for (int64_t p = 0; p <= j; ++p) s += l[i + p * n] * l[j + p * n];
-        CHECK_NEAR(s, a[i + j * n], 1e-11);
+    if (n <= 4) {
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) == 0);
+      for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = j; i < n; ++i) {
+          double s = 0.0;
+          for (int64_t p = 0; p <= j; ++p) s += l[i + p * n] * l[j + p * n];
+          CHECK_NEAR(s, a[i + j * n], 1e-11);
+        }
       }
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n + 1, l.data(), n) ==
+            -1);
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n + 1) ==
+            -1);
+    } else {
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
+            -1);
     }
   }
 #endif

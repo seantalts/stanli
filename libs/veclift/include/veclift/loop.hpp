@@ -13,82 +13,11 @@ namespace veclift {
 namespace loop {
 
 // Convenience MemTag constructors.
-inline constexpr MemTag readonly_tag(uint8_t alias,
-                                     bool movable = false) noexcept {
-  return MemTag{alias, /*readonly=*/true, movable};
-}
-inline constexpr MemTag rw_tag(uint8_t alias, bool movable = false) noexcept {
-  return MemTag{alias, /*readonly=*/false, movable};
-}
 inline constexpr MemTag may_alias_ro(bool movable = false) noexcept {
   return MemTag{0, /*readonly=*/true, movable};
 }
 inline constexpr MemTag may_alias_rw(bool movable = false) noexcept {
   return MemTag{0, /*readonly=*/false, movable};
-}
-
-// Emits a simple counted loop: for (int64_t i = start; i < end; i += step)
-// with optional carried SSA state values (types in `carry_types`, initial
-// values in `init_carry`).
-// `body(i, carry)` must return the updated carried values (same length as
-// `carry_types`).
-// Returns the final carried values after the loop exits (empty when
-// `carry_types` is empty).
-template <class BodyFn>
-std::vector<Value> emit_for_range(Builder& b, Value start, Value end,
-                                  int64_t step,
-                                  const std::vector<Type>& carry_types,
-                                  const std::vector<Value>& init_carry,
-                                  BodyFn&& body) {
-  std::vector<Type> hdr_types;
-  hdr_types.reserve(1 + carry_types.size());
-  hdr_types.push_back(Type::I64);
-  for (Type t : carry_types) hdr_types.push_back(t);
-
-  std::vector<Value> hdr_init;
-  hdr_init.reserve(1 + init_carry.size());
-  hdr_init.push_back(start);
-  for (Value v : init_carry) hdr_init.push_back(v);
-
-  const Block hdr = b.block(hdr_types);
-  const Block bdy = b.block();
-  const Block done = b.block(carry_types);
-
-  b.br(hdr, hdr_init);
-
-  b.set_block(hdr);
-  const Value i = b.param(hdr, 0);
-  std::vector<Value> carry(carry_types.size());
-  for (size_t k = 0; k < carry_types.size(); ++k) {
-    carry[k] = b.param(hdr, static_cast<int>(1 + k));
-  }
-  b.br_cond(b.cmp(Cond::Lt, i, end), bdy, {}, done, carry);
-
-  b.set_block(bdy);
-  std::vector<Value> next_carry = body(i, carry);
-  std::vector<Value> next_args;
-  next_args.reserve(1 + next_carry.size());
-  next_args.push_back(b.add(i, b.ci64(step)));
-  for (Value v : next_carry) next_args.push_back(v);
-  b.br(hdr, next_args);
-
-  b.set_block(done);
-  std::vector<Value> out(carry_types.size());
-  for (size_t k = 0; k < carry_types.size(); ++k) {
-    out[k] = b.param(done, static_cast<int>(k));
-  }
-  return out;
-}
-
-// Convenience overload for a counted loop with no carried state.
-template <class BodyFn>
-void emit_for_range(Builder& b, Value start, Value end, int64_t step,
-                    BodyFn&& body) {
-  emit_for_range(b, start, end, step, {}, {},
-                 [&](Value i, const std::vector<Value>&) {
-                   body(i);
-                   return std::vector<Value>{};
-                 });
 }
 
 // Strip-mined SIMD loop combinator over [0, n) with optional 4x, 2x, 1x vector
@@ -214,32 +143,6 @@ void emit_for_simd(Builder& b, Value n, const SimdLoopConfig& cfg,
         tail_body(i);
         return std::vector<Value>{};
       });
-}
-
-// Strip-mined 2x/1x vector loop over a fixed-step count (e.g. nb blocks).
-// Processes `unroll * lanes` doubles per step with no scalar tail when the
-// caller guarantees `n` is a multiple of `lanes`.
-template <class VecBodyFn>
-void emit_for_simd_aligned(Builder& b, Value n, int lanes, bool unroll2,
-                           VecBodyFn&& vec_body) {
-  auto emit_tier = [&](int unroll, Value start_i) {
-    const int64_t step = static_cast<int64_t>(unroll) * lanes;
-    const Block hdr = b.block({Type::I64});
-    const Block bdy = b.block();
-    const Block next = b.block({Type::I64});
-    b.br(hdr, {start_i});
-    b.set_block(hdr);
-    const Value i = b.param(hdr, 0);
-    b.br_cond(b.cmp(Cond::Le, b.add(i, b.ci64(step)), n), bdy, {}, next, {i});
-    b.set_block(bdy);
-    vec_body(i, unroll);
-    b.br(hdr, {b.add(i, b.ci64(step))});
-    b.set_block(next);
-    return b.param(next, 0);
-  };
-  Value cur = b.ci64(0);
-  if (unroll2) cur = emit_tier(2, cur);
-  (void)emit_tier(1, cur);
 }
 
 // Loads a vector of element `col_idx` across `lanes` rows starting at `base`

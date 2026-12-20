@@ -59,18 +59,13 @@ bool can_handle(int64_t n) noexcept;
 //      non-positive-definite, zero/tiny pivot, non-finite, or extreme scale)
 //  -1  when the JIT backend is unavailable or dimensions are out of range
 
-// Lower Cholesky factorization A = L * L^T (n x n).
+// Lower Cholesky factorization A = L * L^T (n x n, 1 <= n <= 4, lda == n,
+// ldl == n; returns -1 otherwise).
 // Checks symmetry (|a(i,j) - a(j,i)| <= sym_tol), finiteness, positive pivots,
 // and diagonal cancellation ratio. Zeroes the strict upper triangle of L.
 // Safe when l == a.
 int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
                 double sym_tol = 1e-8) noexcept;
-
-// Unblocked Cholesky reverse pass (1 <= n <= kMaxDim):
-// given lower factor L (n x n) and output adjoint out_adj (n x n), accumulates
-// the input adjoint into the lower triangle of in_adj (n x n).
-int chol_bwd(int64_t n, const double* l, int64_t ldl, const double* out_adj,
-             int64_t ld_out, double* in_adj, int64_t ld_in) noexcept;
 
 // SPD left solve: A * X = B, where A is n x n and B, X are n x k.
 // Checks symmetry (<= sym_tol), finiteness, and positive definiteness of A.
@@ -142,7 +137,8 @@ int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                  bool dividend_var, double* adj_a, int64_t ld_aa, double* adj_b,
                  int64_t ld_ab) noexcept;
 
-// Direct single-vector multi_normal_cholesky_lpdf forward + scratch partials:
+// Direct single-vector multi_normal_cholesky_lpdf forward + scratch partials
+// (1 <= n <= 4; returns -1 for n > 4):
 // Caller must already have validated y/mu/L sizes, mu finite, and y not-NaN.
 // Writes partials to scratch (layout: [d_y (n), d_mu (n), d_L (n*n)]) when
 // record is true, and returns logp in *out_logp. Returns 1 to fall back on

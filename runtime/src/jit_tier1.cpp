@@ -22,7 +22,6 @@
 #include <veclift/codegen.hpp>
 #include <veclift/exec.hpp>
 #include <veclift/ir.hpp>
-#include <veclift/loop.hpp>
 #include <veclift/math.hpp>
 #include <veclift/target.hpp>
 

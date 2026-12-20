@@ -25,7 +25,6 @@
 #define VECLIFT_BLAS_BACKEND 1
 #include "veclift/cache.hpp"
 #include "veclift/exec.hpp"
-#include "veclift/loop.hpp"
 #endif
 
 namespace veclift {
@@ -277,115 +276,15 @@ class AlignedScratch {
 using GebpFn = void (*)(int64_t k, const double* a_pack, const double* b_pack,
                         double* c, int64_t ldc, const double* alpha_beta);
 
-using DotFn = double (*)(const double* x, const double* y, int64_t n);
-using AxpyFn = void (*)(int64_t n, double alpha, const double* x, double* y);
-
 struct MicroKernels {
   mj::OwnedExecMem mem_beta0;
   mj::OwnedExecMem mem_betagen;
-  mj::OwnedExecMem mem_dot;
-  mj::OwnedExecMem mem_axpy;
   GebpFn beta0 = nullptr;
   GebpFn betagen = nullptr;
-  DotFn dot = nullptr;
-  AxpyFn axpy = nullptr;
   Info info{};
 };
 
 mj::OnceCache<MicroKernels> g_cache;
-
-bool build_dot_kernel(const mj::Target& target, mj::Code& code,
-                      std::string* err) {
-  const int W = target.f64_lanes();
-  mj::Function fn;
-  mj::Builder b(
-      fn, W,
-      mj::Sig{
-          mj::Type::F64, {mj::Type::I64, mj::Type::I64, mj::Type::I64}, 0b011});
-  const mj::Value px = b.arg(0);
-  const mj::Value py = b.arg(1);
-  const mj::Value n = b.arg(2);
-  const mj::MemTag tag_r = mj::loop::may_alias_ro();
-  const mj::Value z = b.splat(b.cf64(0.0));
-  mj::loop::SimdLoopConfig cfg{W, /*unroll4=*/false, /*unroll2=*/true};
-  auto out = mj::loop::emit_for_simd(
-      b, n, cfg, {mj::Type::F64V, mj::Type::F64V}, {z, z},
-      [&](mj::Value i, int unroll, const std::vector<mj::Value>& c) {
-        mj::Value s0 = c[0], s1 = c[1];
-        const mj::Value off = b.shl(i, b.ci64(3));
-        const mj::Value xp = b.add(px, off);
-        const mj::Value yp = b.add(py, off);
-        for (int u = 0; u < unroll; ++u) {
-          const int32_t disp = u * W * 8;
-          const mj::Value xv = b.load(mj::Type::F64V, xp, disp, tag_r);
-          const mj::Value yv = b.load(mj::Type::F64V, yp, disp, tag_r);
-          mj::Value& dst = (u & 1) ? s1 : s0;
-          dst = target.has_fma ? b.fma(xv, yv, dst, mj::FmaKind::MulAdd)
-                               : b.add(b.mul(xv, yv), dst);
-        }
-        return std::vector<mj::Value>{s0, s1};
-      },
-      [&](mj::Value i, const std::vector<mj::Value>& c) {
-        const mj::Value xv = b.load_idx(mj::Type::F64, px, i, 3, tag_r);
-        const mj::Value yv = b.load_idx(mj::Type::F64, py, i, 3, tag_r);
-        const mj::Value prod = b.mul(xv, yv);
-        const mj::Value s0 = b.insert(c[0], b.add(b.extract(c[0], 0), prod), 0);
-        return std::vector<mj::Value>{s0, c[1]};
-      });
-  b.ret(mj::loop::hsum_f64v(b, W, b.add(out[0], out[1])));
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
-}
-
-bool build_axpy_kernel(const mj::Target& target, mj::Code& code,
-                       std::string* err) {
-  const int W = target.f64_lanes();
-  mj::Function fn;
-  mj::Builder b(
-      fn, W,
-      mj::Sig{mj::Type::Void,
-              {mj::Type::I64, mj::Type::F64, mj::Type::I64, mj::Type::I64},
-              0b1100});
-  const mj::Value n = b.arg(0);
-  const mj::Value alpha = b.arg(1);
-  const mj::Value px = b.arg(2);
-  const mj::Value py = b.arg(3);
-  const mj::Value av = b.splat(alpha);
-  const mj::MemTag tag_r = mj::loop::may_alias_ro();
-  const mj::MemTag tag_rw = mj::loop::may_alias_rw();
-  mj::loop::SimdLoopConfig cfg{W, /*unroll4=*/false, /*unroll2=*/true};
-  mj::loop::emit_for_simd(
-      b, n, cfg,
-      [&](mj::Value i, int unroll) {
-        const mj::Value off = b.shl(i, b.ci64(3));
-        const mj::Value xp = b.add(px, off);
-        const mj::Value yp = b.add(py, off);
-        for (int u = 0; u < unroll; ++u) {
-          const int32_t disp = u * W * 8;
-          const mj::Value xv = b.load(mj::Type::F64V, xp, disp, tag_r);
-          const mj::Value yv = b.load(mj::Type::F64V, yp, disp, tag_rw);
-          const mj::Value r = target.has_fma
-                                  ? b.fma(av, xv, yv, mj::FmaKind::MulAdd)
-                                  : b.add(b.mul(av, xv), yv);
-          b.store(r, yp, disp, tag_rw);
-        }
-      },
-      [&](mj::Value i) {
-        const mj::Value xv = b.load_idx(mj::Type::F64, px, i, 3, tag_r);
-        const mj::Value yv = b.load_idx(mj::Type::F64, py, i, 3, tag_rw);
-        const mj::Value r = target.has_fma
-                                ? b.fma(alpha, xv, yv, mj::FmaKind::MulAdd)
-                                : b.add(b.mul(alpha, xv), yv);
-        b.store_idx(r, py, i, 3, tag_rw);
-      });
-  b.ret();
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
-}
 
 const MicroKernels* get_kernels() noexcept {
   return g_cache.get_or_init([](uint64_t, MicroKernels& mk) -> bool {
@@ -395,22 +294,17 @@ const MicroKernels* get_kernels() noexcept {
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code c0, cg, cdot, caxpy;
+    mj::Code c0, cg;
     std::string err;
     if (!build_gebp_kernel(target, mr, nr, true, c0, &err) ||
-        !build_gebp_kernel(target, mr, nr, false, cg, &err) ||
-        !build_dot_kernel(target, cdot, &err) ||
-        !build_axpy_kernel(target, caxpy, &err)) {
+        !build_gebp_kernel(target, mr, nr, false, cg, &err)) {
       return false;
     }
-    if (!mk.mem_beta0.install(c0, &err) || !mk.mem_betagen.install(cg, &err) ||
-        !mk.mem_dot.install(cdot, &err) || !mk.mem_axpy.install(caxpy, &err)) {
+    if (!mk.mem_beta0.install(c0, &err) || !mk.mem_betagen.install(cg, &err)) {
       return false;
     }
     mk.beta0 = mk.mem_beta0.entry_as<GebpFn>();
     mk.betagen = mk.mem_betagen.entry_as<GebpFn>();
-    mk.dot = mk.mem_dot.entry_as<DotFn>();
-    mk.axpy = mk.mem_axpy.entry_as<AxpyFn>();
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
@@ -1312,32 +1206,6 @@ bool use_qr(int64_t m, int64_t n) noexcept {
   (void)m, (void)n;
   return false;
 #endif
-}
-
-double dot(int64_t n, const double* x, const double* y) noexcept {
-  if (n <= 0) return 0.0;
-#ifdef VECLIFT_BLAS_BACKEND
-  if (n >= 8) {
-    const MicroKernels* mk = get_kernels();
-    if (mk) return mk->dot(x, y, n);
-  }
-#endif
-  double s = 0.0;
-  for (int64_t i = 0; i < n; ++i) s += x[i] * y[i];
-  return s;
-}
-
-bool axpy(int64_t n, double alpha, const double* x, double* y) noexcept {
-  if (n <= 0 || alpha == 0.0) return true;
-#ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (mk) {
-    mk->axpy(n, alpha, x, y);
-    return true;
-  }
-#endif
-  for (int64_t i = 0; i < n; ++i) y[i] += alpha * x[i];
-  return true;
 }
 
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,

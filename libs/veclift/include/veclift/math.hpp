@@ -23,11 +23,6 @@ namespace math {
 
 namespace mt = ::veclift::math_tables;
 
-inline uint64_t double_bits(double x) noexcept {
-  uint64_t u = 0;
-  std::memcpy(&u, &x, sizeof u);
-  return u;
-}
 inline double bits_double(uint64_t u) noexcept {
   double x = 0.0;
   std::memcpy(&x, &u, sizeof x);
@@ -946,27 +941,6 @@ struct MathEmitter {
                                                     fconst(mt::kLgammaW
                                                                [6])))))))))))));
     return b.add(b.mul(b.sub(x, fconst(0.5)), b.sub(t, fconst(1.0))), w);
-  }
-
-  // Short log-sum-exp reduction over `vals` (all finite, non-empty).
-  // Sets `special_mask` (if non-null) where any exp(x - m) leaves [-746, 700].
-  Value reduce_lse(const std::vector<Value>& vals, Value tab_ptr,
-                   MemTag tab_tag, Value* out_special_mask = nullptr) const {
-    Value mx = vals[0];
-    for (size_t i = 1; i < vals.size(); ++i) {
-      mx = sel(b.cmp(Cond::Gt, vals[i], mx), vals[i], mx);
-    }
-    Value sum = fconst(0.0);
-    Value any_sp = is_vec ? b.bitcast(b.splat(b.ci64(0)), Type::MV) : b.ci32(0);
-    for (size_t i = 0; i < vals.size(); ++i) {
-      Value sp;
-      const Value e = lse_exp(b.sub(vals[i], mx), tab_ptr, tab_tag, sp);
-      sum = b.add(sum, e);
-      any_sp = b.bor(any_sp, sp);
-    }
-    if (out_special_mask) *out_special_mask = any_sp;
-    return b.add(mx, log_normal(sel(b.cmp(Cond::Gt, sum, fconst(1.0)), sum,
-                                    fconst(1.0))));
   }
 };
 
