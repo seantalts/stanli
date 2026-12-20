@@ -361,6 +361,34 @@ static void lu_scratch_and_qr_fallbacks() {
     check(eq_bytes(x1, x2) && eq_bytes(ab1, ab2),
           "divisor_var=false Inf RHS scratch matches scratchless bitwise");
   }
+
+  // (d) Finite B where LU forward overflows (and QR forward stays finite):
+  //     scratchless backward must run the same B/lu.solve(B) check for all
+  //     active variants (both divisor_var=true and divisor_var=false).
+  {
+    Eigen::MatrixXd blk = Eigen::MatrixXd::Identity(n, n);
+    blk(0, 1) = -1.0;
+    blk(1, 0) = 1.0;
+    for (uint8_t var :
+         {uint8_t{1u}, uint8_t{3u}, uint8_t{5u}, uint8_t{7u}, uint8_t{9u},
+          uint8_t{11u}, uint8_t{13u}, uint8_t{15u}}) {
+      const int cols = (var & 2u) ? 1 : k;
+      Eigen::MatrixXd b_d = Eigen::MatrixXd::Zero(n, cols);
+      b_d(0, 0) = 1e308;
+      b_d(1, 0) = -1e308;
+      Eigen::MatrixXd g_d = Eigen::MatrixXd::Zero(n, cols);
+      g_d(0, 0) = -0.1;
+      g_d(1, 0) = -0.05;
+      Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+      double tag1 = -1.0, tag2 = -1.0;
+      run_variant(var, cols, blk, b_d, g_d, true, x1, aa1, ab1, tag1);
+      run_variant(var, cols, blk, b_d, g_d, false, x2, aa2, ab2, tag2);
+      check(tag1 == 0.0,
+            "finite-B LU-overflow forward falls back to QR scratch tag");
+      check(eq_bytes(x1, x2) && eq_bytes(aa1, aa2) && eq_bytes(ab1, ab2),
+            "finite-B LU-overflow scratch matches scratchless bitwise");
+    }
+  }
 }
 
 int main() {

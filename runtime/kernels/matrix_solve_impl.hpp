@@ -280,18 +280,12 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
           }
         }
       } else if (a.allFinite() && g.allFinite() &&
-                 (!divisor_var || x.allFinite())) {
+                 (b_for_lu_check ? b_for_lu_check->allFinite()
+                                 : (!divisor_var || x.allFinite()))) {
         const Eigen::PartialPivLU<Sq> lu(a);
         if (lu_factor_ok(lu.matrixLU())) {
-          bool rhs_ok = true;
-          if (!divisor_var && b_for_lu_check != nullptr) {
-            if (!b_for_lu_check->allFinite()) {
-              rhs_ok = false;
-            } else {
-              const Rect x_check = lu.solve(*b_for_lu_check);
-              rhs_ok = x_check.allFinite();
-            }
-          }
+          const bool rhs_ok =
+              b_for_lu_check ? lu.solve(*b_for_lu_check).allFinite() : true;
           if (rhs_ok) {
             const Rect y = lu.transpose().solve(g);
             if (y.allFinite()) {
@@ -725,8 +719,8 @@ void solve_bwd_t(KernelCtx& ctx) {
       const Vec g = CMapV(ctx.out_adj_vec.data, n);
       Mat adj_a = Mat::Zero(n, n);
       Vec adj_b = Vec::Zero(n);
-      const bool need_b_check = B == kDyn && !qr_scratch && !divisor_var &&
-                                ctx.in[bi].data != nullptr;
+      const bool need_b_check =
+          B == kDyn && !qr_scratch && ctx.in[bi].data != nullptr;
       const Vec b_check = need_b_check ? Vec(CMapV(ctx.in[bi].data, n)) : Vec();
       left_adjoint<Kind, Eigen::Lower, kDyn, 1, B, Left>(
           a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
@@ -744,8 +738,7 @@ void solve_bwd_t(KernelCtx& ctx) {
   Mat adj_b = Mat::Zero(br, bc);
   if constexpr (Left) {
     const bool need_b_check = Kind == SolveKind::Plain && B == kDyn &&
-                              !qr_scratch && !divisor_var &&
-                              ctx.in[bi].data != nullptr;
+                              !qr_scratch && ctx.in[bi].data != nullptr;
     const Mat b_check =
         need_b_check ? Mat(CMapM(ctx.in[bi].data, br, bc)) : Mat();
     left_adjoint<Kind, Eigen::Lower, kDyn, kDyn, B, Left>(
