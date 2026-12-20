@@ -36,81 +36,18 @@ from mpmath import mp, mpf
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 OUT = REPO / "tests" / "stdlib_density_points.inc"
+sys.path.insert(0, str(REPO / "tools" / "hp"))
+import mpdens  # noqa: E402
+
 
 def terms_of(fam, x):
     """The terms of the family's log density at x (mpf arguments)."""
-    if fam == "weibull":
-        y, a, s = x
-        return [mp.log(a), (a - 1) * mp.log(y), -a * mp.log(s), -(y / s) ** a]
-    if fam == "inv_gamma":
-        y, a, b = x
-        return [-mp.loggamma(a), a * mp.log(b), -(a + 1) * mp.log(y), -b / y]
-    if fam == "exp_mod_normal":
-        y, m, s, l = x
-        return [-mp.log(2), mp.log(l), l * (m - y + l * s * s / 2),
-                mp.log(mp.erfc((m - y + l * s * s) / (mp.sqrt(2) * s)))]
-    if fam == "skew_normal":
-        y, m, s, a = x
-        z = (y - m) / s
-        return [-mp.log(2 * mp.pi) / 2, -mp.log(s), -z * z / 2,
-                mp.log(mp.erfc(-a * z / mp.sqrt(2)))]
-    if fam == "skew_double_exponential":
-        y, m, s, t = x
-        e = (1 - t) * (m - y) / s if y < m else t * (y - m) / s
-        return [mp.log(2), -mp.log(s), mp.log(t), mp.log1p(-t), -2 * e]
-    if fam == "pareto_type_2":
-        y, m, l, a = x
-        return [mp.log(a), -mp.log(l), -(a + 1) * mp.log1p((y - m) / l)]
-    if fam == "exponential":
-        y, b = x
-        return [mp.log(b), -b * y]
-    if fam == "double_exponential":
-        y, m, s = x
-        return [-mp.log(2), -mp.log(s), -abs(y - m) / s]
-    if fam == "logistic":
-        y, m, s = x
-        z = (y - m) / s
-        return [-mp.log(s), -z, -2 * mp.log1p(mp.exp(-z))]
-    if fam == "uniform":
-        y, a, b = x
-        return [-mp.log(b - a)]
-    if fam == "chi_square":
-        y, nu = x
-        return [-nu * mp.log(2) / 2 - mp.loggamma(nu / 2),
-                (nu / 2 - 1) * mp.log(y), -y / 2]
-    if fam == "inv_chi_square":
-        y, nu = x
-        return [-nu * mp.log(2) / 2 - mp.loggamma(nu / 2),
-                -(nu / 2 + 1) * mp.log(y), -mpf("0.5") / y]
-    if fam == "scaled_inv_chi_square":
-        y, nu, s = x
-        h = nu / 2
-        return [h * mp.log(h) - mp.loggamma(h), nu * mp.log(s),
-                -(h + 1) * mp.log(y), -h * s * s / y]
-    if fam == "frechet":
-        y, a, s = x
-        return [mp.log(a), -(a + 1) * mp.log(y), a * mp.log(s),
-                -(s / y) ** a]
-    if fam == "gumbel":
-        y, m, b = x
-        z = (y - m) / b
-        return [-mp.log(b), -z, -mp.exp(-z)]
-    if fam == "loglogistic":
-        y, a, b = x
-        return [mp.log(b), -b * mp.log(a),
-                (b - 1) * mp.log(y), -2 * mp.log1p((y / a) ** b)]
-    if fam == "pareto":
-        y, ym, a = x
-        return [mp.log(a), -(a + 1) * mp.log(y), a * mp.log(ym)]
-    if fam == "rayleigh":
-        y, s = x
-        return [mp.log(y), -2 * mp.log(s), -mpf("0.5") * (y / s) ** 2]
-    if fam == "beta_proportion":
-        y, m, k = x
-        mk = m * k
-        return [mp.loggamma(k), -mp.loggamma(mk) - mp.loggamma(k - mk),
-                (mk - 1) * mp.log(y) + (k - mk - 1) * mp.log1p(-y)]
-    raise KeyError(fam)
+    terms = mpdens.TERMS[fam]
+    # Density points are already filtered to the support; skip the piecewise
+    # support guard so central differences at y == a or y == b stay inside.
+    if fam in ("uniform", "pareto"):
+        terms = terms[1:]
+    return [fn(*x) for _, fn in terms]
 
 
 # Argument roles, base point and support of each family.

@@ -1998,17 +1998,16 @@ class MpmathArbitrationWithoutMpmathTests(unittest.TestCase):
 # evaluator for, so their mismatches are not arbitrated. Adding an
 # evaluator to tools/hp removes a name here; a new gap fails the test.
 HP_UNCOVERED_STDLIB = frozenset({
-    "beta_neg_binomial_lpmf", "beta_proportion_lpdf",
+    "beta_neg_binomial_lpmf",
     "double_exponential_cdf", "double_exponential_lccdf",
     "double_exponential_lcdf", "exp_mod_normal_cdf", "exp_mod_normal_lccdf",
     "exp_mod_normal_lcdf", "frechet_cdf", "frechet_lccdf", "frechet_lcdf",
-    "loglogistic_cdf", "loglogistic_lpdf", "neg_binomial_lpmf",
-    "pareto_cdf", "pareto_lccdf", "pareto_lcdf", "pareto_lpdf",
+    "loglogistic_cdf", "neg_binomial_lpmf",
+    "pareto_cdf", "pareto_lccdf", "pareto_lcdf",
     "pareto_type_2_cdf", "pareto_type_2_lccdf", "pareto_type_2_lcdf",
-    "pareto_type_2_lpdf", "rayleigh_cdf", "rayleigh_lccdf",
-    "rayleigh_lcdf", "rayleigh_lpdf", "scaled_inv_chi_square_lpdf",
+    "rayleigh_cdf", "rayleigh_lccdf", "rayleigh_lcdf",
     "skew_double_exponential_cdf", "skew_double_exponential_lccdf",
-    "skew_double_exponential_lcdf", "skew_double_exponential_lpdf",
+    "skew_double_exponential_lcdf",
     "yule_simon_lpmf",
 })
 

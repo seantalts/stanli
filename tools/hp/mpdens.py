@@ -77,13 +77,56 @@ def _terms():
     d("double_exponential", ((), lambda y, m, s: -mp.log(2)), ((2,), lambda y, m, s: -mp.log(s)),
       ((0, 1, 2), lambda y, m, s: -abs(y - m) / s))
     d("logistic", ((2,), lambda y, m, s: -mp.log(s)),
-      ((0, 1, 2), lambda y, m, s: -(y - m) / s - 2 * mp.log1p(mp.exp(-(y - m) / s))))
+      ((0, 1, 2), lambda y, m, s: -(y - m) / s),
+      ((0, 1, 2), lambda y, m, s: -2 * mp.log1p(mp.exp(-(y - m) / s))))
     d("weibull", ((1,), lambda y, a, s: mp.log(a)), ((1, 2), lambda y, a, s: -a * mp.log(s)),
       ((0, 1), lambda y, a, s: (a - 1) * mp.log(y)), ((0, 1, 2), lambda y, a, s: -(y / s) ** a))
     d("chi_square", ((1,), lambda y, n: -(n / 2) * mp.log(2) - lg(n / 2)),
       ((0, 1), lambda y, n: (n / 2 - 1) * mp.log(y)), ((0,), lambda y, n: -y / 2))
     d("inv_chi_square", ((1,), lambda y, n: -(n / 2) * mp.log(2) - lg(n / 2)),
       ((0, 1), lambda y, n: -(n / 2 + 1) * mp.log(y)), ((0,), lambda y, n: -1 / (2 * y)))
+    d("scaled_inv_chi_square",
+      ((1,), lambda y, nu, s: (nu / 2) * mp.log(nu / 2) - lg(nu / 2)),
+      ((1, 2), lambda y, nu, s: nu * mp.log(s)),
+      ((0, 1), lambda y, nu, s: -(nu / 2 + 1) * mp.log(y)),
+      ((0, 1, 2), lambda y, nu, s: -(nu / 2) * s * s / y))
+    d("gumbel", ((2,), lambda y, m, b: -mp.log(b)),
+      ((0, 1, 2), lambda y, m, b: -(y - m) / b),
+      ((0, 1, 2), lambda y, m, b: -mp.exp(-((y - m) / b))))
+    d("frechet", ((1,), lambda y, a, s: mp.log(a)),
+      ((0, 1), lambda y, a, s: -(a + 1) * mp.log(y)),
+      ((1, 2), lambda y, a, s: a * mp.log(s)),
+      ((0, 1, 2), lambda y, a, s: -(s / y) ** a))
+    d("skew_normal", ((), lambda y, m, s, a: -mp.log(2 * mp.pi) / 2),
+      ((2,), lambda y, m, s, a: -mp.log(s)),
+      ((0, 1, 2), lambda y, m, s, a: -((y - m) / s) ** 2 / 2),
+      ((0, 1, 2, 3), lambda y, m, s, a: mp.log(mp.erfc(-a * ((y - m) / s) / mp.sqrt(2)))))
+    d("exp_mod_normal", ((), lambda y, m, s, l: -mp.log(2)),
+      ((3,), lambda y, m, s, l: mp.log(l)),
+      ((0, 1, 2, 3), lambda y, m, s, l: l * (m - y + l * s * s / 2)),
+      ((0, 1, 2, 3), lambda y, m, s, l: mp.log(mp.erfc((m - y + l * s * s) / (mp.sqrt(2) * s)))))
+    d("skew_double_exponential", ((), lambda y, m, s, t: mp.log(2)),
+      ((2,), lambda y, m, s, t: -mp.log(s)),
+      ((3,), lambda y, m, s, t: mp.log(t)),
+      ((3,), lambda y, m, s, t: log1m(t)),
+      ((0, 1, 2, 3), lambda y, m, s, t: -2 * ((1 - t) * (m - y) / s if y < m else t * (y - m) / s)))
+    d("beta_proportion", ((2,), lambda y, m, k: lg(k)),
+      ((1, 2), lambda y, m, k: -lg(m * k) - lg(k - m * k)),
+      ((0, 1, 2), lambda y, m, k: (m * k - 1) * mp.log(y) + (k - m * k - 1) * log1m(y)))
+    d("loglogistic", ((2,), lambda y, a, b: mp.log(b)),
+      ((1, 2), lambda y, a, b: -b * mp.log(a)),
+      ((0, 2), lambda y, a, b: (b - 1) * mp.log(y)),
+      ((0, 1, 2), lambda y, a, b: -2 * mp.log1p((y / a) ** b)))
+    d("pareto", ((0, 1), lambda y, ym, a: mpf(0) if y >= ym else mpf("-inf")),
+      ((2,), lambda y, ym, a: mp.log(a)),
+      ((0, 2), lambda y, ym, a: -(a + 1) * mp.log(y)),
+      ((1, 2), lambda y, ym, a: a * mp.log(ym)))
+    d("pareto_type_2", ((3,), lambda y, m, l, a: mp.log(a)),
+      ((2,), lambda y, m, l, a: -mp.log(l)),
+      ((0, 1, 2, 3), lambda y, m, l, a: -(a + 1) * mp.log1p((y - m) / l)))
+    d("rayleigh", ((0,), lambda y, s: mp.log(y)),
+      ((1,), lambda y, s: -2 * mp.log(s)),
+      ((0, 1), lambda y, s: -mpf("0.5") * (y / s) ** 2))
     d("neg_binomial_2",
       ((2,), lambda n, m, p: lchoose(n + p - 1, n)),
       ((1,), lambda n, m, p: xlogy(n, m)),

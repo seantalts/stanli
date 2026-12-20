@@ -482,7 +482,7 @@ class Densities(unittest.TestCase):
 
     def test_skew_normal_with_zero_shape_is_normal(self):
         args = [mpf("0.3"), mpf("-0.2"), mpf("1.7"), mpf(0)]
-        a = mpextra.EXTRA_DENS["skew_normal"](args, [True] * 4, False)
+        a = mpdens.lpdf("skew_normal", args, [True] * 4, False)
         b = mpdens.lpdf("normal", args[:3], [True] * 3, False)
         self.close(a, b)
 

@@ -19,14 +19,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 SOURCE_ONLY_PATTERN = re.compile(
     r"(?:builtin|density)_signatures_[0-9]+\.stan\Z")
 
-# The other fixtures run stanc3's O1 passes with function inlining and
-# partial evaluation, which the shipping policy turns off, so that the tests
-# keep seeing inlined function bodies and partially evaluated expressions.
-# This is not stock stanc's O1: stanli's compiler keeps preserve_stability on
-# and splits tuples, and block_fixing, allow_uninitialized_decls and
-# optimize_soa stay off, as in the shipping policy.
-O1_PASSES = ("function_inlining,list_collapsing,constant_propagation,"
-             "copy_propagation,dead_code_elimination,partial_evaluation")
+# Fixtures run the shipping compiler policy (o1) unless listed in O0_FIXTURES.
 
 # These models exercise structured control that O1 rewrites away, so they
 # get no passes. Keep the policy centralized here so CMake and the manual
@@ -110,6 +103,7 @@ O0_FIXTURES = {
     "wa_call_loop_o0",
     "wa_target_lp",
     "wa_tp_lp_refused",
+    "wapar_heavy",
     "whileloop",
 }
 
@@ -121,7 +115,7 @@ def fixture_sources(source_dir: pathlib.Path) -> list[pathlib.Path]:
 
 def generate(compiler: pathlib.Path, stan: pathlib.Path,
              output: pathlib.Path) -> None:
-    passes = "none" if stan.stem in O0_FIXTURES else O1_PASSES
+    passes = "none" if stan.stem in O0_FIXTURES else "o1"
     completed = subprocess.run(
         [str(compiler), "--emit-mir", stan.relative_to(REPO).as_posix(),
          "--passes", passes],
@@ -159,13 +153,8 @@ def main() -> int:
                         type=pathlib.Path)
     parser.add_argument("--list-sources", action="store_true",
                         help="print the fixture sources and exit")
-    parser.add_argument("--o1-passes", action="store_true",
-                        help="print O1_PASSES and exit")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 1))
     args = parser.parse_args()
-    if args.o1_passes:
-        print(O1_PASSES)
-        return 0
 
     source_dir = (REPO / args.source_dir).resolve()
     output_dir = (REPO / args.output_dir).resolve()

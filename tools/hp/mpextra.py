@@ -466,15 +466,6 @@ def lkj_corr(args, flags, propto):
 
 EXTRA_DENS.update({"lkj_corr_cholesky": lkj_corr_cholesky, "lkj_corr": lkj_corr})
 
-EXTRA_DENS["gumbel"] = vec_density([
-    ((0, 1, 2), lambda y, m, b: -((y - m) / b) - mp.exp(-((y - m) / b))),
-    ((2,), lambda y, m, b: -mp.log(b))])
-EXTRA_DENS["frechet"] = vec_density([
-    ((0, 1, 2), lambda y, a, s: -(s / y) ** a),
-    ((1,), lambda y, a, s: mp.log(a)),
-    ((0, 1), lambda y, a, s: -(a + 1) * mp.log(y)),
-    ((1, 2), lambda y, a, s: a * mp.log(s))])
-
 
 def sqdist(a, b):
     a = flat(a) if isinstance(a, list) else [a]
@@ -513,7 +504,7 @@ def multinomial(args, flags, propto):
     th = flat(th)
     tot = []
     if inc(propto, flags, ()):
-        tot.append(lg(mpf(sum(ns) + 1)) * 0 + lg(mpf(sum(ns)) + 1) - mp.fsum(lg(mpf(n) + 1) for n in ns))
+        tot.append(lg(mpf(sum(ns)) + 1) - mp.fsum(lg(mpf(n) + 1) for n in ns))
     if inc(propto, flags, (1,)):
         tot.append(mp.fsum(xlogy(mpf(n), t) for n, t in zip(ns, th)))
     return term_sum(tot)
@@ -540,16 +531,6 @@ F.update({
 })
 
 
-EXTRA_DENS["skew_normal"] = vec_density([
-    ((0, 1, 2, 3), lambda y, m, s, a: mp.log(mp.erfc(-a * ((y - m) / s) / mp.sqrt(2)))),
-    ((), lambda y, m, s, a: -mp.log(2 * mp.pi) / 2),
-    ((2,), lambda y, m, s, a: -mp.log(s)),
-    ((0, 1, 2), lambda y, m, s, a: -((y - m) / s) ** 2 / 2)])
-EXTRA_DENS["exp_mod_normal"] = vec_density([
-    ((), lambda y, m, s, l: -mp.log(2)),
-    ((3,), lambda y, m, s, l: mp.log(l)),
-    ((0, 1, 2, 3), lambda y, m, s, l: l * (m - y + l * s * s / 2)
-     + mp.log(mp.erfc((m - y + l * s * s) / (mp.sqrt(2) * s))))])
 EXTRA_DENS["von_mises"] = vec_density([
     ((0, 1, 2), lambda y, m, k: k * mp.cos(m - y)),
     ((), lambda y, m, k: -mp.log(2 * mp.pi)),
@@ -633,10 +614,7 @@ F.update({
     "inverse": lambda m: mat_of(mp.inverse(to_mp(m))),
     "inverse_spd": lambda m: mat_of(mp.inverse(to_mp(m))),
     "trace": lambda m: mp.fsum(m[i][i] for i in range(len(m))),
-    "mdivide_left_tri_low": lambda A, b: mat_of(mp.lu_solve(to_mp(A), to_mp(b))) if isinstance(b, Mat) else Vec([x for x in mp.lu_solve(to_mp(A), matrix(list(b)))]),
-    "mdivide_left_spd": lambda A, b: mat_of(mp.lu_solve(to_mp(A), to_mp(b))) if isinstance(b, Mat) else Vec([x for x in mp.lu_solve(to_mp(A), matrix(list(b)))]),
     "symmetrize_from_lower_tri": lambda m: Mat([[m[max(i, j)][min(i, j)] for j in range(len(m))] for i in range(len(m))]),
-    "log_softmax": F["log_softmax"],
     "bessel_first_kind": lambda v, x: map1(lambda t: mp.besselj(v, t), x),
     "modified_bessel_first_kind": lambda v, x: map1(lambda t: mp.besseli(v, t), x),
     "log_modified_bessel_first_kind": lambda v, x: map1(lambda t: mp.log(mp.besseli(v, t)), x),

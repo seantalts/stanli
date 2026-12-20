@@ -36,9 +36,7 @@ shape, or exceeds the gate.
 
        tools/verify_refs.py --corpus NAME [--model M ...] [--fixture-passes]
 replays one of the local corpora in CORPORA, as CTest does.
---fixture-passes compiles with the O1 passes of the MIR fixtures
-(tools/gen_fixtures.py O1_PASSES), which add function inlining and
-partial evaluation to the shipping passes.
+--fixture-passes compiles with the shipping O1 passes (`--passes o1`).
 """
 from __future__ import annotations
 
@@ -64,7 +62,6 @@ from corpus_inventory import (CorpusCase, corpus_cases, local_cases, materialize
 import toolchain
 import check_status
 from check_status import accepted, parse_status, parse_wa  # noqa: F401
-import gen_fixtures
 import importlib.util
 
 
@@ -2136,8 +2133,7 @@ def main():
     ap.add_argument("--model", action="append", default=[],
                     help="with --corpus, replay only this model")
     ap.add_argument("--fixture-passes", action="store_true",
-                    help="with --corpus, compile with the MIR fixtures' O1 "
-                         "passes, which inline functions")
+                    help="with --corpus, compile with the shipping O1 passes")
     ap.add_argument("--check", type=pathlib.Path,
                     default=default_check_bin())
     ap.add_argument("--max-rel", type=float, default=None,
@@ -2175,7 +2171,7 @@ def main():
         if args.pdb or args.models:
             ap.error("--corpus takes models with --model")
         return replay_corpus(args.corpus, args.model, args.check.resolve(),
-                             gen_fixtures.O1_PASSES if args.fixture_passes
+                             "o1" if args.fixture_passes
                              else None, args.jobs, args.timeout)
     if args.pdb is None:
         ap.error("the posteriordb checkout is required without --corpus")

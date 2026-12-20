@@ -1007,17 +1007,6 @@ if(NOT _stanli_fixture_list_result EQUAL 0)
   message(FATAL_ERROR
     "Failed to enumerate MIR fixtures: ${_stanli_fixture_list_error}")
 endif()
-# The fixtures' O1 pass list, which tests that compile other models with the
-# same passes read.
-execute_process(
-  COMMAND ${STANLI_FIXTURE_PYTHON}
-          "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_fixtures.py" --o1-passes
-  RESULT_VARIABLE _stanli_o1_passes_result
-  OUTPUT_VARIABLE STANLI_FIXTURE_O1_PASSES
-  OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT _stanli_o1_passes_result EQUAL 0)
-  message(FATAL_ERROR "Failed to read the fixtures' O1 passes")
-endif()
 string(REPLACE "\r\n" "\n" _stanli_fixture_list_output
        "${_stanli_fixture_list_output}")
 string(REPLACE "\n" ";" STANLI_FIXTURE_SOURCES

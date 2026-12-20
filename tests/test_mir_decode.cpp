@@ -1630,8 +1630,7 @@ void check_function_annotations() {
   expect_error("STANLI5:" + text.substr(8), "portable mir at byte",
                "a v5 header reads the v5 layout");
   // A program without functions has the same payload in both versions.
-  mir::Program no_functions = program;
-  no_functions.fun_defs.clear();
+  mir::Program no_functions = decode_program(slurp("tests/fixtures/es.mir"));
   const std::string v6 = write_portable(no_functions);
   check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
             write_program_object(decode_program(v6)),

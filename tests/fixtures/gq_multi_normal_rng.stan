@@ -19,7 +19,11 @@ model {
   rho ~ uniform(-1, 1);
 }
 generated quantities {
-  vector[2] draw = multi_normal_rng(mu, cov_matrix_2d(sigma, rho));
+  vector[2] draw;
+  {
+    matrix[2, 2] cov = cov_matrix_2d(sigma, rho);
+    draw = multi_normal_rng(mu, cov);
+  }
   real shifted = draw[1] - draw[2];
   real tail = uniform_rng(0, 1);
 }
