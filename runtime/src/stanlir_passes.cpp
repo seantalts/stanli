@@ -2946,6 +2946,38 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
     check("fuse_gp_diagonal_updates");
   }
+  // Tag OP_CHOLESKY sites whose matrix input is produced directly by the
+  // square form of OP_GP_COV (which guarantees bit-identical off-diagonal
+  // symmetry).
+  {
+    const pass_detail::FnInfo info =
+        pass_detail::analyze(m, fn_idx, /*activity=*/false);
+    for (OpId oi : info.ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::CallKernel ||
+          (KernelCall)op.sub != KernelCall::Forward || op.n_in != 1 ||
+          op.aux >= m.sites.size())
+        continue;
+      const KernelSite& site = m.sites[op.aux];
+      if (site.opcode != OP_CHOLESKY || (site.variant & kCholKnownSymmetric))
+        continue;
+      const OpId def_id = info.def(m.in(op, 0));
+      if (!def_id.valid()) continue;
+      const Op def = m.op(def_id);
+      if (def.kind != OpKind::CallKernel ||
+          (KernelCall)def.sub != KernelCall::Forward ||
+          def.aux >= m.sites.size())
+        continue;
+      const KernelSite& def_site = m.sites[def.aux];
+      if (def_site.opcode != OP_GP_COV || GpCovMode::of(def_site.variant).cross)
+        continue;
+      KernelSite tagged = site;
+      tagged.variant =
+          static_cast<uint8_t>(tagged.variant | kCholKnownSymmetric);
+      m.sites.push_back(std::move(tagged));
+      m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+    }
+  }
   if (opt.eigen_share) {
     pass_eigen_share(m, fn_idx, &st);
     check("eigen_share");
