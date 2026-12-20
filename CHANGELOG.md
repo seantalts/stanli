@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.41.0
+
+`0.41.0` adds general data-segmented automatic within-chain parallelism for
+resetting-recurrence loops (zero-overhead single-threaded and up to `5.8x`–`6.2x`
+faster at 8 threads with bit-identical draws), replaces Boost special functions
+and incomplete gamma with pure-`double` kernels (up to `12.6x` faster on
+truncated Poisson/gamma models), cuts CRAN GCC `-g -O2` peak compiler memory by
+`30%` to `1.84 GiB`, redesigns `@grad` into a single function using scoped
+variadic `return with_grad(v, dx, ...)`, and overhauls the user documentation.
+
+### Performance
+
+- **Data-segmented `OP_PAR_FOR` & zero-overhead 1T serial path:** Automatically
+  detects and outlines data-segmented resetting-recurrence `for` loops (such as
+  panel and continuous-time state-space models) onto the deterministic parallel
+  `OP_PAR_FOR` runtime, delivering `5.75x` (Mac ARM64) / `6.19x` (Linux x86-64)
+  8-thread scaling on `ctsem_ctsm_post4_100`, `5.64x` on `ctsem_ctsm_400`, and
+  `3.73x` on `ctsem_ctsm` with `bit_diff = 0` across `threads_per_chain = 1, 2,
+  4, 8`. Eliminates redundant per-chunk 1T runner setup and JIT-lowers
+  compensated `AdjMode::Scatter` so 1T overhead is effectively zero on x86-64
+  (`-0.13%` vs disabled) (#913, #915).
+- **Pure-`double` incomplete gamma, special functions, and Poisson/gamma CDFs:**
+  Implemented pure-`double` `digamma`, reentrant negative-reflection `lgamma`
+  (`<= 1 ULP`), `lbeta`, `erfc`/`Phi`, `inv_Phi` (AS241), and regularized
+  incomplete gamma (`gamma_inc_double.hpp`) powering `poisson_lcdf`/`lccdf` and
+  `gamma_lcdf`/`lccdf` (`i320_pois_trunc_ub` `12.61x`, `i320_pois_trunc_both`
+  `8.43x`, `aalto_poisson_hurdle` `3.63x`, `epinow2_estimate_infections`
+  `2.20x`, `stanguide_copula` `1.24x`, `s2_custom_vint` `1.23x`) (#912, #913).
+- **Linear algebra, solver, sparse, and GP fast paths:** Switched `mdivide_left`
+  to `Eigen::PartialPivLU` with transparent `HouseholderQR` fallback and LU
+  scratch reuse (`ctsem_ctsm_post4_100` `1.20x` Mac / `1.14x` Linux 1T); added
+  inline 2-element real `max`/`min` `Select`, fixed-size RK ODE fast paths,
+  hoisted `FastCallbackFn`, and bitwise `ode_adjoint` VJP/tape caching
+  (`beeguts_guts_sd` `2.37x` Linux / `1.64x` Mac, `rbioacc_odetk` `1.28x`,
+  `lotka_volterra` `1.20x`); added row-major packed CSC SpMM and vectorized GP
+  covariance `exp` (`nn_rbm1bJ10` `1.52x`, `i320_gp_expquad` `1.23x`,
+  `i320_gp_matern32` `1.21x`, `s2_gp_by_gr` `1.17x`) — totaling `~+2.9%`
+  cumulative 400-model Linux x86-64 corpus geomean over `0.40.0` (#912).
+
+### Language extensions
+
+- **Redesigned `@grad` with scoped variadic `return with_grad(v, dx, ...)`:**
+  Replaced the `@grad(vg)` bodyless-stub syntax with a bare `@grad` attribute on
+  a single normal `real` function returning `with_grad(v, d1, ..., dk)` in
+  `return` position. `with_grad` is never a global keyword or builtin outside
+  `@grad`, supports 1 or N active arguments uniformly, type-checks exact partial
+  counts and types at compile time in `stanc3`, allows `reject(...)` and support
+  guards like `return negative_infinity();`, preserves `_lpdf`/`_lpmf` `propto`
+  propagation and unused-partial DCE, and composes with `@vectorize` (#915).
+
+### CRAN readiness & portability
+
+- **30% lower CRAN GCC `-g -O2` peak memory:** Rebalanced unity translation
+  units, expanded explicit Eigen instantiations, materialized deep Eigen
+  expression temporaries, and decoupled Eigen/umbrella headers so serial Ubuntu
+  24.04 GCC 13.3.0 `R CMD INSTALL` peak RSS drops from `2.62 GiB` to **`1.84 GiB`**
+  (link RSS down `43%` from `2.53 GiB` to `1.44 GiB`; `2.84 MiB` CRAN source
+  tarball) (#912, #915).
+- **Windows ARM64 (`CLANGARM64`) & POSIX thread-safety fix:** Switched
+  `fused_glm_outcome_data` to `block_math::lgamma_factorial` backed by reentrant
+  POSIX `::lgamma_r` and ucrt `std::lgamma` on Windows/MinGW, fixing bitwise
+  `neg_binomial_2_log` parity on Windows ARM64 and eliminating concurrent
+  glibc `signgam` races (#915).
+- **Standalone `veclift` sync:** Synced shared `math_tables.hpp` updates to
+  `seantalts/veclift` (`cfdb0d18d`, 11/11 CI green) (#914).
+
+### Documentation
+
+- **User-first documentation overhaul:** Slimmed `README.md` to a focused front
+  door with an Install/Update table and verified performance highlights; added
+  `docs/language-extensions.md` and user-first `docs/within-chain-parallelism.md`
+  (with 7 verified 1T→8T scaling benchmarks and Stan auto-parallelization
+  examples); restructured `TESTING.md`, `docs/from-cmdstanr.md`,
+  `docs/coverage.md`, `docs/lp-constant.md`, and `docs/optimizations.md` for
+  fast skimming; added Updating sections across all 4 language guides; synced
+  binary/WASM/compiler sizes and fixed factual drift on webR JIT, zero-`var`
+  ODEs, and unified `veclift` (#915).
+
 ## 0.40.0
 
 `0.40.0` completes the transition to a 100% pure-`double` Stanli runtime with

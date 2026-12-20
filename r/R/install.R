@@ -136,8 +136,8 @@ stanli_runtime_info <- function() {
 #'
 #' Fetches the prebuilt runtime for this platform into the user cache
 #' directory. This is a one-time step for each release. The download is a
-#' compressed archive of about 10 to 20 MB, which unpacks to a library of
-#' about 25 to 50 MB, depending on the platform.
+#' compressed archive of about 7 to 9 MB, which unpacks to a library of
+#' about 17 to 23 MB, depending on the platform.
 #'
 #' The CRAN build of stanli compiles a runtime into the package, with the
 #' native `veclift` JIT on ARM64 and x86-64, so it works offline without this

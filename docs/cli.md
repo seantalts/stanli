@@ -50,7 +50,7 @@ release archive, verifies it against `SHA256SUMS`, and installs `stanli` into
 curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
 ```
 
-Set `STANLI_VERSION=0.40.0` to pick a release, and `STANLI_INSTALL_DIR` to
+Set `STANLI_VERSION=0.41.0` to pick a release, and `STANLI_INSTALL_DIR` to
 install somewhere else.
 
 ## Updating
