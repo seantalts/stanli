@@ -119,14 +119,30 @@ void chol_jit_blas_bwd(KernelCtx& ctx) {
 }
 #endif
 
+// For a matrix statically proven symmetric (e.g. from OP_GP_COV), finite
+// entries already satisfy a(i,j) == a(j,i) bit-identically. A single
+// contiguous isfinite scan avoids the strided check_symmetric loop; any
+// non-finite entry falls back to Stan Math's exact checks and error text.
+void check_cholesky_input(const KernelCtx& ctx, const char* function,
+                          const CMapM& a, int64_t n) {
+  if (ctx.variant & kCholKnownSymmetric) {
+    uint32_t nonfinite = 0;
+    const double* p = a.data();
+    const int64_t total = n * n;
+    for (int64_t i = 0; i < total; ++i) nonfinite |= !std::isfinite(p[i]);
+    if (!nonfinite) return;
+  }
+  stan::math::check_symmetric(function, "m", a);
+  stan::math::check_not_nan(function, "m", a);
+}
+
 void chol_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
 #ifdef STANLI_ACCELERATE
   if (use_blas_cholesky(n)) {
     static constexpr const char* function = "cholesky_decompose";
     CMapM a(ctx.in[0].data, n, n);
-    stan::math::check_symmetric(function, "m", a);
-    stan::math::check_not_nan(function, "m", a);
+    check_cholesky_input(ctx, function, a, n);
     double* l = ctx.out.data;
     std::copy(a.data(), a.data() + n * n, l);
     const int info = blas::potrf_lower(n, l, n);
@@ -144,8 +160,7 @@ void chol_fwd(KernelCtx& ctx) {
   if (jit_blas::use_cholesky(n)) {
     static constexpr const char* function = "cholesky_decompose";
     CMapM a(ctx.in[0].data, n, n);
-    stan::math::check_symmetric(function, "m", a);
-    stan::math::check_not_nan(function, "m", a);
+    check_cholesky_input(ctx, function, a, n);
     double* l = ctx.out.data;
     if (l != a.data()) std::copy(a.data(), a.data() + n * n, l);
     const int info = jit_blas::potrf_lower(n, l, n);
@@ -177,8 +192,7 @@ void chol_fwd(KernelCtx& ctx) {
   // here factors the output in place instead of in a new matrix.
   static constexpr const char* function = "cholesky_decompose";
   CMapM a(ctx.in[0].data, n, n);
-  stan::math::check_symmetric(function, "m", a);
-  stan::math::check_not_nan(function, "m", a);
+  check_cholesky_input(ctx, function, a, n);
   MapM l(ctx.out.data, n, n);
   if (l.data() != a.data()) l = a;
   Eigen::LLT<Eigen::Ref<MatD>> llt(l);
@@ -187,30 +201,46 @@ void chol_fwd(KernelCtx& ctx) {
                                    " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
-// Stan Math's unblocked_cholesky_lambda step for step, with its two working
-// matrices in the scratch arena instead of on the heap.
+// Stan Math's unblocked_cholesky_lambda step for step, with its working
+// matrices in the scratch arena instead of on the heap, and with the lower
+// triangle of L_A transposed once into row-major L_rm so the inner k loop
+// reads and writes four contiguous unit-stride rows.
 void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
   const double* __restrict L_A = ctx.out.data;  // column-major factor
   const double* L_adj = ctx.out_adj_vec.data;
   ScratchMark mark(ctx_scratch(ctx));
-  // adjL is row-major and adjA column-major, as in Stan Math.
+  // adjL and L_rm are row-major and adjA column-major.
   double* __restrict adjL = mark.alloc<double>(static_cast<size_t>(n * n));
+  double* __restrict L_rm = mark.alloc<double>(static_cast<size_t>(n * n));
   double* __restrict adjA = mark.alloc_zero<double>(static_cast<size_t>(n * n));
-  for (int64_t i = 0; i < n; ++i)
-    for (int64_t j = 0; j <= i; ++j) adjL[i * n + j] = L_adj[j * n + i];
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = j; i < n; ++i) {
+      adjL[i * n + j] = L_adj[j * n + i];
+      L_rm[i * n + j] = L_A[j * n + i];
+    }
+  }
   for (int64_t i = n - 1; i >= 0; --i) {
-    for (int64_t j = i; j >= 0; --j) {
-      double a_ij;
-      if (i == j) {
-        a_ij = 0.5 * adjL[i * n + j] / L_A[j * n + i];
-      } else {
-        a_ij = adjL[i * n + j] / L_A[j * n + j];
-        adjL[j * n + j] -= adjL[i * n + j] * L_A[j * n + i] / L_A[j * n + j];
-      }
+    double* __restrict adjL_i = adjL + i * n;
+    const double* __restrict L_i = L_rm + i * n;
+    // Diagonal step (j == i) separated so the j < i inner loop has disjoint
+    // adjL_i / adjL_j rows and auto-vectorizes cleanly.
+    const double a_ii = 0.5 * adjL_i[i] / L_i[i];
+    adjA[i * n + i] = a_ii;
+    for (int64_t k = 0; k < i; ++k) {
+      adjL_i[k] -= a_ii * L_i[k];
+      adjL_i[k] -= a_ii * L_i[k];
+    }
+    for (int64_t j = i - 1; j >= 0; --j) {
+      double* __restrict adjL_j = adjL + j * n;
+      const double* __restrict L_j = L_rm + j * n;
+      const double L_jj = L_j[j];
+      const double a_ij = adjL_i[j] / L_jj;
+      adjL_j[j] -= adjL_i[j] * L_i[j] / L_jj;
       adjA[j * n + i] = a_ij;
-      for (int64_t k = j - 1; k >= 0; --k) {
-        adjL[i * n + k] -= a_ij * L_A[k * n + j];
-        adjL[j * n + k] -= a_ij * L_A[k * n + i];
+      // Independent across k; ascending unit-stride loops vectorize cleanly.
+      for (int64_t k = 0; k < j; ++k) {
+        adjL_i[k] -= a_ij * L_j[k];
+        adjL_j[k] -= a_ij * L_i[k];
       }
     }
   }

@@ -1059,6 +1059,11 @@ const char* opcode_name(uint16_t opcode);
 // its Eigen overloads say "m".
 inline constexpr uint8_t kVarianceOfVarArray = 1;
 
+// OP_CHOLESKY's variant: the input matrix is statically proven symmetric
+// (e.g. from OP_GP_COV), so chol_fwd can replace the strided O(n^2/2)
+// check_symmetric loop with a contiguous finiteness check and cold fallback.
+inline constexpr uint8_t kCholKnownSymmetric = 1;
+
 // OP_GP_COV's variant selects the covariance function.
 enum GpCov : uint8_t {
   kGpExpQuad,

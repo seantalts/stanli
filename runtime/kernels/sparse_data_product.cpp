@@ -67,79 +67,162 @@ const SparseDataMatrix* sparse_of(const KernelCtx& ctx, int64_t rows,
 
 // out[:, c] = X * b[:, c] for the W columns c of b and out (column-major,
 // leading dimensions cols and rows). Each nonzero of X is read once for all
-// W columns.
+// W columns. For W > 1, accumulates into a contiguous row-major tile out_rm
+// (rows x W) so every nonzero updates adjacent doubles instead of striding
+// across W cache lines, then transposes out_rm into column-major out.
 template <int W, bool kIndicator>
-void times_block(const SparseDataMatrix& s, const double* b, double* out) {
-  const int32_t* start = s.col_start.data();
-  const int32_t* row = s.row.data();
-  const double* value = s.value.data();
-  for (int c = 0; c < W; ++c)
-    std::fill(out + c * s.rows, out + (c + 1) * s.rows, 0.0);
-  for (int64_t j = 0; j < s.cols; ++j) {
-    double bj[W];
-    for (int c = 0; c < W; ++c) bj[c] = b[c * s.cols + j];
-    for (int32_t k = start[j]; k < start[j + 1]; ++k) {
-      double* o = out + row[k];
-      if (kIndicator) {
-        for (int c = 0; c < W; ++c) o[c * s.rows] += bj[c];
-      } else {
-        const double v = value[k];
-        for (int c = 0; c < W; ++c) o[c * s.rows] += v * bj[c];
+void times_block(const SparseDataMatrix& s, const double* b, int64_t b_ld,
+                 double* out, int64_t out_ld, double* __restrict out_rm) {
+  const int32_t* __restrict start = s.col_start.data();
+  const int32_t* __restrict row = s.row.data();
+  const double* __restrict value = s.value.data();
+  if constexpr (W == 1) {
+    std::fill(out, out + s.rows, 0.0);
+    for (int64_t j = 0; j < s.cols; ++j) {
+      const double bj = b[j];
+      for (int32_t k = start[j]; k < start[j + 1]; ++k) {
+        if constexpr (kIndicator)
+          out[row[k]] += bj;
+        else
+          out[row[k]] += value[k] * bj;
       }
     }
+    return;
+  }
+  std::fill_n(out_rm, s.rows * W, 0.0);
+  for (int64_t j = 0; j < s.cols; ++j) {
+    double bj[W];
+    for (int c = 0; c < W; ++c) bj[c] = b[c * b_ld + j];
+    const int32_t end = start[j + 1];
+    for (int32_t k = start[j]; k < end; ++k) {
+      double* __restrict o = out_rm + static_cast<int64_t>(row[k]) * W;
+      if constexpr (kIndicator) {
+        for (int c = 0; c < W; ++c) o[c] += bj[c];
+      } else {
+        const double v = value[k];
+        for (int c = 0; c < W; ++c) o[c] += v * bj[c];
+      }
+    }
+  }
+  for (int c = 0; c < W; ++c) {
+    double* __restrict oc = out + c * out_ld;
+    for (int64_t r = 0; r < s.rows; ++r) oc[r] = out_rm[r * W + c];
   }
 }
 
 // sum[:, c] = X' * d[:, c] for the W columns c of d and sum. With W == 1,
 // four partial sums keep the adds of one column from waiting on each other.
+// For W > 1, packs d into a contiguous row-major tile d_rm (rows x W), uses
+// two partial sums per lane for ILP with contiguous SIMD loads, and writes
+// into a contiguous row-major tile sum_rm (cols x W) before scattering/adding
+// into column-major `out`. When `accumulate` is true, adds into `out`;
+// otherwise overwrites `out`.
 template <int W, bool kIndicator>
 void transpose_times_block(const SparseDataMatrix& s, const double* d,
-                           double* sum) {
-  const int32_t* start = s.col_start.data();
-  const int32_t* row = s.row.data();
-  const double* value = s.value.data();
-  constexpr int kLanes = W == 1 ? 4 : 1;
+                           int64_t d_ld, double* out, int64_t out_ld,
+                           double* __restrict work, bool accumulate) {
+  const int32_t* __restrict start = s.col_start.data();
+  const int32_t* __restrict row = s.row.data();
+  const double* __restrict value = s.value.data();
+  if constexpr (W == 1) {
+    constexpr int kLanes = 4;
+    for (int64_t j = 0; j < s.cols; ++j) {
+      double acc[kLanes] = {};
+      int32_t k = start[j];
+      const int32_t end = start[j + 1];
+      // Written as a difference: k + kLanes could overflow near INT32_MAX.
+      for (; end - k >= kLanes; k += kLanes)
+        for (int l = 0; l < kLanes; ++l) {
+          const double dr = d[row[k + l]];
+          acc[l] += kIndicator ? dr : value[k + l] * dr;
+        }
+      for (; k < end; ++k) {
+        const double dr = d[row[k]];
+        acc[0] += kIndicator ? dr : value[k] * dr;
+      }
+      const double total = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+      if (accumulate)
+        out[j] += total;
+      else
+        out[j] = total;
+    }
+    return;
+  }
+  double* __restrict d_rm = work;
+  double* __restrict sum_rm = work + s.rows * W;
+  for (int c = 0; c < W; ++c) {
+    const double* __restrict dc = d + c * d_ld;
+    for (int64_t r = 0; r < s.rows; ++r) d_rm[r * W + c] = dc[r];
+  }
+  constexpr int kLanes = 2;
   for (int64_t j = 0; j < s.cols; ++j) {
-    double acc[kLanes][W] = {};
+    double acc0[W] = {};
+    double acc1[W] = {};
     int32_t k = start[j];
     const int32_t end = start[j + 1];
     // Written as a difference: k + kLanes could overflow near INT32_MAX.
-    for (; end - k >= kLanes; k += kLanes)
-      for (int l = 0; l < kLanes; ++l) {
-        const double* dr = d + row[k + l];
-        const double v = kIndicator ? 1.0 : value[k + l];
-        for (int c = 0; c < W; ++c)
-          acc[l][c] += kIndicator ? dr[c * s.rows] : v * dr[c * s.rows];
+    for (; end - k >= kLanes; k += kLanes) {
+      const double* __restrict dr0 = d_rm + static_cast<int64_t>(row[k]) * W;
+      const double* __restrict dr1 =
+          d_rm + static_cast<int64_t>(row[k + 1]) * W;
+      if constexpr (kIndicator) {
+        for (int c = 0; c < W; ++c) {
+          acc0[c] += dr0[c];
+          acc1[c] += dr1[c];
+        }
+      } else {
+        const double v0 = value[k];
+        const double v1 = value[k + 1];
+        for (int c = 0; c < W; ++c) {
+          acc0[c] += v0 * dr0[c];
+          acc1[c] += v1 * dr1[c];
+        }
       }
-    for (; k < end; ++k) {
-      const double* dr = d + row[k];
-      const double v = kIndicator ? 1.0 : value[k];
-      for (int c = 0; c < W; ++c)
-        acc[0][c] += kIndicator ? dr[c * s.rows] : v * dr[c * s.rows];
     }
+    for (; k < end; ++k) {
+      const double* __restrict dr = d_rm + static_cast<int64_t>(row[k]) * W;
+      if constexpr (kIndicator) {
+        for (int c = 0; c < W; ++c) acc0[c] += dr[c];
+      } else {
+        const double v = value[k];
+        for (int c = 0; c < W; ++c) acc0[c] += v * dr[c];
+      }
+    }
+    double* __restrict sj = sum_rm + j * W;
+    for (int c = 0; c < W; ++c) sj[c] = acc0[c] + acc1[c];
+  }
+  if (accumulate) {
     for (int c = 0; c < W; ++c) {
-      double total = acc[0][c];
-      if constexpr (kLanes == 4)
-        total = (acc[0][c] + acc[1][c]) + (acc[2][c] + acc[3][c]);
-      sum[c * s.cols + j] = total;
+      double* __restrict oc = out + c * out_ld;
+      for (int64_t j = 0; j < s.cols; ++j) oc[j] += sum_rm[j * W + c];
+    }
+  } else {
+    for (int c = 0; c < W; ++c) {
+      double* __restrict oc = out + c * out_ld;
+      for (int64_t j = 0; j < s.cols; ++j) oc[j] = sum_rm[j * W + c];
     }
   }
 }
 
-// The W-column blocks of an n-column product, widest first.
+// The W-column blocks of an n-column product, widest first. Includes W=10 so
+// 10-column matrices execute in a single pass over the CSC structure.
 template <template <int, bool> class Block>
 void by_blocks(const SparseDataMatrix& s, int64_t n, const double* in,
-               int64_t in_ld, double* out, int64_t out_ld) {
+               int64_t in_ld, double* out, int64_t out_ld, double* work,
+               bool accumulate = false) {
   int64_t c = 0;
   auto run = [&](auto width) {
     constexpr int W = decltype(width)::value;
     for (; c + W <= n; c += W) {
       if (s.indicator)
-        Block<W, true>::run(s, in + c * in_ld, out + c * out_ld);
+        Block<W, true>::run(s, in + c * in_ld, in_ld, out + c * out_ld, out_ld,
+                            work, accumulate);
       else
-        Block<W, false>::run(s, in + c * in_ld, out + c * out_ld);
+        Block<W, false>::run(s, in + c * in_ld, in_ld, out + c * out_ld, out_ld,
+                             work, accumulate);
     }
   };
+  run(std::integral_constant<int, 10>{});
   run(std::integral_constant<int, 8>{});
   run(std::integral_constant<int, 4>{});
   run(std::integral_constant<int, 2>{});
@@ -148,14 +231,17 @@ void by_blocks(const SparseDataMatrix& s, int64_t n, const double* in,
 
 template <int W, bool kIndicator>
 struct Times {
-  static void run(const SparseDataMatrix& s, const double* b, double* out) {
-    times_block<W, kIndicator>(s, b, out);
+  static void run(const SparseDataMatrix& s, const double* b, int64_t b_ld,
+                  double* out, int64_t out_ld, double* work, bool) {
+    times_block<W, kIndicator>(s, b, b_ld, out, out_ld, work);
   }
 };
 template <int W, bool kIndicator>
 struct TransposeTimes {
-  static void run(const SparseDataMatrix& s, const double* d, double* sum) {
-    transpose_times_block<W, kIndicator>(s, d, sum);
+  static void run(const SparseDataMatrix& s, const double* d, int64_t d_ld,
+                  double* out, int64_t out_ld, double* work, bool accumulate) {
+    transpose_times_block<W, kIndicator>(s, d, d_ld, out, out_ld, work,
+                                         accumulate);
   }
 };
 
@@ -168,7 +254,14 @@ bool sparse_forward(KernelCtx& ctx, int64_t nb) {
   if (overlap(out, s->rows * nb, b, s->cols * nb) ||
       !all_bounded(b, s->cols * nb))
     return false;
-  by_blocks<Times>(*s, nb, b, s->cols, out, s->rows);
+  if (nb == 1) {
+    by_blocks<Times>(*s, 1, b, s->cols, out, s->rows, nullptr);
+    return true;
+  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  const int64_t tile_w = std::min<int64_t>(nb, 10);
+  double* work = scratch.alloc<double>(static_cast<size_t>(s->rows * tile_w));
+  by_blocks<Times>(*s, nb, b, s->cols, out, s->rows, work);
   return true;
 }
 
@@ -184,8 +277,25 @@ bool sparse_backward(KernelCtx& ctx, int64_t nb) {
     return false;
   const int64_t n = s->cols * nb;
   ScratchMark scratch(ctx_scratch(ctx));
+  const int64_t tile_w = std::min<int64_t>(nb, 10);
+  double* work = nb == 1 ? nullptr
+                         : scratch.alloc<double>(static_cast<size_t>(
+                               (s->rows + s->cols) * tile_w));
+  // Fast path: when no starting adjoint is above kSparseMaxOperand or -0.0,
+  // neither overflow nor signed-zero ambiguity can occur, so we accumulate
+  // directly from the contiguous row-major tile without allocating `sum`.
+  uint32_t adj_bad = 0;
+  for (int64_t i = 0; i < n; ++i)
+    adj_bad |= !(std::fabs(adj[i]) <= kSparseMaxOperand) |
+               (adj[i] == 0.0 && std::signbit(adj[i]));
+  if (adj_bad == 0) {
+    by_blocks<TransposeTimes>(*s, nb, d, s->rows, adj, s->cols, work,
+                              /*accumulate=*/true);
+    return true;
+  }
   double* sum = scratch.alloc<double>((size_t)n);
-  by_blocks<TransposeTimes>(*s, nb, d, s->rows, sum, s->cols);
+  by_blocks<TransposeTimes>(*s, nb, d, s->rows, sum, s->cols, work,
+                            /*accumulate=*/false);
   // Left to the dense kernel, with adj unchanged: a starting adjoint above
   // kSparseMaxOperand, to which adding the sum could overflow in one order
   // and not the other, and a zero sum meeting a -0.0 adjoint, whose sign
