@@ -134,12 +134,7 @@ using NormalBlockFn = void (*)(const double* y, const double* eta,
                                double* d, int64_t m);
 
 struct CacheEntry {
-  mj::OwnedExecMem mem_lse_exp{};
-  mj::OwnedExecMem mem_glm_eta{};
-  mj::OwnedExecMem mem_bern[5]{};
-  mj::OwnedExecMem mem_bern_k1{};
-  mj::OwnedExecMem mem_pois{};
-  mj::OwnedExecMem mem_norm{};
+  mj::OwnedExecSlab slab{};
   LseExpFn lse_exp = nullptr;
   GlmEtaFn glm_eta = nullptr;
   BernoulliBlockFn bern[5]{};
@@ -154,8 +149,7 @@ struct CacheEntry {
 };
 
 struct LseKEntry {
-  mj::OwnedExecMem mem_fwd{};
-  mj::OwnedExecMem mem_bwd{};
+  mj::OwnedExecSlab slab{};
   ShortLseRowsFn fwd = nullptr;
   ShortLsePullbackFn bwd = nullptr;
 
@@ -1696,35 +1690,27 @@ const CacheEntry* get_cache() noexcept {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    mj::Code c_lse_exp, c_eta, c_bern[5], c_bern_k1, c_pois, c_norm;
+    mj::Code codes[10];
     std::string err;
-    if (!build_lse_exp_lanes(target, c_lse_exp, &err) ||
-        !build_glm_eta(target, c_eta, &err) ||
-        !build_bernoulli_k1(target, c_bern_k1, &err) ||
-        !build_poisson_block(target, c_pois, &err) ||
-        !build_normal_block(target, c_norm, &err)) {
+    if (!build_lse_exp_lanes(target, codes[0], &err) ||
+        !build_glm_eta(target, codes[1], &err) ||
+        !build_bernoulli_k1(target, codes[2], &err) ||
+        !build_poisson_block(target, codes[3], &err) ||
+        !build_normal_block(target, codes[4], &err)) {
       return false;
     }
     for (int nc = 0; nc <= 4; ++nc) {
-      if (!build_bernoulli_block(target, nc, c_bern[nc], &err)) return false;
+      if (!build_bernoulli_block(target, nc, codes[5 + nc], &err)) return false;
     }
+    if (!entry.slab.install(codes, 10, &err)) return false;
 
-    bool ok = entry.mem_lse_exp.install(c_lse_exp, &err) &&
-              entry.mem_glm_eta.install(c_eta, &err) &&
-              entry.mem_bern_k1.install(c_bern_k1, &err) &&
-              entry.mem_pois.install(c_pois, &err) &&
-              entry.mem_norm.install(c_norm, &err);
-    for (int nc = 0; ok && nc <= 4; ++nc)
-      ok = entry.mem_bern[nc].install(c_bern[nc], &err);
-    if (!ok) return false;
-
-    entry.lse_exp = entry.mem_lse_exp.entry_as<LseExpFn>();
-    entry.glm_eta = entry.mem_glm_eta.entry_as<GlmEtaFn>();
+    entry.lse_exp = entry.slab.entry_as<LseExpFn>(0);
+    entry.glm_eta = entry.slab.entry_as<GlmEtaFn>(1);
+    entry.bern_k1 = entry.slab.entry_as<BernoulliK1Fn>(2);
+    entry.pois = entry.slab.entry_as<PoissonBlockFn>(3);
+    entry.norm = entry.slab.entry_as<NormalBlockFn>(4);
     for (int nc = 0; nc <= 4; ++nc)
-      entry.bern[nc] = entry.mem_bern[nc].entry_as<BernoulliBlockFn>();
-    entry.bern_k1 = entry.mem_bern_k1.entry_as<BernoulliK1Fn>();
-    entry.pois = entry.mem_pois.entry_as<PoissonBlockFn>();
-    entry.norm = entry.mem_norm.entry_as<NormalBlockFn>();
+      entry.bern[nc] = entry.slab.entry_as<BernoulliBlockFn>(5 + nc);
     entry.info.available = true;
     entry.info.lanes = target.f64_lanes();
     entry.info.has_fma = target.has_fma;
@@ -1740,19 +1726,16 @@ const LseKEntry* get_lse_k(int K) noexcept {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    mj::Code c_fwd, c_bwd;
+    mj::Code codes[2];
     std::string err;
-    if (!build_short_lse_rows(target, K, c_fwd, &err) ||
-        !build_short_lse_pullback(target, K, c_bwd, &err)) {
+    if (!build_short_lse_rows(target, K, codes[0], &err) ||
+        !build_short_lse_pullback(target, K, codes[1], &err)) {
       return false;
     }
 
-    if (!entry.mem_fwd.install(c_fwd, &err) ||
-        !entry.mem_bwd.install(c_bwd, &err)) {
-      return false;
-    }
-    entry.fwd = entry.mem_fwd.entry_as<ShortLseRowsFn>();
-    entry.bwd = entry.mem_bwd.entry_as<ShortLsePullbackFn>();
+    if (!entry.slab.install(codes, 2, &err)) return false;
+    entry.fwd = entry.slab.entry_as<ShortLseRowsFn>(0);
+    entry.bwd = entry.slab.entry_as<ShortLsePullbackFn>(1);
     return true;
   });
 }

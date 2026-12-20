@@ -153,7 +153,7 @@ struct GenQrBwdArgs {
 using QrBwdGenFn = int (*)(const GenQrBwdArgs*);
 
 struct SmallKernels {
-  std::vector<mj::OwnedExecMem> mems;
+  mj::OwnedExecSlab slab;
 
   SmallKernels() = default;
   SmallKernels(const SmallKernels&) = delete;
@@ -2054,75 +2054,87 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
 
 // ---- Process-once fork-safe initialization --------------------------------
 
-template <typename FnPtr>
-bool install_one(SmallKernels* sk, const mj::Code& code, FnPtr& dst,
-                 std::string* err) {
-  mj::OwnedExecMem owned;
-  if (!owned.install(code, err)) return false;
-  sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
-  sk->info.total_code_bytes += code.bytes.size();
-  sk->info.num_kernels += 1;
-  dst = owned.entry_as<FnPtr>();
-  sk->mems.push_back(std::move(owned));
-  return true;
-}
+struct KernelBatch {
+  std::vector<mj::Code> codes;
+  std::vector<void**> targets;
+
+  template <typename FnPtr>
+  bool add(mj::Code&& code, SmallKernels* sk, FnPtr& dst) {
+    sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
+    sk->info.total_code_bytes += code.bytes.size();
+    sk->info.num_kernels += 1;
+    codes.push_back(std::move(code));
+    targets.push_back(reinterpret_cast<void**>(&dst));
+    return true;
+  }
+
+  bool install(SmallKernels& sk, std::string* err) {
+    if (!sk.slab.install(codes, err)) return false;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      *targets[i] = sk.slab.entry(i);
+    }
+    return true;
+  }
+};
 
 inline const SmallKernels* get_kernels() noexcept {
   return g_cache.get_or_init([](uint64_t, SmallKernels& sk) -> bool {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    sk.mems.reserve(41);
     sk.info.available = true;
     sk.info.lanes = target.f64_lanes();
     sk.info.has_fma = target.has_fma;
     sk.info.max_spills = 0;
     sk.info.target_name = target.name();
 
+    KernelBatch batch;
+    batch.codes.reserve(41);
+    batch.targets.reserve(41);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
       if (!build_potrf_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.potrf[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.potrf[n]) ||
           !build_spd_solve_left_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_fwd[n]) ||
           !build_spd_solve_right_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_fwd[n]) ||
           !build_spd_solve_left_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_bwd[n]) ||
           !build_spd_solve_right_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_bwd[n]) ||
           !build_qr_solve_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_fwd[n]) ||
           !build_qr_solve_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_bwd[n]) ||
           !build_mnc_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.mnc_fwd[n], &err)) {
+          !batch.add(std::move(c), &sk, sk.mnc_fwd[n])) {
         return false;
       }
     }
 
     if (!build_spd_fwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_fwd_gen) ||
         !build_spd_fwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_fwd_gen) ||
         !build_spd_bwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_bwd_gen) ||
         !build_spd_bwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_bwd_gen) ||
         !build_trsm_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.trsm_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.trsm_gen) ||
         !build_geqrf_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.geqrf_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.geqrf_gen) ||
         !build_orgqr_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.orgqr_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.orgqr_gen) ||
         !build_qr_fwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.qr_fwd_gen) ||
         !build_qr_bwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_bwd_gen, &err)) {
+        !batch.add(std::move(c), &sk, sk.qr_bwd_gen)) {
       return false;
     }
-    return true;
+    return batch.install(sk, &err);
   });
 }
 

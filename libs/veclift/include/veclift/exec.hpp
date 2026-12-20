@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "veclift/codegen.hpp"
 
@@ -41,6 +42,11 @@ struct ExecMem {
 // Copies code into fresh executable memory. False with err when the
 // process refuses executable memory or the platform is unsupported.
 bool install(const Code& code, ExecMem& out, std::string* err);
+// Packs n compiled functions contiguously into one page-rounded executable
+// slab, respecting each entry's entry_align (minimum 64). On success, fills
+// entry_offsets with the byte offset of each function from out.mem.
+bool install_batch(const Code* codes, size_t n, ExecMem& out,
+                   std::vector<size_t>& entry_offsets, std::string* err);
 void release(ExecMem& m) noexcept;
 // Whether install() has an implementation on this platform (POSIX on
 // ARM64 or x86-64, Windows on x86-64). A process may still refuse

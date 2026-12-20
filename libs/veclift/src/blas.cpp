@@ -277,8 +277,7 @@ using GebpFn = void (*)(int64_t k, const double* a_pack, const double* b_pack,
                         double* c, int64_t ldc, const double* alpha_beta);
 
 struct MicroKernels {
-  mj::OwnedExecMem mem_beta0;
-  mj::OwnedExecMem mem_betagen;
+  mj::OwnedExecSlab slab;
   GebpFn beta0 = nullptr;
   GebpFn betagen = nullptr;
   Info info{};
@@ -294,26 +293,26 @@ const MicroKernels* get_kernels() noexcept {
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code c0, cg;
+    mj::Code codes[2];
     std::string err;
-    if (!build_gebp_kernel(target, mr, nr, true, c0, &err) ||
-        !build_gebp_kernel(target, mr, nr, false, cg, &err)) {
+    if (!build_gebp_kernel(target, mr, nr, true, codes[0], &err) ||
+        !build_gebp_kernel(target, mr, nr, false, codes[1], &err)) {
       return false;
     }
-    if (!mk.mem_beta0.install(c0, &err) || !mk.mem_betagen.install(cg, &err)) {
+    if (!mk.slab.install(codes, 2, &err)) {
       return false;
     }
-    mk.beta0 = mk.mem_beta0.entry_as<GebpFn>();
-    mk.betagen = mk.mem_betagen.entry_as<GebpFn>();
+    mk.beta0 = mk.slab.entry_as<GebpFn>(0);
+    mk.betagen = mk.slab.entry_as<GebpFn>(1);
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
     mk.info.lanes = lanes;
     mk.info.has_fma = target.has_fma;
-    mk.info.spills_beta0 = c0.spills;
-    mk.info.spills_betagen = cg.spills;
-    mk.info.code_bytes_beta0 = c0.bytes.size();
-    mk.info.code_bytes_betagen = cg.bytes.size();
+    mk.info.spills_beta0 = codes[0].spills;
+    mk.info.spills_betagen = codes[1].spills;
+    mk.info.code_bytes_beta0 = codes[0].bytes.size();
+    mk.info.code_bytes_betagen = codes[1].bytes.size();
     mk.info.target_name = target.name();
     return true;
   });

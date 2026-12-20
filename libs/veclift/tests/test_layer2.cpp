@@ -534,10 +534,125 @@ void test_blas() {
 #endif
 }
 
+void test_exec_slab() {
+  std::string err;
+  veclift::ExecMem mem;
+  std::vector<size_t> offs{99};
+
+  // Empty batch and nullptr rejection.
+  CHECK(!veclift::install_batch(nullptr, 0, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  veclift::Code dummy;
+  CHECK(!veclift::install_batch(&dummy, 0, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty());
+
+  // Empty code rejection.
+  dummy.target = veclift::Target::host();
+  err.clear();
+  CHECK(!veclift::install_batch(&dummy, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  // Wasm target rejection.
+  veclift::Code wasm_code;
+  wasm_code.target.isa = veclift::Isa::Wasm;
+  wasm_code.bytes = {0};
+  err.clear();
+  CHECK(!veclift::install_batch(&wasm_code, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  // Invalid entry_align rejection (non-power-of-two and > 4096).
+  veclift::Code bad_align;
+  bad_align.target = veclift::Target::host();
+  bad_align.bytes = {0};
+  bad_align.entry_align = 96;
+  err.clear();
+  CHECK(!veclift::install_batch(&bad_align, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+  bad_align.entry_align = 8192;
+  err.clear();
+  CHECK(!veclift::install_batch(&bad_align, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+#if defined(VECLIFT_TEST_NATIVE)
+  const auto target = veclift::Target::host();
+  if (!veclift::host_can_run(target) || !veclift::install_supported()) return;
+
+  // Build 4 heterogeneous functions with different loop_align settings.
+  const int aligns[4] = {0, 64, 256, 32};
+  std::vector<veclift::Code> codes(4);
+  for (int i = 0; i < 4; ++i) {
+    veclift::Function fn;
+    veclift::Builder b(fn, target.f64_lanes(),
+                       veclift::Sig{veclift::Type::I64, {}, 0});
+    veclift::Value acc = b.ci64(100 * (i + 1));
+    for (int k = 0; k <= i * 3; ++k) acc = b.add(acc, b.ci64(k + 1));
+    b.ret(acc);
+    veclift::CompileOptions opt;
+    opt.loop_align = aligns[i];
+    CHECK(veclift::compile(fn, target, codes[i], &err, opt));
+    const uint16_t expected_align =
+        static_cast<uint16_t>(aligns[i] > 64 ? aligns[i] : 64);
+    CHECK(codes[i].entry_align == expected_align);
+  }
+
+  veclift::OwnedExecSlab slab;
+  CHECK(slab.install(codes, &err));
+  CHECK(slab.valid() && slab.current() && slab.count() == 4);
+  // All 4 small functions must pack into a single OS page.
+#if defined(__APPLE__) || defined(__linux__)
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  const size_t page = ps > 0 ? static_cast<size_t>(ps) : 16384;
+  CHECK(slab.get().len == page);
+#endif
+  using RetI64 = int64_t (*)();
+  for (size_t i = 0; i < 4; ++i) {
+    const size_t req = codes[i].entry_align < 64 ? 64 : codes[i].entry_align;
+    CHECK((slab.offset(i) % req) == 0);
+    if (i > 0) {
+      CHECK(slab.offset(i) >= slab.offset(i - 1) + codes[i - 1].bytes.size());
+    }
+    const int64_t n = static_cast<int64_t>(i * 3 + 1);
+    const int64_t want = 100 * static_cast<int64_t>(i + 1) + n * (n + 1) / 2;
+    CHECK(slab.entry_as<RetI64>(i)() == want);
+  }
+
+  // Move semantics.
+  veclift::OwnedExecSlab moved(std::move(slab));
+  CHECK(!slab.valid() && slab.count() == 0);
+  CHECK(moved.valid() && moved.count() == 4);
+  CHECK(moved.entry_as<RetI64>(2)() == 328);
+
+#if defined(__APPLE__) || defined(__linux__)
+  // Fork safety: child sees stale epoch on parent's slab and installs its own.
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    bool ok = moved.valid() && !moved.current();
+    veclift::OwnedExecSlab child_slab;
+    std::string cerr;
+    ok = ok && child_slab.install(codes, &cerr) && child_slab.current() &&
+         child_slab.entry_as<RetI64>(3)() == 455;
+    moved.reset();       // must not unmap parent slab
+    child_slab.reset();  // unmaps child slab
+    ::_exit(ok ? 0 : 1);
+  }
+  if (pid > 0) {
+    int status = -1;
+    (void)::waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(moved.current() && moved.entry_as<RetI64>(3)() == 455);
+  }
+#endif
+#endif
+}
+
 }  // namespace
 
 int main() {
   test_cache();
+  test_exec_slab();
   test_loop();
   test_math();
   test_blas();

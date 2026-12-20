@@ -632,6 +632,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     }
     out = Code();
     out.target = t;
+    out.entry_align = static_cast<uint16_t>(loop_align > 64 ? loop_align : 64);
     out.spills = al.nspilled;
     out.call_cost = al.call_cost;
     out.spill_cost = al.spill_cost;
