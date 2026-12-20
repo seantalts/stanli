@@ -4,6 +4,7 @@ import inspect
 
 import numpy as np
 
+from . import _abi
 from ._output import _fmt
 from ._runtime import (
     SAMPLER_COLUMNS,
@@ -20,6 +21,19 @@ from ._variables import (
     _tuple_leaves,
     _tuple_values,
     _variable_indices,
+)
+
+
+_SUMMARY_COLUMNS = (
+    ("Mean", _abi.STANLI_STAT_MEAN, 4),
+    ("MCSE", _abi.STANLI_STAT_MCSE_MEAN, 4),
+    ("StdDev", _abi.STANLI_STAT_SD, 4),
+    ("5%", _abi.STANLI_STAT_Q5, 4),
+    ("50%", _abi.STANLI_STAT_Q50, 4),
+    ("95%", _abi.STANLI_STAT_Q95, 4),
+    ("ESS_bulk", _abi.STANLI_STAT_ESS_BULK, 0),
+    ("ESS_tail", _abi.STANLI_STAT_ESS_TAIL, 0),
+    ("R_hat", _abi.STANLI_STAT_RHAT, 3),
 )
 
 
@@ -59,14 +73,11 @@ class Summary:
 
     def __str__(self):
         w = max([len("name")] + [len(n) for n in self.names])
-        head = ["Mean", "MCSE", "StdDev", "5%", "50%", "95%", "ESS_bulk",
-                "ESS_tail", "R_hat"]
-        out = ["name".ljust(w) + "".join(h.rjust(11) for h in head)]
+        out = ["name".ljust(w)
+               + "".join(h.rjust(11) for h, _, _ in _SUMMARY_COLUMNS)]
         for i, n in enumerate(self.names):
             r = self.stats[i]
-            cells = [_fmt(r[0]), _fmt(r[1]), _fmt(r[2]), _fmt(r[4]),
-                     _fmt(r[5]), _fmt(r[6]), _fmt(r[7], 0), _fmt(r[8], 0),
-                     _fmt(r[9], 3)]
+            cells = [_fmt(r[idx], prec) for _, idx, prec in _SUMMARY_COLUMNS]
             out.append(n.ljust(w) + "".join(c.rjust(11) for c in cells))
         return "\n".join(out)
 

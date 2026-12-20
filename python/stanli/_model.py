@@ -28,6 +28,7 @@ from ._output import (
     _NativeRun,
     _data_to_json,
     _flush_messages,
+    _mir_has_messages,
     _native_output,
     _print_sample_progress,
     _print_sample_reports,
@@ -66,6 +67,9 @@ from ._runtime import (
     runtime_path,
 )
 from ._variables import _variable_columns, _variables_from_shapes
+
+_byref = ctypes.byref
+_c_double_from_buffer = ctypes.c_double.from_buffer
 
 _PATHFINDER_INIT_DEFAULTS = {
     "num_iterations": 1000,
@@ -124,6 +128,18 @@ def _check_step_size(step_size):
             f"step_size must be a single positive finite number, "
             f"got {step_size!r}")
     return float(step_size)
+
+
+def _init_checked_opts(opts_cls, init_fn, check_fn, **fields):
+    """Allocate, initialize, populate, and validate a C options struct."""
+    opts = opts_cls()
+    init_fn(_byref(opts))
+    for field, value in fields.items():
+        setattr(opts, field, value)
+    err = ctypes.create_string_buffer(4096)
+    if check_fn(_byref(opts), err, len(err)):
+        raise ValueError(err.value.decode())
+    return opts, err
 
 
 def _inv_metric_buffer(inv_metric, metric, chains, n):
@@ -501,10 +517,14 @@ class Model:
                 stan_code, paths, self._label, model_only=True,
                 emit_warnings=False)
         self._source = (mir, _data_to_json(data))
+        self._has_messages = _mir_has_messages(mir)
         self._whitening = None
         self._m = None
         self._err_buf = ctypes.create_string_buffer(4096)
         self._lp_buf = ctypes.c_double()
+        self._lp_ptr = _byref(self._lp_buf)
+        self._guard = _NativeCallGuard(self)
+        self._guard_output = _native_output()
         # Held so that a fork during construction leaves this Model unusable
         # in the child rather than half built.
         with self._lock:
@@ -548,6 +568,27 @@ class Model:
             _warn_caller("\n".join(run.notes))
         return rc
 
+    def _unconstrained_vector(self, value, name, *, finite=False,
+                              msg_prefix=None):
+        """Validate a 1-D real unconstrained vector of length n."""
+        raw = np.asarray(value)
+        n = self.n_unconstrained
+        if raw.ndim != 1:
+            prefix = (msg_prefix
+                      or f"{name} must be a 1-D real array of length {n}")
+            raise ValueError(f"{prefix}, got shape {raw.shape}")
+        if raw.dtype.kind not in ("i", "u", "f"):
+            raise TypeError(
+                f"{name} must contain real numbers, got dtype {raw.dtype}")
+        arr = _as_aligned_f64(raw)
+        if arr.shape != (n,) or (finite and not np.all(np.isfinite(arr))):
+            prefix = (msg_prefix
+                      or f"{name} must be ({n},)"
+                      + (" finite" if finite else "")
+                      + " on the unconstrained scale")
+            raise ValueError(f"{prefix}, got shape {arr.shape}")
+        return arr
+
     def _prepare_inits(self, inits, chains=None, name="init"):
         """(buffer, pointer) for unconstrained starting values.
 
@@ -559,13 +600,10 @@ class Model:
         if inits is None:
             return None, None
         n = self.n_unconstrained
-        arr = _as_aligned_f64(inits)
         if chains is None:
-            if arr.shape != (n,):
-                raise ValueError(
-                    f"{name} must be ({n},) on the unconstrained scale, "
-                    f"got {arr.shape}")
+            arr = self._unconstrained_vector(inits, name)
         else:
+            arr = _as_aligned_f64(inits)
             if arr.ndim == 1:
                 arr = _as_aligned_f64(np.tile(arr, (chains, 1)))
             if arr.shape != (chains, n):
@@ -573,6 +611,30 @@ class Model:
                     f"{name} must be ({chains}, {n}) or ({n},) on the "
                     f"unconstrained scale, got {arr.shape}")
         return arr, (_dptr(arr) if n > 0 else None)
+
+    def _prepare_service(self, opts, seed, *, inits=None, chains=None,
+                         name="init", field="init", show_messages=True):
+        """Prepare the handle, bind optional inits, and return schema."""
+        self._prepare_run(seed, show_messages=show_messages)
+        init_arr, init_ptr = self._prepare_inits(inits, chains, name=name)
+        if init_ptr is not None:
+            setattr(opts, field, init_ptr)
+        names, variables = self._output_schema()
+        return init_arr, names, variables
+
+    def _run_service(self, label, err, call, *, init_arr=None,
+                     show_messages=True, verbose=False):
+        """Run a native service call while pinning init_arr, returning time."""
+        started = time.perf_counter()
+        try:
+            rc = self._run_native(call, verbose=verbose,
+                                  show_messages=show_messages)
+        finally:
+            del init_arr
+        elapsed = time.perf_counter() - started
+        if rc != 0:
+            raise RuntimeError(f"{label} failed: {err.value.decode()}")
+        return elapsed
 
     def _adopt(self, m, seed, threads_per_chain):
         if getattr(self, "_in_native_call", False):
@@ -762,11 +824,15 @@ class Model:
         out._parallel_blas = self._parallel_blas
         out._label = self._label
         out._source = self._source
+        out._has_messages = self._has_messages
         out._whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
                           row_idx.copy(), values.copy(), lowrank)
         out._m = None
         out._err_buf = ctypes.create_string_buffer(4096)
         out._lp_buf = ctypes.c_double()
+        out._lp_ptr = _byref(out._lp_buf)
+        out._guard = _NativeCallGuard(out)
+        out._guard_output = _native_output()
         # Held, as in __init__, so that a fork during the build leaves the
         # new Model unusable in the child rather than half built.
         with out._lock:
@@ -916,25 +982,79 @@ class Model:
     @_one_call_at_a_time
     def log_prob_grad(self, q):
         """log density (jacobian included) and gradient at unconstrained q."""
+        n = self.n_unconstrained
         if not (isinstance(q, np.ndarray) and q.dtype == np.float64
                 and q.flags.c_contiguous and q.flags.aligned):
             q = _as_aligned_f64(q)
-        if q.size != self.n_unconstrained:
+        if q.size != n:
             raise ValueError(f"q has {q.size} elements, model has "
-                             f"{self.n_unconstrained} unconstrained parameters")
+                             f"{n} unconstrained parameters")
+        m = self._m
+        if not m:
+            raise RuntimeError("stanli model handle is no longer valid")
         lp = self._lp_buf
-        grad = np.empty(self.n_unconstrained)
+        lp_ptr = self._lp_ptr
+        grad = np.empty(n)
         err = self._err_buf
-        with self._native_call(), _native_output():
-            status = _lib.stanli_grad_err(self._handle, _dptr(q),
-                                          ctypes.byref(lp), _dptr(grad), err,
-                                          len(err))
+        if n > 0:
+            grad_ptr = _byref(_c_double_from_buffer(grad))
+            q_ptr = (_byref(_c_double_from_buffer(q))
+                     if q.flags.writeable else _dptr(q))
+        else:
+            grad_ptr = None
+            q_ptr = None
+        if self._has_messages:
+            with self._guard, self._guard_output:
+                status = _lib.stanli_grad_err(
+                    m, q_ptr, lp_ptr, grad_ptr, err, len(err))
+        else:
+            with self._guard:
+                status = _lib.stanli_grad_err(
+                    m, q_ptr, lp_ptr, grad_ptr, err, len(err))
         if status != 0:
             # The gradient buffer is uninitialized on failure; never let a
             # caller see it.
             raise RuntimeError(f"{_EVAL_FAILURE[status]}: "
                                f"{err.value.decode(errors='replace')}")
         return lp.value, grad
+
+    @_one_call_at_a_time
+    def log_prob_batch(self, q, *, jacobian=True, n_threads=1):
+        """Log density at each row of an (N, n_unconstrained) array q."""
+        jacobian = _bool_arg("jacobian", jacobian)
+        n_threads = _bounded_c_int("n_threads", n_threads, minimum=1)
+        q = _as_aligned_f64(q)
+        n = self.n_unconstrained
+        if q.ndim != 2 or q.shape[1] != n:
+            raise ValueError(
+                f"q must have shape (N, {n}), got {q.shape}")
+        n_draws = q.shape[0]
+        lp = np.empty(n_draws, dtype=np.float64)
+        if n_draws == 0:
+            return lp
+        m = self._m
+        if not m:
+            raise RuntimeError("stanli model handle is no longer valid")
+        q_ptr = _dptr(q) if n > 0 else None
+        lp_ptr = _byref(_c_double_from_buffer(lp))
+        err = self._err_buf
+        try:
+            self._in_native_call = True
+            if self._has_messages or not jacobian:
+                with self._guard_output:
+                    status = _lib.stanli_log_prob_batch(
+                        m, q_ptr, n_draws, int(jacobian), n_threads,
+                        lp_ptr, None, err, len(err))
+            else:
+                status = _lib.stanli_log_prob_batch(
+                    m, q_ptr, n_draws, int(jacobian), n_threads,
+                    lp_ptr, None, err, len(err))
+        finally:
+            self._in_native_call = False
+        if status != 0:
+            raise RuntimeError(f"{_EVAL_FAILURE[status]}: "
+                               f"{err.value.decode(errors='replace')}")
+        return lp
 
     @_one_call_at_a_time
     def log_prob_hessian(self, q):
@@ -1091,36 +1211,28 @@ class Model:
         per model, when the model has any.
         """
         show_messages = _bool_arg("show_messages", show_messages)
-        opts = _OptimizeOpts()
-        _lib.stanli_optimize_opts_init(ctypes.byref(opts))
         resolved_seed = _resolve_seed(seed)
-        opts.seed = resolved_seed
-        opts.iter = _int_arg("iter", iter)
-        opts.jacobian = int(bool(jacobian))
-        opts.init_radius = _real_arg("init_radius", init_radius)
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_optimize_opts_check(ctypes.byref(opts), err, len(err)):
-            raise ValueError(err.value.decode())
+        opts, err = _init_checked_opts(
+            _OptimizeOpts, _lib.stanli_optimize_opts_init,
+            _lib.stanli_optimize_opts_check,
+            seed=resolved_seed,
+            iter=_int_arg("iter", iter),
+            jacobian=int(bool(jacobian)),
+            init_radius=_real_arg("init_radius", init_radius))
         if init is not None:
             _reject_named_start("init", init)
-        self._prepare_run(opts.seed, show_messages=show_messages)
-        init_arr, init_ptr = self._prepare_inits(init)
-        if init_ptr is not None:
-            opts.init = init_ptr
+        init_arr, names, variables = self._prepare_service(
+            opts, opts.seed, inits=init, show_messages=show_messages)
 
-        names, variables = self._output_schema()
         q = np.empty(self.n_unconstrained)
         vals = np.empty(len(names))
         lp = ctypes.c_double()
-        rc = self._run_native(
+        self._run_service(
+            "optimize", err,
             lambda m, run: _lib.stanli_optimize_with_poll(
-                m, ctypes.byref(opts), _dptr(q), _dptr(vals),
-                ctypes.byref(lp), run.poll, None,
-                ctypes.byref(run.interrupted), err, len(err)),
-            show_messages=show_messages)
-        del init_arr
-        if rc != 0:
-            raise RuntimeError(f"optimize failed: {err.value.decode()}")
+                m, _byref(opts), _dptr(q), _dptr(vals), _byref(lp),
+                run.poll, None, _byref(run.interrupted), err, len(err)),
+            init_arr=init_arr, show_messages=show_messages)
         out = OptimizeResult({n: vals[i] for i, n in enumerate(names)},
                              variables)
         out.unconstrained = q
@@ -1147,6 +1259,122 @@ class Model:
                 f"instead.",
                 DeprecationWarning)
         return threads_per_chain
+
+    def _sample_fixed_param(self, given, *, chains, seed, warmup, samples,
+                            delta, max_depth, thin, save_warmup, inits,
+                            init_radius, parallel_chains, refresh,
+                            show_messages, threads_per_chain,
+                            pathfinder_init, continue_from, chain_id):
+        """Validate and dispatch sample(fixed_param=True)."""
+        _bool_arg("save_warmup", save_warmup)
+        if continue_from is not None:
+            raise ValueError(
+                "continue_from does not apply with fixed_param=True")
+        if pathfinder_init is not None:
+            raise ValueError(
+                "pathfinder_init does not apply with fixed_param=True")
+        warmup = _int_arg("warmup", warmup)
+        if warmup < 0:
+            raise ValueError("warmup must be >= 0")
+        delta = _real_arg("delta", delta)
+        if not (0.0 < delta < 1.0):
+            raise ValueError("delta must be between 0 and 1")
+        max_depth = _int_arg("max_depth", max_depth)
+        if max_depth < 1:
+            raise ValueError("max_depth must be >= 1")
+        if parallel_chains is not None:
+            if _int_arg("parallel_chains", parallel_chains) < 1:
+                raise ValueError("parallel_chains must be an integer >= 1")
+        # warmup=0 is CmdStan's idiom for a run without warmup, so it
+        # passes alongside the default.
+        if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
+               and not (name == "warmup" and warmup == 0)
+               for name in _NUTS_ONLY):
+            raise ValueError(
+                "warmup, delta, max_depth, metric, inv_metric, step_size, "
+                "adapt_engaged, adapt_metric and save_warmup do not apply "
+                "with fixed_param=True")
+        resolved_seed = _resolve_seed(seed)
+        threads_per_chain = self._sample_threads_per_chain(threads_per_chain)
+        if threads_per_chain != self.threads_per_chain:
+            self._prepare_run(resolved_seed, threads_per_chain,
+                              show_messages=show_messages)
+        return self.fixed_param(
+            chains=chains, seed=resolved_seed, samples=samples, thin=thin,
+            inits=inits, init_radius=init_radius, chain_id=chain_id,
+            refresh=refresh, show_messages=show_messages)
+
+    def _prepare_sample_inits(self, opts, err, inits, pathfinder_init,
+                              show_messages):
+        """Populate opts.inits from Pathfinder or user values; keep buffer."""
+        if inits is not None and pathfinder_init is not None:
+            raise ValueError(
+                "inits and pathfinder_init are mutually exclusive")
+        if pathfinder_init is not None:
+            pf = _pathfinder_init_options(pathfinder_init)
+            init_arr = np.empty((opts.chains, self.n_unconstrained))
+            rc = self._run_native(
+                lambda m, run: _lib.stanli_pathfinder_inits_with_poll(
+                    m, opts.seed, opts.chain_id, opts.chains,
+                    pf["num_iterations"], pf["num_elbo_draws"],
+                    pf["history_size"], pf["init_radius"], _dptr(init_arr),
+                    _abi.stanli_path_cb(), None, run.poll, None,
+                    _byref(run.interrupted), err, len(err)),
+                show_messages=show_messages)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Pathfinder initialization failed: {err.value.decode()}")
+            opts.inits = _dptr(init_arr)
+            return init_arr
+        if inits is not None:
+            init_arr, init_ptr = self._prepare_inits(
+                inits, opts.chains, name="inits")
+            if init_ptr is not None:
+                opts.inits = init_ptr
+            return init_arr
+        return None
+
+    def _prepare_metric_opts(self, chains, metric, step_size_value,
+                             adapt_engaged, adapt_metric, inv_metric):
+        """Initialize _MetricOpts and allocate adapted/input metric buffers."""
+        metric_opts = _MetricOpts()
+        _lib.stanli_metric_opts_init(_byref(metric_opts))
+        metric_opts.metric = _METRICS[metric]
+        metric_opts.step_size = step_size_value
+        metric_opts.adapt_engaged = 1 if adapt_engaged else 0
+        metric_opts.adapt_metric = 1 if adapt_metric else 0
+        inv_metric_arr = None
+        if inv_metric is not None:
+            inv_metric_arr = _inv_metric_buffer(
+                inv_metric, metric, chains, self.n_unconstrained)
+            metric_opts.inv_metric = _dptr(inv_metric_arr)
+        adapted_step = np.full(chains, np.nan)
+        metric_opts.adapted_step_size = _dptr(adapted_step)
+        adapted_inv = None
+        if metric != "unit_e":
+            width = self.n_unconstrained * (
+                self.n_unconstrained if metric == "dense_e" else 1)
+            adapted_inv = np.full((chains, width), np.nan)
+            metric_opts.adapted_inv_metric = _dptr(adapted_inv)
+        return metric_opts, inv_metric_arr, adapted_step, adapted_inv
+
+    def _prepare_resume_buffers(self, opts, resume_in):
+        """Bind resume input/output buffers on opts and keep them alive."""
+        pinned = None
+        if resume_in is not None:
+            resume_bufs = [(ctypes.c_char * len(r)).from_buffer_copy(r)
+                           for r in resume_in]
+            resume_ptrs = (ctypes.c_void_p * opts.chains)(
+                *[ctypes.addressof(b) for b in resume_bufs])
+            resume_lens = (ctypes.c_size_t * opts.chains)(
+                *[len(r) for r in resume_in])
+            opts.resume_in = resume_ptrs
+            opts.resume_in_len = resume_lens
+            pinned = (resume_bufs, resume_ptrs, resume_lens)
+        record_size = _lib.stanli_resume_size(self._handle)
+        resume_out = (ctypes.c_char * (opts.chains * record_size))()
+        opts.resume_out = ctypes.addressof(resume_out)
+        return pinned, record_size, resume_out
 
     @_one_call_at_a_time
     def sample(self, *, chains=4, seed=None, warmup=1000, samples=1000,
@@ -1254,46 +1482,15 @@ class Model:
                 f"metric must be one of {', '.join(_METRICS)}, got {metric!r}")
         step_size_value = _check_step_size(step_size)
         if fixed_param:
-            save_warmup = _bool_arg("save_warmup", save_warmup)
-            if continue_from is not None:
-                raise ValueError(
-                    "continue_from does not apply with fixed_param=True")
-            if pathfinder_init is not None:
-                raise ValueError(
-                    "pathfinder_init does not apply with fixed_param=True")
-            warmup = _int_arg("warmup", warmup)
-            if warmup < 0:
-                raise ValueError("warmup must be >= 0")
-            delta = _real_arg("delta", delta)
-            if not (0.0 < delta < 1.0):
-                raise ValueError("delta must be between 0 and 1")
-            max_depth = _int_arg("max_depth", max_depth)
-            if max_depth < 1:
-                raise ValueError("max_depth must be >= 1")
-            if parallel_chains is not None:
-                pc = _int_arg("parallel_chains", parallel_chains)
-                if pc < 1:
-                    raise ValueError("parallel_chains must be an integer >= 1")
-            given = locals()
-            # warmup=0 is CmdStan's idiom for a run without warmup, so it
-            # passes alongside the default.
-            if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
-                   and not (name == "warmup" and warmup == 0)
-                   for name in _NUTS_ONLY):
-                raise ValueError(
-                    "warmup, delta, max_depth, metric, inv_metric, step_size, "
-                    "adapt_engaged, adapt_metric and save_warmup do not apply "
-                    "with fixed_param=True")
-            resolved_seed = _resolve_seed(seed)
-            threads_per_chain = self._sample_threads_per_chain(
-                threads_per_chain)
-            if threads_per_chain != self.threads_per_chain:
-                self._prepare_run(resolved_seed, threads_per_chain,
-                                  show_messages=show_messages)
-            return self.fixed_param(
-                chains=chains, seed=resolved_seed, samples=samples, thin=thin,
-                inits=inits, init_radius=init_radius, chain_id=chain_id,
-                refresh=refresh, show_messages=show_messages)
+            return self._sample_fixed_param(
+                locals(), chains=chains, seed=seed, warmup=warmup,
+                samples=samples, delta=delta, max_depth=max_depth, thin=thin,
+                save_warmup=save_warmup, inits=inits, init_radius=init_radius,
+                parallel_chains=parallel_chains, refresh=refresh,
+                show_messages=show_messages,
+                threads_per_chain=threads_per_chain,
+                pathfinder_init=pathfinder_init, continue_from=continue_from,
+                chain_id=chain_id)
         resume_in = None
         if continue_from is not None:
             resume_in = _continue_settings(continue_from, locals())
@@ -1309,101 +1506,46 @@ class Model:
         if inits is not None:
             _reject_named_start("inits", inits)
         refresh = _bounded_c_int("refresh", refresh, minimum=0)
-
-        opts = _SampleOpts()
-        _lib.stanli_sample_opts_init(ctypes.byref(opts))
-        opts.seed = seed
-        opts.chain_id = _int_arg("chain_id", chain_id)
-        opts.chains = _int_arg("chains", chains)
-        opts.warmup = _int_arg("warmup", warmup)
+        chains_val = _int_arg("chains", chains)
+        warmup_val = _int_arg("warmup", warmup)
         if adapt_engaged is None:
-            adapt_engaged = opts.warmup != 0
-        opts.samples = _int_arg("samples", samples)
-        opts.thin = _int_arg("thin", thin)
-        opts.delta = _real_arg("delta", delta)
-        opts.max_depth = _int_arg("max_depth", max_depth)
-        opts.save_warmup = 1 if save_warmup else 0
-        opts.init_radius = _real_arg("init_radius", init_radius)
+            adapt_engaged = warmup_val != 0
         if parallel_chains is None:
-            parallel_chains = min(max(opts.chains, 1), os.cpu_count() or 1)
+            parallel_chains = min(max(chains_val, 1), os.cpu_count() or 1)
         parallel_chains = _int_arg("parallel_chains", parallel_chains)
         if parallel_chains < 1:
             raise ValueError("parallel_chains must be an integer >= 1")
-        opts.num_threads = parallel_chains
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_sample_opts_check(ctypes.byref(opts), err, len(err)):
-            raise ValueError(err.value.decode())
+        opts, err = _init_checked_opts(
+            _SampleOpts, _lib.stanli_sample_opts_init,
+            _lib.stanli_sample_opts_check,
+            seed=seed,
+            chain_id=_int_arg("chain_id", chain_id),
+            chains=chains_val,
+            warmup=warmup_val,
+            samples=_int_arg("samples", samples),
+            thin=_int_arg("thin", thin),
+            delta=_real_arg("delta", delta),
+            max_depth=_int_arg("max_depth", max_depth),
+            save_warmup=1 if save_warmup else 0,
+            init_radius=_real_arg("init_radius", init_radius),
+            num_threads=parallel_chains)
         self._prepare_run(seed, threads_per_chain, show_messages=show_messages)
 
-        # Held in a local until sample_multi returns: opts.inits borrows
-        # this buffer, so letting it fall out of scope would hand the
-        # sampler freed memory.
-        init_arr = None
-        if inits is not None and pathfinder_init is not None:
-            raise ValueError("inits and pathfinder_init are mutually exclusive")
-        if pathfinder_init is not None:
-            pf = _pathfinder_init_options(pathfinder_init)
-            init_arr = np.empty((opts.chains, self.n_unconstrained))
-            err = ctypes.create_string_buffer(4096)
-            rc = self._run_native(
-                lambda m, run: _lib.stanli_pathfinder_inits_with_poll(
-                    m, opts.seed, opts.chain_id, opts.chains,
-                    pf["num_iterations"], pf["num_elbo_draws"],
-                    pf["history_size"], pf["init_radius"], _dptr(init_arr),
-                    _abi.stanli_path_cb(), None, run.poll, None,
-                    ctypes.byref(run.interrupted), err, len(err)),
-                show_messages=show_messages)
-            if rc != 0:
-                raise RuntimeError(
-                    f"Pathfinder initialization failed: {err.value.decode()}")
-            opts.inits = _dptr(init_arr)
-        elif inits is not None:
-            init_arr, init_ptr = self._prepare_inits(
-                inits, opts.chains, name="inits")
-            if init_ptr is not None:
-                opts.inits = init_ptr
+        # Held until stanli_sample_multi_metric returns: opts borrows them.
+        init_arr = self._prepare_sample_inits(
+            opts, err, inits, pathfinder_init, show_messages)
+        metric_opts, inv_metric_arr, adapted_step, adapted_inv = (
+            self._prepare_metric_opts(
+                opts.chains, metric, step_size_value,
+                adapt_engaged, adapt_metric, inv_metric))
+        resume_pinned, record_size, resume_out = self._prepare_resume_buffers(
+            opts, resume_in)
 
-        metric_opts = _MetricOpts()
-        _lib.stanli_metric_opts_init(ctypes.byref(metric_opts))
-        metric_opts.metric = _METRICS[metric]
-        metric_opts.step_size = step_size_value
-        metric_opts.adapt_engaged = 1 if adapt_engaged else 0
-        metric_opts.adapt_metric = 1 if adapt_metric else 0
-        inv_metric_arr = None
-        if inv_metric is not None:
-            inv_metric_arr = _inv_metric_buffer(
-                inv_metric, metric, opts.chains, self.n_unconstrained)
-            metric_opts.inv_metric = _dptr(inv_metric_arr)
-        adapted_step = np.full(opts.chains, np.nan)
-        metric_opts.adapted_step_size = _dptr(adapted_step)
-        adapted_inv = None
-        if metric != "unit_e":
-            width = self.n_unconstrained * (
-                self.n_unconstrained if metric == "dense_e" else 1)
-            adapted_inv = np.full((opts.chains, width), np.nan)
-            metric_opts.adapted_inv_metric = _dptr(adapted_inv)
-
-        # Locals until the end of the call: opts borrows them.
-        resume_bufs = resume_ptrs = resume_lens = None
-        if resume_in is not None:
-            resume_bufs = [(ctypes.c_char * len(r)).from_buffer_copy(r)
-                           for r in resume_in]
-            resume_ptrs = (ctypes.c_void_p * opts.chains)(
-                *[ctypes.addressof(b) for b in resume_bufs])
-            resume_lens = (ctypes.c_size_t * opts.chains)(
-                *[len(r) for r in resume_in])
-            opts.resume_in = resume_ptrs
-            opts.resume_in_len = resume_lens
-        record_size = _lib.stanli_resume_size(self._handle)
-        resume_out = (ctypes.c_char * (opts.chains * record_size))()
-        opts.resume_out = ctypes.addressof(resume_out)
-
-        n_stored = _lib.stanli_n_stored_draws(ctypes.byref(opts))
+        n_stored = _lib.stanli_n_stored_draws(_byref(opts))
         stats = np.empty((opts.chains, n_stored, _N_SAMPLER_COLS))
         names, variables = self._output_schema()
         out = np.empty((opts.chains, n_stored, len(names)))
         reports = (_SampleReport * opts.chains)()
-        err = ctypes.create_string_buffer(4096)
 
         def progress(chain_id, iteration, total, is_warmup, n_divergent,
                      n_max_treedepth, _user):
@@ -1413,20 +1555,19 @@ class Model:
                                    opts.max_depth)
 
         def run_sampler(m, run):
-            # A typed null function pointer: ctypes does not accept Python
-            # None for a CFUNCTYPE argtype. The callback object stays in this
-            # frame until the sampler returns; ctypes callbacks are raw
-            # function pointers, so collecting it early would leave the
-            # sampler calling freed memory.
+            # Keep the callback object in this frame until the sampler returns;
+            # ctypes does not accept None for a CFUNCTYPE argtype.
             progress_cb = (_SampleProgressCallback(run.guarded(progress))
                            if refresh else _SampleProgressCallback())
             return _lib.stanli_sample_multi_metric(
-                m, ctypes.byref(opts), ctypes.byref(metric_opts), refresh,
-                None, _dptr(stats), _dptr(out), progress_cb, None, run.poll,
-                None, ctypes.byref(run.interrupted), reports, err, len(err))
+                m, _byref(opts), _byref(metric_opts), refresh, None,
+                _dptr(stats), _dptr(out), progress_cb, None, run.poll, None,
+                _byref(run.interrupted), reports, err, len(err))
 
-        failed = self._run_native(run_sampler, show_messages=show_messages)
-        del init_arr, inv_metric_arr
+        try:
+            failed = self._run_native(run_sampler, show_messages=show_messages)
+        finally:
+            del init_arr, inv_metric_arr, resume_pinned
         if failed < 0:
             raise RuntimeError(err.value.decode())
         if failed:
@@ -1452,7 +1593,6 @@ class Model:
         if refresh:
             _print_sample_reports(reports, first_chain,
                                   _sampling_warnings(opts, reports, stats))
-        del resume_bufs, resume_ptrs, resume_lens
         if continue_from is not None:
             return _continued_fit(continue_from, fit)
         return fit
@@ -1478,39 +1618,30 @@ class Model:
         if inits is not None:
             _reject_named_start("inits", inits)
 
-        opts = _FixedParamOpts()
-        _lib.stanli_fixed_param_opts_init(ctypes.byref(opts))
-        opts.seed = resolved_seed
-        opts.chains = _int_arg("chains", chains)
-        opts.chain_id = _int_arg("chain_id", chain_id)
-        opts.samples = _int_arg("samples", samples)
-        opts.thin = _int_arg("thin", thin)
-        opts.init_radius = _real_arg("init_radius", init_radius)
-        opts.refresh = refresh
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_fixed_param_opts_check(ctypes.byref(opts), err,
-                                              len(err)):
-            raise ValueError(err.value.decode())
-        self._prepare_run(resolved_seed, show_messages=show_messages)
+        opts, err = _init_checked_opts(
+            _FixedParamOpts, _lib.stanli_fixed_param_opts_init,
+            _lib.stanli_fixed_param_opts_check,
+            seed=resolved_seed,
+            chains=_int_arg("chains", chains),
+            chain_id=_int_arg("chain_id", chain_id),
+            samples=_int_arg("samples", samples),
+            thin=_int_arg("thin", thin),
+            init_radius=_real_arg("init_radius", init_radius),
+            refresh=refresh)
+        init_arr, names, variables = self._prepare_service(
+            opts, resolved_seed, inits=inits, chains=opts.chains,
+            name="inits", field="inits", show_messages=show_messages)
 
-        init_arr, init_ptr = self._prepare_inits(inits, opts.chains,
-                                                 name="inits")
-        if init_ptr is not None:
-            opts.inits = init_ptr
-
-        n_draws = int(_lib.stanli_fixed_param_n_draws(ctypes.byref(opts)))
-        names, variables = self._output_schema()
+        n_draws = int(_lib.stanli_fixed_param_n_draws(_byref(opts)))
         out = np.empty((opts.chains, n_draws, len(names)), dtype=np.float64)
         seconds = np.zeros(opts.chains, dtype=np.float64)
-        rc = self._run_native(
+        self._run_service(
+            "fixed_param", err,
             lambda m, run: _lib.stanli_fixed_param(
-                m, ctypes.byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
-                None, run.poll, None, ctypes.byref(run.interrupted), err,
-                len(err)),
-            verbose=opts.refresh > 0, show_messages=show_messages)
-        del init_arr
-        if rc != 0:
-            raise RuntimeError(f"fixed_param failed: {err.value.decode()}")
+                m, _byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
+                None, run.poll, None, _byref(run.interrupted), err, len(err)),
+            init_arr=init_arr, verbose=opts.refresh > 0,
+            show_messages=show_messages)
 
         stats = np.zeros((opts.chains, n_draws, 2), dtype=np.float64)
         return self._service_fit(
@@ -1553,16 +1684,14 @@ class Model:
         refresh = _bounded_c_int("refresh", refresh, minimum=0)
         resolved_seed = _resolve_seed(seed)
 
-        opts = _LaplaceOpts()
-        _lib.stanli_laplace_opts_init(ctypes.byref(opts))
-        opts.seed = resolved_seed
-        opts.draws = _int_arg("draws", draws)
-        opts.jacobian = 1 if jacobian else 0
-        opts.calculate_lp = 1 if calculate_lp else 0
-        opts.refresh = refresh
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_laplace_opts_check(ctypes.byref(opts), err, len(err)):
-            raise ValueError(err.value.decode())
+        opts, err = _init_checked_opts(
+            _LaplaceOpts, _lib.stanli_laplace_opts_init,
+            _lib.stanli_laplace_opts_check,
+            seed=resolved_seed,
+            draws=_int_arg("draws", draws),
+            jacobian=1 if jacobian else 0,
+            calculate_lp=1 if calculate_lp else 0,
+            refresh=refresh)
 
         if mode is None:
             mode = self.optimize(seed=resolved_seed, iter=iter,
@@ -1577,38 +1706,27 @@ class Model:
                 raise ValueError(
                     f"mode was found with jacobian={mode.jacobian}; pass "
                     f"the same jacobian to laplace()")
-            raw_mode = np.asarray(mode.unconstrained)
+            raw_mode = mode.unconstrained
         else:
             _reject_named_start("mode", mode)
-            raw_mode = np.asarray(mode)
-        if raw_mode.ndim != 1:
-            raise ValueError(
-                f"mode must be an OptimizeResult or 1-D real array of "
-                f"length {self.n_unconstrained}, got shape {raw_mode.shape}")
-        if raw_mode.dtype.kind not in ("i", "u", "f"):
-            raise TypeError(
-                f"mode must contain real numbers, got dtype {raw_mode.dtype}")
-        q_mode = _as_aligned_f64(raw_mode)
-        n = self.n_unconstrained
-        if q_mode.shape != (n,) or not np.all(np.isfinite(q_mode)):
-            raise ValueError(
-                f"mode must be an OptimizeResult or ({n},) finite "
-                f"unconstrained values, got shape {q_mode.shape}")
+            raw_mode = mode
+        q_mode = self._unconstrained_vector(
+            raw_mode, "mode", finite=True,
+            msg_prefix=(f"mode must be an OptimizeResult or "
+                        f"({self.n_unconstrained},) finite unconstrained "
+                        f"values"))
 
         names, variables = self._output_schema()
         out = np.empty((1, opts.draws, len(names)), dtype=np.float64)
         lp = np.empty(opts.draws, dtype=np.float64)
         lp_approx = np.empty(opts.draws, dtype=np.float64)
-        started = time.perf_counter()
-        rc = self._run_native(
+        elapsed = self._run_service(
+            "laplace", err,
             lambda m, run: _lib.stanli_laplace_sample(
-                m, ctypes.byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
+                m, _byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
                 _dptr(lp_approx), run.log_cb, None, run.poll, None,
-                ctypes.byref(run.interrupted), err, len(err)),
+                _byref(run.interrupted), err, len(err)),
             verbose=opts.refresh > 0, show_messages=show_messages)
-        elapsed = time.perf_counter() - started
-        if rc != 0:
-            raise RuntimeError(f"laplace failed: {err.value.decode()}")
 
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
         return self._service_fit(
@@ -1645,61 +1763,52 @@ class Model:
         if init is not None:
             _reject_named_start("init", init)
 
-        opts = _PathfinderOpts()
-        _lib.stanli_pathfinder_opts_init(ctypes.byref(opts))
-        opts.seed = resolved_seed
-        opts.chain_id = _int_arg("chain_id", chain_id)
-        opts.num_paths = _int_arg("num_paths", num_paths)
-        opts.num_draws = _int_arg("draws", draws)
-        opts.num_psis_draws = opts.num_draws
-        opts.num_elbo_draws = _int_arg("num_elbo_draws", num_elbo_draws)
-        opts.max_lbfgs_iters = _int_arg("max_lbfgs_iters", max_lbfgs_iters)
-        opts.history_size = _int_arg("history_size", history_size)
-        opts.init_alpha = _real_arg("init_alpha", init_alpha)
-        opts.tol_obj = _real_arg("tol_obj", tol_obj)
-        opts.tol_rel_obj = _real_arg("tol_rel_obj", tol_rel_obj)
-        opts.tol_grad = _real_arg("tol_grad", tol_grad)
-        opts.tol_rel_grad = _real_arg("tol_rel_grad", tol_rel_grad)
-        opts.tol_param = _real_arg("tol_param", tol_param)
-        opts.init_radius = _real_arg("init_radius", init_radius)
-        opts.psis_resample = 1
-        opts.calculate_lp = 1 if calculate_lp else 0
-        opts.refresh = refresh
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_pathfinder_opts_check(ctypes.byref(opts), err,
-                                             len(err)):
-            raise ValueError(err.value.decode())
+        num_draws = _int_arg("draws", draws)
+        opts, err = _init_checked_opts(
+            _PathfinderOpts, _lib.stanli_pathfinder_opts_init,
+            _lib.stanli_pathfinder_opts_check,
+            seed=resolved_seed,
+            chain_id=_int_arg("chain_id", chain_id),
+            num_paths=_int_arg("num_paths", num_paths),
+            num_draws=num_draws,
+            num_psis_draws=num_draws,
+            num_elbo_draws=_int_arg("num_elbo_draws", num_elbo_draws),
+            max_lbfgs_iters=_int_arg("max_lbfgs_iters", max_lbfgs_iters),
+            history_size=_int_arg("history_size", history_size),
+            init_alpha=_real_arg("init_alpha", init_alpha),
+            tol_obj=_real_arg("tol_obj", tol_obj),
+            tol_rel_obj=_real_arg("tol_rel_obj", tol_rel_obj),
+            tol_grad=_real_arg("tol_grad", tol_grad),
+            tol_rel_grad=_real_arg("tol_rel_grad", tol_rel_grad),
+            tol_param=_real_arg("tol_param", tol_param),
+            init_radius=_real_arg("init_radius", init_radius),
+            psis_resample=1,
+            calculate_lp=1 if calculate_lp else 0,
+            refresh=refresh)
         if opts.num_paths != 1:
             raise ValueError(
                 "multi-path Pathfinder is not available in this version: "
                 "Stan 2.40's multi-path service reads past the end of an "
                 "array while resampling. Use num_paths=1 for single-path "
                 "Pathfinder.")
-        self._prepare_run(resolved_seed, show_messages=show_messages)
+        init_arr, names, variables = self._prepare_service(
+            opts, resolved_seed, inits=init, field="inits",
+            show_messages=show_messages)
 
-        init_arr, init_ptr = self._prepare_inits(init)
-        if init_ptr is not None:
-            opts.inits = init_ptr
-
-        max_draws = int(_lib.stanli_pathfinder_max_draws(ctypes.byref(opts)))
-        names, variables = self._output_schema()
+        max_draws = int(_lib.stanli_pathfinder_max_draws(_byref(opts)))
         vals = np.empty((max_draws, len(names)), dtype=np.float64)
         lp = np.empty(max_draws, dtype=np.float64)
         lp_approx = np.empty(max_draws, dtype=np.float64)
         path = np.empty(max_draws, dtype=np.float64)
         n_draws = ctypes.c_int64(0)
-        started = time.perf_counter()
-        rc = self._run_native(
+        elapsed = self._run_service(
+            "pathfinder", err,
             lambda m, run: _lib.stanli_pathfinder(
-                m, ctypes.byref(opts), _dptr(vals), _dptr(lp),
-                _dptr(lp_approx), _dptr(path), ctypes.byref(n_draws),
-                run.log_cb, None, run.poll, None,
-                ctypes.byref(run.interrupted), err, len(err)),
-            verbose=opts.refresh > 0, show_messages=show_messages)
-        elapsed = time.perf_counter() - started
-        del init_arr
-        if rc != 0:
-            raise RuntimeError(f"pathfinder failed: {err.value.decode()}")
+                m, _byref(opts), _dptr(vals), _dptr(lp), _dptr(lp_approx),
+                _dptr(path), _byref(n_draws), run.log_cb, None, run.poll,
+                None, _byref(run.interrupted), err, len(err)),
+            init_arr=init_arr, verbose=opts.refresh > 0,
+            show_messages=show_messages)
 
         k = int(n_draws.value)
         out = np.ascontiguousarray(vals[:k])[None, :, :]
@@ -1735,55 +1844,46 @@ class Model:
         if init is not None:
             _reject_named_start("init", init)
 
-        opts = _VariationalOpts()
-        _lib.stanli_variational_opts_init(ctypes.byref(opts))
-        opts.seed = resolved_seed
-        opts.chain_id = _int_arg("chain_id", chain_id)
-        opts.algorithm = (_ADVI_MEANFIELD if algorithm == "meanfield"
-                          else _ADVI_FULLRANK)
-        opts.iter = _int_arg("iter", iter)
-        opts.grad_samples = _int_arg("grad_samples", grad_samples)
-        opts.elbo_samples = _int_arg("elbo_samples", elbo_samples)
-        opts.eta = _real_arg("eta", eta)
-        opts.adapt_engaged = 1 if adapt_engaged else 0
-        opts.adapt_iter = _int_arg("adapt_iter", adapt_iter)
-        opts.tol_rel_obj = _real_arg("tol_rel_obj", tol_rel_obj)
-        opts.eval_elbo = _int_arg("eval_elbo", eval_elbo)
-        opts.output_samples = _int_arg("draws", draws)
-        opts.init_radius = _real_arg("init_radius", init_radius)
-        err = ctypes.create_string_buffer(4096)
-        if _lib.stanli_variational_opts_check(ctypes.byref(opts), err,
-                                              len(err)):
-            raise ValueError(err.value.decode())
-        self._prepare_run(resolved_seed, show_messages=show_messages)
+        opts, err = _init_checked_opts(
+            _VariationalOpts, _lib.stanli_variational_opts_init,
+            _lib.stanli_variational_opts_check,
+            seed=resolved_seed,
+            chain_id=_int_arg("chain_id", chain_id),
+            algorithm=(_ADVI_MEANFIELD if algorithm == "meanfield"
+                       else _ADVI_FULLRANK),
+            iter=_int_arg("iter", iter),
+            grad_samples=_int_arg("grad_samples", grad_samples),
+            elbo_samples=_int_arg("elbo_samples", elbo_samples),
+            eta=_real_arg("eta", eta),
+            adapt_engaged=1 if adapt_engaged else 0,
+            adapt_iter=_int_arg("adapt_iter", adapt_iter),
+            tol_rel_obj=_real_arg("tol_rel_obj", tol_rel_obj),
+            eval_elbo=_int_arg("eval_elbo", eval_elbo),
+            output_samples=_int_arg("draws", draws),
+            init_radius=_real_arg("init_radius", init_radius))
+        init_arr, names, variables = self._prepare_service(
+            opts, resolved_seed, inits=init, show_messages=show_messages)
 
-        init_arr, init_ptr = self._prepare_inits(init)
-        if init_ptr is not None:
-            opts.init = init_ptr
-
-        names, variables = self._output_schema()
         mean_buf = np.empty(len(names), dtype=np.float64)
         out = np.empty((1, opts.output_samples, len(names)), dtype=np.float64)
         lp = np.empty(opts.output_samples, dtype=np.float64)
         lp_approx = np.empty(opts.output_samples, dtype=np.float64)
-        started = time.perf_counter()
-        rc = self._run_native(
+        elapsed = self._run_service(
+            "variational", err,
             lambda m, run: _lib.stanli_variational(
-                m, ctypes.byref(opts), _dptr(mean_buf), _dptr(out),
-                _dptr(lp), _dptr(lp_approx), run.log_cb, None, run.poll,
-                None, ctypes.byref(run.interrupted), err, len(err)),
-            verbose=refresh > 0, show_messages=show_messages)
-        elapsed = time.perf_counter() - started
-        del init_arr
-        if rc != 0:
-            raise RuntimeError(f"variational failed: {err.value.decode()}")
+                m, _byref(opts), _dptr(mean_buf), _dptr(out), _dptr(lp),
+                _dptr(lp_approx), run.log_cb, None, run.poll, None,
+                _byref(run.interrupted), err, len(err)),
+            init_arr=init_arr, verbose=refresh > 0,
+            show_messages=show_messages)
 
-        mean_dict = {n: float(mean_buf[i]) for i, n in enumerate(names)}
+        mean_result = OptimizeResult(
+            {n: float(mean_buf[i]) for i, n in enumerate(names)}, variables)
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
         return self._service_fit(
             names, variables, out, stats, resolved_seed, algorithm=algorithm,
             sampler_columns=("lp__", "lp_approx__"),
-            sampling_seconds=[elapsed], mean=mean_dict)
+            sampling_seconds=[elapsed], mean=mean_result)
 
 
 _SAMPLE_DEFAULTS = {
