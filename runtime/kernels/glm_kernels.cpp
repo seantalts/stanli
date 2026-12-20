@@ -621,19 +621,9 @@ using GlmCArr = Eigen::Map<const GlmArr>;
 // this kernel (blas::prefers_direct_normal_glm).
 bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
                       int64_t rows, int64_t cols, bool row_x) {
-#ifdef STANLI_ACCELERATE
-  const blas::Thresholds& t = blas::thresholds();
   return !row_x && !mode.is_active(0) && !mode.is_active(1) &&
          mode.is_active(3) && ctx.in[1].len == rows * cols &&
-         rows >= t.glm_min_rows && cols >= t.glm_min_cols && blas::active();
-#else
-  (void)ctx;
-  (void)mode;
-  (void)rows;
-  (void)cols;
-  (void)row_x;
-  return false;
-#endif
+         dense_blas::use_glm_gemv(rows, cols);
 }
 
 template <typename F>
@@ -726,10 +716,8 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
           y_scaled = (y_v - xb - alpha_v) * inv_sigma;
         } else {
           if (blas_path) {
-#ifdef STANLI_ACCELERATE
-            blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
-                       y_scaled.data());
-#endif
+            dense_blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
+                             y_scaled.data());
           } else {
             y_scaled.matrix().noalias() = GlmCMat(x.data, N, cols) * beta_v;
           }
@@ -763,10 +751,8 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
             mu_derivative.sum() *
             Eigen::Map<const Eigen::RowVectorXd>(x.data, cols);
       } else if (blas_path) {
-#ifdef STANLI_ACCELERATE
-        blas::gemv(true, N, cols, 1.0, x.data, N, mu_derivative.data(), 0.0,
-                   d_beta);
-#endif
+        dense_blas::gemv(true, N, cols, 1.0, x.data, N, mu_derivative.data(),
+                         0.0, d_beta);
       } else {
         Eigen::Map<Eigen::RowVectorXd>(d_beta, cols).noalias() =
             mu_derivative.transpose() * GlmCMat(x.data, N, cols);

@@ -2,7 +2,6 @@
 // matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
-#include <stanli/jit_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stan/math/prim/err/throw_domain_error.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
@@ -125,23 +124,26 @@ double mn_single_fwd(KernelCtx& ctx) {
   stan::math::check_symmetric(function, "Covariance matrix", sigma);
   if (n <= 4) return mn_single_fwd_stack<4>(ctx, n, propto, mask, record);
   if (n <= 8) return mn_single_fwd_stack<8>(ctx, n, propto, mask, record);
-#ifdef STANLI_ACCELERATE
-  // For an active covariance above the BLAS threshold, compute the inverse via
-  // LAPACK dpotrf + dpotri when the matrix is well-conditioned enough that
-  // Stan Math's LDLT check would also accept it; otherwise fall through to the
-  // LDLT path for Stan Math's exact result and error message.
-  if ((mask & 4u) && !mode.elementwise &&
-      n >= blas::thresholds().mn_cov_min_n && blas::active()) {
+  // For an active covariance above the dense BLAS threshold, compute the
+  // inverse via potrf + spd_inverse_from_chol (dpotri on Accelerate,
+  // scratch-backed trsm + syrk on jit_blas) when the matrix is well-conditioned
+  // enough that Stan Math's LDLT check would also accept it; otherwise fall
+  // through to the LDLT path for Stan Math's exact result and error message.
+  if ((mask & 4u) && !mode.elementwise && dense_blas::use_mn_cov(n)) {
     ScratchMark mark(ctx_scratch(ctx));
     MapM inverse(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
     inverse.setZero();
     inverse.triangularView<Eigen::Lower>() =
         sigma.triangularView<Eigen::Lower>();
-    if (blas::potrf_lower(n, inverse.data(), n) == 0) {
-      double log_det = 0;
+    if (dense_blas::potrf_lower(n, inverse.data(), n) == 0) {
+      double log_det = 0.0;
       for (int64_t i = 0; i < n; ++i) log_det += std::log(inverse(i, i));
-      log_det *= 2;
-      if (blas::potri_lower(n, inverse.data(), n) == 0) {
+      log_det *= 2.0;
+      double* work = nullptr;
+      if constexpr (dense_blas::kSpdInverseNeedsWork)
+        work = mark.alloc<double>(static_cast<size_t>(n * n));
+      if (dense_blas::spd_inverse_from_chol(n, inverse.data(), n,
+                                            inverse.data(), n, work) == 0) {
         inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
         const double smax = sigma.cwiseAbs().maxCoeff();
         const double imax = inverse.cwiseAbs().maxCoeff();
@@ -164,8 +166,10 @@ double mn_single_fwd(KernelCtx& ctx) {
               mark.alloc<double>(static_cast<size_t>(n)), n);
           difference = y - mu;
           Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
-          blas::gemv(false, n, n, 1.0, inverse.data(), n, difference.data(),
-                     0.0, half.data());
+          if (!dense_blas::gemv(false, n, n, 1.0, inverse.data(), n,
+                                difference.data(), 0.0, half.data())) {
+            half.noalias() = inverse * difference;
+          }
           logp += -0.5 * log_det;
           if (record)
             MapM(ctx.scratch + 2 * n, n, n) =
@@ -179,56 +183,6 @@ double mn_single_fwd(KernelCtx& ctx) {
       }
     }
   }
-#elif defined(STANLI_HAS_JIT_BLAS)
-  // Mirror the Accelerate fast path via pure-double jit_blas potrf + trsm +
-  // syrk when Sigma is well-conditioned; otherwise fall through to Stan Math's
-  // LDLT path for exact error messages and ill-conditioned behavior.
-  if ((mask & 4u) && !mode.elementwise && jit_blas::use_cholesky(n)) {
-    MatD L = MatD::Zero(n, n);
-    L.triangularView<Eigen::Lower>() = sigma.triangularView<Eigen::Lower>();
-    if (jit_blas::potrf_lower(n, L.data(), n) == 0) {
-      double log_det = 0.0;
-      for (int64_t i = 0; i < n; ++i) log_det += std::log(L(i, i));
-      log_det *= 2.0;
-      MatD inv_L = MatD::Identity(n, n);
-      if (jit_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
-                               inv_L.data(), n)) {
-        MatD inverse = MatD::Zero(n, n);
-        if (jit_blas::syrk(true, true, n, n, 1.0, inv_L.data(), n, 0.0,
-                           inverse.data(), n)) {
-          inverse.triangularView<Eigen::StrictlyUpper>() = inverse.transpose();
-          const double smax = sigma.cwiseAbs().maxCoeff();
-          const double imax = inverse.cwiseAbs().maxCoeff();
-          const double cond =
-              (smax > 0.0 && imax > 0.0 && std::isfinite(smax) &&
-               std::isfinite(imax))
-                  ? ((sigma / smax).norm() * (inverse / imax).norm()) *
-                        (smax * imax)
-                  : std::numeric_limits<double>::infinity();
-          const double cond_limit =
-              1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
-          if (cond < cond_limit && std::isfinite(log_det)) {
-            if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
-            double logp = 0.0;
-            if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
-            VecD difference = (y - mu).eval();
-            VecD half = inverse * difference;
-            logp += -0.5 * log_det;
-            if (record)
-              MapM(ctx.scratch + 2 * n, n, n) +=
-                  0.5 * (half * half.transpose() - inverse);
-            logp += -0.5 * stan::math::dot_product(difference, half);
-            if (record && (mask & 1u))
-              Eigen::Map<VecD>(ctx.scratch, n) += -half;
-            if (record && (mask & 2u))
-              Eigen::Map<VecD>(ctx.scratch + n, n) += half;
-            return logp;
-          }
-        }
-      }
-    }
-  }
-#endif
   ScratchMark mark(ctx_scratch(ctx));
   MapM sigma_copy(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
   sigma_copy = sigma;
@@ -455,29 +409,27 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   // include_summand<propto, T_y, T_loc, T_covar_elem>.
   if (propto && mask == 0) return logp;
 
-#ifdef STANLI_ACCELERATE
   if (propto && !mode.elementwise && mask == 0x4u &&
-      n >= blas::thresholds().tri_inverse_min_n && blas::active()) {
+      dense_blas::use_tri_inverse(n)) {
     VecD y_minus_mu = y - mu;
     MatD inv_L = MatD::Zero(n, n);
     inv_L.triangularView<Eigen::Lower>() = L.triangularView<Eigen::Lower>();
     // A zero on the diagonal: keep Stan Math's infinities and NaNs.
-    if (blas::trtri_lower(n, inv_L.data(), n) != 0)
+    if (dense_blas::trtri_lower(n, inv_L.data(), n) != 0)
       inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
     VecD half_v = y_minus_mu;
-    blas::trmv_lower(false, n, inv_L.data(), n, half_v.data());
+    dense_blas::trmv_lower(false, n, inv_L.data(), n, half_v.data());
     logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
     if (record) {
       std::fill_n(ctx.scratch, 2 * n, 0.0);
       VecD scaled_diff_v = half_v;
-      blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
+      dense_blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
       MapM(ctx.scratch + 2 * n, n, n) =
           scaled_diff_v * half_v.transpose() - inv_L.transpose();
     }
     logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
     return logp;
   }
-#endif
 
 #if defined(STANLI_HAS_JIT_SMALL_LINALG)
   // Register-resident unrolled veclift multi_normal_cholesky covers n <= 4;
@@ -527,15 +479,13 @@ double mnc_direct_fwd(KernelCtx& ctx) {
     Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
                            n);
     inv_L.setIdentity();
-    if (small) lower_solve_small(L.data(), n, inv_L.data(), n);
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
-    else if (jit_blas::use_cholesky(n) &&
-             jit_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
-                                  inv_L.data(), n)) {
-      // Solved via jit_blas.
-    }
-#endif
-    else
+    if (small)
+      lower_solve_small(L.data(), n, inv_L.data(), n);
+    else if (dense_blas::use_solve(n) &&
+             dense_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
+                                    inv_L.data(), n)) {
+      // Solved via dense BLAS.
+    } else
       lower.solveInPlace(inv_L);
     // partial starts at zero, so this is partial += s h' - inv_L', without
     // the heap temporary that Eigen gives the product inside that sum.
