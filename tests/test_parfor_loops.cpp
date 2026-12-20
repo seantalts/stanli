@@ -23,6 +23,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
@@ -4281,12 +4282,10 @@ void check_serial_direct_and_comp_scatter() {
                           bits_equal(g[j], ref_grads[p][j]));
           }
         }
-#ifdef STANLI_HAS_JIT
-        if (allow_native)
+        if (allow_native && jit_available())
           expect_true(
               "serial direct engine is Native tpc=" + std::to_string(tpc),
               r.gradient_engine() == Engine::Native);
-#endif
         if (tpc > 1)
           expect_true("serial direct team dispatched (" + eng +
                           ") tpc=" + std::to_string(tpc),
@@ -4414,10 +4413,9 @@ void check_serial_direct_and_comp_scatter() {
     test_setenv("STANLI_JIT_SYNC", "1");
     StanLirRunner rj(prog, /*allow_native=*/true);
     const double lpj = rj.gradient(nullptr, inp.data(), nullptr, gj.data());
-#ifdef STANLI_HAS_JIT
-    expect_true("comp scatter ran on Native JIT",
-                rj.gradient_engine() == Engine::Native);
-#endif
+    if (jit_available())
+      expect_true("comp scatter ran on Native JIT",
+                  rj.gradient_engine() == Engine::Native);
     expect_true("comp scatter jit vs interp lp", bits_equal(lpi, lpj));
     for (size_t k = 0; k < 16; ++k)
       expect_true("comp scatter jit vs interp g[" + std::to_string(k) + "]",
@@ -4437,7 +4435,12 @@ void check_serial_direct_and_comp_scatter() {
     const ValueId hi = b.param(Type::scalar(Elem::F64), true, true);
     const ValueId c1 = b.constant(1.0);
     const ValueId c2 = b.constant(2.0);
-    if (mode == 0) b.emit(OpKind::AdjZero, 0, {}, {}, 2u, kAdjZeroPrefix);
+    if (mode == 0) {
+      b.emit(OpKind::AdjZero, 0, {}, {}, 2u, kAdjZeroPrefix);
+    } else {
+      b.emit(OpKind::AdjZero, 0, {lo}, {}, 0, 0, kEffect);
+      b.emit(OpKind::AdjZero, 0, {hi}, {}, 0, 0, kEffect);
+    }
     b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {lo, c1}, {}, 0, 0,
            kEffect);
     b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {hi, c1}, {}, 0, 0,
@@ -4493,11 +4496,9 @@ void check_serial_direct_and_comp_scatter() {
       expect_true(tag + " chunk 1 not skip-eligible", !clean1);
       expect_true(tag + " two chunks val == 4 (not 5)",
                   bits_equal(acc0, 4.0) && bits_equal(acc1, 4.0));
-#ifdef STANLI_HAS_JIT
-      if (allow_native)
+      if (allow_native && jit_available())
         expect_true(tag + " ran on Native JIT",
                     r.gradient_engine() == Engine::Native);
-#endif
     }
   }
 }
