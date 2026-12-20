@@ -355,16 +355,23 @@ class _NativeCallGuard:
     """Marks a Model as inside a native call; raises on a nested call.
 
     A plain class rather than a generator context manager, because
-    log_prob_grad enters one on every gradient.
+    log_prob_grad enters one on every gradient. Holds a weak reference so
+    a Model can cache its guard without creating a reference cycle.
     """
 
-    __slots__ = ("model",)
+    __slots__ = ("_model_ref",)
 
     def __init__(self, model):
-        self.model = model
+        self._model_ref = weakref.ref(model)
+
+    def _model(self):
+        model = self._model_ref()
+        if model is None:
+            raise RuntimeError("stanli model handle is no longer valid")
+        return model
 
     def __enter__(self):
-        model = self.model
+        model = self._model()
         if model._in_native_call:
             raise RuntimeError(_REENTERED)
         # __exit__ runs only once __enter__ returns, so set the flag inside
@@ -377,7 +384,9 @@ class _NativeCallGuard:
             raise
 
     def __exit__(self, *_exc):
-        self.model._in_native_call = False
+        model = self._model_ref()
+        if model is not None:
+            model._in_native_call = False
         return False
 
 
@@ -1028,13 +1037,13 @@ class Model:
         if q.ndim != 2 or q.shape[1] != n:
             raise ValueError(
                 f"q must have shape (N, {n}), got {q.shape}")
+        m = self._m
+        if not m:
+            raise RuntimeError("stanli model handle is no longer valid")
         n_draws = q.shape[0]
         lp = np.empty(n_draws, dtype=np.float64)
         if n_draws == 0:
             return lp
-        m = self._m
-        if not m:
-            raise RuntimeError("stanli model handle is no longer valid")
         q_ptr = _dptr(q) if n > 0 else None
         lp_ptr = _byref(_c_double_from_buffer(lp))
         err = self._err_buf

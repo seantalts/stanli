@@ -6001,6 +6001,16 @@ def test_log_prob_batch_matches_log_prob_grad_and_errors():
     # Empty batch returns empty float64 array.
     empty = model.log_prob_batch(np.empty((0, 1)))
     assert empty.shape == (0,) and empty.dtype == np.float64
+    # Empty batch on a closed model still raises.
+    closed = stanli.Model(
+        stan_code="parameters { real x; } model { x ~ std_normal(); }")
+    closed.close()
+    try:
+        closed.log_prob_batch(np.empty((0, 1)))
+    except RuntimeError as exc:
+        assert "no longer valid" in str(exc), exc
+    else:
+        raise AssertionError("log_prob_batch accepted empty batch when closed")
     # Parameter-free model works with (N, 0).
     gq = stanli.Model(
         stan_code="generated quantities { real y = normal_rng(0, 1); }")
@@ -6074,6 +6084,34 @@ def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
         assert calls
     finally:
         stanli._runtime._lib.stanli_set_thread_message_queue = real_set
+
+
+def test_model_frees_native_handle_immediately_without_cyclic_gc():
+    import gc
+
+    freed = []
+    real_free = stanli._runtime._lib.stanli_model_free
+    stanli._runtime._lib.stanli_model_free = lambda h: (
+        freed.append(h), real_free(h))[1]
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        m = stanli.Model(
+            stan_code="parameters { real x; } model { x ~ std_normal(); }")
+        handle = m._m
+        w = m.whiten(np.zeros(1), np.zeros(1, dtype=np.int64),
+                     (np.array([0, 1], dtype=np.int64),
+                      np.array([0], dtype=np.int64),
+                      np.array([1.0], dtype=np.float64)))
+        w_handle = w._m
+        del w
+        assert w_handle in freed, "whitened Model leaked until cyclic GC"
+        del m
+        assert handle in freed, "Model was not freed immediately by refcount"
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+        stanli._runtime._lib.stanli_model_free = real_free
 
 
 def main():
