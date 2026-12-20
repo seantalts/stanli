@@ -1,9 +1,9 @@
-// @grad(vg) on a user function f: vg returns f's value and its partial
-// derivatives in one pass, and the gradient comes from those partials. Each
-// model compiles through the embedded stanc3. Most vg below return partials
-// that differ from the true derivative on purpose, so a gradient that
-// matches them shows that the partials were used and vg's value was not
-// differentiated.
+// @grad on a user function f: `return with_grad(v, d1, ..., dk);` returns
+// f's value and its partial derivatives in one pass, and the gradient comes
+// from those partials. Each model compiles through the embedded stanc3. Most
+// functions below return partials that differ from the true derivative on
+// purpose, so a gradient that matches them shows that the partials were used
+// and the value was not differentiated.
 //
 // ctest runs this file with the interpreter (test_grad_annotation) and with
 // every program on the JIT (test_grad_annotation_jit), both with
@@ -151,9 +151,8 @@ double write_array_value(CompiledModel& cm, const std::vector<double>& q,
 // f(x) = x^2 with the partial 3x.
 const char* kSquare = R"(
 functions {
-  tuple(real, real) sq_vg(real x) { return (x * x, 3 * x); }
-  @grad(sq_vg)
-  real sq(real x);
+  @grad
+  real sq(real x) { return with_grad(x * x, 3 * x); }
 }
 )";
 
@@ -183,11 +182,10 @@ model { target += sq(2) + sq(theta) * sq(3); }
 void arguments() {
   const std::string model = R"(
 functions {
-  tuple(real, real, vector) lin_vg(data real c, int n, real a, vector v) {
-    return (c * a + n * sum(v), 2 * c, rep_vector(5, rows(v)));
+  @grad
+  real lin(data real c, int n, real a, vector v) {
+    return with_grad(c * a + n * sum(v), 2 * c, rep_vector(5, rows(v)));
   }
-  @grad(lin_vg)
-  real lin(data real c, int n, real a, vector v);
 }
 data { real c; real w; }
 parameters { real a; vector[3] v; }
@@ -211,11 +209,10 @@ model {
 void density() {
   const std::string model = R"(
 functions {
-  tuple(real, real, real) my_normal_vg(real y, real mu) {
-    return (-0.5 * square(y - mu), 2 * (mu - y), 2 * (y - mu));
+  @grad
+  real my_normal_lpdf(real y, real mu) {
+    return with_grad(-0.5 * square(y - mu), 2 * (mu - y), 2 * (y - mu));
   }
-  @grad(my_normal_vg)
-  real my_normal_lpdf(real y, real mu);
 }
 data { real y; }
 parameters { real mu; }
@@ -232,7 +229,8 @@ model { y ~ my_normal(mu); target += my_normal_lpdf(mu | 1); }
 void readme_series() {
   const std::string model = R"(
 functions {
-  tuple(real, real, real) log_series_vg(real x, real y) {
+  @grad
+  real log_series(real x, real y) {
     real v = 0;
     real dx = 0;
     real dy = 0;
@@ -245,10 +243,8 @@ functions {
       dx += term * k / x;
       dy -= term * k / y;
     }
-    return (v, dx, dy);
+    return with_grad(v, dx, dy);
   }
-  @grad(log_series_vg)
-  real log_series(real x, real y);
 }
 parameters { real<lower=0, upper=1> x; real<lower=2, upper=3> y; }
 model { target += log_series(x, y); }
@@ -280,12 +276,11 @@ generated quantities { real ls = log_series(x, y); }
 void rejects() {
   const std::string model = R"(
 functions {
-  tuple(real, real) root_vg(real x) {
+  @grad
+  real root(real x) {
     if (x < 0) reject("x must be non-negative, found ", x);
-    return (sqrt(x), 0.5 / sqrt(x));
+    return with_grad(sqrt(x), 0.5 / sqrt(x));
   }
-  @grad(root_vg)
-  real root(real x);
 }
 parameters { real theta; }
 model { target += root(theta); }
@@ -302,7 +297,8 @@ model { target += root(theta); }
 // trip count is known only when the loop runs.
 const char* kSeries = R"(
 functions {
-  tuple(real, real, real, real, real) s_vg(real a, real b, real c, real d) {
+  @grad
+  real s(real a, real b, real c, real d) {
     real v = 0;
     real da = 0;
     real db = 0;
@@ -319,10 +315,8 @@ functions {
       dc += term * log1m(inv_logit(c) / (k + 1));
       dd += term * log1p_exp(d + k);
     }
-    return (v, da, db, dc, dd);
+    return with_grad(v, da, db, dc, dd);
   }
-  @grad(s_vg)
-  real s(real a, real b, real c, real d);
 }
 )";
 
@@ -416,10 +410,9 @@ void zero_adjoint() {
   for (const char* partial : {"positive_infinity()", "not_a_number()"}) {
     const std::string fns = std::string(R"(
 functions {
-  tuple(real, real) g_vg(real x) { return (x, )") +
+  @grad
+  real g(real x) { return with_grad(x, )") +
                             partial + R"(); }
-  @grad(g_vg)
-  real g(real x);
 }
 )";
     const std::string scalar = fns + R"(
@@ -533,11 +526,10 @@ model { target += h(theta); }
 void reduce_sum_reducer() {
   const std::string src = R"(
 functions {
-  tuple(real, real) part_vg(data array[] real a, int s, int e, real x) {
-    return (size(a) * square(x), size(a) * 3 * x);
+  @grad
+  real part_lpdf(data array[] real a, int s, int e, real x) {
+    return with_grad(size(a) * square(x), size(a) * 3 * x);
   }
-  @grad(part_vg)
-  real part_lpdf(data array[] real a, int s, int e, real x);
 }
 data { int N; array[N] real a; }
 parameters { real x; }
@@ -583,15 +575,11 @@ model { target += reduce_sum(part_lpdf, a, 1, x); }
 void solver_callback() {
   const std::string src = R"(
 functions {
-  tuple(real, real, real, array[] real) ig_vg(real x, real xc,
-                                              array[] real theta,
-                                              data array[] real xr,
-                                              data array[] int xi) {
-    return (theta[1] * square(x), 0, 0, {0.0});
-  }
-  @grad(ig_vg)
+  @grad
   real ig(real x, real xc, array[] real theta, data array[] real xr,
-          data array[] int xi);
+          data array[] int xi) {
+    return with_grad(theta[1] * square(x), 0, 0, {0.0});
+  }
 }
 parameters { real k; }
 model { target += integrate_1d(ig, 0, 1, {k}, {0.0}, {0}); }
@@ -611,12 +599,11 @@ void loop_rollback() {
   for (int k = 0; k < 32; ++k) body += "    y = sin(y);\n";
   const std::string src = R"(
 functions {
-  tuple(real, real) s_vg(real x) {
+  @grad
+  real s(real x) {
     real y = x;
-)" + body + R"(    return (y, 2 * x);
+)" + body + R"(    return with_grad(y, 2 * x);
   }
-  @grad(s_vg)
-  real s(real x);
 }
 data { int N; }
 parameters { real x; }
@@ -646,9 +633,8 @@ model {
 void unread_partial_scope() {
   const std::string arg = R"(
 functions {
-  tuple(real, real, real) two_vg(real a, real b) { return (a, 1, b); }
-  @grad(two_vg)
-  real two(real a, real b);
+  @grad
+  real two(real a, real b) { return with_grad(a, 1, b); }
 }
 data { real d; }
 parameters { real x; }
@@ -661,12 +647,10 @@ model { target += two(x, inv_Phi(d)); }
                   "inv_Phi");
   const std::string nested = R"(
 functions {
-  tuple(real, real) g_vg(real z) { return (inv_Phi(z), 1); }
-  @grad(g_vg)
-  real g(real z);
-  tuple(real, real) f_vg(real z) { return (3, g(z)); }
-  @grad(f_vg)
-  real f(real z);
+  @grad
+  real g(real z) { return with_grad(inv_Phi(z), 1); }
+  @grad
+  real f(real z) { return with_grad(3, g(z)); }
 }
 data { real d; }
 parameters { real x; }
@@ -708,6 +692,137 @@ model { target += sq(theta); }
                   "sq: no definition of its @grad function absent");
 }
 
+// Early return without with_grad (e.g. `return negative_infinity();`) gives
+// valid zero partials for scalar and dynamically sized container parameters,
+// including empty arrays.
+void early_return_guard() {
+  const std::string src = R"(
+functions {
+  @grad
+  real guarded(real x, vector v, row_vector rv, matrix m,
+               array[] real a, array[] vector av) {
+    if (x <= 0) return negative_infinity();
+    return with_grad(log(x) + 2 * sum(v) + 3 * sum(rv) + 4 * sum(m) + 5 * sum(a),
+                     10.0 / x,
+                     rep_vector(2.0, rows(v)),
+                     rep_row_vector(3.0, cols(rv)),
+                     rep_matrix(4.0, rows(m), cols(m)),
+                     rep_array(5.0, size(a)),
+                     rep_array(rep_vector(0.0, size(av) > 0 ? rows(av[1]) : 0),
+                               size(av)));
+  }
+}
+data { int K; int M; }
+parameters {
+  real x;
+  vector[2] v;
+  row_vector[2] rv;
+  matrix[2, 2] m;
+  array[K] real a;
+  array[M] vector[2] av;
+}
+model {
+  target += guarded(x, v, rv, m, a, av);
+}
+)";
+  // In-support with non-empty arrays
+  {
+    const std::vector<double> q = {2.0, 0.1,  0.2, 0.3,  0.4, 1.0, -1.0,
+                                   0.5, -0.5, 0.2, -0.2, 0.0, 0.0};
+    const double lp = std::log(2.0) + 2 * 0.3 + 3 * 0.7 + 4 * 0.0 + 5 * 0.0;
+    const std::vector<double> want = {5.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0,
+                                      4.0, 4.0, 5.0, 5.0, 0.0, 0.0};
+    check("early_return_guard: in support",
+          run("guarded_in", src, R"({"K": 2, "M": 1})", q), lp, want);
+  }
+  // Out-of-support with empty array[] vector
+  {
+    const std::vector<double> q = {-1.0, 0.1, 0.2, 0.3, 0.4,
+                                   1.0,  2.0, 3.0, 4.0};
+    const Run r = run("guarded_empty", src, R"({"K": 0, "M": 0})", q);
+    expect_true("early_return_guard: out of support returns -inf",
+                r.lp == -std::numeric_limits<double>::infinity());
+    for (double g : r.grad)
+      expect_true("early_return_guard: zero grad on early return", g == 0.0);
+  }
+}
+
+// Overloaded @grad functions get distinct helper names, and `with_grad` is a
+// normal identifier/function name outside `@grad`.
+void overloaded_and_outside_with_grad() {
+  const std::string src = R"(
+functions {
+  real with_grad(real a, real b) { return a - b; }
+  @grad
+  real ov(real x) { return with_grad(x * x, 3 * x); }
+  @grad
+  real ov(real x, real y) { return with_grad(x * y, 5 * y, 7 * x); }
+}
+parameters { real x; real y; }
+model {
+  target += with_grad(x, y) + ov(x) + ov(x, y);
+  {
+    real with_grad = 1.5;
+    target += with_grad;
+  }
+}
+)";
+  const double x = 2.0, y = 3.0;
+  const double lp = (x - y) + 1.5 + x * x + x * y;
+  check("overloaded and outside with_grad", run("ov_wg", src, "{}", {x, y}), lp,
+        {1.0 + 3 * x + 5 * y, -1.0 + 7 * x});
+}
+
+// Retired `@grad(vg)` syntax and invalid `with_grad` uses are rejected cleanly.
+void reject_invalid_syntax() {
+  const auto expect_fail = [](const std::string& name, const std::string& src,
+                              const std::string& want) {
+    const StancResult r = embedded_stanc_compile(
+        src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+    expect_true(name + ": should fail to compile", !r.mir.has_value());
+    expect_contains(name, r.error, want);
+  };
+  expect_fail("old @grad(vg)", R"(
+functions {
+  tuple(real, real) f_vg(real x) { return (x, 1); }
+  @grad(f_vg)
+  real f(real x);
+}
+)",
+              "takes no arguments");
+  expect_fail("bodyless @grad", R"(
+functions {
+  @grad
+  real f(real x);
+}
+)",
+              "must have a body");
+  expect_fail("with_grad outside return", R"(
+functions {
+  @grad
+  real f(real x) {
+    real z = with_grad(x, 1);
+    return with_grad(z, 1);
+  }
+}
+)",
+              "can only appear directly as the expression of a \"return\"");
+  expect_fail("wrong with_grad arity", R"(
+functions {
+  @grad
+  real f(real x, real y) { return with_grad(x + y, 1); }
+}
+)",
+              "expects 3 arguments");
+  expect_fail("missing with_grad", R"(
+functions {
+  @grad
+  real f(real x) { return x * x; }
+}
+)",
+              "must contain at least one");
+}
+
 }  // namespace
 
 int main() {
@@ -724,7 +839,10 @@ int main() {
                                          reduce_sum_reducer,
                                          solver_callback,
                                          loop_rollback,
-                                         unread_partial_scope};
+                                         unread_partial_scope,
+                                         early_return_guard,
+                                         overloaded_and_outside_with_grad,
+                                         reject_invalid_syntax};
   for (auto c : cases) {
     try {
       c();

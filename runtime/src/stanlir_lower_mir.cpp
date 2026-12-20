@@ -7239,6 +7239,13 @@ Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
   std::vector<ValueId> dx;
   const ValueId zero = b_.constant(0.0);
   for (const ValueId p : partial) {
+    // A 0-element container partial keeps its empty shape (wider() would
+    // otherwise widen an empty tensor against the scalar 0.0 / dy).
+    if (m_.type(p).size() == 0) {
+      dx.push_back(m_.type(p).elem == Elem::F64 ? p
+                                                : b_.cast(CastOp::ToF64, p));
+      continue;
+    }
     const ValueId product = b_.binary(BinaryOp::Mul, dy, p);
     const ValueId dy_zero = b_.cmp(CmpOp::Eq, dy, zero);
     dx.push_back(b_.select(dy_zero, zero, product));
