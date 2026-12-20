@@ -14,6 +14,7 @@
 #include <stanli/stanlir.hpp>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -570,6 +571,32 @@ void test_unaligned_and_exact_size(const stanli::jit_tier1::Kernels* k) {
               out[0] > 0.0 && ulps(out[0], stan::math::log1p_exp(-701.0)) <= 1);
   expect_true("log1p_exp nullptr -740 finite",
               out[1] > 0.0 && ulps(out[1], stan::math::log1p_exp(-740.0)) <= 1);
+
+  // Verify cold +/-Inf lanes are masked before exp_normal and raise no
+  // spurious FE_INVALID exceptions.
+  const double pos_inf[4] = {kInf, kInf, kInf, kInf};
+  const double neg_inf[4] = {-kInf, -kInf, -kInf, -kInf};
+  double inf_out[4] = {};
+  std::feclearexcept(FE_INVALID);
+  k->block_log1p_exp(pos_inf, inf_out, 4, nullptr);
+  expect_true("log1p_exp +Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("log1p_exp +Inf value", std::isinf(inf_out[0]) && inf_out[0] > 0);
+  std::feclearexcept(FE_INVALID);
+  k->block_log1p_exp(neg_inf, inf_out, 4, nullptr);
+  expect_true("log1p_exp -Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("log1p_exp -Inf value", same_bits(inf_out[0], 0.0));
+  std::feclearexcept(FE_INVALID);
+  k->block_inv_logit(pos_inf, inf_out, 4, nullptr);
+  expect_true("inv_logit +Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("inv_logit +Inf value", same_bits(inf_out[0], 1.0));
+  std::feclearexcept(FE_INVALID);
+  k->block_inv_logit(neg_inf, inf_out, 4, nullptr);
+  expect_true("inv_logit -Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("inv_logit -Inf value", same_bits(inf_out[0], 0.0));
 }
 
 void test_threads_and_fork() {

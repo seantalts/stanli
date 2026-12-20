@@ -692,7 +692,8 @@ bool build_block_log1p_exp(const Target& target, mj::OwnedExecMem& mem) {
         auto& b = vk.b;
         const Value ok =
             b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
-        b.store_idx(vk.log1p_exp_lane_v(xv), out, i, 3, kOutTag);
+        const Value xs = b.vselect(ok, xv, vk.vf(0.0));
+        b.store_idx(vk.log1p_exp_lane_v(xs), out, i, 3, kOutTag);
         emit_cold_lanes_cb(
             vk, out, i, xv, ok, fb,
             reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
