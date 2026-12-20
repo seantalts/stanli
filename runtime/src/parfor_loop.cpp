@@ -1324,9 +1324,10 @@ bool eval_data_pure_op(const Module& m, const Op& op,
         if (cop == CastOp::ToF64) {
           (*out)[(size_t)i] = v;
         } else if (cop == CastOp::ToI32) {
-          const double tv = std::trunc(v);
-          if (!ir::narrow<int32_t>(tv)) return false;
-          (*out)[(size_t)i] = tv;
+          if (!(v >= (double)std::numeric_limits<int32_t>::min() &&
+                v <= (double)std::numeric_limits<int32_t>::max()))
+            return false;
+          (*out)[(size_t)i] = std::trunc(v);
         } else if (cop == CastOp::ToI1) {
           (*out)[(size_t)i] = v != 0.0 ? 1.0 : 0.0;
         } else {
