@@ -15,9 +15,7 @@
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
-#include <stan/math/prim/fun/lbeta.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
@@ -73,7 +71,7 @@ STANLI_BLOCK_NOINLINE inline double stan_log1p_exp_fallback(double x) noexcept {
 }
 
 STANLI_BLOCK_NOINLINE inline double stan_lgamma_fallback(double x) noexcept {
-  return stan::math::lgamma(x);
+  return lgamma_fallback_scalar(x);
 }
 
 }  // namespace detail
@@ -404,7 +402,7 @@ STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
       for (int i = 0; i < m; ++i) {
         const double v = x[i];
         if (!(v >= kLgammaLaneMin && v < kLgammaLaneMax))
-          y[i] = stan::math::lgamma(v);
+          y[i] = lgamma_fallback_scalar(v);
       }
     }
     if (whole) {
@@ -424,7 +422,7 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
       out[i] = std::numeric_limits<double>::quiet_NaN();
       continue;
     }
-    out[i] = stan::math::lbeta(a[i], b[i]);
+    out[i] = lbeta_unchecked_scalar(a[i], b[i]);
   }
 }
 
@@ -434,16 +432,55 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
 STANLI_BLOCK_NOINLINE
 #endif
 inline double stdlib_digamma(double x) noexcept {
-  return stan::math::digamma(x);
+  return digamma_scalar(x);
 }
 
+// digamma over a block: per 64-lane chunk, one vectorized loop for each of
+// the two positive regions (0, 2) and [2, +inf), blended by lane. Lanes
+// outside (0, +inf) (zero, negative, +inf, NaN) go to digamma_scalar.
 STANLI_BLOCK_NOINLINE inline void block_digamma(const double* in, double* out,
                                                 int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_digamma);
     return;
   }
-  for (int i = 0; i < nb; ++i) out[i] = stdlib_digamma(in[i]);
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int small = 0, big = 0, other = 0;
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      const bool pos_fin = v > 0.0 && std::isfinite(v);
+      small |= (pos_fin && v < 2.0) ? 1 : 0;
+      big |= (pos_fin && v >= 2.0) ? 1 : 0;
+      other |= pos_fin ? 0 : 1;
+    }
+    bool first = true;
+    if (small) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = digamma_lane_small(x[i]);
+      first = false;
+    }
+    if (big) {
+      if (first) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) y[i] = digamma_lane_big(x[i]);
+      } else {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = digamma_lane_big(x[i]);
+          y[i] = x[i] >= 2.0 ? v : y[i];
+        }
+      }
+    }
+    if (other) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (!(v > 0.0 && std::isfinite(v))) y[i] = digamma_scalar(v);
+      }
+    }
+  }
 }
 
 // Composed exp_normal + log1p_unit: <= 3 ULP worst-case error (well within
@@ -517,18 +554,8 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   }
 }
 
-// Whether block_erfc and block_erfc_slope run the vectorized lanes of
-// block_math_special.hpp. On baseline x86-64 the compilers vectorize them
-// only 2 wide, without a table gather, and libm's erfc and exp are faster,
-// so those builds call libm per lane, as the scalar ops do. Builds for
-// AVX2 (-march=native and the like), arm64 and WASM run the lanes.
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
-inline constexpr bool kBlockErfcLanes = false;
-#else
-inline constexpr bool kBlockErfcLanes = true;
-#endif
-
-// erfc of a block's lanes (erfc_lane, block_math_special.hpp). The lanes
+// erfc of a block's lanes (erfc_lane, block_math_special.hpp; gated on
+// kBlockErfcLanes). The lanes
 // of |x| < 1.25 and the others take different halves of the arithmetic, and
 // one loop with both spills on 32-register targets (8.4 ns an element on an
 // Apple M-series core, against 1.7 and 4.3 ns for the halves alone and 8 for

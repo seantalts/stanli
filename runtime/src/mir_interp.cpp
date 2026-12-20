@@ -30,7 +30,6 @@
 #include <stan/math/prim/fun/Phi.hpp>
 #include <stan/math/prim/fun/acosh.hpp>
 #include <stan/math/prim/fun/atanh.hpp>
-#include <stan/math/prim/fun/choose.hpp>
 #include <stan/math/prim/fun/csr_extract.hpp>
 #include <stan/math/prim/fun/csr_extract_u.hpp>
 #include <stan/math/prim/fun/csr_extract_v.hpp>
@@ -46,10 +45,8 @@
 #include <stan/math/prim/fun/gp_matern52_cov.hpp>
 #include <stan/math/prim/fun/gp_periodic_cov.hpp>
 #include <stan/math/prim/fun/inv_Phi.hpp>
-#include <stan/math/prim/fun/inv_erfc.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/inv_sqrt.hpp>
-#include <stan/math/prim/fun/lambert_w.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1m_exp.hpp>
 #include <stan/math/prim/fun/log1m_inv_logit.hpp>
@@ -2795,7 +2792,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
   }
   if (e.name == "choose" && e.args.size() == 2) {
     const int q =
-        stan::math::choose((int)as_int(e.args[0]), (int)as_int(e.args[1]));
+        stanli::cold_choose((int)as_int(e.args[0]), (int)as_int(e.args[1]));
     r.is_int = true;
     r.i = {q};
     r.r = {static_cast<double>(q)};

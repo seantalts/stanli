@@ -10,6 +10,4 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
 #include "matrix_solve_left_bwd.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "matrix_solve_right.cpp"     // NOLINT(bugprone-suspicious-include)
 #include "matrix_solve.cpp"           // NOLINT(bugprone-suspicious-include)
-#include "matrix_solve_spd_tri.cpp"   // NOLINT(bugprone-suspicious-include)

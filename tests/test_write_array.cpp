@@ -2512,18 +2512,26 @@ void test_gq_extrema_lowering_guards() {
                     "dynamic UDF extrema");
   }
 
-  // The same opcode now serves active log_prob reductions through its stored
-  // selected coefficient.
+  // Active log_prob extrema compiles directly: either via ReduceOp::Min/Max
+  // or, for 2-element real vectors, via ordered Cmp + Select.
   bool reverse_compiled = false;
   try {
     DataMap no_data;
     CompiledModel reverse =
         compile_model(slurp("tests/fixtures/gq_extrema_reverse.mir"), no_data);
+    bool has_select = false;
+    for (const ir::Op& op : testutil::direct_ops(reverse.program)) {
+      if (op.kind == ir::OpKind::Select) {
+        has_select = true;
+        break;
+      }
+    }
     reverse_compiled =
         testutil::count_direct_reductions(reverse.program, ir::ReduceOp::Min) +
-            testutil::count_direct_reductions(reverse.program,
-                                              ir::ReduceOp::Max) >
-        0;
+                testutil::count_direct_reductions(reverse.program,
+                                                  ir::ReduceOp::Max) >
+            0 ||
+        has_select;
   } catch (const CompileError&) {
   }
   if (!reverse_compiled) {

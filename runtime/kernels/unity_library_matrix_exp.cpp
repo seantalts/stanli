@@ -10,4 +10,3 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
 #include "library_matrix_exp.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "library_qr.cpp"          // NOLINT(bugprone-suspicious-include)

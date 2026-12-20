@@ -11,6 +11,7 @@
 #include <stanli/mir_interp.hpp>
 
 #include <stan/math.hpp>
+#include <stanli/block_math_special.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/rhs_arg.hpp>
@@ -881,9 +882,10 @@ void test_builtin_activity() {
       const auto got =
           required_callback("builtin activity", entry, {}, 1.0, inputs);
       if (!got) continue;
-      const double want_grad = mode == 0 ? stan::math::digamma(value) : 0.;
-      if (got->f[0] != stan::math::lgamma(value) ||
-          got->d_theta[0] != want_grad) {
+      const double want_val = stanli::block_math::lgamma_scalar(value);
+      const double want_grad =
+          mode == 0 ? stanli::block_math::digamma_scalar(value) : 0.;
+      if (got->f[0] != want_val || got->d_theta[0] != want_grad) {
         ++failures;
         std::printf("FAIL builtin argument mode %d at %g: %.17g, d %.17g\n",
                     mode, value, got->f[0], got->d_theta[0]);

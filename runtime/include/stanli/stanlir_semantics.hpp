@@ -6,14 +6,13 @@
 #define STANLI_STANLIR_SEMANTICS_HPP
 
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/block_math_special.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 
-#include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/lbeta.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
@@ -151,11 +150,11 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Acos) {
     return std::acos(x);
   } else if constexpr (op == UnaryOp::Lgamma) {
-    return stan::math::lgamma(x);
+    return stanli::block_math::lgamma_scalar(x);
   } else if constexpr (op == UnaryOp::Erf) {
     return std::erf(x);
   } else if constexpr (op == UnaryOp::Erfc) {
-    return std::erfc(x);
+    return stanli::block_math::erfc_scalar(x);
   } else if constexpr (op == UnaryOp::Floor) {
     return std::floor(x);
   } else if constexpr (op == UnaryOp::Ceil) {
@@ -181,9 +180,13 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::IAbs) {
     return (double)int_abs(to_int(x));
   } else if constexpr (op == UnaryOp::Table) {
+    if (aux == OP_PHI && !std::isnan(x))
+      return stanli::block_math::Phi_unchecked_scalar(x);
+    if (aux == OP_INV_PHI && x >= 0.0 && x <= 1.0)
+      return stanli::block_math::inv_Phi_unchecked_scalar(x);
     return table_value(aux, x);
   } else if constexpr (op == UnaryOp::Digamma) {
-    return stan::math::digamma(x);
+    return stanli::block_math::digamma_scalar(x);
   } else if constexpr (op == UnaryOp::Log1pExp) {
     return stan::math::log1p_exp(x);
   } else {
@@ -319,17 +322,25 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Acos) {
     table_pullback(OP_ACOS, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Lgamma) {
-    table_pullback_of<OP_LGAMMA>(x, y, t, acc);
+    acc += t * stanli::block_math::digamma_scalar(x);
   } else if constexpr (op == UnaryOp::Erf) {
     table_pullback(OP_ERF, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Erfc) {
-    table_pullback(OP_ERFC, x, y, t, acc);
+    acc += t * stanli::block_math::erfc_slope_scalar(x);
   } else if constexpr (op == UnaryOp::Inv) {
     table_pullback(OP_INV, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1m) {
     acc += t / (x - 1.0);
   } else if constexpr (op == UnaryOp::Table) {
-    table_pullback(aux, x, y, t, acc);
+    if (aux == OP_PHI) {
+      acc += (t * stanli::block_math::kPhiInvSqrtTwoPi) *
+             stanli::block_math::exp_scalar(-0.5 * x * x);
+    } else if (aux == OP_INV_PHI) {
+      acc += t * (stanli::block_math::kSqrtTwoPi *
+                  stanli::block_math::exp_scalar(0.5 * y * y));
+    } else {
+      table_pullback(aux, x, y, t, acc);
+    }
   } else if constexpr (op == UnaryOp::InvLogit) {
     acc += t * logistic_slope(x, y);
   } else if constexpr (op == UnaryOp::Logit) {
@@ -483,7 +494,8 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
       return b == 0.0 ? 0.0 : (b < 1.0 ? -a : a);
     return stan::math::multiply_log(a, b);
   } else if constexpr (op == BinaryOp::Lbeta) {
-    return stan::math::lbeta(a, b);
+    if (a < 0.0 || b < 0.0) return stan::math::lbeta(a, b);
+    return stanli::block_math::lbeta_unchecked_scalar(a, b);
   } else {
     (void)a;
     (void)b;
@@ -605,9 +617,9 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
     ca += da;
     cb += db;
   } else if constexpr (op == BinaryOp::Lbeta) {
-    const double dab = stan::math::digamma(a + b);
-    ca += t * (stan::math::digamma(a) - dab);
-    cb += t * (stan::math::digamma(b) - dab);
+    const double dab = stanli::block_math::digamma_scalar(a + b);
+    ca += t * (stanli::block_math::digamma_scalar(a) - dab);
+    cb += t * (stanli::block_math::digamma_scalar(b) - dab);
   }
 }
 

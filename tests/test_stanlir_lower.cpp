@@ -1741,14 +1741,13 @@ void expect_values(const std::string& what, const std::vector<double>& xs,
     }
 }
 
-// lgamma's native op gives stan::math::lgamma's bits, and its pullback
-// seed * stan::math::digamma's, in the interpreter and in generated code,
-// for scalars and for a vector. block_lgamma, the block loops' callout,
-// gives the same bits for every element, in a block and alone: those of
-// the vectorized lane (block_math_special.hpp, within 2 ULP of the true
-// value, test_block_math_ulp) for positive normal x below 2^58, and Stan
-// Math's for the rest and for integers below 512, which it looks up in a
-// table.
+// lgamma's native op gives block_math::lgamma_scalar's bits, and its pullback
+// seed * block_math::digamma_scalar's, in the interpreter and in generated
+// code, for scalars and for a vector. block_lgamma, the block loops' callout,
+// gives the same bits for every element, in a block and alone: lgamma_lane
+// (block_math_special.hpp, within 2 ULP of the true value,
+// test_block_math_ulp) for positive normal x below 2^58, the integer table for
+// integers below 512, and lgamma_fallback_scalar for the rest.
 void test_lgamma_bits() {
   const double den = std::numeric_limits<double>::denorm_min();
   const double dmax = std::numeric_limits<double>::max();
@@ -1774,17 +1773,21 @@ void test_lgamma_bits() {
   const size_t n = xs.size();
   std::vector<double> want(n), dwant(n);
   for (size_t k = 0; k < n; ++k) {
-    want[k] = stan::math::lgamma(xs[k]);
-    dwant[k] = 1.0 * stan::math::digamma(xs[k]);
+    want[k] = block_math::lgamma_scalar(xs[k]);
+    dwant[k] = 1.0 * block_math::digamma_scalar(xs[k]);
   }
   {
     std::vector<double> got(n), one(n), bwant(n);
     for (size_t k = 0; k < n; ++k) {
       const double x = xs[k];
-      const bool lane = x >= block_math::kLgammaLaneMin &&
-                        x < block_math::kLgammaLaneMax &&
-                        !(x < 512.0 && x == std::floor(x));
-      bwant[k] = lane ? block_math::lgamma_lane(x) : want[k];
+      if (x >= 1.0 && x < 512.0 && x == std::floor(x)) {
+        bwant[k] = stan::math::lgamma(x);
+      } else if (x >= block_math::kLgammaLaneMin &&
+                 x < block_math::kLgammaLaneMax) {
+        bwant[k] = block_math::lgamma_lane(x);
+      } else {
+        bwant[k] = block_math::lgamma_fallback_scalar(x);
+      }
     }
     block_math::block_lgamma(xs.data(), got.data(), (int)n);
     expect_values("block_lgamma", xs, got, bwant);

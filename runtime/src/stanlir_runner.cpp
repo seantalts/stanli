@@ -697,6 +697,11 @@ FastGradFn StanLirRunner::fast_grad() const noexcept {
   return impl_->interp.fast_grad();
 }
 
+FastCallbackFn StanLirRunner::fast_callback() {
+  impl_->on_run();
+  return impl_->interp.fast_callback();
+}
+
 void StanLirRunner::rethrow_failure() { impl_->interp.rethrow_failure(); }
 
 void StanLirRunner::reverse_continue(const double* out_adj, double lp_adj,

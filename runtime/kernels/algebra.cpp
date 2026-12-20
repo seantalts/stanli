@@ -26,7 +26,12 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
-#include <stan/math/prim/err.hpp>
+#include <stan/math/prim/err/check_finite.hpp>
+#include <stan/math/prim/err/check_matching_sizes.hpp>
+#include <stan/math/prim/err/check_nonnegative.hpp>
+#include <stan/math/prim/err/check_nonzero_size.hpp>
+#include <stan/math/prim/err/check_positive.hpp>
+#include <stan/math/prim/err/throw_domain_error.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 
 #include <unsupported/Eigen/NonLinearOptimization>

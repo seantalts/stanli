@@ -661,10 +661,14 @@ PureUnary pure_unary(uint16_t op, uint32_t aux) noexcept {
       return &pure_u<UnaryOp::Asin>;
     case UnaryOp::Acos:
       return &pure_u<UnaryOp::Acos>;
+    case UnaryOp::Lgamma:
+      return &pure_u<UnaryOp::Lgamma>;
     case UnaryOp::Erf:
       return &pure_u<UnaryOp::Erf>;
     case UnaryOp::Erfc:
       return &pure_u<UnaryOp::Erfc>;
+    case UnaryOp::Digamma:
+      return &pure_u<UnaryOp::Digamma>;
     case UnaryOp::InvLogit:
       return &pure_u<UnaryOp::InvLogit>;
     case UnaryOp::Logit:
@@ -698,6 +702,19 @@ PureBinary pure_binary(uint16_t op) noexcept {
 }
 
 double std_log_pure(double x) noexcept { return std::log(x); }
+double erfc_slope_pure(double x) noexcept {
+  return block_math::erfc_slope_scalar(x);
+}
+double digamma_pure(double x) noexcept { return block_math::digamma_scalar(x); }
+double phi_unchecked_pure(double x) noexcept {
+  return block_math::Phi_unchecked_scalar(x);
+}
+double inv_phi_unchecked_pure(double x) noexcept {
+  return block_math::inv_Phi_unchecked_scalar(x);
+}
+double lbeta_unchecked_pure(double a, double b) noexcept {
+  return block_math::lbeta_unchecked_scalar(a, b);
+}
 
 }  // namespace cppjit
 }  // namespace ir

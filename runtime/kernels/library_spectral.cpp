@@ -34,15 +34,15 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
   const libdbl::CMat eigenvals = libdbl::out_mat(ctx, p * p, p, 1);
   const libdbl::CMat eigenvecs_adj = libdbl::seed_mat(ctx, 0, p, p);
   const libdbl::CMat eigenvals_adj = libdbl::seed_mat(ctx, p * p, p, 1);
-  const auto value_adj =
+  const MatD value_adj =
       eigenvecs * eigenvals_adj.col(0).asDiagonal() * eigenvecs.transpose();
-  MatD f = (1 / (eigenvals.rowwise().replicate(p).transpose() -
-                 eigenvals.rowwise().replicate(p))
-                    .array());
+  MatD diffs = eigenvals.rowwise().replicate(p).transpose() -
+               eigenvals.rowwise().replicate(p);
+  MatD f = (1.0 / diffs.array()).matrix();
   f.diagonal().setZero();
-  const auto vector_adj =
-      eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
-      eigenvecs.transpose();
+  const MatD eTe_adj = eigenvecs.transpose() * eigenvecs_adj;
+  const MatD scaled = f.cwiseProduct(eTe_adj);
+  const MatD vector_adj = eigenvecs * scaled * eigenvecs.transpose();
   libdbl::adj_mat(ctx, 0, p, p) += value_adj + vector_adj;
 }
 
@@ -82,19 +82,29 @@ void svd_bwd(KernelCtx& ctx) {
   Fp.diagonal().setZero();
   Fm.diagonal().setZero();
   const MatD UUadjT = U.transpose() * U_adj;
-  const auto u_adj =
-      .5 * U * (Fp.array() * (UUadjT - UUadjT.transpose()).array()).matrix() *
-          V.transpose() +
-      (MatD::Identity(m, m) - U * U.transpose()) * U_adj *
-          d.col(0).asDiagonal().inverse() * V.transpose();
-  const auto s_adj = U * d_adj.col(0).asDiagonal() * V.transpose();
+  const MatD u_skew =
+      (Fp.array() * (UUadjT - UUadjT.transpose()).array()).matrix();
+  MatD Im_UUt = -(U * U.transpose());
+  Im_UUt.diagonal().array() += 1.0;
+  const MatD u_adj_1 = (0.5 * U) * u_skew * V.transpose();
+  const Eigen::VectorXd d_inv_vec = d.col(0).cwiseInverse();
+  const auto d_inv = d_inv_vec.asDiagonal();
+  const MatD u_adj_2 = Im_UUt * U_adj * d_inv * V.transpose();
+  const MatD s_adj = U * d_adj.col(0).asDiagonal() * V.transpose();
   const MatD VTVadj = V.transpose() * V_adj;
-  const auto v_adj =
-      0.5 * U * (Fm.array() * (VTVadj - VTVadj.transpose()).array()).matrix() *
-          V.transpose() +
-      U * d.col(0).asDiagonal().inverse() * V_adj.transpose() *
-          (MatD::Identity(n, n) - V * V.transpose());
-  libdbl::adj_mat(ctx, 0, m, n) += u_adj + s_adj + v_adj;
+  const MatD v_skew =
+      (Fm.array() * (VTVadj - VTVadj.transpose()).array()).matrix();
+  MatD In_VVt = -(V * V.transpose());
+  In_VVt.diagonal().array() += 1.0;
+  const MatD v_adj_1 = (0.5 * U) * v_skew * V.transpose();
+  const MatD v_adj_2 = U * d_inv * V_adj.transpose() * In_VVt;
+  MatD u_adj = u_adj_1;
+  u_adj += u_adj_2;
+  MatD v_adj = v_adj_1;
+  v_adj += v_adj_2;
+  MatD delta = u_adj + s_adj;
+  delta += v_adj;
+  libdbl::adj_mat(ctx, 0, m, n) += delta;
 }
 
 }  // namespace
