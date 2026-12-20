@@ -73,7 +73,7 @@ parallel runs are byte-identical to sequential runs. See the
   independent `for` loops (including data-segmented loops with resetting
   recurrences) run across threads with bit-identical draws for every thread
   count. For example, a 100-subject continuous-time state-space model
-  (`ctsem_ctsm_post4_100`) runs **6.1× faster** automatically when 8 cores
+  (`ctsem_ctsm_post4_100`) runs **5.8× faster** automatically when 8 cores
   are available—with no `reduce_sum` rewrite. In Python and R, pass
   `threads_per_chain > 1` (or `"auto"` in Python); in the C API and `stanli`
   CLI, spare cores are used automatically for slow outlined loops when fewer
@@ -95,9 +95,10 @@ parallel runs are byte-identical to sequential runs. See the
   [normal_lpdf.stanfunctions](runtime/stdlib/scalar/normal_lpdf.stanfunctions)
   is 13 lines). Because distributions are ordinary Stan rather than opaque
   C++ templates, they automatically get data hoisting, `propto` constant
-  pruning, and 64-lane SIMD fusion—for example, a 5,000-term Student-t
-  likelihood runs **3× faster**, `s2_com_poisson` **23× faster**, and
-  `radon_pooled` **33× faster** than CmdStan.
+  pruning, and 64-lane SIMD fusion—for example, SIMD block fusion speeds up a
+  5,000-term Student-t loop by **3×** (75.6 → 25.2 µs), while
+  `s2_com_poisson` runs **23× faster** and `radon_pooled` **33× faster** than
+  CmdStan.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.

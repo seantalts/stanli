@@ -32,13 +32,14 @@ and [Optimizations](../../docs/optimizations.md).
 Because distributions are ordinary Stan code rather than opaque C++ templates,
 stanli inlines them directly into the model IR before optimization and AD. They
 automatically compose with data hoisting, `propto` constant pruning, elementwise
-loop fusion, and 64-lane SIMD block lowering. On real benchmarks (single-threaded
-vs. CmdStan, see [docs/benchmarks.md](../../docs/benchmarks.md)):
+loop fusion, and 64-lane SIMD block lowering:
 
-- A 5,000-term Student-t likelihood runs **3× faster** (forward and reverse
-  passes stay fused inside 64-element SIMD blocks with no temporary buffers).
-- `s2_com_poisson` runs **23.3× faster** than CmdStan.
-- `radon_pooled` runs **32.8× faster** than CmdStan.
+- 64-lane SIMD block fusion speeds up a 5,000-term Student-t loop **3×** on
+  Mac ARM64 (75.6 → 25.2 µs; forward and reverse passes stay fused inside
+  64-element SIMD blocks with no temporary buffers — see
+  [block-vs-vector-loops](../../notes/performance/2026-12-16-block-vs-vector-loops.md)).
+- Single-threaded against CmdStan (see [docs/benchmarks.md](../../docs/benchmarks.md)),
+  `s2_com_poisson` runs **23.3× faster** and `radon_pooled` **32.8× faster**.
 
 ## Browsing the folders
 

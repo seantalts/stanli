@@ -27,9 +27,9 @@ with `bit_diff_vs_1T = 0` across `threads_per_chain = 1, 2, 4, 8`):
 
 | Model | Workload | 1T time | 8T time | 1T → 8T speedup | Time reduction |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `ctsem_ctsm_post4_100` | 100-subject continuous-time state-space (segmented) | 11,204 µs | 1,947 µs | **6.1×** (`6.11×`) | −83.4% |
-| `ctsem_ctsm_400` | 400-row continuous-time state-space (segmented) | 1,315 µs | 233 µs | **6.0×** (`5.95×`) | −82.3% |
-| `ctsem_ctsm` | Continuous-time state-space (segmented) | 131 µs | 35.2 µs | **3.9×** (`3.89×`) | −72.8% |
+| `ctsem_ctsm_post4_100` | 100-subject continuous-time state-space (segmented) | 11,204 µs | 1,947 µs | **5.8×** (`5.75×`) | −82.6% |
+| `ctsem_ctsm_400` | 400-row continuous-time state-space (segmented) | 1,315 µs | 233 µs | **5.6×** (`5.64×`) | −82.3% |
+| `ctsem_ctsm` | Continuous-time state-space (segmented) | 131.2 µs | 35.2 µs | **3.7×** (`3.73×`) | −73.2% |
 
 Other heavy-loop models in the corpus also benefit strongly from automatic
 staging, SIMD, and parallel-loop infrastructure without `reduce_sum` rewrites.

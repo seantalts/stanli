@@ -419,9 +419,9 @@ for (i in 1:N_subjects)
 | `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **32.8×** |
 | `s2_com_poisson` | Stdlib inlining + `veclift` micro-kernels (vs. CmdStan, 1T) | **23.3×** |
 | `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **15.3×** |
-| `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **6.1×** |
-| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **6.0×** |
-| `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.9×** |
+| `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.6×** |
+| `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.7×** |
 
 Single-threaded vs. CmdStan ratios come from [benchmarks.md](benchmarks.md);
 1T → 8T within-chain scaling comes from
