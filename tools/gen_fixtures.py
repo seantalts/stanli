@@ -50,6 +50,9 @@ O0_FIXTURES = {
     "paramcond_effect_ternary",
     "paramcond_intarray",
     "paramcond_local_only",
+    # O1's vectorize_loops hoists target += normal_lpdf(...) out of the loop,
+    # defeating the outlined rejecting-loop check in test_parfor_loops.
+    "parfor_reject",
     "region_map_cf_nested",
     "region_map_cf_variant_o0",
     "region_map_kept_call_inline_o0",
