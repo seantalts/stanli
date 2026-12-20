@@ -25,10 +25,24 @@ function fixtureMir(fixtures) {
   return fs.readFileSync(file, "utf8");
 }
 
+// Strip JS (and, for HTML files, HTML) comments while preserving string and
+// template literals so URLs like "https://..." are not truncated.
+function stripComments(src, isHtml) {
+  const s = isHtml ? src.replace(/<!--[\s\S]*?-->/g, " ") : src;
+  return s.replace(
+      new RegExp(
+          '\\x22(?:\\\\.|[^\\x22\\\\\\r\\n])*\\x22' +
+          '|\\x27(?:\\\\.|[^\\x27\\\\\\r\\n])*\\x27' +
+          '|\\x60(?:\\\\.|[^\\x60\\\\])*\\x60' +
+          '|//[^\\r\\n]*|/\\*[\\s\\S]*?\\*/',
+          "g"),
+      (tok) => (tok.startsWith("//") || tok.startsWith("/*") ? " " : tok));
+}
+
 // Verify that CMakeLists.txt's _stanli_wasm_exports matches every _stanli_* /
-// _bs_* symbol referenced by js/ and the WASM test/check/bench scripts, that
-// each one is actually exported by M, and that dead runtime method cwrap is
-// absent.
+// _bs_* symbol referenced by js/, web/, and the WASM/worker test, check, and
+// bench scripts, that each one is actually exported by M, and that dead
+// runtime method cwrap is absent.
 function checkWasmExports(M) {
   const repo = path.join(__dirname, "..");
   const cmakeText = fs.readFileSync(path.join(repo, "CMakeLists.txt"), "utf8");
@@ -40,24 +54,27 @@ function checkWasmExports(M) {
   if (cmakeSet.size !== cmakeExports.length)
     fail("duplicate entries in _stanli_wasm_exports");
 
-  const jsDir = path.join(repo, "js");
-  const jsFiles = fs.readdirSync(jsDir)
-      .filter((f) => /\.(?:c|m)?js$/.test(f) &&
-                     f !== "stanli.js" && f !== "stanli-compiler.js")
-      .map((f) => path.join("js", f));
+  const generated = new Set(["stanli.js", "stanli-compiler.js", "stanc.js"]);
+  const listDir = (dir, pred) => {
+    const full = path.join(repo, dir);
+    if (!fs.existsSync(full)) return [];
+    return fs.readdirSync(full)
+        .filter((f) => !generated.has(f) && pred(f))
+        .map((f) => path.join(dir, f))
+        .sort();
+  };
   const callerFiles = [
-    ...jsFiles,
-    "tests/test_wasm.cjs",
-    "tests/test_wasm_smoke.cjs",
-    "tests/test_wasm_jit_parity.cjs",
-    "tests/test_worker_diagnostics.cjs",
-    "tools/wasm_check.cjs",
-    "tools/bench_wasm.cjs",
+    ...listDir("js", (f) => /\.(?:c|m)?js$/.test(f)),
+    ...listDir("web", (f) => /\.(?:c|m)?js$|\.html$/.test(f)),
+    ...listDir("tests", (f) => /(?:wasm|worker).*\.cjs$/.test(f)),
+    ...listDir("tools", (f) => /wasm.*\.cjs$/.test(f)),
   ];
-  const symRe = /(?:\bM\.|["'`])(_(?:stanli|bs)_[a-zA-Z0-9_]+)/g;
+  const symRe = new RegExp(
+      "(?:\\.|[\\x22\\x27\\x60])(_(?:stanli|bs)_[a-zA-Z0-9_]+)\\b", "g");
   const usedSet = new Set();
   for (const rel of callerFiles) {
-    const src = fs.readFileSync(path.join(repo, rel), "utf8");
+    const src = stripComments(
+        fs.readFileSync(path.join(repo, rel), "utf8"), rel.endsWith(".html"));
     for (const m of src.matchAll(symRe)) usedSet.add(m[1]);
   }
   const missing = [...usedSet].filter((s) => !cmakeSet.has(s)).sort();
