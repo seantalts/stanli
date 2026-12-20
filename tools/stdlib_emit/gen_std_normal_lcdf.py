@@ -13,8 +13,10 @@ fail with exit code 1 if either file differs from the generated output.
 """
 import argparse
 import difflib
+import os
 import pathlib
 import sys
+import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CPP_PATH = "runtime/kernels/std_normal_lcdf.hpp"
@@ -627,10 +629,9 @@ def main(argv=None):
 
     root = args.root
     stale = False
-    for rel, render in TARGETS:
-        path = root / rel
-        expected = render()
-        if args.check:
+    rendered = [(rel, root / rel, render()) for rel, render in TARGETS]
+    if args.check:
+        for rel, path, expected in rendered:
             if not path.exists():
                 sys.stderr.write(f"gen_std_normal_lcdf: missing {rel}\n")
                 stale = True
@@ -650,10 +651,29 @@ def main(argv=None):
                     "--write\n"
                 )
                 stale = True
-        else:
+        return 1 if stale else 0
+
+    staged = []
+    try:
+        for _, path, expected in rendered:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(expected, encoding="utf-8")
-    return 1 if stale else 0
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{path.name}.", dir=str(path.parent)
+            )
+            tmp_path = pathlib.Path(tmp_name)
+            staged.append((tmp_path, path))
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(expected)
+        for tmp_path, path in staged:
+            os.replace(tmp_path, path)
+    except BaseException:
+        for tmp_path, _ in staged:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    return 0
 
 
 if __name__ == "__main__":
