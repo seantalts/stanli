@@ -38,15 +38,31 @@ inline void gp_vec_exp(const double* in, double* out, size_t n) {
   if (n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
     const int count = static_cast<int>(n);
     vvexp(out, in, &count);
-    return;
+  } else {
+    size_t off = 0;
+    while (off < n) {
+      const int chunk = static_cast<int>(std::min<size_t>(
+          n - off, static_cast<size_t>(std::numeric_limits<int>::max())));
+      block_math::block_exp(in + off, out + off, chunk);
+      off += static_cast<size_t>(chunk);
+    }
   }
-#endif
+#else
   size_t off = 0;
   while (off < n) {
     const int chunk = static_cast<int>(std::min<size_t>(
         n - off, static_cast<size_t>(std::numeric_limits<int>::max())));
     block_math::block_exp(in + off, out + off, chunk);
     off += static_cast<size_t>(chunk);
+  }
+#endif
+  // Preserve exact std::exp rounding in subnormal/underflow/overflow tails
+  // (e.g. exp(-737) scaled by sigma^2 = 1e300).
+  uint32_t tail = 0;
+  for (size_t i = 0; i < n; ++i) tail |= !(in[i] >= -708.0 && in[i] <= 709.0);
+  if (tail) [[unlikely]] {
+    for (size_t i = 0; i < n; ++i)
+      if (!(in[i] >= -708.0 && in[i] <= 709.0)) out[i] = std::exp(in[i]);
   }
 }
 
@@ -901,7 +917,8 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
   if (!x_active && !ard && mode.family == kGpExpQuad) {
     double adjl = 0.0, adjsigma = 0.0;
     for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-      const double d2 = gp_sq_dist_scalar(x_raw + i * D, x_raw + j * D, D);
+      const double d2 = (D == 1) ? (x_raw[i] - x_raw[j]) * (x_raw[i] - x_raw[j])
+                                 : gp_sq_dist(x_raw + i * D, x_raw + j * D, D);
       const double k_val = out[j * N + i];
       const double k_adj = (0.0 + adj[j * N + i]) + adj[i * N + j];
       const double prod_add = k_val * k_adj;

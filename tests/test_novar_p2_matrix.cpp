@@ -1228,6 +1228,33 @@ void gp_cases() {
       compare_results(gp_family_name(f), "zero-d-ard-null-rho", b.r, want);
     }
   }
+  // Subnormal exp tail scaled by large sigma^2 across vectorized GP threshold
+  // (N = 7 -> 21 pairs >= 16).
+  {
+    GpCase g = gp_make(kGpExponential, false, false, 7, 0, 1, false);
+    g.x1 = {0.0, 737.1569671581956, 0.0, 0.0, 0.0, 0.0, 0.0};
+    g.sigma = 1e150;
+    g.rho = {1.0};
+    g.tag = "vec-exp-subnormal-tail";
+    gp_run(g, 12, false);  // active sigma, rho
+  }
+  // D = 4 near-overflow squared-distance reduction parity between Eigen
+  // gp_sq_dist in forward and inactive-x scalar-rho exp_quad replay backward.
+  {
+    GpCase g = gp_make(kGpExpQuad, false, false, 2, 0, 4, false);
+    g.x1 = {0.0,
+            0.0,
+            0.0,
+            0.0,
+            9.480751908109174e153,
+            9.480751908109176e153,
+            1.7302486712325715e146,
+            1.7302486712325715e146};
+    g.sigma = 1.0;
+    g.rho = {1e154};
+    g.tag = "d4-sqdist-overflow-parity";
+    gp_run(g, 12, false);  // active sigma, rho
+  }
   // Finite differences.
   for (GpCov f : kGpFamilies)
     for (bool ard : {false, true})
