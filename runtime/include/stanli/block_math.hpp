@@ -71,7 +71,7 @@ STANLI_BLOCK_NOINLINE inline double stan_log1p_exp_fallback(double x) noexcept {
 }
 
 STANLI_BLOCK_NOINLINE inline double stan_lgamma_fallback(double x) noexcept {
-  return stan::math::lgamma(x);
+  return lgamma_fallback_scalar(x);
 }
 
 }  // namespace detail
@@ -402,7 +402,7 @@ STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
       for (int i = 0; i < m; ++i) {
         const double v = x[i];
         if (!(v >= kLgammaLaneMin && v < kLgammaLaneMax))
-          y[i] = stan::math::lgamma(v);
+          y[i] = lgamma_fallback_scalar(v);
       }
     }
     if (whole) {

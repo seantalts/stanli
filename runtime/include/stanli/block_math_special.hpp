@@ -14,9 +14,6 @@
 
 #include <cmath>
 #include <cstdint>
-#if !defined(_WIN32) && !defined(__MINGW32__)
-#include <math.h>
-#endif
 
 namespace stanli {
 namespace block_math {
@@ -322,20 +319,52 @@ STANLI_BLOCK_ALWAYS_INLINE double lgamma_lane(double x) noexcept {
                    : lgamma_lane_big(x);
 }
 
-// Reentrant lgamma fallback for values outside [kLgammaLaneMin,
-// kLgammaLaneMax).
-STANLI_BLOCK_ALWAYS_INLINE double lgamma_fallback_scalar(double x) noexcept {
-#if !defined(_WIN32) && !defined(__MINGW32__)
-  int sign = 1;
-  return ::lgamma_r(x, &sign);
+// Pure-double positive lgamma helper for reflection (zero libm lgamma, zero
+// signgam, zero Boost). Overflows naturally to +Inf past ~2.55e305.
+STANLI_BLOCK_ALWAYS_INLINE double lgamma_pos_scalar(double x) noexcept {
+  if (x < kLgammaLaneMin) return -std::log(x);
+  if (x < 2.0) return lgamma_lane_small(x);
+  if (x < 8.0) return lgamma_lane_mid(x);
+  return lgamma_lane_big(x);
+}
+
+// Pure-double, reentrant lgamma fallback for values outside [kLgammaLaneMin,
+// kLgammaLaneMax) (subnormals, zero, negatives, huge, Inf, NaN). Uses exact
+// Sterbenz std::round() reduction (zero int cast UB, zero signgam data race,
+// zero Boost) and matches stan::math::lgamma's pole/-Inf convention per
+// platform (NaN on MinGW/_BOOST_LGAMMA, +Inf on POSIX).
+STANLI_BLOCK_NOINLINE inline double lgamma_fallback_scalar(double x) noexcept {
+  constexpr double kPi = 3.1415926535897932384626433832795;
+  if (std::isnan(x)) return x;
+  if (x == 0.0 || x == std::numeric_limits<double>::infinity())
+    return std::numeric_limits<double>::infinity();
+  if (x == -std::numeric_limits<double>::infinity()) {
+#if defined(__MINGW32__) || defined(_BOOST_LGAMMA)
+    return std::numeric_limits<double>::quiet_NaN();
 #else
-  return std::lgamma(x);
+    return std::numeric_limits<double>::infinity();
 #endif
+  }
+  if (x > 0.0) return lgamma_pos_scalar(x);
+  const double ax = -x;
+  const double rnd = std::round(ax);
+  const double d = ax - rnd;  // exact by Sterbenz in [-0.5, 0.5]
+  if (d == 0.0) {
+#if defined(__MINGW32__) || defined(_BOOST_LGAMMA)
+    return std::numeric_limits<double>::quiet_NaN();
+#else
+    return std::numeric_limits<double>::infinity();
+#endif
+  }
+  if (ax < 1e-16) return -std::log(ax);
+  const double ad = std::fabs(d);
+  const double s = ad > 0.25 ? std::cos(kPi * (0.5 - ad)) : std::sin(kPi * ad);
+  return std::log(kPi / s) - lgamma_pos_scalar(1.0 + ax);
 }
 
 // Pure-double scalar lgamma(x): lgamma_lane for positive doubles in
 // [kLgammaLaneMin, kLgammaLaneMax) (<= 2 ULP, exact 0 at 1 and 2) and
-// reentrant libm outside. Skips the integer lookup table check to avoid
+// lgamma_fallback_scalar outside. Skips the integer lookup table check to avoid
 // trunc() overhead on every non-integer call.
 STANLI_BLOCK_ALWAYS_INLINE double lgamma_scalar(double x) noexcept {
   if (x >= kLgammaLaneMin && x < kLgammaLaneMax) return lgamma_lane(x);

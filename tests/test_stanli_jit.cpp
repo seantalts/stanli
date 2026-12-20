@@ -8,6 +8,7 @@
 // test_stanlir and test_stanlir_lower cover the ops one by one.
 #include "expect.hpp"
 
+#include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -407,6 +408,127 @@ void test_pow_pullback_edges() {
   }
 }
 
+// Verify interpreter vs JIT bitwise parity (values, pullbacks, and domain
+// rejections) for the pure-double special functions: Phi, inv_Phi, erfc,
+// digamma, lgamma, and lbeta (scalar + vector, aliased + non-aliased).
+void test_special_fn_parity_and_rejections() {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+  auto check_throw = [](const std::string& what, const Model& M,
+                        const std::vector<double>& x) {
+    bool ithrew = false, jthrew = false;
+    std::string imsg, jmsg;
+    try {
+      auto ri = runner(M);
+      (void)ri->forward(x.data());
+    } catch (const std::exception& e) {
+      ithrew = true;
+      imsg = e.what();
+    }
+    const auto code = compile(M, what);
+    expect_true(what + " compiles: " + code->fallback(), code->compiled());
+    if (!code->compiled()) return;
+    try {
+      auto rj = runner(M);
+      rj->set_jit(code);
+      (void)rj->forward(x.data());
+    } catch (const std::exception& e) {
+      jthrew = true;
+      jmsg = e.what();
+    }
+    expect_true(what + " both throw", ithrew && jthrew);
+    expect_true(what + " same error", imsg == jmsg);
+  };
+
+  // Scalar + block UnaryOp::Lgamma, Digamma, Erfc
+  for (const auto& entry :
+       std::vector<std::tuple<UnaryOp, const char*, std::vector<double>>>{
+           {UnaryOp::Lgamma,
+            "lgamma",
+            {0.25, 1.0, 1.5, 2.0, 5.5, 10.25, 100.5, 511.0, 512.5, 1e300, -0.5,
+             -2.5, -4294967296.5}},
+           {UnaryOp::Digamma,
+            "digamma",
+            {0.25, 0.99, 1.0, 1.4616321449683622, 1.5, 2.0, 7.17e6, 1e12, -0.5,
+             -7.9987924023869406, -15.998673071096979}},
+           {UnaryOp::Erfc,
+            "erfc",
+            {-30.0, -5.0, -1.25, -0.5, 0.0, 0.5, 1.25, 3.0, 27.5}},
+       }) {
+    const UnaryOp uop = std::get<0>(entry);
+    const char* name = std::get<1>(entry);
+    const auto& vals = std::get<2>(entry);
+    const int64_t n = (int64_t)vals.size();
+    auto M_scalar = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      b.target_add(b.unary(uop, p));
+    });
+    for (double v : vals) {
+      same_on_jit(std::string(name) + " scalar " + std::to_string(v), *M_scalar,
+                  {v});
+    }
+    auto M_vec = make([&](Builder& b) {
+      const ValueId p = b.param(Type::vec(n));
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(uop, p)));
+    });
+    same_on_jit(std::string(name) + " vec", *M_vec, vals);
+  }
+
+  // Scalar OP_PHI: values, pullbacks, and NaN rejection
+  auto M_phi = make([&](Builder& b) {
+    const ValueId p = b.param(Type::scalar());
+    b.target_add(b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {p},
+                         Type::scalar(), OP_PHI));
+  });
+  for (double v : {-40.0, -37.5, -5.0, -4.9817816031746318, -1.0, 0.0, 1.5,
+                   8.25, 10.0, -kInf, kInf}) {
+    same_on_jit("Phi scalar " + std::to_string(v), *M_phi, {v});
+  }
+  check_throw("Phi NaN", *M_phi, {kNaN});
+
+  // Scalar OP_INV_PHI: values, pullbacks, and out-of-domain rejections
+  auto M_inv_phi = make([&](Builder& b) {
+    const ValueId p = b.param(Type::scalar());
+    b.target_add(b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {p},
+                         Type::scalar(), OP_INV_PHI));
+  });
+  for (double v : {1e-12, 0.01, 0.075, 0.5, 0.925, 0.9999, 0.99999999986}) {
+    same_on_jit("inv_Phi scalar " + std::to_string(v), *M_inv_phi, {v});
+  }
+  for (double bad : {-0.1, 1.1, kNaN, -kInf, kInf}) {
+    check_throw("inv_Phi reject " + std::to_string(bad), *M_inv_phi, {bad});
+  }
+
+  // Scalar BinaryOp::Lbeta (non-aliased and aliased), NaN passthrough, and
+  // negative-input rejections
+  auto M_lbeta = make([&](Builder& b) {
+    const ValueId a = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Lbeta, a, c));
+  });
+  for (const auto& [a, c] :
+       std::vector<std::pair<double, double>>{{0.39, 8.62},
+                                              {1.5, 2.5},
+                                              {12.0, 34.0},
+                                              {0.5, 50.0},
+                                              {0.0, 1.0},
+                                              {1.0, kInf},
+                                              {kNaN, -1.0},
+                                              {-1.0, kNaN}}) {
+    same_on_jit("lbeta " + std::to_string(a) + "," + std::to_string(c),
+                *M_lbeta, {a, c});
+  }
+  check_throw("lbeta neg a", *M_lbeta, {-0.5, 1.0});
+  check_throw("lbeta neg b", *M_lbeta, {1.0, -0.5});
+
+  auto M_lbeta_alias = make([&](Builder& b) {
+    const ValueId a = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Lbeta, a, a));
+  });
+  same_on_jit("lbeta aliased", *M_lbeta_alias, {2.5});
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +543,8 @@ int main() {
       {"tape_growth", test_tape_growth},
       {"permuted_yields", test_permuted_yields},
       {"pow_pullback_edges", test_pow_pullback_edges},
+      {"special_fn_parity_and_rejections",
+       test_special_fn_parity_and_rejections},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -608,6 +608,27 @@ void check_lgamma() {
   expect_eq("lgamma at the smallest normal", lgamma_lane(kLgammaLaneMin),
             std::lgamma(kLgammaLaneMin));
 
+  // Explicit edge/pole/huge-negative checks comparing lgamma_scalar and
+  // block_lgamma against stan::math::lgamma (zero signgam/int-cast UB).
+  const double lg_edges[] = {0.0,    -0.0,    kInf,          -kInf,  kNaN,
+                             -1.0,   -2.0,    -2.5,          -0.5,   -1.5,
+                             5e-324, -5e-324, 0x1p58,        1e300,  -1e300,
+                             1e306,  -1e306,  -4294967296.5, -1e-20, -1e-15};
+  double lg_blk_out[std::size(lg_edges)]{};
+  block_lgamma(lg_edges, lg_blk_out, (int)std::size(lg_edges));
+  for (size_t i = 0; i < std::size(lg_edges); ++i) {
+    const double x = lg_edges[i];
+    const double want = stan::math::lgamma(x);
+    const double gs = lgamma_scalar(x);
+    const double gb = lg_blk_out[i];
+    const bool ok_s = both_nan(gs, want) || same_bits(gs, want) ||
+                      (std::isfinite(want) && ulps(gs, want) <= 2);
+    const bool ok_b = both_nan(gb, want) || same_bits(gb, want) ||
+                      (std::isfinite(want) && ulps(gb, want) <= 2);
+    expect_true("lgamma_scalar edge " + std::to_string(i), ok_s);
+    expect_true("block_lgamma edge " + std::to_string(i), ok_b);
+  }
+
   // A dense sweep against libm: a million points, log-uniform from 2^-1022
   // to 2^58 and uniform on (0, 20). This measures agreement, not accuracy:
   // the lane is within 2 ULP of the true value and Apple's libm lgamma
@@ -838,8 +859,9 @@ void check_digamma_and_specials() {
   expect_true("Phi_unchecked within 8 ulp", worst_phi <= 8);
 
   // inv_Phi_unchecked_scalar vs stan::math::inv_Phi
-  // Uses log_scalar (<= 1 ULP from std::log); near p=1 the sqrt(-log(1-p))
-  // slope matches mpmath within <= 4 ULP (stan::math::inv_Phi itself ~3.6 ULP).
+  // Parity check against Stan Math's Wichura AS241 mirroring formula
+  // (using log_scalar in the tail); near nextafter(1, 0), the mirroring
+  // formula itself loses precision against true mpmath.
   uint64_t worst_inv_phi = 0;
   for (int i = 0; i < 50000; ++i) {
     const double u = uniform();
