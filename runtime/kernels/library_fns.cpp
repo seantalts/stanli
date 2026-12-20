@@ -159,15 +159,23 @@ void trace_gen_quad_form_bwd(KernelCtx& ctx) {
   const CMapMat D(ctx.in[0].data, dr, dc);
   const CMapMat A(ctx.in[1].data, ar, ac);
   const CMapMat B(ctx.in[2].data, br, bc);
-  if (ctx.in_adj[0].data)
-    MapMat<double>(ctx.in_adj[0].data, dr, dc) +=
-        w * (B.transpose() * A.transpose() * B);
-  if (ctx.in_adj[1].data)
-    MapMat<double>(ctx.in_adj[1].data, ar, ac) +=
-        w * (B * D.transpose() * B.transpose());
-  if (ctx.in_adj[2].data)
-    MapMat<double>(ctx.in_adj[2].data, br, bc) +=
-        w * (A * B * D + A.transpose() * B * D.transpose());
+  if (ctx.in_adj[0].data) {
+    const Mat<double> t0 = B.transpose() * A.transpose();
+    const Mat<double> t1 = t0 * B;
+    MapMat<double>(ctx.in_adj[0].data, dr, dc) += w * t1;
+  }
+  if (ctx.in_adj[1].data) {
+    const Mat<double> t0 = B * D.transpose();
+    const Mat<double> t1 = t0 * B.transpose();
+    MapMat<double>(ctx.in_adj[1].data, ar, ac) += w * t1;
+  }
+  if (ctx.in_adj[2].data) {
+    const Mat<double> t0 = A * B;
+    const Mat<double> t1 = t0 * D;
+    const Mat<double> t2 = A.transpose() * B;
+    const Mat<double> t3 = t2 * D.transpose();
+    MapMat<double>(ctx.in_adj[2].data, br, bc) += w * (t1 + t3);
+  }
 }
 
 void trace_dot_fwd(KernelCtx& ctx) {

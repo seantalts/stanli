@@ -128,7 +128,28 @@
       Matrix<double, Dynamic, Dynamic>>(Matrix<double, Dynamic, Dynamic>&);    \
   P Index internal::llt_inplace<double, Lower>::unblocked<                     \
       Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>>(       \
-      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&);
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&);      \
+  P void                                                                       \
+  internal::evaluateProductBlockingSizesHeuristic<double, double, 1, Index>(   \
+      Index&, Index&, Index&, Index);                                          \
+  P void                                                                       \
+  internal::evaluateProductBlockingSizesHeuristic<double, double, 4, Index>(   \
+      Index&, Index&, Index&, Index);                                          \
+  P void HouseholderSequence<Matrix<double, Dynamic, Dynamic>,                 \
+                             Matrix<double, Dynamic, 1>, OnTheLeft>::          \
+      evalTo<Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>>(    \
+          Matrix<double, Dynamic, Dynamic>&, Matrix<double, Dynamic, 1>&)      \
+          const;                                                               \
+  P void HouseholderSequence<                                                  \
+      Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>,            \
+      OnTheLeft>::applyThisOnTheLeft<Matrix<double, Dynamic, Dynamic>,         \
+                                     Matrix<double, 1, Dynamic, RowMajor>>(    \
+      Matrix<double, Dynamic, Dynamic>&,                                       \
+      Matrix<double, 1, Dynamic, RowMajor>&, bool) const;                      \
+  P void internal::householder_qr_inplace_unblocked<                           \
+      Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>>(           \
+      Matrix<double, Dynamic, Dynamic>&, Matrix<double, Dynamic, 1>&,          \
+      double*);
 // NOLINTEND(bugprone-macro-parentheses)
 
 #ifndef STANLI_EIGEN_INSTANCES_DEFINE

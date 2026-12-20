@@ -414,14 +414,6 @@ double vec_forward(KernelCtx& ctx, const DlmDims& d, bool need_stash,
     lp = forward_vec_n1(d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr,
                         G_ptr[0], V_ptr, W_ptr[0], m0_ptr[0], C0_ptr[0],
                         ctx.scratch);
-  } else if (d.n == 2) {
-    lp =
-        forward_vec<2>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr,
-                       G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr, ctx.scratch);
-  } else if (d.n == 3) {
-    lp =
-        forward_vec<3>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr,
-                       G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr, ctx.scratch);
   } else {
     lp = forward_vec<Eigen::Dynamic>(d.n, d.r, d.T, d.include_const, need_stash,
                                      y_ptr, F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr,
@@ -434,12 +426,6 @@ void vec_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,
                   const double* G_ptr) {
   if (d.n == 1) {
     backward_vec_n1(d.r, d.T, ctx.out_adj, F_ptr, G_ptr[0], ctx.scratch,
-                    ctx.in_adj[0].data, ctx.in_adj[1].data);
-  } else if (d.n == 2) {
-    backward_vec<2>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
-                    ctx.in_adj[0].data, ctx.in_adj[1].data);
-  } else if (d.n == 3) {
-    backward_vec<3>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr, ctx.scratch,
                     ctx.in_adj[0].data, ctx.in_adj[1].data);
   } else {
     backward_vec<Eigen::Dynamic>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr,

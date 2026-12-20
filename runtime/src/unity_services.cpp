@@ -9,7 +9,5 @@
 
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
-#include "unconstrain.cpp"         // NOLINT(bugprone-suspicious-include)
-#include "estimate.cpp"            // NOLINT(bugprone-suspicious-include)
-#include "algorithms.cpp"          // NOLINT(bugprone-suspicious-include)
-#include "pathfinder_service.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "unconstrain.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "estimate.cpp"     // NOLINT(bugprone-suspicious-include)

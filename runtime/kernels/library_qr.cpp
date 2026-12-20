@@ -141,8 +141,9 @@ void qr_reverse(const libdbl::CMat& a, const libdbl::CMat* q_adj,
       const Eigen::RowVectorXd z =
           v.transpose() * rows;  // Q_k = Q_{k+1} - tau v z
       auto G = Q_adj.bottomRows(r);
-      tau_adj[k] += -(v.transpose() * G * z.transpose())(0);
-      VecD v_full_adj = -tau * (G * z.transpose());
+      const VecD Gz = G * z.transpose();
+      tau_adj[k] += -v.dot(Gz);
+      VecD v_full_adj = -tau * Gz;
       const Eigen::RowVectorXd z_adj = -tau * (v.transpose() * G);
       G += v * z_adj;
       v_full_adj += rows * z_adj.transpose();

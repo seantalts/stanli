@@ -643,6 +643,12 @@ void ordering_bwd(KernelCtx&) {}
 
 // Eigen's packet log, a ulp off libm on some arguments. The matching packet
 // exp is NOT taken: it puts kronecker_gp over its reference gate.
+// out[0..n) = log of in[0..n), as Eigen's array log. in and out may alias.
+static void packet_log(const double* in, double* out, int64_t n) {
+  const Eigen::ArrayXd x = Eigen::Map<const Eigen::ArrayXd>(in, n);
+  Eigen::Map<Eigen::ArrayXd>(out, n) = x.log();
+}
+
 // Variant kPacketUnaryVariant: one packet run per Eigen object of idata[0]
 // elements (packet_unary.hpp). Variant 0 keeps the whole input as one run.
 void logv_fwd(KernelCtx& ctx) {

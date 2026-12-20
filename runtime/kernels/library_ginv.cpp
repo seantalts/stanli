@@ -49,11 +49,25 @@ void ginv_bwd(KernelCtx& ctx) {
   } else {
     inv_G = (G.transpose() * G).ldlt().solve(G.transpose());
   }
-  G_adj += -(inv_G.transpose() * inv_adj * inv_G.transpose()) +
-           (-G * inv_G + MatD::Identity(m, m)) * inv_adj.transpose() * inv_G *
-               inv_G.transpose() +
-           inv_G.transpose() * inv_G * inv_adj.transpose() *
-               (-inv_G * G + MatD::Identity(n, n));
+  // Materialize each product left-to-right (preserving the original grouping
+  // so seed scaling happens before multiplying two inv_G factors) and sum
+  // into a single delta before adding to G_adj (avoiding premature
+  // cancellation against a pre-existing adjoint).
+  const MatD t1a = inv_G.transpose() * inv_adj;
+  const MatD term1 = -(t1a * inv_G.transpose());
+  MatD mg = -(G * inv_G);
+  mg.diagonal().array() += 1.0;
+  const MatD t2a = mg * inv_adj.transpose();
+  const MatD t2b = t2a * inv_G;
+  const MatD term2 = t2b * inv_G.transpose();
+  MatD gm = -(inv_G * G);
+  gm.diagonal().array() += 1.0;
+  const MatD t3a = inv_G.transpose() * inv_G;
+  const MatD t3b = t3a * inv_adj.transpose();
+  const MatD term3 = t3b * gm;
+  MatD delta = term1 + term2;
+  delta += term3;
+  G_adj += delta;
 }
 
 }  // namespace
