@@ -85,7 +85,7 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
   block.bottomRightCorner(n, n) = tAt;
   block.topRightCorner(n, n) = E;
   const MatD X = stan::math::matrix_exp(block);
-  const auto Ls = X.topRightCorner(n, n);
+  const MatD Ls = X.topRightCorner(n, n);
   if (a_adj) {
     if (std::isfinite(t)) {
       int e_t = 0;

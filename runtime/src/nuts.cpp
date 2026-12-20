@@ -1,3 +1,4 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
 #include <stanli/nuts.hpp>
 
 #include <stanli/dense_blas.hpp>

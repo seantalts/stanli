@@ -1,21 +1,17 @@
 #include <stanli/function_registry.hpp>
 #include <stanli/mir.hpp>
 
-#include <boost/container/small_vector.hpp>
-#include <boost/container/new_allocator.hpp>
-
 #include <stdexcept>
-#include <boost/unordered/unordered_flat_map.hpp>
+#include <unordered_map>
+#include <vector>
 
 namespace stanli {
 namespace {
 
-using Overloads = boost::container::small_vector<
-    const FunctionSpec*, 1,
-    boost::container::new_allocator<const FunctionSpec*>>;
+using Overloads = std::vector<const FunctionSpec*>;
 
 struct FunctionRegistryIndex {
-  boost::unordered_flat_map<std::string_view, Overloads> by_name;
+  std::unordered_map<std::string_view, Overloads> by_name;
   std::array<std::vector<const FunctionSpec*>, 2> by_family;
 
   FunctionRegistryIndex() {

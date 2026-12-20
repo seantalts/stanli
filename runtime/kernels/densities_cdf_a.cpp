@@ -25,7 +25,10 @@
 #include <stan/math/prim/fun/log1m_exp.hpp>
 #include <stan/math/prim/fun/prod.hpp>
 
-#include <stan/math/prim/err.hpp>
+#include <stan/math/prim/err/check_bounded.hpp>
+#include <stan/math/prim/err/check_consistent_sizes.hpp>
+#include <stan/math/prim/err/check_nonnegative.hpp>
+#include <stan/math/prim/err/check_positive_finite.hpp>
 #include <stan/math/prim/fun/beta.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>

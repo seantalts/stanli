@@ -18,6 +18,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/elementwise.cpp
   runtime/kernels/unity_matrix_glm.cpp
   runtime/kernels/unity_matrix_solve.cpp
+  runtime/kernels/unity_matrix_solve_extra.cpp
   runtime/kernels/dlm_obs.cpp
   # The one copy of Eigen's dense double kernels (see stanli/eigen_instances.hpp),
   # listed here so that it compiles with the same options as the kernels above.
@@ -52,9 +53,11 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # of in each of them. The hot single sources above do not include it.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
+  runtime/src/unity_runtime_support.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
   runtime/src/unity_services.cpp
+  runtime/src/unity_services_alg.cpp
   runtime/kernels/unity_probability.cpp
   runtime/kernels/unity_kernels_misc.cpp
   runtime/kernels/fused_glm_gather.cpp
@@ -62,12 +65,15 @@ set(STANLI_RUNTIME_SOURCES
   ${STANLI_MATRIX_KERNEL_SOURCES}
   runtime/kernels/unity_dlm_obs.cpp
   runtime/kernels/unity_algebra.cpp
+  runtime/kernels/unity_library_fns.cpp
   runtime/kernels/unity_library_matrix_exp.cpp
+  runtime/kernels/unity_library_qr.cpp
   runtime/kernels/unity_library_ginv.cpp
   runtime/kernels/unity_solvers.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/unity_constrain.cpp
-  runtime/src/unity_samplers.cpp
+  runtime/src/nuts.cpp
+  runtime/src/diagnose.cpp
   runtime/src/walnuts.cpp
   runtime/src/pathfinder.cpp
   runtime/src/laplace.cpp)
@@ -90,7 +96,8 @@ set(STANLI_IR_SOURCES
   runtime/src/jit_tier1.cpp
   runtime/src/jit_blas.cpp
   runtime/src/jit_fused_kernels.cpp
-  runtime/src/jit_small_linalg.cpp)
+  runtime/src/jit_small_linalg.cpp
+  runtime/src/cold_math.cpp)
 
 # The JIT (runtime/src/jit_veclift.hpp): a StanLIR frontend in plain C++17
 # over libs/veclift. Natively (STANLI_ENABLE_JIT) it generates ARM64 or

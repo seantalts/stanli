@@ -49,11 +49,18 @@ void ginv_bwd(KernelCtx& ctx) {
   } else {
     inv_G = (G.transpose() * G).ldlt().solve(G.transpose());
   }
-  G_adj += -(inv_G.transpose() * inv_adj * inv_G.transpose()) +
-           (-G * inv_G + MatD::Identity(m, m)) * inv_adj.transpose() * inv_G *
-               inv_G.transpose() +
-           inv_G.transpose() * inv_G * inv_adj.transpose() *
-               (-inv_G * G + MatD::Identity(n, n));
+  MatD term1 = -(inv_G.transpose() * inv_adj * inv_G.transpose());
+  MatD mg = -(G * inv_G);
+  mg.diagonal().array() += 1.0;
+  MatD inv_GGt = inv_G * inv_G.transpose();
+  MatD term2 = mg * inv_adj.transpose() * inv_GGt;
+  MatD gm = -(inv_G * G);
+  gm.diagonal().array() += 1.0;
+  MatD inv_GtG = inv_G.transpose() * inv_G;
+  MatD term3 = inv_GtG * inv_adj.transpose() * gm;
+  G_adj += term1;
+  G_adj += term2;
+  G_adj += term3;
 }
 
 }  // namespace

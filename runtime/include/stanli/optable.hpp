@@ -13,6 +13,15 @@
 
 namespace stanli {
 
+// Out-of-line wrappers for cold Boost Math-backed scalar functions (defined in
+// runtime/src/cold_math.cpp) so headers and callers avoid parsing their header
+// graphs.
+double cold_inv_erfc(double x);
+double cold_lambert_w0(double x);
+double cold_lambert_wm1(double x);
+double cold_log_modified_bessel_first_kind(double v, double z);
+int cold_choose(int n, int k);
+
 // The enum and the name table are generated from this list. The scalar
 // binary ops also appear in the STANLI_SCALAR_BINARY*_LIST lists below, which
 // give their evaluators.
@@ -716,12 +725,12 @@ inline double erfc_slope(double x) {
          : seed * (logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *     \
                    (3.0 * 0.07056 * (x * x) + 1.5976))),                       \
     UnaryTopology::Chained)                                                    \
-  X(OP_INV_ERFC, inv_erfc, stan::math::inv_erfc(x),                            \
+  X(OP_INV_ERFC, inv_erfc, stanli::cold_inv_erfc(x),                           \
     -(seed * std::exp(stan::math::LOG_SQRT_PI - stan::math::LOG_TWO + y * y)), \
     UnaryTopology::Chained)                                                    \
-  X(OP_LAMBERT_W0, lambert_w0, stan::math::lambert_w0(x),                      \
+  X(OP_LAMBERT_W0, lambert_w0, stanli::cold_lambert_w0(x),                     \
     seed / (x + std::exp(y)), UnaryTopology::Chained)                          \
-  X(OP_LAMBERT_WM1, lambert_wm1, stan::math::lambert_wm1(x),                   \
+  X(OP_LAMBERT_WM1, lambert_wm1, stanli::cold_lambert_wm1(x),                  \
     seed / (x + std::exp(y)), UnaryTopology::Chained)                          \
   X(OP_STD_NORMAL_LOG_QF, std_normal_log_qf, stan::math::std_normal_log_qf(x), \
     (std::isinf(x) && x < 0.0                                                  \

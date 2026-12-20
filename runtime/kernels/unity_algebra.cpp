@@ -9,5 +9,4 @@
 
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
-#include "algebra.cpp"      // NOLINT(bugprone-suspicious-include)
-#include "library_fns.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "algebra.cpp"  // NOLINT(bugprone-suspicious-include)

@@ -1,3 +1,4 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
 #include <stanli/diagnose.hpp>
 
 #include <boost/accumulators/accumulators.hpp>

@@ -8,7 +8,6 @@
 #include <stan/math/prim/err/check_nonnegative.hpp>
 #include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/err/out_of_range.hpp>
-#include <stan/math/prim/fun/choose.hpp>
 #include <stan/math/prim/fun/identity_matrix.hpp>
 #include <stan/math/prim/fun/linspaced_array.hpp>
 #include <stan/math/prim/fun/linspaced_int_array.hpp>
@@ -1893,7 +1892,7 @@ int evaluate_integer_binary_builtin(uint16_t opcode, int lhs, int rhs) {
     case OP_DIV:
       return int_arith(IntOp::Div, lhs, rhs);
     case OP_CHOOSE:
-      return stan::math::choose(lhs, rhs);
+      return stanli::cold_choose(lhs, rhs);
     default:
       throw std::logic_error("integer binary builtin has no evaluator");
   }

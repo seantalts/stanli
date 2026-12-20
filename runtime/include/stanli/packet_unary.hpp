@@ -6,8 +6,6 @@
 // overload on one contiguous Eigen object, through an aligned temporary, as
 // CmdStan computes it into a freshly allocated result.
 
-#include <stan/math/prim/fun/Eigen.hpp>
-
 #include <cstdint>
 
 namespace stanli {
@@ -21,11 +19,5 @@ inline constexpr uint8_t kPacketUnaryVariant = 1;
 // Math's prim dot_product and row-vector-times-vector multiply call it.
 // Eigen 5 folds it with four fused multiply-add packet accumulators.
 inline constexpr uint8_t kDotEigen = 2;
-
-// out[0..n) = log of in[0..n), as Eigen's array log. in and out may alias.
-inline void packet_log(const double* in, double* out, int64_t n) {
-  const Eigen::ArrayXd x = Eigen::Map<const Eigen::ArrayXd>(in, n);
-  Eigen::Map<Eigen::ArrayXd>(out, n) = x.log();
-}
 
 }  // namespace stanli

@@ -10,10 +10,8 @@
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/expm1.hpp>
 #include <stan/math/prim/fun/inv_Phi.hpp>
-#include <stan/math/prim/fun/inv_erfc.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/inv_sqrt.hpp>
-#include <stan/math/prim/fun/lambert_w.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1m_exp.hpp>
 #include <stan/math/prim/fun/log1m_inv_logit.hpp>
@@ -21,7 +19,6 @@
 #include <stan/math/prim/fun/log1p_exp.hpp>
 #include <stan/math/prim/fun/log2.hpp>
 #include <stan/math/prim/fun/log_inv_logit.hpp>
-#include <stan/math/prim/fun/log_modified_bessel_first_kind.hpp>
 #include <stan/math/prim/fun/tgamma.hpp>
 #include <stan/math/prim/fun/trigamma.hpp>
 #include <stan/math/prim/prob/std_normal_log_qf.hpp>
@@ -249,8 +246,8 @@ inline double log_bessel_i0_minus_z(double z) {
 inline double one_minus_log_bessel_i0_deriv(double z) {
   if (z == 0.0) return 1.0;
   if (z < 7.75) {
-    return 1.0 - std::exp(stan::math::log_modified_bessel_first_kind(1.0, z) -
-                          stan::math::log_modified_bessel_first_kind(0.0, z));
+    return 1.0 - std::exp(cold_log_modified_bessel_first_kind(1.0, z) -
+                          cold_log_modified_bessel_first_kind(0.0, z));
   }
   const double inv_z = 1.0 / z;
   double p = 0.0;
@@ -295,8 +292,8 @@ inline double one_minus_log_bessel_i0_deriv(double z) {
 inline double log_bessel_i0_deriv(double z) {
   if (z == 0.0) return 0.0;
   if (z < 7.75) {
-    return std::exp(stan::math::log_modified_bessel_first_kind(1.0, z) -
-                    stan::math::log_modified_bessel_first_kind(0.0, z));
+    return std::exp(cold_log_modified_bessel_first_kind(1.0, z) -
+                    cold_log_modified_bessel_first_kind(0.0, z));
   }
   return 1.0 - one_minus_log_bessel_i0_deriv(z);
 }
