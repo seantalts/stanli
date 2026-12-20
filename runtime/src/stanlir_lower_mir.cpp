@@ -1099,7 +1099,8 @@ class Lowerer {
   // the incoming adjoint by the partials that vg computed; otherwise the
   // value alone. The partials that nothing reads go to grad_values_.
   Val grad_call(const mir::FunDef& f, const std::string& vg_name,
-                const std::vector<Val>& args, const std::vector<bool>& vars);
+                const std::vector<Val>& args, const std::vector<bool>& vars,
+                bool propto);
   // How many @vjp primals and pullbacks enclose the lowering: a @vjp call
   // inside one runs its primal alone. A reduce_sum chunk program from which
   // no derivative leaves starts at 1 (lower_reduce_chunk).
@@ -2919,6 +2920,17 @@ void Lowerer::stmt(const mir::Stmt& s) {
             v = to_real(v);
           const std::string key = result_key(k);
           const Binding* prior = find_local(key);
+          // Empty arrays of the same rank and leaf carry no elements, though
+          // an early return copied from a parameter (e.g. array[0] vector[2])
+          // and a fallback `size(av) > 0 ? rows(av[1]) : 0` can disagree on
+          // the unused inner extent.
+          if (prior && !same_shape(prior->val, v) &&
+              prior->val.kind == ViewKind::Array && v.kind == ViewKind::Array &&
+              prior->val.leaf == v.leaf && prior->val.len == 0 && v.len == 0 &&
+              prior->val.dims.size() == v.dims.size() &&
+              prior->val.is_int == v.is_int) {
+            v = prior->val;
+          }
           if (prior &&
               (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
             refuse("function returns values of different types");
@@ -7144,7 +7156,7 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
 
 Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
                        const std::vector<Val>& args,
-                       const std::vector<bool>& vars) {
+                       const std::vector<bool>& vars, bool propto) {
   // stanc3's rule: the arguments that are neither data nor integers take a
   // partial, and vg returns the value and then one partial per such
   // argument, in order.
@@ -7198,7 +7210,7 @@ Val Lowerer::grad_call(const mir::FunDef& f, const std::string& vg_name,
   {
     const Depth depth(pullback_depth_, pullback);
     const uint32_t first = (uint32_t)m_.num_ops();
-    function_body(*vg, args, vars, false);
+    function_body(*vg, args, vars, propto);
     grad_values_.bodies.emplace_back(first, (uint32_t)m_.num_ops());
   }
   std::vector<Val> out = results_;
@@ -7269,7 +7281,7 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
                                             const std::vector<bool>& vars,
                                             bool propto) {
   if (const std::string* vg_name = f.grad_fn())
-    return grad_call(f, *vg_name, args, vars);
+    return grad_call(f, *vg_name, args, vars, propto);
   const std::string* g_name = f.vjp_fn();
   // write_array and a pullback take no derivative, so the primal alone
   // serves; so does a primal that another primal calls, whose results no

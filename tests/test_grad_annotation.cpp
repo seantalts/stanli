@@ -745,6 +745,85 @@ model {
     for (double g : r.grad)
       expect_true("early_return_guard: zero grad on early return", g == 0.0);
   }
+  // Out-of-support with non-empty array[] vector (exercises element-wise zero loop)
+  {
+    const std::vector<double> q = {-1.0, 0.1, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0,
+                                   4.0,  0.5, -0.5, 1.0, 2.0, 3.0, 4.0};
+    const Run r = run("guarded_nonempty_early", src, R"({"K": 2, "M": 2})", q);
+    expect_true("early_return_guard: non-empty out of support returns -inf",
+                r.lp == -std::numeric_limits<double>::infinity());
+    for (double g : r.grad)
+      expect_true("early_return_guard: non-empty zero grad on early return",
+                  g == 0.0);
+  }
+}
+
+// A `@grad` density calling `normal_lupdf` inside its body preserves
+// normalized (`_lpdf`) vs unnormalized (`_lupdf` / `~`) propto behavior for
+// both parameter and data arguments, in both interpreter and Native JIT.
+void density_propto() {
+  const std::string fns = R"(
+functions {
+  @grad
+  real my_norm_lpdf(real x) {
+    return with_grad(normal_lupdf(x | 0, 1), -x);
+  }
+}
+)";
+  const double kLog2PiHalf = 0.5 * std::log(2.0 * std::acos(-1.0));
+  const double x = 1.5;
+  const double xd = 0.5;
+  const std::string data = R"({"xd": 0.5})";
+  const SavedEnv saved(
+      {"STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
+  for (int jit = 0; jit < 2; ++jit) {
+    if (jit) {
+      test_unsetenv("STANLI_DISABLE_JIT");
+      test_setenv("STANLI_JIT_FORCE", "1");
+      test_setenv("STANLI_JIT_SYNC", "1");
+    } else {
+      test_unsetenv("STANLI_JIT_FORCE");
+      test_setenv("STANLI_DISABLE_JIT", "1");
+    }
+    const std::string tag = jit ? "jit" : "interp";
+    const std::string lpdf_param = fns + R"(
+data { real xd; }
+parameters { real x; }
+model { target += my_norm_lpdf(x); }
+)";
+    const std::string lpdf_data = fns + R"(
+data { real xd; }
+parameters { real x; }
+model { target += my_norm_lpdf(xd); }
+)";
+    const std::string lupdf_param = fns + R"(
+data { real xd; }
+parameters { real x; }
+model { target += my_norm_lupdf(x); }
+)";
+    const std::string lupdf_data = fns + R"(
+data { real xd; }
+parameters { real x; }
+model { target += my_norm_lupdf(xd); }
+)";
+    const std::string tilde_param = fns + R"(
+data { real xd; }
+parameters { real x; }
+model { x ~ my_norm(); }
+)";
+    check("density_propto " + tag + " lpdf(param)",
+          run("dp_lp", lpdf_param, data, {x}), -kLog2PiHalf - 0.5 * x * x,
+          {-x});
+    check("density_propto " + tag + " lpdf(data)",
+          run("dp_ld", lpdf_data, data, {x}), -kLog2PiHalf - 0.5 * xd * xd,
+          {0.0});
+    check("density_propto " + tag + " lupdf(param)",
+          run("dp_up", lupdf_param, data, {x}), -0.5 * x * x, {-x});
+    check("density_propto " + tag + " lupdf(data)",
+          run("dp_ud", lupdf_data, data, {x}), 0.0, {0.0});
+    check("density_propto " + tag + " tilde(param)",
+          run("dp_tp", tilde_param, data, {x}), -0.5 * x * x, {-x});
+  }
 }
 
 // Overloaded @grad functions get distinct helper names, and `with_grad` is a
@@ -841,6 +920,7 @@ int main() {
                                          loop_rollback,
                                          unread_partial_scope,
                                          early_return_guard,
+                                         density_propto,
                                          overloaded_and_outside_with_grad,
                                          reject_invalid_syntax};
   for (auto c : cases) {
