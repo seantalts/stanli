@@ -2055,8 +2055,13 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
 // ---- Process-once fork-safe initialization --------------------------------
 
 struct KernelBatch {
+  struct Binding {
+    void* target;
+    void (*assign)(void*, const mj::OwnedExecSlab&, size_t);
+  };
+
   std::vector<mj::Code> codes;
-  std::vector<void**> targets;
+  std::vector<Binding> bindings;
 
   template <typename FnPtr>
   bool add(mj::Code&& code, SmallKernels* sk, FnPtr& dst) {
@@ -2064,14 +2069,17 @@ struct KernelBatch {
     sk->info.total_code_bytes += code.bytes.size();
     sk->info.num_kernels += 1;
     codes.push_back(std::move(code));
-    targets.push_back(reinterpret_cast<void**>(&dst));
+    bindings.push_back({static_cast<void*>(&dst),
+                        [](void* p, const mj::OwnedExecSlab& slab, size_t i) {
+                          *static_cast<FnPtr*>(p) = slab.entry_as<FnPtr>(i);
+                        }});
     return true;
   }
 
   bool install(SmallKernels& sk, std::string* err) {
     if (!sk.slab.install(codes, err)) return false;
-    for (size_t i = 0; i < targets.size(); ++i) {
-      *targets[i] = sk.slab.entry(i);
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      bindings[i].assign(bindings[i].target, sk.slab, i);
     }
     return true;
   }
@@ -2090,7 +2098,7 @@ inline const SmallKernels* get_kernels() noexcept {
 
     KernelBatch batch;
     batch.codes.reserve(41);
-    batch.targets.reserve(41);
+    batch.bindings.reserve(41);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
