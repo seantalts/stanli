@@ -208,13 +208,22 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
 }
 
 // Scalar erfc'(x) = -2/sqrt(pi) * exp(-x^2): uses erfc_slope_lane where faster
-// than libm, libm exp on baseline x86-64.
+// than libm, libm exp with Veltkamp-Dekker x^2 error correction (matching
+// stanli::erfc_slope) on baseline x86-64.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_scalar(double x) noexcept {
   if constexpr (kBlockErfcLanes) {
     return erfc_slope_lane(x);
   } else {
     constexpr double kNegTwoOverSqrtPi = -1.1283791670955125738961589031215452;
-    return kNegTwoOverSqrtPi * std::exp(-(x * x));
+    const double ex = std::exp(-(x * x));
+    if (ex == 0.0) return -0.0;
+    if (std::fabs(x) <= 2.0) return kNegTwoOverSqrtPi * ex;
+    const double x2 = x * x;
+    const double c = 134217729.0 * x;
+    const double xh = c - (c - x);
+    const double xl = x - xh;
+    const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
+    return kNegTwoOverSqrtPi * (ex * (1.0 - e));
   }
 }
 
