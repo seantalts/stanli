@@ -147,11 +147,12 @@ def check_kernel_against_dense_c(inner, seed):
         assert np.abs(g_z - want).max() <= 1e-10 * max(1, np.abs(want).max())
         names = inner._column_names()
         row = np.empty(len(names))
-        stanli._lib.stanli_wa_row(whitened._m, stanli._dptr(z),
-                                  stanli._dptr(row))
+        stanli._runtime._lib.stanli_wa_row(
+            whitened._m, stanli._runtime._dptr(z), stanli._runtime._dptr(row))
         row_i = np.empty(len(names))
-        stanli._lib.stanli_wa_row(inner._m, stanli._dptr(q_of_z(z)),
-                                  stanli._dptr(row_i))
+        stanli._runtime._lib.stanli_wa_row(
+            inner._m, stanli._runtime._dptr(q_of_z(z)),
+            stanli._runtime._dptr(row_i))
         keep = [i for i, nm in enumerate(names) if not nm.startswith("y_rep")]
         assert np.abs(row[keep] - row_i[keep]).max() <= 1e-10 * max(
             1, np.abs(row_i[keep]).max())
@@ -180,8 +181,8 @@ def test_unconstrain_round_trip_with_c():
     for _ in range(3):
         z = 0.4 * rng.randn(n)
         row = np.empty(len(names))
-        stanli._lib.stanli_wa_row(whitened._m, stanli._dptr(z),
-                                  stanli._dptr(row))
+        stanli._runtime._lib.stanli_wa_row(
+            whitened._m, stanli._runtime._dptr(z), stanli._runtime._dptr(row))
         values = {}
         for name, value in list(zip(names, row))[:n_con]:
             values.setdefault(name.split("[")[0], []).append(float(value))

@@ -133,7 +133,8 @@ class Fixture:
 def wa_row(model, q):
     names = model._column_names()
     out = np.empty(len(names))
-    rc = stanli._lib.stanli_wa_row(model._m, stanli._dptr(q), stanli._dptr(out))
+    rc = stanli._runtime._lib.stanli_wa_row(
+        model._m, stanli._runtime._dptr(q), stanli._runtime._dptr(out))
     assert rc == 0
     return names, out
 
@@ -264,7 +265,7 @@ def test_inner_survives_whitened_model():
 
 
 def test_whitening_says_once_that_it_is_experimental():
-    stanli._experimental_notified.clear()
+    stanli._runtime._experimental_notified.clear()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         Fixture(es_model(), 15)

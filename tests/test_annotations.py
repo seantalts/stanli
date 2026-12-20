@@ -52,12 +52,12 @@ def quiet(fn, *args, **kwargs):
 
 def compiler_paths():
     paths = []
-    if stanli._lib.stanli_has_embedded_stanc():
+    if stanli._runtime._lib.stanli_has_embedded_stanc():
         paths.append(contextlib.nullcontext)
     suffix = ".exe" if sys.platform == "win32" else ""
-    if (stanli._BIN / ("stanli-compile" + suffix)).is_file():
+    if (stanli._runtime._BIN / ("stanli-compile" + suffix)).is_file():
         paths.append(lambda: mock.patch.object(
-            stanli._lib, "stanli_has_embedded_stanc", return_value=0))
+            stanli._runtime._lib, "stanli_has_embedded_stanc", return_value=0))
     return paths
 
 

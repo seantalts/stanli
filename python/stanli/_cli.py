@@ -23,14 +23,13 @@ def _encode(arg):
 
 def run(args):
     """Runs ``stanli ARGS...`` in this process and returns its exit code."""
-    import stanli
+    from ._runtime import _lib as lib, runtime_path
 
-    lib = stanli._lib
     try:
         entry = lib.stanli_cli_run
     except AttributeError:
         sys.stderr.write(
-            f"stanli: the runtime at {stanli.runtime_path()} has no command "
+            f"stanli: the runtime at {runtime_path()} has no command "
             "line (stanli_cli_run); reinstall stanli\n")
         return 1
     argv = ["stanli", *args]
@@ -40,7 +39,7 @@ def run(args):
     # beside the executable (here, Python) and then on PATH. The package
     # ships it beside the library, so put that directory on PATH.
     if not lib.stanli_has_embedded_stanc():
-        bin_dir = str(pathlib.Path(stanli.runtime_path()).parent)
+        bin_dir = str(pathlib.Path(runtime_path()).parent)
         os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
     # Anything Python printed first must come out before the C output.
     sys.stdout.flush()

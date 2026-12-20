@@ -817,3 +817,32 @@ def bind(lib):
         fn.restype = restype
         fn.argtypes = argtypes
     return lib
+
+
+def check_layouts(lib, mirrors=None):
+    """Refuse a runtime whose structs differ from the ctypes mirrors.
+
+    Call bind(lib) first so the layout accessors have prototypes.
+    A mirror with a field at the wrong offset does not fail: the call
+    reads the wrong bytes and runs with the wrong settings.
+    """
+    if mirrors is None:
+        mirrors = {name: cls for name, cls in STRUCTS.items()
+                   if name != "stanli_field_layout"}
+    table = lib.stanli_field_layouts()
+    runtime = {}
+    for i in range(lib.stanli_n_field_layouts()):
+        e = table[i]
+        runtime.setdefault(e.type.decode(), (e.type_size, {}))[1][
+            e.field.decode()] = (e.offset, e.size)
+    for name, mirror in mirrors.items():
+        type_size, fields = runtime.get(name, (None, {}))
+        ours = {f: (getattr(mirror, f).offset,
+                    getattr(mirror, f).size)
+                for f, _ in mirror._fields_}
+        if type_size != ctypes.sizeof(mirror) or ours != fields:
+            raise ImportError(
+                f"the stanli runtime's {name} differs from this "
+                f"package's copy (runtime {type_size} bytes "
+                f"{fields}, package {ctypes.sizeof(mirror)} bytes "
+                f"{ours}); reinstall stanli")
