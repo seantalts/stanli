@@ -1,16 +1,16 @@
 {
-  "runtime_base": "ffb6ee3a99dfa658b7e11c6fe7decac98d9fd1b3",
+  "runtime_base": "9a021d748408be011a981c742bfafc95522ffad7",
   "files": {
-    "build-rel/CMakeCache.txt": "2791dbd88b4da043b43c3168cf54e82342910c6cd0985a25ec2dec8623997a24",
-    "build-rel/bench_grad": "302e7d9d0dcbed72889033682a9dcc910042473f0a1f1d1d170c24f5c36ba029",
-    "build-rel/stanli_check": "16240a3ab6a6d8feb62f8784aad542db3bd46e53f098c4158698cff690d7d0ca",
-    "build-rel/libstanli.dylib": "9db0cf01d8234ca2a62b8efcac90304649d26a42c3ffe6fa9e3dc90737d7fdaa",
-    "deps/stanc3/stanc": "6ab6e3c4c75119a00aa44f72ba8cdd01b85833d777edf371cb28bfda47633d75",
+    "build-rel/CMakeCache.txt": "4da41dcda6e9d5e71de5add131db158d5e4bdaa178c2ddad04f2a56dee18ff6a",
+    "build-rel/bench_grad": "f291ce3c91e15525c2fb3762cb899d4923a28827ac285d2f4008def752727802",
+    "build-rel/stanli_check": "e185661d5fa07c08c4b03bf4fee0aba28740be494b3a2d99ef52563a921ab96e",
+    "build-rel/libstanli.dylib": "997e0a0756d5464376374298250fe932843effc74d2955b3cca92b0e7ca56dd8",
+    "deps/stanc3/stanc": "98516327a5bd00d52e70bb56f66238daf67137c109420c9c42d9cf6a75c64599",
     "deps/stanc3/stanc-pinned": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-    "deps/stanc3/embed/1624bc0f9ef453ec/stanc_embed.o": "c5308cefd6b3776b44ffed1ef4a1a62baa77b382d1d1ade6cd8d84d2a317a64a",
-    "deps/stanc3/embed/1624bc0f9ef453ec/stanc_embed.o.stamp": "aea634c422b0e9cddc72ef5b58111172fef78cb64669ef0cd1e45e0346235d94",
-    "deps/stanc3/embed/1624bc0f9ef453ec/stanli-compile": "8c639c8b7979428f795b7d78f1b35c7f45dcd4bf0b3ded66ac856d4ffd01fdcf",
-    "deps/stanc3/embed/1624bc0f9ef453ec/stanli-compile.stamp": "aea634c422b0e9cddc72ef5b58111172fef78cb64669ef0cd1e45e0346235d94"
+    "deps/stanc3/embed/a23c5b99cf02cccb/stanc_embed.o": "03ed6dc12f466898faa7ee0d4e35a2ee8514fb2fc08dd0809e44cfe5c08fa916",
+    "deps/stanc3/embed/a23c5b99cf02cccb/stanc_embed.o.stamp": "da3ecb74bbad1138a409a73b4e2b26e17fd1f02187c52d7f52261f41655c2685",
+    "deps/stanc3/embed/a23c5b99cf02cccb/stanli-compile": "c2fadbfa04f3d24b01f9f686f57e67c292ee80d27beb2aeade616ace7f8dd9f9",
+    "deps/stanc3/embed/a23c5b99cf02cccb/stanli-compile.stamp": "da3ecb74bbad1138a409a73b4e2b26e17fd1f02187c52d7f52261f41655c2685"
   },
   "configuration": [
     "CMAKE_BUILD_TYPE:STRING=Release",
@@ -32,7 +32,7 @@
     "STANLI_PORTABLE_COMPILER:FILEPATH=",
     "STANLI_SANITIZE:STRING=",
     "STANLI_SHARED_TEST_RUNTIME:BOOL=ON",
-    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-lir/wt-bench-0380/deps/stanc3/stanc",
+    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-lir/wt-pr910/deps/stanc3/embed/a23c5b99cf02cccb/stanli-compile",
     "STANLI_STAN_DENSITY_ORACLE:BOOL=ON",
     "STANLI_THREADS:BOOL=ON",
     "STANLI_WASM_SIDE:BOOL=OFF",

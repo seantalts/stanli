@@ -55,47 +55,47 @@ python3 tools/bench_interp_wasm.py \
 
 Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, etc.) in interleaved AB / BA order, reporting per-model medians, `min..max` ranges across rounds, exact `base / new` speedups, WASM binary size deltas, and regression flags.
 
-## Recorded Baseline (`ffb6ee3a9`)
+## Recorded Baseline (`9a021d748`)
 
-- **Commit:** `ffb6ee3a9` (`v0.38.0`)
+- **Commit:** `9a021d748` (`v0.40.0`)
 - **Host:** Apple M3 Ultra (`arm64`), Darwin 25.6.0
-- **Protocol:** 5 rounds per model, native warmup 150 ms / measure 200 ms (`bench_grad --timed --points 1`), interpreter prep via `bench_grad --prep` (`STANLI_DISABLE_JIT=1`), WASM target window 200 ms (`node tools/bench_wasm.cjs --target-ms 200 --json`, Node v26.15.0, Emscripten 6.0.6)
+- **Protocol:** 5 rounds per model, native warmup 150 ms / measure 200 ms (`bench_grad --timed --points 1`), interpreter prep via `bench_grad --prep` (`STANLI_DISABLE_JIT=1`), WASM target window 200 ms (`node tools/bench_wasm.cjs --target-ms 200 --json`, Node v26.15.0, Emscripten 4.0.8)
 - **Builds:** `build-rel` configured with `-DSTANLI_ENABLE_JIT=ON -DSTANLI_DEBUG_SWITCHES=OFF -DSTANLI_EMBED_STANC=ON`; `build-wasm` configured as in the `wheels.yml` browser job. `--compiler` named the `stanli-compile` in `deps/stanc3/embed/<key>/`, the compiler that `harnesses/corpus_bench.py` uses.
 
-### WASM Binary Size (`ffb6ee3a9`)
+### WASM Binary Size (`9a021d748`)
 
 | Artifact | Raw size | Gzip size (level 9) |
 | --- | ---: | ---: |
-| `stanli.wasm` | 10,607,853 B (10.12 MiB) | 3,205,028 B (3.06 MiB) |
-| `stanli.js` | 83,634 B (0.08 MiB) | 21,895 B (0.02 MiB) |
+| `stanli.wasm` | 7,713,810 B (7.36 MiB) | 2,659,217 B (2.54 MiB) |
+| `stanli.js` | 82,210 B (0.08 MiB) | 21,711 B (0.02 MiB) |
 
-`stanli.wasm` is 2,968,591 B (21.9%) smaller than at `f56b37071` (`0.37.0`, 13,576,444 B), and its gzipped size fell by 247,070 B (7.2%). The reduction comes from unifying the browser JIT on `veclift` (`-9.3K` LOC), LZ77-packing `stdlib_mir.inc` (`-679 KB`), and migrating additional C++ density templates (`multi_normal`, `dirichlet`, array `categorical`/ordered, pure-double Wiener) out of the runtime. It is 9,822,613 B (48.1%) smaller than before StanLIR (`5a5af0e99`, 20,430,466 B).
+`stanli.wasm` is 2,894,043 B (27.3%) smaller than at `ffb6ee3a9` (`0.38.0`, 10,607,853 B), and its gzipped size fell by 545,811 B (17.0%). The reduction comes from eliminating `stan::math::var` and reverse-mode Stan Math templates from all runtime kernels (pure-`double` analytic pullbacks everywhere, deleting `legacy.hpp`). It is 12,716,656 B (62.2%) smaller than before StanLIR (`5a5af0e99`, 20,430,466 B).
 
-### Per-Model Latencies (`ffb6ee3a9`)
+### Per-Model Latencies (`9a021d748`)
 
 | Tier | Model | Params | JIT µs/grad (min..max) | Interp µs/grad (min..max) | Interp/JIT | Prep ms | 1st-grad µs | WASM µs/grad (min..max) | WASM/Interp | WASM prep ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tiny | `eight_schools-eight_schools_noncentered` | 10 | 0.072 (0.067..0.072) | 0.443 (0.403..0.459) | 6.18x | 2.10 | 55.33 | 0.237 (0.228..0.244) | 0.54x | 42.18 |
-| tiny | `eight_schools-eight_schools_centered` | 10 | 0.082 (0.078..0.085) | 0.524 (0.512..0.552) | 6.38x | 2.21 | 81.04 | 0.259 (0.247..0.259) | 0.49x | 42.06 |
-| tiny | `kidiq-kidscore_momhs` | 3 | 0.562 (0.554..0.620) | 2.132 (1.982..2.190) | 3.80x | 1.94 | 72.75 | 0.824 (0.781..0.850) | 0.39x | 42.27 |
-| tiny | `arK-arK` | 7 | 0.567 (0.525..0.591) | 2.211 (2.096..2.315) | 3.90x | 4.44 | 103.5 | 0.925 (0.871..0.934) | 0.42x | 55.86 |
-| tiny | `earnings-logearn_interaction` | 5 | 1.893 (1.834..1.918) | 6.238 (6.013..6.722) | 3.29x | 2.39 | 95.58 | 2.493 (2.383..2.547) | 0.40x | 44.96 |
-| tiny | `radon_mn-radon_variable_intercept_noncentered` | 89 | 2.004 (1.949..2.139) | 5.506 (5.308..5.773) | 2.75x | 3.43 | 102.8 | 4.459 (4.293..4.517) | 0.81x | 46.44 |
-| medium | `nes1972-nes` | 10 | 7.458 (7.208..7.865) | 15.84 (14.96..16.01) | 2.12x | 6.73 | 113.3 | 10.22 (9.556..10.62) | 0.65x | 61.39 |
-| medium | `wells_data-wells_daae_c_model` | 6 | 13.15 (12.43..13.84) | 13.16 (12.88..13.93) | 1.00x | 2.09 | 29.29 | 28.60 (26.90..29.50) | 2.17x | 37.64 |
-| medium | `butterfly-multi_occupancy` | 106 | 7.007 (6.764..7.263) | 20.34 (18.25..20.56) | 2.90x | 18.95 | 172.7 | 13.18 (12.86..13.95) | 0.65x | 119.60 |
-| medium | `radon_all-radon_pooled` | 3 | 10.34 (9.807..10.87) | 41.56 (39.80..43.46) | 4.02x | 8.88 | 121.7 | 15.09 (14.90..16.06) | 0.36x | 59.92 |
-| large | `science_irt-grsm_latent_reg_irt` | 408 | 55.86 (53.05..59.20) | 58.08 (54.78..61.20) | 1.04x | 10.57 | 160.2 | 118.4 (115.8..120.7) | 2.04x | 75.11 |
-| large | `ecdc0401-covid19imperial_v2` | 51 | 115.3 (111.2..120.8) | 348.0 (314.2..349.0) | 3.02x | 53.97 | 2671.7 | 303.2 (294.2..309.9) | 0.87x | 228.71 |
-| large | `election88-election88_full` | 90 | 180.0 (162.7..182.0) | 237.7 (236.6..245.6) | 1.32x | 28.68 | 500.8 | 241.4 (224.4..246.1) | 1.02x | 112.57 |
-| **geomean** |  |  | **3.958** | **10.93** | **2.76x** | - | - | **7.556** | **0.69x** | - |
+| tiny | `eight_schools-eight_schools_noncentered` | 10 | 0.062 (0.059..0.066) | 0.413 (0.398..0.420) | 6.68x | 2.08 | 53.92 | 0.182 (0.179..0.189) | 0.44x | 42.39 |
+| tiny | `eight_schools-eight_schools_centered` | 10 | 0.072 (0.071..0.077) | 0.491 (0.480..0.550) | 6.79x | 2.02 | 70.33 | 0.215 (0.213..0.226) | 0.44x | 42.27 |
+| tiny | `kidiq-kidscore_momhs` | 3 | 0.601 (0.561..0.615) | 2.135 (1.993..2.233) | 3.55x | 2.09 | 72.71 | 0.790 (0.787..0.861) | 0.37x | 44.96 |
+| tiny | `arK-arK` | 7 | 0.450 (0.420..0.462) | 2.123 (1.967..2.182) | 4.71x | 4.81 | 104.7 | 0.686 (0.668..0.737) | 0.32x | 60.09 |
+| tiny | `earnings-logearn_interaction` | 5 | 1.822 (1.803..1.979) | 6.390 (6.306..6.839) | 3.51x | 2.33 | 86.25 | 2.303 (2.270..2.482) | 0.36x | 45.20 |
+| tiny | `radon_mn-radon_variable_intercept_noncentered` | 89 | 2.243 (2.079..2.303) | 5.512 (5.333..5.797) | 2.46x | 3.30 | 95.58 | 4.013 (3.955..4.226) | 0.73x | 50.92 |
+| medium | `nes1972-nes` | 10 | 7.689 (7.152..7.929) | 16.09 (14.80..16.38) | 2.09x | 7.24 | 116.7 | 9.926 (9.751..10.64) | 0.62x | 61.60 |
+| medium | `wells_data-wells_daae_c_model` | 6 | 12.78 (12.61..14.12) | 13.29 (12.91..14.08) | 1.04x | 2.10 | 27.50 | 27.02 (26.48..29.44) | 2.03x | 40.61 |
+| medium | `butterfly-multi_occupancy` | 106 | 6.842 (6.525..7.073) | 19.01 (18.16..20.20) | 2.78x | 17.51 | 4166.4 | 13.82 (13.17..14.44) | 0.73x | 123.72 |
+| medium | `radon_all-radon_pooled` | 3 | 10.24 (9.696..10.84) | 43.77 (40.13..45.00) | 4.27x | 8.74 | 114.9 | 14.54 (14.53..15.74) | 0.33x | 63.34 |
+| large | `science_irt-grsm_latent_reg_irt` | 408 | 55.17 (52.56..58.83) | 58.09 (54.86..60.74) | 1.05x | 10.27 | 158.3 | 117.9 (112.8..123.2) | 2.03x | 76.31 |
+| large | `ecdc0401-covid19imperial_v2` | 51 | 122.0 (115.8..128.2) | 332.3 (308.8..346.8) | 2.72x | 47.35 | 2359.5 | 273.7 (272.6..286.8) | 0.82x | 234.65 |
+| large | `election88-election88_full` | 90 | 179.4 (164.3..183.9) | 251.1 (237.4..257.6) | 1.40x | 28.32 | 500.0 | 247.0 (230.1..253.6) | 0.98x | 112.00 |
+| **geomean** |  |  | **3.853** | **10.82** | **2.81x** | - | - | **6.923** | **0.64x** | - |
 
 ### Key Takeaways
 
-These numbers come from a separate run from the `f56b37071` (`0.37.0`) numbers in Git history; the two builds were not timed in pairs. Treat changes of a few percent as noise. Both native JIT and browser WASM now run on stanli's pure-C++17 `veclift` JIT (replacing Cranelift on native and the legacy `wasm_jit` emitter in the browser).
+These numbers come from a separate run from the `ffb6ee3a9` (`0.38.0`) numbers in Git history; the two builds were not timed in pairs. Treat changes of a few percent as noise. Both native JIT and browser WASM run on stanli's pure-C++17 `veclift` JIT, now with inline table-driven scalar `exp`/`log`/`log1p`/`expm1`, persistent `IrFrame` arenas, and zero-`var` pure-double kernels.
 
-- **Browser WASM gradients are 1.24x faster than in `0.37.0`** (suite geomean `9.349 → 7.556 µs/grad`, and **1.59x** faster than `0.36.0`'s `12.03 µs/grad`). Browser WASM is now within **1.91x** of the faster native `veclift` JIT and **31% faster than the native C++ bytecode interpreter** (`WASM/Interp = 0.69x`). Largest WASM gains vs `0.37.0`: `butterfly-multi_occupancy` **1.81x** (`23.92 → 13.18 µs`), `eight_schools_noncentered` **1.43x** (`0.339 → 0.237 µs`), `ecdc0401-covid19imperial_v2` **1.37x** (`415.5 → 303.2 µs`), `nes1972-nes` **1.35x** (`13.82 → 10.22 µs`), `eight_schools_centered` **1.32x** (`0.343 → 0.259 µs`), and `earnings-logearn_interaction` **1.27x** (`3.178 → 2.493 µs`).
-- **Native `veclift` JIT is 1.16x faster than `0.37.0`'s Cranelift JIT** (suite geomean `4.599 → 3.958 µs/grad`). Largest gains: `butterfly-multi_occupancy` **1.80x** (`12.60 → 7.007 µs`), `kidiq-kidscore_momhs` **1.32x** (`0.741 → 0.562 µs`), `nes1972-nes` **1.27x** (`9.468 → 7.458 µs`), `radon_mn-radon_variable_intercept_noncentered` **1.18x** (`2.368 → 2.004 µs`), `radon_all-radon_pooled` **1.17x** (`12.12 → 10.34 µs`), `earnings-logearn_interaction` **1.14x** (`2.153 → 1.893 µs`), and `science_irt-grsm_latent_reg_irt` **1.11x** (`62.07 → 55.86 µs`).
-- **Native bytecode interpreter (`STANLI_DISABLE_JIT=1`)** is flat overall (`10.89 → 10.93 µs/grad` geomean; `Interp/JIT` widens `2.37x → 2.76x` because the native JIT got faster).
-- First-gradient latency (`1st-grad µs`) includes lazy `VmFunc` bytecode compilation on the first call (`29–501 µs` on 12 of 13 models; `2.67 ms` on `ecdc0401-covid19imperial_v2`).
+- **Browser WASM gradients are 1.09x faster than in `0.38.0`** (suite geomean `7.556 → 6.923 µs/grad`, **1.35x** faster than `0.37.0`, and **1.74x** faster than `0.36.0`'s `12.03 µs/grad`). Browser WASM is now within **1.80x** of the native `veclift` JIT and **36% faster than the native C++ bytecode interpreter** (`WASM/Interp = 0.64x`). Notable WASM gains vs `0.38.0`: `arK-arK` **1.35x** (`0.925 → 0.686 µs`), `eight_schools_noncentered` **1.30x** (`0.237 → 0.182 µs`), `eight_schools_centered` **1.20x** (`0.259 → 0.215 µs`), `radon_mn-radon_variable_intercept_noncentered` **1.11x** (`4.459 → 4.013 µs`), and `ecdc0401-covid19imperial_v2` **1.11x** (`303.2 → 273.7 µs`).
+- **Native `veclift` JIT is 1.03x faster on this suite than `0.38.0`** (suite geomean `3.958 → 3.853 µs/grad`, **1.19x** faster than `0.37.0`'s Cranelift JIT), led by `arK-arK` **1.26x** (`0.567 → 0.450 µs`), `eight_schools_noncentered` **1.16x** (`0.072 → 0.062 µs`), and `eight_schools_centered` **1.14x** (`0.082 → 0.072 µs`).
+- **Native bytecode interpreter (`STANLI_DISABLE_JIT=1`)** improved slightly (`10.93 → 10.82 µs/grad` geomean; `Interp/JIT = 2.81x`).
+- **`stanli.wasm` shrank 27.3%** (`10.12 → 7.36 MiB` raw, `3.06 → 2.54 MiB` gzipped) after removing all `stan::math::var` reverse-mode templates from the runtime.
 - The webR side module (`build-wasm-side`), which shares the `veclift` WASM SIMD128 JIT, is not part of this suite.
