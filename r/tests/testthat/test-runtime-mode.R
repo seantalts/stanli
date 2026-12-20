@@ -85,7 +85,7 @@ test_that("a missing STANLI_RUNTIME file is noted, not fatal, with a built-in ru
   expect_match(result$note, "does not exist", fixed = TRUE)
 })
 
-test_that("the built-in runtime reports no runtime file in use", {
+test_that("runtime_file_in_use() reflects the active runtime mode", {
   info <- stanli_runtime_info()
   if (identical(info$mode, "builtin")) {
     expect_identical(stanli:::runtime_file_in_use(), NA_character_)
@@ -94,6 +94,10 @@ test_that("the built-in runtime reports no runtime file in use", {
     expect_identical(stanli:::runtime_file_in_use(), info$path)
     expect_identical(info$path, normalizePath(info$path))
     expect_true(stanli:::external_runtime_loaded())
+  } else {
+    expect_identical(info$mode, "none")
+    expect_identical(stanli:::runtime_file_in_use(), stanli_runtime_path())
+    expect_false(stanli:::external_runtime_loaded())
   }
 })
 
