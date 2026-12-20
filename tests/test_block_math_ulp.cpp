@@ -13,6 +13,11 @@
 #include <stanli/block_math.hpp>
 #include <stanli/short_lse.hpp>
 
+#include <stan/math/prim/fun/Phi.hpp>
+#include <stan/math/prim/fun/digamma.hpp>
+#include <stan/math/prim/fun/inv_Phi.hpp>
+#include <stan/math/prim/fun/lbeta.hpp>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -577,9 +582,11 @@ void check_lgamma() {
   for (size_t i = 0, k = 0; i < xs.size(); i += 37, ++k)
     xs.insert(xs.begin() + (long)i, specials[k % std::size(specials)]);
   const auto expected = [](double x) {
-    const bool lane = x >= kLgammaLaneMin && x < kLgammaLaneMax &&
-                      !(x >= 1.0 && x < 512.0 && x == std::floor(x));
-    return lane ? lgamma_lane(x) : stan::math::lgamma(x);
+    if (x >= 1.0 && x < 512.0 && x == std::floor(x))
+      return stan::math::lgamma(x);
+    return (x >= kLgammaLaneMin && x < kLgammaLaneMax)
+               ? lgamma_lane(x)
+               : lgamma_fallback_scalar(x);
   };
   int mismatches = 0;
   std::vector<double> out(xs.size());
@@ -602,6 +609,67 @@ void check_lgamma() {
   expect_eq("lgamma(2) is 0", lgamma_lane(2.0), 0.0);
   expect_eq("lgamma at the smallest normal", lgamma_lane(kLgammaLaneMin),
             std::lgamma(kLgammaLaneMin));
+
+  // Explicit edge/pole/huge-negative checks comparing lgamma_scalar and
+  // block_lgamma against stan::math::lgamma (zero signgam/int-cast UB).
+  // -2.5 is checked against 120-digit mpmath in lg_roots below because POSIX
+  // libm lgamma_r(-2.5) is 10 ULP off while lgamma_neg_root_scalar is <= 1 ULP.
+  const double lg_edges[] = {0.0,     -0.0,          kInf,   -kInf,  kNaN,
+                             -1.0,    -2.0,          -0.5,   -1.5,   5e-324,
+                             -5e-324, 0x1p58,        1e300,  -1e300, 1e306,
+                             -1e306,  -4294967296.5, -1e-20, -1e-15};
+  double lg_blk_out[std::size(lg_edges)]{};
+  block_lgamma(lg_edges, lg_blk_out, (int)std::size(lg_edges));
+  for (size_t i = 0; i < std::size(lg_edges); ++i) {
+    const double x = lg_edges[i];
+    const double want = stan::math::lgamma(x);
+    const double gs = lgamma_scalar(x);
+    const double gb = lg_blk_out[i];
+    const bool ok_s = both_nan(gs, want) || same_bits(gs, want) ||
+                      (std::isfinite(want) && ulps(gs, want) <= 2);
+    const bool ok_b = both_nan(gb, want) || same_bits(gb, want) ||
+                      (std::isfinite(want) && ulps(gb, want) <= 2);
+    expect_true("lgamma_scalar edge " + std::to_string(i), ok_s);
+    expect_true("block_lgamma edge " + std::to_string(i), ok_b);
+  }
+
+  // Negative-root cancellation regression tests vs 120-digit mpmath references
+  // (POSIX libm lgamma_r loses precision near |Gamma(x)| == 1).
+  struct LgRootRef {
+    double x;
+    double want;
+  };
+  const LgRootRef lg_roots[] = {
+      {-0x1.3a7fc9600f86cp+1, 0x1.0323b6d1fe86dp-54},   // -2.4570247382208006
+      {-0x1.3a7fc9600f86dp+1, -0x1.639a1f90b5649p-51},  // -2.457024738220801
+      {-0x1.3a7fc9600f86bp+1, 0x1.a4630d4535078p-51},   // -2.4570247382208
+      {-0x1.5fb410a1bd901p+1, 0x1.8fb8530ba7689p-53},   // -2.7476826467274127
+      {-0x1.9260dbc9e59afp+1, 0x1.e9605e3ae7a62p-50},   // -3.14358088834998
+      {-0x1.fa471547c2fe5p+1, -0x1.ddc0336980b58p-52},  // -3.955294284858598
+      {-0x1.0284e78599581p+2, -0x1.982d05a2f456bp-48},  // -4.039361839740537
+      {-0x1.3f7577a6eeafdp+2, 0x1.3e8f4cd45ea7bp-46},   // -4.991544640560048
+      {-0x1.4086a57f0b6d9p+2, 0x1.867827fdc0e93p-48},   // -5.0082181683225935
+      {-0x1.8016b25897c8dp+2, -0x1.a23d2367ff1e9p-45},  // -6.001385294453155
+      {-0x1.7ffffffee1127p+3, -0x1.9c4f89e039ea6p-25},  // -11.999999997912324
+      {-0x1.000000000000dp+4, 0x1.189e5e41567fep-5},    // -16.000000000000046
+      {-0x1.2000000000001p+4, -0x1.8febb39a42e03p+1},   // -18.000000000000004
+      {-0x1.4000000000000p+1, -0x1.ccbf9f5ed0f16p-5},   // -2.5
+  };
+  double lg_root_in[std::size(lg_roots)]{};
+  double lg_root_blk[std::size(lg_roots)]{};
+  for (size_t i = 0; i < std::size(lg_roots); ++i)
+    lg_root_in[i] = lg_roots[i].x;
+  block_lgamma(lg_root_in, lg_root_blk, (int)std::size(lg_roots));
+  uint64_t worst_lg_neg_root = 0;
+  for (size_t i = 0; i < std::size(lg_roots); ++i) {
+    const uint64_t us = ulps(lgamma_scalar(lg_roots[i].x), lg_roots[i].want);
+    const uint64_t ub = ulps(lg_root_blk[i], lg_roots[i].want);
+    worst_lg_neg_root = std::max(worst_lg_neg_root, std::max(us, ub));
+  }
+  print_ulp_measure(kTest, "lgamma neg roots vs mpmath",
+                    (double)worst_lg_neg_root, 1);
+  expect_true("lgamma neg roots within 1 ulp of mpmath",
+              worst_lg_neg_root <= 1);
 
   // A dense sweep against libm: a million points, log-uniform from 2^-1022
   // to 2^58 and uniform on (0, 20). This measures agreement, not accuracy:
@@ -656,6 +724,209 @@ void check_short_lse() {
   expect_true("short lse within 2 spacings", worst <= 2);
 }
 
+void check_digamma_and_specials() {
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kMin = std::numeric_limits<double>::min();
+  constexpr double kDen = std::numeric_limits<double>::denorm_min();
+  const double dg_specials[] = {kNaN,
+                                kInf,
+                                -kInf,
+                                0.0,
+                                -0.0,
+                                -1.0,
+                                -2.0,
+                                -100.0,
+                                -1e300,
+                                -0.5,
+                                -1.5,
+                                -2.5,
+                                -0.25,
+                                -0.75,
+                                -1e-20,
+                                1e-20,
+                                kDen,
+                                -kDen,
+                                kMin,
+                                -kMin,
+                                0.25,
+                                0.5,
+                                0.75,
+                                std::nextafter(1.0, 0.0),
+                                1.0,
+                                std::nextafter(1.0, 2.0),
+                                1.4616321449683622,
+                                std::nextafter(1.4616321449683622, 0.0),
+                                std::nextafter(1.4616321449683622, 2.0),
+                                1.5,
+                                std::nextafter(2.0, 0.0),
+                                2.0,
+                                std::nextafter(2.0, 3.0),
+                                3.5,
+                                7.17e6,
+                                6.28e6,
+                                1e12,
+                                1e100,
+                                1e300,
+                                kMax};
+  uint64_t worst_dg_pos = 0, worst_dg_neg = 0;
+  std::vector<double> xs;
+  for (double x : dg_specials) {
+    const double got = digamma_scalar(x);
+    const double want = stan::math::digamma(x);
+    xs.push_back(x);
+    if (both_nan(got, want)) continue;
+    if (std::isinf(want)) {
+      expect_true("digamma special inf match", same_bits(got, want));
+      continue;
+    }
+    const uint64_t e = ulps(got, want);
+    if (x > 0.0)
+      worst_dg_pos = std::max(worst_dg_pos, e);
+    else
+      worst_dg_neg = std::max(worst_dg_neg, e);
+  }
+  uint64_t state = 0x123456789abcdef1ull;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  for (int i = 0; i < 200000; ++i) {
+    const double u = uniform();
+    double x;
+    switch (i & 3) {
+      case 0:
+        x = 2.0 * u;
+        if (x == 0.0) continue;
+        break;
+      case 1:
+        x = 1.4616321449683623 + 1e-6 * (2.0 * u - 1.0);
+        break;
+      case 2:
+        x = 2.0 + 50.0 * u;
+        break;
+      default:
+        x = std::exp2(1000.0 * u - 20.0);
+        break;
+    }
+    xs.push_back(x);
+    const double got = digamma_scalar(x);
+    const double want = stan::math::digamma(x);
+    const uint64_t e = ulps(got, want);
+    worst_dg_pos = std::max(worst_dg_pos, e);
+  }
+  double worst_dg_neg_rel = 0.0;
+  for (int i = 0; i < 20000; ++i) {
+    const double u = uniform();
+    const double x = -(0.001 + 20.0 * u);
+    const double r = std::fabs(x - std::round(x));
+    if (r < 1e-3) continue;
+    const double got = digamma_scalar(x);
+    const double want = stan::math::digamma(x);
+    // Near negative poles, Boost 1.87's reflection formula can lose ~13 bits
+    // (e.g. ~8873 ULP at -15.99867) while round()-based reduction keeps <= 1
+    // ULP against mpmath. Verify agreement within Boost's own accuracy
+    // envelope.
+    const double scale = std::max(1.0, std::fabs(want));
+    worst_dg_neg_rel =
+        std::max(worst_dg_neg_rel, std::fabs(got - want) / scale);
+    if (std::fabs(want) >= 0.25 && r > 0.05)
+      worst_dg_neg = std::max(worst_dg_neg, ulps(got, want));
+  }
+  // Exact mpmath spot checks near negative poles (160-bit references).
+  expect_true(
+      "digamma_neg(-7.9987924) within 1 ulp of mpmath",
+      ulps(digamma_scalar(-7.9987924023869406), -825.945935517279519) <= 1);
+  expect_true(
+      "digamma_neg(-15.998673) within 1 ulp of mpmath",
+      ulps(digamma_scalar(-15.998673071096979), -750.812081144332639) <= 1);
+  expect_true("digamma_neg rel err vs Boost < 1e-10", worst_dg_neg_rel < 1e-10);
+  print_ulp_measure(kTest, "digamma_scalar pos vs Boost", (double)worst_dg_pos,
+                    3);
+  expect_true("digamma_scalar pos within 3 ulp of Boost", worst_dg_pos <= 3);
+
+  // block_digamma bit-exact match with digamma_scalar across lengths & inplace
+  int dg_mis = 0;
+  std::vector<double> out(xs.size());
+  for (int nb : {1, 3, 17, 37, 63, 64, 200}) {
+    for (size_t at = 0; at + (size_t)nb <= xs.size();
+         at += (size_t)nb * 17 + 1) {
+      block_digamma(xs.data() + at, out.data(), nb);
+      for (int i = 0; i < nb; ++i) {
+        const double w = digamma_scalar(xs[at + i]);
+        dg_mis += !same_bits(out[i], w) && !both_nan(out[i], w);
+      }
+    }
+  }
+  std::vector<double> ip = xs;
+  block_digamma(ip.data(), ip.data(), (int)ip.size());
+  for (size_t i = 0; i < xs.size(); ++i) {
+    const double w = digamma_scalar(xs[i]);
+    dg_mis += !same_bits(ip[i], w) && !both_nan(ip[i], w);
+  }
+  expect_eq("block_digamma matches digamma_scalar bitwise", (double)dg_mis,
+            0.0);
+
+  // lbeta_unchecked_scalar & block_lbeta vs stan::math::lbeta
+  uint64_t worst_lbeta = 0;
+  double worst_lbeta_abs = 0.0;
+  for (int i = 0; i < 50000; ++i) {
+    const double a = std::exp2(20.0 * uniform() - 10.0);
+    const double b = std::exp2(20.0 * uniform() - 10.0);
+    const double got = lbeta_unchecked_scalar(a, b);
+    const double want = stan::math::lbeta(a, b);
+    const double scale = std::max(1.0, std::fabs(want));
+    worst_lbeta_abs = std::max(worst_lbeta_abs, std::fabs(got - want) / scale);
+    if (std::fabs(want) >= 1.0)
+      worst_lbeta = std::max(worst_lbeta, ulps(got, want));
+  }
+  print_ulp_measure(kTest, "lbeta_unchecked vs Stan Math", (double)worst_lbeta,
+                    64);
+  expect_true("lbeta_unchecked within 64 ulp (|y|>=1)", worst_lbeta <= 64);
+  expect_true("lbeta_unchecked scaled rel err < 1e-13",
+              worst_lbeta_abs < 1e-13);
+
+  // Phi_unchecked_scalar vs stan::math::Phi.
+  // Skip [-5.0, -1.0) where stan::math::Phi uses 0.5*(1 + erf(x/sqrt(2))) and
+  // loses up to ~20 bits to cancellation; 0.5*erfc(-x/sqrt(2)) has <= 2 ULP.
+  uint64_t worst_phi = 0;
+  for (int i = 0; i < 50000; ++i) {
+    const double x = 48.0 * uniform() - 39.0;
+    if (x >= -5.0 && x < -1.0) continue;
+    const double got = Phi_unchecked_scalar(x);
+    const double want = stan::math::Phi(x);
+    if (want == 0.0 || got == 0.0) continue;
+    worst_phi = std::max(worst_phi, ulps(got, want));
+  }
+  print_ulp_measure(kTest, "Phi_unchecked vs Stan Math", (double)worst_phi, 8);
+  expect_true("Phi_unchecked within 8 ulp", worst_phi <= 8);
+
+  // inv_Phi_unchecked_scalar vs stan::math::inv_Phi
+  // Parity check against Stan Math's Wichura AS241 mirroring formula
+  // (using log_scalar in the tail); near nextafter(1, 0), the mirroring
+  // formula itself loses precision against true mpmath.
+  uint64_t worst_inv_phi = 0;
+  for (int i = 0; i < 50000; ++i) {
+    const double u = uniform();
+    double p = u;
+    if ((i & 3) == 0) p = std::exp2(-100.0 * u);
+    if ((i & 3) == 1) p = 1.0 - std::exp2(-50.0 * u);
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    const double got = inv_Phi_unchecked_scalar(p);
+    const double want = stan::math::inv_Phi(p);
+    worst_inv_phi = std::max(worst_inv_phi, ulps(got, want));
+  }
+  print_ulp_measure(kTest, "inv_Phi_unchecked vs Stan Math",
+                    (double)worst_inv_phi, 8);
+  expect_true("inv_Phi_unchecked within 8 ulp", worst_inv_phi <= 8);
+  expect_true("inv_Phi(0) == -inf",
+              same_bits(inv_Phi_unchecked_scalar(0.0), -kInf));
+  expect_true("inv_Phi(1) == +inf",
+              same_bits(inv_Phi_unchecked_scalar(1.0), kInf));
+  expect_true("inv_Phi(0.5) == 0",
+              same_bits(inv_Phi_unchecked_scalar(0.5), 0.0));
+}
+
 }  // namespace
 
 int main() {
@@ -663,6 +934,7 @@ int main() {
   check_exp_log1p_scalar();
   check_erfc();
   check_lgamma();
+  check_digamma_and_specials();
   check_short_lse();
   return finish("test_block_math_ulp");
 }

@@ -4676,7 +4676,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(SLgamma)
-  vals[ins.a] = stan::math::lgamma(vals[ins.b]);
+  vals[ins.a] = unary_value_of<UnaryOp::Lgamma>(0, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(SLog1p)
