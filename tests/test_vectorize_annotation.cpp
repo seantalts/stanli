@@ -760,16 +760,14 @@ parameters { real mu; }
 void composition() {
   const std::string src = R"(
 functions {
-  tuple(real, real) g_vg(real x) { return (log1p_exp(x), 3); }
-  @vectorize @grad(g_vg)
-  real g(real x);
+  @vectorize @grad
+  real g(real x) { return with_grad(log1p_exp(x), 3); }
   real h_vjp(real x, real y, real dy) { return dy * 5; }
   @vectorize @vjp(h_vjp)
   real h(real x) { return x ^ 2; }
-  @vectorize @grad(k_vg)
-  real k_lpdf(real y, real mu);
-  tuple(real, real, real) k_vg(real y, real mu) {
-    return (-0.5 * square(y - mu), 7, 11);
+  @vectorize @grad
+  real k_lpdf(real y, real mu) {
+    return with_grad(-0.5 * square(y - mu), 7, 11);
   }
 }
 data { vector[2] y; }
