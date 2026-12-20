@@ -10,7 +10,7 @@ is open upstream as draft PR
 
 The reproducer is ctsem's model source alone. No JSON/R dump is needed for the
 source-to-MIR problem. Because ctsem is GPL-3, stanrt does not copy the model;
-[`tools/repro_ctsem_stanc3.sh`](../../../../tools/repro_ctsem_stanc3.sh) downloads
+[`tools/repro_ctsem_stanc3.sh`](https://github.com/seantalts/stanli/blob/4ec1b9def/tools/repro_ctsem_stanc3.sh) (retired after `4ec1b9def`) downloads
 and verifies this immutable source:
 
 - ctsem revision: `a0f1e69b7282c1dcaed820919ae0d8b280d076c4`
