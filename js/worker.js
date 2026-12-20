@@ -147,6 +147,20 @@ function withCancelReady(cancel, fn) {
   }
 }
 
+// Allocate cooperative-abort poll plumbing in `scope` when `cancel.active` is
+// true, invoke `fn(pollPtr, interruptedPtr)`, and return `{ rc, interrupted }`.
+function withPoll(M, scope, cancel, invoke) {
+  const interruptedPtr = cancel.active ? scope.alloc(4) : 0;
+  if (interruptedPtr)
+    new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
+  const pollPtr = cancel.active
+      ? scope.addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
+  const rc = invoke(pollPtr, interruptedPtr);
+  const interrupted = interruptedPtr !== 0 &&
+      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0;
+  return { rc, interrupted };
+}
+
 // Transpose row-major `samples x width` doubles straight out of WASM memory
 // into column-major JS storage, avoiding an extra draw-major copy.
 function transposeCols(M, valuesPtr, samples, width) {
@@ -201,30 +215,39 @@ function diagnose(M, req) {
 
 // Pathfinder: one L-BFGS climb, a normal approximation fitted along it,
 // and draws from that approximation -- milliseconds, where a sampler
-// takes seconds. There is no warmup and no per-draw streaming to do,
-// but the climb itself streams out iterate by iterate so the page can
-// animate it.
+// takes seconds. C++ writes output rows (write_array when present,
+// constrained parameters otherwise, filling rejected write_array rows with
+// NaN) directly into `valuesPtr`, matching NUTS and WALNUTS. The climb itself
+// streams out iterate by iterate so the page can animate it.
 //
 // The NUTS and WALNUTS chains take the same (seed, chain id), so Pathfinder
-// and a chain given the same pair start from the exact same point. lp and
-// lp_approx per draw are available from the same
-// call and left unasked-for here: k-hat, the one thing the page shows
-// them for, already comes back computed.
-function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
-  return withWasmScope(M, ({ alloc, addFn }) => {
-    const sumPtr = alloc(8 * 4);
+// and a chain given the same pair start from the exact same point.
+function samplePathfinder(M, model, req, samples, width, cancel, errPtr,
+                          errLen) {
+  return withWasmScope(M, (scope) => {
+    const valuesPtr = scope.alloc(8 * samples * width);
+    const sumPtr = scope.alloc(8 * 4);
     const path = [];
-    const cbPtr = addFn((iter, lp) => {
+    const cbPtr = scope.addFn((iter, lp) => {
+      if (cancel.isCancelled()) return;
       path.push({ iter, lp });
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
-    const rc = M._stanli_run_pathfinder(model, req.seed >>> 0,
-                                        chainIdOf(req), numDraws, drawsPtr, 0,
-                                        0, sumPtr, cbPtr, 0, errPtr, errLen);
-    const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
+    const { rc, interrupted } = withPoll(
+        M, scope, cancel, (pollPtr, interruptedPtr) =>
+            M._stanli_run_pathfinder_values_with_poll(
+                model, req.seed >>> 0, chainIdOf(req), samples, 0, 0, 0,
+                valuesPtr, sumPtr, cbPtr, 0, pollPtr, 0, interruptedPtr,
+                errPtr, errLen));
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    return { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
-             elapsedMs: sum[3] };
+    if (interrupted) return { cancelled: true, cols: null, pf: null };
+    const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
+    return {
+      cancelled: false,
+      cols: transposeCols(M, valuesPtr, samples, width),
+      pf: { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
+            elapsedMs: sum[3] },
+    };
   });
 }
 
@@ -234,32 +257,21 @@ function runPathfinder(M, model, req, numDraws, drawsPtr, errPtr, errLen) {
 // reproduce together without sharing mutable WASM state.
 function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
   const opts = req.pathfinderInit;
-  return withWasmScope(M, ({ alloc, addFn }) => {
-    const cbPtr = addFn((iter, lp) => {
+  return withWasmScope(M, (scope) => {
+    const cbPtr = scope.addFn((iter, lp) => {
       if (req.live && !cancel.isCancelled())
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
-    let rc;
-    let interrupted = 0;
-    if (cancel.active) {
-      const interruptedPtr = alloc(4);
-      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
-      const pollPtr = addFn(() => cancel.isCancelled() ? 1 : 0, "ii");
-      rc = withCancelReady(cancel, () => M._stanli_pathfinder_inits_with_poll(
-          model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
-          opts.numElboDraws, opts.historySize, opts.initRadius, initPtr, cbPtr,
-          0, pollPtr, 0, interruptedPtr, errPtr, errLen));
-      interrupted = new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0];
-    } else {
-      rc = M._stanli_pathfinder_inits(
-          model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
-          opts.numElboDraws, opts.historySize, opts.initRadius, initPtr, cbPtr,
-          0, errPtr, errLen);
-    }
+    const { rc, interrupted } = withPoll(
+        M, scope, cancel, (pollPtr, interruptedPtr) =>
+            M._stanli_pathfinder_inits_with_poll(
+                model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
+                opts.numElboDraws, opts.historySize, opts.initRadius, initPtr,
+                cbPtr, 0, pollPtr, 0, interruptedPtr, errPtr, errLen));
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
                       M.UTF8ToString(errPtr));
-    return interrupted !== 0;
+    return interrupted;
   });
 }
 
@@ -300,11 +312,11 @@ function readLayout(M, type) {
 // sampler columns (draw-major), and the run's maximum treedepth.
 function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
                     cancel, errPtr, errLen) {
-  return withWasmScope(M, ({ alloc, addFn }) => {
+  return withWasmScope(M, (scope) => {
     const so = structLayout(M, "stanli_sample_opts");
     const mo = structLayout(M, "stanli_metric_opts");
-    const optsPtr = alloc(so.size);
-    const metricPtr = alloc(mo.size);
+    const optsPtr = scope.alloc(so.size);
+    const metricPtr = scope.alloc(mo.size);
     M._stanli_sample_opts_init(optsPtr);
     M._stanli_metric_opts_init(metricPtr);
     const u32 = (field, v) =>
@@ -323,28 +335,23 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
       new Int32Array(M.HEAPF64.buffer,
                      metricPtr + mo.fields.adapt_engaged, 1)[0] = 0;
 
-    const valuesPtr = alloc(8 * samples * width);
-    const statsPtr = alloc(8 * samples * 7);
-    const interruptedPtr = cancel.active ? alloc(4) : 0;
-    if (interruptedPtr)
-      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
-    const pollPtr = cancel.active
-        ? addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
+    const valuesPtr = scope.alloc(8 * samples * width);
+    const statsPtr = scope.alloc(8 * samples * 7);
     // refresh 1 calls back after every transition; the row of a sampling
     // transition is already in `values` then.
-    const cbPtr = !live ? 0 : addFn((chain, iteration, total, isWarmup) => {
+    const cbPtr = !live ? 0 : scope.addFn((chain, iteration, total, isWarmup) => {
       if (cancel.isCancelled()) return;
       const i = Number(iteration) - 1;
       if (isWarmup) live.onWarmup(i);
       else live.onRow(i - warmup, valuesPtr + 8 * (i - warmup) * width);
     }, "vijjijji");
-    const rc = withCancelReady(cancel, () => M._stanli_sample_multi_metric(
-        model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
-        cbPtr, 0, pollPtr, 0, interruptedPtr, 0, errPtr, errLen));
+    const { rc, interrupted } = withPoll(
+        M, scope, cancel, (pollPtr, interruptedPtr) =>
+            M._stanli_sample_multi_metric(
+                model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
+                cbPtr, 0, pollPtr, 0, interruptedPtr, 0, errPtr, errLen));
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    if (interruptedPtr &&
-        new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0)
-      return { cancelled: true };
+    if (interrupted) return { cancelled: true };
     return {
       cancelled: false,
       cols: transposeCols(M, valuesPtr, samples, width),
@@ -397,67 +404,34 @@ function liveStream(M, names, nLive, warmup, samples) {
   };
 }
 
-// WALNUTS or Pathfinder. WALNUTS writes output rows (write_array when present,
+// One WALNUTS chain. C++ writes output rows (write_array when present,
 // constrained parameters otherwise) directly into `valuesPtr` BEFORE firing
 // the draw callback, matching NUTS and avoiding callback re-entrancy on the
-// model handle. Pathfinder returns unconstrained draws, and the output rows
-// are written from them afterwards. WALNUTS's tunable is the max Hamiltonian
-// error per macro step, and 0 asks the runtime for its default.
-// Returns the output columns (column-major), Pathfinder's summary, and
-// whether cooperative abort interrupted WALNUTS.
-function sampleUnconstrained(M, model, req, sampler, warmup, samples, out,
-                             live, cancel, errPtr, errLen) {
-  const { n, nCon, useWa } = out;
-  return withWasmScope(M, ({ alloc, addFn }) => {
-    if (sampler === "walnuts") {
-      const valuesPtr = alloc(8 * samples * nCon);
-      const interruptedPtr = cancel.active ? alloc(4) : 0;
-      if (interruptedPtr)
-        new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
-      const pollPtr = cancel.active
-          ? addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
-      const cbPtr = !live ? 0 : addFn((i, wu) => {
-        if (cancel.isCancelled()) return;
-        if (wu) live.onWarmup(i);
-        else live.onRow(i, valuesPtr + 8 * i * nCon);
-      }, "viii");
-      // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
-      // counterpart for most NUTS sampler columns, so it returns no stats.
-      const rc = withCancelReady(
-          cancel,
-          () => M._stanli_sample_walnuts_values_with_poll(
-              model, req.seed >>> 0, chainIdOf(req), warmup, samples,
-              +req.maxError || 0, 2, 0, 0, 0, valuesPtr, cbPtr, 0, pollPtr, 0,
-              interruptedPtr, errPtr, errLen));
-      if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-      if (interruptedPtr &&
-          new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0)
-        return { cancelled: true, cols: null, pf: null };
-      return {
-        cancelled: false,
-        cols: transposeCols(M, valuesPtr, samples, nCon),
-        pf: null,
-      };
-    }
-
-    const drawsPtr = alloc(8 * samples * n);
-    const pf = runPathfinder(M, model, req, samples, drawsPtr, errPtr, errLen);
-    const cols = new Float64Array(nCon * samples);
-    const rowPtr = alloc(8 * nCon);
-    if (useWa)
-      M._stanli_wa_seed_chain(model, req.seed >>> 0, chainIdOf(req));
-    for (let s = 0; s < samples; ++s) {
-      if (useWa) {
-        if (M._stanli_wa_row(model, drawsPtr + 8 * s * n, rowPtr) !== 0)
-          throw new Error("write_array failed on draw " + s);
-      } else if (M._stanli_constrain(model, drawsPtr + 8 * s * n,
-                                     rowPtr) !== 0) {
-        throw new Error("constrain failed on draw " + s);
-      }
-      for (let i = 0, at = rowPtr / 8, heap = M.HEAPF64; i < nCon; ++i)
-        cols[i * samples + s] = heap[at + i];
-    }
-    return { cancelled: false, cols, pf };
+// model handle. WALNUTS's tunable is the max Hamiltonian error per macro step,
+// and 0 asks the runtime for its default.
+function sampleWalnuts(M, model, req, warmup, samples, width, live, cancel,
+                       errPtr, errLen) {
+  return withWasmScope(M, (scope) => {
+    const valuesPtr = scope.alloc(8 * samples * width);
+    const cbPtr = !live ? 0 : scope.addFn((i, wu) => {
+      if (cancel.isCancelled()) return;
+      if (wu) live.onWarmup(i);
+      else live.onRow(i, valuesPtr + 8 * i * width);
+    }, "viii");
+    // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
+    // counterpart for most NUTS sampler columns, so it returns no stats.
+    const { rc, interrupted } = withPoll(
+        M, scope, cancel, (pollPtr, interruptedPtr) =>
+            M._stanli_sample_walnuts_values_with_poll(
+                model, req.seed >>> 0, chainIdOf(req), warmup, samples,
+                +req.maxError || 0, 2, 0, 0, 0, valuesPtr, cbPtr, 0, pollPtr,
+                0, interruptedPtr, errPtr, errLen));
+    if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
+    if (interrupted) return { cancelled: true, cols: null };
+    return {
+      cancelled: false,
+      cols: transposeCols(M, valuesPtr, samples, width),
+    };
   });
 }
 
@@ -563,36 +537,41 @@ function runModel(M, req, mir, t0, tStanc, say, cancel) {
       let samplerStats = null;
       let maxDepth = null;  // NUTS only
       let cols = null;  // output columns, column-major
-      if (sampler !== "nuts") {
-        const run = sampleUnconstrained(
-            M, model, req, sampler, warmup, samples, { n, nCon, useWa }, live,
-            cancel, errPtr, errLen);
-        if (run.cancelled || cancel.isCancelled()) {
-          postCancelled();
-          return;
+      const cancelled = withCancelReady(cancel, () => {
+        if (sampler === "pathfinder") {
+          const run = samplePathfinder(M, model, req, samples, nCon, cancel,
+                                       errPtr, errLen);
+          if (run.cancelled || cancel.isCancelled()) return true;
+          cols = run.cols;
+          pf = run.pf;
+          return false;
         }
-        cols = run.cols;
-        pf = run.pf;
-      } else {
+        if (sampler === "walnuts") {
+          const run = sampleWalnuts(M, model, req, warmup, samples, nCon, live,
+                                    cancel, errPtr, errLen);
+          if (run.cancelled || cancel.isCancelled()) return true;
+          cols = run.cols;
+          return false;
+        }
         const initPtr = req.pathfinderInit ? alloc(8 * n) : 0;
         if (req.pathfinderInit) {
           say("Pathfinder initialization: fitting approximation");
           if (runPathfinderInit(M, model, req, initPtr, cancel, errPtr,
-                                errLen) || cancel.isCancelled()) {
-            postCancelled();
-            return;
-          }
+                                errLen) || cancel.isCancelled())
+            return true;
           say("Pathfinder initialization complete; starting NUTS");
         }
         const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
                                live, cancel, errPtr, errLen);
-        if (run.cancelled || cancel.isCancelled()) {
-          postCancelled();
-          return;
-        }
+        if (run.cancelled || cancel.isCancelled()) return true;
         cols = run.cols;
         samplerStats = run.stats;
         maxDepth = run.maxDepth;
+        return false;
+      });
+      if (cancelled) {
+        postCancelled();
+        return;
       }
       const tSample = performance.now();
 

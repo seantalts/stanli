@@ -5,46 +5,36 @@ runtime reads. Released runtimes embed the compiler and never spawn
 `stanli-compile`. A runtime built without the embedded compiler — or a custom
 build supplying its own compiler — uses it.
 
-This page documents the contract the R package expects. The reference
+This page documents the `stanli-compile` command-line contract used by the
+native CLI and test tools via
+[`tools/stanc_process.cpp`](../tools/stanc_process.cpp). The reference
 implementation is
 [`compiler/native/stanli_compiler_cli.ml`](../compiler/native/stanli_compiler_cli.ml).
-The native CLI tools call it the same way from
-[`tools/stanc_process.cpp`](../tools/stanc_process.cpp).
 
-## Where R looks for it
+The R package does not spawn `stanli-compile`: prebuilt runtimes embed
+`stanc3` in-process, and source builds without an embedded compiler use the
+bundled `stanc.js` via V8, QuickJSR, or webR.
 
-R looks in one place only: the directory containing the runtime library
-(`dirname(stanli_runtime_path())`). The executable must be named
-`stanli-compile` on macOS/Linux or `stanli-compile.exe` on Windows. R does not
-search `PATH`, because a compiler from another stanli commit could emit MIR
-incompatible with this runtime.
-
-R uses `stanli-compile` only when the runtime has no embedded compiler. If the
-binary is absent, R falls back to the bundled JavaScript compiler via V8 or
-QuickJSR. Under webR, R never spawns `stanli-compile`.
-
-## How R calls it
-
-R writes the model source to a temporary UTF-8 file (`model.stan`) and runs:
+## Command line
 
 ```sh
-stanli-compile [--filename NAME] [--include-path DIR]... \
+stanli-compile [--model-only] [--filename NAME] [--include-path DIR]... \
   --messages-json FILE SOURCE
 ```
 
-Flags always appear in this order, with `SOURCE` last:
+Flags passed by the native tools, with `SOURCE` last:
 
-| Flag | When R passes it | Meaning |
+| Flag | When passed | Meaning |
 | --- | --- | --- |
 | `--filename NAME` | Model came from a file | File name to print in errors and warnings (defaults to `string`). |
-| `--include-path DIR` | Model has `#include`, or `include_paths` was passed | Directory to search for included files (repeatable, in search order; all paths are absolute). |
+| `--include-path DIR` | Model has `#include`, or include paths were given | Directory to search for included files (repeatable, in search order; all paths are absolute). |
 | `--messages-json FILE` | Always | Write compiler warnings to `FILE` as JSON. |
 | `SOURCE` | Always | The Stan source file to compile (exactly one file; a second is an error). |
 
 The reference binary also searches the directory of `SOURCE` after any
 `--include-path` directories.
 
-The reference binary accepts four additional flags that R never passes:
+The reference binary accepts four additional flags:
 
 | Flag | Meaning |
 | --- | --- |
@@ -56,20 +46,20 @@ The reference binary accepts four additional flags that R never passes:
 ## Output contract
 
 - **Standard output:** Portable MIR and nothing else, with **no trailing
-  newline** (the runtime rejects any trailing bytes). R reads stdout as UTF-8
-  and normalizes `\r\n` to `\n`.
-- **Messages file (`--messages-json`):** Required on every successful run (R
-  fails if it is missing or invalid JSON). Contains one JSON object:
+  newline** (the runtime rejects any trailing bytes). Callers read stdout as
+  UTF-8 and normalize `\r\n` to `\n`.
+- **Messages file (`--messages-json`):** Required on every successful run.
+  Contains one JSON object:
 
   ```json
   {"warnings": ["warning: Unknown annotation '@foo'.\n    ┌─ model.stan:1:14\n..."]}
   ```
 
   `warnings` is a list of formatted warning strings (each without a trailing
-  newline; empty list for no warnings). R displays all warnings together as one
-  R warning and ignores other keys.
-- **Standard error:** Holds error diagnostics on failure, which R displays
-  verbatim. On success R ignores stderr, so warnings may also be printed there.
+  newline; empty list for no warnings). Callers display all warnings together
+  and ignore other keys.
+- **Standard error:** Holds error diagnostics on failure. On success stderr may
+  be ignored, so warnings may also be printed there.
 - **Exit status:** `0` on success; non-zero or empty stdout is a failure. Every
   failure must write a diagnostic to stderr. The reference binary exits `1` for
   compilation errors and `2` for invalid CLI arguments.
@@ -103,5 +93,3 @@ To verify a custom compiler binary:
 
 - `stanli_check MODEL.stan DATA.json --stanli-compile PATH` compiles the model
   and prints `OK` and the log density on success.
-- Set `STANLI_TEST_PORTABLE_COMPILER=PATH` to enable the R test covering a
-  native compiler with include files.

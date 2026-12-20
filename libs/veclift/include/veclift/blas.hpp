@@ -53,10 +53,6 @@ bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
 bool use_cholesky(int64_t n) noexcept;
 bool use_qr(int64_t m, int64_t n) noexcept;
 
-// Level 1 BLAS helpers (process-once SIMD kernels when available).
-double dot(int64_t n, const double* x, const double* y) noexcept;
-bool axpy(int64_t n, double alpha, const double* x, double* y) noexcept;
-
 // Level 3 BLAS / LAPACK (column-major double).
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,
@@ -106,11 +102,10 @@ bool active() noexcept;
 Info info() noexcept;
 bool can_handle(int64_t n) noexcept;
 
+// Register-resident (n = 1..4) Cholesky factorization; returns -1 for n > 4
+// or non-contiguous lda != n || ldl != n.
 int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
                 double sym_tol = 1e-8) noexcept;
-
-int chol_bwd(int64_t n, const double* l, int64_t ldl, const double* out_adj,
-             int64_t ld_out, double* in_adj, int64_t ld_in) noexcept;
 
 int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                        const double* b, int64_t ldb, double* x, int64_t ldx,
@@ -150,6 +145,8 @@ int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                  bool dividend_var, double* adj_a, int64_t ld_aa, double* adj_b,
                  int64_t ld_ab) noexcept;
 
+// Register-resident (n = 1..4) multi_normal_cholesky forward; returns -1 for
+// n > 4.
 int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
             unsigned mask, bool propto, bool record, double* scratch,
             double* out_logp) noexcept;

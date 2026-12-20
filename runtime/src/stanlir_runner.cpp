@@ -2,7 +2,6 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <stanli/stanlir_jit_runner.hpp>
-#include <stanli/stanlir_profile.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -557,10 +556,6 @@ struct StanLirRunner::Impl {
     // Without a separate values group, the main group's code serves both.
     attached[kValuesGroup] = values_group == kMainGroup;
     if (slot) slot->runners.fetch_add(1, std::memory_order_relaxed);
-    if (profiling())
-      interp.set_profile(profile_open(program->module, kind_name(program->kind),
-                                      program->ad, program->plain_fn,
-                                      program->wa_fn));
   }
   ~Impl() { release_slot(); }
 
@@ -604,8 +599,6 @@ StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
                              bool allow_native) {
   if (!program || !program->module)
     throw std::logic_error("StanLIR: a runner needs a program");
-  // The profiler counts the interpreter's ops, so it keeps native code out.
-  if (profiling()) allow_native = false;
   impl_ = std::make_unique<Impl>(std::move(program), allow_native);
 }
 

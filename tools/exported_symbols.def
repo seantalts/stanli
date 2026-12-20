@@ -110,6 +110,7 @@ EXPORTS
   stanli_sample_walnuts_stats_init
   stanli_sample_walnuts_values_with_poll
   stanli_run_pathfinder
+  stanli_run_pathfinder_values_with_poll
   stanli_pathfinder_inits
   stanli_pathfinder_inits_with_poll
   stanli_pathfinder_mean_with_poll

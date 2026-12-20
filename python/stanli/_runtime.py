@@ -100,28 +100,7 @@ _PARALLEL_WRITE_ARRAY = {"auto": _abi.STANLI_PARALLEL_WA_AUTO,
                          "force": _abi.STANLI_PARALLEL_WA_FORCE}
 
 
-def _check_layouts(lib, mirrors=None):
-    """Refuse a runtime whose structs differ from the ctypes mirrors here.
-
-    A mirror with a field at the wrong offset does not fail: the call reads
-    the wrong bytes and runs with the wrong settings.
-    """
-    mirrors = _MIRRORS if mirrors is None else mirrors
-    table = lib.stanli_field_layouts()
-    runtime = {}
-    for i in range(lib.stanli_n_field_layouts()):
-        e = table[i]
-        runtime.setdefault(e.type.decode(), (e.type_size, {}))[1][
-            e.field.decode()] = (e.offset, e.size)
-    for name, mirror in mirrors.items():
-        type_size, fields = runtime.get(name, (None, {}))
-        ours = {f: (getattr(mirror, f).offset, getattr(mirror, f).size)
-                for f, _ in mirror._fields_}
-        if type_size != ctypes.sizeof(mirror) or ours != fields:
-            raise ImportError(
-                f"the stanli runtime's {name} differs from this package's "
-                f"copy (runtime {type_size} bytes {fields}, package "
-                f"{ctypes.sizeof(mirror)} bytes {ours}); reinstall stanli")
+_check_layouts = _abi.check_layouts
 
 
 def _lib_suffix() -> str:

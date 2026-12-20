@@ -1106,8 +1106,7 @@ struct FastGradFn {
 
 // Owns one IrFrame and runs the functions of an AD pair (and, optionally,
 // the plain log density and a write_array function) on it.
-class OpProfile;
-
+//
 // The kernel contexts and states of a module's sites, which every frame
 // that runs the module's functions needs. InterpRunner owns one, and so
 // does the passes' evaluator, which runs single ops of High-stage IR.
@@ -1286,20 +1285,16 @@ class InterpRunner {
   // set_jit's code alone, which runs the gradient; null until there is some.
   const JitRunner* gradient_jit() const { return jit_.get(); }
   // Direct function-pointer fast path for steady-state native gradient
-  // evaluation. Empty when unavailable (interpreter, profiling, stateful
-  // kernel stacks, or no current native direct entries).
+  // evaluation. Empty when unavailable (interpreter, stateful kernel stacks,
+  // or no current native direct entries).
   FastGradFn fast_grad() const noexcept;
   // Direct function-pointer fast path for steady-state native solver callback
   // evaluation, hoisted once per solve. Empty when unavailable (interpreter,
-  // profiling, stateful kernel stacks, stale fork epoch, or rebound data).
+  // stateful kernel stacks, stale fork epoch, or rebound data).
   FastCallbackFn fast_callback() const noexcept;
   // Rethrows frame.exception after a FastGradFn or FastCallbackFn call
   // returned 1.
   [[noreturn]] void rethrow_failure() { throw_failure(); }
-  // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
-  // which must come from profile_open for this runner's module. Generated
-  // code is not profiled: a profiled runner must not have set_jit's code.
-  void set_profile(std::shared_ptr<OpProfile> prof);
   int64_t n_params() const;
   int64_t n_results() const;
 
@@ -1313,8 +1308,6 @@ class InterpRunner {
   // data, and records which data they hold (see Prefill).
   void fill_args();
   void run_or_throw(uint32_t fn);
-  // Records n adjoint elements zeroed outside any op, from tick `since`.
-  void note_zeroed(int64_t n, uint64_t since);
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
   void update_fast_grad();
@@ -1359,13 +1352,12 @@ class InterpRunner {
   // ops the interpreter skips (stanlir_interp.cpp); null for none.
   struct Prefill;
   std::shared_ptr<Prefill> prefill_;
-  std::shared_ptr<OpProfile> prof_;
   // Lazily compiled flat bytecode per function (stanlir_interp.cpp).
   struct VmCache;
   std::shared_ptr<VmCache> vm_cache_;
   // Pre-validated state for fast_grad() (stanlir_interp.cpp). Allocated at
   // most once and updated in place so borrowed FastGradFn::ctx pointers never
-  // dangle across set_jit(), set_profile(), or fork recovery.
+  // dangle across set_jit() or fork recovery.
   struct FastGradState;
   std::shared_ptr<FastGradState> fast_grad_;
 };

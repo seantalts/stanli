@@ -52,6 +52,23 @@ enum OpFlags : uint8_t {
   kRequiresCompensatedAdjoint = 1u << 6,
 };
 
+// Block-SIMD execution traits for UnaryOp and BinaryOp entries.
+enum BlockOpFlags : uint8_t {
+  kBlockNoFlags = 0,
+  // Emitted inline as vector/lane IR in JIT block runs.
+  kBlockInline = 1u << 0,
+  // Pullback emitted inline as vector/lane IR in JIT block runs.
+  kBlockInlinePb = 1u << 1,
+  // Scalar lane evaluator (unary_value_of / binary_value_of) may throw a C++
+  // exception (so it is only eligible in blocks with a non-throwing BLOCK_*
+  // callout and kMayThrow cleared / aux == 0).
+  kBlockMayThrowLane = 1u << 2,
+  // Pullback is inlined directly into blk::*_pb_loop rather than dispatched
+  // through out-of-line jit_*_pullback per lane (keeps simple rules fast in
+  // block loops without claiming JIT inline emission).
+  kBlockFastPb = 1u << 3,
+};
+
 inline constexpr int64_t kFoldMinTerms = 256;
 inline constexpr int64_t kShortLogSumExp = 8;
 
@@ -130,66 +147,66 @@ struct OpTraits {
   X(DotRun,       40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                         4,  4, 1,  1, 0) \
   X(CustomVjp,    41, kStageHigh,                             kTraitHasRegions,                                          2, -1, 1, -1, 1)
 
-// X(name, id, reads, has_pullback, overwrites)
-#define STANLI_IR_UNARY_OPS(X)                 \
-  X(Neg,      0,  0,                 true,  true)  \
-  X(Exp,      1,  kReadsY,           true,  true)  \
-  X(Log,      2,  kReadsA,           true,  true)  \
-  X(Log1p,    3,  kReadsA,           true,  true)  \
-  X(Expm1,    4,  kReadsA | kReadsY, true,  true)  \
-  X(Sin,      5,  kReadsA,           true,  true)  \
-  X(Cos,      6,  kReadsA,           true,  true)  \
-  X(Tan,      7,  kReadsY,           true,  true)  \
-  X(Sqrt,     8,  kReadsY,           true,  true)  \
-  X(Square,   9,  kReadsA,           true,  true)  \
-  X(Fabs,     10, kReadsA,           true,  true)  \
-  X(Tanh,     11, kReadsA,           true,  true)  \
-  X(Sinh,     12, kReadsA,           true,  true)  \
-  X(Cosh,     13, kReadsA,           true,  true)  \
-  X(Atan,     14, kReadsA,           true,  true)  \
-  X(Asin,     15, kReadsA,           true,  true)  \
-  X(Acos,     16, kReadsA,           true,  true)  \
-  X(Lgamma,   17, kReadsA,           true,  true)  \
-  X(Erf,      18, kReadsA,           true,  true)  \
-  X(Erfc,     19, kReadsA,           true,  true)  \
-  X(Floor,    20, 0,                 false, false) \
-  X(Ceil,     21, 0,                 false, false) \
-  X(Trunc,    22, 0,                 false, false) \
-  X(Round,    23, 0,                 false, false) \
-  X(Inv,      24, kReadsA,           true,  true)  \
-  X(InvLogit, 25, kReadsA | kReadsY, true,  true)  \
-  X(Logit,    26, kReadsA,           true,  true)  \
-  X(INeg,     27, 0,                 false, false) \
-  X(Not,      28, 0,                 false, false) \
-  X(Log1m,    29, kReadsA,           true,  true)  \
-  X(IAbs,     30, 0,                 false, false) \
-  X(Table,    31, kReadsA | kReadsY, true,  true)  \
-  X(Digamma,  32, kReadsA,           true,  true)  \
-  X(Log1pExp, 33, kReadsA,           true,  true)
+// X(name, id, reads, has_pullback, overwrites, block_flags)
+#define STANLI_IR_UNARY_OPS(X)                                                                           \
+  X(Neg,      0,  0,                 true,  true,  kBlockInline | kBlockInlinePb)                        \
+  X(Exp,      1,  kReadsY,           true,  true,  kBlockInlinePb)                                       \
+  X(Log,      2,  kReadsA,           true,  true,  kBlockInlinePb)                                       \
+  X(Log1p,    3,  kReadsA,           true,  true,  kBlockMayThrowLane | kBlockFastPb)                    \
+  X(Expm1,    4,  kReadsA | kReadsY, true,  true,  kBlockNoFlags)                                        \
+  X(Sin,      5,  kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Cos,      6,  kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Tan,      7,  kReadsY,           true,  true,  kBlockNoFlags)                                        \
+  X(Sqrt,     8,  kReadsY,           true,  true,  kBlockInline | kBlockFastPb)                          \
+  X(Square,   9,  kReadsA,           true,  true,  kBlockInline | kBlockInlinePb)                        \
+  X(Fabs,     10, kReadsA,           true,  true,  kBlockInline | kBlockFastPb)                          \
+  X(Tanh,     11, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Sinh,     12, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Cosh,     13, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Atan,     14, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Asin,     15, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Acos,     16, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Lgamma,   17, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Erf,      18, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Erfc,     19, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Floor,    20, 0,                 false, false, kBlockInline)                                         \
+  X(Ceil,     21, 0,                 false, false, kBlockInline)                                         \
+  X(Trunc,    22, 0,                 false, false, kBlockInline)                                         \
+  X(Round,    23, 0,                 false, false, kBlockInline)                                         \
+  X(Inv,      24, kReadsA,           true,  true,  kBlockInline | kBlockFastPb)                          \
+  X(InvLogit, 25, kReadsA | kReadsY, true,  true,  kBlockNoFlags)                                        \
+  X(Logit,    26, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(INeg,     27, 0,                 false, false, kBlockNoFlags)                                        \
+  X(Not,      28, 0,                 false, false, kBlockInline)                                         \
+  X(Log1m,    29, kReadsA,           true,  true,  kBlockInlinePb | kBlockMayThrowLane)                  \
+  X(IAbs,     30, 0,                 false, false, kBlockNoFlags)                                        \
+  X(Table,    31, kReadsA | kReadsY, true,  true,  kBlockMayThrowLane)                                   \
+  X(Digamma,  32, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Log1pExp, 33, kReadsA,           true,  true,  kBlockNoFlags)
 
-// X(name, id, reads, has_pullback, overwrites)
-#define STANLI_IR_BINARY_OPS(X)                           \
-  X(Add,         0,  0,                           true,  true)  \
-  X(Sub,         1,  0,                           true,  true)  \
-  X(Mul,         2,  kReadsA | kReadsB,           true,  true)  \
-  X(Div,         3,  kReadsA | kReadsB | kReadsY, true,  true)  \
-  X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true)  \
-  X(Fmax,        5,  kReadsA | kReadsB,           true,  false) \
-  X(Fmin,        6,  kReadsA | kReadsB,           true,  false) \
-  X(Atan2,       7,  kReadsA | kReadsB,           true,  true)  \
-  X(Hypot,       8,  kReadsA | kReadsB | kReadsY, true,  true)  \
-  X(IAdd,        9,  0,                           false, false) \
-  X(ISub,        10, 0,                           false, false) \
-  X(IMul,        11, 0,                           false, false) \
-  X(IDiv,        12, 0,                           false, false) \
-  X(IMod,        13, 0,                           false, false) \
-  X(And,         14, 0,                           false, false) \
-  X(Or,          15, 0,                           false, false) \
-  X(TripCount,   16, 0,                           false, false) \
-  X(LogSumExp,   17, kReadsA | kReadsB,           true,  true)  \
-  X(LogDiffExp,  18, kReadsA | kReadsB,           true,  true)  \
-  X(MultiplyLog, 19, kReadsA | kReadsB,           true,  true)  \
-  X(Lbeta,       20, kReadsA | kReadsB,           true,  true)
+// X(name, id, reads, has_pullback, overwrites, block_flags)
+#define STANLI_IR_BINARY_OPS(X)                                                                          \
+  X(Add,         0,  0,                           true,  true,  kBlockInline | kBlockInlinePb)           \
+  X(Sub,         1,  0,                           true,  true,  kBlockInline | kBlockInlinePb)           \
+  X(Mul,         2,  kReadsA | kReadsB,           true,  true,  kBlockInline | kBlockInlinePb)           \
+  X(Div,         3,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockInline | kBlockInlinePb)           \
+  X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockNoFlags)                           \
+  X(Fmax,        5,  kReadsA | kReadsB,           true,  false, kBlockNoFlags)                           \
+  X(Fmin,        6,  kReadsA | kReadsB,           true,  false, kBlockNoFlags)                           \
+  X(Atan2,       7,  kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
+  X(Hypot,       8,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockNoFlags)                           \
+  X(IAdd,        9,  0,                           false, false, kBlockNoFlags)                           \
+  X(ISub,        10, 0,                           false, false, kBlockNoFlags)                           \
+  X(IMul,        11, 0,                           false, false, kBlockNoFlags)                           \
+  X(IDiv,        12, 0,                           false, false, kBlockMayThrowLane)                      \
+  X(IMod,        13, 0,                           false, false, kBlockMayThrowLane)                      \
+  X(And,         14, 0,                           false, false, kBlockInline)                            \
+  X(Or,          15, 0,                           false, false, kBlockInline)                            \
+  X(TripCount,   16, 0,                           false, false, kBlockNoFlags)                           \
+  X(LogSumExp,   17, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
+  X(LogDiffExp,  18, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
+  X(MultiplyLog, 19, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
+  X(Lbeta,       20, kReadsA | kReadsB,           true,  true,  kBlockMayThrowLane)
 
 // X(name, id, reads)
 #define STANLI_IR_TERNARY_OPS(X)            \
@@ -350,8 +367,8 @@ inline constexpr const char* adj_mode_name(AdjMode v) {
 
 inline constexpr uint8_t unary_reads(UnaryOp op) {
   switch (op) {
-#define STANLI_UNARY_READS(name, id, reads, pb, ow) \
-  case UnaryOp::name:                               \
+#define STANLI_UNARY_READS(name, id, reads, pb, ow, bf) \
+  case UnaryOp::name:                                   \
     return static_cast<uint8_t>(reads);
     STANLI_IR_UNARY_OPS(STANLI_UNARY_READS)
 #undef STANLI_UNARY_READS
@@ -363,8 +380,8 @@ inline constexpr uint8_t unary_reads(UnaryOp op) {
 
 inline constexpr bool unary_has_pullback(UnaryOp op) {
   switch (op) {
-#define STANLI_UNARY_PB(name, id, reads, pb, ow) \
-  case UnaryOp::name:                            \
+#define STANLI_UNARY_PB(name, id, reads, pb, ow, bf) \
+  case UnaryOp::name:                                \
     return pb;
     STANLI_IR_UNARY_OPS(STANLI_UNARY_PB)
 #undef STANLI_UNARY_PB
@@ -374,10 +391,23 @@ inline constexpr bool unary_has_pullback(UnaryOp op) {
   return true;
 }
 
+inline constexpr uint8_t unary_block_flags(UnaryOp op) {
+  switch (op) {
+#define STANLI_UNARY_BF(name, id, reads, pb, ow, bf) \
+  case UnaryOp::name:                                \
+    return static_cast<uint8_t>(bf);
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_BF)
+#undef STANLI_UNARY_BF
+    case UnaryOp::Count_:
+      return kBlockMayThrowLane;
+  }
+  return kBlockMayThrowLane;
+}
+
 inline constexpr uint8_t binary_reads(BinaryOp op) {
   switch (op) {
-#define STANLI_BINARY_READS(name, id, reads, pb, ow) \
-  case BinaryOp::name:                               \
+#define STANLI_BINARY_READS(name, id, reads, pb, ow, bf) \
+  case BinaryOp::name:                                   \
     return static_cast<uint8_t>(reads);
     STANLI_IR_BINARY_OPS(STANLI_BINARY_READS)
 #undef STANLI_BINARY_READS
@@ -389,8 +419,8 @@ inline constexpr uint8_t binary_reads(BinaryOp op) {
 
 inline constexpr bool binary_has_pullback(BinaryOp op) {
   switch (op) {
-#define STANLI_BINARY_PB(name, id, reads, pb, ow) \
-  case BinaryOp::name:                            \
+#define STANLI_BINARY_PB(name, id, reads, pb, ow, bf) \
+  case BinaryOp::name:                                \
     return pb;
     STANLI_IR_BINARY_OPS(STANLI_BINARY_PB)
 #undef STANLI_BINARY_PB
@@ -398,6 +428,19 @@ inline constexpr bool binary_has_pullback(BinaryOp op) {
       return false;
   }
   return false;
+}
+
+inline constexpr uint8_t binary_block_flags(BinaryOp op) {
+  switch (op) {
+#define STANLI_BINARY_BF(name, id, reads, pb, ow, bf) \
+  case BinaryOp::name:                                \
+    return static_cast<uint8_t>(bf);
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_BF)
+#undef STANLI_BINARY_BF
+    case BinaryOp::Count_:
+      return kBlockMayThrowLane;
+  }
+  return kBlockMayThrowLane;
 }
 
 inline constexpr uint8_t ternary_reads(TernaryOp op) {
@@ -431,8 +474,8 @@ inline constexpr uint8_t reduce_reads(ReduceOp op) {
 // active operand's cell.
 inline constexpr bool unary_rule_overwrites(UnaryOp op) {
   switch (op) {
-#define STANLI_UNARY_OW(name, id, reads, pb, ow) \
-  case UnaryOp::name:                            \
+#define STANLI_UNARY_OW(name, id, reads, pb, ow, bf) \
+  case UnaryOp::name:                                \
     return ow;
     STANLI_IR_UNARY_OPS(STANLI_UNARY_OW)
 #undef STANLI_UNARY_OW
@@ -444,8 +487,8 @@ inline constexpr bool unary_rule_overwrites(UnaryOp op) {
 
 inline constexpr bool binary_rule_overwrites(BinaryOp op) {
   switch (op) {
-#define STANLI_BINARY_OW(name, id, reads, pb, ow) \
-  case BinaryOp::name:                            \
+#define STANLI_BINARY_OW(name, id, reads, pb, ow, bf) \
+  case BinaryOp::name:                                \
     return ow;
     STANLI_IR_BINARY_OPS(STANLI_BINARY_OW)
 #undef STANLI_BINARY_OW
@@ -559,6 +602,114 @@ inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
     {"BLOCK_ERFC_SLOPE", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
      STANLI_JIT_FN_BLOCK_ERFC_SLOPE, 1, false, false, -1, true},
 };
+
+inline constexpr const BlockCalloutInfo* find_block_callout(OpKind kind,
+                                                            uint16_t sub) {
+  for (size_t i = 0; i < kBlockCalloutCount; ++i) {
+    const BlockCalloutInfo& info = kBlockCallouts[i];
+    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
+      return &info;
+  }
+  return nullptr;
+}
+
+inline constexpr bool op_has_block_callout(OpKind kind, uint16_t sub,
+                                           uint32_t aux = 0) {
+  const BlockCalloutInfo* info = find_block_callout(kind, sub);
+  return info != nullptr && (!info->for_block_req_aux0 || aux == 0);
+}
+
+inline constexpr bool op_has_adj_slope_callout(OpKind kind, uint16_t sub) {
+  const BlockCalloutInfo* info = find_block_callout(kind, sub);
+  return info != nullptr && info->adj_slope_fn_id >= 0;
+}
+
+inline constexpr bool unary_block_inline(UnaryOp op) {
+  return (unary_block_flags(op) & kBlockInline) != 0;
+}
+inline constexpr bool binary_block_inline(BinaryOp op) {
+  return (binary_block_flags(op) & kBlockInline) != 0;
+}
+inline constexpr bool unary_block_inline_pb(UnaryOp op) {
+  return (unary_block_flags(op) & kBlockInlinePb) != 0;
+}
+inline constexpr bool binary_block_inline_pb(BinaryOp op) {
+  return (binary_block_flags(op) & kBlockInlinePb) != 0;
+}
+inline constexpr bool unary_block_fast_pb(UnaryOp op) {
+  return (unary_block_flags(op) & kBlockFastPb) != 0;
+}
+inline constexpr bool unary_block_lane_may_throw(UnaryOp op) {
+  return (unary_block_flags(op) & kBlockMayThrowLane) != 0;
+}
+inline constexpr bool binary_block_lane_may_throw(BinaryOp op) {
+  return (binary_block_flags(op) & kBlockMayThrowLane) != 0;
+}
+
+inline constexpr bool unary_block_lane_call(UnaryOp op, uint32_t aux) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
+    return false;
+  return aux == 0 && !unary_block_inline(op) &&
+         !op_has_block_callout(OpKind::Unary, static_cast<uint16_t>(op), aux) &&
+         !unary_block_lane_may_throw(op);
+}
+inline constexpr bool binary_block_lane_call(BinaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(BinaryOp::Count_))
+    return false;
+  return !binary_block_inline(op) &&
+         !op_has_block_callout(OpKind::Binary, static_cast<uint16_t>(op), 0) &&
+         !binary_block_lane_may_throw(op);
+}
+
+inline constexpr bool unary_block_fwd_ok(UnaryOp op, uint32_t aux) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
+    return false;
+  return unary_block_inline(op) ||
+         op_has_block_callout(OpKind::Unary, static_cast<uint16_t>(op), aux) ||
+         unary_block_lane_call(op, aux);
+}
+inline constexpr bool binary_block_fwd_ok(BinaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(BinaryOp::Count_))
+    return false;
+  return binary_block_inline(op) ||
+         op_has_block_callout(OpKind::Binary, static_cast<uint16_t>(op), 0) ||
+         binary_block_lane_call(op);
+}
+
+inline constexpr bool unary_block_pb_ok(UnaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
+    return false;
+  return !unary_block_lane_may_throw(op) ||
+         find_block_callout(OpKind::Unary, static_cast<uint16_t>(op)) !=
+             nullptr;
+}
+inline constexpr bool binary_block_pb_ok(BinaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(BinaryOp::Count_))
+    return false;
+  return binary_has_pullback(op) &&
+         (!binary_block_lane_may_throw(op) ||
+          find_block_callout(OpKind::Binary, static_cast<uint16_t>(op)) !=
+              nullptr);
+}
+
+inline constexpr bool unary_block_pb_lane_call(UnaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
+    return false;
+  return unary_has_pullback(op) && !unary_block_inline_pb(op) &&
+         !unary_block_fast_pb(op) &&
+         !op_has_adj_slope_callout(OpKind::Unary, static_cast<uint16_t>(op)) &&
+         (!unary_block_lane_may_throw(op) ||
+          find_block_callout(OpKind::Unary, static_cast<uint16_t>(op)) !=
+              nullptr);
+}
+inline constexpr bool binary_block_pb_lane_call(BinaryOp op) {
+  if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(BinaryOp::Count_))
+    return false;
+  return binary_has_pullback(op) && !binary_block_inline_pb(op) &&
+         (!binary_block_lane_may_throw(op) ||
+          find_block_callout(OpKind::Binary, static_cast<uint16_t>(op)) !=
+              nullptr);
+}
 
 static_assert(STANLI_JIT_FN_COUNT == 12,
               "JIT_FNS count must match stanli_jit.h");

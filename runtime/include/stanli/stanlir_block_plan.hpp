@@ -24,44 +24,6 @@ struct BlockShadowWrite {
   bool compensated = false;
 };
 
-// Unary ops that a block runs as one scalar call per lane, the same
-// out-of-line call as the scalar path, so every engine gives the scalar bits
-// (NaN signs included). The forward op uses this when it has no BLOCK_*
-// callout, and a UnaryRule pullback when its slope has no callout and no
-// inline SIMD form.
-constexpr bool unary_lane_call_ok(UnaryOp u) {
-  switch (u) {
-    case UnaryOp::Sin:
-    case UnaryOp::Cos:
-    case UnaryOp::Tan:
-    case UnaryOp::Tanh:
-    case UnaryOp::Atan:
-    case UnaryOp::Erf:
-    case UnaryOp::Erfc:
-    case UnaryOp::Expm1:
-      return true;
-    default:
-      return false;
-  }
-}
-
-// Binary ops that a block runs as one scalar call per lane, as the scalar
-// path does (binary_value and binary_pullback): the value and, in a
-// BinaryRule, the pullback.
-constexpr bool binary_lane_call_ok(BinaryOp b) {
-  switch (b) {
-    case BinaryOp::Pow:
-    case BinaryOp::Fmax:
-    case BinaryOp::Fmin:
-    case BinaryOp::LogSumExp:
-    case BinaryOp::LogDiffExp:
-    case BinaryOp::MultiplyLog:
-      return true;
-    default:
-      return false;
-  }
-}
-
 // Verified 64-lane SIMD execution plan for one forward kForBlock loop body.
 // Computed once (plan_block_loop) and shared by the interpreter's block
 // executor and the JIT.
@@ -166,7 +128,7 @@ struct FnConsts {
 FnConsts collect_fn_consts(const Module& m, const Function& fn);
 
 // Whether a block runs the Unary or Binary `op` as one scalar call per lane
-// (unary_lane_call_ok, binary_lane_call_ok) rather than inline SIMD or a
+// (derived from the stanlir_ops.hpp traits) rather than inline SIMD or a
 // BLOCK_* callout: its value (block_lane_call), as plan_block_loop asks, or
 // its pullback (block_pullback_lane_call; pow's value has a BLOCK_* callout,
 // its pullback does not). The loop vectorizer's choice of schedule

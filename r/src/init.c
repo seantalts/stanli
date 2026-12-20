@@ -21,7 +21,6 @@ extern SEXP stanli_r_parameter_declarations(SEXP);
 extern SEXP stanli_r_exact_lp(void);
 extern SEXP stanli_r_thread_safe(void);
 extern SEXP stanli_r_build_id(void);
-extern SEXP stanli_r_bridgestan_data(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_model_bridgestan_data(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_n_unconstrained(SEXP);
 extern SEXP stanli_r_warnings(SEXP);
@@ -37,7 +36,6 @@ extern SEXP stanli_r_unconstrain_inits(SEXP, SEXP);
 extern SEXP stanli_r_unconstrain_inits_partial(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_inits(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_mean(SEXP, SEXP, SEXP, SEXP);
-extern SEXP stanli_r_pathfinder_mean_fallback(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_check_sample_options(SEXP);
 extern SEXP stanli_r_sample(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_sampler_columns(void);
@@ -74,7 +72,6 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_exact_lp", (DL_FUNC)&stanli_r_exact_lp, 0},
     {"stanli_r_thread_safe", (DL_FUNC)&stanli_r_thread_safe, 0},
     {"stanli_r_build_id", (DL_FUNC)&stanli_r_build_id, 0},
-    {"stanli_r_bridgestan_data", (DL_FUNC)&stanli_r_bridgestan_data, 3},
     {"stanli_r_model_bridgestan_data", (DL_FUNC)&stanli_r_model_bridgestan_data,
      5},
     {"stanli_r_n_unconstrained", (DL_FUNC)&stanli_r_n_unconstrained, 1},
@@ -93,8 +90,6 @@ static const R_CallMethodDef CallEntries[] = {
      (DL_FUNC)&stanli_r_unconstrain_inits_partial, 3},
     {"stanli_r_pathfinder_inits", (DL_FUNC)&stanli_r_pathfinder_inits, 5},
     {"stanli_r_pathfinder_mean", (DL_FUNC)&stanli_r_pathfinder_mean, 4},
-    {"stanli_r_pathfinder_mean_fallback",
-     (DL_FUNC)&stanli_r_pathfinder_mean_fallback, 4},
     {"stanli_r_check_sample_options", (DL_FUNC)&stanli_r_check_sample_options,
      1},
     {"stanli_r_sample", (DL_FUNC)&stanli_r_sample, 8},

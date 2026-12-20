@@ -1,6 +1,6 @@
 // Standalone unit tests for veclift Layer 2 headers and BLAS/small_linalg:
 //   - veclift/cache.hpp       (OwnedExecMem, EpochInitState, OnceCache)
-//   - veclift/loop.hpp        (emit_for_range, emit_for_simd, strided/hsum)
+//   - veclift/loop.hpp        (emit_for_simd, strided/hsum)
 //   - veclift/math_tables.hpp (kExpTab, kLogTab sanity)
 //   - veclift/math.hpp        (F64 & F64V emitters across W = 2, 4, 8)
 //   - veclift/blas.hpp        (0-spill codegen across all targets + native ops)
@@ -478,34 +478,8 @@ void test_blas() {
   }
 
 #if defined(VECLIFT_TEST_NATIVE)
-  // Scalar-only dot(n < 8) must work before JIT initialization.
-  {
-    const double xs[7] = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0};
-    const double ys[7] = {7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0};
-    CHECK_NEAR(veclift::blas::dot(0, xs, ys), 0.0, 0.0);
-    CHECK_NEAR(veclift::blas::dot(7, xs, ys), 84.0, 0.0);
-  }
-
   CHECK(veclift::blas::active());
   CHECK(veclift::blas::small::active());
-
-  // dot & axpy
-  {
-    std::vector<double> x(37), y(37);
-    double ref_dot = 0.0;
-    for (size_t i = 0; i < x.size(); ++i) {
-      x[i] = 0.5 * static_cast<double>(i + 1);
-      y[i] = -0.25 * static_cast<double>(i + 3);
-      ref_dot += x[i] * y[i];
-    }
-    CHECK_NEAR(veclift::blas::dot(37, x.data(), y.data()), ref_dot, 1e-11);
-    std::vector<double> y_ref = y;
-    for (size_t i = 0; i < x.size(); ++i) y_ref[i] += 2.5 * x[i];
-    CHECK(veclift::blas::axpy(37, 2.5, x.data(), y.data()));
-    for (size_t i = 0; i < x.size(); ++i) {
-      CHECK_NEAR(y[i], y_ref[i], 1e-12);
-    }
-  }
 
   // gemm with beta=0 and NaN guard
   {
@@ -525,7 +499,9 @@ void test_blas() {
     }
   }
 
-  // small_linalg potrf_lower for n = 1..16
+  // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return
+  // -1.
+  CHECK(veclift::blas::small::info().num_kernels == 41);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
     for (int64_t j = 0; j < n; ++j) {
@@ -536,15 +512,139 @@ void test_blas() {
         a[j + i * n] = v;
       }
     }
-    CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) == 0);
-    for (int64_t j = 0; j < n; ++j) {
-      for (int64_t i = j; i < n; ++i) {
-        double s = 0.0;
-        for (int64_t p = 0; p <= j; ++p) s += l[i + p * n] * l[j + p * n];
-        CHECK_NEAR(s, a[i + j * n], 1e-11);
+    if (n <= 4) {
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
+            0);
+      for (int64_t j = 0; j < n; ++j) {
+        for (int64_t i = j; i < n; ++i) {
+          double s = 0.0;
+          for (int64_t p = 0; p <= j; ++p) s += l[i + p * n] * l[j + p * n];
+          CHECK_NEAR(s, a[i + j * n], 1e-11);
+        }
       }
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n + 1, l.data(),
+                                              n) == -1);
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(),
+                                              n + 1) == -1);
+    } else {
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
+            -1);
     }
   }
+#endif
+}
+
+void test_exec_slab() {
+  std::string err;
+  veclift::ExecMem mem;
+  std::vector<size_t> offs{99};
+
+  // Empty batch and nullptr rejection.
+  CHECK(!veclift::install_batch(nullptr, 0, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  veclift::Code dummy;
+  CHECK(!veclift::install_batch(&dummy, 0, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty());
+
+  // Empty code rejection.
+  dummy.target = veclift::Target::host();
+  err.clear();
+  CHECK(!veclift::install_batch(&dummy, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  // Wasm target rejection.
+  veclift::Code wasm_code;
+  wasm_code.target.isa = veclift::Isa::Wasm;
+  wasm_code.bytes = {0};
+  err.clear();
+  CHECK(!veclift::install_batch(&wasm_code, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+  // Invalid entry_align rejection (non-power-of-two and > 4096).
+  veclift::Code bad_align;
+  bad_align.target = veclift::Target::host();
+  bad_align.bytes = {0};
+  bad_align.entry_align = 96;
+  err.clear();
+  CHECK(!veclift::install_batch(&bad_align, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+  bad_align.entry_align = 8192;
+  err.clear();
+  CHECK(!veclift::install_batch(&bad_align, 1, mem, offs, &err));
+  CHECK(mem.mem == nullptr && offs.empty() && !err.empty());
+
+#if defined(VECLIFT_TEST_NATIVE)
+  const auto target = veclift::Target::host();
+  if (!veclift::host_can_run(target) || !veclift::install_supported()) return;
+
+  // Build 4 heterogeneous functions with different loop_align settings.
+  const int aligns[4] = {0, 64, 256, 32};
+  std::vector<veclift::Code> codes(4);
+  for (int i = 0; i < 4; ++i) {
+    veclift::Function fn;
+    veclift::Builder b(fn, target.f64_lanes(),
+                       veclift::Sig{veclift::Type::I64, {}, 0});
+    veclift::Value acc = b.ci64(100 * (i + 1));
+    for (int k = 0; k <= i * 3; ++k) acc = b.add(acc, b.ci64(k + 1));
+    b.ret(acc);
+    veclift::CompileOptions opt;
+    opt.loop_align = aligns[i];
+    CHECK(veclift::compile(fn, target, codes[i], &err, opt));
+    const uint16_t expected_align =
+        static_cast<uint16_t>(aligns[i] > 64 ? aligns[i] : 64);
+    CHECK(codes[i].entry_align == expected_align);
+  }
+
+  veclift::OwnedExecSlab slab;
+  CHECK(slab.install(codes, &err));
+  CHECK(slab.valid() && slab.current() && slab.count() == 4);
+  // All 4 small functions must pack into a single OS page.
+#if defined(__APPLE__) || defined(__linux__)
+  const long ps = ::sysconf(_SC_PAGESIZE);
+  const size_t page = ps > 0 ? static_cast<size_t>(ps) : 16384;
+  CHECK(slab.get().len == page);
+#endif
+  using RetI64 = int64_t (*)();
+  for (size_t i = 0; i < 4; ++i) {
+    const size_t req = codes[i].entry_align < 64 ? 64 : codes[i].entry_align;
+    CHECK((slab.offset(i) % req) == 0);
+    if (i > 0) {
+      CHECK(slab.offset(i) >= slab.offset(i - 1) + codes[i - 1].bytes.size());
+    }
+    const int64_t n = static_cast<int64_t>(i * 3 + 1);
+    const int64_t want = 100 * static_cast<int64_t>(i + 1) + n * (n + 1) / 2;
+    CHECK(slab.entry_as<RetI64>(i)() == want);
+  }
+
+  // Move semantics.
+  veclift::OwnedExecSlab moved(std::move(slab));
+  CHECK(!slab.valid() && slab.count() == 0);
+  CHECK(moved.valid() && moved.count() == 4);
+  CHECK(moved.entry_as<RetI64>(2)() == 328);
+
+#if defined(__APPLE__) || defined(__linux__)
+  // Fork safety: child sees stale epoch on parent's slab and installs its own.
+  std::fflush(nullptr);
+  const pid_t pid = ::fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    bool ok = moved.valid() && !moved.current();
+    veclift::OwnedExecSlab child_slab;
+    std::string cerr;
+    ok = ok && child_slab.install(codes, &cerr) && child_slab.current() &&
+         child_slab.entry_as<RetI64>(3)() == 455;
+    moved.reset();       // must not unmap parent slab
+    child_slab.reset();  // unmaps child slab
+    ::_exit(ok ? 0 : 1);
+  }
+  if (pid > 0) {
+    int status = -1;
+    (void)::waitpid(pid, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(moved.current() && moved.entry_as<RetI64>(3)() == 455);
+  }
+#endif
 #endif
 }
 
@@ -552,6 +652,7 @@ void test_blas() {
 
 int main() {
   test_cache();
+  test_exec_slab();
   test_loop();
   test_math();
   test_blas();

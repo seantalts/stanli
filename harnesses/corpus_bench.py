@@ -947,7 +947,7 @@ def main(argv=None):
         parser.error("gradient timeout must exceed warmup plus measurement")
     for key in ("cmdstan", "pdb", "output", "bench", "stanc", "stanli_compile", "points_file"):
         setattr(args, key, getattr(args, key).absolute())
-    if any(os.getenv(k, "0") != "0" for k in ("STANLI_PROFILE", "STANLI_PROFILE_PREP")):
+    if os.getenv("STANLI_PROFILE_PREP", "0") != "0":
         parser.error("disable profiling for comparative measurements")
     # Compiler and runtime overrides change which code is measured. Require
     # explicit tool arguments rather than inherit a shell's experiment state.

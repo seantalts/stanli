@@ -60,27 +60,6 @@ using MncSmallFwdFn = int (*)(const double* y, const double* mu,
                               const double* l, double* scratch,
                               double* out_quad, int32_t flags);
 
-struct GenPotrfArgs {
-  int64_t n;
-  const double* a;
-  int64_t lda;
-  double* l;
-  int64_t ldl;
-  double sym_tol;
-};
-using PotrfGenFn = int (*)(const GenPotrfArgs*);
-
-struct GenCholBwdArgs {
-  int64_t n;
-  const double* l;
-  int64_t ldl;
-  const double* out_adj;
-  int64_t ld_out;
-  double* in_adj;
-  int64_t ld_in;
-};
-using CholBwdGenFn = int (*)(const GenCholBwdArgs*);
-
 struct GenSpdFwdArgs {
   int64_t n;
   int64_t k;
@@ -173,19 +152,8 @@ struct GenQrBwdArgs {
 };
 using QrBwdGenFn = int (*)(const GenQrBwdArgs*);
 
-struct GenMncArgs {
-  int64_t n;
-  const double* y;
-  const double* mu;
-  const double* l;
-  double* scratch;
-  double* out_quad;
-  int32_t flags;  // bits 0..2 = mask, bit 3 = record
-};
-using MncGenFn = int (*)(const GenMncArgs*);
-
 struct SmallKernels {
-  std::vector<mj::OwnedExecMem> mems;
+  mj::OwnedExecSlab slab;
 
   SmallKernels() = default;
   SmallKernels(const SmallKernels&) = delete;
@@ -200,8 +168,6 @@ struct SmallKernels {
   QrSolveSmallBwdFn qr_bwd[5] = {};
   MncSmallFwdFn mnc_fwd[5] = {};
 
-  PotrfGenFn potrf_gen = nullptr;
-  CholBwdGenFn chol_bwd_gen = nullptr;
   SpdFwdGenFn spd_l_fwd_gen = nullptr;
   SpdFwdGenFn spd_r_fwd_gen = nullptr;
   SpdBwdGenFn spd_l_bwd_gen = nullptr;
@@ -211,7 +177,6 @@ struct SmallKernels {
   OrgqrGenFn orgqr_gen = nullptr;
   QrFwdGenFn qr_fwd_gen = nullptr;
   QrBwdGenFn qr_bwd_gen = nullptr;
-  MncGenFn mnc_fwd_gen = nullptr;
 
   Info info{};
 };
@@ -221,10 +186,6 @@ mj::OnceCache<SmallKernels> g_cache;
 // Hot path uses veclift::epoch_now() (single atomic load, zero syscall).
 
 // ---- IR helpers -----------------------------------------------------------
-
-inline mj::Value ir_ptr_off(mj::Builder& b, mj::Value base, mj::Value idx) {
-  return b.add(base, b.shl(idx, b.ci64(3)));
-}
 
 inline mj::Value ir_load_d(mj::Builder& b, mj::Value base, mj::Value idx,
                            mj::MemTag tag = {}) {
@@ -1297,123 +1258,6 @@ void emit_spd_solve_vec_gen(mj::Builder& b, mj::Value n, mj::Value l_buf,
   });
 }
 
-bool build_potrf_gen(const mj::Target& target, mj::Code& code,
-                     std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value a_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value lda = b.load(mj::Type::I64, p, 16);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 24);
-  const mj::Value ldl = b.load(mj::Type::I64, p, 32);
-  const mj::Value sym_tol = b.load(mj::Type::F64, p, 40);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  const mj::Value l_buf = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  emit_potrf_gen(b, n, a_ptr, lda, l_buf, /*check_sym=*/true, sym_tol, tag_s);
-  const mj::Value l0 = ir_load_d(b, l_buf, b.ci64(0), tag_s);
-  const mj::Value max_l =
-      ir_fold(b, b.ci64(1), n, l0, [&](mj::Value i, mj::Value acc) {
-        return ir_max2(b, acc,
-                       ir_load_d(b, l_buf, ir_idx2d(b, i, i, n), tag_s));
-      });
-  const mj::Value min_l =
-      ir_fold(b, b.ci64(1), n, l0, [&](mj::Value i, mj::Value acc) {
-        const mj::Value v = ir_load_d(b, l_buf, ir_idx2d(b, i, i, n), tag_s);
-        return b.select(b.cmp(mj::Cond::Le, v, acc), v, acc);
-      });
-  b.trap_if(b.cmp(mj::Cond::Le, min_l, b.mul(b.cf64(1e-2), max_l)), 1);
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-    ir_for(b, b.ci64(0), c, [&](mj::Value r) {
-      ir_store_d(b, b.cf64(0.0), l_ptr, ir_idx2d(b, r, c, ldl));
-    });
-    ir_for(b, c, n, [&](mj::Value r) {
-      const mj::Value v = ir_load_d(b, l_buf, ir_idx2d(b, r, c, n), tag_s);
-      ir_store_d(b, v, l_ptr, ir_idx2d(b, r, c, ldl));
-    });
-  });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
-bool build_chol_bwd_gen(const mj::Target& target, mj::Code& code,
-                        std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value ldl = b.load(mj::Type::I64, p, 16);
-  const mj::Value out_adj = b.load(mj::Type::I64, p, 24);
-  const mj::Value ld_out = b.load(mj::Type::I64, p, 32);
-  const mj::Value in_adj = b.load(mj::Type::I64, p, 40);
-  const mj::Value ld_in = b.load(mj::Type::I64, p, 48);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  // adjL row-major, adjA column-major (matches unblocked_cholesky_lambda).
-  const mj::Value adj_l = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  const mj::Value adj_a = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-  ir_for(b, b.ci64(0), b.mul(n, n),
-         [&](mj::Value idx) { ir_store_d(b, b.cf64(0.0), adj_a, idx, tag_s); });
-  ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-    ir_for(b, b.ci64(0), b.add(i, b.ci64(1)), [&](mj::Value j) {
-      const mj::Value v = ir_load_d(b, out_adj, ir_idx2d(b, i, j, ld_out));
-      ir_store_d(b, v, adj_l, b.add(b.mul(i, n), j), tag_s);
-    });
-  });
-
-  ir_for_rev(b, b.ci64(0), n, [&](mj::Value i) {
-    ir_for_rev(b, b.ci64(0), b.add(i, b.ci64(1)), [&](mj::Value j) {
-      const mj::Value lij = ir_load_d(b, l_ptr, ir_idx2d(b, i, j, ldl));
-      const mj::Value ljj = ir_load_d(b, l_ptr, ir_idx2d(b, j, j, ldl));
-      const mj::Value adjl_ij_idx = b.add(b.mul(i, n), j);
-      const mj::Value adjl_ij = ir_load_d(b, adj_l, adjl_ij_idx, tag_s);
-      const mj::Value aij_slot = b.alloca_(8, 8);
-      ir_if_else(
-          b, b.cmp(mj::Cond::Eq, i, j),
-          [&]() {
-            b.store(b.div(b.mul(b.cf64(0.5), adjl_ij), lij), aij_slot, 0,
-                    tag_s);
-          },
-          [&]() {
-            b.store(b.div(adjl_ij, ljj), aij_slot, 0, tag_s);
-            const mj::Value adjl_jj_idx = b.add(b.mul(j, n), j);
-            const mj::Value adjl_jj = ir_load_d(b, adj_l, adjl_jj_idx, tag_s);
-            const mj::Value upd = b.div(b.mul(adjl_ij, lij), ljj);
-            ir_store_d(b, b.sub(adjl_jj, upd), adj_l, adjl_jj_idx, tag_s);
-          });
-      const mj::Value aij = b.load(mj::Type::F64, aij_slot, 0, tag_s);
-      ir_store_d(b, aij, adj_a, ir_idx2d(b, i, j, n), tag_s);
-      ir_for_rev(b, b.ci64(0), j, [&](mj::Value q) {
-        const mj::Value ljq = ir_load_d(b, l_ptr, ir_idx2d(b, j, q, ldl));
-        const mj::Value liq = ir_load_d(b, l_ptr, ir_idx2d(b, i, q, ldl));
-        const mj::Value idx_iq = b.add(b.mul(i, n), q);
-        const mj::Value idx_jq = b.add(b.mul(j, n), q);
-        ir_store_d(b,
-                   b.sub(ir_load_d(b, adj_l, idx_iq, tag_s), b.mul(aij, ljq)),
-                   adj_l, idx_iq, tag_s);
-        ir_store_d(b,
-                   b.sub(ir_load_d(b, adj_l, idx_jq, tag_s), b.mul(aij, liq)),
-                   adj_l, idx_jq, tag_s);
-      });
-    });
-  });
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-    ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-      const mj::Value v = ir_load_d(b, adj_a, ir_idx2d(b, r, c, n), tag_s);
-      const mj::Value dst_idx = ir_idx2d(b, r, c, ld_in);
-      ir_store_d(b, b.add(ir_load_d(b, in_adj, dst_idx), v), in_adj, dst_idx);
-    });
-  });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 bool build_spd_fwd_gen(const mj::Target& target, bool left, mj::Code& code,
                        std::string* err) {
   mj::Function fn;
@@ -2208,175 +2052,97 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
   return compile_fn(fn, target, code, err);
 }
 
-bool build_mnc_fwd_gen(const mj::Target& target, mj::Code& code,
-                       std::string* err) {
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::I32, {mj::Type::I64}, 0b1};
-  mj::Builder b(fn, target.f64_lanes(), sig);
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value y_ptr = b.load(mj::Type::I64, p, 8);
-  const mj::Value mu_ptr = b.load(mj::Type::I64, p, 16);
-  const mj::Value l_ptr = b.load(mj::Type::I64, p, 24);
-  const mj::Value scratch = b.load(mj::Type::I64, p, 32);
-  const mj::Value out_quad = b.load(mj::Type::I64, p, 40);
-  const mj::Value flags = b.load(mj::Type::I32, p, 48);
-
-  const mj::MemTag tag_s{/*alias=*/15, false, false};
-  const mj::Value h_buf = b.alloca_(kMaxDim * 8, 16);
-  const mj::Value s_buf = b.alloca_(kMaxDim * 8, 16);
-  const mj::Value inv_buf = b.alloca_(kMaxDim * kMaxDim * 8, 16);
-
-  ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-    // Subnormal or non-finite L diagonals diverge between division and
-    // LAPACK reciprocal-first solve (e.g. 0 * (1 / 1e-310) = NaN).
-    const mj::Value lii = ir_load_d(b, l_ptr, ir_idx2d(b, i, i, n));
-    b.trap_if(b.bor(ir_is_not_finite(b, lii),
-                    b.cmp(mj::Cond::Lt, lii, b.cf64(1e-300))),
-              1);
-    ir_store_d(b, b.sub(ir_load_d(b, y_ptr, i), ir_load_d(b, mu_ptr, i)), h_buf,
-               i, tag_s);
-  });
-  emit_fwd_sub_gen(b, n, l_ptr, h_buf, tag_s);
-
-  const mj::Value quad =
-      ir_fold(b, b.ci64(0), n, b.cf64(0.0), [&](mj::Value i, mj::Value acc) {
-        const mj::Value hi = ir_load_d(b, h_buf, i, tag_s);
-        return b.add(acc, b.mul(hi, hi));
-      });
-  b.store(b.mul(b.cf64(-0.5), quad), out_quad, 0);
-
-  ir_if(b, b.band(flags, b.ci32(8)), [&]() {
-    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-      ir_store_d(b, ir_load_d(b, h_buf, i, tag_s), s_buf, i, tag_s);
-    });
-    emit_bwd_sub_lt_gen(b, n, l_ptr, s_buf, tag_s);
-
-    const mj::Value m0 = b.band(flags, b.ci32(1));
-    const mj::Value m1 = b.band(flags, b.ci32(2));
-    const mj::Value m2 = b.band(flags, b.ci32(4));
-    const mj::Value zero = b.cf64(0.0);
-    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-      const mj::Value si = ir_load_d(b, s_buf, i, tag_s);
-      ir_store_d(b, b.select(m0, b.neg(si), zero), scratch, i);
-      ir_store_d(b, b.select(m1, si, zero), scratch, b.add(n, i));
-    });
-    const mj::Value base2 = ir_ptr_off(b, scratch, b.shl(n, b.ci64(1)));
-    ir_if_else(
-        b, m2,
-        [&]() {
-          ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-            ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-              ir_store_d(b,
-                         b.select(b.cmp(mj::Cond::Eq, r, c), b.cf64(1.0), zero),
-                         inv_buf, ir_idx2d(b, r, c, n), tag_s);
-            });
-            // Forward-solve L * inv_buf[:, c] = e_c
-            const mj::Value col_ptr = ir_ptr_off(b, inv_buf, b.mul(c, n));
-            emit_fwd_sub_gen(b, n, l_ptr, col_ptr, tag_s);
-          });
-          ir_for(b, b.ci64(0), n, [&](mj::Value c) {
-            const mj::Value hc = ir_load_d(b, h_buf, c, tag_s);
-            ir_for(b, b.ci64(0), n, [&](mj::Value r) {
-              const mj::Value sr = ir_load_d(b, s_buf, r, tag_s);
-              const mj::Value inv_cr =
-                  ir_load_d(b, inv_buf, ir_idx2d(b, c, r, n), tag_s);
-              const mj::Value pv = b.sub(b.mul(sr, hc), inv_cr);
-              b.trap_if(ir_is_not_finite(b, pv), 1);
-              ir_store_d(b, pv, base2, ir_idx2d(b, r, c, n));
-            });
-          });
-          ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-            b.trap_if(ir_is_not_finite(b, ir_load_d(b, s_buf, i, tag_s)), 1);
-          });
-        },
-        [&]() {
-          ir_for(b, b.ci64(0), b.mul(n, n),
-                 [&](mj::Value idx) { ir_store_d(b, zero, base2, idx); });
-        });
-  });
-
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 // ---- Process-once fork-safe initialization --------------------------------
 
-template <typename FnPtr>
-bool install_one(SmallKernels* sk, const mj::Code& code, FnPtr& dst,
-                 std::string* err) {
-  mj::OwnedExecMem owned;
-  if (!owned.install(code, err)) return false;
-  sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
-  sk->info.total_code_bytes += code.bytes.size();
-  sk->info.num_kernels += 1;
-  dst = owned.entry_as<FnPtr>();
-  sk->mems.push_back(std::move(owned));
-  return true;
-}
+struct KernelBatch {
+  struct Binding {
+    void* target;
+    void (*assign)(void*, const mj::OwnedExecSlab&, size_t);
+  };
+
+  std::vector<mj::Code> codes;
+  std::vector<Binding> bindings;
+
+  template <typename FnPtr>
+  bool add(mj::Code&& code, SmallKernels* sk, FnPtr& dst) {
+    sk->info.max_spills = std::max(sk->info.max_spills, code.spills);
+    sk->info.total_code_bytes += code.bytes.size();
+    sk->info.num_kernels += 1;
+    codes.push_back(std::move(code));
+    bindings.push_back({static_cast<void*>(&dst),
+                        [](void* p, const mj::OwnedExecSlab& slab, size_t i) {
+                          *static_cast<FnPtr*>(p) = slab.entry_as<FnPtr>(i);
+                        }});
+    return true;
+  }
+
+  bool install(SmallKernels& sk, std::string* err) {
+    if (!sk.slab.install(codes, err)) return false;
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      bindings[i].assign(bindings[i].target, sk.slab, i);
+    }
+    return true;
+  }
+};
 
 inline const SmallKernels* get_kernels() noexcept {
   return g_cache.get_or_init([](uint64_t, SmallKernels& sk) -> bool {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    sk.mems.reserve(44);
     sk.info.available = true;
     sk.info.lanes = target.f64_lanes();
     sk.info.has_fma = target.has_fma;
     sk.info.max_spills = 0;
     sk.info.target_name = target.name();
 
+    KernelBatch batch;
+    batch.codes.reserve(41);
+    batch.bindings.reserve(41);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
       if (!build_potrf_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.potrf[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.potrf[n]) ||
           !build_spd_solve_left_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_fwd[n]) ||
           !build_spd_solve_right_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_fwd[n]) ||
           !build_spd_solve_left_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_l_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_l_bwd[n]) ||
           !build_spd_solve_right_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.spd_r_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.spd_r_bwd[n]) ||
           !build_qr_solve_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_fwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_fwd[n]) ||
           !build_qr_solve_bwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.qr_bwd[n], &err) ||
+          !batch.add(std::move(c), &sk, sk.qr_bwd[n]) ||
           !build_mnc_fwd_small(target, n, c, &err) ||
-          !install_one(&sk, c, sk.mnc_fwd[n], &err)) {
+          !batch.add(std::move(c), &sk, sk.mnc_fwd[n])) {
         return false;
       }
     }
 
-    if (!build_potrf_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.potrf_gen, &err) ||
-        !build_chol_bwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.chol_bwd_gen, &err) ||
-        !build_spd_fwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_fwd_gen, &err) ||
+    if (!build_spd_fwd_gen(target, true, c, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_fwd_gen) ||
         !build_spd_fwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_fwd_gen) ||
         !build_spd_bwd_gen(target, true, c, &err) ||
-        !install_one(&sk, c, sk.spd_l_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_l_bwd_gen) ||
         !build_spd_bwd_gen(target, false, c, &err) ||
-        !install_one(&sk, c, sk.spd_r_bwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.spd_r_bwd_gen) ||
         !build_trsm_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.trsm_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.trsm_gen) ||
         !build_geqrf_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.geqrf_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.geqrf_gen) ||
         !build_orgqr_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.orgqr_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.orgqr_gen) ||
         !build_qr_fwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_fwd_gen, &err) ||
+        !batch.add(std::move(c), &sk, sk.qr_fwd_gen) ||
         !build_qr_bwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.qr_bwd_gen, &err) ||
-        !build_mnc_fwd_gen(target, c, &err) ||
-        !install_one(&sk, c, sk.mnc_fwd_gen, &err)) {
+        !batch.add(std::move(c), &sk, sk.qr_bwd_gen)) {
       return false;
     }
-    return true;
+    return batch.install(sk, &err);
   });
 }
 
@@ -2408,12 +2174,10 @@ bool can_handle(int64_t n) noexcept {
 int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
                 double sym_tol) noexcept {
 #ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !a || !l || lda < n || ldl < n) return -1;
+  if (n < 1 || n > 4 || !a || !l || lda != n || ldl != n) return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
-  if (n <= 4 && lda == n && ldl == n) return sk->potrf[n](a, l, sym_tol);
-  const GenPotrfArgs args{n, a, lda, l, ldl, sym_tol};
-  return sk->potrf_gen(&args);
+  return sk->potrf[n](a, l, sym_tol);
 #else
   (void)n;
   (void)a;
@@ -2421,28 +2185,6 @@ int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
   (void)l;
   (void)ldl;
   (void)sym_tol;
-  return -1;
-#endif
-}
-
-int chol_bwd(int64_t n, const double* l, int64_t ldl, const double* out_adj,
-             int64_t ld_out, double* in_adj, int64_t ld_in) noexcept {
-#ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !l || !out_adj || !in_adj || ldl < n ||
-      ld_out < n || ld_in < n)
-    return -1;
-  const SmallKernels* sk = get_kernels();
-  if (!sk) return -1;
-  const GenCholBwdArgs args{n, l, ldl, out_adj, ld_out, in_adj, ld_in};
-  return sk->chol_bwd_gen(&args);
-#else
-  (void)n;
-  (void)l;
-  (void)ldl;
-  (void)out_adj;
-  (void)ld_out;
-  (void)in_adj;
-  (void)ld_in;
   return -1;
 #endif
 }
@@ -2722,7 +2464,7 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
             unsigned mask, bool propto, bool record, double* scratch,
             double* out_logp) noexcept {
 #ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || !y || !mu || !l || !out_logp) return -1;
+  if (n < 1 || n > 4 || !y || !mu || !l || !out_logp) return -1;
   if (record && !scratch) return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
@@ -2734,11 +2476,7 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   double quad = 0.0;
   const int32_t flags = static_cast<int32_t>((mask & 7u) | (record ? 8u : 0u));
   // If !record, we don't need partials; only compute log_det when needed.
-  const int rc =
-      (n <= 4) ? sk->mnc_fwd[n](y, mu, l, scratch, &quad, flags) : [&]() {
-        const GenMncArgs args{n, y, mu, l, scratch, &quad, flags};
-        return sk->mnc_fwd_gen(&args);
-      }();
+  const int rc = sk->mnc_fwd[n](y, mu, l, scratch, &quad, flags);
   if (rc != 0) return rc;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;

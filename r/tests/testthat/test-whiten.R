@@ -424,23 +424,6 @@ test_that("laplace_whiten validates uint32 seeds and passes large seeds through"
                                 tolerance = 0)))
 })
 
-test_that("stanli_r_pathfinder_mean older-runtime fallback matches C API", {
-  skip_without_whiten()
-  m <- centred_model()
-  for (s in c(3, 3000000000)) {
-    direct <- .Call("stanli_r_pathfinder_mean", m$ptr, s, 1000L, 1L,
-                    PACKAGE = "stanli")
-    fallback <- .Call("stanli_r_pathfinder_mean_fallback", m$ptr, s, 1000L, 1L,
-                      PACKAGE = "stanli")
-    expect_identical(fallback, direct)
-  }
-  expect_error(
-    .Call("stanli_r_pathfinder_mean_fallback", m$ptr, -1, 100L, 1L,
-          PACKAGE = "stanli"),
-    "seed"
-  )
-})
-
 test_that("laplace_whiten finds the latent block after the run seed resizes parameters", {
   skip_without_whiten()
   # K comes from the transformed data RNG, so the run seed changes the size of
@@ -547,6 +530,4 @@ test_that("Pathfinder's default draw count comes from the runtime", {
   for (bad in list(-1L, NA_integer_))
     expect_error(.Call("stanli_r_pathfinder_mean", m$ptr, 3, bad, 1L,
                        PACKAGE = "stanli"), "num_draws")
-  expect_error(.Call("stanli_r_pathfinder_mean_fallback", m$ptr, 3, 0L, 1L,
-                     PACKAGE = "stanli"), "num_draws")
 })

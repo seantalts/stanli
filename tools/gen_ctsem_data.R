@@ -9,7 +9,7 @@
 # ctsem itself constructs on the way to fitting and writes it out as JSON.
 # The model file in tests/ctsem is ctsem's inst/stan/ctsm.stan, unmodified.
 #
-# Pinned revision (matches tools/repro_ctsem_stanc3.sh):
+# Pinned revision:
 #   cdriveraus/ctsem @ a0f1e69b7282c1dcaed820919ae0d8b280d076c4
 #   inst/stan/ctsm.stan, SHA-256 b148f5b3f129f981e7a3bfbd966e825c28fbc7314d14e2896d18c7c6bc1b01d2
 #

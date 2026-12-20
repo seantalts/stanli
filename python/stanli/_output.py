@@ -303,32 +303,6 @@ class _NativeRun:
         return False
 
 
-def _interruptible(call, *, show_messages=True):
-    """call(poll, interrupted) for a native entry point that takes a poll.
-
-    Raises KeyboardInterrupt when Ctrl-C stopped the call, else returns
-    what the call returned. Not for calls on a Model handle: those go
-    through Model._run_native.
-    """
-    with _NativeRun(show_messages) as run:
-        rc = call(run.poll, ctypes.byref(run.interrupted))
-    return rc
-
-
-def _run_service_call(call, *, verbose=False, show_messages=True):
-    """Run a Stan service entry point taking (log_cb, poll_cb, interrupted).
-
-    Handles Ctrl-C interruption, stdout flushing, optional progress logging,
-    and warning notes emitted by Stan (level >= 1). Not for calls on a
-    Model handle: those go through Model._run_native.
-    """
-    with _NativeRun(show_messages, verbose) as run:
-        rc = call(run.log_cb, run.poll, ctypes.byref(run.interrupted))
-    if rc == 0 and run.notes and show_messages:
-        _warn_caller("\n".join(run.notes))
-    return rc
-
-
 def _data_to_json(data) -> str:
     """Accept what callers naturally have: a dict, a path, or JSON text.
 

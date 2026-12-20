@@ -492,8 +492,16 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       else
         ok = false;
     }
-    if (op.kind == OpKind::Insert || block_lane_call(op) ||
-        block_pullback_lane_call(op))
+    const bool cheap_int =
+        (op.kind == OpKind::Binary &&
+         ((BinaryOp)op.sub == BinaryOp::IAdd ||
+          (BinaryOp)op.sub == BinaryOp::ISub ||
+          (BinaryOp)op.sub == BinaryOp::IMul ||
+          (BinaryOp)op.sub == BinaryOp::TripCount)) ||
+        (op.kind == OpKind::Unary && ((UnaryOp)op.sub == UnaryOp::INeg ||
+                                      (UnaryOp)op.sub == UnaryOp::IAbs));
+    if (op.kind == OpKind::Insert ||
+        (!cheap_int && (block_lane_call(op) || block_pullback_lane_call(op))))
       ok = false;
   });
   if (!ok || !target) return false;

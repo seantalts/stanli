@@ -12,7 +12,6 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
-#include <stanli/stanlir_profile.hpp>
 #include <stanli/block_math.hpp>
 #include "jit_veclift.hpp"
 #include "stanlir_block_prog.hpp"
@@ -504,8 +503,9 @@ void binary_loop(const double* __restrict a, const double* __restrict b,
 template <UnaryOp U>
 void unary_pb_loop(const double* x, const double* y, const double* t,
                    double* acc, int64_t n, uint32_t aux) {
+  if constexpr (!unary_has_pullback(U)) return;
   for (int64_t l = 0; l < n; ++l) {
-    if constexpr (unary_lane_call_ok(U)) {
+    if constexpr (unary_block_pb_lane_call(U)) {
       // The out-of-line call that the scalar path and the JIT make: inlined
       // here, the compiler may regroup the rule and flip a NaN's sign.
       acc[l] = jit_unary_pullback((uint32_t)U | (aux << 16), x[l], y[l], t[l],
@@ -519,8 +519,9 @@ template <BinaryOp O>
 void binary_pb_loop(const double* a, const double* b, const double* y,
                     const double* t, double* da, double* db, int64_t n,
                     uint8_t law) {
+  if constexpr (!binary_has_pullback(O)) return;
   for (int64_t l = 0; l < n; ++l) {
-    if constexpr (binary_lane_call_ok(O)) {
+    if constexpr (binary_block_pb_lane_call(O)) {
       // The out-of-line call that the scalar path and the JIT make.
       double adj[2] = {da[l], db[l]};
       jit_binary_pullback((uint32_t)O, law, a[l], b[l], y[l], t[l], adj);
@@ -595,14 +596,6 @@ const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
                                                BlockPlanCache& cache) {
   if (oi.v < cache.plans.size() && cache.plans[oi.v]) return *cache.plans[oi.v];
   return plan_block_loop_into(m, fn, oi, op, cache);
-}
-
-const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
-  for (const auto& info : kBlockCallouts) {
-    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
-      return &info;
-  }
-  return nullptr;
 }
 
 // Compiles the body of an eligible kForBlock loop into a blk::Prog. Leaves
@@ -1213,14 +1206,6 @@ struct VmLoopFrame {
   int64_t trip;
 };
 
-struct VmProfFrame {
-  uint32_t oi;
-  uint64_t t0;
-  uint64_t kid_ticks;
-  int64_t at[4];
-  int64_t kid[4];
-};
-
 // Per-runner scratch for exec_block_plan_for (owned by VmScratch rather than
 // thread_local: MinGW-w64 static-posix DLLs crash in __cxa_thread_atexit when
 // a worker thread with a non-trivial thread_local destructor exits).
@@ -1287,7 +1272,6 @@ struct ChunkCapture {
 struct VmScratch {
   std::vector<VmLoopFrame> loop_overflow;
   std::vector<double> par_buf;
-  std::vector<VmProfFrame> prof_stack;
   BlockScratch block;
   // The lanes of the kForChunkReduce loop that vm_run_chunk_for runs, which
   // VmOp::TargetAddCapture records into while `capture` points at it.
@@ -1295,12 +1279,9 @@ struct VmScratch {
   ChunkCapture* capture = nullptr;
 };
 
-void vm_prof_enter(VmScratch& sc, OpProfile* prof, uint32_t oi,
-                   const TapeArena& t);
-void vm_prof_leave(VmScratch& sc, OpProfile* prof, const TapeArena& t);
 int32_t vm_run_block_for(const Module& m, uint32_t fn_idx, IrFrame& f,
-                         Skips skips, VmScratch& sc, OpProfile* prof, OpId oi,
-                         int64_t lo, int64_t trip, BlockPlanCache* block_plans);
+                         Skips skips, VmScratch& sc, OpId oi, int64_t lo,
+                         int64_t trip, BlockPlanCache* block_plans);
 
 // The ops that the bytecode VM has no instruction for, which it runs one at
 // a time through VmOp::FallbackOp (and interpret_op's kernel calls): kernel
@@ -1990,9 +1971,8 @@ struct ColdCtx {
 
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
-                           OpProfile* prof, BlockPlanCache* block_cache,
-                           ValueId iv_val, int64_t lo, int64_t start,
-                           int64_t count);
+                           BlockPlanCache* block_cache, ValueId iv_val,
+                           int64_t lo, int64_t start, int64_t count);
 
 // Plan-driven 64-lane executor for forward kForBlock loops. Every build runs
 // it, so the interpreter and the JIT (natively and in WebAssembly) give the
@@ -2003,9 +1983,9 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 // of an interpreted gradient slower.
 [[gnu::noinline]] int32_t exec_block_plan_for(
     const Module& m_, uint32_t fn_idx, IrFrame& f_, Skips skips_,
-    VmScratch& vm_sc_, OpProfile* prof_, BlockPlanCache* block_cache_,
-    OpId loop_oi, const Op& op, const CachedBlockPlan& cp, int64_t lo,
-    int64_t trip, int64_t B, bool chunk_reduce) {
+    VmScratch& vm_sc_, BlockPlanCache* block_cache_, const Op& op,
+    const CachedBlockPlan& cp, int64_t lo, int64_t trip, int64_t B,
+    bool chunk_reduce) {
   const Function& fn_ = m_.functions[fn_idx];
   const auto V = [&](ValueId v) -> double* {
     return f_.vals + m_.val_offset[v.v];
@@ -2023,10 +2003,6 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     if (cell == kNone || cell >= fn_.comp_cell.size()) return nullptr;
     const uint32_t comp = fn_.comp_cell[cell];
     return comp == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[comp];
-  };
-  const auto count_trips = [&](OpId oi, int64_t t) {
-    if (__builtin_expect(prof_ != nullptr, 0))
-      prof_->cur[oi.v].trips += (uint64_t)t;
   };
   using blk::K;
   using blk::kTile;
@@ -2489,22 +2465,11 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
       for (const auto& di : sc.deferred)
         di.dst[(int64_t)di.idx[l]] += di.val[l];
   };
-  // Block-loop body ops record live-lane counts here while wall time accrues
-  // to the enclosing For op's profiling frame.
-  const auto count_ops = [&](int64_t n) {
-    if (__builtin_expect(prof_ != nullptr, 0)) {
-      for (OpId oi : body.ops)
-        if (m_.op(oi).kind != OpKind::Yield)
-          prof_->cur[oi.v].count += (uint64_t)n;
-    }
-  };
-
   const auto replay_scalar = [&](int64_t start, int64_t count) -> int32_t {
-    return vm_replay_for_body(m_, fn_idx, body, f_, skips_, vm_sc_, prof_,
+    return vm_replay_for_body(m_, fn_idx, body, f_, skips_, vm_sc_,
                               block_cache_, iv_val, lo, start, count);
   };
 
-  count_trips(loop_oi, trip);
   int64_t s = 0;
   for (; B > 0 && s + B <= trip; s += B) {
     g_block_runs.fetch_add(1, std::memory_order_relaxed);
@@ -2572,7 +2537,6 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     }
     if (!committed) commit_lanes(B);
     commit_deferred(B);
-    count_ops(B);
   }
   if (B == 64 && s > 0 && s < trip && (trip - s) >= 4) {
     const int64_t nt = (trip - s) & ~int64_t{3};
@@ -2580,7 +2544,6 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     if (run_tiles(s, nt, true)) {
       commit_lanes(nt);
       commit_deferred(nt);
-      count_ops(nt);
     } else if (replay_scalar(s, nt) != 0) {
       return 1;
     }
@@ -2591,7 +2554,6 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     if (n <= kTile && run_tiles(s, n, false)) {
       commit_lanes(n);
       commit_deferred(n);
-      count_ops(n);
       V(iv_val)[0] = (double)(lo + trip - 1);
     } else if (replay_scalar(s, n) != 0) {
       return 1;
@@ -2607,8 +2569,8 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 // to fall through to the VM's scalar loop.
 [[gnu::noinline]] int32_t vm_run_block_for(const Module& m, uint32_t fn_idx,
                                            IrFrame& f, Skips skips,
-                                           VmScratch& sc, OpProfile* prof,
-                                           OpId oi, int64_t lo, int64_t trip,
+                                           VmScratch& sc, OpId oi, int64_t lo,
+                                           int64_t trip,
                                            BlockPlanCache* block_plans) {
   if (lo < std::numeric_limits<int32_t>::min() ||
       lo > std::numeric_limits<int32_t>::max() ||
@@ -2632,8 +2594,8 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   int64_t B = (cp.const_bounds && trip < 64) ? (trip & ~int64_t{3}) : 64;
   if (trip < kMinBlockTrips || trip < B) B = 0;
   const bool chunk_reduce = B == 64 && (op.law & kForChunkReduce) != 0;
-  return exec_block_plan_for(m, fn_idx, f, skips, sc, prof, block_plans, oi, op,
-                             cp, lo, trip, B, chunk_reduce);
+  return exec_block_plan_for(m, fn_idx, f, skips, sc, block_plans, op, cp, lo,
+                             trip, B, chunk_reduce);
 }
 
 }  // namespace
@@ -3019,11 +2981,6 @@ enum class VmOp : uint8_t {
   ForRevNext,
   WhileInit,
   WhileInc,
-  // Profiling (emitted only when OpProfile is attached)
-  ProfRegionStart,
-  ProfEnter,
-  ProfLeave,
-  ProfTrips,
   Count_
 };
 
@@ -3107,7 +3064,6 @@ struct VmFunc {
   };
   std::vector<ChunkLoop> chunk_loops;
   const double* bound_data = nullptr;
-  bool profiled = false;
 
   const VmInst* code_data() const {
     return spilled ? code.data() : inline_code;
@@ -3136,14 +3092,12 @@ class VmCompiler {
   // `capture`: the body of a kForChunkReduce loop for vm_run_chunk_for,
   // whose TargetAdds record into VmScratch::capture.
   VmCompiler(const Module& m, const Function& fn, IrFrame& f, Skips skips,
-             BlockPlanCache* block_plans = nullptr, bool profile = false,
-             bool capture = false)
+             BlockPlanCache* block_plans = nullptr, bool capture = false)
       : m_(m),
         fn_(fn),
         f_(f),
         skips_(skips),
         block_plans_(block_plans),
-        profile_(profile),
         capture_(capture) {
     // Instructions hold value and adjoint offsets in 32 bits.
     if (m.n_vals > (int64_t)kNone || fn.n_adj > (int64_t)kNone)
@@ -3155,9 +3109,7 @@ class VmCompiler {
   void compile_into(VmFunc& out) {
     vm_ = &out;
     vm_->bound_data = f_.data;
-    vm_->profiled = profile_;
-    const size_t est =
-        m_.region(fn_.body).ops.size() * (profile_ ? 3u : 1u) + 1;
+    const size_t est = m_.region(fn_.body).ops.size() + 1;
     reserve_hint_ = est + 16;
     if (est > VmFunc::kInlineCap) {
       vm_->code.reserve(reserve_hint_);
@@ -3177,7 +3129,6 @@ class VmCompiler {
   void compile_single_op_into(OpId oi, VmFunc& out) {
     vm_ = &out;
     vm_->bound_data = f_.data;
-    vm_->profiled = profile_;
     reserve_hint_ = VmFunc::kInlineCap;
     compile_op(oi, m_.op(oi));
     emit(VmOp::Halt);
@@ -3186,8 +3137,7 @@ class VmCompiler {
   void compile_region_into(const Region& r, VmFunc& out) {
     vm_ = &out;
     vm_->bound_data = f_.data;
-    vm_->profiled = profile_;
-    const size_t est = r.ops.size() * (profile_ ? 3u : 1u) + 1;
+    const size_t est = r.ops.size() + 1;
     reserve_hint_ = est + 8;
     if (est > VmFunc::kInlineCap) {
       vm_->code.reserve(reserve_hint_);
@@ -3324,7 +3274,6 @@ class VmCompiler {
 
   void compile_region(const Region& r, OpId& yield) {
     yield = OpId{};
-    if (profile_) emit(VmOp::ProfRegionStart);
     for (OpId oi : r.ops) {
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Yield) {
@@ -3335,18 +3284,7 @@ class VmCompiler {
     }
   }
 
-  void compile_op(OpId oi, const Op& op) {
-    if (profile_) {
-      if ((op.kind == OpKind::Const && filled_const(oi)) ||
-          (op.kind == OpKind::Arg && filled_arg(oi)))
-        return;
-      emit(VmOp::ProfEnter, 0, 0, oi.v);
-      compile_op_body(oi, op);
-      emit(VmOp::ProfLeave);
-      return;
-    }
-    compile_op_body(oi, op);
-  }
+  void compile_op(OpId oi, const Op& op) { compile_op_body(oi, op); }
 
   void compile_op_body(OpId oi, const Op& op) {
     switch (op.kind) {
@@ -4153,7 +4091,6 @@ class VmCompiler {
   void compile_for(OpId oi, const Op& op) {
     const Region& body = m_.region(op, 0);
     if (op.law & kForReverse) {
-      if (profile_) emit(VmOp::ProfTrips, 0, 0, oi.v, voff(m_.in(op, 0)));
       const uint32_t init_pc =
           emit(VmOp::ForRevInit, 0, 0, voff(m_.in(op, 0)), 0, kNone);
       const uint32_t body_pc = code_size();
@@ -4169,7 +4106,6 @@ class VmCompiler {
     // skips the scalar loop below, or ForChunk enters it for the trips
     // after the last full chunk.
     uint32_t pre_pc = kNone;
-    bool counted = false;
     if ((op.law & (kForBlock | kForChunkReduce)) && !(op.law & kLoopPushTrip) &&
         op.n_out == 0 && op.n_regions == 1) {
       bool eligible = false;
@@ -4187,21 +4123,14 @@ class VmCompiler {
                       voff(m_.in(op, 1)), oi.v, 0);
       } else if ((op.law & kForChunkReduce) && !region_has_loop(body)) {
         VmFunc::ChunkLoop cl{std::make_unique<VmFunc>(), voff(body.args[0])};
-        VmCompiler(m_, fn_, f_, skips_, block_plans_, profile_, true)
+        VmCompiler(m_, fn_, f_, skips_, block_plans_, true)
             .compile_region_into(body, *cl.body);
         const uint32_t idx = (uint32_t)vm_->chunk_loops.size();
         vm_->chunk_loops.push_back(std::move(cl));
-        if (profile_) {
-          emit(VmOp::ProfTrips, 1, 0, oi.v, voff(m_.in(op, 0)),
-               voff(m_.in(op, 1)));
-          counted = true;
-        }
         pre_pc = emit(VmOp::ForChunk, 0, 0, voff(m_.in(op, 0)),
                       voff(m_.in(op, 1)), idx, 0, 0);
       }
     }
-    if (profile_ && !counted)
-      emit(VmOp::ProfTrips, 1, 0, oi.v, voff(m_.in(op, 0)), voff(m_.in(op, 1)));
     const size_t n_carried = body.args.size() - 1;
     const ValueId* carried = body.args.data() + 1;
     if (n_carried > 0)
@@ -4233,8 +4162,7 @@ class VmCompiler {
       emit_assign(m_.operands.data() + op.first_in, before.args.data(),
                   before.args.size(), false);
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
-    const bool track_trip = push_trip || profile_;
-    if (track_trip) emit(VmOp::WhileInit);
+    if (push_trip) emit(VmOp::WhileInit);
     const uint32_t before_pc = code_size();
     OpId yb;
     compile_region(before, yb);
@@ -4251,12 +4179,11 @@ class VmCompiler {
     compile_region(after, ya);
     if (!before.args.empty())
       emit_yield(ya, 0, before.args.data(), before.args.size(), true);
-    if (track_trip) emit(VmOp::WhileInc);
+    if (push_trip) emit(VmOp::WhileInc);
     emit(VmOp::Jump, 0, 0, before_pc);
     inst_at(exit_jmp).b = code_size();
     if (op.n_out > 0)
       emit_yield(yb, 1, m_.operands.data() + op.first_out, op.n_out, false);
-    if (profile_) emit(VmOp::ProfTrips, 2, 0, oi.v, push_trip ? 0u : 1u);
     if (push_trip) emit(VmOp::ForPushTrip);
   }
 
@@ -4265,61 +4192,10 @@ class VmCompiler {
   IrFrame& f_;
   Skips skips_;
   BlockPlanCache* block_plans_ = nullptr;
-  bool profile_ = false;
   bool capture_ = false;
   size_t reserve_hint_ = 0;
   VmFunc* vm_ = nullptr;
 };
-
-[[gnu::noinline]] void vm_prof_enter(VmScratch& sc, OpProfile* prof,
-                                     uint32_t oi, const TapeArena& t) {
-  VmProfFrame pf{};
-  pf.oi = oi;
-  pf.t0 = prof->last;
-  pf.at[0] = t.f64_top;
-  pf.at[1] = t.f64_cursor;
-  pf.at[2] = t.bit_top + t.trip_top;
-  pf.at[3] = t.bit_cursor + t.trip_cursor;
-  sc.prof_stack.push_back(pf);
-}
-
-[[gnu::noinline]] void vm_prof_leave(VmScratch& sc, OpProfile* prof,
-                                     const TapeArena& t) {
-  const VmProfFrame pf = sc.prof_stack.back();
-  sc.prof_stack.pop_back();
-  const uint64_t t1 = profile_ticks();
-  prof->last = t1;
-  const uint64_t d = t1 - pf.t0;
-  OpStat& s = prof->cur[pf.oi];
-  s.count += 1;
-  s.ticks += d;
-  s.self += d - std::min(d, pf.kid_ticks);
-  const int64_t now[4] = {t.f64_top, t.f64_cursor, t.bit_top + t.trip_top,
-                          t.bit_cursor + t.trip_cursor};
-  int64_t self[4];
-  VmProfFrame* up = sc.prof_stack.empty() ? nullptr : &sc.prof_stack.back();
-  for (int k = 0; k < 4; ++k) {
-    const int64_t incl = now[k] - pf.at[k];
-    self[k] = incl - pf.kid[k];
-    if (up) up->kid[k] += incl;
-  }
-  if (up) up->kid_ticks += d;
-  if (self[0] > 0)
-    s.push_f64 += self[0];
-  else
-    s.pop_f64 -= self[0];
-  if (self[2] > 0)
-    s.push_ctl += self[2];
-  else
-    s.pop_ctl -= self[2];
-  s.pop_f64 -= self[1];
-  s.pop_ctl -= self[3];
-}
-
-[[gnu::noinline]] void vm_prof_unwind(VmScratch& sc, OpProfile* prof,
-                                      const TapeArena& t) {
-  while (!sc.prof_stack.empty()) vm_prof_leave(sc, prof, t);
-}
 
 [[gnu::noinline]] int32_t vm_run_fallback(const Module& m, uint32_t fn_idx,
                                           IrFrame& f, Skips skips,
@@ -4334,9 +4210,8 @@ class VmCompiler {
 
 int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
                          uint32_t fn_idx, IrFrame& f, Skips skips,
-                         VmScratch& sc, OpProfile* prof,
-                         BlockPlanCache* block_plans, int64_t lo, int64_t trip,
-                         int64_t& done);
+                         VmScratch& sc, BlockPlanCache* block_plans, int64_t lo,
+                         int64_t trip, int64_t& done);
 
 [[gnu::noinline]] void vm_assign_parallel(VmScratch& sc, double* vals,
                                           const VmCopyPair* pairs,
@@ -4414,7 +4289,7 @@ void vm_bind_kernel(const VmKernelCall& kc, IrFrame& f, bool backward) {
 }
 
 int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
-                Skips skips, VmScratch& sc, OpProfile* prof = nullptr,
+                Skips skips, VmScratch& sc,
                 BlockPlanCache* block_plans = nullptr) {
   double* const vals = f.vals;
   double* const adj = f.adj;
@@ -4571,11 +4446,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
       &&L_ForRevInit,
       &&L_ForRevNext,
       &&L_WhileInit,
-      &&L_WhileInc,
-      &&L_ProfRegionStart,
-      &&L_ProfEnter,
-      &&L_ProfLeave,
-      &&L_ProfTrips};
+      &&L_WhileInc};
 #define VM_DISPATCH() __extension__({ goto* dispatch_table[code[pc].op]; })
 #define VM_CASE(name) \
   L_##name : {        \
@@ -5271,8 +5142,8 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
     const int64_t hi = (int64_t)vals[ins.b];
     const int64_t trip = hi - lo + 1;
     if (trip >= (int64_t)ins.flags) {
-      const int32_t brc = vm_run_block_for(m, fn_idx, f, skips, sc, prof,
-                                           OpId{ins.c}, lo, trip, block_plans);
+      const int32_t brc = vm_run_block_for(m, fn_idx, f, skips, sc, OpId{ins.c},
+                                           lo, trip, block_plans);
       if (brc > 0) return 1;
       if (brc == 0) pc = ins.d;
     }
@@ -5285,8 +5156,8 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
     if (trip >= 64) {
       const VmFunc::ChunkLoop& cl = vm.chunk_loops[ins.c];
       int64_t done = 0;
-      if (vm_run_chunk_for(cl, m, fn_idx, f, skips, sc, prof, block_plans, lo,
-                           trip, done) != 0)
+      if (vm_run_chunk_for(cl, m, fn_idx, f, skips, sc, block_plans, lo, trip,
+                           done) != 0)
         return 1;
       if (done == trip) {
         pc = ins.d;
@@ -5357,35 +5228,6 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   ++top_loop().trip;
   VM_NEXT()
 
-  VM_CASE(ProfRegionStart)
-  (void)ins;
-  prof->last = profile_ticks();
-  VM_NEXT()
-
-  VM_CASE(ProfEnter)
-  vm_prof_enter(sc, prof, ins.a, tape);
-  VM_NEXT()
-
-  VM_CASE(ProfLeave)
-  (void)ins;
-  vm_prof_leave(sc, prof, tape);
-  VM_NEXT()
-
-  VM_CASE(ProfTrips) {
-    if (ins.flags == 0) {
-      const int64_t t = (int64_t)vals[ins.b];
-      if (t > 0) prof->cur[ins.a].trips += (uint64_t)t;
-    } else if (ins.flags == 1) {
-      const int64_t t =
-          std::max<int64_t>(0, (int64_t)vals[ins.c] - (int64_t)vals[ins.b] + 1);
-      prof->cur[ins.a].trips += (uint64_t)t;
-    } else {
-      prof->cur[ins.a].trips += (uint64_t)top_loop().trip;
-      if (ins.b) pop_loop();
-    }
-  }
-  VM_NEXT()
-
 #ifndef STANLI_VM_THREADED
   default:
     throw std::logic_error("StanLIR: bad VM opcode");
@@ -5402,32 +5244,21 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
-                           OpProfile* prof, BlockPlanCache* block_cache,
-                           ValueId iv_val, int64_t lo, int64_t start,
-                           int64_t count) {
-  VmCompiler compiler(m, m.functions[fn_idx], f, skips, block_cache,
-                      prof != nullptr);
+                           BlockPlanCache* block_cache, ValueId iv_val,
+                           int64_t lo, int64_t start, int64_t count) {
+  VmCompiler compiler(m, m.functions[fn_idx], f, skips, block_cache);
   VmFunc vm;
   compiler.compile_region_into(body, vm);
   double* iv_ptr = f.vals + m.val_offset[iv_val.v];
-  const size_t base_depth = sc.prof_stack.size();
   struct ReplayGuard {
     VmScratch& sc;
-    OpProfile* prof;
-    const TapeArena& tape;
-    size_t base_depth;
     std::vector<VmLoopFrame> saved_loops;
-    ~ReplayGuard() {
-      sc.loop_overflow.swap(saved_loops);
-      if (prof) {
-        while (sc.prof_stack.size() > base_depth) vm_prof_leave(sc, prof, tape);
-      }
-    }
-  } guard{sc, prof, f.tape, base_depth, {}};
+    ~ReplayGuard() { sc.loop_overflow.swap(saved_loops); }
+  } guard{sc, {}};
   guard.saved_loops.swap(sc.loop_overflow);
   for (int64_t t = start; t < start + count; ++t) {
     *iv_ptr = (double)(lo + t);
-    const int32_t rc = exec_vm(vm, m, fn_idx, f, skips, sc, prof, block_cache);
+    const int32_t rc = exec_vm(vm, m, fn_idx, f, skips, sc, block_cache);
     if (rc != 0) return 1;
   }
   return 0;
@@ -5442,9 +5273,8 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 // Sets `done` to the trips run.
 int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
                          uint32_t fn_idx, IrFrame& f, Skips skips,
-                         VmScratch& sc, OpProfile* prof,
-                         BlockPlanCache* block_plans, int64_t lo, int64_t trip,
-                         int64_t& done) {
+                         VmScratch& sc, BlockPlanCache* block_plans, int64_t lo,
+                         int64_t trip, int64_t& done) {
   // A chunk loop inside another one's kernel callback takes a capture of
   // its own.
   std::unique_ptr<ChunkCapture> own;
@@ -5452,25 +5282,17 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
   if (outer) own = std::make_unique<ChunkCapture>();
   ChunkCapture& cap = outer ? *own : sc.chunk;
   double* const iv = f.vals + cl.iv;
-  const size_t base_depth = sc.prof_stack.size();
   // exec_vm starts with an empty loop_overflow; the enclosing loops' frames
-  // come back after, and profiling scopes that a failed trip left open
-  // close.
+  // come back after.
   struct Guard {
     VmScratch& sc;
-    OpProfile* prof;
-    const TapeArena& tape;
-    size_t base_depth;
     ChunkCapture* outer;
     std::vector<VmLoopFrame> saved_loops;
     ~Guard() {
       sc.capture = outer;
       sc.loop_overflow.swap(saved_loops);
-      if (prof) {
-        while (sc.prof_stack.size() > base_depth) vm_prof_leave(sc, prof, tape);
-      }
     }
-  } guard{sc, prof, f.tape, base_depth, outer, {}};
+  } guard{sc, outer, {}};
   guard.saved_loops.swap(sc.loop_overflow);
   const auto replay_log = [&]() {
     for (const ChunkTerm& t : cap.log) {
@@ -5490,7 +5312,7 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
       *iv = (double)(lo + done + l);
       int32_t rc = 0;
       try {
-        rc = exec_vm(*cl.body, m, fn_idx, f, skips, sc, prof, block_plans);
+        rc = exec_vm(*cl.body, m, fn_idx, f, skips, sc, block_plans);
       } catch (...) {
         sc.capture = outer;
         replay_log();
@@ -5529,41 +5351,19 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
   return 0;
 }
 
-// Runs a compiled VM function on `frame`, recording function-level timing and
-// unwinding any active profiling scopes on error or exception.
+// Runs a compiled VM function on `frame`, saving any thrown exception on it.
 int32_t run_vm_function(const VmFunc& vm, const Module& m, uint32_t fn_idx,
                         IrFrame& frame, Skips skips, VmScratch& sc,
-                        OpProfile* prof = nullptr,
                         BlockPlanCache* block_plans = nullptr) noexcept {
-  const uint64_t t0 =
-      __builtin_expect(prof != nullptr, 0) ? profile_ticks() : 0;
   try {
     const double outer_comp = frame.lp_comp;
     frame.lp_comp = 0.0;
-    if (__builtin_expect(prof != nullptr, 0)) {
-      prof->cur = prof->ops_of(fn_idx);
-      prof->parent = nullptr;
-      sc.prof_stack.clear();
-    }
-    const int32_t rc =
-        exec_vm(vm, m, fn_idx, frame, skips, sc, prof, block_plans);
-    if (__builtin_expect(prof != nullptr, 0)) {
-      if (!sc.prof_stack.empty()) vm_prof_unwind(sc, prof, frame.tape);
-      FnStat& s = prof->fn[fn_idx];
-      s.runs += 1;
-      s.ticks += profile_ticks() - t0;
-    }
+    const int32_t rc = exec_vm(vm, m, fn_idx, frame, skips, sc, block_plans);
     sc.loop_overflow.clear();
     if (rc == 0) frame.lp += frame.lp_comp;
     frame.lp_comp = rc == 0 ? outer_comp : 0.0;
     return rc;
   } catch (...) {
-    if (__builtin_expect(prof != nullptr, 0)) {
-      if (!sc.prof_stack.empty()) vm_prof_unwind(sc, prof, frame.tape);
-      FnStat& s = prof->fn[fn_idx];
-      s.runs += 1;
-      s.ticks += profile_ticks() - t0;
-    }
     sc.loop_overflow.clear();
     frame.lp_comp = 0.0;
     frame.exception = std::current_exception();
@@ -5576,13 +5376,11 @@ int32_t run_vm_function(const VmFunc& vm, const Module& m, uint32_t fn_idx,
 int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept {
   try {
     BlockPlanCache block_plans;
-    VmCompiler compiler(m, m.functions[fn_idx], frame, Skips{}, &block_plans,
-                        false);
+    VmCompiler compiler(m, m.functions[fn_idx], frame, Skips{}, &block_plans);
     VmFunc vm;
     compiler.compile_into(vm);
     VmScratch sc;
-    return run_vm_function(vm, m, fn_idx, frame, Skips{}, sc, nullptr,
-                           &block_plans);
+    return run_vm_function(vm, m, fn_idx, frame, Skips{}, sc, &block_plans);
   } catch (...) {
     frame.lp_comp = 0.0;
     frame.exception = std::current_exception();
@@ -5598,11 +5396,11 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
       return ColdCtx{m, m.functions[fn_idx], frame, Skips{}}.exec_fallback_op(
           oi);
     }
-    VmCompiler compiler(m, m.functions[fn_idx], frame, Skips{}, nullptr, false);
+    VmCompiler compiler(m, m.functions[fn_idx], frame, Skips{});
     VmFunc vm;
     compiler.compile_single_op_into(oi, vm);
     VmScratch sc;
-    return exec_vm(vm, m, fn_idx, frame, Skips{}, sc, nullptr, nullptr);
+    return exec_vm(vm, m, fn_idx, frame, Skips{}, sc);
   } catch (...) {
     frame.exception = std::current_exception();
     return 1;
@@ -5630,8 +5428,7 @@ void* interpret_op_prepare(const Module& m, uint32_t fn_idx, IrFrame& frame,
     c->data = frame.data;
     c->skips = Skips{sk.skip, sk.n, sk.data, sk.source, sk.n_source};
     if (!c->kernel) {
-      VmCompiler compiler(m, m.functions[fn_idx], frame, c->skips, &c->plans,
-                          false);
+      VmCompiler compiler(m, m.functions[fn_idx], frame, c->skips, &c->plans);
       compiler.compile_single_op_into(oi, c->vm);
     }
     return c.release();
@@ -5653,8 +5450,7 @@ int32_t interpret_op_cached(void* p, const Module& m, uint32_t fn_idx,
     if (c->kernel)
       return ColdCtx{m, m.functions[fn_idx], frame, c->skips}.exec_fallback_op(
           oi);
-    return exec_vm(c->vm, m, fn_idx, frame, c->skips, c->sc, nullptr,
-                   &c->plans);
+    return exec_vm(c->vm, m, fn_idx, frame, c->skips, c->sc, &c->plans);
   } catch (...) {
     frame.exception = std::current_exception();
     return 1;
@@ -6107,8 +5903,7 @@ void InterpRunner::update_fast_grad() {
     fast_grad_->fn = FastGradFn{};
   }
 #ifdef STANLI_HAS_JIT
-  if (!direct_ || !jit_ || prof_ || frame_.state_stacks || frame_.multi_sweep)
-    return;
+  if (!direct_ || !jit_ || frame_.state_stacks || frame_.multi_sweep) return;
   if (prefill_ && frame_.data != prefill_->data) return;
   if (ad_.fwdbwd_fn == kNone &&
       (ad_.fwd_fn == kNone || ad_.bwd_fn == kNone || !direct_.bwd))
@@ -6165,7 +5960,7 @@ FastGradFn InterpRunner::fast_grad() const noexcept {
 FastCallbackFn InterpRunner::fast_callback() const noexcept {
   FastCallbackFn fc;
 #ifdef STANLI_HAS_JIT
-  if (!direct_ || !jit_ || prof_ || frame_.state_stacks) return fc;
+  if (!direct_ || !jit_ || frame_.state_stacks) return fc;
   if (prefill_ && frame_.data != prefill_->data) return fc;
   if (!JitRunner::current(direct_)) return fc;
   fc.frame = const_cast<IrFrame*>(&frame_);
@@ -6196,18 +5991,6 @@ FastCallbackFn InterpRunner::fast_callback() const noexcept {
   }
 #endif
   return fc;
-}
-
-void InterpRunner::set_profile(std::shared_ptr<OpProfile> prof) {
-  prof_ = std::move(prof);
-  if (prof_) update_fast_grad();
-}
-
-void InterpRunner::note_zeroed(int64_t n, uint64_t since) {
-  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn : ad_.bwd_fn;
-  FnStat& s = prof_->fn[fn];
-  s.zeroed += n;
-  s.zero_ticks += profile_ticks() - since;
 }
 
 void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
@@ -6266,16 +6049,13 @@ void InterpRunner::run_or_throw(uint32_t fn) {
       vm_cache_ = std::move(cache);
     }
     VmCache::Slot& slot = vm_cache_->slots[fn];
-    const bool want_prof = prof_ != nullptr;
-    if (!slot.func || slot.func->bound_data != frame_.data ||
-        slot.func->profiled != want_prof) {
+    if (!slot.func || slot.func->bound_data != frame_.data) {
       VmCompiler compiler(m_, m_.functions[fn], frame_, skips,
-                          &slot.block_plans, want_prof);
+                          &slot.block_plans);
       slot.func = compiler.compile();
     }
-    status =
-        run_vm_function(*slot.func, m_, fn, frame_, skips, vm_cache_->scratch,
-                        prof_.get(), &slot.block_plans);
+    status = run_vm_function(*slot.func, m_, fn, frame_, skips,
+                             vm_cache_->scratch, &slot.block_plans);
   }
   if (status != 0) throw_failure();
 }
@@ -6295,9 +6075,7 @@ double InterpRunner::forward(const double* params) {
       copy_values(vals_.data() + p.off, src, p.len);
       src += p.len;
     }
-    const uint64_t zero_start = prof_ ? profile_ticks() : 0;
     zero_values(adj_.data(), (size_t)adj_zero_);
-    if (prof_) note_zeroed(adj_zero_, zero_start);
     frame_.lp_adj = 1.0;
     STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
     frame_.reverse_ready = true;
@@ -6331,9 +6109,7 @@ double InterpRunner::gradient(const double* params, double lp_adj,
     copy_values(vals_.data() + p.off, params, p.len);
     params += p.len;
   }
-  const uint64_t zero_start = prof_ ? profile_ticks() : 0;
   zero_values(adj_.data(), (size_t)adj_zero_);
-  if (prof_) note_zeroed(adj_zero_, zero_start);
   frame_.lp_adj = lp_adj;
   STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
   for (const CellAt& p : param_cells_) {
@@ -6372,9 +6148,7 @@ bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
     vals_[param_vals_[0].off] = params[0];
     vals_[param_vals_[1].off] = params[1];
   }
-  const uint64_t zero_start = prof_ ? profile_ticks() : 0;
   zero_values(adj_.data(), (size_t)adj_zero_);
-  if (prof_) note_zeroed(adj_zero_, zero_start);
   frame_.lp_adj = 1.0;
   const bool use_skip = skip_prefix && prefix_covered_by_params_;
   struct SkipGuard {
@@ -6432,9 +6206,7 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   if (!frame_.reverse_ready)
     throw std::logic_error(
         "StanLIR: a reverse sweep needs a successful forward first");
-  const uint64_t zero_start = prof_ ? profile_ticks() : 0;
   zero_values(adj_.data(), (size_t)adj_zero_);
-  if (prof_) note_zeroed(adj_zero_, zero_start);
   if (frame_.multi_sweep) {
     frame_.tape.rewind_cursors();
     sites_.rewind_state_stacks();
@@ -6529,11 +6301,8 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
       // dozen cells, where stores cost less than a call to memset; the
       // compiler fence (no instruction) keeps the compiler from turning
       // the loop into one.
-      const uint64_t zero_start = prof_ ? profile_ticks() : 0;
-      int64_t zeroed = 0;
       for (const AdjRange& z : jac_zero_) {
         double* d = adj + z.begin;
-        zeroed += z.end - z.begin;
         const int64_t n = z.end - z.begin;
         if (n > 64) {
           std::memset(d, 0, (size_t)n * sizeof(double));
@@ -6544,7 +6313,6 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
           std::atomic_signal_fence(std::memory_order_seq_cst);
         }
       }
-      if (prof_) note_zeroed(zeroed, zero_start);
       if (frame_.multi_sweep) {
         frame_.tape.rewind_cursors();
         sites_.rewind_state_stacks();

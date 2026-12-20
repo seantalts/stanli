@@ -147,8 +147,8 @@ each path iterate while Pathfinder runs.
 To stop a call early, pass an `AbortSignal` as `signal`. Aborting it rejects
 the promise with an `AbortError`. When `SharedArrayBuffer` is available (on
 cross-origin isolated pages), stanli signals the worker cooperatively through a
-4-byte `SharedArrayBuffer` cancel flag so the worker stops cleanly and keeps
-its cached model; if `SharedArrayBuffer` is unavailable or the worker does not
+4-byte `SharedArrayBuffer` cancel flag during NUTS, WALNUTS, or Pathfinder so
+the worker stops cleanly and keeps its cached model; if `SharedArrayBuffer` is unavailable or the worker does not
 respond in time, stanli falls back to `worker.terminate()` and replaces the
 worker on the next call. One controller can stop every chain of a run:
 

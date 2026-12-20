@@ -84,14 +84,20 @@ void test_info() {
       info.target_name, info.lanes, info.has_fma ? 1 : 0, info.num_kernels,
       info.max_spills, info.total_code_bytes);
   CHECK(info.available, "jit_small_linalg must be available");
-  CHECK(info.num_kernels > 0, "must install kernels");
+  CHECK(info.num_kernels == 41, "expected 41 kernels, got %d",
+        info.num_kernels);
 }
 
-void test_potrf_and_chol_bwd(std::mt19937_64& rng) {
+void test_potrf(std::mt19937_64& rng) {
   for (int64_t n = 1; n <= sl::kMaxDim; ++n) {
     const MatD a = rand_spd(rng, n);
     MatD l = MatD::Constant(n, n, -123.0);
     const int rc = sl::potrf_lower(n, a.data(), n, l.data(), n);
+    if (n > 4) {
+      CHECK(rc == -1, "potrf_lower n=%lld must return -1, got %d",
+            static_cast<long long>(n), rc);
+      continue;
+    }
     CHECK(rc == 0, "potrf_lower failed for n=%lld rc=%d",
           static_cast<long long>(n), rc);
     const Eigen::LLT<MatD> ref(a);
@@ -106,48 +112,19 @@ void test_potrf_and_chol_bwd(std::mt19937_64& rng) {
           "potrf_lower in-place failed n=%lld", static_cast<long long>(n));
     CHECK(max_rel_err(a_ip, l_ref) < 1e-12, "potrf_lower in-place err n=%lld",
           static_cast<long long>(n));
-    // Strided test (for all n).
+    // Non-contiguous leading dimensions must return -1 so callers take AOT.
     const int64_t lda = n + 3, ldl = n + 2;
     MatD a_pad = MatD::Zero(lda, n);
     a_pad.topLeftCorner(n, n) = a;
     MatD l_pad = MatD::Constant(ldl, n, -777.0);
-    CHECK(sl::potrf_lower(n, a_pad.data(), lda, l_pad.data(), ldl) == 0,
-          "potrf_lower strided failed n=%lld", static_cast<long long>(n));
-    CHECK(max_rel_err(l_pad.topLeftCorner(n, n), l_ref) < 1e-12,
-          "potrf_lower strided err n=%lld", static_cast<long long>(n));
-
-    // Cholesky backward parity vs Stan Math's unblocked_cholesky_lambda.
-    const MatD out_adj = rand_mat(rng, n, n);
-    MatD in_adj = rand_mat(rng, n, n);
-    MatD in_adj_ref = in_adj;
-    CHECK(sl::chol_bwd(n, l_ref.data(), n, out_adj.data(), n, in_adj.data(),
-                       n) == 0,
-          "chol_bwd failed n=%lld", static_cast<long long>(n));
-    // Reference unblocked reverse pass (column-major L, row-major adjL).
-    std::vector<double> adjL(static_cast<size_t>(n * n), 0.0);
-    MatD adjA = MatD::Zero(n, n);
-    for (int64_t i = 0; i < n; ++i)
-      for (int64_t j = 0; j <= i; ++j)
-        adjL[static_cast<size_t>(i * n + j)] = out_adj(i, j);
-    for (int64_t i = n - 1; i >= 0; --i) {
-      for (int64_t j = i; j >= 0; --j) {
-        double a_ij;
-        if (i == j) {
-          a_ij = 0.5 * adjL[static_cast<size_t>(i * n + j)] / l_ref(i, j);
-        } else {
-          a_ij = adjL[static_cast<size_t>(i * n + j)] / l_ref(j, j);
-          adjL[static_cast<size_t>(j * n + j)] -=
-              adjL[static_cast<size_t>(i * n + j)] * l_ref(i, j) / l_ref(j, j);
-        }
-        adjA(i, j) = a_ij;
-        for (int64_t q = j - 1; q >= 0; --q) {
-          adjL[static_cast<size_t>(i * n + q)] -= a_ij * l_ref(j, q);
-          adjL[static_cast<size_t>(j * n + q)] -= a_ij * l_ref(i, q);
-        }
-      }
-    }
-    in_adj_ref += adjA;
-    CHECK(max_rel_err(in_adj, in_adj_ref) < 1e-12, "chol_bwd err n=%lld",
+    CHECK(sl::potrf_lower(n, a_pad.data(), lda, l_pad.data(), ldl) == -1,
+          "potrf_lower strided must return -1 n=%lld",
+          static_cast<long long>(n));
+    CHECK(sl::potrf_lower(n, a_pad.data(), lda, l.data(), n) == -1,
+          "potrf_lower strided lda must return -1 n=%lld",
+          static_cast<long long>(n));
+    CHECK(sl::potrf_lower(n, a.data(), n, l_pad.data(), ldl) == -1,
+          "potrf_lower strided ldl must return -1 n=%lld",
           static_cast<long long>(n));
   }
 }
@@ -198,8 +175,8 @@ void test_potrf_errors() {
     MatD a6 = MatD::Identity(6, 6);
     a6(1, 4) = 1.0;
     MatD l6(6, 6);
-    CHECK(sl::potrf_lower(6, a6.data(), 6, l6.data(), 6) == 1,
-          "non-sym 6x6 must return 1");
+    CHECK(sl::potrf_lower(6, a6.data(), 6, l6.data(), 6) == -1,
+          "potrf_lower 6x6 must return -1");
   }
   // Out-of-range -> return -1
   {
@@ -220,12 +197,17 @@ void test_potrf_errors() {
       MatD br = MatD::Ones(1, n);
       MatD xl = MatD::Zero(n, 1);
       MatD xr = MatD::Zero(1, n);
-      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n, 1e-8) == 0,
-            "1e-9 asym accepted at sym_tol=1e-8 n=%lld",
-            static_cast<long long>(n));
-      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n, 1e-10) == 1,
-            "1e-9 asym rejected at sym_tol=1e-10 n=%lld",
-            static_cast<long long>(n));
+      if (n <= 4) {
+        CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n, 1e-8) == 0,
+              "1e-9 asym accepted at sym_tol=1e-8 n=%lld",
+              static_cast<long long>(n));
+        CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n, 1e-10) == 1,
+              "1e-9 asym rejected at sym_tol=1e-10 n=%lld",
+              static_cast<long long>(n));
+      } else {
+        CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n, 1e-8) == -1,
+              "potrf_lower n=%lld must return -1", static_cast<long long>(n));
+      }
       CHECK(sl::spd_solve_left_fwd(n, 1, a.data(), n, bl.data(), n, xl.data(),
                                    n, 1e-10) == 1,
             "spd_left 1e-9 asym rejected at sym_tol=1e-10 n=%lld",
@@ -250,9 +232,9 @@ void test_potrf_errors() {
       a(2, 1) = v;
       a(2, 2) = diag;
       MatD l = MatD::Zero(n, n);
-      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n) == 1,
-            "cancellation potrf must fall back n=%lld",
-            static_cast<long long>(n));
+      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n) == (n <= 4 ? 1 : -1),
+            "cancellation potrf must %s n=%lld",
+            n <= 4 ? "fall back" : "return -1", static_cast<long long>(n));
       MatD b = MatD::Zero(n, 1);
       b(2, 0) = 1.0;
       MatD x = MatD::Zero(n, 1);
@@ -279,9 +261,9 @@ void test_potrf_errors() {
       a(2, 1) = 0.8;
       a(2, 2) = 1.000000000001;
       MatD l = MatD::Zero(n, n);
-      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n) == 1,
-            "unit-diag cancellation potrf must fall back n=%lld",
-            static_cast<long long>(n));
+      CHECK(sl::potrf_lower(n, a.data(), n, l.data(), n) == (n <= 4 ? 1 : -1),
+            "unit-diag cancellation potrf must %s n=%lld",
+            n <= 4 ? "fall back" : "return -1", static_cast<long long>(n));
       MatD b = MatD::Zero(n, 1);
       b(2, 0) = 1.0;
       MatD x = MatD::Zero(n, 1);
@@ -651,6 +633,14 @@ void test_mnc_fwd(std::mt19937_64& rng) {
     const MatD L = Eigen::LLT<MatD>(a).matrixL();
     const VecD y = rand_mat(rng, n, 1);
     const VecD mu = rand_mat(rng, n, 1);
+    if (n > 4) {
+      std::vector<double> scratch(static_cast<size_t>(2 * n + n * n), 0.0);
+      double lp = 0.0;
+      CHECK(sl::mnc_fwd(n, y.data(), mu.data(), L.data(), 7u, false, true,
+                        scratch.data(), &lp) == -1,
+            "mnc_fwd n=%lld must return -1", static_cast<long long>(n));
+      continue;
+    }
     const MatD inv_L =
         L.triangularView<Eigen::Lower>().solve(MatD::Identity(n, n));
     const VecD half = inv_L * (y - mu);
@@ -717,13 +707,14 @@ void test_mnc_fwd(std::mt19937_64& rng) {
       CHECK(std::isnan(stan_half0), "expected reciprocal-first NaN");
       std::vector<double> scratch(static_cast<size_t>(2 * n + n * n), 0.0);
       double lp = 0.0;
+      const int want = (n <= 4) ? 1 : -1;
       CHECK(sl::mnc_fwd(n, y.data(), mu.data(), l.data(), 1u, false, true,
-                        scratch.data(), &lp) == 1,
-            "mnc_fwd subnormal L (record=true) must return 1 n=%lld",
+                        scratch.data(), &lp) == want,
+            "mnc_fwd subnormal L (record=true) must return %d n=%lld", want,
             static_cast<long long>(n));
       CHECK(sl::mnc_fwd(n, y.data(), mu.data(), l.data(), 1u, false, false,
-                        nullptr, &lp) == 1,
-            "mnc_fwd subnormal L (record=false) must return 1 n=%lld",
+                        nullptr, &lp) == want,
+            "mnc_fwd subnormal L (record=false) must return %d n=%lld", want,
             static_cast<long long>(n));
     }
   }
@@ -751,7 +742,7 @@ void test_fork_safety() {
 int main() {
   std::mt19937_64 rng(0x5A11AB1E12345678ULL);
   test_info();
-  test_potrf_and_chol_bwd(rng);
+  test_potrf(rng);
   test_potrf_errors();
   test_spd_solves(rng);
   test_trsm(rng);

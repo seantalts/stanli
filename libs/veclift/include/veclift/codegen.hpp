@@ -17,6 +17,9 @@ struct Code {
   // Win64: the UNWIND_INFO for the function (exec.hpp registers it with
   // RtlAddFunctionTable); prologue_bytes is its SizeOfProlog.
   std::vector<uint8_t> unwind;
+  // Required entry alignment when packing multiple Code blobs into one slab
+  // (max of 64 for literal pools and CompileOptions::loop_align).
+  uint16_t entry_align = 64;
   // Statistics.
   int spills = 0;
   int frame_bytes = 0;

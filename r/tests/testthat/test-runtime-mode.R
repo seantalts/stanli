@@ -85,10 +85,7 @@ test_that("a missing STANLI_RUNTIME file is noted, not fatal, with a built-in ru
   expect_match(result$note, "does not exist", fixed = TRUE)
 })
 
-# A stanli-compile beside a runtime file that was passed over must not
-# compile models for the built-in runtime.
-test_that("the built-in runtime uses no file and no compiler beside one", {
-  expect_null(stanli:::find_native_compiler("Darwin", NA_character_))
+test_that("runtime_file_in_use() reflects the active runtime mode", {
   info <- stanli_runtime_info()
   if (identical(info$mode, "builtin")) {
     expect_identical(stanli:::runtime_file_in_use(), NA_character_)
@@ -97,6 +94,10 @@ test_that("the built-in runtime uses no file and no compiler beside one", {
     expect_identical(stanli:::runtime_file_in_use(), info$path)
     expect_identical(info$path, normalizePath(info$path))
     expect_true(stanli:::external_runtime_loaded())
+  } else {
+    expect_identical(info$mode, "none")
+    expect_identical(stanli:::runtime_file_in_use(), stanli_runtime_path())
+    expect_false(stanli:::external_runtime_loaded())
   }
 })
 
@@ -109,10 +110,7 @@ test_that("the runtime path survives loading the namespace again", {
     before <- stanli::stanli_runtime_info()[c("mode", "path")]
     unloadNamespace("stanli")
     after <- stanli::stanli_runtime_info()[c("mode", "path")]
-    list(before = before, after = after,
-         compiler = tryCatch({ stanli:::find_native_compiler(); "ok" },
-                             error = conditionMessage))
+    list(before = before, after = after)
   }, libpath = .libPaths())
   expect_identical(result$after, result$before)
-  expect_identical(result$compiler, "ok")
 })

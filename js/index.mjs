@@ -223,8 +223,7 @@ function request(msg, opts) {
       throw signal.reason;
     }
     const w = slot.worker;
-    const cancelBuf = signal && msg.cmd === "run" &&
-        msg.sampler !== "pathfinder" ? createCancelBuffer() : null;
+    const cancelBuf = signal && msg.cmd === "run" ? createCancelBuffer() : null;
     const cancelView = cancelBuf ? new Int32Array(cancelBuf) : null;
     let cancelReady = false;
     let cancelSent = false;
@@ -492,7 +491,8 @@ function pathfinderInitOptions(value) {
  * @param {AbortSignal} [opts.signal]  Aborting it stops the run: the
  *   promise rejects with the signal's reason (an AbortError by default).
  *   When SharedArrayBuffer is available and the worker is inside a polling
- *   sampler loop (NUTS or WALNUTS), Stop cancels cooperatively via Atomics so
+ *   sampler loop (NUTS, WALNUTS, or Pathfinder), Stop cancels cooperatively
+ *   via Atomics so
  *   the warmed worker stays alive and reusable; otherwise (or before polling
  *   begins / on timeout) the worker is terminated and replaced. A call still
  *   waiting for a worker never starts.

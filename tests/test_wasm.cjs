@@ -25,7 +25,76 @@ function fixtureMir(fixtures) {
   return fs.readFileSync(file, "utf8");
 }
 
+// Strip JS (and, for HTML files, HTML) comments while preserving string and
+// template literals so URLs like "https://..." are not truncated.
+function stripComments(src, isHtml) {
+  const s = isHtml ? src.replace(/<!--[\s\S]*?-->/g, " ") : src;
+  return s.replace(
+      new RegExp(
+          '\\x22(?:\\\\.|[^\\x22\\\\\\r\\n])*\\x22' +
+          '|\\x27(?:\\\\.|[^\\x27\\\\\\r\\n])*\\x27' +
+          '|\\x60(?:\\\\.|[^\\x60\\\\])*\\x60' +
+          '|//[^\\r\\n]*|/\\*[\\s\\S]*?\\*/',
+          "g"),
+      (tok) => (tok.startsWith("//") || tok.startsWith("/*") ? " " : tok));
+}
+
+// Verify that CMakeLists.txt's _stanli_wasm_exports matches every _stanli_* /
+// _bs_* symbol referenced by js/, web/, and the WASM/worker test, check, and
+// bench scripts, that each one is actually exported by M, and that dead
+// runtime method cwrap is absent.
+function checkWasmExports(M) {
+  const repo = path.join(__dirname, "..");
+  const cmakeText = fs.readFileSync(path.join(repo, "CMakeLists.txt"), "utf8");
+  const block = cmakeText.match(
+      /set\(_stanli_wasm_exports\s+([\s\S]*?)\)/);
+  if (!block) fail("missing set(_stanli_wasm_exports ...) in CMakeLists.txt");
+  const cmakeExports = block[1].split(/\s+/).filter(Boolean);
+  const cmakeSet = new Set(cmakeExports);
+  if (cmakeSet.size !== cmakeExports.length)
+    fail("duplicate entries in _stanli_wasm_exports");
+
+  const generated = new Set(["stanli.js", "stanli-compiler.js", "stanc.js"]);
+  const listDir = (dir, pred) => {
+    const full = path.join(repo, dir);
+    if (!fs.existsSync(full)) return [];
+    return fs.readdirSync(full)
+        .filter((f) => !generated.has(f) && pred(f))
+        .map((f) => path.join(dir, f))
+        .sort();
+  };
+  const callerFiles = [
+    ...listDir("js", (f) => /\.(?:c|m)?js$/.test(f)),
+    ...listDir("web", (f) => /\.(?:c|m)?js$|\.html$/.test(f)),
+    ...listDir("tests", (f) => /(?:wasm|worker).*\.cjs$/.test(f)),
+    ...listDir("tools", (f) => /wasm.*\.cjs$/.test(f)),
+  ];
+  const symRe = new RegExp(
+      "(?:\\.|[\\x22\\x27\\x60])(_(?:stanli|bs)_[a-zA-Z0-9_]+)\\b", "g");
+  const usedSet = new Set();
+  for (const rel of callerFiles) {
+    const src = stripComments(
+        fs.readFileSync(path.join(repo, rel), "utf8"), rel.endsWith(".html"));
+    for (const m of src.matchAll(symRe)) usedSet.add(m[1]);
+  }
+  const missing = [...usedSet].filter((s) => !cmakeSet.has(s)).sort();
+  const unused = [...cmakeSet].filter((s) => !usedSet.has(s)).sort();
+  if (missing.length)
+    fail("symbols used in JS/WASM callers but missing from " +
+         "CMake _stanli_wasm_exports: " + missing.join(", "));
+  if (unused.length)
+    fail("symbols in CMake _stanli_wasm_exports with no JS/WASM callers: " +
+         unused.join(", "));
+  for (const s of cmakeExports) {
+    if (typeof M[s] !== "function")
+      fail("wasm module missing declared export " + s);
+  }
+  if (typeof M.cwrap !== "undefined")
+    fail("unexpected dead runtime export M.cwrap");
+}
+
 createStanli().then((M) => {
+  checkWasmExports(M);
   const fixtures = path.join(__dirname, "fixtures");
   let mir;
   let portableCompile = null;
@@ -184,6 +253,53 @@ createStanli().then((M) => {
   }
   const muP = muSumP / samples;
   const pfMs = M.HEAPF64[sumPtr / 8 + 3];
+
+  // Pathfinder values_with_poll: writes output rows in C++ and supports
+  // cooperative poll interruption.
+  const pfValsPtr = M._malloc(8 * samples * nOut);
+  const pfIntrPtr = M._malloc(4);
+  new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = -1;
+  const pfSum2Ptr = M._malloc(8 * 4);
+  const climb2 = [];
+  const cbPtr2 = M.addFunction((iter, plp) => climb2.push([iter, plp]), "vidi");
+  const rcPV = M._stanli_run_pathfinder_values_with_poll(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, cbPtr2, 0, 0, 0,
+      pfIntrPtr, errPtr, errLen);
+  M.removeFunction(cbPtr2);
+  if (rcPV !== 0) fail("pathfinder_values_with_poll: " + M.UTF8ToString(errPtr));
+  if (new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 0)
+    fail("pathfinder_values_with_poll unexpectedly interrupted");
+  if (climb2.length !== climb.length ||
+      M.HEAPF64[pfSum2Ptr / 8] !== khat ||
+      M.HEAPF64[pfSum2Ptr / 8 + 1] !== selected)
+    fail("pathfinder_values_with_poll summary/path mismatch");
+  const useWaP = Number(M._stanli_wa_n_columns(model)) > 0;
+  const waRowPtr = M._malloc(8 * nOut);
+  if (useWaP) M._stanli_wa_seed_chain(model, 1, 1);
+  for (let s = 0; s < samples; ++s) {
+    const rcRow = useWaP
+        ? M._stanli_wa_row(model, drawsPtr + 8 * s * n, waRowPtr)
+        : M._stanli_constrain(model, drawsPtr + 8 * s * n, waRowPtr);
+    if (rcRow !== 0) fail("pathfinder expected row " + s + " rc " + rcRow);
+    for (let j = 0; j < nOut; ++j) {
+      if (M.HEAPF64[pfValsPtr / 8 + s * nOut + j] !== M.HEAPF64[waRowPtr / 8 + j])
+        fail("pathfinder_values_with_poll row " + s + " col " + j + " mismatch");
+    }
+  }
+  M._free(waRowPtr);
+  let pfPollCalls = 0;
+  const pfStopPoll = M.addFunction(() => { ++pfPollCalls; return 1; }, "ii");
+  new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = 0;
+  const rcPP = M._stanli_run_pathfinder_values_with_poll(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, 0, 0, pfStopPoll, 0,
+      pfIntrPtr, errPtr, errLen);
+  M.removeFunction(pfStopPoll);
+  if (rcPP !== 0 || new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 1 ||
+      pfPollCalls < 1)
+    fail("pathfinder_values_with_poll cooperative poll failed");
+  M._free(pfSum2Ptr);
+  M._free(pfIntrPtr);
+  M._free(pfValsPtr);
   M._free(sumPtr);
 
   // The web initialization handoff: Pathfinder writes one unconstrained

@@ -17,6 +17,7 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "veclift/exec.hpp"
 
@@ -68,6 +69,62 @@ class OwnedExecMem {
 
  private:
   ExecMem mem_{};
+};
+
+// Move-only RAII owner for a batch of compiled functions packed into one
+// veclift::ExecMem slab.
+class OwnedExecSlab {
+ public:
+  OwnedExecSlab() noexcept = default;
+  OwnedExecSlab(const OwnedExecSlab&) = delete;
+  OwnedExecSlab& operator=(const OwnedExecSlab&) = delete;
+  OwnedExecSlab(OwnedExecSlab&& other) noexcept
+      : mem_(other.mem_), offsets_(std::move(other.offsets_)) {
+    other.mem_ = ExecMem();
+  }
+  OwnedExecSlab& operator=(OwnedExecSlab&& other) noexcept {
+    if (this != &other) {
+      reset();
+      mem_ = other.mem_;
+      offsets_ = std::move(other.offsets_);
+      other.mem_ = ExecMem();
+    }
+    return *this;
+  }
+  ~OwnedExecSlab() noexcept { reset(); }
+
+  bool install(const Code* codes, size_t n, std::string* err = nullptr) {
+    reset();
+    return veclift::install_batch(codes, n, mem_, offsets_, err);
+  }
+  bool install(const std::vector<Code>& codes, std::string* err = nullptr) {
+    return install(codes.data(), codes.size(), err);
+  }
+
+  void reset() noexcept {
+    if (mem_.mem != nullptr || mem_.unwind_table != nullptr) {
+      veclift::release(mem_);
+    }
+    offsets_.clear();
+  }
+
+  const ExecMem& get() const noexcept { return mem_; }
+  size_t count() const noexcept { return offsets_.size(); }
+  size_t offset(size_t i) const noexcept { return offsets_[i]; }
+  void* entry(size_t i) const noexcept {
+    return static_cast<uint8_t*>(mem_.mem) + offsets_[i];
+  }
+  bool valid() const noexcept { return mem_.mem != nullptr; }
+  bool current() const noexcept { return veclift::current(mem_); }
+
+  template <class F>
+  F entry_as(size_t i) const noexcept {
+    return reinterpret_cast<F>(entry(i));
+  }
+
+ private:
+  ExecMem mem_{};
+  std::vector<size_t> offsets_;
 };
 
 // Fork-safe atomic initialization state machine encoded as (epoch << 2) | kind.

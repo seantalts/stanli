@@ -103,19 +103,6 @@ int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
 #endif
 }
 
-int chol_bwd(int64_t n, const double* l, int64_t ldl, const double* out_adj,
-             int64_t ld_out, double* in_adj, int64_t ld_in) noexcept {
-#ifdef STANLI_JIT_SMALL_LINALG_BACKEND
-  if (jit_disabled_by_env()) return -1;
-  return veclift::blas::small::chol_bwd(n, l, ldl, out_adj, ld_out, in_adj,
-                                        ld_in);
-#else
-  (void)n, (void)l, (void)ldl, (void)out_adj, (void)ld_out, (void)in_adj;
-  (void)ld_in;
-  return -1;
-#endif
-}
-
 int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                        const double* b, int64_t ldb, double* x, int64_t ldx,
                        double sym_tol) noexcept {

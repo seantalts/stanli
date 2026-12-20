@@ -1179,6 +1179,25 @@ int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
                           double* lp_approx, double* summary, stanli_path_cb cb,
                           void* user, char* err, size_t err_len);
 
+/* stanli_run_pathfinder, with optional constrained output rows and cooperative
+ * polling.
+ *
+ * - `values`, when non-null, receives num_draws rows of
+ *   stanli_n_output_columns(m) doubles in row-major order (using write_array
+ *   with the chain's (seed, chain_id) stream when stanli_wa_n_columns(m) > 0,
+ *   or constrained parameters otherwise). A rejected write_array row fills
+ *   that row with NaN, matching stanli_sample_multi_metric,
+ *   stanli_sample_walnuts_values_with_poll, and stanli_pathfinder.
+ * - `poll`, when non-null, is asked periodically on the calling thread; a
+ *   nonzero answer abandons the run, returning 0 with `*interrupted` set to 1.
+ *   `poll`, `poll_user`, and `interrupted` may be null.
+ * `draws`, `lp`, `lp_approx`, `values`, and `summary` may each be null. */
+int stanli_run_pathfinder_values_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int num_draws, double* draws,
+    double* lp, double* lp_approx, double* values, double* summary,
+    stanli_path_cb cb, void* user, stanli_sample_poll_cb poll, void* poll_user,
+    int* interrupted, char* err, size_t err_len);
+
 /* Generate one unconstrained NUTS starting point per chain from a single-path
  * Pathfinder approximation. `inits` receives chains * n_unconstrained
  * doubles in chain-major order, ready for stanli_sample_opts::inits. The

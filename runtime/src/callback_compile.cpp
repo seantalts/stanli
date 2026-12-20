@@ -91,6 +91,25 @@ const RetainedCallback* solver_callback(uint16_t opcode, const void* udata) {
   }
 }
 
+const std::string& solver_callback_name(uint16_t opcode, const void* udata) {
+  static const std::string kEmpty;
+  if (udata == nullptr) return kEmpty;
+  switch (opcode) {
+    case OP_ODE:
+      return static_cast<const OdeSpec*>(udata)->rhs_name;
+    case OP_ODE_ADJOINT:
+      return static_cast<const OdeAdjointSpec*>(udata)->rhs_name;
+    case OP_DAE:
+      return static_cast<const DaeSpec*>(udata)->residual_name;
+    case OP_ALGEBRA_SOLVER:
+      return static_cast<const AlgebraSpec*>(udata)->system_name;
+    case OP_QUADRATURE:
+      return static_cast<const QuadratureSpec*>(udata)->callback_name;
+    default:
+      return kEmpty;
+  }
+}
+
 bool solver_callback_has_effect(uint16_t opcode, const void* udata) {
   const RetainedCallback* callback = solver_callback(opcode, udata);
   return callback && (!callback->prog || callback->prog->has_effect);

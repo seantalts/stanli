@@ -856,6 +856,30 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     dispose();
   }
 
+  // Pathfinder attaches SharedArrayBuffer cancel flag and cancels
+  // cooperatively without terminating the worker.
+  {
+    const beforeTerms = terminations;
+    const ac = new AbortController();
+    const p = sample({ mir: "m", sampler: "pathfinder", seed: 88,
+                       signal: ac.signal });
+    await tick();
+    const w = holder(88);
+    const runMsg = w.posted[w.posted.length - 1];
+    assert.ok(runMsg.cancel instanceof SharedArrayBuffer,
+              "Pathfinder must attach SharedArrayBuffer cancel flag");
+    w.onmessage({ data: { cancelReady: true } });
+    ac.abort();
+    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 1);
+    assert.equal(w.terminated, false);
+    w.onmessage({ data: { cancelReady: false } });
+    w.onmessage({ data: { cancelled: true, stanc: false, tdRng: false } });
+    await assert.rejects(p, isAbort);
+    assert.equal(w.terminated, false);
+    assert.equal(terminations, beforeTerms);
+    dispose();
+  }
+
   completed = true;
   console.log("test_worker_abort: ok");
 })().catch((e) => {

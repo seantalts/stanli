@@ -145,7 +145,15 @@ def check_sample(work, legacy):
         "output", f"file={out}", "refresh=0")
     files = [out.parent / "out_3.csv", out.parent / "out_4.csv"]
     configs = [out.parent / "out_3_config.json", out.parent / "out_4_config.json"]
-    assert sorted(out.parent.iterdir()) == sorted(files + configs)
+    # Compare entry names, not Path objects: on MSYS2 Python 3.14 under
+    # MSYSTEM, ntpath.sep is '/' while os.scandir joins with '\\', and
+    # Path._from_dir_entry caches the raw mixed-separator string without
+    # normalizing it in _str_normcase.
+    got_entries = sorted(p.name for p in out.parent.iterdir())
+    want_entries = sorted(p.name for p in files + configs)
+    assert got_entries == want_entries, (
+        f"unexpected entries in {out.parent}: got {got_entries}, "
+        f"wanted {want_entries}")
     # The same chains as the stdout run of the same settings.
     _, expected = stdout_rows(run(*legacy, "--id", "3").stdout)
     got = []

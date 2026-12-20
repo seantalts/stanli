@@ -988,36 +988,9 @@ revision.
 
 ### Focused execution-path benchmarks
 
-The corpus run times gradients only. To time generated quantities,
-standalone function calls, and slowdowns when a model falls back to the
-interpreter, use the phase benchmarks, which go through the public API:
-
-```sh
-# From the repository root, after building the runtime and MIR fixtures.
-python3 tools/bench_model_phases.py /absolute/path/libstanli.dylib \
-  tools/bench_execution_paths.json ode_nested_for
-python3 tools/bench_function_paths.py /absolute/path/libstanli.dylib affine
-```
-
-The [execution-path manifest](../tools/bench_execution_paths.json) lists the
-workloads: nested loops, runtime indexing, loop and branch callbacks, RNG
-output and arguments, runtime integer expressions, solver controls in
-generated quantities, bounded temporaries in generated quantities, and canary
-models that must stay on the interpreter. `bench_function_paths.py` accepts `affine`,
-`branch_exit`, `sized`, `nested_identity`, `nested_scalars` and
-`nested_matrices`; the nested cases take an optional outer extent (default 4).
-
-`bench_model_phases.py` reports source compilation, preparation, first and
-warm gradients, first and warm output rows, and a seeded 100-warmup/100-draw
-fit (`--skip-inference` omits the fit). Its times include Python and ctypes
-overhead, so confirm native gradient times with `bench_grad --timed`. Peak
-RSS is the `getrusage` memory of the whole process (bytes on macOS, KiB on
-Linux).
-
-Collect six alternating pairs of baseline and candidate, in fresh processes
-with nothing else running. Keep the raw samples, hashes and build settings,
-and check numerical parity separately. These focused runs do not replace the
-corpus run or change its published tables.
+For focused native timing, use `bench_grad --timed` for gradient latency and
+`bench_grad --prep` for preparation timing. For corpus-wide gradient timing,
+use `harnesses/corpus_bench.py`.
 
 For repeatable native interpreter (`STANLI_DISABLE_JIT=1`) and browser WASM
 gradient benchmarks (including paired ABBA comparisons and WASM binary size

@@ -468,7 +468,6 @@ else()
   set_source_files_properties(
     runtime/src/unity_stanlir_core.cpp
     runtime/src/stanlir_stage.cpp
-    runtime/src/stanlir_profile.cpp
     PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
 endif()
 if(EMSCRIPTEN)
@@ -842,6 +841,52 @@ if(EMSCRIPTEN)
   endforeach()
   list(REMOVE_DUPLICATES _capi_names)
   list(JOIN _capi_names "," STANLI_CAPI_EXPORTS)
+  # Browser/npm WASM exports are scoped explicitly to the C API symbols
+  # referenced by js/worker.js and the WASM test/check/bench scripts, while
+  # stanli_webr keeps the full STANLI_CAPI_EXPORTS list for R's dynamic bridge.
+  # Limiting the GC roots here lets wasm-ld dead-strip unreferenced C++
+  # subsystems (Laplace, ADVI, optimize, whitening, sparse factors, etc.).
+  # tests/test_wasm.cjs verifies this list stays in exact sync with its callers.
+  set(_stanli_wasm_exports
+    _stanli_constrain
+    _stanli_constrained_name
+    _stanli_diagnose_report
+    _stanli_exact_lp
+    _stanli_field_layouts
+    _stanli_grad
+    _stanli_grad_err
+    _stanli_interpreter_fallback
+    _stanli_metric_opts_init
+    _stanli_model_free
+    _stanli_model_new_from_stan_with_opts
+    _stanli_model_new_with_opts
+    _stanli_model_opts_init
+    _stanli_n_constrained
+    _stanli_n_field_layouts
+    _stanli_n_interpreter_fallbacks
+    _stanli_n_output_columns
+    _stanli_n_unconstrained
+    _stanli_output_column_name
+    _stanli_pathfinder_inits
+    _stanli_pathfinder_inits_with_poll
+    _stanli_run_pathfinder
+    _stanli_run_pathfinder_values_with_poll
+    _stanli_sample_multi_metric
+    _stanli_sample_opts_init
+    _stanli_sample_stream_stats_init
+    _stanli_sample_walnuts_stats_init
+    _stanli_sample_walnuts_stream
+    _stanli_sample_walnuts_values_with_poll
+    _stanli_stan_to_mir_with_opts
+    _stanli_transformed_data_rng
+    _stanli_wa_column_name
+    _stanli_wa_n_columns
+    _stanli_wa_n_generated_start
+    _stanli_wa_row
+    _stanli_wa_seed
+    _stanli_wa_seed_chain
+    _stanli_warnings)
+  list(JOIN _stanli_wasm_exports "," STANLI_WASM_EXPORTS)
   add_executable(stanli_wasm runtime/src/capi.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(stanli_wasm PRIVATE stanli)
@@ -854,8 +899,8 @@ if(EMSCRIPTEN)
     "SHELL:-s MAXIMUM_MEMORY=4GB"
     "SHELL:-s STACK_SIZE=8MB"
     "SHELL:-s ENVIRONMENT=web,worker,node"
-    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free"
-    "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
+    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_WASM_EXPORTS},_malloc,_free"
+    "SHELL:-s EXPORTED_RUNTIME_METHODS=UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
     "SHELL:-s ALLOW_TABLE_GROWTH=1")
 
 # The webR runtime: the same capi surface as a relocatable SIDE_MODULE
@@ -1036,7 +1081,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
   test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
-  test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_profile
+  test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_reroll test_stanlir_verify test_stdlib_programs
   test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
   test_walnuts)
@@ -1358,10 +1403,6 @@ set_tests_properties(test_jit_tier1_disabled PROPERTIES
   ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
-add_executable(bench_mir_decode tools/bench_mir_decode.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(bench_mir_decode PRIVATE stanli)
-add_dependencies(bench_mir_decode stanli_mir_fixtures)
 add_test(NAME test_prep_only
          COMMAND bench_grad tests/fixtures/ar1.mir
                  tests/fixtures/ar1.json --prep
@@ -1399,24 +1440,6 @@ target_link_libraries(bench_dense_blas PRIVATE stanli)
 add_executable(bench_sparse_product EXCLUDE_FROM_ALL
   tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
 target_link_libraries(bench_sparse_product PRIVATE stanli)
-# Stress of Accelerate's BLAS and LAPACK routines with its own threads, each
-# call compared with the single-threaded result. Needs macOS 15 or later.
-if(APPLE)
-  add_executable(stress_blas_threads EXCLUDE_FROM_ALL
-    tools/stress_blas_threads.cpp)
-  target_link_libraries(stress_blas_threads PRIVATE "-framework Accelerate")
-  add_executable(stress_blas_threads_new_lapack EXCLUDE_FROM_ALL
-    tools/stress_blas_threads.cpp)
-  target_compile_definitions(stress_blas_threads_new_lapack PRIVATE
-    STRESS_NEW_LAPACK)
-  # The tool calls BLASSetThreading directly and runs only on macOS 15+.
-  target_compile_options(stress_blas_threads PRIVATE
-    -Wno-unguarded-availability-new)
-  target_compile_options(stress_blas_threads_new_lapack PRIVATE
-    -Wno-unguarded-availability-new)
-  target_link_libraries(stress_blas_threads_new_lapack PRIVATE
-    "-framework Accelerate")
-endif()
 add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_link_libraries(execution_manifest PRIVATE stanli)
@@ -1742,9 +1765,6 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
 # Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
 # themselves without the switches; the rest runs in every build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
-# Checks that STANLI_PROFILE turns the profiler on exactly when the switches
-# are compiled in; the rest uses set_profiling.
-list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_profile)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
@@ -1778,7 +1798,7 @@ set(STANLI_TESTS
   test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
-  test_stanlir_reroll test_stanlir_profile
+  test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra
   test_callback_runner_lifetime test_brmsmono
@@ -2655,7 +2675,7 @@ endforeach()
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
-  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
+  test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel test_callback_runner_lifetime
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the

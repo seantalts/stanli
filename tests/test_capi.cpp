@@ -586,6 +586,139 @@ void expect_pathfinder() {
                 selected);
   }
 
+  // stanli_run_pathfinder_values_with_poll: writes constrained output rows
+  // matching stanli_run_pathfinder + stanli_constrain, matches path and
+  // summary, and supports cooperative poll interruption.
+  {
+    const int64_t width = stanli_n_output_columns(model);
+    const bool use_wa = stanli_wa_n_columns(model) > 0;
+    std::vector<double> values((size_t)(num_draws * width), 0.0);
+    std::vector<double> expected((size_t)(num_draws * width), 0.0);
+    if (use_wa) stanli_wa_seed_chain(model, 4242, 1);
+    for (int s = 0; s < num_draws; ++s) {
+      const int rrc = use_wa ? stanli_wa_row(model, draws.data() + s * n,
+                                             expected.data() + s * width)
+                             : stanli_constrain(model, draws.data() + s * n,
+                                                expected.data() + s * width);
+      expect_true("pathfinder expected row", rrc == 0);
+    }
+    double summary_v[STANLI_N_PATHFINDER_SUMMARY]{};
+    std::vector<std::pair<int32_t, double>> path_v;
+    int interrupted = -1;
+    const int rc_v = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, on_iter, &path_v, nullptr, nullptr, &interrupted, err,
+        sizeof err);
+    expect_true(std::string("pathfinder_values_with_poll: ") + err,
+                rc_v == 0 && interrupted == 0);
+    expect_true("pathfinder_values_with_poll values match", values == expected);
+    expect_true("pathfinder_values_with_poll path matches", path_v == path);
+    expect_true("pathfinder_values_with_poll summary matches",
+                summary_v[STANLI_PATHFINDER_KHAT] == khat &&
+                    summary_v[STANLI_PATHFINDER_SELECTED_ITER] == selected &&
+                    summary_v[STANLI_PATHFINDER_SELECTED_ELBO] ==
+                        summary[STANLI_PATHFINDER_SELECTED_ELBO]);
+
+    int poll_calls = 0;
+    const auto stop_now = [](void* user) -> int {
+      ++(*static_cast<int*>(user));
+      return 1;
+    };
+    interrupted = 0;
+    const int rc_i = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, nullptr, nullptr, stop_now, &poll_calls, &interrupted, err,
+        sizeof err);
+    expect_true("pathfinder_values_with_poll interrupts cleanly",
+                rc_i == 0 && interrupted == 1 && poll_calls >= 1);
+
+    // Cooperative poll is also checked between output rows during
+    // constrained / generated-quantity materialization.
+    struct RowPollState {
+      int calls = 0;
+      int interrupt_after = std::numeric_limits<int>::max();
+    };
+    RowPollState rps;
+    const auto count_poll = [](void* user) -> int {
+      auto* st = static_cast<RowPollState*>(user);
+      return ++st->calls > st->interrupt_after ? 1 : 0;
+    };
+    interrupted = -1;
+    const int rc_cnt = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
+        sizeof err);
+    expect_true("pathfinder_values_with_poll polls per output row",
+                rc_cnt == 0 && interrupted == 0 && rps.calls > num_draws);
+    rps = {0, std::max(1, rps.calls - num_draws / 2)};
+    interrupted = 0;
+    std::fill(values.begin(), values.end(), -999.0);
+    const int rc_mid = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
+        sizeof err);
+    expect_true("pathfinder_values_with_poll interrupts during row loop",
+                rc_mid == 0 && interrupted == 1 && values.back() == -999.0);
+  }
+  if (stanli_has_embedded_stanc()) {
+    const std::string gq_stan = R"(
+      parameters { real mu; }
+      model { mu ~ normal(0, 1); }
+      generated quantities { real y_rep = normal_rng(mu, 1); }
+    )";
+    char cerr[8192]{};
+    auto* gq_model = stanli_model_new_from_stan_with_opts(
+        gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    expect_true(std::string("pathfinder gq model compiled: ") + cerr,
+                gq_model != nullptr);
+    if (gq_model != nullptr) {
+      const int64_t gn = stanli_n_unconstrained(gq_model);
+      const int64_t gwidth = stanli_n_output_columns(gq_model);
+      std::vector<double> gdraws((size_t)(20 * gn));
+      std::vector<double> gexp((size_t)(20 * gwidth));
+      std::vector<double> gvals((size_t)(20 * gwidth), 0.0);
+      expect_true("pathfinder gq baseline",
+                  stanli_run_pathfinder(gq_model, 17, 2, 20, gdraws.data(),
+                                        nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, cerr, sizeof cerr) == 0);
+      stanli_wa_seed_chain(gq_model, 17, 2);
+      for (int s = 0; s < 20; ++s)
+        expect_true("pathfinder gq wa_row",
+                    stanli_wa_row(gq_model, gdraws.data() + s * gn,
+                                  gexp.data() + s * gwidth) == 0);
+      expect_true("pathfinder gq values_with_poll",
+                  stanli_run_pathfinder_values_with_poll(
+                      gq_model, 17, 2, 20, nullptr, nullptr, nullptr,
+                      gvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, cerr, sizeof cerr) == 0);
+      expect_true("pathfinder gq values match write_array", gvals == gexp);
+      stanli_model_free(gq_model);
+    }
+
+    const std::string rej_stan = R"(
+      parameters { real mu; }
+      model { mu ~ normal(0, 1); }
+      generated quantities { real<lower=0> bad = -1.0; }
+    )";
+    auto* rej_model = stanli_model_new_from_stan_with_opts(
+        rej_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    expect_true(std::string("pathfinder rej gq model compiled: ") + cerr,
+                rej_model != nullptr);
+    if (rej_model != nullptr) {
+      const int64_t rwidth = stanli_n_output_columns(rej_model);
+      std::vector<double> rvals((size_t)(10 * rwidth), 0.0);
+      expect_true("pathfinder rejected write_array succeeds with NaN rows",
+                  stanli_run_pathfinder_values_with_poll(
+                      rej_model, 17, 1, 10, nullptr, nullptr, nullptr,
+                      rvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, cerr, sizeof cerr) == 0);
+      bool all_nan = true;
+      for (double v : rvals) all_nan &= std::isnan(v);
+      expect_true("pathfinder rejected write_array filled NaN", all_nan);
+      stanli_model_free(rej_model);
+    }
+  }
+
   // Pathfinder-as-initialization is a distinct additive boundary: one
   // chain-major unconstrained row per requested chain, reproducible from the
   // sampling seed and not a change to stanli_sample_opts.

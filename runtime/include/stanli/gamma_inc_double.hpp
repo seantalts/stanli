@@ -19,77 +19,13 @@
 namespace stanli {
 namespace gamma_inc {
 
-struct Dd {
-  double hi;
-  double lo;
-};
-
-STANLI_BLOCK_ALWAYS_INLINE Dd quick_two_sum(double a, double b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double s = a + b;
-  return {s, b - (s - a)};
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double s = a + b;
-  const double bb = s - a;
-  return {s, (a - (s - bb)) + (b - bb)};
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
-  const double p = a * b;
-  if constexpr (block_math::kBlockMathUseFma) {
-    return {p, block_math::madd(a, b, -p)};
-  } else {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    constexpr double kSplit = 134217729.0;  // 2^27 + 1
-    const double ca = kSplit * a;
-    const double ah = ca - (ca - a);
-    const double al = a - ah;
-    const double cb = kSplit * b;
-    const double bh = cb - (cb - b);
-    const double bl = b - bh;
-    return {p, ((ah * bh - p) + ah * bl + al * bh) + al * bl};
-  }
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd dd_add(Dd a, Dd b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  Dd s = two_sum(a.hi, b.hi);
-  const Dd t = two_sum(a.lo, b.lo);
-  s.lo += t.hi;
-  s = quick_two_sum(s.hi, s.lo);
-  s.lo += t.lo;
-  return quick_two_sum(s.hi, s.lo);
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd dd_mul(Dd a, Dd b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  Dd p = two_prod(a.hi, b.hi);
-  p.lo += a.hi * b.lo + a.lo * b.hi;
-  return quick_two_sum(p.hi, p.lo);
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd dd_div_scalar(double x, double y) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double q1 = x / y;
-  const Dd p = two_prod(q1, y);
-  const double r = (x - p.hi) - p.lo;
-  return quick_two_sum(q1, r / y);
-}
+using block_math::Dd;
+using block_math::dd_add;
+using block_math::dd_div_scalar;
+using block_math::dd_mul;
+using block_math::quick_two_sum;
+using block_math::two_prod;
+using block_math::two_sum;
 
 // High/low log(y) (~90+ bits) for finite normal y > 0 via bit-exact reduction
 // y = m * 2^k with m in [sqrt(2)/2, sqrt(2)) and atanh series in s=(m-1)/(m+1).

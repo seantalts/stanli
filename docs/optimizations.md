@@ -489,9 +489,9 @@ diagnostic environment switches:
 # 2. Print JIT compilation and execution totals at exit
 STANLI_JIT_STATS=1 ./build-rel/bench_grad my_model.mir my_data.json 100
 
-# 3. Profile executed StanLIR ops in the interpreter (+ driver prep timings;
-#    detailed runtime prep timings require a STANLI_DEBUG_SWITCHES=ON build)
-STANLI_PROFILE=1 STANLI_PROFILE_PREP=1 ./build-rel/bench_grad my_model.mir my_data.json 20
+# 3. Print driver and runtime preparation timings (detailed runtime prep
+#    timings require a STANLI_DEBUG_SWITCHES=ON build)
+STANLI_PROFILE_PREP=1 ./build-rel/bench_grad my_model.mir my_data.json 20
 
 # 4. Report pass_fuse_glm_gather fusion sites (requires STANLI_DEBUG_SWITCHES=ON)
 STANLI_FUSED_GLM_DIAG=1 ./build-rel/bench_grad my_model.mir my_data.json 10

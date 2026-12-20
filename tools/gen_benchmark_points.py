@@ -21,6 +21,7 @@ the corpus are dropped.
 import argparse
 import concurrent.futures
 import ctypes
+import importlib.util
 import json
 import math
 import pathlib
@@ -34,8 +35,19 @@ import toolchain
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 STANLI_COMPILE = toolchain.stanli_compile()
+
+
+def _load_abi():
+    spec = importlib.util.spec_from_file_location(
+        "stanli_abi", REPO / "python/stanli/_abi.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_abi = _load_abi()
 POINTS = 10
-SAMPLER_COLS = 7
+SAMPLER_COLS = _abi.STANLI_N_SAMPLER_COLS
 STAT_TREEDEPTH, STAT_LEAPFROG, STAT_DIVERGENT = 3, 4, 5
 MAX_DEPTH = 10
 DELTA = 0.8
@@ -49,105 +61,14 @@ DEFAULT_INIT_RADIUS = 2.0
 INIT_RADIUS = {"examplemodels_probit_multi_good": 0.5}
 
 
-class _ModelOpts(ctypes.Structure):
-    _fields_ = [("seed", ctypes.c_uint32), ("threads_per_chain", ctypes.c_int),
-                ("allow_interpreter", ctypes.c_int),
-                ("execution_report", ctypes.c_int), ("parallel_write_array", ctypes.c_int),
-                ("parallel_blas", ctypes.c_int)]
-
-
-class _SampleOpts(ctypes.Structure):
-    _fields_ = [("seed", ctypes.c_uint32), ("chains", ctypes.c_int), ("chain_id", ctypes.c_int),
-                ("warmup", ctypes.c_int), ("samples", ctypes.c_int), ("thin", ctypes.c_int),
-                ("delta", ctypes.c_double), ("max_depth", ctypes.c_int), ("save_warmup", ctypes.c_int),
-                ("init_radius", ctypes.c_double), ("inits", ctypes.POINTER(ctypes.c_double)),
-                ("num_threads", ctypes.c_int),
-                ("resume_in", ctypes.POINTER(ctypes.c_void_p)),
-                ("resume_in_len", ctypes.POINTER(ctypes.c_size_t)),
-                ("resume_out", ctypes.c_void_p)]
-
-
-class _MetricOpts(ctypes.Structure):
-    _fields_ = [("metric", ctypes.c_int), ("inv_metric", ctypes.POINTER(ctypes.c_double)),
-                ("step_size", ctypes.c_double), ("adapt_engaged", ctypes.c_int),
-                ("adapt_metric", ctypes.c_int),
-                ("adapted_step_size", ctypes.POINTER(ctypes.c_double)),
-                ("adapted_inv_metric", ctypes.POINTER(ctypes.c_double))]
-
-
-class _SampleReport(ctypes.Structure):
-    _fields_ = [("warmup_seconds", ctypes.c_double), ("sampling_seconds", ctypes.c_double),
-                ("n_divergent", ctypes.c_int64), ("n_max_treedepth", ctypes.c_int64)]
-
-
-class _FieldLayout(ctypes.Structure):
-    _fields_ = [("type", ctypes.c_char_p), ("field", ctypes.c_char_p),
-                ("offset", ctypes.c_size_t), ("size", ctypes.c_size_t),
-                ("type_size", ctypes.c_size_t)]
-
-
-_MIRRORS = {"stanli_model_opts": _ModelOpts, "stanli_sample_opts": _SampleOpts,
-            "stanli_metric_opts": _MetricOpts, "stanli_sample_report": _SampleReport}
-
-
-def _check_layouts(lib):
-    """Refuse a library whose structs differ from the mirrors above."""
-    lib.stanli_n_field_layouts.restype = ctypes.c_int64
-    lib.stanli_field_layouts.restype = ctypes.POINTER(_FieldLayout)
-    table = lib.stanli_field_layouts()
-    runtime = {}
-    for i in range(lib.stanli_n_field_layouts()):
-        e = table[i]
-        runtime.setdefault(e.type.decode(), (e.type_size, {}))[1][
-            e.field.decode()] = (e.offset, e.size)
-    for name, mirror in _MIRRORS.items():
-        type_size, fields = runtime.get(name, (None, {}))
-        ours = {f: (getattr(mirror, f).offset, getattr(mirror, f).size)
-                for f, _ in mirror._fields_}
-        if type_size != ctypes.sizeof(mirror) or ours != fields:
-            raise RuntimeError(f"{name} in the library differs from this tool's copy: "
-                               f"library {type_size} bytes {fields}, "
-                               f"tool {ctypes.sizeof(mirror)} bytes {ours}")
-
-
-_PROGRESS = ctypes.CFUNCTYPE(None, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
-                             ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p)
-_POLL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
-_DP = ctypes.POINTER(ctypes.c_double)
-
-
 def _bind(path):
-    lib = ctypes.CDLL(str(path))
-    _check_layouts(lib)
-    lib.stanli_model_opts_init.argtypes = [ctypes.POINTER(_ModelOpts)]
-    lib.stanli_model_new_with_opts.restype = ctypes.c_void_p
-    lib.stanli_model_new_with_opts.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_ModelOpts),
-                                               ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_model_free.argtypes = [ctypes.c_void_p]
-    lib.stanli_n_unconstrained.restype = ctypes.c_int64
-    lib.stanli_n_unconstrained.argtypes = [ctypes.c_void_p]
-    lib.stanli_n_constrained.restype = ctypes.c_int64
-    lib.stanli_n_constrained.argtypes = [ctypes.c_void_p]
-    lib.stanli_wa_n_columns.restype = ctypes.c_int64
-    lib.stanli_wa_n_columns.argtypes = [ctypes.c_void_p]
-    lib.stanli_grad.restype = ctypes.c_int
-    lib.stanli_grad.argtypes = [ctypes.c_void_p, _DP, _DP, _DP]
-    lib.stanli_sample_opts_init.argtypes = [ctypes.POINTER(_SampleOpts)]
-    lib.stanli_n_stored_draws.restype = ctypes.c_int64
-    lib.stanli_n_stored_draws.argtypes = [ctypes.POINTER(_SampleOpts)]
-    lib.stanli_metric_opts_init.argtypes = [ctypes.POINTER(_MetricOpts)]
-    lib.stanli_sample_multi_metric.restype = ctypes.c_int
-    lib.stanli_sample_multi_metric.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(_SampleOpts), ctypes.POINTER(_MetricOpts), ctypes.c_int,
-        _DP, _DP, _DP, _PROGRESS, ctypes.c_void_p, _POLL, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(_SampleReport), ctypes.c_char_p, ctypes.c_size_t]
-    lib.stanli_build_id.restype = ctypes.c_char_p
-    lib.stanli_abi_version.restype = ctypes.c_int
+    lib = _abi.bind(ctypes.CDLL(str(path)))
+    _abi.check_layouts(lib)
     return lib
 
 
 def _model(lib, mir, data, seed):
-    opts = _ModelOpts()
+    opts = _abi.stanli_model_opts()
     lib.stanli_model_opts_init(ctypes.byref(opts))
     opts.seed, opts.threads_per_chain = seed, 1
     opts.allow_interpreter = 1
@@ -162,13 +83,13 @@ def _model(lib, mir, data, seed):
 
 def _sample(lib, handle, seed, warmup, draws, init_radius=DEFAULT_INIT_RADIUS):
     n = lib.stanli_n_unconstrained(handle)
-    opts = _SampleOpts()
+    opts = _abi.stanli_sample_opts()
     lib.stanli_sample_opts_init(ctypes.byref(opts))
     opts.seed, opts.chains, opts.chain_id, opts.num_threads = seed, 1, 1, 1
     opts.init_radius = init_radius
     opts.warmup, opts.samples, opts.thin = warmup, draws, 1
     opts.delta, opts.max_depth, opts.save_warmup = DELTA, MAX_DEPTH, 1
-    metric = _MetricOpts()
+    metric = _abi.stanli_metric_opts()
     lib.stanli_metric_opts_init(ctypes.byref(metric))
     rows = lib.stanli_n_stored_draws(ctypes.byref(opts))
     chain = (ctypes.c_double * (rows * n))()
@@ -179,12 +100,14 @@ def _sample(lib, handle, seed, warmup, draws, init_radius=DEFAULT_INIT_RADIUS):
     values = None
     if 0 < rows * width <= MAX_VALUE_DOUBLES:
         values = (ctypes.c_double * (rows * width))()
-    reports = (_SampleReport * 1)()
+    reports = (_abi.stanli_sample_report * 1)()
     err = ctypes.create_string_buffer(ERR_LEN)
     interrupted = ctypes.c_int(0)
     failed = lib.stanli_sample_multi_metric(
-        handle, ctypes.byref(opts), ctypes.byref(metric), 0, chain, stats, values,
-        _PROGRESS(), None, _POLL(), None, ctypes.byref(interrupted), reports, err, ERR_LEN)
+        handle, ctypes.byref(opts), ctypes.byref(metric), 0, chain, stats,
+        values, _abi.stanli_sample_progress_cb(), None,
+        _abi.stanli_sample_poll_cb(), None, ctypes.byref(interrupted),
+        reports, err, ERR_LEN)
     if failed:
         raise RuntimeError("sampling failed: " + err.value.decode(errors="replace"))
     return n, rows, chain, stats, reports[0]
