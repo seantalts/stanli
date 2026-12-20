@@ -35,13 +35,19 @@
  (modules stanli_pipeline_tests)
  (libraries stanli_native_compiler middle))
 
+(rule
+ (target stanc_version.ml)
+ (action
+  (with-stdout-to
+   %{target}
+   (echo "let version = \"%{version:stanc}\"\n"))))
+
 (executable
  (name stanli_compiler_cli)
- (modules stanli_compiler_cli)
+ (modules stanli_compiler_cli stanc_version)
  (libraries
   fmt
   yojson
   frontend
-  driver
   stan_math_signatures
   stanli_native_compiler))

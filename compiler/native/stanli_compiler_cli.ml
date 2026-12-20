@@ -55,7 +55,10 @@ let () =
       | Some _ -> raise (Arg.Bad "expected exactly one Stan source file"))
     usage;
   if !print_version then (
-    Printf.printf "%s (%s)\n" Driver.Entry.version Sys.os_type;
+    let version =
+      if String.equal Stanc_version.version "" then "stanc3"
+      else "stanc3 " ^ Stanc_version.version in
+    Printf.printf "%s (%s)\n" version Sys.os_type;
     exit 0);
   if !dump_stan_math_signatures then (
     Stan_math_signatures.pretty_print_all_math_sigs Format.std_formatter ();
