@@ -9,11 +9,13 @@
 // program seeded with those adjoints. test_novar_p3 checks the op against
 // Stan Math's own solver.
 #include "callback_var_oracle.hpp"
+#include "env_helpers.hpp"
 #include "expect.hpp"
 #include "stanlir_census.hpp"
 
 #include <stanli/callback_runner.hpp>
 #include <stanli/compile.hpp>
+#include <stanli/message_sink.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 
@@ -349,6 +351,96 @@ void check_cvodes_empty_theta() {
               std::fabs(lp_val - want) <= 1e-6);
 }
 
+// Adjoint callback caching must stay off when the callback has observable
+// effects (e.g. print()), so native/JIT emits the exact same print count and
+// results as the interpreter.
+void check_print_effect_parity(const Site& s) {
+  const OdeAdjointSpec& base_spec =
+      *static_cast<const OdeAdjointSpec*>(s.site->udata.get());
+  auto make_print_prog = [&](bool has_effect) {
+    auto mod = std::make_shared<ir::Module>(*base_spec.prog->module);
+    const uint32_t msg_id = static_cast<uint32_t>(mod->messages.size());
+    mod->messages.push_back("rhs_tick");
+    ir::Op print_op;
+    print_op.kind = ir::OpKind::Print;
+    print_op.aux = msg_id;
+    print_op.flags = ir::kEffect;
+    const ir::OpId oi = mod->add_op(print_op);
+    if (base_spec.prog->plain_fn != ir::kNone) {
+      auto& ops =
+          mod->region(mod->functions[base_spec.prog->plain_fn].body).ops;
+      ops.insert(ops.begin(), oi);
+    }
+    if (base_spec.prog->ad.fwd_fn != ir::kNone) {
+      auto& ops =
+          mod->region(mod->functions[base_spec.prog->ad.fwd_fn].body).ops;
+      ops.insert(ops.begin(), oi);
+    }
+    auto prog = std::make_shared<ir::StanLirProgram>(*base_spec.prog);
+    prog->module = std::move(mod);
+    prog->has_effect = has_effect;
+    prog->native_code.reset();
+    return prog;
+  };
+  auto count_lines = [](const std::string& text) {
+    size_t n = 0;
+    for (char c : text)
+      if (c == '\n') ++n;
+    return n;
+  };
+
+  auto run_with_prog = [&](std::shared_ptr<ir::StanLirProgram> prog,
+                           bool disable_jit, Run& out_run) {
+    SavedEnv guard({"STANLI_DISABLE_JIT"});
+    if (disable_jit)
+      test_setenv("STANLI_DISABLE_JIT", "1");
+    else
+      test_unsetenv("STANLI_DISABLE_JIT");
+    OdeAdjointSpec spec = base_spec;
+    spec.prog = std::move(prog);
+    ir::KernelSite fake_site = *s.site;
+    fake_site.udata = std::make_shared<OdeAdjointSpec>(spec);
+    Site ps{&fake_site, s.kernel, s.shape};
+    Inputs in{{1.0, 0.25}, {0.0}, {0.25, 0.5, 0.8}, {0.4, 0.3}};
+    std::vector<double> weights(in.y0.size() * in.ts.size(), 0.5);
+    MessageQueue queue;
+    std::unique_ptr<KernelState> state(ps.kernel->make_state(ps.shape));
+    {
+      ScopedThreadMessageQueue q_guard(&queue);
+      out_run = run(ps, in, weights, state.get());
+    }
+    return queue.take();
+  };
+
+  Run native_run, interp_run, cached_run;
+  const std::string native_prints = run_with_prog(
+      make_print_prog(/*has_effect=*/true), /*disable_jit=*/false, native_run);
+  const std::string interp_prints = run_with_prog(
+      make_print_prog(/*has_effect=*/true), /*disable_jit=*/true, interp_run);
+  const std::string cached_prints = run_with_prog(
+      make_print_prog(/*has_effect=*/false), /*disable_jit=*/false, cached_run);
+
+  expect_true("print effect native no error: " + native_run.error,
+              native_run.error.empty());
+  expect_true("print effect interp no error: " + interp_run.error,
+              interp_run.error.empty());
+  expect_true("print effect cached no error: " + cached_run.error,
+              cached_run.error.empty());
+  const size_t n_native = count_lines(native_prints);
+  const size_t n_interp = count_lines(interp_prints);
+  const size_t n_cached = count_lines(cached_prints);
+  expect_true("print effect emits prints", n_interp > 0);
+  expect_true("print effect disables cache", n_native > n_cached);
+  expect_eq("print effect native vs interp count", (double)n_native,
+            (double)n_interp);
+  expect_true("print effect solution bits",
+              same_bits_all(native_run.value, interp_run.value));
+  for (int k = 0; k < 4; ++k)
+    expect_true(
+        "print effect adjoint bits of input " + std::to_string(k),
+        same_bits_all(native_run.adj[(size_t)k], interp_run.adj[(size_t)k]));
+}
+
 }  // namespace
 
 int main() {
@@ -367,6 +459,7 @@ int main() {
   s.shape = ir::kernel_shape(*s.site);
   check_direct(s);
   check_vjp(s);
+  check_print_effect_parity(s);
   check_cvodes_empty_theta();
   return finish("test_ode_adjoint_direct");
 }

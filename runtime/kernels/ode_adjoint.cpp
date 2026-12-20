@@ -528,15 +528,17 @@ class DirectAdjoint {
   }
   // (-yB)^T d f / d in at (t, y): cb_.grad. Caches the full VJP for identical
   // bitwise (t, y, yB), and reuses the forward tape for identical bitwise
-  // (t, y) across consecutive cv_rhs_adj / cv_quad_rhs_adj calls.
+  // (t, y) across consecutive cv_rhs_adj / cv_quad_rhs_adj calls. Disabled
+  // when the callback has observable effects (e.g. print) so every call runs.
   void sweep_cached(double t, const double* y, const double* yB) {
-    const bool same_ty = (vjp_cache_valid_ || vjp_fwd_valid_) &&
+    const bool allow_cache = !spec_->prog->has_effect;
+    const bool same_ty = allow_cache && (vjp_cache_valid_ || vjp_fwd_valid_) &&
                          bits_equal(t, vjp_t_) &&
                          doubles_bits_equal(y, vjp_y_.data(), S_);
-    if (vjp_cache_valid_ && same_ty &&
+    if (allow_cache && vjp_cache_valid_ && same_ty &&
         doubles_bits_equal(yB, vjp_yB_.data(), S_))
       return;
-    const bool reuse_fwd = vjp_fwd_valid_ && same_ty;
+    const bool reuse_fwd = allow_cache && vjp_fwd_valid_ && same_ty;
     for (int64_t i = 0; i < S_; ++i) seed_[(size_t)i] = -yB[i];
     const ir::CallbackLayout& L = spec_->prog->callback;
     const double* inputs[4] = {&t, y, nullptr, nullptr};
@@ -545,7 +547,7 @@ class DirectAdjoint {
     if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
     if (CallbackRunner::call_vjp_flat(fast_cb_, inputs, seed_.data(),
                                       cb_.grad.data(), cb_, reuse_fwd)) {
-      vjp_fwd_valid_ = true;
+      vjp_fwd_valid_ = allow_cache;
     } else {
       cb_.in[0] = t;
       std::copy(y, y + S_, cb_.in.begin() + 1);
@@ -553,10 +555,14 @@ class DirectAdjoint {
       cb_.backward(seed_.data(), cb_.grad.data());
       vjp_fwd_valid_ = false;
     }
-    vjp_t_ = t;
-    if (!same_ty) doubles_copy(vjp_y_.data(), y, S_);
-    doubles_copy(vjp_yB_.data(), yB, S_);
-    vjp_cache_valid_ = true;
+    if (allow_cache) {
+      vjp_t_ = t;
+      if (!same_ty) doubles_copy(vjp_y_.data(), y, S_);
+      doubles_copy(vjp_yB_.data(), yB, S_);
+      vjp_cache_valid_ = true;
+    } else {
+      vjp_cache_valid_ = false;
+    }
   }
 
   template <typename Fn>
