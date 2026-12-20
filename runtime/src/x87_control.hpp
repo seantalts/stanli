@@ -23,7 +23,7 @@ class X87ControlWord {
   }
 
  private:
-  unsigned short word_ = 0;
+  [[maybe_unused]] unsigned short word_ = 0;
 };
 
 }  // namespace detail

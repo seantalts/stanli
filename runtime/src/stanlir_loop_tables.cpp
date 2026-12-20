@@ -133,7 +133,7 @@ class Recorder {
  public:
   Recorder(Module& m, uint32_t fn, const PassOptions& opt,
            const LoopTableOptions& topt, PassStats* st)
-      : m_(m), fn_(fn), opt_(opt), st_(st) {
+      : m_(m), fn_(fn), st_(st) {
     data_ = opt.data_ptr;
     data_size_ = opt.data_size;
     if (!data_ && !m.data_pool.empty()) {
@@ -1265,7 +1265,6 @@ class Recorder {
   // `rm`, and the constants to `entry` (the start of the function).
   OpId emit(RecPlan& p, Remap& rm, vector<OpId>& entry) {
     const Op fo = m_.op(p.nest);
-    const size_t S = p.shapes.size();
     const int64_t N = (int64_t)p.shape.size();
     const auto constant = [&](Type t, const double* x) {
       const auto c = new_const(m_, t, x);
@@ -1542,7 +1541,6 @@ class Recorder {
 
   Module& m_;
   uint32_t fn_;
-  const PassOptions& opt_;
   PassStats* st_;
   const double* data_ = nullptr;
   int64_t data_size_ = 0;
@@ -2171,7 +2169,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       const ValueId start = get_trip_start(L, *first);
       replace[oi.v] =
           add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true};
+      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true, {}, 0, 0};
     } else {
       const ValueId h = add_value(m, ht);
       before.push_back(
@@ -2179,7 +2177,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       const ValueId start = get_trip_start(L, *first);
       replace[oi.v] =
           add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true};
+      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true, {}, 0, 0};
     }
     ++n;
   }

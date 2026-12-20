@@ -115,7 +115,7 @@ struct CollectHandler {
   // walnutpie treats a throwing density as logp = -inf, which rejects the
   // point as NUTS does. An error that ends the run cannot leave walnutpie's
   // noexcept wrapper, so it is kept here and thrown after the transition.
-  std::exception_ptr fatal;
+  std::exception_ptr fatal = nullptr;
   void on_logp_exception(const Eigen::VectorXd& /*q*/,
                          const std::exception& e) noexcept {
     if (!fatal && ends_run(e)) fatal = std::current_exception();

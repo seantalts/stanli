@@ -119,6 +119,7 @@ class NormalMeanfield {
                            Eigen::VectorXd(omega_.array().sqrt()));
   }
 
+  NormalMeanfield(const NormalMeanfield&) = default;
   NormalMeanfield& operator=(const NormalMeanfield& rhs) {
     check_size_match("normal_meanfield::operator=", dim_, rhs.dim_);
     mu_ = rhs.mu_;
@@ -282,6 +283,7 @@ class NormalFullrank {
                           Eigen::MatrixXd(L_chol_.array().sqrt()));
   }
 
+  NormalFullrank(const NormalFullrank&) = default;
   NormalFullrank& operator=(const NormalFullrank& rhs) {
     check_size_match("normal_fullrank::operator=", dim_, rhs.dim_);
     mu_ = rhs.mu_;

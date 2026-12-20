@@ -1786,12 +1786,15 @@ struct ColdCtx {
         const bool neg_c = (op.aux & kRuleNegAddend) != 0;
         // An overwriting rule stores 0.0 + its term (a cell that a
         // broadcast operand names keeps the last).
-        const auto put = [ow](const Acc& to, int64_t i, double x) {
+        const auto put = [&](const Acc& to, int64_t i, double x) {
           if (!to.c) return;
-          if (ow)
-            to.c[i] = x;
-          else
-            to(i, x);
+          if constexpr (!kComp) {
+            if (ow) {
+              to.c[i] = x;
+              return;
+            }
+          }
+          to(i, x);
         };
         const double z = ow ? 0.0 : -0.0;
         for (int64_t n = 0, len = L(seed); n < len; ++n) {
@@ -4443,7 +4446,12 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
 #define STANLI_VM_THREADED 1
-  static const void* const dispatch_table[(size_t)VmOp::Count_] = {
+  constexpr size_t kVmOps = (size_t)VmOp::Count_;
+  // Threaded dispatch uses two GNU extensions: label addresses (&&L) and
+  // computed gotos (goto *p). __extension__ marks both as intended, so
+  // -Wpedantic stays quiet; VM_DISPATCH wraps its goto in a statement
+  // expression because __extension__ applies only to an expression.
+  __extension__ static const void* const dispatch_table[kVmOps] = {
       &&L_Halt,
       &&L_FallbackOp,
       &&L_Fail,
@@ -4568,10 +4576,10 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
       &&L_ProfEnter,
       &&L_ProfLeave,
       &&L_ProfTrips};
-#define VM_DISPATCH() goto* dispatch_table[code[pc].op]
+#define VM_DISPATCH() __extension__({ goto* dispatch_table[code[pc].op]; })
 #define VM_CASE(name) \
   L_##name : {        \
-    const VmInst& ins = code[pc++];
+    [[maybe_unused]] const VmInst& ins = code[pc++];
 #define VM_NEXT() \
   VM_DISPATCH();  \
   }
@@ -5816,7 +5824,7 @@ int64_t InterpRunner::n_results() const {
 
 // Inline: a small model's whole evaluation costs a few times this setup,
 // and every caller is in this file.
-inline void InterpRunner::prepare_eval(int32_t mode, bool values_only) {
+inline void InterpRunner::prepare_eval(int32_t /*mode*/, bool values_only) {
   // set_data may have bound other data, or the module's again.
   if (prefill_ && frame_.data != prefill_->data) fill_args();
   frame_.reverse_ready = false;

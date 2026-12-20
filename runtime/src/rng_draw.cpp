@@ -723,7 +723,6 @@ bool interpreted_library_rng(const LibraryRngSpec& spec, const mir::Expr& e,
 
 bool interpreted_rng_call(MirInterp& in, const mir::Expr& e,
                           DataMap::Entry* out, WaRng& rng) {
-  stan::rng_t& g = rng.gen();
   const std::string& f = e.name;
   if (e.kind != mir::Expr::FunApp || e.fn_lib != mir::Expr::Lib::StanLib ||
       e.fn_suffix != mir::FnSuffix::Rng || f.size() < 5)

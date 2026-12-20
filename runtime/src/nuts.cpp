@@ -7,6 +7,7 @@
 #include "initialize.hpp"
 #include "pure_executor_model.hpp"
 #include "pure_nuts.hpp"
+#include "x87_control.hpp"
 
 #include <stan/callbacks/logger.hpp>
 #include <stan/mcmc/stepsize_adapter.hpp>
@@ -596,13 +597,15 @@ std::vector<ChainResult> run_nuts_chains(
   pool.reserve((size_t)threads);
   PoolJoinGuard join_guard{pool, stop, true};
 
+  const auto x87 = detail::X87ControlWord::of_this_thread();
   for (int t = 0; t < threads; ++t) {
     {
       std::lock_guard<std::mutex> lock(progress_mutex);
       ++live_workers;
     }
     try {
-      pool.emplace_back([&] {
+      pool.emplace_back([&, x87] {
+        x87.apply_to_this_thread();
         const ScopedThreadMessageQueue scoped_message_queue(
             parent_message_queue);
         const ParallelChainsScope parallel_chains(threads);

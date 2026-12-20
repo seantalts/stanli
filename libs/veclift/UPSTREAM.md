@@ -9,7 +9,7 @@ Every file here except this one is the same in veclift at the commit
 below, unless a merged stanli PR has changed it since and the export
 described below has not happened yet.
 
-Commit: 32aa190c083475ead5ae84b691d531a60ee233e7
+Commit: c8cd47242b1cba680d92ce92d6436038f641cf86
 
 ## Changing veclift
 

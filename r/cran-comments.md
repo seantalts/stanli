@@ -7,74 +7,83 @@ them again on the tarball that is actually submitted. -->
 This is a new submission.
 
 stanli compiles and samples Stan models without a C++ toolchain. The source
-package builds the Stan Math runtime into `stanli.so`, so the package works
-offline after installation. The bundled `inst/js/stanc.js` (the stanc3 Stan
-compiler) compiles models in QuickJSR, or in V8 when V8 is installed.
+package builds the Stan Math runtime — including the native `veclift` JIT on
+ARM64 and x86-64 (falling back to the bytecode interpreter on other CPUs) —
+into `stanli.so`, so the package works offline after installation. The bundled
+`inst/js/stanc.js` (the stanc3 Stan compiler) compiles models in QuickJSR, or
+in V8 when V8 is installed.
 
 ## Test environments
 
-* macOS 26 (arm64), R 4.6.1, Apple clang 21: `R CMD check --as-cran`.
-* Ubuntu 24.04 (x86_64), R 4.3.3, GCC 13.3: `R CMD check --as-cran`.
-* Not yet run: win-builder (R-release and R-devel), the macOS builder, and
-  the package's own GitHub Actions check of this tarball on Windows.
+* macOS 26 (arm64), R 4.6.1, Apple clang 21.0.0: `R CMD check --as-cran
+  --no-manual` with `STANLI_REQUIRE_RUNTIME=1` (local Mac lacks `pdflatex`),
+  plus strict `-Wall -Wpedantic -Wsign-compare` audit across all 68 staged
+  sources on Apple clang 21.0.0 and Homebrew GCC 16.1.0 (0 errors, 0 warnings).
+* Ubuntu 24.04 (x86_64), R 4.3.3, GCC 13.3.0: serial `R CMD INSTALL`
+  (`MAKEFLAGS=-j1`, R's default `-g -O2`) measured directly on this staged
+  tarball (`652.4 s` / `10:52`, peak RSS `2.62 GiB`).
+* Not yet run on this tarball: 3-OS GitHub Actions `R CMD check --as-cran`
+  (`ubuntu-latest` release/devel, `macos-latest`, `windows-latest` Rtools45),
+  win-builder (R-release and R-devel), and mac-builder.
 
 ## R CMD check results
 
-macOS: 0 errors | 0 warnings | 1 note. Linux: 0 errors | 0 warnings | 5 notes.
+macOS (arm64, `--no-manual`, `STANLI_REQUIRE_RUNTIME=1`): 0 errors | 0 warnings
+| 1 note.
 
 * New submission. `Additional_repositories` lists the r-universe repositories
   of two suggested packages, cmdstanr and nutpieR. The tests use them only
   when they are installed.
-* Installed size (Linux only). With R's default `-g -O2`, `libs/stanli.so` is
-  859 MB, almost all of it debug information; on macOS the installed package
-  is 25.6 MB. The library holds Stan Math's compiled functions and their
-  gradients. `R CMD INSTALL --strip` (`strip --strip-unneeded`) reduces the
-  Linux library to about 20 MB.
-* The other three Linux notes come from the test machine, not the package:
-  suggested packages that were not installed there, "unable to verify current
-  time", and `-mno-omit-leaf-frame-pointer`, which is in Ubuntu's own R
-  compile flags.
+* Installed size. On macOS arm64 the installed package is 16.9 MB
+  (`libs/` 13.7 MB, `js/` 2.6 MB). On Linux with R's default `-g -O2`,
+  unstripped `libs/stanli.so` is 566 MB (almost all debug information from
+  `-g`; down from 859 MB previously), and `R CMD INSTALL --strip`
+  (`strip --strip-unneeded`) reduces `libs/stanli.so` to ~12 MB (including the
+  built-in native `veclift` JIT).
 
 ## Notes on the package
 
-* Build cost. A serial install on Linux with GCC 13.3 and `-g -O2` took
-  1,191 s on a 32-core x86_64 machine; rstanarm 2.32.2 took 721 s on the
-  same machine with the same flags. The package compiles 114 C++ and 6 C
-  sources. The largest compiler process used 3.12 GiB, less than rstanarm's
-  largest (3.38 GiB), and the link 1.88 GiB with GNU ld. With `make -j12`
-  the install took 145 s.
+* Source package size. The staged tarball is 2.91 MB (2,909,046 bytes, 1,471
+  files, longest path 88 characters), including the 25-file native `veclift`
+  JIT library and bundled `inst/js/stanc.js` (2.77 MB / 2,772,499 bytes).
+* Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
+  directly to CRAN's `RcppEigen` (`>= 0.3.4.0.0`) with 0 bundled Eigen
+  headers (only Stan Math's single wrapper header
+  `src/include/stan/math/prim/fun/Eigen.hpp`). None of the runtime translation
+  units include `stan/math/rev/`.
+* Build cost. On Linux x86_64 (32-core, GCC 13.3.0, R's default `-g -O2`), a
+  serial install (`MAKEFLAGS=-j1`) of this staged tarball took 652.4 s (10:52)
+  — 69 s faster than rstanarm 2.32.2 (721 s) on the same machine with the same
+  flags. Peak compiler RSS was 2.62 GiB (`2,744,288 kB`, well below
+  rstanarm's 3.38 GiB). The staged package compiles 62 C++ (unity-bundled) and
+  6 C sources (68 total). On macOS arm64 (Apple clang 21.0.0), `R CMD check`
+  installed the package in 37 s wall time at `-j12`.
+* Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, all 68 staged C/C++
+  sources compile with 0 errors and 0 warnings on both Apple clang 21.0.0 and
+  GCC 16.1.0 (and all `veclift` and `jit_*` sources also pass
+  `-Wall -Wextra -Wpedantic` cleanly on arm64 with `-flto` and on x86-64).
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
-  ships, so `src/include/` holds the pinned Stan Math and Stan headers that its
-  sources include. It also holds the Eigen headers from the copy that Stan
-  Math pins, not RcppEigen's: in the Eigen 5.0.1 release, `setZero()` fills
-  matrices of Stan's autodiff type with `memset`, which leaves them invalid,
-  and Stan Math's copy of Eigen has a patch for this. The staged copy of
-  Eigen's `DisableStupidWarnings.h` has its diagnostic-suppressing pragmas
-  commented out, as RcppEigen's has. As with RcppEigen, GCC prints
-  `-Wignored-attributes` warnings from Eigen's SSE headers during the
-  install.
+  ships, so `src/include/` holds the pinned Stan Math (946 files), Stan (41
+  files), and RapidJSON (24 files) headers that its sources include.
 * Licenses of bundled code. The package's own code is BSD 3-Clause, and
-  `License: BSD_3_clause + file LICENSE` covers it. As in RcppEigen, a
-  `Copyright` field points to `inst/COPYRIGHTS`. That file lists, for each
-  bundled library, its copyright holders, license and license text in
-  `inst/licenses/`. The Eigen headers are under the MPL 2.0, which applies to
-  each file and allows them in a larger work under other terms. A few of
-  them carry third-party code under Apache 2.0, BSD, MINPACK and other
-  permissive notices, and `inst/COPYRIGHTS` names each of these files. It
-  also names the Eigen files that Stan Math's copy and this package change.
-  `Authors@R` lists Eigen's two main authors, Gael Guennebaud and Benoit
-  Jacob, as copyright holders, and one entry for the other Eigen
-  contributors, whom `inst/COPYRIGHTS` names.
-* `inst/js/stanc.js` is JavaScript that js_of_ocaml generated from the OCaml
-  source of stanc3, the Stan compiler, as StanHeaders' `stanc.js` is.
-  `inst/js/stanc.js.src` records the stanc3 repository and revision, the
+  `License: BSD_3_clause + file LICENSE` covers it. A `Copyright` field points
+  to `inst/COPYRIGHTS`, which lists the copyright holders, licenses, and
+  license texts in `inst/licenses/` for the bundled Stan Math, Stan,
+  RapidJSON, SUNDIALS, and walnutpie code.
+* `inst/js/stanc.js` (2.77 MB) is JavaScript that js_of_ocaml generated from
+  the OCaml source of stanc3, the Stan compiler, as StanHeaders' `stanc.js`
+  is. `inst/js/stanc.js.src` records the stanc3 repository and revision, the
   OCaml, dune and js_of_ocaml versions, and the file's SHA-256. The README
   section "Bundled compiler" describes how to rebuild it.
-* Nothing is downloaded at installation or at load. `stanli_install()`
-  downloads an optional faster runtime (a compiled library from the package's
-  GitHub releases) only when the user calls it.
-* Linking. SUNDIALS comes from StanHeaders (`lib/libStanHeaders.a`, or
-  `StanHeaders.dll` on Windows, as rstan's models link it), TBB from
-  RcppParallel and Boost from BH.
+* Nothing is downloaded at installation or at load. Because the CRAN build
+  already includes the full native `veclift` JIT offline, `stanli_install()`
+  is only an optional upgrade (triggered explicitly by the user) to the
+  prebuilt runtime with embedded native `stanc3` and, on Apple silicon Macs,
+  Apple Accelerate BLAS.
+* Linking. `LinkingTo: BH (>= 1.87.0-1), RcppEigen (>= 0.3.4.0.0),
+  RcppParallel (>= 6.2.0), StanHeaders (>= 2.32.5)`. SUNDIALS comes from
+  StanHeaders (`lib/libStanHeaders.a`, or `StanHeaders.dll` on Windows, as
+  rstan's models link it), Eigen from RcppEigen, TBB from RcppParallel, and
+  Boost from BH.
 * `SystemRequirements: C++20`: one bundled header library (walnutpie) uses
   concepts.

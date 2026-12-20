@@ -1059,9 +1059,8 @@ void FoldEvaluator::layout(const vector<OpId>& ops) {
   m_.n_vals = n;
 }
 
-int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
+int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
                    const PassOptions& opt, PassStats* st) {
-  const FnInfo& I = C.info(false);
   const double* data = opt.data_ptr;
   int64_t data_size = opt.data_size;
   if (!data && !m.data_pool.empty()) {

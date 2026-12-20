@@ -6,10 +6,12 @@
 # directory, the way torch fetches libtorch.
 #
 # The CRAN source package also compiles the runtime into the package itself,
-# with the JIT on ARM64 and x86-64 and the interpreter alone on other CPUs.
-# That built-in runtime is used when no runtime file is found, so the package
-# works with nothing downloaded; stanli_install() then fetches the prebuilt
-# runtime as an optional upgrade, which the next session loads instead.
+# with the native veclift JIT on ARM64 and x86-64 and the interpreter alone on
+# other CPUs. That built-in runtime is used when no runtime file is found, so
+# the package works offline with nothing downloaded. stanli_install() then
+# fetches the prebuilt runtime as an optional upgrade, which the next session
+# loads instead: it embeds the native stanc3 compiler and, on Apple silicon
+# Macs, uses Apple Accelerate for BLAS.
 #
 # Nothing is downloaded without being asked. stanli_install() is
 # explicit. In a build without a built-in runtime, everything else fails
@@ -20,7 +22,7 @@
 # and a default of "latest" would silently pair a pinned binding with a runtime
 # that has moved. The release workflow asserts this equals the tag being cut,
 # so bumping one without the other fails there rather than at a user's install.
-stanli_runtime_release <- "v0.39.0"
+stanli_runtime_release <- "v0.40.0"
 
 runtime_filename <- function() {
   switch(Sys.info()[["sysname"]],
@@ -137,9 +139,13 @@ stanli_runtime_info <- function() {
 #' compressed archive of about 10 to 20 MB, which unpacks to a library of
 #' about 25 to 50 MB, depending on the platform.
 #'
-#' The CRAN build of stanli has a runtime built in and works without this
-#' step; there the download is an optional upgrade to the prebuilt runtime.
-#' R sessions started after the download use it. [stanli_runtime_info()] tells which runtime is in use.
+#' The CRAN build of stanli compiles a runtime into the package, with the
+#' native `veclift` JIT on ARM64 and x86-64, so it works offline without this
+#' step. There the download is an optional upgrade: the prebuilt runtime
+#' also embeds the native `stanc3` compiler, whereas the CRAN build compiles
+#' models with the bundled JavaScript `stanc3` (`inst/js/stanc.js`), and on
+#' Apple silicon Macs it uses Apple Accelerate for BLAS. R sessions started after the
+#' download use it. [stanli_runtime_info()] tells which runtime is in use.
 #'
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its

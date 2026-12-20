@@ -486,6 +486,9 @@ Compiled compile(const Module& m,
           std::fclose(f);
         }
       }
+#else
+      (void)print_times;
+      (void)build_us;
 #endif
     }
     if (wasm) {

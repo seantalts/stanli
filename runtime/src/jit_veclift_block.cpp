@@ -179,6 +179,7 @@ struct BlockGen {
       case K::BinVS:
       case K::BinSV:
       case K::Fma:
+        return I.flag != 4 || e.explicit_fma_ok();
       case K::Cmp:
       case K::Select:
       case K::Copy:

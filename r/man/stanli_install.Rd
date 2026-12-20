@@ -38,7 +38,11 @@ compressed archive of about 10 to 20 MB, which unpacks to a library of
 about 25 to 50 MB, depending on the platform.
 }
 \details{
-The CRAN build of stanli has a runtime built in and works without this
-step; there the download is an optional upgrade to the prebuilt runtime.
-R sessions started after the download use it. [stanli_runtime_info()] tells which runtime is in use.
+The CRAN build of stanli compiles a runtime into the package, with the
+native `veclift` JIT on ARM64 and x86-64, so it works offline without this
+step. There the download is an optional upgrade: the prebuilt runtime
+also embeds the native `stanc3` compiler, whereas the CRAN build compiles
+models with the bundled JavaScript `stanc3` (`inst/js/stanc.js`), and on
+Apple silicon Macs it uses Apple Accelerate for BLAS. R sessions started after the
+download use it. [stanli_runtime_info()] tells which runtime is in use.
 }

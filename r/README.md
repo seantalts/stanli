@@ -12,18 +12,26 @@ install.packages("stanli", repos = "https://seantalts.r-universe.dev")
 # remotes::install_github("seantalts/stanli@*release", subdir = "r")
 ```
 
-Then download the matching prebuilt runtime once per machine (and again after
-upgrading `stanli`):
+These builds load a separately downloaded runtime. Download the matching one
+once per machine (and again after upgrading `stanli`):
 
 ```r
 stanli::stanli_install()
 ```
 
 This downloads the StanLIR runtime, with embedded `stanc3`, Stan Math, the
-native JIT, and Apple Accelerate BLAS on macOS, into
+native JIT, and Apple Accelerate BLAS on Apple silicon Macs, into
 `tools::R_user_dir("stanli", "cache")`. The download is an archive of about
 10–20 MB that unpacks to a library of about 25–50 MB, depending on the platform. To use a locally built runtime, set
 `STANLI_RUNTIME`.
+
+The CRAN source package needs no download. It compiles the runtime into the
+package, including the native `veclift` JIT on ARM64 and x86-64 (on other CPUs
+the bytecode interpreter runs every model), so it works offline. With it,
+`stanli_install()` is an optional upgrade to the prebuilt runtime, which
+embeds the native `stanc3` compiler (the CRAN build compiles models with the
+bundled JavaScript `stanc3` through QuickJSR or V8) and uses Apple Accelerate
+BLAS on Apple silicon Macs. `stanli_runtime_info()` tells which runtime a session uses.
 
 To try unreleased changes from `main`:
 

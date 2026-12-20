@@ -648,7 +648,6 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
   const size_t theta_source = setup.theta_source;
   const size_t y_lanes = setup.y_lanes;
   const size_t num_sens = setup.num_sens;
-  const char* function_name = setup.function_name;
   const double rtol = setup.rtol;
   const double atol = setup.atol;
   const long max_steps = setup.max_steps;
