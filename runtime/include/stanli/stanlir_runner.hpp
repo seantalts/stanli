@@ -138,7 +138,11 @@ class StanLirRunner {
   // Direct function-pointer fast path for steady-state native gradient
   // evaluation once the main JIT group is attached. Empty when unavailable.
   FastGradFn fast_grad() const noexcept;
-  // Rethrows the stored exception after a FastGradFn call returned 1.
+  // Direct function-pointer fast path for steady-state native solver callback
+  // evaluation, hoisted once per solve. Triggers JIT compilation on first use.
+  FastCallbackFn fast_callback();
+  // Rethrows the stored exception after a FastGradFn or FastCallbackFn call
+  // returned 1.
   [[noreturn]] void rethrow_failure();
   // One reverse sweep after forward: out_adj seeds the outputs (null:
   // zero), lp_adj the target. Writes d/d(in) into in_adj (overwrites).

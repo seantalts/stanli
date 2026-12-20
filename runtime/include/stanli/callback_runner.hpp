@@ -19,6 +19,7 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -82,6 +83,150 @@ class CallbackRunner {
   // Counts the forward runs, so that a sweep can tell whether the program's
   // state is still that of the forward it needs.
   uint64_t forwards = 0;
+
+  // Direct function-pointer fast path for steady-state native callbacks,
+  // hoisted once per solve. Empty when unavailable (caller falls back).
+  ir::FastCallbackFn fast() {
+    if (!program_) return ir::FastCallbackFn{};
+    return runner().fast_callback();
+  }
+
+  // Inline flat-pointer value call via a hoisted FastCallbackFn.
+  // Returns true on success; false if `fc` has no plain entry.
+  static inline bool call_values_flat(const ir::FastCallbackFn& fc,
+                                      const ir::CallbackLayout& L, double t,
+                                      const double* y, const double* yp,
+                                      const double* th, const double* xr,
+                                      double* out, CallbackRunner& cb) {
+    if (!fc.has_values()) return false;
+    const double* inputs[5] = {&t, y, nullptr, nullptr, nullptr};
+    size_t n_inputs = 2;
+    if (L.n_yp) inputs[n_inputs++] = yp;
+    if (L.n_theta) inputs[n_inputs++] = th;
+    if (L.n_xr) inputs[n_inputs++] = xr;
+    ir::IrFrame* frame = fc.frame;
+    EvalState* eval = fc.eval;
+    if (frame->exception) [[unlikely]]
+      frame->exception = nullptr;
+    frame->reverse_ready = false;
+    eval->values_only = true;
+    eval->no_reverse = true;
+    eval->wa_rng = nullptr;
+    frame->tape.reset();
+    frame->lp = 0.0;
+    frame->mode = 1;
+    double* vals = fc.vals;
+    for (size_t p = 0; p < fc.n_plain_param_vals && p < n_inputs; ++p) {
+      const auto& pv = fc.plain_param_vals[p];
+      const double* src = inputs[p];
+      double* dst = vals + pv.off;
+      if (pv.len <= 4) {
+        for (int64_t k = 0; k < pv.len; ++k) dst[k] = src[k];
+      } else {
+        std::memcpy(dst, src, static_cast<size_t>(pv.len) * sizeof(double));
+      }
+    }
+    const int32_t rc = fc.plain(frame, fc.base);
+    frame->tape.reset();
+    if (rc != 0) [[unlikely]]
+      cb.runner().rethrow_failure();
+    if (out) {
+      for (size_t r = 0; r < fc.n_plain_result_vals; ++r) {
+        const auto& rv = fc.plain_result_vals[r];
+        const double* src = vals + rv.off;
+        if (rv.len <= 4) {
+          for (int64_t k = 0; k < rv.len; ++k) out[k] = src[k];
+        } else {
+          std::memcpy(out, src, static_cast<size_t>(rv.len) * sizeof(double));
+        }
+        out += rv.len;
+      }
+    }
+    return true;
+  }
+
+  // Inline flat-pointer Jacobian call via a hoisted FastCallbackFn.
+  static inline void call_jac_flat(const ir::FastCallbackFn& fc,
+                                   const ir::JacobianIo& io,
+                                   CallbackRunner& cb) {
+    ir::IrFrame* frame = fc.frame;
+    EvalState* eval = fc.eval;
+    if (frame->exception) [[unlikely]]
+      frame->exception = nullptr;
+    frame->reverse_ready = false;
+    eval->values_only = false;
+    eval->no_reverse = false;
+    eval->wa_rng = nullptr;
+    if (fc.jac(frame, fc.base, &io) != 0) [[unlikely]]
+      cb.runner().rethrow_failure();
+  }
+
+  // Inline flat-pointer VJP call (seeds^T d f / d inputs) via a hoisted
+  // FastCallbackFn, skipping packing and unused output copy. When `reuse_fwd`
+  // is true, reuses the forward values and tape already on `fc.frame`.
+  static inline bool call_vjp_flat(const ir::FastCallbackFn& fc,
+                                   const double* const* inputs,
+                                   const double* seeds, double* grad,
+                                   CallbackRunner& cb, bool reuse_fwd = false) {
+    if (!fc.has_vjp()) return false;
+    ir::IrFrame* frame = fc.frame;
+    EvalState* eval = fc.eval;
+    if (frame->exception) [[unlikely]]
+      frame->exception = nullptr;
+    frame->reverse_ready = false;
+    eval->values_only = false;
+    eval->no_reverse = false;
+    eval->wa_rng = nullptr;
+    if (!reuse_fwd) {
+      frame->tape.reset();
+      frame->lp = 0.0;
+      frame->mode = 0;
+      double* vals = fc.vals;
+      for (size_t p = 0; p < fc.n_param_vals; ++p) {
+        const auto& pv = fc.param_vals[p];
+        const double* src = inputs[p];
+        double* dst = vals + pv.off;
+        if (pv.len <= 4) {
+          for (int64_t k = 0; k < pv.len; ++k) dst[k] = src[k];
+        } else {
+          std::memcpy(dst, src, static_cast<size_t>(pv.len) * sizeof(double));
+        }
+      }
+      if (fc.fwd(frame, fc.base) != 0) [[unlikely]]
+        cb.runner().rethrow_failure();
+    }
+    double* adj = fc.adj;
+    ir::zero_values(adj, fc.adj_zero);
+    frame->tape.rewind_cursors();
+    frame->lp_adj = 0.0;
+    frame->mode = 0;
+    const double* s = seeds;
+    for (size_t r = 0; r < fc.n_result_cells; ++r) {
+      const auto& rc = fc.result_cells[r];
+      if (rc.off >= 0) {
+        double* c = adj + rc.off;
+        for (int64_t k = 0; k < rc.len; ++k) c[k] += s[k];
+      }
+      s += rc.len;
+    }
+    if (fc.bwd(frame, fc.base) != 0) [[unlikely]]
+      cb.runner().rethrow_failure();
+    for (size_t p = 0; p < fc.n_param_cells; ++p) {
+      const auto& pc = fc.param_cells[p];
+      if (pc.off >= 0) {
+        const double* src = adj + pc.off;
+        if (pc.len <= 4) {
+          for (int64_t k = 0; k < pc.len; ++k) grad[k] = src[k];
+        } else {
+          std::memcpy(grad, src, static_cast<size_t>(pc.len) * sizeof(double));
+        }
+      } else {
+        for (int64_t k = 0; k < pc.len; ++k) grad[k] = 0.0;
+      }
+      grad += pc.len;
+    }
+    return true;
+  }
 
   // f, and the Jacobian rows d f / d input, as `io` says. The inputs are
   // t, y, [y',] theta and x_r; theta and x_r are present only when they

@@ -311,11 +311,16 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   const double* x_r = spec.x_r.data();
   CallbackRunner& cb = ws.callback;
   if (!cb) cb.reset(spec.prog);
+  const ir::FastCallbackFn fast_cb = cb.fast();
+  const ir::CallbackLayout& layout = spec.prog->callback;
 
   auto eval_f_plain = [&](double x, double xc) -> double {
     double out = 0.0;
-    run_callback<double>(cb, x, &xc, static_cast<const double*>(nullptr), theta,
-                         x_r, &out);
+    if (!CallbackRunner::call_values_flat(fast_cb, layout, x, &xc, nullptr,
+                                          theta, x_r, &out, cb)) {
+      run_callback<double>(cb, x, &xc, static_cast<const double*>(nullptr),
+                           theta, x_r, &out);
+    }
     return out;
   };
 
@@ -365,7 +370,11 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
         if (!spec.x_r.empty()) inputs[n_inputs++] = x_r;
         double* cols[4] = {nullptr, nullptr, d, nullptr};
         const int64_t stride[4] = {0, 0, static_cast<int64_t>(n_th), 0};
-        cb.jacobian(ir::JacobianIo{inputs, out, cols, stride});
+        const ir::JacobianIo io{inputs, out, cols, stride};
+        if (fast_cb.has_jac())
+          CallbackRunner::call_jac_flat(fast_cb, io, cb);
+        else
+          cb.jacobian(io);
       } else {
         const size_t n_in = static_cast<size_t>(1 + L.n_y + L.n_theta + L.n_xr);
         cb.in.resize(n_in);
