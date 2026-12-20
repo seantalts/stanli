@@ -9052,142 +9052,198 @@ void test_m2_block_fusion_barriers() {
 }
 
 void test_interp_flat_vm_parity() {
-  auto compare_model = [](const std::string& tag, const Model& M,
-                          const std::vector<std::vector<double>>& pts) {
-    InterpRunner r_vm(M.m, M.ad, M.lp, M.wa);
-    std::unique_ptr<InterpRunner> r_jit;
-    std::shared_ptr<const JitRunner> jit_code, jit_lp_code;
-    if (jit_available()) {
-      JitPolicy pol;
-      pol.mode = JitMode::Force;
-      pol.count_runs = true;
-      JitEntries e;
-      if (M.ad.fwdbwd_fn != kNone) {
-        e.fwd = M.ad.fwdbwd_fn;
-      } else {
-        e.fwd = M.ad.fwd_fn;
-        e.bwd = M.ad.bwd_fn;
-      }
-      jit_code = JitRunner::compile(M.m, e, pol, tag);
-      expect_true(tag + " jit compiled", jit_code && jit_code->compiled());
-      JitEntries e_lp;
-      e_lp.fwd = M.lp;
-      jit_lp_code = JitRunner::compile(M.m, e_lp, pol, tag + "_lp");
-      expect_true(tag + " jit lp compiled",
-                  jit_lp_code && jit_lp_code->compiled());
-      r_jit = std::make_unique<InterpRunner>(M.m, M.ad, M.lp, M.wa);
-      r_jit->set_jit(jit_code);
-      r_jit->set_values_jit(jit_lp_code);
-    }
-    for (size_t pi = 0; pi < pts.size(); ++pi) {
-      const auto& pt = pts[pi];
-      const std::string ptag = tag + " pt" + std::to_string(pi);
-      // 1. forward_double
-      [[maybe_unused]] double lp_d_vm = 0.0;
-      std::string err_d_vm, pr_d_vm;
-      int cls_d_vm = 0;
-      r_vm.set_print_sink(&pr_d_vm);
-      try {
-        lp_d_vm = r_vm.forward_double(pt.data());
-      } catch (const FatalError& e) {
-        cls_d_vm = 2;
-        err_d_vm = e.what();
-      } catch (const std::domain_error& e) {
-        cls_d_vm = 1;
-        err_d_vm = e.what();
-      } catch (const std::out_of_range& e) {
-        cls_d_vm = 3;
-        err_d_vm = e.what();
-      }
-      r_vm.set_print_sink(nullptr);
-
-      // 2. gradient (joint FwdBwd or Fwd + Bwd)
-      [[maybe_unused]] double lp_vm = 0.0;
-      std::vector<double> g_vm(pt.size(), 0.0);
-      std::string err_vm, pr_vm;
-      int cls_vm = 0;
-      r_vm.set_print_sink(&pr_vm);
-      try {
-        lp_vm = r_vm.gradient(pt.data(), 1.0, g_vm.data());
-      } catch (const FatalError& e) {
-        cls_vm = 2;
-        err_vm = e.what();
-      } catch (const std::domain_error& e) {
-        cls_vm = 1;
-        err_vm = e.what();
-      } catch (const std::out_of_range& e) {
-        cls_vm = 3;
-        err_vm = e.what();
-      }
-      r_vm.set_print_sink(nullptr);
-      // 3. The JIT when available (both forward_double and gradient).
-      if (r_jit) {
-        double lp_dj = 0.0;
-        std::string err_dj, pr_dj;
-        int cls_dj = 0;
-        r_jit->set_print_sink(&pr_dj);
-        try {
-          lp_dj = r_jit->forward_double(pt.data());
-        } catch (const FatalError& e) {
-          cls_dj = 2;
-          err_dj = e.what();
-        } catch (const std::domain_error& e) {
-          cls_dj = 1;
-          err_dj = e.what();
-        } catch (const std::out_of_range& e) {
-          cls_dj = 3;
-          err_dj = e.what();
-        }
-        r_jit->set_print_sink(nullptr);
-        expect_eq(ptag + " jit fwd_double cls", (int64_t)cls_d_vm,
-                  (int64_t)cls_dj);
-        expect_true(ptag + " jit fwd_double print", pr_d_vm == pr_dj);
-        if (cls_d_vm != 0) {
-          expect_true(ptag + " jit fwd_double msg", err_d_vm == err_dj);
-        } else {
-          expect_true(ptag + " jit fwd_double lp bits",
-                      same_bits(lp_d_vm, lp_dj));
-        }
-
-        double lp_j = 0.0;
-        std::vector<double> g_j(pt.size(), 0.0);
-        std::string err_j, pr_j;
-        int cls_j = 0;
-        r_jit->set_print_sink(&pr_j);
-        try {
-          lp_j = r_jit->gradient(pt.data(), 1.0, g_j.data());
-        } catch (const FatalError& e) {
-          cls_j = 2;
-          err_j = e.what();
-        } catch (const std::domain_error& e) {
-          cls_j = 1;
-          err_j = e.what();
-        } catch (const std::out_of_range& e) {
-          cls_j = 3;
-          err_j = e.what();
-        }
-        r_jit->set_print_sink(nullptr);
-        expect_eq(ptag + " jit grad cls", (int64_t)cls_vm, (int64_t)cls_j);
-        expect_true(ptag + " jit print sink", pr_vm == pr_j);
-        if (cls_vm != 0) {
-          expect_true(ptag + " jit grad msg", err_vm == err_j);
-        } else {
-          expect_true(ptag + " jit grad lp bits", same_bits(lp_vm, lp_j));
-          for (size_t k = 0; k < pt.size(); ++k) {
-            expect_true(ptag + " jit g[" + std::to_string(k) + "] bits",
-                        same_bits(g_vm[k], g_j[k]));
-          }
-        }
-      }
-    }
-    if (r_jit && !pts.empty()) {
-      expect_true(tag + " jit ran gradient without fallback",
-                  jit_code->jit_runs() > 0 && jit_code->interp_runs() == 0);
-      expect_true(
-          tag + " jit ran values without fallback",
-          jit_lp_code->jit_runs() > 0 && jit_lp_code->interp_runs() == 0);
+  struct VmExpect {
+    int cls = 0;  // 0=ok, 1=domain_error, 2=FatalError, 3=out_of_range
+    std::string err_substr;
+    std::string print_prefix;
+    double lp = 0.0;
+    std::vector<double> grad;
+    bool check_bits = false;
+    double tol = 1e-11;
+  };
+  auto check_val = [](const std::string& label, double got, double exp,
+                      bool bits, double tol) {
+    if (std::isnan(exp)) {
+      expect_true(label + " is NaN", std::isnan(got));
+    } else if (std::isinf(exp)) {
+      expect_true(label + " inf match", got == exp);
+    } else if (bits) {
+      expect_true(label + " bits", same_bits(got, exp));
+    } else {
+      expect_true(label + " close",
+                  std::fabs(got - exp) <= tol * (1.0 + std::fabs(exp)));
     }
   };
+  auto compare_model =
+      [&](const std::string& tag, const Model& M,
+          const std::vector<std::vector<double>>& pts,
+          const std::function<VmExpect(const std::vector<double>&)>& oracle) {
+        InterpRunner r_vm(M.m, M.ad, M.lp, M.wa);
+        std::unique_ptr<InterpRunner> r_jit;
+        std::shared_ptr<const JitRunner> jit_code, jit_lp_code;
+        if (jit_available()) {
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          pol.count_runs = true;
+          JitEntries e;
+          if (M.ad.fwdbwd_fn != kNone) {
+            e.fwd = M.ad.fwdbwd_fn;
+          } else {
+            e.fwd = M.ad.fwd_fn;
+            e.bwd = M.ad.bwd_fn;
+          }
+          jit_code = JitRunner::compile(M.m, e, pol, tag);
+          expect_true(tag + " jit compiled", jit_code && jit_code->compiled());
+          JitEntries e_lp;
+          e_lp.fwd = M.lp;
+          jit_lp_code = JitRunner::compile(M.m, e_lp, pol, tag + "_lp");
+          expect_true(tag + " jit lp compiled",
+                      jit_lp_code && jit_lp_code->compiled());
+          r_jit = std::make_unique<InterpRunner>(M.m, M.ad, M.lp, M.wa);
+          r_jit->set_jit(jit_code);
+          r_jit->set_values_jit(jit_lp_code);
+        }
+        for (size_t pi = 0; pi < pts.size(); ++pi) {
+          const auto& pt = pts[pi];
+          const std::string ptag = tag + " pt" + std::to_string(pi);
+          const VmExpect exp = oracle(pt);
+          // 1. forward_double
+          double lp_d_vm = 0.0;
+          std::string err_d_vm, pr_d_vm;
+          int cls_d_vm = 0;
+          r_vm.set_print_sink(&pr_d_vm);
+          try {
+            lp_d_vm = r_vm.forward_double(pt.data());
+          } catch (const FatalError& e) {
+            cls_d_vm = 2;
+            err_d_vm = e.what();
+          } catch (const std::domain_error& e) {
+            cls_d_vm = 1;
+            err_d_vm = e.what();
+          } catch (const std::out_of_range& e) {
+            cls_d_vm = 3;
+            err_d_vm = e.what();
+          }
+          r_vm.set_print_sink(nullptr);
+          expect_eq(ptag + " fwd_double cls", (int64_t)cls_d_vm,
+                    (int64_t)exp.cls);
+          if (exp.print_prefix.empty()) {
+            expect_true(ptag + " fwd_double print empty", pr_d_vm.empty());
+          } else {
+            expect_true(ptag + " fwd_double print prefix",
+                        pr_d_vm.rfind(exp.print_prefix, 0) == 0);
+          }
+          if (exp.cls != 0) {
+            expect_true(ptag + " fwd_double msg",
+                        err_d_vm.find(exp.err_substr) != std::string::npos);
+          } else {
+            check_val(ptag + " fwd_double lp", lp_d_vm, exp.lp, exp.check_bits,
+                      exp.tol);
+          }
+
+          // 2. gradient (joint FwdBwd or Fwd + Bwd)
+          double lp_vm = 0.0;
+          std::vector<double> g_vm(pt.size(), 0.0);
+          std::string err_vm, pr_vm;
+          int cls_vm = 0;
+          r_vm.set_print_sink(&pr_vm);
+          try {
+            lp_vm = r_vm.gradient(pt.data(), 1.0, g_vm.data());
+          } catch (const FatalError& e) {
+            cls_vm = 2;
+            err_vm = e.what();
+          } catch (const std::domain_error& e) {
+            cls_vm = 1;
+            err_vm = e.what();
+          } catch (const std::out_of_range& e) {
+            cls_vm = 3;
+            err_vm = e.what();
+          }
+          r_vm.set_print_sink(nullptr);
+          expect_eq(ptag + " grad cls", (int64_t)cls_vm, (int64_t)exp.cls);
+          expect_true(ptag + " grad print matches fwd_double",
+                      pr_vm == pr_d_vm);
+          if (exp.cls != 0) {
+            expect_true(ptag + " grad msg",
+                        err_vm.find(exp.err_substr) != std::string::npos);
+          } else {
+            check_val(ptag + " grad lp", lp_vm, exp.lp, exp.check_bits,
+                      exp.tol);
+            if (!exp.grad.empty()) {
+              for (size_t k = 0; k < exp.grad.size(); ++k) {
+                check_val(ptag + " grad[" + std::to_string(k) + "]", g_vm[k],
+                          exp.grad[k], exp.check_bits, exp.tol);
+              }
+            }
+          }
+          // 3. The JIT when available (both forward_double and gradient).
+          if (r_jit) {
+            double lp_dj = 0.0;
+            std::string err_dj, pr_dj;
+            int cls_dj = 0;
+            r_jit->set_print_sink(&pr_dj);
+            try {
+              lp_dj = r_jit->forward_double(pt.data());
+            } catch (const FatalError& e) {
+              cls_dj = 2;
+              err_dj = e.what();
+            } catch (const std::domain_error& e) {
+              cls_dj = 1;
+              err_dj = e.what();
+            } catch (const std::out_of_range& e) {
+              cls_dj = 3;
+              err_dj = e.what();
+            }
+            r_jit->set_print_sink(nullptr);
+            expect_eq(ptag + " jit fwd_double cls", (int64_t)cls_d_vm,
+                      (int64_t)cls_dj);
+            expect_true(ptag + " jit fwd_double print", pr_d_vm == pr_dj);
+            if (cls_d_vm != 0) {
+              expect_true(ptag + " jit fwd_double msg", err_d_vm == err_dj);
+            } else {
+              expect_true(ptag + " jit fwd_double lp bits",
+                          same_bits(lp_d_vm, lp_dj));
+            }
+
+            double lp_j = 0.0;
+            std::vector<double> g_j(pt.size(), 0.0);
+            std::string err_j, pr_j;
+            int cls_j = 0;
+            r_jit->set_print_sink(&pr_j);
+            try {
+              lp_j = r_jit->gradient(pt.data(), 1.0, g_j.data());
+            } catch (const FatalError& e) {
+              cls_j = 2;
+              err_j = e.what();
+            } catch (const std::domain_error& e) {
+              cls_j = 1;
+              err_j = e.what();
+            } catch (const std::out_of_range& e) {
+              cls_j = 3;
+              err_j = e.what();
+            }
+            r_jit->set_print_sink(nullptr);
+            expect_eq(ptag + " jit grad cls", (int64_t)cls_vm, (int64_t)cls_j);
+            expect_true(ptag + " jit print sink", pr_vm == pr_j);
+            if (cls_vm != 0) {
+              expect_true(ptag + " jit grad msg", err_vm == err_j);
+            } else {
+              expect_true(ptag + " jit grad lp bits", same_bits(lp_vm, lp_j));
+              for (size_t k = 0; k < pt.size(); ++k) {
+                expect_true(ptag + " jit g[" + std::to_string(k) + "] bits",
+                            same_bits(g_vm[k], g_j[k]));
+              }
+            }
+          }
+        }
+        if (r_jit && !pts.empty()) {
+          expect_true(tag + " jit ran gradient without fallback",
+                      jit_code->jit_runs() > 0 && jit_code->interp_runs() == 0);
+          expect_true(
+              tag + " jit ran values without fallback",
+              jit_lp_code->jit_runs() > 0 && jit_lp_code->interp_runs() == 0);
+        }
+      };
 
   // Case 1: Scalar & vector ops, signed zero, NaN, -inf, FMA, Select, Cmp,
   // Print, Reject, FatalError (both split Fwd/Bwd and joint FwdBwd).
@@ -9235,17 +9291,49 @@ void test_interp_flat_vm_parity() {
         opt);
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
-    compare_model(joint ? "vm_scalar_joint" : "vm_scalar_split", *M,
-                  {
-                      {0.0, -0.0, 0.5},
-                      {-0.0, 0.0, -0.0},
-                      {1.25, -0.75, 2.0},
-                      {-2.5, 0.5, -1.0},
-                      {nan, 1.0, 0.5},
-                      {-inf, 1.0, 0.5},
-                      {1.0, 2.0, -150.0},  // Reject
-                      {1.0, 2.0, 150.0},   // FatalError
-                  });
+    compare_model(
+        joint ? "vm_scalar_joint" : "vm_scalar_split", *M,
+        {
+            {0.0, -0.0, 0.5},
+            {-0.0, 0.0, -0.0},
+            {1.25, -0.75, 2.0},
+            {-2.5, 0.5, -1.0},
+            {nan, 1.0, 0.5},
+            {-inf, 1.0, 0.5},
+            {1.0, 2.0, -150.0},  // Reject
+            {1.0, 2.0, 150.0},   // FatalError
+        },
+        [](const std::vector<double>& pt) -> VmExpect {
+          const double a = pt[0], c = pt[1], d = pt[2];
+          VmExpect ex;
+          ex.print_prefix = "vals=";
+          if (d < -100.0) {
+            ex.cls = 1;
+            ex.err_substr = "vm_reject_test:";
+            return ex;
+          }
+          if (d > 100.0) {
+            ex.cls = 2;
+            ex.err_substr = "vm_fatal_test:";
+            return ex;
+          }
+          const double sq_a = a * a, e_c = std::exp(c);
+          const double lg = std::log1p(std::exp(d));
+          const double il = 1.0 / (1.0 + std::exp(-c));
+          const double f1 = std::fma(a, c, d);
+          const double sel = (a >= c) ? f1 : (-a - e_c);
+          ex.lp = sel + sq_a * (lg + il);
+          if (std::isfinite(a) && std::isfinite(c) && std::isfinite(d)) {
+            const double dlg = 1.0 / (1.0 + std::exp(-d));
+            const double dil = il * (1.0 - il);
+            const double dsel_da = (a >= c) ? c : -1.0;
+            const double dsel_dc = (a >= c) ? a : -e_c;
+            const double dsel_dd = (a >= c) ? 1.0 : 0.0;
+            ex.grad = {dsel_da + 2.0 * a * (lg + il), dsel_dc + sq_a * dil,
+                       dsel_dd + sq_a * dlg};
+          }
+          return ex;
+        });
   }
 
   // Case 2: Control flow: For (0-trip, small, parallel swap, nested, ForBlock
@@ -9309,7 +9397,48 @@ void test_interp_flat_vm_parity() {
     std::vector<double> p2(82, -0.0);
     p2[0] = -0.0;
     p2[1] = 0.0;
-    compare_model(joint ? "vm_ctrl_joint" : "vm_ctrl_split", *M, {p1, p2});
+    compare_model(joint ? "vm_ctrl_joint" : "vm_ctrl_split", *M, {p1, p2},
+                  [](const std::vector<double>& pt) -> VmExpect {
+                    const double x = pt[0], y = pt[1];
+                    double u = x, w = y;
+                    double du_dx = 1.0, du_dy = 0.0, dw_dx = 0.0, dw_dy = 1.0;
+                    for (int k = 0; k < 5; ++k) {
+                      const double nu = w + x;
+                      const double dnu_dx = dw_dx + 1.0, dnu_dy = dw_dy;
+                      const double nw = u * y;
+                      const double dnw_dx = du_dx * y;
+                      const double dnw_dy = du_dy * y + u;
+                      u = nu;
+                      w = nw;
+                      du_dx = dnu_dx;
+                      du_dy = dnu_dy;
+                      dw_dx = dnw_dx;
+                      dw_dy = dnw_dy;
+                    }
+                    double lp = u + w;
+                    std::vector<double> g(pt.size(), 0.0);
+                    g[0] = du_dx + dw_dx;
+                    g[1] = du_dy + dw_dy;
+                    double a = x;
+                    for (int k = 0; k < 3; ++k) a *= y;
+                    lp += a;
+                    g[0] += y * y * y;
+                    g[1] += 3.0 * x * y * y;
+                    for (size_t k = 0; k < 80; ++k) {
+                      const double vk = pt[2 + k];
+                      lp += std::fma(x, vk, y);
+                      g[0] += vk;
+                      g[1] += 1.0;
+                      g[2 + k] += x;
+                    }
+                    for (size_t k = 0; k < 80; ++k) {
+                      const double vk = pt[2 + k];
+                      lp += vk * x;
+                      g[0] += vk;
+                      g[2 + k] += x;
+                    }
+                    return VmExpect{0, "", "", lp, std::move(g), false, 1e-11};
+                  });
   }
 
   // Case 3: Multi-sweep callback_jacobian parity.
@@ -9370,7 +9499,18 @@ void test_interp_flat_vm_parity() {
     expect_true("vm_coalesced_vec saw overlapping Add/Sub slot", saw_overlap);
     std::vector<double> pt(16);
     for (size_t k = 0; k < 16; ++k) pt[k] = 0.25 * (double)k - 1.75;
-    compare_model("vm_coalesced_vec", *M, {pt});
+    compare_model("vm_coalesced_vec", *M, {pt},
+                  [](const std::vector<double>& p) -> VmExpect {
+                    double lp = 0.0;
+                    std::vector<double> g(16, 0.0);
+                    for (size_t k = 0; k < 8; ++k) {
+                      const double s = p[k] + p[8 + k];
+                      const double d = s - p[8 + k];
+                      lp += d + p[k];
+                      g[k] = 2.0;
+                    }
+                    return VmExpect{0, "", "", lp, std::move(g), false, 1e-12};
+                  });
   }
 
   // Case 5: 9-nested-loop reject-then-retry with different bounds on the same
@@ -9408,7 +9548,17 @@ void test_interp_flat_vm_parity() {
     // bound=2 (2^9=512 inner iterations), then 0-trip bound=0, on the same
     // runner!
     compare_model("vm_nest9_reject_retry", *M,
-                  {{-1.0, 1.0}, {0.5, 2.0}, {1.25, 0.0}, {0.75, 1.0}});
+                  {{-1.0, 1.0}, {0.5, 2.0}, {1.25, 0.0}, {0.75, 1.0}},
+                  [](const std::vector<double>& p) -> VmExpect {
+                    const double x = p[0];
+                    const int64_t bound = (int64_t)p[1];
+                    if (bound > 0 && x < 0.0)
+                      return VmExpect{1, "vm_nest9_reject"};
+                    const double reps = bound > 0 ? std::pow(bound, 9) : 0.0;
+                    return VmExpect{
+                        0,     "",   "", reps * x * x, {reps * 2.0 * x, 0.0},
+                        false, 1e-12};
+                  });
   }
 
   // Case 6: set_data(nullptr) throws "StanLIR: no data bound" identically in
@@ -9523,7 +9673,38 @@ void test_interp_flat_vm_parity() {
     ok2[0] = -0.15;
     ok2[2] = 10.0;
     compare_model("vm_block_comp_checkidx", *M,
-                  {ok1, bad_idx, bad_after_tape, ok2});
+                  {ok1, bad_idx, bad_after_tape, ok2},
+                  [](const std::vector<double>& p) -> VmExpect {
+                    const double x = p[0], y = p[1];
+                    const int64_t idx = (int64_t)p[2];
+                    if (idx < 1 || idx > 260) return VmExpect{3, "vm_idx"};
+                    if (x < -10.0) return VmExpect{1, "vm_after_tape_reject"};
+                    std::vector<double> g(p.size(), 0.0);
+                    double lp = p[3 + (size_t)(idx - 1)] * x;
+                    g[0] += p[3 + (size_t)(idx - 1)];
+                    g[3 + (size_t)(idx - 1)] += x;
+                    for (size_t k = 0; k < 260; ++k) {
+                      const double vk = p[3 + k];
+                      lp += std::fma(x, vk, y);
+                      g[0] += vk;
+                      g[1] += 1.0;
+                      g[3 + k] += x;
+                    }
+                    for (size_t k = 0; k < 260; ++k) {
+                      const double vk = p[3 + k];
+                      if (vk > 0.0) {
+                        const double e = std::exp(vk * x);
+                        lp += e;
+                        g[0] += vk * e;
+                        g[3 + k] += x * e;
+                      } else {
+                        lp += vk * y;
+                        g[1] += vk;
+                        g[3 + k] += y;
+                      }
+                    }
+                    return VmExpect{0, "", "", lp, std::move(g), false, 1e-11};
+                  });
   }
 
   // Case 8: True parallel-swap carried loop directly yielding (w, u) in
@@ -9542,7 +9723,11 @@ void test_interp_flat_vm_parity() {
       b.target_add(
           b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, sw[0], c3), sw[1]));
     });
-    compare_model("vm_direct_parallel_swap", *M, {{1.5, -2.25}, {0.0, -0.0}});
+    compare_model("vm_direct_parallel_swap", *M, {{1.5, -2.25}, {0.0, -0.0}},
+                  [](const std::vector<double>& p) -> VmExpect {
+                    return VmExpect{0,          "",    "",   3.0 * p[1] + p[0],
+                                    {1.0, 3.0}, false, 1e-12};
+                  });
     // Analytical ground truth: 3 swaps of (u0, w0) -> (w0, u0), lp = 3*w0 + u0.
     InterpRunner r_sw(M->m, M->ad, M->lp);
     const double pt_sw[2] = {1.5, -2.25};
@@ -9855,8 +10040,25 @@ void test_interp_flat_vm_parity() {
       ValueId init = b.param(Type::scalar());
       ValueId zero = b.constant(0.0);
       b.target_add(init);
+      std::vector<int64_t> seen_trips;
+      KernelSite cs = site_of(
+          [](KernelCtx& c) {
+            auto* seen =
+                static_cast<std::vector<int64_t>*>(const_cast<void*>(c.udata));
+            seen->push_back((int64_t)c.in[0].data[0]);
+            c.out.data[0] = c.in[1].data[0];
+          },
+          nullptr, 2);
+      cs.udata = std::shared_ptr<const void>(&seen_trips, [](const void*) {});
+      cs.in_len[0] = 1;
+      cs.in_len[1] = 1;
+      cs.out_len = 1;
+      const uint32_t csite = b.add_site(cs);
       b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId v = b.call_kernel(
+                       csite, {b.cast(CastOp::ToF64, iv), b.extract(arr, {iv})},
+                       {Type::scalar()})[0];
                    ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(2));
                    b.if_else(
                        bad,
@@ -9865,7 +10067,6 @@ void test_interp_flat_vm_parity() {
                          return std::vector<ValueId>{};
                        },
                        [&] { return std::vector<ValueId>{}; });
-                   ValueId v = b.extract(arr, {iv});
                    for (int k = 0; k < 1100; ++k)
                      v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
@@ -9877,9 +10078,6 @@ void test_interp_flat_vm_parity() {
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);
-      // init=1e16, arr[0]=-1e16, arr[1]=1.0, arr[2]=1e9: frame.lp == 1.0
-      // uniquely verifies trips 0 and 1 each committed once and trip 2
-      // rejected before target_add.
       std::vector<double> cpt(65, 0.0);
       cpt[0] = -1e16;
       cpt[1] = 1.0;
@@ -9894,6 +10092,8 @@ void test_interp_flat_vm_parity() {
       expect_true("chunk_reduce_64_reject threw domain_error", threw);
       expect_true("chunk_reduce_64_reject frame.lp == 1.0",
                   same_bits(cr.frame().lp, 1.0));
+      expect_true("chunk_reduce_64_reject body ran once per trip 0..2",
+                  seen_trips == (std::vector<int64_t>{0, 1, 2}));
     }
 
     // 12d. Combine-overflow fallback: site 1 has finite chunk sum 1.5*H which
