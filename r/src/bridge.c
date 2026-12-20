@@ -389,7 +389,8 @@ SEXP stanli_bridge_load(SEXP path) {
     return load_failed(msg);
   }
   BIND_REQUIRED(n_field_layouts)
-  BIND_REQUIRED(field_layouts) {
+  BIND_REQUIRED(field_layouts)
+  BIND_OPTIONAL(pathfinder_init_opts_init) {
     const char* bad = layout_mismatch();
     if (bad != NULL) {
       char msg[768];
