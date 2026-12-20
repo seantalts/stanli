@@ -7517,6 +7517,18 @@ Val Lowerer::extrema(const mir::Expr& e, const mir::ExtremaCall& call) {
     return known_scalar(
         reduce_row_value(op, law, 0, a.kv.data(), (int64_t)a.kv.size()),
         integer);
+  // Two-element real extrema with law == 0 match extremum_value and its
+  // pullback bitwise via ordered Cmp + Select (first wins on ties or NaN),
+  // avoiding a CallKernel and keeping callbacks eligible for direct_rk.
+  if (!integer && law == 0 && a.len == 2) {
+    const ValueId av = materialize(a);
+    const ValueId x0 = b_.extract(av, {b_.constant_i32(0)});
+    const ValueId x1 = b_.extract(av, {b_.constant_i32(1)});
+    const ValueId cond = b_.cmp(maximum ? CmpOp::Gt : CmpOp::Lt, x1, x0);
+    Val r;
+    r.v = b_.select(cond, x1, x0);
+    return r;
+  }
   Val r;
   r.is_int = integer;
   r.v = b_.reduce_extremum(op, materialize(a), law);

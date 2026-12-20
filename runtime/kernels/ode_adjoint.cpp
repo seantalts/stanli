@@ -138,6 +138,9 @@ class DirectAdjoint {
     ts_.assign(ts, ts + N);
     theta_.assign(theta, theta + P);
     if (!cb_) cb_.reset(spec.prog);
+    fast_cb_ = cb_.fast();
+    vjp_cache_valid_ = false;
+    vjp_fwd_valid_ = false;
     n_in_ = 1 + L.n_y + L.n_theta + L.n_xr;
     cb_.in.assign((size_t)n_in_, 0.0);
     for (int64_t i = 0; i < L.n_theta; ++i)
@@ -147,6 +150,9 @@ class DirectAdjoint {
     cb_.out.resize((size_t)S);
     cb_.seed.resize((size_t)S);
     cb_.grad.resize((size_t)n_in_);
+    seed_.resize((size_t)S);
+    vjp_y_.resize((size_t)S);
+    vjp_yB_.resize((size_t)S);
     error_ = nullptr;
     // Stan Math checks the parameters and data once its solver exists, and
     // the right-hand side's length at its first call; neither can fail in
@@ -212,6 +218,9 @@ class DirectAdjoint {
     if (!valid_ || !checkpoints_)
       throw std::logic_error("adjoint ODE backward pass without its forward");
     valid_ = false;
+    fast_cb_ = cb_.fast();
+    vjp_cache_valid_ = false;
+    vjp_fwd_valid_ = false;
     try {
       // ts: d/dts[i] = adj(y(ts[i])) . f(ts[i], y(ts[i])).
       step_sens_.assign((size_t)S_, 0.0);
@@ -487,18 +496,67 @@ class DirectAdjoint {
     valid_ = false;
   }
 
+  static bool bits_equal(double a, double b) noexcept {
+    uint64_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, sizeof(double));
+    std::memcpy(&ub, &b, sizeof(double));
+    return ua == ub;
+  }
+  static bool doubles_bits_equal(const double* a, const double* b,
+                                 int64_t n) noexcept {
+    for (int64_t i = 0; i < n; ++i)
+      if (!bits_equal(a[i], b[i])) return false;
+    return true;
+  }
+  static void doubles_copy(double* dst, const double* src, int64_t n) noexcept {
+    if (n <= 4) {
+      for (int64_t i = 0; i < n; ++i) dst[i] = src[i];
+    } else {
+      std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
+    }
+  }
   // f(t, y) at theta, on doubles.
   void rhs(double t, const double* y, double* f) {
+    vjp_fwd_valid_ = false;
+    if (CallbackRunner::call_values_flat(fast_cb_, spec_->prog->callback, t, y,
+                                         nullptr, theta_.data(),
+                                         spec_->x_r.data(), f, cb_))
+      return;
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
     cb_.values(f);
   }
-  // seed^T d f / d in after a forward at (t, y): cb_.grad.
-  void sweep(double t, const double* y, const double* seed) {
-    cb_.in[0] = t;
-    std::copy(y, y + S_, cb_.in.begin() + 1);
-    cb_.forward(cb_.in.data(), cb_.out.data());
-    cb_.backward(seed, cb_.grad.data());
+  // (-yB)^T d f / d in at (t, y): cb_.grad. Caches the full VJP for identical
+  // bitwise (t, y, yB), and reuses the forward tape for identical bitwise
+  // (t, y) across consecutive cv_rhs_adj / cv_quad_rhs_adj calls.
+  void sweep_cached(double t, const double* y, const double* yB) {
+    const bool same_ty = (vjp_cache_valid_ || vjp_fwd_valid_) &&
+                         bits_equal(t, vjp_t_) &&
+                         doubles_bits_equal(y, vjp_y_.data(), S_);
+    if (vjp_cache_valid_ && same_ty &&
+        doubles_bits_equal(yB, vjp_yB_.data(), S_))
+      return;
+    const bool reuse_fwd = vjp_fwd_valid_ && same_ty;
+    for (int64_t i = 0; i < S_; ++i) seed_[(size_t)i] = -yB[i];
+    const ir::CallbackLayout& L = spec_->prog->callback;
+    const double* inputs[4] = {&t, y, nullptr, nullptr};
+    size_t n_in = 2;
+    if (L.n_theta) inputs[n_in++] = theta_.data();
+    if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+    if (CallbackRunner::call_vjp_flat(fast_cb_, inputs, seed_.data(),
+                                      cb_.grad.data(), cb_, reuse_fwd)) {
+      vjp_fwd_valid_ = true;
+    } else {
+      cb_.in[0] = t;
+      std::copy(y, y + S_, cb_.in.begin() + 1);
+      cb_.forward(cb_.in.data(), cb_.out.data());
+      cb_.backward(seed_.data(), cb_.grad.data());
+      vjp_fwd_valid_ = false;
+    }
+    vjp_t_ = t;
+    if (!same_ty) doubles_copy(vjp_y_.data(), y, S_);
+    doubles_copy(vjp_yB_.data(), yB, S_);
+    vjp_cache_valid_ = true;
   }
 
   template <typename Fn>
@@ -519,6 +577,8 @@ class DirectAdjoint {
   }
   // J = d f / d y: one reverse sweep per row with a unit seed.
   void jacobian(double t, const double* y, SUNMatrix J) {
+    vjp_cache_valid_ = false;
+    vjp_fwd_valid_ = false;
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
     cb_.jacobian_rows(cb_.out.data(), [&](size_t r, const double* g) {
@@ -535,11 +595,7 @@ class DirectAdjoint {
   static int cv_rhs_adj(realtype t, N_Vector y, N_Vector yB, N_Vector yBdot,
                         void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
-      const double* b = NV_DATA_S(yB);
-      std::vector<double>& seed = a.seed_;
-      seed.resize((size_t)a.S_);
-      for (int64_t i = 0; i < a.S_; ++i) seed[(size_t)i] = -b[i];
-      a.sweep(t, NV_DATA_S(y), seed.data());
+      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       double* out = NV_DATA_S(yBdot);
       for (int64_t i = 0; i < a.S_; ++i)
         out[i] = 0.0 + a.cb_.grad[(size_t)(1 + i)];
@@ -549,11 +605,7 @@ class DirectAdjoint {
   static int cv_quad_rhs_adj(realtype t, N_Vector y, N_Vector yB,
                              N_Vector qBdot, void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
-      const double* b = NV_DATA_S(yB);
-      std::vector<double>& seed = a.seed_;
-      seed.resize((size_t)a.S_);
-      for (int64_t i = 0; i < a.S_; ++i) seed[(size_t)i] = -b[i];
-      a.sweep(t, NV_DATA_S(y), seed.data());
+      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       double* out = NV_DATA_S(qBdot);
       const int64_t n_theta = a.spec_->prog->callback.n_theta;
       for (int64_t s = 0; s < a.P_; ++s)
@@ -575,9 +627,14 @@ class DirectAdjoint {
   const bool checkpoints_;
   const OdeAdjointSpec* spec_ = nullptr;
   CallbackRunner cb_;
+  ir::FastCallbackFn fast_cb_;
   int64_t S_ = 0, N_ = 0, P_ = 0, n_in_ = 0;
   double t0_ = 0;
-  std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_, seed_;
+  double vjp_t_ = 0;
+  bool vjp_cache_valid_ = false;
+  bool vjp_fwd_valid_ = false;
+  std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_, seed_,
+      vjp_y_, vjp_yB_;
   std::vector<double> state_forward_, state_backward_, quad_, atol_forward_,
       atol_backward_;
   SUNContext context_ = nullptr;

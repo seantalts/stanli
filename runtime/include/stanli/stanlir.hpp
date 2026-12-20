@@ -1040,10 +1040,49 @@ struct JitDirect {
   const void* exec = nullptr;
   EntryFn fwd = nullptr;
   EntryFn bwd = nullptr;
+  // The plain (values-only) entry when compiled in the same installation.
+  EntryFn plain = nullptr;
   // The pair's Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN), when compiled.
   JacobianFn jac = nullptr;
   const void* base = nullptr;
   explicit operator bool() const { return fwd != nullptr; }
+};
+
+// Offset and length of one parameter or result cell in vals_ / adj_.
+struct CellAt {
+  int64_t off;
+  int64_t len;
+};
+
+// Direct function-pointer fast path for steady-state native solver callback
+// evaluation, hoisted once per solve. Every pointer is valid for a single
+// solve on the owning runner; callers must re-query once per solve so fork
+// epochs, JIT attachment, and data bindings stay current.
+struct FastCallbackFn {
+  IrFrame* frame = nullptr;
+  EvalState* eval = nullptr;
+  const void* base = nullptr;
+  JitDirect::EntryFn fwd = nullptr;
+  JitDirect::EntryFn bwd = nullptr;
+  JitDirect::EntryFn plain = nullptr;
+  JitDirect::JacobianFn jac = nullptr;
+  double* vals = nullptr;
+  double* adj = nullptr;
+  size_t adj_zero = 0;
+  const CellAt* param_vals = nullptr;
+  size_t n_param_vals = 0;
+  const CellAt* param_cells = nullptr;
+  size_t n_param_cells = 0;
+  const CellAt* result_cells = nullptr;
+  size_t n_result_cells = 0;
+  const CellAt* plain_param_vals = nullptr;
+  size_t n_plain_param_vals = 0;
+  const CellAt* plain_result_vals = nullptr;
+  size_t n_plain_result_vals = 0;
+
+  bool has_jac() const noexcept { return jac != nullptr; }
+  bool has_values() const noexcept { return plain != nullptr; }
+  bool has_vjp() const noexcept { return fwd != nullptr && bwd != nullptr; }
 };
 
 // Direct function-pointer fast path for steady-state native gradient
@@ -1233,7 +1272,12 @@ class InterpRunner {
   // evaluation. Empty when unavailable (interpreter, profiling, stateful
   // kernel stacks, or no current native direct entries).
   FastGradFn fast_grad() const noexcept;
-  // Rethrows frame.exception after a FastGradFn call returned 1.
+  // Direct function-pointer fast path for steady-state native solver callback
+  // evaluation, hoisted once per solve. Empty when unavailable (interpreter,
+  // profiling, stateful kernel stacks, stale fork epoch, or rebound data).
+  FastCallbackFn fast_callback() const noexcept;
+  // Rethrows frame.exception after a FastGradFn or FastCallbackFn call
+  // returned 1.
   [[noreturn]] void rethrow_failure() { throw_failure(); }
   // Counts and times every op of every run in `prof` (stanlir_profile.hpp),
   // which must come from profile_open for this runner's module. Generated
@@ -1273,14 +1317,12 @@ class InterpRunner {
   std::vector<double> last_params_;
   // Per parameter and per result of the forward function, in order: its
   // adjoint cell's offset in adj_ (-1 for none) and its length.
-  struct CellAt {
-    int64_t off;
-    int64_t len;
-  };
   std::vector<CellAt> param_cells_, result_cells_;
   // The same for the values of the forward function's parameters and
   // results: their offsets in vals_.
   std::vector<CellAt> param_vals_, result_vals_;
+  // Value offsets for the plain function (lp_fn_ when distinct from fwd).
+  std::vector<CellAt> plain_param_vals_, plain_result_vals_;
   SiteStorage sites_;
   EvalState eval_;
   IrFrame frame_;

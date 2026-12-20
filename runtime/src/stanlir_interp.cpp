@@ -5761,6 +5761,16 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
   }
+  if (lp_fn_ != kNone) {
+    const auto values = [&](const std::vector<ValueId>& vs) {
+      std::vector<CellAt> out;
+      for (ValueId v : vs)
+        out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
+      return out;
+    };
+    plain_param_vals_ = values(m.functions[lp_fn_].params);
+    plain_result_vals_ = values(m.functions[lp_fn_].results);
+  }
   frame_.vals = vals_.data();
   frame_.n_vals = (int64_t)vals_.size();
   frame_.adj = adj_.data();
@@ -6081,6 +6091,42 @@ FastGradFn InterpRunner::fast_grad() const noexcept {
   return fast_grad_ ? fast_grad_->fn : FastGradFn{};
 }
 
+FastCallbackFn InterpRunner::fast_callback() const noexcept {
+  FastCallbackFn fc;
+#ifdef STANLI_HAS_JIT
+  if (!direct_ || !jit_ || prof_ || frame_.state_stacks) return fc;
+  if (prefill_ && frame_.data != prefill_->data) return fc;
+  if (!JitRunner::current(direct_)) return fc;
+  fc.frame = const_cast<IrFrame*>(&frame_);
+  fc.eval = const_cast<EvalState*>(&eval_);
+  fc.base = direct_.base;
+  if (ad_.fwdbwd_fn == kNone && ad_.fwd_fn != kNone && ad_.bwd_fn != kNone &&
+      direct_.bwd) {
+    fc.fwd = direct_.fwd;
+    fc.bwd = direct_.bwd;
+    fc.jac = direct_.jac;
+    fc.vals = const_cast<double*>(vals_.data());
+    fc.adj = const_cast<double*>(adj_.data());
+    fc.adj_zero = static_cast<size_t>(adj_zero_);
+    fc.param_vals = param_vals_.data();
+    fc.n_param_vals = param_vals_.size();
+    fc.param_cells = param_cells_.data();
+    fc.n_param_cells = param_cells_.size();
+    fc.result_cells = result_cells_.data();
+    fc.n_result_cells = result_cells_.size();
+  }
+  if (lp_fn_ != kNone && direct_.plain) {
+    fc.plain = direct_.plain;
+    fc.vals = const_cast<double*>(vals_.data());
+    fc.plain_param_vals = plain_param_vals_.data();
+    fc.n_plain_param_vals = plain_param_vals_.size();
+    fc.plain_result_vals = plain_result_vals_.data();
+    fc.n_plain_result_vals = plain_result_vals_.size();
+  }
+#endif
+  return fc;
+}
+
 void InterpRunner::set_profile(std::shared_ptr<OpProfile> prof) {
   prof_ = std::move(prof);
   if (prof_) update_fast_grad();
@@ -6100,9 +6146,11 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
   if (jit_) {
     JitRunner::bind_sites(m_, frame_);
     if (ad_.fwdbwd_fn != kNone)
-      direct_ = jit_->direct(ad_.fwdbwd_fn, kNone);
+      direct_ = jit_->direct(ad_.fwdbwd_fn, kNone, lp_fn_);
     else if (ad_.fwd_fn != kNone && ad_.bwd_fn != kNone)
-      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+      direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn, lp_fn_);
+    else if (lp_fn_ != kNone)
+      direct_ = jit_->direct(lp_fn_, kNone, lp_fn_);
   }
   update_fast_grad();
 }
@@ -6310,7 +6358,7 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
     // takes its new entries.
     direct_ = JitDirect();
     run_or_throw(ad_.fwd_fn);
-    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn);
+    direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn, lp_fn_);
     native = direct_ && JitRunner::current(direct_);
   } else {
     run_or_throw(ad_.fwd_fn);

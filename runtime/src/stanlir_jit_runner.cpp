@@ -922,19 +922,22 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
   return interpret(m, fn, frame);
 }
 
-JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
+JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd,
+                            uint32_t plain) const noexcept {
   JitDirect d;
 #ifdef STANLI_HAS_JIT
   if (impl_->cpp) {
     const Impl& I = *impl_;
     if (!I.fallback.empty() || I.count || I.cpp->needs_own_data) return d;
-    int fwd_entry = -1, bwd_entry = -1;
+    int fwd_entry = -1, bwd_entry = -1, plain_entry = -1;
     for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
       if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
       if (bwd != kNone && bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
+      if (plain != kNone && plain_entry < 0 && I.entry_fn[k] == plain)
+        plain_entry = k;
     }
     if (fwd_entry < 0 || (bwd != kNone && bwd_entry < 0)) return d;
-    // Both entries come from one installation, which d.exec records.
+    // All entries come from one installation, which d.exec records.
     const cppjit::ExecMem* e = I.cpp->current();
     if (!e) return d;
     const cppjit::EntryFn f = cppjit::entry_fn(*I.cpp, *e, fwd_entry);
@@ -944,6 +947,7 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
     d.exec = e;
     d.fwd = f;
     d.bwd = b;
+    if (plain_entry >= 0) d.plain = cppjit::entry_fn(*I.cpp, *e, plain_entry);
     // The Jacobian entry belongs to the pair in entries FWD and BWD.
     if (bwd != kNone && I.jacobian && fwd_entry == STANLI_JIT_ENTRY_FWD &&
         bwd_entry == STANLI_JIT_ENTRY_BWD)
@@ -952,6 +956,7 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd) const noexcept {
 #else
   (void)fwd;
   (void)bwd;
+  (void)plain;
 #endif
   return d;
 }
