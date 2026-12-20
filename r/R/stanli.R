@@ -379,10 +379,12 @@ build_model <- function(mir, data_json, seed,
                allow_interpreter, parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
+  schema <- build_variable_schema(variables)
   structure(list(ptr = ptr,
                  n_unconstrained = .Call("stanli_r_n_unconstrained", ptr),
-                 columns = variable_columns(variables),
-                 variables = variables,
+                 columns = schema$columns,
+                 variables = schema$variables,
+                 variable_schema = schema,
                  model_name = model_name,
                  model_code = model_code,
                  source = list(code = mir, data_json = data_json,
@@ -443,134 +445,6 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
 runtime_variables <- function(ptr, parameters) {
   v <- .Call("stanli_r_variables", ptr, parameters)
   stats::setNames(v$dims, v$name)
-}
-
-# Column names in Stan's order, `theta[1,2]` for an element. Tuple columns
-# follow cmdstanr's repair of the CmdStan CSV name: `g.1:2.3` is `g[1:2,3]`.
-variable_columns <- function(variables) {
-  csv <- unlist(lapply(names(variables), function(name) {
-    dims <- variables[[name]]
-    if (!length(dims)) return(name)
-    if (prod(dims) == 0) return(character(0))
-    index <- as.matrix(expand.grid(lapply(dims, seq_len)))
-    paste0(name, ".", apply(index, 1L, paste, collapse = "."))
-  }), use.names = FALSE)
-  indexed <- grepl(".", csv, fixed = TRUE)
-  csv[indexed] <- paste0(gsub(".", ",", sub(".", "[", csv[indexed], fixed = TRUE),
-                              fixed = TRUE), "]")
-  csv
-}
-
-# The variable each column belongs to.
-column_variables <- function(variables) {
-  rep(names(variables), vapply(variables, function(d) as.integer(prod(d)),
-                               integer(1)))
-}
-
-# How a fit's columns map to the model's variables: `col_vars` names the
-# variable of each column, and `variables` keeps the variables that have
-# columns. When a variable has only some of its columns, as after a filtered
-# read of CSV output, `rebuild` makes the layout again from the column names
-# themselves, and col_vars then follows that layout. Without `rebuild`,
-# col_vars always names the model's variables (NA for a column the model does
-# not have), as extract() and summary() need for element subsets.
-fit_column_variables <- function(variables, columns, rebuild = TRUE) {
-  all_col_vars <- as.character(column_variables(variables))
-  all_cols <- as.character(variable_columns(variables))
-  if (identical(columns, all_cols))
-    return(list(variables = variables, col_vars = all_col_vars))
-  col_vars <- all_col_vars[match(columns, all_cols)]
-  present <- unique(col_vars[!is.na(col_vars)])
-  whole <- !anyNA(col_vars) && all(vapply(present, function(v)
-    identical(columns[col_vars == v], all_cols[all_col_vars == v]),
-    logical(1)))
-  if (whole || !rebuild)
-    return(list(variables = variables[present], col_vars = col_vars))
-  variables <- stanfit_column_layout(columns)$dimensions
-  list(variables = variables,
-       col_vars = as.character(column_variables(variables)))
-}
-
-# The runtime gives each slot of a tuple as a variable (`tp:2`, `g.1:1`);
-# the variable a user names is the base before the first `.` or `:`.
-variable_base <- function(names) sub("[.:].*$", "", names)
-
-# The steps from a tuple's base to one slot: "2" for a slot, "[1,2]" for an
-# array index. `g.1:2.3` is "[1]", "2", "[3]".
-tuple_steps <- function(name) {
-  parts <- strsplit(name, ":", fixed = TRUE)[[1L]]
-  index <- function(i) if (length(i)) paste0("[", paste(i, collapse = ","), "]")
-  head <- strsplit(parts[1L], ".", fixed = TRUE)[[1L]]
-  steps <- index(head[-1L])
-  for (part in parts[-1L]) {
-    p <- strsplit(part, ".", fixed = TRUE)[[1L]]
-    steps <- c(steps, p[1L], index(p[-1L]))
-  }
-  steps
-}
-
-# The declared variables with each tuple under its base name: an array of
-# tuples has its array dims, a plain tuple none.
-variable_groups <- function(variables) {
-  bases <- variable_base(names(variables))
-  groups <- lapply(unique(bases), function(base) {
-    slots <- names(variables)[bases == base]
-    if (identical(slots, base)) return(variables[[base]])
-    first <- vapply(slots, function(s) tuple_steps(s)[1L], "")
-    if (!startsWith(first[1L], "[")) return(integer(0))
-    parse_bracket_indices(first)$dims
-  })
-  stats::setNames(groups, unique(bases))
-}
-
-# A tuple's slots as nested lists keyed "1", "2", ..., CmdStan's JSON shape.
-# An array of tuples puts its dims after the leading dim of each slot's
-# values, before the slot's own dims.
-nest_tuple_slots <- function(slots) fold_tuple_slots(slots, stack_tuple_elements)
-
-# A tuple's slots, named as the runtime names them (`g.2:1.3`), folded into
-# one tree: a tuple is a list keyed "1", "2", ... in slot order, and an array
-# of tuples is `combine_array(elements, dims)`, with the elements first index
-# fastest whatever order the slots came in.
-fold_tuple_slots <- function(slots, combine_array) {
-  steps <- lapply(names(slots), tuple_steps)
-  build <- function(entries, depth) {
-    if (length(entries) == 1L && length(steps[[entries]]) < depth)
-      return(slots[[entries]])
-    keys <- vapply(entries, function(i) steps[[i]][depth], "")
-    unique_keys <- unique(keys)
-    child <- function(k) build(entries[keys == k], depth + 1L)
-    if (!startsWith(unique_keys[1L], "[")) {
-      unique_keys <- unique_keys[order(as.integer(unique_keys))]
-      return(stats::setNames(lapply(unique_keys, child), unique_keys))
-    }
-    index <- parse_bracket_indices(unique_keys)
-    combine_array(lapply(unique_keys[index$order], child), index$dims)
-  }
-  build(seq_along(slots), 1L)
-}
-
-stack_tuple_elements <- function(elements, dims) {
-  if (is.list(elements[[1L]]))
-    return(lapply(stats::setNames(nm = names(elements[[1L]])), function(slot)
-      stack_tuple_elements(lapply(elements, `[[`, slot), dims)))
-  shape <- dim(elements[[1L]])
-  leaf <- shape[-1L]
-  stacked <- array(unlist(elements, use.names = FALSE),
-                   dim = c(shape[1L], leaf, dims))
-  aperm(stacked, c(1L, length(leaf) + 1L + seq_along(dims), 1L + seq_along(leaf)))
-}
-
-# The variables of a model or of a fit's model. A model saved before models
-# carried their variables has only its column names to go on.
-model_variables <- function(x) {
-  model <- if (inherits(x, "stanli_model")) x else x$model
-  if (!is.null(model$variables)) return(model$variables)
-  stanfit_column_layout(x$columns)$dimensions
-}
-
-variable_layout <- function(variables) {
-  list(parameters = names(variables), dimensions = variables)
 }
 
 #' @export
@@ -800,18 +674,6 @@ preserve_random_seed <- function(expr) {
     if (exists(".Random.seed", envir = env, inherits = FALSE))
       rm(".Random.seed", envir = env))
   expr
-}
-
-# A tuple's slots, named as the runtime names them (`g.2:1.3`), as one
-# value: a tuple is a list keyed "1", "2", .... With `natural`, an array of
-# tuples is a list of tuples with a dim, the R form that the declarations
-# turn into JSON; otherwise it is nested as reader_nest() says, ready for
-# the JSON reader.
-tuple_init_value <- function(slots, natural = FALSE) {
-  fold_tuple_slots(slots, if (natural) function(elements, dims) {
-    dim(elements) <- dims
-    elements
-  } else reader_nest)
 }
 
 # The seed for the random parameters that chain `chain`'s init leaves out:
@@ -1080,7 +942,8 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
     return(fixed_param_fit(model, chains, seed, samples, thin, init,
                            init_radius, refresh, chain_id,
                            keep_cols = col_sel$indices,
-                           kept_columns = col_sel$columns))
+                           kept_columns = col_sel$columns,
+                           variable_schema = col_sel$schema))
   if (!is.null(pathfinder_init))
     init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
   init_vec <- algorithm_inits(model, init, chains)
@@ -1104,34 +967,44 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
     inv_metric = split_inv_metric(res$inv_metric, metric, nchain,
                                   model$n_unconstrained),
     adapt_engaged = adapt_engaged, adapt_metric = adapt_metric,
-    resume = res$resume)
+    resume = res$resume,
+    variable_schema = col_sel$schema)
 }
 
 # Resolve optional `pars` / `include` column filtering before sampling so
 # dropped columns are never allocated in the returned R draws array.
 select_sample_columns <- function(model, pars, include) {
   check_flag(include, "include")
-  columns <- model$columns
+  schema <- model_variable_schema(model)
+  columns <- schema$columns
   if (is.null(pars)) {
     if (!include)
       stop("pars must be specified when include = FALSE", call. = FALSE)
-    return(list(indices = NULL, columns = columns))
+    return(list(indices = NULL, columns = columns, schema = NULL))
   }
   if (!is.character(pars) || anyNA(pars))
     stop("pars must be a character vector of variable names", call. = FALSE)
-  variables <- model_variables(model)
-  declared <- unique(variable_base(names(variables)))
+  declared <- names(schema$groups)
   unknown <- setdiff(pars, declared)
   if (length(unknown))
     stop("unknown variable: ", paste(unknown, collapse = ", "), call. = FALSE)
+  kept <- select_column_indices(columns, pars, mode = "base",
+                                include = include,
+                                col_bases = schema$col_bases)
+  if (length(kept) == length(columns))
+    return(list(indices = NULL, columns = columns, schema = NULL))
   kept_vars <- if (include) declared[declared %in% pars] else
     declared[!(declared %in% pars)]
-  col_vars <- if (length(columns) > 0L) column_variables(variables) else character(0)
-  var_bases <- variable_base(col_vars)
-  kept <- which(var_bases %in% kept_vars)
-  if (length(kept) == length(columns))
-    return(list(indices = NULL, columns = columns))
-  list(indices = as.integer(kept), columns = columns[kept])
+  var_kept <- column_base(names(schema$variables)) %in% kept_vars
+  kept_schema <- list(
+    variables = schema$variables[var_kept],
+    columns = columns[kept],
+    col_vars = schema$col_vars[kept],
+    col_bases = schema$col_bases[kept],
+    groups = schema$groups[kept_vars]
+  )
+  list(indices = as.integer(kept), columns = columns[kept],
+       schema = kept_schema)
 }
 
 # The (draw, chain, variable) arrays and the report of a stanli_r_sample run.

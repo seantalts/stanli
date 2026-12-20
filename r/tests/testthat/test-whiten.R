@@ -253,6 +253,22 @@ test_that("the whitening routines leave R's protect stack balanced", {
   expect_false(any(grepl("imbalance", noise)), info = paste(noise, collapse = "\n"))
 })
 
+test_that("lw_latent_index classifies tuple transformed parameters properly", {
+  skip_without_whiten()
+  m <- stanli_model(code = "
+    parameters { real mu; }
+    transformed parameters { tuple(real, real) tp_tup = (mu, mu + 1); }
+    model { mu ~ std_normal(); }")
+  expect_error(
+    stanli:::lw_latent_index(m, "tp_tup"),
+    "is a transformed parameter or generated quantity, not a parameter",
+    fixed = TRUE)
+  expect_error(
+    stanli:::lw_latent_index(m, "missing_name"),
+    "is not a parameter of this model",
+    fixed = TRUE)
+})
+
 CENTRED_STAN <- "
   data { int<lower=1> J; int<lower=1> N; array[N] int<lower=1, upper=J> g;
          vector[N] y; }

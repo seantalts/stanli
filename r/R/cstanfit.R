@@ -103,9 +103,14 @@ cstan_diagnostics <- function(x, inc_warmup = FALSE, format = "draws_array") {
 }
 
 cstan_metadata <- function(x) {
-  vars <- fit_column_variables(model_variables(x), x$columns)$variables
-  layout <- variable_layout(c(list(lp__ = integer(0)),
-                              variable_groups(vars)))
+  schema <- fit_variable_schema(x)
+  groups <- if (identical(x$columns, schema$columns)) {
+    schema$groups
+  } else {
+    mapped <- fit_column_variables(schema$variables, x$columns, schema = schema)
+    variable_groups(mapped$variables)
+  }
+  layout <- variable_layout(c(list(lp__ = integer(0)), groups))
   metric <- fit_metric(x)
   list(method = "sample", algorithm = "hmc", engine = fit_spec(x)$engine,
     model_name = x$model$model_name, iter_warmup = x$warmup, iter_sampling = x$samples,

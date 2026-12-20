@@ -168,25 +168,18 @@ draws_inits <- function(model, init, chains, seed) {
   bad <- vapply(used, function(col) any(!is.finite(draws[[col]][rows])),
                 logical(1))
   if (any(bad)) {
-    names <- unique(variable_base(sub("\\[.*$", "", used[bad])))
+    names <- unique(column_base(used[bad]))
     stop(if (length(names) > 1) "Variables: " else "Variable: ",
          paste(names, collapse = ", "), " contains NA or Inf values!",
          call. = FALSE)
   }
+  given_vars <- variables[given]
   lapply(rows, function(row) {
-    values <- lapply(names(variables)[given], function(name) {
-      value <- vapply(columns[[name]], function(col) draws[[col]][row],
-                      numeric(1), USE.NAMES = FALSE)
-      if (!length(value)) value <- numeric(0)
-      dims <- variables[[name]]
-      if (length(dims)) array(value, dim = dims) else value
-    })
-    names(values) <- names(variables)[given]
-    bases <- variable_base(names(values))
-    lapply(stats::setNames(nm = unique(bases)), function(base) {
-      slots <- values[bases == base]
-      if (identical(names(slots), base)) slots[[1L]] else
-        tuple_init_value(slots, natural = TRUE)
-    })
+    values <- if (length(used))
+      vapply(used, function(col) draws[[col]][row], numeric(1),
+             USE.NAMES = FALSE)
+    else numeric(0)
+    unflatten_variables(values, given_vars, fold_tuples = TRUE,
+                        tuple_natural = TRUE)
   })
 }

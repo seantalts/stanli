@@ -1,53 +1,3 @@
-# Recover rectangular shapes from indexed column names, never from model source.
-# Each group's coordinates must enumerate a complete array with its first
-# index varying fastest. Zero-length declarations leave no columns to recover.
-stanfit_column_layout <- function(columns) {
-  if (!is.character(columns) || anyNA(columns) || anyDuplicated(columns))
-    stop("columns must be unique, nonmissing Stan names", call. = FALSE)
-  pattern <- "^([A-Za-z][A-Za-z0-9_]*)(\\[([1-9][0-9]*(,[1-9][0-9]*)*)\\])?$"
-  if (any(!grepl(pattern, columns)))
-    stop("invalid Stan column name", call. = FALSE)
-  base <- sub("\\[.*$", "", columns)
-  parameters <- unique(base)
-  dims <- vector("list", length(parameters))
-  names(dims) <- parameters
-  cursor <- 1L
-  for (parameter in parameters) {
-    positions <- which(base == parameter)
-    if (!identical(positions, seq.int(cursor, length.out = length(positions))))
-      stop("columns for '", parameter, "' must be contiguous", call. = FALSE)
-    cursor <- cursor + length(positions)
-    names <- columns[positions]
-    if (identical(names, parameter)) {
-      dims[[parameter]] <- integer(0)
-      next
-    }
-    if (parameter %in% names)
-      stop("mixed scalar and indexed columns for '", parameter, "'", call. = FALSE)
-    indices <- lapply(names, function(name) {
-      text <- substr(name, nchar(parameter) + 2L, nchar(name) - 1L)
-      suppressWarnings(as.integer(strsplit(text, ",", fixed = TRUE)[[1L]]))
-    })
-    rank <- lengths(indices)
-    if (length(unique(rank)) != 1L || anyNA(unlist(indices)))
-      stop("invalid index dimensions for '", parameter, "'", call. = FALSE)
-    coordinates <- matrix(unlist(indices), nrow = length(positions), byrow = TRUE)
-    shape <- as.integer(apply(coordinates, 2L, max))
-    if (prod(shape) != length(positions))
-      stop("incomplete rectangular columns for '", parameter, "'", call. = FALSE)
-    stride <- 1
-    for (axis in seq_along(shape)) {
-      expected <- (seq_along(positions) - 1L) %/% stride %% shape[axis] + 1L
-      if (!all(coordinates[, axis] == expected))
-        stop("columns for '", parameter, "' are not in Stan column order",
-             call. = FALSE)
-      stride <- stride * shape[axis]
-    }
-    dims[[parameter]] <- shape
-  }
-  list(parameters = parameters, dimensions = dims)
-}
-
 stanfit_nuts_control <- function(x) {
   engaged <- if (is.null(x$adapt_engaged)) TRUE else isTRUE(x$adapt_engaged)
   start <- x$initial_step_size
@@ -270,16 +220,22 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
     stop("exclude must be a character vector of variable names", call. = FALSE)
   # Dropped variables leave the stored draws only: the live model, and so
   # log_prob and the transforms, still know every parameter.
-  mapped <- fit_column_variables(model_variables(x), x$columns)
+  schema <- fit_variable_schema(x)
+  mapped <- fit_column_variables(schema$variables, x$columns, schema = schema)
   variables <- mapped$variables
   col_vars <- mapped$col_vars
-  kept_columns <- !(col_vars %in% exclude | variable_base(col_vars) %in% exclude)
+  kept_columns <- if (length(exclude))
+    select_column_indices(col_vars, exclude, mode = "element_or_base",
+                          include = FALSE)
+  else seq_along(col_vars)
   columns <- x$columns[kept_columns]
   # lp__ closes every fit; an approximation also has the density of the
   # approximation at each draw, as cmdstanr names it.
   special <- spec$special
-  kept_vars <- !(names(variables) %in% exclude |
-                 variable_base(names(variables)) %in% exclude)
+  kept_vars <- if (length(exclude))
+    select_column_indices(names(variables), exclude, mode = "element_or_base",
+                          include = FALSE)
+  else seq_along(variables)
   layout <- variable_layout(c(variables[kept_vars],
                               stats::setNames(rep(list(integer(0)),
                                                   length(special)), special)))
@@ -304,7 +260,7 @@ as_stanfit.stanli_fit <- function(x, model = x$model, exclude = NULL, ...,
   arguments <- vector("list", x$chains)
   chain_ids <- fit_chain_ids(x)
   for (chain in seq_len(x$chains)) {
-    values <- cbind(matrix(x$draws[, chain, kept_columns], nrow = shape[1L]),
+    values <- cbind(matrix(x$draws[, chain, kept_columns, drop = FALSE], nrow = shape[1L]),
                     matrix(x$sampler[, chain, special], nrow = shape[1L]))
     colnames(values) <- flat_names
     draws <- as.data.frame(values, optional = TRUE)

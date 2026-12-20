@@ -161,7 +161,7 @@ lw_latent_index <- function(model, latent) {
   start <- stop_at - blocks$size + 1L
   for (name in latent) {
     if (name %in% blocks$name) next
-    what <- if (name %in% sub("\\[.*", "", model$columns))
+    what <- if (name %in% column_base(model$columns))
       "is a transformed parameter or generated quantity, not a parameter"
     else "is not a parameter of this model (data and undeclared names are not parameters)"
     stop("latent '", name, "' ", what, "; the parameters are ",

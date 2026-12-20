@@ -131,40 +131,152 @@ test_that("the R JavaScript compiler uses Stan's nested include semantics", {
                      log_prob_grad(stanli_model(code = f$expanded, seed = 41), 0.3))
 })
 
-test_that("webR transports nested include files to the real JavaScript compiler", {
+test_that("webR resolves nested include files in one pass via Module.FS", {
   skip_if_not_installed("V8")
   f <- include_fixture()
-  on.exit(unlink(f$root, recursive = TRUE), add = TRUE)
+  outside <- tempfile("stanli includes outside ")
+  dir.create(outside)
+  sibling <- paste0(f$root, "_sibling")
+  dir.create(sibling)
+  on.exit(unlink(c(f$root, outside, sibling), recursive = TRUE), add = TRUE)
+  writeLines("real secret() { return 99.0; }", file.path(outside, "secret.stan"))
+  writeLines("real sib() { return 88.0; }", file.path(sibling, "sib.stan"))
+
   state <- stanli:::stanc_js_ctx
+  had_loaded <- exists("webr_loaded", envir = state, inherits = FALSE)
   old_loaded <- state$webr_loaded
-  on.exit(state$webr_loaded <- old_loaded, add = TRUE)
-  state$webr_loaded <- TRUE
+  on.exit(if (had_loaded) state$webr_loaded <- old_loaded else
+            rm("webr_loaded", envir = state), add = TRUE)
+  state$webr_loaded <- NULL
+
+  # In-memory Emscripten Module.FS mock supporting lookupPath (canonicalizing
+  # "."/".." and following symlinks), stat, isDir, readFile, and writeFile.
   ctx <- V8::v8()
-  ctx$source(stanli:::stanc_js_path())
-  ctx$eval("globalThis.Module = {FS: {
-    readFile: function(path) { return __files[path]; },
-    writeFile: function(path, value) { globalThis.__written = {path: path, value: value}; }
-  }};")
-  eval_js <- function(script) {
-    matches <- regmatches(script, gregexpr("Module\\.FS\\.readFile\\([^,]+,", script))[[1L]]
-    files <- list()
-    for (match in matches) {
-      path <- ctx$eval(sub(",$", "", sub("^Module\\.FS\\.readFile\\(", "", match)))
-      files[[path]] <- stanli:::read_utf8_file(path)
+  norm_root <- normalizePath(f$root, winslash = "/", mustWork = TRUE)
+  norm_outside <- normalizePath(outside, winslash = "/", mustWork = TRUE)
+  norm_sibling <- normalizePath(sibling, winslash = "/", mustWork = TRUE)
+  fs_files <- list()
+  for (rel in c("helpers.stanfunctions", "nested/center.stanfunctions", "prior.stan")) {
+    full <- paste0(norm_root, "/", rel)
+    fs_files[[full]] <- stanli:::read_utf8_file(full)
+  }
+  fs_files[[paste0(norm_outside, "/secret.stan")]] <-
+    stanli:::read_utf8_file(file.path(outside, "secret.stan"))
+  fs_files[[paste0(norm_sibling, "/sib.stan")]] <-
+    stanli:::read_utf8_file(file.path(sibling, "sib.stan"))
+  fs_dirs <- unique(c("/", norm_root, paste0(norm_root, "/nested"),
+                      norm_outside, norm_sibling))
+  fs_links <- stats::setNames(
+    list(paste0(norm_outside, "/secret.stan")),
+    paste0(norm_root, "/escape_link.stan"))
+  ctx$assign("__fs_files", fs_files)
+  ctx$assign("__fs_dirs", fs_dirs)
+  ctx$assign("__fs_links", fs_links)
+  ctx$eval("
+    globalThis.__compile_calls = 0;
+    globalThis.__loaded_core = 0;
+    globalThis.__fs_written = null;
+    function __norm(p) {
+      var parts = p.split('/'), out = [];
+      for (var i = 0; i < parts.length; i++) {
+        var seg = parts[i];
+        if (!seg || seg === '.') continue;
+        if (seg === '..') out.pop();
+        else out.push(seg);
+      }
+      return '/' + out.join('/');
     }
-    if (!length(matches)) return(ctx$eval(script))
-    ctx$assign("__files", files)
-    ctx$eval("globalThis.__written = null")
-    failed <- ctx$eval(script)
-    written <- ctx$get("__written")
+    globalThis.Module = {FS: {
+      isDir: function(mode) { return (mode & 0xF000) === 0x4000; },
+      lookupPath: function(path, opts) {
+        var p = __norm(path);
+        var seen = 0;
+        while (opts && opts.follow && Object.prototype.hasOwnProperty.call(__fs_links, p) && seen++ < 8)
+          p = __norm(__fs_links[p]);
+        if (__fs_dirs.indexOf(p) === -1 && !Object.prototype.hasOwnProperty.call(__fs_files, p))
+          throw new Error('ENOENT: ' + p);
+        return {path: p};
+      },
+      stat: function(path) {
+        var p = __norm(path);
+        if (__fs_dirs.indexOf(p) !== -1) return {mode: 0x41ED};
+        if (Object.prototype.hasOwnProperty.call(__fs_files, p)) return {mode: 0x81A4};
+        throw new Error('ENOENT: ' + p);
+      },
+      readFile: function(path) {
+        var p = __norm(path);
+        if (!Object.prototype.hasOwnProperty.call(__fs_files, p))
+          throw new Error('ENOENT: ' + p);
+        return __fs_files[p];
+      },
+      writeFile: function(path, value) {
+        globalThis.__fs_written = {path: path, value: String(value)};
+      }
+    }};
+  ")
+
+  eval_js <- function(script) {
+    if (!grepl("globalThis.__stanli_webr = o;", script, fixed = TRUE)) {
+      # Loading stanc.js / js_webr_core, or reading result/warning scalars.
+      if (grepl("function __stanli_webr_lookup", script, fixed = TRUE))
+        ctx$eval("globalThis.__loaded_core += 1")
+      return(ctx$eval(script))
+    }
+    # Count single-pass compilation calls and verify only the main src file
+    # (zero include temp files) is read from R's temp directory.
+    ctx$eval("globalThis.__compile_calls += 1")
+    m <- regexec("Module\\.FS\\.readFile\\(([^,]+),", script)
+    g <- regmatches(script, m)[[1L]]
+    expect_length(g, 2L)
+    src_path <- ctx$eval(g[[2L]])
+    ctx$eval(sprintf("__fs_files[__norm(%s)] = %s;",
+                     stanli:::js_string_literal(src_path),
+                     jsonlite::toJSON(stanli:::read_utf8_file(src_path),
+                                      auto_unbox = TRUE)))
+    ctx$eval("globalThis.__fs_written = null")
+    status <- ctx$eval(script)
+    written <- ctx$get("__fs_written")
     if (!is.null(written))
       stanli:::write_utf8_file(written$path, written$value)
-    failed
+    status
   }
-  mir <- stanli:::mir_from_webr(eval_js, f$code, include_paths = f$root)
+
+  # (a) Nested #include files load stanc.js + core once and compile in 1 pass.
+  mir <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 1L)
+  expect_identical(as.integer(ctx$eval("globalThis.__compile_calls")), 1L)
   expect_identical(mir, stanli:::mir_from_js(f$code, include_paths = f$root))
-  expect_error(stanli:::mir_from_webr(eval_js, "#include absent.stan\n",
-                                     include_paths = f$root), "absent.stan", fixed = TRUE)
+
+  # (b) Second compile reuses installed stanc.js + js_webr_core.
+  mir2 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 1L)
+  expect_identical(as.integer(ctx$eval("globalThis.__compile_calls")), 2L)
+  expect_identical(mir2, mir)
+
+  # (c) Missing include, .. traversal, sibling-prefix escape, symlink escape,
+  # and absolute paths are all rejected by Module.FS syncLookup and reported.
+  rel_escape <- paste0("../", basename(norm_outside), "/secret.stan")
+  sib_escape <- paste0("../", basename(norm_sibling), "/sib.stan")
+  abs_escape <- paste0(norm_outside, "/secret.stan")
+  for (bad in c("absent.stan", rel_escape, sib_escape, "escape_link.stan",
+                abs_escape, "C:/secret.stan", "\\\\server\\share\\secret.stan")) {
+    expect_error(
+      stanli:::mir_from_webr(eval_js, sprintf('#include "%s"\nmodel {}', bad),
+                             include_paths = norm_root),
+      "Could not find include file", fixed = TRUE, info = bad)
+  }
+
+  # (d) Stack-overflow recovery drops webr_loaded and reloads both stanc.js
+  # and js_webr_core on the next compile.
+  ctx$eval("globalThis.__orig_compile = globalThis.stanli_compile;
+            globalThis.stanli_compile = function() { throw '248,Stack_overflow,-9'; };")
+  expect_error(stanli:::mir_from_webr(eval_js, "model {}"),
+               "ran out of stack space", fixed = TRUE)
+  expect_null(state$webr_loaded)
+  ctx$eval("globalThis.stanli_compile = globalThis.__orig_compile;")
+  mir3 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 2L)
+  expect_identical(mir3, mir)
 })
 
 test_that("CmdStanR-style sampling forwards include paths", {

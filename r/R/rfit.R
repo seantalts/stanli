@@ -62,9 +62,11 @@ rfit_array <- function(object, inc_warmup = FALSE) {
   arr[rows, , , drop = FALSE]
 }
 
-rfit_variables <- function(variables, columns, pars, include = TRUE) {
-  of <- variable_base(fit_column_variables(variables, columns,
-                                           rebuild = FALSE)$col_vars)
+rfit_variables <- function(variables, columns, pars, include = TRUE,
+                           schema = NULL) {
+  of <- column_base(fit_column_variables(variables, columns,
+                                         rebuild = FALSE,
+                                         schema = schema)$col_vars)
   if (is.null(pars)) return(unique(of))
   if (!is.character(pars) || anyNA(pars) || anyDuplicated(pars))
     stop("pars must contain unique parameter names", call. = FALSE)
@@ -89,8 +91,9 @@ extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
   if (permuted && !inherits(object, "stanli_rfit")) object <- as_rfit(object)
   arr <- rfit_array(object, inc_warmup = !permuted && inc_warmup)
   columns <- dimnames(arr)[[3L]]
-  variables <- c(model_variables(object), list(lp__ = integer(0)))
-  pars <- rfit_variables(variables, columns, pars, include)
+  schema <- append_schema_variable(fit_variable_schema(object), "lp__", integer(0))
+  variables <- schema$variables
+  pars <- rfit_variables(variables, columns, pars, include, schema = schema)
   if (!permuted)
     return(arr[, , select_draw_variables(columns, pars), drop = FALSE])
   layout <- variable_layout(variables)
@@ -105,12 +108,14 @@ extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
   chain_rows <- unlist(lapply(seq_len(dim(arr)[2L]), function(chain)
     permutation[[chain]] + (chain - 1L) * n), use.names = FALSE)
   flat <- matrix(arr, nrow = n * dim(arr)[2L])
-  bases <- variable_base(names(variables))
+  bases <- column_base(names(variables))
+  col_vars <- fit_column_variables(variables, columns, rebuild = FALSE,
+                                   schema = schema)$col_vars
   out <- lapply(pars, function(par) {
     if (!par %in% names(variables) && par %in% bases) {
       slots <- names(variables)[bases == par]
       return(nest_tuple_slots(lapply(stats::setNames(nm = slots), function(slot) {
-        index <- match(variable_columns(variables[slot]), columns)
+        index <- which(col_vars == slot)
         array(flat[chain_rows, index], dim = c(length(chain_rows), variables[[slot]]))
       })))
     }
@@ -137,16 +142,18 @@ summary.stanli_rfit <- function(object, pars = NULL,
   # RStan prints matrix/array elements in row-major order in summaries,
   # while extraction retains Stan's column-major serialization order.
   columns <- dimnames(arr)[[3L]]
-  variables <- c(model_variables(object), list(lp__ = integer(0)))
+  schema <- append_schema_variable(fit_variable_schema(object), "lp__", integer(0))
+  variables <- schema$variables
   layout <- variable_layout(variables)
-  of <- fit_column_variables(variables, columns, rebuild = FALSE)$col_vars
+  of <- fit_column_variables(variables, columns, rebuild = FALSE,
+                             schema = schema)$col_vars
   indices <- unlist(lapply(unique(of), function(par) {
     # `of` names runtime variables, which for tuple slots (`g.1:1`) are not
     # prefixes of their column names (`g[1:1]`), so match on `of` itself.
     selected <- which(of == par)
     shape <- layout$dimensions[[par]]
     if (length(shape) > 1L) {
-      names <- variable_columns(variables[par])
+      names <- schema$columns[schema$col_vars == par]
       printed <- as.vector(aperm(array(names, shape), rev(seq_along(shape))))
       selected <- selected[order(match(columns[selected], printed))]
     }
