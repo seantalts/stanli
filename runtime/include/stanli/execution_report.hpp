@@ -1,13 +1,21 @@
 #ifndef STANLI_EXECUTION_REPORT_HPP
 #define STANLI_EXECUTION_REPORT_HPP
 
+#include <stanli/parallel_chunk.hpp>
+
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace stanli {
 struct CompiledModel;
+namespace ir {
+struct KernelSite;
+struct StanLirProgram;
+}  // namespace ir
 
 // Opt-in, thread-local observation of coarse interpreter boundaries. Counts
 // describe constructions/probes, never instruction counts or exclusive time.
@@ -47,6 +55,73 @@ void report_execution_function(const std::string& name, bool compiled,
 std::string execution_report(const CompiledModel& model,
                              const ExecutionTrace* trace = nullptr);
 std::string execution_trace_report(const ExecutionTrace& trace);
+// Shared recursion limit for traversing child programs carried by KernelSite
+// payloads (outlined loops, reduce_sum partial sums, solver callbacks).
+inline constexpr int kMaxSiteChildDepth = 64;
+
+// The density kernel opcode wrapped inside an OP_RUNTIME_INT_DENSITY site,
+// or 0 for other sites or an uninitialized payload.
+uint16_t wrapped_density_opcode(const ir::KernelSite& site);
+
+// Read-only view of the child programs and metadata carried by a KernelSite's
+// payload. Pointer fields refer to storage owned by `site.udata`.
+struct SitePayload {
+  enum class Kind : uint8_t {
+    None,
+    DepthLimit,
+    ParFor,
+    ReduceSum,
+    RuntimeIntDensity,
+    SolverCallback,
+  };
+  struct Child {
+    const ir::StanLirProgram* program = nullptr;
+    const std::vector<ChildWindow>* windows = nullptr;
+  };
+  struct IntDensityArg {
+    bool integer = false;
+    bool scalar = false;
+    bool data_only = false;
+    int64_t offset = 0;
+    int64_t len = 0;
+  };
+  struct DirectPath {
+    bool present = false;
+    bool enabled = false;
+    const std::string* why = nullptr;
+  };
+
+  Kind kind = Kind::None;
+
+  // ParFor / ReduceSum
+  int64_t lo = 0;
+  int64_t hi = 0;
+  int64_t chunks = 1;
+  std::vector<Child> children;
+
+  // RuntimeIntDensity
+  uint16_t inner_opcode = 0;
+  const std::string* density_name = nullptr;
+  bool propto = false;
+  std::vector<IntDensityArg> density_args;
+  bool planned = false;
+  uint8_t variant = 0;
+  const std::vector<int>* idata = nullptr;
+  const std::vector<std::pair<int32_t, int32_t>>* slots = nullptr;
+
+  // SolverCallback
+  const std::string* callback_name = nullptr;
+  const ir::StanLirProgram* callback_program = nullptr;
+  const std::string* callback_refusal = nullptr;
+  std::optional<DirectPath> direct_rk;
+  std::optional<DirectPath> direct_adj;
+};
+
+// Inspect a KernelSite's payload once, guarding nested-program recursion at
+// kMaxSiteChildDepth. Returns Kind::None when `site.udata` is null or has no
+// recognized child payload.
+SitePayload inspect_site_payload(const ir::KernelSite& site, int depth);
+
 // Optional host-selection event through the existing diagnostic sink. No
 // environment lookup is added to evaluation/gradient loops.
 void report_execution_host(const char* host, const CompiledModel& cm,
