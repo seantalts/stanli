@@ -230,19 +230,25 @@ struct BodyCheck {
     }
   }
 
-  double walk_region(const Module& m, const std::vector<OpId>& def,
-                     RegionId r) {
+  double walk_region(const Module& m, const std::vector<OpId>& def, RegionId r,
+                     bool check_safety = true) {
     double ns = 0.0;
     for (OpId oi : m.region(r).ops) {
-      if (!safe) return ns;
+      if (check_safety && !safe) return ns;
       const Op op = m.op(oi);
       switch (op.kind) {
         case OpKind::Print:
-          refuse("body contains Print");
-          return ns;
+          if (check_safety) {
+            refuse("body contains Print");
+            return ns;
+          }
+          break;
         case OpKind::Rng:
-          refuse("body contains Rng");
-          return ns;
+          if (check_safety) {
+            refuse("body contains Rng");
+            return ns;
+          }
+          break;
         case OpKind::TapePushF64:
         case OpKind::TapePopF64:
         case OpKind::TapePushBit:
@@ -255,8 +261,11 @@ struct BodyCheck {
         case OpKind::AdjAccum:
         case OpKind::AdjZero:
         case OpKind::AdjRead:
-          refuse("body contains PostAD/Core op");
-          return ns;
+          if (check_safety) {
+            refuse("body contains PostAD/Core op");
+            return ns;
+          }
+          break;
         case OpKind::TargetAdd:
           has_target_add = true;
           ns += 2.0;
@@ -267,21 +276,23 @@ struct BodyCheck {
           break;
         case OpKind::CallKernel: {
           if (op.aux >= m.sites.size()) {
-            refuse("invalid CallKernel site");
+            if (check_safety) refuse("invalid CallKernel site");
             return ns;
           }
           const KernelSite& s = m.sites[op.aux];
-          // Stateful kernel sites keep their state (or per-trip state stack)
-          // per runner and site without cross-thread synchronization, so keep
-          // loops containing any solver (ODE, DAE, algebra, quadrature)
-          // sequential.
-          if (s.stateful || s.make_state != nullptr) {
-            refuse("body contains stateful kernel site");
-            return ns;
-          }
-          if (is_disallowed_kernel(s.opcode)) {
-            refuse("body contains disallowed/nested-parallel kernel");
-            return ns;
+          if (check_safety) {
+            // Stateful kernel sites keep their state (or per-trip state stack)
+            // per runner and site without cross-thread synchronization, so keep
+            // loops containing any solver (ODE, DAE, algebra, quadrature)
+            // sequential.
+            if (s.stateful || s.make_state != nullptr) {
+              refuse("body contains stateful kernel site");
+              return ns;
+            }
+            if (is_disallowed_kernel(s.opcode)) {
+              refuse("body contains disallowed/nested-parallel kernel");
+              return ns;
+            }
           }
           ns += kernel_site_work_ns(s);
           break;
@@ -294,22 +305,30 @@ struct BodyCheck {
               fits_int32(hi)) {
             trips = hi >= lo ? (hi - lo + 1) : 0;
           }
-          const double inner_ns = walk_region(m, def, op.region_id(0));
+          const double inner_ns =
+              walk_region(m, def, op.region_id(0), check_safety);
           ns += (double)trips * inner_ns;
           break;
         }
         case OpKind::While:
-          // Refuse While loops unconditionally, even when the condition reads
-          // no parameter: parallel chunks run past an earlier trip's reject()
-          // or domain error, so a data-dependent While on a later trip that a
-          // serial loop never reaches could loop forever and hang waiting to
-          // join before rethrowing the earlier error. Allowing While safely
-          // requires a termination proof or chunk cancellation.
-          refuse("body contains While loop");
-          return ns;
+          if (check_safety) {
+            // Refuse While loops unconditionally, even when the condition reads
+            // no parameter: parallel chunks run past an earlier trip's reject()
+            // or domain error, so a data-dependent While on a later trip that a
+            // serial loop never reaches could loop forever and hang waiting to
+            // join before rethrowing the earlier error. Allowing While safely
+            // requires a termination proof or chunk cancellation.
+            refuse("body contains While loop");
+            return ns;
+          }
+          ns += 2.0 * walk_region(m, def, op.region_id(0), false) +
+                walk_region(m, def, op.region_id(1), false);
+          break;
         case OpKind::If: {
-          const double then_ns = walk_region(m, def, op.region_id(0));
-          const double else_ns = walk_region(m, def, op.region_id(1));
+          const double then_ns =
+              walk_region(m, def, op.region_id(0), check_safety);
+          const double else_ns =
+              walk_region(m, def, op.region_id(1), check_safety);
           // Use max rather than average so early-return guards (e.g. cm_ddm,
           // mr_ss) do not dilute the hot branch's cost.
           ns += 2.0 + std::max(then_ns, else_ns);
@@ -352,11 +371,7 @@ struct BodyCheck {
         case OpKind::Gather:
         case OpKind::ScatterAdd:
         case OpKind::Broadcast:
-        case OpKind::Concat: {
-          const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-          ns += 2.0 * (double)len;
-          break;
-        }
+        case OpKind::Concat:
         case OpKind::Cmp:
         case OpKind::Select:
         case OpKind::Cast:
@@ -368,8 +383,11 @@ struct BodyCheck {
           break;
         }
         case OpKind::Count_:
-          refuse("invalid op kind");
-          return ns;
+          if (check_safety) {
+            refuse("invalid op kind");
+            return ns;
+          }
+          break;
       }
     }
     return ns;
@@ -532,6 +550,371 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
   return std::make_pair(kmin, kmax);
 }
 
+constexpr const char* kParForFallbackMsg =
+    "\x01__STANLI_PARFOR_SPEC_FALLBACK__";
+
+// Clones a module op tree across (or within) modules. Supports row-windowed
+// input overrides for plain OP_PAR_FOR outlining, as well as ScatterSum slot
+// dropping/rewriting and speculative NaN-guard fallback emission for segmented
+// OP_PAR_FOR outlining.
+struct IrRegionCloner {
+  const Module& src;
+  Module& dst;
+  std::unordered_map<uint32_t, ValueId> vmap;
+  std::unordered_map<uint32_t, uint32_t> msg_map;
+  std::unordered_set<uint32_t> drop_ops;
+  std::unordered_map<uint32_t, ValueId> insert_to_delta;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_if_outs;
+  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_for_slots;
+  std::unordered_set<uint32_t> spec_nan_guard_ifs;
+  std::unordered_map<uint32_t, ValueId> spec_guard_ew_tbl;
+  std::function<std::optional<ValueId>(const Op&, int)> input_override;
+  bool any_compensated = false;
+  bool has_effect = false;
+  bool has_target_add = false;
+
+  ValueId add_val(Type t) {
+    t.flags &= (uint8_t)~kNeedsAdjoint;
+    const ValueId id{(uint32_t)dst.types.size()};
+    dst.types.push_back(t);
+    return id;
+  }
+
+  uint32_t copy_const_or_arg_pool(const Op& sop, const Type& t) {
+    if (&src == &dst) return sop.aux;
+    const int64_t sz = t.size();
+    if (sop.kind == OpKind::Const) {
+      const uint32_t off = (uint32_t)dst.pool.size();
+      dst.pool.insert(dst.pool.end(), src.pool.begin() + sop.aux,
+                      src.pool.begin() + sop.aux + sz);
+      return off;
+    }
+    const uint32_t off = (uint32_t)dst.data_pool.size();
+    dst.data_pool.insert(dst.data_pool.end(), src.data_pool.begin() + sop.aux,
+                         src.data_pool.begin() + sop.aux + sz);
+    return off;
+  }
+
+  bool try_clone_const_or_arg(const std::vector<OpId>& def, ValueId ov,
+                              std::vector<OpId>* out_ops) {
+    const OpId did = ov.v < def.size() ? def[ov.v] : OpId{};
+    if (!did.valid()) return false;
+    const Op dop = src.op(did);
+    if (dop.kind != OpKind::Const && dop.kind != OpKind::Arg) return false;
+    const Type t = src.type(ov);
+    const ValueId nv = add_val(t);
+    Op nop = dop;
+    nop.aux = copy_const_or_arg_pool(dop, t);
+    nop.first_in = (uint32_t)dst.operands.size();
+    nop.n_in = 0;
+    nop.first_out = (uint32_t)dst.operands.size();
+    nop.n_out = 1;
+    dst.operands.push_back(nv);
+    out_ops->push_back(dst.add_op(nop));
+    vmap[ov.v] = nv;
+    return true;
+  }
+
+  uint32_t clone_msg(uint32_t old_idx) {
+    auto it = msg_map.find(old_idx);
+    if (it != msg_map.end()) return it->second;
+    const uint32_t ni = (uint32_t)dst.messages.size();
+    dst.messages.push_back(src.messages[old_idx]);
+    if (old_idx < src.message_specs.size()) {
+      if (dst.message_specs.size() < ni) dst.message_specs.resize(ni);
+      dst.message_specs.push_back(src.message_specs[old_idx]);
+    }
+    msg_map[old_idx] = ni;
+    return ni;
+  }
+
+  ValueId map_val(ValueId v) {
+    auto it = vmap.find(v.v);
+    if (it == vmap.end())
+      throw std::logic_error("parfor outline: unmapped value");
+    return it->second;
+  }
+
+  void clone_region(RegionId src_r, RegionId dst_r,
+                    const std::vector<uint8_t>* drop_yield = nullptr) {
+    const Region& sreg = src.region(src_r);
+    for (OpId oi : sreg.ops) {
+      if (drop_ops.count(oi.v)) continue;
+      const Op sop = src.op(oi);
+      // Rewrite ScatterSum Insert(arr, idx, old + delta) -> TargetAdd(delta).
+      auto ins_it = insert_to_delta.find(oi.v);
+      if (ins_it != insert_to_delta.end()) {
+        Op tadd;
+        tadd.kind = OpKind::TargetAdd;
+        tadd.flags = kEffect;
+        tadd.first_in = (uint32_t)dst.operands.size();
+        tadd.n_in = 1;
+        dst.operands.push_back(map_val(ins_it->second));
+        tadd.first_out = (uint32_t)dst.operands.size();
+        tadd.n_out = 0;
+        dst.regions[dst_r.v].ops.push_back(dst.add_op(tadd));
+        has_target_add = true;
+        continue;
+      }
+
+      // Drop selected outputs from Yield ops.
+      if (sop.kind == OpKind::Yield && drop_yield != nullptr) {
+        Op nop = sop;
+        nop.first_in = (uint32_t)dst.operands.size();
+        uint16_t kept = 0;
+        for (int k = 0; k < sop.n_in; ++k) {
+          if (k < (int)drop_yield->size() && (*drop_yield)[(size_t)k]) continue;
+          dst.operands.push_back(map_val(src.in(sop, k)));
+          ++kept;
+        }
+        nop.n_in = kept;
+        nop.first_out = (uint32_t)dst.operands.size();
+        nop.n_out = 0;
+        dst.regions[dst_r.v].ops.push_back(dst.add_op(nop));
+        continue;
+      }
+
+      Op nop = sop;
+      const std::vector<uint8_t>* my_drop_if = nullptr;
+      const std::vector<uint8_t>* my_drop_for = nullptr;
+      if (sop.kind == OpKind::If) {
+        auto it = drop_if_outs.find(oi.v);
+        if (it != drop_if_outs.end()) my_drop_if = &it->second;
+      } else if (sop.kind == OpKind::For) {
+        auto it = drop_for_slots.find(oi.v);
+        if (it != drop_for_slots.end()) my_drop_for = &it->second;
+      }
+
+      // Resolve inputs before taking dst.operands.size() so input_override may
+      // emit helper ops (such as row-window slot index arithmetic) into dst.
+      std::vector<ValueId> resolved_ins;
+      resolved_ins.reserve(sop.n_in);
+      for (int k = 0; k < sop.n_in; ++k) {
+        if (my_drop_for && k >= 2 && (k - 2) < (int)my_drop_for->size() &&
+            (*my_drop_for)[(size_t)(k - 2)])
+          continue;
+        const auto overridden =
+            input_override ? input_override(sop, k) : std::optional<ValueId>{};
+        resolved_ins.push_back(overridden ? *overridden
+                                          : map_val(src.in(sop, k)));
+      }
+      nop.first_in = (uint32_t)dst.operands.size();
+      nop.n_in = (uint16_t)resolved_ins.size();
+      dst.operands.insert(dst.operands.end(), resolved_ins.begin(),
+                          resolved_ins.end());
+
+      // Map outputs.
+      nop.first_out = (uint32_t)dst.operands.size();
+      uint16_t n_out = 0;
+      const auto* drop_out = my_drop_if ? my_drop_if : my_drop_for;
+      for (int k = 0; k < sop.n_out; ++k) {
+        if (drop_out && k < (int)drop_out->size() && (*drop_out)[(size_t)k])
+          continue;
+        const ValueId old_y = src.out(sop, k);
+        const ValueId new_y = add_val(src.type(old_y));
+        vmap[old_y.v] = new_y;
+        dst.operands.push_back(new_y);
+        ++n_out;
+      }
+      nop.n_out = n_out;
+
+      if (sop.kind == OpKind::Const || sop.kind == OpKind::Arg) {
+        nop.aux = copy_const_or_arg_pool(sop, src.type(src.out(sop, 0)));
+      } else if (sop.kind == OpKind::CallKernel) {
+        const uint32_t sidx = (uint32_t)dst.sites.size();
+        dst.sites.push_back(src.sites[sop.aux]);
+        nop.aux = sidx;
+      } else if (sop.kind == OpKind::Reject || sop.kind == OpKind::FatalError) {
+        nop.aux = clone_msg(sop.aux);
+        if (sop.flags & kEffect) has_effect = true;
+      } else if (sop.kind == OpKind::CheckIndex) {
+        if (sop.sub > 0) nop.sub = (uint16_t)(clone_msg(sop.sub - 1) + 1);
+      } else if (sop.kind == OpKind::TargetAdd) {
+        if (sop.flags & kCompensated) any_compensated = true;
+        has_target_add = true;
+      }
+
+      if (sop.n_regions > 0) {
+        const uint32_t first_r = (uint32_t)dst.regions.size();
+        nop.first_region = first_r;
+        nop.n_regions = sop.n_regions;
+        for (int k = 0; k < sop.n_regions; ++k) dst.regions.emplace_back();
+        const bool is_spec_guard = sop.kind == OpKind::If &&
+                                   sop.n_regions == 2 &&
+                                   spec_nan_guard_ifs.count(oi.v) != 0;
+        if (is_spec_guard) {
+          // Clone the else arm normally; replace the speculative then arm with
+          // a runtime fallback sentinel (guarded by the slot's ever_written
+          // bitmask when the slot is Hybrid so static ReadOnly holes run fast
+          // without falling back).
+          const RegionId sr0 = sop.region_id(0);
+          const RegionId sr1 = sop.region_id(1);
+          const RegionId dr1{first_r + 1u};
+          clone_region(sr1, dr1, drop_out);
+          const RegionId dr0{first_r};
+          auto emit_fallback_fatal = [&](RegionId tr_id) {
+            const uint32_t msg_idx = (uint32_t)dst.messages.size();
+            dst.messages.emplace_back(kParForFallbackMsg);
+            Op fb;
+            fb.kind = OpKind::FatalError;
+            fb.aux = msg_idx;
+            fb.flags = kEffect | kMayThrow;
+            fb.first_in = (uint32_t)dst.operands.size();
+            fb.n_in = 0;
+            fb.first_out = (uint32_t)dst.operands.size();
+            fb.n_out = 0;
+            dst.regions[tr_id.v].ops.push_back(dst.add_op(fb));
+          };
+          auto ew_it = spec_guard_ew_tbl.find(oi.v);
+          const auto& sr0_ops = src.region(sr0).ops;
+          Op src_ext_op{};
+          bool have_ext = false;
+          if (ew_it != spec_guard_ew_tbl.end() && !sr0_ops.empty()) {
+            const Op op0 = src.op(sr0_ops[0]);
+            if (op0.kind == OpKind::Extract && op0.n_in >= 2) {
+              src_ext_op = op0;
+              have_ext = true;
+            }
+          }
+          if (have_ext) {
+            const ValueId ew_v = add_val(Type::scalar(Elem::I32));
+            Op eop;
+            eop.kind = OpKind::Extract;
+            eop.first_in = (uint32_t)dst.operands.size();
+            eop.n_in = src_ext_op.n_in;
+            dst.operands.push_back(ew_it->second);
+            for (int ii = 1; ii < src_ext_op.n_in; ++ii)
+              dst.operands.push_back(map_val(src.in(src_ext_op, ii)));
+            eop.first_out = (uint32_t)dst.operands.size();
+            eop.n_out = 1;
+            dst.operands.push_back(ew_v);
+            dst.regions[dr0.v].ops.push_back(dst.add_op(eop));
+
+            const ValueId zv = add_val(Type::scalar(Elem::I32));
+            Op zop;
+            zop.kind = OpKind::Const;
+            zop.aux = (uint32_t)dst.pool.size();
+            dst.pool.push_back(0.0);
+            zop.first_in = (uint32_t)dst.operands.size();
+            zop.n_in = 0;
+            zop.first_out = (uint32_t)dst.operands.size();
+            zop.n_out = 1;
+            dst.operands.push_back(zv);
+            dst.regions[dr0.v].ops.push_back(dst.add_op(zop));
+
+            const ValueId cv = add_val(Type::scalar(Elem::I1));
+            Op cop;
+            cop.kind = OpKind::Cmp;
+            cop.sub = (uint16_t)CmpOp::Ne;
+            cop.first_in = (uint32_t)dst.operands.size();
+            cop.n_in = 2;
+            dst.operands.push_back(ew_v);
+            dst.operands.push_back(zv);
+            cop.first_out = (uint32_t)dst.operands.size();
+            cop.n_out = 1;
+            dst.operands.push_back(cv);
+            dst.regions[dr0.v].ops.push_back(dst.add_op(cop));
+
+            const uint32_t g_r0 = (uint32_t)dst.regions.size();
+            dst.regions.emplace_back();
+            dst.regions.emplace_back();
+            emit_fallback_fatal(RegionId{g_r0});
+            {
+              Op gy;
+              gy.kind = OpKind::Yield;
+              gy.first_in = (uint32_t)dst.operands.size();
+              gy.n_in = 0;
+              gy.first_out = (uint32_t)dst.operands.size();
+              gy.n_out = 0;
+              dst.regions[g_r0].ops.push_back(dst.add_op(gy));
+              Op gy2 = gy;
+              dst.regions[g_r0 + 1u].ops.push_back(dst.add_op(gy2));
+            }
+            Op gif;
+            gif.kind = OpKind::If;
+            gif.first_in = (uint32_t)dst.operands.size();
+            gif.n_in = 1;
+            dst.operands.push_back(cv);
+            gif.first_out = (uint32_t)dst.operands.size();
+            gif.n_out = 0;
+            gif.first_region = g_r0;
+            gif.n_regions = 2;
+            dst.regions[dr0.v].ops.push_back(dst.add_op(gif));
+
+            clone_region(sr0, dr0, drop_out);
+          } else {
+            const Op ey = src.op(src.region(sr1).ops.back());
+            emit_fallback_fatal(dr0);
+            // Build dummy Yield matching the kept If outputs.
+            std::vector<ValueId> dummy_ins;
+            for (int k = 0; k < sop.n_out; ++k) {
+              if (drop_out && k < (int)drop_out->size() &&
+                  (*drop_out)[(size_t)k])
+                continue;
+              const ValueId ev = src.in(ey, k);
+              auto it = vmap.find(ev.v);
+              if (it != vmap.end()) {
+                bool in_sr1 = false;
+                for (OpId r_oi : src.region(sr1).ops) {
+                  const Op rop = src.op(r_oi);
+                  for (int o = 0; o < rop.n_out; ++o)
+                    if (src.out(rop, o) == ev) in_sr1 = true;
+                }
+                if (!in_sr1) {
+                  dummy_ins.push_back(it->second);
+                  continue;
+                }
+              }
+              const Type et = src.type(ev);
+              const ValueId zv = add_val(et);
+              Op zop;
+              zop.kind = OpKind::Const;
+              zop.aux = (uint32_t)dst.pool.size();
+              dst.pool.insert(dst.pool.end(), (size_t)et.size(), 0.0);
+              zop.first_in = (uint32_t)dst.operands.size();
+              zop.n_in = 0;
+              zop.first_out = (uint32_t)dst.operands.size();
+              zop.n_out = 1;
+              dst.operands.push_back(zv);
+              dst.regions[dr0.v].ops.push_back(dst.add_op(zop));
+              dummy_ins.push_back(zv);
+            }
+            Op ty;
+            ty.kind = OpKind::Yield;
+            ty.first_in = (uint32_t)dst.operands.size();
+            ty.n_in = (uint16_t)dummy_ins.size();
+            for (ValueId dv : dummy_ins) dst.operands.push_back(dv);
+            ty.first_out = (uint32_t)dst.operands.size();
+            ty.n_out = 0;
+            dst.regions[dr0.v].ops.push_back(dst.add_op(ty));
+          }
+        } else {
+          for (int k = 0; k < sop.n_regions; ++k) {
+            const RegionId sr = sop.region_id(k);
+            const RegionId dr{first_r + (uint32_t)k};
+            const Region& sub_src = src.region(sr);
+            for (size_t ai = 0; ai < sub_src.args.size(); ++ai) {
+              if (my_drop_for && ai >= 1 && (ai - 1) < my_drop_for->size() &&
+                  (*my_drop_for)[ai - 1])
+                continue;
+              const ValueId sa = sub_src.args[ai];
+              const ValueId da = add_val(src.type(sa));
+              vmap[sa.v] = da;
+              dst.regions[dr.v].args.push_back(da);
+            }
+            clone_region(sr, dr, drop_out);
+          }
+        }
+      } else {
+        nop.first_region = 0;
+        nop.n_regions = 0;
+      }
+
+      dst.regions[dst_r.v].ops.push_back(dst.add_op(nop));
+    }
+  }
+};
+
 // Clones a For loop from parent `m` into a standalone child StanLirProgram
 // taking (lo, hi, captured...) -> target delta (no explicit outputs,
 // has_target = true, joint FwdBwd).
@@ -557,11 +940,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   cm->idata = m.idata;
   Builder b(*cm);
   const uint32_t child_fn = b.begin_function(FunctionRole::LogProb);
-  auto add_val = [&](Type t) -> ValueId {
-    const ValueId id{(uint32_t)cm->types.size()};
-    cm->types.push_back(t);
-    return id;
-  };
+  IrRegionCloner cloner{m, *cm};
 
   // Param 0: lo (scalar I32, inactive), Param 1: hi (scalar I32, inactive).
   const ValueId p_lo =
@@ -573,7 +952,6 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   ins.push_back(LiveIn{"parfor_lo", 1, false, false});
   ins.push_back(LiveIn{"parfor_hi", 1, false, false});
 
-  std::unordered_map<uint32_t, ValueId> vmap;
   std::vector<int64_t> cap_at;
   // Per captured value: its row window [kmin, kmax], if it has one.
   std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
@@ -581,51 +959,9 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   const int64_t max_trips = ChunkPlan{info.hi - info.lo + 1, chunks}.longest();
 
   int64_t flat_at = 2;
+  auto& child_body_ops = cm->regions[cm->functions[child_fn].body.v].ops;
   for (ValueId ov : outer_vals) {
-    const OpId did = ov.v < def.size() ? def[ov.v] : OpId{};
-    if (did.valid()) {
-      const Op dop = m.op(did);
-      if (dop.kind == OpKind::Const) {
-        // Clone Const directly into child's pool.
-        const Type t = m.type(ov);
-        const int64_t sz = t.size();
-        const uint32_t off = (uint32_t)cm->pool.size();
-        cm->pool.insert(cm->pool.end(), m.pool.begin() + dop.aux,
-                        m.pool.begin() + dop.aux + sz);
-        const ValueId nv = add_val(t);
-        Op nop = dop;
-        nop.aux = off;
-        nop.first_in = (uint32_t)cm->operands.size();
-        nop.n_in = 0;
-        nop.first_out = (uint32_t)cm->operands.size();
-        nop.n_out = 1;
-        cm->operands.push_back(nv);
-        const OpId nid = cm->add_op(nop);
-        cm->region(cm->functions[child_fn].body).ops.push_back(nid);
-        vmap[ov.v] = nv;
-        continue;
-      }
-      if (dop.kind == OpKind::Arg) {
-        // Clone Arg directly into child's data_pool (zero per-eval copy!).
-        const Type t = m.type(ov);
-        const int64_t sz = t.size();
-        const uint32_t off = (uint32_t)cm->data_pool.size();
-        cm->data_pool.insert(cm->data_pool.end(), m.data_pool.begin() + dop.aux,
-                             m.data_pool.begin() + dop.aux + sz);
-        const ValueId nv = add_val(t);
-        Op nop = dop;
-        nop.aux = off;
-        nop.first_in = (uint32_t)cm->operands.size();
-        nop.n_in = 0;
-        nop.first_out = (uint32_t)cm->operands.size();
-        nop.n_out = 1;
-        cm->operands.push_back(nv);
-        const OpId nid = cm->add_op(nop);
-        cm->region(cm->functions[child_fn].body).ops.push_back(nid);
-        vmap[ov.v] = nv;
-        continue;
-      }
-    }
+    if (cloner.try_clone_const_or_arg(def, ov, &child_body_ops)) continue;
     // Captured runtime value: pass as a parameter of the child function.
     const Type t = m.type(ov);
     const bool act = stage.active(ov);
@@ -635,7 +971,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     const auto rows = row_window(m, def, for_op, ov, info.lo, info.hi);
     if (rows) pt.dims[0] = (int32_t)(max_trips + rows->second - rows->first);
     const ValueId pv = b.param(pt, /*static_var=*/svar, /*active=*/act);
-    vmap[ov.v] = pv;
+    cloner.vmap[ov.v] = pv;
     if (rows) rows_kmin[pv.v] = rows->first;
     out.captured_vals.push_back(ov);
     out.captured_active.push_back(act);
@@ -653,18 +989,14 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   const RegionId child_for_body{(uint32_t)cm->regions.size()};
   cm->regions.emplace_back();
   const ValueId orig_iv = m.region(orig_body).args[0];
-  ValueId new_iv;
-  {
-    Type iv_t = m.type(orig_iv);
-    iv_t.flags &= (uint8_t)~kNeedsAdjoint;
-    new_iv = add_val(iv_t);
-    vmap[orig_iv.v] = new_iv;
-    cm->regions[child_for_body.v].args.push_back(new_iv);
-  }
+  const ValueId new_iv = cloner.add_val(m.type(orig_iv));
+  cloner.vmap[orig_iv.v] = new_iv;
+  cm->regions[child_for_body.v].args.push_back(new_iv);
+
   std::vector<OpId> index_ops;
   std::unordered_map<int64_t, ValueId> slot_index;
   auto int_binary = [&](BinaryOp sub, ValueId a, ValueId c) {
-    const ValueId y = add_val(Type::scalar(Elem::I32));
+    const ValueId y = cloner.add_val(Type::scalar(Elem::I32));
     Op op;
     op.kind = OpKind::Binary;
     op.sub = (uint16_t)sub;
@@ -686,7 +1018,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
       y = int_binary(BinaryOp::ISub, new_iv, p_lo);
     } else {
       const ValueId base = slot_index_of(0);
-      const ValueId k = add_val(Type::scalar(Elem::I32));
+      const ValueId k = cloner.add_val(Type::scalar(Elem::I32));
       Op cop;
       cop.kind = OpKind::Const;
       cop.aux = (uint32_t)cm->pool.size();
@@ -703,126 +1035,22 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     return y;
   };
 
-  // Remap messages lazily so Reject / FatalError / CheckIndex stay valid.
-  std::unordered_map<uint32_t, uint32_t> msg_map;
-  auto clone_msg = [&](uint32_t old_idx) -> uint32_t {
-    auto it = msg_map.find(old_idx);
-    if (it != msg_map.end()) return it->second;
-    const uint32_t ni = (uint32_t)cm->messages.size();
-    cm->messages.push_back(m.messages[old_idx]);
-    if (old_idx < m.message_specs.size()) {
-      if (cm->message_specs.size() < ni) cm->message_specs.resize(ni);
-      cm->message_specs.push_back(m.message_specs[old_idx]);
+  cloner.input_override = [&](const Op& sop, int k) -> std::optional<ValueId> {
+    if (k == 1 && sop.kind == OpKind::Extract && sop.n_in == 2) {
+      const auto kmin = rows_kmin.find(cloner.map_val(m.in(sop, 0)).v);
+      if (kmin != rows_kmin.end()) {
+        const auto off = iv_offset(m, def, orig_iv, m.in(sop, 1));
+        if (!off) throw std::logic_error("parfor outline: row window");
+        return slot_index_of(*off - kmin->second);
+      }
     }
-    msg_map[old_idx] = ni;
-    return ni;
+    return std::nullopt;
   };
-
-  auto map_val = [&](ValueId v) -> ValueId {
-    auto it = vmap.find(v.v);
-    if (it == vmap.end())
-      throw std::logic_error("parfor outline: unmapped value");
-    return it->second;
-  };
-
-  std::function<void(RegionId, RegionId)> clone_region_ops =
-      [&](RegionId src_r, RegionId dst_r) {
-        const Region& sreg = m.region(src_r);
-        for (OpId oi : sreg.ops) {
-          const Op sop = m.op(oi);
-          Op nop = sop;
-
-          // Map inputs; a row window's element is read at its slot index.
-          std::optional<ValueId> slot;
-          if (sop.kind == OpKind::Extract && sop.n_in == 2) {
-            const auto kmin = rows_kmin.find(map_val(m.in(sop, 0)).v);
-            if (kmin != rows_kmin.end()) {
-              const auto k = iv_offset(m, def, orig_iv, m.in(sop, 1));
-              if (!k) throw std::logic_error("parfor outline: row window");
-              slot = slot_index_of(*k - kmin->second);
-            }
-          }
-          nop.first_in = (uint32_t)cm->operands.size();
-          nop.n_in = sop.n_in;
-          for (int k = 0; k < sop.n_in; ++k)
-            cm->operands.push_back(k == 1 && slot ? *slot
-                                                  : map_val(m.in(sop, k)));
-
-          // Allocate outputs.
-          nop.first_out = (uint32_t)cm->operands.size();
-          nop.n_out = sop.n_out;
-          for (int k = 0; k < sop.n_out; ++k) {
-            const ValueId old_y = m.out(sop, k);
-            Type yt = m.type(old_y);
-            yt.flags &= (uint8_t)~kNeedsAdjoint;
-            const ValueId new_y = add_val(yt);
-            vmap[old_y.v] = new_y;
-            cm->operands.push_back(new_y);
-          }
-
-          // Remap aux/sub references to Module tables.
-          if (sop.kind == OpKind::Const) {
-            const Type t = m.type(m.out(sop, 0));
-            const int64_t sz = t.size();
-            const uint32_t off = (uint32_t)cm->pool.size();
-            cm->pool.insert(cm->pool.end(), m.pool.begin() + sop.aux,
-                            m.pool.begin() + sop.aux + sz);
-            nop.aux = off;
-          } else if (sop.kind == OpKind::Arg) {
-            const Type t = m.type(m.out(sop, 0));
-            const int64_t sz = t.size();
-            const uint32_t off = (uint32_t)cm->data_pool.size();
-            cm->data_pool.insert(cm->data_pool.end(),
-                                 m.data_pool.begin() + sop.aux,
-                                 m.data_pool.begin() + sop.aux + sz);
-            nop.aux = off;
-          } else if (sop.kind == OpKind::CallKernel) {
-            const uint32_t sidx = (uint32_t)cm->sites.size();
-            cm->sites.push_back(m.sites[sop.aux]);
-            nop.aux = sidx;
-          } else if (sop.kind == OpKind::Reject ||
-                     sop.kind == OpKind::FatalError) {
-            nop.aux = clone_msg(sop.aux);
-            if (sop.flags & kEffect) out.has_effect = true;
-          } else if (sop.kind == OpKind::CheckIndex) {
-            if (sop.sub > 0) nop.sub = (uint16_t)(clone_msg(sop.sub - 1) + 1);
-          } else if (sop.kind == OpKind::TargetAdd) {
-            if (sop.flags & kCompensated) out.any_compensated = true;
-          }
-
-          // Clone nested regions (contiguous in cm->regions).
-          if (sop.n_regions > 0) {
-            const uint32_t first_r = (uint32_t)cm->regions.size();
-            nop.first_region = first_r;
-            nop.n_regions = sop.n_regions;
-            for (int k = 0; k < sop.n_regions; ++k) {
-              cm->regions.emplace_back();
-            }
-            for (int k = 0; k < sop.n_regions; ++k) {
-              const RegionId sr = sop.region_id(k);
-              const RegionId dr{first_r + (uint32_t)k};
-              const Region& sub_src = m.region(sr);
-              for (ValueId sa : sub_src.args) {
-                Type at = m.type(sa);
-                at.flags &= (uint8_t)~kNeedsAdjoint;
-                const ValueId da = add_val(at);
-                vmap[sa.v] = da;
-                cm->regions[dr.v].args.push_back(da);
-              }
-              clone_region_ops(sr, dr);
-            }
-          } else {
-            nop.first_region = 0;
-            nop.n_regions = 0;
-          }
-
-          const OpId nid = cm->add_op(nop);
-          cm->regions[dst_r.v].ops.push_back(nid);
-        }
-      };
 
   // Emit the For(p_lo, p_hi) loop in child_fn's body.
-  clone_region_ops(orig_body, child_for_body);
+  cloner.clone_region(orig_body, child_for_body);
+  out.any_compensated = cloner.any_compensated;
+  out.has_effect = cloner.has_effect;
   {
     auto& body_ops = cm->regions[child_for_body.v].ops;
     body_ops.insert(body_ops.begin(), index_ops.begin(), index_ops.end());
@@ -909,8 +1137,6 @@ constexpr int64_t kSegMaxInnerForTrips = 4096;
 constexpr int64_t kSegMaxTraceOps = 60'000'000;
 constexpr int64_t kSegMaxOverlayBytes = 32 * 1024 * 1024;
 constexpr int64_t kSegMinSegments = 2;
-constexpr const char* kParForFallbackMsg =
-    "\x01__STANLI_PARFOR_SPEC_FALLBACK__";
 
 }  // namespace
 
@@ -1039,6 +1265,38 @@ bool eval_data_pure_op(const Module& m, const Op& op,
                        DataVec* out) {
   const int64_t out_sz = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 0;
   if (out_sz < 0 || out_sz > kSegMaxDataElems) return false;
+  auto eval_broadcast2 = [&](auto fn) -> bool {
+    const DataVec* a = get(m.in(op, 0));
+    const DataVec* b = get(m.in(op, 1));
+    if (!a || !b) return false;
+    const int64_t la = (int64_t)a->size(), lb = (int64_t)b->size();
+    if ((la != out_sz && la != 1) || (lb != out_sz && lb != 1)) return false;
+    out->resize((size_t)out_sz);
+    for (int64_t i = 0; i < out_sz; ++i) {
+      if (!fn((*a)[la == 1 ? 0 : (size_t)i], (*b)[lb == 1 ? 0 : (size_t)i],
+              &(*out)[(size_t)i]))
+        return false;
+    }
+    return true;
+  };
+  auto eval_broadcast3 = [&](auto fn) -> bool {
+    const DataVec* a = get(m.in(op, 0));
+    const DataVec* b = get(m.in(op, 1));
+    const DataVec* c = get(m.in(op, 2));
+    if (!a || !b || !c) return false;
+    const int64_t la = (int64_t)a->size(), lb = (int64_t)b->size(),
+                  lc = (int64_t)c->size();
+    if ((la != out_sz && la != 1) || (lb != out_sz && lb != 1) ||
+        (lc != out_sz && lc != 1))
+      return false;
+    out->resize((size_t)out_sz);
+    for (int64_t i = 0; i < out_sz; ++i) {
+      (*out)[(size_t)i] =
+          fn((*a)[la == 1 ? 0 : (size_t)i], (*b)[lb == 1 ? 0 : (size_t)i],
+             (*c)[lc == 1 ? 0 : (size_t)i]);
+    }
+    return true;
+  };
   switch (op.kind) {
     case OpKind::Const:
     case OpKind::Arg:
@@ -1066,10 +1324,9 @@ bool eval_data_pure_op(const Module& m, const Op& op,
         if (cop == CastOp::ToF64) {
           (*out)[(size_t)i] = v;
         } else if (cop == CastOp::ToI32) {
-          if (!std::isfinite(v) || v < std::numeric_limits<int32_t>::min() ||
-              v > std::numeric_limits<int32_t>::max())
-            return false;
-          (*out)[(size_t)i] = (double)(int32_t)v;
+          const double tv = std::trunc(v);
+          if (!ir::narrow<int32_t>(tv)) return false;
+          (*out)[(size_t)i] = tv;
         } else if (cop == CastOp::ToI1) {
           (*out)[(size_t)i] = v != 0.0 ? 1.0 : 0.0;
         } else {
@@ -1081,6 +1338,9 @@ bool eval_data_pure_op(const Module& m, const Op& op,
     case OpKind::CheckIndex: {
       const DataVec* a = get(m.in(op, 0));
       if (!a || a->size() != 1) return false;
+      int64_t idx = 0;
+      if (!seg_as_int((*a)[0], &idx) || idx < 1 || idx > (int64_t)op.aux)
+        return false;
       *out = *a;
       return true;
     }
@@ -1095,81 +1355,28 @@ bool eval_data_pure_op(const Module& m, const Op& op,
       }
       return true;
     }
-    case OpKind::Binary: {
-      const DataVec* a = get(m.in(op, 0));
-      const DataVec* b = get(m.in(op, 1));
-      if (!a || !b) return false;
-      const int64_t la = (int64_t)a->size(), lb = (int64_t)b->size();
-      if ((la != out_sz && la != 1) || (lb != out_sz && lb != 1)) return false;
-      out->resize((size_t)out_sz);
-      for (int64_t i = 0; i < out_sz; ++i) {
-        if (!eval_data_binary((BinaryOp)op.sub, (*a)[la == 1 ? 0 : (size_t)i],
-                              (*b)[lb == 1 ? 0 : (size_t)i],
-                              &(*out)[(size_t)i]))
-          return false;
-      }
-      return true;
-    }
-    case OpKind::Ternary: {
+    case OpKind::Binary:
+      return eval_broadcast2([&](double a, double b, double* y) {
+        return eval_data_binary((BinaryOp)op.sub, a, b, y);
+      });
+    case OpKind::Ternary:
       if ((TernaryOp)op.sub != TernaryOp::Fma) return false;
-      const DataVec* a = get(m.in(op, 0));
-      const DataVec* b = get(m.in(op, 1));
-      const DataVec* c = get(m.in(op, 2));
-      if (!a || !b || !c) return false;
-      const int64_t la = (int64_t)a->size(), lb = (int64_t)b->size(),
-                    lc = (int64_t)c->size();
-      if ((la != out_sz && la != 1) || (lb != out_sz && lb != 1) ||
-          (lc != out_sz && lc != 1))
-        return false;
-      out->resize((size_t)out_sz);
-      for (int64_t i = 0; i < out_sz; ++i) {
-        double av = (*a)[la == 1 ? 0 : (size_t)i];
-        double bv = (*b)[lb == 1 ? 0 : (size_t)i];
-        double cv = (*c)[lc == 1 ? 0 : (size_t)i];
+      return eval_broadcast3([&](double a, double b, double c) {
         if ((op.aux & kFmaContracted) != 0) {
-          if (op.aux & kFmaNegProduct) av = -av;
-          if (op.aux & kFmaNegAddend) cv = -cv;
-          (*out)[(size_t)i] = ir::contracted_fma(av, bv, cv);
-        } else {
-          (*out)[(size_t)i] = std::fma(av, bv, cv);
+          if (op.aux & kFmaNegProduct) a = -a;
+          if (op.aux & kFmaNegAddend) c = -c;
+          return ir::contracted_fma(a, b, c);
         }
-      }
-      return true;
-    }
-    case OpKind::Cmp: {
-      const DataVec* a = get(m.in(op, 0));
-      const DataVec* b = get(m.in(op, 1));
-      if (!a || !b) return false;
-      const int64_t la = (int64_t)a->size(), lb = (int64_t)b->size();
-      if ((la != out_sz && la != 1) || (lb != out_sz && lb != 1)) return false;
-      out->resize((size_t)out_sz);
-      for (int64_t i = 0; i < out_sz; ++i) {
-        (*out)[(size_t)i] =
-            eval_data_cmp((CmpOp)op.sub, (*a)[la == 1 ? 0 : (size_t)i],
-                          (*b)[lb == 1 ? 0 : (size_t)i])
-                ? 1.0
-                : 0.0;
-      }
-      return true;
-    }
-    case OpKind::Select: {
-      const DataVec* c = get(m.in(op, 0));
-      const DataVec* a = get(m.in(op, 1));
-      const DataVec* b = get(m.in(op, 2));
-      if (!c || !a || !b) return false;
-      const int64_t lc = (int64_t)c->size(), la = (int64_t)a->size(),
-                    lb = (int64_t)b->size();
-      if ((lc != out_sz && lc != 1) || (la != out_sz && la != 1) ||
-          (lb != out_sz && lb != 1))
-        return false;
-      out->resize((size_t)out_sz);
-      for (int64_t i = 0; i < out_sz; ++i) {
-        (*out)[(size_t)i] = (*c)[lc == 1 ? 0 : (size_t)i] != 0.0
-                                ? (*a)[la == 1 ? 0 : (size_t)i]
-                                : (*b)[lb == 1 ? 0 : (size_t)i];
-      }
-      return true;
-    }
+        return std::fma(a, b, c);
+      });
+    case OpKind::Cmp:
+      return eval_broadcast2([&](double a, double b, double* y) {
+        *y = eval_data_cmp((CmpOp)op.sub, a, b) ? 1.0 : 0.0;
+        return true;
+      });
+    case OpKind::Select:
+      return eval_broadcast3(
+          [](double c, double a, double b) { return c != 0.0 ? a : b; });
     case OpKind::Extract: {
       const DataVec* x = get(m.in(op, 0));
       if (!x) return false;
@@ -1258,19 +1465,15 @@ bool eval_data_pure_op(const Module& m, const Op& op,
       const DataVec* x = get(m.in(op, 0));
       if (!x) return false;
       const auto rop = (ReduceOp)op.sub;
-      if (rop == ReduceOp::Sum) {
-        out->assign(
-            1, sum_grouped(x->data(), (int64_t)x->size(), (SumGrouping)op.law));
+      if ((rop == ReduceOp::Max || rop == ReduceOp::Min) && x->empty())
+        return false;
+      try {
+        out->assign(1, ir::reduce_row_value(rop, op.law, op.aux, x->data(),
+                                            (int64_t)x->size()));
         return true;
+      } catch (...) {
+        return false;
       }
-      if (x->empty()) return false;
-      if (rop == ReduceOp::Max || rop == ReduceOp::Min) {
-        out->assign(1, ir::extremum_value(x->data(), (int64_t)x->size(),
-                                          rop == ReduceOp::Max,
-                                          op.law == kExtremaPropagateNan));
-        return true;
-      }
-      return false;
     }
     default:
       return false;
@@ -3263,94 +3466,6 @@ struct SegTracer {
   }
 };
 
-// Cost estimate for a segmented For loop body, allowing verified data-only
-// While loops (unlike BodyCheck which refuses While unconditionally).
-double seg_body_work_ns(const Module& m, const std::vector<OpId>& def,
-                        RegionId root, bool* has_tadd) {
-  static constexpr int64_t kUnknownTrips = 8;
-  double ns = 0.0;
-  for (OpId oi : m.region(root).ops) {
-    const Op op = m.op(oi);
-    switch (op.kind) {
-      case OpKind::TargetAdd:
-        *has_tadd = true;
-        ns += 2.0;
-        break;
-      case OpKind::Reject:
-      case OpKind::FatalError:
-        ns += 2.0;
-        break;
-      case OpKind::CallKernel:
-        if (op.aux < m.sites.size()) ns += kernel_site_work_ns(m.sites[op.aux]);
-        break;
-      case OpKind::For: {
-        int64_t lo = 0, hi = 0;
-        int64_t trips = kUnknownTrips;
-        if (const_int_value(m, def, m.in(op, 0), &lo) &&
-            const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
-            fits_int32(hi)) {
-          trips = hi >= lo ? (hi - lo + 1) : 0;
-        }
-        ns +=
-            (double)trips * seg_body_work_ns(m, def, op.region_id(0), has_tadd);
-        break;
-      }
-      case OpKind::While:
-        ns += 2.0 * seg_body_work_ns(m, def, op.region_id(0), has_tadd) +
-              seg_body_work_ns(m, def, op.region_id(1), has_tadd);
-        break;
-      case OpKind::If:
-        ns +=
-            2.0 + std::max(seg_body_work_ns(m, def, op.region_id(0), has_tadd),
-                           seg_body_work_ns(m, def, op.region_id(1), has_tadd));
-        break;
-      case OpKind::Unary: {
-        const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-        ns += (is_heavy_unary((UnaryOp)op.sub) ? 15.0 : 2.0) * (double)len;
-        break;
-      }
-      case OpKind::Binary: {
-        const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-        ns += (is_heavy_binary((BinaryOp)op.sub) ? 15.0 : 2.0) * (double)len;
-        break;
-      }
-      case OpKind::Ternary: {
-        const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-        ns += 3.0 * (double)len;
-        break;
-      }
-      case OpKind::Reduce: {
-        const int64_t len = op.n_in > 0 ? m.type(m.in(op, 0)).size() : 1;
-        const bool lse = (ReduceOp)op.sub == ReduceOp::LogSumExp;
-        ns += (lse ? 18.0 : 2.5) * (double)len;
-        break;
-      }
-      case OpKind::DotRun: {
-        const int64_t len = std::max<int64_t>(1, (int64_t)op.aux);
-        ns += 2.5 * (double)len;
-        break;
-      }
-      case OpKind::Gather:
-      case OpKind::ScatterAdd:
-      case OpKind::Broadcast:
-      case OpKind::Concat:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast:
-      case OpKind::Extract:
-      case OpKind::Insert:
-      case OpKind::CheckIndex: {
-        const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-        ns += 2.0 * (double)len;
-        break;
-      }
-      default:
-        break;
-    }
-  }
-  return ns;
-}
-
 enum class SlotClass : uint8_t {
   Dead,         // unused after loop & never read-before-write across segments
   ReadOnly,     // never written after prologue; initialized from prol_k
@@ -3464,9 +3579,10 @@ SegPlan analyze_segmented_parfor_impl(
   }
 
   // Check whether the body itself has TargetAdd (separate from ScatterSum).
-  bool body_has_tadd = false;
+  BodyCheck body_check;
   const double trip_work_ns =
-      seg_body_work_ns(m, def, op.region_id(0), &body_has_tadd);
+      body_check.walk_region(m, def, op.region_id(0), /*check_safety=*/false);
+  const bool body_has_tadd = body_check.has_target_add;
   plan.body_has_target_add = body_has_tadd;
   if (!body_has_tadd && !any_scatter_sum)
     return refuse("For body has no TargetAdd or SumOnly scatter output");
@@ -3816,344 +3932,6 @@ SegPlan analyze_segmented_parfor_impl(
   return p_none;
 }
 
-// Clones a module op tree while optionally dropping ScatterSum carried slots
-// and rewriting their `arr[idx] += delta` updates into `TargetAdd(delta)`.
-struct SegCloner {
-  const Module& src;
-  Module& dst;
-  std::unordered_map<uint32_t, ValueId> vmap;
-  std::unordered_map<uint32_t, uint32_t> msg_map;
-  std::unordered_set<uint32_t> drop_ops;
-  std::unordered_map<uint32_t, ValueId> insert_to_delta;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_if_outs;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_for_slots;
-  std::unordered_set<uint32_t> spec_nan_guard_ifs;
-  std::unordered_map<uint32_t, ValueId> spec_guard_ew_tbl;
-  bool any_compensated = false;
-  bool has_effect = false;
-
-  ValueId add_val(Type t) {
-    t.flags &= (uint8_t)~kNeedsAdjoint;
-    const ValueId id{(uint32_t)dst.types.size()};
-    dst.types.push_back(t);
-    return id;
-  }
-
-  uint32_t clone_msg(uint32_t old_idx) {
-    auto it = msg_map.find(old_idx);
-    if (it != msg_map.end()) return it->second;
-    const uint32_t ni = (uint32_t)dst.messages.size();
-    dst.messages.push_back(src.messages[old_idx]);
-    if (old_idx < src.message_specs.size()) {
-      if (dst.message_specs.size() < ni) dst.message_specs.resize(ni);
-      dst.message_specs.push_back(src.message_specs[old_idx]);
-    }
-    msg_map[old_idx] = ni;
-    return ni;
-  }
-
-  ValueId map_val(ValueId v) {
-    auto it = vmap.find(v.v);
-    if (it == vmap.end())
-      throw std::logic_error("parfor segmented outline: unmapped value");
-    return it->second;
-  }
-
-  void clone_region(RegionId src_r, RegionId dst_r,
-                    const std::vector<uint8_t>* drop_yield = nullptr) {
-    const Region& sreg = src.region(src_r);
-    for (OpId oi : sreg.ops) {
-      if (drop_ops.count(oi.v)) continue;
-      const Op sop = src.op(oi);
-      // Rewrite ScatterSum Insert(arr, idx, old + delta) -> TargetAdd(delta).
-      auto ins_it = insert_to_delta.find(oi.v);
-      if (ins_it != insert_to_delta.end()) {
-        Op tadd;
-        tadd.kind = OpKind::TargetAdd;
-        tadd.flags = kEffect;
-        tadd.first_in = (uint32_t)dst.operands.size();
-        tadd.n_in = 1;
-        dst.operands.push_back(map_val(ins_it->second));
-        tadd.first_out = (uint32_t)dst.operands.size();
-        tadd.n_out = 0;
-        dst.regions[dst_r.v].ops.push_back(dst.add_op(tadd));
-        has_effect = true;
-        continue;
-      }
-
-      // Drop selected outputs from Yield ops.
-      if (sop.kind == OpKind::Yield && drop_yield != nullptr) {
-        Op nop = sop;
-        nop.first_in = (uint32_t)dst.operands.size();
-        uint16_t kept = 0;
-        for (int k = 0; k < sop.n_in; ++k) {
-          if (k < (int)drop_yield->size() && (*drop_yield)[(size_t)k]) continue;
-          dst.operands.push_back(map_val(src.in(sop, k)));
-          ++kept;
-        }
-        nop.n_in = kept;
-        nop.first_out = (uint32_t)dst.operands.size();
-        nop.n_out = 0;
-        dst.regions[dst_r.v].ops.push_back(dst.add_op(nop));
-        continue;
-      }
-
-      Op nop = sop;
-      const std::vector<uint8_t>* my_drop_if = nullptr;
-      const std::vector<uint8_t>* my_drop_for = nullptr;
-      if (sop.kind == OpKind::If) {
-        auto it = drop_if_outs.find(oi.v);
-        if (it != drop_if_outs.end()) my_drop_if = &it->second;
-      } else if (sop.kind == OpKind::For) {
-        auto it = drop_for_slots.find(oi.v);
-        if (it != drop_for_slots.end()) my_drop_for = &it->second;
-      }
-
-      // Map inputs.
-      nop.first_in = (uint32_t)dst.operands.size();
-      uint16_t n_in = 0;
-      for (int k = 0; k < sop.n_in; ++k) {
-        if (my_drop_for && k >= 2 && (k - 2) < (int)my_drop_for->size() &&
-            (*my_drop_for)[(size_t)(k - 2)])
-          continue;
-        dst.operands.push_back(map_val(src.in(sop, k)));
-        ++n_in;
-      }
-      nop.n_in = n_in;
-
-      // Map outputs.
-      nop.first_out = (uint32_t)dst.operands.size();
-      uint16_t n_out = 0;
-      const auto* drop_out = my_drop_if ? my_drop_if : my_drop_for;
-      for (int k = 0; k < sop.n_out; ++k) {
-        if (drop_out && k < (int)drop_out->size() && (*drop_out)[(size_t)k])
-          continue;
-        const ValueId old_y = src.out(sop, k);
-        const ValueId new_y = add_val(src.type(old_y));
-        vmap[old_y.v] = new_y;
-        dst.operands.push_back(new_y);
-        ++n_out;
-      }
-      nop.n_out = n_out;
-
-      if (sop.kind == OpKind::Const) {
-        if (&src == &dst) {
-          nop.aux = sop.aux;
-        } else {
-          const Type t = src.type(src.out(sop, 0));
-          const int64_t sz = t.size();
-          const uint32_t off = (uint32_t)dst.pool.size();
-          dst.pool.insert(dst.pool.end(), src.pool.begin() + sop.aux,
-                          src.pool.begin() + sop.aux + sz);
-          nop.aux = off;
-        }
-      } else if (sop.kind == OpKind::Arg) {
-        if (&src == &dst) {
-          nop.aux = sop.aux;
-        } else {
-          const Type t = src.type(src.out(sop, 0));
-          const int64_t sz = t.size();
-          const uint32_t off = (uint32_t)dst.data_pool.size();
-          dst.data_pool.insert(dst.data_pool.end(),
-                               src.data_pool.begin() + sop.aux,
-                               src.data_pool.begin() + sop.aux + sz);
-          nop.aux = off;
-        }
-      } else if (sop.kind == OpKind::CallKernel) {
-        const uint32_t sidx = (uint32_t)dst.sites.size();
-        dst.sites.push_back(src.sites[sop.aux]);
-        nop.aux = sidx;
-      } else if (sop.kind == OpKind::Reject || sop.kind == OpKind::FatalError) {
-        nop.aux = clone_msg(sop.aux);
-        if (sop.flags & kEffect) has_effect = true;
-      } else if (sop.kind == OpKind::CheckIndex) {
-        if (sop.sub > 0) nop.sub = (uint16_t)(clone_msg(sop.sub - 1) + 1);
-      } else if (sop.kind == OpKind::TargetAdd) {
-        if (sop.flags & kCompensated) any_compensated = true;
-        has_effect = true;
-      }
-
-      if (sop.n_regions > 0) {
-        const uint32_t first_r = (uint32_t)dst.regions.size();
-        nop.first_region = first_r;
-        nop.n_regions = sop.n_regions;
-        for (int k = 0; k < sop.n_regions; ++k) dst.regions.emplace_back();
-        const bool is_spec_guard = sop.kind == OpKind::If &&
-                                   sop.n_regions == 2 &&
-                                   spec_nan_guard_ifs.count(oi.v) != 0;
-        if (is_spec_guard) {
-          // Clone the else arm normally; replace the speculative then arm with
-          // a runtime fallback sentinel (guarded by the slot's ever_written
-          // bitmask when the slot is Hybrid so static ReadOnly holes run fast
-          // without falling back).
-          const RegionId sr0 = sop.region_id(0);
-          const RegionId sr1 = sop.region_id(1);
-          const RegionId dr1{first_r + 1u};
-          clone_region(sr1, dr1, drop_out);
-          const RegionId dr0{first_r};
-          auto emit_fallback_fatal = [&](RegionId tr_id) {
-            const uint32_t msg_idx = (uint32_t)dst.messages.size();
-            dst.messages.emplace_back(kParForFallbackMsg);
-            Op fb;
-            fb.kind = OpKind::FatalError;
-            fb.aux = msg_idx;
-            fb.flags = kEffect | kMayThrow;
-            fb.first_in = (uint32_t)dst.operands.size();
-            fb.n_in = 0;
-            fb.first_out = (uint32_t)dst.operands.size();
-            fb.n_out = 0;
-            dst.regions[tr_id.v].ops.push_back(dst.add_op(fb));
-          };
-          auto ew_it = spec_guard_ew_tbl.find(oi.v);
-          const auto& sr0_ops = src.region(sr0).ops;
-          Op src_ext_op{};
-          bool have_ext = false;
-          if (ew_it != spec_guard_ew_tbl.end() && !sr0_ops.empty()) {
-            const Op op0 = src.op(sr0_ops[0]);
-            if (op0.kind == OpKind::Extract && op0.n_in >= 2) {
-              src_ext_op = op0;
-              have_ext = true;
-            }
-          }
-          if (have_ext) {
-            const ValueId ew_v = add_val(Type::scalar(Elem::I32));
-            Op eop;
-            eop.kind = OpKind::Extract;
-            eop.first_in = (uint32_t)dst.operands.size();
-            eop.n_in = src_ext_op.n_in;
-            dst.operands.push_back(ew_it->second);
-            for (int ii = 1; ii < src_ext_op.n_in; ++ii)
-              dst.operands.push_back(map_val(src.in(src_ext_op, ii)));
-            eop.first_out = (uint32_t)dst.operands.size();
-            eop.n_out = 1;
-            dst.operands.push_back(ew_v);
-            dst.regions[dr0.v].ops.push_back(dst.add_op(eop));
-
-            const ValueId zv = add_val(Type::scalar(Elem::I32));
-            Op zop;
-            zop.kind = OpKind::Const;
-            zop.aux = (uint32_t)dst.pool.size();
-            dst.pool.push_back(0.0);
-            zop.first_in = (uint32_t)dst.operands.size();
-            zop.n_in = 0;
-            zop.first_out = (uint32_t)dst.operands.size();
-            zop.n_out = 1;
-            dst.operands.push_back(zv);
-            dst.regions[dr0.v].ops.push_back(dst.add_op(zop));
-
-            const ValueId cv = add_val(Type::scalar(Elem::I1));
-            Op cop;
-            cop.kind = OpKind::Cmp;
-            cop.sub = (uint16_t)CmpOp::Ne;
-            cop.first_in = (uint32_t)dst.operands.size();
-            cop.n_in = 2;
-            dst.operands.push_back(ew_v);
-            dst.operands.push_back(zv);
-            cop.first_out = (uint32_t)dst.operands.size();
-            cop.n_out = 1;
-            dst.operands.push_back(cv);
-            dst.regions[dr0.v].ops.push_back(dst.add_op(cop));
-
-            const uint32_t g_r0 = (uint32_t)dst.regions.size();
-            dst.regions.emplace_back();
-            dst.regions.emplace_back();
-            emit_fallback_fatal(RegionId{g_r0});
-            {
-              Op gy;
-              gy.kind = OpKind::Yield;
-              gy.first_in = (uint32_t)dst.operands.size();
-              gy.n_in = 0;
-              gy.first_out = (uint32_t)dst.operands.size();
-              gy.n_out = 0;
-              dst.regions[g_r0].ops.push_back(dst.add_op(gy));
-              Op gy2 = gy;
-              dst.regions[g_r0 + 1u].ops.push_back(dst.add_op(gy2));
-            }
-            Op gif;
-            gif.kind = OpKind::If;
-            gif.first_in = (uint32_t)dst.operands.size();
-            gif.n_in = 1;
-            dst.operands.push_back(cv);
-            gif.first_out = (uint32_t)dst.operands.size();
-            gif.n_out = 0;
-            gif.first_region = g_r0;
-            gif.n_regions = 2;
-            dst.regions[dr0.v].ops.push_back(dst.add_op(gif));
-
-            clone_region(sr0, dr0, drop_out);
-          } else {
-            const Op ey = src.op(src.region(sr1).ops.back());
-            emit_fallback_fatal(dr0);
-            // Build dummy Yield matching the kept If outputs.
-            std::vector<ValueId> dummy_ins;
-            for (int k = 0; k < sop.n_out; ++k) {
-              if (drop_out && k < (int)drop_out->size() &&
-                  (*drop_out)[(size_t)k])
-                continue;
-              const ValueId ev = src.in(ey, k);
-              auto it = vmap.find(ev.v);
-              if (it != vmap.end()) {
-                bool in_sr1 = false;
-                for (OpId r_oi : src.region(sr1).ops) {
-                  const Op rop = src.op(r_oi);
-                  for (int o = 0; o < rop.n_out; ++o)
-                    if (src.out(rop, o) == ev) in_sr1 = true;
-                }
-                if (!in_sr1) {
-                  dummy_ins.push_back(it->second);
-                  continue;
-                }
-              }
-              const Type et = src.type(ev);
-              const ValueId zv = add_val(et);
-              Op zop;
-              zop.kind = OpKind::Const;
-              zop.aux = (uint32_t)dst.pool.size();
-              dst.pool.insert(dst.pool.end(), (size_t)et.size(), 0.0);
-              zop.first_in = (uint32_t)dst.operands.size();
-              zop.n_in = 0;
-              zop.first_out = (uint32_t)dst.operands.size();
-              zop.n_out = 1;
-              dst.operands.push_back(zv);
-              dst.regions[dr0.v].ops.push_back(dst.add_op(zop));
-              dummy_ins.push_back(zv);
-            }
-            Op ty;
-            ty.kind = OpKind::Yield;
-            ty.first_in = (uint32_t)dst.operands.size();
-            ty.n_in = (uint16_t)dummy_ins.size();
-            for (ValueId dv : dummy_ins) dst.operands.push_back(dv);
-            ty.first_out = (uint32_t)dst.operands.size();
-            ty.n_out = 0;
-            dst.regions[dr0.v].ops.push_back(dst.add_op(ty));
-          }
-        } else {
-          for (int k = 0; k < sop.n_regions; ++k) {
-            const RegionId sr = sop.region_id(k);
-            const RegionId dr{first_r + (uint32_t)k};
-            const Region& sub_src = src.region(sr);
-            for (size_t ai = 0; ai < sub_src.args.size(); ++ai) {
-              if (my_drop_for && ai >= 1 && (ai - 1) < my_drop_for->size() &&
-                  (*my_drop_for)[ai - 1])
-                continue;
-              const ValueId sa = sub_src.args[ai];
-              const ValueId da = add_val(src.type(sa));
-              vmap[sa.v] = da;
-              dst.regions[dr.v].args.push_back(da);
-            }
-            clone_region(sr, dr, drop_out);
-          }
-        }
-      } else {
-        nop.first_region = 0;
-        nop.n_regions = 0;
-      }
-
-      dst.regions[dst_r.v].ops.push_back(dst.add_op(nop));
-    }
-  }
-};
-
 // Replaces all uses of `from` with `to` in function `fn_idx`.
 void remap_value_in_fn(Module& m, uint32_t fn_idx, ValueId from, ValueId to) {
   std::function<void(RegionId)> walk = [&](RegionId r) {
@@ -4371,7 +4149,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
     // Clone orig_body directly inside parent `m`.
     const RegionId prol_body{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
-    SegCloner pc{m, m};
+    IrRegionCloner pc{m, m};
     // Pre-populate outer values as identity.
     std::vector<ValueId> outer_vals;
     collect_outer_uses(m, orig_body, &outer_vals);
@@ -4438,7 +4216,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
   std::vector<int64_t> cap_at;
   int64_t flat_at = 2;
 
-  SegCloner cc{m, *cm};
+  IrRegionCloner cc{m, *cm};
   cc.spec_nan_guard_ifs = plan.spec_nan_guard_ifs;
   // For speculative hole-fill guards on Hybrid slots, emit the slot's
   // ever_written bitmask table so static ReadOnly holes run fast in child_fn.
@@ -4504,46 +4282,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
   collect_outer_uses(m, orig_body, &outer_vals);
   std::vector<OpId> child_pre_ops;
   for (ValueId ov : outer_vals) {
-    const OpId did = ov.v < def.size() ? def[ov.v] : OpId{};
-    if (did.valid()) {
-      const Op dop = m.op(did);
-      if (dop.kind == OpKind::Const) {
-        const Type t = m.type(ov);
-        const int64_t sz = t.size();
-        const uint32_t off = (uint32_t)cm->pool.size();
-        cm->pool.insert(cm->pool.end(), m.pool.begin() + dop.aux,
-                        m.pool.begin() + dop.aux + sz);
-        const ValueId nv = add_cval(t);
-        Op nop = dop;
-        nop.aux = off;
-        nop.first_in = (uint32_t)cm->operands.size();
-        nop.n_in = 0;
-        nop.first_out = (uint32_t)cm->operands.size();
-        nop.n_out = 1;
-        cm->operands.push_back(nv);
-        child_pre_ops.push_back(cm->add_op(nop));
-        cc.vmap[ov.v] = nv;
-        continue;
-      }
-      if (dop.kind == OpKind::Arg) {
-        const Type t = m.type(ov);
-        const int64_t sz = t.size();
-        const uint32_t off = (uint32_t)cm->data_pool.size();
-        cm->data_pool.insert(cm->data_pool.end(), m.data_pool.begin() + dop.aux,
-                             m.data_pool.begin() + dop.aux + sz);
-        const ValueId nv = add_cval(t);
-        Op nop = dop;
-        nop.aux = off;
-        nop.first_in = (uint32_t)cm->operands.size();
-        nop.n_in = 0;
-        nop.first_out = (uint32_t)cm->operands.size();
-        nop.n_out = 1;
-        cm->operands.push_back(nv);
-        child_pre_ops.push_back(cm->add_op(nop));
-        cc.vmap[ov.v] = nv;
-        continue;
-      }
-    }
+    if (cc.try_clone_const_or_arg(def, ov, &child_pre_ops)) continue;
     cc.vmap[ov.v] = add_capture(ov, stage.active(ov));
   }
 
@@ -4841,7 +4580,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
   compact_pool(*cm);
   assert_module_valid(*cm, IrStage::Core, "parfor_seg_outline:core");
   prog->has_target = true;
-  prog->has_effect = cc.has_effect;
+  prog->has_effect = cc.has_effect || cc.has_target_add;
   prog->kind = ProgramKind::RegionMap;
   prog->ins = std::move(ins);
   prog->module = std::move(cm);
@@ -4870,7 +4609,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
     const uint32_t fb_fn = fbb.begin_function(FunctionRole::LogProb);
     std::vector<LiveIn> fb_ins;
     int64_t fb_flat = 0;
-    SegCloner fbc{m, *fbm};
+    IrRegionCloner fbc{m, *fbm};
     auto add_fb_cap = [&](ValueId ov, bool act) -> ValueId {
       int cap_idx = -1;
       for (size_t c = 0; c < captured_vals.size(); ++c) {
@@ -4895,47 +4634,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
     };
     std::vector<OpId> fb_pre_ops;
     for (ValueId ov : outer_vals) {
-      const OpId did = ov.v < def.size() ? def[ov.v] : OpId{};
-      if (did.valid()) {
-        const Op dop = m.op(did);
-        if (dop.kind == OpKind::Const) {
-          const Type t = m.type(ov);
-          const int64_t sz = t.size();
-          const uint32_t off = (uint32_t)fbm->pool.size();
-          fbm->pool.insert(fbm->pool.end(), m.pool.begin() + dop.aux,
-                           m.pool.begin() + dop.aux + sz);
-          const ValueId nv = fbc.add_val(t);
-          Op nop = dop;
-          nop.aux = off;
-          nop.first_in = (uint32_t)fbm->operands.size();
-          nop.n_in = 0;
-          nop.first_out = (uint32_t)fbm->operands.size();
-          nop.n_out = 1;
-          fbm->operands.push_back(nv);
-          fb_pre_ops.push_back(fbm->add_op(nop));
-          fbc.vmap[ov.v] = nv;
-          continue;
-        }
-        if (dop.kind == OpKind::Arg) {
-          const Type t = m.type(ov);
-          const int64_t sz = t.size();
-          const uint32_t off = (uint32_t)fbm->data_pool.size();
-          fbm->data_pool.insert(fbm->data_pool.end(),
-                                m.data_pool.begin() + dop.aux,
-                                m.data_pool.begin() + dop.aux + sz);
-          const ValueId nv = fbc.add_val(t);
-          Op nop = dop;
-          nop.aux = off;
-          nop.first_in = (uint32_t)fbm->operands.size();
-          nop.n_in = 0;
-          nop.first_out = (uint32_t)fbm->operands.size();
-          nop.n_out = 1;
-          fbm->operands.push_back(nv);
-          fb_pre_ops.push_back(fbm->add_op(nop));
-          fbc.vmap[ov.v] = nv;
-          continue;
-        }
-      }
+      if (fbc.try_clone_const_or_arg(def, ov, &fb_pre_ops)) continue;
       fbc.vmap[ov.v] = add_fb_cap(ov, stage.active(ov));
     }
     std::vector<ValueId> fb_init_vals((size_t)K);
@@ -5017,7 +4716,7 @@ bool outline_one_segmented_loop(Module& m, uint32_t fn_idx,
     fbb.set_results({});
     assert_function_valid(*fbm, FuncId{fb_fn}, IrStage::High,
                           "parfor_seg_fallback:high");
-    const bool fb_has_effect = fbc.has_effect;
+    const bool fb_has_effect = fbc.has_effect || fbc.has_target_add;
     fallback = std::make_shared<ParForFallback>();
     fallback->compile =
         [fbm, fb_fn, fb_ins,
@@ -5475,78 +5174,9 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
     // KernelSite supports at most 6 operands: pack the first inputs.size()-5
     // into one Concat vector (mirroring OP_REDUCE_SUM in
     // stanlir_lower_mir.cpp).
-    if (inputs.size() > 6) {
-      const size_t packed = inputs.size() - 5;
-      if (packed > std::numeric_limits<uint16_t>::max()) continue;
-      int64_t checked_total = 0;
-      bool len_overflow = false;
-      for (size_t k = 0; k < packed; ++k) {
-        const int64_t sz = m.type(inputs[k]).size();
-        if (sz < 0 ||
-            checked_total > std::numeric_limits<int32_t>::max() - sz) {
-          len_overflow = true;
-          break;
-        }
-        checked_total += sz;
-      }
-      if (len_overflow) continue;
-      std::vector<int64_t> offset(packed, 0);
-      std::vector<ValueId> parts;
-      int64_t total_len = 0;
-      bool any_act = false;
-      bool any_svar = false;
-      for (size_t k = 0; k < packed; ++k) {
-        offset[k] = total_len;
-        ValueId part = inputs[k];
-        Type pt = m.type(part);
-        total_len += pt.size();
-        any_act = any_act || active[k];
-        any_svar = any_svar || pt.has(kStaticVar);
-        if (pt.elem != Elem::F64) {
-          Type ft = pt;
-          ft.elem = Elem::F64;
-          const ValueId cv = new_val(ft);
-          Op cast_op;
-          cast_op.kind = OpKind::Cast;
-          cast_op.sub = (uint16_t)CastOp::ToF64;
-          cast_op.first_in = (uint32_t)m.operands.size();
-          cast_op.n_in = 1;
-          m.operands.push_back(part);
-          cast_op.first_out = (uint32_t)m.operands.size();
-          cast_op.n_out = 1;
-          m.operands.push_back(cv);
-          replacement_ops.push_back(m.add_op(cast_op));
-          part = cv;
-        }
-        parts.push_back(part);
-      }
-      Type ct = Type::vec((int32_t)total_len, Elem::F64);
-      if (any_svar) ct.flags |= kStaticVar;
-      const ValueId joined = new_val(ct);
-      Op concat_op;
-      concat_op.kind = OpKind::Concat;
-      concat_op.first_in = (uint32_t)m.operands.size();
-      concat_op.n_in = (uint16_t)parts.size();
-      for (ValueId p : parts) m.operands.push_back(p);
-      concat_op.first_out = (uint32_t)m.operands.size();
-      concat_op.n_out = 1;
-      m.operands.push_back(joined);
-      replacement_ops.push_back(m.add_op(concat_op));
-
-      for (auto& bind : ol.spec->bindings) {
-        if ((size_t)bind.input < packed) {
-          bind.offset += offset[(size_t)bind.input];
-          bind.input = 0;
-        } else {
-          bind.input -= (int)packed - 1;
-        }
-      }
-      inputs.erase(inputs.begin(), inputs.begin() + (ptrdiff_t)packed);
-      inputs.insert(inputs.begin(), joined);
-      std::vector<bool> kept{any_act};
-      kept.insert(kept.end(), active.begin() + (ptrdiff_t)packed, active.end());
-      active = std::move(kept);
-    }
+    if (!pack_parfor_inputs(m, &inputs, &active, &ol.spec->bindings,
+                            &replacement_ops))
+      continue;
 
     std::vector<int64_t> in_lens;
     in_lens.reserve(inputs.size());
