@@ -870,6 +870,7 @@ if(EMSCRIPTEN)
     _stanli_pathfinder_inits
     _stanli_pathfinder_inits_with_poll
     _stanli_run_pathfinder
+    _stanli_run_pathfinder_values_with_poll
     _stanli_sample_multi_metric
     _stanli_sample_opts_init
     _stanli_sample_stream_stats_init

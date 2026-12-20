@@ -253,6 +253,53 @@ createStanli().then((M) => {
   }
   const muP = muSumP / samples;
   const pfMs = M.HEAPF64[sumPtr / 8 + 3];
+
+  // Pathfinder values_with_poll: writes output rows in C++ and supports
+  // cooperative poll interruption.
+  const pfValsPtr = M._malloc(8 * samples * nOut);
+  const pfIntrPtr = M._malloc(4);
+  new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = -1;
+  const pfSum2Ptr = M._malloc(8 * 4);
+  const climb2 = [];
+  const cbPtr2 = M.addFunction((iter, plp) => climb2.push([iter, plp]), "vidi");
+  const rcPV = M._stanli_run_pathfinder_values_with_poll(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, cbPtr2, 0, 0, 0,
+      pfIntrPtr, errPtr, errLen);
+  M.removeFunction(cbPtr2);
+  if (rcPV !== 0) fail("pathfinder_values_with_poll: " + M.UTF8ToString(errPtr));
+  if (new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 0)
+    fail("pathfinder_values_with_poll unexpectedly interrupted");
+  if (climb2.length !== climb.length ||
+      M.HEAPF64[pfSum2Ptr / 8] !== khat ||
+      M.HEAPF64[pfSum2Ptr / 8 + 1] !== selected)
+    fail("pathfinder_values_with_poll summary/path mismatch");
+  const useWaP = Number(M._stanli_wa_n_columns(model)) > 0;
+  const waRowPtr = M._malloc(8 * nOut);
+  if (useWaP) M._stanli_wa_seed_chain(model, 1, 1);
+  for (let s = 0; s < samples; ++s) {
+    const rcRow = useWaP
+        ? M._stanli_wa_row(model, drawsPtr + 8 * s * n, waRowPtr)
+        : M._stanli_constrain(model, drawsPtr + 8 * s * n, waRowPtr);
+    if (rcRow !== 0) fail("pathfinder expected row " + s + " rc " + rcRow);
+    for (let j = 0; j < nOut; ++j) {
+      if (M.HEAPF64[pfValsPtr / 8 + s * nOut + j] !== M.HEAPF64[waRowPtr / 8 + j])
+        fail("pathfinder_values_with_poll row " + s + " col " + j + " mismatch");
+    }
+  }
+  M._free(waRowPtr);
+  let pfPollCalls = 0;
+  const pfStopPoll = M.addFunction(() => { ++pfPollCalls; return 1; }, "ii");
+  new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = 0;
+  const rcPP = M._stanli_run_pathfinder_values_with_poll(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, 0, 0, pfStopPoll, 0,
+      pfIntrPtr, errPtr, errLen);
+  M.removeFunction(pfStopPoll);
+  if (rcPP !== 0 || new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 1 ||
+      pfPollCalls < 1)
+    fail("pathfinder_values_with_poll cooperative poll failed");
+  M._free(pfSum2Ptr);
+  M._free(pfIntrPtr);
+  M._free(pfValsPtr);
   M._free(sumPtr);
 
   // The web initialization handoff: Pathfinder writes one unconstrained

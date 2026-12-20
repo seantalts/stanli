@@ -648,6 +648,14 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         stanli_path_cb, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
     ]),
+    "stanli_run_pathfinder_values_with_poll": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), stanli_path_cb, ctypes.c_void_p,
+        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_pathfinder_inits": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,

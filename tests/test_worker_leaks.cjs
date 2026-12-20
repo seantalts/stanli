@@ -250,29 +250,68 @@ function makeMockWasm(overrides = {}) {
       }
       return 0;
     },
-    // As in capi.cpp: null draws and summary are optional, so a null
-    // buffer is skipped and the call still succeeds.
-    _stanli_run_pathfinder: (_m, _s, chainId, numDraws, drawsPtr, _lp, _lpa,
-                             sumPtr, _cb, _u, errPtr, errLen) => {
+    // As in capi.cpp: null draws, lp, lp_approx, values, summary are optional,
+    // and C++ writes constrained/write_array rows with cooperative polling.
+    _stanli_run_pathfinder_values_with_poll: (
+        _m, _s, chainId, numDraws, drawsPtr, _lp, _lpa, valuesPtr, sumPtr,
+        cbPtr, _u, pollPtr, _pu, interruptedPtr, errPtr, errLen) => {
       sawChain("pathfinder", chainId);
+      assert.equal(drawsPtr, 0);
       if (overrides.failPathfinder) {
         writeCString(errPtr, "pathfinder failed", errLen);
         return -1;
       }
-      for (let i = 0; drawsPtr && i < numDraws; ++i) {
-        f64[drawsPtr / 8 + 2 * i] = i;
-        f64[drawsPtr / 8 + 2 * i + 1] = -i;
+      if (overrides.failWaRow) {
+        writeCString(errPtr, "write_array failed on draw 0", errLen);
+        return 1;
+      }
+      if (overrides.failPathfinderRowAt !== undefined) {
+        writeCString(errPtr,
+                     "write_array failed on draw " +
+                         overrides.failPathfinderRowAt,
+                     errLen);
+        return 1;
+      }
+      const cb = cbPtr ? liveFns.get(cbPtr) : null;
+      const poll = pollPtr ? liveFns.get(pollPtr) : null;
+      const checkPoll = () => {
+        if (poll && poll(0)) {
+          if (interruptedPtr) new Int32Array(buf, interruptedPtr, 1)[0] = 1;
+          return true;
+        }
+        return false;
+      };
+      if (checkPoll()) return 0;
+      for (let i = 0; i < 2; ++i) {
+        if (overrides.cancelAtWarmup === i && overrides.cancelView)
+          Atomics.store(overrides.cancelView, 0, 1);
+        if (checkPoll()) return 0;
+        if (cb) cb(i, -i);
+      }
+      for (let i = 0; valuesPtr && i < numDraws; ++i) {
+        const offset = overrides.useWa ? 100 : 10;
+        f64[valuesPtr / 8 + 2 * i] = i + offset;
+        f64[valuesPtr / 8 + 2 * i + 1] = -i + (overrides.useWa ? 200 : 20);
       }
       if (sumPtr) f64.set([0.5, 3, -1, 2], sumPtr / 8);
       return 0;
     },
-    _stanli_pathfinder_inits: (_m, _s, chainId, _chains, _ni, _ne, _hs, _ir,
-                               initPtr, _cb, _u, errPtr, errLen) => {
+    _stanli_pathfinder_inits_with_poll: (_m, _s, chainId, _chains, _ni, _ne,
+                                         _hs, _ir, initPtr, cbPtr, _u, pollPtr,
+                                         _pu, interruptedPtr, errPtr, errLen) => {
       sawChain("pathfinder_inits", chainId);
       if (!initPtr) {
         writeCString(errPtr, "null inits buffer", errLen);
         return 1;
       }
+      if (overrides.assertCancelReady) overrides.assertCancelReady("inits");
+      const poll = pollPtr ? liveFns.get(pollPtr) : null;
+      if (poll && poll(0)) {
+        if (interruptedPtr) new Int32Array(buf, interruptedPtr, 1)[0] = 1;
+        return 0;
+      }
+      const cb = cbPtr ? liveFns.get(cbPtr) : null;
+      if (cb) cb(0, -1);
       f64[initPtr / 8] = 0.25;
       f64[initPtr / 8 + 1] = -0.25;
       return 0;
@@ -299,6 +338,7 @@ function makeMockWasm(overrides = {}) {
         writeCString(errPtr, "nuts failed", errLen);
         return 1;
       }
+      if (overrides.assertCancelReady) overrides.assertCancelReady("nuts");
       const o = new Int32Array(buf, optsPtr, 5);
       const warmup = o[3], samples = o[4];
       sawChain("nuts", o[2]);
@@ -599,23 +639,24 @@ function openWorker(overrides) {
     }
   }
 
-  // 10. A failed constrain call fails the run, live or not, and leaks
-  // nothing. The live one stops streaming at the failed draw.
-  // WALNUTS surfaces row failures from C++ before invoking the draw callback;
-  // Pathfinder still runs post-sampling _stanli_constrain in JS.
+  // 10. A failed row write fails the run, live or not, and leaks nothing.
+  // The live one stops streaming at the failed draw. Both WALNUTS and
+  // Pathfinder now surface row failures from C++.
   const constrainCases = [
     ["walnuts live", { failWalnutsRowAt: 2 }, 2,
-     { ...run, warmup: 2, samples: 5, sampler: "walnuts", live: true }],
+     { ...run, warmup: 2, samples: 5, sampler: "walnuts", live: true },
+     /constrain failed on draw 2/],
     ["walnuts", { failWalnutsRowAt: 1 }, 1,
-     { ...run, warmup: 2, samples: 5, sampler: "walnuts" }],
-    ["pathfinder", { failConstrainAt: 0 }, 0,
-     { ...run, warmup: 0, samples: 5, sampler: "pathfinder" }],
+     { ...run, warmup: 2, samples: 5, sampler: "walnuts" },
+     /constrain failed on draw 1/],
+    ["pathfinder", { failPathfinderRowAt: 0 }, 0,
+     { ...run, warmup: 0, samples: 5, sampler: "pathfinder" },
+     /write_array failed on draw 0/],
   ];
-  for (const [label, overrides, at, req] of constrainCases) {
+  for (const [label, overrides, at, req, pattern] of constrainCases) {
     const { final, messages, mock } = await runWorker(overrides, req);
-    assert.match(String(final.error), new RegExp(
-        "constrain failed on draw " + at), label + ": " +
-        JSON.stringify(final));
+    assert.match(String(final.error), pattern, label + ": " +
+                 JSON.stringify(final));
     const streamed = messages.filter((m) => m.live && m.live.phase ===
                                      "sampling");
     for (const m of streamed)
@@ -699,7 +740,7 @@ function openWorker(overrides) {
       ["walnuts", { useWa: true }, { sampler: "walnuts", live: true },
        ["walnuts"]],
       ["pathfinder", { useWa: true }, { sampler: "pathfinder" },
-       ["pathfinder", "wa_seed_chain"]],
+       ["pathfinder"]],
     ];
     for (const [label, overrides, req, fns] of runs) {
       const { final, mock } = await runWorker(overrides, {
@@ -752,7 +793,8 @@ function openWorker(overrides) {
       assert.equal(w.mock.stats().modelsBuilt, 1);
       assert.equal(w.mock.stats().lastModelOptsSeed, 1);
       assert.deepEqual(w.mock.stats().chainIds.walnuts, [3]);
-      assert.deepEqual(w.mock.stats().chainIds.wa_seed_chain, [1]);
+      assert.deepEqual(w.mock.stats().chainIds.pathfinder, [1]);
+      assert.equal(w.mock.stats().constrainCalls, 0);
       w.mock.assertClean("reuse", 1);
     }
     // With transformed data RNG, another seed builds another model; another
@@ -837,8 +879,9 @@ function openWorker(overrides) {
 
   // 15. Cooperative SharedArrayBuffer abort cleans up all WASM buffers and
   // function-table entries, emits cancelReady true/false, posts {cancelled},
-  // and keeps the cached model alive for the next run.
-  for (const sampler of ["nuts", "walnuts"]) {
+  // and keeps the cached model alive for the next run — across NUTS, WALNUTS,
+  // and Pathfinder.
+  for (const sampler of ["nuts", "walnuts", "pathfinder"]) {
     const cancel = new SharedArrayBuffer(4);
     const cancelView = new Int32Array(cancel);
     const opts = { cancelAtWarmup: 1, cancelView };
@@ -864,6 +907,25 @@ function openWorker(overrides) {
     assert.ok(second.final.done, sampler);
     assert.equal(w.mock.stats().modelsBuilt, 1, sampler);
     w.mock.assertClean("after cooperative cancel " + sampler, 1);
+  }
+
+  // 16. NUTS with pathfinderInit keeps cancelReady: true continuously across
+  // Pathfinder initialization and NUTS sampling (no true -> false -> true gap).
+  {
+    const cancel = new SharedArrayBuffer(4);
+    const seen = [];
+    const w = openWorker({ assertCancelReady: (phase) => seen.push(phase) });
+    const { final, messages } = await w.send({
+      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+      sampler: "nuts", pathfinderInit: pfInit, cancel,
+    });
+    assert.ok(final.done);
+    assert.deepEqual(seen, ["inits", "nuts"]);
+    const readies = messages.filter((m) => typeof m.cancelReady === "boolean")
+        .map((m) => m.cancelReady);
+    assert.deepEqual(readies, [true, false],
+                     "cancelReady must stay true across init and NUTS");
+    w.mock.assertClean("nuts pathfinderInit cancelReady", 1);
   }
 
   console.log("test_worker_leaks OK");
