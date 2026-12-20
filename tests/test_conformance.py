@@ -2103,7 +2103,7 @@ class LiveMpmathTests(unittest.TestCase):
         arities = {}
         for macro, pattern in (
                 ("STANLI_STDLIB_DENSITY_LIST_[AB]",
-                 r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*\d+\)"),
+                 r"X\(OP_\w+,\s*(\w+),\s*(\d+)\)"),
                 ("STANLI_STDLIB_CDF_LIST_[AB]", r"X\(OP_\w+,\s*(\w+),\s*(\d+)\)")):
             for body in re.findall(r"#define " + macro + r"\(X\)(.*?)\n(?!\s*X\()",
                                    source, re.S):
@@ -2112,7 +2112,7 @@ class LiveMpmathTests(unittest.TestCase):
         lpmf = re.search(r"#define STANLI_STDLIB_LPMF_LIST\(X\)(.*?)\n(?!\s*X\()",
                          source, re.S).group(1)
         for name, ints, reals in re.findall(
-                r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+),\s*\d+\)", lpmf):
+                r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+)\)", lpmf):
             arities[name] = (int(ints), int(reals))
         self.assertEqual(len(arities), 88)
         uncovered = set()

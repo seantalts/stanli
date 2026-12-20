@@ -198,74 +198,11 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
 
 inline double unary_value(UnaryOp op, uint32_t aux, double x) {
   switch (op) {
-    case UnaryOp::Neg:
-      return unary_value_of<UnaryOp::Neg>(aux, x);
-    case UnaryOp::Exp:
-      return unary_value_of<UnaryOp::Exp>(aux, x);
-    case UnaryOp::Log:
-      return unary_value_of<UnaryOp::Log>(aux, x);
-    case UnaryOp::Log1p:
-      return unary_value_of<UnaryOp::Log1p>(aux, x);
-    case UnaryOp::Expm1:
-      return unary_value_of<UnaryOp::Expm1>(aux, x);
-    case UnaryOp::Sin:
-      return unary_value_of<UnaryOp::Sin>(aux, x);
-    case UnaryOp::Cos:
-      return unary_value_of<UnaryOp::Cos>(aux, x);
-    case UnaryOp::Tan:
-      return unary_value_of<UnaryOp::Tan>(aux, x);
-    case UnaryOp::Sqrt:
-      return unary_value_of<UnaryOp::Sqrt>(aux, x);
-    case UnaryOp::Square:
-      return unary_value_of<UnaryOp::Square>(aux, x);
-    case UnaryOp::Fabs:
-      return unary_value_of<UnaryOp::Fabs>(aux, x);
-    case UnaryOp::Tanh:
-      return unary_value_of<UnaryOp::Tanh>(aux, x);
-    case UnaryOp::Sinh:
-      return unary_value_of<UnaryOp::Sinh>(aux, x);
-    case UnaryOp::Cosh:
-      return unary_value_of<UnaryOp::Cosh>(aux, x);
-    case UnaryOp::Atan:
-      return unary_value_of<UnaryOp::Atan>(aux, x);
-    case UnaryOp::Asin:
-      return unary_value_of<UnaryOp::Asin>(aux, x);
-    case UnaryOp::Acos:
-      return unary_value_of<UnaryOp::Acos>(aux, x);
-    case UnaryOp::Lgamma:
-      return unary_value_of<UnaryOp::Lgamma>(aux, x);
-    case UnaryOp::Erf:
-      return unary_value_of<UnaryOp::Erf>(aux, x);
-    case UnaryOp::Erfc:
-      return unary_value_of<UnaryOp::Erfc>(aux, x);
-    case UnaryOp::Floor:
-      return unary_value_of<UnaryOp::Floor>(aux, x);
-    case UnaryOp::Ceil:
-      return unary_value_of<UnaryOp::Ceil>(aux, x);
-    case UnaryOp::Trunc:
-      return unary_value_of<UnaryOp::Trunc>(aux, x);
-    case UnaryOp::Round:
-      return unary_value_of<UnaryOp::Round>(aux, x);
-    case UnaryOp::Inv:
-      return unary_value_of<UnaryOp::Inv>(aux, x);
-    case UnaryOp::InvLogit:
-      return unary_value_of<UnaryOp::InvLogit>(aux, x);
-    case UnaryOp::Logit:
-      return unary_value_of<UnaryOp::Logit>(aux, x);
-    case UnaryOp::INeg:
-      return unary_value_of<UnaryOp::INeg>(aux, x);
-    case UnaryOp::Not:
-      return unary_value_of<UnaryOp::Not>(aux, x);
-    case UnaryOp::Log1m:
-      return unary_value_of<UnaryOp::Log1m>(aux, x);
-    case UnaryOp::IAbs:
-      return unary_value_of<UnaryOp::IAbs>(aux, x);
-    case UnaryOp::Table:
-      return unary_value_of<UnaryOp::Table>(aux, x);
-    case UnaryOp::Digamma:
-      return unary_value_of<UnaryOp::Digamma>(aux, x);
-    case UnaryOp::Log1pExp:
-      return unary_value_of<UnaryOp::Log1pExp>(aux, x);
+#define STANLI_UNARY_VAL_CASE(name, id, reads, pb, ow, bf) \
+  case UnaryOp::name:                                      \
+    return unary_value_of<UnaryOp::name>(aux, x);
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_VAL_CASE)
+#undef STANLI_UNARY_VAL_CASE
     case UnaryOp::Count_:
       break;
   }
@@ -355,88 +292,13 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
 inline void unary_pullback(UnaryOp op, uint32_t aux, double x, double y,
                            double t, double& acc) {
   switch (op) {
-    case UnaryOp::Neg:
-      unary_pullback_of<UnaryOp::Neg>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Exp:
-      unary_pullback_of<UnaryOp::Exp>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Log:
-      unary_pullback_of<UnaryOp::Log>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Log1p:
-      unary_pullback_of<UnaryOp::Log1p>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Expm1:
-      unary_pullback_of<UnaryOp::Expm1>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Sin:
-      unary_pullback_of<UnaryOp::Sin>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Cos:
-      unary_pullback_of<UnaryOp::Cos>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Tan:
-      unary_pullback_of<UnaryOp::Tan>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Sqrt:
-      unary_pullback_of<UnaryOp::Sqrt>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Square:
-      unary_pullback_of<UnaryOp::Square>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Fabs:
-      unary_pullback_of<UnaryOp::Fabs>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Tanh:
-      unary_pullback_of<UnaryOp::Tanh>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Sinh:
-      unary_pullback_of<UnaryOp::Sinh>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Cosh:
-      unary_pullback_of<UnaryOp::Cosh>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Atan:
-      unary_pullback_of<UnaryOp::Atan>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Asin:
-      unary_pullback_of<UnaryOp::Asin>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Acos:
-      unary_pullback_of<UnaryOp::Acos>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Lgamma:
-      unary_pullback_of<UnaryOp::Lgamma>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Erf:
-      unary_pullback_of<UnaryOp::Erf>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Erfc:
-      unary_pullback_of<UnaryOp::Erfc>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Inv:
-      unary_pullback_of<UnaryOp::Inv>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Log1m:
-      unary_pullback_of<UnaryOp::Log1m>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Table:
-      unary_pullback_of<UnaryOp::Table>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::InvLogit:
-      unary_pullback_of<UnaryOp::InvLogit>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Logit:
-      unary_pullback_of<UnaryOp::Logit>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Digamma:
-      unary_pullback_of<UnaryOp::Digamma>(aux, x, y, t, acc);
-      break;
-    case UnaryOp::Log1pExp:
-      unary_pullback_of<UnaryOp::Log1pExp>(aux, x, y, t, acc);
-      break;
-    default:
+#define STANLI_UNARY_PB_CASE(name, id, reads, pb, ow, bf)                  \
+  case UnaryOp::name:                                                      \
+    if constexpr (pb) unary_pullback_of<UnaryOp::name>(aux, x, y, t, acc); \
+    break;
+    STANLI_IR_UNARY_OPS(STANLI_UNARY_PB_CASE)
+#undef STANLI_UNARY_PB_CASE
+    case UnaryOp::Count_:
       break;
   }
 }
@@ -505,48 +367,11 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
 
 inline double binary_value(BinaryOp op, double a, double b) {
   switch (op) {
-    case BinaryOp::Add:
-      return binary_value_of<BinaryOp::Add>(a, b);
-    case BinaryOp::Sub:
-      return binary_value_of<BinaryOp::Sub>(a, b);
-    case BinaryOp::Mul:
-      return binary_value_of<BinaryOp::Mul>(a, b);
-    case BinaryOp::Div:
-      return binary_value_of<BinaryOp::Div>(a, b);
-    case BinaryOp::Pow:
-      return binary_value_of<BinaryOp::Pow>(a, b);
-    case BinaryOp::Fmax:
-      return binary_value_of<BinaryOp::Fmax>(a, b);
-    case BinaryOp::Fmin:
-      return binary_value_of<BinaryOp::Fmin>(a, b);
-    case BinaryOp::Atan2:
-      return binary_value_of<BinaryOp::Atan2>(a, b);
-    case BinaryOp::Hypot:
-      return binary_value_of<BinaryOp::Hypot>(a, b);
-    case BinaryOp::IAdd:
-      return binary_value_of<BinaryOp::IAdd>(a, b);
-    case BinaryOp::ISub:
-      return binary_value_of<BinaryOp::ISub>(a, b);
-    case BinaryOp::IMul:
-      return binary_value_of<BinaryOp::IMul>(a, b);
-    case BinaryOp::IDiv:
-      return binary_value_of<BinaryOp::IDiv>(a, b);
-    case BinaryOp::IMod:
-      return binary_value_of<BinaryOp::IMod>(a, b);
-    case BinaryOp::And:
-      return binary_value_of<BinaryOp::And>(a, b);
-    case BinaryOp::Or:
-      return binary_value_of<BinaryOp::Or>(a, b);
-    case BinaryOp::TripCount:
-      return binary_value_of<BinaryOp::TripCount>(a, b);
-    case BinaryOp::LogSumExp:
-      return binary_value_of<BinaryOp::LogSumExp>(a, b);
-    case BinaryOp::LogDiffExp:
-      return binary_value_of<BinaryOp::LogDiffExp>(a, b);
-    case BinaryOp::MultiplyLog:
-      return binary_value_of<BinaryOp::MultiplyLog>(a, b);
-    case BinaryOp::Lbeta:
-      return binary_value_of<BinaryOp::Lbeta>(a, b);
+#define STANLI_BINARY_VAL_CASE(name, id, reads, pb, ow, bf) \
+  case BinaryOp::name:                                      \
+    return binary_value_of<BinaryOp::name>(a, b);
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_VAL_CASE)
+#undef STANLI_BINARY_VAL_CASE
     case BinaryOp::Count_:
       break;
   }
@@ -626,46 +451,14 @@ STANLI_FOLD_OP inline void binary_pullback_of(uint8_t law, double a, double b,
 inline void binary_pullback(BinaryOp op, uint8_t law, double a, double b,
                             double y, double t, double& ca, double& cb) {
   switch (op) {
-    case BinaryOp::Add:
-      binary_pullback_of<BinaryOp::Add>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Sub:
-      binary_pullback_of<BinaryOp::Sub>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Mul:
-      binary_pullback_of<BinaryOp::Mul>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Div:
-      binary_pullback_of<BinaryOp::Div>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Pow:
-      binary_pullback_of<BinaryOp::Pow>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Fmax:
-      binary_pullback_of<BinaryOp::Fmax>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Fmin:
-      binary_pullback_of<BinaryOp::Fmin>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Atan2:
-      binary_pullback_of<BinaryOp::Atan2>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Hypot:
-      binary_pullback_of<BinaryOp::Hypot>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::LogSumExp:
-      binary_pullback_of<BinaryOp::LogSumExp>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::LogDiffExp:
-      binary_pullback_of<BinaryOp::LogDiffExp>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::MultiplyLog:
-      binary_pullback_of<BinaryOp::MultiplyLog>(law, a, b, y, t, ca, cb);
-      break;
-    case BinaryOp::Lbeta:
-      binary_pullback_of<BinaryOp::Lbeta>(law, a, b, y, t, ca, cb);
-      break;
-    default:
+#define STANLI_BINARY_PB_CASE(name, id, reads, pb, ow, bf)         \
+  case BinaryOp::name:                                             \
+    if constexpr (pb)                                              \
+      binary_pullback_of<BinaryOp::name>(law, a, b, y, t, ca, cb); \
+    break;
+    STANLI_IR_BINARY_OPS(STANLI_BINARY_PB_CASE)
+#undef STANLI_BINARY_PB_CASE
+    case BinaryOp::Count_:
       break;
   }
 }

@@ -76,22 +76,40 @@ typedef struct stanli_jit_jacobian_io {
 /* The 64-lane block math callouts, indexed by stanli_jit_fn_id in the
  * table that stanli_jit_default_fns() returns. compile_block_prog reads
  * them (and the slopes of their pullbacks) for the lane loops that the
- * interpreter and the JIT share. stanlir_ops.hpp (STANLI_BLOCK_CALLOUTS)
- * lists the same ids. */
+ * interpreter and the JIT share.
+ * X(enum_suffix, wrapper, c_fn, kind, sub, arity, abi_type, req_aux0,
+ *   vec_callout, adj_slope_fn_id, slope_only) */
+#define STANLI_BLOCK_CALLOUT_LIST(X)                                           \
+  X(BLOCK_LOG, jit_block_log, block_log, Unary, Log, 1,                        \
+    stanli_jit_block_unary_fn, 0, 0, -1, 0)                                    \
+  X(BLOCK_EXP, jit_block_exp, block_exp, Unary, Exp, 1,                        \
+    stanli_jit_block_unary_fn, 0, 0, -1, 0)                                    \
+  X(BLOCK_LOG1P, jit_block_log1p, block_log1p_unchecked, Unary, Log1p, 1,      \
+    stanli_jit_block_unary_fn, 1, 0, -1, 0)                                    \
+  X(BLOCK_POW, jit_block_pow, block_pow, Binary, Pow, 2,                       \
+    stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
+  X(BLOCK_LOG1M, jit_block_log1m, block_log1m_unchecked, Unary, Log1m, 1,      \
+    stanli_jit_block_unary_fn, 0, 0, -1, 0)                                    \
+  X(BLOCK_LGAMMA, jit_block_lgamma, block_lgamma, Unary, Lgamma, 1,            \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_DIGAMMA, 0)           \
+  X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, Unary, Digamma, 1,        \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ERFC, jit_block_erfc, block_erfc, Unary, Erfc, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_ERFC_SLOPE, 0)        \
+  X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, Unary, Log1pExp, 1, \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_INV_LOGIT, 0)         \
+  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, Unary, InvLogit, 1, \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, Binary, Lbeta, 2,               \
+    stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
+  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Unary, Erfc, 1,  \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)
+
 typedef enum stanli_jit_fn_id {
-  STANLI_JIT_FN_BLOCK_LOG = 0,    /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_EXP,        /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1P,      /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_POW,        /* stanli_jit_block_binary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1M,      /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LGAMMA,     /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_DIGAMMA,    /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_ERFC,       /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LOG1P_EXP,  /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_INV_LOGIT,  /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_BLOCK_LBETA,      /* stanli_jit_block_binary_fn */
-  STANLI_JIT_FN_BLOCK_ERFC_SLOPE, /* stanli_jit_block_unary_fn */
-  STANLI_JIT_FN_COUNT
+#define STANLI_JIT_FN_ENUM_ENTRY(suffix, ...) STANLI_JIT_FN_##suffix,
+  STANLI_BLOCK_CALLOUT_LIST(STANLI_JIT_FN_ENUM_ENTRY)
+#undef STANLI_JIT_FN_ENUM_ENTRY
+      STANLI_JIT_FN_COUNT
 } stanli_jit_fn_id;
 
 /* Log1m, LogSumExp, LogDiffExp, MultiplyLog and LogMix, whose values and

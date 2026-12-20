@@ -823,10 +823,6 @@ const std::vector<FunctionSpec>& function_specs() {
       spec.size_check = density_size_check(name);
       result.emplace_back(name, std::move(spec));
     };
-    density("poisson_log_lpmf",
-            {OP_POISSON_LOG_LPMF, 2, 1, false, DensityShape::Plain, -1, true});
-    density("bernoulli_logit_lpmf", {OP_BERNOULLI_LOGIT_LPMF, 2, 1, false,
-                                     DensityShape::Plain, -1, true});
     density("hypergeometric_lpmf",
             all_integer_spec(4, AllIntegerDensity::HypergeometricLpmf));
     density("discrete_range_lpmf",
@@ -838,16 +834,21 @@ const std::vector<FunctionSpec>& function_specs() {
     density("discrete_range_lccdf",
             all_integer_spec(3, AllIntegerDensity::DiscreteRangeLccdf));
 
-#define STANLI_DENSITY_ENTRY(code, fn, n, ...) density(#fn, {code, n, 0});
-    STANLI_SCALAR_DENSITY_LIST(STANLI_DENSITY_ENTRY)
+#define STANLI_DENSITY_ENTRY(code, fn, n) density(#fn, {code, n, 0});
+    STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_ENTRY)
     STANLI_SCALAR_CDF_LIST(STANLI_DENSITY_ENTRY)
 #undef STANLI_DENSITY_ENTRY
 
-#define STANLI_INT_DENSITY_ENTRY(code, fn, nreal, ...) \
+#define STANLI_STDLIB_LPMF_ENTRY(code, fn, n_int, n_real)                    \
+  density(#fn, {code, (n_int) + (n_real), n_int, false, DensityShape::Plain, \
+                -1, (n_int) == 1});
+    STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_ENTRY)
+#undef STANLI_STDLIB_LPMF_ENTRY
+
+#define STANLI_INT_CDF_ENTRY(code, fn, nreal) \
   density(#fn, {code, nreal + 1, 1, false, DensityShape::Plain, -1, true});
-    STANLI_INT_DENSITY_LIST(STANLI_INT_DENSITY_ENTRY)
-    STANLI_INT_CDF_LIST(STANLI_INT_DENSITY_ENTRY)
-#undef STANLI_INT_DENSITY_ENTRY
+    STANLI_INT_CDF_LIST(STANLI_INT_CDF_ENTRY)
+#undef STANLI_INT_CDF_ENTRY
 
 #define STANLI_TWO_INT_CDF_ENTRY(code, fn, nreal) \
   density(#fn, {code, nreal + 2, 2});
@@ -870,8 +871,6 @@ const std::vector<FunctionSpec>& function_specs() {
         {OP_ORDERED_LOGISTIC_LPMF, 3, 1, false, DensityShape::VectorizedVectors,
          -1, false, 0, DensityEvaluationPolicy::GraphKernel,
          AllIntegerDensity::None, 0x2});
-    density("bernoulli_lpmf",
-            {OP_BERNOULLI_LPMF, 2, 1, false, DensityShape::Plain, -1, true});
     density("categorical_lpmf",
             {OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical});
     density("categorical_logit_lpmf", [] {
@@ -889,18 +888,11 @@ const std::vector<FunctionSpec>& function_specs() {
       spec.poisson_binomial = entry.second;
       density(entry.first, spec);
     }
-    density("poisson_lpmf",
-            {OP_POISSON_LPMF, 2, 1, false, DensityShape::Plain, -1, true});
-    density("neg_binomial_2_lpmf", {OP_NEG_BINOMIAL_2_LPMF, 3, 1, false,
-                                    DensityShape::Plain, -1, true});
-    density("binomial_lpmf", {OP_BINOMIAL_LPMF, 3, 2});
-    density("binomial_logit_lpmf", {OP_BINOMIAL_LOGIT_LPMF, 3, 2});
     density("poisson_log_glm_lpmf", {OP_POISSON_LOG_GLM_LPMF, 4, 1, true,
                                      DensityShape::Plain, -1, true});
     density("neg_binomial_2_log_glm_lpmf",
             {OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, 5, 1, true, DensityShape::Plain,
              -1, true});
-    density("beta_binomial_lpmf", {OP_BETA_BINOMIAL_LPMF, 4, 2});
     density("bernoulli_logit_glm_lpmf", {OP_BERNOULLI_LOGIT_GLM_LPMF, 4, 1,
                                          true, DensityShape::Plain, -1, true});
     density("binomial_logit_glm_lpmf", {OP_BINOMIAL_LOGIT_GLM_LPMF, 5, 2, true,

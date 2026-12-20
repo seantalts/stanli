@@ -23,22 +23,12 @@ double cold_lambert_wm1(double x);
 double cold_log_modified_bessel_first_kind(double v, double z);
 int cold_choose(int n, int k);
 
-// The enum and the name table are generated from this list. The scalar
-// binary ops also appear in the STANLI_SCALAR_BINARY*_LIST lists below, which
-// give their evaluators.
+// The enum and the name table are generated from STANLI_ALL_OPCODES below.
 #define STANLI_OPCODE_LIST(X)         \
   X(OP_MATVEC)                        \
-  X(OP_POISSON_LOG_LPMF)              \
-  X(OP_BERNOULLI_LOGIT_LPMF)          \
-  X(OP_BERNOULLI_LPMF)                \
-  X(OP_POISSON_LPMF)                  \
-  X(OP_NEG_BINOMIAL_2_LPMF)           \
-  X(OP_BINOMIAL_LPMF)                 \
-  X(OP_BINOMIAL_LOGIT_LPMF)           \
   X(OP_BERNOULLI_LOGIT_GLM_LPMF)      \
   X(OP_POISSON_LOG_GLM_LPMF)          \
   X(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF)   \
-  X(OP_BETA_BINOMIAL_LPMF)            \
   X(OP_LOGIT)                         \
   X(OP_MEAN)                          \
   X(OP_SD)                            \
@@ -115,33 +105,6 @@ int cold_choose(int n, int k);
   X(OP_SORT_ASC)                      \
   X(OP_SORT_DESC)                     \
   X(OP_ORDERING)                      \
-  X(OP_ATAN2)                         \
-  X(OP_BETA_FN)                       \
-  X(OP_FDIM)                          \
-  X(OP_FMAX)                          \
-  X(OP_FMIN)                          \
-  X(OP_FMOD)                          \
-  X(OP_GAMMA_P)                       \
-  X(OP_GAMMA_Q)                       \
-  X(OP_HYPOT)                         \
-  X(OP_LBETA)                         \
-  X(OP_LCHOOSE)                       \
-  X(OP_LMULTIPLY)                     \
-  X(OP_LOG_FALLING_FACTORIAL)         \
-  X(OP_LOG_INV_LOGIT_DIFF)            \
-  X(OP_LOG_MODIFIED_BESSEL_1)         \
-  X(OP_LOG_RISING_FACTORIAL)          \
-  X(OP_OWENS_T)                       \
-  X(OP_CHOOSE)                        \
-  X(OP_BESSEL_1)                      \
-  X(OP_BESSEL_2)                      \
-  X(OP_MODIFIED_BESSEL_1)             \
-  X(OP_MODIFIED_BESSEL_2)             \
-  X(OP_BINARY_LOG_LOSS)               \
-  X(OP_LMGAMMA)                       \
-  X(OP_FALLING_FACTORIAL)             \
-  X(OP_RISING_FACTORIAL)              \
-  X(OP_LDEXP)                         \
   X(OP_CONSTRAIN_LOWER)               \
   X(OP_CONSTRAIN_UPPER)               \
   X(OP_CONSTRAIN_LU)                  \
@@ -179,7 +142,6 @@ int cold_choose(int n, int k);
   X(OP_ODE_ADJOINT)                   \
   X(OP_STUDENT_T_QF)                  \
   X(OP_POISSON_BINOMIAL)              \
-  X(OP_HYPERGEOMETRIC_1F0)            \
   X(OP_SEGMENT_SUM)                   \
   X(OP_TO_INT)                        \
   X(OP_CHECK_OFFSET_MULTIPLIER)       \
@@ -229,41 +191,40 @@ int cold_choose(int n, int k);
 // and argument count. Discrete densities are not here: an integer outcome
 // needs idata plumbing that differs per distribution.
 //
-// The trailing integer field is a legacy tier tag kept for macro arity
-// compatibility; all entries below are implemented by runtime/stdlib/.
-// They have no kernel: pass_inline_stdlib_densities lowers every call of
-// one to StanLIR (kernels/densities.cpp registers a placeholder). They keep
-// every other property of the list.
-#define STANLI_STDLIB_DENSITY_LIST_A(X)                                  \
-  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3, 2)                             \
-  X(OP_NORMAL_LPDF, normal_lpdf, 3, 3)                                   \
-  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1, 3)                           \
-  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3, 3)                                   \
-  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3, 3)                             \
-  X(OP_WEIBULL_LPDF, weibull_lpdf, 3, 3)                                 \
-  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3, 3)                             \
-  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4, 2) \
-  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4, 2)                     \
-  X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2, 3)                         \
-  X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3, 3)                   \
-  X(OP_LOGISTIC_LPDF, logistic_lpdf, 3, 3)                               \
-  X(OP_UNIFORM_LPDF, uniform_lpdf, 3, 3)                                 \
-  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2, 2)                           \
-  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2, 2)                   \
-  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3, 2)     \
-  X(OP_FRECHET_LPDF, frechet_lpdf, 3, 2)
+// All entries below are implemented by runtime/stdlib/. They have no
+// kernel: pass_inline_stdlib_densities lowers every call of one to StanLIR
+// (kernels/densities.cpp registers a placeholder). They keep every other
+// property of the list.
+#define STANLI_STDLIB_DENSITY_LIST_A(X)                               \
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3)                             \
+  X(OP_NORMAL_LPDF, normal_lpdf, 3)                                   \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1)                           \
+  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3)                                   \
+  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3)                             \
+  X(OP_WEIBULL_LPDF, weibull_lpdf, 3)                                 \
+  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3)                             \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4) \
+  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4)                     \
+  X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2)                         \
+  X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3)                   \
+  X(OP_LOGISTIC_LPDF, logistic_lpdf, 3)                               \
+  X(OP_UNIFORM_LPDF, uniform_lpdf, 3)                                 \
+  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2)                           \
+  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2)                   \
+  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3)     \
+  X(OP_FRECHET_LPDF, frechet_lpdf, 3)
 
-#define STANLI_STDLIB_DENSITY_LIST_B(X)                  \
-  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4, 3)             \
-  X(OP_GAMMA_LPDF, gamma_lpdf, 3, 3)                     \
-  X(OP_BETA_LPDF, beta_lpdf, 3, 3)                       \
-  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3, 2)                   \
-  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3, 2)         \
-  X(OP_PARETO_LPDF, pareto_lpdf, 3, 2)                   \
-  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2, 2)               \
-  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3, 2) \
-  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4, 2)   \
-  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4, 2)
+#define STANLI_STDLIB_DENSITY_LIST_B(X)               \
+  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4)             \
+  X(OP_GAMMA_LPDF, gamma_lpdf, 3)                     \
+  X(OP_BETA_LPDF, beta_lpdf, 3)                       \
+  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3)                   \
+  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3)         \
+  X(OP_PARETO_LPDF, pareto_lpdf, 3)                   \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2)               \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3) \
+  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4)   \
+  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4)
 
 #define STANLI_STDLIB_DENSITY_LIST(X) \
   STANLI_STDLIB_DENSITY_LIST_A(X)     \
@@ -271,40 +232,22 @@ int cold_choose(int n, int k);
 
 // Discrete densities (LPMFs) that the Stan standard library defines
 // (runtime/stdlib), with no kernel, as above. Each entry carries
-// (opcode, fn, n_int, n_real, tier): n_int leading integer arguments ride in
+// (opcode, fn, n_int, n_real): n_int leading integer arguments ride in
 // idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
 // in ctx.in[0..n_real-1].
-#define STANLI_STDLIB_LPMF_LIST(X)                                \
-  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1, 3)                   \
-  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1, 3)       \
-  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1, 3)                     \
-  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1, 3)         \
-  X(OP_POISSON_LPMF, poisson_lpmf, 1, 1, 3)                       \
-  X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1, 3)               \
-  X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2, 3)         \
-  X(OP_NEG_BINOMIAL_2_LOG_LPMF, neg_binomial_2_log_lpmf, 1, 2, 3) \
-  X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 1, 2, 2)             \
-  X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3, 2)   \
-  X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1, 2)                 \
-  X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2, 2)
-
-#define STANLI_SCALAR_DENSITY_LIST(X) STANLI_STDLIB_DENSITY_LIST(X)
-
-// Discrete densities: an integer outcome that rides in idata instead of
-// on a propagator edge, plus NReal real arguments that behave exactly like
-// an lpdf's. The outcome is argument 0 in every Stan signature, so the
-// lowering entry is NReal + 1 arguments with one int group, and the same
-// tier field applies -- see the note above.
-//
-// The older lpmfs (poisson, bernoulli, binomial, the GLM) predate this
-// list and stay hand-written: binomial carries two int groups and the GLM
-// carries a data matrix, so they are not the same shape. What is here is
-// everything whose outcome is a single int per lane.
-#define STANLI_INT_DENSITY_LIST(X)                             \
-  X(OP_NEG_BINOMIAL_2_LOG_LPMF, neg_binomial_2_log_lpmf, 2, 3) \
-  X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 2, 2)             \
-  X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 3, 2)   \
-  X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 2)
+#define STANLI_STDLIB_LPMF_LIST(X)                             \
+  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1)                   \
+  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1)       \
+  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1)                     \
+  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1)         \
+  X(OP_POISSON_LPMF, poisson_lpmf, 1, 1)                       \
+  X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1)               \
+  X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2)         \
+  X(OP_NEG_BINOMIAL_2_LOG_LPMF, neg_binomial_2_log_lpmf, 1, 2) \
+  X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 1, 2)             \
+  X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3)   \
+  X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1)                 \
+  X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2)
 
 // Distribution functions: cdf, lcdf, lccdf. Same shape as an lpdf --
 // real arguments, partials through ops_partials -- with one difference:
@@ -330,7 +273,7 @@ int cold_choose(int n, int k);
 // log_diff_exp and nothing else. Censoring uses the same pieces.
 //
 // The 27 discrete cdfs (poisson_lcdf and friends) are not here: their
-// outcome is an int, which is the idata plumbing STANLI_INT_DENSITY_LIST
+// outcome is an int, which is the idata plumbing STANLI_STDLIB_LPMF_LIST
 // handles, and no truncated discrete model has asked for them yet.
 //
 // von_mises is not here either, and for a reason worth keeping: its cdf
@@ -809,20 +752,23 @@ inline double erfc_slope(double x) { return block_math::erfc_slope_scalar(x); }
 
 // Every opcode list, in enum order, named once. The enum and the name
 // table both expand this, so a list added to one cannot be forgotten in
-// the other. PLAIN takes (name), DENSITY takes (code, fn, n) and, for a
-// density but not a distribution function, the tier, UNARY takes (code, fn,
-// value, delta, topology).
-#define STANLI_ALL_OPCODES(PLAIN, DENSITY, UNARY) \
-  STANLI_OPCODE_LIST(PLAIN)                       \
-  STANLI_SCALAR_DENSITY_LIST(DENSITY)             \
-  STANLI_INT_DENSITY_LIST(DENSITY)                \
-  STANLI_SCALAR_CDF_LIST(DENSITY)                 \
-  STANLI_INT_CDF_LIST(DENSITY)                    \
-  STANLI_TWO_INT_CDF_LIST(DENSITY)                \
-  STANLI_TAIL_CDF_LIST(DENSITY)                   \
-  STANLI_TAIL_INT_CDF_LIST(DENSITY)               \
-  STANLI_SCALAR_UNARY_LIST(UNARY)                 \
-  STANLI_PASS_OPCODE_LIST(PLAIN)                  \
+// the other. PLAIN takes (name), ENTRY takes (code, fn, ...), UNARY takes
+// (code, fn, value, delta, topology).
+#define STANLI_ALL_OPCODES(PLAIN, ENTRY, UNARY) \
+  STANLI_OPCODE_LIST(PLAIN)                     \
+  STANLI_STDLIB_DENSITY_LIST(ENTRY)             \
+  STANLI_STDLIB_LPMF_LIST(ENTRY)                \
+  STANLI_SCALAR_CDF_LIST(ENTRY)                 \
+  STANLI_INT_CDF_LIST(ENTRY)                    \
+  STANLI_TWO_INT_CDF_LIST(ENTRY)                \
+  STANLI_TAIL_CDF_LIST(ENTRY)                   \
+  STANLI_TAIL_INT_CDF_LIST(ENTRY)               \
+  STANLI_SCALAR_UNARY_LIST(UNARY)               \
+  STANLI_SCALAR_BINARY_LIST(ENTRY)              \
+  STANLI_SCALAR_BINARY_INT_FIRST_LIST(ENTRY)    \
+  STANLI_SCALAR_BINARY_INT_SECOND_LIST(ENTRY)   \
+  STANLI_SCALAR_BINARY_INTEGER_LIST(ENTRY)      \
+  STANLI_PASS_OPCODE_LIST(PLAIN)                \
   STANLI_STDLIB_OPCODE_LIST(PLAIN)
 
 enum Opcode : uint16_t {
@@ -881,15 +827,6 @@ constexpr BackwardPrimalReads backward_reads_in0_only(uint8_t variant,
   return BackwardPrimalReads{0x01u, 0};
 }
 
-constexpr BackwardPrimalReads backward_reads_in1_only(uint8_t variant,
-                                                      uint8_t in_active,
-                                                      int n_in) {
-  (void)variant;
-  (void)in_active;
-  (void)n_in;
-  return BackwardPrimalReads{0x02u, 0};
-}
-
 constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant,
                                                        uint8_t in_active,
                                                        int n_in) {
@@ -897,15 +834,6 @@ constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant,
   (void)in_active;
   (void)n_in;
   return BackwardPrimalReads{0, 0x01u};
-}
-
-constexpr BackwardPrimalReads backward_reads_inputs_only(uint8_t variant,
-                                                         uint8_t in_active,
-                                                         int n_in) {
-  (void)variant;
-  (void)in_active;
-  (void)n_in;
-  return BackwardPrimalReads{BackwardPrimalReads::kAllInputs, 0};
 }
 
 // Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
@@ -985,9 +913,9 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     // that list too, so adding a scalar kernel cannot leave the vectorizing
     // passes silently narrower. Ordered/vector-argument and special
     // density shapes live outside this list and remain excluded.
-#define STANLI_SCALAR_DENSITY_TRAIT(code, fn, arity, tier) case code:
-    STANLI_SCALAR_DENSITY_LIST(STANLI_SCALAR_DENSITY_TRAIT)
-#undef STANLI_SCALAR_DENSITY_TRAIT
+#define STANLI_STDLIB_DENSITY_TRAIT(code, fn, arity) case code:
+    STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_DENSITY_TRAIT)
+#undef STANLI_STDLIB_DENSITY_TRAIT
     return op_trait::kMergeableDensity;
 
     // Integer-outcome lpmfs whose scalar-lane idata can be concatenated.
@@ -995,19 +923,9 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     // cutpoint header (outcome_idata_header).
     case OP_ORDERED_LOGISTIC_LPMF:
     case OP_ORDERED_PROBIT_LPMF:
-    case OP_BERNOULLI_LPMF:
-    case OP_BERNOULLI_LOGIT_LPMF:
-    case OP_POISSON_LPMF:
-    case OP_POISSON_LOG_LPMF:
-    case OP_NEG_BINOMIAL_2_LPMF:
-    // Two integer groups rather than one, so their lanes concatenate group by
-    // group.
-    case OP_BINOMIAL_LPMF:
-    case OP_BINOMIAL_LOGIT_LPMF:
-    case OP_BETA_BINOMIAL_LPMF:
-#define STANLI_INT_DENSITY_TRAIT(code, fn, nreal, tier) case code:
-      STANLI_INT_DENSITY_LIST(STANLI_INT_DENSITY_TRAIT)
-#undef STANLI_INT_DENSITY_TRAIT
+#define STANLI_STDLIB_LPMF_TRAIT(code, fn, n_int, n_real) case code:
+      STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_TRAIT)
+#undef STANLI_STDLIB_LPMF_TRAIT
       return op_trait::kMergeableIdataDensity;
 
     // Backward routes adjoints without rereading input OR output values. This
@@ -1107,9 +1025,6 @@ struct GpCovMode {
 inline int gp_cov_hyperparameters(GpCov family) {
   return family == kGpPeriodic ? 3 : 2;
 }
-inline int gp_cov_first_hyperparameter(GpCovMode mode) {
-  return mode.cross ? 2 : 1;
-}
 inline int gp_cov_jitter_input(GpCov family) {
   return 1 + gp_cov_hyperparameters(family);
 }
@@ -1143,14 +1058,6 @@ struct Kernel {
   RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
                       int n_in) = nullptr;
 };
-
-inline BackwardPrimalReads backward_primal_reads(
-    const Kernel* kernel, uint8_t variant,
-    uint8_t in_active = BackwardPrimalReads::kAllInputs, int n_in = 6) {
-  return kernel && kernel->primal_reads
-             ? kernel->primal_reads(variant, in_active, n_in)
-             : BackwardPrimalReads{};
-}
 
 // The most common Kernel::scratch_size shape: one scratch double per
 // element of every input.

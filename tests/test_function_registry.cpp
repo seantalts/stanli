@@ -561,34 +561,30 @@ static void probe_density_sizes(const char* name, F&& f) {
 
 static void check_density_size_names() {
   using namespace stanli;
-#define STANLI_PROBE(code, fn, n, ...) \
-  probe_density_sizes<0, n>(           \
+#define STANLI_PROBE(code, fn, n) \
+  probe_density_sizes<0, n>(      \
       #fn, [](const auto&... a) { return stan::math::fn(a...); });
-#define STANLI_PROBE_INT(code, fn, nreal, ...) \
-  probe_density_sizes<1, nreal>(               \
+#define STANLI_PROBE_INT(code, fn, nreal) \
+  probe_density_sizes<1, nreal>(          \
       #fn, [](const auto&... a) { return stan::math::fn(a...); });
-#define STANLI_PROBE_TWO_INT(code, fn, nreal, ...) \
-  probe_density_sizes<2, nreal>(                   \
+#define STANLI_PROBE_TWO_INT(code, fn, nreal) \
+  probe_density_sizes<2, nreal>(              \
       #fn, [](const auto&... a) { return stan::math::fn(a...); });
-  STANLI_SCALAR_DENSITY_LIST(STANLI_PROBE)
+#define STANLI_PROBE_LPMF(code, fn, n_int, n_real) \
+  probe_density_sizes<n_int, n_real>(              \
+      #fn, [](const auto&... a) { return stan::math::fn(a...); });
+  STANLI_STDLIB_DENSITY_LIST(STANLI_PROBE)
   STANLI_SCALAR_CDF_LIST(STANLI_PROBE)
   STANLI_TAIL_CDF_LIST(STANLI_PROBE)
-  STANLI_INT_DENSITY_LIST(STANLI_PROBE_INT)
+  STANLI_STDLIB_LPMF_LIST(STANLI_PROBE_LPMF)
   STANLI_INT_CDF_LIST(STANLI_PROBE_INT)
   STANLI_TAIL_INT_CDF_LIST(STANLI_PROBE_INT)
   STANLI_TWO_INT_CDF_LIST(STANLI_PROBE_TWO_INT)
-  STANLI_PROBE_INT(0, poisson_lpmf, 1, 0)
-  STANLI_PROBE_INT(0, poisson_log_lpmf, 1, 0)
-  STANLI_PROBE_INT(0, bernoulli_lpmf, 1, 0)
-  STANLI_PROBE_INT(0, bernoulli_logit_lpmf, 1, 0)
-  STANLI_PROBE_INT(0, neg_binomial_2_lpmf, 2, 0)
-  STANLI_PROBE_TWO_INT(0, binomial_lpmf, 1, 0)
-  STANLI_PROBE_TWO_INT(0, binomial_logit_lpmf, 1, 0)
-  STANLI_PROBE_TWO_INT(0, beta_binomial_lpmf, 2, 0)
-  STANLI_PROBE(0, wiener_lpdf, 5, 0)
+  STANLI_PROBE(0, wiener_lpdf, 5)
 #undef STANLI_PROBE
 #undef STANLI_PROBE_INT
 #undef STANLI_PROBE_TWO_INT
+#undef STANLI_PROBE_LPMF
   for (const char* name : {"ordered_logistic_lpmf", "ordered_probit_lpmf"})
     probe_density_sizes<1, 2>(
         name, [name](const std::vector<int>& y, const std::vector<double>& eta,
