@@ -21,16 +21,19 @@ work=$(native "$work")
 
 cmake --install "$build" --config "$config" --prefix "$work/install"
 has_blas=OFF
-if grep -q "veclift::blas" "$work"/install/lib*/cmake/veclift/vecliftTargets.cmake 2>/dev/null; then
+if find "$work/install" -name vecliftTargets.cmake -exec grep -q "veclift::blas" {} + 2>/dev/null; then
   has_blas=ON
 fi
 caller_blas=""
 for arg in "$@"; do
   case "$arg" in
-    -DVECLIFT_BUILD_BLAS=ON | -DVECLIFT_BUILD_BLAS=TRUE | -DVECLIFT_BUILD_BLAS=1)
-      caller_blas=ON ;;
-    -DVECLIFT_BUILD_BLAS=OFF | -DVECLIFT_BUILD_BLAS=FALSE | -DVECLIFT_BUILD_BLAS=0)
-      caller_blas=OFF ;;
+    -DVECLIFT_BUILD_BLAS=* | -DVECLIFT_BUILD_BLAS:*=*)
+      val=$(printf '%s' "${arg#*=}" | tr '[:lower:]' '[:upper:]')
+      case "$val" in
+        ON | TRUE | YES | 1) caller_blas=ON ;;
+        OFF | FALSE | NO | 0) caller_blas=OFF ;;
+      esac
+      ;;
   esac
 done
 
