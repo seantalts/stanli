@@ -400,11 +400,32 @@ for (i in 1:N_subjects)
   (`kLoopChunkCost.split_min_ns = 200,000 ns`)—subject to chunking-overhead limits (up to
   32 chunks)—are outlined into `OP_PAR_FOR` chunks dispatched by `ParForTeam`
   (and still run serially at runtime when configured for 1 thread per chain).
-  Fast `kForBlock` SIMD loops stay inline.
+  In `v0.41`, `pass_outline_segmented_parfor_loops` also handles loops with
+  carried state that resets at data-determined boundaries (such as multi-subject
+  state-space or HMM recurrences), splitting them into independent segments
+  without rewriting your model around `reduce_sum`. Fast `kForBlock` SIMD loops
+  stay inline.
 - **Why it's still safe:** Log-density partials always combine in a fixed
   pairwise tree (`parfor_sum`) and gradient partials merge in fixed chunk order,
   giving **byte-identical** draws regardless of thread count (see
-  [`native-reduce-sum.md`](native-reduce-sum.md)).
+  [`within-chain-parallelism.md`](within-chain-parallelism.md)).
+
+### Representative speedups on real models
+
+| Model | Optimization family | Speedup |
+| --- | --- | ---: |
+| `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,070×** |
+| `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **58.3×** |
+| `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **32.8×** |
+| `s2_com_poisson` | Stdlib inlining + `veclift` micro-kernels (vs. CmdStan, 1T) | **23.3×** |
+| `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **15.3×** |
+| `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **6.1×** |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **6.0×** |
+| `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.9×** |
+
+Single-threaded vs. CmdStan ratios come from [benchmarks.md](benchmarks.md);
+1T → 8T within-chain scaling comes from
+[within-chain-parallelism.md](within-chain-parallelism.md#measured-scaling).
 
 ### 64-element SIMD block planning (`BlockLoopPlan`)
 

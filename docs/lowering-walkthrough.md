@@ -1,7 +1,7 @@
-# Lowering walkthrough: three models through the `0.36.0` StanLIR pipeline
+# Lowering walkthrough: three models through the StanLIR pipeline
 
 This walkthrough traces three small Stan models step by step through every
-layer of stanli's `0.36.0` architecture—from Stan source to Portable MIR
+layer of stanli's StanLIR architecture—from Stan source to Portable MIR
 (`STANLI6:`), StanLIR-High, optimization passes and reverse-mode AD,
 `BlockLoopPlan` and StanLIR-Core, and execution on the bytecode VM, the native
 JIT, or the WASM SIMD128 JIT:

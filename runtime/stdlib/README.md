@@ -27,6 +27,19 @@ The other calls of these functions run a C++ kernel.
 For the bigger picture, see [How stanli works](../../docs/how-it-works.md)
 and [Optimizations](../../docs/optimizations.md).
 
+## Why writing distributions in Stan is fast
+
+Because distributions are ordinary Stan code rather than opaque C++ templates,
+stanli inlines them directly into the model IR before optimization and AD. They
+automatically compose with data hoisting, `propto` constant pruning, elementwise
+loop fusion, and 64-lane SIMD block lowering. On real benchmarks (single-threaded
+vs. CmdStan, see [docs/benchmarks.md](../../docs/benchmarks.md)):
+
+- A 5,000-term Student-t likelihood runs **3× faster** (forward and reverse
+  passes stay fused inside 64-element SIMD blocks with no temporary buffers).
+- `s2_com_poisson` runs **23.3× faster** than CmdStan.
+- `radon_pooled` runs **32.8× faster** than CmdStan.
+
 ## Browsing the folders
 
 There are 120 `.stanfunctions` files in total.

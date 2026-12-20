@@ -35,14 +35,15 @@ signatures. Status columns count individual signatures across the inventory
 excluding densities, distribution functions, RNGs, and quantiles; the baseline
 also verifies all 256 `student_t_qf` overloads).
 
-### Unified Stan stdlib, `@vjp`, and matrix densities
+### Unified Stan stdlib, custom derivatives, and matrix densities
 
-In `0.36.0`, stanli's probability and math library is unified into a single
-embedded Stan standard library ([`runtime/stdlib/`](../runtime/stdlib/), 111
+stanli's probability and math library is unified into a single embedded Stan
+standard library ([`runtime/stdlib/`](../runtime/stdlib/), 120
 `.stanfunctions` files compiled with stanc3 `--stdlib` into per-function
 Portable MIR programs bundled with their required helpers in `stdlib_mir.inc`),
 paired with `@vjp(...)` custom reverse-mode pullbacks for special functions such
-as `std_normal_lcdf` and `log_inv_logit_diff`.
+as `std_normal_lcdf` and `log_inv_logit_diff` (user models can also use `@vjp`,
+`@grad`, and `@vectorize`; see [language-extensions.md](language-extensions.md)).
 
 This includes the expanded multivariate and matrix density families lowered
 directly through StanLIR with automatic `Stage::Data` `propto` pruning:

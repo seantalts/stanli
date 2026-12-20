@@ -21,9 +21,20 @@ stanli::stanli_install()
 
 This downloads the StanLIR runtime, with embedded `stanc3`, Stan Math, the
 native JIT, and Apple Accelerate BLAS on Apple silicon Macs, into
-`tools::R_user_dir("stanli", "cache")`. The download is an archive of about
-10–20 MB that unpacks to a library of about 25–50 MB, depending on the platform. To use a locally built runtime, set
-`STANLI_RUNTIME`.
+`tools::R_user_dir("stanli", "cache")`. The download is a 7.2–8.8 MB gzipped
+archive that unpacks to a stripped library of about 17.1 MB (macOS) or
+22.4 MB (Linux); see [install size](../docs/install-size.md). To use a locally
+built runtime, set `STANLI_RUNTIME`.
+
+### Updating
+
+```r
+install.packages("stanli", repos = "https://seantalts.r-universe.dev")
+stanli::stanli_install()
+```
+
+`stanli_install()` downloads the matching prebuilt runtime for the new release
+and cleans up older cached releases automatically.
 
 The CRAN source package needs no download. It compiles the runtime into the
 package, including the native `veclift` JIT on ARM64 and x86-64 (on other CPUs
@@ -61,8 +72,10 @@ stanli::stanli_install("dev")
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files, and models can use the `@vjp` and `@latent`
-  [language extensions](../README.md#stan-language-extensions).
+  `.stanfunctions` files (120 files), and models can use the `@vjp`, `@grad`,
+  and `@vectorize`
+  [language extensions](../docs/language-extensions.md) (plus upstream `stanc3`
+  declaration annotations such as `@latent`).
 
 ## Quick start
 
@@ -176,7 +189,7 @@ least 200 us of estimated work), which stanli splits into chunks without a
 `reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
 `fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` for the
 `reduce_sum` calls; see
-[native reductions](../docs/native-reduce-sum.md).
+[within-chain parallelism](../docs/within-chain-parallelism.md).
 
 ## Ecosystem integration
 
