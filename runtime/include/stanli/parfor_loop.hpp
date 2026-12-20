@@ -78,6 +78,10 @@ inline constexpr double kParForAutoMinNs = 50'000;
 inline constexpr int64_t kParForAutoRecheckRuns = 64;
 inline constexpr int64_t kParForAutoRecheckMaxRuns = 8192;
 
+// Optional runtime fallback metadata for segmented loops whose body has a
+// guarded speculative NaN hole-fill branch.
+struct ParForFallback;
+
 // Immutable specification attached to an OP_PAR_FOR KernelSite::udata.
 struct ParForSpec {
   // One captured outer value passed from a parent OP_PAR_FOR operand into
@@ -90,6 +94,7 @@ struct ParForSpec {
   using Binding = ChildWindow;
   std::shared_ptr<const ir::StanLirProgram> program;
   std::vector<Binding> bindings;
+  std::shared_ptr<const ParForFallback> fallback;
   int64_t lo = 0;
   int64_t hi = 0;
   int64_t chunks = 1;
@@ -158,13 +163,49 @@ struct ParForAnalysis {
 ParForAnalysis analyze_parfor_loop(const ir::Module& m, uint32_t fn_idx,
                                    ir::OpId for_op);
 
+// Result of static segmentation analysis on a For op with carried values.
+struct SegmentedParForAnalysis {
+  bool safe = false;
+  int64_t lo = 0;
+  int64_t hi = 0;
+  // Inclusive end of the data-only/setup prologue prefix [lo, prologue_end];
+  // less than lo when there is no prologue.
+  int64_t prologue_end = -1;
+  // Contiguous independent post-prologue segments [s_lo, s_hi].
+  std::vector<std::pair<int64_t, int64_t>> segments;
+  int64_t n_readonly_slots = 0;
+  int64_t n_private_slots = 0;
+  int64_t n_hybrid_slots = 0;
+  int64_t n_scatter_sum_slots = 0;
+  int64_t n_data_carried_slots = 0;
+  double work_ns = 0.0;
+  std::string reason;  // non-empty when !safe
+};
+
+// Analyzes whether a carried-value For op in function `fn_idx` of High-stage
+// module `m` can be partitioned at staging time into independent contiguous
+// segments with an optional prologue prefix and provably safe privatization.
+SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
+                                                      uint32_t fn_idx,
+                                                      ir::OpId for_op);
+
+// Outlines every eligible resetting-recurrence top-level For loop (with
+// carried values) in function `fn_idx` into a prologue loop (when present)
+// plus a segmented CallKernel(OP_PAR_FOR). Returns the number of loops
+// outlined. If `outlined_chunks` is non-null, appends each outlined loop's
+// chunk count.
+int pass_outline_segmented_parfor_loops(
+    ir::Module& m, uint32_t fn_idx,
+    std::vector<int64_t>* outlined_chunks = nullptr);
+
 // Outlines every eligible kParallelSafe top-level For loop (with work_ns >=
 // kLoopChunkCost.split_min_ns, or forced by a ChunkScope for
 // ChunkLayer::Loop / STANLI_PARFOR_CHUNKS) in
 // function `fn_idx` into a single child StanLirProgram and replaces the For
-// loop with CallKernel(OP_PAR_FOR) + TargetAdd. Returns the number of loops
-// outlined. If `outlined_chunks` is non-null, appends each outlined loop's
-// chunk count.
+// loop with CallKernel(OP_PAR_FOR) + TargetAdd. Also outlines eligible
+// data-segmented resetting-recurrence For loops with carried values. Returns
+// the number of loops outlined. If `outlined_chunks` is non-null, appends each
+// outlined loop's chunk count.
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                               std::vector<int64_t>* outlined_chunks = nullptr);
 

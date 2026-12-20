@@ -15,6 +15,7 @@
 #include "densities_impl.hpp"
 
 #include <stanli/density_layout.hpp>
+#include <stanli/gamma_inc_double.hpp>
 #include <stanli/recorder.hpp>
 
 // Included after <stanli/recorder.hpp> so rvar overloads (e.g. value_of_rec)
@@ -502,15 +503,84 @@ void poisson_lcdf_fused_fwd(KernelCtx& ctx) {
   double P = 0.0;
   double dlam_sum = 0.0;
   for (int64_t i = 0; i < N; ++i) {
-    const double n_val = static_cast<double>(nv[i * sn]);
+    const int n_int = nv[i * sn];
     const double l_val = lam[i * sl];
-    const double log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
+    double log_p = 0.0;
+    double g = 0.0;
+    if (!gamma_inc::try_poisson_lcdf_term(n_int, l_val, l_act, log_p, g)) {
+      const double n_val = static_cast<double>(n_int);
+      log_p = std::log(stan::math::gamma_q(n_val + 1.0, l_val));
+      if (l_act) {
+        // Match Stan Math's exact formula (using stan::math::lgamma for MinGW
+        // parity), preserving bitwise parity with stan::math::poisson_lcdf.
+        g = -std::exp(n_val * std::log(l_val) - l_val -
+                      stan::math::lgamma(n_val + 1.0) - log_p);
+      }
+    }
     P += log_p;
     if (l_act) {
-      // Match Stan Math's exact formula (using stan::math::lgamma for MinGW
-      // parity), preserving bitwise parity with stan::math::poisson_lcdf.
-      const double g = -std::exp(n_val * std::log(l_val) - l_val -
-                                 stan::math::lgamma(n_val + 1.0) - log_p);
+      if (nl > 1)
+        dlam[i] = g;
+      else
+        dlam_sum += g;
+    }
+  }
+  if (l_act && nl == 1) dlam[0] = dlam_sum;
+  ctx.out.data[0] = P;
+  *connected = 1.0;
+}
+
+void poisson_lccdf_fused_fwd(KernelCtx& ctx) {
+  static constexpr const char* fn = "poisson_lccdf";
+  const DensityMode mode = density_mode(ctx);
+  if (mode.elementwise)
+    throw std::runtime_error("cdf: elementwise variant not implemented");
+  const int64_t nn = ctx.n_idata, nl = ctx.in[0].len;
+  const int* nv = ctx.idata;
+  const double* lam = ctx.in[0].data;
+  if (nn != 1 && nl != 1 && nn != nl) {
+    stan::math::check_consistent_sizes(
+        fn, "Random variable", Eigen::Map<const Eigen::VectorXi>(nv, nn),
+        "Rate parameter", Eigen::Map<const Eigen::VectorXd>(lam, nl));
+  }
+  for (int64_t i = 0; i < nl; ++i)
+    stan::math::check_nonnegative(fn, "Rate parameter", lam[i]);
+  double* dlam = ctx.scratch;
+  double* connected = dlam + nl;
+  if (nn == 0 || nl == 0) {
+    ctx.out.data[0] = 0.0;
+    *connected = 0.0;
+    return;
+  }
+  for (int64_t i = 0; i < nn; ++i) {
+    if (nv[i] < 0) {
+      if (!values_only(ctx) && mode.is_active(0)) std::fill_n(dlam, nl, 0.0);
+      ctx.out.data[0] = 0.0;
+      *connected = 1.0;
+      return;
+    }
+  }
+  const int64_t N = std::max(nn, nl);
+  const bool l_act = !values_only(ctx) && mode.is_active(0);
+  const int64_t sn = nn == 1 ? 0 : 1;
+  const int64_t sl = nl == 1 ? 0 : 1;
+  double P = 0.0;
+  double dlam_sum = 0.0;
+  for (int64_t i = 0; i < N; ++i) {
+    const int n_int = nv[i * sn];
+    const double l_val = lam[i * sl];
+    double log_p = 0.0;
+    double g = 0.0;
+    if (!gamma_inc::try_poisson_lccdf_term(n_int, l_val, l_act, log_p, g)) {
+      const double n_val = static_cast<double>(n_int);
+      log_p = std::log(stan::math::gamma_p(n_val + 1.0, l_val));
+      if (l_act) {
+        g = std::exp(n_val * std::log(l_val) - l_val -
+                     stan::math::lgamma(n_val + 1.0) - log_p);
+      }
+    }
+    P += log_p;
+    if (l_act) {
       if (nl > 1)
         dlam[i] = g;
       else
@@ -621,6 +691,241 @@ auto beta_lccdf(const T&... a) {
   return beta_log_cdf<true>("beta_lccdf", a...);
 }
 
+// Fast pure-double gamma_lcdf sharing prefix, lower series / upper CF, and
+// dP/da in a single pass; falls back to Stan Math on extreme/corner inputs.
+// Stan Math's grad_reg_lower_inc_gamma(a, z) delegates to -grad_reg_inc_gamma
+// for small shape / moderate-to-large z and overflows exp(z) / series sums
+// once z exceeds ~708 (yielding NaN when exp(-z) underflows to 0.0).
+inline bool shape_grad_needs_stan_fallback(double a, double z) noexcept {
+  if (z > 650.0) return true;
+  if ((a < 0.8 && z > 15.0) || (a < 12.0 && z > 30.0)) return true;
+  const double disc = -756.0 - z * z + 60.0 * z;
+  return disc > 0.0 && a < std::sqrt(disc);
+}
+
+template <typename T_y, typename T_shape, typename T_inv_scale>
+stan::return_type_t<T_y, T_shape, T_inv_scale> gamma_lcdf(
+    const T_y& y, const T_shape& alpha, const T_inv_scale& beta) {
+  using T_partials_return = stan::partials_return_t<T_y, T_shape, T_inv_scale>;
+  using T_y_ref = stan::ref_type_t<T_y>;
+  using T_alpha_ref = stan::ref_type_t<T_shape>;
+  using T_beta_ref = stan::ref_type_t<T_inv_scale>;
+  static constexpr const char* function = "gamma_lcdf";
+  stan::math::check_consistent_sizes(function, "Random variable", y,
+                                     "Shape parameter", alpha,
+                                     "Inverse scale parameter", beta);
+  T_y_ref y_ref = y;
+  T_alpha_ref alpha_ref = alpha;
+  T_beta_ref beta_ref = beta;
+  stan::math::check_positive_finite(function, "Shape parameter", alpha_ref);
+  stan::math::check_positive_finite(function, "Inverse scale parameter",
+                                    beta_ref);
+  stan::math::check_nonnegative(function, "Random variable", y_ref);
+  if (stan::math::size_zero(y, alpha, beta)) return 0;
+
+  T_partials_return P(0.0);
+  auto ops_partials =
+      stan::math::make_partials_propagator(y_ref, alpha_ref, beta_ref);
+  stan::scalar_seq_view<T_y_ref> y_vec(y_ref);
+  stan::scalar_seq_view<T_alpha_ref> alpha_vec(alpha_ref);
+  stan::scalar_seq_view<T_beta_ref> beta_vec(beta_ref);
+  const size_t N = stan::math::max_size(y, alpha, beta);
+
+  for (size_t i = 0; i < stan::math::size(y); ++i) {
+    if (y_vec.val(i) == 0) {
+      return ops_partials.build(stan::math::negative_infinity());
+    }
+  }
+
+  constexpr bool need_a = stan::is_autodiff_v<T_shape>;
+  for (size_t n = 0; n < N; ++n) {
+    const double y_dbl = y_vec.val(n);
+    if (y_dbl == stan::math::INFTY) {
+      return ops_partials.build(0.0);
+    }
+    const double alpha_dbl = alpha_vec.val(n);
+    const double beta_dbl = beta_vec.val(n);
+    const double beta_y_dbl = beta_dbl * y_dbl;
+
+    double Pn = 0.0;
+    double dp_da = 0.0;
+    double prefix = 0.0;
+    double log_Pn = 0.0;
+    if (!(need_a && shape_grad_needs_stan_fallback(alpha_dbl, beta_y_dbl)) &&
+        gamma_inc::try_gamma_p_with_grad_a(alpha_dbl, beta_y_dbl, need_a, Pn,
+                                           dp_da, prefix, &log_Pn)) {
+      P += log_Pn;
+      if constexpr (stan::is_any_autodiff_v<T_y, T_inv_scale>) {
+        const double inv_pn = 1.0 / Pn;
+        const double dy = (prefix / y_dbl) * inv_pn;
+        const double db = (prefix / beta_dbl) * inv_pn;
+        if (std::isfinite(dy) && std::isfinite(db)) {
+          if constexpr (stan::is_autodiff_v<T_y>)
+            stan::math::partials<0>(ops_partials)[n] += dy;
+          if constexpr (stan::is_autodiff_v<T_inv_scale>)
+            stan::math::partials<2>(ops_partials)[n] += db;
+        } else {
+          const double log_beta_dbl = std::log(beta_dbl);
+          const double log_y_dbl = std::log(y_dbl);
+          const double d_num =
+              (-beta_y_dbl) + (alpha_dbl - 1.0) * (log_beta_dbl + log_y_dbl);
+          const double d_den = stan::math::lgamma(alpha_dbl) + log_Pn;
+          const double d = std::exp(d_num - d_den);
+          if constexpr (stan::is_autodiff_v<T_y>)
+            stan::math::partials<0>(ops_partials)[n] += beta_dbl * d;
+          if constexpr (stan::is_autodiff_v<T_inv_scale>)
+            stan::math::partials<2>(ops_partials)[n] += y_dbl * d;
+        }
+      }
+      if constexpr (need_a) {
+        stan::math::partials<1>(ops_partials)[n] += dp_da / Pn;
+      }
+    } else {
+      const double Pn_fb = stan::math::gamma_p(alpha_dbl, beta_y_dbl);
+      const double log_Pn = std::log(Pn_fb);
+      P += log_Pn;
+      if constexpr (stan::is_any_autodiff_v<T_y, T_inv_scale>) {
+        const double log_beta_dbl = std::log(beta_dbl);
+        const double log_y_dbl = std::log(y_dbl);
+        const double d_num =
+            (-beta_y_dbl) + (alpha_dbl - 1.0) * (log_beta_dbl + log_y_dbl);
+        const double d_den = stan::math::lgamma(alpha_dbl) + log_Pn;
+        const double d = std::exp(d_num - d_den);
+        if constexpr (stan::is_autodiff_v<T_y>)
+          stan::math::partials<0>(ops_partials)[n] += beta_dbl * d;
+        if constexpr (stan::is_autodiff_v<T_inv_scale>)
+          stan::math::partials<2>(ops_partials)[n] += y_dbl * d;
+      }
+      if constexpr (need_a) {
+        stan::math::partials<1>(ops_partials)[n] +=
+            stan::math::grad_reg_lower_inc_gamma(alpha_dbl, beta_y_dbl) / Pn_fb;
+      }
+    }
+  }
+  return ops_partials.build(P);
+}
+
+// Fast pure-double gamma_lccdf sharing prefix, upper CF / lower series, and
+// d/da log(Q) in a single pass; falls back to Stan Math on corner inputs.
+template <typename T_y, typename T_shape, typename T_inv_scale>
+stan::return_type_t<T_y, T_shape, T_inv_scale> gamma_lccdf(
+    const T_y& y, const T_shape& alpha, const T_inv_scale& beta) {
+  using T_partials_return = stan::partials_return_t<T_y, T_shape, T_inv_scale>;
+  using T_y_ref = stan::ref_type_t<T_y>;
+  using T_alpha_ref = stan::ref_type_t<T_shape>;
+  using T_beta_ref = stan::ref_type_t<T_inv_scale>;
+  static constexpr const char* function = "gamma_lccdf";
+  stan::math::check_consistent_sizes(function, "Random variable", y,
+                                     "Shape parameter", alpha,
+                                     "Inverse scale parameter", beta);
+  T_y_ref y_ref = y;
+  T_alpha_ref alpha_ref = alpha;
+  T_beta_ref beta_ref = beta;
+  stan::math::check_positive_finite(function, "Shape parameter", alpha_ref);
+  stan::math::check_positive_finite(function, "Inverse scale parameter",
+                                    beta_ref);
+  stan::math::check_nonnegative(function, "Random variable", y_ref);
+  if (stan::math::size_zero(y, alpha, beta)) return 0;
+
+  T_partials_return P(0.0);
+  auto ops_partials =
+      stan::math::make_partials_propagator(y_ref, alpha_ref, beta_ref);
+  stan::scalar_seq_view<T_y_ref> y_vec(y_ref);
+  stan::scalar_seq_view<T_alpha_ref> alpha_vec(alpha_ref);
+  stan::scalar_seq_view<T_beta_ref> beta_vec(beta_ref);
+  const size_t N = stan::math::max_size(y, alpha, beta);
+
+  constexpr bool need_a = stan::is_autodiff_v<T_shape>;
+  for (size_t n = 0; n < N; ++n) {
+    const double y_val = y_vec.val(n);
+    if (y_val == 0.0) continue;
+    if (y_val == stan::math::INFTY) {
+      return ops_partials.build(stan::math::negative_infinity());
+    }
+    const double alpha_val = alpha_vec.val(n);
+    const double beta_val = beta_vec.val(n);
+    const double beta_y = beta_val * y_val;
+    if (beta_y == stan::math::INFTY) {
+      return ops_partials.build(stan::math::negative_infinity());
+    }
+
+    double log_q = 0.0;
+    double dlog_q_da = 0.0;
+    double q_inv_prefix = 0.0;
+    // For active shape in the beta_y > alpha + 1 branch, CmdStan's
+    // gamma_lccdf calls grad_reg_inc_gamma(precision=1e-6), which can differ
+    // by ~5e-4 from the exact CF derivative; fall back there to keep
+    // signature_refs parity with CmdStan.
+    const bool use_fast =
+        !(need_a && (beta_y > alpha_val + 1.0 ||
+                     shape_grad_needs_stan_fallback(alpha_val, beta_y))) &&
+        gamma_inc::try_log_gamma_q_with_grad(alpha_val, beta_y, need_a, log_q,
+                                             dlog_q_da, q_inv_prefix);
+    if (use_fast) {
+      P += log_q;
+      if constexpr (stan::is_any_autodiff_v<T_y, T_inv_scale>) {
+        const double dy = q_inv_prefix / y_val;
+        const double db = q_inv_prefix / beta_val;
+        if (std::isfinite(dy) && std::isfinite(db)) {
+          if constexpr (stan::is_autodiff_v<T_y>)
+            stan::math::partials<0>(ops_partials)[n] -= dy;
+          if constexpr (stan::is_autodiff_v<T_inv_scale>)
+            stan::math::partials<2>(ops_partials)[n] -= db;
+        } else {
+          const double log_y = std::log(y_val);
+          const double log_pdf = alpha_val * std::log(beta_val) -
+                                 stan::math::lgamma(alpha_val) +
+                                 std::fma(alpha_val, log_y, -log_y) - beta_y;
+          const double hazard = std::exp(log_pdf - log_q);
+          if constexpr (stan::is_autodiff_v<T_y>)
+            stan::math::partials<0>(ops_partials)[n] -= hazard;
+          if constexpr (stan::is_autodiff_v<T_inv_scale>)
+            stan::math::partials<2>(ops_partials)[n] -=
+                (y_val / beta_val) * hazard;
+        }
+      }
+      if constexpr (need_a) {
+        stan::math::partials<1>(ops_partials)[n] += dlog_q_da;
+      }
+    } else {
+      constexpr bool partials_fvar = stan::is_fvar_v<T_partials_return>;
+      std::optional<std::pair<T_partials_return, T_partials_return>> result;
+      if (beta_y > alpha_val + 1.0) {
+        result = stan::math::internal::eval_q_cf<false, partials_fvar, T_shape>(
+            alpha_val, beta_y);
+      } else {
+        result = stan::math::internal::eval_q_log1m<partials_fvar, T_shape>(
+            alpha_val, beta_y);
+        if (!result && beta_y > 0.0) {
+          result =
+              stan::math::internal::eval_q_cf<false, partials_fvar, T_shape>(
+                  alpha_val, beta_y);
+        }
+      }
+      if (!result) {
+        return ops_partials.build(stan::math::negative_infinity());
+      }
+      P += result->first;
+      if constexpr (stan::is_any_autodiff_v<T_y, T_inv_scale>) {
+        const double log_y = std::log(y_val);
+        const double log_pdf = alpha_val * std::log(beta_val) -
+                               stan::math::lgamma(alpha_val) +
+                               std::fma(alpha_val, log_y, -log_y) - beta_y;
+        const double hazard = std::exp(log_pdf - result->first);
+        if constexpr (stan::is_autodiff_v<T_y>)
+          stan::math::partials<0>(ops_partials)[n] -= hazard;
+        if constexpr (stan::is_autodiff_v<T_inv_scale>)
+          stan::math::partials<2>(ops_partials)[n] -=
+              (y_val / beta_val) * hazard;
+      }
+      if constexpr (need_a) {
+        stan::math::partials<1>(ops_partials)[n] += result->second;
+      }
+    }
+  }
+  return ops_partials.build(P);
+}
+
 }  // namespace cdf_impl
 
 #define STANLI_DEFINE_CDF_FWD_VEC(code, fn, n)                                \
@@ -637,6 +942,8 @@ STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
   void fn##_fwd_gen(KernelCtx& ctx) {                                          \
     if constexpr (code == OP_POISSON_LCDF) {                                   \
       poisson_lcdf_fused_fwd(ctx);                                             \
+    } else if constexpr (code == OP_POISSON_LCCDF) {                           \
+      poisson_lccdf_fused_fwd(ctx);                                            \
     } else {                                                                   \
       if (ctx.n_idata == 1 && all_real_scalar<nreal>(ctx)) {                   \
         const int y_scalar = ctx.idata[0];                                     \
