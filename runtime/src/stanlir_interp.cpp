@@ -504,8 +504,9 @@ void binary_loop(const double* __restrict a, const double* __restrict b,
 template <UnaryOp U>
 void unary_pb_loop(const double* x, const double* y, const double* t,
                    double* acc, int64_t n, uint32_t aux) {
+  if constexpr (!unary_has_pullback(U)) return;
   for (int64_t l = 0; l < n; ++l) {
-    if constexpr (unary_lane_call_ok(U)) {
+    if constexpr (unary_block_pb_lane_call(U)) {
       // The out-of-line call that the scalar path and the JIT make: inlined
       // here, the compiler may regroup the rule and flip a NaN's sign.
       acc[l] = jit_unary_pullback((uint32_t)U | (aux << 16), x[l], y[l], t[l],
@@ -519,8 +520,9 @@ template <BinaryOp O>
 void binary_pb_loop(const double* a, const double* b, const double* y,
                     const double* t, double* da, double* db, int64_t n,
                     uint8_t law) {
+  if constexpr (!binary_has_pullback(O)) return;
   for (int64_t l = 0; l < n; ++l) {
-    if constexpr (binary_lane_call_ok(O)) {
+    if constexpr (binary_block_pb_lane_call(O)) {
       // The out-of-line call that the scalar path and the JIT make.
       double adj[2] = {da[l], db[l]};
       jit_binary_pullback((uint32_t)O, law, a[l], b[l], y[l], t[l], adj);
@@ -595,14 +597,6 @@ const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
                                                BlockPlanCache& cache) {
   if (oi.v < cache.plans.size() && cache.plans[oi.v]) return *cache.plans[oi.v];
   return plan_block_loop_into(m, fn, oi, op, cache);
-}
-
-const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
-  for (const auto& info : kBlockCallouts) {
-    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
-      return &info;
-  }
-  return nullptr;
 }
 
 // Compiles the body of an eligible kForBlock loop into a blk::Prog. Leaves

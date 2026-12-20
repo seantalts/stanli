@@ -25,35 +25,6 @@ namespace ir {
 
 namespace {
 
-const BlockCalloutInfo* find_block_callout(OpKind kind, uint16_t sub) {
-  for (const auto& info : kBlockCallouts) {
-    if (info.op_kind == kind && info.sub == sub && !info.slope_only)
-      return &info;
-  }
-  return nullptr;
-}
-
-bool unary_for_block_ok(UnaryOp u, uint32_t aux) {
-  const auto* info = find_block_callout(OpKind::Unary, (uint16_t)u);
-  if (!info) return false;
-  return !info->for_block_req_aux0 || aux == 0;
-}
-
-bool binary_has_block_callout(BinaryOp b) {
-  return find_block_callout(OpKind::Binary, (uint16_t)b) != nullptr;
-}
-
-bool adj_unary_slope_has_block_callout(UnaryOp u) {
-  const auto* info = find_block_callout(OpKind::Unary, (uint16_t)u);
-  return info != nullptr && info->adj_slope_fn_id >= 0;
-}
-
-bool unary_block_inline(UnaryOp u) {
-  return u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Sqrt ||
-         u == UnaryOp::Square || u == UnaryOp::Inv || u == UnaryOp::INeg ||
-         u == UnaryOp::Not;
-}
-
 // Whether the CPU rounds natively (floor, ceil, trunc): SSE4.1 on x86-64,
 // always true elsewhere.
 bool cpu_has_native_round() noexcept {
@@ -265,19 +236,15 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         case OpKind::Unary: {
           const auto u = (UnaryOp)x.sub;
           if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
-              (u != UnaryOp::Neg && u != UnaryOp::Fabs && u != UnaryOp::Sqrt &&
-               u != UnaryOp::Square && u != UnaryOp::Inv &&
-               u != UnaryOp::INeg && u != UnaryOp::Not))
+              (!unary_block_inline(u) && u != UnaryOp::INeg))
             return false;
           break;
         }
         case OpKind::Binary: {
           const auto b = (BinaryOp)x.sub;
           if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
-              (b != BinaryOp::Add && b != BinaryOp::Sub && b != BinaryOp::Mul &&
-               b != BinaryOp::Div && b != BinaryOp::IAdd &&
-               b != BinaryOp::ISub && b != BinaryOp::IMul &&
-               b != BinaryOp::And && b != BinaryOp::Or))
+              (!binary_block_inline(b) && b != BinaryOp::IAdd &&
+               b != BinaryOp::ISub && b != BinaryOp::IMul))
             return false;
           break;
         }
@@ -352,11 +319,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow) ||
             !lens(x, 0, 1))
           return false;
-        const auto u = (UnaryOp)x.sub;
-        const bool is_inline = unary_block_inline(u);
-        const bool lane_call = block_lane_call(x);
-        if (!is_inline && !lane_call && !unary_for_block_ok(u, x.aux))
-          return false;
+        if (!unary_block_fwd_ok((UnaryOp)x.sub, x.aux)) return false;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
         ++n_vals;
@@ -369,14 +332,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           return false;
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
         const auto bop = (BinaryOp)x.sub;
-        const bool is_callout =
-            binary_has_block_callout(bop) || block_lane_call(x);
-        if (!is_callout && bop != BinaryOp::Add && bop != BinaryOp::Sub &&
-            bop != BinaryOp::Mul && bop != BinaryOp::Div &&
-            bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
-            bop != BinaryOp::IMul && bop != BinaryOp::And &&
-            bop != BinaryOp::Or)
-          return false;
+        if (!binary_block_fwd_ok(bop)) return false;
         if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo) {
           const int32_t off = (int32_t)((uint32_t)(int32_t)aff[a.v] +
                                         (uint32_t)(int32_t)cint[b.v]);
@@ -589,16 +545,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::UnaryRule: {
             if (x.n_in < 4) return false;
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
-            if (u != UnaryOp::Neg && u != UnaryOp::Exp && u != UnaryOp::Log &&
-                u != UnaryOp::Log1p && u != UnaryOp::Log1m &&
-                u != UnaryOp::Lgamma && u != UnaryOp::Log1pExp &&
-                u != UnaryOp::Sqrt && u != UnaryOp::Square &&
-                u != UnaryOp::Inv && u != UnaryOp::Fabs &&
-                u != UnaryOp::Floor && u != UnaryOp::Ceil &&
-                u != UnaryOp::Trunc && u != UnaryOp::Round &&
-                u != UnaryOp::INeg && u != UnaryOp::Not && u != UnaryOp::IAbs &&
-                !unary_lane_call_ok(u))
-              return false;
+            if (!unary_block_pb_ok(u)) return false;
             if (!lens(x, 1, 3)) return false;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
@@ -606,15 +553,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::BinaryRule: {
             if (x.n_in < 6) return false;
             const auto bop = (BinaryOp)(x.aux & 0xFFFFu);
-            if (bop != BinaryOp::Add && bop != BinaryOp::Sub &&
-                bop != BinaryOp::Mul && bop != BinaryOp::Div &&
-                !binary_lane_call_ok(bop))
-              return false;
+            if (!binary_block_pb_ok(bop)) return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             if (!lens(x, 2, 4)) return false;
             if (act_a && act_b &&
-                (bop == BinaryOp::Div || binary_lane_call_ok(bop))) {
+                (bop == BinaryOp::Div || binary_block_pb_lane_call(bop))) {
               const int64_t ca = adj_offset(m.in(x, 0));
               const int64_t cb = adj_offset(m.in(x, 1));
               if (ca != kNo && ca == cb) return false;
@@ -1335,21 +1279,17 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
 }
 
 bool block_lane_call(const Op& op) {
-  if (op.kind == OpKind::Unary) {
-    const auto u = (UnaryOp)op.sub;
-    return !unary_block_inline(u) && !unary_for_block_ok(u, op.aux) &&
-           unary_lane_call_ok(u) && op.aux == 0;
-  }
+  if (op.kind == OpKind::Unary)
+    return unary_block_lane_call(static_cast<UnaryOp>(op.sub), op.aux);
   return op.kind == OpKind::Binary &&
-         !binary_has_block_callout((BinaryOp)op.sub) &&
-         binary_lane_call_ok((BinaryOp)op.sub);
+         binary_block_lane_call(static_cast<BinaryOp>(op.sub));
 }
 
 bool block_pullback_lane_call(const Op& op) {
   if (op.kind == OpKind::Unary)
-    return unary_lane_call_ok((UnaryOp)op.sub) &&
-           !adj_unary_slope_has_block_callout((UnaryOp)op.sub);
-  return op.kind == OpKind::Binary && binary_lane_call_ok((BinaryOp)op.sub);
+    return unary_block_pb_lane_call(static_cast<UnaryOp>(op.sub));
+  return op.kind == OpKind::Binary &&
+         binary_block_pb_lane_call(static_cast<BinaryOp>(op.sub));
 }
 
 std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {
