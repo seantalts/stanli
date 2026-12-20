@@ -1229,7 +1229,8 @@ void gp_cases() {
     }
   }
   // Subnormal exp tail scaled by large sigma^2 across vectorized GP threshold
-  // (N = 7 -> 21 pairs >= 16).
+  // (N = 7 -> 21 pairs >= 16). Verify the forward covariance entry directly
+  // against scalar std::exp so a subnormal vvexp/block_exp mismatch fails.
   {
     GpCase g = gp_make(kGpExponential, false, false, 7, 0, 1, false);
     g.x1 = {0.0, 737.1569671581956, 0.0, 0.0, 0.0, 0.0, 0.0};
@@ -1237,6 +1238,28 @@ void gp_cases() {
     g.rho = {1.0};
     g.tag = "vec-exp-subnormal-tail";
     gp_run(g, 12, false);  // active sigma, rho
+    const Call c = gp_call(g, 12);
+    Bound b;
+    bind(c, b);
+    const Kernel& k = *stanli::find_kernel(c.opcode);
+    KernelShape shape;
+    shape.opcode = c.opcode;
+    shape.variant = c.variant;
+    shape.n_in = (int)c.in.size();
+    for (size_t i = 0; i < c.in.size(); ++i)
+      shape.in_len[i] = (int64_t)c.in[i].size();
+    shape.out_len = c.out_len;
+    shape.idata = b.ctx.idata;
+    shape.n_idata = b.ctx.n_idata;
+    if (k.make_state) b.state.reset(k.make_state(shape));
+    b.ctx.state = b.state.get();
+    k.forward(b.ctx);
+    const double want =
+        (g.sigma * g.sigma) * std::exp(-std::abs(g.x1[0] - g.x1[1]) / g.rho[0]);
+    compare("gp_exponential", "vec-exp-subnormal-tail out[1]", b.r.out[1],
+            want);
+    compare("gp_exponential", "vec-exp-subnormal-tail out[7]", b.r.out[7],
+            want);
   }
   // D = 4 near-overflow squared-distance reduction parity between Eigen
   // gp_sq_dist in forward and inactive-x scalar-rho exp_quad replay backward.
