@@ -421,22 +421,29 @@ function pathfinderInitOptions(value) {
   if (value == null) return null;
   if (typeof value !== "object" || Array.isArray(value))
     throw new TypeError("pathfinderInit must be an options object");
-  const defaults = { numIterations: 1000, numElboDraws: 25,
-                     historySize: 5, initRadius: 2 };
-  const unknown = Object.keys(value).filter((key) => !(key in defaults));
+  const intKeys = ["numIterations", "numElboDraws", "historySize"];
+  const known = new Set([...intKeys, "initRadius"]);
+  const unknown = Object.keys(value).filter((key) => !known.has(key));
   if (unknown.length)
     throw new RangeError("unknown pathfinderInit option" +
                          (unknown.length > 1 ? "s" : "") + ": " +
                          unknown.join(", "));
-  const out = { ...defaults, ...value };
-  for (const name of ["numIterations", "numElboDraws", "historySize"])
-    if (!Number.isInteger(out[name]) || out[name] <= 0 ||
-        out[name] > 2147483647)
-      throw new RangeError(`pathfinderInit ${name} must be a positive integer`);
-  if (typeof out.initRadius !== "number" || !Number.isFinite(out.initRadius) ||
-      out.initRadius < 0)
-    throw new RangeError(
-        "pathfinderInit initRadius must be finite and nonnegative");
+  const out = {};
+  for (const name of intKeys) {
+    if (name in value) {
+      if (!Number.isInteger(value[name]) ||
+          value[name] < -2147483648 || value[name] > 2147483647)
+        throw new RangeError(
+            `pathfinderInit ${name} must be a positive integer`);
+      out[name] = value[name];
+    }
+  }
+  if ("initRadius" in value) {
+    if (typeof value.initRadius !== "number")
+      throw new RangeError(
+          "pathfinderInit initRadius must be finite and nonnegative");
+    out.initRadius = value.initRadius;
+  }
   return out;
 }
 

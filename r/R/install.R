@@ -415,7 +415,7 @@ native_state <- new.env(parent = emptyenv())
 # FNV-1a 64-bit hash of the ordered CallEntries (name, NUL, uint32le arity)
 # in r/src/init.c. Verified against the live DLL and AST walker in
 # tests/testthat/test-native-routines.R.
-bridge_schema_id <- "d9219721074ca16f"
+bridge_schema_id <- "91fa16cfd22695c0"
 
 # Updating stanli while it is loaded can leave R code from the new install
 # calling compiled code from the old one, which fails with "not resolved

@@ -300,6 +300,12 @@ def test_bad_latent_names_are_refused():
                                          scipy.sparse.identity(
                                              m.n_unconstrained, format="csc")),
             latent=["alpha_raw"])
+    tuple_tp = stanli.Model(
+        stan_code=(
+            "parameters { real x; }\n"
+            "transformed parameters { tuple(real, real) tp = (x, x + 1); }\n"
+            "model { x ~ std_normal(); }\n"))
+    refused("transformed parameter", tuple_tp, latent=["tp"])
 
 
 def test_noncentred_latent_block_works():

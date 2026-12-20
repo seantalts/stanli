@@ -3,13 +3,12 @@
 //
 // Preserves Stanli's environment-variable disable switches while delegating
 // all n = 1..16 micro-kernels to veclift::blas::small.
+#include <stanli/jit_env.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanli_jit.h>
 
 #include <atomic>
-#include <cctype>
 #include <cstdint>
-#include <cstdlib>
 
 #if defined(STANLI_HAS_JIT) && !defined(__wasm__)
 #define STANLI_JIT_SMALL_LINALG_BACKEND 1
@@ -23,39 +22,11 @@ namespace jit_small_linalg {
 namespace {
 
 #ifdef STANLI_JIT_SMALL_LINALG_BACKEND
-bool env_truthy(const char* name) noexcept {
-  const char* v = std::getenv(name);
-  if (!v || *v == '\0') return false;
-  if (v[0] == '0' && v[1] == '\0') return false;
-  auto eq_ci = [](const char* s, const char* lit) {
-    while (*s && *lit) {
-      if (std::tolower(static_cast<unsigned char>(*s)) !=
-          std::tolower(static_cast<unsigned char>(*lit)))
-        return false;
-      ++s;
-      ++lit;
-    }
-    return *s == '\0' && *lit == '\0';
-  };
-  return !eq_ci(v, "false") && !eq_ci(v, "off") && !eq_ci(v, "no");
-}
-
 bool jit_disabled_by_env() noexcept {
-  // Cache env check per process epoch (1 relaxed load on hot path; forked
-  // children re-read env vars automatically).
   static std::atomic<uint64_t> g_env_cache{0};
-  const uint64_t ep = veclift::epoch_now();
-  const uint64_t cached = g_env_cache.load(std::memory_order_relaxed);
-  if ((cached >> 1) == ep) [[likely]]
-    return (cached & 1u) != 0;
-  // Deliberately NOT gated on STANLI_DISABLE_JIT so the bytecode interpreter
-  // and model JIT stay bit-identical.
-  const bool disabled = env_truthy("STANLI_DISABLE_JIT_SMALL_LINALG") ||
-                        env_truthy("STANLI_NO_JIT_SMALL_LINALG") ||
-                        env_truthy("STANLI_NO_JIT");
-  g_env_cache.store((ep << 1) | static_cast<uint64_t>(disabled),
-                    std::memory_order_relaxed);
-  return disabled;
+  return jit_env::subsystem_disabled(g_env_cache, veclift::epoch_now(),
+                                     "STANLI_DISABLE_JIT_SMALL_LINALG",
+                                     "STANLI_NO_JIT_SMALL_LINALG");
 }
 #endif
 

@@ -609,7 +609,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   I.stats = policy.stats;
   I.count = policy.count_runs || policy.stats;
   const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {
-      entries.fwd, entries.bwd, entries.write_array, entries.jvp};
+      entries.fwd, entries.bwd, entries.write_array, entries.plain};
   const bool jacobian = entries.jacobian && entries.fwd != kNone &&
                         entries.bwd != kNone &&
                         m.functions[entries.bwd].multi_sweep;

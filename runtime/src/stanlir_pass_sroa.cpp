@@ -850,10 +850,7 @@ class Rewrite {
 
 int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
                             const PassOptions& opt) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   int done = 0;
   std::unordered_map<int64_t, ValueId> guards;
   vector<OpId> guard_ops;

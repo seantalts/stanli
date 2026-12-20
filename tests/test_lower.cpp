@@ -7910,11 +7910,9 @@ int main() {
     stan::math::recover_memory();
   }
 
-  // normal_id_glm with the OUTCOME as a parameter. stanc3's --O1 partial
-  // evaluator rewrites `theta ~ normal(x * b, 1)` into
-  // normal_id_glm_lupdf(theta | x, 0, b, 1), a shape the source language
-  // never hands the kernel directly: y is the thing being sampled, so its
-  // gradient must come back too, not only alpha/beta/sigma's.
+  // normal_id_glm with the OUTCOME as a parameter: y is the thing being
+  // sampled, so its gradient must come back too, not only
+  // alpha/beta/sigma's.
   {
     DataMap d = DataMap::from_json(
         R"({"N": 3, "K": 2,
@@ -9479,8 +9477,6 @@ int main() {
     stanli::CompiledModel cm =
         compile_model(slurp("tests/fixtures/wa_local_shape_query.mir"),
                       DataMap::from_json("{}"));
-    check(cm.interpreter_fallbacks.empty(),
-          "local shape query stays on the compiled path");
     Executor ex(std::move(cm.program));
     ex.params_data()[0] = 0.5;
     double grad[1] = {};

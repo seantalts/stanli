@@ -17,9 +17,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from gen_fixtures import O1_PASSES  # noqa: E402
-
 N = 8000
 REPEATS = 5
 MAX_RATIO = 4.0
@@ -114,7 +111,7 @@ def prep_seconds(bench, check, directory, source):
     stan = directory / "model.stan"
     stan.write_text(source)
     mir = subprocess.run(
-        [check, "--emit-mir", str(stan), "--passes", O1_PASSES],
+        [check, "--emit-mir", str(stan), "--passes", "o1"],
         check=True, capture_output=True, text=True).stdout
     (directory / "model.mir").write_text(mir)
     best = float("inf")

@@ -6482,21 +6482,23 @@ extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
   for (int64_t k = 0; k < n; ++k) dst[k] += src[k];
 }
 
-#define STANLI_DEFINE_JIT_BLOCK_UNARY(ENUM_SUFFIX, WRAPPER, C_FN, UNARY_OP) \
-  extern "C" void WRAPPER(const double* in, double* out,                    \
-                          int32_t nb) noexcept {                            \
-    stanli::block_math::C_FN(in, out, nb);                                  \
+#define STANLI_DEFINE_JIT_BLOCK_FN_1(WRAPPER, C_FN)      \
+  extern "C" void WRAPPER(const double* in, double* out, \
+                          int32_t nb) noexcept {         \
+    stanli::block_math::C_FN(in, out, nb);               \
   }
-STANLI_BLOCK_UNARY_CALLOUTS(STANLI_DEFINE_JIT_BLOCK_UNARY)
-#undef STANLI_DEFINE_JIT_BLOCK_UNARY
-
-#define STANLI_DEFINE_JIT_BLOCK_BINARY(ENUM_SUFFIX, WRAPPER, C_FN, BINARY_OP) \
-  extern "C" void WRAPPER(const double* a, const double* b, double* out,      \
-                          int32_t nb) noexcept {                              \
-    stanli::block_math::C_FN(a, b, out, nb);                                  \
+#define STANLI_DEFINE_JIT_BLOCK_FN_2(WRAPPER, C_FN)                      \
+  extern "C" void WRAPPER(const double* a, const double* b, double* out, \
+                          int32_t nb) noexcept {                         \
+    stanli::block_math::C_FN(a, b, out, nb);                             \
   }
-STANLI_BLOCK_BINARY_CALLOUTS(STANLI_DEFINE_JIT_BLOCK_BINARY)
-#undef STANLI_DEFINE_JIT_BLOCK_BINARY
+#define STANLI_DEFINE_JIT_BLOCK_CALLOUT(suffix, wrapper, c_fn, kind, sub, \
+                                        arity, ...)                       \
+  STANLI_DEFINE_JIT_BLOCK_FN_##arity(wrapper, c_fn)
+STANLI_BLOCK_CALLOUT_LIST(STANLI_DEFINE_JIT_BLOCK_CALLOUT)
+#undef STANLI_DEFINE_JIT_BLOCK_CALLOUT
+#undef STANLI_DEFINE_JIT_BLOCK_FN_2
+#undef STANLI_DEFINE_JIT_BLOCK_FN_1
 
 template <typename F>
 const void* fn_ptr(F* f) {
@@ -6509,9 +6511,10 @@ const void* fn_ptr(F* f) {
 #define STANLI_JIT_CHECK_FN(fn, type)                            \
   static_assert(std::is_convertible<decltype(&fn), type>::value, \
                 #fn " does not have the ABI type " #type)
-#define STANLI_JIT_CHECK_BLOCK_FN(ENUM_SUFFIX, WRAPPER, C_FN, ARITY, ABI_TY) \
-  STANLI_JIT_CHECK_FN(WRAPPER, ABI_TY);
-STANLI_BLOCK_CALLOUTS(STANLI_JIT_CHECK_BLOCK_FN)
+#define STANLI_JIT_CHECK_BLOCK_FN(suffix, wrapper, c_fn, kind, sub, arity, \
+                                  abi_ty, ...)                             \
+  STANLI_JIT_CHECK_FN(wrapper, abi_ty);
+STANLI_BLOCK_CALLOUT_LIST(STANLI_JIT_CHECK_BLOCK_FN)
 #undef STANLI_JIT_CHECK_BLOCK_FN
 #undef STANLI_JIT_CHECK_FN
 static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
@@ -6526,10 +6529,9 @@ static_assert(offsetof(IrFrame, states) % alignof(void*) == 0 &&
 extern "C" const void* const* stanli_jit_default_fns() noexcept {
   static const std::array<const void*, STANLI_JIT_FN_COUNT> table = [] {
     std::array<const void*, STANLI_JIT_FN_COUNT> t{};
-#define STANLI_JIT_BLOCK_TABLE_ENTRY(ENUM_SUFFIX, WRAPPER, C_FN, ARITY, \
-                                     ABI_TY)                            \
-  t[STANLI_JIT_FN_##ENUM_SUFFIX] = fn_ptr(&WRAPPER);
-    STANLI_BLOCK_CALLOUTS(STANLI_JIT_BLOCK_TABLE_ENTRY)
+#define STANLI_JIT_BLOCK_TABLE_ENTRY(suffix, wrapper, ...) \
+  t[STANLI_JIT_FN_##suffix] = fn_ptr(&wrapper);
+    STANLI_BLOCK_CALLOUT_LIST(STANLI_JIT_BLOCK_TABLE_ENTRY)
 #undef STANLI_JIT_BLOCK_TABLE_ENTRY
     return t;
   }();

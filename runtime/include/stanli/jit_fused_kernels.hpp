@@ -41,11 +41,6 @@ Info info() noexcept;
 
 // --- short_lse / mixture row micro-kernels ---------------------------------
 
-// e[i] = lse_exp(d[i]) for i in [0, n), using block_math::kExpTab where
-// |d| <= 700, 0.0 where d < -746, and std::exp for remaining lanes
-// (NaN, [-746, -700), > 700).
-bool lse_exp_lanes(const double* d, double* e, int64_t n) noexcept;
-
 // out[r] = short_lse_row(x + r * rs, K) for r in [0, R), K in [2, 8].
 // Matches short_lse_row bit-for-bit on targets with matching FMA contraction
 // and handles NaN/Inf/underflow identically via a cold fallback.

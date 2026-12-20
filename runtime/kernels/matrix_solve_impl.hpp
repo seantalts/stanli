@@ -8,7 +8,7 @@
 #ifndef STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 
-#include <stanli/jit_blas.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
@@ -182,35 +182,33 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
   using Sq = FMat<N, N, B>;
   using Rect = FMat<N, K, B>;
   if constexpr (Kind == SolveKind::Spd) {
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
     if constexpr (B == kDyn) {
       const int64_t n = a.rows();
-      if (jit_blas::use_cholesky(n)) {
+      if (dense_blas::use_solve(n)) {
         MatD L = MatD::Zero(n, n);
         L.triangularView<Eigen::Lower>() =
             a.template triangularView<Eigen::Lower>();
-        if (jit_blas::potrf_lower(n, L.data(), n) == 0) {
+        if (dense_blas::potrf_lower(n, L.data(), n) == 0) {
           if (dividend_var) {
             Rect y = g;
-            jit_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
-                                 y.data(), n);
-            jit_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
-                                 y.data(), n);
+            dense_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
+                                   y.data(), n);
+            dense_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
+                                   y.data(), n);
             if (adj_b) *adj_b += y;
             if (divisor_var) *adj_a -= y * x.transpose();
           } else if (divisor_var) {
             Sq rhs = g * x.transpose();
-            jit_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
-                                 rhs.data(), n);
-            jit_blas::trsm_lower(true, true, n, n, 1.0, L.data(), n, rhs.data(),
-                                 n);
+            dense_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
+                                   rhs.data(), n);
+            dense_blas::trsm_lower(true, true, n, n, 1.0, L.data(), n,
+                                   rhs.data(), n);
             *adj_a -= rhs;
           }
           return;
         }
       }
     }
-#endif
     const Eigen::LLT<Sq> fac(a);
     if (dividend_var) {
       const Rect y = fac.solve(g);
@@ -220,15 +218,14 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
       *adj_a -= fac.solve(Sq(g * x.transpose()));
     }
   } else if constexpr (Kind == SolveKind::TriLow) {
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
     if constexpr (B == kDyn) {
       const int64_t n = a.rows();
-      if (jit_blas::use_cholesky(n)) {
+      if (dense_blas::use_solve(n)) {
         constexpr bool kLower = (Tri == Eigen::Lower);
         if (dividend_var) {
           Rect y = g;
-          jit_blas::trsm(true, kLower, true, false, n, y.cols(), 1.0, a.data(),
-                         n, y.data(), n);
+          dense_blas::trsm(true, kLower, true, false, n, y.cols(), 1.0,
+                           a.data(), n, y.data(), n);
           if (adj_b) *adj_b += y;
           if (divisor_var) {
             Sq full = Sq::Zero(n, n);
@@ -237,8 +234,8 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
           }
         } else if (divisor_var) {
           Sq rhs = g * x.transpose();
-          jit_blas::trsm(true, kLower, true, false, n, n, 1.0, a.data(), n,
-                         rhs.data(), n);
+          dense_blas::trsm(true, kLower, true, false, n, n, 1.0, a.data(), n,
+                           rhs.data(), n);
           Sq full = Sq::Zero(n, n);
           full.template triangularView<Tri>() = -rhs;
           *adj_a += full;
@@ -246,7 +243,6 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
         return;
       }
     }
-#endif
     const auto tri = a.template triangularView<Tri>();
     if (dividend_var) {
       const Rect y = tri.transpose().solve(g);
@@ -298,17 +294,15 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
       }
     }
     const auto solve_transpose = [&](const auto& q, const auto& qr) -> Rect {
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
       if constexpr (B == kDyn && K != 1) {
         const int64_t n = qr.rows();
-        if (jit_blas::use_qr(n, n)) {
+        if (dense_blas::use_qr(n, n)) {
           Rect rhs = g;
-          jit_blas::trsm(true, false, true, false, n, rhs.cols(), 1.0,
-                         qr.data(), n, rhs.data(), n);
+          dense_blas::trsm(true, false, true, false, n, rhs.cols(), 1.0,
+                           qr.data(), n, rhs.data(), n);
           return q * rhs;
         }
       }
-#endif
       return q *
              Rect(qr.template triangularView<Eigen::Upper>().transpose().solve(
                  g));
@@ -320,13 +314,12 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
           FCMap<N, 1, B>(qr_scratch + a.size(), a.rows());
       y = solve_transpose(Eigen::householderSequence(qr, coefficients), qr);
     } else {
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
       if constexpr (B == kDyn) {
         const int64_t n = a.rows();
-        if (jit_blas::use_qr(n, n)) {
+        if (dense_blas::use_qr(n, n)) {
           MatD qr = a;
           VecD tau(n);
-          if (jit_blas::geqrf(n, n, qr.data(), n, tau.data()) == 0) {
+          if (dense_blas::geqrf(n, n, qr.data(), n, tau.data()) == 0) {
             y = solve_transpose(Eigen::householderSequence(qr, tau), qr);
             if (dividend_var && adj_b) *adj_b += y;
             if (divisor_var) *adj_a -= y * x.transpose();
@@ -334,7 +327,6 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
           }
         }
       }
-#endif
       // Right plain solves and direct kernel callers without scratch keep
       // the established recomputation path.
       const Eigen::HouseholderQR<Sq> qr(a);
@@ -381,9 +373,8 @@ inline bool small_solve(int64_t n, int64_t k) {
 template <typename Sq, typename Vec>
 void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
   const int64_t n = a.rows();
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
   if constexpr (Sq::MaxRowsAtCompileTime == kDyn) {
-    if (jit_blas::use_qr(n, n)) {
+    if (dense_blas::use_qr(n, n)) {
       MatD qr_local;
       VecD tau_local;
       double* qr_ptr = nullptr;
@@ -400,7 +391,7 @@ void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
       MapM qr_map(qr_ptr, n, n);
       Eigen::Map<VecD> tau_map(tau_ptr, n);
       qr_map = a;
-      if (jit_blas::geqrf(n, n, qr_ptr, n, tau_ptr) == 0) {
+      if (dense_blas::geqrf(n, n, qr_ptr, n, tau_ptr) == 0) {
         write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchQR);
         const auto q = Eigen::householderSequence(qr_map, tau_map);
         if (ctx.variant & 2u) {
@@ -411,15 +402,14 @@ void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
           const int64_t k = b.cols();
           MapM out_map(ctx.out.data, n, k);
           out_map = q.transpose() * MatD(b);
-          jit_blas::trsm(/*left=*/true, /*lower=*/false, /*trans=*/false,
-                         /*unit=*/false, n, k, 1.0, qr_ptr, n, out_map.data(),
-                         n);
+          dense_blas::trsm(/*left=*/true, /*lower=*/false, /*trans=*/false,
+                           /*unit=*/false, n, k, 1.0, qr_ptr, n, out_map.data(),
+                           n);
         }
         return;
       }
     }
   }
-#endif
   const Eigen::HouseholderQR<Sq> factor(a);
   if (ctx.scratch != nullptr) {
     MapM(ctx.scratch, n, n) = factor.matrixQR();
@@ -628,9 +618,8 @@ void solve_fwd(KernelCtx& ctx) {
     small_solve_fwd<Left, Kind>(ctx, a, b);
     return;
   }
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
   if constexpr (Kind == SolveKind::Spd) {
-    if (jit_blas::use_cholesky(n)) {
+    if (dense_blas::use_solve(n)) {
       constexpr const char* fn =
           Left ? "mdivide_left_spd" : "mdivide_right_spd";
       if constexpr (Left)
@@ -641,12 +630,12 @@ void solve_fwd(KernelCtx& ctx) {
       stan::math::check_not_nan(fn, "A", a);
       MatD L = MatD::Zero(n, n);
       L.triangularView<Eigen::Lower>() = a.triangularView<Eigen::Lower>();
-      if (jit_blas::potrf_lower(n, L.data(), n) == 0) {
+      if (dense_blas::potrf_lower(n, L.data(), n) == 0) {
         MatD y = solve_rhs<Left, MatD>(b);
-        jit_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
-                             y.data(), n);
-        jit_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
-                             y.data(), n);
+        dense_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
+                               y.data(), n);
+        dense_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
+                               y.data(), n);
         if constexpr (Left)
           MapM(ctx.out.data, n, y.cols()) = y;
         else
@@ -655,7 +644,7 @@ void solve_fwd(KernelCtx& ctx) {
       }
     }
   } else if constexpr (Kind == SolveKind::TriLow) {
-    if (jit_blas::use_cholesky(n)) {
+    if (dense_blas::use_solve(n)) {
       constexpr const char* fn =
           Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
       stan::math::check_square(fn, "A", a);
@@ -665,12 +654,11 @@ void solve_fwd(KernelCtx& ctx) {
         stan::math::check_multiplicable(fn, "b", b, "A", a);
       MapM out(ctx.out.data, br, bc);
       out = b;
-      jit_blas::trsm(Left, /*lower=*/true, /*trans=*/false, /*unit=*/false, br,
-                     bc, 1.0, a.data(), n, out.data(), br);
+      dense_blas::trsm(Left, /*lower=*/true, /*trans=*/false, /*unit=*/false,
+                       br, bc, 1.0, a.data(), n, out.data(), br);
       return;
     }
   }
-#endif
   // A vector dividend (variant bit 1) keeps its Eigen vector type, whose
   // solve rounds differently from a one-column matrix's.
   const auto store = [&](const auto& value) {

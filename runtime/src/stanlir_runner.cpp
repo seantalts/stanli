@@ -251,7 +251,7 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
     e.write_array = program.wa_fn;
     // The JIT ignores a function's role, so the plain function takes the
     // remaining slot when no other group runs it.
-    if (!separate_values(program)) e.jvp = program.plain_fn;
+    if (!separate_values(program)) e.plain = program.plain_fn;
     // A solver takes a callback's Jacobian through one entry.
     e.jacobian = program.kind == ProgramKind::Callback && program.multi_sweep &&
                  program.ad.fwd_fn != kNone && program.ad.bwd_fn != kNone;

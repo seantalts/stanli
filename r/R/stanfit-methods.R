@@ -98,26 +98,11 @@ stanfit_grad_log_prob <- function(object, upars, adjust_transform = TRUE) {
 stanfit_constrain_pars <- function(object, upars) {
   model <- stanfit_live_model(object)
   values <- .Call("stanli_r_write_array", model$ptr, stanfit_upars(model, upars))
-  variables <- if (!is.null(model$variables)) model$variables else
-    runtime_variables(model$ptr, parameters = FALSE)
-  parameters <- names(variables)
-  sizes <- vapply(variables, prod, numeric(1))
-  if (sum(sizes) != length(values))
-    stop("model output dimensions do not match this fit", call. = FALSE)
-  out <- vector("list", length(parameters))
-  names(out) <- parameters
-  end <- cumsum(sizes)
+  variables <- model_variables(model)
   # The output columns keep only one extent of an empty parameter, so its
   # dims come from the parameter declarations.
   declared <- runtime_variables(model$ptr, parameters = TRUE)
-  for (i in seq_along(parameters)) {
-    block <- values[end[i] - sizes[i] + seq_len(sizes[i])]
-    dims <- variables[[i]]
-    if (sizes[i] == 0 && !is.null(declared[[parameters[i]]]))
-      dims <- declared[[parameters[i]]]
-    out[[i]] <- if (length(dims)) array(block, dims) else block
-  }
-  out
+  unflatten_variables(values, variables, declared_dims = declared)
 }
 
 stanfit_unconstrain_pars <- function(object, pars) {

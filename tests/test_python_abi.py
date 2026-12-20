@@ -264,6 +264,44 @@ class StructsAndConstantsTest(unittest.TestCase):
         self.assertEqual(abi.STANLI_N_SUMMARY_STATS, len(
             re.findall(r"^\s+STANLI_STAT_\w+", text, re.M)))
 
+    def test_check_layouts_optional_pathfinder_init_opts(self):
+        class Lib:
+            def __init__(self, has_init, entries):
+                self._entries = entries
+                if has_init:
+                    self.stanli_pathfinder_init_opts_init = lambda: None
+
+            def stanli_n_field_layouts(self):
+                return len(self._entries)
+
+            def stanli_field_layouts(self):
+                return self._entries
+
+        def make_entry(type_name, mirror, field_name):
+            f = getattr(mirror, field_name)
+            return abi.stanli_field_layout(
+                type_name.encode(), field_name.encode(),
+                f.offset, f.size, ctypes.sizeof(mirror))
+
+        sample_m = abi.stanli_sample_opts
+        pf_m = abi.stanli_pathfinder_init_opts
+        base_entries = [
+            make_entry("stanli_sample_opts", sample_m, name)
+            for name, _ in sample_m._fields_
+        ]
+        mirrors = {
+            "stanli_sample_opts": sample_m,
+            "stanli_pathfinder_init_opts": pf_m,
+        }
+        abi.check_layouts(Lib(False, base_entries), mirrors)
+        with self.assertRaises(ImportError):
+            abi.check_layouts(Lib(True, base_entries), mirrors)
+        full_entries = base_entries + [
+            make_entry("stanli_pathfinder_init_opts", pf_m, name)
+            for name, _ in pf_m._fields_
+        ]
+        abi.check_layouts(Lib(True, full_entries), mirrors)
+
 
 if __name__ == "__main__":
     unittest.main()

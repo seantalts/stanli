@@ -608,14 +608,13 @@ fit_health <- function(fit, variables) {
 select_variables <- function(columns, variables) {
   if (is.null(variables))
     return(columns[!grepl("__$", columns)])
-  # A column's declared name ends at its first index ("[") or tuple slot
-  # ("." or ":"); Stan identifiers contain none of these.
-  base <- sub("[\\[.:].*$", "", columns, perl = TRUE)
-  missing <- variables[!(variables %in% columns | variables %in% base)]
-  if (length(missing))
-    stop("variables not found in fit: ", paste(missing, collapse = ", "),
-         call. = FALSE)
-  columns[columns %in% variables | base %in% variables]
+  selected <- select_column_indices(
+    columns, variables, mode = "element_or_base", include = TRUE,
+    missing_fn = function(missing)
+      stop("variables not found in fit: ", paste(missing, collapse = ", "),
+           call. = FALSE)
+  )
+  columns[selected]
 }
 
 fit_ok_result <- function(h, max_rhat, min_ess, max_divergences) {

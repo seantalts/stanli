@@ -446,10 +446,6 @@ int main(int argc, char** argv) {
       compile_options.dump_stages = dump_stages;
     }
     cm = stanli::compile_model(mir, data, 1, compile_options);
-    {
-      const std::string note = stanli::interpreter_warning(cm);
-      if (!note.empty()) std::fprintf(stderr, "INTERP %s\n", note.c_str());
-    }
   } catch (const std::exception& e) {
     status.write(failure(stage, e));
     std::string what = e.what();
@@ -472,7 +468,7 @@ int main(int argc, char** argv) {
     status.write({{"record", "compile"},
                   {"ok", true},
                   {"has_propto", mir_has_propto(stanli::decode_program(mir))},
-                  {"interpreter_fallbacks", cm.interpreter_fallbacks},
+                  {"interpreter_fallbacks", Json::array()},
                   {"write_array", wa}});
   }
 

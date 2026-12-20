@@ -428,10 +428,7 @@ DensityCallOf density_call_of(const KernelSite& site) {
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   // Most programs (and every program that finish_program sees after the
   // model pipeline) have no density call: skip the analysis.
   bool any_density_call = false;

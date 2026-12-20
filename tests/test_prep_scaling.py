@@ -12,16 +12,13 @@ timings need a quiet machine, so the script has two modes:
   test_prep_scaling.py compile STANLI_CHECK DIR  writes DIR/model<i>-<N>.mir
   test_prep_scaling.py time BENCH_GRAD DIR       times preparation of each one
 
-The models get the MIR fixtures' O1 passes (tools/gen_fixtures.py).
+The models get the shipping O1 passes (`--passes o1`).
 """
 from concurrent.futures import ThreadPoolExecutor
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from gen_fixtures import O1_PASSES  # noqa: E402
 
 SMALL, LARGE = 400, 3200
 REPEATS = 5
@@ -82,7 +79,7 @@ def compile_models(check, directory):
         stan = directory / f"model{index}-{n}.stan"
         stan.write_text(build(n))
         mir = subprocess.run(
-            [check, "--emit-mir", str(stan), "--passes", O1_PASSES],
+            [check, "--emit-mir", str(stan), "--passes", "o1"],
             check=True, capture_output=True, text=True).stdout
         mir_path(directory, index, n).write_text(mir)
 

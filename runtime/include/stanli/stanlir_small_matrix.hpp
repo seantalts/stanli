@@ -82,7 +82,7 @@ inline constexpr int64_t kSmallMatrixMaxDim = 6;
 // and from 14 to 27 ms of compile time. 1024 bounds the cost to about 40 ms.
 inline constexpr int64_t kSmallMatrixFlopBudget = 1024;
 
-// Replaces each eligible call in function fn_idx (not a Fwd, Bwd, Jvp or
+// Replaces each eligible call in function fn_idx (not a Fwd, Bwd or
 // FwdBwd function) and then folds, merges and removes what the inlined ops
 // leave. Returns the number of calls replaced.
 int pass_inline_small_matrix(Module& m, uint32_t fn_idx,

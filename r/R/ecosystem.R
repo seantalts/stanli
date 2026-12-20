@@ -130,14 +130,11 @@ log_posterior.stanli_fit <- function(object, inc_warmup = FALSE, ...) {
 }
 
 select_draw_variables <- function(columns, pars) {
-  if (is.null(pars)) return(seq_along(columns))
-  indices <- lapply(pars, function(par) {
-    selected <- which(columns == par | startsWith(columns, paste0(par, "[")) |
-                      startsWith(columns, paste0(par, ":")))
-    if (!length(selected)) stop("unknown variable: ", par, call. = FALSE)
-    selected
-  })
-  unique(unlist(indices, use.names = FALSE))
+  select_column_indices(
+    columns, pars, mode = "element_or_base", include = TRUE,
+    preserve_order = TRUE,
+    missing_fn = function(par) stop("unknown variable: ", par, call. = FALSE)
+  )
 }
 
 fit_diagnostic <- function(object, pars, column) {
@@ -193,8 +190,8 @@ log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
       is.na(variable) || !nzchar(variable))
     stop("variable must be a single nonempty name", call. = FALSE)
   columns <- object$columns
-  selected <- which(columns == variable |
-                    startsWith(columns, paste0(variable, "[")))
+  selected <- select_column_indices(columns, variable, mode = "element_or_base",
+                                    include = TRUE)
   if (!length(selected))
     stop("No variable '", variable, "' found. Declare pointwise log likelihoods ",
          "in the Stan generated quantities block (for example, vector[N] ",

@@ -6,7 +6,7 @@ import numpy as np
 
 from . import _abi
 from ._compile import _resolve_program
-from ._output import _native_output
+from ._output import _mir_has_messages, _native_output
 from ._runtime import _lib
 
 
@@ -72,6 +72,7 @@ class Function:
             raise ValueError("function name must be a nonempty string without NUL")
         self.name = name
         mir, _ = _resolve_program(stan_file, stan_code, mir, None, include_paths)
+        self._has_messages = _mir_has_messages(mir)
         err = ctypes.create_string_buffer(8192)
         with _native_output():
             self._function = _lib.stanli_function_new_from_mir(
@@ -147,7 +148,12 @@ class Function:
         result = {"values": [], "error": None}
         context = ctypes.py_object(result)
         err = ctypes.create_string_buffer(8192)
-        with _native_output():
+        if self._has_messages:
+            with _native_output():
+                rc = _lib.stanli_function_call_values(
+                    self._function, native, len(native), _write_result,
+                    ctypes.byref(context), err, len(err))
+        else:
             rc = _lib.stanli_function_call_values(
                 self._function, native, len(native), _write_result,
                 ctypes.byref(context), err, len(err))

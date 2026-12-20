@@ -235,13 +235,7 @@ stanmodel_optimizing <- function(object, data = list(),
 # One row of columns as rstan's as_vector = FALSE gives it: a list with an
 # array per variable, filled in column-major order, as the columns are.
 stanmodel_relist <- function(model, par) {
-  variables <- model_variables(model)
-  owner <- column_variables(variables)
-  lapply(stats::setNames(nm = names(variables)), function(name) {
-    values <- unname(par[owner == name])
-    dims <- variables[[name]]
-    if (length(dims)) array(values, dim = dims) else values
-  })
+  unflatten_variables(par, model_variables(model))
 }
 
 stanmodel_integer <- function(x, name, minimum)
@@ -333,13 +327,14 @@ stanmodel_exclude <- function(model, pars, include) {
     return(if (include) character() else names)
   if (!is.character(pars))
     stop("pars must be a character vector of variable names", call. = FALSE)
-  bases <- variable_base(names)
+  bases <- column_base(names)
   unknown <- setdiff(pars, c(bases, names, "lp__"))
   if (length(unknown))
     stop("pars not in the model: ", paste(unknown, collapse = ", "),
          call. = FALSE)
-  named <- names %in% pars | bases %in% pars
-  if (include) names[!named] else names[named]
+  excl_idx <- select_column_indices(names, pars, mode = "element_or_base",
+                                    include = !include, col_bases = bases)
+  names[excl_idx]
 }
 
 stanmodel_dots <- function(dots, allowed, what) {
@@ -439,11 +434,13 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
       start <- rstan_init(model, init, chains = chains, seed = seed,
                           init_r = init_r, chain_id = chain_id)
       all_vars <- names(model_variables(model))
-      bases <- variable_base(all_vars)
-      base_names <- unique(bases)
-      fully_excluded <- base_names[vapply(base_names, function(b) {
-        all(all_vars[bases == b] %in% exclude)
-      }, logical(1))]
+      bases <- column_base(all_vars)
+      kept_vars <- if (length(exclude))
+        all_vars[select_column_indices(all_vars, exclude,
+                                       mode = "element_or_base",
+                                       include = FALSE, col_bases = bases)]
+      else all_vars
+      fully_excluded <- setdiff(unique(bases), unique(column_base(kept_vars)))
       filter_pars <- if (length(fully_excluded) > 0L) fully_excluded else NULL
       fit <- if (algorithm == "Fixed_param") {
         sample_model(model, chains = chains, seed = seed, warmup = 0L,

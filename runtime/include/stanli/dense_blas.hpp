@@ -8,8 +8,11 @@
 // in runtime/src/dense_blas.cpp call these functions, so every smaller op runs
 // exactly the code of a build without the option.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+
+#include <stanli/jit_blas.hpp>
 
 namespace stanli {
 
@@ -185,6 +188,229 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
 #endif
 
 }  // namespace blas
+
+// Unified zero-overhead inline facade over the active dense BLAS/LAPACK backend
+// (Apple Accelerate when STANLI_ACCELERATE is defined, veclift JIT BLAS when
+// STANLI_HAS_JIT_BLAS is defined, or compile-time-disabled stubs otherwise).
+// Preserves each backend's tuned size thresholds and thread-control behavior
+// while giving runtime/kernels a single bool/int failure-returning contract.
+// Callers outside stanli_runtime_objects (where STANLI_HAS_JIT_BLAS is set
+// privately in CMake) should query stanli::jit_blas::* directly on
+// non-Accelerate builds.
+namespace dense_blas {
+
+using jit_blas::buffers_overlap;
+
+#ifdef STANLI_ACCELERATE
+inline namespace accelerate_backend {
+
+inline constexpr bool kSpdInverseNeedsWork = false;
+
+inline bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
+  return std::min({m, n, k}) >= blas::thresholds().gemm_min_dim &&
+         blas::active();
+}
+inline bool use_gemv(int64_t rows, int64_t cols) noexcept {
+  const blas::Thresholds& t = blas::thresholds();
+  return ((rows >= t.gemv_min_rows && cols >= t.gemv_min_cols) ||
+          (rows >= t.gemv_tall_min_rows && cols >= t.gemv_tall_min_cols)) &&
+         blas::active();
+}
+inline bool use_glm_gemv(int64_t rows, int64_t cols) noexcept {
+  const blas::Thresholds& t = blas::thresholds();
+  return rows >= t.glm_min_rows && cols >= t.glm_min_cols && blas::active();
+}
+inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
+inline bool use_cholesky(int64_t n) noexcept {
+  return n >= blas::thresholds().cholesky_min_n && blas::active();
+}
+inline bool use_mn_cov(int64_t n) noexcept {
+  return n >= blas::thresholds().mn_cov_min_n && blas::active();
+}
+inline bool use_tri_inverse(int64_t n) noexcept {
+  return n >= blas::thresholds().tri_inverse_min_n && blas::active();
+}
+inline bool use_solve(int64_t) noexcept { return false; }
+inline bool use_qr(int64_t, int64_t) noexcept { return false; }
+
+inline bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
+                 double alpha, const double* a, int64_t lda, const double* b,
+                 int64_t ldb, double beta, double* c, int64_t ldc) {
+  blas::gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+  return true;
+}
+inline bool gemv(bool trans, int64_t m, int64_t n, double alpha,
+                 const double* a, int64_t lda, const double* x, double beta,
+                 double* y) {
+  blas::gemv(trans, m, n, alpha, a, lda, x, beta, y);
+  return true;
+}
+inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
+                 double, double*, int64_t) {
+  return false;
+}
+inline bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m,
+                 int64_t n, double alpha, const double* a, int64_t lda,
+                 double* b, int64_t ldb) {
+  if (!lower || unit) return false;
+  blas::trsm_lower(left, trans, m, n, alpha, a, lda, b, ldb);
+  return true;
+}
+inline bool trsm_lower(bool left, bool trans, int64_t m, int64_t n,
+                       double alpha, const double* l, int64_t ldl, double* b,
+                       int64_t ldb) {
+  blas::trsm_lower(left, trans, m, n, alpha, l, ldl, b, ldb);
+  return true;
+}
+inline bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
+                            const double* l, int64_t ldl, double* b,
+                            int64_t ldb) {
+  blas::trmm_lower_left(trans, m, n, alpha, l, ldl, b, ldb);
+  return true;
+}
+inline bool trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl,
+                       double* x) {
+  blas::trmv_lower(trans, n, l, ldl, x);
+  return true;
+}
+inline bool symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
+                            int64_t lds, const double* b, int64_t ldb,
+                            double beta, double* c, int64_t ldc) {
+  blas::symm_lower_left(m, n, alpha, s, lds, b, ldb, beta, c, ldc);
+  return true;
+}
+inline int potrf_lower(int64_t n, double* a, int64_t lda) {
+  return blas::potrf_lower(n, a, lda);
+}
+inline int trtri_lower(int64_t n, double* a, int64_t lda) {
+  return blas::trtri_lower(n, a, lda);
+}
+inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
+inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
+  return -1;
+}
+// Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
+inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
+                                 double* inv, int64_t ldinv, double*) {
+  if (inv != l || ldinv != ldl) {
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i) inv[i + j * ldinv] = l[i + j * ldl];
+  }
+  return blas::potri_lower(n, inv, ldinv);
+}
+
+}  // namespace accelerate_backend
+
+#elif defined(STANLI_HAS_JIT_BLAS)
+inline namespace jit_blas_backend {
+
+inline constexpr bool kSpdInverseNeedsWork = true;
+
+using jit_blas::gemm;
+using jit_blas::geqrf;
+using jit_blas::orgqr;
+using jit_blas::potrf_lower;
+using jit_blas::symm_lower_left;
+using jit_blas::syrk;
+using jit_blas::trmm_lower_left;
+using jit_blas::trsm;
+using jit_blas::trsm_lower;
+using jit_blas::use_cholesky;
+using jit_blas::use_gemm;
+using jit_blas::use_qr;
+
+inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
+inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
+inline bool use_syrk(int64_t n, int64_t k) noexcept {
+  return jit_blas::use_gemm(n, n, k);
+}
+inline bool use_mn_cov(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
+inline bool use_tri_inverse(int64_t) noexcept { return false; }
+inline bool use_solve(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
+inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
+                 const double*, double, double*) {
+  return false;
+}
+inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
+inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
+// Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
+// `work` must be a caller-provided n * n buffer disjoint from `l` and `inv`.
+inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
+                                 double* inv, int64_t ldinv, double* work) {
+  if (!work) return -1;
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t i = 0; i < n; ++i) work[i + j * n] = (i == j) ? 1.0 : 0.0;
+  if (!jit_blas::trsm_lower(true, false, n, n, 1.0, l, ldl, work, n)) return -1;
+  return jit_blas::syrk(true, true, n, n, 1.0, work, n, 0.0, inv, ldinv) ? 0
+                                                                         : -1;
+}
+
+}  // namespace jit_blas_backend
+
+#else
+inline namespace disabled_backend {
+
+inline constexpr bool kSpdInverseNeedsWork = false;
+
+inline bool use_gemm(int64_t, int64_t, int64_t) noexcept { return false; }
+inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
+inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
+inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
+inline bool use_cholesky(int64_t) noexcept { return false; }
+inline bool use_mn_cov(int64_t) noexcept { return false; }
+inline bool use_tri_inverse(int64_t) noexcept { return false; }
+inline bool use_solve(int64_t) noexcept { return false; }
+inline bool use_qr(int64_t, int64_t) noexcept { return false; }
+
+inline bool gemm(bool, bool, int64_t, int64_t, int64_t, double, const double*,
+                 int64_t, const double*, int64_t, double, double*, int64_t) {
+  return false;
+}
+inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
+                 const double*, double, double*) {
+  return false;
+}
+inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
+                 double, double*, int64_t) {
+  return false;
+}
+inline bool trsm(bool, bool, bool, bool, int64_t, int64_t, double,
+                 const double*, int64_t, double*, int64_t) {
+  return false;
+}
+inline bool trsm_lower(bool, bool, int64_t, int64_t, double, const double*,
+                       int64_t, double*, int64_t) {
+  return false;
+}
+inline bool trmm_lower_left(bool, int64_t, int64_t, double, const double*,
+                            int64_t, double*, int64_t) {
+  return false;
+}
+inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
+inline bool symm_lower_left(int64_t, int64_t, double, const double*, int64_t,
+                            const double*, int64_t, double, double*, int64_t) {
+  return false;
+}
+inline int potrf_lower(int64_t, double*, int64_t) { return -1; }
+inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
+inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
+inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
+  return -1;
+}
+inline int spd_inverse_from_chol(int64_t, const double*, int64_t, double*,
+                                 int64_t, double*) {
+  return -1;
+}
+
+}  // namespace disabled_backend
+
+#endif
+
+}  // namespace dense_blas
 
 }  // namespace stanli
 

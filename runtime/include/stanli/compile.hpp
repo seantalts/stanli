@@ -302,9 +302,6 @@ struct CompiledModel {
     std::optional<std::string> truncated;
   };
   std::optional<TransformInits> transform_inits;
-  // Each part of the model that has no compiled path and would run through
-  // the MIR interpreter, with the lowering's reason.
-  std::vector<std::string> interpreter_fallbacks;
   // Compiled with execution reporting on, so hosts report their selection.
   bool execution_report = false;
   // Reasons opt-in within-chain reduction sites kept ordinary lowering.
@@ -351,10 +348,6 @@ struct CompileOptions {
   // rounding. Does nothing in a build without STANLI_ACCELERATE. See
   // stanli/dense_blas.hpp.
   bool parallel_blas = false;
-  // False refuses, with a CompileError, a model that has any part without a
-  // compiled path (interpreter_fallbacks). The environment variable
-  // STANLI_NO_INTERPRETER set to anything but 0 does the same.
-  bool allow_interpreter = true;
   // Lowering stage dumps: a directory, or "-" for stdout. Empty leaves the
   // choice to STANLI_DUMP_PASSES. dump_stages narrows the stages as
   // STANLI_DUMP_STAGES does.
@@ -383,11 +376,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed, const CompileOptions& options);
-
-// The warning a host shows once per model with interpreter_fallbacks, and
-// the compile error STANLI_NO_INTERPRETER turns it into.
-std::string interpreter_error(const CompiledModel& cm);
-std::string interpreter_warning(const CompiledModel& cm);
 
 // The unconstrained point for constrained `inits` keyed by parameter name,
 // written to `out` (n_unconstrained values). Throws std::runtime_error saying

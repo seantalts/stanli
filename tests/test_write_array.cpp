@@ -1705,7 +1705,7 @@ void test_multi_normal_rng_lowering_guards() {
       "multi-normal vector covariance variable is rejected");
 
   const auto mismatched_covariance = [&](mir::Program& program, mir::Expr&) {
-    set_extents(declaration(program, "inline_cov_matrix_2d_covariance2__"), 3);
+    set_extents(declaration(program, "cov"), 3);
   };
   expect_refused(mutated(mismatched_covariance),
                  "covariance shape must match the location",
@@ -2496,21 +2496,11 @@ void test_gq_extrema_lowering_guards() {
                   "assignment type disagrees with its binding for x_min",
                   "container-result min is rejected");
 
-  // The fixture's compile inlines this UDF call. Restore the retained call
-  // so the direct formal reaches lowering at udf_depth > 0 and cannot acquire
-  // an owning-vector provenance merely from its Var syntax.
-  mir::Program udf = decode_program(slurp("tests/fixtures/gq_extrema_udf.mir"));
-  mir::Expr* inlined =
-      portable_writer::find_expr(udf.generate_quantities, min_call);
-  if (inlined == nullptr) {
-    ++failures;
-    std::printf("FAIL extrema UDF fixture has no inlined call\n");
-  } else {
-    inlined->fn_lib = mir::Expr::Lib::UserDefined;
-    inlined->name = "vector_min";
-    expect_compiled(portable_writer::write_portable(udf), extrema_guard_data(),
-                    "dynamic UDF extrema");
-  }
+  // Under shipping O1 the fixture retains the vector_min UDF call so the
+  // direct formal reaches lowering at udf_depth > 0 and cannot acquire an
+  // owning-vector provenance merely from its Var syntax.
+  expect_compiled(slurp("tests/fixtures/gq_extrema_udf.mir"),
+                  extrema_guard_data(), "dynamic UDF extrema");
 
   // Active log_prob extrema compiles directly: either via ReduceOp::Min/Max
   // or, for 2-element real vectors, via ordered Cmp + Select.
@@ -2860,26 +2850,11 @@ void test_gq_reduction_lowering_guards() {
     }
   }
 
-  // The fixture's compile inlines generated-quantities UDF calls.  Restore
-  // the call at its retained function definition to pin the lower_call_udf
-  // guard: a formal vector may be bound to a shifted Eigen Block, so the
-  // dynamic prod in a UDF must not take a grouping from the caller's Var
-  // syntax.
-  {
-    mir::Program program = decode_program(udf_fixture);
-    mir::Expr* inlined =
-        pw::find_expr(program.generate_quantities,
-                      [](const mir::Expr& e) { return calls(e, "prod"); });
-    if (inlined == nullptr) {
-      ++failures;
-      std::printf("FAIL generated UDF product fixture has no inlined call\n");
-    } else {
-      inlined->fn_lib = mir::Expr::Lib::UserDefined;
-      inlined->name = "vector_product";
-      expect_compiled(pw::write_portable(program), reduction_data(),
-                      "dynamic UDF product");
-    }
-  }
+  // Under shipping O1 the fixture retains the vector_product UDF call to pin
+  // the lower_call_udf guard: a formal vector may be bound to a shifted Eigen
+  // Block, so the dynamic prod in a UDF must not take a grouping from the
+  // caller's Var syntax.
+  expect_compiled(udf_fixture, reduction_data(), "dynamic UDF product");
 
   const mir::Program base_program = decode_program(base);
   {
@@ -3219,13 +3194,22 @@ void test_gq_reduction_lowering_guards() {
   // reversed ranges are harmless empty updates.  Mutate its later 4:5 write
   // to pin both sides of the bounds check and a width mismatch; every draw
   // must throw Stan's message for the invalid write.
-  // z[4:5] is spelled Upfrom(4); write it as Between(lo, hi).
+  // z[4:5] is spelled Between(4, 5) under shipping O1 (or Upfrom(4) with
+  // partial evaluation); rewrite it as Between(lo, hi).
+  const auto is_tail_write = [](const mir::Stmt& s) {
+    if (s.kind != mir::Stmt::Assignment || s.lhs != "z" || s.lhs_idx.empty())
+      return false;
+    const mir::Expr& idx = s.lhs_idx[0];
+    return (idx.kind == mir::Expr::IndexUpfrom && idx.args.size() == 1 &&
+            idx.args[0].lit_i == 4) ||
+           (idx.kind == mir::Expr::IndexBetween && idx.args.size() == 2 &&
+            idx.args[0].lit_i == 4 && idx.args[1].lit_i == 5);
+  };
   const auto tail_write = [&](long lo, long hi, const std::string& lhs) {
     return after_product([&](std::vector<mir::Stmt>& body, size_t at) {
       mir::Stmt* write = nullptr;
       for (mir::Stmt* s : z_writes(body, at))
-        if (!s->lhs_idx.empty() && s->lhs_idx[0].kind == mir::Expr::IndexUpfrom)
-          write = s;
+        if (is_tail_write(*s)) write = s;
       write->lhs_idx[0] = pw::index(mir::Expr::IndexBetween,
                                     {pw::lit_int(lo), pw::lit_int(hi)});
       write->lhs = lhs;
@@ -3233,15 +3217,10 @@ void test_gq_reduction_lowering_guards() {
   };
   {
     mir::Program program = base_program;
-    const bool found = pw::find_stmt(program, [](const mir::Stmt& s) {
-      return s.kind == mir::Stmt::Assignment && s.lhs == "z" &&
-             !s.lhs_idx.empty() &&
-             s.lhs_idx[0].kind == mir::Expr::IndexUpfrom &&
-             s.lhs_idx[0].args.size() == 1 && s.lhs_idx[0].args[0].lit_i == 4;
-    });
+    const bool found = pw::find_stmt(program, is_tail_write);
     if (!found) {
       ++failures;
-      std::printf("FAIL reductions guard cannot find the z Upfrom write\n");
+      std::printf("FAIL reductions guard cannot find the z tail write\n");
       return;
     }
   }

@@ -216,7 +216,8 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
 # sample_model(fixed_param = TRUE), which has checked the arguments.
 fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                             init_radius, refresh, chain_id = 1L,
-                            keep_cols = NULL, kept_columns = model$columns) {
+                            keep_cols = NULL, kept_columns = model$columns,
+                            variable_schema = NULL) {
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
@@ -241,7 +242,8 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
     report = list(warmup_seconds = rep(0, res$chains),
                   sampling_seconds = res$seconds),
     warmup = 0L, samples = samples, thin = thin, chains = res$chains,
-    algorithm = "fixed_param", chain_id = chain_id)
+    algorithm = "fixed_param", chain_id = chain_id,
+    variable_schema = variable_schema)
 }
 
 #' Variational inference with ADVI

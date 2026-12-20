@@ -542,13 +542,13 @@ inline constexpr OpTraits kOpTraits[kOpKindCount] = {
 #undef STANLI_ENUM_ENTRY_ID
 #undef STANLI_ENUM_CASE_NAME
 #undef STANLI_IR_OPS
-#undef STANLI_IR_UNARY_OPS
-#undef STANLI_IR_BINARY_OPS
 #undef STANLI_IR_TERNARY_OPS
 #undef STANLI_IR_CMP_OPS
 #undef STANLI_IR_REDUCE_OPS
 #undef STANLI_IR_CAST_OPS
 #undef STANLI_IR_ADJ_MODES
+// STANLI_IR_UNARY_OPS and STANLI_IR_BINARY_OPS stay defined for
+// stanlir_semantics.hpp dispatch switches.
 
 inline constexpr const OpTraits& op_traits(OpKind kind) {
   return kOpTraits[static_cast<size_t>(kind)];
@@ -575,33 +575,22 @@ struct BlockCalloutInfo {
   bool slope_only;
 };
 
-inline constexpr size_t kBlockCalloutCount = 12;
+inline constexpr size_t kBlockCalloutCount = STANLI_JIT_FN_COUNT;
+#define STANLI_BLOCK_CALLOUT_ROW(suffix, wrapper, c_fn, kind, sub, arity, \
+                                 abi_ty, req_aux0, vec_co, adj_slope,     \
+                                 slope_only)                              \
+  {#suffix,                                                               \
+   OpKind::kind,                                                          \
+   static_cast<uint16_t>(kind##Op::sub),                                  \
+   STANLI_JIT_FN_##suffix,                                                \
+   arity,                                                                 \
+   (req_aux0) != 0,                                                       \
+   (vec_co) != 0,                                                         \
+   (adj_slope),                                                           \
+   (slope_only) != 0},
 inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
-    {"BLOCK_LOG", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log),
-     STANLI_JIT_FN_BLOCK_LOG, 1, false, false, -1, false},
-    {"BLOCK_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Exp),
-     STANLI_JIT_FN_BLOCK_EXP, 1, false, false, -1, false},
-    {"BLOCK_LOG1P", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1p),
-     STANLI_JIT_FN_BLOCK_LOG1P, 1, true, false, -1, false},
-    {"BLOCK_POW", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Pow),
-     STANLI_JIT_FN_BLOCK_POW, 2, false, false, -1, false},
-    {"BLOCK_LOG1M", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1m),
-     STANLI_JIT_FN_BLOCK_LOG1M, 1, false, false, -1, false},
-    {"BLOCK_LGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Lgamma),
-     STANLI_JIT_FN_BLOCK_LGAMMA, 1, false, true, 6, false},
-    {"BLOCK_DIGAMMA", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Digamma),
-     STANLI_JIT_FN_BLOCK_DIGAMMA, 1, false, true, -1, false},
-    {"BLOCK_ERFC", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
-     STANLI_JIT_FN_BLOCK_ERFC, 1, false, true, 11, false},
-    {"BLOCK_LOG1P_EXP", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Log1pExp),
-     STANLI_JIT_FN_BLOCK_LOG1P_EXP, 1, false, true, 9, false},
-    {"BLOCK_INV_LOGIT", OpKind::Unary, static_cast<uint16_t>(UnaryOp::InvLogit),
-     STANLI_JIT_FN_BLOCK_INV_LOGIT, 1, false, true, -1, false},
-    {"BLOCK_LBETA", OpKind::Binary, static_cast<uint16_t>(BinaryOp::Lbeta),
-     STANLI_JIT_FN_BLOCK_LBETA, 2, false, false, -1, false},
-    {"BLOCK_ERFC_SLOPE", OpKind::Unary, static_cast<uint16_t>(UnaryOp::Erfc),
-     STANLI_JIT_FN_BLOCK_ERFC_SLOPE, 1, false, false, -1, true},
-};
+    STANLI_BLOCK_CALLOUT_LIST(STANLI_BLOCK_CALLOUT_ROW)};
+#undef STANLI_BLOCK_CALLOUT_ROW
 
 inline constexpr const BlockCalloutInfo* find_block_callout(OpKind kind,
                                                             uint16_t sub) {
@@ -717,30 +706,6 @@ static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");
 static_assert(stanli::kDivSafeGrouping == 1,
               "DIV_SAFE_GROUPING must match optable.hpp");
-static_assert(STANLI_JIT_FN_BLOCK_LOG == 0,
-              "BLOCK_LOG id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_EXP == 1,
-              "BLOCK_EXP id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1P == 2,
-              "BLOCK_LOG1P id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_POW == 3,
-              "BLOCK_POW id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1M == 4,
-              "BLOCK_LOG1M id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LGAMMA == 5,
-              "BLOCK_LGAMMA id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_DIGAMMA == 6,
-              "BLOCK_DIGAMMA id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_ERFC == 7,
-              "BLOCK_ERFC id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LOG1P_EXP == 8,
-              "BLOCK_LOG1P_EXP id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_INV_LOGIT == 9,
-              "BLOCK_INV_LOGIT id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_LBETA == 10,
-              "BLOCK_LBETA id must match stanli_jit.h");
-static_assert(STANLI_JIT_FN_BLOCK_ERFC_SLOPE == 11,
-              "BLOCK_ERFC_SLOPE id must match stanli_jit.h");
 static_assert(stanli::kCtxUnitSeed == 1u << 0,
               "kCtxUnitSeed must match kernel_types.hpp");
 static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
@@ -748,38 +713,5 @@ static_assert(stanli::kCtxAdjOverwrite == 1u << 1,
 
 }  // namespace ir
 }  // namespace stanli
-
-// X-macros for single-source BLOCK_* JIT callout wiring.
-// clang-format off
-#define STANLI_BLOCK_UNARY_CALLOUTS(X) \
-  X(BLOCK_LOG, jit_block_log, block_log, Log) \
-  X(BLOCK_EXP, jit_block_exp, block_exp, Exp) \
-  X(BLOCK_LOG1P, jit_block_log1p, block_log1p_unchecked, Log1p) \
-  X(BLOCK_LOG1M, jit_block_log1m, block_log1m_unchecked, Log1m) \
-  X(BLOCK_LGAMMA, jit_block_lgamma, block_lgamma, Lgamma) \
-  X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, Digamma) \
-  X(BLOCK_ERFC, jit_block_erfc, block_erfc, Erfc) \
-  X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, Log1pExp) \
-  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, InvLogit) \
-  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Erfc)
-
-#define STANLI_BLOCK_BINARY_CALLOUTS(X) \
-  X(BLOCK_POW, jit_block_pow, block_pow, Pow) \
-  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, Lbeta)
-
-#define STANLI_BLOCK_CALLOUTS(X) \
-  X(BLOCK_LOG, jit_block_log, block_log, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_EXP, jit_block_exp, block_exp, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_LOG1P, jit_block_log1p, block_log1p_unchecked, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_POW, jit_block_pow, block_pow, 2, stanli_jit_block_binary_fn) \
-  X(BLOCK_LOG1M, jit_block_log1m, block_log1m_unchecked, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_LGAMMA, jit_block_lgamma, block_lgamma, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_DIGAMMA, jit_block_digamma, block_digamma, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_ERFC, jit_block_erfc, block_erfc, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_LOG1P_EXP, jit_block_log1p_exp, block_log1p_exp, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_INV_LOGIT, jit_block_inv_logit, block_inv_logit, 1, stanli_jit_block_unary_fn) \
-  X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, 2, stanli_jit_block_binary_fn) \
-  X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, 1, stanli_jit_block_unary_fn)
-// clang-format on
 
 #endif

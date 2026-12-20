@@ -67,7 +67,6 @@ class MirInterp {
 
   void set_target_sink(double* sum) { target_sink_ = sum; }
   void set_jacobian_sink(double* sum) { jacobian_sink_ = sum; }
-  void set_magnitude_sink(double* sum) { magnitude_sink_ = sum; }
 
   bool propto_context() const { return propto_ctx_; }
   void set_propto_context(bool on) { propto_ctx_ = on; }
@@ -199,7 +198,6 @@ class MirInterp {
   std::string where_;
   double* target_sink_ = nullptr;
   double* jacobian_sink_ = nullptr;
-  double* magnitude_sink_ = nullptr;
   MirHooks hooks_;
   std::map<std::string, Value> env_;
   Value returned_;

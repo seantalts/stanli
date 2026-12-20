@@ -5865,14 +5865,20 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                                            : x / y;
     return known_scalar(z, false);
   }
-  // x + 0.0, 0.0 + x and x - 0.0 are x. This does not keep the sign of a
-  // zero: -0.0 + 0.0 may give -0.0.
-  const auto zero = [](const Val& v) {
-    return v.known && v.scalar() && v.kv[0] == 0.0;
+  // Only the IEEE-754 signed-zero identities preserve the sign of zero under
+  // round-to-nearest-even: x + (-0.0), (-0.0) + x and x - (+0.0) are x, while
+  // x + (+0.0), (+0.0) + x and x - (-0.0) turn -0.0 into +0.0.
+  const auto neg_zero = [](const Val& v) {
+    return v.known && v.scalar() && v.kv[0] == 0.0 && std::signbit(v.kv[0]);
   };
-  if (op == BinaryOp::Add || op == BinaryOp::Sub) {
-    if (zero(b)) return to_real(a);
-    if (op == BinaryOp::Add && zero(a)) return to_real(b);
+  const auto pos_zero = [](const Val& v) {
+    return v.known && v.scalar() && v.kv[0] == 0.0 && !std::signbit(v.kv[0]);
+  };
+  if (op == BinaryOp::Add) {
+    if (neg_zero(b)) return to_real(a);
+    if (neg_zero(a)) return to_real(b);
+  } else if (op == BinaryOp::Sub) {
+    if (pos_zero(b)) return to_real(a);
   }
   // A square var matrix plus its own transpose (`a + a'`): Stan Math's
   // add callback updates the shared vars of both views coefficient by

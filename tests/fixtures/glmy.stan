@@ -1,6 +1,6 @@
-// y-side of a GLM as a parameter: at --O1 stanc3 rewrites
-// theta ~ normal(x * b, 1) into normal_id_glm_lupdf(theta | x, 0, b, 1),
-// so the kernel must propagate the gradient to theta, not just to b.
+// y-side of a GLM as a parameter: call normal_id_glm_lupdf directly so the
+// test exercises a parameter outcome under shipping O1 without relying on
+// partial evaluation rewriting theta ~ normal(x * b, 1).
 data {
   int N;
   int K;
@@ -11,5 +11,5 @@ parameters {
   vector[K] b;
 }
 model {
-  theta ~ normal(x * b, 1);
+  target += normal_id_glm_lupdf(theta | x, 0, b, 1);
 }

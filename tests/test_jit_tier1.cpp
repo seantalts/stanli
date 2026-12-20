@@ -9,10 +9,12 @@
 #include "expect.hpp"
 
 #include <stanli/block_math.hpp>
+#include <stanli/jit_env.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/stanlir.hpp>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -47,13 +49,9 @@ uint64_t ulps(double got, double want) {
 }
 
 bool env_is_disabled() {
-  for (const char* name : {"STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1"}) {
-    const char* v = std::getenv(name);
-    if (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' ||
-              v[0] == 'Y'))
-      return true;
-  }
-  return false;
+  return stanli::jit_env::env_truthy("STANLI_DISABLE_JIT_TIER1") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT_TIER1") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT");
 }
 
 const int kLengths[] = {0,  1,  2,  3,  4,  5,  7,  8,   9,   15,  16,
@@ -573,6 +571,32 @@ void test_unaligned_and_exact_size(const stanli::jit_tier1::Kernels* k) {
               out[0] > 0.0 && ulps(out[0], stan::math::log1p_exp(-701.0)) <= 1);
   expect_true("log1p_exp nullptr -740 finite",
               out[1] > 0.0 && ulps(out[1], stan::math::log1p_exp(-740.0)) <= 1);
+
+  // Verify cold +/-Inf lanes are masked before exp_normal and raise no
+  // spurious FE_INVALID exceptions.
+  const double pos_inf[4] = {kInf, kInf, kInf, kInf};
+  const double neg_inf[4] = {-kInf, -kInf, -kInf, -kInf};
+  double inf_out[4] = {};
+  std::feclearexcept(FE_INVALID);
+  k->block_log1p_exp(pos_inf, inf_out, 4, nullptr);
+  expect_true("log1p_exp +Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("log1p_exp +Inf value", std::isinf(inf_out[0]) && inf_out[0] > 0);
+  std::feclearexcept(FE_INVALID);
+  k->block_log1p_exp(neg_inf, inf_out, 4, nullptr);
+  expect_true("log1p_exp -Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("log1p_exp -Inf value", same_bits(inf_out[0], 0.0));
+  std::feclearexcept(FE_INVALID);
+  k->block_inv_logit(pos_inf, inf_out, 4, nullptr);
+  expect_true("inv_logit +Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("inv_logit +Inf value", same_bits(inf_out[0], 1.0));
+  std::feclearexcept(FE_INVALID);
+  k->block_inv_logit(neg_inf, inf_out, 4, nullptr);
+  expect_true("inv_logit -Inf no FE_INVALID",
+              std::fetestexcept(FE_INVALID) == 0);
+  expect_true("inv_logit -Inf value", same_bits(inf_out[0], 0.0));
 }
 
 void test_threads_and_fork() {
@@ -637,6 +661,28 @@ void test_threads_and_fork() {
   expect_true("waitpid succeeded", ::waitpid(pid, &status, 0) == pid);
   expect_true("child exited cleanly",
               WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // Verify STANLI_NO_JIT and tier1-specific disable switches consistently
+  // disable both kernels() and dispatch() in a fresh fork epoch.
+  for (const char* env_name :
+       {"STANLI_NO_JIT", "STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1"}) {
+    std::fflush(nullptr);
+    pid_t dpid = ::fork();
+    expect_true("env-disable fork succeeded", dpid >= 0);
+    if (dpid == 0) {
+      ::setenv(env_name, "1", 1);
+      if (stanli::jit_tier1::kernels() != nullptr) ::_exit(2);
+      if (stanli::jit_tier1::dispatch() != nullptr) ::_exit(3);
+      if (stanli::jit_tier1::available()) ::_exit(4);
+      if (stanli::jit_tier1::dispatch_active()) ::_exit(5);
+      ::_exit(0);
+    }
+    int dstatus = 0;
+    expect_true("env-disable waitpid succeeded",
+                ::waitpid(dpid, &dstatus, 0) == dpid);
+    expect_true(std::string("env-disable child ") + env_name,
+                WIFEXITED(dstatus) && WEXITSTATUS(dstatus) == 0);
+  }
 #endif
 }
 

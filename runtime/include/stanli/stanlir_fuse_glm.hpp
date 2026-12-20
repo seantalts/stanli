@@ -158,8 +158,8 @@ struct FuseGlmOptions {
 FuseGlmOptions fuse_glm_options_from_env();
 
 // ---- the StanLIR pass ------------------------------------------------------
-// fuse_glm_gather on StanLIR, in function fn (before AD; Fwd, Bwd and Jvp
-// functions are left alone). A site is a CallKernel of one of the four GLM
+// fuse_glm_gather on StanLIR, in function fn (before AD; post-AD functions
+// are left alone). A site is a CallKernel of one of the four GLM
 // kernels with the fusion's conditions on its shapes and mode. Its
 // alpha may come from a For loop over the rows, as lowering emits brms's
 //   for (n in 1:N) mu[n] += r_1[J_1[n]] * Z_1[n] (+ r_2[J_2[n]] * Z_2[n]);

@@ -216,3 +216,24 @@ test_that("summary handles arrays of tuples and prints them row-major", {
   expect_identical(rownames(s), rownames(oracle))
   expect_equal(s[, c("mean", "sd")], oracle[, c("mean", "sd")])
 })
+
+test_that("extract() maps missing tuple-slot coordinates to NA instead of recycling", {
+  vars <- list("tp:1" = integer(0), "tp:2" = 2L)
+  all_cols <- stanli:::variable_columns(vars)
+  kept <- c("tp:1", "tp:2[1]")
+  draws <- array(c(10, 11, 20, 21), dim = c(2L, 1L, 2L),
+                 dimnames = list(NULL, NULL, kept))
+  sampler <- array(c(0, 0), dim = c(2L, 1L, 1L),
+                   dimnames = list(NULL, NULL, "lp__"))
+  fit <- structure(list(
+    draws = draws, sampler = sampler, columns = kept,
+    model = list(variables = vars, columns = all_cols,
+                 variable_schema = stanli:::build_variable_schema(vars)),
+    chains = 1L, warmup = 0L, samples = 2L, thin = 1L, save_warmup = FALSE,
+    warmup_draws = 0L, seed = 1L, delta = 0.8, max_depth = 10L),
+    class = "stanli_fit")
+  ext <- extract(fit, pars = "tp")
+  expect_identical(dim(ext$tp[["2"]]), c(2L, 2L))
+  expect_equal(sort(unname(ext$tp[["2"]][, 1L])), c(20, 21))
+  expect_true(all(is.na(ext$tp[["2"]][, 2L])))
+})

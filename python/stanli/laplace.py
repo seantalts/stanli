@@ -71,50 +71,31 @@ class LaplaceWhitenReport:
     seed: int = 0
 
 
-def _annotated_latent(model):
-    names = [name for name, notes in model.parameter_annotations().items()
-             if "latent" in notes]
-    if not names:
-        raise ValueError(
-            "no parameter is annotated @latent; pass latent=[...] or "
-            "declare the random effects with @latent, for example "
-            "'@latent vector[J] a;'")
-    return names
-
-
-def _block_index(model, latent):
-    if isinstance(latent, str) or not hasattr(latent, "__iter__"):
-        raise TypeError("latent must be a list of parameter names")
-    latent = list(latent)
-    if not latent:
-        raise ValueError("latent needs at least one parameter name")
-    if not all(isinstance(name, str) for name in latent):
-        raise TypeError("latent must be a list of parameter names")
-    seen = set()
-    for name in latent:
-        if name in seen:
-            raise ValueError(f"latent names {name!r} twice")
-        seen.add(name)
-    layout = model._unconstrained_layout()
-    if not layout:
-        raise ValueError("this model is already whitened; build the whitened "
-                         "model from the original one")
-    start, ranges = 0, {}
-    for name, size in layout:
-        ranges[name] = (start, start + size)
-        start += size
-    columns = {c.split("[")[0] for c in model._column_names()}
-    for name in latent:
-        if name in ranges:
-            continue
-        what = ("is a transformed parameter or generated quantity, not a "
-                "parameter" if name in columns else
-                "is not a parameter of this model (data and "
-                "undeclared names are not parameters)")
-        raise ValueError(f"latent {name!r} {what}; the parameters are "
-                         + ", ".join(repr(k) for k, _ in layout))
-    index = np.concatenate([np.arange(*ranges[name]) for name in latent])
-    return np.sort(index)
+def _resolve_latent(model, latent):
+    if latent is None:
+        n_names = 0
+        c_names = None
+    else:
+        if isinstance(latent, str) or not hasattr(latent, "__iter__"):
+            raise TypeError("latent must be a list of parameter names")
+        names = list(latent)
+        if not names:
+            raise ValueError("latent needs at least one parameter name")
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("latent must be a list of parameter names")
+        n_names = len(names)
+        c_names = (ctypes.c_char_p * n_names)(
+            *(name.encode("utf-8") for name in names))
+    buf = np.empty(model.n_unconstrained, dtype=np.int64)
+    out_len = ctypes.c_int64(0)
+    err = ctypes.create_string_buffer(4096)
+    rc = model._run_native(
+        lambda m, _run: _lib.stanli_resolve_latent_indices(
+            m, n_names, c_names, buf.ctypes.data_as(_I64),
+            ctypes.byref(out_len), err, len(err)))
+    if rc != 0:
+        raise ValueError(err.value.decode(errors="replace"))
+    return buf[:out_len.value].copy()
 
 
 def _pathfinder_mean(model, seed, n):
@@ -281,8 +262,6 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         raise ValueError('hessian must be "coloured" or "dense"')
     if pattern not in ("probe", "dense"):
         raise ValueError('pattern must be "probe" or "dense"')
-    if clip is None:
-        clip = 1e-3 if repair == "clip" else 1e-8
     seed = _resolve_seed(seed)
     # One session for the whole build, so no other thread can rebuild or
     # close the model between its steps. Each native call below marks
@@ -290,9 +269,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
     # calling into it while the call runs.
     with model._session():
         model._prepare_run(seed)
-        if latent is None:
-            latent = _annotated_latent(model)
-        iu = _block_index(model, latent)
+        iu = _resolve_latent(model, latent)
         n = model.n_unconstrained
         pathfinder_seconds = 0.0
         if init is None:
@@ -312,7 +289,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         opts.pattern_tolerance = pattern_tolerance
         opts.threshold = threshold
         opts.repair = _REPAIRS[repair]
-        opts.clip = clip
+        opts.clip = -1.0 if clip is None else clip
         opts.dense_pattern = int(pattern == "dense")
         opts.dense_hessian = int(hessian == "dense")
         opts.keep_precision = int(bool(keep_precision))

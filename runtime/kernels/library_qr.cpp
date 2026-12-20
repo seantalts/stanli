@@ -14,7 +14,7 @@
 // matrix_power's backward is the pullback of Stan Math's reverse mode.
 #include "library_double.hpp"
 
-#include <stanli/jit_blas.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stan/math/prim/fun/matrix_power.hpp>
 #include <stan/math/prim/fun/qr.hpp>
@@ -246,15 +246,14 @@ void qr_q_fwd(KernelCtx& ctx) {
         }
       }
 #endif
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
-      if (jit_blas::use_qr(m, n)) {
+      if (dense_blas::use_qr(m, n)) {
         MatD q = a;
         std::vector<double> tau(static_cast<size_t>(n));
-        if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+        if (dense_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
           std::vector<bool> neg(static_cast<size_t>(n));
           for (int64_t i = 0; i < n; ++i)
             neg[static_cast<size_t>(i)] = q(i, i) < 0.0;
-          if (jit_blas::orgqr(m, n, n, q.data(), m, tau.data()) == 0) {
+          if (dense_blas::orgqr(m, n, n, q.data(), m, tau.data()) == 0) {
             for (int64_t i = 0; i < n; ++i) {
               if (neg[static_cast<size_t>(i)]) q.col(i) *= -1.0;
             }
@@ -263,7 +262,6 @@ void qr_q_fwd(KernelCtx& ctx) {
           }
         }
       }
-#endif
     }
   }
   libdbl::store_out(ctx, 0,
@@ -298,11 +296,10 @@ void qr_r_fwd(KernelCtx& ctx) {
         }
       }
 #endif
-#if defined(STANLI_HAS_JIT_BLAS) && !defined(STANLI_ACCELERATE)
-      if (jit_blas::use_qr(m, n)) {
+      if (dense_blas::use_qr(m, n)) {
         MatD q = a;
         std::vector<double> tau(static_cast<size_t>(n));
-        if (jit_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
+        if (dense_blas::geqrf(m, n, q.data(), m, tau.data()) == 0) {
           MatD r = q.topLeftCorner(n, n);
           r.template triangularView<Eigen::StrictlyLower>().setZero();
           for (int64_t i = 0; i < n; ++i) {
@@ -312,7 +309,6 @@ void qr_r_fwd(KernelCtx& ctx) {
           return;
         }
       }
-#endif
     }
   }
   libdbl::store_out(ctx, 0,

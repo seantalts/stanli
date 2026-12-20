@@ -4,7 +4,9 @@
 //   - veclift/math_tables.hpp (kExpTab, kLogTab sanity)
 //   - veclift/math.hpp        (F64 & F64V emitters across W = 2, 4, 8)
 //   - veclift/blas.hpp        (0-spill codegen across all targets + native ops)
+#ifdef VECLIFT_TEST_BLAS
 #include <veclift/blas.hpp>
+#endif
 #include <veclift/cache.hpp>
 #include <veclift/codegen.hpp>
 #include <veclift/exec.hpp>
@@ -462,6 +464,7 @@ void test_math() {
   }
 }
 
+#ifdef VECLIFT_TEST_BLAS
 // ---------------------------------------------------------------------------
 // 4. blas.hpp (0-spill codegen on all targets + native execution)
 // ---------------------------------------------------------------------------
@@ -533,6 +536,7 @@ void test_blas() {
   }
 #endif
 }
+#endif  // VECLIFT_TEST_BLAS
 
 void test_exec_slab() {
   std::string err;
@@ -655,7 +659,9 @@ int main() {
   test_exec_slab();
   test_loop();
   test_math();
+#ifdef VECLIFT_TEST_BLAS
   test_blas();
+#endif
   if (g_failures != 0) {
     std::fprintf(stderr, "veclift_layer2: %d failure(s)\n", g_failures);
     return 1;

@@ -548,6 +548,7 @@ test_that("Pathfinder initialization starts each chain", {
 })
 
 test_that("Pathfinder initialization validates its dedicated options", {
+  skip_without_runtime()
   expect_identical(
     stanli:::.pathfinder_init_options(list()),
     list(num_iterations = 1000L, num_elbo_draws = 25L,

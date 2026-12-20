@@ -41,6 +41,8 @@ add_library(veclift STATIC
   src/ir.cpp
   # a comment
   src/exec.cpp)
+add_library(veclift_blas STATIC
+  src/blas.cpp)
 target_include_directories(veclift PUBLIC include)
 """
 
@@ -128,9 +130,12 @@ class InventoryTest(unittest.TestCase):
     def test_veclift_sources(self):
         self.assertEqual(cran.veclift_sources(VECLIFT_CMAKE),
                          ["libs/veclift/src/ir.cpp",
-                          "libs/veclift/src/exec.cpp"])
+                          "libs/veclift/src/exec.cpp",
+                          "libs/veclift/src/blas.cpp"])
         with self.assertRaises(cran.PackagingError):
             cran.veclift_sources("add_library(other STATIC src/a.cpp)")
+        with self.assertRaises(cran.PackagingError):
+            cran.veclift_sources("add_library(veclift STATIC src/ir.cpp)")
 
     def test_new_veclift_sources_are_unaccounted(self):
         with tempfile.TemporaryDirectory() as tmp:

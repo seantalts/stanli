@@ -154,6 +154,7 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(hessian_with_poll)                   \
   OPTIONAL(model_whiten_lowrank)                \
   OPTIONAL(laplace_whiten_opts_init)            \
+  OPTIONAL(resolve_latent_indices)              \
   OPTIONAL(laplace_whiten)                      \
   OPTIONAL(whitening_get_report)                \
   OPTIONAL(whitening_get_spec)                  \
@@ -175,6 +176,8 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(sample_opts_check)                   \
   REQUIRED(sample_multi_metric)                 \
   OPTIONAL(sample_walnuts_stats_init)           \
+  OPTIONAL(pathfinder_init_opts_init)           \
+  OPTIONAL(pathfinder_init_opts_check)          \
   REQUIRED(pathfinder_inits_with_poll)          \
   OPTIONAL(pathfinder_mean_with_poll)           \
   OPTIONAL(pathfinder_start_draws)              \
@@ -302,6 +305,10 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_variational_opts, output_samples),
   LAYOUT(stanli_variational_opts, init_radius),
   LAYOUT(stanli_variational_opts, init),
+  LAYOUT(stanli_pathfinder_init_opts, num_iterations),
+  LAYOUT(stanli_pathfinder_init_opts, num_elbo_draws),
+  LAYOUT(stanli_pathfinder_init_opts, history_size),
+  LAYOUT(stanli_pathfinder_init_opts, init_radius),
   LAYOUT(stanli_model_opts, seed),
   LAYOUT(stanli_model_opts, threads_per_chain),
   LAYOUT(stanli_model_opts, allow_interpreter),
@@ -317,6 +324,9 @@ static const char* layout_mismatch(void) {
   for (size_t i = 0; i < sizeof k_layouts / sizeof k_layouts[0]; ++i) {
     const stanli_field_layout* ours = &k_layouts[i];
     const char* type = ours->type;
+    if (strcmp(type, "stanli_pathfinder_init_opts") == 0 &&
+        p_pathfinder_init_opts_init == NULL)
+      continue;
     int found = 0;
     for (int64_t j = 0; j < n && !found; ++j) {
       if (strcmp(runtime[j].type, type) != 0 ||
@@ -379,7 +389,8 @@ SEXP stanli_bridge_load(SEXP path) {
     return load_failed(msg);
   }
   BIND_REQUIRED(n_field_layouts)
-  BIND_REQUIRED(field_layouts) {
+  BIND_REQUIRED(field_layouts)
+  BIND_OPTIONAL(pathfinder_init_opts_init) {
     const char* bad = layout_mismatch();
     if (bad != NULL) {
       char msg[768];
@@ -1300,6 +1311,40 @@ static SEXP extract_named_options(SEXP optlist, const char* context,
   return resolved;
 }
 
+SEXP stanli_r_resolve_latent_indices(SEXP m, SEXP latent) {
+  require_loaded();
+  if (p_resolve_latent_indices == NULL)
+    error(
+        "this stanli runtime has no laplace_whiten "
+        "builder. " OLDER_RUNTIME_ADVICE);
+  const stanli_model* mm = model_ptr(m);
+  int64_t n_names = 0;
+  const char** names = NULL;
+  if (latent != R_NilValue) {
+    if (TYPEOF(latent) != STRSXP || XLENGTH(latent) == 0)
+      error("latent must be a character vector of parameter names");
+    n_names = (int64_t)XLENGTH(latent);
+    names = (const char**)R_alloc((size_t)n_names, sizeof(const char*));
+    for (int64_t i = 0; i < n_names; ++i) {
+      SEXP el = STRING_ELT(latent, (R_xlen_t)i);
+      if (el == NA_STRING)
+        error("latent must be a character vector of parameter names");
+      names[i] = translateCharUTF8(el);
+    }
+  }
+  const int64_t n = p_n_unconstrained(mm);
+  int64_t* idx = (int64_t*)R_alloc((size_t)(n > 0 ? n : 1), sizeof(int64_t));
+  int64_t out_len = 0;
+  char err[4096];
+  err[0] = '\0';
+  if (p_resolve_latent_indices(mm, n_names, names, idx, &out_len, err,
+                               sizeof err) != 0)
+    error("%s", err[0] ? err : "invalid latent specification");
+  SEXP out = allocVector(INTSXP, (R_xlen_t)out_len);
+  for (int64_t i = 0; i < out_len; ++i) INTEGER(out)[i] = (int)(idx[i] + 1);
+  return out;
+}
+
 /* stanli_laplace_whiten. options is a named list of {seed, max_outer,
  * inner_iter, pattern_tolerance, threshold, repair, clip, dense_pattern,
  * dense_hessian}, and latent the 0-based index. The result's index vectors
@@ -1485,6 +1530,99 @@ static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
     Rprintf("\n%s", text);
   }
   R_FlushConsole();
+}
+
+static int coerce_pathfinder_init_int(SEXP val, const char* name) {
+  if ((!isInteger(val) && !isReal(val)) || XLENGTH(val) != 1)
+    error("pathfinder_init %s must be a positive integer", name);
+  if (isInteger(val)) {
+    const int iv = INTEGER(val)[0];
+    if (iv == NA_INTEGER)
+      error("pathfinder_init %s must be a positive integer", name);
+    return iv;
+  }
+  const double v = REAL(val)[0];
+  if (!R_FINITE(v) || floor(v) != v || v < (double)INT_MIN ||
+      v > (double)INT_MAX)
+    error("pathfinder_init %s must be a positive integer", name);
+  return (int)v;
+}
+
+SEXP stanli_r_pathfinder_init_options(SEXP options) {
+  require_loaded();
+  if (p_pathfinder_init_opts_init == NULL ||
+      p_pathfinder_init_opts_check == NULL)
+    error(
+        "this stanli runtime does not support pathfinder_init "
+        "options. " OLDER_RUNTIME_ADVICE);
+  if (TYPEOF(options) != VECSXP)
+    error("pathfinder_init must be a named list of options");
+  static const char* const keys[] = {"num_iterations", "num_elbo_draws",
+                                     "history_size", "init_radius"};
+  const R_xlen_t n_keys = (R_xlen_t)(sizeof(keys) / sizeof(keys[0]));
+  stanli_pathfinder_init_opts o;
+  p_pathfinder_init_opts_init(&o);
+  const R_xlen_t n = XLENGTH(options);
+  if (n > 0) {
+    SEXP names = PROTECT(getAttrib(options, R_NamesSymbol));
+    if (TYPEOF(names) != STRSXP || XLENGTH(names) != n) {
+      UNPROTECT(1);
+      error("pathfinder_init must be a named list of options");
+    }
+    int seen[4] = {0, 0, 0, 0};
+    for (R_xlen_t i = 0; i < n; ++i) {
+      SEXP nm = STRING_ELT(names, i);
+      const char* key = nm == NA_STRING ? "" : CHAR(nm);
+      if (key[0] == '\0') {
+        UNPROTECT(1);
+        error("pathfinder_init must be a named list of options");
+      }
+      R_xlen_t match = -1;
+      for (R_xlen_t j = 0; j < n_keys; ++j) {
+        if (strcmp(key, keys[j]) == 0) {
+          match = j;
+          break;
+        }
+      }
+      if (match < 0) {
+        UNPROTECT(1);
+        error("unknown pathfinder_init option: %s", key);
+      }
+      if (seen[match]) {
+        UNPROTECT(1);
+        error("pathfinder_init must be a named list of options");
+      }
+      seen[match] = 1;
+      SEXP val = VECTOR_ELT(options, i);
+      if (match == 0)
+        o.num_iterations = coerce_pathfinder_init_int(val, keys[0]);
+      else if (match == 1)
+        o.num_elbo_draws = coerce_pathfinder_init_int(val, keys[1]);
+      else if (match == 2)
+        o.history_size = coerce_pathfinder_init_int(val, keys[2]);
+      else {
+        if ((!isReal(val) && !isInteger(val)) || XLENGTH(val) != 1) {
+          UNPROTECT(1);
+          error("pathfinder_init init_radius must be finite and nonnegative");
+        }
+        o.init_radius = asReal(val);
+      }
+    }
+    UNPROTECT(1);
+  }
+  char err[256];
+  err[0] = '\0';
+  if (p_pathfinder_init_opts_check(&o, err, sizeof err) != 0)
+    error("pathfinder_init: %s", err[0] ? err : "invalid options");
+  const char* out_names[] = {"num_iterations", "num_elbo_draws", "history_size",
+                             "init_radius", ""};
+  SEXP out = PROTECT(mkNamed(VECSXP, out_names));
+  SET_VECTOR_ELT(out, 0, ScalarInteger(o.num_iterations));
+  SET_VECTOR_ELT(out, 1, ScalarInteger(o.num_elbo_draws));
+  SET_VECTOR_ELT(out, 2, ScalarInteger(o.history_size));
+  SET_VECTOR_ELT(out, 3, ScalarReal(o.init_radius));
+  UNPROTECT(1);
+  return out;
 }
 
 SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,

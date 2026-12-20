@@ -31,6 +31,7 @@ struct Target {
   // target with 4-byte pointers uses its low 32 bits.
   int ptr_bytes() const { return isa == Isa::Wasm ? 4 : 8; }
   const char* name() const;
+  static bool from_name(const char* name, Target& out) noexcept;
 
   // The best tier of the host CPU (CPUID on x86-64).
   static Target host();

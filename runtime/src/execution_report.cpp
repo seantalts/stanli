@@ -305,8 +305,6 @@ std::string execution_report(const CompiledModel& model,
   }
   r.w.Key("reported_fallbacks");
   r.w.StartArray();
-  for (const auto& reason : model.interpreter_fallbacks)
-    r.w.String(reason.c_str());
   r.w.EndArray();
   return r.finish();
 }

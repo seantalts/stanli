@@ -31,6 +31,13 @@ option(VECLIFT_BUILD_BENCHMARKS "Build the veclift compile-time benchmark"
        ${VECLIFT_TOP_LEVEL})
 option(VECLIFT_BUILD_EXAMPLES "Build the veclift examples" ${VECLIFT_TOP_LEVEL})
 option(VECLIFT_INSTALL "Generate the veclift install rules" ${VECLIFT_TOP_LEVEL})
+set(_veclift_blas_default OFF)
+if(VECLIFT_TOP_LEVEL AND NOT EMSCRIPTEN)
+  set(_veclift_blas_default ON)
+endif()
+option(VECLIFT_BUILD_BLAS
+       "Build the optional veclift_blas library (veclift::blas)"
+       ${_veclift_blas_default})
 
 add_library(veclift STATIC
   src/ir.cpp
@@ -42,9 +49,7 @@ add_library(veclift STATIC
   src/emit_a64.cpp
   src/emit_x64.cpp
   src/emit_wasm.cpp
-  src/exec.cpp
-  src/blas.cpp
-  src/small_linalg.cpp)
+  src/exec.cpp)
 add_library(veclift::veclift ALIAS veclift)
 # The install rules add the installed include directory (INCLUDES
 # DESTINATION below).
@@ -71,6 +76,18 @@ function(veclift_warnings target)
   endif()
 endfunction()
 veclift_warnings(veclift)
+
+if(VECLIFT_BUILD_BLAS)
+  add_library(veclift_blas STATIC
+    src/blas.cpp
+    src/small_linalg.cpp)
+  add_library(veclift::blas ALIAS veclift_blas)
+  set_target_properties(veclift_blas PROPERTIES
+    EXPORT_NAME blas
+    POSITION_INDEPENDENT_CODE ON)
+  target_link_libraries(veclift_blas PUBLIC veclift)
+  veclift_warnings(veclift_blas)
+endif()
 
 if(VECLIFT_BUILD_TESTS OR VECLIFT_BUILD_BENCHMARKS OR VECLIFT_BUILD_EXAMPLES)
   enable_testing()
@@ -158,8 +175,13 @@ if(VECLIFT_BUILD_TESTS)
     endif()
   endforeach()
   add_executable(test_veclift_layer2 tests/test_layer2.cpp)
-  target_link_libraries(test_veclift_layer2 PRIVATE veclift)
   veclift_warnings(test_veclift_layer2)
+  if(VECLIFT_BUILD_BLAS)
+    target_link_libraries(test_veclift_layer2 PRIVATE veclift_blas)
+    target_compile_definitions(test_veclift_layer2 PRIVATE VECLIFT_TEST_BLAS=1)
+  else()
+    target_link_libraries(test_veclift_layer2 PRIVATE veclift)
+  endif()
   if(_veclift_native)
     target_compile_definitions(test_veclift_layer2 PRIVATE VECLIFT_TEST_NATIVE=1)
   endif()
@@ -208,7 +230,11 @@ if(VECLIFT_INSTALL)
   include(GNUInstallDirs)
   include(CMakePackageConfigHelpers)
   set(VECLIFT_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/veclift")
-  install(TARGETS veclift EXPORT vecliftTargets
+  set(_veclift_install_targets veclift)
+  if(VECLIFT_BUILD_BLAS)
+    list(APPEND _veclift_install_targets veclift_blas)
+  endif()
+  install(TARGETS ${_veclift_install_targets} EXPORT vecliftTargets
           ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
           LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
           INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")

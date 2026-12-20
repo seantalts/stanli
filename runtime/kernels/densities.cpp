@@ -27,15 +27,12 @@ void register_stdlib_density_kernels() {
   register_kernel(code,                                              \
                   Kernel{stdlib_density_not_inlined, density_bwd<n>, \
                          density_scratch<n>, nullptr, backward_reads_none});
-#define STANLI_REGISTER_STDLIB_LPDF(code, fn, n, tier) \
+#define STANLI_REGISTER_STDLIB_LPMF(code, fn, n_int, n) \
   STANLI_REGISTER_STDLIB(code, fn, n)
-#define STANLI_REGISTER_STDLIB_LPMF(code, fn, n_int, n, tier) \
-  STANLI_REGISTER_STDLIB(code, fn, n)
-  STANLI_STDLIB_DENSITY_LIST(STANLI_REGISTER_STDLIB_LPDF)
+  STANLI_STDLIB_DENSITY_LIST(STANLI_REGISTER_STDLIB)
   STANLI_STDLIB_LPMF_LIST(STANLI_REGISTER_STDLIB_LPMF)
   STANLI_STDLIB_CDF_LIST(STANLI_REGISTER_STDLIB)
 #undef STANLI_REGISTER_STDLIB_LPMF
-#undef STANLI_REGISTER_STDLIB_LPDF
 #undef STANLI_REGISTER_STDLIB
 }
 

@@ -1,4 +1,5 @@
 """Native message routing, interrupt/service-call guards, formatting, and JSON."""
+import base64
 from collections.abc import Mapping
 import ctypes
 import json
@@ -20,6 +21,23 @@ from ._runtime import (
 )
 
 _thread_output = threading.local()
+
+
+def _mir_has_messages(mir):
+    """Whether portable MIR text may emit messages via print() during eval.
+
+    STANLI5/STANLI6 envelopes are plain base64 carrying literal UTF-8 opcode
+    names, where FnPrint is the only message-emitting eval op. Returns True
+    conservatively if the envelope format is unrecognized or cannot be decoded.
+    """
+    if (not isinstance(mir, str)
+            or not mir.startswith(("STANLI5:", "STANLI6:"))):
+        return True
+    try:
+        payload = base64.b64decode(mir[8:], validate=True)
+    except Exception:  # noqa: BLE001 - conservative fallback
+        return True
+    return b"FnPrint" in payload
 
 
 def _flush_messages(show=True, queue=None):

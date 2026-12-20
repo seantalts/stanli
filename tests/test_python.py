@@ -4417,10 +4417,13 @@ def test_sample_fixed_param_validation_and_threads():
         {"parallel_chains": 0},
         {"save_warmup": True},
         {"metric": "dense_e"},
+        {"warmup": 1000 + 0j},
+        {"delta": 0.8 + 0j},
+        {"max_depth": 10 + 0j},
     ):
         try:
             gq.sample(fixed_param=True, chains=1, samples=5, seed=1, **bad_kw)
-        except ValueError:
+        except (TypeError, ValueError):
             pass
         else:
             raise AssertionError(
@@ -5878,9 +5881,14 @@ def test_native_output_pool_is_freed_when_its_thread_ends():
 
 def test_fork_child_drops_the_inherited_queue_pool():
     _run_fork_script(r"""
-m = es()
+import contextlib, io
+m = stanli.Model(stan_code=(
+    "parameters { real x; } "
+    "model { print(x); target += std_normal_lpdf(x); }"
+))
 q = np.zeros(m.n_unconstrained)
-want = m.log_prob_grad(q)
+with contextlib.redirect_stdout(io.StringIO()):
+    want = m.log_prob_grad(q)
 inherited = list(stanli._output._thread_output.pool)
 assert inherited
 freed = []
@@ -5898,12 +5906,14 @@ if pid == 0:
     del old  # A pool from another process never frees its queues.
     assert not freed
     if NATIVE_IN_CHILD:
-        assert m.log_prob_grad(q)[0] == want[0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert m.log_prob_grad(q)[0] == want[0]
         assert stanli._output._thread_output.pool
         assert not set(stanli._output._thread_output.pool) & set(inherited)
     sys.exit(0)
 wait_for_child(pid)
-assert m.log_prob_grad(q)[0] == want[0]
+with contextlib.redirect_stdout(io.StringIO()):
+    assert m.log_prob_grad(q)[0] == want[0]
 assert stanli._output._thread_output.pool == inherited
 print("parent ok")
 """)
@@ -5928,6 +5938,190 @@ def test_native_call_guard_refuses_reentry_and_keeps_the_flag():
         pass
     assert not model._in_native_call
     model.log_prob_grad(np.zeros(model.n_unconstrained))
+
+
+def test_variational_mean_supports_shaped_and_tuple_lookup():
+    code = """
+    parameters {
+      vector[3] theta;
+      matrix[2, 2] M;
+      tuple(real, vector[2]) pair;
+    }
+    model {
+      theta ~ std_normal();
+      to_vector(M) ~ std_normal();
+      pair.1 ~ std_normal();
+      pair.2 ~ std_normal();
+    }
+    """
+    model = stanli.Model(stan_code=code)
+    vi = model.variational(algorithm="meanfield", seed=7, draws=50,
+                           iter=200, show_messages=False)
+    assert isinstance(vi.mean, dict)
+    assert isinstance(vi.mean, stanli.OptimizeResult)
+    assert vi.mean["theta"].shape == (3,)
+    assert vi.mean["M"].shape == (2, 2)
+    assert isinstance(vi.mean["pair"], tuple) and len(vi.mean["pair"]) == 2
+    assert vi.mean["pair"][1].shape == (2,)
+    assert vi.mean["theta[1]"] == vi.mean["theta"][0]
+    assert np.isfinite(vi.mean["theta"]).all()
+    rt = pickle.loads(pickle.dumps(vi))
+    assert rt.mean["theta"].shape == (3,)
+    assert np.array_equal(rt.mean["M"], vi.mean["M"])
+
+
+def test_summary_str_uses_abi_stat_indices():
+    abi = stanli._abi
+    stats = np.zeros((1, len(stanli._runtime._SUMMARY_STATS)))
+    stats[0, abi.STANLI_STAT_MEAN] = 1.25
+    stats[0, abi.STANLI_STAT_MCSE_MEAN] = 0.05
+    stats[0, abi.STANLI_STAT_SD] = 0.5
+    stats[0, abi.STANLI_STAT_MCSE_SD] = 999.0  # omitted from table display
+    stats[0, abi.STANLI_STAT_Q5] = 0.4
+    stats[0, abi.STANLI_STAT_Q50] = 1.2
+    stats[0, abi.STANLI_STAT_Q95] = 2.1
+    stats[0, abi.STANLI_STAT_ESS_BULK] = 420.0
+    stats[0, abi.STANLI_STAT_ESS_TAIL] = 310.0
+    stats[0, abi.STANLI_STAT_RHAT] = 1.012
+    lines = str(stanli.Summary(["alpha"], stats)).splitlines()
+    assert len(lines) == 2
+    cols = lines[1].split()
+    assert cols[0] == "alpha"
+    assert len(cols) == 10
+    assert "999" not in lines[1]
+    assert float(cols[1]) == 1.25
+    assert float(cols[2]) == 0.05
+    assert float(cols[3]) == 0.5
+    assert float(cols[4]) == 0.4
+    assert float(cols[5]) == 1.2
+    assert float(cols[6]) == 2.1
+    assert int(cols[7]) == 420
+    assert int(cols[8]) == 310
+    assert abs(float(cols[9]) - 1.012) < 1e-12
+
+
+def test_log_prob_batch_matches_log_prob_grad_and_errors():
+    model, _, _ = _conjugate_normal_model()
+    qs = np.array([[-2.0], [-0.5], [0.0], [1.25], [3.0]], dtype=np.float64)
+    want = np.array([model.log_prob_grad(row)[0] for row in qs])
+    got_1 = model.log_prob_batch(qs)
+    got_2 = model.log_prob_batch(qs, n_threads=2)
+    np.testing.assert_array_equal(got_1, want)
+    np.testing.assert_array_equal(got_2, want)
+    # Empty batch returns empty float64 array.
+    empty = model.log_prob_batch(np.empty((0, 1)))
+    assert empty.shape == (0,) and empty.dtype == np.float64
+    # Empty batch on a closed model still raises.
+    closed = stanli.Model(
+        stan_code="parameters { real x; } model { x ~ std_normal(); }")
+    closed.close()
+    try:
+        closed.log_prob_batch(np.empty((0, 1)))
+    except RuntimeError as exc:
+        assert "no longer valid" in str(exc), exc
+    else:
+        raise AssertionError("log_prob_batch accepted empty batch when closed")
+    # Parameter-free model works with (N, 0).
+    gq = stanli.Model(
+        stan_code="generated quantities { real y = normal_rng(0, 1); }")
+    assert gq.log_prob_batch(np.empty((3, 0))).shape == (3,)
+    # Jacobian=False works on constrained parameters.
+    constrained = stanli.Model(
+        stan_code="parameters { real<lower=0> s; } "
+                  "model { s ~ std_normal(); }")
+    lp_j = constrained.log_prob_batch(np.array([[0.5]]), jacobian=True)
+    lp_nj = constrained.log_prob_batch(np.array([[0.5]]), jacobian=False)
+    assert abs((lp_j[0] - lp_nj[0]) - 0.5) < 1e-12
+    # Shape validation.
+    for bad in (np.array([0.5]), np.zeros((2, 3))):
+        try:
+            model.log_prob_batch(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"log_prob_batch accepted shape {bad.shape}")
+    # Rejection error surfaces cleanly.
+    rej = stanli.Model(
+        stan_code="parameters { real x; } "
+                  "model { if (x > 0) reject(\"nope\"); x ~ std_normal(); }")
+    try:
+        rej.log_prob_batch(np.array([[-1.0], [1.0]]))
+    except RuntimeError as exc:
+        assert "nope" in str(exc), exc
+    else:
+        raise AssertionError("log_prob_batch ignored rejection")
+
+
+def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
+    plain_m = stanli.Model(
+        stan_code="parameters { real x; } model { x ~ std_normal(); }")
+    print_m = stanli.Model(
+        stan_code="parameters { real x; } "
+                  "model { print(x); x ~ std_normal(); }")
+    udf_print_m = stanli.Model(stan_code="""
+        functions { real noisy(real x) { print("udf=", x); return x; } }
+        parameters { real x; }
+        model { target += -0.5 * square(noisy(x)); }
+    """)
+    plain_f = stanli.Function(
+        "sq", stan_code="functions { real sq(real x) { return x * x; } }")
+    print_f = stanli.Function(
+        "noisy",
+        stan_code="functions { real noisy(real x) { print(x); return x; } }")
+    assert not plain_m._has_messages
+    assert print_m._has_messages
+    assert udf_print_m._has_messages
+    assert not plain_f._has_messages
+    assert print_f._has_messages
+
+    calls = []
+    real_set = stanli._runtime._lib.stanli_set_thread_message_queue
+
+    def spy_set(q):
+        calls.append(q)
+        return real_set(q)
+
+    stanli._runtime._lib.stanli_set_thread_message_queue = spy_set
+    try:
+        plain_m.log_prob_grad(np.array([0.5]))
+        plain_f(x=2.0)
+        assert not calls, f"unexpected message-queue FFI calls: {calls}"
+        _, text_m = _capture_stdout(
+            lambda: udf_print_m.log_prob_grad(np.array([1.5])))
+        assert text_m == "udf=1.5\n", repr(text_m)
+        _, text_f = _capture_stdout(lambda: print_f(x=3.5))
+        assert text_f == "3.5\n", repr(text_f)
+        assert calls
+    finally:
+        stanli._runtime._lib.stanli_set_thread_message_queue = real_set
+
+
+def test_model_frees_native_handle_immediately_without_cyclic_gc():
+    import gc
+
+    freed = []
+    real_free = stanli._runtime._lib.stanli_model_free
+    stanli._runtime._lib.stanli_model_free = lambda h: (
+        freed.append(h), real_free(h))[1]
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        m = stanli.Model(
+            stan_code="parameters { real x; } model { x ~ std_normal(); }")
+        handle = m._m
+        w = m.whiten(np.zeros(1), np.zeros(1, dtype=np.int64),
+                     (np.array([0, 1], dtype=np.int64),
+                      np.array([0], dtype=np.int64),
+                      np.array([1.0], dtype=np.float64)))
+        w_handle = w._m
+        del w
+        assert w_handle in freed, "whitened Model leaked until cyclic GC"
+        del m
+        assert handle in freed, "Model was not freed immediately by refcount"
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+        stanli._runtime._lib.stanli_model_free = real_free
 
 
 def main():

@@ -98,3 +98,52 @@ test_that("cstanfit metadata follows the stored columns of a partial fit", {
   expect_identical(meta$stan_variable_sizes,
                    list(lp__ = 1L, alpha = 1L, beta = 2L))
 })
+
+test_that("stanfit_column_layout and fit_column_variables handle tuple columns", {
+  parse <- stanli:::stanfit_column_layout
+  map <- stanli:::fit_column_variables
+  layout <- parse(c("tp:1", "tp:2[1]", "tp:2[2]", "g[1:1,1]", "g[1:1,2]", "g[2:1]"))
+  expect_identical(layout$parameters, c("tp:1", "tp:2", "g.1:1", "g.2:1"))
+  expect_identical(layout$dimensions,
+                   list("tp:1" = integer(0), "tp:2" = 2L,
+                        "g.1:1" = 2L, "g.2:1" = integer(0)))
+  # Partial tuple columns rebuild cleanly without crashing.
+  tuples <- list("tp:1" = integer(0), "tp:2" = 2L,
+                 "g.1:1" = 2L, "g.2:1" = integer(0))
+  partial <- c("tp:1", "tp:2[1]", "g[1:1,1]", "g[2:1]")
+  rebuilt <- map(tuples, partial, rebuild = TRUE)
+  expect_identical(rebuilt$variables,
+                   list("tp:1" = integer(0), "tp:2" = 1L,
+                        "g.1:1" = 1L, "g.2:1" = integer(0)))
+  expect_identical(rebuilt$col_vars, c("tp:1", "tp:2", "g.1:1", "g.2:1"))
+  # Invalid tuple syntax is still rejected.
+  for (bad in c("x:0", "x:", "x[1:]", "x[1:0]"))
+    expect_error(parse(bad), "invalid Stan column")
+})
+
+test_that("legacy deserialized fits without cached variable_schema work", {
+  vars <- list(alpha = integer(0), beta = 2L, "tp:1" = integer(0), "tp:2" = 2L)
+  cols <- stanli:::variable_columns(vars)
+  draws <- array(seq_len(4 * 1 * length(cols)), c(4L, 1L, length(cols)),
+                 dimnames = list(NULL, NULL, cols))
+  sampler <- array(0, c(4L, 1L, 7L), dimnames = list(NULL, NULL,
+    c("lp__", "accept_stat__", "stepsize__", "treedepth__", "n_leapfrog__",
+      "divergent__", "energy__")))
+  legacy_fit <- structure(list(
+    draws = draws, sampler = sampler, columns = cols,
+    model = list(variables = vars, columns = cols, model_name = "legacy"),
+    chains = 1L, warmup = 0L, samples = 4L, thin = 1L, save_warmup = FALSE,
+    warmup_draws = 0L, seed = 1L, delta = 0.8, max_depth = 10L),
+    class = "stanli_fit")
+  meta <- stanli:::cstan_metadata(legacy_fit)
+  expect_identical(meta$stan_variables, c("lp__", "alpha", "beta", "tp"))
+  ext <- extract(legacy_fit, pars = c("alpha", "tp"))
+  expect_identical(names(ext), c("alpha", "tp"))
+  expect_identical(names(ext$tp), c("1", "2"))
+  expect_identical(dim(ext$tp[["2"]]), c(4L, 2L))
+  # Legacy model without variables or schema falls back to columns.
+  legacy_fit$model <- NULL
+  schema <- stanli:::fit_variable_schema(legacy_fit)
+  expect_identical(schema$variables, vars)
+  expect_identical(schema$col_vars, stanli:::column_variables(vars))
+})

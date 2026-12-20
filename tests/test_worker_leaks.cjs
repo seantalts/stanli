@@ -90,6 +90,10 @@ function makeMockWasm(overrides = {}) {
     ["stanli_sample_opts", "delta", 24, 8, 40],
     ["stanli_sample_opts", "max_depth", 32, 4, 40],
     ["stanli_metric_opts", "adapt_engaged", 0, 4, 16],
+    ["stanli_pathfinder_init_opts", "num_iterations", 0, 4, 24],
+    ["stanli_pathfinder_init_opts", "num_elbo_draws", 4, 4, 24],
+    ["stanli_pathfinder_init_opts", "history_size", 8, 4, 24],
+    ["stanli_pathfinder_init_opts", "init_radius", 16, 8, 24],
   ];
   // Static layout table in low memory (not tracked in liveAllocs).
   const allocStatic = (bytes) => {
@@ -294,6 +298,25 @@ function makeMockWasm(overrides = {}) {
         f64[valuesPtr / 8 + 2 * i + 1] = -i + (overrides.useWa ? 200 : 20);
       }
       if (sumPtr) f64.set([0.5, 3, -1, 2], sumPtr / 8);
+      return 0;
+    },
+    _stanli_pathfinder_init_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 24).fill(0);
+      new Int32Array(buf, ptr, 3).set([1000, 25, 5]);
+      new Float64Array(buf, ptr + 16, 1)[0] = 2.0;
+    },
+    _stanli_pathfinder_init_opts_check: (ptr, errPtr, errLen) => {
+      const iv = new Int32Array(buf, ptr, 3);
+      const r = new Float64Array(buf, ptr + 16, 1)[0];
+      if (iv[0] < 1 || iv[1] < 1 || iv[2] < 1) {
+        writeCString(errPtr, "must be >= 1", errLen);
+        return 1;
+      }
+      if (!Number.isFinite(r) || r < 0) {
+        writeCString(errPtr, "init_radius must be a finite number >= 0",
+                     errLen);
+        return 1;
+      }
       return 0;
     },
     _stanli_pathfinder_inits_with_poll: (_m, _s, chainId, _chains, _ni, _ne,

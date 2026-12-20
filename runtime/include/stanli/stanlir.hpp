@@ -227,9 +227,13 @@ enum class FunctionRole : uint8_t {
   Callback,
   Fwd,
   Bwd,
-  Jvp,
-  FwdBwd = 7
+  FwdBwd
 };
+
+inline bool is_post_ad_role(FunctionRole role) noexcept {
+  return role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
+         role == FunctionRole::FwdBwd;
+}
 
 inline bool is_backward_kernel_call(uint16_t sub) {
   const KernelCall call = static_cast<KernelCall>(sub);
@@ -571,7 +575,6 @@ struct Module {
   void set_op_law(OpId id, uint8_t law) { ops_[id.v].law = law; }
   void or_op_law(OpId id, uint8_t law) { ops_[id.v].law |= law; }
   void set_op_aux(OpId id, uint32_t aux) { ops_[id.v].aux = aux; }
-  void set_op_sub(OpId id, uint16_t sub) { ops_[id.v].sub = sub; }
   void set_op_inputs(OpId id, uint32_t first_in, uint16_t n_in) {
     ops_[id.v].first_in = first_in;
     ops_[id.v].n_in = n_in;
@@ -823,7 +826,6 @@ class Builder {
 
   // Starts a function and makes its body the current region.
   uint32_t begin_function(FunctionRole role);
-  uint32_t current_function() const { return fn_; }
   // A parameter. `static_var` says whether the MIR type is a var; `active`
   // whether it may receive an adjoint (see Function::param_active).
   ValueId param(Type t, bool static_var = true, bool active = true);

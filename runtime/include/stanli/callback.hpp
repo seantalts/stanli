@@ -120,10 +120,6 @@ const RetainedCallback* solver_callback(uint16_t opcode, const void* udata);
 // callback, or empty for other kernels.
 const std::string& solver_callback_name(uint16_t opcode, const void* udata);
 
-// Whether a solver kernel's callback may print or reject. A callback that
-// did not compile has unknown effects, so it counts as one that may.
-bool solver_callback_has_effect(uint16_t opcode, const void* udata);
-
 // Backend-neutral classification and packing of retained callback arguments.
 // A backend supplies only value acquisition and receives the RhsArg/x_r
 // ordering and validation that the callback compiler expects. `is_data(i)`
