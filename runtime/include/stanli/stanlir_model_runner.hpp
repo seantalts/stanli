@@ -112,7 +112,7 @@ class Executor {
   double gradient(double* grad_out);
   // Direct function-pointer fast path for steady-state native gradient
   // evaluation. Empty when unavailable (interpreter, no-JIT/WASM builds,
-  // parallel_blas, whitened model, profiling, or stateful kernel stacks).
+  // parallel_blas, whitened model, or stateful kernel stacks).
   struct FastGrad {
     using Fn = int32_t (*)(void* ctx, const double* q, double* lp_out,
                            double* grad_out) noexcept;

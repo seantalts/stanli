@@ -384,7 +384,7 @@ ctypes bindings (`python3 tools/gen_python_abi.py`), which writes
 Diagnostic and override environment variables (`STANLI_NO_DATA_PRELOAD`,
 `STANLI_NO_ODE_DIRECT_RK`, `STANLI_DISABLE_FUSED_GLM`, `STANLI_NO_ACCELERATE`,
 `STANLI_PARALLEL_WA`, `STANLI_DUMP_PASSES`, `STANLI_EXECUTION_REPORT`,
-`STANLI_PROFILE`, and `STANLI_NO_VECTORIZE_LOOPS` and `STANLI_NO_BLOCK_LOOPS`,
+and `STANLI_NO_VECTORIZE_LOOPS` and `STANLI_NO_BLOCK_LOOPS`,
 which keep every loop a loop or run every loop one trip at a time, to compare
 schedules over the corpus with `harnesses/ab_bench_corpus.py --arm-env`) are
 read through `debug_env()` in
@@ -429,19 +429,6 @@ the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
 - **`bench_grad`** ([`tools/bench_grad.cpp`](../tools/bench_grad.cpp)):
   measures warm gradient time, or file-to-bound-executor prep time and peak RSS
   with `--prep` (`STANLI_PROFILE_PREP=1` prints per-stage compile timings).
-- **Op-level profiling (`STANLI_PROFILE=1`)**: forces the `VmFunc` bytecode VM
-  and records per-op counts, self/total CPU-counter times, tape pushes/pops,
-  and loop trips ([`stanlir_profile.hpp`](../runtime/include/stanli/stanlir_profile.hpp)).
-  The bytecode VM emits profiling instructions only when profiling is enabled,
-  so unprofiled runs pay zero overhead.
-  Use [`tools/profile_report.py`](../tools/profile_report.py) to compare before
-  and after:
-  ```sh
-  python3 tools/profile_report.py run eight_schools_noncentered --out base.jsonl
-  # rebuild with your change
-  python3 tools/profile_report.py run eight_schools_noncentered --out cand.jsonl
-  python3 tools/profile_report.py diff base.jsonl cand.jsonl --role reverse
-  ```
 - **MIR dumps (`STANLI_DUMP_PASSES=<dir>|-`)**: writes the input portable MIR
   (`mir.txt`, or to stdout with `-`).
 

@@ -468,7 +468,6 @@ else()
   set_source_files_properties(
     runtime/src/unity_stanlir_core.cpp
     runtime/src/stanlir_stage.cpp
-    runtime/src/stanlir_profile.cpp
     PROPERTIES COMPILE_OPTIONS "-Werror=switch;-Werror=switch-enum")
 endif()
 if(EMSCRIPTEN)
@@ -1081,7 +1080,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
   test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
-  test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_profile
+  test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_reroll test_stanlir_verify test_stdlib_programs
   test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
   test_walnuts)
@@ -1765,9 +1764,6 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS test_dense_blas)
 # Its STANLI_DISABLE_FUSED_GLM and STANLI_FUSED_GLM_DIAG cases skip
 # themselves without the switches; the rest runs in every build.
 list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
-# Checks that STANLI_PROFILE turns the profiler on exactly when the switches
-# are compiled in; the rest uses set_profiling.
-list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_profile)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
@@ -1801,7 +1797,7 @@ set(STANLI_TESTS
   test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
-  test_stanlir_reroll test_stanlir_profile
+  test_stanlir_reroll
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra
   test_callback_runner_lifetime test_brmsmono
@@ -2678,7 +2674,7 @@ endforeach()
 set(STANLI_SAN_PR_TESTS
   test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
-  test_stanlir_background_jit test_stanlir_reroll test_stanlir_profile
+  test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
   test_wa_parallel test_callback_runner_lifetime
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the

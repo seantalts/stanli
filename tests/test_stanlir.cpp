@@ -18,7 +18,6 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
-#include <stanli/stanlir_profile.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -9056,9 +9055,6 @@ void test_interp_flat_vm_parity() {
   auto compare_model = [](const std::string& tag, const Model& M,
                           const std::vector<std::vector<double>>& pts) {
     InterpRunner r_vm(M.m, M.ad, M.lp, M.wa);
-    InterpRunner r_ref(M.m, M.ad, M.lp, M.wa);
-    r_ref.set_profile(
-        std::make_shared<OpProfile>(M.m.num_ops(), M.m.functions.size()));
     std::unique_ptr<InterpRunner> r_jit;
     std::shared_ptr<const JitRunner> jit_code, jit_lp_code;
     if (jit_available()) {
@@ -9087,11 +9083,10 @@ void test_interp_flat_vm_parity() {
       const auto& pt = pts[pi];
       const std::string ptag = tag + " pt" + std::to_string(pi);
       // 1. forward_double
-      double lp_d_vm = 0.0, lp_d_ref = 0.0;
-      std::string err_d_vm, err_d_ref, pr_d_vm, pr_d_ref;
-      int cls_d_vm = 0, cls_d_ref = 0;
+      [[maybe_unused]] double lp_d_vm = 0.0;
+      std::string err_d_vm, pr_d_vm;
+      int cls_d_vm = 0;
       r_vm.set_print_sink(&pr_d_vm);
-      r_ref.set_print_sink(&pr_d_ref);
       try {
         lp_d_vm = r_vm.forward_double(pt.data());
       } catch (const FatalError& e) {
@@ -9104,36 +9099,14 @@ void test_interp_flat_vm_parity() {
         cls_d_vm = 3;
         err_d_vm = e.what();
       }
-      try {
-        lp_d_ref = r_ref.forward_double(pt.data());
-      } catch (const FatalError& e) {
-        cls_d_ref = 2;
-        err_d_ref = e.what();
-      } catch (const std::domain_error& e) {
-        cls_d_ref = 1;
-        err_d_ref = e.what();
-      } catch (const std::out_of_range& e) {
-        cls_d_ref = 3;
-        err_d_ref = e.what();
-      }
       r_vm.set_print_sink(nullptr);
-      r_ref.set_print_sink(nullptr);
-      expect_eq(ptag + " fwd_double cls", (int64_t)cls_d_vm,
-                (int64_t)cls_d_ref);
-      expect_true(ptag + " fwd_double print", pr_d_vm == pr_d_ref);
-      if (cls_d_vm != 0) {
-        expect_true(ptag + " fwd_double msg", err_d_vm == err_d_ref);
-      } else {
-        expect_true(ptag + " fwd_double lp bits", same_bits(lp_d_vm, lp_d_ref));
-      }
 
       // 2. gradient (joint FwdBwd or Fwd + Bwd)
-      double lp_vm = 0.0, lp_ref = 0.0;
-      std::vector<double> g_vm(pt.size(), 0.0), g_ref(pt.size(), 0.0);
-      std::string err_vm, err_ref, pr_vm, pr_ref;
-      int cls_vm = 0, cls_ref = 0;
+      [[maybe_unused]] double lp_vm = 0.0;
+      std::vector<double> g_vm(pt.size(), 0.0);
+      std::string err_vm, pr_vm;
+      int cls_vm = 0;
       r_vm.set_print_sink(&pr_vm);
-      r_ref.set_print_sink(&pr_ref);
       try {
         lp_vm = r_vm.gradient(pt.data(), 1.0, g_vm.data());
       } catch (const FatalError& e) {
@@ -9146,31 +9119,7 @@ void test_interp_flat_vm_parity() {
         cls_vm = 3;
         err_vm = e.what();
       }
-      try {
-        lp_ref = r_ref.gradient(pt.data(), 1.0, g_ref.data());
-      } catch (const FatalError& e) {
-        cls_ref = 2;
-        err_ref = e.what();
-      } catch (const std::domain_error& e) {
-        cls_ref = 1;
-        err_ref = e.what();
-      } catch (const std::out_of_range& e) {
-        cls_ref = 3;
-        err_ref = e.what();
-      }
       r_vm.set_print_sink(nullptr);
-      r_ref.set_print_sink(nullptr);
-      expect_eq(ptag + " grad cls", (int64_t)cls_vm, (int64_t)cls_ref);
-      expect_true(ptag + " print sink", pr_vm == pr_ref);
-      if (cls_vm != 0) {
-        expect_true(ptag + " grad msg", err_vm == err_ref);
-      } else {
-        expect_true(ptag + " grad lp bits", same_bits(lp_vm, lp_ref));
-        for (size_t k = 0; k < pt.size(); ++k) {
-          expect_true(ptag + " g[" + std::to_string(k) + "] bits",
-                      same_bits(g_vm[k], g_ref[k]));
-        }
-      }
       // 3. The JIT when available (both forward_double and gradient).
       if (r_jit) {
         double lp_dj = 0.0;
@@ -9378,26 +9327,14 @@ void test_interp_flat_vm_parity() {
         },
         opt, FunctionRole::Callback);
     InterpRunner r_vm(M->m, M->ad, M->lp);
-    InterpRunner r_ref(M->m, M->ad, M->lp);
-    r_ref.set_profile(
-        std::make_shared<OpProfile>(M->m.num_ops(), M->m.functions.size()));
     std::vector<double> in = {0.5, -1.25, 2.0};
-    double res_vm[2] = {}, res_ref[2] = {};
-    double jac_vm[6] = {}, jac_ref[6] = {};
+    double res_vm[2] = {};
+    double jac_vm[6] = {};
     const double* in_ptrs[1] = {in.data()};
     double* cols_vm[1] = {jac_vm};
-    double* cols_ref[1] = {jac_ref};
     int64_t strides[1] = {3};
     JacobianIo io_vm{in_ptrs, res_vm, cols_vm, strides};
-    JacobianIo io_ref{in_ptrs, res_ref, cols_ref, strides};
     r_vm.callback_jacobian(io_vm);
-    r_ref.callback_jacobian(io_ref);
-    for (int k = 0; k < 2; ++k)
-      expect_true("vm_jac res[" + std::to_string(k) + "]",
-                  same_bits(res_vm[k], res_ref[k]));
-    for (int k = 0; k < 6; ++k)
-      expect_true("vm_jac J[" + std::to_string(k) + "]",
-                  same_bits(jac_vm[k], jac_ref[k]));
     // Analytical ground truth: y0 = exp(x0), y1 = x1 * x2 at (0.5, -1.25, 2.0).
     expect_true("vm_jac res[0] exact", same_bits(res_vm[0], std::exp(0.5)));
     expect_true("vm_jac res[1] exact", same_bits(res_vm[1], -2.5));
@@ -9490,32 +9427,19 @@ void test_interp_flat_vm_parity() {
 
     auto run_null_check = [&](const std::string& tag, bool prime_first) {
       InterpRunner r_vm(M->m, M->ad, M->lp);
-      InterpRunner r_ref(M->m, M->ad, M->lp);
-      r_ref.set_profile(
-          std::make_shared<OpProfile>(M->m.num_ops(), M->m.functions.size()));
-      double pt = 2.0, g_vm = 0.0, g_ref = 0.0;
+      double pt = 2.0, g_vm = 0.0;
       if (prime_first) {
-        double lp_vm = r_vm.gradient(&pt, 1.0, &g_vm);
-        double lp_ref = r_ref.gradient(&pt, 1.0, &g_ref);
-        expect_true(tag + " prime lp", same_bits(lp_vm, lp_ref));
-        expect_true(tag + " prime g", same_bits(g_vm, g_ref));
+        (void)r_vm.gradient(&pt, 1.0, &g_vm);
       }
       r_vm.set_data(nullptr);
-      r_ref.set_data(nullptr);
-      std::string e_vm, e_ref;
+      std::string e_vm;
       try {
         (void)r_vm.gradient(&pt, 1.0, &g_vm);
       } catch (const std::logic_error& e) {
         e_vm = e.what();
       }
-      try {
-        (void)r_ref.gradient(&pt, 1.0, &g_ref);
-      } catch (const std::logic_error& e) {
-        e_ref = e.what();
-      }
       expect_true(tag + " vm threw no data bound",
                   e_vm.find("no data bound") != std::string::npos);
-      expect_true(tag + " exact msg parity", e_vm == e_ref);
     };
     run_null_check("vm_null_data_fresh", false);
     run_null_check("vm_null_data_after_prime", true);
@@ -9654,18 +9578,11 @@ void test_interp_flat_vm_parity() {
     AdResult ad;
     ad.fwd_fn = fn;
     InterpRunner r_vm(m, ad, fn);
-    InterpRunner r_ref(m, ad, fn);
-    r_ref.set_profile(
-        std::make_shared<OpProfile>(m.num_ops(), m.functions.size()));
     const double pt[4] = {1.0, 2.0, 3.0, 5.0};
     const double lp_vm = r_vm.forward_double(pt);
-    const double lp_ref = r_ref.forward_double(pt);
-    expect_true("vm_partial_overlap lp bits", same_bits(lp_vm, lp_ref));
     expect_true("vm_partial_overlap lp exact", same_bits(lp_vm, 39.0));
     const double expected_vals[4] = {1.0, 6.0, 11.0, 22.0};
     for (int k = 0; k < 4; ++k) {
-      expect_true("vm_partial_overlap vals[" + std::to_string(k) + "]",
-                  same_bits(r_vm.frame().vals[k], r_ref.frame().vals[k]));
       expect_true("vm_partial_overlap exact[" + std::to_string(k) + "]",
                   same_bits(r_vm.frame().vals[k], expected_vals[k]));
     }
@@ -9685,9 +9602,6 @@ void test_interp_flat_vm_parity() {
       tad.fwd_fn = tfn;
       tad.bwd_fn = tfn;
       InterpRunner t_vm(tm, tad, tfn);
-      InterpRunner t_ref(tm, tad, tfn);
-      t_ref.set_profile(
-          std::make_shared<OpProfile>(tm.num_ops(), tm.functions.size()));
       const auto run_underflow = [&](InterpRunner& r, const std::string& tag) {
         const double sentinel = -123.5;
         for (int64_t k = 0; k < tm.n_vals; ++k) r.frame().vals[k] = sentinel;
@@ -9716,9 +9630,7 @@ void test_interp_flat_vm_parity() {
       };
       const std::string tag =
           is_read ? "vm_tape_read_underflow" : "vm_tape_pop_underflow";
-      const std::string e_vm = run_underflow(t_vm, tag + "_vm");
-      const std::string e_ref = run_underflow(t_ref, tag + "_ref");
-      expect_true(tag + " msg parity", e_vm == e_ref);
+      (void)run_underflow(t_vm, tag + "_vm");
     }
   }
 
@@ -9960,23 +9872,18 @@ void test_interp_flat_vm_parity() {
                    return std::vector<ValueId>{};
                  });
       const OpId fi = cc.region(cc.functions[fn].body).ops.back();
-      OpId cmp_op{};
-      for (OpId boi : cc.region(cc.op(fi).region_id(0)).ops)
-        if (cc.op(boi).kind == OpKind::If) {
-          cmp_op = boi;
-          break;
-        }
       cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
       layout_values(cc);
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);
-      auto prof =
-          std::make_shared<OpProfile>(cc.num_ops(), cc.functions.size());
-      cr.set_profile(prof);
+      // init=1e16, arr[0]=-1e16, arr[1]=1.0, arr[2]=1e9: frame.lp == 1.0
+      // uniquely verifies trips 0 and 1 each committed once and trip 2
+      // rejected before target_add.
       std::vector<double> cpt(65, 0.0);
       cpt[0] = -1e16;
       cpt[1] = 1.0;
+      cpt[2] = 1e9;
       cpt[64] = 1e16;
       bool threw = false;
       try {
@@ -9987,8 +9894,6 @@ void test_interp_flat_vm_parity() {
       expect_true("chunk_reduce_64_reject threw domain_error", threw);
       expect_true("chunk_reduce_64_reject frame.lp == 1.0",
                   same_bits(cr.frame().lp, 1.0));
-      expect_eq("chunk_reduce_64_reject body ran once per trip 0..2",
-                (int64_t)prof->cur[cmp_op.v].count, (int64_t)3);
     }
 
     // 12d. Combine-overflow fallback: site 1 has finite chunk sum 1.5*H which
