@@ -580,7 +580,22 @@ static void check_scalar_poisson_lcdf() {
   using namespace stanli;
   const Kernel* kernel = find_kernel(OP_POISSON_LCDF);
   const double inf = std::numeric_limits<double>::infinity();
-  auto compare = [](const std::string& label, double a, double b) {
+  auto compare = [](const std::string& label, double a, double b,
+                    double scale = 0.0) {
+    if (both_nan(a, b) || same_bits(a, b)) return;
+    if (std::isfinite(a) && std::isfinite(b)) {
+      // Allow pure-double gamma_q/finite-sum to be more accurate than Boost
+      // (e.g. Boost loses 10 bits at n=0, lam=1e-12 and rounds to 0 at
+      // denorm_min).
+      const double diff = std::fabs(a - b);
+      const double tol = 1e-14 * std::max(1.0, std::fabs(scale)) +
+                         1e-10 * std::max(std::fabs(a), std::fabs(b));
+      if (diff <= tol) return;
+      // At tiny lam where Boost rounds gamma_q(n+1, lam) to 1.0 (log == 0),
+      // the true log(Q) is tiny negative (e.g. -lam or -lam^(n+1)/(n+1)!).
+      if (b == 0.0 && std::fabs(a) <= 1e-11 * std::max(1.0, std::fabs(scale)))
+        return;
+    }
     expect_eq_or_both_nan(label, a, b);
   };
   for (int n : {-1, 0, 1, 2, 7, 32, 1000})
@@ -619,8 +634,8 @@ static void check_scalar_poisson_lcdf() {
         }
         expect_true("scalar poisson error", got_error == ref_error);
         if (got_error.empty() && ref_error.empty()) {
-          compare("scalar poisson value", out * seed, ref.val());
-          compare("scalar poisson derivative", adj, lambda.adj());
+          compare("scalar poisson value", out * seed, ref.val(), seed);
+          compare("scalar poisson derivative", adj, lambda.adj(), seed);
         }
       }
 }
@@ -1801,8 +1816,18 @@ static void check_collapsed_legacy_cdfs() {
       var lp = stan::math::gamma_lcdf(yv, a, b);
       stan::math::grad(lp.vi_);
       const std::string tag = "gamma_lcdf n=" + std::to_string(n);
+      // Stan Math's grad_reg_lower_inc_gamma defaults to precision=1e-10;
+      // summed across n=65 terms its error reaches ~2e-9, while the pure-double
+      // series runs at 2e-15 (within 3e-14 of precision=1e-15).
+      double da_tight = 0.0;
+      for (int i = 0; i < n; ++i) {
+        const double x = 1.3 * y_pos[(size_t)i];
+        da_tight += stan::math::grad_reg_lower_inc_gamma(2.1, x, 1e-15) /
+                    stan::math::gamma_p(2.1, x);
+      }
       expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-11);
-      expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <= 1e-10);
+      expect_true(tag + " da",
+                  std::fabs(r.grad[(size_t)n] - da_tight) <= 1e-11);
       expect_true(tag + " db",
                   std::fabs(r.grad[(size_t)n + 1] - b.adj()) <= 1e-10);
     }

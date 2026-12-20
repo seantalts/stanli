@@ -162,7 +162,11 @@ struct CompensatedSum {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
 inline constexpr bool kBlockMathUseFma = true;
 STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
+#if defined(__clang__) && __has_builtin(__builtin_elementwise_fma)
+  return __builtin_elementwise_fma(a, b, c);
+#else
   return std::fma(a, b, c);
+#endif
 }
 #else
 inline constexpr bool kBlockMathUseFma = false;
