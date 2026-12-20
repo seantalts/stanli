@@ -156,7 +156,13 @@ class RenderTests(unittest.TestCase):
             rows = list(csv.DictReader(stream, delimiter="\t"))
         svg = charts.render_time_saved(rows)
         root = ET.fromstring(svg)
-        self.assertIn("24.8h → 5.5h (19.3h saved, 78%)", svg)
+        cmd_h = sum(float(r["cmdstan_estimated_s"]) for r in rows
+                    if r.get("cmdstan_estimated_s")) / 3600.0
+        stn_h = sum(float(r["stanli_estimated_s"]) for r in rows
+                    if r.get("stanli_estimated_s")) / 3600.0
+        sav_h = cmd_h - stn_h
+        pct = round(100.0 * sav_h / cmd_h)
+        self.assertIn(f"{cmd_h:.1f}h → {stn_h:.1f}h ({sav_h:.1f}h saved, {pct}%)", svg)
         card = next(e for e in root.iter("{http://www.w3.org/2000/svg}rect")
                     if e.get("class") == "card")
         cx, cy = float(card.get("x")), float(card.get("y"))
