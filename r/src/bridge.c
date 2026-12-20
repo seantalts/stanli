@@ -305,6 +305,10 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_variational_opts, output_samples),
   LAYOUT(stanli_variational_opts, init_radius),
   LAYOUT(stanli_variational_opts, init),
+  LAYOUT(stanli_pathfinder_init_opts, num_iterations),
+  LAYOUT(stanli_pathfinder_init_opts, num_elbo_draws),
+  LAYOUT(stanli_pathfinder_init_opts, history_size),
+  LAYOUT(stanli_pathfinder_init_opts, init_radius),
   LAYOUT(stanli_model_opts, seed),
   LAYOUT(stanli_model_opts, threads_per_chain),
   LAYOUT(stanli_model_opts, allow_interpreter),
@@ -320,6 +324,9 @@ static const char* layout_mismatch(void) {
   for (size_t i = 0; i < sizeof k_layouts / sizeof k_layouts[0]; ++i) {
     const stanli_field_layout* ours = &k_layouts[i];
     const char* type = ours->type;
+    if (strcmp(type, "stanli_pathfinder_init_opts") == 0 &&
+        p_pathfinder_init_opts_init == NULL)
+      continue;
     int found = 0;
     for (int64_t j = 0; j < n && !found; ++j) {
       if (strcmp(runtime[j].type, type) != 0 ||

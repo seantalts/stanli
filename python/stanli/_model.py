@@ -1296,13 +1296,16 @@ class Model:
         if pathfinder_init is not None:
             raise ValueError(
                 "pathfinder_init does not apply with fixed_param=True")
+        warmup = _int_arg("warmup", warmup)
+        delta = _real_arg("delta", delta)
+        max_depth = _int_arg("max_depth", max_depth)
         if parallel_chains is not None:
             if _int_arg("parallel_chains", parallel_chains) < 1:
                 raise ValueError("parallel_chains must be an integer >= 1")
         # warmup=0 is CmdStan's idiom for a run without warmup, so it
         # passes alongside the default.
         if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
-               and not (name == "warmup" and _int_arg("warmup", warmup) == 0)
+               and not (name == "warmup" and warmup == 0)
                for name in _NUTS_ONLY):
             raise ValueError(
                 "warmup, delta, max_depth, metric, inv_metric, step_size, "

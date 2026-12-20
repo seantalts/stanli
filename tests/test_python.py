@@ -4417,10 +4417,13 @@ def test_sample_fixed_param_validation_and_threads():
         {"parallel_chains": 0},
         {"save_warmup": True},
         {"metric": "dense_e"},
+        {"warmup": 1000 + 0j},
+        {"delta": 0.8 + 0j},
+        {"max_depth": 10 + 0j},
     ):
         try:
             gq.sample(fixed_param=True, chains=1, samples=5, seed=1, **bad_kw)
-        except ValueError:
+        except (TypeError, ValueError):
             pass
         else:
             raise AssertionError(
