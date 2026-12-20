@@ -25,7 +25,59 @@ function fixtureMir(fixtures) {
   return fs.readFileSync(file, "utf8");
 }
 
+// Verify that CMakeLists.txt's _stanli_wasm_exports matches every _stanli_* /
+// _bs_* symbol referenced by js/ and the WASM test/check/bench scripts, that
+// each one is actually exported by M, and that dead runtime method cwrap is
+// absent.
+function checkWasmExports(M) {
+  const repo = path.join(__dirname, "..");
+  const cmakeText = fs.readFileSync(path.join(repo, "CMakeLists.txt"), "utf8");
+  const block = cmakeText.match(
+      /set\(_stanli_wasm_exports\s+([\s\S]*?)\)/);
+  if (!block) fail("missing set(_stanli_wasm_exports ...) in CMakeLists.txt");
+  const cmakeExports = block[1].split(/\s+/).filter(Boolean);
+  const cmakeSet = new Set(cmakeExports);
+  if (cmakeSet.size !== cmakeExports.length)
+    fail("duplicate entries in _stanli_wasm_exports");
+
+  const jsDir = path.join(repo, "js");
+  const jsFiles = fs.readdirSync(jsDir)
+      .filter((f) => /\.(?:c|m)?js$/.test(f) &&
+                     f !== "stanli.js" && f !== "stanli-compiler.js")
+      .map((f) => path.join("js", f));
+  const callerFiles = [
+    ...jsFiles,
+    "tests/test_wasm.cjs",
+    "tests/test_wasm_smoke.cjs",
+    "tests/test_wasm_jit_parity.cjs",
+    "tests/test_worker_diagnostics.cjs",
+    "tools/wasm_check.cjs",
+    "tools/bench_wasm.cjs",
+  ];
+  const symRe = /(?:\bM\.|["'`])(_(?:stanli|bs)_[a-zA-Z0-9_]+)/g;
+  const usedSet = new Set();
+  for (const rel of callerFiles) {
+    const src = fs.readFileSync(path.join(repo, rel), "utf8");
+    for (const m of src.matchAll(symRe)) usedSet.add(m[1]);
+  }
+  const missing = [...usedSet].filter((s) => !cmakeSet.has(s)).sort();
+  const unused = [...cmakeSet].filter((s) => !usedSet.has(s)).sort();
+  if (missing.length)
+    fail("symbols used in JS/WASM callers but missing from " +
+         "CMake _stanli_wasm_exports: " + missing.join(", "));
+  if (unused.length)
+    fail("symbols in CMake _stanli_wasm_exports with no JS/WASM callers: " +
+         unused.join(", "));
+  for (const s of cmakeExports) {
+    if (typeof M[s] !== "function")
+      fail("wasm module missing declared export " + s);
+  }
+  if (typeof M.cwrap !== "undefined")
+    fail("unexpected dead runtime export M.cwrap");
+}
+
 createStanli().then((M) => {
+  checkWasmExports(M);
   const fixtures = path.join(__dirname, "fixtures");
   let mir;
   let portableCompile = null;

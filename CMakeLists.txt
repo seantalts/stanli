@@ -842,6 +842,51 @@ if(EMSCRIPTEN)
   endforeach()
   list(REMOVE_DUPLICATES _capi_names)
   list(JOIN _capi_names "," STANLI_CAPI_EXPORTS)
+  # Browser/npm WASM exports are scoped explicitly to the C API symbols
+  # referenced by js/worker.js and the WASM test/check/bench scripts, while
+  # stanli_webr keeps the full STANLI_CAPI_EXPORTS list for R's dynamic bridge.
+  # Limiting the GC roots here lets wasm-ld dead-strip unreferenced C++
+  # subsystems (Laplace, ADVI, optimize, whitening, sparse factors, etc.).
+  # tests/test_wasm.cjs verifies this list stays in exact sync with its callers.
+  set(_stanli_wasm_exports
+    _stanli_constrain
+    _stanli_constrained_name
+    _stanli_diagnose_report
+    _stanli_exact_lp
+    _stanli_field_layouts
+    _stanli_grad
+    _stanli_grad_err
+    _stanli_interpreter_fallback
+    _stanli_metric_opts_init
+    _stanli_model_free
+    _stanli_model_new_from_stan_with_opts
+    _stanli_model_new_with_opts
+    _stanli_model_opts_init
+    _stanli_n_constrained
+    _stanli_n_field_layouts
+    _stanli_n_interpreter_fallbacks
+    _stanli_n_output_columns
+    _stanli_n_unconstrained
+    _stanli_output_column_name
+    _stanli_pathfinder_inits
+    _stanli_pathfinder_inits_with_poll
+    _stanli_run_pathfinder
+    _stanli_sample_multi_metric
+    _stanli_sample_opts_init
+    _stanli_sample_stream_stats_init
+    _stanli_sample_walnuts_stats_init
+    _stanli_sample_walnuts_stream
+    _stanli_sample_walnuts_values_with_poll
+    _stanli_stan_to_mir_with_opts
+    _stanli_transformed_data_rng
+    _stanli_wa_column_name
+    _stanli_wa_n_columns
+    _stanli_wa_n_generated_start
+    _stanli_wa_row
+    _stanli_wa_seed
+    _stanli_wa_seed_chain
+    _stanli_warnings)
+  list(JOIN _stanli_wasm_exports "," STANLI_WASM_EXPORTS)
   add_executable(stanli_wasm runtime/src/capi.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(stanli_wasm PRIVATE stanli)
@@ -854,8 +899,8 @@ if(EMSCRIPTEN)
     "SHELL:-s MAXIMUM_MEMORY=4GB"
     "SHELL:-s STACK_SIZE=8MB"
     "SHELL:-s ENVIRONMENT=web,worker,node"
-    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_CAPI_EXPORTS},_malloc,_free"
-    "SHELL:-s EXPORTED_RUNTIME_METHODS=cwrap,UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
+    "SHELL:-s EXPORTED_FUNCTIONS=${STANLI_WASM_EXPORTS},_malloc,_free"
+    "SHELL:-s EXPORTED_RUNTIME_METHODS=UTF8ToString,stringToNewUTF8,HEAPF64,addFunction,removeFunction,ENV"
     "SHELL:-s ALLOW_TABLE_GROWTH=1")
 
 # The webR runtime: the same capi surface as a relocatable SIDE_MODULE
