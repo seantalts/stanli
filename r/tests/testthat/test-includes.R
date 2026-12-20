@@ -151,24 +151,27 @@ test_that("webR resolves nested include files in one pass via Module.FS", {
 
   # In-memory Emscripten Module.FS mock supporting lookupPath (canonicalizing
   # "."/".." and following symlinks), stat, isDir, readFile, and writeFile.
+  # Emscripten always uses a POSIX virtual filesystem rooted at "/", so mount
+  # the fixture tree at POSIX paths rather than host paths (which have drive
+  # letters and backslashes on Windows).
   ctx <- V8::v8()
-  norm_root <- normalizePath(f$root, winslash = "/", mustWork = TRUE)
-  norm_outside <- normalizePath(outside, winslash = "/", mustWork = TRUE)
-  norm_sibling <- normalizePath(sibling, winslash = "/", mustWork = TRUE)
+  vm_root <- "/webr_test/root"
+  vm_outside <- "/webr_test/outside"
+  vm_sibling <- "/webr_test/root_sibling"
   fs_files <- list()
   for (rel in c("helpers.stanfunctions", "nested/center.stanfunctions", "prior.stan")) {
-    full <- paste0(norm_root, "/", rel)
-    fs_files[[full]] <- stanli:::read_utf8_file(full)
+    fs_files[[paste0(vm_root, "/", rel)]] <-
+      stanli:::read_utf8_file(file.path(f$root, rel))
   }
-  fs_files[[paste0(norm_outside, "/secret.stan")]] <-
+  fs_files[[paste0(vm_outside, "/secret.stan")]] <-
     stanli:::read_utf8_file(file.path(outside, "secret.stan"))
-  fs_files[[paste0(norm_sibling, "/sib.stan")]] <-
+  fs_files[[paste0(vm_sibling, "/sib.stan")]] <-
     stanli:::read_utf8_file(file.path(sibling, "sib.stan"))
-  fs_dirs <- unique(c("/", norm_root, paste0(norm_root, "/nested"),
-                      norm_outside, norm_sibling))
+  fs_dirs <- unique(c("/", "/webr_test", vm_root, paste0(vm_root, "/nested"),
+                      vm_outside, vm_sibling))
   fs_links <- stats::setNames(
-    list(paste0(norm_outside, "/secret.stan")),
-    paste0(norm_root, "/escape_link.stan"))
+    list(paste0(vm_outside, "/secret.stan")),
+    paste0(vm_root, "/escape_link.stan"))
   ctx$assign("__fs_files", fs_files)
   ctx$assign("__fs_dirs", fs_dirs)
   ctx$assign("__fs_links", fs_links)
@@ -177,7 +180,7 @@ test_that("webR resolves nested include files in one pass via Module.FS", {
     globalThis.__loaded_core = 0;
     globalThis.__fs_written = null;
     function __norm(p) {
-      var parts = p.split('/'), out = [];
+      var parts = String(p).replace(/\\\\/g, '/').split('/'), out = [];
       for (var i = 0; i < parts.length; i++) {
         var seg = parts[i];
         if (!seg || seg === '.') continue;
@@ -242,27 +245,27 @@ test_that("webR resolves nested include files in one pass via Module.FS", {
   }
 
   # (a) Nested #include files load stanc.js + core once and compile in 1 pass.
-  mir <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  mir <- stanli:::mir_from_webr(eval_js, f$code, include_paths = vm_root)
   expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 1L)
   expect_identical(as.integer(ctx$eval("globalThis.__compile_calls")), 1L)
   expect_identical(mir, stanli:::mir_from_js(f$code, include_paths = f$root))
 
   # (b) Second compile reuses installed stanc.js + js_webr_core.
-  mir2 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  mir2 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = vm_root)
   expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 1L)
   expect_identical(as.integer(ctx$eval("globalThis.__compile_calls")), 2L)
   expect_identical(mir2, mir)
 
   # (c) Missing include, .. traversal, sibling-prefix escape, symlink escape,
   # and absolute paths are all rejected by Module.FS syncLookup and reported.
-  rel_escape <- paste0("../", basename(norm_outside), "/secret.stan")
-  sib_escape <- paste0("../", basename(norm_sibling), "/sib.stan")
-  abs_escape <- paste0(norm_outside, "/secret.stan")
+  rel_escape <- "../outside/secret.stan"
+  sib_escape <- "../root_sibling/sib.stan"
+  abs_escape <- paste0(vm_outside, "/secret.stan")
   for (bad in c("absent.stan", rel_escape, sib_escape, "escape_link.stan",
                 abs_escape, "C:/secret.stan", "\\\\server\\share\\secret.stan")) {
     expect_error(
       stanli:::mir_from_webr(eval_js, sprintf('#include "%s"\nmodel {}', bad),
-                             include_paths = norm_root),
+                             include_paths = vm_root),
       "Could not find include file", fixed = TRUE, info = bad)
   }
 
@@ -274,7 +277,7 @@ test_that("webR resolves nested include files in one pass via Module.FS", {
                "ran out of stack space", fixed = TRUE)
   expect_null(state$webr_loaded)
   ctx$eval("globalThis.stanli_compile = globalThis.__orig_compile;")
-  mir3 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = norm_root)
+  mir3 <- stanli:::mir_from_webr(eval_js, f$code, include_paths = vm_root)
   expect_identical(as.integer(ctx$eval("globalThis.__loaded_core")), 2L)
   expect_identical(mir3, mir)
 })

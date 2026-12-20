@@ -2551,6 +2551,9 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(test_stdlib_mir_generated PROPERTIES ENVIRONMENT
       "STANLI_COMPILE=${_stanli_embed_dir}/stanli-compile")
   endif()
+  add_test(NAME test_std_normal_lcdf_gen
+           COMMAND ${Python3_EXECUTABLE} tests/test_std_normal_lcdf_gen.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_scale_data
            COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
