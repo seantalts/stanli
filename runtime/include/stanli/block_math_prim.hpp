@@ -234,22 +234,54 @@ STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept {
   return {s, two_sum_error(a, b, s)};
 }
 
-STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
-  const double p = a * b;
-  if constexpr (kBlockMathUseFma) {
-    return {p, madd(a, b, -p)};
-  } else {
+STANLI_BLOCK_ALWAYS_INLINE double two_prod_dekker_err(double a, double b,
+                                                      double p) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-    constexpr double kSplit = 134217729.0;  // 2^27 + 1
-    const double ca = kSplit * a;
-    const double ah = ca - (ca - a);
-    const double al = a - ah;
-    const double cb = kSplit * b;
-    const double bh = cb - (cb - b);
-    const double bl = b - bh;
-    return {p, ((ah * bh - p) + ah * bl + al * bh) + al * bl};
+  constexpr double kSplit = 134217729.0;  // 2^27 + 1
+  const double ca = kSplit * a;
+  const double ah = ca - (ca - a);
+  const double al = a - ah;
+  const double cb = kSplit * b;
+  const double bh = cb - (cb - b);
+  const double bl = b - bh;
+  return ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+}
+
+// Cold scaled fallback when p = a * b is finite but Dekker splitting or
+// ah * bh overflowed (e.g. |a| > 0x1p995 in two_prod(0x1p1000, 0x1p-1000)).
+STANLI_BLOCK_NOINLINE inline double two_prod_dekker_safe_err(
+    double a, double b, double p) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const bool scale_a = std::fabs(a) >= std::fabs(b);
+  const double hi = scale_a ? a : b;
+  const double lo = scale_a ? b : a;
+  if (std::fabs(lo) < 0x1p-28) {
+    return two_prod_dekker_err(hi * 0x1p-28, lo * 0x1p28, p);
+  }
+  return 0x1p28 * two_prod_dekker_err(hi * 0x1p-28, lo, p * 0x1p-28);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_dekker(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double p = a * b;
+  double err = two_prod_dekker_err(a, b, p);
+  if (std::isfinite(p) && !std::isfinite(err)) [[unlikely]]
+    err = two_prod_dekker_safe_err(a, b, p);
+  return {p, err};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
+  if constexpr (kBlockMathUseFma) {
+    const double p = a * b;
+    return {p, madd(a, b, -p)};
+  } else {
+    return two_prod_dekker(a, b);
   }
 }
 

@@ -189,15 +189,22 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_scalar(double x) noexcept {
 }
 
 // The slope of erfc, -2/sqrt(pi) exp(-x^2), for every double: x^2 split
-// into its double and its rounding error (via two_prod: FMA or Veltkamp-Dekker
-// on baseline x86-64), so exp_tab_dd takes the exact -x^2; biased by 2^600 so
-// subnormal slopes keep their bits; -0.0 past |x| = 27.5, NaN for NaN.
+// into its double and its rounding error (branch-free FMA or Dekker for
+// |a| <= 27.5, where neither split nor square can overflow), so exp_tab_dd
+// takes the exact -x^2; biased by 2^600 so subnormal slopes keep their bits;
+// -0.0 past |x| = 27.5, NaN for NaN.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
   const double a0 = std::fabs(x);
   const bool big = !(a0 <= 27.5);
   const double a = big ? 27.5 : a0;
-  const Dd x2 = two_prod(a, a);
-  const double e = exp_tab_dd<600>(-x2.hi, -x2.lo);
+  const double hi = a * a;
+  double lo;
+  if constexpr (kBlockMathUseFma) {
+    lo = madd(a, a, -hi);
+  } else {
+    lo = two_prod_dekker_err(a, a, hi);
+  }
+  const double e = exp_tab_dd<600>(-hi, -lo);
   const double y = (-kTwoOverSqrtPi * e) * 0x1p-600;
   return big ? (x == x ? -0.0 : x) : y;
 }

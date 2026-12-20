@@ -1207,6 +1207,48 @@ void test_scratch_arena_and_scatter_exception_safety() {
   }
 }
 
+void test_two_prod_dekker_overflow_recovery() {
+  const double big = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double sub = std::numeric_limits<double>::denorm_min();
+  const struct {
+    const char* name;
+    double a;
+    double b;
+  } cases[] = {
+      {"1p1000 * 1p-1000", 0x1p1000, 0x1p-1000},
+      {"1p-1000 * 1p1000", 0x1p-1000, 0x1p1000},
+      {"neg 1p1000 * 1p-1000", -0x1p1000, 0x1p-1000},
+      {"inexact 1p1000 * 1p-1000", 0x1.0000000000001p1000,
+       0x1.0000000000001p-1000},
+      {"inexact 1p-1000 * 1p1000", 0x1.0000000000001p-1000,
+       0x1.0000000000001p1000},
+      {"ah*bh overflow 1p511", 0x1.fffffffffffffp511, 0x1.fffffffffffffp511},
+      {"DBL_MAX * 1.0", big, 1.0},
+      {"1.0 * DBL_MAX", 1.0, big},
+      {"DBL_MAX * 0.0", big, 0.0},
+      {"1p996 * 1p-28", 0x1.0000000000001p996, 0x1.0000000000001p-28},
+      {"DBL_MAX * denorm_min", big, sub},
+      {"1p1023 * 1.0000000000001p-1", 0x1p1023, 0x1.0000000000001p-1},
+  };
+  for (const auto& c : cases) {
+    const auto got = block_math::two_prod_dekker(c.a, c.b);
+    const double want_hi = c.a * c.b;
+    const double want_lo = std::fma(c.a, c.b, -want_hi);
+    expect_true(std::string("two_prod_dekker ") + c.name + " hi",
+                got.hi == want_hi);
+    expect_true(std::string("two_prod_dekker ") + c.name + " lo",
+                got.lo == want_lo && std::isfinite(got.lo));
+  }
+  expect_true("two_prod_dekker overflow hi",
+              block_math::two_prod_dekker(big, 2.0).hi == inf);
+  expect_true("two_prod_dekker inf hi",
+              block_math::two_prod_dekker(inf, 1.0).hi == inf);
+  expect_true("two_prod_dekker nan hi",
+              std::isnan(block_math::two_prod_dekker(nan, 1.0).hi));
+}
+
 int main() {
   test_broadcast_scalar_adjoints();
   test_gather_adjoints();
@@ -1224,5 +1266,6 @@ int main() {
   test_scatter_overflow_recovery();
   test_scatter_add_sparse_inf();
   test_scratch_arena_and_scatter_exception_safety();
+  test_two_prod_dekker_overflow_recovery();
   return finish("test_sum_accuracy");
 }
