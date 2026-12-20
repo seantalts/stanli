@@ -1540,12 +1540,12 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
     error("num_draws must be 0 (the default) or positive");
   if (p_pathfinder_mean_with_poll == NULL)
     error(
-        "this stanli runtime does not support pathfinder_mean(). "
-        OLDER_RUNTIME_ADVICE);
+        "this stanli runtime does not support "
+        "pathfinder_mean(). " OLDER_RUNTIME_ADVICE);
   if (ndraw == 0 && p_pathfinder_start_draws == NULL)
     error(
-        "this stanli runtime does not support default Pathfinder draw counts. "
-        OLDER_RUNTIME_ADVICE);
+        "this stanli runtime does not support default Pathfinder draw "
+        "counts. " OLDER_RUNTIME_ADVICE);
   const int64_t n = p_n_unconstrained(mm);
   const uint32_t u_seed = check_uint32_seed(seed, "seed");
   const int cid = asInteger(chain_id);

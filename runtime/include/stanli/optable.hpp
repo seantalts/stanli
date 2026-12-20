@@ -612,9 +612,7 @@ inline double logistic_slope(double u, double y) {
 // path and sharing one implementation with StanLIR and block_math).
 using block_math::kTwoOverSqrtPi;
 
-inline double erfc_slope(double x) {
-  return block_math::erfc_slope_scalar(x);
-}
+inline double erfc_slope(double x) { return block_math::erfc_slope_scalar(x); }
 
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
 // entry and interpreter branch all come from here. `x` is the argument, `y`

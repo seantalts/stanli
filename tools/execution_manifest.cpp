@@ -158,8 +158,7 @@ void site_children(std::ostringstream& o, const stanli::ir::KernelSite& site,
     case stanli::SitePayload::Kind::RuntimeIntDensity:
       // The density kernel that the op runs on integers read at run time
       // (see wrapped_density_opcode), and how it reads them.
-      o << "runtime_int_density " << k
-        << " inner="
+      o << "runtime_int_density " << k << " inner="
         << (p.inner_opcode ? stanli::opcode_name(p.inner_opcode) : "none")
         << " name=" << *p.density_name << " propto=" << p.propto << " args";
       for (const auto& a : p.density_args)

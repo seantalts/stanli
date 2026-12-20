@@ -142,8 +142,7 @@ void check_site_payload_helpers() {
     site.udata = spec;
     const SitePayload p = inspect_site_payload(site, 0);
     check(p.kind == SitePayload::Kind::ReduceSum, "OP_REDUCE_SUM kind");
-    check(p.children.size() == 2 &&
-              p.children[0].program == child_prog.get() &&
+    check(p.children.size() == 2 && p.children[0].program == child_prog.get() &&
               p.children[1].program == nullptr,
           "OP_REDUCE_SUM children");
     check(p.children[0].windows && p.children[0].windows->size() == 1 &&
@@ -177,10 +176,10 @@ void check_site_payload_helpers() {
           "null DensitySpec yields wrapped_density_opcode 0");
     SitePayload p = inspect_site_payload(site, 0);
     check(p.kind == SitePayload::Kind::RuntimeIntDensity &&
-              p.inner_opcode == 0 && !p.planned && p.propto &&
-              p.density_name && *p.density_name == "poisson_lpmf" &&
-              p.density_args.size() == 2 && p.density_args[0].integer &&
-              !p.density_args[1].integer && p.density_args[1].data_only,
+              p.inner_opcode == 0 && !p.planned && p.propto && p.density_name &&
+              *p.density_name == "poisson_lpmf" && p.density_args.size() == 2 &&
+              p.density_args[0].integer && !p.density_args[1].integer &&
+              p.density_args[1].data_only,
           "unplanned OP_RUNTIME_INT_DENSITY payload");
 
     DensitySpec dspec{};
@@ -208,19 +207,19 @@ void check_site_payload_helpers() {
     rsite.opcode = OP_RUNTIME_INT_DENSITY;
     rsite.out_len = 1;
     rsite.udata = call;
-    b.set_results(b.call_kernel(b.add_site(std::move(rsite)), {x},
-                                {ir::Type::scalar()}));
+    b.set_results(
+        b.call_kernel(b.add_site(std::move(rsite)), {x}, {ir::Type::scalar()}));
     CompiledModel synthetic;
     synthetic.program.add_slot(1);
     synthetic.program.add_slot(1);
     synthetic.program.program = ir::make_program(m, fn, true, false);
     auto doc = parse(execution_report(synthetic));
     auto& kc = doc["log_prob"]["kernel_calls"][0];
-    check(std::string(kc["operation"].GetString()) ==
-              "OP_RUNTIME_INT_DENSITY" &&
-              !kc.HasMember("children") && !kc.HasMember("callback") &&
-              !kc.HasMember("children_status"),
-          "execution_report preserves schema for OP_RUNTIME_INT_DENSITY");
+    check(
+        std::string(kc["operation"].GetString()) == "OP_RUNTIME_INT_DENSITY" &&
+            !kc.HasMember("children") && !kc.HasMember("callback") &&
+            !kc.HasMember("children_status"),
+        "execution_report preserves schema for OP_RUNTIME_INT_DENSITY");
   }
 
   // All 5 solver callback opcodes
@@ -311,8 +310,8 @@ void check_site_payload_helpers() {
     site.opcode = OP_PAR_FOR;
     site.out_len = 1;
     site.udata = spec;
-    b.set_results(b.call_kernel(b.add_site(std::move(site)), {x},
-                                {ir::Type::scalar()}));
+    b.set_results(
+        b.call_kernel(b.add_site(std::move(site)), {x}, {ir::Type::scalar()}));
     auto cyclic = ir::make_program(m, fn, true, false);
     spec->program = cyclic;
     CompiledModel synthetic;

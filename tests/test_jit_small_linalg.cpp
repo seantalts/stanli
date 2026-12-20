@@ -84,7 +84,8 @@ void test_info() {
       info.target_name, info.lanes, info.has_fma ? 1 : 0, info.num_kernels,
       info.max_spills, info.total_code_bytes);
   CHECK(info.available, "jit_small_linalg must be available");
-  CHECK(info.num_kernels == 41, "expected 41 kernels, got %d", info.num_kernels);
+  CHECK(info.num_kernels == 41, "expected 41 kernels, got %d",
+        info.num_kernels);
 }
 
 void test_potrf(std::mt19937_64& rng) {

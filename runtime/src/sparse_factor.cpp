@@ -116,10 +116,11 @@ SparseFactor sparse_ldlt(int64_t n, const int64_t* col_ptr,
 
 namespace {
 
-// Reuse canonical double-double helpers (Knuth TwoSum + kBlockMathUseFma-guarded
-// TwoProd) so the low-rank update S_{j+1} = S_j + b_j b_j^T retains precision
-// even when unpivoted LDL^T on an indefinite matrix produces large cancelling
-// pivots, without forcing unguarded std::fma on baseline x86-64 or MinGW.
+// Reuse canonical double-double helpers (Knuth TwoSum +
+// kBlockMathUseFma-guarded TwoProd) so the low-rank update S_{j+1} = S_j + b_j
+// b_j^T retains precision even when unpivoted LDL^T on an indefinite matrix
+// produces large cancelling pivots, without forcing unguarded std::fma on
+// baseline x86-64 or MinGW.
 using DD = block_math::Dd;
 using block_math::dd_add;
 using block_math::dd_div;

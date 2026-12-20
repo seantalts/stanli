@@ -650,8 +650,7 @@ inline constexpr bool unary_block_lane_call(UnaryOp op, uint32_t aux) {
   if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
     return false;
   return aux == 0 && !unary_block_inline(op) &&
-         !op_has_block_callout(OpKind::Unary, static_cast<uint16_t>(op),
-                               aux) &&
+         !op_has_block_callout(OpKind::Unary, static_cast<uint16_t>(op), aux) &&
          !unary_block_lane_may_throw(op);
 }
 inline constexpr bool binary_block_lane_call(BinaryOp op) {

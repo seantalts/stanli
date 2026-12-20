@@ -5566,7 +5566,8 @@ void test_block_lane_call_unary() {
       std::memcpy(&ub, &b[i], 8);
       if (ua != ub) {
         if (!label.empty())
-          std::fprintf(stderr, "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
+          std::fprintf(stderr,
+                       "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
                        label.c_str(), i, a[i], (unsigned long long)ua, b[i],
                        (unsigned long long)ub);
         return false;
@@ -5651,7 +5652,8 @@ void test_block_lane_call_binary() {
       std::memcpy(&ub, &b[i], 8);
       if (ua != ub) {
         if (!label.empty())
-          std::fprintf(stderr, "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
+          std::fprintf(stderr,
+                       "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
                        label.c_str(), i, a[i], (unsigned long long)ua, b[i],
                        (unsigned long long)ub);
         return false;
@@ -5747,7 +5749,8 @@ void test_block_op_traits_and_plan() {
       std::memcpy(&ub, &b[i], 8);
       if (ua != ub) {
         if (!label.empty())
-          std::fprintf(stderr, "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
+          std::fprintf(stderr,
+                       "MISMATCH %s [%zu]: %a (0x%016llx) vs %a (0x%016llx)\n",
                        label.c_str(), i, a[i], (unsigned long long)ua, b[i],
                        (unsigned long long)ub);
         return false;
@@ -5841,9 +5844,8 @@ void test_block_op_traits_and_plan() {
   //    ops (including callout-backed InvLogit & Digamma).
   const double qnan = std::numeric_limits<double>::quiet_NaN();
   const double nnan = -qnan;
-  for (const UnaryOp u :
-       {UnaryOp::InvLogit, UnaryOp::Digamma, UnaryOp::Sinh, UnaryOp::Cosh,
-        UnaryOp::Asin, UnaryOp::Acos}) {
+  for (const UnaryOp u : {UnaryOp::InvLogit, UnaryOp::Digamma, UnaryOp::Sinh,
+                          UnaryOp::Cosh, UnaryOp::Asin, UnaryOp::Acos}) {
     constexpr int N = 70;
     const std::string tag = std::string("traits_unary ") + unary_op_name(u);
     std::vector<double> pt(N + 1);
@@ -5934,14 +5936,14 @@ void test_block_op_traits_and_plan() {
 
   // 3. Fused forward+backward kForBlock acceptance & parity for newly admitted
   //    binary ops (Atan2, Hypot, and non-throwing Lbeta).
-  for (const BinaryOp op : {BinaryOp::Atan2, BinaryOp::Hypot, BinaryOp::Lbeta}) {
+  for (const BinaryOp op :
+       {BinaryOp::Atan2, BinaryOp::Hypot, BinaryOp::Lbeta}) {
     constexpr int N = 70;
     const std::string tag = std::string("traits_binary ") + binary_op_name(op);
     std::vector<double> pt(N + 1);
     pt[0] = op == BinaryOp::Lbeta ? 1.7 : 0.43;
     for (int k = 0; k < N; ++k)
-      pt[k + 1] =
-          op == BinaryOp::Lbeta ? 0.25 + 0.06 * k : -1.1 + 0.039 * k;
+      pt[k + 1] = op == BinaryOp::Lbeta ? 0.25 + 0.06 * k : -1.1 + 0.039 * k;
     if (op != BinaryOp::Lbeta) {
       pt[3] = qnan;
       pt[4] = nnan;
@@ -6082,9 +6084,9 @@ void test_block_op_traits_and_plan() {
         const ValueId ic = b.cast(CastOp::ToI32, c);
         b.target_add(b.cast(CastOp::ToF64, b.binary(BinaryOp::IDiv, ia, ic)));
       });
-      expect_true("reject IDiv in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject IDiv in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     {
       auto [M, oi] = build_for([](Builder& b, ValueId a, ValueId c) {
@@ -6092,9 +6094,9 @@ void test_block_op_traits_and_plan() {
         const ValueId ic = b.cast(CastOp::ToI32, c);
         b.target_add(b.cast(CastOp::ToF64, b.binary(BinaryOp::IMod, ia, ic)));
       });
-      expect_true("reject IMod in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject IMod in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     {
       auto [M, oi] = build_for([](Builder& b, ValueId a, ValueId) {
@@ -6102,9 +6104,9 @@ void test_block_op_traits_and_plan() {
                                   Type::scalar(), kLog1pChecked);
         b.target_add(v);
       });
-      expect_true("reject checked Log1p in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject checked Log1p in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     {
       auto [M, oi] = build_for([](Builder& b, ValueId a, ValueId) {
@@ -6112,9 +6114,9 @@ void test_block_op_traits_and_plan() {
                                   Type::scalar(), 0, 0, kMayThrow);
         b.target_add(v);
       });
-      expect_true("reject throwing Log1m in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject throwing Log1m in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     {
       auto [M, oi] = build_for([](Builder& b, ValueId a, ValueId c) {
@@ -6122,9 +6124,9 @@ void test_block_op_traits_and_plan() {
                                   {a, c}, Type::scalar(), 0, 0, kMayThrow);
         b.target_add(v);
       });
-      expect_true("reject throwing Lbeta in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject throwing Lbeta in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     {
       auto [M, oi] = build_for([](Builder& b, ValueId a, ValueId) {
@@ -6132,9 +6134,9 @@ void test_block_op_traits_and_plan() {
                                   Type::scalar(), OP_INV_SQRT);
         b.target_add(v);
       });
-      expect_true("reject Table in plan_block_loop",
-                  !plan_block_loop(M.m, M.m.functions[M.lp],
-                                   M.m.op(oi).first_region));
+      expect_true(
+          "reject Table in plan_block_loop",
+          !plan_block_loop(M.m, M.m.functions[M.lp], M.m.op(oi).first_region));
     }
     // Aliased active adjoint cells for non-inline BinaryRule pullbacks
     // (Lbeta/Atan2/Hypot) must be rejected by plan_block_loop directly.
@@ -6166,9 +6168,9 @@ void test_block_op_traits_and_plan() {
       fn.val_to_adj_cell[mu.v] = 0;
       fn.adj_cell_offset = {0};
       fn.n_adj = 1;
-      expect_true(std::string("reject aliased BinaryRule ") +
-                      binary_op_name(op),
-                  !plan_block_loop(M.m, fn, M.m.op(loop_oi).first_region));
+      expect_true(
+          std::string("reject aliased BinaryRule ") + binary_op_name(op),
+          !plan_block_loop(M.m, fn, M.m.op(loop_oi).first_region));
     }
   }
 }

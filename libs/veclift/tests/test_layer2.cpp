@@ -499,7 +499,8 @@ void test_blas() {
     }
   }
 
-  // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return -1.
+  // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return
+  // -1.
   CHECK(veclift::blas::small::info().num_kernels == 41);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
@@ -512,7 +513,8 @@ void test_blas() {
       }
     }
     if (n <= 4) {
-      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) == 0);
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
+            0);
       for (int64_t j = 0; j < n; ++j) {
         for (int64_t i = j; i < n; ++i) {
           double s = 0.0;
@@ -520,10 +522,10 @@ void test_blas() {
           CHECK_NEAR(s, a[i + j * n], 1e-11);
         }
       }
-      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n + 1, l.data(), n) ==
-            -1);
-      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n + 1) ==
-            -1);
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n + 1, l.data(),
+                                              n) == -1);
+      CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(),
+                                              n + 1) == -1);
     } else {
       CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
             -1);
