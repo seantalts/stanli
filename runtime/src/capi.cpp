@@ -2274,6 +2274,10 @@ int run_pathfinder_impl(stanli_model* m, uint32_t seed, int chain_id,
     const int64_t width = row_width(*m);
     stanli::WaRng wa_rng(seed, static_cast<unsigned>(chain_id));
     for (size_t s = 0; s < r.draws.size(); ++s) {
+      if (poll != nullptr && poll(poll_user) != 0) {
+        if (interrupted != nullptr) *interrupted = 1;
+        return 0;
+      }
       if (draws) copy_doubles(draws + s * n, r.draws[s].data(), n);
       if (values)
         write_output_row(*m, r.draws[s].data(), values + s * width, wa_rng, s);

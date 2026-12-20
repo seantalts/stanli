@@ -631,6 +631,34 @@ void expect_pathfinder() {
         sizeof err);
     expect_true("pathfinder_values_with_poll interrupts cleanly",
                 rc_i == 0 && interrupted == 1 && poll_calls >= 1);
+
+    // Cooperative poll is also checked between output rows during
+    // constrained / generated-quantity materialization.
+    struct RowPollState {
+      int calls = 0;
+      int interrupt_after = std::numeric_limits<int>::max();
+    };
+    RowPollState rps;
+    const auto count_poll = [](void* user) -> int {
+      auto* st = static_cast<RowPollState*>(user);
+      return ++st->calls > st->interrupt_after ? 1 : 0;
+    };
+    interrupted = -1;
+    const int rc_cnt = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
+        sizeof err);
+    expect_true("pathfinder_values_with_poll polls per output row",
+                rc_cnt == 0 && interrupted == 0 && rps.calls > num_draws);
+    rps = {0, std::max(1, rps.calls - num_draws / 2)};
+    interrupted = 0;
+    std::fill(values.begin(), values.end(), -999.0);
+    const int rc_mid = stanli_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
+        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
+        sizeof err);
+    expect_true("pathfinder_values_with_poll interrupts during row loop",
+                rc_mid == 0 && interrupted == 1 && values.back() == -999.0);
   }
   if (stanli_has_embedded_stanc()) {
     const std::string gq_stan = R"(
