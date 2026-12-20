@@ -6,6 +6,30 @@ approximation functions. These examples assume `library(stanli)` and the
 optional workflow packages (`posterior`, `bayesplot`, `loo`, `tidybayes`) are
 installed.
 
+## 5-line before / after
+
+```r
+# cmdstanr                                 # stanli
+m <- cmdstan_model("model.stan")           m <- stanli_model("model.stan", data = data)
+fit <- m$sample(data = data, chains = 4)   fit <- sample_model(m, chains = 4)
+fit$summary()                              summary(fit)
+fit$draws()                                posterior::as_draws(fit)
+fit$cmdstan_diagnose()                     stanli_diagnose(fit)
+```
+
+## Quick reference
+
+| Task | cmdstanr | stanli |
+|---|---|---|
+| Compile / load model | `cmdstan_model("model.stan")` | `stanli_model("model.stan", data = data)` |
+| Sample with NUTS | `m$sample(data = data)` | `sample_model(m)` |
+| Extract draws | `fit$draws()` | `posterior::as_draws(fit)` (or `as_draws_array(fit)`) |
+| Posterior summary | `fit$summary()` | `summary(fit)` (native C++) or `posterior::summarise_draws(fit)` |
+| LOO cross-validation | `fit$loo()` | `loo::loo(fit)` |
+| Diagnostics | `fit$cmdstan_diagnose()` / `fit$diagnostic_summary()` | `stanli_diagnose(fit)` |
+
+## Full call mapping
+
 | cmdstanr | stanli |
 |---|---|
 | `m <- cmdstan_model("model.stan")` | `m <- stanli_model("model.stan", data = data)` |

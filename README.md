@@ -72,9 +72,10 @@ parallel runs are byte-identical to sequential runs. See the
   `reduce_sum` / `reduce_sum_static` and automatic outlining of heavy
   independent `for` loops (including data-segmented loops with resetting
   recurrences) run across threads with bit-identical draws for every thread
-  count. For example, a 100-subject continuous-time state-space model
-  (`ctsem_ctsm_post4_100`) runs **5.8× faster** automatically when 8 cores
-  are available—with no `reduce_sum` rewrite. In Python and R, pass
+  count. On 8 cores with no `reduce_sum` rewrite, `cm_invgaussian` runs
+  **6.9× faster** and a 100-subject continuous-time state-space model
+  (`ctsem_ctsm_post4_100`) runs **5.8× faster** automatically. In Python and R,
+  pass
   `threads_per_chain > 1` (or `"auto"` in Python); in the C API and `stanli`
   CLI, spare cores are used automatically for slow outlined loops when fewer
   chains than cores are running

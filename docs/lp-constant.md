@@ -1,25 +1,33 @@
-# lp__ and dropped constants
+# Why `lp__` can differ from CmdStan by a constant — and why your posterior draws & gradients are identical
 
-Under `~` statements and `target += foo_lupdf(...)` / `foo_lupmf(...)` calls
-(`propto = true`), Stan drops normalizing-constant terms that depend only on
-data. Those terms do not affect the posterior or its gradients. Under
-`foo_lpdf(...)` / `foo_lpmf(...)` (`propto = false`), all terms are kept so
-`lp__` matches the exact log density.
+If you compare `lp__` directly against CmdStan, the numbers may differ by a
+fixed additive constant — while your **posterior draws, gradients, and `lp__`
+differences between any two points remain identical** (up to floating-point
+rounding). This happens because Stan drops data-only normalizing constants under
+`~` and `_lupdf` / `_lupmf`, and keeps them under `_lpdf` / `_lpmf`:
 
-## Automatic `Stage::Data` `propto` pruning
+```stan
+y ~ normal(mu, sigma);                  // drops data-only constants (same posterior & gradients)
+target += normal_lupdf(y | mu, sigma);  // same: drops data-only constants
+target += normal_lpdf(y | mu, sigma);   // keeps every term so lp__ matches the exact log density
+```
+
+<a id="automatic-stagedata-propto-pruning"></a>
+
+## How stanli drops data-only constants automatically
 
 In StanLIR, densities implemented in stanli's Stan standard library
 ([`runtime/stdlib/`](../runtime/stdlib/)) are written as plain textbook math
 with no manual `include_summand` guards. Instead, StanLIR handles `propto`
 automatically during lowering:
 
-1. **Stage analysis** classifies every operation as `Stage::Data` (depends only
-   on data and constants) or parameter-dependent.
+1. **Data vs. parameter analysis** classifies every operation as data-only
+   (depends only on data and constants) or parameter-dependent.
 2. **Additive pruning** (`prune_additive_terms` in
    [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp))
    walks the additive expression trees (`Add`, `Sub`, `Neg`, `Select`, `If`,
-   `For`) of any `propto = true` density call and drops pure finite
-   `Stage::Data` terms automatically.
+   `For`) of any `propto = true` density call and drops pure finite data-only
+   terms automatically.
 3. **Checks and non-finite guards stay intact.** Domain and support checks run
    before any pruning, so invalid inputs reject identically whether `propto` is
    `true` or `false`.

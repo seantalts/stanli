@@ -1,14 +1,18 @@
 # Stanli language extensions
 
+> **CmdStan portability:** Models using `@vectorize`, `@vjp`, or `@grad` compile only in stanli, not CmdStan.
+
 stanli compiles models with its own fork of `stanc3`, adding three
 stanli-specific function attributes that let you supply custom derivatives or
 vectorize user-defined scalar functions without writing C++:
 
-- **`@vjp(g)`** — supply a custom reverse-mode pullback function in Stan.
-- **`@grad`** — return a function's value and partial derivatives in one pass
-  with scoped `return with_grad(v, dx, ...);`.
-- **`@vectorize`** — let a scalar user function accept container arguments
-  (with loop lowering and automatic `propto` pruning for densities).
+## Which attribute do I want?
+
+| Attribute | When to use it | What you write | Composes with |
+| --- | --- | --- | --- |
+| **`@vectorize`** | Let a scalar user function accept container arguments (with loop lowering and automatic `propto` pruning for densities) | Annotate a scalar function returning `real`; call it with vectors, row vectors, matrices, or arrays | `@vjp(g)`, `@grad` |
+| **`@vjp(g)`** | Supply a custom reverse-mode pullback when the derivative is a short closed-form formula separate from the value | Write a companion Stan function `g(..., y, dy)` returning argument adjoints; attach `@vjp(g)` to `f` | `@vectorize` |
+| **`@grad`** | Compute a function's value and partial derivatives in **one pass** when they share most of their work (e.g. a series or convergence loop) | Annotate `f` with `@grad` and end with scoped `return with_grad(v, dx, ...);` | `@vectorize` |
 
 For standard-library uses of `@vjp`, see
 [`runtime/stdlib/README.md`](../runtime/stdlib/README.md#vjp-means-a-hand-written-derivative).

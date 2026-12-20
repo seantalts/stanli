@@ -1,10 +1,22 @@
 # Language and probability-function coverage
 
-stanli implements Stan's core probability functions, scalar and matrix math,
-and parameter transforms, compiling models through StanLIR to a native
-JIT (x86-64 and ARM64) or a WebAssembly SIMD128 JIT in the browser. If a model
-uses an unsupported overload or construct, stanli stops with an explicit error —
-it never substitutes an approximation.
+Almost every Stan model works out of the box — **73/73 densities**, **108/108
+CDFs**, **ODEs and DAEs**, **`algebra_solver`**, **`integrate_1d`**,
+**`reduce_sum`**, and **tuples** (in data, parameters, locals, generated
+quantities, and user functions). If a model uses an unsupported construct or
+overload, stanli stops with an explicit error — it never substitutes an
+approximation.
+
+<a id="known-unsupported-forms"></a>
+
+## What's not supported yet
+
+| Construct | Status |
+| --- | --- |
+| Complex numbers | Refused by policy; real and integer values only. |
+| Unbounded recursive user functions | Refused with an explicit error (statically bounded recursion unrolls automatically). |
+| `gp_dot_prod_cov` | Refused. The other five GP kernels work in every square and cross-covariance form: exponentiated quadratic, Matern 3/2, Matern 5/2, exponential, and periodic. |
+| Some tuple forms | `svd`, `csr_extract`, complex decompositions, `generate_laplace_options`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are refused. Tuple-returning `qr`, `qr_thin`, and `eigendecompose_sym` are supported. |
 
 For whole-model verification, see
 [the table of every model](../TESTING.md#every-model). For language constructs,
@@ -93,24 +105,6 @@ Two small numerical differences are known and expected:
 Under `~` and `_lupdf` / `_lupmf`, stanli drops pure data-only normalizing
 constants automatically; see [lp__ and dropped constants](lp-constant.md).
 
-## Known unsupported forms
-
-- **Recursive user-defined functions:** Recursion with a static bound unrolls
-  during lowering. Unbounded recursion is explicitly refused with a clear
-  diagnostic (`"recursive user-defined function '...' is not supported beyond
-  inlining depth ..."`).
-- **`gp_dot_prod_cov`:** Refused. The other five GP kernels work in every Stan
-  square and cross-covariance form: exponentiated quadratic, Matern 3/2,
-  Matern 5/2, exponential, and periodic.
-- **Complex numbers:** Refused by policy; StanLIR operates on real and integer
-  values only.
-- **Tuples:** Tuples work in data, parameters, locals, generated quantities,
-  and user functions (stanli splits each tuple into per-component variables).
-  Tuple-returning builtins `qr`, `qr_thin`, and `eigendecompose_sym` are
-  supported; `svd`, `csr_extract`, complex decompositions,
-  `generate_laplace_options`, parameter arrays of tuples, and `print`/`reject`
-  of arrays of tuples are refused.
-
 stanli tracks whether each GLM argument is a scalar or array so scalar outcomes
 and trial counts match Stan Math's broadcast overload, and supports both scalar
 and per-row vector intercepts.
@@ -184,18 +178,6 @@ lowered directly to structured StanLIR `While` ops. Probability functions (scala
 matrix densities) work inside parameter-dependent control the same way as
 outside.
 
-## How functions enter the runtime
-
-Most probability functions, distribution functions, and math helpers live as
-plain Stan code in [`runtime/stdlib/`](../runtime/stdlib/) (with `@vjp(...)`
-custom pullbacks where needed). At build time `stdlib_mir.inc` embeds separate Portable MIR programs per
-stdlib function alongside their required helpers; at model compile time
-StanLIR decodes only the functions a model calls, lowers, prunes `Stage::Data` `propto`
-terms, optimizes, and JIT-compiles them natively (or to WASM SIMD128).
-Specialized C++ kernels remain only for operations that need external libraries
-or custom numerical routines (ODE/DAE/algebra solvers, fused GLMs, and special
-CDFs). See [the contributor guide](hacking.md) for details.
-
 ## Reproducing
 
 `python3 tools/coverage_summary.py` prints the name-metric summary:
@@ -217,3 +199,11 @@ To run a differential conformance slice after `tools/dev_setup.sh --conformance`
 A sliced run reports `partial_run`, which is not a failure. See the
 [conformance harness README](../harnesses/conformance/README.md) for setup,
 artifacts, and snapshot updates.
+
+## How functions enter the runtime
+
+Most probability functions, distribution functions, and math helpers live as
+plain Stan code in [`runtime/stdlib/`](../runtime/stdlib/) and are compiled
+lazily on demand when a model calls them; specialized C++ kernels remain only
+for solvers, fused GLMs, and special CDFs. Contributors adding or modifying
+functions should see [the contributor guide](hacking.md).
