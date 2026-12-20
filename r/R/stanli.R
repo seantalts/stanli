@@ -1257,26 +1257,7 @@ split_inv_metric <- function(flat, metric, chains, n) {
 .pathfinder_init_options <- function(x) {
   if (!is.list(x))
     stop("pathfinder_init must be a named list of options", call. = FALSE)
-  defaults <- list(num_iterations = 1000L, num_elbo_draws = 25L,
-                   history_size = 5L, init_radius = 2)
-  if (length(x) > 0L) {
-    if (is.null(names(x)) || any(!nzchar(names(x))) || anyDuplicated(names(x)))
-      stop("pathfinder_init must be a named list of options", call. = FALSE)
-    unknown <- setdiff(names(x), names(defaults))
-    if (length(unknown) > 0L)
-      stop("unknown pathfinder_init option", if (length(unknown) > 1L) "s" else "",
-           ": ", paste(unknown, collapse = ", "), call. = FALSE)
-  }
-  out <- utils::modifyList(defaults, x)
-  for (name in c("num_iterations", "num_elbo_draws", "history_size")) {
-    out[[name]] <- check_integer(
-      out[[name]], name, min = 1L,
-      msg = paste0("pathfinder_init ", name, " must be a positive integer"))
-  }
-  out$init_radius <- check_number(
-    out$init_radius, "init_radius", min = 0,
-    msg = "pathfinder_init init_radius must be finite and nonnegative")
-  out
+  .Call("stanli_r_pathfinder_init_options", x)
 }
 
 check_pathfinder_init <- function(init, pathfinder_init) {

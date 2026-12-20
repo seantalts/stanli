@@ -323,6 +323,12 @@ test_that("a latent argument wins over annotations and bad names are refused", {
   expect_error(laplace_whiten(m, latent = c("a", "a")), "twice")
   plain <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }")
   expect_error(laplace_whiten(plain), "@latent")
+  tuple_tp <- stanli_model(code = "
+    parameters { real x; }
+    transformed parameters { tuple(real, real) tp = (x, x + 1); }
+    model { x ~ std_normal(); }")
+  expect_error(laplace_whiten(tuple_tp, latent = "tp"),
+               "transformed parameter")
 })
 
 test_that("probe and dense patterns give the same whitening", {

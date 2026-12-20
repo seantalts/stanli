@@ -147,28 +147,7 @@ parameter_annotations <- function(model) {
 # ---- builder ----------------------------------------------------------------
 
 lw_latent_index <- function(model, latent) {
-  if (!is.character(latent) || !length(latent) || anyNA(latent))
-    stop("latent must be a character vector of parameter names",
-         call. = FALSE)
-  if (anyDuplicated(latent))
-    stop("latent names '", latent[anyDuplicated(latent)], "' twice",
-         call. = FALSE)
-  blocks <- .Call("stanli_r_param_blocks", model$ptr)
-  if (!length(blocks$name))
-    stop("this model is already whitened; build the whitened model from the ",
-         "original one", call. = FALSE)
-  stop_at <- cumsum(blocks$size)
-  start <- stop_at - blocks$size + 1L
-  for (name in latent) {
-    if (name %in% blocks$name) next
-    what <- if (name %in% column_base(model$columns))
-      "is a transformed parameter or generated quantity, not a parameter"
-    else "is not a parameter of this model (data and undeclared names are not parameters)"
-    stop("latent '", name, "' ", what, "; the parameters are ",
-         paste0("'", blocks$name, "'", collapse = ", "), call. = FALSE)
-  }
-  k <- match(latent, blocks$name)
-  sort(unlist(lapply(k, function(i) seq.int(start[i], length.out = blocks$size[i]))))
+  .Call("stanli_r_resolve_latent_indices", model$ptr, latent)
 }
 
 lw_check_seed <- function(seed) {
@@ -263,16 +242,7 @@ laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
   repair <- match.arg(repair)
   hessian <- match.arg(hessian)
   pattern <- match.arg(pattern)
-  if (is.null(clip)) clip <- if (repair == "clip") 1e-3 else 1e-8
-  if (is.null(latent)) {
-    notes <- parameter_annotations(model)
-    latent <- names(notes)[vapply(notes, function(a) "latent" %in% a,
-                                  logical(1))]
-    if (!length(latent))
-      stop("no parameter is annotated @latent; pass latent = c(...) or ",
-           "declare the random effects with @latent, for example ",
-           "'@latent vector[J] a;'", call. = FALSE)
-  }
+  if (is.null(clip)) clip <- -1
   t0 <- proc.time()[["elapsed"]]
   seed <- lw_check_seed(seed)
   # The run seed can change the parameter sizes (transformed data RNG), so

@@ -92,6 +92,10 @@ class stanli_optimize_opts(ctypes.Structure):
     """Mirrors stanli_optimize_opts in stanli/capi.h."""
 
 
+class stanli_pathfinder_init_opts(ctypes.Structure):
+    """Mirrors stanli_pathfinder_init_opts in stanli/capi.h."""
+
+
 class stanli_fixed_param_opts(ctypes.Structure):
     """Mirrors stanli_fixed_param_opts in stanli/capi.h."""
 
@@ -234,6 +238,13 @@ stanli_optimize_opts._fields_ = [
     ("init", ctypes.POINTER(ctypes.c_double)),
 ]
 
+stanli_pathfinder_init_opts._fields_ = [
+    ("num_iterations", ctypes.c_int),
+    ("num_elbo_draws", ctypes.c_int),
+    ("history_size", ctypes.c_int),
+    ("init_radius", ctypes.c_double),
+]
+
 stanli_fixed_param_opts._fields_ = [
     ("seed", ctypes.c_uint32),
     ("chains", ctypes.c_int),
@@ -320,6 +331,7 @@ STRUCTS = {
     "stanli_sample_report": stanli_sample_report,
     "stanli_metric_opts": stanli_metric_opts,
     "stanli_optimize_opts": stanli_optimize_opts,
+    "stanli_pathfinder_init_opts": stanli_pathfinder_init_opts,
     "stanli_fixed_param_opts": stanli_fixed_param_opts,
     "stanli_laplace_opts": stanli_laplace_opts,
     "stanli_pathfinder_opts": stanli_pathfinder_opts,
@@ -497,6 +509,11 @@ PROTOTYPES = {
     "stanli_laplace_whiten_opts_init": (None, [
         ctypes.POINTER(stanli_laplace_whiten_opts),
     ]),
+    "stanli_resolve_latent_indices": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.c_int64, ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_laplace_whiten": (ctypes.c_void_p, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
         ctypes.POINTER(ctypes.c_int64),
@@ -655,6 +672,13 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_double), stanli_path_cb, ctypes.c_void_p,
         stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
         ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_pathfinder_init_opts_init": (None, [
+        ctypes.POINTER(stanli_pathfinder_init_opts),
+    ]),
+    "stanli_pathfinder_init_opts_check": (ctypes.c_int, [
+        ctypes.POINTER(stanli_pathfinder_init_opts), ctypes.c_char_p,
+        ctypes.c_size_t,
     ]),
     "stanli_pathfinder_inits": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,

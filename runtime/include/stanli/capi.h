@@ -623,8 +623,22 @@ typedef struct {
   int keep_precision; /* keep Q (repaired) for stanli_whitening_get_precision */
 } stanli_laplace_whiten_opts;
 /* seed 1, max_outer 60, inner_iter 2000, tolerances 1e-6, REPAIR_ABS, clip
- * 1e-8 (the conventional clip for REPAIR_CLIP is 1e-3), the rest 0. */
+ * 1e-8 (the conventional clip for REPAIR_CLIP is 1e-3), the rest 0. In
+ * stanli_laplace_whiten, a negative clip selects the repair-dependent default
+ * (1e-3 for STANLI_WHITEN_REPAIR_CLIP, 1e-8 otherwise). */
 void stanli_laplace_whiten_opts_init(stanli_laplace_whiten_opts* o);
+
+/* Resolves parameter names (or `@latent`-annotated parameters when n_names is
+ * 0) to sorted 0-based indices into the model's unconstrained vector. Rejects
+ * already-whitened models, duplicate names, missing `@latent` annotations, and
+ * non-parameters (distinguishing transformed parameters and generated
+ * quantities, including tuple slots such as `tp:1`, from data/undeclared
+ * names). `out_idx` may be null to validate and query `*out_len`; otherwise it
+ * must hold at least `stanli_n_unconstrained(m)` entries. Returns 0 on success
+ * or nonzero with a message in `err`. */
+int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
+                                  const char* const* names, int64_t* out_idx,
+                                  int64_t* out_len, char* err, size_t err_len);
 
 /* Runs the builder from the unconstrained q_start[n], with latent[n_latent]
  * the increasing 0-based index of u. A null opts means the defaults.
@@ -1198,6 +1212,19 @@ int stanli_run_pathfinder_values_with_poll(
     stanli_path_cb cb, void* user, stanli_sample_poll_cb poll, void* poll_user,
     int* interrupted, char* err, size_t err_len);
 
+/* Options for single-path Pathfinder initialization of NUTS/WALNUTS chains.
+ * Defaults come from stanli::PathfinderConfig (1000, 25, 5, 2.0). */
+typedef struct {
+  int num_iterations;
+  int num_elbo_draws;
+  int history_size;
+  double init_radius;
+} stanli_pathfinder_init_opts;
+void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o);
+/* Returns 0 when valid, or 1 with a diagnostic message in `err`. */
+int stanli_pathfinder_init_opts_check(const stanli_pathfinder_init_opts* o,
+                                      char* err, size_t err_len);
+
 /* Generate one unconstrained NUTS starting point per chain from a single-path
  * Pathfinder approximation. `inits` receives chains * n_unconstrained
  * doubles in chain-major order, ready for stanli_sample_opts::inits. The
@@ -1206,9 +1233,10 @@ int stanli_run_pathfinder_values_with_poll(
  * Pathfinder performs no PSIS resampling.
  *
  * The four tunables are the deliberately small initialization surface. Pass
- * CmdStan defaults (1000, 25, 5, 2) unless the host's dedicated Pathfinder
- * options object overrides them. `cb`, when non-null, observes the L-BFGS
- * path and can provide initialization progress in an interactive caller. */
+ * CmdStan defaults (from stanli_pathfinder_init_opts_init) unless the host's
+ * dedicated Pathfinder options object overrides them. `cb`, when non-null,
+ * observes the L-BFGS path and can provide initialization progress in an
+ * interactive caller. */
 int stanli_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
                             int chains, int num_iterations, int num_elbo_draws,
                             int history_size, double init_radius, double* inits,

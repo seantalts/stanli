@@ -31,9 +31,11 @@ extern SEXP stanli_r_model_whiten(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP,
                                   SEXP, SEXP);
 extern SEXP stanli_r_param_blocks(SEXP);
 extern SEXP stanli_r_parameter_annotations(SEXP);
+extern SEXP stanli_r_resolve_latent_indices(SEXP, SEXP);
 extern SEXP stanli_r_laplace_whiten(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_unconstrain_inits(SEXP, SEXP);
 extern SEXP stanli_r_unconstrain_inits_partial(SEXP, SEXP, SEXP);
+extern SEXP stanli_r_pathfinder_init_options(SEXP);
 extern SEXP stanli_r_pathfinder_inits(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_pathfinder_mean(SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_check_sample_options(SEXP);
@@ -84,10 +86,14 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_param_blocks", (DL_FUNC)&stanli_r_param_blocks, 1},
     {"stanli_r_parameter_annotations", (DL_FUNC)&stanli_r_parameter_annotations,
      1},
+    {"stanli_r_resolve_latent_indices",
+     (DL_FUNC)&stanli_r_resolve_latent_indices, 2},
     {"stanli_r_laplace_whiten", (DL_FUNC)&stanli_r_laplace_whiten, 4},
     {"stanli_r_unconstrain_inits", (DL_FUNC)&stanli_r_unconstrain_inits, 2},
     {"stanli_r_unconstrain_inits_partial",
      (DL_FUNC)&stanli_r_unconstrain_inits_partial, 3},
+    {"stanli_r_pathfinder_init_options",
+     (DL_FUNC)&stanli_r_pathfinder_init_options, 1},
     {"stanli_r_pathfinder_inits", (DL_FUNC)&stanli_r_pathfinder_inits, 5},
     {"stanli_r_pathfinder_mean", (DL_FUNC)&stanli_r_pathfinder_mean, 4},
     {"stanli_r_check_sample_options", (DL_FUNC)&stanli_r_check_sample_options,

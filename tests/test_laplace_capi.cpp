@@ -288,7 +288,7 @@ void test_saddle_repairs() {
   Built abs, clip;
   build(abs, m, start, latent, o);
   o.repair = STANLI_WHITEN_REPAIR_CLIP;
-  o.clip = 1e-3;
+  o.clip = -1.0;  // selects canonical clip default (1e-3)
   build(clip, m, start, latent, o);
   expect_true("abs built: " + abs.error, abs.r != nullptr);
   expect_true("clip built: " + clip.error, clip.r != nullptr);
@@ -525,6 +525,43 @@ void test_pathfinder_mean() {
   }
 }
 
+void test_resolve_latent_indices() {
+  stanli_model* m = from_stan(
+      "parameters { real x; vector[2] y; }\n"
+      "transformed parameters { tuple(real, real) tp = (x, x + 1); }\n"
+      "model { x ~ std_normal(); y ~ std_normal(); }\n",
+      "{}");
+  if (!m) return;
+  std::vector<int64_t> idx(3);
+  int64_t len = 0;
+  char err[1024] = "";
+  const char* names[] = {"y"};
+  expect_true("resolve_latent_indices resolves vector block",
+              stanli_resolve_latent_indices(m, 1, names, idx.data(), &len, err,
+                                            sizeof err) == 0 &&
+                  len == 2 && idx[0] == 1 && idx[1] == 2);
+  const char* tp_names[] = {"tp"};
+  err[0] = '\0';
+  expect_true(
+      "resolve_latent_indices classifies tuple TP as transformed "
+      "parameter",
+      stanli_resolve_latent_indices(m, 1, tp_names, idx.data(), &len, err,
+                                    sizeof err) != 0 &&
+          std::string(err).find("transformed parameter") != std::string::npos);
+  const char* dup_names[] = {"x", "x"};
+  err[0] = '\0';
+  expect_true("resolve_latent_indices rejects duplicate",
+              stanli_resolve_latent_indices(m, 2, dup_names, idx.data(), &len,
+                                            err, sizeof err) != 0 &&
+                  std::string(err).find("twice") != std::string::npos);
+  err[0] = '\0';
+  expect_true("resolve_latent_indices reports missing @latent",
+              stanli_resolve_latent_indices(m, 0, nullptr, nullptr, &len, err,
+                                            sizeof err) != 0 &&
+                  std::string(err).find("@latent") != std::string::npos);
+  stanli_model_free(m);
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +570,7 @@ int main() {
   test_saddle_repairs();
   test_iteration_limit_warnings();
   test_pathfinder_mean();
+  test_resolve_latent_indices();
   test_brms_probe_equals_dense("s2_mm", {"z_1"});
   test_brms_probe_equals_dense("sw_re_slope", {"z_1"});
   test_brms_probe_equals_dense("i319_pois_re", {"z_1"});

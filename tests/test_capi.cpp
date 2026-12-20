@@ -750,6 +750,29 @@ void expect_pathfinder() {
   expect_true("C API Pathfinder init rejects invalid settings",
               invalid != 0 &&
                   std::string(err).find("init_radius") != std::string::npos);
+
+  stanli_pathfinder_init_opts pf_init;
+  stanli_pathfinder_init_opts_init(&pf_init);
+  expect_true("C API Pathfinder init opts defaults match CmdStan",
+              pf_init.num_iterations == 1000 && pf_init.num_elbo_draws == 25 &&
+                  pf_init.history_size == 5 && pf_init.init_radius == 2.0);
+  err[0] = '\0';
+  expect_true(
+      "C API Pathfinder init opts default passes check",
+      stanli_pathfinder_init_opts_check(&pf_init, err, sizeof err) == 0);
+  pf_init.num_iterations = 0;
+  err[0] = '\0';
+  expect_true(
+      "C API Pathfinder init opts rejects num_iterations < 1",
+      stanli_pathfinder_init_opts_check(&pf_init, err, sizeof err) != 0 &&
+          std::string(err).find("num_iterations") != std::string::npos);
+  stanli_pathfinder_init_opts_init(&pf_init);
+  pf_init.init_radius = -1.0;
+  err[0] = '\0';
+  expect_true(
+      "C API Pathfinder init opts rejects negative init_radius",
+      stanli_pathfinder_init_opts_check(&pf_init, err, sizeof err) != 0 &&
+          std::string(err).find("init_radius") != std::string::npos);
   stanli_model_free(model);
 }
 

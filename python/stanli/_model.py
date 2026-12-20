@@ -6,6 +6,7 @@ import functools
 import inspect
 import math
 import numbers
+import operator
 import os
 import pathlib
 import threading
@@ -71,41 +72,54 @@ from ._variables import _variable_columns, _variables_from_shapes
 _byref = ctypes.byref
 _c_double_from_buffer = ctypes.c_double.from_buffer
 
-_PATHFINDER_INIT_DEFAULTS = {
-    "num_iterations": 1000,
-    "num_elbo_draws": 25,
-    "history_size": 5,
-    "init_radius": 2.0,
-}
+_PathfinderInitOpts = _abi.stanli_pathfinder_init_opts
+_PATHFINDER_INIT_INT_KEYS = (
+    "num_iterations", "num_elbo_draws", "history_size")
+_PATHFINDER_INIT_KEYS = _PATHFINDER_INIT_INT_KEYS + ("init_radius",)
 
 
 def _pathfinder_init_options(value):
     """Validate the small, deliberately separate Pathfinder-init surface."""
     if not isinstance(value, Mapping):
         raise TypeError("pathfinder_init must be a mapping of options")
-    unknown = set(value) - set(_PATHFINDER_INIT_DEFAULTS)
+    unknown = set(value) - set(_PATHFINDER_INIT_KEYS)
     if unknown:
         raise ValueError(
-            "unknown pathfinder_init option" + ("s" if len(unknown) > 1 else "")
+            "unknown pathfinder_init option"
+            + ("s" if len(unknown) > 1 else "")
             + ": " + ", ".join(sorted(map(str, unknown))))
-    out = dict(_PATHFINDER_INIT_DEFAULTS)
-    out.update(value)
-    for name in ("num_iterations", "num_elbo_draws", "history_size"):
-        out[name] = _bounded_c_int(f"pathfinder_init {name}", out[name],
-                                   minimum=1)
-    radius = out["init_radius"]
-    if isinstance(radius, (bool, np.bool_)):
-        raise TypeError("pathfinder_init init_radius must be nonnegative")
-    try:
-        radius = float(radius)
-    except (TypeError, ValueError):
-        raise TypeError(
-            "pathfinder_init init_radius must be nonnegative") from None
-    if not math.isfinite(radius) or radius < 0:
-        raise ValueError(
-            "pathfinder_init init_radius must be finite and nonnegative")
-    out["init_radius"] = radius
-    return out
+    opts = _PathfinderInitOpts()
+    _lib.stanli_pathfinder_init_opts_init(_byref(opts))
+    for name in _PATHFINDER_INIT_INT_KEYS:
+        if name in value:
+            raw = value[name]
+            if isinstance(raw, (bool, np.bool_)):
+                raise TypeError(
+                    f"pathfinder_init {name} must be a positive integer")
+            try:
+                v = operator.index(raw)
+            except TypeError:
+                raise TypeError(
+                    f"pathfinder_init {name} must be a positive integer"
+                ) from None
+            if v < -2147483648 or v > 2147483647:
+                raise OverflowError(
+                    f"pathfinder_init {name} does not fit in a C int")
+            setattr(opts, name, v)
+    if "init_radius" in value:
+        radius = value["init_radius"]
+        if isinstance(radius, (bool, np.bool_)):
+            raise TypeError("pathfinder_init init_radius must be nonnegative")
+        try:
+            radius = float(radius)
+        except (TypeError, ValueError):
+            raise TypeError(
+                "pathfinder_init init_radius must be nonnegative") from None
+        opts.init_radius = radius
+    err = ctypes.create_string_buffer(256)
+    if _lib.stanli_pathfinder_init_opts_check(_byref(opts), err, len(err)):
+        raise ValueError("pathfinder_init: " + err.value.decode())
+    return {name: getattr(opts, name) for name in _PATHFINDER_INIT_KEYS}
 
 
 def _reject_named_start(name, value):
@@ -1282,22 +1296,13 @@ class Model:
         if pathfinder_init is not None:
             raise ValueError(
                 "pathfinder_init does not apply with fixed_param=True")
-        warmup = _int_arg("warmup", warmup)
-        if warmup < 0:
-            raise ValueError("warmup must be >= 0")
-        delta = _real_arg("delta", delta)
-        if not (0.0 < delta < 1.0):
-            raise ValueError("delta must be between 0 and 1")
-        max_depth = _int_arg("max_depth", max_depth)
-        if max_depth < 1:
-            raise ValueError("max_depth must be >= 1")
         if parallel_chains is not None:
             if _int_arg("parallel_chains", parallel_chains) < 1:
                 raise ValueError("parallel_chains must be an integer >= 1")
         # warmup=0 is CmdStan's idiom for a run without warmup, so it
         # passes alongside the default.
         if any(_non_default(given[name], _SAMPLE_DEFAULTS[name])
-               and not (name == "warmup" and warmup == 0)
+               and not (name == "warmup" and _int_arg("warmup", warmup) == 0)
                for name in _NUTS_ONLY):
             raise ValueError(
                 "warmup, delta, max_depth, metric, inv_metric, step_size, "

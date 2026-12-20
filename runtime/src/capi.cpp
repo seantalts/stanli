@@ -1572,6 +1572,97 @@ void stanli_laplace_whiten_opts_init(stanli_laplace_whiten_opts* o) {
   o->keep_precision = 0;
 }
 
+int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
+                                  const char* const* names, int64_t* out_idx,
+                                  int64_t* out_len, char* err, size_t err_len) {
+  if (out_len != nullptr) *out_len = 0;
+  try {
+    if (m == nullptr) throw std::invalid_argument("null model");
+    if (n_names < 0) throw std::invalid_argument("n_names must be >= 0");
+    if (n_names > 0 && names == nullptr)
+      throw std::invalid_argument("names must not be null when n_names > 0");
+    if (m->whiten)
+      throw std::invalid_argument(
+          "this model is already whitened; build the whitened model from the "
+          "original one");
+
+    std::vector<std::string> requested;
+    if (n_names == 0) {
+      for (const Variable& v : m->con_vars) {
+        if (std::find(v.annotations.begin(), v.annotations.end(), "latent") !=
+            v.annotations.end()) {
+          requested.push_back(v.name);
+        }
+      }
+      if (requested.empty())
+        throw std::invalid_argument(
+            "no parameter is annotated @latent; pass latent=... or declare the "
+            "random effects with @latent, for example '@latent vector[J] a;'");
+    } else {
+      requested.reserve((size_t)n_names);
+      for (int64_t i = 0; i < n_names; ++i) {
+        if (names[i] == nullptr || names[i][0] == '\0')
+          throw std::invalid_argument(
+              "latent names must be non-empty parameter names");
+        requested.emplace_back(names[i]);
+      }
+    }
+
+    std::set<std::string> seen;
+    for (const std::string& name : requested) {
+      if (!seen.insert(name).second)
+        throw std::invalid_argument("latent names '" + name + "' twice");
+    }
+
+    std::map<std::string, std::pair<int64_t, int64_t>> blocks;
+    std::string param_list;
+    int64_t offset = 0;
+    for (size_t i = 0; i < m->cm.unc_params.size(); ++i) {
+      const auto& b = m->cm.unc_params[i];
+      blocks[b.name] = {offset, b.len};
+      offset += b.len;
+      if (!param_list.empty()) param_list += ", ";
+      param_list += "'" + b.name + "'";
+    }
+
+    const std::vector<Variable>& out_vars =
+        m->wa_n > 0 ? m->wa_vars : m->con_vars;
+    std::set<std::string> output_bases;
+    for (const Variable& v : out_vars) {
+      const size_t cut = v.name.find_first_of("[.:");
+      output_bases.insert(cut == std::string::npos ? v.name
+                                                   : v.name.substr(0, cut));
+    }
+
+    std::vector<int64_t> idx;
+    for (const std::string& name : requested) {
+      auto it = blocks.find(name);
+      if (it == blocks.end()) {
+        const bool is_output = output_bases.count(name) > 0;
+        const char* what =
+            is_output
+                ? "is a transformed parameter or generated quantity, not a "
+                  "parameter"
+                : "is not a parameter of this model (data and undeclared names "
+                  "are not parameters)";
+        throw std::invalid_argument("latent '" + name + "' " + what +
+                                    "; the parameters are " + param_list);
+      }
+      const int64_t start = it->second.first;
+      const int64_t len = it->second.second;
+      for (int64_t k = 0; k < len; ++k) idx.push_back(start + k);
+    }
+    std::sort(idx.begin(), idx.end());
+    if (out_len != nullptr) *out_len = (int64_t)idx.size();
+    if (out_idx != nullptr && !idx.empty())
+      std::copy(idx.begin(), idx.end(), out_idx);
+    return 0;
+  } catch (const std::exception& e) {
+    put_err(err, err_len, e.what());
+    return 1;
+  }
+}
+
 stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
                                         int64_t n_latent, const int64_t* latent,
                                         const stanli_laplace_whiten_opts* opts,
@@ -1590,11 +1681,13 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
     Rules rules;
     rules.at_least("max_outer", o.max_outer, 0);
     rules.at_least("inner_iter", o.inner_iter, 1);
-    rules.require(o.pattern_tolerance >= 0 && o.threshold >= 0 && o.clip >= 0,
-                  "pattern_tolerance, threshold and clip must be >= 0");
     rules.require(o.repair >= STANLI_WHITEN_REPAIR_ABS &&
                       o.repair <= STANLI_WHITEN_REPAIR_CLIP,
                   "repair must be a stanli_whiten_repair");
+    if (o.clip < 0)
+      o.clip = o.repair == STANLI_WHITEN_REPAIR_CLIP ? 1e-3 : 1e-8;
+    rules.require(o.pattern_tolerance >= 0 && o.threshold >= 0 && o.clip >= 0,
+                  "pattern_tolerance, threshold and clip must be >= 0");
     rules.require(n_latent >= 1, "the latent index needs at least one entry");
     if (!rules.ok()) throw std::invalid_argument(rules.problem());
     const int64_t n = m->ex->n_params();
@@ -2314,6 +2407,29 @@ int stanli_run_pathfinder_values_with_poll(
                              interrupted, err, err_len);
 }
 
+void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o) {
+  if (o == nullptr) return;
+  const stanli::PathfinderConfig d;
+  o->num_iterations = d.num_iterations;
+  o->num_elbo_draws = d.num_elbo_draws;
+  o->history_size = d.history_size;
+  o->init_radius = d.init_radius;
+}
+
+int stanli_pathfinder_init_opts_check(const stanli_pathfinder_init_opts* o,
+                                      char* err, size_t err_len) {
+  Rules rules;
+  if (o == nullptr) {
+    put_err(err, err_len, "null pathfinder init options");
+    return 1;
+  }
+  rules.at_least("num_iterations", o->num_iterations, 1);
+  rules.at_least("num_elbo_draws", o->num_elbo_draws, 1);
+  rules.at_least("history_size", o->history_size, 1);
+  rules.init_radius(o->init_radius);
+  return rules.report(err, err_len);
+}
+
 int stanli_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
                             int chains, int num_iterations, int num_elbo_draws,
                             int history_size, double init_radius, double* inits,
@@ -2338,11 +2454,13 @@ int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
     Rules rules;
     rules.at_least("chains", chains, 1);
     rules.chain_ids(chain_id, 1);
-    rules.at_least("num_iterations", num_iterations, 1);
-    rules.at_least("num_elbo_draws", num_elbo_draws, 1);
-    rules.at_least("history_size", history_size, 1);
-    rules.init_radius(init_radius);
     if (!rules.ok()) throw std::invalid_argument(rules.problem());
+    stanli_pathfinder_init_opts init_opts{num_iterations, num_elbo_draws,
+                                          history_size, init_radius};
+    char opt_err[256] = "";
+    if (stanli_pathfinder_init_opts_check(&init_opts, opt_err,
+                                          sizeof opt_err) != 0)
+      throw std::invalid_argument(opt_err);
 
     stanli::PathfinderConfig cfg;
     cfg.seed = seed;
@@ -3640,6 +3758,10 @@ const stanli_field_layout kFieldLayouts[] = {
     STANLI_FIELD(stanli_laplace_whiten_opts, dense_pattern),
     STANLI_FIELD(stanli_laplace_whiten_opts, dense_hessian),
     STANLI_FIELD(stanli_laplace_whiten_opts, keep_precision),
+    STANLI_FIELD(stanli_pathfinder_init_opts, num_iterations),
+    STANLI_FIELD(stanli_pathfinder_init_opts, num_elbo_draws),
+    STANLI_FIELD(stanli_pathfinder_init_opts, history_size),
+    STANLI_FIELD(stanli_pathfinder_init_opts, init_radius),
     STANLI_FIELD(stanli_whitening_report, n),
     STANLI_FIELD(stanli_whitening_report, n_latent),
     STANLI_FIELD(stanli_whitening_report, n_theta),

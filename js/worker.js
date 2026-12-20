@@ -258,6 +258,26 @@ function samplePathfinder(M, model, req, samples, width, cancel, errPtr,
 function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
   const opts = req.pathfinderInit;
   return withWasmScope(M, (scope) => {
+    const po = structLayout(M, "stanli_pathfinder_init_opts");
+    const optsPtr = scope.alloc(po.size);
+    M._stanli_pathfinder_init_opts_init(optsPtr);
+    const i32 = (field, v) =>
+      new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields[field], 1)[0] = v;
+    const getI32 = (field) =>
+      new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields[field], 1)[0];
+    if ("numIterations" in opts) i32("num_iterations", opts.numIterations);
+    if ("numElboDraws" in opts) i32("num_elbo_draws", opts.numElboDraws);
+    if ("historySize" in opts) i32("history_size", opts.historySize);
+    if ("initRadius" in opts)
+      new Float64Array(M.HEAPF64.buffer,
+                       optsPtr + po.fields.init_radius, 1)[0] = opts.initRadius;
+    if (M._stanli_pathfinder_init_opts_check(optsPtr, errPtr, errLen) !== 0)
+      throw new RangeError("pathfinderInit: " + M.UTF8ToString(errPtr));
+    const numIterations = getI32("num_iterations");
+    const numElboDraws = getI32("num_elbo_draws");
+    const historySize = getI32("history_size");
+    const initRadius = new Float64Array(
+        M.HEAPF64.buffer, optsPtr + po.fields.init_radius, 1)[0];
     const cbPtr = scope.addFn((iter, lp) => {
       if (req.live && !cancel.isCancelled())
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
@@ -265,8 +285,8 @@ function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
     const { rc, interrupted } = withPoll(
         M, scope, cancel, (pollPtr, interruptedPtr) =>
             M._stanli_pathfinder_inits_with_poll(
-                model, req.seed >>> 0, chainIdOf(req), 1, opts.numIterations,
-                opts.numElboDraws, opts.historySize, opts.initRadius, initPtr,
+                model, req.seed >>> 0, chainIdOf(req), 1, numIterations,
+                numElboDraws, historySize, initRadius, initPtr,
                 cbPtr, 0, pollPtr, 0, interruptedPtr, errPtr, errLen));
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
