@@ -319,90 +319,55 @@ const MicroKernels* get_kernels() noexcept {
 }
 
 // ---- Packing routines ------------------------------------------------------
-// Pack an m x k panel of op(A) into column-major micro-panels of width mr.
-// Layout for micro-panel ic0: for p in [0, k): mr consecutive doubles.
-void pack_a(bool trans_a, int64_t m, int64_t k, const double* a, int64_t lda,
-            int64_t mr, double* dst) {
-  for (int64_t i = 0; i < m; i += mr) {
-    const int64_t ib = std::min(mr, m - i);
+// Pack a dim x k panel (or k x dim panel) into micro-panels of width `panel`.
+// Layout for micro-panel starting at i0: for p in [0, k): `panel` consecutive
+// doubles. When `col_contiguous` is true, src[i + p*ld] is contiguous along i;
+// otherwise src[p + i*ld] is contiguous along p.
+void pack_panel(bool col_contiguous, int64_t dim, int64_t k, const double* src,
+                int64_t ld, int64_t panel, double* dst) {
+  for (int64_t i = 0; i < dim; i += panel) {
+    const int64_t ib = std::min(panel, dim - i);
     double* out = dst + i * k;
-    if (!trans_a) {
-      if (ib == mr) {
+    if (col_contiguous) {
+      if (ib == panel) {
         for (int64_t p = 0; p < k; ++p) {
-          const double* col = a + i + p * lda;
-          std::memcpy(out, col, static_cast<size_t>(mr) * sizeof(double));
-          out += mr;
+          std::memcpy(out, src + i + p * ld,
+                      static_cast<size_t>(panel) * sizeof(double));
+          out += panel;
         }
       } else {
         for (int64_t p = 0; p < k; ++p) {
-          const double* col = a + i + p * lda;
-          std::memcpy(out, col, static_cast<size_t>(ib) * sizeof(double));
+          std::memcpy(out, src + i + p * ld,
+                      static_cast<size_t>(ib) * sizeof(double));
           std::memset(out + ib, 0,
-                      static_cast<size_t>(mr - ib) * sizeof(double));
-          out += mr;
+                      static_cast<size_t>(panel - ib) * sizeof(double));
+          out += panel;
         }
       }
     } else {
-      // op(A) = A^T: op(A)[i+r, p] = A[p, i+r].
-      // Tile over r and p so reads along columns of A stay cache-friendly.
+      // Tile over r and p so reads along columns of src stay cache-friendly.
       for (int64_t r = 0; r < ib; ++r) {
-        const double* col = a + (i + r) * lda;
+        const double* col = src + (i + r) * ld;
         double* dst_r = out + r;
         for (int64_t p = 0; p < k; ++p) {
-          dst_r[p * mr] = col[p];
+          dst_r[p * panel] = col[p];
         }
       }
-      if (ib < mr) {
+      if (ib < panel) {
         for (int64_t p = 0; p < k; ++p) {
-          std::memset(out + p * mr + ib, 0,
-                      static_cast<size_t>(mr - ib) * sizeof(double));
+          std::memset(out + p * panel + ib, 0,
+                      static_cast<size_t>(panel - ib) * sizeof(double));
         }
       }
     }
   }
 }
 
-// Pack a k x n panel of op(B) into row-major micro-panels of width nr.
-// Layout for micro-panel jc0: for p in [0, k): nr consecutive doubles.
-void pack_b(bool trans_b, int64_t k, int64_t n, const double* b, int64_t ldb,
-            int64_t nr, double* dst) {
-  for (int64_t j = 0; j < n; j += nr) {
-    const int64_t jb = std::min(nr, n - j);
-    double* out = dst + j * k;
-    if (trans_b) {
-      // op(B) = B^T: op(B)[p, j+c] = B[j+c, p] (contiguous down column p of B).
-      if (jb == nr) {
-        for (int64_t p = 0; p < k; ++p) {
-          const double* col = b + j + p * ldb;
-          std::memcpy(out, col, static_cast<size_t>(nr) * sizeof(double));
-          out += nr;
-        }
-      } else {
-        for (int64_t p = 0; p < k; ++p) {
-          const double* col = b + j + p * ldb;
-          std::memcpy(out, col, static_cast<size_t>(jb) * sizeof(double));
-          std::memset(out + jb, 0,
-                      static_cast<size_t>(nr - jb) * sizeof(double));
-          out += nr;
-        }
-      }
-    } else {
-      // op(B) = B: op(B)[p, j+c] = B[p, j+c] (contiguous down column j+c of B).
-      for (int64_t c = 0; c < jb; ++c) {
-        const double* col = b + (j + c) * ldb;
-        double* dst_c = out + c;
-        for (int64_t p = 0; p < k; ++p) {
-          dst_c[p * nr] = col[p];
-        }
-      }
-      if (jb < nr) {
-        for (int64_t p = 0; p < k; ++p) {
-          std::memset(out + p * nr + jb, 0,
-                      static_cast<size_t>(nr - jb) * sizeof(double));
-        }
-      }
-    }
+bool has_nonzero_tau(const double* tau, int64_t count, int64_t stride = 1) {
+  for (int64_t i = 0; i < count; ++i) {
+    if (tau[i * stride] != 0.0) return true;
   }
+  return false;
 }
 
 void scale_matrix(int64_t m, int64_t n, double beta, double* c, int64_t ldc) {
@@ -481,13 +446,13 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
       const GebpFn micro = b_zero ? mk->beta0 : mk->betagen;
 
       const double* b_ptr = trans_b ? (b + jc + pc * ldb) : (b + pc + jc * ldb);
-      pack_b(trans_b, kc, nc, b_ptr, ldb, nr, b_pack);
+      pack_panel(trans_b, nc, kc, b_ptr, ldb, nr, b_pack);
 
       for (int64_t ic = 0; ic < m; ic += mc_max) {
         const int64_t mc = std::min(mc_max, m - ic);
         const double* a_ptr =
             trans_a ? (a + pc + ic * lda) : (a + ic + pc * lda);
-        pack_a(trans_a, mc, kc, a_ptr, lda, mr, a_pack);
+        pack_panel(!trans_a, mc, kc, a_ptr, lda, mr, a_pack);
 
         for (int64_t jr = 0; jr < nc; jr += nr) {
           const int64_t jb = std::min(nr, nc - jr);
@@ -802,12 +767,12 @@ void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
     const GebpFn micro = b_zero ? mk->beta0 : mk->betagen;
 
     const double* b_ptr = trans_b ? (a + pc * lda) : (a + pc);
-    pack_b(trans_b, kc, n, b_ptr, lda, nr, b_pack);
+    pack_panel(trans_b, n, kc, b_ptr, lda, nr, b_pack);
 
     for (int64_t ic = 0; ic < n; ic += mc_max) {
       const int64_t mc = std::min(mc_max, n - ic);
       const double* a_ptr = trans_a ? (a + pc + ic * lda) : (a + ic + pc * lda);
-      pack_a(trans_a, mc, kc, a_ptr, lda, mr, a_pack);
+      pack_panel(!trans_a, mc, kc, a_ptr, lda, mr, a_pack);
 
       for (int64_t jr = 0; jr < n; jr += nr) {
         const int64_t jb = std::min(nr, n - jr);
@@ -991,14 +956,7 @@ void larfb_left(const MicroKernels* mk, bool trans, int64_t rm, int64_t rn,
   // When every reflector in the block has tau == 0, T is identically zero and
   // the block reflector is the identity; skip the trailing GEMMs so an Inf in
   // C is never multiplied by 0 to produce NaN.
-  bool any_nonzero_tau = false;
-  for (int64_t j = 0; j < jb; ++j) {
-    if (t[j + j * ldt] != 0.0) {
-      any_nonzero_tau = true;
-      break;
-    }
-  }
-  if (!any_nonzero_tau) return;
+  if (!has_nonzero_tau(t, jb, ldt + 1)) return;
   // work is rn x jb column-major: W = C^T * V
   // Step 1: W = C1^T (copy jb x rn top of C transposed into rn x jb)
   for (int64_t col = 0; col < jb; ++col) {
@@ -1365,19 +1323,10 @@ int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) {
   for (int64_t j = 0; j < k_min; j += kNb) {
     const int64_t jb = std::min(kNb, k_min - j);
     geqr2(m - j, jb, a + j + j * lda, lda, tau + j);
-    if (j + jb < n) {
-      bool any_nonzero = false;
-      for (int64_t idx = 0; idx < jb; ++idx) {
-        if (tau[j + idx] != 0.0) {
-          any_nonzero = true;
-          break;
-        }
-      }
-      if (any_nonzero) {
-        larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
-        larfb_left(mk, /*trans=*/true, m - j, n - (j + jb), jb, a + j + j * lda,
-                   lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
-      }
+    if (j + jb < n && has_nonzero_tau(tau + j, jb)) {
+      larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      larfb_left(mk, /*trans=*/true, m - j, n - (j + jb), jb, a + j + j * lda,
+                 lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
     }
   }
   return 0;
@@ -1419,20 +1368,10 @@ int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
   const int64_t last_j = ((k - 1) / kNb) * kNb;
   for (int64_t j = last_j; j >= 0; j -= kNb) {
     const int64_t jb = std::min(kNb, k - j);
-    if (j + jb < n) {
-      bool any_nonzero = false;
-      for (int64_t idx = 0; idx < jb; ++idx) {
-        if (tau[j + idx] != 0.0) {
-          any_nonzero = true;
-          break;
-        }
-      }
-      if (any_nonzero) {
-        larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
-        larfb_left(mk, /*trans=*/false, m - j, n - (j + jb), jb,
-                   a + j + j * lda, lda, t_mat, jb, a + j + (j + jb) * lda, lda,
-                   work);
-      }
+    if (j + jb < n && has_nonzero_tau(tau + j, jb)) {
+      larft_forward(m - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      larfb_left(mk, /*trans=*/false, m - j, n - (j + jb), jb, a + j + j * lda,
+                 lda, t_mat, jb, a + j + (j + jb) * lda, lda, work);
     }
     org2r(m - j, jb, jb, a + j + j * lda, lda, tau + j);
     for (int64_t col = j; col < j + jb; ++col) {
