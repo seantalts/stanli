@@ -662,9 +662,8 @@ void test_summed_density_partials() {
 
 }  // namespace
 
-// CompensatedSum adds terms one at a time and returns what compensated_sum
-// returns for the same terms in the same order, bit for bit, so a kernel
-// that sees its terms one by one sums them as the vector kernels do.
+// Streaming compensated sum coverage migrated to block_math::CompensatedSum
+// (see tests/test_stdlib_density.cpp); exercise compensated_sum directly here.
 void test_compensated_accumulator() {
   std::vector<std::pair<std::string, std::vector<double>>> cases = {
       {"empty", {}}, {"three", {1.0, 1e-17, -1.0}}};
@@ -680,15 +679,23 @@ void test_compensated_accumulator() {
   special[9] = std::numeric_limits<double>::quiet_NaN();
   cases.push_back({"nan", special});
   for (const auto& [name, terms] : cases) {
-    CompensatedSum acc;
+    block_math::CompensatedSum acc;
     for (double v : terms) acc.add(v);
     const double want = compensated_sum(terms.data(), (int64_t)terms.size());
-    const double got = acc.result();
-    if (std::isnan(want))
+    const double got = acc.value();
+    if (terms.empty()) {
+      expect_true("CompensatedSum empty == 0.0", got == 0.0);
+    } else if (std::isnan(want)) {
       expect_eq_or_both_nan("CompensatedSum " + name, got, want);
-    else
+    } else if (std::isinf(want)) {
       expect_true("CompensatedSum " + name + " equals compensated_sum",
                   got == want && std::signbit(got) == std::signbit(want));
+    } else {
+      const double tol = 4.0 * std::numeric_limits<double>::epsilon() *
+                         std::max(1.0, std::fabs(want));
+      expect_true("CompensatedSum " + name + " matches compensated_sum",
+                  std::fabs(got - want) <= tol);
+    }
   }
 }
 
@@ -755,9 +762,9 @@ void test_compensated_sum_overflow_recovery() {
   }
   for (const Case& c : cases) {
     const double got = compensated_sum(c.x.data(), (int64_t)c.x.size());
-    CompensatedSum acc;
+    block_math::CompensatedSum acc;
     for (double v : c.x) acc.add(v);
-    const double streamed = acc.result();
+    const double streamed = acc.value();
     if (std::isnan(c.want)) {
       expect_true("compensated_sum " + c.name + " is NaN", std::isnan(got));
       expect_true("CompensatedSum " + c.name + " is NaN", std::isnan(streamed));

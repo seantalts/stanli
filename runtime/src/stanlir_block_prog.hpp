@@ -17,43 +17,17 @@
 namespace stanli {
 namespace ir {
 
-// A compensated addition of a kCompensated op (Knuth's two-sum): c gets the
-// rounded sum and e the exact rounding error, which a loop's fold adds to c
-// after its last trip. A sum that is no longer finite keeps e as it is, so
-// that the fold gives what a plain sum gives (an infinite c stays infinite
-// instead of picking up the NaN of inf - inf). Always inlined: GCC left
-// it out of line in the C++ JIT's copy of vm_adj_fma_fold, one call per
-// element, which made that loop 50% slower than the interpreter's copy.
+// A compensated addition of a kCompensated op (Knuth's two-sum): delegates to
+// block_math::two_sum_finite_into. Always inlined: GCC left it out of line in
+// the C++ JIT's copy of vm_adj_fma_fold, one call per element, which made that
+// loop 50% slower than the interpreter's copy.
 [[gnu::always_inline]] inline void fold_add(double& c, double x, double& e) {
-  const double s = c + x;
-  if (std::isfinite(s)) {
-    double err = two_sum_error(c, x, s);
-    if (!std::isfinite(err)) {
-      err = 2.0 * two_sum_error(0.5 * c, 0.5 * x, 0.5 * s);
-    }
-    e += err;
-  }
-  c = s;
+  two_sum_finite_into(c, x, e);
 }
 
 // Canonical 64-lane 4xF64X2 plain fadd tree reduction, matching the JIT's
 // block reduction bit for bit.
-inline double chunk_reduce_64_plain(const double* buf) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  double s[8] = {-0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0};
-  for (int k = 0; k < 64; k += 8) {
-    for (int j = 0; j < 8; ++j) s[j] += buf[k + j];
-  }
-  const double s02 = s[0] + s[2];
-  const double s13 = s[1] + s[3];
-  const double s46 = s[4] + s[6];
-  const double s57 = s[5] + s[7];
-  const double sl0 = s02 + s46;
-  const double sl1 = s13 + s57;
-  return sl0 + sl1;
-}
+using block_math::chunk_reduce_64_plain;
 
 inline bool try_combine_chunk_comp(double dst, double dst_comp, double cs,
                                    double& out_dst, double& out_comp) {

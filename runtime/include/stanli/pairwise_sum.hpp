@@ -12,6 +12,7 @@
 #ifndef STANLI_PAIRWISE_SUM_HPP
 #define STANLI_PAIRWISE_SUM_HPP
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/stanli_jit.h>
 
@@ -86,47 +87,11 @@ inline double pairwise_sum(const double* x, int64_t n) {
   return pairwise_sum(0, n, [x](int64_t i) { return x[i]; });
 }
 
-// Knuth's two-sum: the exact rounding error of s = fl(a + b), without
-// Neumaier's comparison. Every compensated sum here is built on it.
-[[gnu::always_inline]] inline double two_sum_error(double a, double b,
-                                                   double s) {
-  const double b_part = s - a;
-  return (a - (s - b_part)) + (b - b_part);
-}
-
-// two_sum_error for a finite s. Near the top of the range, s - a can
-// overflow although s is finite (a = -0x1.8p971, b = DBL_MAX), and the
-// error comes out NaN. The halves of a, b and s are exact there and their
-// error is exactly half, so the cold path recomputes it from them, as
-// block_math_prim.hpp and the JIT helpers do.
-[[gnu::always_inline]] inline double two_sum_error_safe(double a, double b,
-                                                        double s) {
-  const double err = two_sum_error(a, b, s);
-  if (!std::isfinite(err)) [[unlikely]]
-    return 2.0 * two_sum_error(0.5 * a, 0.5 * b, 0.5 * s);
-  return err;
-}
-
-// sum = fl(sum + b), and error += the exact rounding error. No branch, so
-// that lanes of these vectorize: near overflow, `error` can become NaN even
-// though `sum` stays finite. A caller checks the result after its loop and
-// adds the terms again with two_sum_finite_into when it is not finite.
-[[gnu::always_inline]] inline void two_sum_into(double& sum, double b,
-                                                double& error) {
-  const double next = sum + b;
-  error += two_sum_error(sum, b, next);
-  sum = next;
-}
-
-// Same as two_sum_into, keeping `error` finite: exact when `sum + b` is
-// finite (two_sum_error_safe), and unchanged when `sum + b` overflows to
-// +-inf or becomes NaN, so that a later `sum + error` preserves +-inf.
-[[gnu::always_inline]] inline void two_sum_finite_into(double& sum, double b,
-                                                       double& error) {
-  const double next = sum + b;
-  if (std::isfinite(next)) error += two_sum_error_safe(sum, b, next);
-  sum = next;
-}
+// Reuse canonical Knuth TwoSum primitives from block_math_prim.hpp.
+using block_math::two_sum_error;
+using block_math::two_sum_error_safe;
+using block_math::two_sum_finite_into;
+using block_math::two_sum_into;
 
 // The total of four lanes of a compensated sum and their errors, added
 // pairwise; an infinite or NaN total comes back without its correction.
@@ -183,36 +148,6 @@ inline double compensated_sum(const double* x, int64_t n) {
     return r;
   return compensated_sum_in_order(x, n);
 }
-
-// compensated_sum for terms that arrive one at a time: result() equals
-// compensated_sum of the terms passed to add(), in that order, bit for bit.
-// Term i goes to lane i % 4, as it does there. It cannot add the terms
-// again, so it also keeps the in-order sum that compensated_sum falls back
-// to.
-class CompensatedSum {
- public:
-  void add(double x) {
-    const int j = static_cast<int>(n_ & 3);
-    two_sum_into(sum_[j], x, error_[j]);
-    two_sum_finite_into(in_order_, x, in_order_error_);
-    ++n_;
-  }
-  int64_t count() const { return n_; }
-  double result() const {
-    double sum[4] = {sum_[0], sum_[1], sum_[2], sum_[3]};
-    double error[4] = {error_[0], error_[1], error_[2], error_[3]};
-    const double r = combine_lanes(sum, error);
-    if (std::isfinite(r)) return r;
-    return std::isfinite(in_order_) ? in_order_ + in_order_error_ : in_order_;
-  }
-
- private:
-  double sum_[4] = {};
-  double error_[4] = {};
-  double in_order_ = 0.0;
-  double in_order_error_ = 0.0;
-  int64_t n_ = 0;
-};
 
 // x[0] + ... + x[n - 1] in order with Knuth's two-sum, adding the rounding
 // errors at the end: compensated_sum's accuracy for a short sum, with one
@@ -272,47 +207,33 @@ inline constexpr int kScatterLanes = 4;
 // sums and errors then take 32 KiB.
 inline constexpr int64_t kScatterLaneSlotsMax = 512;
 
-// scatter_add when every slot receives kScatterLanes values on average or
-// more, by Knuth's two-sum into a sum and an error per slot. With few slots
-// the same slot comes back within a few values, and each addition would wait
-// for the previous one through memory, so value k goes to lane k % 4, each
-// lane keeps its own sum and error for every slot. At the end each slot adds
-// its lanes and all their errors; a slot whose total is then not finite
-// adds its values again in order (as compensated_sum does). With more
-// slots, one lane adds into the slots in place, in order. Runs of values for
-// one slot stay in registers and still apply Knuth's two-sum to every term
-// so cancellation within a run is never lost.
 template <typename Slot, typename Value>
-void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
-                       const Slot& slot, const Value& value,
-                       ScratchArena* scratch = nullptr) {
-  ScratchMark mark(scratch);
-  if (n_slots > kScatterLaneSlotsMax) {
-    const auto size = static_cast<size_t>(n_slots);
-    double* error = mark.alloc_zero<double>(size);
-    int64_t k = 0;
-    while (k < n) {
-      const auto s = static_cast<int64_t>(slot(k));
-      const int64_t run_start = k;
-      const double sv0 = slots[s], se0 = error[s];
-      double sv = sv0, se = se0;
-      do {
-        two_sum_into(sv, value(k), se);
-      } while (++k < n && static_cast<int64_t>(slot(k)) == s);
-      if (!std::isfinite(sv) || !std::isfinite(se)) [[unlikely]] {
-        sv = sv0;
-        se = se0;
-        for (int64_t i = run_start; i < k; ++i)
-          two_sum_finite_into(sv, value(i), se);
-      }
-      slots[s] = sv;
-      error[s] = se;
-    }
-    for (int64_t s = 0; s < n_slots; ++s)
-      if (std::isfinite(slots[s])) slots[s] += error[s];
-    return;
+inline int64_t scatter_add_run(double* slots, double* comp, int64_t k,
+                               int64_t n, int64_t s, const Slot& slot,
+                               const Value& value) {
+  const int64_t run_start = k;
+  const double sv0 = slots[s], se0 = comp[s];
+  double sv = sv0, se = se0;
+  do {
+    two_sum_into(sv, value(k), se);
+  } while (++k < n && static_cast<int64_t>(slot(k)) == s);
+  if (!std::isfinite(sv) || !std::isfinite(se)) [[unlikely]] {
+    sv = sv0;
+    se = se0;
+    for (int64_t i = run_start; i < k; ++i)
+      two_sum_finite_into(sv, value(i), se);
   }
+  slots[s] = sv;
+  comp[s] = se;
+  return k;
+}
+
+template <bool Persistent, typename Slot, typename Value>
+void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
+                       const Slot& slot, const Value& value,
+                       ScratchArena* scratch) {
   constexpr int L = kScatterLanes;
+  ScratchMark mark(scratch);
   const auto size = static_cast<size_t>(2 * L * n_slots);
   double* sum = mark.alloc_zero<double>(size);
   double* error = sum + L * n_slots;
@@ -331,8 +252,15 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
                static_cast<int64_t>(slot(k + 2)) == run &&
                static_cast<int64_t>(slot(k + 3)) == run);
       for (int l = 0; l < L; ++l) {
-        two_sum_into(sum[l * n_slots + run], c[l], error[l * n_slots + run]);
-        error[l * n_slots + run] += e[l];
+        if constexpr (Persistent) {
+          two_sum_finite_into(sum[l * n_slots + run], c[l],
+                              error[l * n_slots + run]);
+          if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
+            error[l * n_slots + run] += e[l];
+        } else {
+          two_sum_into(sum[l * n_slots + run], c[l], error[l * n_slots + run]);
+          error[l * n_slots + run] += e[l];
+        }
       }
       continue;
     }
@@ -347,28 +275,83 @@ void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
   }
   uint8_t* bad = nullptr;
   for (int64_t s = 0; s < n_slots; ++s) {
-    double total = slots[s], e = 0.0;
-    for (int l = 0; l < L; ++l) {
-      two_sum_finite_into(total, sum[l * n_slots + s], e);
-      e += error[l * n_slots + s];
+    double total = slots[s], e = Persistent ? comp[s] : 0.0;
+    if constexpr (Persistent) {
+      bool ok = true;
+      for (int l = 0; l < L; ++l) {
+        if (!std::isfinite(sum[l * n_slots + s]) ||
+            !std::isfinite(error[l * n_slots + s])) {
+          ok = false;
+          break;
+        }
+        two_sum_finite_into(total, sum[l * n_slots + s], e);
+        e += error[l * n_slots + s];
+        if (!std::isfinite(total) || !std::isfinite(e)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        slots[s] = total;
+        comp[s] = e;
+        continue;
+      }
+      // The slot takes its values again, in order, from where it was.
+    } else {
+      for (int l = 0; l < L; ++l) {
+        two_sum_finite_into(total, sum[l * n_slots + s], e);
+        e += error[l * n_slots + s];
+      }
+      const double r = std::isfinite(total) ? total + e : total;
+      if (std::isfinite(r)) [[likely]] {
+        slots[s] = r;
+        continue;
+      }
+      // A lane overflowed on values that cancel, or a lane's error is NaN:
+      // this slot takes its values again, in order. Lane 0's error for s is
+      // spent, so it holds the slot's in-order error from here on.
+      error[s] = 0.0;
     }
-    const double r = std::isfinite(total) ? total + e : total;
-    if (std::isfinite(r)) [[likely]] {
-      slots[s] = r;
-      continue;
-    }
-    // A lane overflowed on values that cancel, or a lane's error is NaN:
-    // this slot takes its values again, in order. Lane 0's error for s is
-    // spent, so it holds the slot's in-order error from here on.
     if (bad == nullptr)
       bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
     bad[s] = 1;
-    error[s] = 0.0;
   }
   if (bad == nullptr) return;
-  scatter_replay_in_order(slots, error, bad, n, slot, value);
-  for (int64_t s = 0; s < n_slots; ++s)
-    if (bad[s] && std::isfinite(slots[s])) slots[s] += error[s];
+  if constexpr (Persistent) {
+    scatter_replay_in_order(slots, comp, bad, n, slot, value);
+  } else {
+    scatter_replay_in_order(slots, error, bad, n, slot, value);
+    for (int64_t s = 0; s < n_slots; ++s)
+      if (bad[s] && std::isfinite(slots[s])) slots[s] += error[s];
+  }
+}
+
+// scatter_add when every slot receives kScatterLanes values on average or
+// more, by Knuth's two-sum into a sum and an error per slot. With few slots
+// the same slot comes back within a few values, and each addition would wait
+// for the previous one through memory, so value k goes to lane k % 4, each
+// lane keeps its own sum and error for every slot. At the end each slot adds
+// its lanes and all their errors; a slot whose total is then not finite
+// adds its values again in order (as compensated_sum does). With more
+// slots, one lane adds into the slots in place, in order. Runs of values for
+// one slot stay in registers and still apply Knuth's two-sum to every term
+// so cancellation within a run is never lost.
+template <typename Slot, typename Value>
+void scatter_add_dense(double* slots, int64_t n_slots, int64_t n,
+                       const Slot& slot, const Value& value,
+                       ScratchArena* scratch = nullptr) {
+  if (n_slots > kScatterLaneSlotsMax) {
+    ScratchMark mark(scratch);
+    double* error = mark.alloc_zero<double>(static_cast<size_t>(n_slots));
+    for (int64_t k = 0; k < n;) {
+      k = scatter_add_run(slots, error, k, n, static_cast<int64_t>(slot(k)),
+                          slot, value);
+    }
+    for (int64_t s = 0; s < n_slots; ++s)
+      if (std::isfinite(slots[s])) slots[s] += error[s];
+    return;
+  }
+  scatter_add_laned<false>(slots, nullptr, n_slots, n, slot, value, scratch);
 }
 
 // Persistent-compensation scatter: accumulates `value(k)` into the caller's
@@ -445,89 +428,13 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         slots[run] = sv;
         comp[run] = ce;
       } else {
-        const int64_t run_start = k;
-        const double sv0 = slots[run], ce0 = comp[run];
-        double sv = sv0, ce = ce0;
-        do {
-          two_sum_into(sv, value(k), ce);
-        } while (++k < n && static_cast<int64_t>(slot(k)) == run);
-        if (!std::isfinite(sv) || !std::isfinite(ce)) [[unlikely]] {
-          sv = sv0;
-          ce = ce0;
-          for (int64_t i = run_start; i < k; ++i)
-            two_sum_finite_into(sv, value(i), ce);
-        }
-        slots[run] = sv;
-        comp[run] = ce;
+        k = scatter_add_run(slots, comp, k, n, run, slot, value);
       }
     }
     return;
   }
   if (n >= kScatterLanes * n_slots && n_slots <= kScatterLaneSlotsMax) {
-    ScratchMark mark(scratch);
-    const auto size = static_cast<size_t>(2 * L * n_slots);
-    double* sum = mark.alloc_zero<double>(size);
-    double* error = sum + L * n_slots;
-    int64_t k = 0;
-    while (k + L <= n) {
-      int64_t s[L];
-      for (int l = 0; l < L; ++l) s[l] = static_cast<int64_t>(slot(k + l));
-      if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3]) {
-        const int64_t run = s[0];
-        double c[L] = {}, e[L] = {};
-        do {
-          for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
-          k += L;
-        } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
-                 static_cast<int64_t>(slot(k + 1)) == run &&
-                 static_cast<int64_t>(slot(k + 2)) == run &&
-                 static_cast<int64_t>(slot(k + 3)) == run);
-        for (int l = 0; l < L; ++l) {
-          two_sum_finite_into(sum[l * n_slots + run], c[l],
-                              error[l * n_slots + run]);
-          if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
-            error[l * n_slots + run] += e[l];
-        }
-        continue;
-      }
-      for (int l = 0; l < L; ++l)
-        two_sum_into(sum[l * n_slots + s[l]], value(k + l),
-                     error[l * n_slots + s[l]]);
-      k += L;
-    }
-    for (; k < n; ++k) {
-      const auto s = static_cast<int64_t>(slot(k));
-      two_sum_into(sum[s], value(k), error[s]);
-    }
-    uint8_t* bad = nullptr;
-    for (int64_t s = 0; s < n_slots; ++s) {
-      double total = slots[s], e = comp[s];
-      bool ok = true;
-      for (int l = 0; l < L; ++l) {
-        if (!std::isfinite(sum[l * n_slots + s]) ||
-            !std::isfinite(error[l * n_slots + s])) {
-          ok = false;
-          break;
-        }
-        two_sum_finite_into(total, sum[l * n_slots + s], e);
-        e += error[l * n_slots + s];
-        if (!std::isfinite(total) || !std::isfinite(e)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        slots[s] = total;
-        comp[s] = e;
-      } else {
-        // The slot takes its values again, in order, from where it was.
-        if (bad == nullptr)
-          bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
-        bad[s] = 1;
-      }
-    }
-    if (bad != nullptr)
-      scatter_replay_in_order(slots, comp, bad, n, slot, value);
+    scatter_add_laned<true>(slots, comp, n_slots, n, slot, value, scratch);
     return;
   }
   // Sparse / many-slot path: single load of slot(k) per element and branchless

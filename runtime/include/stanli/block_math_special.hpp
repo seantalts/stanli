@@ -189,41 +189,30 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_scalar(double x) noexcept {
 }
 
 // The slope of erfc, -2/sqrt(pi) exp(-x^2), for every double: x^2 split
-// into its double and its rounding error (Veltkamp-Dekker, exact without an
-// FMA), so exp_tab_dd takes the exact -x^2; biased by 2^600 so subnormal
-// slopes keep their bits; -0.0 past |x| = 27.5, NaN for NaN.
+// into its double and its rounding error (via two_prod: FMA or Veltkamp-Dekker
+// on baseline x86-64), so exp_tab_dd takes the exact -x^2; biased by 2^600 so
+// subnormal slopes keep their bits; -0.0 past |x| = 27.5, NaN for NaN.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
-  constexpr double kNegTwoOverSqrtPi = -1.1283791670955125738961589031215452;
   const double a0 = std::fabs(x);
   const bool big = !(a0 <= 27.5);
   const double a = big ? 27.5 : a0;
-  const double x2 = a * a;
-  const double c = 134217729.0 * a;
-  const double ah = c - (c - a);
-  const double al = a - ah;
-  const double err = ((ah * ah - x2) + 2.0 * ah * al) + al * al;
-  const double e = exp_tab_dd<600>(-x2, -err);
-  const double y = (kNegTwoOverSqrtPi * e) * 0x1p-600;
+  const Dd x2 = two_prod(a, a);
+  const double e = exp_tab_dd<600>(-x2.hi, -x2.lo);
+  const double y = (-kTwoOverSqrtPi * e) * 0x1p-600;
   return big ? (x == x ? -0.0 : x) : y;
 }
 
 // Scalar erfc'(x) = -2/sqrt(pi) * exp(-x^2): uses erfc_slope_lane where faster
-// than libm, libm exp with Veltkamp-Dekker x^2 error correction (matching
-// stanli::erfc_slope) on baseline x86-64.
+// than libm, libm exp with two_prod x^2 error correction on baseline x86-64.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_scalar(double x) noexcept {
   if constexpr (kBlockErfcLanes) {
     return erfc_slope_lane(x);
   } else {
-    constexpr double kNegTwoOverSqrtPi = -1.1283791670955125738961589031215452;
     const double ex = std::exp(-(x * x));
     if (ex == 0.0) return -0.0;
-    if (std::fabs(x) <= 2.0) return kNegTwoOverSqrtPi * ex;
-    const double x2 = x * x;
-    const double c = 134217729.0 * x;
-    const double xh = c - (c - x);
-    const double xl = x - xh;
-    const double e = ((xh * xh - x2) + 2.0 * xh * xl) + xl * xl;
-    return kNegTwoOverSqrtPi * (ex * (1.0 - e));
+    if (std::fabs(x) <= 2.0) return -kTwoOverSqrtPi * ex;
+    const Dd x2 = two_prod(x, x);
+    return -kTwoOverSqrtPi * (ex * (1.0 - x2.lo));
   }
 }
 
@@ -378,52 +367,6 @@ STANLI_BLOCK_NOINLINE inline double lgamma_neg_root_scalar(double rnd,
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  struct Dd {
-    double hi;
-    double lo;
-  };
-  const auto quick_two_sum = [](double a, double b) noexcept -> Dd {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    const double s = a + b;
-    return {s, b - (s - a)};
-  };
-  const auto two_sum = [](double a, double b) noexcept -> Dd {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    const double s = a + b;
-    const double bb = s - a;
-    return {s, (a - (s - bb)) + (b - bb)};
-  };
-  const auto two_prod = [](double a, double b) noexcept -> Dd {
-    const double p = a * b;
-    return {p, std::fma(a, b, -p)};
-  };
-  const auto dd_add = [&](Dd a, Dd b) noexcept -> Dd {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    Dd s = two_sum(a.hi, b.hi);
-    const Dd t = two_sum(a.lo, b.lo);
-    s.lo += t.hi;
-    s = quick_two_sum(s.hi, s.lo);
-    s.lo += t.lo;
-    return quick_two_sum(s.hi, s.lo);
-  };
-  const auto dd_sub = [&](Dd a, Dd b) noexcept -> Dd {
-    return dd_add(a, {-b.hi, -b.lo});
-  };
-  const auto dd_mul = [&](Dd a, Dd b) noexcept -> Dd {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-    Dd p = two_prod(a.hi, b.hi);
-    p.lo += a.hi * b.lo + a.lo * b.hi;
-    return quick_two_sum(p.hi, p.lo);
-  };
-
   // Degree-26 Chebyshev coefficients of 1 / Gamma(1 + t) on t in [-0.5, 0.5]
   // (max truncation error 1.73e-34); terms j >= 15 fit in a single double.
   static constexpr double kHi[27] = {

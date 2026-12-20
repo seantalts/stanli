@@ -1,3 +1,4 @@
+#include <stanli/block_math_prim.hpp>
 #include <stanli/sparse_factor.hpp>
 
 #include <Eigen/Sparse>
@@ -115,59 +116,16 @@ SparseFactor sparse_ldlt(int64_t n, const int64_t* col_ptr,
 
 namespace {
 
-// Exact IEEE-754 double-double helpers (Knuth TwoSum + FMA TwoProd) so the
-// low-rank update S_{j+1} = S_j + b_j b_j^T retains precision even when
-// unpivoted LDL^T on an indefinite matrix produces large cancelling pivots.
-struct DD {
-  double hi = 0.0;
-  double lo = 0.0;
-};
-
-inline DD two_sum(double a, double b) {
-  const double s = a + b;
-  const double v = s - a;
-  const double e = (a - (s - v)) + (b - v);
-  return {s, e};
-}
-
-inline DD quick_two_sum(double a, double b) {
-  const double s = a + b;
-  const double e = b - (s - a);
-  return {s, e};
-}
-
-inline DD two_prod(double a, double b) {
-  const double p = a * b;
-  const double e = std::fma(a, b, -p);
-  return {p, e};
-}
-
-inline DD dd_add(DD a, DD b) {
-  DD t = two_sum(a.hi, b.hi);
-  t.lo += a.lo + b.lo;
-  return quick_two_sum(t.hi, t.lo);
-}
-
-inline DD dd_sub(DD a, DD b) { return dd_add(a, {-b.hi, -b.lo}); }
-
-inline DD dd_mul(DD a, DD b) {
-  DD p = two_prod(a.hi, b.hi);
-  p.lo += a.hi * b.lo + a.lo * b.hi;
-  return quick_two_sum(p.hi, p.lo);
-}
-
-inline DD dd_div(DD a, DD b) {
-  const double q1 = a.hi / b.hi;
-  const DD r = dd_sub(a, dd_mul({q1, 0.0}, b));
-  const double q2 = r.hi / b.hi;
-  return quick_two_sum(q1, q2);
-}
-
-inline DD dd_sqrt(DD a) {
-  const double x = std::sqrt(a.hi);
-  const DD r = dd_sub(a, two_prod(x, x));
-  return quick_two_sum(x, r.hi / (2.0 * x));
-}
+// Reuse canonical double-double helpers (Knuth TwoSum + kBlockMathUseFma-guarded
+// TwoProd) so the low-rank update S_{j+1} = S_j + b_j b_j^T retains precision
+// even when unpivoted LDL^T on an indefinite matrix produces large cancelling
+// pivots, without forcing unguarded std::fma on baseline x86-64 or MinGW.
+using DD = block_math::Dd;
+using block_math::dd_add;
+using block_math::dd_div;
+using block_math::dd_mul;
+using block_math::dd_sqrt;
+using block_math::dd_sub;
 
 }  // namespace
 

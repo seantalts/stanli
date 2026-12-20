@@ -72,17 +72,63 @@ inline double chunk_reduce_64_plain(const double* buf) {
   return sl0 + sl1;
 }
 
-// Knuth two-sum exact rounding error of s = fl(a + b).
-STANLI_BLOCK_ALWAYS_INLINE double two_sum_err(double a, double b,
-                                              double s) noexcept {
+// Knuth two-sum exact rounding error of s = fl(a + b), without Neumaier's
+// comparison. Every compensated sum here is built on it.
+STANLI_BLOCK_ALWAYS_INLINE double two_sum_error(double a, double b,
+                                                double s) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
   const double b_part = s - a;
   return (a - (s - b_part)) + (b - b_part);
+}
+
+// two_sum_error for a finite s. Near the top of the range, s - a can overflow
+// although s is finite (a = -0x1.8p971, b = DBL_MAX), and the error comes out
+// NaN. The halves of a, b and s are exact there and their error is exact up to
+// a factor of 2, so the cold path recomputes it from them.
+STANLI_BLOCK_ALWAYS_INLINE double two_sum_error_safe(double a, double b,
+                                                     double s) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double err = two_sum_error(a, b, s);
+  if (!std::isfinite(err)) [[unlikely]]
+    return 2.0 * two_sum_error(0.5 * a, 0.5 * b, 0.5 * s);
+  return err;
+}
+
+// sum = fl(sum + b), and error += the exact rounding error. Branchless so
+// lanes vectorize: near overflow, `error` can become NaN even though `sum`
+// stays finite. A caller checks the result after its loop and replays with
+// two_sum_finite_into when it is not finite.
+STANLI_BLOCK_ALWAYS_INLINE void two_sum_into(double& sum, double b,
+                                             double& error) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double next = sum + b;
+  error += two_sum_error(sum, b, next);
+  sum = next;
+}
+
+// Same as two_sum_into, keeping `error` finite: exact when `sum + b` is finite
+// (two_sum_error_safe), and unchanged when `sum + b` overflows to +-inf or
+// becomes NaN, so that a later `sum + error` preserves +-inf.
+STANLI_BLOCK_ALWAYS_INLINE void two_sum_finite_into(double& sum, double b,
+                                                    double& error) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double next = sum + b;
+  if (std::isfinite(next)) error += two_sum_error_safe(sum, b, next);
+  sum = next;
 }
 
 // A sum with overflow-safe Knuth two-sum error term, added in order. The plain
 // sum alongside it decides once a term is not finite; a sum of one term is
 // that term, -0 and NaN payloads included. Includes cold scaled TwoSum error
-// recovery when |sum + x| is finite but unscaled two_sum_err overflows
+// recovery when |sum + x| is finite but unscaled two_sum_error overflows
 // (e.g. -0x1.8p971 + DBL_MAX), and 64-lane chunk-tree accumulation with cold
 // !isfinite scalar-order replay.
 struct CompensatedSum {
@@ -100,13 +146,7 @@ struct CompensatedSum {
       return;
     }
     const double s = sum + x;
-    if (std::isfinite(s)) {
-      double err = two_sum_err(sum, x, s);
-      if (!std::isfinite(err)) {
-        err = 2.0 * two_sum_err(0.5 * sum, 0.5 * x, 0.5 * s);
-      }
-      error += err;
-    }
+    if (std::isfinite(s)) error += two_sum_error_safe(sum, x, s);
     sum = s;
     plain += x;
   }
@@ -124,11 +164,7 @@ struct CompensatedSum {
       }
       const double ns = sum + cs;
       if (std::isfinite(ns)) {
-        double err = two_sum_err(sum, cs, ns);
-        if (!std::isfinite(err)) {
-          err = 2.0 * two_sum_err(0.5 * sum, 0.5 * cs, 0.5 * ns);
-        }
-        const double ne = error + err;
+        const double ne = error + two_sum_error_safe(sum, cs, ns);
         if (std::isfinite(ne)) {
           sum = ns;
           error = ne;
@@ -139,14 +175,6 @@ struct CompensatedSum {
       }
     }
     for (int i = 0; i < kB; ++i) add(buf[i]);
-  }
-
-  void add_block(const double* buf, int nb) {
-    if (nb == kB) {
-      add_chunk_64(buf);
-      return;
-    }
-    for (int i = 0; i < nb; ++i) add(buf[i]);
   }
 
   double value() const {
@@ -177,6 +205,107 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
   return a * b + c;
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// Double-double (Dd) arithmetic built on TwoSum and kBlockMathUseFma-guarded
+// TwoProd (Veltkamp-Dekker fallback keeps baseline x86-64 free of FMA/libm).
+// ---------------------------------------------------------------------------
+
+inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
+
+struct Dd {
+  double hi = 0.0;
+  double lo = 0.0;
+};
+
+STANLI_BLOCK_ALWAYS_INLINE Dd quick_two_sum(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double s = a + b;
+  return {s, b - (s - a)};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double s = a + b;
+  return {s, two_sum_error(a, b, s)};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
+  const double p = a * b;
+  if constexpr (kBlockMathUseFma) {
+    return {p, madd(a, b, -p)};
+  } else {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+    constexpr double kSplit = 134217729.0;  // 2^27 + 1
+    const double ca = kSplit * a;
+    const double ah = ca - (ca - a);
+    const double al = a - ah;
+    const double cb = kSplit * b;
+    const double bh = cb - (cb - b);
+    const double bl = b - bh;
+    return {p, ((ah * bh - p) + ah * bl + al * bh) + al * bl};
+  }
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_add(Dd a, Dd b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  Dd s = two_sum(a.hi, b.hi);
+  const Dd t = two_sum(a.lo, b.lo);
+  s.lo += t.hi;
+  s = quick_two_sum(s.hi, s.lo);
+  s.lo += t.lo;
+  return quick_two_sum(s.hi, s.lo);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_sub(Dd a, Dd b) noexcept {
+  return dd_add(a, {-b.hi, -b.lo});
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_mul(Dd a, Dd b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  Dd p = two_prod(a.hi, b.hi);
+  p.lo += a.hi * b.lo + a.lo * b.hi;
+  return quick_two_sum(p.hi, p.lo);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_div_scalar(double x, double y) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double q1 = x / y;
+  const Dd p = two_prod(q1, y);
+  const double r = (x - p.hi) - p.lo;
+  return quick_two_sum(q1, r / y);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_div(Dd a, Dd b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double q1 = a.hi / b.hi;
+  const Dd r = dd_sub(a, dd_mul({q1, 0.0}, b));
+  const double q2 = r.hi / b.hi;
+  return quick_two_sum(q1, q2);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd dd_sqrt(Dd a) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double x = std::sqrt(a.hi);
+  const Dd r = dd_sub(a, two_prod(x, x));
+  return quick_two_sum(x, r.hi / (2.0 * x));
+}
 
 // Adding kRoundShift (1.5 * 2^52) to a double t with |t| < 2^51 rounds t to
 // the nearest integer k, ties to even, as std::rint does in the default
