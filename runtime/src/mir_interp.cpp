@@ -842,9 +842,6 @@ void MirInterp::exec_simple(const mir::Stmt& st) {
       {
         double* const sink = st.jacobian ? jacobian_sink_ : target_sink_;
         const Value terms = eval(st.target);
-        if (magnitude_sink_)
-          for (const double& term : terms.r)
-            *magnitude_sink_ += std::abs(val(term));
         // A long container adds its compensated sum, as OP_SUM_VEC does
         // on the graph and in the register program.
         const auto n = static_cast<int64_t>(terms.r.size());
@@ -2092,7 +2089,6 @@ MirInterp MirInterp::function_scope(bool propto) {
   MirInterp sub(funs_, where_, std::move(sub_hooks));
   sub.target_sink_ = target_sink_;
   sub.jacobian_sink_ = jacobian_sink_;
-  sub.magnitude_sink_ = magnitude_sink_;
   sub.udf_depth_ = udf_depth_ + 1;
   sub.propto_ctx_ = propto;
   sub.refuse_propto_ = refuse_propto_;

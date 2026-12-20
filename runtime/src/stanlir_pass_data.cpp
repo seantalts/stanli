@@ -2337,10 +2337,7 @@ int pass_fold_loop_target_terms(Module& m, uint32_t fn_idx,
 
 int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
   if (fn_idx >= m.functions.size()) return 0;
-  const FunctionRole role = m.functions[fn_idx].role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
   static constexpr int64_t kMaxFoldTrips = int64_t{1} << 20;
 
   const FnInfo I = analyze(m, fn_idx);
@@ -3176,10 +3173,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
 }  // namespace
 
 int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
 
   // Safe ceiling for ny * max_seed_bound(y): keeps
   // scatter_sum(seed) > 200 orders of magnitude below DBL_MAX (~1.8e308).
@@ -3490,10 +3484,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
 }
 
 int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
 
   // Thresholds tuned against scalar JIT inlining vs kernel-call overhead:
   // lengths < 4 stay scalarized inline in JIT, while exponents <= 32 bound
@@ -3581,10 +3572,7 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
 // dots, CSE and the loop vectorizer). A short Gather stays: generated code
 // copies a few elements faster than it calls a kernel.
 int pass_gather_kernels(Module& m, uint32_t fn_idx) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   constexpr int64_t kMinLen = 16;
   // Each call counts toward the generated code's limit on kernel calls
   // outside loops; a few hundred long gathers are far below it.
@@ -3922,10 +3910,7 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
                                      const PassOptions& /*opt*/,
                                      PassStats* stats) {
   if (fn_idx >= m.functions.size()) return 0;
-  const FunctionRole role = m.functions[fn_idx].role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
 
   constexpr int kMaxRounds = 6;
   constexpr int kMaxFusedOps = 16;
@@ -4204,10 +4189,7 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
   const FunctionRole role = m.functions[fn_idx].role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd ||
-      role == FunctionRole::Callback)
-    return 0;
+  if (is_post_ad_role(role) || role == FunctionRole::Callback) return 0;
 
   const FnInfo I = analyze(m, fn_idx);
   int hoisted = 0;

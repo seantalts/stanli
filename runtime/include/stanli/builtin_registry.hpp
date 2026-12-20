@@ -435,16 +435,6 @@ inline bool builtin_slice_is_append(BuiltinSlice slice) {
          slice == BuiltinSlice::AppendArray;
 }
 
-// The expansion descriptors keep their specialized graph lowerings (dynamic
-// extents, dedicated broadcast kernels, append_array's data observations);
-// the shared resolver serves the interpreter and the register machine.
-inline bool builtin_slice_is_expansion(BuiltinSlice slice) {
-  return slice == BuiltinSlice::RepVector ||
-         slice == BuiltinSlice::RepRowVector ||
-         slice == BuiltinSlice::RepMatrix || slice == BuiltinSlice::RepArray ||
-         builtin_slice_is_append(slice);
-}
-
 // Resolve one SliceView descriptor over the input geometry and its integer
 // index arguments (in source order, without the container). Index validation
 // reproduces the Stan Math checks the original functions perform, so

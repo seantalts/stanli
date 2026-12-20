@@ -2116,7 +2116,7 @@ void check_fused(const std::string& name,
       JitEntries e;
       e.fwd = ad.fwd_fn;
       e.bwd = ad.bwd_fn;
-      e.jvp = program->plain_fn;
+      e.plain = program->plain_fn;
       e.jacobian = true;
       const auto code = JitRunner::compile(m, e, policy, tag);
       if (!code->compiled()) {

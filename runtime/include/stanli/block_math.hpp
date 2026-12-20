@@ -426,15 +426,6 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
   }
 }
 
-#if defined(__clang__) || defined(__GNUC__)
-[[gnu::noinline, gnu::const]]
-#else
-STANLI_BLOCK_NOINLINE
-#endif
-inline double stdlib_digamma(double x) noexcept {
-  return digamma_scalar(x);
-}
-
 // digamma over a block: per 64-lane chunk, one vectorized loop for each of
 // the two positive regions (0, 2) and [2, +inf), blended by lane. Lanes
 // outside (0, +inf) (zero, negative, +inf, NaN) go to digamma_scalar.

@@ -131,13 +131,10 @@ inline std::string describe(const CompiledModel& cm) {
   o << "log_prob program " << program_hash(cm.program)
     << " ops=" << program_ops(cm.program)
     << " slots=" << cm.program.slot_lens.size() << "\n";
-  o << "fallbacks";
-  for (const auto& n : cm.interpreter_fallbacks) o << " [" << n << "]";
-  o << "\nreduce_sum_fallbacks";
+  o << "reduce_sum_fallbacks";
   for (const auto& n : cm.reduce_sum_fallbacks) o << " [" << n << "]";
   o << "\nreduce_sum_notice [" << cm.reduce_sum_notice << "]\n";
   o << "transformed_data_draws " << cm.transformed_data_draws << "\n";
-  o << "warning [" << interpreter_warning(cm) << "]\n";
   if (cm.transform_inits)
     o << "transform_inits interp=" << (cm.transform_inits->interp != nullptr)
       << " truncated=[" << cm.transform_inits->truncated.value_or("") << "]\n";

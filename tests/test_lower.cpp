@@ -9479,8 +9479,6 @@ int main() {
     stanli::CompiledModel cm =
         compile_model(slurp("tests/fixtures/wa_local_shape_query.mir"),
                       DataMap::from_json("{}"));
-    check(cm.interpreter_fallbacks.empty(),
-          "local shape query stays on the compiled path");
     Executor ex(std::move(cm.program));
     ex.params_data()[0] = 0.5;
     double grad[1] = {};

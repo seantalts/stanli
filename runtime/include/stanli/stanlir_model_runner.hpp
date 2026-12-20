@@ -83,10 +83,6 @@ class Executor {
   int64_t n_params() const { return n_params_; }
   // Doubles of the gradient buffer (none for a forward-only program).
   int64_t adjoint_storage_size() const { return (int64_t)grad_.size(); }
-  // Doubles of parameters and outputs.
-  int64_t mutable_value_size() const {
-    return (int64_t)(in_.size() + out_.size());
-  }
   // Bytes a copy of this executor allocates for its buffers.
   int64_t storage_bytes() const;
   const ModelProgram& model() const { return *model_; }

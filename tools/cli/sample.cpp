@@ -279,8 +279,6 @@ int run_nuts(const Invocation& inv) {
     }
   }
   const bool have_wa = cm.write_array && !cm.write_array->columns.empty();
-  const std::string note = stanli::interpreter_warning(cm);
-  if (!note.empty()) std::fprintf(stderr, "%s\n", note.c_str());
   // The compiled write_array fixes its columns when it is lowered.
   std::vector<std::string> col_names = stanli::CompiledModel::csv_names(
       have_wa ? cm.write_array->columns : cm.views);

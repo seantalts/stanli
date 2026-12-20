@@ -655,10 +655,7 @@ class Inliner {
 
 int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   bool any = false;
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);

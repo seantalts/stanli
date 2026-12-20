@@ -110,9 +110,4 @@ const std::string& solver_callback_name(uint16_t opcode, const void* udata) {
   }
 }
 
-bool solver_callback_has_effect(uint16_t opcode, const void* udata) {
-  const RetainedCallback* callback = solver_callback(opcode, udata);
-  return callback && (!callback->prog || callback->prog->has_effect);
-}
-
 }  // namespace stanli

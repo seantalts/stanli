@@ -2669,10 +2669,7 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
 namespace pass_detail {
 int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
                                      PassStats* st) {
-  const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
 
   const FnInfo I = analyze(m, fn_idx, false);
   std::unordered_set<uint32_t> drop_loops;
@@ -2861,9 +2858,7 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
   PassStats st;
   const FunctionRole role = m.functions.at(fn_idx).role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return st;
+  if (is_post_ad_role(role)) return st;
   const auto check = [&](const char* pass_name) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
   };

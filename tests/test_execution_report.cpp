@@ -404,10 +404,6 @@ int main() {
     ExecutionTraceScope scope(trace);
     model = compile_model(source, data);
   }
-  // Both right-hand sides size a local at run time; they lower to StanLIR,
-  // once per extent, and nothing falls back to the interpreter.
-  check(model.interpreter_fallbacks.empty(),
-        "run-time sized callback locals lower to StanLIR");
   auto manifest = execution_report(model, &trace);
   parse(manifest);
   check(has(manifest, "graph_rhs") && has(manifest, "region_rhs"),
@@ -471,7 +467,7 @@ int main() {
           "hypergeometric StanLIR program selection");
     check(has(selected, "closed form"),
           "hypergeometric kernel derivative mechanism is reported");
-    check(cm.interpreter_fallbacks.empty() && cm.write_array,
+    check(cm.write_array.has_value(),
           "hypergeometric model and outputs are compiled");
     Executor executor(std::move(cm.program));
     ExecutionTrace evaluation;
@@ -499,16 +495,6 @@ int main() {
   test_unsetenv("STANLI_NO_INTERPRETER");
   check(!rejected,
         "STANLI_NO_INTERPRETER=1 compiles a model whose callbacks lower");
-  CompileOptions strict;
-  strict.allow_interpreter = false;
-  rejected = false;
-  try {
-    compile_model(source, data, 1, strict);
-  } catch (const CompileError&) {
-    rejected = true;
-  }
-  check(!rejected,
-        "allow_interpreter=false compiles a model whose callbacks lower");
   test_setenv("STANLI_NO_INTERPRETER", "0", 1);
   rejected = false;
   try {

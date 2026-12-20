@@ -5006,10 +5006,7 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     PassStats* stats) {
   StagedLoopEvalResult res;
   if (fn_idx >= m.functions.size()) return res;
-  const FunctionRole role = m.functions[fn_idx].role;
-  if (role == FunctionRole::Fwd || role == FunctionRole::Bwd ||
-      role == FunctionRole::Jvp || role == FunctionRole::FwdBwd)
-    return res;
+  if (is_post_ad_role(m.functions[fn_idx].role)) return res;
 
   PrepEvalBudget local_budget;
   PrepEvalBudget* b = budget ? budget : &local_budget;

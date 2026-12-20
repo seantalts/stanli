@@ -277,7 +277,6 @@ struct stanli_model {
   // Seeded rather than default-constructed so a caller who never calls
   // stanli_wa_seed still gets the same rows every run.
   stanli::WaRng wa_rng{1};
-  std::string warnings;
   std::vector<CompilerMessage> compiler_messages;
   std::vector<Variable> con_vars, wa_vars;
   // Identifies the model and data for resume records; see model_new.
@@ -709,7 +708,6 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     stanli::CompileOptions options;
     options.reduce_sum_threads = threads_per_chain;
     options.parallel_blas = opts.parallel_blas != 0;
-    options.allow_interpreter = opts.allow_interpreter != 0;
     options.execution_report = opts.execution_report != 0;
     switch (opts.parallel_write_array) {
       case STANLI_PARALLEL_WA_AUTO:
@@ -772,7 +770,6 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
         m->wa_gq_start = scalar_column_start(wa.columns, wa.n_gq_start);
       }
     }
-    m->warnings = stanli::interpreter_warning(m->cm);
     stanli::report_execution_host("capi", m->cm, m->wa_ex != nullptr,
                                   "unavailable_or_empty");
     return m.release();
@@ -1446,7 +1443,6 @@ stanli_model* stanli_model_whiten_lowrank(
     m->wa_names = inner->wa_names;
     m->wa_n = inner->wa_n;
     m->wa_gq_start = inner->wa_gq_start;
-    m->warnings = inner->warnings;
     m->compiler_messages = inner->compiler_messages;
     m->con_vars = inner->con_vars;
     m->wa_vars = inner->wa_vars;
@@ -3466,7 +3462,8 @@ const char* stanli_output_column_name(const stanli_model* m, int64_t i) {
 }
 
 const char* stanli_warnings(const stanli_model* m) {
-  return m->warnings.c_str();
+  (void)m;
+  return "";
 }
 
 int64_t stanli_model_n_compiler_messages(const stanli_model* m) {
@@ -3683,13 +3680,14 @@ int stanli_transformed_data_rng(const stanli_model* m) {
 }
 
 int64_t stanli_n_interpreter_fallbacks(const stanli_model* m) {
-  return m == nullptr ? 0 : (int64_t)m->cm.interpreter_fallbacks.size();
+  (void)m;
+  return 0;
 }
 
 const char* stanli_interpreter_fallback(const stanli_model* m, int64_t i) {
-  if (m == nullptr || i < 0 || i >= (int64_t)m->cm.interpreter_fallbacks.size())
-    return nullptr;
-  return m->cm.interpreter_fallbacks[(size_t)i].c_str();
+  (void)m;
+  (void)i;
+  return nullptr;
 }
 
 int64_t stanli_wa_n_generated_start(const stanli_model* m) {

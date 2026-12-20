@@ -99,7 +99,7 @@ struct JitEntries {
   uint32_t fwd = kNone;
   uint32_t bwd = kNone;
   uint32_t write_array = kNone;
-  uint32_t jvp = kNone;
+  uint32_t plain = kNone;
   // Also STANLI_JIT_ENTRY_JACOBIAN for the pair (fwd, bwd), which must be
   // multi-sweep (InterpRunner::callback_jacobian).
   bool jacobian = false;

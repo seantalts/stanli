@@ -2700,8 +2700,7 @@ void expect_null_and_worker_safety() {
 
 }  // namespace
 
-void expect_interpreter_policy(const char* fixture,
-                               const char* expected_reason) {
+void expect_interpreter_policy(const char* fixture) {
   const std::string mir = slurp(fixture);
   const std::string tag(fixture);
   char err[8192]{};
@@ -2710,13 +2709,7 @@ void expect_interpreter_policy(const char* fixture,
   strict.allow_interpreter = 0;
   stanli_model* model =
       stanli_model_new_with_opts(mir.c_str(), "{}", &strict, err, sizeof err);
-  if (expected_reason != nullptr) {
-    const std::string refused(err);
-    expect_true(
-        tag + " refused with allow_interpreter 0: " + refused,
-        model == nullptr && refused.find(expected_reason) != std::string::npos);
-    if (model != nullptr) stanli_model_free(model);
-  } else if (model != nullptr) {
+  if (model != nullptr) {
     stanli_model_free(model);
   } else {
     ++failures;
@@ -2726,49 +2719,14 @@ void expect_interpreter_policy(const char* fixture,
   model =
       stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
   test_unsetenv("STANLI_NO_INTERPRETER");
-  if (expected_reason == nullptr) {
-    if (model == nullptr) {
-      ++failures;
-      std::printf("FAIL model construction for %s: %s\n", fixture, err);
-      return;
-    }
-    expect_eq((tag + " no warning").c_str(), stanli_warnings(model), "");
-    expect_true(tag + " no interpreter fallbacks",
-                stanli_n_interpreter_fallbacks(model) == 0);
-    stanli_model_free(model);
-    return;
-  }
-  const std::string error(err);
-  expect_true(tag + " refused under STANLI_NO_INTERPRETER: " + error,
-              model == nullptr);
-  if (model != nullptr) stanli_model_free(model);
-  expect_true(tag + " error carries the reason: " + error,
-              error.find(expected_reason) != std::string::npos);
-  expect_true(tag + " error names the variable: " + error,
-              error.find("STANLI_NO_INTERPRETER") != std::string::npos);
-  expect_true(
-      tag + " error points at the issue tracker: " + error,
-      error.find("github.com/seantalts/stanli/issues") != std::string::npos);
-
-  model =
-      stanli_model_new_with_opts(mir.c_str(), "{}", nullptr, err, sizeof err);
   if (model == nullptr) {
     ++failures;
-    std::printf("FAIL default model construction for %s: %s\n", fixture, err);
+    std::printf("FAIL model construction for %s: %s\n", fixture, err);
     return;
   }
-  const std::string text = stanli_warnings(model);
-  expect_true(tag + " warning carries the reason: " + text,
-              text.find(expected_reason) != std::string::npos);
-  bool listed = false;
-  for (int64_t i = 0; i < stanli_n_interpreter_fallbacks(model); ++i)
-    listed = listed || std::string(stanli_interpreter_fallback(model, i))
-                               .find(expected_reason) != std::string::npos;
-  expect_true(tag + " the reason is a listed fallback", listed);
-  expect_true(tag + " out of range fallback",
-              stanli_interpreter_fallback(model, -1) == nullptr);
-  expect_true(tag + " warning names the build: " + text,
-              text.find(stanli_build_id()) != std::string::npos);
+  expect_eq((tag + " no warning").c_str(), stanli_warnings(model), "");
+  expect_true(tag + " no interpreter fallbacks",
+              stanli_n_interpreter_fallbacks(model) == 0);
   stanli_model_free(model);
 }
 
@@ -7767,8 +7725,8 @@ int main() {
   test_threads_per_chain_auto();
   test_row_split_threads();
   test_transformed_data_seed();
-  expect_interpreter_policy("tests/fixtures/wanames.mir", nullptr);
-  expect_interpreter_policy("tests/fixtures/wa_literal_write.mir", nullptr);
+  expect_interpreter_policy("tests/fixtures/wanames.mir");
+  expect_interpreter_policy("tests/fixtures/wa_literal_write.mir");
   expect_write_array_refused("tests/fixtures/interp_fallback_region.mir",
                              "csr_extract_w: the number of nonzero entries");
   expect_callback_refused("tests/fixtures/interp_fallback_ode.mir",

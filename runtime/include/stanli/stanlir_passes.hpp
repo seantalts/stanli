@@ -562,8 +562,8 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
                             const PassOptions& opt = {});
 
-// Every enabled pass in order. Functions with the role Fwd, Bwd or Jvp
-// (already differentiated) are left alone.
+// Every enabled pass in order. Post-AD functions (Fwd, Bwd or FwdBwd)
+// are left alone.
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt = {});
 

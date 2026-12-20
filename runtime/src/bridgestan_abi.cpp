@@ -445,10 +445,6 @@ bs_model* model_from_data(
     }
     stanli::report_execution_host("bridgestan", m->cm, m->wa_ex != nullptr,
                                   "parameters_only");
-    {
-      const std::string note = stanli::interpreter_warning(m->cm);
-      if (!note.empty()) stanli::emit_message(note);
-    }
     if (m->cols.empty()) {
       // No write_array: the constrained parameters are the whole CSV, and
       // there is no tp or gq section.
@@ -499,19 +495,6 @@ bs_model* model_from_data(
 }
 
 }  // namespace
-
-bs_model* bs_model_from_mir_whitened(
-    const char* mir, const char* data, unsigned int seed, char** error_msg,
-    const char* name, std::shared_ptr<const stanli::WhitenSpec> whiten) {
-  stanli::DataMap dm;
-  try {
-    dm = load_data(data);
-  } catch (const std::exception& e) {
-    set_error(error_msg, e.what());
-    return nullptr;
-  }
-  return model_from_data(mir, std::move(dm), seed, error_msg, name, whiten);
-}
 
 bs_model* bs_model_from_mir(const char* mir, const char* data,
                             unsigned int seed, char** error_msg,

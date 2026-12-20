@@ -29,11 +29,6 @@ bs_model* bs_model_from_mir(const char* mir, const char* data,
                             unsigned int seed, char** error_msg,
                             const char* name = "stanli_model");
 
-// The same, then whitened by `whiten` (see stanli/whiten.hpp).
-bs_model* bs_model_from_mir_whitened(
-    const char* mir, const char* data, unsigned int seed, char** error_msg,
-    const char* name, std::shared_ptr<const stanli::WhitenSpec> whiten);
-
 namespace stanli {
 
 // The manifest's shape: {"build_id": ..., "name": ..., "mir": ...}, plus an

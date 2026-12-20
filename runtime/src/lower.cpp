@@ -3,32 +3,16 @@
 // StanLIR program each.
 #include "lower_host.hpp"
 
-#include "build_id.hpp"
 #include <stanli/debug_switch.hpp>
 #include <stanli/execution_report.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/threading.hpp>
-
-#include <cstring>
 
 namespace stanli {
 
 using namespace lower_detail;
 
 namespace {
-
-std::string fallback_items(const CompiledModel& cm) {
-  std::string items;
-  for (const std::string& note : cm.interpreter_fallbacks)
-    items += (items.empty() ? "" : "; ") + note;
-  return items;
-}
-
-std::string report_request() {
-  return "Please report this at https://github.com/seantalts/stanli/issues "
-         "with this message and the model. stanli build " +
-         std::string(runtime_build_id()) + ".";
-}
 
 // Whether a user function can reach itself through calls, directly or
 // through other functions. Any spelling of a defined function's key counts
@@ -160,9 +144,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
              static_cast<int64_t>(mir_text.size()));
   Lowering lo(data, prep, dumper, "log_prob", WaRng(seed));
   lo.compile_options = options;
-  if (const char* refuse = std::getenv("STANLI_NO_INTERPRETER");
-      refuse != nullptr && refuse[0] != '\0' && std::strcmp(refuse, "0") != 0)
-    lo.compile_options.allow_interpreter = false;
   // Every model lowers directly from MIR to one StanLIR program per entry
   // point (lower_direct.cpp); MirInterp runs only transformed data and the
   // constrained inits.
@@ -242,24 +223,6 @@ void CompiledModel::UncParam::append_names(
                                    leaf.dims.end());
     append_free_names(prefix, own, leaf.len / leaf.elements(), out);
   });
-}
-
-std::string interpreter_error(const CompiledModel& cm) {
-  return "stanli: the MIR interpreter is not allowed (allow_interpreter is "
-         "false, or STANLI_NO_INTERPRETER is set) and parts of this model "
-         "have no compiled path: " +
-         fallback_items(cm) +
-         ". Allow it to run them through the MIR interpreter, which is far "
-         "slower. " +
-         report_request();
-}
-
-std::string interpreter_warning(const CompiledModel& cm) {
-  if (cm.interpreter_fallbacks.empty()) return "";
-  return "stanli: parts of this model have no compiled path and run through "
-         "the MIR interpreter, which is far slower: " +
-         fallback_items(cm) + ". " + report_request() +
-         " Set STANLI_NO_INTERPRETER=1 to refuse such models.";
 }
 
 }  // namespace stanli

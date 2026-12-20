@@ -208,38 +208,6 @@ inline void log_softmax_rule(int64_t n, const double* out,
   }
 }
 
-// Shifted log(I_0(z)) - z for z >= 7.75, matching Stan Math's
-// log_modified_bessel_first_kind(0, z) polynomial coefficients without adding
-// and subtracting z (avoiding catastrophic cancellation for large z).
-inline double log_bessel_i0_minus_z(double z) {
-  const double inv_z = 1.0 / z;
-  double p = 0.0;
-  if (z < 500.0) {
-    static constexpr double P[22] = {
-        3.98942280401425088e-01,  4.98677850604961985e-02,
-        2.80506233928312623e-02,  2.92211225166047873e-02,
-        4.44207299493659561e-02,  1.30970574605856719e-01,
-        -3.35052280231727022e+00, 2.33025711583514727e+02,
-        -1.13366350697172355e+04, 4.24057674317867331e+05,
-        -1.23157028595698731e+07, 2.80231938155267516e+08,
-        -5.01883999713777929e+09, 7.08029243015109113e+10,
-        -7.84261082124811106e+11, 6.76825737854096565e+12,
-        -4.49034849696138065e+13, 2.24155239966958995e+14,
-        -8.13426467865659318e+14, 2.02391097391687777e+15,
-        -3.08675715295370878e+15, 2.17587543863819074e+15};
-    p = P[21];
-    for (int i = 20; i >= 0; --i) p = p * inv_z + P[i];
-  } else {
-    static constexpr double P[5] = {
-        3.98942280401432905e-01, 4.98677850491434560e-02,
-        2.80506308916506102e-02, 2.92179096853915176e-02,
-        4.53371208762579442e-02};
-    p = P[4];
-    for (int i = 3; i >= 0; --i) p = p * inv_z + P[i];
-  }
-  return std::log(p) - 0.5 * std::log(z);
-}
-
 // 1 - d/dz log(I_0(z)) = 1 - I_1(z)/I_0(z) for z >= 0, evaluated directly
 // from Stan Math's asymptotic polynomial for z >= 7.75 to avoid cancellation
 // in log(I_1(z)) - log(I_0(z)) and in 1 - I_1(z)/I_0(z).
