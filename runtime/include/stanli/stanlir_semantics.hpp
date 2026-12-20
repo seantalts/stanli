@@ -154,7 +154,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Erf) {
     return std::erf(x);
   } else if constexpr (op == UnaryOp::Erfc) {
-    return stanli::block_math::erfc_lane(x);
+    return stanli::block_math::erfc_scalar(x);
   } else if constexpr (op == UnaryOp::Floor) {
     return std::floor(x);
   } else if constexpr (op == UnaryOp::Ceil) {
@@ -326,7 +326,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Erf) {
     table_pullback(OP_ERF, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Erfc) {
-    acc += t * stanli::block_math::erfc_slope_lane(x);
+    acc += t * stanli::block_math::erfc_slope_scalar(x);
   } else if constexpr (op == UnaryOp::Inv) {
     table_pullback(OP_INV, x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1m) {

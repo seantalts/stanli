@@ -163,9 +163,29 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_far(double x) noexcept {
   return x == x ? y : x;
 }
 
+// Whether erfc_scalar / erfc_slope_scalar / block_erfc / block_erfc_slope run
+// the rational lanes below. On baseline x86-64 (SSE2 without AVX2), libm's
+// erfc and exp (IFUNC AVX2+FMA on Linux glibc) are faster than SSE2-emulated
+// lanes, so baseline x86-64 builds call libm. Builds for AVX2, arm64 and WASM
+// run the lanes.
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+inline constexpr bool kBlockErfcLanes = false;
+#else
+inline constexpr bool kBlockErfcLanes = true;
+#endif
+
 // erfc(x) for every double.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_lane(double x) noexcept {
   return std::fabs(x) < kErfcNearMax ? erfc_near(x) : erfc_far(x);
+}
+
+// Scalar erfc(x): uses erfc_lane where faster than libm, std::erfc on baseline
+// x86-64.
+STANLI_BLOCK_ALWAYS_INLINE double erfc_scalar(double x) noexcept {
+  if constexpr (kBlockErfcLanes)
+    return erfc_lane(x);
+  else
+    return std::erfc(x);
 }
 
 // The slope of erfc, -2/sqrt(pi) exp(-x^2), for every double: x^2 split
@@ -185,6 +205,17 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
   const double e = exp_tab_dd<600>(-x2, -err);
   const double y = (kNegTwoOverSqrtPi * e) * 0x1p-600;
   return big ? (x == x ? -0.0 : x) : y;
+}
+
+// Scalar erfc'(x) = -2/sqrt(pi) * exp(-x^2): uses erfc_slope_lane where faster
+// than libm, libm exp on baseline x86-64.
+STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_scalar(double x) noexcept {
+  if constexpr (kBlockErfcLanes) {
+    return erfc_slope_lane(x);
+  } else {
+    constexpr double kNegTwoOverSqrtPi = -1.1283791670955125738961589031215452;
+    return kNegTwoOverSqrtPi * std::exp(-(x * x));
+  }
 }
 
 // lgamma for positive x, after fdlibm's e_lgamma_r.c with each branch made a
@@ -674,7 +705,7 @@ using veclift::math_tables::kSqrtTwoPi;
 STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
   if (x < kPhiUnderflowX) return 0.0;
   if (x > kPhiOverflowX) return 1.0;
-  return 0.5 * erfc_lane(-kPhiInvSqrtTwo * x);
+  return 0.5 * erfc_scalar(-kPhiInvSqrtTwo * x);
 }
 
 // Wichura AS241 inverse standard normal CDF for p in [0, 1].

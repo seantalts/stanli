@@ -443,7 +443,7 @@ void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
 // Active plain left solve for matrices above kSmallSolve: PartialPivLU with
 // transparent fallback to HouseholderQR for non-finite inputs, singular or
 // near-singular pivots, or non-finite results.
-void lu_or_qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
+inline void lu_or_qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
   const int64_t n = a.rows();
   if (a.allFinite() && b.allFinite()) {
     const Eigen::PartialPivLU<MatD> factor(a);

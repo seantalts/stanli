@@ -39,22 +39,13 @@ inline void gp_vec_exp(const double* in, double* out, size_t n) {
     const int count = static_cast<int>(n);
     vvexp(out, in, &count);
   } else {
-    size_t off = 0;
-    while (off < n) {
-      const int chunk = static_cast<int>(std::min<size_t>(
-          n - off, static_cast<size_t>(std::numeric_limits<int>::max())));
-      block_math::block_exp(in + off, out + off, chunk);
-      off += static_cast<size_t>(chunk);
-    }
+    for (size_t i = 0; i < n; ++i) out[i] = block_math::exp_scalar(in[i]);
   }
 #else
-  size_t off = 0;
-  while (off < n) {
-    const int chunk = static_cast<int>(std::min<size_t>(
-        n - off, static_cast<size_t>(std::numeric_limits<int>::max())));
-    block_math::block_exp(in + off, out + off, chunk);
-    off += static_cast<size_t>(chunk);
-  }
+  // Use table-driven exp_scalar (<= 0.501 ULP) rather than block_exp's
+  // 2-ULP SSE2 polynomial so ill-conditioned GP Cholesky factors keep
+  // sub-1e-9 log-density parity on baseline x86-64 builds.
+  for (size_t i = 0; i < n; ++i) out[i] = block_math::exp_scalar(in[i]);
 #endif
   // Preserve exact std::exp rounding in subnormal/underflow/overflow tails
   // (e.g. exp(-737) scaled by sigma^2 = 1e300).

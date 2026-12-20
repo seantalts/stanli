@@ -703,7 +703,7 @@ PureBinary pure_binary(uint16_t op) noexcept {
 
 double std_log_pure(double x) noexcept { return std::log(x); }
 double erfc_slope_pure(double x) noexcept {
-  return block_math::erfc_slope_lane(x);
+  return block_math::erfc_slope_scalar(x);
 }
 double digamma_pure(double x) noexcept { return block_math::digamma_scalar(x); }
 double phi_unchecked_pure(double x) noexcept {

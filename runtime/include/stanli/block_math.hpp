@@ -554,18 +554,8 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   }
 }
 
-// Whether block_erfc and block_erfc_slope run the vectorized lanes of
-// block_math_special.hpp. On baseline x86-64 the compilers vectorize them
-// only 2 wide, without a table gather, and libm's erfc and exp are faster,
-// so those builds call libm per lane, as the scalar ops do. Builds for
-// AVX2 (-march=native and the like), arm64 and WASM run the lanes.
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
-inline constexpr bool kBlockErfcLanes = false;
-#else
-inline constexpr bool kBlockErfcLanes = true;
-#endif
-
-// erfc of a block's lanes (erfc_lane, block_math_special.hpp). The lanes
+// erfc of a block's lanes (erfc_lane, block_math_special.hpp; gated on
+// kBlockErfcLanes). The lanes
 // of |x| < 1.25 and the others take different halves of the arithmetic, and
 // one loop with both spills on 32-register targets (8.4 ns an element on an
 // Apple M-series core, against 1.7 and 4.3 ns for the halves alone and 8 for
