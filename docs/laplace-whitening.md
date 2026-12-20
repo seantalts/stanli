@@ -164,7 +164,3 @@ Whitening changes the sampler's coordinates without changing the target
 distribution. Compare posterior means and standard deviations against a default
 fit on the same data: treat a mean difference above ~0.3 posterior SDs or R-hat
 above 1.05 as a sign of non-convergence.
-
-[`tools/laplace_whiten_acceptance.py`](../tools/laplace_whiten_acceptance.py)
-runs this comparison on six models and scores them by minimum bulk ESS per
-gradient.

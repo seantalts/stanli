@@ -1358,10 +1358,6 @@ set_tests_properties(test_jit_tier1_disabled PROPERTIES
   ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
-add_executable(bench_mir_decode tools/bench_mir_decode.cpp
-  $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_link_libraries(bench_mir_decode PRIVATE stanli)
-add_dependencies(bench_mir_decode stanli_mir_fixtures)
 add_test(NAME test_prep_only
          COMMAND bench_grad tests/fixtures/ar1.mir
                  tests/fixtures/ar1.json --prep
@@ -1399,24 +1395,6 @@ target_link_libraries(bench_dense_blas PRIVATE stanli)
 add_executable(bench_sparse_product EXCLUDE_FROM_ALL
   tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
 target_link_libraries(bench_sparse_product PRIVATE stanli)
-# Stress of Accelerate's BLAS and LAPACK routines with its own threads, each
-# call compared with the single-threaded result. Needs macOS 15 or later.
-if(APPLE)
-  add_executable(stress_blas_threads EXCLUDE_FROM_ALL
-    tools/stress_blas_threads.cpp)
-  target_link_libraries(stress_blas_threads PRIVATE "-framework Accelerate")
-  add_executable(stress_blas_threads_new_lapack EXCLUDE_FROM_ALL
-    tools/stress_blas_threads.cpp)
-  target_compile_definitions(stress_blas_threads_new_lapack PRIVATE
-    STRESS_NEW_LAPACK)
-  # The tool calls BLASSetThreading directly and runs only on macOS 15+.
-  target_compile_options(stress_blas_threads PRIVATE
-    -Wno-unguarded-availability-new)
-  target_compile_options(stress_blas_threads_new_lapack PRIVATE
-    -Wno-unguarded-availability-new)
-  target_link_libraries(stress_blas_threads_new_lapack PRIVATE
-    "-framework Accelerate")
-endif()
 add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 target_link_libraries(execution_manifest PRIVATE stanli)
