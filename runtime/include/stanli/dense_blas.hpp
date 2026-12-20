@@ -202,6 +202,7 @@ namespace dense_blas {
 using jit_blas::buffers_overlap;
 
 #ifdef STANLI_ACCELERATE
+inline namespace accelerate_backend {
 
 inline constexpr bool kSpdInverseNeedsWork = false;
 
@@ -298,7 +299,10 @@ inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
   return blas::potri_lower(n, inv, ldinv);
 }
 
+}  // namespace accelerate_backend
+
 #elif defined(STANLI_HAS_JIT_BLAS)
+inline namespace jit_blas_backend {
 
 inline constexpr bool kSpdInverseNeedsWork = true;
 
@@ -343,7 +347,10 @@ inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
                                                                          : -1;
 }
 
+}  // namespace jit_blas_backend
+
 #else
+inline namespace disabled_backend {
 
 inline constexpr bool kSpdInverseNeedsWork = false;
 
@@ -398,6 +405,8 @@ inline int spd_inverse_from_chol(int64_t, const double*, int64_t, double*,
                                  int64_t, double*) {
   return -1;
 }
+
+}  // namespace disabled_backend
 
 #endif
 
