@@ -343,6 +343,27 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
 }
 
+// High/low split of log_normal(x) for positive normal x >= 2 (hi is exact,
+// |lo| <= 0.42, hi + lo preserves ~60 bits of accuracy without a table load).
+STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(double x, double& hi,
+                                              double& lo) noexcept {
+  const uint64_t ix = double_bits(x);
+  const uint64_t k = ((ix + kLogMagic) >> 52) - 1023;
+  const double m = bits_double(ix - (k << 52));
+  const double f = m - 1.0;
+  const double s = f / (2.0 + f);
+  const double z = s * s;
+  const double w = z * z;
+  const double t1 = w * (kLog1pLp2 + w * (kLog1pLp4 + w * kLog1pLp6));
+  const double t2 =
+      z * (kLog1pLp1 + w * (kLog1pLp3 + w * (kLog1pLp5 + w * kLog1pLp7)));
+  const double R = t2 + t1;
+  const double hfsq = 0.5 * f * f;
+  const double dk = bits_double(double_bits(kRoundShift) + k) - kRoundShift;
+  hi = dk * kLn2Hi;
+  lo = f - (hfsq - (s * (hfsq + R) + dk * kLn2Lo));
+}
+
 using veclift::math_tables::kLog1pUnitCorrScale;
 using veclift::math_tables::kLog1pUnitSqrt2;
 

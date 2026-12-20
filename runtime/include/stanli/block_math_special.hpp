@@ -14,6 +14,9 @@
 
 #include <cmath>
 #include <cstdint>
+#if !defined(_WIN32) && !defined(__MINGW32__)
+#include <math.h>
+#endif
 
 namespace stanli {
 namespace block_math {
@@ -317,6 +320,323 @@ STANLI_BLOCK_ALWAYS_INLINE double lgamma_lane(double x) noexcept {
   return x < 2.0   ? lgamma_lane_small(x)
          : x < 8.0 ? lgamma_lane_mid(x)
                    : lgamma_lane_big(x);
+}
+
+// Reentrant lgamma fallback for values outside [kLgammaLaneMin,
+// kLgammaLaneMax).
+STANLI_BLOCK_ALWAYS_INLINE double lgamma_fallback_scalar(double x) noexcept {
+#if !defined(_WIN32) && !defined(__MINGW32__)
+  int sign = 1;
+  return ::lgamma_r(x, &sign);
+#else
+  return std::lgamma(x);
+#endif
+}
+
+// Pure-double scalar lgamma(x): lgamma_lane for positive doubles in
+// [kLgammaLaneMin, kLgammaLaneMax) (<= 2 ULP, exact 0 at 1 and 2) and
+// reentrant libm outside. Skips the integer lookup table check to avoid
+// trunc() overhead on every non-integer call.
+STANLI_BLOCK_ALWAYS_INLINE double lgamma_scalar(double x) noexcept {
+  if (x >= kLgammaLaneMin && x < kLgammaLaneMax) return lgamma_lane(x);
+  return lgamma_fallback_scalar(x);
+}
+
+// ---------------------------------------------------------------------------
+// digamma (psi)
+//
+// Two branch-free regions covering all positive finite doubles (<= 1 ULP):
+//   small  0 < x < 2:   for x < 1 shift y = x + 1 and subtract 1/x; evaluate
+//                       ((y - root_hi) - root_lo) * P_small(y-1) / Q_small(y-1)
+//                       (exact root subtraction avoids cancellation near
+//                       1.4616321449683623).
+//   big    2 <= x:      log_normal_dd(x) - 0.5/x - z * P_big(z) / Q_big(z),
+//                       where z = 1/x^2 in [0, 0.25]. Adding the low part of
+//                       log(x) and the correction before hi keeps <= 1 ULP
+//                       even for large x (~7e6 in epinow2_estimate_secondary).
+// Negative non-integers use the reflection formula psi(x) = psi(1 - x) -
+// pi * cot(pi * x); poles (0, -1, -2, ..., -inf) and NaN return NaN.
+// ---------------------------------------------------------------------------
+
+using veclift::math_tables::kDigammaBigD;
+using veclift::math_tables::kDigammaBigN;
+using veclift::math_tables::kDigammaPi;
+using veclift::math_tables::kDigammaRootHi;
+using veclift::math_tables::kDigammaRootLo;
+using veclift::math_tables::kDigammaSmallC0Hi;
+using veclift::math_tables::kDigammaSmallC0Lo;
+using veclift::math_tables::kDigammaSmallD;
+using veclift::math_tables::kDigammaSmallN;
+
+STANLI_BLOCK_ALWAYS_INLINE double digamma_lane_small(double x) noexcept {
+  const bool lt1 = x < 1.0;
+  const double y = lt1 ? x + 1.0 : x;
+  const double shift = lt1 ? -1.0 / x : 0.0;
+  const double t = (y - kDigammaRootHi) - kDigammaRootLo;
+  const double p =
+      madd(t,
+           madd(t,
+                madd(t,
+                     madd(t, madd(t, kDigammaSmallN[5], kDigammaSmallN[4]),
+                          kDigammaSmallN[3]),
+                     kDigammaSmallN[2]),
+                kDigammaSmallN[1]),
+           kDigammaSmallN[0]);
+  const double q =
+      madd(t,
+           madd(t,
+                madd(t,
+                     madd(t, madd(t, kDigammaSmallD[4], kDigammaSmallD[3]),
+                          kDigammaSmallD[2]),
+                     kDigammaSmallD[1]),
+                kDigammaSmallD[0]),
+           1.0);
+  const double val = kDigammaSmallC0Hi + (kDigammaSmallC0Lo + t * (p / q));
+  return shift + t * val;
+}
+
+STANLI_BLOCK_ALWAYS_INLINE double digamma_lane_big(double x) noexcept {
+  double hi, lo;
+  log_normal_dd(x, hi, lo);
+  const double inv_x = 1.0 / x;
+  const double z = inv_x * inv_x;
+  const double p =
+      madd(z,
+           madd(z,
+                madd(z,
+                     madd(z,
+                          madd(z, madd(z, kDigammaBigN[6], kDigammaBigN[5]),
+                               kDigammaBigN[4]),
+                          kDigammaBigN[3]),
+                     kDigammaBigN[2]),
+                kDigammaBigN[1]),
+           kDigammaBigN[0]);
+  const double q =
+      madd(z,
+           madd(z,
+                madd(z,
+                     madd(z,
+                          madd(z, madd(z, kDigammaBigD[5], kDigammaBigD[4]),
+                               kDigammaBigD[3]),
+                          kDigammaBigD[2]),
+                     kDigammaBigD[1]),
+                kDigammaBigD[0]),
+           1.0);
+  const double corr = -(0.5 * inv_x) - z * (p / q);
+  return hi + (lo + corr);
+}
+
+// digamma(x) for finite x > 0.
+STANLI_BLOCK_ALWAYS_INLINE double digamma_lane(double x) noexcept {
+  return x < 2.0 ? digamma_lane_small(x) : digamma_lane_big(x);
+}
+
+// Cold reflection formula for negative finite x.
+STANLI_BLOCK_NOINLINE inline double digamma_neg_scalar(double x) noexcept {
+  const double ax = -x;
+  const double rnd = std::round(ax);
+  const double d = ax - rnd;  // exact by Sterbenz in [-0.5, 0.5]
+  if (d == 0.0) return std::numeric_limits<double>::quiet_NaN();
+  // psi(x) = psi(1 + ax) + pi * cot(pi * ax) = psi(1 + ax) + pi * cot(pi * d).
+  const double ad = std::fabs(d);
+  const double cot_ad =
+      ad > 0.25 ? std::tan(kDigammaPi * (0.5 - ad))
+                : std::cos(kDigammaPi * ad) / std::sin(kDigammaPi * ad);
+  const double cot = d < 0.0 ? -cot_ad : cot_ad;
+  const double pos = 1.0 + ax;
+  const double psi_pos = std::isfinite(pos)
+                             ? digamma_lane(pos)
+                             : std::numeric_limits<double>::infinity();
+  return psi_pos + kDigammaPi * cot;
+}
+
+// Pure-double digamma(x) over the full IEEE-754 double domain (matches
+// Boost/Stan Math pole/inf/NaN semantics without Boost headers).
+STANLI_BLOCK_ALWAYS_INLINE double digamma_scalar(double x) noexcept {
+  if (x >= 2.0) {
+    return std::isfinite(x) ? digamma_lane_big(x) : x;
+  }
+  if (x > 0.0) {
+    return digamma_lane_small(x);
+  }
+  if (!(x <= 0.0)) return x;  // NaN
+  if (x == 0.0 || !std::isfinite(x))
+    return std::numeric_limits<double>::quiet_NaN();
+  return digamma_neg_scalar(x);
+}
+
+// ---------------------------------------------------------------------------
+// lbeta (pure-double, matching stan::math::lbeta's Stirling decomposition)
+// ---------------------------------------------------------------------------
+
+using veclift::math_tables::kLbetaHalfLogTwoPi;
+using veclift::math_tables::kLbetaStirling;
+using veclift::math_tables::kLbetaStirlingUseful;
+
+STANLI_BLOCK_ALWAYS_INLINE double lbeta_stirling_diff(double x) noexcept {
+  const double inv_x = 1.0 / x;
+  const double z = inv_x * inv_x;
+  const double p =
+      madd(z,
+           madd(z,
+                madd(z,
+                     madd(z, madd(z, kLbetaStirling[5], kLbetaStirling[4]),
+                          kLbetaStirling[3]),
+                     kLbetaStirling[2]),
+                kLbetaStirling[1]),
+           kLbetaStirling[0]);
+  return inv_x * p;
+}
+
+// lbeta(a, b) for non-negative a, b (or NaN if either is NaN). Caller checks
+// for negative inputs if domain errors should throw.
+STANLI_BLOCK_ALWAYS_INLINE double lbeta_unchecked_scalar(double a,
+                                                         double b) noexcept {
+  if (std::isnan(a) || std::isnan(b))
+    return std::numeric_limits<double>::quiet_NaN();
+  const double x = a < b ? a : b;
+  const double y = a < b ? b : a;
+  if (x == 0.0) return std::numeric_limits<double>::infinity();
+  if (!std::isfinite(y)) return -std::numeric_limits<double>::infinity();
+  if (y < kLbetaStirlingUseful) {
+    return lgamma_scalar(x) + lgamma_scalar(y) - lgamma_scalar(x + y);
+  }
+  const double xy = x + y;
+  const double x_over_xy = x / xy;
+  if (x < kLbetaStirlingUseful) {
+    const double sdiff = lbeta_stirling_diff(y) - lbeta_stirling_diff(xy);
+    const double stirling =
+        (y - 0.5) * log1p_scalar(-x_over_xy) + x * (1.0 - log_scalar(xy));
+    return stirling + lgamma_scalar(x) + sdiff;
+  }
+  const double sdiff =
+      lbeta_stirling_diff(x) + lbeta_stirling_diff(y) - lbeta_stirling_diff(xy);
+  const double stirling = (x - 0.5) * log_scalar(x_over_xy) +
+                          y * log1p_scalar(-x_over_xy) + kLbetaHalfLogTwoPi -
+                          0.5 * log_scalar(y);
+  return stirling + sdiff;
+}
+
+// ---------------------------------------------------------------------------
+// Phi and inv_Phi (pure-double, zero Boost headers)
+// ---------------------------------------------------------------------------
+
+using veclift::math_tables::kInvPhiA;
+using veclift::math_tables::kInvPhiB;
+using veclift::math_tables::kInvPhiBigInt;
+using veclift::math_tables::kInvPhiC;
+using veclift::math_tables::kInvPhiD;
+using veclift::math_tables::kInvPhiE;
+using veclift::math_tables::kInvPhiF;
+using veclift::math_tables::kInvPhiMirrorMin;
+using veclift::math_tables::kInvPhiTinyMin;
+using veclift::math_tables::kPhiInvSqrtTwo;
+using veclift::math_tables::kPhiInvSqrtTwoPi;
+using veclift::math_tables::kPhiOverflowX;
+using veclift::math_tables::kPhiUnderflowX;
+using veclift::math_tables::kSqrtTwoPi;
+
+// Standard normal CDF Phi(x) = 0.5 * erfc(-x / sqrt(2)) for non-NaN x.
+STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
+  if (x < kPhiUnderflowX) return 0.0;
+  if (x > kPhiOverflowX) return 1.0;
+  return 0.5 * erfc_lane(-kPhiInvSqrtTwo * x);
+}
+
+// Wichura AS241 inverse standard normal CDF for p in [0, 1].
+STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_unchecked_scalar(double p) noexcept {
+  double sign = 1.0;
+  if (p >= kInvPhiMirrorMin) {
+    p = (kInvPhiBigInt - kInvPhiBigInt * p) / kInvPhiBigInt;
+    sign = -1.0;
+  }
+  if (p < kInvPhiTinyMin)
+    return sign * (-std::numeric_limits<double>::infinity());
+  if (p == 1.0) return sign * std::numeric_limits<double>::infinity();
+
+  const double q = p - 0.5;
+  double val;
+  if (std::fabs(q) <= 0.425) {
+    const double r = 0.180625 - q * q;
+    const double num =
+        q * (((((((kInvPhiA[7] * r + kInvPhiA[6]) * r + kInvPhiA[5]) * r +
+                 kInvPhiA[4]) *
+                    r +
+                kInvPhiA[3]) *
+                   r +
+               kInvPhiA[2]) *
+                  r +
+              kInvPhiA[1]) *
+                 r +
+             kInvPhiA[0]);
+    const double den =
+        (((((((kInvPhiB[6] * r + kInvPhiB[5]) * r + kInvPhiB[4]) * r +
+             kInvPhiB[3]) *
+                r +
+            kInvPhiB[2]) *
+               r +
+           kInvPhiB[1]) *
+              r +
+          kInvPhiB[0]) *
+             r +
+         1.0);
+    return sign * (num / den);
+  }
+  double r = q < 0.0 ? p : 1.0 - p;
+  if (r <= 0.0) return 0.0;
+  r = std::sqrt(-log_scalar(r));
+  if (r <= 5.0) {
+    r += -1.6;
+    const double num =
+        (((((((kInvPhiC[7] * r + kInvPhiC[6]) * r + kInvPhiC[5]) * r +
+             kInvPhiC[4]) *
+                r +
+            kInvPhiC[3]) *
+               r +
+           kInvPhiC[2]) *
+              r +
+          kInvPhiC[1]) *
+             r +
+         kInvPhiC[0]);
+    const double den =
+        (((((((kInvPhiD[6] * r + kInvPhiD[5]) * r + kInvPhiD[4]) * r +
+             kInvPhiD[3]) *
+                r +
+            kInvPhiD[2]) *
+               r +
+           kInvPhiD[1]) *
+              r +
+          kInvPhiD[0]) *
+             r +
+         1.0);
+    val = num / den;
+  } else {
+    r -= 5.0;
+    const double num =
+        (((((((kInvPhiE[7] * r + kInvPhiE[6]) * r + kInvPhiE[5]) * r +
+             kInvPhiE[4]) *
+                r +
+            kInvPhiE[3]) *
+               r +
+           kInvPhiE[2]) *
+              r +
+          kInvPhiE[1]) *
+             r +
+         kInvPhiE[0]);
+    const double den =
+        (((((((kInvPhiF[6] * r + kInvPhiF[5]) * r + kInvPhiF[4]) * r +
+             kInvPhiF[3]) *
+                r +
+            kInvPhiF[2]) *
+               r +
+           kInvPhiF[1]) *
+              r +
+          kInvPhiF[0]) *
+             r +
+         1.0);
+    val = num / den;
+  }
+  return q < 0.0 ? -sign * val : sign * val;
 }
 
 }  // namespace block_math

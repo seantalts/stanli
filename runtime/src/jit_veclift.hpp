@@ -357,6 +357,11 @@ PureBinary pure_binary(uint16_t op) noexcept;
 // libm std::log for adjoint rules (pow_rule, lmultiply_rule) that call
 // std::log directly rather than unary_value_of<UnaryOp::Log>.
 double std_log_pure(double x) noexcept;
+double erfc_slope_pure(double x) noexcept;
+double digamma_pure(double x) noexcept;
+double phi_unchecked_pure(double x) noexcept;
+double inv_phi_unchecked_pure(double x) noexcept;
+double lbeta_unchecked_pure(double a, double b) noexcept;
 
 }  // namespace cppjit
 #endif  // STANLI_CPPJIT_FRONTEND

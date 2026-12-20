@@ -12,6 +12,7 @@
 #include "jit_veclift_linalg.hpp"
 
 #include <stanli/block_math_prim.hpp>
+#include <stanli/block_math_special.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
@@ -434,6 +435,29 @@ bool Emitter::lower_unary(const Op& op) {
         put(out(op), 0, y);
         return true;
       }
+      if (n == 1 && u == UnaryOp::Table &&
+          (op.aux == OP_PHI || op.aux == OP_INV_PHI)) {
+        const Value x = el(in(op, 0), 0);
+        const bool is_phi = op.aux == OP_PHI;
+        const Value bad = is_phi
+                              ? b().cmp(Cond::Ne, x, x)
+                              : b().cmp(Cond::Ne,
+                                        b().band(b().cmp(Cond::Ge, x, cf(0.0)),
+                                                 b().cmp(Cond::Le, x, cf(1.0))),
+                                        ci32(1));
+        const mj::Block cold = branch_cold(bad);
+        const mj::Block cont = b().current();
+        b().set_block(cold);
+        b().call((const void*)&h_unary, mj::sig_of(&h_unary),
+                 {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
+                  b().add(V_, ci(voff(out(op)) * 8))});
+        fail_now();
+        b().set_block(cont);
+        const void* fn = is_phi ? (const void*)&phi_unchecked_pure
+                                : (const void*)&inv_phi_unchecked_pure;
+        put(out(op), 0, call_pure(fn, kSigUnary, {x}));
+        return true;
+      }
       // A libm function that cannot throw: call it directly, as the
       // interpreter's unary_value does. vm_vunary_disjoint runs InvLogit
       // and Log1pExp over four or more elements through block_math, whose
@@ -535,6 +559,26 @@ bool Emitter::lower_binary(const Op& op) {
         put(out(op), k,
             call_pure((const void*)f, kSigBinary,
                       {el(in(op, 0), k), el(in(op, 1), k)}));
+      return true;
+    }
+    case BinaryOp::Lbeta: {
+      if (n != 1) return false;
+      const Value a = el(in(op, 0), 0), z = el(in(op, 1), 0);
+      const Value neg =
+          b().bor(b().cmp(Cond::Lt, a, cf(0.0)), b().cmp(Cond::Lt, z, cf(0.0)));
+      const Value no_nan =
+          b().band(b().cmp(Cond::Eq, a, a), b().cmp(Cond::Eq, z, z));
+      const Value bad = b().band(neg, no_nan);
+      const mj::Block cold = branch_cold(bad);
+      const mj::Block cont = b().current();
+      b().set_block(cold);
+      b().call((const void*)&h_binary, mj::sig_of(&h_binary),
+               {F_, ci32((int32_t)op.sub), a, z,
+                b().add(V_, ci(voff(out(op)) * 8))});
+      fail_now();
+      b().set_block(cont);
+      put(out(op), 0,
+          call_pure((const void*)&lbeta_unchecked_pure, kSigBinary, {a, z}));
       return true;
     }
     default: {
@@ -831,19 +875,26 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 }
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
-  return u != UnaryOp::Log1m && has_inline_unary_pullback(u);
+  return u == UnaryOp::Lgamma ||
+         (u != UnaryOp::Log1m && has_inline_unary_pullback(u));
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
                                    const ValueFn& x, const ValueFn& y) {
+  if (u == UnaryOp::Erfc) {
+    const Value a = acc();
+    const Value sl = call_pure((const void*)&erfc_slope_pure, kSigUnary, {x()});
+    return b().add(a, b().mul(s, sl));
+  }
+  if (u == UnaryOp::Lgamma) {
+    const Value a = acc();
+    const Value dg = call_pure((const void*)&digamma_pure, kSigUnary, {x()});
+    return b().add(a, b().mul(s, dg));
+  }
   if (!has_unary_pullback_into(u)) return Value{};
   return emit_unary_pullback_into(
       b(), Type::F64, [this](double c) { return cf(c); }, u, s, acc, x, y,
-      [this](Value arg) {
-        // Match optable.hpp erfc_slope()'s std::exp(-(x * x)) bitwise.
-        return b().call((const void*)&cold_std_exp, kSigUnary, {arg},
-                        /*nomem=*/true);
-      });
+      [this](Value arg) { return emit_exp_scalar(arg); });
 }
 
 Value Emitter::adj_addr(int64_t byte_off) { return b().add(A_, ci(byte_off)); }
@@ -1023,7 +1074,25 @@ bool Emitter::lower_adj_accum(const Op& op) {
       if (!has_cell(d) || L(s) != 1 || L(d) != 1) return false;
       const int64_t c = coff(d) * 8;
       const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
+      const uint32_t uaux = op.aux >> 16;
       const Value rs = get(s);
+      if (u == UnaryOp::Table && (uaux == OP_PHI || uaux == OP_INV_PHI)) {
+        const Value a = ow ? cf(0.0) : load_adj(c);
+        if (uaux == OP_PHI) {
+          const Value rx = get(x);
+          const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
+          const Value delta =
+              b().mul(b().mul(rs, cf(block_math::kPhiInvSqrtTwoPi)), ex);
+          store_adj(c, b().add(a, delta));
+        } else {
+          const Value ry = get(y);
+          const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
+          const Value delta =
+              b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex));
+          store_adj(c, b().add(a, delta));
+        }
+        return true;
+      }
       const Value r = unary_pullback_into(
           u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
           [&] { return get(x); }, [&] { return get(y); });
@@ -1104,6 +1173,28 @@ bool Emitter::lower_adj_accum(const Op& op) {
         };
         if (ca >= 0) into(ca, pa);
         if (cb >= 0) into(cb, pb);
+        return true;
+      }
+      if (bop == BinaryOp::Lbeta && !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb);
+        const Value dab =
+            call_pure((const void*)&digamma_pure, kSigUnary, {b().add(ra, rb)});
+        const auto into = [&](int64_t c, Value x) {
+          if (ow)
+            store_adj(c, b().add(cf(0.0), x));
+          else
+            acc_adj(c, x, false, false);
+        };
+        if (ca >= 0) {
+          const Value da =
+              call_pure((const void*)&digamma_pure, kSigUnary, {ra});
+          into(ca, b().mul(t, b().sub(da, dab)));
+        }
+        if (cb >= 0) {
+          const Value db =
+              call_pure((const void*)&digamma_pure, kSigUnary, {rb});
+          into(cb, b().mul(t, b().sub(db, dab)));
+        }
         return true;
       }
       auto rule = std::make_unique<BinRule>();
