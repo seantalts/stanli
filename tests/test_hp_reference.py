@@ -23,7 +23,7 @@ try:
     import mpextra
     import mpfun
     import mptrans
-    from mpvals import Mat, Vec
+    from mpvals import Mat, StanReject, Vec
     HAVE_MP = True
 except ImportError:
     HAVE_MP = False
@@ -514,6 +514,52 @@ class Densities(unittest.TestCase):
     def test_lognormal_with_all_data_arguments_is_dropped_under_propto(self):
         a = mpdens.lpdf("lognormal", [mpf(1), mpf(0), mpf(1)], [False, False, False], True)
         self.assertEqual(a, 0)
+
+    def test_loglogistic_propto_mixed_activity_matches_stan_math(self):
+        y, alpha, beta = mpf("1.5"), mpf("1.2"), mpf("2.0")
+        full = mpdens.lpdf("loglogistic", [y, alpha, beta], [True, True, True], False)
+        # Only alpha active: Stan Math retains all four terms.
+        self.close(mpdens.lpdf("loglogistic", [y, alpha, beta], [False, True, False], True), full)
+        # Only beta active: Stan Math retains all four terms.
+        self.close(mpdens.lpdf("loglogistic", [y, alpha, beta], [False, False, True], True), full)
+        # Only y active: Stan Math drops log(beta) - beta * log(alpha).
+        want_y = (beta - 1) * mp.log(y) - 2 * mp.log1p((y / alpha) ** beta)
+        self.close(mpdens.lpdf("loglogistic", [y, alpha, beta], [True, False, False], True), want_y)
+        self.assertEqual(mpdens.lpdf("loglogistic", [y, alpha, beta], [False, False, False], True), 0)
+
+    def test_pareto_support_guard_applies_under_propto(self):
+        self.assertEqual(
+            mpdens.lpdf("pareto", [mpf(1), mpf(2), mpf(3)], [False, False, True], True),
+            mpf("-inf"),
+        )
+        self.assertEqual(
+            mpdens.lpdf("pareto", [mpf(0), mpf(2), mpf(3)], [True, True, True], False),
+            mpf("-inf"),
+        )
+        self.assertEqual(
+            mpdens.lpdf("pareto", [mpf(1), mpf(2), mpf(3)], [False, False, False], True),
+            0,
+        )
+
+    def test_pareto_type_2_rejects_below_location(self):
+        with self.assertRaises(StanReject):
+            mpdens.lpdf("pareto_type_2", [mpf(0), mpf(1), mpf(1), mpf(2)], [True] * 4, False)
+        with self.assertRaises(StanReject):
+            mpdens.lpdf("pareto_type_2", [mpf(0), mpf(1), mpf(1), mpf(2)], [False] * 4, True)
+
+    def test_scaled_inv_chi_square_nonpositive_y_is_negative_infinity(self):
+        self.assertEqual(
+            mpdens.lpdf("scaled_inv_chi_square", [mpf(0), mpf(3), mpf("1.2")], [True] * 3, False),
+            mpf("-inf"),
+        )
+        self.assertEqual(
+            mpdens.lpdf("scaled_inv_chi_square", [mpf(-1), mpf(3), mpf("1.2")], [False, False, True], True),
+            mpf("-inf"),
+        )
+        self.assertEqual(
+            mpdens.lpdf("scaled_inv_chi_square", [mpf(0), mpf(3), mpf("1.2")], [False] * 3, True),
+            0,
+        )
 
     def test_von_mises_zero_concentration_is_uniform(self):
         a = mpextra.EXTRA_DENS["von_mises"]([mpf("0.4"), mpf(0), mpf(0)], [True, True, True], False)

@@ -45,7 +45,7 @@ def terms_of(fam, x):
     terms = mpdens.TERMS[fam]
     # Density points are already filtered to the support; skip the piecewise
     # support guard so central differences at y == a or y == b stay inside.
-    if fam in ("uniform", "pareto"):
+    if fam in ("uniform", "pareto", "scaled_inv_chi_square"):
         terms = terms[1:]
     return [fn(*x) for _, fn in terms]
 

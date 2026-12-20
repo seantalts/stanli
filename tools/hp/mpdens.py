@@ -86,6 +86,7 @@ def _terms():
     d("inv_chi_square", ((1,), lambda y, n: -(n / 2) * mp.log(2) - lg(n / 2)),
       ((0, 1), lambda y, n: -(n / 2 + 1) * mp.log(y)), ((0,), lambda y, n: -1 / (2 * y)))
     d("scaled_inv_chi_square",
+      ((0, 1, 2), lambda y, nu, s: mpf(0) if y > 0 else mpf("-inf")),
       ((1,), lambda y, nu, s: (nu / 2) * mp.log(nu / 2) - lg(nu / 2)),
       ((1, 2), lambda y, nu, s: nu * mp.log(s)),
       ((0, 1), lambda y, nu, s: -(nu / 2 + 1) * mp.log(y)),
@@ -113,11 +114,11 @@ def _terms():
     d("beta_proportion", ((2,), lambda y, m, k: lg(k)),
       ((1, 2), lambda y, m, k: -lg(m * k) - lg(k - m * k)),
       ((0, 1, 2), lambda y, m, k: (m * k - 1) * mp.log(y) + (k - m * k - 1) * log1m(y)))
-    d("loglogistic", ((2,), lambda y, a, b: mp.log(b)),
+    d("loglogistic", ((1, 2), lambda y, a, b: mp.log(b)),
       ((1, 2), lambda y, a, b: -b * mp.log(a)),
-      ((0, 2), lambda y, a, b: (b - 1) * mp.log(y)),
+      ((0, 1, 2), lambda y, a, b: (b - 1) * mp.log(y)),
       ((0, 1, 2), lambda y, a, b: -2 * mp.log1p((y / a) ** b)))
-    d("pareto", ((0, 1), lambda y, ym, a: mpf(0) if y >= ym else mpf("-inf")),
+    d("pareto", ((0, 1, 2), lambda y, ym, a: mpf(0) if y >= ym else mpf("-inf")),
       ((2,), lambda y, ym, a: mp.log(a)),
       ((0, 2), lambda y, ym, a: -(a + 1) * mp.log(y)),
       ((1, 2), lambda y, ym, a: a * mp.log(ym)))
@@ -146,6 +147,11 @@ def arity(name):
     return len(TERMS[name][0][1].__code__.co_varnames) if name in TERMS else None
 
 
+def _check_domain(name, vals):
+    if name == "pareto_type_2" and vals[0] < vals[1]:
+        raise StanReject("pareto_type_2_lpdf: Random variable is less than location parameter")
+
+
 def lpdf(name, args, ads, propto):
     if name not in TERMS:
         raise Unsupported("density " + name)
@@ -164,6 +170,11 @@ def lpdf(name, args, ads, propto):
             cols.append(None)
     if n is None:
         n = 1
+    if name == "pareto_type_2":
+        for i in range(n):
+            vals = [args[k] if c is None else (c[i] if len(c) == n else c[0])
+                    for k, c in enumerate(cols)]
+            _check_domain(name, vals)
     total = []
     for deps, fn in terms:
         if propto and not any(ads[i] for i in deps):
@@ -171,5 +182,8 @@ def lpdf(name, args, ads, propto):
         for i in range(n):
             vals = [args[k] if c is None else (c[i] if len(c) == n else c[0])
                     for k, c in enumerate(cols)]
-            total.append(fn(*vals))
+            val = fn(*vals)
+            if val == mpf("-inf"):
+                return mpf("-inf")
+            total.append(val)
     return term_sum(total) if total else mpf(0)
