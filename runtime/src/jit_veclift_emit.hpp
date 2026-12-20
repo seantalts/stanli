@@ -57,6 +57,8 @@ constexpr int32_t lp = (int32_t)offsetof(IrFrame, lp);
 constexpr int32_t lp_adj = (int32_t)offsetof(IrFrame, lp_adj);
 constexpr int32_t lp_comp = (int32_t)offsetof(IrFrame, lp_comp);
 constexpr int32_t mode = (int32_t)offsetof(IrFrame, mode);
+constexpr int32_t skip_adj_zero_prefix =
+    (int32_t)offsetof(IrFrame, skip_adj_zero_prefix);
 constexpr int32_t ctx_bound = (int32_t)offsetof(IrFrame, ctx_bound);
 constexpr int32_t tape_f64 = tape(offsetof(TapeArena, f64));
 constexpr int32_t tape_f64_top = tape(offsetof(TapeArena, f64_top));

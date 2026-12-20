@@ -1073,12 +1073,63 @@ struct VecGen {
     return true;
   }
 
+  // Compensated Scatter: ColdCtx::exec_adj_accum's fold_add per term (a plain
+  // add where the cell has no compensation cell).
+  bool adj_fold_scatter(OpId oi, const Op& op, int depth) {
+    if (op.n_in != 3) return false;
+    const ValueId d = e.in(op, 0), s = e.in(op, 1), idx = e.in(op, 2);
+    if (!e.has_cell(d)) return false;
+    const int64_t size = e.L(d), ls = e.L(s), n_idx = e.L(idx);
+    if (size >= (1ll << 31)) return false;
+    const bool run = (op.law & kGatherRun) != 0;
+    if (run && n_idx != 1) return false;
+    if (!run && ls != 1 && ls < n_idx) return false;
+    const int64_t eoff = e.comp_off(d);  // bytes, or -1
+    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
+    const mj::MemTag etag = eoff >= 0 ? e.arun(eoff / 8, size) : mj::MemTag{};
+    in_mem(s);
+    in_mem(idx);
+    e.with_slow_path(oi, op, depth, [&](mj::Block slow) {
+      const Value cb = aaddr(e.coff(d));
+      if (run) {
+        const Value st = run_start(idx, size, ls, slow);
+        if (ls == 1) {
+          fold_at(cb, ct(d, size), eb, etag, st, e.get(s));
+        } else if (ls > 1) {
+          const Value sb = vaddr(e.voff(s));
+          loop(ls, [&](Value k) {
+            const Value x = b().load_idx(Type::F64, sb, k, 3, vt(s));
+            fold_at(cb, ct(d, size), eb, etag, b().add(st, k), x);
+          });
+        }
+        wrote_adj();
+        return;
+      }
+      const Value sb = vaddr(e.voff(s));
+      const Value s0 = ls == 1 ? e.get(s) : Value{};
+      const Value ib = vaddr(e.voff(idx));
+      loop(
+          n_idx,
+          [&](Value k) {
+            const Value i =
+                checked(b().load_idx(Type::F64, ib, k, 3, vt(idx)), size, slow);
+            const Value x =
+                ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3, vt(s));
+            fold_at(cb, ct(d, size), eb, etag, i, x);
+          },
+          (op.law & kDescending) != 0);
+      wrote_adj();
+    });
+    return true;
+  }
+
   // Compensated Whole, Slice and 1-D Index: ColdCtx::exec_adj_accum's fold_add
   // per term (a plain add where the cell has no compensation cell).
   bool adj_fold(OpId oi, const Op& op, int depth) {
     const AdjMode mode = (AdjMode)op.sub;
     if (mode == AdjMode::InsertPull) return adj_fold_pull(oi, op, depth);
     if (mode == AdjMode::UnaryRule) return adj_fold_unary(op);
+    if (mode == AdjMode::Scatter) return adj_fold_scatter(oi, op, depth);
     if (mode != AdjMode::Whole && mode != AdjMode::Slice &&
         mode != AdjMode::Index)
       return false;

@@ -1,4 +1,5 @@
 // fuse_glm_gather and the categorical GLM rows (stanli/stanlir_fuse_glm.hpp).
+#include <stanli/block_math_prim.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
@@ -7,8 +8,6 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
-
-#include <stan/math/prim/fun/lgamma.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -28,10 +27,12 @@ namespace stanli {
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N) {
   FusedGlmOutcomeData out;
-  // Stan Math's sum(lgamma(y + 1)): an expression without packet access,
-  // which Eigen adds row by row.
+  // Match glm_kernels.cpp (block_math::lgamma_factorial), which sums
+  // lgamma(y + 1) row by row using the integer factorial table /
+  // lgamma_reentrant so fused and unfused paths agree bit-for-bit on MinGW
+  // as well as POSIX.
   for (int64_t n = 0; n < N; ++n) {
-    const double v = stan::math::lgamma(y[n] + 1.0);
+    const double v = block_math::lgamma_factorial(y[n]);
     out.lgamma_y_sum = n == 0 ? v : out.lgamma_y_sum + v;
   }
   if (f == GlmFamily::NegBinomial2Log && N > 0) {

@@ -16,6 +16,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
@@ -41,6 +42,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace stanli;
@@ -1871,6 +1873,48 @@ void check_elementwise_categorical_glm_rows() {
   check_clglm_rows("cat glm rows inf alpha", inf_alpha);
 }
 
+void check_concurrent_lgamma_factorial() {
+  if (!thread_safe_build()) return;
+  std::vector<int> y;
+  y.reserve(1024);
+  for (int i = 0; i < 512; ++i) y.push_back(i);        // in-table [0, 511]
+  for (int i = 0; i < 16; ++i) y.push_back(1000 + i);  // out-of-table (>= 512)
+  const FusedGlmOutcomeData ref_p = fused_glm_outcome_data(
+      GlmFamily::PoissonLog, y.data(), (int64_t)y.size());
+  const FusedGlmOutcomeData ref_nb = fused_glm_outcome_data(
+      GlmFamily::NegBinomial2Log, y.data(), (int64_t)y.size());
+  const double ref_out = block_math::lgamma_factorial(1000);
+  const double ref_in = block_math::lgamma_factorial(42);
+
+  constexpr int kThreads = 8;
+  constexpr int kIters = 16;
+  std::vector<uint8_t> ok((size_t)kThreads, 1);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t]() {
+      for (int it = 0; it < kIters; ++it) {
+        const FusedGlmOutcomeData p = fused_glm_outcome_data(
+            GlmFamily::PoissonLog, y.data(), (int64_t)y.size());
+        const FusedGlmOutcomeData nb = fused_glm_outcome_data(
+            GlmFamily::NegBinomial2Log, y.data(), (int64_t)y.size());
+        const double out_v = block_math::lgamma_factorial(1000);
+        const double in_v = block_math::lgamma_factorial(42);
+        if (!same_bits(p.lgamma_y_sum, ref_p.lgamma_y_sum) ||
+            !same_bits(nb.lgamma_y_sum, ref_nb.lgamma_y_sum) ||
+            !same_bits(out_v, ref_out) || !same_bits(in_v, ref_in)) {
+          ok[(size_t)t] = 0;
+          return;
+        }
+      }
+    });
+  }
+  for (std::thread& th : threads) th.join();
+  for (int t = 0; t < kThreads; ++t)
+    expect_true("concurrent lgamma_factorial thread " + std::to_string(t),
+                ok[(size_t)t] != 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1883,6 +1927,7 @@ int main() {
     sorted_cases(fam);
   check_chunked();
   check_team_bits();
+  check_concurrent_lgamma_factorial();
   check_env();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
