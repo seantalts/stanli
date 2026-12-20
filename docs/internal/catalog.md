@@ -46,7 +46,7 @@ paths and hashes in raw records unchanged.
 | [Native parallel reductions](research/parallelism.md) | Short topic map; follow links only as needed. |
 | [lp__ and dropped constants](../lp-constant.md) | Human-facing guide or maintained technical contract. |
 | [Tutorial: three small models through every layer](../lowering-walkthrough.md) | Three small models traced through compiler and execution layers. |
-| [Native within-chain reductions](../native-reduce-sum.md) | Supported opt-in within-chain parallelism and API settings. |
+| [Within-chain parallelism](../within-chain-parallelism.md) | Supported opt-in within-chain parallelism and API settings. |
 | [Native stanfit compatibility](../../notes/validation/2026-09-16-stanfit-compatibility.md) | Human-facing guide or maintained technical contract. |
 | [Generated models and R workflows](../teaching.md) | Human-facing guide or maintained technical contract. |
 | [Teaching Bayesian workflow with stanli](../teaching.md) | Human-facing guide or maintained technical contract. |

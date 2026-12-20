@@ -2495,48 +2495,58 @@ let model_only_annotation_tests () =
       let program = Wire.read encoded in
       ignore (find_function program "delete")
   | Error _ -> failwith "the keyword @vjp model did not compile model-only");
-  (* 2. @grad(vg) reaches vg through the annotation alone. stanc3 writes
-        [return vg(...).1;] as f's body, so drop that body to see the edge. *)
-  List.iter
-    (fun vg ->
-      let model =
-        Printf.sprintf {|
+  (* 2. @grad splits out a value-and-partials helper reached through the
+        annotation alone. stanc3 writes [return helper(...).1;] as f's body,
+        so drop that body to see the edge. *)
+  let grad_model = {|
         functions {
           real scale(real x) { return 3 * x; }
-          tuple(real, real) %s(real x) { return (x * x, scale(x)); }
-          @grad(%s)
-          real f(real x);
+          @grad
+          real f(real x) { return with_grad(x * x, scale(x)); }
         }
         parameters { real x; }
         model { target += f(x); }
-      |} vg vg in
-      let mir = compile ~model_only:false model in
-      require (List.mem vg (fn_names mir))
-        ("the @grad model has no function " ^ vg);
-      let bodiless =
-        { mir with
-          functions_block=
-            List.map
-              (fun (fn : _ Program.fun_def) ->
-                if String.equal fn.fdname "f" then {fn with fdbody= None}
-                else fn)
-              mir.functions_block } in
-      let pruned = fn_names (Stanli_pipeline.prune_portable_procedures bodiless) in
-      List.iter
-        (fun name ->
-          require (List.mem name pruned)
-            ("@grad pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
-        ["f"; vg; "scale"];
-      ignore
-        (Wire.read
-           (match
-              (Stanli_pipeline.compile_portable ~model_only:true
-                 ~model_name:"grad_test" model)
-                .result
-            with
-           | Ok encoded -> encoded
-           | Error _ -> failwith "the @grad model did not compile model-only")))
-    ["f_vg"; "class"]
+      |} in
+  let mir = compile ~model_only:false grad_model in
+  let vg =
+    match
+      List.find_opt
+        (fun (fn : _ Program.fun_def) -> String.equal fn.fdname "f")
+        mir.functions_block
+    with
+    | Some fn -> (
+        match
+          List.find_opt
+            (fun (a : Middle.Annotation.t) -> String.equal a.name "grad")
+            fn.fdannotations
+        with
+        | Some {args= [vg]; _} -> vg
+        | _ -> failwith "f is missing its synthesized @grad(helper) annotation")
+    | None -> failwith "the @grad model has no function f" in
+  require (List.mem vg (fn_names mir))
+    ("the @grad model has no function " ^ vg);
+  let bodiless =
+    { mir with
+      functions_block=
+        List.map
+          (fun (fn : _ Program.fun_def) ->
+            if String.equal fn.fdname "f" then {fn with fdbody= None} else fn)
+          mir.functions_block } in
+  let pruned = fn_names (Stanli_pipeline.prune_portable_procedures bodiless) in
+  List.iter
+    (fun name ->
+      require (List.mem name pruned)
+        ("@grad pruning lost " ^ name ^ ": " ^ String.concat ", " pruned))
+    ["f"; vg; "scale"];
+  ignore
+    (Wire.read
+       (match
+          (Stanli_pipeline.compile_portable ~model_only:true
+             ~model_name:"grad_test" grad_model)
+            .result
+        with
+       | Ok encoded -> encoded
+       | Error _ -> failwith "the @grad model did not compile model-only"))
 
 let compiler_internal_eval_order_test () =
   let loc = Location_span.empty in

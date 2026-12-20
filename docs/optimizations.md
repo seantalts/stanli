@@ -24,6 +24,22 @@ floating-point rounding differences (such as reordered sums or fused
 multiply-add) are permitted, while domain checks, rejection behavior, and
 `NaN`/infinity semantics are never silently broken.
 
+## What speeds up automatically (no edits to your `.stan` file)
+
+| Model pattern | Optimization | Real corpus speedup |
+| --- | --- | ---: |
+| Repeated rows / sufficient-statistic GLM (`ch12_m12_4`) | Sufficient-statistic / repeated-row collapse | **4,070×** vs. CmdStan (1T) |
+| Discrete / logit design matrix (`nes_logit_model`) | Sufficient-statistic / repeated-row collapse | **58.3×** vs. CmdStan (1T) |
+| Vectorized likelihoods (`radon_pooled`) | Stdlib inlining, staging & SIMD fusion | **32.8×** vs. CmdStan (1T) |
+| Special densities (`s2_com_poisson`) | Stdlib inlining + `veclift` micro-kernels | **23.3×** vs. CmdStan (1T) |
+| Small fixed-size matrix ops (`ctsem_ctsm_400`) | Inline small-matrix lowering | **15.3×** vs. CmdStan (1T) |
+| Heavy independent per-observation loop (`cm_invgaussian`) | Automatic `OP_PAR_FOR` | **6.9×** (1T → 8T) |
+| Multi-subject resetting recurrence (`ctsem_ctsm_post4_100`) | Data-segmented `OP_PAR_FOR` | **5.8×** (1T → 8T) |
+| Hand-written scalar likelihood loop (5,000-term Student-t) | 64-lane SIMD block loop fusion | **3×** (75.6 → 25.2 µs) |
+
+All single-threaded ratios match [benchmarks.md](benchmarks.md); 1T → 8T scaling
+ratios match [within-chain-parallelism.md](within-chain-parallelism.md#measured-scaling).
+
 ## Pipeline at a Glance
 
 | Phase | What gets faster | Key passes |
@@ -400,11 +416,32 @@ for (i in 1:N_subjects)
   (`kLoopChunkCost.split_min_ns = 200,000 ns`)—subject to chunking-overhead limits (up to
   32 chunks)—are outlined into `OP_PAR_FOR` chunks dispatched by `ParForTeam`
   (and still run serially at runtime when configured for 1 thread per chain).
-  Fast `kForBlock` SIMD loops stay inline.
+  In `v0.41`, `pass_outline_segmented_parfor_loops` also handles loops with
+  carried state that resets at data-determined boundaries (such as multi-subject
+  state-space or HMM recurrences), splitting them into independent segments
+  without rewriting your model around `reduce_sum`. Fast `kForBlock` SIMD loops
+  stay inline.
 - **Why it's still safe:** Log-density partials always combine in a fixed
   pairwise tree (`parfor_sum`) and gradient partials merge in fixed chunk order,
   giving **byte-identical** draws regardless of thread count (see
-  [`native-reduce-sum.md`](native-reduce-sum.md)).
+  [`within-chain-parallelism.md`](within-chain-parallelism.md)).
+
+### Representative speedups on real models
+
+| Model | Optimization family | Speedup |
+| --- | --- | ---: |
+| `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,070×** |
+| `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **58.3×** |
+| `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **32.8×** |
+| `s2_com_poisson` | Stdlib inlining + `veclift` micro-kernels (vs. CmdStan, 1T) | **23.3×** |
+| `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **15.3×** |
+| `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.6×** |
+| `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.7×** |
+
+Single-threaded vs. CmdStan ratios come from [benchmarks.md](benchmarks.md);
+1T → 8T within-chain scaling comes from
+[within-chain-parallelism.md](within-chain-parallelism.md#measured-scaling).
 
 ### 64-element SIMD block planning (`BlockLoopPlan`)
 

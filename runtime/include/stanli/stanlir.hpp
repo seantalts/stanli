@@ -799,6 +799,9 @@ struct IrFrame {
   // Per-site LIFO KernelState stacks (one per KernelSite when any site in the
   // module has KernelSite::state_stack; otherwise null).
   struct KernelStateStack* state_stacks = nullptr;
+  // When nonzero, AdjZero(kAdjZeroPrefix) skips zeroing adj_[0..aux) because
+  // the caller (OP_PAR_FOR serial chunk loop) already cleared the prefix.
+  int32_t skip_adj_zero_prefix = 0;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,
@@ -1223,6 +1226,20 @@ class InterpRunner {
   // Joint LogProb + gradient in one shot (uses ad_.fwdbwd_fn when present,
   // otherwise runs forward + reverse).
   double gradient(const double* params, double lp_adj, double* grad);
+  // Serial chunk gradient fast path (requires ad_.fwdbwd_fn != kNone):
+  // when `reload_all` is false, copies only the first two scalar inputs
+  // (lo, hi) into vals_ instead of all parameters (caller keeps the rest
+  // unchanged since the previous call on this runner). Adds each parameter
+  // cell's adjoint directly into `dst_ptrs[i]` (+=) when non-null.
+  // Returns false (without running) if the program is not joint FwdBwd or
+  // the prefix shape does not match.
+  bool gradient_chunk_add(const double* params, bool reload_all,
+                          bool skip_prefix, double* const* dst_ptrs,
+                          size_t n_dsts, double* lp_out,
+                          bool* prefix_clean_out);
+  // Parameter cell lengths in parameter order (used to validate direct
+  // chunk accumulation bindings once at state construction).
+  std::vector<int64_t> param_lengths() const;
   // log_prob<double>: the plain function, values only.
   double forward_double(const double* params);
   void write_array(const double* params, double* out, WaRng* rng = nullptr);
@@ -1312,6 +1329,8 @@ class InterpRunner {
   // The adjoint cells that a reverse sweep zeroes before it starts: the
   // sweep function's n_adj_entry, or all of adj_.
   int64_t adj_zero_ = 0;
+  int64_t az_prefix_ = 0;
+  bool prefix_covered_by_params_ = false;
   // Parameters saved by forward() on a joint FwdBwd runner for legacy
   // forward()+reverse() callers.
   std::vector<double> last_params_;

@@ -1,6 +1,6 @@
 # Native parallel reductions
 
-The [native reduction guide](../../native-reduce-sum.md) describes the shipped
+The [within-chain parallelism guide](../../within-chain-parallelism.md) describes the shipped
 opt-in C++, C, Python, R and CLI surface. It is the starting point for usage;
 the older specification is not a pending request to build another worker system.
 

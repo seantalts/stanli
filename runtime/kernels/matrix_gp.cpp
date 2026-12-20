@@ -23,10 +23,6 @@
 #include <limits>
 #include <vector>
 
-#ifdef STANLI_ACCELERATE
-extern "C" void vvexp(double* y, const double* x, const int* n);
-#endif
-
 namespace stanli {
 namespace {
 
@@ -34,19 +30,15 @@ constexpr size_t kGpVecExpMinPairs = 16;
 
 inline void gp_vec_exp(const double* in, double* out, size_t n) {
   if (n == 0) return;
-#ifdef STANLI_ACCELERATE
-  if (n <= static_cast<size_t>(std::numeric_limits<int>::max())) {
-    const int count = static_cast<int>(n);
-    vvexp(out, in, &count);
-  } else {
-    for (size_t i = 0; i < n; ++i) out[i] = block_math::exp_scalar(in[i]);
-  }
+#ifdef __APPLE__
+  // Match Apple libm std::exp bit-for-bit (avoiding 1-2 ULP vvexp drift that
+  // amplifies under ill-conditioned GP Cholesky factors such as sw_gp).
+  for (size_t i = 0; i < n; ++i) out[i] = std::exp(in[i]);
 #else
   // Use table-driven exp_scalar (<= 0.501 ULP) rather than block_exp's
   // 2-ULP SSE2 polynomial so ill-conditioned GP Cholesky factors keep
   // sub-1e-9 log-density parity on baseline x86-64 builds.
   for (size_t i = 0; i < n; ++i) out[i] = block_math::exp_scalar(in[i]);
-#endif
   // Preserve exact std::exp rounding in subnormal/underflow/overflow tails
   // (e.g. exp(-737) scaled by sigma^2 = 1e300).
   uint32_t tail = 0;
@@ -55,6 +47,7 @@ inline void gp_vec_exp(const double* in, double* out, size_t n) {
     for (size_t i = 0; i < n; ++i)
       if (!(in[i] >= -708.0 && in[i] <= 709.0)) out[i] = std::exp(in[i]);
   }
+#endif
 }
 
 using MatD = Eigen::MatrixXd;

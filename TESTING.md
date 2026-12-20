@@ -1,9 +1,49 @@
 # Why should I trust this?
 
 stanli reimplements the Stan runtime. We test it against CmdStan at the
-versions pinned in [`deps/pins.env`](deps/pins.env). This page has five parts:
+versions pinned in [`deps/pins.env`](deps/pins.env).
 
-- [Two tiers](#three-tiers) of numerical contract
+## TL;DR
+
+- **Whole-model parity:** <!--gen:testing_models-->418<!--/gen--> reference models
+  checked against CmdStan at 3 points each (<!--gen:testing_points-->1254<!--/gen-->
+  points, <!--gen:testing_values-->1,542,045<!--/gen--> values), plus 80-digit
+  true-value checks on <!--gen:testing_truth_entries-->534<!--/gen--> entries
+  across <!--gen:testing_truth_models-->96<!--/gen--> models.
+- **posteriordb match:** <!--gen:corpus_verified-->118/120<!--/gen-->
+  posteriordb models match CmdStan's log density and full gradient
+  (<!--gen:corpus_bitwise-->55<!--/gen--> bitwise identical; worst relative
+  deviation <!--gen:corpus_worst-->7.1e-13<!--/gen-->).
+- **Benchmarked corpus:** <!--gen:benchmark_models-->404<!--/gen--> application
+  models are timed and numerically gated against CmdStan (median
+  gradient <!--gen:corpus_median-->3.45x<!--/gen--> faster; see
+  [benchmarks](docs/benchmarks.md)).
+- **Language & distributions:** stanc3's language suites (1,382 `good` and 1,200
+  `bad` models), **73/73 densities**, and **108/108 CDF/LCDF/LCCDF functions**
+  (zero unexpected unsupported signatures; see
+  [coverage](docs/coverage.md)).
+
+## What this means for your models & downstream packages
+
+- **Distributional correctness:** Your posterior distribution matches CmdStan's.
+  stanli checks log densities, full gradients, and generated quantities against
+  CmdStan and (where available) 80-digit reference math.
+- **Deterministic multi-chain and multi-thread draws:** On one machine and
+  build with the same seed and data, draws are bit-identical whether you run
+  chains sequentially or in parallel and regardless of `threads_per_chain`.
+- **Why single-point ULPs can differ across CPUs or releases:** Fused
+  multiply-add, SIMD summation order, and platform `libm`/BLAS updates can
+  shift individual evaluations by a few ULPs — and change individual NUTS draws
+  across releases or hardware — without changing the posterior distribution.
+- **Testing downstream R packages:** Assert distributional and convergence
+  properties rather than pinning exact draw bits. stanli exports three helpers
+  for this: `stanli_check_fit_ok()` (R-hat, ESS, divergences, treedepth),
+  `stanli_check_draws_close()` (MCSE-aware posterior summary comparisons), and
+  `stanli_check_log_prob_close()` (log densities and gradients).
+
+This page has five detailed parts:
+
+- [Two tiers](#two-tiers) of numerical contract
 - [What the replay checks](#the-rule) for every model, and where CI runs it
 - [Every model](#every-model), with how accurate each engine is on it
 - [The checks](#the-checks) that CI and we run

@@ -26,13 +26,15 @@ stripped `libstanli.dylib` is 33.4% smaller (`25.6 → 17.1 MB`) and the CRAN
 source tarball dropped from `4.05 MB` to **`2.91 MB`** (also switching Eigen
 to `LinkingTo: RcppEigen` with zero bundled Eigen headers).
 
-## What takes the space in `0.38.0`
+## What takes the space (unstripped `0.38.0` breakdown)
 
-With the StanLIR architecture and `veclift`, the bulk of the binary is neither
-combinatorial C++ density templates nor a heavy compiler backend. Measured with
-[`tools/binary_size.py`](../tools/binary_size.py) on the unstripped Linux
-`x86_64` `libstanli.so` above (19.2 MiB of attributed symbols in a 33.0 MiB
-library):
+This is the most recent unstripped Linux `x86_64` per-symbol breakdown captured
+before the zero-`var` reduction completed (`0.40.0` stripped sizes are in the
+table above). With the StanLIR architecture and `veclift`, the bulk of the
+binary is neither combinatorial C++ density templates nor a heavy compiler
+backend. Measured with [`tools/binary_size.py`](../tools/binary_size.py) on
+that unstripped Linux `x86_64` `libstanli.so` (19.2 MiB of attributed symbols
+in a 33.0 MiB library):
 
 | Component | Size | Share |
 | --- | ---: | ---: |
@@ -50,7 +52,7 @@ library):
 Key architectural drivers behind that layout:
 
 - **Unified Stan stdlib MIR:** Scalar and matrix densities live as plain Stan
-  code in [`runtime/stdlib/`](../runtime/stdlib/) (`.stanfunctions` files),
+  code in [`runtime/stdlib/`](../runtime/stdlib/) (120 `.stanfunctions` files),
   generated offline by
   [`tools/stdlib_emit/gen_stdlib_mir.py`](../tools/stdlib_emit/gen_stdlib_mir.py)
   into LZ77-packed Portable MIR programs (`stdlib_mir.inc`, `121 KB` on disk)
@@ -62,8 +64,8 @@ Key architectural drivers behind that layout:
   stripping cannot prune inside the OCaml object, and bytecode `stanc3` would
   make compilation ~8x slower, so native OCaml is kept.)
 - **Pure-C++17 `veclift` JIT:** Compiles lowered StanLIR programs directly to
-  x86-64 (SSE2 / AVX2+FMA), ARM64 (NEON), and WebAssembly SIMD128 machine code
-  in `0.32 MiB` with zero Rust dependency
+  x86-64 (SSE2 / SSE4.1 / AVX2+FMA, opt-in AVX-512), ARM64 (NEON), and
+  WebAssembly SIMD128 machine code in `0.32 MiB` with zero Rust dependency
   ([`libs/veclift`](../libs/veclift/README.md)).
 - **Specialized C++ kernels and libraries:** SUNDIALS (ODE/DAE/algebra
   solvers), Eigen, Boost, fused GLM kernels, and special CDF kernels that

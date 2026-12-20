@@ -6,6 +6,7 @@
 // spare-core budget and measured gate of threads_per_chain on auto, which
 // looks again after choosing to stay serial; and Stan models compiled end
 // to end, bit-identical across tpc = 1, 2, 4, 8.
+#include "env_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
@@ -22,6 +23,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
@@ -4171,6 +4173,336 @@ void check_segmented_soundness_regressions() {
 
 }  // namespace
 
+// Verifies the serial direct chunk accumulation path (reusing loaded inputs,
+// accumulating adjoints directly into partials, and skipping AdjZeroPrefix on
+// chunks > 0 when fully covered by parameters), exception recovery, and
+// native JIT lowering of compensated AdjMode::Scatter.
+void check_serial_direct_and_comp_scatter() {
+  // 1. Multi-chunk OP_PAR_FOR with whole bindings (eligible for direct serial
+  //    path): repeated calls with varying inputs (including -0.0), plus
+  //    mid-chunk exception followed by a clean call, checking bit_diff = 0
+  //    across tpc = 1, 2, 4, 8 and vs interpreter.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta =
+        b.param(Type::vec(6, Elem::F64), /*static_var=*/true, /*active=*/true);
+    const ValueId scale =
+        b.param(Type::scalar(Elem::F64), /*static_var=*/true, /*active=*/true);
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32(15);
+    (void)b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId w =
+          b.binary(BinaryOp::Add,
+                   b.cast(CastOp::ToF64,
+                          b.binary(BinaryOp::IAdd, iv, b.constant_i32(1))),
+                   scale);
+      const ValueId s =
+          b.binary(BinaryOp::Mul, b.extract(theta, {b.constant_i32(0)}), w);
+      const ValueId c =
+          b.binary(BinaryOp::Mul, b.extract(theta, {b.constant_i32(3)}),
+                   b.unary(UnaryOp::Log, w));
+      const ValueId t = b.binary(BinaryOp::Add, s, c);
+      const ValueId is_fail = b.cmp(CmpOp::Eq, iv, b.constant_i32(9));
+      const ValueId neg = b.cmp(CmpOp::Lt, scale, b.constant(0.0));
+      const ValueId cond = b.binary(BinaryOp::And, is_fail, neg);
+      (void)b.if_else(
+          cond,
+          [&]() {
+            b.reject("mid-chunk reject");
+            return std::vector<ValueId>{};
+          },
+          [&]() { return std::vector<ValueId>{}; });
+      b.target_add(t);
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("serial direct loop outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(
+        m, fn,
+        {LiveIn{"theta", 6, true, true}, LiveIn{"scale", 1, true, true}});
+
+    const std::vector<std::vector<double>> pts = {
+        {0.5, -1.2, 0.3, 2.1, -0.4, 0.7, 1.5},
+        {-0.0, 0.0, 0.0, -0.0, 0.0, 0.0, 2.0},
+        {1.3, 0.8, -0.5, 0.9, 1.1, -2.0, 0.25},
+        {0.5, -1.2, 0.3, 2.1, -0.4, 0.7, 1.5},
+    };
+    // Interpreter reference at tpc=1.
+    std::vector<double> interp_lps(pts.size());
+    std::vector<std::vector<double>> interp_grads(pts.size(),
+                                                  std::vector<double>(7, 0.0));
+    {
+      StanLirRunner ri(prog, /*allow_native=*/false);
+      for (size_t p = 0; p < pts.size(); ++p)
+        interp_lps[p] = ri.gradient(nullptr, pts[p].data(), nullptr,
+                                    interp_grads[p].data());
+    }
+
+    const std::vector<int> tpcs = thread_safe_build()
+                                      ? std::vector<int>{1, 2, 4, 8}
+                                      : std::vector<int>{1};
+    std::vector<double> ref_lps(pts.size());
+    std::vector<std::vector<double>> ref_grads(pts.size(),
+                                               std::vector<double>(7, 0.0));
+    for (bool allow_native : {false, true}) {
+      SavedEnv env({"STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
+      if (allow_native) {
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      }
+      const std::string eng = allow_native ? "jit" : "interp";
+      for (int tpc : tpcs) {
+        std::unique_ptr<ReduceExecutionContext> ctx;
+        if (tpc > 1) ctx = std::make_unique<ReduceExecutionContext>(tpc);
+        StanLirRunner r(prog, allow_native);
+        const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
+        for (size_t p = 0; p < pts.size(); ++p) {
+          std::vector<double> g(7, -999.0);
+          const double lp =
+              r.gradient(ctx.get(), pts[p].data(), nullptr, g.data());
+          if (!allow_native && tpc == 1) {
+            ref_lps[p] = lp;
+            ref_grads[p] = g;
+            expect_true("serial direct vs interp lp p=" + std::to_string(p),
+                        bits_equal(lp, interp_lps[p]));
+            for (size_t j = 0; j < g.size(); ++j)
+              expect_true("serial direct vs interp g p=" + std::to_string(p),
+                          bits_equal(g[j], interp_grads[p][j]));
+          } else {
+            expect_true("serial direct bit_diff lp (" + eng +
+                            ") tpc=" + std::to_string(tpc),
+                        bits_equal(lp, ref_lps[p]));
+            for (size_t j = 0; j < g.size(); ++j)
+              expect_true("serial direct bit_diff g (" + eng +
+                              ") tpc=" + std::to_string(tpc),
+                          bits_equal(g[j], ref_grads[p][j]));
+          }
+        }
+        if (allow_native && jit_available())
+          expect_true(
+              "serial direct engine is Native tpc=" + std::to_string(tpc),
+              r.gradient_engine() == Engine::Native);
+        if (tpc > 1)
+          expect_true("serial direct team dispatched (" + eng +
+                          ") tpc=" + std::to_string(tpc),
+                      dispatch_counts(ChunkLayer::Loop).team > team_before);
+        // Mid-chunk exception on chunk > 0 (scale < 0), then clean recovery.
+        const std::vector<double> bad = {0.5, -1.2, 0.3, 2.1, -0.4, 0.7, -1.0};
+        bool caught = false;
+        try {
+          std::vector<double> g(7, 0.0);
+          (void)r.gradient(ctx.get(), bad.data(), nullptr, g.data());
+        } catch (const std::exception& e) {
+          caught = std::string(e.what()).find("mid-chunk reject") !=
+                   std::string::npos;
+        }
+        expect_true("serial direct mid-chunk throw caught (" + eng +
+                        ") tpc=" + std::to_string(tpc),
+                    caught);
+        std::vector<double> g_after(7, -123.0);
+        const double lp_after =
+            r.gradient(ctx.get(), pts[0].data(), nullptr, g_after.data());
+        expect_true("serial direct recovery lp (" + eng +
+                        ") tpc=" + std::to_string(tpc),
+                    bits_equal(lp_after, ref_lps[0]));
+        for (size_t j = 0; j < g_after.size(); ++j)
+          expect_true("serial direct recovery g (" + eng +
+                          ") tpc=" + std::to_string(tpc),
+                      bits_equal(g_after[j], ref_grads[0][j]));
+      }
+    }
+  }
+
+  // 2. Compensated AdjMode::Scatter (both kGatherRun vector/scalar and indexed
+  //    with duplicates) inside a loop with enough trips to trigger
+  //    kCompensated (4096 >= kFoldMinTerms * 16): assert kCompensated ops and
+  //    comp cells are generated, force native JIT execution, and verify JIT
+  //    matches interpreter bit-for-bit.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x =
+        b.param(Type::vec(16, Elem::F64), /*static_var=*/true, /*active=*/true);
+    const ValueId lo = b.constant_i32(0);
+    const ValueId hi = b.constant_i32(4095);
+    const ValueId run_mod = b.constant_i32(12);
+    const ValueId dup_idx = [&]() {
+      const uint32_t off = (uint32_t)m->pool.size();
+      m->pool.push_back(2.0);
+      m->pool.push_back(5.0);
+      m->pool.push_back(2.0);
+      m->pool.push_back(13.0);
+      return b.emit1(OpKind::Const, 0, {}, Type::vec(4, Elem::I32), off);
+    }();
+    (void)b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+      const ValueId run_idx = b.binary(BinaryOp::IMod, iv, run_mod);
+      // kGatherRun vector slice (len=4).
+      const ValueId run_v = b.emit1(OpKind::Gather, 0, {x, run_idx},
+                                    Type::vec(4, Elem::F64), 0, kGatherRun);
+      // Indexed gather with duplicate index (len=4).
+      const ValueId ind_v =
+          b.emit1(OpKind::Gather, 0, {x, dup_idx}, Type::vec(4, Elem::F64));
+      // kGatherRun scalar (len=1).
+      const ValueId run_s = b.emit1(OpKind::Gather, 0, {x, run_idx},
+                                    Type::scalar(Elem::F64), 0, kGatherRun);
+      const ValueId w = b.cast(CastOp::ToF64,
+                               b.binary(BinaryOp::IAdd, iv, b.constant_i32(1)));
+      const ValueId prod = b.binary(BinaryOp::Mul, run_v, ind_v);
+      const ValueId p0 = b.extract(prod, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(prod, {b.constant_i32(1)});
+      const ValueId p2 = b.extract(prod, {b.constant_i32(2)});
+      const ValueId p3 = b.extract(prod, {b.constant_i32(3)});
+      const ValueId sum =
+          b.binary(BinaryOp::Add,
+                   b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, p0, p1),
+                            b.binary(BinaryOp::Add, p2, p3)),
+                   b.binary(BinaryOp::Mul, run_s, w));
+      b.target_add(sum);
+      return std::vector<ValueId>{};
+    });
+    b.set_results({});
+    auto prog = compile_high_module(m, fn, {LiveIn{"x", 16, true, true}});
+    // Confirm the compiled FwdBwd module actually contains kCompensated
+    // AdjMode::Scatter ops with compensation cells for all three forms.
+    int comp_run_vec = 0, comp_run_scalar = 0, comp_indexed = 0;
+    const Module& cm = *prog->module;
+    const Function& cfn = cm.functions[prog->ad.fwdbwd_fn];
+    auto scan = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : cm.region(r).ops) {
+        const Op& op = cm.op(oi);
+        if (op.kind == OpKind::AdjAccum &&
+            static_cast<AdjMode>(op.sub) == AdjMode::Scatter &&
+            (op.flags & kCompensated)) {
+          const ValueId dst = cm.in(op, 0);
+          const uint32_t cell = dst.v < cfn.val_to_adj_cell.size()
+                                    ? cfn.val_to_adj_cell[dst.v]
+                                    : kNone;
+          const bool has_comp = cell != kNone && cell < cfn.comp_cell.size() &&
+                                cfn.comp_cell[cell] != kNone;
+          expect_true("comp scatter has comp_cell", has_comp);
+          if (op.law & kGatherRun) {
+            if (cm.type(cm.in(op, 1)).size() > 1)
+              ++comp_run_vec;
+            else
+              ++comp_run_scalar;
+          } else {
+            ++comp_indexed;
+          }
+        }
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    scan(scan, cfn.body);
+    expect_true("comp scatter generated run vector op", comp_run_vec > 0);
+    expect_true("comp scatter generated run scalar op", comp_run_scalar > 0);
+    expect_true("comp scatter generated indexed op", comp_indexed > 0);
+
+    std::vector<double> inp(16);
+    for (int i = 0; i < 16; ++i)
+      inp[(size_t)i] = 0.1 * (i + 1) * (i % 2 ? -1 : 1);
+    std::vector<double> gi(16, 0.0), gj(16, 0.0);
+    StanLirRunner ri(prog, /*allow_native=*/false);
+    const double lpi = ri.gradient(nullptr, inp.data(), nullptr, gi.data());
+    SavedEnv env({"STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
+    test_setenv("STANLI_JIT_FORCE", "1");
+    test_setenv("STANLI_JIT_SYNC", "1");
+    StanLirRunner rj(prog, /*allow_native=*/true);
+    const double lpj = rj.gradient(nullptr, inp.data(), nullptr, gj.data());
+    if (jit_available())
+      expect_true("comp scatter ran on Native JIT",
+                  rj.gradient_engine() == Engine::Native);
+    expect_true("comp scatter jit vs interp lp", bits_equal(lpi, lpj));
+    for (size_t k = 0; k < 16; ++k)
+      expect_true("comp scatter jit vs interp g[" + std::to_string(k) + "]",
+                  bits_equal(gi[k], gj[k]));
+  }
+
+  // 3. Strict AdjZeroPrefix skip proof regressions:
+  //    (a) Two AdjZeroPrefix ops (`zero; accum(1); zero; accum(2)`): skipping
+  //        on chunk > 0 would produce 3 instead of 2 per chunk.
+  //    (b) Single top-level AdjZeroPrefix preceded by an adjoint op
+  //        (`accum(1); zero; accum(2)`): must not skip either.
+  for (int mode = 0; mode < 2; ++mode) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::FwdBwd);
+    const ValueId lo = b.param(Type::scalar(Elem::F64), true, true);
+    const ValueId hi = b.param(Type::scalar(Elem::F64), true, true);
+    const ValueId c1 = b.constant(1.0);
+    const ValueId c2 = b.constant(2.0);
+    if (mode == 0) {
+      b.emit(OpKind::AdjZero, 0, {}, {}, 2u, kAdjZeroPrefix);
+    } else {
+      b.emit(OpKind::AdjZero, 0, {lo}, {}, 0, 0, kEffect);
+      b.emit(OpKind::AdjZero, 0, {hi}, {}, 0, 0, kEffect);
+    }
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {lo, c1}, {}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {hi, c1}, {}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjZero, 0, {}, {}, 2u, kAdjZeroPrefix);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {lo, c2}, {}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {hi, c2}, {}, 0, 0,
+           kEffect);
+    b.set_results({});
+    Function& fn = m->functions[fn_idx];
+    fn.n_adj_cells = 2;
+    fn.n_adj = 2;
+    fn.n_adj_entry = 0;
+    fn.adj_cell_offset = {0, 1};
+    fn.val_to_adj_cell.assign(m->types.size(), kNone);
+    fn.val_to_adj_cell[lo.v] = 0;
+    fn.val_to_adj_cell[hi.v] = 1;
+    layout_values(*m);
+    assert_module_valid(*m, IrStage::Core, "adj_zero_prefix_regression");
+
+    auto prog = std::make_shared<StanLirProgram>();
+    prog->module = m;
+    prog->ad.fwdbwd_fn = fn_idx;
+    prog->has_target = false;
+    prog->kind = ProgramKind::Model;
+    prog->ins = {LiveIn{"lo", 1, true, true}, LiveIn{"hi", 1, true, true}};
+
+    const std::string tag =
+        mode == 0 ? "double AdjZeroPrefix" : "post-adj AdjZeroPrefix";
+    for (bool allow_native : {false, true}) {
+      SavedEnv env({"STANLI_JIT_FORCE", "STANLI_JIT_SYNC"});
+      if (allow_native) {
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      }
+      StanLirRunner r(prog, allow_native);
+      double acc0 = 0.0, acc1 = 0.0;
+      double* dsts[2] = {&acc0, &acc1};
+      const double in0[2] = {0.0, 1.0};
+      const double in1[2] = {2.0, 3.0};
+      double lp = 0.0;
+      bool clean0 = true, clean1 = true;
+      expect_true(tag + " chunk 0 ok",
+                  r.gradient_chunk_add(nullptr, in0, true, false, dsts, 2, &lp,
+                                       &clean0));
+      expect_true(tag + " chunk 0 not skip-eligible", !clean0);
+      expect_true(tag + " chunk 0 val == 2",
+                  bits_equal(acc0, 2.0) && bits_equal(acc1, 2.0));
+      expect_true(tag + " chunk 1 ok",
+                  r.gradient_chunk_add(nullptr, in1, false, true, dsts, 2, &lp,
+                                       &clean1));
+      expect_true(tag + " chunk 1 not skip-eligible", !clean1);
+      expect_true(tag + " two chunks val == 4 (not 5)",
+                  bits_equal(acc0, 4.0) && bits_equal(acc1, 4.0));
+      if (allow_native && jit_available())
+        expect_true(tag + " ran on Native JIT",
+                    r.gradient_engine() == Engine::Native);
+    }
+  }
+}
+
 int main() {
   check_analysis();
   check_bit_exact_parity(3);
@@ -4199,5 +4531,6 @@ int main() {
   check_segmented_deterministic_exceptions(true);
   check_segmented_nuts_bit_exact();
   check_segmented_soundness_regressions();
+  check_serial_direct_and_comp_scatter();
   return finish("test_parfor_loops");
 }

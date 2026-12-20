@@ -5657,6 +5657,10 @@ struct ParForState : KernelState {
 
   // Per parent operand: summed unit-seed gradients and touched range.
   ChunkPartials partials;
+  // Direct per-parameter accumulation targets for the serial path when all
+  // bindings are whole (no row windows) and match the child's parameters 1:1.
+  std::vector<double*> serial_dst;
+  bool serial_direct_ok = false;
 
   bool values_only = false;
   bool ready = false;
@@ -5793,6 +5797,29 @@ struct ParForState : KernelState {
     has_active = partials.allocate(shape.in_len);
 
     ensure_workers(1);
+    if (has_active && spec.program->ad.fwdbwd_fn != ir::kNone) {
+      const std::vector<int64_t> plens = workers[0]->runner->param_lengths();
+      if (plens.size() == 2 + spec.bindings.size() && plens[0] == 1 &&
+          plens[1] == 1) {
+        bool ok = true;
+        int64_t flat_at = 2;
+        std::vector<double*> dsts(plens.size(), nullptr);
+        for (size_t k = 0; k < spec.bindings.size(); ++k) {
+          const auto& b = spec.bindings[k];
+          if (b.rows || b.at != flat_at || b.len != plens[2 + k]) {
+            ok = false;
+            break;
+          }
+          if (b.active && b.len > 0)
+            dsts[2 + k] = partials.sum((size_t)b.input) + b.offset;
+          flat_at += b.len;
+        }
+        if (ok && flat_at == n_inputs) {
+          serial_dst = std::move(dsts);
+          serial_direct_ok = true;
+        }
+      }
+    }
   }
 
   void ensure_workers(size_t count) {
@@ -6080,17 +6107,31 @@ void parfor_forward(KernelCtx& c) {
   // a chunk gives the same bits on the team and here.
   const ParallelChainsScope single_threaded_blas(
       ParallelChainsScope::kUnknownParallelism);
+  const bool direct_serial = need_grad && state.serial_direct_ok;
+  bool adj_prefix_clean = false;
   for (int64_t ch = 0; ch < state.spec.chunks; ++ch) {
     int64_t c_lo = 0, c_hi = 0;
     state.spec.chunk_bounds(ch, &c_lo, &c_hi);
     w.input[0] = (double)c_lo;
     w.input[1] = (double)c_hi;
-    state.copy_rows(ch, w.input.data());
+    if (!direct_serial) state.copy_rows(ch, w.input.data());
     try {
       if (!need_grad) {
         state.chunk_values[(size_t)ch] =
             w.runner->forward_values(w.input.data(), nullptr);
         continue;
+      }
+      if (direct_serial) {
+        double chunk_lp = 0.0;
+        const bool skip_prefix = ch > 0 && adj_prefix_clean;
+        adj_prefix_clean = false;
+        if (w.runner->gradient_chunk_add(nullptr, w.input.data(), ch == 0,
+                                         skip_prefix, state.serial_dst.data(),
+                                         state.serial_dst.size(), &chunk_lp,
+                                         &adj_prefix_clean)) {
+          state.chunk_values[(size_t)ch] = chunk_lp;
+          continue;
+        }
       }
       state.chunk_values[(size_t)ch] =
           w.runner->gradient(nullptr, w.input.data(), nullptr, w.grad.data());

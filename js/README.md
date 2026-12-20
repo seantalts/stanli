@@ -14,6 +14,12 @@ npm install @seantalts/stanli
 
 The package runs in browsers that support module Web Workers.
 
+### Updating
+
+```console
+npm install @seantalts/stanli@latest
+```
+
 ## Highlights
 
 - **No compile wait:** sampling starts at once on a bytecode interpreter,
@@ -138,10 +144,13 @@ mode does no PSIS resampling.
 as Stan expects. For live plots, `onLive` receives draws while NUTS runs, or
 each path iterate while Pathfinder runs.
 
-To stop a call early, pass an `AbortSignal` as `signal`. Aborting it
-rejects the promise with an `AbortError` and terminates the worker that runs
-the call; the pool starts a fresh worker for the next call. One controller
-can stop every chain of a run:
+To stop a call early, pass an `AbortSignal` as `signal`. Aborting it rejects
+the promise with an `AbortError`. When `SharedArrayBuffer` is available (on
+cross-origin isolated pages), stanli signals the worker cooperatively through a
+4-byte `SharedArrayBuffer` cancel flag so the worker stops cleanly and keeps
+its cached model; if `SharedArrayBuffer` is unavailable or the worker does not
+respond in time, stanli falls back to `worker.terminate()` and replaces the
+worker on the next call. One controller can stop every chain of a run:
 
 ```js
 const stop = new AbortController();
@@ -153,14 +162,15 @@ stop.abort();
 
 ## Platforms
 
-The compiler loads only when a call passes Stan source. It is about 3 MB raw
-and 425 KB gzipped. If you call `preload()` while the page is idle, the first
+The compiler loads only when a call passes Stan source. It is about 2.8 MiB raw
+and 391 KiB gzipped. If you call `preload()` while the page is idle, the first
 `sample()` does not wait to fetch and parse it.
 
 An app with a fixed model can save the `mir` that `compile()` returns, or that
 `stanli.stan_to_mir()` returns in Python, and pass it to `sample()`. Then the
 compiler never loads, and the app downloads only the WASM runtime, which is
-about 1.5 MB gzipped.
+about 7.36 MiB raw and 2.54 MiB gzipped (see
+[install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md)).
 
 ## Limits
 

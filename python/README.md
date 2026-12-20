@@ -14,10 +14,19 @@ with no C++ toolchain on your machine.
 pip install stanli
 ```
 
-That is the entire install. The wheel (~11 MB) depends only on `numpy>=1.22`
-and bundles the embedded `stanc3` compiler, Stan Math, and the StanLIR runtime
-with a native JIT that compiles in the background (plus Apple Accelerate BLAS on
-macOS). No C++ compiler, no `make`, and no CmdStan checkout required.
+That is the entire install. The wheel (~11 MB; stripped runtime library is
+17.1 MB on macOS / 22.4 MB on Linux, see
+[install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
+depends only on `numpy>=1.22` and bundles the embedded `stanc3` compiler, Stan
+Math, and the StanLIR runtime with a native JIT that compiles in the background
+(plus Apple Accelerate BLAS on macOS). No C++ compiler, no `make`, and no
+CmdStan checkout required.
+
+### Updating
+
+```console
+pip install -U stanli     # or: uv tool upgrade stanli
+```
 
 ## Highlights
 
@@ -36,8 +45,10 @@ macOS). No C++ compiler, no `make`, and no CmdStan checkout required.
   experimental [Laplace whitening](https://github.com/seantalts/stanli/blob/main/python/README.md#bridgestan-and-laplace-whitening), and a
   BridgeStan interface for samplers such as `nutpie`.
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files, and models can use the `@vjp` and `@latent`
-  [language extensions](https://github.com/seantalts/stanli/blob/main/README.md#stan-language-extensions).
+  `.stanfunctions` files (120 files), and models can use the `@vjp`, `@grad`,
+  and `@vectorize`
+  [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md)
+  (plus upstream `stanc3` declaration annotations such as `@latent`).
 
 ## Quick start
 
@@ -131,7 +142,7 @@ at once are fewer than the performance cores. The default,
 
 `model.reduce_sum_count` and `model.reduce_sum_fallbacks` report which
 `reduce_sum` calls were parallelized. See
-[native reductions](https://github.com/seantalts/stanli/blob/main/docs/native-reduce-sum.md).
+[within-chain parallelism](https://github.com/seantalts/stanli/blob/main/docs/within-chain-parallelism.md).
 
 ## Other algorithms
 

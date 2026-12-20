@@ -414,7 +414,7 @@ class Model:
 
     ``threads_per_chain="auto"`` (or 0) builds the model as for 1, then lets
     ``sample`` give each chain spare cores for the model's long outlined
-    loops, as C's ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli_run`` do by
+    loops, as C's ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli`` do by
     default. A chain gets them only when the build has threads, the model
     has such a loop, ``STAN_NUM_THREADS`` is not set, and the chains running
     at once in the process are fewer than the performance cores. A loop
@@ -422,7 +422,7 @@ class Model:
     The draws are the same bits as with 1. The default, 1, keeps every
     chain on one thread, which suits several processes sharing a machine.
     ``model.threads_per_chain`` and ``fit.threads_per_chain`` then read
-    ``"auto"``. See docs/native-reduce-sum.md.
+    ``"auto"``. See docs/within-chain-parallelism.md.
 
     ``include_paths`` accepts a directory or an iterable of directories for
     Stan ``#include`` files. These are searched in order, then the directory
