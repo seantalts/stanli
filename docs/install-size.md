@@ -5,9 +5,9 @@ stanli ships as a single self-contained shared library (`libstanli.so`,
 needed to parse, compile, JIT, and sample a Stan model is bundled inside that
 library.
 
-## Native library size (`0.40.0`)
+## Native library size (`0.41.0`)
 
-Measured on the `0.40.0` `manylinux_2_28_x86_64` wheel (`libstanli.so`, GCC)
+Measured on the `0.41.0` `manylinux_2_28_x86_64` wheel (`libstanli.so`, GCC)
 and a local Release build on macOS `arm64` (`libstanli.dylib`, Apple Clang).
 "Stripped" means `strip -x`, as in
 [`tools/build_wheel.sh`](../tools/build_wheel.sh), and "Gzipped" is the
@@ -15,39 +15,33 @@ stripped library at gzip level 9. Sizes are in MB (10^6 bytes).
 
 | Platform | Binary | Unstripped | Stripped | Gzipped | Stripped change since `0.38.0` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Linux `x86_64` (`manylinux` wheel) | `libstanli.so` | — | 22.4 MB | 8.8 MB | −14.9% (26.3 → 22.4 MB) |
-| macOS `arm64` | `libstanli.dylib` | 21.5 MB | 17.1 MB | 7.2 MB | −15.9% (20.3 → 17.1 MB) |
+| Linux `x86_64` (`manylinux` wheel) | `libstanli.so` | 30.1 MB | 24.2 MB | 9.3 MB | −8.0% (26.3 → 24.2 MB) |
+| macOS `arm64` | `libstanli.dylib` | 22.9 MB | 18.4 MB | 7.7 MB | −9.6% (20.3 → 18.4 MB) |
 
-Most of the reduction since `0.38.0` comes from completing the zero-`var`
-runtime migration: every runtime kernel now uses pure-`double` analytic
-pullbacks with zero `stan/math/rev/` includes, eliminating Stan Math's
-reverse-mode autodiff templates and deleting `legacy.hpp`. Since `0.37.0`,
-stripped `libstanli.dylib` is 33.4% smaller (`25.6 → 17.1 MB`) and the CRAN
-source tarball dropped from `4.05 MB` to **`2.91 MB`** (also switching Eigen
-to `LinkingTo: RcppEigen` with zero bundled Eigen headers).
+Compared to `0.37.0`, stripped `libstanli.dylib` is 28.3% smaller
+(`25.6 → 18.4 MB`) and the CRAN source tarball dropped from `4.05 MB` to
+**`2.97 MB`** (`2.84 MiB`, using `LinkingTo: RcppEigen` with zero bundled Eigen
+headers and zero `stan/math/rev/` includes across all runtime kernels).
 
-## What takes the space (unstripped `0.38.0` breakdown)
+## What takes the space (unstripped `0.41.0` breakdown)
 
-This is the most recent unstripped Linux `x86_64` per-symbol breakdown captured
-before the zero-`var` reduction completed (`0.40.0` stripped sizes are in the
-table above). With the StanLIR architecture and `veclift`, the bulk of the
-binary is neither combinatorial C++ density templates nor a heavy compiler
-backend. Measured with [`tools/binary_size.py`](../tools/binary_size.py) on
-that unstripped Linux `x86_64` `libstanli.so` (19.2 MiB of attributed symbols
-in a 33.0 MiB library):
+With the StanLIR architecture and `veclift`, the bulk of the binary is neither
+combinatorial C++ density templates nor a heavy compiler backend. Measured with
+[`tools/binary_size.py`](../tools/binary_size.py) on the unstripped `0.41.0`
+Linux `x86_64` `libstanli.so` (17.83 MB of attributed symbols in a 30.12 MB
+library):
 
 | Component | Size | Share |
 | --- | ---: | ---: |
-| stanli runtime & StanLIR compiler (IR, AD, passes, bytecode VM, JIT lowering) | 5.2 MiB | 27% |
-| Embedded `stanc3` (native OCaml compiler) | 3.9 MiB | 20% |
-| Eigen (out-of-line linear algebra) | 2.9 MiB | 15% |
-| Boost, NUTS/inference algorithms, C++ runtime | 2.6 MiB | 14% |
-| C++ density, CDF and RNG functions (Stan Math and the remaining stanli kernels) | 2.3 MiB | 12% |
-| `unattributed` (C ABI entry points, RapidJSON, misc helpers) | 1.4 MiB | 7% |
-| `veclift` JIT (SSA IR, optimizer, x86-64 / ARM64 / WASM SIMD128 emitters) | 0.3 MiB | 2% |
-| Stan Math & SUNDIALS (ODE/DAE/algebra solvers) | 0.6 MiB | 3% |
-
-*(Percentages are rounded to the nearest point.)*
+| stanli runtime & StanLIR compiler (IR, AD, passes, bytecode VM, JIT lowering) | 7.03 MB | 39.4% |
+| Embedded `stanc3` (native OCaml compiler) | 3.38 MB | 18.9% |
+| Boost, NUTS/WALNUTS/Pathfinder/inference algorithms, C++ runtime | 2.53 MB | 14.2% |
+| Eigen (out-of-line linear algebra) | 1.82 MB | 10.2% |
+| C++ density, CDF and RNG functions | 1.15 MB | 6.4% |
+| `unattributed` (C ABI entry points, RapidJSON, misc helpers) | 0.83 MB | 4.7% |
+| `veclift` JIT (SSA IR, optimizer, x86-64 / ARM64 / WASM SIMD128 emitters) | 0.58 MB | 3.3% |
+| SUNDIALS (ODE/DAE/algebra solvers) | 0.27 MB | 1.5% |
+| Stan Math & everything else | 0.24 MB | 1.3% |
 
 Key architectural drivers behind that layout:
 
@@ -65,27 +59,27 @@ Key architectural drivers behind that layout:
   make compilation ~8x slower, so native OCaml is kept.)
 - **Pure-C++17 `veclift` JIT:** Compiles lowered StanLIR programs directly to
   x86-64 (SSE2 / SSE4.1 / AVX2+FMA, opt-in AVX-512), ARM64 (NEON), and
-  WebAssembly SIMD128 machine code in `0.32 MiB` with zero Rust dependency
+  WebAssembly SIMD128 machine code in `0.58 MB` with zero Rust dependency
   ([`libs/veclift`](../libs/veclift/README.md)).
 - **Specialized C++ kernels and libraries:** SUNDIALS (ODE/DAE/algebra
   solvers), Eigen, Boost, fused GLM kernels, and special CDF kernels that
-  remain outside the Stan stdlib, plus the NUTS/L-BFGS/Pathfinder/ADVI/Laplace
+  remain outside the Stan stdlib, plus the NUTS/WALNUTS/L-BFGS/Pathfinder/ADVI/Laplace
   algorithms.
 
-## The browser build (`0.40.0`)
+## The browser build (`0.41.0`)
 
 The browser build splits compiler and runtime so pages that ship precompiled
 portable MIR do not need to download the compiler:
 
 | Asset | Raw | Gzipped | Contents |
 | --- | ---: | ---: | --- |
-| `stanli.wasm` | ~7.4 MiB | ~2.5 MiB | WebAssembly runtime, StanLIR lowering pipeline, LZ77-packed stdlib MIR, and `veclift` WASM SIMD128 JIT |
-| `stanli-compiler.js` / `stanc.js` | ~2.8 MiB | ~391 KiB | `stanc3` plus stanli's OCaml MIR pipeline, compiled to JavaScript |
+| `stanli.wasm` | ~8.4 MiB | ~2.8 MiB | WebAssembly runtime, StanLIR lowering pipeline, LZ77-packed stdlib MIR, and `veclift` WASM SIMD128 JIT |
+| `stanli-compiler.js` / `stanc.js` | ~2.65 MiB | ~376 KiB | `stanc3` plus stanli's OCaml MIR pipeline, compiled to JavaScript |
 
-`stanli.wasm` is 27.3% smaller than in `0.38.0` (10,607,853 → 7,713,810 B;
-gzipped 3,205,028 → 2,659,217 B), and 62.2% smaller than before StanLIR
+`stanli.wasm` is 16.8% smaller than in `0.38.0` (10,607,853 → 8,822,076 B;
+gzipped 3,205,028 → 2,892,637 B), and 56.8% smaller than before StanLIR
 (20,430,466 B). See
-[interpreter-wasm-benchmarks.md](interpreter-wasm-benchmarks.md#wasm-binary-size-9a021d748).
+[interpreter-wasm-benchmarks.md](interpreter-wasm-benchmarks.md#wasm-binary-size-4ec1b9def).
 
 Historical notes on an earlier density-pack experiment (prior to the StanLIR
 stdlib migration) are archived in

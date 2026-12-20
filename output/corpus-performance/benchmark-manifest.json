@@ -1,25 +1,25 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-pr910/build-rel/bench_grad",
-      "build_timeout": 900.0,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-pr910/deps/cmdstan",
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/build/bench_grad",
+      "build_timeout": 900,
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/cmdstan",
       "corpus": "all",
       "filter": "",
-      "gradient_timeout": 60.0,
+      "gradient_timeout": 60,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-pr910/deps/posteriordb",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-pr910/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-pr910/deps/stanc3/embed/a23c5b99cf02cccb/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/stanc3/embed/7a14a0f41bb72f6e/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "f291ce3c91e15525c2fb3762cb899d4923a28827ac285d2f4008def752727802",
+      "bench": "ef45e05098c9a1498a4278c126e90811f45bde3351c627d175711e448d87f26a",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "stanli_compile": "c2fadbfa04f3d24b01f9f686f57e67c292ee80d27beb2aeade616ace7f8dd9f9"
+      "stanli_compile": "c7f0fc46aec8373ac29d5a832461e9b4bc2d9d9c26d181688ca938860be3da3c"
     },
     "inputs": {
       "2pl_latent_reg_irt": {
@@ -3659,7 +3659,7 @@
       }
     },
     "machine": {
-      "host": "Seans-Mac-Studio.local",
+      "host": "SeansMacStudio",
       "logical_cpus": 32,
       "platform": "macOS-26.6.2-arm64-arm-64bit",
       "processor": "arm"
@@ -3687,7 +3687,7 @@
       "tools/verify_refs.py": "a780901f23b70cfacad57b51e679af6669439db0796ba5f2021625653bbc8afb"
     },
     "stanli_source": {
-      "head": "1256eb8552a2980ec3c35897994ca900eb44ead8",
+      "head": "c13de909602f862893d3858e2c5057b0fa3b7caf",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3743,6 +3743,6 @@
       }
     }
   },
-  "run_id": "9b5fffb002f956fe",
-  "started_utc": "2026-12-19T20:40:58Z"
+  "run_id": "e7cca4e5a447d8e6",
+  "started_utc": "2026-12-20T16:42:24Z"
 }

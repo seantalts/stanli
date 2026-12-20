@@ -15,7 +15,7 @@ pip install stanli
 ```
 
 That is the entire install. The wheel (~11 MB; stripped runtime library is
-17.1 MB on macOS / 22.4 MB on Linux, see
+18.4 MB on macOS / 24.2 MB on Linux, see
 [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
 depends only on `numpy>=1.22` and bundles the embedded `stanc3` compiler, Stan
 Math, and the StanLIR runtime with a native JIT that compiles in the background
@@ -297,6 +297,6 @@ use `init_radius=0` for CmdStan's `init=0`.
   worst relative error is <!--gen:corpus_worst-->7.1e-13<!--/gen-->
   ([TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md)).
 - Speed: across <!--gen:benchmark_models-->404<!--/gen--> models, the median
-  gradient is <!--gen:corpus_median-->3.45x<!--/gen--> faster than CmdStan's
+  gradient is <!--gen:corpus_median-->3.53x<!--/gen--> faster than CmdStan's
   ([benchmarks](https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md)).
 - Source and issues: [github.com/seantalts/stanli](https://github.com/seantalts/stanli) (BSD-3-Clause).
