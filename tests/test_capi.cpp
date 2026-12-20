@@ -43,6 +43,8 @@ static std::atomic<std::size_t> g_watch_size_a{0};
 static std::atomic<std::size_t> g_watch_size_b{0};
 static std::atomic<int64_t> g_watched_allocs{0};
 static std::atomic<int64_t> g_fail_at{0};
+static std::atomic<bool> g_watch_only_caller{false};
+static std::thread::id g_watch_caller_tid{};
 
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define STANLI_TEST_SANITIZER_ACTIVE 1
@@ -54,8 +56,11 @@ static std::atomic<int64_t> g_fail_at{0};
 
 #if !defined(STANLI_TEST_SANITIZER_ACTIVE)
 static void* test_alloc(std::size_t n) {
-  if (n != 0 && (n == g_watch_size_a.load(std::memory_order_relaxed) ||
-                 n == g_watch_size_b.load(std::memory_order_relaxed))) {
+  if (n != 0 &&
+      (n == g_watch_size_a.load(std::memory_order_relaxed) ||
+       n == g_watch_size_b.load(std::memory_order_relaxed)) &&
+      (!g_watch_only_caller.load(std::memory_order_acquire) ||
+       std::this_thread::get_id() == g_watch_caller_tid)) {
     const int64_t k = ++g_watched_allocs;
     if (k == g_fail_at.load(std::memory_order_relaxed)) throw std::bad_alloc();
   }
@@ -6403,7 +6408,7 @@ void test_log_prob_batch() {
   // Point 9 rejects with a long message, and allocations of the sizes that
   // libc++ and libstdc++ request to copy it fail.
   if (stanli_has_embedded_stanc()) {
-    const std::string tail(300, 'z');
+    const std::string tail(733, 'z');
     const std::string code =
         "parameters { real x; }\n"
         "model {\n"
@@ -6431,6 +6436,7 @@ void test_log_prob_batch() {
       // multiple of 16.
       const auto run = [&](int threads, int64_t fail_at,
                            std::vector<double>& lp, std::vector<int>& status) {
+        g_watch_only_caller.store(threads == 1, std::memory_order_release);
         g_watched_allocs = 0;
         g_fail_at = fail_at;
         g_watch_size_a = want_err.size() + 1;
@@ -6441,42 +6447,51 @@ void test_log_prob_batch() {
         g_watch_size_a = 0;
         g_watch_size_b = 0;
         g_fail_at = 0;
+        g_watch_only_caller.store(false, std::memory_order_release);
         return rc;
       };
       // Other threads (a background compile, say) can make requests of the
-      // same size, so the count varies a little between calls. Fail each
-      // request in turn: whichever one fails, every point is written and
-      // point 9 fails, and failing the copy gives the fixed message.
+      // same size or attach JIT mid-sweep, so the count can vary between
+      // calls. Fail each request in turn: whichever one fails, every point is
+      // written and point 9 fails, and failing the copy gives the fixed
+      // message. Retry once if JIT attachment shifted the count mid-sweep.
+      g_watch_caller_tid = std::this_thread::get_id();
       for (int threads : {1, 4}) {
         std::vector<double> lp(pts.size());
         std::vector<int> status(pts.size());
-        run(threads, 0, lp, status);
-        run(threads, 0, lp, status);
-        const int64_t requests = g_watched_allocs.load();
         const std::string label = "log_prob_batch on " +
                                   std::to_string(threads) +
                                   " threads when a message cannot be copied";
         bool all_written = true;
         bool saw_fixed = false;
-        for (int64_t k = 1; k <= requests + 2; ++k) {
-          std::fill(lp.begin(), lp.end(), 12345.0);
-          std::fill(status.begin(), status.end(), -7);
-          std::snprintf(err, sizeof err, "untouched");
-          const int rc = run(threads, k, lp, status);
-          bool written = rc != STANLI_EVAL_OK && status[9] != STANLI_EVAL_OK &&
-                         lp[9] == -std::numeric_limits<double>::infinity() &&
-                         std::string(err) != "untouched" && err[0] != '\0';
-          for (size_t d = 0; d < pts.size(); ++d)
-            written = written && status[d] != -7 && lp[d] != 12345.0 &&
-                      (status[d] == STANLI_EVAL_OK) == std::isfinite(lp[d]);
-          if (!written)
-            std::printf(
-                "  failing request %lld of %lld left a point "
-                "unwritten or OK: %s\n",
-                (long long)k, (long long)requests, err);
-          all_written = all_written && written;
-          saw_fixed = saw_fixed || std::string(err).find("could not record") !=
-                                       std::string::npos;
+        int64_t requests = 0;
+        for (int attempt = 0; attempt < 2 && !saw_fixed; ++attempt) {
+          run(threads, 0, lp, status);
+          run(threads, 0, lp, status);
+          requests = g_watched_allocs.load();
+          for (int64_t k = 1; k <= requests + 4; ++k) {
+            std::fill(lp.begin(), lp.end(), 12345.0);
+            std::fill(status.begin(), status.end(), -7);
+            std::snprintf(err, sizeof err, "untouched");
+            const int rc = run(threads, k, lp, status);
+            bool written = rc != STANLI_EVAL_OK &&
+                           status[9] != STANLI_EVAL_OK &&
+                           lp[9] == -std::numeric_limits<double>::infinity() &&
+                           std::string(err) != "untouched" && err[0] != '\0';
+            for (size_t d = 0; d < pts.size(); ++d)
+              written = written && status[d] != -7 && lp[d] != 12345.0 &&
+                        (status[d] == STANLI_EVAL_OK) == std::isfinite(lp[d]);
+            if (!written)
+              std::printf(
+                  "  failing request %lld of %lld left a point "
+                  "unwritten or OK: %s\n",
+                  (long long)k, (long long)requests, err);
+            all_written = all_written && written;
+            saw_fixed =
+                saw_fixed ||
+                std::string(err).find("could not record") != std::string::npos;
+          }
+          if (requests == 0) break;
         }
         expect_true(label + " writes every point", all_written);
         // The replacement operator new reaches the library only when both
