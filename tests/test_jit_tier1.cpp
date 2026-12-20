@@ -9,6 +9,7 @@
 #include "expect.hpp"
 
 #include <stanli/block_math.hpp>
+#include <stanli/jit_env.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/stanlir.hpp>
 
@@ -47,13 +48,9 @@ uint64_t ulps(double got, double want) {
 }
 
 bool env_is_disabled() {
-  for (const char* name : {"STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1"}) {
-    const char* v = std::getenv(name);
-    if (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' ||
-              v[0] == 'Y'))
-      return true;
-  }
-  return false;
+  return stanli::jit_env::env_truthy("STANLI_DISABLE_JIT_TIER1") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT_TIER1") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT");
 }
 
 const int kLengths[] = {0,  1,  2,  3,  4,  5,  7,  8,   9,   15,  16,
@@ -637,6 +634,28 @@ void test_threads_and_fork() {
   expect_true("waitpid succeeded", ::waitpid(pid, &status, 0) == pid);
   expect_true("child exited cleanly",
               WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // Verify STANLI_NO_JIT and tier1-specific disable switches consistently
+  // disable both kernels() and dispatch() in a fresh fork epoch.
+  for (const char* env_name :
+       {"STANLI_NO_JIT", "STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1"}) {
+    std::fflush(nullptr);
+    pid_t dpid = ::fork();
+    expect_true("env-disable fork succeeded", dpid >= 0);
+    if (dpid == 0) {
+      ::setenv(env_name, "1", 1);
+      if (stanli::jit_tier1::kernels() != nullptr) ::_exit(2);
+      if (stanli::jit_tier1::dispatch() != nullptr) ::_exit(3);
+      if (stanli::jit_tier1::available()) ::_exit(4);
+      if (stanli::jit_tier1::dispatch_active()) ::_exit(5);
+      ::_exit(0);
+    }
+    int dstatus = 0;
+    expect_true("env-disable waitpid succeeded",
+                ::waitpid(dpid, &dstatus, 0) == dpid);
+    expect_true(std::string("env-disable child ") + env_name,
+                WIFEXITED(dstatus) && WEXITSTATUS(dstatus) == 0);
+  }
 #endif
 }
 

@@ -17,6 +17,7 @@
 
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
+#include <stanli/jit_env.hpp>
 
 #include <veclift/cache.hpp>
 #include <veclift/codegen.hpp>
@@ -26,14 +27,10 @@
 #include <veclift/target.hpp>
 
 #include <atomic>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <memory>
-#include <thread>
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -107,57 +104,21 @@ double call_fallback_unary(int64_t fp, double x) noexcept {
   return fn(x);
 }
 
-bool env_disabled() noexcept {
-  // Decoupled from STANLI_DISABLE_JIT so check_jit_bits.py compares the
-  // interpreter and per-model JIT over the exact same Tier 1 kernels.
-  const char* v = std::getenv("STANLI_DISABLE_JIT_TIER1");
-  if (!v || !*v) v = std::getenv("STANLI_NO_JIT_TIER1");
-  if (!v || !*v) return false;
-  char c0 = static_cast<char>(std::tolower(static_cast<unsigned char>(v[0])));
-  if (c0 == '1' || c0 == 't' || c0 == 'y') return true;
-  if (c0 == 'o') {
-    char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(v[1])));
-    return c1 == 'n';
-  }
-  return false;
-}
-
 // Vector arithmetic helpers over veclift::Builder.
 struct VecKit {
   Builder& b;
-  const Target& t;
   bool use_fma;
   int W;
 
   VecKit(Builder& builder, const Target& target, bool fma)
-      : b(builder),
-        t(target),
-        use_fma(fma && target.has_fma),
-        W(target.lanes) {}
+      : b(builder), use_fma(fma && target.has_fma), W(target.lanes) {}
 
-  Value cf(double v) { return b.cf64(v); }
   Value vf(double v) { return b.splat(b.cf64(v)); }
   Value vi(int64_t v) { return b.splat(b.ci64(v)); }
-  Value ci(int64_t v) { return b.ci64(v); }
-  Value ci32(int32_t v) { return b.ci32(v); }
-  Value ptr(const void* p) {
-    return b.ci64(static_cast<int64_t>(reinterpret_cast<uintptr_t>(p)));
-  }
 
   Value madd(Value a, Value c, Value d) {
     return use_fma ? b.fma(a, c, d) : b.add(b.mul(a, c), d);
   }
-
-  // Exact IEEE mul+add even when use_fma is true (e.g. kRoundShift ties).
-  Value unfused_madd(Value a, Value c, Value d) {
-    return b.add(b.mul(a, c), d);
-  }
-
-  // Vector bitcast helpers matching block_math_prim.hpp.
-  Value f64v_to_i64v(Value v) { return b.bitcast(v, Type::I64V); }
-  Value i64v_to_f64v(Value v) { return b.bitcast(v, Type::F64V); }
-  Value f64v_to_i64(Value v) { return b.bitcast(v, Type::I64); }
-  Value i64_to_f64(Value v) { return b.bitcast(v, Type::F64); }
 
   // Canonical Layer 2 polymorphic math emitters (F64V, width W).
   Value exp_normal_v(Value x) {
@@ -169,9 +130,11 @@ struct VecKit {
   Value log1p_unit_v(Value u) {
     return mj::math::MathEmitter::vec(b, W, use_fma).log1p_unit(u);
   }
-  Value exp_tab_dd_v(Value hi, Value lo, int bias) {
-    return mj::math::MathEmitter::vec(b, W, use_fma)
-        .exp_tab_dd(hi, lo, bias, kConstTag);
+  Value inv_logit_lane_v(Value x) {
+    return mj::math::MathEmitter::vec(b, W, use_fma).inv_logit_lane(x);
+  }
+  Value log1p_exp_lane_v(Value x) {
+    return mj::math::MathEmitter::vec(b, W, use_fma).log1p_exp_lane(x);
   }
   Value erfc_near_v(Value x) {
     return mj::math::MathEmitter::vec(b, W, use_fma).erfc_near(x);
@@ -194,14 +157,14 @@ struct VecKit {
 // Kernel builders
 // ===========================================================================
 
-bool compile_fn(mj::Function& fn, const Target& target, mj::ExecMem& mem,
+bool compile_fn(mj::Function& fn, const Target& target, mj::OwnedExecMem& mem,
                 std::string* err) {
   mj::Code code;
   if (!mj::compile(fn, target, code, err)) return false;
-  return mj::install(code, mem, err);
+  return mem.install(code, err);
 }
 
-bool build_dot_value(const Target& target, mj::ExecMem& mem) {
+bool build_dot_value(const Target& target, mj::OwnedExecMem& mem) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(fn, W, Sig{Type::F64, {Type::I64, Type::I64, Type::I64}, 0b011});
@@ -286,7 +249,7 @@ bool build_dot_value(const Target& target, mj::ExecMem& mem) {
   return compile_fn(fn, target, mem, nullptr);
 }
 
-bool build_dot_pullback(const Target& target, mj::ExecMem& mem) {
+bool build_dot_pullback(const Target& target, mj::OwnedExecMem& mem) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(
@@ -340,7 +303,7 @@ bool build_dot_pullback(const Target& target, mj::ExecMem& mem) {
   return compile_fn(fn, target, mem, nullptr);
 }
 
-bool build_bulk_add_adj(const Target& target, mj::ExecMem& mem) {
+bool build_bulk_add_adj(const Target& target, mj::OwnedExecMem& mem) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64, Type::I64}, 0b011});
@@ -390,7 +353,7 @@ bool build_bulk_add_adj(const Target& target, mj::ExecMem& mem) {
 // Shared loop skeleton for unary block kernels (handles exact in-place in==out
 // because inputs are loaded into vector registers before any stores).
 template <typename VecBody, typename ScalarBody>
-bool build_block_unary(const Target& target, mj::ExecMem& mem, bool fma,
+bool build_block_unary(const Target& target, mj::OwnedExecMem& mem, bool fma,
                        VecBody vec_body, ScalarBody scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
@@ -439,7 +402,7 @@ bool build_block_unary(const Target& target, mj::ExecMem& mem, bool fma,
 
 // Same skeleton with a caller-supplied scalar fallback pointer arg(3).
 template <typename VecBody, typename ScalarBody>
-bool build_block_unary_fb(const Target& target, mj::ExecMem& mem, bool fma,
+bool build_block_unary_fb(const Target& target, mj::OwnedExecMem& mem, bool fma,
                           VecBody vec_body, ScalarBody scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
@@ -552,7 +515,51 @@ void emit_cold_lanes_cb(VecKit& vk, Value out, Value i, Value xv, Value ok,
   b.set_block(cont);
 }
 
-bool build_block_exp(const Target& target, mj::ExecMem& mem) {
+template <typename OkFn, typename FastFn>
+void emit_scalar_tail_libm(VecKit& vk, Value out, Value it, Value xs,
+                           OkFn ok_fn, FastFn fast_fn, const void* cold_fn,
+                           bool mark_cold = true) {
+  auto& b = vk.b;
+  const Value ok = ok_fn(b, xs);
+  const Block fast = b.block();
+  const Block cold = b.block();
+  const Block cont = b.block({Type::F64});
+  if (mark_cold) b.set_cold(cold);
+  b.br_cond(ok, fast, {}, cold, {});
+  b.set_block(fast);
+  b.br(cont, {fast_fn(vk, xs)});
+  b.set_block(cold);
+  b.br(cont, {b.call(cold_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+  b.set_block(cont);
+  b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+}
+
+template <typename OkFn, typename FastFn>
+void emit_scalar_tail_cb(VecKit& vk, Value out, Value it, Value xs, Value fb,
+                         OkFn ok_fn, FastFn fast_fn, const void* default_fn) {
+  auto& b = vk.b;
+  const Value ok = ok_fn(b, xs);
+  const Block fast = b.block();
+  const Block cold = b.block();
+  const Block def_b = b.block();
+  const Block cb_b = b.block();
+  const Block cont = b.block({Type::F64});
+  b.set_cold(cold);
+  b.br_cond(ok, fast, {}, cold, {});
+  b.set_block(fast);
+  b.br(cont, {fast_fn(vk, xs)});
+  b.set_block(cold);
+  b.br_cond(b.cmp(Cond::Eq, fb, b.ci64(0)), def_b, {}, cb_b, {});
+  b.set_block(def_b);
+  b.br(cont, {b.call(default_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+  b.set_block(cb_b);
+  b.br(cont, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
+                     kSigCbUnary, {fb, xs}, /*nomem=*/true)});
+  b.set_block(cont);
+  b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+}
+
+bool build_block_exp(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value xv) {
@@ -565,26 +572,19 @@ bool build_block_exp(const Target& target, mj::ExecMem& mem) {
                              reinterpret_cast<const void*>(&cold_exp));
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
-        auto& b = vk.b;
-        const Value ok =
-            b.cmp(Cond::Le, b.abs(xs), b.cf64(bm::kExpNormalMaxAbs));
-        const Block fast = b.block();
-        const Block cold = b.block();
-        const Block cont = b.block({Type::F64});
-        b.set_cold(cold);
-        b.br_cond(ok, fast, {}, cold, {});
-        b.set_block(fast);
-        const Value ys = b.extract(vk.exp_normal_v(b.splat(xs)), 0);
-        b.br(cont, {ys});
-        b.set_block(cold);
-        b.br(cont, {b.call(reinterpret_cast<const void*>(&cold_exp),
-                           kSigLibmUnary, {xs}, /*nomem=*/true)});
-        b.set_block(cont);
-        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [](Builder& b, Value x) {
+              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
+            },
+            [](VecKit& v, Value x) {
+              return v.b.extract(v.exp_normal_v(v.b.splat(x)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_exp));
       });
 }
 
-bool build_block_log(const Target& target, mj::ExecMem& mem) {
+bool build_block_log(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
       target, mem, /*fma=*/false,
       [](VecKit& vk, Value out, Value i, Value xv) {
@@ -597,26 +597,20 @@ bool build_block_log(const Target& target, mj::ExecMem& mem) {
                              reinterpret_cast<const void*>(&cold_log));
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
-        auto& b = vk.b;
-        const Value ok = b.band(b.cmp(Cond::Ge, xs, b.cf64(bm::kMinNorm)),
-                                b.cmp(Cond::Le, xs, b.cf64(bm::kMaxNorm)));
-        const Block fast = b.block();
-        const Block cold = b.block();
-        const Block cont = b.block({Type::F64});
-        b.set_cold(cold);
-        b.br_cond(ok, fast, {}, cold, {});
-        b.set_block(fast);
-        const Value ys = b.extract(vk.log_normal_v(b.splat(xs)), 0);
-        b.br(cont, {ys});
-        b.set_block(cold);
-        b.br(cont, {b.call(reinterpret_cast<const void*>(&cold_log),
-                           kSigLibmUnary, {xs}, /*nomem=*/true)});
-        b.set_block(cont);
-        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [](Builder& b, Value x) {
+              return b.band(b.cmp(Cond::Ge, x, b.cf64(bm::kMinNorm)),
+                            b.cmp(Cond::Le, x, b.cf64(bm::kMaxNorm)));
+            },
+            [](VecKit& v, Value x) {
+              return v.b.extract(v.log_normal_v(v.b.splat(x)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_log));
       });
 }
 
-bool build_block_log1p_unchecked(const Target& target, mj::ExecMem& mem) {
+bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value xv) {
@@ -651,117 +645,72 @@ bool build_block_log1p_unchecked(const Target& target, mj::ExecMem& mem) {
         b.set_block(cont);
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
-        auto& b = vk.b;
-        const Value ok = b.band(b.cmp(Cond::Ge, xs, b.cf64(0.0)),
-                                b.cmp(Cond::Le, xs, b.cf64(1.0)));
-        const Block fast = b.block();
-        const Block cold = b.block();
-        const Block cont = b.block({Type::F64});
-        b.br_cond(ok, fast, {}, cold, {});
-        b.set_block(fast);
-        const Value r = b.extract(vk.log1p_unit_v(b.splat(xs)), 0);
-        const Value ys = b.select(b.cmp(Cond::Eq, xs, b.cf64(0.0)), xs, r);
-        b.br(cont, {ys});
-        b.set_block(cold);
-        b.br(cont, {b.call(reinterpret_cast<const void*>(&cold_log1p),
-                           kSigLibmUnary, {xs}, /*nomem=*/true)});
-        b.set_block(cont);
-        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [](Builder& b, Value x) {
+              return b.band(b.cmp(Cond::Ge, x, b.cf64(0.0)),
+                            b.cmp(Cond::Le, x, b.cf64(1.0)));
+            },
+            [](VecKit& v, Value x) {
+              auto& b = v.b;
+              const Value r = b.extract(v.log1p_unit_v(b.splat(x)), 0);
+              return b.select(b.cmp(Cond::Eq, x, b.cf64(0.0)), x, r);
+            },
+            reinterpret_cast<const void*>(&cold_log1p), /*mark_cold=*/false);
       });
 }
 
-bool build_block_inv_logit(const Target& target, mj::ExecMem& mem) {
+bool build_block_inv_logit(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary_fb(
       target, mem, /*fma=*/true,
       [](VecKit& vk, Value out, Value i, Value xv, Value fb) {
         auto& b = vk.b;
-        const Value a = b.abs(xv);
-        const Value ok = b.cmp(Cond::Le, a, vk.vf(bm::kExpNormalMaxAbs));
-        const Value u = vk.exp_normal_v(b.vselect(ok, b.neg(a), vk.vf(0.0)));
-        const Value one = vk.vf(1.0);
-        const Value num = b.vselect(b.cmp(Cond::Ge, xv, vk.vf(0.0)), one, u);
-        b.store_idx(b.div(num, b.add(one, u)), out, i, 3, kOutTag);
+        const Value ok =
+            b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
+        b.store_idx(vk.inv_logit_lane_v(xv), out, i, 3, kOutTag);
         emit_cold_lanes_cb(
             vk, out, i, xv, ok, fb,
             reinterpret_cast<const void*>(&cold_inv_logit_fallback));
       },
       [](VecKit& vk, Value out, Value it, Value xs, Value fb) {
-        auto& b = vk.b;
-        const Value a = b.abs(xs);
-        const Value ok = b.cmp(Cond::Le, a, b.cf64(bm::kExpNormalMaxAbs));
-        const Block fast = b.block();
-        const Block cold = b.block();
-        const Block def_b = b.block();
-        const Block cb_b = b.block();
-        const Block cont = b.block({Type::F64});
-        b.set_cold(cold);
-        b.br_cond(ok, fast, {}, cold, {});
-        b.set_block(fast);
-        const Value u = b.extract(vk.exp_normal_v(b.splat(b.neg(a))), 0);
-        const Value num =
-            b.select(b.cmp(Cond::Ge, xs, b.cf64(0.0)), b.cf64(1.0), u);
-        b.br(cont, {b.div(num, b.add(b.cf64(1.0), u))});
-        b.set_block(cold);
-        b.br_cond(b.cmp(Cond::Eq, fb, b.ci64(0)), def_b, {}, cb_b, {});
-        b.set_block(def_b);
-        b.br(cont,
-             {b.call(reinterpret_cast<const void*>(&cold_inv_logit_fallback),
-                     kSigLibmUnary, {xs}, /*nomem=*/true)});
-        b.set_block(cb_b);
-        b.br(cont, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
-                           kSigCbUnary, {fb, xs}, /*nomem=*/true)});
-        b.set_block(cont);
-        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+        emit_scalar_tail_cb(
+            vk, out, it, xs, fb,
+            [](Builder& b, Value x) {
+              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
+            },
+            [](VecKit& v, Value x) {
+              return v.b.extract(v.inv_logit_lane_v(v.b.splat(x)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_inv_logit_fallback));
       });
 }
 
-bool build_block_log1p_exp(const Target& target, mj::ExecMem& mem) {
+bool build_block_log1p_exp(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary_fb(
       target, mem, /*fma=*/true,
       [](VecKit& vk, Value out, Value i, Value xv, Value fb) {
         auto& b = vk.b;
-        const Value a = b.abs(xv);
-        const Value zero = vk.vf(0.0);
-        const Value ok = b.cmp(Cond::Le, a, vk.vf(bm::kExpNormalMaxAbs));
-        const Value u = vk.exp_normal_v(b.vselect(ok, b.neg(a), zero));
-        const Value base = b.vselect(b.cmp(Cond::Gt, xv, zero), xv, zero);
-        b.store_idx(b.add(base, vk.log1p_unit_v(u)), out, i, 3, kOutTag);
+        const Value ok =
+            b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
+        b.store_idx(vk.log1p_exp_lane_v(xv), out, i, 3, kOutTag);
         emit_cold_lanes_cb(
             vk, out, i, xv, ok, fb,
             reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
       },
       [](VecKit& vk, Value out, Value it, Value xs, Value fb) {
-        auto& b = vk.b;
-        const Value a = b.abs(xs);
-        const Value ok = b.cmp(Cond::Le, a, b.cf64(bm::kExpNormalMaxAbs));
-        const Block fast = b.block();
-        const Block cold = b.block();
-        const Block def_b = b.block();
-        const Block cb_b = b.block();
-        const Block cont = b.block({Type::F64});
-        b.set_cold(cold);
-        b.br_cond(ok, fast, {}, cold, {});
-        b.set_block(fast);
-        const Value u = b.extract(vk.exp_normal_v(b.splat(b.neg(a))), 0);
-        const Value l = b.extract(vk.log1p_unit_v(b.splat(u)), 0);
-        const Value base =
-            b.select(b.cmp(Cond::Gt, xs, b.cf64(0.0)), xs, b.cf64(0.0));
-        b.br(cont, {b.add(base, l)});
-        b.set_block(cold);
-        b.br_cond(b.cmp(Cond::Eq, fb, b.ci64(0)), def_b, {}, cb_b, {});
-        b.set_block(def_b);
-        b.br(cont,
-             {b.call(reinterpret_cast<const void*>(&cold_log1p_exp_fallback),
-                     kSigLibmUnary, {xs}, /*nomem=*/true)});
-        b.set_block(cb_b);
-        b.br(cont, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
-                           kSigCbUnary, {fb, xs}, /*nomem=*/true)});
-        b.set_block(cont);
-        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+        emit_scalar_tail_cb(
+            vk, out, it, xs, fb,
+            [](Builder& b, Value x) {
+              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
+            },
+            [](VecKit& v, Value x) {
+              return v.b.extract(v.log1p_exp_lane_v(v.b.splat(x)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
       });
 }
 
-bool build_block_erfc(const Target& target, mj::ExecMem& mem) {
+bool build_block_erfc(const Target& target, mj::OwnedExecMem& mem) {
   // Match block_math::erfc_lane's exact FMA mode so test_block_math_ulp is
   // bit-exact on both ARM64 (FMA) and x86-64 baseline (no FMA).
   return build_block_unary(
@@ -872,7 +821,7 @@ void emit_lgamma_cold(VecKit& vk, Value out, Value i, Value xv, Value in_dom,
   b.set_block(cont);
 }
 
-bool build_block_lgamma(const Target& target, mj::ExecMem& mem) {
+bool build_block_lgamma(const Target& target, mj::OwnedExecMem& mem) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(fn, W,
@@ -1025,77 +974,41 @@ bool build_block_lgamma(const Target& target, mj::ExecMem& mem) {
 // Process-once bundle & strictly fork-safe initialization
 // ===========================================================================
 
-inline uint64_t current_process_epoch() noexcept { return mj::fork_epoch(); }
-
 struct Tier1Bundle {
-  Tier1Bundle* prev = nullptr;
-  uint64_t epoch = 0;
   int lanes = 0;
   bool has_fma = false;
-  mj::ExecMem mem_dot_value;
-  mj::ExecMem mem_dot_pullback;
-  mj::ExecMem mem_bulk_add_adj;
-  mj::ExecMem mem_block_exp;
-  mj::ExecMem mem_block_log;
-  mj::ExecMem mem_block_log1p;
-  mj::ExecMem mem_block_inv_logit;
-  mj::ExecMem mem_block_log1p_exp;
-  mj::ExecMem mem_block_erfc;
-  mj::ExecMem mem_block_lgamma;
+  mj::OwnedExecMem mem_dot_value;
+  mj::OwnedExecMem mem_dot_pullback;
+  mj::OwnedExecMem mem_bulk_add_adj;
+  mj::OwnedExecMem mem_block_exp;
+  mj::OwnedExecMem mem_block_log;
+  mj::OwnedExecMem mem_block_log1p;
+  mj::OwnedExecMem mem_block_inv_logit;
+  mj::OwnedExecMem mem_block_log1p_exp;
+  mj::OwnedExecMem mem_block_erfc;
+  mj::OwnedExecMem mem_block_lgamma;
   Kernels table;
 
   Tier1Bundle() = default;
   Tier1Bundle(const Tier1Bundle&) = delete;
   Tier1Bundle& operator=(const Tier1Bundle&) = delete;
-  Tier1Bundle(Tier1Bundle&&) = delete;
-  Tier1Bundle& operator=(Tier1Bundle&&) = delete;
-
-  ~Tier1Bundle() noexcept { release_if_current(current_process_epoch()); }
-
-  void release_if_current(uint64_t now_epoch) noexcept {
-    if (epoch != now_epoch) return;
-    mj::release(mem_dot_value);
-    mj::release(mem_dot_pullback);
-    mj::release(mem_bulk_add_adj);
-    mj::release(mem_block_exp);
-    mj::release(mem_block_log);
-    mj::release(mem_block_log1p);
-    mj::release(mem_block_inv_logit);
-    mj::release(mem_block_log1p_exp);
-    mj::release(mem_block_erfc);
-    mj::release(mem_block_lgamma);
-  }
 };
 
-// State machine delegated to veclift::EpochInitState (fork-safe, lock-free).
-using InitKind = mj::EpochInitState::Kind;
-mj::EpochInitState g_init_state;
-std::atomic<const Kernels*> g_kernels{nullptr};
+mj::OnceCache<Tier1Bundle> g_cache;
+std::atomic<uint64_t> g_env_cache{0};
 std::atomic<uint64_t> g_dispatch_skip_epoch{0};
 
-// Lock-free intrusive list of published bundles (never freed while live,
-// released on process exit for the current process epoch only).
-std::atomic<Tier1Bundle*> g_active{nullptr};
-std::atomic<int> g_target_lanes{0};
-std::atomic<uint8_t> g_target_fma{0};
+bool env_disabled(uint64_t epoch) noexcept {
+  return jit_env::subsystem_disabled(
+      g_env_cache, epoch, "STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1");
+}
 
-struct BundleCleaner {
-  ~BundleCleaner() {
-    Tier1Bundle* b = g_active.exchange(nullptr, std::memory_order_acq_rel);
-    while (b) {
-      Tier1Bundle* next = b->prev;
-      delete b;
-      b = next;
-    }
-  }
-};
-BundleCleaner g_bundle_cleaner;
-
-bool should_dispatch_for_target(const Target& target) noexcept {
+bool should_dispatch_for(int lanes, bool has_fma) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
-  return target.lanes > 2 || (target.has_fma && !kAotHasFma);
+  return lanes > 2 || (has_fma && !kAotHasFma);
 #else
-  (void)target;
+  (void)lanes;
+  (void)has_fma;
   return false;
 #endif
 }
@@ -1109,156 +1022,101 @@ inline void store_dispatch_disabled(uint64_t epoch) noexcept {
 #endif
 }
 
-const Kernels* init_impl(bool for_dispatch) noexcept {
-  for (;;) {
-    const uint64_t epoch = current_process_epoch();
-    const InitKind kind = g_init_state.peek(epoch);
-
-    if (kind == InitKind::kReady) {
-      const Kernels* existing = g_kernels.load(std::memory_order_acquire);
-      if (existing && existing->epoch == epoch) {
-        if (!for_dispatch) return existing;
+inline void store_dispatch_ready(uint64_t epoch, const Kernels* tbl) noexcept {
 #if STANLI_JIT_TIER1_DISPATCH
-        const Target target = Target::host();
-        if (should_dispatch_for_target(target)) {
-          detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-          detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(existing),
-                                       std::memory_order_release);
-          return existing;
-        }
-        store_dispatch_disabled(epoch);
+  detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
+  detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(tbl),
+                               std::memory_order_release);
+#else
+  (void)epoch;
+  (void)tbl;
 #endif
-        return nullptr;
-      }
-    }
-    if (kind == InitKind::kFailed) {
-#if STANLI_JIT_TIER1_DISPATCH
-      if (for_dispatch) {
-        detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-        detail::g_dispatch_ptr.store(detail::kDispatchDisabled,
-                                     std::memory_order_release);
-      }
-#endif
-      return nullptr;
-    }
-    if (kind == InitKind::kCompiling) {
-      std::this_thread::yield();
-      continue;
-    }
+}
 
-    if (for_dispatch &&
-        g_dispatch_skip_epoch.load(std::memory_order_acquire) == epoch) {
-#if STANLI_JIT_TIER1_DISPATCH
-      detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-      detail::g_dispatch_ptr.store(detail::kDispatchDisabled,
-                                   std::memory_order_release);
-#endif
-      return nullptr;
-    }
-
-    InitKind observed = InitKind::kUninit;
-    if (!g_init_state.try_begin(epoch, observed)) {
-      continue;
-    }
-
-    mj::EpochInitState::Guard guard(g_init_state, epoch);
-
-    if (env_disabled()) {
-      guard.fail();
+const Tier1Bundle* get_bundle(bool for_dispatch) noexcept {
+  if (!for_dispatch) {
+    if (const Tier1Bundle* fast = g_cache.get_fast()) return fast;
+  } else {
+    const uint64_t epoch = mj::fork_epoch();
+    if (g_dispatch_skip_epoch.load(std::memory_order_acquire) == epoch) {
       store_dispatch_disabled(epoch);
       return nullptr;
     }
-
-    const Target target = Target::host();
-    if (target.isa == mj::Isa::Wasm || !mj::host_can_run(target) ||
-        !mj::install_supported()) {
-      guard.fail();
-      store_dispatch_disabled(epoch);
-      return nullptr;
-    }
-
-    const bool dispatch_ok = should_dispatch_for_target(target);
-    if (for_dispatch && !dispatch_ok) {
-      // Leave g_init_state uninitialized so a later direct kernels() call can
-      // still compile on non-dispatched hosts (e.g. SSE2-only x86-64).
-      store_dispatch_disabled(epoch);
-      return nullptr;
-    }
-
-    try {
-      auto bundle = std::make_unique<Tier1Bundle>();
-      bundle->epoch = epoch;
-      bundle->lanes = target.lanes;
-      bundle->has_fma = target.has_fma;
-      bundle->table.epoch = epoch;
-
-      bool ok = true;
-      ok = ok && build_dot_value(target, bundle->mem_dot_value);
-      ok = ok && build_dot_pullback(target, bundle->mem_dot_pullback);
-      ok = ok && build_bulk_add_adj(target, bundle->mem_bulk_add_adj);
-      ok = ok && build_block_exp(target, bundle->mem_block_exp);
-      ok = ok && build_block_log(target, bundle->mem_block_log);
-      ok = ok && build_block_log1p_unchecked(target, bundle->mem_block_log1p);
-      ok = ok && build_block_inv_logit(target, bundle->mem_block_inv_logit);
-      ok = ok && build_block_log1p_exp(target, bundle->mem_block_log1p_exp);
-      ok = ok && build_block_erfc(target, bundle->mem_block_erfc);
-      ok = ok && build_block_lgamma(target, bundle->mem_block_lgamma);
-
-      if (!ok) {
-        guard.fail();
+    if (g_cache.get_fast() == nullptr) {
+      const Target target = Target::host();
+      if (!should_dispatch_for(target.lanes, target.has_fma)) {
+        // Leave g_cache uninitialized so a later direct kernels() call can
+        // still compile on non-dispatched hosts (e.g. SSE2-only x86-64).
         store_dispatch_disabled(epoch);
         return nullptr;
       }
-
-      bundle->table.dot_value = mj::entry_as<DotValueFn>(bundle->mem_dot_value);
-      bundle->table.dot_pullback =
-          mj::entry_as<DotPullbackFn>(bundle->mem_dot_pullback);
-      bundle->table.bulk_add_adj =
-          mj::entry_as<BulkAddAdjFn>(bundle->mem_bulk_add_adj);
-      bundle->table.block_exp =
-          mj::entry_as<BlockUnaryFn>(bundle->mem_block_exp);
-      bundle->table.block_log =
-          mj::entry_as<BlockUnaryFn>(bundle->mem_block_log);
-      bundle->table.block_log1p_unchecked =
-          mj::entry_as<BlockUnaryFn>(bundle->mem_block_log1p);
-      bundle->table.block_inv_logit =
-          mj::entry_as<BlockUnaryFallbackFn>(bundle->mem_block_inv_logit);
-      bundle->table.block_log1p_exp =
-          mj::entry_as<BlockUnaryFallbackFn>(bundle->mem_block_log1p_exp);
-      bundle->table.block_erfc =
-          mj::entry_as<BlockUnaryFn>(bundle->mem_block_erfc);
-      bundle->table.block_lgamma =
-          mj::entry_as<BlockLgammaFn>(bundle->mem_block_lgamma);
-
-      Tier1Bundle* raw = bundle.get();
-      Tier1Bundle* cur = g_active.load(std::memory_order_acquire);
-      do {
-        raw->prev = cur;
-      } while (!g_active.compare_exchange_weak(
-          cur, raw, std::memory_order_acq_rel, std::memory_order_acquire));
-      bundle.release();
-
-      g_target_lanes.store(raw->lanes, std::memory_order_release);
-      g_target_fma.store(raw->has_fma ? 1 : 0, std::memory_order_release);
-      const Kernels* tbl = &raw->table;
-      g_kernels.store(tbl, std::memory_order_release);
-      if (dispatch_ok) {
-#if STANLI_JIT_TIER1_DISPATCH
-        detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-        detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(tbl),
-                                     std::memory_order_release);
-#endif
-      } else {
-        store_dispatch_disabled(epoch);
-      }
-      guard.commit();
-      return for_dispatch ? (dispatch_ok ? tbl : nullptr) : tbl;
-    } catch (...) {
-      guard.fail();
-      store_dispatch_disabled(epoch);
-      return nullptr;
     }
   }
+
+  const Tier1Bundle* bundle =
+      g_cache.get_or_init([](uint64_t epoch, Tier1Bundle& b) -> bool {
+        try {
+          if (env_disabled(epoch)) {
+            store_dispatch_disabled(epoch);
+            return false;
+          }
+          const Target target = Target::host();
+          if (target.isa == mj::Isa::Wasm || !mj::host_can_run(target) ||
+              !mj::install_supported()) {
+            store_dispatch_disabled(epoch);
+            return false;
+          }
+
+          b.lanes = target.lanes;
+          b.has_fma = target.has_fma;
+          b.table.epoch = epoch;
+
+          bool ok = true;
+          ok = ok && build_dot_value(target, b.mem_dot_value);
+          ok = ok && build_dot_pullback(target, b.mem_dot_pullback);
+          ok = ok && build_bulk_add_adj(target, b.mem_bulk_add_adj);
+          ok = ok && build_block_exp(target, b.mem_block_exp);
+          ok = ok && build_block_log(target, b.mem_block_log);
+          ok = ok && build_block_log1p_unchecked(target, b.mem_block_log1p);
+          ok = ok && build_block_inv_logit(target, b.mem_block_inv_logit);
+          ok = ok && build_block_log1p_exp(target, b.mem_block_log1p_exp);
+          ok = ok && build_block_erfc(target, b.mem_block_erfc);
+          ok = ok && build_block_lgamma(target, b.mem_block_lgamma);
+          if (!ok) {
+            store_dispatch_disabled(epoch);
+            return false;
+          }
+
+          b.table.dot_value = b.mem_dot_value.entry_as<DotValueFn>();
+          b.table.dot_pullback = b.mem_dot_pullback.entry_as<DotPullbackFn>();
+          b.table.bulk_add_adj = b.mem_bulk_add_adj.entry_as<BulkAddAdjFn>();
+          b.table.block_exp = b.mem_block_exp.entry_as<BlockUnaryFn>();
+          b.table.block_log = b.mem_block_log.entry_as<BlockUnaryFn>();
+          b.table.block_log1p_unchecked =
+              b.mem_block_log1p.entry_as<BlockUnaryFn>();
+          b.table.block_inv_logit =
+              b.mem_block_inv_logit.entry_as<BlockUnaryFallbackFn>();
+          b.table.block_log1p_exp =
+              b.mem_block_log1p_exp.entry_as<BlockUnaryFallbackFn>();
+          b.table.block_erfc = b.mem_block_erfc.entry_as<BlockUnaryFn>();
+          b.table.block_lgamma = b.mem_block_lgamma.entry_as<BlockLgammaFn>();
+          return true;
+        } catch (...) {
+          store_dispatch_disabled(epoch);
+          return false;
+        }
+      });
+
+  if (!bundle) return nullptr;
+
+  const bool dispatch_ok = should_dispatch_for(bundle->lanes, bundle->has_fma);
+  if (dispatch_ok) {
+    store_dispatch_ready(bundle->table.epoch, &bundle->table);
+  } else {
+    store_dispatch_disabled(bundle->table.epoch);
+    if (for_dispatch) return nullptr;
+  }
+  return bundle;
 }
 
 }  // namespace
@@ -1266,23 +1124,25 @@ const Kernels* init_impl(bool for_dispatch) noexcept {
 namespace detail {
 
 const Kernels* kernels_impl() noexcept {
-  return init_impl(/*for_dispatch=*/false);
+  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
+  return b ? &b->table : nullptr;
 }
 
 #if STANLI_JIT_TIER1_DISPATCH
 const Kernels* init_slow(bool for_dispatch) noexcept {
-  return init_impl(for_dispatch);
+  const Tier1Bundle* b = get_bundle(for_dispatch);
+  return b ? &b->table : nullptr;
 }
 #endif
 
 int target_lanes_impl() noexcept {
-  if (!kernels()) return 0;
-  return g_target_lanes.load(std::memory_order_acquire);
+  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
+  return b ? b->lanes : 0;
 }
 
 bool target_has_fma_impl() noexcept {
-  if (!kernels()) return false;
-  return g_target_fma.load(std::memory_order_acquire) != 0;
+  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
+  return b ? b->has_fma : false;
 }
 
 }  // namespace detail

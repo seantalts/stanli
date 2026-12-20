@@ -1,6 +1,7 @@
 // Unit tests for process-once veclift f64v micro-kernels in
 // runtime/src/jit_fused_kernels.cpp (short_lse and fused_glm_gather).
 #include <stanli/block_math_prim.hpp>
+#include <stanli/jit_env.hpp>
 #include <stanli/jit_fused_kernels.hpp>
 #include <stanli/short_lse.hpp>
 
@@ -8,12 +9,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -38,26 +37,10 @@ struct Rng {
   double range(double lo, double hi) { return lo + (hi - lo) * u01(); }
 };
 
-bool env_truthy(const char* name) {
-  const char* v = std::getenv(name);
-  if (!v || *v == '\0') return false;
-  if (v[0] == '0' && v[1] == '\0') return false;
-  auto eq_ci = [](const char* s, const char* lit) {
-    while (*s && *lit) {
-      if (std::tolower(static_cast<unsigned char>(*s)) !=
-          std::tolower(static_cast<unsigned char>(*lit)))
-        return false;
-      ++s;
-      ++lit;
-    }
-    return *s == '\0' && *lit == '\0';
-  };
-  return !eq_ci(v, "false") && !eq_ci(v, "off") && !eq_ci(v, "no");
-}
-
 bool jit_disabled_by_env() {
-  return env_truthy("STANLI_DISABLE_JIT_FUSED") ||
-         env_truthy("STANLI_NO_JIT_FUSED") || env_truthy("STANLI_NO_JIT");
+  return stanli::jit_env::env_truthy("STANLI_DISABLE_JIT_FUSED") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT_FUSED") ||
+         stanli::jit_env::env_truthy("STANLI_NO_JIT");
 }
 
 double ref_poisson_exp(double th) {
@@ -72,67 +55,6 @@ void ref_bernoulli_lp_d(double y, double sg, double& lp, double& d) {
   const bool neg = y < 0.0;
   lp = neg ? y - l : -l;
   d = sg * ((neg ? 1.0 : u) / (1.0 + u));
-}
-
-void test_lse_exp_lanes() {
-  Rng rng;
-  const double inf = std::numeric_limits<double>::infinity();
-  const double nan = std::numeric_limits<double>::quiet_NaN();
-
-  for (int64_t off : {int64_t{0}, int64_t{1}}) {
-    for (int64_t n : kSizes) {
-      std::vector<double> d_buf(static_cast<size_t>(n + off + 4), 0.0);
-      std::vector<double> e_buf(static_cast<size_t>(n + off + 4), -123.0);
-      double* d = d_buf.data() + off;
-      double* e = e_buf.data() + off;
-
-      for (int64_t i = 0; i < n; ++i) {
-        if (i % 13 == 0)
-          d[i] = rng.range(-800.0, -746.1);
-        else if (i % 13 == 1)
-          d[i] = rng.range(-745.9, -700.1);
-        else if (i % 13 == 2)
-          d[i] = rng.range(700.1, 709.0);
-        else if (i % 13 == 3)
-          d[i] = -inf;
-        else if (i % 13 == 4)
-          d[i] = inf;
-        else if (i % 13 == 5)
-          d[i] = nan;
-        else if (i % 13 == 6)
-          d[i] = -0.0;
-        else
-          d[i] = rng.range(-700.0, 700.0);
-      }
-
-      const bool ok = stanli::jit_fused::lse_exp_lanes(d, e, n);
-      expect_true("lse_exp_lanes active", ok);
-      for (int64_t i = 0; i < n; ++i) {
-        const double want = stanli::ir::lse_exp(d[i]);
-        const std::string tag = "lse_exp n=" + std::to_string(n) +
-                                " off=" + std::to_string(off) +
-                                " i=" + std::to_string(i);
-        expect_eq_or_both_nan(tag, e[i], want);
-      }
-      // Guard canary untouched.
-      expect_eq("lse_exp canary", e[n], -123.0);
-    }
-  }
-
-  // Dedicated edge-value sweep around boundaries -746, -700, 0, +700.
-  const std::vector<double> edges = {
-      -inf,   -1e300, -746.0001, -746.0, -745.9999, -745.13, -700.0001,
-      -700.0, -699.9, -20.0,     -0.0,   0.0,       20.0,    699.9,
-      700.0,  700.1,  1000.0,    inf,    nan};
-  std::vector<double> out(edges.size(), 0.0);
-  expect_true(
-      "lse_exp_lanes edges ok",
-      stanli::jit_fused::lse_exp_lanes(edges.data(), out.data(),
-                                       static_cast<int64_t>(edges.size())));
-  for (size_t i = 0; i < edges.size(); ++i) {
-    expect_eq_or_both_nan("lse_exp edge " + std::to_string(i), out[i],
-                          stanli::ir::lse_exp(edges[i]));
-  }
 }
 
 void test_short_lse_rows() {
@@ -531,13 +453,18 @@ void test_fork_safety() {
   const pid_t pid = ::fork();
   expect_true("fork succeeded", pid >= 0);
   if (pid == 0) {
-    const double d[4] = {-1.0, 0.0, 1.0, -800.0};
-    double e[4] = {};
-    const bool ok = stanli::jit_fused::lse_exp_lanes(d, e, 4);
-    const bool match = ok && same_bits(e[0], stanli::ir::lse_exp(d[0])) &&
-                       same_bits(e[1], stanli::ir::lse_exp(d[1])) &&
-                       same_bits(e[2], stanli::ir::lse_exp(d[2])) &&
-                       same_bits(e[3], stanli::ir::lse_exp(d[3]));
+    const double y[4] = {1.0, 2.0, 3.0, 4.0};
+    const double eta[4] = {0.5, 1.0, 1.5, 2.0};
+    const double al[4] = {0.1, -0.2, 0.3, -0.4};
+    double lp[4] = {}, d[4] = {};
+    const double inv_s = 0.5;
+    const bool ok =
+        stanli::jit_fused::normal_id_block(y, eta, al, inv_s, lp, d, 4);
+    bool match = ok;
+    for (int i = 0; i < 4; ++i) {
+      const double ys = ((y[i] - eta[i]) - al[i]) * inv_s;
+      match = match && same_bits(lp[i], ys * ys) && same_bits(d[i], inv_s * ys);
+    }
     std::_Exit(match ? 0 : 1);
   }
   int status = 0;
@@ -560,11 +487,16 @@ void test_fork_safety() {
         workers.emplace_back([&, t] {
           ready.fetch_add(1, std::memory_order_release);
           while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
-          const double d[4] = {-1.5, 0.0, 1.5, -800.0};
-          double e[4] = {};
-          bool ok = stanli::jit_fused::lse_exp_lanes(d, e, 4);
-          for (int i = 0; i < 4; ++i)
-            ok = ok && same_bits(e[i], stanli::ir::lse_exp(d[i]));
+          const double y[4] = {1.0, 2.0, 3.0, 4.0};
+          const double eta[4] = {0.25, 0.5, 0.75, 1.0};
+          const double al[4] = {0.0, 0.1, -0.1, 0.2};
+          double lp[4] = {}, d[4] = {};
+          bool ok =
+              stanli::jit_fused::normal_id_block(y, eta, al, 0.5, lp, d, 4);
+          for (int i = 0; i < 4; ++i) {
+            const double ys = ((y[i] - eta[i]) - al[i]) * 0.5;
+            ok = ok && same_bits(lp[i], ys * ys) && same_bits(d[i], 0.5 * ys);
+          }
           const int64_t K = 2 + (t % 7);
           std::vector<double> x(static_cast<size_t>(K * 4), 0.25);
           double out[4] = {};
@@ -581,11 +513,15 @@ void test_fork_safety() {
 
       const pid_t gc = ::fork();
       if (gc == 0) {
-        const double d[4] = {-2.0, 0.0, 2.0, -800.0};
-        double e[4] = {};
-        bool ok = stanli::jit_fused::lse_exp_lanes(d, e, 4);
-        for (int i = 0; i < 4; ++i)
-          ok = ok && same_bits(e[i], stanli::ir::lse_exp(d[i]));
+        const double y[4] = {1.0, 2.0, 3.0, 4.0};
+        const double eta[4] = {0.5, 0.5, 0.5, 0.5};
+        const double al[4] = {0.0, 0.0, 0.0, 0.0};
+        double lp[4] = {}, d[4] = {};
+        bool ok = stanli::jit_fused::normal_id_block(y, eta, al, 0.5, lp, d, 4);
+        for (int i = 0; i < 4; ++i) {
+          const double ys = ((y[i] - eta[i]) - al[i]) * 0.5;
+          ok = ok && same_bits(lp[i], ys * ys) && same_bits(d[i], 0.5 * ys);
+        }
         const double x[6] = {0.1, 0.2, 0.3, -0.4, 0.5, -0.6};
         double out[2] = {};
         ok = ok && stanli::jit_fused::short_lse_rows(x, 3, 3, 2, out);
@@ -622,7 +558,6 @@ void test_disabled_mode() {
       int did_sums = -1;
       const bool ok =
           !info.available && !stanli::jit_fused::active() &&
-          !stanli::jit_fused::lse_exp_lanes(x, out, 4) &&
           !stanli::jit_fused::short_lse_rows(x, 2, 2, 2, out) &&
           !stanli::jit_fused::short_lse_rows_pullback(x, 2, 2, 2, x, x, out) &&
           !stanli::jit_fused::glm_block_eta(x, 2, 2, 2, x, out) &&
@@ -670,7 +605,6 @@ int main() {
   expect_true("jit_fused available on supported native host", info.available);
   if (!info.available) return finish("test_jit_fused_kernels");
   expect_true("jit_fused active", stanli::jit_fused::active());
-  test_lse_exp_lanes();
   test_short_lse_rows();
   test_glm_block_eta();
   test_bernoulli_logit_block();

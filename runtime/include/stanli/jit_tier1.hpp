@@ -89,14 +89,15 @@ const Kernels* init_slow(bool for_dispatch) noexcept;
 }  // namespace detail
 
 // Compiled Tier 1 kernels for direct calls/tests on any native JIT host
-// (ARM64 NEON, x86-64 AVX2/SSE4.1/SSE2). Respects STANLI_DISABLE_JIT_TIER1=1.
+// (ARM64 NEON, x86-64 AVX2/SSE4.1/SSE2). Respects STANLI_DISABLE_JIT_TIER1,
+// STANLI_NO_JIT_TIER1, and STANLI_NO_JIT.
 inline const Kernels* kernels() noexcept { return detail::kernels_impl(); }
 
 // Runtime-dispatched Tier 1 kernels for hot C++ entry points. Active only
 // when compiled for x86-64 with JIT enabled and veclift targets a wider or
 // FMA-capable ISA than the AOT baseline (e.g. portable x86-64 builds on
 // AVX2+FMA hosts). Compile-time nullptr on ARM64, WASM, and non-JIT builds.
-// Respects STANLI_DISABLE_JIT_TIER1=1.
+// Respects STANLI_DISABLE_JIT_TIER1, STANLI_NO_JIT_TIER1, and STANLI_NO_JIT.
 #if STANLI_JIT_TIER1_DISPATCH
 inline const Kernels* dispatch() noexcept {
   const uint64_t now =
