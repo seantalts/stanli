@@ -6,9 +6,13 @@
 #include "oplist.hpp"
 #include <stanli/optable.hpp>
 #include <Eigen/Dense>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <string>
+#include <tuple>
 #include <vector>
 
 using namespace stanli;
@@ -155,9 +159,103 @@ static void direct_and_program_calls() {
       }
 }
 
+static void lu_scratch_and_qr_fallbacks() {
+  constexpr int n = 20;
+  constexpr int k = 3;
+  int dims[] = {n, k};
+  const uint8_t variant = 1u;  // active, matrix, both operands active
+  KernelShape shape;
+  shape.variant = variant;
+  shape.idata = dims;
+  shape.n_idata = 2;
+  const int64_t scratch_len = original.scratch_size(shape);
+  check(scratch_len == int64_t{n} * (n + 1) + 1,
+        "left solve scratch reserves factor, pivots, and tag");
+
+  const auto run_once = [&](const Eigen::MatrixXd& a, const Eigen::MatrixXd& b,
+                            const Eigen::MatrixXd& g, bool use_scratch,
+                            Eigen::MatrixXd& x, Eigen::MatrixXd& adj_a,
+                            Eigen::MatrixXd& adj_b, double& tag_out) {
+    x.setZero(n, k);
+    adj_a.setZero(n, n);
+    adj_b.setZero(n, k);
+    std::vector<double> scratch(use_scratch ? (size_t)scratch_len : 0, 999.0);
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 2;
+    ctx.variant = variant;
+    ctx.in[0] = {const_cast<double*>(a.data()), a.size()};
+    ctx.in[1] = {const_cast<double*>(b.data()), b.size()};
+    ctx.in_adj[0] = {adj_a.data(), adj_a.size()};
+    ctx.in_adj[1] = {adj_b.data(), adj_b.size()};
+    ctx.out = {x.data(), x.size()};
+    ctx.out_adj_vec = {const_cast<double*>(g.data()), g.size()};
+    ctx.scratch = use_scratch ? scratch.data() : nullptr;
+    original.forward(ctx);
+    tag_out = use_scratch ? scratch.back() : -1.0;
+    original.backward(ctx);
+  };
+  const auto eq_bytes = [](const Eigen::MatrixXd& p, const Eigen::MatrixXd& q) {
+    return p.size() == q.size() &&
+           std::memcmp(p.data(), q.data(), (size_t)p.size() * sizeof(double)) ==
+               0;
+  };
+
+  Eigen::MatrixXd b(n, k), g(n, k);
+  for (int i = 0; i < n * k; ++i) {
+    b.data()[i] = 0.1 * ((i % 7) - 3);
+    g.data()[i] = 0.05 * ((i % 5) - 2);
+  }
+  Eigen::MatrixXd well = Eigen::MatrixXd::Identity(n, n) * (n + 1.0);
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i < n; ++i)
+      if (i != j) well(i, j) = 0.02 * ((i - j) % 5);
+
+  // Well-conditioned solve above kMaxDim takes PartialPivLU and writes LU tag.
+  {
+    Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+    double tag1 = -1.0, tag2 = -1.0;
+    run_once(well, b, g, true, x1, aa1, ab1, tag1);
+    run_once(well, b, g, false, x2, aa2, ab2, tag2);
+    check(tag1 == 1.0, "well-conditioned n=20 solve tags LU scratch");
+    check(eq_bytes(x1, x2) && eq_bytes(aa1, aa2) && eq_bytes(ab1, ab2),
+          "LU scratch matches scratchless LU recomputation bitwise");
+  }
+
+  // Singular, near-singular, off-diagonal NaN, and Inf RHS all fall back to QR.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  Eigen::MatrixXd singular = well;
+  singular.row(1) = singular.row(0);
+  Eigen::MatrixXd near_sing = Eigen::MatrixXd::Identity(n, n);
+  near_sing(n - 1, n - 1) = 1e-11;
+  Eigen::MatrixXd offdiag_nan = Eigen::MatrixXd::Identity(n, n);
+  offdiag_nan(0, 1) = nan;
+  Eigen::MatrixXd b_inf = b;
+  b_inf(0, 0) = inf;
+
+  for (const auto& [name, a, rhs] : {std::tuple{"singular", singular, b},
+                                     std::tuple{"near-singular", near_sing, b},
+                                     std::tuple{"off-diag NaN", offdiag_nan, b},
+                                     std::tuple{"Inf RHS", well, b_inf}}) {
+    Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+    double tag1 = -1.0, tag2 = -1.0;
+    run_once(a, rhs, g, true, x1, aa1, ab1, tag1);
+    run_once(a, rhs, g, false, x2, aa2, ab2, tag2);
+    check(tag1 == 0.0,
+          (std::string(name) + " falls back to QR scratch tag").c_str());
+    check(eq_bytes(x1, x2) && eq_bytes(aa1, aa2) && eq_bytes(ab1, ab2),
+          (std::string(name) + " QR fallback matches scratchless bitwise")
+              .c_str());
+  }
+}
+
 int main() {
   original = *find_kernel(OP_MDIVIDE_LEFT);
-  check(original.scratch_size != nullptr, "plain-left solve retains its QR");
+  check(original.scratch_size != nullptr,
+        "plain-left solve retains its factorization");
   direct_and_program_calls();
+  lu_scratch_and_qr_fallbacks();
   return finish("test_solve_reuse");
 }

@@ -9,8 +9,10 @@ namespace {
 
 int64_t left_solve_scratch(const KernelShape& shape) {
   const int64_t n = shape.idata[0];
-  // Inactive/value-only plain solves use LU and have no QR to retain.
-  return (shape.variant & 1u) && n > 0 ? n * (n + 1) : 0;
+  // Inactive/value-only plain solves use LU and have no factorization to
+  // retain. Active plain left solves keep n*n factor entries, n permutation
+  // or Householder entries, and 1 trailing tag double (QR vs LU).
+  return (shape.variant & 1u) && n > 0 ? n * (n + 1) + 1 : 0;
 }
 
 }  // namespace
