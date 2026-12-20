@@ -1486,9 +1486,14 @@ void check_scratch_inner_loops_and_branches() {
     expect_true("scratch carried across trips refused", !a.safe);
     expect_true("scratch carried across trips: reason names carried values",
                 a.reason.find("loop-carried") != std::string::npos);
+    const SegmentedParForAnalysis sa =
+        analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true(
+        "scratch overwritten each trip is segmented-private: " + sa.reason,
+        sa.safe && sa.n_private_slots == 1 && sa.segments.size() == (size_t)N);
     ChunkScope force(ChunkLayer::Loop, 8);
-    expect_true("scratch carried across trips not outlined",
-                pass_outline_parfor_loops(*m, fn) == 0);
+    expect_true("scratch overwritten each trip outlined by segmented pass",
+                pass_outline_parfor_loops(*m, fn) == 1);
   }
 
   const std::vector<double> x = {0.2, -0.45, 0.3};
@@ -2514,6 +2519,1656 @@ void check_stan_models_threads_bit_exact() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 15. Data-segmented OP_PAR_FOR for resetting-recurrence loops
+// ---------------------------------------------------------------------------
+std::pair<std::shared_ptr<Module>, uint32_t> build_segmented_classes_loop() {
+  constexpr int64_t N = 20;  // i=0 prologue, i=1..19 -> 5 segments
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)(N + 80));
+  for (int64_t i = 0; i < N; ++i)
+    m->data_pool[(size_t)i] = std::sin(0.37 * double(i) + 0.1);
+  for (int64_t j = 0; j < 80; ++j)
+    m->data_pool[(size_t)(N + j)] = 0.05 * double((j % 7) - 3);
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(3), true, true);
+  const ValueId xs = b.data(Type::vec((int32_t)N), 0);
+  const ValueId big_data = b.data(Type::vec(80), (uint32_t)N);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  const ValueId t2 = b.extract(theta, {b.constant_i32(2)});
+  const ValueId z2 = b.broadcast(b.constant(0.0), Type::vec(2));
+  const ValueId c0 = b.constant(0.0);
+  const ValueId ci0 = b.constant_i32(0);
+  const ValueId ci1 = b.constant_i32(1);
+
+  // Slots: 0=ReadOnly(vec2), 1=Hybrid(vec2), 2=Private(f64),
+  //        3=DataCarried(i32 counter, used post-loop),
+  //        4=DataCarried(vec80 constant, >64 regression test)
+  const auto out = b.for_loop(
+      ci0, b.constant_i32((int32_t)(N - 1)), {z2, z2, c0, ci0, big_data},
+      [&](ValueId iv, const std::vector<ValueId>& st) {
+        const ValueId xi = b.extract(xs, {iv});
+        const ValueId is_prol = b.cmp(CmpOp::Eq, iv, ci0);
+        const ValueId mod4 = b.binary(BinaryOp::IMod, iv, b.constant_i32(4));
+        const ValueId is_reset = b.cmp(CmpOp::Eq, mod4, ci1);
+
+        auto updated = b.if_else(
+            is_prol,
+            [&]() {
+              ValueId ro = b.insert(st[0], {ci0}, t0);
+              ro = b.insert(ro, {ci1}, t1);
+              ValueId hyb = b.insert(
+                  st[1], {ci0}, b.binary(BinaryOp::Mul, t0, b.constant(1.5)));
+              hyb = b.insert(hyb, {ci1}, c0);
+              return std::vector<ValueId>{ro, hyb, t2,
+                                          b.binary(BinaryOp::IAdd, st[3], ci1)};
+            },
+            [&]() {
+              // Data-only while loop that terminates in 2 trips.
+              const ValueId wsteps = b.while_loop(
+                  {ci0},
+                  [&](const std::vector<ValueId>& wc) {
+                    return std::make_pair(
+                        b.cmp(CmpOp::Lt, wc[0], b.constant_i32(2)), wc);
+                  },
+                  [&](const std::vector<ValueId>& wc) {
+                    return std::vector<ValueId>{
+                        b.binary(BinaryOp::IAdd, wc[0], ci1)};
+                  })[0];
+              const ValueId wf = b.cast(CastOp::ToF64, wsteps);
+              const ValueId ro0 = b.extract(st[0], {ci0});
+              const ValueId ro1 = b.extract(st[0], {ci1});
+              const ValueId hyb0 = b.extract(st[1], {ci0});
+              const ValueId big_e = b.extract(
+                  st[4], {b.binary(BinaryOp::IMod, iv, b.constant_i32(80))});
+              const ValueId cur_priv = b.select(is_reset, c0, st[2]);
+              const ValueId base_hyb = b.if_else(
+                  is_reset, [&]() { return std::vector<ValueId>{c0}; },
+                  [&]() {
+                    return std::vector<ValueId>{b.extract(st[1], {ci1})};
+                  })[0];
+              const ValueId next_hyb1 =
+                  b.binary(BinaryOp::Add, base_hyb,
+                           b.binary(BinaryOp::Mul, t2,
+                                    b.binary(BinaryOp::Add, xi, big_e)));
+              const ValueId next_hyb = b.insert(st[1], {ci1}, next_hyb1);
+              const ValueId next_priv = b.binary(
+                  BinaryOp::Add, cur_priv,
+                  b.binary(BinaryOp::Mul, b.binary(BinaryOp::Add, ro0, hyb0),
+                           b.binary(BinaryOp::Add, xi, wf)));
+              b.target_add(b.unary(
+                  UnaryOp::Neg,
+                  b.unary(UnaryOp::Square,
+                          b.binary(BinaryOp::Sub, next_priv,
+                                   b.binary(BinaryOp::Add, ro1, next_hyb1)))));
+              return std::vector<ValueId>{st[0], next_hyb, next_priv,
+                                          b.binary(BinaryOp::IAdd, st[3], ci1)};
+            });
+        return std::vector<ValueId>{updated[0], updated[1], updated[2],
+                                    updated[3], st[4]};
+      });
+  // Use ReadOnly slot 0 and DataCarried slot 3 after the loop.
+  b.target_add(b.binary(BinaryOp::Mul, b.extract(out[0], {ci0}),
+                        b.cast(CastOp::ToF64, out[3])));
+  b.set_results({});
+  return {std::move(m), fn};
+}
+
+void check_segmented_prologue_and_classes() {
+  const std::vector<double> x = {0.2, -0.35, 0.15};
+  auto [om, ofn] = build_segmented_classes_loop();
+  const SegmentedParForAnalysis a =
+      analyze_segmented_parfor_loop(*om, ofn, first_top_for(*om, ofn));
+  expect_true("segmented classes accepted: " + a.reason, a.safe);
+  expect_true("segmented classes prologue_end == 0", a.prologue_end == 0);
+  expect_true("segmented classes segments == 5", a.segments.size() == 5);
+  expect_true("segmented classes readonly == 1", a.n_readonly_slots == 1);
+  expect_true("segmented classes hybrid == 1", a.n_hybrid_slots == 1);
+  expect_true("segmented classes private == 1", a.n_private_slots == 1);
+  expect_true("segmented classes data_carried == 2",
+              a.n_data_carried_slots == 2);
+
+  {
+    ChunkScope disable(ChunkLayer::Loop, -1);
+    expect_true("segmented oracle not outlined",
+                pass_outline_parfor_loops(*om, ofn) == 0);
+  }
+  auto oprog = compile_high_module(om, ofn, {LiveIn{"theta", 3, true, true}});
+  StanLirRunner orunner(oprog);
+  std::vector<double> og(3, 0.0);
+  const double olp = orunner.gradient(nullptr, x.data(), nullptr, og.data());
+
+  auto [m, fn] = build_segmented_classes_loop();
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("segmented classes outlined == 1",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 3, true, true}});
+
+  double ref_lp = 0.0;
+  std::vector<double> ref_g;
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> ctx;
+    if (tpc > 1)
+      ctx = std::make_unique<ReduceExecutionContext>(
+          tpc, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner r(prog);
+    for (int rep = 0; rep < 3; ++rep) {
+      std::vector<double> g(3, 0.0);
+      const double lp = r.gradient(ctx.get(), x.data(), nullptr, g.data());
+      expect_true("seg classes lp matches oracle",
+                  std::fabs(lp - olp) <= 1e-11 * (1.0 + std::fabs(olp)));
+      for (size_t k = 0; k < 3; ++k)
+        expect_true(
+            "seg classes grad matches oracle",
+            std::fabs(g[k] - og[k]) <= 1e-11 * (1.0 + std::fabs(og[k])));
+      if (ref_g.empty()) {
+        ref_lp = lp;
+        ref_g = g;
+      } else {
+        expect_true("seg classes lp bit-identical tpc=" + std::to_string(tpc),
+                    bits_equal(lp, ref_lp));
+        for (size_t k = 0; k < 3; ++k)
+          expect_true(
+              "seg classes grad bit-identical tpc=" + std::to_string(tpc),
+              bits_equal(g[k], ref_g[k]));
+      }
+    }
+  }
+}
+
+std::pair<std::shared_ptr<Module>, uint32_t>
+build_segmented_scatter_sum_loop() {
+  constexpr int64_t N = 20;
+  auto m = std::make_shared<Module>();
+  m->data_pool.resize((size_t)N);
+  for (int64_t i = 0; i < N; ++i)
+    m->data_pool[(size_t)i] = std::cos(0.29 * double(i));
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(2), true, true);
+  const ValueId xs = b.data(Type::vec((int32_t)N), 0);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  const ValueId t1 = b.extract(theta, {b.constant_i32(1)});
+  const ValueId zeros = b.broadcast(b.constant(0.0), Type::vec((int32_t)N));
+  const ValueId ci0 = b.constant_i32(0);
+  const ValueId ci1 = b.constant_i32(1);
+
+  const auto out = b.for_loop(
+      ci0, b.constant_i32((int32_t)(N - 1)), {zeros, b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& st) {
+        const ValueId xi = b.extract(xs, {iv});
+        const ValueId is_reset = b.cmp(
+            CmpOp::Eq, b.binary(BinaryOp::IMod, iv, b.constant_i32(4)), ci0);
+        const ValueId base = b.select(is_reset, b.constant(0.0), st[1]);
+        const ValueId next =
+            b.binary(BinaryOp::Add, base, b.binary(BinaryOp::Mul, t0, xi));
+        const ValueId delta = b.unary(
+            UnaryOp::Neg,
+            b.unary(UnaryOp::Square, b.binary(BinaryOp::Sub, next, t1)));
+        const ValueId old = b.extract(st[0], {iv});
+        const ValueId upd =
+            b.insert(st[0], {iv}, b.binary(BinaryOp::Add, old, delta));
+        return std::vector<ValueId>{upd, next};
+      });
+
+  // Sole external consumer: OP_SUM_VEC(out[0]) -> TargetAdd.
+  KernelSite site;
+  const bool ok_site =
+      bind_kernel_site(OP_SUM_VEC, 0, {N}, 1, {}, nullptr, &site);
+  expect_true("bind OP_SUM_VEC succeeded", ok_site);
+  site.adjoint_mask = 1u;
+  const uint32_t sidx = (uint32_t)m->sites.size();
+  m->sites.push_back(std::move(site));
+  const ValueId sum_v{(uint32_t)m->types.size()};
+  Type st = Type::scalar(Elem::F64);
+  st.flags |= kStaticVar;
+  m->types.push_back(st);
+  Op sop;
+  sop.kind = OpKind::CallKernel;
+  sop.sub = (uint16_t)KernelCall::Forward;
+  sop.aux = sidx;
+  sop.first_in = (uint32_t)m->operands.size();
+  sop.n_in = 1;
+  m->operands.push_back(out[0]);
+  sop.first_out = (uint32_t)m->operands.size();
+  sop.n_out = 1;
+  m->operands.push_back(sum_v);
+  m->regions[m->functions[fn].body.v].ops.push_back(m->add_op(sop));
+  b.target_add(sum_v);
+  b.set_results({});
+  return {std::move(m), fn};
+}
+
+void check_segmented_scatter_sum_and_parity() {
+  const std::vector<double> x = {0.4, -0.25};
+  auto [om, ofn] = build_segmented_scatter_sum_loop();
+  const SegmentedParForAnalysis a =
+      analyze_segmented_parfor_loop(*om, ofn, first_top_for(*om, ofn));
+  expect_true("scatter sum segmented accepted: " + a.reason, a.safe);
+  expect_true("scatter sum count == 1", a.n_scatter_sum_slots == 1);
+  expect_true("scatter sum segments == 5", a.segments.size() == 5);
+  {
+    ChunkScope disable(ChunkLayer::Loop, -1);
+    pass_outline_parfor_loops(*om, ofn);
+  }
+  auto oprog = compile_high_module(om, ofn, {LiveIn{"theta", 2, true, true}});
+  StanLirRunner orunner(oprog);
+  std::vector<double> og(2, 0.0);
+  const double olp = orunner.gradient(nullptr, x.data(), nullptr, og.data());
+
+  auto [m, fn] = build_segmented_scatter_sum_loop();
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("scatter sum loop outlined == 1",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 2, true, true}});
+
+  double ref_lp = 0.0;
+  std::vector<double> ref_g;
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> ctx;
+    if (tpc > 1)
+      ctx = std::make_unique<ReduceExecutionContext>(
+          tpc, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner r(prog);
+    std::vector<double> g(2, 0.0);
+    const double lp = r.gradient(ctx.get(), x.data(), nullptr, g.data());
+    expect_true("scatter sum lp matches oracle",
+                std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
+    for (size_t k = 0; k < 2; ++k)
+      expect_true("scatter sum grad matches oracle",
+                  std::fabs(g[k] - og[k]) <= 1e-12 * (1.0 + std::fabs(og[k])));
+    if (ref_g.empty()) {
+      ref_lp = lp;
+      ref_g = g;
+    } else {
+      expect_true("scatter sum lp bit-identical", bits_equal(lp, ref_lp));
+      for (size_t k = 0; k < 2; ++k)
+        expect_true("scatter sum grad bit-identical",
+                    bits_equal(g[k], ref_g[k]));
+    }
+  }
+}
+
+void check_segmented_refusals() {
+  // (a) Unconditional cross-segment dependency.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(1), true, true);
+    const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+    b.for_loop(b.constant_i32(0), b.constant_i32(9), {b.constant(0.0)},
+               [&](ValueId, const std::vector<ValueId>& st) {
+                 const ValueId next = b.binary(BinaryOp::Add, st[0], t0);
+                 b.target_add(next);
+                 return std::vector<ValueId>{next};
+               });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("unconditional cross-segment dependency refused", !a.safe);
+  }
+  // (b) Arithmetic cross-segment dependency hidden behind isnan(x).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(1), true, true);
+    const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(9), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId is_n = b.cmp(CmpOp::Ne, t0, t0);
+          const ValueId next = b.if_else(
+              is_n,
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], t0)};
+              },
+              [&]() { return std::vector<ValueId>{st[0]}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("isnan-guarded arithmetic dependency refused", !a.safe);
+  }
+  // (c) Modified non-data carried slot live after the loop.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(1), true, true);
+    const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+    const auto out = b.for_loop(
+        b.constant_i32(0), b.constant_i32(9), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId is_r =
+              b.cmp(CmpOp::Eq, b.binary(BinaryOp::IMod, iv, b.constant_i32(2)),
+                    b.constant_i32(0));
+          const ValueId next = b.binary(
+              BinaryOp::Add, b.select(is_r, b.constant(0.0), st[0]), t0);
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.target_add(out[0]);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("modified live-out carried slot refused", !a.safe);
+  }
+  // (d) Non-data-known While condition.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(1), true, true);
+    const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const auto w = b.while_loop(
+                     {b.constant(0.0)},
+                     [&](const std::vector<ValueId>& wc) {
+                       return std::make_pair(b.cmp(CmpOp::Lt, wc[0], t0), wc);
+                     },
+                     [&](const std::vector<ValueId>& wc) {
+                       return std::vector<ValueId>{
+                           b.binary(BinaryOp::Add, wc[0], b.constant(1.0))};
+                     });
+                 b.target_add(w[0]);
+                 return std::vector<ValueId>{w[0]};
+               });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("parameter-dependent While condition refused", !a.safe);
+  }
+  // (e) Slot initially KnownData that becomes non-data on a later iteration
+  // must re-trace as Overlay and reject the cross-segment dependency.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId theta = b.param(Type::vec(1), true, true);
+    const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+               [&](ValueId iv, const std::vector<ValueId>& st) {
+                 const ValueId is_two = b.cmp(CmpOp::Eq, iv, b.constant_i32(2));
+                 const ValueId next = b.if_else(
+                     is_two, [&]() { return std::vector<ValueId>{t0}; },
+                     [&]() {
+                       b.target_add(st[0]);
+                       return std::vector<ValueId>{st[0]};
+                     })[0];
+                 return std::vector<ValueId>{next};
+               });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("data-then-param carried slot refused via overlay re-trace",
+                !a.safe);
+  }
+}
+
+void check_segmented_deterministic_exceptions(bool fatal) {
+  constexpr int64_t N = 16;  // 8 segments of 2 trips
+  auto m = std::make_shared<Module>();
+  Builder b(*m);
+  const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+  const ValueId theta = b.param(Type::vec(1), true, true);
+  const ValueId t0 = b.extract(theta, {b.constant_i32(0)});
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& st) {
+        const ValueId is_r =
+            b.cmp(CmpOp::Eq, b.binary(BinaryOp::IMod, iv, b.constant_i32(2)),
+                  b.constant_i32(0));
+        const ValueId base = b.select(is_r, b.constant(0.0), st[0]);
+        for (int bad : {4, 10}) {
+          const std::string msg = "seg fail at " + std::to_string(bad);
+          b.if_else(
+              b.cmp(CmpOp::Eq, iv, b.constant_i32(bad)),
+              [&]() {
+                if (fatal)
+                  b.fatal_error(msg);
+                else
+                  b.reject(msg);
+                return std::vector<ValueId>{};
+              },
+              [&]() { return std::vector<ValueId>{}; });
+        }
+        const ValueId next = b.binary(BinaryOp::Add, base, t0);
+        b.target_add(next);
+        return std::vector<ValueId>{next};
+      });
+  b.set_results({});
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("segmented exception loop outlined",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 1, true, true}});
+  const std::vector<double> x = {0.5};
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  for (int tpc : tpcs) {
+    std::unique_ptr<ReduceExecutionContext> ctx;
+    if (tpc > 1)
+      ctx = std::make_unique<ReduceExecutionContext>(
+          tpc, ReduceExecutionContext::ParForOnly{});
+    StanLirRunner r(prog);
+    bool caught = false;
+    std::string what;
+    try {
+      std::vector<double> g(1, 0.0);
+      (void)r.gradient(ctx.get(), x.data(), nullptr, g.data());
+    } catch (const std::exception& e) {
+      caught = true;
+      what = e.what();
+    }
+    expect_true("seg exception caught tpc=" + std::to_string(tpc), caught);
+    expect_true("seg exception lowest segment wins: " + what,
+                what.find("seg fail at 4") != std::string::npos);
+  }
+}
+
+void check_segmented_nuts_bit_exact() {
+  auto [m, fn] = build_segmented_classes_loop();
+  ChunkScope force(ChunkLayer::Loop, 4);
+  expect_true("segmented NUTS loop outlined",
+              pass_outline_parfor_loops(*m, fn) == 1);
+  auto prog = compile_high_module(m, fn, {LiveIn{"theta", 3, true, true}});
+  ModelProgram mp;
+  mp.program = prog;
+  mp.slot_lens = {3};
+  NutsConfig cfg;
+  cfg.seed = 4242;
+  cfg.chain_id = 1;
+  cfg.warmup = 15;
+  cfg.samples = 15;
+  const std::vector<int> tpcs =
+      thread_safe_build() ? std::vector<int>{1, 2, 4, 8} : std::vector<int>{1};
+  std::vector<std::vector<double>> ref_draws;
+  for (int tpc : tpcs) {
+    Executor ex(mp);
+    std::unique_ptr<ReduceExecutionContext> ctx;
+    if (tpc > 1) {
+      ctx = std::make_unique<ReduceExecutionContext>(
+          tpc, ReduceExecutionContext::ParForOnly{});
+      ex.set_reduce_context(ctx.get());
+    }
+    const auto draws = run_nuts(ex, cfg);
+    expect_true("segmented NUTS produced 15 draws", draws.size() == 15);
+    if (ref_draws.empty()) {
+      ref_draws = draws;
+    } else {
+      for (size_t s = 0; s < draws.size(); ++s)
+        for (size_t j = 0; j < draws[s].size(); ++j)
+          expect_true(
+              "segmented NUTS tpc=" + std::to_string(tpc) + " byte-identical",
+              bits_equal(draws[s][j], ref_draws[s][j]));
+    }
+  }
+}
+
+// Regression tests for segmented outlining soundness & edge cases.
+void check_segmented_soundness_regressions() {
+  auto make_sum_vec_tadd = [&](Module& m, Builder& b, uint32_t fn, ValueId arr,
+                               int64_t len) {
+    KernelSite site;
+    const bool ok_s =
+        bind_kernel_site(OP_SUM_VEC, 0, {len}, 1, {}, nullptr, &site);
+    expect_true("reg bind OP_SUM_VEC", ok_s);
+    site.adjoint_mask = 1u;
+    const uint32_t sidx = (uint32_t)m.sites.size();
+    m.sites.push_back(std::move(site));
+    Type st = Type::scalar(Elem::F64);
+    st.flags |= kStaticVar;
+    const ValueId sum_v{(uint32_t)m.types.size()};
+    m.types.push_back(st);
+    Op sop;
+    sop.kind = OpKind::CallKernel;
+    sop.sub = (uint16_t)KernelCall::Forward;
+    sop.aux = sidx;
+    sop.first_in = (uint32_t)m.operands.size();
+    sop.n_in = 1;
+    m.operands.push_back(arr);
+    sop.first_out = (uint32_t)m.operands.size();
+    sop.n_out = 1;
+    m.operands.push_back(sum_v);
+    m.regions[m.functions[fn].body.v].ops.push_back(m.add_op(sop));
+    b.target_add(sum_v);
+    return sum_v;
+  };
+
+  // #1a: Unknown-If merge erasing Overlay dependency must be refused.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(2), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId q = b.extract(p, {b.constant_i32(1)});
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {p0},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId next = b.if_else(
+              b.cmp(CmpOp::Gt, q, b.constant(0.0)),
+              [&]() { return std::vector<ValueId>{st[0]}; },
+              [&]() { return std::vector<ValueId>{b.constant(0.0)}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#1a unknown-If Overlay merge refused", !a.safe);
+  }
+
+  // #1b: Cross-slot Overlay Yield transfer must be refused.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId v0 = b.broadcast(p0, Type::vec(2));
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {v0, v0},
+               [&](ValueId iv, const std::vector<ValueId>& st) {
+                 const ValueId ci0 = b.constant_i32(0);
+                 const ValueId n1 = b.insert(
+                     st[1], {ci0},
+                     b.binary(BinaryOp::Add, p0, b.cast(CastOp::ToF64, iv)));
+                 b.target_add(b.extract(st[0], {ci0}));
+                 return std::vector<ValueId>{st[1], n1};
+               });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#1b cross-slot Overlay Yield transfer refused", !a.safe);
+  }
+
+  // #2: kGatherRun reads full run extent -> Hybrid (not Private), exact oracle.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId ci0 = b.constant_i32(0);
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {p},
+                 [&](ValueId iv, const std::vector<ValueId>& st) {
+                   const ValueId upd =
+                       b.insert(st[0], {ci0},
+                                b.binary(BinaryOp::Mul, b.extract(p, {ci0}),
+                                         b.cast(CastOp::ToF64, iv)));
+                   const ValueId run = b.gather_run(upd, ci0, 2);
+                   b.target_add(b.reduce(ReduceOp::Sum, run));
+                   return std::vector<ValueId>{upd};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    const auto a =
+        analyze_segmented_parfor_loop(*om, ofn, first_top_for(*om, ofn));
+    expect_true("#2 kGatherRun accepted as Hybrid",
+                a.safe && a.n_hybrid_slots == 1 && a.n_private_slots == 0);
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {0.3, 1.7};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    auto [m, fn] = build();
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("#2 kGatherRun outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    for (int tpc : thread_safe_build() ? std::vector<int>{1, 2, 4, 8}
+                                       : std::vector<int>{1}) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      std::vector<double> g(2, 0.0);
+      const double lp =
+          StanLirRunner(prog).gradient(ctx.get(), x.data(), nullptr, g.data());
+      expect_true("#2 kGatherRun lp matches oracle",
+                  std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
+      for (size_t k = 0; k < 2; ++k)
+        expect_true(
+            "#2 kGatherRun grad matches oracle",
+            std::fabs(g[k] - og[k]) <= 1e-12 * (1.0 + std::fabs(og[k])));
+    }
+  }
+
+  // #3: Scalar-broadcast Select must not drop scalar Overlay dependency.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId zv = b.broadcast(b.constant(0.0), Type::vec(2));
+    b.for_loop(b.constant_i32(0), b.constant_i32(7), {p0},
+               [&](ValueId iv, const std::vector<ValueId>& st) {
+                 const ValueId sel = b.select(
+                     b.cmp(CmpOp::Eq, b.constant_i32(0), b.constant_i32(0)),
+                     st[0], zv);
+                 const ValueId e1 = b.extract(sel, {b.constant_i32(1)});
+                 b.target_add(e1);
+                 return std::vector<ValueId>{
+                     b.binary(BinaryOp::Add, p0, b.cast(CastOp::ToF64, iv))};
+               });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#3 scalar-broadcast Select refused", !a.safe);
+  }
+
+  // #4a: While cond Yield forwarding operands [1..K] with zero body trips.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {p0},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const auto w = b.while_loop(
+              {st[0]},
+              [&](const std::vector<ValueId>& wc) {
+                return std::make_pair(
+                    b.cmp(CmpOp::Ne, b.constant_i32(0), b.constant_i32(0)),
+                    std::vector<ValueId>{
+                        b.binary(BinaryOp::Add, wc[0], b.constant(1.0))});
+              },
+              [&](const std::vector<ValueId>& wc) { return wc; });
+          b.target_add(w[0]);
+          return std::vector<ValueId>{
+              b.binary(BinaryOp::Add, p0, b.cast(CastOp::ToF64, iv))};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#4a While cond Yield forwarding refused", !a.safe);
+  }
+
+  // #4b: Outer data-For with kForReverse must iterate downward (321, not 123).
+  // (kForReverse is rejected by the High-stage verifier, so verify the
+  // analysis distinguishes reverse 321 from forward 123 directly.)
+  for (bool expect_321 : {true, false}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const auto init_arr = b.for_loop(
+        b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(
+              BinaryOp::Add, b.binary(BinaryOp::Mul, st[0], b.constant(10.0)),
+              b.cast(CastOp::ToF64, iv))};
+        });
+    m->or_op_law(first_top_for(*m, fn), kForReverse);
+    const ValueId init_val = init_arr[0];
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {init_val},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId cond =
+              b.cmp(CmpOp::Eq, st[0], b.constant(expect_321 ? 321.0 : 123.0));
+          const ValueId next = b.if_else(
+              cond, [&]() { return std::vector<ValueId>{st[0]}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              })[0];
+          b.target_add(b.binary(BinaryOp::Mul, next, p0));
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    int seen = 0;
+    OpId second{};
+    for (OpId oi : m->region(m->functions[fn].body).ops)
+      if (m->op(oi).kind == OpKind::For && ++seen == 2) second = oi;
+    const auto a = analyze_segmented_parfor_loop(*m, fn, second);
+    expect_true(expect_321 ? "#4b reverse outer data-For folds to 321"
+                           : "#4b reverse outer data-For does not fold to 123",
+                expect_321 ? a.safe : !a.safe);
+  }
+
+  // #5a: isnan(sqrt(p)) non-hole-fill counterexample must be refused.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId sq = b.unary(UnaryOp::Sqrt, p0);
+    const ValueId is_n = b.cmp(CmpOp::Ne, sq, sq);
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId next = b.if_else(
+              is_n, [&]() { return std::vector<ValueId>{st[0]}; },
+              [&]() { return std::vector<ValueId>{b.constant(1.0)}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#5a isnan(sqrt(p)) non-hole-fill refused", !a.safe);
+  }
+
+  // #5b: Speculative hole-fill copy with runtime NaN (p < 0) triggers fallback
+  // and matches un-outlined oracle bit-identically across tpc = 1, 2, 4, 8.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+      const ValueId ci0 = b.constant_i32(0);
+      const ValueId init_s = b.broadcast(p0, Type::vec(1));
+      b.for_loop(ci0, b.constant_i32(7), {init_s},
+                 [&](ValueId iv, const std::vector<ValueId>& st) {
+                   const ValueId sq = b.unary(UnaryOp::Sqrt, p1);
+                   const ValueId tmp0 = b.broadcast(sq, Type::vec(1));
+                   const ValueId tmp_e = b.extract(tmp0, {ci0});
+                   const ValueId filled = b.if_else(
+                       b.cmp(CmpOp::Ne, tmp_e, tmp_e),
+                       [&]() {
+                         const ValueId sv = b.extract(st[0], {ci0});
+                         return std::vector<ValueId>{b.insert(tmp0, {ci0}, sv)};
+                       },
+                       [&]() { return std::vector<ValueId>{tmp0}; })[0];
+                   b.target_add(b.extract(filled, {ci0}));
+                   const ValueId nxt = b.insert(
+                       st[0], {ci0},
+                       b.binary(BinaryOp::Add, p0, b.cast(CastOp::ToF64, iv)));
+                   return std::vector<ValueId>{nxt};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {0.5, -1.0};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    auto [m, fn] = build();
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("#5b speculative hole-fill outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x_fast = {0.5, 4.0};
+    std::vector<double> og_fast(2, 0.0);
+    const double olp_fast = StanLirRunner(oprog).gradient(
+        nullptr, x_fast.data(), nullptr, og_fast.data());
+    ParForCostScope cost(1e6, true);
+    for (int tpc : thread_safe_build() ? std::vector<int>{1, 2, 4, 8}
+                                       : std::vector<int>{1}) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      StanLirRunner runner(prog);
+      // Warm up on fast path so steady-state evaluations dispatch the team.
+      for (int w = 0; w < 2; ++w) {
+        std::vector<double> gw(2, 0.0);
+        const double lpw =
+            runner.gradient(ctx.get(), x_fast.data(), nullptr, gw.data());
+        expect_true("#5b warmup lp matches oracle", bits_equal(lpw, olp_fast));
+      }
+      const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
+      for (int step = 0; step < 4; ++step) {
+        const bool is_fallback = (step % 2 == 0);
+        const auto& xi = is_fallback ? x : x_fast;
+        const double want_lp = is_fallback ? olp : olp_fast;
+        const auto& want_g = is_fallback ? og : og_fast;
+        std::vector<double> g(2, 0.0);
+        const double lp =
+            runner.gradient(ctx.get(), xi.data(), nullptr, g.data());
+        expect_true("#5b fallback/fast lp matches oracle",
+                    bits_equal(lp, want_lp));
+        expect_true("#5b fallback/fast grad matches oracle",
+                    bits_equal(g[0], want_g[0]) && bits_equal(g[1], want_g[1]));
+      }
+      if (tpc > 1) {
+        expect_true("#5b exercised real team dispatch",
+                    dispatch_counts(ChunkLayer::Loop).team > team_before);
+      }
+    }
+  }
+
+  // #6: KnownData canonical semantics (INeg/IAbs(INT32_MIN), Compensated Sum).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId imin = b.constant_i32(std::numeric_limits<int32_t>::min());
+    const ValueId ineg = b.unary(UnaryOp::INeg, imin);
+    const ValueId iabs = b.unary(UnaryOp::IAbs, imin);
+    const ValueId neg_ok =
+        b.binary(BinaryOp::And, b.cmp(CmpOp::Lt, ineg, b.constant_i32(0)),
+                 b.cmp(CmpOp::Lt, iabs, b.constant_i32(0)));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {p0},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId next = b.if_else(
+              neg_ok,
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              },
+              [&]() { return std::vector<ValueId>{p0}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#6 INeg/IAbs(INT32_MIN) wraps negative -> refused", !a.safe);
+  }
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {1e16, 1.0, -1e16, 1.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId v = b.data(Type::vec(4), 0);
+    const ValueId s = b.reduce(ReduceOp::Sum, v, SumGrouping::Compensated);
+    const ValueId is_two = b.cmp(CmpOp::Eq, s, b.constant(2.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {p0},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId next = b.if_else(
+              is_two,
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              },
+              [&]() { return std::vector<ValueId>{p0}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#6 Compensated sum == 2 -> refused", !a.safe);
+  }
+
+  // #7: KnownData branch merge +0.0 vs -0.0 must preserve sign bit of -0.0.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(1), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const auto out = b.for_loop(
+          b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>&) {
+            const ValueId z = b.if_else(
+                b.cmp(CmpOp::Gt, p0, b.constant(0.0)),
+                [&]() { return std::vector<ValueId>{b.constant(0.0)}; },
+                [&]() { return std::vector<ValueId>{b.constant(-0.0)}; })[0];
+            b.target_add(p0);
+            return std::vector<ValueId>{z};
+          });
+      b.target_add(b.binary(BinaryOp::Div, b.constant(1.0), out[0]));
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [m, fn] = build();
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#7 +0.0/-0.0 merge refused as DataCarried", !a.safe);
+  }
+
+  // #8: Two sequential outlined loops; loop 2 captures loop 1's ReadOnly out.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+      const ValueId ci0 = b.constant_i32(0);
+      const auto o1 =
+          b.for_loop(ci0, b.constant_i32(7), {b.constant(0.0)},
+                     [&](ValueId iv, const std::vector<ValueId>& st) {
+                       const ValueId ro = b.if_else(
+                           b.cmp(CmpOp::Eq, iv, ci0),
+                           [&]() { return std::vector<ValueId>{p0}; },
+                           [&]() { return std::vector<ValueId>{st[0]}; })[0];
+                       b.target_add(b.binary(BinaryOp::Mul, ro, p1));
+                       return std::vector<ValueId>{ro};
+                     });
+      b.for_loop(ci0, b.constant_i32(7), {b.constant(0.0)},
+                 [&](ValueId iv, const std::vector<ValueId>& st) {
+                   const ValueId is_r = b.cmp(
+                       CmpOp::Eq,
+                       b.binary(BinaryOp::IMod, iv, b.constant_i32(2)), ci0);
+                   const ValueId next =
+                       b.binary(BinaryOp::Add,
+                                b.select(is_r, b.constant(0.0), st[0]), o1[0]);
+                   b.target_add(next);
+                   return std::vector<ValueId>{next};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {0.4, -0.3};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    auto [m, fn] = build();
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("#8 two sequential loops outlined",
+                pass_outline_parfor_loops(*m, fn) == 2);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    std::vector<double> g(2, 0.0);
+    const double lp =
+        StanLirRunner(prog).gradient(nullptr, x.data(), nullptr, g.data());
+    expect_true(
+        "#8 sequential loops match oracle",
+        std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)) &&
+            std::fabs(g[0] - og[0]) <= 1e-12 * (1.0 + std::fabs(og[0])) &&
+            std::fabs(g[1] - og[1]) <= 1e-12 * (1.0 + std::fabs(og[1])));
+  }
+
+  // #9: CustomVjp pullback capturing carried Overlay or throwing op -> refused.
+  for (bool throws : {false, true}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId ci0 = b.constant_i32(0);
+    b.for_loop(ci0, b.constant_i32(7), {p0},
+               [&](ValueId iv, const std::vector<ValueId>& st) {
+                 const RegionId pb{(uint32_t)m->regions.size()};
+                 m->regions.emplace_back();
+                 const ValueId g_in{(uint32_t)m->types.size()};
+                 m->types.push_back(Type::scalar());
+                 m->regions[pb.v].args.push_back(g_in);
+                 ValueId res = g_in;
+                 if (throws) {
+                   const uint32_t mid = (uint32_t)m->messages.size();
+                   m->messages.emplace_back("pb reject");
+                   Op rj;
+                   rj.kind = OpKind::Reject;
+                   rj.aux = mid;
+                   rj.flags = kEffect | kMayThrow;
+                   m->regions[pb.v].ops.push_back(m->add_op(rj));
+                 } else {
+                   const ValueId prod{(uint32_t)m->types.size()};
+                   m->types.push_back(Type::scalar());
+                   Op mul;
+                   mul.kind = OpKind::Binary;
+                   mul.sub = (uint16_t)BinaryOp::Mul;
+                   mul.first_in = (uint32_t)m->operands.size();
+                   mul.n_in = 2;
+                   m->operands.push_back(g_in);
+                   m->operands.push_back(st[0]);
+                   mul.first_out = (uint32_t)m->operands.size();
+                   mul.n_out = 1;
+                   m->operands.push_back(prod);
+                   m->regions[pb.v].ops.push_back(m->add_op(mul));
+                   res = prod;
+                 }
+                 Op yop;
+                 yop.kind = OpKind::Yield;
+                 yop.first_in = (uint32_t)m->operands.size();
+                 yop.n_in = 1;
+                 m->operands.push_back(res);
+                 m->regions[pb.v].ops.push_back(m->add_op(yop));
+
+                 const ValueId y{(uint32_t)m->types.size()};
+                 Type yt = Type::scalar();
+                 yt.flags |= kStaticVar;
+                 m->types.push_back(yt);
+                 Op cv;
+                 cv.kind = OpKind::CustomVjp;
+                 cv.first_in = (uint32_t)m->operands.size();
+                 cv.n_in = 2;
+                 m->operands.push_back(p0);
+                 m->operands.push_back(p0);
+                 cv.first_out = (uint32_t)m->operands.size();
+                 cv.n_out = 1;
+                 m->operands.push_back(y);
+                 cv.first_region = pb.v;
+                 cv.n_regions = 1;
+                 m->regions[pb.v - 1].ops.push_back(m->add_op(cv));
+                 b.target_add(y);
+                 return std::vector<ValueId>{
+                     b.binary(BinaryOp::Add, p0, b.cast(CastOp::ToF64, iv))};
+               });
+    b.set_results({});
+    // Ensure cv op lives in the For body region rather than regions.back().
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true(throws ? "#9 CustomVjp throwing pullback refused"
+                       : "#9 CustomVjp Overlay-capture pullback refused",
+                !a.safe);
+  }
+
+  // #10-#15: ScatterSum adversarial refusals & #14 combined target+prologue.
+  // #10a: Cross-nested non-exclusive fork on ScatterSum carrier.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(7), {z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId a1 = b.if_else(
+              b.cmp(CmpOp::Eq, iv, ci0),
+              [&]() {
+                const ValueId old = b.extract(st[0], {iv});
+                return std::vector<ValueId>{
+                    b.insert(st[0], {iv}, b.binary(BinaryOp::Add, old, p0))};
+              },
+              [&]() { return std::vector<ValueId>{st[0]}; })[0];
+          const ValueId old2 = b.extract(st[0], {iv});
+          const ValueId a2 =
+              b.insert(st[0], {iv}, b.binary(BinaryOp::Add, old2, p0));
+          (void)a1;
+          return std::vector<ValueId>{a2};
+        });
+    make_sum_vec_tadd(*m, b, fn, out[0], 8);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#10a ScatterSum non-exclusive fork refused", !a.safe);
+  }
+  // #10b: Mismatched Extract/Insert base on ScatterSum.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(7), {z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId a1 = b.insert(
+              st[0], {iv}, b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p0));
+          const ValueId a2 = b.insert(
+              a1, {iv}, b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p0));
+          return std::vector<ValueId>{a2};
+        });
+    make_sum_vec_tadd(*m, b, fn, out[0], 8);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#10b ScatterSum mismatched Extract/Insert base refused",
+                !a.safe);
+  }
+  // #11: ScatterSum out-of-bounds index.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(4));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out =
+        b.for_loop(ci0, b.constant_i32(7), {z},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{b.insert(
+                         st[0], {iv},
+                         b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p0))};
+                   });
+    make_sum_vec_tadd(*m, b, fn, out[0], 4);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#11 ScatterSum out-of-bounds index refused", !a.safe);
+  }
+  // #12: Multiple ScatterSum slots refused.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out = b.for_loop(
+        ci0, b.constant_i32(7), {z, z},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId u0 = b.insert(
+              st[0], {iv}, b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p0));
+          const ValueId u1 = b.insert(
+              st[1], {iv}, b.binary(BinaryOp::Add, b.extract(st[1], {iv}), p0));
+          return std::vector<ValueId>{u0, u1};
+        });
+    make_sum_vec_tadd(*m, b, fn, out[0], 8);
+    make_sum_vec_tadd(*m, b, fn, out[1], 8);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#12 multiple ScatterSum slots refused", !a.safe);
+  }
+  // #13: ScatterSum consumer inside If refused.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+    const ValueId ci0 = b.constant_i32(0);
+    const auto out =
+        b.for_loop(ci0, b.constant_i32(7), {z},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     return std::vector<ValueId>{b.insert(
+                         st[0], {iv},
+                         b.binary(BinaryOp::Add, b.extract(st[0], {iv}), p0))};
+                   });
+    b.if_else(
+        b.cmp(CmpOp::Gt, p0, b.constant(0.0)),
+        [&]() {
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#13 ScatterSum consumer inside If refused", !a.safe);
+  }
+  // #14: ScatterSum + body TargetAdd + nonzero prologue scatter.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+      const ValueId z = b.broadcast(b.constant(0.0), Type::vec(8));
+      const ValueId ci0 = b.constant_i32(0);
+      const auto out = b.for_loop(
+          ci0, b.constant_i32(7), {z, b.constant(0.0)},
+          [&](ValueId iv, const std::vector<ValueId>& st) {
+            const ValueId ro = b.if_else(
+                b.cmp(CmpOp::Eq, iv, ci0),
+                [&]() { return std::vector<ValueId>{p0}; },
+                [&]() { return std::vector<ValueId>{st[1]}; })[0];
+            b.target_add(b.binary(BinaryOp::Mul, ro, p1));
+            const ValueId delta = b.binary(
+                BinaryOp::Mul, ro,
+                b.binary(BinaryOp::Add, p1, b.cast(CastOp::ToF64, iv)));
+            const ValueId upd = b.insert(
+                st[0], {iv},
+                b.binary(BinaryOp::Add, b.extract(st[0], {iv}), delta));
+            return std::vector<ValueId>{upd, ro};
+          });
+      make_sum_vec_tadd(*m, b, fn, out[0], 8);
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {0.6, -0.2};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    auto [m, fn] = build();
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("#14 ScatterSum+TargetAdd+prologue outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    for (int tpc : thread_safe_build() ? std::vector<int>{1, 2, 4, 8}
+                                       : std::vector<int>{1}) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      std::vector<double> g(2, 0.0);
+      const double lp =
+          StanLirRunner(prog).gradient(ctx.get(), x.data(), nullptr, g.data());
+      expect_true("#14 lp matches oracle",
+                  std::fabs(lp - olp) <= 1e-12 * (1.0 + std::fabs(olp)));
+      expect_true(
+          "#14 grad matches oracle",
+          std::fabs(g[0] - og[0]) <= 1e-12 * (1.0 + std::fabs(og[0])) &&
+              std::fabs(g[1] - og[1]) <= 1e-12 * (1.0 + std::fabs(og[1])));
+    }
+  }
+  // #15: ScatterSum duplicate indices [0,1,0,1] refused.
+  {
+    auto m = std::make_shared<Module>();
+    m->data_pool = {0.0, 1.0, 0.0, 1.0};
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId idxs = b.data(Type::vec(4, Elem::I32), 0);
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(2));
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3), {z},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     const ValueId idx = b.extract(idxs, {iv});
+                     return std::vector<ValueId>{b.insert(
+                         st[0], {idx},
+                         b.binary(BinaryOp::Add, b.extract(st[0], {idx}), p0))};
+                   });
+    make_sum_vec_tadd(*m, b, fn, out[0], 2);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#15 ScatterSum duplicate indices refused", !a.safe);
+  }
+
+  // #16: Function::results liveness & remapping.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(1), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId ci0 = b.constant_i32(0);
+      const auto out = b.for_loop(
+          ci0, b.constant_i32(7), {b.constant(0.0)},
+          [&](ValueId iv, const std::vector<ValueId>& st) {
+            const ValueId is_r =
+                b.cmp(CmpOp::Eq,
+                      b.binary(BinaryOp::IMod, iv, b.constant_i32(2)), ci0);
+            const ValueId next = b.binary(
+                BinaryOp::Add, b.select(is_r, b.constant(0.0), st[0]), p0);
+            b.target_add(next);
+            return std::vector<ValueId>{next};
+          });
+      b.set_results({out[0]});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [m, fn] = build();
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("#16 modified Function::results export refused", !a.safe);
+  }
+
+  // Prologue rejection (i == 0) and segment-0 failure (seg 0 vs seg 3),
+  // exercised with real multi-thread team dispatch after fast-path warmup.
+  for (int fail_at : {0, 2}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId ci0 = b.constant_i32(0);
+    const ValueId do_fail = b.cmp(CmpOp::Lt, p0, b.constant(0.0));
+    b.for_loop(ci0, b.constant_i32(9), {b.constant(0.0)},
+               [&](ValueId iv, const std::vector<ValueId>& st) {
+                 const ValueId ro = b.if_else(
+                     b.cmp(CmpOp::Eq, iv, ci0),
+                     [&]() { return std::vector<ValueId>{p0}; },
+                     [&]() { return std::vector<ValueId>{st[0]}; })[0];
+                 b.if_else(
+                     b.binary(BinaryOp::And, do_fail,
+                              b.cmp(CmpOp::Eq, iv, b.constant_i32(fail_at))),
+                     [&]() {
+                       b.reject("fail at " + std::to_string(fail_at));
+                       return std::vector<ValueId>{};
+                     },
+                     [&]() { return std::vector<ValueId>{}; });
+                 if (fail_at != 0) {
+                   b.if_else(
+                       b.binary(BinaryOp::And, do_fail,
+                                b.cmp(CmpOp::Eq, iv, b.constant_i32(8))),
+                       [&]() {
+                         b.reject("fail at 8");
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                 }
+                 b.target_add(ro);
+                 return std::vector<ValueId>{ro};
+               });
+    b.set_results({});
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("prologue/seg0 reject outlined",
+                pass_outline_parfor_loops(*m, fn) == 1);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    const std::vector<double> x_ok = {0.5};
+    const std::vector<double> x_fail = {-0.5};
+    ParForCostScope cost(1e6, true);
+    for (int tpc : thread_safe_build() ? std::vector<int>{1, 2, 4, 8}
+                                       : std::vector<int>{1}) {
+      std::unique_ptr<ReduceExecutionContext> ctx;
+      if (tpc > 1)
+        ctx = std::make_unique<ReduceExecutionContext>(
+            tpc, ReduceExecutionContext::ParForOnly{});
+      StanLirRunner runner(prog);
+      for (int w = 0; w < 2; ++w) {
+        std::vector<double> gw(1, 0.0);
+        (void)runner.gradient(ctx.get(), x_ok.data(), nullptr, gw.data());
+      }
+      const int64_t team_before = dispatch_counts(ChunkLayer::Loop).team;
+      bool caught = false;
+      std::string what;
+      try {
+        std::vector<double> g(1, 0.0);
+        (void)runner.gradient(ctx.get(), x_fail.data(), nullptr, g.data());
+      } catch (const std::exception& e) {
+        caught = true;
+        what = e.what();
+      }
+      expect_true("prologue/seg0 reject exact winner",
+                  caught && what.find("fail at " + std::to_string(fail_at)) !=
+                                std::string::npos);
+      if (tpc > 1 && fail_at != 0) {
+        expect_true("seg0 reject exercised real team dispatch",
+                    dispatch_counts(ChunkLayer::Loop).team > team_before);
+      }
+      if (tpc > 1 && fail_at == 0) {
+        // Also verify a subsequent valid eval dispatches the team cleanly.
+        const int64_t team_after_fail = dispatch_counts(ChunkLayer::Loop).team;
+        std::vector<double> gok(1, 0.0);
+        (void)runner.gradient(ctx.get(), x_ok.data(), nullptr, gok.data());
+        expect_true("prologue reject recovery exercises real team dispatch",
+                    dispatch_counts(ChunkLayer::Loop).team > team_after_fail);
+      }
+    }
+  }
+
+  // R2 #1: LocalMask write-then-copy must preserve real writes on source.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+      const ValueId ci0 = b.constant_i32(0);
+      const ValueId ci1 = b.constant_i32(1);
+      const ValueId nan_v =
+          b.constant(std::numeric_limits<double>::quiet_NaN());
+      const ValueId init = b.insert(b.broadcast(p0, Type::vec(2)), {ci1}, p1);
+      b.for_loop(ci0, b.constant_i32(7), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& st) {
+                   const ValueId cur1 = b.extract(st[0], {ci1});
+                   b.target_add(b.binary(BinaryOp::Mul, cur1, cur1));
+                   const ValueId upd = b.insert(
+                       st[0], {ci1},
+                       b.binary(BinaryOp::Add, p1, b.cast(CastOp::ToF64, iv)));
+                   const ValueId loc =
+                       b.insert(b.broadcast(nan_v, Type::vec(2)), {ci0},
+                                b.constant(0.0));
+                   const ValueId u1 = b.extract(upd, {ci1});
+                   const ValueId is_nan_u1 = b.cmp(CmpOp::Ne, u1, u1);
+                   const ValueId filled = b.if_else(
+                       b.unary(UnaryOp::Not, is_nan_u1),
+                       [&]() {
+                         return std::vector<ValueId>{b.insert(loc, {ci1}, u1)};
+                       },
+                       [&]() { return std::vector<ValueId>{loc}; })[0];
+                   return std::vector<ValueId>{filled};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {0.5, 2.0};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    expect_true("R2 #1 oracle lp == 207, d/dp1 == 74",
+                bits_equal(olp, 207.0) && bits_equal(og[1], 74.0));
+    auto [m, fn] = build();
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #1 LocalMask write-then-copy refused", !a.safe);
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("R2 #1 not outlined", pass_outline_parfor_loops(*m, fn) == 0);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    std::vector<double> g(2, 0.0);
+    const double lp =
+        StanLirRunner(prog).gradient(nullptr, x.data(), nullptr, g.data());
+    expect_true("R2 #1 lp/grad match oracle",
+                bits_equal(lp, olp) && bits_equal(g[1], og[1]));
+  }
+
+  // R2 #2: Static hole-fill matching must verify the guard's source index.
+  {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(2), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId p1 = b.extract(p, {b.constant_i32(1)});
+      const ValueId ci0 = b.constant_i32(0);
+      const ValueId ci1 = b.constant_i32(1);
+      const ValueId nan_v =
+          b.constant(std::numeric_limits<double>::quiet_NaN());
+      const ValueId init = b.insert(
+          b.broadcast(b.unary(UnaryOp::Sqrt, p1), Type::vec(2)), {ci1}, p0);
+      b.for_loop(ci0, b.constant_i32(7), {init},
+                 [&](ValueId, const std::vector<ValueId>& st) {
+                   const ValueId loc =
+                       b.insert(b.broadcast(nan_v, Type::vec(2)), {ci0},
+                                b.constant(0.0));
+                   const ValueId s0 = b.extract(st[0], {ci0});
+                   const ValueId is_nan_s0 = b.cmp(CmpOp::Ne, s0, s0);
+                   const ValueId filled = b.if_else(
+                       b.unary(UnaryOp::Not, is_nan_s0),
+                       [&]() {
+                         const ValueId s1 = b.extract(st[0], {ci1});
+                         return std::vector<ValueId>{b.insert(loc, {ci1}, s1)};
+                       },
+                       [&]() { return std::vector<ValueId>{loc}; })[0];
+                   const ValueId fv = b.extract(filled, {ci1});
+                   b.target_add(b.binary(BinaryOp::Mul, fv, fv));
+                   return std::vector<ValueId>{filled};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 2, true, true}});
+    const std::vector<double> x = {2.0, -1.0};
+    std::vector<double> og(2, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    expect_true("R2 #2 oracle lp is NaN", std::isnan(olp));
+    auto [m, fn] = build();
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #2 mismatched guard index refused", !a.safe);
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("R2 #2 not outlined", pass_outline_parfor_loops(*m, fn) == 0);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
+    std::vector<double> g(2, 0.0);
+    const double lp =
+        StanLirRunner(prog).gradient(nullptr, x.data(), nullptr, g.data());
+    expect_true("R2 #2 lp matches oracle NaN", std::isnan(lp));
+  }
+
+  // R2 #3: Fma staging must honor kFmaNegProduct, kFmaNegAddend, and explicit
+  // non-contracted std::fma (aux = 0).
+  for (uint32_t aux :
+       {kFmaContracted | kFmaNegProduct, kFmaContracted | kFmaNegAddend,
+        kFmaContracted | kFmaNegProduct | kFmaNegAddend}) {
+    auto build = [&]() {
+      auto m = std::make_shared<Module>();
+      Builder b(*m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId p = b.param(Type::vec(1), true, true);
+      const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+      const ValueId fma_out = b.new_value(Type::scalar());
+      b.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+             {b.constant(1.0), b.constant(2.0), b.constant(3.0)}, {fma_out},
+             aux);
+      const ValueId gt4 = b.cmp(CmpOp::Gt, fma_out, b.constant(4.0));
+      b.for_loop(b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+                 [&](ValueId, const std::vector<ValueId>& st) {
+                   const ValueId next = b.if_else(
+                       gt4, [&]() { return std::vector<ValueId>{p0}; },
+                       [&]() {
+                         return std::vector<ValueId>{
+                             b.binary(BinaryOp::Add, st[0], p0)};
+                       })[0];
+                   b.target_add(next);
+                   return std::vector<ValueId>{next};
+                 });
+      b.set_results({});
+      return std::make_pair(std::move(m), fn);
+    };
+    auto [om, ofn] = build();
+    {
+      ChunkScope disable(ChunkLayer::Loop, -1);
+      pass_outline_parfor_loops(*om, ofn);
+    }
+    auto oprog = compile_high_module(om, ofn, {LiveIn{"p", 1, true, true}});
+    const std::vector<double> x = {0.5};
+    std::vector<double> og(1, 0.0);
+    const double olp =
+        StanLirRunner(oprog).gradient(nullptr, x.data(), nullptr, og.data());
+    auto [m, fn] = build();
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #3 signed Fma aux variant refused", !a.safe);
+    ChunkScope force(ChunkLayer::Loop, 4);
+    expect_true("R2 #3 not outlined", pass_outline_parfor_loops(*m, fn) == 0);
+    auto prog = compile_high_module(m, fn, {LiveIn{"p", 1, true, true}});
+    std::vector<double> g(1, 0.0);
+    const double lp =
+        StanLirRunner(prog).gradient(nullptr, x.data(), nullptr, g.data());
+    expect_true("R2 #3 signed Fma lp/grad match oracle",
+                bits_equal(lp, olp) && bits_equal(g[0], og[0]));
+  }
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId fma_out = b.new_value(Type::scalar());
+    b.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+           {b.constant(1.0 + 0x1p-27), b.constant(1.0 - 0x1p-27),
+            b.constant(-1.0)},
+           {fma_out}, /*aux=*/0);
+    const ValueId is_neg = b.cmp(CmpOp::Lt, fma_out, b.constant(0.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId next = b.if_else(
+              is_neg,
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              },
+              [&]() { return std::vector<ValueId>{p0}; })[0];
+          b.target_add(next);
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #3 explicit non-contracted std::fma (aux=0) honored",
+                !a.safe);
+  }
+
+  // R2 #4 / R3: Non-monotonic unique ScatterSum indices ([0,2,1,3] and
+  // [2,0,1,3], where index 2 is written on iteration 0) must both be refused.
+  for (const std::vector<double>& perm : std::vector<std::vector<double>>{
+           {0.0, 2.0, 1.0, 3.0}, {2.0, 0.0, 1.0, 3.0}}) {
+    auto m = std::make_shared<Module>();
+    m->data_pool = perm;
+    m->data_pool.insert(m->data_pool.end(), {1e308, -1e308, 1e308, -1e308});
+    if (perm[0] == 2.0) {
+      m->data_pool[4] = 1e308;
+      m->data_pool[5] = -1e308;
+      m->data_pool[6] = -1e308;
+      m->data_pool[7] = 1e308;
+    }
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId idxs = b.data(Type::vec(4, Elem::I32), 0);
+    const ValueId deltas = b.data(Type::vec(4), 4);
+    const ValueId z = b.broadcast(b.constant(0.0), Type::vec(4));
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(3), {z},
+                   [&](ValueId iv, const std::vector<ValueId>& st) {
+                     const ValueId idx = b.extract(idxs, {iv});
+                     const ValueId d =
+                         b.binary(BinaryOp::Add, b.extract(deltas, {iv}),
+                                  b.binary(BinaryOp::Mul, p0, b.constant(0.0)));
+                     return std::vector<ValueId>{b.insert(
+                         st[0], {idx},
+                         b.binary(BinaryOp::Add, b.extract(st[0], {idx}), d))};
+                   });
+    make_sum_vec_tadd(*m, b, fn, out[0], 4);
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #4/R3 non-monotonic ScatterSum indices refused", !a.safe);
+  }
+
+  // R2 #5: Nested 128x128 loop with 4096-element carry completes within the
+  // 32 MiB overlay memory cap (without compaction, 16384 * 4096B > 64 MiB).
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId ci0 = b.constant_i32(0);
+    const ValueId init = b.broadcast(b.constant(0.0), Type::vec(4096));
+    b.for_loop(
+        ci0, b.constant_i32(7), {init},
+        [&](ValueId iv, const std::vector<ValueId>& st) {
+          const ValueId base = b.if_else(
+              b.cmp(CmpOp::Eq, iv, ci0),
+              [&]() {
+                return std::vector<ValueId>{b.insert(st[0], {ci0}, p0)};
+              },
+              [&]() { return std::vector<ValueId>{st[0]}; })[0];
+          const auto after_nested = b.for_loop(
+              ci0, b.constant_i32(127), {base},
+              [&](ValueId, const std::vector<ValueId>& o_st) {
+                return b.for_loop(
+                    ci0, b.constant_i32(127), {o_st[0]},
+                    [&](ValueId, const std::vector<ValueId>& i_st) {
+                      return std::vector<ValueId>{b.insert(i_st[0], {ci0}, p0)};
+                    });
+              });
+          b.target_add(b.extract(after_nested[0], {ci0}));
+          return std::vector<ValueId>{after_nested[0]};
+        });
+    b.set_results({});
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 #5 nested 128x128 4096-elem carry stays bounded",
+                a.reason.find("memory budget") == std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2537,5 +4192,12 @@ int main() {
   check_blas_chunks_same_policy();
   check_while_after_reject_does_not_hang();
   check_stan_models_threads_bit_exact();
+  check_segmented_prologue_and_classes();
+  check_segmented_scatter_sum_and_parity();
+  check_segmented_refusals();
+  check_segmented_deterministic_exceptions(false);
+  check_segmented_deterministic_exceptions(true);
+  check_segmented_nuts_bit_exact();
+  check_segmented_soundness_regressions();
   return finish("test_parfor_loops");
 }
