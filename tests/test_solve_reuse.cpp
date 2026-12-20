@@ -249,6 +249,118 @@ static void lu_scratch_and_qr_fallbacks() {
           (std::string(name) + " QR fallback matches scratchless bitwise")
               .c_str());
   }
+
+  // Verify primal-read metadata declares B for scratchless recomputation.
+  {
+    const BackwardPrimalReads r_b_only = original.primal_reads(9u, 2u, 2);
+    check(r_b_only.input_mask == 3u && r_b_only.output_mask == 0u,
+          "mdivide_left primal_reads retains A and B when A is inactive");
+    const BackwardPrimalReads r_both = original.primal_reads(1u, 3u, 2);
+    check(r_both.input_mask == 3u && r_both.output_mask == 1u,
+          "mdivide_left primal_reads retains A, B, and X when A is active");
+  }
+
+  const auto run_variant = [&](uint8_t var, int cols, const Eigen::MatrixXd& a,
+                               const Eigen::MatrixXd& rhs,
+                               const Eigen::MatrixXd& grad_out,
+                               bool use_scratch, Eigen::MatrixXd& x,
+                               Eigen::MatrixXd& adj_a, Eigen::MatrixXd& adj_b,
+                               double& tag_out) {
+    int vdims[] = {n, cols};
+    KernelShape vshape;
+    vshape.variant = var;
+    vshape.idata = vdims;
+    vshape.n_idata = 2;
+    const int64_t slen = original.scratch_size(vshape);
+    x.setZero(n, cols);
+    adj_a.setZero(n, n);
+    adj_b.setZero(n, cols);
+    std::vector<double> scratch(use_scratch ? (size_t)slen : 0, 999.0);
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = vdims;
+    ctx.n_idata = 2;
+    ctx.variant = var;
+    ctx.in[0] = {const_cast<double*>(a.data()), a.size()};
+    ctx.in[1] = {const_cast<double*>(rhs.data()), rhs.size()};
+    const bool a_var = ((var >> 2u) & 3u) != 2u;
+    const bool b_var = ((var >> 2u) & 3u) != 1u;
+    if (a_var) ctx.in_adj[0] = {adj_a.data(), adj_a.size()};
+    if (b_var) ctx.in_adj[1] = {adj_b.data(), adj_b.size()};
+    ctx.out = {x.data(), x.size()};
+    ctx.out_adj_vec = {const_cast<double*>(grad_out.data()), grad_out.size()};
+    ctx.scratch = use_scratch ? scratch.data() : nullptr;
+    original.forward(ctx);
+    tag_out = use_scratch ? scratch.back() : -1.0;
+    original.backward(ctx);
+  };
+  const auto qr_adj_b_ref = [&](const Eigen::MatrixXd& a,
+                                const Eigen::MatrixXd& grad_out) {
+    const Eigen::HouseholderQR<Eigen::MatrixXd> qr(a);
+    return Eigen::MatrixXd(
+        qr.householderQ() *
+        Eigen::MatrixXd(
+            qr.matrixQR().triangularView<Eigen::Upper>().transpose().solve(
+                grad_out)));
+  };
+
+  // (a) A = I_20, finite B, divisor_var=false, G = (1, ..., 1, Inf):
+  //     LU backward must fall back to QR so finite entries stay 1, not NaN.
+  for (int cols : {1, k}) {
+    const uint8_t var = static_cast<uint8_t>(9u | (cols == 1 ? 2u : 0u));
+    const Eigen::MatrixXd eye = Eigen::MatrixXd::Identity(n, n);
+    Eigen::MatrixXd b_fin = Eigen::MatrixXd::Ones(n, cols);
+    Eigen::MatrixXd g_inf = Eigen::MatrixXd::Ones(n, cols);
+    g_inf(n - 1, 0) = inf;
+    const Eigen::MatrixXd want_ab = qr_adj_b_ref(eye, g_inf);
+    Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+    double tag1 = -1.0, tag2 = -1.0;
+    run_variant(var, cols, eye, b_fin, g_inf, true, x1, aa1, ab1, tag1);
+    run_variant(var, cols, eye, b_fin, g_inf, false, x2, aa2, ab2, tag2);
+    check(tag1 == 1.0, "I_20 finite RHS forward tags LU scratch");
+    check(eq_bytes(ab1, want_ab) && eq_bytes(ab2, want_ab),
+          "I_20 Inf adjoint falls back to QR parity (no NaN contamination)");
+  }
+
+  // (b) A = 1e-308 * I_20, finite G overflowing intermediates:
+  //     LU backward must fall back to QR cleanly for both cached/scratchless.
+  for (int cols : {1, k}) {
+    for (uint8_t base_var : {uint8_t{1u}, uint8_t{9u}}) {
+      const uint8_t var =
+          static_cast<uint8_t>(base_var | (cols == 1 ? 2u : 0u));
+      const Eigen::MatrixXd tiny_eye = Eigen::MatrixXd::Identity(n, n) * 1e-308;
+      // Finite X = 1.0 so forward takes LU; G = 2.0 overflows Y = 2e308->Inf.
+      const Eigen::MatrixXd b_small =
+          Eigen::MatrixXd::Constant(n, cols, 1e-308);
+      const Eigen::MatrixXd g_ovf = Eigen::MatrixXd::Constant(n, cols, 2.0);
+      const Eigen::MatrixXd want_ab = qr_adj_b_ref(tiny_eye, g_ovf);
+      Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+      double tag1 = -1.0, tag2 = -1.0;
+      run_variant(var, cols, tiny_eye, b_small, g_ovf, true, x1, aa1, ab1,
+                  tag1);
+      run_variant(var, cols, tiny_eye, b_small, g_ovf, false, x2, aa2, ab2,
+                  tag2);
+      check(tag1 == 1.0, "1e-308*I_20 finite X forward tags LU scratch");
+      check(eq_bytes(ab1, want_ab) && eq_bytes(ab2, want_ab),
+            "1e-308*I_20 overflowing backward matches QR parity");
+    }
+  }
+
+  // (c) variant=9/11 (divisor_var=false) with nonfinite B:
+  //     scratchless backward must agree bitwise with forward+cached QR choice.
+  for (int cols : {1, k}) {
+    const uint8_t var = static_cast<uint8_t>(9u | (cols == 1 ? 2u : 0u));
+    Eigen::MatrixXd b_c = b.leftCols(cols);
+    Eigen::MatrixXd g_c = g.leftCols(cols);
+    b_c(0, 0) = inf;
+    Eigen::MatrixXd x1, aa1, ab1, x2, aa2, ab2;
+    double tag1 = -1.0, tag2 = -1.0;
+    run_variant(var, cols, well, b_c, g_c, true, x1, aa1, ab1, tag1);
+    run_variant(var, cols, well, b_c, g_c, false, x2, aa2, ab2, tag2);
+    check(tag1 == 0.0, "divisor_var=false Inf RHS tags QR scratch");
+    check(eq_bytes(x1, x2) && eq_bytes(ab1, ab2),
+          "divisor_var=false Inf RHS scratch matches scratchless bitwise");
+  }
 }
 
 int main() {

@@ -20,7 +20,7 @@ int64_t left_solve_scratch(const KernelShape& shape) {
 void register_solve_kernels() {
   register_kernel(OP_MDIVIDE_LEFT,
                   Kernel{solve_fwd<true>, mdivide_left_bwd, left_solve_scratch,
-                         nullptr, solve_primal_reads<true>});
+                         nullptr, left_solve_primal_reads});
   register_matrix_solve_right_kernels();
   register_matrix_solve_spd_tri_kernels();
 }

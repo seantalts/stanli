@@ -177,7 +177,8 @@ template <SolveKind Kind, Eigen::UpLoType Tri = Eigen::Lower, int N = kDyn,
 void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
                   const FMat<N, K, B>& g, bool divisor_var, bool dividend_var,
                   FMat<N, N, B>* adj_a, FMat<N, K, B>* adj_b,
-                  const double* qr_scratch = nullptr) {
+                  const double* qr_scratch = nullptr,
+                  const FMat<N, K, B>* b_for_lu_check = nullptr) {
   using Sq = FMat<N, N, B>;
   using Rect = FMat<N, K, B>;
   if constexpr (Kind == SolveKind::Spd) {
@@ -262,22 +263,43 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
       *adj_a += full;
     }
   } else {
+    bool use_qr_scratch = qr_scratch != nullptr;
     if constexpr (AllowLU && B == kDyn) {
       if (qr_scratch) {
         if (is_left_solve_lu_scratch(qr_scratch, a.rows())) {
-          const Rect y =
-              lu_solve_transpose_from_scratch(qr_scratch, a.rows(), g);
-          if (dividend_var && adj_b) *adj_b += y;
-          if (divisor_var) *adj_a -= y * x.transpose();
-          return;
+          // Do not reinterpret LU scratch as QR if we fall back below.
+          use_qr_scratch = false;
+          if (g.allFinite()) {
+            const Rect y =
+                lu_solve_transpose_from_scratch(qr_scratch, a.rows(), g);
+            if (y.allFinite()) {
+              if (dividend_var && adj_b) *adj_b += y;
+              if (divisor_var) *adj_a -= y * x.transpose();
+              return;
+            }
+          }
         }
-      } else if (a.allFinite() && (!divisor_var || x.allFinite())) {
+      } else if (a.allFinite() && g.allFinite() &&
+                 (!divisor_var || x.allFinite())) {
         const Eigen::PartialPivLU<Sq> lu(a);
         if (lu_factor_ok(lu.matrixLU())) {
-          const Rect y = lu.transpose().solve(g);
-          if (dividend_var && adj_b) *adj_b += y;
-          if (divisor_var) *adj_a -= y * x.transpose();
-          return;
+          bool rhs_ok = true;
+          if (!divisor_var && b_for_lu_check != nullptr) {
+            if (!b_for_lu_check->allFinite()) {
+              rhs_ok = false;
+            } else {
+              const Rect x_check = lu.solve(*b_for_lu_check);
+              rhs_ok = x_check.allFinite();
+            }
+          }
+          if (rhs_ok) {
+            const Rect y = lu.transpose().solve(g);
+            if (y.allFinite()) {
+              if (dividend_var && adj_b) *adj_b += y;
+              if (divisor_var) *adj_a -= y * x.transpose();
+              return;
+            }
+          }
         }
       }
     }
@@ -298,7 +320,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
                  g));
     };
     Rect y;
-    if (qr_scratch) {
+    if (use_qr_scratch) {
       const Sq qr = FCMap<N, N, B>(qr_scratch, a.rows(), a.cols());
       const FMat<N, 1, B> coefficients =
           FCMap<N, 1, B>(qr_scratch + a.size(), a.rows());
@@ -703,9 +725,13 @@ void solve_bwd_t(KernelCtx& ctx) {
       const Vec g = CMapV(ctx.out_adj_vec.data, n);
       Mat adj_a = Mat::Zero(n, n);
       Vec adj_b = Vec::Zero(n);
+      const bool need_b_check = B == kDyn && !qr_scratch && !divisor_var &&
+                                ctx.in[bi].data != nullptr;
+      const Vec b_check = need_b_check ? Vec(CMapV(ctx.in[bi].data, n)) : Vec();
       left_adjoint<Kind, Eigen::Lower, kDyn, 1, B, Left>(
           a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
-          dividend_var ? &adj_b : nullptr, qr_scratch);
+          dividend_var ? &adj_b : nullptr, qr_scratch,
+          need_b_check ? &b_check : nullptr);
       if (divisor_var) MapM(ctx.in_adj[ai].data, n, n) += adj_a;
       if (dividend_var) Eigen::Map<VecD>(ctx.in_adj[bi].data, n) += adj_b;
       return;
@@ -717,9 +743,15 @@ void solve_bwd_t(KernelCtx& ctx) {
   Mat adj_a = Mat::Zero(n, n);
   Mat adj_b = Mat::Zero(br, bc);
   if constexpr (Left) {
+    const bool need_b_check = Kind == SolveKind::Plain && B == kDyn &&
+                              !qr_scratch && !divisor_var &&
+                              ctx.in[bi].data != nullptr;
+    const Mat b_check =
+        need_b_check ? Mat(CMapM(ctx.in[bi].data, br, bc)) : Mat();
     left_adjoint<Kind, Eigen::Lower, kDyn, kDyn, B, Left>(
         a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
-        dividend_var ? &adj_b : nullptr, qr_scratch);
+        dividend_var ? &adj_b : nullptr, qr_scratch,
+        need_b_check ? &b_check : nullptr);
   } else {
     right_adjoint<Kind, B>(a, x, g, divisor_var, dividend_var,
                            divisor_var ? &adj_a : nullptr,
@@ -790,6 +822,18 @@ BackwardPrimalReads solve_primal_reads(uint8_t variant, uint8_t in_active,
   constexpr uint8_t kABit = Left ? 1u : 2u;
   return BackwardPrimalReads{
       kABit, static_cast<uint8_t>((in_active & kABit) ? 1u : 0u)};
+}
+
+inline BackwardPrimalReads left_solve_primal_reads(uint8_t variant,
+                                                   uint8_t in_active,
+                                                   int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  if (in_active == 0) return BackwardPrimalReads{0, 0};
+  // Scratchless recomputation checks B when divisor_var is false so its LU/QR
+  // choice matches forward on non-finite or overflowing right-hand sides.
+  return BackwardPrimalReads{3u,
+                             static_cast<uint8_t>((in_active & 1u) ? 1u : 0u)};
 }
 }  // namespace
 }  // namespace stanli
