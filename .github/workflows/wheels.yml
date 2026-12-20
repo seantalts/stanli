@@ -247,6 +247,10 @@ jobs:
         run: |
           python3 tools/gen_python_abi.py --check
           python3 tests/test_python_abi.py
+      - name: Check generated std_normal_lcdf C++ and Stan files match
+        run: |
+          python3 tools/stdlib_emit/gen_std_normal_lcdf.py --check
+          python3 tests/test_std_normal_lcdf_gen.py
       - name: Verify the bundled JavaScript compiler provenance
         run: bash tools/check_bundled_stanc_js.sh
       - name: Check that the package versions agree
