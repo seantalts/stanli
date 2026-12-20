@@ -25,7 +25,7 @@ else()
 endif()
 
 # As a subproject, veclift builds the library alone.
-foreach(t test_veclift fuzz_veclift bench_veclift veclift_dot)
+foreach(t veclift_blas test_veclift fuzz_veclift bench_veclift veclift_dot)
   if(TARGET ${t})
     message(FATAL_ERROR "veclift built ${t} as a subproject")
   endif()

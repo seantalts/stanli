@@ -1084,24 +1084,9 @@ Info info() noexcept {
 
 Info compile_info(const char* target_name, int mr, int nr) noexcept {
   try {
-    if (!target_name) return Info{};
-    const std::string name(target_name);
     mj::Target target;
-    if (name == "x64-avx512")
-      target = mj::Target::x64_avx512(mj::Abi::SysV);
-    else if (name == "x64-avx512-win64")
-      target = mj::Target::x64_avx512(mj::Abi::Win64);
-    else if (name == "x64-avx2")
-      target = mj::Target::x64_avx2(mj::Abi::SysV);
-    else if (name == "x64-avx2-win64")
-      target = mj::Target::x64_avx2(mj::Abi::Win64);
-    else if (name == "x64-sse41")
-      target = mj::Target::x64_sse41(mj::Abi::SysV);
-    else if (name == "x64-sse2")
-      target = mj::Target::x64_sse2(mj::Abi::SysV);
-    else if (name == "a64-neon")
-      target = mj::Target::a64_neon(mj::Abi::AAPCS64);
-    else
+    if (!mj::Target::from_name(target_name, target) ||
+        target.isa == mj::Isa::Wasm)
       return Info{};
     if (mr <= 0 || nr <= 0) default_tile(target, &mr, &nr);
     if (mr <= 0 || nr <= 0 || (mr % target.f64_lanes()) != 0 || mr > kMaxMr ||

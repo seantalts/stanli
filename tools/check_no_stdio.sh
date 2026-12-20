@@ -44,7 +44,7 @@ cmake -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-DSTANLI_NO_STDIO -DNDEBUG" \
   "${EXTRA_FLAGS[@]}"
 jobs=$(tools/build_jobs.sh)
-cmake --build "$BUILD_DIR" --target "${OBJECT_TARGETS[@]}" veclift \
+cmake --build "$BUILD_DIR" --target "${OBJECT_TARGETS[@]}" veclift veclift_blas \
   --parallel "$jobs"
 
 # A symbol is forbidden if either the raw nm name or that name with one
@@ -84,7 +84,8 @@ check_imports() {
   rm -f "$raw_file" "$demangled_file"
 }
 
-object_dirs=("$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir")
+object_dirs=("$BUILD_DIR/libs/veclift/CMakeFiles/veclift.dir"
+             "$BUILD_DIR/libs/veclift/CMakeFiles/veclift_blas.dir")
 for target in "${OBJECT_TARGETS[@]}"; do
   object_dirs+=("$BUILD_DIR/CMakeFiles/$target.dir")
 done

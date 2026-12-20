@@ -154,18 +154,51 @@ mj::Value emit_exp_normal(mj::Builder& b, mj::Value x, bool use_fma) {
   return mj::math::MathEmitter::vec(b, 0, use_fma).exp_normal(x);
 }
 
-// Vector lse_exp: delegates to canonical veclift::math::MathEmitter.
+// Vector lse_exp: returns 0 where d < -746, exp_tab where |d| <= 700,
+// placeholder elsewhere, and sets `special_mask` where !(|d| <= 700) &&
+// !(d < -746).
 mj::Value emit_lse_exp_vec(mj::Builder& b, const mj::Target& target,
                            mj::Value d, mj::Value tab_ptr, mj::MemTag tag_tab,
                            bool use_fma, mj::Value& special_mask) {
-  return mj::math::MathEmitter::vec(b, target.f64_lanes(), use_fma)
-      .lse_exp(d, tab_ptr, tag_tab, special_mask);
+  namespace mt = mj::math_tables;
+  const auto me = mj::math::MathEmitter::vec(b, target.f64_lanes(), use_fma);
+  const mj::Value c700 = me.fconst(mt::kExpTabMaxAbs);
+  const mj::Value cn746 = me.fconst(-746.0);
+  const mj::Value zero = me.fconst(0.0);
+  const mj::Value in = b.cmp(mj::Cond::Le, b.abs(d), c700);
+  const mj::Value is_zero = b.cmp(mj::Cond::Lt, d, cn746);
+  const mj::Value all_ones = b.bitcast(b.splat(b.ci64(-1)), mj::Type::MV);
+  special_mask = b.bxor(b.bor(in, is_zero), all_ones);
+  const mj::Value d_safe = me.sel(in, d, zero);
+  const mj::Value y = me.exp_tab(d_safe, tab_ptr, tag_tab);
+  return me.sel(is_zero, zero, y);
 }
 
-// Compute Bernoulli lp and d for a vector of (y, u, sg).
+// Fused dual-fdiv Bernoulli-logit GLM element kernel:
+// issues log1p's f/(2+f) and d's num/(1+u) back-to-back.
 void emit_bern_lp_d_vec(mj::Builder& b, mj::Value y, mj::Value u, mj::Value sg,
                         bool use_fma, mj::Value& lp, mj::Value& dv) {
-  mj::math::MathEmitter::vec(b, 0, use_fma).bern_lp_d(y, u, sg, lp, dv);
+  namespace mt = mj::math_tables;
+  const auto me = mj::math::MathEmitter::vec(b, 0, use_fma);
+  const mj::Value one = me.fconst(1.0);
+  const mj::Value zero = me.fconst(0.0);
+  const mj::Value half = me.fconst(0.5);
+  const mj::Value two = me.fconst(2.0);
+  const mj::Value u1 = b.add(one, u);
+  const mj::Value neg = b.cmp(mj::Cond::Lt, y, zero);
+  const mj::Value big = b.cmp(mj::Cond::Ge, u1, me.fconst(mt::kLog1pUnitSqrt2));
+  const mj::Value f = me.sel(big, b.sub(b.mul(half, u1), one), u);
+  const mj::Value s = b.div(f, b.add(two, f));
+  const mj::Value q_d = b.div(me.sel(neg, one, u), u1);
+
+  const mj::Value k = me.sel(big, one, zero);
+  const mj::Value c = me.sel(
+      big, b.mul(b.sub(u, b.sub(u1, one)), me.fconst(mt::kLog1pUnitCorrScale)),
+      zero);
+  const mj::Value kl_lo = b.add(b.mul(k, me.fconst(mt::kLn2Lo)), c);
+  const mj::Value l = me.log1p_fdlibm_poly(f, s, k, kl_lo);
+  lp = me.sel(neg, b.sub(y, l), b.neg(l));
+  dv = b.mul(sg, q_d);
 }
 
 // Load a vector of element k across `lanes` rows starting at base with byte

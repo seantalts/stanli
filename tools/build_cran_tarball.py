@@ -275,18 +275,19 @@ def runtime_sources(manifest: str) -> tuple[list[str], list[str]]:
 
 
 def veclift_sources(cmake: str) -> list[str]:
-    """The sources of the veclift library, from libs/veclift's
-    CMakeLists.txt, as repository paths. Sources in EXCLUDED_SOURCES are
-    left out."""
-    match = re.search(r"add_library\(veclift\s+STATIC\s+([^)]*)\)", cmake)
-    if not match:
-        raise PackagingError(f"{VECLIFT}/CMakeLists.txt has no "
-                             "add_library(veclift STATIC ...)")
+    """The sources of the veclift and optional veclift_blas libraries, from
+    libs/veclift's CMakeLists.txt, as repository paths. Sources in
+    EXCLUDED_SOURCES are left out."""
     out = []
-    for token in _tokens(match.group(1)):
-        path = f"{VECLIFT}/{token}"
-        if path not in EXCLUDED_SOURCES and path not in out:
-            out.append(path)
+    for target in ("veclift", "veclift_blas"):
+        match = re.search(rf"add_library\({target}\s+STATIC\s+([^)]*)\)", cmake)
+        if not match:
+            raise PackagingError(f"{VECLIFT}/CMakeLists.txt has no "
+                                 f"add_library({target} STATIC ...)")
+        for token in _tokens(match.group(1)):
+            path = f"{VECLIFT}/{token}"
+            if path not in EXCLUDED_SOURCES and path not in out:
+                out.append(path)
     return out
 
 

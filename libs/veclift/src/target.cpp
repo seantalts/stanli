@@ -202,6 +202,34 @@ const char* Target::name() const {
   return abi == Abi::Win64 ? "x64-sse2-win64" : "x64-sse2";
 }
 
+bool Target::from_name(const char* name, Target& out) noexcept {
+  if (!name) return false;
+  if (std::strcmp(name, "a64-neon") == 0) {
+    out = a64_neon(Abi::AAPCS64);
+  } else if (std::strcmp(name, "wasm-simd128") == 0) {
+    out = wasm_simd128();
+  } else if (std::strcmp(name, "x64-avx512") == 0) {
+    out = x64_avx512(Abi::SysV);
+  } else if (std::strcmp(name, "x64-avx512-win64") == 0) {
+    out = x64_avx512(Abi::Win64);
+  } else if (std::strcmp(name, "x64-avx2") == 0) {
+    out = x64_avx2(Abi::SysV);
+  } else if (std::strcmp(name, "x64-avx2-win64") == 0) {
+    out = x64_avx2(Abi::Win64);
+  } else if (std::strcmp(name, "x64-sse41") == 0) {
+    out = x64_sse41(Abi::SysV);
+  } else if (std::strcmp(name, "x64-sse41-win64") == 0) {
+    out = x64_sse41(Abi::Win64);
+  } else if (std::strcmp(name, "x64-sse2") == 0) {
+    out = x64_sse2(Abi::SysV);
+  } else if (std::strcmp(name, "x64-sse2-win64") == 0) {
+    out = x64_sse2(Abi::Win64);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 namespace {
 void set(int8_t* dst, int* n, std::initializer_list<int> regs) {
   *n = 0;

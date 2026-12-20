@@ -197,24 +197,6 @@ struct MathEmitter {
     return exp_tab_dd(hi, lo, bias, ptr(mt::kExpTab), tab_tag);
   }
 
-  // Vector lse_exp: returns 0 where d < -746, exp_tab where |d| <= 700,
-  // placeholder elsewhere, and sets `special_mask` where !( |d|<=700 ) &&
-  // !( d < -746 ).
-  Value lse_exp(Value d, Value tab_ptr, MemTag tab_tag,
-                Value& special_mask) const {
-    const Value c700 = fconst(mt::kExpTabMaxAbs);
-    const Value cn746 = fconst(-746.0);
-    const Value zero = fconst(0.0);
-    const Value in = b.cmp(Cond::Le, b.abs(d), c700);
-    const Value is_zero = b.cmp(Cond::Lt, d, cn746);
-    const Value all_ones =
-        is_vec ? b.bitcast(b.splat(b.ci64(-1)), Type::MV) : b.ci32(1);
-    special_mask = b.bxor(b.bor(in, is_zero), all_ones);
-    const Value d_safe = sel(in, d, zero);
-    const Value y = exp_tab(d_safe, tab_ptr, tab_tag);
-    return sel(is_zero, zero, y);
-  }
-
   // Full scalar exp(x) with cold fallback for |x| > 700 / NaN / Inf.
   Value exp_scalar(Value x, const void* cold_fn,
                    MemTag tab_tag = kDefaultConstTag) const {
@@ -486,30 +468,6 @@ struct MathEmitter {
     const Value u = exp_normal(b.neg(a));
     const Value l = log1p_unit(u);
     return b.add(sel(b.cmp(Cond::Gt, x, zero), x, zero), l);
-  }
-
-  // Fused dual-fdiv Bernoulli-logit GLM element kernel:
-  // issues log1p's f/(2+f) and d's num/(1+u) back-to-back.
-  void bern_lp_d(Value y, Value u, Value sg, Value& lp, Value& dv) const {
-    const Value one = fconst(1.0);
-    const Value zero = fconst(0.0);
-    const Value half = fconst(0.5);
-    const Value two = fconst(2.0);
-    const Value u1 = b.add(one, u);
-    const Value neg = b.cmp(Cond::Lt, y, zero);
-    const Value big = b.cmp(Cond::Ge, u1, fconst(mt::kLog1pUnitSqrt2));
-    const Value f = sel(big, b.sub(b.mul(half, u1), one), u);
-    const Value s = b.div(f, b.add(two, f));
-    const Value q_d = b.div(sel(neg, one, u), u1);
-
-    const Value k = sel(big, one, zero);
-    const Value c = sel(
-        big, b.mul(b.sub(u, b.sub(u1, one)), fconst(mt::kLog1pUnitCorrScale)),
-        zero);
-    const Value kl_lo = b.add(b.mul(k, fconst(mt::kLn2Lo)), c);
-    const Value l = log1p_fdlibm_poly(f, s, k, kl_lo);
-    lp = sel(neg, b.sub(y, l), b.neg(l));
-    dv = b.mul(sg, q_d);
   }
 
   // -------------------------------------------------------------------------
