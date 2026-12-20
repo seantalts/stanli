@@ -745,9 +745,10 @@ model {
     for (double g : r.grad)
       expect_true("early_return_guard: zero grad on early return", g == 0.0);
   }
-  // Out-of-support with non-empty array[] vector (exercises element-wise zero loop)
+  // Out-of-support with non-empty array[] vector (exercises element-wise zero
+  // loop)
   {
-    const std::vector<double> q = {-1.0, 0.1, 0.2, 0.3, 0.4, 1.0, 2.0, 3.0,
+    const std::vector<double> q = {-1.0, 0.1, 0.2,  0.3, 0.4, 1.0, 2.0, 3.0,
                                    4.0,  0.5, -0.5, 1.0, 2.0, 3.0, 4.0};
     const Run r = run("guarded_nonempty_early", src, R"({"K": 2, "M": 2})", q);
     expect_true("early_return_guard: non-empty out of support returns -inf",
@@ -900,6 +901,30 @@ functions {
 }
 )",
               "must contain at least one");
+
+  // Differing outer extents before a zero dimension (array[2, 0] vs
+  // array[3, 0]) are observable via size() and must still be refused rather
+  // than reconciled as equal empty arrays.
+  {
+    const char* kMismatchedOuterEmpty = R"(
+functions {
+  tuple(real, array[,] real) f(real x) {
+    array[2, 0] real a;
+    array[3, 0] real b;
+    if (x < 0) return (x, a);
+    return (x, b);
+  }
+}
+parameters { real x; }
+model { target += size(f(x).2); }
+)";
+    const std::string err = error_of([&]() {
+      (void)compile_source("mismatched_outer_empty", kMismatchedOuterEmpty,
+                           "{}");
+    });
+    expect_contains("mismatched outer empty dims refused", err,
+                    "different types");
+  }
 }
 
 }  // namespace

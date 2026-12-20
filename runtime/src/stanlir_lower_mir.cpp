@@ -2923,13 +2923,23 @@ void Lowerer::stmt(const mir::Stmt& s) {
           // Empty arrays of the same rank and leaf carry no elements, though
           // an early return copied from a parameter (e.g. array[0] vector[2])
           // and a fallback `size(av) > 0 ? rows(av[1]) : 0` can disagree on
-          // the unused inner extent.
+          // unobservable inner extents strictly after a matching 0 dimension.
+          // Do not reconcile differing outer extents before the first 0
+          // (e.g. array[2, 0] vs array[3, 0]), which are observable via size().
           if (prior && !same_shape(prior->val, v) &&
               prior->val.kind == ViewKind::Array && v.kind == ViewKind::Array &&
               prior->val.leaf == v.leaf && prior->val.len == 0 && v.len == 0 &&
               prior->val.dims.size() == v.dims.size() &&
               prior->val.is_int == v.is_int) {
-            v = prior->val;
+            bool after_matching_zero = false;
+            for (size_t d = 0; d < prior->val.dims.size(); ++d) {
+              if (prior->val.dims[d] != v.dims[d]) break;
+              if (prior->val.dims[d] == 0) {
+                after_matching_zero = true;
+                break;
+              }
+            }
+            if (after_matching_zero) v = prior->val;
           }
           if (prior &&
               (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
