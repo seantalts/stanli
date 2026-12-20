@@ -91,3 +91,22 @@ test_that("loo() and as_cstanfit()$loo() agree when log_lik is near -1000", {
   expect_equal(stanli:::fit_loo_r_eff(log_lik(fit)),
                stanli:::fit_loo_r_eff(log_lik(fit) + 1000), tolerance = 1e-12)
 })
+
+test_that("log_lik accepts indexed element names and tuple slot names", {
+  cols <- c("log_lik[1]", "log_lik[2]", "ll:1", "ll:2[1]", "ll:2[2]")
+  draws <- array(seq_len(4 * 2 * length(cols)), dim = c(4L, 2L, length(cols)),
+                 dimnames = list(NULL, NULL, cols))
+  sampler <- array(0, dim = c(4L, 2L, 1L), dimnames = list(NULL, NULL, "lp__"))
+  fit <- structure(list(
+    draws = draws, sampler = sampler, columns = cols,
+    chains = 2L, warmup = 0L, samples = 4L, thin = 1L, save_warmup = FALSE,
+    warmup_draws = 0L, seed = 1L), class = "stanli_fit")
+  expect_identical(dimnames(log_lik(fit, variable = "log_lik[1]"))[[3L]],
+                   "log_lik[1]")
+  expect_identical(dimnames(log_lik(fit, variable = "ll:1"))[[3L]], "ll:1")
+  expect_identical(dimnames(log_lik(fit, variable = "ll:2"))[[3L]],
+                   c("ll:2[1]", "ll:2[2]"))
+  expect_identical(dimnames(log_lik(fit, variable = "ll"))[[3L]],
+                   c("ll:1", "ll:2[1]", "ll:2[2]"))
+  expect_error(log_lik(fit, variable = "log"), "No variable 'log'", fixed = TRUE)
+})

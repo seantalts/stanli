@@ -190,7 +190,7 @@ log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
       is.na(variable) || !nzchar(variable))
     stop("variable must be a single nonempty name", call. = FALSE)
   columns <- object$columns
-  selected <- select_column_indices(columns, variable, mode = "base",
+  selected <- select_column_indices(columns, variable, mode = "element_or_base",
                                     include = TRUE)
   if (!length(selected))
     stop("No variable '", variable, "' found. Declare pointwise log likelihoods ",

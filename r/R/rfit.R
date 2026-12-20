@@ -109,13 +109,11 @@ extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
     permutation[[chain]] + (chain - 1L) * n), use.names = FALSE)
   flat <- matrix(arr, nrow = n * dim(arr)[2L])
   bases <- column_base(names(variables))
-  col_vars <- fit_column_variables(variables, columns, rebuild = FALSE,
-                                   schema = schema)$col_vars
   out <- lapply(pars, function(par) {
     if (!par %in% names(variables) && par %in% bases) {
       slots <- names(variables)[bases == par]
       return(nest_tuple_slots(lapply(stats::setNames(nm = slots), function(slot) {
-        index <- which(col_vars == slot)
+        index <- match(schema$columns[schema$col_vars == slot], columns)
         array(flat[chain_rows, index], dim = c(length(chain_rows), variables[[slot]]))
       })))
     }
