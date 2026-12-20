@@ -22,7 +22,7 @@ the loaded data, differentiates the IR statically, and evaluates gradients over
 preallocated storage—with no C++ or OCaml toolchain installed, on macOS, Linux,
 Windows, and in the browser.
 
-| Stage | CmdStan (dynamic Stan Math reverse mode) | stanli (`0.40.0` StanLIR) |
+| Stage | CmdStan (dynamic Stan Math reverse mode) | stanli (StanLIR) |
 | --- | --- | --- |
 | Model load | `stanc3` → C++ codegen → C++ compile & link. | Embedded `stanc3` → Portable MIR (`STANLI6:`) → StanLIR-High passes → static reverse-mode AD → StanLIR-Core. |
 | Before a call | Arena blocks and tape capacity may be reused. | Compiled programs, `IrFrame` slots, tape storage, `EvalState`, `ScratchArena`, and kernel contexts already exist. |
@@ -183,7 +183,7 @@ bloat binary size and compile times.
 stanli draws a sharp boundary between **distributions (in Stan)** and
 **structured linear algebra / solvers (in pure-double C++)**:
 
-- **Over 100 distributions and helpers (115 `.stanfunctions` files) in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
+- **Over 100 distributions and helpers (120 `.stanfunctions` files) in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
   univariate densities, multivariate distributions (`wishart*`, `inv_wishart*`,
   `lkj_corr*`, `multi_gp*`, `multi_student_t*`, `multi_normal*` over arrays
   of vectors, `multinomial*`, etc.), and
@@ -255,7 +255,8 @@ preallocated register/slot machine** from millisecond zero:
   1. **Instant startup with no compile wait** while the JIT compiles in the
      background.
   2. **Universal W^X / no-JIT fallback** where executable mappings are denied.
-  3. **Bit-exact reference oracle** cross-checked against both JITs in CI.
+  3. **Bit-exact reference oracle** cross-checked against the native and WASM
+     `veclift` JIT targets in CI.
 
 Alongside StanLIR, a double-only tree-walking MIR interpreter, **`MirInterp`**
 ([`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)), handles
@@ -263,24 +264,27 @@ Alongside StanLIR, a double-only tree-walking MIR interpreter, **`MirInterp`**
 standalone tuple-returning functions, and never runs in the sampler's
 `log_prob` gradient hot loop.
 
-## Two JITs over the same Core IR, with no C++ compiler
+## One unified `veclift` JIT over the same Core IR, with no C++ compiler
 
-Both JIT backends consume verified `StanLIR-Core` and share the single-source
-C++ `BlockLoopPlan` planner
-([`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp)), so neither
-duplicates loop planning and all three engines agree bit-for-bit on tiles,
-bounds checks, and compensated reductions.
+A single pure-C++17 frontend ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp))
+lowers verified `StanLIR-Core` to
+[`veclift`](https://github.com/seantalts/veclift) SSA IR and targets three
+architectures — **ARM64 (NEON)**, **x86-64 (SSE2 / SSE4.1 / AVX2+FMA, opt-in
+AVX-512)**, and **WebAssembly SIMD128** — sharing the single-source C++
+`BlockLoopPlan` planner
+([`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp)) so every
+backend agrees bit-for-bit on tiles, bounds checks, and compensated reductions.
+Process-once `veclift` Layer 2 micro-kernels also accelerate BLAS/LAPACK, block
+math, fused GLMs, mixtures, and small-matrix linear algebra.
 
-### 1. Native JIT (`jit_veclift.hpp` + `libs/veclift`)
+### Native targets (ARM64 NEON, x86-64 SSE2/SSE4.1/AVX2+FMA, opt-in AVX-512)
 
-The native JIT ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp),
-[`libs/veclift`](../libs/veclift/README.md),
-[`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)) is plain
-C++17 and needs no other toolchain. Its frontend reads the post-AD
-StanLIR-Core `ir::Module` directly and lowers each function to veclift's
-SSA IR. veclift then emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2
-with FMA) machine code under the AAPCS64, Apple, SysV or Win64 calling
-convention:
+[`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp),
+[`libs/veclift`](../libs/veclift/README.md), and
+[`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp) need no
+external toolchain. `veclift` emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1,
+AVX2 with FMA, or opt-in AVX-512 via `VECLIFT_AVX512=1`) machine code under
+the AAPCS64, Apple, SysV or Win64 calling convention:
 
 - **Background compilation with seamless handoff:** under
   `JitMode::Auto`, sampling starts immediately on `VmFunc`. Heavy or
@@ -310,7 +314,7 @@ convention:
   installs its own copy of the code. If the OS denies executable mappings,
   the runner falls back cleanly to `VmFunc`.
 
-### 2. WASM SIMD128 JIT (`jit_veclift.hpp` + `veclift::compile_wasm`)
+### WebAssembly SIMD128 target (`veclift::compile_wasm`)
 
 For browser and Node.js WebAssembly builds, the same frontend
 ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp)) lowers
@@ -406,14 +410,16 @@ as ODEs):
   derivative is the log density's seed. Otherwise the reverse is a second
   block loop that recomputes each iteration's term, with nothing on the tape.
 - **Automatic within-chain parallelism (`OP_PAR_FOR`):** `pass_outline_parfor_loops`
-  ([`parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outlines heavy
-  independent `log_prob` loops at High-IR into `OP_PAR_FOR` chunks executed by
+  and `v0.41`'s data-segmented `pass_outline_segmented_parfor_loops`
+  ([`parfor_loop.cpp`](../runtime/src/parfor_loop.cpp)) outline heavy
+  independent `log_prob` loops — including resetting recurrences split at
+  data-determined boundaries — at High-IR into `OP_PAR_FOR` chunks executed by
   **`ParForTeam`** ([`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp))
   with fixed pairwise summation (`parfor_sum`). Outlining runs even for
   single-threaded `log_prob`, with the runtime thread count controlling
   parallel dispatch, delivering multi-thread speedups with **byte-identical**
   draws regardless of thread count (see
-  [native-reduce-sum.md](native-reduce-sum.md)).
+  [within-chain-parallelism.md](within-chain-parallelism.md)).
 
 ### Recovering vector operations from scalar loops
 
@@ -447,7 +453,8 @@ numerical guarantees:
 - **Accurate first, fast always:** `kForBlock` reductions pair **pairwise SIMD
   accumulation inside each 64-element tile** with **Knuth `two_sum` compensated
   accumulation across tiles**, plus a **cold sequential scalar replay** if any
-  tile turns non-finite—replicated identically across `VmFunc` and both JITs.
+  tile turns non-finite—replicated identically across `VmFunc` and the native
+  and WASM `veclift` targets.
 - **Bit-identical interpreter and JIT:** fixed reduction order,
   `-ffp-contract=off` in C++, shared `BlockLoopPlan`, and shared math callouts
   guarantee **`VmFunc == JIT` bit-for-bit** on finite values (and

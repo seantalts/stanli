@@ -106,7 +106,7 @@ backward() -> gradient
    callbacks ([`callback_compile.cpp`](../runtime/src/callback_compile.cpp)),
    `reduce_sum` partial-sum chunks
    ([`reduce_sum.cpp`](../runtime/src/reduce_sum.cpp),
-   [`docs/native-reduce-sum.md`](native-reduce-sum.md)), and standalone Stan
+   [`docs/within-chain-parallelism.md`](within-chain-parallelism.md)), and standalone Stan
    functions ([`function.cpp`](../runtime/src/function.cpp)). Loops stay loops
    (`For` / `While`); calls to functions in `runtime/stdlib/` inline directly;
    other library calls become `CallKernel` ops.
@@ -145,8 +145,11 @@ backward() -> gradient
      [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)):
      the JIT is plain C++17 and needs no other toolchain. It lowers
      StanLIR-Core from the `ir::Module` to veclift's SSA IR, and veclift
-     emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, or AVX2 with FMA) machine
-     code. `JitRunner` compiles hot programs on a background worker thread
+     emits ARM64 (NEON) or x86-64 (SSE2, SSE4.1, AVX2 with FMA, or opt-in
+     AVX-512 via `VECLIFT_AVX512=1`) machine code. Process-once `veclift`
+     Layer 2 micro-kernels also accelerate BLAS/LAPACK, block math, fused
+     GLMs, and small-matrix linear algebra. `JitRunner` compiles hot programs
+     on a background worker thread
      (or inline when all cores are busy with chains) and runs the
      interpreter until the code is ready. CMake turns `STANLI_ENABLE_JIT` on
      for ARM64 and x86-64 on macOS and Linux, and for x86-64 on Windows.
@@ -173,13 +176,12 @@ backward() -> gradient
   use spare performance cores when few chains run in parallel. Use
   `STANLI_NO_ACCELERATE=1` (in `STANLI_DEBUG_SWITCHES=ON` builds) to force the
   plain paths.
-- **ODE solvers (`runtime/kernels/ode.cpp`).** Active ODE solves default to a
-  direct all-double coupled RK45/CKRK path when `exact_direct_callback`
-  ([`stanlir_lower_mir.hpp`](../runtime/include/stanli/stanlir_lower_mir.hpp))
-  proves exact rounding equivalence with Stan Math's `var` solver, falling back
-  to the canonical Stan Math `var` solve for BDF, Adams, or ineligible
-  callbacks. Set `STANLI_NO_ODE_DIRECT_RK=1` before model load to force the
-  canonical oracle.
+- **ODE solvers (`runtime/kernels/ode.cpp`).** All ODE solvers run purely on
+  `double`s: Boost `odeint` (RK45, CKRK) and CVODES (BDF, Adams) integrate the
+  states and forward sensitivities directly, taking the right-hand side's
+  Jacobian from the compiled StanLIR callback (`DirectRkDerivative`). The
+  entire `runtime/` directory has zero `stan::math::var` or `stan/math/rev/`
+  dependencies, enforced by `tools/check_no_rev.sh --deps`.
 - **NUTS sampler (`runtime/src/nuts.cpp`).** Delegates directly to Stan's own
   `adapt_diag_e_nuts` with CmdStan's exact initialization, dual-averaging
   center, adaptation schedule, and RNG stream layout.
@@ -207,7 +209,7 @@ backward() -> gradient
 | [`runtime/src/reduce_sum.cpp`](../runtime/src/reduce_sum.cpp), [`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp), [`row_kernel.cpp`](../runtime/src/row_kernel.cpp), [`whiten.cpp`](../runtime/src/whiten.cpp) | Deterministic within-chain parallelism (`reduce_sum`, `ParFor`, row-separable kernels) and Laplace whitening. |
 | [`runtime/src/nuts.cpp`](../runtime/src/nuts.cpp), [`algorithms.cpp`](../runtime/src/algorithms.cpp), [`rng_draw.cpp`](../runtime/src/rng_draw.cpp) | NUTS sampler, Laplace/ADVI/Pathfinder/fixed_param services, shared RNG draws. |
 | [`runtime/src/capi.cpp`](../runtime/src/capi.cpp), [`python/`](../python/), [`r/`](../r/), [`js/`](../js/), [`web/`](../web/) | Stable C ABI, Python ctypes package, R package (`r/src/stanli_capi.h` mirrors `capi.h`), npm package, and browser demo. |
-| [`tools/`](../tools/), [`harnesses/`](../harnesses/), [`tests/`](../tests/) | CLI binaries (`stanli_check`, `stanli`/`stanli_run`, `bench_grad`, `execution_manifest`), codegen/verification scripts, conformance harnesses, and C++/JS tests. |
+| [`tools/`](../tools/), [`harnesses/`](../harnesses/), [`tests/`](../tests/) | CLI binaries (`stanli_check`, `stanli`, `bench_grad`, `execution_manifest`), codegen/verification scripts, conformance harnesses, and C++/JS tests. |
 
 For a quick code tour, start with [`stanlir.hpp`](../runtime/include/stanli/stanlir.hpp),
 [`optable.hpp`](../runtime/include/stanli/optable.hpp),

@@ -50,8 +50,20 @@ release archive, verifies it against `SHA256SUMS`, and installs `stanli` into
 curl -fsSL https://raw.githubusercontent.com/seantalts/stanli/main/install.sh | sh
 ```
 
-Set `STANLI_VERSION=0.38.0` to pick a release, and `STANLI_INSTALL_DIR` to
+Set `STANLI_VERSION=0.40.0` to pick a release, and `STANLI_INSTALL_DIR` to
 install somewhere else.
+
+## Updating
+
+Update `stanli` using the same method you used to install it:
+
+- **Homebrew:** `brew upgrade stanli`
+- **Python:** `pip install -U stanli` (or `uv tool upgrade stanli`)
+- **Install script:** re-run the `curl ... | sh` command above to fetch the
+  latest release
+- **Prebuilt binaries:** download the latest archive from
+  [GitHub Releases](https://github.com/seantalts/stanli/releases/latest) and
+  replace the `stanli` executable on your `PATH`
 
 ## Quick start
 

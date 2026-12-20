@@ -1,5 +1,11 @@
 # Laplace whitening
 
+> [!WARNING]
+> **Experimental feature.** Laplace whitening is opt-in and not part of the
+> default sampler. Its API and heuristics may change between releases, and it
+> can slow down sampling on non-centered models or models with indefinite
+> Hessians at the mode (see [When it hurts](#when-it-hurts)).
+
 Laplace whitening is an experimental reparameterization for hierarchical models
 with many correlated random effects. You must opt in to use it. (For Stan's
 standard Gaussian Laplace approximation around a mode, use `model.laplace()` in
@@ -73,10 +79,11 @@ parameters {
 Or pass `latent=` (Python) / `latent =` (R) with the parameter names. An
 explicit list takes precedence over `@latent` annotations.
 
-`@latent` is a declaration annotation supported by stanli's compiler
-(stan-dev/stanc3#1439), not yet by released CmdStan (stanc3 2.40). If the same
-`.stan` file must also compile with CmdStan, pass `latent=` instead. Annotations
-on `transformed parameters` and `generated quantities` have no effect.
+`@latent` is an upstream `stanc3` declaration annotation feature
+(`stan-dev/stanc3#1439`)—not a stanli-only language extension—though it is not
+yet in released CmdStan (stanc3 2.40). If the same `.stan` file must also
+compile with CmdStan, pass `latent=` instead. Annotations on
+`transformed parameters` and `generated quantities` have no effect.
 
 ## Sampling, Laplace approximation, and BridgeStan
 
