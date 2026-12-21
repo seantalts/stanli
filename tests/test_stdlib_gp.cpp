@@ -201,8 +201,7 @@ void test_matern52_large_scale() {
   // Ensure inv_l_sq_5_3 * d2 matches Stan Math at x = 1e154 (0.0 instead of
   // Inf * 0 = NaN from square(r) / 3.0).
   const std::vector<double> x1 = {0.0}, x2 = {1e154};
-  const Eigen::MatrixXd want_l1 =
-      stan::math::gp_matern52_cov(x1, x2, 1.0, 1.0);
+  const Eigen::MatrixXd want_l1 = stan::math::gp_matern52_cov(x1, x2, 1.0, 1.0);
   const Eigen::MatrixXd want_llarge =
       stan::math::gp_matern52_cov(x1, x2, 1.0, 1e154);
   const std::vector<Eigen::VectorXd> v1 = {
@@ -221,7 +220,8 @@ void test_matern52_large_scale() {
       }
     )";
     const Run r = eval_model("m52_large_real", src, "{}", {0.0});
-    expect_close("m52_large_real", r.lp, want_l1(0, 0) + 10.0 * want_llarge(0, 0));
+    expect_close("m52_large_real", r.lp,
+                 want_l1(0, 0) + 10.0 * want_llarge(0, 0));
   }
   {
     const std::string src = R"(
@@ -264,7 +264,7 @@ void test_active_coincident_and_activity_masks() {
     }
   )";
   // Set x1 == x2 identically!
-  const std::vector<double> theta = {0.2, -0.3, 1.1, 0.5, 0.2, -0.3,
+  const std::vector<double> theta = {0.2, -0.3, 1.1, 0.5,  0.2, -0.3,
                                      1.1, 0.5,  0.1, -0.2, 0.4};
   const Run r = eval_model("gp_active_coincident", src, "{}", theta);
   expect_true("gp_active_coincident lp finite", std::isfinite(r.lp));
@@ -282,7 +282,8 @@ void test_active_coincident_and_activity_masks() {
       vx1[i](d) = theta[i * 2 + d];
       vx2[i](d) = theta[4 + i * 2 + d];
     }
-  Var vs = std::exp(theta[8]), vl = std::exp(theta[9]), vp = std::exp(theta[10]);
+  Var vs = std::exp(theta[8]), vl = std::exp(theta[9]),
+      vp = std::exp(theta[10]);
   Eigen::MatrixXd w(2, 2);
   w << 1.1, 0.7, -0.4, 1.3;
   VarM s = stan::math::gp_exp_quad_cov(vx1, vx2, vs, vl) +
@@ -305,7 +306,8 @@ void test_active_coincident_and_activity_masks() {
   expect_close("gp_active_coincident dsigma", r.grad[8],
                vs.adj() * vs.val() + 1.0);
   expect_close("gp_active_coincident dl", r.grad[9], vl.adj() * vl.val() + 1.0);
-  expect_close("gp_active_coincident dp", r.grad[10], vp.adj() * vp.val() + 1.0);
+  expect_close("gp_active_coincident dp", r.grad[10],
+               vp.adj() * vp.val() + 1.0);
 
   // Activity combinations for periodic and cross kernels (inactive vs active
   // sigma, l, p on data locations).
@@ -324,41 +326,46 @@ void test_active_coincident_and_activity_masks() {
         "array[2] real x2 = {0.0, 1.2}; matrix[3, 2] w = [[1.1, -0.3], "
         "[0.5, 0.9], [-0.2, 1.4]]; matrix[3, 3] ws = [[1.0, 0.2, -0.1], "
         "[0.3, 0.8, 0.4], [-0.2, 0.5, 1.1]]; }\n" +
-        params + "\nmodel {\n"
-        "  target += sum(ws .* gp_periodic_cov(x1, " + s_arg + ", " + l_arg +
-        ", " + p_arg + "));\n"
-        "  target += sum(w .* gp_periodic_cov(x1, x2, " + s_arg + ", " +
-        l_arg + ", " + p_arg + "));\n"
-        "  target += sum(w .* gp_exp_quad_cov(x1, x2, " + s_arg + ", " +
-        l_arg + "));\n"
-        "  target += sum(w .* gp_exponential_cov(x1, x2, " + s_arg + ", " +
-        l_arg + "));\n"
-        "  target += sum(w .* gp_matern32_cov(x1, x2, " + s_arg + ", " +
-        l_arg + "));\n"
-        "  target += sum(w .* gp_matern52_cov(x1, x2, " + s_arg + ", " +
-        l_arg + "));\n"
+        params +
+        "\nmodel {\n"
+        "  target += sum(ws .* gp_periodic_cov(x1, " +
+        s_arg + ", " + l_arg + ", " + p_arg +
+        "));\n"
+        "  target += sum(w .* gp_periodic_cov(x1, x2, " +
+        s_arg + ", " + l_arg + ", " + p_arg +
+        "));\n"
+        "  target += sum(w .* gp_exp_quad_cov(x1, x2, " +
+        s_arg + ", " + l_arg +
+        "));\n"
+        "  target += sum(w .* gp_exponential_cov(x1, x2, " +
+        s_arg + ", " + l_arg +
+        "));\n"
+        "  target += sum(w .* gp_matern32_cov(x1, x2, " +
+        s_arg + ", " + l_arg +
+        "));\n"
+        "  target += sum(w .* gp_matern52_cov(x1, x2, " +
+        s_arg + ", " + l_arg +
+        "));\n"
         "}\n";
     std::vector<double> q;
     if (as) q.push_back(std::log(1.3));
     if (al) q.push_back(std::log(0.8));
     if (ap) q.push_back(std::log(2.5));
-    const Run mr =
-        eval_model("gp_mask_" + std::to_string(mask), msrc, "{}", q);
+    const Run mr = eval_model("gp_mask_" + std::to_string(mask), msrc, "{}", q);
     stan::math::nested_rev_autodiff mnested;
     Var ms = 1.3, ml = 0.8, mp = 2.5;
     const std::vector<double> rx1 = {0.0, 0.7, 1.9}, rx2 = {0.0, 1.2};
     Eigen::MatrixXd mw(3, 2), mws(3, 3);
     mw << 1.1, -0.3, 0.5, 0.9, -0.2, 1.4;
     mws << 1.0, 0.2, -0.1, 0.3, 0.8, 0.4, -0.2, 0.5, 1.1;
-    Var mo =
-        stan::math::sum(stan::math::elt_multiply(
-            mws, stan::math::gp_periodic_cov(rx1, ms, ml, mp))) +
-        stan::math::sum(stan::math::elt_multiply(
-            mw, stan::math::gp_periodic_cov(rx1, rx2, ms, ml, mp) +
-                    stan::math::gp_exp_quad_cov(rx1, rx2, ms, ml) +
-                    stan::math::gp_exponential_cov(rx1, rx2, ms, ml) +
-                    stan::math::gp_matern32_cov(rx1, rx2, ms, ml) +
-                    stan::math::gp_matern52_cov(rx1, rx2, ms, ml)));
+    Var mo = stan::math::sum(stan::math::elt_multiply(
+                 mws, stan::math::gp_periodic_cov(rx1, ms, ml, mp))) +
+             stan::math::sum(stan::math::elt_multiply(
+                 mw, stan::math::gp_periodic_cov(rx1, rx2, ms, ml, mp) +
+                         stan::math::gp_exp_quad_cov(rx1, rx2, ms, ml) +
+                         stan::math::gp_exponential_cov(rx1, rx2, ms, ml) +
+                         stan::math::gp_matern32_cov(rx1, rx2, ms, ml) +
+                         stan::math::gp_matern52_cov(rx1, rx2, ms, ml)));
     stan::math::grad(mo.vi_);
     const std::string tag = "gp_mask_" + std::to_string(mask);
     double jac = 0.0;
@@ -367,69 +374,178 @@ void test_active_coincident_and_activity_masks() {
     size_t idx = 0;
     if (as)
       expect_close(tag + " dsigma", mr.grad[idx++], ms.adj() * ms.val() + 1.0);
-    if (al) expect_close(tag + " dl", mr.grad[idx++], ml.adj() * ml.val() + 1.0);
-    if (ap) expect_close(tag + " dp", mr.grad[idx++], mp.adj() * mp.val() + 1.0);
+    if (al)
+      expect_close(tag + " dl", mr.grad[idx++], ml.adj() * ml.val() + 1.0);
+    if (ap)
+      expect_close(tag + " dp", mr.grad[idx++], mp.adj() * mp.val() + 1.0);
   }
 }
 
 void test_error_messages() {
-  expect_err("err_per_sigma",
-             "parameters { real a; } model { target += "
-             "sum(gp_periodic_cov({0.0, 1.0}, -1.0, 1.0, 1.0)); a ~ std_normal(); }",
-             "{}", {0.0},
-             "gp_periodic_cov: signal standard deviation is -1, but must be positive!");
-  expect_err("err_per_l",
-             "parameters { real a; } model { target += "
-             "sum(gp_periodic_cov({0.0, 1.0}, 1.0, 0.0, 1.0)); a ~ std_normal(); }",
-             "{}", {0.0},
-             "gp_periodic_cov: length-scale is 0, but must be positive!");
-  expect_err("err_per_p",
-             "parameters { real a; } model { target += "
-             "sum(gp_periodic_cov({0.0, 1.0}, 1.0, 1.0, -2.0)); a ~ std_normal(); }",
-             "{}", {0.0},
-             "gp_periodic_cov: period is -2, but must be positive!");
+  expect_err(
+      "err_per_sigma",
+      "parameters { real a; } model { target += "
+      "sum(gp_periodic_cov({0.0, 1.0}, -1.0, 1.0, 1.0)); a ~ std_normal(); }",
+      "{}", {0.0},
+      "gp_periodic_cov: signal standard deviation is -1, but must be "
+      "positive!");
+  expect_err(
+      "err_per_l",
+      "parameters { real a; } model { target += "
+      "sum(gp_periodic_cov({0.0, 1.0}, 1.0, 0.0, 1.0)); a ~ std_normal(); }",
+      "{}", {0.0}, "gp_periodic_cov: length-scale is 0, but must be positive!");
+  expect_err(
+      "err_per_p",
+      "parameters { real a; } model { target += "
+      "sum(gp_periodic_cov({0.0, 1.0}, 1.0, 1.0, -2.0)); a ~ std_normal(); }",
+      "{}", {0.0}, "gp_periodic_cov: period is -2, but must be positive!");
   expect_err("err_per_inf_sq",
              "parameters { real a; } model { target += "
-             "sum(gp_periodic_cov({positive_infinity(), 0.0}, 1.0, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_periodic_cov({positive_infinity(), 0.0}, 1.0, 1.0, 1.0)); "
+             "a ~ std_normal(); }",
              "{}", {0.0}, "distance: x2 is inf, but must be finite!");
   expect_err("err_per_inf_cross",
              "parameters { real a; } model { target += "
-             "sum(gp_periodic_cov({positive_infinity()}, {0.0}, 1.0, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_periodic_cov({positive_infinity()}, {0.0}, 1.0, 1.0, "
+             "1.0)); a ~ std_normal(); }",
              "{}", {0.0}, "distance: x1 is inf, but must be finite!");
   expect_err("err_eq_inf_x1",
              "parameters { real a; } model { target += "
-             "sum(gp_exp_quad_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_exp_quad_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); a "
+             "~ std_normal(); }",
              "{}", {0.0}, "squared_distance: x1 is inf, but must be finite!");
   expect_err("err_eq_inf_x2",
              "parameters { real a; } model { target += "
-             "sum(gp_exp_quad_cov({0.0}, {positive_infinity()}, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_exp_quad_cov({0.0}, {positive_infinity()}, 1.0, 1.0)); a "
+             "~ std_normal(); }",
              "{}", {0.0}, "squared_distance: x2 is inf, but must be finite!");
   expect_err("err_exp_inf_x1",
              "parameters { real a; } model { target += "
-             "sum(gp_exponential_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_exponential_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); "
+             "a ~ std_normal(); }",
              "{}", {0.0}, "distance: x1 is inf, but must be finite!");
   expect_err("err_m32_inf_x2",
              "parameters { real a; } model { target += "
-             "sum(gp_matern32_cov({0.0}, {positive_infinity()}, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_matern32_cov({0.0}, {positive_infinity()}, 1.0, 1.0)); a "
+             "~ std_normal(); }",
              "{}", {0.0}, "distance: x2 is inf, but must be finite!");
   expect_err("err_m52_inf_x1",
              "parameters { real a; } model { target += "
-             "sum(gp_matern52_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); a ~ std_normal(); }",
+             "sum(gp_matern52_cov({positive_infinity()}, {0.0}, 1.0, 1.0)); a "
+             "~ std_normal(); }",
              "{}", {0.0}, "squared_distance: x1 is inf, but must be finite!");
-  expect_err("err_m32_ard_bad_l",
-             "transformed data { array[2] vector[2] x = {[0,0]',[1,1]'}; } "
-             "parameters { real a; } model { target += sum(gp_matern32_cov(x, x, 1.0, {1.0, -1.0})); a ~ std_normal(); }",
-             "{}", {0.0},
-             "gp_matern_32_cov: length scale[2] is -1, but must be positive finite!");
+  expect_err(
+      "err_m32_ard_bad_l",
+      "transformed data { array[2] vector[2] x = {[0,0]',[1,1]'}; } "
+      "parameters { real a; } model { target += sum(gp_matern32_cov(x, x, 1.0, "
+      "{1.0, -1.0})); a ~ std_normal(); }",
+      "{}", {0.0},
+      "gp_matern_32_cov: length scale[2] is -1, but must be positive finite!");
   expect_err("err_m52_nan_x2",
-             "transformed data { array[2] real x1 = {0.0, 1.0}; array[1] real x2 = {not_a_number()}; } "
-             "parameters { real a; } model { target += sum(gp_matern52_cov(x1, x2, 1.0, 1.0)); a ~ std_normal(); }",
+             "transformed data { array[2] real x1 = {0.0, 1.0}; array[1] real "
+             "x2 = {not_a_number()}; } "
+             "parameters { real a; } model { target += sum(gp_matern52_cov(x1, "
+             "x2, 1.0, 1.0)); a ~ std_normal(); }",
              "{}", {0.0}, "gp_matern52_cov: x1 is nan, but must be not nan!");
   expect_err("err_eq_ard_size",
              "transformed data { array[2] vector[2] x = {[0,0]',[1,1]'}; } "
-             "parameters { real a; } model { target += sum(gp_exp_quad_cov(x, x, 1.0, {1.0})); a ~ std_normal(); }",
+             "parameters { real a; } model { target += sum(gp_exp_quad_cov(x, "
+             "x, 1.0, {1.0})); a ~ std_normal(); }",
              "{}", {0.0},
-             "gp_exp_quad_cov: x dimension (2) and number of length scales (1) must match in size");
+             "gp_exp_quad_cov: x dimension (2) and number of length scales (1) "
+             "must match in size");
+}
+
+void test_ard_and_location_activity() {
+  using Var = stan::math::var;
+  using VarV = Eigen::Matrix<Var, -1, 1>;
+  const std::vector<Eigen::VectorXd> x1d = {
+      (Eigen::VectorXd(2) << 0.1, -0.4).finished(),
+      (Eigen::VectorXd(2) << 1.3, 0.7).finished(),
+      (Eigen::VectorXd(2) << -0.6, 1.1).finished()};
+  const std::vector<Eigen::VectorXd> x2d = {
+      (Eigen::VectorXd(2) << 0.4, 0.2).finished(),
+      (Eigen::VectorXd(2) << -0.9, -0.3).finished()};
+  const double s0 = 1.25, l0 = 0.7, l1 = 1.4, p0 = 2.3;
+  Eigen::MatrixXd w(3, 2);
+  w << 1.1, -0.4, 0.6, 1.3, -0.8, 0.5;
+  for (int xmask = 0; xmask < 4; ++xmask) {
+    const bool ax1 = (xmask & 1) != 0, ax2 = (xmask & 2) != 0;
+    std::string td = "transformed data {";
+    if (!ax1)
+      td +=
+          " array[3] vector[2] x1 = {[0.1, -0.4]', [1.3, 0.7]', [-0.6, 1.1]'};";
+    if (!ax2) td += " array[2] vector[2] x2 = {[0.4, 0.2]', [-0.9, -0.3]'};";
+    td += " matrix[3, 2] w = [[1.1, -0.4], [0.6, 1.3], [-0.8, 0.5]]; }\n";
+    std::string params = "parameters {";
+    if (ax1) params += " array[3] vector[2] x1;";
+    if (ax2) params += " array[2] vector[2] x2;";
+    params +=
+        " real<lower=0> sigma; array[2] real<lower=0> l; real<lower=0> p; }\n";
+    const std::string src =
+        td + params +
+        "model {\n"
+        "  target += sum(w .* gp_exp_quad_cov(x1, x2, sigma, l));\n"
+        "  target += sum(w .* gp_exponential_cov(x1, x2, sigma, l));\n"
+        "  target += sum(w .* gp_matern32_cov(x1, x2, sigma, l));\n"
+        "  target += sum(w .* gp_matern52_cov(x1, x2, sigma, l));\n"
+        "  target += sum(w .* gp_periodic_cov(x1, x2, sigma, l[1], p));\n"
+        "}\n";
+    std::vector<double> q;
+    if (ax1)
+      for (const auto& v : x1d) {
+        q.push_back(v(0));
+        q.push_back(v(1));
+      }
+    if (ax2)
+      for (const auto& v : x2d) {
+        q.push_back(v(0));
+        q.push_back(v(1));
+      }
+    const size_t hp_off = q.size();
+    q.push_back(std::log(s0));
+    q.push_back(std::log(l0));
+    q.push_back(std::log(l1));
+    q.push_back(std::log(p0));
+    const std::string tag = "gp_ard_xmask_" + std::to_string(xmask);
+    const Run r = eval_model(tag, src, "{}", q);
+
+    stan::math::nested_rev_autodiff nested;
+    std::vector<VarV> vx1, vx2;
+    if (ax1)
+      for (const auto& v : x1d) vx1.emplace_back(v.cast<Var>());
+    if (ax2)
+      for (const auto& v : x2d) vx2.emplace_back(v.cast<Var>());
+    Var vs = s0, vp = p0;
+    std::vector<Var> vl = {l0, l1};
+    const auto eval_obj = [&](const auto& p1, const auto& p2) {
+      return stan::math::sum(stan::math::elt_multiply(
+          w, stan::math::gp_exp_quad_cov(p1, p2, vs, vl) +
+                 stan::math::gp_exponential_cov(p1, p2, vs, vl) +
+                 stan::math::gp_matern32_cov(p1, p2, vs, vl) +
+                 stan::math::gp_matern52_cov(p1, p2, vs, vl) +
+                 stan::math::gp_periodic_cov(p1, p2, vs, vl[0], vp)));
+    };
+    Var obj = ax1 ? (ax2 ? eval_obj(vx1, vx2) : eval_obj(vx1, x2d))
+                  : (ax2 ? eval_obj(x1d, vx2) : eval_obj(x1d, x2d));
+    stan::math::grad(obj.vi_);
+    const double jac =
+        q[hp_off] + q[hp_off + 1] + q[hp_off + 2] + q[hp_off + 3];
+    expect_close(tag + " lp", r.lp, obj.val() + jac);
+    size_t idx = 0;
+    if (ax1)
+      for (int i = 0; i < 3; ++i)
+        for (int d = 0; d < 2; ++d)
+          expect_close(tag + " dx1", r.grad[idx++], vx1[i](d).adj());
+    if (ax2)
+      for (int i = 0; i < 2; ++i)
+        for (int d = 0; d < 2; ++d)
+          expect_close(tag + " dx2", r.grad[idx++], vx2[i](d).adj());
+    expect_close(tag + " dsigma", r.grad[hp_off], vs.adj() * s0 + 1.0);
+    expect_close(tag + " dl0", r.grad[hp_off + 1], vl[0].adj() * l0 + 1.0);
+    expect_close(tag + " dl1", r.grad[hp_off + 2], vl[1].adj() * l1 + 1.0);
+    expect_close(tag + " dp", r.grad[hp_off + 3], vp.adj() * p0 + 1.0);
+  }
 }
 
 }  // namespace
@@ -438,6 +554,7 @@ int main() {
   test_periodic_edges();
   test_matern52_large_scale();
   test_active_coincident_and_activity_masks();
+  test_ard_and_location_activity();
   test_error_messages();
   return finish("test_stdlib_gp");
 }
