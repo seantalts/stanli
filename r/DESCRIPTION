@@ -1,7 +1,7 @@
 Package: stanli
 Type: Package
 Title: Stan Language Interpreter
-Version: 0.42.0
+Version: 0.43.0
 Authors@R: person("Sean", "Talts", email = "sean.talts@gmail.com",
                   role = c("aut", "cre"))
 Description: Compile and sample 'Stan' models without a C++ toolchain.

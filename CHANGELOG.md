@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.43.0
+
+`0.43.0` prepares the R package for CRAN submission, cuts the staged CRAN source package
+to `2.84 MB` (`616` Stan Math headers, `-34.9%`) and `11m 17s` serial Linux GCC install
+time (peak RSS `1.85 GiB`), speeds up single-threaded `reduce_sum` models by up to `1.8x`,
+and migrates cross-covariance and periodic GP kernels into `runtime/stdlib` with
+`1.07x–3.43x` faster cross/periodic GP evaluation.
+
+### Performance
+
+- **Skip `OP_PAR_FOR` outlining when `threads_per_chain = 1` is pinned:** When
+  `threads_per_chain = 1` is explicitly requested (and in single-threaded BridgeStan /
+  gradient benchmark entry points), StanLIR keeps `reduce_sum` loops inline instead of
+  outlining a parallel region (`cm_rdm` `1.81x` faster, `cm_lnr` `1.66x`, `cm_invgaussian`
+  `1.45x`, `ctsem_ctsm` `1.13x`, `ctsem_ctsm_400` `1.12x`, `ldaK5` `1.04x`, and up to
+  `10.5x` faster model prep; `AUTO` and `threads_per_chain > 1` remain bit-identical) (#923).
+- **Stdlib GP covariance kernels:** Migrated `gp_periodic_cov` (square and cross) and all
+  cross overloads of `gp_exp_quad_cov`, `gp_exponential_cov`, `gp_matern32_cov`, and
+  `gp_matern52_cov` to `runtime/stdlib` (`-456` lines of C++ in `matrix_gp.cpp`,
+  `1.07x–3.43x` faster cross/periodic GP models, bit-identical square GP kernels) (#923).
+- **Smaller, faster CRAN source build:** Replaced umbrella `<stan/math/prim.hpp>` /
+  `<stan/math/prim/fun.hpp>` / `<boost/random.hpp>` includes with granular headers and
+  consolidated duplicate Eigen decompositions into `eigen_instances.hpp`, cutting staged
+  Stan Math headers from `946` to `616` (`-34.9%`), total staged files from `1,348` to
+  `1,013`, tarball size to `2.84 MB`, and serial Linux GCC `-g -O2` install time by ~21 s
+  with peak RSS under `1.9 GiB` (#923).
+
+### R / CRAN & Release Packaging
+
+- **CRAN check & metadata polish:** Updated maintainer address to `sean.talts@gmail.com`,
+  added academic DOIs (Carpenter et al. 2017; Hoffman & Gelman 2014; Zhang et al. 2022)
+  and executable `\examples{}` across exported R help pages, converted all relative links
+  in `r/README.md` to absolute GitHub URLs, and enforced CRAN's 2-core thread cap when
+  `_R_CHECK_LIMIT_CORES_` is set (#921, #923).
+- **Automated staged `cran-source` branch & webR support:** Release tags automatically
+  publish the staged CRAN source tree to the `cran-source` branch for r-universe, and the
+  staged package now supports single-threaded Emscripten (`webR`) builds (`-USTAN_THREADS`,
+  WASM JIT hooks gated on `STANLI_HAS_WASM_JIT`) (#922, #923).
+
 ## 0.42.0
 
 `0.42.0` speeds up Python `log_prob_grad` FFI by `2.8x`, adds `Model.log_prob_batch()`,
