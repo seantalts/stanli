@@ -143,8 +143,25 @@ typedef void (*stanli_jit_block_unary_fn)(const double* in, double* out,
 typedef void (*stanli_jit_block_binary_fn)(const double* a, const double* b,
                                            double* out, int32_t nb);
 
+#if defined(__clang__)
+#define STANLI_NO_SANITIZE_FUNCTION __attribute__((no_sanitize("function")))
+#else
+#define STANLI_NO_SANITIZE_FUNCTION
+#endif
+
 #ifdef __cplusplus
 }
+
+namespace stanli {
+/* Clang's -fsanitize=function reads a type signature before each indirect call
+ * target. JIT-emitted machine code has none, so route calls to JIT entries
+ * through this helper. */
+template <class F, class... Args>
+STANLI_NO_SANITIZE_FUNCTION inline decltype(auto) call_jit(F fn,
+                                                           Args&&... args) {
+  return fn(static_cast<Args&&>(args)...);
+}
+}  // namespace stanli
 #endif
 
 #endif

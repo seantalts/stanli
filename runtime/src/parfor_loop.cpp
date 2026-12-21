@@ -68,6 +68,8 @@ int auto_threads_per_chain(int concurrent_chains, int performance_cores) {
   (void)kMaxThreads;
   return 1;
 #else
+  if (stanli::cran_limit_cores())
+    performance_cores = std::min(performance_cores, 2);
   if (!thread_safe_build() || concurrent_chains < 1 ||
       concurrent_chains >= performance_cores)
     return 1;

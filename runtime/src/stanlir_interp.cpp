@@ -189,7 +189,7 @@ STANLI_ALIGN_FUNCTION_64 void dot_pullback(double* __restrict c,
                                            int64_t n, double seed) noexcept {
   if (n >= jit_tier1::kMinPullbackN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->dot_pullback(c, x, n, seed);
+      call_jit(k->dot_pullback, c, x, n, seed);
       return;
     }
   }
@@ -5739,7 +5739,8 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
 #define STANLI_RUN_DIRECT(entry, fn)                                           \
   do {                                                                         \
     if (direct_ && JitRunner::current(direct_)) {                              \
-      if (direct_.entry(&frame_, direct_.base) != 0) throw_failure();          \
+      if (stanli::call_jit(direct_.entry, &frame_, direct_.base) != 0)         \
+        throw_failure();                                                       \
     } else if (direct_) {                                                      \
       direct_ = JitDirect();                                                   \
       update_fast_grad();                                                      \
@@ -5816,7 +5817,7 @@ struct InterpRunner::FastGradState {
     const size_t n = s.n_scalar;
     for (size_t i = 0; i < n; ++i) vals[s.val_offs[i]] = q[i];
     zero_values(adj, s.adj_zero);
-    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+    if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
     if constexpr (Negate) {
       for (size_t i = 0; i < n; ++i) grad_out[i] = -adj[s.adj_offs[i]];
@@ -5862,7 +5863,7 @@ struct InterpRunner::FastGradState {
       q += p.len;
     }
     zero_values(s.adj, s.adj_zero);
-    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+    if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
     write_out<Negate>(s, lp_out, grad_out);
     return 0;
@@ -5881,12 +5882,12 @@ struct InterpRunner::FastGradState {
       copy_values(vals + p.off, q, p.len);
       q += p.len;
     }
-    if (s.fwd(s.frame, s.base) != 0) [[unlikely]]
+    if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
     zero_values(s.adj, s.adj_zero);
     s.frame->lp_adj = 1.0;
     s.frame->mode = 0;
-    if (s.bwd(s.frame, s.base) != 0) [[unlikely]]
+    if (stanli::call_jit(s.bwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
     write_out<Negate>(s, lp_out, grad_out);
     return 0;
@@ -6256,7 +6257,8 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
   if (native && direct_.jac) {
     // The entry loads the inputs and sets the tape, lp, lp_adj and mode.
     prepare_eval(0, false);
-    if (direct_.jac(&frame_, direct_.base, &io) != 0) throw_failure();
+    if (stanli::call_jit(direct_.jac, &frame_, direct_.base, &io) != 0)
+      throw_failure();
     frame_.reverse_ready = true;
     return;
   }
@@ -6265,7 +6267,8 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
     copy_values(vals_.data() + param_vals_[p].off, io.inputs[p],
                 param_vals_[p].len);
   if (native) {
-    if (direct_.fwd(&frame_, direct_.base) != 0) throw_failure();
+    if (stanli::call_jit(direct_.fwd, &frame_, direct_.base) != 0)
+      throw_failure();
   } else if (direct_) {
     // Installed before a fork: run() installs the code again, and direct_
     // takes its new entries.
@@ -6323,7 +6326,8 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
       frame_.mode = 0;
       if (r.off >= 0) adj[r.off + k] = 1.0;
       if (native) {
-        if (direct_.bwd(&frame_, direct_.base) != 0) throw_failure();
+        if (stanli::call_jit(direct_.bwd, &frame_, direct_.base) != 0)
+          throw_failure();
       } else {
         run_or_throw(ad_.bwd_fn);
       }
@@ -6475,7 +6479,7 @@ extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
     double* __restrict dst, const double* __restrict src, int64_t n) noexcept {
   if (n >= stanli::jit_tier1::kMinBulkAddN) {
     if (const auto* k = stanli::jit_tier1::dispatch()) {
-      k->bulk_add_adj(dst, src, n);
+      stanli::call_jit(k->bulk_add_adj, dst, src, n);
       return;
     }
   }

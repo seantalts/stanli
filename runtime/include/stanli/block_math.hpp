@@ -106,7 +106,7 @@ STANLI_BLOCK_NOINLINE inline void block_log(const double* in, double* out,
   }
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_log(in, out, nb);
+      call_jit(k->block_log, in, out, nb);
       return;
     }
   }
@@ -146,7 +146,7 @@ STANLI_BLOCK_NOINLINE inline void block_exp(const double* in, double* out,
   }
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_exp(in, out, nb);
+      call_jit(k->block_exp, in, out, nb);
       return;
     }
   }
@@ -186,7 +186,7 @@ STANLI_BLOCK_NOINLINE inline void block_log1p_unchecked(const double* in,
   }
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_log1p_unchecked(in, out, nb);
+      call_jit(k->block_log1p_unchecked, in, out, nb);
       return;
     }
   }
@@ -349,7 +349,8 @@ STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
   const double* tbl = stan_lgamma_int_table();
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_lgamma(in, out, nb, tbl, &detail::stan_lgamma_fallback);
+      call_jit(k->block_lgamma, in, out, nb, tbl,
+               &detail::stan_lgamma_fallback);
       return;
     }
   }
@@ -484,7 +485,8 @@ STANLI_BLOCK_NOINLINE inline void block_log1p_exp(const double* in, double* out,
   }
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_log1p_exp(in, out, nb, &detail::stan_log1p_exp_fallback);
+      call_jit(k->block_log1p_exp, in, out, nb,
+               &detail::stan_log1p_exp_fallback);
       return;
     }
   }
@@ -527,7 +529,8 @@ STANLI_BLOCK_NOINLINE inline void block_inv_logit(const double* in, double* out,
   }
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      k->block_inv_logit(in, out, nb, &detail::stan_inv_logit_fallback);
+      call_jit(k->block_inv_logit, in, out, nb,
+               &detail::stan_inv_logit_fallback);
       return;
     }
   }
@@ -558,11 +561,12 @@ STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
   if (nb >= jit_tier1::kMinBlockN) {
     if (const auto* k = jit_tier1::dispatch()) {
       if (in != out && detail::buffers_overlap(in, out, nb)) [[unlikely]] {
-        detail::run_unary_overlap(
-            in, out, nb,
-            [k](const double* s, double* d, int m) { k->block_erfc(s, d, m); });
+        detail::run_unary_overlap(in, out, nb,
+                                  [k](const double* s, double* d, int m) {
+                                    call_jit(k->block_erfc, s, d, m);
+                                  });
       } else {
-        k->block_erfc(in, out, nb);
+        call_jit(k->block_erfc, in, out, nb);
       }
       return;
     }

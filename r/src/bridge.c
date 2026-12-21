@@ -352,9 +352,15 @@ static SEXP load_failed(const char* msg) {
   return out;
 }
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(void (*)(void)) == sizeof(void*),
                "POSIX/Windows dynamic loading expects function and object "
                "pointers to have equal size");
+#else
+typedef char stanli_fn_ptr_size_check_[(sizeof(void (*)(void)) == sizeof(void*))
+                                           ? 1
+                                           : -1];
+#endif
 
 #define BIND_REQUIRED(name)                                                  \
   {                                                                          \
@@ -1689,6 +1695,8 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
 
   /* Return an ordinary chains-by-parameters R matrix. R owns columns, while
    * the C ABI owns chain-major rows, so transpose the memory layout here. */
+  if (n > INT_MAX || nchain > INT_MAX)
+    error("stanli: pathfinder_inits matrix dimension exceeds INT_MAX");
   SEXP out = PROTECT(allocMatrix(REALSXP, nchain, (int)n));
   for (int c = 0; c < nchain; ++c)
     for (int64_t j = 0; j < n; ++j)

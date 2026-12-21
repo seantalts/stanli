@@ -124,10 +124,12 @@ bool spin_until(const Ready& ready) {
 // has no part in the invariants. test_row_kernel walks every interleaving
 // of these steps for one caller and two workers over two runs.
 struct ParForTeam::Impl {
-  explicit Impl(int threads) : threads_(threads) {
+  explicit Impl(int threads)
+      : threads_(cran_limit_cores() && threads > 2 ? 2 : threads) {
     if (threads < 1)
       throw std::invalid_argument(
           "parallel team thread count must be positive");
+    threads = threads_;
     if (threads > 1 && !thread_safe_build())
       throw std::invalid_argument(
           "parallel team workers require a TLS-safe native build");

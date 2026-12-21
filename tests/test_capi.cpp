@@ -7805,6 +7805,19 @@ void test_cran_limit_cores_parser() {
   expect_true("limit cores 0", !stanli::cran_limit_cores_value("0"));
   expect_true("limit cores empty", !stanli::cran_limit_cores_value(""));
   expect_true("limit cores unset", !stanli::cran_limit_cores_value(nullptr));
+  const char* prev = std::getenv("_R_CHECK_LIMIT_CORES_");
+  const std::string saved = prev ? prev : "";
+  const bool had_prev = prev != nullptr;
+  test_setenv("_R_CHECK_LIMIT_CORES_", "true");
+  expect_true("auto_threads_per_chain(1) <= 2 under _R_CHECK_LIMIT_CORES_",
+              stanli_auto_threads_per_chain(1) <= 2);
+  expect_true("auto_threads_per_chain(2) == 1 under _R_CHECK_LIMIT_CORES_",
+              stanli_auto_threads_per_chain(2) == 1);
+  if (had_prev) {
+    test_setenv("_R_CHECK_LIMIT_CORES_", saved.c_str());
+  } else {
+    test_unsetenv("_R_CHECK_LIMIT_CORES_");
+  }
 }
 
 int main() {
