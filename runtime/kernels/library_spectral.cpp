@@ -12,6 +12,7 @@
 #include <stan/math/prim/fun/svd.hpp>
 
 #include <algorithm>
+#include <limits>
 
 namespace stanli {
 namespace {
@@ -51,6 +52,14 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
 void svd_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
   const MatD a = libdbl::in_mat(ctx, 0, m, n);
+  if (!a.allFinite()) {
+    // Eigen's JacobiSVD returns early on non-finite input without initializing
+    // matrixU()/matrixV(); fill deterministic NaNs instead of reading UB.
+    const int64_t k = std::min(m, n);
+    const int64_t total = m * k + k + n * k;
+    std::fill_n(ctx.out.data, total, std::numeric_limits<double>::quiet_NaN());
+    return;
+  }
   const auto parts = stan::math::svd(a);
   int64_t offset = 0;
   libdbl::store_out(ctx, offset, std::get<0>(parts));

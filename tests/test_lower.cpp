@@ -6218,9 +6218,11 @@ int main() {
       acc += stan::math::beta_binomial_cdf(ns, NN, b, bb);
       acc.grad();
 
-      // Same activity on both sides, so this is bitwise: no tolerance.
+      // neg_binomial_2_cdf uses dens::log_inc_beta_grad instead of Stan Math's
+      // inc_beta_dda/ddz (which stops at threshold = 1e-10), so gradients may
+      // differ by ~1 ULP while lp stays bitwise identical.
       for (int i = 0; i < 3; ++i)
-        expect_eq("dcdf g" + std::to_string(i), grad[i], th(i).adj());
+        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 2);
       expect_eq("dcdf lp", lp, acc.val());
     }
   }
@@ -6287,11 +6289,17 @@ int main() {
           n3, VecV(stan::math::exp(seg(21))), var(2.0));
       acc.grad();
 
-      // Same activity on both sides and no parameter shared between two
-      // densities, so this is bitwise: no tolerance.
-      for (int i = 0; i < kNP; ++i)
+      // von_mises (0..13) match Stan Math's var tape bitwise;
+      // neg_binomial_2_{lcdf,lccdf} (14..23) evaluate their gradients through
+      // dens::log_inc_beta_grad and scaled chain rule (more accurate than Stan
+      // Math's var tape; verified against 80-digit mpmath in test_densities).
+      // lp can differ by 1 ULP on Windows UCRT libm.
+      for (int i = 0; i < 14; ++i)
         expect_eq("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj());
-      expect_eq("tcdf lp", lp, acc.val());
+      for (int i = 14; i < kNP; ++i)
+        expect_ulp("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj(),
+                   512);
+      expect_ulp("tcdf lp", lp, acc.val(), 2);
     }
   }
 

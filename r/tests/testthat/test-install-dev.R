@@ -18,7 +18,7 @@ releases_json <- '[
 ]'
 
 # A cache under a temporary directory, and no STANLI_RUNTIME, so the user's
-# own runtime is never touched and the cache is what stanli_runtime_path()
+# own runtime is never touched and the cache is what stanli:::stanli_runtime_path()
 # finds. Returns the function that undoes it.
 use_temp_cache <- function() {
   root <- tempfile("stanli-cache-")
@@ -108,11 +108,11 @@ test_that("the pinned runtime is found first, then the dev one", {
   restore <- use_temp_cache()
   on.exit(restore(), add = TRUE)
   pinned <- file.path(stanli:::runtime_cache_dir(), stanli:::runtime_filename())
-  expect_identical(stanli_runtime_path(), pinned)
+  expect_identical(stanli:::stanli_runtime_path(), pinned)
   dev <- put_runtime("dev")
-  expect_identical(stanli_runtime_path(), dev)
+  expect_identical(stanli:::stanli_runtime_path(), dev)
   put_runtime(stanli:::stanli_runtime_release)
-  expect_identical(stanli_runtime_path(), pinned)
+  expect_identical(stanli:::stanli_runtime_path(), pinned)
 })
 
 # An archive holding a fake runtime large enough to pass the size check.
@@ -148,7 +148,7 @@ test_that("installing dev replaces the pinned runtime and records its tag", {
   expect_identical(dest, file.path(stanli:::runtime_cache_dir("dev"),
                                    stanli:::runtime_filename()))
   expect_false(file.exists(pinned))
-  expect_identical(stanli_runtime_path(), dest)
+  expect_identical(stanli:::stanli_runtime_path(), dest)
   expect_match(readLines(log), "/releases/download/dev-0123456789ab/")
 
   # The same commit again is already installed.
@@ -164,7 +164,7 @@ test_that("installing dev replaces the pinned runtime and records its tag", {
   # A release install then removes the dev runtime.
   stanli_install(quiet = TRUE)
   expect_false(dir.exists(stanli:::runtime_cache_dir("dev")))
-  expect_identical(stanli_runtime_path(),
+  expect_identical(stanli:::stanli_runtime_path(),
                    file.path(stanli:::runtime_cache_dir(),
                              stanli:::runtime_filename()))
 })

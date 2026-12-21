@@ -7,6 +7,27 @@
 //
 // Standard library only (no Eigen, Boost or Stan Math), like
 // block_math_prim.hpp.
+//
+// The erfc and lgamma algorithms/coefficients below are derived from Sun
+// Microsystems' FDLIBM (s_erf.c and e_lgamma_r.c). Verbatim notices:
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 #ifndef STANLI_BLOCK_MATH_SPECIAL_HPP
 #define STANLI_BLOCK_MATH_SPECIAL_HPP
 
@@ -221,6 +242,21 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_scalar(double x) noexcept {
     const Dd x2 = two_prod(x, x);
     return -kTwoOverSqrtPi * (ex * (1.0 - x2.lo));
   }
+}
+
+// erf(x) for every double: odd minimax polynomial for |x| < 1.25 (preserving
+// +-0.0 and subnormal linearity), 1 - erfc_far(|x|) for 1.25 <= |x| < 6.0,
+// copysign(1.0, x) for |x| >= 6.0 (including +-Inf), NaN passthrough.
+STANLI_BLOCK_ALWAYS_INLINE double erf_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  if (a < kErfNearMax) return erf_near_lane(x);
+  if (a < kErfOneMax) return std::copysign(1.0 - erfc_far(a), x);
+  return a == a ? std::copysign(1.0, x) : x;
+}
+
+// The slope of erf, +2/sqrt(pi) * exp(-x^2) = -erfc_slope(x), for every double.
+STANLI_BLOCK_ALWAYS_INLINE double erf_slope_lane(double x) noexcept {
+  return -erfc_slope_lane(x);
 }
 
 // lgamma for positive x, after fdlibm's e_lgamma_r.c with each branch made a

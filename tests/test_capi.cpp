@@ -9,6 +9,7 @@
 #include "env_helpers.hpp"
 
 #include <stanli/capi.h>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <array>
@@ -7754,6 +7755,71 @@ model {
   }
 }
 
+void test_n_stored_draws_overflow() {
+  const int imax = std::numeric_limits<int>::max();
+  stanli_sample_opts o;
+  stanli_sample_opts_init(&o);
+  o.chains = 1;
+  o.warmup = imax;
+  o.samples = imax;
+  o.thin = 2;
+  o.save_warmup = 1;
+  const int64_t expected_half = ((int64_t)imax - 1) / 2 + 1;
+  expect_true("n_stored_draws near INT_MAX thin=2 save_warmup=1",
+              stanli_n_stored_draws(&o) == 2 * expected_half);
+  o.save_warmup = 0;
+  expect_true("n_stored_draws near INT_MAX thin=2 save_warmup=0",
+              stanli_n_stored_draws(&o) == expected_half);
+  o.thin = imax;
+  o.save_warmup = 1;
+  expect_true("n_stored_draws near INT_MAX thin=INT_MAX save_warmup=1",
+              stanli_n_stored_draws(&o) == 2);
+  o.warmup = 0;
+  o.samples = 0;
+  expect_true("n_stored_draws zero draws thin=INT_MAX",
+              stanli_n_stored_draws(&o) == 0);
+
+  stanli_fixed_param_opts fo;
+  stanli_fixed_param_opts_init(&fo);
+  fo.samples = imax;
+  fo.thin = imax;
+  expect_true("fixed_param_n_draws INT_MAX/INT_MAX",
+              stanli_fixed_param_n_draws(&fo) == 1);
+  fo.thin = 2;
+  expect_true("fixed_param_n_draws INT_MAX/2",
+              stanli_fixed_param_n_draws(&fo) == expected_half);
+  fo.samples = 1;
+  fo.thin = imax;
+  expect_true("fixed_param_n_draws 1/INT_MAX",
+              stanli_fixed_param_n_draws(&fo) == 1);
+}
+
+void test_cran_limit_cores_parser() {
+  expect_true("limit cores true", stanli::cran_limit_cores_value("true"));
+  expect_true("limit cores TRUE", stanli::cran_limit_cores_value("TRUE"));
+  expect_true("limit cores 1", stanli::cran_limit_cores_value("1"));
+  expect_true("limit cores 2", stanli::cran_limit_cores_value("2"));
+  expect_true("limit cores warn", stanli::cran_limit_cores_value("warn"));
+  expect_true("limit cores false", !stanli::cran_limit_cores_value("false"));
+  expect_true("limit cores FALSE", !stanli::cran_limit_cores_value("FALSE"));
+  expect_true("limit cores 0", !stanli::cran_limit_cores_value("0"));
+  expect_true("limit cores empty", !stanli::cran_limit_cores_value(""));
+  expect_true("limit cores unset", !stanli::cran_limit_cores_value(nullptr));
+  const char* prev = std::getenv("_R_CHECK_LIMIT_CORES_");
+  const std::string saved = prev ? prev : "";
+  const bool had_prev = prev != nullptr;
+  test_setenv("_R_CHECK_LIMIT_CORES_", "true");
+  expect_true("auto_threads_per_chain(1) <= 2 under _R_CHECK_LIMIT_CORES_",
+              stanli_auto_threads_per_chain(1) <= 2);
+  expect_true("auto_threads_per_chain(2) == 1 under _R_CHECK_LIMIT_CORES_",
+              stanli_auto_threads_per_chain(2) == 1);
+  if (had_prev) {
+    test_setenv("_R_CHECK_LIMIT_CORES_", saved.c_str());
+  } else {
+    test_unsetenv("_R_CHECK_LIMIT_CORES_");
+  }
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -7867,6 +7933,8 @@ int main() {
   test_unconstrain_sizes();
   test_unconstrain_ternary();
   test_categorical_logit_glm_no_covariates();
+  test_n_stored_draws_overflow();
+  test_cran_limit_cores_parser();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;

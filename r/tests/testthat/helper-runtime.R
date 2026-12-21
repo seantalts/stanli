@@ -43,7 +43,7 @@ skip_if_no_subprocess <- function(...) {
 }
 
 skip_without_threads <- function() {
-  if (!stanli_thread_safe()) skip("runtime built without threads")
+  if (!stanli:::stanli_thread_safe()) skip("runtime built without threads")
 }
 
 es_model <- function() {

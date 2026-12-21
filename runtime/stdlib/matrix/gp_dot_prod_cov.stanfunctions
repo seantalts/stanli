@@ -1,0 +1,75 @@
+// gp_dot_prod_cov, after Stan Math's prim/fun/gp_dot_prod_cov.hpp.
+// Covers all four Stan Math overloads (square and cross, array[] real and
+// array[] vector).
+
+matrix gp_dot_prod_cov(array[] real x, real sigma) {
+  check_nonnegative("gp_dot_prod_cov", "sigma", sigma);
+  check_finite("gp_dot_prod_cov", "sigma", sigma);
+  check_finite_gp_real_idx("gp_dot_prod_cov", "x", x);
+  int n = size(x);
+  if (n == 0) return rep_matrix(0.0, 0, 0);
+  real sigma_sq = square(sigma);
+  vector[n] v = to_vector(x);
+  return sigma_sq + v * v';
+}
+
+matrix gp_dot_prod_cov(array[] real x1, array[] real x2, real sigma) {
+  check_nonnegative("gp_dot_prod_cov", "sigma", sigma);
+  check_finite("gp_dot_prod_cov", "sigma", sigma);
+  check_finite_gp_real_idx("gp_dot_prod_cov", "x1", x1);
+  check_finite_gp_real_idx("gp_dot_prod_cov", "x2", x2);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  real sigma_sq = square(sigma);
+  vector[n1] v1 = to_vector(x1);
+  vector[n2] v2 = to_vector(x2);
+  return sigma_sq + v1 * v2';
+}
+
+matrix gp_dot_prod_cov(array[] vector x, real sigma) {
+  check_not_nan("gp_dot_prod_cov", "sigma", sigma);
+  check_nonnegative("gp_dot_prod_cov", "sigma", sigma);
+  check_finite("gp_dot_prod_cov", "sigma", sigma);
+  check_not_nan_and_finite_gp_vec("gp_dot_prod_cov", "x", x);
+  int n = size(x);
+  if (n == 0) return rep_matrix(0.0, 0, 0);
+  int d = rows(x[1]);
+  real sigma_sq = square(sigma);
+  if (d == 0) return rep_matrix(sigma_sq, n, n);
+  matrix[d, n] X;
+  for (j in 1:n) {
+    check_size_match_gp("gp_dot_prod_cov", "x's row", d, "x's other row",
+                        rows(x[j]));
+    X[, j] = x[j];
+  }
+  matrix[n, n] cov = sigma_sq + crossprod(X);
+  for (j in 1:n) {
+    for (i in (j + 1):n) cov[j, i] = cov[i, j];
+  }
+  return cov;
+}
+
+matrix gp_dot_prod_cov(array[] vector x1, array[] vector x2, real sigma) {
+  check_nonnegative("gp_dot_prod_cov", "sigma", sigma);
+  check_finite("gp_dot_prod_cov", "sigma", sigma);
+  check_finite_gp_vec("gp_dot_prod_cov", "x1", x1);
+  check_finite_gp_vec("gp_dot_prod_cov", "x2", x2);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  for (j in 1:n2) {
+    for (i in 1:n1) {
+      check_size_match_gp("dot_product", "size of v1", rows(x1[i]),
+                          "size of v2", rows(x2[j]));
+    }
+  }
+  int d = rows(x1[1]);
+  real sigma_sq = square(sigma);
+  if (d == 0) return rep_matrix(sigma_sq, n1, n2);
+  matrix[d, n1] X1;
+  matrix[d, n2] X2;
+  for (j in 1:n1) X1[, j] = x1[j];
+  for (j in 1:n2) X2[, j] = x2[j];
+  return sigma_sq + X1' * X2;
+}

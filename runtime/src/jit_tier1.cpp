@@ -98,7 +98,8 @@ double cold_log1p_exp_fallback(double x) noexcept {
 
 // Trampoline for caller-supplied scalar fallback function pointers (veclift
 // IR takes compile-time-constant call targets).
-double call_fallback_unary(int64_t fp, double x) noexcept {
+VECLIFT_NO_SANITIZE_FUNCTION double call_fallback_unary(int64_t fp,
+                                                        double x) noexcept {
   using Fn = double (*)(double);
   const auto fn = reinterpret_cast<Fn>(static_cast<uintptr_t>(fp));
   return fn(x);

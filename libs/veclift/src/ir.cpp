@@ -96,6 +96,11 @@ bool op_legal(Op op, Type t, Type src) {
     case Op::Load:
     case Op::Store:
       return in({T::I32, T::I64, T::F64, T::F64V, T::I64V});
+    case Op::Load8Z:
+    case Op::Load16Z:
+    case Op::Store8:
+    case Op::Store16:
+      return t == T::I32;
     case Op::Alloca:
       return t == T::I64;
     case Op::Call:
@@ -112,6 +117,7 @@ bool op_legal(Op op, Type t, Type src) {
       return t == T::F64 && src == T::F64V;
     case Op::Vany:
     case Op::Vall:
+    case Op::Vmovemask:
       return t == T::I32 && src == T::MV;
     case Op::Br:
     case Op::BrCond:
@@ -288,6 +294,44 @@ Value Builder::load_idx(Type t, Value base, Value idx, int log2_scale,
   in.b = idx.id;
   return emit(in);
 }
+Value Builder::load8z(Value base, int32_t disp, MemTag tag) {
+  Inst in;
+  in.op = Op::Load8Z;
+  in.type = Type::I32;
+  in.aux2 = mem_tag_bits(tag);
+  in.a = base.id;
+  in.b = (uint32_t)disp;
+  return emit(in);
+}
+Value Builder::load8z_idx(Value base, Value idx, int log2_scale, MemTag tag) {
+  Inst in;
+  in.op = Op::Load8Z;
+  in.type = Type::I32;
+  in.aux = (uint8_t)log2_scale;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
+  in.a = base.id;
+  in.b = idx.id;
+  return emit(in);
+}
+Value Builder::load16z(Value base, int32_t disp, MemTag tag) {
+  Inst in;
+  in.op = Op::Load16Z;
+  in.type = Type::I32;
+  in.aux2 = mem_tag_bits(tag);
+  in.a = base.id;
+  in.b = (uint32_t)disp;
+  return emit(in);
+}
+Value Builder::load16z_idx(Value base, Value idx, int log2_scale, MemTag tag) {
+  Inst in;
+  in.op = Op::Load16Z;
+  in.type = Type::I32;
+  in.aux = (uint8_t)log2_scale;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
+  in.a = base.id;
+  in.b = idx.id;
+  return emit(in);
+}
 void Builder::store(Value v, Value base, int32_t disp, MemTag tag) {
   Inst in;
   in.op = Op::Store;
@@ -302,6 +346,50 @@ void Builder::store_idx(Value v, Value base, Value idx, int log2_scale,
                         MemTag tag) {
   Inst in;
   in.op = Op::Store;
+  in.type = type(v);
+  in.aux = (uint8_t)log2_scale;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
+  in.a = base.id;
+  in.b = idx.id;
+  in.c = v.id;
+  emit(in);
+}
+void Builder::store8(Value v, Value base, int32_t disp, MemTag tag) {
+  Inst in;
+  in.op = Op::Store8;
+  in.type = type(v);
+  in.aux2 = mem_tag_bits(tag);
+  in.a = base.id;
+  in.b = (uint32_t)disp;
+  in.c = v.id;
+  emit(in);
+}
+void Builder::store8_idx(Value v, Value base, Value idx, int log2_scale,
+                         MemTag tag) {
+  Inst in;
+  in.op = Op::Store8;
+  in.type = type(v);
+  in.aux = (uint8_t)log2_scale;
+  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
+  in.a = base.id;
+  in.b = idx.id;
+  in.c = v.id;
+  emit(in);
+}
+void Builder::store16(Value v, Value base, int32_t disp, MemTag tag) {
+  Inst in;
+  in.op = Op::Store16;
+  in.type = type(v);
+  in.aux2 = mem_tag_bits(tag);
+  in.a = base.id;
+  in.b = (uint32_t)disp;
+  in.c = v.id;
+  emit(in);
+}
+void Builder::store16_idx(Value v, Value base, Value idx, int log2_scale,
+                          MemTag tag) {
+  Inst in;
+  in.op = Op::Store16;
   in.type = type(v);
   in.aux = (uint8_t)log2_scale;
   in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
@@ -368,6 +456,7 @@ Value Builder::vselect(Value mask, Value a, Value b) {
 Value Builder::hadd(Value v) { return conv(Op::Vhadd, v, Type::F64); }
 Value Builder::any(Value m) { return conv(Op::Vany, m, Type::I32); }
 Value Builder::all(Value m) { return conv(Op::Vall, m, Type::I32); }
+Value Builder::movemask(Value m) { return conv(Op::Vmovemask, m, Type::I32); }
 
 void Builder::br(Block b, const std::vector<Value>& args) {
   Inst in;
@@ -554,7 +643,11 @@ int op_arity(Op op) {
     case Op::ConstF64:
     case Op::Alloca:
     case Op::Load:
+    case Op::Load8Z:
+    case Op::Load16Z:
     case Op::Store:
+    case Op::Store8:
+    case Op::Store16:
     case Op::Call:
     case Op::Br:
     case Op::BrCond:
@@ -661,9 +754,9 @@ bool verify(const Function& fn, std::string* err) {
           const int n = op_arity(in.op);
           ok = (n < 1 || in.a != kNone) && (n < 2 || in.b != kNone) &&
                (n < 3 || in.c != kNone);
-          if (in.op == Op::Load || in.op == Op::Store)
+          if (is_mem_op(in.op))
             ok = in.a != kNone && (!(in.aux2 & kMemIndexed) || in.b != kNone) &&
-                 (in.op == Op::Load || in.c != kNone);
+                 (is_load(in.op) || in.c != kNone);
           break;
         }
       }
@@ -778,6 +871,7 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Vhadd:
         case Op::Vany:
         case Op::Vall:
+        case Op::Vmovemask:
           src = T(in.a);
           if (in.op == Op::Vextract && in.aux >= fn.lanes)
             return fail(at() + "lane out of range");
@@ -788,15 +882,19 @@ bool verify(const Function& fn, std::string* err) {
             return fail(at() + "operand types or lane");
           break;
         case Op::Load:
+        case Op::Load8Z:
+        case Op::Load16Z:
         case Op::Store:
+        case Op::Store8:
+        case Op::Store16:
           if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
           if ((in.aux2 & kMemIndexed) && (T(in.b) != Type::I64 || in.aux > 3))
             return fail(at() + "index must be i64, scale 1/2/4/8");
           if (!(in.aux2 & kMemIndexed) && in.aux != 0)
             return fail(at() + "scale without an index");
-          if (in.op == Op::Store && (in.aux2 & kMemReadonly))
+          if (is_store(in.op) && (in.aux2 & kMemReadonly))
             return fail(at() + "readonly store");
-          if (in.op == Op::Store && T(in.c) != in.type)
+          if (is_store(in.op) && T(in.c) != in.type)
             return fail(at() + "stored type");
           break;
         case Op::Call: {
@@ -888,7 +986,7 @@ std::string dump(const Function& fn) {
     for (uint32_t v : bd.insts) {
       const Inst& in = fn.insts[v];
       s += "  ";
-      if (in.type != Type::Void && in.op != Op::Store) {
+      if (in.type != Type::Void && !is_store(in.op)) {
         val(v);
         s += ":";
         s += type_name(in.type);
@@ -906,9 +1004,13 @@ std::string dump(const Function& fn) {
           s += buf;
           break;
         case Op::Load:
+        case Op::Load8Z:
+        case Op::Load16Z:
         case Op::Store:
+        case Op::Store8:
+        case Op::Store16:
           s += " ";
-          if (in.op == Op::Store) {
+          if (is_store(in.op)) {
             s += type_name(in.type);
             s += " ";
             val(in.c);

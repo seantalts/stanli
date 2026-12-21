@@ -456,6 +456,292 @@ void test_error_messages() {
              "must match in size");
 }
 
+void test_gp_dot_prod_cov() {
+  using Var = stan::math::var;
+  using VarV = Eigen::Matrix<Var, -1, 1>;
+  using VarM = Eigen::Matrix<Var, -1, -1>;
+
+  const std::vector<double> rx1 = {-0.7, 0.4, 1.3};
+  const std::vector<double> rx2 = {0.2, -1.1};
+  const std::vector<Eigen::VectorXd> vx1d = {
+      (Eigen::VectorXd(2) << 0.1, -0.4).finished(),
+      (Eigen::VectorXd(2) << 1.3, 0.7).finished(),
+      (Eigen::VectorXd(2) << -0.6, 1.1).finished()};
+  const std::vector<Eigen::VectorXd> vx2d = {
+      (Eigen::VectorXd(2) << 0.4, 0.2).finished(),
+      (Eigen::VectorXd(2) << -0.9, -0.3).finished()};
+  Eigen::MatrixXd ws(3, 3), wc(3, 2);
+  ws << 1.0, 0.2, -0.1, 0.3, 0.8, 0.4, -0.2, 0.5, 1.1;
+  wc << 1.1, -0.4, 0.6, 1.3, -0.8, 0.5;
+  const double s0 = 1.25;
+
+  // All 4 overloads, all active/data combinations of (x1, [x2,] sigma).
+  for (int mask = 1; mask < 8; ++mask) {
+    const bool ax1 = (mask & 1) != 0;
+    const bool ax2 = (mask & 2) != 0;
+    const bool as = (mask & 4) != 0;
+
+    std::string td = "transformed data {";
+    if (!ax1) {
+      td += " array[3] real r1 = {-0.7, 0.4, 1.3};";
+      td +=
+          " array[3] vector[2] v1 = {[0.1, -0.4]', [1.3, 0.7]', [-0.6, 1.1]'};";
+    }
+    if (!ax2) {
+      td += " array[2] real r2 = {0.2, -1.1};";
+      td += " array[2] vector[2] v2 = {[0.4, 0.2]', [-0.9, -0.3]'};";
+    }
+    td +=
+        " matrix[3, 3] ws = [[1.0, 0.2, -0.1], [0.3, 0.8, 0.4], [-0.2, 0.5, "
+        "1.1]];"
+        " matrix[3, 2] wc = [[1.1, -0.4], [0.6, 1.3], [-0.8, 0.5]]; }\n";
+    std::string params = "parameters {";
+    if (ax1) params += " array[3] real r1; array[3] vector[2] v1;";
+    if (ax2) params += " array[2] real r2; array[2] vector[2] v2;";
+    if (as) params += " real<lower=0> sigma;";
+    params += " }\n";
+    const std::string s_arg = as ? "sigma" : "1.25";
+    const std::string src =
+        td + params +
+        "model {\n"
+        "  matrix[3, 3] Ks_r = gp_dot_prod_cov(r1, " +
+        s_arg +
+        ");\n"
+        "  matrix[3, 3] Ks_v = gp_dot_prod_cov(v1, " +
+        s_arg +
+        ");\n"
+        "  matrix[3, 2] Kc_r = gp_dot_prod_cov(r1, r2, " +
+        s_arg +
+        ");\n"
+        "  matrix[3, 2] Kc_v = gp_dot_prod_cov(v1, v2, " +
+        s_arg +
+        ");\n"
+        "  for (j in 1:3) for (i in (j + 1):3) {\n"
+        "    if (Ks_r[i, j] != Ks_r[j, i]) reject(\"Ks_r asymmetric\");\n"
+        "    if (Ks_v[i, j] != Ks_v[j, i]) reject(\"Ks_v asymmetric\");\n"
+        "  }\n"
+        "  target += sum(ws .* Ks_r) + sum(ws .* Ks_v)"
+        " + sum(wc .* Kc_r) + sum(wc .* Kc_v);\n"
+        "}\n";
+    std::vector<double> q;
+    if (ax1) {
+      for (double x : rx1) q.push_back(x);
+      for (const auto& v : vx1d) {
+        q.push_back(v(0));
+        q.push_back(v(1));
+      }
+    }
+    if (ax2) {
+      for (double x : rx2) q.push_back(x);
+      for (const auto& v : vx2d) {
+        q.push_back(v(0));
+        q.push_back(v(1));
+      }
+    }
+    if (as) q.push_back(std::log(s0));
+    const std::string tag = "gp_dp_mask_" + std::to_string(mask);
+    const Run r = eval_model(tag, src, "{}", q);
+
+    stan::math::nested_rev_autodiff nested;
+    std::vector<Var> vr1, vr2;
+    std::vector<VarV> vv1, vv2;
+    if (ax1) {
+      for (double x : rx1) vr1.emplace_back(x);
+      for (const auto& v : vx1d) vv1.emplace_back(v.cast<Var>());
+    }
+    if (ax2) {
+      for (double x : rx2) vr2.emplace_back(x);
+      for (const auto& v : vx2d) vv2.emplace_back(v.cast<Var>());
+    }
+    Var vs = s0;
+    const auto eval_obj = [&](const auto& p_r1, const auto& p_r2,
+                              const auto& p_v1, const auto& p_v2) {
+      VarM ksr = stan::math::gp_dot_prod_cov(p_r1, vs);
+      VarM ksv = stan::math::gp_dot_prod_cov(p_v1, vs);
+      VarM kcr = stan::math::gp_dot_prod_cov(p_r1, p_r2, vs);
+      VarM kcv = stan::math::gp_dot_prod_cov(p_v1, p_v2, vs);
+      return stan::math::sum(stan::math::elt_multiply(ws, ksr + ksv)) +
+             stan::math::sum(stan::math::elt_multiply(wc, kcr + kcv));
+    };
+    Var obj;
+    if (ax1 && ax2)
+      obj = eval_obj(vr1, vr2, vv1, vv2);
+    else if (ax1 && !ax2)
+      obj = eval_obj(vr1, rx2, vv1, vx2d);
+    else if (!ax1 && ax2)
+      obj = eval_obj(rx1, vr2, vx1d, vv2);
+    else
+      obj = eval_obj(rx1, rx2, vx1d, vx2d);
+    stan::math::grad(obj.vi_);
+    const double jac = as ? std::log(s0) : 0.0;
+    expect_close(tag + " lp", r.lp, obj.val() + jac);
+    size_t idx = 0;
+    if (ax1) {
+      for (int i = 0; i < 3; ++i)
+        expect_close(tag + " dr1", r.grad[idx++], vr1[i].adj());
+      for (int i = 0; i < 3; ++i)
+        for (int d = 0; d < 2; ++d)
+          expect_close(tag + " dv1", r.grad[idx++], vv1[i](d).adj());
+    }
+    if (ax2) {
+      for (int i = 0; i < 2; ++i)
+        expect_close(tag + " dr2", r.grad[idx++], vr2[i].adj());
+      for (int i = 0; i < 2; ++i)
+        for (int d = 0; d < 2; ++d)
+          expect_close(tag + " dv2", r.grad[idx++], vv2[i](d).adj());
+    }
+    if (as) expect_close(tag + " dsigma", r.grad[idx++], vs.adj() * s0 + 1.0);
+  }
+
+  // sigma == 0 is valid (check_nonnegative, not check_positive).
+  {
+    const std::string src = R"(
+      parameters { array[2] real x; array[2] vector[2] v; real sigma; }
+      model {
+        target += sum(gp_dot_prod_cov(x, sigma));
+        target += sum(gp_dot_prod_cov(x, x, sigma));
+        target += sum(gp_dot_prod_cov(v, sigma));
+        target += sum(gp_dot_prod_cov(v, v, sigma));
+      }
+    )";
+    const std::vector<double> q = {0.5, -1.2, 0.3, 0.7, -0.4, 0.8, 0.0};
+    const Run r = eval_model("gp_dp_sigma_zero", src, "{}", q);
+    stan::math::nested_rev_autodiff nested;
+    std::vector<Var> vx = {q[0], q[1]};
+    std::vector<VarV> vv = {(VarV(2) << q[2], q[3]).finished(),
+                            (VarV(2) << q[4], q[5]).finished()};
+    Var vs = 0.0;
+    Var obj = stan::math::sum(stan::math::gp_dot_prod_cov(vx, vs)) +
+              stan::math::sum(stan::math::gp_dot_prod_cov(vx, vx, vs)) +
+              stan::math::sum(stan::math::gp_dot_prod_cov(vv, vs)) +
+              stan::math::sum(stan::math::gp_dot_prod_cov(vv, vv, vs));
+    stan::math::grad(obj.vi_);
+    expect_close("gp_dp_sigma_zero lp", r.lp, obj.val());
+    expect_close("gp_dp_sigma_zero dx0", r.grad[0], vx[0].adj());
+    expect_close("gp_dp_sigma_zero dx1", r.grad[1], vx[1].adj());
+    for (int i = 0; i < 2; ++i)
+      for (int d = 0; d < 2; ++d)
+        expect_close("gp_dp_sigma_zero dv", r.grad[2 + i * 2 + d],
+                     vv[i](d).adj());
+    expect_close("gp_dp_sigma_zero dsigma", r.grad[6], 0.0);
+  }
+
+  // Empty arrays and zero-length vector elements.
+  {
+    const std::string src = R"(
+      transformed data {
+        array[0] real er0;
+        array[2] real er2 = {0.5, 1.5};
+        array[0] vector[2] ev0;
+        array[2] vector[2] ev2 = {[0.5, -1.0]', [1.5, 2.0]'};
+        array[2] vector[0] evd0;
+      }
+      parameters { real<lower=0> s; }
+      model {
+        target += sum(gp_dot_prod_cov(er0, s));
+        target += sum(gp_dot_prod_cov(er0, er2, s));
+        target += sum(gp_dot_prod_cov(er2, er0, s));
+        target += sum(gp_dot_prod_cov(ev0, s));
+        target += sum(gp_dot_prod_cov(ev0, ev2, s));
+        target += sum(gp_dot_prod_cov(ev2, ev0, s));
+        target += sum(gp_dot_prod_cov(evd0, s));
+        target += sum(gp_dot_prod_cov(evd0, evd0, s));
+      }
+    )";
+    const double s = 1.5;
+    const Run r = eval_model("gp_dp_empty", src, "{}", {std::log(s)});
+    // Two 2x2 matrices of sigma^2 from evd0 (8 entries total) + log Jacobian.
+    expect_close("gp_dp_empty lp", r.lp, 8.0 * s * s + std::log(s));
+    expect_close("gp_dp_empty ds", r.grad[0], 16.0 * s * s + 1.0);
+  }
+
+  // Domain errors matching Stan Math messages and check order.
+  expect_err("err_dp_neg_sigma_r",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0, 1.0}, -1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_dot_prod_cov: sigma is -1, but must be nonnegative!");
+  expect_err("err_dp_neg_sigma_rc",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0}, {1.0}, -1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_dot_prod_cov: sigma is -1, but must be nonnegative!");
+  expect_err(
+      "err_dp_neg_sigma_v",
+      "transformed data { array[1] vector[1] x = {[0.0]'}; } "
+      "parameters { real a; } model { target += sum(gp_dot_prod_cov(x, -1.0)); "
+      "a ~ std_normal(); }",
+      "{}", {0.0}, "gp_dot_prod_cov: sigma is -1, but must be nonnegative!");
+  expect_err("err_dp_neg_sigma_vc",
+             "transformed data { array[1] vector[1] x = {[0.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x, "
+             "x, -1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_dot_prod_cov: sigma is -1, but must be nonnegative!");
+  expect_err("err_dp_nan_sigma_r",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0, 1.0}, not_a_number())); a ~ "
+             "std_normal(); }",
+             "{}", {0.0},
+             "gp_dot_prod_cov: sigma is nan, but must be nonnegative!");
+  expect_err("err_dp_nan_sigma_v",
+             "transformed data { array[1] vector[1] x = {[0.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x, "
+             "not_a_number())); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_dot_prod_cov: sigma is nan, but must be not nan!");
+  expect_err("err_dp_inf_sigma",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0}, positive_infinity())); a ~ "
+             "std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: sigma is inf, but must be finite!");
+  expect_err("err_dp_inf_x_r",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0, positive_infinity()}, 1.0)); a ~ "
+             "std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x[2] is inf, but must be finite!");
+  expect_err("err_dp_nan_x2_r",
+             "parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov({0.0}, {not_a_number()}, 1.0)); a ~ "
+             "std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x2[1] is nan, but must be finite!");
+  expect_err("err_dp_nan_x_v",
+             "transformed data { array[1] vector[2] x = {[0.0, "
+             "not_a_number()]'}; } parameters { real a; } model { target += "
+             "sum(gp_dot_prod_cov(x, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x[2] is nan, but must be not nan!");
+  expect_err("err_dp_inf_x_v",
+             "transformed data { array[1] vector[2] x = {[0.0, "
+             "positive_infinity()]'}; } parameters { real a; } model { target "
+             "+= sum(gp_dot_prod_cov(x, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x[2] is inf, but must be finite!");
+  expect_err("err_dp_inf_x1_v",
+             "transformed data { array[1] vector[2] x1 = {[0.0, "
+             "positive_infinity()]'}; array[1] vector[2] x2 = {[0.0, 1.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x1, "
+             "x2, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x1[2] is inf, but must be finite!");
+  expect_err("err_dp_nan_x2_v",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[2] x2 = {[not_a_number(), 1.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x1, "
+             "x2, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x2[1] is nan, but must be finite!");
+  expect_err("err_dp_inf_empty_x2",
+             "transformed data { array[0] real x1; array[1] real x2 = "
+             "{positive_infinity()}; } parameters { real a; } model { target "
+             "+= sum(gp_dot_prod_cov(x1, x2, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0}, "gp_dot_prod_cov: x2[1] is inf, but must be finite!");
+  expect_err("err_dp_cross_vec_dim",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[3] x2 = {[0.0, 1.0, 2.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x1, "
+             "x2, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "dot_product: size of v1 (2) and size of v2 (3) must match in "
+             "size");
+}
+
 void test_ard_and_location_activity() {
   using Var = stan::math::var;
   using VarV = Eigen::Matrix<Var, -1, 1>;
@@ -556,5 +842,6 @@ int main() {
   test_active_coincident_and_activity_masks();
   test_ard_and_location_activity();
   test_error_messages();
+  test_gp_dot_prod_cov();
   return finish("test_stdlib_gp");
 }

@@ -140,44 +140,44 @@ test_that("sample_cstan translates initialization and sampling options", {
   init <- list(a=.2,sigma=.8)
   args <- list(model_code=code,chains=2,parallel_chains=2,iter_warmup=20,iter_sampling=40,
                seed=11,thin=3,save_warmup=TRUE,adapt_delta=.9,max_treedepth=8,refresh=0)
-  fit <- do.call(sample_cstan,c(args,list(init=init)))
+  fit <- do.call(stanli:::sample_cstan,c(args,list(init=init)))
   raw <- sample_model(stanli_model(code=code,seed=11),chains=2,parallel_chains=2,
     warmup=20,samples=40,seed=11,thin=3,save_warmup=TRUE,delta=.9,max_depth=8,
     refresh=0,init=unconstrain(stanli_model(code=code),init))
   expect_identical(fit$stanli_fit()$draws,raw$draws)
   expect_identical(fit$stanli_fit()$sampler,raw$sampler)
-  with_extra <- do.call(sample_cstan,c(args,list(init=c(init,list(transformed=123)))))
+  with_extra <- do.call(stanli:::sample_cstan,c(args,list(init=c(init,list(transformed=123)))))
   expect_identical(with_extra$draws(),fit$draws())
-  by_function <- do.call(sample_cstan,c(args,list(init=function(chain_id) init)))
-  by_chain <- do.call(sample_cstan,c(args,list(init=list(init,init))))
+  by_function <- do.call(stanli:::sample_cstan,c(args,list(init=function(chain_id) init)))
+  by_chain <- do.call(stanli:::sample_cstan,c(args,list(init=list(init,init))))
   expect_identical(by_function$draws(),fit$draws())
   expect_identical(by_chain$draws(),fit$draws())
   # a list may leave parameters out; they start at random, as in CmdStan
-  partial <- do.call(sample_cstan,c(args,list(init=list(a=.2))))
+  partial <- do.call(stanli:::sample_cstan,c(args,list(init=list(a=.2))))
   expect_identical(dim(partial$draws("a")),dim(fit$draws("a")))
-  expect_error(do.call(sample_cstan,c(args,list(init=list(init)))),"per chain")
+  expect_error(do.call(stanli:::sample_cstan,c(args,list(init=list(init)))),"per chain")
 })
 
 test_that("sample_cstan refuses unsupported options before preparing a model", {
-  expect_error(sample_cstan("invalid",threads_per_chain=0),"threads_per_chain")
-  expect_error(sample_cstan("invalid",chains=0),"chains")
-  expect_error(sample_cstan("invalid",iter_sampling=0),"iter_sampling")
-  expect_error(sample_cstan("invalid",thin=1.5),"thin")
-  expect_error(sample_cstan("invalid",adapt_delta=1),"adapt_delta")
-  expect_error(sample_cstan("invalid",init="inits.json"),"constrained")
-  expect_error(sample_cstan("invalid",init=-1),"nonnegative")
-  expect_error(sample_cstan("invalid",init=list(a=0),pathfinder_init=list()),"cannot be combined")
+  expect_error(stanli:::sample_cstan("invalid",threads_per_chain=0),"threads_per_chain")
+  expect_error(stanli:::sample_cstan("invalid",chains=0),"chains")
+  expect_error(stanli:::sample_cstan("invalid",iter_sampling=0),"iter_sampling")
+  expect_error(stanli:::sample_cstan("invalid",thin=1.5),"thin")
+  expect_error(stanli:::sample_cstan("invalid",adapt_delta=1),"adapt_delta")
+  expect_error(stanli:::sample_cstan("invalid",init="inits.json"),"constrained")
+  expect_error(stanli:::sample_cstan("invalid",init=-1),"nonnegative")
+  expect_error(stanli:::sample_cstan("invalid",init=list(a=0),pathfinder_init=list()),"cannot be combined")
 })
 
 test_that("zero-output models expose lp and diagnostics through native adapters", {
   skip_without_runtime()
-  fit <- sample_cstan("model { target += 0; }",chains=1,iter_warmup=0,
+  fit <- stanli:::sample_cstan("model { target += 0; }",chains=1,iter_warmup=0,
                       iter_sampling=5,seed=10,refresh=0,adapt_engaged=FALSE)
   expect_identical(posterior::variables(fit$draws()),"lp__")
   expect_equal(dim(fit$draws()),c(5,1,1))
   expect_equal(dim(fit$sampler_diagnostics()),c(5,1,6))
-  rfit <- as_rfit(fit$stanli_fit())
-  expect_equal(dim(extract(rfit,permuted=FALSE)),c(5,1,1))
+  rfit <- stanli:::as_rfit(fit$stanli_fit())
+  expect_equal(dim(stanli:::extract(rfit,permuted=FALSE)),c(5,1,1))
 })
 
 test_that("stored method delegates use the installed package implementation", {
@@ -190,7 +190,7 @@ test_that("stored method delegates use the installed package implementation", {
 
 test_that("inv_metric() and metadata() report the adapted sampler state", {
   skip_without_runtime()
-  fit <- sample_cstan("parameters { vector[2] x; } model { x ~ normal(0, [1, 3]'); }",
+  fit <- stanli:::sample_cstan("parameters { vector[2] x; } model { x ~ normal(0, [1, 3]'); }",
                       chains = 2, iter_warmup = 200, iter_sampling = 20,
                       seed = 4, refresh = 0)
   as_matrices <- fit$inv_metric()
@@ -216,7 +216,7 @@ test_that("inv_metric() and metadata() report the adapted sampler state", {
 test_that("cstanfit reports dense metrics as matrices and forwards the options", {
   skip_without_runtime()
   code <- "parameters { vector[2] x; } model { x ~ normal(0, [1, 3]'); }"
-  fit <- sample_cstan(code, chains = 2, iter_warmup = 200, iter_sampling = 20,
+  fit <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 200, iter_sampling = 20,
                       seed = 4, refresh = 0, metric = "dense_e")
   for (matrix in c(TRUE, FALSE)) {
     m <- fit$inv_metric(matrix = matrix)
@@ -224,7 +224,7 @@ test_that("cstanfit reports dense metrics as matrices and forwards the options",
     expect_identical(dim(m[[1]]), c(2L, 2L))
   }
   expect_identical(fit$metadata()$metric, "dense_e")
-  again <- sample_cstan(code, chains = 2, iter_warmup = 0, iter_sampling = 10,
+  again <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 0, iter_sampling = 10,
                         seed = 5, refresh = 0, metric = "dense_e",
                         inv_metric = fit$inv_metric(),
                         step_size = mean(fit$metadata()$step_size_adaptation),
@@ -263,7 +263,7 @@ test_that("metadata, timings and metrics carry the fit's chain ids", {
 
 test_that("sample_cstan prints the shared sampling warnings", {
   skip_without_runtime()
-  text <- paste(capture.output(invisible(sample_cstan(
+  text <- paste(capture.output(invisible(stanli:::sample_cstan(
     "parameters { real x; real y; } model { y ~ normal(0, 3); x ~ normal(0, exp(y / 2)); }",
     chains = 1, iter_warmup = 100, iter_sampling = 500, seed = 42,
     refresh = 1000))), collapse = "\n")
@@ -279,11 +279,11 @@ test_that("sample_cstan takes cmdstanr 1.0's other init spellings", {
     model { mu ~ normal(0, 1); v ~ normal(0, 1); tp.1 ~ normal(0, 1);
       tp.2 ~ normal(0, 1); }"
   # A number is a radius, as in cmdstanr; 0 starts every chain at zero.
-  zero <- sample_cstan(code, chains = 2, iter_warmup = 0, iter_sampling = 1,
+  zero <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 0, iter_sampling = 1,
                        adapt_engaged = FALSE, step_size = 1e-12, seed = 1,
                        refresh = 0, init = 0)
   expect_equal(unname(as.vector(zero$draws("mu"))), c(0, 0), tolerance = 1e-9)
-  fit <- sample_cstan(code, chains = 2, iter_warmup = 50, iter_sampling = 20,
+  fit <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 50, iter_sampling = 20,
                       seed = 2, refresh = 0)
   m <- stanli_model(code = code)
   # A draws object or an MCMC fit gives one draw per chain, all parameters.
@@ -299,7 +299,7 @@ test_that("sample_cstan takes cmdstanr 1.0's other init spellings", {
       expect_equal(as.vector(s$tp[[2]]),
                    c(pool[["tp:2[1]"]][row], pool[["tp:2[2]"]][row]))
     }
-    expect_s3_class(sample_cstan(code, chains = 2, iter_warmup = 5,
+    expect_s3_class(stanli:::sample_cstan(code, chains = 2, iter_warmup = 5,
                                  iter_sampling = 1, seed = 3, refresh = 0,
                                  init = source), "stanli_cstanfit")
   }

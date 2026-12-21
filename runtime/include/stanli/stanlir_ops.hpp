@@ -700,7 +700,7 @@ inline constexpr bool binary_block_pb_lane_call(BinaryOp op) {
               nullptr);
 }
 
-static_assert(STANLI_JIT_FN_COUNT == 12,
+static_assert(STANLI_JIT_FN_COUNT == 27,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

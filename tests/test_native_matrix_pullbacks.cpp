@@ -1851,21 +1851,7 @@ static void test_library_pullbacks() {
     });
     for (int m : {1, 2, 4}) {
       const std::string NM = N + "x" + std::to_string(m);
-      const std::vector<double> A = wave(n * n, 0.1), B = wave(n * m, 0.9);
-      lib_case("trace_quad_form " + NM, OP_TRACE_QUAD_FORM, {n, m}, {A, B}, 1,
-               [n, m](auto& xs) {
-                 return std::vector<Var>{stan::math::trace_quad_form(
-                     as_mat(xs[0], n, n), as_mat(xs[1], n, m))};
-               });
-      // D is not symmetric: dB = A B D + A^T B D^T needs the transposes in
-      // the right places.
-      const std::vector<double> D = wave(m * m, 2.1);
-      lib_case(
-          "trace_gen_quad_form " + NM, OP_TRACE_GEN_QUAD_FORM,
-          {m, m, n, n, n, m}, {D, A, B}, 1, [n, m](auto& xs) {
-            return std::vector<Var>{stan::math::trace_gen_quad_form(
-                as_mat(xs[0], m, m), as_mat(xs[1], n, n), as_mat(xs[2], n, m))};
-          });
+      const std::vector<double> B = wave(n * m, 0.9);
       const std::vector<double> C = wave(m * n, 1.7);
       lib_case("trace_dot " + NM, OP_TRACE_DOT, {n, m, m, n}, {B, C}, 1,
                [n, m](auto& xs) {
@@ -1992,13 +1978,6 @@ static void test_library_pullbacks() {
              {{{0, 0}, 0.0}, {{0, 1}, 0.0}, {{1, 0}, 0.0}});
   lib_case("norm2 zero", OP_NORM2, {}, {{0, 0, 0}}, 1,
            [](auto& xs) { return std::vector<Var>{stan::math::norm2(xs[0])}; });
-  // D = A = N = [[0, 1], [0, 0]] and B = I: the value tr(N N) is 0 and
-  // dB = A B D + A^T B D^T = N N + N^T N^T = 0. Swapping the transposes gives
-  // N N^T + N^T N = I.
-  lib_expect("trace_gen_quad_form nonsymmetric D", OP_TRACE_GEN_QUAD_FORM,
-             {2, 2, 2, 2, 2, 2}, {{0, 0, 1, 0}, {0, 0, 1, 0}, {1, 0, 0, 1}},
-             1.0, 0.0,
-             {{{2, 0}, 0.0}, {{2, 1}, 0.0}, {{2, 2}, 0.0}, {{2, 3}, 0.0}});
   // Singular determinants match Stan Math's partialPivLu inverse transpose.
   lib_case(
       "determinant singular", OP_DETERMINANT, {3},

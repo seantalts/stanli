@@ -42,9 +42,12 @@ from corpus_table import (FIXED_GRADIENT_COUNT, render_catalog_sections, render_
 REPO = pathlib.Path(__file__).resolve().parent.parent
 # The demo page carries headline numbers too, and its markers are HTML
 # comments, so the same substitution works there.
-TARGETS = [REPO / "README.md", REPO / "python" / "README.md",
-           REPO / "web" / "index.html", REPO / "tests" / "rethinking" / "README.md",
-           REPO / "docs" / "benchmarks.md", REPO / "TESTING.md"]
+TARGETS = [REPO / "README.md", REPO / "r" / "README.md",
+           REPO / "python" / "README.md", REPO / "web" / "index.html",
+           REPO / "tests" / "rethinking" / "README.md",
+           REPO / "docs" / "benchmarks.md", REPO / "docs" / "coverage.md",
+           REPO / "docs" / "how-it-works.md", REPO / "docs" / "install-size.md",
+           REPO / "runtime" / "stdlib" / "README.md", REPO / "TESTING.md"]
 MARK = re.compile(r"(<!--gen:([a-z_]+)-->)(.*?)(<!--/gen-->)", re.S)
 
 
@@ -145,6 +148,8 @@ def compute():
     worst = max(v["max_rel"] for v in verified.values())
     n_total = len(ver)
     lang_verified = sum(1 for v in lang.values() if v["status"] == "VERIFIED")
+    stdlib_dir = REPO / "runtime" / "stdlib"
+    stdlib_files = sum(1 for _ in stdlib_dir.rglob("*.stanfunctions")) if stdlib_dir.is_dir() else 0
 
     catalog, benchmark_rows, manifest = current_benchmark()
     vectorized = render_vectorized_sections()
@@ -187,6 +192,7 @@ def compute():
         "corpus_at_par": str(c_par),
         "corpus_total_median": f"{t_med:.0f}x" if t_med is not None else "unavailable",
         "corpus_total_geomean": f"{t_geo:.0f}x" if t_geo is not None else "unavailable",
+        "stdlib_files": str(stdlib_files),
     }
 
 

@@ -25,6 +25,14 @@ src/sundials/nvector/serial/nvector_serial.c ... SUNDIALS' serial N_Vector,
     Southern Methodist University. BSD 3-Clause.
     inst/licenses/sundials-LICENSE
 
+src/runtime/include/stanli/block_math_special.hpp,
+src/veclift/include/veclift/math_tables.hpp ... FDLIBM-derived special-function
+    algorithms and coefficients (s_erf.c, e_lgamma_r.c, e_log.c, s_log1p.c),
+    also used by block_math_prim.hpp, veclift/math.hpp, and fused_glm_math.hpp
+    Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+    Developed at SunPro / SunSoft, a Sun Microsystems, Inc. business.
+    inst/licenses/fdlibm-LICENSE.txt
+
 inst/js/stanc.js ... the stanc3 Stan compiler, compiled to JavaScript
     Copyright (c) Stan Developers and their Assignees. BSD 3-Clause.
-    inst/js/stanc.js.src names the stanc3 source revision it was built from.
+    inst/js/stanc.js.src names the stanc3 and stanli source revisions it was built from.

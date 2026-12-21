@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.44.0
+
+`0.44.0` delivers a broad wave of math, linear-algebra, and `runtime/stdlib` speedups
+— lifting the 404-model benchmark to **3.59x median** (**4.37x geomean**) faster
+gradients than CmdStan — alongside final CRAN submission hardening (30 zero-masking R
+exports, 608 staged Stan Math headers, strict Clang UBSan function-pointer compliance,
+process-wide 2-core CRAN cap, and WebAssembly/webR cross-link fixes).
+
+### Performance
+
+- **Stan stdlib migrations (`binomial_logit_glm`, `poisson_binomial`, `trace_quad_form`, `trace_gen_quad_form`):**
+  - Migrated all 8 `binomial_logit_glm_lpmf` overloads to `runtime/stdlib`, delivering
+    **4.3x** faster warm gradients on Apple silicon and **5.0x** on Linux x86-64 AVX2
+    (up to **7.4x** at `N = 5000, K = 10`) while deleting `144` lines of C++ kernel code.
+  - Migrated all 24 `poisson_binomial_{lpmf,lupmf,cdf,lcdf,lccdf}` overloads to
+    `runtime/stdlib` with mean-split tail symmetry and exact log-space fallback
+    (**7x–48x** faster warm gradients, `-241` lines of C++).
+  - Migrated `trace_quad_form` and `trace_gen_quad_form` to `runtime/stdlib`
+    (**1.03x–1.41x** faster, `-58` lines of C++) and optimized `log_softmax` with a
+    zero-copy contiguous fast path (**1.63x–1.73x** faster, preserving Neumaier
+    exactness at `±1e308`).
+- **SIMD block kernels for elementary math (`pow`, `expm1`, `sinh`, `cosh`, `tanh`, `sin`, `cos`, `tan`, `atan`, `asin`, `acos`, `atan2`, `erf`, `erfc`, `std_normal_lcdf`):**
+  - Vectorized `block_pow`, `block_expm1`, `block_sinh`, `block_cosh`, `block_tanh`,
+    `block_sin`, `block_cos`, `block_tan`, `block_atan`, `block_asin`, `block_acos`,
+    `block_atan2`, and `block_erf` (plus slope callouts) in `FOR_BLOCK` with freshly
+    generated minimax polynomials and exact `libm` fallbacks for special/large lanes
+    (**1.2x–2.8x** faster in `FOR_BLOCK` loops; `erf` **2.0x**, `exp_mod_normal_lcdf`
+    **1.8x**, `von_mises` **1.49x**, `cauchy_lcdf` **1.19x**; zero non-baseline
+    instructions on x86-64).
+  - Vectorized `std_normal_lcdf` / `ordered_probit` block evaluation and compacted mixed
+    `block_erfc` lanes (**1.2x–3.2x** faster on ARM64 NEON, with Cody Horner far-tail
+    evaluation).
+- **Blocked `veclift` BLAS `potrf`/`trsm` & Accelerate `dtrsm_`:**
+  - Register-tiled `veclift` `trsm` and left-looking blocked `potrf` (**1.15x–2.83x**
+    faster than Eigen across `N = 16..256` on Linux x86-64 AVX2, `ch14_m14_9` **1.20x**,
+    `ch14_m14_10` **1.19x**, `ch14_m14_11` **1.13x**); routed triangular solves through
+    Accelerate `dtrsm_` on macOS (**1.26x–2.21x** faster on `mdivide_{left,right}_tri_low`).
+- **Fast, higher-accuracy `inc_beta`, `gamma_inc`, and beta/binomial/negative-binomial CDF gradients:**
+  - Precomputed tanh-sinh quadrature tables and pure-`double` `log_inc_beta_grad`
+    across `inc_beta`, `beta_cdf`, `neg_binomial_{cdf,lcdf,lccdf}`, and
+    `neg_binomial_2_{cdf,lcdf,lccdf}` (**10.0x** faster `inc_beta`, **11.2x–12.8x**
+    faster `neg_binomial_{lcdf,lccdf}`, **1.5x–2.8x** faster `beta`/`neg_binomial_2`
+    CDFs, `cm_betadiscrete` **1.12x–1.19x** faster, and up to `10^15x` tighter accuracy
+    in deep tails).
+  - Tightened `gamma_inc_double` Kahan summation and 8-term Stirling approximation
+    (`105x–110x` tighter accuracy, `1.6x–37x` faster).
+  - Replaced `<boost/math/distributions/normal.hpp>` in `diagnose.cpp` with our
+    pure-`double` `inv_Phi` (`-73` transitive headers parsed).
+- **Refreshed 404-model corpus benchmarks:** Updated `README.md`, `docs/benchmarks.md`,
+  charts, and published corpus artifacts (**3.59x** median, **4.37x** geometric mean
+  faster gradients than CmdStan).
+
+### Correctness, Safety & R / CRAN Polish
+
+- **R API slim-down (44 → 30 exports, zero namespace masking):** Trimmed internal and
+  redundant helpers so loading `library(stanli)` produces zero masking overlaps across
+  `posterior`, `rstantools`, `rstan`, `tidyr`, `loo`, `bayesplot`, `tidybayes`,
+  `cmdstanr`, `bridgesampling`, and `brms`, while exporting `rstantools::log_lik` S3
+  methods and keeping `sample_walnuts`.
+- **CRAN UB, threading, portability & webR hardening:**
+  - Added `no_sanitize("function")` call wrappers (`veclift::call_entry`, `stanli::call_jit`)
+    for Clang UBSan `-fsanitize=function` compatibility, fixed `r/src/bridge.c` strict
+    aliasing and removed `R_FlushConsole()`, guarded `int`/`R_xlen_t` sizes, and enforced
+    a process-wide 2-core cap under `_R_CHECK_LIMIT_CORES_`.
+  - Fixed big-endian little-endian whitening manifest serialization, fixed Eigen
+    `JacobiSVD` uninitialized `U`/`V` UB on non-finite `svd` inputs, and hardened
+    Emscripten (`webR`) archive detection in `tools/cran/ldflags.R`.
+  - Added all 4 Stan Math overloads of `gp_dot_prod_cov` in `runtime/stdlib`, added
+    verbatim Sun Microsystems FDLIBM notices across headers and `inst/COPYRIGHTS`, and
+    synced `libs/veclift` with `seantalts/veclift@edcf47c`.
+
 ## 0.43.0
 
 `0.43.0` prepares the R package for CRAN submission, cuts the staged CRAN source package

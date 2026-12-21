@@ -1,52 +1,5 @@
-#' Sample with CmdStanR-style arguments
-#'
-#' Prepare and sample a Stan model with Stanli, returning [as_cstanfit()].
-#' This is a convenience interface; it does not install or call CmdStanR.
-#'
-#' @param model_code Stan program source.
-#' @param data Named list of model data.
-#' @param chains Number of chains.
-#' @param parallel_chains Maximum concurrent chains. Defaults to all chains, or
-#'   at most 2 when `_R_CHECK_LIMIT_CORES_` is set.
-#' @param threads_per_chain Threads per chain for eligible native `reduce_sum`
-#'   calls. The model is built for this count; see [stanli_model()]. Defaults
-#'   to 1.
-#' @param iter_warmup,iter_sampling Iterations per chain before thinning.
-#' @param seed Integer seed. If NULL, draw one from R's RNG.
-#' @param init Constrained parameter list, one list per chain, a
-#'   function returning a list (optionally accepting `chain_id`), a number,
-#'   a `posterior` draws object, a fit from `sample_cstan()`, or NULL for
-#'   random initialization, as in cmdstanr. A list may leave parameters out;
-#'   those start at random within `init_radius`, as in CmdStan. A number is
-#'   the radius of that draw, so 0 starts at zero on the unconstrained
-#'   scale. Draws, or a fit's draws, give each chain one draw, recycled when
-#'   there are fewer draws than chains and otherwise drawn without
-#'   replacement. Files and fits from the approximate methods are
-#'   unsupported. Extra non-parameter names (such as transformed parameters)
-#'   are ignored, as in CmdStanR.
-#' @param adapt_delta Target acceptance probability.
-#' @param max_treedepth Maximum NUTS tree depth.
-#' @param thin Retain every thin-th iteration, separately in warmup and sampling.
-#' @param save_warmup Retain warmup draws.
-#' @param refresh Progress interval; zero suppresses progress.
-#' @param show_messages `FALSE` drops the sampler's notices and the model's own
-#'   output during sampling; see [sample_model()].
-#' @param init_radius Radius for random initialization on the unconstrained scale.
-#' @param pathfinder_init Optional Pathfinder settings passed to [sample_model()].
-#' @param metric,inv_metric,step_size,adapt_engaged,adapt_metric Metric kind
-#'   (`"diag_e"`, `"dense_e"` or `"unit_e"`), starting inverse metric, initial
-#'   step size, whether adaptation is engaged and whether it adapts the metric,
-#'   passed to [sample_model()], which describes them. `inv_metric` may be one
-#'   vector or matrix, or a list with one per chain.
-#' @param include_paths Directories searched for Stan `#include` files; see
-#'   [stanli_model()].
-#' @param ... Reserved. Unsupported options produce an error.
-#' @return A native `stanli_cstanfit`.
-#' @details Model preparation uses the sampling seed, including RNG calls in
-#'   transformed data. C++ compiler options are not supported. Existing Stanli
-#'   models and unconstrained initial values can be
-#'   used through [sample_model()] followed by [as_cstanfit()].
-#' @export
+#' @keywords internal
+#' @noRd
 sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains = NULL,
                          iter_warmup = 1000, iter_sampling = 1000, seed = NULL,
                          init = NULL, adapt_delta = 0.8, max_treedepth = 10,

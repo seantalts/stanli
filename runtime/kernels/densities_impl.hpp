@@ -130,7 +130,6 @@ void bernoulli_logit_glm_fwd(KernelCtx&);
 void poisson_log_glm_fwd(KernelCtx&);
 void neg_binomial_2_log_glm_fwd(KernelCtx&);
 void normal_id_glm_fwd(KernelCtx&);
-void binomial_logit_glm_fwd(KernelCtx&);
 void normal_id_glm_bwd(KernelCtx&);
 int64_t normal_id_glm_scratch(const KernelShape&);
 }  // namespace dens

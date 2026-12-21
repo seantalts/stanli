@@ -136,7 +136,7 @@ test_that("sample_walnuts fits refuse NUTS-only operations", {
   fit <- walnuts_fit()
   expect_error(sample_more(fit), "sample_more\\(\\) needs a NUTS fit.*walnuts")
   expect_error(stanli_diagnose(fit), "needs a NUTS fit.*walnuts")
-  expect_error(get_sampler_params(fit), "needs a NUTS fit.*walnuts")
+  expect_error(stanli:::get_sampler_params(fit), "needs a NUTS fit.*walnuts")
 })
 
 test_that("sample_walnuts uses Pathfinder starts with the requested seed and chain id", {
@@ -215,12 +215,12 @@ test_that("sample_walnuts fits convert to draws and cmdstanr-style objects", {
   skip_without_runtime()
   skip_if_not_installed("posterior")
   fit <- walnuts_fit()
-  d <- as_draws_array(fit)
+  d <- posterior::as_draws_array(fit)
   expect_s3_class(d, "draws_array")
   expect_identical(posterior::variables(d), fit$columns)
   expect_identical(unname(posterior::niterations(d)), 200L)
   expect_identical(unname(posterior::nchains(d)), 2L)
-  expect_identical(posterior::variables(as_draws_array(fit, include_sampler = TRUE)),
+  expect_identical(posterior::variables(posterior::as_draws_array(fit, include_sampler = TRUE)),
                    c("lp__", "stepsize__", fit$columns))
 
   cs <- as_cstanfit(fit)

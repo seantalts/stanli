@@ -1914,7 +1914,7 @@ void test_cdfs() {
   std::mt19937_64 rng(99);
   auto check_cdf = [&](auto KTag, const char* name, uint16_t op,
                        const std::vector<std::pair<double, double>>& bounds,
-                       auto stan_fn) {
+                       auto stan_fn, double lp_rtol = 1e-13) {
     constexpr int K = decltype(KTag)::value;
     for (int n : {0, 1, 8, 65}) {
       for (int shape = 0; shape < (1 << K); ++shape) {
@@ -1936,8 +1936,11 @@ void test_cdfs() {
           const std::string tag =
               std::string(name) + " n=" + std::to_string(n) +
               " sh=" + std::to_string(shape) + " act=" + std::to_string(act);
-          check(same_call(got, want, act),
-                tag + " got=" + show(got) + " want=" + show(want));
+          const bool ok =
+              got.error == want.error &&
+              (!got.error.empty() ||
+               (close(got.lp, want.lp, lp_rtol) && same_grads(got, want, act)));
+          check(ok, tag + " got=" + show(got) + " want=" + show(want));
         }
       }
     }
@@ -1974,16 +1977,23 @@ void test_cdfs() {
             [](const auto& y, const auto& m, const auto& s, const auto& l) {
               return stan::math::exp_mod_normal_cdf(y, m, s, l);
             });
-  check_cdf(K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
-            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
-            [](const auto& y, const auto& m, const auto& s, const auto& l) {
-              return stan::math::exp_mod_normal_lcdf(y, m, s, l);
-            });
-  check_cdf(K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
-            {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
-            [](const auto& y, const auto& m, const auto& s, const auto& l) {
-              return stan::math::exp_mod_normal_lccdf(y, m, s, l);
-            });
+  // exp_mod_normal_{lcdf,lccdf} evaluate 1 + erf(x) in the negative tail
+  // (x ~ -5), amplifying the <= 2 ULP difference between block_erf and host
+  // libm std::erf (which itself reaches ~2.75 ULP on macOS) into ~1e-11 lp.
+  check_cdf(
+      K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
+      {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+      [](const auto& y, const auto& m, const auto& s, const auto& l) {
+        return stan::math::exp_mod_normal_lcdf(y, m, s, l);
+      },
+      1e-10);
+  check_cdf(
+      K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
+      {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
+      [](const auto& y, const auto& m, const auto& s, const auto& l) {
+        return stan::math::exp_mod_normal_lccdf(y, m, s, l);
+      },
+      1e-10);
   check_cdf(K2, "exponential_cdf", OP_EXPONENTIAL_CDF, {{0.1, 3.0}, {0.2, 2.0}},
             [](const auto& y, const auto& b) {
               return stan::math::exponential_cdf(y, b);

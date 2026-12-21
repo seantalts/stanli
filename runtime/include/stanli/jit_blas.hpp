@@ -78,6 +78,7 @@ const Thresholds& thresholds() noexcept;
 // Kernel dispatch predicates. Always return false when active() is false.
 bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
 bool use_cholesky(int64_t n) noexcept;
+bool use_tri_solve(int64_t n, int64_t k) noexcept;
 bool use_qr(int64_t m, int64_t n) noexcept;
 
 // ---- BLAS-3 / LAPACK entry points (column-major double) --------------------

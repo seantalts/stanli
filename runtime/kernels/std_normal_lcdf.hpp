@@ -3,15 +3,13 @@
 // Pure-double std_normal_lcdf value and derivative, for ordered_probit
 // (matrix_ordered.cpp). The same generator emits
 // runtime/stdlib/special/std_normal_lcdf.stanfunctions for every other
-// caller. ordered_probit stays in C++ because, measured on 2026-12-18,
-// the stdlib form ran its large-N gradients 1.7x slower (78 vs 136 us
-// for N = 2000) on macOS arm64.
-// Matches deps/math/stan/math/prim/prob/{std_normal,normal}_lcdf.hpp:
+// caller. Matches deps/math/stan/math/prim/prob/{std_normal,normal}_lcdf.hpp:
 // Cody (1969) far-tail value, piecewise degree-6 Taylor polynomials,
 // and Abramowitz & Stegun (1964) 7.1.26 derivative.
 #ifndef STANLI_KERNELS_STD_NORMAL_LCDF_HPP
 #define STANLI_KERNELS_STD_NORMAL_LCDF_HPP
 
+#include <stanli/block_math.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 
 #include <cmath>
@@ -19,31 +17,115 @@
 
 namespace stanli {
 
+// Cody (1969) rational approximation evaluated via Horner in inv_x2 = 1 / x2.
+// Avoids pow(s, 4/6/8/10) and 10 divisions with 0 ULP difference vs
+// direct form.
+STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_cody_body(
+    double scaled_y, double x2, double log_abs_s) noexcept {
+  const double inv_x2 = 1.0 / x2;
+  const double temp_p =
+      0.000658749161529837803157 +
+      inv_x2 *
+          (0.0160837851487422766278 +
+           inv_x2 * (0.125781726111229246204 +
+                     inv_x2 * (0.360344899949804439429 +
+                               inv_x2 * (0.305326634961232344035 +
+                                         inv_x2 * 0.0163153871373020978498))));
+  const double temp_q =
+      -0.00233520497626869185443 +
+      inv_x2 * (-0.0605183413124413191178 +
+                inv_x2 * (-0.527905102951428412248 +
+                          inv_x2 * (-1.87295284992346047209 +
+                                    inv_x2 * (-2.56852019228982242072 +
+                                              inv_x2 * (-1.0)))));
+  return -0.693147180559945309417232121458176568 +
+         block_math::log_normal(0.564189583547756286948079451560772586 +
+                                (temp_p / temp_q) * inv_x2) -
+         log_abs_s - x2;
+}
+
 // Cold far-tail Cody (1969) value for std_normal_lcdf (scaled_y <= -4.0).
-// Kept out of line so Clang under -fno-math-errno never speculates pow()/log()
-// on ordinary inputs (scaled_y > -4.0). Value branches match Stan Math
-// bit-for-bit; derivative polynomials use t2*t2 / t4*t2 rather than pow(t,4/6).
 [[gnu::noinline]] inline double std_normal_lcdf_far_tail_val(double scaled_y,
                                                              double x2) {
   static const double kLogMax = std::log(std::numeric_limits<double>::max());
-  if (10.0 * std::log(std::fabs(scaled_y)) < kLogMax) {
-    const double x4 = std::pow(scaled_y, 4);
-    const double x6 = std::pow(scaled_y, 6);
-    const double x8 = std::pow(scaled_y, 8);
-    const double x10 = std::pow(scaled_y, 10);
-    const double temp_p =
-        0.000658749161529837803157 + 0.0160837851487422766278 / x2 +
-        0.125781726111229246204 / x4 + 0.360344899949804439429 / x6 +
-        0.305326634961232344035 / x8 + 0.0163153871373020978498 / x10;
-    const double temp_q =
-        -0.00233520497626869185443 - 0.0605183413124413191178 / x2 -
-        0.527905102951428412248 / x4 - 1.87295284992346047209 / x6 -
-        2.56852019228982242072 / x8 - 1.0 / x10;
-    return stan::math::LOG_HALF +
-           std::log(stan::math::INV_SQRT_PI + (temp_p / temp_q) / x2) -
-           std::log(-scaled_y) - x2;
+  const double log_abs_s = std::log(std::fabs(scaled_y));
+  if (10.0 * log_abs_s < kLogMax) {
+    return std_normal_lcdf_cody_body(scaled_y, x2, log_abs_s);
   }
   return stan::math::negative_infinity();
+}
+
+// Branch-free A&S 7.1.26 derivative on the common range [-29, 0.1].
+STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_common_lane(
+    double scaled_y) noexcept {
+  const double t = 1.0 / (1.0 - 0.3275911 * scaled_y);
+  const double t2 = t * t;
+  const double t4 = t2 * t2;
+  return 1.12837916709551257389615890312154517 /
+         (0.254829592 * t - 0.284496736 * t2 + 1.421413741 * t2 * t -
+          1.453152027 * t4 + 1.061405429 * t4 * t);
+}
+
+// Branch-free cubic correction for scaled_y in [-29, -2.1).
+STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_cubic_lane(
+    double scaled_y, double x2) noexcept {
+  const double k0 = 0.0001263257217272 * x2 * scaled_y +
+                    0.0123586859488623 * x2 - 0.0860505264736028 * scaled_y -
+                    1.252783383752970;
+  const double k1 = 0.000471585349920831 * x2 * scaled_y +
+                    0.0296839305424034 * x2 + 0.207402143352332 * scaled_y +
+                    0.425316974683324;
+  const double k2 = -0.0006972280656443 * x2 * scaled_y +
+                    0.0068218494628567 * x2 + 0.0585761964460277 * scaled_y +
+                    0.1034397670201370;
+  const double k3 = -0.0018742199480885 * x2 * scaled_y -
+                    0.0097119598291202 * x2 - 0.0170137970924080 * scaled_y -
+                    0.0100428567412041;
+  return scaled_y < -17.0  ? k0
+         : scaled_y < -7.0 ? k1
+         : scaled_y < -3.9 ? k2
+                           : k3;
+}
+
+// Branch-free degree-6 Taylor lookup for scaled_y in (0.1, 2.9].
+// Table is ordered ascending by lower bound so the piece index is the sum
+// of threshold comparisons (zero mispredicted branches on random inputs).
+struct StdNormalLcdfTaylorPiece {
+  double c, c0, c1, c2, c3, c4, c5, c6;
+};
+inline constexpr StdNormalLcdfTaylorPiece kStdNormalLcdfTaylor[5] = {
+    {0.45, 0.6245634904, -0.9521866949, 0.3986215682, 0.04700850676,
+     -0.03478651979, -0.01772675404, 0.0006577254811},
+    {1.15, 0.1585747034, -0.3898677543, 0.3515963775, -0.09748053605,
+     -0.04347986191, 0.02182506378, 0.01074751427},
+    {1.85, 0.01849212058, -0.06876280470, 0.1099906382, -0.09274533184,
+     0.03543327418, 0.005644855518, -0.01111434424},
+    {2.3, 0.002846135439, -0.01310032351, 0.02732189391, -0.03326906904,
+     0.02482478940, -0.009883071924, -0.0002771362254},
+    {2.7, 0.0003849882382, -0.002079084702, 0.005229340880, -0.008029540137,
+     0.008232190507, -0.005692364250, 0.002399496363},
+};
+STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_taylor_lane(
+    double scaled_y) noexcept {
+  const int idx =
+      (scaled_y > 0.8) + (scaled_y > 1.5) + (scaled_y > 2.1) + (scaled_y > 2.5);
+  const StdNormalLcdfTaylorPiece& p = kStdNormalLcdfTaylor[idx];
+  const double t = scaled_y - p.c;
+  return p.c0 +
+         t * (p.c1 +
+              t * (p.c2 + t * (p.c3 + t * (p.c4 + t * (p.c5 + t * p.c6)))));
+}
+
+// Branch-free upper-tail derivative (scaled_y > 2.9, x2 <= 700.0).
+STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_upper_tail_dncdf_lane(
+    double scaled_y, double x2) noexcept {
+  const double t = 1.0 / (1.0 + 0.3275911 * scaled_y);
+  const double t2 = t * t;
+  const double t4 = t2 * t2;
+  const double exp_m_x2 = block_math::exp_normal(-x2);
+  return 0.564189583547756286948079451560772586 * exp_m_x2 /
+         (1.0 - exp_m_x2 * (0.254829592 - 0.284496736 * t + 1.421413741 * t2 -
+                            1.453152027 * t2 * t + 1.061405429 * t4));
 }
 
 // Cold upper-tail derivative w.r.t. scaled_y (scaled_y > 2.9). Out of line
@@ -82,29 +164,9 @@ inline double std_normal_lcdf_val_scaled(double scaled_y, double x2) {
 inline double std_normal_lcdf_dncdf_scaled(double scaled_y, double x2) {
   double dnlcdf;
   if (scaled_y <= 0.1 && scaled_y >= -29.0) {
-    const double t = 1.0 / (1.0 - 0.3275911 * scaled_y);
-    const double t2 = t * t;
-    const double t4 = t2 * t2;
-    dnlcdf = 2.0 * stan::math::INV_SQRT_PI /
-             (0.254829592 * t - 0.284496736 * t2 + 1.421413741 * t2 * t -
-              1.453152027 * t4 + 1.061405429 * t4 * t);
+    dnlcdf = std_normal_lcdf_dncdf_common_lane(scaled_y);
     if (scaled_y < -2.1) {
-      if (scaled_y < -17.0) {
-        dnlcdf += 0.0001263257217272 * x2 * scaled_y + 0.0123586859488623 * x2 -
-                  0.0860505264736028 * scaled_y - 1.252783383752970;
-      } else if (scaled_y < -7.0) {
-        dnlcdf += 0.000471585349920831 * x2 * scaled_y +
-                  0.0296839305424034 * x2 + 0.207402143352332 * scaled_y +
-                  0.425316974683324;
-      } else if (scaled_y < -3.9) {
-        dnlcdf += -0.0006972280656443 * x2 * scaled_y +
-                  0.0068218494628567 * x2 + 0.0585761964460277 * scaled_y +
-                  0.1034397670201370;
-      } else {
-        dnlcdf += -0.0018742199480885 * x2 * scaled_y -
-                  0.0097119598291202 * x2 - 0.0170137970924080 * scaled_y -
-                  0.0100428567412041;
-      }
+      dnlcdf += std_normal_lcdf_dncdf_cubic_lane(scaled_y, x2);
     }
   } else if (scaled_y > 2.9) {
     dnlcdf = std_normal_lcdf_upper_tail_dncdf(scaled_y, x2);
@@ -160,14 +222,201 @@ inline double std_normal_lcdf_dncdf_scaled(double scaled_y, double x2) {
 }
 
 inline double std_normal_lcdf_val_deriv(double x, double* deriv) {
-  const double scaled_y = x * stan::math::INV_SQRT_TWO;
+  const double scaled_y = x * 0.707106781186547524400844362104849039;
   const double x2 = scaled_y * scaled_y;
   const double val = std_normal_lcdf_val_scaled(scaled_y, x2);
   if (deriv) {
-    *deriv =
-        std_normal_lcdf_dncdf_scaled(scaled_y, x2) * stan::math::INV_SQRT_TWO;
+    *deriv = std_normal_lcdf_dncdf_scaled(scaled_y, x2) *
+             0.707106781186547524400844362104849039;
   }
   return val;
+}
+
+// SIMD-vectorized block evaluation of std_normal_lcdf(x[0..nb)) and optional
+// derivative w.r.t. x. Uses block_erfc + portable SIMD lanes; falls back to
+// scalar only on extreme overflow/NaN/rare piecewise lanes.
+inline void std_normal_lcdf_val_deriv_block(const double* x, double* val,
+                                            double* deriv, int nb) noexcept {
+  if constexpr (!block_math::kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i)
+      val[i] = std_normal_lcdf_val_deriv(x[i], deriv ? deriv + i : nullptr);
+    return;
+  }
+  if (nb < 8) {
+    for (int i = 0; i < nb; ++i)
+      val[i] = std_normal_lcdf_val_deriv(x[i], deriv ? deriv + i : nullptr);
+    return;
+  }
+  constexpr int kB = block_math::kB;
+  alignas(64) double s[kB];
+  alignas(64) double e[kB];
+  alignas(64) double near_x[kB], near_y[kB], far_x[kB], far_y[kB];
+  alignas(64) double vn_x[kB], vn_y[kB], vp_x[kB], vp_y[kB];
+  alignas(64) double dc_x[kB], dc_y[kB], dt_x[kB];
+  alignas(64) uint8_t vn_i[kB], vp_i[kB], dc_i[kB], dt_i[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    int any_body = 0, any_far = 0, any_extreme = 0;
+    int all_upper_ok = 1;
+    for (int i = 0; i < m; ++i) {
+      const double si = x[off + i] * 0.707106781186547524400844362104849039;
+      s[i] = si;
+      const bool is_body = si > -4.0;
+      any_body |= is_body ? 1 : 0;
+      any_far |= is_body ? 0 : 1;
+      any_extreme |= (!is_body && !(si > -6.6e30)) ? 1 : 0;
+      all_upper_ok &= (si > 2.9 && si * si <= 700.0) ? 1 : 0;
+    }
+    if (any_body) {
+      if constexpr (block_math::kBlockErfcLanes) {
+        int nn = 0, nf = 0;
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          const double ai = (si > -4.0) ? std::fabs(si) : 0.0;
+          if (ai < block_math::kErfcNearMax)
+            near_x[nn++] = ai;
+          else
+            far_x[nf++] = ai;
+        }
+        if (nn) {
+          STANLI_LANES
+          for (int i = 0; i < nn; ++i)
+            near_y[i] = block_math::erfc_near(near_x[i]);
+        }
+        if (nf) {
+          STANLI_LANES
+          for (int i = 0; i < nf; ++i)
+            far_y[i] = block_math::erfc_far(far_x[i]);
+        }
+        if (!nf) {
+          for (int i = 0; i < m; ++i) e[i] = near_y[i];
+        } else if (!nn) {
+          for (int i = 0; i < m; ++i) e[i] = far_y[i];
+        } else {
+          int kn = 0, kf = 0;
+          for (int i = 0; i < m; ++i) {
+            const double si = s[i];
+            const double ai = (si > -4.0) ? std::fabs(si) : 0.0;
+            e[i] = (ai < block_math::kErfcNearMax) ? near_y[kn++] : far_y[kf++];
+          }
+        }
+      } else {
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          near_x[i] = (si > -4.0) ? std::fabs(si) : 0.0;
+        }
+        block_math::block_erfc(near_x, e, m);
+      }
+      int n_vn = 0, n_vp = 0;
+      for (int i = 0; i < m; ++i) {
+        const double si = s[i];
+        if (si > 0.0) {
+          vp_x[n_vp] = -0.5 * e[i];
+          vp_i[n_vp++] = static_cast<uint8_t>(i);
+        } else if (si > -4.0) {
+          vn_x[n_vn] = e[i];
+          vn_i[n_vn++] = static_cast<uint8_t>(i);
+        }
+      }
+      if (n_vn) {
+        if (n_vn == m) {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i)
+            val[off + i] = block_math::log_normal(vn_x[i]) +
+                           -0.693147180559945309417232121458176568;
+        } else {
+          STANLI_LANES
+          for (int i = 0; i < n_vn; ++i)
+            vn_y[i] = block_math::log_normal(vn_x[i]) +
+                      -0.693147180559945309417232121458176568;
+          for (int i = 0; i < n_vn; ++i) val[off + vn_i[i]] = vn_y[i];
+        }
+      }
+      if (n_vp) {
+        STANLI_LANES
+        for (int i = 0; i < n_vp; ++i) {
+          const double p = vp_x[i];
+          const double u = 1.0 + p;
+          const double v_big = block_math::log_normal(u) + (p - (u - 1.0)) / u;
+          vp_y[i] = (p > -0.0625) ? block_math::log1p_tiny(p) : v_big;
+        }
+        for (int i = 0; i < n_vp; ++i) val[off + vp_i[i]] = vp_y[i];
+      }
+    }
+    if (any_far) {
+      if (!any_extreme && !any_body) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          const double x2 = si * si;
+          val[off + i] =
+              std_normal_lcdf_cody_body(si, x2, block_math::log_normal(-si));
+        }
+      } else {
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          if (!(si > -4.0))
+            val[off + i] = std_normal_lcdf_far_tail_val(si, si * si);
+        }
+      }
+    }
+    if (deriv) {
+      if (all_upper_ok) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          deriv[off + i] = std_normal_lcdf_upper_tail_dncdf_lane(si, si * si) *
+                           0.707106781186547524400844362104849039;
+        }
+      } else {
+        int n_dc = 0, n_dt = 0, any_corr = 0, any_tail_d = 0;
+        for (int i = 0; i < m; ++i) {
+          const double si = s[i];
+          if (si <= 0.1 && si >= -29.0) {
+            dc_x[n_dc] = si;
+            dc_i[n_dc++] = static_cast<uint8_t>(i);
+            any_corr |= (si < -2.1) ? 1 : 0;
+          } else if (si > 0.1 && si <= 2.9) {
+            dt_x[n_dt] = si;
+            dt_i[n_dt++] = static_cast<uint8_t>(i);
+          } else {
+            any_tail_d = 1;
+          }
+        }
+        if (n_dc) {
+          if (!any_corr) {
+            STANLI_LANES
+            for (int i = 0; i < n_dc; ++i)
+              dc_y[i] = std_normal_lcdf_dncdf_common_lane(dc_x[i]) *
+                        0.707106781186547524400844362104849039;
+          } else {
+            STANLI_LANES
+            for (int i = 0; i < n_dc; ++i) {
+              const double si = dc_x[i];
+              const double d0 = std_normal_lcdf_dncdf_common_lane(si);
+              const double c = std_normal_lcdf_dncdf_cubic_lane(si, si * si);
+              dc_y[i] = (d0 + (si < -2.1 ? c : 0.0)) *
+                        0.707106781186547524400844362104849039;
+            }
+          }
+          for (int i = 0; i < n_dc; ++i) deriv[off + dc_i[i]] = dc_y[i];
+        }
+        if (n_dt) {
+          for (int i = 0; i < n_dt; ++i)
+            deriv[off + dt_i[i]] = std_normal_lcdf_dncdf_taylor_lane(dt_x[i]) *
+                                   0.707106781186547524400844362104849039;
+        }
+        if (any_tail_d) {
+          for (int i = 0; i < m; ++i) {
+            const double si = s[i];
+            if (!(si >= -29.0 && si <= 2.9))
+              deriv[off + i] = std_normal_lcdf_dncdf_scaled(si, si * si) *
+                               0.707106781186547524400844362104849039;
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace stanli

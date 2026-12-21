@@ -1,44 +1,8 @@
 # A native, RStan-shaped view of a fit. It owns its class and methods; it does
 # not register RStan's S4 classes or require that package to be installed.
 
-#' Native R fit interface
-#'
-#' Give a Stanli fit an RStan-style summary and extraction interface without
-#' loading RStan. The arrays, live model, and ecosystem integrations are kept.
-#' Existing `stanli_fit` summary behavior is unchanged until explicitly converted.
-#'
-#' @param x,object A `stanli_fit` or `stanli_rfit`.
-#' @param pars Parameter names or indexed element names. Defaults to all outputs,
-#'   including `lp__`. Base names select the complete vector or array.
-#' @param permuted Merge post-warmup chains using stored per-chain permutations.
-#' @param inc_warmup Include saved warmup. Ignored for permuted extraction.
-#' @param include Select `pars` when TRUE, or exclude them when FALSE.
-#' @param probs Quantile probabilities.
-#' @param ... Reserved; unsupported arguments produce an error.
-#' @details `extract()` returns a named list of draw-first arrays when permuted,
-#'   or an iteration-by-chain-by-parameter array otherwise. `as_rfit()` creates
-#'   per-chain permutations from the fit's `seed`, so permuted extraction is the
-#'   same in every session; neither it nor extraction reads or changes R's
-#'   random stream.
-#'   All parameters share the same permutations, preserving joint draws.
-#'
-#'   `summary()` returns `summary` and `c_summary` matrices/arrays in RStan's
-#'   layout. `n_eff` and `Rhat` use posterior's basic ESS and split R-hat;
-#'   these are distinct from Stanli's usual bulk ESS and rank-normalized R-hat.
-#'   posterior's ESS algorithm also differs from RStan's legacy ESS estimator,
-#'   so `n_eff` and `se_mean` are not numerically identical to RStan's summary.
-#'   Summary requires optional posterior but no native runtime. Sampler and
-#'   timing extraction require neither posterior nor a native runtime.
-#'
-#'   This is a native S3 class, not an RStan S4 object. Calls explicitly written
-#'   as `rstan::extract()` still require RStan. Use `stanli::extract()` instead.
-#'   Packages inspecting RStan slots or requiring its C++ instance need an
-#'   integration or the optional [as_stanfit()] conversion. The live model pointer
-#'   does not survive serialization; stored-draw operations do.
-#' @return `as_rfit()` returns a `stanli_rfit` inheriting from `stanli_fit`.
-#'   `get_sampler_params()` returns one matrix per chain, excluding `lp__`.
-#'   `get_elapsed_time()` returns a chain-by-phase matrix in seconds.
-#' @export
+#' @keywords internal
+#' @noRd
 as_rfit <- function(x) {
   if (inherits(x, "stanli_rfit")) return(x)
   if (!inherits(x, "stanli_fit")) stop("x must be a stanli_fit", call. = FALSE)
@@ -82,8 +46,8 @@ rfit_variables <- function(variables, columns, pars, include = TRUE,
   }
 }
 
-#' @rdname as_rfit
-#' @export
+#' @keywords internal
+#' @noRd
 extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
                     include = TRUE, ...) {
   if (length(list(...))) stop("unsupported extract arguments", call. = FALSE)
@@ -127,7 +91,13 @@ extract <- function(object, pars = NULL, permuted = TRUE, inc_warmup = FALSE,
   out
 }
 
-#' @rdname as_rfit
+#' Summary method for internal `stanli_rfit` objects
+#' @param object A `stanli_rfit`.
+#' @param pars Parameter names or indexed element names.
+#' @param probs Quantile probabilities.
+#' @param ... Reserved; unsupported arguments produce an error.
+#' @return A list with `summary` and `c_summary`.
+#' @keywords internal
 #' @export
 summary.stanli_rfit <- function(object, pars = NULL,
                                 probs = c(0.025, 0.25, 0.5, 0.75, 0.975), ...) {
@@ -177,8 +147,8 @@ summary.stanli_rfit <- function(object, pars = NULL,
   list(summary = result, c_summary = chain_result)
 }
 
-#' @rdname as_rfit
-#' @export
+#' @keywords internal
+#' @noRd
 get_sampler_params <- function(object, inc_warmup = TRUE) {
   check_flag(inc_warmup, "inc_warmup")
   require_nuts_fit(object, "get_sampler_params()")
@@ -190,8 +160,8 @@ get_sampler_params <- function(object, inc_warmup = TRUE) {
   })
 }
 
-#' @rdname as_rfit
-#' @export
+#' @keywords internal
+#' @noRd
 get_elapsed_time <- function(object) {
   out <- cbind(warmup = object$report$warmup_seconds,
                sample = object$report$sampling_seconds)

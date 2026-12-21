@@ -517,8 +517,8 @@ void oprobit_fwd(KernelCtx& ctx) {
         xs[m++] = cut[outcome - 2] - location;
       }
     }
-    for (int64_t k = 0; k < m; ++k)
-      vs[k] = std_normal_lcdf_val_deriv(xs[k], need_grad ? ds + k : nullptr);
+    std_normal_lcdf_val_deriv_block(xs, vs, need_grad ? ds : nullptr,
+                                    static_cast<int>(m));
     m = 0;
     for (int64_t i = i0; i < i1; ++i) {
       double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;
@@ -529,11 +529,20 @@ void oprobit_fwd(KernelCtx& ctx) {
         ++m;
         continue;
       }
-      const double upper = vs[m], lower = vs[m + 1];
+      double upper = vs[m], lower = vs[m + 1];
+      double d_upper = state ? ds[m] : 0.0;
+      double d_lower = state ? ds[m + 1] : 0.0;
+      if (upper - lower < 1e-8 && xs[m] > xs[m + 1]) [[unlikely]] {
+        // Preserve accurate interval log-probability/gradients when closely
+        // spaced cutpoints suffer cancellation after block rounding.
+        upper = std_normal_lcdf_val_deriv(xs[m], state ? &d_upper : nullptr);
+        lower =
+            std_normal_lcdf_val_deriv(xs[m + 1], state ? &d_lower : nullptr);
+      }
       value += stan::math::log_diff_exp(upper, lower);
       if (state) {
-        state[0] = ds[m];
-        state[1] = ds[m + 1];
+        state[0] = d_upper;
+        state[1] = d_lower;
         state[2] = std::expm1(lower - upper);
         state[3] = std::expm1(upper - lower);
       }

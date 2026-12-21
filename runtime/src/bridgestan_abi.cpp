@@ -233,9 +233,11 @@ namespace stanli {
 
 namespace {
 
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "the whitening manifest stores little-endian bytes"
-#endif
+uint64_t get_le_u64(const unsigned char* at) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(at[i]) << (8 * i);
+  return v;
+}
 
 std::string base64_decode(const std::string& text, const char* field) {
   auto value = [](unsigned char c) -> int {
@@ -290,8 +292,19 @@ std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
   if (bytes.size() % sizeof(T) != 0)
     throw std::runtime_error(std::string("whiten.") + field +
                              " is not a whole number of 8-byte values");
+  static_assert(sizeof(T) == 8, "whitening manifest expects 8-byte elements");
   std::vector<T> out(bytes.size() / sizeof(T));
-  if (!out.empty()) std::memcpy(out.data(), bytes.data(), bytes.size());
+  if (!out.empty()) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+    const auto* src = reinterpret_cast<const unsigned char*>(bytes.data());
+    for (size_t i = 0; i < out.size(); ++i) {
+      const uint64_t bits = get_le_u64(src + i * sizeof(T));
+      std::memcpy(&out[i], &bits, sizeof(T));
+    }
+#else
+    std::memcpy(out.data(), bytes.data(), bytes.size());
+#endif
+  }
   return out;
 }
 

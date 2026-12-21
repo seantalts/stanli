@@ -21,8 +21,6 @@
 #include <stan/math/prim/fun/norm2.hpp>
 #include <stan/math/prim/fun/quantile.hpp>
 #include <stan/math/prim/fun/trace_dot.hpp>
-#include <stan/math/prim/fun/trace_gen_quad_form.hpp>
-#include <stan/math/prim/fun/trace_quad_form.hpp>
 #include <stan/math/prim/prob/hmm_hidden_state_prob.hpp>
 
 namespace stanli {
@@ -125,57 +123,6 @@ void chol2inv_bwd(KernelCtx& ctx) {
         Mt, product_without_zero_terms(product_without_zero_terms(M, S), Mt));
   }
   MapMat<double>(ctx.in_adj[0].data, n, n).triangularView<Eigen::Lower>() -= dL;
-}
-
-void trace_quad_form_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0], m = ctx.idata[1];
-  ctx.out.data[0] = stan::math::trace_quad_form(CMapMat(ctx.in[0].data, n, n),
-                                                CMapMat(ctx.in[1].data, n, m));
-}
-void trace_quad_form_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0], m = ctx.idata[1];
-  if (n == 0 || m == 0) return;
-  const double w = ctx.out_adj;
-  const CMapMat A(ctx.in[0].data, n, n);
-  const CMapMat B(ctx.in[1].data, n, m);
-  if (ctx.in_adj[0].data)
-    MapMat<double>(ctx.in_adj[0].data, n, n) += w * (B * B.transpose());
-  if (ctx.in_adj[1].data)
-    MapMat<double>(ctx.in_adj[1].data, n, m) += w * ((A + A.transpose()) * B);
-}
-
-void trace_gen_quad_form_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] = stan::math::trace_gen_quad_form(
-      CMapMat(ctx.in[0].data, ctx.idata[0], ctx.idata[1]),
-      CMapMat(ctx.in[1].data, ctx.idata[2], ctx.idata[3]),
-      CMapMat(ctx.in[2].data, ctx.idata[4], ctx.idata[5]));
-}
-void trace_gen_quad_form_bwd(KernelCtx& ctx) {
-  const int64_t dr = ctx.idata[0], dc = ctx.idata[1];
-  const int64_t ar = ctx.idata[2], ac = ctx.idata[3];
-  const int64_t br = ctx.idata[4], bc = ctx.idata[5];
-  if (dr == 0 || dc == 0 || ar == 0 || ac == 0 || br == 0 || bc == 0) return;
-  const double w = ctx.out_adj;
-  const CMapMat D(ctx.in[0].data, dr, dc);
-  const CMapMat A(ctx.in[1].data, ar, ac);
-  const CMapMat B(ctx.in[2].data, br, bc);
-  if (ctx.in_adj[0].data) {
-    const Mat<double> t0 = B.transpose() * A.transpose();
-    const Mat<double> t1 = t0 * B;
-    MapMat<double>(ctx.in_adj[0].data, dr, dc) += w * t1;
-  }
-  if (ctx.in_adj[1].data) {
-    const Mat<double> t0 = B * D.transpose();
-    const Mat<double> t1 = t0 * B.transpose();
-    MapMat<double>(ctx.in_adj[1].data, ar, ac) += w * t1;
-  }
-  if (ctx.in_adj[2].data) {
-    const Mat<double> t0 = A * B;
-    const Mat<double> t1 = t0 * D;
-    const Mat<double> t2 = A.transpose() * B;
-    const Mat<double> t3 = t2 * D.transpose();
-    MapMat<double>(ctx.in_adj[2].data, br, bc) += w * (t1 + t3);
-  }
 }
 
 void trace_dot_fwd(KernelCtx& ctx) {
@@ -433,11 +380,8 @@ void register_library_kernels() {
   register_kernel(OP_LOG_DETERMINANT_SPD,
                   Kernel{log_det_spd_fwd, log_det_spd_bwd, nullptr});
   register_kernel(OP_CHOL2INV, Kernel{chol2inv_fwd, chol2inv_bwd, nullptr});
-  register_kernel(OP_TRACE_QUAD_FORM,
-                  Kernel{trace_quad_form_fwd, trace_quad_form_bwd, nullptr});
-  register_kernel(
-      OP_TRACE_GEN_QUAD_FORM,
-      Kernel{trace_gen_quad_form_fwd, trace_gen_quad_form_bwd, nullptr});
+  // trace_quad_form and trace_gen_quad_form have no kernel: the MIR lowering
+  // and interpreter inline them from runtime/stdlib/matrix/.
   register_library_special_kernels();
   register_library_matrix_exp_kernels();
   register_library_qr_kernels();

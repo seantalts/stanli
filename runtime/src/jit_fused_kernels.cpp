@@ -1548,7 +1548,7 @@ bool short_lse_rows(const double* x, int64_t rs, int64_t K, int64_t R,
   if (K < 2 || K > 8) return false;
   const LseKEntry* e = get_lse_k(static_cast<int>(K));
   if (!e) return false;
-  e->fwd(x, rs * 8, R, out, block_math::kExpTab);
+  mj::call_entry(e->fwd, x, rs * 8, R, out, block_math::kExpTab);
   return true;
 #else
   (void)x;
@@ -1568,7 +1568,7 @@ bool short_lse_rows_pullback(const double* x, int64_t rs, int64_t K, int64_t R,
   if (K < 2 || K > 8) return false;
   const LseKEntry* e = get_lse_k(static_cast<int>(K));
   if (!e) return false;
-  e->bwd(x, rs * 8, R, y, t, c, block_math::kExpTab);
+  mj::call_entry(e->bwd, x, rs * 8, R, y, t, c, block_math::kExpTab);
   return true;
 #else
   (void)x;
@@ -1588,7 +1588,7 @@ bool glm_block_eta(const double* X_col, int64_t ldX, int64_t K, int64_t m,
   if (m <= 0 || K <= 0) return true;
   const CacheEntry* c = get_cache();
   if (!c) return false;
-  c->glm_eta(X_col, ldX * 8, K, m, beta, eta);
+  mj::call_entry(c->glm_eta, X_col, ldX * 8, K, m, beta, eta);
   return true;
 #else
   (void)X_col;
@@ -1614,8 +1614,8 @@ bool bernoulli_logit_block(const double* yt, const double* sign, double* lp,
   }
   const CacheEntry* c = get_cache();
   if (!c) return false;
-  const int ds = c->bern[n_cols](yt, sign, lp, d, m, x_cols, do_sums, lps4, ds4,
-                                 cols_pair2);
+  const int ds = mj::call_entry(c->bern[n_cols], yt, sign, lp, d, m, x_cols,
+                                do_sums, lps4, ds4, cols_pair2);
   if (did_sums) *did_sums = ds;
   return true;
 #else
@@ -1646,8 +1646,8 @@ bool bernoulli_logit_block_k1(const double* yt, const double* sign, double* lp,
   }
   const CacheEntry* c = get_cache();
   if (!c) return false;
-  const int ds =
-      c->bern_k1(yt, sign, lp, d, m, x0, inner8_end, do_sums, lps4, ds4, p8);
+  const int ds = mj::call_entry(c->bern_k1, yt, sign, lp, d, m, x0, inner8_end,
+                                do_sums, lps4, ds4, p8);
   if (did_sums) *did_sums = ds;
   return true;
 #else
@@ -1673,7 +1673,7 @@ bool poisson_log_block(const double* eta, const double* al, const int32_t* y,
   if (m <= 0) return true;
   const CacheEntry* c = get_cache();
   if (!c) return false;
-  c->pois(eta, al, y, lp, d, m, block_math::kExpTab);
+  mj::call_entry(c->pois, eta, al, y, lp, d, m, block_math::kExpTab);
   return true;
 #else
   (void)eta;
@@ -1693,7 +1693,7 @@ bool normal_id_block(const double* y, const double* eta, const double* al,
   if (m <= 0) return true;
   const CacheEntry* c = get_cache();
   if (!c) return false;
-  c->norm(y, eta, al, inv_sigma, lp, d, m);
+  mj::call_entry(c->norm, y, eta, al, inv_sigma, lp, d, m);
   return true;
 #else
   (void)y;

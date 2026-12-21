@@ -2,7 +2,7 @@ test_that("posterior's workflow preserves variables, axes, and values", {
   skip_without_runtime()
   skip_if_not_installed("posterior")
   fit <- sample_model(es_model(), chains = 4, seed = 1, refresh = 0)
-  draws <- as_draws_array(fit)
+  draws <- posterior::as_draws_array(fit)
   summary <- posterior::summarise_draws(draws)
   expect_identical(summary$variable, fit$columns)
   expect_identical(names(summary), c("variable", "mean", "median", "sd", "mad",
@@ -57,12 +57,12 @@ test_that("saved fits retain the workflow in a fresh R session", {
   restored <- callr::r(function(path) {
     library(stanli)
     x <- readRDS(path)
-    list(draws = as_draws_array(x), summary = summary(x),
+    list(draws = posterior::as_draws_array(x), summary = summary(x),
          report = stanli_diagnose(x), rhat = bayesplot::rhat(x),
          loo = loo::loo(x)$estimates, tidy = tidybayes::tidy_draws(x),
          model = x$model)
   }, list(path), libpath = .libPaths())
-  expect_identical(restored$draws, as_draws_array(fit))
+  expect_identical(restored$draws, posterior::as_draws_array(fit))
   expect_equal(restored$summary, summary(fit))
   expect_equal(restored$rhat, bayesplot::rhat(fit))
   expect_equal(restored$loo, loo::loo(fit)$estimates)
@@ -78,7 +78,7 @@ test_that("posterior predictive draws feed the bayesplot tutorial", {
   fit <- sample_model(log_lik_model(), chains = 2, warmup = 100, samples = 100,
                       seed = 8, refresh = 0)
   yrep <- posterior::as_draws_matrix(posterior::subset_draws(
-    as_draws_array(fit), variable = "y_rep"))
+    posterior::as_draws_array(fit), variable = "y_rep"))
   expect_equal(unname(dim(yrep)), c(200L, 12L))
   expect_warning(plot <- bayesplot::ppc_dens_overlay(
     seq(-1, 1, length.out = 12), yrep[1:50, , drop = FALSE]), NA)
@@ -90,7 +90,7 @@ test_that("posterior S3 generics accept stanli_fit directly", {
   skip_if_not_installed("posterior")
   fit <- sample_model(es_model(), chains = 2, warmup = 50, samples = 50,
                       save_warmup = TRUE, seed = 11, refresh = 0)
-  expected <- stanli::as_draws_array(fit)
+  expected <- stanli:::as_draws_array(fit)
 
   expect_identical(posterior::as_draws(fit), expected)
   expect_identical(posterior::as_draws_array(fit), expected)

@@ -51,10 +51,10 @@ fit <- withCallingHandlers({
 fit_s <- clock() - t0
 t0 <- clock()
 if (backend == "stanli") {
-  draws <- stanli::as_draws_array(fit)
+  draws <- posterior::as_draws_array(fit)
   diagnostics <- fit$sampler
   engine_times <- fit$report
-  metadata <- list(build_id = stanli::stanli_build_id(),
+  metadata <- list(build_id = stanli::stanli_runtime_info()$build_id,
                     columns = fit$columns, runtime = Sys.getenv("STANLI_RUNTIME"))
   csv_bytes <- 0
   chosen <- unique(c(warmup + 1L, warmup + ceiling(draws_n / 2),

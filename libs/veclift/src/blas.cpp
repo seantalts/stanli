@@ -462,9 +462,9 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
             const double* ap = a_pack + ir * kc;
             double* cp = c + (ic + ir) + (jc + jr) * ldc;
             if (ib == mr && jb == nr) {
-              micro(kc, ap, bp, cp, ldc, ab);
+              call_entry(micro, kc, ap, bp, cp, ldc, ab);
             } else {
-              mk->beta0(kc, ap, bp, c_tmp, mr, ab_one);
+              call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
               if (b_zero) {
                 for (int64_t jj = 0; jj < jb; ++jj)
                   for (int64_t ii = 0; ii < ib; ++ii)
@@ -483,6 +483,106 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
   }
 }
 
+inline bool safe_reciprocal(double d, double* inv_out) noexcept {
+  const double ad = std::abs(d);
+  if (ad >= 1e-150 && ad <= 1e150) {
+    *inv_out = 1.0 / d;
+    return true;
+  }
+  *inv_out = 0.0;
+  return false;
+}
+
+inline double div_with_reciprocal(double v, double d, double inv_d) noexcept {
+  const double q = v * inv_d;
+  const double aq = std::abs(q);
+  if (v != 0.0 && !(aq >= 1e-300 && aq <= 1e300)) return v / d;
+  return q;
+}
+
+template <bool Lower, bool Trans, bool Unit, int TileJ>
+void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
+                    int64_t ldb, const double* inv) {
+  auto divk = [&](double x, int64_t k) noexcept -> double {
+    if constexpr (Unit) {
+      return x;
+    } else {
+      const double id = inv[k];
+      if (id != 0.0) return div_with_reciprocal(x, a[k + k * lda], id);
+      return x / a[k + k * lda];
+    }
+  };
+  double* bp[TileJ];
+  for (int t = 0; t < TileJ; ++t) bp[t] = b + t * ldb;
+
+  if constexpr (!Trans && Lower) {
+    for (int64_t k = 0; k < m; ++k) {
+      double x[TileJ];
+      for (int t = 0; t < TileJ; ++t) {
+        x[t] = divk(bp[t][k], k);
+        bp[t][k] = x[t];
+      }
+      const double* ak = a + k * lda;
+      for (int64_t i = k + 1; i < m; ++i) {
+        const double aik = ak[i];
+        for (int t = 0; t < TileJ; ++t) bp[t][i] -= aik * x[t];
+      }
+    }
+  } else if constexpr (Trans && Lower) {
+    for (int64_t i = m - 1; i >= 0; --i) {
+      double s[TileJ];
+      for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
+      const double* ai = a + i * lda;
+      for (int64_t k = i + 1; k < m; ++k) {
+        const double aki = ai[k];
+        for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
+      }
+      for (int t = 0; t < TileJ; ++t) bp[t][i] = divk(s[t], i);
+    }
+  } else if constexpr (!Trans && !Lower) {
+    for (int64_t k = m - 1; k >= 0; --k) {
+      double x[TileJ];
+      for (int t = 0; t < TileJ; ++t) {
+        x[t] = divk(bp[t][k], k);
+        bp[t][k] = x[t];
+      }
+      const double* ak = a + k * lda;
+      for (int64_t i = 0; i < k; ++i) {
+        const double aik = ak[i];
+        for (int t = 0; t < TileJ; ++t) bp[t][i] -= aik * x[t];
+      }
+    }
+  } else {
+    for (int64_t i = 0; i < m; ++i) {
+      double s[TileJ];
+      for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
+      const double* ai = a + i * lda;
+      for (int64_t k = 0; k < i; ++k) {
+        const double aki = ai[k];
+        for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
+      }
+      for (int t = 0; t < TileJ; ++t) bp[t][i] = divk(s[t], i);
+    }
+  }
+}
+
+template <bool Lower, bool Trans, bool Unit>
+void trsm_left_dispatch(int64_t m, int64_t n, const double* a, int64_t lda,
+                        double* b, int64_t ldb) {
+  AlignedScratch<64> inv_buf(static_cast<size_t>(Unit ? 1 : m));
+  double* inv = inv_buf.get();
+  if constexpr (!Unit) {
+    for (int64_t k = 0; k < m; ++k) safe_reciprocal(a[k + k * lda], &inv[k]);
+  }
+  int64_t j = 0;
+  for (; j + 7 < n; j += 8)
+    trsm_left_tile<Lower, Trans, Unit, 8>(m, a, lda, b + j * ldb, ldb, inv);
+  for (; j + 3 < n; j += 4)
+    trsm_left_tile<Lower, Trans, Unit, 4>(m, a, lda, b + j * ldb, ldb, inv);
+  for (; j < n; ++j)
+    trsm_left_tile<Lower, Trans, Unit, 1>(m, a, lda, b + j * ldb, ldb, inv);
+}
+
 void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
                     int64_t n, double alpha, const double* a, int64_t lda,
                     double* b, int64_t ldb) {
@@ -492,44 +592,38 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
     return;
   }
   if (left) {
-    for (int64_t j = 0; j < n; ++j) {
-      double* bj = b + j * ldb;
-      if (alpha != 1.0) {
+    if (alpha != 1.0) {
+      for (int64_t j = 0; j < n; ++j) {
+        double* bj = b + j * ldb;
         for (int64_t i = 0; i < m; ++i) bj[i] *= alpha;
       }
-      if (!trans) {
-        if (lower) {
-          for (int64_t k = 0; k < m; ++k) {
-            double x = bj[k];
-            if (!unit) x /= a[k + k * lda];
-            bj[k] = x;
-            for (int64_t i = k + 1; i < m; ++i) bj[i] -= a[i + k * lda] * x;
-          }
-        } else {
-          for (int64_t k = m - 1; k >= 0; --k) {
-            double x = bj[k];
-            if (!unit) x /= a[k + k * lda];
-            bj[k] = x;
-            for (int64_t i = 0; i < k; ++i) bj[i] -= a[i + k * lda] * x;
-          }
-        }
-      } else {
-        if (lower) {
-          for (int64_t i = m - 1; i >= 0; --i) {
-            double s = bj[i];
-            for (int64_t k = i + 1; k < m; ++k) s -= a[k + i * lda] * bj[k];
-            if (!unit) s /= a[i + i * lda];
-            bj[i] = s;
-          }
-        } else {
-          for (int64_t i = 0; i < m; ++i) {
-            double s = bj[i];
-            for (int64_t k = 0; k < i; ++k) s -= a[k + i * lda] * bj[k];
-            if (!unit) s /= a[i + i * lda];
-            bj[i] = s;
-          }
-        }
-      }
+    }
+    const int mode = (lower ? 4 : 0) | (trans ? 2 : 0) | (unit ? 1 : 0);
+    switch (mode) {
+      case 0:
+        trsm_left_dispatch<false, false, false>(m, n, a, lda, b, ldb);
+        return;
+      case 1:
+        trsm_left_dispatch<false, false, true>(m, n, a, lda, b, ldb);
+        return;
+      case 2:
+        trsm_left_dispatch<false, true, false>(m, n, a, lda, b, ldb);
+        return;
+      case 3:
+        trsm_left_dispatch<false, true, true>(m, n, a, lda, b, ldb);
+        return;
+      case 4:
+        trsm_left_dispatch<true, false, false>(m, n, a, lda, b, ldb);
+        return;
+      case 5:
+        trsm_left_dispatch<true, false, true>(m, n, a, lda, b, ldb);
+        return;
+      case 6:
+        trsm_left_dispatch<true, true, false>(m, n, a, lda, b, ldb);
+        return;
+      default:
+        trsm_left_dispatch<true, true, true>(m, n, a, lda, b, ldb);
+        return;
     }
   } else {
     if (alpha != 1.0) {
@@ -542,7 +636,13 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
           double* bj = b + j * ldb;
           if (!unit) {
             const double diag = a[j + j * lda];
-            for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            double inv_d = 0.0;
+            if (safe_reciprocal(diag, &inv_d)) {
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
+            } else {
+              for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            }
           }
           for (int64_t k = 0; k < j; ++k) {
             const double akj = a[j + k * lda];
@@ -555,7 +655,13 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
           double* bj = b + j * ldb;
           if (!unit) {
             const double diag = a[j + j * lda];
-            for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            double inv_d = 0.0;
+            if (safe_reciprocal(diag, &inv_d)) {
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
+            } else {
+              for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            }
           }
           for (int64_t k = j + 1; k < n; ++k) {
             const double ajk = a[j + k * lda];
@@ -575,7 +681,13 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
           }
           if (!unit) {
             const double diag = a[j + j * lda];
-            for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            double inv_d = 0.0;
+            if (safe_reciprocal(diag, &inv_d)) {
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
+            } else {
+              for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            }
           }
         }
       } else {
@@ -588,7 +700,13 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
           }
           if (!unit) {
             const double diag = a[j + j * lda];
-            for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            double inv_d = 0.0;
+            if (safe_reciprocal(diag, &inv_d)) {
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
+            } else {
+              for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
+            }
           }
         }
       }
@@ -599,14 +717,15 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
 void trsm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
               bool unit, int64_t m, int64_t n, double alpha, const double* a,
               int64_t lda, double* b, int64_t ldb) {
-  constexpr int64_t kBase = 24;
+  constexpr int64_t kBase = 16;
   if (m <= 0 || n <= 0) return;
   if (alpha == 0.0) {
     scale_matrix(m, n, 0.0, b, ldb);
     return;
   }
   const int64_t d = left ? m : n;
-  if (d <= kBase) {
+  const int64_t other = left ? n : m;
+  if (d <= kBase || other <= 4) {
     trsm_unblocked(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return;
   }
@@ -790,9 +909,9 @@ void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
           const bool strictly_in =
               lower ? (row0 >= jr + jb - 1) : (row0 + ib - 1 <= jr);
           if (ib == mr && jb == nr && strictly_in) {
-            micro(kc, ap, bp, cp, ldc, ab);
+            call_entry(micro, kc, ap, bp, cp, ldc, ab);
           } else {
-            mk->beta0(kc, ap, bp, c_tmp, mr, ab_one);
+            call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
             for (int64_t jj = 0; jj < jb; ++jj) {
               const int64_t col = jr + jj;
               for (int64_t ii = 0; ii < ib; ++ii) {
@@ -812,6 +931,29 @@ void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
 }
 
 int potrf_lower_unblocked(int64_t n, double* a, int64_t lda) {
+  if (n < 16) {
+    for (int64_t j = 0; j < n; ++j) {
+      double s = a[j + j * lda];
+      for (int64_t k = 0; k < j; ++k) {
+        const double ljk = a[j + k * lda];
+        s -= ljk * ljk;
+      }
+      if (!(s > 0.0)) return static_cast<int>(j + 1);
+      const double d = std::sqrt(s);
+      a[j + j * lda] = d;
+      double inv_d = 0.0;
+      const bool use_inv = safe_reciprocal(d, &inv_d);
+      for (int64_t i = j + 1; i < n; ++i) {
+        double t = a[i + j * lda];
+        for (int64_t k = 0; k < j; ++k) t -= a[i + k * lda] * a[j + k * lda];
+        a[i + j * lda] = use_inv ? div_with_reciprocal(t, d, inv_d) : (t / d);
+      }
+    }
+    return 0;
+  }
+  // Left-looking unit-stride k-outer/i-inner update with 4-way k unrolling so
+  // column-major panels stream sequentially instead of doing strided dot
+  // products.
   for (int64_t j = 0; j < n; ++j) {
     double s = a[j + j * lda];
     for (int64_t k = 0; k < j; ++k) {
@@ -821,11 +963,32 @@ int potrf_lower_unblocked(int64_t n, double* a, int64_t lda) {
     if (!(s > 0.0)) return static_cast<int>(j + 1);
     const double d = std::sqrt(s);
     a[j + j * lda] = d;
-    const double inv_d = 1.0 / d;
-    for (int64_t i = j + 1; i < n; ++i) {
-      double t = a[i + j * lda];
-      for (int64_t k = 0; k < j; ++k) t -= a[i + k * lda] * a[j + k * lda];
-      a[i + j * lda] = t * inv_d;
+    if (j + 1 >= n) continue;
+    double* col_j = a + j * lda;
+    int64_t k = 0;
+    for (; k + 3 < j; k += 4) {
+      const double l0 = a[j + (k + 0) * lda];
+      const double l1 = a[j + (k + 1) * lda];
+      const double l2 = a[j + (k + 2) * lda];
+      const double l3 = a[j + (k + 3) * lda];
+      const double* c0 = a + (k + 0) * lda;
+      const double* c1 = a + (k + 1) * lda;
+      const double* c2 = a + (k + 2) * lda;
+      const double* c3 = a + (k + 3) * lda;
+      for (int64_t i = j + 1; i < n; ++i)
+        col_j[i] -= (c0[i] * l0 + c1[i] * l1) + (c2[i] * l2 + c3[i] * l3);
+    }
+    for (; k < j; ++k) {
+      const double ljk = a[j + k * lda];
+      const double* col_k = a + k * lda;
+      for (int64_t i = j + 1; i < n; ++i) col_j[i] -= col_k[i] * ljk;
+    }
+    double inv_d = 0.0;
+    if (safe_reciprocal(d, &inv_d)) {
+      for (int64_t i = j + 1; i < n; ++i)
+        col_j[i] = div_with_reciprocal(col_j[i], d, inv_d);
+    } else {
+      for (int64_t i = j + 1; i < n; ++i) col_j[i] /= d;
     }
   }
   return 0;
@@ -1267,7 +1430,7 @@ int potrf_lower(int64_t n, double* a, int64_t lda) {
   if (!mk) return -1;
   if (n <= 0) return 0;
   constexpr int64_t kNb = 32;
-  if (n <= kNb) return potrf_lower_unblocked(n, a, lda);
+  if (n <= 64) return potrf_lower_unblocked(n, a, lda);
 
   for (int64_t j = 0; j < n; j += kNb) {
     const int64_t jb = std::min(kNb, n - j);

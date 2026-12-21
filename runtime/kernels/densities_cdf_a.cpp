@@ -691,6 +691,342 @@ auto beta_lccdf(const T&... a) {
   return beta_log_cdf<true>("beta_lccdf", a...);
 }
 
+// beta_cdf using dens::log_inc_beta_grad for accurate, fast partials instead
+// of Stan Math's inc_beta_dda/ddb series (threshold = 1e-10).
+template <typename T_y, typename T_alpha, typename T_beta>
+stan::return_type_t<T_y, T_alpha, T_beta> beta_cdf(const T_y& y,
+                                                   const T_alpha& alpha,
+                                                   const T_beta& beta_param) {
+  using T_partials_return = stan::partials_return_t<T_y, T_alpha, T_beta>;
+  static constexpr const char* function = "beta_cdf";
+  stan::math::check_consistent_sizes(function, "Random variable", y,
+                                     "First shape parameter", alpha,
+                                     "Second shape parameter", beta_param);
+  if (stan::math::size_zero(y, alpha, beta_param)) return 1.0;
+  const stan::ref_type_t<T_y> y_ref = y;
+  const stan::ref_type_t<T_alpha> alpha_ref = alpha;
+  const stan::ref_type_t<T_beta> beta_ref = beta_param;
+  stan::math::check_positive_finite(function, "First shape parameter",
+                                    alpha_ref);
+  stan::math::check_positive_finite(function, "Second shape parameter",
+                                    beta_ref);
+  stan::math::check_bounded(function, "Random variable",
+                            stan::math::value_of(y_ref), 0, 1);
+
+  auto ops_partials =
+      stan::math::make_partials_propagator(y_ref, alpha_ref, beta_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_y>> y_vec(y_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_alpha>> alpha_vec(alpha_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_beta>> beta_vec(beta_ref);
+  const size_t N = stan::math::max_size(y, alpha, beta_param);
+  for (size_t i = 0; i < stan::math::size(y); ++i) {
+    if (y_vec.val(i) <= 0.0) return ops_partials.build(0.0);
+  }
+  T_partials_return P(1.0);
+  for (size_t n = 0; n < N; ++n) {
+    const T_partials_return y_dbl = y_vec.val(n);
+    if (y_dbl >= 1.0) continue;
+    const T_partials_return alpha_dbl = alpha_vec.val(n);
+    const T_partials_return beta_dbl = beta_vec.val(n);
+    const T_partials_return Pn =
+        stan::math::inc_beta(alpha_dbl, beta_dbl, y_dbl);
+    P *= Pn;
+    if constexpr (stan::is_any_autodiff_v<T_y, T_alpha, T_beta>) {
+      T_partials_return d_y = 0, d_alpha = 0, d_beta = 0;
+      if (Pn > 0.0 && log_inc_beta_grad(alpha_dbl, beta_dbl, y_dbl, false, Pn,
+                                        d_y, d_alpha, d_beta)) {
+        if (!std::isfinite(d_y)) {
+          d_y = stan::math::pow(1 - y_dbl, beta_dbl - 1) *
+                stan::math::pow(y_dbl, alpha_dbl - 1) * stan::math::inv(Pn) /
+                stan::math::beta(alpha_dbl, beta_dbl);
+        }
+      } else {
+        const T_partials_return betafunc =
+            stan::math::beta(alpha_dbl, beta_dbl);
+        const T_partials_return inv_Pn = stan::math::inv(Pn);
+        d_y = stan::math::pow(1 - y_dbl, beta_dbl - 1) *
+              stan::math::pow(y_dbl, alpha_dbl - 1) * inv_Pn / betafunc;
+        T_partials_return g1 = 0, g2 = 0;
+        if constexpr (stan::is_any_autodiff_v<T_alpha, T_beta>) {
+          stan::math::grad_reg_inc_beta(
+              g1, g2, alpha_dbl, beta_dbl, y_dbl,
+              stan::math::digamma(alpha_dbl), stan::math::digamma(beta_dbl),
+              stan::math::digamma(alpha_dbl + beta_dbl), betafunc);
+        }
+        d_alpha = g1 * inv_Pn;
+        d_beta = g2 * inv_Pn;
+      }
+      if constexpr (stan::is_autodiff_v<T_y>)
+        stan::math::partials<0>(ops_partials)[n] += d_y;
+      if constexpr (stan::is_autodiff_v<T_alpha>)
+        stan::math::partials<1>(ops_partials)[n] += d_alpha;
+      if constexpr (stan::is_autodiff_v<T_beta>)
+        stan::math::partials<2>(ops_partials)[n] += d_beta;
+    }
+  }
+  if constexpr (stan::is_autodiff_v<T_y>) {
+    for (size_t i = 0; i < stan::math::size(y); ++i)
+      stan::math::partials<0>(ops_partials)[i] *= P;
+  }
+  if constexpr (stan::is_autodiff_v<T_alpha>) {
+    for (size_t i = 0; i < stan::math::size(alpha); ++i)
+      stan::math::partials<1>(ops_partials)[i] *= P;
+  }
+  if constexpr (stan::is_autodiff_v<T_beta>) {
+    for (size_t i = 0; i < stan::math::size(beta_param); ++i)
+      stan::math::partials<2>(ops_partials)[i] *= P;
+  }
+  return ops_partials.build(P);
+}
+
+// neg_binomial_{lcdf,lccdf,cdf} using dens::log_inc_beta_grad instead of Stan
+// Math's grad_reg_inc_beta / inc_beta_dda.
+template <bool Complement, typename T_n, typename T_shape, typename T_inv_scale>
+stan::return_type_t<T_shape, T_inv_scale> neg_binomial_log_cdf(
+    const char* function, const T_n& n, const T_shape& alpha,
+    const T_inv_scale& beta_param) {
+  using T_partials_return = stan::partials_return_t<T_n, T_shape, T_inv_scale>;
+  stan::math::check_consistent_sizes(function, "Failures variable", n,
+                                     "Shape parameter", alpha,
+                                     "Inverse scale parameter", beta_param);
+  const stan::ref_type_t<T_n> n_ref = n;
+  const stan::ref_type_t<T_shape> alpha_ref = alpha;
+  const stan::ref_type_t<T_inv_scale> beta_ref = beta_param;
+  stan::math::check_positive_finite(function, "Shape parameter", alpha_ref);
+  stan::math::check_positive_finite(function, "Inverse scale parameter",
+                                    beta_ref);
+  if (stan::math::size_zero(n, alpha, beta_param)) return 0;
+
+  auto ops_partials = stan::math::make_partials_propagator(alpha_ref, beta_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_n>> n_vec(n_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_shape>> alpha_vec(alpha_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_inv_scale>> beta_vec(beta_ref);
+  const size_t size_n = stan::math::size(n);
+  const size_t N = stan::math::max_size(n, alpha, beta_param);
+  for (size_t i = 0; i < size_n; ++i) {
+    if (n_vec.val(i) < 0)
+      return ops_partials.build(Complement ? 0.0
+                                           : stan::math::negative_infinity());
+  }
+  T_partials_return log_p(0.0);
+  for (size_t i = 0; i < N; ++i) {
+    if (n_vec.val(i) == std::numeric_limits<int>::max()) {
+      return ops_partials.build(Complement ? stan::math::negative_infinity()
+                                           : 0.0);
+    }
+    const T_partials_return n_dbl = n_vec.val(i);
+    const T_partials_return alpha_dbl = alpha_vec.val(i);
+    const T_partials_return beta_dbl = beta_vec.val(i);
+    const T_partials_return inv_beta_p1 = stan::math::inv(beta_dbl + 1.0);
+    const T_partials_return p_dbl = beta_dbl * inv_beta_p1;
+    const T_partials_return d_dbl = stan::math::square(inv_beta_p1);
+    const T_partials_return I =
+        stan::math::inc_beta(alpha_dbl, n_dbl + 1.0, p_dbl);
+    const T_partials_return P = Complement ? 1.0 - I : I;
+    log_p += stan::math::log(P);
+    if constexpr (stan::is_any_autodiff_v<T_shape, T_inv_scale>) {
+      constexpr double sign = Complement ? -1.0 : 1.0;
+      T_partials_return d_p = 0, d_a = 0, d_b = 0;
+      if (P > 0.0 && log_inc_beta_grad(alpha_dbl, n_dbl + 1.0, p_dbl,
+                                       Complement, I, d_p, d_a, d_b)) {
+        if (!std::isfinite(d_p)) {
+          const T_partials_return beta_func =
+              stan::math::beta(n_dbl + 1.0, alpha_dbl);
+          d_p = sign * stan::math::pow(1.0 - p_dbl, n_dbl) *
+                stan::math::pow(p_dbl, alpha_dbl - 1.0) / (beta_func * P);
+        }
+      } else {
+        const T_partials_return beta_func =
+            stan::math::beta(n_dbl + 1.0, alpha_dbl);
+        d_p = sign * stan::math::pow(1.0 - p_dbl, n_dbl) *
+              stan::math::pow(p_dbl, alpha_dbl - 1.0) / (beta_func * P);
+        T_partials_return g1 = 0, g2 = 0;
+        if constexpr (stan::is_autodiff_v<T_shape>) {
+          stan::math::grad_reg_inc_beta(
+              g1, g2, alpha_dbl, n_dbl + 1.0, p_dbl,
+              stan::math::digamma(alpha_dbl), stan::math::digamma(n_dbl + 1.0),
+              stan::math::digamma(n_dbl + alpha_dbl + 1.0), beta_func);
+        }
+        d_a = sign * g1 / P;
+      }
+      if constexpr (stan::is_autodiff_v<T_shape>)
+        stan::math::partials<0>(ops_partials)[i] += d_a;
+      if constexpr (stan::is_autodiff_v<T_inv_scale>)
+        stan::math::partials<1>(ops_partials)[i] += d_dbl * d_p;
+    }
+  }
+  return ops_partials.build(log_p);
+}
+
+template <typename... T>
+auto neg_binomial_lcdf(const T&... a) {
+  return neg_binomial_log_cdf<false>("neg_binomial_lcdf", a...);
+}
+
+template <typename... T>
+auto neg_binomial_lccdf(const T&... a) {
+  return neg_binomial_log_cdf<true>("neg_binomial_lccdf", a...);
+}
+
+template <typename T_n, typename T_shape, typename T_inv_scale>
+stan::return_type_t<T_shape, T_inv_scale> neg_binomial_cdf(
+    const T_n& n, const T_shape& alpha, const T_inv_scale& beta_param) {
+  using T_partials_return = stan::partials_return_t<T_n, T_shape, T_inv_scale>;
+  static constexpr const char* function = "neg_binomial_cdf";
+  stan::math::check_consistent_sizes(function, "Failures variable", n,
+                                     "Shape parameter", alpha,
+                                     "Inverse scale parameter", beta_param);
+  const stan::ref_type_t<T_n> n_ref = n;
+  const stan::ref_type_t<T_shape> alpha_ref = alpha;
+  const stan::ref_type_t<T_inv_scale> beta_ref = beta_param;
+  stan::math::check_positive_finite(function, "Shape parameter", alpha_ref);
+  stan::math::check_positive_finite(function, "Inverse scale parameter",
+                                    beta_ref);
+  if (stan::math::size_zero(n, alpha, beta_param)) return 1.0;
+
+  auto ops_partials = stan::math::make_partials_propagator(alpha_ref, beta_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_n>> n_vec(n_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_shape>> alpha_vec(alpha_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_inv_scale>> beta_vec(beta_ref);
+  const size_t N = stan::math::max_size(n, alpha, beta_param);
+  for (size_t i = 0; i < stan::math::size(n); ++i) {
+    if (n_vec.val(i) < 0) return ops_partials.build(0.0);
+  }
+  T_partials_return P(1.0);
+  for (size_t i = 0; i < N; ++i) {
+    if (n_vec.val(i) == std::numeric_limits<int>::max())
+      return ops_partials.build(1.0);
+    const T_partials_return n_dbl = n_vec.val(i);
+    const T_partials_return alpha_dbl = alpha_vec.val(i);
+    const T_partials_return beta_dbl = beta_vec.val(i);
+    const T_partials_return inv_beta_p1 = stan::math::inv(beta_dbl + 1.0);
+    const T_partials_return p_dbl = beta_dbl * inv_beta_p1;
+    const T_partials_return d_dbl = stan::math::square(inv_beta_p1);
+    const T_partials_return Pi =
+        stan::math::inc_beta(alpha_dbl, n_dbl + 1.0, p_dbl);
+    P *= Pi;
+    if constexpr (stan::is_any_autodiff_v<T_shape, T_inv_scale>) {
+      T_partials_return d_p = 0, d_a = 0, d_b = 0;
+      if (Pi > 0.0 && log_inc_beta_grad(alpha_dbl, n_dbl + 1.0, p_dbl, false,
+                                        Pi, d_p, d_a, d_b)) {
+        if (!std::isfinite(d_p)) {
+          const T_partials_return beta_func =
+              stan::math::beta(n_dbl + 1.0, alpha_dbl);
+          d_p = stan::math::pow(1.0 - p_dbl, n_dbl) *
+                stan::math::pow(p_dbl, alpha_dbl - 1.0) / (beta_func * Pi);
+        }
+      } else {
+        const T_partials_return beta_func =
+            stan::math::beta(n_dbl + 1.0, alpha_dbl);
+        d_p = stan::math::pow(1.0 - p_dbl, n_dbl) *
+              stan::math::pow(p_dbl, alpha_dbl - 1.0) / (beta_func * Pi);
+        T_partials_return g1 = 0, g2 = 0;
+        if constexpr (stan::is_autodiff_v<T_shape>) {
+          stan::math::grad_reg_inc_beta(
+              g1, g2, alpha_dbl, n_dbl + 1.0, p_dbl,
+              stan::math::digamma(alpha_dbl), stan::math::digamma(n_dbl + 1.0),
+              stan::math::digamma(n_dbl + alpha_dbl + 1.0), beta_func);
+        }
+        d_a = g1 / Pi;
+      }
+      if constexpr (stan::is_autodiff_v<T_shape>)
+        stan::math::partials<0>(ops_partials)[i] += d_a;
+      if constexpr (stan::is_autodiff_v<T_inv_scale>)
+        stan::math::partials<1>(ops_partials)[i] += d_dbl * d_p;
+    }
+  }
+  if constexpr (stan::is_autodiff_v<T_shape>) {
+    for (size_t i = 0; i < stan::math::size(alpha); ++i)
+      stan::math::partials<0>(ops_partials)[i] *= P;
+  }
+  if constexpr (stan::is_autodiff_v<T_inv_scale>) {
+    for (size_t i = 0; i < stan::math::size(beta_param); ++i)
+      stan::math::partials<1>(ops_partials)[i] *= P;
+  }
+  return ops_partials.build(P);
+}
+
+// neg_binomial_2_cdf using dens::log_inc_beta_grad instead of Stan Math's
+// inc_beta_dda.
+template <typename T_n, typename T_location, typename T_precision>
+stan::return_type_t<T_location, T_precision> neg_binomial_2_cdf(
+    const T_n& n, const T_location& mu, const T_precision& phi) {
+  using T_partials_return =
+      stan::partials_return_t<T_n, T_location, T_precision>;
+  static constexpr const char* function = "neg_binomial_2_cdf";
+  stan::math::check_consistent_sizes(function, "Random variable", n,
+                                     "Location parameter", mu,
+                                     "Precision Parameter", phi);
+  const stan::ref_type_t<T_n> n_ref = n;
+  const stan::ref_type_t<T_location> mu_ref = mu;
+  const stan::ref_type_t<T_precision> phi_ref = phi;
+  stan::math::check_positive_finite(function, "Location parameter", mu_ref);
+  stan::math::check_positive_finite(function, "Precision parameter", phi_ref);
+  stan::math::check_not_nan(function, "Random variable", n_ref);
+  if (stan::math::size_zero(n, mu, phi)) return 1.0;
+
+  auto ops_partials = stan::math::make_partials_propagator(mu_ref, phi_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_n>> n_vec(n_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_location>> mu_vec(mu_ref);
+  const stan::scalar_seq_view<stan::ref_type_t<T_precision>> phi_vec(phi_ref);
+  const size_t N = stan::math::max_size(n, mu, phi);
+  for (size_t i = 0; i < stan::math::size(n); ++i) {
+    if (n_vec.val(i) < 0) return ops_partials.build(0.0);
+  }
+  T_partials_return P(1.0);
+  for (size_t i = 0; i < N; ++i) {
+    if (n_vec.val(i) == std::numeric_limits<int>::max())
+      return ops_partials.build(1.0);
+    const T_partials_return n_dbl_p1 = n_vec.val(i) + 1.0;
+    const T_partials_return mu_dbl = mu_vec.val(i);
+    const T_partials_return phi_dbl = phi_vec.val(i);
+    const T_partials_return inv_mu_plus_phi = stan::math::inv(mu_dbl + phi_dbl);
+    const T_partials_return p_dbl = phi_dbl * inv_mu_plus_phi;
+    const T_partials_return d_dbl = stan::math::square(inv_mu_plus_phi);
+    const T_partials_return P_i =
+        stan::math::inc_beta(phi_dbl, n_dbl_p1, p_dbl);
+    P *= P_i;
+    if constexpr (stan::is_any_autodiff_v<T_location, T_precision>) {
+      T_partials_return d_p = 0, d_phi = 0, d_b = 0;
+      if (P_i > 0.0 && log_inc_beta_grad(phi_dbl, n_dbl_p1, p_dbl, false, P_i,
+                                         d_p, d_phi, d_b)) {
+        if (!std::isfinite(d_p)) {
+          const T_partials_return beta_func =
+              stan::math::beta(phi_dbl, n_dbl_p1);
+          d_p = stan::math::pow(1.0 - p_dbl, n_dbl_p1 - 1.0) *
+                stan::math::pow(p_dbl, phi_dbl - 1.0) / (beta_func * P_i);
+        }
+      } else {
+        const T_partials_return beta_func = stan::math::beta(phi_dbl, n_dbl_p1);
+        d_p = stan::math::pow(1.0 - p_dbl, n_dbl_p1 - 1.0) *
+              stan::math::pow(p_dbl, phi_dbl - 1.0) / (beta_func * P_i);
+        T_partials_return g1 = 0, g2 = 0;
+        if constexpr (stan::is_autodiff_v<T_precision>) {
+          stan::math::grad_reg_inc_beta(
+              g1, g2, phi_dbl, n_dbl_p1, p_dbl, stan::math::digamma(phi_dbl),
+              stan::math::digamma(n_dbl_p1),
+              stan::math::digamma(phi_dbl + n_dbl_p1), beta_func);
+        }
+        d_phi = g1 / P_i;
+      }
+      const T_partials_return dp_dscale = d_p * d_dbl;
+      if constexpr (stan::is_autodiff_v<T_location>)
+        stan::math::partials<0>(ops_partials)[i] -= dp_dscale * phi_dbl;
+      if constexpr (stan::is_autodiff_v<T_precision>)
+        stan::math::partials<1>(ops_partials)[i] += d_phi + dp_dscale * mu_dbl;
+    }
+  }
+  if constexpr (stan::is_autodiff_v<T_location>) {
+    for (size_t i = 0; i < stan::math::size(mu); ++i)
+      stan::math::partials<0>(ops_partials)[i] *= P;
+  }
+  if constexpr (stan::is_autodiff_v<T_precision>) {
+    for (size_t i = 0; i < stan::math::size(phi); ++i)
+      stan::math::partials<1>(ops_partials)[i] *= P;
+  }
+  return ops_partials.build(P);
+}
+
 // Fast pure-double gamma_lcdf sharing prefix, lower series / upper CF, and
 // dP/da in a single pass; falls back to Stan Math on extreme/corner inputs.
 // Stan Math's grad_reg_lower_inc_gamma(a, z) delegates to -grad_reg_inc_gamma
@@ -948,7 +1284,7 @@ STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
       if (ctx.n_idata == 1 && all_real_scalar<nreal>(ctx)) {                   \
         const int y_scalar = ctx.idata[0];                                     \
         cdf_fwd_scalar<nreal>(ctx, [&](const auto&... a) {                     \
-          return stan::math::fn(y_scalar, a...);                               \
+          return cdf_impl::fn(y_scalar, a...);                                 \
         });                                                                    \
         return;                                                                \
       }                                                                        \
@@ -973,7 +1309,7 @@ STANLI_SCALAR_CDF_LIST_B(STANLI_DEFINE_CDF_FWD_VEC)
       for (int k = 0; k < nreal; ++k) is_scalar[k + 1] = (ctx.in[k].len == 1); \
       cdf_fwd_vec_planned<nreal>(                                              \
           code, ctx, plan, is_scalar,                                          \
-          [&](const auto&... a) { return stan::math::fn(y, a...); });          \
+          [&](const auto&... a) { return cdf_impl::fn(y, a...); });            \
     }                                                                          \
   }
 

@@ -1018,7 +1018,7 @@ STANLI_ALIGN_FUNCTION_64 double dot_value(const double* __restrict a,
                                           uint32_t variant) noexcept {
   if (n >= jit_tier1::kMinDotN) {
     if (const auto* k = jit_tier1::dispatch()) {
-      return k->dot_value(a, b, n);
+      return call_jit(k->dot_value, a, b, n);
     }
   }
   if (variant == kDotEigen)

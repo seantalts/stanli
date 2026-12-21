@@ -250,10 +250,14 @@ class Asm {
   void sxtw(int d, int n) { put(0x93407C00u | (uint32_t)n << 5 | (uint32_t)d); }
 
   // --- loads/stores -------------------------------------------------------
-  // size: 4 (w), 8 (x), 108 (d), 116 (q): GP or FP register file.
-  enum Size { W4 = 4, X8 = 8, D8 = 108, Q16 = 116 };
+  // size: 1 (b), 2 (h), 4 (w), 8 (x), 108 (d), 116 (q): GP or FP register file.
+  enum Size { B1 = 1, H2 = 2, W4 = 4, X8 = 8, D8 = 108, Q16 = 116 };
   static uint32_t uimm_op(int sz, bool load) {
     switch (sz) {
+      case B1:
+        return load ? 0x39400000u : 0x39000000u;
+      case H2:
+        return load ? 0x79400000u : 0x79000000u;
       case W4:
         return load ? 0xB9400000u : 0xB9000000u;
       case X8:
@@ -266,6 +270,10 @@ class Asm {
   }
   static uint32_t unscaled_op(int sz, bool load) {
     switch (sz) {
+      case B1:
+        return load ? 0x38400000u : 0x38000000u;
+      case H2:
+        return load ? 0x78400000u : 0x78000000u;
       case W4:
         return load ? 0xB8400000u : 0xB8000000u;
       case X8:
@@ -278,6 +286,10 @@ class Asm {
   }
   static uint32_t regoff_op(int sz, bool load) {  // [n, m] option lsl, S=0
     switch (sz) {
+      case B1:
+        return load ? 0x38606800u : 0x38206800u;
+      case H2:
+        return load ? 0x78606800u : 0x78206800u;
       case W4:
         return load ? 0xB8606800u : 0xB8206800u;
       case X8:
@@ -289,7 +301,11 @@ class Asm {
     }
   }
   static int log2_bytes(int sz) {
-    return sz == W4 ? 2 : (sz == X8 || sz == D8) ? 3 : 4;
+    return sz == B1                 ? 0
+           : sz == H2               ? 1
+           : sz == W4               ? 2
+           : (sz == X8 || sz == D8) ? 3
+                                    : 4;
   }
   // [n + off] when encodable in one instruction; false otherwise.
   bool mem_imm(int sz, bool load, int t, int n, int64_t off) {

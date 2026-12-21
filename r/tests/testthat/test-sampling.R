@@ -16,7 +16,7 @@ test_that("columns index with brackets the way posterior reads them", {
   fit <- sample_model(m, chains = 1, warmup = 20, samples = 5, refresh = 0)
   expect_equal(dimnames(fit$draws)[[3]], m$columns)
   skip_if_not_installed("posterior")
-  rv <- posterior::as_draws_rvars(as_draws_array(fit))
+  rv <- posterior::as_draws_rvars(posterior::as_draws_array(fit))
   expect_equal(dim(rv$M), c(2L, 3L))
   expect_equal(length(rv$v), 2L)
 })
@@ -197,7 +197,7 @@ test_that("starting values are written from the parameter declarations", {
   q <- unconstrain(m, list(tp = list(0.2, c(0.3, 0.4)), w = w),
                    partial = TRUE, seed = 1)
   expect_equal(unname(pick(start_of(q))), unname(want))
-  fit <- sample_cstan(m$model_code, chains = 2, iter_warmup = 5,
+  fit <- stanli:::sample_cstan(m$model_code, chains = 2, iter_warmup = 5,
                       iter_sampling = 1, refresh = 0, seed = 1,
                       init = function() list(tp = list(0.2, c(0.3, 0.4))))
   expect_s3_class(fit, "stanli_cstanfit")
@@ -217,10 +217,10 @@ test_that("partial starting values keep a zero-size part of a tuple", {
     point <- local({ set.seed(2); stats::runif(m$n_unconstrained, -2, 2) })
     got <- unconstrain(m, list(s = 1), partial = TRUE, seed = 2)
     expect_identical(got, c(point[-m$n_unconstrained], 1), label = code)
-    fit <- sample_cstan(code, chains = 2, iter_warmup = 5, iter_sampling = 3,
+    fit <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 5, iter_sampling = 3,
                         refresh = 0, seed = 1, init = list(s = 1))
     expect_s3_class(fit, "stanli_cstanfit")
-    again <- sample_cstan(code, chains = 2, iter_warmup = 5, iter_sampling = 1,
+    again <- stanli:::sample_cstan(code, chains = 2, iter_warmup = 5, iter_sampling = 1,
                           refresh = 0, seed = 2, init = fit)
     expect_s3_class(again, "stanli_cstanfit")
   }
@@ -496,7 +496,7 @@ test_that("divergence and low E-BFMI warnings come with every sampling run", {
 
 test_that("threads_per_chain on a model without reduce_sum is noted once", {
   skip_without_runtime()
-  skip_if_not(stanli_thread_safe())
+  skip_if_not(isTRUE(stanli_runtime_info()$thread_safe))
   note <- paste0("Note: threads_per_chain = 2 has no effect on this model, ",
                  "which has no reduce_sum call to run in parallel.")
   m <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }",
@@ -574,12 +574,12 @@ test_that("the draws array is posterior-shaped and keeps its names", {
   skip_without_runtime()
   fit <- sample_model(es_model(), chains = 2, seed = 4, warmup = 200,
                       samples = 200, refresh = 0)
-  a <- as_draws_array(fit)
+  a <- stanli:::as_draws_array(fit)
   # The dims carry names (iteration, chain, variable), which is what
   # posterior expects, so compare the values rather than the vector.
   expect_equal(unname(dim(a)[1:2]), c(200L, 2L))
   expect_true("mu" %in% dimnames(a)[[3]])
-  b <- as_draws_array(fit, include_sampler = TRUE)
+  b <- stanli:::as_draws_array(fit, include_sampler = TRUE)
   expect_true(all(c("lp__", "divergent__", "mu") %in% dimnames(b)[[3]]))
 })
 
@@ -780,7 +780,7 @@ test_that("warmup = 0 needs adaptation turned off, as in cmdstanr", {
       sample_model(m, chains = 1, seed = 3, warmup = 0, samples = 10,
                    adapt_engaged = engaged, refresh = 0),
       cmdstan, fixed = TRUE)
-  expect_error(sample_cstan("parameters { real mu; } model { mu ~ normal(0, 1); }",
+  expect_error(stanli:::sample_cstan("parameters { real mu; } model { mu ~ normal(0, 1); }",
                             chains = 1, iter_warmup = 0, iter_sampling = 5,
                             refresh = 0),
                cmdstan, fixed = TRUE)
@@ -1026,8 +1026,8 @@ test_that("tuple columns have the names cmdstanr gives them", {
                    cmdstanr[startsWith(cmdstanr, "g[")])
   expect_identical(posterior::variables(cfit$draws(variables = "h")),
                    cmdstanr[startsWith(cmdstanr, "h[")])
-  expect_identical(posterior::variables(as_draws_array(fit)), cmdstanr[-1])
-  expect_identical(setdiff(names(posterior::as_draws_df(as_draws_array(fit))),
+  expect_identical(posterior::variables(posterior::as_draws_array(fit)), cmdstanr[-1])
+  expect_identical(setdiff(names(posterior::as_draws_df(posterior::as_draws_array(fit))),
                            c(".chain", ".iteration", ".draw")),
                    cmdstanr[-1])
   skip_if_not_installed("rstan")
@@ -1076,10 +1076,10 @@ test_that("tuple variables group under their base names", {
                      "w:2[2:1]", "w:2[2:2,1]", "w:2[2:2,2]"))
   expect_identical(cfit$summary("q")$variable, c("q:1", "q:2:1", "q:2:2"))
 
-  # extract() gives a tuple as CmdStan's JSON shape, a list keyed "1", "2";
+  # stanli:::extract() gives a tuple as CmdStan's JSON shape, a list keyed "1", "2";
   # an array of tuples puts its array dims after the draws, before each
   # slot's own dims.
-  ex <- extract(fit)
+  ex <- stanli:::extract(fit)
   expect_identical(names(ex),
                    c("mu", "tp", "q", "c", "g", "h", "w", "m", "lp__"))
   expect_identical(names(ex$tp), c("1", "2"))
@@ -1095,7 +1095,7 @@ test_that("tuple variables group under their base names", {
   expect_equal(ex$h[["2"]][1, 1, 2, , ], rbind(c(12, 24), c(36, 48)))
   expect_equal(ex$w[["2"]][["1"]][1, ], c(2, 5))
   expect_equal(ex$w[["2"]][["2"]][1, 2, ], c(6, 7))
-  expect_identical(names(extract(fit, pars = c("g", "m"))), c("g", "m"))
+  expect_identical(names(stanli:::extract(fit, pars = c("g", "m"))), c("g", "m"))
 })
 
 test_that("tuple parameters take nested starting values", {
@@ -1357,15 +1357,15 @@ test_that("_R_CHECK_LIMIT_CORES_ caps default parallel_chains to min(chains, 2L)
     .package = "stanli"
   )
 
-  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  stanli:::sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
   expect_identical(captured, 2L)
 
-  sample_cstan("parameters { real x; } model { x ~ std_normal(); }",
+  stanli:::sample_cstan("parameters { real x; } model { x ~ std_normal(); }",
                chains = 4, parallel_chains = 4)
   expect_identical(captured, 4)
 
   Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
-  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  stanli:::sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
   expect_identical(captured, 4L)
 })
 

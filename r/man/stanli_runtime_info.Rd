@@ -8,11 +8,15 @@ stanli_runtime_info()
 }
 \value{
 A list with
+  * `available`: whether a runtime is loaded (`mode != "none"`).
   * `mode`: `"builtin"` for the runtime compiled into the package,
     `"external"` for a runtime library loaded from `path`, or `"none"`
     when no runtime could be loaded.
   * `path`: the library that was loaded, or `NA` for the built-in runtime.
-  * `build_id`: the runtime's build id (see [stanli_build_id()]), or `NA`.
+  * `build_id`: the runtime's build id (the string a BridgeStan client's
+    model payload must carry; see [bridgestan_data()]), or `NA`.
+  * `thread_safe`: whether the loaded runtime supports parallel threads,
+    or `NA` when no runtime could be loaded.
   * `builtin_available`: whether this build of the package has a built-in
     runtime.
   * `note`: why a runtime file was not used, or `NA`.

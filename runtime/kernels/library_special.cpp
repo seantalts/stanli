@@ -6,6 +6,7 @@
 // hypergeometric_3F2 at z = 1 with sum(b) < sum(a), where Stan Math sums the
 // series on var; hypergeometric_3F2_infsum_grad carries the derivative of
 // each term along with the sum instead.
+#include "inc_beta_grad.hpp"
 #include "library_double.hpp"
 
 #include <stan/math/prim/fun/beta.hpp>
@@ -52,11 +53,32 @@ void inc_beta_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = stan::math::inc_beta(ctx.in[0].data[0], ctx.in[1].data[0],
                                          ctx.in[2].data[0]);
 }
-// inc_beta_vvv_vari::chain.
+// Partial derivatives of I_c(a, b) via dens::log_inc_beta_grad (falling back
+// to Stan Math's grad_reg_inc_beta at endpoints or non-finite results).
 void inc_beta_bwd(KernelCtx& ctx) {
   const double a = ctx.in[0].data[0], b = ctx.in[1].data[0],
                c = ctx.in[2].data[0];
   const double adj = ctx.out_adj;
+  if (a > 0.0 && std::isfinite(a) && b > 0.0 && std::isfinite(b) && c > 0.0 &&
+      c < 1.0) {
+    const double I = stan::math::inc_beta(a, b, c);
+    double dlog_c = 0.0, dlog_a = 0.0, dlog_b = 0.0;
+    if (std::isnormal(I) &&
+        dens::log_inc_beta_grad(a, b, c, false, I, dlog_c, dlog_a, dlog_b)) {
+      const double d_a = I * dlog_a;
+      const double d_b = I * dlog_b;
+      if (std::isfinite(d_a) && std::isfinite(d_b)) {
+        const double d_c = std::isfinite(dlog_c)
+                               ? I * dlog_c
+                               : std::pow(1 - c, b - 1) * std::pow(c, a - 1) /
+                                     stan::math::beta(a, b);
+        add_scalar_adj(ctx, 0, adj * d_a);
+        add_scalar_adj(ctx, 1, adj * d_b);
+        add_scalar_adj(ctx, 2, adj * d_c);
+        return;
+      }
+    }
+  }
   double d_a;
   double d_b;
   const double beta_ab = stan::math::beta(a, b);

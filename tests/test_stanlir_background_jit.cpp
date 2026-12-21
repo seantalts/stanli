@@ -340,6 +340,32 @@ void test_fork() {
 }
 #endif
 
+void test_cran_limit_cores_compiles_inline() {
+  if (!runnable()) return;
+  const char* prev = std::getenv("_R_CHECK_LIMIT_CORES_");
+  const std::string saved = prev ? prev : "";
+  const bool had_prev = prev != nullptr;
+  test_setenv("_R_CHECK_LIMIT_CORES_", "true");
+  expect_true("jit_cores_available <= 2 under _R_CHECK_LIMIT_CORES_=true",
+              jit_cores_available() <= 2);
+  const Grad want = reference(1.25);
+  auto prog = heavy_program();
+  StanLirRunner r(prog, true);
+  {
+    Hold hold;
+    expect_true("inline compile produces exact bits under held worker",
+                gradient(r, 1.25) == want);
+    expect_true("compiled inline without queuing on background worker",
+                r.engine() == Engine::Native);
+  }
+  wait_for_background_jit();
+  if (had_prev) {
+    test_setenv("_R_CHECK_LIMIT_CORES_", saved.c_str());
+  } else {
+    test_unsetenv("_R_CHECK_LIMIT_CORES_");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +376,8 @@ int main() {
       {"threads_race", test_threads_race},
       {"inline_mode", test_inline_mode},
       {"inline_when_cores_are_busy", test_inline_when_cores_are_busy},
+      {"cran_limit_cores_compiles_inline",
+       test_cran_limit_cores_compiles_inline},
 #ifndef _WIN32
       {"fork", test_fork},
 #endif

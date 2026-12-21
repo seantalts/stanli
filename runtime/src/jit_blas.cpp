@@ -99,6 +99,23 @@ bool use_cholesky(int64_t n) noexcept {
 #endif
 }
 
+bool use_tri_solve(int64_t n, int64_t k) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+#if defined(__APPLE__)
+  (void)n, (void)k;
+  return false;
+#else
+  // On non-Apple (x86-64 AVX2), veclift trsm beats Eigen across n = 8..256
+  // for both left and right solves (1.14x-2.83x).
+  return n >= 8 && k >= 1 && veclift::blas::active();
+#endif
+#else
+  (void)n, (void)k;
+  return false;
+#endif
+}
+
 bool use_qr(int64_t m, int64_t n) noexcept {
 #ifdef STANLI_JIT_BLAS_BACKEND
   if (jit_disabled_by_env()) return false;

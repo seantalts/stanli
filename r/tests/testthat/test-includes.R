@@ -288,9 +288,9 @@ test_that("CmdStanR-style sampling forwards include paths", {
   on.exit(unlink(f$root, recursive = TRUE), add = TRUE)
   opts <- list(seed = 7, chains = 1, iter_warmup = 20, iter_sampling = 21,
                init_radius = 0, refresh = 0)
-  got <- do.call(sample_cstan, c(list(f$code, include_paths = f$root), opts))
+  got <- do.call(stanli:::sample_cstan, c(list(f$code, include_paths = f$root), opts))
   model <- cstan_model(f$code, include_paths = f$root)
-  want <- do.call(sample_cstan, c(list(f$expanded), opts))
+  want <- do.call(stanli:::sample_cstan, c(list(f$expanded), opts))
   expect_identical(got$draws(), want$draws())
   expect_identical(do.call(model$sample, opts)$draws(), want$draws())
 })

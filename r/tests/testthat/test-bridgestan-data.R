@@ -9,7 +9,7 @@ parse_bridgestan_data <- function(text) {
 
 test_that("stanli_build_id names the loaded runtime", {
   skip_without_runtime()
-  id <- stanli_build_id()
+  id <- stanli:::stanli_build_id()
   expect_type(id, "character")
   expect_length(id, 1L)
   expect_true(nzchar(id))
@@ -21,7 +21,7 @@ test_that("bridgestan_data adds the model to the data object", {
                         data = list(N = 3L, y = c(0.5, -1, 2)))
   parsed <- parse_bridgestan_data(bridgestan_data(model))
   expect_identical(names(parsed)[1L], "__stanli")
-  expect_identical(parsed$`__stanli`$build_id, stanli_build_id())
+  expect_identical(parsed$`__stanli`$build_id, stanli:::stanli_build_id())
   expect_identical(parsed$`__stanli`$name, "stanli_model")
   expect_identical(parsed$N, 3L)
   expect_equal(unlist(parsed$y), c(0.5, -1, 2))
@@ -37,7 +37,7 @@ test_that("bridgestan_data handles a model with no data", {
   model <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }")
   parsed <- parse_bridgestan_data(bridgestan_data(model))
   expect_named(parsed, "__stanli")
-  expect_identical(parsed$`__stanli`$build_id, stanli_build_id())
+  expect_identical(parsed$`__stanli`$build_id, stanli:::stanli_build_id())
 })
 
 test_that("bridgestan_data passes a MIR model through unchanged", {
@@ -58,7 +58,7 @@ test_that("bridgestan_data replaces a manifest already in the data", {
   text <- bridgestan_data(model)
   expect_length(gregexpr("\"__stanli\"", text, fixed = TRUE)[[1L]], 1L)
   parsed <- parse_bridgestan_data(text)
-  expect_identical(parsed$`__stanli`$build_id, stanli_build_id())
+  expect_identical(parsed$`__stanli`$build_id, stanli:::stanli_build_id())
 })
 
 test_that("bridgestan_data keeps non-finite data tokens", {
@@ -101,7 +101,7 @@ test_that("bridgestan_data preserves whitening on whitened models", {
   q_hat <- c(0.4, -0.25)
   perm <- c(2L, 1L)
   L <- list(p = c(0L, 2L, 3L), i = c(0L, 1L, 1L), x = c(1.3, -0.4, 0.9))
-  w0 <- suppressMessages(whiten(model, q_hat, perm, L))
+  w0 <- suppressMessages(stanli:::whiten(model, q_hat, perm, L))
   text0 <- bridgestan_data(w0)
   parsed0 <- parse_bridgestan_data(text0)
   wh0 <- parsed0$`__stanli`$whiten
@@ -143,7 +143,7 @@ test_that("bridgestan_data preserves whitening on whitened models", {
     mir = parsed0$`__stanli`$mir,
     data = list(N = parsed0$N, y = unlist(parsed0$y))
   )
-  rebuilt0 <- suppressMessages(whiten(
+  rebuilt0 <- suppressMessages(stanli:::whiten(
     rebuilt0_base,
     decode_f64(wh0$q_hat, 2L),
     decode_i64_small(wh0$perm, 2L) + 1L,
@@ -157,7 +157,7 @@ test_that("bridgestan_data preserves whitening on whitened models", {
   # Low-rank whitening (k = 1).
   low <- list(c = c(1.1, 0.85), b = matrix(c(0.2, -0.3), nrow = 2L, ncol = 1L),
               w = matrix(c(0.4, 0.15), nrow = 2L, ncol = 1L))
-  w1 <- suppressMessages(whiten(model, q_hat, perm, L, lowrank = low))
+  w1 <- suppressMessages(stanli:::whiten(model, q_hat, perm, L, lowrank = low))
   text1 <- bridgestan_data(w1)
   parsed1 <- parse_bridgestan_data(text1)
   wh1 <- parsed1$`__stanli`$whiten
@@ -167,7 +167,7 @@ test_that("bridgestan_data preserves whitening on whitened models", {
   expect_identical(decode_f64(wh1$b, 2L), as.double(t(low$b)))
   expect_identical(decode_f64(wh1$w, 2L), as.double(t(low$w)))
 
-  rebuilt1 <- suppressMessages(whiten(
+  rebuilt1 <- suppressMessages(stanli:::whiten(
     rebuilt0_base,
     decode_f64(wh1$q_hat, 2L),
     decode_i64_small(wh1$perm, 2L) + 1L,

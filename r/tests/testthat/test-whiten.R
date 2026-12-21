@@ -2,7 +2,7 @@ skip_without_whiten <- function() {
   skip_without_runtime()
   skip_if_not_installed("Matrix")
   ptr <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }")
-  if (inherits(try(parameter_annotations(ptr), silent = TRUE), "try-error"))
+  if (inherits(try(stanli:::parameter_annotations(ptr), silent = TRUE), "try-error"))
     skip("runtime has no Laplace whitening")
 }
 
@@ -33,7 +33,7 @@ whiten_fixture <- function(inner, seed) {
   q_hat <- 0.2 * rnorm(n)
   perm <- sample(n)
   fx <- list(inner = inner, n = n, q_hat = q_hat, perm = perm, dense = lower,
-             model = whiten(inner, q_hat, perm,
+             model = stanli:::whiten(inner, q_hat, perm,
                             Matrix::Matrix(lower, sparse = TRUE)))
   fx$q_of_z <- function(z) {
     q <- q_hat
@@ -95,7 +95,7 @@ test_that("a whitened normal density still integrates to one", {
   L <- Matrix::Matrix(matrix(c(0.25, 0.4, 0, 1.5), 2), sparse = TRUE)
   lowrank <- list(c = c(0.5, -3), b = matrix(c(0.7, 0.2)),
                   w = matrix(c(-0.4, 0.9)))
-  model <- suppressMessages(whiten(inner, c(0.8, -0.9), c(2L, 1L), L,
+  model <- suppressMessages(stanli:::whiten(inner, c(0.8, -0.9), c(2L, 1L), L,
                                    lowrank = lowrank))
   log_det <- -(log(0.25 * 1.5) + log(0.5 * 3))
   # The density over z is normal with covariance A Sigma A', A = C' L' P,
@@ -172,7 +172,7 @@ test_that("CSC arrays give the same model as a Matrix", {
   skip_without_whiten()
   fx <- whiten_fixture(es_whiten_model(), 14)
   L <- Matrix::Matrix(fx$dense, sparse = TRUE)
-  again <- whiten(fx$inner, fx$q_hat, fx$perm, list(p = L@p, i = L@i, x = L@x))
+  again <- stanli:::whiten(fx$inner, fx$q_hat, fx$perm, list(p = L@p, i = L@i, x = L@x))
   z <- fx$points(1)[[1]]
   expect_identical(log_prob_grad(fx$model, z)$lp, log_prob_grad(again, z)$lp)
 })
@@ -213,16 +213,16 @@ test_that("invalid factors are refused", {
   ident <- seq_len(n)
   good <- Matrix::Diagonal(n)
   q_hat <- numeric(n)
-  expect_error(whiten(inner, q_hat, ident,
+  expect_error(stanli:::whiten(inner, q_hat, ident,
                       Matrix::Matrix(upper.tri(diag(n), TRUE) * 1,
                                      sparse = TRUE)), "lower")
-  expect_error(whiten(inner, q_hat[-1], ident, good), "q_hat")
-  expect_error(whiten(inner, q_hat, rep(1L, n), good), "permutation")
-  expect_error(whiten(inner, q_hat, ident,
+  expect_error(stanli:::whiten(inner, q_hat[-1], ident, good), "q_hat")
+  expect_error(stanli:::whiten(inner, q_hat, rep(1L, n), good), "permutation")
+  expect_error(stanli:::whiten(inner, q_hat, ident,
                       Matrix::Matrix(diag(c(0, rep(1, n - 1))), sparse = TRUE)),
                "diagonal")
-  expect_error(whiten(inner, q_hat, ident, Matrix::Diagonal(n + 1)), "expected")
-  expect_error(whiten(fx <- whiten(inner, q_hat, ident, good), q_hat, ident,
+  expect_error(stanli:::whiten(inner, q_hat, ident, Matrix::Diagonal(n + 1)), "expected")
+  expect_error(stanli:::whiten(fx <- stanli:::whiten(inner, q_hat, ident, good), q_hat, ident,
                       good), "already whitened")
 })
 
@@ -231,8 +231,8 @@ test_that("parameter_annotations lists annotated parameters", {
   m <- suppressWarnings(stanli_model(code = "
     parameters { real mu; @latent vector[3] a; real<lower=0> s; }
     model { a ~ normal(mu, s); }"))
-  expect_identical(parameter_annotations(m), list(a = "latent"))
-  expect_identical(parameter_annotations(es_whiten_model()), setNames(list(), character(0)))
+  expect_identical(stanli:::parameter_annotations(m), list(a = "latent"))
+  expect_identical(stanli:::parameter_annotations(es_whiten_model()), setNames(list(), character(0)))
 })
 
 test_that("the whitening routines leave R's protect stack balanced", {
@@ -241,12 +241,12 @@ test_that("the whitening routines leave R's protect stack balanced", {
   n <- inner$n_unconstrained
   noise <- capture.output(type = "message", {
     for (i in 1:3) {
-      suppressWarnings(laplace_whiten(inner, latent = "theta_tilde",
+      suppressWarnings(stanli:::laplace_whiten(inner, latent = "theta_tilde",
                                       init = numeric(n), max_outer = 1L,
                                       inner_iter = 5L))
-      whitened <- whiten(inner, numeric(n), seq_len(n), Matrix::Diagonal(n))
-      parameter_annotations(inner)
-      parameter_annotations(whitened)
+      whitened <- stanli:::whiten(inner, numeric(n), seq_len(n), Matrix::Diagonal(n))
+      stanli:::parameter_annotations(inner)
+      stanli:::parameter_annotations(whitened)
       stanli:::lw_latent_index(inner, "mu")
     }
   })
@@ -294,7 +294,7 @@ centred_model <- function(J = 12L, N = 120L) {
 test_that("laplace_whiten finds the latent block and whitens around the mode", {
   skip_without_whiten()
   m <- centred_model()
-  out <- laplace_whiten(m, seed = 3)
+  out <- stanli:::laplace_whiten(m, seed = 3)
   r <- out$report
   expect_identical(r$n, 15L)
   expect_identical(r$n_latent, 12L)
@@ -317,25 +317,25 @@ test_that("laplace_whiten finds the latent block and whitens around the mode", {
 test_that("a latent argument wins over annotations and bad names are refused", {
   skip_without_whiten()
   m <- centred_model()
-  same <- laplace_whiten(m, latent = "a", seed = 3)
+  same <- stanli:::laplace_whiten(m, latent = "a", seed = 3)
   expect_identical(same$report$latent_index, 3:14)
-  expect_error(laplace_whiten(m, latent = "nope"), "not a parameter")
-  expect_error(laplace_whiten(m, latent = c("a", "a")), "twice")
+  expect_error(stanli:::laplace_whiten(m, latent = "nope"), "not a parameter")
+  expect_error(stanli:::laplace_whiten(m, latent = c("a", "a")), "twice")
   plain <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }")
-  expect_error(laplace_whiten(plain), "@latent")
+  expect_error(stanli:::laplace_whiten(plain), "@latent")
   tuple_tp <- stanli_model(code = "
     parameters { real x; }
     transformed parameters { tuple(real, real) tp = (x, x + 1); }
     model { x ~ std_normal(); }")
-  expect_error(laplace_whiten(tuple_tp, latent = "tp"),
+  expect_error(stanli:::laplace_whiten(tuple_tp, latent = "tp"),
                "transformed parameter")
 })
 
 test_that("probe and dense patterns give the same whitening", {
   skip_without_whiten()
   m <- centred_model()
-  a <- laplace_whiten(m, seed = 3)$report
-  b <- laplace_whiten(m, seed = 3, pattern = "dense")$report
+  a <- stanli:::laplace_whiten(m, seed = 3)$report
+  b <- stanli:::laplace_whiten(m, seed = 3, pattern = "dense")$report
   expect_equal(a$q_hat, b$q_hat, tolerance = 1e-8)
   expect_identical(a$nnz_L, b$nnz_L)
   expect_lt(a$gradients$pattern_hessian, b$gradients$pattern_hessian)
@@ -351,7 +351,7 @@ test_that("laplace_whiten repairs saddles and passes the repair to whiten", {
       target += sum(c .* square(x)) / 2 - sum(square(square(x))) / 4;
       y ~ normal(0.5 * x, 1);
     }", data = list(J = 3L, c = c(1, 1.2, 1.4)))
-  expect_warning(out <- laplace_whiten(m, latent = "y", init = numeric(6)),
+  expect_warning(out <- stanli:::laplace_whiten(m, latent = "y", init = numeric(6)),
                  "replaced by absolute values")
   r <- out$report
   expect_identical(r$n_clipped, 3L)
@@ -361,10 +361,10 @@ test_that("laplace_whiten repairs saddles and passes the repair to whiten", {
   # is the identity.
   h <- log_prob_hessian(out$model, numeric(6))$hessian
   expect_lt(max(abs(h %*% h - diag(6))), 1e-7)
-  expect_warning(clip <- laplace_whiten(m, latent = "y", init = numeric(6),
+  expect_warning(clip <- stanli:::laplace_whiten(m, latent = "y", init = numeric(6),
                                         repair = "clip"), "clipped")
   expect_identical(clip$report$rank, 0L)
-  dense <- suppressWarnings(laplace_whiten(m, latent = "y", init = numeric(6),
+  dense <- suppressWarnings(stanli:::laplace_whiten(m, latent = "y", init = numeric(6),
                                            hessian = "dense"))
   expect_identical(dense$report$gradients$final_hessian, 1L + 2L * 6L)
   expect_identical(dense$report$n_colours, 6L)
@@ -373,7 +373,7 @@ test_that("laplace_whiten repairs saddles and passes the repair to whiten", {
 test_that("a whitened hierarchical model samples to the default posterior", {
   skip_without_whiten()
   m <- centred_model()
-  out <- laplace_whiten(m, seed = 3)
+  out <- stanli:::laplace_whiten(m, seed = 3)
   reference <- sample_model(m, chains = 4, seed = 21, warmup = 1000,
                             samples = 1000, refresh = 0)
   fit <- sample_model(out$model, chains = 4, seed = 22, warmup = 200,
@@ -394,14 +394,14 @@ test_that("laplace_whiten warns when mode search hits max_outer or inner_iter", 
   m <- centred_model()
   n <- m$n_unconstrained
   expect_warning(
-    laplace_whiten(m, init = numeric(n), max_outer = 1L),
+    stanli:::laplace_whiten(m, init = numeric(n), max_outer = 1L),
     "max_outer.*diag_e"
   )
   expect_warning(
-    laplace_whiten(m, init = numeric(n), max_outer = 0L, inner_iter = 1L),
+    stanli:::laplace_whiten(m, init = numeric(n), max_outer = 0L, inner_iter = 1L),
     "inner_iter.*diag_e"
   )
-  expect_no_warning(laplace_whiten(m, seed = 3))
+  expect_no_warning(stanli:::laplace_whiten(m, seed = 3))
 })
 
 test_that("laplace_whiten validates uint32 seeds and passes large seeds through", {
@@ -414,8 +414,8 @@ test_that("laplace_whiten validates uint32 seeds and passes large seeds through"
                     numeric(0), integer(0), c(1, 2), "1", TRUE,
                     4294967296, 1e20)
   for (s in bad_seeds) {
-    expect_error(laplace_whiten(m, init = numeric(n), seed = s), "seed")
-    expect_error(laplace_whiten(m, seed = s), "seed")
+    expect_error(stanli:::laplace_whiten(m, init = numeric(n), seed = s), "seed")
+    expect_error(stanli:::laplace_whiten(m, seed = s), "seed")
   }
   for (s in c(bad_seeds, list(NULL))) {
     expect_error(
@@ -433,14 +433,14 @@ test_that("laplace_whiten validates uint32 seeds and passes large seeds through"
   }
 
   for (s in list(0, 0L, 2147483648, 4294967295)) {
-    expect_no_warning(out <- laplace_whiten(m, seed = s))
+    expect_no_warning(out <- stanli:::laplace_whiten(m, seed = s))
     expect_true(all(is.finite(out$report$q_hat)))
   }
 
   # Two distinct seeds above INT_MAX must actually produce different Pathfinder
   # starting points (proving the full uint32 seed is passed through).
-  a <- laplace_whiten(m, seed = 3000000000)
-  b <- laplace_whiten(m, seed = 3000000001)
+  a <- stanli:::laplace_whiten(m, seed = 3000000000)
+  b <- stanli:::laplace_whiten(m, seed = 3000000001)
   expect_true(all(is.finite(a$report$q_hat)) && all(is.finite(b$report$q_hat)))
   expect_false(isTRUE(all.equal(a$report$theta_start, b$report$theta_start,
                                 tolerance = 0)))
@@ -466,7 +466,7 @@ test_that("laplace_whiten finds the latent block after the run seed resizes para
   expect_true(length(seeds) > 0)
   s <- seeds[[1]]
   n <- stanli:::with_run_seed(m, s)$n_unconstrained
-  out <- suppressWarnings(laplace_whiten(m, seed = s))
+  out <- suppressWarnings(stanli:::laplace_whiten(m, seed = s))
   expect_identical(out$report$n, n)
   expect_identical(out$report$latent_index, (n - 3L):n)
   expect_identical(out$report$n_theta, n - 4L)
@@ -477,7 +477,7 @@ test_that("laplace_whiten passes the builder's CSC arrays straight to the runtim
   skip_without_whiten()
   check <- function(m, out, lowrank, points) {
     r <- out$report
-    via <- whiten(stanli:::with_run_seed(m, r$seed), r$q_hat, r$perm, r$L,
+    via <- stanli:::whiten(stanli:::with_run_seed(m, r$seed), r$q_hat, r$perm, r$L,
                   lowrank)
     # The arrays from the builder are those that the Matrix round trip gives.
     for (f in c("q_hat", "perm", "col_ptr", "row_idx", "values"))
@@ -489,7 +489,7 @@ test_that("laplace_whiten passes the builder's CSC arrays straight to the runtim
       expect_identical(log_prob_grad(out$model, z), log_prob_grad(via, z))
   }
   m <- centred_model()
-  out <- laplace_whiten(m, seed = 3)
+  out <- stanli:::laplace_whiten(m, seed = 3)
   expect_s4_class(out$report$L, "dgCMatrix")
   set.seed(1)
   check(m, out, NULL, lapply(1:3, function(i) 0.5 * rnorm(15)))
@@ -501,7 +501,7 @@ test_that("laplace_whiten passes the builder's CSC arrays straight to the runtim
       target += sum(c .* square(x)) / 2 - sum(square(square(x))) / 4;
       y ~ normal(0.5 * x, 1);
     }", data = list(J = 3L, c = c(1, 1.2, 1.4)))
-  out <- suppressWarnings(laplace_whiten(saddle, latent = "y",
+  out <- suppressWarnings(stanli:::laplace_whiten(saddle, latent = "y",
                                          init = numeric(6)))
   w <- out$model$whitening$lowrank
   k <- out$report$rank
@@ -514,9 +514,9 @@ test_that("laplace_whiten passes the builder's CSC arrays straight to the runtim
 test_that("laplace_whiten returns report$L as CSC arrays without Matrix", {
   skip_without_whiten()
   m <- centred_model()
-  with_matrix <- laplace_whiten(m, seed = 3)
+  with_matrix <- stanli:::laplace_whiten(m, seed = 3)
   local_mocked_bindings(has_matrix = function() FALSE)
-  out <- laplace_whiten(m, seed = 3)
+  out <- stanli:::laplace_whiten(m, seed = 3)
   L <- out$report$L
   expect_identical(names(L), c("p", "i", "x", "dims"))
   expect_identical(L$p, with_matrix$report$L@p)
@@ -527,8 +527,8 @@ test_that("laplace_whiten returns report$L as CSC arrays without Matrix", {
   z <- 0.5 * seq(-1, 1, length.out = 15)
   expect_identical(log_prob_grad(out$model, z),
                    log_prob_grad(with_matrix$model, z))
-  # whiten() takes the list form back without the Matrix package.
-  via <- whiten(m, out$report$q_hat, out$report$perm, L)
+  # stanli:::whiten() takes the list form back without the Matrix package.
+  via <- stanli:::whiten(m, out$report$q_hat, out$report$perm, L)
   expect_identical(log_prob_grad(via, z), log_prob_grad(out$model, z))
   # A rebuild applies the whitening again.
   expect_identical(log_prob_grad(stanli:::with_run_seed(out$model, 99), z),

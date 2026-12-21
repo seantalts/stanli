@@ -28,9 +28,23 @@
  * fuses a * b + c into one FMA. So the JIT is on only where the compiler
  * cannot fuse it either: with -ffp-contract=off, which the package's
  * configure confirms by defining STANLI_FP_CONTRACT_OFF, or on x86-64 for a
- * CPU without FMA3 or FMA4 (no -march that enables either). */
+ * CPU without FMA3 or FMA4 (no -march that enables either).
+ *
+ * Clang's -fsanitize=undefined enables -fsanitize=function on Clang 17+,
+ * which reads a type signature immediately before each indirect call target
+ * and crashes on JIT-mapped pages. Disable the default CRAN JIT under Clang
+ * UBSan so those builds cleanly run the interpreter. */
+#if defined(__clang__) && defined(__SANITIZE_UNDEFINED__)
+#define STANLI_CLANG_UBSAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer) || \
+    __has_feature(function_sanitizer)
+#define STANLI_CLANG_UBSAN 1
+#endif
+#endif
+
 #if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) &&    \
-    !defined(__EMSCRIPTEN__) &&                                        \
+    !defined(STANLI_CLANG_UBSAN) && !defined(__EMSCRIPTEN__) &&        \
     (((defined(__APPLE__) || defined(__linux__)) &&                    \
       (defined(__aarch64__) || defined(__x86_64__))) ||                \
      (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)))) && \
@@ -103,6 +117,36 @@ typedef struct stanli_jit_jacobian_io {
   X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, Binary, Lbeta, 2,               \
     stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
   X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Unary, Erfc, 1,  \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_EXPM1, jit_block_expm1, block_expm1, Unary, Expm1, 1,                \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_EXP, 0)               \
+  X(BLOCK_TANH, jit_block_tanh, block_tanh, Unary, Tanh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_TANH_SLOPE, 0)        \
+  X(BLOCK_SINH, jit_block_sinh, block_sinh, Unary, Sinh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COSH, 0)              \
+  X(BLOCK_COSH, jit_block_cosh, block_cosh, Unary, Cosh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_SINH, 0)              \
+  X(BLOCK_TANH_SLOPE, jit_block_tanh_slope, block_tanh_slope, Unary, Tanh, 1,  \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_SIN, jit_block_sin, block_sin, Unary, Sin, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COS, 0)               \
+  X(BLOCK_COS, jit_block_cos, block_cos, Unary, Cos, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COS_SLOPE, 0)         \
+  X(BLOCK_COS_SLOPE, jit_block_cos_slope, block_cos_slope, Unary, Cos, 1,      \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_TAN, jit_block_tan, block_tan, Unary, Tan, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ATAN, jit_block_atan, block_atan, Unary, Atan, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ASIN, jit_block_asin, block_asin, Unary, Asin, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ACOS, jit_block_acos, block_acos, Unary, Acos, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ATAN2, jit_block_atan2, block_atan2, Binary, Atan2, 2,               \
+    stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
+  X(BLOCK_ERF, jit_block_erf, block_erf, Unary, Erf, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_ERF_SLOPE, 0)         \
+  X(BLOCK_ERF_SLOPE, jit_block_erf_slope, block_erf_slope, Unary, Erf, 1,      \
     stanli_jit_block_unary_fn, 0, 0, -1, 1)
 
 typedef enum stanli_jit_fn_id {
@@ -129,8 +173,25 @@ typedef void (*stanli_jit_block_unary_fn)(const double* in, double* out,
 typedef void (*stanli_jit_block_binary_fn)(const double* a, const double* b,
                                            double* out, int32_t nb);
 
+#if defined(__clang__)
+#define STANLI_NO_SANITIZE_FUNCTION __attribute__((no_sanitize("function")))
+#else
+#define STANLI_NO_SANITIZE_FUNCTION
+#endif
+
 #ifdef __cplusplus
 }
+
+namespace stanli {
+/* Clang's -fsanitize=function reads a type signature before each indirect call
+ * target. JIT-emitted machine code has none, so route calls to JIT entries
+ * through this helper. */
+template <class F, class... Args>
+STANLI_NO_SANITIZE_FUNCTION inline decltype(auto) call_jit(F fn,
+                                                           Args&&... args) {
+  return fn(static_cast<Args&&>(args)...);
+}
+}  // namespace stanli
 #endif
 
 #endif

@@ -524,12 +524,13 @@ COPYRIGHT_HOLDERS = [
     ('"Walnutpie Developers"', "walnutpie headers"),
     ('"Lawrence Livermore National Security"', "SUNDIALS N_Vector source"),
     ('"Southern Methodist University"', "SUNDIALS N_Vector source"),
+    ('"Sun Microsystems, Inc."', "FDLIBM-derived special-function coefficients"),
 ]
 
 
 COPYRIGHT_FIELD = ("See the file inst/COPYRIGHTS for the copyright holders "
                    "and licenses of the bundled Stan Math, Stan, "
-                   "RapidJSON, SUNDIALS and walnutpie code.")
+                   "RapidJSON, SUNDIALS, walnutpie and FDLIBM-derived code.")
 
 
 def cran_description(text: str) -> str:
@@ -727,6 +728,8 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
     shutil.copy2(repo / "deps/stan/LICENSE.md", licenses / "stan-LICENSE.md")
     shutil.copy2(pinned_dir(repo, "deps/math/lib/sundials_*") / "LICENSE",
                  licenses / "sundials-LICENSE")
+    shutil.copy2(CRAN_TEMPLATES / "fdlibm-LICENSE.txt",
+                 licenses / "fdlibm-LICENSE.txt")
     shutil.copy2(CRAN_TEMPLATES / "COPYRIGHTS", pkg / "inst/COPYRIGHTS")
     walnutpie = repo / "runtime/ext/walnutpie/LICENSE"
     (pkg / "src/runtime/ext/walnutpie").mkdir(parents=True, exist_ok=True)

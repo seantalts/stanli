@@ -892,42 +892,58 @@ void FnEmitter::inst(uint32_t id) {
       out_.u8(0x1B);
       break;
     }
-    case Op::Load: {
+    case Op::Load:
+    case Op::Load8Z:
+    case Op::Load16Z: {
       uint32_t off;
       addr(in, &off);
-      switch (in.type) {
-        case Type::I32:
-          out_.mem(0x28, 2, off);
-          break;
-        case Type::I64:
-          out_.mem(0x29, 3, off);
-          break;
-        case Type::F64:
-          out_.mem(0x2B, 3, off);
-          break;
-        default:
-          out_.simd_mem(0, off);
-          break;
+      if (in.op == Op::Load8Z) {
+        out_.mem(0x2D, 0, off);
+      } else if (in.op == Op::Load16Z) {
+        out_.mem(0x2F, 1, off);
+      } else {
+        switch (in.type) {
+          case Type::I32:
+            out_.mem(0x28, 2, off);
+            break;
+          case Type::I64:
+            out_.mem(0x29, 3, off);
+            break;
+          case Type::F64:
+            out_.mem(0x2B, 3, off);
+            break;
+          default:
+            out_.simd_mem(0, off);
+            break;
+        }
       }
       break;
     }
-    case Op::Store: {
+    case Op::Store:
+    case Op::Store8:
+    case Op::Store16: {
       uint32_t off;
       addr(in, &off);
       get(in.c);
-      switch (f_.insts[in.c].type) {
-        case Type::I32:
-          out_.mem(0x36, 2, off);
-          break;
-        case Type::I64:
-          out_.mem(0x37, 3, off);
-          break;
-        case Type::F64:
-          out_.mem(0x39, 3, off);
-          break;
-        default:
-          out_.simd_mem(11, off);
-          break;
+      if (in.op == Op::Store8) {
+        out_.mem(0x3A, 0, off);
+      } else if (in.op == Op::Store16) {
+        out_.mem(0x3B, 1, off);
+      } else {
+        switch (f_.insts[in.c].type) {
+          case Type::I32:
+            out_.mem(0x36, 2, off);
+            break;
+          case Type::I64:
+            out_.mem(0x37, 3, off);
+            break;
+          case Type::F64:
+            out_.mem(0x39, 3, off);
+            break;
+          default:
+            out_.simd_mem(11, off);
+            break;
+        }
       }
       return;
     }
@@ -994,9 +1010,10 @@ void FnEmitter::inst(uint32_t id) {
       break;
     case Op::Vany:
     case Op::Vall:
+    case Op::Vmovemask:
       if (local_[id] == kNone) return;
       get(in.a);
-      out_.simd(in.op == Op::Vany ? 83 : 195);
+      out_.simd(in.op == Op::Vany ? 83 : in.op == Op::Vall ? 195 : 196);
       break;
     case Op::TrapIf:
       get(in.a);

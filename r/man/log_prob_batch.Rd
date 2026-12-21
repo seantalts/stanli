@@ -19,7 +19,7 @@ its density without them the first time it is asked.}
 
 \item{cores}{The number of threads, at least 1. The runtime uses no more
 threads than there are points, and one in a build without threads (see
-[stanli_thread_safe()]).}
+`thread_safe` in [stanli_runtime_info()]).}
 }
 \value{
 A numeric vector with one log density per row of `q`. A point

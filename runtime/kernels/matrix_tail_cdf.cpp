@@ -1,5 +1,7 @@
 // The CDFs that the recorder cannot take (STANLI_TAIL_CDF_LIST and
 // STANLI_TAIL_INT_CDF_LIST), split from matrix_fns.cpp.
+#include "inc_beta_grad.hpp"
+
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 
@@ -498,8 +500,10 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
   const int64_t size_phi_mu = std::max(lm, lp);
   std::vector<double> phi_mu((size_t)size_phi_mu);
   for (int64_t i = 0; i < size_phi_mu; ++i) {
-    const double phi = tcdf_val(ctx, 1, i);
-    phi_mu[(size_t)i] = phi / (phi + tcdf_val(ctx, 0, i));
+    const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
+    const double scale = std::max(phi, mu);
+    const double phi_s = phi / scale, mu_s = mu / scale;
+    phi_mu[(size_t)i] = phi_s / (phi_s + mu_s);
   }
   // beta_lcdf(y = phi_mu, alpha = phi, beta = n + 1)
   const auto y_val = [&](int64_t i) {
@@ -509,15 +513,20 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
   const int64_t size_alpha = lp, size_beta = size_n;
   const int64_t size_alpha_beta = std::max(size_alpha, size_beta);
   const int64_t N = std::max(size_phi_mu, size_alpha_beta);
-  std::vector<double> digamma_alpha((size_t)size_alpha),
-      digamma_beta((size_t)size_beta), digamma_sum((size_t)size_alpha_beta);
-  for (int64_t i = 0; i < size_alpha; ++i)
-    digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
-  for (int64_t i = 0; i < size_beta; ++i)
-    digamma_beta[(size_t)i] = stan::math::digamma(beta_val(i));
-  for (int64_t i = 0; i < size_alpha_beta; ++i)
-    digamma_sum[(size_t)i] =
-        stan::math::digamma(tcdf_val(ctx, 1, i) + beta_val(i));
+  std::vector<double> digamma_alpha, digamma_beta, digamma_sum;
+  auto ensure_digammas = [&]() {
+    if (!digamma_alpha.empty()) return;
+    digamma_alpha.resize((size_t)size_alpha);
+    digamma_beta.resize((size_t)size_beta);
+    digamma_sum.resize((size_t)size_alpha_beta);
+    for (int64_t i = 0; i < size_alpha; ++i)
+      digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
+    for (int64_t i = 0; i < size_beta; ++i)
+      digamma_beta[(size_t)i] = stan::math::digamma(beta_val(i));
+    for (int64_t i = 0; i < size_alpha_beta; ++i)
+      digamma_sum[(size_t)i] =
+          stan::math::digamma(tcdf_val(ctx, 1, i) + beta_val(i));
+  };
   const auto at = [](const std::vector<double>& v, int64_t i) {
     return v[v.size() == 1 ? 0 : (size_t)i];
   };
@@ -527,18 +536,32 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
     const double y_dbl = y_val(i);
     const double alpha_dbl = tcdf_val(ctx, 1, i);
     const double beta_dbl = beta_val(i);
-    const double betafunc_dbl = stan::math::beta(alpha_dbl, beta_dbl);
     const double Pn = stan::math::inc_beta(alpha_dbl, beta_dbl, y_dbl);
-    const double inv_Pn = stan::math::inv(Pn);
-    tcdf_at(partial_y, i) += std::pow(1 - y_dbl, beta_dbl - 1) *
-                             std::pow(y_dbl, alpha_dbl - 1) * inv_Pn /
-                             betafunc_dbl;
-    double g1 = 0;
-    double g2 = 0;
-    stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, beta_dbl, y_dbl,
-                                  at(digamma_alpha, i), at(digamma_beta, i),
-                                  at(digamma_sum, i), betafunc_dbl);
-    tcdf_at(partial_alpha, i) += g1 * inv_Pn;
+    double d_y = 0.0, d_a = 0.0, d_b = 0.0;
+    if (Pn > 0.0 && dens::log_inc_beta_grad(alpha_dbl, beta_dbl, y_dbl, false,
+                                            Pn, d_y, d_a, d_b)) {
+      if (!std::isfinite(d_y)) {
+        const double betafunc_dbl = stan::math::beta(alpha_dbl, beta_dbl);
+        d_y = std::pow(1 - y_dbl, beta_dbl - 1) *
+              std::pow(y_dbl, alpha_dbl - 1) * stan::math::inv(Pn) /
+              betafunc_dbl;
+      }
+      tcdf_at(partial_y, i) += d_y;
+      tcdf_at(partial_alpha, i) += d_a;
+    } else {
+      ensure_digammas();
+      const double betafunc_dbl = stan::math::beta(alpha_dbl, beta_dbl);
+      const double inv_Pn = stan::math::inv(Pn);
+      tcdf_at(partial_y, i) += std::pow(1 - y_dbl, beta_dbl - 1) *
+                               std::pow(y_dbl, alpha_dbl - 1) * inv_Pn /
+                               betafunc_dbl;
+      double g1 = 0;
+      double g2 = 0;
+      stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, beta_dbl, y_dbl,
+                                    at(digamma_alpha, i), at(digamma_beta, i),
+                                    at(digamma_sum, i), betafunc_dbl);
+      tcdf_at(partial_alpha, i) += g1 * inv_Pn;
+    }
   }
   std::vector<double>& mu_adj = adj[0];
   std::vector<double>& phi_adj = adj[1];
@@ -548,16 +571,17 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
   for (int64_t i = 0; i < size_phi_mu; ++i)
     phi_mu_adj[(size_t)i] += seed * partial_y[(size_t)i];
   for (int64_t i = size_phi_mu - 1; i >= 0; --i) {
-    const double phi = tcdf_val(ctx, 1, i);
-    const double sum = phi + tcdf_val(ctx, 0, i);
+    const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
     const double g = phi_mu_adj[(size_t)i];
-    // phi / sum
-    double sum_adj = 0.0;
-    tcdf_at(phi_adj, i) += g / sum;
-    sum_adj -= g * phi / (sum * sum);
-    // phi + mu
-    tcdf_at(phi_adj, i) += sum_adj;
-    tcdf_at(mu_adj, i) += sum_adj;
+    // Overflow/underflow-safe partial of phi / (phi + mu):
+    //   d/dphi =  mu / (phi + mu)^2 =  (g / scale) * (mu_s / sum_s^2)
+    //   d/dmu  = -phi / (phi + mu)^2 = -(g / scale) * (phi_s / sum_s^2)
+    const double scale = std::max(phi, mu);
+    const double phi_s = phi / scale, mu_s = mu / scale;
+    const double sum_s = phi_s + mu_s;
+    const double factor = (g / scale) / (sum_s * sum_s);
+    tcdf_at(phi_adj, i) += factor * mu_s;
+    tcdf_at(mu_adj, i) -= factor * phi_s;
   }
   return adj;
 }
@@ -590,17 +614,22 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
   bool negative = false;
   for (int64_t i = 0; i < size_n; ++i) negative = negative || n_val(i) < 0;
   if (!negative) {
-    std::vector<double> digamma_n((size_t)size_n),
-        digamma_alpha((size_t)size_alpha), digamma_sum((size_t)size_n_alpha);
-    for (int64_t i = 0; i < size_n; ++i)
-      digamma_n[(size_t)i] = stan::math::digamma(n_val(i) + 1);
-    for (int64_t i = 0; i < size_alpha; ++i)
-      digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
-    for (int64_t i = 0; i < size_n_alpha; ++i) {
-      const double n_dbl = n_val(i);
-      const double alpha_dbl = tcdf_val(ctx, 1, i);
-      digamma_sum[(size_t)i] = stan::math::digamma(n_dbl + alpha_dbl + 1);
-    }
+    std::vector<double> digamma_n, digamma_alpha, digamma_sum;
+    auto ensure_digammas = [&]() {
+      if (!digamma_n.empty()) return;
+      digamma_n.resize((size_t)size_n);
+      digamma_alpha.resize((size_t)size_alpha);
+      digamma_sum.resize((size_t)size_n_alpha);
+      for (int64_t i = 0; i < size_n; ++i)
+        digamma_n[(size_t)i] = stan::math::digamma(n_val(i) + 1);
+      for (int64_t i = 0; i < size_alpha; ++i)
+        digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
+      for (int64_t i = 0; i < size_n_alpha; ++i) {
+        const double n_dbl = n_val(i);
+        const double alpha_dbl = tcdf_val(ctx, 1, i);
+        digamma_sum[(size_t)i] = stan::math::digamma(n_dbl + alpha_dbl + 1);
+      }
+    };
     for (int64_t i = 0; i < N; ++i) {
       // INT_MAX returns -inf with the partials gathered so far.
       if (n_val(i) == std::numeric_limits<int>::max()) break;
@@ -610,18 +639,31 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
       const double inv_beta_p1 = stan::math::inv(beta_dbl + 1);
       const double p_dbl = beta_dbl * inv_beta_p1;
       const double d_dbl = stan::math::square(inv_beta_p1);
-      const double Pi =
-          1.0 - stan::math::inc_beta(alpha_dbl, n_dbl + 1.0, p_dbl);
-      const double beta_func = stan::math::beta(n_dbl + 1, alpha_dbl);
-      double g1 = 0;
-      double g2 = 0;
-      stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, n_dbl + 1, p_dbl,
-                                    at(digamma_alpha, i), at(digamma_n, i),
-                                    at(digamma_sum, i), beta_func);
-      tcdf_at(partial_alpha, i) -= g1 / Pi;
-      tcdf_at(partial_beta, i) -= d_dbl * std::pow(1 - p_dbl, n_dbl) *
-                                  std::pow(p_dbl, alpha_dbl - 1) /
-                                  (beta_func * Pi);
+      const double I = stan::math::inc_beta(alpha_dbl, n_dbl + 1.0, p_dbl);
+      const double Pi = 1.0 - I;
+      double d_p = 0.0, d_a = 0.0, d_b = 0.0;
+      if (Pi > 0.0 && dens::log_inc_beta_grad(alpha_dbl, n_dbl + 1.0, p_dbl,
+                                              true, I, d_p, d_a, d_b)) {
+        if (!std::isfinite(d_p)) {
+          const double beta_func = stan::math::beta(n_dbl + 1, alpha_dbl);
+          d_p = -std::pow(1 - p_dbl, n_dbl) * std::pow(p_dbl, alpha_dbl - 1) /
+                (beta_func * Pi);
+        }
+        tcdf_at(partial_alpha, i) += d_a;
+        tcdf_at(partial_beta, i) += d_dbl * d_p;
+      } else {
+        ensure_digammas();
+        const double beta_func = stan::math::beta(n_dbl + 1, alpha_dbl);
+        double g1 = 0;
+        double g2 = 0;
+        stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, n_dbl + 1, p_dbl,
+                                      at(digamma_alpha, i), at(digamma_n, i),
+                                      at(digamma_sum, i), beta_func);
+        tcdf_at(partial_alpha, i) -= g1 / Pi;
+        tcdf_at(partial_beta, i) -= d_dbl * std::pow(1 - p_dbl, n_dbl) *
+                                    std::pow(p_dbl, alpha_dbl - 1) /
+                                    (beta_func * Pi);
+      }
     }
   }
   std::vector<double>& mu_adj = adj[0];
@@ -634,15 +676,95 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
   for (int64_t i = size_beta - 1; i >= 0; --i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
     const double g = beta_adj[(size_t)i];
-    // phi / mu
-    tcdf_at(phi_adj, i) += g / mu;
-    tcdf_at(mu_adj, i) -= g * phi / (mu * mu);
+    // phi / mu without squaring mu (avoids overflow/underflow at 1e+-155).
+    const double g_over_mu = g / mu;
+    tcdf_at(phi_adj, i) += g_over_mu;
+    tcdf_at(mu_adj, i) -= g_over_mu * (phi / mu);
   }
   return adj;
 }
 
-#define STANLI_NB2_KERNEL(fn, reverse)                                       \
+// Single-pass forward + unit-seed gradient for neg_binomial_2_{lcdf,lccdf}
+// when all inputs are valid positive finite numbers, outcomes are in
+// [0, INT_MAX), and inc_beta stays strictly in (0, 1). Eliminates the second
+// inc_beta call and heap allocations of the general reverse path.
+template <bool Complement>
+bool try_nb2_fast_fwd(KernelCtx& ctx) {
+  const bool need_grad = !values_only(ctx);
+  if (need_grad && ctx.scratch == nullptr) return false;
+  const int* n = ctx.idata;
+  const int64_t size_n = ctx.n_idata, lm = ctx.in[0].len, lp = ctx.in[1].len;
+  if (size_n == 0 || lm == 0 || lp == 0) return false;
+  const int64_t N = std::max(size_n, std::max(lm, lp));
+  if ((size_n != 1 && size_n != N) || (lm != 1 && lm != N) ||
+      (lp != 1 && lp != N))
+    return false;
+  for (int64_t i = 0; i < lm; ++i) {
+    const double v = ctx.in[0].data[i];
+    if (!(v > 0.0 && std::isfinite(v))) return false;
+  }
+  for (int64_t i = 0; i < lp; ++i) {
+    const double v = ctx.in[1].data[i];
+    if (!(v > 0.0 && std::isfinite(v))) return false;
+  }
+  for (int64_t i = 0; i < size_n; ++i) {
+    if (n[i] < 0 || n[i] == std::numeric_limits<int>::max()) return false;
+  }
+  double* mu_adj = need_grad ? ctx.scratch : nullptr;
+  double* phi_adj = need_grad ? ctx.scratch + lm : nullptr;
+  if (need_grad) {
+    std::fill_n(mu_adj, lm, 0.0);
+    std::fill_n(phi_adj, lp, 0.0);
+  }
+  double log_p = 0.0;
+  for (int64_t i = 0; i < N; ++i) {
+    const double mu = ctx.in[0].data[lm == 1 ? 0 : i];
+    const double phi = ctx.in[1].data[lp == 1 ? 0 : i];
+    const double n_dbl = static_cast<double>(n[size_n == 1 ? 0 : i]);
+    const double b_dbl = n_dbl + 1.0;
+    double y_dbl = 0.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
+    double beta_dbl = 0.0, inv_beta_p1 = 0.0;
+    if constexpr (Complement) {
+      beta_dbl = phi / mu;
+      inv_beta_p1 = 1.0 / (beta_dbl + 1.0);
+      y_dbl = beta_dbl * inv_beta_p1;
+    } else {
+      scale = std::max(phi, mu);
+      phi_s = phi / scale;
+      mu_s = mu / scale;
+      sum_s = phi_s + mu_s;
+      y_dbl = phi_s / sum_s;
+    }
+    if (!(y_dbl > 0.0 && y_dbl < 1.0)) return false;
+    const double I = stan::math::inc_beta(phi, b_dbl, y_dbl);
+    const double P = Complement ? 1.0 - I : I;
+    if (!(P > 0.0)) return false;
+    if (need_grad) {
+      double d_y = 0.0, d_a = 0.0, d_b = 0.0;
+      if (!dens::log_inc_beta_grad(phi, b_dbl, y_dbl, Complement, I, d_y, d_a,
+                                   d_b) ||
+          !std::isfinite(d_y)) {
+        return false;
+      }
+      if constexpr (Complement) {
+        const double g_over_mu = (inv_beta_p1 * inv_beta_p1 * d_y) / mu;
+        mu_adj[lm == 1 ? 0 : i] -= g_over_mu * beta_dbl;
+        phi_adj[lp == 1 ? 0 : i] += d_a + g_over_mu;
+      } else {
+        const double factor = (d_y / scale) / (sum_s * sum_s);
+        mu_adj[lm == 1 ? 0 : i] -= factor * phi_s;
+        phi_adj[lp == 1 ? 0 : i] += d_a + factor * mu_s;
+      }
+    }
+    log_p += std::log(P);
+  }
+  ctx.out.data[0] = log_p;
+  return true;
+}
+
+#define STANLI_NB2_KERNEL(fn, reverse, comp)                                 \
   void fn##_fwd(KernelCtx& ctx) {                                            \
+    if (try_nb2_fast_fwd<comp>(ctx)) return;                                 \
     Eigen::Map<const Eigen::VectorXi> y(                                     \
         ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                  \
     const TcdfArg a0 = tcdf_arg(ctx, 0), a1 = tcdf_arg(ctx, 1);              \
@@ -652,8 +774,8 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
     tcdf_stash<2>(ctx, reverse);                                             \
   }                                                                          \
   void fn##_bwd(KernelCtx& ctx) { tcdf_bwd<2>(ctx, reverse); }
-STANLI_NB2_KERNEL(neg_binomial_2_lcdf, nb2_lcdf_reverse)
-STANLI_NB2_KERNEL(neg_binomial_2_lccdf, nb2_lccdf_reverse)
+STANLI_NB2_KERNEL(neg_binomial_2_lcdf, nb2_lcdf_reverse, false)
+STANLI_NB2_KERNEL(neg_binomial_2_lccdf, nb2_lccdf_reverse, true)
 #undef STANLI_NB2_KERNEL
 
 }  // namespace

@@ -135,7 +135,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix_impl(
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
     return false;
   }
-  if (a >= 12.0) {
+  if (a >= 8.0) {
     if (a > 1e8) return false;
     const double ratio = x / a;
     if (!(ratio > 0.0 && std::isfinite(ratio))) return false;
@@ -153,7 +153,15 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix_impl(
       const Dd u = dd_add(r, {-1.0, 0.0});
       log1pm = dd_add(lr, {-u.hi, -u.lo});
     }
-    const double stir = block_math::lbeta_stirling_diff(a);
+    double stir = block_math::lbeta_stirling_diff(a);
+    if (a < 12.0) {
+      const double inv_a = 1.0 / a;
+      const double z = inv_a * inv_a;
+      const double z6 = (z * z * z) * (z * z * z);
+      const double tail =
+          (0.00641025641025641026 - 0.02955065359477124183 * z) * z6 * inv_a;
+      stir += tail;
+    }
     const Dd a_log = dd_mul({a, 0.0}, log1pm);
     const Dd e = dd_add(a_log, {-stir, 0.0});
     if (e.hi < -695.0 || e.hi > 695.0 || !std::isfinite(e.hi)) {
@@ -204,6 +212,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
     double a, double x, double& sum_out, int max_iter = 500) noexcept {
   double term = 1.0 / a;
   double sum = term;
+  double comp = 0.0;
   constexpr double kEps = 2.2204460492503131e-16;  // 2^-52
   // Pair two terms per division when overflow-safe to halve serial fdiv
   // latency on the common regime (e.g. a <= 1e60, x <= 1e60).
@@ -215,8 +224,12 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
       const double d1 = d0 + 1.0;
       const double inv = 1.0 / (d0 * d1);
       const double num = (term * x) * (d1 + x);
+      const double add = num * inv;
       term = (term * x2) * inv;
-      sum += num * inv;
+      const double y = add - comp;
+      const double u = sum + y;
+      comp = (u - sum) - y;
+      sum = u;
       if (term <= sum * kEps && d1 > x) {
         sum_out = sum;
         return std::isfinite(sum);
@@ -227,7 +240,10 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
   for (int n = 1; n <= max_iter; ++n) {
     const double an = a + static_cast<double>(n);
     term *= x / an;
-    sum += term;
+    const double y = term - comp;
+    const double u = sum + y;
+    comp = (u - sum) - y;
+    sum = u;
     if (term <= sum * kEps && an > x) {
       sum_out = sum;
       return std::isfinite(sum);
@@ -333,17 +349,26 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_series_with_grad(
   // psi(a + 1) = digamma(a + 1).
   double d = log_x - block_math::digamma_scalar(a + 1.0);
   double sum_t = t;
+  double comp_t = 0.0;
   double sum_d = t * d;
-  constexpr double kEps = 2.2204460492503131e-15;
+  double comp_d = 0.0;
+  constexpr double kEps = 2.2204460492503131e-16;
+  constexpr double kGradEps = 2.2204460492503131e-15;
   for (int n = 1; n <= max_iter; ++n) {
     const double an = a + static_cast<double>(n);
     t *= x / an;
     d -= 1.0 / an;
-    sum_t += t;
+    const double yt = t - comp_t;
+    const double ut = sum_t + yt;
+    comp_t = (ut - sum_t) - yt;
+    sum_t = ut;
     const double td = t * d;
-    sum_d += td;
+    const double yd = td - comp_d;
+    const double ud = sum_d + yd;
+    comp_d = (ud - sum_d) - yd;
+    sum_d = ud;
     if (an > x && t <= kEps * sum_t &&
-        std::fabs(td) <= kEps * (std::fabs(sum_d) + sum_t)) {
+        std::fabs(td) <= kGradEps * (std::fabs(sum_d) + sum_t)) {
       if (!std::isfinite(sum_t) || !std::isfinite(sum_d)) return false;
       p_out = sum_t;
       dp_da_out = sum_d;
@@ -418,7 +443,10 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_q(double a, double x,
     if (!try_lower_gamma_series(a, x, s)) return false;
     const double p = prefix * s;
     if (!(p >= 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    // Stay on the strictly-positive lower series until p is near 1: the upper
+    // CF alternates for x < a and loses precision (and iterations) when p is
+    // only moderately above 0.5.
+    if (p > 0.9) {
       double cf;
       if (!try_upper_gamma_cf(a, x, cf)) return false;
       const double q = prefix * cf;
@@ -471,7 +499,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
       if (!try_lower_gamma_series(a, x, s)) return false;
       const double p = prefix * s;
       if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-      if (p > 0.5) {
+      if (p > 0.9) {
         double cf;
         if (!try_upper_gamma_cf(a, x, cf)) return false;
         return finish_from_q(prefix * cf, 0.0, true);
@@ -485,7 +513,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
     double p, dp;
     if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
     if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    if (p > 0.9) {
       double cf, dlog_cf;
       if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
       const double q = prefix * cf;
@@ -575,7 +603,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
     if (!try_lower_gamma_series(a, x, s)) return false;
     const double p = prefix * s;
     if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    if (p > 0.9) {
       double cf;
       if (!try_upper_gamma_cf(a, x, cf)) return false;
       log_q_out = log_prefix + block_math::log_scalar(cf);
@@ -594,7 +622,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
   double p, dp;
   if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
   if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-  if (p > 0.5) {
+  if (p > 0.9) {
     double cf, dlog_cf;
     if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
     log_q_out = log_prefix + block_math::log_scalar(cf);
@@ -745,7 +773,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
   if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
   if (p < 1e-12 || (1.0 - p) == 1.0) return false;
   const double q = 1.0 - p;
-  if (p > 0.5) {
+  if (p > 0.9) {
     // Avoid cancellation in 1 - p using upper CF.
     double cf;
     if (!try_upper_gamma_cf(a, lam, cf)) return false;

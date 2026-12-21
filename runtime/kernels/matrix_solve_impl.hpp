@@ -224,7 +224,8 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
   } else if constexpr (Kind == SolveKind::TriLow) {
     if constexpr (B == kDyn) {
       const int64_t n = a.rows();
-      if (dense_blas::use_solve(n)) {
+      const int64_t cols = dividend_var ? g.cols() : n;
+      if (dense_blas::use_tri_solve(n, cols)) {
         constexpr bool kLower = (Tri == Eigen::Lower);
         if (dividend_var) {
           Rect y = g;
@@ -586,7 +587,11 @@ void solve_fwd(KernelCtx& ctx) {
                                 n, k, a.data(), n, b.data(), k, ctx.out.data, k,
                                 stan::math::CONSTRAINT_TOLERANCE);
       if (rc == 0) return;
-    } else if constexpr (Kind == SolveKind::TriLow) {
+    }
+  }
+#endif
+  if constexpr (Kind == SolveKind::TriLow) {
+    if (dense_blas::use_tri_solve(n, k)) {
       constexpr const char* fn =
           Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
       stan::math::check_square(fn, "A", a);
@@ -594,17 +599,13 @@ void solve_fwd(KernelCtx& ctx) {
         stan::math::check_multiplicable(fn, "A", a, "b", b);
       else
         stan::math::check_multiplicable(fn, "b", b, "A", a);
-      const int64_t sz = br * bc;
-      if (ctx.out.data != b.data())
-        std::copy_n(b.data(), static_cast<size_t>(sz), ctx.out.data);
-      if (jit_small_linalg::trsm(Left, /*lower=*/true, /*trans=*/false,
-                                 /*unit=*/false, n, k, a.data(), n,
-                                 ctx.out.data, br) == 0) {
-        return;
-      }
+      MapM out(ctx.out.data, br, bc);
+      out = b;
+      dense_blas::trsm(Left, /*lower=*/true, /*trans=*/false, /*unit=*/false,
+                       br, bc, 1.0, a.data(), n, out.data(), br);
+      return;
     }
   }
-#endif
   const bool small = small_solve(n, k);
   if constexpr (Left && Kind == SolveKind::Plain) {
     if ((ctx.variant & 1u) && !values_only(ctx) && n > 0) {
@@ -646,21 +647,6 @@ void solve_fwd(KernelCtx& ctx) {
           MapM(ctx.out.data, y.cols(), n) = y.transpose();
         return;
       }
-    }
-  } else if constexpr (Kind == SolveKind::TriLow) {
-    if (dense_blas::use_solve(n)) {
-      constexpr const char* fn =
-          Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
-      stan::math::check_square(fn, "A", a);
-      if constexpr (Left)
-        stan::math::check_multiplicable(fn, "A", a, "b", b);
-      else
-        stan::math::check_multiplicable(fn, "b", b, "A", a);
-      MapM out(ctx.out.data, br, bc);
-      out = b;
-      dense_blas::trsm(Left, /*lower=*/true, /*trans=*/false, /*unit=*/false,
-                       br, bc, 1.0, a.data(), n, out.data(), br);
-      return;
     }
   }
   // A vector dividend (variant bit 1) keeps its Eigen vector type, whose

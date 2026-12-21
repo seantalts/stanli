@@ -1,0 +1,446 @@
+// poisson_binomial_{lpmf,cdf,lcdf,lccdf}(y | theta), after Stan Math's
+// prim/prob/poisson_binomial_{lpmf,cdf,lcdf,lccdf}.hpp and
+// prim/fun/poisson_binomial_log_probs.hpp.
+//
+// Builds the dynamic programming table once up to the needed tail depth
+// instead of once per outcome when y is an array[] int, and splits CDF/CCDF
+// tails around the mean mu = sum(theta) so neither side loses precision to
+// log1m(1 - eps) or log1m_exp(~0).
+
+void pb_check_args(string fn, int y, vector theta) {
+  int n = rows(theta);
+  if (!(y >= 0 && y <= n))
+    reject(fn, ": Successes variable is ", y,
+           ", but must be in the interval [0, ", n, "]");
+  check_finite_vector(fn, "Probability parameters", theta);
+  for (i in 1:n) {
+    if (!(theta[i] >= 0 && theta[i] <= 1))
+      reject(fn, ": Probability parameters[", i, "] is ", theta[i],
+             ", but must be in the interval [0, 1]");
+  }
+}
+
+void pb_check_args_array(string fn, array[] int y, vector theta) {
+  if (size(y) == 0)
+    fatal_error("poisson_binomial requires nonempty outcomes");
+  int n = rows(theta);
+  if (!(y[1] >= 0 && y[1] <= n))
+    reject(fn, ": Successes variable is ", y[1],
+           ", but must be in the interval [0, ", n, "]");
+  check_finite_vector(fn, "Probability parameters", theta);
+  for (i in 1:n) {
+    if (!(theta[i] >= 0 && theta[i] <= 1))
+      reject(fn, ": Probability parameters[", i, "] is ", theta[i],
+             ", but must be in the interval [0, 1]");
+  }
+  for (k in 2:size(y)) {
+    if (!(y[k] >= 0 && y[k] <= n))
+      reject(fn, ": Successes variable is ", y[k],
+             ", but must be in the interval [0, ", n, "]");
+  }
+}
+
+// Probability-space DP when theta is well inside (0, 1) and min(theta)^n,
+// (1 - max(theta))^n are strictly above exp(-600) so neither 1 - theta nor
+// any DP entry / 1/dp adjoint loses precision, underflows, or overflows.
+// When flip != 0, computes the distribution of n - S = sum(1 - theta[i])
+// without forming 1.0 - (1.0 - theta[i]).
+vector pb_probs_linear(int max_y, vector theta, int flip) {
+  int n = rows(theta);
+  vector[max_y + 1] dp = rep_vector(0.0, max_y + 1);
+  dp[1] = 1.0;
+  if (flip) {
+    for (i in 1:n) {
+      real q = theta[i];
+      real t = 1.0 - q;
+      if (i <= max_y) dp[i + 1] = t * dp[i];
+      int hi = min(max_y, i - 1);
+      for (k in 1:hi) {
+        int j = hi - k + 1;
+        dp[j + 1] = t * dp[j] + q * dp[j + 1];
+      }
+      dp[1] = q * dp[1];
+    }
+  } else {
+    for (i in 1:n) {
+      real t = theta[i];
+      real q = 1.0 - t;
+      if (i <= max_y) dp[i + 1] = t * dp[i];
+      int hi = min(max_y, i - 1);
+      for (k in 1:hi) {
+        int j = hi - k + 1;
+        dp[j + 1] = t * dp[j] + q * dp[j + 1];
+      }
+      dp[1] = q * dp[1];
+    }
+  }
+  return dp;
+}
+
+int pb_linear_safe(vector theta) {
+  int n = rows(theta);
+  if (n == 0) return 0;
+  real lo = min(theta);
+  real hi = max(theta);
+  if (lo >= 1e-3 && hi <= 1.0 - 1e-3 && n * log(lo) > -600.0 &&
+      n * log1m(hi) > -600.0)
+    return 1;
+  return 0;
+}
+
+// Log-space DP for P(S = j) (j = 0..max_y).
+vector pb_log_probs(int max_y, vector theta) {
+  int n = rows(theta);
+  vector[max_y + 1] dp = rep_vector(negative_infinity(), max_y + 1);
+  dp[1] = 0.0;
+  if (n == 0) return dp;
+  vector[n] log_theta = log(theta);
+  vector[n] log1m_theta = log1m(theta);
+  for (i in 1:n) {
+    real t = theta[i];
+    if (i <= max_y) dp[i + 1] = dp[i] + log_theta[i];
+    int hi = min(max_y, i - 1);
+    for (k in 1:hi) {
+      int j = hi - k + 1;
+      dp[j + 1] = log_mix(t, dp[j], dp[j + 1]);
+    }
+    dp[1] = dp[1] + log1m_theta[i];
+  }
+  return dp;
+}
+
+// Flipped log-space DP for P(n - S = j) = P(S = n - j) (j = 0..max_y).
+// Never forms 1.0 - theta: uses log_mix(theta[i], dp[j+1], dp[j]) since
+// theta[i] * exp(dp[j+1]) + (1 - theta[i]) * exp(dp[j]) ==
+// (1 - theta[i]) * exp(dp[j]) + theta[i] * exp(dp[j+1]).
+vector pb_log_probs_flip(int max_y, vector theta) {
+  int n = rows(theta);
+  vector[max_y + 1] dp = rep_vector(negative_infinity(), max_y + 1);
+  dp[1] = 0.0;
+  if (n == 0) return dp;
+  vector[n] log_succ = log1m(theta);
+  vector[n] log_fail = log(theta);
+  for (i in 1:n) {
+    real t = theta[i];
+    if (i <= max_y) dp[i + 1] = dp[i] + log_succ[i];
+    int hi = min(max_y, i - 1);
+    for (k in 1:hi) {
+      int j = hi - k + 1;
+      dp[j + 1] = log_mix(t, dp[j + 1], dp[j]);
+    }
+    dp[1] = dp[1] + log_fail[i];
+  }
+  return dp;
+}
+
+// log(1 - exp(x)) guarding against 1-ULP rounding past 0 in log_sum_exp.
+real pb_log1m_exp_safe(real x) {
+  if (x >= 0.0) return negative_infinity();
+  return log1m_exp(x);
+}
+
+real poisson_binomial_lpmf(int y, vector theta) {
+  pb_check_args("poisson_binomial_lpmf", y, theta);
+  int n = rows(theta);
+  if (pb_linear_safe(theta)) {
+    if (y > n - y) {
+      vector[n - y + 1] dp = pb_probs_linear(n - y, theta, 1);
+      return log(dp[n - y + 1]);
+    }
+    vector[y + 1] dp = pb_probs_linear(y, theta, 0);
+    return log(dp[y + 1]);
+  }
+  vector[y + 1] dp = pb_log_probs(y, theta);
+  return dp[y + 1];
+}
+
+real poisson_binomial_lpmf(int y, row_vector theta) {
+  return poisson_binomial_lpmf(y | theta');
+}
+
+real poisson_binomial_lpmf(int y, array[] real theta) {
+  return poisson_binomial_lpmf(y | to_vector(theta));
+}
+
+real poisson_binomial_lpmf(array[] int y, vector theta) {
+  pb_check_args_array("poisson_binomial_lpmf", y, theta);
+  int m = size(y);
+  int n = rows(theta);
+  int max_y = max(y);
+  if (pb_linear_safe(theta)) {
+    int min_y = min(y);
+    if (max_y > n - min_y) {
+      vector[n - min_y + 1] dp = pb_probs_linear(n - min_y, theta, 1);
+      real lp = 0.0;
+      for (k in 1:m) lp += log(dp[n - y[k] + 1]);
+      return lp;
+    }
+    vector[max_y + 1] dp = pb_probs_linear(max_y, theta, 0);
+    real lp = 0.0;
+    for (k in 1:m) lp += log(dp[y[k] + 1]);
+    return lp;
+  }
+  vector[max_y + 1] dp = pb_log_probs(max_y, theta);
+  real lp = 0.0;
+  for (k in 1:m) lp += dp[y[k] + 1];
+  return lp;
+}
+
+real poisson_binomial_lpmf(array[] int y, row_vector theta) {
+  return poisson_binomial_lpmf(y | theta');
+}
+
+real poisson_binomial_lpmf(array[] int y, array[] real theta) {
+  return poisson_binomial_lpmf(y | to_vector(theta));
+}
+
+// Scalar log CDF using mean-based tail split: when y > mu, compute the right
+// tail P(S > y) directly and return log1m_exp(log_ccdf).
+real pb_lcdf_scalar_mean_split(int y, vector theta, int safe) {
+  int n = rows(theta);
+  if (y == n) return 0.0;
+  real mu = sum(theta);
+  if (y <= mu) {
+    if (safe) {
+      vector[y + 1] dp = pb_probs_linear(y, theta, 0);
+      return log(sum(dp));
+    }
+    vector[y + 1] dp = pb_log_probs(y, theta);
+    return log_sum_exp(dp);
+  }
+  int k_up = n - y - 1;
+  if (safe) {
+    vector[k_up + 1] dp_up = pb_probs_linear(k_up, theta, 1);
+    return pb_log1m_exp_safe(log(sum(dp_up)));
+  }
+  vector[k_up + 1] dp_up = pb_log_probs_flip(k_up, theta);
+  return pb_log1m_exp_safe(log_sum_exp(dp_up));
+}
+
+real poisson_binomial_lcdf(int y, vector theta) {
+  pb_check_args("poisson_binomial_lcdf", y, theta);
+  return pb_lcdf_scalar_mean_split(y, theta, pb_linear_safe(theta));
+}
+
+real poisson_binomial_lcdf(int y, row_vector theta) {
+  return poisson_binomial_lcdf(y | theta');
+}
+
+real poisson_binomial_lcdf(int y, array[] real theta) {
+  return poisson_binomial_lcdf(y | to_vector(theta));
+}
+
+real poisson_binomial_lcdf(array[] int y, vector theta) {
+  pb_check_args_array("poisson_binomial_lcdf", y, theta);
+  int m = size(y);
+  int n = rows(theta);
+  int max_y = max(y);
+  int min_y = min(y);
+  real mu = sum(theta);
+  int safe = pb_linear_safe(theta);
+  int need_left = 0;
+  int need_right = 0;
+  for (k in 1:m) {
+    if (y[k] < n) {
+      if (y[k] <= mu) need_left = 1;
+      else need_right = 1;
+    }
+  }
+  real lcdf = 0.0;
+  if (safe) {
+    if (need_left) {
+      vector[max_y + 1] cs_left =
+          cumulative_sum(pb_probs_linear(max_y, theta, 0));
+      for (k in 1:m) {
+        if (y[k] < n && y[k] <= mu) lcdf += log(cs_left[y[k] + 1]);
+      }
+    }
+    if (need_right) {
+      int max_k = n - min_y - 1;
+      vector[max_k + 1] cs_right =
+          cumulative_sum(pb_probs_linear(max_k, theta, 1));
+      for (k in 1:m) {
+        if (y[k] < n && y[k] > mu)
+          lcdf += pb_log1m_exp_safe(log(cs_right[n - y[k]]));
+      }
+    }
+    return lcdf;
+  }
+  if (need_left) {
+    vector[max_y + 1] dp_left = pb_log_probs(max_y, theta);
+    for (k in 1:m) {
+      if (y[k] < n && y[k] <= mu) lcdf += log_sum_exp(dp_left[1:(y[k] + 1)]);
+    }
+  }
+  if (need_right) {
+    int max_k = n - min_y - 1;
+    vector[max_k + 1] dp_right = pb_log_probs_flip(max_k, theta);
+    for (k in 1:m) {
+      if (y[k] < n && y[k] > mu)
+        lcdf += pb_log1m_exp_safe(log_sum_exp(dp_right[1:(n - y[k])]));
+    }
+  }
+  return lcdf;
+}
+
+real poisson_binomial_lcdf(array[] int y, row_vector theta) {
+  return poisson_binomial_lcdf(y | theta');
+}
+
+real poisson_binomial_lcdf(array[] int y, array[] real theta) {
+  return poisson_binomial_lcdf(y | to_vector(theta));
+}
+
+real poisson_binomial_cdf(int y, vector theta) {
+  pb_check_args("poisson_binomial_cdf", y, theta);
+  int safe = pb_linear_safe(theta);
+  if (safe) {
+    vector[y + 1] dp = pb_probs_linear(y, theta, 0);
+    return sum(dp);
+  }
+  vector[y + 1] dp = pb_log_probs(y, theta);
+  return exp(log_sum_exp(dp));
+}
+
+real poisson_binomial_cdf(int y, row_vector theta) {
+  return poisson_binomial_cdf(y | theta');
+}
+
+real poisson_binomial_cdf(int y, array[] real theta) {
+  return poisson_binomial_cdf(y | to_vector(theta));
+}
+
+real poisson_binomial_cdf(array[] int y, vector theta) {
+  pb_check_args_array("poisson_binomial_cdf", y, theta);
+  int m = size(y);
+  int max_y = max(y);
+  if (pb_linear_safe(theta)) {
+    vector[max_y + 1] dp = pb_probs_linear(max_y, theta, 0);
+    vector[max_y + 1] cs = cumulative_sum(dp);
+    real cdf = 1.0;
+    for (k in 1:m) cdf *= cs[y[k] + 1];
+    return cdf;
+  }
+  vector[max_y + 1] dp = pb_log_probs(max_y, theta);
+  real lcdf = 0.0;
+  for (k in 1:m) lcdf += log_sum_exp(dp[1:(y[k] + 1)]);
+  return exp(lcdf);
+}
+
+real poisson_binomial_cdf(array[] int y, row_vector theta) {
+  return poisson_binomial_cdf(y | theta');
+}
+
+real poisson_binomial_cdf(array[] int y, array[] real theta) {
+  return poisson_binomial_cdf(y | to_vector(theta));
+}
+
+// Scalar log CCDF using mean-based tail split: when y < mu, compute the left
+// tail P(S <= y) directly and return log1m_exp(log_cdf); when y >= mu, sum
+// the upper tail P(S > y) directly via the flipped DP (linear or log-space).
+real poisson_binomial_lccdf(int y, vector theta) {
+  pb_check_args("poisson_binomial_lccdf", y, theta);
+  int n = rows(theta);
+  if (n == 1) {
+    if (y == 0) return log(theta[1]);
+    return negative_infinity();
+  }
+  if (y == n) return negative_infinity();
+  int safe = pb_linear_safe(theta);
+  real mu = sum(theta);
+  if (y < mu) {
+    if (safe) {
+      vector[y + 1] dp = pb_probs_linear(y, theta, 0);
+      real cdf = sum(dp);
+      if (cdf <= 0.5) return log1m(cdf);
+      int k_up = n - y - 1;
+      vector[k_up + 1] dp_up = pb_probs_linear(k_up, theta, 1);
+      return log(sum(dp_up));
+    }
+    vector[y + 1] dp = pb_log_probs(y, theta);
+    return pb_log1m_exp_safe(log_sum_exp(dp));
+  }
+  int k_up = n - y - 1;
+  if (safe) {
+    vector[k_up + 1] dp_up = pb_probs_linear(k_up, theta, 1);
+    return log(sum(dp_up));
+  }
+  vector[k_up + 1] dp_up = pb_log_probs_flip(k_up, theta);
+  return log_sum_exp(dp_up);
+}
+
+real poisson_binomial_lccdf(int y, row_vector theta) {
+  return poisson_binomial_lccdf(y | theta');
+}
+
+real poisson_binomial_lccdf(int y, array[] real theta) {
+  return poisson_binomial_lccdf(y | to_vector(theta));
+}
+
+real poisson_binomial_lccdf(array[] int y, vector theta) {
+  pb_check_args_array("poisson_binomial_lccdf", y, theta);
+  int m = size(y);
+  int n = rows(theta);
+  if (n == 1) {
+    real lccdf = 0.0;
+    real lt = log(theta[1]);
+    for (k in 1:m) {
+      if (y[k] == 0) lccdf += lt;
+      else lccdf += negative_infinity();
+    }
+    return lccdf;
+  }
+  int max_y = max(y);
+  if (max_y == n) return negative_infinity();
+  int min_y = min(y);
+  real mu = sum(theta);
+  int safe = pb_linear_safe(theta);
+  int need_left = 0;
+  int need_right = 0;
+  for (k in 1:m) {
+    if (y[k] < mu) need_left = 1;
+    else need_right = 1;
+  }
+  real lccdf = 0.0;
+  if (safe) {
+    if (need_left) {
+      vector[max_y + 1] cs_left =
+          cumulative_sum(pb_probs_linear(max_y, theta, 0));
+      for (k in 1:m) {
+        if (y[k] < mu) lccdf += pb_log1m_exp_safe(log(cs_left[y[k] + 1]));
+      }
+    }
+    if (need_right) {
+      int max_k = n - min_y - 1;
+      vector[max_k + 1] cs_right =
+          cumulative_sum(pb_probs_linear(max_k, theta, 1));
+      for (k in 1:m) {
+        if (y[k] >= mu) lccdf += log(cs_right[n - y[k]]);
+      }
+    }
+    return lccdf;
+  }
+  if (need_left) {
+    vector[max_y + 1] dp_left = pb_log_probs(max_y, theta);
+    for (k in 1:m) {
+      if (y[k] < mu)
+        lccdf += pb_log1m_exp_safe(log_sum_exp(dp_left[1:(y[k] + 1)]));
+    }
+  }
+  if (need_right) {
+    int max_k = n - min_y - 1;
+    vector[max_k + 1] dp_right = pb_log_probs_flip(max_k, theta);
+    for (k in 1:m) {
+      if (y[k] >= mu) lccdf += log_sum_exp(dp_right[1:(n - y[k])]);
+    }
+  }
+  return lccdf;
+}
+
+real poisson_binomial_lccdf(array[] int y, row_vector theta) {
+  return poisson_binomial_lccdf(y | theta');
+}
+
+real poisson_binomial_lccdf(array[] int y, array[] real theta) {
+  return poisson_binomial_lccdf(y | to_vector(theta));
+}

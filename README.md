@@ -3,7 +3,7 @@
 Stanli is a Stan Language Interpreter. It runs upstream Stan (the `stanc3`
 compiler, Stan Math, and Stan's algorithms and services) with **no C++
 toolchain** on your machine. Across <!--gen:benchmark_models-->404<!--/gen-->
-real models, median gradients are **<!--gen:corpus_median-->3.53x<!--/gen-->**
+real models, median gradients are **<!--gen:corpus_median-->3.59x<!--/gen-->**
 faster than CmdStan's, with an estimated
 **<!--gen:corpus_total_median-->36x<!--/gen-->** speedup in total
 compile+sample time (model setup plus warm gradient time over a fixed
@@ -93,7 +93,7 @@ parallel runs are byte-identical to sequential runs. See the
   `nes_logit_model` by **58×**; inline small-matrix lowering speeds up
   `ctsem_ctsm_400` by **15×** single-threaded
   ([docs/optimizations.md](docs/optimizations.md)).
-- **A standard library written in Stan:** 120 `.stanfunctions` files in
+- **A standard library written in Stan:** <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md) implement distributions and
   helpers in plain readable Stan (for example,
   [normal_lpdf.stanfunctions](runtime/stdlib/scalar/normal_lpdf.stanfunctions)
@@ -131,13 +131,13 @@ stanli-specific attributes documented in
 Declaration annotations (`@name`, e.g. `@latent`) are an upstream `stanc3`
 feature, not a stanli-only fork. stanli also offers experimental
 [Laplace whitening](docs/laplace-whitening.md) for hierarchical models with
-correlated random effects (opt-in via `stanli.laplace_whiten` /
-`laplace_whiten()`).
+correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
+`stanli:::laplace_whiten()` in R).
 
 ## Verified correctness and speed
 
 - **Speed:** Across <!--gen:benchmark_models-->404<!--/gen--> models, the
-  median gradient is <!--gen:corpus_median-->3.53x<!--/gen--> faster than
+  median gradient is <!--gen:corpus_median-->3.59x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
 - **Model coverage:** We compare <!--gen:corpus_reference_models-->418<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
@@ -178,7 +178,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` /
   executes immediately over preallocated slots with no compilation wait and
   serves as the reference oracle verified bit-identical to the JIT on finite
   values.
-- **Stan-Math-in-Stan (`runtime/stdlib/`):** 120 `.stanfunctions` files are
+- **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files are
   written in plain Stan (getting staging, automatic `propto` pruning, SIMD, and
   JIT compilation for free) on top of pure-double BLAS/LAPACK primitives (with
   zero `stan::math::var` in the runtime, and Apple Accelerate enabled by

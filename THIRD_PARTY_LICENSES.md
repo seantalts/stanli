@@ -17,6 +17,7 @@ distributes those components too.
 | [RapidJSON](https://github.com/Tencent/rapidjson) | reading CmdStan-format JSON data | MIT |
 | [walnutpie](https://github.com/flatironinstitute/walnuts) | WALNUTS sampler and its warmup adaptation | MIT |
 | [{fmt}](https://github.com/fmtlib/fmt) | full-precision CSV formatting in the `stanli_run` CLI only | MIT |
+| [FDLIBM](https://www.netlib.org/fdlibm/) | derived special-function algorithms and coefficients (`s_erf.c`, `e_lgamma_r.c`, `e_log.c`, `s_log1p.c`) | Sun Microsystems FDLIBM permissive notice (below) |
 
 Full license texts ship with the vendored sources fetched by
 `deps/fetch.sh`; see `deps/math/LICENSE.md`, `deps/stan/LICENSE.md`, and
@@ -35,6 +36,46 @@ Notes on the two that carry conditions beyond attribution:
   exactly this case ("you may link this library into an executable and
   distribute that executable under terms of your choice"), so no relinking
   obligation attaches to the stanli binary.
+
+## FDLIBM notice (Sun Microsystems, Inc.)
+
+Several special-function algorithms and rational/polynomial coefficients in
+`runtime/include/stanli/block_math_special.hpp`,
+`runtime/include/stanli/block_math_prim.hpp`,
+`libs/veclift/include/veclift/math_tables.hpp`,
+`libs/veclift/include/veclift/math.hpp`, and
+`runtime/kernels/fused_glm_math.hpp` are derived from Sun Microsystems' FDLIBM
+(`s_erf.c`, `e_lgamma_r.c`, `e_log.c`, and `s_log1p.c`). Verbatim notices:
+
+```text
+From FDLIBM s_erf.c and s_log1p.c:
+
+/* @(#)s_erf.c 1.3 95/01/18 */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+
+From FDLIBM e_lgamma_r.c and e_log.c:
+
+/* @(#)e_lgamma_r.c 1.3 95/01/18 */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+```
 
 Not in the binary, but in the repository: `tests/stanc3_good/overrides/`
 holds Stan models copied from stanc3's test suite (BSD 3-Clause, the same

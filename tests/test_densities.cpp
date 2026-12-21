@@ -880,7 +880,10 @@ static void check_ordered_density(bool scalar_location, bool propto,
   // ordered_logistic_core evaluates log1m_exp(cut[k] - cut[k+1]) directly
   // instead of (lambda - c1) - (lambda - c2) and d_loc without d1 - d2
   // cancellation; measured max vs Stan Math is 3 ULP val, 8 ULP loc, 6 ULP cut.
-  if (!probit && std::isfinite(ref.val()))
+  // ordered_probit uses block_erfc (<= 2 ULP vs truth, where platform libm
+  // erfc can differ by up to 6 ULP); compare finite values within 10 ULP like
+  // ordered_logistic.
+  if (std::isfinite(ref.val()))
     expect_ulp("ordered value", got, ref.val(), 10);
   else
     expect_eq_or_both_nan("ordered value", got, ref.val());
@@ -957,6 +960,66 @@ static void check_probit_alias() {
           true);
     }
   }
+}
+
+static void check_probit_close_cutpoints() {
+  using namespace stanli;
+  using stan::math::var;
+  const std::pair<double, double> pairs[] = {
+      {0.6153347755343237, 0.6153347755343238},
+      {1.2, 1.2000000000000002},
+      {-1.2, -1.1999999999999993},
+      {0.6, 0.6 + 1e-12},
+      {-1.2, -1.2 + 1e-12},
+  };
+  int finite_checked = 0;
+  for (const auto& [c0, c1] : pairs) {
+    OpList g;
+    const int loc = g.add_slot(4, true), cut = g.add_slot(2, true);
+    const int lp = g.add_slot(1, false);
+    const std::vector<int> outcomes{2, 2, 2, 2};
+    stanli::testutil::add_density(
+        g, OP_ORDERED_PROBIT_LPMF, {loc, cut}, lp,
+        testutil::vectorized_idata(outcomes, 2, {1}, 0));
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    for (int i = 0; i < 4; ++i) ex.param_ptr(loc)[i] = 0.0;
+    ex.param_ptr(cut)[0] = c0;
+    ex.param_ptr(cut)[1] = c1;
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> locations = Eigen::Matrix<var, -1, 1>::Zero(4);
+    Eigen::Matrix<var, -1, 1> cuts(2);
+    cuts << c0, c1;
+    var ref = stan::math::ordered_probit_lpmf<false>(outcomes, locations, cuts);
+    stan::math::grad(ref.vi_);
+    double grad[6];
+    const double got = ex.gradient(grad);
+    expect_eq_or_both_nan("probit close cutpoints finite", std::isfinite(got),
+                          std::isfinite(ref.val()));
+    expect_ulp("probit close cutpoints value", got, ref.val(), 10);
+    if (!std::isfinite(ref.val())) continue;
+    ++finite_checked;
+    const double loc_scale = 1.0 + std::abs(cuts(0).adj());
+    for (int i = 0; i < 4; ++i) {
+      const double expected = locations(i).adj();
+      // loc grad is the difference of two ~1e15 cutpoint partials.
+      expect_eq_or_both_nan(
+          "probit close cutpoints loc grad",
+          std::isfinite(grad[i]) &&
+              std::abs(grad[i] - expected) <= 1e-12 * loc_scale,
+          true);
+    }
+    for (int k = 0; k < 2; ++k) {
+      const double expected = cuts(k).adj();
+      expect_eq_or_both_nan(
+          "probit close cutpoints cut grad",
+          std::isfinite(grad[4 + k]) && std::abs(grad[4 + k] - expected) <=
+                                            1e-12 * (1 + std::abs(expected)),
+          true);
+    }
+  }
+  expect_eq_or_both_nan("probit close cutpoints checked finite cases",
+                        finite_checked >= 2, true);
 }
 
 static void check_wiener_fixed_observation() {
@@ -1844,9 +1907,22 @@ static void check_collapsed_legacy_cdfs() {
       stan::math::grad(lp.vi_);
       const std::string tag = "beta_cdf n=" + std::to_string(n);
       expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-12);
-      expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <= 1e-12);
-      expect_true(tag + " db",
-                  std::fabs(r.grad[(size_t)n + 1] - b.adj()) <= 1e-12);
+      // Stan Math's inc_beta_dda/ddb stops at threshold = 1e-10 (off by up to
+      // ~4e-11 at n = 1, y = 0.5, a = 2.2, b = 3.1 vs 80-digit mpmath); our
+      // kernel uses dens::log_inc_beta_grad and matches mpmath to ~1e-16.
+      if (n == 1) {
+        expect_true(
+            tag + " da mpmath",
+            std::fabs(r.grad[(size_t)n] - (-0.19030961335689464)) <= 1e-14);
+        expect_true(
+            tag + " db mpmath",
+            std::fabs(r.grad[(size_t)n + 1] - 0.15601800344662881) <= 1e-14);
+      } else {
+        expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <=
+                                     1e-10 * (1.0 + std::fabs(a.adj())));
+        expect_true(tag + " db", std::fabs(r.grad[(size_t)n + 1] - b.adj()) <=
+                                     1e-10 * (1.0 + std::fabs(b.adj())));
+      }
     }
 
     // student_t_lccdf(y_real | 5.0, 0.2, 1.5)
@@ -2117,6 +2193,10 @@ static void check_beta_log_cdf_partials() {
       {false, 0.75, 2.5, 4.0, -0.022512070824971101508,
        0.028969502020227429529},
       {true, 0.25, 4.0, 2.5, 0.028969502020227429529, -0.022512070824971101508},
+      // Lower series used for an upper-tail result: reuses I directly instead
+      // of reconstructing V via lgamma differences.
+      {true, 0.49, 64.0, 64.0, 0.05910244855175979128245,
+       -0.05793354568358295720286, -14.90672639161099570074},
   };
   for (const Case& c : cases) {
     const uint16_t op = c.complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
@@ -3068,56 +3148,105 @@ int main() {
     }
     // neg_binomial_2: the outcome rides in idata, so the real arguments are
     // the only propagator edges. Both a per-lane outcome and the scalar
-    // form the lowering replicates to the lane count.
+    // form the lowering replicates to the lane count. Values stay bitwise
+    // equal to Stan Math; partials come from log_inc_beta_grad and are checked
+    // against 80-digit mpmath under the default-tier bound
+    // (20 * 2^-53 * max(|dmu|, |dphi|)).
     const std::vector<double> vmn{2.00, 3.00}, vphi{1.50, 2.50};
+    struct Nb2Ref {
+      double dmu0, dphi0, dmu1, dphi1, dmus, dphis;
+    };
     struct Nb2 {
       uint16_t opcode;
       const char* tag;
-      std::function<var(const Eigen::VectorXi&, const VecV&, const VecV&)> vv;
-      std::function<var(const Eigen::VectorXi&, const var&, const var&)> ss;
+      std::function<double(const Eigen::VectorXi&, const Eigen::VectorXd&,
+                           const Eigen::VectorXd&)>
+          vv;
+      std::function<double(const Eigen::VectorXi&, double, double)> ss;
+      Nb2Ref ref;
     };
     const Nb2 kNb[2] = {
-        {OP_NEG_BINOMIAL_2_LCDF, "neg_binomial_2_lcdf",
-         [](const Eigen::VectorXi& n, const VecV& m, const VecV& p) {
+        {OP_NEG_BINOMIAL_2_LCDF,
+         "neg_binomial_2_lcdf",
+         [](const Eigen::VectorXi& n, const Eigen::VectorXd& m,
+            const Eigen::VectorXd& p) {
            return stan::math::neg_binomial_2_lcdf(n, m, p);
          },
-         [](const Eigen::VectorXi& n, const var& m, const var& p) {
+         [](const Eigen::VectorXi& n, double m, double p) {
            return stan::math::neg_binomial_2_lcdf(n, m, p);
-         }},
-        {OP_NEG_BINOMIAL_2_LCCDF, "neg_binomial_2_lccdf",
-         [](const Eigen::VectorXi& n, const VecV& m, const VecV& p) {
+         },
+         {-0.3296703296703296703297, -0.1000451131344563609629,
+          -0.2251429479034307496823, -0.009867779678120232993586,
+          -0.247933884297520661157, -0.02085157939546807652002}},
+        {OP_NEG_BINOMIAL_2_LCCDF,
+         "neg_binomial_2_lccdf",
+         [](const Eigen::VectorXi& n, const Eigen::VectorXd& m,
+            const Eigen::VectorXd& p) {
            return stan::math::neg_binomial_2_lccdf(n, m, p);
          },
-         [](const Eigen::VectorXi& n, const var& m, const var& p) {
+         [](const Eigen::VectorXi& n, double m, double p) {
            return stan::math::neg_binomial_2_lccdf(n, m, p);
-         }}};
+         },
+         {0.3586498204923140713709, 0.1088395243293116140963,
+          0.4349374318318266941086, 0.01906285225031693618014,
+          0.559210602806132088389, 0.04703037794223849309352}}};
     for (const Nb2& c : kNb) {
       {
         auto r = stanli::testutil::run_density(c.opcode, {vmn, vphi},
                                                {true, true}, {1, 3});
-        VecV m = vec(vmn), p = vec(vphi);
-        var lp = c.vv(ivec({1, 3}), m, p);
-        lp.grad();
-        expect_eq(std::string(c.tag) + " vv value", r.value, lp.val());
+        const Eigen::VectorXd m =
+            Eigen::Map<const Eigen::VectorXd>(vmn.data(), 2);
+        const Eigen::VectorXd p =
+            Eigen::Map<const Eigen::VectorXd>(vphi.data(), 2);
+        expect_eq(std::string(c.tag) + " vv value", r.value,
+                  c.vv(ivec({1, 3}), m, p));
+        const double dmu[2] = {c.ref.dmu0, c.ref.dmu1};
+        const double dphi[2] = {c.ref.dphi0, c.ref.dphi1};
+        const double floor = std::max({std::fabs(dmu[0]), std::fabs(dmu[1]),
+                                       std::fabs(dphi[0]), std::fabs(dphi[1])});
+        const double bound = 20 * 0x1p-53 * floor;
         for (int i = 0; i < 2; ++i) {
-          expect_eq(std::string(c.tag) + " vv dmu" + std::to_string(i),
-                    r.grad[(size_t)i], m(i).adj());
-          expect_eq(std::string(c.tag) + " vv dphi" + std::to_string(i),
-                    r.grad[(size_t)(2 + i)], p(i).adj());
+          expect_true(std::string(c.tag) + " vv dmu" + std::to_string(i),
+                      std::fabs(r.grad[(size_t)i] - dmu[i]) <= bound);
+          expect_true(std::string(c.tag) + " vv dphi" + std::to_string(i),
+                      std::fabs(r.grad[(size_t)(2 + i)] - dphi[i]) <= bound);
         }
-        stan::math::recover_memory();
       }
       {
         auto r = stanli::testutil::run_density(c.opcode, {{vmn[0]}, {vphi[0]}},
                                                {true, true}, {2});
-        var m = vmn[0], p = vphi[0];
-        var lp = c.ss(ivec({2}), m, p);
-        lp.grad();
-        expect_eq(std::string(c.tag) + " ss value", r.value, lp.val());
-        expect_eq(std::string(c.tag) + " ss dmu", r.grad[0], m.adj());
-        expect_eq(std::string(c.tag) + " ss dphi", r.grad[1], p.adj());
-        stan::math::recover_memory();
+        expect_eq(std::string(c.tag) + " ss value", r.value,
+                  c.ss(ivec({2}), vmn[0], vphi[0]));
+        const double bound =
+            20 * 0x1p-53 *
+            std::max(std::fabs(c.ref.dmus), std::fabs(c.ref.dphis));
+        expect_true(std::string(c.tag) + " ss dmu",
+                    std::fabs(r.grad[0] - c.ref.dmus) <= bound);
+        expect_true(std::string(c.tag) + " ss dphi",
+                    std::fabs(r.grad[1] - c.ref.dphis) <= bound);
       }
+    }
+    // Extreme-scale neg_binomial_2_lcdf must not overflow/underflow
+    // (phi + mu)^2 in the chain rule.
+    {
+      auto r_tiny = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCDF, {{1e-155}, {1e-155}}, {true, true}, {0});
+      expect_true("nb2_lcdf tiny dmu finite", std::isfinite(r_tiny.grad[0]));
+      expect_true("nb2_lcdf tiny dphi finite", std::isfinite(r_tiny.grad[1]));
+      expect_true("nb2_lcdf tiny dmu",
+                  std::fabs(r_tiny.grad[0] - (-0.5)) <= 1e-14);
+      expect_true(
+          "nb2_lcdf tiny dphi",
+          std::fabs(r_tiny.grad[1] - (-0.1931471805599453094172)) <= 1e-14);
+      auto r_huge = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCDF, {{1e155}, {1.0}}, {true, true}, {0});
+      expect_true("nb2_lcdf huge dmu finite", std::isfinite(r_huge.grad[0]));
+      expect_true("nb2_lcdf huge dphi finite", std::isfinite(r_huge.grad[1]));
+      expect_true("nb2_lcdf huge dmu",
+                  std::fabs(r_huge.grad[0] - (-1e-155)) <= 1e-168);
+      expect_true(
+          "nb2_lcdf huge dphi",
+          std::fabs(r_huge.grad[1] - (-355.9006894140770810228)) <= 1e-12);
     }
   }
 
@@ -3241,6 +3370,7 @@ int main() {
     }
   }
   check_probit_alias();
+  check_probit_close_cutpoints();
   check_wiener_fixed_observation();
   check_ordered_probit_edges();
   check_collapsed_legacy_cdfs();

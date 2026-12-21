@@ -1579,6 +1579,9 @@ struct VecGen {
     if (!f) return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
+    if ((BinaryOp)op.sub == BinaryOp::Pow && e.L(a) == n && e.L(c) == n &&
+        n > 16)
+      return false;  // route through h_velem -> block_math::block_pow
     for (ValueId v : {a, c}) {
       if (e.L(v) != 1 && e.L(v) != n) return false;
       if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&

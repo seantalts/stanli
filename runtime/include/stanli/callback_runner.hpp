@@ -16,6 +16,7 @@
 #ifndef STANLI_CALLBACK_RUNNER_HPP
 #define STANLI_CALLBACK_RUNNER_HPP
 
+#include <stanli/stanli_jit.h>
 #include <stanli/stanlir_runner.hpp>
 
 #include <cstdint>
@@ -126,7 +127,7 @@ class CallbackRunner {
         std::memcpy(dst, src, static_cast<size_t>(pv.len) * sizeof(double));
       }
     }
-    const int32_t rc = fc.plain(frame, fc.base);
+    const int32_t rc = stanli::call_jit(fc.plain, frame, fc.base);
     frame->tape.reset();
     if (rc != 0) [[unlikely]]
       cb.runner().rethrow_failure();
@@ -157,7 +158,7 @@ class CallbackRunner {
     eval->values_only = false;
     eval->no_reverse = false;
     eval->wa_rng = nullptr;
-    if (fc.jac(frame, fc.base, &io) != 0) [[unlikely]]
+    if (stanli::call_jit(fc.jac, frame, fc.base, &io) != 0) [[unlikely]]
       cb.runner().rethrow_failure();
   }
 
@@ -192,7 +193,7 @@ class CallbackRunner {
           std::memcpy(dst, src, static_cast<size_t>(pv.len) * sizeof(double));
         }
       }
-      if (fc.fwd(frame, fc.base) != 0) [[unlikely]]
+      if (stanli::call_jit(fc.fwd, frame, fc.base) != 0) [[unlikely]]
         cb.runner().rethrow_failure();
     }
     double* adj = fc.adj;
@@ -209,7 +210,7 @@ class CallbackRunner {
       }
       s += rc.len;
     }
-    if (fc.bwd(frame, fc.base) != 0) [[unlikely]]
+    if (stanli::call_jit(fc.bwd, frame, fc.base) != 0) [[unlikely]]
       cb.runner().rethrow_failure();
     for (size_t p = 0; p < fc.n_param_cells; ++p) {
       const auto& pc = fc.param_cells[p];

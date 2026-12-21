@@ -57,7 +57,7 @@ For `nuts_params`, exact sampler names such as `divergent__`.}
 
 \item{...}{Further arguments passed to the underlying package where applicable.}
 
-\item{variable}{Pointwise log-likelihood variable passed to [log_lik()].}
+\item{variable}{Pointwise log-likelihood variable name in generated quantities.}
 
 \item{r_eff}{Optional relative effective sample sizes. By default computed
 from the likelihood with `loo::relative_eff()` using the chain axis.}

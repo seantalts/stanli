@@ -499,7 +499,7 @@ log_prob_grad <- function(model, q) {
 #'   its density without them the first time it is asked.
 #' @param cores The number of threads, at least 1. The runtime uses no more
 #'   threads than there are points, and one in a build without threads (see
-#'   [stanli_thread_safe()]).
+#'   `thread_safe` in [stanli_runtime_info()]).
 #' @return A numeric vector with one log density per row of `q`. A point
 #'   where the model rejects the parameters or cannot be evaluated has `-Inf`,
 #'   and a warning gives the number of such points and the first message.

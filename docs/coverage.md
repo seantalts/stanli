@@ -15,8 +15,7 @@ approximation.
 | --- | --- |
 | Complex numbers | Refused by policy; real and integer values only. |
 | Unbounded recursive user functions | Refused with an explicit error (statically bounded recursion unrolls automatically). |
-| `gp_dot_prod_cov` | Refused. The other five GP kernels work in every square and cross-covariance form: exponentiated quadratic, Matern 3/2, Matern 5/2, exponential, and periodic. |
-| Some tuple forms | `svd`, `csr_extract`, complex decompositions, `generate_laplace_options`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are refused. Tuple-returning `qr`, `qr_thin`, and `eigendecompose_sym` are supported. |
+| Some tuple forms | Parameter `csr_extract` (dynamic sparsity structure), complex decompositions, and `generate_laplace_options` are refused. Tuple-returning `qr`, `qr_thin`, `eigendecompose_sym`, and `svd`, data `csr_extract`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are supported. |
 
 For whole-model verification, see
 [the table of every model](../TESTING.md#every-model). For language constructs,
@@ -50,7 +49,7 @@ also verifies all 256 `student_t_qf` overloads).
 ### Unified Stan stdlib, custom derivatives, and matrix densities
 
 stanli's probability and math library is unified into a single embedded Stan
-standard library ([`runtime/stdlib/`](../runtime/stdlib/), 120
+standard library ([`runtime/stdlib/`](../runtime/stdlib/), <!--gen:stdlib_files-->131<!--/gen-->
 `.stanfunctions` files compiled with stanc3 `--stdlib` into per-function
 Portable MIR programs bundled with their required helpers in `stdlib_mir.inc`),
 paired with `@vjp(...)` custom reverse-mode pullbacks for special functions such

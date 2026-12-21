@@ -1458,7 +1458,7 @@ jobs:
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite,
+            any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
             ${{ github.event_name != 'pull_request' && 'any::nutpieR' || '' }}
           dependencies: '"hard"'
@@ -1574,7 +1574,7 @@ jobs:
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite,
+            any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
           dependencies: '"hard"'
       - name: Install and run ecosystem acceptance (no skips)
@@ -3976,7 +3976,7 @@ jobs:
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite,
+            any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
           dependencies: '"hard"'
 

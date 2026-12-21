@@ -244,3 +244,25 @@ names = [
 ]
 max_ulp = 10
 abs_tol = 1e-15
+
+# von_mises_{cdf,lcdf,lccdf} in runtime/kernels/matrix_tail_cdf.cpp replay
+# Stan Math's fixed 13-term series (von_mises_cdf_series) and match
+# stan::math::var to 0 ULP on value and gradient. Across builds (nightly
+# Linux x86_64 Clang -O3 -ffp-contract=off vs CmdStan O=1), libm/order drift
+# moves small gradient entries by up to 5.00e-16 absolute (7.83e-15 relative,
+# 65 ULP) while values stay at 0 ULP across all 176 nightly signatures.
+# Against the exact 80-digit Bessel series, both engines carry 4.7e-15 to
+# 6.2e-14 truncation error from Stan Math's p = int(28 + 0.5*k - 100/(k+5) + 1)
+# term cap, so mpmath arbitration against the exact integral cannot separate
+# them. Match the 1e-15 absolute gate used by stdlib-density-instantiation-drift
+# and beta-probe-cancellation.
+[[numeric_gate]]
+id = "von-mises-cdf-cross-build-drift"
+reason = "0 ULP on value and vs stan::math::var; up to 5.00e-16 abs cross-build drift on gradients of Stan Math's fixed 13-term series."
+names = [
+  "von_mises_cdf",
+  "von_mises_lccdf",
+  "von_mises_lcdf",
+]
+max_ulp = 10
+abs_tol = 1e-15

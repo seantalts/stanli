@@ -234,9 +234,9 @@ test_that("fits from the other algorithms work as draws", {
   skip_without_runtime()
   model <- gaussian_model()
   fit <- pathfinder_model(model, seed = 51, draws = 200)
-  arr <- as_draws_array(fit)
+  arr <- stanli:::as_draws_array(fit)
   expect_identical(unname(dim(arr)), c(200L, 1L, 5L))
-  with_sampler <- as_draws_array(fit, include_sampler = TRUE)
+  with_sampler <- stanli:::as_draws_array(fit, include_sampler = TRUE)
   expect_identical(dimnames(with_sampler)[[3L]],
                    c("lp__", "lp_approx__", "path__", gaussian_columns))
   expect_identical(summary(fit)$variable, gaussian_columns)
@@ -244,7 +244,7 @@ test_that("fits from the other algorithms work as draws", {
 
   expect_error(stanli_diagnose(fit), "needs a NUTS fit.*'pathfinder'")
   expect_error(as_cstanfit(fit), "needs a NUTS fit")
-  expect_error(get_sampler_params(fit), "needs a NUTS fit")
+  expect_error(stanli:::get_sampler_params(fit), "needs a NUTS fit")
   skip_if_not_installed("posterior")
   expect_s3_class(arr, "draws_array")
   expect_identical(posterior::ndraws(posterior::as_draws_df(arr)), 200L)

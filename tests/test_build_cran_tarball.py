@@ -2,8 +2,11 @@
 """tools/build_cran_tarball.py without a compiler, R or deps/: the runtime
 source lists, the -MM output parser, the DESCRIPTION rewrite, the
 Makevars templates and lint, and configure's choice of flags."""
+from __future__ import annotations
+
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -215,10 +218,13 @@ class DescriptionTest(unittest.TestCase):
         self.assertTrue(fields["Authors@R"].startswith("c(person(\"Sean\""))
         self.assertIn('"Stan Development Team", role = "cph"',
                       fields["Authors@R"])
+        self.assertIn('"Sun Microsystems, Inc.", role = "cph"',
+                      fields["Authors@R"])
         self.assertNotIn("Guennebaud", fields["Authors@R"])
         self.assertNotIn("Eigen authors", fields["Authors@R"])
         self.assertIn("RcppEigen", fields["LinkingTo"])
         self.assertIn("inst/COPYRIGHTS", fields["Copyright"])
+        self.assertIn("FDLIBM", fields["Copyright"])
         self.assertEqual(fields["License"], "BSD_3_clause + file LICENSE")
         self.assertEqual(fields["Version"], "0.37.0")
         description = fields["Description"]
@@ -272,6 +278,68 @@ class DescriptionTest(unittest.TestCase):
         text = (REPO / "r/DESCRIPTION").read_text()
         fields = dict(cran.read_dcf(cran.cran_description(text)))
         self.assertIn("LinkingTo", fields)
+
+    def test_fdlibm_attribution_files(self):
+        for rel in ("tools/cran/fdlibm-LICENSE.txt", "THIRD_PARTY_LICENSES.md"):
+            notice = (REPO / rel).read_text()
+            self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
+                          notice, rel)
+            self.assertIn(
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+                notice, rel)
+            self.assertIn(
+                "Developed at SunSoft, a Sun Microsystems, Inc. business.",
+                notice, rel)
+            self.assertIn("From FDLIBM s_erf.c and s_log1p.c:", notice, rel)
+            self.assertIn("From FDLIBM e_lgamma_r.c and e_log.c:", notice, rel)
+            self.assertIn("provided that this notice\n * is preserved.",
+                          notice, rel)
+        copyrights = (REPO / "tools/cran/COPYRIGHTS").read_text()
+        self.assertIn("inst/licenses/fdlibm-LICENSE.txt", copyrights)
+        self.assertIn("Sun Microsystems, Inc.", copyrights)
+        for rel in ("runtime/include/stanli/block_math_special.hpp",
+                    "runtime/include/stanli/block_math_prim.hpp",
+                    "libs/veclift/include/veclift/math_tables.hpp",
+                    "libs/veclift/include/veclift/math.hpp"):
+            header = (REPO / rel).read_text()
+            self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
+                          header, rel)
+            self.assertIn("provided that this notice", header, rel)
+        prim = (REPO / "runtime/include/stanli/block_math_prim.hpp").read_text()
+        self.assertIn(
+            "Developed at SunPro, a Sun Microsystems, Inc. business.", prim)
+        self.assertIn(
+            "Developed at SunSoft, a Sun Microsystems, Inc. business.", prim)
+
+    def test_check_bundled_stanc_js_rejects_bogus_stanli_sha(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            for rel in ("tools/check_bundled_stanc_js.sh",
+                        "tools/stanc_embed/provenance.sh",
+                        "tools/stanc_embed/fix_static_newline.sh",
+                        "tools/stanc_embed/install_overlay.sh",
+                        "deps/pins.env",
+                        "r/inst/js/stanc.js",
+                        "r/inst/js/stanc.js.src"):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / rel, dest)
+            for rel in ("compiler/js", "compiler/ocaml"):
+                shutil.copytree(REPO / rel, root / rel)
+            bogus_sha = "0" * 40
+            src_file = root / "r/inst/js/stanc.js.src"
+            src_file.write_text(
+                "\n".join(
+                    f"stanli_src_sha={bogus_sha}"
+                    if line.startswith("stanli_src_sha=") else line
+                    for line in src_file.read_text().splitlines()) + "\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            proc = subprocess.run(
+                ["bash", "tools/check_bundled_stanc_js.sh"],
+                cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(bogus_sha, proc.stderr)
 
 
 def filled_templates() -> dict[str, str]:
@@ -417,12 +485,16 @@ class ConfigureTest(unittest.TestCase):
                          ' *CXX20STD*) echo -std=gnu++20 ;;'
                          ' *CXX20FLAGS*) echo -O2 ;;'
                          f' *) echo {cc} ;; esac\n')
-            # Stands in for Rscript tools/ldflags.R: a quoted path with a
-            # space, characters that sed treats specially, and "#" and "$",
+            # Stands in for Rscript tools/ldflags.R <machine>: records the
+            # target triple passed by configure and prints a quoted path with
+            # a space, characters that sed treats specially, and "#" and "$",
             # which make does.
             rscript = tmp / "bin/Rscript"
+            arg_log = tmp / "ldflags_arg"
             rscript.write_text(
-                "#!/bin/sh\necho \"'/a b/x&y|z#w\\$v.a' -ltbb\"\n")
+                "#!/bin/sh\n"
+                f'printf "%s" "$2" > "{arg_log}"\n'
+                "echo \"'/a b/x&y|z#w\\$v.a' -ltbb\"\n")
             for script in (cc, r, rscript):
                 script.chmod(script.stat().st_mode | stat.S_IEXEC)
             pkg = tmp / "pkg"
@@ -434,6 +506,7 @@ class ConfigureTest(unittest.TestCase):
             subprocess.run(["sh", str(cran.CRAN_TEMPLATES / "configure")],
                            cwd=pkg, check=True, capture_output=True,
                            env={**os.environ, "R_HOME": str(tmp)})
+            self.assertEqual(arg_log.read_text(), machine)
             self.assertEqual(sorted(p.name for p in pkg.iterdir()), ["src"])
             return (pkg / "src/Makevars").read_text()
 
@@ -487,6 +560,266 @@ class ConfigureTest(unittest.TestCase):
     def test_a_linker_that_warns_does_not_get_the_option(self):
         self.assertEqual(self.run_configure("x86_64-pc-linux-gnu", "warn"),
                          "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
+
+
+def _ar_archive(members: list[tuple[str, bytes]]) -> bytes:
+    """Build a minimal Unix ar archive from (name, body) pairs."""
+    out = bytearray(b"!<arch>\n")
+    for name, body in members:
+        header = (
+            f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}"
+            f"{len(body):<10}`\n"
+        ).encode("ascii")
+        assert len(header) == 60
+        out += header
+        out += body
+        if len(body) % 2:
+            out += b"\n"
+    return bytes(out)
+
+
+WASM_OBJ = b"\x00asm\x01\x00\x00\x00"
+ELF_OBJ = b"\x7fELF\x02\x01\x01\x00"
+BC_OBJ = b"BC\xc0\xde\x00\x00\x00\x00"
+BC_WRAP_OBJ = b"\xde\xc0\x17\x0b\x00\x00\x00\x00"
+
+
+@unittest.skipUnless(shutil.which("Rscript"), "Rscript not installed")
+class LdflagsTest(unittest.TestCase):
+    SCRIPT = cran.CRAN_TEMPLATES / "ldflags.R"
+
+    def _make_fake_stan_headers(self, lib_root: pathlib.Path,
+                                archive: bytes | None) -> pathlib.Path:
+        pkg = lib_root / "StanHeaders"
+        (pkg / "lib").mkdir(parents=True)
+        (pkg / "DESCRIPTION").write_text(
+            "Package: StanHeaders\nVersion: 2.39.1\n")
+        lib_path = pkg / "lib/libStanHeaders.a"
+        if archive is not None:
+            lib_path.write_bytes(archive)
+        return lib_path
+
+    def _run_ldflags(self, target: str | None = None, *,
+                     r_libs: list[pathlib.Path] = (),
+                     webr_root: pathlib.Path | None = None,
+                     keep_host_libs: bool = False
+                     ) -> subprocess.CompletedProcess[str]:
+        cmd = ["Rscript", str(self.SCRIPT)]
+        if target is not None:
+            cmd.append(target)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if keep_host_libs:
+            env.update(os.environ)
+        else:
+            env["R_LIBS_SITE"] = ""
+            env["R_LIBS_USER"] = ""
+        if r_libs:
+            joined = os.pathsep.join(str(p) for p in r_libs)
+            if keep_host_libs and os.environ.get("R_LIBS"):
+                joined = joined + os.pathsep + os.environ["R_LIBS"]
+            env["R_LIBS"] = joined
+        elif not keep_host_libs:
+            env["R_LIBS"] = ""
+        if webr_root is not None:
+            env["WEBR_ROOT"] = str(webr_root)
+        else:
+            env.pop("WEBR_ROOT", None)
+        return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+    def _assert_lib_selected(self, stdout: str, path: pathlib.Path,
+                             *, resolve: bool = False) -> None:
+        out = stdout.strip()
+        if os.name == "nt":
+            self.assertEqual(pathlib.Path(out).resolve(), path.resolve())
+        else:
+            expected = path.resolve() if resolve else path
+            self.assertEqual(out, f"'{expected}'")
+
+    def test_emscripten_omits_host_archive_and_skips_rcppparallel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lib_root = pathlib.Path(tmp) / "host-lib"
+            self._make_fake_stan_headers(
+                lib_root, _ar_archive([("cvodea.o/", ELF_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[lib_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("omitting host archive", proc.stderr)
+
+    def test_emscripten_prefers_wasm_archive_over_host_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host_root = pathlib.Path(tmp) / "host-lib"
+            wasm_root = pathlib.Path(tmp) / "wasm-lib"
+            self._make_fake_stan_headers(
+                host_root, _ar_archive([("cvodea.o/", ELF_OBJ)]))
+            wasm_lib = self._make_fake_stan_headers(
+                wasm_root, _ar_archive([("/", b""), ("//", b""),
+                                        ("cvodea.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[host_root, wasm_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, wasm_lib, resolve=True)
+
+    def test_emscripten_finds_webr_root_wasm_library_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host_root = pathlib.Path(tmp) / "host-lib"
+            self._make_fake_stan_headers(
+                host_root, _ar_archive([("cvodea.o/", ELF_OBJ)]))
+            webr = pathlib.Path(tmp) / "webr"
+            direct = webr / "wasm/lib/libStanHeaders.a"
+            direct.parent.mkdir(parents=True)
+            direct.write_bytes(_ar_archive([("cvodea.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[host_root], webr_root=webr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, direct)
+
+            direct.unlink()
+            r_lib = (webr / "wasm/R-4.6.0/lib/R/library/"
+                     "StanHeaders/lib/libStanHeaders.a")
+            r_lib.parent.mkdir(parents=True)
+            r_lib.write_bytes(_ar_archive([("cvodea.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[host_root], webr_root=webr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, r_lib)
+
+    def test_emscripten_rejects_llvm_bitcode_and_wrapper_archives(self):
+        for obj in (BC_OBJ, BC_WRAP_OBJ):
+            with self.subTest(magic=obj[:4]), \
+                    tempfile.TemporaryDirectory() as tmp:
+                bc_root = pathlib.Path(tmp) / "bc-lib"
+                self._make_fake_stan_headers(
+                    bc_root, _ar_archive([("cvodea.o/", obj)]))
+                proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                         r_libs=[bc_root])
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+
+    def test_emscripten_handles_bsd_symdef_and_gnu_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bsd_root = pathlib.Path(tmp) / "bsd-lib"
+            symdef_name = b"__.SYMDEF SORTED\x00\x00\x00\x00"
+            obj_name = b"cvodea.o\x00\x00\x00\x00"
+            bsd_lib = self._make_fake_stan_headers(
+                bsd_root,
+                _ar_archive([
+                    (f"#1/{len(symdef_name)}", symdef_name + b"\x00" * 4),
+                    (f"#1/{len(obj_name)}", obj_name + WASM_OBJ),
+                ]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[bsd_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, bsd_lib, resolve=True)
+
+            gnu_root = pathlib.Path(tmp) / "gnu-lib"
+            self._make_fake_stan_headers(
+                gnu_root,
+                _ar_archive([("/SYM64/", b"\x00" * 8), ("//", b"cvodea.o/\n"),
+                             ("/0", ELF_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[gnu_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    def test_emscripten_handles_odd_padding_and_mixed_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            odd_root = pathlib.Path(tmp) / "odd-lib"
+            odd_lib = self._make_fake_stan_headers(
+                odd_root,
+                _ar_archive([("/", b"\x01\x02\x03"), ("//", b"a.o/\n"),
+                             ("a.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[odd_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, odd_lib, resolve=True)
+
+            mixed_root = pathlib.Path(tmp) / "mixed-lib"
+            self._make_fake_stan_headers(
+                mixed_root,
+                _ar_archive([("a.o/", WASM_OBJ), ("b.o/", ELF_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[mixed_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+            # Empty and metadata-only archives contain no wasm objects.
+            for name, data in (
+                ("empty", b"!<arch>\n"),
+                ("meta-only", _ar_archive([("/", b"\x00\x00\x00\x00")])),
+                ("truncated", _ar_archive([("a.o/", WASM_OBJ)])[:-3]),
+            ):
+                with self.subTest(case=name):
+                    root = pathlib.Path(tmp) / f"{name}-lib"
+                    self._make_fake_stan_headers(root, data)
+                    proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                             r_libs=[root])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+
+    def test_emscripten_falls_through_after_corrupt_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_trailer_hdr = bytearray(
+                (f"{'a.o/':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}"
+                 f"{len(WASM_OBJ):<10}!!\n")[:60].encode("ascii"))
+            bad_trailer_hdr[58:60] = b"!!"
+            bad_trailer = b"!<arch>\n" + bytes(bad_trailer_hdr) + WASM_OBJ
+
+            nul_hdr = bytearray(
+                (f"{'a.o/':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}"
+                 f"{len(WASM_OBJ):<10}`\n").encode("ascii"))
+            nul_hdr[2] = 0
+            nul_archive = b"!<arch>\n" + bytes(nul_hdr) + WASM_OBJ
+
+            bad1 = pathlib.Path(tmp) / "bad-trailer"
+            bad2 = pathlib.Path(tmp) / "bad-nul"
+            good = pathlib.Path(tmp) / "good with space"
+            self._make_fake_stan_headers(bad1, bad_trailer)
+            self._make_fake_stan_headers(bad2, nul_archive)
+            good_lib = self._make_fake_stan_headers(
+                good, _ar_archive([("a.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[bad1, bad2, good])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, good_lib, resolve=True)
+
+    def test_emscripten_rejects_malformed_or_directory_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_root = pathlib.Path(tmp) / "bad-lib"
+            self._make_fake_stan_headers(bad_root, b"not an archive")
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[bad_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+            dir_root = pathlib.Path(tmp) / "dir-lib"
+            dir_lib = self._make_fake_stan_headers(dir_root, None)
+            dir_lib.mkdir()
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[dir_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    @unittest.skipIf(os.name == "nt", "POSIX shQuote output")
+    def test_host_target_keeps_host_archive(self):
+        has_rcpp_parallel = subprocess.run(
+            ["Rscript", "-e",
+             "quit(status = !requireNamespace('RcppParallel', quietly = TRUE))"],
+            capture_output=True).returncode == 0
+        if not has_rcpp_parallel:
+            self.skipTest("RcppParallel not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            host_root = pathlib.Path(tmp) / "host-lib"
+            host_lib = self._make_fake_stan_headers(
+                host_root, _ar_archive([("cvodea.o/", ELF_OBJ)]))
+            for target in ("x86_64-pc-linux-gnu", "", None):
+                with self.subTest(target=target):
+                    proc = self._run_ldflags(target, r_libs=[host_root],
+                                             keep_host_libs=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertTrue(
+                        proc.stdout.startswith(f"'{host_lib.resolve()}' "),
+                        proc.stdout)
 
 
 if __name__ == "__main__":

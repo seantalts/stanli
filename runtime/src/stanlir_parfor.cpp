@@ -123,11 +123,39 @@ bool spin_until(const Ready& ready) {
 // makes a worker join a run that did not ask for it, or sit one out, and
 // has no part in the invariants. test_row_kernel walks every interleaving
 // of these steps for one caller and two workers over two runs.
+namespace {
+// Process-wide cap on extra helper threads allowed under CRAN's
+// _R_CHECK_LIMIT_CORES_ budget (at most 1 extra worker alongside a caller).
+std::atomic<int> g_cran_parfor_workers{0};
+
+struct CranWorkerSlot {
+  int held = 0;
+  CranWorkerSlot(bool active, int want) noexcept {
+    if (!active || want <= 0) return;
+    int cur = g_cran_parfor_workers.load(std::memory_order_relaxed);
+    while (cur < 1) {
+      if (g_cran_parfor_workers.compare_exchange_weak(
+              cur, cur + 1, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        held = 1;
+        return;
+      }
+    }
+  }
+  ~CranWorkerSlot() {
+    if (held > 0)
+      g_cran_parfor_workers.fetch_sub(held, std::memory_order_acq_rel);
+  }
+};
+}  // namespace
+
 struct ParForTeam::Impl {
-  explicit Impl(int threads) : threads_(threads) {
+  explicit Impl(int threads)
+      : threads_(cran_limit_cores() && threads > 2 ? 2 : threads) {
     if (threads < 1)
       throw std::invalid_argument(
           "parallel team thread count must be positive");
+    threads = threads_;
     if (threads > 1 && !thread_safe_build())
       throw std::invalid_argument(
           "parallel team workers require a TLS-safe native build");
@@ -159,8 +187,11 @@ struct ParForTeam::Impl {
       std::atomic_flag& busy;
       ~Release() { busy.clear(std::memory_order_release); }
     } release{busy_};
-    const int wanted =
+    const bool limit_cores = cran_limit_cores();
+    int wanted =
         std::min<int>((int)workers_.size(), std::max(max_threads, 1) - 1);
+    const CranWorkerSlot cran_slot(limit_cores, wanted);
+    if (limit_cores) wanted = cran_slot.held;
     const int helpers = throttle_.helpers(wanted);
     // One chunk, or no helpers: nothing to share.
     if (helpers <= 0 || count <= 1) {

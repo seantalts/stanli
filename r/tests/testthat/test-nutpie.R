@@ -122,7 +122,7 @@ test_that("save_warmup puts the warmup draws first", {
   expect_identical(dim(fit$draws), c(100L, 2L, length(model$columns)))
   expect_identical(dim(fit$sampler), c(100L, 2L, 7L))
   expect_identical(dim(fit$unconstrained), c(100L, 2L, model$n_unconstrained))
-  raw <- nutpieR::nutpie_sample(stanli_runtime_path(),
+  raw <- nutpieR::nutpie_sample(stanli:::stanli_runtime_path(),
                                 data = bridgestan_data(model), num_draws = 40,
                                 num_warmup = 60, num_chains = 2, seed = 5,
                                 save_warmup = TRUE, progress = "none")
@@ -130,8 +130,8 @@ test_that("save_warmup puts the warmup draws first", {
   post <- unclass(raw)
   expect_identical(unname(fit$draws[1:60, , "mu"]), unname(warm[, , "mu"]))
   expect_identical(unname(fit$draws[61:100, , "mu"]), unname(post[, , "mu"]))
-  expect_identical(unname(dim(as_draws_array(fit))[1L]), 40L)
-  expect_identical(unname(dim(as_draws_array(fit, inc_warmup = TRUE))[1L]), 100L)
+  expect_identical(unname(dim(stanli:::as_draws_array(fit))[1L]), 40L)
+  expect_identical(unname(dim(stanli:::as_draws_array(fit, inc_warmup = TRUE))[1L]), 100L)
   expect_true(all(fit$sampler[1:60, , "stepsize__"] > 0))
 })
 
@@ -189,9 +189,9 @@ test_that("a nutpie fit works with the stanli consumers", {
   expect_true(all(is.finite(s$rhat)))
   out <- capture.output(stanli_diagnose(fit))
   expect_true(length(out) > 0L)
-  draws <- as_draws_array(fit)
+  draws <- stanli:::as_draws_array(fit)
   expect_identical(unname(dim(draws)), c(100L, 2L, length(fit$columns)))
-  expect_identical(unname(dim(log_lik(fit))), c(100L, 2L, 8L))
+  expect_identical(unname(dim(stanli:::log_lik.stanli_fit(fit))), c(100L, 2L, 8L))
   expect_output(print(fit), "stanli fit")
 })
 
@@ -207,9 +207,9 @@ test_that("a nutpie fit converts to the other fit classes", {
   expect_identical(cmd$metadata()$metric, NA_character_)
   low_rank <- nutpie_fit(adaptation = "low_rank")
   expect_identical(as_cstanfit(low_rank)$metadata()$metric, NA_character_)
-  rfit <- as_rfit(fit)
-  expect_identical(dim(get_sampler_params(rfit)[[1L]]), c(100L, 6L))
-  expect_identical(dim(get_elapsed_time(rfit)), c(2L, 2L))
+  rfit <- stanli:::as_rfit(fit)
+  expect_identical(dim(stanli:::get_sampler_params(rfit)[[1L]]), c(100L, 6L))
+  expect_identical(dim(stanli:::get_elapsed_time(rfit)), c(2L, 2L))
   skip_if_not_installed("rstan")
   sf <- as_stanfit(fit)
   expect_identical(sf@sim$chains, 2L)

@@ -45,7 +45,7 @@ pip install -U stanli     # or: uv tool upgrade stanli
   experimental [Laplace whitening](https://github.com/seantalts/stanli/blob/main/python/README.md#bridgestan-and-laplace-whitening), and a
   BridgeStan interface for samplers such as `nutpie`.
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (120 files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->131<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md)
   (plus upstream `stanc3` declaration annotations such as `@latent`).
@@ -297,6 +297,6 @@ use `init_radius=0` for CmdStan's `init=0`.
   worst relative error is <!--gen:corpus_worst-->7.1e-13<!--/gen-->
   ([TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md)).
 - Speed: across <!--gen:benchmark_models-->404<!--/gen--> models, the median
-  gradient is <!--gen:corpus_median-->3.53x<!--/gen--> faster than CmdStan's
+  gradient is <!--gen:corpus_median-->3.59x<!--/gen--> faster than CmdStan's
   ([benchmarks](https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md)).
 - Source and issues: [github.com/seantalts/stanli](https://github.com/seantalts/stanli) (BSD-3-Clause).

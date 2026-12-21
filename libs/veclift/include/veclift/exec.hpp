@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "veclift/codegen.hpp"
@@ -70,11 +71,23 @@ inline bool current(const ExecMem& m) noexcept {
 }
 
 // Clang's -fsanitize=function reads a type signature just before the
-// target of an indirect call. JIT code has none, so build the code that
-// calls entry points with -fno-sanitize=function.
+// target of an indirect call. JIT code has none, so invoke JIT entry
+// points through call_entry() (or mark callers VECLIFT_NO_SANITIZE_FUNCTION).
+#if defined(__clang__)
+#define VECLIFT_NO_SANITIZE_FUNCTION __attribute__((no_sanitize("function")))
+#else
+#define VECLIFT_NO_SANITIZE_FUNCTION
+#endif
+
 template <class F>
 F entry_as(const ExecMem& m) {
   return reinterpret_cast<F>(m.mem);
+}
+
+template <class F, class... Args>
+VECLIFT_NO_SANITIZE_FUNCTION inline decltype(auto) call_entry(F fn,
+                                                              Args&&... args) {
+  return fn(std::forward<Args>(args)...);
 }
 
 }  // namespace veclift

@@ -158,8 +158,13 @@ inline void log_softmax_rule(int64_t n, const double* out,
                              const double* out_adj, double* in_adj,
                              int64_t stride = 1) {
   if (n == 0) return;
+  // Single-pass unscaled Neumaier summation: also tracks max_abs and finiteness
+  // so common inputs avoid a second pass, per-element ldexp, and bucket splits,
+  // while preserving full cancellation accuracy (e.g. [1e16, 1, -1e16, 1]).
   double max_abs = 0.0;
   bool all_finite = true;
+  double sum = 0.0;
+  double comp = 0.0;
   for (int64_t k = 0; k < n; ++k) {
     const double v = out_adj[k * stride];
     if (!std::isfinite(v)) {
@@ -168,12 +173,32 @@ inline void log_softmax_rule(int64_t n, const double* out,
     }
     const double a = std::fabs(v);
     if (a > max_abs) max_abs = a;
+    const double t = sum + v;
+    if (std::fabs(sum) >= a)
+      comp += (sum - t) + v;
+    else
+      comp += (v - t) + sum;
+    sum = t;
   }
   if (!all_finite || max_abs == 0.0) {
     double s = out_adj[0];
     for (int64_t k = 1; k < n; ++k) s += out_adj[k * stride];
     for (int64_t k = 0; k < n; ++k)
       in_adj[k * stride] += out_adj[k * stride] - s * std::exp(out[k * stride]);
+    return;
+  }
+  if (max_abs > 1e-150 && max_abs * static_cast<double>(n) < 1e150) {
+    const double s = sum + comp;
+    if (stride == 1) {
+      const Eigen::Map<const Eigen::ArrayXd> out_arr(out, n);
+      const Eigen::Map<const Eigen::ArrayXd> dy_arr(out_adj, n);
+      Eigen::Map<Eigen::ArrayXd> dx_arr(in_adj, n);
+      dx_arr += dy_arr - s * out_arr.exp();
+    } else {
+      for (int64_t k = 0; k < n; ++k)
+        in_adj[k * stride] +=
+            out_adj[k * stride] - s * std::exp(out[k * stride]);
+    }
     return;
   }
   int exp = 0;

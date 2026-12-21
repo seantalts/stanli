@@ -68,7 +68,7 @@ Extraction, summaries, plots, and ordinary LOO inherit RStan's
 
   If using rethinking, load rstan before rethinking in a fresh R session.
   Its placeholder `stanfit` class can otherwise conflict with RStan's class.
-  Native [as_cstanfit()] and [as_rfit()] do not need this load order.
+  Native [as_cstanfit()] does not need this load order.
 
   Density calls support `adjust_transform = TRUE` (the default).
   `adjust_transform = FALSE` is rejected because the

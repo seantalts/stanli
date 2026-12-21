@@ -1,4 +1,6 @@
 format=stanli-portable-stancjs-v3
+stanli_src_repo=https://github.com/seantalts/stanli.git
+stanli_src_sha=4ec1b9def5f3411a99c8ddcdcfc0c3eafc2ada9d
 stanc3_src_repo=https://github.com/seantalts/stanc3.git
 stanc3_src_sha=ef38a6d713bca497e7611e4bde3725e3b3ebd87f
 opam_switch=stanc3-552

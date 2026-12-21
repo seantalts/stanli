@@ -78,7 +78,7 @@ test_that("sample_cstan handles seeds near .Machine$integer.max with constrained
   code <- "parameters { real a; real b; } model { a ~ std_normal(); b ~ std_normal(); }"
   for (s in c(.Machine$integer.max - 1L, .Machine$integer.max)) {
     expect_no_warning(
-      fit <- sample_cstan(
+      fit <- stanli:::sample_cstan(
         code, chains = 2L, parallel_chains = 1L,
         iter_warmup = 10L, iter_sampling = 5L, refresh = 0L,
         seed = s, init = list(a = 0.25, extra_ignored = 99)
@@ -93,24 +93,24 @@ test_that("sample_cstan rejects malformed init lists and non-list callbacks", {
   skip_without_runtime()
   code <- "parameters { real a; } model { a ~ std_normal(); }"
   expect_error(
-    sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+    stanli:::sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
                  refresh = 0L, seed = 1L, init = function() 1),
     "named list of parameters", fixed = TRUE
   )
   expect_error(
-    sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+    stanli:::sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
                  refresh = 0L, seed = 1L, init = list(a = 0, a = 1)),
     "init must supply a named list of parameters", fixed = TRUE
   )
   expect_error(
-    sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+    stanli:::sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
                  refresh = 0L, seed = 1L, init = list()),
     "init must supply one named list per chain", fixed = TRUE
   )
   # An empty unnamed list names no parameters for its chain.
   for (bad in list(list(list()), function() list())) {
     expect_error(
-      sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
+      stanli:::sample_cstan(code, chains = 1L, iter_warmup = 5L, iter_sampling = 5L,
                    refresh = 0L, seed = 1L, init = bad),
       "init must supply a named list of parameters", fixed = TRUE
     )

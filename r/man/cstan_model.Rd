@@ -20,16 +20,28 @@ within-chain parallelism and \code{parallel_chains} for concurrent chains.
 }
 \description{
 Retain Stan source in a native model object. Its \verb{$sample()} method accepts
-the arguments of \code{\link[=sample_cstan]{sample_cstan()}} (except \code{model_code}) and returns the same
-native fit. Model preparation happens when sampling, using the supplied data
-and seed, including RNG calls in transformed data.
+CmdStanR-style sampling arguments (\code{data}, \code{chains}, \code{parallel_chains},
+\code{iter_warmup}, \code{iter_sampling}, \code{seed}, \code{init}, \code{adapt_delta},
+\code{max_treedepth}, \code{thin}, \code{save_warmup}, \code{refresh}, \code{init_radius},
+\code{pathfinder_init}, \code{threads_per_chain}, \code{include_paths}, \code{metric},
+\code{inv_metric}, \code{step_size}, \code{adapt_engaged}, \code{adapt_metric}, \code{show_messages})
+and returns a native \code{\link[=as_cstanfit]{as_cstanfit()}} object. Model preparation happens when
+sampling, using the supplied data and seed, including RNG calls in
+transformed data.
 }
 \details{
-Defaults and validation are delegated to \code{\link[=sample_cstan]{sample_cstan()}}. Neither
-cmdstanr, rstan, CmdStan, nor a C++ toolchain is needed. This object provides
-the sampling subset of the CmdStanR model interface, with its own class;
-it does not provide compilation methods, compiler options, or CSV output.
-Unsupported sampling arguments produce an error before model preparation.
+Neither cmdstanr, rstan, CmdStan, nor a C++ toolchain is needed.
+This object provides the sampling subset of the CmdStanR model interface,
+with its own class; it does not provide compilation methods, compiler
+options, or CSV output. Unsupported sampling arguments produce an error
+before model preparation.
+
+In \verb{$sample()}, \code{init} accepts a constrained parameter list (including
+partial lists), one list per chain, a function returning a list (optionally
+accepting \code{chain_id}), a numeric radius (\code{0} starts at the unconstrained
+origin), a \code{posterior} draws object, a \code{stanli_cstanfit}, or \code{NULL} for
+random initialization. Existing Stanli models and unconstrained initial
+values can be used through \code{\link[=sample_model]{sample_model()}} followed by \code{\link[=as_cstanfit]{as_cstanfit()}}.
 }
 \examples{
 model <- cstan_model("parameters { real a; } model { a ~ normal(0, 1); }")

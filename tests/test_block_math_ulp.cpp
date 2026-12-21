@@ -18,6 +18,7 @@
 #include <stan/math/prim/fun/inv_Phi.hpp>
 #include <stan/math/prim/fun/lbeta.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -927,6 +928,632 @@ void check_digamma_and_specials() {
               same_bits(inv_Phi_unchecked_scalar(0.5), 0.0));
 }
 
+void check_block_libm_and_pow() {
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kMin = std::numeric_limits<double>::min();
+  constexpr double kDen = std::numeric_limits<double>::denorm_min();
+  const double specials[] = {kNaN,
+                             kInf,
+                             -kInf,
+                             0.0,
+                             -0.0,
+                             kDen,
+                             -kDen,
+                             kMin,
+                             -kMin,
+                             0x1.0p-55,
+                             -0x1.0p-55,
+                             0x1.0p-54,
+                             -0x1.0p-54,
+                             0x1.0p-29,
+                             -0x1.0p-29,
+                             0x1.0p-28,
+                             -0x1.0p-28,
+                             1e-12,
+                             -1e-12,
+                             1e-8,
+                             -1e-8,
+                             1e-4,
+                             -1e-4,
+                             std::nextafter(kExpm1TinyMax, 0.0),
+                             kExpm1TinyMax,
+                             std::nextafter(kExpm1TinyMax, 1.0),
+                             -std::nextafter(kExpm1TinyMax, 0.0),
+                             -kExpm1TinyMax,
+                             -std::nextafter(kExpm1TinyMax, 1.0),
+                             0.5,
+                             -0.5,
+                             std::nextafter(0.5, 0.0),
+                             std::nextafter(0.5, 1.0),
+                             1.0,
+                             -1.0,
+                             18.5,
+                             -18.5,
+                             19.0,
+                             -19.0,
+                             20.0,
+                             -20.0,
+                             std::nextafter(20.0, 0.0),
+                             std::nextafter(20.0, kInf),
+                             349.5,
+                             -349.5,
+                             350.0,
+                             -350.0,
+                             std::nextafter(350.0, kInf),
+                             370.0,
+                             -370.0,
+                             400.0,
+                             -400.0,
+                             700.0,
+                             -700.0,
+                             std::nextafter(700.0, kInf),
+                             -std::nextafter(700.0, kInf),
+                             709.0,
+                             -709.0,
+                             710.0,
+                             -710.0,
+                             711.0,
+                             -711.0,
+                             745.0,
+                             -745.0,
+                             kMax,
+                             -kMax};
+  const int ns = static_cast<int>(sizeof(specials) / sizeof(specials[0]));
+  std::vector<double> out(static_cast<size_t>(ns));
+
+  const auto tanh_slope_ref = [](double x) {
+    const double ch = std::cosh(x);
+    return 1.0 / (ch * ch);
+  };
+
+  struct UnarySpec {
+    const char* name;
+    void (*fn)(const double*, double*, int);
+    double (*ref)(double);
+    double max_fast;
+    uint64_t ulp_bound;
+    bool preserve_neg_zero;
+  };
+  // Windows UCRT std::expm1 reaches 3 ULP and std::cosh reaches 2 ULP vs true
+  // values, while block_expm1/block_cosh stay <= 1 ULP on macOS/glibc/mpmath.
+  const UnarySpec unary_specs[] = {
+      {"block_expm1", block_expm1, [](double x) { return std::expm1(x); },
+       kExpTabMaxAbs, 3, true},
+      {"block_sinh", block_sinh, [](double x) { return std::sinh(x); },
+       kExpTabMaxAbs, 3, true},
+      {"block_cosh", block_cosh, [](double x) { return std::cosh(x); },
+       kExpTabMaxAbs, 2, false},
+      {"block_tanh", block_tanh, [](double x) { return std::tanh(x); }, kInf, 3,
+       true},
+      {"block_tanh_slope", block_tanh_slope, tanh_slope_ref, 350.0, 8, false},
+  };
+
+  uint64_t state = 0x243f6a8885a308d3ull;
+  const auto uniform = [&] {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(state >> 11) * 0x1.0p-53;
+  };
+  constexpr int kSweepN = 200000;
+  std::vector<double> sweep(kSweepN), sout(kSweepN);
+  for (int i = 0; i < kSweepN; ++i) {
+    const double u = uniform();
+    const double sgn = uniform() < 0.5 ? -1.0 : 1.0;
+    switch (i & 3) {
+      case 0:
+        sweep[i] = sgn * std::exp2(54.0 * u - 54.0);
+        break;
+      case 1:
+        sweep[i] = 2.0 * u - 1.0;
+        break;
+      case 2:
+        sweep[i] = 40.0 * u - 20.0;
+        break;
+      default:
+        sweep[i] = 1420.0 * u - 710.0;
+        break;
+    }
+  }
+
+  for (const auto& sp : unary_specs) {
+    sp.fn(specials, out.data(), ns);
+    for (int i = 0; i < ns; ++i) {
+      const double x = specials[i];
+      const double got = out[i];
+      const double want = sp.ref(x);
+      if (both_nan(got, want)) continue;
+      if (sp.preserve_neg_zero && x == 0.0) {
+        expect_true(std::string(sp.name) + " preserves signed zero",
+                    same_bits(got, x));
+      } else if (!(std::fabs(x) <= sp.max_fast)) {
+        expect_true(std::string(sp.name) + " fallback exact bits",
+                    same_bits(got, want));
+      } else {
+        expect_true(std::string(sp.name) + " special within bound",
+                    ulps(got, want) <= sp.ulp_bound);
+      }
+    }
+    sp.fn(sweep.data(), sout.data(), kSweepN);
+    uint64_t worst = 0;
+    for (int i = 0; i < kSweepN; ++i)
+      worst = std::max(worst, ulps(sout[i], sp.ref(sweep[i])));
+    print_ulp_measure(kTest, std::string(sp.name) + " vs libm", (double)worst,
+                      sp.ulp_bound);
+    expect_true(std::string(sp.name) + " sweep within bound",
+                worst <= sp.ulp_bound);
+
+    // Pure-tiny, pure-mid, mixed lengths, and overlap (in-place & shifted).
+    for (int len : {1, 7, 63, 64, 65, 130}) {
+      std::vector<double> in(static_cast<size_t>(len));
+      std::vector<double> ref(static_cast<size_t>(len));
+      std::vector<double> got(static_cast<size_t>(len));
+      for (int i = 0; i < len; ++i) {
+        in[i] = (i % 5 == 0) ? 0.01 * ((i & 1) ? -1.0 : 1.0)
+                             : (i % 7 == 0 ? 705.0 : sweep[i]);
+        ref[i] = sp.ref(in[i]);
+      }
+      sp.fn(in.data(), got.data(), len);
+      for (int i = 0; i < len; ++i)
+        expect_true(std::string(sp.name) + " mixed len",
+                    ulps(got[i], ref[i]) <= sp.ulp_bound);
+
+      std::vector<double> buf(static_cast<size_t>(len + 6));
+      for (int shift : {0, -3, 3}) {
+        const int in_off = shift < 0 ? -shift : 0;
+        const int out_off = shift > 0 ? shift : 0;
+        std::copy(in.begin(), in.end(), buf.begin() + in_off);
+        sp.fn(buf.data() + in_off, buf.data() + out_off, len);
+        for (int i = 0; i < len; ++i)
+          expect_true(std::string(sp.name) + " overlap",
+                      same_bits(buf[out_off + i], got[i]));
+      }
+    }
+  }
+
+  // block_pow: specials, exact integer powers, 200k sweep, and overlap safety.
+  const double pow_a[] = {2.0,
+                          3.0,
+                          10.0,
+                          1.0,
+                          1.0,
+                          1.0,
+                          0.0,
+                          -0.0,
+                          -2.0,
+                          -2.0,
+                          kInf,
+                          kInf,
+                          -kInf,
+                          kNaN,
+                          kDen,
+                          kMin,
+                          kMax,
+                          0.5,
+                          1.0 + 1e-10,
+                          1.0 + 0x1.0p-7,
+                          1.0 - 0x1.0p-7,
+                          std::nextafter(1.0, 2.0),
+                          2.0,
+                          2.0};
+  const double pow_b[] = {10.0, 3.0,     3.0,      5.0,  1e300,  kNaN,
+                          2.0,  3.0,     3.0,      0.5,  0.0,    2.0,
+                          3.0,  0.0,     0.5,      0.5,  0.5,    -4.0,
+                          1e12, 89000.0, -89000.0, 1e16, 1024.0, -1075.0};
+  const int np = static_cast<int>(sizeof(pow_a) / sizeof(pow_a[0]));
+  std::vector<double> pout(static_cast<size_t>(np));
+  block_pow(pow_a, pow_b, pout.data(), np);
+  for (int i = 0; i < np; ++i) {
+    const double want = std::pow(pow_a[i], pow_b[i]);
+    if (both_nan(pout[i], want)) continue;
+    expect_true("block_pow special within 1 ulp", ulps(pout[i], want) <= 1);
+  }
+  expect_true("block_pow(2, 10) == 1024", same_bits(pout[0], 1024.0));
+  expect_true("block_pow(3, 3) == 27", same_bits(pout[1], 27.0));
+  expect_true("block_pow(10, 3) == 1000", same_bits(pout[2], 1000.0));
+
+  std::vector<double> wa(kSweepN), wb(kSweepN), wp(kSweepN);
+  for (int i = 0; i < kSweepN; ++i) {
+    const double u = uniform();
+    wa[i] = std::exp2(200.0 * u - 100.0);
+    wb[i] =
+        (uniform() * 2.0 - 1.0) *
+        ((i & 3) == 0 ? 5.0
+                      : ((i & 3) == 1 ? 0.5 : ((i & 3) == 2 ? 100.0 : 2.3)));
+    if (i % 5 == 0) {
+      wa[i] = 1.0 + (uniform() * 2.0 - 1.0) * std::exp2(-10.0 * u - 1.0);
+      wb[i] = (uniform() * 2.0 - 1.0) * 1000.0;
+    }
+    if (i % 97 == 0) wa[i] = -wa[i];
+  }
+  block_pow(wa.data(), wb.data(), wp.data(), kSweepN);
+  uint64_t worst_pow = 0;
+  for (int i = 0; i < kSweepN; ++i)
+    worst_pow = std::max(worst_pow, ulps(wp[i], std::pow(wa[i], wb[i])));
+  print_ulp_measure(kTest, "block_pow vs libm", (double)worst_pow, 1);
+  expect_true("block_pow sweep within 1 ulp", worst_pow <= 1);
+
+  for (int len : {1, 7, 64, 65, 130}) {
+    std::vector<double> ref(static_cast<size_t>(len));
+    block_pow(wa.data(), wb.data(), ref.data(), len);
+    std::vector<double> ba(static_cast<size_t>(len + 6));
+    std::vector<double> bb(static_cast<size_t>(len + 6));
+    for (int shift : {0, -3, 3}) {
+      const int in_off = shift < 0 ? -shift : 0;
+      const int out_off = shift > 0 ? shift : 0;
+      std::copy_n(wa.begin(), len, ba.begin() + in_off);
+      std::copy_n(wb.begin(), len, bb.begin() + in_off);
+      block_pow(ba.data() + in_off, bb.data() + in_off, ba.data() + out_off,
+                len);
+      for (int i = 0; i < len; ++i)
+        expect_true("block_pow overlap a", same_bits(ba[out_off + i], ref[i]));
+      std::copy_n(wa.begin(), len, ba.begin() + in_off);
+      std::copy_n(wb.begin(), len, bb.begin() + in_off);
+      block_pow(ba.data() + in_off, bb.data() + in_off, bb.data() + out_off,
+                len);
+      for (int i = 0; i < len; ++i)
+        expect_true("block_pow overlap b", same_bits(bb[out_off + i], ref[i]));
+    }
+  }
+
+  // Opposing-overlap regression: a < out < b and b < out < a (nb=130, 600).
+  for (int len : {130, 600}) {
+    std::vector<double> buf(static_cast<size_t>(len + 6));
+    for (int i = 0; i < len + 6; ++i)
+      buf[static_cast<size_t>(i)] =
+          (i % 2 == 0) ? (0.5 + 0.01 * (i % 50)) : (0.1 + 0.005 * (i % 40));
+    std::vector<double> ref(static_cast<size_t>(len));
+    block_pow(buf.data(), buf.data() + 6, ref.data(), len);
+    auto copy = buf;
+    block_pow(copy.data(), copy.data() + 6, copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_pow opposing overlap a<out<b",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+    block_pow(buf.data() + 6, buf.data(), ref.data(), len);
+    copy = buf;
+    block_pow(copy.data() + 6, copy.data(), copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_pow opposing overlap b<out<a",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+  }
+
+  // Mixed tiny + special with mid == 0 regression (no uninitialized y read).
+  {
+    const double tiny_spec[2] = {0.01, kInf};
+    double out_ts[2] = {kNaN, kNaN};
+    block_expm1(tiny_spec, out_ts, 2);
+    expect_true("block_expm1 {0.01, +Inf} tiny",
+                ulps(out_ts[0], std::expm1(0.01)) <= 1);
+    expect_true("block_expm1 {0.01, +Inf} inf", same_bits(out_ts[1], kInf));
+    out_ts[0] = out_ts[1] = kNaN;
+    block_sinh(tiny_spec, out_ts, 2);
+    expect_true("block_sinh {0.01, +Inf} tiny",
+                ulps(out_ts[0], std::sinh(0.01)) <= 3);
+    expect_true("block_sinh {0.01, +Inf} inf", same_bits(out_ts[1], kInf));
+  }
+}
+
+void check_block_trig_and_erf() {
+  constexpr double kMax = std::numeric_limits<double>::max();
+  constexpr double kMin = std::numeric_limits<double>::min();
+  constexpr double kDen = std::numeric_limits<double>::denorm_min();
+  constexpr double kPi = 3.1415926535897932384626433832795;
+  constexpr double kPiO2 = 1.5707963267948966192313216916398;
+
+  // Deterministic splitmix64 PRNG.
+  uint64_t rng = 0x5EED1234ABCD9876ULL;
+  auto uniform = [&]() {
+    rng += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = rng;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    return static_cast<double>(z >> 11) * 0x1.0p-53;
+  };
+
+  // --- Special values (signed zeros, subnormals, poles, huge args, NaN/Inf).
+  const double trig_spec[] = {
+      0.0,
+      -0.0,
+      kDen,
+      -kDen,
+      kMin,
+      -kMin,
+      1e-16,
+      -1e-16,
+      1e-10,
+      -1e-10,
+      0x1.0p-27,
+      -0x1.0p-27,
+      0x1.0p-26,
+      -0x1.0p-26,
+      kPiO2,
+      -kPiO2,
+      kPi,
+      -kPi,
+      1.5 * kPi,
+      -1.5 * kPi,
+      2.0 * kPi,
+      -2.0 * kPi,
+      std::nextafter(kPiO2, 0.0),
+      std::nextafter(kPiO2, kInf),
+      std::nextafter(-kPiO2, 0.0),
+      std::nextafter(-kPiO2, -kInf),
+      1000.0 * kPiO2 + 1e-12,
+      100000.0 * kPiO2,
+      100000.0 * kPiO2 + 1e-10,
+      kTrigFastMax,
+      -kTrigFastMax,
+      std::nextafter(kTrigFastMax, kInf),
+      1e8,
+      -1e8,
+      1e10,
+      -1e10,
+      1e100,
+      -1e100,
+      kMax,
+      -kMax,
+      kInf,
+      -kInf,
+      kNaN,
+      -kNaN,
+  };
+  constexpr int kNT = static_cast<int>(sizeof(trig_spec) / sizeof(double));
+  double ys[kNT], yc[kNT], ycs[kNT], yt[kNT], yat[kNT], yer[kNT], yers[kNT];
+  block_sin(trig_spec, ys, kNT);
+  block_cos(trig_spec, yc, kNT);
+  block_cos_slope(trig_spec, ycs, kNT);
+  block_tan(trig_spec, yt, kNT);
+  block_atan(trig_spec, yat, kNT);
+  block_erf(trig_spec, yer, kNT);
+  block_erf_slope(trig_spec, yers, kNT);
+
+  expect_true("block_sin(+0) == +0", same_bits(ys[0], 0.0));
+  expect_true("block_sin(-0) == -0", same_bits(ys[1], -0.0));
+  expect_true("block_cos(+0) == 1", same_bits(yc[0], 1.0));
+  expect_true("block_cos(-0) == 1", same_bits(yc[1], 1.0));
+  expect_true("block_tan(+0) == +0", same_bits(yt[0], 0.0));
+  expect_true("block_tan(-0) == -0", same_bits(yt[1], -0.0));
+  expect_true("block_atan(+0) == +0", same_bits(yat[0], 0.0));
+  expect_true("block_atan(-0) == -0", same_bits(yat[1], -0.0));
+  expect_true("block_erf(+0) == +0", same_bits(yer[0], 0.0));
+  expect_true("block_erf(-0) == -0", same_bits(yer[1], -0.0));
+  expect_true(
+      "block_erf(denorm) linear",
+      ulps(yer[2], std::erf(kDen)) <= 1 && ulps(yer[3], std::erf(-kDen)) <= 1);
+  expect_true("block_erf_slope(+0)", ulps(yers[0], kTwoOverSqrtPi) <= 1);
+  expect_true("block_erf_slope(large) == +0",
+              same_bits(yers[kNT - 6], 0.0) && same_bits(yers[kNT - 4], 0.0));
+
+  for (int i = 0; i < kNT; ++i) {
+    const double x = trig_spec[i];
+    expect_true("block_sin spec", ulps(ys[i], std::sin(x)) <= 1);
+    expect_true("block_cos spec", ulps(yc[i], std::cos(x)) <= 1);
+    expect_true("block_cos_slope spec", ulps(ycs[i], -std::sin(x)) <= 1);
+    expect_true("block_tan spec", ulps(yt[i], std::tan(x)) <= 3);
+    expect_true("block_atan spec", ulps(yat[i], std::atan(x)) <= 1);
+    expect_true("block_erf spec", ulps(yer[i], std::erf(x)) <= 3);
+    const double want_es = (std::fabs(x) > 27.5)
+                               ? (std::isnan(x) ? kNaN : 0.0)
+                               : kTwoOverSqrtPi * std::exp(-(x * x));
+    if (std::fabs(x) <= 2.0 || !std::isfinite(x) || std::fabs(x) > 27.5)
+      expect_true("block_erf_slope spec", ulps(yers[i], want_es) <= 4);
+  }
+
+  // asin/acos special values and domain boundaries |x| == 1, |x| > 1.
+  const double inv_spec[] = {
+      0.0,
+      -0.0,
+      kDen,
+      -kDen,
+      kMin,
+      -kMin,
+      1e-12,
+      -1e-12,
+      0.5,
+      -0.5,
+      std::nextafter(0.5, 0.0),
+      std::nextafter(0.5, 1.0),
+      std::nextafter(-0.5, 0.0),
+      std::nextafter(-0.5, -1.0),
+      1.0 - 1e-15,
+      -1.0 + 1e-15,
+      std::nextafter(1.0, 0.0),
+      std::nextafter(-1.0, 0.0),
+      1.0,
+      -1.0,
+      std::nextafter(1.0, 2.0),
+      std::nextafter(-1.0, -2.0),
+      2.0,
+      -2.0,
+      kInf,
+      -kInf,
+      kNaN,
+      -kNaN,
+  };
+  constexpr int kNI = static_cast<int>(sizeof(inv_spec) / sizeof(double));
+  double yas[kNI], yac[kNI];
+  block_asin(inv_spec, yas, kNI);
+  block_acos(inv_spec, yac, kNI);
+  expect_true("block_asin(+0) == +0", same_bits(yas[0], 0.0));
+  expect_true("block_asin(-0) == -0", same_bits(yas[1], -0.0));
+  expect_true("block_acos(1.0) == +0", same_bits(yac[18], 0.0));
+  for (int i = 0; i < kNI; ++i) {
+    expect_true("block_asin spec", ulps(yas[i], std::asin(inv_spec[i])) <= 1);
+    expect_true("block_acos spec", ulps(yac[i], std::acos(inv_spec[i])) <= 1);
+  }
+
+  // Exact IEEE-754 atan2 matrix over {+-0, +-1, +-2, +-Inf, NaN}.
+  const double a2v[] = {0.0, -0.0, 1.0, -1.0, 2.0, -2.0, kInf, -kInf, kNaN};
+  std::vector<double> a2y, a2x, a2out;
+  for (double y : a2v)
+    for (double x : a2v) {
+      a2y.push_back(y);
+      a2x.push_back(x);
+    }
+  a2out.resize(a2y.size(), kNaN);
+  block_atan2(a2y.data(), a2x.data(), a2out.data(),
+              static_cast<int>(a2y.size()));
+  for (size_t i = 0; i < a2y.size(); ++i) {
+    const double want = std::atan2(a2y[i], a2x[i]);
+    if (both_nan(a2out[i], want)) continue;
+    expect_true("block_atan2 matrix exact bits", same_bits(a2out[i], want));
+  }
+
+  // Dense sweeps across 200,000 points per op.
+  constexpr int kN = 200000;
+  std::vector<double> xs(kN), out(kN);
+  // sin / cos / cos_slope / tan across small, normal, and large Cody-Waite args
+  for (int i = 0; i < kN; ++i) {
+    const double u = uniform();
+    const int r = i & 3;
+    if (r == 0)
+      xs[i] = (u * 2.0 - 1.0) * 10.0;
+    else if (r == 1)
+      xs[i] = (u * 2.0 - 1.0) * 1000.0;
+    else if (r == 2)
+      xs[i] = (u * 2.0 - 1.0) * 500000.0;
+    else
+      xs[i] = (uniform() < 0.5 ? -1.0 : 1.0) * std::exp2(40.0 * u - 35.0);
+  }
+  uint64_t w_sin = 0, w_cos = 0, w_cs = 0, w_tan = 0;
+  block_sin(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_sin = std::max(w_sin, ulps(out[i], std::sin(xs[i])));
+  block_cos(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_cos = std::max(w_cos, ulps(out[i], std::cos(xs[i])));
+  block_cos_slope(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_cs = std::max(w_cs, ulps(out[i], -std::sin(xs[i])));
+  block_tan(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_tan = std::max(w_tan, ulps(out[i], std::tan(xs[i])));
+  print_ulp_measure(kTest, "block_sin vs libm", (double)w_sin, 1);
+  print_ulp_measure(kTest, "block_cos vs libm", (double)w_cos, 1);
+  print_ulp_measure(kTest, "block_cos_slope vs libm", (double)w_cs, 1);
+  print_ulp_measure(kTest, "block_tan vs libm", (double)w_tan, 4);
+  expect_true("block_sin sweep <= 1 ulp", w_sin <= 1);
+  expect_true("block_cos sweep <= 1 ulp", w_cos <= 1);
+  expect_true("block_cos_slope sweep <= 1 ulp", w_cs <= 1);
+  expect_true("block_tan sweep <= 4 ulp", w_tan <= 4);
+
+  // atan across 50 decades.
+  for (int i = 0; i < kN; ++i) {
+    const double u = uniform();
+    xs[i] = ((i & 1) ? -1.0 : 1.0) * std::exp2(100.0 * u - 50.0);
+  }
+  uint64_t w_atan = 0;
+  block_atan(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_atan = std::max(w_atan, ulps(out[i], std::atan(xs[i])));
+  print_ulp_measure(kTest, "block_atan vs libm", (double)w_atan, 2);
+  expect_true("block_atan sweep <= 2 ulp", w_atan <= 2);
+
+  // asin / acos on [-1, 1], concentrated near 0, +-0.5, and +-1.
+  for (int i = 0; i < kN; ++i) {
+    const double u = uniform();
+    const int r = i & 3;
+    if (r == 0)
+      xs[i] = u * 2.0 - 1.0;
+    else if (r == 1)
+      xs[i] = ((i & 4) ? -1.0 : 1.0) * (1.0 - std::exp2(-50.0 * u));
+    else if (r == 2)
+      xs[i] = ((i & 4) ? -1.0 : 1.0) * (0.5 + (u - 0.5) * 0.01);
+    else
+      xs[i] = (u * 2.0 - 1.0) * 1e-6;
+  }
+  uint64_t w_asin = 0, w_acos = 0;
+  block_asin(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_asin = std::max(w_asin, ulps(out[i], std::asin(xs[i])));
+  block_acos(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_acos = std::max(w_acos, ulps(out[i], std::acos(xs[i])));
+  print_ulp_measure(kTest, "block_asin vs libm", (double)w_asin, 1);
+  print_ulp_measure(kTest, "block_acos vs libm", (double)w_acos, 1);
+  expect_true("block_asin sweep <= 1 ulp", w_asin <= 1);
+  expect_true("block_acos sweep <= 1 ulp", w_acos <= 1);
+
+  // atan2 across all 4 quadrants and huge dynamic range.
+  std::vector<double> yb(kN);
+  for (int i = 0; i < kN; ++i) {
+    const double u = uniform();
+    const double v = uniform();
+    xs[i] = ((i & 1) ? -1.0 : 1.0) * std::exp2(200.0 * u - 100.0);
+    yb[i] = ((i & 2) ? -1.0 : 1.0) * std::exp2(200.0 * v - 100.0);
+  }
+  uint64_t w_atan2 = 0;
+  block_atan2(yb.data(), xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_atan2 = std::max(w_atan2, ulps(out[i], std::atan2(yb[i], xs[i])));
+  print_ulp_measure(kTest, "block_atan2 vs libm", (double)w_atan2, 2);
+  expect_true("block_atan2 sweep <= 2 ulp", w_atan2 <= 2);
+
+  // erf and erf_slope across near, mid (1.25..6), and far regimes.
+  for (int i = 0; i < kN; ++i) {
+    const double u = uniform();
+    const int r = i & 3;
+    const double sgn = (i & 4) ? -1.0 : 1.0;
+    if (r == 0)
+      xs[i] = sgn * (u * 1.25);
+    else if (r == 1)
+      xs[i] = sgn * (1.25 + u * 4.75);
+    else if (r == 2)
+      xs[i] = sgn * (6.0 + u * 25.0);
+    else
+      xs[i] = sgn * std::exp2(-40.0 * u);
+  }
+  uint64_t w_erf = 0, w_erfs = 0;
+  block_erf(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i)
+    w_erf = std::max(w_erf, ulps(out[i], std::erf(xs[i])));
+  block_erf_slope(xs.data(), out.data(), kN);
+  for (int i = 0; i < kN; ++i) {
+    const double x = xs[i];
+    if (std::fabs(x) > 27.5) {
+      expect_true("block_erf_slope far == +0", same_bits(out[i], 0.0));
+      continue;
+    }
+    const double want = kTwoOverSqrtPi * std::exp(-(x * x));
+    if (std::fabs(x) <= 2.0)
+      w_erfs = std::max(w_erfs, ulps(out[i], want));
+    else
+      expect_true(
+          "block_erf_slope tail close",
+          std::fabs(out[i] - want) <= 1e-13 * (std::fabs(want) + 1e-300));
+  }
+  print_ulp_measure(kTest, "block_erf vs libm", (double)w_erf, 4);
+  print_ulp_measure(kTest, "block_erf_slope vs libm (|x|<=2)", (double)w_erfs,
+                    4);
+  expect_true("block_erf sweep <= 4 ulp", w_erf <= 4);
+  expect_true("block_erf_slope sweep <= 4 ulp", w_erfs <= 4);
+
+  // Opposing-overlap regression for binary block_atan2 (a < out < b, b < out <
+  // a).
+  for (int len : {130, 600}) {
+    std::vector<double> buf(static_cast<size_t>(len + 6));
+    for (int i = 0; i < len + 6; ++i)
+      buf[static_cast<size_t>(i)] =
+          ((i % 3) == 0 ? -1.0 : 1.0) * (0.25 + 0.03 * (i % 50));
+    std::vector<double> ref(static_cast<size_t>(len));
+    block_atan2(buf.data(), buf.data() + 6, ref.data(), len);
+    auto copy = buf;
+    block_atan2(copy.data(), copy.data() + 6, copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_atan2 opposing overlap a<out<b",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+    block_atan2(buf.data() + 6, buf.data(), ref.data(), len);
+    copy = buf;
+    block_atan2(copy.data() + 6, copy.data(), copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_atan2 opposing overlap b<out<a",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -936,5 +1563,7 @@ int main() {
   check_lgamma();
   check_digamma_and_specials();
   check_short_lse();
+  check_block_libm_and_pow();
+  check_block_trig_and_erf();
   return finish("test_block_math_ulp");
 }

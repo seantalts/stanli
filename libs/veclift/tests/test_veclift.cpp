@@ -1746,6 +1746,22 @@ void test_x64_mem_encodings() {
        true,
        [](Asm& a) { a.movupd_store(mem_idx(R13, R12, 3), 10, false); },
        {0xc4, 0x01, 0x79, 0x11, 0x54, 0xe5, 0x00}},
+      {"movzx eax, byte ptr [r12 + r13 + 3]",
+       false,
+       [](Asm& a) { a.load8z(RAX, mem_idx(R12, R13, 0, 3)); },
+       {0x43, 0x0f, 0xb6, 0x44, 0x2c, 0x03}},
+      {"movzx r9d, word ptr [rdi + 2*rsi]",
+       false,
+       [](Asm& a) { a.load16z(R9, mem_idx(RDI, RSI, 1)); },
+       {0x44, 0x0f, 0xb7, 0x0c, 0x77}},
+      {"mov byte ptr [rdx + 5], sil",
+       false,
+       [](Asm& a) { a.store8(mem(RDX, 5), RSI); },
+       {0x40, 0x88, 0x72, 0x05}},
+      {"mov word ptr [rbp + 4*rcx - 2], r11w",
+       false,
+       [](Asm& a) { a.store16(mem_idx(RBP, RCX, 2, -2), R11); },
+       {0x66, 0x44, 0x89, 0x5c, 0x8d, 0xfe}},
   };
   for (const Case& c : cases) {
     Asm a;
@@ -1773,6 +1789,21 @@ void test_x64_mem_encodings() {
        0x6f04f411},
       {"fmov v31.2d, #1.0", [](a64::Asm& a) { a.fmov_2d(31, 0x70); },
        0x6f03f61f},
+      {"ldrb w3, [x4, #5]",
+       [](a64::Asm& a) { a.mem_imm(a64::Asm::B1, true, 3, 4, 5); }, 0x39401483},
+      {"strb w3, [x4, x5]",
+       [](a64::Asm& a) { a.mem_reg(a64::Asm::B1, false, 3, 4, 5, false); },
+       0x38256883},
+      {"ldrh w3, [x4, #6]",
+       [](a64::Asm& a) { a.mem_imm(a64::Asm::H2, true, 3, 4, 6); }, 0x79400c83},
+      {"strh w3, [x4, x5, lsl #1]",
+       [](a64::Asm& a) { a.mem_reg(a64::Asm::H2, false, 3, 4, 5, true); },
+       0x78257883},
+      {"ldurb w3, [x4, #-1]",
+       [](a64::Asm& a) { a.mem_imm(a64::Asm::B1, true, 3, 4, -1); },
+       0x385ff083},
+      {"ldurh w3, [x4, #1]",
+       [](a64::Asm& a) { a.mem_imm(a64::Asm::H2, true, 3, 4, 1); }, 0x78401083},
   };
   for (const A64Case& c : a64_cases) {
     a64::Asm a;
@@ -4331,6 +4362,423 @@ void test_pointer_sigs() {
     ++g_fail;
 }
 
+void test_narrow_memory() {
+  // Displacement and indexed addressing (scales 0..3, positive/negative/far)
+  // for all 4 narrow memory ops.
+  check("narrow mem addressing", [](Builder& b) {
+    Value in = b.arg(0), out = b.arg(1);
+    Value mid = b.add(in, b.ci64(8 * 64 + 64));
+    Value far = b.add(in, b.ci64(-1000000));
+    int o = 0;
+    for (int32_t d : {0, 1, 2, 3, 7, -1, -2, -8, 15, 255, -256}) {
+      st(b, b.load8z(mid, d), o++);
+      st(b, b.load16z(mid, d), o++);
+    }
+    st(b, b.load8z(far, 1000000 + 8 * 64 + 3), o++);
+    st(b, b.load16z(far, 1000000 + 8 * 64 + 5), o++);
+    // Runtime/constant indexed loads across scales 0..3, positive and negative.
+    Value zero = b.band(ld(b, Type::I64, 0), b.ci64(0));
+    for (int s = 0; s < 4; ++s) {
+      for (int64_t idx : {0, 1, 3, -2}) {
+        Value ci = b.ci64(idx * (8 >> s));
+        Value ri = b.add(ci, zero);
+        st(b, b.load8z_idx(mid, ci, s), o++);
+        st(b, b.load8z_idx(mid, ri, s), o++);
+        st(b, b.load16z_idx(mid, ci, s), o++);
+        st(b, b.load16z_idx(mid, ri, s), o++);
+      }
+    }
+    // High-displacement / unaligned stores into out's integer half.
+    Value ob = b.add(out, b.ci64(8 * 200));
+    Value ofar = b.add(ob, b.ci64(-1000000));
+    b.store8(b.ci32(0x123456AB), ob, 0);
+    b.store8(b.ci32(-1), ofar, 1000000 + 1);
+    b.store16(b.ci32(0x7654CDEF), ob, 4);
+    b.store16(b.ci32(0xFFFF8001), ofar, 1000000 + 6);
+    for (int s = 0; s < 4; ++s) {
+      Value i = b.add(b.ci64(16 >> s), zero);
+      b.store8_idx(b.ci32(0xAA + s), ob, i, s);
+      b.store16_idx(b.ci32(0xBEE0 + s), b.add(ob, b.ci64(32)), i, s);
+    }
+    b.ret();
+  });
+
+  // Zero-extension edge values: 0x00, 0x7f, 0x80, 0xff and
+  // 0x0000, 0x7fff, 0x8000, 0xffff, both clean and with nonzero upper bits.
+  check("narrow mem zero-extension edges", [](Builder& b) {
+    Value p = b.alloca_(32, 16);
+    int o = 0;
+    const int32_t bvals[] = {0x00,
+                             0x7f,
+                             0x80,
+                             0xff,
+                             0x12345600,
+                             (int32_t)0xdeadbe7f,
+                             (int32_t)0xffffff80,
+                             (int32_t)0xabcdefff,
+                             -1,
+                             -128};
+    for (int i = 0; i < (int)(sizeof(bvals) / sizeof(bvals[0])); ++i) {
+      Value v = b.bor(b.ci32(bvals[i]),
+                      b.narrow(b.band(ld(b, Type::I64, 0), b.ci64(0))));
+      b.store8(v, p, i);
+      st(b, b.load8z(p, i), o++);
+      st(b, b.load8z_idx(p, b.ci64(i), 0), o++);
+      // Verify upper bits of i32 result are 0 under sext, zext, and cmp.
+      Value x = b.load8z(p, i);
+      st(b, b.sext(x), o++);
+      st(b, b.cmp(Cond::Lt, x, b.ci32(0)), o++);
+    }
+    const int32_t hvals[] = {0x0000,
+                             0x7fff,
+                             0x8000,
+                             0xffff,
+                             0x12340000,
+                             (int32_t)0xdead7fff,
+                             (int32_t)0xffff8000,
+                             (int32_t)0xabcdefff,
+                             -1,
+                             -32768};
+    Value ph = b.alloca_(32, 16);
+    for (int i = 0; i < (int)(sizeof(hvals) / sizeof(hvals[0])); ++i) {
+      Value v = b.bor(b.ci32(hvals[i]),
+                      b.narrow(b.band(ld(b, Type::I64, 0), b.ci64(0))));
+      b.store16(v, ph, 2 * i);
+      st(b, b.load16z(ph, 2 * i), o++);
+      st(b, b.load16z_idx(ph, b.ci64(i), 1), o++);
+      Value x = b.load16z(ph, 2 * i);
+      st(b, b.sext(x), o++);
+      st(b, b.cmp(Cond::Lt, x, b.ci32(0)), o++);
+    }
+    b.ret();
+  });
+
+  // Adjacent-byte and adjacent-halfword store non-clobbering: storing at
+  // index i leaves every neighboring byte/halfword untouched.
+  check("narrow mem adjacent byte non-clobbering", [](Builder& b) {
+    Value p = b.alloca_(16, 16);
+    Value zero = b.band(ld(b, Type::I64, 0), b.ci64(0));
+    int o = 0;
+    for (int target = 0; target < 16; ++target) {
+      for (int j = 0; j < 16; ++j) b.store8(b.ci32(0x40 + j), p, j);
+      Value idx = b.add(b.ci64(target), zero);
+      Value val = b.bor(b.ci32(0xF000 | (0xA0 + target)), b.narrow(zero));
+      if (target & 1)
+        b.store8_idx(val, p, idx, 0);
+      else
+        b.store8(val, p, target);
+      // Pack all 16 bytes into two i64 words to check every single neighbor.
+      st(b, b.load(Type::I64, p, 0), o++);
+      st(b, b.load(Type::I64, p, 8), o++);
+    }
+    b.ret();
+  });
+  check("narrow mem adjacent halfword non-clobbering", [](Builder& b) {
+    Value p = b.alloca_(16, 16);
+    Value zero = b.band(ld(b, Type::I64, 0), b.ci64(0));
+    int o = 0;
+    for (int target = 0; target < 8; ++target) {
+      for (int j = 0; j < 8; ++j)
+        b.store16(b.ci32(0x1100 + j * 0x11), p, 2 * j);
+      Value idx = b.add(b.ci64(target), zero);
+      Value val = b.bor(b.ci32((int32_t)(0xBEEF0000u | (0x8000u + target))),
+                        b.narrow(zero));
+      if (target & 1)
+        b.store16_idx(val, p, idx, 1);
+      else
+        b.store16(val, p, 2 * target);
+      st(b, b.load(Type::I64, p, 0), o++);
+      st(b, b.load(Type::I64, p, 8), o++);
+    }
+    b.ret();
+  });
+
+  // Store8/Store16 with register pressure (spilled base, index, value).
+  check("narrow mem under register pressure", [](Builder& b) {
+    Value p = b.alloca_(64, 16);
+    Value idx = b.band(ld(b, Type::I64, 0), b.ci64(7));
+    Value v8 = b.bor(ld(b, Type::I32, 1), b.ci32(0x12345600));
+    Value v16 = b.bor(ld(b, Type::I32, 2), b.ci32(0x12340000));
+    for (int i = 0; i < 32; ++i) b.store8(b.ci32(i + 0x50), p, i);
+    gp_burst(b, 40, 0);
+    b.store8_idx(v8, p, idx, 0);
+    b.store16_idx(v16, b.add(p, b.ci64(16)), idx, 1);
+    st(b, b.load8z_idx(p, idx, 0), 1);
+    st(b, b.load16z_idx(b.add(p, b.ci64(16)), idx, 1), 2);
+    st(b, b.load(Type::I64, p, 0), 3);
+    st(b, b.load(Type::I64, p, 16), 4);
+    b.ret();
+  });
+
+  // Optimizer: no unmasked Store8/Store16 -> Load8Z/Load16Z forwarding;
+  // Load8Z/Load16Z reuse; byte-granular aliasing & DSE; no width collision in
+  // GVN; no invalid promotion across aliasing narrow store; LICM hoist of
+  // invariant narrow load; DCE keeps narrow stores.
+  {
+    const auto fwd_mask = [](Builder& b, bool) {
+      Value out = b.arg(1);
+      Value ob = b.add(out, b.ci64(8 * 128));
+      Value x = b.bor(ld(b, Type::I32, 0), b.ci32(0x123456FF));
+      Value y = b.bor(ld(b, Type::I32, 1), b.ci32(0x5678FFFF));
+      b.store8(x, ob, 0, kOutITag);
+      Value a1 = b.load8z(ob, 0, kOutITag);
+      Value a2 = b.load8z(ob, 0, kOutITag);
+      b.store16(y, ob, 4, kOutITag);
+      Value b1 = b.load16z(ob, 4, kOutITag);
+      Value b2 = b.load16z(ob, 4, kOutITag);
+      st(b, a1, 0);
+      st(b, a2, 1);
+      st(b, b1, 2);
+      st(b, b2, 3);
+      b.ret();
+    };
+    check_ms("narrow mem opt: no unmasked forwarding & load reuse", fwd_mask);
+    const Function fn = optimized(fwd_mask);
+    expect(count_mem(fn, Op::Load8Z, Type::I32, 8 * 128) == 1 &&
+               count_mem(fn, Op::Load16Z, Type::I32, 8 * 128 + 4) == 1,
+           "narrow mem opt: unmasked store not forwarded, second load reused");
+  }
+  {
+    const auto alias_dse = [](int kind) {
+      return [kind](Builder& b, bool) {
+        Value in = b.arg(0), out = b.arg(1);
+        Value ob = b.add(out, b.ci64(8 * 128));
+        Value x = b.load8z(in, 8 * 64, kInTag);
+        Value y = b.load8z(in, 8 * 64 + 1, kInTag);
+        b.store8(x, ob, 0, kOutITag);
+        if (kind == 1) {
+          // Disjoint byte 1: must NOT prevent DSE of byte 0.
+          st(b, b.load8z(ob, 1, kOutITag), 10);
+        } else if (kind == 2) {
+          // Overlapping halfword [0, 2): MUST prevent DSE of byte 0.
+          st(b, b.load16z(ob, 0, kOutITag), 10);
+        } else if (kind == 3) {
+          // Overlapping i32 [0, 4): MUST prevent DSE of byte 0.
+          st(b, b.load(Type::I32, ob, 0, kOutITag), 10);
+        }
+        b.store8(y, ob, 0, kOutITag);
+        b.ret();
+      };
+    };
+    const int want_st[] = {1, 1, 2, 2};
+    for (int k = 0; k < 4; ++k) {
+      check_ms("narrow mem opt: dse kind " + std::to_string(k), alias_dse(k));
+      const Function fn = optimized(alias_dse(k));
+      const int n = count_mem(fn, Op::Store8, Type::I32, 8 * 128);
+      expect(n == want_st[k], "narrow mem opt: dse kind " + std::to_string(k) +
+                                  " stores=" + std::to_string(n));
+    }
+  }
+  {
+    const auto gvn_ro = [](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value x8a = b.load8z(in, 8 * 64, kInTag);
+      Value x16 = b.load16z(in, 8 * 64, kInTag);
+      Value x32 = b.load(Type::I32, in, 8 * 64, kInTag);
+      b.store8(x8a, out, 8 * 128, kOutITag);
+      Value x8b = b.load8z(in, 8 * 64, kInTag);
+      st(b, b.add(b.add(x8a, x8b), b.add(x16, x32)), 0);
+      b.ret();
+    };
+    check_ms("narrow mem opt: readonly gvn distinct widths", gvn_ro);
+    const Function fn = optimized(gvn_ro);
+    expect(count_mem(fn, Op::Load8Z, Type::I32, 8 * 64) == 1 &&
+               count_mem(fn, Op::Load16Z, Type::I32, 8 * 64) == 1 &&
+               count_mem(fn, Op::Load, Type::I32, 8 * 64) == 1,
+           "narrow mem opt: readonly gvn keeps distinct widths, merges same");
+  }
+  {
+    // A narrow store aliasing a word in a loop blocks promotion; an invariant
+    // movable narrow load is hoisted.
+    uint32_t head = 0, body_b = 0;
+    const auto loop_narrow = [&](Builder& b, bool) {
+      Value in = b.arg(0), out = b.arg(1);
+      Value ob = b.add(out, b.ci64(8 * 140));
+      Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+      b.store(b.ci32(0), ob, 0, kOutITag);
+      const Block h = b.block({Type::I64, Type::I32}), body = b.block(),
+                  done = b.block();
+      head = h.id;
+      body_b = body.id;
+      b.br(h, {b.ci64(0), b.ci32(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value inv = b.load8z(in, 8 * 64, kInTag);
+      Value w = b.load(Type::I32, ob, 0, kOutITag);
+      b.store(b.add(w, inv), ob, 0, kOutITag);
+      b.store8(b.add(w, b.ci32(1)), ob, 1, kOutITag);  // aliases ob[0..4)
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, b.load8z(ob, 1, kOutITag))});
+      b.set_block(done);
+      st(b, acc, 0);
+      st(b, b.load(Type::I32, ob, 0, kOutITag), 1);
+      b.ret();
+    };
+    check_ms("narrow mem opt: loop licm & alias blocks promotion", loop_narrow);
+    const Function fn = optimized(loop_narrow);
+    expect(
+        count_mem(fn, Op::Load8Z, Type::I32, 8 * 64, {head, body_b}) == 0 &&
+            count_mem(fn, Op::Load, Type::I32, 8 * 140, {head, body_b}) == 1 &&
+            count_mem(fn, Op::Store, Type::I32, 8 * 140, {head, body_b}) == 1,
+        "narrow mem opt: licm hoists load8z, store8 blocks i32 promotion");
+  }
+  {
+    // Narrow loop RMW with upper bits set stays exact (not promoted unmasked).
+    check_ms("narrow mem opt: store8/load8z loop with upper bits",
+             [](Builder& b, bool) {
+               Value out = b.arg(1);
+               Value ob = b.add(out, b.ci64(8 * 150));
+               Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+               b.store8(b.ci32(0xFE), ob, 0, kOutITag);
+               const Block h = b.block({Type::I64, Type::I32}),
+                           body = b.block(), done = b.block();
+               b.br(h, {b.ci64(0), b.ci32(0)});
+               b.set_block(h);
+               Value i = b.param(h, 0), acc = b.param(h, 1);
+               b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+               b.set_block(body);
+               Value cur = b.load8z(ob, 0, kOutITag);
+               Value next = b.add(cur, b.ci32(0x105));
+               b.store8(next, ob, 0, kOutITag);
+               b.br(h, {b.add(i, b.ci64(1)), b.add(acc, cur)});
+               b.set_block(done);
+               st(b, acc, 0);
+               st(b, b.load8z(ob, 0, kOutITag), 1);
+               b.ret();
+             });
+  }
+
+  // Verifier and dump checks for narrow memory ops.
+  {
+    Function fn;
+    Builder b(fn, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+    Value a = b.load8z(b.arg(0), 1, kInTag);
+    Value c = b.load16z_idx(b.arg(0), b.ci64(2), 1, kInTag);
+    b.store8(a, b.arg(1), 8 * 128, kOutITag);
+    b.store16_idx(c, b.arg(1), b.ci64(4), 1, kOutITag);
+    b.ret();
+    std::string err;
+    expect(verify(fn, &err), "narrow mem verify: " + err);
+    const std::string d = dump(fn);
+    expect(d.find("Load8Z [v0 + 1] alias1 readonly movable") !=
+                   std::string::npos &&
+               d.find("Load16Z [v0 + ") != std::string::npos &&
+               d.find("Store8 i32 ") != std::string::npos &&
+               d.find("Store16 i32 ") != std::string::npos,
+           "narrow mem dump:\n" + d);
+    Function bad = fn;
+    auto find_op = [](Function& f, Op op) -> Inst* {
+      for (uint32_t id : f.blocks[0].insts)
+        if (f.insts[id].op == op) return &f.insts[id];
+      return nullptr;
+    };
+    find_op(bad, Op::Load8Z)->type = Type::I64;
+    expect(!verify(bad, &err), "verify rejects Load8Z with i64 type");
+    bad = fn;
+    find_op(bad, Op::Store8)->aux2 |= kMemReadonly;
+    expect(!verify(bad, &err), "verify rejects readonly Store8");
+    bad = fn;
+    find_op(bad, Op::Store16)->aux2 |= kMemReadonly;
+    expect(!verify(bad, &err), "verify rejects readonly Store16");
+    bad = fn;
+    find_op(bad, Op::Store8)->type = Type::I64;
+    expect(!verify(bad, &err), "verify rejects Store8 with i64 type");
+    bad = fn;
+    find_op(bad, Op::Load8Z)->aux = 1;  // scale without index
+    expect(!verify(bad, &err), "verify rejects Load8Z scale without index");
+    bad = fn;
+    find_op(bad, Op::Load16Z)->aux = 4;  // scale > 3
+    expect(!verify(bad, &err), "verify rejects Load16Z scale > 3");
+  }
+}
+
+void test_vmovemask() {
+  // All 2^W lane mask combinations for W = 2 (0..3), W = 4 (0..15), and
+  // W = 8 (0..255, chunked into groups of 64).
+  for (int W : {2, 4, 8}) {
+    const int total = 1 << W;
+    const int chunk = 64;
+    for (int start = 0; start < total; start += chunk) {
+      const int end = std::min(total, start + chunk);
+      check(
+          "vmovemask all W=" + std::to_string(W) + " [" +
+              std::to_string(start) + "," + std::to_string(end) + ")",
+          [W, start, end](Builder& b) {
+            Value z = b.splat(b.cf64(0.0));
+            Value pos = b.cf64(1.0), neg = b.cf64(-1.0);
+            int o = 0;
+            for (int mask = start; mask < end; ++mask) {
+              Value v = z;
+              for (int k = 0; k < W; ++k)
+                v = b.insert(v, (mask >> k & 1) ? neg : pos, k);
+              // Runtime add prevents constant folding of the vector compare.
+              v = b.add(v, z);
+              st(b, b.movemask(b.cmp(Cond::Lt, v, z)), o++);
+            }
+            b.ret();
+          },
+          Type::Void, W);
+    }
+    // Non-canonical bitcasted masks: only bit 63 (sign bit) selects the bit.
+    check(
+        "vmovemask sign bit only W=" + std::to_string(W),
+        [W](Builder& b) {
+          Value zero = b.band(ld(b, Type::I64, 0), b.ci64(0));
+          Value only_msb = b.bor(b.ci64((int64_t)0x8000000000000000ull), zero);
+          Value msb_plus_lo =
+              b.bor(b.ci64((int64_t)0x8000000000000001ull), zero);
+          Value no_msb = b.bor(b.ci64((int64_t)0x7FFFFFFFFFFFFFFFull), zero);
+          Value low_one = b.bor(b.ci64(1), zero);
+          Value base = b.splat(no_msb);
+          int o = 0;
+          for (int k = 0; k < W; ++k) {
+            Value v = b.insert(base, k & 1 ? msb_plus_lo : only_msb, k);
+            st(b, b.movemask(b.bitcast(v, Type::MV)), o++);
+          }
+          st(b, b.movemask(b.bitcast(b.splat(low_one), Type::MV)), o++);
+          st(b, b.movemask(b.bitcast(b.splat(no_msb), Type::MV)), o++);
+          st(b, b.movemask(b.bitcast(b.splat(only_msb), Type::MV)), o++);
+          b.ret();
+        },
+        Type::Void, W);
+  }
+  // Optimizer (GVN + DCE), verifier, and dump checks.
+  {
+    const auto gvn_dce = [](Builder& b, bool) {
+      Value m = b.cmp(Cond::Lt, ld(b, Type::F64V, 0), ld(b, Type::F64V, 1));
+      Value a = b.movemask(m);
+      Value c = b.movemask(m);
+      (void)b.movemask(b.cmp(Cond::Eq, ld(b, Type::F64V, 2),
+                             ld(b, Type::F64V, 3)));  // unused: DCE drops it
+      st(b, b.add(a, c), 0);
+      b.ret();
+    };
+    check_ms("vmovemask opt: gvn & dce", gvn_dce);
+    const Function fn = optimized(gvn_dce);
+    expect(count_op(fn, Op::Vmovemask, {0}) == 1,
+           "vmovemask opt: GVN merges identical ops and DCE drops unused");
+    const std::string d = dump(fn);
+    expect(d.find("Vmovemask v") != std::string::npos, "vmovemask dump:\n" + d);
+    Function bad = fn;
+    uint32_t mid = kNone;
+    for (uint32_t id : bad.blocks[0].insts)
+      if (bad.insts[id].op == Op::Vmovemask) mid = id;
+    std::string err;
+    expect(mid != kNone && verify(bad, &err), "vmovemask verify: " + err);
+    bad.insts[mid].type = Type::I64;
+    expect(!verify(bad, &err), "verify rejects Vmovemask with i64 result");
+    {
+      Function bad2;
+      Builder b2(bad2, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      Value iv = ld(b2, Type::I64V, 0);
+      st(b2, b2.movemask(iv), 0);
+      b2.ret();
+      expect(!verify(bad2, &err), "verify rejects Vmovemask with i64v operand");
+    }
+  }
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -4384,6 +4832,8 @@ int main() {
   test_x64_addr_fold();
   test_x64_addr_fold_alloc();
   test_x64_mem_encodings();
+  test_narrow_memory();
+  test_vmovemask();
   g_fail += wasm_report("veclift unit");
   g_fail += native_report("veclift unit", g_runs);
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);
