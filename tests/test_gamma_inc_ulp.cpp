@@ -576,6 +576,36 @@ void check_extreme_tail_shape_grad_parity() {
   }
 }
 
+void check_mid_tail_lower_series_accuracy() {
+  // For x < a + 1 with 0.5 < P <= 0.9, staying on the strictly-positive lower
+  // series avoids the alternating upper CF's precision loss (25-300 ULP) and
+  // extra iterations.
+  struct MidCase {
+    double a, x, log_p, log_q;
+  };
+  const MidCase cases[] = {
+      {1.95625, 1.7323242187499999, -0.6342950373861339125547,
+       -0.7556806831971375507613},
+      {0.5, 0.25, -0.6529656256763311606496, -0.7350111298370844030259},
+  };
+  for (const MidCase& c : cases) {
+    double p = 0.0, dp = 0.0, pref = 0.0, log_p = 0.0;
+    expect_true("mid-tail try_gamma_p_with_grad_a ok",
+                stanli::gamma_inc::try_gamma_p_with_grad_a(c.a, c.x, true, p,
+                                                           dp, pref, &log_p));
+    const double lp_ulp = std::fabs(std::nextafter(c.log_p, 0.0) - c.log_p);
+    expect_true("mid-tail log_p <= 4 ULP",
+                std::fabs(log_p - c.log_p) <= 4.0 * lp_ulp);
+    double log_q = 0.0, dlog_q = 0.0, qip = 0.0;
+    expect_true("mid-tail try_log_gamma_q_with_grad ok",
+                stanli::gamma_inc::try_log_gamma_q_with_grad(
+                    c.a, c.x, true, log_q, dlog_q, qip));
+    const double lq_ulp = std::fabs(std::nextafter(c.log_q, 0.0) - c.log_q);
+    expect_true("mid-tail log_q <= 4 ULP",
+                std::fabs(log_q - c.log_q) <= 4.0 * lq_ulp);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -586,6 +616,7 @@ int main() {
   check_cdf_kernels_end_to_end();
   check_small_shape_log_tails();
   check_extreme_tail_shape_grad_parity();
+  check_mid_tail_lower_series_accuracy();
   if (failures == 0) {
     std::printf("test_gamma_inc_ulp: OK\n");
     return 0;

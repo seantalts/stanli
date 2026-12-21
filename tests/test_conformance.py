@@ -2095,6 +2095,60 @@ class LiveMpmathTests(unittest.TestCase):
                     *[mp.mpf(x) for x in self._inputs(case, 1)])
             self.assertClose(got.value, want)
 
+    def test_vectorized_cdfs_resolve_and_match_closed_forms(self):
+        from conformance.generate import (GeneratedCase, POINT_LANES,
+                                          vectorized_case_for)
+        from conformance.mpmath_arbitrate import evaluate_scalar_case_mpmath
+        from conformance.signatures import parse_signature
+        mp = self.mp
+        scalar_sigs = {}
+        for text in (
+                "gamma_lcdf(real, real, real) => real",
+                "gamma_lccdf(real, real, real) => real",
+                "beta_lcdf(real, real, real) => real",
+                "beta_lccdf(real, real, real) => real",
+                "poisson_lcdf(int, real) => real",
+                "neg_binomial_2_lcdf(int, real, real) => real",
+                "neg_binomial_2_lccdf(int, real, real) => real",
+        ):
+            sig = parse_signature(text)
+            scalar_sigs[sig.canonical_id] = sig
+        vec_sig = parse_signature(
+            "gamma_lcdf(real, array[] real, array[] real) => real")
+        spec = vectorized_case_for(vec_sig, scalar_sigs)
+        self.assertIsNotNone(spec)
+        case = GeneratedCase(
+            spec=spec, active_case=0, parameter_offset=0,
+            parameter_count=spec.parameter_count, weight=1.375,
+            points=(tuple(0.0 for _ in range(spec.parameter_count)),
+                    POINT_LANES[1][:spec.parameter_count]),
+        )
+        got = evaluate_scalar_case_mpmath(case, 0, dps=80)
+        self.assertIsNotNone(got)
+        self.assertIsNone(got.error)
+        self.assertEqual(len(got.gradient), spec.parameter_count)
+        with mp.workdps(80):
+            y = mp.mpf(1.4)
+            want = mp.mpf(1.375) * (
+                mp.log(mp.gammainc(mp.mpf(1.95), 0, mp.mpf(1.25) * y,
+                                  regularized=True))
+                + mp.log(mp.gammainc(mp.mpf(2.04), 0, mp.mpf(1.34) * y,
+                                    regularized=True)))
+        self.assertClose(got.value, want)
+        # Integer array + vector CDF also resolves cleanly.
+        nb_sig = parse_signature(
+            "neg_binomial_2_lcdf(array[] int, vector, row_vector) => real")
+        nb_spec = vectorized_case_for(nb_sig, scalar_sigs)
+        nb_case = GeneratedCase(
+            spec=nb_spec, active_case=0, parameter_offset=0,
+            parameter_count=nb_spec.parameter_count, weight=1.25,
+            points=(tuple(0.0 for _ in range(nb_spec.parameter_count)),),
+        )
+        nb_got = evaluate_scalar_case_mpmath(nb_case, 0, dps=80)
+        self.assertIsNotNone(nb_got)
+        self.assertIsNone(nb_got.error)
+        self.assertEqual(len(nb_got.gradient), nb_spec.parameter_count)
+
     def test_every_stdlib_family_with_an_evaluator_evaluates(self):
         from conformance.mpmath_arbitrate import (evaluate_scalar_case_mpmath,
                                                   has_hp_evaluator)

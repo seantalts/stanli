@@ -39,8 +39,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .compare import (Expectation, Gate, Observation, compare_numeric,
                       compare_observations)
-from .generate import GeneratedCase, ScalarCaseSpec
-from .signatures import AtomicType
+from .generate import (ELEMENT_OFFSETS, GeneratedCase, ScalarCaseSpec,
+                       VectorizedCaseSpec, _real_lane_count)
+from .signatures import ArrayType, AtomicType
 from .status import ResultStatus
 
 DEFAULT_MPMATH_DPS = 80
@@ -187,60 +188,125 @@ class _Domain(Exception):
     """tools/hp has no real value at this point."""
 
 
+def _is_1d_vec_arg(argument: Any) -> Optional[str]:
+    """Return 'int' or 'real' for a 1D container argument, else None."""
+    if isinstance(argument, AtomicType) and argument.name in ("vector", "row_vector"):
+        return "real"
+    if (isinstance(argument, ArrayType) and argument.rank == 1
+            and isinstance(argument.element, AtomicType)
+            and argument.element.name in ("int", "real")):
+        return argument.element.name
+    return None
+
+
+def _is_vectorized_cdf(name: str, hp: _HpModules) -> bool:
+    """Whether tools/hp evaluates `name` via a broadcasting CDF helper."""
+    return (name in hp.mpextra.CDFS
+            or (name.endswith("_cdf")
+                and name[:-len("_cdf")] + "_lcdf" in hp.mpextra.CDFS))
+
+
 def evaluate_scalar_case_mpmath(case: GeneratedCase, point_index: int,
                                 dps: int = DEFAULT_MPMATH_DPS) \
         -> Optional[MpmathReference]:
-    """The true value and gradient of a generated scalar case at a point.
+    """The true value and gradient of a generated scalar or 1D CDF case at a point.
 
-    None when mpmath is missing, the case is not a scalar case or tools/hp
+    None when mpmath is missing, the case is unsupported, or tools/hp
     has no evaluator for the function. A point where tools/hp has no real
     value gives a reference whose `error` says why. Any other exception is
     a bug in this module or tools/hp and propagates."""
     if dps < MIN_MPMATH_DPS:
         raise ValueError(f"mpmath dps must be >= {MIN_MPMATH_DPS}, got {dps}")
-    if not isinstance(case.spec, ScalarCaseSpec):
+    spec = case.spec
+    is_vec = isinstance(spec, VectorizedCaseSpec)
+    if not isinstance(spec, ScalarCaseSpec) and not is_vec:
         return None
     hp = _hp()
     if hp is None:
         return None
-    evaluator = _resolve_hp_callable(case.spec.signature.name, hp)
+    if is_vec:
+        if not (isinstance(spec.signature.result, AtomicType)
+                and spec.signature.result.name == "real"
+                and _is_vectorized_cdf(spec.signature.name, hp)):
+            return None
+        if len(spec.dimensions) != 1:
+            return None
+        if not all((isinstance(arg, AtomicType) and arg.name in ("int", "real"))
+                   or _is_1d_vec_arg(arg) is not None
+                   for arg in spec.signature.arguments):
+            return None
+    evaluator = _resolve_hp_callable(spec.signature.name, hp)
     if evaluator is None:
         return None
 
-    spec = case.spec
     theta = case.active_slice(case.points[point_index])
     perturbation = float(spec.perturbation)
     mpmath = hp.mpmath
     mp, mpf = mpmath.mp, mpmath.mpf
 
     # The engines' inputs, rounded as the generated Stan source computes
-    # them: center + perturbation * theta[k] in double precision.
+    # them: element_center + perturbation * theta[k] in double precision.
     rounded: List[float] = []
-    for index, argument in enumerate(spec.signature.arguments):
-        if (isinstance(argument, AtomicType) and argument.name == "real"
-                and index not in spec.data_positions):
-            rounded.append(float(spec.centers[index])
-                           + perturbation * float(theta[len(rounded)]))
+    arg_layout: List[Tuple[str, Any]] = []
+    for index, (argument, center) in enumerate(
+            zip(spec.signature.arguments, spec.centers)):
+        vec_atom = _is_1d_vec_arg(argument) if is_vec else None
+        if vec_atom is not None:
+            length = spec.dimensions[0]
+            if vec_atom == "int":
+                arg_layout.append(("int_vec", [int(center)] * length))
+            elif index in spec.data_positions:
+                real_lanes = _real_lane_count(argument, spec.dimensions)
+                vals = [float(center) + (
+                    ELEMENT_OFFSETS[k % len(ELEMENT_OFFSETS)]
+                    if real_lanes > 1 else 0.0) for k in range(length)]
+                arg_layout.append(("data_vec", vals))
+            else:
+                real_lanes = _real_lane_count(argument, spec.dimensions)
+                start = len(rounded)
+                for k in range(length):
+                    element_center = float(center) + (
+                        ELEMENT_OFFSETS[k % len(ELEMENT_OFFSETS)]
+                        if real_lanes > 1 else 0.0)
+                    rounded.append(
+                        float(element_center) + perturbation * float(theta[len(rounded)]))
+                arg_layout.append(("real_vec", (start, length)))
+        elif isinstance(argument, AtomicType) and argument.name == "int":
+            arg_layout.append(("int", int(center)))
+        elif isinstance(argument, AtomicType) and argument.name == "real":
+            if index in spec.data_positions:
+                arg_layout.append(("data", float(center)))
+            else:
+                arg_layout.append(("real", len(rounded)))
+                rounded.append(float(center)
+                               + perturbation * float(theta[len(rounded)]))
+        else:
+            return None
 
     with _MP_LOCK, mp.workdps(dps):
         def build_args(xs: Sequence[Any]) -> Tuple[List[Any], List[bool]]:
             args: List[Any] = []
             ads: List[bool] = []
-            lane = 0
-            for index, (argument, center) in enumerate(
-                    zip(spec.signature.arguments, spec.centers)):
-                if not isinstance(argument, AtomicType):
-                    raise hp.Unsupported(f"non-scalar argument {argument}")
-                if argument.name == "int":
-                    args.append(int(center))
+            for kind, payload in arg_layout:
+                if kind == "int":
+                    args.append(payload)
                     ads.append(False)
-                elif index in spec.data_positions:
-                    args.append(mpf(float(center)))
+                elif kind == "int_vec":
+                    args.append(list(payload))
                     ads.append(False)
-                else:
-                    args.append(xs[lane])
+                elif kind == "data":
+                    args.append(mpf(payload))
+                    ads.append(False)
+                elif kind == "data_vec":
+                    args.append([mpf(v) for v in payload])
+                    ads.append(False)
+                elif kind == "real":
+                    args.append(xs[payload])
                     ads.append(True)
-                    lane += 1
+                else:
+                    start, length = payload
+                    args.append(list(xs[start:start + length]))
+                    ads.append(True)
             return args, ads
 
         def evaluate(xs: Sequence[Any]):

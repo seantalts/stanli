@@ -418,7 +418,10 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_q(double a, double x,
     if (!try_lower_gamma_series(a, x, s)) return false;
     const double p = prefix * s;
     if (!(p >= 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    // Stay on the strictly-positive lower series until p is near 1: the upper
+    // CF alternates for x < a and loses precision (and iterations) when p is
+    // only moderately above 0.5.
+    if (p > 0.9) {
       double cf;
       if (!try_upper_gamma_cf(a, x, cf)) return false;
       const double q = prefix * cf;
@@ -471,7 +474,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
       if (!try_lower_gamma_series(a, x, s)) return false;
       const double p = prefix * s;
       if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-      if (p > 0.5) {
+      if (p > 0.9) {
         double cf;
         if (!try_upper_gamma_cf(a, x, cf)) return false;
         return finish_from_q(prefix * cf, 0.0, true);
@@ -485,7 +488,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
     double p, dp;
     if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
     if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    if (p > 0.9) {
       double cf, dlog_cf;
       if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
       const double q = prefix * cf;
@@ -575,7 +578,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
     if (!try_lower_gamma_series(a, x, s)) return false;
     const double p = prefix * s;
     if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-    if (p > 0.5) {
+    if (p > 0.9) {
       double cf;
       if (!try_upper_gamma_cf(a, x, cf)) return false;
       log_q_out = log_prefix + block_math::log_scalar(cf);
@@ -594,7 +597,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
   double p, dp;
   if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
   if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-  if (p > 0.5) {
+  if (p > 0.9) {
     double cf, dlog_cf;
     if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
     log_q_out = log_prefix + block_math::log_scalar(cf);
@@ -745,7 +748,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
   if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
   if (p < 1e-12 || (1.0 - p) == 1.0) return false;
   const double q = 1.0 - p;
-  if (p > 0.5) {
+  if (p > 0.9) {
     // Avoid cancellation in 1 - p using upper CF.
     double cf;
     if (!try_upper_gamma_cf(a, lam, cf)) return false;

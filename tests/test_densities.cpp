@@ -3068,55 +3068,82 @@ int main() {
     }
     // neg_binomial_2: the outcome rides in idata, so the real arguments are
     // the only propagator edges. Both a per-lane outcome and the scalar
-    // form the lowering replicates to the lane count.
+    // form the lowering replicates to the lane count. Values stay bitwise
+    // equal to Stan Math; partials come from log_inc_beta_grad and are checked
+    // against 80-digit mpmath under the default-tier bound
+    // (20 * 2^-53 * max(|dmu|, |dphi|)).
     const std::vector<double> vmn{2.00, 3.00}, vphi{1.50, 2.50};
+    struct Nb2Ref {
+      double dmu0, dphi0, dmu1, dphi1, dmus, dphis;
+    };
     struct Nb2 {
       uint16_t opcode;
       const char* tag;
-      std::function<var(const Eigen::VectorXi&, const VecV&, const VecV&)> vv;
-      std::function<var(const Eigen::VectorXi&, const var&, const var&)> ss;
+      std::function<double(const Eigen::VectorXi&, const Eigen::VectorXd&,
+                           const Eigen::VectorXd&)>
+          vv;
+      std::function<double(const Eigen::VectorXi&, double, double)> ss;
+      Nb2Ref ref;
     };
     const Nb2 kNb[2] = {
-        {OP_NEG_BINOMIAL_2_LCDF, "neg_binomial_2_lcdf",
-         [](const Eigen::VectorXi& n, const VecV& m, const VecV& p) {
+        {OP_NEG_BINOMIAL_2_LCDF,
+         "neg_binomial_2_lcdf",
+         [](const Eigen::VectorXi& n, const Eigen::VectorXd& m,
+            const Eigen::VectorXd& p) {
            return stan::math::neg_binomial_2_lcdf(n, m, p);
          },
-         [](const Eigen::VectorXi& n, const var& m, const var& p) {
+         [](const Eigen::VectorXi& n, double m, double p) {
            return stan::math::neg_binomial_2_lcdf(n, m, p);
-         }},
-        {OP_NEG_BINOMIAL_2_LCCDF, "neg_binomial_2_lccdf",
-         [](const Eigen::VectorXi& n, const VecV& m, const VecV& p) {
+         },
+         {-0.3296703296703296703297, -0.1000451131344563609629,
+          -0.2251429479034307496823, -0.009867779678120232993586,
+          -0.247933884297520661157, -0.02085157939546807652002}},
+        {OP_NEG_BINOMIAL_2_LCCDF,
+         "neg_binomial_2_lccdf",
+         [](const Eigen::VectorXi& n, const Eigen::VectorXd& m,
+            const Eigen::VectorXd& p) {
            return stan::math::neg_binomial_2_lccdf(n, m, p);
          },
-         [](const Eigen::VectorXi& n, const var& m, const var& p) {
+         [](const Eigen::VectorXi& n, double m, double p) {
            return stan::math::neg_binomial_2_lccdf(n, m, p);
-         }}};
+         },
+         {0.3586498204923140713709, 0.1088395243293116140963,
+          0.4349374318318266941086, 0.01906285225031693618014,
+          0.559210602806132088389, 0.04703037794223849309352}}};
     for (const Nb2& c : kNb) {
       {
         auto r = stanli::testutil::run_density(c.opcode, {vmn, vphi},
                                                {true, true}, {1, 3});
-        VecV m = vec(vmn), p = vec(vphi);
-        var lp = c.vv(ivec({1, 3}), m, p);
-        lp.grad();
-        expect_eq(std::string(c.tag) + " vv value", r.value, lp.val());
+        const Eigen::VectorXd m =
+            Eigen::Map<const Eigen::VectorXd>(vmn.data(), 2);
+        const Eigen::VectorXd p =
+            Eigen::Map<const Eigen::VectorXd>(vphi.data(), 2);
+        expect_eq(std::string(c.tag) + " vv value", r.value,
+                  c.vv(ivec({1, 3}), m, p));
+        const double dmu[2] = {c.ref.dmu0, c.ref.dmu1};
+        const double dphi[2] = {c.ref.dphi0, c.ref.dphi1};
+        const double floor = std::max({std::fabs(dmu[0]), std::fabs(dmu[1]),
+                                       std::fabs(dphi[0]), std::fabs(dphi[1])});
+        const double bound = 20 * 0x1p-53 * floor;
         for (int i = 0; i < 2; ++i) {
-          expect_eq(std::string(c.tag) + " vv dmu" + std::to_string(i),
-                    r.grad[(size_t)i], m(i).adj());
-          expect_eq(std::string(c.tag) + " vv dphi" + std::to_string(i),
-                    r.grad[(size_t)(2 + i)], p(i).adj());
+          expect_true(std::string(c.tag) + " vv dmu" + std::to_string(i),
+                      std::fabs(r.grad[(size_t)i] - dmu[i]) <= bound);
+          expect_true(std::string(c.tag) + " vv dphi" + std::to_string(i),
+                      std::fabs(r.grad[(size_t)(2 + i)] - dphi[i]) <= bound);
         }
-        stan::math::recover_memory();
       }
       {
         auto r = stanli::testutil::run_density(c.opcode, {{vmn[0]}, {vphi[0]}},
                                                {true, true}, {2});
-        var m = vmn[0], p = vphi[0];
-        var lp = c.ss(ivec({2}), m, p);
-        lp.grad();
-        expect_eq(std::string(c.tag) + " ss value", r.value, lp.val());
-        expect_eq(std::string(c.tag) + " ss dmu", r.grad[0], m.adj());
-        expect_eq(std::string(c.tag) + " ss dphi", r.grad[1], p.adj());
-        stan::math::recover_memory();
+        expect_eq(std::string(c.tag) + " ss value", r.value,
+                  c.ss(ivec({2}), vmn[0], vphi[0]));
+        const double bound =
+            20 * 0x1p-53 *
+            std::max(std::fabs(c.ref.dmus), std::fabs(c.ref.dphis));
+        expect_true(std::string(c.tag) + " ss dmu",
+                    std::fabs(r.grad[0] - c.ref.dmus) <= bound);
+        expect_true(std::string(c.tag) + " ss dphi",
+                    std::fabs(r.grad[1] - c.ref.dphis) <= bound);
       }
     }
   }
