@@ -294,39 +294,21 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
-  build <- function(s) {
-    with_commit_note(build_model(
-      mir, data_json, s,
-      model_name = if (is.null(file)) "stanli_model" else
-        tools::file_path_sans_ext(basename(file)),
-      model_code = if (is.null(code)) character(0) else code,
-      threads_per_chain = threads_per_chain,
-      allow_interpreter = allow_interpreter,
-      parallel_blas = parallel_blas))
-  }
-  if (seed_omitted) {
-    # Probe with seed 0 first so deterministic models never read or touch
-    # .Random.seed. Discard probe output if transformed data turns out to draw
-    # from the RNG, then rebuild with a seed drawn from R's RNG.
-    probe_err <- NULL
-    probe_out <- utils::capture.output(
-      model <- tryCatch(build(0L), error = function(e) {
-        probe_err <<- e
-        NULL
-      })
-    )
-    if (!is.null(probe_err)) {
-      if (length(probe_out)) cat(probe_out, sep = "\n")
-      stop(probe_err)
-    }
-    if (.Call("stanli_r_transformed_data_rng", model$ptr)) {
-      model <- build(resolve_run_seed(NULL))
-    } else if (length(probe_out)) {
-      cat(probe_out, sep = "\n")
-    }
+  initial_seed <- if (!seed_omitted) {
+    seed
+  } else if (.Call("stanli_r_mir_has_transformed_data_rng", mir)) {
+    resolve_run_seed(NULL)
   } else {
-    model <- build(seed)
+    0L
   }
+  model <- with_commit_note(build_model(
+    mir, data_json, initial_seed,
+    model_name = if (is.null(file)) "stanli_model" else
+      tools::file_path_sans_ext(basename(file)),
+    model_code = if (is.null(code)) character(0) else code,
+    threads_per_chain = threads_per_chain,
+    allow_interpreter = allow_interpreter,
+    parallel_blas = parallel_blas))
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
   model

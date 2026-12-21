@@ -803,6 +803,9 @@ PROTOTYPES = {
     "stanli_n_field_layouts": (ctypes.c_int64, []),
     "stanli_field_layouts": (ctypes.POINTER(stanli_field_layout), []),
     "stanli_transformed_data_rng": (ctypes.c_int, [ctypes.c_void_p]),
+    "stanli_mir_has_transformed_data_rng": (ctypes.c_int, [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_n_interpreter_fallbacks": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_interpreter_fallback": (ctypes.c_char_p, [
         ctypes.c_void_p, ctypes.c_int64,

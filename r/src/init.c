@@ -25,6 +25,7 @@ extern SEXP stanli_r_model_bridgestan_data(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_n_unconstrained(SEXP);
 extern SEXP stanli_r_warnings(SEXP);
 extern SEXP stanli_r_transformed_data_rng(SEXP);
+extern SEXP stanli_r_mir_has_transformed_data_rng(SEXP);
 extern SEXP stanli_r_grad(SEXP, SEXP);
 extern SEXP stanli_r_hessian(SEXP, SEXP);
 extern SEXP stanli_r_model_whiten(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP,
@@ -80,6 +81,8 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_r_warnings", (DL_FUNC)&stanli_r_warnings, 1},
     {"stanli_r_transformed_data_rng", (DL_FUNC)&stanli_r_transformed_data_rng,
      1},
+    {"stanli_r_mir_has_transformed_data_rng",
+     (DL_FUNC)&stanli_r_mir_has_transformed_data_rng, 1},
     {"stanli_r_grad", (DL_FUNC)&stanli_r_grad, 2},
     {"stanli_r_hessian", (DL_FUNC)&stanli_r_hessian, 2},
     {"stanli_r_model_whiten", (DL_FUNC)&stanli_r_model_whiten, 9},

@@ -114,6 +114,70 @@ test_that("stanli_model(seed = NULL) touches .Random.seed only when transformed 
   printed <- capture.output(m_rp <- stanli_model(code = rng_print_code))
   expect_length(printed, 1L)
   expect_match(printed, "^td_shift=")
+
+  # Rejecting specifically on seed 0's draw still succeeds when seed = NULL
+  # draws a different seed from R's RNG.
+  reject_on_seed0_code <- "
+    transformed data {
+      real z = normal_rng(0, 1);
+    }
+    parameters { real x; }
+    model { x ~ normal(z, 1); }"
+  m_s0 <- stanli_model(code = reject_on_seed0_code, seed = 0L)
+  z0 <- log_prob_grad(m_s0, 0)$grad
+  reject_seed0 <- sprintf("
+    transformed data {
+      real z = normal_rng(0, 1);
+      if (abs(z - (%.17g)) < 1e-12) reject(\"hit seed 0\");
+    }
+    parameters { real x; }
+    model { x ~ normal(z, 1); }", z0)
+  expect_error(stanli_model(code = reject_seed0, seed = 0L), "hit seed 0")
+  set.seed(1234)
+  m_ok <- stanli_model(code = reject_seed0)
+  expect_false(identical(m_ok$seed, 0L))
+
+  # User-defined _rng function (including transitive and void statement calls)
+  # called from transformed data is detected without touching .Random.seed on
+  # deterministic models.
+  udf_rng_code <- "
+    functions {
+      real inner_rng() { return normal_rng(0, 1); }
+      real outer_rng() { return inner_rng(); }
+    }
+    transformed data {
+      real shift = outer_rng();
+    }
+    parameters { real x; }
+    model { x ~ normal(shift, 1); }"
+  set.seed(202)
+  u1 <- stanli_model(code = udf_rng_code)
+  set.seed(202)
+  u2 <- stanli_model(code = udf_rng_code)
+  expect_identical(u1$seed, u2$seed)
+  expect_identical(log_prob_grad(u1, 0.5), log_prob_grad(u2, 0.5))
+  u3 <- stanli_model(code = udf_rng_code)
+  expect_false(identical(u1$seed, u3$seed))
+
+  void_udf_rng_code <- "
+    functions {
+      void draw_print_rng() { print(\"u=\", normal_rng(0, 1)); }
+    }
+    transformed data {
+      draw_print_rng();
+    }
+    parameters { real x; }
+    model { x ~ std_normal(); }"
+  set.seed(303)
+  v_out1 <- capture.output(v1 <- stanli_model(code = void_udf_rng_code))
+  set.seed(303)
+  v_out2 <- capture.output(v2 <- stanli_model(code = void_udf_rng_code))
+  expect_identical(v1$seed, v2$seed)
+  expect_identical(v_out1, v_out2)
+  expect_length(v_out1, 1L)
+  v_out3 <- capture.output(v3 <- stanli_model(code = void_udf_rng_code))
+  expect_false(identical(v1$seed, v3$seed))
+  expect_false(identical(v_out1, v_out3))
 })
 
 test_that("explicit seed leaves .Random.seed untouched across native functions", {

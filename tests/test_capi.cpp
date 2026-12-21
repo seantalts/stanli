@@ -2859,6 +2859,70 @@ void test_transformed_data_seed() {
     expect_true("generated-quantities draws are not construction draws",
                 stanli_transformed_data_rng(gq_only) == 0);
   stanli_model_free(gq_only);
+
+  // Static MIR check matches transformed data without building the model.
+  expect_true("mir_has_transformed_data_rng direct td",
+              stanli_mir_has_transformed_data_rng(mir.c_str(), err,
+                                                  sizeof err) == 1);
+  expect_true("mir_has_transformed_data_rng gq-only",
+              stanli_mir_has_transformed_data_rng(gq.c_str(), err,
+                                                  sizeof err) == 0);
+  err[0] = '\0';
+  expect_true("mir_has_transformed_data_rng null",
+              stanli_mir_has_transformed_data_rng(nullptr, err, sizeof err) ==
+                      -1 &&
+                  err[0] != '\0');
+  err[0] = '\0';
+  expect_true("mir_has_transformed_data_rng invalid",
+              stanli_mir_has_transformed_data_rng("(bad)", err, sizeof err) ==
+                      -1 &&
+                  err[0] != '\0');
+  if (stanli_has_embedded_stanc()) {
+    const auto mir_of = [&](const char* src) {
+      char* m =
+          stanli_stan_to_mir_with_opts(src, nullptr, 0, err, sizeof err);
+      std::string s = m ? m : "";
+      stanli_string_free(m);
+      return s;
+    };
+    const std::string udf_mir = mir_of(R"(
+      functions {
+        real helper_rng() { return normal_rng(0, 1); }
+        real wrap_rng() { return helper_rng(); }
+      }
+      transformed data { real z = wrap_rng(); }
+      parameters { real x; }
+      model { x ~ normal(z, 1); }
+    )");
+    expect_true("mir_has_transformed_data_rng transitive udf",
+                !udf_mir.empty() &&
+                    stanli_mir_has_transformed_data_rng(udf_mir.c_str(), err,
+                                                        sizeof err) == 1);
+    const std::string void_udf_mir = mir_of(R"(
+      functions {
+        void log_draw_rng() { print(normal_rng(0, 1)); }
+      }
+      transformed data { log_draw_rng(); }
+      parameters { real x; }
+      model { x ~ std_normal(); }
+    )");
+    expect_true("mir_has_transformed_data_rng void udf stmt",
+                !void_udf_mir.empty() &&
+                    stanli_mir_has_transformed_data_rng(void_udf_mir.c_str(),
+                                                        err, sizeof err) == 1);
+    const std::string det_mir = mir_of(R"(
+      functions {
+        real helper_rng() { return normal_rng(0, 1); }
+      }
+      parameters { real x; }
+      model { x ~ std_normal(); }
+      generated quantities { real y = helper_rng(); }
+    )");
+    expect_true("mir_has_transformed_data_rng unused udf in gq",
+                !det_mir.empty() &&
+                    stanli_mir_has_transformed_data_rng(det_mir.c_str(), err,
+                                                        sizeof err) == 0);
+  }
 }
 
 // threads_per_chain on auto (the default) may give chains spare cores for an

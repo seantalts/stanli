@@ -153,6 +153,7 @@ EXPORTS
   stanli_n_field_layouts
   stanli_field_layouts
   stanli_transformed_data_rng
+  stanli_mir_has_transformed_data_rng
   stanli_n_interpreter_fallbacks
   stanli_interpreter_fallback
   stanli_cli_run

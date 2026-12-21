@@ -3828,6 +3828,70 @@ int stanli_transformed_data_rng(const stanli_model* m) {
   return m != nullptr && m->cm.transformed_data_draws ? 1 : 0;
 }
 
+int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
+                                        size_t err_len) {
+  try {
+    if (mir == nullptr) throw std::invalid_argument("mir is null");
+    const stanli::mir::Program p = stanli::decode_program(mir);
+    std::set<const stanli::mir::FunDef*> visited;
+    std::vector<const stanli::mir::Stmt*> work;
+    work.reserve(p.prepare_data.size());
+    for (const stanli::mir::Stmt& s : p.prepare_data) work.push_back(&s);
+
+    const auto enqueue_user_fn = [&](const std::string& name,
+                                     const std::string& overload) {
+      bool matched = false;
+      for (const stanli::mir::FunDef& f : p.fun_defs) {
+        if (f.name != name) continue;
+        if (!overload.empty() && !f.overload.empty() && f.overload != overload)
+          continue;
+        matched = true;
+        if (visited.insert(&f).second)
+          for (const stanli::mir::Stmt& st : f.body) work.push_back(&st);
+      }
+      if (!matched && !overload.empty()) {
+        for (const stanli::mir::FunDef& f : p.fun_defs) {
+          if (f.name == name && visited.insert(&f).second)
+            for (const stanli::mir::Stmt& st : f.body) work.push_back(&st);
+        }
+      }
+    };
+
+    std::vector<const stanli::mir::Expr*> exprs;
+    while (!work.empty()) {
+      const stanli::mir::Stmt* s = work.back();
+      work.pop_back();
+      if (s->kind == stanli::mir::Stmt::NRFunApp) {
+        if (s->fn_lib == stanli::mir::Expr::Lib::StanLib &&
+            s->fn_suffix == stanli::mir::FnSuffix::Rng)
+          return 1;
+        if (s->fn_lib == stanli::mir::Expr::Lib::UserDefined)
+          enqueue_user_fn(s->fn_name, s->fn_overload);
+      }
+      stanli::mir::for_each_expr(*s, [&](const stanli::mir::Expr& e) {
+        exprs.push_back(&e);
+      });
+      while (!exprs.empty()) {
+        const stanli::mir::Expr* e = exprs.back();
+        exprs.pop_back();
+        if (e->kind == stanli::mir::Expr::FunApp) {
+          if (e->fn_lib == stanli::mir::Expr::Lib::StanLib &&
+              e->fn_suffix == stanli::mir::FnSuffix::Rng)
+            return 1;
+          if (e->fn_lib == stanli::mir::Expr::Lib::UserDefined)
+            enqueue_user_fn(e->name, e->fn_overload);
+        }
+        for (const stanli::mir::Expr& arg : e->args) exprs.push_back(&arg);
+      }
+      for (const stanli::mir::Stmt& child : s->body) work.push_back(&child);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    put_err(err, err_len, e.what());
+    return -1;
+  }
+}
+
 int64_t stanli_n_interpreter_fallbacks(const stanli_model* m) {
   (void)m;
   return 0;

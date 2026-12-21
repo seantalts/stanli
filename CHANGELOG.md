@@ -22,10 +22,11 @@ source-tarball staging script:
   non-interactive callers receive zero console output while interactive use
   prints identically.
 - **No `.GlobalEnv` `.Random.seed` writes in `stanli_model()`:** Replaced the
-  `assign()`/`rm()` save-and-restore on `.GlobalEnv` with a seed-`0L` probe
-  that only draws from R's RNG (and rebuilds) when `transformed data` actually
-  calls an RNG function, buffering probe output so `print()` in
-  `transformed data` is emitted only once.
+  `assign()`/`rm()` save-and-restore on `.GlobalEnv` with a static MIR check
+  (`stanli_mir_has_transformed_data_rng()`, also walking transitively called
+  user-defined functions) so `stanli_model(seed = NULL)` draws from R's RNG
+  only when `transformed data` can call an RNG function, with zero
+  `.GlobalEnv` writes, zero double-building, and zero output buffering.
 
 ## 0.44.0
 
