@@ -172,15 +172,46 @@ void softmax_bwd(KernelCtx& ctx) {
                  ctx.in_adj[0].data + base, interleaved ? groups : 1);
   }
 }
+inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
+  if (n == 0) return;
+  double max_x = x[0];
+  for (int64_t k = 1; k < n; ++k) {
+    const double v = x[k];
+    if (std::isnan(v)) {
+      Eigen::Map<const Eigen::VectorXd> xm(x, n);
+      Eigen::Map<Eigen::VectorXd> om(out, n);
+      om = stan::math::log_softmax(xm);
+      return;
+    }
+    if (v > max_x) max_x = v;
+  }
+  if (!std::isfinite(max_x)) {
+    Eigen::Map<const Eigen::VectorXd> xm(x, n);
+    Eigen::Map<Eigen::VectorXd> om(out, n);
+    om = stan::math::log_softmax(xm);
+    return;
+  }
+  const Eigen::Map<const Eigen::ArrayXd> xa(x, n);
+  Eigen::Map<Eigen::ArrayXd> oa(out, n);
+  oa = xa - max_x;
+  const double lse_shift = std::log(oa.exp().sum());
+  oa -= lse_shift;
+}
 void log_softmax_fwd(KernelCtx& ctx) {
   if (ctx.n_idata == 3) {
+    const int64_t groups = ctx.idata[0], width = ctx.idata[1];
+    const bool interleaved = ctx.idata[2] != 0;
+    if (!interleaved) {
+      for (int64_t g = 0; g < groups; ++g)
+        log_softmax_contiguous(width, ctx.in[0].data + g * width,
+                               ctx.out.data + g * width);
+      return;
+    }
     grouped_unary_fwd(ctx,
                       [](const auto& x) { return stan::math::log_softmax(x); });
     return;
   }
-  Eigen::Map<const Eigen::VectorXd> x(ctx.in[0].data, ctx.in[0].len);
-  Eigen::Map<Eigen::VectorXd> out(ctx.out.data, ctx.out.len);
-  out = stan::math::log_softmax(x);
+  log_softmax_contiguous(ctx.in[0].len, ctx.in[0].data, ctx.out.data);
 }
 void log_softmax_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;

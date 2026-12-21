@@ -1,0 +1,15 @@
+// trace_gen_quad_form(D, A, B) = trace(D * B' * A * B), after Stan Math's
+// prim/fun/trace_gen_quad_form.hpp.
+
+real trace_gen_quad_form(matrix D, matrix A, matrix B) {
+  check_square("trace_gen_quad_form", "A", A);
+  check_square("trace_gen_quad_form", "D", D);
+  if (cols(A) != rows(B))
+    fatal_error("trace_gen_quad_form: Columns of A (", cols(A),
+                ") and Rows of B (", rows(B), ") must match in size");
+  if (cols(B) != rows(D))
+    fatal_error("trace_gen_quad_form: Columns of B (", cols(B),
+                ") and Rows of D (", rows(D), ") must match in size");
+  if (rows(D) == 0 || rows(A) == 0 || rows(B) == 0) return 0.0;
+  return dot_product(to_vector(B * D'), to_vector(A * B));
+}

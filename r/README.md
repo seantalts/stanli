@@ -72,7 +72,7 @@ stanli::stanli_install("dev")
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (<!--gen:stdlib_files-->127<!--/gen--> files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->130<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md) (plus upstream `stanc3`
   declaration annotations such as `@latent`).

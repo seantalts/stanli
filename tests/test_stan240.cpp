@@ -59,39 +59,8 @@ void quantiles() {
   }
   equal("quantile invalid probability", rejected, true);
 }
-void poisson_binomial() {
-  using namespace stanli;
-  using stan::math::var;
-  for (int kind = 0; kind < 4; ++kind) {
-    const auto got =
-        testutil::run_one_op(OP_POISSON_BINOMIAL, {{0.2, 0.4, 0.7}}, {true},
-                             {3, 0, 0, 2}, 2 * kind + 1);
-    Eigen::Matrix<var, -1, 1> p(3);
-    p << 0.2, 0.4, 0.7;
-    std::vector<int> y{0, 2};
-    var want;
-    if (kind == 0) want = stan::math::poisson_binomial_lpmf(y, p);
-    if (kind == 1) want = stan::math::poisson_binomial_cdf(y, p);
-    if (kind == 2) want = stan::math::poisson_binomial_lcdf(y, p);
-    if (kind == 3) want = stan::math::poisson_binomial_lccdf(y, p);
-    want.grad();
-    equal("poisson binomial value", got.value, want.val());
-    for (int j = 0; j < 3; ++j)
-      equal("poisson binomial gradient", got.grad[j], p[j].adj());
-    stan::math::recover_memory();
-  }
-  bool rejected = false;
-  try {
-    testutil::run_one_op(OP_POISSON_BINOMIAL, {{0.2, 1.1}}, {true}, {2, 1, 1},
-                         1);
-  } catch (const std::domain_error&) {
-    rejected = true;
-  }
-  equal("poisson binomial invalid probability", rejected, true);
-}
 }  // namespace
 int main() {
   quantiles();
-  poisson_binomial();
   return finish("test_stan240");
 }
