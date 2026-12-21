@@ -1210,25 +1210,27 @@ STANLI_BLOCK_NOINLINE inline void block_atan2(const double* a, const double* b,
   }
   constexpr double kInf = std::numeric_limits<double>::infinity();
   int special = 0;
-  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double ay = std::fabs(a[i]);
+    const double ax = std::fabs(b[i]);
+    special |= ((ay > 0.0) & (ax > 0.0) & (ay < kInf) & (ax < kInf)) ? 0 : 1;
+  }
+  if (!special) [[likely]] {
+#if defined(__aarch64__) || defined(__AVX2__)
+    STANLI_LANES
+#endif
+    for (int i = 0; i < nb; ++i) out[i] = atan2_fast_lane(a[i], b[i]);
+    return;
+  }
   for (int i = 0; i < nb; ++i) {
     const double y = a[i];
     const double x = b[i];
     const double ay = std::fabs(y);
     const double ax = std::fabs(x);
-    const bool ok = (ay > 0.0) & (ax > 0.0) & (ay < kInf) & (ax < kInf);
-    special |= ok ? 0 : 1;
-    out[i] = atan2_fast_lane(ok ? y : 1.0, ok ? x : 1.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      const double y = a[i];
-      const double x = b[i];
-      const double ay = std::fabs(y);
-      const double ax = std::fabs(x);
-      if (!((ay > 0.0) && (ax > 0.0) && (ay < kInf) && (ax < kInf)))
-        out[i] = std::atan2(y, x);
-    }
+    if ((ay > 0.0) && (ax > 0.0) && (ay < kInf) && (ax < kInf))
+      out[i] = atan2_fast_lane(y, x);
+    else
+      out[i] = std::atan2(y, x);
   }
 }
 
