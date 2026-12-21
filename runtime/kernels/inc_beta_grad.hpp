@@ -689,37 +689,32 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
                             dx, dp, dq, mag_p, mag_q, F_val);
   if (!ok) return false;
   if (need_vp) {
-    // Try computing V directly from F = 2F1(p+q, 1; p+1; x) without calling
-    // boost::math::ibetac: V = z^a (1 - z)^b / B(a, b) * F / p.
-    // For A <= 20 and exact 1 - z (x_lo == 0 or small), pow + tgamma avoids
-    // exp(log_bt) amplification of ~|log_bt| ULPs; otherwise require small
-    // |log_bt| so exp(log_bt) stays within a few ULPs.
-    if (a <= 64.0 && b <= 64.0 && std::isfinite(F_val)) {
-      const double p_side = complement ? b : a;
-      double v_est = 0.0;
-      bool got_v = false;
-      if (A <= 20.0 && (!complement || x_lo == 0.0)) {
-        const double bt = std::pow(z, a) * std::pow(1.0 - z, b) *
-                          (std::tgamma(A) / (std::tgamma(a) * std::tgamma(b)));
-        if (std::isnormal(bt)) {
-          v_est = bt * (F_val / p_side);
-          got_v = true;
-        }
-      } else {
-        const double log_bt =
-            (std::lgamma(A) - std::lgamma(a) - std::lgamma(b)) + a * log_z +
-            b * log1m_z;
-        if (log_bt > -8.0 && log_bt < 8.0) {
-          v_est = std::exp(log_bt) * (F_val / p_side);
-          got_v = true;
-        }
+    // Avoid boost::math::ibetac without introducing lgamma cancellation:
+    //   * When summing the lower series for an upper-tail result (!complement),
+    //     reuse the supplied I directly for V (and 1 - I for P when away from
+    //     cancellation).
+    //   * When summing the upper series for a lower-tail result (complement),
+    //     compute V = z^a (1 - z)^b / B(a, b) * F / b via pow + tgamma only for
+    //     small A <= 20 where 1 - z is exact (x_lo == 0), with zero lgamma
+    //     cancellation.
+    // Otherwise fall back to boost::math::ibetac.
+    if (!complement) {
+      const double p_est = 1.0 - I;
+      if (std::isnormal(I) && I <= 0.95 && std::isnormal(p_est) &&
+          p_est >= 0.05) {
+        V = I;
+        P = p_est;
+        have_vp = true;
       }
-      if (got_v) {
-        const double p_est = complement ? I : (1.0 - v_est);
-        if (std::isnormal(v_est) && std::isnormal(p_est) && v_est <= 0.9999 &&
-            p_est >= 0.05) {
+    } else if (A <= 20.0 && x_lo == 0.0 && std::isfinite(F_val)) {
+      const double bt = std::pow(z, a) * std::pow(1.0 - z, b) *
+                        (std::tgamma(A) / (std::tgamma(a) * std::tgamma(b)));
+      if (std::isnormal(bt)) {
+        const double v_est = bt * (F_val / b);
+        if (std::isnormal(v_est) && std::isnormal(I) && v_est <= 0.9999 &&
+            I >= 0.05) {
           V = v_est;
-          P = p_est;
+          P = I;
           have_vp = true;
         }
       }

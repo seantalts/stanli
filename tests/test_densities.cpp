@@ -2130,6 +2130,10 @@ static void check_beta_log_cdf_partials() {
       {false, 0.75, 2.5, 4.0, -0.022512070824971101508,
        0.028969502020227429529},
       {true, 0.25, 4.0, 2.5, 0.028969502020227429529, -0.022512070824971101508},
+      // Lower series used for an upper-tail result: reuses I directly instead
+      // of reconstructing V via lgamma differences.
+      {true, 0.49, 64.0, 64.0, 0.05910244855175979128245,
+       -0.05793354568358295720286, -14.90672639161099570074},
   };
   for (const Case& c : cases) {
     const uint16_t op = c.complement ? OP_BETA_LCCDF : OP_BETA_LCDF;
