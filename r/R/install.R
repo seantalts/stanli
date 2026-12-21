@@ -84,6 +84,8 @@ stanli_runtime_path <- function() {
 #' Is the stanli runtime available?
 #' @return `TRUE` when the runtime library is present, or when this build of
 #'   the package has a built-in runtime.
+#' @examples
+#' stanli_available()
 #' @export
 stanli_available <- function() {
   builtin_runtime() || file.exists(stanli_runtime_path())
@@ -116,6 +118,8 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 #'   * `builtin_available`: whether this build of the package has a built-in
 #'     runtime.
 #'   * `note`: why a runtime file was not used, or `NA`.
+#' @examples
+#' stanli_runtime_info()
 #' @export
 stanli_runtime_info <- function() {
   failed <- tryCatch({ load_runtime(); NA_character_ },

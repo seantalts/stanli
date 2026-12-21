@@ -19,3 +19,12 @@ Mean, MCSE, sd, quantiles, bulk and tail effective sample size, and
 rank-normalized split R-hat -- stan's own estimators, so the numbers
 agree with `stansummary` rather than approximating it.
 }
+\examples{
+if (stanli_available()) {
+  code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  m <- stanli_model(code = code, seed = 1L)
+  fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+                      seed = 1L, refresh = 0L)
+  summary(fit)
+}
+}

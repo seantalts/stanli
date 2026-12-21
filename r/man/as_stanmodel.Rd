@@ -81,13 +81,17 @@ The code is compiled to cached MIR (and checked for syntax and type
   replace, and are not supported.
 }
 \examples{
-\dontrun{
-code <- "
-  data { int<lower=0> N; vector[N] y; }
-  parameters { real mu; real<lower=0> sigma; }
-  model { y ~ normal(mu, sigma); }"
-m <- as_stanmodel(code)
-fit <- rstan::sampling(m, data = list(N = 3L, y = c(1, 2, 3)))
-print(fit)
+\donttest{
+if (stanli_available() && requireNamespace("rstan", quietly = TRUE)) {
+  code <- "
+    data { int<lower=0> N; vector[N] y; }
+    parameters { real mu; real<lower=0> sigma; }
+    model { y ~ normal(mu, sigma); }"
+  m <- as_stanmodel(code)
+  fit <- rstan::sampling(m, data = list(N = 3L, y = c(1, 2, 3)),
+                         chains = 1L, iter = 100L, warmup = 50L,
+                         seed = 1L, refresh = 0L)
+  print(fit)
+}
 }
 }

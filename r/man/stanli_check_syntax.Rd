@@ -20,3 +20,8 @@ stanli_check_syntax(code, include_paths = NULL)
 Runs the Stan compiler front end on the code and nothing else: no data is
 needed and no model is built.
 }
+\examples{
+if (stanli_available()) {
+  stanli_check_syntax("parameters { real mu; } model { mu ~ normal(0, 1); }")
+}
+}

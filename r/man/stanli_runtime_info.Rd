@@ -31,3 +31,6 @@ built-in runtime is in use, attaching the package at an interactive prompt
 prints a note about [stanli_install()] once per session;
 `options(stanli.quiet_runtime_hint = TRUE)` hides it.
 }
+\examples{
+stanli_runtime_info()
+}
