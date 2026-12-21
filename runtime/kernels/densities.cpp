@@ -61,10 +61,6 @@ void register_density_kernels() {
                     nullptr, backward_reads_none};
   normal_glm.derivative_mechanism = "closed form";
   register_kernel(OP_NORMAL_ID_GLM_LPDF, normal_glm);
-  Kernel binom_glm{binomial_logit_glm_fwd, density_bwd<3>, density_scratch<3>,
-                   nullptr, backward_reads_none};
-  binom_glm.derivative_mechanism = "closed form";
-  register_kernel(OP_BINOMIAL_LOGIT_GLM_LPMF, binom_glm);
 #define STANLI_REGISTER_CDF(code, fn, n)                                      \
   register_kernel(                                                            \
       code, Kernel{fn##_fwd_gen, density_bwd<n>, density_scratch<n>, nullptr, \
