@@ -49,3 +49,11 @@ parameter.
 The first call with `jacobian = FALSE` compiles the model's log density
 again without the Jacobian terms, once for each model that has any.
 }
+\examples{
+if (stanli_available()) {
+  code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  m <- stanli_model(code = code, seed = 1L)
+  opt <- optimize_model(m, seed = 1L)
+  opt$values
+}
+}

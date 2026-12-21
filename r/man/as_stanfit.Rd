@@ -98,12 +98,16 @@ Extraction, summaries, plots, and ordinary LOO inherit RStan's
   avoid a toolchain. On Linux, provision a compatible binary installation.
 }
 \examples{
-\dontrun{
-m <- stanli_model(code = "parameters { real mu; } model { mu ~ normal(0, 1); }")
-fit <- sample_model(m, refresh = 0)
-sf <- as_stanfit(fit)
-rstan::extract(sf, pars = "mu")
-rstan::log_prob(sf, upars = 0, gradient = TRUE)
-rstan::constrain_pars(sf, upars = 0)
+\donttest{
+if (stanli_available() && requireNamespace("rstan", quietly = TRUE)) {
+  code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  m <- stanli_model(code = code, seed = 1L)
+  fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+                      seed = 1L, refresh = 0L)
+  sf <- as_stanfit(fit)
+  rstan::extract(sf, pars = "mu")
+  rstan::log_prob(sf, upars = 0, gradient = TRUE)
+  rstan::constrain_pars(sf, upars = 0)
+}
 }
 }

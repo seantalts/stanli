@@ -180,6 +180,15 @@ Interrupting R (Ctrl-C, or the stop button in RStudio) stops
   snapshot are not supported.
 }
 
+\examples{
+if (stanli_available()) {
+  code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  m <- stanli_model(code = code, seed = 1L)
+  fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+                      seed = 1L, refresh = 0L)
+  print(fit)
+}
+}
 \seealso{
 \link{stanli_testing} for the numerical stability contract and
   the helpers that downstream tests must use.

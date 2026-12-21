@@ -1,12 +1,12 @@
 Package: stanli
 Type: Package
-Title: The Stan Language Interpreter
+Title: Stan Language Interpreter
 Version: 0.42.0
 Authors@R: person("Sean", "Talts", email = "xitrium@gmail.com",
                   role = c("aut", "cre"))
 Description: Compile and sample 'Stan' models without a C++ toolchain.
     The 'stanc3' compiler parses a model, and once data are bound the
-    model is lowered to StanLIR, a typed intermediate language of loops
+    model is lowered to 'StanLIR', a typed intermediate language of loops
     and calls into precompiled 'Stan Math' functions. Sampling starts at
     once on a bytecode virtual machine; a just-in-time compiler turns the
     model into native machine code in the background, and chains switch

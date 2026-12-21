@@ -108,6 +108,13 @@ Compile a Stan model
   exact equality.
 }
 
+\examples{
+if (stanli_available()) {
+  code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+  m <- stanli_model(code = code, seed = 1L)
+  print(m)
+}
+}
 \seealso{
 \link{stanli_testing} for the numerical stability contract and
   the helpers that downstream tests must use.

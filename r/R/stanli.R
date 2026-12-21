@@ -254,6 +254,12 @@ read_utf8_file <- function(path) {
 #'   exact equality.
 #' @seealso \link{stanli_testing} for the numerical stability contract and
 #'   the helpers that downstream tests must use.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   print(m)
+#' }
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
@@ -327,6 +333,10 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
 #'   [stanli_model()].
 #' @return `TRUE`, invisibly. An invalid program is an error carrying the
 #'   compiler's message.
+#' @examples
+#' if (stanli_available()) {
+#'   stanli_check_syntax("parameters { real mu; } model { mu ~ normal(0, 1); }")
+#' }
 #' @export
 stanli_check_syntax <- function(code, include_paths = NULL) {
   if (!is.character(code) || length(code) != 1L || is.na(code))
@@ -459,6 +469,12 @@ print.stanli_model <- function(x, ...) {
 #' @param model A `stanli_model`.
 #' @param q A point on the unconstrained scale.
 #' @return A list with `lp` and `grad`.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   log_prob_grad(m, 0)
+#' }
 #' @export
 log_prob_grad <- function(model, q) {
   .Call("stanli_r_grad", model$ptr, as.double(q))
@@ -881,6 +897,14 @@ resolve_constrained_inits <- function(
 #'   snapshot are not supported.
 #' @seealso \link{stanli_testing} for the numerical stability contract and
 #'   the helpers that downstream tests must use.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+#'                       seed = 1L, refresh = 0L)
+#'   print(fit)
+#' }
 #' @export
 sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                          samples = 1000, thin = 1, delta = 0.8,
@@ -1293,6 +1317,14 @@ as.array.stanli_fit <- function(x, ...) x$draws
 #' @param object A `stanli_fit`.
 #' @param ... Unused.
 #' @return A data frame, one row per column.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+#'                       seed = 1L, refresh = 0L)
+#'   summary(fit)
+#' }
 #' @export
 summary.stanli_fit <- function(object, ...) {
   rows <- post_warmup_rows(object)
@@ -1322,6 +1354,14 @@ summary.stanli_fit <- function(object, ...) {
 #' @param fit A `stanli_fit` from NUTS. The other algorithms have no chains
 #'   to diagnose.
 #' @return The report, invisibly, after printing it.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   fit <- sample_model(m, chains = 1L, warmup = 50L, samples = 50L,
+#'                       seed = 1L, refresh = 0L)
+#'   stanli_diagnose(fit)
+#' }
 #' @export
 stanli_diagnose <- function(fit) {
   require_nuts_fit(fit, "stanli_diagnose()")
@@ -1364,6 +1404,13 @@ stanli_diagnose <- function(fit) {
 #' @return A list with `values` (named), `unconstrained`, `lp` (the log
 #'   density at the optimum, with the Jacobian when `jacobian = TRUE`),
 #'   `jacobian`, and `seed`.
+#' @examples
+#' if (stanli_available()) {
+#'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
+#'   m <- stanli_model(code = code, seed = 1L)
+#'   opt <- optimize_model(m, seed = 1L)
+#'   opt$values
+#' }
 #' @export
 optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
                            init_radius = 2, jacobian = FALSE) {
