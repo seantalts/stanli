@@ -6,47 +6,43 @@ Compile and sample Stan models in R with no C++ toolchain.
 
 ```r
 # Prebuilt binaries from R-universe (recommended)
-install.packages("stanli", repos = "https://seantalts.r-universe.dev")
-
-# Or from source:
-# remotes::install_github("seantalts/stanli@*release", subdir = "r")
+install.packages(
+  "stanli",
+  repos = c("https://seantalts.r-universe.dev", "https://cloud.r-project.org")
+)
 ```
 
-These builds load a separately downloaded runtime. Download the matching one
-once per machine (and again after upgrading `stanli`):
-
-```r
-stanli::stanli_install()
-```
-
-This downloads the StanLIR runtime, with embedded `stanc3`, Stan Math, the
-native JIT, and Apple Accelerate BLAS on Apple silicon Macs, into
-`tools::R_user_dir("stanli", "cache")`. The download is a 7.2–8.8 MB gzipped
-archive that unpacks to a stripped library of about 17.1 MB (macOS) or
-22.4 MB (Linux); see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md). To use a locally
-built runtime, set `STANLI_RUNTIME`.
+No second install step is needed. Prebuilt R-universe binaries (and the CRAN
+source package) compile the StanLIR runtime directly into the package—including
+the native `veclift` JIT on ARM64 and x86-64 (the bytecode interpreter runs on
+other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
+`V8`—so models compile and sample completely offline out of the box.
 
 ### Updating
 
+Re-run the same `install.packages(...)` command above.
+
+### Optional standalone runtime and development builds
+
+`stanli::stanli_install()` is optional for R-universe and CRAN installs. It
+downloads the standalone prebuilt runtime (7.2–8.8 MB compressed, ~17.1–22.4 MB
+unpacked; see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
+into `tools::R_user_dir("stanli", "cache")`, which embeds the native `stanc3`
+compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides the
+shared library used by `nutpieR` (`as_bridgestan()`). `stanli_runtime_info()`
+reports which runtime a session is using, and `STANLI_RUNTIME` points at a
+locally built library.
+
+To install directly from GitHub without compiling C++, or to try unreleased
+changes from `main`, install the lightweight R bridge and fetch the matching
+prebuilt runtime:
+
 ```r
-install.packages("stanli", repos = "https://seantalts.r-universe.dev")
+# Latest release from GitHub
+remotes::install_github("seantalts/stanli@*release", subdir = "r")
 stanli::stanli_install()
-```
 
-`stanli_install()` downloads the matching prebuilt runtime for the new release
-and cleans up older cached releases automatically.
-
-The CRAN source package needs no download. It compiles the runtime into the
-package, including the native `veclift` JIT on ARM64 and x86-64 (on other CPUs
-the bytecode interpreter runs every model), so it works offline. With it,
-`stanli_install()` is an optional upgrade to the prebuilt runtime, which
-embeds the native `stanc3` compiler (the CRAN build compiles models with the
-bundled JavaScript `stanc3` through QuickJSR or V8) and uses Apple Accelerate
-BLAS on Apple silicon Macs. `stanli_runtime_info()` tells which runtime a session uses.
-
-To try unreleased changes from `main`:
-
-```r
+# Unreleased changes from main
 remotes::install_github("seantalts/stanli", subdir = "r")
 stanli::stanli_install("dev")
 ```

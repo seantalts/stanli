@@ -28,14 +28,12 @@ Every language package wraps the same StanLIR runtime and Stan algorithms
 | Language | Install | Update | Guide |
 | --- | --- | --- | --- |
 | **Python** | `pip install stanli` | `pip install -U stanli` | [python/README.md](python/README.md), [PyPI](https://pypi.org/project/stanli/) |
-| **R** | `install.packages("stanli", repos = "https://seantalts.r-universe.dev")` then `stanli::stanli_install()` | Re-run `install.packages(...)` then `stanli::stanli_install()` | [r/README.md](r/README.md) |
+| **R** | `install.packages("stanli", repos = c("https://seantalts.r-universe.dev", "https://cloud.r-project.org"))` | Re-run `install.packages(...)` | [r/README.md](r/README.md) |
 | **Browser (WASM)** | `npm install @seantalts/stanli` | `npm install @seantalts/stanli@latest` | [js/README.md](js/README.md), [npm](https://www.npmjs.com/package/@seantalts/stanli) |
 | **Command line** | [Prebuilt binaries](https://github.com/seantalts/stanli/releases/latest), `brew install seantalts/tap/stanli`, or `pip install stanli` | `brew upgrade stanli`, `pip install -U stanli`, or download latest binary | [docs/cli.md](docs/cli.md) |
 
-The Python wheel depends only on NumPy and bundles the compiler and runtime.
-In R, `stanli::stanli_install()` downloads the matching prebuilt runtime once per
-release (and cleans up older cached releases). You never compile C++ or Stan
-Math.
+The Python wheel depends only on NumPy, and both it and the prebuilt R-universe
+package bundle the compiler and runtime—you never compile C++ or Stan Math.
 
 ## 30-second example
 
