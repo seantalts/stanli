@@ -1,0 +1,74 @@
+// gp_periodic_cov, after Stan Math's prim/fun/gp_periodic_cov.hpp.
+// Covers all square and cross overloads (array[] real, array[] vector,
+// array[] row_vector).
+
+matrix gp_periodic_cov(array[] real x, real sigma, real l, real p) {
+  check_positive("gp_periodic_cov", "signal standard deviation", sigma);
+  check_positive("gp_periodic_cov", "length-scale", l);
+  check_positive("gp_periodic_cov", "period", p);
+  check_not_nan_gp_real("gp_periodic_cov", "element of x", x);
+  int n = size(x);
+  if (n == 0) return rep_matrix(0.0, 0, 0);
+  real sigma_sq = square(sigma);
+  real neg_two_inv_l_sq = -2.0 * inv_square(l);
+  real pi_div_p = pi() / p;
+  matrix[n, n] dist = gp_dist_real_self(x);
+  return sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
+}
+
+matrix gp_periodic_cov(array[] vector x, real sigma, real l, real p) {
+  check_positive("gp_periodic_cov", "signal standard deviation", sigma);
+  check_positive("gp_periodic_cov", "length-scale", l);
+  check_positive("gp_periodic_cov", "period", p);
+  check_not_nan_gp_vec("gp_periodic_cov", "element of x", x);
+  int n = size(x);
+  if (n == 0) return rep_matrix(0.0, 0, 0);
+  real sigma_sq = square(sigma);
+  real neg_two_inv_l_sq = -2.0 * inv_square(l);
+  real pi_div_p = pi() / p;
+  matrix[n, n] dist = sqrt(gp_sq_dist_vec_self(x));
+  return sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
+}
+
+matrix gp_periodic_cov(array[] row_vector x, real sigma, real l, real p) {
+  return gp_periodic_cov(to_col_vectors(x), sigma, l, p);
+}
+
+matrix gp_periodic_cov(array[] real x1, array[] real x2, real sigma, real l,
+                       real p) {
+  check_positive("gp_periodic_cov", "signal standard deviation", sigma);
+  check_positive("gp_periodic_cov", "length-scale", l);
+  check_positive("gp_periodic_cov", "period", p);
+  check_not_nan_gp_real("gp_periodic_cov", "element of x1", x1);
+  check_not_nan_gp_real("gp_periodic_cov", "element of x2", x2);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  real sigma_sq = square(sigma);
+  real neg_two_inv_l_sq = -2.0 * inv_square(l);
+  real pi_div_p = pi() / p;
+  matrix[n1, n2] dist = sqrt(gp_sq_dist_real_cross(x1, x2));
+  return sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
+}
+
+matrix gp_periodic_cov(array[] vector x1, array[] vector x2, real sigma,
+                       real l, real p) {
+  check_positive("gp_periodic_cov", "signal standard deviation", sigma);
+  check_positive("gp_periodic_cov", "length-scale", l);
+  check_positive("gp_periodic_cov", "period", p);
+  check_not_nan_gp_vec("gp_periodic_cov", "element of x1", x1);
+  check_not_nan_gp_vec("gp_periodic_cov", "element of x2", x2);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  real sigma_sq = square(sigma);
+  real neg_two_inv_l_sq = -2.0 * inv_square(l);
+  real pi_div_p = pi() / p;
+  matrix[n1, n2] dist = sqrt(gp_sq_dist_vec_cross(x1, x2));
+  return sigma_sq * exp(square(sin(pi_div_p * dist)) * neg_two_inv_l_sq);
+}
+
+matrix gp_periodic_cov(array[] row_vector x1, array[] row_vector x2,
+                       real sigma, real l, real p) {
+  return gp_periodic_cov(to_col_vectors(x1), to_col_vectors(x2), sigma, l, p);
+}

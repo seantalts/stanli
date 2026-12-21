@@ -1,0 +1,141 @@
+// Shared checks and vectorized pairwise-distance helpers for GP covariance
+// kernels in runtime/stdlib/matrix/. Check helpers match Stan Math's
+// prim/fun/gp_*_cov.hpp messages and order.
+
+void check_not_nan_gp_real(string fn, string arg, array[] real x) {
+  for (i in 1:size(x)) {
+    if (is_nan(x[i]))
+      reject(fn, ": ", arg, " is ", x[i], ", but must be not nan!");
+  }
+}
+
+void check_not_nan_gp_vec(string fn, string arg, array[] vector x) {
+  for (i in 1:size(x)) {
+    for (k in 1:rows(x[i])) {
+      if (is_nan(x[i][k]))
+        reject(fn, ": ", arg, "[", k, "] is ", x[i][k],
+               ", but must be not nan!");
+    }
+  }
+}
+
+void check_positive_finite_gp_array(string fn, string arg, array[] real x) {
+  for (i in 1:size(x)) {
+    if (!(x[i] > 0) || is_inf(x[i]))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i],
+             ", but must be positive finite!");
+  }
+}
+
+void check_size_match_gp(string fn, string n1, int s1, string n2, int s2) {
+  if (s1 != s2)
+    fatal_error(fn, ": ", n1, " (", s1, ") and ", n2, " (", s2,
+                ") must match in size");
+}
+
+void check_gp_row_sizes_self(string fn, array[] vector x) {
+  int d = rows(x[1]);
+  for (i in 1:size(x))
+    check_size_match_gp(fn, "x row", d, "x's other row", rows(x[i]));
+}
+
+void check_gp_row_sizes_cross(string fn, array[] vector x1,
+                              array[] vector x2) {
+  int d = rows(x1[1]);
+  for (i in 1:size(x1))
+    check_size_match_gp(fn, "x1's row", d, "x1's other row", rows(x1[i]));
+  for (i in 1:size(x2))
+    check_size_match_gp(fn, "x1's row", d, "x2's other row", rows(x2[i]));
+}
+
+void check_gp_row_sizes_ard(string fn, string row_name, array[] vector x,
+                            int l_size) {
+  for (i in 1:size(x))
+    check_size_match_gp(fn, row_name, rows(x[i]), "number of length scales",
+                        l_size);
+}
+
+// Vectorized pairwise squared-distance matrices. Keeping each coordinate loop
+// over D (outer) with rep_matrix subtraction (inner) lets StanLIR hoist
+// data-only distances into prep_with_data and vectorize both data and active
+// locations without N1*N2 scalar tape ops.
+matrix gp_sq_dist_real_cross(array[] real x1, array[] real x2) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  vector[n1] c1 = to_vector(x1);
+  vector[n2] c2 = to_vector(x2);
+  return square(rep_matrix(c1, n2) - rep_matrix(c2', n1));
+}
+
+matrix gp_sq_dist_real_self(array[] real x) {
+  int n = size(x);
+  matrix[n, n] d2;
+  for (j in 1:n) {
+    d2[j, j] = 0.0;
+    for (i in (j + 1):n) {
+      real diff = x[i] - x[j];
+      real sq = diff * diff;
+      d2[i, j] = sq;
+      d2[j, i] = sq;
+    }
+  }
+  return d2;
+}
+
+matrix gp_dist_real_self(array[] real x) {
+  int n = size(x);
+  matrix[n, n] dist;
+  for (j in 1:n) {
+    dist[j, j] = 0.0;
+    for (i in (j + 1):n) {
+      real d = abs(x[i] - x[j]);
+      dist[i, j] = d;
+      dist[j, i] = d;
+    }
+  }
+  return dist;
+}
+
+matrix gp_sq_dist_vec_cross(array[] vector x1, array[] vector x2) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  int d = rows(x1[1]);
+  matrix[n1, n2] d2 = rep_matrix(0.0, n1, n2);
+  for (k in 1:d) {
+    vector[n1] c1;
+    vector[n2] c2;
+    for (i in 1:n1) c1[i] = x1[i][k];
+    for (j in 1:n2) c2[j] = x2[j][k];
+    d2 += square(rep_matrix(c1, n2) - rep_matrix(c2', n1));
+  }
+  return d2;
+}
+
+matrix gp_sq_dist_vec_self(array[] vector x) {
+  int n = size(x);
+  int d = rows(x[1]);
+  matrix[n, n] d2 = rep_matrix(0.0, n, n);
+  for (k in 1:d) {
+    vector[n] c;
+    for (i in 1:n) c[i] = x[i][k];
+    d2 += square(rep_matrix(c, n) - rep_matrix(c', n));
+  }
+  return d2;
+}
+
+matrix gp_sq_dist_ard_cross(array[] vector x1, array[] vector x2,
+                            array[] real l) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  int d = size(l);
+  matrix[n1, n2] d2 = rep_matrix(0.0, n1, n2);
+  for (k in 1:d) {
+    vector[n1] c1;
+    vector[n2] c2;
+    real lk = l[k];
+    for (i in 1:n1) c1[i] = x1[i][k] / lk;
+    for (j in 1:n2) c2[j] = x2[j][k] / lk;
+    d2 += square(rep_matrix(c1, n2) - rep_matrix(c2', n1));
+  }
+  return d2;
+}

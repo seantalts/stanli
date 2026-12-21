@@ -8306,10 +8306,8 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
                   {(int32_t)n, (int32_t)n, (int32_t)n}, e.name);
   }
   if (const std::optional<GpCov> gp = gp_cov_family(e.name);
-      gp && ((int)e.args.size() == 1 + gp_cov_hyperparameters(*gp) ||
-             (int)e.args.size() == 2 + gp_cov_hyperparameters(*gp))) {
-    const bool cross = (int)e.args.size() == 2 + gp_cov_hyperparameters(*gp);
-    const int h = cross ? 2 : 1;
+      gp && *gp != kGpPeriodic &&
+      (int)e.args.size() == 1 + gp_cov_hyperparameters(*gp)) {
     std::vector<Val> args;
     for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
     const auto points = [](const Val& v) -> std::pair<int64_t, int64_t> {
@@ -8318,24 +8316,12 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
       return {v.scalar() ? 1 : v.len, 1};
     };
     const auto [N, D] = points(args[0]);
-    int64_t M = N;
-    if (cross) {
-      const auto [M2, D2] = points(args[1]);
-      if (D2 != D)
-        refuse(e.name + ": the two location arrays need the same dimension");
-      M = M2;
-    }
-    std::vector<int32_t> idata = {(int32_t)N, (int32_t)D};
-    if (cross) idata.push_back((int32_t)M);
-    const bool periodic = *gp == kGpPeriodic;
-    const Val& rho = args[(size_t)h + 1];
-    const bool per_dimension =
-        e.args[(size_t)h + 1].unsized.depth == 1 || rho.len != 1;
-    if (per_dimension && periodic)
-      refuse(e.name + ": the length scale must be a scalar");
-    return kernel(OP_GP_COV, args, matrix(N, M),
-                  GpCovMode{*gp, per_dimension, cross}.byte(),
-                  (uint8_t)((1u << args.size()) - 1), std::move(idata), e.name);
+    const std::vector<int32_t> idata = {(int32_t)N, (int32_t)D};
+    const Val& rho = args[2];
+    const bool per_dimension = e.args[2].unsized.depth == 1 || rho.len != 1;
+    return kernel(OP_GP_COV, args, matrix(N, N),
+                  GpCovMode{*gp, per_dimension, false}.byte(),
+                  (uint8_t)((1u << args.size()) - 1), idata, e.name);
   }
   if (e.name == "csr_matrix_times_vector" && e.args.size() == 6) {
     const Val rows_v = expr(e.args[0]), cols_v = expr(e.args[1]);
@@ -8499,8 +8485,13 @@ Val Lowerer::call(const mir::Expr& e) {
       return stdlib_intrinsic_call(e);
     // A stdlib density stays its kernel call until
     // pass_inline_stdlib_densities, after the passes that match density
-    // calls (stdlib_mir.hpp).
-    if (!stdlib_density_name(e.name)) {
+    // calls (stdlib_mir.hpp). Square non-periodic GP covariance kernels stay
+    // on OP_GP_COV (matrix_function) without decoding the stdlib GP program.
+    const std::optional<GpCov> gp = gp_cov_family(e.name);
+    const bool native_gp =
+        gp && *gp != kGpPeriodic &&
+        (int)e.args.size() == 1 + gp_cov_hyperparameters(*gp);
+    if (!stdlib_density_name(e.name) && !native_gp) {
       std::vector<mir::UnsizedView> views;
       for (const mir::Expr& a : e.args) views.push_back(a.unsized);
       bool elementwise = false;

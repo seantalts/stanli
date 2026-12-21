@@ -1775,7 +1775,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_gp_cross test_novar_p2_matrix
+  test_native_matrix_pullbacks test_novar_p2_matrix
   test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling

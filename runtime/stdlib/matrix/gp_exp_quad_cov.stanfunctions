@@ -1,0 +1,64 @@
+// Cross gp_exp_quad_cov(x1, x2, sigma, length_scale), after Stan Math's
+// prim/fun/gp_exp_quad_cov.hpp. Square forms stay on the OP_GP_COV kernel
+// (runtime/kernels/matrix_gp.cpp), which evaluates only the lower triangle,
+// caches pairwise distances, fuses diagonal jitter, and tags Cholesky factors
+// as known symmetric.
+
+matrix gp_exp_quad_cov(array[] real x1, array[] real x2, real sigma,
+                       real length_scale) {
+  check_positive("gp_exp_quad_cov", "magnitude", sigma);
+  check_positive("gp_exp_quad_cov", "length scale", length_scale);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_not_nan_gp_real("gp_exp_quad_cov", "x1", x1);
+  check_not_nan_gp_real("gp_exp_quad_cov", "x2", x2);
+  real sigma_sq = square(sigma);
+  real neg_half_inv_l_sq = -0.5 / square(length_scale);
+  return sigma_sq * exp(gp_sq_dist_real_cross(x1, x2) * neg_half_inv_l_sq);
+}
+
+matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma,
+                       real length_scale) {
+  check_positive("gp_exp_quad_cov", "magnitude", sigma);
+  check_positive("gp_exp_quad_cov", "length scale", length_scale);
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_not_nan_gp_vec("gp_exp_quad_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_exp_quad_cov", "x2", x2);
+  real sigma_sq = square(sigma);
+  real neg_half_inv_l_sq = -0.5 / square(length_scale);
+  return sigma_sq * exp(gp_sq_dist_vec_cross(x1, x2) * neg_half_inv_l_sq);
+}
+
+matrix gp_exp_quad_cov(array[] row_vector x1, array[] row_vector x2,
+                       real sigma, real length_scale) {
+  return gp_exp_quad_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
+                         length_scale);
+}
+
+matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma,
+                       array[] real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  int l_size = size(length_scale);
+  check_not_nan_gp_vec("gp_exp_quad_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_exp_quad_cov", "x2", x2);
+  check_positive_finite("gp_exp_quad_cov", "magnitude", sigma);
+  check_positive_finite_gp_array("gp_exp_quad_cov", "length scale",
+                                 length_scale);
+  check_size_match_gp("gp_exp_quad_cov", "x dimension", rows(x1[1]),
+                      "number of length scales", l_size);
+  check_size_match_gp("gp_exp_quad_cov", "x dimension", rows(x2[1]),
+                      "number of length scales", l_size);
+  real sigma_sq = square(sigma);
+  return sigma_sq * exp(-0.5 * gp_sq_dist_ard_cross(x1, x2, length_scale));
+}
+
+matrix gp_exp_quad_cov(array[] row_vector x1, array[] row_vector x2,
+                       real sigma, array[] real length_scale) {
+  return gp_exp_quad_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
+                         length_scale);
+}
