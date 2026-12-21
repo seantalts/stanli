@@ -611,6 +611,16 @@ def capi_forwarder() -> str:
             f"src/{CAPI_COPY}. */\n#include \"{up}{CAPI_COPY}\"\n")
 
 
+def guarded_out_stub(dest: str, guard: str) -> str:
+    """The staged stub for a guarded-out upstream umbrella header."""
+    return (
+        f"/* Guarded out by stanli's runtime headers. */\n"
+        f"#ifndef {guard}\n"
+        f"#error \"{dest} is not staged in full in stanli\"\n"
+        f"#endif\n"
+    )
+
+
 def objects_value(cxx: list[str], c: list[str]) -> str:
     """The OBJECTS of the Makevars files; cxx and c are paths under src/."""
     objects = ["bridge.o", "init.o"] + [
@@ -677,13 +687,7 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
             out.write_text(capi_forwarder())
             continue
         if dest in GUARDED_OUT_HEADERS:
-            guard = GUARDED_OUT_HEADERS[dest]
-            out.write_text(
-                f"/* Guarded out by stanli's runtime headers. */\n"
-                f"#ifndef {guard}\n"
-                f"#error \"{dest} is not staged in full in stanli\"\n"
-                f"#endif\n"
-            )
+            out.write_text(guarded_out_stub(dest, GUARDED_OUT_HEADERS[dest]))
             continue
         shutil.copy2(src, out)
         text = out.read_text(errors="surrogateescape")

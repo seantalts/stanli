@@ -371,6 +371,18 @@ class UnstagedIncludesTest(unittest.TestCase):
             found = cran.unstaged_includes(src)
         self.assertEqual(sorted(found), ["local.h", "stan/b.hpp"])
 
+    def test_guarded_out_stubs_enforce_guard_and_have_no_unstaged_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            for dest, guard in cran.GUARDED_OUT_HEADERS.items():
+                out = src / dest
+                out.parent.mkdir(parents=True, exist_ok=True)
+                stub = cran.guarded_out_stub(dest, guard)
+                self.assertIn(f"#ifndef {guard}\n", stub)
+                self.assertIn("#error", stub)
+                out.write_text(stub)
+            self.assertEqual(cran.unstaged_includes(src), {})
+
 
 class ConfigureTest(unittest.TestCase):
     def run_configure(self, machine: str, linker_option: str = "",
