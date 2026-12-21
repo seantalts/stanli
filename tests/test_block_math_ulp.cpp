@@ -1014,13 +1014,15 @@ void check_block_libm_and_pow() {
     uint64_t ulp_bound;
     bool preserve_neg_zero;
   };
+  // Windows UCRT std::expm1 reaches 3 ULP and std::cosh reaches 2 ULP vs true
+  // values, while block_expm1/block_cosh stay <= 1 ULP on macOS/glibc/mpmath.
   const UnarySpec unary_specs[] = {
       {"block_expm1", block_expm1, [](double x) { return std::expm1(x); },
-       kExpTabMaxAbs, 1, true},
+       kExpTabMaxAbs, 3, true},
       {"block_sinh", block_sinh, [](double x) { return std::sinh(x); },
        kExpTabMaxAbs, 3, true},
       {"block_cosh", block_cosh, [](double x) { return std::cosh(x); },
-       kExpTabMaxAbs, 1, false},
+       kExpTabMaxAbs, 2, false},
       {"block_tanh", block_tanh, [](double x) { return std::tanh(x); }, kInf, 3,
        true},
       {"block_tanh_slope", block_tanh_slope, tanh_slope_ref, 350.0, 8, false},

@@ -6289,16 +6289,17 @@ int main() {
           n3, VecV(stan::math::exp(seg(21))), var(2.0));
       acc.grad();
 
-      // von_mises (0..13) and lp match Stan Math's var tape bitwise;
+      // von_mises (0..13) match Stan Math's var tape bitwise;
       // neg_binomial_2_{lcdf,lccdf} (14..23) evaluate their gradients through
       // dens::log_inc_beta_grad and scaled chain rule (more accurate than Stan
       // Math's var tape; verified against 80-digit mpmath in test_densities).
+      // lp can differ by 1 ULP on Windows UCRT libm.
       for (int i = 0; i < 14; ++i)
         expect_eq("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj());
       for (int i = 14; i < kNP; ++i)
         expect_ulp("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj(),
                    512);
-      expect_eq("tcdf lp", lp, acc.val());
+      expect_ulp("tcdf lp", lp, acc.val(), 2);
     }
   }
 

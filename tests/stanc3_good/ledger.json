@@ -133,6 +133,13 @@
    "4": "mismatch"
   }
  },
+ "function-signatures/distributions/univariate/discrete/poisson_binomial/poisson_binomial_lccdf.stan": {
+  "cause": "At points 2 and 4 (y == n for n >= 2), Stan Math's poisson_binomial_lccdf evaluates log1m_exp(log_sum_exp(dp)) = log1m_exp(0), whose reverse pass multiplies -inf * 0 = NaN and propagates NaN into unused parameters. Stanli's stdlib implementation returns negative_infinity() directly for y == n (matching Stan Math's n == 1 branch), yielding the true finite gradient 0.",
+  "points": {
+   "2": "mismatch",
+   "4": "mismatch"
+  }
+ },
  "function-signatures/math/functions/generate_laplace_options.stan": {
   "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
   "status": "unsupported"
