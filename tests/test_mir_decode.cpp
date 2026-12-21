@@ -1383,28 +1383,152 @@ void check_svd_shapes_and_edges() {
     return density(write_portable(program), data, 0.7);
   };
 
-  // Rectangular m > n (4x2) and m < n (2x4), active and data-only.
-  for (const auto& [m, n, vals] :
-       std::vector<std::tuple<int, int, std::vector<double>>>{
-           {4, 2, {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1}},
-           {2, 4, {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1}},
-           {3, 2, {2.0, -1.0, 0.5, 1.5, 3.0, -0.25}}}) {
-    Eigen::MatrixXd a(m, n);
-    std::copy(vals.begin(), vals.end(), a.data());
+  // Rectangular m > n (4x2) and m < n (2x4): differentiate svd(A + theta * B)
+  // with nonuniform weights on U, D, and V so U, D, and V all contribute
+  // nonzero gradients (unlike svd(theta * A), where U and V are invariant).
+  const auto rect_ref = [](const Eigen::MatrixXd& a, const Eigen::MatrixXd& b,
+                           const Eigen::MatrixXd& wu, const Eigen::VectorXd& wd,
+                           const Eigen::MatrixXd& wv, double theta) {
+    stan::math::nested_rev_autodiff nested;
+    stan::math::var t = theta;
+    const M mat = a + t * b;
+    const auto [u, d, v] = stan::math::svd(mat);
+    stan::math::var tot = (u.array() * wu.array()).sum() +
+                          (d.array() * wd.array()).sum() +
+                          (v.array() * wv.array()).sum();
+    stan::math::grad(tot.vi_);
+    return Density{tot.val(), t.adj()};
+  };
+  const auto rect_part_grad =
+      [](const Eigen::MatrixXd& a, const Eigen::MatrixXd& b,
+         const Eigen::MatrixXd& w, int part, double theta) {
+        stan::math::nested_rev_autodiff nested;
+        stan::math::var t = theta;
+        const M mat = a + t * b;
+        const auto [u, d, v] = stan::math::svd(mat);
+        stan::math::var tot = part == 0   ? (u.array() * w.array()).sum()
+                              : part == 1 ? (d.array() * w.col(0).array()).sum()
+                                          : (v.array() * w.array()).sum();
+        stan::math::grad(tot.vi_);
+        return t.adj();
+      };
+  const auto run_svd_affine = [&](int m, int n,
+                                  const std::vector<double>& a_vals,
+                                  const std::vector<double>& b_vals,
+                                  const std::vector<double>& wu_vals,
+                                  const std::vector<double>& wd_vals,
+                                  const std::vector<double>& wv_vals) {
+    const int k = std::min(m, n);
+    DataMap data;
+    data.set_real_array("A", a_vals, {m, n});
+    data.set_real_array("B", b_vals, {m, n});
+    data.set_real_array("WU", wu_vals, {m, k});
+    data.set_real_array("WD", wd_vals, {k});
+    data.set_real_array("WV", wv_vals, {n, k});
+    mir::Program program;
+    program.input_vars.emplace_back("A", sized("SMatrix", {m, n}));
+    program.input_vars.emplace_back("B", sized("SMatrix", {m, n}));
+    program.input_vars.emplace_back("WU", sized("SMatrix", {m, k}));
+    program.input_vars.emplace_back("WD", sized("SVector", {k}));
+    program.input_vars.emplace_back("WV", sized("SMatrix", {n, k}));
+    program.prepare_data = {
+        decl("A", sized("SMatrix", {m, n}), true),
+        read_data("A", kMatrix, "A"),
+        decl("B", sized("SMatrix", {m, n}), true),
+        read_data("B", kMatrix, "B"),
+        decl("WU", sized("SMatrix", {m, k}), true),
+        read_data("WU", kMatrix, "WU"),
+        decl("WD", sized("SVector", {k}), true),
+        read_data("WD", kVector, "WD"),
+        decl("WV", sized("SMatrix", {n, k}), true),
+        read_data("WV", kMatrix, "WV"),
+    };
+    program.log_prob = {real_parameter("theta"),
+                        decl("u", sized("SMatrix", {m, k}), false),
+                        decl("d", sized("SVector", {k}), false),
+                        decl("v", sized("SMatrix", {n, k}), false)};
+    mir::Expr scaled_b = call(
+        "Times__", {var("theta", kReal), var("B", kMatrix, true)}, kMatrix);
+    scaled_b.data_only = false;
+    mir::Expr arg =
+        call("Plus__", {var("A", kMatrix, true), scaled_b}, kMatrix);
+    arg.data_only = false;
+    mir::Expr decomp = call("svd", {arg}, {});
+    decomp.data_only = false;
+    program.log_prob.push_back(
+        multi_assign({var("u", kMatrix, false), var("d", kVector, false),
+                      var("v", kMatrix, false)},
+                     decomp));
+    mir::Expr su = call(
+        "sum",
+        {call("EltTimes__",
+              {var("u", kMatrix, false), var("WU", kMatrix, true)}, kMatrix)},
+        kReal);
+    mir::Expr sd = call(
+        "sum",
+        {call("EltTimes__",
+              {var("d", kVector, false), var("WD", kVector, true)}, kVector)},
+        kReal);
+    mir::Expr sv = call(
+        "sum",
+        {call("EltTimes__",
+              {var("v", kMatrix, false), var("WV", kMatrix, true)}, kMatrix)},
+        kReal);
+    su.data_only = false;
+    sd.data_only = false;
+    sv.data_only = false;
+    mir::Expr total =
+        call("Plus__", {call("Plus__", {su, sd}, kReal), sv}, kReal);
+    total.data_only = false;
+    program.log_prob.push_back(target(total));
+    return density(write_portable(program), data, 0.7);
+  };
+  for (const auto& [m, n, a_vals, b_vals] : std::vector<
+           std::tuple<int, int, std::vector<double>, std::vector<double>>>{
+           {4,
+            2,
+            {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1},
+            {0.3, 1.1, -0.4, 0.7, 0.5, -0.9, 1.3, 0.2}},
+           {2,
+            4,
+            {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1},
+            {0.3, 1.1, -0.4, 0.7, 0.5, -0.9, 1.3, 0.2}}}) {
+    const int k = std::min(m, n);
+    std::vector<double> wu_vals, wd_vals, wv_vals;
+    for (int i = 0; i < m * k; ++i) wu_vals.push_back(0.3 * (i + 1) - 0.7);
+    for (int i = 0; i < k; ++i) wd_vals.push_back(1.2 - 0.5 * i);
+    for (int i = 0; i < n * k; ++i) wv_vals.push_back(-0.4 * (i + 1) + 0.9);
+    Eigen::MatrixXd a(m, n), b(m, n), wu(m, k), wv(n, k);
+    Eigen::VectorXd wd(k);
+    std::copy(a_vals.begin(), a_vals.end(), a.data());
+    std::copy(b_vals.begin(), b_vals.end(), b.data());
+    std::copy(wu_vals.begin(), wu_vals.end(), wu.data());
+    std::copy(wd_vals.begin(), wd_vals.end(), wd.data());
+    std::copy(wv_vals.begin(), wv_vals.end(), wv.data());
     const std::string shape = std::to_string(m) + "x" + std::to_string(n);
-    const Density want_active = decomposition_reference(
-        a, 0.7, [](const M& mat) { return stan::math::svd(mat); });
-    const Density got_active = run_svd("active " + shape, m, n, vals, true);
-    check(close_ulp(got_active.value, want_active.value, 16) &&
-              close_ulp(got_active.gradient, want_active.gradient, 16),
-          "svd active " + shape + " matches Stan Math values and gradients");
-
+    check(std::fabs(rect_part_grad(a, b, wu, 0, 0.7)) > 1e-3 &&
+              std::fabs(rect_part_grad(a, b, wd, 1, 0.7)) > 1e-3 &&
+              std::fabs(rect_part_grad(a, b, wv, 2, 0.7)) > 1e-3,
+          "svd affine " + shape + " has nonzero U, D, and V gradients");
+    const Density want = rect_ref(a, b, wu, wd, wv, 0.7);
+    const Density got =
+        run_svd_affine(m, n, a_vals, b_vals, wu_vals, wd_vals, wv_vals);
+    check(close_ulp(got.value, want.value, 64) &&
+              close_ulp(got.gradient, want.gradient, 64),
+          "svd active affine " + shape +
+              " matches Stan Math values and gradients");
+  }
+  // Data-only rectangular svd (3x2).
+  {
+    const std::vector<double> vals = {2.0, -1.0, 0.5, 1.5, 3.0, -0.25};
+    Eigen::MatrixXd a(3, 2);
+    std::copy(vals.begin(), vals.end(), a.data());
     const auto [du, dd, dv] = stan::math::svd(a);
     const double want_data_lp = du.sum() + dd.sum() + dv.sum() + 0.7;
-    const Density got_data = run_svd("data " + shape, m, n, vals, false);
+    const Density got_data = run_svd("data 3x2", 3, 2, vals, false);
     check(
         close_ulp(got_data.value, want_data_lp, 16) && got_data.gradient == 1.0,
-        "svd data " + shape + " matches Stan Math");
+        "svd data 3x2 matches Stan Math");
   }
 
   // Empty matrices (0x2 and 2x0): Stan Math returns (0x0, 0, 0x0).

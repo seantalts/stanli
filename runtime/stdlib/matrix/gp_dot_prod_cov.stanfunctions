@@ -58,7 +58,12 @@ matrix gp_dot_prod_cov(array[] vector x1, array[] vector x2, real sigma) {
   int n1 = size(x1);
   int n2 = size(x2);
   if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
-  check_gp_row_sizes_cross("gp_dot_prod_cov", x1, x2);
+  for (j in 1:n2) {
+    for (i in 1:n1) {
+      check_size_match_gp("dot_product", "size of v1", rows(x1[i]),
+                          "size of v2", rows(x2[j]));
+    }
+  }
   int d = rows(x1[1]);
   real sigma_sq = square(sigma);
   if (d == 0) return rep_matrix(sigma_sq, n1, n2);

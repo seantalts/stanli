@@ -15,7 +15,7 @@ approximation.
 | --- | --- |
 | Complex numbers | Refused by policy; real and integer values only. |
 | Unbounded recursive user functions | Refused with an explicit error (statically bounded recursion unrolls automatically). |
-| Some tuple forms | Parameter `csr_extract` (dynamic sparsity structure), complex decompositions, `generate_laplace_options`, and parameter arrays of tuples are refused. Tuple-returning `qr`, `qr_thin`, `eigendecompose_sym`, and `svd`, data `csr_extract`, and `print`/`reject` of arrays of tuples are supported. |
+| Some tuple forms | Parameter `csr_extract` (dynamic sparsity structure), complex decompositions, and `generate_laplace_options` are refused. Tuple-returning `qr`, `qr_thin`, `eigendecompose_sym`, and `svd`, data `csr_extract`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are supported. |
 
 For whole-model verification, see
 [the table of every model](../TESTING.md#every-model). For language constructs,

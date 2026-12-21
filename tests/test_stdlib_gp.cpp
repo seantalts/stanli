@@ -732,6 +732,14 @@ void test_gp_dot_prod_cov() {
              "{positive_infinity()}; } parameters { real a; } model { target "
              "+= sum(gp_dot_prod_cov(x1, x2, 1.0)); a ~ std_normal(); }",
              "{}", {0.0}, "gp_dot_prod_cov: x2[1] is inf, but must be finite!");
+  expect_err("err_dp_cross_vec_dim",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[3] x2 = {[0.0, 1.0, 2.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_dot_prod_cov(x1, "
+             "x2, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "dot_product: size of v1 (2) and size of v2 (3) must match in "
+             "size");
 }
 
 void test_ard_and_location_activity() {
