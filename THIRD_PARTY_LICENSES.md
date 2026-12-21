@@ -48,7 +48,7 @@ Several special-function algorithms and rational/polynomial coefficients in
 (`s_erf.c`, `e_lgamma_r.c`, `e_log.c`, and `s_log1p.c`). Verbatim notices:
 
 ```text
-From FDLIBM s_erf.c, e_log.c, and s_log1p.c:
+From FDLIBM s_erf.c and s_log1p.c:
 
 /* @(#)s_erf.c 1.3 95/01/18 */
 /*
@@ -62,7 +62,7 @@ From FDLIBM s_erf.c, e_log.c, and s_log1p.c:
  * ====================================================
  */
 
-From FDLIBM e_lgamma_r.c:
+From FDLIBM e_lgamma_r.c and e_log.c:
 
 /* @(#)e_lgamma_r.c 1.3 95/01/18 */
 /*

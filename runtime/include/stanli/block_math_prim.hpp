@@ -7,12 +7,23 @@
 // Zero Eigen, Boost, TBB, SUNDIALS, or Stan Math headers.
 //
 // The log_normal and log1p_unit algorithms/coefficients (from e_log.c and
-// s_log1p.c) are derived from Sun Microsystems' FDLIBM. Verbatim notice:
+// s_log1p.c) are derived from Sun Microsystems' FDLIBM. Verbatim notices:
 //
+// From FDLIBM s_log1p.c:
 // ====================================================
 // Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 //
 // Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// From FDLIBM e_log.c:
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
 // Permission to use, copy, modify, and distribute this
 // software is freely granted, provided that this notice
 // is preserved.

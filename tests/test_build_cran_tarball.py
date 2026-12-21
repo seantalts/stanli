@@ -290,6 +290,8 @@ class DescriptionTest(unittest.TestCase):
             self.assertIn(
                 "Developed at SunSoft, a Sun Microsystems, Inc. business.",
                 notice, rel)
+            self.assertIn("From FDLIBM s_erf.c and s_log1p.c:", notice, rel)
+            self.assertIn("From FDLIBM e_lgamma_r.c and e_log.c:", notice, rel)
             self.assertIn("provided that this notice\n * is preserved.",
                           notice, rel)
         copyrights = (REPO / "tools/cran/COPYRIGHTS").read_text()
@@ -303,6 +305,11 @@ class DescriptionTest(unittest.TestCase):
             self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
                           header, rel)
             self.assertIn("provided that this notice", header, rel)
+        prim = (REPO / "runtime/include/stanli/block_math_prim.hpp").read_text()
+        self.assertIn(
+            "Developed at SunPro, a Sun Microsystems, Inc. business.", prim)
+        self.assertIn(
+            "Developed at SunSoft, a Sun Microsystems, Inc. business.", prim)
 
     def test_check_bundled_stanc_js_rejects_bogus_stanli_sha(self):
         import shutil
