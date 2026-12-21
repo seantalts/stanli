@@ -6,7 +6,7 @@ package and start sampling in minutes.
 ## Before the first class
 
 On macOS and Windows, students install stanli and the standard workflow packages
-from prebuilt binaries in two lines:
+from prebuilt binaries in one command:
 
 ```r
 install.packages(
@@ -14,15 +14,13 @@ install.packages(
   repos = c("https://seantalts.r-universe.dev", "https://cloud.r-project.org"),
   type = "binary"
 )
-stanli::stanli_install()
 ```
 
-`stanli_install()` downloads the prebuilt runtime (which includes the embedded
-Stan compiler and native JIT) for the release matching the installed package.
-Run it once per machine and again after upgrading stanli. Compiling and sampling
-models require no network access. See the
+The R-universe binary already bundles both the Stan compiler (`stanc.js`) and
+the compiled StanLIR runtime with native JIT—no second download step is needed,
+and compiling and sampling require no network access. See the
 [R package install notes](../r/README.md#install) for source installs and
-`STANLI_RUNTIME`.
+optional standalone runtimes (`STANLI_RUNTIME`).
 
 ### Linux labs
 
@@ -30,7 +28,7 @@ On Linux, the default CRAN URL installs source packages. R-universe publishes
 Linux binaries for Ubuntu 26.04 (`resolute`) for R-release and R-devel on
 `x86_64` and `arm64` (see the
 [R-universe binary guide](https://docs.r-universe.dev/install/binaries.html)).
-On that target, replace the first line with:
+On that target, install in one step with:
 
 ```r
 repos <- sprintf(
@@ -42,9 +40,8 @@ repos <- sprintf(
 install.packages(c("stanli", "posterior", "bayesplot", "loo", "tidybayes"), repos = repos)
 ```
 
-Then run `stanli::stanli_install()`. Other Linux distributions work best with a
-prepared lab image or hosted classroom session. Test the example below on the
-exact lab image before class.
+Other Linux distributions work best with a prepared lab image or hosted
+classroom session. Test the example below on the exact lab image before class.
 
 ## Five-line eight-schools example
 
@@ -145,43 +142,18 @@ CmdStan.
 
 ## Offline labs
 
-Install R, stanli, and the tutorial packages on the lab image while online, and
-download one runtime tarball per R architecture in the room from the release
-pinned by the installed package:
+Install R, stanli (from R-universe or CRAN), and the tutorial packages on the
+lab image while online. Because the R-universe binary bundles both the Stan
+compiler and the compiled StanLIR runtime, no extra runtime archive or
+environment variable is needed once the package is installed—students can
+compile and sample completely offline.
 
-| R platform | Runtime tarball | Library inside |
-|---|---|---|
-| macOS Apple Silicon | `stanli-runtime-darwin-arm64.tar.gz` | `libstanli.dylib` |
-| macOS Intel | `stanli-runtime-darwin-x86_64.tar.gz` | `libstanli.dylib` |
-| Windows x86_64 | `stanli-runtime-windows-x86_64.tar.gz` | `stanli.dll` |
-| Linux x86_64 | `stanli-runtime-linux-x86_64.tar.gz` | `libstanli.so` |
-| Linux arm64 | `stanli-runtime-linux-arm64.tar.gz` | `libstanli.so` |
-
-Download on a connected machine with the lab's stanli version installed:
-
-```r
-tag <- stanli:::stanli_runtime_release
-asset <- "stanli-runtime-darwin-arm64.tar.gz"
-download.file(
-  paste0("https://github.com/seantalts/stanli/releases/download/", tag, "/", asset),
-  asset, mode = "wb"
-)
-```
-
-Copy the tarball to the lab machine, extract all files (on Windows, keep
-supporting DLLs alongside `stanli.dll`), and point `STANLI_RUNTIME` at the
-library before loading stanli:
-
-```r
-dir.create("~/stanli-runtime", showWarnings = FALSE)
-untar("stanli-runtime-darwin-arm64.tar.gz", exdir = "~/stanli-runtime")
-Sys.setenv(STANLI_RUNTIME = path.expand("~/stanli-runtime/libstanli.dylib"))
-library(stanli)
-```
-
-To persist this across sessions, set an absolute `STANLI_RUNTIME` path in the
-lab's `.Renviron` and skip `stanli_install()`. For R running under Rosetta on
-Apple Silicon, use the Intel runtime.
+If a lab image installs the lightweight GitHub bridge (`remotes::install_github(..., subdir = "r")`)
+or wants the optional standalone runtime pre-staged, download the release
+runtime tarball (`stanli-runtime-<os>-<arch>.tar.gz` matching
+`stanli:::stanli_runtime_release`), unpack it onto the image, and set an
+absolute `STANLI_RUNTIME` path in the lab's `.Renviron`. For R running under
+Rosetta on Apple Silicon, use the Intel runtime.
 
 ## Browser demo and webR
 
