@@ -965,46 +965,53 @@ static void check_probit_alias() {
 static void check_probit_close_cutpoints() {
   using namespace stanli;
   using stan::math::var;
-  OpList g;
-  const int loc = g.add_slot(4, true), cut = g.add_slot(2, true);
-  const int lp = g.add_slot(1, false);
-  const std::vector<int> outcomes{2, 2, 2, 2};
-  stanli::testutil::add_density(
-      g, OP_ORDERED_PROBIT_LPMF, {loc, cut}, lp,
-      testutil::vectorized_idata(outcomes, 2, {1}, 0));
-  g.result_slot = lp;
-  OpListRunner ex(std::move(g));
-  const double c0 = 0.6153347755343237;
-  const double c1 = 0.6153347755343238;
-  for (int i = 0; i < 4; ++i) ex.param_ptr(loc)[i] = 0.0;
-  ex.param_ptr(cut)[0] = c0;
-  ex.param_ptr(cut)[1] = c1;
-  stan::math::nested_rev_autodiff nested;
-  Eigen::Matrix<var, -1, 1> locations = Eigen::Matrix<var, -1, 1>::Zero(4);
-  Eigen::Matrix<var, -1, 1> cuts(2);
-  cuts << c0, c1;
-  var ref = stan::math::ordered_probit_lpmf<false>(outcomes, locations, cuts);
-  stan::math::grad(ref.vi_);
-  double grad[6];
-  const double got = ex.gradient(grad);
-  expect_eq_or_both_nan("probit close cutpoints finite", std::isfinite(got),
-                        true);
-  expect_ulp("probit close cutpoints value", got, ref.val(), 10);
-  for (int i = 0; i < 4; ++i) {
-    const double expected = locations(i).adj();
-    expect_eq_or_both_nan(
-        "probit close cutpoints loc grad",
-        std::isfinite(grad[i]) &&
-            std::abs(grad[i] - expected) <= 1e-12 * (1 + std::abs(expected)),
-        true);
-  }
-  for (int k = 0; k < 2; ++k) {
-    const double expected = cuts(k).adj();
-    expect_eq_or_both_nan(
-        "probit close cutpoints cut grad",
-        std::isfinite(grad[4 + k]) && std::abs(grad[4 + k] - expected) <=
-                                          1e-12 * (1 + std::abs(expected)),
-        true);
+  const std::pair<double, double> pairs[] = {
+      {0.6153347755343237, 0.6153347755343238},
+      {1.2, 1.2000000000000002},
+      {-1.2, -1.1999999999999993},
+  };
+  for (const auto& [c0, c1] : pairs) {
+    OpList g;
+    const int loc = g.add_slot(4, true), cut = g.add_slot(2, true);
+    const int lp = g.add_slot(1, false);
+    const std::vector<int> outcomes{2, 2, 2, 2};
+    stanli::testutil::add_density(
+        g, OP_ORDERED_PROBIT_LPMF, {loc, cut}, lp,
+        testutil::vectorized_idata(outcomes, 2, {1}, 0));
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    for (int i = 0; i < 4; ++i) ex.param_ptr(loc)[i] = 0.0;
+    ex.param_ptr(cut)[0] = c0;
+    ex.param_ptr(cut)[1] = c1;
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> locations = Eigen::Matrix<var, -1, 1>::Zero(4);
+    Eigen::Matrix<var, -1, 1> cuts(2);
+    cuts << c0, c1;
+    var ref = stan::math::ordered_probit_lpmf<false>(outcomes, locations, cuts);
+    stan::math::grad(ref.vi_);
+    double grad[6];
+    const double got = ex.gradient(grad);
+    expect_eq_or_both_nan("probit close cutpoints finite", std::isfinite(got),
+                          true);
+    expect_ulp("probit close cutpoints value", got, ref.val(), 10);
+    const double loc_scale = 1.0 + std::abs(cuts(0).adj());
+    for (int i = 0; i < 4; ++i) {
+      const double expected = locations(i).adj();
+      // loc grad is the difference of two ~1e15 cutpoint partials.
+      expect_eq_or_both_nan(
+          "probit close cutpoints loc grad",
+          std::isfinite(grad[i]) &&
+              std::abs(grad[i] - expected) <= 1e-12 * loc_scale,
+          true);
+    }
+    for (int k = 0; k < 2; ++k) {
+      const double expected = cuts(k).adj();
+      expect_eq_or_both_nan(
+          "probit close cutpoints cut grad",
+          std::isfinite(grad[4 + k]) && std::abs(grad[4 + k] - expected) <=
+                                            1e-12 * (1 + std::abs(expected)),
+          true);
+    }
   }
 }
 

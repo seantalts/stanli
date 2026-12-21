@@ -532,9 +532,9 @@ void oprobit_fwd(KernelCtx& ctx) {
       double upper = vs[m], lower = vs[m + 1];
       double d_upper = state ? ds[m] : 0.0;
       double d_lower = state ? ds[m + 1] : 0.0;
-      if (upper <= lower && xs[m] > xs[m + 1]) [[unlikely]] {
-        // Preserve finite interval log-probability/gradients when 1-8 ULP
-        // apart cutpoints round to the same log-CDF in the block path.
+      if (upper - lower < 1e-8 && xs[m] > xs[m + 1]) [[unlikely]] {
+        // Preserve accurate interval log-probability/gradients when closely
+        // spaced cutpoints suffer cancellation after block rounding.
         upper = std_normal_lcdf_val_deriv(xs[m], state ? &d_upper : nullptr);
         lower =
             std_normal_lcdf_val_deriv(xs[m + 1], state ? &d_lower : nullptr);
