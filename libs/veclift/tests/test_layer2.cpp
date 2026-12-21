@@ -18,11 +18,13 @@
 #include <veclift/target.hpp>
 
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -532,6 +534,40 @@ void test_blas() {
     } else {
       CHECK(veclift::blas::small::potrf_lower(n, a.data(), n, l.data(), n) ==
             -1);
+    }
+  }
+
+  // trsm reciprocal overflow/subnormal guard:
+  //   (0.9 * DBL_MAX) / 0.9 must return finite DBL_MAX (not +Inf/NaN), and
+  //   (25 * denorm_min) / 10 must match exact IEEE division bit-for-bit.
+  for (bool left : {true, false}) {
+    for (bool lower : {true, false}) {
+      for (bool trans : {true, false}) {
+        for (int64_t other : {int64_t(1), int64_t(4), int64_t(8)}) {
+          const int64_t n = 4;
+          const int64_t br = left ? n : other;
+          const int64_t bc = left ? other : n;
+          std::vector<double> a(static_cast<size_t>(n * n), 0.0);
+          for (int64_t i = 0; i < n; ++i) a[i + i * n] = 0.9;
+          std::vector<double> b(static_cast<size_t>(br * bc), 0.9 * DBL_MAX);
+          CHECK(veclift::blas::trsm(left, lower, trans, false, br, bc, 1.0,
+                                    a.data(), n, b.data(), br));
+          for (double v : b) {
+            CHECK(std::isfinite(v));
+            CHECK(v == DBL_MAX);
+          }
+
+          for (int64_t i = 0; i < n; ++i) a[i + i * n] = 10.0;
+          const double num = 25.0 * std::numeric_limits<double>::denorm_min();
+          const double want = num / 10.0;
+          std::fill(b.begin(), b.end(), num);
+          CHECK(veclift::blas::trsm(left, lower, trans, false, br, bc, 1.0,
+                                    a.data(), n, b.data(), br));
+          for (double v : b) {
+            CHECK(std::memcmp(&v, &want, sizeof(double)) == 0);
+          }
+        }
+      }
     }
   }
 #endif

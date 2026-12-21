@@ -493,6 +493,13 @@ inline bool safe_reciprocal(double d, double* inv_out) noexcept {
   return false;
 }
 
+inline double div_with_reciprocal(double v, double d, double inv_d) noexcept {
+  const double q = v * inv_d;
+  const double aq = std::abs(q);
+  if (v != 0.0 && !(aq >= 1e-300 && aq <= 1e300)) return v / d;
+  return q;
+}
+
 template <bool Lower, bool Trans, bool Unit, int TileJ>
 void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
                     int64_t ldb, const double* inv) {
@@ -501,7 +508,7 @@ void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
       return x;
     } else {
       const double id = inv[k];
-      if (id != 0.0) return x * id;
+      if (id != 0.0) return div_with_reciprocal(x, a[k + k * lda], id);
       return x / a[k + k * lda];
     }
   };
@@ -631,7 +638,8 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
             const double diag = a[j + j * lda];
             double inv_d = 0.0;
             if (safe_reciprocal(diag, &inv_d)) {
-              for (int64_t i = 0; i < m; ++i) bj[i] *= inv_d;
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
             } else {
               for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
             }
@@ -649,7 +657,8 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
             const double diag = a[j + j * lda];
             double inv_d = 0.0;
             if (safe_reciprocal(diag, &inv_d)) {
-              for (int64_t i = 0; i < m; ++i) bj[i] *= inv_d;
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
             } else {
               for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
             }
@@ -674,7 +683,8 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
             const double diag = a[j + j * lda];
             double inv_d = 0.0;
             if (safe_reciprocal(diag, &inv_d)) {
-              for (int64_t i = 0; i < m; ++i) bj[i] *= inv_d;
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
             } else {
               for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
             }
@@ -692,7 +702,8 @@ void trsm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
             const double diag = a[j + j * lda];
             double inv_d = 0.0;
             if (safe_reciprocal(diag, &inv_d)) {
-              for (int64_t i = 0; i < m; ++i) bj[i] *= inv_d;
+              for (int64_t i = 0; i < m; ++i)
+                bj[i] = div_with_reciprocal(bj[i], diag, inv_d);
             } else {
               for (int64_t i = 0; i < m; ++i) bj[i] /= diag;
             }
@@ -935,7 +946,7 @@ int potrf_lower_unblocked(int64_t n, double* a, int64_t lda) {
       for (int64_t i = j + 1; i < n; ++i) {
         double t = a[i + j * lda];
         for (int64_t k = 0; k < j; ++k) t -= a[i + k * lda] * a[j + k * lda];
-        a[i + j * lda] = use_inv ? (t * inv_d) : (t / d);
+        a[i + j * lda] = use_inv ? div_with_reciprocal(t, d, inv_d) : (t / d);
       }
     }
     return 0;
@@ -974,7 +985,8 @@ int potrf_lower_unblocked(int64_t n, double* a, int64_t lda) {
     }
     double inv_d = 0.0;
     if (safe_reciprocal(d, &inv_d)) {
-      for (int64_t i = j + 1; i < n; ++i) col_j[i] *= inv_d;
+      for (int64_t i = j + 1; i < n; ++i)
+        col_j[i] = div_with_reciprocal(col_j[i], d, inv_d);
     } else {
       for (int64_t i = j + 1; i < n; ++i) col_j[i] /= d;
     }
