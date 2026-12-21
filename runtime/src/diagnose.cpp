@@ -1,11 +1,11 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
+#include <stanli/block_math_special.hpp>
 #include <stanli/diagnose.hpp>
 #include <stanli/threading.hpp>
 
 #include <boost/accumulators/accumulators.hpp>
 #include <boost/accumulators/statistics/stats.hpp>
 #include <boost/accumulators/statistics/variance.hpp>
-#include <boost/math/distributions/normal.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/autocorrelation.hpp>
 #include <stan/math/prim/fun/mean.hpp>
@@ -96,18 +96,17 @@ struct WorkerScratch {
   Eigen::VectorXd acov_t;
 };
 
-// Precomputes boost::math::quantile(normal(0, 1), (i + 1 - 0.375) / (N + 0.25))
-// for i = 0..N-1. Shared read-only across worker threads; exact 0-ULP match to
-// stan::analyze::rank_transform for untied ranks.
+// Precomputes inv_Phi((i + 1 - 0.375) / (N + 0.25)) for i = 0..N-1. Shared
+// read-only across worker threads; uses the pure-double AS241 approximation
+// instead of Boost Math's normal quantile.
 std::vector<double> make_rank_normal_table(Eigen::Index size) {
   std::vector<double> table;
   if (size <= 0) return table;
   table.resize((size_t)size);
-  const boost::math::normal_distribution<double> dist;
   const double denom = (double)size + 0.25;
   for (Eigen::Index i = 0; i < size; ++i) {
     const double p = ((double)(i + 1) - 0.375) / denom;
-    table[(size_t)i] = boost::math::quantile(dist, p);
+    table[(size_t)i] = block_math::inv_Phi_unchecked_scalar(p);
   }
   return table;
 }
@@ -133,7 +132,6 @@ void rank_transform_into(const Eigen::MatrixXd& chains,
 
   out.resize(rows, cols);
   double* dst = out.data();
-  const boost::math::normal_distribution<double> dist;
   const double denom = (double)size + 0.25;
   for (Eigen::Index i = 0; i < size; ++i) {
     Eigen::Index j = i + 1;
@@ -150,7 +148,7 @@ void rank_transform_into(const Eigen::MatrixXd& chains,
     }
     const double avg_rank = sum_ranks / (double)count;
     const double p = (avg_rank - 0.375) / denom;
-    const double q = boost::math::quantile(dist, p);
+    const double q = block_math::inv_Phi_unchecked_scalar(p);
     for (Eigen::Index k = i; k < j; ++k) {
       dst[val_idx[(size_t)k].second] = q;
     }
@@ -179,7 +177,6 @@ void rank_transform_folded_into(const Eigen::MatrixXd& split_draws,
 
   out.resize(rows, cols);
   double* dst = out.data();
-  const boost::math::normal_distribution<double> dist;
   const double denom = (double)size + 0.25;
   for (Eigen::Index i = 0; i < size; ++i) {
     Eigen::Index j = i + 1;
@@ -196,7 +193,7 @@ void rank_transform_folded_into(const Eigen::MatrixXd& split_draws,
     }
     const double avg_rank = sum_ranks / (double)count;
     const double p = (avg_rank - 0.375) / denom;
-    const double q = boost::math::quantile(dist, p);
+    const double q = block_math::inv_Phi_unchecked_scalar(p);
     for (Eigen::Index k = i; k < j; ++k) {
       dst[val_idx[(size_t)k].second] = q;
     }

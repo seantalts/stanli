@@ -6218,9 +6218,11 @@ int main() {
       acc += stan::math::beta_binomial_cdf(ns, NN, b, bb);
       acc.grad();
 
-      // Same activity on both sides, so this is bitwise: no tolerance.
+      // neg_binomial_2_cdf uses dens::log_inc_beta_grad instead of Stan Math's
+      // inc_beta_dda/ddz (which stops at threshold = 1e-10), so gradients may
+      // differ by ~1 ULP while lp stays bitwise identical.
       for (int i = 0; i < 3; ++i)
-        expect_eq("dcdf g" + std::to_string(i), grad[i], th(i).adj());
+        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 2);
       expect_eq("dcdf lp", lp, acc.val());
     }
   }

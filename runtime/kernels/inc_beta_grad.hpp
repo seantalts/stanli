@@ -37,6 +37,7 @@
 #include <boost/math/special_functions/beta.hpp>
 #include <boost/math/special_functions/log1p.hpp>
 
+#include <array>
 #include <cfloat>
 #include <cmath>
 
@@ -100,6 +101,57 @@ inline double log_mul1p(double v, double log_v, double c) {
 
 namespace inc_beta_detail {
 
+// Pure-double log1pmx(u) = log(1 + u) - u.
+// For |u| <= 0.1 uses an 18-term Horner polynomial (< 2^-58 relative error);
+// for larger |u| evaluates log1p(u) - u directly without Boost policy dispatch.
+inline double fast_log1pmx(double u) {
+  if (std::fabs(u) <= 0.1) {
+    static constexpr double kC[18] = {
+        -1.0 / 2.0,  1.0 / 3.0,   -1.0 / 4.0,  1.0 / 5.0,   -1.0 / 6.0,
+        1.0 / 7.0,   -1.0 / 8.0,  1.0 / 9.0,   -1.0 / 10.0, 1.0 / 11.0,
+        -1.0 / 12.0, 1.0 / 13.0,  -1.0 / 14.0, 1.0 / 15.0,  -1.0 / 16.0,
+        1.0 / 17.0,  -1.0 / 18.0, 1.0 / 19.0};
+    double p = kC[17];
+    for (int i = 16; i >= 0; --i) p = std::fma(p, u, kC[i]);
+    return p * (u * u);
+  }
+  return std::log1p(u) - u;
+}
+
+// Precomputed tanh-sinh quadrature nodes for tau in [0, 6.5] at spacing 2^-7
+// (covers levels 0..7 without per-node sinh/cosh/exp calls; higher levels
+// evaluate live).
+struct TanhSinhNode {
+  double f_near;  // q / (1 + q)
+  double f_far;   // 1 / (1 + q)
+  double w_unit;  // (pi/2) cosh(tau) * 2 q / (1 + q)^2
+};
+
+struct TanhSinhTable {
+  static constexpr int kMaxLevel = 7;
+  static constexpr int kStride = 1 << kMaxLevel;
+  static constexpr double kTauMax = 6.5;
+  static constexpr int kCount = static_cast<int>(kTauMax * kStride) + 1;
+  std::array<TanhSinhNode, kCount> nodes;
+
+  TanhSinhTable() {
+    constexpr double kHalfPi = 1.5707963267948966;
+    for (int i = 0; i < kCount; ++i) {
+      const double tau = static_cast<double>(i) / static_cast<double>(kStride);
+      const double q = std::exp(-2.0 * kHalfPi * std::sinh(tau));
+      const double inv1pq = 1.0 / (1.0 + q);
+      nodes[static_cast<size_t>(i)] = {
+          q * inv1pq, inv1pq,
+          kHalfPi * std::cosh(tau) * 2.0 * q * inv1pq * inv1pq};
+    }
+  }
+};
+
+inline const TanhSinhTable& tanh_sinh_table() {
+  static const TanhSinhTable kTable;
+  return kTable;
+}
+
 // The series stops at 2^-56 of each sum, and gives up after kMaxTerms terms
 // (grad_2F1's limit).
 constexpr double kTol = 0x1p-56;
@@ -161,7 +213,7 @@ inline bool series_stops(const SeriesBound& s, bool late) {
 inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
                             double rho, double lead_p, double lead_q,
                             double& d_x, double& d_p, double& d_q,
-                            double& mag_p, double& mag_q) {
+                            double& mag_p, double& mag_q, double& F_out) {
   // t_{k+1} = t_k (A + k) x / (P1 + k), A = p + q, P1 = p + 1.
   // dF/dA = sum_k t_k S_k with S_k = sum_{j<k} 1/(A + j); dF/dP1 = -sum_k
   // t_k sum_{j<k} 1/(P1 + j). Their sum dF/dp is (1 - q) * sum_k t_k D_k
@@ -212,6 +264,7 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   d_q = lead_q + f_q;
   mag_p = std::fabs(lead_p) + std::fabs(f_p);
   mag_q = std::fabs(lead_q) + std::fabs(f_q);
+  F_out = F;
   return true;
 }
 
@@ -257,7 +310,7 @@ struct QuadSums {
 // add it to E[log((1-t)/u0)], and at t0 = 1e-15 the rounding of u0
 // (5e-17) is a 5% error in log u0.
 struct BetaIntegrand {
-  double a, b, t0, u0, log_t0, log_u0, am1, bm1, c1;
+  double a, b, t0, u0, log_t0, log_u0, am1, bm1, c1, inv_t0, inv_u0;
   BetaIntegrand(double a_, double b_, double t0_)
       : a(a_),
         b(b_),
@@ -266,7 +319,9 @@ struct BetaIntegrand {
         log_t0(std::log(t0_)),
         log_u0(t0_ < 0.5 ? std::log1p(-t0_) : std::log(1.0 - t0_)),
         am1(a_ - 1.0),
-        bm1(b_ - 1.0) {
+        bm1(b_ - 1.0),
+        inv_t0(1.0 / t0_),
+        inv_u0(1.0 / u0) {
     const double bt = bm1 * t0, bt_err = std::fma(bm1, t0, -bt);
     c1 = (std::fma(am1, u0, -bt) - bt_err) / (t0 * u0);
   }
@@ -275,21 +330,22 @@ struct BetaIntegrand {
   // (next to t = 0 or t = 1), and otherwise negative.
   void at(double v, double t_edge, double u_edge, double& log_w, double& l1,
           double& l2) const {
-    const auto policy = stan::math::boost_policy_t<>();
     double m1, m2;  // l1 - v/t0 and l2 + v/u0
+    const double r1 = v * inv_t0;
     if (std::fabs(v) <= 0.5 * t0) {
-      m1 = boost::math::log1pmx(v / t0, policy);
-      l1 = m1 + v / t0;
+      m1 = fast_log1pmx(r1);
+      l1 = m1 + r1;
     } else {
       l1 = std::log(t_edge >= 0.0 ? t_edge : t0 + v) - log_t0;
-      m1 = l1 - v / t0;
+      m1 = l1 - r1;
     }
+    const double r2 = -v * inv_u0;
     if (std::fabs(v) <= 0.5 * u0) {
-      m2 = boost::math::log1pmx(-v / u0, policy);
-      l2 = m2 - v / u0;
+      m2 = fast_log1pmx(r2);
+      l2 = m2 + r2;
     } else {
       l2 = std::log(u_edge >= 0.0 ? u_edge : u0 - v) - log_u0;
-      m2 = l2 + v / u0;
+      m2 = l2 - r2;
     }
     log_w = v * c1 + am1 * m1 + bm1 * m2;
   }
@@ -352,22 +408,28 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
     return log_w + std::log(L * kHalfPi * std::cosh(tau) * 2.0) + log_q -
            2.0 * std::log1p(std::exp(log_q));
   };
-  const auto at = [&](double tau, double& log_w) {
-    const double q = std::exp(-2.0 * kHalfPi * std::fabs(std::sinh(tau)));
-    const double to_near_end = L * q / (1.0 + q), to_far_end = L / (1.0 + q);
-    const double s = tau < 0 ? to_near_end : to_far_end;
-    const double r = tau < 0 ? to_far_end : to_near_end;
+  const TanhSinhTable& tab = tanh_sinh_table();
+  const auto eval_node = [&](const TanhSinhNode& nd, bool neg, double& log_w) {
+    const double to_near_end = L * nd.f_near, to_far_end = L * nd.f_far;
+    const double s = neg ? to_near_end : to_far_end;
+    const double r = neg ? to_far_end : to_near_end;
     const double v = s <= r ? v_lo + s : v_hi - r;
     double l1, l2;
     f.at(v, s <= r ? t_lo + s : -1.0, r < s ? u_hi + r : -1.0, log_w, l1, l2);
     QuadSums n;
-    n.w = std::exp(log_w) *
-          (L * kHalfPi * std::cosh(tau) * 2.0 * q / ((1.0 + q) * (1.0 + q)));
+    n.w = std::exp(log_w) * (L * nd.w_unit);
     n.w_l1 = n.w * l1;
     n.w_l2 = n.w * l2;
     n.abs_l1 = std::fabs(n.w_l1);
     n.abs_l2 = std::fabs(n.w_l2);
     return n;
+  };
+  const auto at = [&](double tau, double& log_w) {
+    const double q = std::exp(-2.0 * kHalfPi * std::fabs(std::sinh(tau)));
+    const double inv1pq = 1.0 / (1.0 + q);
+    const TanhSinhNode nd{q * inv1pq, inv1pq,
+                          kHalfPi * std::cosh(tau) * 2.0 * q * inv1pq * inv1pq};
+    return eval_node(nd, tau < 0.0, log_w);
   };
   // At |tau| = 6.5 the distance to the nearer end is below L * 1e-300. A
   // term that is not negligible there means the integrand is too singular at
@@ -380,32 +442,64 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
     // Level 0 has every tau = k h; later levels add the odd multiples of h.
     QuadSums add;
     const double step = level == 0 ? h : 2.0 * h;
+    const bool use_tab = level <= TanhSinhTable::kMaxLevel;
+    const int k_start_stride = use_tab ? (TanhSinhTable::kStride >> level) : 0;
+    const int k_step =
+        use_tab ? (level == 0 ? k_start_stride : 2 * k_start_stride) : 0;
     for (int dir = -1; dir <= 1; dir += 2) {
       // The previous term in this direction, and the log of its w.
       double prev_w = INFINITY, prev_log_w = 0.0;
-      for (double tau = (level == 0 && dir < 0) ? 0.0 : h;; tau += step) {
-        double log_w;
-        const QuadSums n = at(dir * tau, log_w);
-        add.add(n, 1.0, 1.0);
-        // The direction stops at a negligible term only where the terms
-        // fall. Where w has a layer much thinner than L next to the end
-        // (of width 1/b at z = 1e-15, a = 1, b = 1e16 on [z, 1]), the
-        // terms before it are negligible but rising, and stopping there
-        // misses the layer. A zero term (exp underflow, as in a far tail)
-        // is negligible too; between two of them the logs decide.
-        bool falling = n.w < prev_w;
-        if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0)
-          falling = log_term(dir * tau, log_w) <
-                    log_term(dir * (tau - step), prev_log_w);
-        prev_w = n.w;
-        prev_log_w = log_w;
-        if (tau > 3.0 && falling &&
-            (n.w == 0.0 ||
-             (n.w < kNegligible * (total.w + add.w) &&
-              n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
-              n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
-          break;
-        if (tau + step > kTauMax) return false;
+      if (use_tab) {
+        int idx = (level == 0 && dir < 0) ? 0 : k_start_stride;
+        for (;; idx += k_step) {
+          double log_w;
+          const QuadSums n =
+              eval_node(tab.nodes[static_cast<size_t>(idx)], dir < 0, log_w);
+          add.add(n, 1.0, 1.0);
+          bool falling = n.w < prev_w;
+          const double tau = static_cast<double>(idx) /
+                             static_cast<double>(TanhSinhTable::kStride);
+          if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0) {
+            const double prev_tau = static_cast<double>(idx - k_step) /
+                                    static_cast<double>(TanhSinhTable::kStride);
+            falling = log_term(dir * tau, log_w) <
+                      log_term(dir * prev_tau, prev_log_w);
+          }
+          prev_w = n.w;
+          prev_log_w = log_w;
+          if (tau > 3.0 && falling &&
+              (n.w == 0.0 ||
+               (n.w < kNegligible * (total.w + add.w) &&
+                n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
+                n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
+            break;
+          if (idx + k_step >= TanhSinhTable::kCount) return false;
+        }
+      } else {
+        for (double tau = h;; tau += step) {
+          double log_w;
+          const QuadSums n = at(dir * tau, log_w);
+          add.add(n, 1.0, 1.0);
+          // The direction stops at a negligible term only where the terms
+          // fall. Where w has a layer much thinner than L next to the end
+          // (of width 1/b at z = 1e-15, a = 1, b = 1e16 on [z, 1]), the
+          // terms before it are negligible but rising, and stopping there
+          // misses the layer. A zero term (exp underflow, as in a far tail)
+          // is negligible too; between two of them the logs decide.
+          bool falling = n.w < prev_w;
+          if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0)
+            falling = log_term(dir * tau, log_w) <
+                      log_term(dir * (tau - step), prev_log_w);
+          prev_w = n.w;
+          prev_log_w = log_w;
+          if (tau > 3.0 && falling &&
+              (n.w == 0.0 ||
+               (n.w < kNegligible * (total.w + add.w) &&
+                n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
+                n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
+            break;
+          if (tau + step > kTauMax) return false;
+        }
       }
     }
     // total holds the sums at spacing 2h, already times 2h.
@@ -534,25 +628,20 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   if (!use_i && !use_c) return false;
   const double A = a + b;
   const double log_z = std::log(z), log1m_z = std::log1p(-z);
-  // psi(A) - psi(a + 1) = psi(A + 1) - psi(a + 1) - 1/A, and psi(A) - psi(b),
-  // each split into the difference of logs and the rest.
-  const double dl_a1 = digamma_diff_less_log(a + 1.0, b);
-  const double dl_b = digamma_diff_less_log(b, a);
   // Take the side with the smaller estimate of the absolute rounding error
   // of dI/da and dI/db, V * (sum of the magnitudes of the bracket's terms +
   // rounding of the series). V is that side's regularized value; the series
   // terms carry a relative error of about their index, whose mean is
   // kbar (SeriesBound::mean_terms), on a d(log F) of about
-  // kbar log1p(kbar / A). The
-  // complement's psi differences follow from psi(y + 1) = psi(y) + 1/y; they
-  // are only estimates here.
+  // kbar log1p(kbar / A). Compute digamma_diff_less_log only for the chosen
+  // side below (2 calls instead of 3-4).
   bool complement = use_c;
   if (use_i && use_c) {
     const auto series_error = [A](double kbar) {
       return kbar * std::log1p(kbar / A);
     };
-    const double dpsi_a1 = dl_a1 + std::log1p(b / (a + 1.0)) - 1.0 / A;
-    const double dpsi_b = dl_b + std::log1p(a / b);
+    const double dpsi_a1 = std::log1p(b / (a + 1.0)) - 1.0 / A;
+    const double dpsi_b = std::log1p(a / b);
     const double logs = std::fabs(log_z) + std::fabs(log1m_z);
     const double error_i = I * (logs + std::fabs(dpsi_a1) + std::fabs(dpsi_b) +
                                 series_error(bound_i.mean_terms));
@@ -570,18 +659,11 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // caller has no better method left (last_resort) and P > 0; then
   // V is taken as it is, and scale_by_ratio splits off the exponents.
   double V = 0.0, P = 0.0;
-  if (complement != upper) {
-    const double Ic =
-        boost::math::ibetac(a, b, z, stan::math::boost_policy_t<>());
-    V = complement ? Ic : I;
-    P = complement ? I : Ic;
-    if (!(std::isnormal(V) && std::isnormal(P))) {
-      if (upper ? use_c : use_i)
-        complement = upper;
-      else if (!(P > 0.0 && last_resort))
-        return false;
-    }
-  }
+  bool need_vp = (complement != upper);
+  bool have_vp = false;
+  // Note: when complement != upper we first run the series and try deriving V
+  // directly from F = 2F1(p + q, 1; p + 1; x) via lgamma, avoiding Boost's
+  // ibetac call in the common moderate-shape regime.
   const double x = complement ? 1.0 - z : z;
   // 1 - x is exact for x >= 1/2, and then (1 - x) - z is exact too, so
   // x + x_lo is 1 - z to twice the precision. Without it the rounding of x
@@ -590,20 +672,74 @@ inline bool series_log_inc_beta_grad(double a, double b, double z, bool upper,
   // log x + psi(A) - psi(p + 1) and log(1 - x) + psi(A) - psi(q), with the
   // logs of x and of A/(p + 1) taken together (log_mul1p): near rho = 1
   // they cancel.
-  double dx, dp, dq, mag_p, mag_q;
+  double dx, dp, dq, mag_p, mag_q, F_val = 1.0;
   const bool ok =
-      complement ? series_log_grad(
-                       b, a, x, x_lo, z, bound_c.rho,
-                       log_mul1p(x, log1m_z, a / (b + 1.0)) +
-                           digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
-                       log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b),
-                       dx, dp, dq, mag_p, mag_q)
-                 : series_log_grad(
-                       a, b, x, 0.0, 1.0 - z, bound_i.rho,
-                       log_mul1p(z, log_z, b / (a + 1.0)) + dl_a1 - 1.0 / A,
-                       log_mul1p(1.0 - z, log1m_z, a / b) + dl_b, dx, dp, dq,
-                       mag_p, mag_q);
+      complement
+          ? series_log_grad(
+                b, a, x, x_lo, z, bound_c.rho,
+                log_mul1p(x, log1m_z, a / (b + 1.0)) +
+                    digamma_diff_less_log(b + 1.0, a) - 1.0 / A,
+                log_mul1p(z, log_z, b / a) + digamma_diff_less_log(a, b), dx,
+                dp, dq, mag_p, mag_q, F_val)
+          : series_log_grad(a, b, x, 0.0, 1.0 - z, bound_i.rho,
+                            log_mul1p(z, log_z, b / (a + 1.0)) +
+                                digamma_diff_less_log(a + 1.0, b) - 1.0 / A,
+                            log_mul1p(1.0 - z, log1m_z, a / b) +
+                                digamma_diff_less_log(b, a),
+                            dx, dp, dq, mag_p, mag_q, F_val);
   if (!ok) return false;
+  if (need_vp) {
+    // Try computing V directly from F = 2F1(p+q, 1; p+1; x) without calling
+    // boost::math::ibetac: V = z^a (1 - z)^b / B(a, b) * F / p.
+    // For A <= 20 and exact 1 - z (x_lo == 0 or small), pow + tgamma avoids
+    // exp(log_bt) amplification of ~|log_bt| ULPs; otherwise require small
+    // |log_bt| so exp(log_bt) stays within a few ULPs.
+    if (a <= 64.0 && b <= 64.0 && std::isfinite(F_val)) {
+      const double p_side = complement ? b : a;
+      double v_est = 0.0;
+      bool got_v = false;
+      if (A <= 20.0 && (!complement || x_lo == 0.0)) {
+        const double bt = std::pow(z, a) * std::pow(1.0 - z, b) *
+                          (std::tgamma(A) / (std::tgamma(a) * std::tgamma(b)));
+        if (std::isnormal(bt)) {
+          v_est = bt * (F_val / p_side);
+          got_v = true;
+        }
+      } else {
+        const double log_bt =
+            (std::lgamma(A) - std::lgamma(a) - std::lgamma(b)) + a * log_z +
+            b * log1m_z;
+        if (log_bt > -8.0 && log_bt < 8.0) {
+          v_est = std::exp(log_bt) * (F_val / p_side);
+          got_v = true;
+        }
+      }
+      if (got_v) {
+        const double p_est = complement ? I : (1.0 - v_est);
+        if (std::isnormal(v_est) && std::isnormal(p_est) && v_est <= 0.9999 &&
+            p_est >= 0.05) {
+          V = v_est;
+          P = p_est;
+          have_vp = true;
+        }
+      }
+    }
+    if (!have_vp) {
+      const double Ic =
+          boost::math::ibetac(a, b, z, stan::math::boost_policy_t<>());
+      V = complement ? Ic : I;
+      P = complement ? I : Ic;
+      if (!(std::isnormal(V) && std::isnormal(P))) {
+        if (upper ? use_c : use_i) {
+          // Retry with P's own side.
+          return series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c,
+                                          !upper && use_i, upper && use_c,
+                                          last_resort, late, d_z, d_a, d_b);
+        }
+        if (!(P > 0.0 && last_resort)) return false;
+      }
+    }
+  }
   // d log V / dz, / da and / db; dx/dz = -1 on the complement side.
   double gz = complement ? -dx : dx;
   double ga = complement ? dq : dp;

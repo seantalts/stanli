@@ -684,8 +684,87 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
   return adj;
 }
 
-#define STANLI_NB2_KERNEL(fn, reverse)                                       \
+// Single-pass forward + unit-seed gradient for neg_binomial_2_{lcdf,lccdf}
+// when all inputs are valid positive finite numbers, outcomes are in
+// [0, INT_MAX), and inc_beta stays strictly in (0, 1). Eliminates the second
+// inc_beta call and heap allocations of the general reverse path.
+template <bool Complement>
+bool try_nb2_fast_fwd(KernelCtx& ctx) {
+  const bool need_grad = !values_only(ctx);
+  if (need_grad && ctx.scratch == nullptr) return false;
+  const int* n = ctx.idata;
+  const int64_t size_n = ctx.n_idata, lm = ctx.in[0].len, lp = ctx.in[1].len;
+  if (size_n == 0 || lm == 0 || lp == 0) return false;
+  const int64_t N = std::max(size_n, std::max(lm, lp));
+  if ((size_n != 1 && size_n != N) || (lm != 1 && lm != N) ||
+      (lp != 1 && lp != N))
+    return false;
+  for (int64_t i = 0; i < lm; ++i) {
+    const double v = ctx.in[0].data[i];
+    if (!(v > 0.0 && std::isfinite(v))) return false;
+  }
+  for (int64_t i = 0; i < lp; ++i) {
+    const double v = ctx.in[1].data[i];
+    if (!(v > 0.0 && std::isfinite(v))) return false;
+  }
+  for (int64_t i = 0; i < size_n; ++i) {
+    if (n[i] < 0 || n[i] == std::numeric_limits<int>::max()) return false;
+  }
+  double* mu_adj = need_grad ? ctx.scratch : nullptr;
+  double* phi_adj = need_grad ? ctx.scratch + lm : nullptr;
+  if (need_grad) {
+    std::fill_n(mu_adj, lm, 0.0);
+    std::fill_n(phi_adj, lp, 0.0);
+  }
+  double log_p = 0.0;
+  for (int64_t i = 0; i < N; ++i) {
+    const double mu = ctx.in[0].data[lm == 1 ? 0 : i];
+    const double phi = ctx.in[1].data[lp == 1 ? 0 : i];
+    const double n_dbl = static_cast<double>(n[size_n == 1 ? 0 : i]);
+    const double b_dbl = n_dbl + 1.0;
+    double y_dbl = 0.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
+    double beta_dbl = 0.0, inv_beta_p1 = 0.0;
+    if constexpr (Complement) {
+      beta_dbl = phi / mu;
+      inv_beta_p1 = 1.0 / (beta_dbl + 1.0);
+      y_dbl = beta_dbl * inv_beta_p1;
+    } else {
+      scale = std::max(phi, mu);
+      phi_s = phi / scale;
+      mu_s = mu / scale;
+      sum_s = phi_s + mu_s;
+      y_dbl = phi_s / sum_s;
+    }
+    if (!(y_dbl > 0.0 && y_dbl < 1.0)) return false;
+    const double I = stan::math::inc_beta(phi, b_dbl, y_dbl);
+    const double P = Complement ? 1.0 - I : I;
+    if (!(P > 0.0)) return false;
+    if (need_grad) {
+      double d_y = 0.0, d_a = 0.0, d_b = 0.0;
+      if (!dens::log_inc_beta_grad(phi, b_dbl, y_dbl, Complement, I, d_y, d_a,
+                                   d_b) ||
+          !std::isfinite(d_y)) {
+        return false;
+      }
+      if constexpr (Complement) {
+        const double g_over_mu = (inv_beta_p1 * inv_beta_p1 * d_y) / mu;
+        mu_adj[lm == 1 ? 0 : i] -= g_over_mu * beta_dbl;
+        phi_adj[lp == 1 ? 0 : i] += d_a + g_over_mu;
+      } else {
+        const double factor = (d_y / scale) / (sum_s * sum_s);
+        mu_adj[lm == 1 ? 0 : i] -= factor * phi_s;
+        phi_adj[lp == 1 ? 0 : i] += d_a + factor * mu_s;
+      }
+    }
+    log_p += std::log(P);
+  }
+  ctx.out.data[0] = log_p;
+  return true;
+}
+
+#define STANLI_NB2_KERNEL(fn, reverse, comp)                                 \
   void fn##_fwd(KernelCtx& ctx) {                                            \
+    if (try_nb2_fast_fwd<comp>(ctx)) return;                                 \
     Eigen::Map<const Eigen::VectorXi> y(                                     \
         ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                  \
     const TcdfArg a0 = tcdf_arg(ctx, 0), a1 = tcdf_arg(ctx, 1);              \
@@ -695,8 +774,8 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
     tcdf_stash<2>(ctx, reverse);                                             \
   }                                                                          \
   void fn##_bwd(KernelCtx& ctx) { tcdf_bwd<2>(ctx, reverse); }
-STANLI_NB2_KERNEL(neg_binomial_2_lcdf, nb2_lcdf_reverse)
-STANLI_NB2_KERNEL(neg_binomial_2_lccdf, nb2_lccdf_reverse)
+STANLI_NB2_KERNEL(neg_binomial_2_lcdf, nb2_lcdf_reverse, false)
+STANLI_NB2_KERNEL(neg_binomial_2_lccdf, nb2_lccdf_reverse, true)
 #undef STANLI_NB2_KERNEL
 
 }  // namespace

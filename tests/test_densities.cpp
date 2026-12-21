@@ -1844,9 +1844,22 @@ static void check_collapsed_legacy_cdfs() {
       stan::math::grad(lp.vi_);
       const std::string tag = "beta_cdf n=" + std::to_string(n);
       expect_true(tag + " val", std::fabs(r.value - lp.val()) <= 1e-12);
-      expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <= 1e-12);
-      expect_true(tag + " db",
-                  std::fabs(r.grad[(size_t)n + 1] - b.adj()) <= 1e-12);
+      // Stan Math's inc_beta_dda/ddb stops at threshold = 1e-10 (off by up to
+      // ~4e-11 at n = 1, y = 0.5, a = 2.2, b = 3.1 vs 80-digit mpmath); our
+      // kernel uses dens::log_inc_beta_grad and matches mpmath to ~1e-16.
+      if (n == 1) {
+        expect_true(
+            tag + " da mpmath",
+            std::fabs(r.grad[(size_t)n] - (-0.19030961335689464)) <= 1e-14);
+        expect_true(
+            tag + " db mpmath",
+            std::fabs(r.grad[(size_t)n + 1] - 0.15601800344662881) <= 1e-14);
+      } else {
+        expect_true(tag + " da", std::fabs(r.grad[(size_t)n] - a.adj()) <=
+                                     1e-10 * (1.0 + std::fabs(a.adj())));
+        expect_true(tag + " db", std::fabs(r.grad[(size_t)n + 1] - b.adj()) <=
+                                     1e-10 * (1.0 + std::fabs(b.adj())));
+      }
     }
 
     // student_t_lccdf(y_real | 5.0, 0.2, 1.5)

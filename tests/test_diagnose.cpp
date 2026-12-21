@@ -325,6 +325,25 @@ int main() {
       }
     };
 
+    // Pure-double AS241 inv_Phi replaces boost::math::quantile(normal(0, 1))
+    // in diagnose.cpp; rank-normalized R-hat matches Stan within a few ULPs.
+    const auto expect_rhat_close = [](const std::string& what, double got,
+                                      double want) {
+      if (std::isnan(want)) {
+        expect(what + " is NaN", std::isnan(got));
+      } else if (std::memcmp(&got, &want, sizeof(double)) != 0) {
+        const bool ok =
+            std::isfinite(got) && std::isfinite(want) &&
+            (want == 0.0 ? got == 0.0
+                         : std::fabs(got - want) <= 1e-14 * std::fabs(want));
+        if (!ok) {
+          ++failures;
+          std::printf("FAIL %-45s got %.17g want %.17g (diff %.3e)\n",
+                      what.c_str(), got, want, std::fabs(got - want));
+        }
+      }
+    };
+
     // FFT-based estimators (ess_bulk, ess_tail, mcse_mean, mcse_sd) can differ
     // by 1-2 ULP on ARM64 when the runtime compiles at -O3 (NEON Eigen::FFT)
     // and this test TU compiles at -O0 (STANLI_FAST_TEST_TUS).
@@ -402,11 +421,11 @@ int main() {
         expect_same(col_lbl + " q5", sum[(size_t)j].q5, ref_q5);
         expect_same(col_lbl + " q50", sum[(size_t)j].q50, ref_q50);
         expect_same(col_lbl + " q95", sum[(size_t)j].q95, ref_q95);
-        expect_same(col_lbl + " rhat_bulk", sum[(size_t)j].rhat_bulk,
-                    ref_rh.first);
-        expect_same(col_lbl + " rhat_tail", sum[(size_t)j].rhat_tail,
-                    ref_rh.second);
-        expect_same(col_lbl + " rhat", sum[(size_t)j].rhat, ref_rhat);
+        expect_rhat_close(col_lbl + " rhat_bulk", sum[(size_t)j].rhat_bulk,
+                          ref_rh.first);
+        expect_rhat_close(col_lbl + " rhat_tail", sum[(size_t)j].rhat_tail,
+                          ref_rh.second);
+        expect_rhat_close(col_lbl + " rhat", sum[(size_t)j].rhat, ref_rhat);
         expect_fft_close(col_lbl + " ess_bulk", sum[(size_t)j].ess_bulk,
                          ref_es.first);
         expect_fft_close(col_lbl + " ess_tail", sum[(size_t)j].ess_tail,
