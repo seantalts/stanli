@@ -561,6 +561,15 @@ class LdflagsTest(unittest.TestCase):
             env.pop("WEBR_ROOT", None)
         return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
+    def _assert_lib_selected(self, stdout: str, path: pathlib.Path,
+                             *, resolve: bool = False) -> None:
+        out = stdout.strip()
+        if os.name == "nt":
+            self.assertEqual(pathlib.Path(out).resolve(), path.resolve())
+        else:
+            expected = path.resolve() if resolve else path
+            self.assertEqual(out, f"'{expected}'")
+
     def test_emscripten_omits_host_archive_and_skips_rcppparallel(self):
         with tempfile.TemporaryDirectory() as tmp:
             lib_root = pathlib.Path(tmp) / "host-lib"
@@ -584,7 +593,7 @@ class LdflagsTest(unittest.TestCase):
             proc = self._run_ldflags("wasm32-unknown-emscripten",
                                      r_libs=[host_root, wasm_root])
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.strip(), f"'{wasm_lib.resolve()}'")
+            self._assert_lib_selected(proc.stdout, wasm_lib, resolve=True)
 
     def test_emscripten_finds_webr_root_wasm_library_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -598,7 +607,7 @@ class LdflagsTest(unittest.TestCase):
             proc = self._run_ldflags("wasm32-unknown-emscripten",
                                      r_libs=[host_root], webr_root=webr)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.strip(), f"'{direct}'")
+            self._assert_lib_selected(proc.stdout, direct)
 
             direct.unlink()
             r_lib = (webr / "wasm/R-4.6.0/lib/R/library/"
@@ -608,19 +617,19 @@ class LdflagsTest(unittest.TestCase):
             proc = self._run_ldflags("wasm32-unknown-emscripten",
                                      r_libs=[host_root], webr_root=webr)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.strip(), f"'{r_lib}'")
+            self._assert_lib_selected(proc.stdout, r_lib)
 
-    def test_emscripten_accepts_llvm_bitcode_and_wrapper_archives(self):
+    def test_emscripten_rejects_llvm_bitcode_and_wrapper_archives(self):
         for obj in (BC_OBJ, BC_WRAP_OBJ):
             with self.subTest(magic=obj[:4]), \
                     tempfile.TemporaryDirectory() as tmp:
-                wasm_root = pathlib.Path(tmp) / "wasm-lib"
-                wasm_lib = self._make_fake_stan_headers(
-                    wasm_root, _ar_archive([("cvodea.o/", obj)]))
+                bc_root = pathlib.Path(tmp) / "bc-lib"
+                self._make_fake_stan_headers(
+                    bc_root, _ar_archive([("cvodea.o/", obj)]))
                 proc = self._run_ldflags("wasm32-unknown-emscripten",
-                                         r_libs=[wasm_root])
+                                         r_libs=[bc_root])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(proc.stdout.strip(), f"'{wasm_lib.resolve()}'")
+                self.assertEqual(proc.stdout, "")
 
     def test_emscripten_handles_bsd_symdef_and_gnu_tables(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -636,7 +645,7 @@ class LdflagsTest(unittest.TestCase):
             proc = self._run_ldflags("wasm32-unknown-emscripten",
                                      r_libs=[bsd_root])
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(proc.stdout.strip(), f"'{bsd_lib.resolve()}'")
+            self._assert_lib_selected(proc.stdout, bsd_lib, resolve=True)
 
             gnu_root = pathlib.Path(tmp) / "gnu-lib"
             self._make_fake_stan_headers(
@@ -647,6 +656,67 @@ class LdflagsTest(unittest.TestCase):
                                      r_libs=[gnu_root])
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stdout, "")
+
+    def test_emscripten_handles_odd_padding_and_mixed_archives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            odd_root = pathlib.Path(tmp) / "odd-lib"
+            odd_lib = self._make_fake_stan_headers(
+                odd_root,
+                _ar_archive([("/", b"\x01\x02\x03"), ("//", b"a.o/\n"),
+                             ("a.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[odd_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, odd_lib, resolve=True)
+
+            mixed_root = pathlib.Path(tmp) / "mixed-lib"
+            self._make_fake_stan_headers(
+                mixed_root,
+                _ar_archive([("a.o/", WASM_OBJ), ("b.o/", ELF_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[mixed_root])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+            # Empty and metadata-only archives contain no wasm objects.
+            for name, data in (
+                ("empty", b"!<arch>\n"),
+                ("meta-only", _ar_archive([("/", b"\x00\x00\x00\x00")])),
+                ("truncated", _ar_archive([("a.o/", WASM_OBJ)])[:-3]),
+            ):
+                with self.subTest(case=name):
+                    root = pathlib.Path(tmp) / f"{name}-lib"
+                    self._make_fake_stan_headers(root, data)
+                    proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                             r_libs=[root])
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+
+    def test_emscripten_falls_through_after_corrupt_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_trailer_hdr = bytearray(
+                (f"{'a.o/':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}"
+                 f"{len(WASM_OBJ):<10}!!\n")[:60].encode("ascii"))
+            bad_trailer_hdr[58:60] = b"!!"
+            bad_trailer = b"!<arch>\n" + bytes(bad_trailer_hdr) + WASM_OBJ
+
+            nul_hdr = bytearray(
+                (f"{'a.o/':<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}"
+                 f"{len(WASM_OBJ):<10}`\n").encode("ascii"))
+            nul_hdr[2] = 0
+            nul_archive = b"!<arch>\n" + bytes(nul_hdr) + WASM_OBJ
+
+            bad1 = pathlib.Path(tmp) / "bad-trailer"
+            bad2 = pathlib.Path(tmp) / "bad-nul"
+            good = pathlib.Path(tmp) / "good with space"
+            self._make_fake_stan_headers(bad1, bad_trailer)
+            self._make_fake_stan_headers(bad2, nul_archive)
+            good_lib = self._make_fake_stan_headers(
+                good, _ar_archive([("a.o/", WASM_OBJ)]))
+            proc = self._run_ldflags("wasm32-unknown-emscripten",
+                                     r_libs=[bad1, bad2, good])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self._assert_lib_selected(proc.stdout, good_lib, resolve=True)
 
     def test_emscripten_rejects_malformed_or_directory_archive(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -677,11 +747,14 @@ class LdflagsTest(unittest.TestCase):
             host_root = pathlib.Path(tmp) / "host-lib"
             host_lib = self._make_fake_stan_headers(
                 host_root, _ar_archive([("cvodea.o/", ELF_OBJ)]))
-            proc = self._run_ldflags("x86_64-pc-linux-gnu",
-                                     r_libs=[host_root], keep_host_libs=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertTrue(proc.stdout.startswith(f"'{host_lib.resolve()}' "),
-                            proc.stdout)
+            for target in ("x86_64-pc-linux-gnu", "", None):
+                with self.subTest(target=target):
+                    proc = self._run_ldflags(target, r_libs=[host_root],
+                                             keep_host_libs=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertTrue(
+                        proc.stdout.startswith(f"'{host_lib.resolve()}' "),
+                        proc.stdout)
 
 
 if __name__ == "__main__":

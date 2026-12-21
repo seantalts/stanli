@@ -16,8 +16,9 @@
 #
 # When cross-compiling for Emscripten (webR), R runs on the host OS, so
 # configure passes the compiler's target triple as the first argument. On
-# Emscripten, only a WebAssembly or LLVM bitcode archive may be passed to
-# wasm-ld; a host ELF/Mach-O libStanHeaders.a fails the link.
+# Emscripten, only an archive whose object members are WebAssembly objects
+# (\x00asm) may be passed to wasm-ld; host ELF/Mach-O/LTO bitcode archives
+# fail the link.
 args <- commandArgs(trailingOnly = TRUE)
 target <- if (length(args) >= 1L && nzchar(args[[1L]])) {
   args[[1L]]
@@ -31,46 +32,67 @@ build_path <- function(path) {
   if (windows) chartr("\\", "/", utils::shortPathName(path)) else shQuote(path)
 }
 is_wasm_archive <- function(path) {
-  con <- tryCatch(file(path, "rb"), error = function(e) NULL)
-  if (is.null(con)) return(FALSE)
-  on.exit(close(con), add = TRUE)
-  magic <- readBin(con, "raw", n = 8L)
-  if (!identical(magic, charToRaw("!<arch>\n"))) return(FALSE)
-  pos <- 8
-  wasm_magic <- as.raw(c(0x00, 0x61, 0x73, 0x6d))
-  bc_magic <- as.raw(c(0x42, 0x43, 0xc0, 0xde))
-  bc_wrap_magic <- as.raw(c(0xde, 0xc0, 0x17, 0x0b))
-  repeat {
-    seek(con, where = pos, origin = "start")
-    hdr <- readBin(con, "raw", n = 60L)
-    if (length(hdr) < 60L) return(FALSE)
-    name <- trimws(rawToChar(hdr[1L:16L]))
-    size <- suppressWarnings(as.numeric(trimws(rawToChar(hdr[49L:58L]))))
-    if (is.na(size) || size < 0) return(FALSE)
-    body_offset <- pos + 60
-    ext_len <- 0
-    if (startsWith(name, "#1/")) {
-      ext_len <- suppressWarnings(as.numeric(substring(name, 4L)))
-      if (is.na(ext_len) || ext_len < 0 || ext_len > size) return(FALSE)
-      if (ext_len > 0) {
-        ext_raw <- readBin(con, "raw", n = as.integer(ext_len))
-        if (length(ext_raw) < ext_len) return(FALSE)
-        nul <- which(ext_raw == as.raw(0L))
-        if (length(nul)) ext_raw <- ext_raw[seq_len(nul[[1L]] - 1L)]
-        name <- rawToChar(ext_raw)
+  tryCatch({
+    fsize <- file.info(path)$size
+    if (is.na(fsize) || !is.finite(fsize) || fsize < 8) return(FALSE)
+    con <- file(path, "rb")
+    on.exit(close(con), add = TRUE)
+    magic <- readBin(con, "raw", n = 8L)
+    if (!identical(magic, charToRaw("!<arch>\n"))) return(FALSE)
+    pos <- 8
+    wasm_magic <- as.raw(c(0x00, 0x61, 0x73, 0x6d))
+    trailer <- as.raw(c(0x60, 0x0a))
+    meta_names <- c("/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED")
+    saw_object <- FALSE
+    while (pos < fsize) {
+      if (pos + 60 > fsize) return(FALSE)
+      seek(con, where = pos, origin = "start")
+      hdr <- readBin(con, "raw", n = 60L)
+      if (length(hdr) < 60L) return(FALSE)
+      if (!identical(hdr[59L:60L], trailer)) return(FALSE)
+      name_raw <- hdr[1L:16L]
+      size_raw <- hdr[49L:58L]
+      if (any(name_raw == as.raw(0L)) || any(size_raw == as.raw(0L))) {
+        return(FALSE)
       }
-      body_offset <- body_offset + ext_len
+      name <- trimws(rawToChar(name_raw))
+      size_str <- trimws(rawToChar(size_raw))
+      if (!grepl("^[0-9]+$", size_str)) return(FALSE)
+      size <- suppressWarnings(as.numeric(size_str))
+      if (is.na(size) || !is.finite(size) || size < 0 ||
+          pos + 60 + size > fsize) {
+        return(FALSE)
+      }
+      body_offset <- pos + 60
+      ext_len <- 0
+      if (startsWith(name, "#1/")) {
+        ext_str <- substring(name, 4L)
+        if (!grepl("^[0-9]+$", ext_str)) return(FALSE)
+        ext_len <- suppressWarnings(as.numeric(ext_str))
+        if (is.na(ext_len) || !is.finite(ext_len) || ext_len < 0 ||
+            ext_len > size) {
+          return(FALSE)
+        }
+        if (ext_len > 0) {
+          ext_raw <- readBin(con, "raw", n = as.integer(ext_len))
+          if (length(ext_raw) < ext_len) return(FALSE)
+          nul <- which(ext_raw == as.raw(0L))
+          if (length(nul)) ext_raw <- ext_raw[seq_len(nul[[1L]] - 1L)]
+          name <- rawToChar(ext_raw)
+        }
+        body_offset <- body_offset + ext_len
+      }
+      if (!(name %in% meta_names)) {
+        if (size - ext_len < 4) return(FALSE)
+        seek(con, where = body_offset, origin = "start")
+        obj_magic <- readBin(con, "raw", n = 4L)
+        if (!identical(obj_magic, wasm_magic)) return(FALSE)
+        saw_object <- TRUE
+      }
+      pos <- pos + 60 + size + (size %% 2)
     }
-    if (!(name %in% c("/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED"))) {
-      if (size - ext_len < 4) return(FALSE)
-      seek(con, where = body_offset, origin = "start")
-      obj_magic <- readBin(con, "raw", n = 4L)
-      return(identical(obj_magic, wasm_magic) ||
-               identical(obj_magic, bc_magic) ||
-               identical(obj_magic, bc_wrap_magic))
-    }
-    pos <- pos + 60 + size + (size %% 2)
-  }
+    saw_object
+  }, error = function(e) FALSE)
 }
 stan_headers_candidates <- function() {
   paths <- character()
