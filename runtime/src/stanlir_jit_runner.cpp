@@ -23,11 +23,11 @@
 #include <utility>
 #include <vector>
 
-#if defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_WASM_JIT)
 #include <emscripten/em_js.h>
 #endif
 
-#if defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_WASM_JIT)
 // The WebAssembly JIT runs in both Emscripten builds: the browser build,
 // which is a main module, and the webR runtime, which is a side module that
 // webR's main module loads with dlopen. The JavaScript below must work in
@@ -340,7 +340,7 @@ bool has_loop(const Module& m) {
 }
 #endif
 
-#if defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_WASM_JIT)
 // Whether a function body runs a loop. Unlike has_loop, this walks only the
 // ops that the functions reach: the arena keeps the loops that passes
 // replaced (arK's scalar loops, after vectorization), and those never run.
@@ -501,7 +501,7 @@ uint32_t jit_compile_after(const WorkEstimate& w, const JitPolicy& policy) {
 }
 
 bool jit_compiled_in() noexcept {
-#if defined(STANLI_HAS_JIT) || defined(__EMSCRIPTEN__)
+#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
   return true;
 #else
   return false;
@@ -511,7 +511,7 @@ bool jit_compiled_in() noexcept {
 bool jit_available() noexcept {
 #ifdef STANLI_HAS_JIT
   return cppjit::exec_available();
-#elif defined(__EMSCRIPTEN__)
+#elif defined(STANLI_HAS_WASM_JIT)
   return wasm_jit_hooks_ready() && stanli_wasm_jit_probe() != 0;
 #else
   return false;
@@ -714,7 +714,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
              : " fallback_kinds=" + c.stats.fallback_kinds));
   finish("");
   return r;
-#elif defined(__EMSCRIPTEN__)
+#elif defined(STANLI_HAS_WASM_JIT)
   // The Jacobian entry calls the forward and backward entries by address,
   // which a WebAssembly module cannot; the runner computes Jacobians.
   (void)jacobian;

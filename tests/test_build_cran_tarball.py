@@ -449,6 +449,13 @@ class ConfigureTest(unittest.TestCase):
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
 
+    def test_emscripten_disables_threads_and_promotion(self):
+        self.assertEqual(
+            self.run_configure("wasm32-unknown-emscripten"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+            "-USTAN_THREADS\n" + self.LIBS)
+
     def test_gnu_ld_links_without_keeping_memory(self):
         self.assertEqual(
             self.run_configure("x86_64-pc-linux-gnu", "ok"),
