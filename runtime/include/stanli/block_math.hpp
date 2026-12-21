@@ -901,14 +901,22 @@ STANLI_BLOCK_NOINLINE inline void block_erfc(const double* in, double* out,
       STANLI_LANES
       for (int i = 0; i < m; ++i) y[i] = erfc_far(x[i]);
     } else {
-      alignas(64) double f[kB];
+      alignas(64) double near_x[kB], near_y[kB], far_x[kB], far_y[kB];
+      int nn = 0, nf = 0;
+      for (int i = 0; i < m; ++i) {
+        const double xi = x[i];
+        if (std::fabs(xi) < kErfcNearMax)
+          near_x[nn++] = xi;
+        else
+          far_x[nf++] = xi;
+      }
       STANLI_LANES
-      for (int i = 0; i < m; ++i) y[i] = erfc_near(x[i]);
+      for (int i = 0; i < nn; ++i) near_y[i] = erfc_near(near_x[i]);
       STANLI_LANES
-      for (int i = 0; i < m; ++i) f[i] = erfc_far(x[i]);
-      STANLI_LANES
+      for (int i = 0; i < nf; ++i) far_y[i] = erfc_far(far_x[i]);
+      int kn = 0, kf = 0;
       for (int i = 0; i < m; ++i)
-        y[i] = std::fabs(x[i]) < kErfcNearMax ? y[i] : f[i];
+        y[i] = std::fabs(x[i]) < kErfcNearMax ? near_y[kn++] : far_y[kf++];
     }
   }
 }

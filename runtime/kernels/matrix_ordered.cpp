@@ -517,8 +517,8 @@ void oprobit_fwd(KernelCtx& ctx) {
         xs[m++] = cut[outcome - 2] - location;
       }
     }
-    for (int64_t k = 0; k < m; ++k)
-      vs[k] = std_normal_lcdf_val_deriv(xs[k], need_grad ? ds + k : nullptr);
+    std_normal_lcdf_val_deriv_block(xs, vs, need_grad ? ds : nullptr,
+                                    static_cast<int>(m));
     m = 0;
     for (int64_t i = i0; i < i1; ++i) {
       double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;

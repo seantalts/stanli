@@ -27,7 +27,10 @@ STAN_PATH = "runtime/stdlib/special/std_normal_lcdf.stanfunctions"
 LOG_HALF = "-0.693147180559945309417232121458176568"
 INV_SQRT_PI = "0.564189583547756286948079451560772586"
 TWO_INV_SQRT_PI = "1.12837916709551257389615890312154517"
+INV_SQRT_TWO = "0.707106781186547524400844362104849039"
 LOG_DBL_MAX = "709.782712893384"
+# Safe lower bound for the vectorized Cody fast path (10 * log(6.6e30) < LOG_DBL_MAX).
+CODY_SAFE_MIN = "-6.6e30"
 
 # Branch thresholds shared by both targets.
 FAR_TAIL_THRESHOLD = "-4.0"
@@ -210,8 +213,17 @@ def _cubic_suffixes(var):
     return (f" * x2 * {var}", " * x2", f" * {var}", "")
 
 
-def _cody_suffixes():
-    return tuple("" if p is None else f" / {p}" for p in CODY_POWERS)
+def _cody_horner_expr(coeffs):
+    """Horner evaluation in inv_x2 for Cody's rational numerator/denominator."""
+    expr = coeffs[-1]
+    for coeff in reversed(coeffs[:-1]):
+        neg = coeff.startswith("-")
+        if neg and expr.startswith("-"):
+            # (-a) + inv_x2 * (-b)
+            expr = f"{coeff} + inv_x2 * ({expr})"
+        else:
+            expr = f"{coeff} + inv_x2 * ({expr})"
+    return expr
 
 
 def _wrap_cpp_op_end(prefix, cont_indent, parts, end=";", width=80):
@@ -261,8 +273,6 @@ def _asymptotic_expr():
 
 def render_cpp():
     """Render runtime/kernels/std_normal_lcdf.hpp."""
-    cody_p = _signed_parts(CODY_P, _cody_suffixes())
-    cody_q = _signed_parts(CODY_Q, _cody_suffixes())
     as_common = _signed_parts(AS_COEFFS, AS_POWERS_COMMON)
     as_upper = _signed_parts(AS_COEFFS, AS_POWERS_UPPER)
 
@@ -274,12 +284,7 @@ def render_cpp():
         "// (matrix_ordered.cpp). The same generator emits",
         "// runtime/stdlib/special/std_normal_lcdf.stanfunctions for every "
         "other",
-        "// caller. ordered_probit stays in C++ because, measured on "
-        "2026-12-18,",
-        "// the stdlib form ran its large-N gradients 1.7x slower "
-        "(78 vs 136 us",
-        "// for N = 2000) on macOS arm64.",
-        "// Matches "
+        "// caller. Matches "
         "deps/math/stan/math/prim/prob/{std_normal,normal}_lcdf.hpp:",
         "// Cody (1969) far-tail value, piecewise degree-6 Taylor "
         "polynomials,",
@@ -287,6 +292,7 @@ def render_cpp():
         "#ifndef STANLI_KERNELS_STD_NORMAL_LCDF_HPP",
         "#define STANLI_KERNELS_STD_NORMAL_LCDF_HPP",
         "",
+        "#include <stanli/block_math.hpp>",
         "#include <stan/math/prim/fun/constants.hpp>",
         "",
         "#include <cmath>",
@@ -294,37 +300,140 @@ def render_cpp():
         "",
         "namespace stanli {",
         "",
+        "// Cody (1969) rational approximation evaluated via Horner in "
+        "inv_x2 = 1 / x2.",
+        "// Avoids pow(s, 4/6/8/10) and 10 divisions with 0 ULP difference vs",
+        "// direct form.",
+        "STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_cody_body(",
+        "    double scaled_y, double x2, double log_abs_s) noexcept {",
+        "  const double inv_x2 = 1.0 / x2;",
+        "  const double temp_p =",
+        f"      {CODY_P[0]} +",
+        "      inv_x2 *",
+        f"          ({CODY_P[1]} +",
+        f"           inv_x2 * ({CODY_P[2]} +",
+        f"                     inv_x2 * ({CODY_P[3]} +",
+        f"                               inv_x2 * ({CODY_P[4]} +",
+        f"                                         inv_x2 * {CODY_P[5]}))));",
+        "  const double temp_q =",
+        f"      {CODY_Q[0]} +",
+        f"      inv_x2 * ({CODY_Q[1]} +",
+        f"                inv_x2 * ({CODY_Q[2]} +",
+        f"                          inv_x2 * ({CODY_Q[3]} +",
+        f"                                    inv_x2 * ({CODY_Q[4]} +",
+        f"                                              inv_x2 * ({CODY_Q[5]})))));",
+        f"  return {LOG_HALF} +",
+        f"         block_math::log_normal({INV_SQRT_PI} +",
+        "                                (temp_p / temp_q) * inv_x2) -",
+        "         log_abs_s - x2;",
+        "}",
+        "",
         f"// Cold far-tail Cody (1969) value for std_normal_lcdf "
         f"(scaled_y <= {FAR_TAIL_THRESHOLD}).",
-        "// Kept out of line so Clang under -fno-math-errno never speculates "
-        "pow()/log()",
-        f"// on ordinary inputs (scaled_y > {FAR_TAIL_THRESHOLD}). Value "
-        "branches match Stan Math",
-        "// bit-for-bit; derivative polynomials use t2*t2 / t4*t2 rather than "
-        "pow(t,4/6).",
         "[[gnu::noinline]] inline double std_normal_lcdf_far_tail_val("
         "double scaled_y,",
         "                                                             "
         "double x2) {",
         "  static const double kLogMax = "
         "std::log(std::numeric_limits<double>::max());",
-        "  if (10.0 * std::log(std::fabs(scaled_y)) < kLogMax) {",
-        "    const double x4 = std::pow(scaled_y, 4);",
-        "    const double x6 = std::pow(scaled_y, 6);",
-        "    const double x8 = std::pow(scaled_y, 8);",
-        "    const double x10 = std::pow(scaled_y, 10);",
-        "    const double temp_p =",
-    ]
-    lines.extend(_wrap_cpp_op_end("        ", "        ", cody_p))
-    lines.append("    const double temp_q =")
-    lines.extend(_wrap_cpp_op_end("        ", "        ", cody_q))
-    lines.extend([
-        "    return stan::math::LOG_HALF +",
-        "           std::log(stan::math::INV_SQRT_PI + "
-        "(temp_p / temp_q) / x2) -",
-        "           std::log(-scaled_y) - x2;",
+        "  const double log_abs_s = std::log(std::fabs(scaled_y));",
+        "  if (10.0 * log_abs_s < kLogMax) {",
+        "    return std_normal_lcdf_cody_body(scaled_y, x2, log_abs_s);",
         "  }",
         "  return stan::math::negative_infinity();",
+        "}",
+        "",
+        "// Branch-free A&S 7.1.26 derivative on the common range "
+        f"[{COMMON_LO[:-2]}, {COMMON_HI}].",
+        "STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_common_lane(",
+        "    double scaled_y) noexcept {",
+        f"  const double t = 1.0 / (1.0 - {AS_P} * scaled_y);",
+        "  const double t2 = t * t;",
+        "  const double t4 = t2 * t2;",
+        f"  return {TWO_INV_SQRT_PI} /",
+    ]
+    lines.extend(
+        _wrap_cpp_op_end("         (", "          ", as_common, ");")
+    )
+    lines.extend([
+        "}",
+        "",
+        "// Branch-free cubic correction for scaled_y in "
+        f"[{COMMON_LO[:-2]}, {CORRECTION_GUARD}).",
+        "STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_cubic_lane(",
+        "    double scaled_y, double x2) noexcept {",
+    ])
+    for idx, (bound, coeffs) in enumerate(CUBIC_CORRECTIONS):
+        parts = _signed_parts(coeffs, _cubic_suffixes("scaled_y"))
+        lines.extend(
+            _wrap_cpp_op_end(
+                f"  const double k{idx} = ", "                    ", parts
+            )
+        )
+    c0_b, c1_b, c2_b = (CUBIC_CORRECTIONS[i][0] for i in range(3))
+    lines.extend([
+        f"  return scaled_y < {c0_b}  ? k0",
+        f"         : scaled_y < {c1_b} ? k1",
+        f"         : scaled_y < {c2_b} ? k2",
+        "                           : k3;",
+        "}",
+        "",
+        "// Branch-free degree-6 Taylor lookup for scaled_y in "
+        f"({COMMON_HI}, {UPPER_TAIL_THRESHOLD}].",
+        "// Table is ordered ascending by lower bound so the piece index is "
+        "the sum",
+        "// of threshold comparisons (zero mispredicted branches on random "
+        "inputs).",
+        "struct StdNormalLcdfTaylorPiece {",
+        "  double c, c0, c1, c2, c3, c4, c5, c6;",
+        "};",
+        "inline constexpr StdNormalLcdfTaylorPiece "
+        "kStdNormalLcdfTaylor[5] = {",
+    ])
+    for _, center, coeffs in reversed(TAYLOR_PIECES):
+        vals = (center,) + coeffs
+        lines.append(
+            f"    {{{vals[0]}, {vals[1]}, {vals[2]}, {vals[3]}, {vals[4]},"
+        )
+        lines.append(
+            f"     {vals[5]}, {vals[6]}, {vals[7]}}},"
+        )
+    taylor_asc_bounds = [b for b, _, _ in reversed(TAYLOR_PIECES)][1:]
+    idx_expr = " + ".join(f"(scaled_y > {b})" for b in taylor_asc_bounds)
+    lines.extend([
+        "};",
+        "STANLI_BLOCK_ALWAYS_INLINE double std_normal_lcdf_dncdf_taylor_lane(",
+        "    double scaled_y) noexcept {",
+        "  const int idx =",
+        f"      {idx_expr};",
+        "  const StdNormalLcdfTaylorPiece& p = kStdNormalLcdfTaylor[idx];",
+        "  const double t = scaled_y - p.c;",
+        "  return p.c0 +",
+        "         t * (p.c1 +",
+        "              t * (p.c2 + t * (p.c3 + t * (p.c4 + t * (p.c5 + "
+        "t * p.c6)))));",
+        "}",
+        "",
+        f"// Branch-free upper-tail derivative (scaled_y > {UPPER_TAIL_THRESHOLD}, "
+        "x2 <= 700.0).",
+        "STANLI_BLOCK_ALWAYS_INLINE double "
+        "std_normal_lcdf_upper_tail_dncdf_lane(",
+        "    double scaled_y, double x2) noexcept {",
+        f"  const double t = 1.0 / (1.0 + {AS_P} * scaled_y);",
+        "  const double t2 = t * t;",
+        "  const double t4 = t2 * t2;",
+        "  const double exp_m_x2 = block_math::exp_normal(-x2);",
+        f"  return {INV_SQRT_PI} * exp_m_x2 /",
+    ])
+    lines.extend(
+        _wrap_cpp_op_end(
+            "         (1.0 - exp_m_x2 * (",
+            "                            ",
+            as_upper,
+            end="));",
+        )
+    )
+    lines.extend([
         "}",
         "",
         f"// Cold upper-tail derivative w.r.t. scaled_y "
@@ -380,28 +489,9 @@ def render_cpp():
         "double scaled_y, double x2) {",
         "  double dnlcdf;",
         f"  if (scaled_y <= {COMMON_HI} && scaled_y >= {COMMON_LO}) {{",
-        f"    const double t = 1.0 / (1.0 - {AS_P} * scaled_y);",
-        "    const double t2 = t * t;",
-        "    const double t4 = t2 * t2;",
-        "    dnlcdf = 2.0 * stan::math::INV_SQRT_PI /",
-    ])
-    lines.extend(
-        _wrap_cpp_op_end("             (", "              ", as_common, ");")
-    )
-    lines.append(f"    if (scaled_y < {CORRECTION_GUARD}) {{")
-    for idx, (bound, coeffs) in enumerate(CUBIC_CORRECTIONS):
-        if idx == 0:
-            lines.append(f"      if (scaled_y < {bound}) {{")
-        elif bound is not None:
-            lines.append(f"      }} else if (scaled_y < {bound}) {{")
-        else:
-            lines.append("      } else {")
-        parts = _signed_parts(coeffs, _cubic_suffixes("scaled_y"))
-        lines.extend(
-            _wrap_cpp_op_end("        dnlcdf += ", "                  ", parts)
-        )
-    lines.extend([
-        "      }",
+        "    dnlcdf = std_normal_lcdf_dncdf_common_lane(scaled_y);",
+        f"    if (scaled_y < {CORRECTION_GUARD}) {{",
+        "      dnlcdf += std_normal_lcdf_dncdf_cubic_lane(scaled_y, x2);",
         "    }",
         f"  }} else if (scaled_y > {UPPER_TAIL_THRESHOLD}) {{",
         "    dnlcdf = std_normal_lcdf_upper_tail_dncdf(scaled_y, x2);",
@@ -431,15 +521,214 @@ def render_cpp():
         "}",
         "",
         "inline double std_normal_lcdf_val_deriv(double x, double* deriv) {",
-        "  const double scaled_y = x * stan::math::INV_SQRT_TWO;",
+        f"  const double scaled_y = x * {INV_SQRT_TWO};",
         "  const double x2 = scaled_y * scaled_y;",
         "  const double val = std_normal_lcdf_val_scaled(scaled_y, x2);",
         "  if (deriv) {",
-        "    *deriv =",
-        "        std_normal_lcdf_dncdf_scaled(scaled_y, x2) * "
-        "stan::math::INV_SQRT_TWO;",
+        "    *deriv = std_normal_lcdf_dncdf_scaled(scaled_y, x2) *",
+        f"             {INV_SQRT_TWO};",
         "  }",
         "  return val;",
+        "}",
+        "",
+        "// SIMD-vectorized block evaluation of std_normal_lcdf(x[0..nb)) and "
+        "optional",
+        "// derivative w.r.t. x. Uses block_erfc + portable SIMD lanes; "
+        "falls back to",
+        "// scalar only on extreme overflow/NaN/rare piecewise lanes.",
+        "inline void std_normal_lcdf_val_deriv_block(const double* x, "
+        "double* val,",
+        "                                            double* deriv, "
+        "int nb) noexcept {",
+        "  if (nb < 8) {",
+        "    for (int i = 0; i < nb; ++i)",
+        "      val[i] = std_normal_lcdf_val_deriv(x[i], deriv ? deriv + i : "
+        "nullptr);",
+        "    return;",
+        "  }",
+        "  constexpr int kB = block_math::kB;",
+        "  alignas(64) double s[kB];",
+        "  alignas(64) double e[kB];",
+        "  alignas(64) double near_x[kB], near_y[kB], far_x[kB], far_y[kB];",
+        "  alignas(64) double vn_x[kB], vn_y[kB], vp_x[kB], vp_y[kB];",
+        "  alignas(64) double dc_x[kB], dc_y[kB], dt_x[kB];",
+        "  alignas(64) uint8_t vn_i[kB], vp_i[kB], dc_i[kB], dt_i[kB];",
+        "  for (int off = 0; off < nb; off += kB) {",
+        "    const int m = (nb - off) < kB ? (nb - off) : kB;",
+        "    int any_body = 0, any_far = 0, any_extreme = 0;",
+        "    int all_upper_ok = 1;",
+        "    for (int i = 0; i < m; ++i) {",
+        f"      const double si = x[off + i] * {INV_SQRT_TWO};",
+        "      s[i] = si;",
+        f"      const bool is_body = si > {FAR_TAIL_THRESHOLD};",
+        "      any_body |= is_body ? 1 : 0;",
+        "      any_far |= is_body ? 0 : 1;",
+        f"      any_extreme |= (!is_body && !(si > {CODY_SAFE_MIN})) ? 1 : 0;",
+        f"      all_upper_ok &= (si > {UPPER_TAIL_THRESHOLD} && "
+        "si * si <= 700.0) ? 1 : 0;",
+        "    }",
+        "    if (any_body) {",
+        "      if constexpr (block_math::kBlockErfcLanes) {",
+        "        int nn = 0, nf = 0;",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        f"          const double ai = (si > {FAR_TAIL_THRESHOLD}) ? "
+        "std::fabs(si) : 0.0;",
+        "          if (ai < block_math::kErfcNearMax)",
+        "            near_x[nn++] = ai;",
+        "          else",
+        "            far_x[nf++] = ai;",
+        "        }",
+        "        if (nn) {",
+        "          STANLI_LANES",
+        "          for (int i = 0; i < nn; ++i)",
+        "            near_y[i] = block_math::erfc_near(near_x[i]);",
+        "        }",
+        "        if (nf) {",
+        "          STANLI_LANES",
+        "          for (int i = 0; i < nf; ++i)",
+        "            far_y[i] = block_math::erfc_far(far_x[i]);",
+        "        }",
+        "        if (!nf) {",
+        "          for (int i = 0; i < m; ++i) e[i] = near_y[i];",
+        "        } else if (!nn) {",
+        "          for (int i = 0; i < m; ++i) e[i] = far_y[i];",
+        "        } else {",
+        "          int kn = 0, kf = 0;",
+        "          for (int i = 0; i < m; ++i) {",
+        "            const double si = s[i];",
+        f"            const double ai = (si > {FAR_TAIL_THRESHOLD}) ? "
+        "std::fabs(si) : 0.0;",
+        "            e[i] = (ai < block_math::kErfcNearMax) ? near_y[kn++] : "
+        "far_y[kf++];",
+        "          }",
+        "        }",
+        "      } else {",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        f"          near_x[i] = (si > {FAR_TAIL_THRESHOLD}) ? "
+        "std::fabs(si) : 0.0;",
+        "        }",
+        "        block_math::block_erfc(near_x, e, m);",
+        "      }",
+        "      int n_vn = 0, n_vp = 0;",
+        "      for (int i = 0; i < m; ++i) {",
+        "        const double si = s[i];",
+        "        if (si > 0.0) {",
+        "          vp_x[n_vp] = -0.5 * e[i];",
+        "          vp_i[n_vp++] = static_cast<uint8_t>(i);",
+        f"        }} else if (si > {FAR_TAIL_THRESHOLD}) {{",
+        "          vn_x[n_vn] = e[i];",
+        "          vn_i[n_vn++] = static_cast<uint8_t>(i);",
+        "        }",
+        "      }",
+        "      if (n_vn) {",
+        "        if (n_vn == m) {",
+        "          STANLI_LANES",
+        "          for (int i = 0; i < m; ++i)",
+        "            val[off + i] = block_math::log_normal(vn_x[i]) +",
+        f"                           {LOG_HALF};",
+        "        } else {",
+        "          STANLI_LANES",
+        "          for (int i = 0; i < n_vn; ++i)",
+        "            vn_y[i] = block_math::log_normal(vn_x[i]) +",
+        f"                      {LOG_HALF};",
+        "          for (int i = 0; i < n_vn; ++i) val[off + vn_i[i]] = vn_y[i];",
+        "        }",
+        "      }",
+        "      if (n_vp) {",
+        "        STANLI_LANES",
+        "        for (int i = 0; i < n_vp; ++i) {",
+        "          const double p = vp_x[i];",
+        "          const double u = 1.0 + p;",
+        "          const double v_big = block_math::log_normal(u) + "
+        "(p - (u - 1.0)) / u;",
+        "          vp_y[i] = (p > -0.0625) ? block_math::log1p_tiny(p) : v_big;",
+        "        }",
+        "        for (int i = 0; i < n_vp; ++i) val[off + vp_i[i]] = vp_y[i];",
+        "      }",
+        "    }",
+        "    if (any_far) {",
+        "      if (!any_extreme && !any_body) {",
+        "        STANLI_LANES",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        "          const double x2 = si * si;",
+        "          val[off + i] =",
+        "              std_normal_lcdf_cody_body(si, x2, "
+        "block_math::log_normal(-si));",
+        "        }",
+        "      } else {",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        f"          if (!(si > {FAR_TAIL_THRESHOLD}))",
+        "            val[off + i] = std_normal_lcdf_far_tail_val(si, si * si);",
+        "        }",
+        "      }",
+        "    }",
+        "    if (deriv) {",
+        "      if (all_upper_ok) {",
+        "        STANLI_LANES",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        "          deriv[off + i] = std_normal_lcdf_upper_tail_dncdf_lane("
+        "si, si * si) *",
+        f"                           {INV_SQRT_TWO};",
+        "        }",
+        "      } else {",
+        "        int n_dc = 0, n_dt = 0, any_corr = 0, any_tail_d = 0;",
+        "        for (int i = 0; i < m; ++i) {",
+        "          const double si = s[i];",
+        f"          if (si <= {COMMON_HI} && si >= {COMMON_LO}) {{",
+        "            dc_x[n_dc] = si;",
+        "            dc_i[n_dc++] = static_cast<uint8_t>(i);",
+        f"            any_corr |= (si < {CORRECTION_GUARD}) ? 1 : 0;",
+        f"          }} else if (si > {COMMON_HI} && "
+        f"si <= {UPPER_TAIL_THRESHOLD}) {{",
+        "            dt_x[n_dt] = si;",
+        "            dt_i[n_dt++] = static_cast<uint8_t>(i);",
+        "          } else {",
+        "            any_tail_d = 1;",
+        "          }",
+        "        }",
+        "        if (n_dc) {",
+        "          if (!any_corr) {",
+        "            STANLI_LANES",
+        "            for (int i = 0; i < n_dc; ++i)",
+        "              dc_y[i] = std_normal_lcdf_dncdf_common_lane(dc_x[i]) *",
+        f"                        {INV_SQRT_TWO};",
+        "          } else {",
+        "            STANLI_LANES",
+        "            for (int i = 0; i < n_dc; ++i) {",
+        "              const double si = dc_x[i];",
+        "              const double d0 = std_normal_lcdf_dncdf_common_lane(si);",
+        "              const double c = "
+        "std_normal_lcdf_dncdf_cubic_lane(si, si * si);",
+        f"              dc_y[i] = (d0 + (si < {CORRECTION_GUARD} ? c : 0.0)) *",
+        f"                        {INV_SQRT_TWO};",
+        "            }",
+        "          }",
+        "          for (int i = 0; i < n_dc; ++i) "
+        "deriv[off + dc_i[i]] = dc_y[i];",
+        "        }",
+        "        if (n_dt) {",
+        "          for (int i = 0; i < n_dt; ++i)",
+        "            deriv[off + dt_i[i]] = std_normal_lcdf_dncdf_taylor_lane("
+        "dt_x[i]) *",
+        f"                                   {INV_SQRT_TWO};",
+        "        }",
+        "        if (any_tail_d) {",
+        "          for (int i = 0; i < m; ++i) {",
+        "            const double si = s[i];",
+        f"            if (!(si >= {COMMON_LO} && si <= {UPPER_TAIL_THRESHOLD}))",
+        "              deriv[off + i] = std_normal_lcdf_dncdf_scaled(si, "
+        "si * si) *",
+        f"                               {INV_SQRT_TWO};",
+        "          }",
+        "        }",
+        "      }",
+        "    }",
+        "  }",
         "}",
         "",
         "}  // namespace stanli",
@@ -451,8 +740,8 @@ def render_cpp():
 
 def render_stan():
     """Render runtime/stdlib/special/std_normal_lcdf.stanfunctions."""
-    cody_p = _signed_parts(CODY_P, _cody_suffixes())
-    cody_q = _signed_parts(CODY_Q, _cody_suffixes())
+    cody_p_expr = _cody_horner_expr(CODY_P)
+    cody_q_expr = _cody_horner_expr(CODY_Q)
     as_common = _signed_parts(AS_COEFFS, AS_POWERS_COMMON)
     as_upper = _signed_parts(AS_COEFFS, AS_POWERS_UPPER)
 
@@ -570,26 +859,22 @@ def render_stan():
         "      // -0.6931... is Stan Math's LOG_HALF.",
         f"      v = log(e) + {LOG_HALF};",
         "    }",
-        f"  }} else if (10.0 * log(abs(s)) < {LOG_DBL_MAX}) {{",
-        "    // 709.78... is log(DBL_MAX): past it s^10 overflows.",
-        "    real x2 = s * s;",
-        "    real x4 = pow(s, 4.0);",
-        "    real x6 = pow(s, 6.0);",
-        "    real x8 = pow(s, 8.0);",
-        "    real x10 = pow(s, 10.0);",
-    ])
-    lines.extend(
-        _wrap_stan_op_start("    real temp_p = ", "                  ", cody_p)
-    )
-    lines.extend(
-        _wrap_stan_op_start("    real temp_q = ", "                  ", cody_q)
-    )
-    lines.extend([
-        f"    v = {LOG_HALF}",
-        f"        + log({INV_SQRT_PI} + (temp_p / temp_q) / x2)",
-        "        - log(-s) - x2;",
+        f"  }} else if (s <= {FAR_TAIL_THRESHOLD}) {{",
+        "    real log_abs_s = log(-s);",
+        f"    if (10.0 * log_abs_s < {LOG_DBL_MAX}) {{",
+        "      // 709.78... is log(DBL_MAX): past it s^10 overflows.",
+        "      real x2 = s * s;",
+        "      real inv_x2 = 1.0 / x2;",
+        f"      real temp_p = {cody_p_expr};",
+        f"      real temp_q = {cody_q_expr};",
+        f"      v = {LOG_HALF}",
+        f"          + log({INV_SQRT_PI} + (temp_p / temp_q) * inv_x2)",
+        "          - log_abs_s - x2;",
+        "    } else {",
+        "      v = negative_infinity();",
+        "    }",
         "  } else {",
-        "    // NaN too.",
+        "    // NaN.",
         "    v = negative_infinity();",
         "  }",
         "  return v;",

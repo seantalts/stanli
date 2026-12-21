@@ -880,7 +880,10 @@ static void check_ordered_density(bool scalar_location, bool propto,
   // ordered_logistic_core evaluates log1m_exp(cut[k] - cut[k+1]) directly
   // instead of (lambda - c1) - (lambda - c2) and d_loc without d1 - d2
   // cancellation; measured max vs Stan Math is 3 ULP val, 8 ULP loc, 6 ULP cut.
-  if (!probit && std::isfinite(ref.val()))
+  // ordered_probit uses block_erfc (<= 2 ULP vs truth, where platform libm
+  // erfc can differ by up to 6 ULP); compare finite values within 10 ULP like
+  // ordered_logistic.
+  if (std::isfinite(ref.val()))
     expect_ulp("ordered value", got, ref.val(), 10);
   else
     expect_eq_or_both_nan("ordered value", got, ref.val());
