@@ -4061,6 +4061,73 @@ jobs:
           # install_github("seantalts/stanli@*release", subdir = "r").
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest
 
+  # Publish the self-contained staged CRAN source tree to an orphan
+  # cran-source branch after a verified v* or r-v* release. Pushing to
+  # cran-source triggers no workflows because branch pushes only watch main.
+  publish-cran-source:
+    name: publish staged CRAN source branch
+    if: >-
+      !cancelled() &&
+      ((startsWith(github.ref, 'refs/tags/v') &&
+        needs.runtime-release.result == 'success') ||
+       (startsWith(github.ref, 'refs/tags/r-v') &&
+        needs.r-release.result == 'success'))
+    needs: [runtime-release, r-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - run: ./deps/fetch.sh
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: always
+      # The packager traces includes against the LinkingTo packages.
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders
+      - name: Build and verify the staged CRAN source tarball
+        run: python3 tools/build_cran_tarball.py --out cran --check
+      - name: Publish orphan cran-source branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -- cran/stanli_*.tar.gz
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          tarball="$1"
+          stage="$RUNNER_TEMP/cran-source"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          tar xzf "$tarball" -C "$stage" --strip-components=1
+          rm -f "$stage/MD5" "$stage/build/vignette.rds"
+          rmdir "$stage/build" 2>/dev/null || true
+          sed -i '/^Packaged:/d' "$stage/DESCRIPTION"
+          version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' "$stage/DESCRIPTION")
+          [ -n "$version" ]
+          cd "$stage"
+          git init -b cran-source
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Publish staged CRAN source package ${version} (from ${GITHUB_SHA:0:9})"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push --force "https://github.com/${GITHUB_REPOSITORY}.git" \
+              HEAD:refs/heads/cran-source
+
   # The runtime for each main commit, so an R package installed from that
   # commit can run stanli_install("dev"). Published assets are immutable and
   # a deleted release's tag can never be reused, so every commit gets a new
