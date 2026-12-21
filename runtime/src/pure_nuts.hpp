@@ -10,14 +10,30 @@
 #define STANLI_PURE_NUTS_HPP
 
 #include <stan/callbacks/logger.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
+#include <stan/math/prim/fun/welford_covar_estimator.hpp>
+#include <stan/math/prim/fun/welford_var_estimator.hpp>
 #include <stan/mcmc/hmc/hamiltonians/dense_e_point.hpp>
 #include <stan/mcmc/hmc/hamiltonians/diag_e_point.hpp>
 #include <stan/mcmc/hmc/hamiltonians/unit_e_point.hpp>
 #include <stan/mcmc/hmc/integrators/expl_leapfrog.hpp>
-#include <stan/mcmc/hmc/nuts/base_nuts.hpp>
 #include <stan/mcmc/stepsize_adapter.hpp>
+// base_nuts.hpp, var_adaptation.hpp, and covar_adaptation.hpp include the
+// <stan/math/prim.hpp> umbrella even though they only use Eigen, log_sum_exp,
+// and the Welford estimators included above. Guard it out as data.cpp does for
+// rapidjson_parser.hpp so NUTS avoids parsing ~2,600 unused headers.
+#ifdef STAN_MATH_PRIM_HPP
+#include <stan/mcmc/hmc/nuts/base_nuts.hpp>
 #include <stan/mcmc/stepsize_covar_adapter.hpp>
 #include <stan/mcmc/stepsize_var_adapter.hpp>
+#else
+#define STAN_MATH_PRIM_HPP
+#include <stan/mcmc/hmc/nuts/base_nuts.hpp>
+#include <stan/mcmc/stepsize_covar_adapter.hpp>
+#include <stan/mcmc/stepsize_var_adapter.hpp>
+#undef STAN_MATH_PRIM_HPP
+#endif
 
 #include <Eigen/Cholesky>
 #include <Eigen/Core>

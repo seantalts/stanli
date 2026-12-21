@@ -11,10 +11,11 @@
 #include "x87_control.hpp"
 
 #include <stan/callbacks/logger.hpp>
+#include <stan/math/prim/err/check_finite.hpp>
+#include <stan/math/prim/err/check_pos_definite.hpp>
+#include <stan/math/prim/err/check_positive.hpp>
 #include <stan/mcmc/stepsize_adapter.hpp>
 #include <stan/services/util/create_rng.hpp>
-#include <stan/services/util/validate_dense_inv_metric.hpp>
-#include <stan/services/util/validate_diag_inv_metric.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -34,6 +35,29 @@
 namespace stanli {
 
 namespace {
+
+void validate_diag_inv_metric(const Eigen::VectorXd& inv_metric,
+                              stan::callbacks::logger& logger) {
+  try {
+    stan::math::check_finite("check_finite", "inv_metric", inv_metric);
+    stan::math::check_positive("check_positive", "inv_metric", inv_metric);
+  } catch (const std::domain_error&) {
+    logger.error("Inverse Euclidean metric not positive definite.");
+    throw std::domain_error("Initialization failure");
+  }
+}
+
+void validate_dense_inv_metric(const Eigen::MatrixXd& inv_metric,
+                               stan::callbacks::logger& logger) {
+  try {
+    if (inv_metric.size() > 0)
+      stan::math::check_pos_definite("check_pos_definite", "inv_metric",
+                                     inv_metric);
+  } catch (const std::domain_error&) {
+    logger.error("Inverse Euclidean metric not positive definite.");
+    throw std::domain_error("Initialization failure");
+  }
+}
 
 struct RecordingLogger : stan::callbacks::logger {
   std::string message;
@@ -188,10 +212,10 @@ void validate_metric_config(const NutsConfig& cfg, int64_t n_params) {
   RecordingLogger logger;
   try {
     if (cfg.metric == Metric::Diag) {
-      stan::services::util::validate_diag_inv_metric(
+      validate_diag_inv_metric(
           Eigen::Map<const Eigen::VectorXd>(cfg.inv_metric, n_params), logger);
     } else {
-      stan::services::util::validate_dense_inv_metric(
+      validate_dense_inv_metric(
           Eigen::Map<const Eigen::MatrixXd>(cfg.inv_metric, n_params, n_params),
           logger);
     }

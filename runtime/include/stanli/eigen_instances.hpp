@@ -100,14 +100,18 @@
   X(triangular_solve_vector<double, double, Index, 1, 2, false, 0>)           \
   X(triangular_solve_vector<double, double, Index, 1, 2, false, 1>)           \
   X(triangular_solve_vector<double, double, Index, 1, 5, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)
+  X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)           \
+  X(householder_qr_inplace_blocked<Matrix<double, Dynamic, Dynamic>,          \
+                                   Matrix<double, Dynamic, 1>, double, true>)
 
 #if EIGEN_VERSION_AT_LEAST(5, 0, 0)
-#define STANLI_EIGEN_PARTIAL_PIV_LU(P) \
-  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>, int>;
+#define STANLI_EIGEN_PARTIAL_PIV_LU(P)                         \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>, int>; \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic, RowMajor>, int>;
 #else
-#define STANLI_EIGEN_PARTIAL_PIV_LU(P) \
-  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>>;
+#define STANLI_EIGEN_PARTIAL_PIV_LU(P)                    \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic>>; \
+  P class PartialPivLU<Matrix<double, Dynamic, Dynamic, RowMajor>>;
 #endif
 
 // The factorizations' out-of-line steps, applied to an explicit-instantiation
@@ -149,7 +153,69 @@
   P void internal::householder_qr_inplace_unblocked<                           \
       Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>>(           \
       Matrix<double, Dynamic, Dynamic>&, Matrix<double, Dynamic, 1>&,          \
-      double*);
+      double*);                                                                \
+  P void internal::householder_qr_inplace_unblocked<                           \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>,        \
+      Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>>(                   \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&,       \
+      Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>&, double*);         \
+  P void internal::apply_block_householder_on_the_left<                        \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>,        \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>,        \
+      Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>>(                   \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&,       \
+      const Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&, \
+      const Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>&, bool);      \
+  P void internal::make_block_householder_triangular_factor<                   \
+      Matrix<double, Dynamic, Dynamic, RowMajor>,                              \
+      Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>,        \
+      Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>>(                   \
+      Matrix<double, Dynamic, Dynamic, RowMajor>&,                             \
+      const Block<Matrix<double, Dynamic, Dynamic>, Dynamic, Dynamic, false>&, \
+      const Block<Matrix<double, Dynamic, 1>, Dynamic, 1, false>&);            \
+  P void internal::apply_block_householder_on_the_left<                        \
+      Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,         \
+            Dynamic, false>,                                                   \
+      Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,         \
+            Dynamic, false>,                                                   \
+      VectorBlock<const Matrix<double, Dynamic, 1, ColMajor, 8, 1>, Dynamic>>( \
+      Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,         \
+            Dynamic, false>&,                                                  \
+      const Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,   \
+                  Dynamic, false>&,                                            \
+      const VectorBlock<const Matrix<double, Dynamic, 1, ColMajor, 8, 1>,      \
+                        Dynamic>&,                                             \
+      bool);                                                                   \
+  P void internal::make_block_householder_triangular_factor<                   \
+      Matrix<double, Dynamic, Dynamic, RowMajor>,                              \
+      Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,         \
+            Dynamic, false>,                                                   \
+      VectorBlock<const Matrix<double, Dynamic, 1, ColMajor, 8, 1>, Dynamic>>( \
+      Matrix<double, Dynamic, Dynamic, RowMajor>&,                             \
+      const Block<Matrix<double, Dynamic, Dynamic, ColMajor, 8, 8>, Dynamic,   \
+                  Dynamic, false>&,                                            \
+      const VectorBlock<const Matrix<double, Dynamic, 1, ColMajor, 8, 1>,      \
+                        Dynamic>&);                                            \
+  P class ColPivHouseholderQR<Matrix<double, Dynamic, Dynamic>>;               \
+  P SelfAdjointEigenSolver<Matrix<double, Dynamic, Dynamic>>::                 \
+      SelfAdjointEigenSolver(                                                  \
+          const EigenBase<Matrix<double, Dynamic, Dynamic>>&, int);            \
+  P ComputationInfo internal::computeFromTridiagonal_impl<                     \
+      Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>,            \
+      Matrix<double, Dynamic, 1>>(Matrix<double, Dynamic, 1>&,                 \
+                                  Matrix<double, Dynamic, 1>&, Index, bool,    \
+                                  Matrix<double, Dynamic, Dynamic>&);          \
+  P void internal::tridiagonalization_inplace<                                 \
+      Matrix<double, Dynamic, Dynamic>, Matrix<double, Dynamic, 1>>(           \
+      Matrix<double, Dynamic, Dynamic>&, Matrix<double, Dynamic, 1>&);         \
+  P LDLT<Matrix<double, Dynamic, Dynamic>, Lower>::LDLT(                       \
+      const EigenBase<Matrix<double, Dynamic, Dynamic>>&);                     \
+  P void                                                                       \
+  LDLT<Matrix<double, Dynamic, Dynamic>,                                       \
+       Lower>::_solve_impl_transposed<true, Matrix<double, Dynamic, Dynamic>,  \
+                                      Matrix<double, Dynamic, Dynamic>>(       \
+      const Matrix<double, Dynamic, Dynamic>&,                                 \
+      Matrix<double, Dynamic, Dynamic>&) const;
 // NOLINTEND(bugprone-macro-parentheses)
 
 #ifndef STANLI_EIGEN_INSTANCES_DEFINE

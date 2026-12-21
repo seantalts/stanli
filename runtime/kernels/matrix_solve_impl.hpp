@@ -20,7 +20,11 @@
 #include <stan/math/prim/fun/mdivide_right.hpp>
 #include <stan/math/prim/fun/mdivide_right_spd.hpp>
 #include <stan/math/prim/fun/mdivide_right_tri_low.hpp>
-#include <stan/math/prim/err.hpp>
+#include <stan/math/prim/err/check_multiplicable.hpp>
+#include <stan/math/prim/err/check_not_nan.hpp>
+#include <stan/math/prim/err/check_pos_definite.hpp>
+#include <stan/math/prim/err/check_square.hpp>
+#include <stan/math/prim/err/check_symmetric.hpp>
 #include <cmath>
 #include <cstring>
 #include <limits>
