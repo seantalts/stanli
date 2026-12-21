@@ -15,8 +15,7 @@ approximation.
 | --- | --- |
 | Complex numbers | Refused by policy; real and integer values only. |
 | Unbounded recursive user functions | Refused with an explicit error (statically bounded recursion unrolls automatically). |
-| `gp_dot_prod_cov` | Refused. The other five GP kernels work in every square and cross-covariance form: exponentiated quadratic, Matern 3/2, Matern 5/2, exponential, and periodic. |
-| Some tuple forms | `svd`, `csr_extract`, complex decompositions, `generate_laplace_options`, parameter arrays of tuples, and `print`/`reject` of arrays of tuples are refused. Tuple-returning `qr`, `qr_thin`, and `eigendecompose_sym` are supported. |
+| Some tuple forms | Parameter `csr_extract` (dynamic sparsity structure), complex decompositions, `generate_laplace_options`, and parameter arrays of tuples are refused. Tuple-returning `qr`, `qr_thin`, `eigendecompose_sym`, and `svd`, data `csr_extract`, and `print`/`reject` of arrays of tuples are supported. |
 
 For whole-model verification, see
 [the table of every model](../TESTING.md#every-model). For language constructs,

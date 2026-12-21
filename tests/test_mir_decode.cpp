@@ -1336,6 +1336,109 @@ void check_decompositions() {
                "a library decomposition with too many targets");
 }
 
+void check_svd_shapes_and_edges() {
+  using namespace build;
+  const mir::UnsizedView kMatrix{0, mir::UnsizedLeaf::Matrix};
+  const mir::UnsizedView kVector{0, mir::UnsizedLeaf::Vector};
+  using M = Eigen::Matrix<stan::math::var, -1, -1>;
+
+  const auto run_svd = [&](const std::string& tag, int m, int n,
+                           const std::vector<double>& col_major, bool active) {
+    DataMap data;
+    data.set_real_array("A", col_major, {m, n});
+    const int k = std::min(m, n);
+    const int um = (m == 0 || n == 0) ? 0 : m;
+    const int uk = (m == 0 || n == 0) ? 0 : k;
+    const int un = (m == 0 || n == 0) ? 0 : n;
+    mir::Program program;
+    program.input_vars.emplace_back("A", sized("SMatrix", {m, n}));
+    program.prepare_data = {decl("A", sized("SMatrix", {m, n}), true),
+                            read_data("A", kMatrix, "A")};
+    program.log_prob = {real_parameter("theta"),
+                        decl("u", sized("SMatrix", {um, uk}), !active),
+                        decl("d", sized("SVector", {uk}), !active),
+                        decl("v", sized("SMatrix", {un, uk}), !active)};
+    mir::Expr arg = var("A", kMatrix, true);
+    if (active) {
+      arg = call("Times__", {var("theta", kReal), arg}, kMatrix);
+      arg.data_only = false;
+    }
+    mir::Expr decomp = call("svd", {arg}, {});
+    decomp.data_only = !active;
+    program.log_prob.push_back(
+        multi_assign({var("u", kMatrix, !active), var("d", kVector, !active),
+                      var("v", kMatrix, !active)},
+                     decomp));
+    mir::Expr su = call("sum", {var("u", kMatrix, !active)}, kReal);
+    mir::Expr sd = call("sum", {var("d", kVector, !active)}, kReal);
+    mir::Expr sv = call("sum", {var("v", kMatrix, !active)}, kReal);
+    mir::Expr total =
+        call("Plus__", {call("Plus__", {su, sd}, kReal), sv}, kReal);
+    total.data_only = !active;
+    if (!active) {
+      total = call("Plus__", {total, var("theta", kReal)}, kReal);
+      total.data_only = false;
+    }
+    program.log_prob.push_back(target(total));
+    return density(write_portable(program), data, 0.7);
+  };
+
+  // Rectangular m > n (4x2) and m < n (2x4), active and data-only.
+  for (const auto& [m, n, vals] :
+       std::vector<std::tuple<int, int, std::vector<double>>>{
+           {4, 2, {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1}},
+           {2, 4, {1.2, -0.5, 2.3, 0.4, -0.8, 1.7, 0.9, -1.1}},
+           {3, 2, {2.0, -1.0, 0.5, 1.5, 3.0, -0.25}}}) {
+    Eigen::MatrixXd a(m, n);
+    std::copy(vals.begin(), vals.end(), a.data());
+    const std::string shape = std::to_string(m) + "x" + std::to_string(n);
+    const Density want_active = decomposition_reference(
+        a, 0.7, [](const M& mat) { return stan::math::svd(mat); });
+    const Density got_active = run_svd("active " + shape, m, n, vals, true);
+    check(close_ulp(got_active.value, want_active.value, 16) &&
+              close_ulp(got_active.gradient, want_active.gradient, 16),
+          "svd active " + shape + " matches Stan Math values and gradients");
+
+    const auto [du, dd, dv] = stan::math::svd(a);
+    const double want_data_lp = du.sum() + dd.sum() + dv.sum() + 0.7;
+    const Density got_data = run_svd("data " + shape, m, n, vals, false);
+    check(
+        close_ulp(got_data.value, want_data_lp, 16) && got_data.gradient == 1.0,
+        "svd data " + shape + " matches Stan Math");
+  }
+
+  // Empty matrices (0x2 and 2x0): Stan Math returns (0x0, 0, 0x0).
+  for (const auto& [m, n] : std::vector<std::pair<int, int>>{{0, 2}, {2, 0}}) {
+    const std::string shape = std::to_string(m) + "x" + std::to_string(n);
+    const Density got = run_svd("empty " + shape, m, n, {}, true);
+    check(got.value == 0.0 && got.gradient == 0.0,
+          "svd empty " + shape + " returns empty tuple");
+    const Density got_d = run_svd("empty data " + shape, m, n, {}, false);
+    check(got_d.value == 0.7 && got_d.gradient == 1.0,
+          "svd empty data " + shape + " returns empty tuple");
+  }
+
+  // Non-finite input: matches Stan Math without crashing (both value and
+  // gradient agree with stan::math::svd).
+  const std::vector<double> nan_vals = {
+      std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0, 3.0};
+  Eigen::MatrixXd a_nan(2, 2);
+  std::copy(nan_vals.begin(), nan_vals.end(), a_nan.data());
+  const Density want_nan = decomposition_reference(
+      a_nan, 0.7, [](const M& mat) { return stan::math::svd(mat); });
+  const Density got_nan = run_svd("nan 2x2", 2, 2, nan_vals, true);
+  const auto same_or_both_nan = [](double a, double b) {
+    return (std::isnan(a) && std::isnan(b)) || a == b;
+  };
+  check(same_or_both_nan(got_nan.value, want_nan.value) &&
+            same_or_both_nan(got_nan.gradient, want_nan.gradient),
+        "svd with NaN entry matches Stan Math (got " +
+            std::to_string(got_nan.value) + ", " +
+            std::to_string(got_nan.gradient) + "; want " +
+            std::to_string(want_nan.value) + ", " +
+            std::to_string(want_nan.gradient) + ")");
+}
+
 // The optimizer can turn every write of a tuple output into a literal, so
 // the cursor places writes by the columns of each leaf. A write of no
 // columns takes the next empty leaf of the current variable, before or
@@ -2156,6 +2259,7 @@ int main() {
   check_overload_finalization();
   check_multi_results();
   check_decompositions();
+  check_svd_shapes_and_edges();
   check_tuple_interface();
   check_output_cursor_leaves();
   check_exact_float_bits();

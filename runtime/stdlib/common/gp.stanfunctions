@@ -26,6 +26,38 @@ void check_finite_gp_real(string fn, string arg, array[] real x) {
   }
 }
 
+void check_finite_gp_real_idx(string fn, string arg, array[] real x) {
+  for (i in 1:size(x)) {
+    if (is_inf(x[i]) || is_nan(x[i]))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be finite!");
+  }
+}
+
+void check_finite_gp_vec(string fn, string arg, array[] vector x) {
+  for (i in 1:size(x)) {
+    for (k in 1:rows(x[i])) {
+      if (is_inf(x[i][k]) || is_nan(x[i][k]))
+        reject(fn, ": ", arg, "[", k, "] is ", x[i][k],
+               ", but must be finite!");
+    }
+  }
+}
+
+void check_not_nan_and_finite_gp_vec(string fn, string arg, array[] vector x) {
+  for (i in 1:size(x)) {
+    for (k in 1:rows(x[i])) {
+      if (is_nan(x[i][k]))
+        reject(fn, ": ", arg, "[", k, "] is ", x[i][k],
+               ", but must be not nan!");
+    }
+    for (k in 1:rows(x[i])) {
+      if (is_inf(x[i][k]) || is_nan(x[i][k]))
+        reject(fn, ": ", arg, "[", k, "] is ", x[i][k],
+               ", but must be finite!");
+    }
+  }
+}
+
 void check_positive_finite_gp_array(string fn, string arg, array[] real x) {
   for (i in 1:size(x)) {
     if (!(x[i] > 0) || is_inf(x[i]))
