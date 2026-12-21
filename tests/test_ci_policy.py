@@ -1841,9 +1841,10 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertIn("r-v*", workflow("wheels.yml")["on"]["push"]["tags"])
 
     def test_tags_run_only_release_promotion_and_publish_jobs(self):
-        v_active = {"release-source", "npm-publish", "runtime-release", "publish"}
+        v_active = {"release-source", "npm-publish", "runtime-release", "publish",
+                    "publish-cran-source"}
         npm_active = {"release-source", "npm-publish"}
-        r_active = {"release-source", "r-release"}
+        r_active = {"release-source", "r-release", "publish-cran-source"}
         for name, job in self.jobs.items():
             for ref, active in (("refs/tags/v1.0.0", v_active),
                                 ("refs/tags/npm-v1.0.0", npm_active),
@@ -1862,6 +1863,34 @@ class ReleasePromotionTest(unittest.TestCase):
                     })
                     self.assertEqual(expression(job.get("if", "true"), ctx),
                                      name in active)
+
+    def test_publish_cran_source_requires_matching_release_job(self):
+        job = self.jobs["publish-cran-source"]
+        self.assertEqual(job["needs"], ["runtime-release", "r-release"])
+        self.assertEqual(job["permissions"], {"contents": "write"})
+        cases = (
+            ("push", "refs/tags/v1.0.0", "success", "skipped", True),
+            ("push", "refs/tags/v1.0.0", "failure", "skipped", False),
+            ("push", "refs/tags/v1.0.0", "cancelled", "skipped", False),
+            ("push", "refs/tags/v1.0.0", "skipped", "success", False),
+            ("push", "refs/tags/r-v1.0.0.1", "skipped", "success", True),
+            ("push", "refs/tags/r-v1.0.0.1", "skipped", "failure", False),
+            ("push", "refs/tags/r-v1.0.0.1", "skipped", "cancelled", False),
+            ("push", "refs/tags/r-v1.0.0.1", "success", "skipped", False),
+            ("push", "refs/tags/npm-v1.0.0", "skipped", "skipped", False),
+            ("push", "refs/heads/main", "skipped", "skipped", False),
+            ("pull_request", "refs/pull/1/merge", "skipped", "skipped", False),
+            ("workflow_dispatch", "refs/heads/main", "skipped", "skipped", False),
+        )
+        for event, ref, rt_res, r_res, expected in cases:
+            with self.subTest(event=event, ref=ref, rt=rt_res, r=r_res):
+                ctx = Context({
+                    "github.event_name": event,
+                    "github.ref": ref,
+                    "needs.runtime-release.result": rt_res,
+                    "needs.r-release.result": r_res,
+                })
+                self.assertEqual(expression(job["if"], ctx), expected)
 
     def test_publishers_download_promoted_artifacts_with_actions_read(self):
         for name in ("publish", "runtime-release", "npm-publish"):
