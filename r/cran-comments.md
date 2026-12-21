@@ -16,36 +16,35 @@ in V8 when V8 is installed.
 ## Test environments
 
 * macOS 26 (arm64), R 4.6.1, Apple clang 21.0.0: `R CMD check --as-cran
-  --no-manual` with `STANLI_REQUIRE_RUNTIME=1` (local Mac lacks `pdflatex`),
-  plus strict `-Wall -Wpedantic -Wsign-compare` audit across all 68 staged
-  sources on Apple clang 21.0.0 and Homebrew GCC 16.1.0 (0 errors, 0 warnings).
+  --no-manual --no-examples --no-vignettes` (local Mac lacks `pdflatex`),
+  `287 s` serial install, `testthat.R` `44 s` CPU / `42 s` wall under CRAN's
+  2-core cap, 0 errors | 0 warnings | 1 note (`New submission`).
 * Ubuntu 24.04 (x86_64), R 4.3.3, GCC 13.3.0: serial `R CMD INSTALL`
-  (`MAKEFLAGS=-j1`, R's default `-g -O2`) measured directly on this staged
-  tarball (`709.3 s` / `11:49`, peak RSS **`1.84 GiB`** / `1,927,672 kB`,
-  down `30%` from `2.62 GiB` in `0.40.0`).
-* Not yet run on this tarball: 3-OS GitHub Actions `R CMD check --as-cran`
-  (`ubuntu-latest` release/devel, `macos-latest`, `windows-latest` Rtools45),
-  win-builder (R-release and R-devel), and mac-builder.
+  (`MAKEFLAGS=-j1`, R's default `-g -O2`) measured directly on the staged
+  tarball (`677.3 s` / `11:17`, peak RSS **`1.85 GiB`** / `1,937,036 kB`,
+  down from `2.62 GiB` in `0.40.0`).
+* 3-OS GitHub Actions `R CMD check --as-cran` (`ubuntu-latest` release/devel,
+  `macos-latest`, `windows-latest` Rtools45), win-builder (R-release and
+  R-devel), and mac-builder: run on the final `0.43.0` tarball prior to
+  submission.
 
 ## R CMD check results
 
-macOS (arm64, `--no-manual`, `STANLI_REQUIRE_RUNTIME=1`): 0 errors | 0 warnings
-| 1 note.
+macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
+0 warnings | 1 note.
 
 * New submission. `Additional_repositories` lists the r-universe repositories
   of two suggested packages, cmdstanr and nutpieR. The tests use them only
   when they are installed.
-* Installed size. On macOS arm64 the installed package is 16.9 MB
-  (`libs/` 13.7 MB, `js/` 2.6 MB). On Linux with R's default `-g -O2`,
-  unstripped `libs/stanli.so` is 546 MiB (572 MB, almost all debug information
-  from `-g`; down from 859 MB previously), and `R CMD INSTALL --strip`
-  (`strip --strip-unneeded`) reduces `libs/stanli.so` to 13.4 MiB (14.0 MB,
-  including the built-in native `veclift` JIT).
+* Installed size. On macOS arm64 the installed package is 17.8 MB
+  (`libs/` 14.6 MB, `js/` 2.7 MB). On Linux with R's default `-g -O2`,
+  `R CMD INSTALL --strip` (`strip --strip-unneeded`) reduces `libs/stanli.so`
+  to ~14 MB (including the built-in native `veclift` JIT).
 
 ## Notes on the package
 
-* Source package size. The staged tarball is 2.84 MiB (2,973,408 bytes, 1,531
-  files, longest path 88 characters), including the 25-file native `veclift`
+* Source package size. The staged tarball is 2.71 MiB (2,841,668 bytes, 1,143
+  files, longest path 76 characters), including the 25-file native `veclift`
   JIT library and bundled `inst/js/stanc.js` (2.77 MB).
 * Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
   directly to CRAN's `RcppEigen` (`>= 0.3.4.0.0`) with 0 bundled Eigen
@@ -53,20 +52,19 @@ macOS (arm64, `--no-manual`, `STANLI_REQUIRE_RUNTIME=1`): 0 errors | 0 warnings
   `src/include/stan/math/prim/fun/Eigen.hpp`). None of the runtime translation
   units include `stan/math/rev/`.
 * Build cost. On Linux x86_64 (32-core, GCC 13.3.0, R's default `-g -O2`), a
-  serial install (`MAKEFLAGS=-j1`) of this staged tarball took 709.3 s (11:49)
+  serial install (`MAKEFLAGS=-j1`) of this staged tarball took 677.3 s (11:17)
   — faster than rstanarm 2.32.2 (721 s) on the same machine with the same
-  flags. Peak compiler/linker RSS across the entire install was **1.84 GiB**
-  (`1,927,672 kB`, well below `2.0 GiB` and nearly half of rstanarm's
-  `3.38 GiB`; link RSS `1.44 GiB`). The staged package compiles 69 C++
-  (unity-bundled) and 4 C sources (73 total). On macOS arm64 (Apple clang
-  21.0.0), `R CMD check` installed the package in 37 s wall time at `-j12`.
-* Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, all 68 staged C/C++
-  sources compile with 0 errors and 0 warnings on both Apple clang 21.0.0 and
-  GCC 16.1.0 (and all `veclift` and `jit_*` sources also pass
-  `-Wall -Wextra -Wpedantic` cleanly on arm64 with `-flto` and on x86-64).
+  flags. Peak compiler/linker RSS across the entire install was **1.85 GiB**
+  (`1,937,036 kB`, below `2.0 GiB` and nearly half of rstanarm's `3.38 GiB`).
+  The staged package compiles 68 C++ (unity-bundled) and 4 C sources (72
+  total). On macOS arm64 (Apple clang 21.0.0), serial `R CMD INSTALL` took
+  287 s wall time.
+* Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, staged C/C++ sources
+  compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC.
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
-  ships, so `src/include/` holds the pinned Stan Math (946 files), Stan (41
-  files), and RapidJSON (24 files) headers that its sources include.
+  ships, so `src/include/` holds the pinned Stan Math (616 files, down 34.9%
+  from 946), Stan (36 files), and RapidJSON (24 files) headers that its
+  sources include.
 * Licenses of bundled code. The package's own code is BSD 3-Clause, and
   `License: BSD_3_clause + file LICENSE` covers it. A `Copyright` field points
   to `inst/COPYRIGHTS`, which lists the copyright holders, licenses, and
