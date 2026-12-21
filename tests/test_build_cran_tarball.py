@@ -258,6 +258,16 @@ class DescriptionTest(unittest.TestCase):
         with self.assertRaises(cran.PackagingError):
             cran.cran_description(text)
 
+    def test_suggests_drops_promoted_imports_and_keeps_others(self):
+        text = (DESCRIPTION +
+                "Suggests: V8, RcppParallel (>= 5.0.0), StanHeaders (>= 2.0),\n"
+                "    testthat (>= 3.0.0)\n")
+        fields = dict(cran.read_dcf(cran.cran_description(text)))
+        self.assertIn("RcppParallel (>= 6.2.0)", fields["Imports"])
+        self.assertIn("StanHeaders (>= 2.32.5)", fields["Imports"])
+        suggests = [s.strip() for s in fields["Suggests"].replace("\n", " ").split(",")]
+        self.assertEqual(suggests, ["V8", "testthat (>= 3.0.0)"])
+
     def test_repository_description(self):
         text = (REPO / "r/DESCRIPTION").read_text()
         fields = dict(cran.read_dcf(cran.cran_description(text)))
