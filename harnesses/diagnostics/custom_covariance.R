@@ -2,7 +2,7 @@
 # Run from the repository root with a matching R package and STANLI_RUNTIME.
 library(stanli)
 cat("R ", as.character(getRversion()), "\nstanli ",
-    as.character(packageVersion("stanli")), "\nruntime ", stanli_build_id(),
+    as.character(packageVersion("stanli")), "\nruntime ", stanli_runtime_info()$build_id,
     "\n", sep = "")
 data_for <- function(n, invalid = 0L) {
   # Explicit dimension preserves vector shape at N=1 in Stan JSON.

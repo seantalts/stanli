@@ -234,9 +234,9 @@ test_that("fits from the other algorithms work as draws", {
   skip_without_runtime()
   model <- gaussian_model()
   fit <- pathfinder_model(model, seed = 51, draws = 200)
-  arr <- posterior::as_draws_array(fit)
+  arr <- stanli:::as_draws_array(fit)
   expect_identical(unname(dim(arr)), c(200L, 1L, 5L))
-  with_sampler <- posterior::as_draws_array(fit, include_sampler = TRUE)
+  with_sampler <- stanli:::as_draws_array(fit, include_sampler = TRUE)
   expect_identical(dimnames(with_sampler)[[3L]],
                    c("lp__", "lp_approx__", "path__", gaussian_columns))
   expect_identical(summary(fit)$variable, gaussian_columns)

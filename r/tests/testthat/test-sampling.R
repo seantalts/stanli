@@ -574,12 +574,12 @@ test_that("the draws array is posterior-shaped and keeps its names", {
   skip_without_runtime()
   fit <- sample_model(es_model(), chains = 2, seed = 4, warmup = 200,
                       samples = 200, refresh = 0)
-  a <- posterior::as_draws_array(fit)
+  a <- stanli:::as_draws_array(fit)
   # The dims carry names (iteration, chain, variable), which is what
   # posterior expects, so compare the values rather than the vector.
   expect_equal(unname(dim(a)[1:2]), c(200L, 2L))
   expect_true("mu" %in% dimnames(a)[[3]])
-  b <- posterior::as_draws_array(fit, include_sampler = TRUE)
+  b <- stanli:::as_draws_array(fit, include_sampler = TRUE)
   expect_true(all(c("lp__", "divergent__", "mu") %in% dimnames(b)[[3]]))
 })
 

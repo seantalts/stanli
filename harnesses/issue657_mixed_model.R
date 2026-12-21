@@ -150,7 +150,7 @@ for (j in subjects) {
                 j, n, prep_s, stats::median(warm)))
 }
 write_json(list(issue = 657L, surrogate = TRUE,
-                 build_id = stanli::stanli_build_id(),
+                 build_id = stanli::stanli_runtime_info()$build_id,
                  runtime = Sys.getenv("STANLI_RUNTIME"),
                  r = R.version.string, compilation_s = compile_s,
                  results = results), file.path(out, "stanli.json"))
