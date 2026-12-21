@@ -2861,26 +2861,25 @@ void test_transformed_data_seed() {
   stanli_model_free(gq_only);
 
   // Static MIR check matches transformed data without building the model.
-  expect_true("mir_has_transformed_data_rng direct td",
-              stanli_mir_has_transformed_data_rng(mir.c_str(), err,
-                                                  sizeof err) == 1);
-  expect_true("mir_has_transformed_data_rng gq-only",
-              stanli_mir_has_transformed_data_rng(gq.c_str(), err,
-                                                  sizeof err) == 0);
+  expect_true(
+      "mir_has_transformed_data_rng direct td",
+      stanli_mir_has_transformed_data_rng(mir.c_str(), err, sizeof err) == 1);
+  expect_true(
+      "mir_has_transformed_data_rng gq-only",
+      stanli_mir_has_transformed_data_rng(gq.c_str(), err, sizeof err) == 0);
   err[0] = '\0';
-  expect_true("mir_has_transformed_data_rng null",
-              stanli_mir_has_transformed_data_rng(nullptr, err, sizeof err) ==
-                      -1 &&
-                  err[0] != '\0');
+  expect_true(
+      "mir_has_transformed_data_rng null",
+      stanli_mir_has_transformed_data_rng(nullptr, err, sizeof err) == -1 &&
+          err[0] != '\0');
   err[0] = '\0';
-  expect_true("mir_has_transformed_data_rng invalid",
-              stanli_mir_has_transformed_data_rng("(bad)", err, sizeof err) ==
-                      -1 &&
-                  err[0] != '\0');
+  expect_true(
+      "mir_has_transformed_data_rng invalid",
+      stanli_mir_has_transformed_data_rng("(bad)", err, sizeof err) == -1 &&
+          err[0] != '\0');
   if (stanli_has_embedded_stanc()) {
     const auto mir_of = [&](const char* src) {
-      char* m =
-          stanli_stan_to_mir_with_opts(src, nullptr, 0, err, sizeof err);
+      char* m = stanli_stan_to_mir_with_opts(src, nullptr, 0, err, sizeof err);
       std::string s = m ? m : "";
       stanli_string_free(m);
       return s;
@@ -2895,9 +2894,8 @@ void test_transformed_data_seed() {
       model { x ~ normal(z, 1); }
     )");
     expect_true("mir_has_transformed_data_rng transitive udf",
-                !udf_mir.empty() &&
-                    stanli_mir_has_transformed_data_rng(udf_mir.c_str(), err,
-                                                        sizeof err) == 1);
+                !udf_mir.empty() && stanli_mir_has_transformed_data_rng(
+                                        udf_mir.c_str(), err, sizeof err) == 1);
     const std::string void_udf_mir = mir_of(R"(
       functions {
         void log_draw_rng() { print(normal_rng(0, 1)); }
@@ -2919,9 +2917,8 @@ void test_transformed_data_seed() {
       generated quantities { real y = helper_rng(); }
     )");
     expect_true("mir_has_transformed_data_rng unused udf in gq",
-                !det_mir.empty() &&
-                    stanli_mir_has_transformed_data_rng(det_mir.c_str(), err,
-                                                        sizeof err) == 0);
+                !det_mir.empty() && stanli_mir_has_transformed_data_rng(
+                                        det_mir.c_str(), err, sizeof err) == 0);
   }
 }
 

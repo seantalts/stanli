@@ -936,12 +936,13 @@ SEXP stanli_r_transformed_data_rng(SEXP m) {
 
 SEXP stanli_r_mir_has_transformed_data_rng(SEXP mir) {
   require_loaded();
-  if (TYPEOF(mir) != STRSXP || LENGTH(mir) != 1 || STRING_ELT(mir, 0) == NA_STRING)
+  if (TYPEOF(mir) != STRSXP || LENGTH(mir) != 1 ||
+      STRING_ELT(mir, 0) == NA_STRING)
     error("mir must be a single string");
   char err[8192];
   err[0] = '\0';
-  const int found = p_mir_has_transformed_data_rng(
-      CHAR(STRING_ELT(mir, 0)), err, sizeof err);
+  const int found =
+      p_mir_has_transformed_data_rng(CHAR(STRING_ELT(mir, 0)), err, sizeof err);
   if (found < 0) error("%s", err[0] ? err : "stanli: invalid MIR");
   return ScalarLogical(found != 0);
 }

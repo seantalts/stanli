@@ -3868,9 +3868,8 @@ int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
         if (s->fn_lib == stanli::mir::Expr::Lib::UserDefined)
           enqueue_user_fn(s->fn_name, s->fn_overload);
       }
-      stanli::mir::for_each_expr(*s, [&](const stanli::mir::Expr& e) {
-        exprs.push_back(&e);
-      });
+      stanli::mir::for_each_expr(
+          *s, [&](const stanli::mir::Expr& e) { exprs.push_back(&e); });
       while (!exprs.empty()) {
         const stanli::mir::Expr* e = exprs.back();
         exprs.pop_back();
