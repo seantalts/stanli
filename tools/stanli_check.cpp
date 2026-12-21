@@ -441,6 +441,9 @@ int main(int argc, char** argv) {
     stanli::DataMap data = stanli::DataMap::from_json_file(argv[2]);
     stage = "model";
     stanli::CompileOptions compile_options;
+    // Keep outline_parfor enabled (the CompileOptions default) so
+    // check_jit_bits and verify_refs continue to test outlined OP_PAR_FOR
+    // child programs alongside inline loops.
     if (!dump_stages.empty() || !dump_dir.empty()) {
       compile_options.dump_passes = dump_dir.empty() ? "-" : dump_dir;
       compile_options.dump_stages = dump_stages;

@@ -36,5 +36,8 @@ if (nzchar(lib)) {
 }
 # On Linux this prints nothing: RcppParallel's .onLoad loads its libtbb with
 # local = FALSE, and NAMESPACE imports RcppParallel, so TBB's symbols are
-# global before R loads stanli.so.
-RcppParallel::RcppParallelLibs()
+# global before R loads stanli.so. Emscripten (webR) builds single-threaded
+# without TBB (configure undefines STAN_THREADS).
+if (!grepl("emscripten", R.version[["os"]], fixed = TRUE)) {
+  RcppParallel::RcppParallelLibs()
+}

@@ -6,7 +6,8 @@
 #' @param model_code Stan program source.
 #' @param data Named list of model data.
 #' @param chains Number of chains.
-#' @param parallel_chains Maximum concurrent chains.
+#' @param parallel_chains Maximum concurrent chains. Defaults to all chains, or
+#'   at most 2 when `_R_CHECK_LIMIT_CORES_` is set.
 #' @param threads_per_chain Threads per chain for eligible native `reduce_sum`
 #'   calls. The model is built for this count; see [stanli_model()]. Defaults
 #'   to 1.
@@ -46,7 +47,7 @@
 #'   models and unconstrained initial values can be
 #'   used through [sample_model()] followed by [as_cstanfit()].
 #' @export
-sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains = chains,
+sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains = NULL,
                          iter_warmup = 1000, iter_sampling = 1000, seed = NULL,
                          init = NULL, adapt_delta = 0.8, max_treedepth = 10,
                          thin = 1, save_warmup = FALSE, refresh = 100,
@@ -68,7 +69,7 @@ sample_cstan <- function(model_code, data = list(), chains = 4, parallel_chains 
 # model compiles once and its #include files are read once. A test checks
 # that the two signatures agree.
 sample_cstan_impl <- function(model_code, data = list(), chains = 4,
-                              parallel_chains = chains,
+                              parallel_chains = NULL,
                               iter_warmup = 1000, iter_sampling = 1000,
                               seed = NULL, init = NULL, adapt_delta = 0.8,
                               max_treedepth = 10, thin = 1, save_warmup = FALSE,
@@ -81,8 +82,10 @@ sample_cstan_impl <- function(model_code, data = list(), chains = 4,
                               show_messages = TRUE, ..., mir_cache = NULL) {
   if (length(list(...))) stop("unsupported sample_cstan arguments: ",
                              paste(names(list(...)), collapse = ", "), call. = FALSE)
-  for (name in c("chains", "parallel_chains", "threads_per_chain", "iter_sampling", "max_treedepth", "thin"))
+  for (name in c("chains", "threads_per_chain", "iter_sampling", "max_treedepth", "thin"))
     check_integer(get(name), name, min = 1L)
+  if (!is.null(parallel_chains))
+    check_integer(parallel_chains, "parallel_chains", min = 1L)
   check_integer(iter_warmup, "iter_warmup", min = 0L)
   check_integer(refresh, "refresh", min = 0L)
   check_flag(save_warmup, "save_warmup")
@@ -128,7 +131,12 @@ sample_cstan_impl <- function(model_code, data = list(), chains = 4,
       per_chain_msg = "init must supply one named list per chain",
       list_msg = "init must supply a named list of parameters")
   }
-  as_cstanfit(sample_model(model, chains = chains, parallel_chains = min(chains, parallel_chains),
+  resolved_parallel <- if (is.null(parallel_chains)) {
+    default_parallel_chains(chains)
+  } else {
+    min(chains, parallel_chains)
+  }
+  as_cstanfit(sample_model(model, chains = chains, parallel_chains = resolved_parallel,
     warmup = iter_warmup, samples = iter_sampling, seed = seed, init = unconstrained,
     delta = adapt_delta, max_depth = max_treedepth, thin = thin, save_warmup = save_warmup,
     refresh = refresh, init_radius = init_radius, pathfinder_init = pathfinder_init,

@@ -27,16 +27,60 @@
 #ifndef STANLI_KERNELS_WIENER_MATH_HPP
 #define STANLI_KERNELS_WIENER_MATH_HPP
 
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/as_value_column_array_or_scalar.hpp>
+#include <stan/math/prim/fun/ceil.hpp>
+#include <stan/math/prim/fun/constants.hpp>
+#include <stan/math/prim/fun/cos.hpp>
+#include <stan/math/prim/fun/eval.hpp>
+#include <stan/math/prim/fun/exp.hpp>
+#include <stan/math/prim/fun/fabs.hpp>
+#include <stan/math/prim/fun/floor.hpp>
+#include <stan/math/prim/fun/fmax.hpp>
+#include <stan/math/prim/fun/fmin.hpp>
+#include <stan/math/prim/fun/inv.hpp>
+#include <stan/math/prim/fun/inv_Phi.hpp>
+#include <stan/math/prim/fun/is_inf.hpp>
+#include <stan/math/prim/fun/log.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/log1p.hpp>
+#include <stan/math/prim/fun/log1p_exp.hpp>
+#include <stan/math/prim/fun/log_diff_exp.hpp>
+#include <stan/math/prim/fun/log_sum_exp.hpp>
+#include <stan/math/prim/fun/max_size.hpp>
+#include <stan/math/prim/fun/scalar_seq_view.hpp>
+#include <stan/math/prim/fun/sign.hpp>
+#include <stan/math/prim/fun/sin.hpp>
+#include <stan/math/prim/fun/sqrt.hpp>
+#include <stan/math/prim/fun/square.hpp>
+#include <stan/math/prim/fun/to_ref.hpp>
+#include <stan/math/prim/fun/value_of_rec.hpp>
 #include <stan/math/prim/functor/hcubature.hpp>
+#include <stan/math/prim/functor/partials_propagator.hpp>
 // Stan Math's wiener4 headers call these without including them.
 #include <stan/math/prim/prob/std_normal_lcdf.hpp>
 #include <stan/math/prim/prob/std_normal_lpdf.hpp>
+// wiener5_lpdf.hpp and wiener_full_lpdf.hpp include the
+// <stan/math/prim/fun.hpp> umbrella even though they only use the scalar/matrix
+// headers included above. Guard it out so unity_matrix_gp.cpp avoids parsing
+// hundreds of unrelated special-function headers.
+#ifdef STAN_MATH_PRIM_FUN_HPP
 #include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener5_lpdf.hpp>
 #include <stan/math/prim/prob/wiener_full_lccdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener_full_lcdf_unnorm.hpp>
 #include <stan/math/prim/prob/wiener_full_lpdf.hpp>
+#else
+#define STAN_MATH_PRIM_FUN_HPP
+#include <stan/math/prim/prob/wiener4_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener4_lcdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener5_lpdf.hpp>
+#include <stan/math/prim/prob/wiener_full_lccdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener_full_lcdf_unnorm.hpp>
+#include <stan/math/prim/prob/wiener_full_lpdf.hpp>
+#undef STAN_MATH_PRIM_FUN_HPP
+#endif
 
 #include <algorithm>
 #include <cmath>

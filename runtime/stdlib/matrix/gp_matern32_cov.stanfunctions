@@ -1,0 +1,57 @@
+// Cross gp_matern32_cov(x1, x2, sigma, length_scale), after Stan Math's
+// prim/fun/gp_matern32_cov.hpp. Square forms stay on OP_GP_COV
+// (runtime/kernels/matrix_gp.cpp).
+
+matrix gp_matern32_cov(array[] real x1, array[] real x2, real sigma,
+                       real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_not_nan_gp_real("gp_matern32_cov", "x1", x1);
+  check_not_nan_gp_real("gp_matern32_cov", "x2", x2);
+  check_positive_finite("gp_matern32_cov", "magnitude", sigma);
+  check_positive_finite("gp_matern32_cov", "length scale", length_scale);
+  check_finite_gp_real("distance", "x1", x1);
+  check_finite_gp_real("distance", "x2", x2);
+  real sigma_sq = square(sigma);
+  real root_3_inv_l = sqrt(3.0) / length_scale;
+  matrix[n1, n2] r = root_3_inv_l * sqrt(gp_sq_dist_real_cross(x1, x2));
+  return sigma_sq * (1.0 + r) .* exp(-r);
+}
+
+matrix gp_matern32_cov(array[] vector x1, array[] vector x2, real sigma,
+                       real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_gp_row_sizes_cross("gp_matern32_cov", x1, x2);
+  check_not_nan_gp_vec("gp_matern32_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_matern32_cov", "x2", x2);
+  check_positive_finite("gp_matern32_cov", "magnitude", sigma);
+  check_positive_finite("gp_matern32_cov", "length scale", length_scale);
+  real sigma_sq = square(sigma);
+  real root_3_inv_l = sqrt(3.0) / length_scale;
+  matrix[n1, n2] r = root_3_inv_l * sqrt(gp_sq_dist_vec_cross(x1, x2));
+  return sigma_sq * (1.0 + r) .* exp(-r);
+}
+
+matrix gp_matern32_cov(array[] vector x1, array[] vector x2, real sigma,
+                       array[] real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  // Stan Math's prim/fun/gp_matern32_cov.hpp spells this name with an
+  // underscore in the cross ARD overload.
+  check_not_nan_gp_vec("gp_matern_32_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_matern_32_cov", "x2", x2);
+  check_positive_finite("gp_matern_32_cov", "magnitude", sigma);
+  check_positive_finite_gp_array("gp_matern_32_cov", "length scale",
+                                 length_scale);
+  int l_size = size(length_scale);
+  check_gp_row_sizes_ard("gp_matern_32_cov", "x1's row", x1, l_size);
+  check_gp_row_sizes_ard("gp_matern_32_cov", "x2's row", x2, l_size);
+  real sigma_sq = square(sigma);
+  matrix[n1, n2] r = sqrt(3.0) * sqrt(gp_sq_dist_ard_cross(x1, x2,
+                                                           length_scale));
+  return sigma_sq * (1.0 + r) .* exp(-r);
+}

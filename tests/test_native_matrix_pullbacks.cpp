@@ -2096,12 +2096,6 @@ int main(int argc, char** argv) {
           gp(n, d, mask, variant, false);
           gp(n, d, mask, variant, true);
         }
-  for (int n : {0, 1, 5, 12})
-    for (int d : {1, 3})
-      for (int mask : {0, 1, 2, 4, 6, 7, 16, 17, 18, 20, 22, 23}) {
-        gp(n, d, mask, stanli::kGpPeriodic, false);
-        gp(n, d, mask, stanli::kGpPeriodic, true);
-      }
   for (auto family : {stanli::kGpExpQuad, stanli::kGpMatern32,
                       stanli::kGpMatern52, stanli::kGpExponential}) {
     for (int n : {0, 1, 5, 12})
@@ -2110,10 +2104,10 @@ int main(int argc, char** argv) {
           gp_per_dimension(n, d, active, family, (active & 8) != 0);
     gp_per_dimension_count(family);
   }
-  for (auto variant : {stanli::kGpMatern32, stanli::kGpMatern52,
-                       stanli::kGpExponential, stanli::kGpPeriodic})
+  for (auto variant :
+       {stanli::kGpMatern32, stanli::kGpMatern52, stanli::kGpExponential})
     for (int n : {1, 7, 30})
-      for (int active : {0, 2, 4, 6, 7, 8, 14, 15, 22, 24, 30, 31})
+      for (int active : {0, 2, 4, 6, 7})
         gp(n, 2, active, variant, false, .7, 1.3, .7, true);
   gp(4, 2, 7, stanli::kGpExpQuad, false, 1e-110);
   gp(4, 2, 7, stanli::kGpExpQuad, false, 1e110);

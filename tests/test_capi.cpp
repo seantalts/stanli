@@ -2973,26 +2973,68 @@ void test_threads_per_chain_auto() {
     return !a.empty() && a.size() == b.size() &&
            std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
   };
-  expect_true("auto threads: draws byte-identical to threads_per_chain 1",
-              same(auto_draws, one_draws));
   expect_true("auto threads: opts_init default is auto",
               same(default_draws, auto_draws));
-  expect_true("auto threads: STAN_NUM_THREADS=1 draws byte-identical",
-              same(pinned_draws, one_draws));
-  expect_true("auto threads: sequential chains draws byte-identical",
-              same(sequential_draws, one_draws));
+  expect_true("auto threads: STAN_NUM_THREADS=1 draws byte-identical to auto",
+              same(pinned_draws, auto_draws));
+  expect_true("auto threads: sequential chains draws byte-identical to auto",
+              same(sequential_draws, auto_draws));
+  const auto no_parfor = [](const Counts& c) {
+    return c.team == 0 && c.auto_probe == 0 && c.auto_declined == 0 &&
+           c.serial == 0;
+  };
   const auto quiet = [](const Counts& c) {
     return c.team == 0 && c.auto_probe == 0 && c.auto_declined == 0 &&
            c.serial > 0;
   };
   expect_true(
-      "auto threads: threads_per_chain 1 never times the loop or "
-      "starts a team",
-      quiet(one_delta));
+      "auto threads: pinned threads_per_chain 1 skips OP_PAR_FOR outlining",
+      no_parfor(one_delta));
   expect_true(
       "auto threads: STAN_NUM_THREADS=1 never times the loop or "
       "starts a team",
       quiet(pinned_delta));
+  // Pinned threads_per_chain=1 (inline) agrees tightly with auto (outlined)
+  // on lp and grad; auto and threads_per_chain=2 match bit-for-bit.
+  {
+    const auto eval_grad = [&](int tpc, double* lp, std::vector<double>* grad) {
+      char err[8192]{};
+      stanli_model_opts mopts;
+      stanli_model_opts_init(&mopts);
+      mopts.threads_per_chain = tpc;
+      stanli_model* m = stanli_model_new_from_stan_with_opts(
+          code, data.c_str(), &mopts, err, sizeof err);
+      expect_true(std::string("auto threads grad model compiles: ") + err,
+                  m != nullptr);
+      if (!m) return;
+      const int n = stanli_n_unconstrained(m);
+      std::vector<double> q((size_t)n, 0.15);
+      grad->assign((size_t)n, 0.0);
+      const int rc = stanli_grad(m, q.data(), lp, grad->data());
+      expect_true("auto threads grad succeeds", rc == 0);
+      stanli_model_free(m);
+    };
+    double lp_auto = 0.0, lp_one = 0.0;
+    std::vector<double> grad_auto, grad_one;
+    eval_grad(STANLI_THREADS_PER_CHAIN_AUTO, &lp_auto, &grad_auto);
+    eval_grad(1, &lp_one, &grad_one);
+    bool close =
+        grad_auto.size() == grad_one.size() &&
+        std::fabs(lp_auto - lp_one) <= 1e-12 * (1.0 + std::fabs(lp_auto));
+    for (size_t i = 0; close && i < grad_auto.size(); ++i)
+      close = std::fabs(grad_auto[i] - grad_one[i]) <=
+              1e-12 * (1.0 + std::fabs(grad_auto[i]));
+    expect_true("auto threads: tpc=1 lp/grad agrees with auto within 1e-12",
+                close);
+    if (stanli_thread_safe()) {
+      double lp_two = 0.0;
+      std::vector<double> grad_two;
+      eval_grad(2, &lp_two, &grad_two);
+      expect_true("auto threads: tpc=2 lp/grad byte-identical to auto",
+                  std::memcmp(&lp_auto, &lp_two, sizeof(double)) == 0 &&
+                      same(grad_auto, grad_two));
+    }
+  }
   if (stanli_thread_safe()) {
     // A chain that gets spare cores times its loop: kParForAutoProbes (2)
     // runs of generated code at least, and at most kParForAutoMaxProbes (16)

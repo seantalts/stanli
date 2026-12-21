@@ -2,7 +2,7 @@ Package: stanli
 Type: Package
 Title: Stan Language Interpreter
 Version: 0.42.0
-Authors@R: person("Sean", "Talts", email = "xitrium@gmail.com",
+Authors@R: person("Sean", "Talts", email = "sean.talts@gmail.com",
                   role = c("aut", "cre"))
 Description: Compile and sample 'Stan' models without a C++ toolchain.
     The 'stanc3' compiler parses a model, and once data are bound the
@@ -15,8 +15,12 @@ Description: Compile and sample 'Stan' models without a C++ toolchain.
     No-U-Turn sampler with 'CmdStan' adaptation and its diagnostics
     (rank-normalized split R-hat, bulk and tail effective sample size,
     E-BFMI), L-BFGS optimization, Laplace approximation, variational
-    inference and 'Pathfinder'. The runtime library is downloaded on first
-    use rather than bundled; see stanli_install(). The bundled
+    inference and 'Pathfinder'. Methods follow 'Stan' as described in
+    Carpenter et al. (2017) <doi:10.18637/jss.v076.i01>, the No-U-Turn
+    sampler of Hoffman and Gelman (2014)
+    <doi:10.48550/arXiv.1111.4246>, and 'Pathfinder' of Zhang et al.
+    (2022) <doi:10.48550/arXiv.2108.03782>. The runtime library is
+    downloaded on first use rather than bundled; see stanli_install(). The bundled
     'inst/js/stanc.js' is the 'stanc3' compiler, built from its 'OCaml'
     source with 'js_of_ocaml'; inst/js/stanc.js.src records the 'stanc3'
     source revision and the toolchain that built it.
@@ -28,7 +32,7 @@ Depends: R (>= 4.0)
 Imports: utils, tools, methods, stats, jsonlite, QuickJSR (>= 1.8.1)
 Suggests: V8, posterior, bayesplot, loo, rstantools, tidybayes,
     callr, rstan, cmdstanr, shinystan, brms, nutpieR (>= 1.9.0), bridgesampling,
-    coda, Matrix, testthat (>= 3.0.0)
+    coda, Matrix, RcppParallel, testthat (>= 3.0.0)
 Additional_repositories: https://stan-dev.r-universe.dev,
     https://andytimm.r-universe.dev
 NeedsCompilation: yes

@@ -32,7 +32,8 @@
 #include <stan/math/prim/prob/frechet_rng.hpp>
 #include <stan/math/prim/prob/gamma_rng.hpp>
 #include <stan/math/prim/prob/gumbel_rng.hpp>
-#include <stan/math/prim/prob/hmm_latent_rng.hpp>
+#include <boost/random/discrete_distribution.hpp>
+#include <stan/math/prim/err/hmm_check.hpp>
 #include <stan/math/prim/prob/hypergeometric_rng.hpp>
 #include <stan/math/prim/prob/inv_chi_square_rng.hpp>
 #include <stan/math/prim/prob/inv_gamma_rng.hpp>
@@ -622,12 +623,42 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
     case LibraryRng::HmmLatent: {
       // Stan Math reads the first column of log_omegas, which may be empty.
       // Its own checks come first, so they keep their messages.
+      // Local copy of stan::math::hmm_latent_rng: the upstream header includes
+      // <boost/random.hpp> solely for boost::random::discrete_distribution.
       const Eigen::MatrixXd log_omegas = rng_matrix(a[0]);
       const Eigen::MatrixXd Gamma = rng_matrix(a[1]);
       const Eigen::VectorXd rho = rng_vector(a[2]);
       m::hmm_check(log_omegas, Gamma, rho, "hmm_latent_rng");
       m::check_nonzero_size("hmm_latent_rng", "log_omegas", log_omegas);
-      return rng_result(m::hmm_latent_rng(log_omegas, Gamma, rho, g));
+      const int n_states = static_cast<int>(log_omegas.rows());
+      const int n_transitions = static_cast<int>(log_omegas.cols()) - 1;
+      const Eigen::MatrixXd omegas = log_omegas.array().exp();
+      Eigen::MatrixXd alphas(n_states, n_transitions + 1);
+      alphas.col(0) = omegas.col(0).cwiseProduct(rho);
+      alphas.col(0) /= alphas.col(0).maxCoeff();
+      for (int n = 0; n < n_transitions; ++n) {
+        alphas.col(n + 1) =
+            omegas.col(n + 1).cwiseProduct(Gamma.transpose() * alphas.col(n));
+        alphas.col(n + 1) /= alphas.col(n + 1).maxCoeff();
+      }
+      Eigen::VectorXd beta = Eigen::VectorXd::Ones(n_states);
+      std::vector<int> hidden_states(static_cast<size_t>(n_transitions) + 1);
+      std::vector<double> probs(static_cast<size_t>(n_states));
+      Eigen::Map<Eigen::VectorXd> probs_vec(probs.data(), n_states);
+      probs_vec = alphas.col(n_transitions) / alphas.col(n_transitions).sum();
+      boost::random::discrete_distribution<> cat_last(probs);
+      hidden_states[n_transitions] = cat_last(g) + stan::error_index::value;
+      for (int n = n_transitions; n-- > 0;) {
+        const int last_hs = hidden_states[n + 1] - stan::error_index::value;
+        probs_vec = alphas.col(n).cwiseProduct(Gamma.col(last_hs)) *
+                    beta(last_hs) * omegas(last_hs, n + 1);
+        probs_vec /= probs_vec.sum();
+        boost::random::discrete_distribution<> cat_hidden(probs);
+        hidden_states[n] = cat_hidden(g) + stan::error_index::value;
+        beta = Gamma * (omegas.col(n + 1).cwiseProduct(beta));
+        beta /= beta.maxCoeff();
+      }
+      return rng_result(hidden_states);
     }
     case LibraryRng::MultiStudentT:
       if (a[1].rows != 0)

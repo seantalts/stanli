@@ -1,0 +1,51 @@
+// Cross gp_exponential_cov(x1, x2, sigma, length_scale), after Stan Math's
+// prim/fun/gp_exponential_cov.hpp. Square forms stay on OP_GP_COV
+// (runtime/kernels/matrix_gp.cpp).
+
+matrix gp_exponential_cov(array[] real x1, array[] real x2, real sigma,
+                          real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_not_nan_gp_real("gp_exponential_cov", "x1", x1);
+  check_not_nan_gp_real("gp_exponential_cov", "x2", x2);
+  check_positive_finite("gp_exponential_cov", "magnitude", sigma);
+  check_positive_finite("gp_exponential_cov", "length scale", length_scale);
+  check_finite_gp_real("distance", "x1", x1);
+  check_finite_gp_real("distance", "x2", x2);
+  real sigma_sq = square(sigma);
+  real neg_inv_l = -1.0 / length_scale;
+  return sigma_sq * exp(neg_inv_l * sqrt(gp_sq_dist_real_cross(x1, x2)));
+}
+
+matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma,
+                          real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_gp_row_sizes_cross("gp_exponential_cov", x1, x2);
+  check_not_nan_gp_vec("gp_exponential_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_exponential_cov", "x2", x2);
+  check_positive_finite("gp_exponential_cov", "magnitude", sigma);
+  check_positive_finite("gp_exponential_cov", "length scale", length_scale);
+  real sigma_sq = square(sigma);
+  real neg_inv_l = -1.0 / length_scale;
+  return sigma_sq * exp(neg_inv_l * sqrt(gp_sq_dist_vec_cross(x1, x2)));
+}
+
+matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma,
+                          array[] real length_scale) {
+  int n1 = size(x1);
+  int n2 = size(x2);
+  if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
+  check_not_nan_gp_vec("gp_exponential_cov", "x1", x1);
+  check_not_nan_gp_vec("gp_exponential_cov", "x2", x2);
+  check_positive_finite("gp_exponential_cov", "magnitude", sigma);
+  check_positive_finite_gp_array("gp_exponential_cov", "length scale",
+                                 length_scale);
+  int l_size = size(length_scale);
+  check_gp_row_sizes_ard("gp_exponential_cov", "x1's row", x1, l_size);
+  check_gp_row_sizes_ard("gp_exponential_cov", "x2's row", x2, l_size);
+  real sigma_sq = square(sigma);
+  return sigma_sq * exp(-sqrt(gp_sq_dist_ard_cross(x1, x2, length_scale)));
+}

@@ -451,15 +451,19 @@ class Model:
     splits the sum differently, which can change floating-point rounding and
     so the NUTS draws.
 
-    ``threads_per_chain="auto"`` (or 0) builds the model as for 1, then lets
-    ``sample`` give each chain spare cores for the model's long outlined
-    loops, as C's ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli`` do by
-    default. A chain gets them only when the build has threads, the model
-    has such a loop, ``STAN_NUM_THREADS`` is not set, and the chains running
-    at once in the process are fewer than the performance cores. A loop
-    uses them only after timing its first runs at 200 microseconds or more.
-    The draws are the same bits as with 1. The default, 1, keeps every
-    chain on one thread, which suits several processes sharing a machine.
+    ``threads_per_chain="auto"`` (or 0) builds with automatic loop outlining
+    enabled and one thread, then lets ``sample`` give each chain spare cores
+    for the model's long outlined loops, as C's
+    ``STANLI_THREADS_PER_CHAIN_AUTO`` and ``stanli`` do by default. A chain
+    gets them only when the build has threads, the model has such a loop,
+    ``STAN_NUM_THREADS`` is not set, and the chains running at once in the
+    process are fewer than the performance cores. A loop uses them only after
+    timing its first runs at 50 microseconds or more. Draws are bit-identical
+    across ``"auto"`` and all ``threads_per_chain > 1`` (whether or not spare
+    cores are used). The default, 1, keeps every chain on one thread and skips
+    automatic loop outlining so loops run inline (agreeing to floating-point
+    tolerance on log density and gradients, though chaotic NUTS trajectories
+    can diverge), which suits several processes sharing a machine.
     ``model.threads_per_chain`` and ``fit.threads_per_chain`` then read
     ``"auto"``. See docs/within-chain-parallelism.md.
 

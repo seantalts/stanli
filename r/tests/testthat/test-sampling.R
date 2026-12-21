@@ -502,7 +502,8 @@ test_that("threads_per_chain on a model without reduce_sum is noted once", {
   m <- stanli_model(code = "parameters { real x; } model { x ~ normal(0, 1); }",
                     threads_per_chain = 2)
   run <- function(refresh)
-    paste(capture.output(sample_model(m, chains = 2, warmup = 50, samples = 50,
+    paste(capture.output(sample_model(m, chains = 2, parallel_chains = 1,
+                                      warmup = 50, samples = 50,
                                       refresh = refresh)), collapse = "\n")
   loud <- run(100)
   expect_equal(lengths(regmatches(loud, gregexpr(note, loud, fixed = TRUE))), 1L)
@@ -1329,4 +1330,89 @@ test_that("partial unconstrain treats omitted zero-size parameters as complete",
     stanli:::rstan_init(hopeless, list(x = 1.25), chains = 1, seed = 1),
     "No usable starting values in 1 attempt"
   )
+})
+
+test_that("_R_CHECK_LIMIT_CORES_ caps default parallel_chains to min(chains, 2L)", {
+  old <- Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = NA_character_)
+  on.exit(if (is.na(old)) Sys.unsetenv("_R_CHECK_LIMIT_CORES_") else
+    Sys.setenv("_R_CHECK_LIMIT_CORES_" = old), add = TRUE)
+
+  Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
+  expect_identical(stanli:::default_parallel_chains(1L), 1L)
+  expect_identical(stanli:::default_parallel_chains(4L), 4L)
+
+  Sys.setenv("_R_CHECK_LIMIT_CORES_" = "true")
+  expect_identical(stanli:::default_parallel_chains(1L), 1L)
+  expect_identical(stanli:::default_parallel_chains(2L), 2L)
+  expect_identical(stanli:::default_parallel_chains(4L), 2L)
+
+  captured <- NULL
+  testthat::local_mocked_bindings(
+    stanli_model = function(...) structure(list(n_unconstrained = 1L), class = "stanli_model"),
+    sample_model = function(..., parallel_chains) {
+      captured <<- parallel_chains
+      list(parallel_chains = parallel_chains)
+    },
+    as_cstanfit = identity,
+    .package = "stanli"
+  )
+
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  expect_identical(captured, 2L)
+
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }",
+               chains = 4, parallel_chains = 4)
+  expect_identical(captured, 4)
+
+  Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  expect_identical(captured, 4L)
+})
+
+test_that("sample_model() and sample_more() cap default parallel_chains under _R_CHECK_LIMIT_CORES_", {
+  old <- Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = NA_character_)
+  on.exit(if (is.na(old)) Sys.unsetenv("_R_CHECK_LIMIT_CORES_") else
+    Sys.setenv("_R_CHECK_LIMIT_CORES_" = old), add = TRUE)
+
+  real_check_integer <- stanli:::check_integer
+  captured_pc <- NULL
+  capture_parallel <- function(value, name, ...) {
+    if (identical(name, "parallel_chains")) {
+      captured_pc <<- value
+      stop("stop_after_parallel_chains", call. = FALSE)
+    }
+    real_check_integer(value, name, ...)
+  }
+  run_capture <- function(expr) {
+    captured_pc <<- NULL
+    expect_error(expr, "stop_after_parallel_chains")
+    captured_pc
+  }
+
+  model <- structure(list(threads_per_chain = 1L, n_unconstrained = 1L),
+                     class = "stanli_model")
+  fit <- structure(
+    list(chains = 4L, algorithm = "sampling", model = model,
+         resume = vector("list", 4L)),
+    class = "stanli_fit"
+  )
+
+  testthat::local_mocked_bindings(
+    load_runtime = function(...) invisible(NULL),
+    check_integer = capture_parallel,
+    .package = "stanli"
+  )
+
+  Sys.setenv("_R_CHECK_LIMIT_CORES_" = "true")
+  expect_identical(run_capture(sample_model(model, chains = 4, seed = 1L)), 2L)
+  expect_identical(
+    run_capture(sample_model(model, chains = 4, parallel_chains = 4, seed = 1L)),
+    4
+  )
+  expect_identical(run_capture(sample_more(fit)), 2L)
+  expect_identical(run_capture(sample_more(fit, parallel_chains = 4)), 4)
+
+  Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
+  expect_identical(run_capture(sample_model(model, chains = 4, seed = 1L)), 4L)
+  expect_identical(run_capture(sample_more(fit)), 4L)
 })

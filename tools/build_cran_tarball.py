@@ -114,6 +114,16 @@ KNOWN_UNSTAGED_INCLUDES = {
 ALWAYS_STAGED = ["runtime/kernels/fused_glm_tables.inc"]
 KNOWN_UNSTAGED_SUFFIXES: tuple[str, ...] = ()
 
+# Umbrella headers whose include guards runtime/src/pure_nuts.hpp and
+# runtime/kernels/wiener_math.hpp define before including upstream headers that
+# name them. The staged copy holds only the guard check so compilers skip the
+# file without pulling in hundreds of unused headers, and unstaged_includes()
+# does not report their skipped body.
+GUARDED_OUT_HEADERS = {
+    "include/stan/math/prim.hpp": "STAN_MATH_PRIM_HPP",
+    "include/stan/math/prim/fun.hpp": "STAN_MATH_PRIM_FUN_HPP",
+}
+
 # r/src/stanli_capi.h is a copy of the runtime's C API header, and
 # tools/check_r_capi_copy.sh keeps the two the same. The package stages the
 # runtime's copy as a header that includes r/src's, so the tarball holds the
@@ -564,6 +574,13 @@ def cran_description(text: str) -> str:
         if not any(re.match(package + r"\b", s) for s in imports):
             imports.append(f"{package} ({DEPENDENCY_VERSIONS[package]})")
     _set_field(fields, "Imports", ",\n    ".join(imports))
+    suggests = _get_field(fields, "Suggests")
+    if suggests is not None:
+        kept = [s.strip() for s in suggests.replace("\n", " ").split(",")
+                if s.strip() and not any(
+                    re.match(pkg + r"\b", s.strip())
+                    for pkg in ("RcppParallel", "StanHeaders"))]
+        _set_field(fields, "Suggests", ",\n    ".join(kept))
     _set_field(fields, "LinkingTo", ",\n    ".join(
         f"{p} ({DEPENDENCY_VERSIONS[p]})" for p in LINKING_TO))
 
@@ -592,6 +609,16 @@ def capi_forwarder() -> str:
     up = "../" * CAPI_HEADER.count("/")
     return (f"/* The runtime's C API. The package holds it once, in "
             f"src/{CAPI_COPY}. */\n#include \"{up}{CAPI_COPY}\"\n")
+
+
+def guarded_out_stub(dest: str, guard: str) -> str:
+    """The staged stub for a guarded-out upstream umbrella header."""
+    return (
+        f"/* Guarded out by stanli's runtime headers. */\n"
+        f"#ifndef {guard}\n"
+        f"#error \"{dest} is not staged in full in stanli\"\n"
+        f"#endif\n"
+    )
 
 
 def objects_value(cxx: list[str], c: list[str]) -> str:
@@ -658,6 +685,9 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
         out.parent.mkdir(parents=True, exist_ok=True)
         if dest == CAPI_HEADER:
             out.write_text(capi_forwarder())
+            continue
+        if dest in GUARDED_OUT_HEADERS:
+            out.write_text(guarded_out_stub(dest, GUARDED_OUT_HEADERS[dest]))
             continue
         shutil.copy2(src, out)
         text = out.read_text(errors="surrogateescape")

@@ -9,7 +9,7 @@ test_that("sample_cstan passes every argument on, including through wrappers", {
   got <- sample_cstan("code", chains = 3, refresh = 0)
   expect_identical(names(got), setdiff(names(formals(sample_cstan)), "..."))
   expect_identical(got[c("model_code", "chains", "parallel_chains", "refresh", "seed")],
-                   list(model_code = "code", chains = 3, parallel_chains = 3,
+                   list(model_code = "code", chains = 3, parallel_chains = NULL,
                         refresh = 0, seed = NULL))
   expect_null(got$mir_cache)
   # Arguments that arrive through another function's dots are evaluated

@@ -176,11 +176,39 @@ test_that("log_prob_batch() matches one evaluation per point, bit for bit", {
   q <- cbind(seq(-1.5, 1.5, length.out = 40), seq(-0.9, 0.9, length.out = 40))
   one <- vapply(seq_len(nrow(q)), function(i)
     .Call("stanli_r_log_prob", model$ptr, q[i, ]), numeric(1))
-  for (cores in c(1L, 2L, 4L, 64L))
+  for (cores in c(1L, 2L))
     expect_identical(log_prob_batch(model, q, cores = cores), one)
   expect_identical(log_prob_batch(model, q[3, ]), one[[3]])
   expect_identical(log_prob_batch(model, q[0, , drop = FALSE]), numeric(0))
   # Without the Jacobian the density drops log|ds/du| = u.
+  expect_equal(log_prob_batch(model, q, jacobian = FALSE, cores = 2L) + q[, 1],
+               one, tolerance = 1e-12)
+  bad <- q
+  bad[c(5, 9), 2] <- 2
+  expect_warning(lp <- log_prob_batch(model, bad, cores = 2L),
+                 "2 of 40 points.*point 5: x is too big")
+  expect_identical(lp[-c(5, 9)], one[-c(5, 9)])
+  expect_identical(lp[c(5, 9)], c(-Inf, -Inf))
+  expect_error(log_prob_batch(model, q[, 1]), "matrix with 2 columns")
+  expect_error(log_prob_batch(model, q, cores = 0), "cores")
+  expect_error(log_prob_batch(model, q, jacobian = NA), "jacobian")
+})
+
+test_that("log_prob_batch() matches one evaluation per point with >2 cores", {
+  skip_on_cran()
+  skip_without_runtime()
+  model <- stanli_model(code = "
+    parameters { real<lower=0> s; real x; }
+    model {
+      if (x > 1) reject(\"x is too big\");
+      target += exponential_lpdf(s | 1);
+      target += normal_lpdf(x | 0, 1);
+    }")
+  q <- cbind(seq(-1.5, 1.5, length.out = 40), seq(-0.9, 0.9, length.out = 40))
+  one <- vapply(seq_len(nrow(q)), function(i)
+    .Call("stanli_r_log_prob", model$ptr, q[i, ]), numeric(1))
+  for (cores in c(4L, 64L))
+    expect_identical(log_prob_batch(model, q, cores = cores), one)
   expect_equal(log_prob_batch(model, q, jacobian = FALSE, cores = 4L) + q[, 1],
                one, tolerance = 1e-12)
   bad <- q
@@ -189,9 +217,6 @@ test_that("log_prob_batch() matches one evaluation per point, bit for bit", {
                  "2 of 40 points.*point 5: x is too big")
   expect_identical(lp[-c(5, 9)], one[-c(5, 9)])
   expect_identical(lp[c(5, 9)], c(-Inf, -Inf))
-  expect_error(log_prob_batch(model, q[, 1]), "matrix with 2 columns")
-  expect_error(log_prob_batch(model, q, cores = 0), "cores")
-  expect_error(log_prob_batch(model, q, jacobian = NA), "jacobian")
 })
 
 test_that("bridge_sampler() never forks over a model that runs threads", {
@@ -235,8 +260,8 @@ test_that("bridge_sampler() on a model that runs threads uses native threads", {
       target += reduce_sum(part, y, 1000, mu);
     }", data = list(N = length(y), y = y), threads_per_chain = 2)
   expect_equal(model$reduce_sum_count, 1L)
-  fit <- sample_model(model, seed = 1, chains = 2, warmup = 200,
-                      samples = 200, refresh = 0)
+  fit <- sample_model(model, seed = 1, chains = 2, parallel_chains = 1,
+                      warmup = 200, samples = 200, refresh = 0)
   # bridgesampling must be asked for one core, and the points evaluated
   # ahead must be the ones that it asks for, in its order.
   seen_cores <- NULL
@@ -261,12 +286,16 @@ test_that("bridge_sampler() on a model that runs threads uses native threads", {
   serial <- bridgesampling::bridge_sampler(fit, silent = TRUE)
   expect_identical(seen_cores, 1L)
   expect_identical(c(hits, ahead), c(0L, 0L))
+  # Batch evaluation with cores > 1 spawns one threads_per_chain = 2 reduction
+  # team per evaluator (>= 4 threads total), so guard it under CRAN's 2-core cap.
+  skip_on_cran()
   set.seed(1)
   if (.Platform$OS.type == "unix") {
     expect_warning(threaded <- bridgesampling::bridge_sampler(
       fit, cores = 4, silent = TRUE), "does not fork")
   } else {
-    threaded <- bridgesampling::bridge_sampler(fit, cores = 4, silent = TRUE)
+    threaded <- bridgesampling::bridge_sampler(
+      fit, cores = 4, silent = TRUE)
   }
   expect_identical(seen_cores, 1L)
   expect_gt(ahead, 0L)

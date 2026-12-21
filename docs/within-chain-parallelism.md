@@ -3,8 +3,13 @@
 When you have more CPU cores than chains — or a single long chain — within-chain
 parallelism splits heavy log-density evaluations across multiple threads inside
 each chain. Every native build of stanli (`-DSTANLI_THREADS=ON`) produces
-**bit-identical draws for every thread count** (`threads_per_chain = 1, 2, 4,
-8, ...`).
+**bit-identical draws across `auto` and all `threads_per_chain > 1`**
+(`2, 4, 8, ...`). Explicitly pinned `threads_per_chain = 1` skips automatic
+`OP_PAR_FOR` outlining so loops run inline without child-program compilation
+or chunk copy/merge overhead, agreeing to floating-point tolerance on log
+density and gradients (sampling the same posterior, though chaotic NUTS
+trajectories can diverge). (Explicit `reduce_sum` stays bit-identical across
+all thread counts including `1`.)
 
 Most heavy loops parallelize **automatically** with no changes to your `.stan`
 file. The browser build always runs each chain on one thread.
@@ -141,7 +146,7 @@ calls in `generated quantities` stay serial.
 
 Within-chain gradient scaling on Mac ARM64 (Apple M3 Ultra, 24 performance
 cores, minimum of 21 interleaved rounds, **`bit_diff = 0`** across
-`threads_per_chain = 1, 2, 4, 8`):
+`threads_per_chain = 2, 4, 8` and `auto`; pinned `tpc=1` now skips outlining):
 
 | Model | Mechanism | 1T time | 8T time | 1T → 8T speedup | Time reduction |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -180,12 +185,15 @@ against CmdStan (see [benchmarks.md](benchmarks.md)): before adding threads,
   `parallel_blas` preserves bitwise identity. If chunks throw, in-flight chunks
   finish and the error from the lowest failing chunk index is rethrown.
 - **Spare cores on `auto`:** With `threads_per_chain` on auto, a chain builds
-  as single-threaded and only uses spare performance cores (up to 8 per chain,
-  respecting `STAN_NUM_THREADS`, CPU affinity masks, and Linux cgroup quotas)
-  when a model has an outlined `OP_PAR_FOR` loop whose measured single-thread
-  gradient time reaches at least 50 µs. Because auto changes only scheduling —
-  never the chunk partition — draws remain bit-identical to
-  `threads_per_chain = 1`.
+  with loop outlining enabled and only uses spare performance cores (up to 8
+  per chain, respecting `STAN_NUM_THREADS`, CPU affinity masks, and Linux cgroup
+  quotas) when a model has an outlined `OP_PAR_FOR` loop whose measured
+  single-thread gradient time reaches at least 50 µs. Because auto changes only
+  scheduling — never the chunk partition — draws remain bit-identical across
+  `auto` and all `threads_per_chain > 1`. Pinning `threads_per_chain = 1` skips
+  `OP_PAR_FOR` outlining so the loop runs inline with no child-program or chunk
+  copy/merge overhead (agreeing to floating-point tolerance on log density and
+  gradients; chaotic NUTS trajectories can diverge).
 - **Memory & messages:** Compile-time data is shared across chunks and chain
   clones; parameter-dependent inputs copy only each chunk's slice range, and
   each worker keeps reusable scratch buffers plus the caller's thread-scoped

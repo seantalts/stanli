@@ -8,7 +8,7 @@ sample_cstan(
   model_code,
   data = list(),
   chains = 4,
-  parallel_chains = chains,
+  parallel_chains = NULL,
   iter_warmup = 1000,
   iter_sampling = 1000,
   seed = NULL,
@@ -38,7 +38,8 @@ sample_cstan(
 
 \item{chains}{Number of chains.}
 
-\item{parallel_chains}{Maximum concurrent chains.}
+\item{parallel_chains}{Maximum concurrent chains. Defaults to all chains, or
+at most 2 when `_R_CHECK_LIMIT_CORES_` is set.}
 
 \item{iter_warmup, iter_sampling}{Iterations per chain before thinning.}
 

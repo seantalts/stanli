@@ -24,7 +24,14 @@
 #include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 
-#include <stan/math/prim/err.hpp>
+#include <stan/math/prim/err/check_finite.hpp>
+#include <stan/math/prim/err/check_less.hpp>
+#include <stan/math/prim/err/check_nonzero_size.hpp>
+#include <stan/math/prim/err/check_positive.hpp>
+#include <stan/math/prim/err/check_positive_finite.hpp>
+#include <stan/math/prim/err/check_size_match.hpp>
+#include <stan/math/prim/err/check_sorted.hpp>
+#include <stan/math/prim/err/check_flag_sundials.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 
 #include <cvodes/cvodes.h>

@@ -5,9 +5,8 @@
 #include <boost/accumulators/statistics/stats.hpp>
 #include <boost/accumulators/statistics/variance.hpp>
 #include <boost/math/distributions/normal.hpp>
-#include <stan/analyze/mcmc/autocovariance.hpp>
-#include <stan/analyze/mcmc/check_chains.hpp>
-#include <stan/analyze/mcmc/rhat.hpp>
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/autocorrelation.hpp>
 #include <stan/math/prim/fun/mean.hpp>
 #include <stan/math/prim/fun/quantile.hpp>
 #include <stan/math/prim/fun/variance.hpp>
@@ -29,6 +28,47 @@
 namespace stanli {
 
 namespace {
+
+// Local copies of stan::analyze::{is_finite_and_varies, rhat}: their upstream
+// headers include <stan/math/prim.hpp> solely for Eigen::MatrixXd.
+bool is_finite_and_varies(const Eigen::MatrixXd& chains) {
+  const size_t num_chains = chains.cols();
+  const size_t num_samples = chains.rows();
+  if (num_samples < 2) return false;
+  Eigen::VectorXd first_draws = Eigen::VectorXd::Zero(num_chains);
+  for (size_t i = 0; i < num_chains; ++i) {
+    first_draws(i) = chains.col(i)(0);
+    for (size_t j = 0; j < num_samples; ++j) {
+      if (!std::isfinite(chains.col(i)(j))) return false;
+    }
+    if (chains.col(i).isApproxToConstant(first_draws(i))) return false;
+  }
+  if (num_chains > 1 && first_draws.isApproxToConstant(first_draws(0))) {
+    return false;
+  }
+  return true;
+}
+
+double rhat(const Eigen::MatrixXd& chains) {
+  const Eigen::Index num_chains = chains.cols();
+  const Eigen::Index num_draws = chains.rows();
+  Eigen::RowVectorXd within_chain_means = chains.colwise().mean();
+  double across_chain_mean = within_chain_means.mean();
+  double between_variance =
+      num_draws *
+      (within_chain_means.array() - across_chain_mean).square().sum() /
+      (num_chains - 1);
+  double within_variance = ((chains.rowwise() - within_chain_means)
+                                .array()
+                                .square()
+                                .colwise()
+                                .sum() /
+                            (num_draws - 1.0))
+                               .sum() /
+                           num_chains;
+  return std::sqrt((between_variance / within_variance + num_draws - 1) /
+                   num_draws);
+}
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr int64_t kColTile = 32;
@@ -318,7 +358,7 @@ SplitRankDiag compute_split_rank_diag(const Eigen::MatrixXd& split_draws,
                                       const std::vector<double>& z_table,
                                       WorkerScratch& ws) {
   SplitRankDiag r;
-  if (!stan::analyze::is_finite_and_varies(split_draws)) {
+  if (!is_finite_and_varies(split_draws)) {
     return r;
   }
   r.valid = true;
@@ -330,7 +370,7 @@ SplitRankDiag compute_split_rank_diag(const Eigen::MatrixXd& split_draws,
   r.q50 = quantile_from_sorted(ws.val_idx, 0.50);
   r.q95 = quantile_from_sorted(ws.val_idx, 0.95);
 
-  r.rhat_bulk = stan::analyze::rhat(ws.z);
+  r.rhat_bulk = rhat(ws.z);
   const bool can_ess = split_draws.rows() >= 4;
   if (can_ess) {
     r.ess_bulk = ess_with_workspace(ws.z, ws);
@@ -338,7 +378,7 @@ SplitRankDiag compute_split_rank_diag(const Eigen::MatrixXd& split_draws,
 
   // Tail R-hat on |split_draws - median|.
   rank_transform_folded_into(split_draws, r.q50, z_table, ws.val_idx, ws.z);
-  r.rhat_tail = stan::analyze::rhat(ws.z);
+  r.rhat_tail = rhat(ws.z);
   r.rhat = (std::isnan(r.rhat_bulk) || std::isnan(r.rhat_tail))
                ? kNaN
                : std::max(r.rhat_bulk, r.rhat_tail);
@@ -790,8 +830,7 @@ std::vector<ParamSummary> summarize(const DrawSet& d,
 
             // MCSE for mean and sd, matching stan::analyze::mcse_mean /
             // stan::analyze::mcse_sd bit-for-bit while reusing `ws.fft`.
-            const bool m_ok =
-                m.rows() >= 4 && stan::analyze::is_finite_and_varies(m);
+            const bool m_ok = m.rows() >= 4 && is_finite_and_varies(m);
             if (m_ok) {
               s.mcse_mean = std::sqrt(sample_var / ess_with_workspace(m, ws));
             } else {

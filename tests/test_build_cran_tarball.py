@@ -258,6 +258,16 @@ class DescriptionTest(unittest.TestCase):
         with self.assertRaises(cran.PackagingError):
             cran.cran_description(text)
 
+    def test_suggests_drops_promoted_imports_and_keeps_others(self):
+        text = (DESCRIPTION +
+                "Suggests: V8, RcppParallel (>= 5.0.0), StanHeaders (>= 2.0),\n"
+                "    testthat (>= 3.0.0)\n")
+        fields = dict(cran.read_dcf(cran.cran_description(text)))
+        self.assertIn("RcppParallel (>= 6.2.0)", fields["Imports"])
+        self.assertIn("StanHeaders (>= 2.32.5)", fields["Imports"])
+        suggests = [s.strip() for s in fields["Suggests"].replace("\n", " ").split(",")]
+        self.assertEqual(suggests, ["V8", "testthat (>= 3.0.0)"])
+
     def test_repository_description(self):
         text = (REPO / "r/DESCRIPTION").read_text()
         fields = dict(cran.read_dcf(cran.cran_description(text)))
@@ -361,6 +371,18 @@ class UnstagedIncludesTest(unittest.TestCase):
             found = cran.unstaged_includes(src)
         self.assertEqual(sorted(found), ["local.h", "stan/b.hpp"])
 
+    def test_guarded_out_stubs_enforce_guard_and_have_no_unstaged_includes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp)
+            for dest, guard in cran.GUARDED_OUT_HEADERS.items():
+                out = src / dest
+                out.parent.mkdir(parents=True, exist_ok=True)
+                stub = cran.guarded_out_stub(dest, guard)
+                self.assertIn(f"#ifndef {guard}\n", stub)
+                self.assertIn("#error", stub)
+                out.write_text(stub)
+            self.assertEqual(cran.unstaged_includes(src), {})
+
 
 class ConfigureTest(unittest.TestCase):
     def run_configure(self, machine: str, linker_option: str = "",
@@ -426,6 +448,13 @@ class ConfigureTest(unittest.TestCase):
             self.run_configure("aarch64-unknown-linux-gnu"),
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
+
+    def test_emscripten_disables_threads_and_promotion(self):
+        self.assertEqual(
+            self.run_configure("wasm32-unknown-emscripten"),
+            "PKG_CPPFLAGS = -Iinclude "
+            "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+            "-USTAN_THREADS\n" + self.LIBS)
 
     def test_gnu_ld_links_without_keeping_memory(self):
         self.assertEqual(

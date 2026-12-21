@@ -71,8 +71,11 @@ parallel runs are byte-identical to sequential runs. See the
 - **Within-chain parallelism without rewriting your model:** explicit
   `reduce_sum` / `reduce_sum_static` and automatic outlining of heavy
   independent `for` loops (including data-segmented loops with resetting
-  recurrences) run across threads with bit-identical draws for every thread
-  count. On 8 cores with no `reduce_sum` rewrite, `cm_invgaussian` runs
+  recurrences) run across threads with bit-identical draws across `auto` and
+  all `threads_per_chain > 1` (explicitly pinned `threads_per_chain = 1`
+  skips automatic loop outlining to run inline without outlining overhead,
+  agreeing to floating-point tolerance on log density and gradients). On
+  8 cores with no `reduce_sum` rewrite, `cm_invgaussian` runs
   **6.9× faster** and a 100-subject continuous-time state-space model
   (`ctsem_ctsm_post4_100`) runs **5.8× faster** automatically. In Python and R,
   pass

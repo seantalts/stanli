@@ -1114,119 +1114,71 @@ void gp_sweep(const GpCase& g) {
   for (int m : gp_masks(g)) gp_run(g, m);
 }
 
-const GpCov kGpFamilies[5] = {kGpExpQuad, kGpMatern32, kGpMatern52,
-                              kGpExponential, kGpPeriodic};
+const GpCov kGpFamilies[4] = {kGpExpQuad, kGpMatern32, kGpMatern52,
+                              kGpExponential};
 
 void gp_cases() {
   // Square: sizes that cover partial and several 10x10 blocks.
   for (GpCov f : kGpFamilies)
     for (bool ard : {false, true}) {
-      if (ard && f == kGpPeriodic) continue;
       for (int n : {1, 2, 5, 12, 23})
         for (int d : {1, 2, 3})
           for (bool jitter : {false, true})
             gp_sweep(gp_make(f, ard, false, n, 0, d, jitter));
-      // Cross.
-      for (auto [n1, n2] : {std::pair{1, 1}, {3, 4}, {12, 7}, {11, 23}})
-        for (int d : {1, 3}) gp_sweep(gp_make(f, ard, true, n1, n2, d, false));
     }
   // Repeated points: distance 0, where sqrt's pullback skips the input.
   for (GpCov f : kGpFamilies)
-    for (bool ard : {false, true})
-      for (bool cross : {false, true}) {
-        if (ard && f == kGpPeriodic) continue;
-        GpCase g = gp_make(f, ard, cross, 12, 13, 2, !cross);
-        for (auto& v : g.x1) v = 0.2;
-        for (auto& v : g.x2) v = 0.2;
-        g.tag = "repeated";
-        gp_sweep(g);
-        // Some coincident pairs only, and distances of exactly 1.
-        g = gp_make(f, ard, cross, 4, 5, 1, !cross);
-        g.x1 = {0.0, 1.0, 2.5, 1.0};
-        g.x2 = {1.0, 0.0, 2.5, 3.5, 0.0};
-        g.tag = "d-one-and-zero";
-        gp_sweep(g);
-        g.sigma = 1.0;
-        g.rho.assign(g.rho.size(), std::sqrt(0.5));
-        g.period = 1.0;
-        g.tag = "unit-hyperparameters";
-        gp_sweep(g);
-      }
+    for (bool ard : {false, true}) {
+      GpCase g = gp_make(f, ard, false, 12, 13, 2, true);
+      for (auto& v : g.x1) v = 0.2;
+      for (auto& v : g.x2) v = 0.2;
+      g.tag = "repeated";
+      gp_sweep(g);
+      // Some coincident pairs only, and distances of exactly 1.
+      g = gp_make(f, ard, false, 4, 5, 1, true);
+      g.x1 = {0.0, 1.0, 2.5, 1.0};
+      g.x2 = {1.0, 0.0, 2.5, 3.5, 0.0};
+      g.tag = "d-one-and-zero";
+      gp_sweep(g);
+      g.sigma = 1.0;
+      g.rho.assign(g.rho.size(), std::sqrt(0.5));
+      g.period = 1.0;
+      g.tag = "unit-hyperparameters";
+      gp_sweep(g);
+    }
   // Extreme hyperparameters and seeds, and infinities that the checks let
   // through.
-  for (GpCov f : kGpFamilies)
-    for (bool cross : {false, true}) {
-      for (double sigma : {1e-155, 1e150, kInf}) {
-        GpCase g = gp_make(f, false, cross, 5, 6, 2, !cross);
-        g.sigma = sigma;
-        g.tag = "sigma";
-        gp_sweep(g);
-      }
-      for (double rho : {1e-160, 1e110, 1e9, kInf}) {
-        GpCase g = gp_make(f, f != kGpPeriodic, cross, 5, 6, 2, !cross);
-        g.rho.assign(g.rho.size(), rho);
-        g.tag = "rho";
-        gp_sweep(g);
-      }
-      {
-        GpCase g = gp_make(f, false, cross, 4, 5, 2, !cross);
-        for (auto& s : g.seed) s *= 1e300;
-        g.tag = "big-seed";
-        gp_sweep(g);
-        g = gp_make(f, false, cross, 4, 5, 2, !cross);
-        g.seed[1] = kInf;
-        g.tag = "inf-seed";
-        gp_sweep(g);
-        g = gp_make(f, false, cross, 4, 5, 2, !cross);
-        g.x1[3] = kInf;
-        g.tag = "inf-x";
-        gp_sweep(g);
-        if (f == kGpPeriodic) {
-          g = gp_make(f, false, cross, 4, 5, 2, !cross);
-          g.period = 1e-300;
-          g.tag = "tiny-period";
-          gp_sweep(g);
-        }
-      }
+  for (GpCov f : kGpFamilies) {
+    for (double sigma : {1e-155, 1e150, kInf}) {
+      GpCase g = gp_make(f, false, false, 5, 6, 2, true);
+      g.sigma = sigma;
+      g.tag = "sigma";
+      gp_sweep(g);
     }
+    for (double rho : {1e-160, 1e110, 1e9, kInf}) {
+      GpCase g = gp_make(f, true, false, 5, 6, 2, true);
+      g.rho.assign(g.rho.size(), rho);
+      g.tag = "rho";
+      gp_sweep(g);
+    }
+    {
+      GpCase g = gp_make(f, false, false, 4, 5, 2, true);
+      for (auto& s : g.seed) s *= 1e300;
+      g.tag = "big-seed";
+      gp_sweep(g);
+      g = gp_make(f, false, false, 4, 5, 2, true);
+      g.seed[1] = kInf;
+      g.tag = "inf-seed";
+      gp_sweep(g);
+      g = gp_make(f, false, false, 4, 5, 2, true);
+      g.x1[3] = kInf;
+      g.tag = "inf-x";
+      gp_sweep(g);
+    }
+  }
   // Empty locations.
   for (GpCov f : kGpFamilies) {
     gp_sweep(gp_make(f, false, false, 0, 0, 2, true));
-    gp_sweep(gp_make(f, false, true, 0, 3, 2, false));
-    gp_sweep(gp_make(f, false, true, 3, 0, 2, false));
-    if (f != kGpPeriodic) {
-      // Zero-dimensional ARD with nonempty location arrays (empty rho).
-      GpCase g = gp_make(f, true, true, 3, 4, 0, false);
-      g.tag = "zero-d-ard";
-      gp_sweep(g);
-      // Explicitly pass nullptr for empty rho to catch any null dereference.
-      Call c = gp_call(g, 4);  // active magnitude only
-      const Result want = run_oracle(c, oracle_gp_bwd);
-      Bound b;
-      bind(c, b);
-      b.ctx.in[3] = {nullptr, 0};
-      b.ctx.in_adj[3] = {nullptr, 0};
-      const Kernel& k = *stanli::find_kernel(c.opcode);
-      KernelShape shape;
-      shape.opcode = c.opcode;
-      shape.variant = c.variant;
-      shape.n_in = (int)c.in.size();
-      for (size_t i = 0; i < c.in.size(); ++i)
-        shape.in_len[i] = (int64_t)c.in[i].size();
-      shape.out_len = c.out_len;
-      shape.idata = b.ctx.idata;
-      shape.n_idata = b.ctx.n_idata;
-      if (k.make_state) b.state.reset(k.make_state(shape));
-      b.ctx.state = b.state.get();
-      try {
-        k.forward(b.ctx);
-        k.backward(b.ctx);
-      } catch (const std::exception& e) {
-        b.r.threw = true;
-        b.r.what = e.what();
-      }
-      compare_results(gp_family_name(f), "zero-d-ard-null-rho", b.r, want);
-    }
   }
   // Subnormal exp tail scaled by large sigma^2 across vectorized GP threshold
   // (N = 7 -> 21 pairs >= 16). Verify the forward covariance entry directly
@@ -1280,12 +1232,10 @@ void gp_cases() {
   }
   // Finite differences.
   for (GpCov f : kGpFamilies)
-    for (bool ard : {false, true})
-      for (bool cross : {false, true}) {
-        if (ard && f == kGpPeriodic) continue;
-        GpCase g = gp_make(f, ard, cross, 4, 3, 2, !cross);
-        gp_run(g, 63 & ~(cross ? 0 : 2), true);
-      }
+    for (bool ard : {false, true}) {
+      GpCase g = gp_make(f, ard, false, 4, 3, 2, true);
+      gp_run(g, 63 & ~2, true);
+    }
 }
 
 }  // namespace

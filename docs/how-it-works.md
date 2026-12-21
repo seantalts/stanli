@@ -415,10 +415,12 @@ as ODEs):
   independent `log_prob` loops — including resetting recurrences split at
   data-determined boundaries — at High-IR into `OP_PAR_FOR` chunks executed by
   **`ParForTeam`** ([`stanlir_parfor.cpp`](../runtime/src/stanlir_parfor.cpp))
-  with fixed pairwise summation (`parfor_sum`). Outlining runs even for
-  single-threaded `log_prob`, with the runtime thread count controlling
-  parallel dispatch, delivering multi-thread speedups with **byte-identical**
-  draws regardless of thread count (see
+  with fixed pairwise summation (`parfor_sum`). Outlining runs for `auto` and
+  `threads_per_chain > 1` (with pinned `threads_per_chain == 1` skipping
+  outlining so loops run inline without chunk overhead), delivering
+  multi-thread speedups with **byte-identical** draws across `auto` and all
+  `threads_per_chain > 1` (pinned `threads_per_chain == 1` agrees to
+  floating-point tolerance on log density and gradients; see
   [within-chain-parallelism.md](within-chain-parallelism.md)).
 
 ### Recovering vector operations from scalar loops

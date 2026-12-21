@@ -23,7 +23,7 @@ This downloads the StanLIR runtime, with embedded `stanc3`, Stan Math, the
 native JIT, and Apple Accelerate BLAS on Apple silicon Macs, into
 `tools::R_user_dir("stanli", "cache")`. The download is a 7.2–8.8 MB gzipped
 archive that unpacks to a stripped library of about 17.1 MB (macOS) or
-22.4 MB (Linux); see [install size](../docs/install-size.md). To use a locally
+22.4 MB (Linux); see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md). To use a locally
 built runtime, set `STANLI_RUNTIME`.
 
 ### Updating
@@ -64,7 +64,7 @@ stanli::stanli_install("dev")
 - **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
   repeated rows, sufficient statistics, and constant terms under `~` are
   handled automatically, with no edits to your `.stan` file
-  ([optimization passes](../docs/optimizations.md)).
+  ([optimization passes](https://github.com/seantalts/stanli/blob/main/docs/optimizations.md)).
 - **More than NUTS:** WALNUTS, L-BFGS, ADVI, Pathfinder, Laplace, chain
   continuation with `sample_more()`, `nutpie`, and experimental
   [Laplace whitening](#bridgestan-nutpie-and-laplace-whitening).
@@ -74,7 +74,7 @@ stanli::stanli_install("dev")
 - **A standard library written in Stan:** distributions live in readable
   `.stanfunctions` files (120 files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
-  [language extensions](../docs/language-extensions.md) (plus upstream `stanc3`
+  [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md) (plus upstream `stanc3`
   declaration annotations such as `@latent`).
 
 ## Quick start
@@ -189,7 +189,7 @@ least 200 us of estimated work), which stanli splits into chunks without a
 `reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
 `fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` for the
 `reduce_sum` calls; see
-[within-chain parallelism](../docs/within-chain-parallelism.md).
+[within-chain parallelism](https://github.com/seantalts/stanli/blob/main/docs/within-chain-parallelism.md).
 
 ## Ecosystem integration
 
@@ -206,8 +206,8 @@ compilation:
   `loo::loo(fit)` (when `log_lik` is in `generated quantities`) work directly
   on a `stanli_fit`.
 - **Coming from `cmdstanr` or teaching (`brms`, `rmsb`, `rethinking`):** See
-  [Coming from cmdstanr](../docs/from-cmdstanr.md) and
-  [Teaching with stanli](../docs/teaching.md).
+  [Coming from cmdstanr](https://github.com/seantalts/stanli/blob/main/docs/from-cmdstanr.md) and
+  [Teaching with stanli](https://github.com/seantalts/stanli/blob/main/docs/teaching.md).
 
 ## Other algorithms
 
@@ -247,7 +247,7 @@ fit <- sample_nutpie(m, chains = 4, adaptation = "low_rank")
 For hierarchical models with correlated random effects, the experimental
 `laplace_whiten(m, latent = "a")` (requires `Matrix`) and `whiten(...)`
 reparameterize random effects around a Laplace mode
-([Laplace whitening](../docs/laplace-whitening.md)). `bridgestan_data(whiten(...))`
+([Laplace whitening](https://github.com/seantalts/stanli/blob/main/docs/laplace-whitening.md)). `bridgestan_data(whiten(...))`
 preserves the whitening transform, so `sample_nutpie()` and other BridgeStan
 clients see the whitened parameter space.
 
@@ -342,7 +342,7 @@ Run `?sample_model` (or any function's help page) for full argument details.
 
 - **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
   x86_64), Windows x86_64, and Linux (x86_64, arm64; see
-  [Teaching](../docs/teaching.md#linux-labs)), plus **webR** in the browser
+  [Teaching](https://github.com/seantalts/stanli/blob/main/docs/teaching.md#linux-labs)), plus **webR** in the browser
   (running the WebAssembly SIMD128 JIT, or the StanLIR bytecode interpreter
   when the page's Content-Security-Policy blocks `eval()`). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
@@ -356,8 +356,8 @@ Run `?sample_model` (or any function's help page) for full argument details.
   earlier fit is not yet available, and draws are kept in memory rather than
   written to per-chain CSV files.
 
-See [docs/how-it-works.md](../docs/how-it-works.md),
-[TESTING.md](../TESTING.md), and [docs/benchmarks.md](../docs/benchmarks.md)
+See [docs/how-it-works.md](https://github.com/seantalts/stanli/blob/main/docs/how-it-works.md),
+[TESTING.md](https://github.com/seantalts/stanli/blob/main/TESTING.md), and [docs/benchmarks.md](https://github.com/seantalts/stanli/blob/main/docs/benchmarks.md)
 for architecture, verification, and speed numbers.
 
 ## Bundled compiler

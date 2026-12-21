@@ -367,7 +367,10 @@ test_that("cores bounds the chains run at once without changing the draws", {
   m <- stanmodel_fixture()
   run <- function(cores) rstan::sampling(m, data = normal_data(), chains = 3, iter = 80,
                                          warmup = 40, seed = 7, refresh = 0, cores = cores)
-  expect_identical(draws_of(run(1)), draws_of(run(3)))
+  expect_identical(draws_of(run(1)), draws_of(run(2)))
+  if (identical(Sys.getenv("NOT_CRAN"), "true")) {
+    expect_identical(draws_of(run(1)), draws_of(run(3)))
+  }
 })
 
 test_that("Fixed_param runs generated quantities only", {

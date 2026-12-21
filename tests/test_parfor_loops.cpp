@@ -2468,29 +2468,39 @@ void check_stan_models_threads_bit_exact() {
       }
     }
     if (c.outlined && !reference.empty()) {
-      // An independent reference: the same model with outlining off, so
-      // that every loop runs in place. The outlined loop sums its chunks in
-      // another order, so values agree to rounding; the error that reaches
-      // the caller is the same.
-      ChunkScope in_place(ChunkLayer::Loop, -1);
-      CompiledModel cm = compile_model(mir, data, 1, CompileOptions{});
-      expect_true(c.name + ": not outlined with outlining off",
-                  cm.parfor_chunks.empty());
-      Executor ex(std::move(cm.program));
-      const std::vector<StanParforEval> serial = evaluate_points(c, ex);
-      bool close = serial.size() == reference.size();
-      for (size_t k = 0; close && k < serial.size(); ++k) {
-        const StanParforEval& a = reference[k];
-        const StanParforEval& b = serial[k];
-        close = a.error == b.error && a.grad.size() == b.grad.size();
-        if (!close || !a.error.empty()) continue;
-        close = std::fabs(a.lp - b.lp) <= 1e-12 * (1.0 + std::fabs(b.lp));
-        for (size_t i = 0; close && i < a.grad.size(); ++i)
-          close = std::fabs(a.grad[i] - b.grad[i]) <=
-                  1e-12 * (1.0 + std::fabs(b.grad[i]));
+      // An independent reference: the same model with outlining off (both via
+      // ChunkScope and via CompileOptions::outline_parfor = false, as pinned
+      // threads_per_chain == 1 sets), so that every loop runs in place. The
+      // outlined loop sums its chunks in another order, so values agree to
+      // rounding; the error that reaches the caller is the same.
+      for (int mode = 0; mode < 2; ++mode) {
+        CompileOptions opts;
+        opts.outline_parfor = (mode == 0);
+        ChunkScope scope(ChunkLayer::Loop, mode == 0 ? -1 : 8);
+        CompiledModel cm = compile_model(mir, data, 1, opts);
+        const std::string why =
+            mode == 0 ? ": not outlined with outlining off"
+                      : ": not outlined with outline_parfor=false";
+        expect_true(c.name + why, cm.parfor_chunks.empty());
+        Executor ex(std::move(cm.program));
+        const std::vector<StanParforEval> serial = evaluate_points(c, ex);
+        bool close = serial.size() == reference.size();
+        for (size_t k = 0; close && k < serial.size(); ++k) {
+          const StanParforEval& a = reference[k];
+          const StanParforEval& b = serial[k];
+          close = a.error == b.error && a.grad.size() == b.grad.size();
+          if (!close || !a.error.empty()) continue;
+          close = std::fabs(a.lp - b.lp) <= 1e-12 * (1.0 + std::fabs(b.lp));
+          for (size_t i = 0; close && i < a.grad.size(); ++i)
+            close = std::fabs(a.grad[i] - b.grad[i]) <=
+                    1e-12 * (1.0 + std::fabs(b.grad[i]));
+        }
+        expect_true(
+            c.name + (mode == 0
+                          ? ": outlined loop agrees with loop in place"
+                          : ": outline_parfor=false agrees with outlined"),
+            close);
       }
-      expect_true(c.name + ": outlined loop agrees with the loop in place",
-                  close);
     }
     if (c.name == "parfor_reject" && !reference.empty()) {
       // The serial loop's first failure is what every thread count reports.
