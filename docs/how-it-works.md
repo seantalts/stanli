@@ -183,7 +183,7 @@ bloat binary size and compile times.
 stanli draws a sharp boundary between **distributions (in Stan)** and
 **structured linear algebra / solvers (in pure-double C++)**:
 
-- **Over 100 distributions and helpers (120 `.stanfunctions` files) in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
+- **Over 100 distributions and helpers (<!--gen:stdlib_files-->126<!--/gen--> `.stanfunctions` files) in [`runtime/stdlib/`](../runtime/stdlib/README.md):**
   univariate densities, multivariate distributions (`wishart*`, `inv_wishart*`,
   `lkj_corr*`, `multi_gp*`, `multi_student_t*`, `multi_normal*` over arrays
   of vectors, `multinomial*`, etc.), and

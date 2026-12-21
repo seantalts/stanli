@@ -72,7 +72,7 @@ stanli::stanli_install("dev")
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (120 files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->126<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md) (plus upstream `stanc3`
   declaration annotations such as `@latent`).
@@ -364,7 +364,7 @@ for architecture, verification, and speed numbers.
 
 `inst/js/stanc.js` is the `stanc3` Stan compiler, built from its OCaml source
 with `js_of_ocaml` (the browser-compiler CI job, using this repository's
-`compiler/js` wrapper). `inst/js/stanc.js.src` records the `stanc3` source
-repository and revision, the OCaml, dune and `js_of_ocaml` versions that
-built it, and the SHA-256 of the file, which
+`compiler/js` wrapper). `inst/js/stanc.js.src` records both the `stanli` and
+`stanc3` source repositories and revisions, the OCaml, dune and `js_of_ocaml`
+versions that built it, and the SHA-256 of the file, which
 `tools/check_bundled_stanc_js.sh` checks.

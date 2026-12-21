@@ -2,6 +2,28 @@
 // for transcendental math emitters (veclift/math.hpp) and portable C++ lanes.
 //
 // Zero dependencies beyond <cstddef> and <cstdint>.
+//
+// The ln(2) split and minimax/rational/Stirling constants for e_log.c,
+// s_log1p.c, s_erf.c, and e_lgamma_r.c are derived from Sun Microsystems'
+// FDLIBM. Verbatim notices:
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 #ifndef VECLIFT_MATH_TABLES_HPP
 #define VECLIFT_MATH_TABLES_HPP
 

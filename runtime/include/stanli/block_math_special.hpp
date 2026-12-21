@@ -7,6 +7,27 @@
 //
 // Standard library only (no Eigen, Boost or Stan Math), like
 // block_math_prim.hpp.
+//
+// The erfc and lgamma algorithms/coefficients below are derived from Sun
+// Microsystems' FDLIBM (s_erf.c and e_lgamma_r.c). Verbatim notices:
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 #ifndef STANLI_BLOCK_MATH_SPECIAL_HPP
 #define STANLI_BLOCK_MATH_SPECIAL_HPP
 

@@ -218,10 +218,13 @@ class DescriptionTest(unittest.TestCase):
         self.assertTrue(fields["Authors@R"].startswith("c(person(\"Sean\""))
         self.assertIn('"Stan Development Team", role = "cph"',
                       fields["Authors@R"])
+        self.assertIn('"Sun Microsystems, Inc.", role = "cph"',
+                      fields["Authors@R"])
         self.assertNotIn("Guennebaud", fields["Authors@R"])
         self.assertNotIn("Eigen authors", fields["Authors@R"])
         self.assertIn("RcppEigen", fields["LinkingTo"])
         self.assertIn("inst/COPYRIGHTS", fields["Copyright"])
+        self.assertIn("FDLIBM", fields["Copyright"])
         self.assertEqual(fields["License"], "BSD_3_clause + file LICENSE")
         self.assertEqual(fields["Version"], "0.37.0")
         description = fields["Description"]
@@ -275,6 +278,24 @@ class DescriptionTest(unittest.TestCase):
         text = (REPO / "r/DESCRIPTION").read_text()
         fields = dict(cran.read_dcf(cran.cran_description(text)))
         self.assertIn("LinkingTo", fields)
+
+    def test_fdlibm_attribution_files(self):
+        notice = (REPO / "tools/cran/fdlibm-LICENSE.txt").read_text()
+        self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.", notice)
+        self.assertIn("Developed at SunPro, a Sun Microsystems, Inc. business.",
+                      notice)
+        self.assertIn("Developed at SunSoft, a Sun Microsystems, Inc. business.",
+                      notice)
+        self.assertIn("provided that this notice\n * is preserved.", notice)
+        copyrights = (REPO / "tools/cran/COPYRIGHTS").read_text()
+        self.assertIn("inst/licenses/fdlibm-LICENSE.txt", copyrights)
+        self.assertIn("Sun Microsystems, Inc.", copyrights)
+        for rel in ("runtime/include/stanli/block_math_special.hpp",
+                    "libs/veclift/include/veclift/math_tables.hpp"):
+            header = (REPO / rel).read_text()
+            self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
+                          header, rel)
+            self.assertIn("provided that this notice", header, rel)
 
 
 def filled_templates() -> dict[str, str]:

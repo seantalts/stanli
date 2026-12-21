@@ -1,0 +1,32 @@
+Several special-function algorithms and rational/polynomial coefficients in
+stanli and veclift (s_erf.c, e_lgamma_r.c, e_log.c, and s_log1p.c) are derived
+from Sun Microsystems' FDLIBM (Freely Distributable LIBM). Their verbatim
+copyright and permission notices are preserved below.
+
+From FDLIBM s_erf.c, e_log.c, and s_log1p.c:
+
+/* @(#)s_erf.c 1.3 95/01/18 */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunPro, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
+
+From FDLIBM e_lgamma_r.c:
+
+/* @(#)e_lgamma_r.c 1.3 95/01/18 */
+/*
+ * ====================================================
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ *
+ * Developed at SunSoft, a Sun Microsystems, Inc. business.
+ * Permission to use, copy, modify, and distribute this
+ * software is freely granted, provided that this notice
+ * is preserved.
+ * ====================================================
+ */
