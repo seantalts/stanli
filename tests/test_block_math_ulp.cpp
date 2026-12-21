@@ -1191,6 +1191,44 @@ void check_block_libm_and_pow() {
         expect_true("block_pow overlap b", same_bits(bb[out_off + i], ref[i]));
     }
   }
+
+  // Opposing-overlap regression: a < out < b and b < out < a (nb=130, 600).
+  for (int len : {130, 600}) {
+    std::vector<double> buf(static_cast<size_t>(len + 6));
+    for (int i = 0; i < len + 6; ++i)
+      buf[static_cast<size_t>(i)] =
+          (i % 2 == 0) ? (0.5 + 0.01 * (i % 50)) : (0.1 + 0.005 * (i % 40));
+    std::vector<double> ref(static_cast<size_t>(len));
+    block_pow(buf.data(), buf.data() + 6, ref.data(), len);
+    auto copy = buf;
+    block_pow(copy.data(), copy.data() + 6, copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_pow opposing overlap a<out<b",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+    block_pow(buf.data() + 6, buf.data(), ref.data(), len);
+    copy = buf;
+    block_pow(copy.data() + 6, copy.data(), copy.data() + 3, len);
+    for (int i = 0; i < len; ++i)
+      expect_true("block_pow opposing overlap b<out<a",
+                  same_bits(copy[static_cast<size_t>(3 + i)],
+                            ref[static_cast<size_t>(i)]));
+  }
+
+  // Mixed tiny + special with mid == 0 regression (no uninitialized y read).
+  {
+    const double tiny_spec[2] = {0.01, kInf};
+    double out_ts[2] = {kNaN, kNaN};
+    block_expm1(tiny_spec, out_ts, 2);
+    expect_true("block_expm1 {0.01, +Inf} tiny",
+                ulps(out_ts[0], std::expm1(0.01)) <= 1);
+    expect_true("block_expm1 {0.01, +Inf} inf", same_bits(out_ts[1], kInf));
+    out_ts[0] = out_ts[1] = kNaN;
+    block_sinh(tiny_spec, out_ts, 2);
+    expect_true("block_sinh {0.01, +Inf} tiny",
+                ulps(out_ts[0], std::sinh(0.01)) <= 3);
+    expect_true("block_sinh {0.01, +Inf} inf", same_bits(out_ts[1], kInf));
+  }
 }
 
 }  // namespace

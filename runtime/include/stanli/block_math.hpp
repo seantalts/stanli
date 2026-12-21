@@ -63,15 +63,30 @@ inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
 }
 
 // Run a binary block helper safely over overlapping buffers of arbitrary
-// length nb by staging kB-lane chunks in memmove order.
+// length nb by staging kB-lane chunks in memmove order. When out lies between
+// a and b (opposing overlaps), stage the entire output in a temp buffer first.
 template <typename Fn>
 inline void run_binary_overlap(const double* a, const double* b, double* out,
                                int nb, Fn fn) {
+  const std::less<const double*> lt{};
+  const bool ov_a = buffers_overlap(a, out, nb);
+  const bool ov_b = buffers_overlap(b, out, nb);
+  const bool rev_a = ov_a && lt(a, out);
+  const bool rev_b = ov_b && lt(b, out);
+  const bool fwd_a = ov_a && lt(out, a);
+  const bool fwd_b = ov_b && lt(out, b);
+  if ((rev_a || rev_b) && (fwd_a || fwd_b)) {
+    alignas(64) double stack_tmp[512];
+    double* heap_tmp = nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
+    double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
+    fn(a, b, tmp, nb);
+    std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
+    delete[] heap_tmp;
+    return;
+  }
   alignas(64) double sa[kB];
   alignas(64) double sb[kB];
-  const std::less<const double*> lt{};
-  const bool rev = (buffers_overlap(a, out, nb) && lt(a, out)) ||
-                   (buffers_overlap(b, out, nb) && lt(b, out));
+  const bool rev = rev_a || rev_b;
   if (rev) {
     for (int end = nb; end > 0;) {
       const int off = end > kB ? end - kB : 0;
@@ -429,12 +444,20 @@ STANLI_BLOCK_NOINLINE inline void block_expm1(const double* in, double* out,
         }
       }
       if (tiny) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = x[i];
-          const double tv =
-              expm1_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
-          y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+        if (!mid) {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            y[i] = expm1_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+          }
+        } else {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            const double tv =
+                expm1_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+            y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+          }
         }
       }
       if (other) {
@@ -446,9 +469,9 @@ STANLI_BLOCK_NOINLINE inline void block_expm1(const double* in, double* out,
   }
 }
 
-// 64-lane sinh(x) (<= 2 ULP): region-dispatched between sinh_tiny_lane
-// (|x| < 1/16) and cancellation-free sinh_tab_lane (1/16 <= |x| <= 700),
-// exact std::sinh fallback outside.
+// 64-lane sinh(x) (<= 2 ULP FMA / <= 3 ULP non-FMA): region-dispatched
+// between sinh_tiny_lane (|x| < 1/16) and cancellation-free sinh_tab_lane
+// (1/16 <= |x| <= 700), exact std::sinh fallback outside.
 STANLI_BLOCK_NOINLINE inline void block_sinh(const double* in, double* out,
                                              int nb) noexcept {
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
@@ -484,12 +507,20 @@ STANLI_BLOCK_NOINLINE inline void block_sinh(const double* in, double* out,
         }
       }
       if (tiny) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = x[i];
-          const double tv =
-              sinh_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
-          y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+        if (!mid) {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            y[i] = sinh_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+          }
+        } else {
+          STANLI_LANES
+          for (int i = 0; i < m; ++i) {
+            const double v = x[i];
+            const double tv =
+                sinh_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+            y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+          }
         }
       }
       if (other) {
