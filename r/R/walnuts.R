@@ -24,8 +24,9 @@
 #' give that seed and chain id, but they do not match its draws, because
 #' NUTS shares that stream with the sampler.
 #'
-#' The result is a `stanli_fit`, so [summary.stanli_fit()], [as_draws_array()],
-#' [log_lik()], [as_stanfit()], [as_rfit()] and [as_cstanfit()] work on it.
+#' The result is a `stanli_fit`, so [summary.stanli_fit()],
+#' `posterior::as_draws_array()`, `rstantools::log_lik()`, [as_stanfit()], and
+#' [as_cstanfit()] work on it.
 #' The runtime reports less about a WALNUTS run than about a NUTS run:
 #' * `fit$sampler` holds `lp__`, the log density at each draw, the same
 #'   quantity as in [sample_model()], and `stepsize__`, the macro step size
@@ -39,8 +40,8 @@
 #' * There is no thinning and no saved warmup.
 #' * `report$warmup_seconds` is `NA`, and `report$sampling_seconds` is the
 #'   wall time of each chain, warmup included.
-#' * [sample_more()], [stanli_diagnose()], `nuts_params()` and
-#'   [get_sampler_params()] need a NUTS fit and refuse this one.
+#' * [sample_more()], [stanli_diagnose()], and `nuts_params()` need a NUTS fit
+#'   and refuse this one.
 #'
 #' Transformed data that draws random numbers uses `seed`, as it does in
 #' [sample_model()], and the fit's `model` is the model built under it.

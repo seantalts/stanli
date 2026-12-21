@@ -18,7 +18,7 @@ resume_model <- function(y = c(0.3, -1.2, 2.1, 0.8, 1.5)) {
 test_that("sample_more continues a run exactly", {
   skip_without_runtime()
   m <- resume_model()
-  threads <- if (stanli_thread_safe()) c(1L, 2L) else 1L
+  threads <- if (isTRUE(stanli_runtime_info()$thread_safe)) c(1L, 2L) else 1L
   for (metric in c("diag_e", "dense_e")) for (thin in c(1L, 3L))
     for (parallel in threads) for (save_warmup in c(FALSE, thin == 3L)) {
       run <- function(samples)
@@ -56,17 +56,17 @@ test_that("sample_more on a native view extracts every draw", {
   run <- function(samples)
     sample_model(m, chains = 2, seed = 4, warmup = 50, samples = samples,
                  refresh = 0)
-  more <- sample_more(as_rfit(run(20)), samples = 20, refresh = 0)
+  more <- sample_more(stanli:::as_rfit(run(20)), samples = 20, refresh = 0)
   expect_s3_class(more, "stanli_rfit")
-  expect_length(extract(more)$mu, 80L)
-  one <- as_rfit(run(40))
+  expect_length(stanli:::extract(more)$mu, 80L)
+  one <- stanli:::as_rfit(run(40))
   expect_identical(more$rfit_permutation, one$rfit_permutation)
-  expect_identical(extract(more), extract(one))
+  expect_identical(stanli:::extract(more), stanli:::extract(one))
   # A view whose stored permutations predate its draws still extracts all
   # of them, in the order a fresh view gives.
   stale <- more
-  stale$rfit_permutation <- as_rfit(run(20))$rfit_permutation
-  expect_identical(extract(stale), extract(one))
+  stale$rfit_permutation <- stanli:::as_rfit(run(20))$rfit_permutation
+  expect_identical(stanli:::extract(stale), stanli:::extract(one))
 })
 
 test_that("sample_more numbers its progress from where the run stopped", {

@@ -92,7 +92,7 @@ posterior::as_draws_array(fit)   # works regardless of package load order
 
 Pass `code =` instead of `file =` to compile from a string. For `#include`
 directives, pass `include_paths = c("shared", "vendor/stan")` (also supported
-by `sample_cstan()` and `cstan_model()`).
+by `cstan_model()`).
 
 ## Numerical Stability & Downstream Testing Contract
 
@@ -183,7 +183,7 @@ fit <- sample_more(fit, samples = 1000)   # 2000 draws per chain
 ### Within-chain parallelism
 
 Build the model with `stanli_model(..., threads_per_chain = 4)` (or pass
-`threads_per_chain = 4` to `sample_cstan()` / `cstan_model(code)$sample()`) to
+`threads_per_chain = 4` to `cstan_model(code)$sample()`) to
 parallelize eligible `reduce_sum` calls and heavy independent `for` loops (at
 least 200 us of estimated work), which stanli splits into chunks without a
 `reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
@@ -199,12 +199,13 @@ compilation:
 - **`posterior`:** All `posterior::as_draws*()` S3 methods (`as_draws`,
   `as_draws_array`, `as_draws_df`, `as_draws_matrix`, `as_draws_list`,
   `as_draws_rvars`) are registered automatically via `NAMESPACE`, regardless
-  of package load order.
+  of package load order, without masking `posterior` generics.
 - **`bayesplot`, `loo`, `tidybayes`:** `bayesplot::nuts_params(fit)`,
   `bayesplot::log_posterior(fit)`, `bayesplot::rhat(fit)`,
-  `bayesplot::neff_ratio(fit)`, `tidybayes::spread_draws(fit, ...)`, and
-  `loo::loo(fit)` (when `log_lik` is in `generated quantities`) work directly
-  on a `stanli_fit`.
+  `bayesplot::neff_ratio(fit)`, `tidybayes::spread_draws(fit, ...)`,
+  `rstantools::log_lik(fit)`, and `loo::loo(fit)` (when `log_lik` is in
+  `generated quantities`) work directly on a `stanli_fit` without masking
+  `rstantools::log_lik()`.
 - **Coming from `cmdstanr` or teaching (`brms`, `rmsb`, `rethinking`):** See
   [Coming from cmdstanr](https://github.com/seantalts/stanli/blob/main/docs/from-cmdstanr.md) and
   [Teaching with stanli](https://github.com/seantalts/stanli/blob/main/docs/teaching.md).
@@ -227,8 +228,8 @@ fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfin
   unconstrained posterior mode, and pass `op$unconstrained` to
   `sample_model(init = )` to start NUTS at the mode.
 - `variational_model()`, `pathfinder_model()`, and `laplace_model()` return a
-  one-chain `stanli_fit` (`summary()`, `as_draws_array()`, and `as_stanfit()`
-  all work), with `lp__` and `lp_approx__` in `fit$sampler`.
+  one-chain `stanli_fit` (`summary()`, `posterior::as_draws_array()`, and
+  `as_stanfit()` all work), with `lp__` and `lp_approx__` in `fit$sampler`.
 - **WALNUTS:** `sample_walnuts(m, chains = 4, max_error = 0.5)` runs NUTS with
   within-trajectory step-size adaptation
   ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), built into the
@@ -237,7 +238,7 @@ fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfin
 ## BridgeStan, nutpie, and Laplace whitening
 
 `stanli` implements the BridgeStan C interface, so external samplers can drive
-any `stanli_model` via `stanli_runtime_path()` and `bridgestan_data(m)`.
+any `stanli_model` via `stanli_runtime_info()$path` and `bridgestan_data(m)`.
 
 ```r
 # Sample with nutpie (requires nutpieR >= 1.9.0)
@@ -245,25 +246,24 @@ fit <- sample_nutpie(m, chains = 4, adaptation = "low_rank")
 ```
 
 For hierarchical models with correlated random effects, the experimental
-`laplace_whiten(m, latent = "a")` (requires `Matrix`) and `whiten(...)`
-reparameterize random effects around a Laplace mode
-([Laplace whitening](https://github.com/seantalts/stanli/blob/main/docs/laplace-whitening.md)). `bridgestan_data(whiten(...))`
-preserves the whitening transform, so `sample_nutpie()` and other BridgeStan
-clients see the whitened parameter space.
+internal helpers `stanli:::laplace_whiten(m, latent = "a")` (requires `Matrix`)
+and `stanli:::whiten(...)` reparameterize random effects around a Laplace mode
+([Laplace whitening](https://github.com/seantalts/stanli/blob/main/docs/laplace-whitening.md)).
+`bridgestan_data(stanli:::whiten(...))` preserves the whitening transform, so
+`sample_nutpie()` and other BridgeStan clients see the whitened parameter space.
 
 <a id="fit-adapters"></a>
 
 ## RStan and CmdStanR adapters
 
-Four adapters let existing `rstan`, `brms`, `rmsb`, or `cmdstanr` code work
+Three adapters let existing `rstan`, `brms`, `rmsb`, or `cmdstanr` code work
 with `stanli` fits:
 
 | Adapter | Returns | Notes |
 | --- | --- | --- |
 | `as_stanfit(fit)` | S4 subclass of `rstan::stanfit` with live `log_prob()`, `grad_log_prob()`, `constrain_pars()`, `unconstrain_pars()` | Loads `rstan` only on conversion; supports `loo::loo_moment_match(sf, cores = 1)` and ShinyStan. Pass `plain = TRUE` if code checks `class(x) == "stanfit"`. |
 | `as_stanmodel(code)` | Wraps Stan code so `rstan::sampling()`, `rstan::vb()`, and `rstan::optimizing()` run on `stanli` | Works for `rstan`, `brms`, and `rmsb` workflows without C++ compilation. |
-| `as_rfit(fit)` | S3 object with `stanli::extract()`, `summary()$summary`, `get_sampler_params()`, `get_elapsed_time()` | Never loads `rstan`. |
-| `as_cstanfit(fit)`, `sample_cstan()`, `cstan_model(code)$sample()` | `CmdStanMCMC`-style `$draws()`, `$summary()`, `$sampler_diagnostics()`, `$metadata()`, `$inv_metric()`, `$time()`, `$loo()` | Drop-in for most `cmdstanr` sampling calls (in-memory, no CSV files). |
+| `as_cstanfit(fit)`, `cstan_model(code)$sample()` | `CmdStanMCMC`-style `$draws()`, `$summary()`, `$sampler_diagnostics()`, `$metadata()`, `$inv_metric()`, `$time()`, `$loo()` | Drop-in for most `cmdstanr` sampling calls (in-memory, no CSV files). |
 
 <a id="rstan-style-code"></a>
 
@@ -284,14 +284,14 @@ model pointer; after `readRDS()`, rebuild the model and reattach it with
 ## API reference
 
 ```r
-stanli_install(); stanli_available(); stanli_runtime_path(); stanli_build_id()
+stanli_install(); stanli_available(); stanli_runtime_info()
 
 m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL,
                   seed = NULL, threads_per_chain = 1, include_paths = NULL,
                   allow_interpreter = TRUE, parallel_blas = FALSE)
 stanli_check_syntax(code, include_paths = NULL)
-log_prob_grad(m, q); log_prob_hessian(m, q)
-parameter_names(m); parameter_annotations(m)
+log_prob_grad(m, q); log_prob_hessian(m, q); log_prob_batch(m, q)
+parameter_names(m)
 unconstrain(m, values)
 
 fit <- sample_model(
@@ -316,11 +316,9 @@ sample_nutpie(m, chains = 4, seed = NULL, warmup = NULL, samples = 1000,
 sample_walnuts(m, chains = 4, seed = NULL, warmup = 1000, samples = 1000,
                max_error = 0.5, ...)
 
-laplace_whiten(m, latent = NULL, init = NULL, seed = NULL, ...)
-whiten(m, q_hat, perm, L, lowrank = NULL)
 bridgestan_data(m)
 
-summary(fit); stanli_diagnose(fit); log_lik(fit)
+summary(fit); stanli_diagnose(fit); rstantools::log_lik(fit)
 
 # Downstream tests (see ?stanli_testing); each expect_*() has a stanli_check_*()
 expect_stanli_fit_ok(fit, max_rhat = 1.05, min_ess = 100,
@@ -328,10 +326,10 @@ expect_stanli_fit_ok(fit, max_rhat = 1.05, min_ess = 100,
 expect_stanli_draws_close(fit, expected, variables = NULL, z = 4.5,
                           abs_tol = 1e-3, rel_tol = 1e-2)
 expect_stanli_log_prob_close(actual, expected, abs_tol = 1e-6, rel_tol = 1e-5)
-as_draws_array(fit, include_sampler = FALSE, inc_warmup = FALSE)
-as_stanfit(fit, plain = FALSE); as_rfit(fit); as_cstanfit(fit)
+posterior::as_draws_array(fit, include_sampler = FALSE, inc_warmup = FALSE)
+as_stanfit(fit, plain = FALSE); as_cstanfit(fit)
 as_stanmodel(code, model_name = NULL, include_paths = NULL)
-sample_cstan(model_code, data, ...); cstan_model(model_code, include_paths = NULL)
+cstan_model(model_code, include_paths = NULL)
 ```
 
 Run `?sample_model` (or any function's help page) for full argument details.

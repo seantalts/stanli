@@ -30,7 +30,7 @@ test_that("bayesplot tables match CmdStanMCMC and posterior draw indices", {
                    bayesplot::nuts_params(proxy, pars = selected))
   expect_error(bayesplot::nuts_params(fit, pars = "bad"))
 
-  df <- posterior::as_draws_df(as_draws_array(fit))
+  df <- posterior::as_draws_df(posterior::as_draws_array(fit))
   expect_identical(lp$Chain, df$.chain)
   expect_identical(lp$Iteration, df$.iteration)
   expect_equal(lp$Value, as.vector(fit$sampler[, , "lp__"]))
@@ -64,10 +64,10 @@ test_that("bayesplot tables match CmdStanMCMC and posterior draw indices", {
     bayesplot::mcmc_nuts_energy(plot_np),
     bayesplot::mcmc_nuts_acceptance(plot_np, lp),
     bayesplot::mcmc_nuts_treedepth(plot_np, lp),
-    bayesplot::mcmc_parcoord(as_draws_array(fit), np = plot_np),
+    bayesplot::mcmc_parcoord(posterior::as_draws_array(fit), np = plot_np),
     bayesplot::mcmc_rhat(bayesplot::rhat(fit)),
     bayesplot::mcmc_neff(bayesplot::neff_ratio(fit)),
-    bayesplot::mcmc_trace(as_draws_array(fit), pars = "mu", np = plot_np)
+    bayesplot::mcmc_trace(posterior::as_draws_array(fit), pars = "mu", np = plot_np)
   ), NA)
   # These three upstream functions return composite grids, including for
   # CmdStanMCMC. The remaining acceptance calls return ggplot objects.
@@ -81,8 +81,8 @@ test_that("saved, thinned warmup is excluded consistently", {
   fit <- sample_model(es_model(), chains = 2, seed = 2, warmup = 101,
                       samples = 201, thin = 3, save_warmup = TRUE, refresh = 0)
   expect_equal(fit$warmup_draws, 34L)
-  expect_equal(unname(dim(as_draws_array(fit))[1L]), 67L)
-  expect_equal(unname(dim(as_draws_array(fit, inc_warmup = TRUE))[1L]), 101L)
+  expect_equal(unname(dim(posterior::as_draws_array(fit))[1L]), 67L)
+  expect_equal(unname(dim(posterior::as_draws_array(fit, inc_warmup = TRUE))[1L]), 101L)
   expect_equal(nrow(bayesplot::log_posterior(fit)), 67L * 2L)
   expect_equal(nrow(bayesplot::log_posterior(fit, inc_warmup = TRUE)), 101L * 2L)
   s <- summary(fit)

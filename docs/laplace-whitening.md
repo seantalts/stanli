@@ -23,8 +23,9 @@ The sampler then runs on `z` with an identity metric. Output rows, generated
 quantities, and initial values still use the original parameters.
 
 The default sampler does not change, and nothing here runs unless you call
-`laplace_whiten()`. The first call in a session warns that the feature is
-experimental (`ExperimentalWarning` in Python; a message in R).
+`stanli.laplace_whiten()` in Python (or the internal R helper
+`stanli:::laplace_whiten()`). The first call in a session warns that the feature
+is experimental (`ExperimentalWarning` in Python; a message in R).
 
 ## When it helps
 
@@ -104,11 +105,12 @@ lap = model.laplace(draws=1000, seed=1)
 bs_model = whitened.bridgestan_model()
 ```
 
-R (`Matrix` is optional and only used to wrap `report$L` as a `dgCMatrix`):
+R (`Matrix` is optional and only used to wrap `report$L` as a `dgCMatrix`;
+kept internal as `stanli:::` until the factor and report schema stabilize):
 
 ```r
 m <- stanli_model(file = "model.stan", data = data)
-out <- laplace_whiten(m, seed = 1)
+out <- stanli:::laplace_whiten(m, seed = 1)
 
 # NUTS sampling in whitened coordinates
 fit <- sample_model(out$model, chains = 4, warmup = 200, samples = 1000,

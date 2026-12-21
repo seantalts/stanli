@@ -16,13 +16,13 @@ test_that("native within-chain reductions reach sampling and gradients", {
   m <- stanli_model(code=reduce_source, data=data)
   # The partition does not depend on threads_per_chain, so a thread-safe
   # build keeps the reduction with one thread and runs its chunks in order.
-  expect_equal(m$reduce_sum_count, if (stanli_thread_safe()) 1L else 0L)
+  expect_equal(m$reduce_sum_count, if (isTRUE(stanli_runtime_info()$thread_safe)) 1L else 0L)
   for (bad in list(0, -1, 1.5, TRUE, "2", NA_real_, Inf, 2^40)) {
     expect_error(stanli_model(code=reduce_source, data=data, threads_per_chain=bad),
                  "threads_per_chain")
     expect_error(sample_model(m, threads_per_chain=bad), "threads_per_chain")
   }
-  if (!stanli_thread_safe()) {
+  if (!isTRUE(stanli_runtime_info()$thread_safe)) {
     expect_error(stanli_model(code=reduce_source, data=data, threads_per_chain=2),
                  "thread-safe")
     return(invisible(NULL))
@@ -36,7 +36,7 @@ test_that("native within-chain reductions reach sampling and gradients", {
 test_that("four-thread reduce_sum matches serial sampling across two chains", {
   skip_on_cran()
   skip_without_runtime()
-  skip_if_not(stanli_thread_safe())
+  skip_if_not(isTRUE(stanli_runtime_info()$thread_safe))
   data <- list(N=100000L, y=seq(-1, 2, length.out=100000))
   m <- stanli_model(code=reduce_source, data=data)
   args <- list(chains=2, warmup=25, samples=10, refresh=0, seed=123, max_depth=6)
@@ -89,7 +89,7 @@ test_that("sampling uses the thread count the model was built with", {
 
 test_that("a seed rebuild keeps the model's threads and transformed data seed", {
   skip_without_runtime()
-  skip_if_not(stanli_thread_safe())
+  skip_if_not(isTRUE(stanli_runtime_info()$thread_safe))
   code <- sub("parameters ", "transformed data { real shift = normal_rng(0,1); } parameters ",
               reduce_source, fixed=TRUE)
   code <- sub("mu ~ normal(0, 1)", "mu ~ normal(shift, 1)", code, fixed=TRUE)

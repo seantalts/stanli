@@ -158,33 +158,18 @@ neff_ratio.stanli_fit <- function(object, pars = NULL, ...) {
   fit_diagnostic(object, pars, "ess_bulk")
 }
 
-#' Extract pointwise log likelihoods
+#' Extract pointwise log likelihoods via rstantools::log_lik
 #'
+#' Registered as an S3 method for `rstantools::log_lik()` without masking it.
 #' Declare the pointwise log likelihood in Stan's generated quantities block,
 #' for example `vector[N] log_lik` with one log density per observation.
 #'
-#' @param object A fitted model.
+#' @param object A `stanli_fit`.
 #' @param variable Name of the pointwise log-likelihood variable.
-#' @param ... Arguments passed to methods.
+#' @param ... Unused.
 #' @return A numeric array (iteration, chain, observation), in Stan column order,
 #'   excluding saved warmup. A scalar variable retains a singleton third axis.
-#' @export
-log_lik <- function(object, ...) UseMethod("log_lik")
-
-# Other packages export a generic of this name too (rstantools, and brms and
-# rstanarm through it). Whichever is attached last masks the rest, so an
-# object this package has no method for is handed to that generic and not
-# refused here.
-#' @export
-log_lik.default <- function(object, ...) {
-  if (requireNamespace("rstantools", quietly = TRUE))
-    return(rstantools::log_lik(object, ...))
-  stop("no applicable method for 'log_lik' applied to an object of class \"",
-       class(object)[1L], "\"", call. = FALSE)
-}
-
-#' @rdname log_lik
-#' @export
+#' @exportS3Method rstantools::log_lik
 log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
   if (!is.character(variable) || length(variable) != 1L ||
       is.na(variable) || !nzchar(variable))
@@ -200,11 +185,11 @@ log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
 }
 
 #' @rdname stanli-ecosystem
-#' @param variable Pointwise log-likelihood variable passed to [log_lik()].
+#' @param variable Pointwise log-likelihood variable name in generated quantities.
 #' @param r_eff Optional relative effective sample sizes. By default computed
 #'   from the likelihood with `loo::relative_eff()` using the chain axis.
 loo.stanli_fit <- function(x, ..., variable = "log_lik", r_eff = NULL, cores = getOption("mc.cores", 1)) {
-  ll <- log_lik(x, variable = variable)
+  ll <- log_lik.stanli_fit(x, variable = variable)
   if (is.null(r_eff)) r_eff <- fit_loo_r_eff(ll, cores)
   loo::loo(ll, r_eff = r_eff, cores = cores, ...)
 }

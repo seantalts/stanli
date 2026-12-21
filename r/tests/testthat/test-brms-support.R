@@ -100,12 +100,13 @@ test_that("stanli_check_syntax accepts valid code and reports invalid code", {
   expect_error(stanli_check_syntax(c("a", "b")), "single string")
 })
 
-test_that("log_lik defers to rstantools for objects of other packages", {
+test_that("stanli does not mask rstantools::log_lik for other packages", {
   skip_if_not_installed("rstantools")
+  expect_false("log_lik" %in% getNamespaceExports("stanli"))
   other <- structure(list(), class = "not_a_stanli_object")
   registerS3method("log_lik", "not_a_stanli_object", function(object, ...) "theirs",
                    envir = asNamespace("rstantools"))
-  expect_identical(log_lik(other), "theirs")
+  expect_identical(rstantools::log_lik(other), "theirs")
 })
 
 test_that("a stanli fit completes a brmsfit that brms post-processes", {

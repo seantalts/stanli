@@ -57,7 +57,8 @@ it with
 "https://cloud.r-project.org"))`.
 
 The result is a `stanli_fit`, so [summary.stanli_fit()],
-[stanli_diagnose()], [as_draws_array()], [log_lik()] and the conversions
+[stanli_diagnose()], `posterior::as_draws_array()`, `rstantools::log_lik()`
+and the conversions
 to other fit classes work on it. Three things differ from a fit made by
 [sample_model()]. `metric` and `inv_metric` are `NULL`, because nutpie's
 mass matrix is not a Stan metric that another run can start from, and

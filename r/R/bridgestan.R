@@ -1,10 +1,5 @@
-#' Build id of the stanli runtime
-#'
-#' The string a BridgeStan client's model payload must carry for the runtime
-#' to accept it; see [bridgestan_data()].
-#'
-#' @return A single string.
-#' @export
+#' @keywords internal
+#' @noRd
 stanli_build_id <- function() {
   load_runtime()
   .Call("stanli_r_build_id")
@@ -14,7 +9,8 @@ stanli_build_id <- function() {
 #'
 #' Stanli's runtime exposes BridgeStan's C interface, so a BridgeStan client
 #' can sample a stanli model without a C++ toolchain. The client loads
-#' [stanli_runtime_path()] as the model library and passes the string this
+#' the runtime library (`stanli_runtime_info()$path`) as the model library and
+#' passes the string this
 #' function returns as the model's data. The string is the model's data
 #' object with one added key, `"__stanli"`, holding the runtime build id,
 #' the compiled model and its name. The runtime refuses a payload whose
@@ -77,7 +73,8 @@ nutpie_reserved <- c("model", "data", "num_draws", "num_warmup", "num_chains",
 #' "https://cloud.r-project.org"))`.
 #'
 #' The result is a `stanli_fit`, so [summary.stanli_fit()],
-#' [stanli_diagnose()], [as_draws_array()], [log_lik()] and the conversions
+#' [stanli_diagnose()], `posterior::as_draws_array()`, `rstantools::log_lik()`
+#' and the conversions
 #' to other fit classes work on it. Three things differ from a fit made by
 #' [sample_model()]. `metric` and `inv_metric` are `NULL`, because nutpie's
 #' mass matrix is not a Stan metric that another run can start from, and

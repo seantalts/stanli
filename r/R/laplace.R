@@ -78,35 +78,8 @@ laplace_whitening_notice <- function() {
     "against one fit with the default sampler. See docs/laplace-whitening.md."))
 }
 
-#' Whiten a model around a point (experimental)
-#'
-#' A new model over coordinates `z` with `q = q_hat + P' L^-T z`, where `q` is
-#' the unconstrained vector of `model`, `(P v)[i] = v[perm[i]]`, and `L` is a
-#' lower triangular factor with `P Q P' = L L'`. `Q` is usually the negative
-#' Hessian of the log density at `q_hat`, so `z` is close to standard normal.
-#' The log density is that of `model` at `q(z)` plus the constant
-#' `log|det(dq/dz)| = -log|det L|` (and `- sum(log(abs(c)))` with `lowrank`),
-#' so it is a density over `z` with the same normalizing constant:
-#' [log_prob_grad()], `lp__`, bridge sampling and [as_stanfit()] all include
-#' it. Every algorithm runs on `z` unchanged; sample with
-#' `metric = "unit_e"`. Columns, constrained names and output rows are those of
-#' `model`. [unconstrain()] returns `z`, and unconstrained inits, modes and
-#' Hessians are in `z`. The result does not depend on `model` afterwards, and
-#' it survives the rebuild a run with a new seed does.
-#'
-#' @param model A `stanli_model`.
-#' @param q_hat The point to whiten around, on the unconstrained scale.
-#' @param perm A permutation of `1:n`.
-#' @param L A lower triangular factor with a nonzero diagonal: a `Matrix`
-#'   (the Matrix package must be installed), or a list with the 0-based CSC
-#'   arrays `p`, `i` and `x`.
-#' @param lowrank `NULL`, or `list(c, b, w)` with `c` of length `n` and `b`
-#'   and `w` `n` by `k` matrices. It inserts the factor
-#'   `diag(c) + tril(w b', -1)`, so that with `L` unit lower triangular and
-#'   `C C' = D + W W'` the precision is `P' L (D + W W') L' P`. See
-#'   [laplace_whiten()].
-#' @return A `stanli_model`.
-#' @export
+#' @keywords internal
+#' @noRd
 whiten <- function(model, q_hat, perm, L, lowrank = NULL) {
   laplace_whitening_notice()
   if (!inherits(model, "stanli_model"))
@@ -126,16 +99,8 @@ whiten <- function(model, q_hat, perm, L, lowrank = NULL) {
     values = as.double(arrays$x), lowrank = lowrank_arrays(lowrank, n)))
 }
 
-#' Annotations on a model's parameters
-#'
-#' The declaration annotations on each parameter, without the `@`:
-#' `@latent vector[J] a;` gives `list(a = "latent")`. Only parameters with at
-#' least one annotation are listed, in source order. Transformed parameters and
-#' generated quantities are not listed; an annotation on one has no effect.
-#'
-#' @param model A `stanli_model`.
-#' @return A named list of character vectors.
-#' @export
+#' @keywords internal
+#' @noRd
 parameter_annotations <- function(model) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
@@ -174,62 +139,8 @@ lw_report_factor <- function(r, n, matrix = has_matrix()) {
        dims = c(n, n))
 }
 
-#' Laplace-whiten a model (experimental)
-#'
-#' Finds the Laplace-approximate marginal mode of the hyperparameters and
-#' whitens `model` around it. `latent` names the parameters that make up the
-#' random effects `u`; every other parameter is a hyperparameter `theta`. In
-#' the unconstrained vector the latent block is those parameters' entries, so a
-#' simplex of K entries contributes K - 1. With `latent = NULL` the latent
-#' parameters are the ones declared `@latent` (see [parameter_annotations()]),
-#' and a model with none is an error. A `latent` argument wins when both are
-#' present.
-#'
-#' The runtime's builder, which Python's `laplace_whiten` also calls, does the
-#' work. The steps, with the defaults its benchmark used: start at the
-#' Pathfinder mean (or `init`) and find the sparsity pattern of the Hessian
-#' there; maximize over `theta` the marginal
-#' `log p(theta, u_hat(theta)) - log det(-H_uu) / 2` by L-BFGS, with `H_uu`
-#' from central differences of the gradient along the pattern; at the result
-#' take `Q = -H`, drop entries below `threshold` relative to
-#' `sqrt(Q_ii Q_jj)` and factor it with a sparse LDL'. If `Q` is not
-#' positive definite, `repair = "abs"` replaces each eigenvalue below `clip`
-#' (default 1e-8) times the largest absolute eigenvalue by its absolute value,
-#' floored at that level, as a low-rank correction to the sparse factor, and
-#' warns. `"abs_dense"` does it with a dense eigendecomposition and Cholesky,
-#' and `"clip"` raises eigenvalues below `clip` (default 1e-3) times the
-#' largest to that value; both are O(n^3).
-#'
-#' Run the whitened model with `metric = "unit_e"` and `adapt_metric = FALSE`
-#' (step-size adaptation only); a short warmup is enough. If the search for the
-#' marginal mode stops at `max_outer` (or `inner_iter`) without converging, the
-#' builder warns: raise `max_outer` (or `inner_iter`), or sample the whitened
-#' model with `metric = "diag_e"` and metric adaptation enabled
-#' (`adapt_metric = TRUE`, the default).
-#'
-#' @param model A `stanli_model`.
-#' @param latent Names of the latent parameters, or `NULL`.
-#' @param init An unconstrained starting point that replaces Pathfinder.
-#' @param seed Seed for Pathfinder, for the model and for the pattern probes,
-#'   or `NULL` (default) to draw one from R's RNG.
-#' @param max_outer,inner_iter L-BFGS iteration limits for `theta` and `u`.
-#' @param pattern_tolerance,threshold Relative thresholds for the Hessian
-#'   pattern and for the entries of `Q`.
-#' @param repair,clip How a `Q` that is not positive definite is repaired.
-#' @param hessian `"coloured"` (default) or `"dense"`, which calls
-#'   [log_prob_hessian()] at the mode.
-#' @param pattern `"probe"` (default) finds the pattern from a few dozen
-#'   gradients and checks it against three random gradient differences,
-#'   falling back to the dense Hessian with a warning if the check fails;
-#'   `"dense"` calls [log_prob_hessian()] at the start point.
-#' @return A list with `model`, the whitened model, and `report`: counts of
-#'   gradient evaluations by stage, `theta_hat`, the fill of the factor
-#'   (`nnz_L`), the repaired eigenvalue count (`n_clipped`) and `rank`, and
-#'   timings. `perm` and `latent_index` are 1-based. `L` is the factor: a
-#'   sparse `Matrix` when the Matrix package is installed, and otherwise a
-#'   list of its 0-based CSC arrays `p`, `i` and `x` with `dims`, a form that
-#'   [whiten()] also takes.
-#' @export
+#' @keywords internal
+#' @noRd
 laplace_whiten <- function(model, latent = NULL, init = NULL, seed = NULL,
                            max_outer = 60L, inner_iter = 2000L,
                            pattern_tolerance = 1e-6, threshold = 1e-6,

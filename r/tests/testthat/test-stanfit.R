@@ -261,7 +261,7 @@ test_that("as_stanfit leaves the random stream alone and permutes by seed", {
   runif(3)
   again <- as_stanfit(fit)
   expect_identical(sf@sim$permutation, again@sim$permutation)
-  expect_identical(sf@sim$permutation, as_rfit(fit)$rfit_permutation)
+  expect_identical(sf@sim$permutation, stanli:::as_rfit(fit)$rfit_permutation)
   other <- fit
   other$seed <- 9
   expect_false(identical(as_stanfit(other)@sim$permutation,

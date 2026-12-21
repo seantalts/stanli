@@ -1,20 +1,9 @@
 # The draws interface brms and the rest of the Stan R stack consume.
 
-#' Convert a fit to a draws array
+#' Convert a fit to a draws array (internal)
 #'
-#' Returns an object the posterior package understands: a
-#' `draws_array` with dimensions (iteration, chain, variable). Without
-#' posterior installed this is still a plain array with the same
-#' dimensions and dimnames, which is what most consumers actually read.
-#' For generic dispatch over arbitrary draw formats when `posterior` is
-#' attached, call `posterior::as_draws_array()` (or `posterior::as_draws*()`).
-#'
-#' @param x A `stanli_fit`.
-#' @param include_sampler Append the seven sampler columns (`lp__`,
-#'   `accept_stat__`, ...), which is what a CSV reader would see.
-#' @param inc_warmup Include saved warmup draws. Defaults to `FALSE`.
-#' @return A `draws_array`, or a plain array when posterior is absent.
-#' @export
+#' @keywords internal
+#' @noRd
 as_draws_array <- function(x, include_sampler = FALSE, inc_warmup = FALSE) {
   arr <- fit_draws_raw_array(x, include_sampler = include_sampler,
                              inc_warmup = inc_warmup)

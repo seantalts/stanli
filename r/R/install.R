@@ -58,19 +58,8 @@ runtime_cache_dir <- function(version = stanli_runtime_release) {
   file.path(tools::R_user_dir("stanli", "cache"), version)
 }
 
-#' Where the stanli runtime lives
-#'
-#' The path is taken from `STANLI_RUNTIME` when that is set (which is how
-#' a local build is used), then from a runtime bundled into the
-#' package (wasm builds bundle one at build time, since a browser cannot
-#' download it), and from the user cache directory otherwise. The cache
-#' path includes the release the package pins, so a runtime downloaded by
-#' an older version of the package is never picked up by a newer one.
-#' When that release's runtime is not in the cache but one installed by
-#' `stanli_install("dev")` is, the dev runtime is used.
-#'
-#' @return A file path, which may not exist yet.
-#' @export
+#' @keywords internal
+#' @noRd
 stanli_runtime_path <- function() {
   from_env <- Sys.getenv("STANLI_RUNTIME", "")
   if (nzchar(from_env)) return(from_env)
@@ -110,11 +99,15 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 #' `options(stanli.quiet_runtime_hint = TRUE)` hides it.
 #'
 #' @return A list with
+#'   * `available`: whether a runtime is loaded (`mode != "none"`).
 #'   * `mode`: `"builtin"` for the runtime compiled into the package,
 #'     `"external"` for a runtime library loaded from `path`, or `"none"`
 #'     when no runtime could be loaded.
 #'   * `path`: the library that was loaded, or `NA` for the built-in runtime.
-#'   * `build_id`: the runtime's build id (see [stanli_build_id()]), or `NA`.
+#'   * `build_id`: the runtime's build id (the string a BridgeStan client's
+#'     model payload must carry; see [bridgestan_data()]), or `NA`.
+#'   * `thread_safe`: whether the loaded runtime supports parallel threads,
+#'     or `NA` when no runtime could be loaded.
 #'   * `builtin_available`: whether this build of the package has a built-in
 #'     runtime.
 #'   * `note`: why a runtime file was not used, or `NA`.
@@ -126,10 +119,12 @@ stanli_runtime_info <- function() {
                      error = function(e) conditionMessage(e))
   bridge <- .Call("stanli_bridge_info")
   mode <- bridge$mode
-  list(mode = mode,
+  available <- !identical(mode, "none")
+  list(available = available,
+       mode = mode,
        path = bridge$path,
-       build_id = if (identical(mode, "none")) NA_character_
-                  else .Call("stanli_r_build_id"),
+       build_id = if (available) .Call("stanli_r_build_id") else NA_character_,
+       thread_safe = if (available) isTRUE(.Call("stanli_r_thread_safe")) else NA,
        builtin_available = builtin_runtime(),
        note = if (!is.na(failed)) failed
               else if (is.null(native_state$note)) NA_character_
@@ -153,8 +148,8 @@ stanli_runtime_info <- function() {
 #'
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its
-#'   ABI check will accept. Only that release's runtime is found by
-#'   [stanli_runtime_path()]; to run a different build, set
+#'   ABI check will accept. Only that release's runtime is loaded by
+#'   default; to run a different build, set
 #'   `STANLI_RUNTIME`. `"dev"` fetches the runtime built from the commit
 #'   that the package was installed from, for a package installed from
 #'   the main branch on GitHub. A package without a recorded commit gets
@@ -502,17 +497,15 @@ runtime_hint <- function(interactive = base::interactive(),
   runtime_hint()
 }
 
-#' Does this build report CmdStan's `lp__` exactly?
-#' @return Always `TRUE`: every build reproduces CmdStan's `lp__` exactly.
-#' @export
+#' @keywords internal
+#' @noRd
 stanli_exact_lp <- function() {
   load_runtime()
   .Call("stanli_r_exact_lp")
 }
 
-#' Can this build run chains in parallel threads?
-#' @return `TRUE` when the runtime was built with thread support.
-#' @export
+#' @keywords internal
+#' @noRd
 stanli_thread_safe <- function() {
   load_runtime()
   .Call("stanli_r_thread_safe")

@@ -115,7 +115,7 @@ the `cmdstanr` backend across the brms corpus formulas.
 
 ### rmsb and RStan-based packages
 
-stanli provides `as_stanfit()`, `as_rfit()`, and `as_stanmodel()` (for use
+stanli provides `as_stanfit()` and `as_stanmodel()` (for use
 with `rstan::sampling()`, `rstan::vb()`, and `rstan::optimizing()`) so
 packages and course scripts built on `rstan` —
 such as `rmsb` ordinal regression models — can run without a C++ compiler. See

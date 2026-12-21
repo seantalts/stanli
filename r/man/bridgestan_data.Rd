@@ -15,7 +15,8 @@ A single JSON string.
 \description{
 Stanli's runtime exposes BridgeStan's C interface, so a BridgeStan client
 can sample a stanli model without a C++ toolchain. The client loads
-[stanli_runtime_path()] as the model library and passes the string this
+the runtime library (`stanli_runtime_info()$path`) as the model library and
+passes the string this
 function returns as the model's data. The string is the model's data
 object with one added key, `"__stanli"`, holding the runtime build id,
 the compiled model and its name. The runtime refuses a payload whose

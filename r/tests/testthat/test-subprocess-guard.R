@@ -7,8 +7,8 @@ test_that("subprocess tests skip where R cannot start another process", {
 })
 
 test_that("thread tests skip on a runtime without threads", {
-  local_mocked_bindings(stanli_thread_safe = function() FALSE)
+  local_mocked_bindings(stanli_thread_safe = function() FALSE, .package = "stanli")
   expect_condition(skip_without_threads(), class = "skip")
-  local_mocked_bindings(stanli_thread_safe = function() TRUE)
+  local_mocked_bindings(stanli_thread_safe = function() TRUE, .package = "stanli")
   expect_no_condition(skip_without_threads())
 })

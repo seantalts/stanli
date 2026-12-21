@@ -27,7 +27,7 @@ test_that("fits that older versions saved still convert to every fit class", {
   expect_identical(meta$sampler_diagnostics,
                    c("accept_stat__", "divergent__", "energy__", "n_leapfrog__",
                      "stepsize__", "treedepth__"))
-  expect_s3_class(as_rfit(fit), "stanli_rfit")
+  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   skip_if_not_installed("rstan")
   sf <- as_stanfit(fit, model = NULL)
   expect_identical(sf@stan_args[[1L]]$sampler_t, "NUTS(diag_e)")
@@ -38,28 +38,28 @@ test_that("the adapters share one check of a fit's arrays and metadata", {
   fit <- legacy_fit()
   fit$thin <- NULL
   expect_error(as_cstanfit(fit), "lacks sampling metadata")
-  expect_s3_class(as_rfit(fit), "stanli_rfit")
+  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   # Each adapter needs only the fields that it reads: as_stanfit() reads
-  # NUTS's delta, and as_cstanfit() and as_rfit() the warmup draw count.
+  # NUTS's delta, and as_cstanfit() and stanli:::as_rfit() the warmup draw count.
   fit <- legacy_fit()
   fit$delta <- NULL
   expect_s3_class(as_cstanfit(fit), "stanli_cstanfit")
-  expect_s3_class(as_rfit(fit), "stanli_rfit")
+  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   fit <- legacy_fit()
   fit$warmup_draws <- NULL
   expect_error(as_cstanfit(fit), "lacks sampling metadata")
-  expect_error(as_rfit(fit), "lacks warmup metadata")
+  expect_error(stanli:::as_rfit(fit), "lacks warmup metadata")
   fit <- legacy_fit()
   fit$samples <- 21L
   expect_error(as_cstanfit(fit), "sampling metadata do not agree")
-  expect_s3_class(as_rfit(fit), "stanli_rfit")
+  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   fit <- legacy_fit()
   fit$warmup_draws <- 30L
-  expect_error(as_rfit(fit), "warmup metadata do not agree")
-  # A NUTS fit needs its diagnostics for the sampling views, not for as_rfit().
+  expect_error(stanli:::as_rfit(fit), "warmup metadata do not agree")
+  # A NUTS fit needs its diagnostics for the sampling views, not for stanli:::as_rfit().
   fit <- legacy_fit("lp__")
   expect_error(as_cstanfit(fit), "sampling metadata do not agree")
-  expect_s3_class(as_rfit(fit), "stanli_rfit")
+  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   skip_if_not_installed("rstan")
   fit <- legacy_fit()
   fit$thin <- NULL

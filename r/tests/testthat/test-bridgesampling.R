@@ -93,7 +93,7 @@ test_that("bridge sampling on a whitened model includes the whitening Jacobian",
   expect_equal(plain$logml, exact, tolerance = 0.05, scale = 1)
   for (name in names(cases)) {
     case <- cases[[name]]
-    whitened <- suppressMessages(whiten(model, q_hat, case$perm, case$L,
+    whitened <- suppressMessages(stanli:::whiten(model, q_hat, case$perm, case$L,
                                         lowrank = case$lowrank))
     fit <- sample_model(whitened, seed = 1, refresh = 0)
     set.seed(1)
@@ -133,7 +133,7 @@ test_that("bridge sampling explains that a fit without unconstrained draws canno
                "unconstrained draws that NUTS stores")
 })
 
-test_that("bridge sampling on a laplace_whiten() model includes the Jacobian", {
+test_that("bridge sampling on a stanli:::laplace_whiten() model includes the Jacobian", {
   skip_without_runtime()
   skip_if_not_installed("bridgesampling")
   # y[j] ~ normal(a[j], 1), a[j] ~ normal(mu, 1), mu ~ normal(0, 1), so
@@ -152,7 +152,7 @@ test_that("bridge sampling on a laplace_whiten() model includes the Jacobian", {
       target += normal_lpdf(a | mu, 1);
       target += normal_lpdf(y | a, 1);
     }", data = list(J = J, y = y))
-  out <- suppressMessages(suppressWarnings(laplace_whiten(model, seed = 3)))
+  out <- suppressMessages(suppressWarnings(stanli:::laplace_whiten(model, seed = 3)))
   expect_gt(abs(whitening_log_det(out$model$whitening)), 1)
   set.seed(1)
   plain <- bridgesampling::bridge_sampler(

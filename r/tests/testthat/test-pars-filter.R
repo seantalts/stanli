@@ -56,10 +56,10 @@ test_that("sample_model pars inclusion matches unfiltered draws bit-for-bit", {
   s <- summary(sub_base)
   expect_identical(s$variable, sub_base$columns)
   expect_equal(s$mean, summary(full)$mean[match(sub_base$columns, full$columns)])
-  ext <- extract(sub_base)
+  ext <- stanli:::extract(sub_base)
   expect_identical(sort(names(ext)), c("alpha", "beta", "lp__"))
   expect_identical(dim(ext$beta), c(80L, 3L))
-  expect_equal(ext$beta, extract(full)$beta)
+  expect_equal(ext$beta, stanli:::extract(full)$beta)
   meta <- as_cstanfit(sub_base)$metadata()
   expect_identical(meta$stan_variables, c("lp__", "alpha", "beta"))
   expect_identical(meta$stan_variable_sizes,
@@ -251,7 +251,7 @@ test_that("as_draws_array include_sampler works with filtered fits and saved war
                       save_warmup = TRUE, refresh = 0,
                       pars = c("alpha", "beta"))
 
-  da_post <- as_draws_array(fit, include_sampler = TRUE, inc_warmup = FALSE)
+  da_post <- stanli:::as_draws_array(fit, include_sampler = TRUE, inc_warmup = FALSE)
   expect_identical(unname(dim(da_post)),
                    c(30L, 2L, dim(fit$sampler)[3L] + 4L))
   expect_identical(dimnames(da_post)[[3L]],
@@ -259,7 +259,7 @@ test_that("as_draws_array include_sampler works with filtered fits and saved war
   expect_equal(as.numeric(unclass(da_post)[, , "alpha"]), as.numeric(fit$draws[26:55, , "alpha"]))
   expect_equal(as.numeric(unclass(da_post)[, , "lp__"]), as.numeric(fit$sampler[26:55, , "lp__"]))
 
-  da_all <- as_draws_array(fit, include_sampler = TRUE, inc_warmup = TRUE)
+  da_all <- stanli:::as_draws_array(fit, include_sampler = TRUE, inc_warmup = TRUE)
   expect_identical(unname(dim(da_all)),
                    c(55L, 2L, dim(fit$sampler)[3L] + 4L))
   expect_equal(as.numeric(unclass(da_all)[, , "alpha"]), as.numeric(fit$draws[, , "alpha"]))

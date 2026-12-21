@@ -28,7 +28,7 @@ model <- stanli_model("model.stan", data = data, threads_per_chain = 4)
 fit <- sample_model(model, chains = 4, parallel_chains = 2)
 fit$model$reduce_sum_count
 fit$model$reduce_sum_fallbacks
-# sample_cstan() and cstan_model(code)$sample() also take threads_per_chain.
+# cstan_model(code)$sample() also takes threads_per_chain.
 ```
 
 ```sh

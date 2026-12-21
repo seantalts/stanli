@@ -131,8 +131,8 @@ stanli-specific attributes documented in
 Declaration annotations (`@name`, e.g. `@latent`) are an upstream `stanc3`
 feature, not a stanli-only fork. stanli also offers experimental
 [Laplace whitening](docs/laplace-whitening.md) for hierarchical models with
-correlated random effects (opt-in via `stanli.laplace_whiten` /
-`laplace_whiten()`).
+correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
+`stanli:::laplace_whiten()` in R).
 
 ## Verified correctness and speed
 

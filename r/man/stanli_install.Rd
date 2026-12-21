@@ -13,8 +13,8 @@ stanli_install(
 \arguments{
 \item{version}{Release tag to fetch. Defaults to the release this
 version of the package was built against, which is the pairing its
-ABI check will accept. Only that release's runtime is found by
-[stanli_runtime_path()]; to run a different build, set
+ABI check will accept. Only that release's runtime is loaded by
+default; to run a different build, set
 `STANLI_RUNTIME`. `"dev"` fetches the runtime built from the commit
 that the package was installed from, for a package installed from
 the main branch on GitHub. A package without a recorded commit gets

@@ -137,7 +137,7 @@ test_that("legacy deserialized fits without cached variable_schema work", {
     class = "stanli_fit")
   meta <- stanli:::cstan_metadata(legacy_fit)
   expect_identical(meta$stan_variables, c("lp__", "alpha", "beta", "tp"))
-  ext <- extract(legacy_fit, pars = c("alpha", "tp"))
+  ext <- stanli:::extract(legacy_fit, pars = c("alpha", "tp"))
   expect_identical(names(ext), c("alpha", "tp"))
   expect_identical(names(ext$tp), c("1", "2"))
   expect_identical(dim(ext$tp[["2"]]), c(4L, 2L))

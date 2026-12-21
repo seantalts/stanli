@@ -1,20 +1,20 @@
 test_that("sample_cstan and its cached twin share one signature", {
   impl <- as.list(formals(stanli:::sample_cstan_impl))
-  expect_identical(as.list(formals(sample_cstan)), impl[names(impl) != "mir_cache"])
+  expect_identical(as.list(formals(stanli:::sample_cstan)), impl[names(impl) != "mir_cache"])
   expect_null(impl$mir_cache)
 })
 
 test_that("sample_cstan passes every argument on, including through wrappers", {
   testthat::local_mocked_bindings(sample_cstan_impl=function(...) list(...), .package="stanli")
-  got <- sample_cstan("code", chains = 3, refresh = 0)
-  expect_identical(names(got), setdiff(names(formals(sample_cstan)), "..."))
+  got <- stanli:::sample_cstan("code", chains = 3, refresh = 0)
+  expect_identical(names(got), setdiff(names(formals(stanli:::sample_cstan)), "..."))
   expect_identical(got[c("model_code", "chains", "parallel_chains", "refresh", "seed")],
                    list(model_code = "code", chains = 3, parallel_chains = NULL,
                         refresh = 0, seed = NULL))
   expect_null(got$mir_cache)
   # Arguments that arrive through another function's dots are evaluated
   # where they were written.
-  wrapper <- function(...) sample_cstan("code", ...)
+  wrapper <- function(...) stanli:::sample_cstan("code", ...)
   outer <- function(n) wrapper(chains = n, cpp_options = list())
   got <- outer(5)
   expect_identical(got$chains, 5)
@@ -75,7 +75,7 @@ test_that("model sampling exactly preserves draws, diagnostics, RNG and starts",
   init <- list(a=.2,sigma=.8)
   args <- list(chains=2,parallel_chains=2,iter_warmup=30,iter_sampling=31,
     adapt_delta=.9,max_treedepth=8,seed=11,thin=3,save_warmup=TRUE,refresh=0)
-  reference <- do.call(sample_cstan,c(list(model_code=code,init=init),args))
+  reference <- do.call(stanli:::sample_cstan,c(list(model_code=code,init=init),args))
   for (start in list(init,list(init,init),function(chain_id) init)) {
     fit <- do.call(model$sample,c(args,list(init=start)))
     expect_identical(fit$stanli_fit()$draws,reference$stanli_fit()$draws)
@@ -89,7 +89,7 @@ test_that("model sampling exactly preserves draws, diagnostics, RNG and starts",
   set.seed(27)
   first <- model$sample(chains=1,iter_warmup=20,iter_sampling=20,refresh=0)
   set.seed(27)
-  second <- sample_cstan(code,chains=1,iter_warmup=20,iter_sampling=20,refresh=0)
+  second <- stanli:::sample_cstan(code,chains=1,iter_warmup=20,iter_sampling=20,refresh=0)
   expect_identical(first$draws(),second$draws())
   expect_identical(first$sampler_diagnostics(),second$sampler_diagnostics())
 })
@@ -162,7 +162,7 @@ model { mu ~ normal(twice(1.5), 1); }
                          iter_sampling = 10, seed = 1, refresh = 0)
   expect_identical(dim(fit_retry$draws())[1L], 10L)
 
-  # Nested sample_cstan() inside an init callback uses its own include_paths.
+  # Nested stanli:::sample_cstan() inside an init callback uses its own include_paths.
   dir_a <- tempfile("cstan-inc-a-")
   dir_b <- tempfile("cstan-inc-b-")
   dir.create(file.path(dir_a, "functions"), recursive = TRUE)
@@ -181,7 +181,7 @@ model { mu ~ normal(twice(1.5), 1); }
   outer_fit <- outer_m$sample(
     chains = 1, iter_warmup = 20, iter_sampling = 20, seed = 1, refresh = 0,
     init = function() {
-      inner_fit <- sample_cstan(nested_code, include_paths = dir_b,
+      inner_fit <- stanli:::sample_cstan(nested_code, include_paths = dir_b,
                                 chains = 1, iter_warmup = 20, iter_sampling = 20,
                                 seed = 2, refresh = 0)
       inner_mean <<- mean(inner_fit$draws()[, , "x"])
