@@ -17,7 +17,6 @@ test_that("native within-chain reductions reach sampling and gradients", {
   # The partition does not depend on threads_per_chain, so a thread-safe
   # build keeps the reduction with one thread and runs its chunks in order.
   expect_equal(m$reduce_sum_count, if (stanli_thread_safe()) 1L else 0L)
-  args <- list(chains=2, warmup=25, samples=10, refresh=0, seed=123, max_depth=6)
   for (bad in list(0, -1, 1.5, TRUE, "2", NA_real_, Inf, 2^40)) {
     expect_error(stanli_model(code=reduce_source, data=data, threads_per_chain=bad),
                  "threads_per_chain")
@@ -28,6 +27,19 @@ test_that("native within-chain reductions reach sampling and gradients", {
                  "thread-safe")
     return(invisible(NULL))
   }
+  wrapper <- expect_silent(cstan_model(reduce_source)$sample(data=data, chains=1,
+      iter_warmup=150, iter_sampling=5, threads_per_chain=2, refresh=0))
+  expect_equal(wrapper$stanli_fit()$model$reduce_sum_count, 1L)
+  expect_equal(wrapper$stanli_fit()$model$threads_per_chain, 2)
+})
+
+test_that("four-thread reduce_sum matches serial sampling across two chains", {
+  skip_on_cran()
+  skip_without_runtime()
+  skip_if_not(stanli_thread_safe())
+  data <- list(N=100000L, y=seq(-1, 2, length.out=100000))
+  m <- stanli_model(code=reduce_source, data=data)
+  args <- list(chains=2, warmup=25, samples=10, refresh=0, seed=123, max_depth=6)
   threaded <- stanli_model(code=reduce_source, data=data, threads_per_chain=4)
   a <- do.call(sample_model, c(list(threaded), args, list(parallel_chains=2)))
   expect_equal(a$model$reduce_sum_count, 1L)
@@ -46,10 +58,6 @@ test_that("native within-chain reductions reach sampling and gradients", {
   small <- stanli_model(code=reduce_source, data=list(N=3L, y=c(0,1,2)), threads_per_chain=4)
   expect_equal(small$reduce_sum_count, 0L)
   expect_gt(length(small$reduce_sum_fallbacks), 0)
-  wrapper <- expect_silent(cstan_model(reduce_source)$sample(data=data, chains=1,
-      iter_warmup=150, iter_sampling=5, threads_per_chain=2, refresh=0))
-  expect_equal(wrapper$stanli_fit()$model$reduce_sum_count, 1L)
-  expect_equal(wrapper$stanli_fit()$model$threads_per_chain, 2)
 })
 
 test_that("sampling uses the thread count the model was built with", {

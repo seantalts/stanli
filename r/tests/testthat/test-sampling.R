@@ -1330,3 +1330,40 @@ test_that("partial unconstrain treats omitted zero-size parameters as complete",
     "No usable starting values in 1 attempt"
   )
 })
+
+test_that("_R_CHECK_LIMIT_CORES_ caps default parallel_chains to min(chains, 2L)", {
+  old <- Sys.getenv("_R_CHECK_LIMIT_CORES_", unset = NA_character_)
+  on.exit(if (is.na(old)) Sys.unsetenv("_R_CHECK_LIMIT_CORES_") else
+    Sys.setenv("_R_CHECK_LIMIT_CORES_" = old), add = TRUE)
+
+  Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
+  expect_identical(stanli:::default_parallel_chains(1L), 1L)
+  expect_identical(stanli:::default_parallel_chains(4L), 4L)
+
+  Sys.setenv("_R_CHECK_LIMIT_CORES_" = "true")
+  expect_identical(stanli:::default_parallel_chains(1L), 1L)
+  expect_identical(stanli:::default_parallel_chains(2L), 2L)
+  expect_identical(stanli:::default_parallel_chains(4L), 2L)
+
+  captured <- NULL
+  testthat::local_mocked_bindings(
+    stanli_model = function(...) structure(list(n_unconstrained = 1L), class = "stanli_model"),
+    sample_model = function(..., parallel_chains) {
+      captured <<- parallel_chains
+      list(parallel_chains = parallel_chains)
+    },
+    as_cstanfit = identity,
+    .package = "stanli"
+  )
+
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  expect_identical(captured, 2L)
+
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }",
+               chains = 4, parallel_chains = 4)
+  expect_identical(captured, 4)
+
+  Sys.unsetenv("_R_CHECK_LIMIT_CORES_")
+  sample_cstan("parameters { real x; } model { x ~ std_normal(); }", chains = 4)
+  expect_identical(captured, 4L)
+})

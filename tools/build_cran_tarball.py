@@ -564,6 +564,13 @@ def cran_description(text: str) -> str:
         if not any(re.match(package + r"\b", s) for s in imports):
             imports.append(f"{package} ({DEPENDENCY_VERSIONS[package]})")
     _set_field(fields, "Imports", ",\n    ".join(imports))
+    suggests = _get_field(fields, "Suggests")
+    if suggests is not None:
+        kept = [s.strip() for s in suggests.replace("\n", " ").split(",")
+                if s.strip() and not any(
+                    re.match(pkg + r"\b", s.strip())
+                    for pkg in ("RcppParallel", "StanHeaders"))]
+        _set_field(fields, "Suggests", ",\n    ".join(kept))
     _set_field(fields, "LinkingTo", ",\n    ".join(
         f"{p} ({DEPENDENCY_VERSIONS[p]})" for p in LINKING_TO))
 

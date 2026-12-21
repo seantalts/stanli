@@ -956,7 +956,9 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            msg = "refresh must be a single nonnegative integer")
   pathfinder_init <- check_pathfinder_init(init, pathfinder_init)
   load_runtime()
-  if (is.null(parallel_chains)) parallel_chains <- max(opts$chains, 1L)
+  if (is.null(parallel_chains)) {
+    parallel_chains <- default_parallel_chains(opts$chains)
+  }
   parallel_chains <- check_integer(parallel_chains, "parallel_chains", min = 1L)
   opts <- c(opts, list(num_threads = parallel_chains, chain_id = chain_id))
   .Call("stanli_r_check_sample_options", opts)
@@ -1117,7 +1119,9 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   model <- fit$model
   threads_per_chain <- run_threads(model, threads_per_chain, "sample_more")
   load_runtime()
-  if (is.null(parallel_chains)) parallel_chains <- fit$chains
+  if (is.null(parallel_chains)) {
+    parallel_chains <- default_parallel_chains(fit$chains)
+  }
   parallel_chains <- check_integer(parallel_chains, "parallel_chains", min = 1L)
   opts <- list(
     seed = as.integer(fit$seed),
@@ -1208,6 +1212,11 @@ check_number <- function(x, name, min = NULL, max = NULL, strict = FALSE,
     stop(msg, call. = FALSE)
   }
   as.double(x)
+}
+
+default_parallel_chains <- function(chains) {
+  chains <- max(as.integer(chains), 1L)
+  if (nzchar(Sys.getenv("_R_CHECK_LIMIT_CORES_"))) min(chains, 2L) else chains
 }
 
 check_chain_id <- function(chain_id, chains) {
