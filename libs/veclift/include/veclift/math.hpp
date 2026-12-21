@@ -7,6 +7,28 @@
 // rounding steps at kRoundShift ties) and respects the caller's `use_fma` flag
 // so interpreter, AOT lane helpers, scalar JIT, and SIMD kernels stay
 // bit-for-bit aligned when configured with the same FMA policy.
+//
+// The log/log1p, erfc, and lgamma emitters and coefficients (e_log.c,
+// s_log1p.c, s_erf.c, and e_lgamma_r.c) are derived from Sun Microsystems'
+// FDLIBM. Verbatim notices:
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunSoft, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 #ifndef VECLIFT_MATH_HPP
 #define VECLIFT_MATH_HPP
 

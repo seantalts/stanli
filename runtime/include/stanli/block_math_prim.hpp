@@ -5,6 +5,18 @@
 //     log1p_unit) shared by WASM SIMD128 block helpers and fused_glm_math.hpp
 //
 // Zero Eigen, Boost, TBB, SUNDIALS, or Stan Math headers.
+//
+// The log_normal and log1p_unit algorithms/coefficients (from e_log.c and
+// s_log1p.c) are derived from Sun Microsystems' FDLIBM. Verbatim notice:
+//
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 #ifndef STANLI_BLOCK_MATH_PRIM_HPP
 #define STANLI_BLOCK_MATH_PRIM_HPP
 

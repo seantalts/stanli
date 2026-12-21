@@ -280,22 +280,59 @@ class DescriptionTest(unittest.TestCase):
         self.assertIn("LinkingTo", fields)
 
     def test_fdlibm_attribution_files(self):
-        notice = (REPO / "tools/cran/fdlibm-LICENSE.txt").read_text()
-        self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.", notice)
-        self.assertIn("Developed at SunPro, a Sun Microsystems, Inc. business.",
-                      notice)
-        self.assertIn("Developed at SunSoft, a Sun Microsystems, Inc. business.",
-                      notice)
-        self.assertIn("provided that this notice\n * is preserved.", notice)
+        for rel in ("tools/cran/fdlibm-LICENSE.txt", "THIRD_PARTY_LICENSES.md"):
+            notice = (REPO / rel).read_text()
+            self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
+                          notice, rel)
+            self.assertIn(
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+                notice, rel)
+            self.assertIn(
+                "Developed at SunSoft, a Sun Microsystems, Inc. business.",
+                notice, rel)
+            self.assertIn("provided that this notice\n * is preserved.",
+                          notice, rel)
         copyrights = (REPO / "tools/cran/COPYRIGHTS").read_text()
         self.assertIn("inst/licenses/fdlibm-LICENSE.txt", copyrights)
         self.assertIn("Sun Microsystems, Inc.", copyrights)
         for rel in ("runtime/include/stanli/block_math_special.hpp",
-                    "libs/veclift/include/veclift/math_tables.hpp"):
+                    "runtime/include/stanli/block_math_prim.hpp",
+                    "libs/veclift/include/veclift/math_tables.hpp",
+                    "libs/veclift/include/veclift/math.hpp"):
             header = (REPO / rel).read_text()
             self.assertIn("Copyright (C) 1993 by Sun Microsystems, Inc.",
                           header, rel)
             self.assertIn("provided that this notice", header, rel)
+
+    def test_check_bundled_stanc_js_rejects_bogus_stanli_sha(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            for rel in ("tools/check_bundled_stanc_js.sh",
+                        "tools/stanc_embed/provenance.sh",
+                        "tools/stanc_embed/fix_static_newline.sh",
+                        "tools/stanc_embed/install_overlay.sh",
+                        "deps/pins.env",
+                        "r/inst/js/stanc.js",
+                        "r/inst/js/stanc.js.src"):
+                dest = root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO / rel, dest)
+            for rel in ("compiler/js", "compiler/ocaml"):
+                shutil.copytree(REPO / rel, root / rel)
+            bogus_sha = "0" * 40
+            src_file = root / "r/inst/js/stanc.js.src"
+            src_file.write_text(
+                "\n".join(
+                    f"stanli_src_sha={bogus_sha}"
+                    if line.startswith("stanli_src_sha=") else line
+                    for line in src_file.read_text().splitlines()) + "\n")
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            proc = subprocess.run(
+                ["bash", "tools/check_bundled_stanc_js.sh"],
+                cwd=root, capture_output=True, text=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(bogus_sha, proc.stderr)
 
 
 def filled_templates() -> dict[str, str]:

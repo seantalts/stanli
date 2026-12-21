@@ -27,6 +27,17 @@ stanli_src_sha=$(recorded stanli_src_sha)
 [[ "$stanli_src_sha" =~ ^[0-9a-f]{40}$ ]]
 [ "$(recorded stanc3_src_repo)" = "$expected_repo" ]
 [ "$(recorded stanc3_src_sha)" = "$expected_revision" ]
+if ! git cat-file -e "${stanli_src_sha}^{commit}" 2>/dev/null; then
+  if git remote get-url origin >/dev/null 2>&1; then
+    if ! git fetch --no-tags --depth=1 origin "$stanli_src_sha"; then
+      echo "$record: stanli_src_sha=$stanli_src_sha could not be fetched from origin" >&2
+      exit 1
+    fi
+  elif [ "${STANLI_ALLOW_OFFLINE_STANC_CHECK:-0}" != 1 ]; then
+    echo "$record: stanli_src_sha=$stanli_src_sha is not present locally and no origin remote is configured" >&2
+    exit 1
+  fi
+fi
 if git cat-file -e "${stanli_src_sha}^{commit}" 2>/dev/null; then
   recorded_inputs_sha=$(
     while IFS= read -r input; do
@@ -52,6 +63,9 @@ if git cat-file -e "${stanli_src_sha}^{commit}" 2>/dev/null; then
   [ "$(printf '%s\n' "$recorded_pins" |
        sed -n 's/^STANC3_SRC_SHA=\([^ ]*\).*/\1/p')" = \
     "$(recorded stanc3_src_sha)" ]
+elif [ "${STANLI_ALLOW_OFFLINE_STANC_CHECK:-0}" != 1 ]; then
+  echo "$record: stanli_src_sha=$stanli_src_sha is not a valid commit" >&2
+  exit 1
 fi
 for key in opam_switch ocaml_target dune_version; do
   [ -n "$(recorded "$key")" ]
