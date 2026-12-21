@@ -712,13 +712,16 @@ void test_special() {
            {2, 3, 0.4}, {0.5, 0.5, 0.9}, {10, 2, 0.99}, {1.5, 7, 0.05}}) {
     const Call c = scalar(OP_INC_BETA, abz);
     const std::string tag = "inc_beta " + std::to_string(abz[0]);
+    // inc_beta_bwd uses dens::log_inc_beta_grad (more accurate than Stan Math's
+    // grad_reg_inc_beta), so primal values match bitwise (0.0) and adjoints
+    // agree within 1e-12.
     check_oracle(
         tag, c,
         [](std::vector<VarVec>& xs) {
           return std::vector<var>{
               stan::math::inc_beta(xs[0](0), xs[1](0), xs[2](0))};
         },
-        0.0);
+        1e-12, 1, 0.0);
     check_fd(tag, c, {0, 1, 2}, 1e-6);
   }
   for (const auto& abp : std::vector<std::vector<double>>{
