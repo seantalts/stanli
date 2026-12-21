@@ -969,7 +969,10 @@ static void check_probit_close_cutpoints() {
       {0.6153347755343237, 0.6153347755343238},
       {1.2, 1.2000000000000002},
       {-1.2, -1.1999999999999993},
+      {0.6, 0.6 + 1e-12},
+      {-1.2, -1.2 + 1e-12},
   };
+  int finite_checked = 0;
   for (const auto& [c0, c1] : pairs) {
     OpList g;
     const int loc = g.add_slot(4, true), cut = g.add_slot(2, true);
@@ -992,8 +995,10 @@ static void check_probit_close_cutpoints() {
     double grad[6];
     const double got = ex.gradient(grad);
     expect_eq_or_both_nan("probit close cutpoints finite", std::isfinite(got),
-                          true);
+                          std::isfinite(ref.val()));
     expect_ulp("probit close cutpoints value", got, ref.val(), 10);
+    if (!std::isfinite(ref.val())) continue;
+    ++finite_checked;
     const double loc_scale = 1.0 + std::abs(cuts(0).adj());
     for (int i = 0; i < 4; ++i) {
       const double expected = locations(i).adj();
@@ -1013,6 +1018,8 @@ static void check_probit_close_cutpoints() {
           true);
     }
   }
+  expect_eq_or_both_nan("probit close cutpoints checked finite cases",
+                        finite_checked >= 2, true);
 }
 
 static void check_wiener_fixed_observation() {

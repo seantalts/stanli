@@ -237,6 +237,11 @@ inline double std_normal_lcdf_val_deriv(double x, double* deriv) {
 // scalar only on extreme overflow/NaN/rare piecewise lanes.
 inline void std_normal_lcdf_val_deriv_block(const double* x, double* val,
                                             double* deriv, int nb) noexcept {
+  if constexpr (!block_math::kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i)
+      val[i] = std_normal_lcdf_val_deriv(x[i], deriv ? deriv + i : nullptr);
+    return;
+  }
   if (nb < 8) {
     for (int i = 0; i < nb; ++i)
       val[i] = std_normal_lcdf_val_deriv(x[i], deriv ? deriv + i : nullptr);
