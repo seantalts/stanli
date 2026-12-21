@@ -6,8 +6,10 @@ each chain. Every native build of stanli (`-DSTANLI_THREADS=ON`) produces
 **bit-identical draws across `auto` and all `threads_per_chain > 1`**
 (`2, 4, 8, ...`). Explicitly pinned `threads_per_chain = 1` skips automatic
 `OP_PAR_FOR` outlining so loops run inline without child-program compilation
-or chunk copy/merge overhead, agreeing within numerical tolerance. (Explicit
-`reduce_sum` stays bit-identical across all thread counts including `1`.)
+or chunk copy/merge overhead, agreeing to floating-point tolerance on log
+density and gradients (sampling the same posterior, though chaotic NUTS
+trajectories can diverge). (Explicit `reduce_sum` stays bit-identical across
+all thread counts including `1`.)
 
 Most heavy loops parallelize **automatically** with no changes to your `.stan`
 file. The browser build always runs each chain on one thread.
@@ -190,7 +192,8 @@ against CmdStan (see [benchmarks.md](benchmarks.md)): before adding threads,
   scheduling — never the chunk partition — draws remain bit-identical across
   `auto` and all `threads_per_chain > 1`. Pinning `threads_per_chain = 1` skips
   `OP_PAR_FOR` outlining so the loop runs inline with no child-program or chunk
-  copy/merge overhead (agreeing within numerical tolerance).
+  copy/merge overhead (agreeing to floating-point tolerance on log density and
+  gradients; chaotic NUTS trajectories can diverge).
 - **Memory & messages:** Compile-time data is shared across chunks and chain
   clones; parameter-dependent inputs copy only each chunk's slice range, and
   each worker keeps reusable scratch buffers plus the caller's thread-scoped

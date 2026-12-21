@@ -461,8 +461,9 @@ class Model:
     timing its first runs at 50 microseconds or more. Draws are bit-identical
     across ``"auto"`` and all ``threads_per_chain > 1`` (whether or not spare
     cores are used). The default, 1, keeps every chain on one thread and skips
-    automatic loop outlining so loops run inline (agreeing within numerical
-    tolerance), which suits several processes sharing a machine.
+    automatic loop outlining so loops run inline (agreeing to floating-point
+    tolerance on log density and gradients, though chaotic NUTS trajectories
+    can diverge), which suits several processes sharing a machine.
     ``model.threads_per_chain`` and ``fit.threads_per_chain`` then read
     ``"auto"``. See docs/within-chain-parallelism.md.
 

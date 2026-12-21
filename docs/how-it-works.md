@@ -419,7 +419,8 @@ as ODEs):
   `threads_per_chain > 1` (with pinned `threads_per_chain == 1` skipping
   outlining so loops run inline without chunk overhead), delivering
   multi-thread speedups with **byte-identical** draws across `auto` and all
-  `threads_per_chain > 1` (see
+  `threads_per_chain > 1` (pinned `threads_per_chain == 1` agrees to
+  floating-point tolerance on log density and gradients; see
   [within-chain-parallelism.md](within-chain-parallelism.md)).
 
 ### Recovering vector operations from scalar loops

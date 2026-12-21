@@ -77,7 +77,9 @@ int stanli_has_embedded_stanc(void);
  * skipped when threads_per_chain is explicitly pinned to 1 so loops run
  * inline without child-program compilation or chunk copy/merge overhead.
  * Draws are bit-identical across AUTO and all threads_per_chain > 1; pinned
- * threads_per_chain == 1 agrees within numerical tolerance.
+ * threads_per_chain == 1 agrees to floating-point tolerance on log density
+ * and gradients (sampling the same posterior, though chaotic NUTS
+ * trajectories can diverge).
  *
  * STANLI_THREADS_PER_CHAIN_AUTO builds with loop outlining enabled and a
  * single thread. Then stanli_sample gives each chain spare threads only when

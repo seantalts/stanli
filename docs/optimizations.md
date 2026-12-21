@@ -426,8 +426,9 @@ for (i in 1:N_subjects)
 - **Why it's still safe:** Log-density partials always combine in a fixed
   pairwise tree (`parfor_sum`) and gradient partials merge in fixed chunk order,
   giving **byte-identical** draws across `auto` and all `threads_per_chain > 1`
-  (pinned `threads_per_chain == 1` executes inline and agrees within numerical
-  tolerance; see [`within-chain-parallelism.md`](within-chain-parallelism.md)).
+  (pinned `threads_per_chain == 1` executes inline and agrees to floating-point
+  tolerance on log density and gradients, though chaotic NUTS trajectories can
+  diverge; see [`within-chain-parallelism.md`](within-chain-parallelism.md)).
 
 ### Representative speedups on real models
 
