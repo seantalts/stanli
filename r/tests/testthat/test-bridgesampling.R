@@ -286,14 +286,16 @@ test_that("bridge_sampler() on a model that runs threads uses native threads", {
   serial <- bridgesampling::bridge_sampler(fit, silent = TRUE)
   expect_identical(seen_cores, 1L)
   expect_identical(c(hits, ahead), c(0L, 0L))
-  test_cores <- if (identical(Sys.getenv("NOT_CRAN"), "true")) 4 else 2
+  # Batch evaluation with cores > 1 spawns one threads_per_chain = 2 reduction
+  # team per evaluator (>= 4 threads total), so guard it under CRAN's 2-core cap.
+  skip_on_cran()
   set.seed(1)
   if (.Platform$OS.type == "unix") {
     expect_warning(threaded <- bridgesampling::bridge_sampler(
-      fit, cores = test_cores, silent = TRUE), "does not fork")
+      fit, cores = 4, silent = TRUE), "does not fork")
   } else {
     threaded <- bridgesampling::bridge_sampler(
-      fit, cores = test_cores, silent = TRUE)
+      fit, cores = 4, silent = TRUE)
   }
   expect_identical(seen_cores, 1L)
   expect_gt(ahead, 0L)
