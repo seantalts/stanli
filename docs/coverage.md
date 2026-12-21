@@ -49,7 +49,7 @@ also verifies all 256 `student_t_qf` overloads).
 ### Unified Stan stdlib, custom derivatives, and matrix densities
 
 stanli's probability and math library is unified into a single embedded Stan
-standard library ([`runtime/stdlib/`](../runtime/stdlib/), <!--gen:stdlib_files-->130<!--/gen-->
+standard library ([`runtime/stdlib/`](../runtime/stdlib/), <!--gen:stdlib_files-->131<!--/gen-->
 `.stanfunctions` files compiled with stanc3 `--stdlib` into per-function
 Portable MIR programs bundled with their required helpers in `stdlib_mir.inc`),
 paired with `@vjp(...)` custom reverse-mode pullbacks for special functions such

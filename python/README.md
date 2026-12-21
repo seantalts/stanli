@@ -45,7 +45,7 @@ pip install -U stanli     # or: uv tool upgrade stanli
   experimental [Laplace whitening](https://github.com/seantalts/stanli/blob/main/python/README.md#bridgestan-and-laplace-whitening), and a
   BridgeStan interface for samplers such as `nutpie`.
 - **A standard library written in Stan:** distributions live in readable
-  `.stanfunctions` files (<!--gen:stdlib_files-->130<!--/gen--> files), and models can use the `@vjp`, `@grad`,
+  `.stanfunctions` files (<!--gen:stdlib_files-->131<!--/gen--> files), and models can use the `@vjp`, `@grad`,
   and `@vectorize`
   [language extensions](https://github.com/seantalts/stanli/blob/main/docs/language-extensions.md)
   (plus upstream `stanc3` declaration annotations such as `@latent`).

@@ -43,7 +43,7 @@ loop fusion, and 64-lane SIMD block lowering:
 
 ## Browsing the folders
 
-There are <!--gen:stdlib_files-->130<!--/gen--> `.stanfunctions` files in total.
+There are <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files in total.
 
 | Folder | Files | What is in it |
 | --- | --- | --- |
