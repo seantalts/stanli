@@ -169,13 +169,18 @@ int trtri_lower(int64_t n, double* a, int64_t lda) {
 
 void trsm_lower(bool left, bool trans, int64_t m, int64_t n, double alpha,
                 const double* l, int64_t ldl, double* b, int64_t ldb) {
+  trsm(left, /*lower=*/true, trans, m, n, alpha, l, ldl, b, ldb);
+}
+
+void trsm(bool left, bool lower, bool trans, int64_t m, int64_t n, double alpha,
+          const double* a, int64_t lda, double* b, int64_t ldb) {
   if (m == 0 || n == 0) return;
-  const char side = left ? 'L' : 'R', lo = 'L', t = trans ? 'T' : 'N',
-             nonunit = 'N';
-  const int im = dim(m), in = dim(n), il = ld(ldl), ib = ld(ldb);
+  const char side = left ? 'L' : 'R', uplo = lower ? 'L' : 'U',
+             t = trans ? 'T' : 'N', nonunit = 'N';
+  const int im = dim(m), in = dim(n), il = ld(lda), ib = ld(ldb);
   count();
   const BlasCallThreads call_threads;
-  dtrsm_(&side, &lo, &t, &nonunit, &im, &in, &alpha, l, &il, b, &ib);
+  dtrsm_(&side, &uplo, &t, &nonunit, &im, &in, &alpha, a, &il, b, &ib);
 }
 
 void trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,

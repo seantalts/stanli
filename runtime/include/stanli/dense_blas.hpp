@@ -175,6 +175,9 @@ int trtri_lower(int64_t n, double* a, int64_t lda);
 // B = alpha * op(L)^-1 * B (left) or alpha * B * op(L)^-1 (right), L lower.
 void trsm_lower(bool left, bool trans, int64_t m, int64_t n, double alpha,
                 const double* l, int64_t ldl, double* b, int64_t ldb);
+// General non-unit triangular solve supporting both lower and upper triangles.
+void trsm(bool left, bool lower, bool trans, int64_t m, int64_t n, double alpha,
+          const double* a, int64_t lda, double* b, int64_t ldb);
 // B = alpha * op(L) * B, L lower, from the left.
 void trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
                      const double* l, int64_t ldl, double* b, int64_t ldb);
@@ -224,6 +227,10 @@ inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
 inline bool use_cholesky(int64_t n) noexcept {
   return n >= blas::thresholds().cholesky_min_n && blas::active();
 }
+inline bool use_tri_solve(int64_t n, int64_t k) noexcept {
+  if (n < 4 || k < 1) return false;
+  return (n <= 16 || k >= 16 || (n >= 64 && k >= 12)) && blas::active();
+}
 inline bool use_mn_cov(int64_t n) noexcept {
   return n >= blas::thresholds().mn_cov_min_n && blas::active();
 }
@@ -252,8 +259,8 @@ inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
 inline bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m,
                  int64_t n, double alpha, const double* a, int64_t lda,
                  double* b, int64_t ldb) {
-  if (!lower || unit) return false;
-  blas::trsm_lower(left, trans, m, n, alpha, a, lda, b, ldb);
+  if (unit) return false;
+  blas::trsm(left, lower, trans, m, n, alpha, a, lda, b, ldb);
   return true;
 }
 inline bool trsm_lower(bool left, bool trans, int64_t m, int64_t n,
@@ -318,6 +325,7 @@ using jit_blas::trsm_lower;
 using jit_blas::use_cholesky;
 using jit_blas::use_gemm;
 using jit_blas::use_qr;
+using jit_blas::use_tri_solve;
 
 inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
@@ -359,6 +367,7 @@ inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
 inline bool use_cholesky(int64_t) noexcept { return false; }
+inline bool use_tri_solve(int64_t, int64_t) noexcept { return false; }
 inline bool use_mn_cov(int64_t) noexcept { return false; }
 inline bool use_tri_inverse(int64_t) noexcept { return false; }
 inline bool use_solve(int64_t) noexcept { return false; }
