@@ -5631,8 +5631,9 @@ void test_block_lane_call_unary() {
       }
     }
     // The elements' adjoints do not depend on how the loop sums; ops backed
-    // by a SIMD adj_slope callout (e.g. Tanh, Expm1) agree to <= 1e-14 rel.
-    if (u == UnaryOp::Tanh || u == UnaryOp::Expm1) {
+    // by a SIMD forward or adj_slope callout agree to <= 1e-14 rel.
+    if (u == UnaryOp::Tanh || u == UnaryOp::Expm1 || u == UnaryOp::Sin ||
+        u == UnaryOp::Cos || u == UnaryOp::Tan || u == UnaryOp::Erf) {
       for (size_t k = 1; k < g[0][0].size(); ++k)
         expect_true(tag + " close[" + std::to_string(k) + "]",
                     std::fabs(g[0][0][k] - g[1][0][k]) <=
@@ -5669,8 +5670,8 @@ void test_block_lane_call_binary() {
     }
     return true;
   };
-  for (const BinaryOp op :
-       {BinaryOp::MultiplyLog, BinaryOp::LogSumExp, BinaryOp::LogDiffExp}) {
+  for (const BinaryOp op : {BinaryOp::MultiplyLog, BinaryOp::LogSumExp,
+                            BinaryOp::LogDiffExp, BinaryOp::Atan2}) {
     constexpr int N = 70;  // one block of 64 and a partial block of 6
     const std::string tag = std::string("lane_call ") + binary_op_name(op);
     std::vector<double> pt(N + 1);

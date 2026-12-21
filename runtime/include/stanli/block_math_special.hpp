@@ -244,6 +244,21 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_scalar(double x) noexcept {
   }
 }
 
+// erf(x) for every double: odd minimax polynomial for |x| < 1.25 (preserving
+// +-0.0 and subnormal linearity), 1 - erfc_far(|x|) for 1.25 <= |x| < 6.0,
+// copysign(1.0, x) for |x| >= 6.0 (including +-Inf), NaN passthrough.
+STANLI_BLOCK_ALWAYS_INLINE double erf_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  if (a < kErfNearMax) return erf_near_lane(x);
+  if (a < kErfOneMax) return std::copysign(1.0 - erfc_far(a), x);
+  return a == a ? std::copysign(1.0, x) : x;
+}
+
+// The slope of erf, +2/sqrt(pi) * exp(-x^2) = -erfc_slope(x), for every double.
+STANLI_BLOCK_ALWAYS_INLINE double erf_slope_lane(double x) noexcept {
+  return -erfc_slope_lane(x);
+}
+
 // lgamma for positive x, after fdlibm's e_lgamma_r.c with each branch made a
 // lane select. Three regions, which block_lgamma runs as separate loops:
 // lgamma_lane_small for [kLgammaLaneMin, 2), lgamma_lane_mid for [2, 8) and

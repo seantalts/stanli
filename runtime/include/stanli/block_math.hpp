@@ -939,6 +939,385 @@ STANLI_BLOCK_NOINLINE inline void block_erfc_slope(const double* in,
   for (int i = 0; i < nb; ++i) out[i] = erfc_slope_lane(in[i]);
 }
 
+// ---------------------------------------------------------------------------
+// Portable SIMD 64-lane blocks: sin, cos, cos_slope, tan, atan, atan2, asin,
+// acos, erf, erf_slope.
+// ---------------------------------------------------------------------------
+
+// 64-lane sin(x) (<= 1 ULP): 3-part Cody-Waite reduction for |x| <= 2^19 with
+// exact std::sin fallback for huge |x|, near-pi/2 cancellation, +-Inf, and
+// NaN. On baseline x86-64 without AVX2, glibc's IFUNC libm is faster.
+STANLI_BLOCK_NOINLINE inline void block_sin(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_sin);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::sin(in[i]);
+    return;
+  }
+  int big = 0;
+  for (int i = 0; i < nb; ++i) big |= !(std::fabs(in[i]) <= kTrigPiO4);
+  if (!big) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double r = in[i];
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      const double sv = sin_estrin_lane(r, r2, r4, 0.0);
+      out[i] = std::fabs(r) < kTrigNearZeroMax ? r : sv;
+    }
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool range_ok = std::fabs(v) <= kTrigFastMax;
+    const double vx = range_ok ? v : 0.0;
+    const TrigRed t = trig_reduce(vx);
+    const bool ok = range_ok & trig_fast_ok(vx, t);
+    special |= ok ? 0 : 1;
+    out[i] = sin_fast_lane(vx, t);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      const bool range_ok = std::fabs(v) <= kTrigFastMax;
+      if (!range_ok || !trig_fast_ok(v, trig_reduce(v))) out[i] = std::sin(v);
+    }
+  }
+}
+
+// 64-lane cos(x) (<= 1 ULP): 3-part Cody-Waite reduction for |x| <= 2^19 with
+// exact std::cos fallback for huge |x|, near-pi/2 cancellation, +-Inf, and
+// NaN. On baseline x86-64 without AVX2, glibc's IFUNC libm is faster.
+STANLI_BLOCK_NOINLINE inline void block_cos(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_cos);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::cos(in[i]);
+    return;
+  }
+  int big = 0;
+  for (int i = 0; i < nb; ++i) big |= !(std::fabs(in[i]) <= kTrigPiO4);
+  if (!big) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double r = in[i];
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      out[i] = cos_estrin_lane(r, r2, r4, 0.0);
+    }
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool range_ok = std::fabs(v) <= kTrigFastMax;
+    const double vx = range_ok ? v : 0.0;
+    const TrigRed t = trig_reduce(vx);
+    const bool ok = range_ok & trig_fast_ok(vx, t);
+    special |= ok ? 0 : 1;
+    out[i] = cos_fast_lane(t);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      const bool range_ok = std::fabs(v) <= kTrigFastMax;
+      if (!range_ok || !trig_fast_ok(v, trig_reduce(v))) out[i] = std::cos(v);
+    }
+  }
+}
+
+// The slope of cos's pullback over a block's lanes: -sin(x), matching
+// stanlir_semantics.hpp (t * -std::sin(x)) including NaN sign behavior.
+STANLI_BLOCK_NOINLINE inline void block_cos_slope(const double* in, double* out,
+                                                  int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_cos_slope);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = -std::sin(in[i]);
+    return;
+  }
+  int big = 0;
+  for (int i = 0; i < nb; ++i) big |= !(std::fabs(in[i]) <= kTrigPiO4);
+  if (!big) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double r = in[i];
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      const double sv = sin_estrin_lane(r, r2, r4, 0.0);
+      out[i] = -(std::fabs(r) < kTrigNearZeroMax ? r : sv);
+    }
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool range_ok = std::fabs(v) <= kTrigFastMax;
+    const double vx = range_ok ? v : 0.0;
+    const TrigRed t = trig_reduce(vx);
+    const bool ok = range_ok & trig_fast_ok(vx, t);
+    special |= ok ? 0 : 1;
+    out[i] = -sin_fast_lane(vx, t);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      const bool range_ok = std::fabs(v) <= kTrigFastMax;
+      if (!range_ok || !trig_fast_ok(v, trig_reduce(v))) out[i] = -std::sin(v);
+    }
+  }
+}
+
+// 64-lane tan(x) (<= 1.7 ULP vs mpmath): 3-part Cody-Waite reduction reusing
+// sin_estrin_lane / cos_estrin_lane for |x| <= 2^19, exact std::tan fallback
+// for huge |x|, near-pole odd-quadrant lanes (|r_hi| < 1e-6), +-Inf, and NaN.
+STANLI_BLOCK_NOINLINE inline void block_tan(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_tan);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::tan(in[i]);
+    return;
+  }
+  int big = 0;
+  for (int i = 0; i < nb; ++i) big |= !(std::fabs(in[i]) <= kTrigPiO4);
+  if (!big) {
+    STANLI_LANES
+    for (int i = 0; i < nb; ++i) {
+      const double r = in[i];
+      const double r2 = r * r;
+      const double r4 = r2 * r2;
+      const double sv = sin_estrin_lane(r, r2, r4, 0.0);
+      const double cv = cos_estrin_lane(r, r2, r4, 0.0);
+      out[i] = std::fabs(r) < kTrigNearZeroMax ? r : (sv / cv);
+    }
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool range_ok = std::fabs(v) <= kTrigFastMax;
+    const double vx = range_ok ? v : 0.0;
+    const TrigRed t = trig_reduce(vx);
+    const bool pole = ((t.q & 1u) != 0) & (std::fabs(t.r_hi) < 1e-6);
+    const bool ok = range_ok & trig_fast_ok(vx, t) & !pole;
+    special |= ok ? 0 : 1;
+    out[i] = tan_fast_lane(ok ? vx : 0.0, ok ? t : TrigRed{0.0, 0.0, 0.0, 0u});
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double v = in[i];
+      const bool range_ok = std::fabs(v) <= kTrigFastMax;
+      if (!range_ok) {
+        out[i] = std::tan(v);
+      } else {
+        const TrigRed t = trig_reduce(v);
+        const bool pole = ((t.q & 1u) != 0) & (std::fabs(t.r_hi) < 1e-6);
+        if (!trig_fast_ok(v, t) || pole) out[i] = std::tan(v);
+      }
+    }
+  }
+}
+
+// 64-lane atan(x) (<= 1 ULP): branch-free 3-region reduction across the entire
+// double domain including +-0.0, subnormals, +-Inf, and NaN. On baseline x86-64
+// without AVX2, glibc's IFUNC libm is faster.
+STANLI_BLOCK_NOINLINE inline void block_atan(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_atan);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::atan(in[i]);
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) out[i] = atan_lane(in[i]);
+}
+
+// 64-lane asin(x) (<= 1 ULP): branch-free half-angle reduction for |x| <= 1.0,
+// exact std::asin fallback for |x| > 1.0 or NaN.
+STANLI_BLOCK_NOINLINE inline void block_asin(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_asin);
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool ok = std::fabs(v) <= 1.0;
+    special |= ok ? 0 : 1;
+    out[i] = asin_fast_lane(ok ? v : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 1.0)) out[i] = std::asin(in[i]);
+    }
+  }
+}
+
+// 64-lane acos(x) (<= 1 ULP): branch-free half-angle reduction for |x| <= 1.0,
+// exact std::acos fallback for |x| > 1.0 or NaN.
+STANLI_BLOCK_NOINLINE inline void block_acos(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_acos);
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool ok = std::fabs(v) <= 1.0;
+    special |= ok ? 0 : 1;
+    out[i] = acos_fast_lane(ok ? v : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 1.0)) out[i] = std::acos(in[i]);
+    }
+  }
+}
+
+// 64-lane binary atan2(y, x) (<= 1 ULP): branch-free quadrant-exact reduction
+// with r = min(|y|, |x|) / max(|y|, |x|) in [0, 1] for finite nonzero lanes,
+// exact std::atan2 fallback for +-0.0, +-Inf, and NaN. Opposing overlaps safe
+// via detail::run_binary_overlap.
+STANLI_BLOCK_NOINLINE inline void block_atan2(const double* a, const double* b,
+                                              double* out, int nb) noexcept {
+  if (detail::buffers_overlap(a, out, nb) ||
+      detail::buffers_overlap(b, out, nb)) [[unlikely]] {
+    detail::run_binary_overlap(a, b, out, nb, block_atan2);
+    return;
+  }
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double y = a[i];
+    const double x = b[i];
+    const double ay = std::fabs(y);
+    const double ax = std::fabs(x);
+    const bool ok = (ay > 0.0) & (ax > 0.0) & (ay < kInf) & (ax < kInf);
+    special |= ok ? 0 : 1;
+    out[i] = atan2_fast_lane(ok ? y : 1.0, ok ? x : 1.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double y = a[i];
+      const double x = b[i];
+      const double ay = std::fabs(y);
+      const double ax = std::fabs(x);
+      if (!((ay > 0.0) && (ax > 0.0) && (ay < kInf) && (ax < kInf)))
+        out[i] = std::atan2(y, x);
+    }
+  }
+}
+
+// 64-lane erf(x) (<= 1 ULP): region-dispatched between odd degree-25 minimax
+// polynomial (|x| < 1.25), 1 - erfc_far(|x|) (1.25 <= |x| < 6.0), and
+// copysign(1.0, x) (|x| >= 6.0, NaN passthrough). Compacted mixed chunks avoid
+// wasted erfc_far lanes.
+STANLI_BLOCK_NOINLINE inline void block_erf(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_erf);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = std::erf(in[i]);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int near = 0, mid = 0, far = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      near |= (a < kErfNearMax) ? 1 : 0;
+      mid |= (a >= kErfNearMax && a < kErfOneMax) ? 1 : 0;
+      far |= !(a < kErfOneMax) ? 1 : 0;
+    }
+    if (!mid && !far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = erf_near_lane(x[i]);
+    } else if (!near && !far) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        y[i] = std::copysign(1.0 - erfc_far(std::fabs(v)), v);
+      }
+    } else if (!mid) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        const double nv = erf_near_lane(a < kErfNearMax ? v : 0.0);
+        const double fv = (a == a) ? std::copysign(1.0, v) : v;
+        y[i] = (a < kErfNearMax) ? nv : fv;
+      }
+    } else {
+      alignas(64) double mid_x[kB], mid_y[kB];
+      int nm = 0;
+      for (int i = 0; i < m; ++i) {
+        const double a = std::fabs(x[i]);
+        if (a >= kErfNearMax && a < kErfOneMax) mid_x[nm++] = x[i];
+      }
+      STANLI_LANES
+      for (int i = 0; i < nm; ++i) {
+        const double v = mid_x[i];
+        mid_y[i] = std::copysign(1.0 - erfc_far(std::fabs(v)), v);
+      }
+      int km = 0;
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        if (a < kErfNearMax)
+          y[i] = erf_near_lane(v);
+        else if (a < kErfOneMax)
+          y[i] = mid_y[km++];
+        else
+          y[i] = (a == a) ? std::copysign(1.0, v) : v;
+      }
+    }
+  }
+}
+
+// The slope of erf's pullback over a block's lanes, +2/sqrt(pi) * exp(-x^2)
+// = -erfc_slope_lane(x): BLOCK_ERF's adj_slope_fn.
+STANLI_BLOCK_NOINLINE inline void block_erf_slope(const double* in, double* out,
+                                                  int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_erf_slope);
+    return;
+  }
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = -erfc_slope(in[i]);
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) out[i] = erf_slope_lane(in[i]);
+}
+
 }  // namespace block_math
 }  // namespace stanli
 

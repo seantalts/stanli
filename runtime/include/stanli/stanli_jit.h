@@ -127,6 +127,26 @@ typedef struct stanli_jit_jacobian_io {
   X(BLOCK_COSH, jit_block_cosh, block_cosh, Unary, Cosh, 1,                    \
     stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_SINH, 0)              \
   X(BLOCK_TANH_SLOPE, jit_block_tanh_slope, block_tanh_slope, Unary, Tanh, 1,  \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_SIN, jit_block_sin, block_sin, Unary, Sin, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COS, 0)               \
+  X(BLOCK_COS, jit_block_cos, block_cos, Unary, Cos, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COS_SLOPE, 0)         \
+  X(BLOCK_COS_SLOPE, jit_block_cos_slope, block_cos_slope, Unary, Cos, 1,      \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_TAN, jit_block_tan, block_tan, Unary, Tan, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ATAN, jit_block_atan, block_atan, Unary, Atan, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ASIN, jit_block_asin, block_asin, Unary, Asin, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ACOS, jit_block_acos, block_acos, Unary, Acos, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_ATAN2, jit_block_atan2, block_atan2, Binary, Atan2, 2,               \
+    stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
+  X(BLOCK_ERF, jit_block_erf, block_erf, Unary, Erf, 1,                        \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_ERF_SLOPE, 0)         \
+  X(BLOCK_ERF_SLOPE, jit_block_erf_slope, block_erf_slope, Unary, Erf, 1,      \
     stanli_jit_block_unary_fn, 0, 0, -1, 1)
 
 typedef enum stanli_jit_fn_id {

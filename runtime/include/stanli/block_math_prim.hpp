@@ -922,6 +922,325 @@ STANLI_BLOCK_ALWAYS_INLINE double pow_scalar(double x, double y) noexcept {
 }
 
 // ---------------------------------------------------------------------------
+// Portable SIMD elementary math: sin, cos, tan, atan, atan2, asin, acos, erf.
+// All polynomial and Lambert continued-fraction rational coefficients below
+// are freshly generated from exact mathematical definitions via 100-digit
+// mpmath (no third-party constants copied).
+// ---------------------------------------------------------------------------
+
+// Cody-Waite 3-part pi/2 constants (33 + 33 + 53 = 119 bits): kd * kPiO2_1 and
+// kd * kPiO2_2 are exact for |kd| <= 2^19 (|x| <= kTrigFastMax = 2^19).
+inline constexpr double kTrigFastMax = 0x1.0p19;
+inline constexpr double kTrigNearZeroMax = 0x1.0p-27;
+inline constexpr double kTrigCancelGuard = 0x1.0p-30;
+inline constexpr double kTwoOverPi = 0x1.45f306dc9c883p-1;
+inline constexpr double kPiO2_1 = 0x1.921fb54400000p+0;
+inline constexpr double kPiO2_2 = 0x1.0b4611a600000p-34;
+inline constexpr double kPiO2_3 = 0x1.3198a2e037073p-69;
+
+inline constexpr double kPiHi = 0x1.921fb54442d18p+1;
+inline constexpr double kPiLo = 0x1.1a62633145c07p-53;
+inline constexpr double kPiO2Hi = 0x1.921fb54442d18p+0;
+inline constexpr double kPiO2Lo = 0x1.1a62633145c07p-54;
+inline constexpr double kTanPiO8 = 0x1.a827999fcef32p-2;
+inline constexpr double kTan3PiO8 = 0x1.3504f333f9de6p+1;
+inline constexpr double kTwoOverSqrtPiHi = 0x1.20dd750429b6dp+0;
+inline constexpr double kTwoOverSqrtPiLo = 0x1.1ae3a914fed80p-56;
+
+// Chebyshev minimax for (sin(r)/r - 1)/r^2 on [0, (pi/4)^2], max rel err 7e-21.
+inline constexpr double kSinC1 = -0x1.5555555555555p-3;
+inline constexpr double kSinC2 = 0x1.1111111111110p-7;
+inline constexpr double kSinC3 = -0x1.a01a01a019938p-13;
+inline constexpr double kSinC4 = 0x1.71de3a5460a17p-19;
+inline constexpr double kSinC5 = -0x1.ae645412d7c83p-26;
+inline constexpr double kSinC6 = 0x1.61217f18c2927p-33;
+inline constexpr double kSinC7 = -0x1.ab17db2f2454bp-41;
+
+// Chebyshev minimax for (cos(r) - 1 + 0.5*r^2)/r^4 on [0, (pi/4)^2],
+// max abs err 4.9e-19.
+inline constexpr double kCosC1 = 0x1.5555555555555p-5;
+inline constexpr double kCosC2 = -0x1.6c16c16c16967p-10;
+inline constexpr double kCosC3 = 0x1.a01a019f4ebc8p-16;
+inline constexpr double kCosC4 = -0x1.27e4fa17e834bp-22;
+inline constexpr double kCosC5 = 0x1.1eeb68f65afa5p-29;
+inline constexpr double kCosC6 = -0x1.907dabea175ddp-37;
+
+// Chebyshev minimax for (atan(t)/t - 1)/t^2 on [0, tan(pi/8)^2],
+// max rel err 5.3e-18.
+inline constexpr double kAtanC1 = -0x1.5555555555555p-2;
+inline constexpr double kAtanC2 = 0x1.999999999937bp-3;
+inline constexpr double kAtanC3 = -0x1.24924924384f6p-3;
+inline constexpr double kAtanC4 = 0x1.c71c718681e47p-4;
+inline constexpr double kAtanC5 = -0x1.745d0b587715cp-4;
+inline constexpr double kAtanC6 = 0x1.3b126712f995bp-4;
+inline constexpr double kAtanC7 = -0x1.10faad2c3c903p-4;
+inline constexpr double kAtanC8 = 0x1.dfe9b40b7ab76p-5;
+inline constexpr double kAtanC9 = -0x1.a0aa7efdfe697p-5;
+inline constexpr double kAtanC10 = 0x1.4190f7be36a8cp-5;
+inline constexpr double kAtanC11 = -0x1.3a9d3ecd55026p-6;
+
+// Chebyshev minimax for (asin(s)/s - 1)/s^2 on [0, 0.25], max rel err 3.5e-18.
+inline constexpr double kAsinC1 = 0x1.5555555555556p-3;
+inline constexpr double kAsinC2 = 0x1.3333333332e87p-4;
+inline constexpr double kAsinC3 = 0x1.6db6db6e3844bp-5;
+inline constexpr double kAsinC4 = 0x1.f1c71c19f8d29p-6;
+inline constexpr double kAsinC5 = 0x1.6e8bb25868b49p-6;
+inline constexpr double kAsinC6 = 0x1.1c4d28ea04196p-6;
+inline constexpr double kAsinC7 = 0x1.c9d07d4d03ddbp-7;
+inline constexpr double kAsinC8 = 0x1.78186416c6a4ep-7;
+inline constexpr double kAsinC9 = 0x1.529a9bba29802p-7;
+inline constexpr double kAsinC10 = 0x1.62c22a53244ebp-8;
+inline constexpr double kAsinC11 = 0x1.1f0750c0651fcp-6;
+inline constexpr double kAsinC12 = -0x1.ec92eb603f636p-7;
+inline constexpr double kAsinC13 = 0x1.d924a1e3b6e41p-6;
+
+// Chebyshev minimax for (erf(x)/x - 2/sqrt(pi))/x^2 on [0, 1.25^2],
+// max rel err 3.2e-18.
+inline constexpr double kErfNearMax = 1.25;
+inline constexpr double kErfOneMax = 6.0;
+inline constexpr double kErfC1 = -0x1.812746b0379e7p-2;
+inline constexpr double kErfC2 = 0x1.ce2f21a042bbep-4;
+inline constexpr double kErfC3 = -0x1.b82ce31287709p-6;
+inline constexpr double kErfC4 = 0x1.565bcd0e228a9p-8;
+inline constexpr double kErfC5 = -0x1.c02db3efbc5f4p-11;
+inline constexpr double kErfC6 = 0x1.f9a324b5fd75fp-14;
+inline constexpr double kErfC7 = -0x1.f4d229216ac42p-17;
+inline constexpr double kErfC8 = 0x1.b9e3c2cb34aafp-20;
+inline constexpr double kErfC9 = -0x1.5f54a0f881c90p-23;
+inline constexpr double kErfC10 = 0x1.fafed0670536ep-27;
+inline constexpr double kErfC11 = -0x1.4918b05277817p-30;
+inline constexpr double kErfC12 = 0x1.657be5274e4e8p-34;
+inline constexpr double kErfC13 = -0x1.e610df07917fbp-39;
+
+struct TrigRed {
+  double r_hi;
+  double r_lo;
+  double p2_abs;
+  uint64_t q;
+};
+
+// Fast Cody-Waite reduction x = k*(pi/2) + (r_hi + r_lo) with r in [-pi/4,
+// pi/4], valid for |x| <= kTrigFastMax. Exact whenever |r_hi| >= |kd * kPiO2_2|
+// (enforced by trig_fast_ok). Preserves exact +-0.0.
+STANLI_BLOCK_ALWAYS_INLINE TrigRed trig_reduce(double x) noexcept {
+  const double z = madd(x, kTwoOverPi, kRoundShift);
+  const double kd = z - kRoundShift;
+  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
+  const double t1 = madd(-kd, kPiO2_1, x);
+  const double p2 = kd * kPiO2_2;
+  const double r_hi = t1 - p2;
+  const double r_lo = madd(-kd, kPiO2_3, (t1 - r_hi) - p2);
+  return {r_hi, r_lo, std::fabs(p2), ki};
+}
+
+inline constexpr double kTrigPiO4 = 0x1.921fb54442d18p-1;
+
+STANLI_BLOCK_ALWAYS_INLINE double sin_estrin_lane(double r_hi, double r2,
+                                                  double r4,
+                                                  double r_lo) noexcept {
+  const double p12 = madd(r2, kSinC2, kSinC1);
+  const double p34 = madd(r2, kSinC4, kSinC3);
+  const double p56 = madd(r2, kSinC6, kSinC5);
+  const double p = madd(r4, madd(r4, madd(r4, kSinC7, p56), p34), p12);
+  return r_hi + madd(r_hi * r2, p, madd(-0.5 * r2, r_lo, r_lo));
+}
+
+STANLI_BLOCK_ALWAYS_INLINE double cos_estrin_lane(double r_hi, double r2,
+                                                  double r4,
+                                                  double r_lo) noexcept {
+  const double p12 = madd(r2, kCosC2, kCosC1);
+  const double p34 = madd(r2, kCosC4, kCosC3);
+  const double p56 = madd(r2, kCosC6, kCosC5);
+  const double p = madd(r4, madd(r4, p56, p34), p12);
+  const Dd w = quick_two_sum(1.0, -0.5 * r2);
+  return w.hi + (w.lo + madd(r4, p, -(r_hi * r_lo)));
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool trig_fast_ok(double x,
+                                             const TrigRed& t) noexcept {
+  const double ax = std::fabs(x);
+  return (ax <= kTrigFastMax) &
+         !((ax > 1.0) & (std::fabs(t.r_hi) < kTrigCancelGuard + t.p2_abs));
+}
+
+// Fast sin(x) for |x| <= kTrigFastMax (and no extreme near-pi/2 cancellation).
+// Preserves +-0.0 and subnormals.
+STANLI_BLOCK_ALWAYS_INLINE double sin_fast_lane(double x,
+                                                const TrigRed& t) noexcept {
+  const double r2 = t.r_hi * t.r_hi;
+  const double r4 = r2 * r2;
+  const double sv = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double cv = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double mag = (t.q & 1u) ? cv : sv;
+  const double signed_v = (t.q & 2u) ? -mag : mag;
+  return std::fabs(x) < kTrigNearZeroMax ? x : signed_v;
+}
+
+// Fast cos(x) for |x| <= kTrigFastMax (and no extreme near-pi/2 cancellation).
+STANLI_BLOCK_ALWAYS_INLINE double cos_fast_lane(const TrigRed& t) noexcept {
+  const double r2 = t.r_hi * t.r_hi;
+  const double r4 = r2 * r2;
+  const double sv = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double cv = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double mag = (t.q & 1u) ? sv : cv;
+  return ((t.q + 1u) & 2u) ? -mag : mag;
+}
+
+// Fast tan(x) reusing sin_estrin_lane / cos_estrin_lane (<= 1.7 ULP vs mpmath,
+// zero extra constants).
+STANLI_BLOCK_ALWAYS_INLINE double tan_fast_lane(double x,
+                                                const TrigRed& t) noexcept {
+  const double r2 = t.r_hi * t.r_hi;
+  const double r4 = r2 * r2;
+  const double s = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double c = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
+  const double v = (t.q & 1u) ? (-c / s) : (s / c);
+  return std::fabs(x) < kTrigNearZeroMax ? x : v;
+}
+
+// Odd degree-21 minimax polynomial atan(t) for |t| <= tan(pi/8).
+STANLI_BLOCK_ALWAYS_INLINE double atan_core_lane(double t) noexcept {
+  const double t2 = t * t;
+  const double t4 = t2 * t2;
+  const double p12 = madd(t2, kAtanC2, kAtanC1);
+  const double p34 = madd(t2, kAtanC4, kAtanC3);
+  const double p56 = madd(t2, kAtanC6, kAtanC5);
+  const double p78 = madd(t2, kAtanC8, kAtanC7);
+  const double p910 = madd(t2, kAtanC10, kAtanC9);
+  const double q14 = madd(t4, p34, p12);
+  const double q58 = madd(t4, p78, p56);
+  const double q911 = madd(t4, kAtanC11, p910);
+  const double p = madd(t4 * t4, madd(t4 * t4, q911, q58), q14);
+  return madd(t * t2, p, t);
+}
+
+// Branch-free atan(x) for every double (including +-0.0, subnormals, +-Inf,
+// NaN) via 3-region reduction onto [-tan(pi/8), tan(pi/8)]. Uses exact
+// two_sum/two_prod residual for the (a - 1) / (a + 1) transform so accuracy
+// stays <= 1 ULP everywhere (including near tan(pi/8)).
+STANLI_BLOCK_ALWAYS_INLINE double atan_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const bool r0 = a <= kTanPiO8;
+  const bool r2 = a > kTan3PiO8;
+  const bool r1 = !r0 & !r2;
+  const double num = r0 ? a : (r2 ? -1.0 : a - 1.0);
+  const Dd den = r1 ? two_sum(a, 1.0) : Dd{r0 ? 1.0 : a, 0.0};
+  const double inv_d = r0 ? 1.0 : (1.0 / den.hi);
+  const double t = r0 ? a : (num * inv_d);
+  const Dd tp = two_prod(-t, den.hi);
+  const double t_lo = r1 ? (((tp.hi + num) + tp.lo) - t * den.lo) * inv_d : 0.0;
+  const double off_hi = r0 ? 0.0 : (r2 ? kPiO2Hi : 0.5 * kPiO2Hi);
+  const double off_lo = r0 ? 0.0 : (r2 ? kPiO2Lo : 0.5 * kPiO2Lo);
+  const double tv = atan_core_lane(t);
+  const double corr = t_lo * madd(-t, t, 1.0);
+  const Dd s = quick_two_sum(off_hi, tv);
+  const double mag = s.hi + (s.lo + (off_lo + corr));
+  const double res = std::copysign(mag, x);
+  return a == a ? (a < kTrigNearZeroMax ? x : res) : x;
+}
+
+// atan(r) for r in [0, 1] (used by atan2_fast_lane after swap so r <= 1).
+STANLI_BLOCK_ALWAYS_INLINE double atan_unit_lane(double r) noexcept {
+  const bool hi = r > kTanPiO8;
+  const double num = hi ? r - 1.0 : r;
+  const Dd den = hi ? two_sum(r, 1.0) : Dd{1.0, 0.0};
+  const double inv_d = hi ? (1.0 / den.hi) : 1.0;
+  const double t = hi ? (num * inv_d) : r;
+  const Dd tp = two_prod(-t, den.hi);
+  const double t_lo = hi ? (((tp.hi + num) + tp.lo) - t * den.lo) * inv_d : 0.0;
+  const double off_hi = hi ? 0.5 * kPiO2Hi : 0.0;
+  const double off_lo = hi ? 0.5 * kPiO2Lo : 0.0;
+  const double tv = atan_core_lane(t);
+  const double corr = t_lo * madd(-t, t, 1.0);
+  const Dd s = quick_two_sum(off_hi, tv);
+  return s.hi + (s.lo + (off_lo + corr));
+}
+
+// Fast branch-free atan2(y, x) for finite nonzero (y, x).
+STANLI_BLOCK_ALWAYS_INLINE double atan2_fast_lane(double y, double x) noexcept {
+  const double ay = std::fabs(y);
+  const double ax = std::fabs(x);
+  const bool swap = ay > ax;
+  const double num = swap ? ax : ay;
+  const double den = swap ? ay : ax;
+  const double r = num / den;
+  const double a = atan_unit_lane(r);
+  const bool xneg = (double_bits(x) >> 63) != 0;
+  const double mag =
+      swap ? (xneg ? (kPiO2Hi + a) + kPiO2Lo : (kPiO2Hi - a) + kPiO2Lo)
+           : (xneg ? (kPiHi - a) + kPiLo : a);
+  return std::copysign(mag, y);
+}
+
+// asin(s) - s = s^3 * P(s^2) on s in [0, 0.5].
+STANLI_BLOCK_ALWAYS_INLINE double asin_tail_lane(double s) noexcept {
+  const double s2 = s * s;
+  const double s4 = s2 * s2;
+  const double s8 = s4 * s4;
+  const double p12 = madd(s2, kAsinC2, kAsinC1);
+  const double p34 = madd(s2, kAsinC4, kAsinC3);
+  const double p56 = madd(s2, kAsinC6, kAsinC5);
+  const double p78 = madd(s2, kAsinC8, kAsinC7);
+  const double p910 = madd(s2, kAsinC10, kAsinC9);
+  const double p1112 = madd(s2, kAsinC12, kAsinC11);
+  const double q14 = madd(s4, p34, p12);
+  const double q58 = madd(s4, p78, p56);
+  const double q912 = madd(s4, p1112, p910);
+  const double q = madd(s8, madd(s8, kAsinC13, q912), q58);
+  return (s * s2) * madd(s8, q, q14);
+}
+
+// Branch-free asin(x) for |x| <= 1.0 (preserves +-0.0 and subnormals).
+STANLI_BLOCK_ALWAYS_INLINE double asin_fast_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const bool hi = a > 0.5;
+  const double s = hi ? std::sqrt(0.5 * (1.0 - a)) : a;
+  const double tail = asin_tail_lane(s);
+  const double lo_v = a + tail;
+  const Dd w = two_sum(kPiO2Hi, -2.0 * s);
+  const double hi_v = w.hi + (w.lo + (kPiO2Lo - 2.0 * tail));
+  const double res = std::copysign(hi ? hi_v : lo_v, x);
+  return a < kTrigNearZeroMax ? x : res;
+}
+
+// Branch-free acos(x) for |x| <= 1.0 (exact +0.0 at x = 1.0, full precision
+// as x -> 1^- via half-angle sqrt((1 - x) / 2)).
+STANLI_BLOCK_ALWAYS_INLINE double acos_fast_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const bool hi = a > 0.5;
+  const double s = hi ? std::sqrt(0.5 * (1.0 - a)) : x;
+  const double tail = asin_tail_lane(s);
+  const Dd wl = two_sum(kPiO2Hi, -x);
+  const double lo_v = wl.hi + (wl.lo + (kPiO2Lo - tail));
+  const double pos_hi = 2.0 * (s + tail);
+  const Dd wn = two_sum(kPiHi, -2.0 * s);
+  const double neg_hi = wn.hi + (wn.lo + (kPiLo - 2.0 * tail));
+  return hi ? (x >= 0.0 ? pos_hi : neg_hi) : lo_v;
+}
+
+// Odd degree-25 minimax polynomial for erf(x) on |x| < 1.25. Preserves +-0.0
+// and subnormal linearity erf(x) ~ (2/sqrt(pi)) * x.
+STANLI_BLOCK_ALWAYS_INLINE double erf_near_lane(double x) noexcept {
+  const double x2 = x * x;
+  const double x4 = x2 * x2;
+  const double x8 = x4 * x4;
+  const double p12 = madd(x2, kErfC2, kErfC1);
+  const double p34 = madd(x2, kErfC4, kErfC3);
+  const double p56 = madd(x2, kErfC6, kErfC5);
+  const double p78 = madd(x2, kErfC8, kErfC7);
+  const double p910 = madd(x2, kErfC10, kErfC9);
+  const double p1112 = madd(x2, kErfC12, kErfC11);
+  const double q14 = madd(x4, p34, p12);
+  const double q58 = madd(x4, p78, p56);
+  const double q912 = madd(x4, p1112, p910);
+  const double p = madd(x8, madd(x8, kErfC13, q912), q58);
+  const double q = madd(x8, p, q14);
+  const Dd p0 = two_prod(x, kTwoOverSqrtPiHi);
+  const double r = p0.hi + (p0.lo + madd(x * x2, q, x * kTwoOverSqrtPiLo));
+  return std::fabs(x) < kTrigNearZeroMax ? x * kTwoOverSqrtPiHi : r;
+}
+
+// ---------------------------------------------------------------------------
 // Single 513-entry integer lgamma lookup table: table[k] = lgamma(k) for
 // k = 1..512, table[0] = +inf.
 // ---------------------------------------------------------------------------
