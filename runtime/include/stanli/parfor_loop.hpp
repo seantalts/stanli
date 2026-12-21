@@ -13,8 +13,15 @@
 // ctx.eval_state->reduce when row_threads > 1, and serially in chunk order
 // otherwise. Chunk values combine via pairwise parfor_sum and chunk gradients
 // combine in fixed chunk order 0..C-1, guaranteeing bit-identical lp, grad,
-// and MCMC draws across all threads_per_chain. Lowest failing chunk's
-// exception always wins deterministically.
+// and MCMC draws across STANLI_THREADS_PER_CHAIN_AUTO and all
+// threads_per_chain > 1. Lowest failing chunk's exception always wins
+// deterministically.
+//
+// When threads_per_chain == 1 is explicitly pinned (not auto), outlining is
+// skipped (CompileOptions::outline_parfor = false) so the parent program
+// executes both plain and data-segmented loops inline without child-program
+// compilation or chunk copy/merge overhead; results agree with
+// threads_per_chain > 1 within numerical tolerance rather than bit-for-bit.
 //
 // threads_per_chain left on auto (capi.h) gives a sampling chain spare
 // cores only for these loops (auto_threads_per_chain), and a loop uses

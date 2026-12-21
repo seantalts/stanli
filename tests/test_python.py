@@ -5685,20 +5685,33 @@ def test_threads_per_chain_auto_gives_spare_cores_and_the_same_draws():
             return m, fit, _parfor_counts() - before
 
     m_auto, auto, auto_delta = run("auto")
-    _, one, one_delta = run(1)
+    m_one, one, one_delta = run(1)
     _, pinned, pinned_delta = run("auto", stan_num_threads="1")
     _, alone, alone_delta = run("auto", parallel_chains=1)
     assert auto.threads_per_chain == "auto" and one.threads_per_chain == 1
-    for fit in (auto, pinned, alone):
-        assert _same_bits(fit.draws(), one.draws())
-        assert _same_bits(fit.sampler_stats, one.sampler_stats)
+    for fit in (pinned, alone):
+        assert _same_bits(fit.draws(), auto.draws())
+        assert _same_bits(fit.sampler_stats, auto.sampler_stats)
+    # Pinned threads_per_chain=1 skips OP_PAR_FOR outlining (runs inline), so
+    # its lp/grad agree closely with auto rather than guaranteeing bit-parity.
+    q = np.full(m_auto.n_unconstrained, 0.15)
+    lp_auto, g_auto = m_auto.log_prob_grad(q)
+    lp_one, g_one = m_one.log_prob_grad(q)
+    assert np.allclose(lp_one, lp_auto, rtol=1e-12, atol=1e-12)
+    assert np.allclose(g_one, g_auto, rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(one.draws()))
 
     def quiet(c):
         team, serial, probe, declined = c
         return team == 0 and probe == 0 and declined == 0 and serial > 0
 
-    # threads_per_chain=1 and STAN_NUM_THREADS opt out: no timing, no team.
-    assert quiet(one_delta), one_delta
+    def no_parfor(c):
+        team, serial, probe, declined = c
+        return team == 0 and probe == 0 and declined == 0 and serial == 0
+
+    # threads_per_chain=1 skips outlining altogether; STAN_NUM_THREADS keeps
+    # outlining (for bit-parity with auto) without timing or starting a team.
+    assert no_parfor(one_delta), one_delta
     assert quiet(pinned_delta), pinned_delta
     if not stanli.thread_safe():
         # A build without threads keeps auto serial.

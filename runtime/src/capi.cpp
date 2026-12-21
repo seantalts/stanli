@@ -707,6 +707,7 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
     stanli::DataMap data = stanli::DataMap::from_json(data_json);
     stanli::CompileOptions options;
     options.reduce_sum_threads = threads_per_chain;
+    options.outline_parfor = threads_auto || threads_per_chain > 1;
     options.parallel_blas = opts.parallel_blas != 0;
     options.execution_report = opts.execution_report != 0;
     switch (opts.parallel_write_array) {

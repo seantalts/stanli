@@ -415,7 +415,9 @@ for (i in 1:N_subjects)
   RNG, or loop-carried dependencies) whose estimated work is at least **200 µs**
   (`kLoopChunkCost.split_min_ns = 200,000 ns`)—subject to chunking-overhead limits (up to
   32 chunks)—are outlined into `OP_PAR_FOR` chunks dispatched by `ParForTeam`
-  (and still run serially at runtime when configured for 1 thread per chain).
+  when `threads_per_chain` is `auto` or `> 1` (explicitly pinned
+  `threads_per_chain == 1` skips outlining so loops run inline without
+  child-program or chunk copy/merge overhead).
   In `v0.41`, `pass_outline_segmented_parfor_loops` also handles loops with
   carried state that resets at data-determined boundaries (such as multi-subject
   state-space or HMM recurrences), splitting them into independent segments
@@ -423,8 +425,9 @@ for (i in 1:N_subjects)
   stay inline.
 - **Why it's still safe:** Log-density partials always combine in a fixed
   pairwise tree (`parfor_sum`) and gradient partials merge in fixed chunk order,
-  giving **byte-identical** draws regardless of thread count (see
-  [`within-chain-parallelism.md`](within-chain-parallelism.md)).
+  giving **byte-identical** draws across `auto` and all `threads_per_chain > 1`
+  (pinned `threads_per_chain == 1` executes inline and agrees within numerical
+  tolerance; see [`within-chain-parallelism.md`](within-chain-parallelism.md)).
 
 ### Representative speedups on real models
 

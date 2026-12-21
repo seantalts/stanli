@@ -138,6 +138,9 @@ int benchmark_main(int argc, char** argv) {
     pt = prep_now();
     stanli::CompileOptions compile_options;
     compile_options.parallel_write_array = parallel_wa;
+    // bench_grad measures single-threaded (threads_per_chain=1) execution,
+    // which skips OP_PAR_FOR outlining.
+    compile_options.outline_parfor = false;
     cm = stanli::compile_model(mir_text, data, 1, compile_options);
     compile_ns = prep_ns(pt);
   }

@@ -9941,7 +9941,7 @@ LowerResult lower_model_once(
     // Before any pass: the ops that nothing reads now are the model's own,
     // which Stan evaluates; a pass may later leave its own ops unread.
     mark_unread_ops(*m, L.fn_, wa, &L.grad_values_);
-    run_model_pipeline(*m, L.fn_, passes, wa, !wa);
+    run_model_pipeline(*m, L.fn_, passes, wa, !wa && passes.outline_parfor);
     auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
     if (wa) p->wa_fn = L.fn_;
     p->kind = ProgramKind::Model;

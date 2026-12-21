@@ -420,7 +420,11 @@ bs_model* model_from_data(
     if (name != nullptr && name[0] != '\0') m->name = name;
     // Reference BridgeStan seeds transformed-data RNG calls with this, and
     // so does stanli's compile: the section runs once here, at construction.
-    m->cm = stanli::compile_model(mir, dm, seed);
+    // BridgeStan always evaluates single-threaded, so skip OP_PAR_FOR
+    // outlining.
+    stanli::CompileOptions compile_options;
+    compile_options.outline_parfor = false;
+    m->cm = stanli::compile_model(mir, dm, seed, compile_options);
     // param_names and param_constrain cover the whole section, so a model
     // whose write_array could not be lowered is refused, with the reason.
     if (m->cm.write_array) m->cm.write_array->require();

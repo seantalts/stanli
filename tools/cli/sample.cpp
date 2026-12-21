@@ -151,8 +151,8 @@ int run_nuts(const Invocation& inv) {
   const bool want_summary = inv.print_summary || inv.print_diagnostics;
   const int digits = output_digits(a);
   // 0 means "one thread per chain", resolved once n_chains is known.
-  // Threading does not change the draws -- they are byte-identical to a
-  // sequential run -- so there is nothing to opt into.
+  // Thread counts > 1 and auto are byte-identical to each other; explicitly
+  // pinned threads_per_chain == 1 executes automatic loops inline.
   int n_threads = int_arg(a, "num_threads", 0);
   const bool threads_asked = a.given("num_threads");
   int threads_per_chain = int_arg(a, "threads_per_chain", 0);
@@ -193,6 +193,7 @@ int run_nuts(const Invocation& inv) {
   stanli::DataMap data = stanli::DataMap::from_json(read_data_json(a).c_str());
   stanli::CompileOptions compile_options;
   compile_options.reduce_sum_threads = threads_per_chain;
+  compile_options.outline_parfor = threads_auto || threads_per_chain > 1;
   stanli::CompiledModel cm =
       stanli::compile_model(mir, data, cfg.seed, compile_options);
   // The CSV carries the whole section; refuse rather than write short rows.

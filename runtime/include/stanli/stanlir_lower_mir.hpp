@@ -285,6 +285,10 @@ struct ModelPasses {
   // pass_unique_rows (stanlir_unique_row.hpp), and where it counts its
   // rewrites (may be null).
   bool unique_rows = true;
+  // Outline eligible loops into OP_PAR_FOR (both plain and data-segmented).
+  // False skips outlining so loops execute inline when threads_per_chain == 1
+  // is explicitly pinned.
+  bool outline_parfor = true;
   UniqueRowStats* unique_row_stats = nullptr;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).

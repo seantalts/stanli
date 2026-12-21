@@ -69,21 +69,29 @@ int stanli_has_embedded_stanc(void);
  * positive; >1 requires stanli_thread_safe(). Eligible reduce_sum calls
  * compile to parallel loops over fixed chunks, with a persistent worker team
  * owned by this handle. Sampling clones get their own teams. One thread runs
- * the same chunks serially. Ineligible calls stay serial.
+ * the same reduce_sum chunks serially (bit-identical across all thread
+ * counts). Ineligible calls stay serial.
  *
- * STANLI_THREADS_PER_CHAIN_AUTO builds the model as for one thread. Then
- * stanli_sample gives each chain spare threads only when all of these hold:
- * the build has threads, the model has a long log_prob loop that stanli
- * split into fixed chunks, STAN_NUM_THREADS is not set in the environment,
- * and the chains that run at once (with those of other sampling calls in the
- * process) are fewer than the performance cores, which on Linux also count
- * the CPU mask and the cgroup CPU quota.
- * Each chain then gets at most performance cores / chains running at once
- * (and at most 8) threads, which only those loops use, and a loop uses them
- * only after its first timed runs on the chain's own thread take at least
- * 200 microseconds. Every other model runs exactly as with 1. The chunks
- * do not depend on the number of threads, so draws are the same bits
- * either way. Set 1 to keep every chain on one thread.
+ * Automatic loop outlining (OP_PAR_FOR, both plain and data-segmented) is
+ * enabled for STANLI_THREADS_PER_CHAIN_AUTO and threads_per_chain > 1, and
+ * skipped when threads_per_chain is explicitly pinned to 1 so loops run
+ * inline without child-program compilation or chunk copy/merge overhead.
+ * Draws are bit-identical across AUTO and all threads_per_chain > 1; pinned
+ * threads_per_chain == 1 agrees within numerical tolerance.
+ *
+ * STANLI_THREADS_PER_CHAIN_AUTO builds with loop outlining enabled and a
+ * single thread. Then stanli_sample gives each chain spare threads only when
+ * all of these hold: the build has threads, the model has a long log_prob loop
+ * that stanli split into fixed chunks, STAN_NUM_THREADS is not set in the
+ * environment, and the chains that run at once (with those of other sampling
+ * calls in the process) are fewer than the performance cores, which on Linux
+ * also count the CPU mask and the cgroup CPU quota. Each chain then gets at
+ * most performance cores / chains running at once (and at most 8) threads,
+ * which only those loops use, and a loop uses them only after its first timed
+ * runs on the chain's own thread take at least 50 microseconds. The chunks do
+ * not depend on the number of threads, so AUTO draws are the same bits whether
+ * spare threads are used or not. Set 1 to keep every chain on one thread and
+ * skip automatic loop outlining.
  *
  * allow_interpreter 0 makes construction fail, naming the parts, when parts
  * of the model have no compiled path and would run through the MIR
