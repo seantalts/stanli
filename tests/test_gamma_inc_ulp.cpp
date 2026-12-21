@@ -578,31 +578,51 @@ void check_extreme_tail_shape_grad_parity() {
 
 void check_mid_tail_lower_series_accuracy() {
   // For x < a + 1 with 0.5 < P <= 0.9, staying on the strictly-positive lower
-  // series avoids the alternating upper CF's precision loss (25-300 ULP) and
-  // extra iterations.
+  // series avoids the alternating upper CF's precision loss (25-340 ULP) and
+  // extra iterations. Kahan accumulation keeps moderate-to-large a <= 4 ULP.
   struct MidCase {
     double a, x, log_p, log_q;
+    bool expect_fast;
   };
   const MidCase cases[] = {
       {1.95625, 1.7323242187499999, -0.6342950373861339125547,
-       -0.7556806831971375507613},
-      {0.5, 0.25, -0.6529656256763311606496, -0.7350111298370844030259},
+       -0.7556806831971375507613, true},
+      {0.5, 0.25, -0.6529656256763311606496, -0.7350111298370844030259, true},
+      {10.0, 10.5, -0.5060580058572875095124, -0.9234850506591201996413, true},
+      {50.0, 50.5, -0.6036579519883580167721, -0.7914389095598720621143, true},
+      {229.0, 229.5, -0.6501878866069597871753, -0.7380351394324061024003,
+       true},
+      {1000.0, 1000.5, -0.6723436603572084283797, -0.7143926986057813688063,
+       false},
   };
   for (const MidCase& c : cases) {
-    double p = 0.0, dp = 0.0, pref = 0.0, log_p = 0.0;
-    expect_true("mid-tail try_gamma_p_with_grad_a ok",
-                stanli::gamma_inc::try_gamma_p_with_grad_a(c.a, c.x, true, p,
-                                                           dp, pref, &log_p));
     const double lp_ulp = std::fabs(std::nextafter(c.log_p, 0.0) - c.log_p);
-    expect_true("mid-tail log_p <= 4 ULP",
-                std::fabs(log_p - c.log_p) <= 4.0 * lp_ulp);
-    double log_q = 0.0, dlog_q = 0.0, qip = 0.0;
-    expect_true("mid-tail try_log_gamma_q_with_grad ok",
-                stanli::gamma_inc::try_log_gamma_q_with_grad(
-                    c.a, c.x, true, log_q, dlog_q, qip));
     const double lq_ulp = std::fabs(std::nextafter(c.log_q, 0.0) - c.log_q);
-    expect_true("mid-tail log_q <= 4 ULP",
-                std::fabs(log_q - c.log_q) <= 4.0 * lq_ulp);
+    if (c.expect_fast) {
+      double p = 0.0, dp = 0.0, pref = 0.0, log_p = 0.0;
+      expect_true("mid-tail try_gamma_p_with_grad_a ok",
+                  stanli::gamma_inc::try_gamma_p_with_grad_a(c.a, c.x, true, p,
+                                                             dp, pref, &log_p));
+      expect_true("mid-tail log_p <= 4 ULP",
+                  std::fabs(log_p - c.log_p) <= 4.0 * lp_ulp);
+      double log_q = 0.0, dlog_q = 0.0, qip = 0.0;
+      expect_true("mid-tail try_log_gamma_q_with_grad ok",
+                  stanli::gamma_inc::try_log_gamma_q_with_grad(
+                      c.a, c.x, true, log_q, dlog_q, qip));
+      expect_true("mid-tail log_q <= 4 ULP",
+                  std::fabs(log_q - c.log_q) <= 4.0 * lq_ulp);
+    }
+    const double op_bound = c.expect_fast ? 4.0 : 10.0;
+    auto got_p = stanli::testutil::run_one_op(stanli::OP_GAMMA_LCDF,
+                                              {{c.x}, {c.a}, {1.0}},
+                                              {true, true, true}, {}, 0x7u);
+    expect_true("mid-tail OP_GAMMA_LCDF within bound",
+                std::fabs(got_p.value - c.log_p) <= op_bound * lp_ulp);
+    auto got_q = stanli::testutil::run_one_op(stanli::OP_GAMMA_LCCDF,
+                                              {{c.x}, {c.a}, {1.0}},
+                                              {true, true, true}, {}, 0x7u);
+    expect_true("mid-tail OP_GAMMA_LCCDF within bound",
+                std::fabs(got_q.value - c.log_q) <= op_bound * lq_ulp);
   }
 }
 

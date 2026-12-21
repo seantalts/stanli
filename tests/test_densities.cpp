@@ -3146,6 +3146,28 @@ int main() {
                     std::fabs(r.grad[1] - c.ref.dphis) <= bound);
       }
     }
+    // Extreme-scale neg_binomial_2_lcdf must not overflow/underflow
+    // (phi + mu)^2 in the chain rule.
+    {
+      auto r_tiny = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCDF, {{1e-155}, {1e-155}}, {true, true}, {0});
+      expect_true("nb2_lcdf tiny dmu finite", std::isfinite(r_tiny.grad[0]));
+      expect_true("nb2_lcdf tiny dphi finite", std::isfinite(r_tiny.grad[1]));
+      expect_true("nb2_lcdf tiny dmu",
+                  std::fabs(r_tiny.grad[0] - (-0.5)) <= 1e-14);
+      expect_true(
+          "nb2_lcdf tiny dphi",
+          std::fabs(r_tiny.grad[1] - (-0.1931471805599453094172)) <= 1e-14);
+      auto r_huge = stanli::testutil::run_density(
+          OP_NEG_BINOMIAL_2_LCDF, {{1e155}, {1.0}}, {true, true}, {0});
+      expect_true("nb2_lcdf huge dmu finite", std::isfinite(r_huge.grad[0]));
+      expect_true("nb2_lcdf huge dphi finite", std::isfinite(r_huge.grad[1]));
+      expect_true("nb2_lcdf huge dmu",
+                  std::fabs(r_huge.grad[0] - (-1e-155)) <= 1e-168);
+      expect_true(
+          "nb2_lcdf huge dphi",
+          std::fabs(r_huge.grad[1] - (-355.9006894140770810228)) <= 1e-12);
+    }
   }
 
   // lkj_corr and lkj_corr_cholesky are runtime/stdlib Stan functions, which

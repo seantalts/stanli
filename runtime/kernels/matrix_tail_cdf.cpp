@@ -500,8 +500,10 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
   const int64_t size_phi_mu = std::max(lm, lp);
   std::vector<double> phi_mu((size_t)size_phi_mu);
   for (int64_t i = 0; i < size_phi_mu; ++i) {
-    const double phi = tcdf_val(ctx, 1, i);
-    phi_mu[(size_t)i] = phi / (phi + tcdf_val(ctx, 0, i));
+    const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
+    const double scale = std::max(phi, mu);
+    const double phi_s = phi / scale, mu_s = mu / scale;
+    phi_mu[(size_t)i] = phi_s / (phi_s + mu_s);
   }
   // beta_lcdf(y = phi_mu, alpha = phi, beta = n + 1)
   const auto y_val = [&](int64_t i) {
@@ -570,13 +572,16 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
     phi_mu_adj[(size_t)i] += seed * partial_y[(size_t)i];
   for (int64_t i = size_phi_mu - 1; i >= 0; --i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
-    const double sum = phi + mu;
-    const double inv_sum2 = 1.0 / (sum * sum);
     const double g = phi_mu_adj[(size_t)i];
-    // d/dphi (phi / (phi + mu)) = mu / (phi + mu)^2;
-    // d/dmu  (phi / (phi + mu)) = -phi / (phi + mu)^2.
-    tcdf_at(phi_adj, i) += g * (mu * inv_sum2);
-    tcdf_at(mu_adj, i) -= g * (phi * inv_sum2);
+    // Overflow/underflow-safe partial of phi / (phi + mu):
+    //   d/dphi =  mu / (phi + mu)^2 =  (g / scale) * (mu_s / sum_s^2)
+    //   d/dmu  = -phi / (phi + mu)^2 = -(g / scale) * (phi_s / sum_s^2)
+    const double scale = std::max(phi, mu);
+    const double phi_s = phi / scale, mu_s = mu / scale;
+    const double sum_s = phi_s + mu_s;
+    const double factor = (g / scale) / (sum_s * sum_s);
+    tcdf_at(phi_adj, i) += factor * mu_s;
+    tcdf_at(mu_adj, i) -= factor * phi_s;
   }
   return adj;
 }
@@ -671,9 +676,10 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
   for (int64_t i = size_beta - 1; i >= 0; --i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
     const double g = beta_adj[(size_t)i];
-    // phi / mu
-    tcdf_at(phi_adj, i) += g / mu;
-    tcdf_at(mu_adj, i) -= g * phi / (mu * mu);
+    // phi / mu without squaring mu (avoids overflow/underflow at 1e+-155).
+    const double g_over_mu = g / mu;
+    tcdf_at(phi_adj, i) += g_over_mu;
+    tcdf_at(mu_adj, i) -= g_over_mu * (phi / mu);
   }
   return adj;
 }
