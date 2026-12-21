@@ -648,13 +648,19 @@ void A64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Load:
-    case Op::Store: {
+    case Op::Load8Z:
+    case Op::Load16Z:
+    case Op::Store:
+    case Op::Store8:
+    case Op::Store16: {
       const Type vt = in.type;
-      const int sz = vt == Type::I32   ? Asm::W4
-                     : vt == Type::I64 ? Asm::X8
+      const int sz = (in.op == Op::Load8Z || in.op == Op::Store8)     ? Asm::B1
+                     : (in.op == Op::Load16Z || in.op == Op::Store16) ? Asm::H2
+                     : vt == Type::I32                                ? Asm::W4
+                     : vt == Type::I64                                ? Asm::X8
                      : vt == Type::F64 ? Asm::D8
                                        : Asm::Q16;
-      const bool load = in.op == Op::Load;
+      const bool load = is_load(in.op);
       const int base = G(in.a, 0);
       const int cls = reg_class(vt);
       int r;
@@ -742,6 +748,15 @@ void A64Emitter::inst(uint32_t id) {
         as_.cmn_imm(true, d, 2);
         as_.cset(d, EQ);
       }
+      return W(id, d);
+    }
+    case Op::Vmovemask: {
+      const int m = F(in.a, 0), d = D(id, 0), t = scratch(0, 1);
+      as_.umov(d, m, 0);
+      as_.umov(t, m, 1);
+      as_.lsr_imm(true, d, d, 63);
+      as_.lsr_imm(true, t, t, 63);
+      as_.add_lsl(d, d, t, 1);
       return W(id, d);
     }
     default:

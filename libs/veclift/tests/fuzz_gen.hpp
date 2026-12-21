@@ -583,7 +583,7 @@ class FuzzGen {
     b_.set_block(join);
   }
   void memory() {
-    const uint32_t k = r_.below(20);
+    const uint32_t k = r_.below(24);
     switch (k) {
       case 0: {  // f64 / f64v, [base + idx << 3]
         const Type t = r_.coin(50) ? Type::F64 : Type::F64V;
@@ -705,13 +705,59 @@ class FuzzGen {
         push(ld(Type::F64, out_, 8 * w, kOutF));
         return;
       }
+      case 20: {  // narrow loads from in_i_
+        const bool is8 = r_.coin(50);
+        const MemTag g = tag(kIn);
+        if (r_.coin(50)) {
+          const int d = (is8 ? 1 : 2) * (int)r_.below(256);
+          return push(is8 ? b_.load8z(in_i_, d, g) : b_.load16z(in_i_, d, g));
+        }
+        const int s = (int)r_.below(4);
+        const Value i = bounded(64);
+        return push(is8 ? b_.load8z_idx(in_i_, i, s, g)
+                        : b_.load16z_idx(in_i_, i, s, g));
+      }
+      case 21: {  // narrow stores to out's integer half
+        const bool is8 = r_.coin(50);
+        const Value v = pick(Type::I32);
+        const Value base = b_.add(out_, b_.ci64(128 * 8));
+        MemTag g = tag(kOutI);
+        g.readonly = false;
+        if (r_.coin(50)) {
+          const int d = (is8 ? 1 : 2) * (int)r_.below(256);
+          if (is8)
+            b_.store8(v, base, d, g);
+          else
+            b_.store16(v, base, d, g);
+        } else {
+          const int s = (int)r_.below(4);
+          const Value i = bounded(64);
+          if (is8)
+            b_.store8_idx(v, base, i, s, g);
+          else
+            b_.store16_idx(v, base, i, s, g);
+        }
+        return;
+      }
+      case 22: {  // narrow loads from ai_
+        if (r_.coin(50)) return push(b_.load8z(ai_, (int)r_.below(64)));
+        return push(b_.load16z(ai_, 2 * (int)r_.below(32)));
+      }
+      case 23: {  // narrow stores to ai_
+        const Value v = pick(Type::I32);
+        if (r_.coin(50))
+          b_.store8(v, ai_, (int)r_.below(64));
+        else
+          b_.store16(v, ai_, 2 * (int)r_.below(32));
+        return;
+      }
       default:
         store_out(pick(rand_type()));
         return;
     }
   }
   void vector() {
-    switch (r_.below(7)) {
+    switch (r_.below(8)) {
       case 0:
         return push(b_.splat(pick(r_.coin(50) ? Type::F64 : Type::I64)));
       case 1: {
@@ -730,6 +776,8 @@ class FuzzGen {
         return push(b_.any(pick(Type::MV)));
       case 5:
         return push(b_.all(pick(Type::MV)));
+      case 6:
+        return push(b_.movemask(pick(Type::MV)));
       default:
         return push(r_.coin(50) ? b_.band(pick(Type::MV), pick(Type::MV))
                                 : b_.bxor(pick(Type::MV), pick(Type::MV)));

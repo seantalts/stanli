@@ -365,9 +365,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (uint32_t b : order)
       for (uint32_t id : fn.blocks[b].insts) {
         const Inst& in = fn.insts[id];
-        const bool mem = in.op == Op::Load || in.op == Op::Store;
+        const bool mem = is_mem_op(in.op);
         for_each_operand(fn, in, [&](uint32_t u) {
-          if (!mem || (in.op == Op::Store && u == in.c)) afold[u] = 0;
+          if (!mem || (is_store(in.op) && u == in.c)) afold[u] = 0;
         });
       }
   }
@@ -423,7 +423,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     for (uint32_t id : bd.insts) {
       const Inst& in = fn.insts[id];
-      if (in.type != Type::Void && in.op != Op::Store && !out.fused[id] &&
+      if (in.type != Type::Void && !is_store(in.op) && !out.fused[id] &&
           !afold[id]) {
         start[id] = end[id] = ipos[id];
         weight[id] += f;
@@ -857,8 +857,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         if (flows_to[v] != kNone && out.loc[flows_to[v]].kind == Loc::Reg)
           hints[nh++] = out.loc[flows_to[v]].reg;
         // Then an operand that dies at v: the result can overwrite it.
-        if (in.op != Op::Call && in.op != Op::Load && in.op != Op::Store &&
-            in.op != Op::Alloca && !fn.is_const(v)) {
+        if (in.op != Op::Call && !is_mem_op(in.op) && in.op != Op::Alloca &&
+            !fn.is_const(v)) {
           auto dying = [&](uint32_t u) {
             if (u != kNone && u < nv && end[u] == start[v] &&
                 out.loc[u].kind == Loc::Reg &&

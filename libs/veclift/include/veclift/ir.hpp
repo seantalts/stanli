@@ -109,7 +109,11 @@ const char* type_name(Type t);
   X(F64ToI32)          \
   X(F64ToI64)          \
   X(Load)              \
+  X(Load8Z)            \
+  X(Load16Z)           \
   X(Store)             \
+  X(Store8)            \
+  X(Store16)           \
   X(Alloca)            \
   X(Call)              \
   X(Vsplat)            \
@@ -119,6 +123,7 @@ const char* type_name(Type t);
   X(Vhadd)             \
   X(Vany)              \
   X(Vall)              \
+  X(Vmovemask)         \
   X(Br)                \
   X(BrCond)            \
   X(Ret)               \
@@ -180,12 +185,18 @@ struct Block {
 //   Cmp        a, b (aux = Cond)        Select   a = cond (i32), b, c
 //   Vselect    a = mask, b, c           Vextract a (aux = lane)
 //   Vinsert    a = vector, b = scalar (aux = lane)
+//   Vmovemask  a = mask (mv); result i32 with bit k = bit 63 (sign bit) of
+//              lane k (upper bits 0), even for non-canonical masks.
 //   Load       a = base; aux2 & kMemIndexed: b = index (scaled by
 //              1 << aux), else b = int32 displacement. The rest of aux2
 //              holds the MemTag: kMemReadonly, kMemMovable and the alias
 //              class in bits 3-7 (mem_tag/set_mem_tag).
+//   Load8Z     as Load, zero-extended 8-bit load (result i32)
+//   Load16Z    as Load, zero-extended 16-bit load (result i32)
 //   Store      as Load, c = the stored value (type is that value's type);
 //              never kMemReadonly
+//   Store8     as Store, stores the low 8 bits of i32 c (never kMemReadonly)
+//   Store16    as Store, stores the low 16 bits of i32 c (never kMemReadonly)
 //   Alloca     a = bytes, b = alignment (result i64: a frame address)
 //   Call       a = offset in extra of {fn low, fn high, args...},
 //              b = argument count, c = signature index; aux2 = kCallNoMem
@@ -342,10 +353,14 @@ void for_each_operand_impl(Fn& fn, In& in, F&& f) {
     case Op::Alloca:
       return;
     case Op::Load:
+    case Op::Load8Z:
+    case Op::Load16Z:
       f(in.a);
       if (in.aux2 & kMemIndexed) f(in.b);
       return;
     case Op::Store:
+    case Op::Store8:
+    case Op::Store16:
       f(in.a);
       if (in.aux2 & kMemIndexed) f(in.b);
       f(in.c);
@@ -397,14 +412,20 @@ void for_each_operand_mut(Function& fn, Inst& in, F&& f) {
   detail::for_each_operand_impl(fn, in, std::forward<F>(f));
 }
 
+inline bool is_load(Op op) {
+  return op == Op::Load || op == Op::Load8Z || op == Op::Load16Z;
+}
+inline bool is_store(Op op) {
+  return op == Op::Store || op == Op::Store8 || op == Op::Store16;
+}
+inline bool is_mem_op(Op op) { return is_load(op) || is_store(op); }
 inline bool is_terminator(Op op) {
   return op == Op::Br || op == Op::BrCond || op == Op::Ret;
 }
 // Ops without side effects, which GVN may merge and DCE may delete.
 inline bool is_pure(Op op) {
-  return !(op == Op::Store || op == Op::Call || op == Op::Load ||
-           op == Op::Alloca || op == Op::Param || op == Op::TrapIf ||
-           is_terminator(op));
+  return !(is_mem_op(op) || op == Op::Call || op == Op::Alloca ||
+           op == Op::Param || op == Op::TrapIf || is_terminator(op));
 }
 
 // Whether `op` with result type `t` (and, where it differs, operand type
@@ -471,9 +492,19 @@ class Builder {
   Value load(Type t, Value base, int32_t disp = 0, MemTag tag = {});
   Value load_idx(Type t, Value base, Value idx, int log2_scale,
                  MemTag tag = {});
+  Value load8z(Value base, int32_t disp = 0, MemTag tag = {});
+  Value load8z_idx(Value base, Value idx, int log2_scale, MemTag tag = {});
+  Value load16z(Value base, int32_t disp = 0, MemTag tag = {});
+  Value load16z_idx(Value base, Value idx, int log2_scale, MemTag tag = {});
   void store(Value v, Value base, int32_t disp = 0, MemTag tag = {});
   void store_idx(Value v, Value base, Value idx, int log2_scale,
                  MemTag tag = {});
+  void store8(Value v, Value base, int32_t disp = 0, MemTag tag = {});
+  void store8_idx(Value v, Value base, Value idx, int log2_scale,
+                  MemTag tag = {});
+  void store16(Value v, Value base, int32_t disp = 0, MemTag tag = {});
+  void store16_idx(Value v, Value base, Value idx, int log2_scale,
+                   MemTag tag = {});
   // A private stack slot; align is a power of two up to 16.
   Value alloca_(uint32_t bytes, uint32_t align = 16);
 
@@ -489,6 +520,7 @@ class Builder {
   Value hadd(Value v);
   Value any(Value m);
   Value all(Value m);
+  Value movemask(Value m);
 
   void br(Block b, const std::vector<Value>& args = {});
   void br_cond(Value cond, Block t, const std::vector<Value>& targs, Block f,

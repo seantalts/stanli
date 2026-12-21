@@ -76,6 +76,7 @@ class Opt {
     bool idx;
     uint32_t key;  // displacement or index value
     uint8_t scale;
+    uint8_t size;  // access width in bytes (1, 2, 4, 8, or 8 * lanes)
     Type type;
     uint32_t value;
     uint8_t alias = 0;
@@ -139,12 +140,14 @@ class Opt {
   bool private_alloca(uint32_t v) const {
     return fn_.insts[v].op == Op::Alloca && !escapes_[v];
   }
-  // Whether two accesses may touch a common byte: (base, idx, key, type,
+  // Whether two accesses may touch a common byte: (base, idx, key, size,
   // alias) each; the rule that forwarding, dead stores and LICM share.
-  bool may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
+  bool may_alias(uint32_t base1, bool idx1, uint32_t key1, int sz1,
                  uint8_t alias1, uint32_t base2, bool idx2, uint32_t key2,
-                 Type t2, uint8_t alias2) const;
-  int mem_size(Type t) const {
+                 int sz2, uint8_t alias2) const;
+  int mem_size(Op op, Type t) const {
+    if (op == Op::Load8Z || op == Op::Store8) return 1;
+    if (op == Op::Load16Z || op == Op::Store16) return 2;
     return t == Type::I32 ? 4 : is_vector(t) ? 8 * fn_.lanes : 8;
   }
   uint32_t new_inst(const Inst& in, uint32_t block);
@@ -349,7 +352,11 @@ bool Opt::simplify(uint32_t id) {
       return false;
     }
     case Op::Load:
-    case Op::Store: {
+    case Op::Load8Z:
+    case Op::Load16Z:
+    case Op::Store:
+    case Op::Store8:
+    case Op::Store16: {
       // [p + c1] + c2 -> [p + (c1 + c2)];  [p + q] -> [p + q << 0];
       // [p + (i << s)] -> [p + i << s].
       if (in.aux2 & kMemIndexed) return false;
@@ -409,9 +416,9 @@ bool Opt::simplify(uint32_t id) {
   }
 }
 
-bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
+bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, int sz1,
                     uint8_t alias1, uint32_t base2, bool idx2, uint32_t key2,
-                    Type t2, uint8_t alias2) const {
+                    int sz2, uint8_t alias2) const {
   // Different nonzero alias classes never overlap (the builder's promise).
   if (alias1 != 0 && alias2 != 0 && alias1 != alias2) return false;
   if (base1 != base2) {
@@ -419,8 +426,8 @@ bool Opt::may_alias(uint32_t base1, bool idx1, uint32_t key1, Type t1,
     return !(private_alloca(base1) || private_alloca(base2));
   }
   if (idx1 || idx2) return true;
-  const int64_t a0 = (int32_t)key1, a1 = a0 + mem_size(t1);
-  const int64_t b0 = (int32_t)key2, b1 = b0 + mem_size(t2);
+  const int64_t a0 = (int32_t)key1, a1 = a0 + sz1;
+  const int64_t b0 = (int32_t)key2, b1 = b0 + sz2;
   return a0 < b1 && b0 < a1;
 }
 
@@ -476,12 +483,12 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
   std::vector<Entry> mem;
   if (b != 0 && n_in_[b] == 1 && idom != kNone) mem = mem_out_[idom];
   const auto alias_e = [&](const Entry& e, const Entry& p) {
-    return may_alias(e.base, e.idx, e.key, e.type, e.alias, p.base, p.idx,
-                     p.key, p.type, p.alias);
+    return may_alias(e.base, e.idx, e.key, e.size, e.alias, p.base, p.idx,
+                     p.key, p.size, p.alias);
   };
   const auto same_word = [](const Entry& e, const Entry& p) {
     return e.base == p.base && e.idx == p.idx && e.key == p.key &&
-           e.scale == p.scale && e.type == p.type;
+           e.scale == p.scale && e.size == p.size && e.type == p.type;
   };
   // Stores that nothing has read since: (entry, inst id).
   std::vector<std::pair<Entry, uint32_t>> pending;
@@ -507,14 +514,23 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
     } else if (in.op == Op::TrapIf) {
       // The exit may hand memory to the caller: every store so far counts.
       keep_private(pending, [](const auto& pe) { return pe.first.base; });
-    } else if (in.op == Op::Load || in.op == Op::Store) {
+    } else if (is_mem_op(in.op)) {
       const MemTag tag = mem_tag(in);
-      Entry probe{in.a,    is_indexed(in), in.b,      in.aux,
-                  in.type, kNone,          tag.alias, tag.readonly};
-      if (in.op == Op::Load) {
+      Entry probe{in.a,
+                  is_indexed(in),
+                  in.b,
+                  in.aux,
+                  (uint8_t)mem_size(in.op, in.type),
+                  in.type,
+                  kNone,
+                  tag.alias,
+                  tag.readonly};
+      if (is_load(in.op)) {
         bool hit = false;
+        // Narrow stores carry unmasked i32 values; do not forward them to
+        // zero-extending loads (a prior Load8Z/Load16Z entry is masked).
         for (const Entry& e : mem)
-          if (same_word(e, probe)) {
+          if (same_word(e, probe) && !(e.stored && probe.size < 4)) {
             replace(id, e.value);
             hit = true;
             break;
@@ -889,8 +905,8 @@ template <class Skip>
 bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
   const uint8_t pc = alias_class(probe);
   const bool priv = private_alloca(probe.a);
-  const int64_t p0 = (int32_t)probe.b, p1 = p0 + mem_size(probe.type);
-  const int64_t widest = mem_size(Type::F64V);
+  const int64_t p0 = (int32_t)probe.b, p1 = p0 + mem_size(probe.op, probe.type);
+  const int64_t widest = mem_size(Op::Load, Type::F64V);
   for (uint32_t c = 0; c <= kMaxAliasClass; ++c) {
     if (!((ix.used >> c) & 1u) || (pc != 0 && c != 0 && c != pc)) continue;
     const MemIndex::Class& k = ix.cls[c];
@@ -909,7 +925,9 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
     for (auto a = std::lower_bound(b->at.begin(), b->at.end(),
                                    std::make_pair(p0 - widest, uint32_t(0)));
          a != b->at.end() && a->first < p1; ++a)
-      if (a->first + mem_size(fn_.insts[a->second].type) > p0 &&
+      if (a->first +
+                  mem_size(fn_.insts[a->second].op, fn_.insts[a->second].type) >
+              p0 &&
           !skip(a->second))
         return true;
   }
@@ -969,11 +987,10 @@ bool Opt::loop_licm(uint32_t li) {
         any_call = true;
         hot_call |= !fn_.blocks[b].cold;
         inner_call |= loop_of_[b] != li;
-      } else if (in.op == Op::Store) {
+      } else if (is_store(in.op)) {
         stores.push_back(id);
       }
-      if ((in.op == Op::Load && !(in.aux2 & kMemReadonly)) ||
-          in.op == Op::Store)
+      if ((is_load(in.op) && !(in.aux2 & kMemReadonly)) || is_store(in.op))
         mems.push_back(id);
     }
   // Operands as an inner loop's promotion left them.
@@ -1036,7 +1053,7 @@ bool Opt::loop_licm(uint32_t li) {
       for (uint32_t id : fn_.blocks[b].insts) {
         const Inst& in = fn_.insts[id];
         bool ok;
-        if (in.op == Op::Load) {
+        if (is_load(in.op)) {
           ok = (in.aux2 & kMemMovable) && addr_invariant(in.a) &&
                (!is_indexed(in) || addr_invariant(in.b)) &&
                ((in.aux2 & kMemReadonly) ||
@@ -1059,7 +1076,7 @@ bool Opt::loop_licm(uint32_t li) {
       const uint32_t id = cand[i];
       const Inst& in = fn_.insts[id];
       bool always =
-          in.op == Op::Load || (reg_class(in.type) == 1 && !fn_.is_const(id));
+          is_load(in.op) || (reg_class(in.type) == 1 && !fn_.is_const(id));
       switch (in.op) {
         case Op::Div:
         case Op::Sext:
@@ -1111,7 +1128,7 @@ bool Opt::loop_licm(uint32_t li) {
       for (const BlockData& bd : fn_.blocks)
         for (uint32_t id : bd.insts) {
           Inst& in = fn_.insts[id];
-          if ((in.op == Op::Load || in.op == Op::Store) &&
+          if (is_mem_op(in.op) &&
               (mark_[in.a] || (is_indexed(in) && mark_[in.b])))
             in.aux2 &= (uint8_t)~kMemMovable;
         }
@@ -1367,7 +1384,7 @@ bool Opt::loop_licm(uint32_t li) {
             if (exact(in, xs[y])) x = y;
       }
       if (x < nx) {
-        if (in.op == Op::Load) {
+        if (is_load(in.op)) {
           replace(id, cur.v[x]);
         } else {
           cur.v[x] = R(in.c);
@@ -1487,7 +1504,7 @@ void Opt::dce() {
   for (uint32_t b : order)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Op op = fn_.insts[id].op;
-      if (op == Op::Store || op == Op::Call || is_terminator(op)) mark(id);
+      if (is_store(op) || op == Op::Call || is_terminator(op)) mark(id);
       // A TrapIf whose condition is the constant 0 never exits.
       if (op == Op::TrapIf) {
         const uint32_t c = fn_.insts[id].a;
@@ -1592,10 +1609,9 @@ void Opt::run() {
       const Inst& in = fn_.insts[id];
       for_each_operand(fn_, in, [&](uint32_t u) {
         if (fn_.insts[u].op != Op::Alloca) return;
-        const bool as_base = (in.op == Op::Load || in.op == Op::Store) &&
-                             in.a == u &&
+        const bool as_base = is_mem_op(in.op) && in.a == u &&
                              !((in.aux2 & kMemIndexed) && in.b == u) &&
-                             !(in.op == Op::Store && in.c == u);
+                             !(is_store(in.op) && in.c == u);
         if (!as_base) escapes_[u] = 1;
       });
     }
@@ -1663,7 +1679,7 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
         // dominating one serves (it has run, so this adds no fault).
-        if (is_pure(in.op) || (in.op == Op::Load && (in.aux2 & kMemReadonly))) {
+        if (is_pure(in.op) || (is_load(in.op) && (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,

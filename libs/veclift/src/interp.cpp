@@ -126,12 +126,38 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
           r.l[0] = sem::convert(in.op, v[in.a].l[0]);
           break;
         case Op::Load:
-        case Op::Store: {
+        case Op::Load8Z:
+        case Op::Load16Z:
+        case Op::Store:
+        case Op::Store8:
+        case Op::Store16: {
           const uint8_t* base = (const uint8_t*)(uintptr_t)v[in.a].l[0];
           int64_t off = (in.aux2 & kMemIndexed)
                             ? (int64_t)(v[in.b].l[0] << in.aux)
                             : (int64_t)(int32_t)in.b;
           uint8_t* p = const_cast<uint8_t*>(base) + off;
+          if (in.op == Op::Load8Z) {
+            uint8_t x;
+            std::memcpy(&x, p, 1);
+            r.l[0] = (uint64_t)x;
+            break;
+          }
+          if (in.op == Op::Load16Z) {
+            uint16_t x;
+            std::memcpy(&x, p, 2);
+            r.l[0] = (uint64_t)x;
+            break;
+          }
+          if (in.op == Op::Store8) {
+            const uint8_t x = (uint8_t)v[in.c].l[0];
+            std::memcpy(p, &x, 1);
+            break;
+          }
+          if (in.op == Op::Store16) {
+            const uint16_t x = (uint16_t)v[in.c].l[0];
+            std::memcpy(p, &x, 2);
+            break;
+          }
           const Type lane = sem::lane_type(in.type);
           const int sz = lane == Type::I32 ? 4 : 8;
           const int cnt = is_vector(in.type) ? W : 1;
@@ -200,6 +226,13 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
             all &= v[in.a].l[k] != 0;
           }
           r.l[0] = in.op == Op::Vany ? any : all;
+          break;
+        }
+        case Op::Vmovemask: {
+          uint32_t mask = 0;
+          for (int k = 0; k < W; ++k)
+            mask |= (uint32_t)((v[in.a].l[k] >> 63) << k);
+          r.l[0] = sem::i32(mask);
           break;
         }
         case Op::Br:

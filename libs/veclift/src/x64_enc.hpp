@@ -398,8 +398,16 @@ class Asm {
     }
   }
   void load(bool w, int r, const Mem& m) { legacy(0, 0, w, 0x8B, r, 0, &m, 0); }
+  void load8z(int r, const Mem& m) { legacy(0, 1, false, 0xB6, r, 0, &m, 0); }
+  void load16z(int r, const Mem& m) { legacy(0, 1, false, 0xB7, r, 0, &m, 0); }
   void store(bool w, const Mem& m, int r) {
     legacy(0, 0, w, 0x89, r, 0, &m, 0);
+  }
+  void store8(const Mem& m, int r) {
+    legacy(0, 0, false, 0x88, r, 0, &m, 0, r >= 4);
+  }
+  void store16(const Mem& m, int r) {
+    legacy(0x66, 0, false, 0x89, r, 0, &m, 0);
   }
   void lea(int r, const Mem& m) { legacy(0, 0, true, 0x8D, r, 0, &m, 0); }
   void alu_rr(Alu op, bool w, int d, int s) {

@@ -958,31 +958,45 @@ void X64Emitter::inst(uint32_t id) {
       return W(id, d);
     }
     case Op::Load:
-    case Op::Store: {
-      const bool load = in.op == Op::Load;
+    case Op::Load8Z:
+    case Op::Load16Z:
+    case Op::Store:
+    case Op::Store8:
+    case Op::Store16: {
+      const bool load = is_load(in.op);
       const Mem m = address(in);
       const int cls = reg_class(t);
       const int r = load ? D(id, cls) : cls ? F(in.c, 2) : G(in.c, 2);
-      switch (t) {
-        case Type::I32:
-        case Type::I64:
-          if (load)
-            as_.load(t == Type::I64, r, m);
-          else
-            as_.store(t == Type::I64, m, r);
-          break;
-        case Type::F64:
-          if (load)
-            as_.movsd_load(r, m);
-          else
-            as_.movsd_store(m, r);
-          break;
-        default:
-          if (load)
-            as_.movupd_load(r, m, l);
-          else
-            as_.movupd_store(m, r, l);
-          break;
+      if (in.op == Op::Load8Z) {
+        as_.load8z(r, m);
+      } else if (in.op == Op::Load16Z) {
+        as_.load16z(r, m);
+      } else if (in.op == Op::Store8) {
+        as_.store8(m, r);
+      } else if (in.op == Op::Store16) {
+        as_.store16(m, r);
+      } else {
+        switch (t) {
+          case Type::I32:
+          case Type::I64:
+            if (load)
+              as_.load(t == Type::I64, r, m);
+            else
+              as_.store(t == Type::I64, m, r);
+            break;
+          case Type::F64:
+            if (load)
+              as_.movsd_load(r, m);
+            else
+              as_.movsd_store(m, r);
+            break;
+          default:
+            if (load)
+              as_.movupd_load(r, m, l);
+            else
+              as_.movupd_store(m, r, l);
+            break;
+        }
       }
       if (load) W(id, r);
       return;
@@ -1116,6 +1130,7 @@ void X64Emitter::inst(uint32_t id) {
       bin(P_F2, 0x58, d, a, hi, false, true);
       return W(id, d);
     }
+    case Op::Vmovemask:
     case Op::Vany:
     case Op::Vall: {
       const int m = F(in.a, 0), d = D(id, 0);
@@ -1128,7 +1143,7 @@ void X64Emitter::inst(uint32_t id) {
       if (in.op == Op::Vany) {
         as_.test_rr(false, d, d);
         setcc(CC_NE, d);
-      } else {
+      } else if (in.op == Op::Vall) {
         as_.alu_ri(CMP, false, d, (1 << t_.lanes) - 1);
         setcc(CC_E, d);
       }
