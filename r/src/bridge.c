@@ -352,13 +352,23 @@ static SEXP load_failed(const char* msg) {
   return out;
 }
 
-#define BIND_REQUIRED(name)                              \
-  *(void**)(&p_##name) = dl_sym(g_lib, "stanli_" #name); \
-  if (p_##name == NULL)                                  \
-    return load_failed("missing symbol in stanli library: stanli_" #name);
+_Static_assert(sizeof(void (*)(void)) == sizeof(void*),
+               "POSIX/Windows dynamic loading expects function and object "
+               "pointers to have equal size");
 
-#define BIND_OPTIONAL(name) \
-  *(void**)(&p_##name) = dl_sym(g_lib, "stanli_" #name);
+#define BIND_REQUIRED(name)                                                  \
+  {                                                                          \
+    void* stanli_sym_ = dl_sym(g_lib, "stanli_" #name);                      \
+    memcpy(&p_##name, &stanli_sym_, sizeof p_##name);                        \
+    if (p_##name == NULL)                                                    \
+      return load_failed("missing symbol in stanli library: stanli_" #name); \
+  }
+
+#define BIND_OPTIONAL(name)                             \
+  {                                                     \
+    void* stanli_sym_ = dl_sym(g_lib, "stanli_" #name); \
+    memcpy(&p_##name, &stanli_sym_, sizeof p_##name);   \
+  }
 
 /* Loads the runtime at `path` with dlopen. Returns "" on success, else the
  * reason, with nothing bound. */
@@ -511,7 +521,6 @@ static void flush_messages(void) {
   memcpy(copy, text, len + 1);
   p_string_free(text);
   Rprintf("%s", copy);
-  R_FlushConsole();
   vmaxset(vmax);
 }
 
@@ -1507,7 +1516,6 @@ static void sample_progress(int32_t chain_id, int64_t iteration, int64_t total,
     Rprintf("%s%lld at max treedepth (%d)", n_divergent > 0 ? ", " : "  ",
             (long long)n_max_treedepth, max_depth);
   Rprintf("\n");
-  R_FlushConsole();
 }
 
 static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
@@ -1529,7 +1537,6 @@ static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
     p_sampling_warnings(o, reports, stats, text, (size_t)need);
     Rprintf("\n%s", text);
   }
-  R_FlushConsole();
 }
 
 static int coerce_pathfinder_init_int(SEXP val, const char* name) {
@@ -1625,6 +1632,28 @@ SEXP stanli_r_pathfinder_init_options(SEXP options) {
   return out;
 }
 
+static size_t checked_mul_size(size_t a, size_t b, const char* what) {
+  if (a > 0 && b > SIZE_MAX / a)
+    error("stanli: %s size overflows addressable memory", what);
+  return a * b;
+}
+
+static size_t checked_draw_count(int64_t chains, int64_t rows, int64_t cols,
+                                 const char* what) {
+  if (chains < 0 || rows < 0 || cols < 0)
+    error("stanli: negative %s dimension", what);
+  if ((uint64_t)chains > SIZE_MAX || (uint64_t)rows > SIZE_MAX ||
+      (uint64_t)cols > SIZE_MAX)
+    error("stanli: %s size overflows addressable memory", what);
+  const size_t n1 = checked_mul_size((size_t)chains, (size_t)rows, what);
+  const size_t n2 = checked_mul_size(n1, (size_t)cols, what);
+  if (n2 > (size_t)R_XLEN_T_MAX)
+    error("stanli: %s exceeds maximum R vector length", what);
+  if (n2 > SIZE_MAX / sizeof(double))
+    error("stanli: %s byte size overflows addressable memory", what);
+  return n2;
+}
+
 SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
                                SEXP chain_id) {
   require_loaded();
@@ -1633,7 +1662,8 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   const int nchain = asInteger(chains);
   if (nchain <= 0) error("chains must be positive");
   const int64_t n = p_n_unconstrained(mm);
-  double* raw = (double*)R_alloc((size_t)nchain * (size_t)n, sizeof(double));
+  const size_t raw_len = checked_draw_count(nchain, n, 1, "pathfinder_inits");
+  double* raw = (double*)R_alloc(raw_len > 0 ? raw_len : 1, sizeof(double));
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
@@ -1748,6 +1778,9 @@ static SEXP transpose_draws_3d_buf(const double* src, int64_t nchain,
                                    int64_t rows, int64_t ncol,
                                    const int* col_idx, int64_t n_keep) {
   const int64_t out_cols = col_idx != NULL ? n_keep : ncol;
+  if (rows > INT_MAX || nchain > INT_MAX || out_cols > INT_MAX)
+    error("stanli: draw array dimension exceeds INT_MAX");
+  (void)checked_draw_count(nchain, rows, out_cols, "draw array");
   SEXP arr =
       PROTECT(alloc3DArray(REALSXP, (int)rows, (int)nchain, (int)out_cols));
   double* dst = REAL(arr);
@@ -1791,7 +1824,16 @@ static SEXP transpose_draws_3d(double* src, int64_t nchain, int64_t rows,
 
 static double* try_transpose_3d_to_packed(const double* src, int64_t nchain,
                                           int64_t rows, int64_t ncol) {
-  const size_t total = (size_t)(nchain * rows * ncol);
+  if (nchain < 0 || rows < 0 || ncol < 0) return NULL;
+  if ((uint64_t)nchain > SIZE_MAX || (uint64_t)rows > SIZE_MAX ||
+      (uint64_t)ncol > SIZE_MAX)
+    return NULL;
+  if ((size_t)nchain > 0 && (size_t)rows > SIZE_MAX / (size_t)nchain)
+    return NULL;
+  const size_t rc_sz = (size_t)nchain * (size_t)rows;
+  if (rc_sz > 0 && (size_t)ncol > SIZE_MAX / rc_sz) return NULL;
+  const size_t total = rc_sz * (size_t)ncol;
+  if (total > SIZE_MAX / sizeof(double)) return NULL;
   double* dst = (double*)malloc((total > 0 ? total : 1) * sizeof(double));
   if (dst == NULL) return NULL;
   const int64_t rc = rows * nchain;
@@ -1851,8 +1893,10 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     o.resume_in_len = lens;
   }
   const size_t record_size = p_resume_size(mm);
+  const size_t resume_bytes =
+      checked_mul_size((size_t)nchain, record_size, "resume buffer");
   uint8_t* resume_out =
-      (uint8_t*)R_alloc((size_t)nchain * record_size, sizeof(uint8_t));
+      (uint8_t*)R_alloc(resume_bytes > 0 ? resume_bytes : 1, sizeof(uint8_t));
   o.resume_out = resume_out;
 
   const int64_t n = p_n_unconstrained(mm);
@@ -1880,24 +1924,28 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   mo.step_size = asReal(VECTOR_ELT(metric_fields, 2));
   mo.adapt_engaged = asLogical(VECTOR_ELT(metric_fields, 3));
   mo.adapt_metric = asLogical(VECTOR_ELT(metric_fields, 4));
+  if (mo.metric == 2 && n > 0 && n > INT64_MAX / n)
+    error("stanli: dense metric size overflows int64_t");
   const int64_t metric_len = mo.metric == 0 ? 0 : mo.metric == 2 ? n * n : n;
+  const size_t adapted_inv_len =
+      checked_draw_count(nchain, metric_len, 1, "inv_metric");
   if (XLENGTH(inv_metric_in) > 0 &&
-      (int64_t)XLENGTH(inv_metric_in) != nchain * metric_len) {
-    error("inv_metric must hold %lld values", (long long)(nchain * metric_len));
+      (size_t)XLENGTH(inv_metric_in) != adapted_inv_len) {
+    error("inv_metric must hold %llu values",
+          (unsigned long long)adapted_inv_len);
   }
   SEXP adapted_step = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
-  SEXP adapted_inv =
-      PROTECT(allocVector(REALSXP, (R_xlen_t)(nchain * metric_len)));
+  SEXP adapted_inv = PROTECT(allocVector(REALSXP, (R_xlen_t)adapted_inv_len));
   for (int64_t c = 0; c < nchain; ++c) REAL(adapted_step)[c] = NA_REAL;
-  for (int64_t i = 0; i < nchain * metric_len; ++i)
-    REAL(adapted_inv)[i] = NA_REAL;
+  for (size_t i = 0; i < adapted_inv_len; ++i) REAL(adapted_inv)[i] = NA_REAL;
   mo.adapted_step_size = REAL(adapted_step);
   mo.adapted_inv_metric = metric_len > 0 ? REAL(adapted_inv) : NULL;
 
   const int64_t n_sampler_cols = p_n_sampler_columns();
-  const size_t raw_len = (size_t)(nchain * rows * n);
-  const size_t stats_len = (size_t)(nchain * rows * n_sampler_cols);
-  const size_t vals_len = (size_t)(nchain * rows * ncol);
+  const size_t raw_len = checked_draw_count(nchain, rows, n, "raw draws");
+  const size_t stats_len =
+      checked_draw_count(nchain, rows, n_sampler_cols, "sampler stats");
+  const size_t vals_len = checked_draw_count(nchain, rows, ncol, "draws");
   double* raw_buf =
       (double*)malloc((raw_len > 0 ? raw_len : 1) * sizeof(double));
   double* stats_buf =
@@ -2167,7 +2215,6 @@ static void run_logger(int32_t level, const char* text, void* user) {
   if (level >= 1) log_keep(log, text);
   if (log->verbose && level == 0) {
     Rprintf("%s\n", text);
-    R_FlushConsole();
   }
 }
 
@@ -2227,7 +2274,8 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   const int64_t width = p_n_output_columns(mm);
   int64_t n_keep = width;
   const int* col_idx = parse_keep_cols(keep_cols, width, &n_keep);
-  const size_t vals_len = (size_t)(o.chains * rows * width);
+  const size_t vals_len =
+      checked_draw_count(o.chains, rows, width, "fixed_param draws");
   double* vals_buf =
       (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
   run_log log;
@@ -2251,6 +2299,7 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   SEXP values[5];
   values[0] = vals;
   values[1] = PROTECT(ScalarInteger(o.chains));
+  if (rows > INT_MAX) error("stanli: fixed_param draw count exceeds INT_MAX");
   values[2] = PROTECT(ScalarInteger((int)rows));
   values[3] = PROTECT(mkString(log.notes));
   values[4] = seconds;
@@ -2329,9 +2378,14 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
   const int64_t width = p_n_output_columns(mm);
   const int wa = p_wa_n_columns(mm) > 0;
   const int ncols = p_n_sampler_columns();
-  SEXP raw = PROTECT(allocVector(REALSXP, (R_xlen_t)(run.samples * n)));
-  SEXP vals = PROTECT(allocVector(REALSXP, (R_xlen_t)(run.samples * width)));
-  SEXP stats = PROTECT(allocVector(REALSXP, (R_xlen_t)(run.samples * ncols)));
+  const size_t raw_len = checked_draw_count(1, run.samples, n, "walnuts raw");
+  const size_t vals_len =
+      checked_draw_count(1, run.samples, width, "walnuts draws");
+  const size_t stats_len =
+      checked_draw_count(1, run.samples, ncols, "walnuts stats");
+  SEXP raw = PROTECT(allocVector(REALSXP, (R_xlen_t)raw_len));
+  SEXP vals = PROTECT(allocVector(REALSXP, (R_xlen_t)vals_len));
+  SEXP stats = PROTECT(allocVector(REALSXP, (R_xlen_t)stats_len));
   char err[4096];
   err[0] = '\0';
   const int rc = p_sample_walnuts_stats_init(

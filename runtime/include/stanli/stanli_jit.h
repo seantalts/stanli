@@ -28,9 +28,23 @@
  * fuses a * b + c into one FMA. So the JIT is on only where the compiler
  * cannot fuse it either: with -ffp-contract=off, which the package's
  * configure confirms by defining STANLI_FP_CONTRACT_OFF, or on x86-64 for a
- * CPU without FMA3 or FMA4 (no -march that enables either). */
+ * CPU without FMA3 or FMA4 (no -march that enables either).
+ *
+ * Clang's -fsanitize=undefined enables -fsanitize=function on Clang 17+,
+ * which reads a type signature immediately before each indirect call target
+ * and crashes on JIT-mapped pages. Disable the default CRAN JIT under Clang
+ * UBSan so those builds cleanly run the interpreter. */
+#if defined(__clang__) && defined(__SANITIZE_UNDEFINED__)
+#define STANLI_CLANG_UBSAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer) || \
+    __has_feature(function_sanitizer)
+#define STANLI_CLANG_UBSAN 1
+#endif
+#endif
+
 #if defined(STANLI_JIT_IF_SUPPORTED) && !defined(STANLI_HAS_JIT) &&    \
-    !defined(__EMSCRIPTEN__) &&                                        \
+    !defined(STANLI_CLANG_UBSAN) && !defined(__EMSCRIPTEN__) &&        \
     (((defined(__APPLE__) || defined(__linux__)) &&                    \
       (defined(__aarch64__) || defined(__x86_64__))) ||                \
      (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64)))) && \

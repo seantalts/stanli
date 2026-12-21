@@ -462,9 +462,9 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
             const double* ap = a_pack + ir * kc;
             double* cp = c + (ic + ir) + (jc + jr) * ldc;
             if (ib == mr && jb == nr) {
-              micro(kc, ap, bp, cp, ldc, ab);
+              call_entry(micro, kc, ap, bp, cp, ldc, ab);
             } else {
-              mk->beta0(kc, ap, bp, c_tmp, mr, ab_one);
+              call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
               if (b_zero) {
                 for (int64_t jj = 0; jj < jb; ++jj)
                   for (int64_t ii = 0; ii < ib; ++ii)
@@ -790,9 +790,9 @@ void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
           const bool strictly_in =
               lower ? (row0 >= jr + jb - 1) : (row0 + ib - 1 <= jr);
           if (ib == mr && jb == nr && strictly_in) {
-            micro(kc, ap, bp, cp, ldc, ab);
+            call_entry(micro, kc, ap, bp, cp, ldc, ab);
           } else {
-            mk->beta0(kc, ap, bp, c_tmp, mr, ab_one);
+            call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
             for (int64_t jj = 0; jj < jb; ++jj) {
               const int64_t col = jr + jj;
               for (int64_t ii = 0; ii < ib; ++ii) {

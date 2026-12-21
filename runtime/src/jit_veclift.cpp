@@ -550,7 +550,7 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
     return -1;  // other data bound: the interpreter copies the Arg ops
   const EntryFn fn = entry_fn(code, entry);
   if (!fn) return -1;
-  const int32_t rc = fn(&frame, nullptr);
+  const int32_t rc = mj::call_entry(fn, &frame, nullptr);
   if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
   return rc;
 }

@@ -2,6 +2,7 @@
 #include <stanli/stanlir_runner.hpp>
 
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/threading.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -198,7 +199,9 @@ struct JitSlot : std::enable_shared_from_this<JitSlot> {
     // when the runners fill the cores (sampler chains on every core), the
     // worker would slow them all while each interprets, so this runner
     // compiles inline and the others keep interpreting.
-    if (owner == 0 && background &&
+    // Under CRAN's _R_CHECK_LIMIT_CORES_ budget (2 cores max), compile inline
+    // so we never add a background JIT thread on top of parallel chains.
+    if (owner == 0 && background && !stanli::cran_limit_cores() &&
         runners.load(std::memory_order_relaxed) < jit_cores_available() &&
         queue_compile(shared_from_this(), g))
       return nullptr;
@@ -504,12 +507,21 @@ bool queue_compile(std::shared_ptr<JitSlot>, JitGroup) { return false; }
 }  // namespace
 
 int jit_cores_available() noexcept {
+  int cores = 1;
 #if defined(__linux__) && !defined(__EMSCRIPTEN__)
   cpu_set_t set;
-  if (sched_getaffinity(0, sizeof set, &set) == 0) return CPU_COUNT(&set);
-#endif
+  if (sched_getaffinity(0, sizeof set, &set) == 0) {
+    cores = CPU_COUNT(&set);
+  } else {
+    const unsigned n = std::thread::hardware_concurrency();
+    cores = n > 0 ? (int)n : 1;
+  }
+#else
   const unsigned n = std::thread::hardware_concurrency();
-  return n > 0 ? (int)n : 1;
+  cores = n > 0 ? (int)n : 1;
+#endif
+  if (stanli::cran_limit_cores()) cores = std::min(cores, 2);
+  return cores;
 }
 
 bool background_jit_supported() noexcept {

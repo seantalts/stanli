@@ -2001,7 +2001,7 @@ int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
   if (n < 1 || n > 4 || !a || !l || lda != n || ldl != n) return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
-  return sk->potrf[n](a, l, sym_tol);
+  return mj::call_entry(sk->potrf[n], a, l, sym_tol);
 #else
   (void)n;
   (void)a;
@@ -2023,9 +2023,9 @@ int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
   if (n <= 4 && lda == n && ldb == n && ldx == n)
-    return sk->spd_l_fwd[n](k, a, b, x, sym_tol);
+    return mj::call_entry(sk->spd_l_fwd[n], k, a, b, x, sym_tol);
   const GenSpdFwdArgs args{n, k, a, lda, b, ldb, x, ldx, sym_tol};
-  return sk->spd_l_fwd_gen(&args);
+  return mj::call_entry(sk->spd_l_fwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2050,9 +2050,9 @@ int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
   if (n <= 4 && lda == n && ldb == k && ldx == k)
-    return sk->spd_r_fwd[n](k, a, b, x, sym_tol);
+    return mj::call_entry(sk->spd_r_fwd[n], k, a, b, x, sym_tol);
   const GenSpdFwdArgs args{n, k, a, lda, b, ldb, x, ldx, sym_tol};
-  return sk->spd_r_fwd_gen(&args);
+  return mj::call_entry(sk->spd_r_fwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2083,11 +2083,11 @@ int spd_solve_left_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
   const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
   if (n <= 4 && lda == n && (!divisor_var || (ldx == n && ld_aa == n)) &&
       ldg == n && (!dividend_var || ld_ab == n)) {
-    return sk->spd_l_bwd[n](k, a, x, g, adj_a, adj_b, flags);
+    return mj::call_entry(sk->spd_l_bwd[n], k, a, x, g, adj_a, adj_b, flags);
   }
   const GenSpdBwdArgs args{n,   k,     a,     lda,   x,     ldx,  g,
                            ldg, adj_a, ld_aa, adj_b, ld_ab, flags};
-  return sk->spd_l_bwd_gen(&args);
+  return mj::call_entry(sk->spd_l_bwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2123,11 +2123,11 @@ int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
   const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
   if (n <= 4 && lda == n && (!divisor_var || (ldx == k && ld_aa == n)) &&
       ldg == k && (!dividend_var || ld_ab == k)) {
-    return sk->spd_r_bwd[n](k, a, x, g, adj_a, adj_b, flags);
+    return mj::call_entry(sk->spd_r_bwd[n], k, a, x, g, adj_a, adj_b, flags);
   }
   const GenSpdBwdArgs args{n,   k,     a,     lda,   x,     ldx,  g,
                            ldg, adj_a, ld_aa, adj_b, ld_ab, flags};
-  return sk->spd_r_bwd_gen(&args);
+  return mj::call_entry(sk->spd_r_bwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2159,7 +2159,7 @@ int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
   const int32_t flags =
       (left ? 1 : 0) | (lower ? 2 : 0) | (trans ? 4 : 0) | (unit ? 8 : 0);
   const GenTrsmArgs args{n, k, flags, a, lda, b, ldb};
-  return sk->trsm_gen(&args);
+  return mj::call_entry(sk->trsm_gen, &args);
 #else
   (void)left;
   (void)lower;
@@ -2181,7 +2181,7 @@ int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
   const GenGeqrfArgs args{m, n, a, lda, tau};
-  return sk->geqrf_gen(&args);
+  return mj::call_entry(sk->geqrf_gen, &args);
 #else
   (void)m;
   (void)n;
@@ -2199,7 +2199,7 @@ int orgqr(int64_t m, int64_t n, double* a, int64_t lda,
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
   const GenOrgqrArgs args{m, n, a, lda, tau};
-  return sk->orgqr_gen(&args);
+  return mj::call_entry(sk->orgqr_gen, &args);
 #else
   (void)m;
   (void)n;
@@ -2222,9 +2222,9 @@ int qr_solve_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
   double* q_dst = (qr_out && tau_out) ? qr_out : nullptr;
   double* t_dst = (qr_out && tau_out) ? tau_out : nullptr;
   if (n <= 4 && lda == n && ldb == n && ldx == n)
-    return sk->qr_fwd[n](k, a, b, x, q_dst, t_dst);
+    return mj::call_entry(sk->qr_fwd[n], k, a, b, x, q_dst, t_dst);
   const GenQrFwdArgs args{n, k, a, lda, b, ldb, x, ldx, q_dst, t_dst};
-  return sk->qr_fwd_gen(&args);
+  return mj::call_entry(sk->qr_fwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2258,11 +2258,12 @@ int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
   const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
   if (n <= 4 && lda == n && (!divisor_var || (ldx == n && ld_aa == n)) &&
       ldg == n && (!dividend_var || ld_ab == n)) {
-    return sk->qr_bwd[n](k, a, x, g, q_src, t_src, adj_a, adj_b, flags);
+    return mj::call_entry(sk->qr_bwd[n], k, a, x, g, q_src, t_src, adj_a, adj_b,
+                          flags);
   }
   const GenQrBwdArgs args{n,     k,     a,     lda,   x,     ldx,   g,    ldg,
                           q_src, t_src, adj_a, ld_aa, adj_b, ld_ab, flags};
-  return sk->qr_bwd_gen(&args);
+  return mj::call_entry(sk->qr_bwd_gen, &args);
 #else
   (void)n;
   (void)k;
@@ -2300,7 +2301,8 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   double quad = 0.0;
   const int32_t flags = static_cast<int32_t>((mask & 7u) | (record ? 8u : 0u));
   // If !record, we don't need partials; only compute log_det when needed.
-  const int rc = sk->mnc_fwd[n](y, mu, l, scratch, &quad, flags);
+  const int rc =
+      mj::call_entry(sk->mnc_fwd[n], y, mu, l, scratch, &quad, flags);
   if (rc != 0) return rc;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;

@@ -1,5 +1,6 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
 #include <stanli/diagnose.hpp>
+#include <stanli/threading.hpp>
 
 #include <boost/accumulators/accumulators.hpp>
 #include <boost/accumulators/statistics/stats.hpp>
@@ -405,6 +406,7 @@ int64_t choose_n_threads(int64_t n_cols, int64_t n_total) {
   constexpr int64_t kParallelMinDraws = 64;
   if (n_cols < kParallelMinCols || n_total < kParallelMinDraws) return 1;
   unsigned int hw = std::thread::hardware_concurrency();
+  if (stanli::cran_limit_cores()) hw = std::min<unsigned int>(hw, 2u);
   if (hw <= 1) return 1;
   return std::max<int64_t>(1, std::min<int64_t>((int64_t)hw, n_cols / 16));
 #else

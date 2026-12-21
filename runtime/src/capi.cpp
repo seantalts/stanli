@@ -528,10 +528,6 @@ stanli::ChainState read_resume(const stanli_model& m, int c,
   return state;
 }
 
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "the whitening manifest stores little-endian bytes"
-#endif
-
 // RapidJSON's UTF-8 Writer reserves `2 + 6 * length` bytes in a 32-bit
 // SizeType, so strings longer than this would wrap before writing.
 constexpr size_t kMaxJsonStringLen = (UINT32_MAX - 2u) / 6u;
@@ -637,12 +633,25 @@ std::string bridgestan_payload(const std::string& data_json,
       a);
   if (whiten != nullptr) {
     auto pack = [&](const auto& vec, const char* field) {
-      const size_t elem_size = sizeof(vec[0]);
+      constexpr size_t elem_size = sizeof(vec[0]);
+      static_assert(elem_size == 8,
+                    "whitening manifest expects 8-byte elements");
       if (vec.size() > SIZE_MAX / elem_size)
         throw std::length_error(std::string("BridgeStan manifest field \"") +
                                 field + "\" exceeds JSON string length limit");
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+      std::vector<uint8_t> le_bytes(vec.size() * elem_size);
+      for (size_t i = 0; i < vec.size(); ++i) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &vec[i], elem_size);
+        put_u64(le_bytes.data() + i * elem_size, bits);
+      }
+      const std::string b64 =
+          base64_encode(le_bytes.data(), le_bytes.size(), field);
+#else
       const std::string b64 =
           base64_encode(vec.data(), vec.size() * elem_size, field);
+#endif
       return stanli_rapidjson::Value(
           b64.data(), static_cast<stanli_rapidjson::SizeType>(b64.size()), a);
     };
@@ -2626,19 +2635,22 @@ int stanli_sample_check(const stanli_sample_opts* o,
 
 int64_t stanli_n_stored_draws(const stanli_sample_opts* o) {
   if (o == nullptr) return 0;
-  const int thin = o->thin > 0 ? o->thin : 1;
+  const int64_t thin = o->thin > 0 ? (int64_t)o->thin : 1;
   const int64_t offset =
       o->resume_in != nullptr && o->resume_in_len != nullptr
           ? resume_offset(o->resume_in[0], o->resume_in_len[0])
           : 0;
-  // Ceiling division: transition 0 is always stored, so a run of 5
-  // transitions thinned by 2 keeps 3 rows (0, 2, 4), not 2. A continued run
-  // keeps the multiples of thin in [offset, offset + samples).
-  const auto kept_before = [thin](int64_t t) { return (t + thin - 1) / thin; };
+  const int64_t samples = o->samples > 0 ? (int64_t)o->samples : 0;
+  const int64_t warmup = o->warmup > 0 ? (int64_t)o->warmup : 0;
+  // Ceiling division without overflow: transition 0 is always stored, so a run
+  // of 5 transitions thinned by 2 keeps 3 rows (0, 2, 4), not 2. A continued
+  // run keeps the multiples of thin in [offset, offset + samples).
+  const auto kept_before = [thin](int64_t t) -> int64_t {
+    return t <= 0 ? 0 : (t - 1) / thin + 1;
+  };
   const int64_t kept_samples =
-      kept_before(offset + o->samples) - kept_before(offset);
-  const int64_t kept_warmup =
-      o->save_warmup ? (o->warmup + thin - 1) / thin : 0;
+      kept_before(offset + samples) - kept_before(offset);
+  const int64_t kept_warmup = o->save_warmup ? kept_before(warmup) : 0;
   return kept_samples + kept_warmup;
 }
 
@@ -3063,9 +3075,10 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
     if (opts == nullptr || reports == nullptr || stats == nullptr) return 0;
     const int64_t n_chains = opts->chains > 0 ? opts->chains : 1;
     const int64_t n_stored = stanli_n_stored_draws(opts);
-    const int thin = opts->thin > 0 ? opts->thin : 1;
+    const int64_t thin = opts->thin > 0 ? (int64_t)opts->thin : 1;
+    const int64_t warmup = opts->warmup > 0 ? (int64_t)opts->warmup : 0;
     const int64_t first =
-        opts->save_warmup ? (opts->warmup + thin - 1) / thin : 0;
+        opts->save_warmup ? (warmup <= 0 ? 0 : (warmup - 1) / thin + 1) : 0;
     const int64_t kept_samples = n_stored - first;
     std::vector<stanli::ChainProblems> chains((size_t)n_chains);
     for (int64_t c = 0; c < n_chains; ++c) {
@@ -3314,8 +3327,8 @@ void stanli_fixed_param_opts_init(stanli_fixed_param_opts* o) {
 
 int64_t stanli_fixed_param_n_draws(const stanli_fixed_param_opts* o) {
   if (o == nullptr || o->samples <= 0) return 0;
-  const int thin = o->thin > 0 ? o->thin : 1;
-  return ((int64_t)o->samples + thin - 1) / thin;
+  const int64_t thin = o->thin > 0 ? (int64_t)o->thin : 1;
+  return ((int64_t)o->samples - 1) / thin + 1;
 }
 
 int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
@@ -3361,9 +3374,12 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
         throw std::runtime_error("fixed_param wrote " +
                                  std::to_string(r.rows()) + " rows, expected " +
                                  std::to_string(rows));
-      if (values != nullptr && rows * width > 0)
-        std::memcpy(values + (int64_t)c * rows * width, r.values.data(),
-                    sizeof(double) * (size_t)(rows * width));
+      if (values != nullptr && rows > 0 && width > 0) {
+        const size_t stride =
+            static_cast<size_t>(rows) * static_cast<size_t>(width);
+        std::memcpy(values + static_cast<size_t>(c) * stride, r.values.data(),
+                    sizeof(double) * stride);
+      }
     }
     return 0;
   } catch (const std::exception& e) {
