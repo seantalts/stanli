@@ -1,0 +1,1032 @@
+// Elementwise expression ops for lowered MIR arithmetic. Kernels mirror the
+// stan-math REV overloads' forward Eigen expressions and their backward
+// accumulation shapes (see constrain.cpp for why: packet math vs libm).
+// Shape dispatch is runtime: len==1 broadcasts.
+#include <stanli/adjoint_rules.hpp>
+#include <stanli/builtin_registry.hpp>
+#include <stanli/jit_tier1.hpp>
+#include <stanli/pairwise_sum.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/packet_unary.hpp>
+#include <stanli/pairwise_sum.hpp>
+
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/log1m.hpp>
+#include <stan/math/prim/fun/logit.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace stanli {
+namespace {
+
+using Arr = Eigen::Array<double, -1, 1>;
+using MapA = Eigen::Map<Arr>;
+using CMapA = Eigen::Map<const Arr>;
+
+inline CMapA in_a(const KernelCtx& ctx, int i) {
+  return CMapA(ctx.in[i].data, ctx.in[i].len);
+}
+inline MapA out_a(KernelCtx& ctx) { return MapA(ctx.out.data, ctx.out.len); }
+inline CMapA dout_a(const KernelCtx& ctx) {
+  return CMapA(ctx.out_adj_vec.data, ctx.out_adj_vec.len);
+}
+inline MapA dx_a(KernelCtx& ctx, int i) {
+  return MapA(ctx.in_adj[i].data, ctx.in_adj[i].len);
+}
+inline bool scal(const KernelCtx& ctx, int i) { return ctx.in[i].len == 1; }
+
+// The backward of add, sub and mul runs once per scalar op, millions of
+// times per gradient in some models. Each handles a scalar output itself and
+// calls an out-of-line function for vectors, so that the scalar case needs
+// no stack frame for the vector case's sums.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define STANLI_VECTOR_CASE __declspec(noinline)
+#else
+#define STANLI_VECTOR_CASE __attribute__((noinline))
+#endif
+
+// ---- binaries --------------------------------------------------------------
+void add_fwd(KernelCtx& ctx) {
+  if (scal(ctx, 0) && scal(ctx, 1))
+    ctx.out.data[0] = ctx.in[0].data[0] + ctx.in[1].data[0];
+  else if (scal(ctx, 1))
+    out_a(ctx) = in_a(ctx, 0) + ctx.in[1].data[0];
+  else if (scal(ctx, 0))
+    out_a(ctx) = ctx.in[0].data[0] + in_a(ctx, 1);
+  else
+    out_a(ctx) = in_a(ctx, 0) + in_a(ctx, 1);
+}
+// A broadcast scalar's adjoint adds the vector's adjoints with add_sum. When
+// a pass merges a loop into this op the sum has thousands of terms, and a
+// plain loop loses more accuracy than CmdStan's one call per element does.
+STANLI_VECTOR_CASE void add_bwd_vector(KernelCtx& ctx);
+void add_bwd(KernelCtx& ctx) {
+  if (ctx.out.len != 1 || ctx.variant) return add_bwd_vector(ctx);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  for (int k = 0; k < 2; ++k)
+    if (ctx.in_adj[k].data) {
+      if (ow)
+        ctx.in_adj[k].data[0] = ctx.out_adj;
+      else
+        ctx.in_adj[k].data[0] += ctx.out_adj;
+    }
+}
+void add_bwd_vector(KernelCtx& ctx) {
+  if (ctx.variant) {
+    const int original = ctx.variant == kAddTransposeRight ? 0 : 1;
+    if (!ctx.in_adj[original].data) return;
+    double* adj = ctx.in_adj[original].data;
+    const int64_t n = ctx.idata[0];
+    for (int64_t i = 0; i < ctx.out.len; ++i) {
+      const int64_t transposed = (i % n) * n + i / n;
+      const double seed = ctx.out_adj_vec.data[i];
+      adj[original == 0 ? i : transposed] += seed;
+      adj[original == 0 ? transposed : i] += seed;
+    }
+    return;
+  }
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  for (int k = 0; k < 2; ++k) {
+    if (!ctx.in_adj[k].data) continue;
+    if (scal(ctx, k)) {
+      if (ow) ctx.in_adj[k].data[0] = 0.0;
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[k].data[0], ctx.out.len,
+              [dout](int64_t i) { return dout[i]; });
+    } else if (ow) {
+      dx_a(ctx, k) = dout_a(ctx);
+    } else {
+      dx_a(ctx, k) += dout_a(ctx);
+    }
+  }
+}
+
+void sub_fwd(KernelCtx& ctx) {
+  if (scal(ctx, 0) && scal(ctx, 1))
+    ctx.out.data[0] = ctx.in[0].data[0] - ctx.in[1].data[0];
+  else if (scal(ctx, 1))
+    out_a(ctx) = in_a(ctx, 0) - ctx.in[1].data[0];
+  else if (scal(ctx, 0))
+    out_a(ctx) = ctx.in[0].data[0] - in_a(ctx, 1);
+  else
+    out_a(ctx) = in_a(ctx, 0) - in_a(ctx, 1);
+}
+STANLI_VECTOR_CASE void sub_bwd_vector(KernelCtx& ctx);
+void sub_bwd(KernelCtx& ctx) {
+  if (ctx.out.len != 1) return sub_bwd_vector(ctx);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj;
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj;
+  }
+  if (ctx.in_adj[1].data) {
+    if (ow)
+      ctx.in_adj[1].data[0] = -ctx.out_adj;
+    else
+      ctx.in_adj[1].data[0] -= ctx.out_adj;
+  }
+}
+void sub_bwd_vector(KernelCtx& ctx) {
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (scal(ctx, 0)) {
+      if (ow) ctx.in_adj[0].data[0] = 0.0;
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
+              [dout](int64_t i) { return dout[i]; });
+    } else if (ow) {
+      dx_a(ctx, 0) = dout_a(ctx);
+    } else {
+      dx_a(ctx, 0) += dout_a(ctx);
+    }
+  }
+  if (ctx.in_adj[1].data) {
+    if (scal(ctx, 1)) {
+      if (ow) ctx.in_adj[1].data[0] = 0.0;
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
+              [dout](int64_t i) { return -dout[i]; });
+    } else if (ow) {
+      dx_a(ctx, 1) = -dout_a(ctx);
+    } else {
+      dx_a(ctx, 1) -= dout_a(ctx);
+    }
+  }
+}
+
+void mul_fwd(KernelCtx& ctx) {
+  if (scal(ctx, 0) && scal(ctx, 1))
+    ctx.out.data[0] = ctx.in[0].data[0] * ctx.in[1].data[0];
+  else if (scal(ctx, 1))
+    out_a(ctx) = in_a(ctx, 0) * ctx.in[1].data[0];
+  else if (scal(ctx, 0))
+    out_a(ctx) = ctx.in[0].data[0] * in_a(ctx, 1);
+  else
+    out_a(ctx) = in_a(ctx, 0) * in_a(ctx, 1);  // elt_multiply
+}
+STANLI_VECTOR_CASE void mul_bwd_vector(KernelCtx& ctx);
+void mul_bwd(KernelCtx& ctx) {
+  if (ctx.out.len != 1) return mul_bwd_vector(ctx);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * ctx.in[1].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * ctx.in[1].data[0];
+  }
+  if (ctx.in_adj[1].data) {
+    if (ow)
+      ctx.in_adj[1].data[0] = ctx.out_adj * ctx.in[0].data[0];
+    else
+      ctx.in_adj[1].data[0] += ctx.out_adj * ctx.in[0].data[0];
+  }
+}
+void mul_bwd_vector(KernelCtx& ctx) {
+  const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.in_adj[0].data) {
+    if (s0) {
+      if (ow) ctx.in_adj[0].data[0] = 0.0;
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      const double* __restrict x1 = ctx.in[1].data;
+      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
+              [dout, x1](int64_t i) { return dout[i] * x1[i]; });
+    } else if (s1) {
+      if (ow)
+        dx_a(ctx, 0) = dout_a(ctx) * ctx.in[1].data[0];
+      else
+        dx_a(ctx, 0) += dout_a(ctx) * ctx.in[1].data[0];
+    } else if (ow) {
+      dx_a(ctx, 0) = dout_a(ctx) * in_a(ctx, 1);
+    } else {
+      dx_a(ctx, 0) += dout_a(ctx) * in_a(ctx, 1);
+    }
+  }
+  if (ctx.in_adj[1].data) {
+    if (s1) {
+      if (ow) ctx.in_adj[1].data[0] = 0.0;
+      const double* __restrict dout = ctx.out_adj_vec.data;
+      const double* __restrict x0 = ctx.in[0].data;
+      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
+              [dout, x0](int64_t i) { return dout[i] * x0[i]; });
+    } else if (s0) {
+      if (ow)
+        dx_a(ctx, 1) = dout_a(ctx) * ctx.in[0].data[0];
+      else
+        dx_a(ctx, 1) += dout_a(ctx) * ctx.in[0].data[0];
+    } else if (ow) {
+      dx_a(ctx, 1) = dout_a(ctx) * in_a(ctx, 0);
+    } else {
+      dx_a(ctx, 1) += dout_a(ctx) * in_a(ctx, 0);
+    }
+  }
+}
+
+void div_fwd(KernelCtx& ctx) {
+  if (scal(ctx, 0) && scal(ctx, 1))
+    ctx.out.data[0] = ctx.in[0].data[0] / ctx.in[1].data[0];
+  else if (scal(ctx, 1))
+    out_a(ctx) = in_a(ctx, 0) / ctx.in[1].data[0];
+  else if (scal(ctx, 0))
+    out_a(ctx) = ctx.in[0].data[0] / in_a(ctx, 1);
+  else
+    out_a(ctx) = in_a(ctx, 0) / in_a(ctx, 1);  // elt_divide
+}
+static inline double div_bwd_db(double a, double b, double u) {
+  constexpr double kMinNormal = std::numeric_limits<double>::min();
+  const double b2 = b * b;
+  const double ua = u * a;
+  if (std::fabs(b2) >= kMinNormal && std::isfinite(b2) &&
+      (a == 0.0 || u == 0.0 ||
+       (std::fabs(ua) >= kMinNormal && std::isfinite(ua)))) {
+    return -ua / b2;
+  }
+  if (std::isfinite(a) && std::isfinite(b) && std::isfinite(u) && a != 0.0 &&
+      b != 0.0 && u != 0.0) {
+    int ea = 0, eb = 0, eu = 0;
+    const double ma = std::frexp(a, &ea);
+    const double mb = std::frexp(b, &eb);
+    const double mu = std::frexp(u, &eu);
+    return std::ldexp(-(mu * ma) / (mb * mb), eu + ea - 2 * eb);
+  }
+  if (std::isinf(u) && std::isfinite(a) && std::isfinite(b) && a != 0.0 &&
+      b != 0.0) {
+    return -(u * std::copysign(1.0, a));
+  }
+  if ((a == 0.0 || u == 0.0) && std::isfinite(a) && std::isfinite(u) &&
+      std::isfinite(b) && b != 0.0) {
+    return -(u * a);
+  }
+  if (std::isinf(b) && std::isfinite(a) && std::isfinite(u)) {
+    return -(std::copysign(1.0, u) * std::copysign(1.0, a)) /
+           std::numeric_limits<double>::infinity();
+  }
+  return -(u * (a / b)) / b;
+}
+
+void div_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
+  const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
+  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  if (!ctx.in_adj[1].data) {
+    for (int64_t i = 0; i < ctx.out.len; ++i)
+      ctx.in_adj[0].data[s0 ? 0 : i] += dout[i] / ctx.in[1].data[s1 ? 0 : i];
+    return;
+  }
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const int64_t ai = s0 ? 0 : i, bi = s1 ? 0 : i;
+    const double a = ctx.in[0].data[ai];
+    const double b = ctx.in[1].data[bi];
+    const double u = dout[i];
+    if (ctx.in_adj[0].data) ctx.in_adj[0].data[ai] += u / b;
+    ctx.in_adj[1].data[bi] += div_bwd_db(a, b, u);
+  }
+}
+
+// Scalar libm per element, like the transcendental unaries: stan-math's
+// vectorized pow applies its scalar op elementwise, so packet math would
+// break bitwise parity. Partials route through adjoint_rules.hpp::pow_rule.
+void pow_fwd(KernelCtx& ctx) {
+  const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
+  for (int64_t i = 0; i < ctx.out.len; ++i)
+    ctx.out.data[i] =
+        std::pow(ctx.in[0].data[s0 ? 0 : i], ctx.in[1].data[s1 ? 0 : i]);
+}
+void pow_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
+  const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
+  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    double sink0 = 0.0, sink1 = 0.0;
+    double& adj_a = ctx.in_adj[0].data ? ctx.in_adj[0].data[s0 ? 0 : i] : sink0;
+    double& adj_b = ctx.in_adj[1].data ? ctx.in_adj[1].data[s1 ? 0 : i] : sink1;
+    pow_rule(ctx.variant, dout[i], ctx.in[0].data[s0 ? 0 : i],
+             ctx.in[1].data[s1 ? 0 : i], ctx.out.data[i], adj_a, adj_b);
+  }
+}
+
+static inline double pow_int_pos(double base, int e) {
+  double res = 1.0;
+  while (e > 0) {
+    if (e & 1) res *= base;
+    e >>= 1;
+    if (e > 0) base *= base;
+  }
+  return res;
+}
+
+void pow_int_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.out.len;
+  const double* a = ctx.in[0].data;
+  double* out = ctx.out.data;
+  const int* exps = ctx.idata;
+  const bool scalar_e = (ctx.variant & 1) != 0;
+  for (int64_t i = 0; i < n; ++i)
+    out[i] = pow_int_pos(a[i], scalar_e ? exps[0] : exps[i]);
+}
+static inline double pow_int_scaled_deriv(double dout, double a, int e0) {
+  const double p = pow_int_pos(a, e0 - 1);
+  const double scaled = dout * static_cast<double>(e0);
+  const double fast = scaled * p;
+  constexpr double kMinNormal = std::numeric_limits<double>::min();
+  if (__builtin_expect(std::isfinite(scaled) && std::isfinite(p) &&
+                           std::fabs(p) >= kMinNormal,
+                       1)) {
+    return fast;
+  }
+  if (!std::isfinite(dout) || dout == 0.0) {
+    return fast;
+  }
+  // Finite nonzero dout and finite nonzero a: separate mantissas and binary
+  // exponents so no intermediate product can spuriously overflow or underflow.
+  int ea = 0;
+  int ed = 0;
+  const double ma = std::frexp(a, &ea);
+  const double md = std::frexp(dout, &ed);
+  const double mp = pow_int_pos(ma, e0 - 1);
+  const double m_res = (md * static_cast<double>(e0)) * mp;
+  return std::ldexp(m_res, ed + (e0 - 1) * ea);
+}
+
+void pow_int_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t n = ctx.out.len;
+  const double* a = ctx.in[0].data;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  double* dx = ctx.in_adj[0].data;
+  const int* exps = ctx.idata;
+  const bool scalar_e = (ctx.variant & 1u) != 0;
+  const uint8_t pow_law = static_cast<uint8_t>((ctx.variant >> 1) & 0x3u);
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const int e0 = scalar_e ? exps[0] : exps[i];
+    const double ai = a[i];
+    const double di = dout[i];
+    double deriv;
+    if (ai == 0.0) {
+      deriv = pow_zero_base_partial(pow_law, di, ai, static_cast<double>(e0));
+    } else if (e0 == 0) {
+      // Match pow_bwd / pow_rule: (dout * 1.0) * 0.0 / a preserves NaN when a
+      // is NaN or dout is non-finite, and produces signed zero otherwise.
+      deriv = (di * 0.0) / ai;
+    } else if (!std::isfinite(ai)) {
+      // Match pow_bwd / pow_rule: for e0 >= 1 and a = +-inf or NaN,
+      // (dout * pow(a, e0)) * e0 / a is always NaN.
+      deriv = std::numeric_limits<double>::quiet_NaN();
+    } else if (e0 == 1) {
+      deriv = di;
+    } else if (e0 == 2) {
+      const double two_a = 2.0 * ai;
+      deriv = std::isfinite(two_a) ? (di * two_a) : ((di * 2.0) * ai);
+    } else {
+      deriv = pow_int_scaled_deriv(di, ai, e0);
+    }
+    if (ow)
+      dx[i] = deriv;
+    else
+      dx[i] += deriv;
+  }
+}
+
+void dot_fwd(KernelCtx& ctx) {
+  if (ctx.n_in == 6) {
+    const CheckedRange r0 =
+        checked_range(ctx.in[2].data[0], ctx.in[3].data[0], ctx.in[0].len);
+    const CheckedRange r1 =
+        checked_range(ctx.in[4].data[0], ctx.in[5].data[0], ctx.in[1].len);
+    if (ctx.variant == 1) {
+      double sum = 0;
+      for (int64_t i = 0; i < r0.len; ++i) {
+        const double x = ctx.in[0].data[r0.begin + i];
+        sum += x * x;
+      }
+      ctx.out.data[0] = sum;
+      return;
+    }
+    ctx.out.data[0] =
+        ir::dot_value(ctx.in[0].data + r0.begin, ctx.in[1].data + r1.begin,
+                      r0.len, ctx.variant);
+    return;
+  }
+  if (ctx.variant == 1) {
+    double sum = 0;
+    for (int64_t i = 0; i < ctx.in[0].len; ++i)
+      sum += ctx.in[0].data[i] * ctx.in[0].data[i];
+    ctx.out.data[0] = sum;
+    return;
+  }
+  ctx.out.data[0] =
+      ir::dot_value(ctx.in[0].data, ctx.in[1].data, ctx.in[0].len, ctx.variant);
+}
+void dot_bwd(KernelCtx& ctx) {
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  CheckedRange r0{0, ctx.in[0].len};
+  CheckedRange r1{0, ctx.n_in > 1 ? ctx.in[1].len : 0};
+  if (ctx.n_in == 6) {
+    r0 = checked_range(ctx.in[2].data[0], ctx.in[3].data[0], ctx.in[0].len);
+    r1 = checked_range(ctx.in[4].data[0], ctx.in[5].data[0], ctx.in[1].len);
+  }
+  const int64_t n = r0.len;
+  const double* x0 = ctx.in[0].data + r0.begin;
+  if (ctx.variant == 1) {
+    if (ctx.in_adj[0].data) {
+      MapA d0(ctx.in_adj[0].data + r0.begin, n);
+      CMapA a0(x0, n);
+      if (ow)
+        d0 = (2.0 * ctx.out_adj) * a0;
+      else
+        d0 += (2.0 * ctx.out_adj) * a0;
+    }
+    return;
+  }
+  const double* x1 = ctx.in[1].data + r1.begin;
+  if (ctx.in_adj[0].data) {
+    MapA d0(ctx.in_adj[0].data + r0.begin, n);
+    CMapA a1(x1, n);
+    if (ow)
+      d0 = ctx.out_adj * a1;
+    else
+      d0 += ctx.out_adj * a1;
+  }
+  if (ctx.in_adj[1].data) {
+    MapA d1(ctx.in_adj[1].data + r1.begin, n);
+    CMapA a0(x0, n);
+    if (ow)
+      d1 = ctx.out_adj * a0;
+    else
+      d1 += ctx.out_adj * a0;
+  }
+}
+
+// ---- grouped dots: columns/rows_dot_product, columns/rows_dot_self --------
+// idata = {groups, width, group_stride, cell_stride}; result cell g folds
+// the width source cells at g*group_stride + k*cell_stride. The AoS
+// reverse-mode overloads CmdStan's model block instantiates accumulate each
+// group's value strictly in order (dot_product's arena .val().dot() and
+// dot_self's explicit loop both reduce sequentially), so the forward is a
+// scalar in-order loop rather than OP_DOT's packet redux; the prim double
+// partial reduxes group differently by ulps at width >= the packet size,
+// below reference-CSV precision. Self forms pass the one input twice and the
+// backward accumulates both terms, the same convention OP_DOT's dot_self
+// call relies on.
+void group_dot_fwd(KernelCtx& ctx) {
+  const int64_t groups = ctx.idata[0], width = ctx.idata[1];
+  const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
+  const double* a = ctx.in[0].data;
+  const double* b = ctx.in[1].data;
+  for (int64_t g = 0; g < groups; ++g) {
+    double sum = 0.0;
+    for (int64_t k = 0; k < width; ++k)
+      sum += a[g * gs + k * cs] * b[g * gs + k * cs];
+    ctx.out.data[g] = sum;
+  }
+}
+void group_dot_bwd(KernelCtx& ctx) {
+  const int64_t groups = ctx.idata[0], width = ctx.idata[1];
+  const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
+  const double* a = ctx.in[0].data;
+  const double* b = ctx.in[1].data;
+  // A one-column or one-row input makes a one-cell container result, which
+  // a register-machine call still marks vector_output; take whichever
+  // adjoint form the caller populated.
+  const double* dout =
+      ctx.out_adj_vec.data != nullptr ? ctx.out_adj_vec.data : &ctx.out_adj;
+  for (int64_t g = 0; g < groups; ++g)
+    for (int64_t k = 0; k < width; ++k) {
+      const int64_t at = g * gs + k * cs;
+      if (ctx.in_adj[0].data) ctx.in_adj[0].data[at] += dout[g] * b[at];
+      if (ctx.in_adj[1].data) ctx.in_adj[1].data[at] += dout[g] * a[at];
+    }
+}
+
+// ---- unaries ---------------------------------------------------------------
+// AoS Matrix<var> unaries route through apply_scalar_unary: scalar libm per
+// element, NOT Eigen packet math. Transcendental kernels therefore use
+// scalar loops; sqrt (IEEE-exact) and neg/square (exact) may vectorize.
+void negu_fwd(KernelCtx& ctx) { out_a(ctx) = -in_a(ctx, 0); }
+void negu_bwd(KernelCtx& ctx) {
+  if (ctx.in_adj[0].data) {
+    const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+    if (ctx.out.len == 1) {
+      if (ow)
+        ctx.in_adj[0].data[0] = -ctx.out_adj;
+      else
+        ctx.in_adj[0].data[0] -= ctx.out_adj;
+    } else if (ow) {
+      dx_a(ctx, 0) = -dout_a(ctx);
+    } else {
+      dx_a(ctx, 0) -= dout_a(ctx);
+    }
+  }
+}
+void expv_fwd(KernelCtx& ctx) {
+  for (int64_t i = 0; i < ctx.out.len; ++i)
+    ctx.out.data[i] = std::exp(ctx.in[0].data[i]);
+}
+void expv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  CMapA out_v(ctx.out.data, ctx.out.len);
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * ctx.out.data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * ctx.out.data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) * out_v;
+  } else {
+    dx_a(ctx, 0) += dout_a(ctx) * out_v;
+  }
+}
+// AoS Matrix<var> tanh goes through apply_scalar_unary: per-element
+// std::tanh forward, adjoint dout / cosh(x)^2 with cosh recomputed, exactly
+// as the scalar rev overload's callback does.
+void tanhv_fwd(KernelCtx& ctx) {
+  for (int64_t i = 0; i < ctx.out.len; ++i)
+    ctx.out.data[i] = std::tanh(ctx.in[0].data[i]);
+}
+void tanhv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const double c = std::cosh(ctx.in[0].data[i]);
+    ctx.in_adj[0].data[i] += dout[i] / (c * c);
+  }
+}
+
+// rev cumulative_sum: sequential prefix sums forward; backward walks
+// descending, accumulating a running suffix into the result adjoint itself
+// (safe here: the output slot's adjoint is dead after this op). With idata
+// [groups, width, 0], as OP_SOFTMAX's grouped layout, each of the groups
+// rows of width elements, stored end to end, is its own cumulative sum.
+int64_t cumsum_width(const KernelCtx& ctx) {
+  return ctx.n_idata == 3 ? ctx.idata[1] : ctx.out.len;
+}
+void cumsum_fwd(KernelCtx& ctx) {
+  const int64_t width = cumsum_width(ctx);
+  for (int64_t row = 0; width > 0 && row < ctx.out.len; row += width) {
+    double acc = 0.0;
+    for (int64_t i = row; i < row + width; ++i) {
+      acc += ctx.in[0].data[i];
+      ctx.out.data[i] = acc;
+    }
+  }
+}
+void cumsum_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data || ctx.out.len == 0) return;
+  if (ctx.out.len == 1) {
+    ctx.in_adj[0].data[0] += ctx.out_adj;
+    return;
+  }
+  // The adjoint of x[i] is the sum of the output adjoints from i to the end
+  // of its row, added right to left. The output adjoints are an input of
+  // the backward pass, so the running sum lives in a local.
+  const double* radj = ctx.out_adj_vec.data;
+  const int64_t width = cumsum_width(ctx);
+  for (int64_t row = 0; width > 0 && row < ctx.out.len; row += width) {
+    double acc = radj[row + width - 1];
+    ctx.in_adj[0].data[row + width - 1] += acc;
+    for (int64_t i = row + width - 2; i >= row; --i) {
+      acc = radj[i] + acc;
+      ctx.in_adj[0].data[i] += acc;
+    }
+  }
+}
+
+template <bool Ascending>
+void sort_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.in[0].len;
+  const double* x = ctx.in[0].data;
+  stan::math::check_not_nan(
+      "sort_asc", "container argument",
+      Eigen::Map<const Eigen::Matrix<double, -1, 1>>(x, n));
+  double* order = ctx.scratch;
+  for (int64_t k = 0; k < n; ++k) order[k] = static_cast<double>(k);
+  std::sort(order, order + n, [x](double i, double j) {
+    const double a = x[static_cast<int64_t>(i)];
+    const double b = x[static_cast<int64_t>(j)];
+    return Ascending ? a < b : a > b;
+  });
+  for (int64_t k = 0; k < n; ++k)
+    ctx.out.data[k] = x[static_cast<int64_t>(order[k])];
+}
+void sort_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t n = ctx.out.len;
+  const double* order = ctx.scratch;
+  const double* radj = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  for (int64_t k = 0; k < n; ++k)
+    ctx.in_adj[0].data[static_cast<int64_t>(order[k])] += radj[k];
+}
+int64_t sort_scratch(const KernelShape& shape) { return shape.in_len[0]; }
+
+void ordering_fwd(KernelCtx& ctx) {
+  const double* x = ctx.in[0].data;
+  const std::vector<double> values(x, x + ctx.in[0].len);
+  const int position =
+      ctx.n_in > 1 ? static_cast<int>(std::llround(ctx.in[1].data[0])) : 0;
+  const std::vector<int> result = evaluate_ordering(
+      static_cast<BuiltinOrdering>(ctx.variant), values, position);
+  for (size_t k = 0; k < result.size(); ++k)
+    ctx.out.data[k] = static_cast<double>(result[k]);
+}
+void ordering_bwd(KernelCtx&) {}
+
+// Eigen's packet log, a ulp off libm on some arguments. The matching packet
+// exp is NOT taken: it puts kronecker_gp over its reference gate.
+// out[0..n) = log of in[0..n), as Eigen's array log. in and out may alias.
+static void packet_log(const double* in, double* out, int64_t n) {
+  const Eigen::ArrayXd x = Eigen::Map<const Eigen::ArrayXd>(in, n);
+  Eigen::Map<Eigen::ArrayXd>(out, n) = x.log();
+}
+
+// Variant kPacketUnaryVariant: one packet run per Eigen object of idata[0]
+// elements (packet_unary.hpp). Variant 0 keeps the whole input as one run.
+void logv_fwd(KernelCtx& ctx) {
+  if (ctx.variant == kPacketUnaryVariant) {
+    const int64_t unit = ctx.n_idata > 0 ? ctx.idata[0] : ctx.out.len;
+    for (int64_t at = 0; at < ctx.out.len; at += unit)
+      packet_log(ctx.in[0].data + at, ctx.out.data + at,
+                 std::min(unit, ctx.out.len - at));
+    return;
+  }
+  out_a(ctx) = in_a(ctx, 0).log();
+}
+void logv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj / ctx.in[0].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj / ctx.in[0].data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) / in_a(ctx, 0);
+  } else {
+    dx_a(ctx, 0) += dout_a(ctx) / in_a(ctx, 0);
+  }
+}
+// The one unary here whose two stan-math overloads compute DIFFERENT
+// expressions, so its two shapes cannot share a formula -- exactly the split
+// clu_fwd makes, and for the same reason (see constrain.cpp's header):
+//   scalar var  -> stan's `inv_logit(double)`, which branches on sign;
+//   Matrix<var> -> `x.val().array().logistic()`, Eigen's logistic functor,
+//                  `e/(1+e)` with an inf guard, no sign branch.
+// They disagree by a ulp on about a third of positive arguments.
+//
+// The len > 1 branch used to hand `logistic()` a CONTIGUOUS temporary, on the
+// belief that the Matrix<var> overload vectorized. It does not -- `.val()` is
+// strided, so Eigen runs the functor's SCALAR body with libm exp. Contiguous
+// doubles select Eigen's `pexp` instead, a ulp off libm on ~7% of arguments,
+// and that was the entire divergence: forward only, with the backward's exact
+// multiplies inheriting it. So the scalar functor is spelled out.
+void invlogit_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.out.len;
+  if (n == 1 || (ctx.variant & kUnaryScalarExact)) {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.out.data[i] = stan::math::inv_logit(ctx.in[0].data[i]);
+  } else {
+    const double* x = ctx.in[0].data;
+    for (int64_t i = 0; i < n; ++i) {
+      const double e = std::exp(x[i]);
+      ctx.out.data[i] = std::isinf(e) ? 1.0 : e / (1.0 + e);
+    }
+  }
+}
+void invlogit_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  const double* x = ctx.in[0].data;
+  const double* y = ctx.out.data;
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * logistic_slope(x[0], y[0]);
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
+    return;
+  }
+  // logistic_slope for every element: y * (1 - y) first, then the form from
+  // the tail where x needs it. The indices of those are gathered without a
+  // branch, so that a mix of the two mispredicts no branch.
+  const int64_t n = ctx.out.len;
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* slope = scratch.alloc<double>(static_cast<size_t>(n));
+  int64_t* tail = scratch.alloc<int64_t>(static_cast<size_t>(n));
+  int64_t tails = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    slope[i] = y[i] * (1.0 - y[i]);
+    tail[tails] = i;
+    tails += !(x[i] < kLogisticSlopeFromTail);
+  }
+  for (int64_t k = 0; k < tails; ++k)
+    slope[tail[k]] = logistic_slope_from_tail(x[tail[k]]);
+  if (ow) {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.in_adj[0].data[i] = ctx.out_adj_vec.data[i] * slope[i];
+  } else {
+    for (int64_t i = 0; i < n; ++i)
+      ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * slope[i];
+  }
+}
+void sqrtv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).sqrt(); }
+void sqrtv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  CMapA out_v(ctx.out.data, ctx.out.len);
+  // sqrt(0) contributes nothing rather than 1/(2*0) = inf. That is what
+  // stan-math's rev overload does (rev/fun/sqrt.hpp guards on
+  // `vi.val() != 0.0`), and matching it is what keeps a model whose input
+  // underflows to exact zero differentiable: the inf would meet the zero
+  // value on the way back through the op that produced it and become NaN.
+  // accel_gp is the corpus case -- spd_cov_exp_quad's exp() underflows for
+  // the largest Laplacian eigenvalue. select, not a mask multiply, because
+  // multiplying an inf by zero is the NaN we are avoiding.
+  if (ctx.out.len == 1) {
+    if (ctx.out.data[0] != 0.0) {
+      if (ow)
+        ctx.in_adj[0].data[0] = ctx.out_adj / (2.0 * ctx.out.data[0]);
+      else
+        ctx.in_adj[0].data[0] += ctx.out_adj / (2.0 * ctx.out.data[0]);
+    } else if (ow) {
+      ctx.in_adj[0].data[0] = 0.0;
+    }
+  } else if (ow) {
+    dx_a(ctx, 0) = (out_v != 0.0).select(dout_a(ctx) / (2.0 * out_v), 0.0);
+  } else {
+    dx_a(ctx, 0) += (out_v != 0.0).select(dout_a(ctx) / (2.0 * out_v), -0.0);
+  }
+}
+void squarev_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).square(); }
+void squarev_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  if (ctx.out.len == 1) {
+    if (ow)
+      ctx.in_adj[0].data[0] = ctx.out_adj * 2.0 * ctx.in[0].data[0];
+    else
+      ctx.in_adj[0].data[0] += ctx.out_adj * 2.0 * ctx.in[0].data[0];
+  } else if (ow) {
+    dx_a(ctx, 0) = dout_a(ctx) * 2.0 * in_a(ctx, 0);
+  } else {
+    dx_a(ctx, 0) += dout_a(ctx) * 2.0 * in_a(ctx, 0);
+  }
+}
+void log1mv_fwd(KernelCtx& ctx) {
+  if (ctx.out.len == 1) {
+    ctx.out.data[0] = stan::math::log1m(ctx.in[0].data[0]);
+  } else {
+    out_a(ctx) = stan::math::log1m(in_a(ctx, 0).matrix().eval().array());
+  }
+}
+void log1mv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  if (ctx.out.len == 1)
+    ctx.in_adj[0].data[0] += ctx.out_adj / (ctx.in[0].data[0] - 1.0);
+  else
+    dx_a(ctx, 0) += dout_a(ctx) / (in_a(ctx, 0) - 1.0);
+}
+
+// logit(x) = log(x/(1-x)); rev scalar: adj / (x*(1-x)) per element.
+void logitv_fwd(KernelCtx& ctx) {
+  for (int64_t i = 0; i < ctx.out.len; ++i)
+    ctx.out.data[i] = stan::math::logit(ctx.in[0].data[i]);
+}
+void logitv_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const double x = ctx.in[0].data[i];
+    const double d = ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
+    if (ctx.variant & kUnaryScalarExact)
+      ctx.in_adj[0].data[i] += d / (x - x * x);
+    else
+      ctx.in_adj[0].data[i] += d / (x * (1.0 - x));
+  }
+}
+
+// mean = sum / n, the sum grouped like OP_SUM_VEC's (the variant).
+void mean_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.in[0].len;
+  stan::math::check_nonzero_size("mean", "m", in_a(ctx, 0));
+  ctx.out.data[0] = sum_grouped(ctx.in[0].data, n, (SumGrouping)ctx.variant) /
+                    static_cast<double>(n);
+}
+void mean_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const double d = ctx.out_adj / static_cast<double>(ctx.in[0].len);
+  for (int64_t i = 0; i < ctx.in[0].len; ++i) ctx.in_adj[0].data[i] += d;
+}
+
+// Sample variance and standard deviation mirror the Stan Math rev overloads:
+// both use an owning-style Eigen reduction, and sd uses the same small-spread
+// derivative fallback instead of dividing by a nearly zero result.
+template <bool StdDev>
+void dispersion_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.in[0].len;
+  stan::math::check_nonzero_size(StdDev ? "sd" : "variance",
+                                 StdDev                              ? "x"
+                                 : ctx.variant & kVarianceOfVarArray ? "v"
+                                                                     : "m",
+                                 in_a(ctx, 0));
+  if (n == 1) {
+    ctx.out.data[0] = 0.0;
+    ctx.scratch[0] = 0.0;
+    return;
+  }
+  using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
+  const Eigen::Map<const Vec> input(ctx.in[0].data, n);
+  // The AoS rev overload first materializes values into an owning vector,
+  // then lets Eigen reduce both the mean and squared norm. Preserve those
+  // packet groupings rather than folding the squared differences by hand.
+  const Vec values = input;
+  const double mean = values.mean();
+  const Vec diff = values.array() - mean;
+  const double sum_of_squares = diff.squaredNorm();
+  const double size_m1 = static_cast<double>(n - 1);
+  const double variance = sum_of_squares / size_m1;
+  ctx.out.data[0] = StdDev ? std::sqrt(variance) : variance;
+  if constexpr (StdDev) {
+    if (sum_of_squares < 1e-20) {
+      const double partial = 1.0 / std::sqrt(static_cast<double>(n));
+      for (int64_t i = 0; i < n; ++i) ctx.scratch[i] = partial;
+    } else {
+      const double denominator = ctx.out.data[0] * size_m1;
+      for (int64_t i = 0; i < n; ++i) ctx.scratch[i] = diff(i) / denominator;
+    }
+  } else {
+    for (int64_t i = 0; i < n; ++i) ctx.scratch[i] = 2.0 * diff(i) / size_m1;
+  }
+}
+
+void dispersion_bwd(KernelCtx& ctx) {
+  // Stan Math returns a disconnected constant for a singleton, so even an
+  // infinite upstream adjoint must not form inf * 0 and poison the input.
+  if (!ctx.in_adj[0].data || ctx.in[0].len == 1) return;
+  for (int64_t i = 0; i < ctx.in[0].len; ++i)
+    ctx.in_adj[0].data[i] += ctx.out_adj * ctx.scratch[i];
+}
+
+int64_t dispersion_scratch(const KernelShape& shape) { return shape.in_len[0]; }
+
+// Generated from STANLI_SCALAR_UNARY_LIST (optable.hpp): the value in the
+// forward, the ordered delta and its pullback topology in the backward.
+// Shape-preserving and elementwise, so a vectorized loop arrives here as one
+// op. Skipping disconnected pullbacks is observably different from 0*dout for
+// non-finite upstream adjoints.
+#define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                \
+  void name##_ufwd(KernelCtx& ctx) {                                         \
+    for (int64_t i = 0; i < ctx.out.len; ++i) {                              \
+      const double x = ctx.in[0].data[i];                                    \
+      ctx.out.data[i] = (VAL);                                               \
+    }                                                                        \
+  }                                                                          \
+  void name##_ubwd(KernelCtx& ctx) {                                         \
+    if (!ctx.in_adj[0].data) return;                                         \
+    const double* dout =                                                     \
+        ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;              \
+    for (int64_t i = 0; i < ctx.out.len; ++i) {                              \
+      const double x = ctx.in[0].data[i];                                    \
+      const double y = ctx.out.data[i];                                      \
+      const double seed = dout[i];                                           \
+      (void)x;                                                               \
+      (void)y;                                                               \
+      (void)seed;                                                            \
+      if (unary_has_pullback(TOPOLOGY, x)) ctx.in_adj[0].data[i] += (DELTA); \
+    }                                                                        \
+  }
+STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY)
+#undef STANLI_DEFINE_UNARY
+
+bool add_adj_overwrite(uint8_t variant, int k, int64_t orig_len,
+                       int64_t out_len, const int64_t* in_len, int n_in,
+                       int64_t* written_len) {
+  if (variant != 0) return false;
+  return adj_overwrite_binary_broadcast(variant, k, orig_len, out_len, in_len,
+                                        n_in, written_len);
+}
+
+BackwardPrimalReads div_primal_reads(uint8_t variant, uint8_t in_active,
+                                     int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  if (in_active == 0) return BackwardPrimalReads{0, 0};
+  return BackwardPrimalReads{static_cast<uint8_t>((in_active & 2u) ? 3u : 2u),
+                             0};
+}
+
+BackwardPrimalReads dot_primal_reads(uint8_t variant, uint8_t in_active,
+                                     int n_in) {
+  if (variant == 1)
+    return BackwardPrimalReads{static_cast<uint8_t>((in_active & 1u) ? 1u : 0u),
+                               0};
+  return backward_reads_bilinear(variant, in_active, n_in);
+}
+
+bool dot_adj_overwrite(uint8_t variant, int k, int64_t orig_len,
+                       int64_t out_len, const int64_t* in_len, int n_in,
+                       int64_t* written_len) {
+  (void)out_len;
+  // Ranged OP_DOT (n_in == 6) writes only the selected slice (or nothing for
+  // an empty slice), so it must never claim full-vector kAdjOverwrite.
+  if (n_in != 2 || k < 0 || k >= n_in || orig_len <= 0) return false;
+  if (variant == 1) {
+    if (k != 0) return false;
+  } else {
+    if (!in_len || in_len[0] != in_len[1]) return false;
+  }
+  if (written_len) *written_len = orig_len;
+  return true;
+}
+
+}  // namespace
+
+void register_eltwise_kernels() {
+#define STANLI_REGISTER_UNARY(code, name, value, delta, topology) \
+  register_kernel(code, Kernel{name##_ufwd, name##_ubwd, nullptr});
+  STANLI_SCALAR_UNARY_LIST(STANLI_REGISTER_UNARY)
+#undef STANLI_REGISTER_UNARY
+  register_kernel(OP_ADD, Kernel{add_fwd, add_bwd, nullptr, nullptr,
+                                 backward_reads_none, add_adj_overwrite});
+  register_kernel(
+      OP_SUB, Kernel{sub_fwd, sub_bwd, nullptr, nullptr, backward_reads_none,
+                     adj_overwrite_binary_broadcast});
+  register_kernel(
+      OP_MUL, Kernel{mul_fwd, mul_bwd, nullptr, nullptr,
+                     backward_reads_bilinear, adj_overwrite_binary_broadcast});
+  register_kernel(OP_DIV,
+                  Kernel{div_fwd, div_bwd, nullptr, nullptr, div_primal_reads});
+  register_kernel(OP_POW, Kernel{pow_fwd, pow_bwd, nullptr});
+  register_kernel(OP_POW_INT,
+                  Kernel{pow_int_fwd, pow_int_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_DOT, Kernel{dot_fwd, dot_bwd, nullptr, nullptr,
+                                 dot_primal_reads, dot_adj_overwrite});
+  register_kernel(OP_GROUP_DOT, Kernel{group_dot_fwd, group_dot_bwd, nullptr,
+                                       nullptr, backward_reads_bilinear});
+  register_kernel(OP_NEG, Kernel{negu_fwd, negu_bwd, nullptr, nullptr,
+                                 backward_reads_none, adj_overwrite_unary});
+  register_kernel(OP_EXPV,
+                  Kernel{expv_fwd, expv_bwd, nullptr, nullptr,
+                         backward_reads_out0_only, adj_overwrite_unary});
+  register_kernel(OP_TANHV, Kernel{tanhv_fwd, tanhv_bwd, nullptr, nullptr,
+                                   backward_reads_in0_only});
+  register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr, nullptr,
+                                    backward_reads_none});
+  register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch,
+                                      nullptr, backward_reads_none});
+  register_kernel(OP_SORT_DESC, Kernel{sort_fwd<false>, sort_bwd, sort_scratch,
+                                       nullptr, backward_reads_none});
+  register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
+                                      nullptr, backward_reads_none});
+  register_kernel(OP_LOGV,
+                  Kernel{logv_fwd, logv_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_INV_LOGIT, Kernel{invlogit_fwd, invlogit_bwd, nullptr,
+                                       nullptr, nullptr, adj_overwrite_unary});
+  register_kernel(OP_SQRT,
+                  Kernel{sqrtv_fwd, sqrtv_bwd, nullptr, nullptr,
+                         backward_reads_out0_only, adj_overwrite_unary});
+  register_kernel(OP_SQUARE,
+                  Kernel{squarev_fwd, squarev_bwd, nullptr, nullptr,
+                         backward_reads_in0_only, adj_overwrite_unary});
+  register_kernel(OP_LOG1M, Kernel{log1mv_fwd, log1mv_bwd, nullptr, nullptr,
+                                   backward_reads_in0_only});
+  register_kernel(OP_LOGIT, Kernel{logitv_fwd, logitv_bwd, nullptr, nullptr,
+                                   backward_reads_in0_only});
+  register_kernel(OP_MEAN, Kernel{mean_fwd, mean_bwd, nullptr, nullptr,
+                                  backward_reads_none});
+  register_kernel(
+      OP_SD, Kernel{dispersion_fwd<true>, dispersion_bwd, dispersion_scratch,
+                    nullptr, backward_reads_none});
+  register_kernel(OP_VARIANCE,
+                  Kernel{dispersion_fwd<false>, dispersion_bwd,
+                         dispersion_scratch, nullptr, backward_reads_none});
+}
+
+namespace ir {
+
+STANLI_ALIGN_FUNCTION_64 double dot_value(const double* __restrict a,
+                                          const double* __restrict b, int64_t n,
+                                          uint32_t variant) noexcept {
+  if (n >= jit_tier1::kMinDotN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      return call_jit(k->dot_value, a, b, n);
+    }
+  }
+  if (variant == kDotEigen)
+    return Eigen::Map<const Eigen::VectorXd>(a, n).dot(
+        Eigen::Map<const Eigen::VectorXd>(b, n));
+  return (CMapA(a, n) * CMapA(b, n)).sum();
+}
+
+}  // namespace ir
+
+}  // namespace stanli

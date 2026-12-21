@@ -1,0 +1,113 @@
+// Shared by the matrix kernel pieces (matrix_fns.cpp, matrix_product.cpp,
+// matrix_factor.cpp, matrix_spectral.cpp, matrix_gp.cpp, matrix_mvn.cpp,
+// matrix_ordered.cpp, matrix_wiener.cpp and matrix_tail_cdf.cpp): pure-double
+// Eigen aliases, recorded-tail pullback helpers, and the per-piece
+// registration entry points. The kernels were one translation unit; they are
+// split so that no piece needs more than about 3 GB to compile under GCC
+// -g -O2. Everything here except the registration entry points has internal
+// linkage.
+#ifndef STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
+#define STANLI_KERNELS_MATRIX_FNS_IMPL_HPP
+
+#include <stanli/dense_blas.hpp>
+#include <stanli/density_registry.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
+#include <stanli/recorder.hpp>
+#include <stanli/sparse_data_product.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/stdlib_mir.hpp>
+
+#include <stan/math/prim/fun/Eigen.hpp>
+#include <stanli/adjoint_rules.hpp>
+
+#include <stanli/adjoint_rules.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace stanli {
+void register_solve_kernels();
+void register_matrix_product_kernels();
+void register_matrix_factor_kernels();
+void register_matrix_spectral_kernels();
+void register_matrix_gp_kernels();
+void register_matrix_mvn_kernels();
+void register_matrix_ordered_kernels();
+void register_matrix_wiener_kernels();
+void register_matrix_tail_cdf_kernels();
+
+namespace {
+
+using MatD = Eigen::MatrixXd;
+using VecD = Eigen::VectorXd;
+using MapM = Eigen::Map<MatD>;
+using CMapM = Eigen::Map<const MatD>;
+using CMapV = Eigen::Map<const VecD>;
+
+// Mirror of recorded_tail_sink's layout: one partial per element of the first
+// NArgs inputs, in slot order.
+template <int NArgs>
+void tail_density_bwd(KernelCtx& ctx) {
+  const double* s = ctx.scratch;
+  const double w = ctx.out_adj;
+  const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+  for (int k = 0; k < NArgs; ++k) {
+    if (ctx.in_adj[k].data) {
+      if (ow)
+        Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) =
+            w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
+      else
+        Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
+            w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
+    }
+    s += ctx.in[k].len;
+  }
+}
+
+template <int NArgs>
+int64_t tail_density_scratch(const KernelShape& shape) {
+  int64_t t = 0;
+  for (int k = 0; k < NArgs && k < shape.n_in; ++k) {
+    t += shape.in_len[k];
+  }
+  return t;
+}
+
+template <int NArgs>
+sink recorded_tail_sink(KernelCtx& ctx) {
+  sink s;
+  int64_t offset = 0;
+  for (int k = 0; k < NArgs; ++k) {
+    s.buf[k] = ctx.scratch + offset;
+    s.len[k] = ctx.in[k].len;
+    offset += s.len[k];
+  }
+  s.connected = ctx.scratch + offset;
+  return s;
+}
+template <int NArgs>
+void recorded_tail_bwd(KernelCtx& ctx) {
+  int64_t offset = 0;
+  for (int k = 0; k < NArgs; ++k) offset += ctx.in[k].len;
+  if (ctx.scratch[offset] != 0.0) {
+    tail_density_bwd<NArgs>(ctx);
+  } else if ((ctx.unit_seed & kCtxAdjOverwrite) != 0) {
+    for (int k = 0; k < NArgs; ++k)
+      if (ctx.in_adj[k].data)
+        std::fill_n(ctx.in_adj[k].data, ctx.in[k].len, 0.0);
+  }
+}
+template <int NArgs>
+int64_t recorded_tail_scratch(const KernelShape& shape) {
+  return tail_density_scratch<NArgs>(shape) + 1;
+}
+
+}  // namespace
+}  // namespace stanli
+
+#endif  // STANLI_KERNELS_MATRIX_FNS_IMPL_HPP

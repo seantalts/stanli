@@ -1,0 +1,70 @@
+Package: stanli
+Type: Package
+Title: Stan Language Interpreter
+Version: 0.44.1
+Authors@R: c(person("Sean", "Talts", email = "sean.talts@gmail.com",
+                  role = c("aut", "cre")),
+             person("Stan Development Team", role = "cph",
+                    comment = "Stan Math and Stan headers, stanc3"),
+             person("THL A29 Limited, a Tencent company", role = "cph",
+                    comment = "RapidJSON headers"),
+             person("Milo Yip", role = "cph",
+                    comment = "RapidJSON headers"),
+             person("Walnutpie Developers", role = "cph",
+                    comment = "walnutpie headers"),
+             person("Lawrence Livermore National Security", role = "cph",
+                    comment = "SUNDIALS N_Vector source"),
+             person("Southern Methodist University", role = "cph",
+                    comment = "SUNDIALS N_Vector source"),
+             person("Sun Microsystems, Inc.", role = "cph",
+                    comment = "FDLIBM-derived special-function coefficients"))
+Description: Compile and sample 'Stan' models without a C++ toolchain. The
+    'stanc3' compiler parses a model, and once data are bound the model is
+    lowered to 'StanLIR', a typed intermediate language of loops and calls into
+    precompiled 'Stan Math' functions. Sampling starts at once on a bytecode
+    virtual machine, and both it and a just-in-time compiler are compiled into
+    the package. On ARM64 and x86-64 the compiler turns the model into native
+    machine code in the background, and chains switch to it mid-run with
+    identical finite results; on other CPUs the virtual machine runs every
+    model. Preparing a model takes milliseconds instead of waiting for a C++
+    build. Provides the No-U-Turn sampler with 'CmdStan' adaptation and its
+    diagnostics (rank-normalized split R-hat, bulk and tail effective sample
+    size, E-BFMI), L-BFGS optimization, Laplace approximation, variational
+    inference and 'Pathfinder'. Methods follow 'Stan' as described in Carpenter
+    et al. (2017) <doi:10.18637/jss.v076.i01>, the No-U-Turn sampler of Hoffman
+    and Gelman (2014) <doi:10.48550/arXiv.1111.4246>, and 'Pathfinder' of Zhang
+    et al. (2022) <doi:10.48550/arXiv.2108.03782>. Nothing is downloaded unless
+    the user asks; see stanli_runtime_info(). The bundled 'inst/js/stanc.js' is
+    the 'stanc3' compiler, built from its 'OCaml' source with 'js_of_ocaml';
+    inst/js/stanc.js.src records the 'stanc3' source revision and the toolchain
+    that built it.
+License: BSD_3_clause + file LICENSE
+URL: https://github.com/seantalts/stanli
+BugReports: https://github.com/seantalts/stanli/issues
+Encoding: UTF-8
+Depends: R (>= 4.0)
+Imports: utils, tools, methods, stats, jsonlite, QuickJSR (>= 1.8.1),
+        RcppParallel (>= 6.2.0), StanHeaders (>= 2.32.5)
+Suggests: V8, posterior, bayesplot, loo, rstantools, tidybayes, callr,
+        rstan, cmdstanr, shinystan, brms, nutpieR (>= 1.9.0),
+        bridgesampling, coda, Matrix, testthat (>= 3.0.0)
+Additional_repositories: https://stan-dev.r-universe.dev,
+        https://andytimm.r-universe.dev
+NeedsCompilation: yes
+Config/roxygen2/version: 8.1.0
+Copyright: See the file inst/COPYRIGHTS for the copyright holders and
+        licenses of the bundled Stan Math, Stan, RapidJSON, SUNDIALS,
+        walnutpie and FDLIBM-derived code.
+LinkingTo: BH (>= 1.87.0-1), RcppEigen (>= 0.3.4.0.0), RcppParallel (>=
+        6.2.0), StanHeaders (>= 2.32.5)
+SystemRequirements: C++20
+Author: Sean Talts [aut, cre],
+  Stan Development Team [cph] (Stan Math and Stan headers, stanc3),
+  THL A29 Limited, a Tencent company [cph] (RapidJSON headers),
+  Milo Yip [cph] (RapidJSON headers),
+  Walnutpie Developers [cph] (walnutpie headers),
+  Lawrence Livermore National Security [cph] (SUNDIALS N_Vector source),
+  Southern Methodist University [cph] (SUNDIALS N_Vector source),
+  Sun Microsystems, Inc. [cph] (FDLIBM-derived special-function
+    coefficients)
+Maintainer: Sean Talts <sean.talts@gmail.com>

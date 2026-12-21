@@ -1,0 +1,182 @@
+# src/Makevars.in of the CRAN source package. tools/build_cran_tarball.py
+# fills in -Iinclude -Iruntime/include -Iruntime/ext -Isundials -Iveclift/include \
+  -DSTANLI_NO_STDIO -DNDEBUG -D_REENTRANT -DSTAN_THREADS -DTBB_INTERFACE_NEW -DBOOST_DISABLE_ASSERTS -DSTANLI_FUSED_ONLY=1 -DSTANLI_NO_DEBUG_SWITCHES=1 -DSTANLI_BUILTIN_RUNTIME -DSTANLI_JIT_IF_SUPPORTED and bridge.o \
+  init.o \
+  runtime/src/unity_registries.o \
+  runtime/src/unity_runtime_support.o \
+  runtime/src/stanlir_model_runner.o \
+  runtime/src/unity_mir.o \
+  runtime/src/unity_services.o \
+  runtime/src/unity_services_alg.o \
+  runtime/kernels/unity_probability.o \
+  runtime/kernels/unity_kernels_misc.o \
+  runtime/kernels/fused_glm_gather.o \
+  runtime/kernels/densities_cdf_a.o \
+  runtime/kernels/unity_matrix_factor.o \
+  runtime/kernels/matrix_mvn.o \
+  runtime/kernels/unity_matrix_product.o \
+  runtime/kernels/unity_matrix_gp.o \
+  runtime/kernels/elementwise.o \
+  runtime/kernels/unity_matrix_glm.o \
+  runtime/kernels/unity_matrix_solve.o \
+  runtime/kernels/unity_matrix_solve_extra.o \
+  runtime/kernels/dlm_obs.o \
+  runtime/kernels/eigen_instances.o \
+  runtime/kernels/unity_dlm_obs.o \
+  runtime/kernels/unity_algebra.o \
+  runtime/kernels/unity_library_fns.o \
+  runtime/kernels/unity_library_matrix_exp.o \
+  runtime/kernels/unity_library_qr.o \
+  runtime/kernels/unity_library_ginv.o \
+  runtime/kernels/unity_solvers.o \
+  runtime/kernels/fixed_nvector.o \
+  runtime/kernels/unity_constrain.o \
+  runtime/src/nuts.o \
+  runtime/src/diagnose.o \
+  runtime/src/walnuts.o \
+  runtime/src/pathfinder.o \
+  runtime/src/laplace.o \
+  runtime/src/unity_stanlir_build.o \
+  runtime/src/unity_stanlir_core.o \
+  runtime/src/unity_stanlir_run.o \
+  runtime/src/stanlir_ad.o \
+  runtime/src/unity_stanlir_passes.o \
+  runtime/src/stanlir_interp.o \
+  runtime/src/stanlir_runner.o \
+  runtime/src/stanlir_builder.o \
+  runtime/src/stanlir_stage.o \
+  runtime/src/stanlir_jit_runner.o \
+  runtime/src/jit_tier1.o \
+  runtime/src/jit_blas.o \
+  runtime/src/jit_fused_kernels.o \
+  runtime/src/jit_small_linalg.o \
+  runtime/src/cold_math.o \
+  runtime/src/jit_veclift.o \
+  runtime/src/jit_veclift_ops.o \
+  runtime/src/jit_veclift_vec.o \
+  runtime/src/jit_veclift_block.o \
+  runtime/src/jit_helpers.o \
+  runtime/src/bridgestan_abi.o \
+  runtime/src/capi.o \
+  runtime/src/function.o \
+  runtime/src/build_id.o \
+  veclift/src/ir.o \
+  veclift/src/target.o \
+  veclift/src/opt.o \
+  veclift/src/regalloc.o \
+  veclift/src/codegen.o \
+  veclift/src/emit_a64.o \
+  veclift/src/emit_x64.o \
+  veclift/src/exec.o \
+  veclift/src/blas.o \
+  veclift/src/small_linalg.o \
+  runtime/kernels/fixed_nvector_n1.o \
+  runtime/kernels/fixed_nvector_n2.o \
+  runtime/kernels/fixed_nvector_n3.o \
+  runtime/kernels/fixed_nvector_n4.o when it stages the package,
+# and ./configure writes src/Makevars from this file at install time, filling
+# in @STANLI_ARCH_CPPFLAGS@, @STANLI_FP_CXXFLAGS@ and @STANLI_LIBS@ (the
+# output of tools/ldflags.R).
+#
+# This file must stay portable make: no $(shell), $(wildcard), ifeq, :=, +=
+# or pattern rules, because the package does not declare GNU make. R's own
+# suffix rules compile the objects listed below, including those in
+# subdirectories.
+#
+# The objects include the native JIT (runtime/src/jit_*.o) and veclift, the
+# code generator that it uses (veclift/src/*.o). With
+# STANLI_JIT_IF_SUPPORTED, the header runtime/include/stanli/stanli_jit.h
+# turns the JIT on for ARM64 and x86-64 on macOS and Linux, and for x86-64
+# on Windows. Elsewhere the JIT's sources compile to nothing and the
+# interpreter runs every model, so this file needs no branch.
+#
+# R CMD check rejects -f and -m flags in PKG_*FLAGS, so the runtime is
+# compiled without stanli's CMake-only flags (-fno-trapping-math,
+# -falign-loops=32, -mtls-dialect=gnu2, -fmath-errno). The one that matters
+# for results, -ffp-contract=off, comes from configure, in PKG_CXXFLAGS,
+# when the compiler accepts it: the interpreter and the JIT then round
+# a * b + c the same way, as they must, because a chain switches from one to
+# the other mid-run. configure then also defines STANLI_FP_CONTRACT_OFF;
+# without it stanli_jit.h turns the JIT on only for x86-64 CPUs without FMA.
+
+CXX_STD = CXX20
+
+PKG_CPPFLAGS = -Iinclude -Iruntime/include -Iruntime/ext -Isundials -Iveclift/include \
+  -DSTANLI_NO_STDIO -DNDEBUG -D_REENTRANT -DSTAN_THREADS -DTBB_INTERFACE_NEW -DBOOST_DISABLE_ASSERTS -DSTANLI_FUSED_ONLY=1 -DSTANLI_NO_DEBUG_SWITCHES=1 -DSTANLI_BUILTIN_RUNTIME -DSTANLI_JIT_IF_SUPPORTED @STANLI_ARCH_CPPFLAGS@
+PKG_CXXFLAGS = $(CXX_VISIBILITY) @STANLI_FP_CXXFLAGS@
+PKG_LIBS = @STANLI_LIBS@
+
+OBJECTS = bridge.o \
+  init.o \
+  runtime/src/unity_registries.o \
+  runtime/src/unity_runtime_support.o \
+  runtime/src/stanlir_model_runner.o \
+  runtime/src/unity_mir.o \
+  runtime/src/unity_services.o \
+  runtime/src/unity_services_alg.o \
+  runtime/kernels/unity_probability.o \
+  runtime/kernels/unity_kernels_misc.o \
+  runtime/kernels/fused_glm_gather.o \
+  runtime/kernels/densities_cdf_a.o \
+  runtime/kernels/unity_matrix_factor.o \
+  runtime/kernels/matrix_mvn.o \
+  runtime/kernels/unity_matrix_product.o \
+  runtime/kernels/unity_matrix_gp.o \
+  runtime/kernels/elementwise.o \
+  runtime/kernels/unity_matrix_glm.o \
+  runtime/kernels/unity_matrix_solve.o \
+  runtime/kernels/unity_matrix_solve_extra.o \
+  runtime/kernels/dlm_obs.o \
+  runtime/kernels/eigen_instances.o \
+  runtime/kernels/unity_dlm_obs.o \
+  runtime/kernels/unity_algebra.o \
+  runtime/kernels/unity_library_fns.o \
+  runtime/kernels/unity_library_matrix_exp.o \
+  runtime/kernels/unity_library_qr.o \
+  runtime/kernels/unity_library_ginv.o \
+  runtime/kernels/unity_solvers.o \
+  runtime/kernels/fixed_nvector.o \
+  runtime/kernels/unity_constrain.o \
+  runtime/src/nuts.o \
+  runtime/src/diagnose.o \
+  runtime/src/walnuts.o \
+  runtime/src/pathfinder.o \
+  runtime/src/laplace.o \
+  runtime/src/unity_stanlir_build.o \
+  runtime/src/unity_stanlir_core.o \
+  runtime/src/unity_stanlir_run.o \
+  runtime/src/stanlir_ad.o \
+  runtime/src/unity_stanlir_passes.o \
+  runtime/src/stanlir_interp.o \
+  runtime/src/stanlir_runner.o \
+  runtime/src/stanlir_builder.o \
+  runtime/src/stanlir_stage.o \
+  runtime/src/stanlir_jit_runner.o \
+  runtime/src/jit_tier1.o \
+  runtime/src/jit_blas.o \
+  runtime/src/jit_fused_kernels.o \
+  runtime/src/jit_small_linalg.o \
+  runtime/src/cold_math.o \
+  runtime/src/jit_veclift.o \
+  runtime/src/jit_veclift_ops.o \
+  runtime/src/jit_veclift_vec.o \
+  runtime/src/jit_veclift_block.o \
+  runtime/src/jit_helpers.o \
+  runtime/src/bridgestan_abi.o \
+  runtime/src/capi.o \
+  runtime/src/function.o \
+  runtime/src/build_id.o \
+  veclift/src/ir.o \
+  veclift/src/target.o \
+  veclift/src/opt.o \
+  veclift/src/regalloc.o \
+  veclift/src/codegen.o \
+  veclift/src/emit_a64.o \
+  veclift/src/emit_x64.o \
+  veclift/src/exec.o \
+  veclift/src/blas.o \
+  veclift/src/small_linalg.o \
+  runtime/kernels/fixed_nvector_n1.o \
+  runtime/kernels/fixed_nvector_n2.o \
+  runtime/kernels/fixed_nvector_n3.o \
+  runtime/kernels/fixed_nvector_n4.o

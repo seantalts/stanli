@@ -1,0 +1,841 @@
+// Internal declarations shared by the StanLIR pass files
+// (runtime/src/stanlir_passes.cpp and runtime/src/stanlir_pass_*.cpp) and by
+// runtime/src/stanlir_loop_tables.cpp, runtime/src/stanlir_stdlib_inline.cpp
+// and the other sources that include this header.
+#pragma once
+
+#include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_passes.hpp>
+#include <stanli/stanlir_stage.hpp>
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+
+void pass_detail_analyze_for_stdlib_inline(const Module& m, uint32_t fn_idx,
+                                           std::vector<uint8_t>* active,
+                                           std::vector<uint32_t>* uses,
+                                           std::vector<OpId>* single_user);
+int pass_detail_ifs_to_selects(Module& m, uint32_t fn_idx);
+int pass_detail_hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
+                                                 PassStats* stats);
+int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx);
+std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
+                                                         ValueId sum,
+                                                         ValueId comp,
+                                                         ValueId term);
+
+namespace pass_detail {
+
+inline bool is_control(OpKind k) {
+  return k == OpKind::For || k == OpKind::While || k == OpKind::If;
+}
+inline bool is_loop(OpKind k) { return k == OpKind::For || k == OpKind::While; }
+
+inline std::optional<Op> yield_of(const Module& m, const Region& r) {
+  if (r.ops.empty()) return std::nullopt;
+  const Op last = m.op(r.ops.back());
+  if (last.kind == OpKind::Yield) return last;
+  return std::nullopt;
+}
+
+inline std::vector<ValueId> ins_of(const Module& m, const Op& op) {
+  std::vector<ValueId> v((size_t)op.n_in);
+  for (int k = 0; k < op.n_in; ++k) v[(size_t)k] = m.in(op, k);
+  return v;
+}
+inline std::vector<ValueId> outs_of(const Module& m, const Op& op) {
+  std::vector<ValueId> v((size_t)op.n_out);
+  for (int k = 0; k < op.n_out; ++k) v[(size_t)k] = m.out(op, k);
+  return v;
+}
+
+inline bool same_shape(const Type& a, const Type& b) {
+  if (a.elem != b.elem || a.rank != b.rank) return false;
+  for (int k = 0; k < a.rank; ++k)
+    if (a.dims[(size_t)k] != b.dims[(size_t)k]) return false;
+  return true;
+}
+
+inline int64_t len(const Module& m, ValueId v) { return m.type(v).size(); }
+inline bool f64(const Module& m, ValueId v) {
+  return m.type(v).elem == Elem::F64;
+}
+
+inline ValueId add_value(Module& m, Type t) {
+  m.types.push_back(t);
+  return ValueId{(uint32_t)m.types.size() - 1};
+}
+
+inline OpId add_op(Module& m, OpKind kind, uint16_t sub,
+                   const std::vector<ValueId>& ins,
+                   const std::vector<ValueId>& outs, uint32_t aux = 0,
+                   uint8_t law = 0, uint8_t flags = 0) {
+  Op op;
+  op.kind = kind;
+  op.sub = sub;
+  op.law = law;
+  op.flags = flags;
+  op.aux = aux;
+  op.n_in = (uint16_t)ins.size();
+  op.n_out = (uint16_t)outs.size();
+  op.first_in = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), ins.begin(), ins.end());
+  op.first_out = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), outs.begin(), outs.end());
+  return m.add_op(op);
+}
+
+inline OpId const_op_for(Module& m, ValueId y, const double* x) {
+  const uint32_t at = (uint32_t)m.pool.size();
+  const std::vector<double> v(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), v.begin(), v.end());
+  return add_op(m, OpKind::Const, 0, {}, {y}, at);
+}
+
+inline std::pair<OpId, ValueId> new_const(Module& m, Type t, const double* x) {
+  t.flags = kData;
+  const ValueId y = add_value(m, t);
+  return {const_op_for(m, y, x), y};
+}
+
+inline bool fits_i32(int64_t x) { return narrow<int32_t>(x).has_value(); }
+
+inline uint64_t bits_of(double x) {
+  uint64_t b;
+  std::memcpy(&b, &x, sizeof b);
+  return b;
+}
+
+struct Remap {
+  std::unordered_map<uint32_t, ValueId> to;
+  void set(ValueId from, ValueId v) {
+    if (from != v) to[from.v] = v;
+  }
+  ValueId get(ValueId v) const {
+    for (int guard = 0; guard < 1 << 20; ++guard) {
+      const auto it = to.find(v.v);
+      if (it == to.end()) return v;
+      v = it->second;
+    }
+    return v;
+  }
+  bool empty() const { return to.empty(); }
+};
+
+template <typename F>
+void walk_region(const Module& m, RegionId r, F&& f) {
+  for (OpId oi : m.region(r).ops) {
+    f(oi, r);
+    const Op op = m.op(oi);
+    const uint32_t first = op.first_region, n = op.n_regions;
+    for (uint32_t k = 0; k < n; ++k) walk_region(m, RegionId{first + k}, f);
+  }
+}
+
+template <typename F>
+void walk_regions(const Module& m, RegionId r, F&& f) {
+  f(r);
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_regions; ++k) walk_regions(m, op.region_id(k), f);
+  }
+}
+
+struct UserLists {
+  using Use = std::pair<OpId, int>;
+  struct View {
+    const Use* b;
+    const Use* e;
+    const Use* begin() const { return b; }
+    const Use* end() const { return e; }
+    bool empty() const { return b == e; }
+    size_t size() const { return (size_t)(e - b); }
+    const Use& operator[](size_t k) const { return b[k]; }
+  };
+  std::vector<uint32_t> start;
+  std::vector<Use> list;
+  View operator[](size_t v) const {
+    return {list.data() + start[v], list.data() + start[v + 1]};
+  }
+};
+
+// What is known about every element of a value. [lo, hi] bounds the
+// non-NaN elements, and [min_abs, max_abs] their absolute values; an empty
+// interval (lo > hi) means no element is a number. not_nan and not_inf hold
+// for every element. Facts that hold only below a guard are proved at a
+// program point instead (prove_bound_at, prove_prop_at).
+struct ValueFacts {
+  bool known = false;  // false: nothing is known, and the rest is unset
+  double lo = INFINITY;
+  double hi = -INFINITY;
+  double min_abs = INFINITY;
+  double max_abs = 0.0;
+  bool not_nan = false;
+  bool not_inf = false;
+
+  bool finite() const { return not_nan && not_inf; }
+  bool neq_zero() const { return min_abs > 0.0; }
+  // The join with one more element x.
+  void add(double x) {
+    if (std::isnan(x)) {
+      not_nan = false;
+      return;
+    }
+    if (std::isinf(x)) not_inf = false;
+    lo = std::min(lo, x);
+    hi = std::max(hi, x);
+    min_abs = std::min(min_abs, std::fabs(x));
+    max_abs = std::max(max_abs, std::fabs(x));
+  }
+};
+
+struct FnInfo {
+  std::vector<OpId> def_op;
+  std::vector<RegionId> def_region;
+  std::vector<uint8_t> is_arg, is_param, active;
+  std::vector<uint32_t> uses;
+  UserLists users;
+  std::vector<RegionId> region_parent;
+  std::vector<OpId> region_owner;
+  std::vector<uint32_t> region_depth;
+  std::vector<uint8_t> region_repeated, in_fn;
+  // A region inside a CustomVjp's pullback: the reverse sweep copies its
+  // ops (gen_custom_vjp), and the planners leave them alone.
+  std::vector<uint8_t> in_pullback;
+  std::vector<RegionId> op_region;
+  std::vector<uint32_t> op_pos;
+  std::vector<RegionId> regions;
+  std::vector<OpId> ops;
+  // value_facts, by value. AnalysisCache clears it for each pass, since a
+  // pass may read other data.
+  mutable std::unordered_map<uint32_t, ValueFacts> facts;
+  // The guards that prove_at reads, by op, built on its first call
+  // (guard_index in stanlir_passes.cpp); AnalysisCache clears it with facts.
+  // guard_kind: kGuardArm0Rejects / kGuardArm1Rejects for an If, kGuardOp
+  // for a For of checks or a kernel call, 0 for any other op. prev_guard:
+  // the position in the op's region of the last guard at or before it, or
+  // -1. guard_region_len: each region's length when indexed; a region that
+  // a pass has since changed is scanned op by op.
+  mutable std::vector<uint8_t> guard_kind;
+  mutable std::vector<int32_t> prev_guard;
+  mutable std::vector<uint32_t> guard_region_len;
+
+  OpId def(ValueId v) const {
+    return v.v < def_op.size() ? def_op[v.v] : OpId{};
+  }
+  RegionId region_of(ValueId v) const {
+    return v.v < def_region.size() ? def_region[v.v] : RegionId{};
+  }
+  bool act(ValueId v) const {
+    if (!has_activity)
+      throw std::logic_error(
+          "StanLIR: activity asked of an analysis without it");
+    return v.v < active.size() && active[v.v];
+  }
+  bool has_activity = false;
+  uint32_t n_uses(ValueId v) const { return v.v < uses.size() ? uses[v.v] : 0; }
+  bool within(RegionId r, RegionId anc) const {
+    for (int guard = 0; r.valid() && guard < 1 << 20; ++guard) {
+      if (r == anc) return true;
+      r = r.v < region_parent.size() ? region_parent[r.v] : RegionId{};
+    }
+    return false;
+  }
+};
+
+// Calls edge(a, b) for each forward edge from value a to value b along
+// which a derivative can flow, over the non-pullback ops of `info`.
+template <class F>
+void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
+  auto edge = [&](ValueId a, ValueId b) {
+    if (f64(m, a) && f64(m, b)) edge_any(a, b);
+  };
+  for (OpId oi : info.ops) {
+    // A pullback computes adjoints, not values: nothing in it is active.
+    if (info.in_pullback[info.op_region[oi.v].v]) continue;
+    const Op op = m.op(oi);
+    switch (op.kind) {
+      case OpKind::CustomVjp:
+        // A derivative reaches the results from the differentiable
+        // arguments only, through the pullback; the primal results that
+        // the op passes on carry none.
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < (int)op.aux; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
+      case OpKind::For: {
+        const Region& body = m.region(op, 0);
+        const std::optional<Op> y = yield_of(m, body);
+        for (int k = 0; k < op.n_out && (size_t)k + 1 < body.args.size(); ++k) {
+          const ValueId a = body.args[(size_t)k + 1];
+          edge(m.in(op, 2 + k), a);
+          if (y && k < y->n_in) edge(m.in(*y, k), a);
+          edge(a, m.out(op, k));
+        }
+        break;
+      }
+      case OpKind::While: {
+        const Region& before = m.region(op, 0);
+        const Region& after = m.region(op, 1);
+        const std::optional<Op> yb = yield_of(m, before);
+        const std::optional<Op> ya = yield_of(m, after);
+        for (int k = 0; k < op.n_in && (size_t)k < before.args.size(); ++k) {
+          edge(m.in(op, k), before.args[(size_t)k]);
+          if (ya && k < ya->n_in) edge(m.in(*ya, k), before.args[(size_t)k]);
+        }
+        for (int j = 0; yb && j < op.n_out && j + 1 < yb->n_in; ++j) {
+          if ((size_t)j < after.args.size())
+            edge(m.in(*yb, j + 1), after.args[(size_t)j]);
+          edge(m.in(*yb, j + 1), m.out(op, j));
+        }
+        break;
+      }
+      case OpKind::If:
+        for (int b = 0; b < op.n_regions; ++b) {
+          const std::optional<Op> y = yield_of(m, m.region(op, b));
+          for (int k = 0; y && k < op.n_out && k < y->n_in; ++k)
+            edge(m.in(*y, k), m.out(op, k));
+        }
+        break;
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+        break;
+      case OpKind::CallKernel: {
+        const KernelSite& site = m.sites[op.aux];
+        if (site.backward == nullptr) break;
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j)
+            if ((site.adjoint_mask >> j) & 1u) edge(m.in(op, j), m.out(op, k));
+        break;
+      }
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::Unary:
+      case OpKind::Binary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::Extract:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::Copy:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+        for (int k = 0; k < op.n_out; ++k)
+          for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
+        break;
+      case OpKind::Count_:
+        break;
+    }
+  }
+}
+
+struct Affine {
+  uint32_t iv = kNone;
+  int64_t coef = 0, off = 0, ivlo = 0, ivhi = 0;
+  int64_t lo() const {
+    return iv == kNone ? off : std::min(coef * ivlo, coef * ivhi) + off;
+  }
+  int64_t hi() const {
+    return iv == kNone ? off : std::max(coef * ivlo, coef * ivhi) + off;
+  }
+  bool sane() const {
+    return std::llabs(coef) <= INT_MAX && std::llabs(off) <= INT_MAX &&
+           fits_i32(lo()) && fits_i32(hi());
+  }
+};
+
+// Runs ops of `m` with the interpreter, in a function of their own that is
+// added for the evaluator's lifetime. Values persist between runs, so an op
+// may read what an earlier run computed. The module's layout is restored
+// afterwards; nothing may be appended to the pool meanwhile. `m` may be
+// at any stage: the evaluator calls interpret() and interpret_op() on a
+// frame of its own (InterpRunner takes only IrStage::Core), and runs the
+// ops that Core does not have (Reduce, Copy) itself.
+class FoldEvaluator {
+ public:
+  FoldEvaluator(Module& m, const double* data, const std::vector<OpId>& ops,
+                int64_t* evals = nullptr);
+  FoldEvaluator(const FoldEvaluator&) = delete;
+  FoldEvaluator& operator=(const FoldEvaluator&) = delete;
+  ~FoldEvaluator();
+
+  bool run(const std::vector<OpId>& ops);
+  bool run_one(OpId oi);
+  bool run_counted(OpId oi, int64_t* budget);
+  void set(ValueId v, const double* x);
+  const double* value(ValueId v) const;
+  std::vector<double> copy(ValueId v) const;
+
+ private:
+  bool contains_non_core_op(OpId oi) const;
+  bool contains_non_core(const std::vector<OpId>& ops) const;
+  bool run_leaf(OpId oi);
+  void copy_val(ValueId dst, ValueId src);
+  bool run_high_region(RegionId r, OpId& yield_oi);
+  bool run_high_op(OpId oi);
+  bool run_high_ops(const std::vector<OpId>& ops);
+  void layout(const std::vector<OpId>& ops);
+
+  Module& m_;
+  int64_t* evals_ = nullptr;
+  std::vector<uint8_t> used_;
+  uint32_t fn_ = kNone;
+  RegionId region_{};
+  std::vector<uint32_t> saved_storage_;
+  std::vector<int64_t> saved_offset_;
+  int64_t saved_n_ = 0;
+  std::string sink_;
+  std::vector<double> vals_;
+  SiteStorage sites_;
+  EvalState eval_;
+  IrFrame frame_;
+};
+
+void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm);
+int drop_ops(Module& m, uint32_t fn_idx, const std::vector<uint8_t>& drop);
+FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity = true);
+
+// The analyses of one function, built when a pass first asks for them and
+// shared by the passes that follow until the IR changes. A pass reports how
+// many changes it made (changed); any change drops the analyses, and so does
+// a change in the number of ops, values, operands, regions or constants that
+// a pass forgot to count. Under STANLI_VERIFY_IR every reuse is checked
+// against a fresh analyze. Do not hold the FnInfo across a call that may
+// change the IR.
+class AnalysisCache {
+ public:
+  AnalysisCache(const Module& m, uint32_t fn_idx) : m_(m), fn_(fn_idx) {}
+  AnalysisCache(const AnalysisCache&) = delete;
+  AnalysisCache& operator=(const AnalysisCache&) = delete;
+
+  // With activity, FnInfo::act works too.
+  const FnInfo& info(bool activity);
+  // Returns n; drops the analyses when n > 0.
+  int changed(int n) {
+    if (n > 0) invalidate();
+    return n;
+  }
+  void invalidate() { info_.reset(); }
+  // How many times the FnInfo was built from scratch.
+  int64_t builds() const { return builds_; }
+
+ private:
+  struct Stamp {
+    size_t ops = 0, values = 0, operands = 0, regions = 0, pool = 0;
+    bool operator==(const Stamp& o) const {
+      return ops == o.ops && values == o.values && operands == o.operands &&
+             regions == o.regions && pool == o.pool;
+    }
+  };
+  Stamp stamp() const {
+    return {m_.num_ops(), m_.types.size(), m_.operands.size(),
+            m_.regions.size(), m_.pool.size()};
+  }
+
+  const Module& m_;
+  uint32_t fn_;
+  std::optional<FnInfo> info_;
+  Stamp at_;
+  int64_t builds_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Shared by the pass files (stanlir_passes.cpp and stanlir_pass_*.cpp).
+
+inline void set_ins(Module& m, OpId oi, const std::vector<ValueId>& ins) {
+  const Op op = m.op(oi);
+  if (ins.size() <= op.n_in) {
+    for (size_t k = 0; k < ins.size(); ++k)
+      m.operands[op.first_in + (uint32_t)k] = ins[k];
+    m.set_op_inputs(oi, op.first_in, (uint16_t)ins.size());
+  } else {
+    const uint32_t first = (uint32_t)m.operands.size();
+    m.operands.insert(m.operands.end(), ins.begin(), ins.end());
+    m.set_op_inputs(oi, first, (uint16_t)ins.size());
+  }
+}
+
+inline void set_outs(Module& m, OpId oi, const std::vector<ValueId>& outs) {
+  const Op op = m.op(oi);
+  if (outs.size() <= op.n_out) {
+    for (size_t k = 0; k < outs.size(); ++k)
+      m.operands[op.first_out + (uint32_t)k] = outs[k];
+    m.set_op_outputs(oi, op.first_out, (uint16_t)outs.size());
+  } else {
+    const uint32_t first = (uint32_t)m.operands.size();
+    m.operands.insert(m.operands.end(), outs.begin(), outs.end());
+    m.set_op_outputs(oi, first, (uint16_t)outs.size());
+  }
+}
+
+template <typename T>
+bool same_ids(const std::vector<T>& a, const std::vector<T>& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                    [](T x, T y) { return x.v == y.v; });
+}
+
+inline const double* const_data(const Module& m, const FnInfo& I, ValueId v) {
+  for (int depth = 0; depth < 16; ++depth) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Const) return m.pool.data() + op.aux;
+    if (op.kind == OpKind::CheckIndex && op.n_in == 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// Every element of a constant `v` equals x (as numbers).
+inline bool const_all(const Module& m, const FnInfo& I, ValueId v, double x) {
+  const double* p = const_data(m, I, v);
+  if (!p) return false;
+  const int64_t n = len(m, v);
+  if (n < 1) return false;
+  for (int64_t k = 0; k < n; ++k)
+    if (!(p[k] == x)) return false;
+  return true;
+}
+
+inline bool single_element_insert(const Module& m, const Op& op) {
+  if (op.kind != OpKind::Insert || op.n_in < 3 || op.n_out != 1 ||
+      (op.law & kInsertRun))
+    return false;
+  return !(op.n_in == 3 && m.type(m.in(op, 1)).rank >= 1);
+}
+
+inline std::vector<int64_t> operand_lengths(const Module& m, const Op& op) {
+  std::vector<int64_t> l;
+  for (int k = 0; k < op.n_in; ++k) l.push_back(len(m, m.in(op, k)));
+  return l;
+}
+
+// Values whose storage slot in Module::storage_of is shared with another value
+// (e.g. an in-place Insert or coalesced container version). Post-AD passes
+// never CSE or hoist ops touching aliased storage.
+std::vector<uint8_t> aliased_storage_values(const Module& m);
+
+// The flat element that the index operands [first, first + count) of `op`
+// select in a container of type `t`, as an affine form (the interpreter's
+// flat_index). False when it cannot be expressed or a per-axis index could
+// leave its axis.
+bool flat_index_affine(const Module& m, const FnInfo& I, const Op& op,
+                       int first, int count, const Type& t, Affine* out);
+
+// A control op whose regions hold only pure ops (and Yields), none of
+// which may throw unless `allow_throw`.
+bool pure_subtree(const Module& m, const Op& op, bool allow_throw);
+
+// Facts that the ops computing v prove, whatever guards surround v. A
+// caller asks for the columns it needs (`want`), and each column follows
+// the ops that its rules name, to its own depth:
+//   kNotInf  every non-NaN element of v is finite, so 0 * v cannot be NaN
+//            (6 ops deep);
+//   kMaxAbs  a bound on |v| whenever v is finite, so that scaling a finite
+//            v cannot overflow (8 ops deep; +Inf when unbounded).
+enum DeriveColumn : uint8_t { kNotInf = 1, kMaxAbs = 2 };
+struct DerivedFacts {
+  bool not_inf = false;
+  double max_abs = INFINITY;
+};
+
+DerivedFacts derive_facts(const Module& m, const FnInfo& I, ValueId v,
+                          uint8_t want, int depth = 0);
+
+// The facts of a constant, or of data that `data` (by default
+// m.data_pool) holds; null when v is neither.
+const ValueFacts* value_facts(const Module& m, const FnInfo& I, ValueId v,
+                              const double* data = nullptr,
+                              int64_t data_size = 0);
+
+// Proves the exact Stan Math no-throw bound predicate on scalar/elementwise
+// values:
+//   is_lower && !strict : !(v <  bound)  (i.e. v >= bound or v is NaN)
+//   is_lower &&  strict : !(v <= bound)  (i.e. v >  bound or v is NaN)
+//  !is_lower && !strict : !(v >  bound)  (i.e. v <= bound or v is NaN)
+//  !is_lower &&  strict : !(v >= bound)  (i.e. v <  bound or v is NaN)
+// Stan Math's log1p(x) throws only on x < -1 and log1m(x) throws only on x > 1
+// (both return NaN without throwing on NaN, matching std::log1p(NaN) and
+// block_log1m_unchecked(NaN)).
+// Constants (const_data) explicitly reject NaN so NaN literals never clear
+// domain checks, and BinaryOp::Div requires a strictly-signed denominator
+// (strict=true) to exclude both +0.0 and -0.0.
+bool prove_bound_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                    bool is_lower, double bound, bool strict = false,
+                    int depth = 0, OpId hoist_root = {}, OpId hoist_to = {});
+
+enum class ValProp : uint8_t { NotNan = 0, Finite = 1 };
+
+bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
+                   ValProp prop, int depth = 0);
+
+// Passes that one pass file runs and another schedules. Each returns the
+// number of changes it made.
+int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
+int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx, PassStats* st);
+int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                         const PassOptions& opt, PassStats* st);
+int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                   const PassOptions& opt, PassStats* st);
+// Loop-invariant code motion (class Licm); returns the ops hoisted.
+int run_licm(Module& m, uint32_t fn_idx, AnalysisCache& C);
+int fold_control(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
+int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats);
+int mark_block_loops(Module& m, uint32_t fn_idx);
+void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
+                          bool block_loops);
+int ifs_to_selects(Module& m, uint32_t fn_idx);
+int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats);
+
+bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x);
+bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
+                int64_t* hi);
+bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
+               int depth = 0);
+int64_t const_flat_index(const Module& m, const FnInfo& I, const Op& op,
+                         int first, int count, const Type& t);
+bool stateful_kernel(const Module& m, const Op& op);
+bool pure_kind(const Module& m, const Op& op);
+std::vector<ValueId> all_reads(const Module& m, const Op& op);
+int dead_code(Module& m, uint32_t fn_idx);
+int copy_propagate(Module& m, uint32_t fn_idx);
+// With a cache shared by the passes around them.
+int dead_code(Module& m, uint32_t fn_idx, AnalysisCache& C);
+int copy_propagate(Module& m, uint32_t fn_idx, AnalysisCache& C);
+bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
+            const std::vector<int64_t>& in_len, int64_t out_len,
+            KernelSite* out);
+inline bool valid_const_elements(Elem elem, const double* data, int64_t n) {
+  if (elem == Elem::F64) return true;
+  if (elem == Elem::I1) {
+    for (int64_t i = 0; i < n; ++i)
+      if (!(data[i] == 0.0 || data[i] == 1.0)) return false;
+    return true;
+  }
+  if (elem == Elem::I32) {
+    for (int64_t i = 0; i < n; ++i) {
+      const double x = data[i];
+      if (!std::isfinite(x) || std::trunc(x) != x ||
+          x < (double)std::numeric_limits<int32_t>::min() ||
+          x > (double)std::numeric_limits<int32_t>::max())
+        return false;
+    }
+    return true;
+  }
+  return false;
+}
+bool match_twosum_carried_loop(const Module& m, const FnInfo& I, const Op& loop,
+                               RegionId body_r, ValueId* sum_arg,
+                               ValueId* comp_arg, ValueId* term_out,
+                               ValueId* y_sum_out, ValueId* y_comp_out);
+int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
+                    bool block_loops = true);
+// Whether the block engines run the For `li` of a log density faster than
+// the whole-container form that vectorize_loops would give it.
+bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li);
+bool calls_checked_math(const Op& op);
+// Whether op may throw when it runs at `at` instead of where it is: its
+// flags say so, or it checks a domain (Lbeta, Log1m, checked Log1p) that the
+// guards dominating `at` do not prove. A proof that cleared kMayThrow on such
+// an op holds only where the op was. hoist_root and hoist_to: as `at` will be
+// once hoist_root moves in front of hoist_to.
+bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
+                     OpId hoist_root = {}, OpId hoist_to = {});
+// Whether op may throw wherever it runs: its flags say so, or it checks a
+// domain when it runs, even one that a proof showed to hold at its position.
+bool op_can_ever_throw(const Op& op);
+OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
+bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
+ValueId inline_const_i1(Builder& b, bool v);
+
+// Cumulative preparation-time budget shared across loop-data partial
+// evaluation, data-guard partitioning, loop data-reduction folding, and
+// multi-shape trace recording (`pass_loop_data_tables`).
+struct PrepEvalBudget {
+  static constexpr int64_t kDefaultMaxEvalOps = int64_t{8} << 20;
+  static constexpr int64_t kDefaultMaxTableBytes = int64_t{4} << 20;
+  static constexpr int64_t kDefaultRecordMaxEvalOps = int64_t{1} << 24;
+  static constexpr int64_t kDefaultRecordMaxTableBytes = int64_t{64} << 20;
+
+  int64_t eval_ops = 0;
+  int64_t record_eval_ops = 0;
+  int64_t table_bytes = 0;
+  int64_t record_table_bytes = 0;
+  int64_t max_eval_ops = kDefaultMaxEvalOps;
+  int64_t max_table_bytes = kDefaultMaxTableBytes;
+  int64_t record_max_eval_ops = kDefaultRecordMaxEvalOps;
+  int64_t record_max_table_bytes = kDefaultRecordMaxTableBytes;
+
+  bool eval_exhausted() const { return eval_ops >= max_eval_ops; }
+  bool can_eval(int64_t n) const {
+    return n >= 0 && eval_ops <= max_eval_ops - n;
+  }
+  bool can_table(int64_t bytes) const {
+    return bytes >= 0 && table_bytes <= max_table_bytes - bytes;
+  }
+};
+
+struct LoopDataSlice {
+  std::vector<OpId> outer_ops;
+  std::vector<OpId> inner_ops;
+};
+
+struct LoopDataEvalSummary {
+  bool ok = false;
+  bool all_finite = true;
+  bool all_zero = true;
+  bool any_zero = false;
+  bool any_pos = false;
+  bool any_neg = false;
+  bool first_true = false;
+  int64_t true_count = 0;
+  double sum = 0.0;
+  double comp = 0.0;
+  double sum_abs = 0.0;
+  double max_abs = 0.0;
+};
+
+// Reusable backward-slice collector and FoldEvaluator driver for pure data
+// expressions inside counted For loops. Caches evaluated `outer_ops` across
+// slices and charges a shared `PrepEvalBudget`.
+class LoopDataSliceEvaluator {
+ public:
+  static constexpr size_t kDefaultMaxSliceOps = 256;
+
+  LoopDataSliceEvaluator(Module& m, uint32_t fn_idx, const FnInfo& I,
+                         const StageMap& stage, const PassOptions& opt,
+                         PrepEvalBudget* budget);
+  LoopDataSliceEvaluator(const LoopDataSliceEvaluator&) = delete;
+  LoopDataSliceEvaluator& operator=(const LoopDataSliceEvaluator&) = delete;
+  ~LoopDataSliceEvaluator();
+
+  // Release FoldEvaluator before mutating `m`.
+  void reset();
+
+  bool collect_slice(const std::vector<ValueId>& roots, RegionId body_r,
+                     ValueId iv, LoopDataSlice* out,
+                     size_t max_slice_ops = kDefaultMaxSliceOps) const;
+
+  LoopDataEvalSummary eval_scalar_summary(ValueId root, RegionId body_r,
+                                          ValueId iv, int64_t lo, int64_t N);
+
+  bool eval_any_conjunction(const std::vector<ValueId>& roots, RegionId body_r,
+                            ValueId iv, int64_t lo, int64_t N, bool* any_true);
+
+  bool eval_partition(ValueId cond, RegionId body_r, ValueId iv, int64_t lo,
+                      int64_t N, std::vector<int32_t>* idx_true,
+                      std::vector<int32_t>* idx_false);
+
+  PrepEvalBudget& budget() { return *budget_; }
+  const PrepEvalBudget& budget() const { return *budget_; }
+
+ private:
+  FoldEvaluator& ensure_ev();
+  bool check_and_eval_outer(const std::vector<OpId>& outer_ops,
+                            int64_t inner_cost);
+
+  Module& m_;
+  uint32_t fn_;
+  const FnInfo& I_;
+  const StageMap& stage_;
+  const double* data_ = nullptr;
+  int64_t data_size_ = 0;
+  PrepEvalBudget* budget_ = nullptr;
+  std::unique_ptr<FoldEvaluator> ev_;
+  std::vector<uint8_t> outer_done_;
+  std::vector<uint8_t> outer_failed_;
+};
+
+struct StagedLoopEvalOptions {
+  bool hoist_and_spec = false;
+  bool partition_selects = false;
+  bool fold_target_terms = false;
+  bool fold_carried_add_inv = false;
+  bool fold_bool_or = false;
+  int max_rounds = 2;
+};
+
+struct StagedLoopEvalResult {
+  int hoist_and_spec_rewrites = 0;
+  int partition_rewrites = 0;
+  int target_fold_rewrites = 0;
+};
+
+int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
+                                 const PassOptions& opt,
+                                 const LoopTableOptions& topt, PassStats* stats,
+                                 PrepEvalBudget* budget);
+
+int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt, PassStats* stats,
+                                     const FnInfo& I, const StageMap& stage,
+                                     LoopDataSliceEvaluator& slice_ev);
+
+// Whether reordering N additive terms (e.g. partitioning a loop into
+// true/false index subsets) cannot overflow a finite sum into +/-Inf:
+// every term has a provable finite bound with N * |terms| * max_abs <=
+// kMaxSafeScaledAbs.
+bool reduction_terms_reorder_safe(const Module& m, const FnInfo& I,
+                                  const std::vector<ValueId>& terms, int64_t N);
+
+int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
+                                const PassOptions& opt, PassStats* stats,
+                                const FnInfo& I, const StageMap& stage,
+                                LoopDataSliceEvaluator& slice_ev);
+
+int fold_carried_add_invariant_loops(
+    Module& m, uint32_t fn_idx, PassStats* stats, const FnInfo& I,
+    LoopDataSliceEvaluator* slice_ev = nullptr);
+
+int fold_bool_or_reduction_loops(Module& m, const PassOptions& opt,
+                                 PassStats* stats, const FnInfo& I,
+                                 const StageMap& stage,
+                                 LoopDataSliceEvaluator& slice_ev);
+
+StagedLoopEvalResult run_staged_loop_partial_eval(
+    Module& m, uint32_t fn_idx, const PassOptions& opt,
+    const StagedLoopEvalOptions& sopt, PrepEvalBudget* budget,
+    PassStats* stats = nullptr);
+
+}  // namespace pass_detail
+
+}  // namespace ir
+}  // namespace stanli

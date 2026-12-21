@@ -1,0 +1,7 @@
+#!/bin/sh
+# cleanup of the CRAN source package: removes what configure and an in-place
+# install leave behind. R removes the objects at the top of src/ itself; the
+# runtime's objects are in subdirectories.
+rm -f src/Makevars src/*.o src/*.so src/*.dll
+find src -name '*.o' -exec rm -f {} +
+exit 0

@@ -1,0 +1,1083 @@
+// Opcode registry. Every op, native or legacy, presents the same interface.
+#ifndef STANLI_OPTABLE_HPP
+#define STANLI_OPTABLE_HPP
+
+#include <stanli/block_math_prim.hpp>
+#include <stanli/block_math_special.hpp>
+#include <stanli/row_kernel.hpp>
+#include <stanli/kernel_types.hpp>
+
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <string_view>
+
+namespace stanli {
+
+// Out-of-line wrappers for cold Boost Math-backed scalar functions (defined in
+// runtime/src/cold_math.cpp) so headers and callers avoid parsing their header
+// graphs.
+double cold_inv_erfc(double x);
+double cold_lambert_w0(double x);
+double cold_lambert_wm1(double x);
+double cold_log_modified_bessel_first_kind(double v, double z);
+int cold_choose(int n, int k);
+
+// The enum and the name table are generated from STANLI_ALL_OPCODES below.
+#define STANLI_OPCODE_LIST(X)         \
+  X(OP_MATVEC)                        \
+  X(OP_BERNOULLI_LOGIT_GLM_LPMF)      \
+  X(OP_POISSON_LOG_GLM_LPMF)          \
+  X(OP_NEG_BINOMIAL_2_LOG_GLM_LPMF)   \
+  X(OP_LOGIT)                         \
+  X(OP_MEAN)                          \
+  X(OP_SD)                            \
+  X(OP_VARIANCE)                      \
+  X(OP_GATHER)                        \
+  X(OP_GP_COV)                        \
+  X(OP_DIAG_MATRIX)                   \
+  X(OP_CHOLESKY)                      \
+  X(OP_MULTI_NORMAL_CHOL_LPDF)        \
+  X(OP_MULTI_NORMAL_LPDF)             \
+  X(OP_MULTI_NORMAL_PREC_LPDF)        \
+  X(OP_GEMM)                          \
+  X(OP_MDIVIDE_LEFT)                  \
+  X(OP_MDIVIDE_RIGHT)                 \
+  X(OP_MDIVIDE_LEFT_SPD)              \
+  X(OP_MDIVIDE_RIGHT_SPD)             \
+  X(OP_MDIVIDE_LEFT_TRI_LOW)          \
+  X(OP_MDIVIDE_RIGHT_TRI_LOW)         \
+  X(OP_LOG_SOFTMAX)                   \
+  X(OP_CONSTRAIN_CHOL_CORR)           \
+  X(OP_LKJ_CORR_CHOL_LPDF)            \
+  X(OP_LKJ_CORR_LPDF)                 \
+  X(OP_WISHART_LPDF)                  \
+  X(OP_INV_WISHART_LPDF)              \
+  X(OP_WISHART_CHOL_LPDF)             \
+  X(OP_INV_WISHART_CHOL_LPDF)         \
+  X(OP_MULTI_GP_LPDF)                 \
+  X(OP_MULTI_GP_CHOL_LPDF)            \
+  X(OP_MULTI_STUDENT_T_LPDF)          \
+  X(OP_MULTI_STUDENT_T_CHOL_LPDF)     \
+  X(OP_MULTINOMIAL_LPMF)              \
+  X(OP_MULTINOMIAL_LOGIT_LPMF)        \
+  X(OP_DIRICHLET_MULTINOMIAL_LPMF)    \
+  X(OP_ORDERED_PROBIT_LPMF)           \
+  X(OP_ORDERED_LOGISTIC_LPMF)         \
+  X(OP_WIENER_LPDF)                   \
+  X(OP_WIENER_PACKED_LPDF)            \
+  X(OP_LKJ_COV_LPDF)                  \
+  X(OP_BINOMIAL_LOGIT_GLM_LPMF)       \
+  X(OP_CATEGORICAL_LOGIT_GLM_LPMF)    \
+  X(OP_ORDERED_LOGISTIC_GLM_LPMF)     \
+  X(OP_NORMAL_ID_GLM_LPDF)            \
+  X(OP_TRANSPOSE)                     \
+  X(OP_ALGEBRA_SOLVER)                \
+  X(OP_QUADRATURE)                    \
+  X(OP_ODE)                           \
+  X(OP_RNG)                           \
+  X(OP_REDUCE_SUM)                    \
+  X(OP_EIGENVALUES_SYM)               \
+  X(OP_EIGENVECTORS_SYM)              \
+  X(OP_LOG_SUM_EXP)                   \
+  X(OP_REDUCE_ROWS)                   \
+  X(OP_LSE2)                          \
+  X(OP_LOG_DIFF_EXP)                  \
+  X(OP_SOFTMAX)                       \
+  X(OP_SUM_VEC)                       \
+  X(OP_ADD)                           \
+  X(OP_SUB)                           \
+  X(OP_MUL)                           \
+  X(OP_DIV)                           \
+  X(OP_POW)                           \
+  X(OP_DOT)                           \
+  X(OP_GROUP_DOT)                     \
+  X(OP_NEG)                           \
+  X(OP_EXPV)                          \
+  X(OP_LOGV)                          \
+  X(OP_INV_LOGIT)                     \
+  X(OP_SQRT)                          \
+  X(OP_SQUARE)                        \
+  X(OP_LOG1M)                         \
+  X(OP_TANHV)                         \
+  X(OP_TRIGAMMA)                      \
+  X(OP_CUMSUM)                        \
+  X(OP_SORT_ASC)                      \
+  X(OP_SORT_DESC)                     \
+  X(OP_ORDERING)                      \
+  X(OP_CONSTRAIN_LOWER)               \
+  X(OP_CONSTRAIN_UPPER)               \
+  X(OP_CONSTRAIN_LU)                  \
+  X(OP_CONSTRAIN_SIMPLEX)             \
+  X(OP_CONSTRAIN_ORDERED)             \
+  X(OP_CONSTRAIN_POS_ORDERED)         \
+  X(OP_CONSTRAIN_OFFSET_MULT)         \
+  X(OP_CONSTRAIN_UNIT_VECTOR)         \
+  X(OP_CONSTRAIN_SUM_TO_ZERO)         \
+  X(OP_CONSTRAIN_SUM_TO_ZERO_MAT)     \
+  X(OP_CONSTRAIN_CORR_MATRIX)         \
+  X(OP_CONSTRAIN_COV_MATRIX)          \
+  X(OP_CONSTRAIN_CHOL_COV)            \
+  X(OP_CONSTRAIN_STOCHASTIC_COLUMN)   \
+  X(OP_CONSTRAIN_STOCHASTIC_ROW)      \
+  X(OP_CHECK_STRUCTURED)              \
+  X(OP_CHECK_MATCHING_DIMS)           \
+  X(OP_CHECK_LOWER)                   \
+  X(OP_CHECK_UPPER)                   \
+  X(OP_CATEGORICAL)                   \
+  X(OP_ALL_INTEGER_DENSITY)           \
+  X(OP_RUNTIME_INT_DENSITY)           \
+  X(OP_DIRICHLET_LPDF)                \
+  X(OP_PROD_VEC)                      \
+  X(OP_MATRIX_EXP)                    \
+  X(OP_QUAD_FORM_SYM)                 \
+  X(OP_INVERSE)                       \
+  X(OP_INVERSE_SPD)                   \
+  X(OP_LOG_DETERMINANT)               \
+  X(OP_QUAD_FORM)                     \
+  X(OP_ADD_DIAG)                      \
+  X(OP_CROSSPROD)                     \
+  X(OP_MULT_LOWER_TRI_SELF_TRANSPOSE) \
+  X(OP_DAE)                           \
+  X(OP_ODE_ADJOINT)                   \
+  X(OP_STUDENT_T_QF)                  \
+  X(OP_POISSON_BINOMIAL)              \
+  X(OP_SEGMENT_SUM)                   \
+  X(OP_TO_INT)                        \
+  X(OP_CHECK_OFFSET_MULTIPLIER)       \
+  X(OP_DETERMINANT)                   \
+  X(OP_LOG_DETERMINANT_SPD)           \
+  X(OP_CHOL2INV)                      \
+  X(OP_GENERALIZED_INVERSE)           \
+  X(OP_QR_Q)                          \
+  X(OP_QR_R)                          \
+  X(OP_QR_THIN_Q)                     \
+  X(OP_QR_THIN_R)                     \
+  X(OP_MATRIX_POWER)                  \
+  X(OP_TRACE_QUAD_FORM)               \
+  X(OP_TRACE_GEN_QUAD_FORM)           \
+  X(OP_MATRIX_EXP_MULTIPLY)           \
+  X(OP_SCALE_MATRIX_EXP_MULTIPLY)     \
+  X(OP_TRACE_DOT)                     \
+  X(OP_TRACE)                         \
+  X(OP_NORM1)                         \
+  X(OP_NORM2)                         \
+  X(OP_DISTANCE)                      \
+  X(OP_INC_BETA)                      \
+  X(OP_INV_INC_BETA)                  \
+  X(OP_HYPERGEOMETRIC_2F1)            \
+  X(OP_HYPERGEOMETRIC_3F2)            \
+  X(OP_HYPERGEOMETRIC_PFQ)            \
+  X(OP_LOG_MIX_VEC)                   \
+  X(OP_HMM_MARGINAL)                  \
+  X(OP_HMM_HIDDEN_STATE_PROB)         \
+  X(OP_GAUSSIAN_DLM_OBS_LPDF)         \
+  X(OP_QUANTILE)                      \
+  X(OP_CSR_MATRIX_TIMES_VECTOR)       \
+  X(OP_CSR_TO_DENSE_MATRIX)           \
+  X(OP_CHECK_LUB_FREE)                \
+  X(OP_QR)                            \
+  X(OP_QR_THIN)                       \
+  X(OP_EIGENDECOMPOSE_SYM)            \
+  X(OP_SVD)                           \
+  X(OP_DIAG_MULTIPLY)                 \
+  X(OP_FREE_STRUCTURED)
+
+// Scalar densities, one line each: this list generates the opcode, the
+// name, the kernel, its registration, and the lowering table entry
+// (stdlib_densities*.cpp, lower.cpp). They share the same summed and
+// elementwise scratch contract -- with density_bwd<N> contracting the
+// stashed partials -- so the only things that vary are the function name
+// and argument count. Discrete densities are not here: an integer outcome
+// needs idata plumbing that differs per distribution.
+//
+// All entries below are implemented by runtime/stdlib/. They have no
+// kernel: pass_inline_stdlib_densities lowers every call of one to StanLIR
+// (kernels/densities.cpp registers a placeholder). They keep every other
+// property of the list.
+#define STANLI_STDLIB_DENSITY_LIST_A(X)                               \
+  X(OP_VON_MISES_LPDF, von_mises_lpdf, 3)                             \
+  X(OP_NORMAL_LPDF, normal_lpdf, 3)                                   \
+  X(OP_STD_NORMAL_LPDF, std_normal_lpdf, 1)                           \
+  X(OP_CAUCHY_LPDF, cauchy_lpdf, 3)                                   \
+  X(OP_LOGNORMAL_LPDF, lognormal_lpdf, 3)                             \
+  X(OP_WEIBULL_LPDF, weibull_lpdf, 3)                                 \
+  X(OP_INV_GAMMA_LPDF, inv_gamma_lpdf, 3)                             \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LPDF, skew_double_exponential_lpdf, 4) \
+  X(OP_PARETO_TYPE_2_LPDF, pareto_type_2_lpdf, 4)                     \
+  X(OP_EXPONENTIAL_LPDF, exponential_lpdf, 2)                         \
+  X(OP_DOUBLE_EXP_LPDF, double_exponential_lpdf, 3)                   \
+  X(OP_LOGISTIC_LPDF, logistic_lpdf, 3)                               \
+  X(OP_UNIFORM_LPDF, uniform_lpdf, 3)                                 \
+  X(OP_CHI_SQUARE_LPDF, chi_square_lpdf, 2)                           \
+  X(OP_INV_CHI_SQUARE_LPDF, inv_chi_square_lpdf, 2)                   \
+  X(OP_SCALED_INV_CHI_SQUARE_LPDF, scaled_inv_chi_square_lpdf, 3)     \
+  X(OP_FRECHET_LPDF, frechet_lpdf, 3)
+
+#define STANLI_STDLIB_DENSITY_LIST_B(X)               \
+  X(OP_STUDENT_T_LPDF, student_t_lpdf, 4)             \
+  X(OP_GAMMA_LPDF, gamma_lpdf, 3)                     \
+  X(OP_BETA_LPDF, beta_lpdf, 3)                       \
+  X(OP_GUMBEL_LPDF, gumbel_lpdf, 3)                   \
+  X(OP_LOGLOGISTIC_LPDF, loglogistic_lpdf, 3)         \
+  X(OP_PARETO_LPDF, pareto_lpdf, 3)                   \
+  X(OP_RAYLEIGH_LPDF, rayleigh_lpdf, 2)               \
+  X(OP_BETA_PROPORTION_LPDF, beta_proportion_lpdf, 3) \
+  X(OP_EXP_MOD_NORMAL_LPDF, exp_mod_normal_lpdf, 4)   \
+  X(OP_SKEW_NORMAL_LPDF, skew_normal_lpdf, 4)
+
+#define STANLI_STDLIB_DENSITY_LIST(X) \
+  STANLI_STDLIB_DENSITY_LIST_A(X)     \
+  STANLI_STDLIB_DENSITY_LIST_B(X)
+
+// Discrete densities (LPMFs) that the Stan standard library defines
+// (runtime/stdlib), with no kernel, as above. Each entry carries
+// (opcode, fn, n_int, n_real): n_int leading integer arguments ride in
+// idata (flat for 1-int, IntGroups for 2-int) and n_real real arguments ride
+// in ctx.in[0..n_real-1].
+#define STANLI_STDLIB_LPMF_LIST(X)                             \
+  X(OP_BERNOULLI_LPMF, bernoulli_lpmf, 1, 1)                   \
+  X(OP_BERNOULLI_LOGIT_LPMF, bernoulli_logit_lpmf, 1, 1)       \
+  X(OP_BINOMIAL_LPMF, binomial_lpmf, 2, 1)                     \
+  X(OP_BINOMIAL_LOGIT_LPMF, binomial_logit_lpmf, 2, 1)         \
+  X(OP_POISSON_LPMF, poisson_lpmf, 1, 1)                       \
+  X(OP_POISSON_LOG_LPMF, poisson_log_lpmf, 1, 1)               \
+  X(OP_NEG_BINOMIAL_2_LPMF, neg_binomial_2_lpmf, 1, 2)         \
+  X(OP_NEG_BINOMIAL_2_LOG_LPMF, neg_binomial_2_log_lpmf, 1, 2) \
+  X(OP_NEG_BINOMIAL_LPMF, neg_binomial_lpmf, 1, 2)             \
+  X(OP_BETA_NEG_BINOMIAL_LPMF, beta_neg_binomial_lpmf, 1, 3)   \
+  X(OP_YULE_SIMON_LPMF, yule_simon_lpmf, 1, 1)                 \
+  X(OP_BETA_BINOMIAL_LPMF, beta_binomial_lpmf, 2, 2)
+
+// Distribution functions: cdf, lcdf, lccdf. Same shape as an lpdf --
+// real arguments, partials through ops_partials -- with one difference:
+// there is no propto form to instantiate, because a cumulative
+// probability has no terms to drop. So these lists have no tier field:
+// every entry gets the one all-active binding, as tier 0 does for a density.
+//
+// That is measured rather than assumed.
+// These are not cheap functions the way an lpdf is: they pull in
+// inc_beta, grad_reg_inc_gamma and friends, so an instantiation runs
+// about 30 KB. Giving the thirteen common distributions the mask
+// dispatch (2^N instantiations each) cost 4.8 MB of the library on its
+// own -- more than the whole rest of this list. With one binding the 72
+// functions together cost 2.2 MB. The price is that data arguments bind as
+// recorder scalars and their partials are computed and dropped, which on
+// a function called once per truncation bound is not where the time
+// goes. If a profile ever says otherwise, give the cdf forward a mask
+// dispatch for that function.
+//
+// This is what truncation runs on. `y ~ normal(mu, sigma) T[a, b]` is
+// lowered by stanc3 into the density minus log_diff_exp of the two
+// bounds' lcdfs, so a model with a T[] on it needs the lcdf and
+// log_diff_exp and nothing else. Censoring uses the same pieces.
+//
+// The 27 discrete cdfs (poisson_lcdf and friends) are not here: their
+// outcome is an int, which is the idata plumbing STANLI_STDLIB_LPMF_LIST
+// handles, and no truncated discrete model has asked for them yet.
+//
+// von_mises is not here either, and for a reason worth keeping: its cdf
+// does `res *= 0.0` on the scalar type at a degenerate endpoint. The
+// recorder computes in doubles and carries no tape, so an assignment
+// like that would change the value and leave the partials describing the
+// old one. rvar has no arithmetic operators precisely so this fails to
+// compile instead.
+#define STANLI_SCALAR_CDF_LIST_A(X)                     \
+  X(OP_BETA_CDF, beta_cdf, 3)                           \
+  X(OP_BETA_LCCDF, beta_lccdf, 3)                       \
+  X(OP_BETA_LCDF, beta_lcdf, 3)                         \
+  X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3) \
+  X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)   \
+  X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)               \
+  X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)           \
+  X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)             \
+  X(OP_GAMMA_CDF, gamma_cdf, 3)                         \
+  X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                     \
+  X(OP_GAMMA_LCDF, gamma_lcdf, 3)                       \
+  X(OP_INV_CHI_SQUARE_CDF, inv_chi_square_cdf, 2)       \
+  X(OP_INV_CHI_SQUARE_LCCDF, inv_chi_square_lccdf, 2)   \
+  X(OP_INV_CHI_SQUARE_LCDF, inv_chi_square_lcdf, 2)     \
+  X(OP_INV_GAMMA_CDF, inv_gamma_cdf, 3)                 \
+  X(OP_INV_GAMMA_LCCDF, inv_gamma_lccdf, 3)             \
+  X(OP_INV_GAMMA_LCDF, inv_gamma_lcdf, 3)
+
+#define STANLI_SCALAR_CDF_LIST_B(X)                                 \
+  X(OP_SCALED_INV_CHI_SQUARE_CDF, scaled_inv_chi_square_cdf, 3)     \
+  X(OP_SCALED_INV_CHI_SQUARE_LCCDF, scaled_inv_chi_square_lccdf, 3) \
+  X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)   \
+  X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                         \
+  X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                     \
+  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                       \
+  X(OP_STUDENT_T_CDF, student_t_cdf, 4)                             \
+  X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                         \
+  X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
+
+// Elementary CDF/LCDF/LCCDFs that the Stan standard library defines
+// (runtime/stdlib/scalar), with no kernel, as above.
+#define STANLI_STDLIB_CDF_LIST_A(X)                   \
+  X(OP_STD_NORMAL_CDF, std_normal_cdf, 1)             \
+  X(OP_STD_NORMAL_LCDF, std_normal_lcdf, 1)           \
+  X(OP_STD_NORMAL_LCCDF, std_normal_lccdf, 1)         \
+  X(OP_NORMAL_CDF, normal_cdf, 3)                     \
+  X(OP_NORMAL_LCDF, normal_lcdf, 3)                   \
+  X(OP_NORMAL_LCCDF, normal_lccdf, 3)                 \
+  X(OP_EXP_MOD_NORMAL_CDF, exp_mod_normal_cdf, 4)     \
+  X(OP_EXP_MOD_NORMAL_LCDF, exp_mod_normal_lcdf, 4)   \
+  X(OP_EXP_MOD_NORMAL_LCCDF, exp_mod_normal_lccdf, 4) \
+  X(OP_EXPONENTIAL_CDF, exponential_cdf, 2)           \
+  X(OP_EXPONENTIAL_LCDF, exponential_lcdf, 2)         \
+  X(OP_EXPONENTIAL_LCCDF, exponential_lccdf, 2)       \
+  X(OP_WEIBULL_CDF, weibull_cdf, 3)                   \
+  X(OP_WEIBULL_LCDF, weibull_lcdf, 3)                 \
+  X(OP_WEIBULL_LCCDF, weibull_lccdf, 3)               \
+  X(OP_LOGISTIC_CDF, logistic_cdf, 3)                 \
+  X(OP_LOGISTIC_LCDF, logistic_lcdf, 3)               \
+  X(OP_LOGISTIC_LCCDF, logistic_lccdf, 3)             \
+  X(OP_LOGNORMAL_CDF, lognormal_cdf, 3)               \
+  X(OP_LOGNORMAL_LCDF, lognormal_lcdf, 3)             \
+  X(OP_LOGNORMAL_LCCDF, lognormal_lccdf, 3)           \
+  X(OP_PARETO_TYPE_2_CDF, pareto_type_2_cdf, 4)       \
+  X(OP_PARETO_TYPE_2_LCDF, pareto_type_2_lcdf, 4)     \
+  X(OP_PARETO_TYPE_2_LCCDF, pareto_type_2_lccdf, 4)
+
+#define STANLI_STDLIB_CDF_LIST_B(X)                                     \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_CDF, skew_double_exponential_cdf, 4)     \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCDF, skew_double_exponential_lcdf, 4)   \
+  X(OP_SKEW_DOUBLE_EXPONENTIAL_LCCDF, skew_double_exponential_lccdf, 4) \
+  X(OP_GUMBEL_CDF, gumbel_cdf, 3)                                       \
+  X(OP_GUMBEL_LCDF, gumbel_lcdf, 3)                                     \
+  X(OP_GUMBEL_LCCDF, gumbel_lccdf, 3)                                   \
+  X(OP_FRECHET_CDF, frechet_cdf, 3)                                     \
+  X(OP_FRECHET_LCDF, frechet_lcdf, 3)                                   \
+  X(OP_FRECHET_LCCDF, frechet_lccdf, 3)                                 \
+  X(OP_CAUCHY_CDF, cauchy_cdf, 3)                                       \
+  X(OP_CAUCHY_LCDF, cauchy_lcdf, 3)                                     \
+  X(OP_CAUCHY_LCCDF, cauchy_lccdf, 3)                                   \
+  X(OP_UNIFORM_CDF, uniform_cdf, 3)                                     \
+  X(OP_UNIFORM_LCDF, uniform_lcdf, 3)                                   \
+  X(OP_UNIFORM_LCCDF, uniform_lccdf, 3)                                 \
+  X(OP_PARETO_CDF, pareto_cdf, 3)                                       \
+  X(OP_PARETO_LCDF, pareto_lcdf, 3)                                     \
+  X(OP_PARETO_LCCDF, pareto_lccdf, 3)                                   \
+  X(OP_RAYLEIGH_CDF, rayleigh_cdf, 2)                                   \
+  X(OP_RAYLEIGH_LCDF, rayleigh_lcdf, 2)                                 \
+  X(OP_RAYLEIGH_LCCDF, rayleigh_lccdf, 2)                               \
+  X(OP_LOGLOGISTIC_CDF, loglogistic_cdf, 3)                             \
+  X(OP_DOUBLE_EXPONENTIAL_CDF, double_exponential_cdf, 3)               \
+  X(OP_DOUBLE_EXPONENTIAL_LCDF, double_exponential_lcdf, 3)             \
+  X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)
+
+#define STANLI_STDLIB_CDF_LIST(X) \
+  STANLI_STDLIB_CDF_LIST_A(X)     \
+  STANLI_STDLIB_CDF_LIST_B(X)
+
+#define STANLI_GRID_CDF_LIST(X) \
+  STANLI_SCALAR_CDF_LIST_A(X)   \
+  STANLI_SCALAR_CDF_LIST_B(X)
+
+#define STANLI_SCALAR_CDF_LIST(X) \
+  STANLI_GRID_CDF_LIST(X)         \
+  STANLI_STDLIB_CDF_LIST(X)
+
+// The same, for distributions whose outcome is an integer: the count
+// rides in idata exactly as it does for the lpmfs, and the real
+// arguments behave as above. Field 3 is the count of REAL arguments, so
+// the lowering entry is one more than that with one int group.
+//
+// Not every discrete cdf fits: discrete_range is integers all the way
+// down, so those three keep waiting for a layout rather than a list line.
+// The binomials carry a second int group and have their own list below.
+#define STANLI_INT_CDF_LIST(X)                              \
+  X(OP_BERNOULLI_CDF, bernoulli_cdf, 1)                     \
+  X(OP_BERNOULLI_LCCDF, bernoulli_lccdf, 1)                 \
+  X(OP_BERNOULLI_LCDF, bernoulli_lcdf, 1)                   \
+  X(OP_BETA_NEG_BINOMIAL_CDF, beta_neg_binomial_cdf, 3)     \
+  X(OP_BETA_NEG_BINOMIAL_LCCDF, beta_neg_binomial_lccdf, 3) \
+  X(OP_BETA_NEG_BINOMIAL_LCDF, beta_neg_binomial_lcdf, 3)   \
+  X(OP_NEG_BINOMIAL_CDF, neg_binomial_cdf, 2)               \
+  X(OP_NEG_BINOMIAL_LCCDF, neg_binomial_lccdf, 2)           \
+  X(OP_NEG_BINOMIAL_LCDF, neg_binomial_lcdf, 2)             \
+  X(OP_NEG_BINOMIAL_2_CDF, neg_binomial_2_cdf, 2)           \
+  X(OP_POISSON_CDF, poisson_cdf, 1)                         \
+  X(OP_POISSON_LCCDF, poisson_lccdf, 1)                     \
+  X(OP_POISSON_LCDF, poisson_lcdf, 1)                       \
+  X(OP_YULE_SIMON_CDF, yule_simon_cdf, 1)                   \
+  X(OP_YULE_SIMON_LCCDF, yule_simon_lccdf, 1)               \
+  X(OP_YULE_SIMON_LCDF, yule_simon_lcdf, 1)
+
+// The binomials: an outcome group AND a trials group, so idata is the
+// IntGroups (density_layout.hpp) their lpmfs already write rather than raw
+// values. Field 3 is again the count of REAL arguments, so the lowering
+// entry is two more than that with two int groups.
+//
+// Neither group is a lane broadcast the lowering can do on its own: a
+// scalar group is flagged as one and stan-math broadcasts it, which is what
+// keeps `binomial_lcdf(n | N, theta)` with a bare int `n` from arriving as
+// a size-1 container.
+#define STANLI_TWO_INT_CDF_LIST(X)                  \
+  X(OP_BETA_BINOMIAL_CDF, beta_binomial_cdf, 2)     \
+  X(OP_BETA_BINOMIAL_LCCDF, beta_binomial_lccdf, 2) \
+  X(OP_BETA_BINOMIAL_LCDF, beta_binomial_lcdf, 2)   \
+  X(OP_BINOMIAL_CDF, binomial_cdf, 1)               \
+  X(OP_BINOMIAL_LCCDF, binomial_lccdf, 1)           \
+  X(OP_BINOMIAL_LCDF, binomial_lcdf, 1)
+
+// The distribution functions that cannot go through the recorder at all,
+// whatever list they are put on. These build their result with arithmetic
+// on the autodiff scalar rather than through stan-math's partials
+// propagator -- von_mises_cdf writes `res *= 0.0` and compares
+// `x_n == -pi`, neg_binomial_2_lcdf forms `phi_vec[i] / (phi_vec[i] +
+// mu_vec[i])` -- and rvar deliberately has no operators (recorder.hpp),
+// so listing them above produces a compile error rather than a wrong
+// answer. The discriminator is mechanical: `grep -c
+// operands_and_partials` on the prim header is 2 for everything on the
+// lists above and 0 for these five.
+//
+// They get the nested var tape ordered_probit and wiener get, in
+// matrix_tail_cdf.cpp, which has no restriction on what a density does with
+// its scalar type and costs a tape per gradient call. Field 3 is the
+// count of REAL arguments; the int list carries one integer group on top
+// of that, exactly as STANLI_INT_CDF_LIST does.
+#define STANLI_TAIL_CDF_LIST(X)             \
+  X(OP_VON_MISES_CDF, von_mises_cdf, 3)     \
+  X(OP_VON_MISES_LCCDF, von_mises_lccdf, 3) \
+  X(OP_VON_MISES_LCDF, von_mises_lcdf, 3)
+
+#define STANLI_TAIL_INT_CDF_LIST(X)                   \
+  X(OP_NEG_BINOMIAL_2_LCCDF, neg_binomial_2_lccdf, 2) \
+  X(OP_NEG_BINOMIAL_2_LCDF, neg_binomial_2_lcdf, 2)
+
+// A unary may either always chain, chain only away from zero (abs), or be
+// disconnected.  Disconnected is not the same as multiplying by a zero
+// derivative: an infinite upstream adjoint must not turn 0 into NaN.
+enum class UnaryTopology { Chained, Nonzero, Disconnected };
+
+constexpr bool unary_has_pullback(UnaryTopology topology, double x) {
+  switch (topology) {
+    case UnaryTopology::Chained:
+      return true;
+    case UnaryTopology::Nonzero:
+      return x != 0.0;
+    case UnaryTopology::Disconnected:
+      return false;
+  }
+  return false;
+}
+
+// Which of stan-math's pow overloads a call resolves to, decided from the
+// static C++ types stanc3 emits and carried on the op.
+enum PowZeroBaseLaw : uint8_t {
+  kPowZeroBaseGuarded = 0,
+  kPowZeroBaseScalar = 1,
+  kPowZeroBaseMatrix = 2,
+};
+
+inline double pow_zero_base_partial(uint8_t law, double seed, double base,
+                                    double exponent) {
+  if (law == kPowZeroBaseGuarded) return 0.0;
+  if (exponent == 1.0) return seed;
+  if (exponent == -1.0) return -seed / (base * base);
+  if (exponent == -2.0)
+    return law == kPowZeroBaseMatrix ? std::numeric_limits<double>::quiet_NaN()
+                                     : -2.0 * seed / (base * base * base);
+  if (exponent == -0.5) return -0.5 * seed / (base * std::sqrt(base));
+  return 0.0;
+}
+
+// ADD of one matrix and its transpose. The two views share scalar var
+// nodes, so Stan's callback interleaves their updates coefficient by
+// coefficient. idata[0] is the square matrix width.
+enum AddVariant : uint8_t {
+  kAddTransposeRight = 1,
+  kAddTransposeLeft = 2,
+};
+
+// Which DIV reverse-mode grouping a StanLIR Div carries in its law, as for
+// PowZeroBaseLaw.
+enum DivLaw : uint8_t {
+  // -(u*a)/(b*b): stan-math's own var/var operator/, so a program that
+  // runs this grouping stays bitwise identical to running it under
+  // stan-math autodiff -- the contract a solver callback needs against
+  // its var interpreter fallback.
+  kDivReplayGrouping = 0,
+  // da=u/b; db=-out*da: the graph elementwise division kernel's grouping,
+  // so a DIV agrees with the graph kernel at magnitudes where squaring b
+  // would overflow or underflow and the quotient itself would not.
+  kDivSafeGrouping = 1,
+};
+
+inline void div_partials_replay(double u, double a, double b, double* da,
+                                double* db) {
+  *da = u / b;
+  const double b2 = b * b;
+  // Both forms, then a select (no branch, so that a loop of these
+  // vectorizes); the same value as choosing first.
+  const double squared = -(u * a) / b2;
+  const double split = -(u / b) * (a / b);
+  *db = (std::isfinite(b2) & (b2 != 0.0)) ? squared : split;
+}
+
+inline void div_partials(double u, double b, double out, double* da,
+                         double* db) {
+  const double ret = u / b;
+  *da = ret;
+  // With out = 0 (a = 0, or an underflow) the partial is 0 for a finite u,
+  // even where u / b overflows (b subnormal) and -0 * inf would be NaN.
+  *db = -out * (out == 0.0 ? u : ret);
+}
+
+// The derivative y * (1 - y) of the logistic function y = inv_logit(u), with
+// y as the caller rounded it. Once y is near 1, 1 - y keeps none of y's
+// digits (at u = 20 the slope is 2e-9 with an error of 1e-16), so from
+// kLogisticSlopeFromTail on both factors come from q = t / (1 + t),
+// t = exp(-u), the smaller of the two, as in the lower-upper bound transform
+// (bound_transform.hpp). Measured against 80 digits, y * (1 - y) is within
+// 2 ULP of the slope for u < 0.75 (2.5 ULP below 1), and the form from q
+// within 3 ULP over |u| <= 750. For u < 0, y is the smaller factor itself.
+// Only u >= 0.75 pays for the exp.
+inline constexpr double kLogisticSlopeFromTail = 0.75;
+// Variant bit of OP_INV_LOGIT and OP_LOGIT: every element takes the bits of
+// the StanLIR Unary op, stan::math::inv_logit's value and logit's pullback
+// seed / (x - x * x), so that a vector call can replace the Unary op.
+inline constexpr uint8_t kUnaryScalarExact = 1;
+inline double logistic_slope_from_tail(double u) {
+  const double t = std::exp(-u);
+  const double q = t / (1.0 + t);
+  return q * (1.0 - q);
+}
+inline double logistic_slope(double u, double y) {
+  return u < kLogisticSlopeFromTail ? y * (1.0 - y)
+                                    : logistic_slope_from_tail(u);
+}
+
+// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), routed through
+// block_math::erfc_slope_scalar (keeping the baseline x86-64 libm + two_prod
+// path and sharing one implementation with StanLIR and block_math).
+using block_math::kTwoOverSqrtPi;
+
+inline double erfc_slope(double x) { return block_math::erfc_slope_scalar(x); }
+
+// Scalar unary math, one line each: opcode, kernel, registration, lowering
+// entry and interpreter branch all come from here. `x` is the argument, `y`
+// the already-computed output and `seed` the upstream adjoint. Keeping the
+// ordered delta expression here matters: algebraically equal derivative-times-
+// seed formulas can round differently. The final field owns topology.
+//
+// These are cheap in a way densities are not. A density instantiates
+// stan-math's template once per activity mask and argument shape, for propto
+// and for the full form, and again for the elementwise form: about
+// 2 * 4^N + 2 * 2^N per distribution, about 630 KB of object each. An entry
+// here costs about 5 KB, because the pullback delta is written out rather than
+// obtained by instantiating an autodiff template. fn_sweep.py checks every one
+// against CmdStan, which is what makes hand-written derivatives safe to write
+// at this rate.
+#define STANLI_SCALAR_UNARY_LIST(X)                                            \
+  X(OP_LGAMMA, lgamma, stan::math::lgamma(x), seed* stan::math::digamma(x),    \
+    UnaryTopology::Chained)                                                    \
+  X(OP_DIGAMMA, digamma, stan::math::digamma(x),                               \
+    seed* stan::math::trigamma(x), UnaryTopology::Chained)                     \
+  X(OP_LOG1P, log1p, stan::math::log1p(x), seed / (1.0 + x),                   \
+    UnaryTopology::Chained)                                                    \
+  X(OP_EXPM1, expm1, stan::math::expm1(x),                                     \
+    seed*(y > -0.5 ? y + 1.0 : std::exp(x)), UnaryTopology::Chained)           \
+  X(OP_PHI, Phi, stan::math::Phi(x),                                           \
+    (seed * stan::math::INV_SQRT_TWO_PI) * std::exp(-0.5 * x * x),             \
+    UnaryTopology::Chained)                                                    \
+  X(OP_INV_PHI, inv_Phi, stan::math::inv_Phi(x),                               \
+    seed* std::exp(-stan::math::std_normal_lpdf(y)), UnaryTopology::Chained)   \
+  X(OP_ERF, erf, std::erf(x),                                                  \
+    seed*(stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x)),                    \
+    UnaryTopology::Chained)                                                    \
+  X(OP_ERFC, erfc, std::erfc(x), seed* erfc_slope(x), UnaryTopology::Chained)  \
+  X(OP_INV, inv, 1.0 / x,                                                      \
+    -(std::isfinite(x * x) && x * x != 0.0 ? seed / (x * x) : (seed / x) / x), \
+    UnaryTopology::Chained)                                                    \
+  X(OP_INV_SQRT, inv_sqrt, stan::math::inv_sqrt(x),                            \
+    -(std::isfinite(x * std::sqrt(x)) && x * std::sqrt(x) != 0.0               \
+          ? (0.5 * seed) / (x * std::sqrt(x))                                  \
+          : ((0.5 * seed) / x) / std::sqrt(x)),                                \
+    UnaryTopology::Chained)                                                    \
+  X(OP_INV_SQUARE, inv_square, 1.0 / (x * x),                                  \
+    -(std::isfinite(x * x * x) && x * x * x != 0.0                             \
+          ? (2.0 * seed) / (x * x * x)                                         \
+          : (((2.0 * seed) / x) / x) / x),                                     \
+    UnaryTopology::Chained)                                                    \
+  X(OP_LOG1M_EXP, log1m_exp, stan::math::log1m_exp(x),                         \
+    -(seed / std::expm1(-x)), UnaryTopology::Chained)                          \
+  X(OP_LOG1P_EXP, log1p_exp, stan::math::log1p_exp(x),                         \
+    seed*(std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)                \
+                                : stan::math::inv_logit(x)),                   \
+    UnaryTopology::Chained)                                                    \
+  X(OP_LOG_INV_LOGIT, log_inv_logit, stan::math::log_inv_logit(x),             \
+    seed* stan::math::inv_logit(-x), UnaryTopology::Chained)                   \
+  X(OP_LOG1M_INV_LOGIT, log1m_inv_logit, stan::math::log1m_inv_logit(x),       \
+    seed * -stan::math::inv_logit(x), UnaryTopology::Chained)                  \
+  X(OP_INV_CLOGLOG, inv_cloglog, -std::expm1(-std::exp(x)),                    \
+    seed* std::exp(x - std::exp(x)), UnaryTopology::Chained)                   \
+  X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
+  X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \
+  X(OP_TAN, tan, std::tan(x), seed * (1.0 + y * y), UnaryTopology::Chained)    \
+  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt((1.0 - x) * (1.0 + x)),      \
+    UnaryTopology::Chained)                                                    \
+  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \
+    UnaryTopology::Chained)                                                    \
+  X(OP_ATAN, atan, std::atan(x),                                               \
+    std::isfinite(x* x) ? seed / (1.0 + (x * x)) : (seed / x) / x,             \
+    UnaryTopology::Chained)                                                    \
+  X(OP_SINH, sinh, std::sinh(x), seed* std::cosh(x), UnaryTopology::Chained)   \
+  X(OP_COSH, cosh, std::cosh(x), seed* std::sinh(x), UnaryTopology::Chained)   \
+  X(OP_ASINH, asinh, std::asinh(x), seed / std::hypot(x, 1.0),                 \
+    UnaryTopology::Chained)                                                    \
+  X(OP_ACOSH, acosh, stan::math::acosh(x),                                     \
+    seed / (std::sqrt(x - 1.0) * std::sqrt(x + 1.0)), UnaryTopology::Chained)  \
+  X(OP_ATANH, atanh, stan::math::atanh(x), seed / ((1.0 - x) * (1.0 + x)),     \
+    UnaryTopology::Chained)                                                    \
+  X(OP_CBRT, cbrt, std::cbrt(x), seed / ((3.0 * y) * y),                       \
+    UnaryTopology::Chained)                                                    \
+  X(OP_EXP2, exp2, std::exp2(x), (seed * y) * stan::math::LOG_TWO,             \
+    UnaryTopology::Chained)                                                    \
+  X(OP_LOG2, log2, stan::math::log2(x), seed / (stan::math::LOG_TWO * x),      \
+    UnaryTopology::Chained)                                                    \
+  X(OP_LOG10, log10, std::log10(x), seed / (stan::math::LOG_TEN * x),          \
+    UnaryTopology::Chained)                                                    \
+  /* Phi_approx's value is written out rather than called, because Math's */   \
+  /* two overloads disagree: the double one cubes with pow(x, 3.0), the   */   \
+  /* var one with x * x * x, and those round differently. The var one is  */   \
+  /* what a parameter reaches in CmdStan and what every route here has to */   \
+  /* agree with, so it is the one spelled.                                */   \
+  X(OP_PHI_APPROX, Phi_approx,                                                 \
+    stan::math::inv_logit(0.07056 * x * (x * x) + 1.5976 * x),                 \
+    (logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) == 0.0              \
+         ? 0.0                                                                 \
+         : seed * (logistic_slope(0.07056 * x * (x * x) + 1.5976 * x, y) *     \
+                   (3.0 * 0.07056 * (x * x) + 1.5976))),                       \
+    UnaryTopology::Chained)                                                    \
+  X(OP_INV_ERFC, inv_erfc, stanli::cold_inv_erfc(x),                           \
+    -(seed * std::exp(stan::math::LOG_SQRT_PI - stan::math::LOG_TWO + y * y)), \
+    UnaryTopology::Chained)                                                    \
+  X(OP_LAMBERT_W0, lambert_w0, stanli::cold_lambert_w0(x),                     \
+    seed / (x + std::exp(y)), UnaryTopology::Chained)                          \
+  X(OP_LAMBERT_WM1, lambert_wm1, stanli::cold_lambert_wm1(x),                  \
+    seed / (x + std::exp(y)), UnaryTopology::Chained)                          \
+  X(OP_STD_NORMAL_LOG_QF, std_normal_log_qf, stan::math::std_normal_log_qf(x), \
+    (std::isinf(x) && x < 0.0                                                  \
+         ? 0.0                                                                 \
+         : seed * std::exp(x - stan::math::std_normal_lpdf(y))),               \
+    UnaryTopology::Chained)                                                    \
+  X(OP_TGAMMA, tgamma, stan::math::tgamma(x),                                  \
+    (seed * y) * stan::math::digamma(x), UnaryTopology::Chained)               \
+  X(OP_ABS, abs, std::fabs(x),                                                 \
+    x < 0.0   ? -seed                                                          \
+    : x > 0.0 ? seed                                                           \
+              : std::numeric_limits<double>::quiet_NaN(),                      \
+    UnaryTopology::Nonzero)                                                    \
+  X(OP_FLOOR, floor, std::floor(x), 0.0, UnaryTopology::Disconnected)          \
+  X(OP_CEIL, ceil, std::ceil(x), 0.0, UnaryTopology::Disconnected)             \
+  X(OP_ROUND, round, std::round(x), 0.0, UnaryTopology::Disconnected)          \
+  X(OP_TRUNC, trunc, std::trunc(x), 0.0, UnaryTopology::Disconnected)          \
+  X(OP_STEP, step, x < 0 ? 0.0 : 1.0, 0.0, UnaryTopology::Disconnected)
+
+// Two-argument scalar math: opcode, language name, stan-math function.
+// Unlike the unary list, no hand-written derivative: the kernel evaluates
+// stan-math's own var overload on a nested tape, so the value and every
+// partial are the reference's by construction. That trade is deliberate --
+// these are long-tail functions (lchoose alone has a stability recursion
+// and five gradient edge cases), and a transcription error here is exactly
+// the class of bug the conformance sweep exists to catch. The language
+// name feeds the lowering table and the MIR interpreter; lchoose is
+// stanc3's name for stan-math's binomial_coefficient_log.
+#define STANLI_SCALAR_BINARY_LIST(X)                                        \
+  X(OP_ATAN2, atan2, atan2)                                                 \
+  X(OP_BETA_FN, beta, beta)                                                 \
+  X(OP_FDIM, fdim, fdim)                                                    \
+  X(OP_FMAX, fmax, fmax)                                                    \
+  X(OP_FMIN, fmin, fmin)                                                    \
+  X(OP_FMOD, fmod, fmod)                                                    \
+  X(OP_GAMMA_P, gamma_p, gamma_p)                                           \
+  X(OP_GAMMA_Q, gamma_q, gamma_q)                                           \
+  X(OP_HYPOT, hypot, hypot)                                                 \
+  X(OP_HYPERGEOMETRIC_1F0, hypergeometric_1F0, hypergeometric_1F0)          \
+  X(OP_LBETA, lbeta, lbeta)                                                 \
+  X(OP_LCHOOSE, lchoose, binomial_coefficient_log)                          \
+  X(OP_LMULTIPLY, lmultiply, lmultiply)                                     \
+  X(OP_LOG_FALLING_FACTORIAL, log_falling_factorial, log_falling_factorial) \
+  X(OP_LOG_INV_LOGIT_DIFF, log_inv_logit_diff, log_inv_logit_diff)          \
+  X(OP_LOG_MODIFIED_BESSEL_1, log_modified_bessel_first_kind,               \
+    log_modified_bessel_first_kind)                                         \
+  X(OP_LOG_RISING_FACTORIAL, log_rising_factorial, log_rising_factorial)    \
+  X(OP_OWENS_T, owens_t, owens_t)
+
+// Two-argument scalar math where one argument is an INT. Stan vectorizes
+// these exactly like the list above, but stan-math's overloads take the
+// order/count/exponent as `int`, not as a promoted double, so they cannot
+// ride the var,var kernel: the int side is bound as an int on both the
+// forward and the reverse call, and only the real side has a derivative.
+// Split by which position the int occupies, because that is the only thing
+// the two kernels differ in.
+#define STANLI_SCALAR_BINARY_INT_FIRST_LIST(X)            \
+  X(OP_BESSEL_1, bessel_first_kind, bessel_first_kind)    \
+  X(OP_BESSEL_2, bessel_second_kind, bessel_second_kind)  \
+  X(OP_MODIFIED_BESSEL_1, modified_bessel_first_kind,     \
+    modified_bessel_first_kind)                           \
+  X(OP_MODIFIED_BESSEL_2, modified_bessel_second_kind,    \
+    modified_bessel_second_kind)                          \
+  X(OP_BINARY_LOG_LOSS, binary_log_loss, binary_log_loss) \
+  X(OP_LMGAMMA, lmgamma, lmgamma)
+
+#define STANLI_SCALAR_BINARY_INT_SECOND_LIST(X)                 \
+  X(OP_FALLING_FACTORIAL, falling_factorial, falling_factorial) \
+  X(OP_RISING_FACTORIAL, rising_factorial, rising_factorial)    \
+  X(OP_LDEXP, ldexp, ldexp)
+
+// Two integer arguments and an integer result. Values still travel through
+// graph/register double slots, but the kernel converts both operands back to
+// their declared integer type and has no reverse pass.
+#define STANLI_SCALAR_BINARY_INTEGER_LIST(X) X(OP_CHOOSE, choose, choose)
+
+// Ops that only graph passes emit, never lowering. They sit before the
+// accelerated list, which the executor recognizes by its first opcode.
+// OP_FUSED_GLM_GATHER: fuse_glm_gather (stanlir_fuse_glm.hpp).
+// OP_SPECIAL_ELEMENTWISE: vectorize_unary (stanlir_passes.cpp), a StanLIR
+// log_sum_exp, log_diff_exp, multiply_log or log_mix on containers.
+#define STANLI_PASS_OPCODE_LIST(X) \
+  X(OP_FUSED_GLM_GATHER)           \
+  X(OP_SPECIAL_ELEMENTWISE)        \
+  X(OP_SLIDING_SUM)                \
+  X(OP_POW_INT)                    \
+  X(OP_PAR_FOR)
+
+// Kernels that only a runtime/stdlib function's intrinsic emits
+// (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
+#define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
+
+// Every opcode list, in enum order, named once. The enum and the name
+// table both expand this, so a list added to one cannot be forgotten in
+// the other. PLAIN takes (name), ENTRY takes (code, fn, ...), UNARY takes
+// (code, fn, value, delta, topology).
+#define STANLI_ALL_OPCODES(PLAIN, ENTRY, UNARY) \
+  STANLI_OPCODE_LIST(PLAIN)                     \
+  STANLI_STDLIB_DENSITY_LIST(ENTRY)             \
+  STANLI_STDLIB_LPMF_LIST(ENTRY)                \
+  STANLI_SCALAR_CDF_LIST(ENTRY)                 \
+  STANLI_INT_CDF_LIST(ENTRY)                    \
+  STANLI_TWO_INT_CDF_LIST(ENTRY)                \
+  STANLI_TAIL_CDF_LIST(ENTRY)                   \
+  STANLI_TAIL_INT_CDF_LIST(ENTRY)               \
+  STANLI_SCALAR_UNARY_LIST(UNARY)               \
+  STANLI_SCALAR_BINARY_LIST(ENTRY)              \
+  STANLI_SCALAR_BINARY_INT_FIRST_LIST(ENTRY)    \
+  STANLI_SCALAR_BINARY_INT_SECOND_LIST(ENTRY)   \
+  STANLI_SCALAR_BINARY_INTEGER_LIST(ENTRY)      \
+  STANLI_PASS_OPCODE_LIST(PLAIN)                \
+  STANLI_STDLIB_OPCODE_LIST(PLAIN)
+
+enum Opcode : uint16_t {
+  OP_NONE_ = 0,
+#define STANLI_OPCODE_ENUM(name) name,
+#define STANLI_DENSITY_ENUM(code, fn, ...) code,
+#define STANLI_UNARY_ENUM(code, fn, value, delta, topology) code,
+  STANLI_ALL_OPCODES(STANLI_OPCODE_ENUM, STANLI_DENSITY_ENUM, STANLI_UNARY_ENUM)
+#undef STANLI_OPCODE_ENUM
+#undef STANLI_DENSITY_ENUM
+#undef STANLI_UNARY_ENUM
+      OP_COUNT_
+};
+
+// Value buffers a registered kernel's backward may read.  This is separate
+// from adjoint activity: a backward can route an adjoint through an input
+// without reading that input's primal value.  Unknown opcodes deliberately
+// claim every input and both outputs, so consumers may only discard a value
+// after recognizing the exact registered backward function as well.
+struct BackwardPrimalReads {
+  static constexpr uint8_t kAllInputs = 0x3fu;
+  static constexpr uint8_t kAllOutputs = 0x03u;
+  uint8_t input_mask = kAllInputs;
+  uint8_t output_mask = kAllOutputs;
+
+  constexpr bool input(int i) const {
+    return i < 0 || i >= 6 || (input_mask & (uint8_t)(1u << i)) != 0;
+  }
+  constexpr bool output(int i = 0) const {
+    return i < 0 || i >= 2 || (output_mask & (uint8_t)(1u << i)) != 0;
+  }
+  constexpr bool none() const { return input_mask == 0 && output_mask == 0; }
+};
+
+using BackwardPrimalReadFn = BackwardPrimalReads (*)(uint8_t variant,
+                                                     uint8_t in_active,
+                                                     int n_in);
+
+// Contracts are registered beside the implementation they describe. These
+// callbacks accept variant, active-input mask, and logical input count even
+// where today's implementation has one rule for every call.
+constexpr BackwardPrimalReads backward_reads_none(uint8_t variant,
+                                                  uint8_t in_active, int n_in) {
+  (void)variant;
+  (void)in_active;
+  (void)n_in;
+  return BackwardPrimalReads{0, 0};
+}
+
+constexpr BackwardPrimalReads backward_reads_in0_only(uint8_t variant,
+                                                      uint8_t in_active,
+                                                      int n_in) {
+  (void)variant;
+  (void)in_active;
+  (void)n_in;
+  return BackwardPrimalReads{0x01u, 0};
+}
+
+constexpr BackwardPrimalReads backward_reads_out0_only(uint8_t variant,
+                                                       uint8_t in_active,
+                                                       int n_in) {
+  (void)variant;
+  (void)in_active;
+  (void)n_in;
+  return BackwardPrimalReads{0, 0x01u};
+}
+
+// Bilinear 2-input op whose backward reads in[1] only when in[0] receives an
+// adjoint, reads in[0] only when in[1] receives an adjoint, and never reads
+// output value buffers.
+constexpr BackwardPrimalReads backward_reads_bilinear(uint8_t variant,
+                                                      uint8_t in_active,
+                                                      int n_in) {
+  (void)variant;
+  if (n_in != 2) return BackwardPrimalReads{};
+  return BackwardPrimalReads{static_cast<uint8_t>(((in_active & 1u) ? 2u : 0u) |
+                                                  ((in_active & 2u) ? 1u : 0u)),
+                             0};
+}
+
+// Whether a backward kernel call with `variant` honors kCtxAdjOverwrite
+// (writing `=` instead of `+=` to in_adj[k] of full length `orig_len`).
+// When true, stores the exact element count written into `*written_len`
+// (when non-null).
+using AdjOverwriteFn = bool (*)(uint8_t variant, int k, int64_t orig_len,
+                                int64_t out_len, const int64_t* in_len,
+                                int n_in, int64_t* written_len);
+
+constexpr bool adj_overwrite_unary(uint8_t variant, int k, int64_t orig_len,
+                                   int64_t out_len, const int64_t* in_len,
+                                   int n_in, int64_t* written_len) {
+  (void)variant;
+  (void)in_len;
+  if (k != 0 || k >= n_in || out_len <= 0 || out_len != orig_len) return false;
+  if (written_len) *written_len = out_len;
+  return true;
+}
+
+constexpr bool adj_overwrite_binary_broadcast(uint8_t variant, int k,
+                                              int64_t orig_len, int64_t out_len,
+                                              const int64_t* in_len, int n_in,
+                                              int64_t* written_len) {
+  (void)variant;
+  (void)in_len;
+  if (k < 0 || k >= 2 || k >= n_in) return false;
+  if (orig_len == 1) {
+    if (out_len < 0) return false;
+    if (written_len) *written_len = 1;
+    return true;
+  }
+  if (out_len <= 0 || orig_len != out_len) return false;
+  if (written_len) *written_len = out_len;
+  return true;
+}
+
+// Opt-in facts that the StanLIR rewrites (stanlir_collapse.cpp,
+// stanlir_passes.cpp) share. An unknown or new opcode has none. The
+// kMergeable traits mark opcodes whose scalar calls a pass may merge into
+// one vector call.
+namespace op_trait {
+constexpr uint8_t kMergeableDensity = 1 << 0;
+constexpr uint8_t kMergeableIdataDensity = 1 << 1;
+constexpr uint8_t kMergeableAnyDensity =
+    kMergeableDensity | kMergeableIdataDensity;
+// Backward reads adjoints/scratch only, never input or output value buffers.
+constexpr uint8_t kBackwardValueFree = 1 << 3;
+}  // namespace op_trait
+
+// Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
+// layout's header (density_layout.hpp), identical in every scalar lane.
+constexpr int64_t outcome_idata_header(uint16_t opcode) {
+  return (opcode == OP_ORDERED_LOGISTIC_LPMF ||
+          opcode == OP_ORDERED_PROBIT_LPMF)
+             ? 3
+             : 0;
+}
+
+constexpr uint8_t op_traits(uint16_t opcode) {
+  switch (opcode) {
+    // Every real-argument lpdf in the scalar list has the same summed and
+    // elementwise density_bwd contract. Generate the rewrite trait from
+    // that list too, so adding a scalar kernel cannot leave the vectorizing
+    // passes silently narrower. Ordered/vector-argument and special
+    // density shapes live outside this list and remain excluded.
+#define STANLI_STDLIB_DENSITY_TRAIT(code, fn, arity) case code:
+    STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_DENSITY_TRAIT)
+#undef STANLI_STDLIB_DENSITY_TRAIT
+    return op_trait::kMergeableDensity;
+
+    // Integer-outcome lpmfs whose scalar-lane idata can be concatenated.
+    // ordered_logistic and ordered_probit carry outcomes followed by a shared
+    // cutpoint header (outcome_idata_header).
+    case OP_ORDERED_LOGISTIC_LPMF:
+    case OP_ORDERED_PROBIT_LPMF:
+#define STANLI_STDLIB_LPMF_TRAIT(code, fn, n_int, n_real) case code:
+      STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_TRAIT)
+#undef STANLI_STDLIB_LPMF_TRAIT
+      return op_trait::kMergeableIdataDensity;
+
+    // Backward routes adjoints without rereading input OR output values. This
+    // permits a later destructive update to reuse an input buffer, and a
+    // store-produced output to become the next update's base.
+    case OP_ADD:
+    case OP_SUB:
+    case OP_NEG:
+    case OP_SUM_VEC:
+    case OP_MEAN:
+    case OP_SD:
+    case OP_VARIANCE:
+    case OP_CUMSUM:
+    case OP_SORT_ASC:
+    case OP_SORT_DESC:
+    case OP_ORDERING:
+    case OP_TRANSPOSE:
+    case OP_DIAG_MATRIX:
+    case OP_ADD_DIAG:
+    case OP_TRACE:
+    case OP_GATHER:
+    case OP_LOG_SUM_EXP:
+    case OP_SEGMENT_SUM:
+    case OP_SLIDING_SUM:
+      return op_trait::kBackwardValueFree;
+
+    default:
+      return 0;
+  }
+}
+
+constexpr bool has_op_trait(uint16_t opcode, uint8_t trait) {
+  return (op_traits(opcode) & trait) != 0;
+}
+
+// "OP_NORMAL_LPDF" for a known opcode, "OP_?" otherwise. Diagnostics and
+// tooling only; never on a hot path.
+const char* opcode_name(uint16_t opcode);
+
+// OP_VARIANCE's variant: the argument is a std::vector<var> in CmdStan (an
+// autodiff array), for which Stan Math names the empty argument "v" where
+// its Eigen overloads say "m".
+inline constexpr uint8_t kVarianceOfVarArray = 1;
+
+// OP_CHOLESKY's variant: the input matrix is statically proven symmetric
+// (e.g. from OP_GP_COV), so chol_fwd can replace the strided O(n^2/2)
+// check_symmetric loop with a contiguous finiteness check and cold fallback.
+inline constexpr uint8_t kCholKnownSymmetric = 1;
+
+// OP_GP_COV's variant selects the covariance function.
+enum GpCov : uint8_t {
+  kGpExpQuad,
+  kGpMatern32,
+  kGpMatern52,
+  kGpExponential,
+  kGpPeriodic,
+};
+
+inline std::optional<GpCov> gp_cov_family(std::string_view name) {
+  if (name == "gp_exp_quad_cov") return kGpExpQuad;
+  if (name == "gp_matern32_cov") return kGpMatern32;
+  if (name == "gp_matern52_cov") return kGpMatern52;
+  if (name == "gp_exponential_cov") return kGpExponential;
+  if (name == "gp_periodic_cov") return kGpPeriodic;
+  return std::nullopt;
+}
+
+// OP_GP_COV's variant byte: the covariance function, whether the length
+// scale is an array with one entry per input dimension (Stan Math's
+// std::vector overloads, which divide each dimension by its own scale), and
+// whether the call is the cross-covariance form with a second location
+// array. Only the exp-quad, Matern and exponential functions have the
+// per-dimension form.
+struct GpCovMode {
+  GpCov family = kGpExpQuad;
+  bool per_dimension = false;
+  bool cross = false;
+
+  static constexpr uint8_t kPerDimensionBit = 1u << 7;
+  static constexpr uint8_t kCrossBit = 1u << 6;
+
+  constexpr uint8_t byte() const {
+    return (uint8_t)(family | (per_dimension ? kPerDimensionBit : 0u) |
+                     (cross ? kCrossBit : 0u));
+  }
+  static constexpr GpCovMode of(uint8_t byte) {
+    return {(GpCov)(byte & ~(kPerDimensionBit | kCrossBit)),
+            (byte & kPerDimensionBit) != 0, (byte & kCrossBit) != 0};
+  }
+};
+
+// OP_GP_COV's inputs are the locations (one array, or two for the cross
+// form), then this many hyperparameters (sigma, the length scale and, for
+// the periodic kernel, the period), then, for the square form only, an
+// optional scalar that adds to every diagonal entry. Each hyperparameter is
+// one input; a per-dimension length scale is one input of D values.
+inline int gp_cov_hyperparameters(GpCov family) {
+  return family == kGpPeriodic ? 3 : 2;
+}
+inline int gp_cov_jitter_input(GpCov family) {
+  return 1 + gp_cov_hyperparameters(family);
+}
+inline bool gp_cov_has_jitter(GpCovMode mode, int n_in) {
+  return !mode.cross && n_in > gp_cov_jitter_input(mode.family);
+}
+
+struct Kernel {
+  // Reads ctx.in values, writes ctx.out, may stash partials in ctx.scratch.
+  void (*forward)(KernelCtx&) = nullptr;
+  // Reads ctx.out_adj / out_adj_vec (+ values, scratch), accumulates into
+  // ctx.in_adj entries whose data is non-null.
+  void (*backward)(KernelCtx&) = nullptr;
+  // Scratch doubles needed for a call of this shape. Null means zero.
+  int64_t (*scratch_size)(const KernelShape&) = nullptr;
+  // Optional mutable state, created once per runner and kernel site. The
+  // site's udata remains immutable and safely shared by runner copies.
+  KernelState* (*make_state)(const KernelShape&) = nullptr;
+  // Null is the conservative default: backward may read every primal. The
+  // callback lives on the registered implementation so replacing a kernel
+  // cannot accidentally inherit an opcode-only promise.
+  BackwardPrimalReadFn primal_reads = nullptr;
+  // Null means backward does not honor kCtxAdjOverwrite.
+  AdjOverwriteFn adj_overwrite = nullptr;
+  // Diagnostic description owned by this implementation, not the opcode.
+  // Unclassified is intentional: missing metadata never proves tape freedom.
+  const char* derivative_mechanism = "unclassified";
+  // A row-separable kernel (row_kernel.hpp) declares its rows and cost per
+  // row from a call's idata and input lengths; its forward and backward cut
+  // the rows by row_plan of the same. Null for every other kernel.
+  RowCost (*row_cost)(const int* idata, int64_t n_idata, const int64_t* in_len,
+                      int n_in) = nullptr;
+};
+
+// The most common Kernel::scratch_size shape: one scratch double per
+// element of every input.
+inline int64_t sum_in_lens(const KernelShape& shape) {
+  int64_t t = 0;
+  for (int i = 0; i < shape.n_in; ++i) t += shape.in_len[i];
+  return t;
+}
+
+// The table entry itself. Tests assign through it to swap a kernel.
+Kernel& kernel(uint16_t opcode);
+// Called from ensure_registered() in kernel_registry.cpp. Throws
+// std::logic_error if the opcode already has a kernel.
+void register_kernel(uint16_t opcode, Kernel k);
+
+// The registered kernel for an opcode, or null. Registers the built-in
+// kernels on first use, so it is safe from lowering, which runs before
+// any Executor exists.
+const Kernel* find_kernel(uint16_t opcode);
+
+}  // namespace stanli
+
+#endif

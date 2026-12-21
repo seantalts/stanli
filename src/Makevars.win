@@ -1,0 +1,172 @@
+# src/Makevars.win of the CRAN source package. tools/build_cran_tarball.py
+# fills in -Iinclude -Iruntime/include -Iruntime/ext -Isundials -Iveclift/include \
+  -DSTANLI_NO_STDIO -DNDEBUG -D_REENTRANT -DSTAN_THREADS -DTBB_INTERFACE_NEW -DBOOST_DISABLE_ASSERTS -DSTANLI_FUSED_ONLY=1 -DSTANLI_NO_DEBUG_SWITCHES=1 -DSTANLI_BUILTIN_RUNTIME -DSTANLI_JIT_IF_SUPPORTED and bridge.o \
+  init.o \
+  runtime/src/unity_registries.o \
+  runtime/src/unity_runtime_support.o \
+  runtime/src/stanlir_model_runner.o \
+  runtime/src/unity_mir.o \
+  runtime/src/unity_services.o \
+  runtime/src/unity_services_alg.o \
+  runtime/kernels/unity_probability.o \
+  runtime/kernels/unity_kernels_misc.o \
+  runtime/kernels/fused_glm_gather.o \
+  runtime/kernels/densities_cdf_a.o \
+  runtime/kernels/unity_matrix_factor.o \
+  runtime/kernels/matrix_mvn.o \
+  runtime/kernels/unity_matrix_product.o \
+  runtime/kernels/unity_matrix_gp.o \
+  runtime/kernels/elementwise.o \
+  runtime/kernels/unity_matrix_glm.o \
+  runtime/kernels/unity_matrix_solve.o \
+  runtime/kernels/unity_matrix_solve_extra.o \
+  runtime/kernels/dlm_obs.o \
+  runtime/kernels/eigen_instances.o \
+  runtime/kernels/unity_dlm_obs.o \
+  runtime/kernels/unity_algebra.o \
+  runtime/kernels/unity_library_fns.o \
+  runtime/kernels/unity_library_matrix_exp.o \
+  runtime/kernels/unity_library_qr.o \
+  runtime/kernels/unity_library_ginv.o \
+  runtime/kernels/unity_solvers.o \
+  runtime/kernels/fixed_nvector.o \
+  runtime/kernels/unity_constrain.o \
+  runtime/src/nuts.o \
+  runtime/src/diagnose.o \
+  runtime/src/walnuts.o \
+  runtime/src/pathfinder.o \
+  runtime/src/laplace.o \
+  runtime/src/unity_stanlir_build.o \
+  runtime/src/unity_stanlir_core.o \
+  runtime/src/unity_stanlir_run.o \
+  runtime/src/stanlir_ad.o \
+  runtime/src/unity_stanlir_passes.o \
+  runtime/src/stanlir_interp.o \
+  runtime/src/stanlir_runner.o \
+  runtime/src/stanlir_builder.o \
+  runtime/src/stanlir_stage.o \
+  runtime/src/stanlir_jit_runner.o \
+  runtime/src/jit_tier1.o \
+  runtime/src/jit_blas.o \
+  runtime/src/jit_fused_kernels.o \
+  runtime/src/jit_small_linalg.o \
+  runtime/src/cold_math.o \
+  runtime/src/jit_veclift.o \
+  runtime/src/jit_veclift_ops.o \
+  runtime/src/jit_veclift_vec.o \
+  runtime/src/jit_veclift_block.o \
+  runtime/src/jit_helpers.o \
+  runtime/src/bridgestan_abi.o \
+  runtime/src/capi.o \
+  runtime/src/function.o \
+  runtime/src/build_id.o \
+  veclift/src/ir.o \
+  veclift/src/target.o \
+  veclift/src/opt.o \
+  veclift/src/regalloc.o \
+  veclift/src/codegen.o \
+  veclift/src/emit_a64.o \
+  veclift/src/emit_x64.o \
+  veclift/src/exec.o \
+  veclift/src/blas.o \
+  veclift/src/small_linalg.o \
+  runtime/kernels/fixed_nvector_n1.o \
+  runtime/kernels/fixed_nvector_n2.o \
+  runtime/kernels/fixed_nvector_n3.o \
+  runtime/kernels/fixed_nvector_n4.o when it stages the package.
+# Windows does not run ./configure, so nothing is left to fill in at install
+# time: long double is the x87 80-bit type on x86_64, as on Linux x86_64, and
+# it is the same type as double on aarch64, so Boost's default policy for
+# promoting double needs no override on either.
+#
+# The libraries come from tools/ldflags.R, run in backticks when the shell
+# runs the link command. See Makevars.in for why the file stays portable make
+# and which of stanli's CMake flags the package does without.
+#
+# Without configure there is no -ffp-contract=off here. The JIT runs on
+# Windows only on x86-64, and runtime/include/stanli/stanli_jit.h turns it on
+# only when the compiler targets a CPU without FMA (R's default flags), so
+# that the compiler cannot fuse a * b + c where the JIT does not. A user
+# whose -march enables FMA gets the interpreter alone.
+
+CXX_STD = CXX20
+
+PKG_CPPFLAGS = -Iinclude -Iruntime/include -Iruntime/ext -Isundials -Iveclift/include \
+  -DSTANLI_NO_STDIO -DNDEBUG -D_REENTRANT -DSTAN_THREADS -DTBB_INTERFACE_NEW -DBOOST_DISABLE_ASSERTS -DSTANLI_FUSED_ONLY=1 -DSTANLI_NO_DEBUG_SWITCHES=1 -DSTANLI_BUILTIN_RUNTIME -DSTANLI_JIT_IF_SUPPORTED
+PKG_CXXFLAGS = $(CXX_VISIBILITY)
+PKG_LIBS = `"$(R_HOME)/bin$(R_ARCH_BIN)/Rscript.exe" ../tools/ldflags.R`
+
+OBJECTS = bridge.o \
+  init.o \
+  runtime/src/unity_registries.o \
+  runtime/src/unity_runtime_support.o \
+  runtime/src/stanlir_model_runner.o \
+  runtime/src/unity_mir.o \
+  runtime/src/unity_services.o \
+  runtime/src/unity_services_alg.o \
+  runtime/kernels/unity_probability.o \
+  runtime/kernels/unity_kernels_misc.o \
+  runtime/kernels/fused_glm_gather.o \
+  runtime/kernels/densities_cdf_a.o \
+  runtime/kernels/unity_matrix_factor.o \
+  runtime/kernels/matrix_mvn.o \
+  runtime/kernels/unity_matrix_product.o \
+  runtime/kernels/unity_matrix_gp.o \
+  runtime/kernels/elementwise.o \
+  runtime/kernels/unity_matrix_glm.o \
+  runtime/kernels/unity_matrix_solve.o \
+  runtime/kernels/unity_matrix_solve_extra.o \
+  runtime/kernels/dlm_obs.o \
+  runtime/kernels/eigen_instances.o \
+  runtime/kernels/unity_dlm_obs.o \
+  runtime/kernels/unity_algebra.o \
+  runtime/kernels/unity_library_fns.o \
+  runtime/kernels/unity_library_matrix_exp.o \
+  runtime/kernels/unity_library_qr.o \
+  runtime/kernels/unity_library_ginv.o \
+  runtime/kernels/unity_solvers.o \
+  runtime/kernels/fixed_nvector.o \
+  runtime/kernels/unity_constrain.o \
+  runtime/src/nuts.o \
+  runtime/src/diagnose.o \
+  runtime/src/walnuts.o \
+  runtime/src/pathfinder.o \
+  runtime/src/laplace.o \
+  runtime/src/unity_stanlir_build.o \
+  runtime/src/unity_stanlir_core.o \
+  runtime/src/unity_stanlir_run.o \
+  runtime/src/stanlir_ad.o \
+  runtime/src/unity_stanlir_passes.o \
+  runtime/src/stanlir_interp.o \
+  runtime/src/stanlir_runner.o \
+  runtime/src/stanlir_builder.o \
+  runtime/src/stanlir_stage.o \
+  runtime/src/stanlir_jit_runner.o \
+  runtime/src/jit_tier1.o \
+  runtime/src/jit_blas.o \
+  runtime/src/jit_fused_kernels.o \
+  runtime/src/jit_small_linalg.o \
+  runtime/src/cold_math.o \
+  runtime/src/jit_veclift.o \
+  runtime/src/jit_veclift_ops.o \
+  runtime/src/jit_veclift_vec.o \
+  runtime/src/jit_veclift_block.o \
+  runtime/src/jit_helpers.o \
+  runtime/src/bridgestan_abi.o \
+  runtime/src/capi.o \
+  runtime/src/function.o \
+  runtime/src/build_id.o \
+  veclift/src/ir.o \
+  veclift/src/target.o \
+  veclift/src/opt.o \
+  veclift/src/regalloc.o \
+  veclift/src/codegen.o \
+  veclift/src/emit_a64.o \
+  veclift/src/emit_x64.o \
+  veclift/src/exec.o \
+  veclift/src/blas.o \
+  veclift/src/small_linalg.o \
+  runtime/kernels/fixed_nvector_n1.o \
+  runtime/kernels/fixed_nvector_n2.o \
+  runtime/kernels/fixed_nvector_n3.o \
+  runtime/kernels/fixed_nvector_n4.o
