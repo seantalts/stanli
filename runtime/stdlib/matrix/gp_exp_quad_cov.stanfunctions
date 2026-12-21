@@ -13,6 +13,8 @@ matrix gp_exp_quad_cov(array[] real x1, array[] real x2, real sigma,
   if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
   check_not_nan_gp_real("gp_exp_quad_cov", "x1", x1);
   check_not_nan_gp_real("gp_exp_quad_cov", "x2", x2);
+  check_finite_gp_real("squared_distance", "x1", x1);
+  check_finite_gp_real("squared_distance", "x2", x2);
   real sigma_sq = square(sigma);
   real neg_half_inv_l_sq = -0.5 / square(length_scale);
   return sigma_sq * exp(gp_sq_dist_real_cross(x1, x2) * neg_half_inv_l_sq);
@@ -32,12 +34,6 @@ matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma,
   return sigma_sq * exp(gp_sq_dist_vec_cross(x1, x2) * neg_half_inv_l_sq);
 }
 
-matrix gp_exp_quad_cov(array[] row_vector x1, array[] row_vector x2,
-                       real sigma, real length_scale) {
-  return gp_exp_quad_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
-                         length_scale);
-}
-
 matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma,
                        array[] real length_scale) {
   int n1 = size(x1);
@@ -55,10 +51,4 @@ matrix gp_exp_quad_cov(array[] vector x1, array[] vector x2, real sigma,
                       "number of length scales", l_size);
   real sigma_sq = square(sigma);
   return sigma_sq * exp(-0.5 * gp_sq_dist_ard_cross(x1, x2, length_scale));
-}
-
-matrix gp_exp_quad_cov(array[] row_vector x1, array[] row_vector x2,
-                       real sigma, array[] real length_scale) {
-  return gp_exp_quad_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
-                         length_scale);
 }

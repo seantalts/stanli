@@ -19,6 +19,13 @@ void check_not_nan_gp_vec(string fn, string arg, array[] vector x) {
   }
 }
 
+void check_finite_gp_real(string fn, string arg, array[] real x) {
+  for (i in 1:size(x)) {
+    if (is_inf(x[i]) || is_nan(x[i]))
+      reject(fn, ": ", arg, " is ", x[i], ", but must be finite!");
+  }
+}
+
 void check_positive_finite_gp_array(string fn, string arg, array[] real x) {
   for (i in 1:size(x)) {
     if (!(x[i] > 0) || is_inf(x[i]))
@@ -31,12 +38,6 @@ void check_size_match_gp(string fn, string n1, int s1, string n2, int s2) {
   if (s1 != s2)
     fatal_error(fn, ": ", n1, " (", s1, ") and ", n2, " (", s2,
                 ") must match in size");
-}
-
-void check_gp_row_sizes_self(string fn, array[] vector x) {
-  int d = rows(x[1]);
-  for (i in 1:size(x))
-    check_size_match_gp(fn, "x row", d, "x's other row", rows(x[i]));
 }
 
 void check_gp_row_sizes_cross(string fn, array[] vector x1,
@@ -55,6 +56,16 @@ void check_gp_row_sizes_ard(string fn, string row_name, array[] vector x,
                         l_size);
 }
 
+int gp_any_inf_vec(array[] vector x) {
+  int found = 0;
+  for (i in 1:size(x)) {
+    for (k in 1:rows(x[i])) {
+      if (is_inf(x[i][k])) found = 1;
+    }
+  }
+  return found;
+}
+
 // Vectorized pairwise squared-distance matrices. Keeping each coordinate loop
 // over D (outer) with rep_matrix subtraction (inner) lets StanLIR hoist
 // data-only distances into prep_with_data and vectorize both data and active
@@ -67,27 +78,14 @@ matrix gp_sq_dist_real_cross(array[] real x1, array[] real x2) {
   return square(rep_matrix(c1, n2) - rep_matrix(c2', n1));
 }
 
-matrix gp_sq_dist_real_self(array[] real x) {
-  int n = size(x);
-  matrix[n, n] d2;
-  for (j in 1:n) {
-    d2[j, j] = 0.0;
-    for (i in (j + 1):n) {
-      real diff = x[i] - x[j];
-      real sq = diff * diff;
-      d2[i, j] = sq;
-      d2[j, i] = sq;
-    }
-  }
-  return d2;
-}
-
 matrix gp_dist_real_self(array[] real x) {
   int n = size(x);
   matrix[n, n] dist;
   for (j in 1:n) {
     dist[j, j] = 0.0;
     for (i in (j + 1):n) {
+      check_finite("distance", "x1", x[i]);
+      check_finite("distance", "x2", x[j]);
       real d = abs(x[i] - x[j]);
       dist[i, j] = d;
       dist[j, i] = d;

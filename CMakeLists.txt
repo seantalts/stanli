@@ -1950,6 +1950,17 @@ if(STANLI_EMBED_OBJECT)
     set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
                          "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
   endif()
+  # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
+  stanli_add_test(test_stdlib_gp)
+  stanli_embed_stanc(test_stdlib_gp)
+  set_tests_properties(test_stdlib_gp PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
+  if(STANLI_ENABLE_JIT)
+    add_test(NAME test_stdlib_gp_jit COMMAND test_stdlib_gp
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_stdlib_gp_jit PROPERTIES ENVIRONMENT
+                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+  endif()
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).
@@ -2683,7 +2694,8 @@ set(STANLI_SAN_PR_TESTS
   test_custom_vjp test_custom_vjp_jit
   test_grad_annotation test_grad_annotation_jit
   test_vectorize_annotation test_vectorize_annotation_jit
-  test_stdlib_custom_vjp test_stdlib_custom_vjp_jit)
+  test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
+  test_stdlib_gp test_stdlib_gp_jit)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY

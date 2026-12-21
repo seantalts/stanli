@@ -11,6 +11,8 @@ matrix gp_exponential_cov(array[] real x1, array[] real x2, real sigma,
   check_not_nan_gp_real("gp_exponential_cov", "x2", x2);
   check_positive_finite("gp_exponential_cov", "magnitude", sigma);
   check_positive_finite("gp_exponential_cov", "length scale", length_scale);
+  check_finite_gp_real("distance", "x1", x1);
+  check_finite_gp_real("distance", "x2", x2);
   real sigma_sq = square(sigma);
   real neg_inv_l = -1.0 / length_scale;
   return sigma_sq * exp(neg_inv_l * sqrt(gp_sq_dist_real_cross(x1, x2)));
@@ -31,12 +33,6 @@ matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma,
   return sigma_sq * exp(neg_inv_l * sqrt(gp_sq_dist_vec_cross(x1, x2)));
 }
 
-matrix gp_exponential_cov(array[] row_vector x1, array[] row_vector x2,
-                          real sigma, real length_scale) {
-  return gp_exponential_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
-                            length_scale);
-}
-
 matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma,
                           array[] real length_scale) {
   int n1 = size(x1);
@@ -52,10 +48,4 @@ matrix gp_exponential_cov(array[] vector x1, array[] vector x2, real sigma,
   check_gp_row_sizes_ard("gp_exponential_cov", "x2's row", x2, l_size);
   real sigma_sq = square(sigma);
   return sigma_sq * exp(-sqrt(gp_sq_dist_ard_cross(x1, x2, length_scale)));
-}
-
-matrix gp_exponential_cov(array[] row_vector x1, array[] row_vector x2,
-                          real sigma, array[] real length_scale) {
-  return gp_exponential_cov(to_col_vectors(x1), to_col_vectors(x2), sigma,
-                            length_scale);
 }
