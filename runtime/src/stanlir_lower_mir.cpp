@@ -8912,6 +8912,9 @@ Val Lowerer::call(const mir::Expr& e) {
           return elementwise_unary(UnaryOp::InvLogit, 0, a, false);
         case OP_LOG1M:
           return elementwise_unary(UnaryOp::Log1m, 0, a, false);
+        case OP_TANHV:
+          if (a.scalar()) return elementwise_unary(UnaryOp::Tanh, 0, a, false);
+          break;
         default:
           break;
       }

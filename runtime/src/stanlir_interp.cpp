@@ -4642,8 +4642,15 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
     const uint32_t len = ins.d;
     const BinaryOp bop = (BinaryOp)ins.flags;
     const uint32_t sa = (ins.aux >> 1) & 1u, sb = ins.aux & 1u;
-    for (uint32_t n = 0; n < len; ++n)
-      yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+    // Must stay above jit_veclift's kMaxUnroll (16) so JIT and interp match
+    // bit for bit on small unrolled Pow ops.
+    if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
+        len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+      stanli::block_math::block_pow(av, bv, yv, static_cast<int>(len));
+    } else {
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+    }
   }
   VM_NEXT()
 

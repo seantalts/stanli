@@ -5630,8 +5630,17 @@ void test_block_lane_call_unary() {
                     same(g[block][0], g[block][1], 0));
       }
     }
-    // The elements' adjoints do not depend on how the loop sums.
-    expect_true(tag + " block x adjoints == scalar", same(g[0][0], g[1][0], 1));
+    // The elements' adjoints do not depend on how the loop sums; ops backed
+    // by a SIMD adj_slope callout (e.g. Tanh, Expm1) agree to <= 1e-14 rel.
+    if (u == UnaryOp::Tanh || u == UnaryOp::Expm1) {
+      for (size_t k = 1; k < g[0][0].size(); ++k)
+        expect_true(tag + " close[" + std::to_string(k) + "]",
+                    std::fabs(g[0][0][k] - g[1][0][k]) <=
+                        1e-14 * (1.0 + std::fabs(g[0][0][k])));
+    } else {
+      expect_true(tag + " block x adjoints == scalar",
+                  same(g[0][0], g[1][0], 1));
+    }
     expect_true(tag + " block lp close to scalar",
                 std::fabs(lp[0] - lp[1]) <= 1e-13 * (1.0 + std::fabs(lp[0])));
   }
@@ -5914,9 +5923,9 @@ void test_block_op_traits_and_plan() {
                     std::isnan(g[block][0][0]) && std::isnan(g[block][1][0]));
       }
     }
-    if (u == UnaryOp::InvLogit) {
-      // block_inv_logit uses Tier-1 SIMD exp approximation (<= 4 ULP vs scalar
-      // std::exp), while NaN signs still match.
+    if (u == UnaryOp::InvLogit || u == UnaryOp::Sinh || u == UnaryOp::Cosh) {
+      // Callout-backed ops use SIMD approximations (within a few ULP of scalar
+      // libm), while NaN signs still match.
       for (size_t k = 1; k < g[0][0].size(); ++k) {
         if (std::isnan(g[0][0][k]) || std::isnan(g[1][0][k])) {
           expect_true(tag + " nan sign[" + std::to_string(k) + "]",

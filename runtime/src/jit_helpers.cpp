@@ -257,6 +257,13 @@ int32_t h_velem(IrFrame* f, const VElemSlot* s) noexcept {
       default: {  // VBinGen
         const uint32_t sa = (st >> 1) & 1u, sb = st & 1u;
         const BinaryOp bop = (BinaryOp)s->op;
+        // Must stay above jit_veclift's kMaxUnroll (16) so JIT and interp match
+        // bit for bit on small unrolled Pow ops.
+        if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
+            len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+          block_math::block_pow(a, b, y, static_cast<int>(len));
+          return 0;
+        }
         for (uint32_t n = 0; n < len; ++n)
           y[n] = binary_value(bop, a[n * sa], b[n * sb]);
         return 0;

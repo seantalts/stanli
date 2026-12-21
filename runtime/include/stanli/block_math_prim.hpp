@@ -672,29 +672,36 @@ using veclift::math_tables::kExpm1E9;
 using veclift::math_tables::kExpm1TinyMax;
 using veclift::math_tables::kExpm1ZeroMax;
 
-// expm1(x) for |x| <= kExpTabMaxAbs (<= 1 ULP):
-//   |x| < 2^-54: returns x (preserves +-0.0 and subnormals).
-//   |x| < 1/16: Estrin degree-11 Taylor polynomial (|x|^12/12! < 1e-23).
-//   |x| >= 1/16: reuses kExpTab[128] with madd(s, p, s - 1.0).
-// Falls back to std::expm1 for |x| > kExpTabMaxAbs, +-Inf, and NaN. Shared by
-// StanLIR scalar semantics and mirrored op-for-op by veclift JIT.
-STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
-  const double ax = std::fabs(x);
-  if (!(ax <= kExpTabMaxAbs)) return std::expm1(x);
-  if (ax < kExpm1TinyMax) {
-    if (ax < kExpm1ZeroMax) return x;
-    const double x2 = x * x;
-    const double x4 = x2 * x2;
-    const double p23 = madd(x, kExpC3, kExpC2);
-    const double p45 = madd(x, kExpC5, kExpC4);
-    const double p67 = madd(x, kExpm1E7, kExpm1E6);
-    const double p89 = madd(x, kExpm1E9, kExpm1E8);
-    const double p1011 = madd(x, kExpm1E11, kExpm1E10);
-    const double q25 = madd(x2, p45, p23);
-    const double q69 = madd(x2, p89, p67);
-    const double p = madd(x4, madd(x4, p1011, q69), q25);
-    return madd(x2, p, x);
-  }
+// Pure mathematical Taylor coefficients of tanh(x) around 0 (generated via
+// 80-digit mpmath).
+inline constexpr double kTanhZeroMax = 0x1.0p-28;
+inline constexpr double kSinhZeroMax = 0x1.0p-28;
+inline constexpr double kTanhT3 = -0x1.5555555555555p-2;
+inline constexpr double kTanhT5 = 0x1.1111111111111p-3;
+inline constexpr double kTanhT7 = -0x1.ba1ba1ba1ba1cp-5;
+inline constexpr double kTanhT9 = 0x1.664f4882c10fap-6;
+inline constexpr double kTanhT11 = -0x1.226e355e6c23dp-7;
+inline constexpr double kTanhT13 = 0x1.d6d3d0e157de0p-9;
+
+// expm1(x) for |x| < kExpm1TinyMax (1/16): Estrin degree-11 Taylor polynomial.
+// Preserves +-0.0 and subnormals via kExpm1ZeroMax (2^-54).
+STANLI_BLOCK_ALWAYS_INLINE double expm1_tiny_lane(double x) noexcept {
+  const double x2 = x * x;
+  const double x4 = x2 * x2;
+  const double p23 = madd(x, kExpC3, kExpC2);
+  const double p45 = madd(x, kExpC5, kExpC4);
+  const double p67 = madd(x, kExpm1E7, kExpm1E6);
+  const double p89 = madd(x, kExpm1E9, kExpm1E8);
+  const double p1011 = madd(x, kExpm1E11, kExpm1E10);
+  const double q25 = madd(x2, p45, p23);
+  const double q69 = madd(x2, p89, p67);
+  const double p = madd(x4, madd(x4, p1011, q69), q25);
+  return std::fabs(x) < kExpm1ZeroMax ? x : madd(x2, p, x);
+}
+
+// expm1(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 1 ULP): reuses
+// kExpTab[128] with madd(s, p, s - 1.0).
+STANLI_BLOCK_ALWAYS_INLINE double expm1_tab_lane(double x) noexcept {
   const double z = x * kExpInvLn2N + kRoundShift;
   const double kd = z - kRoundShift;
   const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
@@ -705,6 +712,156 @@ STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
   const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
                    (r2 * r2) * madd(r, kExpC5, kExpC4);
   return madd(s, p, s - 1.0);
+}
+
+// expm1(x) for |x| <= kExpTabMaxAbs (<= 1 ULP):
+//   |x| < 2^-54: returns x (preserves +-0.0 and subnormals).
+//   |x| < 1/16: Estrin degree-11 Taylor polynomial (|x|^12/12! < 1e-23).
+//   |x| >= 1/16: reuses kExpTab[128] with madd(s, p, s - 1.0).
+// Falls back to std::expm1 for |x| > kExpTabMaxAbs, +-Inf, and NaN. Shared by
+// StanLIR scalar semantics and mirrored op-for-op by veclift JIT.
+STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
+  const double ax = std::fabs(x);
+  if (!(ax <= kExpTabMaxAbs)) return std::expm1(x);
+  if (ax < kExpm1TinyMax) return expm1_tiny_lane(x);
+  return expm1_tab_lane(x);
+}
+
+// sinh(x) for |x| < kExpm1TinyMax (1/16): odd degree-11 Taylor polynomial
+// reusing kExpC3/kExpC5/kExpm1E7/E9/E11 (|x|^13/13! < 4e-24; <= 1 ULP).
+STANLI_BLOCK_ALWAYS_INLINE double sinh_tiny_lane(double x) noexcept {
+  const double x2 = x * x;
+  const double p = madd(
+      x2, madd(x2, madd(x2, madd(x2, kExpm1E11, kExpm1E9), kExpm1E7), kExpC5),
+      kExpC3);
+  return std::fabs(x) < kSinhZeroMax ? x : madd(x * x2, p, x);
+}
+
+// sinh(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 2 ULP):
+// cancellation-free 0.5 * (t + t / (t + 1)) with t = expm1(|x|).
+STANLI_BLOCK_ALWAYS_INLINE double sinh_tab_lane(double x) noexcept {
+  const double t = expm1_tab_lane(std::fabs(x));
+  return std::copysign(0.5 * (t + t / (t + 1.0)), x);
+}
+
+// cosh(x) for |x| <= kExpTabMaxAbs (<= 1 ULP): 0.5 * (e + 1 / e) with
+// e = exp_tab(|x|). No cancellation anywhere.
+STANLI_BLOCK_ALWAYS_INLINE double cosh_tab_lane(double x) noexcept {
+  const double e = exp_tab(std::fabs(x));
+  return 0.5 * (e + 1.0 / e);
+}
+
+// tanh(x) for |x| < kExpm1TinyMax (1/16): odd degree-13 Taylor polynomial
+// (|x|^15 * |T15| < 4e-21; <= 1 ULP; preserves +-0.0 and subnormals).
+STANLI_BLOCK_ALWAYS_INLINE double tanh_tiny_lane(double x) noexcept {
+  const double x2 = x * x;
+  const double p = madd(
+      x2,
+      madd(x2,
+           madd(x2, madd(x2, madd(x2, kTanhT13, kTanhT11), kTanhT9), kTanhT7),
+           kTanhT5),
+      kTanhT3);
+  return std::fabs(x) < kTanhZeroMax ? x : madd(x * x2, p, x);
+}
+
+// tanh(x) for finite |x| >= kExpm1TinyMax (and +-Inf): single kExpTab lookup
+// at -2 * min(|x|, 20). Uses u / (2 - u) with u = -expm1(-2|x|) for |x| < 0.5
+// and 1 - 2*em / (1 + em) for |x| >= 0.5 to avoid cancellation near 0 and 1.
+// Returns +-1.0 for |x| >= 20.0 (including +-Inf).
+STANLI_BLOCK_ALWAYS_INLINE double tanh_tab_lane(double x) noexcept {
+  const double a = std::fabs(x);
+  const double ax = a < 20.0 ? a : 20.0;
+  const double mx = -2.0 * ax;
+  const double z = mx * kExpInvLn2N + kRoundShift;
+  const double kd = z - kRoundShift;
+  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
+  const double r = (mx - kd * kExpTabHi) - kd * kExpTabLo;
+  const ExpTabEntry& e = kExpTab[ki & 127];
+  const double s = bits_double(e.sbits + (ki << 45));
+  const double r2 = r * r;
+  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  const double u = -madd(s, p, s - 1.0);
+  const double em = madd(s, p, s);
+  const double r_lo = u / (2.0 - u);
+  const double r_hi = 1.0 - (2.0 * em) / (1.0 + em);
+  const double mag = a >= 20.0 ? 1.0 : (a >= 0.5 ? r_hi : r_lo);
+  return std::copysign(mag, x);
+}
+
+// sech(x)^2 = 1 / cosh(x)^2 for |x| <= 350.0: computes r = 2e / (1 + e^2) with
+// e = exp_tab(-|x|), avoiding overflow and premature 1 - tanh^2 cancellation
+// on [19, 350].
+STANLI_BLOCK_ALWAYS_INLINE double tanh_slope_lane(double x) noexcept {
+  const double e = exp_tab(-std::fabs(x));
+  const double r = (2.0 * e) / madd(e, e, 1.0);
+  return r * r;
+}
+
+// Exact product r * ci where ci = 1 + (2*idx+1)/256 has at most 9 significant
+// bits (uses hardware FMA when available, single-operand split otherwise).
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_ci(double r, double ci) noexcept {
+  if constexpr (kBlockMathUseFma) {
+    const double p = r * ci;
+    return {p, madd(r, ci, -p)};
+  } else {
+    constexpr double kSplit = 134217729.0;  // 2^27 + 1
+    const double cr = kSplit * r;
+    const double rh = cr - (cr - r);
+    const double rl = r - rh;
+    const double p = r * ci;
+    return {p, (rh * ci - p) + rl * ci};
+  }
+}
+
+// Extended-precision log(x) (~85+ bits) for positive normal finite x with
+// |x - 1| >= 1/128 using kLogTab[128]. Feeds pow(a, b) so |b * log(a)| <= 700
+// stays within 1 ULP even for adversarial exponents.
+STANLI_BLOCK_ALWAYS_INLINE Dd log_dd_pow_lane(double x) noexcept {
+  const uint64_t ix = double_bits(x);
+  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
+  const uint64_t mant = ix & 0x000fffffffffffffULL;
+  const uint64_t idx = (mant >> 45) & 127;
+  const double m = bits_double(mant | 0x3ff0000000000000ULL);
+  const double ci =
+      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
+  const LogTabEntry& e = kLogTab[idx];
+  const double f = m - ci;  // exact Sterbenz
+  const double r_hi = f * e.inv_c;
+  const Dd rc = two_prod_ci(r_hi, ci);
+  const double r_lo = ((f - rc.hi) - rc.lo) * e.inv_c;
+  // Exact -0.5*r_hi^2 split + two_sum keeps cancellation near 1 + 1/128 tiny.
+  const double r2 = r_hi * r_hi;
+  const Dd h2 = two_prod(-0.5 * r_hi, r_hi);
+  const double p_tail =
+      (r2 * r_hi) *
+      (kLog1pT3 +
+       r_hi *
+           (kLog1pT4 +
+            r_hi * (kLog1pT5 +
+                    r_hi * (kLog1pT6 + r_hi * (kLog1pT7 + r_hi * kLog1pT8)))));
+  const double dk = static_cast<double>(k);
+  const Dd l0 = two_sum(dk * kLn2Hi, e.log_hi);
+  const Dd l1 = two_sum(l0.hi, r_hi);
+  const Dd l2 = two_sum(l1.hi, h2.hi);
+  const double lo =
+      l0.lo + l1.lo + l2.lo + h2.lo + dk * kLn2Lo + e.log_lo + r_lo + p_tail;
+  return quick_two_sum(l2.hi, lo);
+}
+
+// exp(hi + lo) for |hi| <= 700.0 reusing kExpTab[128].
+STANLI_BLOCK_ALWAYS_INLINE double exp_dd_pow_lane(double hi,
+                                                  double lo) noexcept {
+  const double z = hi * kExpInvLn2N + kRoundShift;
+  const double kd = z - kRoundShift;
+  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
+  const double r = ((hi - kd * kExpTabHi) - kd * kExpTabLo) + lo;
+  const ExpTabEntry& e = kExpTab[ki & 127];
+  const double s = bits_double(e.sbits + (ki << 45));
+  const double r2 = r * r;
+  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  return madd(s, p, s);
 }
 
 // Exponents handled inline by pow_scalar and veclift JIT constant-exponent pow.

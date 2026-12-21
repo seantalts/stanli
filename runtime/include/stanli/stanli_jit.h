@@ -117,6 +117,16 @@ typedef struct stanli_jit_jacobian_io {
   X(BLOCK_LBETA, jit_block_lbeta, block_lbeta, Binary, Lbeta, 2,               \
     stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
   X(BLOCK_ERFC_SLOPE, jit_block_erfc_slope, block_erfc_slope, Unary, Erfc, 1,  \
+    stanli_jit_block_unary_fn, 0, 0, -1, 1)                                    \
+  X(BLOCK_EXPM1, jit_block_expm1, block_expm1, Unary, Expm1, 1,                \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_EXP, 0)               \
+  X(BLOCK_TANH, jit_block_tanh, block_tanh, Unary, Tanh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_TANH_SLOPE, 0)        \
+  X(BLOCK_SINH, jit_block_sinh, block_sinh, Unary, Sinh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_COSH, 0)              \
+  X(BLOCK_COSH, jit_block_cosh, block_cosh, Unary, Cosh, 1,                    \
+    stanli_jit_block_unary_fn, 0, 1, STANLI_JIT_FN_BLOCK_SINH, 0)              \
+  X(BLOCK_TANH_SLOPE, jit_block_tanh_slope, block_tanh_slope, Unary, Tanh, 1,  \
     stanli_jit_block_unary_fn, 0, 0, -1, 1)
 
 typedef enum stanli_jit_fn_id {

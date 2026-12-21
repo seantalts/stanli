@@ -62,6 +62,35 @@ inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
   }
 }
 
+// Run a binary block helper safely over overlapping buffers of arbitrary
+// length nb by staging kB-lane chunks in memmove order.
+template <typename Fn>
+inline void run_binary_overlap(const double* a, const double* b, double* out,
+                               int nb, Fn fn) {
+  alignas(64) double sa[kB];
+  alignas(64) double sb[kB];
+  const std::less<const double*> lt{};
+  const bool rev = (buffers_overlap(a, out, nb) && lt(a, out)) ||
+                   (buffers_overlap(b, out, nb) && lt(b, out));
+  if (rev) {
+    for (int end = nb; end > 0;) {
+      const int off = end > kB ? end - kB : 0;
+      const int m = end - off;
+      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
+      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
+      fn(sa, sb, out + off, m);
+      end = off;
+    }
+  } else {
+    for (int off = 0; off < nb; off += kB) {
+      const int m = (nb - off) < kB ? (nb - off) : kB;
+      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
+      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
+      fn(sa, sb, out + off, m);
+    }
+  }
+}
+
 STANLI_BLOCK_NOINLINE inline double stan_inv_logit_fallback(double x) noexcept {
   return stan::math::inv_logit(x);
 }
@@ -312,9 +341,254 @@ STANLI_BLOCK_NOINLINE inline void block_log1m(const double* in, double* out,
   block_log1m_unchecked(in, out, nb);
 }
 
+// Two-pass 64-lane pow(a, b) for positive normal finite a and
+// |b * log(a)| <= 700 (<= 1 ULP). Enabled on FMA targets (ARM64 NEON and
+// x86-64 AVX2+FMA) where it beats libm std::pow; non-FMA baseline x86-64 SSE2
+// keeps std::pow where glibc asm is faster.
 STANLI_BLOCK_NOINLINE inline void block_pow(const double* a, const double* b,
                                             double* out, int nb) noexcept {
+  if (detail::buffers_overlap(a, out, nb) ||
+      detail::buffers_overlap(b, out, nb)) [[unlikely]] {
+    detail::run_binary_overlap(a, b, out, nb, block_pow);
+    return;
+  }
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+  alignas(64) double ph[kB];
+  alignas(64) double pl[kB];
+  alignas(64) uint8_t bad[kB];
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* xa = a + off;
+    const double* xb = b + off;
+    double* y = out + off;
+    int special = 0;
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double x = xa[i];
+      const double e = xb[i];
+      const bool x_ok =
+          (x >= kMinNorm) & (x <= kMaxNorm) & (std::fabs(x - 1.0) >= 0x1.0p-7);
+      const Dd la = log_dd_pow_lane(x_ok ? x : 1.0);
+      Dd prod = two_prod(e, la.hi);
+      prod.lo += e * la.lo;
+      prod = quick_two_sum(prod.hi, prod.lo);
+      const bool ok = x_ok & (std::fabs(prod.hi) <= 700.0);
+      special |= ok ? 0 : 1;
+      bad[i] = ok ? 0 : 1;
+      ph[i] = ok ? prod.hi : 0.0;
+      pl[i] = ok ? prod.lo : 0.0;
+    }
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) y[i] = exp_dd_pow_lane(ph[i], pl[i]);
+    if (special) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        if (bad[i]) y[i] = std::pow(xa[i], xb[i]);
+      }
+    }
+  }
+#else
   for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+#endif
+}
+
+// 64-lane expm1(x) (<= 1 ULP): region-dispatched between expm1_tiny_lane
+// (|x| < 1/16) and expm1_tab_lane (1/16 <= |x| <= 700), exact std::expm1
+// fallback outside.
+STANLI_BLOCK_NOINLINE inline void block_expm1(const double* in, double* out,
+                                              int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_expm1);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int tiny = 0, mid = 0, other = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      const bool ok = a <= kExpTabMaxAbs;
+      const bool t = a < kExpm1TinyMax;
+      tiny |= t ? 1 : 0;
+      mid |= (ok && !t) ? 1 : 0;
+      other |= ok ? 0 : 1;
+    }
+    if (!tiny && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = expm1_tab_lane(x[i]);
+    } else if (!mid && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = expm1_tiny_lane(x[i]);
+    } else {
+      if (mid) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = x[i];
+          y[i] = expm1_tab_lane(std::fabs(v) <= kExpTabMaxAbs ? v : 0.0);
+        }
+      }
+      if (tiny) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = x[i];
+          const double tv =
+              expm1_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+          y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+        }
+      }
+      if (other) {
+        for (int i = 0; i < m; ++i) {
+          if (!(std::fabs(x[i]) <= kExpTabMaxAbs)) y[i] = std::expm1(x[i]);
+        }
+      }
+    }
+  }
+}
+
+// 64-lane sinh(x) (<= 2 ULP): region-dispatched between sinh_tiny_lane
+// (|x| < 1/16) and cancellation-free sinh_tab_lane (1/16 <= |x| <= 700),
+// exact std::sinh fallback outside.
+STANLI_BLOCK_NOINLINE inline void block_sinh(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_sinh);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int tiny = 0, mid = 0, other = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      const bool ok = a <= kExpTabMaxAbs;
+      const bool t = a < kExpm1TinyMax;
+      tiny |= t ? 1 : 0;
+      mid |= (ok && !t) ? 1 : 0;
+      other |= ok ? 0 : 1;
+    }
+    if (!tiny && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = sinh_tab_lane(x[i]);
+    } else if (!mid && !other) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = sinh_tiny_lane(x[i]);
+    } else {
+      if (mid) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = x[i];
+          const double a = std::fabs(v);
+          y[i] = sinh_tab_lane(a <= kExpTabMaxAbs ? v : 0.0);
+        }
+      }
+      if (tiny) {
+        STANLI_LANES
+        for (int i = 0; i < m; ++i) {
+          const double v = x[i];
+          const double tv =
+              sinh_tiny_lane(std::fabs(v) < kExpm1TinyMax ? v : 0.0);
+          y[i] = std::fabs(v) < kExpm1TinyMax ? tv : y[i];
+        }
+      }
+      if (other) {
+        for (int i = 0; i < m; ++i) {
+          if (!(std::fabs(x[i]) <= kExpTabMaxAbs)) y[i] = std::sinh(x[i]);
+        }
+      }
+    }
+  }
+}
+
+// 64-lane cosh(x) (<= 1 ULP): 0.5 * (e + 1 / e) for |x| <= 700, exact
+// std::cosh fallback outside.
+STANLI_BLOCK_NOINLINE inline void block_cosh(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_cosh);
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool ok = std::fabs(v) <= kExpTabMaxAbs;
+    special |= ok ? 0 : 1;
+    out[i] = cosh_tab_lane(ok ? v : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= kExpTabMaxAbs)) out[i] = std::cosh(in[i]);
+    }
+  }
+}
+
+// 64-lane tanh(x) (<= 3 ULP): region-dispatched between tanh_tiny_lane
+// (|x| < 1/16) and tanh_tab_lane (|x| >= 1/16, including +-Inf -> +-1.0);
+// NaN passes through unchanged.
+STANLI_BLOCK_NOINLINE inline void block_tanh(const double* in, double* out,
+                                             int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_tanh);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    int tiny = 0, mid = 0, nan_flag = 0;
+    for (int i = 0; i < m; ++i) {
+      const double a = std::fabs(x[i]);
+      tiny |= (a < kExpm1TinyMax) ? 1 : 0;
+      mid |= (a >= kExpm1TinyMax) ? 1 : 0;
+      nan_flag |= (a == a) ? 0 : 1;
+    }
+    if (!tiny && !nan_flag) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tanh_tab_lane(x[i]);
+    } else if (!mid && !nan_flag) {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) y[i] = tanh_tiny_lane(x[i]);
+    } else {
+      STANLI_LANES
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        const double a = std::fabs(v);
+        const double rv = a < kExpm1TinyMax ? tanh_tiny_lane(v)
+                                            : tanh_tab_lane(a == a ? v : 0.0);
+        y[i] = (a == a) ? rv : v;
+      }
+    }
+  }
+}
+
+// The slope of tanh's pullback over a block's lanes: sech(x)^2 = 1/cosh(x)^2,
+// computed as (2e / (1 + e^2))^2 with e = exp_tab(-|x|) for |x| <= 350 and
+// exact 1 / (cosh(x) * cosh(x)) outside.
+STANLI_BLOCK_NOINLINE inline void block_tanh_slope(const double* in,
+                                                   double* out,
+                                                   int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_tanh_slope);
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double v = in[i];
+    const bool ok = std::fabs(v) <= 350.0;
+    special |= ok ? 0 : 1;
+    out[i] = tanh_slope_lane(ok ? v : 0.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      if (!(std::fabs(in[i]) <= 350.0)) {
+        const double ch = std::cosh(in[i]);
+        out[i] = 1.0 / (ch * ch);
+      }
+    }
+  }
 }
 
 // lgamma(k) for k = 1..kLgammaIntTableN - 1 as stan::math::lgamma computes
