@@ -1,26 +1,26 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/build/bench_grad",
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-pr925-precran-v044/build/bench_grad",
       "build_timeout": 900,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/cmdstan",
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-pr925-precran-v044/deps/cmdstan",
       "corpus": "all",
       "filter": "",
       "gradient_timeout": 60,
       "measure_ms": 40,
-      "models": "arma11,ch09_m9_2,log10earn_height,logearn_height",
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/posteriordb",
+      "models": "arma11,logearn_height,sesame_one_pred_a",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-pr925-precran-v044/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-pr925-precran-v044/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-release-v0410/deps/stanc3/embed/7a14a0f41bb72f6e/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanrt/deps/stanc3/embed/4d43b24b84384946/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "ef45e05098c9a1498a4278c126e90811f45bde3351c627d175711e448d87f26a",
+      "bench": "bd66f3172797522b520d92a5bfd1dfbcc21b2de71e7c2bcbecaab62383d1ac19",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "stanli_compile": "c7f0fc46aec8373ac29d5a832461e9b4bc2d9d9c26d181688ca938860be3da3c"
+      "stanli_compile": "5c59d40308c228343d60f5171b770315a6ee48dd1e4f217b38dd23689fe7cc85"
     },
     "inputs": {
       "arma11": {
@@ -32,24 +32,6 @@
         "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
         "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
       },
-      "ch09_m9_2": {
-        "collection": "rethinking",
-        "data": "37bbcebbd4b6fce32ec82aacc707bab838ce294a276f148ea51318e8661355e6",
-        "gradient_count": 46703,
-        "point_source": "reference_run",
-        "points_sha256": "181e5ea03f7bb35261b1ccb9b6cc68ec48479d8afee8841906d45869e51ff78d",
-        "reference_sha256": "aa46fd6f38f96866f6bf0b9e3a3fd6edbcf5e905cbb0c524021061d4c093a499",
-        "stan": "8807c3028c508aeb12decd2dc7b58a8a60a831534abf4d0f63bfdc924eca4bd8"
-      },
-      "log10earn_height": {
-        "collection": "posteriordb",
-        "data": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
-        "gradient_count": 142544,
-        "point_source": "reference_run",
-        "points_sha256": "f76db82fe8ff6f0bb56ad8295ac1cc681c09506c638bb07b05879e677e3a0d3a",
-        "reference_sha256": "e69861586bdc2337f5ca13386adb2886c3b737e8619295bcc579fc424a753bda",
-        "stan": "69df8e51be53f4e4ac8a2756927a3b7dc2ca61cbaf4c6a65d790298287a049c2"
-      },
       "logearn_height": {
         "collection": "posteriordb",
         "data": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
@@ -58,6 +40,15 @@
         "points_sha256": "956e30119a0a358891289962cc4c83e0f87a84d0e5e6fb3b3b8d32cfa3cfd6dd",
         "reference_sha256": "37ff3201f1ada8d5d59da0f505b03e6f6defbf72793748ec9f97694082e05e31",
         "stan": "2eca5eaba6ba31d6964eec624e819d84f7ba0a06a0289920b2276d933a31d64e"
+      },
+      "sesame_one_pred_a": {
+        "collection": "posteriordb",
+        "data": "66f163f15d329a745161bc12b50c0c92964436de01f87a786e6e7a6bb6366262",
+        "gradient_count": 15535,
+        "point_source": "reference_run",
+        "points_sha256": "718aaf17494278164932475a9c31a2ef450bca4a47547bb2360e2c670afce319",
+        "reference_sha256": "94c4b36db795d7935df167eaa1bc05c6df6254122f30d325a1a29ba12219bf27",
+        "stan": "8fa82cd7e6c4d1f23db8de2cd0f8a5eb6efedc8369ddccc5e4f3476a61d6fc73"
       }
     },
     "machine": {
@@ -79,17 +70,17 @@
       "warmup": 1000
     },
     "sources": {
-      "harnesses/corpus_bench.py": "d8910d55aba28df27147a4f0c17772923f4ad0936c0d8cc1e6353b1c92e49bed",
+      "harnesses/corpus_bench.py": "1984a4341034bbfd96d1411a8b7353b8e52b612b369ff83c45e98269d1bc49d0",
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
-      "tools/bench_grad.cpp": "588d15f086b37b07b5617534385c05630177fdf8bbb26815b74edb7ee4b2098b",
+      "tools/bench_grad.cpp": "df640511dfb1c58985ba6736362e86eff63658f994c6e3706c1e3f0f19b4b286",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
       "tools/cmdstan_ref.py": "7201b28ffbb40a2b18669646e852e0b4741adb84e0ba31b11f033536724a9658",
       "tools/corpus_inventory.py": "5e100d7fb0310a19ec3cc686ae691d9834cf30b259124522e47a509dfec41205",
       "tools/numerical_gates.py": "0703ed8f88d065a1cfc791a80891981ef3fe18d126ac2a98f67888abd6a80e6a",
-      "tools/verify_refs.py": "a780901f23b70cfacad57b51e679af6669439db0796ba5f2021625653bbc8afb"
+      "tools/verify_refs.py": "38b6def005dcdecf5c30363b4027614da1cb41ab035f4877547937b93239530b"
     },
     "stanli_source": {
-      "head": "c13de909602f862893d3858e2c5057b0fa3b7caf",
+      "head": "588f6964e727af12d82445b38b80bb2d53f80a07",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -145,6 +136,6 @@
       }
     }
   },
-  "run_id": "9d8c5d6500cfcd9d",
-  "started_utc": "2026-12-20T17:27:48Z"
+  "run_id": "9e3a59b1378b7bfb",
+  "started_utc": "2026-12-21T15:53:34Z"
 }
