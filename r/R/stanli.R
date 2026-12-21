@@ -294,29 +294,38 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
-  if (seed_omitted) {
-    has_r_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-    old_r_seed <- if (has_r_seed) {
-      get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-    }
-    initial_seed <- resolve_run_seed(NULL)
-  } else {
-    initial_seed <- seed
+  build <- function(s) {
+    with_commit_note(build_model(
+      mir, data_json, s,
+      model_name = if (is.null(file)) "stanli_model" else
+        tools::file_path_sans_ext(basename(file)),
+      model_code = if (is.null(code)) character(0) else code,
+      threads_per_chain = threads_per_chain,
+      allow_interpreter = allow_interpreter,
+      parallel_blas = parallel_blas))
   }
-  model <- with_commit_note(build_model(
-    mir, data_json, initial_seed,
-    model_name = if (is.null(file)) "stanli_model" else
-      tools::file_path_sans_ext(basename(file)),
-    model_code = if (is.null(code)) character(0) else code,
-    threads_per_chain = threads_per_chain,
-    allow_interpreter = allow_interpreter,
-    parallel_blas = parallel_blas))
-  if (seed_omitted && !.Call("stanli_r_transformed_data_rng", model$ptr)) {
-    if (has_r_seed) {
-      assign(".Random.seed", old_r_seed, envir = .GlobalEnv)
-    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
-      rm(".Random.seed", envir = .GlobalEnv)
+  if (seed_omitted) {
+    # Probe with seed 0 first so deterministic models never read or touch
+    # .Random.seed. Discard probe output if transformed data turns out to draw
+    # from the RNG, then rebuild with a seed drawn from R's RNG.
+    probe_err <- NULL
+    probe_out <- utils::capture.output(
+      model <- tryCatch(build(0L), error = function(e) {
+        probe_err <<- e
+        NULL
+      })
+    )
+    if (!is.null(probe_err)) {
+      if (length(probe_out)) cat(probe_out, sep = "\n")
+      stop(probe_err)
     }
+    if (.Call("stanli_r_transformed_data_rng", model$ptr)) {
+      model <- build(resolve_run_seed(NULL))
+    } else if (length(probe_out)) {
+      cat(probe_out, sep = "\n")
+    }
+  } else {
+    model <- build(seed)
   }
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
@@ -1362,7 +1371,9 @@ summary.stanli_fit <- function(object, ...) {
 #'
 #' @param fit A `stanli_fit` from NUTS. The other algorithms have no chains
 #'   to diagnose.
-#' @return The report, invisibly, after printing it.
+#' @return A character string of class `"stanli_diagnose"` containing the
+#'   report. Printing it displays the report; it can also be inspected or
+#'   searched directly as text.
 #' @examples
 #' if (stanli_available()) {
 #'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
@@ -1381,8 +1392,13 @@ stanli_diagnose <- function(fit) {
   d <- dim(draws)
   txt <- .Call("stanli_r_diagnose", draws, as.integer(c(d[2], d[1], d[3])),
                fit$columns, sampler, as.integer(fit$max_depth))
-  cat(txt)
-  invisible(txt)
+  structure(txt, class = "stanli_diagnose")
+}
+
+#' @export
+print.stanli_diagnose <- function(x, ...) {
+  cat(x)
+  invisible(x)
 }
 
 #' Find a posterior mode or a penalized maximum likelihood by L-BFGS

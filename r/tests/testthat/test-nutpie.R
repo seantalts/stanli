@@ -187,7 +187,7 @@ test_that("a nutpie fit works with the stanli consumers", {
   s <- summary(fit)
   expect_identical(s$variable, fit$columns)
   expect_true(all(is.finite(s$rhat)))
-  out <- capture.output(stanli_diagnose(fit))
+  out <- capture.output(print(stanli_diagnose(fit)))
   expect_true(length(out) > 0L)
   draws <- stanli:::as_draws_array(fit)
   expect_identical(unname(dim(draws)), c(100L, 2L, length(fit$columns)))

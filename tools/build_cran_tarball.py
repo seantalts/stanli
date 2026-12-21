@@ -533,6 +533,15 @@ COPYRIGHT_FIELD = ("See the file inst/COPYRIGHTS for the copyright holders "
                    "RapidJSON, SUNDIALS, walnutpie and FDLIBM-derived code.")
 
 
+def apply_description_rewrites(text: str, source: str) -> str:
+    for old, new in DESCRIPTION_REWRITES:
+        if old not in text:
+            raise PackagingError(f"{source} no longer says "
+                                 f"{old!r}; update DESCRIPTION_REWRITES")
+        text = text.replace(old, new)
+    return text
+
+
 def cran_description(text: str) -> str:
     """The staged DESCRIPTION: r/DESCRIPTION plus what compiling the runtime
     from source needs."""
@@ -542,12 +551,8 @@ def cran_description(text: str) -> str:
         raise PackagingError("r/DESCRIPTION's Description must say how "
                              f"inst/js/stanc.js is built ({DESCRIPTION_PROVENANCE})")
 
-    text = " ".join(description.split())
-    for old, new in DESCRIPTION_REWRITES:
-        if old not in text:
-            raise PackagingError("r/DESCRIPTION's Description no longer says "
-                                 f"{old!r}; update DESCRIPTION_REWRITES")
-        text = text.replace(old, new)
+    text = apply_description_rewrites(" ".join(description.split()),
+                                      "r/DESCRIPTION's Description")
     _set_field(fields, "Description", "\n".join(textwrap.wrap(
         text, width=80, initial_indent=" " * len("Description: "),
         subsequent_indent="    ")).lstrip())
@@ -589,6 +594,35 @@ def cran_description(text: str) -> str:
     _set_field(fields, "SystemRequirements",
                "C++20" if not requirements else requirements + ", C++20")
     return write_dcf(fields)
+
+
+def cran_package_rd(text: str) -> str:
+    """The staged man/stanli-package.Rd with DESCRIPTION_REWRITES applied."""
+    marker = "\\description{"
+    start = text.find(marker)
+    if start < 0:
+        raise PackagingError("r/man/stanli-package.Rd has no \\description{}")
+    body_start = start + len(marker)
+    depth = 1
+    pos = body_start
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "\\":
+            pos += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        raise PackagingError(
+            "r/man/stanli-package.Rd has an unclosed \\description{}")
+    body_end = pos - 1
+    body = " ".join(text[body_start:body_end].split())
+    rewritten = apply_description_rewrites(
+        body, "r/man/stanli-package.Rd's \\description{}")
+    return text[:body_start] + "\n" + rewritten + "\n" + text[body_end:]
 
 
 def git_files(repo: pathlib.Path, path: str) -> list[str]:
@@ -715,6 +749,9 @@ def stage(repo: pathlib.Path, pkg: pathlib.Path, toolchain: RToolchain,
 
     (pkg / "DESCRIPTION").write_text(
         cran_description((repo / "r/DESCRIPTION").read_text()))
+    package_rd = pkg / "man/stanli-package.Rd"
+    package_rd.write_text(
+        cran_package_rd((repo / "r/man/stanli-package.Rd").read_text()))
     namespace = (pkg / "NAMESPACE").read_text()
     namespace += NAMESPACE_IMPORTS
     (pkg / "NAMESPACE").write_text(namespace)
@@ -825,6 +862,11 @@ def check_tarball(tarball: pathlib.Path, repo: pathlib.Path | None,
                 tar.extractall(work, filter="data")
             else:
                 tar.extractall(work)
+            for rel_doc in ("DESCRIPTION", "man/stanli-package.Rd"):
+                doc_text = " ".join((work / "stanli" / rel_doc).read_text().split())
+                for stale in ("downloaded on first use", "minutes a C++"):
+                    if stale in doc_text:
+                        problems.append(f"{rel_doc} still contains {stale!r}")
             src = work / "stanli" / "src"
             for name in ("Makevars.in", "Makevars.win"):
                 problems += [f"src/{name}: {p}" for p in

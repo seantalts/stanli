@@ -64,7 +64,7 @@ test_that("sample_model pars inclusion matches unfiltered draws bit-for-bit", {
   expect_identical(meta$stan_variables, c("lp__", "alpha", "beta"))
   expect_identical(meta$stan_variable_sizes,
                    list(lp__ = 1L, alpha = 1L, beta = 3L))
-  diag_txt <- capture.output(stanli_diagnose(sub_base))
+  diag_txt <- capture.output(print(stanli_diagnose(sub_base)))
   expect_true(length(diag_txt) > 0L)
 
   # Boundary shapes: chains = 1, samples = 1

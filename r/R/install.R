@@ -22,7 +22,7 @@
 # and a default of "latest" would silently pair a pinned binding with a runtime
 # that has moved. The release workflow asserts this equals the tag being cut,
 # so bumping one without the other fails there rather than at a user's install.
-stanli_runtime_release <- "v0.44.0"
+stanli_runtime_release <- "v0.44.1"
 
 runtime_filename <- function() {
   switch(Sys.info()[["sysname"]],
@@ -93,10 +93,7 @@ builtin_runtime <- function() isTRUE(.Call("stanli_bridge_info")$builtin)
 #' when `STANLI_RUNTIME` names a runtime file, a new R session loads that file
 #' instead. Other builds have no built-in runtime and always load a file.
 #'
-#' The runtime is chosen once per session, when the package loads. When the
-#' built-in runtime is in use, attaching the package at an interactive prompt
-#' prints a note about [stanli_install()] once per session;
-#' `options(stanli.quiet_runtime_hint = TRUE)` hides it.
+#' The runtime is chosen once per session, when the package loads.
 #'
 #' @return A list with
 #'   * `available`: whether a runtime is loaded (`mode != "none"`).
@@ -133,8 +130,9 @@ stanli_runtime_info <- function() {
 
 #' Download the stanli runtime
 #'
-#' Fetches the prebuilt runtime for this platform into the user cache
-#' directory. This is a one-time step for each release. The download is a
+#' Optionally fetches the standalone prebuilt runtime for this platform into
+#' the user cache directory. Not needed for CRAN or R-universe installations,
+#' which already compile the runtime into the package. The download is a
 #' compressed archive of about 7 to 9 MB, which unpacks to a library of
 #' about 17 to 23 MB, depending on the platform.
 #'
@@ -466,23 +464,6 @@ load_runtime <- function(path = stanli_runtime_path()) {
   invisible(TRUE)
 }
 
-# When the package is attached at an interactive prompt and uses the built-in
-# runtime, once per session, so that scripts and R CMD check never see it.
-runtime_hint <- function(interactive = base::interactive(),
-                         mode = .Call("stanli_bridge_info")$mode) {
-  if (!interactive || !identical(mode, "builtin") ||
-      isTRUE(native_state$hinted) ||
-      isTRUE(getOption("stanli.quiet_runtime_hint")))
-    return(invisible(FALSE))
-  native_state$hinted <- TRUE
-  packageStartupMessage(
-    "stanli is using the runtime built into the package. ",
-    "stanli_install() downloads the prebuilt runtime, which is used from the ",
-    "next session on. Set options(stanli.quiet_runtime_hint = TRUE) to hide ",
-    "this note.")
-  invisible(TRUE)
-}
-
 .onLoad <- function(libname, pkgname) {
   register_ecosystem_methods()
   register_stanfit_hook()
@@ -491,10 +472,6 @@ runtime_hint <- function(interactive = base::interactive(),
   # calls into the runtime without loading it first.
   p <- stanli_runtime_path()
   if (file.exists(p) || builtin_runtime()) try(load_runtime(p), silent = TRUE)
-}
-
-.onAttach <- function(libname, pkgname) {
-  runtime_hint()
 }
 
 #' @keywords internal

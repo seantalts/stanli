@@ -102,6 +102,18 @@ test_that("stanli_model(seed = NULL) touches .Random.seed only when transformed 
   expect_false(identical(m_rng1$seed, m_rng3$seed))
   expect_false(identical(log_prob_grad(m_rng1, 0.5)$lp,
                          log_prob_grad(m_rng3, 0.5)$lp))
+
+  # Transformed data with both print() and RNG prints only once on seed = NULL
+  rng_print_code <- "
+    transformed data {
+      real shift = normal_rng(0, 1);
+      print(\"td_shift=\", shift);
+    }
+    parameters { real x; }
+    model { x ~ normal(shift, 1); }"
+  printed <- capture.output(m_rp <- stanli_model(code = rng_print_code))
+  expect_length(printed, 1L)
+  expect_match(printed, "^td_shift=")
 })
 
 test_that("explicit seed leaves .Random.seed untouched across native functions", {

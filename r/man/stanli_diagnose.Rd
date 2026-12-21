@@ -11,7 +11,9 @@ stanli_diagnose(fit)
 to diagnose.}
 }
 \value{
-The report, invisibly, after printing it.
+A character string of class `"stanli_diagnose"` containing the
+  report. Printing it displays the report; it can also be inspected or
+  searched directly as text.
 }
 \description{
 Divergent transitions, treedepth saturation, E-BFMI, R-hat and

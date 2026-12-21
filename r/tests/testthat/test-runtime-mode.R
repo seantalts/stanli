@@ -34,23 +34,6 @@ test_that("a build with a built-in runtime uses it when no file is found", {
   expect_identical(stanli_runtime_info()$mode, "builtin")
 })
 
-test_that("the runtime hint shows once, only at an interactive prompt", {
-  state <- stanli:::native_state
-  old <- state$hinted
-  on.exit(state$hinted <- old, add = TRUE)
-  state$hinted <- NULL
-  hint <- function(interactive = TRUE, mode = "builtin")
-    stanli:::runtime_hint(interactive = interactive, mode = mode)
-  expect_false(hint(interactive = FALSE))
-  expect_false(hint(mode = "external"))
-  old_options <- options(stanli.quiet_runtime_hint = TRUE)
-  expect_false(hint())
-  options(old_options)
-  expect_message(expect_true(hint()), "stanli_install\\(\\)",
-                 class = "packageStartupMessage")
-  expect_false(hint())
-})
-
 # A runtime file that does not load falls back to the built-in runtime with a
 # warning, and is an error when there is no built-in runtime.
 test_that("a runtime file that does not load is reported", {
