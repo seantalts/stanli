@@ -4513,6 +4513,64 @@ void check_serial_direct_and_comp_scatter() {
   }
 }
 
+void check_cran_limit_cores_parfor_cap() {
+#ifdef STAN_THREADS
+  const char* prev = std::getenv("_R_CHECK_LIMIT_CORES_");
+  const std::string saved = prev ? prev : "";
+  const bool had_prev = prev != nullptr;
+  test_setenv("_R_CHECK_LIMIT_CORES_", "true");
+
+  ParForTeam t1(4);
+  ParForTeam t2(4);
+  expect_true("ParForTeam capped to <= 2 under _R_CHECK_LIMIT_CORES_",
+              t1.threads() <= 2 && t2.threads() <= 2);
+
+  std::atomic<int> active_workers{0};
+  std::atomic<int> peak_workers{0};
+  std::atomic<int> sum1{0};
+  std::atomic<int> sum2{0};
+  struct WorkState {
+    std::thread::id caller;
+    std::atomic<int>* active_workers;
+    std::atomic<int>* peak_workers;
+    std::atomic<int>* sum;
+  };
+  auto run_chunk = [](void* raw, size_t i) {
+    auto* st = static_cast<WorkState*>(raw);
+    if (std::this_thread::get_id() != st->caller) {
+      const int cur = st->active_workers->fetch_add(1) + 1;
+      int p = st->peak_workers->load();
+      while (cur > p && !st->peak_workers->compare_exchange_weak(p, cur)) {
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      st->active_workers->fetch_sub(1);
+    } else {
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    st->sum->fetch_add((int)i + 1);
+  };
+  auto run_team = [&](ParForTeam& team, std::atomic<int>& sum) {
+    WorkState st{std::this_thread::get_id(), &active_workers, &peak_workers,
+                 &sum};
+    for (int iter = 0; iter < 40; ++iter) team.run(8, &st, run_chunk);
+  };
+  std::thread th1(run_team, std::ref(t1), std::ref(sum1));
+  std::thread th2(run_team, std::ref(t2), std::ref(sum2));
+  th1.join();
+  th2.join();
+  expect_true("concurrent ParForTeam worker cap <= 1",
+              peak_workers.load() <= 1);
+  expect_true("concurrent ParForTeam sums match",
+              sum1.load() == 40 * 36 && sum2.load() == 40 * 36);
+
+  if (had_prev) {
+    test_setenv("_R_CHECK_LIMIT_CORES_", saved.c_str());
+  } else {
+    test_unsetenv("_R_CHECK_LIMIT_CORES_");
+  }
+#endif
+}
+
 int main() {
   check_analysis();
   check_bit_exact_parity(3);
@@ -4542,5 +4600,6 @@ int main() {
   check_segmented_nuts_bit_exact();
   check_segmented_soundness_regressions();
   check_serial_direct_and_comp_scatter();
+  check_cran_limit_cores_parfor_cap();
   return finish("test_parfor_loops");
 }

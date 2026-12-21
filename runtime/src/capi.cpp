@@ -2841,14 +2841,42 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
 
     // Chain 0 samples on the model's own executor; the rest get clones.
     // Teams outlive the clones that borrow them. Chain 0 already owns a team.
+    const bool cran_limit = stanli::cran_limit_cores();
+    const int req_threads = cran_limit
+                                ? std::min(2, std::max(1, opts->num_threads))
+                                : std::max(1, opts->num_threads);
+    const int max_workers =
+        stanli::thread_safe_build() ? std::min(n_chains, req_threads) : 1;
     std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
     std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> spare_teams;
     auto clones = stanli::clone_executors(*m->ex, n_chains - 1);
+    // Chain 0's own context comes back when the run ends.
+    struct RestoreContext {
+      stanli::Executor& ex;
+      stanli::ReduceExecutionContext* context;
+      bool active = false;
+      ~RestoreContext() {
+        if (active) ex.set_reduce_context(context);
+      }
+    } restore_context{*m->ex, m->reduce_team.get()};
     if (m->wants_team()) {
+      const int chain_team_threads =
+          cran_limit
+              ? (max_workers >= 2 ? 1 : std::min(2, m->threads_per_chain))
+              : m->threads_per_chain;
+      if (cran_limit && max_workers >= 2 && m->reduce_team != nullptr) {
+        restore_context.active = true;
+        m->ex->set_reduce_context(nullptr);
+      }
       for (auto& clone : clones) {
-        reduce_teams.push_back(std::make_unique<stanli::ReduceExecutionContext>(
-            m->threads_per_chain));
-        clone->set_reduce_context(reduce_teams.back().get());
+        if (chain_team_threads > 1) {
+          reduce_teams.push_back(
+              std::make_unique<stanli::ReduceExecutionContext>(
+                  chain_team_threads));
+          clone->set_reduce_context(reduce_teams.back().get());
+        } else {
+          clone->set_reduce_context(nullptr);
+        }
       }
     }
     std::vector<stanli::Executor*> execs;
@@ -2858,26 +2886,13 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     // cores free, each chain gets a context whose team only outlined loops
     // use, and only once a loop measures as long (parfor_loop.hpp). A model
     // without such a loop, STAN_NUM_THREADS in the environment, or a build
-    // without threads gets nothing. Chain 0's own context comes back when
-    // the run ends.
-    struct RestoreContext {
-      stanli::Executor& ex;
-      stanli::ReduceExecutionContext* context;
-      bool active = false;
-      ~RestoreContext() {
-        if (active) ex.set_reduce_context(context);
-      }
-    } restore_context{*m->ex, m->reduce_team.get()};
+    // without threads gets nothing.
     if (m->threads_auto && m->parfor_count > 0 &&
         !stanli::stan_num_threads_pinned()) {
       // The chains of other sampling calls that run now count too; each
       // team also shares the cores with every chain that runs when it
       // dispatches (row_threads).
-      const int concurrent =
-          (stanli::thread_safe_build()
-               ? std::min(n_chains, std::max(1, opts->num_threads))
-               : 1) +
-          stanli::running_chains();
+      const int concurrent = max_workers + stanli::running_chains();
       const int spare = stanli_auto_threads_per_chain(concurrent);
       if (spare > 1) {
         // Every context exists before any executor borrows one, and the
@@ -2915,10 +2930,6 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     std::vector<stanli::Executor*> wa_pool;
     // Only as many write_array executors as concurrent worker threads can run
     // at once, bounded by the 1 GiB copy budget when sharing is not forced.
-    const int max_workers =
-        stanli::thread_safe_build()
-            ? std::min(n_chains, std::max(1, opts->num_threads))
-            : 1;
     const bool share_wa =
         m->wa_ex && stanli::share_across_chains(*m->wa_ex, max_workers);
     int wa_pool_size = 0;
@@ -3000,9 +3011,8 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
       };
 
     std::vector<stanli::ChainResult> res = stanli::run_nuts_chains(
-        execs, cfg, opts->num_threads, progress_observer, refresh, poll_fn,
-        writer, opts->inits, mo.inv_metric,
-        resumes.empty() ? nullptr : resumes.data());
+        execs, cfg, req_threads, progress_observer, refresh, poll_fn, writer,
+        opts->inits, mo.inv_metric, resumes.empty() ? nullptr : resumes.data());
 
     int failed = 0;
     std::string first_error;
