@@ -53,7 +53,7 @@ if $cxx $cxxstd -ffp-contract=off $cxxpicflags $cxxflags -S \
   fi
 fi
 rm -rf conftest.dir
-libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R` || exit 1
+libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R "$machine"` || exit 1
 # GNU ld holds the symbol tables of every input file in memory while it
 # links. With the debug information from R's -g, that made the link the
 # largest step of the install on Linux: 3.5 GiB with GCC 13.3 and Eigen 3.4,

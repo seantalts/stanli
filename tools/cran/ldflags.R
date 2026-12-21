@@ -13,20 +13,105 @@
 # quoted and may contain spaces. On Windows, src/Makevars.win runs this in
 # backticks, where the shell would keep quotes literally, so a path is
 # printed unquoted in its short form, which has no spaces.
+#
+# When cross-compiling for Emscripten (webR), R runs on the host OS, so
+# configure passes the compiler's target triple as the first argument. On
+# Emscripten, only a WebAssembly or LLVM bitcode archive may be passed to
+# wasm-ld; a host ELF/Mach-O libStanHeaders.a fails the link.
+args <- commandArgs(trailingOnly = TRUE)
+target <- if (length(args) >= 1L && nzchar(args[[1L]])) {
+  args[[1L]]
+} else {
+  R.version[["os"]]
+}
+emscripten <- grepl("emscripten", target, fixed = TRUE)
 windows <- .Platform[["OS.type"]] == "windows"
 arch <- .Platform[["r_arch"]]
 build_path <- function(path) {
   if (windows) chartr("\\", "/", utils::shortPathName(path)) else shQuote(path)
 }
-lib <- ""
-if (nzchar(arch)) {
-  lib <- system.file("lib", arch, "libStanHeaders.a", package = "StanHeaders")
+is_wasm_archive <- function(path) {
+  con <- tryCatch(file(path, "rb"), error = function(e) NULL)
+  if (is.null(con)) return(FALSE)
+  on.exit(close(con), add = TRUE)
+  magic <- readBin(con, "raw", n = 8L)
+  if (!identical(magic, charToRaw("!<arch>\n"))) return(FALSE)
+  pos <- 8
+  wasm_magic <- as.raw(c(0x00, 0x61, 0x73, 0x6d))
+  bc_magic <- as.raw(c(0x42, 0x43, 0xc0, 0xde))
+  bc_wrap_magic <- as.raw(c(0xde, 0xc0, 0x17, 0x0b))
+  repeat {
+    seek(con, where = pos, origin = "start")
+    hdr <- readBin(con, "raw", n = 60L)
+    if (length(hdr) < 60L) return(FALSE)
+    name <- trimws(rawToChar(hdr[1L:16L]))
+    size <- suppressWarnings(as.numeric(trimws(rawToChar(hdr[49L:58L]))))
+    if (is.na(size) || size < 0) return(FALSE)
+    body_offset <- pos + 60
+    ext_len <- 0
+    if (startsWith(name, "#1/")) {
+      ext_len <- suppressWarnings(as.numeric(substring(name, 4L)))
+      if (is.na(ext_len) || ext_len < 0 || ext_len > size) return(FALSE)
+      if (ext_len > 0) {
+        ext_raw <- readBin(con, "raw", n = as.integer(ext_len))
+        if (length(ext_raw) < ext_len) return(FALSE)
+        nul <- which(ext_raw == as.raw(0L))
+        if (length(nul)) ext_raw <- ext_raw[seq_len(nul[[1L]] - 1L)]
+        name <- rawToChar(ext_raw)
+      }
+      body_offset <- body_offset + ext_len
+    }
+    if (!(name %in% c("/", "//", "/SYM64/", "__.SYMDEF", "__.SYMDEF SORTED"))) {
+      if (size - ext_len < 4) return(FALSE)
+      seek(con, where = body_offset, origin = "start")
+      obj_magic <- readBin(con, "raw", n = 4L)
+      return(identical(obj_magic, wasm_magic) ||
+               identical(obj_magic, bc_magic) ||
+               identical(obj_magic, bc_wrap_magic))
+    }
+    pos <- pos + 60 + size + (size %% 2)
+  }
 }
-if (!nzchar(lib)) {
-  lib <- system.file("lib", "libStanHeaders.a", package = "StanHeaders")
+stan_headers_candidates <- function() {
+  paths <- character()
+  if (emscripten) {
+    webr_root <- Sys.getenv("WEBR_ROOT", "")
+    if (nzchar(webr_root)) {
+      paths <- c(
+        paths,
+        file.path(webr_root, "wasm", "lib", "libStanHeaders.a"),
+        Sys.glob(file.path(webr_root, "wasm", "R-*", "lib", "R", "library",
+                           "StanHeaders", "lib", "libStanHeaders.a"))
+      )
+    }
+    lib_dirs <- .libPaths()
+    if (nzchar(arch)) {
+      paths <- c(paths, file.path(lib_dirs, "StanHeaders", "lib", arch,
+                                  "libStanHeaders.a"))
+    }
+    paths <- c(paths, file.path(lib_dirs, "StanHeaders", "lib",
+                                "libStanHeaders.a"))
+  } else {
+    if (nzchar(arch)) {
+      paths <- c(paths, system.file("lib", arch, "libStanHeaders.a",
+                                    package = "StanHeaders"))
+    }
+    paths <- c(paths, system.file("lib", "libStanHeaders.a",
+                                  package = "StanHeaders"))
+  }
+  unique(paths[nzchar(paths) & file_test("-f", paths)])
 }
-if (nzchar(lib)) {
-  cat(build_path(lib), "")
+candidates <- stan_headers_candidates()
+if (emscripten) {
+  wasm_libs <- Filter(is_wasm_archive, candidates)
+  if (length(wasm_libs) > 0L) {
+    cat(build_path(wasm_libs[[1L]]), "")
+  } else {
+    message("stanli: no WebAssembly libStanHeaders.a found; omitting ",
+            "host archive for Emscripten side-module link")
+  }
+} else if (length(candidates) > 0L) {
+  cat(build_path(candidates[[1L]]), "")
 } else if (windows && nzchar(dll <- system.file("libs", arch, "StanHeaders.dll",
                                                 package = "StanHeaders"))) {
   cat(paste0("-L", build_path(dirname(dll))), "-lStanHeaders ")
@@ -38,6 +123,6 @@ if (nzchar(lib)) {
 # local = FALSE, and NAMESPACE imports RcppParallel, so TBB's symbols are
 # global before R loads stanli.so. Emscripten (webR) builds single-threaded
 # without TBB (configure undefines STAN_THREADS).
-if (!grepl("emscripten", R.version[["os"]], fixed = TRUE)) {
+if (!emscripten) {
   RcppParallel::RcppParallelLibs()
 }
