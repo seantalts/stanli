@@ -1,7 +1,7 @@
 Package: stanli
 Type: Package
 Title: Stan Language Interpreter
-Version: 0.44.0
+Version: 0.44.1
 Authors@R: person("Sean", "Talts", email = "sean.talts@gmail.com",
                   role = c("aut", "cre"))
 Description: Compile and sample 'Stan' models without a C++ toolchain.
@@ -11,7 +11,7 @@ Description: Compile and sample 'Stan' models without a C++ toolchain.
     once on a bytecode virtual machine; a just-in-time compiler turns the
     model into native machine code in the background, and chains switch
     to it mid-run with identical finite results. Preparing a model takes
-    milliseconds rather than the minutes a C++ build needs. Provides the
+    milliseconds instead of waiting for a C++ build. Provides the
     No-U-Turn sampler with 'CmdStan' adaptation and its diagnostics
     (rank-normalized split R-hat, bulk and tail effective sample size,
     E-BFMI), L-BFGS optimization, Laplace approximation, variational

@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.44.1
+
+`0.44.1` addresses four CRAN submission policy items in the R package and its
+source-tarball staging script:
+
+- **Description & package help wording:** Replaced `"minutes a C++ build needs"`
+  with `"waiting for a C++ build"` in `r/DESCRIPTION` and
+  `r/man/stanli-package.Rd`, applied `DESCRIPTION_REWRITES` to the staged CRAN
+  tarball's `man/stanli-package.Rd` (removing the stale `"downloaded on first
+  use"` sentence), and added a `--check` assertion in
+  `tools/build_cran_tarball.py` guarding against both phrases in the staged
+  `DESCRIPTION` and `man/stanli-package.Rd`.
+- **Removed `.onAttach` runtime hint:** Removed `.onAttach()`,
+  `runtime_hint()`, and stale `stanli.quiet_runtime_hint` documentation from
+  `r/R/install.R` and `r/man/stanli_runtime_info.Rd`, and clarified
+  `stanli_install()` as optional for CRAN and R-universe builds.
+- **`stanli_diagnose()` S3 print method:** Changed `stanli_diagnose()` to
+  return a character string of class `"stanli_diagnose"` instead of calling
+  `cat()` directly, with an exported `print.stanli_diagnose()` method so
+  non-interactive callers receive zero console output while interactive use
+  prints identically.
+- **No `.GlobalEnv` `.Random.seed` writes in `stanli_model()`:** Replaced the
+  `assign()`/`rm()` save-and-restore on `.GlobalEnv` with a static MIR check
+  (`stanli_mir_has_transformed_data_rng()`, also walking transitively called
+  user-defined functions) so `stanli_model(seed = NULL)` draws from R's RNG
+  only when `transformed data` can call an RNG function, with zero
+  `.GlobalEnv` writes, zero double-building, and zero output buffering.
+
 ## 0.44.0
 
 `0.44.0` delivers a broad wave of math, linear-algebra, and `runtime/stdlib` speedups

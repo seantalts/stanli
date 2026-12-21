@@ -32,8 +32,9 @@ one installed last is used.}
 The path it was installed to, invisibly.
 }
 \description{
-Fetches the prebuilt runtime for this platform into the user cache
-directory. This is a one-time step for each release. The download is a
+Optionally fetches the standalone prebuilt runtime for this platform into
+the user cache directory. Not needed for CRAN or R-universe installations,
+which already compile the runtime into the package. The download is a
 compressed archive of about 7 to 9 MB, which unpacks to a library of
 about 17 to 23 MB, depending on the platform.
 }

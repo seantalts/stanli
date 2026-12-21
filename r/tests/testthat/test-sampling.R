@@ -427,7 +427,8 @@ sampling_output <- function(code, data, ...) {
     m <- stanli_model(code = code, data = data)
     fit <- sample_model(m, ...)
     low_ebfmi <- any(grepl("E-BFMI is below",
-                           capture.output(stanli_diagnose(fit)), fixed = TRUE))
+                           capture.output(print(stanli_diagnose(fit))),
+                           fixed = TRUE))
   })
   structure(paste(text, collapse = "\n"), low_ebfmi = low_ebfmi)
 }
@@ -591,7 +592,10 @@ test_that("summary and diagnostics read the fit's draws", {
   mu <- s[s$variable == "mu", ]
   expect_equal(mu$mean, mean(fit$draws[, , "mu"]), tolerance = 1e-12)
   expect_true(all(is.finite(s$rhat)) && all(is.finite(s$ess_bulk)))
-  txt <- capture.output(stanli_diagnose(fit))
+  expect_identical(capture.output(res <- stanli_diagnose(fit)), character(0))
+  expect_true(is.character(res))
+  expect_s3_class(res, "stanli_diagnose")
+  txt <- capture.output(print(res))
   expect_true(any(grepl("R-hat", txt)) && any(grepl("E-BFMI", txt)))
   named <- vapply(dimnames(fit$draws)[[3]], function(n)
     any(grepl(paste0(n, ")"), txt, fixed = TRUE)), logical(1))
@@ -602,7 +606,8 @@ test_that("summary and diagnostics read the fit's draws", {
   long_fit <- fit
   long_name <- paste0("param_", paste(rep("x", 70000L), collapse = ""))
   long_fit$columns <- rep(long_name, length(fit$columns))
-  long_txt <- paste(capture.output(stanli_diagnose(long_fit)), collapse = "\n")
+  long_txt <- paste(capture.output(print(stanli_diagnose(long_fit))),
+                    collapse = "\n")
   expect_true(nchar(long_txt) > 65536L)
   expect_true(grepl(long_name, long_txt, fixed = TRUE))
 
@@ -1206,8 +1211,10 @@ test_that("summary() and stanli_diagnose() exclude saved warmup draws", {
                                refresh = 0, show_messages = FALSE)
     expect_gt(fit_with_w$warmup_draws, 0L)
     expect_identical(summary(fit_with_w), summary(fit_no_w))
-    diag_no_w <- paste(capture.output(stanli_diagnose(fit_no_w)), collapse = "\n")
-    diag_with_w <- paste(capture.output(stanli_diagnose(fit_with_w)), collapse = "\n")
+    diag_no_w <- paste(capture.output(print(stanli_diagnose(fit_no_w))),
+                       collapse = "\n")
+    diag_with_w <- paste(capture.output(print(stanli_diagnose(fit_with_w))),
+                         collapse = "\n")
     expect_identical(diag_with_w, diag_no_w)
   }
 })

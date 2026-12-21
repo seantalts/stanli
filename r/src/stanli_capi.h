@@ -1555,6 +1555,11 @@ const stanli_field_layout* stanli_field_layouts(void);
  * way CmdStan does rebuilds with the run seed when this is set, and never
  * otherwise. Generated-quantities draws do not count. */
 int stanli_transformed_data_rng(const stanli_model* m);
+/* 1 if the model's transformed data (or any user function it may call) can
+ * draw from the construction seed, 0 if not, and -1 on error (with a message
+ * in err). Generated-quantities draws do not count. */
+int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
+                                        size_t err_len);
 /* The parts of the model stanli_warnings is about, one entry each: what
  * runs through the MIR interpreter and why. Owned by the model. */
 int64_t stanli_n_interpreter_fallbacks(const stanli_model* m);

@@ -294,14 +294,12 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
   }
-  if (seed_omitted) {
-    has_r_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-    old_r_seed <- if (has_r_seed) {
-      get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
-    }
-    initial_seed <- resolve_run_seed(NULL)
+  initial_seed <- if (!seed_omitted) {
+    seed
+  } else if (.Call("stanli_r_mir_has_transformed_data_rng", mir)) {
+    resolve_run_seed(NULL)
   } else {
-    initial_seed <- seed
+    0L
   }
   model <- with_commit_note(build_model(
     mir, data_json, initial_seed,
@@ -311,13 +309,6 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     threads_per_chain = threads_per_chain,
     allow_interpreter = allow_interpreter,
     parallel_blas = parallel_blas))
-  if (seed_omitted && !.Call("stanli_r_transformed_data_rng", model$ptr)) {
-    if (has_r_seed) {
-      assign(".Random.seed", old_r_seed, envir = .GlobalEnv)
-    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
-      rm(".Random.seed", envir = .GlobalEnv)
-    }
-  }
   note <- .Call("stanli_r_warnings", model$ptr)
   if (nzchar(note)) warning(note, call. = FALSE)
   model
@@ -1362,7 +1353,9 @@ summary.stanli_fit <- function(object, ...) {
 #'
 #' @param fit A `stanli_fit` from NUTS. The other algorithms have no chains
 #'   to diagnose.
-#' @return The report, invisibly, after printing it.
+#' @return A character string of class `"stanli_diagnose"` containing the
+#'   report. Printing it displays the report; it can also be inspected or
+#'   searched directly as text.
 #' @examples
 #' if (stanli_available()) {
 #'   code <- "parameters { real mu; } model { mu ~ normal(0, 1); }"
@@ -1381,8 +1374,13 @@ stanli_diagnose <- function(fit) {
   d <- dim(draws)
   txt <- .Call("stanli_r_diagnose", draws, as.integer(c(d[2], d[1], d[3])),
                fit$columns, sampler, as.integer(fit$max_depth))
-  cat(txt)
-  invisible(txt)
+  structure(txt, class = "stanli_diagnose")
+}
+
+#' @export
+print.stanli_diagnose <- function(x, ...) {
+  cat(x)
+  invisible(x)
 }
 
 #' Find a posterior mode or a penalized maximum likelihood by L-BFGS
