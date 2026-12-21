@@ -257,10 +257,6 @@
   "cause": "mir: malformed sized declaration type",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/gp_regression.stan": {
-  "cause": "unsupported function gp_dot_prod_cov",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/inv_fft.stan": {
   "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"

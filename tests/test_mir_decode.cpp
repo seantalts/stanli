@@ -1542,25 +1542,15 @@ void check_svd_shapes_and_edges() {
           "svd empty data " + shape + " returns empty tuple");
   }
 
-  // Non-finite input: matches Stan Math without crashing (both value and
-  // gradient agree with stan::math::svd).
+  // Non-finite input: returns deterministic NaN value and gradient without
+  // crashing or reading Eigen JacobiSVD's uninitialized U/V on invalid input.
   const std::vector<double> nan_vals = {
       std::numeric_limits<double>::quiet_NaN(), 1.0, 2.0, 3.0};
-  Eigen::MatrixXd a_nan(2, 2);
-  std::copy(nan_vals.begin(), nan_vals.end(), a_nan.data());
-  const Density want_nan = decomposition_reference(
-      a_nan, 0.7, [](const M& mat) { return stan::math::svd(mat); });
   const Density got_nan = run_svd("nan 2x2", 2, 2, nan_vals, true);
-  const auto same_or_both_nan = [](double a, double b) {
-    return (std::isnan(a) && std::isnan(b)) || a == b;
-  };
-  check(same_or_both_nan(got_nan.value, want_nan.value) &&
-            same_or_both_nan(got_nan.gradient, want_nan.gradient),
-        "svd with NaN entry matches Stan Math (got " +
+  check(std::isnan(got_nan.value) && std::isnan(got_nan.gradient),
+        "svd with NaN entry returns NaN value and gradient (got " +
             std::to_string(got_nan.value) + ", " +
-            std::to_string(got_nan.gradient) + "; want " +
-            std::to_string(want_nan.value) + ", " +
-            std::to_string(want_nan.gradient) + ")");
+            std::to_string(got_nan.gradient) + ")");
 }
 
 // The optimizer can turn every write of a tuple output into a literal, so
