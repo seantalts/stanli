@@ -293,6 +293,8 @@ StanLIR, JIT-compiles it to WebAssembly SIMD128 code and runs Stan Dynamic HMC,
     <input id="pfhistory" value="5"></label>
   <label class="pfinit" hidden>PF radius
     <input id="pfradius" type="number" step="any" value="2"></label>
+  <button id="share" class="plain" type="button"
+    title="Copy a shareable link containing this model and data">Share link</button>
   <button id="csv" class="plain" hidden>Download CSV</button>
   <span id="status"></span>
 </div>
@@ -319,6 +321,7 @@ StanLIR, JIT-compiles it to WebAssembly SIMD128 code and runs Stan Dynamic HMC,
 <script type="module">
 import { compile, diagnoseReport, preload, sample } from "./stanli.mjs";
 import * as GP from "./group_plots.mjs";
+import * as ShareLink from "./share_link.mjs";
 const $ = (id) => document.getElementById(id);
 
 // ---- background warm-up ----------------------------------------------------
@@ -713,6 +716,7 @@ box.onkeydown = (e) => {
 };
 
 async function choose(m, quiet) {
+  ++hashLoadSeq;
   selected = m;
   box.value = m.name;
   closeList();
@@ -752,11 +756,143 @@ async function choose(m, quiet) {
 catalogReady.then(() => {
   box.placeholder = `search ${CATALOG.length} models`;
 });
-const wanted = new URLSearchParams(location.hash.slice(1)).get("model");
-if (wanted == null) choose(CATALOG[0], true);
-else catalogReady.then(() => choose(
-    CATALOG.find((m) => m.builtin === wanted || m.name === wanted) ||
-    CATALOG[0]));
+
+// ---- shareable links -------------------------------------------------------
+// Embeds the current Stan model, data.json, and non-default sampler knobs in
+// `#s=<base64url>` so links work purely client-side with zero server state.
+let hashLoadSeq = 0;
+let shareBtnTimer = null;
+
+function readShareState() {
+  const opts = {
+    sampler: $("sampler").value,
+    chains: $("chains").value,
+    warmup: $("warmup").value,
+    samples: $("samples").value,
+    seed: $("seed").value,
+    delta: $("delta").value,
+    maxerr: $("maxerr").value,
+    initmethod: $("initmethod").value,
+    pfiterations: $("pfiterations").value,
+    pfelbodraws: $("pfelbodraws").value,
+    pfhistory: $("pfhistory").value,
+    pfradius: $("pfradius").value,
+  };
+  return {
+    code: code.value,
+    data: $("data").value,
+    name: selected ? selected.name : null,
+    opts,
+  };
+}
+
+function applyShareState(state) {
+  selected = null;
+  box.value = "";
+  closeList();
+  $("err").textContent = "";
+  setCode(state.code);
+  $("data").value = state.data;
+  const o = state.opts || ShareLink.DEFAULT_OPTS;
+  $("sampler").value = o.sampler;
+  $("chains").value = o.chains;
+  $("warmup").value = o.warmup;
+  $("samples").value = o.samples;
+  $("seed").value = o.seed;
+  $("delta").value = o.delta;
+  $("maxerr").value = o.maxerr;
+  $("initmethod").value = o.initmethod;
+  $("pfiterations").value = o.pfiterations;
+  $("pfelbodraws").value = o.pfelbodraws;
+  $("pfhistory").value = o.pfhistory;
+  $("pfradius").value = o.pfradius;
+  updateSamplerControls();
+  const origin = state.name ? ` (based on <code>${esc(state.name)}</code>)` : "";
+  $("note").innerHTML = `<b>Shared model</b>${origin} loaded from link.`;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy selection copy when clipboard permission is denied.
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+$("share").onclick = async () => {
+  const btn = $("share");
+  try {
+    const encoded = await ShareLink.encodeSharePayload(readShareState());
+    history.replaceState(null, "", encoded.hash);
+    const copied = await copyTextToClipboard(location.href);
+    const size = ShareLink.formatByteCount(encoded.encodedChars);
+    const label = copied
+        ? (encoded.warnLong ? "Copied (long link)" : "Copied link")
+        : "Link in URL bar";
+    btn.textContent = label;
+    clearTimeout(shareBtnTimer);
+    shareBtnTimer = setTimeout(() => { btn.textContent = "Share link"; }, 2500);
+    if (!$("run").disabled) {
+      const msg = copied
+          ? `shareable link copied (${size}${encoded.warnLong ? "; large data may exceed some chat limits" : ""})`
+          : `shareable link placed in address bar (${size})`;
+      $("status").textContent = msg;
+      setTimeout(() => {
+        if ($("status").textContent === msg) $("status").textContent = "";
+      }, 4000);
+    }
+  } catch (e) {
+    $("err").textContent = `could not build shareable link: ${e.message}`;
+  }
+};
+
+async function loadFromHash(initial) {
+  const seq = ++hashLoadSeq;
+  const shareParam = ShareLink.extractShareParam(location.hash);
+  if (shareParam != null) {
+    try {
+      const state = await ShareLink.decodeShareParam(shareParam);
+      if (seq !== hashLoadSeq) return;
+      applyShareState(state);
+    } catch (e) {
+      if (seq !== hashLoadSeq) return;
+      if (initial) choose(CATALOG[0], true);
+      $("err").textContent = `could not load shared link: ${e.message}`;
+    }
+    return;
+  }
+  const wanted = new URLSearchParams(location.hash.slice(1)).get("model");
+  if (wanted == null) {
+    if (initial) choose(CATALOG[0], true);
+  } else {
+    catalogReady.then(() => {
+      if (seq !== hashLoadSeq) return;
+      choose(
+          CATALOG.find((m) => m.builtin === wanted || m.name === wanted) ||
+          CATALOG[0]);
+    });
+  }
+}
+
+window.addEventListener("hashchange", () => { loadFromHash(false); });
 
 // ---- sampler selection -----------------------------------------------------
 // "Stan-dard Dynamic HMC" is what CmdStan runs by default: the NUTS
@@ -794,6 +930,7 @@ function updateSamplerControls() {
 $("sampler").onchange = updateSamplerControls;
 $("initmethod").onchange = updateSamplerControls;
 updateSamplerControls();
+loadFromHash(true);
 
 // ---- run -------------------------------------------------------------------
 // fit = {names, samples, generatedStart,
