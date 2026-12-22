@@ -939,3 +939,114 @@ test_that("mir_from_js resolves many includes in one synchronous pass on each en
   if (length(mirs) > 1L)
     expect_identical(mirs[[1L]], mirs[[2L]])
 })
+
+test_that("raw string passing preserves quotes, backslashes, UTF-8, and clears globals", {
+  engines <- installed_js_engines()
+  skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
+
+  tricky_src <- enc2utf8("/* \"quotes\" \\\\ 'single' \\n \u03bc caf\u00e9 \u2603 */\nmodel {}\n")
+  big_mir <- paste0("STANLI6:", paste(rep("AbCd0123+/\"\\\n\u03b8", 2000L), collapse = ""))
+  for (engine in engines) {
+    js <- bare_js_context(engine)
+    js$eval("globalThis.__seen_src = null;
+    globalThis.stanli_compile = function(name, source) {
+      globalThis.__seen_src = source;
+      return {result: globalThis.__wanted_mir, warnings: []};
+    }; 0")
+    if (identical(engine, "V8")) {
+      js$ctx$assign("__wanted_mir", big_mir)
+    } else {
+      js$ctx$assign("__wanted_mir", big_mir)
+    }
+    restore <- use_js_compiler(engine, js$ctx)
+    on.exit(restore(), add = TRUE)
+
+    got <- stanli:::mir_from_js(tricky_src, engine = engine)
+    expect_identical(got, big_mir, label = engine)
+    expect_identical(js$eval("globalThis.__seen_src"), tricky_src, label = engine)
+    expect_identical(js$eval("globalThis.__stanli_r_src === null ? 'ok' : 'bad'"),
+                     "ok", label = engine)
+    expect_identical(js$eval("globalThis.__stanli_r_mir === null ? 'ok' : 'bad'"),
+                     "ok", label = engine)
+    restore()
+  }
+})
+
+test_that("in-session MIR cache reuses compiled MIR, replays warnings, skips includes, and evicts LRU", {
+  engines <- installed_js_engines()
+  skip_if(!length(engines), "neither V8 nor QuickJSR is installed")
+
+  engine <- engines[[1L]]
+  js <- bare_js_context(engine)
+  js$eval("globalThis.__calls = 0;
+  globalThis.stanli_compile = function(name, source) {
+    globalThis.__calls += 1;
+    if (source === 'BAD') return {errors: ['compile error'], warnings: []};
+    return {
+      result: 'STANLI6:' + globalThis.__calls + ':' + name + ':' + source,
+      warnings: source.indexOf('WARN') >= 0 ? ['careful with ' + name] : []
+    };
+  };
+  globalThis.stanli_compile_model = function(name, source) {
+    globalThis.__calls += 1;
+    return {result: 'STANLI6:MODELONLY:' + globalThis.__calls, warnings: []};
+  }; 0")
+  restore <- use_js_compiler(engine, js$ctx)
+  on.exit(restore(), add = TRUE)
+  state <- stanli:::stanc_js_ctx
+  compile <- state$compilers[[engine]]
+  attr(compile, "mir_cache") <- stanli:::mir_cache_new(max_entries = 2L, max_bytes = 200L)
+  state$compilers[[engine]] <- compile
+  call_count <- function() as.integer(js$eval("globalThis.__calls"))
+
+  # First compile misses; second identical compile hits and replays warnings.
+  expect_warning(m1 <- stanli:::mir_from_js("WARN model {}", engine = engine),
+                 "careful with stanli_model", fixed = TRUE)
+  expect_identical(call_count(), 1L)
+  expect_warning(m2 <- stanli:::mir_from_js("WARN model {}", engine = engine),
+                 "careful with stanli_model", fixed = TRUE)
+  expect_identical(m2, m1)
+  expect_identical(call_count(), 1L)
+
+  # Different name, file, or model_only misses the cache.
+  m_named <- stanli:::mir_from_js("WARN model {}", name = "other", engine = engine) |>
+    suppressWarnings()
+  expect_identical(call_count(), 2L)
+  expect_false(identical(m_named, m1))
+
+  m_mo <- stanli:::mir_from_js("WARN model {}", model_only = TRUE, engine = engine)
+  expect_identical(call_count(), 3L)
+  expect_true(startsWith(m_mo, "STANLI6:MODELONLY:"))
+
+  # Cache capacity = 2 evicted the oldest entry (m1), while keeping m_named & m_mo.
+  expect_warning(m1_again <- stanli:::mir_from_js("WARN model {}", engine = engine),
+                 "careful with stanli_model", fixed = TRUE)
+  expect_identical(call_count(), 4L)
+  expect_false(identical(m1_again, m1))
+
+  # include_paths bypasses the cache so edited #include files are never stale.
+  inc_dir <- tempfile("stanli-cache-inc-")
+  dir.create(inc_dir)
+  on.exit(unlink(inc_dir, recursive = TRUE), add = TRUE)
+  stanli:::mir_from_js("WARN model {}", include_paths = inc_dir, engine = engine) |>
+    suppressWarnings()
+  expect_identical(call_count(), 5L)
+  stanli:::mir_from_js("WARN model {}", include_paths = inc_dir, engine = engine) |>
+    suppressWarnings()
+  expect_identical(call_count(), 6L)
+
+  # Failed compiles are never cached.
+  expect_error(stanli:::mir_from_js("BAD", engine = engine), "compile error", fixed = TRUE)
+  expect_identical(call_count(), 7L)
+  expect_error(stanli:::mir_from_js("BAD", engine = engine), "compile error", fixed = TRUE)
+  expect_identical(call_count(), 8L)
+
+  # Oversized MIR (> max_bytes) is not stored in the cache.
+  huge_src <- paste(rep("x", 250L), collapse = "")
+  stanli:::mir_from_js(huge_src, engine = engine)
+  expect_identical(call_count(), 9L)
+  stanli:::mir_from_js(huge_src, engine = engine)
+  expect_identical(call_count(), 10L)
+
+  restore()
+})
