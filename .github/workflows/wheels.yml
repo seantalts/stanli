@@ -88,7 +88,7 @@ jobs:
           # Prints docs, r or full for one path.
           classify() {
             case "$1" in
-              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|docs/*.svg|notes/**|web/index.html|web/group_plots.mjs)
+              AGENTS.md|README.md|TESTING.md|CHANGELOG.md|THIRD_PARTY_LICENSES.md|LICENSE|docs/*.md|docs/*.svg|notes/**|web/index.html|web/group_plots.mjs|web/share_link.mjs)
                 echo docs ;;
               # Published benchmark runs, and the publishing tools and Python
               # tests that the static checks run without a build.
@@ -100,7 +100,7 @@ jobs:
                 echo docs ;;
               tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_numerical_gates.py|tests/test_testing_table.py|tests/test_benchmark_charts.py)
                 echo docs ;;
-              tests/test_check_protocol.py)
+              tests/test_check_protocol.py|tests/test_web_share_link.cjs)
                 echo docs ;;
               r/inst/js/*) echo full ;;
               r/*) echo r ;;
@@ -294,10 +294,12 @@ jobs:
           test -s "$inline"
           node --check "$inline"
           node --check web/group_plots.mjs
-      - name: Check the demo table, its group plots and cancelling a run
+          node --check web/share_link.mjs
+      - name: Check the demo table, its group plots, share links and cancelling a run
         run: |
           node tests/test_web_table.cjs
           node tests/test_web_group_plots.cjs
+          node tests/test_web_share_link.cjs
           node tests/test_worker_abort.cjs
           node tests/test_worker_leaks.cjs
 
