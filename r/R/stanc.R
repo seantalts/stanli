@@ -176,11 +176,23 @@ function __stanli_webr_lookup(includePaths) {
   };
 }")
 
-# Takes the request as one JSON string and returns the outcome as one JSON
-# string, so that neither engine's conversion of R values is involved.
-js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
+# Passes small options metadata as JSON (avoiding engine-specific R<->JS
+# conversion differences for booleans, NULLs, and vectors), while passing the
+# potentially large Stan source and MIR strings directly to avoid escaping and
+# JSON-parsing megabytes of text on every compile.
+js_compile_wrapper <- paste0("globalThis.__stanli_r_src = null;
+globalThis.__stanli_r_mir = null;
+globalThis.__stanli_r_take_mir = function () {
+  var s = globalThis.__stanli_r_mir;
+  globalThis.__stanli_r_mir = null;
+  return s;
+};
+globalThis.__stanli_r_compile = (function () {
 ", js_compile_core, "
-  return function (request) {
+  return function (request, srcArg) {
+    var src = typeof srcArg === 'string' ? srcArg : globalThis.__stanli_r_src;
+    globalThis.__stanli_r_src = null;
+    globalThis.__stanli_r_mir = null;
     var q = JSON.parse(request);
     var syncLookup = null;
     if (q.sync_lookup === true) {
@@ -197,12 +209,67 @@ js_compile_wrapper <- paste0("globalThis.__stanli_r_compile = (function () {
         };
       }
     }
-    return JSON.stringify(__stanli_invoke(q.name, q.src,
-                                          q.named ? q.file : null,
-                                          q.model_only === true,
-                                          syncLookup));
+    var out = __stanli_invoke(q.name, src,
+                              q.named ? q.file : null,
+                              q.model_only === true,
+                              syncLookup);
+    if (!out.ok) return JSON.stringify(out);
+    globalThis.__stanli_r_mir = out.result;
+    return JSON.stringify({ok: true, warnings: out.warnings});
   };
 })();")
+
+# Bounded in-session LRU cache for compiled MIR (no #include files only).
+# Avoids re-running stanc.js when the same Stan source is compiled repeatedly
+# with different data (e.g., SBC, cross-validation, sensitivity sweeps).
+mir_cache_new <- function(max_entries = 16L, max_bytes = 8L * 1024L * 1024L) {
+  env <- new.env(parent = emptyenv())
+  env$entries <- list()
+  env$bytes <- 0
+  env$max_entries <- as.integer(max_entries)
+  env$max_bytes <- as.numeric(max_bytes)
+  env
+}
+
+mir_cache_get <- function(cache, key) {
+  if (is.null(cache) || !length(cache$entries)) return(NULL)
+  for (i in seq_along(cache$entries)) {
+    entry <- cache$entries[[i]]
+    if (identical(entry$key, key)) {
+      if (i > 1L) {
+        cache$entries <- c(list(entry), cache$entries[-i])
+      }
+      return(entry)
+    }
+  }
+  NULL
+}
+
+mir_cache_put <- function(cache, key, mir, warnings) {
+  if (is.null(cache)) return(invisible(NULL))
+  bytes <- nchar(mir, type = "bytes")
+  if (is.na(bytes) || bytes > cache$max_bytes) return(invisible(NULL))
+  entries <- cache$entries
+  for (i in seq_along(entries)) {
+    if (identical(entries[[i]]$key, key)) {
+      cache$bytes <- cache$bytes - entries[[i]]$bytes
+      entries <- entries[-i]
+      break
+    }
+  }
+  entry <- list(key = key, mir = mir, warnings = warnings, bytes = bytes)
+  entries <- c(list(entry), entries)
+  total <- cache$bytes + bytes
+  while (length(entries) > cache$max_entries ||
+         (length(entries) > 1L && total > cache$max_bytes)) {
+    n <- length(entries)
+    total <- total - entries[[n]]$bytes
+    entries <- entries[-n]
+  }
+  cache$entries <- entries
+  cache$bytes <- total
+  invisible(NULL)
+}
 
 # V8's console.r.call() resolves names in the global environment, so active
 # per-call lookup closures are parked here under a monotonic integer token
@@ -218,11 +285,21 @@ v8_lookup_include <- function(token, name) {
 # Defines the wrapper in ctx, a context of the given engine, and caches the
 # function that calls it as the session's compiler for that engine.
 js_compiler_init <- function(engine, ctx) {
-  if (identical(engine, "V8")) ctx$eval(js_compile_wrapper)
-  else ctx$source(code = js_compile_wrapper)
-  compile <- function(request) ctx$call("__stanli_r_compile", request)
-  if (!identical(engine, "V8"))
+  if (identical(engine, "V8")) {
+    ctx$eval(js_compile_wrapper)
+    compile <- function(request, src) ctx$call("__stanli_r_compile", request, src)
+    attr(compile, "take_mir") <- function() ctx$eval("__stanli_r_take_mir()")
+  } else {
+    ctx$source(code = js_compile_wrapper)
+    compile <- function(request, src) {
+      ctx$assign("__stanli_r_src", src)
+      on.exit(tryCatch(ctx$assign("__stanli_r_src", NULL),
+                       error = function(e) NULL), add = TRUE)
+      ctx$call("__stanli_r_compile", request)
+    }
+    attr(compile, "take_mir") <- function() ctx$call("__stanli_r_take_mir")
     attr(compile, "set_lookup") <- function(fn) ctx$assign("__stanli_r_lookup", fn)
+  }
   if (is.null(stanc_js_ctx$compilers)) stanc_js_ctx$compilers <- list()
   stanc_js_ctx$compilers[[engine]] <- compile
   compile
@@ -340,10 +417,11 @@ js_compiler <- function(engine = NULL) {
   }
   ctx$source(js)
   compile <- js_compiler_init(engine, ctx)
+  attr(compile, "mir_cache") <- mir_cache_new()
   if (!is.null(stack_end)) {
     attr(compile, "stack_end") <- stack_end
-    stanc_js_ctx$compilers[[engine]] <- compile
   }
+  stanc_js_ctx$compilers[[engine]] <- compile
   compile
 }
 
@@ -355,6 +433,21 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
   # Compiling a model must leave .Random.seed as it was, which
   # stanli_model(seed = NULL) checks, so both steps restore it.
   compile <- preserve_random_seed(js_compiler(engine))
+  src_utf8 <- enc2utf8(code)
+  name_utf8 <- enc2utf8(name)
+  file_utf8 <- if (is.null(file)) NULL else enc2utf8(file)
+  cache <- if (length(include_paths) == 0L) attr(compile, "mir_cache") else NULL
+  cache_key <- if (!is.null(cache)) {
+    list(code = src_utf8, name = name_utf8, file = file_utf8,
+         model_only = isTRUE(model_only))
+  }
+  if (!is.null(cache_key)) {
+    hit <- mir_cache_get(cache, cache_key)
+    if (!is.null(hit)) {
+      warn_compiler(hit$warnings)
+      return(hit$mir)
+    }
+  }
   sync_lookup <- FALSE
   v8_lookup_token <- NULL
   if (length(include_paths) > 0L) {
@@ -376,21 +469,34 @@ mir_from_js <- function(code, name = "stanli_model", include_paths = character()
     }
   }
   drop_compiler <- function() stanc_js_ctx$compilers[[engine]] <- NULL
-  request <- jsonlite::toJSON(
-    list(src = enc2utf8(code),
-         name = enc2utf8(name), named = !is.null(file),
-         file = if (is.null(file)) "" else enc2utf8(file),
-         model_only = isTRUE(model_only),
-         sync_lookup = sync_lookup,
-         v8_lookup_token = v8_lookup_token),
-    auto_unbox = TRUE)
-  out <- preserve_random_seed(tryCatch(compile(as.character(request)),
+  take_mir <- attr(compile, "take_mir")
+  req_fields <- list(name = name_utf8, named = !is.null(file_utf8),
+                     file = if (is.null(file_utf8)) "" else file_utf8,
+                     model_only = isTRUE(model_only),
+                     sync_lookup = sync_lookup,
+                     v8_lookup_token = v8_lookup_token)
+  if (!is.function(take_mir)) req_fields$src <- src_utf8
+  request <- jsonlite::toJSON(req_fields, auto_unbox = TRUE)
+  out <- preserve_random_seed(tryCatch(
+    if (is.function(take_mir)) compile(as.character(request), src_utf8)
+    else compile(as.character(request)),
     error = function(e)
       fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
   parsed <- jsonlite::fromJSON(out, simplifyVector = TRUE)
   if (!isTRUE(parsed$ok)) fail_js_compile(parsed$error, engine, drop_compiler)
+  mir <- if (is.function(take_mir)) {
+    preserve_random_seed(tryCatch(take_mir(),
+      error = function(e)
+        fail_js_compile(conditionMessage(e), engine, drop_compiler, e)))
+  } else {
+    parsed$result
+  }
+  if (!is.character(mir) || length(mir) != 1L || is.na(mir))
+    fail_js_compile("JavaScript compiler returned no MIR", engine, drop_compiler)
+  if (!is.null(cache_key))
+    mir_cache_put(cache, cache_key, mir, parsed$warnings)
   warn_compiler(parsed$warnings)
-  parsed$result
+  mir
 }
 
 # Read compiler output as explicit UTF-8 bytes (used by the webR path).
