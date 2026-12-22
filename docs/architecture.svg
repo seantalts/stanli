@@ -1,0 +1,191 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 618" width="880" height="618" role="img" aria-label="stanli architecture: from Stan source and data through stanc3, StanLIR optimization and static AD, to the bytecode VM and unified veclift multi-architecture JIT on top of pure-double kernels">
+<style>
+  .bg { fill: #fcfcfb; }
+  .ink { fill: #0b0b0b; }
+  .ink2 { fill: #52514e; }
+  .muted { fill: #7c7a74; }
+  .card { fill: #f4f3ef; stroke: #dcdad2; stroke-width: 1.25; }
+  .card-sub { fill: #ffffff; stroke: #e1e0d9; stroke-width: 1; }
+  .blue-box { fill: #eef4fc; stroke: #2a78d6; stroke-width: 1.5; }
+  .blue-chip { fill: #ffffff; stroke: #a8c7ee; stroke-width: 1.1; }
+  .blue-ink { fill: #1c57a5; }
+  .orange-box { fill: #fdf2ec; stroke: #eb6834; stroke-width: 1.5; }
+  .orange-pill { fill: #ffffff; stroke: #f2bba2; stroke-width: 1; }
+  .orange-ink { fill: #b84619; }
+  .green-box { fill: #edf7f2; stroke: #2e8b67; stroke-width: 1.5; }
+  .green-pill { fill: #ffffff; stroke: #a9d9c5; stroke-width: 1; }
+  .green-ink { fill: #1f684b; }
+  .purple-box { fill: #f4f1fb; stroke: #7657c9; stroke-width: 1.4; }
+  .purple-ink { fill: #5437a3; }
+  .arrow { stroke: #7c7a74; stroke-width: 1.6; fill: none; }
+  .arrow-blue { stroke: #2a78d6; stroke-width: 1.6; fill: none; }
+  .arrow-dash { stroke: #7c7a74; stroke-width: 1.4; stroke-dasharray: 4 3; fill: none; }
+  .badge { fill: #e9e7e0; }
+  .head { fill: #7c7a74; }
+  .head-blue { fill: #2a78d6; }
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  @media (prefers-color-scheme: dark) {
+    .bg { fill: #1a1a19; }
+    .ink { fill: #f0efec; }
+    .ink2 { fill: #c3c2b7; }
+    .muted { fill: #98968e; }
+    .card { fill: #232321; stroke: #3a3a36; }
+    .card-sub { fill: #2c2c29; stroke: #44443f; }
+    .blue-box { fill: #182638; stroke: #4b94ec; }
+    .blue-chip { fill: #203147; stroke: #3b6ea8; }
+    .blue-ink { fill: #84b9f7; }
+    .orange-box { fill: #332018; stroke: #eb7847; }
+    .orange-pill { fill: #3f281e; stroke: #8a492d; }
+    .orange-ink { fill: #f6a47f; }
+    .green-box { fill: #172b23; stroke: #3ea87f; }
+    .green-pill { fill: #20392f; stroke: #2f755a; }
+    .green-ink { fill: #7ed7b3; }
+    .purple-box { fill: #251f36; stroke: #9478e2; }
+    .purple-ink { fill: #bfaaf3; }
+    .arrow { stroke: #98968e; }
+    .arrow-blue { stroke: #4b94ec; }
+    .arrow-dash { stroke: #98968e; }
+    .badge { fill: #30302d; }
+    .head { fill: #98968e; }
+    .head-blue { fill: #4b94ec; }
+  }
+</style>
+
+<defs>
+  <marker id="ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" class="head"/>
+  </marker>
+  <marker id="ah-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+    <path d="M 1 1.5 L 9 5 L 1 8.5 z" class="head-blue"/>
+  </marker>
+</defs>
+
+<!-- Background -->
+<rect class="bg" width="880" height="618" rx="10"/>
+
+<!-- Header -->
+<text class="ink" x="24" y="34" font-size="17" font-weight="700">How stanli compiles and runs a Stan model</text>
+<text class="ink2" x="24" y="54" font-size="12.5">No C++ compiler and no per-leapfrog autodiff tape — one staged IR, instant VM start, and one multi-arch SIMD JIT.</text>
+
+<!-- ================= ROW 1: INPUTS ================= -->
+<!-- Left input: User Stan model + data -->
+<rect class="card" x="24" y="72" width="510" height="58" rx="8"/>
+<text class="ink" x="40" y="95" font-size="13" font-weight="650">Your Stan Model + Data</text>
+<text class="ink2" x="40" y="114" font-size="11.5">Python · R (CRAN / R-universe) · Browser / Node (WASM) · CLI</text>
+<rect class="card-sub" x="432" y="83" width="88" height="36" rx="6"/>
+<text class="mono ink" x="476" y="99" font-size="10.5" font-weight="600" text-anchor="middle">.stan</text>
+<text class="mono muted" x="476" y="113" font-size="9.8" text-anchor="middle">+ JSON data</text>
+
+<!-- Right input: runtime/stdlib -->
+<rect class="green-box" x="550" y="72" width="306" height="58" rx="8"/>
+<text class="green-ink" x="566" y="95" font-size="13" font-weight="650">Stan-Math-in-Stan Library</text>
+<text class="ink2" x="566" y="114" font-size="11.2"><tspan class="mono">runtime/stdlib/</tspan> · 130+ <tspan class="mono">.stanfunctions</tspan> + <tspan class="mono">@vjp</tspan></text>
+
+<!-- Arrows Row 1 -> Row 2 -->
+<line class="arrow" x1="279" y1="130" x2="279" y2="152" marker-end="url(#ah)"/>
+<path class="arrow-dash" d="M 703 130 L 703 232" marker-end="url(#ah)"/>
+<rect class="bg" x="639" y="162" width="128" height="28" rx="4"/>
+<text class="muted" x="703" y="175" font-size="10.5" text-anchor="middle">build-time <tspan class="mono">--stdlib</tspan></text>
+<text class="muted" x="703" y="187" font-size="10" text-anchor="middle">inlined into StanLIR</text>
+
+<!-- ================= ROW 2: FRONTEND ================= -->
+<rect class="card" x="24" y="156" width="590" height="56" rx="8"/>
+<text class="ink" x="40" y="179" font-size="13" font-weight="650">stanc3 Frontend</text>
+<rect class="badge" x="150" y="166" width="142" height="19" rx="9.5"/>
+<text class="mono ink2" x="221" y="179" font-size="10" text-anchor="middle">embedded or stanc.js</text>
+<text class="ink2" x="40" y="199" font-size="11.5">Parses Stan → Portable MIR (<tspan class="mono">STANLI6:</tspan>); evaluates <tspan class="mono">transformed data</tspan> once in <tspan class="mono">MirInterp</tspan></text>
+
+<!-- Arrow Row 2 -> Row 3 -->
+<line class="arrow" x1="319" y1="212" x2="319" y2="232" marker-end="url(#ah)"/>
+
+<!-- ================= ROW 3: STANLIR PIPELINE ================= -->
+<rect class="blue-box" x="24" y="236" width="832" height="114" rx="10"/>
+<text class="blue-ink" x="40" y="259" font-size="13.5" font-weight="700">StanLIR — Staged IR, Data-Adaptive Optimization &amp; Static Autodiff</text>
+<text class="ink2" x="840" y="259" font-size="11" text-anchor="end">Runs once at model load (milliseconds)</text>
+
+<!-- 4 pipeline stage chips -->
+<rect class="blue-chip" x="40" y="272" width="184" height="64" rx="7"/>
+<text class="blue-ink" x="52" y="291" font-size="12" font-weight="650">1. Lower &amp; Stage</text>
+<text class="ink2" x="52" y="308" font-size="11">Separate <tspan class="mono">Data</tspan> vs <tspan class="mono">Grad</tspan></text>
+<text class="muted" x="52" y="324" font-size="10.5">Record loop index tables</text>
+
+<line class="arrow-blue" x1="224" y1="304" x2="244" y2="304" marker-end="url(#ah-blue)"/>
+
+<rect class="blue-chip" x="247" y="272" width="194" height="64" rx="7"/>
+<text class="blue-ink" x="259" y="291" font-size="12" font-weight="650">2. Data-Aware Opts</text>
+<text class="ink2" x="259" y="308" font-size="11">Fold data, <tspan class="mono">propto</tspan> prune</text>
+<text class="muted" x="259" y="324" font-size="10.5">Sparse/0-1, CSE, LICM, stdlib</text>
+
+<line class="arrow-blue" x1="441" y1="304" x2="461" y2="304" marker-end="url(#ah-blue)"/>
+
+<rect class="blue-chip" x="464" y="272" width="194" height="64" rx="7"/>
+<text class="blue-ink" x="476" y="291" font-size="12" font-weight="650">3. Static AD &amp; ParFor</text>
+<text class="ink2" x="476" y="308" font-size="11">Joint <tspan class="mono">FwdBwd</tspan> reverse AD</text>
+<text class="muted" x="476" y="324" font-size="10.5">Auto <tspan class="mono">OP_PAR_FOR</tspan> outlining</text>
+
+<line class="arrow-blue" x1="658" y1="304" x2="678" y2="304" marker-end="url(#ah-blue)"/>
+
+<rect class="blue-chip" x="681" y="272" width="159" height="64" rx="7"/>
+<text class="blue-ink" x="693" y="291" font-size="12" font-weight="650">4. StanLIR-Core</text>
+<text class="ink2" x="693" y="308" font-size="11">64-lane <tspan class="mono">FOR_BLOCK</tspan></text>
+<text class="muted" x="693" y="324" font-size="10.5">Fixed slots, verified IR</text>
+
+<!-- Arrows Row 3 -> Row 4 -->
+<line class="arrow" x1="192" y1="350" x2="192" y2="380" marker-end="url(#ah)"/>
+<text class="muted" x="183" y="370" font-size="10.5" text-anchor="end">instant start (0 ms wait)</text>
+
+<line class="arrow" x1="638" y1="350" x2="638" y2="380" marker-end="url(#ah)"/>
+<text class="muted" x="647" y="370" font-size="10.5" text-anchor="start">background or inline compile</text>
+
+<!-- ================= ROW 4: EXECUTION ENGINES ================= -->
+<!-- Left: Bytecode VM -->
+<rect class="purple-box" x="24" y="384" width="336" height="106" rx="10"/>
+<text class="purple-ink" x="40" y="407" font-size="13.5" font-weight="700">Bytecode VM (<tspan class="mono">VmFunc</tspan>)</text>
+<text class="ink2" x="40" y="427" font-size="11.5">• Sampling starts immediately with no compile wait</text>
+<text class="ink2" x="40" y="446" font-size="11.5">• Preallocated <tspan class="mono">IrFrame</tspan> slots &amp; high-water tape</text>
+<text class="ink2" x="40" y="465" font-size="11.5">• W^X-safe fallback and bit-exact reference oracle</text>
+
+<!-- Bidirectional handoff arrow VM <-> JIT -->
+<line class="arrow-dash" x1="362" y1="437" x2="416" y2="437" marker-start="url(#ah)" marker-end="url(#ah)"/>
+<text class="muted" x="389" y="426" font-size="9.5" text-anchor="middle">bit-exact</text>
+<text class="muted" x="389" y="451" font-size="9.5" text-anchor="middle">handoff</text>
+
+<!-- Right: Unified veclift JIT -->
+<rect class="orange-box" x="420" y="384" width="436" height="106" rx="10"/>
+<text class="orange-ink" x="436" y="407" font-size="13.5" font-weight="700">Unified <tspan class="mono">veclift</tspan> JIT (Pure C++17, Zero Dependencies)</text>
+<text class="ink2" x="436" y="426" font-size="11.5">One SSA frontend lowers StanLIR-Core directly to machine or Wasm code:</text>
+
+<rect class="orange-pill" x="436" y="438" width="122" height="38" rx="6"/>
+<text class="orange-ink" x="497" y="455" font-size="11.5" font-weight="650" text-anchor="middle">ARM64</text>
+<text class="muted" x="497" y="469" font-size="10" text-anchor="middle">NEON SIMD</text>
+
+<rect class="orange-pill" x="568" y="438" width="136" height="38" rx="6"/>
+<text class="orange-ink" x="636" y="455" font-size="11.5" font-weight="650" text-anchor="middle">x86-64</text>
+<text class="muted" x="636" y="469" font-size="10" text-anchor="middle">SSE2 · AVX2 · AVX-512</text>
+
+<rect class="orange-pill" x="714" y="438" width="126" height="38" rx="6"/>
+<text class="orange-ink" x="777" y="455" font-size="11.5" font-weight="650" text-anchor="middle">WebAssembly</text>
+<text class="muted" x="777" y="469" font-size="10" text-anchor="middle">SIMD128 zero-copy</text>
+
+<!-- Arrows Row 4 -> Row 5 -->
+<line class="arrow" x1="192" y1="490" x2="192" y2="512" marker-end="url(#ah)"/>
+<line class="arrow" x1="638" y1="490" x2="638" y2="512" marker-end="url(#ah)"/>
+
+<!-- ================= ROW 5: KERNELS & ALGORITHMS ================= -->
+<rect class="green-box" x="24" y="516" width="832" height="82" rx="10"/>
+<text class="green-ink" x="40" y="538" font-size="13" font-weight="700">Pure-Double Kernels &amp; Inference Algorithms</text>
+<text class="ink2" x="840" y="538" font-size="11" text-anchor="end">Zero <tspan class="mono">stan::math::var</tspan> in the runtime</text>
+
+<rect class="green-pill" x="40" y="549" width="260" height="37" rx="6"/>
+<text class="ink" x="52" y="565" font-size="11.5" font-weight="600">SIMD <tspan class="mono">block_math</tspan> &amp; <tspan class="mono">veclift::blas</tspan></text>
+<text class="muted" x="52" y="579" font-size="9.5">Transcendentals · GEMM · Cholesky · TRSM</text>
+
+<rect class="green-pill" x="312" y="549" width="256" height="37" rx="6"/>
+<text class="ink" x="324" y="565" font-size="11.5" font-weight="600">Dense LA, GLMs &amp; Solvers</text>
+<text class="muted" x="324" y="579" font-size="9.5">Apple Accelerate · Eigen · SUNDIALS ODE / DAE</text>
+
+<rect class="green-pill" x="580" y="549" width="260" height="37" rx="6"/>
+<text class="ink" x="592" y="565" font-size="11.5" font-weight="600">Samplers &amp; Diagnostics</text>
+<text class="muted" x="592" y="579" font-size="9.1">NUTS · WALNUTS · Pathfinder · L-BFGS · Laplace · VI</text>
+</svg>
