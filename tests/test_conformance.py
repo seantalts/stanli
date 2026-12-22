@@ -2108,6 +2108,9 @@ class LiveMpmathTests(unittest.TestCase):
                 "beta_lcdf(real, real, real) => real",
                 "beta_lccdf(real, real, real) => real",
                 "poisson_lcdf(int, real) => real",
+                "neg_binomial_cdf(int, real, real) => real",
+                "neg_binomial_lcdf(int, real, real) => real",
+                "neg_binomial_lccdf(int, real, real) => real",
                 "neg_binomial_2_lcdf(int, real, real) => real",
                 "neg_binomial_2_lccdf(int, real, real) => real",
         ):
@@ -2148,6 +2151,23 @@ class LiveMpmathTests(unittest.TestCase):
         self.assertIsNotNone(nb_got)
         self.assertIsNone(nb_got.error)
         self.assertEqual(len(nb_got.gradient), nb_spec.parameter_count)
+        for text in (
+                "neg_binomial_cdf(array[] int, real, row_vector) => real",
+                "neg_binomial_lcdf(array[] int, real, row_vector) => real",
+                "neg_binomial_lccdf(array[] int, real, vector) => real",
+        ):
+            sig = parse_signature(text)
+            sp = vectorized_case_for(sig, scalar_sigs)
+            self.assertIsNotNone(sp)
+            cs = GeneratedCase(
+                spec=sp, active_case=0, parameter_offset=0,
+                parameter_count=sp.parameter_count, weight=1.0,
+                points=(tuple(0.0 for _ in range(sp.parameter_count)),),
+            )
+            res = evaluate_scalar_case_mpmath(cs, 0, dps=80)
+            self.assertIsNotNone(res)
+            self.assertIsNone(res.error)
+            self.assertEqual(len(res.gradient), sp.parameter_count)
 
     def test_every_stdlib_family_with_an_evaluator_evaluates(self):
         from conformance.mpmath_arbitrate import (evaluate_scalar_case_mpmath,

@@ -357,6 +357,8 @@ CDFS.update({
     "beta_lccdf": summed(lambda y, a, b: mp.log(mp.betainc(b, a, 0, 1 - y, regularized=True))),
     "binomial_lcdf": summed(lambda n, N, t: mp.log(mp.betainc(N - n, n + 1, 0, 1 - t, regularized=True)) if n < N else mpf(0)),
     "binomial_lccdf": summed(lambda n, N, t: mp.log(mp.betainc(n + 1, N - n, 0, t, regularized=True)) if n < N else mpf("-inf")),
+    "neg_binomial_lcdf": summed(lambda n, a, b: mp.log(mp.betainc(a, n + 1, 0, b / (b + 1), regularized=True)) if n >= 0 else mpf("-inf")),
+    "neg_binomial_lccdf": summed(lambda n, a, b: mp.log(mp.betainc(n + 1, a, 0, 1 / (b + 1), regularized=True)) if n >= 0 else mpf(0)),
     "neg_binomial_2_lcdf": summed(lambda n, m, p: mp.log(mp.betainc(p, n + 1, 0, p / (m + p), regularized=True))),
     "neg_binomial_2_lccdf": summed(lambda n, m, p: mp.log(mp.betainc(n + 1, p, 0, m / (m + p), regularized=True))),
 })
