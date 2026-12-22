@@ -48,51 +48,7 @@ Everything in stanli obeys three design principles from
    contraction—is locked in the IR so the interpreter and JIT agree bit-for-bit
    on finite values (comparing NaNs by class) on the same prepared program and platform.
 
-```text
-  Stan source + data    +    runtime/stdlib/*.stanfunctions (@vjp pullbacks)
-         |                                      |
-         v                                      v
-  +-------------------------------------------------------------------------+
-  | FRONTEND                                                                |
-  |  Embedded stanc3 (native) or stanc.js (browser/QuickJS)                 |
-  |  -> base64-wrapped Portable MIR ("STANLI6:")                            |
-  |  (build-time stanc3 --stdlib -> embedded stdlib_mir.inc)                |
-  +-------------------------------------------------------------------------+
-         |
-         |  (transformed data, init, data-only probes -> double-only MirInterp)
-         v
-  +-------------------------------------------------------------------------+
-  | STANLIR-HIGH & OPTIMIZATION PIPELINE (stanlir_pipeline.cpp)             |
-  |  1. Lower MIR -> StanLIR-High (stanlir_lower_mir.cpp)                   |
-  |  2. Staging & Loop-Table Recorder (stanlir_loop_tables.cpp)             |
-  |  3. AnalysisCache / ValueFacts fixed point: DCE, store forwarding,      |
-  |     const/data fold, LICM, CSE, GP jitter & eigendecomp sharing, GLM    |
-  |  4. Stdlib density inlining + automatic Stage::Data propto pruning      |
-  |  5. High-IR parallel loop outlining (OP_PAR_FOR / ParForTeam)           |
-  |  6. Joint FwdBwd reverse AD (ReverseAd -> kForBlock loops)              |
-  |  7. 64-lane BlockLoopPlan + lower_to_core -> StanLIR-Core               |
-  +-------------------------------------------------------------------------+
-         |
-         +-----------------------------+-----------------------------+
-         v                             v                             v
-  +------------------+      +---------------------+      +-------------------+
-  | Native JIT       |      |  WASM SIMD128 JIT   |      | Flat Pre-Decoded  |
-  | (jit_veclift +   |      | (jit_veclift +      |      | Bytecode VM       |
-  |  libs/veclift)   |      |  compile_wasm)      |      | (VmFunc)          |
-  | Async background |      | Zero-copy shared    |      | Instant startup,  |
-  | compile, 64-lane |      | memory, f64x2       |      | fallback & oracle |
-  | SIMD, W^X safe   |      |                     |      |                   |
-  +------------------+      +---------------------+      +-------------------+
-         \                             |                             /
-          +----------------------------+----------------------------+
-                                       v
-  +-------------------------------------------------------------------------+
-  | KERNELS & RUNTIME                                                       |
-  |  Pure-double BLAS/LAPACK primitives (Apple Accelerate on Apple silicon  |
-  |  for selected dense kernels), fused GLMs, recording-scalar kernels,     |
-  |  pure-double solvers/pullbacks, per-runner EvalState + ScratchArena     |
-  +-------------------------------------------------------------------------+
-```
+![How stanli compiles and runs a Stan model](architecture.svg)
 
 StanLIR eliminates whole classes of structural compiler bugs by construction:
 

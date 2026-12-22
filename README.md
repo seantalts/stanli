@@ -159,6 +159,8 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
 
 ## How it works
 
+![How stanli compiles and runs a Stan model](docs/architecture.svg)
+
 - **StanLIR (one core IR):** embedded `stanc3` lowers your model into a typed,
   staged IR (`Data` vs. `Gradient`), folds data-only work and loop tables at
   load time, differentiates statically into a Joint `FwdBwd` program, and
