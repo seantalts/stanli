@@ -115,6 +115,9 @@
   }
   .diagnostic-note { font-size: .75rem; opacity: .75; margin: .45rem 0 0; }
   .plots { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: .4rem; }
+  .plotbar { width: 100%; display: flex; justify-content: flex-end;
+             align-items: center; gap: .5rem; margin-bottom: -.35rem; }
+  .plotbar[hidden] { display: none; }
   tr.plotrow td { padding: .3rem 0 .7rem; border-bottom: 1px solid #8883; }
   tr.plotrow:hover td { background: none; }
   tr.selected td { background: #4a72; font-weight: 600; }
@@ -304,6 +307,9 @@ StanLIR, JIT-compiles it to WebAssembly SIMD128 code and runs Stan Dynamic HMC,
   <canvas id="path" width="620" height="180" hidden></canvas>
   <div class="cap" id="pathcap"></div>
   <div class="plots" id="plots">
+    <div class="plotbar" id="plotbar" hidden><button type="button"
+      class="plain mini" id="shareplot"
+      title="Copy a shareable link that auto-runs and opens this plot">Share plot</button></div>
     <canvas id="trace" width="620" height="180" hidden></canvas>
     <canvas id="hist" width="420" height="180" hidden></canvas>
     <div class="gwrap" id="gwrap" hidden><div class="gpager" id="gpager"
@@ -717,6 +723,7 @@ box.onkeydown = (e) => {
 
 async function choose(m, quiet) {
   ++hashLoadSeq;
+  pendingFocus = null;
   selected = m;
   box.value = m.name;
   closeList();
@@ -758,12 +765,30 @@ catalogReady.then(() => {
 });
 
 // ---- shareable links -------------------------------------------------------
-// Embeds the current Stan model, data.json, and non-default sampler knobs in
-// `#s=<base64url>` so links work purely client-side with zero server state.
+// Embeds the current Stan model, data.json, non-default sampler knobs, and
+// optional auto-run + focused parameter/group plot in `#s=<base64url>` so
+// links work purely client-side with zero server state.
 let hashLoadSeq = 0;
-let shareBtnTimer = null;
+let pendingFocus = null;
+const shareBtnTimers = new WeakMap();
 
-function readShareState() {
+function currentShareFocus() {
+  const hasFit = Boolean(fit || cmpFits);
+  if (!hasFit) return null;
+  const focus = { run: true };
+  if (filterQ) focus.filter = filterQ;
+  if (cmpFits) {
+    if (cmpSelName) focus.param = cmpSelName;
+  } else if (singleSelGroup != null && TREE && TREE.nodes[singleSelGroup]) {
+    focus.group = TREE.nodes[singleSelGroup].label;
+    if (groupView && groupView.page > 0) focus.page = groupView.page;
+  } else if (singleSelName) {
+    focus.param = singleSelName;
+  }
+  return (focus.param || focus.group || focus.filter) ? focus : null;
+}
+
+function readShareState(includeFocus = true) {
   const opts = {
     sampler: $("sampler").value,
     chains: $("chains").value,
@@ -778,12 +803,79 @@ function readShareState() {
     pfhistory: $("pfhistory").value,
     pfradius: $("pfradius").value,
   };
+  const focus = includeFocus ? currentShareFocus() : null;
   return {
     code: code.value,
     data: $("data").value,
     name: selected ? selected.name : null,
     opts,
+    focus,
   };
+}
+
+function findFocusParam(target) {
+  if (!TREE || !target) return null;
+  if (TREE.leaf.has(target)) return target;
+  for (const name of TREE.order) {
+    if (labelOf(name) === target) return name;
+  }
+  return null;
+}
+
+function findFocusGroup(target) {
+  if (!TREE || !target) return null;
+  for (const node of TREE.nodes) {
+    if (node.parent && node.name == null && node.label === target) return node;
+  }
+  return null;
+}
+
+function applyPendingFocus() {
+  const f = pendingFocus;
+  pendingFocus = null;
+  if (!f || !TREE) return false;
+  if (f.filter) {
+    const inp = $("out").querySelector(".pfilter");
+    if (inp) {
+      inp.value = f.filter;
+      inp.dispatchEvent(new Event("input"));
+    }
+  }
+  if (cmpFits) {
+    const colName = findFocusParam(f.param);
+    if (!colName) return false;
+    cmpSelect(colName);
+    const tr = leafRow($("out"), colName);
+    if (tr) {
+      revealResultRow(tr);
+      tr.scrollIntoView({ block: "center" });
+    }
+    return true;
+  }
+  if (f.group) {
+    const node = findFocusGroup(f.group);
+    if (!node) return false;
+    revealNode(node);
+    const tr = groupRow($("out"), node.id);
+    if (!tr) return false;
+    showGroupPlot(tr, false);
+    if (f.page > 0) showGroupPage(f.page);
+    revealResultRow(tr);
+    tr.scrollIntoView({ block: "center" });
+    return true;
+  }
+  if (f.param) {
+    const colName = findFocusParam(f.param);
+    if (!colName) return false;
+    revealName(colName);
+    const tr = leafRow($("out"), colName);
+    if (!tr) return false;
+    showPlots(tr, singleMode, false);
+    revealResultRow(tr);
+    tr.scrollIntoView({ block: "center" });
+    return true;
+  }
+  return Boolean(f.filter);
 }
 
 function applyShareState(state) {
@@ -807,8 +899,22 @@ function applyShareState(state) {
   $("pfhistory").value = o.pfhistory;
   $("pfradius").value = o.pfradius;
   updateSamplerControls();
+  pendingFocus = state.focus || null;
   const origin = state.name ? ` (based on <code>${esc(state.name)}</code>)` : "";
-  $("note").innerHTML = `<b>Shared model</b>${origin} loaded from link.`;
+  const target = pendingFocus && (pendingFocus.param || pendingFocus.group || pendingFocus.filter);
+  const tail = pendingFocus && pendingFocus.run
+      ? (target ? ` — running to show <code>${esc(target)}</code>.` : " — running automatically.")
+      : ".";
+  $("note").innerHTML = `<b>Shared model</b>${origin} loaded from link${tail}`;
+  if (pendingFocus && pendingFocus.run) {
+    if (running) {
+      running.abort();
+      endRun("");
+    }
+    queueMicrotask(() => {
+      if (!$("run").disabled) $("run").click();
+    });
+  }
 }
 
 async function copyTextToClipboard(text) {
@@ -837,23 +943,26 @@ async function copyTextToClipboard(text) {
   return ok;
 }
 
-$("share").onclick = async () => {
-  const btn = $("share");
+async function shareCurrentLink(btn, defaultLabel) {
   try {
-    const encoded = await ShareLink.encodeSharePayload(readShareState());
+    const state = readShareState(true);
+    const encoded = await ShareLink.encodeSharePayload(state);
     history.replaceState(null, "", encoded.hash);
     const copied = await copyTextToClipboard(location.href);
     const size = ShareLink.formatByteCount(encoded.encodedChars);
+    const hasFocus = Boolean(state.focus);
     const label = copied
-        ? (encoded.warnLong ? "Copied (long link)" : "Copied link")
+        ? (encoded.warnLong ? "Copied (long link)"
+                            : hasFocus ? "Copied plot link" : "Copied link")
         : "Link in URL bar";
     btn.textContent = label;
-    clearTimeout(shareBtnTimer);
-    shareBtnTimer = setTimeout(() => { btn.textContent = "Share link"; }, 2500);
+    clearTimeout(shareBtnTimers.get(btn));
+    shareBtnTimers.set(btn, setTimeout(() => { btn.textContent = defaultLabel; }, 2500));
     if (!$("run").disabled) {
+      const kind = hasFocus ? "shareable plot link" : "shareable link";
       const msg = copied
-          ? `shareable link copied (${size}${encoded.warnLong ? "; large data may exceed some chat limits" : ""})`
-          : `shareable link placed in address bar (${size})`;
+          ? `${kind} copied (${size}${encoded.warnLong ? "; large data may exceed some chat limits" : ""})`
+          : `${kind} placed in address bar (${size})`;
       $("status").textContent = msg;
       setTimeout(() => {
         if ($("status").textContent === msg) $("status").textContent = "";
@@ -862,7 +971,10 @@ $("share").onclick = async () => {
   } catch (e) {
     $("err").textContent = `could not build shareable link: ${e.message}`;
   }
-};
+}
+
+$("share").onclick = () => shareCurrentLink($("share"), "Share link");
+$("shareplot").onclick = () => shareCurrentLink($("shareplot"), "Share plot");
 
 async function loadFromHash(initial) {
   const seq = ++hashLoadSeq;
@@ -1134,6 +1246,7 @@ function endRun(status) {
   $("status").textContent = status;
 }
 $("stop").onclick = () => {
+  pendingFocus = null;
   if (!running) return;
   running.abort();
   endRun("stopped");
@@ -1152,6 +1265,7 @@ $("run").onclick = async () => {
   $("out").innerHTML = "";
   $("times").textContent = "";
   $("csv").hidden = true;
+  $("plotbar").hidden = true;
   $("trace").hidden = true;
   $("hist").hidden = true;
   $("path").hidden = true;
@@ -1200,8 +1314,10 @@ $("run").onclick = async () => {
     } else {
       await runSingle(mode, runOpts, nChains, seed, compiled, tWall);
     }
+    applyPendingFocus();
     $("csv").hidden = false;
   } catch (e) {
+    pendingFocus = null;
     if (!ctl.signal.aborted) {
       $("err").textContent = String(e.message || e);
       markCompileError($("err").textContent);
@@ -2842,6 +2958,7 @@ function showPlots(tr, mode, toggle) {
     $("plotshome").appendChild(plots);
     prev.remove();
     tr.classList.remove("selected");
+    if ($("plotbar")) $("plotbar").hidden = true;
     singleSelName = null;
     return;
   }
@@ -2851,6 +2968,7 @@ function showPlots(tr, mode, toggle) {
   if (prev) prev.remove();
   markSelected($("out"), tr.dataset.n);
   tr.after(plotRow(tr, plots));
+  if ($("plotbar")) $("plotbar").hidden = false;
   const name = tr.dataset.n, shown = labelOf(name);
   singleSelName = name;
   const st = colStats(fit, name);
@@ -2889,12 +3007,14 @@ function showGroupPlot(tr, toggle) {
     $("plotshome").appendChild(plots);
     prev?.remove();
     tr.classList.remove("selected");
+    if ($("plotbar")) $("plotbar").hidden = true;
     hideGroupPlot();
     return;
   }
   if (prev) prev.remove();
   markRow($("out"), tr);
   tr.after(plotRow(tr, plots));
+  if ($("plotbar")) $("plotbar").hidden = false;
   singleSelName = null;
   setNote(plots, "");
   $("trace").hidden = $("hist").hidden = true;

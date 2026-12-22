@@ -15,7 +15,13 @@
 //     data: string,        // data.json text
 //     name?: string,       // optional preset/model display label
 //     opts?: { ... },      // only non-default sampler settings
-//     focus?: { ... },     // reserved for parameter/group graph deep links
+//     focus?: {            // optional auto-run + plot deep link
+//       param?: string,    // leaf column name (e.g. "mu" or "theta.3")
+//       group?: string,    // container group label (e.g. "theta")
+//       page?: number,     // 0-based caterpillar page when > 0
+//       filter?: string,   // parameter filter query
+//       run?: boolean,     // true to auto-run sampling on load
+//     },
 //   }
 
 export const SHARE_VERSION = 1;
@@ -116,6 +122,41 @@ export function normalizeOpts(opts) {
     if (val !== undefined) out[key] = val;
   }
   return out;
+}
+
+// Keep only valid, non-empty focus fields so links without focus stay compact.
+export function compactFocus(focus) {
+  if (!focus || typeof focus !== "object" || Array.isArray(focus))
+    return undefined;
+  const out = {};
+  const param = typeof focus.param === "string" ? focus.param.trim().slice(0, 200) : "";
+  const group = typeof focus.group === "string" ? focus.group.trim().slice(0, 200) : "";
+  const filter = typeof focus.filter === "string" ? focus.filter.trim().slice(0, 120) : "";
+  if (param) {
+    out.param = param;
+  } else if (group) {
+    out.group = group;
+    const page = Number(focus.page);
+    if (Number.isInteger(page) && page > 0 && page < 100000) out.page = page;
+  }
+  if (filter) out.filter = filter;
+  const hasTarget = Boolean(out.param || out.group || out.filter);
+  const run = focus.run === true || (focus.run !== false && hasTarget);
+  if (run) out.run = true;
+  else if (!hasTarget) return undefined;
+  return out;
+}
+
+export function normalizeFocus(focus) {
+  const c = compactFocus(focus);
+  if (!c) return null;
+  return {
+    param: c.param || null,
+    group: c.group || null,
+    page: c.page || 0,
+    filter: c.filter || "",
+    run: c.run === true,
+  };
 }
 
 export function bytesToBase64Url(bytes) {
@@ -224,8 +265,8 @@ export async function encodeSharePayload(state, { compress = true } = {}) {
     payload.name = state.name.trim().slice(0, 120);
   const opts = compactOpts(state.opts);
   if (opts) payload.opts = opts;
-  if (state.focus && typeof state.focus === "object")
-    payload.focus = state.focus;
+  const focus = compactFocus(state.focus);
+  if (focus) payload.focus = focus;
 
   const rawBytes = new TextEncoder().encode(JSON.stringify(payload));
   let codec = CODEC_RAW;
@@ -293,8 +334,7 @@ export async function decodeShareParam(param, { maxBytes = MAX_DECODE_BYTES } = 
     name: typeof parsed.name === "string" && parsed.name.trim()
         ? parsed.name.trim().slice(0, 120) : null,
     opts: normalizeOpts(parsed.opts),
-    focus: parsed.focus && typeof parsed.focus === "object" &&
-        !Array.isArray(parsed.focus) ? parsed.focus : null,
+    focus: normalizeFocus(parsed.focus),
   };
 }
 
