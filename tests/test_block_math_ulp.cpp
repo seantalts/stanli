@@ -1554,6 +1554,212 @@ void check_block_trig_and_erf() {
   }
 }
 
+void check_tier1_special_and_log_callouts() {
+  const auto* k = stanli::jit_tier1::kernels();
+  if (k) {
+    expect_true("tier1 special pointers non-null",
+                k->block_erfc_slope && k->block_erf && k->block_erf_slope &&
+                    k->block_digamma && k->block_lbeta);
+    std::vector<double> xs = {0.0,     -0.0,    kInf,    -kInf,
+                              kNaN,    1e-300,  -1e-300, 1e-10,
+                              -1e-10,  0.25,    -0.25,   0.84375,
+                              1.24,    -1.24,   1.25,    -1.25,
+                              1.4616321449683623,
+                              2.0,     -2.0,    -1.5,    -2.5,
+                              -1.0,    -3.0,    5.99,    6.0,
+                              -6.0,    27.25,   -27.25,  27.5,
+                              -27.5,   30.0,    -30.0,   100.0,
+                              1e7,     1e300,   5e-324,  -5e-324};
+    uint64_t st = 123456789ull;
+    const auto unif = [&] {
+      st = st * 6364136223846793005ull + 1442695040888963407ull;
+      return (double)(st >> 11) * 0x1.0p-53;
+    };
+    for (int i = 0; i < 400; ++i) {
+      const double u = unif();
+      xs.push_back((unif() < 0.5 ? -1.0 : 1.0) * std::exp2(40.0 * u - 20.0));
+    }
+    std::vector<double> out(xs.size());
+    int mis_erfc_s = 0, mis_erf = 0, mis_erf_s = 0, mis_dg = 0;
+    for (int nb : {0, 1, 3, 15, 16, 17, 37, 63, 64, 200}) {
+      if (nb == 0) {
+        stanli::call_jit(k->block_erfc_slope, xs.data(), out.data(), 0);
+        stanli::call_jit(k->block_erf, xs.data(), out.data(), 0);
+        stanli::call_jit(k->block_erf_slope, xs.data(), out.data(), 0);
+        stanli::call_jit(k->block_digamma, xs.data(), out.data(), 0);
+        continue;
+      }
+      for (size_t at = 0; at + (size_t)nb <= xs.size();
+           at += (size_t)nb * 5 + 1) {
+        stanli::call_jit(k->block_erfc_slope, xs.data() + at, out.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          const double w = erfc_slope_lane(xs[at + i]);
+          mis_erfc_s += !same_bits(out[i], w) && !both_nan(out[i], w);
+        }
+        stanli::call_jit(k->block_erf, xs.data() + at, out.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          const double w = erf_lane(xs[at + i]);
+          mis_erf += !same_bits(out[i], w) && !both_nan(out[i], w);
+        }
+        stanli::call_jit(k->block_erf_slope, xs.data() + at, out.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          const double w = erf_slope_lane(xs[at + i]);
+          mis_erf_s += !same_bits(out[i], w) && !both_nan(out[i], w);
+        }
+        stanli::call_jit(k->block_digamma, xs.data() + at, out.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          const double x = xs[at + i];
+          const double w = digamma_scalar(x);
+          if (same_bits(out[i], w) || both_nan(out[i], w)) continue;
+          // At -O3 clang emits __sincos_stret in digamma_neg_scalar while
+          // this test compiles at -O0 with separate cos/sin; cancellation
+          // in psi(1+|x|) + pi*cot(pi*d) can amplify 1 ULP of sin/cos.
+          if (x < 0.0 && std::isfinite(x) && x != std::floor(x) &&
+              std::fabs(out[i] - w) <= 1e-14 * std::max(1.0, std::fabs(w)))
+            continue;
+          ++mis_dg;
+        }
+      }
+    }
+    // In-place checks.
+    auto ip = xs;
+    stanli::call_jit(k->block_digamma, ip.data(), ip.data(), (int)ip.size());
+    for (size_t i = 0; i < xs.size(); ++i) {
+      const double x = xs[i];
+      const double w = digamma_scalar(x);
+      if (same_bits(ip[i], w) || both_nan(ip[i], w)) continue;
+      if (x < 0.0 && std::isfinite(x) && x != std::floor(x) &&
+          std::fabs(ip[i] - w) <= 1e-14 * std::max(1.0, std::fabs(w)))
+        continue;
+      ++mis_dg;
+    }
+    expect_eq("tier1 block_erfc_slope matches lane bitwise", (double)mis_erfc_s,
+              0.0);
+    expect_eq("tier1 block_erf matches lane bitwise", (double)mis_erf, 0.0);
+    expect_eq("tier1 block_erf_slope matches lane bitwise", (double)mis_erf_s,
+              0.0);
+    expect_eq("tier1 block_digamma matches scalar bitwise", (double)mis_dg,
+              0.0);
+
+    // Tier-1 block_lbeta vs lbeta_unchecked_scalar (plus negative/NaN/Inf/0).
+    std::vector<double> la, lb;
+    const double lspec[] = {-1.0,  0.0,   1e-20, 0.5,  1.0,  2.5,
+                            9.99,  10.0,  10.01, 50.0, 1e6,  kInf, kNaN};
+    for (double a : lspec) {
+      for (double b : lspec) {
+        la.push_back(a);
+        lb.push_back(b);
+      }
+    }
+    for (int i = 0; i < 200; ++i) {
+      la.push_back(std::exp2(24.0 * unif() - 12.0));
+      lb.push_back(std::exp2(24.0 * unif() - 12.0));
+    }
+    std::vector<double> lo(la.size()), ref(la.size());
+    stanli::call_jit(k->block_lbeta, la.data(), lb.data(), lo.data(),
+                     (int)la.size());
+    block_lbeta(la.data(), lb.data(), ref.data(), (int)la.size());
+    int lb_bad = 0;
+    for (size_t i = 0; i < la.size(); ++i) {
+      if (both_nan(lo[i], ref[i]) || same_bits(lo[i], ref[i])) continue;
+      if (!std::isfinite(lo[i]) || !std::isfinite(ref[i])) {
+        ++lb_bad;
+        continue;
+      }
+      const double scale = std::max(1.0, std::fabs(ref[i]));
+      if (std::fabs(lo[i] - ref[i]) > 1e-13 * scale) ++lb_bad;
+    }
+    // Exact in-place (a == out).
+    auto la_ip = la;
+    stanli::call_jit(k->block_lbeta, la_ip.data(), lb.data(), la_ip.data(),
+                     (int)la.size());
+    for (size_t i = 0; i < la.size(); ++i) {
+      if (!both_nan(la_ip[i], lo[i]) && !same_bits(la_ip[i], lo[i])) ++lb_bad;
+    }
+    expect_eq("tier1 block_lbeta matches block_lbeta", (double)lb_bad, 0.0);
+  }
+
+  // BLOCK_LOG_SUM_EXP, BLOCK_LOG_DIFF_EXP, BLOCK_MULTIPLY_LOG, BLOCK_LOG_MIX.
+  const double vals[] = {-1000.0, -50.0, -10.0, -1.0,  -0.5, -0.0, 0.0,
+                         1e-12,   0.25,  0.5,   0.99,  1.0,  2.5,  10.0,
+                         50.0,    1000.0, -kInf, kInf, kNaN};
+  std::vector<double> a, b, th;
+  for (double x : vals) {
+    for (double y : vals) {
+      a.push_back(x);
+      b.push_back(y);
+      th.push_back((x >= 0.0 && x <= 1.0) ? x : 0.37);
+    }
+  }
+  const int n = (int)a.size();
+  std::vector<double> out(n);
+
+  block_log_sum_exp(a.data(), b.data(), out.data(), n);
+  int lse_bad = 0;
+  for (int i = 0; i < n; ++i) {
+    const double w = stan::math::log_sum_exp(a[i], b[i]);
+    if (both_nan(out[i], w) || same_bits(out[i], w)) continue;
+    if (!std::isfinite(w) || !std::isfinite(out[i]) ||
+        std::fabs(out[i] - w) > 1e-13 * std::max(1.0, std::fabs(w)))
+      ++lse_bad;
+  }
+  expect_eq("block_log_sum_exp matches stan::math", (double)lse_bad, 0.0);
+
+  block_log_diff_exp(a.data(), b.data(), out.data(), n);
+  int lde_bad = 0;
+  for (int i = 0; i < n; ++i) {
+    const double w = stan::math::log_diff_exp(a[i], b[i]);
+    if (both_nan(out[i], w) || same_bits(out[i], w)) continue;
+    if (!std::isfinite(w) || !std::isfinite(out[i]) ||
+        std::fabs(out[i] - w) > 1e-13 * std::max(1.0, std::fabs(w)))
+      ++lde_bad;
+  }
+  expect_eq("block_log_diff_exp matches stan::math", (double)lde_bad, 0.0);
+
+  block_multiply_log(a.data(), b.data(), out.data(), n);
+  int ml_bad = 0;
+  for (int i = 0; i < n; ++i) {
+    const double w = (a[i] == 0.0 && b[i] >= 0.0 && b[i] < kInf)
+                         ? (b[i] == 0.0 ? 0.0 : (b[i] < 1.0 ? -a[i] : a[i]))
+                         : stan::math::multiply_log(a[i], b[i]);
+    if (both_nan(out[i], w) || same_bits(out[i], w)) continue;
+    if (!std::isfinite(w) || !std::isfinite(out[i]) ||
+        std::fabs(out[i] - w) > 1e-13 * std::max(1.0, std::fabs(w)))
+      ++ml_bad;
+  }
+  expect_eq("block_multiply_log matches stan::math", (double)ml_bad, 0.0);
+
+  block_log_mix(th.data(), a.data(), b.data(), out.data(), n);
+  int lm_bad = 0;
+  for (int i = 0; i < n; ++i) {
+    if (std::isnan(a[i]) || std::isnan(b[i]) || std::isnan(th[i]) ||
+        th[i] < 0.0 || th[i] > 1.0) {
+      lm_bad += !std::isnan(out[i]);
+      continue;
+    }
+    const double w = stan::math::log_mix(th[i], a[i], b[i]);
+    if (both_nan(out[i], w) || same_bits(out[i], w)) continue;
+    if (!std::isfinite(w) || !std::isfinite(out[i]) ||
+        std::fabs(out[i] - w) > 1e-13 * std::max(1.0, std::fabs(w)))
+      ++lm_bad;
+  }
+  expect_eq("block_log_mix matches stan::math", (double)lm_bad, 0.0);
+
+  // Overlap safety for block_log_sum_exp and block_log_mix.
+  auto a_ov = a;
+  block_log_sum_exp(a_ov.data(), b.data(), a_ov.data(), n);
+  block_log_sum_exp(a.data(), b.data(), out.data(), n);
+  int ov_bad = 0;
+  for (int i = 0; i < n; ++i)
+    ov_bad += !both_nan(a_ov[i], out[i]) && !same_bits(a_ov[i], out[i]);
+  auto th_ov = th;
+  block_log_mix(th_ov.data(), a.data(), b.data(), th_ov.data(), n);
+  block_log_mix(th.data(), a.data(), b.data(), out.data(), n);
+  for (int i = 0; i < n; ++i)
+    ov_bad += !both_nan(th_ov[i], out[i]) && !same_bits(th_ov[i], out[i]);
+  expect_eq("block log callouts in-place overlap exact", (double)ov_bad, 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1565,5 +1771,6 @@ int main() {
   check_short_lse();
   check_block_libm_and_pow();
   check_block_trig_and_erf();
+  check_tier1_special_and_log_callouts();
   return finish("test_block_math_ulp");
 }

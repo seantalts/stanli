@@ -6437,6 +6437,109 @@ void test_map_loop_block() {
 // partial block at the tail, with a negative invariant and with an infinite
 // one. These fills assume nothing finite; test_block_arm_skip_finite covers
 // a guard whose fill does (ArmGuard::finite).
+void test_block_fmax_fmin_and_callouts() {
+  constexpr int N = 135;  // two full 64-lane blocks + partial/tail
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId a = b.param(Type::scalar());
+  const ValueId b_p = b.param(Type::scalar());
+  const ValueId th = b.param(Type::scalar());
+  const ValueId xs = b.param(Type::vec(N));
+  const ValueId ys = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId xi = b.extract(xs, {iv});
+               const ValueId yi = b.extract(ys, {iv});
+               const ValueId ax = b.binary(BinaryOp::Add, a, xi);
+               const ValueId by = b.binary(BinaryOp::Add, b_p, yi);
+               const ValueId mx = b.binary(BinaryOp::Fmax, ax, by);
+               const ValueId mn = b.binary(BinaryOp::Fmin, ax, by);
+               const ValueId lse = b.binary(BinaryOp::LogSumExp, mx, mn);
+               const ValueId lde = b.binary(BinaryOp::LogDiffExp,
+                                            b.binary(BinaryOp::Add, mx,
+                                                     b.constant(2.0)),
+                                            mn);
+               const ValueId pos_y = b.binary(BinaryOp::Fmax, by,
+                                              b.constant(0.25));
+               const ValueId ml = b.binary(BinaryOp::MultiplyLog, ax, pos_y);
+               const ValueId lm =
+                   b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                           {th, lse, lde}, Type::scalar());
+               b.target_add(b.binary(BinaryOp::Add, lm, ml));
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+    if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+  AdOptions aopt;
+  aopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, aopt);
+  lower_to_core(M->m);
+
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    code = JitRunner::compile(M->m, en, pol, "fmax_fmin_callouts");
+    expect_true("fmax_fmin_callouts JIT compiles", code && code->compiled());
+  }
+
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (int mode : {0, 1}) {  // 0 finite, 1 with NaN/Inf/signed-zero lanes
+    std::vector<double> pt(3 + 2 * N);
+    pt[0] = 0.7;
+    pt[1] = -0.3;
+    pt[2] = 0.4;
+    for (int k = 0; k < N; ++k) {
+      pt[3 + (size_t)k] = 0.5 + 0.02 * (k % 17);
+      pt[3 + N + (size_t)k] = -0.2 + 0.015 * (k % 13);
+    }
+    if (mode == 1) {
+      pt[3 + 5] = nan;
+      pt[3 + N + 5] = 1.0;
+      pt[3 + 11] = 1.0;
+      pt[3 + N + 11] = nan;
+      pt[3 + 17] = nan;
+      pt[3 + N + 17] = nan;
+      pt[3 + 23] = -0.7;   // ax = 0.0
+      pt[3 + N + 23] = 0.3;  // by = 0.0
+      pt[3 + 29] = inf;
+      pt[3 + N + 29] = 2.0;
+    }
+    auto run = runner(*M);
+    std::vector<double> g(pt.size());
+    const double lp = run->gradient(pt.data(), 1.0, g.data());
+    if (mode == 0) expect_true("fmax_fmin_callouts finite lp", std::isfinite(lp));
+    if (code) {
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      std::vector<double> gj(pt.size());
+      const double lpj = rj->gradient(pt.data(), 1.0, gj.data());
+      if (mode == 0) {
+        expect_true("fmax_fmin_callouts lp interp==JIT",
+                    std::memcmp(&lpj, &lp, sizeof(double)) == 0);
+        expect_true("fmax_fmin_callouts grad interp==JIT",
+                    std::memcmp(gj.data(), g.data(),
+                                g.size() * sizeof(double)) == 0);
+      } else {
+        const auto eq_or_nan = [](double x, double y) {
+          return (std::isnan(x) && std::isnan(y)) ||
+                 std::memcmp(&x, &y, sizeof(double)) == 0;
+        };
+        expect_true("fmax_fmin_callouts non-finite lp interp==JIT",
+                    eq_or_nan(lpj, lp));
+        int bad = 0;
+        for (size_t i = 0; i < g.size(); ++i) bad += !eq_or_nan(gj[i], g[i]);
+        expect_eq("fmax_fmin_callouts non-finite grad interp==JIT", (double)bad,
+                  0.0);
+      }
+    }
+  }
+}
+
 void test_block_arm_skip() {
   constexpr int N = 130;  // two full blocks and a tail of two
   auto M = std::make_unique<Model>();
@@ -11837,6 +11940,7 @@ int main() {
       {"map_loop_block", test_map_loop_block},
       {"block_arm_skip", test_block_arm_skip},
       {"block_arm_skip_finite", test_block_arm_skip_finite},
+      {"block_fmax_fmin_and_callouts", test_block_fmax_fmin_and_callouts},
       {"chunk_reduce_64", test_chunk_reduce_64},
       {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
       {"jit_vector_log1m", test_jit_vector_log1m},

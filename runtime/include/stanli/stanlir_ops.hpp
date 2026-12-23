@@ -191,8 +191,8 @@ struct OpTraits {
   X(Mul,         2,  kReadsA | kReadsB,           true,  true,  kBlockInline | kBlockInlinePb)           \
   X(Div,         3,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockInline | kBlockInlinePb)           \
   X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockNoFlags)                           \
-  X(Fmax,        5,  kReadsA | kReadsB,           true,  false, kBlockNoFlags)                           \
-  X(Fmin,        6,  kReadsA | kReadsB,           true,  false, kBlockNoFlags)                           \
+  X(Fmax,        5,  kReadsA | kReadsB,           true,  false, kBlockInline | kBlockInlinePb)           \
+  X(Fmin,        6,  kReadsA | kReadsB,           true,  false, kBlockInline | kBlockInlinePb)           \
   X(Atan2,       7,  kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
   X(Hypot,       8,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockNoFlags)                           \
   X(IAdd,        9,  0,                           false, false, kBlockNoFlags)                           \
@@ -700,7 +700,7 @@ inline constexpr bool binary_block_pb_lane_call(BinaryOp op) {
               nullptr);
 }
 
-static_assert(STANLI_JIT_FN_COUNT == 27,
+static_assert(STANLI_JIT_FN_COUNT == 31,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

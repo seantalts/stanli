@@ -84,10 +84,17 @@ using UnaryPbLoop = void (*)(const double*, const double*, const double*,
 using BinaryPbLoop = void (*)(const double*, const double*, const double*,
                               const double*, double*, double*, int64_t,
                               uint8_t);
+using TernaryLoop = void (*)(const double* __restrict, const double* __restrict,
+                             const double* __restrict, double* __restrict,
+                             int64_t);
+using TernaryPbLoop = void (*)(const double*, const double*, const double*,
+                               const double*, const double*, double*, double*,
+                               double*, int64_t);
 enum class K : uint8_t {
   Unary,
   Binary,
   Fma,
+  LogMix,
   Cmp,
   Select,
   Copy,
@@ -104,6 +111,7 @@ enum class K : uint8_t {
   AccUnary,         // unary pullback
   AccBinary,        // binary pullback
   AccTernary,       // fma pullback
+  AccLogMix,        // log_mix pullback
   BinVS,            // a (op) scalar b: Add, Sub, Mul, Div
   BinSV,            // scalar a (op) b
   RejectNonFinite,  // fail when a lane of a is NaN, or (flag) infinite

@@ -602,6 +602,9 @@ STANLI_BLOCK_ALWAYS_INLINE double digamma_lane(double x) noexcept {
 
 // Cold reflection formula for negative finite x.
 STANLI_BLOCK_NOINLINE inline double digamma_neg_scalar(double x) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
   const double ax = -x;
   const double rnd = std::round(ax);
   const double d = ax - rnd;  // exact by Sterbenz in [-0.5, 0.5]
