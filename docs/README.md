@@ -26,7 +26,7 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | [Distribution coverage](coverage.md) | You want to see which densities, CDFs, and transforms are supported. |
 | [Stan language extensions](language-extensions.md) | You want to write custom derivatives with `@vjp` or `@grad`, vectorize functions with `@vectorize`, or mark parameters with `@latent`. |
 | [Standard library in Stan](../runtime/stdlib/README.md) | You want to read the Stan source of a distribution or helper that stanli uses. |
-| [`lp__` and dropped constants](lp-constant.md) | You want to know which constant terms `~` omits from `lp__`. |
+| [Comparing `lp__` & accuracy against CmdStan](lp-constant.md) | You want to know why `lp__` can differ from CmdStan/`rstan` by a constant under `~`, or why `stanli` can be more accurate in tails. |
 | [Benchmarks](benchmarks.md) | You want native speed numbers across the model corpus and how they are measured. |
 | [Interpreter & WASM benchmarks](interpreter-wasm-benchmarks.md) | You want WebAssembly and interpreter performance numbers. |
 | [Install size](install-size.md) | You want to know what makes up the shared library and wheels. |

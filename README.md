@@ -146,6 +146,17 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   of <!--gen:corpus_bitwise-->55<!--/gen--> are bitwise identical, and
   the worst relative deviation is <!--gen:corpus_worst-->7.1e-13<!--/gen-->
   ([every model](TESTING.md#every-model)).
+- **Comparing against CmdStan or `rstan`:** If `log_prob()` or `lp__` does not
+  match CmdStan or `rstan` bit-for-bit, do not assume CmdStan is the ground
+  truth: (1) under `~` / `_lupdf`, `lp__` can differ by a fixed
+  parameter-independent constant because stanli drops data-only constants
+  uniformly across densities (while gradients, `lp__` differences, and
+  `_lpdf`/`_lpmf` match), and (2) against an 80-digit oracle across 370 models,
+  stanli is closer to the true mathematical value than CmdStan on **176 vs 82**
+  models for log density and **221 vs 56** for gradients
+  ([TESTING.md](TESTING.md#how-accurate-each-engine-is)). See
+  [Comparing `lp__` & accuracy against CmdStan](docs/lp-constant.md) for
+  examples where CmdStan loses precision in tails while stanli stays exact.
 - **Language & distribution coverage:** We test stanc3's own language suite
   ([tests/stanc3_good/README.md](tests/stanc3_good/README.md)), all
   of the <!--gen:lang_verified-->14/14<!--/gen--> regression models
@@ -202,7 +213,7 @@ Browse the full map in [docs/README.md](docs/README.md).
   [Language extensions](docs/language-extensions.md),
   [Benchmarks](docs/benchmarks.md),
   [WASM & interpreter benchmarks](docs/interpreter-wasm-benchmarks.md),
-  [`lp__` and dropped constants](docs/lp-constant.md)
+  [Comparing `lp__` & accuracy against CmdStan](docs/lp-constant.md)
 - **Architecture & contributing:** [How it works](docs/how-it-works.md),
   [Optimization passes](docs/optimizations.md),
   [Lowering walkthrough](docs/lowering-walkthrough.md),
