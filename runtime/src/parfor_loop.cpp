@@ -4981,7 +4981,8 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
         }
         if (op.kind != OpKind::For || op.n_out == 0) continue;
         if (skipped_ops.count(oi.v)) continue;
-        if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
+        if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)) != 0)
+          continue;
         SegPlan plan =
             analyze_segmented_parfor_impl(m, stage, def, uses, r, oi);
         if (!plan.info.safe) {
@@ -5108,7 +5109,8 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       // 1-2 ns per trip, whereas outlining strips kForBlock and adds
       // chunk-buffer copy overhead. An explicit ChunkScope still outlines them
       // for tests.
-      if (override_chunks == 0 && (op.law & kForBlock) != 0) continue;
+      if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)) != 0)
+        continue;
       const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
       if (!info.safe) continue;
       int64_t chunks = 1;

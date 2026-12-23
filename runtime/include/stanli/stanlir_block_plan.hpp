@@ -45,6 +45,9 @@ struct BlockLoopPlan {
   struct TargetAdd {
     uint32_t val = 0;
     bool compensated = false;
+    // Optional active-If mask condition (mask_cond == kNone: unconditional).
+    uint32_t mask_cond = kNone;
+    bool mask_when_true = false;
   };
 
   std::vector<uint32_t> body_vals;

@@ -603,6 +603,17 @@ void log_mix_pb_loop(const double* a, const double* b, const double* c,
   if (cp.eligible) {
     compile_block_prog(m, fn, op, cp.plan, cp.prog);
     cp.eligible = cp.prog.ok;
+    // Masked active-If loops cannot use fuse_chunk/single_run_commit, so a
+    // loop shorter than one full 64-lane tile runs faster as a plain scalar
+    // loop in both VM and JIT.
+    if (cp.eligible && cp.prog.has_if_mask && cp.const_bounds) {
+      const auto ilo = cache.consts.vals.find(m.in(op, 0).v);
+      const auto ihi = cache.consts.vals.find(m.in(op, 1).v);
+      if (ilo != cache.consts.vals.end() && ihi != cache.consts.vals.end() &&
+          std::isfinite(ilo->second) && std::isfinite(ihi->second) &&
+          (int64_t)ihi->second - (int64_t)ilo->second + 1 < blk::kTile)
+        cp.eligible = false;
+    }
   }
   return cp;
 }
@@ -643,8 +654,16 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   p.shadow0 = nt;
   nt += (int32_t)plan.shadow_writes.size();
   p.shadow_partial.assign(plan.shadow_writes.size(), 0);
+  p.shadow_mask.assign(plan.shadow_writes.size(), blk::Prog::MaskRef{});
   p.sink = nt++;
   p.scratch = nt++;
+  const auto get_if_slot = [&](int32_t cond_tile) -> int32_t {
+    for (size_t i = 0; i < p.if_conds.size(); ++i)
+      if (p.if_conds[i] == cond_tile) return (int32_t)i;
+    p.if_conds.push_back(cond_tile);
+    return (int32_t)p.if_conds.size() - 1;
+  };
+  blk::Prog::MaskRef cur_mask{};
   const auto operand = [&](ValueId v) -> int32_t {
     if (const int32_t t = tile(v); t >= 0) return t;
     tile_of[v.v] = nt;
@@ -670,7 +689,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       ok = false;
       return p.sink;
     }
-    if (partial) p.shadow_partial[sw] = 1;
+    if (partial || cur_mask.slot >= 0) p.shadow_partial[sw] = 1;
+    if (cur_mask.slot >= 0) p.shadow_mask[sw] = cur_mask;
     return p.shadow0 + (int32_t)sw++;
   };
   const auto callout_of = [](const BlockCalloutInfo* info) -> const void* {
@@ -693,8 +713,9 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       case OpKind::Unary: {
         const ValueId xv = in(0);
         const auto u = (UnaryOp)x.sub;
-        if (!in_body.count(xv.v)) {
-          // The JIT calls once and splats too.
+        if (!in_body.count(xv.v) && cur_mask.slot < 0) {
+          // The JIT calls once and splats too. Never hoist out of an active
+          // If arm, since the op may reject when the arm is never taken.
           p.inv_unary.push_back({operand(xv), out(0), u, x.aux});
           return;
         }
@@ -822,16 +843,43 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         }
         const int32_t cond = operand(in(0));
         if (x.n_out == 0) {
+          bool is_rej = false;
           bool reject_on_true = true;
           for (const auto& ri : plan.reject_ifs)
             if (ri.op_idx == oi.v) {
+              is_rej = true;
               reject_on_true = ri.reject_on_true;
               break;
             }
-          I.k = K::Reject;
-          I.a = cond;
-          I.flag = reject_on_true ? 1 : 0;
-          break;
+          if (is_rej) {
+            I.k = K::Reject;
+            I.a = cond;
+            I.flag = reject_on_true ? 1 : 0;
+            break;
+          }
+          // Non-nested active If: emit IfBegin/IfEnd per non-empty arm.
+          const int32_t slot = get_if_slot(cond);
+          const blk::Prog::MaskRef saved = cur_mask;
+          for (int r = 0; r < 2; ++r) {
+            const auto& rops = m.regions[x.first_region + r].ops;
+            if (rops.empty()) continue;
+            Instr beg{};
+            beg.k = K::IfBegin;
+            beg.a = cond;
+            beg.flag = (uint8_t)r;  // 0: then (cond != 0), 1: else (cond == 0)
+            beg.d = slot;
+            const size_t beg_idx = p.code.size();
+            p.code.push_back(beg);
+            cur_mask = {slot, (uint8_t)(r == 0 ? 1 : 0)};
+            for (OpId roi : rops) self(roi, false, self);
+            cur_mask = saved;
+            Instr end{};
+            end.k = K::IfEnd;
+            end.d = slot;
+            p.code.push_back(end);
+            p.code[beg_idx].y = (int32_t)p.code.size();
+          }
+          return;
         }
         OpId yield[2];
         for (int r = 0; r < 2; ++r) {
@@ -1015,8 +1063,16 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         if (plan.arm_guards[h].when_true) p.guards[g].same_true |= 1u << h;
       }
   if (sw != plan.shadow_writes.size()) return;
-  for (const auto& ta : plan.target_adds)
+  for (const auto& ta : plan.target_adds) {
     p.target_tiles.push_back(operand(ValueId{ta.val}));
+    if (ta.mask_cond != kNone) {
+      const int32_t slot = get_if_slot(operand(ValueId{ta.mask_cond}));
+      p.target_masks.push_back(
+          {slot, ta.mask_when_true ? (uint8_t)1 : (uint8_t)0});
+    } else {
+      p.target_masks.push_back({-1, 0});
+    }
+  }
   p.ntiles = nt;
 
   // Schedule within the loop (the values do not change): a read of a local
@@ -1036,19 +1092,32 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     if (is_cell(t)) state[t - cell0] = kUnknown;
   };
   std::vector<Instr> kept;
+  int if_depth = 0;
   for (const Instr& I : p.code) {
+    if (I.k == K::IfBegin) {
+      ++if_depth;
+      std::fill(state.begin(), state.end(), kUnknown);
+      kept.push_back(I);
+      continue;
+    }
+    if (I.k == K::IfEnd) {
+      if (if_depth > 0) --if_depth;
+      std::fill(state.begin(), state.end(), kUnknown);
+      kept.push_back(I);
+      continue;
+    }
     switch (I.k) {
       case K::AdjZero:
         kept.push_back(I);
-        state[I.da - cell0] = kZero;
+        if (if_depth == 0) state[I.da - cell0] = kZero;
         continue;
       case K::AccLp:
         kept.push_back(I);
-        if (is_cell(I.da))
+        if (if_depth == 0 && is_cell(I.da))
           state[I.da - cell0] = state[I.da - cell0] == kZero ? kLp : kUnknown;
         continue;
       case K::Copy:
-        if (is_cell(I.a) && state[I.a - cell0] != kUnknown) {
+        if (if_depth == 0 && is_cell(I.a) && state[I.a - cell0] != kUnknown) {
           if (state[I.a - cell0] == kZero)
             p.consts.push_back({I.y, 0.0});
           else
@@ -1065,8 +1134,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
                                : I.k == K::Fma || I.k == K::Cmp ||
                                      I.k == K::Select || I.k == K::Bool ||
                                      I.k == K::Copy;
-    if (pure_lane && I.y >= 0 && I.y < cell0 && !is_cell(I.a) &&
-        (I.a < 0 || inv[I.a]) && (I.b < 0 || inv[I.b]) &&
+    if (pure_lane && if_depth == 0 && I.y >= 0 && I.y < cell0 &&
+        !is_cell(I.a) && (I.a < 0 || inv[I.a]) && (I.b < 0 || inv[I.b]) &&
         (I.c < 0 || inv[I.c])) {
       p.hoisted.push_back(I);
       inv[I.y] = 1;
@@ -1120,6 +1189,11 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         keep[i] = 0;
         continue;
       }
+      if (I.k == K::IfBegin) {
+        if (I.a >= 0) live[I.a] = 1;
+        continue;
+      }
+      if (I.k == K::IfEnd) continue;
       for (int32_t t : {I.a, I.b, I.c, I.d})
         if (t >= 0) live[t] = 1;
       if (I.k == K::AccLogMix && I.y >= 0) live[I.y] = 1;
@@ -1135,6 +1209,11 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   {
     std::vector<int32_t> uses((size_t)nt, 0);
     for (const Instr& I : p.code) {
+      if (I.k == K::IfBegin) {
+        if (I.a >= 0) ++uses[I.a];
+        continue;
+      }
+      if (I.k == K::IfEnd) continue;
       for (int32_t t : {I.a, I.b, I.c, I.d})
         if (t >= 0) ++uses[t];
       if (I.k == K::AccLogMix && I.y >= 0) ++uses[I.y];
@@ -1142,7 +1221,9 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     for (int32_t t : p.target_tiles) ++uses[t];
     const auto def_of = [&](size_t before, int32_t t) -> int64_t {
       for (size_t j = before; j-- > 0;)
-        if (p.code[j].k != K::AccLogMix && p.code[j].y == t) return (int64_t)j;
+        if (p.code[j].k != K::AccLogMix && p.code[j].k != K::IfBegin &&
+            p.code[j].k != K::IfEnd && p.code[j].y == t)
+          return (int64_t)j;
       return -1;
     };
     const auto is_inf_const = [&](int32_t t) {
@@ -1218,7 +1299,9 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     bool written = false;
     for (size_t j = i + 1; j < p.code.size() && !written; ++j) {
       const Instr& J = p.code[j];
-      written = J.y == I.a || J.da == I.a || J.db == I.a || J.dc == I.a;
+      written = (J.k != K::IfBegin && J.k != K::IfEnd && J.k != K::AccLogMix &&
+                 J.y == I.a) ||
+                J.da == I.a || J.db == I.a || J.dc == I.a;
     }
     if (!written) I.flag = 1;
   }
@@ -1259,9 +1342,26 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       for (uint32_t g = 0; g < p.guards.size(); ++g)
         if (((I.guards >> g) & 1u) && !written[p.guards[g].cond])
           off |= 1u << g;
-      if (I.k != K::AccLogMix && I.y >= 0) written[I.y] = 1;
+      if (I.k != K::AccLogMix && I.k != K::IfBegin && I.k != K::IfEnd &&
+          I.y >= 0)
+        written[I.y] = 1;
     }
     for (Instr& I : p.code) I.guards &= (uint16_t)~off;
+  }
+  // Recompute IfBegin skip targets after instruction removal passes.
+  {
+    std::vector<size_t> if_stack;
+    for (size_t i = 0; i < p.code.size(); ++i) {
+      if (p.code[i].k == K::IfBegin) {
+        if_stack.push_back(i);
+      } else if (p.code[i].k == K::IfEnd) {
+        if (!if_stack.empty()) {
+          p.code[if_stack.back()].y = (int32_t)(i + 1);
+          if_stack.pop_back();
+        }
+      }
+    }
+    p.has_if_mask = !p.if_conds.empty();
   }
   p.ok = true;
 }
@@ -1306,6 +1406,8 @@ struct BlockScratch {
   };
   std::vector<ShadowRt> shadows;
   std::vector<double*> ptr;
+  std::vector<uint64_t> if_masks;
+  std::vector<uint8_t> if_mask_ready;
 };
 
 struct ChunkSite {
@@ -2129,39 +2231,98 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   double tmpA[64];
 
   const double lp_adj = f_.lp_adj;
+  const int32_t cell0 = p.shadow0 - (int32_t)plan.cell_tiles.size();
+  const auto is_local_cell = [&](int32_t t) {
+    return t >= cell0 && t < p.shadow0;
+  };
+  const auto ensure_if_mask = [&](int32_t slot, int64_t n) -> uint64_t {
+    if (!sc.if_mask_ready[(size_t)slot]) {
+      const double* c = tile(p.if_conds[(size_t)slot]);
+      uint64_t m = 0;
+      for (int64_t l = 0; l < n; ++l)
+        if (c[l] != 0.0) m |= uint64_t{1} << l;
+      sc.if_masks[(size_t)slot] = m;
+      sc.if_mask_ready[(size_t)slot] = 1;
+    }
+    return sc.if_masks[(size_t)slot];
+  };
+  const auto ref_mask = [&](const blk::Prog::MaskRef& mr, int64_t n,
+                            uint64_t all_mask) -> uint64_t {
+    const uint64_t m = ensure_if_mask(mr.slot, n);
+    return mr.want_true ? m : (~m & all_mask);
+  };
   // Runs one instruction over n lanes; false when a lane fails.
-  const auto step = [&](const blk::Instr& I, int64_t n, bool full) -> bool {
+  const auto step = [&](const blk::Instr& I, int64_t n, bool full,
+                        uint64_t cur_mask, uint64_t all_mask) -> bool {
+    const bool masked = cur_mask != all_mask;
     switch (I.k) {
+      case K::IfBegin:
+      case K::IfEnd:
+        return true;
       case K::Unary:
-        if (full && I.callout)
+        if (masked) {
+          const double* a = tile(I.a);
+          double* y = tile(I.y);
+          auto fn_lane = reinterpret_cast<blk::UnaryLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u) fn_lane(a + l, y + l, 1, I.aux);
+        } else if (full && I.callout) {
           reinterpret_cast<stanli_jit_block_unary_fn>(
               const_cast<void*>(I.callout))(tile(I.a), tile(I.y), (int32_t)n);
-        else
+        } else {
           reinterpret_cast<blk::UnaryLoop>(I.lane)(tile(I.a), tile(I.y), n,
                                                    I.aux);
+        }
         break;
       case K::Binary:
-        if (full && I.callout)
+        if (masked) {
+          const double* a = tile(I.a);
+          const double* b = tile(I.b);
+          double* y = tile(I.y);
+          auto fn_lane = reinterpret_cast<blk::BinaryLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u) fn_lane(a + l, b + l, y + l, 1);
+        } else if (full && I.callout) {
           reinterpret_cast<stanli_jit_block_binary_fn>(const_cast<void*>(
               I.callout))(tile(I.a), tile(I.b), tile(I.y), (int32_t)n);
-        else
+        } else {
           reinterpret_cast<blk::BinaryLoop>(I.lane)(tile(I.a), tile(I.b),
                                                     tile(I.y), n);
+        }
         break;
       case K::LogMix:
-        if (full && I.callout)
+        if (masked) {
+          const double* a = tile(I.a);
+          const double* b = tile(I.b);
+          const double* c = tile(I.c);
+          double* y = tile(I.y);
+          auto fn_lane = reinterpret_cast<blk::TernaryLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u) fn_lane(a + l, b + l, c + l, y + l, 1);
+        } else if (full && I.callout) {
           reinterpret_cast<stanli_jit_block_ternary_fn>(
               const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
                                             tile(I.y), (int32_t)n);
-        else
+        } else {
           reinterpret_cast<blk::TernaryLoop>(I.lane)(tile(I.a), tile(I.b),
                                                      tile(I.c), tile(I.y), n);
+        }
         break;
-      case K::AccLogMix:
-        reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
-            tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.y), tile(I.da),
-            tile(I.db), tile(I.dc), n);
+      case K::AccLogMix: {
+        if (masked) {
+          auto fn_lane = reinterpret_cast<blk::TernaryPbLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u)
+              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
+                      tile(I.d) + l, tile(I.y) + l, tile(I.da) + l,
+                      tile(I.db) + l, tile(I.dc) + l, 1);
+        } else {
+          reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
+              tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.y), tile(I.da),
+              tile(I.db), tile(I.dc), n);
+        }
         break;
+      }
       case K::Fma: {
         const double* __restrict a = tile(I.a);
         const double* __restrict b = tile(I.b);
@@ -2225,10 +2386,16 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         break;
       }
       case K::Copy:
-        if (I.flag)
+        if (masked && is_local_cell(I.y)) {
+          const double* a = tile(I.a);
+          double* y = tile(I.y);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u) y[l] = a[l];
+        } else if (I.flag) {
           P[I.y] = P[I.a];
-        else
+        } else {
           std::memcpy(tile(I.y), tile(I.a), (size_t)n * sizeof(double));
+        }
         break;
       case K::Bool: {
         const double* __restrict a = tile(I.a);
@@ -2281,7 +2448,9 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         const double* c = tile(I.a);
         const bool on_true = I.flag != 0;
         bool hit = false;
-        for (int64_t l = 0; l < n; ++l) hit |= (c[l] != 0.0) == on_true;
+        for (int64_t l = 0; l < n; ++l)
+          if (!masked || ((cur_mask >> l) & 1u))
+            hit |= (c[l] != 0.0) == on_true;
         if (hit) return false;
         break;
       }
@@ -2289,33 +2458,67 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         const double* __restrict a = tile(I.a);
         bool hit = false;
         if (I.flag == 1)
-          for (int64_t l = 0; l < n; ++l)
-            hit |= !(std::fabs(a[l]) < std::numeric_limits<double>::infinity());
+          for (int64_t l = 0; l < n; ++l) {
+            if (!masked || ((cur_mask >> l) & 1u))
+              hit |=
+                  !(std::fabs(a[l]) < std::numeric_limits<double>::infinity());
+          }
         else if (I.flag == 2)
-          for (int64_t l = 0; l < n; ++l) hit |= !(a[l] >= 0.0 && a[l] <= 1.0);
+          for (int64_t l = 0; l < n; ++l) {
+            if (!masked || ((cur_mask >> l) & 1u))
+              hit |= !(a[l] >= 0.0 && a[l] <= 1.0);
+          }
         else
-          for (int64_t l = 0; l < n; ++l) hit |= a[l] != a[l];
+          for (int64_t l = 0; l < n; ++l) {
+            if (!masked || ((cur_mask >> l) & 1u)) hit |= a[l] != a[l];
+          }
         if (hit) return false;
         break;
       }
       case K::AdjZero:
-        std::fill_n(tile(I.da), n, 0.0);
+        if (!masked) {
+          std::fill_n(tile(I.da), n, 0.0);
+        } else {
+          double* d = tile(I.da);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u) d[l] = 0.0;
+        }
         break;
       case K::AccAdd: {
         const double* __restrict a = tile(I.a);
         double* __restrict d = tile(I.da);
-        if (I.asg)
+        const bool mcell = masked && is_local_cell(I.da);
+        if (mcell) {
+          if (I.asg) {
+            for (int64_t l = 0; l < n; ++l)
+              if ((cur_mask >> l) & 1u) d[l] = a[l];
+          } else {
+            for (int64_t l = 0; l < n; ++l)
+              if ((cur_mask >> l) & 1u) d[l] += a[l];
+          }
+        } else if (I.asg) {
           std::memcpy(d, a, (size_t)n * sizeof(double));
-        else
+        } else {
           for (int64_t l = 0; l < n; ++l) d[l] += a[l];
+        }
         break;
       }
       case K::AccLp: {
         double* d = tile(I.da);
-        if (I.asg)
+        const bool mcell = masked && is_local_cell(I.da);
+        if (mcell) {
+          if (I.asg) {
+            for (int64_t l = 0; l < n; ++l)
+              if ((cur_mask >> l) & 1u) d[l] = lp_adj;
+          } else {
+            for (int64_t l = 0; l < n; ++l)
+              if ((cur_mask >> l) & 1u) d[l] += lp_adj;
+          }
+        } else if (I.asg) {
           std::fill_n(d, n, lp_adj);
-        else
+        } else {
           for (int64_t l = 0; l < n; ++l) d[l] += lp_adj;
+        }
         break;
       }
       case K::AccSelect: {
@@ -2323,16 +2526,22 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         const double* a = tile(I.a);
         double* d = tile(I.da);
         const bool want = I.flag != 0;
+        const bool mcell = masked && is_local_cell(I.da);
         if (I.asg)
-          for (int64_t l = 0; l < n; ++l)
+          for (int64_t l = 0; l < n; ++l) {
+            if (mcell && !((cur_mask >> l) & 1u)) continue;
             d[l] = (c[l] != 0.0) == want ? a[l] : -0.0;
+          }
         else
-          for (int64_t l = 0; l < n; ++l)
+          for (int64_t l = 0; l < n; ++l) {
+            if (mcell && !((cur_mask >> l) & 1u)) continue;
             if ((c[l] != 0.0) == want) d[l] += a[l];
+          }
         if (I.d >= 0) {
           uint8_t* msk = sc.smask.data() + (size_t)I.d * kTile;
           for (int64_t l = 0; l < n; ++l)
-            if ((c[l] != 0.0) == want) msk[l] = 1;
+            if ((!masked || ((cur_mask >> l) & 1u)) && (c[l] != 0.0) == want)
+              msk[l] = 1;
         }
         break;
       }
@@ -2351,8 +2560,14 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
             {real_cell(dv), dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
         break;
       }
-      case K::AccUnary:
-        if (full && I.callout) {
+      case K::AccUnary: {
+        if (masked) {
+          auto fn_lane = reinterpret_cast<blk::UnaryPbLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u)
+              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
+                      tile(I.da) + l, 1, I.aux);
+        } else if (full && I.callout) {
           double* slope = tile(p.scratch);
           reinterpret_cast<stanli_jit_block_unary_fn>(
               const_cast<void*>(I.callout))(tile(I.a), slope, (int32_t)n);
@@ -2364,11 +2579,21 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
               tile(I.a), tile(I.b), tile(I.c), tile(I.da), n, I.aux);
         }
         break;
-      case K::AccBinary:
-        reinterpret_cast<blk::BinaryPbLoop>(I.lane)(
-            tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.da), tile(I.db),
-            n, I.law);
+      }
+      case K::AccBinary: {
+        if (masked) {
+          auto fn_lane = reinterpret_cast<blk::BinaryPbLoop>(I.lane);
+          for (int64_t l = 0; l < n; ++l)
+            if ((cur_mask >> l) & 1u)
+              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
+                      tile(I.d) + l, tile(I.da) + l, tile(I.db) + l, 1, I.law);
+        } else {
+          reinterpret_cast<blk::BinaryPbLoop>(I.lane)(
+              tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.da),
+              tile(I.db), n, I.law);
+        }
         break;
+      }
       case K::AccTernary: {
         const double* a = tile(I.a);
         const double* b = tile(I.b);
@@ -2377,27 +2602,44 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         double* db = tile(I.db);
         double* dc = tile(I.dc);
         const bool neg_p = (I.flag & 1) != 0, neg_c = (I.flag & 2) != 0;
+        const bool ma = masked && is_local_cell(I.da);
+        const bool mb = masked && is_local_cell(I.db);
+        const bool mc = masked && is_local_cell(I.dc);
         if (I.flag & 4) {
           if (I.asg & 1)
-            for (int64_t l = 0; l < n; ++l)
+            for (int64_t l = 0; l < n; ++l) {
+              if (ma && !((cur_mask >> l) & 1u)) continue;
               da[l] = neg_p ? -(t[l] * b[l]) : (t[l] * b[l]);
+            }
           else
-            for (int64_t l = 0; l < n; ++l)
+            for (int64_t l = 0; l < n; ++l) {
+              if (ma && !((cur_mask >> l) & 1u)) continue;
               da[l] += neg_p ? -(t[l] * b[l]) : (t[l] * b[l]);
+            }
         }
         if (I.flag & 8) {
           if (I.asg & 2)
-            for (int64_t l = 0; l < n; ++l)
+            for (int64_t l = 0; l < n; ++l) {
+              if (mb && !((cur_mask >> l) & 1u)) continue;
               db[l] = neg_p ? -(t[l] * a[l]) : (t[l] * a[l]);
+            }
           else
-            for (int64_t l = 0; l < n; ++l)
+            for (int64_t l = 0; l < n; ++l) {
+              if (mb && !((cur_mask >> l) & 1u)) continue;
               db[l] += neg_p ? -(t[l] * a[l]) : (t[l] * a[l]);
+            }
         }
         if (I.flag & 16) {
           if (I.asg & 4)
-            for (int64_t l = 0; l < n; ++l) dc[l] = neg_c ? -t[l] : t[l];
+            for (int64_t l = 0; l < n; ++l) {
+              if (mc && !((cur_mask >> l) & 1u)) continue;
+              dc[l] = neg_c ? -t[l] : t[l];
+            }
           else
-            for (int64_t l = 0; l < n; ++l) dc[l] += neg_c ? -t[l] : t[l];
+            for (int64_t l = 0; l < n; ++l) {
+              if (mc && !((cur_mask >> l) & 1u)) continue;
+              dc[l] += neg_c ? -t[l] : t[l];
+            }
         }
         break;
       }
@@ -2439,7 +2681,8 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     return true;
   };
   for (int32_t t : p.lp_tiles) std::fill_n(tile(t), W, 0.0 + lp_adj);
-  for (const blk::Instr& I : p.hoisted) step(I, W, false);
+  for (const blk::Instr& I : p.hoisted)
+    step(I, W, false, ~uint64_t{0}, ~uint64_t{0});
 
   // The arm guards whose invariants are finite for this loop.
   uint32_t guards_ok = 0;
@@ -2460,9 +2703,29 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         std::fill_n(sc.smask.data() + k * kTile, n, uint8_t{0});
     }
     sc.deferred.clear();
+    const uint64_t all_mask = n >= 64 ? ~uint64_t{0} : ((uint64_t{1} << n) - 1);
+    uint64_t cur_mask = all_mask;
+    if (p.has_if_mask) {
+      sc.if_masks.assign(p.if_conds.size(), 0);
+      sc.if_mask_ready.assign(p.if_conds.size(), 0);
+    }
     // Which guards hold on these lanes, found when an op first asks.
     uint32_t known = 0, holds = 0;
-    for (const blk::Instr& I : p.code) {
+    for (size_t pc = 0; pc < p.code.size(); ++pc) {
+      const blk::Instr& I = p.code[pc];
+      if (I.k == K::IfBegin) {
+        const uint64_t m = ensure_if_mask(I.d, n);
+        cur_mask = I.flag ? (~m & all_mask) : m;
+        if (cur_mask == 0) {
+          pc = (size_t)I.y - 1;
+          cur_mask = all_mask;
+        }
+        continue;
+      }
+      if (I.k == K::IfEnd) {
+        cur_mask = all_mask;
+        continue;
+      }
       if (I.guards) {
         for (uint32_t ask = I.guards & guards_ok & ~known; ask;
              ask &= ask - 1) {
@@ -2491,15 +2754,20 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
           continue;
         }
       }
-      if (!step(I, n, full)) return false;
+      if (!step(I, n, full, cur_mask, all_mask)) return false;
     }
     return true;
   };
 
   // Adds lane by lane, in trip order, what the scalar loop would add.
   const auto commit_lanes = [&](int64_t n) {
+    const uint64_t all_mask = n >= 64 ? ~uint64_t{0} : ((uint64_t{1} << n) - 1);
     for (int64_t l = 0; l < n; ++l) {
       for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+        if (p.has_if_mask && p.target_masks[k].slot >= 0) {
+          const uint64_t am = ref_mask(p.target_masks[k], n, all_mask);
+          if (!((am >> l) & 1u)) continue;
+        }
         const double v = tile(p.target_tiles[k])[l];
         if (plan.target_adds[k].compensated)
           fold_add(f_.lp, v, f_.lp_comp);
@@ -2507,7 +2775,12 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
           f_.lp += v;
       }
       for (size_t k = 0; k < n_sh; ++k) {
-        if (!sc.smask[k * kTile + (size_t)l]) continue;
+        if (p.has_if_mask && p.shadow_mask[k].slot >= 0) {
+          const uint64_t am = ref_mask(p.shadow_mask[k], n, all_mask);
+          if (!((am >> l) & 1u)) continue;
+        } else if (!sc.smask[k * kTile + (size_t)l]) {
+          continue;
+        }
         const double v = tile(p.shadow0 + (int32_t)k)[l];
         double* cell = sc.shadows[k].cell;
         double* comp = sc.shadows[k].comp;
@@ -2568,7 +2841,17 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
       double tent_lp = f_.lp, tent_lp_comp = f_.lp_comp;
       bool ok = true;
       for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-        const double cs = chunk_reduce_64_plain(tile(p.target_tiles[k]));
+        const double* tv = tile(p.target_tiles[k]);
+        if (p.has_if_mask && p.target_masks[k].slot >= 0) {
+          const uint64_t am = ref_mask(p.target_masks[k], 64, ~uint64_t{0});
+          if (am == 0) continue;
+          if (am != ~uint64_t{0}) {
+            for (int64_t l = 0; l < 64; ++l)
+              tmpA[l] = ((am >> l) & 1u) ? tv[l] : -0.0;
+            tv = tmpA;
+          }
+        }
+        const double cs = chunk_reduce_64_plain(tv);
         if (plan.target_adds[k].compensated) {
           if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
                                       tent_lp_comp)) {
@@ -2586,7 +2869,15 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
       }
       for (size_t k = 0; ok && k < n_sh; ++k) {
         const double* sv = tile(p.shadow0 + (int32_t)k);
-        if (p.shadow_partial[k]) {
+        if (p.has_if_mask && p.shadow_mask[k].slot >= 0) {
+          const uint64_t am = ref_mask(p.shadow_mask[k], 64, ~uint64_t{0});
+          if (am == 0) continue;
+          if (am != ~uint64_t{0}) {
+            for (int64_t l = 0; l < 64; ++l)
+              tmpA[l] = ((am >> l) & 1u) ? sv[l] : -0.0;
+            sv = tmpA;
+          }
+        } else if (p.shadow_partial[k]) {
           const uint8_t* msk = sc.smask.data() + k * kTile;
           bool any = false;
           for (int64_t l = 0; l < 64; ++l) {

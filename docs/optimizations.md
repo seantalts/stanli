@@ -31,7 +31,7 @@ multiply-add) are permitted, while domain checks, rejection behavior, and
 | Repeated rows / sufficient-statistic GLM (`ch12_m12_4`) | Sufficient-statistic / repeated-row collapse | **4,070×** vs. CmdStan (1T) |
 | Discrete / logit design matrix (`nes_logit_model`) | Sufficient-statistic / repeated-row collapse | **58.3×** vs. CmdStan (1T) |
 | Vectorized likelihoods (`radon_pooled`) | Stdlib inlining, staging & SIMD fusion | **32.8×** vs. CmdStan (1T) |
-| Special densities (`s2_com_poisson`) | Stdlib inlining + `veclift` micro-kernels | **23.3×** vs. CmdStan (1T) |
+| User-defined densities (`s2_com_poisson`) | Stan function inlining + hoisting + static AD + `veclift` JIT | **23.3×** vs. CmdStan (1T) |
 | Small fixed-size matrix ops (`ctsem_ctsm_400`) | Inline small-matrix lowering | **15.3×** vs. CmdStan (1T) |
 | Heavy independent per-observation loop (`cm_invgaussian`) | Automatic `OP_PAR_FOR` | **6.9×** (1T → 8T) |
 | Multi-subject resetting recurrence (`ctsem_ctsm_post4_100`) | Data-segmented `OP_PAR_FOR` | **5.8×** (1T → 8T) |
@@ -437,7 +437,7 @@ for (i in 1:N_subjects)
 | `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,070×** |
 | `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **58.3×** |
 | `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **32.8×** |
-| `s2_com_poisson` | Stdlib inlining + `veclift` micro-kernels (vs. CmdStan, 1T) | **23.3×** |
+| `s2_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **23.3×** |
 | `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **15.3×** |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
 | `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.6×** |

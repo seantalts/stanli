@@ -763,6 +763,16 @@ struct Verifier {
                 "kLoopPushTrip or carried outputs",
                 fn_id, r, oi);
           }
+          if ((op.law & kForRowPanel) != 0 &&
+              ((op.law & (kForReverse | kLoopPushTrip | kForBlock |
+                          kForChunkReduce)) != 0 ||
+               op.n_out != 0 || op.n_regions != 1)) {
+            pop_scope();
+            return fail(
+                "kForRowPanel requires forward For with n_out=0, n_regions=1, "
+                "and no kForReverse/kLoopPushTrip/kForBlock/kForChunkReduce",
+                fn_id, r, oi);
+          }
           if ((op.law & kForReverse) != 0) {
             if (stage == IrStage::High) {
               pop_scope();

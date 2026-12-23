@@ -167,6 +167,11 @@ class ModelPipeline {
     }
     pass_fuse_run_dots(m_, fn_, true);
     stage("fuse_run_dots");
+    if (m_.functions[fn_].role == FunctionRole::LogProb &&
+        pass_detail_row_panel_tile(m_, fn_) > 0) {
+      pass_dce_and_cleanup(m_, fn_);
+      stage("row_panel_tile");
+    }
   }
 
   // 4. Stdlib-Inline. Returns the number of densities inlined.
@@ -226,6 +231,8 @@ class ModelPipeline {
 
   // 5. Loop cleanup.
   void loop_cleanup(int n_inlined) {
+    const int n_prod_fused = pass_detail_fuse_producer_loops(m_, fn_, opt_);
+    if (n_prod_fused > 0) stage("fuse_producer_loops");
     const int n_fused = pass_fuse_elementwise_into_loops(m_, fn_, opt_);
     if (n_fused > 0) {
       stage("fuse_elementwise_into_loops");
@@ -234,7 +241,8 @@ class ModelPipeline {
       pass_dce_and_cleanup(m_, fn_);
       stage("cleanup_post_fuse_elementwise");
     }
-    if ((n_inlined > 0 || n_fused > 0) && fold_loop_target_terms()) {
+    if ((n_inlined > 0 || n_fused > 0 || n_prod_fused > 0) &&
+        fold_loop_target_terms()) {
       stage("fold_loop_target_terms_post_stdlib");
       pass_dce_and_cleanup(m_, fn_);
     }

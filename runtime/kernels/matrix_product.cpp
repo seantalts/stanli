@@ -3,6 +3,7 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/stanlir_matprop.hpp>
 #include <stan/math/prim/err/check_multiplicable.hpp>
 #include <stan/math/prim/err/check_symmetric.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
@@ -130,8 +131,12 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
   const bool need_b = ctx.in_adj[1].data != nullptr;
   // check_symmetric allows differences up to CONSTRAINT_TOLERANCE (1e-8), so
   // only reuse A * B for A' * B when A is bit-for-bit symmetric (also rejects
-  // NaN off-diagonals).
-  const bool exact_sym = sym && need_b && is_exact_symmetric(a);
+  // NaN off-diagonals). When kQfsExactSym is set, exact bitwise symmetry was
+  // statically proven by the MatProp lattice (and qfs_fwd already rejected
+  // NaN).
+  const bool exact_sym =
+      sym && need_b &&
+      (((ctx.variant & kQfsExactSym) != 0) || is_exact_symmetric(a));
   if (vec) {
     const double g = ctx.out_adj;
     const CMapV bv(ctx.in[1].data, n);
@@ -275,40 +280,220 @@ void qfs_bwd(KernelCtx& ctx) {
 
 // ---- general matrix product: out = A * B ----------------------------------
 // idata = {rows_a, cols_a, cols_b}; either side may carry adjoints.
-// Variant bit kGemmLeftLowerTri marks a square lower-triangular left operand
-// (produced directly by OP_CHOLESKY), whose strictly upper triangle is zero.
-void gemm_fwd_dynamic(KernelCtx& ctx) {
-  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0 &&
-      all_finite(ctx.in[1].data, ra * cb)) {
-    const double* A_ptr = ctx.in[0].data;
-    const double* B_ptr = ctx.in[1].data;
-    double* O_ptr = ctx.out.data;
-    const bool overlap_a =
-        dense_blas::buffers_overlap(O_ptr, ra * cb, A_ptr, ra * ra);
-    const bool overlap_b =
-        dense_blas::buffers_overlap(O_ptr, ra * cb, B_ptr, ra * cb);
-    if (!overlap_a && !overlap_b) {
-      if (dense_blas::use_cholesky(ra)) {
-        std::copy_n(B_ptr, ra * cb, O_ptr);
-        if (dense_blas::trmm_lower_left(false, ra, cb, 1.0, A_ptr, ra, O_ptr,
-                                        ra))
+// Variant bits (see stanlir_matprop.hpp) mark a square triangular left or
+// right operand whose structurally zero triangle is skipped when all operands
+// that could produce 0 * Inf = NaN are finite.
+template <Eigen::UpLoType Tri>
+void gemm_fwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb) {
+  const double* A_ptr = ctx.in[0].data;
+  const double* B_ptr = ctx.in[1].data;
+  double* O_ptr = ctx.out.data;
+  const bool overlap_a =
+      dense_blas::buffers_overlap(O_ptr, n * cb, A_ptr, n * n);
+  const bool overlap_b =
+      dense_blas::buffers_overlap(O_ptr, n * cb, B_ptr, n * cb);
+  if (!overlap_a && !overlap_b) {
+    if constexpr (Tri == Eigen::Lower) {
+      if (dense_blas::use_cholesky(n)) {
+        std::copy_n(B_ptr, n * cb, O_ptr);
+        if (dense_blas::trmm_lower_left(false, n, cb, 1.0, A_ptr, n, O_ptr, n))
           return;
       }
-      CMapM A(A_ptr, ra, ra);
-      CMapM B(B_ptr, ra, cb);
-      MapM(O_ptr, ra, cb).noalias() = A.triangularView<Eigen::Lower>() * B;
+    }
+    CMapM A(A_ptr, n, n);
+    CMapM B(B_ptr, n, cb);
+    MapM(O_ptr, n, cb).noalias() = A.triangularView<Tri>() * B;
+    return;
+  }
+  ScratchMark mark(ctx_scratch(ctx));
+  MapM tmp(mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(cb)),
+           n, cb);
+  CMapM A(A_ptr, n, n);
+  CMapM B(B_ptr, n, cb);
+  tmp.noalias() = A.triangularView<Tri>() * B;
+  MapM(O_ptr, n, cb) = tmp;
+}
+
+template <Eigen::UpLoType Tri>
+void gemm_fwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n) {
+  const double* A_ptr = ctx.in[0].data;
+  const double* B_ptr = ctx.in[1].data;
+  double* O_ptr = ctx.out.data;
+  const bool overlap_a =
+      dense_blas::buffers_overlap(O_ptr, ra * n, A_ptr, ra * n);
+  const bool overlap_b =
+      dense_blas::buffers_overlap(O_ptr, ra * n, B_ptr, n * n);
+  CMapM A(A_ptr, ra, n);
+  CMapM B(B_ptr, n, n);
+  if (!overlap_a && !overlap_b) {
+    MapM(O_ptr, ra, n).noalias() = A * B.triangularView<Tri>();
+    return;
+  }
+  ScratchMark mark(ctx_scratch(ctx));
+  MapM tmp(mark.alloc<double>(static_cast<size_t>(ra) * static_cast<size_t>(n)),
+           ra, n);
+  tmp.noalias() = A * B.triangularView<Tri>();
+  MapM(O_ptr, ra, n) = tmp;
+}
+
+template <Eigen::UpLoType Tri>
+void gemm_bwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb, bool full_adj) {
+  const double* A_ptr = ctx.in[0].data;
+  const double* B_ptr = ctx.in[1].data;
+  const double* dO_ptr = ctx.out_adj_vec.data;
+  if (ctx.in_adj[0].data) {
+    double* dA_ptr = ctx.in_adj[0].data;
+    const bool overlap =
+        dense_blas::buffers_overlap(dA_ptr, n * n, dO_ptr, n * cb) ||
+        dense_blas::buffers_overlap(dA_ptr, n * n, B_ptr, n * cb);
+    if (full_adj) {
+      CMapM dO(dO_ptr, n, cb);
+      CMapM B(B_ptr, n, cb);
+      if (!overlap) {
+        MapM(dA_ptr, n, n) += dO * B.transpose();
+      } else {
+        ScratchMark mark(ctx_scratch(ctx));
+        MapM tmp(
+            mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n)),
+            n, n);
+        tmp.noalias() = dO * B.transpose();
+        MapM(dA_ptr, n, n) += tmp;
+      }
+    } else if (!overlap && cb <= 8) {
+      for (int64_t j = 0; j < n; ++j) {
+        double* col = dA_ptr + j * n;
+        const int64_t i_lo = (Tri == Eigen::Lower) ? j : 0;
+        const int64_t i_hi = (Tri == Eigen::Lower) ? n : j + 1;
+        for (int64_t k = 0; k < cb; ++k) {
+          const double b_jk = B_ptr[j + k * n];
+          const double* dO_k = dO_ptr + k * n;
+          for (int64_t i = i_lo; i < i_hi; ++i) col[i] += dO_k[i] * b_jk;
+        }
+      }
+    } else if (!overlap) {
+      CMapM dO(dO_ptr, n, cb);
+      CMapM B(B_ptr, n, cb);
+      MapM(dA_ptr, n, n).triangularView<Tri>() += dO * B.transpose();
+    } else {
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM tmp(
+          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n)),
+          n, n);
+      CMapM dO(dO_ptr, n, cb);
+      CMapM B(B_ptr, n, cb);
+      tmp.noalias() = dO * B.transpose();
+      MapM(dA_ptr, n, n).triangularView<Tri>() += tmp;
+    }
+  }
+  if (ctx.in_adj[1].data) {
+    double* dB_ptr = ctx.in_adj[1].data;
+    const bool overlap =
+        dense_blas::buffers_overlap(dB_ptr, n * cb, A_ptr, n * n) ||
+        dense_blas::buffers_overlap(dB_ptr, n * cb, dO_ptr, n * cb);
+    if constexpr (Tri == Eigen::Lower) {
+      if (dense_blas::use_cholesky(n)) {
+        ScratchMark mark(ctx_scratch(ctx));
+        double* tmp_ptr = mark.alloc<double>(static_cast<size_t>(n) *
+                                             static_cast<size_t>(cb));
+        std::copy_n(dO_ptr, n * cb, tmp_ptr);
+        if (dense_blas::trmm_lower_left(true, n, cb, 1.0, A_ptr, n, tmp_ptr,
+                                        n)) {
+          MapM(dB_ptr, n, cb) += MapM(tmp_ptr, n, cb);
+          return;
+        }
+      }
+    }
+    CMapM A(A_ptr, n, n);
+    CMapM dO(dO_ptr, n, cb);
+    if (!overlap) {
+      MapM(dB_ptr, n, cb).noalias() += A.triangularView<Tri>().transpose() * dO;
+    } else {
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM tmp(
+          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(cb)),
+          n, cb);
+      tmp.noalias() = A.triangularView<Tri>().transpose() * dO;
+      MapM(dB_ptr, n, cb) += tmp;
+    }
+  }
+}
+
+template <Eigen::UpLoType Tri>
+void gemm_bwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n, bool full_adj) {
+  const double* A_ptr = ctx.in[0].data;
+  const double* B_ptr = ctx.in[1].data;
+  const double* dO_ptr = ctx.out_adj_vec.data;
+  if (ctx.in_adj[0].data) {
+    double* dA_ptr = ctx.in_adj[0].data;
+    const bool overlap =
+        dense_blas::buffers_overlap(dA_ptr, ra * n, dO_ptr, ra * n) ||
+        dense_blas::buffers_overlap(dA_ptr, ra * n, B_ptr, n * n);
+    CMapM dO(dO_ptr, ra, n);
+    CMapM B(B_ptr, n, n);
+    if (!overlap) {
+      MapM(dA_ptr, ra, n).noalias() += dO * B.triangularView<Tri>().transpose();
+    } else {
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM tmp(
+          mark.alloc<double>(static_cast<size_t>(ra) * static_cast<size_t>(n)),
+          ra, n);
+      tmp.noalias() = dO * B.triangularView<Tri>().transpose();
+      MapM(dA_ptr, ra, n) += tmp;
+    }
+  }
+  if (ctx.in_adj[1].data) {
+    double* dB_ptr = ctx.in_adj[1].data;
+    const bool overlap =
+        dense_blas::buffers_overlap(dB_ptr, n * n, A_ptr, ra * n) ||
+        dense_blas::buffers_overlap(dB_ptr, n * n, dO_ptr, ra * n);
+    CMapM A(A_ptr, ra, n);
+    CMapM dO(dO_ptr, ra, n);
+    if (full_adj) {
+      if (!overlap) {
+        MapM(dB_ptr, n, n) += A.transpose() * dO;
+      } else {
+        ScratchMark mark(ctx_scratch(ctx));
+        MapM tmp(
+            mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n)),
+            n, n);
+        tmp.noalias() = A.transpose() * dO;
+        MapM(dB_ptr, n, n) += tmp;
+      }
+    } else if (!overlap) {
+      MapM(dB_ptr, n, n).triangularView<Tri>() += A.transpose() * dO;
+    } else {
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM tmp(
+          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n)),
+          n, n);
+      tmp.noalias() = A.transpose() * dO;
+      MapM(dB_ptr, n, n).triangularView<Tri>() += tmp;
+    }
+  }
+}
+
+void gemm_fwd_dynamic(KernelCtx& ctx) {
+  const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
+  const uint8_t v = ctx.variant;
+  if ((v & kGemmTriMask) && ra > 0 && ca > 0 && cb > 0) {
+    if ((v & (kGemmLeftLowerTri | kGemmLeftUpperTri)) && ra == ca &&
+        all_finite(ctx.in[1].data, ra * cb) &&
+        (!(v & kGemmCheckLeftFinite) || all_finite(ctx.in[0].data, ra * ra))) {
+      if (v & kGemmLeftLowerTri)
+        gemm_fwd_left_tri<Eigen::Lower>(ctx, ra, cb);
+      else
+        gemm_fwd_left_tri<Eigen::Upper>(ctx, ra, cb);
       return;
     }
-    ScratchMark mark(ctx_scratch(ctx));
-    MapM tmp(
-        mark.alloc<double>(static_cast<size_t>(ra) * static_cast<size_t>(cb)),
-        ra, cb);
-    CMapM A(A_ptr, ra, ra);
-    CMapM B(B_ptr, ra, cb);
-    tmp.noalias() = A.triangularView<Eigen::Lower>() * B;
-    MapM(O_ptr, ra, cb) = tmp;
-    return;
+    if ((v & (kGemmRightLowerTri | kGemmRightUpperTri)) && ca == cb &&
+        all_finite(ctx.in[0].data, ra * ca) &&
+        (!(v & kGemmCheckRightFinite) || all_finite(ctx.in[1].data, ca * ca))) {
+      if (v & kGemmRightLowerTri)
+        gemm_fwd_right_tri<Eigen::Lower>(ctx, ra, ca);
+      else
+        gemm_fwd_right_tri<Eigen::Upper>(ctx, ra, ca);
+      return;
+    }
   }
   if (dense_blas::use_gemm(ra, cb, ca) &&
       !dense_blas::buffers_overlap(ctx.out.data, ra * cb, ctx.in[0].data,
@@ -325,73 +510,28 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
 }
 void gemm_bwd_dynamic(KernelCtx& ctx) {
   const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0 &&
-      all_finite(ctx.out_adj_vec.data, ra * cb) &&
-      (!ctx.in_adj[0].data || all_finite(ctx.in[1].data, ra * cb))) {
-    const double* A_ptr = ctx.in[0].data;
-    const double* B_ptr = ctx.in[1].data;
-    const double* dO_ptr = ctx.out_adj_vec.data;
-    if (ctx.in_adj[0].data) {
-      double* dL_ptr = ctx.in_adj[0].data;
-      const bool overlap =
-          dense_blas::buffers_overlap(dL_ptr, ra * ra, dO_ptr, ra * cb) ||
-          dense_blas::buffers_overlap(dL_ptr, ra * ra, B_ptr, ra * cb);
-      if (!overlap && cb <= 8) {
-        for (int64_t j = 0; j < ra; ++j) {
-          double* col = dL_ptr + j * ra;
-          for (int64_t k = 0; k < cb; ++k) {
-            const double b_jk = B_ptr[j + k * ra];
-            const double* dO_k = dO_ptr + k * ra;
-            for (int64_t i = j; i < ra; ++i) col[i] += dO_k[i] * b_jk;
-          }
-        }
-      } else if (!overlap) {
-        CMapM dO(dO_ptr, ra, cb);
-        CMapM B(B_ptr, ra, cb);
-        MapM(dL_ptr, ra, ra).triangularView<Eigen::Lower>() +=
-            dO * B.transpose();
-      } else {
-        ScratchMark mark(ctx_scratch(ctx));
-        MapM tmp(mark.alloc<double>(static_cast<size_t>(ra) *
-                                    static_cast<size_t>(ra)),
-                 ra, ra);
-        CMapM dO(dO_ptr, ra, cb);
-        CMapM B(B_ptr, ra, cb);
-        tmp.noalias() = dO * B.transpose();
-        MapM(dL_ptr, ra, ra).triangularView<Eigen::Lower>() += tmp;
-      }
+  const uint8_t v = ctx.variant;
+  if ((v & kGemmTriMask) && ra > 0 && ca > 0 && cb > 0 &&
+      all_finite(ctx.out_adj_vec.data, ra * cb)) {
+    const bool full_adj = (v & kGemmFullTriAdj) != 0;
+    if ((v & (kGemmLeftLowerTri | kGemmLeftUpperTri)) && ra == ca &&
+        (!ctx.in_adj[0].data || all_finite(ctx.in[1].data, ra * cb)) &&
+        (!(v & kGemmCheckLeftFinite) || all_finite(ctx.in[0].data, ra * ra))) {
+      if (v & kGemmLeftLowerTri)
+        gemm_bwd_left_tri<Eigen::Lower>(ctx, ra, cb, full_adj);
+      else
+        gemm_bwd_left_tri<Eigen::Upper>(ctx, ra, cb, full_adj);
+      return;
     }
-    if (ctx.in_adj[1].data) {
-      double* dB_ptr = ctx.in_adj[1].data;
-      const bool overlap =
-          dense_blas::buffers_overlap(dB_ptr, ra * cb, A_ptr, ra * ra) ||
-          dense_blas::buffers_overlap(dB_ptr, ra * cb, dO_ptr, ra * cb);
-      if (dense_blas::use_cholesky(ra)) {
-        ScratchMark mark(ctx_scratch(ctx));
-        double* tmp_ptr = mark.alloc<double>(static_cast<size_t>(ra) *
-                                             static_cast<size_t>(cb));
-        std::copy_n(dO_ptr, ra * cb, tmp_ptr);
-        if (dense_blas::trmm_lower_left(true, ra, cb, 1.0, A_ptr, ra, tmp_ptr,
-                                        ra)) {
-          MapM(dB_ptr, ra, cb) += MapM(tmp_ptr, ra, cb);
-          return;
-        }
-      }
-      CMapM A(A_ptr, ra, ra);
-      CMapM dO(dO_ptr, ra, cb);
-      if (!overlap) {
-        MapM(dB_ptr, ra, cb).noalias() +=
-            A.triangularView<Eigen::Lower>().transpose() * dO;
-      } else {
-        ScratchMark mark(ctx_scratch(ctx));
-        MapM tmp(mark.alloc<double>(static_cast<size_t>(ra) *
-                                    static_cast<size_t>(cb)),
-                 ra, cb);
-        tmp.noalias() = A.triangularView<Eigen::Lower>().transpose() * dO;
-        MapM(dB_ptr, ra, cb) += tmp;
-      }
+    if ((v & (kGemmRightLowerTri | kGemmRightUpperTri)) && ca == cb &&
+        (!ctx.in_adj[1].data || all_finite(ctx.in[0].data, ra * ca)) &&
+        (!(v & kGemmCheckRightFinite) || all_finite(ctx.in[1].data, ca * ca))) {
+      if (v & kGemmRightLowerTri)
+        gemm_bwd_right_tri<Eigen::Lower>(ctx, ra, ca, full_adj);
+      else
+        gemm_bwd_right_tri<Eigen::Upper>(ctx, ra, ca, full_adj);
+      return;
     }
-    return;
   }
   if (dense_blas::use_gemm(ra, cb, ca)) {
     const double* dO = ctx.out_adj_vec.data;

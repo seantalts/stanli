@@ -12378,6 +12378,602 @@ void test_local_short_lse_block() {
   }
 }
 
+namespace {
+void run_wave2a_jit_vs_vm(const std::string& tag, Module& m, uint32_t fn_idx,
+                          const std::vector<double>& pt, int64_t n_params) {
+  std::vector<double> vi((size_t)m.n_vals, 0.0);
+  const Function& fn = m.functions[fn_idx];
+  size_t off = 0;
+  for (size_t i = 0; i < fn.params.size(); ++i) {
+    const ValueId p = fn.params[i];
+    const int64_t sz = m.type(p).size();
+    for (int64_t k = 0; k < sz; ++k)
+      vi[(size_t)(m.val_offset[p.v] + k)] = pt[off++];
+  }
+  fill_consts(m, vi);
+  std::vector<double> ai((size_t)std::max<int64_t>(1, fn.n_adj), 0.0);
+  IrFrame fi;
+  fi.vals = vi.data();
+  fi.n_vals = m.n_vals;
+  fi.adj = ai.data();
+  fi.n_adj = fn.n_adj;
+  fi.lp_adj = 1.0;
+  fi.pool = m.pool.data();
+  const uint64_t runs_before = interp_block_runs();
+  expect_true(tag + " interp rc == 0", interpret(m, fn_idx, fi) == 0);
+  expect_true(tag + " interp ran blocks", interp_block_runs() > runs_before);
+  expect_true(tag + " interp lp finite", std::isfinite(fi.lp));
+
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = fn_idx;
+    auto code = JitRunner::compile(m, e, pol, tag.c_str());
+    expect_true(tag + " JIT compiles", code && code->compiled());
+    std::vector<double> vj = vi;
+    std::vector<double> aj((size_t)std::max<int64_t>(1, fn.n_adj), 0.0);
+    IrFrame fj;
+    fj.vals = vj.data();
+    fj.n_vals = m.n_vals;
+    fj.adj = aj.data();
+    fj.n_adj = fn.n_adj;
+    fj.lp_adj = 1.0;
+    fj.pool = m.pool.data();
+    expect_true(tag + " JIT rc == 0", code->run(m, fn_idx, fj) == 0);
+    expect_true(tag + " lp bits VM == JIT", same_bits(fi.lp, fj.lp));
+    for (int64_t k = 0; k < n_params; ++k) {
+      if (!same_bits(ai[(size_t)k], aj[(size_t)k])) {
+        std::printf("  %s adj[%lld]: vm=%.17g jit=%.17g\n", tag.c_str(),
+                    (long long)k, ai[(size_t)k], aj[(size_t)k]);
+        expect_true(tag + " adj[" + std::to_string(k) + "] bits VM == JIT",
+                    false);
+        break;
+      }
+    }
+  }
+}
+
+void emit_normal_lpdf(Builder& b, ValueId y, ValueId mu, ValueId sigma) {
+  const ValueId z =
+      b.binary(BinaryOp::Div, b.binary(BinaryOp::Sub, y, mu), sigma);
+  const ValueId ls = b.unary(UnaryOp::Log, sigma);
+  const ValueId half_z2 =
+      b.binary(BinaryOp::Mul, b.constant(-0.5), b.unary(UnaryOp::Square, z));
+  b.target_add(b.binary(BinaryOp::Sub, half_z2, ls));
+}
+}  // namespace
+
+// Multi-run fuse_chunk: lgamma callout inside a normal_lpdf loop.
+void test_wave2a_multirun_lgamma_normal() {
+  constexpr int N = 200;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId a = b.param(Type::scalar());
+        const ValueId sigma = b.param(Type::scalar());
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId y = b.param(Type::vec(N));
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId yi = b.extract(y, {iv});
+                     const ValueId s = b.unary(UnaryOp::Lgamma,
+                                               b.binary(BinaryOp::Add, xi, a));
+                     emit_normal_lpdf(b, yi, s, sigma);
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+  bool chunk = false;
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  for (OpId oi : M->m.region(fb.body).ops)
+    chunk |= M->m.op(oi).kind == OpKind::For &&
+             (M->m.op(oi).law & kForChunkReduce) != 0;
+  expect_true("wave2a_multirun is chunk-reduce", chunk);
+
+  std::vector<double> pt{1.5, 0.75};
+  for (int k = 0; k < N; ++k) pt.push_back(0.5 + 0.03 * k);
+  for (int k = 0; k < N; ++k) pt.push_back(-0.2 + 0.05 * std::sin(0.3 * k));
+  auto r = runner(*M);
+  check_fd("wave2a_multirun fd", *r, pt, 1e-6);
+  run_wave2a_jit_vs_vm("wave2a_multirun_lgamma_normal", M->m, M->ad.fwdbwd_fn,
+                       pt, 2);
+}
+
+// Partial chunk_acc_room spilling: 7-parameter regression loop exceeds
+// AArch64's vector register budget but keeps fuse_chunk active.
+void test_wave2a_partial_chunk_acc_spill() {
+  for (const int N : {135, 256}) {
+    auto M = make(
+        [&](Builder& b) {
+          const ValueId a = b.param(Type::scalar());
+          const ValueId b1 = b.param(Type::scalar());
+          const ValueId c = b.param(Type::scalar());
+          const ValueId d = b.param(Type::scalar());
+          const ValueId e = b.param(Type::scalar());
+          const ValueId f = b.param(Type::scalar());
+          const ValueId g = b.param(Type::scalar());
+          const ValueId sigma = b.param(Type::scalar());
+          const ValueId x1 = b.param(Type::vec(N));
+          const ValueId x2 = b.param(Type::vec(N));
+          const ValueId x3 = b.param(Type::vec(N));
+          const ValueId x4 = b.param(Type::vec(N));
+          const ValueId x5 = b.param(Type::vec(N));
+          const ValueId x6 = b.param(Type::vec(N));
+          const ValueId y = b.param(Type::vec(N));
+          b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                     [&](ValueId iv, const std::vector<ValueId>&) {
+                       ValueId eta = a;
+                       const auto add_term = [&](ValueId coef, ValueId x) {
+                         eta = b.binary(
+                             BinaryOp::Add, eta,
+                             b.binary(BinaryOp::Mul, coef, b.extract(x, {iv})));
+                       };
+                       add_term(b1, x1);
+                       add_term(c, x2);
+                       add_term(d, x3);
+                       add_term(e, x4);
+                       add_term(f, x5);
+                       add_term(g, x6);
+                       emit_normal_lpdf(b, b.extract(y, {iv}), eta, sigma);
+                       return std::vector<ValueId>{};
+                     });
+          Module& m = b.module();
+          for (OpId oi : m.region(m.functions.back().body).ops)
+            if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+        },
+        [] {
+          AdOptions o;
+          o.joint = true;
+          return o;
+        }());
+    mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+    std::vector<double> pt{0.2, -0.3, 0.4, -0.1, 0.5, -0.2, 0.15, 1.2};
+    for (int col = 0; col < 7; ++col)
+      for (int k = 0; k < N; ++k) pt.push_back(std::sin(0.13 * k + 0.7 * col));
+    run_wave2a_jit_vs_vm("wave2a_7param_N" + std::to_string(N), M->m,
+                         M->ad.fwdbwd_fn, pt, 8);
+  }
+}
+
+// Per-op conflict scatter commit: Bradley-Terry pairwise comparisons with
+// colliding i[n] == j[m] across lanes (plus a disjoint scatter b[n]).
+void test_wave2a_bradley_terry_pairwise() {
+  constexpr int N = 192, K = 11;
+  std::vector<double> iv(N), jv(N);
+  for (int n = 0; n < N; ++n) {
+    iv[n] = (n * 5) % K;
+    jv[n] = (n * 3 + 1) % K;
+  }
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId a = b.param(Type::vec(K));
+        const ValueId s = b.param(Type::scalar());
+        const ValueId b_off = b.param(Type::vec(N));
+        const ValueId y = b.param(Type::vec(N));
+        const ValueId it = b.constant_vec(iv);
+        const ValueId jt = b.constant_vec(jv);
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId n, const std::vector<ValueId>&) {
+                     const ValueId ai = b.extract(a, {b.extract(it, {n})});
+                     const ValueId aj = b.extract(a, {b.extract(jt, {n})});
+                     const ValueId bn = b.extract(b_off, {n});
+                     const ValueId yn = b.extract(y, {n});
+                     const ValueId mu = b.binary(
+                         BinaryOp::Add, b.binary(BinaryOp::Sub, ai, aj), bn);
+                     emit_normal_lpdf(b, yn, mu, s);
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+  bool chunk = false;
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  for (OpId oi : M->m.region(fb.body).ops)
+    chunk |= M->m.op(oi).kind == OpKind::For &&
+             (M->m.op(oi).law & kForChunkReduce) != 0;
+  expect_true("wave2a_bradley_terry is chunk-reduce", chunk);
+
+  std::vector<double> pt;
+  for (int k = 0; k < K; ++k) pt.push_back(0.2 * std::sin(0.5 * k));
+  pt.push_back(0.9);  // s
+  for (int n = 0; n < N; ++n) pt.push_back(0.05 * std::cos(0.2 * n));
+  for (int n = 0; n < N; ++n) pt.push_back(0.3 * std::sin(0.4 * n));
+  auto r = runner(*M);
+  check_fd("wave2a_bradley_terry fd", *r, pt, 1e-6);
+  run_wave2a_jit_vs_vm("wave2a_bradley_terry", M->m, M->ad.fwdbwd_fn, pt,
+                       K + 1 + N);
+}
+
+// Order-independent seen_direct_outer: AdjAccum::Index followed by CheckIndex,
+// CastOp::ToI32, Extract, and a second AdjAccum::Index still plans kForBlock.
+void test_wave2a_order_independent_outer() {
+  constexpr int N = 128, K = 16;
+  Module m;
+  Builder b(m);
+  const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+  const ValueId a = b.param(Type::vec(K));
+  const ValueId b_vec = b.param(Type::vec(K));
+  const ValueId g1 = b.param(Type::vec(N));
+  const ValueId g2 = b.param(Type::vec(N));
+  const ValueId y = b.param(Type::vec(N));
+  b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+             [&](ValueId iv, const std::vector<ValueId>&) {
+               const ValueId yi = b.extract(y, {iv});
+               const ValueId i1 = b.extract(g1, {iv});
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index, {a, yi, i1},
+                      {}, 0, 0, kEffect);
+               // Extract + CheckIndex + CastOp::ToI32 + second Index AFTER
+               // the first AdjAccum::Index (previously rejected!).
+               const ValueId i2_raw = b.extract(g2, {iv});
+               const ValueId i2_1b = b.emit1(OpKind::CheckIndex, 0, {i2_raw},
+                                             Type::scalar(), (uint32_t)K);
+               const ValueId i2_i32 = b.cast(CastOp::ToI32, i2_1b);
+               const ValueId i2 =
+                   b.binary(BinaryOp::ISub, i2_i32, b.constant_i32(1));
+               b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Index,
+                      {b_vec, yi, i2}, {}, 0, 0, kEffect);
+               b.target_add(yi);
+               return std::vector<ValueId>{};
+             });
+  for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+    if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+  Function& fn = m.functions[fn_idx];
+  fn.val_to_adj_cell.assign(m.types.size(), kNone);
+  fn.val_to_adj_cell[a.v] = 0;
+  fn.val_to_adj_cell[b_vec.v] = 1;
+  fn.adj_cell_offset = {0, K};
+  fn.n_adj_cells = 2;
+  fn.n_adj = 2 * K;
+  layout_values(m);
+
+  OpId loop_oi;
+  for (OpId oi : m.region(fn.body).ops)
+    if (m.op(oi).kind == OpKind::For) loop_oi = oi;
+  expect_true("wave2a_order_independent plan_block_loop == true",
+              plan_block_loop(m, fn, m.op(loop_oi).first_region));
+  mark_chunk_reduce_loops(m, fn_idx);
+
+  std::vector<double> pt(2 * K, 0.0);
+  for (int n = 0; n < N; ++n) pt.push_back((double)((n * 3) % K));  // g1 (0-b)
+  for (int n = 0; n < N; ++n)
+    pt.push_back((double)(((n * 5) % K) + 1));  // g2 (1-b)
+  for (int n = 0; n < N; ++n) pt.push_back(0.1 + 0.02 * n);
+  run_wave2a_jit_vs_vm("wave2a_order_independent_outer", m, fn_idx, pt, 2 * K);
+}
+
+// 1-register uint64_t branch masks for active Ifs inside 64-lane kForBlock:
+// hurdle/piecewise observation loop across mixed, all-true, all-false, and
+// NaN/Inf boundary cases.
+void test_wave2a_active_if_mask64() {
+  constexpr int N = 140;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId a = b.param(Type::scalar());
+        const ValueId b_mu = b.param(Type::scalar());
+        const ValueId s = b.param(Type::scalar());
+        const ValueId theta = b.param(Type::scalar());
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId y = b.param(Type::vec(N));
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId yi = b.extract(y, {iv});
+                     const ValueId cond = b.cmp(CmpOp::Gt, xi, theta);
+                     b.if_else(
+                         cond,
+                         [&]() {
+                           emit_normal_lpdf(b, yi, a, s);
+                           return std::vector<ValueId>{};
+                         },
+                         [&]() {
+                           emit_normal_lpdf(b, yi, b_mu, s);
+                           return std::vector<ValueId>{};
+                         });
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  bool planned = false;
+  for (OpId oi : M->m.region(fb.body).ops) {
+    const ir::Op op = M->m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForBlock))
+      planned = planned || plan_block_loop(M->m, fb, op.first_region);
+  }
+  expect_true("wave2a_active_if plan_block_loop == true", planned);
+
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const int mode : {0, 1, 2, 3}) {
+    // 0: mixed, 1: all-true, 2: all-false, 3: NaN/Inf boundary
+    const double a_val = mode == 2 ? inf : 0.4;
+    const double b_val = mode == 1 ? inf : -0.6;
+    const double theta = mode == 1 ? -1e9 : (mode == 2 ? 1e9 : 0.0);
+    std::vector<double> pt{a_val, b_val, 0.85, theta};
+    for (int n = 0; n < N; ++n) {
+      double xv = (n % 2 == 0) ? 1.0 : -1.0;
+      if (mode == 3 && n == 5) xv = nan;   // NaN > theta is false -> else arm
+      if (mode == 3 && n == 7) xv = 0.0;   // == theta is false -> else arm
+      if (mode == 3 && n == 70) xv = inf;  // +Inf > theta is true -> then arm
+      pt.push_back(xv);
+    }
+    for (int n = 0; n < N; ++n) pt.push_back(0.3 * std::sin(0.25 * n));
+    run_wave2a_jit_vs_vm("wave2a_active_if_mode" + std::to_string(mode), M->m,
+                         M->ad.fwdbwd_fn, pt, 3);
+  }
+}
+
+// Regression: invariant throwing op (inv_Phi(p)) inside an active If arm
+// must never be hoisted into p.inv_unary (unconditional setup).
+void test_wave2a_active_if_inv_phi_invar() {
+  constexpr int N = 128;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId p = b.param(Type::scalar());
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId zero = b.constant(0.0);
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId cond = b.cmp(CmpOp::Lt, xi, zero);
+                     b.if_else(
+                         cond,
+                         [&]() {
+                           const ValueId v =
+                               b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                       {p}, Type::scalar(), OP_INV_PHI);
+                           b.target_add(v);
+                           return std::vector<ValueId>{};
+                         },
+                         [&]() { return std::vector<ValueId>{}; });
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  bool planned = false;
+  for (OpId oi : M->m.region(fb.body).ops) {
+    const ir::Op op = M->m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForBlock))
+      planned = planned || plan_block_loop(M->m, fb, op.first_region);
+  }
+  expect_true("wave2a_inv_phi_invar plan_block_loop == true", planned);
+
+  // All x[i] > 0: inv_Phi(2.0) is never taken and must succeed.
+  std::vector<double> pt{2.0};
+  for (int i = 0; i < N; ++i) pt.push_back(1.0);
+  run_wave2a_jit_vs_vm("wave2a_active_if_inv_phi_invar", M->m, M->ad.fwdbwd_fn,
+                       pt, 1);
+
+  // One x[i] < 0: inv_Phi(2.0) IS taken and must reject in both VM and JIT.
+  std::vector<double> bad_pt = pt;
+  bad_pt[1 + 65] = -1.0;
+  std::vector<double> vi((size_t)M->m.n_vals, 0.0);
+  size_t off = 0;
+  for (size_t i = 0; i < fb.params.size(); ++i) {
+    const ValueId pm = fb.params[i];
+    const int64_t sz = M->m.type(pm).size();
+    for (int64_t k = 0; k < sz; ++k)
+      vi[(size_t)(M->m.val_offset[pm.v] + k)] = bad_pt[off++];
+  }
+  fill_consts(M->m, vi);
+  std::vector<double> ai((size_t)std::max<int64_t>(1, fb.n_adj), 0.0);
+  IrFrame fi;
+  fi.vals = vi.data();
+  fi.n_vals = M->m.n_vals;
+  fi.adj = ai.data();
+  fi.n_adj = fb.n_adj;
+  fi.lp_adj = 1.0;
+  fi.pool = M->m.pool.data();
+  expect_true("wave2a_inv_phi_invar bad interp rejects",
+              interpret(M->m, M->ad.fwdbwd_fn, fi) != 0);
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = M->ad.fwdbwd_fn;
+    auto code = JitRunner::compile(M->m, e, pol, "wave2a_inv_phi_invar_bad");
+    expect_true("wave2a_inv_phi_invar bad JIT compiles",
+                code && code->compiled());
+    std::vector<double> vj = vi;
+    std::vector<double> aj((size_t)std::max<int64_t>(1, fb.n_adj), 0.0);
+    IrFrame fj;
+    fj.vals = vj.data();
+    fj.n_vals = M->m.n_vals;
+    fj.adj = aj.data();
+    fj.n_adj = fb.n_adj;
+    fj.lp_adj = 1.0;
+    fj.pool = M->m.pool.data();
+    expect_true("wave2a_inv_phi_invar bad JIT rejects",
+                code->run(M->m, M->ad.fwdbwd_fn, fj) != 0);
+  }
+}
+
+// Regression: throwing unary op (inv_Phi(x[i])) inside an active If arm must
+// skip inactive lanes in BOTH full blocks and the tail (N=130, alternating
+// x[i] = 0.5, 2.0).
+void test_wave2a_active_if_inv_phi_mixed_tail() {
+  constexpr int N = 130;
+  auto M = make(
+      [&](Builder& b) {
+        const ValueId x = b.param(Type::vec(N));
+        const ValueId one = b.constant(1.0);
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId xi = b.extract(x, {iv});
+                     const ValueId cond = b.cmp(CmpOp::Lt, xi, one);
+                     b.if_else(
+                         cond,
+                         [&]() {
+                           const ValueId v =
+                               b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                       {xi}, Type::scalar(), OP_INV_PHI);
+                           b.target_add(v);
+                           return std::vector<ValueId>{};
+                         },
+                         [&]() {
+                           b.target_add(one);
+                           return std::vector<ValueId>{};
+                         });
+                     return std::vector<ValueId>{};
+                   });
+        Module& m = b.module();
+        for (OpId oi : m.region(m.functions.back().body).ops)
+          if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+      },
+      [] {
+        AdOptions o;
+        o.joint = true;
+        return o;
+      }());
+  mark_chunk_reduce_loops(M->m, M->ad.fwdbwd_fn);
+  const Function& fb = M->m.functions[M->ad.fwdbwd_fn];
+  bool planned = false;
+  for (OpId oi : M->m.region(fb.body).ops) {
+    const ir::Op op = M->m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForBlock))
+      planned = planned || plan_block_loop(M->m, fb, op.first_region);
+  }
+  expect_true("wave2a_inv_phi_mixed_tail plan_block_loop == true", planned);
+
+  std::vector<double> pt;
+  for (int i = 0; i < N; ++i) pt.push_back((i % 2 == 0) ? 0.5 : 2.0);
+  run_wave2a_jit_vs_vm("wave2a_active_if_inv_phi_mixed_tail", M->m,
+                       M->ad.fwdbwd_fn, pt, N);
+}
+
+// Regression: AdjAccum::Assign (emitted as K::Copy) into a body-local cell
+// inside an active If arm must preserve inactive lanes in both VM and JIT.
+void test_wave2a_active_if_assign_local_cell() {
+  constexpr int N = 128;
+  auto build = [&](bool block) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId zero = b.constant(0.0);
+    const ValueId two = b.constant(2.0);
+    ValueId cell_v{};
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 cell_v = xi;
+                 b.emit(OpKind::AdjZero, 0, {cell_v}, {}, 0, 0, kEffect);
+                 const ValueId cond = b.cmp(CmpOp::Gt, xi, zero);
+                 b.if_else(
+                     cond,
+                     [&]() {
+                       b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign,
+                              {cell_v, two}, {}, 0, 0, kEffect);
+                       return std::vector<ValueId>{};
+                     },
+                     [&]() { return std::vector<ValueId>{}; });
+                 const ValueId r =
+                     b.emit1(OpKind::AdjRead, 0, {cell_v}, Type::scalar());
+                 b.target_add(r);
+                 return std::vector<ValueId>{};
+               });
+    if (block) {
+      for (OpId oi : m.region(m.functions[fn_idx].body).ops)
+        if (m.op(oi).kind == OpKind::For) m.or_op_law(oi, kForBlock);
+    }
+    Function& fn = m.functions[fn_idx];
+    fn.val_to_adj_cell.assign(m.types.size(), kNone);
+    fn.val_to_adj_cell[cell_v.v] = 0;
+    fn.adj_cell_offset = {0};
+    fn.n_adj_cells = 1;
+    fn.n_adj = 1;
+    layout_values(m);
+    if (block) mark_chunk_reduce_loops(m, fn_idx);
+    return std::make_pair(std::move(m), fn_idx);
+  };
+
+  auto [ms, fns] = build(false);
+  auto [mb, fnb] = build(true);
+  const Function& fb = mb.functions[fnb];
+  bool planned = false;
+  for (OpId oi : mb.region(fb.body).ops) {
+    const ir::Op op = mb.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForBlock))
+      planned = planned || plan_block_loop(mb, fb, op.first_region);
+  }
+  expect_true("wave2a_assign_local_cell plan_block_loop == true", planned);
+
+  // Alternating +1, -1: 64 active lanes * 2.0 == 128.0.
+  std::vector<double> pt;
+  for (int i = 0; i < N; ++i) pt.push_back((i % 2 == 0) ? 1.0 : -1.0);
+
+  // Scalar reference
+  std::vector<double> vs((size_t)ms.n_vals, 0.0);
+  const Function& fs = ms.functions[fns];
+  for (int k = 0; k < N; ++k)
+    vs[(size_t)(ms.val_offset[fs.params[0].v] + k)] = pt[(size_t)k];
+  fill_consts(ms, vs);
+  std::vector<double> as(1, 0.0);
+  IrFrame frs;
+  frs.vals = vs.data();
+  frs.n_vals = ms.n_vals;
+  frs.adj = as.data();
+  frs.n_adj = 1;
+  frs.lp_adj = 1.0;
+  frs.pool = ms.pool.data();
+  expect_true("wave2a_assign_local_cell scalar rc == 0",
+              interpret(ms, fns, frs) == 0);
+  expect_true("wave2a_assign_local_cell scalar == 128.0",
+              same_bits(frs.lp, 128.0));
+
+  // Blocked VM and JIT
+  run_wave2a_jit_vs_vm("wave2a_active_if_assign_local_cell", mb, fnb, pt, 0);
+  std::vector<double> vb((size_t)mb.n_vals, 0.0);
+  for (int k = 0; k < N; ++k)
+    vb[(size_t)(mb.val_offset[fb.params[0].v] + k)] = pt[(size_t)k];
+  fill_consts(mb, vb);
+  std::vector<double> ab(1, 0.0);
+  IrFrame frb;
+  frb.vals = vb.data();
+  frb.n_vals = mb.n_vals;
+  frb.adj = ab.data();
+  frb.n_adj = 1;
+  frb.lp_adj = 1.0;
+  frb.pool = mb.pool.data();
+  expect_true("wave2a_assign_local_cell blocked vm rc == 0",
+              interpret(mb, fnb, frb) == 0);
+  expect_true("wave2a_assign_local_cell blocked vm == scalar",
+              same_bits(frb.lp, frs.lp));
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -12462,6 +13058,16 @@ int main() {
       {"sroa_truncated_index", test_sroa_truncated_index},
       {"local_short_lse_block", test_local_short_lse_block},
       {"scalar_exp_log1p_jit_parity", test_scalar_exp_log1p_jit_parity},
+      {"wave2a_multirun_lgamma_normal", test_wave2a_multirun_lgamma_normal},
+      {"wave2a_partial_chunk_acc_spill", test_wave2a_partial_chunk_acc_spill},
+      {"wave2a_bradley_terry_pairwise", test_wave2a_bradley_terry_pairwise},
+      {"wave2a_order_independent_outer", test_wave2a_order_independent_outer},
+      {"wave2a_active_if_mask64", test_wave2a_active_if_mask64},
+      {"wave2a_active_if_inv_phi_invar", test_wave2a_active_if_inv_phi_invar},
+      {"wave2a_active_if_inv_phi_mixed_tail",
+       test_wave2a_active_if_inv_phi_mixed_tail},
+      {"wave2a_active_if_assign_local_cell",
+       test_wave2a_active_if_assign_local_cell},
   };
   for (const auto& c : cases) {
     const int before = failures;

@@ -8,6 +8,7 @@
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_matprop.hpp>
 #include <stan/math.hpp>
 #include <cmath>
 #include <cstdint>
@@ -2080,6 +2081,540 @@ static void test_chol2inv_scales() {
   std::printf("chol2inv scales: %d finite Stan adjoints compared\n", checked);
 }
 
+static void test_gemm_tri_variants_and_nonfinite() {
+  using namespace stanli;
+  const Kernel& gemm_k = *find_kernel(OP_GEMM);
+  const Kernel& qfs_k = *find_kernel(OP_QUAD_FORM_SYM);
+  std::mt19937_64 rng(20261223);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  ScratchArena arena;
+  EvalState es;
+  es.work = &arena;
+
+  const auto run_gemm =
+      [&](uint8_t variant, int64_t ra, int64_t ca, int64_t cb,
+          const std::vector<double>& A, const std::vector<double>& B,
+          const std::vector<double>& dO, std::vector<double>& out,
+          std::vector<double>& dA, std::vector<double>& dB) {
+        out.assign((size_t)(ra * cb), 0.0);
+        dA.assign((size_t)(ra * ca), 0.0);
+        dB.assign((size_t)(ca * cb), 0.0);
+        int dims[] = {(int)ra, (int)ca, (int)cb};
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 3;
+        ctx.variant = variant;
+        ctx.eval_state = &es;
+        ctx.in[0] = {const_cast<double*>(A.data()), ra * ca};
+        ctx.in[1] = {const_cast<double*>(B.data()), ca * cb};
+        ctx.in_adj[0] = {dA.data(), ra * ca};
+        ctx.in_adj[1] = {dB.data(), ca * cb};
+        ctx.out = {out.data(), ra * cb};
+        ctx.out_adj_vec = {const_cast<double*>(dO.data()), ra * cb};
+        gemm_k.forward(ctx);
+        gemm_k.backward(ctx);
+      };
+
+  const uint8_t tri_variants[] = {
+      kGemmLeftLowerTri,
+      kGemmLeftUpperTri,
+      kGemmRightLowerTri,
+      kGemmRightUpperTri,
+      static_cast<uint8_t>(kGemmLeftLowerTri | kGemmFullTriAdj),
+      static_cast<uint8_t>(kGemmLeftUpperTri | kGemmFullTriAdj),
+      static_cast<uint8_t>(kGemmRightLowerTri | kGemmFullTriAdj),
+      static_cast<uint8_t>(kGemmRightUpperTri | kGemmFullTriAdj),
+  };
+
+  for (int n : {1, 4, 8, 16, 24, 32, 48}) {
+    for (int m : {1, 4, 8}) {
+      for (uint8_t v : tri_variants) {
+        const bool is_left = (v & (kGemmLeftLowerTri | kGemmLeftUpperTri)) != 0;
+        const bool is_lower =
+            (v & (kGemmLeftLowerTri | kGemmRightLowerTri)) != 0;
+        const bool full_adj = (v & kGemmFullTriAdj) != 0;
+        const int64_t ra = is_left ? n : m;
+        const int64_t ca = n;
+        const int64_t cb = is_left ? m : n;
+        std::vector<double> A((size_t)(ra * ca)), B((size_t)(ca * cb)),
+            dO((size_t)(ra * cb));
+        for (double& x : A) x = nd(rng);
+        for (double& x : B) x = nd(rng);
+        for (double& x : dO) x = nd(rng);
+        auto& tri_mat = is_left ? A : B;
+        for (int j = 0; j < n; ++j)
+          for (int i = 0; i < n; ++i)
+            if ((is_lower && i < j) || (!is_lower && i > j))
+              tri_mat[(size_t)(i + j * n)] = 0.0;
+        std::vector<double> o0, da0, db0, o1, da1, db1;
+        run_gemm(0, ra, ca, cb, A, B, dO, o0, da0, db0);
+        run_gemm(v, ra, ca, cb, A, B, dO, o1, da1, db1);
+        for (size_t i = 0; i < o0.size(); ++i)
+          check(o1[i], o0[i], "gemm tri fwd");
+        const auto& dt0 = is_left ? da0 : db0;
+        const auto& dt1 = is_left ? da1 : db1;
+        for (int j = 0; j < n; ++j)
+          for (int i = 0; i < n; ++i)
+            if (full_adj || (is_lower && i >= j) || (!is_lower && i <= j))
+              check(dt1[(size_t)(i + j * n)], dt0[(size_t)(i + j * n)],
+                    "gemm tri dTri");
+        const auto& df0 = is_left ? db0 : da0;
+        const auto& df1 = is_left ? db1 : da1;
+        for (size_t i = 0; i < df0.size(); ++i)
+          check(df1[i], df0[i], "gemm tri dOther");
+      }
+    }
+  }
+
+  // Non-finite 0 * Inf = NaN preservation with kGemmCheck*Finite.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> L = {2.0, 1.0, 0.0, 3.0};
+    std::vector<double> L_nan = {2.0, 1.0, nan, 3.0};  // Inf * 0.0 upper entry
+    std::vector<double> B_inf = {1.0, inf, 0.0, 2.0};
+    std::vector<double> B_fin = {1.0, 2.0, 3.0, 4.0};
+    std::vector<double> dO = {1.0, 1.0, 1.0, 1.0};
+    std::vector<double> o0, da0, db0, o1, da1, db1;
+    // LeftLower with Inf in B
+    run_gemm(0, 2, 2, 2, L, B_inf, dO, o0, da0, db0);
+    run_gemm(kGemmLeftLowerTri, 2, 2, 2, L, B_inf, dO, o1, da1, db1);
+    for (size_t i = 0; i < 4; ++i) {
+      check(o1[i], o0[i], "gemm left-lower Inf B fwd", true);
+      check(da1[i], da0[i], "gemm left-lower Inf B dA", true);
+      check(db1[i], db0[i], "gemm left-lower Inf B dB", true);
+    }
+    // LeftLower with NaN in strict upper triangle (e.g. Inf * L) + check bit
+    run_gemm(0, 2, 2, 2, L_nan, B_fin, dO, o0, da0, db0);
+    run_gemm(static_cast<uint8_t>(kGemmLeftLowerTri | kGemmCheckLeftFinite |
+                                  kGemmFullTriAdj),
+             2, 2, 2, L_nan, B_fin, dO, o1, da1, db1);
+    for (size_t i = 0; i < 4; ++i) {
+      check(o1[i], o0[i], "gemm left-lower NaN upper fwd", true);
+      check(db1[i], db0[i], "gemm left-lower NaN upper dB", true);
+    }
+    // RightUpper with NaN in strict lower triangle + check bit
+    std::vector<double> U_nan = {2.0, nan, 1.0, 3.0};
+    run_gemm(0, 2, 2, 2, B_fin, U_nan, dO, o0, da0, db0);
+    run_gemm(static_cast<uint8_t>(kGemmRightUpperTri | kGemmCheckRightFinite |
+                                  kGemmFullTriAdj),
+             2, 2, 2, B_fin, U_nan, dO, o1, da1, db1);
+    for (size_t i = 0; i < 4; ++i) {
+      check(o1[i], o0[i], "gemm right-upper NaN lower fwd", true);
+      check(da1[i], da0[i], "gemm right-upper NaN lower dA", true);
+    }
+  }
+
+  // kQfsExactSym parity for exact symmetric matrices (vector and matrix B).
+  for (int n : {2, 4, 8, 16, 32}) {
+    std::vector<double> A((size_t)(n * n));
+    for (int j = 0; j < n; ++j)
+      for (int i = j; i < n; ++i) {
+        const double val = nd(rng);
+        A[(size_t)(i + j * n)] = val;
+        A[(size_t)(j + i * n)] = val;
+      }
+    for (int m : {1, 4}) {
+      const bool vec = (m == 1);
+      std::vector<double> B((size_t)(n * m)), dO((size_t)(m * m));
+      for (double& x : B) x = nd(rng);
+      for (double& x : dO) x = nd(rng);
+      std::vector<double> o0((size_t)(m * m)), o1((size_t)(m * m));
+      std::vector<double> da0((size_t)(n * n), 0.0), da1((size_t)(n * n), 0.0);
+      std::vector<double> db0((size_t)(n * m), 0.0), db1((size_t)(n * m), 0.0);
+      int dims[] = {n, m};
+      uint8_t base_v = vec ? 3u : 2u;
+      for (int pass = 0; pass < 2; ++pass) {
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 2;
+        ctx.variant = pass == 0 ? base_v : (uint8_t)(base_v | kQfsExactSym);
+        ctx.eval_state = &es;
+        ctx.in[0] = {A.data(), n * n};
+        ctx.in[1] = {B.data(), n * m};
+        ctx.in_adj[0] = {pass == 0 ? da0.data() : da1.data(), n * n};
+        ctx.in_adj[1] = {pass == 0 ? db0.data() : db1.data(), n * m};
+        ctx.out = {pass == 0 ? o0.data() : o1.data(), m * m};
+        ctx.out_adj = dO[0];
+        ctx.out_adj_vec = {dO.data(), m * m};
+        qfs_k.forward(ctx);
+        qfs_k.backward(ctx);
+      }
+      for (size_t i = 0; i < o0.size(); ++i)
+        check(o1[i], o0[i], "qfs exact sym fwd", true);
+      for (size_t i = 0; i < da0.size(); ++i)
+        check(da1[i], da0[i], "qfs exact sym dA", true);
+      for (size_t i = 0; i < db0.size(); ++i)
+        check(db1[i], db0[i], "qfs exact sym dB", true);
+    }
+  }
+}
+
+static void test_midsize_linalg_parity() {
+  using namespace stanli;
+  const Kernel& chol_k = *find_kernel(OP_CHOLESKY);
+  const Kernel& expm_k = *find_kernel(OP_MATRIX_EXP_MULTIPLY);
+  const Kernel& sexpm_k = *find_kernel(OP_SCALE_MATRIX_EXP_MULTIPLY);
+  std::mt19937_64 rng(99887766);
+  std::normal_distribution<double> nd(0.0, 1.0);
+  ScratchArena arena;
+  EvalState es;
+  es.work = &arena;
+
+  // Cholesky fwd/bwd across n = 8, 16, 24, 32, 40, 48 against Stan Math.
+  for (int n : {8, 16, 24, 32, 40, 48}) {
+    Mat R(n, n);
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) R(i, j) = nd(rng);
+    Mat A = R * R.transpose() + Mat::Identity(n, n) * (double)n;
+    for (int j = 0; j < n; ++j)
+      for (int i = j + 1; i < n; ++i) A(j, i) = A(i, j);
+    std::vector<double> out((size_t)(n * n)), seed((size_t)(n * n)),
+        adj((size_t)(n * n), 0.0);
+    for (double& x : seed) x = nd(rng);
+    int dims[] = {n};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.variant = kCholKnownSymmetric;
+    ctx.eval_state = &es;
+    ctx.in[0] = {A.data(), n * n};
+    ctx.in_adj[0] = {adj.data(), n * n};
+    ctx.out = {out.data(), n * n};
+    ctx.out_adj_vec = {seed.data(), n * n};
+    chol_k.forward(ctx);
+    chol_k.backward(ctx);
+
+    const Mat ref = stan::math::cholesky_decompose(A);
+    for (int i = 0; i < n * n; ++i)
+      check(out[i], ref.data()[i], "mid chol fwd");
+    stan::math::nested_rev_autodiff scope;
+    Eigen::Matrix<Var, -1, -1> Av(n, n);
+    for (int i = 0; i < n * n; ++i) Av.data()[i] = A.data()[i];
+    auto Lv = stan::math::cholesky_decompose(Av);
+    Var obj = stan::math::sum(
+        stan::math::elt_multiply(Lv, Eigen::Map<Mat>(seed.data(), n, n)));
+    stan::math::grad(obj.vi_);
+    for (int i = 0; i < n * n; ++i)
+      check(adj[i], Av.data()[i].adj(), "mid chol bwd");
+  }
+
+  // matrix_exp_multiply & scale_matrix_exp_multiply for n = 2, 4, 8, 12, 16.
+  for (int n : {2, 4, 8, 12, 16}) {
+    const int cols = (n <= 4) ? 2 : 3;
+    Mat A(n, n), B(n, cols), G(n, cols);
+    for (int i = 0; i < n * n; ++i) A.data()[i] = 0.25 * nd(rng);
+    for (int i = 0; i < n * cols; ++i) {
+      B.data()[i] = nd(rng);
+      G.data()[i] = nd(rng);
+    }
+    const double t = 0.7;
+    std::vector<double> out((size_t)(n * cols)), a_adj((size_t)(n * n), 0.0),
+        b_adj((size_t)(n * cols), 0.0);
+    double t_adj = 0.0;
+    int dims[] = {n, n, n, cols};
+
+    // Unscaled matrix_exp_multiply
+    {
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {A.data(), n * n};
+      ctx.in[1] = {B.data(), n * cols};
+      ctx.in_adj[0] = {a_adj.data(), n * n};
+      ctx.in_adj[1] = {b_adj.data(), n * cols};
+      ctx.out = {out.data(), n * cols};
+      ctx.out_adj_vec = {G.data(), n * cols};
+      expm_k.forward(ctx);
+      expm_k.backward(ctx);
+      const Mat ref = stan::math::matrix_exp_multiply(A, B);
+      for (int i = 0; i < n * cols; ++i)
+        check(out[i], ref.data()[i], "mid expm fwd");
+      stan::math::nested_rev_autodiff scope;
+      Eigen::Matrix<Var, -1, -1> Av(n, n), Bv(n, cols);
+      for (int i = 0; i < n * n; ++i) Av.data()[i] = A.data()[i];
+      for (int i = 0; i < n * cols; ++i) Bv.data()[i] = B.data()[i];
+      Var obj = stan::math::sum(
+          stan::math::elt_multiply(stan::math::matrix_exp_multiply(Av, Bv), G));
+      stan::math::grad(obj.vi_);
+      for (int i = 0; i < n * n; ++i)
+        check(a_adj[i], Av.data()[i].adj(), "mid expm dA");
+      for (int i = 0; i < n * cols; ++i)
+        check(b_adj[i], Bv.data()[i].adj(), "mid expm dB");
+    }
+
+    // Scaled scale_matrix_exp_multiply
+    std::fill(a_adj.begin(), a_adj.end(), 0.0);
+    std::fill(b_adj.begin(), b_adj.end(), 0.0);
+    t_adj = 0.0;
+    {
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {const_cast<double*>(&t), 1};
+      ctx.in[1] = {A.data(), n * n};
+      ctx.in[2] = {B.data(), n * cols};
+      ctx.in_adj[0] = {&t_adj, 1};
+      ctx.in_adj[1] = {a_adj.data(), n * n};
+      ctx.in_adj[2] = {b_adj.data(), n * cols};
+      ctx.out = {out.data(), n * cols};
+      ctx.out_adj_vec = {G.data(), n * cols};
+      sexpm_k.forward(ctx);
+      sexpm_k.backward(ctx);
+      const Mat ref = stan::math::scale_matrix_exp_multiply(t, A, B);
+      for (int i = 0; i < n * cols; ++i)
+        check(out[i], ref.data()[i], "mid sexpm fwd");
+      stan::math::nested_rev_autodiff scope;
+      Var tv = t;
+      Eigen::Matrix<Var, -1, -1> Av(n, n), Bv(n, cols);
+      for (int i = 0; i < n * n; ++i) Av.data()[i] = A.data()[i];
+      for (int i = 0; i < n * cols; ++i) Bv.data()[i] = B.data()[i];
+      Var obj = stan::math::sum(stan::math::elt_multiply(
+          stan::math::scale_matrix_exp_multiply(tv, Av, Bv), G));
+      stan::math::grad(obj.vi_);
+      check(t_adj, tv.adj(), "mid sexpm dt");
+      for (int i = 0; i < n * n; ++i)
+        check(a_adj[i], Av.data()[i].adj(), "mid sexpm dA");
+      for (int i = 0; i < n * cols; ++i)
+        check(b_adj[i], Bv.data()[i].adj(), "mid sexpm dB");
+    }
+  }
+
+  // Repeated eigenvalues / Jordan blocks for matrix_exp_multiply.
+  {
+    const int n = 4;
+    Mat A = Mat::Zero(n, n);
+    A(0, 0) = 2.0;
+    A(1, 1) = 2.0;
+    A(0, 1) = 1.0;
+    A(2, 2) = -5.0;
+    A(3, 3) = -5.0;
+    A(2, 3) = 0.5;
+    Mat B = Mat::Identity(n, n);
+    std::vector<double> out((size_t)(n * n));
+    int dims[] = {n, n, n, n};
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 4;
+    ctx.eval_state = &es;
+    ctx.in[0] = {A.data(), n * n};
+    ctx.in[1] = {B.data(), n * n};
+    ctx.out = {out.data(), n * n};
+    expm_k.forward(ctx);
+    const Mat ref = stan::math::matrix_exp_multiply(A, B);
+    for (int i = 0; i < n * n; ++i)
+      check(out[i], ref.data()[i], "expm jordan fwd");
+  }
+
+  // Overflowing exp(A) with finite action exp(A) * B must fall back to Stan's
+  // action algorithm instead of returning Inf (both unscaled and scaled).
+  {
+    const int n = 2;
+    Mat A = Mat::Zero(n, n);
+    A(0, 0) = 710.0;
+    A(1, 1) = -710.0;
+    Mat B(n, 1);
+    B(0, 0) = 1e-300;
+    B(1, 0) = 0.0;
+    std::vector<double> out(2, 0.0);
+    int dims[] = {n, n, n, 1};
+    {
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {A.data(), n * n};
+      ctx.in[1] = {B.data(), n};
+      ctx.out = {out.data(), n};
+      expm_k.forward(ctx);
+      const Mat ref = stan::math::matrix_exp_multiply(A, B);
+      expect_true("expm overflow exp(A) finite action", std::isfinite(out[0]));
+      check(out[0], ref(0, 0), "expm overflow exp(A) action[0]");
+      check(out[1], ref(1, 0), "expm overflow exp(A) action[1]");
+    }
+    {
+      double t = 1.0;
+      std::fill(out.begin(), out.end(), 0.0);
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {&t, 1};
+      ctx.in[1] = {A.data(), n * n};
+      ctx.in[2] = {B.data(), n};
+      ctx.out = {out.data(), n};
+      sexpm_k.forward(ctx);
+      const Mat ref = stan::math::scale_matrix_exp_multiply(t, A, B);
+      expect_true("sexpm overflow exp(tA) finite action",
+                  std::isfinite(out[0]));
+      check(out[0], ref(0, 0), "sexpm overflow exp(tA) action[0]");
+      check(out[1], ref(1, 0), "sexpm overflow exp(tA) action[1]");
+    }
+  }
+
+  // Underflowing exp(A) with extreme-magnitude B must preserve the finite
+  // action (A = diag(-750, 0), B = [1e300, 0]' -> ~1.90168e-26, not 0).
+  {
+    const int n = 2;
+    Mat A = Mat::Zero(n, n);
+    A(0, 0) = -750.0;
+    A(1, 1) = 0.0;
+    Mat B(n, 1);
+    B(0, 0) = 1e300;
+    B(1, 0) = 0.0;
+    std::vector<double> out(2, 0.0);
+    int dims[] = {n, n, n, 1};
+    {
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {A.data(), n * n};
+      ctx.in[1] = {B.data(), n};
+      ctx.out = {out.data(), n};
+      expm_k.forward(ctx);
+      const Mat ref = stan::math::matrix_exp_multiply(A, B);
+      expect_true("expm underflow exp(A) nonzero action", out[0] > 0.0);
+      check(out[0], ref(0, 0), "expm underflow exp(A) action[0]");
+      check(out[1], ref(1, 0), "expm underflow exp(A) action[1]");
+    }
+    {
+      double t = 1.0;
+      std::fill(out.begin(), out.end(), 0.0);
+      KernelCtx ctx;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 4;
+      ctx.eval_state = &es;
+      ctx.in[0] = {&t, 1};
+      ctx.in[1] = {A.data(), n * n};
+      ctx.in[2] = {B.data(), n};
+      ctx.out = {out.data(), n};
+      sexpm_k.forward(ctx);
+      const Mat ref = stan::math::scale_matrix_exp_multiply(t, A, B);
+      expect_true("sexpm underflow exp(tA) nonzero action", out[0] > 0.0);
+      check(out[0], ref(0, 0), "sexpm underflow exp(tA) action[0]");
+      check(out[1], ref(1, 0), "sexpm underflow exp(tA) action[1]");
+    }
+  }
+
+  // High-norm scale_matrix_exp_multiply(t, A, B) with t > 1 (||t*A||_1 ~ 143):
+  // Stan Math's matrix_exp_action_handler forgets to scale normA by |t|, losing
+  // ~5% accuracy; stanli's Pade scaling-and-squaring matches exp(t*A)*B
+  // closely.
+  {
+    const int n = 6, cols = 2;
+    double t = 4.7624413555373675;
+    Mat A(n, n);
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) A(i, j) = 2.5 + 0.5 * ((i * 3 + j * 5) % 9);
+    Mat B(n, cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < n; ++i) B(i, j) = 0.1 * (i + 1) - 0.15 * j;
+    int dims[4] = {n, n, n, cols};
+    std::vector<double> out((size_t)(n * cols), 0.0);
+    KernelCtx ctx;
+    ctx.n_in = 3;
+    ctx.idata = dims;
+    ctx.n_idata = 4;
+    ctx.eval_state = &es;
+    ctx.in[0] = {&t, 1};
+    ctx.in[1] = {A.data(), n * n};
+    ctx.in[2] = {B.data(), n * cols};
+    ctx.out = {out.data(), n * cols};
+    sexpm_k.forward(ctx);
+    const Mat exact = stan::math::matrix_exp((t * A).eval()) * B;
+    for (int i = 0; i < n * cols; ++i)
+      check(out[(size_t)i], exact.data()[i], "sexpm high-norm vs matrix_exp*B");
+  }
+
+  // diag_pre_multiply(v_with_NaN, L) -> 32x32 triangular GEMM backward with
+  // kGemmCheckLeftFinite | kGemmFullTriAdj must match full GEMM NaN adjoint.
+  {
+    const Kernel& gemm_k = *find_kernel(OP_GEMM);
+    const int n = 32;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> M((size_t)(n * n), 0.0), B((size_t)(n * n), 1.0),
+        dO((size_t)(n * n), 1.0);
+    for (int j = 0; j < n; ++j)
+      for (int i = j; i < n; ++i) M[(size_t)(i + j * n)] = 1.0;
+    // Row 0 scaled by NaN puts NaN in the strict upper triangle too.
+    for (int j = 0; j < n; ++j) M[(size_t)(j * n)] = nan;
+    std::vector<double> o0((size_t)(n * n)), o1((size_t)(n * n));
+    std::vector<double> da0((size_t)(n * n), 0.0), da1((size_t)(n * n), 0.0);
+    std::vector<double> db0((size_t)(n * n), 0.0), db1((size_t)(n * n), 0.0);
+    int dims[] = {n, n, n};
+    for (int pass = 0; pass < 2; ++pass) {
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 3;
+      ctx.variant = pass == 0 ? 0
+                              : static_cast<uint8_t>(kGemmLeftLowerTri |
+                                                     kGemmCheckLeftFinite |
+                                                     kGemmFullTriAdj);
+      ctx.eval_state = &es;
+      ctx.in[0] = {M.data(), n * n};
+      ctx.in[1] = {B.data(), n * n};
+      ctx.in_adj[0] = {pass == 0 ? da0.data() : da1.data(), n * n};
+      ctx.in_adj[1] = {pass == 0 ? db0.data() : db1.data(), n * n};
+      ctx.out = {pass == 0 ? o0.data() : o1.data(), n * n};
+      ctx.out_adj_vec = {dO.data(), n * n};
+      gemm_k.forward(ctx);
+      gemm_k.backward(ctx);
+    }
+    for (size_t i = 0; i < o0.size(); ++i) {
+      check(o1[i], o0[i], "diag_pre_mul NaN 32x32 fwd", true);
+      check(da1[i], da0[i], "diag_pre_mul NaN 32x32 dA", true);
+      check(db1[i], db0[i], "diag_pre_mul NaN 32x32 dB", true);
+    }
+  }
+
+  // mdivide_left_spd must validate positive definiteness even when k == 0, and
+  // must reject LLT factors whose diagonal contains NaN/Inf.
+  {
+    const Kernel& spd_k = *find_kernel(OP_MDIVIDE_LEFT_SPD);
+    const int n = 24;
+    auto expect_throws = [&](const Mat& A, int k, const char* tag) {
+      std::vector<double> b((size_t)(n * k), 0.0), out((size_t)(n * k), 0.0);
+      int dims[] = {n, k};
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 2;
+      ctx.eval_state = &es;
+      ctx.in[0] = {const_cast<double*>(A.data()), n * n};
+      ctx.in[1] = {b.data(), n * k};
+      ctx.out = {out.data(), n * k};
+      bool threw = false;
+      try {
+        spd_k.forward(ctx);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_true(tag, threw);
+    };
+    Mat neg_id = -Mat::Identity(n, n);
+    expect_throws(neg_id, 0, "mdivide_left_spd(-I_24, 24x0) throws");
+    Mat inf_nan = Mat::Identity(n, n);
+    inf_nan(1, 1) = std::numeric_limits<double>::infinity();
+    inf_nan(0, 1) = 1e200;
+    inf_nan(1, 0) = 1e200;
+    expect_throws(inf_nan, 1, "mdivide_left_spd Inf/NaN pivot throws");
+  }
+}
+
 int main(int argc, char** argv) {
   // Optional local UBSan diagnostic: the pinned Stan Math blocked routine
   // itself binds an empty Eigen block reference at its final panel. The
@@ -2301,6 +2836,8 @@ int main(int argc, char** argv) {
   test_mult_lower_tri_self_transpose_pullback();
   test_library_pullbacks();
   test_chol2inv_scales();
+  test_gemm_tri_variants_and_nonfinite();
+  test_midsize_linalg_parity();
 
   return finish("test_native_matrix_pullbacks");
 }

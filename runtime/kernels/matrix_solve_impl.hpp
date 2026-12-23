@@ -623,31 +623,115 @@ void solve_fwd(KernelCtx& ctx) {
     small_solve_fwd<Left, Kind>(ctx, a, b);
     return;
   }
+  if constexpr (Kind == SolveKind::TriLow) {
+    constexpr const char* fn =
+        Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
+    stan::math::check_square(fn, "A", a);
+    if constexpr (Left) {
+      stan::math::check_multiplicable(fn, "A", a, "b", b);
+      if (n == 0 || k == 0) return;
+      const bool overlap =
+          dense_blas::buffers_overlap(ctx.out.data, n * k, a.data(), n * n);
+      if (!overlap) {
+        if (ctx.variant & 2u) {
+          Eigen::Map<VecD> out_v(ctx.out.data, n);
+          if (out_v.data() != b.data()) out_v = CMapV(b.data(), n);
+          a.triangularView<Eigen::Lower>().solveInPlace(out_v);
+        } else {
+          MapM out(ctx.out.data, n, k);
+          if (out.data() != b.data()) out = b;
+          a.triangularView<Eigen::Lower>().solveInPlace(out);
+        }
+        return;
+      }
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM y(
+          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
+          n, k);
+      y = b;
+      a.triangularView<Eigen::Lower>().solveInPlace(y);
+      MapM(ctx.out.data, n, k) = y;
+      return;
+    } else {
+      stan::math::check_multiplicable(fn, "b", b, "A", a);
+      if (n == 0 || k == 0) return;
+      ScratchMark mark(ctx_scratch(ctx));
+      MapM y(
+          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
+          n, k);
+      y = b.transpose();
+      a.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
+      MapM(ctx.out.data, k, n) = y.transpose();
+      return;
+    }
+  }
   if constexpr (Kind == SolveKind::Spd) {
+    constexpr const char* fn = Left ? "mdivide_left_spd" : "mdivide_right_spd";
+    if constexpr (Left)
+      stan::math::check_multiplicable(fn, "A", a, "b", b);
+    else
+      stan::math::check_multiplicable(fn, "b", b, "A", a);
+    stan::math::check_symmetric(fn, "A", a);
+    stan::math::check_not_nan(fn, "A", a);
+    if (n == 0) return;
+    const auto diag_pos_finite = [](const MapM& f) {
+      for (Eigen::Index i = 0; i < f.rows(); ++i) {
+        const double d = f(i, i);
+        if (!std::isfinite(d) || !(d > 0.0)) return false;
+      }
+      return true;
+    };
+    ScratchMark mark(ctx_scratch(ctx));
+    double* l_ptr =
+        mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n));
+    MapM L(l_ptr, n, n);
     if (dense_blas::use_solve(n)) {
-      constexpr const char* fn =
-          Left ? "mdivide_left_spd" : "mdivide_right_spd";
-      if constexpr (Left)
-        stan::math::check_multiplicable(fn, "A", a, "b", b);
-      else
-        stan::math::check_multiplicable(fn, "b", b, "A", a);
-      stan::math::check_symmetric(fn, "A", a);
-      stan::math::check_not_nan(fn, "A", a);
-      MatD L = MatD::Zero(n, n);
+      L.setZero();
       L.triangularView<Eigen::Lower>() = a.triangularView<Eigen::Lower>();
-      if (dense_blas::potrf_lower(n, L.data(), n) == 0) {
-        MatD y = solve_rhs<Left, MatD>(b);
-        dense_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
-                               y.data(), n);
-        dense_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
-                               y.data(), n);
+      if (dense_blas::potrf_lower(n, l_ptr, n) == 0 && diag_pos_finite(L)) {
+        if (k == 0) return;
+        MapM y(
+            mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
+            n, k);
         if constexpr (Left)
-          MapM(ctx.out.data, n, y.cols()) = y;
+          y = b;
         else
-          MapM(ctx.out.data, y.cols(), n) = y.transpose();
+          y = b.transpose();
+        dense_blas::trsm_lower(true, false, n, k, 1.0, l_ptr, n, y.data(), n);
+        dense_blas::trsm_lower(true, true, n, k, 1.0, l_ptr, n, y.data(), n);
+        if constexpr (Left)
+          MapM(ctx.out.data, n, k) = y;
+        else
+          MapM(ctx.out.data, k, n) = y.transpose();
         return;
       }
     }
+    L = a;
+    const bool ok =
+        ((n < 32)
+             ? (Eigen::internal::llt_inplace<double, Eigen::Lower>::unblocked(
+                    L) == -1)
+             : (Eigen::LLT<Eigen::Ref<MatD>>(L).info() == Eigen::Success)) &&
+        diag_pos_finite(L);
+    if (!ok) {
+      // Preserve Stan Math's exact check_pos_definite message on failure.
+      const Eigen::LLT<MatD> llt(a);
+      stan::math::check_pos_definite("mdivide_left_spd", "A", llt);
+    }
+    if (k == 0) return;
+    MapM y(mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
+           n, k);
+    if constexpr (Left)
+      y = b;
+    else
+      y = b.transpose();
+    L.triangularView<Eigen::Lower>().solveInPlace(y);
+    L.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
+    if constexpr (Left)
+      MapM(ctx.out.data, n, k) = y;
+    else
+      MapM(ctx.out.data, k, n) = y.transpose();
+    return;
   }
   // A vector dividend (variant bit 1) keeps its Eigen vector type, whose
   // solve rounds differently from a one-column matrix's.
@@ -732,26 +816,148 @@ void solve_bwd_t(KernelCtx& ctx) {
   if (dividend_var) MapM(ctx.in_adj[bi].data, br, bc) += adj_b;
 }
 
+template <bool Left, SolveKind Kind>
+void solve_bwd_dyn_scratch(KernelCtx& ctx, int64_t n, int64_t k,
+                           bool divisor_var, bool dividend_var) {
+  const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
+  const int64_t br = Left ? n : k, bc = Left ? k : n;
+  if (n == 0 || k == 0) return;
+  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
+  const size_t nk = static_cast<size_t>(n) * static_cast<size_t>(k);
+  const CMapM a_in(ctx.in[ai].data, n, n);
+  const CMapM x_in(ctx.out.data, br, bc);
+  const CMapM g_in(ctx.out_adj_vec.data, br, bc);
+  ScratchMark mark(ctx_scratch(ctx));
+  // Work in the transposed problem for right solves so both sides share one
+  // zero-heap implementation.
+  MapM y(mark.alloc<double>(nk), n, k);
+  if constexpr (Left)
+    y = g_in;
+  else
+    y = g_in.transpose();
+
+  if constexpr (Kind == SolveKind::Spd) {
+    MapM L(mark.alloc<double>(nn), n, n);
+    bool used_blas = false;
+    if (dense_blas::use_solve(n)) {
+      L.setZero();
+      L.triangularView<Eigen::Lower>() = a_in.triangularView<Eigen::Lower>();
+      if (dense_blas::potrf_lower(n, L.data(), n) == 0) used_blas = true;
+    }
+    if (!used_blas) {
+      L = a_in;
+      if (n < 32) {
+        Eigen::internal::llt_inplace<double, Eigen::Lower>::unblocked(L);
+      } else {
+        Eigen::LLT<Eigen::Ref<MatD>> llt(L);
+        (void)llt;
+      }
+    }
+    const auto solve_llt = [&](MapM& rhs) {
+      if (used_blas) {
+        dense_blas::trsm_lower(true, false, n, rhs.cols(), 1.0, L.data(), n,
+                               rhs.data(), n);
+        dense_blas::trsm_lower(true, true, n, rhs.cols(), 1.0, L.data(), n,
+                               rhs.data(), n);
+      } else {
+        L.triangularView<Eigen::Lower>().solveInPlace(rhs);
+        L.triangularView<Eigen::Lower>().transpose().solveInPlace(rhs);
+      }
+    };
+    if (dividend_var) {
+      solve_llt(y);
+      if constexpr (Left)
+        MapM(ctx.in_adj[bi].data, n, k) += y;
+      else
+        MapM(ctx.in_adj[bi].data, k, n) += y.transpose();
+      if (divisor_var) {
+        MapM tmp(mark.alloc<double>(nn), n, n);
+        if constexpr (Left)
+          tmp.noalias() = y * x_in.transpose();
+        else
+          tmp.noalias() = y * x_in;
+        MapM(ctx.in_adj[ai].data, n, n) -= tmp;
+      }
+    } else if (divisor_var) {
+      MapM rhs(mark.alloc<double>(nn), n, n);
+      if constexpr (Left)
+        rhs.noalias() = y * x_in.transpose();
+      else
+        rhs.noalias() = y * x_in;
+      solve_llt(rhs);
+      MapM(ctx.in_adj[ai].data, n, n) -= rhs;
+    }
+    return;
+  } else if constexpr (Kind == SolveKind::TriLow) {
+    const int64_t cols = dividend_var ? k : n;
+    const bool use_blas = dense_blas::use_tri_solve(n, cols);
+    if (dividend_var) {
+      if (use_blas) {
+        dense_blas::trsm(true, /*lower=*/true, /*trans=*/Left, false, n, k, 1.0,
+                         a_in.data(), n, y.data(), n);
+      } else if constexpr (Left) {
+        a_in.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
+      } else {
+        a_in.triangularView<Eigen::Lower>().solveInPlace(y);
+      }
+      if constexpr (Left)
+        MapM(ctx.in_adj[bi].data, n, k) += y;
+      else
+        MapM(ctx.in_adj[bi].data, k, n) += y.transpose();
+      if (divisor_var) {
+        MapM tmp(mark.alloc<double>(nn), n, n);
+        if constexpr (Left) {
+          tmp.noalias() = y * x_in.transpose();
+          MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= tmp;
+        } else {
+          tmp.noalias() = x_in.transpose() * y.transpose();
+          MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= tmp;
+        }
+      }
+    } else if (divisor_var) {
+      MapM rhs(mark.alloc<double>(nn), n, n);
+      if constexpr (Left)
+        rhs.noalias() = y * x_in.transpose();
+      else
+        rhs.noalias() = y * x_in;
+      if (use_blas) {
+        dense_blas::trsm(true, /*lower=*/true, /*trans=*/Left, false, n, n, 1.0,
+                         a_in.data(), n, rhs.data(), n);
+      } else if constexpr (Left) {
+        a_in.triangularView<Eigen::Lower>().transpose().solveInPlace(rhs);
+      } else {
+        a_in.triangularView<Eigen::Lower>().solveInPlace(rhs);
+      }
+      if constexpr (Left)
+        MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= rhs;
+      else
+        MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -=
+            rhs.transpose();
+    }
+    return;
+  }
+}
+
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_bwd(KernelCtx& ctx) {
-#if defined(STANLI_HAS_JIT_SMALL_LINALG)
   const int64_t n = ctx.idata[0], k = ctx.idata[1];
+  const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
+  bool divisor_var = true, dividend_var = true;
+  switch ((ctx.variant >> 2u) & 3u) {
+    case 1u:
+      dividend_var = false;
+      break;
+    case 2u:
+      divisor_var = false;
+      break;
+    default:
+      break;
+  }
+  divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
+  dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
+  if (!divisor_var && !dividend_var) return;
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
   if (n >= 1 && n <= jit_small_linalg::kMaxDim && k >= 1) {
-    const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
-    bool divisor_var = true, dividend_var = true;
-    switch ((ctx.variant >> 2u) & 3u) {
-      case 1u:
-        dividend_var = false;
-        break;
-      case 2u:
-        divisor_var = false;
-        break;
-      default:
-        break;
-    }
-    divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
-    dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
-    if (!divisor_var && !dividend_var) return;
     if constexpr (Kind == SolveKind::Spd) {
       const int64_t ld_b = Left ? n : k;
       const int rc =
@@ -778,10 +984,15 @@ void solve_bwd(KernelCtx& ctx) {
     }
   }
 #endif
-  if (small_solve(ctx.idata[0], ctx.idata[1]))
+  if (small_solve(n, k)) {
     solve_bwd_t<Left, Kind, kSmallSolve>(ctx);
-  else
-    solve_bwd_t<Left, Kind, kDyn>(ctx);
+    return;
+  }
+  if constexpr (Kind == SolveKind::Spd || Kind == SolveKind::TriLow) {
+    solve_bwd_dyn_scratch<Left, Kind>(ctx, n, k, divisor_var, dividend_var);
+    return;
+  }
+  solve_bwd_t<Left, Kind, kDyn>(ctx);
 }
 
 template <bool Left>

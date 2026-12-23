@@ -95,12 +95,13 @@ parallel runs are byte-identical to sequential runs. See the
   [runtime/stdlib/](runtime/stdlib/README.md) implement distributions and
   helpers in plain readable Stan (for example,
   [normal_lpdf.stanfunctions](runtime/stdlib/scalar/normal_lpdf.stanfunctions)
-  is 13 lines). Because distributions are ordinary Stan rather than opaque
-  C++ templates, they automatically get data hoisting, `propto` constant
-  pruning, and 64-lane SIMD fusion—for example, SIMD block fusion speeds up a
-  5,000-term Student-t loop by **3×** (75.6 → 25.2 µs), while
-  `s2_com_poisson` runs **23× faster** and `radon_pooled` **33× faster** than
-  CmdStan.
+  is 13 lines). Because both stdlib and user-defined distributions are ordinary
+  Stan rather than opaque C++ templates, they automatically get inlining, data
+  hoisting, `propto` constant pruning, static AD, and 64-lane SIMD fusion—for
+  example, SIMD block fusion speeds up a 5,000-term Student-t loop by **3×**
+  (75.6 → 25.2 µs), `radon_pooled` (inlining `normal_lpdf` from the stdlib)
+  runs **33× faster**, and `s2_com_poisson` (inlining a custom `brms`
+  user-defined density) runs **23× faster** than CmdStan.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.

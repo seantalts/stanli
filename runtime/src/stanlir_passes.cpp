@@ -36,6 +36,7 @@
 // allows.
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_matprop.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -2941,62 +2942,361 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
     check("fuse_gp_diagonal_updates");
   }
-  // Tag OP_CHOLESKY sites whose matrix input is produced directly by the
-  // square form of OP_GP_COV (which guarantees bit-identical off-diagonal
-  // symmetry), and tag OP_GEMM sites whose left input is produced directly by
-  // OP_CHOLESKY (guaranteed square lower-triangular with zero strict upper
-  // triangle).
+  // Unified forward matrix-structure lattice (MatProp) propagation and
+  // zero-matcher specialization of OP_CHOLESKY, OP_GEMM, and OP_QUAD_FORM_SYM.
   {
     const pass_detail::FnInfo info =
         pass_detail::analyze(m, fn_idx, /*activity=*/false);
+    vector<MatProp> mprop(m.types.size(), kMatNone);
+    // In StanLIR, lowered matrix values are often flat rank-1 vectors of length
+    // n * n rather than rank-2 Types. Track each value's proven square order
+    // (0 if unknown/non-square) alongside mprop so MatProp propagates uniformly
+    // through both rank-1 and rank-2 IR.
+    vector<int64_t> mat_dim(m.types.size(), 0);
+    const auto square_dim = [&](ValueId v) -> int64_t {
+      if (mat_dim[v.v] > 0) return mat_dim[v.v];
+      const Type& t = m.type(v);
+      return (t.rank == 2 && t.dims[0] > 0 && t.dims[0] == t.dims[1])
+                 ? t.dims[0]
+                 : 0;
+    };
+    const auto inspect_const_square = [&](ValueId v, int64_t n) -> MatProp {
+      if (n <= 0 || n > 256) return kMatNone;
+      const OpId d = info.def(v);
+      if (!d.valid()) return kMatNone;
+      const Op dop = m.op(d);
+      if (dop.kind != OpKind::Const || dop.n_out != 1 ||
+          (int64_t)dop.aux + n * n > (int64_t)m.pool.size())
+        return kMatNone;
+      const double* p = m.pool.data() + dop.aux;
+      bool exact_sym = true, lower = true, upper = true, diag = true,
+           all_fin = true;
+      for (int64_t j = 0; j < n && all_fin; ++j) {
+        for (int64_t i = 0; i < n; ++i) {
+          const double x = p[i + j * n];
+          if (!std::isfinite(x)) {
+            all_fin = false;
+            break;
+          }
+          if (i < j && x != 0.0) {
+            lower = false;
+            diag = false;
+          } else if (i > j && x != 0.0) {
+            upper = false;
+            diag = false;
+          }
+          if (i > j && bits_of(x) != bits_of(p[j + i * n])) exact_sym = false;
+        }
+      }
+      if (!all_fin) return kMatNone;
+      MatProp mp = kMatDeadZeroTriAdj;
+      if (lower) mp |= kMatLowerTri;
+      if (upper) mp |= kMatUpperTri;
+      if (diag) mp |= kMatDiagonal;
+      if (exact_sym) mp |= kMatExactSym | kMatSymmetric;
+      return mp;
+    };
+    const auto prop_of = [&](ValueId v, int64_t expected_n) -> MatProp {
+      if (mprop[v.v] != kMatNone &&
+          (mat_dim[v.v] == 0 || mat_dim[v.v] == expected_n))
+        return mprop[v.v];
+      return inspect_const_square(v, expected_n);
+    };
+    // Require genuine compile-time finiteness (immutable Const with all
+    // entries finite) before omitting kMatTriNeedsCheck; value_never_inf does
+    // not exclude NaN (e.g. Sin(NaN) or InvLogit(NaN)).
+    const auto const_all_finite = [&](ValueId v) -> bool {
+      const OpId d = info.def(v);
+      if (!d.valid()) return false;
+      const Op dop = m.op(d);
+      const int64_t n = len(m, v);
+      if (dop.kind != OpKind::Const || dop.n_out != 1 || n <= 0 ||
+          (int64_t)dop.aux + n > (int64_t)m.pool.size())
+        return false;
+      const double* p = m.pool.data() + dop.aux;
+      for (int64_t i = 0; i < n; ++i)
+        if (!std::isfinite(p[i])) return false;
+      return true;
+    };
+    const auto set_variant = [&](OpId oi, uint32_t site_idx,
+                                 uint8_t new_variant) {
+      if (new_variant == m.sites[site_idx].variant) return;
+      // Copy before push_back so reallocating m.sites cannot dangle the source.
+      KernelSite tagged = m.sites[site_idx];
+      tagged.variant = new_variant;
+      m.sites.push_back(std::move(tagged));
+      m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+    };
+    const auto is_transpose_of = [&](ValueId maybe_t, ValueId orig) -> bool {
+      const OpId tid = info.def(maybe_t);
+      if (!tid.valid()) return false;
+      const Op top = m.op(tid);
+      return top.kind == OpKind::CallKernel &&
+             (KernelCall)top.sub == KernelCall::Forward && top.n_in == 1 &&
+             top.aux < m.sites.size() &&
+             m.sites[top.aux].opcode == OP_TRANSPOSE && m.in(top, 0) == orig;
+    };
+
     for (OpId oi : info.ops) {
       const Op op = m.op(oi);
+      if (op.kind == OpKind::Const && op.n_out == 1) {
+        const ValueId v = m.out(op, 0);
+        const int64_t n = square_dim(v);
+        if (n > 0) {
+          mprop[v.v] = inspect_const_square(v, n);
+          mat_dim[v.v] = n;
+        }
+        continue;
+      }
+      if ((op.kind == OpKind::Copy || op.kind == OpKind::CheckIndex) &&
+          op.n_in >= 1 && op.n_out == 1) {
+        const ValueId in0 = m.in(op, 0), out0 = m.out(op, 0);
+        mprop[out0.v] = mprop[in0.v];
+        mat_dim[out0.v] = mat_dim[in0.v];
+        continue;
+      }
+      if (op.kind == OpKind::Reshape && op.n_in == 1 && op.n_out == 1) {
+        const ValueId in0 = m.in(op, 0), out0 = m.out(op, 0);
+        const int64_t ni = square_dim(in0);
+        if (ni > 0 && len(m, out0) == ni * ni) {
+          mprop[out0.v] = mprop[in0.v];
+          mat_dim[out0.v] = ni;
+        }
+        continue;
+      }
+      if (op.kind == OpKind::Binary && op.n_in == 2 && op.n_out == 1) {
+        const BinaryOp bop = (BinaryOp)op.sub;
+        const ValueId a = m.in(op, 0), b = m.in(op, 1), out0 = m.out(op, 0);
+        const int64_t na = square_dim(a), nb = square_dim(b);
+        const int64_t lo = len(m, out0);
+        if (bop == BinaryOp::Mul) {
+          if (na > 0 && lo == na * na && len(m, b) == 1) {
+            mprop[out0.v] = mat_prop_scale(mprop[a.v], const_all_finite(b));
+            mat_dim[out0.v] = na;
+          } else if (nb > 0 && lo == nb * nb && len(m, a) == 1) {
+            mprop[out0.v] = mat_prop_scale(mprop[b.v], const_all_finite(a));
+            mat_dim[out0.v] = nb;
+          }
+        } else if (bop == BinaryOp::Add || bop == BinaryOp::Sub) {
+          if (na > 0 && nb == na && lo == na * na) {
+            mprop[out0.v] = mat_prop_meet(mprop[a.v], mprop[b.v]);
+            mat_dim[out0.v] = na;
+          } else if (na > 0 && lo == na * na && len(m, b) == 1) {
+            mprop[out0.v] = mprop[a.v] & (kMatSymmetric | kMatExactSym);
+            mat_dim[out0.v] = na;
+          } else if (nb > 0 && lo == nb * nb && len(m, a) == 1) {
+            mprop[out0.v] = mprop[b.v] & (kMatSymmetric | kMatExactSym);
+            mat_dim[out0.v] = nb;
+          }
+        }
+        continue;
+      }
       if (op.kind != OpKind::CallKernel ||
           (KernelCall)op.sub != KernelCall::Forward || op.aux >= m.sites.size())
         continue;
-      const KernelSite& site = m.sites[op.aux];
-      if (site.opcode == OP_CHOLESKY && op.n_in == 1 &&
-          !(site.variant & kCholKnownSymmetric)) {
-        const OpId def_id = info.def(m.in(op, 0));
-        if (!def_id.valid()) continue;
-        const Op def = m.op(def_id);
-        if (def.kind != OpKind::CallKernel ||
-            (KernelCall)def.sub != KernelCall::Forward ||
-            def.aux >= m.sites.size())
-          continue;
-        const KernelSite& def_site = m.sites[def.aux];
-        if (def_site.opcode != OP_GP_COV ||
-            GpCovMode::of(def_site.variant).cross)
-          continue;
-        KernelSite tagged = site;
-        tagged.variant =
-            static_cast<uint8_t>(tagged.variant | kCholKnownSymmetric);
-        m.sites.push_back(std::move(tagged));
-        m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
-      } else if (site.opcode == OP_GEMM && op.n_in == 2 && site.n_in == 2 &&
-                 site.variant == 0 && site.udata == nullptr &&
-                 site.idata.size() == 3 && site.idata[0] > 0 &&
-                 site.idata[0] == site.idata[1] && site.idata[2] > 0 &&
-                 site.in_len[0] ==
-                     static_cast<int64_t>(site.idata[0]) * site.idata[0] &&
-                 ((site.idata[2] > 1 && site.idata[0] > 4) ||
-                  (site.idata[2] == 1 && site.idata[0] >= 128))) {
-        const OpId def_id = info.def(m.in(op, 0));
-        if (!def_id.valid()) continue;
-        const Op def = m.op(def_id);
-        if (def.kind != OpKind::CallKernel ||
-            (KernelCall)def.sub != KernelCall::Forward ||
-            def.aux >= m.sites.size())
-          continue;
-        const KernelSite& def_site = m.sites[def.aux];
-        if (def_site.opcode != OP_CHOLESKY || def_site.n_in != 1 ||
-            def_site.idata.size() != 1 || def_site.idata[0] != site.idata[0])
-          continue;
-        KernelSite tagged = site;
-        tagged.variant =
-            static_cast<uint8_t>(tagged.variant | kGemmLeftLowerTri);
-        m.sites.push_back(std::move(tagged));
-        m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+
+      const uint32_t site_idx = op.aux;
+      const ValueId out0 = op.n_out >= 1 ? m.out(op, 0) : ValueId{};
+      const int64_t out_len = out0.valid() ? len(m, out0) : 0;
+
+      // Consumers: specialize sites from propagated MatProp facts.
+      // Never hold a reference into m.sites across set_variant (push_back may
+      // reallocate m.sites).
+      uint8_t new_variant = m.sites[site_idx].variant;
+      {
+        const KernelSite& site = m.sites[site_idx];
+        if (site.opcode == OP_CHOLESKY && op.n_in == 1 &&
+            site.idata.size() == 1 && site.idata[0] > 0 &&
+            !(site.variant & kCholKnownSymmetric)) {
+          if (has_mat_prop(prop_of(m.in(op, 0), site.idata[0]), kMatExactSym))
+            new_variant =
+                static_cast<uint8_t>(site.variant | kCholKnownSymmetric);
+        } else if (site.opcode == OP_QUAD_FORM_SYM && op.n_in == 2 &&
+                   site.idata.size() >= 1 && site.idata[0] > 0 &&
+                   !(site.variant & kQfsExactSym)) {
+          if (has_mat_prop(prop_of(m.in(op, 0), site.idata[0]), kMatExactSym))
+            new_variant = static_cast<uint8_t>(site.variant | kQfsExactSym);
+        } else if (site.opcode == OP_GEMM && op.n_in == 2 && site.n_in == 2 &&
+                   site.variant == 0 && site.udata == nullptr &&
+                   site.idata.size() == 3 && site.idata[0] > 0 &&
+                   site.idata[1] > 0 && site.idata[2] > 0) {
+          const int64_t ra = site.idata[0], ca = site.idata[1],
+                        cb = site.idata[2];
+          // Avoid stealing small or 1-column GEMMs from jit_veclift_linalg
+          // (which bails when site.variant != 0), and only specialize
+          // right-triangular products where triangularView beats full GEMM.
+          const bool allow_left_tri = (ra >= 64) || (cb > 1 && ra >= 32);
+          const bool allow_right_tri = (ca >= 32) || (ca >= 16 && ra >= 64);
+          uint8_t v = 0;
+          if (allow_left_tri && ra == ca && site.in_len[0] == ra * ra) {
+            const MatProp pa = prop_of(m.in(op, 0), ra);
+            if (has_mat_prop(pa, kMatLowerTri) ||
+                has_mat_prop(pa, kMatUpperTri)) {
+              v = has_mat_prop(pa, kMatLowerTri) ? kGemmLeftLowerTri
+                                                 : kGemmLeftUpperTri;
+              if (has_mat_prop(pa, kMatTriNeedsCheck))
+                v |= kGemmCheckLeftFinite;
+              if (!has_mat_prop(pa, kMatDeadZeroTriAdj)) v |= kGemmFullTriAdj;
+            }
+          }
+          if (v == 0 && allow_right_tri && ca == cb &&
+              site.in_len[1] == ca * ca) {
+            const MatProp pb = prop_of(m.in(op, 1), ca);
+            if (has_mat_prop(pb, kMatLowerTri) ||
+                has_mat_prop(pb, kMatUpperTri)) {
+              v = has_mat_prop(pb, kMatLowerTri) ? kGemmRightLowerTri
+                                                 : kGemmRightUpperTri;
+              if (has_mat_prop(pb, kMatTriNeedsCheck))
+                v |= kGemmCheckRightFinite;
+              if (!has_mat_prop(pb, kMatDeadZeroTriAdj)) v |= kGemmFullTriAdj;
+            }
+          }
+          if (v != 0) new_variant = v;
+        }
+      }
+      set_variant(oi, site_idx, new_variant);
+
+      // Producers: compute output MatProp for downstream consumers.
+      // Re-index m.sites because set_variant may have reallocated it.
+      if (!out0.valid() || out_len <= 0) continue;
+      const KernelSite& site = m.sites[m.op(oi).aux];
+      switch (site.opcode) {
+        case OP_CHOLESKY:
+          if (site.idata.size() == 1 && site.idata[0] > 0 &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            mprop[out0.v] = kMatLowerTri | kMatDeadZeroTriAdj;
+            mat_dim[out0.v] = site.idata[0];
+          }
+          break;
+        case OP_CONSTRAIN_CHOL_CORR:
+          if (site.idata.size() >= 3 && site.idata[0] == 1 &&
+              site.idata[2] > 0 &&
+              out_len == (int64_t)site.idata[2] * site.idata[2]) {
+            mprop[out0.v] = kMatLowerTri | kMatDeadZeroTriAdj;
+            mat_dim[out0.v] = site.idata[2];
+          }
+          break;
+        case OP_GP_COV:
+          if (!GpCovMode::of(site.variant).cross && site.idata.size() == 2 &&
+              site.idata[0] > 0 &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            mprop[out0.v] = kMatExactSym | kMatSymmetric;
+            mat_dim[out0.v] = site.idata[0];
+          }
+          break;
+        case OP_CONSTRAIN_CORR_MATRIX:
+        case OP_CONSTRAIN_COV_MATRIX:
+          if (site.idata.size() >= 3 && site.idata[0] == 1 &&
+              site.idata[2] > 0 &&
+              out_len == (int64_t)site.idata[2] * site.idata[2]) {
+            mprop[out0.v] = kMatSymmetric;
+            mat_dim[out0.v] = site.idata[2];
+          }
+          break;
+        case OP_CROSSPROD:
+          if (site.idata.size() >= 2 && site.idata[1] > 0 &&
+              out_len == (int64_t)site.idata[1] * site.idata[1]) {
+            mprop[out0.v] = kMatSymmetric;
+            mat_dim[out0.v] = site.idata[1];
+          }
+          break;
+        case OP_MULT_LOWER_TRI_SELF_TRANSPOSE:
+          if (site.idata.size() >= 2 && site.idata[0] > 0 &&
+              site.idata[0] == site.idata[1] &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            mprop[out0.v] = kMatSymmetric;
+            mat_dim[out0.v] = site.idata[0];
+          }
+          break;
+        case OP_QUAD_FORM_SYM:
+          if (!(site.variant & 1u) && site.idata.size() >= 2 &&
+              site.idata[1] > 0 &&
+              out_len == (int64_t)site.idata[1] * site.idata[1]) {
+            mprop[out0.v] = kMatExactSym | kMatSymmetric;
+            mat_dim[out0.v] = site.idata[1];
+          }
+          break;
+        case OP_DIAG_MATRIX:
+          if (site.n_in == 1 && site.in_len[0] > 0 &&
+              out_len == site.in_len[0] * site.in_len[0]) {
+            mprop[out0.v] = kMatDiagonal | kMatLowerTri | kMatUpperTri |
+                            kMatExactSym | kMatSymmetric | kMatDeadZeroTriAdj;
+            mat_dim[out0.v] = site.in_len[0];
+          }
+          break;
+        case OP_TRANSPOSE:
+          if (op.n_in == 1 && site.idata.size() >= 2 && site.idata[0] > 0 &&
+              site.idata[0] == site.idata[1] &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            const int64_t n = site.idata[0];
+            mprop[out0.v] = mat_prop_transpose(prop_of(m.in(op, 0), n));
+            mat_dim[out0.v] = n;
+          }
+          break;
+        case OP_ADD_DIAG:
+          if (op.n_in >= 1 && site.idata.size() >= 2 && site.idata[0] > 0 &&
+              site.idata[0] == site.idata[1] &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            const int64_t n = site.idata[0];
+            mprop[out0.v] = prop_of(m.in(op, 0), n) & ~kMatDeadZeroTriAdj;
+            mat_dim[out0.v] = n;
+          }
+          break;
+        case OP_MUL:
+          if (op.n_in == 2) {
+            const ValueId a = m.in(op, 0), b = m.in(op, 1);
+            const int64_t na = square_dim(a), nb = square_dim(b);
+            if (na > 0 && out_len == na * na && len(m, b) == 1) {
+              mprop[out0.v] = mat_prop_scale(mprop[a.v], const_all_finite(b));
+              mat_dim[out0.v] = na;
+            } else if (nb > 0 && out_len == nb * nb && len(m, a) == 1) {
+              mprop[out0.v] = mat_prop_scale(mprop[b.v], const_all_finite(a));
+              mat_dim[out0.v] = nb;
+            }
+          }
+          break;
+        case OP_ADD:
+        case OP_SUB:
+          if (op.n_in == 2) {
+            const ValueId a = m.in(op, 0), b = m.in(op, 1);
+            const int64_t na = square_dim(a), nb = square_dim(b);
+            if (na > 0 && nb == na && out_len == na * na) {
+              mprop[out0.v] = mat_prop_meet(mprop[a.v], mprop[b.v]);
+              mat_dim[out0.v] = na;
+            } else if (na > 0 && out_len == na * na && len(m, b) == 1) {
+              mprop[out0.v] = mprop[a.v] & (kMatSymmetric | kMatExactSym);
+              mat_dim[out0.v] = na;
+            } else if (nb > 0 && out_len == nb * nb && len(m, a) == 1) {
+              mprop[out0.v] = mprop[b.v] & (kMatSymmetric | kMatExactSym);
+              mat_dim[out0.v] = nb;
+            }
+          }
+          break;
+        case OP_DIAG_MULTIPLY:
+          if (op.n_in == 2 && site.idata.size() >= 2 && site.idata[0] > 0 &&
+              site.idata[0] == site.idata[1] &&
+              out_len == (int64_t)site.idata[0] * site.idata[0]) {
+            const int64_t n = site.idata[0];
+            const bool pre = (site.variant & 1u) == 0;
+            const ValueId v = m.in(op, pre ? 0 : 1);
+            const ValueId mat = m.in(op, pre ? 1 : 0);
+            mprop[out0.v] =
+                mat_prop_diag_scale(prop_of(mat, n), const_all_finite(v));
+            mat_dim[out0.v] = n;
+          }
+          break;
+        case OP_GEMM:
+          if (op.n_in == 2 && site.idata.size() == 3 && site.idata[0] > 0 &&
+              site.idata[0] == site.idata[2] &&
+              out_len == (int64_t)site.idata[0] * site.idata[0] &&
+              (is_transpose_of(m.in(op, 1), m.in(op, 0)) ||
+               is_transpose_of(m.in(op, 0), m.in(op, 1)))) {
+            mprop[out0.v] = kMatSymmetric;
+            mat_dim[out0.v] = site.idata[0];
+          }
+          break;
+        default:
+          break;
       }
     }
   }
