@@ -17663,12 +17663,14 @@ void check_model_vm_jit_bitwise(const std::string& tag,
     return ua == ub;
   };
   const int64_t np = (int64_t)q.size();
+  expect_true(tag + ": q size matches n_inputs", np == p->n_inputs());
+  const size_t n_out = static_cast<size_t>(p->n_outputs());
   std::vector<double> g_vm(np, 0.0), g_jit(np, 0.0);
   double lp_vm = 0.0, lp_jit = 0.0;
   bool vm_threw = false, jit_threw = false;
   {
     StanLirRunner rvm(p, /*allow_native=*/false);
-    std::vector<double> out(np, 0.0);
+    std::vector<double> out(n_out, 0.0);
     try {
       lp_vm = rvm.gradient(nullptr, q.data(), out.data(), g_vm.data());
     } catch (const std::exception&) {
@@ -17677,7 +17679,7 @@ void check_model_vm_jit_bitwise(const std::string& tag,
   }
   {
     StanLirRunner rjit(p, /*allow_native=*/true);
-    std::vector<double> out(np, 0.0);
+    std::vector<double> out(n_out, 0.0);
     try {
       lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
     } catch (const std::exception&) {
@@ -17699,7 +17701,7 @@ void test_wave2b_row_panel_codex_r1() {
   //    constants and active offsets are applied once overall, not per panel.
   for (const BinaryOp bop : {BinaryOp::Add, BinaryOp::Sub}) {
     for (const bool active_c : {false, true}) {
-      constexpr int64_t N = 600, ca = 4;
+      constexpr int64_t N = 2048, ca = 4;
       Prog p = build([&](Builder& b) {
         const ValueId x = b.param(Type::vec(N * ca), false, false);
         const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17752,7 +17754,7 @@ void test_wave2b_row_panel_codex_r1() {
 
   // 2. Multiplicative CDFs (_cdf) must NOT be sunk as additive panel terms.
   {
-    constexpr int64_t N = 600, ca = 3;
+    constexpr int64_t N = 2048, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17876,7 +17878,7 @@ void test_wave2b_row_panel_codex_r1() {
   // 5. Effect ordering: never sink a throwing density past an intervening Print
   //    (or Reject) before TargetAdd.
   {
-    constexpr int64_t N = 600, ca = 3;
+    constexpr int64_t N = 2048, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(N), false, false);
       const ValueId x = b.param(Type::vec(N * ca), false, false);
@@ -17911,7 +17913,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    dot_self(-v) * dot_self(exp(v)) multiplies two whole-vector sums and
   //    must NOT be rewritten into a sum of panel-local products.
   {
-    constexpr int64_t N = 600, ca = 4;
+    constexpr int64_t N = 2048, ca = 4;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17963,7 +17965,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    (uniform_lpdf(X * beta | 0, upper)): out-of-support last element must
   //    still short-circuit every element's pullback to zero.
   {
-    constexpr int64_t N = 600, ca = 3;
+    constexpr int64_t N = 2048, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -18007,7 +18009,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    element N-1 violating log1m (v[N-1] > 1) and sigma = -1.0 must NOT tile,
   //    so log1m throws before normal_lpdf.
   {
-    constexpr int64_t N = 600, ca = 3;
+    constexpr int64_t N = 2048, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(N), false, false);
       const ValueId x = b.param(Type::vec(N * ca), false, false);

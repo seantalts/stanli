@@ -316,6 +316,15 @@
   "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
+ "function-signatures/math/matrix/scale_matrix_exp_multiply.stan": {
+  "cause": "Generated data has d_t = 4.7624 and 6x6 positive d_matrix_a with ||A||_1 = 30.08 (||t*A||_1 = 143.25). Stan Math's matrix_exp_action_handler::set_approx_order computes normA without multiplying by |t|, under-selecting its Taylor approximation order and producing a 5.33% error on exp(t*A)*B (~6.879e49 vs exact ~7.266e49) at non-zero points 0, 1, 3, and 4; stanli's Pade scaling-and-squaring matrix_exp_scratch(t*A)*B matches the exact value to 13+ digits.",
+  "points": {
+   "0": "mismatch",
+   "1": "mismatch",
+   "3": "mismatch",
+   "4": "mismatch"
+  }
+ },
  "function-signatures/math/matrix/singular_values.stan": {
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"

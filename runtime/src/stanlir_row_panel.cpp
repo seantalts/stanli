@@ -985,6 +985,11 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   }
 
   const int64_t row_bytes = total_cols * static_cast<int64_t>(sizeof(double));
+  // Only tile when the materialized row intermediates create real cache
+  // pressure (>= 16 KB: e.g. multi-column GEMM pipelines or N >= 2048
+  // single-column matvec pipelines). Small 1-column vectors already fit in L1
+  // and pay extra panel-slicing and kernel-dispatch overhead if split.
+  if (N * row_bytes < 16 * 1024) return false;
   plan.B_n = choose_panel_size(row_bytes, cb);
   if (N < 2 * plan.B_n) return false;
 

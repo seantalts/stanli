@@ -2509,6 +2509,36 @@ static void test_midsize_linalg_parity() {
     }
   }
 
+  // High-norm scale_matrix_exp_multiply(t, A, B) with t > 1 (||t*A||_1 ~ 143):
+  // Stan Math's matrix_exp_action_handler forgets to scale normA by |t|, losing
+  // ~5% accuracy; stanli's Pade scaling-and-squaring matches exp(t*A)*B
+  // closely.
+  {
+    const int n = 6, cols = 2;
+    double t = 4.7624413555373675;
+    Mat A(n, n);
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) A(i, j) = 2.5 + 0.5 * ((i * 3 + j * 5) % 9);
+    Mat B(n, cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < n; ++i) B(i, j) = 0.1 * (i + 1) - 0.15 * j;
+    int dims[4] = {n, n, n, cols};
+    std::vector<double> out((size_t)(n * cols), 0.0);
+    KernelCtx ctx;
+    ctx.n_in = 3;
+    ctx.idata = dims;
+    ctx.n_idata = 4;
+    ctx.eval_state = &es;
+    ctx.in[0] = {&t, 1};
+    ctx.in[1] = {A.data(), n * n};
+    ctx.in[2] = {B.data(), n * cols};
+    ctx.out = {out.data(), n * cols};
+    sexpm_k.forward(ctx);
+    const Mat exact = stan::math::matrix_exp((t * A).eval()) * B;
+    for (int i = 0; i < n * cols; ++i)
+      check(out[(size_t)i], exact.data()[i], "sexpm high-norm vs matrix_exp*B");
+  }
+
   // diag_pre_multiply(v_with_NaN, L) -> 32x32 triangular GEMM backward with
   // kGemmCheckLeftFinite | kGemmFullTriAdj must match full GEMM NaN adjoint.
   {
