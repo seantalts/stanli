@@ -5,7 +5,7 @@
       "build_timeout": 900.0,
       "cmdstan": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/cmdstan",
       "corpus": "all",
-      "filter": "i320_",
+      "filter": "",
       "gradient_timeout": 60.0,
       "measure_ms": 40,
       "pdb": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/posteriordb",
@@ -14,7 +14,8 @@
       "stanc": "/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src/_build/default/src/stanc/stanc.exe",
       "stancflags": "--O1",
       "vectorize_probe": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/stanc3/embed/0a5006d31d4889b8/stanli-vectorize-probe",
-      "warmup_ms": 20
+      "warmup_ms": 20,
+      "models": "brms_gp_expquad,brms_gp_matern32,brms_mi_nhanes,brms_pois_trunc_both,brms_pois_trunc_ub,brms_sratio_cs,brms_sratio_plain"
     },
     "executables": {
       "bench": "605b7b1c8e95f57276eb1e0c83ce3d4c754a0e3391c51cb87a2a62bc3624be5e",
@@ -22,7 +23,7 @@
       "vectorize_probe": "969f5fd3747185be6cb79afca25e6c8417fa41cbb5f7811353a23449c713ad8c"
     },
     "inputs": {
-      "i320_gp_expquad": {
+      "brms_gp_expquad": {
         "collection": "brms",
         "data": "1b0cc07e5b9d462ff2b00c0eb4383b9e72c24cb9d8d5b98dea89f6fb27acf501",
         "gradient_count": 52362,
@@ -31,7 +32,7 @@
         "reference_sha256": "e67c99853e92e203e985d71f64ae72f5521d52117647bb6ed204e151bc29f249",
         "stan": "f5e7599aa02549f59bd787e46abca0d3dfcd4d381a20ea21a677f38c2d385602"
       },
-      "i320_gp_matern32": {
+      "brms_gp_matern32": {
         "collection": "brms",
         "data": "1b0cc07e5b9d462ff2b00c0eb4383b9e72c24cb9d8d5b98dea89f6fb27acf501",
         "gradient_count": 132827,
@@ -40,7 +41,7 @@
         "reference_sha256": "243b5892e58f4c5e7e4d3898217f0b048b3d5467d71233becc849178f342c29d",
         "stan": "2a40b1ce3449ef6dce36e45c241c5648ff5dedd72b2583c5d650c5470cdce892"
       },
-      "i320_mi_nhanes": {
+      "brms_mi_nhanes": {
         "collection": "brms",
         "data": "923bb2c1d2db9746290d71c13c47506e1dbc36bc4a8193073907e5bd40bb9940",
         "gradient_count": 311544,
@@ -49,7 +50,7 @@
         "reference_sha256": "dd4d0b61d3355c74e647494b3cb9a4518317eada8c2f65a052189143ca78d0b2",
         "stan": "7fb69c7b899bc5466b411dbe710e65acf00cff006c223a0999f1569965c1a760"
       },
-      "i320_pois_trunc_both": {
+      "brms_pois_trunc_both": {
         "collection": "brms",
         "data": "3089a062f0664b57e987ffb535adfff70ec5882340f911f8742fdf849d11425e",
         "gradient_count": 21928,
@@ -58,7 +59,7 @@
         "reference_sha256": "35550c94ea543211d01b52ac4590296a64d236bc4771197305799712fcee326a",
         "stan": "c5139d389e0103bce8c951e3c5f75fe7fd4b3ffd15536ebf5e6ccea1d19d9cc4"
       },
-      "i320_pois_trunc_ub": {
+      "brms_pois_trunc_ub": {
         "collection": "brms",
         "data": "9308eac04a70934b516bb5b16d0426f2b20a90ff0d8f18a8b632cf96d91b6f4e",
         "gradient_count": 21928,
@@ -67,7 +68,7 @@
         "reference_sha256": "6487ab9b413ead4fe7fcb63600903c35abcdae1b1f8d50cc88e0305fc4126a9c",
         "stan": "447a17915d15641c1a9edf74167258ce4f8e45761d0250aa68f72c60c14641c3"
       },
-      "i320_sratio_cs": {
+      "brms_sratio_cs": {
         "collection": "brms",
         "data": "12a71659c75f1f329de3043d15160337173f7311a4f7f847444ee06dbf6cb241",
         "gradient_count": 20382,
@@ -76,7 +77,7 @@
         "reference_sha256": "22535c17da18a3524e18df6fd20b68bf171964971fae9504a76563391a32b71b",
         "stan": "24341fbe82d641065ab1481416d6b4eb60525d8f1357e3ad27a598e354939fa7"
       },
-      "i320_sratio_plain": {
+      "brms_sratio_plain": {
         "collection": "brms",
         "data": "7a52ea041b27d8e5b816564b280045e87133b35eacbcf8ddb3c88f53ffee195a",
         "gradient_count": 15362,

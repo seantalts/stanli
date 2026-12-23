@@ -433,12 +433,12 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
 # 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
 # add_diag and mul), and how fast they run depended on where the linker put
-# them. After a commit that changed none of them (#847), s2_sar ran the same
+# them. After a commit that changed none of them (#847), brms_sar ran the same
 # instructions per gradient 15% slower on an i9-13900K: the cycles that it
 # lost were in add_diag_fwd, add_diag_bwd and mul_fwd, and most of them were
 # cycles in which the front end delivered no uops. The flag brought it back.
-# Aligning to 64 bytes fixed s2_sar too, but slowed some of the smallest
-# models by 5% to 17%. Aligning every kernel file to 32 bytes left s2_sar
+# Aligning to 64 bytes fixed brms_sar too, but slowed some of the smallest
+# models by 5% to 17%. Aligning every kernel file to 32 bytes left brms_sar
 # 4% slow.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND

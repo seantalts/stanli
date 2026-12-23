@@ -115,7 +115,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
                 "cm_ddm": (1.6e-4, True),
                 "nn_rbm1bJ100": (1e-8, False),
                 "epinow2_estimate_secondary": (2e-7, False),
-                "sw_gp": (1.5e-6, False),
+                "brms_gp": (1.5e-6, False),
             },
         )
         self.assertEqual(
@@ -141,8 +141,8 @@ class NumericalGatesRegistryTest(unittest.TestCase):
         )
         # hp/report classifies ILL_CONDITIONED models using numerical_gates.
         sample = {
-            "i320_gp_expquad": {
-                "model": "i320_gp_expquad",
+            "brms_gp_expquad": {
+                "model": "brms_gp_expquad",
                 "n": 1,
                 "points": {
                     "0": {
@@ -155,7 +155,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
                 },
             }
         }
-        row = self.hp_report.summarize(sample)["i320_gp_expquad"]
+        row = self.hp_report.summarize(sample)["brms_gp_expquad"]
         self.assertEqual(row["validity"], "ill_conditioned")
 
     def test_hp_report_excludes_kronecker_gp_point_2_grad_only(self):

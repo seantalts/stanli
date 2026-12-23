@@ -10,8 +10,8 @@ files are not checked in and are not part of the corpus or CI; generate them
 where you need them:
 
     python3 tools/gen_realistic_brms_corpus.py /tmp/q1_corpus_data
-    build-rel/stanli_check /tmp/q1_corpus_data/sw_re_bern.stan \\
-        /tmp/q1_corpus_data/sw_re_bern_N10000.json --point 0
+    build-rel/stanli_check /tmp/q1_corpus_data/brms_re_bern.stan \\
+        /tmp/q1_corpus_data/brms_re_bern_N10000.json --point 0
 
 Each model gets one .stan file and one data file per size
 (<model>_N<size>.json), plus manifest.json with the parameters, the realized
@@ -20,18 +20,18 @@ sizes, a hash of every file and the true parameter values. A fixed seed per
 
 Models (the first four keep tests/brms programs; the rest are brms 2.23.0
 output, written by tools/realistic_brms_stan/gen.R):
-  sw_re_bern      Bernoulli with a logit link, wells covariates (dist, arsenic,
+  brms_re_bern    Bernoulli with a logit link, wells covariates (dist, arsenic,
                   assoc, educ from posteriordb wells_data: N=3020, 57.5%
                   switched) and a random intercept.
-  i319_pois_re    Epilepsy: count ~ zAge + zBase * Trt + (1 | patient),
+  brms_pois_re    Epilepsy: count ~ zAge + zBase * Trt + (1 | patient),
                   Poisson.
                   brms::epilepsy has 236 rows, 59 patients, 4 visits each; the
                   patient fit gives sd = 0.53, zBase = 0.70.
-  i319_negbin_re  The same data from a negative binomial, shape 2.5.
-  s2_threading    Gaussian fixed effects through reduce_sum, six covariates.
+  brms_negbin_re  The same data from a negative binomial, shape 2.5.
+  brms_threading  Gaussian fixed effects through reduce_sum, six covariates.
   ml_threading    Gaussian multilevel model through reduce_sum, radon-like:
                   radon_all has 12573 rows, 386 counties, log county sizes with
-                  sd 1.26. Added because s2_threading has no group terms.
+                  sd 1.26. Added because brms_threading has no group terms.
   vb_item_bern    Collapsible case. VerbAgg: 316 persons answer 24 items; the
                   covariates are categorical and the grouping factor is item.
                   The predictor rows are (item, Gender): 48 distinct rows for
@@ -154,7 +154,7 @@ def groups_for(rule, n, domain):
 # ---- the models ----------------------------------------------------------
 # Each builder returns (data, truth, notes): data in the order of the brms
 # program, truth the parameter values the response was drawn from.
-def build_sw_re_bern(rng, n, g, opt):
+def build_brms_re_bern(rng, n, g, opt):
     """Wells covariates plus a random intercept per group."""
     sizes = group_sizes(rng, n, g, 0.8, False)
     j = index_of(sizes)
@@ -203,7 +203,7 @@ def epilepsy_mean(row, u):
     return math.exp(clip(eta, -3.0, 4.5))
 
 
-def build_i319_pois_re(rng, n, g, opt):
+def build_brms_pois_re(rng, n, g, opt):
     sizes, j, x = epilepsy_design(rng, n, g, opt)
     u = [rng.gauss(0, EPI_SD) for _ in range(g)]
     y = [poisson(rng, epilepsy_mean(row, u[j[i] - 1]))
@@ -216,7 +216,7 @@ def build_i319_pois_re(rng, n, g, opt):
 NB_SHAPE = 2.5
 
 
-def build_i319_negbin_re(rng, n, g, opt):
+def build_brms_negbin_re(rng, n, g, opt):
     sizes, j, x = epilepsy_design(rng, n, g, opt)
     u = [rng.gauss(0, EPI_SD) for _ in range(g)]
     y = []
@@ -229,7 +229,7 @@ def build_i319_negbin_re(rng, n, g, opt):
     return data, {"b": EPI_BETA, "sd_1": EPI_SD, "shape": NB_SHAPE}
 
 
-def build_s2_threading(rng, n, g, opt):
+def build_brms_threading(rng, n, g, opt):
     """Six fixed effects: two continuous, one binary, one 3-level factor."""
     x1 = [clip(rng.gauss(0, 1), -4, 4) for _ in range(n)]
     x2 = standardize([rng.lognormvariate(0, 0.5) for _ in range(n)])
@@ -329,17 +329,17 @@ def build_ss_slope_gauss(rng, n, g, opt):
 # name: (builder, program directory, domain group rule, balanced under the
 #        domain rule, anchor in the source data)
 MODELS = {
-    "sw_re_bern": (build_sw_re_bern, "tests/brms", None, False,
-                   "posteriordb wells_data: N=3020, mean(switched)=0.575; "
-                   "glm fit on dist/100, arsenic, educ/4"),
-    "i319_pois_re": (build_i319_pois_re, "tests/brms",
+    "brms_re_bern": (build_brms_re_bern, "tests/brms", None, False,
+                     "posteriordb wells_data: N=3020, mean(switched)=0.575; "
+                     "glm fit on dist/100, arsenic, educ/4"),
+    "brms_pois_re": (build_brms_pois_re, "tests/brms",
                      lambda n: n / 4, True,
                      "brms::epilepsy: N=236, 59 patients x 4 visits, "
                      "glmer sd=0.53, zBase=0.70"),
-    "i319_negbin_re": (build_i319_negbin_re, "tests/brms",
-                       lambda n: n / 4, True, "as i319_pois_re"),
-    "s2_threading": (build_s2_threading, "tests/brms", None, False,
-                     "fixed effects only; no group structure"),
+    "brms_negbin_re": (build_brms_negbin_re, "tests/brms",
+                       lambda n: n / 4, True, "as brms_pois_re"),
+    "brms_threading": (build_brms_threading, "tests/brms", None, False,
+                       "fixed effects only; no group structure"),
     "ml_threading": (build_ml_threading, "tools/realistic_brms_stan",
                      lambda n: n / 33, False,
                      "posteriordb radon_all: N=12573, 386 counties, "

@@ -100,7 +100,7 @@ parallel runs are byte-identical to sequential runs. See the
   hoisting, `propto` constant pruning, static AD, and 64-lane SIMD fusion—for
   example, SIMD block fusion speeds up a 5,000-term Student-t loop by **3×**
   (75.6 → 25.2 µs), `radon_pooled` (inlining `normal_lpdf` from the stdlib)
-  runs **33× faster**, and `s2_com_poisson` (inlining a custom `brms`
+  runs **33× faster**, and `brms_com_poisson` (inlining a custom `brms`
   user-defined density) runs **23× faster** than CmdStan.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or

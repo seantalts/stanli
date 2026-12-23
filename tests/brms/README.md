@@ -29,50 +29,53 @@ every possible data set or parameter value.
 
 ## What they cover
 
-The `i319_` and `i320_` models are the ones reported in issues #319 and
-#320, with the neighbouring variants that isolate what each report turns
-on: a Poisson fit with and without a group effect, a truncation with and
-without a lower bound, an ordinal fit with and without `cs()`.
+All 124 fixtures are named `brms_<feature>`. They combine three groups of
+brms-generated models:
 
-The `sw_` models are a sweep over what brms generates elsewhere: the
-response families (gaussian, student, skew normal, ex-Gaussian,
-asymmetric Laplace, lognormal, gamma, Weibull, beta, von Mises,
-Bernoulli, binomial, Poisson, negative binomial, their zero-inflated and
-hurdle forms, the four ordinal families, categorical and mixture), the
-effect structures (varying intercepts, varying slopes, monotonic effects,
-measurement error, missing-data imputation, `s()` and `t2()` splines,
-Gaussian processes, autocorrelation terms, multivariate responses with
-and without residual correlation, distributional and nonlinear
-formulas), and the addition terms (`trunc`, `cens`, `weights`, `se`,
-`trials`).
+- **Epilepsy and issue regressions** (originally from issues #319 and #320,
+  e.g. `brms_pois_re`, `brms_pois_re2`, `brms_negbin_re`, `brms_pois_fixed`,
+  `brms_negbin_fixed`, `brms_gauss_re`, `brms_gp_matern32`, `brms_gp_expquad`,
+  `brms_sratio_cs`, `brms_sratio_plain`, `brms_pois_trunc_ub`,
+  `brms_pois_trunc_both`, `brms_mi_nhanes`): neighbouring variants that isolate
+  what each report turns on — a Poisson fit with and without a group effect, a
+  truncation with and without a lower bound, an ordinal fit with and without
+  `cs()`.
+- **Core family and effect sweep**: the response families (gaussian, student,
+  skew normal, ex-Gaussian, asymmetric Laplace, lognormal, gamma, Weibull,
+  beta, von Mises, Bernoulli, binomial, Poisson, negative binomial, their
+  zero-inflated and hurdle forms, the four ordinal families, categorical and
+  mixture), the effect structures (varying intercepts, varying slopes,
+  monotonic effects, measurement error, missing-data imputation, `s()` and
+  `t2()` splines, Gaussian processes, autocorrelation terms, multivariate
+  responses with and without residual correlation, distributional and nonlinear
+  formulas), and the addition terms (`trunc`, `cens`, `weights`, `se`,
+  `trials`).
 
-brms emits the same code for `y ~ x + (1 | g)`, for the same formula
-under `family = gaussian()`, and for `gr(g, cor = FALSE)` on a single
-term, so `sw_re_gauss` stands for all three.
-
-The `s2_` models are a second sweep over what the first one left out.
-The families are the ones with a written-out lpdf or a helper of their
-own: Dirichlet, logistic normal, multinomial, beta binomial, the
-zero-inflated and zero-one-inflated beta forms, zero-inflated asymmetric
-Laplace, shifted lognormal, Wiener, Cox with its spline baseline hazard,
-discrete Weibull, COM-Poisson, Frechet, generalized extreme value,
-inverse Gaussian, hurdle cumulative, hurdle negative binomial, the
-probit, cloglog and cauchit cumulative links, and a categorical fit with
-a group effect. The effect structures are multimembership with and
-without weights and with `mmc()` covariates, `gr(by = )` and
-`gr(dist = "student")`, a group effect shared across two responses, and a
-distributional `sigma` with its own group effect. The spatial and
-autocorrelation terms are `car()` in its three types, `sar()` in both,
-`fcor()`, `unstr()`, `cosy()` and `ar(cov = TRUE)`. The addition terms
-are interval censoring, `weights()` with `trunc()`, `rate()`,
-`subset()` on a multivariate formula, `index()` with `mi()`, and `mi()`
-under a lower truncation and under a lognormal response. The rest are
-custom families with `vint()` and `vreal()` and their `stanvar`
-functions, nonlinear formulas with `loop = FALSE` and with `nlf()`,
-cyclic and by-group smooths, `t2(by = )`, the approximate and grouped
-Gaussian processes, a Dirichlet prior on a monotonic simplex, two `me()`
-terms with and without their correlation, a mixture with a predicted
-mixing proportion, and a model compiled for within-chain threading.
+  brms emits the same code for `y ~ x + (1 | g)`, for the same formula
+  under `family = gaussian()`, and for `gr(g, cor = FALSE)` on a single
+  term, so `brms_re_gauss` stands for all three.
+- **Extended families, spatial/autocorrelation, and custom forms**: the
+  families with a written-out lpdf or a helper of their own (Dirichlet,
+  logistic normal, multinomial, beta binomial, the zero-inflated and
+  zero-one-inflated beta forms, zero-inflated asymmetric Laplace, shifted
+  lognormal, Wiener, Cox with its spline baseline hazard, discrete Weibull,
+  COM-Poisson, Frechet, generalized extreme value, inverse Gaussian, hurdle
+  cumulative, hurdle negative binomial, the probit, cloglog and cauchit
+  cumulative links, and a categorical fit with a group effect), effect
+  structures (multimembership with and without weights and with `mmc()`
+  covariates, `gr(by = )` and `gr(dist = "student")`, a group effect shared
+  across two responses, and a distributional `sigma` with its own group
+  effect), spatial and autocorrelation terms (`car()` in its three types,
+  `sar()` in both, `fcor()`, `unstr()`, `cosy()` and `ar(cov = TRUE)`),
+  addition terms (interval censoring, `weights()` with `trunc()`, `rate()`,
+  `subset()` on a multivariate formula, `index()` with `mi()`, and `mi()`
+  under a lower truncation and under a lognormal response), custom families
+  with `vint()` and `vreal()` and their `stanvar` functions, nonlinear formulas
+  with `loop = FALSE` and with `nlf()`, cyclic and by-group smooths,
+  `t2(by = )`, the approximate and grouped Gaussian processes, a Dirichlet
+  prior on a monotonic simplex, two `me()` terms with and without their
+  correlation, a mixture with a predicted mixing proportion, and a model
+  compiled for within-chain threading.
 
 Three cases are left out of the generator. `sparse = TRUE` makes brms
 write `int vX[size(csr_extract_v(X))]`, the array syntax stanc3 removed;
@@ -98,15 +101,15 @@ entry is within 10 ULP of CmdStan.
 Against the largest entry, stanli is at most 7 ULP from CmdStan on macOS
 arm64. Where the 80-digit gradient decides (64 fixtures that centre), stanli
 is closer to it than CmdStan in 21, farther in 6 (by at most 3.5 ULP, in
-`s2_fcor`) and the same in 37. In four censored or truncated fixtures
-(`s2_cens_interval`, `s2_weights_trunc`, `sw_cens`, `sw_trunc`) both engines
+`brms_fcor`) and the same in 37. In four censored or truncated fixtures
+(`brms_cens_interval`, `brms_weights_trunc`, `brms_cens`, `brms_trunc`) both engines
 are 1e9 ULP or more from it, because Stan Math's `normal_lcdf` and
 `normal_lccdf` form their partials from Abramowitz and Stegun's
-approximation 7.1.26. `tools/hp` has no Wiener density, so for `s2_wiener`
+approximation 7.1.26. `tools/hp` has no Wiener density, so for `brms_wiener`
 only the centred data was checked: stanli's column mean is 0.10 ULP from the
 exact mean and CmdStan's is 1.90 ULP from it.
 
-On Linux x86-64, `sw_mv_rescor` grad[4] at point 1 and `sw_student` grad[1]
+On Linux x86-64, `brms_mv_rescor` grad[4] at point 1 and `brms_student` grad[1]
 at point 0 were 14 and 16 ULP of their own size from CmdStan. stanli was 4.9
 and 9.1 ULP and CmdStan 9.1 and 6.9 ULP from the 80-digit value, and both
 were within 0.6 ULP of it against the largest entry.
@@ -115,9 +118,9 @@ were within 0.6 ULP of it against the largest entry.
 
 `make_standata` output is written as JSON by the generator, and its
 values are kept as they come. Six models carry non-finite ones:
-`i320_pois_trunc_ub` truncates from above only and brms fills the lower
-bound with `-Infinity`, and `i320_mi_nhanes`, `sw_mi`, `s2_index_mi`,
-`s2_mi_trunc_lb` and `s2_mi_lognormal` carry `Infinity` for the responses
+`brms_pois_trunc_ub` truncates from above only and brms fills the lower
+bound with `-Infinity`, and `brms_mi_nhanes`, `brms_mi`, `brms_index_mi`,
+`brms_mi_trunc_lb` and `brms_mi_lognormal` carry `Infinity` for the responses
 they impute and for the imputation bounds. Both parsers read those
 tokens.
 
@@ -139,7 +142,7 @@ measured performance gaps and sampler measurements.
 
 ```
 Rscript tools/gen_brms_models.R
-python3 tools/verify_sample.py deps/cmdstan deps/posteriordb sw_gaussian
+python3 tools/verify_sample.py deps/cmdstan deps/posteriordb brms_gaussian
 ```
 
 The recorder stamps the file with the revision of every checkout under
@@ -157,14 +160,14 @@ committing: a `MISMATCH` on a new model is a finding.
 
 ## What these found
 
-Earlier recordings marked `sw_gp` and `i320_gp_expquad` as `MISMATCH`
+Earlier recordings marked `brms_gp` and `brms_gp_expquad` as `MISMATCH`
 at two of their three points. Their log density and every gradient were bitwise identical
 to CmdStan except for the two GP hyperparameters, `sdgp` and `lscale`,
 which differed by 1.2e-8 and 2.8e-9 relative. Both flow through
 `cholesky_decompose` of the exponentiated-quadratic covariance, which
 brms holds up with a 1e-12 jitter on the diagonal. The smallest Cholesky
-pivot of that covariance is 1.1e-12 for `sw_gp` and 3.7e-12 for
-`i320_gp_expquad` against a diagonal of 1, so the factorization is
+pivot of that covariance is 1.1e-12 for `brms_gp` and 3.7e-12 for
+`brms_gp_expquad` against a diagonal of 1, so the factorization is
 singular to machine precision and its derivative divides by that pivot.
 This is the same amplification `kronecker_gp` shows in the posteriordb
 corpus.
@@ -183,7 +186,7 @@ entries at every one of their points are held to `ILL_CONDITIONED_GATE`
 (1.5e-6 scaled error) instead of 1e-9. Their lp and `write_array` values
 keep the 1e-9 gate.
 
-`s2_gp_by_gr` is the third. `gp(x, by = g, gr = TRUE)` builds one
+`brms_gp_by_gr` is the third. `gp(x, by = g, gr = TRUE)` builds one
 covariance per level of `g`, five of them over eight distinct covariate
 values each, and factors each one the same way. Its smallest pivot is
 1.8e-12, and its `sdgp` and `lscale` gradients previously deviated by up to 4.15e-7
@@ -191,12 +194,12 @@ at the first point and 4.66e-8 at the second. It is listed alongside the
 other two.
 
 The CmdStan 2.40 refresh verifies all three models at all three points on
-the recording machine. `sw_gp` and `i320_gp_expquad` match bitwise;
-`s2_gp_by_gr` stays within 4.44e-16 scaled error. Their documented
+the recording machine. `brms_gp` and `brms_gp_expquad` match bitwise;
+`brms_gp_by_gr` stays within 4.44e-16 scaled error. Their documented
 cross-platform limits remain in place because the covariance conditioning
 has not changed.
 
-`s2_ar_cov` found a live bug. `ar(tt, g, cov = TRUE)` builds the AR(1)
+`brms_ar_cov` found a live bug. `ar(tt, g, cov = TRUE)` builds the AR(1)
 correlation factor from `pow(ar, i - 1)`, and the second and third
 evaluation points put the unconstrained `ar` at zero, where stanli
 reported a zero derivative for `pow` and CmdStan reported
@@ -216,7 +219,7 @@ reaches its zero-base guard, so those four carry a partial the guard
 drops. Both points were quarantined with the CmdStan values that settled
 them; both match now and `QUARANTINED` is empty.
 
-`s2_invgaussian` is undefined at all three points. Its link is
+`brms_invgaussian` is undefined at all three points. Its link is
 `inv_sqrt(mu)` over a centred linear predictor, which takes both signs
 at every evaluation point, so both engines answer with a row of
 not-a-number. The recorder already read that row as a refusal, and the
@@ -227,7 +230,7 @@ Five models produced no sampler output when these references were
 recorded. brms writes `choose(M, 2)` for the size of a correlated
 group-effect block; the compile-time int evaluator did not know
 `choose`, so the `write_array` graph could not be built for
-`sw_re_slope`, `sw_mv_rescor`, `s2_me2`, `s2_mmc` and `s2_mv_shared_re`,
+`brms_re_slope`, `brms_mv_rescor`, `brms_me2`, `brms_mmc` and `brms_mv_shared_re`,
 and the per-draw interpreter it falls back to had no
 `lkj_corr_cholesky_lpdf`, so `stanli_run` exited with an empty CSV. The
 gradients were right the whole time, which is why the replay stayed

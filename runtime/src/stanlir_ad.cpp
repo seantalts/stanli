@@ -3009,7 +3009,7 @@ void ReverseAd::plan_reduce_loops() {
     // A loop shorter than one block runs as the JIT's scalar epilogue, where
     // a reduction's cells cost a load and a store per trip that the scalar
     // loop's carried registers do not. Measured with the JIT: +7% to +18%
-    // (sw_hurdle_gamma 40 trips, examplemodels_cjs_mnl_ran 19,
+    // (brms_hurdle_gamma 40 trips, examplemodels_cjs_mnl_ran 19,
     // stanguide_map_rect_logistic 12), against -10% to -47% in the
     // interpreter.
     const int64_t trips = static_trips(m_, info_.def_op, op);

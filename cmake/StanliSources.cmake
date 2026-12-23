@@ -43,7 +43,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. So does
 # matrix_mvn.cpp: next to matrix_factor.cpp and matrix_fns.cpp, GCC 13 called
 # Eigen's LDLT::compute and DenseStorage::resize out of line from its
-# densities, and s2_cosy and ch15_m15_7 ran about 3% more instructions per
+# densities, and brms_cosy and ch15_m15_7 ran about 3% more instructions per
 # gradient (compiled alone it adds about 8 s to the serial GCC -g -O2 build).
 # Before adding a hot kernel to a bundle, compare instructions per gradient on
 # Linux GCC with perf stat.

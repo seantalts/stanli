@@ -181,7 +181,7 @@ class DeclarationTest(unittest.TestCase):
         self.assertNotIn("N", dims)
 
     def test_consumers_parse_brms_nested_bracket_fixtures(self):
-        for name in ("s2_gp_by_approx.stan", "s2_gp_by_gr.stan", "sw_spline_s.stan"):
+        for name in ("brms_gp_by_approx.stan", "brms_gp_by_gr.stan", "brms_spline_s.stan"):
             text = (REPO / "tests/brms" / name).read_text()
             parsed = realistic.data_decls(text)
             self.assertFalse(any(d.get("unparsed") for d in parsed), name)
