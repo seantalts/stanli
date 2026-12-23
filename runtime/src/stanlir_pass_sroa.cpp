@@ -1277,6 +1277,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
     // instead of a compensated AdjAccum::Index scatter, unlocking
     // kForBlock + kForChunkReduce.
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo I_act = analyze(m, fn_idx, /*activity=*/true);
     Remap log_rm;
     for (OpId li : I.ops) {
       if (!rewritten_outers.count(li.v)) continue;
@@ -1320,17 +1321,31 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       // Hoist Unary(Log, Extract(base, idx)) out of rewritten loops when base
       // is a loop-invariant simplex-constrained vector whose length is much
       // smaller than the loop's trip count (e.g. ldaK5's log(theta[doc[n], k])
-      // and log(phi[k, w[n]])). This cuts 2*K*N log+div calls down to len(base)
-      // log+div calls while keeping Extract/AdjAccum::Index trip-ordered inside
-      // the 64-lane kForBlock loop.
+      // and log(phi[k, w[n]])). To avoid differentiating unvisited entries
+      // (which could turn an unused 0.0 simplex entry into 0/0 = NaN in OP_LOGV
+      // backward), a pure-data pre-loop records `used[j] = 1` for every index
+      // actually accessed by the hoisted Extracts and feeds
+      // `Select(used, base, 1.0)` into `Unary(Log, ...)`. Unvisited entries
+      // therefore evaluate log(1.0) = 0 with exact 0.0 adjoint.
       int64_t llo = 0, lhi = -1;
       const int64_t trips = pass_detail::for_bounds(m, I, loop, &llo, &lhi) &&
                                     lhi >= llo
                                 ? (lhi - llo + 1)
                                 : -1;
-      std::unordered_map<uint32_t, ValueId> log_cache;
-      vector<OpId> pre_logs;
-      vector<OpId> kept2;
+      const auto& bops = m.region(body).ops;
+      bool body_straight_line = trips > 0 && !m.region(body).args.empty();
+      for (OpId boi : bops) {
+        const Op bop = m.op(boi);
+        if (pass_detail::is_loop(bop.kind) || bop.kind == OpKind::If ||
+            bop.kind == OpKind::Reject || bop.kind == OpKind::FatalError ||
+            bop.kind == OpKind::Print || bop.kind == OpKind::Rng) {
+          body_straight_line = false;
+          break;
+        }
+      }
+      if (!body_straight_line) continue;
+      const ValueId body_iv = m.region(body).args[0];
+
       const auto is_simplex_def = [&](ValueId base) {
         const OpId d = I.def(base);
         if (!d.valid()) return false;
@@ -1339,78 +1354,405 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                (KernelCall)dop.sub == KernelCall::Forward &&
                m.site(dop.site_id()).opcode == OP_CONSTRAIN_SIMPLEX;
       };
+      // Returns true if `cvec` is a Const vector whose elements are all finite
+      // integers representable in int32_t (making Cast(ToI32, Extract(cvec, i))
+      // guaranteed non-throwing).
+      const auto is_const_i32_vec = [&](ValueId cvec) -> bool {
+        const OpId d = I.def(cvec);
+        if (!d.valid()) return false;
+        const Op dop = m.op(d);
+        if (dop.kind != OpKind::Const) return false;
+        const int64_t n = len(m, cvec);
+        for (int64_t i = 0; i < n; ++i) {
+          const double x = m.pool[dop.aux + (size_t)i];
+          if (!std::isfinite(x) || x != std::trunc(x) || x < (double)INT_MIN ||
+              x > (double)INT_MAX)
+            return false;
+        }
+        return true;
+      };
+      // Checks whether `v`'s backward slice inside `body` is pure non-active
+      // data depending only on `body_iv` and loop-invariant values (allowing
+      // CheckIndex to be unwrapped and Cast(ToI32) of proven int32 Const vec
+      // extracts in the non-throwing used-mask pre-loop).
+      const auto slice_ok = [&](ValueId root,
+                                std::unordered_set<uint32_t>& need) -> bool {
+        if (root == body_iv) return true;
+        if (!I.def_region[root.v].valid() ||
+            !I.within(I.def_region[root.v], body))
+          return !I_act.act(root);
+        vector<ValueId> work{root};
+        while (!work.empty()) {
+          const ValueId v = work.back();
+          work.pop_back();
+          if (v == body_iv) continue;
+          const RegionId dr = I.def_region[v.v];
+          if (!dr.valid() || !I.within(dr, body)) {
+            if (I_act.act(v)) return false;
+            continue;
+          }
+          if (dr != body || I_act.act(v)) return false;
+          const OpId doi = I.def(v);
+          if (!doi.valid()) return false;
+          if (!need.insert(doi.v).second) continue;
+          const Op dop = m.op(doi);
+          if (dop.n_out != 1 || dop.n_regions != 0) return false;
+          if (dop.kind != OpKind::CheckIndex &&
+              (dop.flags & (kEffect | kMayThrow))) {
+            const bool safe_cast =
+                dop.kind == OpKind::Cast && (CastOp)dop.sub == CastOp::ToI32 &&
+                dop.n_in == 1 && I.def(m.in(dop, 0)).valid() &&
+                m.op(I.def(m.in(dop, 0))).kind == OpKind::Extract &&
+                is_const_i32_vec(m.in(m.op(I.def(m.in(dop, 0))), 0));
+            if (!safe_cast) return false;
+          }
+          switch (dop.kind) {
+            case OpKind::Const:
+            case OpKind::Binary:
+            case OpKind::Unary:
+            case OpKind::Cmp:
+            case OpKind::Select:
+            case OpKind::Cast:
+            case OpKind::Extract:
+            case OpKind::CheckIndex:
+              break;
+            default:
+              return false;
+          }
+          for (int k = 0; k < dop.n_in; ++k) work.push_back(m.in(dop, k));
+        }
+        return true;
+      };
+      // Statically evaluates a pure index expression `root` for trip `t` when
+      // all leaves are `body_iv` or OpKind::Const values. Returns false if any
+      // op is unsupported, non-constant, out-of-bounds, or throws.
+      std::function<bool(ValueId, int64_t, int64_t*)> eval_const_idx;
+      eval_const_idx = [&](ValueId v, int64_t t, int64_t* out) -> bool {
+        if (v == body_iv) {
+          *out = t;
+          return true;
+        }
+        double cs = 0.0;
+        if (const_scalar(m, I, v, &cs)) {
+          if (!std::isfinite(cs) || cs != std::trunc(cs) ||
+              cs < (double)INT_MIN || cs > (double)INT_MAX)
+            return false;
+          *out = (int64_t)cs;
+          return true;
+        }
+        const OpId doi = I.def(v);
+        if (!doi.valid() || I.def_region[v.v] != body) return false;
+        const Op dop = m.op(doi);
+        if (dop.kind == OpKind::CheckIndex && dop.n_in == 1) {
+          int64_t x = 0;
+          if (!eval_const_idx(m.in(dop, 0), t, &x)) return false;
+          const int64_t lo_b = 1;
+          const int64_t hi_b = (int64_t)dop.aux;
+          if (hi_b > 0 && (x < lo_b || x > hi_b)) return false;
+          *out = x;
+          return true;
+        }
+        if (dop.kind == OpKind::Cast && (CastOp)dop.sub == CastOp::ToI32 &&
+            dop.n_in == 1)
+          return eval_const_idx(m.in(dop, 0), t, out);
+        if (dop.kind == OpKind::Extract && dop.n_in == 2) {
+          const ValueId arr = m.in(dop, 0);
+          const OpId ad = I.def(arr);
+          if (!ad.valid() || m.op(ad).kind != OpKind::Const) return false;
+          int64_t ai = 0;
+          if (!eval_const_idx(m.in(dop, 1), t, &ai)) return false;
+          if (ai < 0 || ai >= len(m, arr)) return false;
+          const double x = m.pool[m.op(ad).aux + (size_t)ai];
+          if (!std::isfinite(x) || x != std::trunc(x) || x < (double)INT_MIN ||
+              x > (double)INT_MAX)
+            return false;
+          *out = (int64_t)x;
+          return true;
+        }
+        if (dop.kind == OpKind::Binary && dop.n_in == 2) {
+          int64_t a = 0, b = 0;
+          if (!eval_const_idx(m.in(dop, 0), t, &a) ||
+              !eval_const_idx(m.in(dop, 1), t, &b))
+            return false;
+          switch ((BinaryOp)dop.sub) {
+            case BinaryOp::IAdd:
+              *out = a + b;
+              return true;
+            case BinaryOp::ISub:
+              *out = a - b;
+              return true;
+            case BinaryOp::IMul:
+              *out = a * b;
+              return true;
+            default:
+              return false;
+          }
+        }
+        return false;
+      };
+
       std::unordered_map<uint32_t, std::pair<OpId, size_t>> body_ext;
-      std::unordered_set<uint32_t> dead_ext;
-      const auto& bops = m.region(body).ops;
       for (size_t bi = 0; bi < bops.size(); ++bi) {
         const Op bop = m.op(bops[bi]);
         if (bop.kind == OpKind::Extract && bop.n_in == 2 && bop.n_out == 1)
           body_ext[m.out(bop, 0).v] = {bops[bi], bi};
       }
+
+      struct HoistSite {
+        size_t log_bi;
+        size_t ext_bi;
+        OpId ext_oi;
+        ValueId base;
+        ValueId idx;
+        ValueId log_out;
+        ValueId ext_out;
+        uint32_t ext_aux;
+        uint8_t ext_law;
+        uint8_t ext_flags;
+      };
+      vector<HoistSite> sites;
+      vector<ValueId> base_order;
+      std::unordered_map<uint32_t, size_t> base_slot;
+      std::unordered_set<uint32_t> slice_ops;
       for (size_t bi = 0; bi < bops.size(); ++bi) {
-        const OpId boi = bops[bi];
-        const Op bop = m.op(boi);
-        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log &&
-            bop.n_in == 1 && bop.n_out == 1 && !(bop.flags & kMayThrow) &&
-            len(m, m.out(bop, 0)) == 1) {
-          const ValueId ev = m.in(bop, 0);
-          const auto eit = body_ext.find(ev.v);
-          if (eit != body_ext.end()) {
-            const Op eop = m.op(eit->second.first);
-            const size_t ebi = eit->second.second;
-            const ValueId base = m.in(eop, 0);
-            const int64_t blen = len(m, base);
-            if (blen > 1 && is_simplex_def(base) && trips >= blen * 2 &&
-                I.def_region[base.v].valid() &&
-                !I.within(I.def_region[base.v], body)) {
-              ValueId lbase;
-              auto cit = log_cache.find(base.v);
-              if (cit == log_cache.end()) {
-                lbase = add_value(m, m.type(base));
-                pre_logs.push_back(add_op(m, OpKind::Unary,
-                                          (uint16_t)UnaryOp::Log, {base},
-                                          {lbase}));
-                log_cache[base.v] = lbase;
-              } else {
-                lbase = cit->second;
+        const Op bop = m.op(bops[bi]);
+        if (bop.kind != OpKind::Unary || (UnaryOp)bop.sub != UnaryOp::Log ||
+            bop.n_in != 1 || bop.n_out != 1 || (bop.flags & kMayThrow) ||
+            len(m, m.out(bop, 0)) != 1)
+          continue;
+        const ValueId ev = m.in(bop, 0);
+        const auto eit = body_ext.find(ev.v);
+        if (eit == body_ext.end()) continue;
+        const Op eop = m.op(eit->second.first);
+        const ValueId base = m.in(eop, 0);
+        const ValueId idx = m.in(eop, 1);
+        const int64_t blen = len(m, base);
+        if (blen <= 1 || !is_simplex_def(base) || trips < blen * 2 ||
+            !I.def_region[base.v].valid() ||
+            I.within(I.def_region[base.v], body))
+          continue;
+        // Skip loop-invariant indices (LICM already hoists Extract + Log as
+        // scalar ops with zero vector overhead and never touches other lanes).
+        if (!I.def_region[idx.v].valid() ||
+            !I.within(I.def_region[idx.v], body))
+          continue;
+        std::unordered_set<uint32_t> local_need;
+        if (!slice_ok(idx, local_need)) continue;
+        slice_ops.insert(local_need.begin(), local_need.end());
+        if (!base_slot.count(base.v)) {
+          base_slot[base.v] = base_order.size();
+          base_order.push_back(base);
+        }
+        sites.push_back({bi, eit->second.second, eit->second.first, base, idx,
+                         m.out(bop, 0), ev, eop.aux, eop.law, eop.flags});
+      }
+      if (sites.empty()) continue;
+
+      // Check static full coverage per base: if every element 0..blen-1 is
+      // proven to be accessed at least once (and no trip throws in eval_const_idx),
+      // emit Unary(Log, base) directly with zero runtime overhead. Otherwise,
+      // build ONE shared pure-data pre-loop marking used[slot][idx] = 1 for
+      // every accessed index and guard Log with Select(used, base, 1.0).
+      vector<uint8_t> base_full(base_order.size(), 0);
+      vector<int> base_scan_slot(base_order.size(), -1);
+      vector<ValueId> scan_bases;
+      if (trips <= 200000) {
+        for (size_t s = 0; s < base_order.size(); ++s) {
+          const int64_t blen = len(m, base_order[s]);
+          vector<uint8_t> cov((size_t)blen, 0);
+          int64_t n_cov = 0;
+          bool ok = true;
+          for (const HoistSite& hs : sites) {
+            if (hs.base != base_order[s]) continue;
+            for (int64_t t = llo; t <= lhi; ++t) {
+              int64_t idx_val = 0;
+              if (!eval_const_idx(hs.idx, t, &idx_val) || idx_val < 0 ||
+                  idx_val >= blen) {
+                ok = false;
+                break;
               }
-              const ValueId lv = add_value(m, m.type(m.out(bop, 0)));
-              kept2.push_back(add_op(m, OpKind::Extract, 0,
-                                     {lbase, m.in(eop, 1)}, {lv}, eop.aux,
-                                     eop.law, eop.flags));
-              log_rm.set(m.out(bop, 0), lv);
-              // Safe to drop the original Extract when Log was its sole user
-              // and no intervening op between eop and bop has effects or may
-              // throw (preserving exact exception ordering and bounds checks).
-              bool can_drop = I.n_uses(ev) == 1 && ebi < bi;
-              if (can_drop && (eop.flags & (kEffect | kMayThrow))) {
-                for (size_t j = ebi + 1; j < bi; ++j) {
-                  if (m.op(bops[j]).flags & (kEffect | kMayThrow)) {
-                    can_drop = false;
-                    break;
-                  }
-                }
+              if (!cov[(size_t)idx_val]) {
+                cov[(size_t)idx_val] = 1;
+                ++n_cov;
               }
-              if (can_drop) dead_ext.insert(eit->second.first.v);
-              continue;
+            }
+            if (!ok) break;
+          }
+          if (ok && n_cov == blen) base_full[s] = 1;
+        }
+      }
+      for (size_t s = 0; s < base_order.size(); ++s) {
+        if (!base_full[s]) {
+          base_scan_slot[s] = (int)scan_bases.size();
+          scan_bases.push_back(base_order[s]);
+        }
+      }
+
+      vector<OpId> pre_ops;
+      std::unordered_map<uint32_t, ValueId> lbase_of;
+      if (!scan_bases.empty()) {
+        vector<ValueId> used_inits;
+        vector<ValueId> used_args;
+        used_inits.reserve(scan_bases.size());
+        used_args.reserve(scan_bases.size());
+        const double d_false = 0.0, d_true = 1.0, d_zero = 0.0, d_one = 1.0;
+        const auto [c0_oi, c_false] =
+            new_const(m, Type::scalar(Elem::I1), &d_false);
+        const auto [c1_oi, c_true] =
+            new_const(m, Type::scalar(Elem::I1), &d_true);
+        const auto [iz_oi, i_zero] =
+            new_const(m, Type::scalar(Elem::I32), &d_zero);
+        const auto [f1_oi, f_one] =
+            new_const(m, Type::scalar(Elem::F64), &d_one);
+        pre_ops.push_back(c0_oi);
+        pre_ops.push_back(c1_oi);
+        pre_ops.push_back(iz_oi);
+        pre_ops.push_back(f1_oi);
+        for (ValueId base : scan_bases) {
+          const Type u_type = Type::vec(len(m, base), Elem::I1);
+          const ValueId u_init = add_value(m, u_type);
+          pre_ops.push_back(
+              add_op(m, OpKind::Broadcast, 0, {c_false}, {u_init}));
+          used_inits.push_back(u_init);
+          used_args.push_back(add_value(m, u_type));
+        }
+        const RegionId scan_reg{(uint32_t)m.regions.size()};
+        m.regions.emplace_back();
+        const ValueId scan_iv = add_value(m, m.type(body_iv));
+        m.region(scan_reg).args.push_back(scan_iv);
+        for (ValueId ua : used_args) m.region(scan_reg).args.push_back(ua);
+
+        std::unordered_map<uint32_t, ValueId> vmap;
+        vmap[body_iv.v] = scan_iv;
+        vector<OpId> scan_ops;
+        for (OpId boi : bops) {
+          if (!slice_ops.count(boi.v)) continue;
+          const Op bop = m.op(boi);
+          if (bop.kind == OpKind::CheckIndex) {
+            const ValueId src = m.in(bop, 0);
+            const auto it = vmap.find(src.v);
+            vmap[m.out(bop, 0).v] = it != vmap.end() ? it->second : src;
+            continue;
+          }
+          scan_ops.push_back(pass_detail::clone_op(m, boi, vmap));
+        }
+        vector<ValueId> used_cur = used_args;
+        for (const HoistSite& s : sites) {
+          const int slot = base_scan_slot[base_slot.at(s.base.v)];
+          if (slot < 0) continue;
+          const auto it = vmap.find(s.idx.v);
+          const ValueId idx_v = it != vmap.end() ? it->second : s.idx;
+          const int64_t blen = len(m, s.base);
+          const double dblen = (double)blen;
+          const auto [bl_oi, i_blen] =
+              new_const(m, Type::scalar(Elem::I32), &dblen);
+          scan_ops.push_back(bl_oi);
+          const ValueId ge0 = add_value(m, Type::scalar(Elem::I1));
+          scan_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Ge,
+                                    {idx_v, i_zero}, {ge0}));
+          const ValueId ltN = add_value(m, Type::scalar(Elem::I1));
+          scan_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Lt,
+                                    {idx_v, i_blen}, {ltN}));
+          const ValueId inb = add_value(m, Type::scalar(Elem::I1));
+          scan_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                                    {ge0, ltN}, {inb}));
+          const ValueId idx_safe = add_value(m, m.type(idx_v));
+          scan_ops.push_back(
+              add_op(m, OpKind::Select, 0, {inb, idx_v, i_zero}, {idx_safe}));
+          const ValueId old_u = add_value(m, Type::scalar(Elem::I1));
+          scan_ops.push_back(add_op(m, OpKind::Extract, 0,
+                                    {used_cur[(size_t)slot], idx_safe},
+                                    {old_u}));
+          const ValueId new_u = add_value(m, Type::scalar(Elem::I1));
+          scan_ops.push_back(
+              add_op(m, OpKind::Select, 0, {inb, c_true, old_u}, {new_u}));
+          const ValueId next_vec = add_value(m, m.type(used_cur[(size_t)slot]));
+          scan_ops.push_back(add_op(m, OpKind::Insert, 0,
+                                    {used_cur[(size_t)slot], idx_safe, new_u},
+                                    {next_vec}));
+          used_cur[(size_t)slot] = next_vec;
+        }
+        scan_ops.push_back(add_op(m, OpKind::Yield, 0, used_cur, {}));
+        m.region(scan_reg).ops = std::move(scan_ops);
+
+        vector<ValueId> scan_ins{m.in(loop, 0), m.in(loop, 1)};
+        scan_ins.insert(scan_ins.end(), used_inits.begin(), used_inits.end());
+        vector<ValueId> used_outs;
+        used_outs.reserve(scan_bases.size());
+        for (ValueId base : scan_bases)
+          used_outs.push_back(add_value(m, Type::vec(len(m, base), Elem::I1)));
+        const OpId scan_for =
+            add_op(m, OpKind::For, 0, scan_ins, used_outs, 0, 0, 0);
+        m.set_op_region(scan_for, scan_reg, 1);
+        pre_ops.push_back(scan_for);
+
+        for (size_t s = 0; s < base_order.size(); ++s) {
+          const ValueId base = base_order[s];
+          ValueId log_in = base;
+          if (!base_full[s]) {
+            const ValueId safe_base = add_value(m, m.type(base));
+            pre_ops.push_back(add_op(
+                m, OpKind::Select, 0,
+                {used_outs[(size_t)base_scan_slot[s]], base, f_one},
+                {safe_base}));
+            log_in = safe_base;
+          }
+          const ValueId lbase = add_value(m, m.type(base));
+          pre_ops.push_back(add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Log,
+                                   {log_in}, {lbase}));
+          lbase_of[base.v] = lbase;
+        }
+      } else {
+        for (ValueId base : base_order) {
+          const ValueId lbase = add_value(m, m.type(base));
+          pre_ops.push_back(add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Log,
+                                   {base}, {lbase}));
+          lbase_of[base.v] = lbase;
+        }
+      }
+
+      std::unordered_map<size_t, size_t> site_at_log_bi;
+      for (size_t si = 0; si < sites.size(); ++si)
+        site_at_log_bi[sites[si].log_bi] = si;
+      std::unordered_set<uint32_t> dead_ext;
+      vector<OpId> kept2;
+      kept2.reserve(bops.size());
+      for (size_t bi = 0; bi < bops.size(); ++bi) {
+        const auto sit = site_at_log_bi.find(bi);
+        if (sit != site_at_log_bi.end()) {
+          const HoistSite& s = sites[sit->second];
+          const ValueId lbase = lbase_of.at(s.base.v);
+          const ValueId lv = add_value(m, m.type(s.log_out));
+          kept2.push_back(add_op(m, OpKind::Extract, 0, {lbase, s.idx}, {lv},
+                                 s.ext_aux, s.ext_law, s.ext_flags));
+          log_rm.set(s.log_out, lv);
+          // Safe to drop the original Extract when Log was its sole user and
+          // no intervening op between eop and bop has effects or may throw.
+          bool can_drop = I.n_uses(s.ext_out) == 1 && s.ext_bi < s.log_bi;
+          if (can_drop && (s.ext_flags & (kEffect | kMayThrow))) {
+            for (size_t j = s.ext_bi + 1; j < s.log_bi; ++j) {
+              if (m.op(bops[j]).flags & (kEffect | kMayThrow)) {
+                can_drop = false;
+                break;
+              }
             }
           }
+          if (can_drop) dead_ext.insert(s.ext_oi.v);
+          continue;
         }
-        kept2.push_back(boi);
+        kept2.push_back(bops[bi]);
       }
-      if (!pre_logs.empty()) {
-        if (!dead_ext.empty()) {
-          vector<OpId> filtered;
-          filtered.reserve(kept2.size());
-          for (OpId boi : kept2)
-            if (!dead_ext.count(boi.v)) filtered.push_back(boi);
-          kept2 = std::move(filtered);
-        }
-        m.region(body).ops = std::move(kept2);
-        vector<OpId>& pops = m.region(parent).ops;
-        const auto it = std::find(pops.begin(), pops.end(), li);
-        pops.insert(it, pre_logs.begin(), pre_logs.end());
+      if (!dead_ext.empty()) {
+        vector<OpId> filtered;
+        filtered.reserve(kept2.size());
+        for (OpId boi : kept2)
+          if (!dead_ext.count(boi.v)) filtered.push_back(boi);
+        kept2 = std::move(filtered);
       }
+      m.region(body).ops = std::move(kept2);
+      vector<OpId>& pops = m.region(parent).ops;
+      const auto it = std::find(pops.begin(), pops.end(), li);
+      pops.insert(it, pre_ops.begin(), pre_ops.end());
     }
     pass_detail::apply_remap(m, fn_idx, log_rm);
     pass_const_fold_and_licm(m, fn_idx, opt);

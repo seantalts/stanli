@@ -11974,6 +11974,93 @@ void test_local_short_lse_block() {
       }
     }
   }
+
+  // Regression: hoisting Unary(Log, Extract(simplex_base, idx)) must NOT
+  // differentiate unvisited zero simplex entries (OP_LOGV backward would compute
+  // 0.0 / 0.0 = NaN and propagate NaN through the simplex pullback).
+  // Reproducer: 3-element simplex, unconstrained {1000, 0} -> {1, 0, 0},
+  // 20 iterations accessing only element 0 (via data array so the used-mask
+  // pre-loop is exercised, plus partial coverage {0, 2, ...}).
+  for (int pattern = 0; pattern < 2; ++pattern) {
+    constexpr int64_t K = 3;
+    constexpr int64_t N = 20;
+    std::vector<double> idx(N);
+    for (int64_t n = 0; n < N; ++n)
+      idx[(size_t)n] = (pattern == 0) ? 0.0 : (double)((n & 1) ? 2 : 0);
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = (size_t)(K - 1);
+    const ValueId raw = b.param(Type::vec(K - 1));
+    KernelSite site;
+    expect_true("simplex bind",
+                bind_kernel_site(OP_CONSTRAIN_SIMPLEX, 0, {K - 1}, K, {1, 2, 3},
+                                 nullptr, &site));
+    const uint32_t sid = b.add_site(std::move(site));
+    const auto sc = b.call_kernel(sid, {raw}, {Type::vec(K), Type::scalar()});
+    const ValueId theta = sc[0];
+    b.target_add(sc[1]);
+    const ValueId is = b.constant_vec(idx);
+    const ValueId zvec = b.constant_vec({0.0, 0.0});
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId n, const std::vector<ValueId>&) {
+          const ValueId j = b.cast(CastOp::ToI32, b.extract(is, {n}));
+          const std::vector<ValueId> gamma = b.for_loop(
+              b.constant_i32(0), b.constant_i32(1), {zvec},
+              [&](ValueId k, const std::vector<ValueId>& cur) {
+                const ValueId kd = b.cast(CastOp::ToF64, k);
+                const ValueId lt =
+                    b.unary(UnaryOp::Log, b.extract(theta, {j}));
+                const ValueId t =
+                    b.binary(BinaryOp::Add, lt,
+                             b.binary(BinaryOp::Mul, kd, b.constant(0.1)));
+                return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
+              });
+          b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+          return std::vector<ValueId>{};
+        });
+
+    SroaProg after = p;
+    const std::string tag = "local_short_lse simplex unused p=" +
+                            std::to_string(pattern);
+    expect_eq(tag + ": rewritten", pass_sroa_small_vectors(after.m, after.fn),
+              1);
+    VerifyError err;
+    expect_true(
+        tag + ": verifies (" + err.message + ")",
+        verify_function(after.m, FuncId{after.fn}, IrStage::High, &err));
+
+    auto oracle = sroa_run(p, false);
+    auto vm = sroa_run(after, false);
+    auto jit = sroa_run(after, true);
+    const std::vector<double> x = {1000.0, 0.0};
+    const SroaOutcome want = sroa_eval(*oracle, x);
+    const SroaOutcome got_vm = sroa_eval(*vm, x);
+    const SroaOutcome got_jit = sroa_eval(*jit, x);
+    if (pattern == 0) {
+      expect_true(tag + ": oracle finite", std::isfinite(want.lp));
+      expect_true(tag + ": vm finite", std::isfinite(got_vm.lp));
+      for (size_t i = 0; i < x.size(); ++i) {
+        expect_true(tag + ": oracle grad finite", std::isfinite(want.grad[i]));
+        expect_true(tag + ": vm grad finite", std::isfinite(got_vm.grad[i]));
+        expect_true(tag + ": vm grad matches oracle",
+                    sroa_close(got_vm.grad[i], want.grad[i], 1e-12));
+        if (jit->native)
+          expect_eq(tag + ": jit grad bit-eq", lse_bits(got_jit.grad[i]),
+                    lse_bits(got_vm.grad[i]));
+      }
+      if (jit->native)
+        expect_eq(tag + ": jit lp bit-eq", lse_bits(got_jit.lp),
+                  lse_bits(got_vm.lp));
+    } else {
+      // Pattern 1 accesses element 2 (which is 0.0), so log(0) = -Inf matches
+      // oracle while element 1 remains unvisited.
+      expect_eq(tag + ": vm lp matches oracle", got_vm.lp, want.lp);
+      if (jit->native)
+        expect_eq(tag + ": jit lp matches vm", got_jit.lp, got_vm.lp);
+    }
+  }
 }
 
 int main() {
