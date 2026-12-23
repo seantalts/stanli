@@ -130,6 +130,32 @@ void transpose_bwd(KernelCtx& ctx) {
       ctx.in_adj[0].data[j * r + i] += ctx.out_adj_vec.data[i * c + j];
 }
 
+inline void softmax_contiguous(int64_t n, const double* x, double* out) {
+  if (n == 0) return;
+  double max_x = x[0];
+  for (int64_t k = 1; k < n; ++k) {
+    const double v = x[k];
+    if (std::isnan(v)) {
+      Eigen::Map<const Eigen::VectorXd> xm(x, n);
+      Eigen::Map<Eigen::VectorXd> om(out, n);
+      om = stan::math::softmax(xm);
+      return;
+    }
+    if (v > max_x) max_x = v;
+  }
+  if (!std::isfinite(max_x)) {
+    Eigen::Map<const Eigen::VectorXd> xm(x, n);
+    Eigen::Map<Eigen::VectorXd> om(out, n);
+    om = stan::math::softmax(xm);
+    return;
+  }
+  const Eigen::Map<const Eigen::ArrayXd> xa(x, n);
+  Eigen::Map<Eigen::ArrayXd> oa(out, n);
+  oa = (xa - max_x).exp();
+  const double sum = oa.sum();
+  oa /= sum;
+}
+
 template <typename F>
 void grouped_unary_fwd(KernelCtx& ctx, F&& f) {
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
@@ -137,23 +163,33 @@ void grouped_unary_fwd(KernelCtx& ctx, F&& f) {
   const auto cell = [&](int64_t g, int64_t j) {
     return interleaved ? j * groups + g : g * width + j;
   };
-  Eigen::VectorXd input(width), output(width);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const size_t w = static_cast<size_t>(width);
+  Eigen::Map<Eigen::VectorXd> input(scratch.arena()->alloc<double>(w), width);
+  Eigen::Map<Eigen::VectorXd> output(scratch.arena()->alloc<double>(w), width);
   for (int64_t g = 0; g < groups; ++g) {
     for (int64_t j = 0; j < width; ++j) input[j] = ctx.in[0].data[cell(g, j)];
-    output = f(input);
+    f(input, output);
     for (int64_t j = 0; j < width; ++j) ctx.out.data[cell(g, j)] = output[j];
   }
 }
 
 void softmax_fwd(KernelCtx& ctx) {
   if (ctx.n_idata == 3) {
-    grouped_unary_fwd(ctx,
-                      [](const auto& x) { return stan::math::softmax(x); });
+    const int64_t groups = ctx.idata[0], width = ctx.idata[1];
+    const bool interleaved = ctx.idata[2] != 0;
+    if (!interleaved) {
+      for (int64_t g = 0; g < groups; ++g)
+        softmax_contiguous(width, ctx.in[0].data + g * width,
+                           ctx.out.data + g * width);
+      return;
+    }
+    grouped_unary_fwd(ctx, [](const auto& x, auto& out) {
+      softmax_contiguous(x.size(), x.data(), out.data());
+    });
     return;
   }
-  Eigen::Map<const Eigen::VectorXd> x(ctx.in[0].data, ctx.in[0].len);
-  Eigen::Map<Eigen::VectorXd> out(ctx.out.data, ctx.out.len);
-  out = stan::math::softmax(x);
+  softmax_contiguous(ctx.in[0].len, ctx.in[0].data, ctx.out.data);
 }
 void softmax_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
@@ -207,8 +243,9 @@ void log_softmax_fwd(KernelCtx& ctx) {
                                ctx.out.data + g * width);
       return;
     }
-    grouped_unary_fwd(ctx,
-                      [](const auto& x) { return stan::math::log_softmax(x); });
+    grouped_unary_fwd(ctx, [](const auto& x, auto& out) {
+      log_softmax_contiguous(x.size(), x.data(), out.data());
+    });
     return;
   }
   log_softmax_contiguous(ctx.in[0].len, ctx.in[0].data, ctx.out.data);

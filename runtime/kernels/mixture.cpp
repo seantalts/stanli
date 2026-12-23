@@ -169,7 +169,13 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
       out[r] = ir::reduce_row_value(w.op, w.law, w.aux, in + r * w.rs, w.K);
     return;
   }
-  std::vector<double> tile((size_t)(kTileRows * w.K));
+  alignas(64) double stack_tile[kTileRows * ir::kShortLseMaxLen];
+  std::vector<double> heap_tile;
+  double* tile = stack_tile;
+  if (w.K > ir::kShortLseMaxLen) {
+    heap_tile.resize((size_t)(kTileRows * w.K));
+    tile = heap_tile.data();
+  }
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
     for (int64_t k = 0; k < w.K; ++k) {
@@ -179,7 +185,7 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
     }
     for (int64_t r = 0; r < n; ++r)
       out[r0 + r] =
-          ir::reduce_row_value(w.op, w.law, w.aux, tile.data() + r * w.K, w.K);
+          ir::reduce_row_value(w.op, w.law, w.aux, tile + r * w.K, w.K);
   }
 }
 
@@ -222,7 +228,17 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
                               in_adj + r * w.rs);
     return;
   }
-  std::vector<double> xt((size_t)(kTileRows * w.K)), ct(xt.size());
+  alignas(64) double stack_xt[kTileRows * ir::kShortLseMaxLen],
+      stack_ct[kTileRows * ir::kShortLseMaxLen];
+  std::vector<double> heap_xt, heap_ct;
+  double* xt = stack_xt;
+  double* ct = stack_ct;
+  if (w.K > ir::kShortLseMaxLen) {
+    heap_xt.resize((size_t)(kTileRows * w.K));
+    heap_ct.resize(heap_xt.size());
+    xt = heap_xt.data();
+    ct = heap_ct.data();
+  }
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
     for (int64_t k = 0; k < w.K; ++k) {
@@ -233,8 +249,8 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
       }
     }
     for (int64_t r = 0; r < n; ++r)
-      ir::reduce_row_pullback(w.op, xt.data() + r * w.K, w.K, out[r0 + r],
-                              out_adj[r0 + r], ct.data() + r * w.K);
+      ir::reduce_row_pullback(w.op, xt + r * w.K, w.K, out[r0 + r],
+                              out_adj[r0 + r], ct + r * w.K);
     for (int64_t k = 0; k < w.K; ++k) {
       double* col = in_adj + r0 * w.rs + k * w.cs;
       for (int64_t r = 0; r < n; ++r) col[r * w.rs] = ct[(size_t)(r * w.K + k)];

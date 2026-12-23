@@ -45,7 +45,7 @@ void matvec_bwd(KernelCtx& ctx) {
     Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
     Eigen::Map<const Eigen::VectorXd> doutm(ctx.out_adj_vec.data, rows);
     Eigen::Map<Eigen::VectorXd> adjm(ctx.in_adj[1].data, cols);
-    adjm += Xm.transpose() * doutm;
+    adjm.noalias() += Xm.transpose() * doutm;
   }
 }
 

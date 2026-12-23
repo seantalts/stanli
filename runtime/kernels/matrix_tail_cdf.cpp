@@ -79,26 +79,33 @@ int64_t tcdf_scratch(const KernelShape& shape) {
 // so that 0 * inf gives the NaN that Stan Math gives.
 
 // A length-1 slot reaches stan-math as a scalar; see tail_arg.
-using TcdfArg = std::variant<double, TcdfVecD>;
+using TcdfArg = std::variant<double, TcdfCMapV>;
 TcdfArg tcdf_arg(const KernelCtx& ctx, int k) {
   if (ctx.in[k].len == 1) return ctx.in[k].data[0];
-  return TcdfVecD(TcdfCMapV(ctx.in[k].data, ctx.in[k].len));
+  return TcdfCMapV(ctx.in[k].data, ctx.in[k].len);
 }
 
-// One adjoint per element of each of the first NReal inputs.
+// One adjoint per element of each of the first NReal inputs, allocated from
+// the caller's ScratchArena.
 template <int NReal>
-using TcdfAdj = std::array<std::vector<double>, NReal>;
+struct TcdfAdj {
+  std::array<double*, NReal> data{};
+  std::array<int64_t, NReal> len{};
+};
 
 template <int NReal>
-TcdfAdj<NReal> tcdf_zero_adj(const KernelCtx& ctx) {
+TcdfAdj<NReal> tcdf_zero_adj(const KernelCtx& ctx, ScratchArena* arena) {
   TcdfAdj<NReal> adj;
-  for (int k = 0; k < NReal; ++k) adj[k].assign((size_t)ctx.in[k].len, 0.0);
+  for (int k = 0; k < NReal; ++k) {
+    adj.len[k] = ctx.in[k].len;
+    adj.data[k] = arena->alloc_zero<double>(static_cast<size_t>(adj.len[k]));
+  }
   return adj;
 }
 
 // A scalar slot is one variable shared by every element.
-inline double& tcdf_at(std::vector<double>& adj, int64_t i) {
-  return adj[adj.size() == 1 ? 0 : (size_t)i];
+inline double& tcdf_at(double* adj, int64_t len, int64_t i) {
+  return adj[len == 1 ? 0 : i];
 }
 inline double tcdf_val(const KernelCtx& ctx, int k, int64_t i) {
   return ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
@@ -108,10 +115,13 @@ inline double tcdf_val(const KernelCtx& ctx, int k, int64_t i) {
 template <int NReal, typename Reverse>
 void tcdf_stash(KernelCtx& ctx, Reverse&& reverse) {
   if (values_only(ctx)) return;
-  const TcdfAdj<NReal> adj = reverse(ctx, 1.0);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const TcdfAdj<NReal> adj = reverse(ctx, 1.0, scratch.arena());
   double* s = ctx.scratch;
-  for (int k = 0; k < NReal; ++k)
-    for (double a : adj[k]) *s++ = a;
+  for (int k = 0; k < NReal; ++k) {
+    if (adj.len[k] > 0) std::copy_n(adj.data[k], adj.len[k], s);
+    s += adj.len[k];
+  }
 }
 
 template <int NReal, typename Reverse>
@@ -120,11 +130,12 @@ void tcdf_bwd(KernelCtx& ctx, Reverse&& reverse) {
     tcdf_scaled_bwd<NReal>(ctx);
     return;
   }
-  const TcdfAdj<NReal> adj = reverse(ctx, ctx.out_adj);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const TcdfAdj<NReal> adj = reverse(ctx, ctx.out_adj, scratch.arena());
   for (int k = 0; k < NReal; ++k)
     if (ctx.in_adj[k].data)
       for (int64_t i = 0; i < ctx.in[k].len; ++i)
-        ctx.in_adj[k].data[i] += adj[k][(size_t)i];
+        ctx.in_adj[k].data[i] += adj.data[k][i];
 }
 
 // ---- von_mises_{cdf,lcdf,lccdf} --------------------------------------------
@@ -138,15 +149,22 @@ void tcdf_bwd(KernelCtx& ctx, Reverse&& reverse) {
 // The series expansion for k < 49. Sweeps the loop's nodes backwards from
 // the stored trajectory; k_adj is null when k is a double.
 void vm_series_bwd(double x, double k, double out_adj, double& x_adj,
-                   double* k_adj) {
+                   double* k_adj, ScratchArena* arena) {
   const double pi = stan::math::pi();
   const int p = static_cast<int>(28 + 0.5 * k - 100 / (k + 5) + 1);
   const double s = std::sin(x), c = std::cos(x);
   const double px = p * x;
   // Index t holds the values after iteration t; index 0 is the start.
   const size_t len = (size_t)std::max(p, 1);
-  std::vector<double> sn(len), cn(len), R(len), V(len), q(len), a1(len),
-      a2(len);
+  ScratchMark mark(arena);
+  ScratchArena* a = mark.arena();
+  double* sn = a->alloc<double>(len);
+  double* cn = a->alloc<double>(len);
+  double* R = a->alloc<double>(len);
+  double* V = a->alloc<double>(len);
+  double* q = a->alloc<double>(len);
+  double* a1 = a->alloc<double>(len);
+  double* a2 = a->alloc<double>(len);
   sn[0] = std::sin(px);
   cn[0] = std::cos(px);
   R[0] = 0.0;
@@ -161,8 +179,10 @@ void vm_series_bwd(double x, double k, double out_adj, double& x_adj,
     a2[t] = sn[t] / (p - n) + V[t - 1];
     V[t] = R[t] * a2[t];
   }
-  std::vector<double> sn_adj(len, 0.0), cn_adj(len, 0.0), R_adj(len, 0.0),
-      V_adj(len, 0.0);
+  double* sn_adj = a->alloc_zero<double>(len);
+  double* cn_adj = a->alloc_zero<double>(len);
+  double* R_adj = a->alloc_zero<double>(len);
+  double* V_adj = a->alloc_zero<double>(len);
   double s_adj = 0.0, c_adj = 0.0;
   // 0.5 + x / TWO_PI + V / pi
   const double h_adj = 0.0 + out_adj, vd_adj = 0.0 + out_adj;
@@ -307,12 +327,12 @@ double vm_normal(double x, double k) {
 
 // von_mises_cdf_centered(x, k) with k var.
 void vm_centered_bwd(double x, double k, double out_adj, double& x_adj,
-                     double& k_adj) {
+                     double& k_adj, ScratchArena* arena) {
   if (k < 49) {
     const double f = vm_series(x, k);
     // A clamp returns a constant, so the series receives nothing.
     const double g = (f < 0 || f > 1) ? 0.0 : out_adj;
-    vm_series_bwd(x, k, g, x_adj, &k_adj);
+    vm_series_bwd(x, k, g, x_adj, &k_adj, arena);
   } else if (k < 50) {
     // (50.0 - k) * series(x, 49.0) + (k - 49.0) * normalapprox(x, 50.0)
     const double A = 50.0 - k, B = vm_series(x, 49.0);
@@ -327,7 +347,7 @@ void vm_centered_bwd(double x, double k, double out_adj, double& x_adj,
     k_adj += C_adj;
     A_adj += B * AB_adj;
     B_adj += A * AB_adj;
-    vm_series_bwd(x, 49.0, B_adj, x_adj, nullptr);
+    vm_series_bwd(x, 49.0, B_adj, x_adj, nullptr, arena);
     k_adj -= A_adj;
   } else {
     vm_normal_bwd(x, k, out_adj, x_adj, &k_adj);
@@ -380,7 +400,7 @@ VmElement vm_element(double x_n, double mu_n, double k_n) {
 }
 
 void vm_element_bwd(const VmElement& e, double k_n, double g, double& x_adj,
-                    double& mu_adj, double& k_adj) {
+                    double& mu_adj, double& k_adj, ScratchArena* arena) {
   // cdf_n = centered(x2) [+ 1] - f_bound_val
   double C_adj = 0.0, F_adj = 0.0;
   if (e.below_cut) {
@@ -393,8 +413,8 @@ void vm_element_bwd(const VmElement& e, double k_n, double g, double& x_adj,
     C_adj += t_adj;
   }
   double x2_adj = 0.0, bound_adj = 0.0;
-  vm_centered_bwd(e.x2, k_n, C_adj, x2_adj, k_adj);
-  vm_centered_bwd(e.bound, k_n, F_adj, bound_adj, k_adj);
+  vm_centered_bwd(e.x2, k_n, C_adj, x2_adj, k_adj, arena);
+  vm_centered_bwd(e.bound, k_n, F_adj, bound_adj, k_adj, arena);
   // bound_val = +-pi - mu2, then mu2's wrapping back to mu_n.
   double mu2_adj = 0.0;
   mu2_adj -= bound_adj;
@@ -407,30 +427,30 @@ void vm_element_bwd(const VmElement& e, double k_n, double g, double& x_adj,
 enum class VmKind { Cdf, Lcdf, Lccdf };
 
 template <VmKind Kind>
-TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed) {
+TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
   const double pi = stan::math::pi();
-  TcdfAdj<3> adj = tcdf_zero_adj<3>(ctx);
+  TcdfAdj<3> adj = tcdf_zero_adj<3>(ctx, arena);
   const int64_t lx = ctx.in[0].len, lm = ctx.in[1].len, lk = ctx.in[2].len;
   if (lx == 0 || lm == 0 || lk == 0) return adj;
   const int64_t N = std::max(lx, std::max(lm, lk));
-  std::vector<VmElement> el((size_t)N);
+  VmElement* el = arena->alloc<VmElement>(static_cast<size_t>(N));
   // The running product's values, for the cdf's multiply nodes.
-  std::vector<double> res_before((size_t)N);
+  double* res_before = arena->alloc<double>(static_cast<size_t>(N));
   double res = 1.0;
   for (int64_t n = 0; n < N; ++n) {
     const double x_n = tcdf_val(ctx, 0, n);
-    res_before[(size_t)n] = res;
+    res_before[n] = res;
     if (x_n == -pi) {
       res = res * 0.0;
     } else if (x_n != pi) {
-      el[(size_t)n] = vm_element(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
-      res = res * el[(size_t)n].value;
+      el[n] = vm_element(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
+      res = res * el[n].value;
     }
   }
   double res_adj = seed;
   for (int64_t n = N - 1; n >= 0; --n) {
     const double x_n = tcdf_val(ctx, 0, n);
-    const VmElement& e = el[(size_t)n];
+    const VmElement& e = el[n];
     double g = 0.0;
     if constexpr (Kind == VmKind::Cdf) {
       if (x_n == -pi) {
@@ -442,7 +462,7 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed) {
       if (x_n == pi) continue;
       double before = 0.0, c_adj = 0.0;
       before += e.value * res_adj;
-      c_adj += res_before[(size_t)n] * res_adj;
+      c_adj += res_before[n] * res_adj;
       res_adj = before;
       g = e.clamped ? 0.0 : c_adj;
     } else {
@@ -460,8 +480,9 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed) {
         c_adj += term_adj / (e.value - 1.0);
       g = e.clamped ? 0.0 : c_adj;
     }
-    vm_element_bwd(e, tcdf_val(ctx, 2, n), g, tcdf_at(adj[0], n),
-                   tcdf_at(adj[1], n), tcdf_at(adj[2], n));
+    vm_element_bwd(e, tcdf_val(ctx, 2, n), g, tcdf_at(adj.data[0], adj.len[0], n),
+                   tcdf_at(adj.data[1], adj.len[1], n),
+                   tcdf_at(adj.data[2], adj.len[2], n), arena);
   }
   return adj;
 }
@@ -490,48 +511,51 @@ STANLI_VM_KERNEL(von_mises_lccdf, VmKind::Lccdf)
 // nodes phi / (phi + mu), then beta_lcdf(phi_mu, phi, n + 1) through the
 // partials propagator, whose sweep reaches the alpha (phi) edge before the
 // y (phi_mu) edge, and then the divisions in reverse.
-TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
-  TcdfAdj<2> adj = tcdf_zero_adj<2>(ctx);
+TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed,
+                            ScratchArena* arena) {
+  TcdfAdj<2> adj = tcdf_zero_adj<2>(ctx, arena);
   const int* n = ctx.idata;
   const int64_t size_n = ctx.n_idata, lm = ctx.in[0].len, lp = ctx.in[1].len;
   if (size_n == 0 || lm == 0 || lp == 0) return adj;
   for (int64_t i = 0; i < size_n; ++i)
     if (n[i] < 0) return adj;  // LOG_ZERO, a constant
   const int64_t size_phi_mu = std::max(lm, lp);
-  std::vector<double> phi_mu((size_t)size_phi_mu);
+  double* phi_mu = arena->alloc<double>(static_cast<size_t>(size_phi_mu));
   for (int64_t i = 0; i < size_phi_mu; ++i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
     const double scale = std::max(phi, mu);
     const double phi_s = phi / scale, mu_s = mu / scale;
-    phi_mu[(size_t)i] = phi_s / (phi_s + mu_s);
+    phi_mu[i] = phi_s / (phi_s + mu_s);
   }
   // beta_lcdf(y = phi_mu, alpha = phi, beta = n + 1)
   const auto y_val = [&](int64_t i) {
-    return phi_mu[(size_t)(size_phi_mu == 1 ? 0 : i)];
+    return phi_mu[size_phi_mu == 1 ? 0 : i];
   };
   const auto beta_val = [&](int64_t i) { return n[size_n == 1 ? 0 : i] + 1.0; };
   const int64_t size_alpha = lp, size_beta = size_n;
   const int64_t size_alpha_beta = std::max(size_alpha, size_beta);
   const int64_t N = std::max(size_phi_mu, size_alpha_beta);
-  std::vector<double> digamma_alpha, digamma_beta, digamma_sum;
+  double* digamma_alpha = nullptr;
+  double* digamma_beta = nullptr;
+  double* digamma_sum = nullptr;
   auto ensure_digammas = [&]() {
-    if (!digamma_alpha.empty()) return;
-    digamma_alpha.resize((size_t)size_alpha);
-    digamma_beta.resize((size_t)size_beta);
-    digamma_sum.resize((size_t)size_alpha_beta);
+    if (digamma_alpha != nullptr) return;
+    digamma_alpha = arena->alloc<double>(static_cast<size_t>(size_alpha));
+    digamma_beta = arena->alloc<double>(static_cast<size_t>(size_beta));
+    digamma_sum = arena->alloc<double>(static_cast<size_t>(size_alpha_beta));
     for (int64_t i = 0; i < size_alpha; ++i)
-      digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
+      digamma_alpha[i] = stan::math::digamma(tcdf_val(ctx, 1, i));
     for (int64_t i = 0; i < size_beta; ++i)
-      digamma_beta[(size_t)i] = stan::math::digamma(beta_val(i));
+      digamma_beta[i] = stan::math::digamma(beta_val(i));
     for (int64_t i = 0; i < size_alpha_beta; ++i)
-      digamma_sum[(size_t)i] =
-          stan::math::digamma(tcdf_val(ctx, 1, i) + beta_val(i));
+      digamma_sum[i] = stan::math::digamma(tcdf_val(ctx, 1, i) + beta_val(i));
   };
-  const auto at = [](const std::vector<double>& v, int64_t i) {
-    return v[v.size() == 1 ? 0 : (size_t)i];
+  const auto at = [](const double* v, int64_t len, int64_t i) {
+    return v[len == 1 ? 0 : i];
   };
-  std::vector<double> partial_y((size_t)size_phi_mu, 0.0),
-      partial_alpha((size_t)size_alpha, 0.0);
+  double* partial_y = arena->alloc_zero<double>(static_cast<size_t>(size_phi_mu));
+  double* partial_alpha =
+      arena->alloc_zero<double>(static_cast<size_t>(size_alpha));
   for (int64_t i = 0; i < N; ++i) {
     const double y_dbl = y_val(i);
     const double alpha_dbl = tcdf_val(ctx, 1, i);
@@ -546,33 +570,36 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
               std::pow(y_dbl, alpha_dbl - 1) * stan::math::inv(Pn) /
               betafunc_dbl;
       }
-      tcdf_at(partial_y, i) += d_y;
-      tcdf_at(partial_alpha, i) += d_a;
+      tcdf_at(partial_y, size_phi_mu, i) += d_y;
+      tcdf_at(partial_alpha, size_alpha, i) += d_a;
     } else {
       ensure_digammas();
       const double betafunc_dbl = stan::math::beta(alpha_dbl, beta_dbl);
       const double inv_Pn = stan::math::inv(Pn);
-      tcdf_at(partial_y, i) += std::pow(1 - y_dbl, beta_dbl - 1) *
-                               std::pow(y_dbl, alpha_dbl - 1) * inv_Pn /
-                               betafunc_dbl;
+      tcdf_at(partial_y, size_phi_mu, i) += std::pow(1 - y_dbl, beta_dbl - 1) *
+                                            std::pow(y_dbl, alpha_dbl - 1) *
+                                            inv_Pn / betafunc_dbl;
       double g1 = 0;
       double g2 = 0;
       stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, beta_dbl, y_dbl,
-                                    at(digamma_alpha, i), at(digamma_beta, i),
-                                    at(digamma_sum, i), betafunc_dbl);
-      tcdf_at(partial_alpha, i) += g1 * inv_Pn;
+                                    at(digamma_alpha, size_alpha, i),
+                                    at(digamma_beta, size_beta, i),
+                                    at(digamma_sum, size_alpha_beta, i),
+                                    betafunc_dbl);
+      tcdf_at(partial_alpha, size_alpha, i) += g1 * inv_Pn;
     }
   }
-  std::vector<double>& mu_adj = adj[0];
-  std::vector<double>& phi_adj = adj[1];
+  double* mu_adj = adj.data[0];
+  double* phi_adj = adj.data[1];
   for (int64_t i = 0; i < size_alpha; ++i)
-    phi_adj[(size_t)i] += seed * partial_alpha[(size_t)i];
-  std::vector<double> phi_mu_adj((size_t)size_phi_mu, 0.0);
+    phi_adj[i] += seed * partial_alpha[i];
+  double* phi_mu_adj =
+      arena->alloc_zero<double>(static_cast<size_t>(size_phi_mu));
   for (int64_t i = 0; i < size_phi_mu; ++i)
-    phi_mu_adj[(size_t)i] += seed * partial_y[(size_t)i];
+    phi_mu_adj[i] += seed * partial_y[i];
   for (int64_t i = size_phi_mu - 1; i >= 0; --i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
-    const double g = phi_mu_adj[(size_t)i];
+    const double g = phi_mu_adj[i];
     // Overflow/underflow-safe partial of phi / (phi + mu):
     //   d/dphi =  mu / (phi + mu)^2 =  (g / scale) * (mu_s / sum_s^2)
     //   d/dmu  = -phi / (phi + mu)^2 = -(g / scale) * (phi_s / sum_s^2)
@@ -580,8 +607,8 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
     const double phi_s = phi / scale, mu_s = mu / scale;
     const double sum_s = phi_s + mu_s;
     const double factor = (g / scale) / (sum_s * sum_s);
-    tcdf_at(phi_adj, i) += factor * mu_s;
-    tcdf_at(mu_adj, i) -= factor * phi_s;
+    tcdf_at(phi_adj, adj.len[1], i) += factor * mu_s;
+    tcdf_at(mu_adj, adj.len[0], i) -= factor * phi_s;
   }
   return adj;
 }
@@ -590,15 +617,16 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed) {
 // nodes phi / mu, then neg_binomial_lccdf(n, phi, beta) through the
 // partials propagator, whose sweep reaches the beta edge before the alpha
 // (phi) edge, and then the divisions in reverse.
-TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
-  TcdfAdj<2> adj = tcdf_zero_adj<2>(ctx);
+TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed,
+                             ScratchArena* arena) {
+  TcdfAdj<2> adj = tcdf_zero_adj<2>(ctx, arena);
   const int* n = ctx.idata;
   const int64_t size_n = ctx.n_idata, lm = ctx.in[0].len, lp = ctx.in[1].len;
   if (size_n == 0 || lm == 0 || lp == 0) return adj;
   const int64_t size_beta = std::max(lm, lp);
-  std::vector<double> beta_vec((size_t)size_beta);
+  double* beta_vec = arena->alloc<double>(static_cast<size_t>(size_beta));
   for (int64_t i = 0; i < size_beta; ++i)
-    beta_vec[(size_t)i] = tcdf_val(ctx, 1, i) / tcdf_val(ctx, 0, i);
+    beta_vec[i] = tcdf_val(ctx, 1, i) / tcdf_val(ctx, 0, i);
   // neg_binomial_lccdf(n, alpha = phi, beta = beta_vec)
   const int64_t size_alpha = lp;
   const int64_t size_n_alpha = std::max(size_n, size_alpha);
@@ -606,28 +634,32 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
   const auto n_val = [&](int64_t i) -> double {
     return n[size_n == 1 ? 0 : i];
   };
-  const auto at = [](const std::vector<double>& v, int64_t i) {
-    return v[v.size() == 1 ? 0 : (size_t)i];
+  const auto at = [](const double* v, int64_t len, int64_t i) {
+    return v[len == 1 ? 0 : i];
   };
-  std::vector<double> partial_alpha((size_t)size_alpha, 0.0),
-      partial_beta((size_t)size_beta, 0.0);
+  double* partial_alpha =
+      arena->alloc_zero<double>(static_cast<size_t>(size_alpha));
+  double* partial_beta =
+      arena->alloc_zero<double>(static_cast<size_t>(size_beta));
   bool negative = false;
   for (int64_t i = 0; i < size_n; ++i) negative = negative || n_val(i) < 0;
   if (!negative) {
-    std::vector<double> digamma_n, digamma_alpha, digamma_sum;
+    double* digamma_n = nullptr;
+    double* digamma_alpha = nullptr;
+    double* digamma_sum = nullptr;
     auto ensure_digammas = [&]() {
-      if (!digamma_n.empty()) return;
-      digamma_n.resize((size_t)size_n);
-      digamma_alpha.resize((size_t)size_alpha);
-      digamma_sum.resize((size_t)size_n_alpha);
+      if (digamma_n != nullptr) return;
+      digamma_n = arena->alloc<double>(static_cast<size_t>(size_n));
+      digamma_alpha = arena->alloc<double>(static_cast<size_t>(size_alpha));
+      digamma_sum = arena->alloc<double>(static_cast<size_t>(size_n_alpha));
       for (int64_t i = 0; i < size_n; ++i)
-        digamma_n[(size_t)i] = stan::math::digamma(n_val(i) + 1);
+        digamma_n[i] = stan::math::digamma(n_val(i) + 1);
       for (int64_t i = 0; i < size_alpha; ++i)
-        digamma_alpha[(size_t)i] = stan::math::digamma(tcdf_val(ctx, 1, i));
+        digamma_alpha[i] = stan::math::digamma(tcdf_val(ctx, 1, i));
       for (int64_t i = 0; i < size_n_alpha; ++i) {
         const double n_dbl = n_val(i);
         const double alpha_dbl = tcdf_val(ctx, 1, i);
-        digamma_sum[(size_t)i] = stan::math::digamma(n_dbl + alpha_dbl + 1);
+        digamma_sum[i] = stan::math::digamma(n_dbl + alpha_dbl + 1);
       }
     };
     for (int64_t i = 0; i < N; ++i) {
@@ -635,7 +667,7 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
       if (n_val(i) == std::numeric_limits<int>::max()) break;
       const double n_dbl = n_val(i);
       const double alpha_dbl = tcdf_val(ctx, 1, i);
-      const double beta_dbl = at(beta_vec, i);
+      const double beta_dbl = at(beta_vec, size_beta, i);
       const double inv_beta_p1 = stan::math::inv(beta_dbl + 1);
       const double p_dbl = beta_dbl * inv_beta_p1;
       const double d_dbl = stan::math::square(inv_beta_p1);
@@ -649,37 +681,39 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed) {
           d_p = -std::pow(1 - p_dbl, n_dbl) * std::pow(p_dbl, alpha_dbl - 1) /
                 (beta_func * Pi);
         }
-        tcdf_at(partial_alpha, i) += d_a;
-        tcdf_at(partial_beta, i) += d_dbl * d_p;
+        tcdf_at(partial_alpha, size_alpha, i) += d_a;
+        tcdf_at(partial_beta, size_beta, i) += d_dbl * d_p;
       } else {
         ensure_digammas();
         const double beta_func = stan::math::beta(n_dbl + 1, alpha_dbl);
         double g1 = 0;
         double g2 = 0;
         stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, n_dbl + 1, p_dbl,
-                                      at(digamma_alpha, i), at(digamma_n, i),
-                                      at(digamma_sum, i), beta_func);
-        tcdf_at(partial_alpha, i) -= g1 / Pi;
-        tcdf_at(partial_beta, i) -= d_dbl * std::pow(1 - p_dbl, n_dbl) *
-                                    std::pow(p_dbl, alpha_dbl - 1) /
-                                    (beta_func * Pi);
+                                      at(digamma_alpha, size_alpha, i),
+                                      at(digamma_n, size_n, i),
+                                      at(digamma_sum, size_n_alpha, i),
+                                      beta_func);
+        tcdf_at(partial_alpha, size_alpha, i) -= g1 / Pi;
+        tcdf_at(partial_beta, size_beta, i) -=
+            d_dbl * std::pow(1 - p_dbl, n_dbl) *
+            std::pow(p_dbl, alpha_dbl - 1) / (beta_func * Pi);
       }
     }
   }
-  std::vector<double>& mu_adj = adj[0];
-  std::vector<double>& phi_adj = adj[1];
-  std::vector<double> beta_adj((size_t)size_beta, 0.0);
+  double* mu_adj = adj.data[0];
+  double* phi_adj = adj.data[1];
+  double* beta_adj = arena->alloc_zero<double>(static_cast<size_t>(size_beta));
   for (int64_t i = 0; i < size_beta; ++i)
-    beta_adj[(size_t)i] += seed * partial_beta[(size_t)i];
+    beta_adj[i] += seed * partial_beta[i];
   for (int64_t i = 0; i < size_alpha; ++i)
-    phi_adj[(size_t)i] += seed * partial_alpha[(size_t)i];
+    phi_adj[i] += seed * partial_alpha[i];
   for (int64_t i = size_beta - 1; i >= 0; --i) {
     const double phi = tcdf_val(ctx, 1, i), mu = tcdf_val(ctx, 0, i);
-    const double g = beta_adj[(size_t)i];
+    const double g = beta_adj[i];
     // phi / mu without squaring mu (avoids overflow/underflow at 1e+-155).
     const double g_over_mu = g / mu;
-    tcdf_at(phi_adj, i) += g_over_mu;
-    tcdf_at(mu_adj, i) -= g_over_mu * (phi / mu);
+    tcdf_at(phi_adj, adj.len[1], i) += g_over_mu;
+    tcdf_at(mu_adj, adj.len[0], i) -= g_over_mu * (phi / mu);
   }
   return adj;
 }

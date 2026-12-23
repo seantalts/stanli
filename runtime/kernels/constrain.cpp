@@ -124,39 +124,42 @@ int64_t structured_output_width(const KernelCtx& ctx) {
 }
 
 // The pinned cholesky_corr_constrain algorithm with scalar tanh, keeping
-// each step's values in `retained` for cholesky_corr_bwd_batch.
-Eigen::MatrixXd cholesky_corr_rev_values(
-    const Eigen::Map<const Eigen::VectorXd>& y, int K, double& lp,
-    double* retained, bool& eligible) {
+// each step's values in `retained` for cholesky_corr_bwd_batch. Writes the
+// K x K column-major result straight into `out`.
+void cholesky_corr_rev_values(const Eigen::Map<const Eigen::VectorXd>& y, int K,
+                              double& lp, double* retained, bool& eligible,
+                              double* out, ScratchArena* arena) {
   stan::math::check_size_match("cholesky_corr_constrain", "y.size()", y.size(),
                                "k_choose_2", (K * (K - 1)) / 2);
-  Eigen::VectorXd z(y.size());
+  ScratchMark scratch(arena);
+  double* z = scratch.arena()->alloc<double>(static_cast<size_t>(y.size()));
   double* prefixes = retained + y.size();
   double* roots = prefixes + y.size();
   double* diagonal = roots + y.size();
   double jacobian = 0.0;
   for (Eigen::Index i = 0; i < y.size(); ++i) {
-    z(i) = std::tanh(y(i));
-    retained[i] = z(i);
-    eligible = eligible && std::isfinite(z(i)) && z(i) * z(i) < 1.0;
-    jacobian += stan::math::log1m(stan::math::square(z(i)));
+    z[i] = std::tanh(y(i));
+    retained[i] = z[i];
+    eligible = eligible && std::isfinite(z[i]) && z[i] * z[i] < 1.0;
+    jacobian += stan::math::log1m(stan::math::square(z[i]));
   }
   lp += jacobian;
-  Eigen::MatrixXd x = Eigen::MatrixXd::Zero(K, K);
-  if (K == 0) return x;
+  if (K == 0) return;
+  Eigen::Map<Eigen::MatrixXd> x(out, K, K);
+  x.setZero();
   x(0, 0) = 1.0;
   int k = 0;
   for (int i = 1; i < K; ++i) {
     prefixes[k] = 0.0;
     roots[k] = 1.0;
-    x(i, 0) = z(k++);
+    x(i, 0) = z[k++];
     double sum_sqs = stan::math::square(x(i, 0));
     for (int j = 1; j < i; ++j) {
       lp += 0.5 * stan::math::log1m(sum_sqs);
       prefixes[k] = sum_sqs;
       roots[k] = std::sqrt(1.0 - sum_sqs);
       eligible = eligible && std::isfinite(roots[k]) && roots[k] > 0.0;
-      x(i, j) = z(k) * roots[k];
+      x(i, j) = z[k] * roots[k];
       ++k;
       sum_sqs += stan::math::square(x(i, j));
     }
@@ -164,16 +167,19 @@ Eigen::MatrixXd cholesky_corr_rev_values(
     diagonal[i] = x(i, i);
     eligible = eligible && std::isfinite(diagonal[i]) && diagonal[i] > 0.0;
   }
-  return x;
 }
 
 // cov_matrix_constrain: L * L' of the lower triangular L that y fills, with
-// an Eigen triangular product.
-Eigen::MatrixXd cov_matrix_rev_values(
-    const Eigen::Map<const Eigen::VectorXd>& y, Eigen::Index K, double& lp) {
+// an Eigen triangular product. Writes the K x K column-major result into `out`.
+void cov_matrix_rev_values(const Eigen::Map<const Eigen::VectorXd>& y,
+                           Eigen::Index K, double& lp, double* out,
+                           ScratchArena* arena) {
   stan::math::check_size_match("cov_matrix_constrain", "x.size()", y.size(),
                                "K + (K choose 2)", (K * (K + 1)) / 2);
-  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(K, K);
+  ScratchMark scratch(arena);
+  double* l_buf =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
+  Eigen::Map<Eigen::MatrixXd> L(l_buf, K, K);
   int i = 0;
   for (Eigen::Index m = 0; m < K; ++m) {
     L.row(m).head(m) = y.segment(i, m);
@@ -182,8 +188,9 @@ Eigen::MatrixXd cov_matrix_rev_values(
   }
   lp += K * stan::math::LOG_TWO;
   for (Eigen::Index k = 0; k < K; ++k) lp += (K - k + 1) * std::log(L(k, k));
-  if (K == 0) return L;
-  return L.triangularView<Eigen::Lower>() * L.transpose();
+  if (K == 0) return;
+  Eigen::Map<Eigen::MatrixXd>(out, K, K).noalias() =
+      L.triangularView<Eigen::Lower>() * L.transpose();
 }
 
 template <CallableTransformKind K, bool IsMatrix = false>
@@ -212,15 +219,15 @@ void structured_fwd(KernelCtx& ctx) {
       if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
         bool eligible = ctx.scratch[0] != 0.0;
         double* retained = ctx.scratch + 1 + b * (3 * inner_raw + ctx.idata[2]);
-        const auto x =
-            cholesky_corr_rev_values(y, ctx.idata[2], lp, retained, eligible);
+        cholesky_corr_rev_values(y, ctx.idata[2], lp, retained, eligible,
+                                 ctx.out.data + b * inner_con,
+                                 ctx_scratch(ctx));
         ctx.scratch[0] = eligible ? 1.0 : 0.0;
-        std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
         continue;
       }
       if constexpr (K == CallableTransformKind::CovMatrix) {
-        const auto x = cov_matrix_rev_values(y, ctx.idata[2], lp);
-        std::copy_n(x.data(), inner_con, ctx.out.data + b * inner_con);
+        cov_matrix_rev_values(y, ctx.idata[2], lp, ctx.out.data + b * inner_con,
+                              ctx_scratch(ctx));
         continue;
       }
       const auto x = apply_structured<K>(y, lp, ctx);
@@ -311,9 +318,9 @@ void unit_vector_bwd_batch(KernelCtx& ctx, int64_t b, int64_t n) {
   // lp -= 0.5 * dot_self(y)
   const double half_adj = 0.0 - lp_adj;
   const double dot_self_adj = 0.0 + half_adj * 0.5;
-  std::vector<double> adj(static_cast<size_t>(n));
-  for (int64_t i = 0; i < n; ++i)
-    adj[static_cast<size_t>(i)] = 0.0 + 2.0 * dot_self_adj * y[i];
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* adj = scratch.arena()->alloc<double>(static_cast<size_t>(n));
+  for (int64_t i = 0; i < n; ++i) adj[i] = 0.0 + 2.0 * dot_self_adj * y[i];
   const double r = Eigen::Map<const Eigen::VectorXd>(y, n).norm();
   // The tape reads res.adj() through a view that Eigen cannot vectorize, so
   // this sum runs in order.
@@ -321,8 +328,8 @@ void unit_vector_bwd_batch(KernelCtx& ctx, int64_t b, int64_t n) {
   for (int64_t i = 1; i < n; ++i) dot += y[i] * (0.0 + seed[i]);
   const double scale = dot / (r * r * r);
   for (int64_t i = 0; i < n; ++i) {
-    adj[static_cast<size_t>(i)] += (0.0 + seed[i]) / r - y[i] * scale;
-    y_adj[i] += adj[static_cast<size_t>(i)];
+    adj[i] += (0.0 + seed[i]) / r - y[i] * scale;
+    y_adj[i] += adj[i];
   }
 }
 
@@ -346,21 +353,20 @@ void stochastic_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   const auto raw_at = [&](int64_t g, int64_t k) {
     return Column ? g * (rows - 1) + k : k * rows + g;
   };
-  std::vector<double> pre(static_cast<size_t>(width));
-  std::vector<double> adj(static_cast<size_t>(width - 1));
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* pre = scratch.arena()->alloc<double>(static_cast<size_t>(width));
+  double* adj = scratch.arena()->alloc<double>(static_cast<size_t>(width - 1));
   for (int64_t g = 0; g < groups; ++g) {
     double dot = (0.0 + seed[at(g, 0)]) * x[at(g, 0)];
     for (int64_t k = 1; k < width; ++k)
       dot += (0.0 + seed[at(g, k)]) * x[at(g, k)];
     const double scale = dot + lp_adj * (double)width;
     for (int64_t k = 0; k < width; ++k)
-      pre[static_cast<size_t>(k)] =
-          -x[at(g, k)] * scale +
-          (x[at(g, k)] * (0.0 + seed[at(g, k)]) + lp_adj);
-    std::fill(adj.begin(), adj.end(), 0.0);
-    sum_to_zero_vector_backprop(adj.data(), 1, width - 1, pre.data());
-    for (int64_t k = 0; k + 1 < width; ++k)
-      y_adj[raw_at(g, k)] += adj[static_cast<size_t>(k)];
+      pre[k] = -x[at(g, k)] * scale +
+               (x[at(g, k)] * (0.0 + seed[at(g, k)]) + lp_adj);
+    std::fill_n(adj, width - 1, 0.0);
+    sum_to_zero_vector_backprop(adj, 1, width - 1, pre);
+    for (int64_t k = 0; k + 1 < width; ++k) y_adj[raw_at(g, k)] += adj[k];
   }
 }
 
@@ -374,7 +380,8 @@ void sum_to_zero_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   const auto z_adj = [&](int64_t i, int64_t j) {
     return 0.0 + seed[j * rows + i];
   };
-  std::vector<double> d_beta(static_cast<size_t>(nf), 0.0);
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* d_beta = scratch.arena()->alloc_zero<double>(static_cast<size_t>(nf));
   for (int64_t j = 0; j < mf; ++j) {
     const double a_j = stan::math::inv_sqrt((j + 1.0) * (j + 2.0));
     const double b_j = (j + 1.0) * a_j;
@@ -384,8 +391,8 @@ void sum_to_zero_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
       const double b_i = (i + 1.0) * a_i;
       const double dY =
           z_adj(i, j) - z_adj(nf, j) + z_adj(nf, mf) - z_adj(i, mf);
-      const double dI_from_beta = a_j * d_beta[static_cast<size_t>(i)];
-      d_beta[static_cast<size_t>(i)] += -dY;
+      const double dI_from_beta = a_j * d_beta[i];
+      d_beta[i] += -dY;
       const double dI_from_alpha = b_j * dY;
       const double dI = dI_from_alpha + dI_from_beta;
       x_adj[j * nf + i] += 0.0 + (b_i * dI + a_i * d_ax);
@@ -406,26 +413,30 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
   const double* y = ctx.in[0].data + b * raw;
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
   const double lp_adj = 0.0 + ctx.out2_adj;
-  std::vector<double> z(static_cast<size_t>(raw)),
-      z_adj(static_cast<size_t>(raw), 0.0);
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  double* z = arena->alloc<double>(static_cast<size_t>(raw));
+  double* z_adj = arena->alloc_zero<double>(static_cast<size_t>(raw));
   for (int64_t i = 0; i < raw; ++i) z[i] = std::tanh(y[i]);
 
   // read_corr_L(CPCs, K) forward, keeping the values that the reverse pass
   // reads. acc has K - 1 entries; iteration i (1 <= i <= K - 2) multiplies
   // entries i..K-2 by 1 - temp^2 after reading their square roots.
-  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(K, K);
+  const int64_t cells = K * K;
+  Eigen::Map<Eigen::MatrixXd> L(
+      arena->alloc_zero<double>(static_cast<size_t>(cells)), K, K);
   L(0, 0) = 1.0;
-  std::vector<double> acc(static_cast<size_t>(K - 1));
+  double* acc = arena->alloc<double>(static_cast<size_t>(K - 1));
   for (int64_t e = 0; e < K - 1; ++e) {
     L(e + 1, 0) = z[e];
     acc[e] = 1.0 - z[e] * z[e];
   }
   // Per iteration i and tail entry t: acc before the update, sqrt of it and
   // the factor 1 - temp^2.
-  const int64_t cells = K * K;
-  std::vector<double> acc_before(static_cast<size_t>(cells)),
-      root(static_cast<size_t>(cells)), factor(static_cast<size_t>(cells));
-  std::vector<int64_t> first(static_cast<size_t>(K), 0);
+  double* acc_before = arena->alloc<double>(static_cast<size_t>(cells));
+  double* root = arena->alloc<double>(static_cast<size_t>(cells));
+  double* factor = arena->alloc<double>(static_cast<size_t>(cells));
+  int64_t* first = arena->alloc_zero<int64_t>(static_cast<size_t>(K));
   int64_t position = 0, pull = K - 1;
   for (int64_t i = 1; i < K - 1; ++i) {
     position += pull;
@@ -449,15 +460,20 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
   L(K - 1, K - 1) = std::sqrt(acc[K - 2]);
 
   // multiply_lower_tri_self_transpose's callback, the same Eigen expression.
-  Eigen::MatrixXd res_adj(K, K);
-  for (int64_t i = 0; i < K * K; ++i) res_adj.data()[i] = 0.0 + seed[i];
-  const Eigen::MatrixXd sym = res_adj.transpose() + res_adj;
-  const Eigen::MatrixXd L_adj = sym * L.triangularView<Eigen::Lower>();
+  Eigen::Map<Eigen::MatrixXd> res_adj(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
+  for (int64_t i = 0; i < cells; ++i) res_adj.data()[i] = 0.0 + seed[i];
+  Eigen::Map<Eigen::MatrixXd> sym(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
+  sym.noalias() = res_adj.transpose() + res_adj;
+  Eigen::Map<Eigen::MatrixXd> L_adj(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
+  L_adj.noalias() = sym * L.triangularView<Eigen::Lower>();
   for (int64_t e = 0; e < K - 1; ++e) z_adj[e] += L_adj(e + 1, 0);
 
   // read_corr_L(CPCs, K), reversed. acc_adj holds the adjoint of the latest
   // var of each acc entry.
-  std::vector<double> acc_adj(static_cast<size_t>(K - 1), 0.0);
+  double* acc_adj = arena->alloc_zero<double>(static_cast<size_t>(K - 1));
   const auto sqrt_reverse = [](double& target, double value, double adj) {
     if (value != 0.0) target += adj / (2.0 * value);
   };
@@ -589,18 +605,27 @@ int64_t cholesky_corr_scratch(const KernelShape& shape) {
 void cov_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
                           int64_t inner_con) {
   const int64_t K = ctx.idata[2];
+  const int64_t cells = K * K;
   const double* y = ctx.in[0].data + b * inner_raw;
-  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(K, K);
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  Eigen::Map<Eigen::MatrixXd> L(
+      arena->alloc_zero<double>(static_cast<size_t>(cells)), K, K);
   int64_t idx = 0;
   for (int64_t m = 0; m < K; ++m) {
     for (int64_t j = 0; j < m; ++j) L(m, j) = y[idx++];
     L(m, m) = std::exp(y[idx++]);
   }
-  Eigen::MatrixXd res_adj(K, K);
+  Eigen::Map<Eigen::MatrixXd> res_adj(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
-  for (int64_t i = 0; i < K * K; ++i) res_adj.data()[i] = 0.0 + seed[i];
-  const Eigen::MatrixXd sym = res_adj.transpose() + res_adj;
-  const Eigen::MatrixXd L_adj = sym * L.triangularView<Eigen::Lower>();
+  for (int64_t i = 0; i < cells; ++i) res_adj.data()[i] = 0.0 + seed[i];
+  Eigen::Map<Eigen::MatrixXd> sym(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
+  sym.noalias() = res_adj.transpose() + res_adj;
+  Eigen::Map<Eigen::MatrixXd> L_adj(
+      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
+  L_adj.noalias() = sym * L.triangularView<Eigen::Lower>();
   const double lp_adj = 0.0 + ctx.out2_adj;
   double* y_adj = ctx.in_adj[0].data + b * inner_raw;
   idx = 0;
@@ -642,11 +667,13 @@ void structured_bwd(KernelCtx& ctx) {
       simplex_bwd_batch(ctx, b, inner_raw, inner_con);
     } else if constexpr (K == CallableTransformKind::SumToZero && !IsMatrix) {
       // Volume preserving: the Jacobian term has no adjoint.
-      std::vector<double> z_adj(static_cast<size_t>(inner_con));
+      ScratchMark scratch(ctx_scratch(ctx));
+      double* z_adj =
+          scratch.arena()->alloc<double>(static_cast<size_t>(inner_con));
       for (int64_t i = 0; i < inner_con; ++i)
         z_adj[i] = 0.0 + ctx.out_adj_vec.data[b * inner_con + i];
       sum_to_zero_vector_backprop(ctx.in_adj[0].data + b * inner_raw, 1,
-                                  inner_raw, z_adj.data());
+                                  inner_raw, z_adj);
     } else if constexpr (K == CallableTransformKind::SumToZero) {
       sum_to_zero_matrix_bwd_batch(ctx, b, inner_raw, inner_con);
     } else if constexpr (K == CallableTransformKind::Ordered ||
@@ -769,9 +796,10 @@ void free_structured_fwd(KernelCtx& ctx) {
 }
 void simplex_free_bwd_strided(const double* x, int64_t x_stride,
                               const double* seed, int64_t seed_stride,
-                              int64_t K, double* x_adj) {
+                              int64_t K, double* x_adj, ScratchArena* arena) {
   const int64_t Km1 = K - 1;
-  std::vector<double> local(static_cast<size_t>(K), 0.0);
+  ScratchMark scratch(arena);
+  double* local = scratch.arena()->alloc_zero<double>(static_cast<size_t>(K));
   double cumsum_adj = 0.0;
   for (int64_t i = Km1 - 1; i >= 0; --i) {
     const double n = static_cast<double>(i + 1);
@@ -780,40 +808,42 @@ void simplex_free_bwd_strided(const double* x, int64_t x_stride,
     cumsum_adj += num_adj;
     const double prod_adj = 0.0 - num_adj;
     const double log_next_adj = 0.0 + prod_adj * n;
-    local[static_cast<size_t>(i + 1)] += log_next_adj / x[(i + 1) * x_stride];
+    local[i + 1] += log_next_adj / x[(i + 1) * x_stride];
     const double log_i_adj = 0.0 + cumsum_adj;
-    local[static_cast<size_t>(i)] += log_i_adj / x[i * x_stride];
+    local[i] += log_i_adj / x[i * x_stride];
   }
-  for (int64_t i = 0; i < K; ++i)
-    x_adj[i * x_stride] += local[static_cast<size_t>(i)];
+  for (int64_t i = 0; i < K; ++i) x_adj[i * x_stride] += local[i];
 }
 
 void sum_to_zero_vec_free_bwd(const double* z, const double* seed, int64_t N,
-                              double* z_adj) {
+                              double* z_adj, ScratchArena* arena) {
   if (N <= 0) return;
-  std::vector<double> ya(static_cast<size_t>(N));
-  for (int64_t i = 0; i < N; ++i) ya[static_cast<size_t>(i)] = 0.0 + seed[i];
+  ScratchMark scratch(arena);
+  double* ya = scratch.arena()->alloc<double>(static_cast<size_t>(N));
+  for (int64_t i = 0; i < N; ++i) ya[i] = 0.0 + seed[i];
   double sum_w_adj = 0.0;
   for (int64_t i = 0; i <= N - 2; ++i) {
     const double n = static_cast<double>(i + 1);
-    const double a = (0.0 + ya[static_cast<size_t>(i)]) / n;
+    const double a = (0.0 + ya[i]) / n;
     const double diff_adj = 0.0 + a * std::sqrt(n * (n + 1.0));
     sum_w_adj += diff_adj;
     z_adj[i + 1] -= diff_adj;
     const double w_adj = 0.0 + sum_w_adj;
-    ya[static_cast<size_t>(i + 1)] += w_adj / std::sqrt((n + 1.0) * (n + 2.0));
+    ya[i + 1] += w_adj / std::sqrt((n + 1.0) * (n + 2.0));
   }
   const double nd = static_cast<double>(N);
-  const double a_last = (0.0 + ya[static_cast<size_t>(N - 1)]) / nd;
+  const double a_last = (0.0 + ya[N - 1]) / nd;
   const double num_last = 0.0 + a_last * std::sqrt(nd * (nd + 1.0));
   z_adj[N] -= num_last;
 }
 
 void sum_to_zero_mat_free_bwd(const double* seed, int64_t rows, int64_t cols,
-                              double* z_adj) {
+                              double* z_adj, ScratchArena* arena) {
   const int64_t N = rows - 1, M = cols - 1;
   if (N <= 0 || M <= 0) return;
-  std::vector<double> beta_adj(static_cast<size_t>(N), 0.0);
+  ScratchMark scratch(arena);
+  double* beta_adj =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(N));
   for (int64_t j = 0; j < M; ++j) {
     const double a_j = stan::math::inv_sqrt((j + 1.0) * (j + 2.0));
     const double b_j = (j + 1.0) * a_j;
@@ -823,33 +853,34 @@ void sum_to_zero_mat_free_bwd(const double* seed, int64_t rows, int64_t cols,
       const double b_i = (i + 1.0) * a_i;
       double x_adj = 0.0 + seed[j * N + i];
       x_adj += ax_adj * a_i;
-      const double b_term_adj = 0.0 + beta_adj[static_cast<size_t>(i)] * a_j;
+      const double b_term_adj = 0.0 + beta_adj[i] * a_j;
       x_adj += b_term_adj * b_i;
       ax_adj -= b_term_adj;
       const double apb_adj = 0.0 + x_adj / (b_j * b_i);
       ax_adj += apb_adj * b_j;
-      beta_adj[static_cast<size_t>(i)] += apb_adj;
+      beta_adj[i] += apb_adj;
       z_adj[j * rows + i] += apb_adj;
     }
   }
 }
 
 void cholesky_corr_free_bwd(const double* x, const double* seed, int64_t K,
-                            double* x_adj) {
+                            double* x_adj, ScratchArena* arena) {
   const int64_t raw = K * (K - 1) / 2;
   if (raw == 0) return;
-  std::vector<double> root(static_cast<size_t>(raw), 0.0);
-  std::vector<double> u(static_cast<size_t>(raw), 0.0);
+  ScratchMark scratch(arena);
+  double* root = scratch.arena()->alloc_zero<double>(static_cast<size_t>(raw));
+  double* u = scratch.arena()->alloc_zero<double>(static_cast<size_t>(raw));
   int64_t k = 0;
   for (int64_t i = 1; i < K; ++i) {
     const double x_i0 = x[0 * K + i];
-    u[static_cast<size_t>(k++)] = x_i0;
+    u[k++] = x_i0;
     double sum_sqs = x_i0 * x_i0;
     for (int64_t j = 1; j < i; ++j) {
       const double r = std::sqrt(1.0 - sum_sqs);
       const double x_ij = x[j * K + i];
-      root[static_cast<size_t>(k)] = r;
-      u[static_cast<size_t>(k)] = x_ij / r;
+      root[k] = r;
+      u[k] = x_ij / r;
       ++k;
       sum_sqs += x_ij * x_ij;
     }
@@ -860,8 +891,8 @@ void cholesky_corr_free_bwd(const double* x, const double* seed, int64_t K,
     for (int64_t j = i - 1; j >= 1; --j) {
       --k;
       const double x_ij = x[j * K + i];
-      const double r = root[static_cast<size_t>(k)];
-      const double uk = u[static_cast<size_t>(k)];
+      const double r = root[k];
+      const double uk = u[k];
       const double sq_adj = 0.0 + sum_adj;
       double prev_sum_adj = 0.0 + sum_adj;
       double x_ij_adj = sq_adj * 2.0 * x_ij;
@@ -885,121 +916,130 @@ void cholesky_corr_free_bwd(const double* x, const double* seed, int64_t K,
 }
 
 void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
-                         double* y_adj) {
+                         double* y_adj, ScratchArena* arena) {
   if (K <= 0) return;
   Eigen::Map<const Eigen::MatrixXd> Y(y, K, K);
   Eigen::LLT<Eigen::MatrixXd> llt(Y);
   const Eigen::MatrixXd L = llt.matrixL();
   // Row-major working adjoint matching unblocked_cholesky_lambda.
-  std::vector<double> adjL(static_cast<size_t>(K * K), 0.0);
+  ScratchMark scratch(arena);
+  double* adjL =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   int64_t pos = 0;
   for (int64_t m = 0; m < K; ++m) {
-    for (int64_t j = 0; j < m; ++j)
-      adjL[static_cast<size_t>(m * K + j)] = 0.0 + seed[pos++];
-    adjL[static_cast<size_t>(m * K + m)] = (0.0 + seed[pos++]) / L(m, m);
+    for (int64_t j = 0; j < m; ++j) adjL[m * K + j] = 0.0 + seed[pos++];
+    adjL[m * K + m] = (0.0 + seed[pos++]) / L(m, m);
   }
-  std::vector<double> adjY(static_cast<size_t>(K * K), 0.0);
+  double* adjY =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   for (int64_t i = K - 1; i >= 0; --i) {
     for (int64_t j = i; j >= 0; --j) {
-      const double g = adjL[static_cast<size_t>(i * K + j)];
+      const double g = adjL[i * K + j];
       if (g == 0.0) continue;
       double a_ij;
       if (i == j) {
         a_ij = 0.5 * g / L(i, j);
       } else {
         a_ij = g / L(j, j);
-        adjL[static_cast<size_t>(j * K + j)] -= g * L(i, j) / L(j, j);
+        adjL[j * K + j] -= g * L(i, j) / L(j, j);
       }
-      adjY[static_cast<size_t>(j * K + i)] = a_ij;
+      adjY[j * K + i] = a_ij;
       for (int64_t k = j - 1; k >= 0; --k) {
-        adjL[static_cast<size_t>(i * K + k)] -= a_ij * L(j, k);
-        adjL[static_cast<size_t>(j * K + k)] -= a_ij * L(i, k);
+        adjL[i * K + k] -= a_ij * L(j, k);
+        adjL[j * K + k] -= a_ij * L(i, k);
       }
     }
   }
-  for (int64_t i = 0; i < K * K; ++i) y_adj[i] += adjY[static_cast<size_t>(i)];
+  for (int64_t i = 0; i < K * K; ++i) y_adj[i] += adjY[i];
 }
 
 void corr_matrix_free_bwd(const double* y, const double* seed, int64_t K,
-                          double* y_adj) {
+                          double* y_adj, ScratchArena* arena) {
   if (K <= 1) return;
+  ScratchMark scratch(arena);
+  ScratchArena* a = scratch.arena();
+  const size_t ksz = static_cast<size_t>(K);
+  const size_t k2sz = static_cast<size_t>(K * K);
   Eigen::Map<const Eigen::MatrixXd> Y(y, K, K);
-  Eigen::VectorXd sd = Y.diagonal().array().sqrt();
-  Eigen::VectorXd inv_sd = sd.cwiseInverse();
-  Eigen::MatrixXd R = inv_sd.asDiagonal() * Y * inv_sd.asDiagonal();
+  Eigen::Map<Eigen::VectorXd> sd(a->alloc<double>(ksz), K);
+  sd = Y.diagonal().array().sqrt();
+  Eigen::Map<Eigen::VectorXd> inv_sd(a->alloc<double>(ksz), K);
+  inv_sd = sd.cwiseInverse();
+  Eigen::Map<Eigen::MatrixXd> R(a->alloc<double>(k2sz), K, K);
+  R.noalias() = inv_sd.asDiagonal() * Y * inv_sd.asDiagonal();
   R.diagonal().setOnes();
   Eigen::LDLT<Eigen::MatrixXd> ldlt = R.ldlt();
-  const Eigen::MatrixXd L = ldlt.matrixL();
-  const Eigen::MatrixXd U = L.transpose();
-  const Eigen::VectorXd D = ldlt.vectorD();
+  Eigen::Map<Eigen::MatrixXd> L(a->alloc<double>(k2sz), K, K);
+  L = ldlt.matrixL();
+  Eigen::Map<Eigen::MatrixXd> U(a->alloc<double>(k2sz), K, K);
+  U = L.transpose();
+  Eigen::Map<Eigen::VectorXd> D(a->alloc<double>(ksz), K);
+  D = ldlt.vectorD();
 
   // Reverse of factor_U(U, CPCs).
-  Eigen::MatrixXd U_bar = Eigen::MatrixXd::Zero(K, K);
+  Eigen::Map<Eigen::MatrixXd> U_bar(a->alloc_zero<double>(k2sz), K, K);
   if (K == 2) {
     const double u01 = U(0, 1);
     U_bar(0, 1) = (0.0 + seed[0]) / (1.0 - u01 * u01);
   } else {
     const int64_t raw = K * (K - 1) / 2;
-    std::vector<double> c_raw(static_cast<size_t>(raw));
-    std::vector<Eigen::VectorXd> acc_hist(static_cast<size_t>(K - 1));
-    std::vector<Eigen::VectorXd> denom_hist(static_cast<size_t>(K - 1));
-    std::vector<Eigen::VectorXd> temp_hist(static_cast<size_t>(K - 1));
-    std::vector<int64_t> pos_hist(static_cast<size_t>(K - 1), 0);
-    std::vector<int64_t> pull_hist(static_cast<size_t>(K - 1), 0);
+    const size_t rsz = static_cast<size_t>(raw);
+    double* c_raw = a->alloc<double>(rsz);
+    double* acc_hist = a->alloc<double>(ksz * ksz);
+    double* denom_hist = a->alloc<double>(rsz);
+    double* temp_hist = a->alloc<double>(rsz);
+    int64_t* pos_hist = a->alloc_zero<int64_t>(ksz);
+    int64_t* pull_hist = a->alloc_zero<int64_t>(ksz);
 
     int64_t pull = K - 1;
     int64_t position = 0;
-    Eigen::VectorXd acc(K);
-    acc(0) = -0.0;
+    double* acc = a->alloc<double>(ksz);
+    acc[0] = -0.0;
     for (int64_t j = 0; j < pull; ++j) {
       const double t = U(0, 1 + j);
-      c_raw[static_cast<size_t>(j)] = t;
-      acc(1 + j) = 1.0 - t * t;
+      c_raw[j] = t;
+      acc[1 + j] = 1.0 - t * t;
     }
     for (int64_t i = 1; i < K - 1; ++i) {
       position += pull;
       --pull;
-      pos_hist[static_cast<size_t>(i)] = position;
-      pull_hist[static_cast<size_t>(i)] = pull;
-      acc_hist[static_cast<size_t>(i)] = acc;
-      denom_hist[static_cast<size_t>(i)].resize(pull);
-      temp_hist[static_cast<size_t>(i)].resize(pull);
+      pos_hist[i] = position;
+      pull_hist[i] = pull;
+      std::copy_n(acc, K, acc_hist + i * K);
       for (int64_t j = 0; j < pull; ++j) {
-        const double d = std::sqrt(acc(i + 1 + j) / acc(i));
+        const double d = std::sqrt(acc[i + 1 + j] / acc[i]);
         const double t = U(i, i + 1 + j) / d;
-        denom_hist[static_cast<size_t>(i)](j) = d;
-        temp_hist[static_cast<size_t>(i)](j) = t;
-        c_raw[static_cast<size_t>(position + j)] = t;
-        acc(i + 1 + j) *= (1.0 - t * t);
+        denom_hist[position + j] = d;
+        temp_hist[position + j] = t;
+        c_raw[position + j] = t;
+        acc[i + 1 + j] *= (1.0 - t * t);
       }
     }
 
     // CPCs = 0.5 * log((1 + c) / (1 - c)) = atanh(c).
-    std::vector<double> c_bar(static_cast<size_t>(raw), 0.0);
+    double* c_bar = a->alloc_zero<double>(rsz);
     for (int64_t p = 0; p < raw; ++p) {
-      const double c = c_raw[static_cast<size_t>(p)];
-      c_bar[static_cast<size_t>(p)] = (0.0 + seed[p]) / (1.0 - c * c);
+      const double c = c_raw[p];
+      c_bar[p] = (0.0 + seed[p]) / (1.0 - c * c);
     }
 
-    Eigen::VectorXd acc_bar = Eigen::VectorXd::Zero(K);
+    double* acc_bar = a->alloc_zero<double>(ksz);
     for (int64_t i = K - 2; i >= 1; --i) {
-      const int64_t pos_i = pos_hist[static_cast<size_t>(i)];
-      const int64_t pull_i = pull_hist[static_cast<size_t>(i)];
-      const auto& acc_b = acc_hist[static_cast<size_t>(i)];
-      const auto& denom_i = denom_hist[static_cast<size_t>(i)];
-      const auto& temp_i = temp_hist[static_cast<size_t>(i)];
+      const int64_t pos_i = pos_hist[i];
+      const int64_t pull_i = pull_hist[i];
+      const double* acc_b = acc_hist + i * K;
       double acc_i_bar = 0.0;
       for (int64_t j = 0; j < pull_i; ++j) {
         const int64_t col = i + 1 + j;
-        const double t = temp_i(j);
-        const double d = denom_i(j);
-        const double ab_old = acc_b(col);
-        const double a_new_bar = acc_bar(col);
+        const double t = temp_hist[pos_i + j];
+        const double d = denom_hist[pos_i + j];
+        const double ab_old = acc_b[col];
+        const double a_new_bar = acc_bar[col];
         // acc_new(col) = acc_old(col) * (1 - t^2)
-        double t_bar = c_bar[static_cast<size_t>(pos_i + j)];
+        double t_bar = c_bar[pos_i + j];
         if (a_new_bar != 0.0) {
           t_bar += a_new_bar * ab_old * (-2.0 * t);
-          acc_bar(col) = a_new_bar * (1.0 - t * t);
+          acc_bar[col] = a_new_bar * (1.0 - t * t);
         }
         if (t_bar == 0.0) continue;
         // t = U(i, col) / d
@@ -1008,26 +1048,27 @@ void corr_matrix_free_bwd(const double* y, const double* seed, int64_t K,
         // d = sqrt(acc_old(col) / acc_old(i))
         if (d != 0.0) {
           const double q_bar = d_bar / (2.0 * d);
-          const double ai = acc_b(i);
-          acc_bar(col) += q_bar / ai;
+          const double ai = acc_b[i];
+          acc_bar[col] += q_bar / ai;
           acc_i_bar -= q_bar * ab_old / (ai * ai);
         }
       }
-      acc_bar(i) += acc_i_bar;
+      acc_bar[i] += acc_i_bar;
     }
     for (int64_t j = 0; j < K - 1; ++j) {
       const double t = U(0, 1 + j);
-      double t_bar = c_bar[static_cast<size_t>(j)];
-      if (acc_bar(1 + j) != 0.0) t_bar += acc_bar(1 + j) * (-2.0 * t);
+      double t_bar = c_bar[j];
+      if (acc_bar[1 + j] != 0.0) t_bar += acc_bar[1 + j] * (-2.0 * t);
       U_bar(0, 1 + j) += t_bar;
     }
   }
 
   // Exact elementwise reverse of P R P^T = L D L^T (skipping zero adjoints
   // so non-finite seeds do not contaminate unrelated entries).
-  Eigen::MatrixXd L_bar = U_bar.transpose();
-  Eigen::VectorXd D_bar = Eigen::VectorXd::Zero(K);
-  Eigen::MatrixXd S_bar = Eigen::MatrixXd::Zero(K, K);
+  Eigen::Map<Eigen::MatrixXd> L_bar(a->alloc<double>(k2sz), K, K);
+  L_bar = U_bar.transpose();
+  Eigen::Map<Eigen::VectorXd> D_bar(a->alloc_zero<double>(ksz), K);
+  Eigen::Map<Eigen::MatrixXd> S_bar(a->alloc_zero<double>(k2sz), K, K);
   for (int64_t k = K - 1; k >= 0; --k) {
     for (int64_t i = K - 1; i > k; --i) {
       const double lk = L_bar(i, k);
@@ -1054,11 +1095,13 @@ void corr_matrix_free_bwd(const double* y, const double* seed, int64_t K,
     for (int64_t i = j + 1; i < K; ++i) S_bar(j, i) = S_bar(i, j) * 0.5;
   for (int64_t j = 0; j < K; ++j)
     for (int64_t i = j + 1; i < K; ++i) S_bar(i, j) = S_bar(j, i);
-  Eigen::MatrixXd R_bar = ldlt.transpositionsP().transpose() * S_bar;
-  R_bar = R_bar * ldlt.transpositionsP();
+  Eigen::Map<Eigen::MatrixXd> R_tmp(a->alloc<double>(k2sz), K, K);
+  R_tmp.noalias() = ldlt.transpositionsP().transpose() * S_bar;
+  Eigen::Map<Eigen::MatrixXd> R_bar(a->alloc<double>(k2sz), K, K);
+  R_bar.noalias() = R_tmp * ldlt.transpositionsP();
 
   // R.diagonal().setOnes() zeroes the diagonal; LDLT reads only Lower(R).
-  Eigen::VectorXd inv_sd_bar = Eigen::VectorXd::Zero(K);
+  Eigen::Map<Eigen::VectorXd> inv_sd_bar(a->alloc_zero<double>(ksz), K);
   for (int64_t j = 0; j < K; ++j) {
     for (int64_t i = j + 1; i < K; ++i) {
       const double g = 2.0 * R_bar(i, j);
@@ -1086,68 +1129,76 @@ void free_structured_bwd(KernelCtx& ctx) {
         "OP_FREE_STRUCTURED: adjoint span length mismatch");
   }
   if (s.batch == 0 || out_leaf == 0) return;
+  ScratchArena* arena = ctx_scratch(ctx);
+  ScratchMark scratch(arena);
   for (int64_t b = 0; b < s.batch; ++b) {
     const double* in = ctx.in[0].data + b * in_leaf;
     const double* seed = ctx.out_adj_vec.data + b * out_leaf;
     double* in_adj = ctx.in_adj[0].data + b * in_leaf;
     switch (kind) {
       case CallableTransformKind::Ordered: {
-        std::vector<double> local(static_cast<size_t>(in_leaf), 0.0);
+        ScratchMark inner(scratch.arena());
+        double* local =
+            inner.arena()->alloc_zero<double>(static_cast<size_t>(in_leaf));
         for (int64_t i = in_leaf - 1; i >= 1; --i) {
           const double t = (0.0 + seed[i]) / (in[i] - in[i - 1]);
-          local[static_cast<size_t>(i)] += t;
-          local[static_cast<size_t>(i - 1)] -= t;
+          local[i] += t;
+          local[i - 1] -= t;
         }
         local[0] += 0.0 + seed[0];
-        for (int64_t i = 0; i < in_leaf; ++i)
-          in_adj[i] += local[static_cast<size_t>(i)];
+        for (int64_t i = 0; i < in_leaf; ++i) in_adj[i] += local[i];
         break;
       }
       case CallableTransformKind::PositiveOrdered: {
-        std::vector<double> local(static_cast<size_t>(in_leaf), 0.0);
+        ScratchMark inner(scratch.arena());
+        double* local =
+            inner.arena()->alloc_zero<double>(static_cast<size_t>(in_leaf));
         for (int64_t i = in_leaf - 1; i >= 1; --i) {
           const double t = (0.0 + seed[i]) / (in[i] - in[i - 1]);
-          local[static_cast<size_t>(i)] += t;
-          local[static_cast<size_t>(i - 1)] -= t;
+          local[i] += t;
+          local[i - 1] -= t;
         }
         local[0] += (0.0 + seed[0]) / in[0];
-        for (int64_t i = 0; i < in_leaf; ++i)
-          in_adj[i] += local[static_cast<size_t>(i)];
+        for (int64_t i = 0; i < in_leaf; ++i) in_adj[i] += local[i];
         break;
       }
       case CallableTransformKind::Simplex:
-        simplex_free_bwd_strided(in, 1, seed, 1, in_leaf, in_adj);
+        simplex_free_bwd_strided(in, 1, seed, 1, in_leaf, in_adj,
+                                 scratch.arena());
         break;
       case CallableTransformKind::UnitVector:
         for (int64_t i = 0; i < in_leaf; ++i) in_adj[i] += 0.0 + seed[i];
         break;
       case CallableTransformKind::SumToZero:
         if (s.is_matrix)
-          sum_to_zero_mat_free_bwd(seed, s.in_rows, s.in_cols, in_adj);
+          sum_to_zero_mat_free_bwd(seed, s.in_rows, s.in_cols, in_adj,
+                                   scratch.arena());
         else
-          sum_to_zero_vec_free_bwd(in, seed, s.in_rows - 1, in_adj);
+          sum_to_zero_vec_free_bwd(in, seed, s.in_rows - 1, in_adj,
+                                   scratch.arena());
         break;
       case CallableTransformKind::StochasticColumn: {
         const int64_t R = s.in_rows, C = s.in_cols;
         for (int64_t c = 0; c < C; ++c)
           simplex_free_bwd_strided(in + c * R, 1, seed + c * (R - 1), 1, R,
-                                   in_adj + c * R);
+                                   in_adj + c * R, scratch.arena());
         break;
       }
       case CallableTransformKind::StochasticRow: {
         const int64_t R = s.in_rows, C = s.in_cols;
         for (int64_t r = 0; r < R; ++r)
-          simplex_free_bwd_strided(in + r, R, seed + r, R, C, in_adj + r);
+          simplex_free_bwd_strided(in + r, R, seed + r, R, C, in_adj + r,
+                                   scratch.arena());
         break;
       }
       case CallableTransformKind::CholeskyFactorCorr:
-        cholesky_corr_free_bwd(in, seed, s.in_rows, in_adj);
+        cholesky_corr_free_bwd(in, seed, s.in_rows, in_adj, scratch.arena());
         break;
       case CallableTransformKind::CorrMatrix:
-        corr_matrix_free_bwd(in, seed, s.in_rows, in_adj);
+        corr_matrix_free_bwd(in, seed, s.in_rows, in_adj, scratch.arena());
         break;
       case CallableTransformKind::CovMatrix:
-        cov_matrix_free_bwd(in, seed, s.in_rows, in_adj);
+        cov_matrix_free_bwd(in, seed, s.in_rows, in_adj, scratch.arena());
         break;
       default: {
         // CholeskyFactorCov: M x N lower-trapezoidal factor.
