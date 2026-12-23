@@ -1003,6 +1003,12 @@ static void test_matrix_pullback_edges() {
   expect_pullback("matrix_exp A=-700 G=1e300",
                   square_pullback(OP_MATRIX_EXP, 1, {-700}, {1e300}),
                   {0.000098596765437597713744}, 5e-13);
+  expect_pullback("matrix_exp A=-750 G=1e300",
+                  square_pullback(OP_MATRIX_EXP, 1, {-750}, {1e300}),
+                  {1.9016849634750064e-26}, 5e-13);
+  expect_pullback("matrix_exp A=710 G=1e-200",
+                  square_pullback(OP_MATRIX_EXP, 1, {710}, {1e-200}),
+                  {2.2339947661617110e+108}, 5e-13);
   expect_pullback("matrix_exp A=709 G=1e-320",
                   square_pullback(OP_MATRIX_EXP, 1, {709}, {1e-320}),
                   {8.2183159675260660725e-13}, 5e-13);
@@ -2114,7 +2120,8 @@ int main(int argc, char** argv) {
   {
     using namespace stanli;
     const Kernel& k = *find_kernel(OP_GEMM);
-    for (auto [n, m] : {std::pair{4, 3}, {40, 1}, {101, 3}, {70, 12}}) {
+    for (const auto shape : {std::pair{4, 3}, {40, 1}, {101, 3}, {70, 12}}) {
+      const int n = shape.first, m = shape.second;
       std::mt19937 rng(static_cast<unsigned>(n * 31 + m));
       std::uniform_real_distribution<double> u(-1.0, 1.0);
       Mat L = Mat::Zero(n, n), X(n, m), seed(n, m);
@@ -2155,6 +2162,41 @@ int main(int argc, char** argv) {
           else
             check(dL_t(i, j), 0.0, "gemm_tri dL strict upper untouched", true);
         }
+    }
+    // Non-finite operand parity: 40x40 identity Cholesky factor times a vector
+    // containing Inf must preserve dense GEMM's 0 * Inf = NaN propagation.
+    {
+      constexpr int n = 40;
+      Mat L = Mat::Identity(n, n);
+      Mat X = Mat::Zero(n, 1);
+      X(0, 0) = std::numeric_limits<double>::infinity();
+      Mat seed = Mat::Constant(n, 1, 1.0);
+      auto run_nonfinite = [&](uint8_t variant) {
+        Mat out(n, 1), dL = Mat::Zero(n, n), dX = Mat::Zero(n, 1);
+        int dims[] = {n, n, 1};
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 3;
+        ctx.variant = variant;
+        ctx.in[0] = {L.data(), (int64_t)n * n};
+        ctx.in[1] = {X.data(), n};
+        ctx.in_adj[0] = {dL.data(), (int64_t)n * n};
+        ctx.in_adj[1] = {dX.data(), n};
+        ctx.out = {out.data(), n};
+        ctx.out_adj_vec = {seed.data(), n};
+        k.forward(ctx);
+        k.backward(ctx);
+        return std::tuple{out, dL, dX};
+      };
+      auto [out_d, dL_d, dX_d] = run_nonfinite(0);
+      auto [out_t, dL_t, dX_t] = run_nonfinite(kGemmLeftLowerTri);
+      for (int i = 0; i < n; ++i) {
+        check(out_t.data()[i], out_d.data()[i], "gemm_tri inf fwd", true);
+        check(dX_t.data()[i], dX_d.data()[i], "gemm_tri inf dX", true);
+      }
+      for (int i = 0; i < n * n; ++i)
+        check(dL_t.data()[i], dL_d.data()[i], "gemm_tri inf dL", true);
     }
   }
   for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
@@ -2197,6 +2239,32 @@ int main(int argc, char** argv) {
   qf_family(true, OP_QUAD_FORM_SYM, 2);
   std::printf("quad_form: max adj ulp=%.0f\n", g_max_qf_ulp);
   test_quad_form_sym_vector_overflow();
+  // quad_form_sym allows asymmetry up to CONSTRAINT_TOLERANCE (1e-8); verify
+  // backward preserves distinct A*b and A'*b contributions in that case.
+  {
+    using namespace stanli;
+    const Kernel& kern = *find_kernel(OP_QUAD_FORM_SYM);
+    double a[4] = {1.0, 0.0, 5e-9, 1.0};  // col-major [[1, 5e-9], [0, 1]]
+    double b[2] = {1.0, 0.0};
+    double out[1] = {0.0};
+    double b_adj[2] = {0.0, 0.0};
+    int dims[] = {2, 1};
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 2;
+    ctx.variant = 3u;  // active vector
+    ctx.in[0] = {a, 4};
+    ctx.in[1] = {b, 2};
+    ctx.in_adj[0] = {nullptr, 4};
+    ctx.in_adj[1] = {b_adj, 2};
+    ctx.out = {out, 1};
+    ctx.out_adj = 1.0;
+    kern.forward(ctx);
+    kern.backward(ctx);
+    check(b_adj[0], 2.0, "quad_form_sym near-sym dB[0]", true);
+    check(b_adj[1], 5e-9, "quad_form_sym near-sym dB[1]", true);
+  }
 
   test_add_diag_scalar_reverse_order();
   test_mult_lower_tri_self_transpose_pullback();

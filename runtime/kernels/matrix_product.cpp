@@ -105,6 +105,21 @@ void qf_fwd_impl(KernelCtx& ctx, bool sym) {
     MapM(ctx.out.data, m, m) = c;
 }
 void qf_fwd(KernelCtx& ctx) { qf_fwd_impl(ctx, /*sym=*/false); }
+inline bool is_exact_symmetric(const CMapM& a) {
+  const int64_t n = a.rows();
+  const double* p = a.data();
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t i = j + 1; i < n; ++i)
+      if (p[i + j * n] != p[j + i * n]) return false;
+  return true;
+}
+
+inline bool all_finite(const double* p, int64_t len) {
+  uint32_t bad = 0;
+  for (int64_t i = 0; i < len; ++i) bad |= !std::isfinite(p[i]);
+  return bad == 0;
+}
+
 void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
   if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
   const int64_t n = ctx.idata[0], m = vec ? 1 : ctx.idata[1];
@@ -113,6 +128,10 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
   const CMapM b(ctx.in[1].data, n, m);
   const bool need_a = ctx.in_adj[0].data != nullptr;
   const bool need_b = ctx.in_adj[1].data != nullptr;
+  // check_symmetric allows differences up to CONSTRAINT_TOLERANCE (1e-8), so
+  // only reuse A * B for A' * B when A is bit-for-bit symmetric (also rejects
+  // NaN off-diagonals).
+  const bool exact_sym = sym && need_b && is_exact_symmetric(a);
   if (vec) {
     const double g = ctx.out_adj;
     const CMapV bv(ctx.in[1].data, n);
@@ -129,7 +148,7 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
         double* dB = ctx.in_adj[1].data;
         FVec4 ab(n);
         ab.noalias() = a * bv;
-        if (sym) {
+        if (exact_sym) {
           for (int64_t i = 0; i < n; ++i) {
             const double t = ab[i] * g;
             const double tt = t + t;
@@ -161,7 +180,7 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
       Eigen::Map<VecD> ab(mark.alloc<double>(static_cast<size_t>(n)), n);
       ab.noalias() = a * bv;
       Eigen::Map<VecD> dB(ctx.in_adj[1].data, n);
-      if (sym) {
+      if (exact_sym) {
         for (int64_t i = 0; i < n; ++i) {
           const double t = ab[i] * g;
           const double tt = t + t;
@@ -195,7 +214,7 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
       FMat4 ab(n, m), t1(n, m), t2(n, m);
       ab = a * b;
       t1 = ab * g.transpose();
-      if (sym) {
+      if (exact_sym) {
         t2 = ab * g;
       } else {
         FMat4 atb(n, m);
@@ -224,7 +243,7 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
     AMapM t2(mark.alloc<double>(nm), n, m);
     ab = a * b;
     t1 = ab * g.transpose();
-    if (sym) {
+    if (exact_sym) {
       t2 = ab * g;
     } else {
       AMapM atb(mark.alloc<double>(nm), n, m);
@@ -260,7 +279,8 @@ void qfs_bwd(KernelCtx& ctx) {
 // (produced directly by OP_CHOLESKY), whose strictly upper triangle is zero.
 void gemm_fwd_dynamic(KernelCtx& ctx) {
   const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0) {
+  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0 &&
+      all_finite(ctx.in[1].data, ra * cb)) {
     const double* A_ptr = ctx.in[0].data;
     const double* B_ptr = ctx.in[1].data;
     double* O_ptr = ctx.out.data;
@@ -305,7 +325,9 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
 }
 void gemm_bwd_dynamic(KernelCtx& ctx) {
   const int64_t ra = ctx.idata[0], ca = ctx.idata[1], cb = ctx.idata[2];
-  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0) {
+  if ((ctx.variant & kGemmLeftLowerTri) && ra == ca && ra > 0 && cb > 0 &&
+      all_finite(ctx.out_adj_vec.data, ra * cb) &&
+      (!ctx.in_adj[0].data || all_finite(ctx.in[1].data, ra * cb))) {
     const double* A_ptr = ctx.in[0].data;
     const double* B_ptr = ctx.in[1].data;
     const double* dO_ptr = ctx.out_adj_vec.data;

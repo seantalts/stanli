@@ -783,8 +783,15 @@ void matrix_exp_bwd(KernelCtx& ctx) {
   if (std::all_of(gp, gp + n * n, [](double x) { return x == 0; })) return;
   const double* m = ctx.in[0].data;
   if (n == 1) {
-    ctx.in_adj[0].data[0] += gp[0] * std::exp(m[0]);
-    return;
+    // Keep exact std::exp only well inside the double range; near or past
+    // overflow/underflow (e.g. A = [-750], G = 1e300 or A = [710], G = 1e-200)
+    // fall through to scaled matrix_exp_pade_bwd so representable gradients
+    // stay finite.
+    const double e = std::exp(m[0]);
+    if (std::abs(m[0]) < 700.0 && std::isfinite(e) && e > 0.0) {
+      ctx.in_adj[0].data[0] += gp[0] * e;
+      return;
+    }
   }
   if (n == 2) {
     const double disc = (m[0] - m[3]) * (m[0] - m[3]) + 4 * m[2] * m[1];
