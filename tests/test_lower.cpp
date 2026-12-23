@@ -2626,16 +2626,17 @@ static void test_zero_heap_kernels() {
     for (int64_t i = 0; i < G * W; ++i) x[i] = 0.2 * static_cast<double>(i) - 1;
     const int idata[3] = {static_cast<int>(G), static_cast<int>(W), 1};
     for (auto op : {OP_SOFTMAX, OP_LOG_SOFTMAX}) {
-      run_zero_heap(op == OP_SOFTMAX ? "softmax_grouped" : "log_softmax_grouped",
-                    op, [&](KernelCtx& ctx, const Kernel*) {
-                      ctx.idata = idata;
-                      ctx.n_idata = 3;
-                      ctx.n_in = 1;
-                      ctx.in[0] = {x.data(), G * W};
-                      ctx.out = {out.data(), G * W};
-                      ctx.out_adj_vec = {out_adj.data(), G * W};
-                      ctx.in_adj[0] = {x_adj.data(), G * W};
-                    });
+      run_zero_heap(
+          op == OP_SOFTMAX ? "softmax_grouped" : "log_softmax_grouped", op,
+          [&](KernelCtx& ctx, const Kernel*) {
+            ctx.idata = idata;
+            ctx.n_idata = 3;
+            ctx.n_in = 1;
+            ctx.in[0] = {x.data(), G * W};
+            ctx.out = {out.data(), G * W};
+            ctx.out_adj_vec = {out_adj.data(), G * W};
+            ctx.in_adj[0] = {x_adj.data(), G * W};
+          });
     }
   }
 
@@ -2776,16 +2777,16 @@ static void test_zero_heap_kernels() {
     // Forward passes for cov_matrix and chol_corr are zero-heap as well; the
     // other four still delegate forward to Stan Math's owning *_constrain
     // helpers, so verify their scratch-backed backward passes at 0 allocs.
-    run_zero_heap("constrain_unit_vector_bwd", OP_CONSTRAIN_UNIT_VECTOR,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_uv, 3, K, K);
-                  },
-                  /*bwd_only=*/true);
-    run_zero_heap("constrain_corr_matrix_bwd", OP_CONSTRAIN_CORR_MATRIX,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_corr, 3, raw_tri, K * K);
-                  },
-                  /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_unit_vector_bwd", OP_CONSTRAIN_UNIT_VECTOR,
+        [&](KernelCtx& ctx, const Kernel*) { bind_c(ctx, id_uv, 3, K, K); },
+        /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_corr_matrix_bwd", OP_CONSTRAIN_CORR_MATRIX,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_corr, 3, raw_tri, K * K);
+        },
+        /*bwd_only=*/true);
     run_zero_heap("constrain_cov_matrix", OP_CONSTRAIN_COV_MATRIX,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_cov, 3, raw_cov, K * K);
@@ -2794,16 +2795,18 @@ static void test_zero_heap_kernels() {
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_corr, 3, raw_tri, K * K);
                   });
-    run_zero_heap("constrain_stochastic_col_bwd", OP_CONSTRAIN_STOCHASTIC_COLUMN,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_st, 4, (K - 1) * K, K * K);
-                  },
-                  /*bwd_only=*/true);
-    run_zero_heap("constrain_sum_to_zero_mat_bwd", OP_CONSTRAIN_SUM_TO_ZERO_MAT,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_szm, 4, (K - 1) * (K - 1), K * K);
-                  },
-                  /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_stochastic_col_bwd", OP_CONSTRAIN_STOCHASTIC_COLUMN,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_st, 4, (K - 1) * K, K * K);
+        },
+        /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_sum_to_zero_mat_bwd", OP_CONSTRAIN_SUM_TO_ZERO_MAT,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_szm, 4, (K - 1) * (K - 1), K * K);
+        },
+        /*bwd_only=*/true);
   }
 
   // 8. log_mix_vec and csr_to_dense_matrix backward.
@@ -2813,35 +2816,37 @@ static void test_zero_heap_kernels() {
     std::vector<double> ta(3), la(6);
     double out = 0.0;
     const int idata[2] = {2, 3};
-    run_zero_heap("log_mix_vec_bwd", OP_LOG_MIX_VEC,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    ctx.idata = idata;
-                    ctx.n_idata = 2;
-                    ctx.n_in = 2;
-                    ctx.in[0] = {theta.data(), 3};
-                    ctx.in[1] = {lam.data(), 6};
-                    ctx.out = {&out, 1};
-                    ctx.out_adj = 1.0;
-                    ctx.in_adj[0] = {ta.data(), 3};
-                    ctx.in_adj[1] = {la.data(), 6};
-                  },
-                  /*bwd_only=*/true);
+    run_zero_heap(
+        "log_mix_vec_bwd", OP_LOG_MIX_VEC,
+        [&](KernelCtx& ctx, const Kernel*) {
+          ctx.idata = idata;
+          ctx.n_idata = 2;
+          ctx.n_in = 2;
+          ctx.in[0] = {theta.data(), 3};
+          ctx.in[1] = {lam.data(), 6};
+          ctx.out = {&out, 1};
+          ctx.out_adj = 1.0;
+          ctx.in_adj[0] = {ta.data(), 3};
+          ctx.in_adj[1] = {la.data(), 6};
+        },
+        /*bwd_only=*/true);
   }
   {
     // 2x3 sparse matrix with 3 nonzeros: (1,1)=1, (1,3)=2, (2,2)=3
     const int idata[] = {2, 3, 3, 1, 3, 2, 3, 1, 3, 4};
     std::vector<double> w = {1.0, 2.0, 3.0}, wa(3), out(6), out_adj(6, 0.25);
-    run_zero_heap("csr_to_dense_bwd", OP_CSR_TO_DENSE_MATRIX,
-                  [&](KernelCtx& ctx, const Kernel*) {
-                    ctx.idata = idata;
-                    ctx.n_idata = 10;
-                    ctx.n_in = 1;
-                    ctx.in[0] = {w.data(), 3};
-                    ctx.out = {out.data(), 6};
-                    ctx.out_adj_vec = {out_adj.data(), 6};
-                    ctx.in_adj[0] = {wa.data(), 3};
-                  },
-                  /*bwd_only=*/true);
+    run_zero_heap(
+        "csr_to_dense_bwd", OP_CSR_TO_DENSE_MATRIX,
+        [&](KernelCtx& ctx, const Kernel*) {
+          ctx.idata = idata;
+          ctx.n_idata = 10;
+          ctx.n_in = 1;
+          ctx.in[0] = {w.data(), 3};
+          ctx.out = {out.data(), 6};
+          ctx.out_adj_vec = {out_adj.data(), 6};
+          ctx.in_adj[0] = {wa.data(), 3};
+        },
+        /*bwd_only=*/true);
   }
 
   // 9. Edge-case parity: svd_bwd preserves left-to-right d_inv scaling before

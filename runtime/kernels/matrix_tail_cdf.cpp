@@ -480,7 +480,8 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
         c_adj += term_adj / (e.value - 1.0);
       g = e.clamped ? 0.0 : c_adj;
     }
-    vm_element_bwd(e, tcdf_val(ctx, 2, n), g, tcdf_at(adj.data[0], adj.len[0], n),
+    vm_element_bwd(e, tcdf_val(ctx, 2, n), g,
+                   tcdf_at(adj.data[0], adj.len[0], n),
                    tcdf_at(adj.data[1], adj.len[1], n),
                    tcdf_at(adj.data[2], adj.len[2], n), arena);
   }
@@ -553,7 +554,8 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed,
   const auto at = [](const double* v, int64_t len, int64_t i) {
     return v[len == 1 ? 0 : i];
   };
-  double* partial_y = arena->alloc_zero<double>(static_cast<size_t>(size_phi_mu));
+  double* partial_y =
+      arena->alloc_zero<double>(static_cast<size_t>(size_phi_mu));
   double* partial_alpha =
       arena->alloc_zero<double>(static_cast<size_t>(size_alpha));
   for (int64_t i = 0; i < N; ++i) {
@@ -581,11 +583,10 @@ TcdfAdj<2> nb2_lcdf_reverse(const KernelCtx& ctx, double seed,
                                             inv_Pn / betafunc_dbl;
       double g1 = 0;
       double g2 = 0;
-      stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, beta_dbl, y_dbl,
-                                    at(digamma_alpha, size_alpha, i),
-                                    at(digamma_beta, size_beta, i),
-                                    at(digamma_sum, size_alpha_beta, i),
-                                    betafunc_dbl);
+      stan::math::grad_reg_inc_beta(
+          g1, g2, alpha_dbl, beta_dbl, y_dbl, at(digamma_alpha, size_alpha, i),
+          at(digamma_beta, size_beta, i), at(digamma_sum, size_alpha_beta, i),
+          betafunc_dbl);
       tcdf_at(partial_alpha, size_alpha, i) += g1 * inv_Pn;
     }
   }
@@ -688,11 +689,10 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed,
         const double beta_func = stan::math::beta(n_dbl + 1, alpha_dbl);
         double g1 = 0;
         double g2 = 0;
-        stan::math::grad_reg_inc_beta(g1, g2, alpha_dbl, n_dbl + 1, p_dbl,
-                                      at(digamma_alpha, size_alpha, i),
-                                      at(digamma_n, size_n, i),
-                                      at(digamma_sum, size_n_alpha, i),
-                                      beta_func);
+        stan::math::grad_reg_inc_beta(
+            g1, g2, alpha_dbl, n_dbl + 1, p_dbl,
+            at(digamma_alpha, size_alpha, i), at(digamma_n, size_n, i),
+            at(digamma_sum, size_n_alpha, i), beta_func);
         tcdf_at(partial_alpha, size_alpha, i) -= g1 / Pi;
         tcdf_at(partial_beta, size_beta, i) -=
             d_dbl * std::pow(1 - p_dbl, n_dbl) *
@@ -703,8 +703,7 @@ TcdfAdj<2> nb2_lccdf_reverse(const KernelCtx& ctx, double seed,
   double* mu_adj = adj.data[0];
   double* phi_adj = adj.data[1];
   double* beta_adj = arena->alloc_zero<double>(static_cast<size_t>(size_beta));
-  for (int64_t i = 0; i < size_beta; ++i)
-    beta_adj[i] += seed * partial_beta[i];
+  for (int64_t i = 0; i < size_beta; ++i) beta_adj[i] += seed * partial_beta[i];
   for (int64_t i = 0; i < size_alpha; ++i)
     phi_adj[i] += seed * partial_alpha[i];
   for (int64_t i = size_beta - 1; i >= 0; --i) {

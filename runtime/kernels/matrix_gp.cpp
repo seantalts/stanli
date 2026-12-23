@@ -666,10 +666,10 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
   }
   const double* x = ard ? x_scaled : x_raw;
 
-  double* x_work = (ard ? need_x_new : x_active)
-                       ? scratch.arena()->alloc_zero<double>(
-                             static_cast<size_t>(N * D))
-                       : nullptr;
+  double* x_work =
+      (ard ? need_x_new : x_active)
+          ? scratch.arena()->alloc_zero<double>(static_cast<size_t>(N * D))
+          : nullptr;
   const bool need_d2_adj = x_work != nullptr;
 
   GpHyperState hs;
@@ -706,9 +706,9 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
   });
 
   if (ard) {
-    double* r_adj = rho_active ? scratch.arena()->alloc_zero<double>(
-                                     static_cast<size_t>(D))
-                               : nullptr;
+    double* r_adj =
+        rho_active ? scratch.arena()->alloc_zero<double>(static_cast<size_t>(D))
+                   : nullptr;
     if (x_work)
       gp_divide_columns_bwd(x_raw, N, D, rho_ptr, x_work,
                             x_active ? ctx.in_adj[0].data : nullptr, r_adj);

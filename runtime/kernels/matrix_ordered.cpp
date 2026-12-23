@@ -1084,7 +1084,8 @@ void olglm_fwd(KernelCtx& ctx) {
   const double logp = ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts,
                                             dloc, d_cuts, scratch.arena());
   if (need_grad) {
-    Eigen::Map<VecD>(d_beta, cols).noalias() = X.transpose() * CMapV(dloc, rows);
+    Eigen::Map<VecD>(d_beta, cols).noalias() =
+        X.transpose() * CMapV(dloc, rows);
     ctx.scratch[conn_off] = kOlglmLocationScratch;
   }
   ctx.out.data[0] = logp;
