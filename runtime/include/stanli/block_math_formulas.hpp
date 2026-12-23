@@ -488,20 +488,6 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_stirling_diff(
 }
 
 template <typename Ops>
-STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lgamma_select(
-    Ops& o, typename Ops::F x) noexcept {
-  const auto is_small = o.cmp_lt(x, o.f(2.0));
-  const auto is_mid = o.band_m(o.cmp_ge(x, o.f(2.0)), o.cmp_lt(x, o.f(8.0)));
-  const auto xs = o.sel(is_small, x, o.f(1.5));
-  const auto xm = o.sel(is_mid, x, o.f(4.5));
-  const auto xb = o.sel(o.cmp_ge(x, o.f(8.0)), x, o.f(16.0));
-  const auto ys = o.lgamma_small(xs);
-  const auto ym = o.lgamma_mid(xm);
-  const auto yb = o.lgamma_big(xb);
-  return o.sel(is_small, ys, o.sel(is_mid, ym, yb));
-}
-
-template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_both_big(
     Ops& o, typename Ops::F xs, typename Ops::F ys) noexcept {
   const auto xys = o.add(xs, ys);
@@ -520,8 +506,8 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_both_big(
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_small_y(
     Ops& o, typename Ops::F xs, typename Ops::F ys) noexcept {
-  return o.sub(o.add(lgamma_select(o, xs), lgamma_select(o, ys)),
-               lgamma_select(o, o.add(xs, ys)));
+  return o.sub(o.add(o.lgamma_pos(xs), o.lgamma_pos(ys)),
+               o.lgamma_pos(o.add(xs, ys)));
 }
 
 template <typename Ops>
@@ -534,7 +520,7 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_mixed(
   const auto stir =
       o.add(o.mul(o.sub(ys, o.f(0.5)), log1p_neg_half(o, o.neg(r))),
             o.mul(xs, o.sub(o.f(1.0), o.log_normal(xys))));
-  return o.add(o.add(stir, lgamma_select(o, xs)), sdiff);
+  return o.add(o.add(stir, o.lgamma_pos(xs)), sdiff);
 }
 
 // ---------------------------------------------------------------------------

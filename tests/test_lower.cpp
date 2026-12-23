@@ -2756,8 +2756,8 @@ static void test_zero_heap_kernels() {
     std::vector<double> y(raw_max, 0.2), out(K * K), out_adj(K * K, 0.1),
         y_adj(raw_max, 0.0), scratch(1 + 3 * raw_tri + K, 0.0);
     double lp = 0.0;
-    const int id_corr[3] = {1, raw_tri, K};
-    const int id_cov[3] = {1, raw_cov, K};
+    const int id_corr[4] = {1, raw_tri, K, K};
+    const int id_cov[4] = {1, raw_cov, K, K};
     const int id_uv[3] = {1, K, K};
     const int id_st[4] = {1, (K - 1) * K, K, K};
     const int id_szm[4] = {1, (K - 1) * (K - 1), K, K};
@@ -2784,16 +2784,16 @@ static void test_zero_heap_kernels() {
     run_zero_heap(
         "constrain_corr_matrix_bwd", OP_CONSTRAIN_CORR_MATRIX,
         [&](KernelCtx& ctx, const Kernel*) {
-          bind_c(ctx, id_corr, 3, raw_tri, K * K);
+          bind_c(ctx, id_corr, 4, raw_tri, K * K);
         },
         /*bwd_only=*/true);
     run_zero_heap("constrain_cov_matrix", OP_CONSTRAIN_COV_MATRIX,
                   [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_cov, 3, raw_cov, K * K);
+                    bind_c(ctx, id_cov, 4, raw_cov, K * K);
                   });
     run_zero_heap("constrain_chol_corr", OP_CONSTRAIN_CHOL_CORR,
                   [&](KernelCtx& ctx, const Kernel*) {
-                    bind_c(ctx, id_corr, 3, raw_tri, K * K);
+                    bind_c(ctx, id_corr, 4, raw_tri, K * K);
                   });
     run_zero_heap(
         "constrain_stochastic_col_bwd", OP_CONSTRAIN_STOCHASTIC_COLUMN,

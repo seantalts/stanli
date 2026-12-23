@@ -1486,6 +1486,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
       const bool write_out = keep_d || b + m > N - 8;
       double* d = write_out ? sc.d + b : d_block;
       bool summed = false;
+#ifdef STANLI_FGLM_NEON
       if (s.family == GlmFamily::BernoulliLogit && s.n_gathers == 0 &&
           !s.has_a && !part[0] && !part[1] &&
           (K == 1 || (K <= 4 && !((N & 1) && b + m == N)))) {
@@ -1493,7 +1494,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
         const double* base_b = s.base + (s.base_vec ? b : 0);
         const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
         bool fused_ok = false;
-#ifdef STANLI_FGLM_NEON
         if (K == 1) {
           if (beta_sums) {
             if (write_out)
@@ -1570,26 +1570,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
           else
             fused_ok = run_k(std::integral_constant<int, 4>{});
         }
-#else
-        {
-          int did_sums = 0;
-          bool jit_ok = false;
-          if (K == 1 && beta_sums) {
-            jit_ok = jit_fused::bernoulli_logit_block_k1_fused(
-                y, s.X + b, s.beta[0], base_b, s.base_vec ? 1 : 0, lp, d, m,
-                inner8_end, 1, write_out ? 1 : 0, total.a, dsum.a,
-                &col1.p[0][0], &did_sums);
-          } else if (K >= 2 && beta_sums) {
-            const double* x_j[4] = {nullptr, nullptr, nullptr, nullptr};
-            for (int64_t c = 0; c < K; ++c) x_j[c] = s.X + c * N + b;
-            jit_ok = jit_fused::bernoulli_logit_block_fused(
-                y, x_j, s.beta, base_b, s.base_vec ? 1 : 0, K, lp, d, m, 1,
-                write_out ? 1 : 0, total.a, dsum.a, cols ? cols[0].a : nullptr,
-                &did_sums);
-          }
-          fused_ok = jit_ok && did_sums != 0;
-        }
-#endif
         if (fused_ok) {
           if (b + m == N)
             for (int64_t i = 0; i < m - m / 4 * 4; ++i)
@@ -1597,6 +1577,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
           continue;
         }
       }
+#endif
       block_eta(s, b, m, eta);
       block_alpha(s, b, m, al);
       switch (s.family) {

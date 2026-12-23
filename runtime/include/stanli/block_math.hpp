@@ -797,27 +797,48 @@ STANLI_BLOCK_NOINLINE inline void block_lgamma(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
                                               double* out, int nb) noexcept {
-  if (nb >= jit_tier1::kMinBlockN) {
-    if (const auto* k = jit_tier1::dispatch()) {
-      if ((a != out && detail::buffers_overlap(a, out, nb)) ||
-          (b != out && detail::buffers_overlap(b, out, nb))) [[unlikely]] {
-        detail::run_binary_overlap(
-            a, b, out, nb,
-            [k](const double* sa, const double* sb, double* d, int m) {
-              call_jit(k->block_lbeta, sa, sb, d, m);
-            });
-      } else {
-        call_jit(k->block_lbeta, a, b, out, nb);
-      }
-      return;
-    }
+  if ((a != out && detail::buffers_overlap(a, out, nb)) ||
+      (b != out && detail::buffers_overlap(b, out, nb))) [[unlikely]] {
+    detail::run_binary_overlap(a, b, out, nb, block_lbeta);
+    return;
   }
-  for (int i = 0; i < nb; ++i) {
-    if (a[i] < 0.0 || b[i] < 0.0) {
-      out[i] = std::numeric_limits<double>::quiet_NaN();
+  const auto* k = nb >= jit_tier1::kMinBlockN ? jit_tier1::dispatch() : nullptr;
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* sa = a + off;
+    const double* sb = b + off;
+    double* dst = out + off;
+    if (m >= 4) {
+      bool all_small_y = true;
+      for (int i = 0; i < m; ++i) {
+        const double av = sa[i], bv = sb[i];
+        if (!(av > 0.0 && bv > 0.0 && av < kLbetaStirlingUseful &&
+              bv < kLbetaStirlingUseful)) {
+          all_small_y = false;
+          break;
+        }
+      }
+      if (all_small_y) {
+        alignas(64) double ab[kB], t1[kB], t2[kB], t3[kB];
+        for (int i = 0; i < m; ++i) ab[i] = sa[i] + sb[i];
+        block_lgamma(sa, t1, m);
+        block_lgamma(sb, t2, m);
+        block_lgamma(ab, t3, m);
+        for (int i = 0; i < m; ++i) dst[i] = (t1[i] + t2[i]) - t3[i];
+        continue;
+      }
+    }
+    if (k && m >= jit_tier1::kMinBlockN) {
+      call_jit(k->block_lbeta, sa, sb, dst, m);
       continue;
     }
-    out[i] = lbeta_unchecked_scalar(a[i], b[i]);
+    for (int i = 0; i < m; ++i) {
+      if (sa[i] < 0.0 || sb[i] < 0.0) {
+        dst[i] = std::numeric_limits<double>::quiet_NaN();
+        continue;
+      }
+      dst[i] = lbeta_unchecked_scalar(sa[i], sb[i]);
+    }
   }
 }
 

@@ -2978,7 +2978,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                  site.idata.size() == 3 && site.idata[0] > 0 &&
                  site.idata[0] == site.idata[1] && site.idata[2] > 0 &&
                  site.in_len[0] ==
-                     static_cast<int64_t>(site.idata[0]) * site.idata[0]) {
+                     static_cast<int64_t>(site.idata[0]) * site.idata[0] &&
+                 ((site.idata[2] > 1 && site.idata[0] > 4) ||
+                  (site.idata[2] == 1 && site.idata[0] >= 128))) {
         const OpId def_id = info.def(m.in(op, 0));
         if (!def_id.valid()) continue;
         const Op def = m.op(def_id);

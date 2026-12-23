@@ -1206,6 +1206,36 @@ struct VecliftOps {
   Value lgamma_small(Value x) { return vk.lgamma_small_v(x); }
   Value lgamma_mid(Value x) { return vk.lgamma_mid_v(x); }
   Value lgamma_big(Value x) { return vk.lgamma_big_v(x); }
+  Value lgamma_pos(Value x) {
+    auto& b = vk.b;
+    const Value is_small = b.cmp(Cond::Lt, x, vk.vf(2.0));
+    const Value is_mid =
+        b.band(b.cmp(Cond::Ge, x, vk.vf(2.0)), b.cmp(Cond::Lt, x, vk.vf(8.0)));
+    const Value is_big = b.cmp(Cond::Ge, x, vk.vf(8.0));
+    const Block do_s = b.block();
+    const Block after_s = b.block({Type::F64V});
+    const Block do_m = b.block();
+    const Block after_m = b.block({Type::F64V});
+    const Block do_b = b.block();
+    const Block after_b = b.block({Type::F64V});
+    b.br_cond(b.any(is_small), do_s, {}, after_s, {vk.vf(0.0)});
+    b.set_block(do_s);
+    b.br(after_s, {vk.lgamma_small_v(b.vselect(is_small, x, vk.vf(1.5)))});
+    b.set_block(after_s);
+    const Value y0 = b.param(after_s, 0);
+    b.br_cond(b.any(is_mid), do_m, {}, after_m, {y0});
+    b.set_block(do_m);
+    const Value ym = vk.lgamma_mid_v(b.vselect(is_mid, x, vk.vf(4.5)));
+    b.br(after_m, {b.vselect(is_mid, ym, y0)});
+    b.set_block(after_m);
+    const Value y1 = b.param(after_m, 0);
+    b.br_cond(b.any(is_big), do_b, {}, after_b, {y1});
+    b.set_block(do_b);
+    const Value yb = vk.lgamma_big_v(b.vselect(is_big, x, vk.vf(16.0)));
+    b.br(after_b, {b.vselect(is_big, yb, y1)});
+    b.set_block(after_b);
+    return b.param(after_b, 0);
+  }
   Value exp_tab(Value x) { return vk.exp_tab_v(x); }
   void exp_tab_parts(Value x, Value& s, Value& p) {
     vk.exp_tab_parts_v(x, s, p);
