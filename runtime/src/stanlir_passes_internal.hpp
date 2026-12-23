@@ -33,7 +33,8 @@ int pass_detail_hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
                                                  PassStats* stats);
 int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx);
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
-                                            const PassOptions& opt);
+                                            const PassOptions& opt,
+                                            int64_t min_k = 1);
 std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
                                                          ValueId sum,
                                                          ValueId comp,

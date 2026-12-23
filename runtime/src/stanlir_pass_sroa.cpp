@@ -902,15 +902,13 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
   const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
   ValueId val_fin;
   if (K == 2) {
-    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
-                            {elems[1], elems[0]}, Type::scalar(Elem::I1));
-    const ValueId other = emit(OpKind::Select, 0, {gt, elems[0], elems[1]}, st);
-    const ValueId d_raw =
-        emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {other, m_safe}, st);
-    const ValueId d = emit(OpKind::Select, 0, {m_fin, d_raw, zero}, st);
-    const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
-    const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {e}, st);
-    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
+    // Route through BinaryOp::LogSumExp (stan::math::log_sum_exp + lse2_rule)
+    // for exact 2-way accuracy without cancellation from 1 - e/(1+e). Guard
+    // operands with m_fin so non-finite / all-(-Inf) lanes stay NaN-free.
+    const ValueId a_safe = emit(OpKind::Select, 0, {m_fin, elems[0], zero}, st);
+    const ValueId b_safe = emit(OpKind::Select, 0, {m_fin, elems[1], zero}, st);
+    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp,
+                   {a_safe, b_safe}, st);
   } else {
     ValueId sum;
     for (int64_t k = 0; k < K; ++k) {
@@ -996,7 +994,8 @@ struct LocalShortLseMatch {
 };
 
 std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
-                                                       const FnInfo& I) {
+                                                       const FnInfo& I,
+                                                       int64_t min_k) {
   for (OpId outer_oi : I.ops) {
     const Op outer = m.op(outer_oi);
     if (outer.kind != OpKind::For || outer.n_regions != 1 ||
@@ -1018,7 +1017,7 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
       if (dlo != std::trunc(dlo) || dhi != std::trunc(dhi)) continue;
       const int64_t lo = (int64_t)dlo, hi = (int64_t)dhi;
       const int64_t K = hi - lo + 1;
-      if ((lo != 0 && lo != 1) || K < 1 || K > kShortLogSumExp) continue;
+      if ((lo != 0 && lo != 1) || K < min_k || K > kShortLogSumExp) continue;
       const ValueId inner_out = m.out(inner, 0);
       const Type& vt = m.type(inner_out);
       if (vt.elem != Elem::F64 || vt.rank != 1 || vt.size() != K) continue;
@@ -1141,12 +1140,12 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
 }
 
 int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
-                                const PassOptions& opt) {
+                                const PassOptions& opt, int64_t min_k = 1) {
   int done = 0;
   std::unordered_set<uint32_t> rewritten_outers;
   for (int round = 0; round < 32; ++round) {
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
-    const auto match = find_local_short_lse(m, I);
+    const auto match = find_local_short_lse(m, I, min_k);
     if (!match) break;
     const LocalShortLseMatch& hit = *match;
     const Op outer = m.op(hit.outer);
@@ -1772,8 +1771,9 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
 }  // namespace
 
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
-                                            const PassOptions& opt) {
-  return lower_local_short_lse_loops(m, fn_idx, opt);
+                                            const PassOptions& opt,
+                                            int64_t min_k) {
+  return lower_local_short_lse_loops(m, fn_idx, opt, min_k);
 }
 
 int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
