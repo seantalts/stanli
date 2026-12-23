@@ -576,7 +576,8 @@ inline void gemm_or_portable(bool trans_a, bool trans_b, int64_t m, int64_t n,
                              int64_t k, double alpha, const double* a,
                              int64_t lda, const double* b, int64_t ldb,
                              double beta, double* c, int64_t ldc) {
-  if (!gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) {
+  if (!use_gemm(m, n, k) ||
+      !gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) {
     portable::gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c,
                    ldc);
   }
@@ -584,20 +585,21 @@ inline void gemm_or_portable(bool trans_a, bool trans_b, int64_t m, int64_t n,
 inline void gemv_or_portable(bool trans, int64_t m, int64_t n, double alpha,
                              const double* a, int64_t lda, const double* x,
                              double beta, double* y) {
-  if (!gemv(trans, m, n, alpha, a, lda, x, beta, y)) {
+  if (!use_gemv(m, n) || !gemv(trans, m, n, alpha, a, lda, x, beta, y)) {
     portable::gemv(trans, m, n, alpha, a, lda, x, beta, y);
   }
 }
 inline void ger_or_portable(int64_t m, int64_t n, double alpha, const double* x,
                             const double* y, double* a, int64_t lda) {
-  if (!ger(m, n, alpha, x, y, a, lda)) {
+  if (!use_ger(m, n) || !ger(m, n, alpha, x, y, a, lda)) {
     portable::ger(m, n, alpha, x, y, a, lda);
   }
 }
 inline void syrk_or_portable(bool lower, bool trans, int64_t n, int64_t k,
                              double alpha, const double* a, int64_t lda,
                              double beta, double* c, int64_t ldc) {
-  if (!syrk(lower, trans, n, k, alpha, a, lda, beta, c, ldc)) {
+  if (!use_syrk(n, k) ||
+      !syrk(lower, trans, n, k, alpha, a, lda, beta, c, ldc)) {
     portable::syrk(lower, trans, n, k, alpha, a, lda, beta, c, ldc);
   }
 }
@@ -615,25 +617,28 @@ inline void trmm_or_portable(bool left, bool lower, bool trans, bool unit,
                              int64_t m, int64_t n, double alpha,
                              const double* a, int64_t lda, double* b,
                              int64_t ldb) {
-  if (!trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
+  if (unit || !use_trmm(left ? m : n, left ? n : m) ||
+      !trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
     portable::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
   }
 }
 inline void trmv_or_portable(bool lower, bool trans, bool unit, int64_t n,
                              const double* a, int64_t lda, double* x) {
-  if (!trmv(lower, trans, unit, n, a, lda, x)) {
+  if (unit || !use_trmv(n) || !trmv(lower, trans, unit, n, a, lda, x)) {
     portable::trmv(lower, trans, unit, n, a, lda, x);
   }
 }
 inline void trsv_or_portable(bool lower, bool trans, bool unit, int64_t n,
                              const double* a, int64_t lda, double* x) {
-  if (!trsv(lower, trans, unit, n, a, lda, x)) {
+  if (unit || !use_trsv(n) || !trsv(lower, trans, unit, n, a, lda, x)) {
     portable::trsv(lower, trans, unit, n, a, lda, x);
   }
 }
 inline int potrf_lower_or_portable(int64_t n, double* a, int64_t lda) {
-  const int info = potrf_lower(n, a, lda);
-  if (info >= 0) return info;
+  if (use_cholesky(n)) {
+    const int info = potrf_lower(n, a, lda);
+    if (info >= 0) return info;
+  }
   return portable::potrf_lower(n, a, lda);
 }
 inline int getrf_or_portable(int64_t m, int64_t n, double* a, int64_t lda,

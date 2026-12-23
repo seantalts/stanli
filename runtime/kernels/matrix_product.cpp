@@ -344,7 +344,7 @@ void gemm_fwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n) {
   CMapM A(A_ptr, ra, n);
   CMapM B(B_ptr, n, n);
   if (!overlap_a && !overlap_b) {
-    if (dense_blas::use_trmm(ra, n)) {
+    if (n >= 8 && dense_blas::use_trmm(n, ra)) {
       std::copy_n(A_ptr, ra * n, O_ptr);
       if (dense_blas::trmm(false, Tri == Eigen::Lower, false, false, ra, n, 1.0,
                            B_ptr, n, O_ptr, ra))
@@ -558,7 +558,7 @@ void gemm_bwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n, bool full_adj) {
         dense_blas::buffers_overlap(dA_ptr, ra * n, dO_ptr, ra * n) ||
         dense_blas::buffers_overlap(dA_ptr, ra * n, B_ptr, n * n);
     bool done = false;
-    if (dense_blas::use_trmm(ra, n)) {
+    if (n >= 8 && dense_blas::use_trmm(n, ra)) {
       ScratchMark mark(ctx_scratch(ctx));
       double* tmp_ptr =
           mark.alloc<double>(static_cast<size_t>(ra) * static_cast<size_t>(n));

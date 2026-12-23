@@ -3312,7 +3312,9 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       const ValueId p = m.in(op, 0);
       const ValueId out = m.out(op, 0);
       const OpId inv_id = I.def(p);
-      if (!inv_id.valid() || len(m, out) != 1 || len(m, p) < 1) {
+      // Require len >= 32 so the runtime |eta| <= 12 guard + If region does
+      // not add net overhead on small vectors (N = 12..28).
+      if (!inv_id.valid() || len(m, out) != 1 || len(m, p) < 32) {
         new_ops.push_back(oi);
         continue;
       }

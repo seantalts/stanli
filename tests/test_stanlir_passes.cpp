@@ -18922,27 +18922,45 @@ void test_wave4b_linalg_rewrites() {
       bool has_logit = false;
       for (const KernelSite& s : p.m.sites)
         if (s.opcode == OP_BINOMIAL_LOGIT_LPMF) has_logit = true;
-      if (run_opt) expect_true("wave4b binomial rewritten to logit", has_logit);
+      if (run_opt) {
+        if (n >= 32)
+          expect_true("wave4b binomial rewritten to logit", has_logit);
+        else
+          expect_true("wave4b small binomial skipped", !has_logit);
+      }
       return p;
     };
 
-    const std::vector<int32_t> yv = {0, 3, 5};
-    const std::vector<int32_t> Nv = {5, 5, 5};
+    // Small vectors (n < 32) stay unrewritten to avoid guard/branch overhead.
+    {
+      const Prog ps = build(true, {0, 3, 5}, {5, 5, 5});
+      (void)ps;
+    }
+
+    constexpr int kN = 32;
+    std::vector<int32_t> yv(kN), Nv(kN, 5);
+    for (int i = 0; i < kN; ++i)
+      yv[i] = (i % 3 == 0) ? 0 : (i % 3 == 1 ? 3 : 5);
     const Prog p0 = build(false, yv, Nv);
     const Prog p1 = build(true, yv, Nv);
 
     // Finite eta: tight match on lp and gradient (VM + JIT).
-    check_parity("wave4b binomial finite", p0, p1, {{-1.2, 0.3, 1.7}}, 1e-12,
+    std::vector<double> fin_eta(kN);
+    for (int i = 0; i < kN; ++i)
+      fin_eta[i] = (i % 3 == 0) ? -1.2 : (i % 3 == 1 ? 0.3 : 1.7);
+    check_parity("wave4b binomial finite", p0, p1, {fin_eta}, 1e-12,
                  /*native=*/true);
 
     // Boundary check at |eta| == 12 (guarded fast path agrees to ~1e-12) and
     // outside |eta| > 12 (falls back to exact binomial_lpmf).
-    check_parity("wave4b binomial bound 12", p0, p1, {{-12.0, 12.0, 12.0}},
-                 1e-10, /*native=*/true);
+    std::vector<double> bnd_eta(kN, 12.0);
+    bnd_eta[0] = -12.0;
+    check_parity("wave4b binomial bound 12", p0, p1, {bnd_eta}, 1e-10,
+                 /*native=*/true);
     for (double ext_v :
          {std::numeric_limits<double>::infinity(),
           -std::numeric_limits<double>::infinity(), 35.0, 40.0, -40.0}) {
-      std::vector<double> eta = {ext_v, ext_v, ext_v};
+      std::vector<double> eta(kN, ext_v);
       auto c0 = compile(p0, false), c1 = compile(p1, false);
       auto o0 = evaluate(*c0, eta), o1 = evaluate(*c1, eta);
       expect_true("wave4b binomial extreme no throw", !o0.threw && !o1.threw);
@@ -18954,18 +18972,21 @@ void test_wave4b_linalg_rewrites() {
     }
     // NaN must throw identically.
     {
-      std::vector<double> eta = {0.0, std::numeric_limits<double>::quiet_NaN(),
-                                 0.0};
+      std::vector<double> eta(kN, 0.0);
+      eta[1] = std::numeric_limits<double>::quiet_NaN();
       auto c0 = compile(p0, false), c1 = compile(p1, false);
       auto o0 = evaluate(*c0, eta), o1 = evaluate(*c1, eta);
       expect_true("wave4b binomial nan throws", o0.threw && o1.threw);
     }
     // Out-of-range y must throw identically.
     {
-      const Prog pb0 = build(false, {6}, {5});
-      const Prog pb1 = build(true, {6}, {5});
+      std::vector<int32_t> bad_y(kN, 2), bad_N(kN, 5);
+      bad_y[0] = 6;
+      const Prog pb0 = build(false, bad_y, bad_N);
+      const Prog pb1 = build(true, bad_y, bad_N);
+      std::vector<double> z(kN, 0.0);
       auto c0 = compile(pb0, false), c1 = compile(pb1, false);
-      auto o0 = evaluate(*c0, {0.0}), o1 = evaluate(*c1, {0.0});
+      auto o0 = evaluate(*c0, z), o1 = evaluate(*c1, z);
       expect_true("wave4b binomial oob count throws", o0.threw && o1.threw);
     }
   }
