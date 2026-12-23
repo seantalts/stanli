@@ -113,6 +113,7 @@ struct BlockGen {
     uint16_t guards;
   };
   Value guards_ok_;
+  bool use_guards_ = false;
   std::vector<Run> runs;
   std::vector<int> run_of;  // per instruction
   // Per tile: whether code outside a run (or the commit) reads it.
@@ -270,13 +271,24 @@ struct BlockGen {
 
   void plan_runs() {
     const size_t n = p.code.size();
+    use_guards_ = false;
+    if (!p.guards.empty()) {
+      for (const Instr& I : p.code) {
+        if (I.guards != 0 && !inline_ok(I)) {
+          use_guards_ = true;
+          break;
+        }
+      }
+    }
     run_of.assign(n, -1);
     for (size_t i = 0; i < n;) {
       const bool f = inline_ok(p.code[i]);
-      const uint16_t g = p.code[i].guards;
+      const uint16_t g = use_guards_ ? p.code[i].guards : 0;
       size_t j = i + 1;
       if (f)
-        while (j < n && inline_ok(p.code[j]) && p.code[j].guards == g) ++j;
+        while (j < n && inline_ok(p.code[j]) &&
+               (!use_guards_ || p.code[j].guards == g))
+          ++j;
       else if (g != 0)
         // Non-fused guarded ops share a run only with the same guard mask.
         while (j < n && !inline_ok(p.code[j]) && p.code[j].guards == g) ++j;
@@ -300,9 +312,11 @@ struct BlockGen {
     }
     for (int32_t t : p.target_tiles) always_store[(size_t)t] = 1;
     // Guard conditions must be in memory unless loop-invariant.
-    for (const auto& G : p.guards)
-      if (G.cond >= 0 && (size_t)G.cond < always_store.size())
-        always_store[(size_t)G.cond] = 1;
+    if (use_guards_) {
+      for (const auto& G : p.guards)
+        if (G.cond >= 0 && (size_t)G.cond < always_store.size())
+          always_store[(size_t)G.cond] = 1;
+    }
     // The loop variable's tile: in memory when a call or the commit reads
     // it; fused runs compute it.
     if (p.iv >= 0) {
@@ -1706,8 +1720,8 @@ struct BlockGen {
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
     if (B > 0 && B < blk::kTile) tile_lanes = B;
-    fuse_commit = p.guards.empty() && runs.size() == 1 && runs[0].fused &&
-                  scatters_commute();
+    fuse_commit =
+        !use_guards_ && runs.size() == 1 && runs[0].fused && scatters_commute();
     fuse_chunk = fuse_commit && chunk && chunk_accs() <= chunk_acc_room();
     if (chunk && !fuse_chunk) fuse_commit = false;
     chunk_scatter = fuse_chunk && no_lane_fails();
@@ -2088,7 +2102,7 @@ struct BlockGen {
         inv[I.y] = b().load(Type::F64, tile_addr(I.y), 0, bank_tag);
       }
     }
-    if (!p.guards.empty()) {
+    if (use_guards_) {
       Value gok = e.ci32(0);
       for (size_t g = 0; g < p.guards.size(); ++g) {
         Value fin = e.ci32(1);
@@ -2200,7 +2214,7 @@ struct BlockGen {
         bcast_tile(p.shadow0 + k, -0.0, n);
       if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
     }
-    const bool use_guards = !p.guards.empty();
+    const bool use_guards = use_guards_;
     Value known = use_guards ? e.ci32(0) : Value{};
     Value holds = use_guards ? e.ci32(0) : Value{};
     for (size_t r = 0; r < runs.size(); ++r) {

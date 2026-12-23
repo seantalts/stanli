@@ -810,13 +810,18 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
     double* dst = out + off;
     if (m >= 4) {
       bool all_small_y = true;
+      bool all_both_big = true;
       for (int i = 0; i < m; ++i) {
         const double av = sa[i], bv = sb[i];
-        if (!(av > 0.0 && bv > 0.0 && av < kLbetaStirlingUseful &&
-              bv < kLbetaStirlingUseful)) {
+        if (all_small_y &&
+            !(av > 0.0 && bv > 0.0 && av < kLbetaStirlingUseful &&
+              bv < kLbetaStirlingUseful))
           all_small_y = false;
-          break;
-        }
+        if (all_both_big &&
+            !(av >= kLbetaStirlingUseful && bv >= kLbetaStirlingUseful &&
+              std::isfinite(av + bv)))
+          all_both_big = false;
+        if (!all_small_y && !all_both_big) break;
       }
       if (all_small_y) {
         alignas(64) double ab[kB], t1[kB], t2[kB], t3[kB];
@@ -827,10 +832,10 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
         for (int i = 0; i < m; ++i) dst[i] = (t1[i] + t2[i]) - t3[i];
         continue;
       }
-    }
-    if (k && m >= jit_tier1::kMinBlockN) {
-      call_jit(k->block_lbeta, sa, sb, dst, m);
-      continue;
+      if (all_both_big && k && m >= jit_tier1::kMinBlockN) {
+        call_jit(k->block_lbeta, sa, sb, dst, m);
+        continue;
+      }
     }
     for (int i = 0; i < m; ++i) {
       if (sa[i] < 0.0 || sb[i] < 0.0) {
