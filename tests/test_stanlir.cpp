@@ -11781,6 +11781,201 @@ void test_sroa_truncated_index() {
               checked > proved);
 }
 
+void test_local_short_lse_block() {
+  // Loop-local array[K] real (K=2, 5, 8) filled by an inner static For loop
+  // and reduced by log_sum_exp inside a rolled outer For loop with colliding
+  // indirect gathers/scatters. Verify:
+  //   1. pass_sroa_small_vectors eliminates the inner loop and LSE Reduce.
+  //   2. build_reverse_ad + lower_to_core lowers the outer loop to kForBlock.
+  //   3. Rewritten VM and JIT match unrewritten oracle bit-identically on
+  //      finite inputs (including colliding scatter indices).
+  //   4. Non-finite lanes (all -Inf, mixed -Inf/finite, +Inf, NaN) produce
+  //      exact values and zero adjoints (no NaN from (-Inf) - (-Inf)).
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  auto lse_bits = [](double v) {
+    uint64_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+  };
+  for (int64_t K : {int64_t{2}, int64_t{5}, int64_t{8}}) {
+    constexpr int64_t N = 73;  // full 64-lane tile + 9-lane tail
+    constexpr int64_t G1 = 5;
+    constexpr int64_t G2 = 7;
+    std::vector<double> idx1(N), idx2(N);
+    for (int64_t n = 0; n < N; ++n) {
+      idx1[(size_t)n] = (double)(n % G1);
+      idx2[(size_t)n] = (double)((n * 3) % G2);
+    }
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = (size_t)(G1 + G2);
+    const ValueId a = b.param(Type::vec(G1));
+    const ValueId c = b.param(Type::vec(G2));
+    const ValueId i1s = b.constant_vec(idx1);
+    const ValueId i2s = b.constant_vec(idx2);
+    const ValueId zvec = b.constant_vec(std::vector<double>((size_t)K, 0.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId n, const std::vector<ValueId>&) {
+          const ValueId g1 = b.cast(CastOp::ToI32, b.extract(i1s, {n}));
+          const ValueId g2 = b.cast(CastOp::ToI32, b.extract(i2s, {n}));
+          const ValueId av = b.extract(a, {g1});
+          const ValueId cv = b.extract(c, {g2});
+          const std::vector<ValueId> gamma = b.for_loop(
+              b.constant_i32(0), b.constant_i32((int32_t)(K - 1)), {zvec},
+              [&](ValueId k, const std::vector<ValueId>& cur) {
+                const ValueId kd = b.cast(CastOp::ToF64, k);
+                const ValueId w1 =
+                    b.binary(BinaryOp::Add, b.constant(0.1),
+                             b.binary(BinaryOp::Mul, kd, b.constant(0.07)));
+                const ValueId t =
+                    b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, av, w1),
+                             b.binary(BinaryOp::Sub, cv,
+                                      b.binary(BinaryOp::Mul, kd,
+                                               b.constant(0.13))));
+                return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
+              });
+          b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+          return std::vector<ValueId>{};
+        });
+
+    SroaProg after = p;
+    const std::string tag = "local_short_lse K=" + std::to_string(K);
+    expect_eq(tag + ": rewritten", pass_sroa_small_vectors(after.m, after.fn),
+              1);
+    VerifyError err;
+    expect_true(
+        tag + ": verifies (" + err.message + ")",
+        verify_function(after.m, FuncId{after.fn}, IrStage::High, &err));
+    int inner_fors = 0, lse_reduces = 0, block_fors = 0;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const Op op = after.m.op(oi);
+      if (op.kind == OpKind::For) {
+        if (op.law & kForBlock) ++block_fors;
+        for (OpId boi : after.m.region(op, 0).ops) {
+          const Op bop = after.m.op(boi);
+          if (bop.kind == OpKind::For) ++inner_fors;
+          if (bop.kind == OpKind::Reduce &&
+              (ReduceOp)bop.sub == ReduceOp::LogSumExp)
+            ++lse_reduces;
+        }
+      }
+    }
+    expect_eq(tag + ": inner For eliminated", inner_fors, 0);
+    expect_eq(tag + ": Reduce(LSE) eliminated", lse_reduces, 0);
+    expect_true(tag + ": outer marked kForBlock", block_fors >= 1);
+
+    auto oracle = sroa_run(p, false);
+    auto vm = sroa_run(after, false);
+    auto jit = sroa_run(after, true);
+    const uint32_t check_fn =
+        vm->ad.fwdbwd_fn != kNone ? vm->ad.fwdbwd_fn : vm->ad.fwd_fn;
+    int ad_block_fors = 0;
+    for (OpId oi : vm->m->region(vm->m->functions[check_fn].body).ops) {
+      const Op op = vm->m->op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++ad_block_fors;
+    }
+    expect_true(tag + ": lowered AD fn has kForBlock", ad_block_fors >= 1);
+
+    std::vector<double> x((size_t)(G1 + G2));
+    for (int64_t i = 0; i < G1; ++i) x[(size_t)i] = -0.7 + 0.35 * (double)i;
+    for (int64_t i = 0; i < G2; ++i)
+      x[(size_t)(G1 + i)] = 0.4 - 0.25 * (double)i;
+    const SroaOutcome want = sroa_eval(*oracle, x);
+    const SroaOutcome got_vm = sroa_eval(*vm, x);
+    const SroaOutcome got_jit = sroa_eval(*jit, x);
+    sroa_compare(tag + " finite vm", got_vm, want, 1e-12);
+    if (jit->native) {
+      expect_eq(tag + " jit lp bit-eq", lse_bits(got_jit.lp),
+                lse_bits(got_vm.lp));
+      for (size_t i = 0; i < x.size(); ++i)
+        expect_eq(tag + " jit grad[" + std::to_string(i) + "] bit-eq",
+                  lse_bits(got_jit.grad[i]), lse_bits(got_vm.grad[i]));
+    }
+  }
+
+  // Non-finite edge cases: all -Inf, mixed -Inf/finite, +Inf, NaN.
+  {
+    constexpr int64_t K = 5;
+    constexpr int64_t N = 12;
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = (size_t)K;
+    const ValueId th = b.param(Type::vec(K));
+    const ValueId zvec = b.constant_vec(std::vector<double>((size_t)K, 0.0));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId, const std::vector<ValueId>&) {
+          const std::vector<ValueId> gamma = b.for_loop(
+              b.constant_i32(0), b.constant_i32((int32_t)(K - 1)), {zvec},
+              [&](ValueId k, const std::vector<ValueId>& cur) {
+                return std::vector<ValueId>{
+                    b.insert(cur[0], {k}, b.extract(th, {k}))};
+              });
+          b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+          return std::vector<ValueId>{};
+        });
+    SroaProg after = p;
+    expect_eq("local_short_lse nf: rewritten",
+              pass_sroa_small_vectors(after.m, after.fn), 1);
+    auto vm = sroa_run(after, false);
+    auto jit = sroa_run(after, true);
+
+    const std::vector<std::pair<const char*, std::vector<double>>> cases = {
+        {"all_neginf", {-inf, -inf, -inf, -inf, -inf}},
+        {"mixed_neginf", {-inf, 0.5, -inf, 1.5, -inf}},
+        {"posinf", {0.0, inf, -1.0, 2.0, -inf}},
+        {"nan_first", {nan, 0.0, 1.0, 2.0, 3.0}},
+        {"nan_mid", {0.0, 1.0, nan, 2.0, 3.0}},
+    };
+    for (const auto& [name, x] : cases) {
+      const SroaOutcome got_vm = sroa_eval(*vm, x);
+      const SroaOutcome got_jit = sroa_eval(*jit, x);
+      const std::string tag = std::string("local_short_lse nf ") + name;
+      if (std::string(name) == "all_neginf") {
+        expect_eq(tag + " vm lp", got_vm.lp, -inf);
+        for (size_t i = 0; i < K; ++i)
+          expect_eq(tag + " vm grad0", got_vm.grad[i], 0.0);
+        if (jit->native) {
+          expect_eq(tag + " jit lp", got_jit.lp, -inf);
+          for (size_t i = 0; i < K; ++i)
+            expect_eq(tag + " jit grad0", got_jit.grad[i], 0.0);
+        }
+      } else if (std::string(name) == "mixed_neginf") {
+        const double want_lp = (double)N * std::log(std::exp(0.5) + std::exp(1.5));
+        expect_true(tag + " vm lp finite", std::isfinite(got_vm.lp));
+        expect_true(tag + " vm lp close", sroa_close(got_vm.lp, want_lp, 1e-12));
+        expect_eq(tag + " vm grad[0]", got_vm.grad[0], 0.0);
+        expect_eq(tag + " vm grad[2]", got_vm.grad[2], 0.0);
+        expect_eq(tag + " vm grad[4]", got_vm.grad[4], 0.0);
+        if (jit->native) {
+          expect_eq(tag + " jit lp bit-eq", lse_bits(got_jit.lp),
+                    lse_bits(got_vm.lp));
+          for (size_t i = 0; i < K; ++i)
+            expect_eq(tag + " jit grad bit-eq", lse_bits(got_jit.grad[i]),
+                      lse_bits(got_vm.grad[i]));
+        }
+      } else if (std::string(name) == "posinf") {
+        expect_eq(tag + " vm lp", got_vm.lp, inf);
+        for (size_t i = 0; i < K; ++i)
+          expect_eq(tag + " vm grad0", got_vm.grad[i], 0.0);
+        if (jit->native) {
+          expect_eq(tag + " jit lp", got_jit.lp, inf);
+          for (size_t i = 0; i < K; ++i)
+            expect_eq(tag + " jit grad0", got_jit.grad[i], 0.0);
+        }
+      } else {
+        expect_true(tag + " vm lp nan", std::isnan(got_vm.lp));
+        if (jit->native)
+          expect_true(tag + " jit lp nan", std::isnan(got_jit.lp));
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -11861,6 +12056,7 @@ int main() {
       {"sroa_escapes", test_sroa_escapes},
       {"remat_cmp_overwritten_vector", test_remat_cmp_overwritten_vector},
       {"sroa_truncated_index", test_sroa_truncated_index},
+      {"local_short_lse_block", test_local_short_lse_block},
       {"scalar_exp_log1p_jit_parity", test_scalar_exp_log1p_jit_parity},
   };
   for (const auto& c : cases) {

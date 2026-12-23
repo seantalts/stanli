@@ -846,7 +846,587 @@ class Rewrite {
   std::unordered_map<uint32_t, uint32_t> cold_sites_;
 };
 
+// Returns true when `op` is a single-argument log_sum_exp reduction.
+bool is_lse_reduce(const Module& m, const Op& op) {
+  if (op.kind == OpKind::Reduce && (ReduceOp)op.sub == ReduceOp::LogSumExp &&
+      op.n_in == 1 && op.n_out == 1)
+    return true;
+  if (op.kind == OpKind::CallKernel &&
+      (KernelCall)op.sub == KernelCall::Forward && op.n_in == 1 &&
+      op.n_out == 1 && op.n_regions == 0 && !(op.flags & kEffect) &&
+      m.site(op.site_id()).opcode == OP_LOG_SUM_EXP)
+    return true;
+  return false;
+}
+
+// Inline scalar log_sum_exp(elems[0..K-1]) matching short_lse_row order with
+// exact non-finite / all-(-Inf) safety: when m is non-finite (all -Inf, any
+// +Inf, or NaN in elem[0]), routes 0 adjoint through Select to a Select of
+// non-differentiable constants (-Inf, +Inf, or NaN) while keeping the dead
+// finite branch finite (exp(0) = 1, s = K) so neither forward nor reverse
+// ever produces NaN from (-Inf) - (-Inf) or 1/0.
+ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
+                              const vector<ValueId>& elems, Type out_type) {
+  const int64_t K = (int64_t)elems.size();
+  auto emit = [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins,
+                  Type t, uint32_t aux = 0, uint8_t law = 0,
+                  uint8_t flags = 0) {
+    const ValueId y = add_value(m, t);
+    out.push_back(add_op(m, kind, sub, ins, {y}, aux, law, flags));
+    return y;
+  };
+  auto cf64 = [&](double x) {
+    const auto [oi, y] = new_const(m, Type::scalar(), &x);
+    out.push_back(oi);
+    return y;
+  };
+  auto cbool = [&](bool x) {
+    const double d = x ? 1.0 : 0.0;
+    const auto [oi, y] = new_const(m, Type::scalar(Elem::I1), &d);
+    out.push_back(oi);
+    return y;
+  };
+  if (K == 1) return elems[0];
+  Type st = Type::scalar(Elem::F64);
+  st.flags = out_type.flags & kStaticVar;
+  ValueId mx = elems[0];
+  for (int64_t k = 1; k < K; ++k) {
+    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt, {elems[(size_t)k], mx},
+                            Type::scalar(Elem::I1));
+    mx = emit(OpKind::Select, 0, {gt, elems[(size_t)k], mx}, st);
+  }
+  const ValueId zero = cf64(0.0);
+  const ValueId m_diff = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx},
+                              Type::scalar());
+  const ValueId m_fin = emit(OpKind::Cmp, (uint16_t)CmpOp::Eq, {m_diff, zero},
+                             Type::scalar(Elem::I1));
+  const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
+  ValueId val_fin;
+  if (K == 2) {
+    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
+                            {elems[1], elems[0]}, Type::scalar(Elem::I1));
+    const ValueId other = emit(OpKind::Select, 0, {gt, elems[0], elems[1]}, st);
+    const ValueId d_raw =
+        emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {other, m_safe}, st);
+    const ValueId d = emit(OpKind::Select, 0, {m_fin, d_raw, zero}, st);
+    const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
+    const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {e}, st);
+    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
+  } else {
+    ValueId sum;
+    for (int64_t k = 0; k < K; ++k) {
+      const ValueId d_raw = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
+                                 {elems[(size_t)k], m_safe}, st);
+      const ValueId d = emit(OpKind::Select, 0, {m_fin, d_raw, zero}, st);
+      const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
+      sum = k == 0 ? e
+                   : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e}, st);
+    }
+    const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, st);
+    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
+  }
+  ValueId any_nan = cbool(false);
+  for (int64_t k = 0; k < K; ++k) {
+    const ValueId is_n = emit(OpKind::Cmp, (uint16_t)CmpOp::Ne,
+                              {elems[(size_t)k], elems[(size_t)k]},
+                              Type::scalar(Elem::I1));
+    any_nan = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {any_nan, is_n},
+                   Type::scalar(Elem::I1));
+  }
+  const ValueId pos_inf = cf64(std::numeric_limits<double>::infinity());
+  const ValueId neg_inf = cf64(-std::numeric_limits<double>::infinity());
+  const ValueId qnan = cf64(std::numeric_limits<double>::quiet_NaN());
+  const ValueId m_pos = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt, {mx, zero},
+                             Type::scalar(Elem::I1));
+  const ValueId inf_sel =
+      emit(OpKind::Select, 0, {m_pos, pos_inf, neg_inf}, Type::scalar());
+  const ValueId nf = emit(OpKind::Select, 0, {any_nan, qnan, inf_sel},
+                          Type::scalar());
+  return emit(OpKind::Select, 0, {m_fin, val_fin, nf}, st);
+}
+
+// Checks whether `idx` equals `k_iv` (0-based) or `k_iv - 1` (1-based).
+bool matches_inner_iv(const Module& m, const FnInfo& I, ValueId idx,
+                      ValueId k_iv, int64_t base_lo) {
+  if (base_lo == 0 && idx == k_iv) return true;
+  if (base_lo == 1) {
+    const OpId d = I.def(idx);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    double c = 0.0;
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::ISub &&
+        m.in(op, 0) == k_iv && const_scalar(m, I, m.in(op, 1), &c) && c == 1.0)
+      return true;
+  }
+  return false;
+}
+
+// Whether an inner For body has only ops that can safely unroll and run inside
+// a forward kForBlock loop (no nested loops, no stateful kernels, no Print/Rng).
+bool local_inner_body_ok(const Module& m, RegionId r, int depth = 0) {
+  if (depth > 8) return false;
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (pass_detail::is_loop(op.kind) || op.kind == OpKind::Print ||
+        op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
+        op.kind == OpKind::CallKernel || op.kind == OpKind::TargetAdd)
+      return false;
+    if (op.kind == OpKind::If) {
+      for (int k = 0; k < op.n_regions; ++k)
+        if (!local_inner_body_ok(m, op.region_id(k), depth + 1)) return false;
+      continue;
+    }
+    for (int k = 0; k < op.n_out; ++k)
+      if (m.type(m.out(op, k)).size() != 1 && op.kind != OpKind::Insert)
+        return false;
+  }
+  return true;
+}
+
+struct LocalShortLseMatch {
+  OpId outer;
+  OpId inner;
+  int64_t lo = 0;
+  int64_t hi = 0;
+  int64_t K = 0;
+  int drop_outer_slot = -1;  // dead carried slot overwritten by inner, or -1
+  std::vector<uint32_t> web;
+  int lse_users = 0;
+};
+
+std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
+                                                       const FnInfo& I) {
+  for (OpId outer_oi : I.ops) {
+    const Op outer = m.op(outer_oi);
+    if (outer.kind != OpKind::For || outer.n_regions != 1 ||
+        (outer.law & (kForReverse | kForBlock | kForChunkReduce)) ||
+        I.in_pullback[I.op_region[outer_oi.v].v])
+      continue;
+    const RegionId outer_body = outer.region_id(0);
+    const Region& obr = m.region(outer_body);
+    if (obr.ops.empty() || m.op(obr.ops.back()).kind != OpKind::Yield) continue;
+    for (OpId inner_oi : obr.ops) {
+      const Op inner = m.op(inner_oi);
+      if (inner.kind != OpKind::For || inner.n_regions != 1 ||
+          inner.n_out != 1 || inner.n_in != 3 || inner.law != 0)
+        continue;
+      double dlo = 0.0, dhi = 0.0;
+      if (!const_scalar(m, I, m.in(inner, 0), &dlo) ||
+          !const_scalar(m, I, m.in(inner, 1), &dhi))
+        continue;
+      if (dlo != std::trunc(dlo) || dhi != std::trunc(dhi)) continue;
+      const int64_t lo = (int64_t)dlo, hi = (int64_t)dhi;
+      const int64_t K = hi - lo + 1;
+      if ((lo != 0 && lo != 1) || K < 1 || K > kShortLogSumExp) continue;
+      const ValueId inner_out = m.out(inner, 0);
+      const Type& vt = m.type(inner_out);
+      if (vt.elem != Elem::F64 || vt.rank != 1 || vt.size() != K) continue;
+      const RegionId inner_body = inner.region_id(0);
+      const Region& ibr = m.region(inner_body);
+      if (ibr.args.size() != 2 || ibr.ops.size() < 2 ||
+          ibr.ops.size() > 64)
+        continue;
+      const Op yop = m.op(ibr.ops.back());
+      if (yop.kind != OpKind::Yield || yop.n_in != 1) continue;
+      const ValueId k_iv = ibr.args[0], cur_vec = ibr.args[1];
+      const ValueId res_vec = m.in(yop, 0);
+      const OpId res_def = I.def(res_vec);
+      if (!res_def.valid() || I.op_region[res_def.v] != inner_body) continue;
+      const Op ins_op = m.op(res_def);
+      if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
+          (ins_op.law & (kInsertRun | kInsertSaveOld)) ||
+          m.in(ins_op, 0) != cur_vec ||
+          !matches_inner_iv(m, I, m.in(ins_op, 1), k_iv, lo) ||
+          len(m, m.in(ins_op, 2)) != 1)
+        continue;
+      // cur_vec must only be used as operand 0 of that single Insert.
+      if (I.users[cur_vec.v].size() != 1) continue;
+      if (!local_inner_body_ok(m, inner_body)) continue;
+
+      // Check whether inner.init is a dead carried slot of outer that can be
+      // dropped completely (as in normal_mixture_k's `array[K] real ps`).
+      int drop_slot = -1;
+      const ValueId init_v = m.in(inner, 2);
+      for (int s = 0; s < outer.n_out; ++s) {
+        if (obr.args[(size_t)s + 1] == init_v &&
+            I.users[init_v.v].size() == 1 &&
+            I.n_uses(m.out(outer, s)) == 0) {
+          drop_slot = s;
+          break;
+        }
+      }
+
+      // Collect elementwise descendants of inner_out inside outer_body;
+      // every leaf consumer must be either a LogSumExp reduction or the
+      // outer Yield of drop_slot.
+      std::unordered_set<uint32_t> web_set;
+      vector<uint32_t> web_ord;
+      vector<ValueId> work{inner_out};
+      web_set.insert(inner_out.v);
+      bool ok = true;
+      int lse_users = 0;
+      while (!work.empty() && ok) {
+        const ValueId v = work.back();
+        work.pop_back();
+        for (const auto& [ui, k] : I.users[v.v]) {
+          if (I.op_region[ui.v] != outer_body) {
+            ok = false;
+            break;
+          }
+          const Op u = m.op(ui);
+          if (is_lse_reduce(m, u)) {
+            ++lse_users;
+            continue;
+          }
+          if (u.kind == OpKind::Yield && drop_slot >= 0 && k == drop_slot) {
+            continue;
+          }
+          if (u.kind == OpKind::Copy && u.n_in == 1 && u.n_out == 1 &&
+              len(m, m.out(u, 0)) == K) {
+            const ValueId ov = m.out(u, 0);
+            if (web_set.insert(ov.v).second) {
+              web_ord.push_back(ov.v);
+              work.push_back(ov);
+            }
+            continue;
+          }
+          if (elementwise_kind(u.kind) && u.n_out == 1 &&
+              len(m, m.out(u, 0)) == K) {
+            bool all_ok = true;
+            for (int j = 0; j < u.n_in; ++j) {
+              const int64_t l = len(m, m.in(u, j));
+              if (l != 1 && l != K) all_ok = false;
+              if (l == K && !web_set.count(m.in(u, j).v)) {
+                // Allow invariant/outer length-K vectors (like log(theta))
+                // to be extracted at constant indices 0..K-1.
+                const RegionId dr = I.def_region[m.in(u, j).v];
+                if (dr.valid() && dr == outer_body) all_ok = false;
+              }
+            }
+            if (!all_ok) {
+              ok = false;
+              break;
+            }
+            const ValueId ov = m.out(u, 0);
+            if (web_set.insert(ov.v).second) {
+              web_ord.push_back(ov.v);
+              work.push_back(ov);
+            }
+            continue;
+          }
+          ok = false;
+          break;
+        }
+      }
+      if (!ok || lse_users == 0) continue;
+      // If drop_slot is set, make sure outer's yield actually yields a web
+      // member or init_v at drop_slot.
+      if (drop_slot >= 0) {
+        const Op oy = m.op(obr.ops.back());
+        const ValueId yv = m.in(oy, drop_slot);
+        if (!web_set.count(yv.v) && yv != init_v) drop_slot = -1;
+      }
+      LocalShortLseMatch hit;
+      hit.outer = outer_oi;
+      hit.inner = inner_oi;
+      hit.lo = lo;
+      hit.hi = hi;
+      hit.K = K;
+      hit.drop_outer_slot = drop_slot;
+      hit.web = std::move(web_ord);
+      hit.lse_users = lse_users;
+      return hit;
+    }
+  }
+  return std::nullopt;
+}
+
+int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
+                                const PassOptions& opt) {
+  int done = 0;
+  std::unordered_set<uint32_t> rewritten_outers;
+  for (int round = 0; round < 32; ++round) {
+    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const auto match = find_local_short_lse(m, I);
+    if (!match) break;
+    const LocalShortLseMatch& hit = *match;
+    const Op outer = m.op(hit.outer);
+    const Op inner = m.op(hit.inner);
+    const RegionId outer_body = outer.region_id(0);
+    const RegionId inner_body = inner.region_id(0);
+    const Region ibr = m.region(inner_body);
+    const ValueId k_iv = ibr.args[0];
+    const Op yop = m.op(ibr.ops.back());
+    const Op ins_op = m.op(I.def(m.in(yop, 0)));
+    const OpId ins_oi = I.def(m.in(yop, 0));
+    const ValueId elem_val = m.in(ins_op, 2);
+    const ValueId inner_out = m.out(inner, 0);
+
+    std::unordered_map<uint32_t, vector<ValueId>> sc;
+    std::unordered_set<uint32_t> web_set(hit.web.begin(), hit.web.end());
+    web_set.insert(inner_out.v);
+    Remap rm;
+
+    auto extract_elems = [&](vector<OpId>& out, ValueId v) -> vector<ValueId> {
+      if (auto it = sc.find(v.v); it != sc.end()) return it->second;
+      vector<ValueId> e;
+      Type st = Type::scalar(m.type(v).elem);
+      st.flags = m.type(v).flags & kStaticVar;
+      for (int64_t k = 0; k < hit.K; ++k) {
+        const double dk = (double)k;
+        const auto [ci, cv] = new_const(m, Type::scalar(Elem::I32), &dk);
+        out.push_back(ci);
+        const ValueId ev = add_value(m, st);
+        out.push_back(add_op(m, OpKind::Extract, 0, {v, cv}, {ev}));
+        e.push_back(ev);
+      }
+      return e;
+    };
+
+    const vector<OpId> old_ops = m.region(outer_body).ops;
+    vector<OpId> new_ops;
+    for (OpId oi : old_ops) {
+      if (oi == hit.inner) {
+        // Unroll inner loop body for k = lo..hi directly into outer_body.
+        vector<ValueId> elems((size_t)hit.K);
+        for (int64_t t = hit.lo; t <= hit.hi; ++t) {
+          const double dt = (double)t;
+          const auto [ci, k_const] =
+              new_const(m, m.type(k_iv), &dt);
+          new_ops.push_back(ci);
+          std::unordered_map<uint32_t, ValueId> vmap;
+          vmap[k_iv.v] = k_const;
+          for (size_t j = 0; j + 1 < ibr.ops.size(); ++j) {
+            const OpId boi = ibr.ops[j];
+            if (boi == ins_oi) continue;
+            new_ops.push_back(pass_detail::clone_op(m, boi, vmap));
+          }
+          const auto it = vmap.find(elem_val.v);
+          elems[(size_t)(t - hit.lo)] =
+              it != vmap.end() ? it->second : elem_val;
+        }
+        sc[inner_out.v] = std::move(elems);
+        continue;
+      }
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Copy && op.n_out == 1 &&
+          web_set.count(m.out(op, 0).v)) {
+        sc[m.out(op, 0).v] = extract_elems(new_ops, m.in(op, 0));
+        continue;
+      }
+      if (elementwise_kind(op.kind) && op.n_out == 1 &&
+          web_set.count(m.out(op, 0).v)) {
+        const ValueId y = m.out(op, 0);
+        Type st = Type::scalar(m.type(y).elem);
+        st.flags = m.type(y).flags & kStaticVar;
+        vector<vector<ValueId>> opnd;
+        for (int j = 0; j < op.n_in; ++j) {
+          const ValueId v = m.in(op, j);
+          opnd.push_back(len(m, v) == 1
+                             ? vector<ValueId>((size_t)hit.K, v)
+                             : extract_elems(new_ops, v));
+        }
+        vector<ValueId> e;
+        for (int64_t k = 0; k < hit.K; ++k) {
+          vector<ValueId> ins;
+          for (int j = 0; j < op.n_in; ++j)
+            ins.push_back(opnd[(size_t)j][(size_t)k]);
+          const ValueId yk = add_value(m, st);
+          new_ops.push_back(add_op(m, op.kind, op.sub, ins, {yk}, op.aux,
+                                   op.law, op.flags));
+          e.push_back(yk);
+        }
+        sc[y.v] = std::move(e);
+        continue;
+      }
+      if (is_lse_reduce(m, op) && web_set.count(m.in(op, 0).v)) {
+        const ValueId lse_val = emit_inline_short_lse(
+            m, new_ops, sc.at(m.in(op, 0).v), m.type(m.out(op, 0)));
+        rm.set(m.out(op, 0), lse_val);
+        continue;
+      }
+      if (op.kind == OpKind::Yield && hit.drop_outer_slot >= 0) {
+        vector<ValueId> ins = ins_of(m, op);
+        ins.erase(ins.begin() + hit.drop_outer_slot);
+        set_ins(m, oi, ins);
+        new_ops.push_back(oi);
+        continue;
+      }
+      new_ops.push_back(oi);
+    }
+    m.region(outer_body).ops = std::move(new_ops);
+    if (hit.drop_outer_slot >= 0) {
+      vector<ValueId> ins = ins_of(m, m.op(hit.outer));
+      ins.erase(ins.begin() + 2 + hit.drop_outer_slot);
+      set_ins(m, hit.outer, ins);
+      vector<ValueId> outs = outs_of(m, m.op(hit.outer));
+      outs.erase(outs.begin() + hit.drop_outer_slot);
+      set_outs(m, hit.outer, outs);
+      vector<ValueId>& args = m.region(outer_body).args;
+      args.erase(args.begin() + 1 + hit.drop_outer_slot);
+    }
+    pass_detail::apply_remap(m, fn_idx, rm);
+    rewritten_outers.insert(hit.outer.v);
+    ++done;
+  }
+  if (done > 0) {
+    // Hoist loop-invariant constant-index Extracts (e.g. log(theta)[k],
+    // mu[k], sigma[k]) out of rewritten outer For loops BEFORE LICM so LICM
+    // can also hoist dependent ops/checks (log(sigma[k]), Reject ifs) and
+    // reverse AD gives each element a scalar shadow cell (AdjAccum::Whole)
+    // instead of a compensated AdjAccum::Index scatter, unlocking
+    // kForBlock + kForChunkReduce.
+    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    Remap log_rm;
+    for (OpId li : I.ops) {
+      if (!rewritten_outers.count(li.v)) continue;
+      const Op loop = m.op(li);
+      if (loop.kind != OpKind::For || loop.n_regions != 1 ||
+          (loop.law & kForReverse) || loop.n_out != 0)
+        continue;
+      const RegionId body = loop.region_id(0);
+      const RegionId parent = I.op_region[li.v];
+      vector<OpId> hoisted;
+      vector<OpId> kept;
+      for (OpId boi : m.region(body).ops) {
+        const Op bop = m.op(boi);
+        double c = 0.0;
+        if (bop.kind == OpKind::Extract && bop.n_in == 2 && bop.n_out == 1 &&
+            !(bop.flags & kMayThrow) &&
+            len(m, bop.n_out ? m.out(bop, 0) : ValueId{}) == 1 &&
+            len(m, m.in(bop, 1)) == 1 && const_scalar(m, I, m.in(bop, 1), &c) &&
+            c == std::trunc(c) && c >= 0 &&
+            c < (double)len(m, m.in(bop, 0)) &&
+            I.def_region[m.in(bop, 0).v].valid() &&
+            !I.within(I.def_region[m.in(bop, 0).v], body)) {
+          const ValueId idx = m.in(bop, 1);
+          if (!I.def_region[idx.v].valid() ||
+              I.within(I.def_region[idx.v], body)) {
+            const auto [ci, cv] = new_const(m, m.type(idx), &c);
+            hoisted.push_back(ci);
+            set_ins(m, boi, {m.in(bop, 0), cv});
+          }
+          hoisted.push_back(boi);
+        } else {
+          kept.push_back(boi);
+        }
+      }
+      if (!hoisted.empty()) {
+        m.region(body).ops = std::move(kept);
+        vector<OpId>& pops = m.region(parent).ops;
+        const auto it = std::find(pops.begin(), pops.end(), li);
+        pops.insert(it, hoisted.begin(), hoisted.end());
+      }
+      // Hoist Unary(Log, Extract(base, idx)) out of rewritten loops when base
+      // is a loop-invariant simplex-constrained vector whose length is much
+      // smaller than the loop's trip count (e.g. ldaK5's log(theta[doc[n], k])
+      // and log(phi[k, w[n]])). This cuts 2*K*N log+div calls down to len(base)
+      // log+div calls while keeping Extract/AdjAccum::Index trip-ordered inside
+      // the 64-lane kForBlock loop.
+      int64_t llo = 0, lhi = -1;
+      const int64_t trips = pass_detail::for_bounds(m, I, loop, &llo, &lhi) &&
+                                    lhi >= llo
+                                ? (lhi - llo + 1)
+                                : -1;
+      std::unordered_map<uint32_t, ValueId> log_cache;
+      vector<OpId> pre_logs;
+      vector<OpId> kept2;
+      const auto is_simplex_def = [&](ValueId base) {
+        const OpId d = I.def(base);
+        if (!d.valid()) return false;
+        const Op dop = m.op(d);
+        return dop.kind == OpKind::CallKernel &&
+               (KernelCall)dop.sub == KernelCall::Forward &&
+               m.site(dop.site_id()).opcode == OP_CONSTRAIN_SIMPLEX;
+      };
+      std::unordered_map<uint32_t, std::pair<OpId, size_t>> body_ext;
+      std::unordered_set<uint32_t> dead_ext;
+      const auto& bops = m.region(body).ops;
+      for (size_t bi = 0; bi < bops.size(); ++bi) {
+        const Op bop = m.op(bops[bi]);
+        if (bop.kind == OpKind::Extract && bop.n_in == 2 && bop.n_out == 1)
+          body_ext[m.out(bop, 0).v] = {bops[bi], bi};
+      }
+      for (size_t bi = 0; bi < bops.size(); ++bi) {
+        const OpId boi = bops[bi];
+        const Op bop = m.op(boi);
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log &&
+            bop.n_in == 1 && bop.n_out == 1 && !(bop.flags & kMayThrow) &&
+            len(m, m.out(bop, 0)) == 1) {
+          const ValueId ev = m.in(bop, 0);
+          const auto eit = body_ext.find(ev.v);
+          if (eit != body_ext.end()) {
+            const Op eop = m.op(eit->second.first);
+            const size_t ebi = eit->second.second;
+            const ValueId base = m.in(eop, 0);
+            const int64_t blen = len(m, base);
+            if (blen > 1 && is_simplex_def(base) && trips >= blen * 2 &&
+                I.def_region[base.v].valid() &&
+                !I.within(I.def_region[base.v], body)) {
+              ValueId lbase;
+              auto cit = log_cache.find(base.v);
+              if (cit == log_cache.end()) {
+                lbase = add_value(m, m.type(base));
+                pre_logs.push_back(add_op(m, OpKind::Unary,
+                                          (uint16_t)UnaryOp::Log, {base},
+                                          {lbase}));
+                log_cache[base.v] = lbase;
+              } else {
+                lbase = cit->second;
+              }
+              const ValueId lv = add_value(m, m.type(m.out(bop, 0)));
+              kept2.push_back(add_op(m, OpKind::Extract, 0,
+                                     {lbase, m.in(eop, 1)}, {lv}, eop.aux,
+                                     eop.law, eop.flags));
+              log_rm.set(m.out(bop, 0), lv);
+              // Safe to drop the original Extract when Log was its sole user
+              // and no intervening op between eop and bop has effects or may
+              // throw (preserving exact exception ordering and bounds checks).
+              bool can_drop = I.n_uses(ev) == 1 && ebi < bi;
+              if (can_drop && (eop.flags & (kEffect | kMayThrow))) {
+                for (size_t j = ebi + 1; j < bi; ++j) {
+                  if (m.op(bops[j]).flags & (kEffect | kMayThrow)) {
+                    can_drop = false;
+                    break;
+                  }
+                }
+              }
+              if (can_drop) dead_ext.insert(eit->second.first.v);
+              continue;
+            }
+          }
+        }
+        kept2.push_back(boi);
+      }
+      if (!pre_logs.empty()) {
+        if (!dead_ext.empty()) {
+          vector<OpId> filtered;
+          filtered.reserve(kept2.size());
+          for (OpId boi : kept2)
+            if (!dead_ext.count(boi.v)) filtered.push_back(boi);
+          kept2 = std::move(filtered);
+        }
+        m.region(body).ops = std::move(kept2);
+        vector<OpId>& pops = m.region(parent).ops;
+        const auto it = std::find(pops.begin(), pops.end(), li);
+        pops.insert(it, pre_logs.begin(), pre_logs.end());
+      }
+    }
+    pass_detail::apply_remap(m, fn_idx, log_rm);
+    pass_const_fold_and_licm(m, fn_idx, opt);
+    if (opt.cse) pass_cse(m, fn_idx, opt);
+    pass_dce_and_cleanup(m, fn_idx);
+    pass_detail::mark_block_loops(m, fn_idx);
+  }
+  return done;
+}
+
 }  // namespace
+
+int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
+                                            const PassOptions& opt) {
+  return lower_local_short_lse_loops(m, fn_idx, opt);
+}
 
 int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
                             const PassOptions& opt) {
@@ -881,11 +1461,13 @@ int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
     pass_detail::apply_remap(m, fn_idx, rm);
     ++done;
   }
-  if (done == 0) return 0;
-  vector<OpId>& top = m.region(m.functions[fn_idx].body).ops;
-  top.insert(top.begin(), guard_ops.begin(), guard_ops.end());
-  if (opt.cse) pass_cse(m, fn_idx, opt);
-  pass_dce_and_cleanup(m, fn_idx);
+  if (done > 0) {
+    vector<OpId>& top = m.region(m.functions[fn_idx].body).ops;
+    top.insert(top.begin(), guard_ops.begin(), guard_ops.end());
+    if (opt.cse) pass_cse(m, fn_idx, opt);
+    pass_dce_and_cleanup(m, fn_idx);
+  }
+  done += lower_local_short_lse_loops(m, fn_idx, opt);
   return done;
 }
 

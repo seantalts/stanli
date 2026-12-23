@@ -138,6 +138,11 @@ class ModelPipeline {
     // Before the GLM fusion, which then sees the whole-container ops of a
     // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
     // compiler vectorized.
+    // Lower loop-local short-K log_sum_exp loops (e.g. ldaK5) into scalar
+    // 64-lane kForBlock loops before vectorize_for_interp turns them into
+    // multi-pass OP_GATHER + Concat + OP_REDUCE_ROWS.
+    if (pass_detail_lower_local_short_lse_loops(m_, fn_, opt_) > 0)
+      stage("local_short_lse_pre_vec");
     if (passes_.vectorize_for_interp) {
       pass_vectorize_for_interp(m_, fn_, nullptr, opt_.block_loops);
       stage("vectorize_for_interp");
