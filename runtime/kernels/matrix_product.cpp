@@ -653,23 +653,6 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
       dense_blas::buffers_overlap(O_ptr, ra * cb, A_ptr, ra * ca);
   const bool overlap_b =
       dense_blas::buffers_overlap(O_ptr, ra * cb, B_ptr, ca * cb);
-  if (cb == 1 && ra > 0 && ca > 0 &&
-      ra + ca + 1 < EIGEN_GEMM_TO_COEFFBASED_THRESHOLD && !overlap_a &&
-      !overlap_b) {
-    // Column-major matrix-vector product (A * b): unit-stride inner loop,
-    // skips Eigen's generic_product_impl overhead below
-    // EIGEN_GEMM_TO_COEFFBASED_THRESHOLD (above it, jit_veclift_linalg's
-    // gemm_takes matches Eigen's gemv bit-for-bit).
-    const double b0 = B_ptr[0];
-    const double* __restrict a0 = A_ptr;
-    for (int64_t i = 0; i < ra; ++i) O_ptr[i] = a0[i] * b0;
-    for (int64_t k = 1; k < ca; ++k) {
-      const double bk = B_ptr[k];
-      const double* __restrict ak = A_ptr + k * ra;
-      for (int64_t i = 0; i < ra; ++i) O_ptr[i] += ak[i] * bk;
-    }
-    return;
-  }
   CMapM A(A_ptr, ra, ca);
   CMapM B(B_ptr, ca, cb);
   if (!overlap_a && !overlap_b) {
