@@ -1915,6 +1915,60 @@ void check_concurrent_lgamma_factorial() {
                 ok[(size_t)t] != 0);
 }
 
+void check_bernoulli_fused_tightening() {
+  // Exercises single-pass fused Bernoulli-logit GLM (K=1..4, no gathers, no a)
+  // for both P==1 and P>1, keep_d==false (data X/y, scalar/data base) and
+  // keep_d==true (param base_vec / X), plus |yt| > 20 and non-finite fallback.
+  for (int64_t chunks : {int64_t{1}, int64_t{3}}) {
+    ChunkScope force(ChunkLayer::Row, chunks);
+    chunked = chunks > 1;
+    for (int64_t K : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}) {
+      for (int64_t N : {int64_t{1}, int64_t{7}, int64_t{255}, int64_t{256},
+                        int64_t{257}, int64_t{513}, int64_t{1000}}) {
+        for (int base_vec = 0; base_vec <= 1; ++base_vec) {
+          Case c = base_case("bern_fused P" + std::to_string(chunks) + " K" +
+                                 std::to_string(K) + " N" + std::to_string(N) +
+                                 (base_vec ? " bv" : " bs"),
+                             GlmFamily::BernoulliLogit);
+          c.gathers = 0;
+          c.has_a = false;
+          c.K = K;
+          c.N = N;
+          c.base_vec = base_vec != 0;
+          check(c);
+        }
+      }
+      // keep_d == true cases (active base_vec / active X).
+      {
+        Case c = base_case("bern_fused P" + std::to_string(chunks) + " K" +
+                               std::to_string(K) + " active_base",
+                           GlmFamily::BernoulliLogit);
+        c.gathers = 0;
+        c.has_a = false;
+        c.K = K;
+        c.N = 513;
+        c.base_vec = true;
+        c.base_param = true;
+        check(c);
+      }
+      // Large |yt| > 20 fallback to stan_element.
+      {
+        Case c = base_case("bern_fused P" + std::to_string(chunks) + " K" +
+                               std::to_string(K) + " large_yt",
+                           GlmFamily::BernoulliLogit);
+        c.gathers = 0;
+        c.has_a = false;
+        c.K = K;
+        c.N = 263;
+        c.base_vec = false;
+        c.scale = 15.0;
+        check(c);
+      }
+    }
+    chunked = false;
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1926,6 +1980,7 @@ int main() {
                         GlmFamily::NormalId, GlmFamily::NegBinomial2Log})
     sorted_cases(fam);
   check_chunked();
+  check_bernoulli_fused_tightening();
   check_team_bits();
   check_concurrent_lgamma_factorial();
   check_env();

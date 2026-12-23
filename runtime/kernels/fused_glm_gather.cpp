@@ -791,6 +791,278 @@ BernoulliBlockFn bernoulli_block_for(int64_t cols) {
       return bernoulli_block<4>;
   }
 }
+
+// K == 1 Bernoulli block with Inner8 accumulation order (exact parity with
+// Inner8::add). Returns false, leaving sums untouched, if any |yt| > 20 or NaN.
+bool bernoulli_block_k1(const double* yt, const double* sign, double* lp,
+                        double* d, int64_t m, const double* x0,
+                        int64_t inner8_end, Redux4& lps, Redux4& ds,
+                        Inner8& col1) {
+  if (fglm::exp_pass<true>(yt, d, m) != 0) {
+    int64_t i = 0;
+    for (; i + 2 <= m; i += 2) {
+      float64x2_t l, dv;
+      fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i),
+                      l, dv);
+      vst1q_f64(lp + i, l);
+      vst1q_f64(d + i, dv);
+    }
+    for (; i < m; ++i)
+      fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
+    return false;
+  }
+  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
+  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
+  float64x2_t p0 = vld1q_f64(col1.p[0]), p1 = vld1q_f64(col1.p[1]),
+              p2 = vld1q_f64(col1.p[2]), p3 = vld1q_f64(col1.p[3]);
+  const auto pair = [&](int64_t i, float64x2_t& l, float64x2_t& dv) {
+    fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i), l,
+                    dv);
+    vst1q_f64(lp + i, l);
+    vst1q_f64(d + i, dv);
+  };
+  int64_t i = 0;
+  for (; i + 8 <= inner8_end; i += 8) {
+    float64x2_t l0, d0, l1, d1, l2, d2, l3, d3;
+    pair(i, l0, d0);
+    pair(i + 2, l1, d1);
+    pair(i + 4, l2, d2);
+    pair(i + 6, l3, d3);
+    p0 = vfmaq_f64(p0, vld1q_f64(x0 + i), d0);
+    p1 = vfmaq_f64(p1, vld1q_f64(x0 + i + 2), d1);
+    p2 = vfmaq_f64(p2, vld1q_f64(x0 + i + 4), d2);
+    p3 = vfmaq_f64(p3, vld1q_f64(x0 + i + 6), d3);
+    la01 = vaddq_f64(vaddq_f64(la01, l0), l2);
+    la23 = vaddq_f64(vaddq_f64(la23, l1), l3);
+    da01 = vaddq_f64(vaddq_f64(da01, d0), d2);
+    da23 = vaddq_f64(vaddq_f64(da23, d1), d3);
+  }
+  for (; i + 4 <= m; i += 4) {
+    float64x2_t l0, d0, l1, d1;
+    pair(i, l0, d0);
+    pair(i + 2, l1, d1);
+    la01 = vaddq_f64(la01, l0);
+    la23 = vaddq_f64(la23, l1);
+    da01 = vaddq_f64(da01, d0);
+    da23 = vaddq_f64(da23, d1);
+  }
+  for (; i < m; ++i) fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
+  vst1q_f64(lps.a, la01);
+  vst1q_f64(lps.a + 2, la23);
+  vst1q_f64(ds.a, da01);
+  vst1q_f64(ds.a + 2, da23);
+  vst1q_f64(col1.p[0], p0);
+  vst1q_f64(col1.p[1], p1);
+  vst1q_f64(col1.p[2], p2);
+  vst1q_f64(col1.p[3], p3);
+  return true;
+}
+
+// Single-pass fused NEON Bernoulli-logit block for K == 1 (no gathers or a):
+// computes sign, eta = x0 * beta0, yt = sign * (eta + base), exp(-|yt|), lp,
+// d, Redux4 and Inner8 in one streaming loop. Skips storing lp/d when
+// write_out is false. Restores sums and returns false if any |yt| > 20 or NaN.
+template <bool BetaSums, bool WriteOut, bool VecBase>
+bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
+                              const double* base, double* lp, double* d,
+                              int64_t m, int64_t inner8_end, Redux4& lps,
+                              Redux4& ds, Inner8& col1) {
+  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+  const float64x2_t b0 = vdupq_n_f64(beta0);
+  const float64x2_t al_s = vdupq_n_f64(base[0]);
+  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+
+  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
+  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
+  float64x2_t p0, p1, p2, p3;
+  if constexpr (BetaSums) {
+    p0 = vld1q_f64(col1.p[0]);
+    p1 = vld1q_f64(col1.p[1]);
+    p2 = vld1q_f64(col1.p[2]);
+    p3 = vld1q_f64(col1.p[3]);
+  }
+  // Two compact loops keep register pressure below 32 NEON regs (0 spills):
+  // phase 1 computes yt = sign * (x0 * beta0 + alpha) and u = exp(-|yt|) in
+  // registers -> L1 u_buf/yt_buf (zero stores to lp/d/sc.d when !WriteOut);
+  // phase 2 computes lp, d, Redux4, and Inner8.
+  alignas(64) double yt_buf[kBlock];
+  alignas(64) double u_buf[kBlock];
+  alignas(64) double sg_buf[kBlock];
+  int64_t i = 0;
+  for (; i + 2 <= m; i += 2) {
+    const float64x2_t sg = vsubq_f64(
+        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
+    const float64x2_t xv = vld1q_f64(x0 + i);
+    const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
+    const float64x2_t yt = vmulq_f64(sg, vaddq_f64(vmulq_f64(xv, b0), alv));
+    const float64x2_t av = vabsq_f64(yt);
+    const uint64x2_t in = vcleq_f64(av, cut);
+    all_in = vandq_u64(all_in, in);
+    const float64x2_t ac = vbslq_f64(in, av, cut);
+    vst1q_f64(sg_buf + i, sg);
+    vst1q_f64(yt_buf + i, yt);
+    vst1q_f64(u_buf + i, fglm::exp_neg_upto_20_neon(ac));
+  }
+  for (; i < m; ++i) {
+    const double sg = 2.0 * y[i] - 1.0;
+    const double alv = VecBase ? base[i] : base[0];
+    const double yt = sg * (x0[i] * beta0 + alv);
+    if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
+    sg_buf[i] = sg;
+    yt_buf[i] = yt;
+    u_buf[i] = fglm::exp_neg_upto_20_tab(std::fabs(yt));
+  }
+  if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
+    return false;
+  auto lp_d_pair = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
+    fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
+                    vld1q_f64(sg_buf + j), lv, dv);
+    if constexpr (WriteOut) {
+      vst1q_f64(lp + j, lv);
+      vst1q_f64(d + j, dv);
+    }
+  };
+  i = 0;
+  for (; i + 8 <= inner8_end; i += 8) {
+    float64x2_t l0, d0, l1, d1;
+    lp_d_pair(i, l0, d0);
+    lp_d_pair(i + 2, l1, d1);
+    if constexpr (BetaSums) {
+      p0 = vfmaq_f64(p0, vld1q_f64(x0 + i), d0);
+      p1 = vfmaq_f64(p1, vld1q_f64(x0 + i + 2), d1);
+    }
+    la01 = vaddq_f64(la01, l0);
+    la23 = vaddq_f64(la23, l1);
+    da01 = vaddq_f64(da01, d0);
+    da23 = vaddq_f64(da23, d1);
+    lp_d_pair(i + 4, l0, d0);
+    lp_d_pair(i + 6, l1, d1);
+    if constexpr (BetaSums) {
+      p2 = vfmaq_f64(p2, vld1q_f64(x0 + i + 4), d0);
+      p3 = vfmaq_f64(p3, vld1q_f64(x0 + i + 6), d1);
+    }
+    la01 = vaddq_f64(la01, l0);
+    la23 = vaddq_f64(la23, l1);
+    da01 = vaddq_f64(da01, d0);
+    da23 = vaddq_f64(da23, d1);
+  }
+  for (; i + 4 <= m; i += 4) {
+    float64x2_t l0, d0, l1, d1;
+    lp_d_pair(i, l0, d0);
+    lp_d_pair(i + 2, l1, d1);
+    la01 = vaddq_f64(la01, l0);
+    la23 = vaddq_f64(la23, l1);
+    da01 = vaddq_f64(da01, d0);
+    da23 = vaddq_f64(da23, d1);
+  }
+  for (; i < m; ++i) {
+    if constexpr (WriteOut)
+      fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
+  }
+  vst1q_f64(lps.a, la01);
+  vst1q_f64(lps.a + 2, la23);
+  vst1q_f64(ds.a, da01);
+  vst1q_f64(ds.a + 2, da23);
+  if constexpr (BetaSums) {
+    vst1q_f64(col1.p[0], p0);
+    vst1q_f64(col1.p[1], p1);
+    vst1q_f64(col1.p[2], p2);
+    vst1q_f64(col1.p[3], p3);
+  }
+  return true;
+}
+
+// Single-pass fused NEON Bernoulli-logit block for K in [2, 4] (no gathers or
+// scalar offset a). Restores/leaves sums untouched if any |yt| > 20 or NaN.
+template <int Cols, bool BetaSums, bool WriteOut, bool VecBase>
+bool bernoulli_block_fused(const int* y, const double* const* x,
+                           const double* beta, const double* base, double* lp,
+                           double* d, int64_t m, Redux4& lps, Redux4& ds,
+                           Pair2* cols) {
+  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+  const float64x2_t al_s = vdupq_n_f64(base[0]);
+  float64x2_t bv[Cols];
+  for (int c = 0; c < Cols; ++c) bv[c] = vdupq_n_f64(beta[c]);
+  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+
+  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
+  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
+  float64x2_t cv[Cols];
+  if constexpr (BetaSums)
+    for (int c = 0; c < Cols; ++c) cv[c] = vld1q_f64(cols[c].a);
+  alignas(64) double yt_buf[kBlock];
+  alignas(64) double u_buf[kBlock];
+  alignas(64) double sg_buf[kBlock];
+  int64_t i = 0;
+  for (; i + 2 <= m; i += 2) {
+    float64x2_t eta = vmulq_f64(vld1q_f64(x[0] + i), bv[0]);
+    for (int c = 1; c < Cols; ++c)
+      eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
+    const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
+    const float64x2_t sg = vsubq_f64(
+        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
+    const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
+    const float64x2_t av = vabsq_f64(yt);
+    const uint64x2_t in = vcleq_f64(av, cut);
+    all_in = vandq_u64(all_in, in);
+    const float64x2_t ac = vbslq_f64(in, av, cut);
+    vst1q_f64(sg_buf + i, sg);
+    vst1q_f64(yt_buf + i, yt);
+    vst1q_f64(u_buf + i, fglm::exp_neg_upto_20_neon(ac));
+  }
+  for (; i < m; ++i) {
+    double eta = x[0][i] * beta[0];
+    for (int c = 1; c < Cols; ++c) eta = fglm::madd(x[c][i], beta[c], eta);
+    const double alv = VecBase ? base[i] : base[0];
+    const double sg = 2.0 * y[i] - 1.0;
+    const double yt = sg * (eta + alv);
+    if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
+    sg_buf[i] = sg;
+    yt_buf[i] = yt;
+    u_buf[i] = fglm::exp_neg_upto_20_tab(std::fabs(yt));
+  }
+  if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
+    return false;
+  auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
+    fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
+                    vld1q_f64(sg_buf + j), lv, dv);
+    if constexpr (WriteOut) {
+      vst1q_f64(lp + j, lv);
+      vst1q_f64(d + j, dv);
+    }
+    if constexpr (BetaSums)
+      for (int c = 0; c < Cols; ++c)
+        cv[c] = vfmaq_f64(cv[c], vld1q_f64(x[c] + j), dv);
+  };
+  i = 0;
+  for (; i + 4 <= m; i += 4) {
+    float64x2_t l0, d0, l1, d1;
+    step(i, l0, d0);
+    step(i + 2, l1, d1);
+    la01 = vaddq_f64(la01, l0);
+    la23 = vaddq_f64(la23, l1);
+    da01 = vaddq_f64(da01, d0);
+    da23 = vaddq_f64(da23, d1);
+  }
+  if (i + 2 <= m) {
+    float64x2_t l0, d0;
+    step(i, l0, d0);
+    i += 2;
+  }
+  for (; i < m; ++i) {
+    if constexpr (WriteOut)
+      fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
+  }
+  vst1q_f64(lps.a, la01);
+  vst1q_f64(lps.a + 2, la23);
+  vst1q_f64(ds.a, da01);
+  vst1q_f64(ds.a + 2, da23);
+  if constexpr (BetaSums)
+    for (int c = 0; c < Cols; ++c) vst1q_f64(cols[c].a, cv[c]);
+  return true;
+}
 #endif
 
 // ---- Stan Math's own function, for its checks ------------------------------
@@ -1144,8 +1416,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
   bool theta_bad = false;
 
 #ifdef STANLI_FGLM_NEON
-  // bernoulli_logit_glm with K >= 2 adds its sums in the elements' loop
-  // (bernoulli_block); K = 1 takes Inner8's order, which that loop lacks.
+  // bernoulli_logit_glm adds its sums in the elements' loop: K >= 2 uses
+  // bernoulli_block (Pair2); K == 1 uses bernoulli_block_k1 (Inner8).
   const int64_t bern_cols = beta_sums ? std::min<int64_t>(K, 4) : 0;
   const BernoulliBlockFn bern_block =
       s.family == GlmFamily::BernoulliLogit && (!beta_sums || K >= 2)
@@ -1211,8 +1483,120 @@ void fused_glm_fwd(KernelCtx& ctx) {
     alignas(64) double d_block[kBlock];
     for (int64_t b = r0; b < r1; b += kBlock) {
       const int64_t m = std::min(kBlock, r1 - b);
-      double* d = keep_d || b + m > N - 8 ? sc.d + b : d_block;
+      const bool write_out = keep_d || b + m > N - 8;
+      double* d = write_out ? sc.d + b : d_block;
       bool summed = false;
+      if (s.family == GlmFamily::BernoulliLogit && s.n_gathers == 0 &&
+          !s.has_a && !part[0] && !part[1] &&
+          (K == 1 || (K <= 4 && !((N & 1) && b + m == N)))) {
+        const int* y = s.y_int + b;
+        const double* base_b = s.base + (s.base_vec ? b : 0);
+        const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
+        bool fused_ok = false;
+#ifdef STANLI_FGLM_NEON
+        if (K == 1) {
+          if (beta_sums) {
+            if (write_out)
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<true, true, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<true, true, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
+            else
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<true, false, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<true, false, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
+          } else {
+            if (write_out)
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<false, true, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<false, true, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
+            else
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<false, false, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<false, false, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
+          }
+        } else {
+          const double* x[4];
+          for (int64_t c = 0; c < K; ++c) x[c] = s.X + c * N + b;
+          auto run_k = [&](auto col_tag) {
+            constexpr int C = decltype(col_tag)::value;
+            if (beta_sums) {
+              if (write_out)
+                return s.base_vec ? bernoulli_block_fused<C, true, true, true>(
+                                        y, x, s.beta, base_b, lp, d, m, total,
+                                        dsum, cols)
+                                  : bernoulli_block_fused<C, true, true, false>(
+                                        y, x, s.beta, base_b, lp, d, m, total,
+                                        dsum, cols);
+              return s.base_vec ? bernoulli_block_fused<C, true, false, true>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols)
+                                : bernoulli_block_fused<C, true, false, false>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols);
+            }
+            if (write_out)
+              return s.base_vec ? bernoulli_block_fused<C, false, true, true>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols)
+                                : bernoulli_block_fused<C, false, true, false>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols);
+            return s.base_vec
+                       ? bernoulli_block_fused<C, false, false, true>(
+                             y, x, s.beta, base_b, lp, d, m, total, dsum, cols)
+                       : bernoulli_block_fused<C, false, false, false>(
+                             y, x, s.beta, base_b, lp, d, m, total, dsum, cols);
+          };
+          if (K == 2)
+            fused_ok = run_k(std::integral_constant<int, 2>{});
+          else if (K == 3)
+            fused_ok = run_k(std::integral_constant<int, 3>{});
+          else
+            fused_ok = run_k(std::integral_constant<int, 4>{});
+        }
+#else
+        {
+          int did_sums = 0;
+          bool jit_ok = false;
+          if (K == 1 && beta_sums) {
+            jit_ok = jit_fused::bernoulli_logit_block_k1_fused(
+                y, s.X + b, s.beta[0], base_b, s.base_vec ? 1 : 0, lp, d, m,
+                inner8_end, 1, write_out ? 1 : 0, total.a, dsum.a,
+                &col1.p[0][0], &did_sums);
+          } else if (K >= 2 && beta_sums) {
+            const double* x_j[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (int64_t c = 0; c < K; ++c) x_j[c] = s.X + c * N + b;
+            jit_ok = jit_fused::bernoulli_logit_block_fused(
+                y, x_j, s.beta, base_b, s.base_vec ? 1 : 0, K, lp, d, m, 1,
+                write_out ? 1 : 0, total.a, dsum.a, cols ? cols[0].a : nullptr,
+                &did_sums);
+          }
+          fused_ok = jit_ok && did_sums != 0;
+        }
+#endif
+        if (fused_ok) {
+          if (b + m == N)
+            for (int64_t i = 0; i < m - m / 4 * 4; ++i)
+              A.tail[i] = lp[m / 4 * 4 + i];
+          continue;
+        }
+      }
       block_eta(s, b, m, eta);
       block_alpha(s, b, m, al);
       switch (s.family) {
@@ -1271,7 +1655,14 @@ void fused_glm_fwd(KernelCtx& ctx) {
           }
 #endif
 #ifdef STANLI_FGLM_NEON
-          if (bern_block) {
+          if (beta_sums && K == 1) {
+            const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
+            if (bernoulli_block_k1(eta, sign, lp, d, m, s.X + b, inner8_end,
+                                   total, dsum, col1)) {
+              summed = true;
+              break;
+            }
+          } else if (bern_block) {
             const double* x[4];
             for (int64_t c = 0; c < bern_cols; ++c) x[c] = s.X + c * N + b;
             if (bern_block(eta, sign, lp, d, m, x, total, dsum, cols)) {
@@ -1480,7 +1871,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
         all[c].entries[k] = entry_buf + plan.begin(c);
     }
   }
-  if (P > 1 && record) {
+  if (record) {
     const bool alpha = s.active(s.bits.alpha);
     const int f = s.L.flags;
     keep_d = s.active(s.bits.x) || s.active(s.bits.y) ||
@@ -1489,6 +1880,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
               ((s.Z1 && !(f & kFusedGlmZ1Data)) || !part[0])) ||
              (alpha && s.n_gathers >= 2 &&
               ((s.Z2 && !(f & kFusedGlmZ2Data)) || !part[1]));
+  } else {
+    keep_d = false;
   }
   if (P == 1) {
     rows(0, N, one);
