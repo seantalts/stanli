@@ -196,6 +196,12 @@ void trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl, double* x);
 // General triangular vector solve op(A) * x = b in place on x.
 void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
           int64_t lda, double* x);
+// Partial-pivoting LU factorization in place (P*A = L*U, 0-based piv).
+// Returns LAPACK info (0 on success, >0 if U(info-1, info-1) == 0).
+int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv);
+// Solve A * X = B (trans=false) or A^T * X = B (trans=true) using getrf output.
+void getrs(bool trans, int64_t n, int64_t nrhs, const double* a, int64_t lda,
+           const int64_t* piv, double* b, int64_t ldb);
 // C = alpha * S * B + beta * C, S symmetric with its lower triangle given.
 void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
@@ -244,6 +250,10 @@ void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
 void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
           int64_t lda, double* x) noexcept;
 int potrf_lower(int64_t n, double* a, int64_t lda) noexcept;
+int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv) noexcept;
+void getrs(bool trans, int64_t n, int64_t nrhs, const double* a, int64_t lda,
+           const int64_t* piv, double* b, int64_t ldb) noexcept;
+int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept;
 int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
           const double* a, int64_t lda, const double* tau, double* c,
           int64_t ldc) noexcept;
@@ -376,6 +386,16 @@ inline int potrf_lower(int64_t n, double* a, int64_t lda) {
 inline int trtri_lower(int64_t n, double* a, int64_t lda) {
   return blas::trtri_lower(n, a, lda);
 }
+inline int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv) {
+  if (std::min(m, n) < 16 || !blas::active()) return -1;
+  return blas::getrf(m, n, a, lda, piv);
+}
+inline bool getrs(bool trans, int64_t n, int64_t nrhs, const double* a,
+                  int64_t lda, const int64_t* piv, double* b, int64_t ldb) {
+  if (n < 16 || nrhs < 1 || !blas::active()) return false;
+  blas::getrs(trans, n, nrhs, a, lda, piv, b, ldb);
+  return true;
+}
 inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
 inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
   return -1;
@@ -441,6 +461,11 @@ inline bool use_mn_cov(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
 inline bool use_tri_inverse(int64_t) noexcept { return false; }
 inline bool use_solve(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
 inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
+inline int getrf(int64_t, int64_t, double*, int64_t, int64_t*) { return -1; }
+inline bool getrs(bool, int64_t, int64_t, const double*, int64_t,
+                  const int64_t*, double*, int64_t) {
+  return false;
+}
 // Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
 // `work` must be a caller-provided n * n buffer disjoint from `l` and `inv`.
 inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
@@ -523,6 +548,11 @@ inline bool symm_lower_left(int64_t, int64_t, double, const double*, int64_t,
 }
 inline int potrf_lower(int64_t, double*, int64_t) { return -1; }
 inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
+inline int getrf(int64_t, int64_t, double*, int64_t, int64_t*) { return -1; }
+inline bool getrs(bool, int64_t, int64_t, const double*, int64_t,
+                  const int64_t*, double*, int64_t) {
+  return false;
+}
 inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
 inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
   return -1;
@@ -575,9 +605,11 @@ inline void trsm_or_portable(bool left, bool lower, bool trans, bool unit,
                              int64_t m, int64_t n, double alpha,
                              const double* a, int64_t lda, double* b,
                              int64_t ldb) {
-  if (!trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
-    portable::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+  if (!unit && use_tri_solve(left ? m : n, left ? n : m) &&
+      trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
+    return;
   }
+  portable::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
 }
 inline void trmm_or_portable(bool left, bool lower, bool trans, bool unit,
                              int64_t m, int64_t n, double alpha,
@@ -604,11 +636,34 @@ inline int potrf_lower_or_portable(int64_t n, double* a, int64_t lda) {
   if (info >= 0) return info;
   return portable::potrf_lower(n, a, lda);
 }
+inline int getrf_or_portable(int64_t m, int64_t n, double* a, int64_t lda,
+                             int64_t* piv) {
+  const int info = getrf(m, n, a, lda, piv);
+  if (info >= 0) return info;
+  return portable::getrf(m, n, a, lda, piv);
+}
+inline void getrs_or_portable(bool trans, int64_t n, int64_t nrhs,
+                              const double* a, int64_t lda, const int64_t* piv,
+                              double* b, int64_t ldb) {
+  if (!getrs(trans, n, nrhs, a, lda, piv, b, ldb)) {
+    portable::getrs(trans, n, nrhs, a, lda, piv, b, ldb);
+  }
+}
+inline int geqrf_or_portable(int64_t m, int64_t n, double* a, int64_t lda,
+                             double* tau) {
+  if (use_qr(m, n)) {
+    const int info = geqrf(m, n, a, lda, tau);
+    if (info >= 0) return info;
+  }
+  return portable::geqrf(m, n, a, lda, tau);
+}
 inline int ormqr_or_portable(bool left, bool trans, int64_t m, int64_t n,
                              int64_t k, const double* a, int64_t lda,
                              const double* tau, double* c, int64_t ldc) {
-  const int info = ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
-  if (info >= 0) return info;
+  if (use_qr(left ? m : n, k) && use_ormqr(m, n, k)) {
+    const int info = ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
+    if (info >= 0) return info;
+  }
   return portable::ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
 }
 

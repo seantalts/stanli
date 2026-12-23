@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #ifdef STANLI_ACCELERATE
@@ -50,6 +51,11 @@ void dtrmv_(const char* uplo, const char* trans, const char* diag, const int* n,
             const double* a, const int* lda, double* x, const int* incx);
 void dtrsv_(const char* uplo, const char* trans, const char* diag, const int* n,
             const double* a, const int* lda, double* x, const int* incx);
+void dgetrf_(const int* m, const int* n, double* a, const int* lda, int* ipiv,
+             int* info);
+void dgetrs_(const char* trans, const int* n, const int* nrhs, const double* a,
+             const int* lda, const int* ipiv, double* b, const int* ldb,
+             int* info);
 void dsymm_(const char* side, const char* uplo, const int* m, const int* n,
             const double* alpha, const double* a, const int* lda,
             const double* b, const int* ldb, const double* beta, double* c,
@@ -238,6 +244,48 @@ void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
   // Use portable::trsv to preserve exact IEEE 0/0 -> NaN (BLAS dtrsv_ may skip
   // zero entries on some platforms).
   dense_blas::portable::trsv(lower, trans, unit, n, a, lda, x);
+}
+
+int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv) {
+  const int64_t p = std::min(m, n);
+  if (p <= 0) return 0;
+  constexpr int64_t kStack = 256;
+  int stack_ipiv[kStack];
+  std::vector<int> heap_ipiv;
+  int* ipiv = stack_ipiv;
+  if (p > kStack) {
+    heap_ipiv.resize(static_cast<size_t>(p));
+    ipiv = heap_ipiv.data();
+  }
+  const int im = dim(m), in = dim(n), ia = ld(lda);
+  int info = 0;
+  count();
+  {
+    const BlasCallThreads call_threads;
+    dgetrf_(&im, &in, a, &ia, ipiv, &info);
+  }
+  for (int64_t k = 0; k < p; ++k) piv[k] = static_cast<int64_t>(ipiv[k]) - 1;
+  return info;
+}
+
+void getrs(bool trans, int64_t n, int64_t nrhs, const double* a, int64_t lda,
+           const int64_t* piv, double* b, int64_t ldb) {
+  if (n <= 0 || nrhs <= 0) return;
+  constexpr int64_t kStack = 256;
+  int stack_ipiv[kStack];
+  std::vector<int> heap_ipiv;
+  int* ipiv = stack_ipiv;
+  if (n > kStack) {
+    heap_ipiv.resize(static_cast<size_t>(n));
+    ipiv = heap_ipiv.data();
+  }
+  for (int64_t k = 0; k < n; ++k) ipiv[k] = static_cast<int>(piv[k] + 1);
+  const char t = trans ? 'T' : 'N';
+  const int in = dim(n), inrhs = dim(nrhs), ia = ld(lda), ib = ld(ldb);
+  int info = 0;
+  count();
+  const BlasCallThreads call_threads;
+  dgetrs_(&t, &in, &inrhs, a, &ia, ipiv, b, &ib, &info);
 }
 
 void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
@@ -767,6 +815,104 @@ int potrf_lower(int64_t n, double* a, int64_t lda) noexcept {
   return 0;
 }
 
+int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv) noexcept {
+  const int64_t p = std::min(m, n);
+  if (p <= 0) return 0;
+  int info = 0;
+  for (int64_t k = 0; k < p; ++k) {
+    int64_t max_row = k;
+    double max_val = std::abs(a[k + k * lda]);
+    for (int64_t i = k + 1; i < m; ++i) {
+      const double v = std::abs(a[i + k * lda]);
+      if (v > max_val) {
+        max_val = v;
+        max_row = i;
+      }
+    }
+    piv[k] = max_row;
+    if (max_row != k) {
+      for (int64_t j = 0; j < n; ++j)
+        std::swap(a[k + j * lda], a[max_row + j * lda]);
+    }
+    const double d = a[k + k * lda];
+    double* col = a + k * lda;
+    if (d != 0.0) {
+      for (int64_t i = k + 1; i < m; ++i) col[i] /= d;
+    } else if (info == 0) {
+      info = static_cast<int>(k + 1);
+    }
+    // Always apply the trailing rank-1 update without zero-skipping so IEEE
+    // 0 * inf / 0 * NaN propagation matches Eigen's PartialPivLU.
+    for (int64_t j = k + 1; j < n; ++j) {
+      double* aj = a + j * lda;
+      const double akj = aj[k];
+      for (int64_t i = k + 1; i < m; ++i) aj[i] -= col[i] * akj;
+    }
+  }
+  return info;
+}
+
+void getrs(bool trans, int64_t n, int64_t nrhs, const double* a, int64_t lda,
+           const int64_t* piv, double* b, int64_t ldb) noexcept {
+  if (n <= 0 || nrhs <= 0) return;
+  if (!trans) {
+    for (int64_t k = 0; k < n; ++k) {
+      const int64_t p = piv[k];
+      if (p != k) {
+        for (int64_t j = 0; j < nrhs; ++j)
+          std::swap(b[k + j * ldb], b[p + j * ldb]);
+      }
+    }
+    trsm(true, true, false, true, n, nrhs, 1.0, a, lda, b, ldb);
+    trsm(true, false, false, false, n, nrhs, 1.0, a, lda, b, ldb);
+  } else {
+    trsm(true, false, true, false, n, nrhs, 1.0, a, lda, b, ldb);
+    trsm(true, true, true, true, n, nrhs, 1.0, a, lda, b, ldb);
+    for (int64_t k = n - 1; k >= 0; --k) {
+      const int64_t p = piv[k];
+      if (p != k) {
+        for (int64_t j = 0; j < nrhs; ++j)
+          std::swap(b[k + j * ldb], b[p + j * ldb]);
+      }
+    }
+  }
+}
+
+int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {
+  const int64_t p = std::min(m, n);
+  if (p <= 0) return 0;
+  for (int64_t k = 0; k < p; ++k) {
+    const int64_t r = m - k;
+    double* col = a + k + k * lda;
+    const double c0 = col[0];
+    double tail_sq = 0.0;
+    for (int64_t i = 1; i < r; ++i) tail_sq += col[i] * col[i];
+    if (tail_sq <= std::numeric_limits<double>::min()) {
+      tau[k] = 0.0;
+      col[0] = c0;
+      for (int64_t i = 1; i < r; ++i) col[i] = 0.0;
+    } else {
+      double beta = std::sqrt(c0 * c0 + tail_sq);
+      if (c0 >= 0.0) beta = -beta;
+      const double denom = c0 - beta;
+      for (int64_t i = 1; i < r; ++i) col[i] /= denom;
+      tau[k] = (beta - c0) / beta;
+      col[0] = beta;
+    }
+    const double tk = tau[k];
+    if (n - k - 1 > 0 && tk != 0.0) {
+      for (int64_t j = k + 1; j < n; ++j) {
+        double* bj = a + k + j * lda;
+        double dot = bj[0];
+        for (int64_t i = 1; i < r; ++i) dot += col[i] * bj[i];
+        bj[0] -= tk * dot;
+        for (int64_t i = 1; i < r; ++i) bj[i] -= (tk * col[i]) * dot;
+      }
+    }
+  }
+  return 0;
+}
+
 int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
           const double* a, int64_t lda, const double* tau, double* c,
           int64_t ldc) noexcept {
@@ -792,19 +938,17 @@ int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
         double* cc = c + i + col * ldc;
         double dot = cc[0];  // implicit 1 at v[0]
         for (int64_t r = 0; r < vlen; ++r) dot += v[r] * cc[r + 1];
-        const double s = t * dot;
-        cc[0] -= s;
-        for (int64_t r = 0; r < vlen; ++r) cc[r + 1] -= s * v[r];
+        cc[0] -= t * dot;
+        for (int64_t r = 0; r < vlen; ++r) cc[r + 1] -= (t * v[r]) * dot;
       }
     } else {
       for (int64_t row = 0; row < m; ++row) {
         double dot = c[row + i * ldc];  // implicit 1 at v[0]
         for (int64_t r = 0; r < vlen; ++r)
           dot += c[row + (i + 1 + r) * ldc] * v[r];
-        const double s = t * dot;
-        c[row + i * ldc] -= s;
+        c[row + i * ldc] -= t * dot;
         for (int64_t r = 0; r < vlen; ++r)
-          c[row + (i + 1 + r) * ldc] -= s * v[r];
+          c[row + (i + 1 + r) * ldc] -= (t * v[r]) * dot;
       }
     }
   }

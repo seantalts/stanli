@@ -556,29 +556,31 @@ void test_tri_low() {
 //
 // L = [[1, 0], [0.1, 0]] and b = [0.1, 0.010000000000000002]: the residual
 // b(1) - x(0) * L(1,0) is zero when the product is rounded before the
-// subtraction, as in Eigen, so x(1) is 0 / 0 = NaN. A fused multiply-add
-// leaves a positive residual and gives +inf.
+// subtraction, so x(1) is 0 / 0 = NaN. A fused multiply-add leaves a positive
+// residual and gives +inf.
 //
-// L = [[0.1, 0], [0.1, 0]] and b = [0.3, 0.30000000000000004]: Eigen
-// multiplies b(0) by 1 / 0.1, which rounds differently from 0.3 / 0.1, and
-// leaves a zero residual (NaN) where the division leaves a positive one
-// (+inf).
+// L = [[0.1, 0], [0.1, 0]] and b = [0.3, 0.30000000000000004]: direct division
+// 0.3 / 0.1 = 3.0 leaves residual 5.55e-17, so x(1) = +inf.
 //
-// L = diag(1, 1e-310) and b = [1, 1e-310]: 1 / 1e-310 overflows, so the
-// kernel's x(1) is +inf where 1e-310 / 1e-310 is 1.
+// L = diag(1, 1e-310) and b = [1, 1e-310]: direct division 1e-310 / 1e-310 = 1
+// (no reciprocal overflow), so the kernel gives finite x = [1, 1] (lp = 2).
 void test_tri_low_zero_pivot() {
+  enum class Expected { NaN, Inf, Finite };
   struct Case {
     const char* name;
     Vec l, b;
-    bool nan;  // otherwise infinite
+    Expected kind;
   };
   const Case cases[] = {
-      {"zero pivot", {1, 0.1, 0, 0}, {0.1, 0.010000000000000002}, true},
+      {"zero pivot",
+       {1, 0.1, 0, 0},
+       {0.1, 0.010000000000000002},
+       Expected::NaN},
       {"zero pivot reciprocal",
        {0.1, 0.1, 0, 0},
        {0.3, 0.30000000000000004},
-       true},
-      {"subnormal pivot", {1, 0, 0, 1e-310}, {1, 1e-310}, false},
+       Expected::Inf},
+      {"subnormal pivot", {1, 0, 0, 1e-310}, {1, 1e-310}, Expected::Finite},
   };
   for (const Case& t : cases)
     for (uint8_t param : {uint8_t{3}, uint8_t{1}, uint8_t{2}}) {
@@ -599,8 +601,12 @@ void test_tri_low_zero_pivot() {
       const Outcome o = evaluate(*kernel, x);
       const std::string name =
           std::string("tri_low ") + t.name + " mask " + std::to_string(param);
-      expect_true(name + ": the kernel gives " + (t.nan ? "NaN" : "infinity"),
-                  !o.threw && (t.nan ? std::isnan(o.lp) : std::isinf(o.lp)));
+      const bool ok =
+          !o.threw && (t.kind == Expected::NaN
+                           ? std::isnan(o.lp)
+                           : (t.kind == Expected::Inf ? std::isinf(o.lp)
+                                                      : std::isfinite(o.lp)));
+      expect_true(name + ": kernel boundary matches IEEE division", ok);
       check_call(name, c, {x}, param & 1, !(param & 1));
     }
 

@@ -34,6 +34,7 @@
 // parameter-dependent values, forwards one, or hoists one out of a loop
 // sums those contributions in a different grouping, which the default tier
 // allows.
+#include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_matprop.hpp>
@@ -2855,6 +2856,549 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
 }
 }  // namespace pass_detail
 
+namespace {
+
+// Resolves `v` to a compile-time readable buffer (m.pool for Const, or
+// opt.data_ptr / m.data_pool for Arg), unwrapping CheckIndex/Copy. Returns
+// nullptr if `v` is not statically backed by a constant or data buffer.
+const double* static_buffer_of(const Module& m, const FnInfo& I, ValueId v,
+                               const double* data, int64_t data_size) {
+  for (int depth = 0; depth < 16; ++depth) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return nullptr;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Const && op.n_out == 1) {
+      const int64_t n = len(m, v);
+      if (n <= 0 || (int64_t)op.aux + n > (int64_t)m.pool.size())
+        return nullptr;
+      return m.pool.data() + op.aux;
+    }
+    if (op.kind == OpKind::Arg && op.n_out == 1) {
+      const int64_t n = len(m, v);
+      if (!data || n <= 0 || (int64_t)op.aux + n > data_size) return nullptr;
+      return data + op.aux;
+    }
+    if ((op.kind == OpKind::CheckIndex || op.kind == OpKind::Copy) &&
+        op.n_in >= 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+// Emits a pure scalar I1 value testing that every element of `v` satisfies
+// `|v[i]| <= bound` (when `strict` is false) or `|v[i]| < bound` (when
+// `strict` is true, e.g. bound = +Inf for all_finite). NaN always fails.
+ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
+                                 bool strict, vector<OpId>& out_ops) {
+  const int64_t n = len(m, v);
+  const CmpOp cmp = strict ? CmpOp::Lt : CmpOp::Le;
+  const auto [c_bound_op, c_bound] = new_const(m, Type::scalar(), &bound);
+  out_ops.push_back(c_bound_op);
+  Type i1_t = Type::scalar(Elem::I1);
+  if (n == 1) {
+    const ValueId av = add_value(m, Type::scalar());
+    out_ops.push_back(
+        add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {v}, {av}));
+    const ValueId ok = add_value(m, i1_t);
+    out_ops.push_back(
+        add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {ok}));
+    return ok;
+  }
+  const double d_lo = 0.0;
+  const double d_hi = static_cast<double>(n - 1);
+  const double d_true = 1.0;
+  const auto [c_lo_op, c_lo] = new_const(m, Type::scalar(Elem::I32), &d_lo);
+  const auto [c_hi_op, c_hi] = new_const(m, Type::scalar(Elem::I32), &d_hi);
+  const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
+  out_ops.push_back(c_lo_op);
+  out_ops.push_back(c_hi_op);
+  out_ops.push_back(c_true_op);
+
+  const RegionId body_id{static_cast<uint32_t>(m.regions.size())};
+  m.regions.emplace_back();
+  const ValueId iv = add_value(m, Type::scalar(Elem::I32));
+  const ValueId acc = add_value(m, i1_t);
+  m.regions[body_id.v].args = {iv, acc};
+
+  vector<OpId> bops;
+  const ValueId elem = add_value(m, Type::scalar());
+  bops.push_back(add_op(m, OpKind::Extract, 0, {v, iv}, {elem}));
+  const ValueId av = add_value(m, Type::scalar());
+  bops.push_back(
+      add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {elem}, {av}));
+  const ValueId one_ok = add_value(m, i1_t);
+  bops.push_back(
+      add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {one_ok}));
+  const ValueId next_ok = add_value(m, i1_t);
+  bops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                        {acc, one_ok}, {next_ok}));
+  bops.push_back(add_op(m, OpKind::Yield, 0, {next_ok}, {}));
+  m.regions[body_id.v].ops = std::move(bops);
+
+  const ValueId ok = add_value(m, i1_t);
+  const OpId for_op = add_op(m, OpKind::For, 0, {c_lo, c_hi, c_true}, {ok});
+  m.set_op_region(for_op, body_id, 1);
+  out_ops.push_back(for_op);
+  return ok;
+}
+
+// Rewrites single-vector multi_normal_cholesky_lpdf(y | mu, s * L_data) when
+// `L_data` is a statically known finite matrix with diagonal entries in
+// [1e-100, 1e100] and entries bounded by 1e100, and `s` is an active scalar:
+//   if (1e-100 <= s <= 1e100 && |y| <= 1e150 && |mu| <= 1e150)
+//     multi_normal_cholesky_lpdf(y / s | mu / s, L_data) - n * log(s) [- log|L|
+//     if propto]
+//   else
+//     original s * L_data and multi_normal_cholesky_lpdf(y | mu, s * L_data)
+// This replaces O(n^3) trtri + O(n^2) L-partial/mul per gradient eval with two
+// O(n^2) triangular solves while preserving exact domain/exception semantics.
+int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+  const double* data = opt.data_ptr;
+  int64_t data_size = opt.data_size;
+  if (!data && !m.data_pool.empty()) {
+    data = m.data_pool.data();
+    data_size = static_cast<int64_t>(m.data_pool.size());
+  }
+
+  int changed = 0;
+  std::function<void(RegionId)> walk = [&](RegionId r) {
+    // Copy op list before mutating m.region(r).ops.
+    const vector<OpId> orig_ops = m.region(r).ops;
+    vector<OpId> new_ops;
+    new_ops.reserve(orig_ops.size());
+    std::unordered_set<uint32_t> moved_ops;
+
+    // First recurse into nested control regions.
+    for (OpId oi : orig_ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+    }
+
+    // Track single-use OP_MUL / Binary::Mul ops in this region so we can move
+    // them into the cold fallback branch when rewritten.
+    std::unordered_map<uint32_t, OpId> local_mul_def;
+    for (OpId oi : orig_ops) {
+      const Op op = m.op(oi);
+      if (op.n_out != 1 || (op.flags & kEffect)) continue;
+      const bool is_kern_mul =
+          op.kind == OpKind::CallKernel &&
+          (KernelCall)op.sub == KernelCall::Forward && op.n_in == 2 &&
+          op.aux < m.sites.size() && m.sites[op.aux].opcode == OP_MUL &&
+          m.sites[op.aux].variant == 0 && m.sites[op.aux].udata == nullptr;
+      const bool is_bin_mul = op.kind == OpKind::Binary &&
+                              (BinaryOp)op.sub == BinaryOp::Mul && op.n_in == 2;
+      if (is_kern_mul || is_bin_mul) local_mul_def[m.out(op, 0).v] = oi;
+    }
+
+    for (OpId oi : orig_ops) {
+      if (moved_ops.count(oi.v)) continue;
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::CallKernel ||
+          (KernelCall)op.sub != KernelCall::Forward || op.n_in != 3 ||
+          op.n_out != 1 || op.aux >= m.sites.size()) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const KernelSite old_site = m.sites[op.aux];
+      if (old_site.opcode != OP_MULTI_NORMAL_CHOL_LPDF ||
+          old_site.udata != nullptr || old_site.n_in != 3 ||
+          old_site.out_len != 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const DensityMode dm = DensityMode::of(old_site.variant);
+      if (dm.elementwise || (dm.active & 4u) == 0) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const VectorizedLayout layout = vectorized_layout(
+          old_site.idata.data(), static_cast<int>(old_site.idata.size()), 2);
+      if (layout.is_array(0) || layout.is_array(1) || layout.width < 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const int64_t n = layout.width;
+      const ValueId y = m.in(op, 0);
+      const ValueId mu = m.in(op, 1);
+      const ValueId L_mul = m.in(op, 2);
+      const ValueId out = m.out(op, 0);
+      if (len(m, y) != n || len(m, mu) != n || len(m, L_mul) != n * n ||
+          len(m, out) != 1 || m.type(y).rank > 1 || m.type(mu).rank > 1 ||
+          !f64(m, y) || !f64(m, mu) || !f64(m, L_mul)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      const OpId mul_id = I.def(L_mul);
+      if (!mul_id.valid()) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const Op mul_op = m.op(mul_id);
+      if (mul_op.n_in != 2 || mul_op.n_out != 1 || (mul_op.flags & kEffect)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const bool is_kern_mul = mul_op.kind == OpKind::CallKernel &&
+                               (KernelCall)mul_op.sub == KernelCall::Forward &&
+                               mul_op.aux < m.sites.size() &&
+                               m.sites[mul_op.aux].opcode == OP_MUL &&
+                               m.sites[mul_op.aux].variant == 0 &&
+                               m.sites[mul_op.aux].udata == nullptr;
+      const bool is_bin_mul = mul_op.kind == OpKind::Binary &&
+                              (BinaryOp)mul_op.sub == BinaryOp::Mul;
+      if (!is_kern_mul && !is_bin_mul) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      ValueId s{}, L_data{};
+      const ValueId a = m.in(mul_op, 0), b = m.in(mul_op, 1);
+      if (len(m, a) == 1 && len(m, b) == n * n && f64(m, a) && f64(m, b)) {
+        s = a;
+        L_data = b;
+      } else if (len(m, b) == 1 && len(m, a) == n * n && f64(m, b) &&
+                 f64(m, a)) {
+        s = b;
+        L_data = a;
+      } else {
+        new_ops.push_back(oi);
+        continue;
+      }
+      if (!I.active[s.v] || I.active[L_data.v]) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      const double* L_ptr = static_buffer_of(m, I, L_data, data, data_size);
+      if (!L_ptr) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      bool L_ok = true;
+      double log_det_L = 0.0;
+      for (int64_t idx = 0; idx < n * n; ++idx) {
+        const double x = L_ptr[idx];
+        if (!std::isfinite(x) || std::fabs(x) > 1e30) {
+          L_ok = false;
+          break;
+        }
+      }
+      if (L_ok) {
+        for (int64_t i = 0; i < n; ++i) {
+          const double d = L_ptr[i + i * n];
+          if (!(d >= 1e-30 && d <= 1e30)) {
+            L_ok = false;
+            break;
+          }
+          log_det_L += std::log(d);
+        }
+      }
+      if (!L_ok) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      // Check compile-time bounds for static y / mu to avoid runtime loops.
+      auto static_bounded = [&](ValueId v, bool* known_ok) -> bool {
+        const double* p = static_buffer_of(m, I, v, data, data_size);
+        if (!p) return false;
+        *known_ok = true;
+        for (int64_t i = 0; i < n; ++i) {
+          if (!(std::fabs(p[i]) <= 1e30)) {
+            *known_ok = false;
+            break;
+          }
+        }
+        return true;
+      };
+      bool y_known_ok = false, mu_known_ok = false;
+      const bool y_static = static_bounded(y, &y_known_ok);
+      const bool mu_static = static_bounded(mu, &mu_known_ok);
+      if ((y_static && !y_known_ok) || (mu_static && !mu_known_ok)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      // Bind all replacement kernel sites before mutating IR so a missing
+      // kernel leaves the region untouched.
+      KernelSite sub_ks, mul_ks, mnc_fast_ks, mnc_else_ks;
+      // Only the centered/scaled residual is active; zero mu and L_data are
+      // constant data so mnc_direct_fwd skips both inv_L and d_mu.
+      const DensityMode new_dm{/*active=*/1u,
+                               /*elementwise=*/false,
+                               /*propto=*/dm.propto};
+      if (!bind_kernel_site(OP_SUB, 0, {n, n}, n, {}, nullptr, &sub_ks) ||
+          !bind_kernel_site(OP_MUL, 0, {n, 1}, n, {}, nullptr, &mul_ks) ||
+          !bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, new_dm.byte(),
+                            {n, n, n * n}, 1, old_site.idata, nullptr,
+                            &mnc_fast_ks) ||
+          !bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, old_site.variant,
+                            {n, n, n * n}, 1, old_site.idata, nullptr,
+                            &mnc_else_ks)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      // Guard: 1e-30 <= s <= 1e30 and |y|, |mu| <= 1e30 (matching L_data in
+      // [1e-30, 1e30]) so every forward AND reverse-mode intermediate (diff,
+      // inv_s, scaled, d_scaled * diff, s^2) stays finite and well-scaled.
+      // NaN/Inf/0/negative/extreme inputs take the exact original fallback.
+      const double lo_s = 1e-30, hi_s = 1e30;
+      const auto [c_lo_op, c_lo] = new_const(m, Type::scalar(), &lo_s);
+      const auto [c_hi_op, c_hi] = new_const(m, Type::scalar(), &hi_s);
+      new_ops.push_back(c_lo_op);
+      new_ops.push_back(c_hi_op);
+      Type i1_t = Type::scalar(Elem::I1);
+      const ValueId ge_lo = add_value(m, i1_t);
+      const ValueId le_hi = add_value(m, i1_t);
+      ValueId cond = add_value(m, i1_t);
+      new_ops.push_back(
+          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Ge, {s, c_lo}, {ge_lo}));
+      new_ops.push_back(
+          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Le, {s, c_hi}, {le_hi}));
+      new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                               {ge_lo, le_hi}, {cond}));
+      if (!y_static) {
+        const ValueId y_ok =
+            emit_vec_abs_bound_check(m, y, 1e30, /*strict=*/false, new_ops);
+        const ValueId next = add_value(m, i1_t);
+        new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                                 {cond, y_ok}, {next}));
+        cond = next;
+      }
+      if (!mu_static) {
+        const ValueId mu_ok =
+            emit_vec_abs_bound_check(m, mu, 1e30, /*strict=*/false, new_ops);
+        const ValueId next = add_value(m, i1_t);
+        new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                                 {cond, mu_ok}, {next}));
+        cond = next;
+      }
+
+      // Build contiguous Then and Else regions for OpKind::If.
+      const RegionId then_id{static_cast<uint32_t>(m.regions.size())};
+      m.regions.emplace_back();
+      const RegionId else_id{static_cast<uint32_t>(m.regions.size())};
+      m.regions.emplace_back();
+
+      // Then branch: inv_s = 1 / s; diff = y - mu; scaled = diff * inv_s;
+      // lp = mnc(scaled | 0, L_data) - (n * log(s) [+ log_det_L if propto]).
+      // Subtracting before scaling avoids catastrophic cancellation when y and
+      // mu are large and nearly equal.
+      vector<OpId> tops;
+      const double one = 1.0, dn = static_cast<double>(n);
+      const auto [c_one_op, c_one] = new_const(m, Type::scalar(), &one);
+      const auto [c_n_op, c_n] = new_const(m, Type::scalar(), &dn);
+      Type vec_t = m.type(y);
+      vec_t.flags = 0;
+      const vector<double> zeros(static_cast<size_t>(n), 0.0);
+      const auto [c_zero_op, c_zero] = new_const(m, vec_t, zeros.data());
+      tops.push_back(c_one_op);
+      tops.push_back(c_n_op);
+      tops.push_back(c_zero_op);
+      const ValueId inv_s = add_value(m, Type::scalar());
+      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Div,
+                            {c_one, s}, {inv_s}));
+      const uint32_t sub_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(sub_ks));
+      const uint32_t mul_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(mul_ks));
+      const ValueId diff = add_value(m, vec_t);
+      const ValueId scaled = add_value(m, vec_t);
+      tops.push_back(add_op(m, OpKind::CallKernel,
+                            (uint16_t)KernelCall::Forward, {y, mu}, {diff},
+                            sub_site));
+      tops.push_back(add_op(m, OpKind::CallKernel,
+                            (uint16_t)KernelCall::Forward, {diff, inv_s},
+                            {scaled}, mul_site));
+      const uint32_t mnc_fast_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(mnc_fast_ks));
+      const ValueId lp_base = add_value(m, Type::scalar());
+      tops.push_back(add_op(
+          m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+          {scaled, c_zero, L_data}, {lp_base}, mnc_fast_site, 0, kMayThrow));
+      const ValueId log_s = add_value(m, Type::scalar());
+      tops.push_back(
+          add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Log, {s}, {log_s}));
+      ValueId pen = add_value(m, Type::scalar());
+      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                            {c_n, log_s}, {pen}));
+      if (dm.propto) {
+        const auto [c_ld_op, c_ld] = new_const(m, Type::scalar(), &log_det_L);
+        tops.push_back(c_ld_op);
+        const ValueId pen2 = add_value(m, Type::scalar());
+        tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                              {pen, c_ld}, {pen2}));
+        pen = pen2;
+      }
+      const ValueId lp_then = add_value(m, Type::scalar());
+      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Sub,
+                            {lp_base, pen}, {lp_then}));
+      tops.push_back(add_op(m, OpKind::Yield, 0, {lp_then}, {}));
+      m.regions[then_id.v].ops = std::move(tops);
+
+      // Else branch: move single-use local `s * L_data` in when possible, then
+      // evaluate the exact original multi_normal_cholesky_lpdf.
+      vector<OpId> eops;
+      auto it_mul = local_mul_def.find(L_mul.v);
+      if (it_mul != local_mul_def.end() && it_mul->second == mul_id &&
+          I.n_uses(L_mul) == 1) {
+        eops.push_back(mul_id);
+        moved_ops.insert(mul_id.v);
+        new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), mul_id),
+                      new_ops.end());
+      }
+      const uint32_t mnc_else_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(mnc_else_ks));
+      const ValueId lp_else = add_value(m, Type::scalar());
+      eops.push_back(add_op(m, OpKind::CallKernel,
+                            (uint16_t)KernelCall::Forward, {y, mu, L_mul},
+                            {lp_else}, mnc_else_site, 0, kMayThrow));
+      eops.push_back(add_op(m, OpKind::Yield, 0, {lp_else}, {}));
+      m.regions[else_id.v].ops = std::move(eops);
+
+      const OpId if_op = add_op(m, OpKind::If, 0, {cond}, {out});
+      m.set_op_region(if_op, then_id, 2);
+      new_ops.push_back(if_op);
+      ++changed;
+    }
+    m.region(r).ops = std::move(new_ops);
+  };
+  walk(m.functions[fn_idx].body);
+  return changed;
+}
+
+// Rewrites binomial_lpmf(n, N, inv_logit(eta)) to a finite-guarded
+// binomial_logit_lpmf(n, N, eta) so finite inputs skip inv_logit + log + log1m
+// while eta = +-Inf / NaN preserve exact binomial_lpmf(n, N, inv_logit(eta))
+// semantics (including no domain_error on +-Inf).
+int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+  int changed = 0;
+  std::function<void(RegionId)> walk = [&](RegionId r) {
+    const vector<OpId> orig_ops = m.region(r).ops;
+    vector<OpId> new_ops;
+    new_ops.reserve(orig_ops.size());
+    std::unordered_set<uint32_t> moved_ops;
+
+    for (OpId oi : orig_ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+    }
+
+    std::unordered_set<uint32_t> local_ops;
+    for (OpId oi : orig_ops) local_ops.insert(oi.v);
+
+    for (OpId oi : orig_ops) {
+      if (moved_ops.count(oi.v)) continue;
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::CallKernel ||
+          (KernelCall)op.sub != KernelCall::Forward || op.n_in != 1 ||
+          op.n_out != 1 || op.aux >= m.sites.size()) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const KernelSite old_site = m.sites[op.aux];
+      if (old_site.opcode != OP_BINOMIAL_LPMF || old_site.udata != nullptr ||
+          old_site.n_in != 1 || old_site.out_len != 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const ValueId p = m.in(op, 0);
+      const ValueId out = m.out(op, 0);
+      const OpId inv_id = I.def(p);
+      if (!inv_id.valid() || len(m, out) != 1 || len(m, p) < 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const Op inv_op = m.op(inv_id);
+      const bool is_kern_inv =
+          inv_op.kind == OpKind::CallKernel &&
+          (KernelCall)inv_op.sub == KernelCall::Forward && inv_op.n_in == 1 &&
+          inv_op.n_out == 1 && inv_op.aux < m.sites.size() &&
+          m.sites[inv_op.aux].opcode == OP_INV_LOGIT &&
+          (m.sites[inv_op.aux].variant == 0 ||
+           m.sites[inv_op.aux].variant == kUnaryScalarExact) &&
+          m.sites[inv_op.aux].udata == nullptr;
+      const bool is_unary_inv = inv_op.kind == OpKind::Unary &&
+                                (UnaryOp)inv_op.sub == UnaryOp::InvLogit &&
+                                inv_op.n_in == 1 && inv_op.n_out == 1;
+      if ((!is_kern_inv && !is_unary_inv) || (inv_op.flags & kEffect)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      const ValueId eta = m.in(inv_op, 0);
+      if (!f64(m, eta) || len(m, eta) != len(m, p) || m.type(eta).rank > 1) {
+        new_ops.push_back(oi);
+        continue;
+      }
+      KernelSite logit_ks, orig_ks;
+      if (!bind_kernel_site(OP_BINOMIAL_LOGIT_LPMF, old_site.variant,
+                            {len(m, eta)}, 1, old_site.idata, nullptr,
+                            &logit_ks) ||
+          !bind_kernel_site(OP_BINOMIAL_LPMF, old_site.variant, {len(m, p)}, 1,
+                            old_site.idata, nullptr, &orig_ks)) {
+        new_ops.push_back(oi);
+        continue;
+      }
+
+      // Guard |eta[i]| <= 12.0 where inv_logit(eta) matches binomial_lpmf on
+      // both lp (~1e-13) and gradient (~1.2e-12 with logistic_slope). Larger
+      // magnitudes, saturated logits, +-Inf, and NaN fall back to the original
+      // binomial_lpmf(n, N, inv_logit(eta)) to preserve exact classification
+      // and rounding behavior.
+      const ValueId cond =
+          emit_vec_abs_bound_check(m, eta, 12.0, /*strict=*/false, new_ops);
+
+      const RegionId then_id{static_cast<uint32_t>(m.regions.size())};
+      m.regions.emplace_back();
+      const RegionId else_id{static_cast<uint32_t>(m.regions.size())};
+      m.regions.emplace_back();
+
+      // Then branch: binomial_logit_lpmf(n, N, eta).
+      const uint32_t logit_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(logit_ks));
+      const ValueId lp_then = add_value(m, Type::scalar());
+      m.regions[then_id.v].ops = {
+          add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, {eta},
+                 {lp_then}, logit_site, 0, kMayThrow),
+          add_op(m, OpKind::Yield, 0, {lp_then}, {})};
+
+      // Else branch: move single-use local inv_logit into the cold branch.
+      vector<OpId> eops;
+      if (local_ops.count(inv_id.v) && I.n_uses(p) == 1) {
+        eops.push_back(inv_id);
+        moved_ops.insert(inv_id.v);
+        new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), inv_id),
+                      new_ops.end());
+      }
+      const uint32_t orig_site = static_cast<uint32_t>(m.sites.size());
+      m.sites.push_back(std::move(orig_ks));
+      const ValueId lp_else = add_value(m, Type::scalar());
+      eops.push_back(add_op(m, OpKind::CallKernel,
+                            (uint16_t)KernelCall::Forward, {p}, {lp_else},
+                            orig_site, 0, kMayThrow));
+      eops.push_back(add_op(m, OpKind::Yield, 0, {lp_else}, {}));
+      m.regions[else_id.v].ops = std::move(eops);
+
+      const OpId if_op = add_op(m, OpKind::If, 0, {cond}, {out});
+      m.set_op_region(if_op, then_id, 2);
+      new_ops.push_back(if_op);
+      ++changed;
+    }
+    m.region(r).ops = std::move(new_ops);
+  };
+  walk(m.functions[fn_idx].body);
+  return changed;
+}
+
+}  // namespace
+
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
   PassStats st;
@@ -3304,9 +3848,15 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_eigen_share(m, fn_idx, &st);
     check("eigen_share");
   }
+  if (opt.const_fold && rewrite_scaled_mnc(m, fn_idx, opt) > 0) {
+    check("rewrite_scaled_mnc");
+  }
   if (opt.vectorize_for_interp) {
     vectorize_for_interp(m, fn_idx, &st, opt.block_loops);
     check("vectorize_for_interp");
+  }
+  if (opt.const_fold && rewrite_binomial_inv_logit(m, fn_idx) > 0) {
+    check("rewrite_binomial_inv_logit");
   }
   if (opt.dce) {
     pass_dce_and_cleanup(m, fn_idx, &st);

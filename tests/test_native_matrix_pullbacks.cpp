@@ -2773,6 +2773,96 @@ int main(int argc, char** argv) {
       stan::math::grad(obj.vi_);
       check(dB(0, 0), bv.adj()(0, 0), "gemm cb=1 cancel dB", true);
     }
+    // Wave 4B: thin-right left-lower (cb=2,3 incl. Accelerate pad-to-4) and
+    // right/upper triangular GEMM forward+backward dispatch against Stan Math.
+    for (int n : {16, 32, 101}) {
+      for (int cb : {2, 3}) {
+        Mat L = Mat::Zero(n, n);
+        Mat B(n, cb), seed(n, cb);
+        for (int j = 0; j < n; ++j) {
+          L(j, j) = 1.2 + 0.01 * j;
+          for (int i = j + 1; i < n; ++i)
+            L(i, j) = 0.03 * std::sin(0.17 * (i + j));
+        }
+        for (int j = 0; j < cb; ++j)
+          for (int i = 0; i < n; ++i) {
+            B(i, j) = std::sin(0.23 * (i + 1) * (j + 1));
+            seed(i, j) = std::cos(0.19 * (i + 2 * j + 1));
+          }
+        Mat out(n, cb), dL = Mat::Zero(n, n), dB = Mat::Zero(n, cb);
+        int dims[] = {n, n, cb};
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 3;
+        ctx.variant = kGemmLeftLowerTri;
+        ctx.in[0] = {L.data(), (int64_t)n * n};
+        ctx.in[1] = {B.data(), (int64_t)n * cb};
+        ctx.in_adj[0] = {dL.data(), (int64_t)n * n};
+        ctx.in_adj[1] = {dB.data(), (int64_t)n * cb};
+        ctx.out = {out.data(), (int64_t)n * cb};
+        ctx.out_adj_vec = {seed.data(), (int64_t)n * cb};
+        k.forward(ctx);
+        k.backward(ctx);
+        Mat want_out = L.triangularView<Eigen::Lower>() * B;
+        Mat want_dB = L.triangularView<Eigen::Lower>().transpose() * seed;
+        Mat want_dL = (seed * B.transpose()).triangularView<Eigen::Lower>();
+        double max_o = (out - want_out).cwiseAbs().maxCoeff();
+        double max_db = (dB - want_dB).cwiseAbs().maxCoeff();
+        double max_dl = (dL - want_dL).cwiseAbs().maxCoeff();
+        expect_true("gemm thin-right left-lower fwd", max_o < 1e-11);
+        expect_true("gemm thin-right left-lower dB", max_db < 1e-11);
+        expect_true("gemm thin-right left-lower dL", max_dl < 1e-11);
+      }
+    }
+    // Right-triangular (lower & upper) and left-upper trmm dispatch (n=32,
+    // ra=20)
+    for (uint8_t v :
+         {kGemmLeftUpperTri, kGemmRightLowerTri, kGemmRightUpperTri}) {
+      const bool is_left = (v == kGemmLeftUpperTri);
+      const bool is_lower = (v == kGemmRightLowerTri);
+      const int n = 32, other = 20;
+      const int ra = is_left ? n : other;
+      const int ca = is_left ? n : n;
+      const int cb = is_left ? other : n;
+      Mat A(ra, ca), B(ca, cb), seed(ra, cb);
+      for (int j = 0; j < ca; ++j)
+        for (int i = 0; i < ra; ++i) A(i, j) = std::sin(0.11 * (i + 3 * j));
+      for (int j = 0; j < cb; ++j)
+        for (int i = 0; i < ca; ++i) B(i, j) = std::cos(0.13 * (2 * i + j));
+      for (int j = 0; j < cb; ++j)
+        for (int i = 0; i < ra; ++i) seed(i, j) = std::sin(0.07 * (i + j + 1));
+      if (is_left)
+        A = A.triangularView<Eigen::Upper>();
+      else if (is_lower)
+        B = B.triangularView<Eigen::Lower>();
+      else
+        B = B.triangularView<Eigen::Upper>();
+      Mat out(ra, cb), dA = Mat::Zero(ra, ca), dB = Mat::Zero(ca, cb);
+      int dims[] = {ra, ca, cb};
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 3;
+      ctx.variant = static_cast<uint8_t>(v | kGemmFullTriAdj);
+      ctx.in[0] = {A.data(), (int64_t)ra * ca};
+      ctx.in[1] = {B.data(), (int64_t)ca * cb};
+      ctx.in_adj[0] = {dA.data(), (int64_t)ra * ca};
+      ctx.in_adj[1] = {dB.data(), (int64_t)ca * cb};
+      ctx.out = {out.data(), (int64_t)ra * cb};
+      ctx.out_adj_vec = {seed.data(), (int64_t)ra * cb};
+      k.forward(ctx);
+      k.backward(ctx);
+      Mat want_out = A * B;
+      Mat want_dA = seed * B.transpose();
+      Mat want_dB = A.transpose() * seed;
+      expect_true("gemm tri trmm fwd",
+                  (out - want_out).cwiseAbs().maxCoeff() < 1e-11);
+      expect_true("gemm tri trmm dA",
+                  (dA - want_dA).cwiseAbs().maxCoeff() < 1e-11);
+      expect_true("gemm tri trmm dB",
+                  (dB - want_dB).cwiseAbs().maxCoeff() < 1e-11);
+    }
     // Wave 3B R1 regression: chol_bwd_murray_col (n=36) must fall back to
     // chol_bwd_blocked on non-finite seed entries to match Stan Math's NaNs.
     {

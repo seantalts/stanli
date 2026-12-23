@@ -10,6 +10,8 @@
 
 #include "library_fns_impl.hpp"
 
+#include <stanli/dense_blas.hpp>
+
 #include <stan/math/prim/fun/chol2inv.hpp>
 #include <stan/math/prim/fun/csr_matrix_times_vector.hpp>
 #include <stan/math/prim/fun/csr_to_dense_matrix.hpp>
@@ -37,12 +39,37 @@ void determinant_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
   const double w = ctx.out_adj;
-  const CMapMat a(ctx.in[0].data, n, n);
-  // Match Stan Math's reverse-mode determinant(m): partialPivLu inverse
-  // transpose scaled by (adj * det), including NaN on singular matrices.
-  const Eigen::PartialPivLU<Mat<double>> lu(a);
-  MapMat<double>(ctx.in_adj[0].data, n, n) +=
-      (w * lu.determinant()) * lu.inverse().transpose();
+  const int64_t nn = n * n;
+  const bool use_stack = (n <= 8);
+  double stack_lu[64];
+  double stack_inv[64];
+  int64_t stack_piv[8];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+  double* lu =
+      use_stack ? stack_lu : mark.alloc<double>(static_cast<size_t>(nn));
+  double* inv =
+      use_stack ? stack_inv : mark.alloc<double>(static_cast<size_t>(nn));
+  int64_t* piv =
+      use_stack ? stack_piv : mark.alloc<int64_t>(static_cast<size_t>(n));
+  std::memcpy(lu, ctx.in[0].data, static_cast<size_t>(nn) * sizeof(double));
+  const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+  double det = 1.0;
+  for (int64_t i = 0; i < n; ++i) {
+    det *= lu[i + i * n];
+    if (piv[i] != i) det = -det;
+  }
+  std::fill_n(inv, nn, 0.0);
+  for (int64_t i = 0; i < n; ++i) inv[i + i * n] = 1.0;
+  // A^T * inv = I => inv = A^{-T}. Use portable::getrs when singular to keep
+  // IEEE 0/0 -> NaN parity with Eigen's PartialPivLU inverse.
+  if (info == 0) {
+    dense_blas::getrs_or_portable(true, n, n, lu, n, piv, inv, n);
+  } else {
+    dense_blas::portable::getrs(true, n, n, lu, n, piv, inv, n);
+  }
+  const double scale = w * det;
+  double* adj = ctx.in_adj[0].data;
+  for (int64_t i = 0; i < nn; ++i) adj[i] += scale * inv[i];
 }
 
 void log_det_spd_fwd(KernelCtx& ctx) {
@@ -77,19 +104,20 @@ void log_det_spd_bwd(KernelCtx& ctx) {
   MapMat<double>(ctx.in_adj[0].data, n, n) += ctx.out_adj * inv_a.transpose();
 }
 
-// a * b, where a term with a zero factor contributes 0 even if the other
-// factor is inf.
-Mat<double> product_without_zero_terms(const Mat<double>& a,
-                                       const Mat<double>& b) {
-  Mat<double> c = Mat<double>::Zero(a.rows(), b.cols());
-  for (Eigen::Index j = 0; j < b.cols(); ++j)
-    for (Eigen::Index k = 0; k < a.cols(); ++k) {
-      const double bkj = b(k, j);
+// a * b (n x n column-major), where a term with a zero factor contributes 0
+// even if the other factor is inf.
+void product_without_zero_terms(int64_t n, const double* a, const double* b,
+                                double* c) {
+  std::fill_n(c, n * n, 0.0);
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t k = 0; k < n; ++k) {
+      const double bkj = b[k + j * n];
       if (bkj == 0.0) continue;
-      for (Eigen::Index i = 0; i < a.rows(); ++i)
-        if (a(i, k) != 0.0) c(i, j) += a(i, k) * bkj;
+      for (int64_t i = 0; i < n; ++i) {
+        const double aik = a[i + k * n];
+        if (aik != 0.0) c[i + j * n] += aik * bkj;
+      }
     }
-  return c;
 }
 
 void chol2inv_fwd(KernelCtx& ctx) {
@@ -101,28 +129,71 @@ void chol2inv_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
   const int64_t n = ctx.idata[0];
   if (n == 0) return;
-  const CMapMat L(ctx.in[0].data, n, n);
-  const CMapMat dY(ctx.out_adj_vec.data, n, n);
+  const int64_t nn = n * n;
+  const double* L = ctx.in[0].data;
+  const double* dY = ctx.out_adj_vec.data;
   // Y = M^T M with M = L^{-1}. Follow Stan's two reverse steps rather than
   // the folded -Y (dY + dY^T) M^T: Y = M^T M can overflow where M does not,
   // and an overflowed Y times a zero adjoint gives NaN.
   //   crossprod:        dM = M (dY + dY^T)
   //   mdivide_left_tri: dL = -L^{-T} (dM M^T), lower triangle only.
-  const auto tri = L.triangularView<Eigen::Lower>();
-  const Mat<double> M = tri.solve(Mat<double>::Identity(n, n));
-  const Mat<double> S = dY + dY.transpose();
-  Mat<double> dL = M * S * M.transpose();
-  tri.transpose().solveInPlace(dL);
-  if (dL.hasNaN() && M.allFinite() && S.allFinite()) {
-    // A product that overflows to inf, times a zero entry of M, gives
-    // inf * 0 = NaN where the derivative is 0 (diagonal L of 1e-150, seed on
-    // Y11: dL00 is 0). Redo the products dropping every term with a zero
-    // factor; M^T replaces the solve with L^T.
-    const Mat<double> Mt = M.transpose();
-    dL = product_without_zero_terms(
-        Mt, product_without_zero_terms(product_without_zero_terms(M, S), Mt));
+  const bool use_stack = (n <= 8);
+  double stack_m[64];
+  double stack_s[64];
+  double stack_tmp[64];
+  double stack_dl[64];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+  double* M = use_stack ? stack_m : mark.alloc<double>(static_cast<size_t>(nn));
+  double* S = use_stack ? stack_s : mark.alloc<double>(static_cast<size_t>(nn));
+  double* tmp =
+      use_stack ? stack_tmp : mark.alloc<double>(static_cast<size_t>(nn));
+  double* dL =
+      use_stack ? stack_dl : mark.alloc<double>(static_cast<size_t>(nn));
+
+  std::fill_n(M, nn, 0.0);
+  for (int64_t i = 0; i < n; ++i) M[i + i * n] = 1.0;
+  dense_blas::trsm_or_portable(true, true, false, false, n, n, 1.0, L, n, M, n);
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t i = 0; i < n; ++i)
+      S[i + j * n] = dY[i + j * n] + dY[j + i * n];
+  dense_blas::gemm_or_portable(false, false, n, n, n, 1.0, M, n, S, n, 0.0, tmp,
+                               n);
+  dense_blas::gemm_or_portable(false, true, n, n, n, 1.0, tmp, n, M, n, 0.0, dL,
+                               n);
+  dense_blas::trsm_or_portable(true, true, true, false, n, n, 1.0, L, n, dL, n);
+
+  bool dl_has_nan = false;
+  for (int64_t i = 0; i < nn; ++i) {
+    if (std::isnan(dL[i])) {
+      dl_has_nan = true;
+      break;
+    }
   }
-  MapMat<double>(ctx.in_adj[0].data, n, n).triangularView<Eigen::Lower>() -= dL;
+  if (dl_has_nan) {
+    bool all_fin = true;
+    for (int64_t i = 0; i < nn; ++i) {
+      if (!std::isfinite(M[i]) || !std::isfinite(S[i])) {
+        all_fin = false;
+        break;
+      }
+    }
+    if (all_fin) {
+      // A product that overflows to inf, times a zero entry of M, gives
+      // inf * 0 = NaN where the derivative is 0 (diagonal L of 1e-150, seed on
+      // Y11: dL00 is 0). Redo the products dropping every term with a zero
+      // factor; M^T replaces the solve with L^T.
+      double* Mt = mark.alloc<double>(static_cast<size_t>(nn));
+      for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i < n; ++i) Mt[j + i * n] = M[i + j * n];
+      product_without_zero_terms(n, M, S, tmp);
+      product_without_zero_terms(n, tmp, Mt, dL);
+      product_without_zero_terms(n, Mt, dL, tmp);
+      std::memcpy(dL, tmp, static_cast<size_t>(nn) * sizeof(double));
+    }
+  }
+  double* adj_L = ctx.in_adj[0].data;
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t i = j; i < n; ++i) adj_L[i + j * n] -= dL[i + j * n];
 }
 
 void trace_dot_fwd(KernelCtx& ctx) {

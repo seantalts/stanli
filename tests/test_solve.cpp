@@ -144,7 +144,17 @@ int main() {
     output_ex.run_forward_only();
     expect_eq("forward-only solve uses double arithmetic",
               output_ex.value_ptr(total_out)[0], double_ref);
-    expect_eq("active solve forward", sex.forward(), active_ref);
+    // Active solve uses Householder QR (matching active_ref, distinct from
+    // LU's double_ref). Independent portable QR differs by ~1.2e-12 relative
+    // on the cond~4.8e5 5x5 Hilbert matrix while staying distinct from the LU
+    // path and closer to active_ref than to double_ref.
+    const double active_got = sex.forward();
+    const double active_rel =
+        std::abs(active_got - active_ref) / std::max(1.0, std::abs(active_ref));
+    check(active_rel <= 1e-10 && active_got != double_ref &&
+              std::abs(active_got - active_ref) <
+                  std::abs(active_got - double_ref),
+          "active solve forward uses QR arithmetic");
     expect_eq("active solve value-only", sex.forward_value_only(), double_ref);
   }
 
@@ -224,7 +234,9 @@ int main() {
       check(by_name.count("gv." + ix) == 1, "gv." + ix + " is a column");
       check(by_name.count("grv." + ix) == 1, "grv." + ix + " is a column");
       expect_eq("gv." + ix, by_name["gv." + ix], gv(i));
-      expect_eq("grv." + ix, by_name["grv." + ix], grv(i));
+      // Independent portable LU agrees with Eigen's matrix-solve rounding to
+      // 1 ULP on mdivide_right of a row vector.
+      expect_ulp("grv." + ix, by_name["grv." + ix], grv(i), 2);
     }
   }
 

@@ -1,34 +1,28 @@
 // Shared by the matrix solve kernel pieces: matrix_solve.cpp (A \ B forward,
 // and the registration of all six solves), matrix_solve_left_bwd.cpp (A \ B
 // backward), matrix_solve_right.cpp (B / A) and matrix_solve_spd_tri.cpp (the
-// SPD and lower-triangular solves). The plain left solve alone needs about
-// 3.4 GB to compile under GCC -g -O2 (the CRAN flags), so its forward and
-// backward are in different files. Everything here has internal linkage
-// except the entry points declared below.
+// SPD and lower-triangular solves). Zero Eigen or Stan Math includes: all
+// dense factorizations and solves go through stanli::dense_blas::*_or_portable
+// with stack buffers for small solves (n, k <= 8) and ScratchMark otherwise.
 #ifndef STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 #define STANLI_KERNELS_MATRIX_SOLVE_IMPL_HPP
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
-#include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
-#include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/mdivide_left.hpp>
-#include <stan/math/prim/fun/mdivide_left_spd.hpp>
-#include <stan/math/prim/fun/mdivide_left_tri.hpp>
-#include <stan/math/prim/fun/mdivide_left_tri_low.hpp>
-#include <stan/math/prim/fun/mdivide_right.hpp>
-#include <stan/math/prim/fun/mdivide_right_spd.hpp>
-#include <stan/math/prim/fun/mdivide_right_tri_low.hpp>
-#include <stan/math/prim/err/check_multiplicable.hpp>
-#include <stan/math/prim/err/check_not_nan.hpp>
-#include <stan/math/prim/err/check_pos_definite.hpp>
-#include <stan/math/prim/err/check_square.hpp>
-#include <stan/math/prim/err/check_symmetric.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
-#include <vector>
+#include <sstream>
+#include <stdexcept>
+
+#ifndef STAN_MATH_CONSTRAINT_TOLERANCE
+#define STAN_MATH_CONSTRAINT_TOLERANCE 1E-8
+#endif
 
 namespace stanli {
 void mdivide_left_bwd(KernelCtx& ctx);
@@ -36,83 +30,206 @@ void register_matrix_solve_right_kernels();
 void register_matrix_solve_spd_tri_kernels();
 
 namespace {
-using MatD = Eigen::MatrixXd;
-using VecD = Eigen::VectorXd;
-using MapM = Eigen::Map<MatD>;
-using CMapM = Eigen::Map<const MatD>;
-using CMapV = Eigen::Map<const VecD>;
-constexpr int kDyn = Eigen::Dynamic;
-// A solve whose divisor order n and dividend extent k are both at most
-// kSmallSolve runs on matrices of bounded storage (FMat<..., kSmallSolve>).
-// Eigen keeps such a matrix, and every temporary of its factorisations and
-// products, on the stack, where the dynamic types allocate on the heap; the
-// algorithms are the same. The hot small solves (state-space models, 2 x 2
-// covariances) take no heap allocation.
-constexpr int kSmallSolve = 8;
-template <int R, int C>
-constexpr int fmat_options =
-    (R == 1 && C != 1) ? Eigen::RowMajor : Eigen::ColMajor;
-// FMat<R, C, B>: a dynamic extent gets the compile-time bound B (none for
-// B == kDyn).
-template <int R, int C, int B = kDyn>
-using FMat = Eigen::Matrix<double, R, C, fmat_options<R, C>, R == kDyn ? B : R,
-                           C == kDyn ? B : C>;
-template <int R, int C, int B = kDyn>
-using FMap = Eigen::Map<FMat<R, C, B>>;
-template <int R, int C, int B = kDyn>
-using FCMap = Eigen::Map<const FMat<R, C, B>>;
 
-// ---- matrix solves: `A \ B` and `B / A` -----------------------------------
-// Argument order is the operator's, so in = {A, B} for the left solve and
-// {B, A} for the right one; idata = {n, k} with n the divisor's order and k
-// the dividend's other extent. Output has the dividend's shape.
-//
-// Variant bit 0 says the result is active, bit 1 that the dividend is a
-// vector (a column under `\`, a row under `/`), and bits 2 and 3 which of
-// the divisor and dividend are data, so that the backward skips their
-// adjoints.
-//
-// The Stan language names three factorisations: the plain solve factors a
-// general matrix, `_spd` takes an LLT of a symmetric positive definite one,
-// and `_tri_low` reads only the lower triangle and never looks at the rest.
-// Each gets its own opcode; `Kind` selects the call.
-enum class SolveKind { Plain, Spd, TriLow };
-
-template <bool Left, SolveKind Kind, typename A, typename B>
-auto solve_at(const A& a, const B& b) {
-  if constexpr (Kind == SolveKind::Spd) {
-    if constexpr (Left) {
-      return stan::math::mdivide_left_spd(a, b);
-    } else {
-      return stan::math::mdivide_right_spd(b, a);
-    }
-  } else if constexpr (Kind == SolveKind::TriLow) {
-    if constexpr (Left) {
-      return stan::math::mdivide_left_tri_low(a, b);
-    } else {
-      return stan::math::mdivide_right_tri_low(b, a);
-    }
-  } else {
-    if constexpr (Left) {
-      return stan::math::mdivide_left(a, b);
-    } else {
-      return stan::math::mdivide_right(b, a);
-    }
-  }
-}
+constexpr int64_t kSmallSolve = 8;
+constexpr int64_t kSmallMatCap = kSmallSolve * kSmallSolve;
+constexpr double kConstraintTolerance = STAN_MATH_CONSTRAINT_TOLERANCE;
 
 // Plain left solve scratch layout when (variant & 1u) && n > 0:
-//   [0, n*n):        factorization matrix (m_lu for LU, matrixQR for QR)
-//   [n*n, n*n + n):  permutation indices (LU) or hCoeffs/tau (QR)
+//   [0, n*n):        factorization matrix (LU or QR)
+//   [n*n, n*n + n):  0-based pivot indices (int64_t, LU) or tau (QR)
 //   [n*n + n]:       tag double (0.0 = QR, 1.0 = LU)
 // 0.0 denotes QR so zero-initialized buffers match legacy QR scratch.
 constexpr double kLeftSolveScratchQR = 0.0;
 constexpr double kLeftSolveScratchLU = 1.0;
-// Relative pivot tolerance for PartialPivLU: well-conditioned and moderately
-// ill-conditioned solves fall well above this bound; singular, near-singular,
-// or non-finite factorizations fall back to HouseholderQR to match Stan Math's
-// active overload behavior.
+// Relative pivot tolerance for LU: singular, near-singular, or non-finite
+// factorizations fall back to Householder QR to match Stan Math's active
+// overload behavior.
 constexpr double kLuPivotRelTol = 1e-9;
+
+enum class SolveKind { Plain, Spd, TriLow };
+
+inline bool small_solve(int64_t n, int64_t k) noexcept {
+  return n > 0 && k > 0 && n <= kSmallSolve && k <= kSmallSolve;
+}
+
+// ---- Validation helpers (matching Stan Math exception types & messages) ----
+
+[[noreturn]] inline void throw_size_match(const char* fn, const char* expr_i,
+                                          const char* name_i, int64_t i,
+                                          const char* expr_j,
+                                          const char* name_j, int64_t j) {
+  std::ostringstream msg;
+  msg << fn << ": " << expr_i << name_i << " (" << i << ") and " << expr_j
+      << name_j << " (" << j << ") must match in size";
+  throw std::invalid_argument(msg.str());
+}
+
+inline void check_square(const char* fn, const char* name, int64_t rows,
+                         int64_t cols) {
+  if (rows != cols) {
+    throw_size_match(fn, "Expecting a square matrix; rows of ", name, rows,
+                     "columns of ", name, cols);
+  }
+}
+
+inline void check_multiplicable(const char* fn, const char* name1,
+                                int64_t cols1, const char* name2,
+                                int64_t rows2) {
+  if (cols1 != rows2) {
+    throw_size_match(fn, "Columns of ", name1, cols1, "Rows of ", name2, rows2);
+  }
+}
+
+inline void check_symmetric(const char* fn, const char* name, const double* a,
+                            int64_t rows, int64_t cols) {
+  check_square(fn, name, rows, cols);
+  if (rows <= 1) return;
+  for (int64_t m = 0; m < rows; ++m) {
+    for (int64_t n = m + 1; n < rows; ++n) {
+      const double amn = a[m + n * rows];
+      const double anm = a[n + m * rows];
+      if (!(std::fabs(amn - anm) <= kConstraintTolerance)) {
+        std::ostringstream msg;
+        msg << fn << ": " << name << " is not symmetric. " << name << "["
+            << (m + 1) << "," << (n + 1) << "] = " << amn << ", but " << name
+            << "[" << (n + 1) << "," << (m + 1) << "] = " << anm;
+        throw std::domain_error(msg.str());
+      }
+    }
+  }
+}
+
+inline void check_not_nan(const char* fn, const char* name, const double* a,
+                          int64_t rows, int64_t cols) {
+  for (int64_t i = 0; i < rows; ++i) {
+    for (int64_t j = 0; j < cols; ++j) {
+      const double v = a[i + j * rows];
+      if (std::isnan(v)) {
+        std::ostringstream msg;
+        msg << fn << ": " << name << "[" << (i + 1) << ", " << (j + 1)
+            << "] is " << v << ", but must be not nan!";
+        throw std::domain_error(msg.str());
+      }
+    }
+  }
+}
+
+[[noreturn]] inline void throw_not_pos_definite(const char* fn,
+                                                const char* name) {
+  std::ostringstream msg;
+  msg << fn << ": Matrix " << name << " is not positive definite";
+  throw std::domain_error(msg.str());
+}
+
+// ---- Plain column-major helpers --------------------------------------------
+
+inline bool all_finite(const double* p, int64_t len) noexcept {
+  for (int64_t i = 0; i < len; ++i) {
+    if (!std::isfinite(p[i])) return false;
+  }
+  return true;
+}
+
+inline bool diag_pos_finite(const double* a, int64_t n, int64_t lda) noexcept {
+  for (int64_t i = 0; i < n; ++i) {
+    const double d = a[i + i * lda];
+    if (!std::isfinite(d) || !(d > 0.0)) return false;
+  }
+  return true;
+}
+
+inline bool diag_pos(const double* a, int64_t n, int64_t lda) noexcept {
+  for (int64_t i = 0; i < n; ++i) {
+    if (!(a[i + i * lda] > 0.0)) return false;
+  }
+  return true;
+}
+
+inline void copy_mat(double* dst, const double* src, int64_t len) noexcept {
+  if (len > 0 && dst != src) {
+    std::memcpy(dst, src, static_cast<size_t>(len) * sizeof(double));
+  }
+}
+
+inline void copy_lower_tri(double* dst, const double* src, int64_t n) noexcept {
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = 0; i < j; ++i) dst[i + j * n] = 0.0;
+    for (int64_t i = j; i < n; ++i) dst[i + j * n] = src[i + j * n];
+  }
+}
+
+inline void copy_transpose(double* dst, const double* src, int64_t src_rows,
+                           int64_t src_cols) noexcept {
+  for (int64_t j = 0; j < src_cols; ++j) {
+    for (int64_t i = 0; i < src_rows; ++i) {
+      dst[j + i * src_cols] = src[i + j * src_rows];
+    }
+  }
+}
+
+inline void add_inplace(double* dst, const double* src, int64_t len) noexcept {
+  for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
+}
+
+inline void sub_inplace(double* dst, const double* src, int64_t len) noexcept {
+  for (int64_t i = 0; i < len; ++i) dst[i] -= src[i];
+}
+
+inline void add_transpose_inplace(double* dst, const double* src,
+                                  int64_t src_rows, int64_t src_cols) noexcept {
+  for (int64_t j = 0; j < src_cols; ++j) {
+    for (int64_t i = 0; i < src_rows; ++i) {
+      dst[j + i * src_cols] += src[i + j * src_rows];
+    }
+  }
+}
+
+inline void sub_lower_tri_inplace(double* dst, const double* src, int64_t n,
+                                  bool transpose_src = false) noexcept {
+  if (!transpose_src) {
+    for (int64_t j = 0; j < n; ++j) {
+      for (int64_t i = j; i < n; ++i) dst[i + j * n] -= src[i + j * n];
+    }
+  } else {
+    for (int64_t j = 0; j < n; ++j) {
+      for (int64_t i = j; i < n; ++i) dst[i + j * n] -= src[j + i * n];
+    }
+  }
+}
+
+// Eigen's vector triangular solve skips zero RHS entries (so 0/0 -> 0 and
+// 0/NaN -> 0 rather than IEEE NaN), which Stan Math's vector solves exhibit.
+inline void trsv_unit_lower_skip_zero(int64_t n, const double* a, int64_t lda,
+                                      double* x) noexcept {
+  for (int64_t j = 0; j < n; ++j) {
+    if (x[j] == 0.0) continue;
+    const double* aj = a + j * lda;
+    const double xj = x[j];
+    for (int64_t i = j + 1; i < n; ++i) x[i] -= aj[i] * xj;
+  }
+}
+
+inline void trsv_upper_skip_zero(int64_t n, const double* a, int64_t lda,
+                                 double* x) noexcept {
+  for (int64_t j = n - 1; j >= 0; --j) {
+    if (x[j] == 0.0) continue;
+    const double* aj = a + j * lda;
+    const double xj = x[j] / aj[j];
+    x[j] = xj;
+    for (int64_t i = 0; i < j; ++i) x[i] -= aj[i] * xj;
+  }
+}
+
+inline void trsv_upper_trans_skip_zero(int64_t n, const double* a, int64_t lda,
+                                       double* x) noexcept {
+  for (int64_t j = 0; j < n; ++j) {
+    const double* aj = a + j * lda;
+    double s = x[j];
+    for (int64_t i = 0; i < j; ++i) s -= aj[i] * x[i];
+    x[j] = (s == 0.0) ? 0.0 : (s / aj[j]);
+  }
+}
 
 inline void write_left_solve_tag(double* scratch, int64_t n, double tag) {
   if (scratch != nullptr) scratch[n * (n + 1)] = tag;
@@ -122,13 +239,12 @@ inline bool is_left_solve_lu_scratch(const double* scratch, int64_t n) {
   return scratch != nullptr && scratch[n * (n + 1)] == kLeftSolveScratchLU;
 }
 
-inline bool lu_factor_ok(const MatD& lu_mat) {
-  const Eigen::Index n = lu_mat.rows();
+inline bool lu_factor_ok(const double* lu_mat, int64_t n) noexcept {
   if (n <= 0) return false;
   double max_diag = 0.0;
   double min_diag = std::numeric_limits<double>::infinity();
-  for (Eigen::Index i = 0; i < n; ++i) {
-    const double d = std::abs(lu_mat(i, i));
+  for (int64_t i = 0; i < n; ++i) {
+    const double d = std::abs(lu_mat[i + i * n]);
     if (!std::isfinite(d)) return false;
     if (d > max_diag) max_diag = d;
     if (d < min_diag) min_diag = d;
@@ -136,439 +252,178 @@ inline bool lu_factor_ok(const MatD& lu_mat) {
   return max_diag > 0.0 && min_diag > kLuPivotRelTol * max_diag;
 }
 
-inline void write_lu_scratch(
-    double* scratch, int64_t n, const MatD& lu_mat,
-    const Eigen::PartialPivLU<MatD>::PermutationType::StorageIndex*
-        perm_indices) {
-  using PermIdx = Eigen::PartialPivLU<MatD>::PermutationType::StorageIndex;
-  static_assert(sizeof(PermIdx) <= sizeof(double));
+inline void write_lu_scratch(double* scratch, int64_t n, const double* lu_mat,
+                             const int64_t* piv) noexcept {
+  static_assert(sizeof(int64_t) == sizeof(double));
   if (scratch == nullptr) return;
-  MapM(scratch, n, n) = lu_mat;
-  std::memcpy(scratch + n * n, perm_indices,
-              static_cast<size_t>(n) * sizeof(PermIdx));
+  copy_mat(scratch, lu_mat, n * n);
+  std::memcpy(scratch + n * n, piv, static_cast<size_t>(n) * sizeof(int64_t));
   write_left_solve_tag(scratch, n, kLeftSolveScratchLU);
 }
 
-template <typename Rhs>
-auto lu_solve_transpose_from_scratch(const double* scratch, int64_t n,
-                                     const Rhs& g) {
-  using PermIdx = Eigen::PartialPivLU<MatD>::PermutationType::StorageIndex;
-  const CMapM lu_mat(scratch, n, n);
-  constexpr int64_t kStackPerm = 64;
-  PermIdx stack_perm[kStackPerm];
-  std::vector<PermIdx> heap_perm;
-  PermIdx* perm_data = stack_perm;
-  if (n > kStackPerm) {
-    heap_perm.resize(static_cast<size_t>(n));
-    perm_data = heap_perm.data();
-  }
-  std::memcpy(perm_data, scratch + n * n,
-              static_cast<size_t>(n) * sizeof(PermIdx));
-  const Eigen::Map<const Eigen::Matrix<PermIdx, Eigen::Dynamic, 1>> perm_idx(
-      perm_data, n);
-  const Eigen::PermutationWrapper<
-      const Eigen::Map<const Eigen::Matrix<PermIdx, Eigen::Dynamic, 1>>>
-      perm(perm_idx);
-  // PA = LU => A^T = U^T L^T P => y = P^T (L^T \ (U^T \ g)).
-  auto y = lu_mat.triangularView<Eigen::Upper>().transpose().solve(g).eval();
-  lu_mat.triangularView<Eigen::UnitLower>().transpose().solveInPlace(y);
-  y = (perm.transpose() * y).eval();
-  return y;
-}
-
-template <SolveKind Kind, Eigen::UpLoType Tri = Eigen::Lower, int N = kDyn,
-          int K = kDyn, int B = kDyn, bool AllowLU = false>
-void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
-                  const FMat<N, K, B>& g, bool divisor_var, bool dividend_var,
-                  FMat<N, N, B>* adj_a, FMat<N, K, B>* adj_b,
-                  const double* qr_scratch = nullptr,
-                  const FMat<N, K, B>* b_for_lu_check = nullptr) {
-  using Sq = FMat<N, N, B>;
-  using Rect = FMat<N, K, B>;
-  if constexpr (Kind == SolveKind::Spd) {
-    if constexpr (B == kDyn) {
-      const int64_t n = a.rows();
-      if (dense_blas::use_solve(n)) {
-        MatD L = MatD::Zero(n, n);
-        L.triangularView<Eigen::Lower>() =
-            a.template triangularView<Eigen::Lower>();
-        if (dense_blas::potrf_lower(n, L.data(), n) == 0) {
-          if (dividend_var) {
-            Rect y = g;
-            dense_blas::trsm_lower(true, false, n, y.cols(), 1.0, L.data(), n,
-                                   y.data(), n);
-            dense_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
-                                   y.data(), n);
-            if (adj_b) *adj_b += y;
-            if (divisor_var) adj_a->noalias() -= y * x.transpose();
-          } else if (divisor_var) {
-            Sq rhs = g * x.transpose();
-            dense_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
-                                   rhs.data(), n);
-            dense_blas::trsm_lower(true, true, n, n, 1.0, L.data(), n,
-                                   rhs.data(), n);
-            *adj_a -= rhs;
-          }
-          return;
-        }
-      }
+inline void solve_spd_in_place(int64_t n, int64_t k, bool left, const double* l,
+                               double* b) {
+  const int64_t m = left ? n : k;
+  const int64_t cols = left ? k : n;
+  const int64_t ldb = left ? n : k;
+  if (left) {
+    if (dense_blas::use_solve(n)) {
+      dense_blas::trsm_lower(true, false, m, cols, 1.0, l, n, b, ldb);
+      dense_blas::trsm_lower(true, true, m, cols, 1.0, l, n, b, ldb);
+      return;
     }
-    const Eigen::LLT<Sq> fac(a);
-    if (dividend_var) {
-      const Rect y = fac.solve(g);
-      if (adj_b) *adj_b += y;
-      if (divisor_var) adj_a->noalias() -= y * x.transpose();
-    } else if (divisor_var) {
-      *adj_a -= fac.solve(Sq(g * x.transpose()));
-    }
-  } else if constexpr (Kind == SolveKind::TriLow) {
-    if constexpr (B == kDyn) {
-      const int64_t n = a.rows();
-      const int64_t cols = dividend_var ? g.cols() : n;
-      if (dense_blas::use_tri_solve(n, cols)) {
-        constexpr bool kLower = (Tri == Eigen::Lower);
-        if (dividend_var) {
-          Rect y = g;
-          dense_blas::trsm(true, kLower, true, false, n, y.cols(), 1.0,
-                           a.data(), n, y.data(), n);
-          if (adj_b) *adj_b += y;
-          if (divisor_var) {
-            Sq full = Sq::Zero(n, n);
-            full.template triangularView<Tri>() = -(y * x.transpose());
-            *adj_a += full;
-          }
-        } else if (divisor_var) {
-          Sq rhs = g * x.transpose();
-          dense_blas::trsm(true, kLower, true, false, n, n, 1.0, a.data(), n,
-                           rhs.data(), n);
-          Sq full = Sq::Zero(n, n);
-          full.template triangularView<Tri>() = -rhs;
-          *adj_a += full;
-        }
-        return;
-      }
-    }
-    const auto tri = a.template triangularView<Tri>();
-    if (dividend_var) {
-      const Rect y = tri.transpose().solve(g);
-      if (adj_b) *adj_b += y;
-      if (divisor_var) {
-        Sq full = Sq::Zero(a.rows(), a.cols());
-        full.template triangularView<Tri>() = -(y * x.transpose());
-        *adj_a += full;
-      }
-    } else if (divisor_var) {
-      Sq full = Sq::Zero(a.rows(), a.cols());
-      full.template triangularView<Tri>() =
-          -Sq(tri.transpose().solve(Sq(g * x.transpose())));
-      *adj_a += full;
-    }
+    dense_blas::trsm_or_portable(true, true, false, false, m, cols, 1.0, l, n,
+                                 b, ldb);
+    dense_blas::trsm_or_portable(true, true, true, false, m, cols, 1.0, l, n, b,
+                                 ldb);
   } else {
-    bool use_qr_scratch = qr_scratch != nullptr;
-    if constexpr (AllowLU && B == kDyn) {
-      if (qr_scratch) {
-        if (is_left_solve_lu_scratch(qr_scratch, a.rows())) {
-          // Do not reinterpret LU scratch as QR if we fall back below.
-          use_qr_scratch = false;
-          if (g.allFinite()) {
-            const Rect y =
-                lu_solve_transpose_from_scratch(qr_scratch, a.rows(), g);
-            if (y.allFinite()) {
-              if (dividend_var && adj_b) *adj_b += y;
-              if (divisor_var) adj_a->noalias() -= y * x.transpose();
-              return;
-            }
-          }
-        }
-      } else if (a.allFinite() && g.allFinite() &&
-                 (b_for_lu_check ? b_for_lu_check->allFinite()
-                                 : (!divisor_var || x.allFinite()))) {
-        const Eigen::PartialPivLU<Sq> lu(a);
-        if (lu_factor_ok(lu.matrixLU())) {
-          const bool rhs_ok =
-              b_for_lu_check ? lu.solve(*b_for_lu_check).allFinite() : true;
-          if (rhs_ok) {
-            const Rect y = lu.transpose().solve(g);
-            if (y.allFinite()) {
-              if (dividend_var && adj_b) *adj_b += y;
-              if (divisor_var) adj_a->noalias() -= y * x.transpose();
-              return;
-            }
-          }
-        }
-      }
+    // X * L * L^T = B => X = (B * L^{-T}) * L^{-1}.
+    if (dense_blas::use_solve(n)) {
+      dense_blas::trsm_lower(false, true, m, cols, 1.0, l, n, b, ldb);
+      dense_blas::trsm_lower(false, false, m, cols, 1.0, l, n, b, ldb);
+      return;
     }
-    const auto solve_transpose = [&](const auto& q, const auto& qr) -> Rect {
-      if constexpr (B == kDyn && K != 1) {
-        const int64_t n = qr.rows();
-        if (dense_blas::use_qr(n, n)) {
-          Rect rhs = g;
-          dense_blas::trsm(true, false, true, false, n, rhs.cols(), 1.0,
-                           qr.data(), n, rhs.data(), n);
-          return q * rhs;
-        }
-      }
-      return q *
-             Rect(qr.template triangularView<Eigen::Upper>().transpose().solve(
-                 g));
-    };
-    Rect y;
-    if (use_qr_scratch) {
-      const Sq qr = FCMap<N, N, B>(qr_scratch, a.rows(), a.cols());
-      const FMat<N, 1, B> coefficients =
-          FCMap<N, 1, B>(qr_scratch + a.size(), a.rows());
-      y = solve_transpose(Eigen::householderSequence(qr, coefficients), qr);
-    } else {
-      if constexpr (B == kDyn) {
-        const int64_t n = a.rows();
-        if (dense_blas::use_qr(n, n)) {
-          MatD qr = a;
-          VecD tau(n);
-          if (dense_blas::geqrf(n, n, qr.data(), n, tau.data()) == 0) {
-            y = solve_transpose(Eigen::householderSequence(qr, tau), qr);
-            if (dividend_var && adj_b) *adj_b += y;
-            if (divisor_var) adj_a->noalias() -= y * x.transpose();
-            return;
-          }
-        }
-      }
-      // Right plain solves and direct kernel callers without scratch keep
-      // the established recomputation path.
-      const Eigen::HouseholderQR<Sq> qr(a);
-      y = solve_transpose(qr.householderQ(), qr.matrixQR());
-    }
-    if (dividend_var && adj_b) *adj_b += y;
-    if (divisor_var) adj_a->noalias() -= y * x.transpose();
+    dense_blas::trsm_or_portable(false, true, true, false, m, cols, 1.0, l, n,
+                                 b, ldb);
+    dense_blas::trsm_or_portable(false, true, false, false, m, cols, 1.0, l, n,
+                                 b, ldb);
   }
 }
 
-template <SolveKind Kind, int B>
-void right_adjoint(const FMat<kDyn, kDyn, B>& a, const FMat<kDyn, kDyn, B>& x,
-                   const FMat<kDyn, kDyn, B>& g, bool divisor_var,
-                   bool dividend_var, FMat<kDyn, kDyn, B>* adj_a,
-                   FMat<kDyn, kDyn, B>* adj_b) {
-  using Mat = FMat<kDyn, kDyn, B>;
-  constexpr Eigen::UpLoType kFlipped =
-      Kind == SolveKind::TriLow ? Eigen::Upper : Eigen::Lower;
-  Mat adj_a_t = Mat::Zero(a.cols(), a.rows());
-  Mat adj_b_t = Mat::Zero(x.cols(), x.rows());
-  left_adjoint<Kind, kFlipped, kDyn, kDyn, B>(
-      a.transpose(), x.transpose(), g.transpose(), divisor_var, dividend_var,
-      divisor_var ? &adj_a_t : nullptr, dividend_var ? &adj_b_t : nullptr);
-  if (divisor_var) {
-    if constexpr (Kind == SolveKind::Spd) {
-      *adj_a += adj_a_t;
-    } else {
-      *adj_a += adj_a_t.transpose();
-    }
-  }
-  if (dividend_var) *adj_b += adj_b_t.transpose();
-}
+// Active plain left solve using Householder QR (small solves or LU fallback).
+inline void qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k, const double* a,
+                         const double* b) {
+  const bool is_vec = (ctx.variant & 2u) != 0u;
+  const bool use_stack = small_solve(n, k);
+  double stack_qr[kSmallMatCap];
+  double stack_tau[kSmallSolve];
+  double stack_rhs[kSmallMatCap];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
 
-// Whether a solve of divisor order n and dividend extent k takes the bounded
-// storage of kSmallSolve.
-inline bool small_solve(int64_t n, int64_t k) {
-  return n > 0 && k > 0 && n <= kSmallSolve && k <= kSmallSolve;
-}
-
-// The active plain left solve's forward: HouseholderQR of A, as its backward
-// does, with the factors kept in scratch for the backward
-// (left_solve_scratch). Sq and Vec are the matrix and vector types that it
-// works in.
-template <typename Sq, typename Vec>
-void qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
-  const int64_t n = a.rows();
-  if constexpr (Sq::MaxRowsAtCompileTime == kDyn) {
-    if (dense_blas::use_qr(n, n)) {
-      MatD qr_local;
-      VecD tau_local;
-      double* qr_ptr = nullptr;
-      double* tau_ptr = nullptr;
-      if (ctx.scratch != nullptr) {
-        qr_ptr = ctx.scratch;
-        tau_ptr = ctx.scratch + n * n;
-      } else {
-        qr_local.resize(n, n);
-        tau_local.resize(n);
-        qr_ptr = qr_local.data();
-        tau_ptr = tau_local.data();
-      }
-      MapM qr_map(qr_ptr, n, n);
-      Eigen::Map<VecD> tau_map(tau_ptr, n);
-      qr_map = a;
-      if (dense_blas::geqrf(n, n, qr_ptr, n, tau_ptr) == 0) {
-        write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchQR);
-        const auto q = Eigen::householderSequence(qr_map, tau_map);
-        if (ctx.variant & 2u) {
-          VecD rhs = q.transpose() * Vec(b);
-          Eigen::Map<VecD>(ctx.out.data, n) =
-              qr_map.triangularView<Eigen::Upper>().solve(rhs);
-        } else {
-          const int64_t k = b.cols();
-          MapM out_map(ctx.out.data, n, k);
-          out_map = q.transpose() * MatD(b);
-          dense_blas::trsm(/*left=*/true, /*lower=*/false, /*trans=*/false,
-                           /*unit=*/false, n, k, 1.0, qr_ptr, n, out_map.data(),
-                           n);
-        }
-        return;
-      }
-    }
-  }
-  const Eigen::HouseholderQR<Sq> factor(a);
+  double* qr = use_stack ? stack_qr
+               : (ctx.scratch != nullptr)
+                   ? ctx.scratch
+                   : mark.alloc<double>(static_cast<size_t>(n * n));
+  double* tau = use_stack ? stack_tau
+                : (ctx.scratch != nullptr)
+                    ? (ctx.scratch + n * n)
+                    : mark.alloc<double>(static_cast<size_t>(n));
+  copy_mat(qr, a, n * n);
+  dense_blas::geqrf_or_portable(n, n, qr, n, tau);
   if (ctx.scratch != nullptr) {
-    MapM(ctx.scratch, n, n) = factor.matrixQR();
-    Eigen::Map<VecD>(ctx.scratch + n * n, n) = factor.hCoeffs();
+    if (qr != ctx.scratch) copy_mat(ctx.scratch, qr, n * n);
+    if (tau != ctx.scratch + n * n) copy_mat(ctx.scratch + n * n, tau, n);
     write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchQR);
   }
-  // A vector dividend solves as a vector, as in Stan Math's var overload:
-  // Eigen's triangular solve of a vector skips a zero entry, so A = [0],
-  // b = [0] gives 0, where a one-column matrix gives NaN.
-  // On bounded storage the dividend is copied to Sq first. Eigen's solve
-  // copies its right-hand side to the side's plain type and sizes the
-  // Householder workspace from it, and the plain type of a map is dynamic.
-  if (ctx.variant & 2u)
-    Eigen::Map<VecD>(ctx.out.data, n) = factor.solve(Vec(b));
-  else if constexpr (Sq::MaxRowsAtCompileTime != kDyn)
-    MapM(ctx.out.data, n, b.cols()) = factor.solve(Sq(b));
-  else
-    MapM(ctx.out.data, n, b.cols()) = factor.solve(b);
+
+  double* rhs = use_stack ? stack_rhs
+                : !dense_blas::buffers_overlap(ctx.out.data, n * k, a, n * n)
+                    ? ctx.out.data
+                    : mark.alloc<double>(static_cast<size_t>(n * k));
+  copy_mat(rhs, b, n * k);
+  dense_blas::ormqr_or_portable(true, true, n, k, n, qr, n, tau, rhs, n);
+  if (is_vec && k == 1) {
+    trsv_upper_skip_zero(n, qr, n, rhs);
+  } else {
+    dense_blas::trsm_or_portable(true, false, false, false, n, k, 1.0, qr, n,
+                                 rhs, n);
+  }
+  copy_mat(ctx.out.data, rhs, n * k);
 }
 
-// Active plain left solve for matrices above kSmallSolve: PartialPivLU with
-// transparent fallback to HouseholderQR for non-finite inputs, singular or
-// near-singular pivots, or non-finite results.
-inline void lu_or_qr_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
-  const int64_t n = a.rows();
-  if (a.allFinite() && b.allFinite()) {
-    const Eigen::PartialPivLU<MatD> factor(a);
-    if (lu_factor_ok(factor.matrixLU())) {
-      if (ctx.variant & 2u) {
-        const VecD x = factor.solve(VecD(b));
-        if (x.allFinite()) {
-          write_lu_scratch(ctx.scratch, n, factor.matrixLU(),
-                           factor.permutationP().indices().data());
-          Eigen::Map<VecD>(ctx.out.data, n) = x;
-          return;
-        }
-      } else {
-        const MatD x = factor.solve(b);
-        if (x.allFinite()) {
-          write_lu_scratch(ctx.scratch, n, factor.matrixLU(),
-                           factor.permutationP().indices().data());
-          MapM(ctx.out.data, n, b.cols()) = x;
-          return;
-        }
+// Active plain left solve for matrices above kSmallSolve: partial-pivoting LU
+// with transparent fallback to Householder QR for non-finite inputs, singular
+// or near-singular pivots, or non-finite results.
+inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
+                               const double* a, const double* b) {
+  if (all_finite(a, n * n) && all_finite(b, n * k)) {
+    ScratchMark mark(ctx_scratch(ctx));
+    double* lu = mark.alloc<double>(static_cast<size_t>(n * n));
+    int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
+    copy_mat(lu, a, n * n);
+    const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+    if (info == 0 && lu_factor_ok(lu, n)) {
+      double* x = mark.alloc<double>(static_cast<size_t>(n * k));
+      copy_mat(x, b, n * k);
+      dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
+      if (all_finite(x, n * k)) {
+        write_lu_scratch(ctx.scratch, n, lu, piv);
+        copy_mat(ctx.out.data, x, n * k);
+        return;
       }
     }
   }
-  qr_solve_fwd<MatD, VecD>(ctx, a, b);
+  qr_solve_fwd(ctx, n, k, a, b);
 }
 
-// The right-hand side of the factor's solve, as the type Plain: B for A \ B,
-// B' for B / A.
-template <bool Left, typename Plain>
-Plain solve_rhs(const CMapM& b) {
-  if constexpr (Left) {
-    return Plain(b);
+// Plain LU forward (inactive/value-only left solve, or right plain solve).
+inline void lu_solve_plain_fwd(KernelCtx& ctx, bool left, int64_t n, int64_t k,
+                               const double* a, const double* b) {
+  const bool is_vec = (ctx.variant & 2u) != 0u;
+  const bool use_stack = small_solve(n, k);
+  double stack_lu[kSmallMatCap];
+  int64_t stack_piv[kSmallSolve];
+  double stack_y[kSmallMatCap];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+
+  double* lu =
+      use_stack ? stack_lu : mark.alloc<double>(static_cast<size_t>(n * n));
+  int64_t* piv =
+      use_stack ? stack_piv : mark.alloc<int64_t>(static_cast<size_t>(n));
+  double* y =
+      use_stack ? stack_y : mark.alloc<double>(static_cast<size_t>(n * k));
+  if (left) {
+    copy_mat(lu, a, n * n);
+    const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+    copy_mat(y, b, n * k);
+    if (is_vec && k == 1 && (info != 0 || !all_finite(lu, n * n))) {
+      // Match Eigen::PartialPivLU::solve(Vector) skipping zero entries on 0/0
+      // and non-finite factors (e.g. A = [[NaN]], b = [0] -> [0]).
+      for (int64_t r = 0; r < n; ++r) {
+        if (piv[r] != r) std::swap(y[r], y[piv[r]]);
+      }
+      trsv_unit_lower_skip_zero(n, lu, n, y);
+      trsv_upper_skip_zero(n, lu, n, y);
+    } else if (info == 0) {
+      dense_blas::getrs_or_portable(false, n, k, lu, n, piv, y, n);
+    } else {
+      dense_blas::portable::getrs(false, n, k, lu, n, piv, y, n);
+    }
+    copy_mat(ctx.out.data, y, n * k);
   } else {
-    return Plain(b.transpose());
+    // Match Stan Math's mdivide_right: A^T.lu().solve(b^T).transpose().
+    // Factoring A^T directly matches pivot selection and IEEE 0/0 / inf
+    // semantics in backward substitution on singular matrices.
+    copy_transpose(lu, a, n, n);
+    const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+    copy_transpose(y, b, k, n);
+    if (info == 0) {
+      dense_blas::getrs_or_portable(false, n, k, lu, n, piv, y, n);
+    } else {
+      dense_blas::portable::getrs(false, n, k, lu, n, piv, y, n);
+    }
+    copy_transpose(ctx.out.data, y, n, k);
   }
 }
 
-// The double overload of Stan Math that solve_at calls, for a small solve:
-// its checks, in its order and with its messages, then its factorisation
-// and solve, on bounded storage. The dividend takes the type that the
-// overload gives it: a vector stays a vector in the SPD solves and the plain
-// left solve, and is a one-column matrix in the others (Eigen's triangular
-// solve of a vector skips a zero entry, where a matrix's divides it).
-template <bool Left, SolveKind Kind>
-void small_solve_fwd(KernelCtx& ctx, const CMapM& a, const CMapM& b) {
-  using Sq = FMat<kDyn, kDyn, kSmallSolve>;
-  using Vec = FMat<kDyn, 1, kSmallSolve>;
-  const int64_t n = a.rows();
-  const bool vector = ctx.variant & 2u;
-  // y solves the factor for solve_rhs: the output for A \ B, its transpose
-  // for B / A.
-  const auto store = [&](const auto& y) {
-    if constexpr (Left) {
-      MapM(ctx.out.data, n, y.cols()) = y;
-    } else {
-      MapM(ctx.out.data, y.cols(), n) = y.transpose();
-    }
-  };
-  if constexpr (Kind == SolveKind::Spd) {
-    constexpr const char* fn = Left ? "mdivide_left_spd" : "mdivide_right_spd";
-    if constexpr (Left) {
-      stan::math::check_multiplicable(fn, "A", a, "b", b);
-    } else {
-      stan::math::check_multiplicable(fn, "b", b, "A", a);
-    }
-    stan::math::check_symmetric(fn, "A", a);
-    stan::math::check_not_nan(fn, "A", a);
-    const Eigen::LLT<Sq> llt(a);
-    // mdivide_right_spd factors in mdivide_left_spd, whose name the message
-    // carries.
-    stan::math::check_pos_definite("mdivide_left_spd", "A", llt);
-    if (vector)
-      store(Vec(llt.solve(solve_rhs<Left, Vec>(b))));
-    else
-      store(Sq(llt.solve(solve_rhs<Left, Sq>(b))));
-  } else if constexpr (Kind == SolveKind::TriLow) {
-    constexpr const char* fn =
-        Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
-    stan::math::check_square(fn, "A", a);
-    if constexpr (Left) {
-      stan::math::check_multiplicable(fn, "A", a, "b", b);
-    } else {
-      stan::math::check_multiplicable(fn, "b", b, "A", a);
-    }
-    const Sq lower(a);
-    Sq y = solve_rhs<Left, Sq>(b);
-    if constexpr (Left) {
-      lower.template triangularView<Eigen::Lower>().solveInPlace(y);
-    } else {
-      lower.template triangularView<Eigen::Lower>().transpose().solveInPlace(y);
-    }
-    store(y);
-  } else {
-    constexpr const char* fn = Left ? "mdivide_left" : "mdivide_right";
-    stan::math::check_square(fn, "A", a);
-    if constexpr (Left) {
-      stan::math::check_multiplicable(fn, "A", a, "b", b);
-      const auto lu = Sq(a).lu();
-      if (vector)
-        store(Vec(lu.solve(Vec(b))));
-      else
-        store(Sq(lu.solve(Sq(b))));
-    } else {
-      stan::math::check_multiplicable(fn, "b", b, "A", a);
-      store(Sq(Sq(a).transpose().lu().solve(solve_rhs<false, Sq>(b))));
-    }
-  }
-}
-
-// The solve's value. An active plain left solve runs qr_solve_fwd; every
-// other solve runs Stan Math's double overload, or small_solve_fwd, its
-// arithmetic on bounded storage.
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], k = ctx.idata[1];
   const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
   const int64_t br = Left ? n : k, bc = Left ? k : n;
-  const CMapM a(ctx.in[ai].data, n, n);
-  const CMapM b(ctx.in[bi].data, br, bc);
+  const double* a = ctx.in[ai].data;
+  const double* b = ctx.in[bi].data;
+
 #if defined(STANLI_HAS_JIT_SMALL_LINALG)
   if (n >= 1 && n <= jit_small_linalg::kMaxDim && k >= 1) {
     if constexpr (Left && Kind == SolveKind::Plain) {
       if ((ctx.variant & 1u) && !values_only(ctx)) {
-        stan::math::check_square("mdivide_left", "A", a);
-        stan::math::check_multiplicable("mdivide_left", "A", a, "B", b);
+        check_square("mdivide_left", "A", n, n);
+        check_multiplicable("mdivide_left", "A", n, "B", br);
         double* qr_out = ctx.scratch;
         double* tau_out = ctx.scratch ? ctx.scratch + n * n : nullptr;
-        if (jit_small_linalg::qr_solve_fwd(n, k, a.data(), n, b.data(), n,
-                                           ctx.out.data, n, qr_out,
-                                           tau_out) == 0) {
+        if (jit_small_linalg::qr_solve_fwd(n, k, a, n, b, n, ctx.out.data, n,
+                                           qr_out, tau_out) == 0) {
           write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchQR);
           return;
         }
@@ -577,361 +432,350 @@ void solve_fwd(KernelCtx& ctx) {
       constexpr const char* fn =
           Left ? "mdivide_left_spd" : "mdivide_right_spd";
       if constexpr (Left)
-        stan::math::check_multiplicable(fn, "A", a, "b", b);
+        check_multiplicable(fn, "A", n, "b", br);
       else
-        stan::math::check_multiplicable(fn, "b", b, "A", a);
-      const int rc = Left ? jit_small_linalg::spd_solve_left_fwd(
-                                n, k, a.data(), n, b.data(), n, ctx.out.data, n,
-                                stan::math::CONSTRAINT_TOLERANCE)
-                          : jit_small_linalg::spd_solve_right_fwd(
-                                n, k, a.data(), n, b.data(), k, ctx.out.data, k,
-                                stan::math::CONSTRAINT_TOLERANCE);
+        check_multiplicable(fn, "b", bc, "A", n);
+      const int rc =
+          Left ? jit_small_linalg::spd_solve_left_fwd(
+                     n, k, a, n, b, n, ctx.out.data, n, kConstraintTolerance)
+               : jit_small_linalg::spd_solve_right_fwd(
+                     n, k, a, n, b, k, ctx.out.data, k, kConstraintTolerance);
       if (rc == 0) return;
     }
   }
 #endif
-  if constexpr (Kind == SolveKind::TriLow) {
-    if (dense_blas::use_tri_solve(n, k)) {
-      constexpr const char* fn =
-          Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
-      stan::math::check_square(fn, "A", a);
-      if constexpr (Left)
-        stan::math::check_multiplicable(fn, "A", a, "b", b);
-      else
-        stan::math::check_multiplicable(fn, "b", b, "A", a);
-      MapM out(ctx.out.data, br, bc);
-      out = b;
-      dense_blas::trsm(Left, /*lower=*/true, /*trans=*/false, /*unit=*/false,
-                       br, bc, 1.0, a.data(), n, out.data(), br);
-      return;
-    }
-  }
-  const bool small = small_solve(n, k);
-  if constexpr (Left && Kind == SolveKind::Plain) {
-    if ((ctx.variant & 1u) && !values_only(ctx) && n > 0) {
-      stan::math::check_square("mdivide_left", "A", a);
-      stan::math::check_multiplicable("mdivide_left", "A", a, "B", b);
-      if (small)
-        qr_solve_fwd<FMat<kDyn, kDyn, kSmallSolve>, FMat<kDyn, 1, kSmallSolve>>(
-            ctx, a, b);
-      else
-        lu_or_qr_solve_fwd(ctx, a, b);
-      return;
-    }
-  }
-  if (small) {
-    small_solve_fwd<Left, Kind>(ctx, a, b);
-    return;
-  }
+
   if constexpr (Kind == SolveKind::TriLow) {
     constexpr const char* fn =
         Left ? "mdivide_left_tri_low" : "mdivide_right_tri";
-    stan::math::check_square(fn, "A", a);
-    if constexpr (Left) {
-      stan::math::check_multiplicable(fn, "A", a, "b", b);
-      if (n == 0 || k == 0) return;
-      const bool overlap =
-          dense_blas::buffers_overlap(ctx.out.data, n * k, a.data(), n * n);
-      if (!overlap) {
-        // Always use the matrix MapM view rather than VecD: Eigen's vector
-        // triangular solver skips 0/0 when b[i] == 0 and a(i,i) == 0, whereas
-        // Stan Math's matrix solver produces NaN.
-        MapM out(ctx.out.data, n, k);
-        if (out.data() != b.data()) out = b;
-        a.triangularView<Eigen::Lower>().solveInPlace(out);
-        return;
-      }
-      ScratchMark mark(ctx_scratch(ctx));
-      MapM y(
-          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
-          n, k);
-      y = b;
-      a.triangularView<Eigen::Lower>().solveInPlace(y);
-      MapM(ctx.out.data, n, k) = y;
-      return;
-    } else {
-      stan::math::check_multiplicable(fn, "b", b, "A", a);
-      if (n == 0 || k == 0) return;
-      ScratchMark mark(ctx_scratch(ctx));
-      MapM y(
-          mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
-          n, k);
-      y = b.transpose();
-      a.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
-      MapM(ctx.out.data, k, n) = y.transpose();
+    check_square(fn, "A", n, n);
+    if constexpr (Left)
+      check_multiplicable(fn, "A", n, "b", br);
+    else
+      check_multiplicable(fn, "b", bc, "A", n);
+    if (n == 0 || k == 0) return;
+    const bool overlap =
+        dense_blas::buffers_overlap(ctx.out.data, br * bc, a, n * n);
+    if (!overlap) {
+      copy_mat(ctx.out.data, b, br * bc);
+      dense_blas::trsm_or_portable(Left, true, false, false, br, bc, 1.0, a, n,
+                                   ctx.out.data, br);
       return;
     }
+    const bool use_stack = small_solve(n, k);
+    double stack_y[kSmallMatCap];
+    ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+    double* y =
+        use_stack ? stack_y : mark.alloc<double>(static_cast<size_t>(br * bc));
+    copy_mat(y, b, br * bc);
+    dense_blas::trsm_or_portable(Left, true, false, false, br, bc, 1.0, a, n, y,
+                                 br);
+    copy_mat(ctx.out.data, y, br * bc);
+    return;
   }
+
   if constexpr (Kind == SolveKind::Spd) {
     constexpr const char* fn = Left ? "mdivide_left_spd" : "mdivide_right_spd";
     if constexpr (Left)
-      stan::math::check_multiplicable(fn, "A", a, "b", b);
+      check_multiplicable(fn, "A", n, "b", br);
     else
-      stan::math::check_multiplicable(fn, "b", b, "A", a);
-    stan::math::check_symmetric(fn, "A", a);
-    stan::math::check_not_nan(fn, "A", a);
+      check_multiplicable(fn, "b", bc, "A", n);
+    check_symmetric(fn, "A", a, n, n);
+    check_not_nan(fn, "A", a, n, n);
     if (n == 0) return;
-    const auto diag_pos_finite = [](const MapM& f) {
-      for (Eigen::Index i = 0; i < f.rows(); ++i) {
-        const double d = f(i, i);
-        if (!std::isfinite(d) || !(d > 0.0)) return false;
-      }
-      return true;
-    };
-    ScratchMark mark(ctx_scratch(ctx));
+    const bool use_stack = (n <= kSmallSolve);
+    double stack_l[kSmallMatCap];
+    ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
     double* l_ptr =
-        mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n));
-    MapM L(l_ptr, n, n);
-    if (dense_blas::use_solve(n)) {
-      L.setZero();
-      L.triangularView<Eigen::Lower>() = a.triangularView<Eigen::Lower>();
-      if (dense_blas::potrf_lower(n, l_ptr, n) == 0 && diag_pos_finite(L)) {
-        if (k == 0) return;
-        MapM y(
-            mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
-            n, k);
-        if constexpr (Left)
-          y = b;
-        else
-          y = b.transpose();
-        dense_blas::trsm_lower(true, false, n, k, 1.0, l_ptr, n, y.data(), n);
-        dense_blas::trsm_lower(true, true, n, k, 1.0, l_ptr, n, y.data(), n);
-        if constexpr (Left)
-          MapM(ctx.out.data, n, k) = y;
-        else
-          MapM(ctx.out.data, k, n) = y.transpose();
-        return;
-      }
+        use_stack ? stack_l : mark.alloc<double>(static_cast<size_t>(n * n));
+    copy_lower_tri(l_ptr, a, n);
+    int info = dense_blas::potrf_lower_or_portable(n, l_ptr, n);
+    if (info == 0 && !diag_pos_finite(l_ptr, n, n)) {
+      // Accelerate's dpotrf_ can leave +inf on the diagonal where LLT produces
+      // NaN (e.g. inf - (1e200)^2), while Stan Math accepts genuine +inf
+      // diagonals (diag > 0). Re-factor with portable::potrf_lower to match.
+      copy_lower_tri(l_ptr, a, n);
+      info = dense_blas::portable::potrf_lower(n, l_ptr, n);
     }
-    L = a;
-    const bool ok =
-        ((n < 32)
-             ? (Eigen::internal::llt_inplace<double, Eigen::Lower>::unblocked(
-                    L) == -1)
-             : (Eigen::LLT<Eigen::Ref<MatD>>(L).info() == Eigen::Success)) &&
-        diag_pos_finite(L);
-    if (!ok) {
-      // Preserve Stan Math's exact check_pos_definite message on failure.
-      const Eigen::LLT<MatD> llt(a);
-      stan::math::check_pos_definite("mdivide_left_spd", "A", llt);
+    if (info != 0 || !diag_pos(l_ptr, n, n)) {
+      throw_not_pos_definite("mdivide_left_spd", "A");
     }
     if (k == 0) return;
-    MapM y(mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(k)),
-           n, k);
-    if constexpr (Left)
-      y = b;
-    else
-      y = b.transpose();
-    L.triangularView<Eigen::Lower>().solveInPlace(y);
-    L.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
-    if constexpr (Left)
-      MapM(ctx.out.data, n, k) = y;
-    else
-      MapM(ctx.out.data, k, n) = y.transpose();
+    copy_mat(ctx.out.data, b, br * bc);
+    solve_spd_in_place(n, k, Left, l_ptr, ctx.out.data);
     return;
   }
-  // A vector dividend (variant bit 1) keeps its Eigen vector type, whose
-  // solve rounds differently from a one-column matrix's.
-  const auto store = [&](const auto& value) {
-    std::copy_n(value.data(), value.size(), ctx.out.data);
-  };
-  if (!(ctx.variant & 2u))
-    store(MatD(solve_at<Left, Kind>(MatD(a), MatD(b))));
-  else if constexpr (Left)
-    store(VecD(solve_at<Left, Kind>(MatD(a), VecD(b))));
-  else
-    store(Eigen::RowVectorXd(
-        solve_at<Left, Kind>(MatD(a), Eigen::RowVectorXd(b))));
-}
 
-// The backward, in matrices of bound B (kDyn for none).
-template <bool Left, SolveKind Kind, int B>
-void solve_bwd_t(KernelCtx& ctx) {
-  using Mat = FMat<kDyn, kDyn, B>;
-  const int64_t n = ctx.idata[0], k = ctx.idata[1];
-  const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
-  const int64_t br = Left ? n : k, bc = Left ? k : n;
-  bool divisor_var = true, dividend_var = true;
-  switch ((ctx.variant >> 2u) & 3u) {
-    case 1u:
-      dividend_var = false;
-      break;
-    case 2u:
-      divisor_var = false;
-      break;
-    default:
-      break;
-  }
-  divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
-  dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
-  if (!divisor_var && !dividend_var) return;
-  const double* qr_scratch =
-      (ctx.variant & 1u) && n > 0 ? ctx.scratch : nullptr;
-  const Mat a = CMapM(ctx.in[ai].data, n, n);
-  if constexpr (Left && Kind == SolveKind::Plain) {
-    if (ctx.variant & 2u) {
-      // mdivide_left's pullback solves a dynamic vector here. Eigen's
-      // dynamic vector triangular solve leaves a zero right-hand side zero,
-      // where the matrix and fixed-size solves divide it by a zero pivot.
-      using Vec = FMat<kDyn, 1, B>;
-      const Vec x = divisor_var ? Vec(CMapV(ctx.out.data, n)) : Vec::Zero(n);
-      const Vec g = CMapV(ctx.out_adj_vec.data, n);
-      Mat adj_a = Mat::Zero(n, n);
-      Vec adj_b = Vec::Zero(n);
-      const bool need_b_check =
-          B == kDyn && !qr_scratch && ctx.in[bi].data != nullptr;
-      const Vec b_check = need_b_check ? Vec(CMapV(ctx.in[bi].data, n)) : Vec();
-      left_adjoint<Kind, Eigen::Lower, kDyn, 1, B, Left>(
-          a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
-          dividend_var ? &adj_b : nullptr, qr_scratch,
-          need_b_check ? &b_check : nullptr);
-      if (divisor_var) MapM(ctx.in_adj[ai].data, n, n) += adj_a;
-      if (dividend_var) Eigen::Map<VecD>(ctx.in_adj[bi].data, n) += adj_b;
+  // Kind == SolveKind::Plain
+  constexpr const char* fn = Left ? "mdivide_left" : "mdivide_right";
+  check_square(fn, "A", n, n);
+  if constexpr (Left)
+    check_multiplicable(fn, "A", n, "b", br);
+  else
+    check_multiplicable(fn, "b", bc, "A", n);
+  if (n == 0 || k == 0) return;
+  if constexpr (Left) {
+    if ((ctx.variant & 1u) && !values_only(ctx)) {
+      if (small_solve(n, k))
+        qr_solve_fwd(ctx, n, k, a, b);
+      else
+        lu_or_qr_solve_fwd(ctx, n, k, a, b);
       return;
     }
   }
-  const Mat x =
-      divisor_var ? Mat(CMapM(ctx.out.data, br, bc)) : Mat(Mat::Zero(br, bc));
-  const Mat g = CMapM(ctx.out_adj_vec.data, br, bc);
-  Mat adj_a = Mat::Zero(n, n);
-  Mat adj_b = Mat::Zero(br, bc);
-  if constexpr (Left) {
-    const bool need_b_check = Kind == SolveKind::Plain && B == kDyn &&
-                              !qr_scratch && ctx.in[bi].data != nullptr;
-    const Mat b_check =
-        need_b_check ? Mat(CMapM(ctx.in[bi].data, br, bc)) : Mat();
-    left_adjoint<Kind, Eigen::Lower, kDyn, kDyn, B, Left>(
-        a, x, g, divisor_var, dividend_var, divisor_var ? &adj_a : nullptr,
-        dividend_var ? &adj_b : nullptr, qr_scratch,
-        need_b_check ? &b_check : nullptr);
-  } else {
-    right_adjoint<Kind, B>(a, x, g, divisor_var, dividend_var,
-                           divisor_var ? &adj_a : nullptr,
-                           dividend_var ? &adj_b : nullptr);
+  lu_solve_plain_fwd(ctx, Left, n, k, a, b);
+}
+
+// ---- Backward (adjoint) kernels --------------------------------------------
+
+inline void plain_left_bwd(KernelCtx& ctx, int64_t n, int64_t k,
+                           bool divisor_var, bool dividend_var) {
+  const double* a = ctx.in[0].data;
+  const double* b = ctx.in[1].data;
+  const double* x = ctx.out.data;
+  const double* g = ctx.out_adj_vec.data;
+  double* adj_a = ctx.in_adj[0].data;
+  double* adj_b = ctx.in_adj[1].data;
+  const bool is_vec = (ctx.variant & 2u) != 0u;
+  const double* scratch = (ctx.variant & 1u) && n > 0 ? ctx.scratch : nullptr;
+
+  const bool use_stack = small_solve(n, k);
+  double stack_buf[kSmallMatCap];
+  double stack_y[kSmallMatCap];
+  double stack_tau[kSmallSolve];
+  int64_t stack_piv[kSmallSolve];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+
+  double* y =
+      use_stack ? stack_y : mark.alloc<double>(static_cast<size_t>(n * k));
+  const auto finish = [&]() {
+    if (dividend_var) add_inplace(adj_b, y, n * k);
+    if (divisor_var) {
+      dense_blas::gemm_or_portable(false, true, n, n, k, -1.0, y, n, x, n, 1.0,
+                                   adj_a, n);
+    }
+  };
+
+  bool use_qr_scratch = (scratch != nullptr);
+  if (scratch != nullptr && is_left_solve_lu_scratch(scratch, n)) {
+    use_qr_scratch = false;
+    if (all_finite(g, n * k)) {
+      int64_t* piv =
+          use_stack ? stack_piv : mark.alloc<int64_t>(static_cast<size_t>(n));
+      std::memcpy(piv, scratch + n * n,
+                  static_cast<size_t>(n) * sizeof(int64_t));
+      copy_mat(y, g, n * k);
+      dense_blas::getrs_or_portable(true, n, k, scratch, n, piv, y, n);
+      if (all_finite(y, n * k)) {
+        finish();
+        return;
+      }
+    }
+  } else if (scratch == nullptr && !use_stack) {
+    const bool inputs_ok =
+        all_finite(a, n * n) && all_finite(g, n * k) &&
+        (b != nullptr ? all_finite(b, n * k)
+                      : (!divisor_var || all_finite(x, n * k)));
+    if (inputs_ok) {
+      double* lu = mark.alloc<double>(static_cast<size_t>(n * n));
+      int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
+      copy_mat(lu, a, n * n);
+      const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+      if (info == 0 && lu_factor_ok(lu, n)) {
+        bool rhs_ok = true;
+        if (b != nullptr) {
+          double* tmp = mark.alloc<double>(static_cast<size_t>(n * k));
+          copy_mat(tmp, b, n * k);
+          dense_blas::getrs_or_portable(false, n, k, lu, n, piv, tmp, n);
+          rhs_ok = all_finite(tmp, n * k);
+        }
+        if (rhs_ok) {
+          copy_mat(y, g, n * k);
+          dense_blas::getrs_or_portable(true, n, k, lu, n, piv, y, n);
+          if (all_finite(y, n * k)) {
+            finish();
+            return;
+          }
+        }
+      }
+    }
   }
-  if (divisor_var) MapM(ctx.in_adj[ai].data, n, n) += adj_a;
-  if (dividend_var) MapM(ctx.in_adj[bi].data, br, bc) += adj_b;
+
+  const double* qr = nullptr;
+  const double* tau = nullptr;
+  if (use_qr_scratch) {
+    qr = scratch;
+    tau = scratch + n * n;
+  } else {
+    double* qr_w =
+        use_stack ? stack_buf : mark.alloc<double>(static_cast<size_t>(n * n));
+    double* tau_w =
+        use_stack ? stack_tau : mark.alloc<double>(static_cast<size_t>(n));
+    copy_mat(qr_w, a, n * n);
+    dense_blas::geqrf_or_portable(n, n, qr_w, n, tau_w);
+    qr = qr_w;
+    tau = tau_w;
+  }
+
+  copy_mat(y, g, n * k);
+  if (is_vec && k == 1) {
+    trsv_upper_trans_skip_zero(n, qr, n, y);
+  } else {
+    dense_blas::trsm_or_portable(true, false, true, false, n, k, 1.0, qr, n, y,
+                                 n);
+  }
+  dense_blas::ormqr_or_portable(true, false, n, k, n, qr, n, tau, y, n);
+  finish();
+}
+
+inline void plain_right_bwd(KernelCtx& ctx, int64_t n, int64_t k,
+                            bool divisor_var, bool dividend_var) {
+  const double* a = ctx.in[1].data;
+  const double* x = ctx.out.data;
+  const double* g = ctx.out_adj_vec.data;
+  double* adj_a = ctx.in_adj[1].data;
+  double* adj_b = ctx.in_adj[0].data;
+
+  const bool use_stack = small_solve(n, k);
+  double stack_buf[kSmallMatCap];
+  double stack_tau[kSmallSolve];
+  double stack_y[kSmallMatCap];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+
+  double* buf =
+      use_stack ? stack_buf : mark.alloc<double>(static_cast<size_t>(n * n));
+  double* y =
+      use_stack ? stack_y : mark.alloc<double>(static_cast<size_t>(n * k));
+
+  const auto finish = [&]() {
+    if (dividend_var) add_transpose_inplace(adj_b, y, n, k);
+    if (divisor_var) {
+      // dA = -X^T * G * A^{-T} = -X^T * Y^T.
+      dense_blas::gemm_or_portable(true, true, n, n, k, -1.0, x, k, y, n, 1.0,
+                                   adj_a, n);
+    }
+  };
+
+  if (!use_stack && all_finite(a, n * n) && all_finite(g, n * k)) {
+    int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
+    copy_mat(buf, a, n * n);
+    const int info = dense_blas::getrf_or_portable(n, n, buf, n, piv);
+    if (info == 0 && lu_factor_ok(buf, n)) {
+      copy_transpose(y, g, k, n);
+      dense_blas::getrs_or_portable(false, n, k, buf, n, piv, y, n);
+      if (all_finite(y, n * k)) {
+        finish();
+        return;
+      }
+    }
+  }
+
+  double* tau =
+      use_stack ? stack_tau : mark.alloc<double>(static_cast<size_t>(n));
+  copy_transpose(buf, a, n, n);
+  dense_blas::geqrf_or_portable(n, n, buf, n, tau);
+  copy_transpose(y, g, k, n);
+  dense_blas::trsm_or_portable(true, false, true, false, n, k, 1.0, buf, n, y,
+                               n);
+  dense_blas::ormqr_or_portable(true, false, n, k, n, buf, n, tau, y, n);
+  finish();
 }
 
 template <bool Left, SolveKind Kind>
-void solve_bwd_dyn_scratch(KernelCtx& ctx, int64_t n, int64_t k,
-                           bool divisor_var, bool dividend_var) {
-  const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
-  const int64_t br = Left ? n : k, bc = Left ? k : n;
+void solve_bwd_spd_or_tri(KernelCtx& ctx, int64_t n, int64_t k,
+                          bool divisor_var, bool dividend_var) {
   if (n == 0 || k == 0) return;
-  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
-  const size_t nk = static_cast<size_t>(n) * static_cast<size_t>(k);
-  const CMapM a_in(ctx.in[ai].data, n, n);
-  const CMapM x_in(ctx.out.data, br, bc);
-  const CMapM g_in(ctx.out_adj_vec.data, br, bc);
-  ScratchMark mark(ctx_scratch(ctx));
-  // Work in the transposed problem for right solves so both sides share one
-  // zero-heap implementation.
-  MapM y(mark.alloc<double>(nk), n, k);
+  const int ai = Left ? 0 : 1, bi = Left ? 1 : 0;
+  const double* a_in = ctx.in[ai].data;
+  const double* x_in = ctx.out.data;
+  const double* g_in = ctx.out_adj_vec.data;
+  double* adj_a = ctx.in_adj[ai].data;
+  double* adj_b = ctx.in_adj[bi].data;
+
+  const bool use_stack = small_solve(n, k);
+  double stack_y[kSmallMatCap];
+  double stack_buf1[kSmallMatCap];
+  double stack_buf2[kSmallMatCap];
+  ScratchMark mark(use_stack ? nullptr : ctx_scratch(ctx));
+
+  double* y =
+      use_stack ? stack_y : mark.alloc<double>(static_cast<size_t>(n * k));
   if constexpr (Left)
-    y = g_in;
+    copy_mat(y, g_in, n * k);
   else
-    y = g_in.transpose();
+    copy_transpose(y, g_in, k, n);
 
   if constexpr (Kind == SolveKind::Spd) {
-    MapM L(mark.alloc<double>(nn), n, n);
-    bool used_blas = false;
-    if (dense_blas::use_solve(n)) {
-      L.setZero();
-      L.triangularView<Eigen::Lower>() = a_in.triangularView<Eigen::Lower>();
-      if (dense_blas::potrf_lower(n, L.data(), n) == 0) used_blas = true;
-    }
-    if (!used_blas) {
-      L = a_in;
-      if (n < 32) {
-        Eigen::internal::llt_inplace<double, Eigen::Lower>::unblocked(L);
-      } else {
-        Eigen::LLT<Eigen::Ref<MatD>> llt(L);
-        (void)llt;
-      }
-    }
-    const auto solve_llt = [&](MapM& rhs) {
-      if (used_blas) {
-        dense_blas::trsm_lower(true, false, n, rhs.cols(), 1.0, L.data(), n,
-                               rhs.data(), n);
-        dense_blas::trsm_lower(true, true, n, rhs.cols(), 1.0, L.data(), n,
-                               rhs.data(), n);
-      } else {
-        L.triangularView<Eigen::Lower>().solveInPlace(rhs);
-        L.triangularView<Eigen::Lower>().transpose().solveInPlace(rhs);
-      }
-    };
+    double* l_ptr =
+        use_stack ? stack_buf1 : mark.alloc<double>(static_cast<size_t>(n * n));
+    copy_lower_tri(l_ptr, a_in, n);
+    dense_blas::potrf_lower_or_portable(n, l_ptr, n);
+
     if (dividend_var) {
-      solve_llt(y);
+      solve_spd_in_place(n, k, true, l_ptr, y);
       if constexpr (Left)
-        MapM(ctx.in_adj[bi].data, n, k) += y;
+        add_inplace(adj_b, y, n * k);
       else
-        MapM(ctx.in_adj[bi].data, k, n) += y.transpose();
+        add_transpose_inplace(adj_b, y, n, k);
       if (divisor_var) {
-        MapM tmp(mark.alloc<double>(nn), n, n);
-        if constexpr (Left)
-          tmp.noalias() = y * x_in.transpose();
-        else
-          tmp.noalias() = y * x_in;
-        MapM(ctx.in_adj[ai].data, n, n) -= tmp;
-      }
-    } else if (divisor_var) {
-      MapM rhs(mark.alloc<double>(nn), n, n);
-      if constexpr (Left)
-        rhs.noalias() = y * x_in.transpose();
-      else
-        rhs.noalias() = y * x_in;
-      solve_llt(rhs);
-      MapM(ctx.in_adj[ai].data, n, n) -= rhs;
-    }
-    return;
-  } else if constexpr (Kind == SolveKind::TriLow) {
-    const int64_t cols = dividend_var ? k : n;
-    const bool use_blas = dense_blas::use_tri_solve(n, cols);
-    if (dividend_var) {
-      if (use_blas) {
-        dense_blas::trsm(true, /*lower=*/true, /*trans=*/Left, false, n, k, 1.0,
-                         a_in.data(), n, y.data(), n);
-      } else if constexpr (Left) {
-        a_in.triangularView<Eigen::Lower>().transpose().solveInPlace(y);
-      } else {
-        a_in.triangularView<Eigen::Lower>().solveInPlace(y);
-      }
-      if constexpr (Left)
-        MapM(ctx.in_adj[bi].data, n, k) += y;
-      else
-        MapM(ctx.in_adj[bi].data, k, n) += y.transpose();
-      if (divisor_var) {
-        MapM tmp(mark.alloc<double>(nn), n, n);
         if constexpr (Left) {
-          tmp.noalias() = y * x_in.transpose();
-          MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= tmp;
+          dense_blas::gemm_or_portable(false, true, n, n, k, -1.0, y, n, x_in,
+                                       n, 1.0, adj_a, n);
         } else {
-          tmp.noalias() = x_in.transpose() * y.transpose();
-          MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= tmp;
+          dense_blas::gemm_or_portable(false, false, n, n, k, -1.0, y, n, x_in,
+                                       k, 1.0, adj_a, n);
         }
       }
     } else if (divisor_var) {
-      MapM rhs(mark.alloc<double>(nn), n, n);
-      if constexpr (Left)
-        rhs.noalias() = y * x_in.transpose();
-      else
-        rhs.noalias() = y * x_in;
-      if (use_blas) {
-        dense_blas::trsm(true, /*lower=*/true, /*trans=*/Left, false, n, n, 1.0,
-                         a_in.data(), n, rhs.data(), n);
-      } else if constexpr (Left) {
-        a_in.triangularView<Eigen::Lower>().transpose().solveInPlace(rhs);
+      double* rhs = use_stack ? stack_buf2
+                              : mark.alloc<double>(static_cast<size_t>(n * n));
+      if constexpr (Left) {
+        dense_blas::gemm_or_portable(false, true, n, n, k, 1.0, y, n, x_in, n,
+                                     0.0, rhs, n);
       } else {
-        a_in.triangularView<Eigen::Lower>().solveInPlace(rhs);
+        dense_blas::gemm_or_portable(false, false, n, n, k, 1.0, y, n, x_in, k,
+                                     0.0, rhs, n);
       }
-      if constexpr (Left)
-        MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -= rhs;
-      else
-        MapM(ctx.in_adj[ai].data, n, n).triangularView<Eigen::Lower>() -=
-            rhs.transpose();
+      solve_spd_in_place(n, n, true, l_ptr, rhs);
+      sub_inplace(adj_a, rhs, n * n);
     }
     return;
+  } else {
+    // Kind == SolveKind::TriLow
+    if (dividend_var) {
+      dense_blas::trsm_or_portable(true, true, Left, false, n, k, 1.0, a_in, n,
+                                   y, n);
+      if constexpr (Left)
+        add_inplace(adj_b, y, n * k);
+      else
+        add_transpose_inplace(adj_b, y, n, k);
+      if (divisor_var) {
+        double* tmp = use_stack
+                          ? stack_buf1
+                          : mark.alloc<double>(static_cast<size_t>(n * n));
+        if constexpr (Left) {
+          dense_blas::gemm_or_portable(false, true, n, n, k, 1.0, y, n, x_in, n,
+                                       0.0, tmp, n);
+        } else {
+          dense_blas::gemm_or_portable(true, true, n, n, k, 1.0, x_in, k, y, n,
+                                       0.0, tmp, n);
+        }
+        sub_lower_tri_inplace(adj_a, tmp, n);
+      }
+    } else if (divisor_var) {
+      double* rhs = use_stack ? stack_buf1
+                              : mark.alloc<double>(static_cast<size_t>(n * n));
+      if constexpr (Left) {
+        dense_blas::gemm_or_portable(false, true, n, n, k, 1.0, y, n, x_in, n,
+                                     0.0, rhs, n);
+      } else {
+        dense_blas::gemm_or_portable(false, false, n, n, k, 1.0, y, n, x_in, k,
+                                     0.0, rhs, n);
+      }
+      dense_blas::trsm_or_portable(true, true, Left, false, n, n, 1.0, a_in, n,
+                                   rhs, n);
+      sub_lower_tri_inplace(adj_a, rhs, n, /*transpose_src=*/!Left);
+    }
   }
 }
 
@@ -953,6 +797,7 @@ void solve_bwd(KernelCtx& ctx) {
   divisor_var = divisor_var && ctx.in_adj[ai].data != nullptr;
   dividend_var = dividend_var && ctx.in_adj[bi].data != nullptr;
   if (!divisor_var && !dividend_var) return;
+
 #if defined(STANLI_HAS_JIT_SMALL_LINALG)
   if (n >= 1 && n <= jit_small_linalg::kMaxDim && k >= 1) {
     if constexpr (Kind == SolveKind::Spd) {
@@ -981,15 +826,15 @@ void solve_bwd(KernelCtx& ctx) {
     }
   }
 #endif
-  if (small_solve(n, k)) {
-    solve_bwd_t<Left, Kind, kSmallSolve>(ctx);
-    return;
-  }
+
+  if (n == 0 || k == 0) return;
   if constexpr (Kind == SolveKind::Spd || Kind == SolveKind::TriLow) {
-    solve_bwd_dyn_scratch<Left, Kind>(ctx, n, k, divisor_var, dividend_var);
-    return;
+    solve_bwd_spd_or_tri<Left, Kind>(ctx, n, k, divisor_var, dividend_var);
+  } else if constexpr (Left) {
+    plain_left_bwd(ctx, n, k, divisor_var, dividend_var);
+  } else {
+    plain_right_bwd(ctx, n, k, divisor_var, dividend_var);
   }
-  solve_bwd_t<Left, Kind, kDyn>(ctx);
 }
 
 template <bool Left>
@@ -1014,6 +859,7 @@ inline BackwardPrimalReads left_solve_primal_reads(uint8_t variant,
   return BackwardPrimalReads{3u,
                              static_cast<uint8_t>((in_active & 1u) ? 1u : 0u)};
 }
+
 }  // namespace
 }  // namespace stanli
 
