@@ -6,6 +6,10 @@
 #include <stanli/dense_blas.hpp>
 #include <stanli/kernel_types.hpp>
 
+#include <cmath>
+#include <cstring>
+#include <vector>
+
 #ifdef STANLI_ACCELERATE
 #include <atomic>
 #include <stdexcept>
@@ -18,6 +22,9 @@ void dgemm_(const char* transa, const char* transb, const int* m, const int* n,
 void dgemv_(const char* trans, const int* m, const int* n, const double* alpha,
             const double* a, const int* lda, const double* x, const int* incx,
             const double* beta, double* y, const int* incy);
+void dger_(const int* m, const int* n, const double* alpha, const double* x,
+           const int* incx, const double* y, const int* incy, double* a,
+           const int* lda);
 void dpotrf_(const char* uplo, const int* n, double* a, const int* lda,
              int* info);
 void dtrtri_(const char* uplo, const char* diag, const int* n, double* a,
@@ -40,6 +47,8 @@ void dtrmm_(const char* side, const char* uplo, const char* transa,
             const char* diag, const int* m, const int* n, const double* alpha,
             const double* a, const int* lda, double* b, const int* ldb);
 void dtrmv_(const char* uplo, const char* trans, const char* diag, const int* n,
+            const double* a, const int* lda, double* x, const int* incx);
+void dtrsv_(const char* uplo, const char* trans, const char* diag, const int* n,
             const double* a, const int* lda, double* x, const int* incx);
 void dsymm_(const char* side, const char* uplo, const int* m, const int* n,
             const double* alpha, const double* a, const int* lda,
@@ -133,6 +142,15 @@ void gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
   dgemv_(&t, &im, &in, &alpha, a, &ia, x, &one, &beta, y, &one);
 }
 
+void ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda) {
+  if (m == 0 || n == 0 || alpha == 0.0) return;
+  const int im = dim(m), in = dim(n), ia = ld(lda), one = 1;
+  count();
+  const BlasCallThreads call_threads;
+  dger_(&im, &in, &alpha, x, &one, y, &one, a, &ia);
+}
+
 int potrf_lower(int64_t n, double* a, int64_t lda) {
   if (n == 0) return 0;
   const char lo = 'L';
@@ -182,24 +200,44 @@ void trsm(bool left, bool lower, bool trans, int64_t m, int64_t n, double alpha,
   dtrsm_(&side, &uplo, &t, &nonunit, &im, &in, &alpha, a, &il, b, &ib);
 }
 
-void trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                     const double* l, int64_t ldl, double* b, int64_t ldb) {
+void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb) {
   if (m == 0 || n == 0) return;
-  const char side = 'L', lo = 'L', t = trans ? 'T' : 'N', nonunit = 'N';
-  const int im = dim(m), in = dim(n), il = ld(ldl), ib = ld(ldb);
+  const char side = left ? 'L' : 'R', uplo = lower ? 'L' : 'U',
+             t = trans ? 'T' : 'N', diag = unit ? 'U' : 'N';
+  const int im = dim(m), in = dim(n), ia = ld(lda), ib = ld(ldb);
   count();
   const BlasCallThreads call_threads;
-  dtrmm_(&side, &lo, &t, &nonunit, &im, &in, &alpha, l, &il, b, &ib);
+  dtrmm_(&side, &uplo, &t, &diag, &im, &in, &alpha, a, &ia, b, &ib);
+}
+
+void trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
+                     const double* l, int64_t ldl, double* b, int64_t ldb) {
+  trmm(true, true, trans, false, m, n, alpha, l, ldl, b, ldb);
+}
+
+void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
+  if (n == 0) return;
+  const char uplo = lower ? 'L' : 'U', t = trans ? 'T' : 'N',
+             diag = unit ? 'U' : 'N';
+  const int in = dim(n), ia = ld(lda), one = 1;
+  count();
+  const BlasCallThreads call_threads;
+  dtrmv_(&uplo, &t, &diag, &in, a, &ia, x, &one);
 }
 
 void trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl,
                 double* x) {
+  trmv(true, trans, false, n, l, ldl, x);
+}
+
+void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
   if (n == 0) return;
-  const char lo = 'L', t = trans ? 'T' : 'N', nonunit = 'N';
-  const int in = dim(n), il = ld(ldl), one = 1;
-  count();
-  const BlasCallThreads call_threads;
-  dtrmv_(&lo, &t, &nonunit, &in, l, &il, x, &one);
+  // Use portable::trsv to preserve exact IEEE 0/0 -> NaN (BLAS dtrsv_ may skip
+  // zero entries on some platforms).
+  dense_blas::portable::trsv(lower, trans, unit, n, a, lda, x);
 }
 
 void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
@@ -233,6 +271,548 @@ bool prefers_direct_normal_glm(int64_t rows, int64_t cols, bool y_active,
 }
 
 }  // namespace blas
+
+namespace dense_blas {
+namespace portable {
+
+namespace {
+
+inline void scale_col_major(int64_t m, int64_t n, double beta, double* c,
+                            int64_t ldc) noexcept {
+  if (beta == 0.0) {
+    for (int64_t j = 0; j < n; ++j)
+      std::memset(c + j * ldc, 0, static_cast<size_t>(m) * sizeof(double));
+  } else if (beta != 1.0) {
+    for (int64_t j = 0; j < n; ++j) {
+      double* col = c + j * ldc;
+      for (int64_t i = 0; i < m; ++i) col[i] *= beta;
+    }
+  }
+}
+
+inline void scale_tri(bool lower, int64_t n, double beta, double* c,
+                      int64_t ldc) noexcept {
+  if (beta == 1.0) return;
+  if (beta == 0.0) {
+    for (int64_t j = 0; j < n; ++j) {
+      if (lower) {
+        std::memset(c + j + j * ldc, 0,
+                    static_cast<size_t>(n - j) * sizeof(double));
+      } else {
+        std::memset(c + j * ldc, 0,
+                    static_cast<size_t>(j + 1) * sizeof(double));
+      }
+    }
+  } else {
+    for (int64_t j = 0; j < n; ++j) {
+      const int64_t r0 = lower ? j : 0;
+      const int64_t r1 = lower ? n : j + 1;
+      double* col = c + j * ldc;
+      for (int64_t i = r0; i < r1; ++i) col[i] *= beta;
+    }
+  }
+}
+
+}  // namespace
+
+namespace {
+
+inline int64_t mat_span(bool trans, int64_t rows, int64_t cols,
+                        int64_t ld) noexcept {
+  const int64_t rr = trans ? cols : rows;
+  const int64_t rc = trans ? rows : cols;
+  if (rr <= 0 || rc <= 0) return 0;
+  return (rc - 1) * ld + rr;
+}
+
+void gemm_noalias(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
+                  double alpha, const double* a, int64_t lda, const double* b,
+                  int64_t ldb, double beta, double* c, int64_t ldc) noexcept {
+  if (!trans_a && !trans_b) {
+    for (int64_t j = 0; j < n; ++j) {
+      double* cj = c + j * ldc;
+      if (beta == 0.0) {
+        std::memset(cj, 0, static_cast<size_t>(m) * sizeof(double));
+      } else if (beta != 1.0) {
+        for (int64_t i = 0; i < m; ++i) cj[i] *= beta;
+      }
+      const double* bj = b + j * ldb;
+      for (int64_t p = 0; p < k; ++p) {
+        const double bp = alpha * bj[p];
+        const double* ap = a + p * lda;
+        for (int64_t i = 0; i < m; ++i) cj[i] += bp * ap[i];
+      }
+    }
+  } else {
+    for (int64_t j = 0; j < n; ++j) {
+      double* cj = c + j * ldc;
+      for (int64_t i = 0; i < m; ++i) {
+        double s = 0.0;
+        for (int64_t p = 0; p < k; ++p) {
+          const double av = trans_a ? a[p + i * lda] : a[i + p * lda];
+          const double bv = trans_b ? b[j + p * ldb] : b[p + j * ldb];
+          s += av * bv;
+        }
+        cj[i] = (beta == 0.0) ? (alpha * s) : (alpha * s + beta * cj[i]);
+      }
+    }
+  }
+}
+
+void gemv_noalias(bool trans, int64_t m, int64_t n, double alpha,
+                  const double* a, int64_t lda, const double* x, double beta,
+                  double* y) {
+  const int64_t x_len = trans ? m : n;
+  double x_stack[256];
+  std::vector<double> x_heap;
+  const double* x_eff = x;
+  double post_alpha = 1.0;
+  if (alpha != 1.0) {
+    double* xs = x_stack;
+    if (x_len > 256) {
+      x_heap.resize(static_cast<size_t>(x_len));
+      xs = x_heap.data();
+    }
+    bool all_normal = true;
+    for (int64_t j = 0; j < x_len; ++j) {
+      const double xj = x[j];
+      const double sx = alpha * xj;
+      xs[j] = sx;
+      if (xj != 0.0 && !std::isnormal(sx)) {
+        all_normal = false;
+        break;
+      }
+    }
+    if (all_normal) {
+      x_eff = xs;
+    } else {
+      post_alpha = alpha;
+    }
+  }
+  if (!trans) {
+    if (post_alpha == 1.0) {
+      if (beta == 0.0) {
+        std::memset(y, 0, static_cast<size_t>(m) * sizeof(double));
+      } else if (beta != 1.0) {
+        for (int64_t i = 0; i < m; ++i) y[i] *= beta;
+      }
+      for (int64_t j = 0; j < n; ++j) {
+        const double xj = x_eff[j];
+        const double* aj = a + j * lda;
+        for (int64_t i = 0; i < m; ++i) y[i] += xj * aj[i];
+      }
+    } else {
+      for (int64_t i = 0; i < m; ++i) {
+        double s = 0.0;
+        for (int64_t j = 0; j < n; ++j) s += a[i + j * lda] * x_eff[j];
+        y[i] =
+            (beta == 0.0) ? (post_alpha * s) : (post_alpha * s + beta * y[i]);
+      }
+    }
+  } else {
+    for (int64_t j = 0; j < n; ++j) {
+      const double* aj = a + j * lda;
+      double s = 0.0;
+      for (int64_t i = 0; i < m; ++i) s += aj[i] * x_eff[i];
+      y[j] = (beta == 0.0) ? (post_alpha * s) : (post_alpha * s + beta * y[j]);
+    }
+  }
+}
+
+}  // namespace
+
+void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
+          double alpha, const double* a, int64_t lda, const double* b,
+          int64_t ldb, double beta, double* c, int64_t ldc) {
+  if (m <= 0 || n <= 0) return;
+  if (k <= 0 || alpha == 0.0) {
+    scale_col_major(m, n, beta, c, ldc);
+    return;
+  }
+  const int64_t c_span = (n - 1) * ldc + m;
+  const int64_t a_span = mat_span(trans_a, m, k, lda);
+  const int64_t b_span = mat_span(trans_b, k, n, ldb);
+  if (buffers_overlap(c, c_span, a, a_span) ||
+      buffers_overlap(c, c_span, b, b_span)) {
+    std::vector<double> tmp(static_cast<size_t>(m * n));
+    if (beta != 0.0) {
+      for (int64_t j = 0; j < n; ++j)
+        std::memcpy(tmp.data() + j * m, c + j * ldc,
+                    static_cast<size_t>(m) * sizeof(double));
+    }
+    gemm_noalias(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta,
+                 tmp.data(), m);
+    for (int64_t j = 0; j < n; ++j)
+      std::memcpy(c + j * ldc, tmp.data() + j * m,
+                  static_cast<size_t>(m) * sizeof(double));
+    return;
+  }
+  gemm_noalias(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+}
+
+void gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y) {
+  if (m <= 0 || n <= 0) {
+    const int64_t y_len = trans ? n : m;
+    if (y_len > 0) scale_col_major(y_len, 1, beta, y, 1);
+    return;
+  }
+  const int64_t y_len = trans ? n : m;
+  if (alpha == 0.0) {
+    scale_col_major(y_len, 1, beta, y, 1);
+    return;
+  }
+  const int64_t x_len = trans ? m : n;
+  const int64_t a_span = (n - 1) * lda + m;
+  if (buffers_overlap(y, y_len, x, x_len) ||
+      buffers_overlap(y, y_len, a, a_span)) {
+    std::vector<double> tmp(static_cast<size_t>(y_len));
+    if (beta != 0.0) {
+      std::memcpy(tmp.data(), y, static_cast<size_t>(y_len) * sizeof(double));
+    }
+    gemv_noalias(trans, m, n, alpha, a, lda, x, beta, tmp.data());
+    std::memcpy(y, tmp.data(), static_cast<size_t>(y_len) * sizeof(double));
+    return;
+  }
+  gemv_noalias(trans, m, n, alpha, a, lda, x, beta, y);
+}
+
+void ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda) {
+  if (m <= 0 || n <= 0 || alpha == 0.0) return;
+  const int64_t a_span = (n - 1) * lda + m;
+  const bool ox = buffers_overlap(a, a_span, x, m);
+  const bool oy = buffers_overlap(a, a_span, y, n);
+  std::vector<double> xb, yb;
+  const double* xp = x;
+  const double* yp = y;
+  if (ox) {
+    xb.assign(x, x + m);
+    xp = xb.data();
+  }
+  if (oy) {
+    yb.assign(y, y + n);
+    yp = yb.data();
+  }
+  for (int64_t j = 0; j < n; ++j) {
+    const double sy = alpha * yp[j];
+    double* aj = a + j * lda;
+    for (int64_t i = 0; i < m; ++i) aj[i] += sy * xp[i];
+  }
+}
+
+void syrk(bool lower, bool trans, int64_t n, int64_t k, double alpha,
+          const double* a, int64_t lda, double beta, double* c,
+          int64_t ldc) noexcept {
+  if (n <= 0) return;
+  if (k <= 0 || alpha == 0.0) {
+    scale_tri(lower, n, beta, c, ldc);
+    return;
+  }
+  for (int64_t j = 0; j < n; ++j) {
+    const int64_t r0 = lower ? j : 0;
+    const int64_t r1 = lower ? n : j + 1;
+    for (int64_t i = r0; i < r1; ++i) {
+      double s = 0.0;
+      for (int64_t p = 0; p < k; ++p) {
+        const double ai = trans ? a[p + i * lda] : a[i + p * lda];
+        const double aj = trans ? a[p + j * lda] : a[j + p * lda];
+        s += ai * aj;
+      }
+      double& dst = c[i + j * ldc];
+      dst = (beta == 0.0) ? (alpha * s) : (alpha * s + beta * dst);
+    }
+  }
+}
+
+void trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept {
+  if (m <= 0 || n <= 0) return;
+  if (alpha == 0.0) {
+    scale_col_major(m, n, 0.0, b, ldb);
+    return;
+  }
+  if (alpha != 1.0) {
+    for (int64_t j = 0; j < n; ++j) {
+      double* bj = b + j * ldb;
+      for (int64_t i = 0; i < m; ++i) bj[i] *= alpha;
+    }
+  }
+  if (left) {
+    for (int64_t j = 0; j < n; ++j)
+      trsv(lower, trans, unit, m, a, lda, b + j * ldb);
+  } else {
+    if (!trans) {
+      if (lower) {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          if (!unit) {
+            const double d = a[j + j * lda];
+            for (int64_t i = 0; i < m; ++i) bj[i] /= d;
+          }
+          for (int64_t k = 0; k < j; ++k) {
+            const double akj = a[j + k * lda];
+            double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bk[i] -= akj * bj[i];
+          }
+        }
+      } else {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          if (!unit) {
+            const double d = a[j + j * lda];
+            for (int64_t i = 0; i < m; ++i) bj[i] /= d;
+          }
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double ajk = a[j + k * lda];
+            double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bk[i] -= ajk * bj[i];
+          }
+        }
+      }
+    } else {
+      if (lower) {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          for (int64_t k = 0; k < j; ++k) {
+            const double ajk = a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] -= ajk * bk[i];
+          }
+          if (!unit) {
+            const double d = a[j + j * lda];
+            for (int64_t i = 0; i < m; ++i) bj[i] /= d;
+          }
+        }
+      } else {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double ajk = a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] -= ajk * bk[i];
+          }
+          if (!unit) {
+            const double d = a[j + j * lda];
+            for (int64_t i = 0; i < m; ++i) bj[i] /= d;
+          }
+        }
+      }
+    }
+  }
+}
+
+void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept {
+  if (m <= 0 || n <= 0) return;
+  if (alpha == 0.0) {
+    scale_col_major(m, n, 0.0, b, ldb);
+    return;
+  }
+  if (left) {
+    for (int64_t j = 0; j < n; ++j) {
+      double* bj = b + j * ldb;
+      trmv(lower, trans, unit, m, a, lda, bj);
+      if (alpha != 1.0) {
+        for (int64_t i = 0; i < m; ++i) bj[i] *= alpha;
+      }
+    }
+  } else {
+    if (!trans) {
+      if (lower) {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double akj = alpha * a[k + j * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += akj * bk[i];
+          }
+        }
+      } else {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = 0; k < j; ++k) {
+            const double akj = alpha * a[k + j * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += akj * bk[i];
+          }
+        }
+      }
+    } else {
+      if (lower) {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = 0; k < j; ++k) {
+            const double ajk = alpha * a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += ajk * bk[i];
+          }
+        }
+      } else {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double ajk = alpha * a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += ajk * bk[i];
+          }
+        }
+      }
+    }
+  }
+}
+
+void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept {
+  if (n <= 0) return;
+  if (!trans) {
+    if (lower) {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double xj = x[j];
+        const double* aj = a + j * lda;
+        for (int64_t i = j + 1; i < n; ++i) x[i] += aj[i] * xj;
+        if (!unit) x[j] = aj[j] * xj;
+      }
+    } else {
+      for (int64_t j = 0; j < n; ++j) {
+        const double xj = x[j];
+        const double* aj = a + j * lda;
+        for (int64_t i = 0; i < j; ++i) x[i] += aj[i] * xj;
+        if (!unit) x[j] = aj[j] * xj;
+      }
+    }
+  } else {
+    if (lower) {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        double s = unit ? x[j] : (aj[j] * x[j]);
+        for (int64_t i = j + 1; i < n; ++i) s += aj[i] * x[i];
+        x[j] = s;
+      }
+    } else {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        double s = unit ? x[j] : (aj[j] * x[j]);
+        for (int64_t i = 0; i < j; ++i) s += aj[i] * x[i];
+        x[j] = s;
+      }
+    }
+  }
+}
+
+void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept {
+  if (n <= 0) return;
+  if (!trans) {
+    if (lower) {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        const double xj = unit ? x[j] : (x[j] / aj[j]);
+        x[j] = xj;
+        for (int64_t i = j + 1; i < n; ++i) x[i] -= aj[i] * xj;
+      }
+    } else {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        const double xj = unit ? x[j] : (x[j] / aj[j]);
+        x[j] = xj;
+        for (int64_t i = 0; i < j; ++i) x[i] -= aj[i] * xj;
+      }
+    }
+  } else {
+    if (lower) {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        double s = x[j];
+        for (int64_t i = j + 1; i < n; ++i) s -= aj[i] * x[i];
+        x[j] = unit ? s : (s / aj[j]);
+      }
+    } else {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        double s = x[j];
+        for (int64_t i = 0; i < j; ++i) s -= aj[i] * x[i];
+        x[j] = unit ? s : (s / aj[j]);
+      }
+    }
+  }
+}
+
+int potrf_lower(int64_t n, double* a, int64_t lda) noexcept {
+  for (int64_t j = 0; j < n; ++j) {
+    double s = a[j + j * lda];
+    for (int64_t k = 0; k < j; ++k) {
+      const double ljk = a[j + k * lda];
+      s -= ljk * ljk;
+    }
+    if (!(s > 0.0)) return static_cast<int>(j + 1);
+    const double d = std::sqrt(s);
+    a[j + j * lda] = d;
+    for (int64_t i = j + 1; i < n; ++i) {
+      double t = a[i + j * lda];
+      for (int64_t k = 0; k < j; ++k) t -= a[i + k * lda] * a[j + k * lda];
+      a[i + j * lda] = t / d;
+    }
+  }
+  return 0;
+}
+
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc) noexcept {
+  if (m <= 0 || n <= 0 || k <= 0) return 0;
+  const int64_t nq = left ? m : n;
+  if (k > nq) return -1;
+  // Unblocked zero-heap application of elementary Householder reflectors:
+  //   left  && !trans (Q * C):   i = k-1 .. 0
+  //   left  &&  trans (Q^T * C): i = 0 .. k-1
+  //  !left  && !trans (C * Q):   i = 0 .. k-1
+  //  !left  &&  trans (C * Q^T): i = k-1 .. 0
+  const bool forward = (left == trans);
+  const int64_t start = forward ? 0 : (k - 1);
+  const int64_t end = forward ? k : -1;
+  const int64_t step = forward ? 1 : -1;
+  for (int64_t i = start; i != end; i += step) {
+    const double t = tau[i];
+    if (t == 0.0) continue;
+    const double* v = a + (i + 1) + i * lda;
+    const int64_t vlen = nq - i - 1;
+    if (left) {
+      for (int64_t col = 0; col < n; ++col) {
+        double* cc = c + i + col * ldc;
+        double dot = cc[0];  // implicit 1 at v[0]
+        for (int64_t r = 0; r < vlen; ++r) dot += v[r] * cc[r + 1];
+        const double s = t * dot;
+        cc[0] -= s;
+        for (int64_t r = 0; r < vlen; ++r) cc[r + 1] -= s * v[r];
+      }
+    } else {
+      for (int64_t row = 0; row < m; ++row) {
+        double dot = c[row + i * ldc];  // implicit 1 at v[0]
+        for (int64_t r = 0; r < vlen; ++r)
+          dot += c[row + (i + 1 + r) * ldc] * v[r];
+        const double s = t * dot;
+        c[row + i * ldc] -= s;
+        for (int64_t r = 0; r < vlen; ++r)
+          c[row + (i + 1 + r) * ldc] -= s * v[r];
+      }
+    }
+  }
+  return 0;
+}
+
+}  // namespace portable
+}  // namespace dense_blas
 
 bool accelerated_kernels_active() {
 #ifdef STANLI_ACCELERATE

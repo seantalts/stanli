@@ -584,6 +584,53 @@ static void check_short_log_sum_exp() {
   expect_eq("short lse far terms", row_value({0.0, -800.0, -745.0, -1e300}),
             0.0);
   expect_eq("short lse pair", row_value({0.0, 0.0}), std::log(2.0));
+
+  // Explicit bitwise check of short_lse_row / short_lse_row_pullback (n=0..8,
+  // covering the NEON n=4 fast path and mixed underflow/libm/nonfinite lanes)
+  // against the scalar lse_exp reference.
+  auto ref_row = [](const double* x, int64_t n) {
+    if (n == 0) return -std::numeric_limits<double>::infinity();
+    double m = x[0];
+    for (int64_t k = 1; k < n; ++k)
+      if (x[k] > m) m = x[k];
+    if (!std::isfinite(m)) return stanli::ir::short_lse_nonfinite(x, n, m);
+    if (n == 2)
+      return m +
+             std::log1p(stanli::ir::lse_exp((x[1] > x[0] ? x[0] : x[1]) - m));
+    double s = 0.0;
+    for (int64_t k = 0; k < n; ++k) s += stanli::ir::lse_exp(x[k] - m);
+    return m + std::log(s);
+  };
+  const std::vector<std::vector<double>> edge_rows = {
+      {0.0, -720.0, -750.0, -10.0},
+      {-750.0, -800.0, -700.0, -700.0001},
+      {1.0, 2.0, 3.0, 4.0},
+      {nan, 1.0, 2.0, 3.0},
+      {1.0, 2.0, nan, 3.0},
+      {-inf, -inf, -inf, -inf},
+      {-inf, 2.0, inf, 1.0},
+      {-100.0, -845.0, -801.0, -101.0},
+      {0.0, -710.0, -760.0, 0.5, -1.5},
+      {0.0, -710.0, -760.0},
+  };
+  for (size_t i = 0; i < edge_rows.size(); ++i) {
+    const auto& row = edge_rows[i];
+    const int64_t n = (int64_t)row.size();
+    const double got = stanli::ir::short_lse_row(row.data(), n);
+    const double want = ref_row(row.data(), n);
+    const std::string tag = "short lse edge row " + std::to_string(i);
+    expect_true(tag + " value bits",
+                same_bits(got, want) || both_nan(got, want));
+    std::vector<double> cg((size_t)n, 0.25), cw((size_t)n, 0.25);
+    stanli::ir::short_lse_row_pullback(row.data(), n, got, -1.75, cg.data());
+    for (int64_t k = 0; k < n; ++k)
+      cw[(size_t)k] += -1.75 * stanli::ir::lse_exp(row[(size_t)k] - want);
+    bool pb_ok = true;
+    for (int64_t k = 0; k < n; ++k)
+      pb_ok = pb_ok && (same_bits(cg[(size_t)k], cw[(size_t)k]) ||
+                        both_nan(cg[(size_t)k], cw[(size_t)k]));
+    expect_true(tag + " pullback bits", pb_ok);
+  }
 }
 
 int main() {

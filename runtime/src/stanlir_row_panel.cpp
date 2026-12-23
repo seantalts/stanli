@@ -149,11 +149,13 @@ void rp_matvec_bwd(KernelCtx& ctx) {
   const double* dO = ctx.out_adj_vec.data;
   if (ctx.in_adj[0].data) {
     double* dXp = ctx.in_adj[0].data + r0;
-    Eigen::Map<const Eigen::VectorXd> dOm(dO, rows);
-    Eigen::Map<const Eigen::VectorXd> bm(beta, d->ca);
-    Eigen::Map<Eigen::MatrixXd, 0, Eigen::OuterStride<>>(
-        dXp, rows, d->ca, Eigen::OuterStride<>(d->N))
-        .noalias() += dOm * bm.transpose();
+    const int64_t ca = d->ca;
+    const int64_t ld = d->N;
+    for (int64_t j = 0; j < ca; ++j) {
+      const double bj = beta[j];
+      double* __restrict col = dXp + j * ld;
+      for (int64_t r = 0; r < rows; ++r) col[r] += dO[r] * bj;
+    }
   }
   if (ctx.in_adj[1].data) {
     double* dB = ctx.in_adj[1].data;
@@ -986,10 +988,14 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
   const int64_t row_bytes = total_cols * static_cast<int64_t>(sizeof(double));
   // Only tile when the materialized row intermediates create real cache
-  // pressure (>= 16 KB: e.g. multi-column GEMM pipelines or N >= 2048
-  // single-column matvec pipelines). Small 1-column vectors already fit in L1
-  // and pay extra panel-slicing and kernel-dispatch overhead if split.
-  if (N * row_bytes < 16 * 1024) return false;
+  // pressure. Single-column matvec pipelines (cb == 1) stay cache-friendly up
+  // to large N and pay extra panel-slicing, duplicate tail density, and
+  // dispatch overhead if split (and block sparse-data-product compression on
+  // models like prophet: N=1169, cb=1, total_cols=4 -> 36.5 KB); require
+  // >= 64 KB for cb == 1 and >= 16 KB for multi-column GEMM pipelines
+  // (cb >= 2).
+  const int64_t min_bytes = (cb == 1) ? (64 * 1024) : (16 * 1024);
+  if (N * row_bytes < min_bytes) return false;
   plan.B_n = choose_panel_size(row_bytes, cb);
   if (N < 2 * plan.B_n) return false;
 

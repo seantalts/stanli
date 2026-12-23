@@ -233,6 +233,540 @@ void default_tile(const mj::Target& target, int* mr, int* nr) noexcept {
   }
 }
 
+// Horizontal sum of an F64V value using scalar extracts (works on all ISAs).
+mj::Value emit_hsum(mj::Builder& b, int lanes, mj::Value v) {
+  mj::Value s = b.extract(v, 0);
+  for (int l = 1; l < lanes; ++l) s = b.add(s, b.extract(v, l));
+  return s;
+}
+
+// 4-column AXPY kernel for GEMV(trans=false):
+//   beta_zero=true:  y[i] = alpha * sum_{c=0..3} A[i + c*lda] * x4[c]
+//   beta_zero=false: y[i] = beta * y[i] + alpha * sum_{c=0..3} A[i+c*lda]*x4[c]
+// Signature: void gemv_n4(int64_t m, const double* a, int64_t lda,
+//                         const double* x4, double* y, const double* ab)
+bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
+                          mj::Code& code, std::string* err) {
+  const int lanes = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64, mj::Type::I64},
+                    0b111010};
+  mj::Builder b(fn, lanes, sig);
+
+  const mj::Value m_in = b.arg(0);
+  const mj::Value a0_in = b.arg(1);
+  const mj::Value lda_in = b.arg(2);
+  const mj::Value x_in = b.arg(3);
+  const mj::Value y_in = b.arg(4);
+  const mj::Value ab_in = b.arg(5);
+
+  const mj::MemTag tag_a{/*alias=*/1, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_x{/*alias=*/2, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_y{/*alias=*/3, /*readonly=*/false, /*movable=*/false};
+  const mj::MemTag tag_ab{/*alias=*/4, /*readonly=*/true, /*movable=*/false};
+
+  const mj::Value lda_b = b.shl(lda_in, b.ci64(3));
+  const mj::Value a1_in = b.add(a0_in, lda_b);
+  const mj::Value a2_in = b.add(a1_in, lda_b);
+  const mj::Value a3_in = b.add(a2_in, lda_b);
+
+  const mj::Value x0_s = b.load(mj::Type::F64, x_in, 0, tag_x);
+  const mj::Value x1_s = b.load(mj::Type::F64, x_in, 8, tag_x);
+  const mj::Value x2_s = b.load(mj::Type::F64, x_in, 16, tag_x);
+  const mj::Value x3_s = b.load(mj::Type::F64, x_in, 24, tag_x);
+  const mj::Value x0_v = b.splat(x0_s);
+  const mj::Value x1_v = b.splat(x1_s);
+  const mj::Value x2_v = b.splat(x2_s);
+  const mj::Value x3_v = b.splat(x3_s);
+  mj::Value beta_s, beta_v;
+  if (!beta_zero) {
+    beta_s = b.load(mj::Type::F64, ab_in, 8, tag_ab);
+    beta_v = b.splat(beta_s);
+  }
+
+  auto emit_vec = [&](mj::Value a0p, mj::Value a1p, mj::Value a2p,
+                      mj::Value a3p, mj::Value yp, int disp) {
+    const mj::Value v0 = b.load(mj::Type::F64V, a0p, disp, tag_a);
+    const mj::Value v1 = b.load(mj::Type::F64V, a1p, disp, tag_a);
+    const mj::Value v2 = b.load(mj::Type::F64V, a2p, disp, tag_a);
+    const mj::Value v3 = b.load(mj::Type::F64V, a3p, disp, tag_a);
+    mj::Value acc;
+    if (beta_zero) {
+      acc = b.mul(x0_v, v0);
+    } else {
+      const mj::Value yv = b.load(mj::Type::F64V, yp, disp, tag_y);
+      acc = b.mul(beta_v, yv);
+      acc = target.has_fma ? b.fma(x0_v, v0, acc, mj::FmaKind::MulAdd)
+                           : b.add(b.mul(x0_v, v0), acc);
+    }
+    acc = target.has_fma ? b.fma(x1_v, v1, acc, mj::FmaKind::MulAdd)
+                         : b.add(b.mul(x1_v, v1), acc);
+    acc = target.has_fma ? b.fma(x2_v, v2, acc, mj::FmaKind::MulAdd)
+                         : b.add(b.mul(x2_v, v2), acc);
+    acc = target.has_fma ? b.fma(x3_v, v3, acc, mj::FmaKind::MulAdd)
+                         : b.add(b.mul(x3_v, v3), acc);
+    b.store(acc, yp, disp, tag_y);
+  };
+
+  const std::vector<mj::Type> lp = {mj::Type::I64, mj::Type::I64,
+                                    mj::Type::I64, mj::Type::I64,
+                                    mj::Type::I64, mj::Type::I64};
+  const mj::Block pre2 = b.block();
+  const mj::Block hdr2 = b.block(lp);
+  const mj::Block body2 = b.block();
+  const mj::Block pre_v = b.block(lp);
+  const mj::Block hdr_v = b.block(lp);
+  const mj::Block body_v = b.block();
+  const mj::Block pre_s = b.block(lp);
+  const mj::Block hdr_s = b.block(lp);
+  const mj::Block body_s = b.block();
+  const mj::Block done = b.block();
+
+  b.br(pre2);
+  b.set_block(pre2);
+  b.br(hdr2, {m_in, a0_in, a1_in, a2_in, a3_in, y_in});
+
+  b.set_block(hdr2);
+  const mj::Value r2 = b.param(hdr2, 0);
+  const mj::Value p2_0 = b.param(hdr2, 1), p2_1 = b.param(hdr2, 2),
+                  p2_2 = b.param(hdr2, 3), p2_3 = b.param(hdr2, 4),
+                  p2_y = b.param(hdr2, 5);
+  const mj::Value step2 = b.ci64(2 * lanes);
+  const mj::Value step2_b = b.ci64(2 * lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, pre_v,
+            {r2, p2_0, p2_1, p2_2, p2_3, p2_y});
+
+  b.set_block(body2);
+  emit_vec(p2_0, p2_1, p2_2, p2_3, p2_y, 0);
+  emit_vec(p2_0, p2_1, p2_2, p2_3, p2_y, lanes * 8);
+  b.br(hdr2,
+       {b.sub(r2, step2), b.add(p2_0, step2_b), b.add(p2_1, step2_b),
+        b.add(p2_2, step2_b), b.add(p2_3, step2_b), b.add(p2_y, step2_b)});
+
+  b.set_block(pre_v);
+  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
+               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5)});
+
+  b.set_block(hdr_v);
+  const mj::Value rv = b.param(hdr_v, 0);
+  const mj::Value pv_0 = b.param(hdr_v, 1), pv_1 = b.param(hdr_v, 2),
+                  pv_2 = b.param(hdr_v, 3), pv_3 = b.param(hdr_v, 4),
+                  pv_y = b.param(hdr_v, 5);
+  const mj::Value step_v = b.ci64(lanes);
+  const mj::Value step_vb = b.ci64(lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, pre_s,
+            {rv, pv_0, pv_1, pv_2, pv_3, pv_y});
+
+  b.set_block(body_v);
+  emit_vec(pv_0, pv_1, pv_2, pv_3, pv_y, 0);
+  b.br(hdr_v,
+       {b.sub(rv, step_v), b.add(pv_0, step_vb), b.add(pv_1, step_vb),
+        b.add(pv_2, step_vb), b.add(pv_3, step_vb), b.add(pv_y, step_vb)});
+
+  b.set_block(pre_s);
+  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
+               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5)});
+
+  b.set_block(hdr_s);
+  const mj::Value rs = b.param(hdr_s, 0);
+  const mj::Value ps_0 = b.param(hdr_s, 1), ps_1 = b.param(hdr_s, 2),
+                  ps_2 = b.param(hdr_s, 3), ps_3 = b.param(hdr_s, 4),
+                  ps_y = b.param(hdr_s, 5);
+  b.br_cond(b.cmp(mj::Cond::Gt, rs, b.ci64(0)), body_s, {}, done, {});
+
+  b.set_block(body_s);
+  const mj::Value s0 = b.load(mj::Type::F64, ps_0, 0, tag_a);
+  const mj::Value s1 = b.load(mj::Type::F64, ps_1, 0, tag_a);
+  const mj::Value s2 = b.load(mj::Type::F64, ps_2, 0, tag_a);
+  const mj::Value s3 = b.load(mj::Type::F64, ps_3, 0, tag_a);
+  mj::Value sacc;
+  if (beta_zero) {
+    sacc = b.mul(x0_s, s0);
+  } else {
+    const mj::Value ys = b.load(mj::Type::F64, ps_y, 0, tag_y);
+    sacc = b.mul(beta_s, ys);
+    sacc = target.has_fma ? b.fma(x0_s, s0, sacc, mj::FmaKind::MulAdd)
+                          : b.add(b.mul(x0_s, s0), sacc);
+  }
+  sacc = target.has_fma ? b.fma(x1_s, s1, sacc, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(x1_s, s1), sacc);
+  sacc = target.has_fma ? b.fma(x2_s, s2, sacc, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(x2_s, s2), sacc);
+  sacc = target.has_fma ? b.fma(x3_s, s3, sacc, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(x3_s, s3), sacc);
+  b.store(sacc, ps_y, 0, tag_y);
+  b.br(hdr_s, {b.sub(rs, b.ci64(1)), b.add(ps_0, b.ci64(8)),
+               b.add(ps_1, b.ci64(8)), b.add(ps_2, b.ci64(8)),
+               b.add(ps_3, b.ci64(8)), b.add(ps_y, b.ci64(8))});
+
+  b.set_block(done);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
+// 4-column dot product kernel for GEMV(trans=true):
+//   out4[c] = sum_{i=0..m-1} A[i + c*lda] * x[i]   for c = 0..3
+// Signature: void gemv_t_dot4(int64_t m, const double* a, int64_t lda,
+//                             const double* x, double* out4)
+bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
+                              std::string* err) {
+  const int lanes = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b11010};
+  mj::Builder b(fn, lanes, sig);
+
+  const mj::Value m_in = b.arg(0);
+  const mj::Value a0_in = b.arg(1);
+  const mj::Value lda_in = b.arg(2);
+  const mj::Value x_in = b.arg(3);
+  const mj::Value out_in = b.arg(4);
+
+  const mj::MemTag tag_a{/*alias=*/1, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_x{/*alias=*/2, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_o{/*alias=*/3, /*readonly=*/false, /*movable=*/false};
+
+  const mj::Value lda_b = b.shl(lda_in, b.ci64(3));
+  const mj::Value a1_in = b.add(a0_in, lda_b);
+  const mj::Value a2_in = b.add(a1_in, lda_b);
+  const mj::Value a3_in = b.add(a2_in, lda_b);
+
+  const std::vector<mj::Type> lp2 = {
+      mj::Type::I64,  mj::Type::I64,  mj::Type::I64,  mj::Type::I64,
+      mj::Type::I64,  mj::Type::I64,  mj::Type::F64V, mj::Type::F64V,
+      mj::Type::F64V, mj::Type::F64V, mj::Type::F64V, mj::Type::F64V,
+      mj::Type::F64V, mj::Type::F64V};
+  const std::vector<mj::Type> lp = {
+      mj::Type::I64,  mj::Type::I64, mj::Type::I64,  mj::Type::I64,
+      mj::Type::I64,  mj::Type::I64, mj::Type::F64V, mj::Type::F64V,
+      mj::Type::F64V, mj::Type::F64V};
+  const std::vector<mj::Type> lps = {
+      mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+      mj::Type::I64, mj::Type::I64, mj::Type::F64, mj::Type::F64,
+      mj::Type::F64, mj::Type::F64};
+  const std::vector<mj::Type> ep = {mj::Type::F64V, mj::Type::F64V,
+                                    mj::Type::F64V, mj::Type::F64V};
+
+  const mj::Block pre2 = b.block();
+  const mj::Block hdr2 = b.block(lp2);
+  const mj::Block body2 = b.block();
+  const mj::Block merge2 = b.block(lp2);
+  const mj::Block pre_v = b.block(lp);
+  const mj::Block hdr_v = b.block(lp);
+  const mj::Block body_v = b.block();
+  const mj::Block reduce_blk = b.block(ep);
+  const mj::Block pre_s = b.block(lps);
+  const mj::Block hdr_s = b.block(lps);
+  const mj::Block body_s = b.block();
+  const mj::Block done =
+      b.block({mj::Type::F64, mj::Type::F64, mj::Type::F64, mj::Type::F64});
+
+  const mj::Value zero_v = b.splat(b.cf64(0.0));
+  b.br(pre2);
+  b.set_block(pre2);
+  b.br(hdr2, {m_in, a0_in, a1_in, a2_in, a3_in, x_in, zero_v, zero_v, zero_v,
+              zero_v, zero_v, zero_v, zero_v, zero_v});
+
+  auto step_vec = [&](mj::Value p0, mj::Value p1, mj::Value p2, mj::Value p3,
+                      mj::Value px, int disp, mj::Value& c0, mj::Value& c1,
+                      mj::Value& c2, mj::Value& c3) {
+    const mj::Value xv = b.load(mj::Type::F64V, px, disp, tag_x);
+    const mj::Value v0 = b.load(mj::Type::F64V, p0, disp, tag_a);
+    const mj::Value v1 = b.load(mj::Type::F64V, p1, disp, tag_a);
+    const mj::Value v2 = b.load(mj::Type::F64V, p2, disp, tag_a);
+    const mj::Value v3 = b.load(mj::Type::F64V, p3, disp, tag_a);
+    c0 = target.has_fma ? b.fma(v0, xv, c0, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(v0, xv), c0);
+    c1 = target.has_fma ? b.fma(v1, xv, c1, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(v1, xv), c1);
+    c2 = target.has_fma ? b.fma(v2, xv, c2, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(v2, xv), c2);
+    c3 = target.has_fma ? b.fma(v3, xv, c3, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(v3, xv), c3);
+  };
+
+  b.set_block(hdr2);
+  const mj::Value r2 = b.param(hdr2, 0);
+  const mj::Value p2_0 = b.param(hdr2, 1), p2_1 = b.param(hdr2, 2),
+                  p2_2 = b.param(hdr2, 3), p2_3 = b.param(hdr2, 4),
+                  p2_x = b.param(hdr2, 5);
+  mj::Value c0a = b.param(hdr2, 6), c1a = b.param(hdr2, 7),
+            c2a = b.param(hdr2, 8), c3a = b.param(hdr2, 9);
+  mj::Value c0b = b.param(hdr2, 10), c1b = b.param(hdr2, 11),
+            c2b = b.param(hdr2, 12), c3b = b.param(hdr2, 13);
+  const mj::Value step2 = b.ci64(2 * lanes);
+  const mj::Value step2_b = b.ci64(2 * lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, merge2,
+            {r2, p2_0, p2_1, p2_2, p2_3, p2_x, c0a, c1a, c2a, c3a, c0b, c1b,
+             c2b, c3b});
+
+  b.set_block(body2);
+  step_vec(p2_0, p2_1, p2_2, p2_3, p2_x, 0, c0a, c1a, c2a, c3a);
+  step_vec(p2_0, p2_1, p2_2, p2_3, p2_x, lanes * 8, c0b, c1b, c2b, c3b);
+  b.br(hdr2, {b.sub(r2, step2), b.add(p2_0, step2_b), b.add(p2_1, step2_b),
+              b.add(p2_2, step2_b), b.add(p2_3, step2_b), b.add(p2_x, step2_b),
+              c0a, c1a, c2a, c3a, c0b, c1b, c2b, c3b});
+
+  b.set_block(merge2);
+  b.br(pre_v, {b.param(merge2, 0), b.param(merge2, 1), b.param(merge2, 2),
+               b.param(merge2, 3), b.param(merge2, 4), b.param(merge2, 5),
+               b.add(b.param(merge2, 6), b.param(merge2, 10)),
+               b.add(b.param(merge2, 7), b.param(merge2, 11)),
+               b.add(b.param(merge2, 8), b.param(merge2, 12)),
+               b.add(b.param(merge2, 9), b.param(merge2, 13))});
+
+  b.set_block(pre_v);
+  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
+               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5),
+               b.param(pre_v, 6), b.param(pre_v, 7), b.param(pre_v, 8),
+               b.param(pre_v, 9)});
+
+  b.set_block(hdr_v);
+  const mj::Value rv = b.param(hdr_v, 0);
+  const mj::Value pv_0 = b.param(hdr_v, 1), pv_1 = b.param(hdr_v, 2),
+                  pv_2 = b.param(hdr_v, 3), pv_3 = b.param(hdr_v, 4),
+                  pv_x = b.param(hdr_v, 5);
+  mj::Value cv_0 = b.param(hdr_v, 6), cv_1 = b.param(hdr_v, 7),
+            cv_2 = b.param(hdr_v, 8), cv_3 = b.param(hdr_v, 9);
+  const mj::Value step_v = b.ci64(lanes);
+  const mj::Value step_vb = b.ci64(lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, reduce_blk,
+            {cv_0, cv_1, cv_2, cv_3});
+
+  b.set_block(body_v);
+  step_vec(pv_0, pv_1, pv_2, pv_3, pv_x, 0, cv_0, cv_1, cv_2, cv_3);
+  b.br(hdr_v, {b.sub(rv, step_v), b.add(pv_0, step_vb), b.add(pv_1, step_vb),
+               b.add(pv_2, step_vb), b.add(pv_3, step_vb), b.add(pv_x, step_vb),
+               cv_0, cv_1, cv_2, cv_3});
+
+  b.set_block(reduce_blk);
+  const mj::Value hs0 = emit_hsum(b, lanes, b.param(reduce_blk, 0));
+  const mj::Value hs1 = emit_hsum(b, lanes, b.param(reduce_blk, 1));
+  const mj::Value hs2 = emit_hsum(b, lanes, b.param(reduce_blk, 2));
+  const mj::Value hs3 = emit_hsum(b, lanes, b.param(reduce_blk, 3));
+  b.br(pre_s, {rv, pv_0, pv_1, pv_2, pv_3, pv_x, hs0, hs1, hs2, hs3});
+
+  b.set_block(pre_s);
+  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
+               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5),
+               b.param(pre_s, 6), b.param(pre_s, 7), b.param(pre_s, 8),
+               b.param(pre_s, 9)});
+
+  b.set_block(hdr_s);
+  const mj::Value rs = b.param(hdr_s, 0);
+  const mj::Value ps_0 = b.param(hdr_s, 1), ps_1 = b.param(hdr_s, 2),
+                  ps_2 = b.param(hdr_s, 3), ps_3 = b.param(hdr_s, 4),
+                  ps_x = b.param(hdr_s, 5);
+  const mj::Value s0 = b.param(hdr_s, 6), s1 = b.param(hdr_s, 7),
+                  s2 = b.param(hdr_s, 8), s3 = b.param(hdr_s, 9);
+  b.br_cond(b.cmp(mj::Cond::Gt, rs, b.ci64(0)), body_s, {}, done,
+            {s0, s1, s2, s3});
+
+  b.set_block(body_s);
+  const mj::Value xs = b.load(mj::Type::F64, ps_x, 0, tag_x);
+  const mj::Value d0 = b.load(mj::Type::F64, ps_0, 0, tag_a);
+  const mj::Value d1 = b.load(mj::Type::F64, ps_1, 0, tag_a);
+  const mj::Value d2 = b.load(mj::Type::F64, ps_2, 0, tag_a);
+  const mj::Value d3 = b.load(mj::Type::F64, ps_3, 0, tag_a);
+  const mj::Value ns0 = target.has_fma ? b.fma(d0, xs, s0, mj::FmaKind::MulAdd)
+                                       : b.add(b.mul(d0, xs), s0);
+  const mj::Value ns1 = target.has_fma ? b.fma(d1, xs, s1, mj::FmaKind::MulAdd)
+                                       : b.add(b.mul(d1, xs), s1);
+  const mj::Value ns2 = target.has_fma ? b.fma(d2, xs, s2, mj::FmaKind::MulAdd)
+                                       : b.add(b.mul(d2, xs), s2);
+  const mj::Value ns3 = target.has_fma ? b.fma(d3, xs, s3, mj::FmaKind::MulAdd)
+                                       : b.add(b.mul(d3, xs), s3);
+  b.br(hdr_s,
+       {b.sub(rs, b.ci64(1)), b.add(ps_0, b.ci64(8)), b.add(ps_1, b.ci64(8)),
+        b.add(ps_2, b.ci64(8)), b.add(ps_3, b.ci64(8)), b.add(ps_x, b.ci64(8)),
+        ns0, ns1, ns2, ns3});
+
+  b.set_block(done);
+  b.store(b.param(done, 0), out_in, 0, tag_o);
+  b.store(b.param(done, 1), out_in, 8, tag_o);
+  b.store(b.param(done, 2), out_in, 16, tag_o);
+  b.store(b.param(done, 3), out_in, 24, tag_o);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
+// 4-column rank-1 outer product update kernel for GER:
+//   A[i + c*lda] += sy4[c] * x[i]   for c = 0..3, i = 0..m-1
+// Signature: void ger4(int64_t m, const double* x, const double* sy4,
+//                      double* a, int64_t lda)
+bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
+                       std::string* err) {
+  const int lanes = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b01110};
+  mj::Builder b(fn, lanes, sig);
+
+  const mj::Value m_in = b.arg(0);
+  const mj::Value x_in = b.arg(1);
+  const mj::Value sy_in = b.arg(2);
+  const mj::Value a0_in = b.arg(3);
+  const mj::Value lda_in = b.arg(4);
+
+  const mj::MemTag tag_x{/*alias=*/1, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_sy{/*alias=*/2, /*readonly=*/true, /*movable=*/false};
+  const mj::MemTag tag_a{/*alias=*/3, /*readonly=*/false, /*movable=*/false};
+
+  const mj::Value lda_b = b.shl(lda_in, b.ci64(3));
+  const mj::Value a1_in = b.add(a0_in, lda_b);
+  const mj::Value a2_in = b.add(a1_in, lda_b);
+  const mj::Value a3_in = b.add(a2_in, lda_b);
+
+  const mj::Value y0_s = b.load(mj::Type::F64, sy_in, 0, tag_sy);
+  const mj::Value y1_s = b.load(mj::Type::F64, sy_in, 8, tag_sy);
+  const mj::Value y2_s = b.load(mj::Type::F64, sy_in, 16, tag_sy);
+  const mj::Value y3_s = b.load(mj::Type::F64, sy_in, 24, tag_sy);
+  const mj::Value y0_v = b.splat(y0_s);
+  const mj::Value y1_v = b.splat(y1_s);
+  const mj::Value y2_v = b.splat(y2_s);
+  const mj::Value y3_v = b.splat(y3_s);
+
+  auto emit_vec = [&](mj::Value xp, mj::Value p0, mj::Value p1, mj::Value p2,
+                      mj::Value p3, int disp) {
+    const mj::Value xv = b.load(mj::Type::F64V, xp, disp, tag_x);
+    mj::Value v0 = b.load(mj::Type::F64V, p0, disp, tag_a);
+    mj::Value v1 = b.load(mj::Type::F64V, p1, disp, tag_a);
+    mj::Value v2 = b.load(mj::Type::F64V, p2, disp, tag_a);
+    mj::Value v3 = b.load(mj::Type::F64V, p3, disp, tag_a);
+    v0 = target.has_fma ? b.fma(y0_v, xv, v0, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(y0_v, xv), v0);
+    v1 = target.has_fma ? b.fma(y1_v, xv, v1, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(y1_v, xv), v1);
+    v2 = target.has_fma ? b.fma(y2_v, xv, v2, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(y2_v, xv), v2);
+    v3 = target.has_fma ? b.fma(y3_v, xv, v3, mj::FmaKind::MulAdd)
+                        : b.add(b.mul(y3_v, xv), v3);
+    b.store(v0, p0, disp, tag_a);
+    b.store(v1, p1, disp, tag_a);
+    b.store(v2, p2, disp, tag_a);
+    b.store(v3, p3, disp, tag_a);
+  };
+
+  const std::vector<mj::Type> lp = {mj::Type::I64, mj::Type::I64,
+                                    mj::Type::I64, mj::Type::I64,
+                                    mj::Type::I64, mj::Type::I64};
+  const mj::Block pre2 = b.block();
+  const mj::Block hdr2 = b.block(lp);
+  const mj::Block body2 = b.block();
+  const mj::Block pre_v = b.block(lp);
+  const mj::Block hdr_v = b.block(lp);
+  const mj::Block body_v = b.block();
+  const mj::Block pre_s = b.block(lp);
+  const mj::Block hdr_s = b.block(lp);
+  const mj::Block body_s = b.block();
+  const mj::Block done = b.block();
+
+  b.br(pre2);
+  b.set_block(pre2);
+  b.br(hdr2, {m_in, x_in, a0_in, a1_in, a2_in, a3_in});
+
+  b.set_block(hdr2);
+  const mj::Value r2 = b.param(hdr2, 0);
+  const mj::Value x2 = b.param(hdr2, 1), p2_0 = b.param(hdr2, 2),
+                  p2_1 = b.param(hdr2, 3), p2_2 = b.param(hdr2, 4),
+                  p2_3 = b.param(hdr2, 5);
+  const mj::Value step2 = b.ci64(2 * lanes);
+  const mj::Value step2_b = b.ci64(2 * lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, pre_v,
+            {r2, x2, p2_0, p2_1, p2_2, p2_3});
+
+  b.set_block(body2);
+  emit_vec(x2, p2_0, p2_1, p2_2, p2_3, 0);
+  emit_vec(x2, p2_0, p2_1, p2_2, p2_3, lanes * 8);
+  b.br(hdr2,
+       {b.sub(r2, step2), b.add(x2, step2_b), b.add(p2_0, step2_b),
+        b.add(p2_1, step2_b), b.add(p2_2, step2_b), b.add(p2_3, step2_b)});
+
+  b.set_block(pre_v);
+  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
+               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5)});
+
+  b.set_block(hdr_v);
+  const mj::Value rv = b.param(hdr_v, 0);
+  const mj::Value xv = b.param(hdr_v, 1), pv_0 = b.param(hdr_v, 2),
+                  pv_1 = b.param(hdr_v, 3), pv_2 = b.param(hdr_v, 4),
+                  pv_3 = b.param(hdr_v, 5);
+  const mj::Value step_v = b.ci64(lanes);
+  const mj::Value step_vb = b.ci64(lanes * 8);
+  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, pre_s,
+            {rv, xv, pv_0, pv_1, pv_2, pv_3});
+
+  b.set_block(body_v);
+  emit_vec(xv, pv_0, pv_1, pv_2, pv_3, 0);
+  b.br(hdr_v,
+       {b.sub(rv, step_v), b.add(xv, step_vb), b.add(pv_0, step_vb),
+        b.add(pv_1, step_vb), b.add(pv_2, step_vb), b.add(pv_3, step_vb)});
+
+  b.set_block(pre_s);
+  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
+               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5)});
+
+  b.set_block(hdr_s);
+  const mj::Value rs = b.param(hdr_s, 0);
+  const mj::Value xs_p = b.param(hdr_s, 1), ps_0 = b.param(hdr_s, 2),
+                  ps_1 = b.param(hdr_s, 3), ps_2 = b.param(hdr_s, 4),
+                  ps_3 = b.param(hdr_s, 5);
+  b.br_cond(b.cmp(mj::Cond::Gt, rs, b.ci64(0)), body_s, {}, done, {});
+
+  b.set_block(body_s);
+  const mj::Value xs = b.load(mj::Type::F64, xs_p, 0, tag_x);
+  mj::Value v0 = b.load(mj::Type::F64, ps_0, 0, tag_a);
+  mj::Value v1 = b.load(mj::Type::F64, ps_1, 0, tag_a);
+  mj::Value v2 = b.load(mj::Type::F64, ps_2, 0, tag_a);
+  mj::Value v3 = b.load(mj::Type::F64, ps_3, 0, tag_a);
+  v0 = target.has_fma ? b.fma(y0_s, xs, v0, mj::FmaKind::MulAdd)
+                      : b.add(b.mul(y0_s, xs), v0);
+  v1 = target.has_fma ? b.fma(y1_s, xs, v1, mj::FmaKind::MulAdd)
+                      : b.add(b.mul(y1_s, xs), v1);
+  v2 = target.has_fma ? b.fma(y2_s, xs, v2, mj::FmaKind::MulAdd)
+                      : b.add(b.mul(y2_s, xs), v2);
+  v3 = target.has_fma ? b.fma(y3_s, xs, v3, mj::FmaKind::MulAdd)
+                      : b.add(b.mul(y3_s, xs), v3);
+  b.store(v0, ps_0, 0, tag_a);
+  b.store(v1, ps_1, 0, tag_a);
+  b.store(v2, ps_2, 0, tag_a);
+  b.store(v3, ps_3, 0, tag_a);
+  b.br(hdr_s, {b.sub(rs, b.ci64(1)), b.add(xs_p, b.ci64(8)),
+               b.add(ps_0, b.ci64(8)), b.add(ps_1, b.ci64(8)),
+               b.add(ps_2, b.ci64(8)), b.add(ps_3, b.ci64(8))});
+
+  b.set_block(done);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
 #ifdef VECLIFT_BLAS_BACKEND
 
 // Cache-blocking parameters (single-core L1/L2/L3 friendly).
@@ -275,11 +809,22 @@ class AlignedScratch {
 // When beta_zero is false, alpha_beta[0] is alpha and alpha_beta[1] is beta.
 using GebpFn = void (*)(int64_t k, const double* a_pack, const double* b_pack,
                         double* c, int64_t ldc, const double* alpha_beta);
+using GemvN4Fn = void (*)(int64_t m, const double* a, int64_t lda,
+                          const double* x4, double* y,
+                          const double* alpha_beta);
+using GemvT4Fn = void (*)(int64_t m, const double* a, int64_t lda,
+                          const double* x, double* out4);
+using Ger4Fn = void (*)(int64_t m, const double* x, const double* sy4,
+                        double* a, int64_t lda);
 
 struct MicroKernels {
   mj::OwnedExecSlab slab;
   GebpFn beta0 = nullptr;
   GebpFn betagen = nullptr;
+  GemvN4Fn gemv_n4_b0 = nullptr;
+  GemvN4Fn gemv_n4_bgen = nullptr;
+  GemvT4Fn gemv_t_dot4 = nullptr;
+  Ger4Fn ger4 = nullptr;
   Info info{};
 };
 
@@ -293,17 +838,25 @@ const MicroKernels* get_kernels() noexcept {
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code codes[2];
+    mj::Code codes[6];
     std::string err;
     if (!build_gebp_kernel(target, mr, nr, true, codes[0], &err) ||
-        !build_gebp_kernel(target, mr, nr, false, codes[1], &err)) {
+        !build_gebp_kernel(target, mr, nr, false, codes[1], &err) ||
+        !build_gemv_n4_kernel(target, true, codes[2], &err) ||
+        !build_gemv_n4_kernel(target, false, codes[3], &err) ||
+        !build_gemv_t_dot4_kernel(target, codes[4], &err) ||
+        !build_ger4_kernel(target, codes[5], &err)) {
       return false;
     }
-    if (!mk.slab.install(codes, 2, &err)) {
+    if (!mk.slab.install(codes, 6, &err)) {
       return false;
     }
     mk.beta0 = mk.slab.entry_as<GebpFn>(0);
     mk.betagen = mk.slab.entry_as<GebpFn>(1);
+    mk.gemv_n4_b0 = mk.slab.entry_as<GemvN4Fn>(2);
+    mk.gemv_n4_bgen = mk.slab.entry_as<GemvN4Fn>(3);
+    mk.gemv_t_dot4 = mk.slab.entry_as<GemvT4Fn>(4);
+    mk.ger4 = mk.slab.entry_as<Ger4Fn>(5);
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
@@ -368,6 +921,50 @@ bool has_nonzero_tau(const double* tau, int64_t count, int64_t stride = 1) {
     if (tau[i * stride] != 0.0) return true;
   }
   return false;
+}
+
+bool has_any_zero_tau(const double* tau, int64_t count) {
+  for (int64_t i = 0; i < count; ++i) {
+    if (tau[i] == 0.0) return true;
+  }
+  return false;
+}
+
+// Apply reflectors in [j0, j0 + jb) individually, skipping tau[i] == 0.0 so a
+// mixed zero/nonzero block never multiplies an Inf in C by 0 to produce NaN.
+void orm2r_block(bool left, bool trans, int64_t nq, int64_t m, int64_t n,
+                 int64_t j0, int64_t jb, const double* a, int64_t lda,
+                 const double* tau, double* c, int64_t ldc) {
+  const bool forward = (left == trans);
+  const int64_t start = forward ? j0 : (j0 + jb - 1);
+  const int64_t end = forward ? (j0 + jb) : (j0 - 1);
+  const int64_t step = forward ? 1 : -1;
+  for (int64_t i = start; i != end; i += step) {
+    const double t = tau[i];
+    if (t == 0.0) continue;
+    const double* v = a + (i + 1) + i * lda;
+    const int64_t vlen = nq - i - 1;
+    if (left) {
+      for (int64_t col = 0; col < n; ++col) {
+        double* cc = c + i + col * ldc;
+        double dot = cc[0];  // implicit 1 at v[0]
+        for (int64_t r = 0; r < vlen; ++r) dot += v[r] * cc[r + 1];
+        const double s = t * dot;
+        cc[0] -= s;
+        for (int64_t r = 0; r < vlen; ++r) cc[r + 1] -= s * v[r];
+      }
+    } else {
+      for (int64_t row = 0; row < m; ++row) {
+        double dot = c[row + i * ldc];  // implicit 1 at v[0]
+        for (int64_t r = 0; r < vlen; ++r)
+          dot += c[row + (i + 1 + r) * ldc] * v[r];
+        const double s = t * dot;
+        c[row + i * ldc] -= s;
+        for (int64_t r = 0; r < vlen; ++r)
+          c[row + (i + 1 + r) * ldc] -= s * v[r];
+      }
+    }
+  }
 }
 
 void scale_matrix(int64_t m, int64_t n, double beta, double* c, int64_t ldc) {
@@ -792,63 +1389,428 @@ void trsm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
   }
 }
 
-void trmm_lower_left_unblocked(bool trans, int64_t m, int64_t n, double alpha,
-                               const double* l, int64_t ldl, double* b,
-                               int64_t ldb) {
-  if (m <= 0 || n <= 0) return;
-  if (alpha == 0.0) {
-    scale_matrix(m, n, 0.0, b, ldb);
+void gemv_impl(const MicroKernels* mk, bool trans, int64_t m, int64_t n,
+               double alpha, const double* a, int64_t lda, const double* x,
+               double beta, double* y) {
+  if (m <= 0 || n <= 0) {
+    const int64_t y_len = trans ? n : m;
+    if (y_len > 0) scale_matrix(y_len, 1, beta, y, 1);
     return;
   }
-  for (int64_t j = 0; j < n; ++j) {
-    double* bj = b + j * ldb;
-    if (!trans) {
-      for (int64_t i = m - 1; i >= 0; --i) {
-        double s = l[i + i * ldl] * bj[i];
-        for (int64_t k = 0; k < i; ++k) s += l[i + k * ldl] * bj[k];
-        bj[i] = alpha * s;
+  const int64_t x_len = trans ? m : n;
+  const int64_t y_len = trans ? n : m;
+  if (alpha == 0.0) {
+    scale_matrix(y_len, 1, beta, y, 1);
+    return;
+  }
+  // Handle alpha != 1.0 without premature overflow or underflow:
+  // If every nonzero alpha * x[j] stays normal, push alpha onto x (handles
+  // alpha*A*x where A*x would overflow/underflow). Otherwise accumulate A*x
+  // first and scale by alpha afterward (handles alpha*x overflowing or
+  // underflowing). The alpha == 1.0 fast path has zero extra overhead.
+  AlignedScratch<256> x_scaled(static_cast<size_t>(alpha != 1.0 ? x_len : 1));
+  const double* x_eff = x;
+  double post_alpha = 1.0;
+  if (alpha != 1.0) {
+    double* xs = x_scaled.get();
+    bool all_normal = true;
+    for (int64_t j = 0; j < x_len; ++j) {
+      const double xj = x[j];
+      const double sx = alpha * xj;
+      xs[j] = sx;
+      if (xj != 0.0 && !std::isnormal(sx)) {
+        all_normal = false;
+        break;
+      }
+    }
+    if (all_normal) {
+      x_eff = xs;
+    } else {
+      post_alpha = alpha;
+    }
+  }
+  if (!trans) {
+    // Strip rows into L1-resident chunks so y (or acc) stays hot across all n
+    // columns.
+    constexpr int64_t kRowStrip = 1024;
+    const double ab_zero[2] = {1.0, 0.0};
+    const double ab_init[2] = {1.0, beta};
+    const double ab_acc[2] = {1.0, 1.0};
+    alignas(64) double acc_buf[kRowStrip];
+    const bool scale_post = (post_alpha != 1.0);
+    for (int64_t i0 = 0; i0 < m; i0 += kRowStrip) {
+      const int64_t ib = std::min(kRowStrip, m - i0);
+      double* yi = y + i0;
+      double* dst = scale_post ? acc_buf : yi;
+      int64_t j = 0;
+      if (j + 3 < n) {
+        if (scale_post || beta == 0.0) {
+          call_entry(mk->gemv_n4_b0, ib, a + i0 + j * lda, lda, x_eff + j, dst,
+                     ab_zero);
+        } else {
+          call_entry(mk->gemv_n4_bgen, ib, a + i0 + j * lda, lda, x_eff + j,
+                     dst, ab_init);
+        }
+        j += 4;
+        for (; j + 3 < n; j += 4) {
+          call_entry(mk->gemv_n4_bgen, ib, a + i0 + j * lda, lda, x_eff + j,
+                     dst, ab_acc);
+        }
+      } else {
+        scale_matrix(ib, 1, scale_post ? 0.0 : beta, dst, 1);
+      }
+      for (; j < n; ++j) {
+        const double xj = x_eff[j];
+        const double* col = a + i0 + j * lda;
+        for (int64_t i = 0; i < ib; ++i) dst[i] += xj * col[i];
+      }
+      if (scale_post) {
+        if (beta == 0.0) {
+          for (int64_t i = 0; i < ib; ++i) yi[i] = post_alpha * acc_buf[i];
+        } else {
+          for (int64_t i = 0; i < ib; ++i)
+            yi[i] = post_alpha * acc_buf[i] + beta * yi[i];
+        }
+      }
+    }
+  } else {
+    int64_t j = 0;
+    alignas(32) double out4[4];
+    for (; j + 3 < n; j += 4) {
+      call_entry(mk->gemv_t_dot4, m, a + j * lda, lda, x_eff, out4);
+      if (beta == 0.0) {
+        for (int c = 0; c < 4; ++c) y[j + c] = post_alpha * out4[c];
+      } else {
+        for (int c = 0; c < 4; ++c)
+          y[j + c] = post_alpha * out4[c] + beta * y[j + c];
+      }
+    }
+    for (; j < n; ++j) {
+      const double* col = a + j * lda;
+      double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+      int64_t i = 0;
+      for (; i + 3 < m; i += 4) {
+        s0 += col[i + 0] * x_eff[i + 0];
+        s1 += col[i + 1] * x_eff[i + 1];
+        s2 += col[i + 2] * x_eff[i + 2];
+        s3 += col[i + 3] * x_eff[i + 3];
+      }
+      double s = (s0 + s1) + (s2 + s3);
+      for (; i < m; ++i) s += col[i] * x_eff[i];
+      y[j] = (beta == 0.0) ? (post_alpha * s) : (post_alpha * s + beta * y[j]);
+    }
+  }
+}
+
+void ger_impl(const MicroKernels* mk, int64_t m, int64_t n, double alpha,
+              const double* x, const double* y, double* a, int64_t lda) {
+  if (m <= 0 || n <= 0 || alpha == 0.0) return;
+  int64_t j = 0;
+  alignas(32) double sy4[4];
+  for (; j + 3 < n; j += 4) {
+    sy4[0] = alpha * y[j + 0];
+    sy4[1] = alpha * y[j + 1];
+    sy4[2] = alpha * y[j + 2];
+    sy4[3] = alpha * y[j + 3];
+    call_entry(mk->ger4, m, x, sy4, a + j * lda, lda);
+  }
+  for (; j < n; ++j) {
+    const double sy = alpha * y[j];
+    double* col = a + j * lda;
+    for (int64_t i = 0; i < m; ++i) col[i] += sy * x[i];
+  }
+}
+
+void trmv_unblocked(bool lower, bool trans, bool unit, int64_t n,
+                    const double* a, int64_t lda, double* x) {
+  if (n <= 0) return;
+  if (!trans) {
+    if (lower) {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double xj = x[j];
+        const double* aj = a + j * lda;
+        for (int64_t i = j + 1; i < n; ++i) x[i] += aj[i] * xj;
+        if (!unit) x[j] = aj[j] * xj;
       }
     } else {
-      for (int64_t i = 0; i < m; ++i) {
-        double s = l[i + i * ldl] * bj[i];
-        for (int64_t k = i + 1; k < m; ++k) s += l[k + i * ldl] * bj[k];
-        bj[i] = alpha * s;
+      for (int64_t j = 0; j < n; ++j) {
+        const double xj = x[j];
+        const double* aj = a + j * lda;
+        for (int64_t i = 0; i < j; ++i) x[i] += aj[i] * xj;
+        if (!unit) x[j] = aj[j] * xj;
+      }
+    }
+  } else {
+    if (lower) {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        double s = unit ? x[j] : (aj[j] * x[j]);
+        for (int64_t i = j + 1; i < n; ++i) s += aj[i] * x[i];
+        x[j] = s;
+      }
+    } else {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        double s = unit ? x[j] : (aj[j] * x[j]);
+        for (int64_t i = 0; i < j; ++i) s += aj[i] * x[i];
+        x[j] = s;
       }
     }
   }
 }
 
-void trmm_lower_left_rec(const MicroKernels* mk, bool trans, int64_t m,
-                         int64_t n, double alpha, const double* l, int64_t ldl,
-                         double* b, int64_t ldb) {
+void trmv_rec(const MicroKernels* mk, bool lower, bool trans, bool unit,
+              int64_t n, const double* a, int64_t lda, double* x) {
+  constexpr int64_t kBase = 48;
+  if (n <= kBase) {
+    trmv_unblocked(lower, trans, unit, n, a, lda, x);
+    return;
+  }
+  const int64_t k1 = ((n / 2) + 7) & ~int64_t{7};
+  const int64_t n1 = (k1 >= n) ? (n / 2) : k1;
+  const int64_t n2 = n - n1;
+  const double* a00 = a;
+  const double* a10 = a + n1;
+  const double* a01 = a + n1 * lda;
+  const double* a11 = a + n1 + n1 * lda;
+  double* x0 = x;
+  double* x1 = x + n1;
+  if (!trans && lower) {
+    trmv_rec(mk, true, false, unit, n2, a11, lda, x1);
+    gemv_impl(mk, false, n2, n1, 1.0, a10, lda, x0, 1.0, x1);
+    trmv_rec(mk, true, false, unit, n1, a00, lda, x0);
+  } else if (trans && lower) {
+    trmv_rec(mk, true, true, unit, n1, a00, lda, x0);
+    gemv_impl(mk, true, n2, n1, 1.0, a10, lda, x1, 1.0, x0);
+    trmv_rec(mk, true, true, unit, n2, a11, lda, x1);
+  } else if (!trans && !lower) {
+    trmv_rec(mk, false, false, unit, n1, a00, lda, x0);
+    gemv_impl(mk, false, n1, n2, 1.0, a01, lda, x1, 1.0, x0);
+    trmv_rec(mk, false, false, unit, n2, a11, lda, x1);
+  } else {
+    trmv_rec(mk, false, true, unit, n2, a11, lda, x1);
+    gemv_impl(mk, true, n1, n2, 1.0, a01, lda, x0, 1.0, x1);
+    trmv_rec(mk, false, true, unit, n1, a00, lda, x0);
+  }
+}
+
+void trsv_unblocked(bool lower, bool trans, bool unit, int64_t n,
+                    const double* a, int64_t lda, double* x) {
+  if (n <= 0) return;
+  auto div_exact = [](double num, double diag) noexcept -> double {
+    double inv_d = 0.0;
+    if (safe_reciprocal(diag, &inv_d))
+      return div_with_reciprocal(num, diag, inv_d);
+    return num / diag;  // preserves exact IEEE 0/0 -> NaN & Inf
+  };
+  if (!trans) {
+    if (lower) {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        const double xj = unit ? x[j] : div_exact(x[j], aj[j]);
+        x[j] = xj;
+        for (int64_t i = j + 1; i < n; ++i) x[i] -= aj[i] * xj;
+      }
+    } else {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        const double xj = unit ? x[j] : div_exact(x[j], aj[j]);
+        x[j] = xj;
+        for (int64_t i = 0; i < j; ++i) x[i] -= aj[i] * xj;
+      }
+    }
+  } else {
+    if (lower) {
+      for (int64_t j = n - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        double s = x[j];
+        for (int64_t i = j + 1; i < n; ++i) s -= aj[i] * x[i];
+        x[j] = unit ? s : div_exact(s, aj[j]);
+      }
+    } else {
+      for (int64_t j = 0; j < n; ++j) {
+        const double* aj = a + j * lda;
+        double s = x[j];
+        for (int64_t i = 0; i < j; ++i) s -= aj[i] * x[i];
+        x[j] = unit ? s : div_exact(s, aj[j]);
+      }
+    }
+  }
+}
+
+void trsv_rec(const MicroKernels* mk, bool lower, bool trans, bool unit,
+              int64_t n, const double* a, int64_t lda, double* x) {
+  constexpr int64_t kBase = 48;
+  if (n <= kBase) {
+    trsv_unblocked(lower, trans, unit, n, a, lda, x);
+    return;
+  }
+  const int64_t k1 = ((n / 2) + 7) & ~int64_t{7};
+  const int64_t n1 = (k1 >= n) ? (n / 2) : k1;
+  const int64_t n2 = n - n1;
+  const double* a00 = a;
+  const double* a10 = a + n1;
+  const double* a01 = a + n1 * lda;
+  const double* a11 = a + n1 + n1 * lda;
+  double* x0 = x;
+  double* x1 = x + n1;
+  if (!trans && lower) {
+    trsv_rec(mk, true, false, unit, n1, a00, lda, x0);
+    gemv_impl(mk, false, n2, n1, -1.0, a10, lda, x0, 1.0, x1);
+    trsv_rec(mk, true, false, unit, n2, a11, lda, x1);
+  } else if (trans && lower) {
+    trsv_rec(mk, true, true, unit, n2, a11, lda, x1);
+    gemv_impl(mk, true, n2, n1, -1.0, a10, lda, x1, 1.0, x0);
+    trsv_rec(mk, true, true, unit, n1, a00, lda, x0);
+  } else if (!trans && !lower) {
+    trsv_rec(mk, false, false, unit, n2, a11, lda, x1);
+    gemv_impl(mk, false, n1, n2, -1.0, a01, lda, x1, 1.0, x0);
+    trsv_rec(mk, false, false, unit, n1, a00, lda, x0);
+  } else {
+    trsv_rec(mk, false, true, unit, n1, a00, lda, x0);
+    gemv_impl(mk, true, n1, n2, -1.0, a01, lda, x0, 1.0, x1);
+    trsv_rec(mk, false, true, unit, n2, a11, lda, x1);
+  }
+}
+
+void trmm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
+                    int64_t n, double alpha, const double* a, int64_t lda,
+                    double* b, int64_t ldb) {
+  if (m <= 0 || n <= 0) return;
+  if (alpha == 0.0) {
+    scale_matrix(m, n, 0.0, b, ldb);
+    return;
+  }
+  if (left) {
+    for (int64_t j = 0; j < n; ++j) {
+      double* bj = b + j * ldb;
+      trmv_unblocked(lower, trans, unit, m, a, lda, bj);
+      if (alpha != 1.0) {
+        for (int64_t i = 0; i < m; ++i) bj[i] *= alpha;
+      }
+    }
+  } else {
+    if (!trans) {
+      if (lower) {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double akj = alpha * a[k + j * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += akj * bk[i];
+          }
+        }
+      } else {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = 0; k < j; ++k) {
+            const double akj = alpha * a[k + j * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += akj * bk[i];
+          }
+        }
+      }
+    } else {
+      if (lower) {
+        for (int64_t j = n - 1; j >= 0; --j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = 0; k < j; ++k) {
+            const double ajk = alpha * a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += ajk * bk[i];
+          }
+        }
+      } else {
+        for (int64_t j = 0; j < n; ++j) {
+          double* bj = b + j * ldb;
+          const double d = unit ? alpha : (alpha * a[j + j * lda]);
+          for (int64_t i = 0; i < m; ++i) bj[i] *= d;
+          for (int64_t k = j + 1; k < n; ++k) {
+            const double ajk = alpha * a[j + k * lda];
+            const double* bk = b + k * ldb;
+            for (int64_t i = 0; i < m; ++i) bj[i] += ajk * bk[i];
+          }
+        }
+      }
+    }
+  }
+}
+
+void trmm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
+              bool unit, int64_t m, int64_t n, double alpha, const double* a,
+              int64_t lda, double* b, int64_t ldb) {
   constexpr int64_t kBase = 24;
   if (m <= 0 || n <= 0) return;
   if (alpha == 0.0) {
     scale_matrix(m, n, 0.0, b, ldb);
     return;
   }
-  if (m <= kBase) {
-    trmm_lower_left_unblocked(trans, m, n, alpha, l, ldl, b, ldb);
+  const int64_t d = left ? m : n;
+  if (d <= kBase) {
+    trmm_unblocked(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return;
   }
-  const int64_t k1 = ((m / 2) + 7) & ~int64_t{7};
-  const int64_t m1 = (k1 >= m) ? (m / 2) : k1;
-  const int64_t m2 = m - m1;
-  const double* l00 = l;
-  const double* l10 = l + m1;
-  const double* l11 = l + m1 + m1 * ldl;
-  double* b0 = b;
-  double* b1 = b + m1;
-  if (!trans) {
-    trmm_lower_left_rec(mk, false, m2, n, alpha, l11, ldl, b1, ldb);
-    gemm_impl(mk, false, false, m2, n, m1, alpha, l10, ldl, b0, ldb, 1.0, b1,
-              ldb);
-    trmm_lower_left_rec(mk, false, m1, n, alpha, l00, ldl, b0, ldb);
+  const int64_t k1 = ((d / 2) + 7) & ~int64_t{7};
+  const int64_t d1 = (k1 >= d) ? (d / 2) : k1;
+  const int64_t d2 = d - d1;
+  const double* a00 = a;
+  const double* a10 = a + d1;
+  const double* a01 = a + d1 * lda;
+  const double* a11 = a + d1 + d1 * lda;
+  if (left) {
+    double* b0 = b;
+    double* b1 = b + d1;
+    if (!trans && lower) {
+      trmm_rec(mk, true, true, false, unit, d2, n, alpha, a11, lda, b1, ldb);
+      gemm_impl(mk, false, false, d2, n, d1, alpha, a10, lda, b0, ldb, 1.0, b1,
+                ldb);
+      trmm_rec(mk, true, true, false, unit, d1, n, alpha, a00, lda, b0, ldb);
+    } else if (trans && lower) {
+      trmm_rec(mk, true, true, true, unit, d1, n, alpha, a00, lda, b0, ldb);
+      gemm_impl(mk, true, false, d1, n, d2, alpha, a10, lda, b1, ldb, 1.0, b0,
+                ldb);
+      trmm_rec(mk, true, true, true, unit, d2, n, alpha, a11, lda, b1, ldb);
+    } else if (!trans && !lower) {
+      trmm_rec(mk, true, false, false, unit, d1, n, alpha, a00, lda, b0, ldb);
+      gemm_impl(mk, false, false, d1, n, d2, alpha, a01, lda, b1, ldb, 1.0, b0,
+                ldb);
+      trmm_rec(mk, true, false, false, unit, d2, n, alpha, a11, lda, b1, ldb);
+    } else {
+      trmm_rec(mk, true, false, true, unit, d2, n, alpha, a11, lda, b1, ldb);
+      gemm_impl(mk, true, false, d2, n, d1, alpha, a01, lda, b0, ldb, 1.0, b1,
+                ldb);
+      trmm_rec(mk, true, false, true, unit, d1, n, alpha, a00, lda, b0, ldb);
+    }
   } else {
-    trmm_lower_left_rec(mk, true, m1, n, alpha, l00, ldl, b0, ldb);
-    gemm_impl(mk, true, false, m1, n, m2, alpha, l10, ldl, b1, ldb, 1.0, b0,
-              ldb);
-    trmm_lower_left_rec(mk, true, m2, n, alpha, l11, ldl, b1, ldb);
+    double* b0 = b;
+    double* b1 = b + d1 * ldb;
+    if (!trans && lower) {
+      trmm_rec(mk, false, true, false, unit, m, d1, alpha, a00, lda, b0, ldb);
+      gemm_impl(mk, false, false, m, d1, d2, alpha, b1, ldb, a10, lda, 1.0, b0,
+                ldb);
+      trmm_rec(mk, false, true, false, unit, m, d2, alpha, a11, lda, b1, ldb);
+    } else if (trans && lower) {
+      trmm_rec(mk, false, true, true, unit, m, d2, alpha, a11, lda, b1, ldb);
+      gemm_impl(mk, false, true, m, d2, d1, alpha, b0, ldb, a10, lda, 1.0, b1,
+                ldb);
+      trmm_rec(mk, false, true, true, unit, m, d1, alpha, a00, lda, b0, ldb);
+    } else if (!trans && !lower) {
+      trmm_rec(mk, false, false, false, unit, m, d2, alpha, a11, lda, b1, ldb);
+      gemm_impl(mk, false, false, m, d2, d1, alpha, b0, ldb, a01, lda, 1.0, b1,
+                ldb);
+      trmm_rec(mk, false, false, false, unit, m, d1, alpha, a00, lda, b0, ldb);
+    } else {
+      trmm_rec(mk, false, false, true, unit, m, d1, alpha, a00, lda, b0, ldb);
+      gemm_impl(mk, false, true, m, d1, d2, alpha, b1, ldb, a01, lda, 1.0, b0,
+                ldb);
+      trmm_rec(mk, false, false, true, unit, m, d2, alpha, a11, lda, b1, ldb);
+    }
   }
 }
 
@@ -1188,6 +2150,83 @@ void larfb_left(const MicroKernels* mk, bool trans, int64_t rm, int64_t rn,
   }
 }
 
+// Apply block reflector from the right to C (rm x rn):
+//   trans=false: C * H   = C * (I - V * T   * V^T)
+//   trans=true:  C * H^T = C * (I - V * T^T * V^T)
+// V is rn x jb unit lower trapezoidal (implicit 1 on diagonal).
+void larfb_right(const MicroKernels* mk, bool trans, int64_t rm, int64_t rn,
+                 int64_t jb, const double* v, int64_t ldv, const double* t,
+                 int64_t ldt, double* c, int64_t ldc, double* work) {
+  if (rm <= 0 || rn <= 0 || jb <= 0) return;
+  if (!has_nonzero_tau(t, jb, ldt + 1)) return;
+  // work is rm x jb column-major: W = C * V
+  // Step 1: W = C1
+  for (int64_t col = 0; col < jb; ++col) {
+    std::memcpy(work + col * rm, c + col * ldc,
+                static_cast<size_t>(rm) * sizeof(double));
+  }
+  // Step 2: W = W * V1 (V1 is jb x jb unit lower)
+  for (int64_t j = 0; j < jb; ++j) {
+    double* wj = work + j * rm;
+    for (int64_t k = j + 1; k < jb; ++k) {
+      const double vkj = v[k + j * ldv];
+      const double* wk = work + k * rm;
+      for (int64_t r = 0; r < rm; ++r) wj[r] += vkj * wk[r];
+    }
+  }
+  // Step 3: W += C2 * V2
+  if (rn > jb) {
+    gemm_impl(mk, false, false, rm, jb, rn - jb, 1.0, c + jb * ldc, ldc, v + jb,
+              ldv, 1.0, work, rm);
+  }
+  // Step 4: apply T (for H: W <- W * T; for H^T: W <- W * T^T)
+  if (!trans) {
+    // H: W <- W * T (upper triangular)
+    for (int64_t j = jb - 1; j >= 0; --j) {
+      double* wj = work + j * rm;
+      const double tjj = t[j + j * ldt];
+      for (int64_t r = 0; r < rm; ++r) wj[r] *= tjj;
+      for (int64_t k = 0; k < j; ++k) {
+        const double tkj = t[k + j * ldt];
+        const double* wk = work + k * rm;
+        for (int64_t r = 0; r < rm; ++r) wj[r] += tkj * wk[r];
+      }
+    }
+  } else {
+    // H^T: W <- W * T^T
+    for (int64_t j = 0; j < jb; ++j) {
+      double* wj = work + j * rm;
+      const double tjj = t[j + j * ldt];
+      for (int64_t r = 0; r < rm; ++r) wj[r] *= tjj;
+      for (int64_t k = j + 1; k < jb; ++k) {
+        const double tjk = t[j + k * ldt];
+        const double* wk = work + k * rm;
+        for (int64_t r = 0; r < rm; ++r) wj[r] += tjk * wk[r];
+      }
+    }
+  }
+  // Step 5: C2 -= W * V2^T
+  if (rn > jb) {
+    gemm_impl(mk, false, true, rm, rn - jb, jb, -1.0, work, rm, v + jb, ldv,
+              1.0, c + jb * ldc, ldc);
+  }
+  // Step 6: W <- W * V1^T (V1 is jb x jb unit lower)
+  for (int64_t j = jb - 1; j >= 0; --j) {
+    double* wj = work + j * rm;
+    for (int64_t k = 0; k < j; ++k) {
+      const double vjk = v[j + k * ldv];
+      const double* wk = work + k * rm;
+      for (int64_t r = 0; r < rm; ++r) wj[r] += vjk * wk[r];
+    }
+  }
+  // Step 7: C1 -= W
+  for (int64_t col = 0; col < jb; ++col) {
+    const double* wc = work + col * rm;
+    double* cc = c + col * ldc;
+    for (int64_t r = 0; r < rm; ++r) cc[r] -= wc[r];
+  }
+}
+
 void org2r(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
            const double* tau) {
   for (int64_t j = k; j < n; ++j) {
@@ -1295,6 +2334,52 @@ bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
 #endif
 }
 
+bool use_gemv(int64_t m, int64_t n) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  const Thresholds& t = thresholds();
+  return m >= t.gemv_min_rows && n >= t.gemv_min_cols && active();
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_ger(int64_t m, int64_t n) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  return m >= 16 && n >= 4 && active();
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_trmv(int64_t n) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  return n >= 16 && active();
+#else
+  (void)n;
+  return false;
+#endif
+}
+
+bool use_trsv(int64_t n) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  return n >= 16 && active();
+#else
+  (void)n;
+  return false;
+#endif
+}
+
+bool use_trmm(int64_t m, int64_t n) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  return m >= 8 && n >= 4 && active();
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
 bool use_cholesky(int64_t n) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
   return n >= thresholds().cholesky_min_n && active();
@@ -1309,6 +2394,106 @@ bool use_qr(int64_t m, int64_t n) noexcept {
   return std::min(m, n) >= thresholds().qr_min_dim && active();
 #else
   (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  return k >= 1 && m >= 1 && n >= 1 && active();
+#else
+  (void)m, (void)n, (void)k;
+  return false;
+#endif
+}
+
+bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y) {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk) return false;
+  if (m <= 0 || n <= 0) {
+    const int64_t y_len = trans ? n : m;
+    if (y_len > 0) scale_matrix(y_len, 1, beta, y, 1);
+    return true;
+  }
+  const int64_t x_len = trans ? m : n;
+  const int64_t y_len = trans ? n : m;
+  const int64_t a_span = (n - 1) * lda + m;
+  if (buffers_overlap(y, y_len, x, x_len) ||
+      buffers_overlap(y, y_len, a, a_span)) {
+    AlignedScratch<256> tmp(static_cast<size_t>(y_len));
+    if (beta != 0.0) {
+      std::memcpy(tmp.get(), y, static_cast<size_t>(y_len) * sizeof(double));
+    }
+    gemv_impl(mk, trans, m, n, alpha, a, lda, x, beta, tmp.get());
+    std::memcpy(y, tmp.get(), static_cast<size_t>(y_len) * sizeof(double));
+    return true;
+  }
+  gemv_impl(mk, trans, m, n, alpha, a, lda, x, beta, y);
+  return true;
+#else
+  (void)trans, (void)m, (void)n, (void)alpha, (void)a, (void)lda, (void)x;
+  (void)beta, (void)y;
+  return false;
+#endif
+}
+
+bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda) {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk) return false;
+  if (m <= 0 || n <= 0 || alpha == 0.0) return true;
+  const int64_t a_span = (n - 1) * lda + m;
+  const bool ox = buffers_overlap(a, a_span, x, m);
+  const bool oy = buffers_overlap(a, a_span, y, n);
+  if (ox || oy) {
+    AlignedScratch<256> xb(static_cast<size_t>(ox ? m : 1));
+    AlignedScratch<256> yb(static_cast<size_t>(oy ? n : 1));
+    const double* xp = x;
+    const double* yp = y;
+    if (ox) {
+      std::memcpy(xb.get(), x, static_cast<size_t>(m) * sizeof(double));
+      xp = xb.get();
+    }
+    if (oy) {
+      std::memcpy(yb.get(), y, static_cast<size_t>(n) * sizeof(double));
+      yp = yb.get();
+    }
+    ger_impl(mk, m, n, alpha, xp, yp, a, lda);
+    return true;
+  }
+  ger_impl(mk, m, n, alpha, x, y, a, lda);
+  return true;
+#else
+  (void)m, (void)n, (void)alpha, (void)x, (void)y, (void)a, (void)lda;
+  return false;
+#endif
+}
+
+bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk) return false;
+  trmv_rec(mk, lower, trans, unit, n, a, lda, x);
+  return true;
+#else
+  (void)lower, (void)trans, (void)unit, (void)n, (void)a, (void)lda, (void)x;
+  return false;
+#endif
+}
+
+bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk) return false;
+  trsv_rec(mk, lower, trans, unit, n, a, lda, x);
+  return true;
+#else
+  (void)lower, (void)trans, (void)unit, (void)n, (void)a, (void)lda, (void)x;
   return false;
 #endif
 }
@@ -1380,16 +2565,16 @@ bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
 #endif
 }
 
-bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                     const double* l, int64_t ldl, double* b, int64_t ldb) {
+bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb) {
 #ifdef VECLIFT_BLAS_BACKEND
   const MicroKernels* mk = get_kernels();
   if (!mk) return false;
-  trmm_lower_left_rec(mk, trans, m, n, alpha, l, ldl, b, ldb);
+  trmm_rec(mk, left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
   return true;
 #else
-  (void)trans, (void)m, (void)n, (void)alpha, (void)l, (void)ldl, (void)b;
-  (void)ldb;
+  (void)left, (void)lower, (void)trans, (void)unit, (void)m, (void)n;
+  (void)alpha, (void)a, (void)lda, (void)b, (void)ldb;
   return false;
 #endif
 }
@@ -1529,6 +2714,72 @@ int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
   return 0;
 #else
   (void)m, (void)n, (void)k, (void)a, (void)lda, (void)tau;
+  return -1;
+#endif
+}
+
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc) {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk) return -1;
+  if (m <= 0 || n <= 0 || k <= 0) return 0;
+  const int64_t nq = left ? m : n;
+  if (k > nq) return -1;
+  constexpr int64_t kNb = 32;
+  const int64_t work_rows = left ? n : m;
+  AlignedScratch<kNb * kNb> t_buf(static_cast<size_t>(kNb * kNb));
+  AlignedScratch<kStackPackDoubles> w_buf(static_cast<size_t>(work_rows * kNb));
+  double* t_mat = t_buf.get();
+  double* work = w_buf.get();
+
+  // Block order:
+  //   left  && !trans (Q * C):   backward (B_{last} ... B_0, trans=false)
+  //   left  &&  trans (Q^T * C): forward  (B_0 ... B_{last}, trans=true)
+  //  !left  && !trans (C * Q):   forward  (B_0 ... B_{last}, trans=false)
+  //  !left  &&  trans (C * Q^T): backward (B_{last} ... B_0, trans=true)
+  const bool forward = (left == trans);
+  const int64_t last_j = ((k - 1) / kNb) * kNb;
+  if (forward) {
+    for (int64_t j = 0; j < k; j += kNb) {
+      const int64_t jb = std::min(kNb, k - j);
+      if (!has_nonzero_tau(tau + j, jb)) continue;
+      if (has_any_zero_tau(tau + j, jb)) {
+        orm2r_block(left, trans, nq, m, n, j, jb, a, lda, tau, c, ldc);
+        continue;
+      }
+      larft_forward(nq - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      if (left) {
+        larfb_left(mk, /*trans=*/true, m - j, n, jb, a + j + j * lda, lda,
+                   t_mat, jb, c + j, ldc, work);
+      } else {
+        larfb_right(mk, /*trans=*/false, m, n - j, jb, a + j + j * lda, lda,
+                    t_mat, jb, c + j * ldc, ldc, work);
+      }
+    }
+  } else {
+    for (int64_t j = last_j; j >= 0; j -= kNb) {
+      const int64_t jb = std::min(kNb, k - j);
+      if (!has_nonzero_tau(tau + j, jb)) continue;
+      if (has_any_zero_tau(tau + j, jb)) {
+        orm2r_block(left, trans, nq, m, n, j, jb, a, lda, tau, c, ldc);
+        continue;
+      }
+      larft_forward(nq - j, jb, a + j + j * lda, lda, tau + j, t_mat, jb);
+      if (left) {
+        larfb_left(mk, /*trans=*/false, m - j, n, jb, a + j + j * lda, lda,
+                   t_mat, jb, c + j, ldc, work);
+      } else {
+        larfb_right(mk, /*trans=*/true, m, n - j, jb, a + j + j * lda, lda,
+                    t_mat, jb, c + j * ldc, ldc, work);
+      }
+    }
+  }
+  return 0;
+#else
+  (void)left, (void)trans, (void)m, (void)n, (void)k, (void)a, (void)lda;
+  (void)tau, (void)c, (void)ldc;
   return -1;
 #endif
 }

@@ -295,7 +295,10 @@ static void chol(int n) {
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
-    check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint", exact);
+    // For n > 35, chol_bwd uses the zero-Eigen column-major Murray reverse
+    // pass instead of Stan Math's Eigen blocked cholesky_lambda (1-10 ULP).
+    check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint",
+          exact && n <= 35);
   }
   ctx.in_adj[0].data = nullptr;
   k.backward(ctx);
@@ -346,7 +349,7 @@ static void chol_in_place(int n, int misalign) {
     // so even the sign of a zero adjoint is Stan Math's.
     const double want = -0.0 + av.adj().data()[i];
     if (n > 35) {
-      check(adj[i + misalign], want, "Cholesky blocked adjoint", exact);
+      check(adj[i + misalign], want, "Cholesky blocked adjoint", false);
     } else if (exact &&
                std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
                ++failures < 12)
@@ -436,12 +439,13 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
   for (int i = 0; i < n * n; ++i) {
     const double want_l = l.val().data()[i];
     const double want_a = -0.0 + av.adj().data()[i];
-    const auto same = [&](double got, double want) {
+    const auto same = [&](double got, double want, bool allow_approx) {
       // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
-      // zeros included; the blocked one is checked as chol_in_place does.
-      if (n > 35 || !exact) {
+      // zeros included; the n > 35 column-major Murray reverse pass agrees
+      // within 2e-12 (like BLAS at n >= cholesky_min_n).
+      if (allow_approx || !exact) {
         const int before = failures;
-        check(got, want, tag, exact);
+        check(got, want, tag, allow_approx ? false : exact);
         const bool ok = failures == before;
         failures = before;
         return ok;
@@ -449,7 +453,7 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
       return std::memcmp(&got, &want, sizeof(double)) == 0 ||
              (std::isnan(got) && std::isnan(want));
     };
-    if (!same(out[i], want_l) || !same(adj[i], want_a)) {
+    if (!same(out[i], want_l, false) || !same(adj[i], want_a, n > 35)) {
       if (first < 0) first = i;
       ++mismatches;
     }
@@ -2739,6 +2743,64 @@ int main(int argc, char** argv) {
       }
       for (int i = 0; i < n * n; ++i)
         check(dL_t.data()[i], dL_d.data()[i], "gemm_tri inf dL", true);
+    }
+    // Wave 3B R1 regression: gemm_bwd_dynamic cb==1 dB dot reduction must
+    // match Eigen's SIMD pairwise dot on extreme canceling terms (0, not Inf).
+    {
+      Mat A = Mat::Ones(4, 1);
+      Mat B = Mat::Ones(1, 1);
+      Mat G(4, 1);
+      G << 1e308, 1e308, -1e308, -1e308;
+      Mat out(4, 1), dA = Mat::Zero(4, 1), dB = Mat::Zero(1, 1);
+      int dims[] = {4, 1, 1};
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.idata = dims;
+      ctx.n_idata = 3;
+      ctx.variant = 0;
+      ctx.in[0] = {A.data(), 4};
+      ctx.in[1] = {B.data(), 1};
+      ctx.in_adj[0] = {dA.data(), 4};
+      ctx.in_adj[1] = {dB.data(), 1};
+      ctx.out = {out.data(), 4};
+      ctx.out_adj_vec = {G.data(), 4};
+      k.forward(ctx);
+      k.backward(ctx);
+      stan::math::nested_rev_autodiff scope;
+      stan::math::var_value<Mat> av(A), bv(B);
+      auto prod = stan::math::multiply(av, bv);
+      Var obj = stan::math::sum(stan::math::elt_multiply(prod, G));
+      stan::math::grad(obj.vi_);
+      check(dB(0, 0), bv.adj()(0, 0), "gemm cb=1 cancel dB", true);
+    }
+    // Wave 3B R1 regression: chol_bwd_murray_col (n=36) must fall back to
+    // chol_bwd_blocked on non-finite seed entries to match Stan Math's NaNs.
+    {
+      constexpr int n = 36;
+      Mat A = Mat::Identity(n, n);
+      Mat G = Mat::Zero(n, n);
+      G(0, 0) = std::numeric_limits<double>::infinity();
+      Mat out(n, n), adj = Mat::Zero(n, n);
+      int dims[] = {n};
+      KernelCtx ctx;
+      ctx.n_in = 1;
+      ctx.idata = dims;
+      ctx.n_idata = 1;
+      ctx.in[0] = {A.data(), n * n};
+      ctx.in_adj[0] = {adj.data(), n * n};
+      ctx.out = {out.data(), n * n};
+      ctx.out_adj_vec = {G.data(), n * n};
+      const Kernel& ck = *find_kernel(OP_CHOLESKY);
+      ck.forward(ctx);
+      ck.backward(ctx);
+      stan::math::nested_rev_autodiff scope;
+      stan::math::var_value<Mat> av(A);
+      auto fac = stan::math::cholesky_decompose(av);
+      Var obj = stan::math::sum(stan::math::elt_multiply(fac, G));
+      stan::math::grad(obj.vi_);
+      for (int c = 0; c < n; ++c)
+        for (int r = c; r < n; ++r)
+          check(adj(r, c), av.adj()(r, c), "chol n=36 inf seed adj", true);
     }
   }
   for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})

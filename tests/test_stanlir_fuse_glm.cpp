@@ -1916,13 +1916,14 @@ void check_concurrent_lgamma_factorial() {
 }
 
 void check_bernoulli_fused_tightening() {
-  // Exercises single-pass fused Bernoulli-logit GLM (K=1..4, no gathers, no a)
+  // Exercises single-pass fused Bernoulli-logit GLM (K=1..8, no gathers, no a)
   // for both P==1 and P>1, keep_d==false (data X/y, scalar/data base) and
   // keep_d==true (param base_vec / X), plus |yt| > 20 and non-finite fallback.
   for (int64_t chunks : {int64_t{1}, int64_t{3}}) {
     ChunkScope force(ChunkLayer::Row, chunks);
     chunked = chunks > 1;
-    for (int64_t K : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}) {
+    for (int64_t K : {int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4},
+                      int64_t{5}, int64_t{6}, int64_t{7}, int64_t{8}}) {
       for (int64_t N : {int64_t{1}, int64_t{7}, int64_t{255}, int64_t{256},
                         int64_t{257}, int64_t{513}, int64_t{1000}}) {
         for (int base_vec = 0; base_vec <= 1; ++base_vec) {

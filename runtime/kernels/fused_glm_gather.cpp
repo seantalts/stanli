@@ -776,7 +776,7 @@ using BernoulliBlockFn = bool (*)(const double*, const double*, double*,
                                   double*, int64_t, const double* const*,
                                   Redux4&, Redux4&, Pair2*);
 
-// The instance for Cols columns, at most four.
+// The instance for Cols columns, at most eight.
 BernoulliBlockFn bernoulli_block_for(int64_t cols) {
   switch (cols) {
     case 0:
@@ -787,8 +787,16 @@ BernoulliBlockFn bernoulli_block_for(int64_t cols) {
       return bernoulli_block<2>;
     case 3:
       return bernoulli_block<3>;
-    default:
+    case 4:
       return bernoulli_block<4>;
+    case 5:
+      return bernoulli_block<5>;
+    case 6:
+      return bernoulli_block<6>;
+    case 7:
+      return bernoulli_block<7>;
+    default:
+      return bernoulli_block<8>;
   }
 }
 
@@ -973,7 +981,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
   return true;
 }
 
-// Single-pass fused NEON Bernoulli-logit block for K in [2, 4] (no gathers or
+// Single-pass fused NEON Bernoulli-logit block for K in [2, 8] (no gathers or
 // scalar offset a). Restores/leaves sums untouched if any |yt| > 20 or NaN.
 template <int Cols, bool BetaSums, bool WriteOut, bool VecBase>
 bool bernoulli_block_fused(const int* y, const double* const* x,
@@ -987,11 +995,6 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
   for (int c = 0; c < Cols; ++c) bv[c] = vdupq_n_f64(beta[c]);
   uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
 
-  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
-  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
-  float64x2_t cv[Cols];
-  if constexpr (BetaSums)
-    for (int c = 0; c < Cols; ++c) cv[c] = vld1q_f64(cols[c].a);
   alignas(64) double yt_buf[kBlock];
   alignas(64) double u_buf[kBlock];
   alignas(64) double sg_buf[kBlock];
@@ -1025,6 +1028,13 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
   }
   if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
     return false;
+  // Load accumulators only after Phase 1 succeeds to avoid register spills
+  // for Cols up to 8 and skip redundant loads on the cold fallback path.
+  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
+  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
+  float64x2_t cv[Cols];
+  if constexpr (BetaSums)
+    for (int c = 0; c < Cols; ++c) cv[c] = vld1q_f64(cols[c].a);
   auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
     fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
                     vld1q_f64(sg_buf + j), lv, dv);
@@ -1417,8 +1427,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
 
 #ifdef STANLI_FGLM_NEON
   // bernoulli_logit_glm adds its sums in the elements' loop: K >= 2 uses
-  // bernoulli_block (Pair2); K == 1 uses bernoulli_block_k1 (Inner8).
-  const int64_t bern_cols = beta_sums ? std::min<int64_t>(K, 4) : 0;
+  // bernoulli_block (Pair2, up to 8 columns); K == 1 uses bernoulli_block_k1
+  // (Inner8).
+  const int64_t bern_cols = beta_sums ? std::min<int64_t>(K, 8) : 0;
   const BernoulliBlockFn bern_block =
       s.family == GlmFamily::BernoulliLogit && (!beta_sums || K >= 2)
           ? bernoulli_block_for(bern_cols)
@@ -1489,7 +1500,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
 #ifdef STANLI_FGLM_NEON
       if (s.family == GlmFamily::BernoulliLogit && s.n_gathers == 0 &&
           !s.has_a && !part[0] && !part[1] &&
-          (K == 1 || (K <= 4 && !((N & 1) && b + m == N)))) {
+          (K == 1 || (K <= 8 && !((N & 1) && b + m == N)))) {
         const int* y = s.y_int + b;
         const double* base_b = s.base + (s.base_vec ? b : 0);
         const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
@@ -1531,7 +1542,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
                                    inner8_end, total, dsum, col1);
           }
         } else {
-          const double* x[4];
+          const double* x[8];
           for (int64_t c = 0; c < K; ++c) x[c] = s.X + c * N + b;
           auto run_k = [&](auto col_tag) {
             constexpr int C = decltype(col_tag)::value;
@@ -1563,12 +1574,29 @@ void fused_glm_fwd(KernelCtx& ctx) {
                        : bernoulli_block_fused<C, false, false, false>(
                              y, x, s.beta, base_b, lp, d, m, total, dsum, cols);
           };
-          if (K == 2)
-            fused_ok = run_k(std::integral_constant<int, 2>{});
-          else if (K == 3)
-            fused_ok = run_k(std::integral_constant<int, 3>{});
-          else
-            fused_ok = run_k(std::integral_constant<int, 4>{});
+          switch (K) {
+            case 2:
+              fused_ok = run_k(std::integral_constant<int, 2>{});
+              break;
+            case 3:
+              fused_ok = run_k(std::integral_constant<int, 3>{});
+              break;
+            case 4:
+              fused_ok = run_k(std::integral_constant<int, 4>{});
+              break;
+            case 5:
+              fused_ok = run_k(std::integral_constant<int, 5>{});
+              break;
+            case 6:
+              fused_ok = run_k(std::integral_constant<int, 6>{});
+              break;
+            case 7:
+              fused_ok = run_k(std::integral_constant<int, 7>{});
+              break;
+            default:
+              fused_ok = run_k(std::integral_constant<int, 8>{});
+              break;
+          }
         }
         if (fused_ok) {
           if (b + m == N)
@@ -1644,7 +1672,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
               break;
             }
           } else if (bern_block) {
-            const double* x[4];
+            const double* x[8];
             for (int64_t c = 0; c < bern_cols; ++c) x[c] = s.X + c * N + b;
             if (bern_block(eta, sign, lp, d, m, x, total, dsum, cols)) {
               summed = true;

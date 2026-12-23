@@ -894,6 +894,116 @@ void test_diag_multiply_budget() {
   check_parity("diag budget", before, after, {a}, kRtol, false);
 }
 
+void test_dot_scalarization() {
+  const auto check_dot = [&](const std::string& tag, int64_t n, uint8_t variant,
+                             bool expect_inlined, const Vec& a,
+                             const Vec& b_in) {
+    Prog before;
+    Builder b(before.m);
+    before.fn = b.begin_function(FunctionRole::LogProb);
+    const int64_t total_n = variant == 1 ? n : 2 * n;
+    const ValueId th = b.param(Type::vec(total_n));
+    const ValueId pa = b.gather_run(th, b.constant_i32(0), n);
+    const ValueId pb =
+        variant == 1 ? pa : b.gather_run(th, b.constant_i32((int32_t)n), n);
+    KernelSite site;
+    expect_true(tag + ": bind OP_DOT", bind_kernel_site(OP_DOT, variant, {n, n},
+                                                        1, {}, nullptr, &site));
+    site.adjoint_mask = variant == 1 ? 0x1 : 0x3;
+    const ValueId d = b.call_kernel(b.add_site(std::move(site)), {pa, pb},
+                                    {Type::scalar()})[0];
+    b.target_add(d);
+    const Prog after = inlined(before);
+    int top = 0, cold = 0;
+    count_calls(after.m, after.m.functions[after.fn].body, OP_DOT, false, &top,
+                &cold);
+    expect_true(tag + ": OP_DOT count",
+                expect_inlined ? (top == 0 && cold == 0) : (top == 1));
+    Vec q = a;
+    if (variant != 1) q.insert(q.end(), b_in.begin(), b_in.end());
+    check_parity(tag, before, after, {q}, kRtol, true);
+  };
+
+  check_dot("dot len=0 v0", 0, 0, true, {}, {});
+  check_dot("dot len=1 v0", 1, 0, true, {2.5}, {-3.0});
+  check_dot("dot len=2 v0", 2, 0, true, {1.25, -0.5}, {3.0, 4.0});
+  check_dot("dot len=3 v0", 3, 0, true, {1.5, -2.0, 0.75}, {0.25, 3.0, -4.0});
+  check_dot("dot len=3 signed-zero", 3, 0, true, {-0.0, 0.0, -0.0},
+            {0.0, -0.0, 1.0});
+  check_dot("dot len=3 nan", 3, 0, true, {1.0, kNaN, 2.0}, {3.0, 4.0, 5.0});
+  check_dot("dot len=3 inf", 3, 0, true, {1.0, kInf, 2.0}, {3.0, 0.0, 5.0});
+  check_dot("dot_self len=1", 1, 1, true, {-2.5}, {});
+  check_dot("dot_self len=3", 3, 1, true, {1.5, -2.0, 0.75}, {});
+  // len=4 stays on the kernel so Eigen's packet reduction order is preserved
+  // (e.g. {1e16, 1, -1e16, 1} and {1e308, 1e308, -1e308, -1e308}).
+  check_dot("dot len=4 kept cancellation", 4, 0, false, {1e16, 1.0, -1e16, 1.0},
+            {1.0, 1.0, 1.0, 1.0});
+  check_dot("dot len=4 kept overflow", 4, 0, false,
+            {1e308, 1e308, -1e308, -1e308}, {1.0, 1.0, 1.0, 1.0});
+  check_dot("dot len=5 kept", 5, 0, false, {1.0, 2.0, 3.0, 4.0, 5.0},
+            {5.0, 4.0, 3.0, 2.0, 1.0});
+
+  // Subnormal seed regression for dot_self (variant 1): differentiating
+  // UnaryOp::Square computes (2 * seed) * x = denorm_min at x = 0.5, whereas
+  // Mul(x, x) would compute seed * x + seed * x = 0.
+  {
+    const std::string tag = "dot_self subnormal seed";
+    const double denorm = std::numeric_limits<double>::denorm_min();
+    Prog before;
+    Builder b(before.m);
+    before.fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId pa = b.param(Type::vec(1));
+    KernelSite site;
+    expect_true(tag + ": bind OP_DOT",
+                bind_kernel_site(OP_DOT, 1, {1, 1}, 1, {}, nullptr, &site));
+    site.adjoint_mask = 0x1;
+    const ValueId d = b.call_kernel(b.add_site(std::move(site)), {pa, pa},
+                                    {Type::scalar()})[0];
+    b.target_add(b.binary(BinaryOp::Mul, d, b.constant(denorm)));
+    const Prog after = inlined(before);
+    int top = 0, cold = 0;
+    count_calls(after.m, after.m.functions[after.fn].body, OP_DOT, false, &top,
+                &cold);
+    expect_true(tag + ": OP_DOT inlined", top == 0 && cold == 0);
+    check_parity(tag, before, after, {{0.5}}, kRtol, true);
+  }
+
+  // Ranged OP_DOT (n_in == 6) with constant bounds in range (len 0..3 inlined,
+  // len 4 kept on the kernel).
+  for (int64_t len_sub :
+       {int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3}, int64_t{4}}) {
+    const std::string tag = "ranged dot len=" + std::to_string(len_sub);
+    Prog before;
+    Builder b(before.m);
+    before.fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId th = b.param(Type::vec(12));
+    const ValueId pa = b.gather_run(th, b.constant_i32(0), 6);
+    const ValueId pb = b.gather_run(th, b.constant_i32(6), 6);
+    KernelSite site;
+    expect_true(
+        tag + ": bind OP_DOT",
+        bind_kernel_site(OP_DOT, 0, {6, 6, 1, 1, 1, 1}, 1, {}, nullptr, &site));
+    site.adjoint_mask = 0x3;
+    const double lo0 = 2.0, hi0 = lo0 + (double)len_sub - 1.0;
+    const double lo1 = 3.0, hi1 = lo1 + (double)len_sub - 1.0;
+    const ValueId d = b.call_kernel(b.add_site(std::move(site)),
+                                    {pa, pb, b.constant(lo0), b.constant(hi0),
+                                     b.constant(lo1), b.constant(hi1)},
+                                    {Type::scalar()})[0];
+    b.target_add(d);
+    const Prog after = inlined(before);
+    int top = 0, cold = 0;
+    count_calls(after.m, after.m.functions[after.fn].body, OP_DOT, false, &top,
+                &cold);
+    expect_true(tag + ": OP_DOT count",
+                len_sub <= 3 ? (top == 0 && cold == 0) : (top == 1));
+    check_parity(
+        tag, before, after,
+        {{1.0, 2.0, -3.0, 4.0, -5.0, 6.0, 0.5, -1.5, 2.5, -3.5, 4.5, -5.5}},
+        kRtol, true);
+  }
+}
+
 #ifdef STANLI_EMBED_STANC
 struct ModelRun {
   double lp = 0;
@@ -1133,6 +1243,7 @@ int main() {
       {"diag_multiply", test_diag_multiply},
       {"budget_and_chains", test_budget_and_chains},
       {"diag_multiply_budget", test_diag_multiply_budget},
+      {"dot_scalarization", test_dot_scalarization},
 #ifdef STANLI_EMBED_STANC
       {"model_chain", test_model_chain},
       {"quad_form_diag_infinity", test_quad_form_diag_infinity},

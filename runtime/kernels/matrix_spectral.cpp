@@ -163,8 +163,6 @@ void partial_piv_lu_factor(double* lu, int64_t n, int64_t* piv) {
 
 void partial_piv_lu_solve(const double* lu, int64_t n, const int64_t* piv,
                           bool trans, double* rhs, int64_t nrhs) {
-  CMapM lu_map(lu, n, n);
-  MapM rhs_map(rhs, n, nrhs);
   if (!trans) {
     for (int64_t k = 0; k < n; ++k) {
       const int64_t p = piv[k];
@@ -173,11 +171,40 @@ void partial_piv_lu_solve(const double* lu, int64_t n, const int64_t* piv,
           std::swap(rhs[k + j * n], rhs[p + j * n]);
       }
     }
-    lu_map.triangularView<Eigen::UnitLower>().solveInPlace(rhs_map);
-    lu_map.triangularView<Eigen::Upper>().solveInPlace(rhs_map);
+    for (int64_t j = 0; j < nrhs; ++j) {
+      double* __restrict x = rhs + j * n;
+      // Unit-lower forward substitution (L * y = P * rhs), unit-stride columns.
+      for (int64_t k = 0; k < n; ++k) {
+        const double xk = x[k];
+        const double* __restrict lcol = lu + k * n;
+        for (int64_t i = k + 1; i < n; ++i) x[i] -= lcol[i] * xk;
+      }
+      // Upper backward substitution (U * z = y), unit-stride columns.
+      for (int64_t k = n; k-- > 0;) {
+        const double* __restrict ucol = lu + k * n;
+        const double xk = (x[k] /= ucol[k]);
+        for (int64_t i = 0; i < k; ++i) x[i] -= ucol[i] * xk;
+      }
+    }
   } else {
-    lu_map.triangularView<Eigen::Upper>().transpose().solveInPlace(rhs_map);
-    lu_map.triangularView<Eigen::UnitLower>().transpose().solveInPlace(rhs_map);
+    for (int64_t j = 0; j < nrhs; ++j) {
+      double* __restrict x = rhs + j * n;
+      // U^T * w = rhs: row k of U^T is contiguous column k of U (rows 0..k).
+      for (int64_t k = 0; k < n; ++k) {
+        const double* __restrict ucol = lu + k * n;
+        double sum = x[k];
+        for (int64_t i = 0; i < k; ++i) sum -= ucol[i] * x[i];
+        x[k] = sum / ucol[k];
+      }
+      // L^T * y = w: row k of L^T has 1 at k and contiguous column k of L
+      // (rows k+1..n-1).
+      for (int64_t k = n; k-- > 0;) {
+        const double* __restrict lcol = lu + k * n;
+        double sum = x[k];
+        for (int64_t i = k + 1; i < n; ++i) sum -= lcol[i] * x[i];
+        x[k] = sum;
+      }
+    }
     for (int64_t k = n - 1; k >= 0; --k) {
       const int64_t p = piv[k];
       if (p != k) {

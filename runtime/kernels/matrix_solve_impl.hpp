@@ -200,7 +200,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
             dense_blas::trsm_lower(true, true, n, y.cols(), 1.0, L.data(), n,
                                    y.data(), n);
             if (adj_b) *adj_b += y;
-            if (divisor_var) *adj_a -= y * x.transpose();
+            if (divisor_var) adj_a->noalias() -= y * x.transpose();
           } else if (divisor_var) {
             Sq rhs = g * x.transpose();
             dense_blas::trsm_lower(true, false, n, n, 1.0, L.data(), n,
@@ -217,7 +217,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
     if (dividend_var) {
       const Rect y = fac.solve(g);
       if (adj_b) *adj_b += y;
-      if (divisor_var) *adj_a -= y * x.transpose();
+      if (divisor_var) adj_a->noalias() -= y * x.transpose();
     } else if (divisor_var) {
       *adj_a -= fac.solve(Sq(g * x.transpose()));
     }
@@ -275,7 +275,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
                 lu_solve_transpose_from_scratch(qr_scratch, a.rows(), g);
             if (y.allFinite()) {
               if (dividend_var && adj_b) *adj_b += y;
-              if (divisor_var) *adj_a -= y * x.transpose();
+              if (divisor_var) adj_a->noalias() -= y * x.transpose();
               return;
             }
           }
@@ -291,7 +291,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
             const Rect y = lu.transpose().solve(g);
             if (y.allFinite()) {
               if (dividend_var && adj_b) *adj_b += y;
-              if (divisor_var) *adj_a -= y * x.transpose();
+              if (divisor_var) adj_a->noalias() -= y * x.transpose();
               return;
             }
           }
@@ -327,7 +327,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
           if (dense_blas::geqrf(n, n, qr.data(), n, tau.data()) == 0) {
             y = solve_transpose(Eigen::householderSequence(qr, tau), qr);
             if (dividend_var && adj_b) *adj_b += y;
-            if (divisor_var) *adj_a -= y * x.transpose();
+            if (divisor_var) adj_a->noalias() -= y * x.transpose();
             return;
           }
         }
@@ -338,7 +338,7 @@ void left_adjoint(const FMat<N, N, B>& a, const FMat<N, K, B>& x,
       y = solve_transpose(qr.householderQ(), qr.matrixQR());
     }
     if (dividend_var && adj_b) *adj_b += y;
-    if (divisor_var) *adj_a -= y * x.transpose();
+    if (divisor_var) adj_a->noalias() -= y * x.transpose();
   }
 }
 

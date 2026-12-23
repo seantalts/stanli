@@ -575,6 +575,237 @@ void test_qr() {
   }
 }
 
+void test_blas2_and_ormqr() {
+  std::mt19937_64 rng(0x789abcdeULL);
+  const double sentinel = -555555.25;
+
+  // GEMV across shapes including prophet (1169x34), GLM (3020x6), panel
+  // (256x64)
+  for (bool trans : {false, true}) {
+    const std::pair<int64_t, int64_t> shapes[] = {
+        {1, 1}, {4, 1}, {17, 6}, {65, 19}, {256, 64}, {1169, 34}, {3020, 6},
+    };
+    for (auto [m, n] : shapes) {
+      const int64_t lda = m + 3;
+      const int64_t xlen = trans ? m : n;
+      const int64_t ylen = trans ? n : m;
+      const MatD A = rand_mat(rng, m, n);
+      const Eigen::VectorXd x = rand_mat(rng, xlen, 1);
+      const Eigen::VectorXd y0 = rand_mat(rng, ylen, 1);
+      auto a_buf = pack_strided(A, lda, sentinel);
+      for (double alpha : {0.0, 1.0, -1.75}) {
+        for (double beta : {0.0, 1.0, 0.5}) {
+          Eigen::VectorXd y = y0;
+          if (beta == 0.0)
+            y.setConstant(std::numeric_limits<double>::quiet_NaN());
+          CHECK(stanli::jit_blas::gemv(trans, m, n, alpha, a_buf.data(), lda,
+                                       x.data(), beta, y.data()),
+                "gemv returned false");
+          Eigen::VectorXd ref = (beta == 0.0) ? Eigen::VectorXd::Zero(ylen)
+                                              : Eigen::VectorXd(beta * y0);
+          if (alpha != 0.0) {
+            ref += trans ? Eigen::VectorXd(alpha * A.transpose() * x)
+                         : Eigen::VectorXd(alpha * A * x);
+          }
+          const double rel = (y - ref).norm() / std::max(1.0, ref.norm());
+          CHECK(std::isfinite(rel) && rel < 1e-12,
+                "gemv mismatch tr=%d %lldx%lld a=%g b=%g: %g", trans,
+                (long long)m, (long long)n, alpha, beta, rel);
+        }
+      }
+    }
+  }
+  // GEMV alias: y == x
+  {
+    const MatD A = rand_mat(rng, 25, 25);
+    Eigen::VectorXd x = rand_mat(rng, 25, 1);
+    const Eigen::VectorXd x0 = x;
+    const Eigen::VectorXd ref = 1.2 * A * x0 - 0.3 * x0;
+    CHECK(stanli::jit_blas::gemv(false, 25, 25, 1.2, A.data(), 25, x.data(),
+                                 -0.3, x.data()),
+          "gemv alias");
+    CHECK((x - ref).norm() / ref.norm() < 1e-12, "gemv alias mismatch");
+  }
+
+  // GER
+  for (auto [m, n] : std::vector<std::pair<int64_t, int64_t>>{
+           {1, 1}, {17, 5}, {65, 19}, {256, 34}}) {
+    const int64_t lda = m + 3;
+    const MatD A0 = rand_mat(rng, m, n);
+    const Eigen::VectorXd x = rand_mat(rng, m, 1);
+    const Eigen::VectorXd y = rand_mat(rng, n, 1);
+    auto a_buf = pack_strided(A0, lda, sentinel);
+    CHECK(stanli::jit_blas::ger(m, n, -1.5, x.data(), y.data(), a_buf.data(),
+                                lda),
+          "ger returned false");
+    const MatD ref = A0 - 1.5 * x * y.transpose();
+    bool guard_ok = false;
+    const double rel =
+        max_rel_err_strided(a_buf, lda, ref, sentinel, &guard_ok);
+    CHECK(guard_ok, "ger overwrote padding");
+    CHECK(std::isfinite(rel) && rel < 1e-12, "ger mismatch %lldx%lld: %g",
+          (long long)m, (long long)n, rel);
+  }
+  // GER alias: x aliases col 0 of A
+  {
+    MatD A = rand_mat(rng, 19, 7);
+    const MatD A0 = A;
+    const Eigen::VectorXd y = rand_mat(rng, 7, 1);
+    const MatD ref = A0 + 0.7 * A0.col(0) * y.transpose();
+    CHECK(stanli::jit_blas::ger(19, 7, 0.7, A.data(), y.data(), A.data(), 19),
+          "ger alias");
+    CHECK(max_rel_err(A, ref) < 1e-12, "ger alias mismatch");
+  }
+
+  // TRMV + TRSV (all 8 combinations, small + recursive)
+  for (bool lower : {false, true}) {
+    for (bool trans : {false, true}) {
+      for (bool unit : {false, true}) {
+        for (int64_t n : {1, 8, 25, 65}) {
+          const int64_t lda = n + 2;
+          MatD A = rand_mat(rng, n, n, -0.25, 0.25);
+          if (lower)
+            A.triangularView<Eigen::StrictlyUpper>().setConstant(777.0);
+          else
+            A.triangularView<Eigen::StrictlyLower>().setConstant(777.0);
+          if (unit)
+            A.diagonal().setConstant(555.0);
+          else
+            for (int64_t i = 0; i < n; ++i)
+              A(i, i) += (A(i, i) >= 0.0) ? 1.5 : -1.5;
+          auto a_buf = pack_strided(A, lda, sentinel);
+          MatD T = lower ? MatD(A.triangularView<Eigen::Lower>())
+                         : MatD(A.triangularView<Eigen::Upper>());
+          if (unit) T.diagonal().setOnes();
+          const MatD opT = trans ? MatD(T.transpose()) : T;
+          const Eigen::VectorXd x0 = rand_mat(rng, n, 1);
+          Eigen::VectorXd x = x0;
+          CHECK(stanli::jit_blas::trmv(lower, trans, unit, n, a_buf.data(), lda,
+                                       x.data()),
+                "trmv returned false");
+          const Eigen::VectorXd ref_mv = opT * x0;
+          CHECK((x - ref_mv).norm() / std::max(1.0, ref_mv.norm()) < 1e-12,
+                "trmv mismatch lo=%d tr=%d u=%d n=%lld", lower, trans, unit,
+                (long long)n);
+          CHECK(stanli::jit_blas::trsv(lower, trans, unit, n, a_buf.data(), lda,
+                                       x.data()),
+                "trsv returned false");
+          CHECK((x - x0).norm() / std::max(1.0, x0.norm()) < 1e-11,
+                "trsv mismatch lo=%d tr=%d u=%d n=%lld", lower, trans, unit,
+                (long long)n);
+        }
+      }
+    }
+  }
+  // TRSV exact IEEE 0/0 -> NaN (both small and recursive sizes)
+  for (int64_t n : {int64_t(4), int64_t(64)}) {
+    for (bool lower : {true, false}) {
+      for (bool trans : {false, true}) {
+        MatD A = MatD::Identity(n, n);
+        A(n / 2, n / 2) = 0.0;
+        Eigen::VectorXd x = Eigen::VectorXd::Ones(n);
+        x(n / 2) = 0.0;
+        CHECK(stanli::jit_blas::trsv(lower, trans, false, n, A.data(), n,
+                                     x.data()),
+              "trsv 0/0");
+        CHECK(std::isnan(x(n / 2)),
+              "trsv failed IEEE 0/0->NaN (n=%lld lo=%d tr=%d)", (long long)n,
+              lower, trans);
+      }
+    }
+  }
+
+  // General TRMM (all 16 combinations + alpha=0 NaN guard)
+  for (bool left : {false, true}) {
+    for (bool lower : {false, true}) {
+      for (bool trans : {false, true}) {
+        for (bool unit : {false, true}) {
+          for (int64_t d : {1, 8, 25, 49}) {
+            const int64_t m = left ? d : 19;
+            const int64_t n = left ? 19 : d;
+            const int64_t lda = d + 2, ldb = m + 3;
+            MatD A = rand_mat(rng, d, d, -0.3, 0.3);
+            if (lower)
+              A.triangularView<Eigen::StrictlyUpper>().setConstant(888.0);
+            else
+              A.triangularView<Eigen::StrictlyLower>().setConstant(888.0);
+            if (unit)
+              A.diagonal().setConstant(666.0);
+            else
+              for (int64_t i = 0; i < d; ++i)
+                A(i, i) += (A(i, i) >= 0.0) ? 1.5 : -1.5;
+            const MatD B0 = rand_mat(rng, m, n);
+            auto a_buf = pack_strided(A, lda, sentinel);
+            auto b_buf = pack_strided(B0, ldb, sentinel);
+            MatD T = lower ? MatD(A.triangularView<Eigen::Lower>())
+                           : MatD(A.triangularView<Eigen::Upper>());
+            if (unit) T.diagonal().setOnes();
+            const MatD opT = trans ? MatD(T.transpose()) : T;
+            const double alpha = -1.25;
+            const MatD ref =
+                left ? MatD(alpha * opT * B0) : MatD(alpha * B0 * opT);
+            CHECK(stanli::jit_blas::trmm(left, lower, trans, unit, m, n, alpha,
+                                         a_buf.data(), lda, b_buf.data(), ldb),
+                  "trmm returned false");
+            bool guard_ok = false;
+            const double rel =
+                max_rel_err_strided(b_buf, ldb, ref, sentinel, &guard_ok);
+            CHECK(guard_ok, "trmm overwrote padding");
+            CHECK(std::isfinite(rel) && rel < 1e-12,
+                  "trmm mismatch L=%d lo=%d tr=%d u=%d d=%lld: %g", left, lower,
+                  trans, unit, (long long)d, rel);
+          }
+        }
+      }
+    }
+  }
+  // TRMM alpha=0 must overwrite NaN without leaking
+  {
+    MatD A = MatD::Identity(16, 16);
+    MatD B = MatD::Constant(16, 8, std::numeric_limits<double>::quiet_NaN());
+    CHECK(stanli::jit_blas::trmm(true, true, false, false, 16, 8, 0.0, A.data(),
+                                 16, B.data(), 16),
+          "trmm alpha=0");
+    CHECK(B.array().isFinite().all() && B.isZero(0.0),
+          "trmm alpha=0 leaked NaN");
+  }
+
+  // ORMQR (all 4 left/trans combinations, single-block and multi-block)
+  for (auto [m, k, n] : std::vector<std::tuple<int64_t, int64_t, int64_t>>{
+           {12, 8, 5}, {32, 32, 11}, {65, 45, 29}, {80, 80, 17}}) {
+    const MatD A0 = rand_mat(rng, m, k);
+    MatD qr = A0;
+    std::vector<double> tau(static_cast<size_t>(k), 0.0);
+    CHECK(stanli::jit_blas::geqrf(m, k, qr.data(), m, tau.data()) == 0,
+          "ormqr geqrf");
+    MatD Q = MatD::Zero(m, m);
+    Q.leftCols(k) = qr;
+    CHECK(stanli::jit_blas::orgqr(m, m, k, Q.data(), m, tau.data()) == 0,
+          "ormqr orgqr");
+    for (bool left : {true, false}) {
+      for (bool trans : {false, true}) {
+        const int64_t cr = left ? m : n;
+        const int64_t cc = left ? n : m;
+        const int64_t ldc = cr + 2;
+        const MatD C0 = rand_mat(rng, cr, cc);
+        auto c_buf = pack_strided(C0, ldc, sentinel);
+        CHECK(stanli::jit_blas::ormqr(left, trans, cr, cc, k, qr.data(), m,
+                                      tau.data(), c_buf.data(), ldc) == 0,
+              "ormqr failed");
+        const MatD opQ = trans ? MatD(Q.transpose()) : Q;
+        const MatD ref = left ? MatD(opQ * C0) : MatD(C0 * opQ);
+        bool guard_ok = false;
+        const double rel =
+            max_rel_err_strided(c_buf, ldc, ref, sentinel, &guard_ok);
+        CHECK(guard_ok, "ormqr overwrote padding");
+        CHECK(std::isfinite(rel) && rel < 1e-12,
+              "ormqr mismatch L=%d tr=%d %lldx%lldx%lld: %g", left, trans,
+              (long long)m, (long long)k, (long long)n, rel);
+      }
+    }
+  }
+}
+
 void run_microbench() {
   using clk = std::chrono::steady_clock;
   std::mt19937_64 rng(0xabcdef01ULL);
@@ -631,6 +862,7 @@ int main() {
   test_trmm_and_symm();
   test_cholesky();
   test_qr();
+  test_blas2_and_ormqr();
   if (g_failures == 0) {
     std::printf("test_jit_blas: PASS\n");
     run_microbench();

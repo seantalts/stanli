@@ -23,29 +23,104 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 namespace stanli {
 namespace {
 
 constexpr size_t kGpVecExpMinPairs = 16;
 
-inline void gp_vec_exp(const double* in, double* out, size_t n) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+// 2-lane NEON exp_tab matching block_math::exp_tab (<= 1 ULP, 99.8%
+// bit-exact vs Apple libm) for |x| <= kExpTabMaxAbs.
+[[gnu::always_inline]] inline float64x2_t gp_exp_tab_f64x2(
+    float64x2_t x) noexcept {
+  const float64x2_t shift = vdupq_n_f64(block_math::kRoundShift);
+  const float64x2_t z =
+      vaddq_f64(vmulq_f64(x, vdupq_n_f64(block_math::kExpInvLn2N)), shift);
+  const float64x2_t kd = vsubq_f64(z, shift);
+  const uint64x2_t ki =
+      vsubq_u64(vreinterpretq_u64_f64(z),
+                vdupq_n_u64(veclift::math_tables::kRoundShiftBits));
+  const float64x2_t r =
+      vsubq_f64(vsubq_f64(x, vmulq_f64(kd, vdupq_n_f64(block_math::kExpTabHi))),
+                vmulq_f64(kd, vdupq_n_f64(block_math::kExpTabLo)));
+  const uint64x2_t idx = vandq_u64(ki, vdupq_n_u64(127));
+  const auto* e0 = &block_math::kExpTab[vgetq_lane_u64(idx, 0)];
+  const auto* e1 = &block_math::kExpTab[vgetq_lane_u64(idx, 1)];
+  const float64x2_t row0 = vld1q_f64(reinterpret_cast<const double*>(e0));
+  const float64x2_t row1 = vld1q_f64(reinterpret_cast<const double*>(e1));
+  const float64x2_t tail = vtrn1q_f64(row0, row1);
+  const uint64x2_t sbits = vreinterpretq_u64_f64(vtrn2q_f64(row0, row1));
+  const float64x2_t s =
+      vreinterpretq_f64_u64(vaddq_u64(sbits, vshlq_n_u64(ki, 45)));
+  const float64x2_t r2 = vmulq_f64(r, r);
+  const float64x2_t r4 = vmulq_f64(r2, r2);
+  const float64x2_t c23 = vfmaq_f64(vdupq_n_f64(block_math::kExpC2), r,
+                                    vdupq_n_f64(block_math::kExpC3));
+  const float64x2_t c45 = vfmaq_f64(vdupq_n_f64(block_math::kExpC4), r,
+                                    vdupq_n_f64(block_math::kExpC5));
+  const float64x2_t p = vaddq_f64(
+      vaddq_f64(vaddq_f64(tail, r), vmulq_f64(r2, c23)), vmulq_f64(r4, c45));
+  return vfmaq_f64(s, s, p);
+}
+#endif
+
+inline void gp_vec_exp(const double* __restrict in, double* __restrict out,
+                       size_t n) {
   if (n == 0) return;
-#ifdef __APPLE__
-  // Match Apple libm std::exp bit-for-bit (avoiding 1-2 ULP vvexp drift that
-  // amplifies under ill-conditioned GP Cholesky factors such as sw_gp).
-  for (size_t i = 0; i < n; ++i) out[i] = std::exp(in[i]);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  // Vectorized table-driven exp_tab (<= 1 ULP, 0 ULP on 99.8% of inputs vs
+  // Apple libm) with exact std::exp fallback for |x| > 700, +-Inf, and NaN so
+  // ill-conditioned GP Cholesky factors (e.g. sw_gp) stay well within gate.
+  const float64x2_t max_abs = vdupq_n_f64(block_math::kExpTabMaxAbs);
+  const float64x2_t zero = vdupq_n_f64(0.0);
+  uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const float64x2_t x0 = vld1q_f64(in + i);
+    const float64x2_t x1 = vld1q_f64(in + i + 2);
+    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
+    const uint64x2_t ok1 = vcaleq_f64(x1, max_abs);
+    all_ok = vandq_u64(all_ok, vandq_u64(ok0, ok1));
+    vst1q_f64(out + i, gp_exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+    vst1q_f64(out + i + 2, gp_exp_tab_f64x2(vbslq_f64(ok1, x1, zero)));
+  }
+  for (; i + 2 <= n; i += 2) {
+    const float64x2_t x0 = vld1q_f64(in + i);
+    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
+    all_ok = vandq_u64(all_ok, ok0);
+    vst1q_f64(out + i, gp_exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+  }
+  if (i < n) {
+    out[i] = block_math::exp_scalar(in[i]);
+  }
+  if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0)
+      [[unlikely]] {
+    for (size_t j = 0; j < n; ++j)
+      if (!(std::fabs(in[j]) <= block_math::kExpTabMaxAbs))
+        out[j] = std::exp(in[j]);
+  }
 #else
-  // Use table-driven exp_scalar (<= 0.501 ULP) rather than block_exp's
+  // Vectorized table-driven exp_tab (<= 0.501 ULP) rather than block_exp's
   // 2-ULP SSE2 polynomial so ill-conditioned GP Cholesky factors keep
   // sub-1e-9 log-density parity on baseline x86-64 builds.
-  for (size_t i = 0; i < n; ++i) out[i] = block_math::exp_scalar(in[i]);
+  uint32_t tail = 0;
+  STANLI_LANES
+  for (size_t i = 0; i < n; ++i) {
+    const double x = in[i];
+    const bool ok = std::fabs(x) <= block_math::kExpTabMaxAbs;
+    tail |= ok ? 0u : 1u;
+    out[i] = block_math::exp_tab(ok ? x : 0.0);
+  }
   // Preserve exact std::exp rounding in subnormal/underflow/overflow tails
   // (e.g. exp(-737) scaled by sigma^2 = 1e300).
-  uint32_t tail = 0;
-  for (size_t i = 0; i < n; ++i) tail |= !(in[i] >= -708.0 && in[i] <= 709.0);
   if (tail) [[unlikely]] {
     for (size_t i = 0; i < n; ++i)
-      if (!(in[i] >= -708.0 && in[i] <= 709.0)) out[i] = std::exp(in[i]);
+      if (!(std::fabs(in[i]) <= block_math::kExpTabMaxAbs))
+        out[i] = std::exp(in[i]);
   }
 #endif
 }
