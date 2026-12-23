@@ -868,9 +868,8 @@ bool is_lse_reduce(const Module& m, const Op& op) {
 ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
                               const vector<ValueId>& elems, Type out_type) {
   const int64_t K = (int64_t)elems.size();
-  auto emit = [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins,
-                  Type t, uint32_t aux = 0, uint8_t law = 0,
-                  uint8_t flags = 0) {
+  auto emit = [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
+                  uint32_t aux = 0, uint8_t law = 0, uint8_t flags = 0) {
     const ValueId y = add_value(m, t);
     out.push_back(add_op(m, kind, sub, ins, {y}, aux, law, flags));
     return y;
@@ -891,13 +890,13 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
   st.flags = out_type.flags & kStaticVar;
   ValueId mx = elems[0];
   for (int64_t k = 1; k < K; ++k) {
-    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt, {elems[(size_t)k], mx},
-                            Type::scalar(Elem::I1));
+    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
+                            {elems[(size_t)k], mx}, Type::scalar(Elem::I1));
     mx = emit(OpKind::Select, 0, {gt, elems[(size_t)k], mx}, st);
   }
   const ValueId zero = cf64(0.0);
-  const ValueId m_diff = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx},
-                              Type::scalar());
+  const ValueId m_diff =
+      emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx}, Type::scalar());
   const ValueId m_fin = emit(OpKind::Cmp, (uint16_t)CmpOp::Eq, {m_diff, zero},
                              Type::scalar(Elem::I1));
   const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
@@ -919,17 +918,18 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
                                  {elems[(size_t)k], m_safe}, st);
       const ValueId d = emit(OpKind::Select, 0, {m_fin, d_raw, zero}, st);
       const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
-      sum = k == 0 ? e
-                   : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e}, st);
+      sum = k == 0
+                ? e
+                : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e}, st);
     }
     const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, st);
     val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
   }
   ValueId any_nan = cbool(false);
   for (int64_t k = 0; k < K; ++k) {
-    const ValueId is_n = emit(OpKind::Cmp, (uint16_t)CmpOp::Ne,
-                              {elems[(size_t)k], elems[(size_t)k]},
-                              Type::scalar(Elem::I1));
+    const ValueId is_n =
+        emit(OpKind::Cmp, (uint16_t)CmpOp::Ne,
+             {elems[(size_t)k], elems[(size_t)k]}, Type::scalar(Elem::I1));
     any_nan = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {any_nan, is_n},
                    Type::scalar(Elem::I1));
   }
@@ -940,8 +940,8 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
                              Type::scalar(Elem::I1));
   const ValueId inf_sel =
       emit(OpKind::Select, 0, {m_pos, pos_inf, neg_inf}, Type::scalar());
-  const ValueId nf = emit(OpKind::Select, 0, {any_nan, qnan, inf_sel},
-                          Type::scalar());
+  const ValueId nf =
+      emit(OpKind::Select, 0, {any_nan, qnan, inf_sel}, Type::scalar());
   return emit(OpKind::Select, 0, {m_fin, val_fin, nf}, st);
 }
 
@@ -962,7 +962,8 @@ bool matches_inner_iv(const Module& m, const FnInfo& I, ValueId idx,
 }
 
 // Whether an inner For body has only ops that can safely unroll and run inside
-// a forward kForBlock loop (no nested loops, no stateful kernels, no Print/Rng).
+// a forward kForBlock loop (no nested loops, no stateful kernels, no
+// Print/Rng).
 bool local_inner_body_ok(const Module& m, RegionId r, int depth = 0) {
   if (depth > 8) return false;
   for (OpId oi : m.region(r).ops) {
@@ -1023,8 +1024,7 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
       if (vt.elem != Elem::F64 || vt.rank != 1 || vt.size() != K) continue;
       const RegionId inner_body = inner.region_id(0);
       const Region& ibr = m.region(inner_body);
-      if (ibr.args.size() != 2 || ibr.ops.size() < 2 ||
-          ibr.ops.size() > 64)
+      if (ibr.args.size() != 2 || ibr.ops.size() < 2 || ibr.ops.size() > 64)
         continue;
       const Op yop = m.op(ibr.ops.back());
       if (yop.kind != OpKind::Yield || yop.n_in != 1) continue;
@@ -1049,8 +1049,7 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
       const ValueId init_v = m.in(inner, 2);
       for (int s = 0; s < outer.n_out; ++s) {
         if (obr.args[(size_t)s + 1] == init_v &&
-            I.users[init_v.v].size() == 1 &&
-            I.n_uses(m.out(outer, s)) == 0) {
+            I.users[init_v.v].size() == 1 && I.n_uses(m.out(outer, s)) == 0) {
           drop_slot = s;
           break;
         }
@@ -1191,8 +1190,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         vector<ValueId> elems((size_t)hit.K);
         for (int64_t t = hit.lo; t <= hit.hi; ++t) {
           const double dt = (double)t;
-          const auto [ci, k_const] =
-              new_const(m, m.type(k_iv), &dt);
+          const auto [ci, k_const] = new_const(m, m.type(k_iv), &dt);
           new_ops.push_back(ci);
           std::unordered_map<uint32_t, ValueId> vmap;
           vmap[k_iv.v] = k_const;
@@ -1237,8 +1235,8 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           for (int j = 0; j < op.n_in; ++j)
             ins.push_back(opnd[(size_t)j][(size_t)k]);
           const ValueId yk = add_value(m, st);
-          new_ops.push_back(add_op(m, op.kind, op.sub, ins, {yk}, op.aux,
-                                   op.law, op.flags));
+          new_ops.push_back(
+              add_op(m, op.kind, op.sub, ins, {yk}, op.aux, op.law, op.flags));
           e.push_back(yk);
         }
         sc[y.v] = std::move(e);
@@ -1301,8 +1299,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
             !(bop.flags & kMayThrow) &&
             len(m, bop.n_out ? m.out(bop, 0) : ValueId{}) == 1 &&
             len(m, m.in(bop, 1)) == 1 && const_scalar(m, I, m.in(bop, 1), &c) &&
-            c == std::trunc(c) && c >= 0 &&
-            c < (double)len(m, m.in(bop, 0)) &&
+            c == std::trunc(c) && c >= 0 && c < (double)len(m, m.in(bop, 0)) &&
             I.def_region[m.in(bop, 0).v].valid() &&
             !I.within(I.def_region[m.in(bop, 0).v], body)) {
           const ValueId idx = m.in(bop, 1);
@@ -1333,10 +1330,10 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       // `Select(used, base, 1.0)` into `Unary(Log, ...)`. Unvisited entries
       // therefore evaluate log(1.0) = 0 with exact 0.0 adjoint.
       int64_t llo = 0, lhi = -1;
-      const int64_t trips = pass_detail::for_bounds(m, I, loop, &llo, &lhi) &&
-                                    lhi >= llo
-                                ? (lhi - llo + 1)
-                                : -1;
+      const int64_t trips =
+          pass_detail::for_bounds(m, I, loop, &llo, &lhi) && lhi >= llo
+              ? (lhi - llo + 1)
+              : -1;
       // Copy ops by value: building the used-mask pre-loop calls
       // m.regions.emplace_back(), which can reallocate m.regions and dangle a
       // reference to m.region(body).ops.
@@ -1557,10 +1554,11 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       if (sites.empty()) continue;
 
       // Check static full coverage per base: if every element 0..blen-1 is
-      // proven to be accessed at least once (and no trip throws in eval_const_idx),
-      // emit Unary(Log, base) directly with zero runtime overhead. Otherwise,
-      // build ONE shared pure-data pre-loop marking used[slot][idx] = 1 for
-      // every accessed index and guard Log with Select(used, base, 1.0).
+      // proven to be accessed at least once (and no trip throws in
+      // eval_const_idx), emit Unary(Log, base) directly with zero runtime
+      // overhead. Otherwise, build ONE shared pure-data pre-loop marking
+      // used[slot][idx] = 1 for every accessed index and guard Log with
+      // Select(used, base, 1.0).
       vector<uint8_t> base_full(base_order.size(), 0);
       vector<int> base_scan_slot(base_order.size(), -1);
       vector<ValueId> scan_bases;
@@ -1699,10 +1697,10 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           ValueId log_in = base;
           if (!base_full[s]) {
             const ValueId safe_base = add_value(m, m.type(base));
-            pre_ops.push_back(add_op(
-                m, OpKind::Select, 0,
-                {used_outs[(size_t)base_scan_slot[s]], base, f_one},
-                {safe_base}));
+            pre_ops.push_back(
+                add_op(m, OpKind::Select, 0,
+                       {used_outs[(size_t)base_scan_slot[s]], base, f_one},
+                       {safe_base}));
             log_in = safe_base;
           }
           const ValueId lbase = add_value(m, m.type(base));

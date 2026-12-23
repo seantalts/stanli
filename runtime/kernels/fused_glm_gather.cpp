@@ -891,9 +891,8 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
   alignas(64) double sg_buf[kBlock];
   int64_t i = 0;
   for (; i + 2 <= m; i += 2) {
-    const float64x2_t sg =
-        vsubq_f64(vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))),
-                  one);
+    const float64x2_t sg = vsubq_f64(
+        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
     const float64x2_t xv = vld1q_f64(x0 + i);
     const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
     const float64x2_t yt = vmulq_f64(sg, vaddq_f64(vmulq_f64(xv, b0), alv));
@@ -1002,9 +1001,8 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
     for (int c = 1; c < Cols; ++c)
       eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
     const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
-    const float64x2_t sg =
-        vsubq_f64(vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))),
-                  one);
+    const float64x2_t sg = vsubq_f64(
+        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
     const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
     const float64x2_t av = vabsq_f64(yt);
     const uint64x2_t in = vcleq_f64(av, cut);
@@ -1499,42 +1497,38 @@ void fused_glm_fwd(KernelCtx& ctx) {
         if (K == 1) {
           if (beta_sums) {
             if (write_out)
-              fused_ok =
-                  s.base_vec
-                      ? bernoulli_block_k1_fused<true, true, true>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1)
-                      : bernoulli_block_k1_fused<true, true, false>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1);
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<true, true, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<true, true, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
             else
-              fused_ok =
-                  s.base_vec
-                      ? bernoulli_block_k1_fused<true, false, true>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1)
-                      : bernoulli_block_k1_fused<true, false, false>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1);
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<true, false, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<true, false, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
           } else {
             if (write_out)
-              fused_ok =
-                  s.base_vec
-                      ? bernoulli_block_k1_fused<false, true, true>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1)
-                      : bernoulli_block_k1_fused<false, true, false>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1);
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<false, true, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<false, true, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
             else
-              fused_ok =
-                  s.base_vec
-                      ? bernoulli_block_k1_fused<false, false, true>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1)
-                      : bernoulli_block_k1_fused<false, false, false>(
-                            y, s.X + b, s.beta[0], base_b, lp, d, m, inner8_end,
-                            total, dsum, col1);
+              fused_ok = s.base_vec
+                             ? bernoulli_block_k1_fused<false, false, true>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1)
+                             : bernoulli_block_k1_fused<false, false, false>(
+                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
+                                   inner8_end, total, dsum, col1);
           }
         } else {
           const double* x[4];
@@ -1543,29 +1537,26 @@ void fused_glm_fwd(KernelCtx& ctx) {
             constexpr int C = decltype(col_tag)::value;
             if (beta_sums) {
               if (write_out)
-                return s.base_vec
-                           ? bernoulli_block_fused<C, true, true, true>(
-                                 y, x, s.beta, base_b, lp, d, m, total, dsum,
-                                 cols)
-                           : bernoulli_block_fused<C, true, true, false>(
-                                 y, x, s.beta, base_b, lp, d, m, total, dsum,
-                                 cols);
-              return s.base_vec
-                         ? bernoulli_block_fused<C, true, false, true>(
-                               y, x, s.beta, base_b, lp, d, m, total, dsum,
-                               cols)
-                         : bernoulli_block_fused<C, true, false, false>(
-                               y, x, s.beta, base_b, lp, d, m, total, dsum,
-                               cols);
+                return s.base_vec ? bernoulli_block_fused<C, true, true, true>(
+                                        y, x, s.beta, base_b, lp, d, m, total,
+                                        dsum, cols)
+                                  : bernoulli_block_fused<C, true, true, false>(
+                                        y, x, s.beta, base_b, lp, d, m, total,
+                                        dsum, cols);
+              return s.base_vec ? bernoulli_block_fused<C, true, false, true>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols)
+                                : bernoulli_block_fused<C, true, false, false>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols);
             }
             if (write_out)
-              return s.base_vec
-                         ? bernoulli_block_fused<C, false, true, true>(
-                               y, x, s.beta, base_b, lp, d, m, total, dsum,
-                               cols)
-                         : bernoulli_block_fused<C, false, true, false>(
-                               y, x, s.beta, base_b, lp, d, m, total, dsum,
-                               cols);
+              return s.base_vec ? bernoulli_block_fused<C, false, true, true>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols)
+                                : bernoulli_block_fused<C, false, true, false>(
+                                      y, x, s.beta, base_b, lp, d, m, total,
+                                      dsum, cols);
             return s.base_vec
                        ? bernoulli_block_fused<C, false, false, true>(
                              y, x, s.beta, base_b, lp, d, m, total, dsum, cols)

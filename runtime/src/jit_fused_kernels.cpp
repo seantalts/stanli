@@ -1348,13 +1348,12 @@ bool build_bernoulli_k1_fused(const mj::Target& target, mj::Code& code,
   mj::Function fn;
   // (y, x0, beta0, base, base_step, lp, d, m, inner8_end, flags, lps4, ds4, p8)
   // flags bit 0: do_sums, bit 1: write_out.
-  const mj::Sig sig{
-      mj::Type::I32,
-      {mj::Type::I64, mj::Type::I64, mj::Type::F64, mj::Type::I64,
-       mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-       mj::Type::I64, mj::Type::I32, mj::Type::I64, mj::Type::I64,
-       mj::Type::I64},
-      0b1110001101011};
+  const mj::Sig sig{mj::Type::I32,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::F64, mj::Type::I64,
+                     mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64, mj::Type::I32, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b1110001101011};
   mj::Builder b(fn, lanes, sig);
 
   const mj::Value y_ptr = b.arg(0);
@@ -1454,9 +1453,8 @@ bool build_bernoulli_k1_fused(const mj::Target& target, mj::Code& code,
     const int32_t disp = q * lanes * 8;
     const mj::Value row = b.add(i8, b.ci64(q * lanes));
     xv[q] = b.load(mj::Type::F64V, b.add(x0, off8), disp, tag_x);
-    const mj::Value alv =
-        emit_load_base_vec(b, lanes, base_ptr, base_step, row, base_scalar_v,
-                           tag_base);
+    const mj::Value alv = emit_load_base_vec(b, lanes, base_ptr, base_step, row,
+                                             base_scalar_v, tag_base);
     const mj::Value sgv = emit_load_sign_vec(b, lanes, y_ptr, row, tag_y);
     emit_bern_fused_elem_vec(b, use_fma, b.mul(xv[q], b0_v), alv, sgv, cut_v,
                              all_ones_mv, bad8, lv[q], dv[q]);
@@ -1508,9 +1506,8 @@ bool build_bernoulli_k1_fused(const mj::Target& target, mj::Code& code,
     const int32_t disp = q * lanes * 8;
     const mj::Value row = b.add(i4, b.ci64(q * lanes));
     const mj::Value xq = b.load(mj::Type::F64V, b.add(x0, off4), disp, tag_x);
-    const mj::Value alv =
-        emit_load_base_vec(b, lanes, base_ptr, base_step, row, base_scalar_v,
-                           tag_base);
+    const mj::Value alv = emit_load_base_vec(b, lanes, base_ptr, base_step, row,
+                                             base_scalar_v, tag_base);
     const mj::Value sgv = emit_load_sign_vec(b, lanes, y_ptr, row, tag_y);
     emit_bern_fused_elem_vec(b, use_fma, b.mul(xq, b0_v), alv, sgv, cut_v,
                              all_ones_mv, bad4, l4[q], d4[q]);
@@ -1554,10 +1551,11 @@ bool build_bernoulli_k1_fused(const mj::Target& target, mj::Code& code,
 
   b.set_block(t_body);
   const mj::Value xts = b.load_idx(mj::Type::F64, x0, ti, 3, tag_x);
-  const mj::Value als = b.load_idx(
-      mj::Type::F64, base_ptr, b.select(is_vec_base, ti, b.ci64(0)), 3,
-      tag_base);
-  const mj::Value yts_i = b.i32_to_f64(b.load_idx(mj::Type::I32, y_ptr, ti, 2, tag_y));
+  const mj::Value als =
+      b.load_idx(mj::Type::F64, base_ptr, b.select(is_vec_base, ti, b.ci64(0)),
+                 3, tag_base);
+  const mj::Value yts_i =
+      b.i32_to_f64(b.load_idx(mj::Type::I32, y_ptr, ti, 2, tag_y));
   const mj::Value sgs = b.sub(b.mul(b.cf64(2.0), yts_i), b.cf64(1.0));
   const mj::Value yts = b.mul(sgs, b.add(b.mul(xts, beta0_s), als));
   const mj::Value avs = b.abs(yts);
@@ -1720,9 +1718,8 @@ bool build_bernoulli_block_fused(const mj::Target& target, int n_cols,
       eta = (c == 0) ? b.mul(xv[c], beta_v[c])
                      : b.add(eta, b.mul(xv[c], beta_v[c]));
     }
-    const mj::Value alv =
-        emit_load_base_vec(b, lanes, base_ptr, base_step, si, base_scalar_v,
-                           tag_base);
+    const mj::Value alv = emit_load_base_vec(b, lanes, base_ptr, base_step, si,
+                                             base_scalar_v, tag_base);
     const mj::Value sgv = emit_load_sign_vec(b, lanes, y_ptr, si, tag_y);
     mj::Value lv, dv;
     emit_bern_fused_elem_vec(b, use_fma, eta, alv, sgv, cut_v, all_ones_mv, bad,
@@ -1759,9 +1756,8 @@ bool build_bernoulli_block_fused(const mj::Target& target, int n_cols,
         eta = (c == 0) ? b.mul(xv[c][q], beta_v[c])
                        : b.add(eta, b.mul(xv[c][q], beta_v[c]));
       }
-      const mj::Value alv =
-          emit_load_base_vec(b, lanes, base_ptr, base_step, row, base_scalar_v,
-                             tag_base);
+      const mj::Value alv = emit_load_base_vec(b, lanes, base_ptr, base_step,
+                                               row, base_scalar_v, tag_base);
       const mj::Value sgv = emit_load_sign_vec(b, lanes, y_ptr, row, tag_y);
       emit_bern_fused_elem_vec(b, use_fma, eta, alv, sgv, cut_v, all_ones_mv,
                                bad, lv[q], dv[q]);
@@ -1812,9 +1808,9 @@ bool build_bernoulli_block_fused(const mj::Target& target, int n_cols,
         eta = (c == 0) ? b.mul(xs[c], beta_s[c])
                        : b.add(eta, b.mul(xs[c], beta_s[c]));
       }
-      const mj::Value als = b.load_idx(
-          mj::Type::F64, base_ptr, b.select(is_vec_base, row, b.ci64(0)), 3,
-          tag_base);
+      const mj::Value als =
+          b.load_idx(mj::Type::F64, base_ptr,
+                     b.select(is_vec_base, row, b.ci64(0)), 3, tag_base);
       const mj::Value sgs = b.sub(
           b.mul(b.cf64(2.0),
                 b.i32_to_f64(b.load_idx(mj::Type::I32, y_ptr, row, 2, tag_y))),
@@ -1843,9 +1839,8 @@ bool build_bernoulli_block_fused(const mj::Target& target, int n_cols,
       eta = (c == 0) ? b.mul(xv[c], beta_v[c])
                      : b.add(eta, b.mul(xv[c], beta_v[c]));
     }
-    const mj::Value alv =
-        emit_load_base_vec(b, lanes, base_ptr, base_step, spi, base_scalar_v,
-                           tag_base);
+    const mj::Value alv = emit_load_base_vec(b, lanes, base_ptr, base_step, spi,
+                                             base_scalar_v, tag_base);
     const mj::Value sgv = emit_load_sign_vec(b, lanes, y_ptr, spi, tag_y);
     mj::Value lv, dv;
     emit_bern_fused_elem_vec(b, use_fma, eta, alv, sgv, cut_v, all_ones_mv,
@@ -1878,20 +1873,19 @@ bool build_bernoulli_block_fused(const mj::Target& target, int n_cols,
   mj::Value eta = b.cf64(0.0);
   for (int c = 0; c < n_cols; ++c) {
     const mj::Value xs = b.load_idx(mj::Type::F64, x_ptr[c], ti, 3, tag_x);
-    eta = (c == 0) ? b.mul(xs, beta_s[c])
-                   : b.add(eta, b.mul(xs, beta_s[c]));
+    eta = (c == 0) ? b.mul(xs, beta_s[c]) : b.add(eta, b.mul(xs, beta_s[c]));
   }
-  const mj::Value als = b.load_idx(
-      mj::Type::F64, base_ptr, b.select(is_vec_base, ti, b.ci64(0)), 3,
-      tag_base);
-  const mj::Value sgs = b.sub(
-      b.mul(b.cf64(2.0),
-            b.i32_to_f64(b.load_idx(mj::Type::I32, y_ptr, ti, 2, tag_y))),
-      b.cf64(1.0));
+  const mj::Value als =
+      b.load_idx(mj::Type::F64, base_ptr, b.select(is_vec_base, ti, b.ci64(0)),
+                 3, tag_base);
+  const mj::Value sgs =
+      b.sub(b.mul(b.cf64(2.0),
+                  b.i32_to_f64(b.load_idx(mj::Type::I32, y_ptr, ti, 2, tag_y))),
+            b.cf64(1.0));
   const mj::Value yts = b.mul(sgs, b.add(eta, als));
   const mj::Value avs = b.abs(yts);
-  b.br_cond(b.cmp(mj::Cond::Le, avs, b.cf64(kCutoff)), t_store, {}, ret_zero_blk,
-            {});
+  b.br_cond(b.cmp(mj::Cond::Le, avs, b.cf64(kCutoff)), t_store, {},
+            ret_zero_blk, {});
 
   b.set_block(t_store);
   const mj::Value uvs = emit_exp_normal(b, b.splat(b.neg(avs)), use_fma);
@@ -2135,8 +2129,7 @@ const CacheEntry* get_cache() noexcept {
       entry.bern[nc] = entry.slab.entry_as<BernoulliBlockFn>(4 + nc);
     entry.bern_k1_fused = entry.slab.entry_as<BernoulliK1FusedFn>(9);
     for (int nc = 1; nc <= 4; ++nc)
-      entry.bern_fused[nc] =
-          entry.slab.entry_as<BernoulliBlockFusedFn>(9 + nc);
+      entry.bern_fused[nc] = entry.slab.entry_as<BernoulliBlockFusedFn>(9 + nc);
     entry.info.available = true;
     entry.info.lanes = target.f64_lanes();
     entry.info.has_fma = target.has_fma;

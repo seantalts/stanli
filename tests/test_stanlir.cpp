@@ -11830,11 +11830,10 @@ void test_local_short_lse_block() {
                 const ValueId w1 =
                     b.binary(BinaryOp::Add, b.constant(0.1),
                              b.binary(BinaryOp::Mul, kd, b.constant(0.07)));
-                const ValueId t =
-                    b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, av, w1),
-                             b.binary(BinaryOp::Sub, cv,
-                                      b.binary(BinaryOp::Mul, kd,
-                                               b.constant(0.13))));
+                const ValueId t = b.binary(
+                    BinaryOp::Add, b.binary(BinaryOp::Mul, av, w1),
+                    b.binary(BinaryOp::Sub, cv,
+                             b.binary(BinaryOp::Mul, kd, b.constant(0.13))));
                 return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
               });
           b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
@@ -11906,18 +11905,17 @@ void test_local_short_lse_block() {
     p.n_params = (size_t)K;
     const ValueId th = b.param(Type::vec(K));
     const ValueId zvec = b.constant_vec(std::vector<double>((size_t)K, 0.0));
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
-        [&](ValueId, const std::vector<ValueId>&) {
-          const std::vector<ValueId> gamma = b.for_loop(
-              b.constant_i32(0), b.constant_i32((int32_t)(K - 1)), {zvec},
-              [&](ValueId k, const std::vector<ValueId>& cur) {
-                return std::vector<ValueId>{
-                    b.insert(cur[0], {k}, b.extract(th, {k}))};
-              });
-          b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const std::vector<ValueId> gamma = b.for_loop(
+                     b.constant_i32(0), b.constant_i32((int32_t)(K - 1)),
+                     {zvec}, [&](ValueId k, const std::vector<ValueId>& cur) {
+                       return std::vector<ValueId>{
+                           b.insert(cur[0], {k}, b.extract(th, {k}))};
+                     });
+                 b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+                 return std::vector<ValueId>{};
+               });
     SroaProg after = p;
     expect_eq("local_short_lse nf: rewritten",
               pass_sroa_small_vectors(after.m, after.fn), 1);
@@ -11945,9 +11943,11 @@ void test_local_short_lse_block() {
             expect_eq(tag + " jit grad0", got_jit.grad[i], 0.0);
         }
       } else if (std::string(name) == "mixed_neginf") {
-        const double want_lp = (double)N * std::log(std::exp(0.5) + std::exp(1.5));
+        const double want_lp =
+            (double)N * std::log(std::exp(0.5) + std::exp(1.5));
         expect_true(tag + " vm lp finite", std::isfinite(got_vm.lp));
-        expect_true(tag + " vm lp close", sroa_close(got_vm.lp, want_lp, 1e-12));
+        expect_true(tag + " vm lp close",
+                    sroa_close(got_vm.lp, want_lp, 1e-12));
         expect_eq(tag + " vm grad[0]", got_vm.grad[0], 0.0);
         expect_eq(tag + " vm grad[2]", got_vm.grad[2], 0.0);
         expect_eq(tag + " vm grad[4]", got_vm.grad[4], 0.0);
@@ -11976,8 +11976,8 @@ void test_local_short_lse_block() {
   }
 
   // Regression: hoisting Unary(Log, Extract(simplex_base, idx)) must NOT
-  // differentiate unvisited zero simplex entries (OP_LOGV backward would compute
-  // 0.0 / 0.0 = NaN and propagate NaN through the simplex pullback).
+  // differentiate unvisited zero simplex entries (OP_LOGV backward would
+  // compute 0.0 / 0.0 = NaN and propagate NaN through the simplex pullback).
   // Reproducer: 3-element simplex, unconstrained {1000, 0} -> {1, 0, 0},
   // 20 iterations accessing only element 0 (via data array so the used-mask
   // pre-loop is exercised, plus partial coverage {0, 2, ...}).
@@ -12002,32 +12002,31 @@ void test_local_short_lse_block() {
     b.target_add(sc[1]);
     const ValueId is = b.constant_vec(idx);
     const ValueId zvec = b.constant_vec({0.0, 0.0});
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
-        [&](ValueId n, const std::vector<ValueId>&) {
-          const ValueId j = b.cast(CastOp::ToI32, b.extract(is, {n}));
-          const std::vector<ValueId> gamma = b.for_loop(
-              b.constant_i32(0), b.constant_i32(1), {zvec},
-              [&](ValueId k, const std::vector<ValueId>& cur) {
-                const ValueId kd = b.cast(CastOp::ToF64, k);
-                const ValueId lt =
-                    b.unary(UnaryOp::Log, b.extract(theta, {j}));
-                const ValueId t =
-                    b.binary(BinaryOp::Add, lt,
-                             b.binary(BinaryOp::Mul, kd, b.constant(0.1)));
-                return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
-              });
-          b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+               [&](ValueId n, const std::vector<ValueId>&) {
+                 const ValueId j = b.cast(CastOp::ToI32, b.extract(is, {n}));
+                 const std::vector<ValueId> gamma = b.for_loop(
+                     b.constant_i32(0), b.constant_i32(1), {zvec},
+                     [&](ValueId k, const std::vector<ValueId>& cur) {
+                       const ValueId kd = b.cast(CastOp::ToF64, k);
+                       const ValueId lt =
+                           b.unary(UnaryOp::Log, b.extract(theta, {j}));
+                       const ValueId t = b.binary(
+                           BinaryOp::Add, lt,
+                           b.binary(BinaryOp::Mul, kd, b.constant(0.1)));
+                       return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
+                     });
+                 b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+                 return std::vector<ValueId>{};
+               });
 
     SroaProg after = p;
     // Shrink regions to capacity so m.regions.emplace_back() inside the
     // used-mask pre-loop builder forces reallocation (catches dangling refs
     // to m.region(body).ops under ASan).
     after.m.regions.shrink_to_fit();
-    const std::string tag = "local_short_lse simplex unused p=" +
-                            std::to_string(pattern);
+    const std::string tag =
+        "local_short_lse simplex unused p=" + std::to_string(pattern);
     expect_eq(tag + ": rewritten", pass_sroa_small_vectors(after.m, after.fn),
               1);
     VerifyError err;
@@ -12080,18 +12079,17 @@ void test_local_short_lse_block() {
     // Emit a true rank-1 Type::vec(1) value (Builder::constant_vec({0.0})
     // decays length-1 vectors to Type::scalar()).
     const ValueId zvec = b.broadcast(b.constant(0.0), Type::vec(1));
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
-        [&](ValueId, const std::vector<ValueId>&) {
-          const std::vector<ValueId> gamma = b.for_loop(
-              b.constant_i32(0), b.constant_i32(0), {zvec},
-              [&](ValueId k, const std::vector<ValueId>& cur) {
-                return std::vector<ValueId>{b.insert(cur[0], {k}, a)};
-              });
-          const ValueId shifted = b.binary(BinaryOp::Add, gamma[0], off);
-          b.target_add(b.reduce(ReduceOp::LogSumExp, shifted));
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const std::vector<ValueId> gamma = b.for_loop(
+                     b.constant_i32(0), b.constant_i32(0), {zvec},
+                     [&](ValueId k, const std::vector<ValueId>& cur) {
+                       return std::vector<ValueId>{b.insert(cur[0], {k}, a)};
+                     });
+                 const ValueId shifted = b.binary(BinaryOp::Add, gamma[0], off);
+                 b.target_add(b.reduce(ReduceOp::LogSumExp, shifted));
+                 return std::vector<ValueId>{};
+               });
     SroaProg after = p;
     expect_eq("local_short_lse K=1 web: rewritten",
               pass_sroa_small_vectors(after.m, after.fn), 1);

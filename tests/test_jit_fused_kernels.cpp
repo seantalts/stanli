@@ -342,12 +342,11 @@ void test_bernoulli_logit_block_fused() {
           double ref_ds[4] = {5.0, 6.0, 7.0, 8.0};
           double ref_p8[8] = {9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0};
           int did_sums = -1;
-          expect_true(
-              "bern_k1_fused ok",
-              stanli::jit_fused::bernoulli_logit_block_k1_fused(
-                  y.data(), x0.data(), beta0, base.data(), base_step, lp.data(),
-                  d.data(), m, inner8_end, do_sums, write_out, lps, ds, p8,
-                  &did_sums));
+          expect_true("bern_k1_fused ok",
+                      stanli::jit_fused::bernoulli_logit_block_k1_fused(
+                          y.data(), x0.data(), beta0, base.data(), base_step,
+                          lp.data(), d.data(), m, inner8_end, do_sums,
+                          write_out, lps, ds, p8, &did_sums));
           expect_true("bern_k1_fused did_sums", did_sums == do_sums);
           for (int64_t i = 0; i < m; ++i) {
             const double sg = 2.0 * y[static_cast<size_t>(i)] - 1.0;
@@ -380,7 +379,8 @@ void test_bernoulli_logit_block_fused() {
           for (int l = 0; l < 4; ++l) {
             const double lt = 1e-12 * (1.0 + std::fabs(ref_lps[l]));
             const double dt = 1e-12 * (1.0 + std::fabs(ref_ds[l]));
-            expect_true("bern_k1_fused lps", std::fabs(lps[l] - ref_lps[l]) <= lt);
+            expect_true("bern_k1_fused lps",
+                        std::fabs(lps[l] - ref_lps[l]) <= lt);
             expect_true("bern_k1_fused ds", std::fabs(ds[l] - ref_ds[l]) <= dt);
           }
           for (int l = 0; l < 8; ++l) {
@@ -388,7 +388,8 @@ void test_bernoulli_logit_block_fused() {
             expect_true("bern_k1_fused p8", std::fabs(p8[l] - ref_p8[l]) <= pt);
           }
 
-          // Non-finite / |yt| > 20 must set did_sums == 0 and leave sums intact.
+          // Non-finite / |yt| > 20 must set did_sums == 0 and leave sums
+          // intact.
           if (m > 0 && do_sums && write_out) {
             const double saved_lps[4] = {lps[0], lps[1], lps[2], lps[3]};
             const double saved_ds[4] = {ds[0], ds[1], ds[2], ds[3]};
@@ -398,15 +399,15 @@ void test_bernoulli_logit_block_fused() {
                 (m % 3 == 0) ? nan : (m % 3 == 1 ? inf : 25.0);
             const double b_use = (m % 3 == 2) ? 1.5 : beta0;
             did_sums = 99;
-            expect_true(
-                "bern_k1_fused oob ok",
-                stanli::jit_fused::bernoulli_logit_block_k1_fused(
-                    y.data(), x0.data(), b_use, base.data(), base_step,
-                    lp.data(), d.data(), m, inner8_end, 1, 1, lps, ds, p8,
-                    &did_sums));
+            expect_true("bern_k1_fused oob ok",
+                        stanli::jit_fused::bernoulli_logit_block_k1_fused(
+                            y.data(), x0.data(), b_use, base.data(), base_step,
+                            lp.data(), d.data(), m, inner8_end, 1, 1, lps, ds,
+                            p8, &did_sums));
             expect_true("bern_k1_fused oob did_sums==0", did_sums == 0);
             for (int l = 0; l < 4; ++l) {
-              expect_eq("bern_k1_fused oob lps untouched", lps[l], saved_lps[l]);
+              expect_eq("bern_k1_fused oob lps untouched", lps[l],
+                        saved_lps[l]);
               expect_eq("bern_k1_fused oob ds untouched", ds[l], saved_ds[l]);
             }
             for (int l = 0; l < 8; ++l)
@@ -453,12 +454,11 @@ void test_bernoulli_logit_block_fused() {
             double ref_ds[4] = {5.0, 6.0, 7.0, 8.0};
             double ref_cols[8] = {10, 11, 12, 13, 14, 15, 16, 17};
             int did_sums = -1;
-            expect_true(
-                "bern_fused ok",
-                stanli::jit_fused::bernoulli_logit_block_fused(
-                    y.data(), x_ptrs, beta, base.data(), base_step, nc,
-                    lp.data(), d.data(), m, do_sums, write_out, lps, ds, cols,
-                    &did_sums));
+            expect_true("bern_fused ok",
+                        stanli::jit_fused::bernoulli_logit_block_fused(
+                            y.data(), x_ptrs, beta, base.data(), base_step, nc,
+                            lp.data(), d.data(), m, do_sums, write_out, lps, ds,
+                            cols, &did_sums));
             expect_true("bern_fused did_sums", did_sums == do_sums);
             for (int64_t i = 0; i < m; ++i) {
               const double sg = 2.0 * y[static_cast<size_t>(i)] - 1.0;
@@ -472,7 +472,8 @@ void test_bernoulli_logit_block_fused() {
               ref_bernoulli_lp_d(yt, sg, rl, rd);
               if (write_out && do_sums) {
                 // Composition of exp_normal + log1p_fdlibm_poly vs libm
-                // std::log1p(std::exp(-a)) can differ by up to 3 ULP (~3.8e-16).
+                // std::log1p(std::exp(-a)) can differ by up to 3 ULP
+                // (~3.8e-16).
                 expect_ulp("bern_fused lp", lp[static_cast<size_t>(i)], rl, 4);
                 expect_ulp("bern_fused d", d[static_cast<size_t>(i)], rd, 4);
               } else {
@@ -493,7 +494,8 @@ void test_bernoulli_logit_block_fused() {
                 }
               }
             }
-            expect_eq("bern_fused lp canary", lp[static_cast<size_t>(m)], -55.0);
+            expect_eq("bern_fused lp canary", lp[static_cast<size_t>(m)],
+                      -55.0);
             expect_eq("bern_fused d canary", d[static_cast<size_t>(m)], -66.0);
             for (int l = 0; l < 4; ++l) {
               expect_true("bern_fused lps",
@@ -506,9 +508,9 @@ void test_bernoulli_logit_block_fused() {
             for (int64_t c = 0; c < nc; ++c) {
               const double got = cols[c * 2] + cols[c * 2 + 1];
               const double want = ref_cols[c * 2] + ref_cols[c * 2 + 1];
-              expect_true("bern_fused cols",
-                          std::fabs(got - want) <=
-                              1e-12 * (1.0 + std::fabs(want)));
+              expect_true(
+                  "bern_fused cols",
+                  std::fabs(got - want) <= 1e-12 * (1.0 + std::fabs(want)));
             }
 
             if (m > 0 && do_sums && write_out) {
