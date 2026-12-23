@@ -494,13 +494,17 @@ void check_erfc() {
   // lane, bit for bit; and in place. Builds without the lanes
   // (kBlockErfcLanes) give libm's bits instead.
   const bool jit_erfc = stanli::jit_tier1::has_block_erfc();
+  const bool jit_erfc_slope = stanli::jit_tier1::has_block_erfc_slope();
   const auto want_erfc = [jit_erfc](double x, int nb) {
     const bool use_lanes =
         kBlockErfcLanes || (jit_erfc && nb >= stanli::jit_tier1::kMinBlockN);
     return use_lanes ? erfc_lane(x) : std::erfc(x);
   };
-  const auto want_slope = [](double x) {
-    return kBlockErfcLanes ? erfc_slope_lane(x) : stanli::erfc_slope(x);
+  const auto want_slope = [jit_erfc_slope](double x, int nb) {
+    const bool use_lanes =
+        kBlockErfcLanes ||
+        (jit_erfc_slope && nb >= stanli::jit_tier1::kMinBlockN);
+    return use_lanes ? erfc_slope_lane(x) : stanli::erfc_slope(x);
   };
   int mismatches = 0;
   std::vector<double> out(xs.size()), slope(xs.size());
@@ -512,8 +516,8 @@ void check_erfc() {
       for (int i = 0; i < nb; ++i) {
         mismatches += !same_bits(out[i], want_erfc(xs[at + i], nb)) &&
                       !both_nan(out[i], want_erfc(xs[at + i], nb));
-        mismatches += !same_bits(slope[i], want_slope(xs[at + i])) &&
-                      !both_nan(slope[i], want_slope(xs[at + i]));
+        mismatches += !same_bits(slope[i], want_slope(xs[at + i], nb)) &&
+                      !both_nan(slope[i], want_slope(xs[at + i], nb));
       }
     }
   }
