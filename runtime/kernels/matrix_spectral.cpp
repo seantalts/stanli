@@ -106,19 +106,15 @@ void eigvecs_bwd(KernelCtx& ctx) {
   ScratchMark mark(ctx_scratch(ctx));
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   MapM f(mark.alloc<double>(nn), n, n);
-  MapM tmp(mark.alloc<double>(nn), n, n);
-  MapM tmp2(mark.alloc<double>(nn), n, n);
   for (int64_t j = 0; j < n; ++j) {
     const double lj = eigenvals(j);
     double* fcol = f.data() + j * n;
     for (int64_t i = 0; i < n; ++i)
       fcol[i] = (i == j) ? 0.0 : (1.0 / (lj - eigenvals(i)));
   }
-  tmp = eigenvecs.transpose() * eigenvecs_adj;
-  tmp.array() = f.array() * tmp.array();
-  tmp2 = eigenvecs * tmp;
-  tmp = tmp2 * eigenvecs.transpose();
-  MapM(ctx.in_adj[0].data, n, n) += tmp;
+  MapM(ctx.in_adj[0].data, n, n) +=
+      eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
+      eigenvecs.transpose();
 }
 
 int64_t eigvals_scratch(const KernelShape& shape) {
