@@ -1088,11 +1088,194 @@ void thread_policy() {
 #endif
 }
 
+void portable_fallback_agrees() {
+  using namespace stanli;
+  auto p_seed = [](int64_t r, int64_t c, double phase) {
+    Mat s(r, c);
+    for (int64_t i = 0; i < r; ++i)
+      for (int64_t j = 0; j < c; ++j)
+        s(i, j) = std::cos(phase + 0.21 * double(i + 2) * double(j + 1));
+    return s;
+  };
+  auto p_spd = [](int64_t d) {
+    Mat m(d, d);
+    for (int64_t i = 0; i < d; ++i)
+      for (int64_t j = 0; j < d; ++j)
+        m(i, j) = std::sin(0.13 * double(i + 1) * double(j + 2));
+    Mat a = (m * m.transpose()).eval() / double(d);
+    a.diagonal().array() += 1.0;
+    return a;
+  };
+  auto p_close = [](const std::string& what, const Mat& got, const Mat& want,
+                    double tol) {
+    double worst = 0.0, scale = 0.0;
+    for (int64_t i = 0; i < want.size(); ++i) {
+      if (!std::isfinite(got.data()[i]) || !std::isfinite(want.data()[i])) {
+        expect_true(what, false);
+        return;
+      }
+      scale = std::max(scale, std::abs(want.data()[i]));
+    }
+    for (int64_t i = 0; i < want.size(); ++i)
+      worst = std::max(worst, std::abs(got.data()[i] - want.data()[i]));
+    const double rel = scale > 0 ? worst / scale : worst;
+    expect_true(what + " (rel=" + std::to_string(rel) + ")", rel <= tol);
+  };
+  const int64_t m = 19, n = 13, k = 11;
+  const Mat A = p_seed(m, k, 0.1), B = p_seed(k, n, 0.2),
+            C0 = p_seed(m, n, 0.3);
+  // gemm (beta=0 NaN guard + beta!=0)
+  {
+    Mat C = Mat::Constant(m, n, std::numeric_limits<double>::quiet_NaN());
+    dense_blas::portable::gemm(false, false, m, n, k, 1.5, A.data(), m,
+                               B.data(), k, 0.0, C.data(), m);
+    p_close("portable gemm beta=0", C, (1.5 * A * B).eval(), 1e-13);
+    C = C0;
+    dense_blas::portable::gemm(false, false, m, n, k, -0.5, A.data(), m,
+                               B.data(), k, 0.25, C.data(), m);
+    p_close("portable gemm beta!=0", C, (-0.5 * A * B + 0.25 * C0).eval(),
+            1e-13);
+  }
+  // gemv + ger
+  {
+    const Vec x = p_seed(k, 1, 0.4), y0 = p_seed(m, 1, 0.5);
+    Vec y = Vec::Constant(m, std::numeric_limits<double>::quiet_NaN());
+    dense_blas::portable::gemv(false, m, k, 2.0, A.data(), m, x.data(), 0.0,
+                               y.data());
+    p_close("portable gemv N beta=0", y, (2.0 * A * x).eval(), 1e-13);
+    Vec yt = Vec::Constant(k, std::numeric_limits<double>::quiet_NaN());
+    dense_blas::portable::gemv(true, m, k, -1.0, A.data(), m, y0.data(), 0.0,
+                               yt.data());
+    p_close("portable gemv T beta=0", yt, (-1.0 * A.transpose() * y0).eval(),
+            1e-13);
+    Mat G = A;
+    dense_blas::portable::ger(m, k, 0.5, y0.data(), x.data(), G.data(), m);
+    p_close("portable ger", G, (A + 0.5 * y0 * x.transpose()).eval(), 1e-13);
+  }
+  // trmv/trsv/trmm/trsm + IEEE 0/0->NaN
+  {
+    const int64_t d = 12;
+    Mat L = p_seed(d, d, 0.6).triangularView<Eigen::Lower>();
+    L.diagonal().array() = L.diagonal().array().abs() + 1.5;
+    const Vec x0 = p_seed(d, 1, 0.7);
+    Vec x = x0;
+    dense_blas::portable::trmv(true, false, false, d, L.data(), d, x.data());
+    p_close("portable trmv", x, (L * x0).eval(), 1e-13);
+    dense_blas::portable::trsv(true, false, false, d, L.data(), d, x.data());
+    p_close("portable trsv roundtrip", x, x0, 1e-12);
+    Mat I = Mat::Identity(3, 3);
+    I(1, 1) = 0.0;
+    Vec z = Vec::Ones(3);
+    z(1) = 0.0;
+    dense_blas::portable::trsv(true, false, false, 3, I.data(), 3, z.data());
+    expect_true("portable trsv IEEE 0/0->NaN", std::isnan(z(1)));
+    Mat M = p_seed(d, 5, 0.8);
+    const Mat M0 = M;
+    dense_blas::portable::trmm(true, true, false, false, d, 5, 1.5, L.data(), d,
+                               M.data(), d);
+    p_close("portable trmm", M, (1.5 * L * M0).eval(), 1e-13);
+    dense_blas::portable::trsm(true, true, false, false, d, 5, 1.0 / 1.5,
+                               L.data(), d, M.data(), d);
+    p_close("portable trsm roundtrip", M, M0, 1e-12);
+  }
+  // potrf_lower + syrk
+  {
+    const int64_t d = 10;
+    Mat S = p_spd(d);
+    Mat L = S;
+    expect_true("portable potrf_lower",
+                dense_blas::portable::potrf_lower(d, L.data(), d) == 0);
+    L.triangularView<Eigen::StrictlyUpper>().setZero();
+    Mat R = Mat::Constant(d, d, std::numeric_limits<double>::quiet_NaN());
+    dense_blas::portable::syrk(true, false, d, d, 1.0, L.data(), d, 0.0,
+                               R.data(), d);
+    p_close("portable syrk+potrf lower",
+            R.triangularView<Eigen::Lower>().toDenseMatrix(),
+            S.triangularView<Eigen::Lower>().toDenseMatrix(), 1e-12);
+  }
+  // ormqr via *_or_portable (uses Eigen Householder reflectors to verify)
+  {
+    const int64_t rm = 15, rk = 10, rn = 6;
+    const Mat X = p_seed(rm, rk, 0.9);
+    Eigen::HouseholderQR<Mat> hqr(X);
+    const Mat Q = hqr.householderQ();
+    const Mat C0 = p_seed(rm, rn, 1.1);
+    Mat C = C0;
+    expect_true("ormqr_or_portable left N",
+                dense_blas::ormqr_or_portable(
+                    true, false, rm, rn, rk, hqr.matrixQR().data(), rm,
+                    hqr.hCoeffs().data(), C.data(), rm) == 0);
+    p_close("ormqr_or_portable left N value", C, (Q * C0).eval(), 1e-12);
+    Mat Ct = C0;
+    expect_true("ormqr_or_portable left T",
+                dense_blas::ormqr_or_portable(
+                    true, true, rm, rn, rk, hqr.matrixQR().data(), rm,
+                    hqr.hCoeffs().data(), Ct.data(), rm) == 0);
+    p_close("ormqr_or_portable left T value", Ct, (Q.transpose() * C0).eval(),
+            1e-12);
+  }
+  // Portable aliasing safety (gemm C==A with beta==0, gemv y==x, ger x==A[:,0])
+  {
+    const int64_t d = 9;
+    const Mat X = p_seed(d, d, 1.2), Y = p_seed(d, d, 1.3);
+    Mat C = X;
+    dense_blas::portable::gemm(false, false, d, d, d, 1.5, C.data(), d,
+                               Y.data(), d, 0.0, C.data(), d);
+    p_close("portable gemm alias C==A beta=0", C, (1.5 * X * Y).eval(), 1e-12);
+
+    const Vec v0 = p_seed(d, 1, 1.4);
+    Vec v = v0;
+    dense_blas::portable::gemv(false, d, d, 1.2, X.data(), d, v.data(), 0.0,
+                               v.data());
+    p_close("portable gemv N alias y==x", v, (1.2 * X * v0).eval(), 1e-12);
+
+    Mat G = X;
+    const Vec yv = p_seed(d, 1, 1.5);
+    dense_blas::portable::ger(d, d, 0.7, G.data(), yv.data(), G.data(), d);
+    p_close("portable ger alias x==A[:,0]", G,
+            (X + 0.7 * X.col(0) * yv.transpose()).eval(), 1e-12);
+  }
+  // Portable gemv alpha scaling without premature overflow/underflow (all 4
+  // extreme regimes for both N and T).
+  for (bool trans : {false, true}) {
+    const int64_t m = trans ? 4 : 1;
+    const int64_t n = trans ? 1 : 4;
+    double y[1];
+
+    const double a_ov1[4] = {0.25, 0.0, 0.0, 0.0};
+    const double x_ov1[4] = {1e308, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    dense_blas::portable::gemv(trans, m, n, 2.0, a_ov1, m, x_ov1, 0.0, y);
+    expect_true("portable gemv alpha*x overflow-safe",
+                std::isfinite(y[0]) && std::abs(y[0] - 5e307) < 1e295);
+
+    const double a_un1[4] = {1e100, 0.0, 0.0, 0.0};
+    const double x_un1[4] = {1e-100, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    dense_blas::portable::gemv(trans, m, n, 1e-308, a_un1, m, x_un1, 0.0, y);
+    expect_true("portable gemv alpha*x underflow-safe", y[0] == 1e-308);
+
+    const double a_ov2[4] = {1e308, 0.0, 0.0, 0.0};
+    const double x_ov2[4] = {2.0, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    dense_blas::portable::gemv(trans, m, n, 0.25, a_ov2, m, x_ov2, 0.0, y);
+    expect_true("portable gemv A*x overflow-safe",
+                std::isfinite(y[0]) && std::abs(y[0] - 5e307) < 1e295);
+
+    const double a_un2[4] = {1e-200, 0.0, 0.0, 0.0};
+    const double x_un2[4] = {1e-200, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    dense_blas::portable::gemv(trans, m, n, 1e200, a_un2, m, x_un2, 0.0, y);
+    expect_true("portable gemv A*x underflow-safe", y[0] == 1e-200);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   prefers_direct_normal_glm_policy();
   thread_policy();
+  portable_fallback_agrees();
   lowered_programs(argc > 1 ? argv[1] : nullptr);
 #ifdef STANLI_ACCELERATE
   thresholds_dispatch_blas();

@@ -640,9 +640,11 @@ STANLI_BLOCK_ALWAYS_INLINE TrigRed<Ops> trig_reduce(
   const auto ki = o.sub_i(o.f_to_i(z), shift_bits);
   const auto t1 = o.madd(o.neg(kd), o.f(kPiO2_1), x);
   const auto p2 = o.mul(kd, o.f(kPiO2_2));
-  const auto r_hi = o.sub(t1, p2);
-  const auto r_lo = o.madd(o.neg(kd), o.f(kPiO2_3), o.sub(o.sub(t1, r_hi), p2));
-  return {r_hi, r_lo, o.abs(p2), ki};
+  const auto r_hi0 = o.sub(t1, p2);
+  const auto r_lo0 =
+      o.madd(o.neg(kd), o.f(kPiO2_3), o.sub(o.sub(t1, r_hi0), p2));
+  const auto rn = quick_two_sum(o, r_hi0, r_lo0);
+  return {rn.hi, rn.lo, o.abs(p2), ki};
 }
 
 template <typename Ops>
@@ -665,8 +667,12 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F cos_estrin(
   const auto p34 = o.madd(r2, o.f(kCosC4), o.f(kCosC3));
   const auto p56 = o.madd(r2, o.f(kCosC6), o.f(kCosC5));
   const auto p = o.madd(r4, o.madd(r4, p56, p34), p12);
+  const auto r2_lo = two_prod_err(o, r_hi, r_hi, r2);
   const auto w = quick_two_sum(o, o.f(1.0), o.mul(o.f(-0.5), r2));
-  return o.add(w.hi, o.add(w.lo, o.madd(r4, p, o.neg(o.mul(r_hi, r_lo)))));
+  return o.add(
+      w.hi,
+      o.add(w.lo,
+            o.madd(r4, p, o.madd(o.f(-0.5), r2_lo, o.neg(o.mul(r_hi, r_lo))))));
 }
 
 template <typename Ops>

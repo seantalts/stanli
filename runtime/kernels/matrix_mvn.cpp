@@ -97,8 +97,10 @@ double mn_single_fwd_stack(KernelCtx& ctx, int64_t n, bool propto,
       ldlt.solveInPlace(inverse);
       if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
         half.noalias() = inverse * difference;
-      MapM(ctx.scratch + 2 * n, n, n) =
-          0.5 * (half * half.transpose() - inverse);
+      MapM partial(ctx.scratch + 2 * n, n, n);
+      partial.noalias() = half * half.transpose();
+      partial -= inverse;
+      partial *= 0.5;
     }
     logp += -0.5 * difference.dot(half);
     if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
@@ -244,9 +246,12 @@ double mn_single_fwd(KernelCtx& ctx) {
             half.noalias() = inverse * difference;
           }
           logp += -0.5 * log_det;
-          if (record)
-            MapM(ctx.scratch + 2 * n, n, n) =
-                0.5 * (half * half.transpose() - inverse);
+          if (record) {
+            MapM partial(ctx.scratch + 2 * n, n, n);
+            partial.noalias() = half * half.transpose();
+            partial -= inverse;
+            partial *= 0.5;
+          }
           logp += -0.5 * stan::math::dot_product(difference, half);
           if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
           if (record && (mask & 2u))
@@ -301,8 +306,10 @@ double mn_single_fwd(KernelCtx& ctx) {
           } else {
             if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
             if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
-            MapM(ctx.scratch + 2 * n, n, n) =
-                0.5 * (half * half.transpose() - inverse);
+            MapM partial(ctx.scratch + 2 * n, n, n);
+            partial.noalias() = half * half.transpose();
+            partial -= inverse;
+            partial *= 0.5;
           }
         } else if (!half.allFinite()) [[unlikely]] {
           llt_ok = false;
@@ -358,8 +365,10 @@ double mn_single_fwd(KernelCtx& ctx) {
       // where CmdStan's are (a solve turns an infinite y into NaN).
       if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
         half.noalias() = inverse * difference;
-      MapM(ctx.scratch + 2 * n, n, n) =
-          0.5 * (half * half.transpose() - inverse);
+      MapM partial(ctx.scratch + 2 * n, n, n);
+      partial.noalias() = half * half.transpose();
+      partial -= inverse;
+      partial *= 0.5;
     }
     logp += -0.5 * stan::math::dot_product(difference, half);
     if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
@@ -497,8 +506,9 @@ double mnc_direct_fwd(KernelCtx& ctx) {
       std::fill_n(ctx.scratch, 2 * n, 0.0);
       VecD scaled_diff_v = half_v;
       dense_blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
-      MapM(ctx.scratch + 2 * n, n, n) =
-          scaled_diff_v * half_v.transpose() - inv_L.transpose();
+      MapM partial(ctx.scratch + 2 * n, n, n);
+      partial.noalias() = scaled_diff_v * half_v.transpose();
+      partial -= inv_L.transpose();
     }
     logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
     return logp;

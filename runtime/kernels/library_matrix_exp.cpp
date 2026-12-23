@@ -76,10 +76,22 @@ void exp_lu_solve(const double* lu, int64_t m, const int64_t* piv, double* rhs,
         std::swap(rhs[k + j * m], rhs[p + j * m]);
     }
   }
-  CMapM lu_map(lu, m, m);
-  MapM rhs_map(rhs, m, nrhs);
-  lu_map.triangularView<Eigen::UnitLower>().solveInPlace(rhs_map);
-  lu_map.triangularView<Eigen::Upper>().solveInPlace(rhs_map);
+  for (int64_t j = 0; j < nrhs; ++j) {
+    double* __restrict x = rhs + j * m;
+    // Unit-lower forward substitution (L * y = P * rhs), unit-stride columns.
+    for (int64_t k = 0; k < m; ++k) {
+      const double xk = x[k];
+      const double* __restrict lcol = lu + k * m;
+      for (int64_t i = k + 1; i < m; ++i) x[i] -= lcol[i] * xk;
+    }
+    // Upper backward substitution (U * z = y), unit-stride columns.
+    // Direct division preserves IEEE 0/0 -> NaN and subnormal accuracy.
+    for (int64_t k = m; k-- > 0;) {
+      const double* __restrict ucol = lu + k * m;
+      const double xk = (x[k] /= ucol[k]);
+      for (int64_t i = 0; i < k; ++i) x[i] -= ucol[i] * xk;
+    }
+  }
 }
 
 const double* exp_pade_coefficients(int order) {

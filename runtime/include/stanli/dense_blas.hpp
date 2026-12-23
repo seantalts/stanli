@@ -166,6 +166,9 @@ void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
 // y = alpha * op(A) * x + beta * y
 void gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y);
+// A += alpha * x * y^T
+void ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda);
 // Lower Cholesky factor in place; returns LAPACK's info.
 int potrf_lower(int64_t n, double* a, int64_t lda);
 // Inverse of a symmetric positive definite matrix from its lower Cholesky
@@ -179,11 +182,20 @@ void trsm_lower(bool left, bool trans, int64_t m, int64_t n, double alpha,
 // General non-unit triangular solve supporting both lower and upper triangles.
 void trsm(bool left, bool lower, bool trans, int64_t m, int64_t n, double alpha,
           const double* a, int64_t lda, double* b, int64_t ldb);
+// General triangular multiply (all 8 side/uplo/trans combinations + unit).
+void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb);
 // B = alpha * op(L) * B, L lower, from the left.
 void trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
                      const double* l, int64_t ldl, double* b, int64_t ldb);
+// General triangular matrix-vector multiply x = op(A) * x.
+void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
 // x = op(L) * x, L lower.
 void trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl, double* x);
+// General triangular vector solve op(A) * x = b in place on x.
+void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
 // C = alpha * S * B + beta * C, S symmetric with its lower triangle given.
 void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
@@ -206,6 +218,38 @@ namespace dense_blas {
 using blas::thresholds;
 using jit_blas::buffers_overlap;
 
+// Zero-heap portable pure-C++ fallback implementations (column-major double).
+// Safe with beta == 0 (never reads destination, no NaN leak) and exact IEEE
+// 0/0 -> NaN in trsm/trsv. Never allocates on the heap.
+namespace portable {
+
+void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
+          double alpha, const double* a, int64_t lda, const double* b,
+          int64_t ldb, double beta, double* c, int64_t ldc);
+void gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y);
+void ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda);
+void syrk(bool lower, bool trans, int64_t n, int64_t k, double alpha,
+          const double* a, int64_t lda, double beta, double* c,
+          int64_t ldc) noexcept;
+void trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept;
+void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept;
+void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept;
+void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept;
+int potrf_lower(int64_t n, double* a, int64_t lda) noexcept;
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc) noexcept;
+
+}  // namespace portable
+
 #ifdef STANLI_ACCELERATE
 inline namespace accelerate_backend {
 
@@ -216,6 +260,12 @@ inline bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
          blas::active();
 }
 inline bool use_gemv(int64_t rows, int64_t cols) noexcept {
+  const blas::Thresholds& t = blas::thresholds();
+  return ((rows >= t.gemv_min_rows && cols >= t.gemv_min_cols) ||
+          (rows >= t.gemv_tall_min_rows && cols >= t.gemv_tall_min_cols)) &&
+         blas::active();
+}
+inline bool use_ger(int64_t rows, int64_t cols) noexcept {
   const blas::Thresholds& t = blas::thresholds();
   return ((rows >= t.gemv_min_rows && cols >= t.gemv_min_cols) ||
           (rows >= t.gemv_tall_min_rows && cols >= t.gemv_tall_min_cols)) &&
@@ -234,6 +284,15 @@ inline bool use_tri_solve(int64_t n, int64_t k) noexcept {
   return (n <= 16 || k == 1 || k == 4 || k >= 16 || (n >= 64 && k >= 12)) &&
          blas::active();
 }
+inline bool use_trmv(int64_t n) noexcept {
+  return n >= blas::thresholds().cholesky_min_n && blas::active();
+}
+inline bool use_trsv(int64_t n) noexcept {
+  return n >= blas::thresholds().cholesky_min_n && blas::active();
+}
+inline bool use_trmm(int64_t m, int64_t n) noexcept {
+  return std::min(m, n) >= blas::thresholds().gemm_min_dim && blas::active();
+}
 inline bool use_mn_cov(int64_t n) noexcept {
   return n >= blas::thresholds().mn_cov_min_n && blas::active();
 }
@@ -242,6 +301,7 @@ inline bool use_tri_inverse(int64_t n) noexcept {
 }
 inline bool use_solve(int64_t) noexcept { return false; }
 inline bool use_qr(int64_t, int64_t) noexcept { return false; }
+inline bool use_ormqr(int64_t, int64_t, int64_t) noexcept { return false; }
 
 inline bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
                  double alpha, const double* a, int64_t lda, const double* b,
@@ -253,6 +313,11 @@ inline bool gemv(bool trans, int64_t m, int64_t n, double alpha,
                  const double* a, int64_t lda, const double* x, double beta,
                  double* y) {
   blas::gemv(trans, m, n, alpha, a, lda, x, beta, y);
+  return true;
+}
+inline bool ger(int64_t m, int64_t n, double alpha, const double* x,
+                const double* y, double* a, int64_t lda) {
+  blas::ger(m, n, alpha, x, y, a, lda);
   return true;
 }
 inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
@@ -272,15 +337,31 @@ inline bool trsm_lower(bool left, bool trans, int64_t m, int64_t n,
   blas::trsm_lower(left, trans, m, n, alpha, l, ldl, b, ldb);
   return true;
 }
+inline bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m,
+                 int64_t n, double alpha, const double* a, int64_t lda,
+                 double* b, int64_t ldb) {
+  blas::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+  return true;
+}
 inline bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
                             const double* l, int64_t ldl, double* b,
                             int64_t ldb) {
   blas::trmm_lower_left(trans, m, n, alpha, l, ldl, b, ldb);
   return true;
 }
+inline bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+                 int64_t lda, double* x) {
+  blas::trmv(lower, trans, unit, n, a, lda, x);
+  return true;
+}
 inline bool trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl,
                        double* x) {
   blas::trmv_lower(trans, n, l, ldl, x);
+  return true;
+}
+inline bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+                 int64_t lda, double* x) {
+  blas::trsv(lower, trans, unit, n, a, lda, x);
   return true;
 }
 inline bool symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
@@ -297,6 +378,10 @@ inline int trtri_lower(int64_t n, double* a, int64_t lda) {
 }
 inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
 inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
+  return -1;
+}
+inline int ormqr(bool, bool, int64_t, int64_t, int64_t, const double*, int64_t,
+                 const double*, double*, int64_t) {
   return -1;
 }
 // Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
@@ -317,20 +402,37 @@ inline namespace jit_blas_backend {
 inline constexpr bool kSpdInverseNeedsWork = true;
 
 using jit_blas::gemm;
+using jit_blas::gemv;
 using jit_blas::geqrf;
+using jit_blas::ger;
 using jit_blas::orgqr;
+using jit_blas::ormqr;
 using jit_blas::potrf_lower;
 using jit_blas::symm_lower_left;
 using jit_blas::syrk;
+using jit_blas::trmm;
 using jit_blas::trmm_lower_left;
+using jit_blas::trmv;
+using jit_blas::trmv_lower;
 using jit_blas::trsm;
 using jit_blas::trsm_lower;
+using jit_blas::trsv;
 using jit_blas::use_cholesky;
 using jit_blas::use_gemm;
+using jit_blas::use_ger;
+using jit_blas::use_ormqr;
 using jit_blas::use_qr;
 using jit_blas::use_tri_solve;
+using jit_blas::use_trmm;
+using jit_blas::use_trmv;
+using jit_blas::use_trsv;
 
-inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
+// Match jit_veclift_linalg.hpp::matvec_takes() so inline model-JIT keeps
+// ownership of (rows <= 128 && cols < 128) for bit-exact VM/JIT parity.
+inline bool use_gemv(int64_t rows, int64_t cols) noexcept {
+  return (rows > 128 || cols >= 128) && jit_blas::use_gemv(rows, cols);
+}
+
 inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_syrk(int64_t n, int64_t k) noexcept {
   return jit_blas::use_gemm(n, n, k);
@@ -338,13 +440,6 @@ inline bool use_syrk(int64_t n, int64_t k) noexcept {
 inline bool use_mn_cov(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
 inline bool use_tri_inverse(int64_t) noexcept { return false; }
 inline bool use_solve(int64_t n) noexcept { return jit_blas::use_cholesky(n); }
-inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
-                 const double*, double, double*) {
-  return false;
-}
-inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
-  return false;
-}
 inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
 // Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
 // `work` must be a caller-provided n * n buffer disjoint from `l` and `inv`.
@@ -367,14 +462,19 @@ inline constexpr bool kSpdInverseNeedsWork = false;
 
 inline bool use_gemm(int64_t, int64_t, int64_t) noexcept { return false; }
 inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
+inline bool use_ger(int64_t, int64_t) noexcept { return false; }
 inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
 inline bool use_cholesky(int64_t) noexcept { return false; }
 inline bool use_tri_solve(int64_t, int64_t) noexcept { return false; }
+inline bool use_trmv(int64_t) noexcept { return false; }
+inline bool use_trsv(int64_t) noexcept { return false; }
+inline bool use_trmm(int64_t, int64_t) noexcept { return false; }
 inline bool use_mn_cov(int64_t) noexcept { return false; }
 inline bool use_tri_inverse(int64_t) noexcept { return false; }
 inline bool use_solve(int64_t) noexcept { return false; }
 inline bool use_qr(int64_t, int64_t) noexcept { return false; }
+inline bool use_ormqr(int64_t, int64_t, int64_t) noexcept { return false; }
 
 inline bool gemm(bool, bool, int64_t, int64_t, int64_t, double, const double*,
                  int64_t, const double*, int64_t, double, double*, int64_t) {
@@ -382,6 +482,10 @@ inline bool gemm(bool, bool, int64_t, int64_t, int64_t, double, const double*,
 }
 inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
                  const double*, double, double*) {
+  return false;
+}
+inline bool ger(int64_t, int64_t, double, const double*, const double*, double*,
+                int64_t) {
   return false;
 }
 inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
@@ -396,11 +500,21 @@ inline bool trsm_lower(bool, bool, int64_t, int64_t, double, const double*,
                        int64_t, double*, int64_t) {
   return false;
 }
+inline bool trmm(bool, bool, bool, bool, int64_t, int64_t, double,
+                 const double*, int64_t, double*, int64_t) {
+  return false;
+}
 inline bool trmm_lower_left(bool, int64_t, int64_t, double, const double*,
                             int64_t, double*, int64_t) {
   return false;
 }
+inline bool trmv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
 inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
+inline bool trsv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
   return false;
 }
 inline bool symm_lower_left(int64_t, int64_t, double, const double*, int64_t,
@@ -413,6 +527,10 @@ inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
 inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
   return -1;
 }
+inline int ormqr(bool, bool, int64_t, int64_t, int64_t, const double*, int64_t,
+                 const double*, double*, int64_t) {
+  return -1;
+}
 inline int spd_inverse_from_chol(int64_t, const double*, int64_t, double*,
                                  int64_t, double*) {
   return -1;
@@ -421,6 +539,78 @@ inline int spd_inverse_from_chol(int64_t, const double*, int64_t, double*,
 }  // namespace disabled_backend
 
 #endif
+
+// Always-succeeding helpers: dispatch to the active backend when available,
+// otherwise fall back to the zero-heap portable pure-C++ implementation.
+inline void gemm_or_portable(bool trans_a, bool trans_b, int64_t m, int64_t n,
+                             int64_t k, double alpha, const double* a,
+                             int64_t lda, const double* b, int64_t ldb,
+                             double beta, double* c, int64_t ldc) {
+  if (!gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)) {
+    portable::gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c,
+                   ldc);
+  }
+}
+inline void gemv_or_portable(bool trans, int64_t m, int64_t n, double alpha,
+                             const double* a, int64_t lda, const double* x,
+                             double beta, double* y) {
+  if (!gemv(trans, m, n, alpha, a, lda, x, beta, y)) {
+    portable::gemv(trans, m, n, alpha, a, lda, x, beta, y);
+  }
+}
+inline void ger_or_portable(int64_t m, int64_t n, double alpha, const double* x,
+                            const double* y, double* a, int64_t lda) {
+  if (!ger(m, n, alpha, x, y, a, lda)) {
+    portable::ger(m, n, alpha, x, y, a, lda);
+  }
+}
+inline void syrk_or_portable(bool lower, bool trans, int64_t n, int64_t k,
+                             double alpha, const double* a, int64_t lda,
+                             double beta, double* c, int64_t ldc) {
+  if (!syrk(lower, trans, n, k, alpha, a, lda, beta, c, ldc)) {
+    portable::syrk(lower, trans, n, k, alpha, a, lda, beta, c, ldc);
+  }
+}
+inline void trsm_or_portable(bool left, bool lower, bool trans, bool unit,
+                             int64_t m, int64_t n, double alpha,
+                             const double* a, int64_t lda, double* b,
+                             int64_t ldb) {
+  if (!trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
+    portable::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+  }
+}
+inline void trmm_or_portable(bool left, bool lower, bool trans, bool unit,
+                             int64_t m, int64_t n, double alpha,
+                             const double* a, int64_t lda, double* b,
+                             int64_t ldb) {
+  if (!trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
+    portable::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+  }
+}
+inline void trmv_or_portable(bool lower, bool trans, bool unit, int64_t n,
+                             const double* a, int64_t lda, double* x) {
+  if (!trmv(lower, trans, unit, n, a, lda, x)) {
+    portable::trmv(lower, trans, unit, n, a, lda, x);
+  }
+}
+inline void trsv_or_portable(bool lower, bool trans, bool unit, int64_t n,
+                             const double* a, int64_t lda, double* x) {
+  if (!trsv(lower, trans, unit, n, a, lda, x)) {
+    portable::trsv(lower, trans, unit, n, a, lda, x);
+  }
+}
+inline int potrf_lower_or_portable(int64_t n, double* a, int64_t lda) {
+  const int info = potrf_lower(n, a, lda);
+  if (info >= 0) return info;
+  return portable::potrf_lower(n, a, lda);
+}
+inline int ormqr_or_portable(bool left, bool trans, int64_t m, int64_t n,
+                             int64_t k, const double* a, int64_t lda,
+                             const double* tau, double* c, int64_t ldc) {
+  const int info = ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
+  if (info >= 0) return info;
+  return portable::ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
+}
 
 }  // namespace dense_blas
 

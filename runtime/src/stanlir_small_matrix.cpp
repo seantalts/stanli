@@ -63,15 +63,23 @@ constexpr double kPivotMargin = 1e-4;
 // division, and which entries are infinite or NaN can differ.
 constexpr double kTriDiagFloor = 1e-300;
 
-enum class Shape : uint8_t { Product, Cholesky, TriLow, QuadForm, Diag };
+// The largest extent for scalarized OP_DOT calls. Kept at 3 so left-to-right
+// Add matches Eigen's reduction order in dot_value on every SIMD width
+// (len == 4 uses packet-strided (p0 + p2) + (p1 + p3) on 2-lane targets).
+constexpr int64_t kSmallDotMaxLen = 3;
+
+enum class Shape : uint8_t { Product, Cholesky, TriLow, QuadForm, Diag, Dot };
 
 // One eligible call. Product: A is rows x inner, B inner x cols. Cholesky:
 // A is rows x rows. TriLow: L is rows x rows, B rows x cols. QuadForm: A is
 // rows x rows, B rows x cols (cols 1 for a vector). Diag: M is rows x cols,
-// scaled by v(i) (pre) or v(j) (post).
+// scaled by v(i) (pre) or v(j) (post). Dot: inner elements starting at
+// (dot_off0, dot_off1); dot_self uses only input 0.
 struct Call {
   Shape shape = Shape::Product;
   int64_t rows = 0, inner = 0, cols = 0;
+  int64_t dot_off0 = 0, dot_off1 = 0;
+  bool dot_self = false;   // OP_DOT variant 1
   bool vector = false;     // quad form of a vector
   bool var_assoc = false;  // the reverse-mode vector overload: (b' A) . b
   bool symmetric = false;  // quad_form_sym
@@ -101,6 +109,10 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
     const ValueId x = m.in(op, k);
     if (!static_f64(m, x)) return std::nullopt;
     if (!I.act(x)) continue;
+    // OP_DOT variant 1 (dot_self) ignores operand 1 (and ranged OP_DOT only
+    // differentiates operands 0 and 1, never bounds 2..5).
+    if (s.opcode == OP_DOT && s.variant == 1 && k == 1) continue;
+    if (s.opcode == OP_DOT && op.n_in == 6 && k >= 2) continue;
     // The inlined ops would give an adjoint to an input that the kernel
     // does not differentiate; the lowering never makes such a call.
     if (((s.adjoint_mask >> k) & 1u) == 0) return std::nullopt;
@@ -191,6 +203,44 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
         return std::nullopt;
       c.flops = c.rows * c.cols;
       return c;
+    }
+    case OP_DOT: {
+      if (!id.empty() || (s.variant != 0 && s.variant != 1) || len(m, y) != 1)
+        return std::nullopt;
+      if (op.n_in == 2) {
+        const int64_t n = len(m, m.in(op, 0));
+        if (n < 0 || n > kSmallDotMaxLen) return std::nullopt;
+        if (s.variant == 0 && len(m, m.in(op, 1)) != n) return std::nullopt;
+        c.shape = Shape::Dot;
+        c.inner = n;
+        c.dot_self = (s.variant == 1);
+        c.flops = n;
+        return c;
+      }
+      if (op.n_in == 6) {
+        double lo0_d = 0, hi0_d = 0, lo1_d = 0, hi1_d = 0;
+        if (!pass_detail::const_scalar(m, I, m.in(op, 2), &lo0_d) ||
+            !pass_detail::const_scalar(m, I, m.in(op, 3), &hi0_d) ||
+            !pass_detail::const_scalar(m, I, m.in(op, 4), &lo1_d) ||
+            !pass_detail::const_scalar(m, I, m.in(op, 5), &hi1_d))
+          return std::nullopt;
+        const auto lo0 = narrow<int64_t>(lo0_d), hi0 = narrow<int64_t>(hi0_d);
+        const auto lo1 = narrow<int64_t>(lo1_d), hi1 = narrow<int64_t>(hi1_d);
+        if (!lo0 || !hi0 || !lo1 || !hi1) return std::nullopt;
+        const int64_t len0 = len(m, m.in(op, 0)), len1 = len(m, m.in(op, 1));
+        if (*lo0 < 1 || *hi0 > len0 || *hi0 < *lo0 - 1) return std::nullopt;
+        if (*lo1 < 1 || *hi1 > len1 || *hi1 < *lo1 - 1) return std::nullopt;
+        const int64_t n0 = *hi0 - *lo0 + 1, n1 = *hi1 - *lo1 + 1;
+        if (n0 != n1 || n0 < 0 || n0 > kSmallDotMaxLen) return std::nullopt;
+        c.shape = Shape::Dot;
+        c.inner = n0;
+        c.dot_off0 = *lo0 - 1;
+        c.dot_off1 = *lo1 - 1;
+        c.dot_self = (s.variant == 1);
+        c.flops = n0;
+        return c;
+      }
+      return std::nullopt;
     }
     default:
       return std::nullopt;
@@ -426,6 +476,27 @@ class Inliner {
       case Shape::Diag:
         out = diag_multiply(c, a, bv);
         break;
+      case Shape::Dot: {
+        // Exact ascending left-to-right order (no FMA contraction) matching
+        // dot_value for len <= 3, preserving signed zero / NaN / Inf. For
+        // dot_self (variant 1), emit UnaryOp::Square so its pullback computes
+        // (2 * seed) * x instead of seed * x + seed * x (avoiding subnormal
+        // underflow when x = 0.5 and seed = denorm_min).
+        if (c.inner == 0) {
+          out = {b_.constant(0.0)};
+        } else {
+          auto term = [&](int64_t l) {
+            const ValueId x0 = at(a, c.dot_off0 + l);
+            return c.dot_self ? b_.unary(UnaryOp::Square, x0)
+                              : mul(x0, at(bv, c.dot_off1 + l));
+          };
+          ValueId s = term(0);
+          for (int64_t l = 1; l < c.inner; ++l)
+            s = b_.binary(BinaryOp::Add, s, term(l), kNoContract);
+          out = {s};
+        }
+        break;
+      }
     }
     if (out.size() == 1 && len(m_, y) == 1) {
       b_.emit(OpKind::Copy, 0, {out[0]}, {y});
@@ -668,6 +739,7 @@ int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
       case OP_QUAD_FORM:
       case OP_QUAD_FORM_SYM:
       case OP_DIAG_MULTIPLY:
+      case OP_DOT:
         any = true;
         break;
       default:

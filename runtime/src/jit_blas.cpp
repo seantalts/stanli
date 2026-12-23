@@ -89,6 +89,56 @@ bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
 #endif
 }
 
+bool use_gemv(int64_t m, int64_t n) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_gemv(m, n);
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_ger(int64_t m, int64_t n) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_ger(m, n);
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_trmv(int64_t n) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_trmv(n);
+#else
+  (void)n;
+  return false;
+#endif
+}
+
+bool use_trsv(int64_t n) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_trsv(n);
+#else
+  (void)n;
+  return false;
+#endif
+}
+
+bool use_trmm(int64_t m, int64_t n) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_trmm(m, n);
+#else
+  (void)m, (void)n;
+  return false;
+#endif
+}
+
 bool use_cholesky(int64_t n) noexcept {
 #ifdef STANLI_JIT_BLAS_BACKEND
   if (jit_disabled_by_env()) return false;
@@ -122,6 +172,61 @@ bool use_qr(int64_t m, int64_t n) noexcept {
   return veclift::blas::use_qr(m, n);
 #else
   (void)m, (void)n;
+  return false;
+#endif
+}
+
+bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::use_ormqr(m, n, k);
+#else
+  (void)m, (void)n, (void)k;
+  return false;
+#endif
+}
+
+bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y) {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::gemv(trans, m, n, alpha, a, lda, x, beta, y);
+#else
+  (void)trans, (void)m, (void)n, (void)alpha, (void)a, (void)lda, (void)x;
+  (void)beta, (void)y;
+  return false;
+#endif
+}
+
+bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda) {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::ger(m, n, alpha, x, y, a, lda);
+#else
+  (void)m, (void)n, (void)alpha, (void)x, (void)y, (void)a, (void)lda;
+  return false;
+#endif
+}
+
+bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::trmv(lower, trans, unit, n, a, lda, x);
+#else
+  (void)lower, (void)trans, (void)unit, (void)n, (void)a, (void)lda, (void)x;
+  return false;
+#endif
+}
+
+bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return false;
+  return veclift::blas::trsv(lower, trans, unit, n, a, lda, x);
+#else
+  (void)lower, (void)trans, (void)unit, (void)n, (void)a, (void)lda, (void)x;
   return false;
 #endif
 }
@@ -165,14 +270,15 @@ bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
 #endif
 }
 
-bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                     const double* l, int64_t ldl, double* b, int64_t ldb) {
+bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb) {
 #ifdef STANLI_JIT_BLAS_BACKEND
   if (jit_disabled_by_env()) return false;
-  return veclift::blas::trmm_lower_left(trans, m, n, alpha, l, ldl, b, ldb);
+  return veclift::blas::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b,
+                             ldb);
 #else
-  (void)trans, (void)m, (void)n, (void)alpha, (void)l, (void)ldl, (void)b;
-  (void)ldb;
+  (void)left, (void)lower, (void)trans, (void)unit, (void)m, (void)n;
+  (void)alpha, (void)a, (void)lda, (void)b, (void)ldb;
   return false;
 #endif
 }
@@ -218,6 +324,19 @@ int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
   return veclift::blas::orgqr(m, n, k, a, lda, tau);
 #else
   (void)m, (void)n, (void)k, (void)a, (void)lda, (void)tau;
+  return -1;
+#endif
+}
+
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc) {
+#ifdef STANLI_JIT_BLAS_BACKEND
+  if (jit_disabled_by_env()) return -1;
+  return veclift::blas::ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
+#else
+  (void)left, (void)trans, (void)m, (void)n, (void)k, (void)a, (void)lda;
+  (void)tau, (void)c, (void)ldc;
   return -1;
 #endif
 }

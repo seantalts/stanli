@@ -570,6 +570,240 @@ void test_blas() {
       }
     }
   }
+
+  // gemv (trans=false/true, beta=0 NaN guard, alpha/beta scaling, aliasing)
+  for (bool trans : {false, true}) {
+    for (int64_t m : {1, 3, 17, 65}) {
+      for (int64_t n : {1, 3, 4, 7, 19}) {
+        const int64_t lda = m + 3;
+        const int64_t xlen = trans ? m : n;
+        const int64_t ylen = trans ? n : m;
+        std::vector<double> a(static_cast<size_t>(lda * n), 0.0);
+        std::vector<double> x(static_cast<size_t>(xlen));
+        std::vector<double> y0(static_cast<size_t>(ylen));
+        for (int64_t j = 0; j < n; ++j)
+          for (int64_t i = 0; i < m; ++i)
+            a[static_cast<size_t>(i + j * lda)] =
+                std::sin(0.11 * (i + 1) * (j + 2));
+        for (int64_t i = 0; i < xlen; ++i)
+          x[static_cast<size_t>(i)] = std::cos(0.17 * i);
+        for (int64_t i = 0; i < ylen; ++i)
+          y0[static_cast<size_t>(i)] = std::sin(0.23 * i);
+
+        for (double beta : {0.0, 1.0, -0.5}) {
+          std::vector<double> y = y0;
+          if (beta == 0.0)
+            std::fill(y.begin(), y.end(),
+                      std::numeric_limits<double>::quiet_NaN());
+          CHECK(veclift::blas::gemv(trans, m, n, 1.25, a.data(), lda, x.data(),
+                                    beta, y.data()));
+          for (int64_t i = 0; i < ylen; ++i) {
+            double s = 0.0;
+            for (int64_t k = 0; k < xlen; ++k) {
+              const double av = trans ? a[static_cast<size_t>(k + i * lda)]
+                                      : a[static_cast<size_t>(i + k * lda)];
+              s += av * x[static_cast<size_t>(k)];
+            }
+            const double ref =
+                (beta == 0.0) ? (1.25 * s)
+                              : (1.25 * s + beta * y0[static_cast<size_t>(i)]);
+            CHECK_NEAR(y[static_cast<size_t>(i)], ref, 1e-11);
+          }
+        }
+      }
+    }
+  }
+
+  // ger (strided lda)
+  {
+    const int64_t m = 23, n = 11, lda = m + 4;
+    std::vector<double> a0(static_cast<size_t>(lda * n), -1.0);
+    std::vector<double> x(static_cast<size_t>(m)), y(static_cast<size_t>(n));
+    for (int64_t i = 0; i < m; ++i) x[static_cast<size_t>(i)] = 0.1 * (i + 1);
+    for (int64_t j = 0; j < n; ++j) y[static_cast<size_t>(j)] = -0.2 * (j + 2);
+    std::vector<double> a = a0;
+    CHECK(veclift::blas::ger(m, n, 1.5, x.data(), y.data(), a.data(), lda));
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = 0; i < m; ++i)
+        CHECK_NEAR(
+            a[static_cast<size_t>(i + j * lda)],
+            a0[static_cast<size_t>(i + j * lda)] +
+                1.5 * x[static_cast<size_t>(i)] * y[static_cast<size_t>(j)],
+            1e-12);
+  }
+
+  // trsv exact IEEE 0/0 -> NaN (all 4 lower/trans combinations)
+  for (bool lower : {true, false}) {
+    for (bool trans : {false, true}) {
+      double a[4] = {0.0, 0.0, 0.0, 0.0};
+      a[0] = 0.0;
+      a[3] = 2.0;
+      double x[2] = {0.0, 4.0};
+      CHECK(veclift::blas::trsv(lower, trans, false, 2, a, 2, x));
+      CHECK(std::isnan(x[0]));
+    }
+  }
+
+  // trmv + trsv roundtrip (all 8 combinations)
+  for (bool lower : {true, false}) {
+    for (bool trans : {false, true}) {
+      for (bool unit : {false, true}) {
+        const int64_t n = 67;
+        std::vector<double> a(static_cast<size_t>(n * n), 0.0);
+        for (int64_t j = 0; j < n; ++j) {
+          a[static_cast<size_t>(j + j * n)] = unit ? 999.0 : (2.0 + 0.05 * j);
+          for (int64_t i = 0; i < n; ++i) {
+            if (lower && i > j)
+              a[static_cast<size_t>(i + j * n)] =
+                  0.02 * std::sin(0.1 * (i + j));
+            else if (!lower && i < j)
+              a[static_cast<size_t>(i + j * n)] =
+                  0.02 * std::sin(0.1 * (i + j));
+          }
+        }
+        std::vector<double> x0(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i)
+          x0[static_cast<size_t>(i)] = std::cos(0.3 * i);
+        std::vector<double> x = x0;
+        CHECK(
+            veclift::blas::trmv(lower, trans, unit, n, a.data(), n, x.data()));
+        CHECK(
+            veclift::blas::trsv(lower, trans, unit, n, a.data(), n, x.data()));
+        for (int64_t i = 0; i < n; ++i)
+          CHECK_NEAR(x[static_cast<size_t>(i)], x0[static_cast<size_t>(i)],
+                     1e-11);
+      }
+    }
+  }
+
+  // general trmm (all 16 combinations)
+  for (bool left : {false, true}) {
+    for (bool lower : {false, true}) {
+      for (bool trans : {false, true}) {
+        for (bool unit : {false, true}) {
+          const int64_t m = 33, n = 29;
+          const int64_t d = left ? m : n;
+          std::vector<double> a(static_cast<size_t>(d * d), 0.0);
+          for (int64_t j = 0; j < d; ++j) {
+            a[static_cast<size_t>(j + j * d)] = unit ? 777.0 : (1.5 + 0.03 * j);
+            for (int64_t i = 0; i < d; ++i) {
+              if (lower && i > j)
+                a[static_cast<size_t>(i + j * d)] =
+                    0.05 * std::sin(0.2 * (i + j));
+              else if (!lower && i < j)
+                a[static_cast<size_t>(i + j * d)] =
+                    0.05 * std::sin(0.2 * (i + j));
+            }
+          }
+          std::vector<double> b0(static_cast<size_t>(m * n));
+          for (int64_t i = 0; i < m * n; ++i)
+            b0[static_cast<size_t>(i)] = std::sin(0.13 * i);
+          std::vector<double> b = b0;
+          CHECK(veclift::blas::trmm(left, lower, trans, unit, m, n, 1.5,
+                                    a.data(), d, b.data(), m));
+          CHECK(veclift::blas::trsm(left, lower, trans, unit, m, n, 1.0 / 1.5,
+                                    a.data(), d, b.data(), m));
+          for (int64_t i = 0; i < m * n; ++i)
+            CHECK_NEAR(b[static_cast<size_t>(i)], b0[static_cast<size_t>(i)],
+                       1e-10);
+        }
+      }
+    }
+  }
+
+  // ormqr matches orgqr (all 4 left/trans combinations, multi-block k=45)
+  {
+    const int64_t m = 53, k = 45, n = 17;
+    std::vector<double> a0(static_cast<size_t>(m * k));
+    for (int64_t i = 0; i < m * k; ++i)
+      a0[static_cast<size_t>(i)] = std::sin(0.19 * i);
+    std::vector<double> qr = a0;
+    std::vector<double> tau(static_cast<size_t>(k), 0.0);
+    CHECK(veclift::blas::geqrf(m, k, qr.data(), m, tau.data()) == 0);
+    std::vector<double> q_full(static_cast<size_t>(m * m), 0.0);
+    for (int64_t j = 0; j < k; ++j)
+      std::memcpy(q_full.data() + j * m, qr.data() + j * m,
+                  static_cast<size_t>(m) * sizeof(double));
+    CHECK(veclift::blas::orgqr(m, m, k, q_full.data(), m, tau.data()) == 0);
+
+    for (bool left : {true, false}) {
+      for (bool trans : {false, true}) {
+        const int64_t cr = left ? m : n;
+        const int64_t cc = left ? n : m;
+        std::vector<double> c0(static_cast<size_t>(cr * cc));
+        for (int64_t i = 0; i < cr * cc; ++i)
+          c0[static_cast<size_t>(i)] = std::cos(0.29 * i);
+        std::vector<double> c = c0;
+        CHECK(veclift::blas::ormqr(left, trans, cr, cc, k, qr.data(), m,
+                                   tau.data(), c.data(), cr) == 0);
+        std::vector<double> ref(static_cast<size_t>(cr * cc), 0.0);
+        if (left) {
+          CHECK(veclift::blas::gemm(trans, false, cr, cc, m, 1.0, q_full.data(),
+                                    m, c0.data(), cr, 0.0, ref.data(), cr));
+        } else {
+          CHECK(veclift::blas::gemm(false, trans, cr, cc, m, 1.0, c0.data(), cr,
+                                    q_full.data(), m, 0.0, ref.data(), cr));
+        }
+        for (int64_t i = 0; i < cr * cc; ++i)
+          CHECK_NEAR(c[static_cast<size_t>(i)], ref[static_cast<size_t>(i)],
+                     1e-11);
+      }
+    }
+  }
+
+  // gemv alpha scaling must not prematurely overflow or underflow in any of
+  // the 4 extreme regimes (alpha*x or A*x overflow/underflow).
+  for (bool trans : {false, true}) {
+    const double a_ov1[4] = {0.25, 0.0, 0.0, 0.0};
+    const double x_ov1[4] = {1e308, 0.0, 0.0, 0.0};
+    const int64_t m = trans ? 4 : 1;
+    const int64_t n = trans ? 1 : 4;
+    double y[1] = {std::numeric_limits<double>::quiet_NaN()};
+    CHECK(veclift::blas::gemv(trans, m, n, 2.0, a_ov1, m, x_ov1, 0.0, y));
+    CHECK(std::isfinite(y[0]));
+    CHECK_NEAR(y[0], 5e307, 1e295);
+
+    const double a_un1[4] = {1e100, 0.0, 0.0, 0.0};
+    const double x_un1[4] = {1e-100, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(veclift::blas::gemv(trans, m, n, 1e-308, a_un1, m, x_un1, 0.0, y));
+    CHECK(y[0] == 1e-308);
+
+    const double a_ov2[4] = {1e308, 0.0, 0.0, 0.0};
+    const double x_ov2[4] = {2.0, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(veclift::blas::gemv(trans, m, n, 0.25, a_ov2, m, x_ov2, 0.0, y));
+    CHECK(std::isfinite(y[0]));
+    CHECK_NEAR(y[0], 5e307, 1e295);
+
+    const double a_un2[4] = {1e-200, 0.0, 0.0, 0.0};
+    const double x_un2[4] = {1e-200, 0.0, 0.0, 0.0};
+    y[0] = std::numeric_limits<double>::quiet_NaN();
+    CHECK(veclift::blas::gemv(trans, m, n, 1e200, a_un2, m, x_un2, 0.0, y));
+    CHECK(y[0] == 1e-200);
+  }
+
+  // ormqr mixed zero/nonzero tau block with Inf must not form 0 * Inf = NaN.
+  {
+    // Reflector 0 is identity (tau=0). Reflector 1 has v = [1, 1]^T, tau = 1
+    // (on rows/cols 1..2): H1 * (Inf, 2, 3) = (Inf, 2 - 5, 3 - 5) = (Inf, -3,
+    // -2).
+    const double a[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+    const double tau[2] = {0.0, 1.0};
+    const double inf = std::numeric_limits<double>::infinity();
+    for (bool left : {true, false}) {
+      for (bool trans : {false, true}) {
+        double c[3] = {inf, 2.0, 3.0};
+        const int64_t cr = left ? 3 : 1;
+        const int64_t cc = left ? 1 : 3;
+        CHECK(veclift::blas::ormqr(left, trans, cr, cc, 2, a, 3, tau, c, cr) ==
+              0);
+        CHECK(std::isinf(c[0]) && c[0] > 0.0);
+        CHECK_NEAR(c[1], -3.0, 1e-14);
+        CHECK_NEAR(c[2], -2.0, 1e-14);
+      }
+    }
+  }
 #endif
 }
 #endif  // VECLIFT_TEST_BLAS

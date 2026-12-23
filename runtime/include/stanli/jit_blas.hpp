@@ -69,6 +69,8 @@ inline bool buffers_overlap(const double* a, int64_t na, const double* b,
 struct Thresholds {
   int64_t gemm_min_dim = 8;
   int64_t gemm_min_ops = 32768;  // m * n * k
+  int64_t gemv_min_rows = 16;
+  int64_t gemv_min_cols = 4;
   int64_t cholesky_min_n = 48;
   int64_t qr_min_dim = 48;
 };
@@ -77,13 +79,42 @@ const Thresholds& thresholds() noexcept;
 
 // Kernel dispatch predicates. Always return false when active() is false.
 bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
+bool use_gemv(int64_t m, int64_t n) noexcept;
+bool use_ger(int64_t m, int64_t n) noexcept;
+bool use_trmv(int64_t n) noexcept;
+bool use_trsv(int64_t n) noexcept;
+bool use_trmm(int64_t m, int64_t n) noexcept;
 bool use_cholesky(int64_t n) noexcept;
 bool use_tri_solve(int64_t n, int64_t k) noexcept;
 bool use_qr(int64_t m, int64_t n) noexcept;
+bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
 
-// ---- BLAS-3 / LAPACK entry points (column-major double) --------------------
+// ---- BLAS-2 / BLAS-3 / LAPACK entry points (column-major double) -----------
 // All bool-returning routines return false if the JIT micro-kernel is
 // unavailable (so callers can fall back to Eigen/C++).
+
+// y = alpha * op(A) * x + beta * y (A is m x n; beta == 0 never reads y).
+bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y);
+
+// A += alpha * x * y^T (A is m x n, x is m, y is n).
+bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda);
+
+// x = op(A) * x in place (A is n x n triangular).
+bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
+
+// Convenience alias matching dense_blas.hpp for lower non-unit TRMV.
+inline bool trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl,
+                       double* x) {
+  return trmv(true, trans, false, n, l, ldl, x);
+}
+
+// Solve op(A) * x = b in place on x (A is n x n triangular).
+// Preserves exact IEEE 0/0 -> NaN.
+bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
 
 // C = alpha * op(A) * op(B) + beta * C
 // When beta == 0.0, C is not read before overwriting (NaN in C never leaks).
@@ -111,9 +142,18 @@ inline bool trsm_lower(bool left, bool trans, int64_t m, int64_t n,
   return trsm(left, true, trans, false, m, n, alpha, l, ldl, b, ldb);
 }
 
+// General triangular multiply (in place on B, size m x n):
+//   left=true:  B = alpha * op(A) * B   (A is m x m)
+//   left=false: B = alpha * B * op(A)   (A is n x n)
+bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb);
+
 // Triangular multiply (left, lower, non-unit): B = alpha * op(L) * B
-bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                     const double* l, int64_t ldl, double* b, int64_t ldb);
+inline bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
+                            const double* l, int64_t ldl, double* b,
+                            int64_t ldb) {
+  return trmm(true, true, trans, false, m, n, alpha, l, ldl, b, ldb);
+}
 
 // Symmetric matrix multiply (left, lower): C = alpha * S * B + beta * C
 // Reads only the lower triangle of S (m x m).
@@ -137,6 +177,12 @@ int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau);
 // Returns 0 on success, -1 if unavailable.
 int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
           const double* tau);
+
+// Applies orthogonal Q (or Q^T) from geqrf's compact WY Householder reflectors
+// to m x n matrix C in place. Returns 0 on success, -1 if unavailable.
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc);
 
 }  // namespace jit_blas
 }  // namespace stanli

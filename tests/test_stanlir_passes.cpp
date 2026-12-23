@@ -17701,7 +17701,7 @@ void test_wave2b_row_panel_codex_r1() {
   //    constants and active offsets are applied once overall, not per panel.
   for (const BinaryOp bop : {BinaryOp::Add, BinaryOp::Sub}) {
     for (const bool active_c : {false, true}) {
-      constexpr int64_t N = 2048, ca = 4;
+      constexpr int64_t N = 8192, ca = 4;
       Prog p = build([&](Builder& b) {
         const ValueId x = b.param(Type::vec(N * ca), false, false);
         const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17754,7 +17754,7 @@ void test_wave2b_row_panel_codex_r1() {
 
   // 2. Multiplicative CDFs (_cdf) must NOT be sunk as additive panel terms.
   {
-    constexpr int64_t N = 2048, ca = 3;
+    constexpr int64_t N = 8192, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17878,7 +17878,7 @@ void test_wave2b_row_panel_codex_r1() {
   // 5. Effect ordering: never sink a throwing density past an intervening Print
   //    (or Reject) before TargetAdd.
   {
-    constexpr int64_t N = 2048, ca = 3;
+    constexpr int64_t N = 8192, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(N), false, false);
       const ValueId x = b.param(Type::vec(N * ca), false, false);
@@ -17913,7 +17913,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    dot_self(-v) * dot_self(exp(v)) multiplies two whole-vector sums and
   //    must NOT be rewritten into a sum of panel-local products.
   {
-    constexpr int64_t N = 2048, ca = 4;
+    constexpr int64_t N = 4096, ca = 4;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -17965,7 +17965,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    (uniform_lpdf(X * beta | 0, upper)): out-of-support last element must
   //    still short-circuit every element's pullback to zero.
   {
-    constexpr int64_t N = 2048, ca = 3;
+    constexpr int64_t N = 8192, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId x = b.param(Type::vec(N * ca), false, false);
       const ValueId beta = b.param(Type::vec(ca), true, true);
@@ -18009,7 +18009,7 @@ void test_wave2b_row_panel_codex_r2() {
   //    element N-1 violating log1m (v[N-1] > 1) and sigma = -1.0 must NOT tile,
   //    so log1m throws before normal_lpdf.
   {
-    constexpr int64_t N = 2048, ca = 3;
+    constexpr int64_t N = 8192, ca = 3;
     Prog p = build([&](Builder& b) {
       const ValueId y = b.param(Type::vec(N), false, false);
       const ValueId x = b.param(Type::vec(N * ca), false, false);
@@ -18052,6 +18052,42 @@ void test_wave2b_row_panel_codex_r2() {
     expect_true("r2_throw: throws", o.threw);
     expect_true("r2_throw: log1m throws before normal_lpdf, got " + o.error,
                 o.error.find("log1m") != std::string::npos);
+  }
+
+  // 4. Single-column OP_MATVEC + add + normal_lpdf (prophet-like shape):
+  //    do NOT tile below 64 KB (e.g. N=1169, total_cols=2 -> 18.7 KB); DO tile
+  //    at >= 64 KB (N=4096, total_cols=2 -> 64 KB).
+  for (const int N : {1169, 4096}) {
+    constexpr int ca = 4;
+    Prog p = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), false, false);
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId off = b.param(Type::vec(N), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      KernelSite ms;
+      expect_true("r2_matvec_gate: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId xb = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                       {Type::vec(N)})[0];
+      const ValueId mu = b.binary(BinaryOp::Add, off, xb);
+      KernelSite ds;
+      expect_true(
+          "r2_matvec_gate: bind OP_NORMAL_LPDF",
+          bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                           {N, N, 1}, 1, {}, nullptr, &ds));
+      ds.adjoint_mask = 6u;
+      const ValueId lp = b.call_kernel(b.add_site(std::move(ds)),
+                                       {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    const int tiled = pass_detail_row_panel_tile(p.m, p.fn);
+    if (N < 4096)
+      expect_true("r2_matvec_gate: N=1169 not tiled", tiled == 0);
+    else
+      expect_true("r2_matvec_gate: N=4096 tiled", tiled >= 1);
   }
 }
 

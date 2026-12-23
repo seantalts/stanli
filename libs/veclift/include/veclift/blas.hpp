@@ -30,6 +30,8 @@ struct Info {
 struct Thresholds {
   int64_t gemm_min_dim = 8;
   int64_t gemm_min_ops = 32768;  // m * n * k
+  int64_t gemv_min_rows = 16;
+  int64_t gemv_min_cols = 4;
   int64_t cholesky_min_n = 48;
   int64_t qr_min_dim = 48;
 };
@@ -50,8 +52,32 @@ Info compile_info(const char* target_name, int mr = 0, int nr = 0) noexcept;
 const Thresholds& thresholds() noexcept;
 
 bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
+bool use_gemv(int64_t m, int64_t n) noexcept;
+bool use_ger(int64_t m, int64_t n) noexcept;
+bool use_trmv(int64_t n) noexcept;
+bool use_trsv(int64_t n) noexcept;
+bool use_trmm(int64_t m, int64_t n) noexcept;
 bool use_cholesky(int64_t n) noexcept;
 bool use_qr(int64_t m, int64_t n) noexcept;
+bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
+
+// Level 2 BLAS (column-major double).
+// y = alpha * op(A) * x + beta * y (A is m x n; beta == 0 never reads y).
+bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y);
+
+// A += alpha * x * y^T (A is m x n, x is m, y is n).
+bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda);
+
+// x = op(A) * x in place (A is n x n triangular).
+bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
+
+// Solve op(A) * x = b in place on x (A is n x n triangular).
+// Preserves exact IEEE 0/0 -> NaN and Inf propagation.
+bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x);
 
 // Level 3 BLAS / LAPACK (column-major double).
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
@@ -64,8 +90,17 @@ bool syrk(bool lower, bool trans, int64_t n, int64_t k, double alpha,
 bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
           double alpha, const double* a, int64_t lda, double* b, int64_t ldb);
 
-bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                     const double* l, int64_t ldl, double* b, int64_t ldb);
+// General triangular matrix-matrix multiply (in place on B, size m x n):
+//   left=true:  B = alpha * op(A) * B   (A is m x m)
+//   left=false: B = alpha * B * op(A)   (A is n x n)
+bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b, int64_t ldb);
+
+inline bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
+                            const double* l, int64_t ldl, double* b,
+                            int64_t ldb) {
+  return trmm(true, true, trans, false, m, n, alpha, l, ldl, b, ldb);
+}
 
 bool symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
@@ -75,6 +110,15 @@ int potrf_lower(int64_t n, double* a, int64_t lda);
 int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau);
 int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
           const double* tau);
+// Applies orthogonal Q (or Q^T) from geqrf's compact WY Householder reflectors
+// to m x n matrix C in place:
+//   left=true,  trans=false: C := Q * C     (k <= m)
+//   left=true,  trans=true:  C := Q^T * C   (k <= m)
+//   left=false, trans=false: C := C * Q     (k <= n)
+//   left=false, trans=true:  C := C * Q^T   (k <= n)
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc);
 
 // Register-resident (n = 1..4) and stack-scratch (n = 5..16) small-matrix
 // linear algebra micro-kernels.

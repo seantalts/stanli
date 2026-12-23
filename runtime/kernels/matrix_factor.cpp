@@ -281,7 +281,7 @@ void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
       D_adj.noalias() -= C_adj.transpose() * C;
     }
     MapM tmp_d(tmp_d_ptr, nb, nb);
-    tmp_d = D * D_adj.template triangularView<Lower>();
+    tmp_d.noalias() = D * D_adj.template triangularView<Lower>();
     D_adj = tmp_d;
     D_adj.template triangularView<StrictlyUpper>() =
         D_adj.adjoint().template triangularView<StrictlyUpper>();
@@ -293,6 +293,104 @@ void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
   }
   MapM(ctx.in_adj[0].data, n, n).triangularView<Lower>() += L_adj;
 }
+// Pure C++ column-major rank-1 Murray (2016) reverse pass for Cholesky
+// (L = chol(A)). All inner loops over rows i > k are unit-stride with 4-column
+// j blocking so C_adj is loaded once per 4 columns. Zero Eigen, zero heap,
+// uses only n*n + n scratch doubles. Falls back to chol_bwd_blocked if any
+// diagonal entry is non-normal/zero/non-finite.
+void chol_bwd_blocked(KernelCtx& ctx, int64_t n);
+void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
+  const double* __restrict L = ctx.out.data;
+  const double* __restrict G = ctx.out_adj_vec.data;
+  ScratchMark mark(ctx_scratch(ctx));
+  double* __restrict W = mark.alloc<double>(static_cast<size_t>(n * n));
+  double* __restrict inv_d = mark.alloc<double>(static_cast<size_t>(n));
+  uint32_t nonfinite = 0;
+  for (int64_t c = 0; c < n; ++c) {
+    const double d = L[c + c * n];
+    const double inv = 1.0 / d;
+    if (!(d > 0.0) || !std::isfinite(d) || !std::isfinite(inv) || inv == 0.0) {
+      chol_bwd_blocked(ctx, n);
+      return;
+    }
+    inv_d[c] = inv;
+    const double* __restrict gc = G + c * n;
+    const double* __restrict lc = L + c * n;
+    double* __restrict wc = W + c * n;
+    for (int64_t r = c; r < n; ++r) {
+      const double gr = gc[r];
+      nonfinite |= !std::isfinite(gr) | !std::isfinite(lc[r]);
+      wc[r] = gr;
+    }
+  }
+  if (nonfinite) {
+    chol_bwd_blocked(ctx, n);
+    return;
+  }
+  for (int64_t k = n - 1; k >= 0; --k) {
+    const double inv = inv_d[k];
+    const int64_t k1 = k + 1;
+    const double* __restrict C = L + k * n + k1;
+    double* __restrict C_adj = W + k * n + k1;
+    const int64_t mb = n - k1;
+    double d_adj = W[k + k * n];
+    double dot_cc = 0.0;
+    for (int64_t i = 0; i < mb; ++i) {
+      const double ci = C_adj[i] * inv;
+      C_adj[i] = ci;
+      dot_cc += ci * C[i];
+    }
+    d_adj = (d_adj - dot_cc) * inv;
+    int64_t j = 0;
+    for (; j + 3 < k; j += 4) {
+      const double r0 = L[k + (j + 0) * n], r1 = L[k + (j + 1) * n];
+      const double r2 = L[k + (j + 2) * n], r3 = L[k + (j + 3) * n];
+      const double* __restrict B0 = L + (j + 0) * n + k1;
+      const double* __restrict B1 = L + (j + 1) * n + k1;
+      const double* __restrict B2 = L + (j + 2) * n + k1;
+      const double* __restrict B3 = L + (j + 3) * n + k1;
+      double* __restrict Ba0 = W + (j + 0) * n + k1;
+      double* __restrict Ba1 = W + (j + 1) * n + k1;
+      double* __restrict Ba2 = W + (j + 2) * n + k1;
+      double* __restrict Ba3 = W + (j + 3) * n + k1;
+      double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+      for (int64_t i = 0; i < mb; ++i) {
+        const double ci = C_adj[i];
+        Ba0[i] -= ci * r0;
+        d0 += ci * B0[i];
+        Ba1[i] -= ci * r1;
+        d1 += ci * B1[i];
+        Ba2[i] -= ci * r2;
+        d2 += ci * B2[i];
+        Ba3[i] -= ci * r3;
+        d3 += ci * B3[i];
+      }
+      W[k + (j + 0) * n] -= d0 + d_adj * r0;
+      W[k + (j + 1) * n] -= d1 + d_adj * r1;
+      W[k + (j + 2) * n] -= d2 + d_adj * r2;
+      W[k + (j + 3) * n] -= d3 + d_adj * r3;
+    }
+    for (; j < k; ++j) {
+      const double rj = L[k + j * n];
+      const double* __restrict Bj = L + j * n + k1;
+      double* __restrict Baj = W + j * n + k1;
+      double dj = 0.0;
+      for (int64_t i = 0; i < mb; ++i) {
+        const double ci = C_adj[i];
+        Baj[i] -= ci * rj;
+        dj += ci * Bj[i];
+      }
+      W[k + j * n] -= dj + d_adj * rj;
+    }
+    W[k + k * n] = 0.5 * d_adj;
+  }
+  double* __restrict adj = ctx.in_adj[0].data;
+  for (int64_t c = 0; c < n; ++c) {
+    const double* __restrict wc = W + c * n;
+    double* __restrict ac = adj + c * n;
+    for (int64_t r = c; r < n; ++r) ac[r] += wc[r];
+  }
+}
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.idata[0];
@@ -301,10 +399,11 @@ void chol_bwd(KernelCtx& ctx) {
     return;
   }
   if (n <= 4) return chol_bwd_small(ctx, n);
-  // chol_bwd_unblocked uses the scratch bump arena and compiled -O3 loops,
-  // beating veclift's generic scalar chol_bwd_gen loop on x86-64 (n = 8).
+  // Keep chol_bwd_unblocked for n <= 35 to preserve memcmp bitwise parity
+  // with Stan Math's unblocked_cholesky_lambda.
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
-  chol_bwd_blocked(ctx, n);
+  // Close the n = 36..63 Eigen cliff with zero-Eigen column-major Murray bwd.
+  chol_bwd_murray_col(ctx, n);
 }
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------
@@ -322,7 +421,13 @@ void inverse_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data || n == 0) return;
   const CMapM y(ctx.out.data, n, n);
   const CMapM g(ctx.out_adj_vec.data, n, n);
-  MapM(ctx.in_adj[0].data, n, n) -= y.transpose() * g * y.transpose();
+  ScratchMark mark(ctx_scratch(ctx));
+  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
+  MapM t1(mark.alloc<double>(nn), n, n);
+  MapM t2(mark.alloc<double>(nn), n, n);
+  t1.noalias() = y.transpose() * g;
+  t2.noalias() = t1 * y.transpose();
+  MapM(ctx.in_adj[0].data, n, n) -= t2;
 }
 
 void inverse_spd_fwd(KernelCtx& ctx) {
@@ -339,7 +444,12 @@ void inverse_spd_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data || n == 0) return;
   const CMapM y(ctx.out.data, n, n);
   const CMapM g(ctx.out_adj_vec.data, n, n);
-  const MatD adj_m = -(y.transpose() * g * y.transpose());
+  ScratchMark mark(ctx_scratch(ctx));
+  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
+  MapM t1(mark.alloc<double>(nn), n, n);
+  MapM adj_m(mark.alloc<double>(nn), n, n);
+  t1.noalias() = y.transpose() * g;
+  adj_m.noalias() = -(t1 * y.transpose());
   // Halve before adding: (x + x) / 2 overflows for a finite x near the
   // double maximum, while x / 2 + x / 2 is x exactly.
   MapM(ctx.in_adj[0].data, n, n) += 0.5 * adj_m + 0.5 * adj_m.transpose();

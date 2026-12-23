@@ -43,10 +43,8 @@
 
 #include <stan/math/prim/fun/Eigen.hpp>
 
-#include <stanli/optable.hpp>
-#ifdef STANLI_ACCELERATE
 #include <stanli/dense_blas.hpp>
-#endif
+#include <stanli/optable.hpp>
 
 #include <veclift/ir.hpp>
 
@@ -113,6 +111,7 @@ inline bool matvec_takes(const KernelSite& site, const KernelSlot& k,
   const blas::Thresholds& t = blas::thresholds();
   if (rows >= std::min(t.gemv_min_rows, t.gemv_tall_min_rows)) return false;
 #endif
+  if (dense_blas::use_gemv(rows, cols)) return false;
   const auto overlap = [](int64_t a, int64_t na, int64_t b, int64_t nb) {
     return a < b + nb && b < a + na;
   };
