@@ -12022,6 +12022,10 @@ void test_local_short_lse_block() {
         });
 
     SroaProg after = p;
+    // Shrink regions to capacity so m.regions.emplace_back() inside the
+    // used-mask pre-loop builder forces reallocation (catches dangling refs
+    // to m.region(body).ops under ASan).
+    after.m.regions.shrink_to_fit();
     const std::string tag = "local_short_lse simplex unused p=" +
                             std::to_string(pattern);
     expect_eq(tag + ": rewritten", pass_sroa_small_vectors(after.m, after.fn),
@@ -12059,6 +12063,56 @@ void test_local_short_lse_block() {
       expect_eq(tag + ": vm lp matches oracle", got_vm.lp, want.lp);
       if (jit->native)
         expect_eq(tag + ": jit lp matches vm", got_jit.lp, got_vm.lp);
+    }
+  }
+
+  // Regression: K == 1 loop followed by elementwise op (gamma + offset) before
+  // log_sum_exp must resolve the scalarized web operand before checking
+  // len == 1, avoiding a dangling reference to the removed inner loop output.
+  {
+    constexpr int64_t N = 12;
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = 2;
+    const ValueId a = b.param(Type::scalar());
+    const ValueId off = b.param(Type::scalar());
+    // Emit a true rank-1 Type::vec(1) value (Builder::constant_vec({0.0})
+    // decays length-1 vectors to Type::scalar()).
+    const ValueId zvec = b.broadcast(b.constant(0.0), Type::vec(1));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+        [&](ValueId, const std::vector<ValueId>&) {
+          const std::vector<ValueId> gamma = b.for_loop(
+              b.constant_i32(0), b.constant_i32(0), {zvec},
+              [&](ValueId k, const std::vector<ValueId>& cur) {
+                return std::vector<ValueId>{b.insert(cur[0], {k}, a)};
+              });
+          const ValueId shifted = b.binary(BinaryOp::Add, gamma[0], off);
+          b.target_add(b.reduce(ReduceOp::LogSumExp, shifted));
+          return std::vector<ValueId>{};
+        });
+    SroaProg after = p;
+    expect_eq("local_short_lse K=1 web: rewritten",
+              pass_sroa_small_vectors(after.m, after.fn), 1);
+    VerifyError err;
+    expect_true(
+        "local_short_lse K=1 web: verifies (" + err.message + ")",
+        verify_function(after.m, FuncId{after.fn}, IrStage::High, &err));
+    auto oracle = sroa_run(p, false);
+    auto vm = sroa_run(after, false);
+    auto jit = sroa_run(after, true);
+    const std::vector<double> x = {0.75, -0.25};
+    const SroaOutcome want = sroa_eval(*oracle, x);
+    const SroaOutcome got_vm = sroa_eval(*vm, x);
+    const SroaOutcome got_jit = sroa_eval(*jit, x);
+    sroa_compare("local_short_lse K=1 web vm", got_vm, want, 1e-12);
+    if (jit->native) {
+      expect_eq("local_short_lse K=1 web jit lp bit-eq", lse_bits(got_jit.lp),
+                lse_bits(got_vm.lp));
+      for (size_t i = 0; i < x.size(); ++i)
+        expect_eq("local_short_lse K=1 web jit grad bit-eq",
+                  lse_bits(got_jit.grad[i]), lse_bits(got_vm.grad[i]));
     }
   }
 }

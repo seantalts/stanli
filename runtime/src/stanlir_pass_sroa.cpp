@@ -1222,9 +1222,14 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         vector<vector<ValueId>> opnd;
         for (int j = 0; j < op.n_in; ++j) {
           const ValueId v = m.in(op, j);
-          opnd.push_back(len(m, v) == 1
-                             ? vector<ValueId>((size_t)hit.K, v)
-                             : extract_elems(new_ops, v));
+          // Check scalarization map before len == 1 so K == 1 webs resolve
+          // to their scalarized element instead of the removed inner output.
+          if (auto sit = sc.find(v.v); sit != sc.end())
+            opnd.push_back(sit->second);
+          else if (len(m, v) == 1)
+            opnd.push_back(vector<ValueId>((size_t)hit.K, v));
+          else
+            opnd.push_back(extract_elems(new_ops, v));
         }
         vector<ValueId> e;
         for (int64_t k = 0; k < hit.K; ++k) {
@@ -1332,7 +1337,10 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                     lhi >= llo
                                 ? (lhi - llo + 1)
                                 : -1;
-      const auto& bops = m.region(body).ops;
+      // Copy ops by value: building the used-mask pre-loop calls
+      // m.regions.emplace_back(), which can reallocate m.regions and dangle a
+      // reference to m.region(body).ops.
+      const vector<OpId> bops = m.region(body).ops;
       bool body_straight_line = trips > 0 && !m.region(body).args.empty();
       for (OpId boi : bops) {
         const Op bop = m.op(boi);
