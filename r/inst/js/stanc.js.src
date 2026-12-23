@@ -1,6 +1,6 @@
 format=stanli-portable-stancjs-v3
 stanli_src_repo=https://github.com/seantalts/stanli.git
-stanli_src_sha=97f69defc8d1eed79302d09b8d6045dbc862893e
+stanli_src_sha=136cc1da0fad900754217caf1f7f8010e6109908
 stanc3_src_repo=https://github.com/seantalts/stanc3.git
 stanc3_src_sha=05432940532f632a8e6a8c978d3327c197ab9bd7
 opam_switch=stanc3-552
@@ -11,4 +11,4 @@ js_of_ocaml_version=6.4.1
 producer_inputs_sha256=c6973a0e358ad08848411a2642663275244be7fd2394f6ddbac4493c49314353
 dune_profile=release
 dune_subst=1
-artifact_sha256=25cf50fb5ecfbae5253ff92e7e4e85e0c04fd24683f730c0944709092ebefa71
+artifact_sha256=b69da42369e0da1920221643036877edc1e95038efcb58abf1a6c20d3fe0b02d

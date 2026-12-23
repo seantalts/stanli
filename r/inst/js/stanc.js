@@ -3506,7 +3506,7 @@ jC(a,b){b=2*b|0;return(aM(a,b)<<8)+aM(a,b+1|0)|0}function
 aF(a,b){a=a[1];var
 d=bG(gL),c=eH(d),a=al(function(a){cz(c,a);return oT(d,c)},0,a);for(;;){if(!b)return V(a);var
 e=b[2];a=i(a,b[1]);b=e}}var
-GN=[0,[2,0,[12,10,0]],aa],Jh=[0,[11,"Internal compiler error:",[17,[0,n,1,0],[18,[1,[0,0,k]],[2,0,[17,0,[17,3,[2,0,[17,3,[17,3,[11,"This should never happen. Please file a bug at ",[12,37,[11,"PKG_ISSUES",[12,37,[17,[0,n,1,0],[11,"and include this message and the model that caused this issue.",[17,3,0]]]]]]]]]]]]]]]],"Internal compiler error:@ @[%s@]@\n%s@\n@\nThis should never happen. Please file a bug at %%PKG_ISSUES%%@ and include this message and the model that caused this issue.@\n"];function
+GN=[0,[2,0,[12,10,0]],aa],Jh=[0,[11,"Internal compiler error:",[17,[0,n,1,0],[18,[1,[0,0,k]],[2,0,[17,0,[17,3,[2,0,[17,3,[17,3,[11,"This should never happen. Please file a bug at https://github.com/stan-dev/stanc3/issues",[17,[0,n,1,0],[11,"and include this message and the model that caused this issue.",[17,3,0]]]]]]]]]]]]],"Internal compiler error:@ @[%s@]@\n%s@\n@\nThis should never happen. Please file a bug at https://github.com/stan-dev/stanc3/issues@ and include this message and the model that caused this issue.@\n"];function
 ps(a,b){if(a)a=a[1];else{a=afC(r6);a=a?1-fO("b=0",ot(44,a[1])):1}afv(a);try{b=[0,b()];return b}catch(f){b=ac(f);if(aec(0)){a=un(kX(0));if(a){a=a[1];var
 g=bG(ey),c=a.length-2|0;if(c>=0){var
 d=0;for(;;){var
