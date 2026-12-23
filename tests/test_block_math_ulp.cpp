@@ -1749,6 +1749,26 @@ void check_tier1_special_and_log_callouts() {
   }
   expect_eq("block_log_mix matches stan::math", (double)lm_bad, 0.0);
 
+  // Small / near-1 mixing weight cancellation regressions (< 1e-12 rel err).
+  {
+    const double rt[3] = {1e-10, 1e-20, 1.0 - 1e-10};
+    const double rl1[3] = {-100.0, -100.0, 0.0};
+    const double rl2[3] = {0.0, 0.0, -100.0};
+    double rout[3] = {};
+    block_log_mix(rt, rl1, rl2, rout, 3);
+    int small_bad = 0;
+    for (int i = 0; i < 3; ++i) {
+      const double w = stan::math::log_mix(rt[i], rl1[i], rl2[i]);
+      if (w == 0.0) {
+        small_bad += (rout[i] != 0.0);
+      } else {
+        small_bad += !(std::fabs(rout[i] - w) <= 1e-12 * std::fabs(w));
+      }
+    }
+    expect_eq("block_log_mix preserves small/near-1 mixing weights",
+              (double)small_bad, 0.0);
+  }
+
   // Overlap safety for block_log_sum_exp and block_log_mix.
   auto a_ov = a;
   block_log_sum_exp(a_ov.data(), b.data(), a_ov.data(), n);

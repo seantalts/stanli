@@ -1657,8 +1657,8 @@ STANLI_BLOCK_NOINLINE inline void block_log_mix(const double* th,
       const double mn = ag ? b : a;
       const double pi = ag ? ti : 1.0 - ti;
       const double d = mn - mx;
-      const bool ok = (ti > 0.0) & (ti < 1.0) & (mx > -kInf) & (mx < kInf) &
-                      (mn > -kInf) & (d >= -700.0);
+      const bool ok = (ti >= 1e-4) & (ti <= 1.0 - 1e-4) & (mx > -kInf) &
+                      (mx < kInf) & (mn > -kInf) & (d >= -700.0);
       special |= ok ? 0 : 1;
       hi[i] = mx;
       p[i] = ok ? pi : 0.5;
@@ -1668,7 +1668,7 @@ STANLI_BLOCK_NOINLINE inline void block_log_mix(const double* th,
     for (int i = 0; i < m; ++i) {
       const double pi = p[i];
       const double arg = pi + (1.0 - pi) * e[i];
-      const bool arg_ok = (arg >= kMinNorm) & (arg <= 1.0);
+      const bool arg_ok = (arg >= kMinNorm) & (arg <= 0.99);
       special |= arg_ok ? 0 : 1;
       out[off + i] = hi[i] + log_normal(arg_ok ? arg : 1.0);
     }
@@ -1682,16 +1682,15 @@ STANLI_BLOCK_NOINLINE inline void block_log_mix(const double* th,
         const double mn = ag ? b : a;
         const double pi = ag ? ti : 1.0 - ti;
         const double d = mn - mx;
-        const bool ok = (ti > 0.0) && (ti < 1.0) && (mx > -kInf) &&
+        const bool ok = (ti >= 1e-4) && (ti <= 1.0 - 1e-4) && (mx > -kInf) &&
                         (mx < kInf) && (mn > -kInf) && (d >= -700.0);
         const double arg = ok ? (pi + (1.0 - pi) * exp_normal(d)) : 0.0;
-        if (!(ok && arg >= kMinNorm && arg <= 1.0)) {
+        if (!(ok && arg >= kMinNorm && arg <= 0.99)) {
           if (std::isnan(ti) || std::isnan(a) || std::isnan(b) || ti < 0.0 ||
               ti > 1.0)
             out[off + i] = std::numeric_limits<double>::quiet_NaN();
           else
-            out[off + i] =
-                stan::math::log_sum_exp(std::log(ti) + a, std::log1p(-ti) + b);
+            out[off + i] = stan::math::log_mix(ti, a, b);
         }
       }
     }
