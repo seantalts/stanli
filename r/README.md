@@ -277,6 +277,12 @@ sf <- rstan::sampling(sm, data = data, chains = 4, seed = 1)
 model pointer; after `readRDS()`, rebuild the model and reattach it with
 `as_stanfit(saved, model = m)` if you need live density or transform methods.
 
+When writing parity tests comparing `rstan::log_prob()` against `rstan` or
+`cmdstanr`, compare `log_prob()` up to an additive constant for models using
+`~` (while comparing `grad_log_prob()` directly), and check an
+arbitrary-precision reference if an extreme tail value disagrees — see
+[Comparing `lp__` & accuracy against CmdStan](../docs/lp-constant.md).
+
 ## API reference
 
 ```r
