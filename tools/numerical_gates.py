@@ -237,6 +237,13 @@ EXCEPTIONS: dict[str, ModelException] = {
         hp_diagnosis="Cholesky pivot 1.8e-12; reference converged",
     ),
     "sw_gp": ModelException(
+        bench_gate=Gate(ILL_CONDITIONED_GATE, lp_only=False, reason=(
+            "cholesky_decompose of a jittered exp-quad covariance whose smallest pivot is 1.1e-12: "
+            "factoring with Accelerate dpotrf instead of Eigen LLT shifts d/d(lscale) by up to "
+            "2.31e-7 across the 10 benchmark points while lp agrees to 2.77e-14 (moving the GP "
+            "covariates by 1 ULP on arm64 moves the latent-GP gradients by up to 1.9e-7, and "
+            "against a 60-digit mpmath reference both CmdStan and stanli carry ~3e-9 to 2e-8 "
+            "gradient error)")),
         ill_conditioned=(
             "cholesky_decompose of a jittered exp-quad covariance whose "
             "smallest pivot is 1.1e-12"),

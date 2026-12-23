@@ -27,6 +27,10 @@
   "cause": "mir: indistinguishable overloads of foo",
   "status": "unsupported"
  },
+ "code-gen/cpp-reserved-words.stan": {
+  "cause": "complex numbers are not supported yet (in variable delete)",
+  "status": "unsupported"
+ },
  "code-gen/expressions/ternary_if.stan": {
   "cause": "complex numbers are not supported yet (in variable zp)",
   "status": "unsupported"
@@ -81,6 +85,10 @@
  },
  "code-gen/return-position-types.stan": {
   "cause": "complex numbers are not supported yet (in variable z2)",
+  "status": "unsupported"
+ },
+ "compiler-optimizations/autovectorizer/trip_count_outer_bounds_written_inner_widens.stan": {
+  "cause": "log_prob cannot be compiled: a range index with runtime bounds: #14(i, N)",
   "status": "unsupported"
  },
  "compiler-optimizations/dce-fail.stan": {

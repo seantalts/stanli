@@ -18762,6 +18762,236 @@ void test_merge_check_loops_keeps_proved_domains() {
   }
 }
 
+void test_wave4b_linalg_rewrites() {
+  using namespace stanli;
+  using namespace stanli::ir;
+
+  // 1. multi_normal_cholesky_lpdf(y | mu, s * L_data) rewrite: valid & edge
+  // cases.
+  for (bool propto : {false, true}) {
+    auto build = [&](bool run_opt, const std::vector<double>& L_vals, int n) {
+      Prog p;
+      Builder b(p.m);
+      p.fn = b.begin_function(FunctionRole::LogProb);
+      ValueId y = b.param(Type::vec(n), 0);
+      ValueId mu = b.param(Type::vec(n), n);
+      ValueId s = b.param(Type::scalar(), 2 * n);
+      const uint32_t l_at = static_cast<uint32_t>(p.m.pool.size());
+      p.m.pool.insert(p.m.pool.end(), L_vals.begin(), L_vals.end());
+      Type lt = Type::mat(n, n);
+      lt.flags = kData;
+      ValueId L_data = b.emit1(OpKind::Const, 0, {}, lt, l_at);
+      KernelSite mul_ks;
+      expect_true("wave4b bind OP_MUL",
+                  bind_kernel_site(OP_MUL, 0, {1, (int64_t)n * n},
+                                   (int64_t)n * n, {}, nullptr, &mul_ks));
+      const uint32_t mul_idx = static_cast<uint32_t>(p.m.sites.size());
+      p.m.sites.push_back(std::move(mul_ks));
+      ValueId L_mul = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                              {s, L_data}, Type::mat(n, n), mul_idx);
+      std::vector<int32_t> idata;
+      append_vectorized_layout(idata, n, {1, 1}, 0);
+      const DensityMode dm{7u, false, propto};
+      KernelSite mnc_ks;
+      expect_true(
+          "wave4b bind OP_MULTI_NORMAL_CHOL_LPDF",
+          bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, dm.byte(),
+                           {n, n, (int64_t)n * n}, 1, idata, nullptr, &mnc_ks));
+      const uint32_t mnc_idx = static_cast<uint32_t>(p.m.sites.size());
+      p.m.sites.push_back(std::move(mnc_ks));
+      ValueId lp =
+          b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                  {y, mu, L_mul}, Type::scalar(), mnc_idx, 0, kMayThrow);
+      b.emit(OpKind::TargetAdd, 0, {lp}, {});
+
+      if (run_opt) {
+        PassOptions opt;
+        run_stanlir_passes(p.m, p.fn, opt);
+      }
+      assert_function_valid(p.m, FuncId{p.fn}, IrStage::High, "wave4b mnc");
+      return p;
+    };
+
+    const int n = 3;
+    const std::vector<double> L_good = {1.5, 0.2, -0.1, 0.0, 0.8,
+                                        0.3, 0.0, 0.0,  1.2};
+    const std::vector<double> y0 = {0.5, -1.2, 0.7};
+    const std::vector<double> mu0 = {0.1, 0.2, -0.3};
+    const Prog p0 = build(false, L_good, n);
+    const Prog p1 = build(true, L_good, n);
+    expect_true("wave4b mnc inserted guard If",
+                find_op(p1, OpKind::If).has_value());
+
+    // Valid s > 0: matches value & gradients tightly (VM + JIT).
+    {
+      std::vector<double> th = y0;
+      th.insert(th.end(), mu0.begin(), mu0.end());
+      th.push_back(2.3);
+      check_parity("wave4b mnc valid", p0, p1, {th}, 1e-11, /*native=*/true);
+    }
+    // Cancellation regression: large nearly-equal y and mu must subtract before
+    // scaling so residuals do not lose precision.
+    {
+      std::vector<double> th = {1e16 + 2.0, 1e16 - 1.0, 1e16 + 3.0, 1e16,
+                                1e16,       1e16,       3.0};
+      check_parity("wave4b mnc cancellation", p0, p1, {th}, 1e-11,
+                   /*native=*/true);
+    }
+    // Edge s values (-1, 0, Inf, NaN, 1e-200) match fallback behavior.
+    for (double bad_s : {-1.0, 0.0, std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN(), 1e-200}) {
+      std::vector<double> th = y0;
+      th.insert(th.end(), mu0.begin(), mu0.end());
+      th.push_back(bad_s);
+      auto c0 = compile(p0, false), c1 = compile(p1, false);
+      auto o0 = evaluate(*c0, th), o1 = evaluate(*c1, th);
+      expect_true("wave4b mnc bad_s throw parity", o0.threw == o1.threw);
+      if (!o0.threw) {
+        if (std::isnan(o0.lp))
+          expect_true("wave4b mnc bad_s nan", std::isnan(o1.lp));
+        else
+          expect_true("wave4b mnc bad_s eq", o0.lp == o1.lp);
+      }
+    }
+    // y = NaN and mu = Inf must both throw identically.
+    for (bool test_y : {true, false}) {
+      std::vector<double> th = y0;
+      th.insert(th.end(), mu0.begin(), mu0.end());
+      th.push_back(1.5);
+      th[test_y ? 1 : (size_t)n + 1] =
+          test_y ? std::numeric_limits<double>::quiet_NaN()
+                 : std::numeric_limits<double>::infinity();
+      auto c0 = compile(p0, false), c1 = compile(p1, false);
+      auto o0 = evaluate(*c0, th), o1 = evaluate(*c1, th);
+      expect_true("wave4b mnc domain error parity", o0.threw && o1.threw);
+    }
+    // Reverse-mode overflow regression: extreme L_data/s/y must fall back to
+    // keep finite scale gradient (e.g. L=1e-100, s=1e100, y=1e150, mu=0).
+    {
+      const Prog pe0 = build(false, {1e-100}, 1);
+      const Prog pe1 = build(true, {1e-100}, 1);
+      check_parity("wave4b mnc extreme grad", pe0, pe1, {{1e150, 0.0, 1e100}},
+                   0.0, /*native=*/true);
+    }
+    // Non-positive diagonal L_data must NOT be rewritten.
+    {
+      const std::vector<double> L_bad = {1.0, 0.0, 0.0, -1.0};
+      const Prog pb = build(true, L_bad, 2);
+      expect_true("wave4b mnc negative-diag L skipped",
+                  !find_op(pb, OpKind::If).has_value());
+    }
+  }
+
+  // 2. binomial_lpmf(y, N, inv_logit(eta)) rewrite: finite & +-Inf/NaN parity.
+  {
+    auto build = [&](bool run_opt, const std::vector<int32_t>& y_vals,
+                     const std::vector<int32_t>& N_vals) {
+      const int n = static_cast<int>(y_vals.size());
+      Prog p;
+      Builder b(p.m);
+      p.fn = b.begin_function(FunctionRole::LogProb);
+      ValueId eta = b.param(Type::vec(n), 0);
+      KernelSite inv_ks;
+      expect_true("wave4b bind OP_INV_LOGIT",
+                  bind_kernel_site(OP_INV_LOGIT, kUnaryScalarExact, {n}, n, {},
+                                   nullptr, &inv_ks));
+      const uint32_t inv_idx = static_cast<uint32_t>(p.m.sites.size());
+      p.m.sites.push_back(std::move(inv_ks));
+      ValueId prob = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                             {eta}, Type::vec(n), inv_idx);
+      std::vector<int32_t> idata;
+      append_int_group(idata, y_vals.data(), (int64_t)y_vals.size());
+      append_int_group(idata, N_vals.data(), (int64_t)N_vals.size());
+      idata.push_back(0);
+      KernelSite bin_ks;
+      expect_true("wave4b bind OP_BINOMIAL_LPMF",
+                  bind_kernel_site(OP_BINOMIAL_LPMF, 1u, {n}, 1, idata, nullptr,
+                                   &bin_ks));
+      const uint32_t bin_idx = static_cast<uint32_t>(p.m.sites.size());
+      p.m.sites.push_back(std::move(bin_ks));
+      ValueId lp = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                           {prob}, Type::scalar(), bin_idx, 0, kMayThrow);
+      b.emit(OpKind::TargetAdd, 0, {lp}, {});
+
+      if (run_opt) {
+        PassOptions opt;
+        run_stanlir_passes(p.m, p.fn, opt);
+      }
+      assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                            "wave4b binomial");
+      bool has_logit = false;
+      for (const KernelSite& s : p.m.sites)
+        if (s.opcode == OP_BINOMIAL_LOGIT_LPMF) has_logit = true;
+      if (run_opt) {
+        if (n >= 32)
+          expect_true("wave4b binomial rewritten to logit", has_logit);
+        else
+          expect_true("wave4b small binomial skipped", !has_logit);
+      }
+      return p;
+    };
+
+    // Small vectors (n < 32) stay unrewritten to avoid guard/branch overhead.
+    {
+      const Prog ps = build(true, {0, 3, 5}, {5, 5, 5});
+      (void)ps;
+    }
+
+    constexpr int kN = 32;
+    std::vector<int32_t> yv(kN), Nv(kN, 5);
+    for (int i = 0; i < kN; ++i)
+      yv[i] = (i % 3 == 0) ? 0 : (i % 3 == 1 ? 3 : 5);
+    const Prog p0 = build(false, yv, Nv);
+    const Prog p1 = build(true, yv, Nv);
+
+    // Finite eta: tight match on lp and gradient (VM + JIT).
+    std::vector<double> fin_eta(kN);
+    for (int i = 0; i < kN; ++i)
+      fin_eta[i] = (i % 3 == 0) ? -1.2 : (i % 3 == 1 ? 0.3 : 1.7);
+    check_parity("wave4b binomial finite", p0, p1, {fin_eta}, 1e-12,
+                 /*native=*/true);
+
+    // Boundary check at |eta| == 12 (guarded fast path agrees to ~1e-12) and
+    // outside |eta| > 12 (falls back to exact binomial_lpmf).
+    std::vector<double> bnd_eta(kN, 12.0);
+    bnd_eta[0] = -12.0;
+    check_parity("wave4b binomial bound 12", p0, p1, {bnd_eta}, 1e-10,
+                 /*native=*/true);
+    for (double ext_v :
+         {std::numeric_limits<double>::infinity(),
+          -std::numeric_limits<double>::infinity(), 35.0, 40.0, -40.0}) {
+      std::vector<double> eta(kN, ext_v);
+      auto c0 = compile(p0, false), c1 = compile(p1, false);
+      auto o0 = evaluate(*c0, eta), o1 = evaluate(*c1, eta);
+      expect_true("wave4b binomial extreme no throw", !o0.threw && !o1.threw);
+      expect_true("wave4b binomial extreme lp parity", o0.lp == o1.lp);
+      for (size_t i = 0; i < o0.grad.size(); ++i)
+        expect_true("wave4b binomial extreme grad parity",
+                    std::isnan(o0.grad[i]) ? std::isnan(o1.grad[i])
+                                           : (o0.grad[i] == o1.grad[i]));
+    }
+    // NaN must throw identically.
+    {
+      std::vector<double> eta(kN, 0.0);
+      eta[1] = std::numeric_limits<double>::quiet_NaN();
+      auto c0 = compile(p0, false), c1 = compile(p1, false);
+      auto o0 = evaluate(*c0, eta), o1 = evaluate(*c1, eta);
+      expect_true("wave4b binomial nan throws", o0.threw && o1.threw);
+    }
+    // Out-of-range y must throw identically.
+    {
+      std::vector<int32_t> bad_y(kN, 2), bad_N(kN, 5);
+      bad_y[0] = 6;
+      const Prog pb0 = build(false, bad_y, bad_N);
+      const Prog pb1 = build(true, bad_y, bad_N);
+      std::vector<double> z(kN, 0.0);
+      auto c0 = compile(pb0, false), c1 = compile(pb1, false);
+      auto o0 = evaluate(*c0, z), o1 = evaluate(*c1, z);
+      expect_true("wave4b binomial oob count throws", o0.threw && o1.threw);
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -18897,6 +19127,7 @@ int main() {
       {"seq_insert_lse_guards", test_seq_insert_lse_guards},
       {"adj_read_alias_snapshot", test_adj_read_alias_snapshot},
       {"adj_zero_range_jit_parity", test_adj_zero_range_jit_parity},
+      {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

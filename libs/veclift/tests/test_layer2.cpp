@@ -711,6 +711,55 @@ void test_blas() {
     }
   }
 
+  // thin-right left trmm (n = 2, 3, all lower/trans/unit combos, incl. m >
+  // kBase)
+  for (int64_t m : {8, 15, 32, 101}) {
+    for (int64_t n : {2, 3}) {
+      CHECK(veclift::blas::use_trmm(m, n));
+      for (bool lower : {false, true}) {
+        for (bool trans : {false, true}) {
+          for (bool unit : {false, true}) {
+            std::vector<double> a(static_cast<size_t>(m * m), 0.0);
+            for (int64_t j = 0; j < m; ++j) {
+              a[static_cast<size_t>(j + j * m)] =
+                  unit ? 777.0 : (1.5 + 0.02 * j);
+              for (int64_t i = 0; i < m; ++i) {
+                if (lower && i > j)
+                  a[static_cast<size_t>(i + j * m)] =
+                      0.03 * std::sin(0.17 * (i + j));
+                else if (!lower && i < j)
+                  a[static_cast<size_t>(i + j * m)] =
+                      0.03 * std::sin(0.17 * (i + j));
+              }
+            }
+            std::vector<double> b0(static_cast<size_t>(m * n));
+            for (int64_t i = 0; i < m * n; ++i)
+              b0[static_cast<size_t>(i)] = std::sin(0.19 * i);
+            for (double alpha : {1.0, 1.5}) {
+              std::vector<double> b = b0;
+              CHECK(veclift::blas::trmm(true, lower, trans, unit, m, n, alpha,
+                                        a.data(), m, b.data(), m));
+              CHECK(veclift::blas::trsm(true, lower, trans, unit, m, n,
+                                        1.0 / alpha, a.data(), m, b.data(), m));
+              for (int64_t i = 0; i < m * n; ++i)
+                CHECK_NEAR(b[static_cast<size_t>(i)],
+                           b0[static_cast<size_t>(i)], 1e-10);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Deferring alpha prevents spurious overflow when A shrinks large B.
+  {
+    double a[64] = {}, b[16];
+    for (int64_t i = 0; i < 8; ++i) a[i + 8 * i] = 0.5;
+    for (double& v : b) v = 1.5e308;
+    CHECK(veclift::blas::trmm(true, true, false, false, 8, 2, 1.5, a, 8, b, 8));
+    for (double v : b) CHECK_NEAR(v, 1.125e308, 1e295);
+  }
+
   // ormqr matches orgqr (all 4 left/trans combinations, multi-block k=45)
   {
     const int64_t m = 53, k = 45, n = 17;

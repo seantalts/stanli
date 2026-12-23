@@ -1214,6 +1214,142 @@ void portable_fallback_agrees() {
     p_close("ormqr_or_portable left T value", Ct, (Q.transpose() * C0).eval(),
             1e-12);
   }
+  // getrf / getrs (portable and *_or_portable): square, rectangular, aliasing,
+  // singular, zero, and NaN.
+  {
+    for (int64_t n : {1, 4, 8, 24, 48}) {
+      const Mat A = p_seed(n, n, 2.1) + Mat::Identity(n, n) * double(n);
+      const Mat B = p_seed(n, 3, 2.2);
+      const Eigen::PartialPivLU<Mat> lu_ref(A);
+      const Mat want_n = lu_ref.solve(B);
+      const Mat want_t = lu_ref.transpose().solve(B);
+
+      Mat lu_p = A;
+      std::vector<int64_t> piv_p(static_cast<size_t>(n));
+      expect_true(
+          "portable::getrf square n=" + std::to_string(n),
+          dense_blas::portable::getrf(n, n, lu_p.data(), n, piv_p.data()) == 0);
+      Mat x_pn = B;
+      dense_blas::portable::getrs(false, n, 3, lu_p.data(), n, piv_p.data(),
+                                  x_pn.data(), n);
+      p_close("portable::getrs N n=" + std::to_string(n), x_pn, want_n, 1e-12);
+      Mat x_pt = B;
+      dense_blas::portable::getrs(true, n, 3, lu_p.data(), n, piv_p.data(),
+                                  x_pt.data(), n);
+      p_close("portable::getrs T n=" + std::to_string(n), x_pt, want_t, 1e-12);
+
+      Mat lu_o = A;
+      std::vector<int64_t> piv_o(static_cast<size_t>(n));
+      expect_true("getrf_or_portable square n=" + std::to_string(n),
+                  dense_blas::getrf_or_portable(n, n, lu_o.data(), n,
+                                                piv_o.data()) == 0);
+      Mat x_on = B;
+      dense_blas::getrs_or_portable(false, n, 3, lu_o.data(), n, piv_o.data(),
+                                    x_on.data(), n);
+      p_close("getrs_or_portable N n=" + std::to_string(n), x_on, want_n,
+              1e-12);
+      Mat x_ot = B;
+      dense_blas::getrs_or_portable(true, n, 3, lu_o.data(), n, piv_o.data(),
+                                    x_ot.data(), n);
+      p_close("getrs_or_portable T n=" + std::to_string(n), x_ot, want_t,
+              1e-12);
+    }
+    // Rectangular getrf (m > n and m < n) matches P * A = L * U.
+    for (auto [m, n] : {std::pair<int64_t, int64_t>{9, 5}, {5, 9}}) {
+      const Mat A = p_seed(m, n, 2.3);
+      Mat lu = A;
+      const int64_t p = std::min(m, n);
+      std::vector<int64_t> piv(static_cast<size_t>(p));
+      expect_true(
+          "portable::getrf rect",
+          dense_blas::portable::getrf(m, n, lu.data(), m, piv.data()) == 0);
+      Mat L = Mat::Identity(m, p);
+      for (int64_t j = 0; j < p; ++j)
+        for (int64_t i = j + 1; i < m; ++i) L(i, j) = lu(i, j);
+      Mat U = Mat::Zero(p, n);
+      for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i <= std::min(j, p - 1); ++i) U(i, j) = lu(i, j);
+      Mat PA = A;
+      for (int64_t k = 0; k < p; ++k)
+        if (piv[k] != k) PA.row(k).swap(PA.row(piv[k]));
+      p_close("portable::getrf rect PA=LU", (L * U).eval(), PA, 1e-12);
+    }
+    // Singular / zero / NaN getrf and IEEE 0/0 in portable::getrs.
+    {
+      Mat Z = Mat::Zero(3, 3);
+      int64_t piv[3] = {};
+      expect_true("portable::getrf zero info>0",
+                  dense_blas::portable::getrf(3, 3, Z.data(), 3, piv) == 1);
+      Mat rhs = Mat::Zero(3, 1);
+      dense_blas::portable::getrs(false, 3, 1, Z.data(), 3, piv, rhs.data(), 3);
+      expect_true("portable::getrs 0/0 -> NaN", std::isnan(rhs(2, 0)));
+
+      Mat S = Mat::Identity(3, 3);
+      S(1, 1) = 0.0;
+      expect_true("portable::getrf singular info==2",
+                  dense_blas::portable::getrf(3, 3, S.data(), 3, piv) == 2);
+
+      Mat N = Mat::Identity(3, 3);
+      N(1, 0) = std::numeric_limits<double>::quiet_NaN();
+      dense_blas::portable::getrf(3, 3, N.data(), 3, piv);
+      expect_true("portable::getrf NaN propagates",
+                  std::isnan(N(1, 0)) || std::isnan(N(2, 2)));
+
+      // Zero pivot with +inf off-diagonal must still apply trailing update so
+      // 0 * inf -> NaN propagates (matching Eigen's PartialPivLU).
+      Mat ZI(2, 2);
+      ZI << 0.0, std::numeric_limits<double>::infinity(), 0.0, 1.0;
+      int64_t piv2[2] = {};
+      expect_true("portable::getrf zero+inf info==1",
+                  dense_blas::portable::getrf(2, 2, ZI.data(), 2, piv2) == 1);
+      Mat rhs2 = Mat::Zero(2, 1);
+      dense_blas::portable::getrs(false, 2, 1, ZI.data(), 2, piv2, rhs2.data(),
+                                  2);
+      expect_true("portable::getrf zero+inf propagates NaN",
+                  std::isnan(rhs2(0, 0)) && std::isnan(rhs2(1, 0)));
+    }
+  }
+  // geqrf (portable and *_or_portable): square, rectangular, zero, NaN, and
+  // orthogonality with ormqr.
+  {
+    for (auto [m, n] :
+         {std::pair<int64_t, int64_t>{5, 5}, {9, 5}, {5, 9}, {12, 8}}) {
+      const Mat A = p_seed(m, n, 2.5);
+      const int64_t k = std::min(m, n);
+      Mat qr = A;
+      std::vector<double> tau(static_cast<size_t>(k));
+      expect_true(
+          "geqrf_or_portable ok",
+          dense_blas::geqrf_or_portable(m, n, qr.data(), m, tau.data()) == 0);
+      // Reconstruct R and apply Q^T * A via ormqr; must equal R.
+      Mat QtA = A;
+      expect_true("geqrf+ormqr Q^T A", dense_blas::ormqr_or_portable(
+                                           true, true, m, n, k, qr.data(), m,
+                                           tau.data(), QtA.data(), m) == 0);
+      Mat R = Mat::Zero(m, n);
+      for (int64_t j = 0; j < n; ++j)
+        for (int64_t i = 0; i <= std::min(j, k - 1); ++i) R(i, j) = qr(i, j);
+      p_close("geqrf+ormqr Q^T A == R", QtA, R, 1e-12);
+    }
+    // Zero matrix: tau == 0 and Q == I.
+    {
+      Mat Z = Mat::Zero(4, 3);
+      double tau[3] = {1.0, 1.0, 1.0};
+      expect_true("portable::geqrf zero",
+                  dense_blas::portable::geqrf(4, 3, Z.data(), 4, tau) == 0);
+      expect_true("portable::geqrf zero tau==0",
+                  tau[0] == 0.0 && tau[1] == 0.0 && tau[2] == 0.0);
+    }
+    // NaN matrix propagates NaN.
+    {
+      Mat N = p_seed(4, 4, 2.6);
+      N(2, 1) = std::numeric_limits<double>::quiet_NaN();
+      double tau[4] = {};
+      dense_blas::portable::geqrf(4, 4, N.data(), 4, tau);
+      expect_true("portable::geqrf NaN propagates",
+                  std::isnan(N(1, 1)) || std::isnan(N(2, 1)));
+    }
+  }
   // Portable aliasing safety (gemm C==A with beta==0, gemv y==x, ger x==A[:,0])
   {
     const int64_t d = 9;

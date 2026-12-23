@@ -81,6 +81,7 @@ let internal_name : Expr.Typed.t Internal_fun.t -> string = function
   | FnMakeArray -> "FnMakeArray"
   | FnMakeTuple -> "FnMakeTuple"
   | FnMakeRowVec -> "FnMakeRowVec"
+  | FnInf -> "FnInf"
   | FnNegInf -> "FnNegInf"
   | FnReadData -> "FnReadData"
   | FnReadDeserializer -> "FnReadDeserializer"
@@ -104,7 +105,7 @@ let internal_has_payload : Expr.Typed.t Internal_fun.t -> bool = function
   | Internal_fun.FnReadParam _ | FnWriteParam _ | FnCheck _
    |FnReadWriteEventsOpenCL _ | FnReturnSoA _ ->
       true
-  | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
+  | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnInf | FnNegInf
    |FnReadData | FnReadDeserializer | FnValidateSize | FnValidateSizePositive
    |FnValidateSizeUnitVector | FnPrint | FnReject | FnFatalError
    |FnResizeToMatch | FnNaN | FnDeepCopy | FnToRef ->
@@ -809,7 +810,7 @@ let write_nr_fun_app w env kind args =
           add_u8 w Portable_mir_tags.stmt_payload_write_param;
           add_optional (fun b tr -> write_transform b env tr) w unconstrain_opt;
           write_expr w env var
-      | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnNegInf
+      | FnLength | FnMakeArray | FnMakeTuple | FnMakeRowVec | FnInf | FnNegInf
        |FnReadData | FnReadDeserializer | FnReadParam _ | FnValidateSize
        |FnValidateSizePositive | FnValidateSizeUnitVector | FnPrint | FnReject
        |FnFatalError | FnResizeToMatch | FnNaN | FnDeepCopy
@@ -828,7 +829,7 @@ let splittable_tuple_decl (stmt : Stmt.Located.t) =
   match stmt.pattern with
   | Stmt.Pattern.Decl {decl_type; initialize; _} -> (
       match (flat_decl_components decl_type, initialize) with
-      | Some components, (Uninit | Unfilled | Default) -> Some (components, None)
+      | Some components, (Uninit | Default) -> Some (components, None)
       | Some components, Assign expr ->
           Option.map (tuple_call_parts expr) ~f:(fun parts ->
               (components, Some (expr, parts)))
@@ -908,7 +909,7 @@ and write_stmt w (env : env) (stmt : Stmt.Located.t) : env * int =
         | Assign expr ->
             let read_transform, read_dims = read_param_fields expr in
             (Some expr, read_transform, read_dims)
-        | Uninit | Unfilled | Default -> (None, None, []) in
+        | Uninit | Default -> (None, None, []) in
       write_decl_stmt w env ~decl_id ~decl_type
         ~data_only:(is_data_only decl_adtype) ~init ~read_transform ~read_dims;
       (String.Map.remove decl_id env, 1)

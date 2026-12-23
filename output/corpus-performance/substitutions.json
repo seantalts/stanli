@@ -1,26 +1,25 @@
 {
-  "primary_run_id": "ec2bd0340bf6417c",
+  "primary_run_id": "9730c3b5829f6a4e",
   "max_load": 6.0,
   "reruns": [
-    "5bcb60d3b536aa77",
-    "4630d3c13c227a3c"
+    "de7c14555055b177",
+    "8f9ba2f6c86a8295"
   ],
   "models": {
-    "arma11": "4630d3c13c227a3c",
-    "ch09_m9_2": "5bcb60d3b536aa77",
-    "irt_2pl": "5bcb60d3b536aa77",
-    "kidscore_interaction": "5bcb60d3b536aa77",
-    "kidscore_interaction_c": "5bcb60d3b536aa77",
-    "kidscore_interaction_c2": "5bcb60d3b536aa77",
-    "kidscore_interaction_z": "5bcb60d3b536aa77",
-    "kidscore_mom_work": "5bcb60d3b536aa77",
-    "kidscore_momhs": "5bcb60d3b536aa77",
-    "kidscore_momhsiq": "5bcb60d3b536aa77",
-    "logearn_height": "5bcb60d3b536aa77",
-    "nes": "5bcb60d3b536aa77",
-    "nes_logit_model": "5bcb60d3b536aa77",
-    "nn_rbm1bJ10": "5bcb60d3b536aa77",
-    "nn_rbm1bJ100": "5bcb60d3b536aa77"
+    "arma11": "8f9ba2f6c86a8295",
+    "ch09_m9_2": "de7c14555055b177",
+    "examplemodels_stochvol_optimized": "de7c14555055b177",
+    "gp_pois_regr": "de7c14555055b177",
+    "gp_regr": "de7c14555055b177",
+    "gpcm_latent_reg_irt": "de7c14555055b177",
+    "grsm_latent_reg_irt": "de7c14555055b177",
+    "hbayesdm_dd_hyperbolic": "de7c14555055b177",
+    "kilpisjarvi": "de7c14555055b177",
+    "kronecker_gp": "de7c14555055b177",
+    "ldaK2": "de7c14555055b177",
+    "ldaK5": "de7c14555055b177",
+    "log10earn_height": "8f9ba2f6c86a8295",
+    "logearn_height": "de7c14555055b177"
   },
   "still_loaded": [
     "arma11"

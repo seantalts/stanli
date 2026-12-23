@@ -9,6 +9,7 @@
 //
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/bound_transform.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -918,17 +919,21 @@ void cholesky_corr_free_bwd(const double* x, const double* seed, int64_t K,
 void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
                          double* y_adj, ScratchArena* arena) {
   if (K <= 0) return;
-  Eigen::Map<const Eigen::MatrixXd> Y(y, K, K);
-  Eigen::LLT<Eigen::MatrixXd> llt(Y);
-  const Eigen::MatrixXd L = llt.matrixL();
-  // Row-major working adjoint matching unblocked_cholesky_lambda.
   ScratchMark scratch(arena);
+  double* L = scratch.arena()->alloc<double>(static_cast<size_t>(K * K));
+  for (int64_t j = 0; j < K; ++j) {
+    for (int64_t i = 0; i < j; ++i) L[i + j * K] = 0.0;
+    for (int64_t i = j; i < K; ++i) L[i + j * K] = y[i + j * K];
+  }
+  dense_blas::potrf_lower_or_portable(K, L, K);
+  const auto l_at = [L, K](int64_t i, int64_t j) { return L[i + j * K]; };
+  // Row-major working adjoint matching unblocked_cholesky_lambda.
   double* adjL =
       scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   int64_t pos = 0;
   for (int64_t m = 0; m < K; ++m) {
     for (int64_t j = 0; j < m; ++j) adjL[m * K + j] = 0.0 + seed[pos++];
-    adjL[m * K + m] = (0.0 + seed[pos++]) / L(m, m);
+    adjL[m * K + m] = (0.0 + seed[pos++]) / l_at(m, m);
   }
   double* adjY =
       scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
@@ -938,15 +943,15 @@ void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
       if (g == 0.0) continue;
       double a_ij;
       if (i == j) {
-        a_ij = 0.5 * g / L(i, j);
+        a_ij = 0.5 * g / l_at(i, j);
       } else {
-        a_ij = g / L(j, j);
-        adjL[j * K + j] -= g * L(i, j) / L(j, j);
+        a_ij = g / l_at(j, j);
+        adjL[j * K + j] -= g * l_at(i, j) / l_at(j, j);
       }
       adjY[j * K + i] = a_ij;
       for (int64_t k = j - 1; k >= 0; --k) {
-        adjL[i * K + k] -= a_ij * L(j, k);
-        adjL[j * K + k] -= a_ij * L(i, k);
+        adjL[i * K + k] -= a_ij * l_at(j, k);
+        adjL[j * K + k] -= a_ij * l_at(i, k);
       }
     }
   }

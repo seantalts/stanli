@@ -115,6 +115,7 @@ class NumericalGatesRegistryTest(unittest.TestCase):
                 "cm_ddm": (1.6e-4, True),
                 "nn_rbm1bJ100": (1e-8, False),
                 "epinow2_estimate_secondary": (2e-7, False),
+                "sw_gp": (1.5e-6, False),
             },
         )
         self.assertEqual(

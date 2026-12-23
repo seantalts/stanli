@@ -2,6 +2,7 @@
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
 #include <stanli/block_spans.hpp>
+#include <stanli/short_lse.hpp>
 
 #include "matrix_fns_impl.hpp"
 
@@ -638,9 +639,11 @@ void clglm_design_partials(const double* e, const double* inv_sum,
 void clglm_check_outcomes(const int* y, bool scalar_y, int64_t rows,
                           int64_t classes) {
   const int64_t n_y = scalar_y ? 1 : rows;
-  bool y_ok = true;
-  for (int64_t i = 0; i < n_y; ++i) y_ok = y_ok && y[i] >= 1 && y[i] <= classes;
-  if (__builtin_expect(!y_ok, 0)) {
+  const unsigned c_u = classes > 0 ? static_cast<unsigned>(classes) : 0u;
+  unsigned bad = 0;
+  for (int64_t i = 0; i < n_y; ++i)
+    bad |= static_cast<unsigned>(static_cast<unsigned>(y[i]) - 1u >= c_u);
+  if (__builtin_expect(bad != 0, 0)) {
     Eigen::ArrayXi outcome(n_y);
     for (int64_t i = 0; i < n_y; ++i) outcome(i) = y[i];
     stan::math::check_bounded("categorical_logit_glm_lpmf",
@@ -765,6 +768,417 @@ struct ClglmRows {
   return {exp_lin.data(), inv_sum.data()};
 }
 
+// Zero-heap tiled stack fast path for categorical_logit_glm when 2 <= classes
+// <= 8 (cols == 1 specialized with compile-time K). Uses lse_exp_lanes and
+// log_normal (both <= 1 ULP, branch-free, vectorizable) and fuses logits,
+// log-sum-exp, and gradient accumulation per 64-row tile with no Eigen
+// temporaries or ScratchMark allocations. Returns false to fall back to
+// clglm_rows_compensated on any non-finite input/logit/row_lp or when
+// beta(c, k) - beta(c, y) could overflow.
+template <int K, bool ScalarY>
+[[gnu::noinline]] bool clglm_rows_small_k_c1(
+    const double* __restrict x, const double* __restrict alpha,
+    const double* __restrict beta, const int* __restrict y_data, int64_t rows,
+    unsigned active_mask, bool need_grad, double* __restrict dx,
+    double* __restrict dalpha, double* __restrict dbeta, double& logp_out) {
+  double a[K], b[K];
+  double b_min = beta[0], b_max = beta[0];
+  bool ab_ok = true;
+  for (int k = 0; k < K; ++k) {
+    a[k] = alpha[k];
+    b[k] = beta[k];
+    ab_ok = ab_ok && std::isfinite(a[k]) && std::isfinite(b[k]);
+    if (b[k] < b_min) b_min = b[k];
+    if (b[k] > b_max) b_max = b[k];
+  }
+  if (__builtin_expect(
+          !ab_ok || ((active_mask & 1u) && !std::isfinite(b_max - b_min)), 0))
+    return false;
+  constexpr int64_t kTile = 64;
+  alignas(64) double inv_sum[kTile];
+  alignas(64) double sel_d[kTile];
+  alignas(64) double row_lp[kTile];
+  double da[K]{};
+  double db[K]{};
+  double logp_sum = 0.0;
+  double logp_err = 0.0;
+  const int c0 = ScalarY ? (y_data[0] - 1) : 0;
+  const bool want_dx = need_grad && (active_mask & 1u);
+  const bool want_da = need_grad && (active_mask & 2u);
+  const bool want_db = need_grad && (active_mask & 4u);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  float64x2_t av[K], bv[K], dav[K], dbv[K];
+  const float64x2_t zero_v = vdupq_n_f64(0.0);
+  const float64x2_t one_v = vdupq_n_f64(1.0);
+  for (int k = 0; k < K; ++k) {
+    av[k] = vdupq_n_f64(a[k]);
+    bv[k] = vdupq_n_f64(b[k]);
+    dav[k] = zero_v;
+    dbv[k] = zero_v;
+  }
+#endif
+  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
+    const int64_t m = std::min<int64_t>(rows - r0, kTile);
+    const double* __restrict xt = x + r0;
+    double* __restrict dxt = want_dx ? (dx + r0) : nullptr;
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+    for (; j + 2 <= m; j += 2) {
+      const float64x2_t xj = vld1q_f64(xt + j);
+      float64x2_t lk[K];
+      for (int k = 0; k < K; ++k) {
+        lk[k] = vaddq_f64(vmulq_f64(xj, bv[k]), av[k]);
+        all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(lk[k], lk[k]), zero_v));
+      }
+      float64x2_t mx = lk[0];
+      for (int k = 1; k < K; ++k)
+        mx = vbslq_f64(vcgtq_f64(lk[k], mx), lk[k], mx);
+      float64x2_t dk[K], ek[K];
+      for (int k = 0; k < K; ++k) {
+        dk[k] = vsubq_f64(lk[k], mx);
+        ek[k] = ir::lse_exp_f64x2_checked(dk[k], all_ok);
+      }
+      float64x2_t sum = ek[0];
+      for (int k = 1; k < K; ++k) sum = vaddq_f64(sum, ek[k]);
+      const float64x2_t inv_s = vdivq_f64(one_v, sum);
+      vst1q_f64(inv_sum + j, inv_s);
+      if (ScalarY) {
+        vst1q_f64(sel_d + j, dk[c0]);
+      } else {
+        const uint64x2_t yv = {static_cast<uint64_t>(y_data[r0 + j] - 1),
+                               static_cast<uint64_t>(y_data[r0 + j + 1] - 1)};
+        float64x2_t sel = dk[0];
+        for (int k = 1; k < K; ++k)
+          sel = vbslq_f64(vceqq_u64(yv, vdupq_n_u64(static_cast<uint64_t>(k))),
+                          dk[k], sel);
+        vst1q_f64(sel_d + j, sel);
+      }
+      if (need_grad) {
+        float64x2_t pk[K];
+        for (int k = 0; k < K; ++k) pk[k] = vmulq_f64(ek[k], inv_s);
+        if (want_da)
+          for (int k = 0; k < K; ++k) dav[k] = vsubq_f64(dav[k], pk[k]);
+        if (want_db)
+          for (int k = 0; k < K; ++k)
+            dbv[k] = vsubq_f64(dbv[k], vmulq_f64(xj, pk[k]));
+        if (want_dx) {
+          float64x2_t by = bv[ScalarY ? c0 : 0];
+          if (!ScalarY) {
+            const uint64x2_t yv = {
+                static_cast<uint64_t>(y_data[r0 + j] - 1),
+                static_cast<uint64_t>(y_data[r0 + j + 1] - 1)};
+            for (int k = 1; k < K; ++k)
+              by = vbslq_f64(
+                  vceqq_u64(yv, vdupq_n_u64(static_cast<uint64_t>(k))), bv[k],
+                  by);
+          }
+          float64x2_t acc = zero_v;
+          for (int k = 0; k < K; ++k)
+            acc = vaddq_f64(acc, vmulq_f64(pk[k], vsubq_f64(bv[k], by)));
+          vst1q_f64(dxt + j, vsubq_f64(zero_v, acc));
+        }
+      }
+    }
+    if (__builtin_expect(
+            (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0))
+      return false;
+#endif
+    for (; j < m; ++j) {
+      const double xj = xt[j];
+      double lk[K];
+      bool ok = true;
+      for (int k = 0; k < K; ++k) {
+        lk[k] = xj * b[k] + a[k];
+        ok = ok && std::isfinite(lk[k]);
+      }
+      if (__builtin_expect(!ok, 0)) return false;
+      double mx = lk[0];
+      for (int k = 1; k < K; ++k)
+        if (lk[k] > mx) mx = lk[k];
+      double dk[K], ek[K];
+      double sum = 0.0;
+      for (int k = 0; k < K; ++k) {
+        dk[k] = lk[k] - mx;
+        ek[k] = ir::lse_exp(dk[k]);
+        sum += ek[k];
+      }
+      const double inv_s = 1.0 / sum;
+      inv_sum[j] = inv_s;
+      const int yi = ScalarY ? c0 : (y_data[r0 + j] - 1);
+      sel_d[j] = dk[yi];
+      if (need_grad) {
+        double pk[K];
+        for (int k = 0; k < K; ++k) pk[k] = ek[k] * inv_s;
+        if (want_da)
+          for (int k = 0; k < K; ++k) da[k] -= pk[k];
+        if (want_db)
+          for (int k = 0; k < K; ++k) db[k] -= xj * pk[k];
+        if (want_dx) {
+          const double by = b[yi];
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) acc += pk[k] * (b[k] - by);
+          dxt[j] = 0.0 - acc;
+        }
+      }
+    }
+    int bad = 0;
+    STANLI_LANES
+    for (int64_t i = 0; i < m; ++i) {
+      const double lpj = block_math::log_normal(inv_sum[i]) + sel_d[i];
+      bad |= !std::isfinite(lpj);
+      row_lp[i] = lpj;
+    }
+    if (__builtin_expect(bad != 0, 0)) return false;
+    const double tile_lp = pairwise_sum(row_lp, m);
+    if (rows <= kTile)
+      logp_sum = tile_lp;
+    else
+      two_sum_finite_into(logp_sum, tile_lp, logp_err);
+    if (want_da) {
+      if (ScalarY)
+        da[c0] += static_cast<double>(m);
+      else
+        for (int64_t i = 0; i < m; ++i) da[y_data[r0 + i] - 1] += 1.0;
+    }
+    if (want_db) {
+      if (ScalarY) {
+        double sx = 0.0;
+        for (int64_t i = 0; i < m; ++i) sx += xt[i];
+        db[c0] += sx;
+      } else {
+        for (int64_t i = 0; i < m; ++i) db[y_data[r0 + i] - 1] += xt[i];
+      }
+    }
+  }
+  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
+                          ? logp_sum
+                          : (logp_sum + logp_err);
+  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
+  if (need_grad) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (want_da)
+      for (int k = 0; k < K; ++k) dalpha[k] = da[k] + vaddvq_f64(dav[k]);
+    if (want_db) {
+      for (int k = 0; k < K; ++k) {
+        dbeta[k] = db[k] + vaddvq_f64(dbv[k]);
+        if (__builtin_expect(!std::isfinite(dbeta[k]), 0)) return false;
+      }
+    }
+#else
+    if (want_da)
+      for (int k = 0; k < K; ++k) dalpha[k] = da[k];
+    if (want_db) {
+      for (int k = 0; k < K; ++k) {
+        dbeta[k] = db[k];
+        if (__builtin_expect(!std::isfinite(dbeta[k]), 0)) return false;
+      }
+    }
+#endif
+  }
+  logp_out = logp;
+  return true;
+}
+
+[[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, sink& s,
+                                          const int* y_data, bool scalar_y,
+                                          int64_t rows, int64_t cols,
+                                          int64_t classes,
+                                          unsigned active_mask) {
+  if (classes < 2 || classes > 8) return false;
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const double* __restrict x = ctx.in[0].data;
+  const double* __restrict alpha = ctx.in[1].data;
+  const double* __restrict beta = ctx.in[2].data;
+  if (cols == 1) {
+    double logp = 0.0;
+    bool ok = false;
+    auto run = [&](auto k_tag) {
+      constexpr int K = decltype(k_tag)::value;
+      return scalar_y ? clglm_rows_small_k_c1<K, true>(
+                            x, alpha, beta, y_data, rows, active_mask,
+                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp)
+                      : clglm_rows_small_k_c1<K, false>(
+                            x, alpha, beta, y_data, rows, active_mask,
+                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp);
+    };
+    switch (classes) {
+      case 2:
+        ok = run(std::integral_constant<int, 2>{});
+        break;
+      case 3:
+        ok = run(std::integral_constant<int, 3>{});
+        break;
+      case 4:
+        ok = run(std::integral_constant<int, 4>{});
+        break;
+      case 5:
+        ok = run(std::integral_constant<int, 5>{});
+        break;
+      case 6:
+        ok = run(std::integral_constant<int, 6>{});
+        break;
+      case 7:
+        ok = run(std::integral_constant<int, 7>{});
+        break;
+      case 8:
+        ok = run(std::integral_constant<int, 8>{});
+        break;
+      default:
+        return false;
+    }
+    if (!ok) return false;
+    if (need_grad) {
+      s.deposited = true;
+      *s.connected = 1.0;
+    }
+    s.value = logp;
+    return true;
+  }
+  bool ab_ok = true;
+  for (int64_t k = 0; k < classes; ++k)
+    ab_ok = ab_ok && std::isfinite(alpha[k]);
+  for (int64_t c = 0; c < cols; ++c) {
+    double b_min = beta[c], b_max = beta[c];
+    for (int64_t k = 0; k < classes; ++k) {
+      const double bck = beta[c + k * cols];
+      ab_ok = ab_ok && std::isfinite(bck);
+      if (bck < b_min) b_min = bck;
+      if (bck > b_max) b_max = bck;
+    }
+    if ((active_mask & 1u) && !std::isfinite(b_max - b_min)) ab_ok = false;
+  }
+  if (__builtin_expect(!ab_ok, 0)) return false;
+  constexpr int64_t kTile = 64;
+  alignas(64) double diff[kTile * 8];
+  alignas(64) double exps[kTile * 8];
+  alignas(64) double lin_max[kTile];
+  alignas(64) double inv_sum[kTile];
+  alignas(64) double row_lp[kTile];
+  double da[8]{};
+  if (need_grad && (active_mask & 4u))
+    std::fill_n(s.buf[2], static_cast<size_t>(cols * classes), 0.0);
+  double logp_sum = 0.0;
+  double logp_err = 0.0;
+  const int c0 = scalar_y ? (y_data[0] - 1) : 0;
+  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
+    const int64_t m = std::min<int64_t>(rows - r0, kTile);
+    for (int64_t k = 0; k < classes; ++k) {
+      double* __restrict lk = diff + k * m;
+      const double ak = alpha[k];
+      std::fill_n(lk, static_cast<size_t>(m), 0.0);
+      for (int64_t c = 0; c < cols; ++c) {
+        const double* __restrict xc = x + c * rows + r0;
+        const double bck = beta[c + k * cols];
+        STANLI_LANES
+        for (int64_t j = 0; j < m; ++j) lk[j] = std::fma(xc[j], bck, lk[j]);
+      }
+      STANLI_LANES
+      for (int64_t j = 0; j < m; ++j) lk[j] += ak;
+    }
+    int bad = 0;
+    for (int64_t j = 0; j < m; ++j) {
+      double mx = diff[j];
+      bad |= !std::isfinite(mx);
+      for (int64_t k = 1; k < classes; ++k) {
+        const double v = diff[k * m + j];
+        bad |= !std::isfinite(v);
+        if (v > mx) mx = v;
+      }
+      lin_max[j] = mx;
+    }
+    if (__builtin_expect(bad != 0, 0)) return false;
+    for (int64_t k = 0; k < classes; ++k) {
+      double* __restrict lk = diff + k * m;
+      STANLI_LANES
+      for (int64_t j = 0; j < m; ++j) lk[j] -= lin_max[j];
+    }
+    ir::lse_exp_lanes(diff, exps, m * classes);
+    for (int64_t j = 0; j < m; ++j) {
+      double sum = exps[j];
+      for (int64_t k = 1; k < classes; ++k) sum += exps[k * m + j];
+      inv_sum[j] = 1.0 / sum;
+    }
+    for (int64_t j = 0; j < m; ++j) {
+      const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
+      const double lpj = block_math::log_normal(inv_sum[j]) + diff[yi * m + j];
+      bad |= !std::isfinite(lpj);
+      row_lp[j] = lpj;
+    }
+    if (__builtin_expect(bad != 0, 0)) return false;
+    const double tile_lp = pairwise_sum(row_lp, m);
+    if (rows <= kTile)
+      logp_sum = tile_lp;
+    else
+      two_sum_finite_into(logp_sum, tile_lp, logp_err);
+    if (need_grad) {
+      for (int64_t k = 0; k < classes; ++k) {
+        double* __restrict ek = exps + k * m;
+        STANLI_LANES
+        for (int64_t j = 0; j < m; ++j) ek[j] *= inv_sum[j];
+      }
+      if (active_mask & 1u) {
+        for (int64_t c = 0; c < cols; ++c) {
+          double* __restrict dxc = s.buf[0] + c * rows + r0;
+          for (int64_t j = 0; j < m; ++j) {
+            const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
+            const double by = beta[c + yi * cols];
+            double acc = 0.0;
+            for (int64_t k = 0; k < classes; ++k)
+              acc += exps[k * m + j] * (beta[c + k * cols] - by);
+            dxc[j] = 0.0 - acc;
+          }
+        }
+      }
+      if (active_mask & 2u) {
+        for (int64_t k = 0; k < classes; ++k) {
+          const double* __restrict pk = exps + k * m;
+          double sum = 0.0;
+          for (int64_t j = 0; j < m; ++j) sum += pk[j];
+          da[k] -= sum;
+        }
+        if (scalar_y)
+          da[c0] += static_cast<double>(m);
+        else
+          for (int64_t j = 0; j < m; ++j) da[y_data[r0 + j] - 1] += 1.0;
+      }
+      if (active_mask & 4u) {
+        for (int64_t k = 0; k < classes; ++k) {
+          const double* __restrict pk = exps + k * m;
+          double* __restrict dbk = s.buf[2] + k * cols;
+          for (int64_t c = 0; c < cols; ++c) {
+            const double* __restrict xc = x + c * rows + r0;
+            double sum = 0.0;
+            for (int64_t j = 0; j < m; ++j) sum += xc[j] * pk[j];
+            dbk[c] -= sum;
+          }
+        }
+        for (int64_t j = 0; j < m; ++j) {
+          const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
+          double* __restrict dby = s.buf[2] + yi * cols;
+          for (int64_t c = 0; c < cols; ++c) dby[c] += x[c * rows + r0 + j];
+        }
+      }
+    }
+  }
+  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
+                          ? logp_sum
+                          : (logp_sum + logp_err);
+  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
+  if (need_grad) {
+    if (active_mask & 4u) {
+      for (int64_t i = 0; i < cols * classes; ++i)
+        if (__builtin_expect(!std::isfinite(s.buf[2][i]), 0)) return false;
+    }
+    if (active_mask & 2u)
+      for (int64_t k = 0; k < classes; ++k) s.buf[1][k] = da[k];
+    s.deposited = true;
+    *s.connected = 1.0;
+  }
+  s.value = logp;
+  return true;
+}
+
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
 // -sum(row max) and sum(selected logit) one after another. When the logits
@@ -779,6 +1193,10 @@ void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
                             unsigned active_mask) {
   const int64_t classes = ctx.in[1].len;
   clglm_check_outcomes(y_data, scalar_y, rows, classes);
+  if (classes >= 2 && classes <= 8 && cols >= 1 &&
+      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, cols, classes,
+                         active_mask))
+    return;
   ScratchMark scratch(ctx_scratch(ctx));
   double* row_lp = scratch.alloc<double>(static_cast<size_t>(rows));
   const ClglmRows r =

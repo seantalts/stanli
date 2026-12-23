@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.45.0
+
+`0.45.0` delivers four waves of SIMD, tiling, and linear-algebra architecture
+work — lifting the 404-model benchmark to **3.69x median** (**4.51x geomean**,
+**1.57x floor**, every model faster than CmdStan) and slashing C++ compile times
+and peak RSS by retiring `<Eigen/*>` from hot matrix-solve, Cholesky, and
+product kernels — alongside a rebase onto upstream `stanc3`, R `stanc.js`
+compile-time caching, and self-contained shareable browser demo links.
+
+### Performance
+
+- **Predicated Block SIMD, unified block-loop JIT, row-panel tiling & zero-heap kernels (#938, #939):**
+  - Unified `FOR_BLOCK` SIMD codegen with masked/predicated execution, single-source
+    Tier-1 block math formulas across scalar and block lanes, short-`K` streaming
+    log-sum-exp / GLM fusion, and zero-heap scratch paths across runtime kernels.
+  - Added general row-panel tiling, `MatProp` triangular/symmetric structure tracking,
+    and mid-size linear-algebra fast paths.
+- **Portable `veclift` BLAS-2/3 & hot-kernel Eigen retirement (#941, #942):**
+  - Added register-tiled `veclift` `gemm`, `gemv`, `trmm`, `syrk`, `trsm`, `potrf`,
+    and zero-heap portable `getrf`/`getrs`/`geqrf` with Accelerate/BLAS dispatch
+    gated on per-platform size thresholds.
+  - Retired `<Eigen/*>` and `<stan/math/*>` from `runtime/kernels/matrix_solve_impl.hpp`
+    and hot Cholesky/product paths, cutting AppleClang `-O3` compile time and peak RSS
+    on `unity_matrix_solve*.cpp` by **7.6x–7.8x** (`6.8–7.3s` → `0.89–0.94s`) and
+    **3.9x–4.1x** (`907–972 MiB` → `233–237 MiB`), while accelerating full-model
+    `solve` by **2.20x** and `mdivide_named` by **1.36x**.
+- **Linear-algebra & density IR rewrites and bottom-model cliffs (#941, #942):**
+  - Added `rewrite_scaled_mnc` (`s2_fcor` **8.58x** vs CmdStan, **5.26x** faster on
+    M3 Ultra and **6.36x** on Linux x86-64) and guarded `rewrite_binomial_inv_logit`
+    (`ch13_m13_{1,2,3}` **1.24–1.25x** on M3 Ultra, **1.35–1.43x** on Linux x86-64).
+  - Added zero-heap 64-row tiled NEON small-`K` (`K <= 8`) categorical logit path
+    (`sw_categorical` **1.46x** M3 Ultra, **1.19x** Linux x86-64), loop-invariant
+    `exp_mod_normal_lpdf` SIMD fast path (`sw_exgaussian` **1.32x** M3 Ultra, **1.26x**
+    Linux x86-64), and right-triangular `trmm` / thin-right `trmm` dispatch (`sw_arma`
+    **1.72x**, `sw_ar` **1.51x**, `gpcm_latent_reg_irt` **1.46x**, `sw_ma` **1.45x**,
+    `examplemodels_sur` **1.41x**, `examplemodels_probit_multi_good` **1.28x**).
+- **Faster R `stanc.js` compilation (#931):**
+  - Skipped the large JSON round-trip and added a bounded in-session MIR LRU cache in
+    R's `stanc.js` bridge.
+- **Refreshed 404-model corpus benchmarks (#940, #942):**
+  - Updated `output/corpus-performance`, `output/corpus-performance-vectorized`,
+    `docs/benchmarks.md`, SVG charts, `README.md`, `python/README.md`, `TESTING.md`,
+    and `web/index.html` to **3.69x median** / **4.51x geomean** / **1.57x floor**
+    faster gradients than CmdStan (**36x median** / **33x geomean** total sampling).
+
+### Features
+
+- **Shareable browser demo links with auto-run & plot focus (#928, #930):**
+  - Added self-contained URL links embedding Stan model code and JSON data directly
+    in the browser demo URL, plus optional auto-run and deep-linking to a specific
+    parameter or group plot.
+- **Upstream `stanc3` rebase (`054329405`, #942):**
+  - Rebased the `seantalts/stanc3` `stanli` fork onto upstream `stan-dev/stanc3`
+    `master` (`985676e8d`, 103 upstream commits), wired `FnInf`, regenerated
+    `stdlib_mir.inc`, refreshed `tests/stanc3_good/` (1,466 models) and signature
+    manifests, and rebuilt the bundled `r/inst/js/stanc.js` with verified
+    byte-identical native == JS parity.
+
+### Fixes
+
+- **Numerical & platform parity (#940, #941, #942):**
+  - Fixed no-JIT triangular-solve `0/0` parity (#940).
+  - Normalized `trig_reduce` `(r_hi, r_lo)` via `quick_two_sum` and added the
+    `two_prod_err` correction in `cos_estrin`, cutting worst `block_cos` error from
+    `0.92 ULP` to `0.55–0.56 ULP` on macOS x86-64 (#941).
+  - Restored bit-exact ARM64 `data matrix * vector` conformance with Eigen NEON FMA
+    in `gemm_fwd_dynamic`, and added `sw_gp`'s ill-conditioned Cholesky benchmark gate
+    matching `verify_refs.py` (#942).
+  - Added `neg_binomial_lcdf` and `neg_binomial_lccdf` to the high-precision `mpmath`
+    conformance arbitrator (#929).
+
+### Docs and Internal
+
+- **Adaptive light/dark architecture diagram (#932):** Replaced the ASCII diagram in
+  `README.md` and `docs/how-it-works.md` with adaptive light/dark SVG diagrams.
+- **CmdStan/rstan comparison & accuracy notes (#933):** Documented `propto` constant
+  differences and tail accuracy examples where Stanli is strictly closer to high-precision
+  truth than CmdStan/rstan.
+
 ## 0.44.1
 
 `0.44.1` addresses four CRAN submission policy items in the R package and its

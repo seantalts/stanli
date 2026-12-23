@@ -685,6 +685,8 @@ void test_nullary_constants() {
         std::numeric_limits<double>::infinity());
   check("not_a_number", fun("not_a_number", {}, kReal),
         std::numeric_limits<double>::quiet_NaN());
+  check("FnInf", fun("FnInf", {}, kReal, Expr::Lib::Internal),
+        std::numeric_limits<double>::infinity());
   check("FnNegInf", fun("FnNegInf", {}, kReal, Expr::Lib::Internal),
         -std::numeric_limits<double>::infinity());
 }

@@ -744,6 +744,8 @@ class Interp:
                     raise RuntimeError("missing data " + name)
                 return jflat(self.data[name], want_int)
             return rd
+        if what == "FnInf":
+            return lambda env: mpf("+inf")
         if what == "FnNegInf":
             return lambda env: mpf("-inf")
         if what == "FnLength":

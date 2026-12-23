@@ -1673,6 +1673,98 @@ void trsv_rec(const MicroKernels* mk, bool lower, bool trans, bool unit,
   }
 }
 
+template <int64_t N>
+void trmm_left_thin(bool lower, bool trans, bool unit, int64_t m, double alpha,
+                    const double* a, int64_t lda, double* b, int64_t ldb) {
+  double* bcol[N];
+  for (int64_t c = 0; c < N; ++c) bcol[c] = b + c * ldb;
+  if (!trans) {
+    if (lower) {
+      for (int64_t j = m - 1; j >= 0; --j) {
+        const double* aj = a + j * lda;
+        double bj[N];
+        for (int64_t c = 0; c < N; ++c) bj[c] = bcol[c][j];
+        const double d = unit ? 1.0 : aj[j];
+        for (int64_t c = 0; c < N; ++c) bcol[c][j] = bj[c] * d;
+        for (int64_t i = j + 1; i < m; ++i) {
+          const double aij = aj[i];
+          for (int64_t c = 0; c < N; ++c) bcol[c][i] += aij * bj[c];
+        }
+      }
+    } else {
+      for (int64_t j = 0; j < m; ++j) {
+        const double* aj = a + j * lda;
+        double bj[N];
+        for (int64_t c = 0; c < N; ++c) bj[c] = bcol[c][j];
+        for (int64_t i = 0; i < j; ++i) {
+          const double aij = aj[i];
+          for (int64_t c = 0; c < N; ++c) bcol[c][i] += aij * bj[c];
+        }
+        const double d = unit ? 1.0 : aj[j];
+        for (int64_t c = 0; c < N; ++c) bcol[c][j] = bj[c] * d;
+      }
+    }
+    if (alpha != 1.0) {
+      for (int64_t c = 0; c < N; ++c)
+        for (int64_t i = 0; i < m; ++i) bcol[c][i] *= alpha;
+    }
+  } else {
+    if (lower) {
+      for (int64_t i = 0; i < m; ++i) {
+        const double* ai = a + i * lda;
+        double s0[N], s1[N];
+        const double d = unit ? 1.0 : ai[i];
+        for (int64_t c = 0; c < N; ++c) {
+          s0[c] = d * bcol[c][i];
+          s1[c] = 0.0;
+        }
+        int64_t k = i + 1;
+        for (; k + 1 < m; k += 2) {
+          const double a0 = ai[k], a1 = ai[k + 1];
+          for (int64_t c = 0; c < N; ++c) {
+            s0[c] += a0 * bcol[c][k];
+            s1[c] += a1 * bcol[c][k + 1];
+          }
+        }
+        for (; k < m; ++k) {
+          const double ak = ai[k];
+          for (int64_t c = 0; c < N; ++c) s0[c] += ak * bcol[c][k];
+        }
+        for (int64_t c = 0; c < N; ++c) {
+          const double v = s0[c] + s1[c];
+          bcol[c][i] = (alpha != 1.0) ? alpha * v : v;
+        }
+      }
+    } else {
+      for (int64_t i = m - 1; i >= 0; --i) {
+        const double* ai = a + i * lda;
+        double s0[N], s1[N];
+        const double d = unit ? 1.0 : ai[i];
+        for (int64_t c = 0; c < N; ++c) {
+          s0[c] = d * bcol[c][i];
+          s1[c] = 0.0;
+        }
+        int64_t k = 0;
+        for (; k + 1 < i; k += 2) {
+          const double a0 = ai[k], a1 = ai[k + 1];
+          for (int64_t c = 0; c < N; ++c) {
+            s0[c] += a0 * bcol[c][k];
+            s1[c] += a1 * bcol[c][k + 1];
+          }
+        }
+        for (; k < i; ++k) {
+          const double ak = ai[k];
+          for (int64_t c = 0; c < N; ++c) s0[c] += ak * bcol[c][k];
+        }
+        for (int64_t c = 0; c < N; ++c) {
+          const double v = s0[c] + s1[c];
+          bcol[c][i] = (alpha != 1.0) ? alpha * v : v;
+        }
+      }
+    }
+  }
+}
+
 void trmm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
                     int64_t n, double alpha, const double* a, int64_t lda,
                     double* b, int64_t ldb) {
@@ -1682,6 +1774,14 @@ void trmm_unblocked(bool left, bool lower, bool trans, bool unit, int64_t m,
     return;
   }
   if (left) {
+    if (n == 2) {
+      trmm_left_thin<2>(lower, trans, unit, m, alpha, a, lda, b, ldb);
+      return;
+    }
+    if (n == 3) {
+      trmm_left_thin<3>(lower, trans, unit, m, alpha, a, lda, b, ldb);
+      return;
+    }
     for (int64_t j = 0; j < n; ++j) {
       double* bj = b + j * ldb;
       trmv_unblocked(lower, trans, unit, m, a, lda, bj);
@@ -1752,7 +1852,7 @@ void trmm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
     return;
   }
   const int64_t d = left ? m : n;
-  if (d <= kBase) {
+  if (d <= kBase || (left && (n == 2 || n == 3))) {
     trmm_unblocked(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return;
   }
@@ -2373,7 +2473,7 @@ bool use_trsv(int64_t n) noexcept {
 
 bool use_trmm(int64_t m, int64_t n) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  return m >= 8 && n >= 4 && active();
+  return m >= 8 && n >= 2 && active();
 #else
   (void)m, (void)n;
   return false;
