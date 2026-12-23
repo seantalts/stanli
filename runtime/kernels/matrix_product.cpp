@@ -83,9 +83,9 @@ void qf_fwd_impl(KernelCtx& ctx, bool sym) {
     return;
   }
   if (n <= 4 && m <= 4) {
-    FMat4 ab(n, m), c(m, m);
-    ab.noalias() = a * b;
-    c.noalias() = b.transpose() * ab;
+    FMat4 bta(m, n), c(m, m);
+    bta.noalias() = b.transpose() * a;
+    c.noalias() = bta * b;
     if (sym)
       MapM(ctx.out.data, m, m) = 0.5 * (c + c.transpose());
     else
@@ -93,12 +93,12 @@ void qf_fwd_impl(KernelCtx& ctx, bool sym) {
     return;
   }
   ScratchMark mark(ctx_scratch(ctx));
-  MapM ab(mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(m)),
-          n, m);
+  MapM bta(mark.alloc<double>(static_cast<size_t>(m) * static_cast<size_t>(n)),
+           m, n);
   MapM c(mark.alloc<double>(static_cast<size_t>(m) * static_cast<size_t>(m)), m,
          m);
-  ab.noalias() = a * b;
-  c.noalias() = b.transpose() * ab;
+  bta.noalias() = b.transpose() * a;
+  c.noalias() = bta * b;
   if (sym)
     MapM(ctx.out.data, m, m) = 0.5 * (c + c.transpose());
   else

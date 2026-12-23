@@ -1009,6 +1009,13 @@ static void test_matrix_pullback_edges() {
   expect_pullback("matrix_exp A=710 G=1e-200",
                   square_pullback(OP_MATRIX_EXP, 1, {710}, {1e-200}),
                   {2.2339947661617110e+108}, 5e-13);
+  // Subnormal exp(mu) in 2x2 repeated-eigenvalue case must fall back to
+  // scaled Pade so precision is preserved.
+  expect_pullback("matrix_exp A=-740*I2 G=1e300*I2",
+                  square_pullback(OP_MATRIX_EXP, 2, {-740, 0, 0, -740},
+                                  {1e300, 0, 0, 1e300}),
+                  {4.1887398800480489e-22, 0, 0, 4.1887398800480489e-22},
+                  5e-13);
   expect_pullback("matrix_exp A=709 G=1e-320",
                   square_pullback(OP_MATRIX_EXP, 1, {709}, {1e-320}),
                   {8.2183159675260660725e-13}, 5e-13);
@@ -2264,6 +2271,30 @@ int main(int argc, char** argv) {
     kern.backward(ctx);
     check(b_adj[0], 2.0, "quad_form_sym near-sym dB[0]", true);
     check(b_adj[1], 5e-9, "quad_form_sym near-sym dB[1]", true);
+  }
+  // Matrix quad_form forward must associate as (B' * A) * B so B' * (A * B)
+  // does not overflow when A * B overflows but B' * A stays unit-scale.
+  {
+    using namespace stanli;
+    const Kernel& kern = *find_kernel(OP_QUAD_FORM);
+    double a[4] = {0.0, 1e308, 1e-308,
+                   0.0};  // col-major [[0, 1e-308], [1e308, 0]]
+    double b[2] = {1e308, 1e-308};
+    double out[1] = {0.0};
+    int dims[] = {2, 1};
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 2;
+    ctx.variant = 0u;  // matrix B (2 x 1)
+    ctx.in[0] = {a, 4};
+    ctx.in[1] = {b, 2};
+    ctx.out = {out, 1};
+    kern.forward(ctx);
+    const double want = stan::math::quad_form(
+        Eigen::Map<const Mat>(a, 2, 2), Eigen::Map<const Mat>(b, 2, 1))(0, 0);
+    expect_true("quad_form matrix (B'*A)*B finite", std::isfinite(out[0]));
+    check(out[0], want, "quad_form matrix (B'*A)*B association", true);
   }
 
   test_add_diag_scalar_reverse_order();

@@ -228,8 +228,10 @@ bool matrix_exp_2x2_complex_fwd(const double* m, double* out) {
   if (!std::isfinite(z) || std::abs(z) > 1e12) return false;
   double f0, f1, f1p;
   exp_2x2_coefs(z, &f0, &f1, &f1p);
-  const double e = std::exp(0.5 * (a + d));
-  if (!std::isfinite(e) || !(e > 0.0) || !std::isfinite(f0) ||
+  const double mu = 0.5 * (a + d);
+  const double e = std::exp(mu);
+  if (std::abs(mu) >= 700.0 || !std::isfinite(e) ||
+      !(e >= std::numeric_limits<double>::min()) || !std::isfinite(f0) ||
       !std::isfinite(f1))
     return false;
   const double ef1 = e * f1;
@@ -581,8 +583,11 @@ bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
   exp_2x2_coefs(z, &f0, &f1, &f1p);
   if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(f1p))
     return false;
-  double e = std::exp(0.5 * (a + d));
-  if (!std::isfinite(e) || !(e > 0.0)) return false;
+  const double mu = 0.5 * (a + d);
+  double e = std::exp(mu);
+  if (std::abs(mu) >= 700.0 || !std::isfinite(e) ||
+      !(e >= std::numeric_limits<double>::min()))
+    return false;
   Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
   int shift = 0;
   normalize_pow2(gs, &shift);
