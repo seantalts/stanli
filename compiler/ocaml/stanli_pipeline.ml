@@ -90,13 +90,31 @@ let prune_portable_procedures (mir : Middle.Program.Typed.t) =
 
 (* The annotations that stanli acts on, with the types that each may
    annotate; the frontend warns about any other. *)
-let recognized_annotation name args (typ : Middle.UnsizedType.t) =
-  let on_function = match typ with UFun _ -> true | _ -> false in
+let recognized_annotation name args (target : Middle.Annotation.target) =
+  let wrong_kind expected =
+    Error
+      (Some
+         (fun ppf () ->
+           Fmt.pf ppf "Annotation '%@%s' can only be applied to %s."
+             name expected)) in
   match (name, args) with
-  | ("vjp" | "grad" | "vectorize"), _ | "extern", [] ->
-      if on_function then `Fine else `WrongType
-  | "latent", [] -> if on_function then `WrongType else `Fine
-  | _ -> `Unknown
+  | "extern", [] -> (
+      match target with
+      | Function {has_body= false; _} -> Ok ()
+      | Function {has_body= true; _} ->
+          wrong_kind "functions without a body"
+      | Variable _ -> wrong_kind "functions")
+  | ("vjp" | "grad" | "vectorize"), _ -> (
+      match target with
+      | Function {has_body= true; _} -> Ok ()
+      | Function {has_body= false; _} ->
+          wrong_kind "functions with a body"
+      | Variable _ -> wrong_kind "functions")
+  | "latent", [] -> (
+      match target with
+      | Variable _ -> Ok ()
+      | Function _ -> wrong_kind "variables")
+  | _ -> Error None
 
 (* stanc3's per-compilation state: the fresh-name counter, where #include
    reads from, and the model name that the typechecker reserves. A name
@@ -117,10 +135,9 @@ let frontend_mir ~warn ~stdlib_mode ~model_name code =
   let ast, parser_warnings = Frontend.Parse.parse_program (`Code code) in
   warn parser_warnings;
   Result.bind ast (fun ast ->
-      warn (Frontend.Annotations.find_unrecognized recognized_annotation ast);
       match
         Frontend.Typechecker.check_program ~allow_undefined_functions:false
-          ~stdlib_mode ast
+          ~allowed_annotations:recognized_annotation ~stdlib_mode ast
       with
       | Error error -> Error (Frontend.Errors.Semantic_error error)
       | Ok (typed, type_warnings) ->
@@ -164,12 +181,11 @@ let split mir = guard (fun () -> Stanli_tuples.scalarize mir)
    function inlining: the runtime inlines every call itself when it lowers
    the model, with the data in hand.
 
-   Three O1 passes are off. Turning them off changed no byte of portable MIR
+   Two O1 passes are off. Turning them off changed no byte of portable MIR
    for any of the 2,873 corpus and test models, in the default
    and model-only modes. optimize_soa rewrites only reverse_mode_log_prob,
-   which stanli's transform never writes. allow_uninitialized_decls turns
-   Default into Uninit, and the encoder writes both the same way. For
-   block_fixing the evidence is only that sweep. *)
+   which stanli's transform never writes. For block_fixing the evidence is
+   only that sweep. *)
 let production_settings =
   { (Analysis_and_optimization.Optimize.level_optimizations O1) with
     function_inlining= false
@@ -177,7 +193,6 @@ let production_settings =
   ; preserve_stability= true
   ; partial_evaluation= false
   ; optimize_soa= false
-  ; allow_uninitialized_decls= false
   ; block_fixing= false }
 
 (* [settings = None] returns the split, unoptimized MIR. *)
@@ -228,7 +243,6 @@ let pass_setters :
   ; ("list_collapsing", fun v s -> {s with list_collapsing= v})
   ; ("optimize_ad_levels", fun v s -> {s with optimize_ad_levels= v})
   ; ("optimize_soa", fun v s -> {s with optimize_soa= v})
-  ; ("allow_uninitialized_decls", fun v s -> {s with allow_uninitialized_decls= v})
   ; ("block_fixing", fun v s -> {s with block_fixing= v})
   ; ("preserve_stability", fun v s -> {s with preserve_stability= v}) ]
 
