@@ -51,6 +51,61 @@
 // that an earlier test started, add nothing to a count.
 static thread_local bool g_count_allocations = false;
 static std::atomic<int64_t> g_allocated_bytes{0};
+static std::atomic<int64_t> g_malloc_events{0};
+#if defined(__APPLE__)
+#if defined(__has_feature)
+#define STANLI_TEST_HAS_SAN \
+  (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#else
+#define STANLI_TEST_HAS_SAN 0
+#endif
+#if !STANLI_TEST_HAS_SAN
+#define STANLI_TEST_USE_MALLOC_LOGGER 1
+extern "C" {
+using MallocLoggerFn = void (*)(uint32_t type, uintptr_t arg1, uintptr_t arg2,
+                                uintptr_t arg3, uintptr_t result,
+                                uint32_t num_hot_frames_to_skip);
+extern MallocLoggerFn malloc_logger;
+}
+static MallocLoggerFn g_prev_malloc_logger = nullptr;
+static void counted_malloc_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2,
+                                  uintptr_t arg3, uintptr_t result,
+                                  uint32_t num_hot_frames_to_skip) {
+  // MALLOC_LOG_TYPE_ALLOCATE = 2, MALLOC_LOG_TYPE_DEALLOCATE = 4.
+  constexpr uint32_t kAlloc = 2u;
+  constexpr uint32_t kDealloc = 4u;
+  if (g_count_allocations && (type & (kAlloc | kDealloc)) == kAlloc)
+    g_malloc_events.fetch_add(1, std::memory_order_relaxed);
+  if (g_prev_malloc_logger)
+    g_prev_malloc_logger(type, arg1, arg2, arg3, result,
+                         num_hot_frames_to_skip);
+}
+#endif
+#endif
+struct AllocCountScope {
+  AllocCountScope() {
+    g_allocated_bytes.store(0, std::memory_order_relaxed);
+    g_malloc_events.store(0, std::memory_order_relaxed);
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+    g_prev_malloc_logger = malloc_logger;
+    malloc_logger = counted_malloc_logger;
+#endif
+    g_count_allocations = true;
+  }
+  ~AllocCountScope() {
+    g_count_allocations = false;
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+    malloc_logger = g_prev_malloc_logger;
+    g_prev_malloc_logger = nullptr;
+#endif
+  }
+  int64_t new_bytes() const {
+    return g_allocated_bytes.load(std::memory_order_relaxed);
+  }
+  int64_t malloc_count() const {
+    return g_malloc_events.load(std::memory_order_relaxed);
+  }
+};
 static void* counted_alloc(std::size_t n) {
   if (g_count_allocations)
     g_allocated_bytes.fetch_add(static_cast<int64_t>(n),
@@ -2468,6 +2523,25 @@ static void test_zero_heap_kernels() {
   EvalState es;
   es.work = &arena;
 
+  // Self-check: on macOS without sanitizers, verify malloc_logger actually
+  // intercepts Eigen's direct malloc/posix_memalign allocations (not just
+  // operator new).
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+  {
+    int64_t probe_events = 0;
+    {
+      AllocCountScope scope;
+      Eigen::MatrixXd m(16, 16);
+      m.setZero();
+      volatile double sink = m(0, 0);
+      (void)sink;
+      probe_events = scope.malloc_count();
+    }
+    check(probe_events > 0,
+          "zero-heap malloc_logger probe detects Eigen::MatrixXd malloc");
+  }
+#endif
+
   auto run_zero_heap = [&](const char* label, uint16_t op, auto setup,
                            bool bwd_only = false) {
     const Kernel* k = find_kernel(op);
@@ -2487,14 +2561,19 @@ static void test_zero_heap_kernels() {
     for (int i = 0; i < 6; ++i)
       if (ctx.in_adj[i].data && ctx.in_adj[i].len > 0)
         std::fill_n(ctx.in_adj[i].data, ctx.in_adj[i].len, 0.0);
-    g_allocated_bytes.store(0);
-    g_count_allocations = true;
-    if (!bwd_only) k->forward(ctx);
-    if (k->backward) k->backward(ctx);
-    g_count_allocations = false;
-    const int64_t bytes = g_allocated_bytes.load();
-    check(bytes == 0, std::string("zero-heap ") + label + " allocated " +
-                          std::to_string(bytes) + " bytes");
+    int64_t bytes = 0;
+    int64_t mallocs = 0;
+    {
+      AllocCountScope scope;
+      if (!bwd_only) k->forward(ctx);
+      if (k->backward) k->backward(ctx);
+      bytes = scope.new_bytes();
+      mallocs = scope.malloc_count();
+    }
+    check(bytes == 0 && mallocs == 0,
+          std::string("zero-heap ") + label + " allocated " +
+              std::to_string(bytes) + " new-bytes / " +
+              std::to_string(mallocs) + " mallocs");
     bool finite = true;
     for (int64_t i = 0; i < ctx.out.len; ++i)
       finite = finite && std::isfinite(ctx.out.data[i]);
@@ -2694,14 +2773,19 @@ static void test_zero_heap_kernels() {
       ctx.out2_adj = 1.0;
       ctx.scratch = scratch.data();
     };
-    run_zero_heap("constrain_unit_vector", OP_CONSTRAIN_UNIT_VECTOR,
+    // Forward passes for cov_matrix and chol_corr are zero-heap as well; the
+    // other four still delegate forward to Stan Math's owning *_constrain
+    // helpers, so verify their scratch-backed backward passes at 0 allocs.
+    run_zero_heap("constrain_unit_vector_bwd", OP_CONSTRAIN_UNIT_VECTOR,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_uv, 3, K, K);
-                  });
-    run_zero_heap("constrain_corr_matrix", OP_CONSTRAIN_CORR_MATRIX,
+                  },
+                  /*bwd_only=*/true);
+    run_zero_heap("constrain_corr_matrix_bwd", OP_CONSTRAIN_CORR_MATRIX,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_corr, 3, raw_tri, K * K);
-                  });
+                  },
+                  /*bwd_only=*/true);
     run_zero_heap("constrain_cov_matrix", OP_CONSTRAIN_COV_MATRIX,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_cov, 3, raw_cov, K * K);
@@ -2710,14 +2794,16 @@ static void test_zero_heap_kernels() {
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_corr, 3, raw_tri, K * K);
                   });
-    run_zero_heap("constrain_stochastic_col", OP_CONSTRAIN_STOCHASTIC_COLUMN,
+    run_zero_heap("constrain_stochastic_col_bwd", OP_CONSTRAIN_STOCHASTIC_COLUMN,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_st, 4, (K - 1) * K, K * K);
-                  });
-    run_zero_heap("constrain_sum_to_zero_mat", OP_CONSTRAIN_SUM_TO_ZERO_MAT,
+                  },
+                  /*bwd_only=*/true);
+    run_zero_heap("constrain_sum_to_zero_mat_bwd", OP_CONSTRAIN_SUM_TO_ZERO_MAT,
                   [&](KernelCtx& ctx, const Kernel*) {
                     bind_c(ctx, id_szm, 4, (K - 1) * (K - 1), K * K);
-                  });
+                  },
+                  /*bwd_only=*/true);
   }
 
   // 8. log_mix_vec and csr_to_dense_matrix backward.
