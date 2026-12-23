@@ -6437,6 +6437,269 @@ void test_map_loop_block() {
 // partial block at the tail, with a negative invariant and with an infinite
 // one. These fills assume nothing finite; test_block_arm_skip_finite covers
 // a guard whose fill does (ArmGuard::finite).
+void test_block_logit_hypot_phi_inv_phi() {
+  constexpr int N = 135;  // two full blocks + tail of 7
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId a = b.param(Type::scalar());
+  const ValueId bp = b.param(Type::scalar());
+  const ValueId ps = b.param(Type::vec(N));
+  const ValueId xs = b.param(Type::vec(N));
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(N - 1), {},
+      [&](ValueId iv, const std::vector<ValueId>&) {
+        const ValueId pi = b.extract(ps, {iv});
+        const ValueId xi = b.extract(xs, {iv});
+        const ValueId lg = b.unary(UnaryOp::Logit, pi);
+        const ValueId hy =
+            b.binary(BinaryOp::Hypot, b.binary(BinaryOp::Add, a, xi),
+                     b.binary(BinaryOp::Add, bp, xi));
+        const ValueId ph = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                   {xi}, Type::scalar(), OP_PHI);
+        const ValueId ip = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                   {pi}, Type::scalar(), OP_INV_PHI);
+        b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, lg, hy),
+                              b.binary(BinaryOp::Add, ph, ip)));
+        return std::vector<ValueId>{};
+      });
+  OpId loop_oi{};
+  for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+    if (M->m.op(oi).kind == OpKind::For) {
+      M->m.or_op_law(oi, kForBlock);
+      loop_oi = oi;
+    }
+  AdOptions aopt;
+  aopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, aopt);
+  lower_to_core(M->m);
+  bool eligible = false;
+  for (OpId oi : M->m.region(M->m.functions[M->ad.fwdbwd_fn].body).ops)
+    if (M->m.op(oi).kind == OpKind::For && (M->m.op(oi).law & kForBlock))
+      eligible |= plan_block_loop(M->m, M->m.functions[M->ad.fwdbwd_fn],
+                                  M->m.op(oi).first_region);
+  (void)loop_oi;
+  expect_true("logit_hypot_phi_inv_phi block loop eligible", eligible);
+
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    code = JitRunner::compile(M->m, en, pol, "logit_hypot_phi_inv_phi");
+    expect_true("logit_hypot_phi_inv_phi JIT compiles",
+                code && code->compiled());
+  }
+
+  std::vector<double> pt(2 + 2 * N);
+  pt[0] = 0.3;
+  pt[1] = -0.4;
+  for (int k = 0; k < N; ++k) {
+    pt[2 + (size_t)k] = 0.05 + 0.9 * ((double)k / (double)(N - 1));
+    pt[2 + N + (size_t)k] = -2.0 + 4.0 * ((double)k / (double)(N - 1));
+  }
+  {
+    auto run = runner(*M);
+    std::vector<double> g(pt.size());
+    const double lp = run->gradient(pt.data(), 1.0, g.data());
+    expect_true("logit_hypot_phi_inv_phi finite lp", std::isfinite(lp));
+    if (code) {
+      auto rj = runner(*M);
+      rj->set_jit(code);
+      std::vector<double> gj(pt.size());
+      const double lpj = rj->gradient(pt.data(), 1.0, gj.data());
+      expect_true("logit_hypot_phi_inv_phi lp interp==JIT",
+                  std::memcmp(&lpj, &lp, sizeof(double)) == 0);
+      expect_true(
+          "logit_hypot_phi_inv_phi grad interp==JIT",
+          std::memcmp(gj.data(), g.data(), g.size() * sizeof(double)) == 0);
+    }
+  }
+
+  // Domain rejection / NaN lane fallback (Phi NaN, inv_Phi < 0, inv_Phi > 1).
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (int case_id = 0; case_id < 3; ++case_id) {
+    auto bad = pt;
+    if (case_id == 0) bad[2 + N + 70] = nan;  // Phi(NaN) in 2nd full block
+    if (case_id == 1) bad[2 + 10] = -0.1;     // inv_Phi(-0.1) in 1st block
+    if (case_id == 2) bad[2 + 132] = 1.1;     // inv_Phi(1.1) in tail
+    bool vm_threw = false, jit_threw = false;
+    try {
+      auto run = runner(*M);
+      std::vector<double> g(bad.size());
+      (void)run->gradient(bad.data(), 1.0, g.data());
+    } catch (const std::exception&) {
+      vm_threw = true;
+    }
+    expect_true("logit_hypot_phi_inv_phi invalid lane VM throws", vm_threw);
+    if (code) {
+      try {
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        std::vector<double> gj(bad.size());
+        (void)rj->gradient(bad.data(), 1.0, gj.data());
+      } catch (const std::exception&) {
+        jit_threw = true;
+      }
+      expect_true("logit_hypot_phi_inv_phi invalid lane JIT throws", jit_threw);
+    }
+  }
+
+  // Verify LogMix domain-error preservation (theta = -0.1 throws identically
+  // in blocked and scalar execution).
+  for (bool blk : {false, true}) {
+    auto LM = std::make_unique<Model>();
+    Builder lb(LM->m);
+    LM->lp = lb.begin_function(FunctionRole::LogProb);
+    const ValueId th = lb.param(Type::vec(70));
+    const ValueId a0 = lb.constant(-1.0);
+    const ValueId b0 = lb.constant(-2.0);
+    lb.for_loop(lb.constant_i32(0), lb.constant_i32(69), {},
+                [&](ValueId iv, const std::vector<ValueId>&) {
+                  const ValueId ti = lb.extract(th, {iv});
+                  const ValueId lm =
+                      lb.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                               {ti, a0, b0}, Type::scalar());
+                  lb.target_add(lm);
+                  return std::vector<ValueId>{};
+                });
+    if (blk) {
+      for (OpId oi : LM->m.region(LM->m.functions[LM->lp].body).ops)
+        if (LM->m.op(oi).kind == OpKind::For) LM->m.or_op_law(oi, kForBlock);
+    }
+    AdOptions la;
+    la.joint = true;
+    LM->ad = build_reverse_ad(LM->m, LM->lp, la);
+    lower_to_core(LM->m);
+    std::vector<double> thv(70, 0.4);
+    thv[12] = -0.1;
+    bool threw = false;
+    try {
+      auto run = runner(*LM);
+      std::vector<double> g(thv.size());
+      (void)run->gradient(thv.data(), 1.0, g.data());
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true(blk ? "log_mix theta=-0.1 blocked throws"
+                    : "log_mix theta=-0.1 scalar throws",
+                threw);
+  }
+}
+
+void test_block_fmax_fmin_and_callouts() {
+  constexpr int N = 135;  // two full 64-lane blocks + partial/tail
+  auto M = std::make_unique<Model>();
+  Builder b(M->m);
+  M->lp = b.begin_function(FunctionRole::LogProb);
+  const ValueId a = b.param(Type::scalar());
+  const ValueId b_p = b.param(Type::scalar());
+  const ValueId th = b.param(Type::scalar());
+  const ValueId xs = b.param(Type::vec(N));
+  const ValueId ys = b.param(Type::vec(N));
+  b.for_loop(
+      b.constant_i32(0), b.constant_i32(N - 1), {},
+      [&](ValueId iv, const std::vector<ValueId>&) {
+        const ValueId xi = b.extract(xs, {iv});
+        const ValueId yi = b.extract(ys, {iv});
+        const ValueId ax = b.binary(BinaryOp::Add, a, xi);
+        const ValueId by = b.binary(BinaryOp::Add, b_p, yi);
+        const ValueId mx = b.binary(BinaryOp::Fmax, ax, by);
+        const ValueId mn = b.binary(BinaryOp::Fmin, ax, by);
+        const ValueId lse = b.binary(BinaryOp::LogSumExp, mx, mn);
+        const ValueId lde =
+            b.binary(BinaryOp::LogDiffExp,
+                     b.binary(BinaryOp::Add, mx, b.constant(2.0)), mn);
+        const ValueId pos_y = b.binary(BinaryOp::Fmax, by, b.constant(0.25));
+        const ValueId ml = b.binary(BinaryOp::MultiplyLog, ax, pos_y);
+        const ValueId lm = b.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                                   {th, lse, lde}, Type::scalar());
+        b.target_add(b.binary(BinaryOp::Add, lm, ml));
+        return std::vector<ValueId>{};
+      });
+  for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+    if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+  AdOptions aopt;
+  aopt.joint = true;
+  M->ad = build_reverse_ad(M->m, M->lp, aopt);
+  lower_to_core(M->m);
+
+  std::shared_ptr<const JitRunner> code;
+  if (jit_available()) {
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries en;
+    en.fwd = M->ad.fwdbwd_fn;
+    code = JitRunner::compile(M->m, en, pol, "fmax_fmin_callouts");
+    expect_true("fmax_fmin_callouts JIT compiles", code && code->compiled());
+  }
+
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (int mode : {0, 1}) {  // 0 finite, 1 with NaN/Inf/signed-zero lanes
+    std::vector<double> pt(3 + 2 * N);
+    pt[0] = 0.7;
+    pt[1] = -0.3;
+    pt[2] = 0.4;
+    for (int k = 0; k < N; ++k) {
+      pt[3 + (size_t)k] = 0.5 + 0.02 * (k % 17);
+      pt[3 + N + (size_t)k] = -0.2 + 0.015 * (k % 13);
+    }
+    if (mode == 1) {
+      pt[3 + 5] = nan;
+      pt[3 + N + 5] = 1.0;
+      pt[3 + 11] = 1.0;
+      pt[3 + N + 11] = nan;
+      pt[3 + 17] = nan;
+      pt[3 + N + 17] = nan;
+      pt[3 + 23] = -0.7;     // ax = 0.0
+      pt[3 + N + 23] = 0.3;  // by = 0.0
+      pt[3 + 29] = inf;
+      pt[3 + N + 29] = 2.0;
+    }
+    if (mode == 0) {
+      auto run = runner(*M);
+      std::vector<double> g(pt.size());
+      const double lp = run->gradient(pt.data(), 1.0, g.data());
+      expect_true("fmax_fmin_callouts finite lp", std::isfinite(lp));
+      if (code) {
+        auto rj = runner(*M);
+        rj->set_jit(code);
+        std::vector<double> gj(pt.size());
+        const double lpj = rj->gradient(pt.data(), 1.0, gj.data());
+        expect_true("fmax_fmin_callouts lp interp==JIT",
+                    std::memcmp(&lpj, &lp, sizeof(double)) == 0);
+        expect_true(
+            "fmax_fmin_callouts grad interp==JIT",
+            std::memcmp(gj.data(), g.data(), g.size() * sizeof(double)) == 0);
+      }
+    } else {
+      // NaN log-density fed into log_mix must throw identically in VM and JIT.
+      bool vm_threw = false, jit_threw = false;
+      try {
+        auto run = runner(*M);
+        std::vector<double> g(pt.size());
+        (void)run->gradient(pt.data(), 1.0, g.data());
+      } catch (const std::exception&) {
+        vm_threw = true;
+      }
+      expect_true("fmax_fmin_callouts log_mix NaN VM throws", vm_threw);
+      if (code) {
+        try {
+          auto rj = runner(*M);
+          rj->set_jit(code);
+          std::vector<double> gj(pt.size());
+          (void)rj->gradient(pt.data(), 1.0, gj.data());
+        } catch (const std::exception&) {
+          jit_threw = true;
+        }
+        expect_true("fmax_fmin_callouts log_mix NaN JIT throws", jit_threw);
+      }
+    }
+  }
+}
+
 void test_block_arm_skip() {
   constexpr int N = 130;  // two full blocks and a tail of two
   auto M = std::make_unique<Model>();
@@ -11837,6 +12100,8 @@ int main() {
       {"map_loop_block", test_map_loop_block},
       {"block_arm_skip", test_block_arm_skip},
       {"block_arm_skip_finite", test_block_arm_skip_finite},
+      {"block_fmax_fmin_and_callouts", test_block_fmax_fmin_and_callouts},
+      {"block_logit_hypot_phi_inv_phi", test_block_logit_hypot_phi_inv_phi},
       {"chunk_reduce_64", test_chunk_reduce_64},
       {"m2_expanded_block_simd_parity", test_m2_expanded_block_simd_parity},
       {"jit_vector_log1m", test_jit_vector_log1m},

@@ -106,11 +106,13 @@ struct BlockGen {
   Value lane_iota;
 
   // The tile programs' runs: [first, last) instruction ranges, fused when
-  // every instruction in it is simple.
+  // every instruction in it is simple and shares the same arm guard mask.
   struct Run {
     size_t first, last;
     bool fused;
+    uint16_t guards;
   };
+  Value guards_ok_;
   std::vector<Run> runs;
   std::vector<int> run_of;  // per instruction
   // Per tile: whether code outside a run (or the commit) reads it.
@@ -157,6 +159,8 @@ struct BlockGen {
       case BinaryOp::Div:
       case BinaryOp::And:
       case BinaryOp::Or:
+      case BinaryOp::Fmax:
+      case BinaryOp::Fmin:
         return true;
       default:
         return false;
@@ -202,19 +206,23 @@ struct BlockGen {
                ((BinaryOp)I.sub == BinaryOp::MultiplyLog && I.da == p.sink);
       case K::AccUnary:
         return !I.callout && inline_unary_pb((UnaryOp)I.sub);
+      case K::LogMix:
+      case K::AccLogMix:
+        return false;
     }
     return false;
   }
   // The binary_pullback_of laws that lane_instr computes inline.
   static bool inline_binary_pb(BinaryOp o) {
     return o == BinaryOp::Add || o == BinaryOp::Sub || o == BinaryOp::Mul ||
-           o == BinaryOp::Div;
+           o == BinaryOp::Div || o == BinaryOp::Fmax || o == BinaryOp::Fmin;
   }
   // Tiles that I reads (destinations it adds onto included).
   static void reads_of(const Instr& I, std::vector<int32_t>& r) {
     r.clear();
     for (int32_t t : {I.a, I.b, I.c, I.d})
       if (t >= 0) r.push_back(t);
+    if (I.k == K::AccLogMix && I.y >= 0) r.push_back(I.y);
     if (I.k == K::AccSelect && I.d >= 0) r.pop_back();  // d is a mask index
     switch (I.k) {
       case K::AccAdd:
@@ -233,6 +241,11 @@ struct BlockGen {
       case K::AccBinary:
         r.push_back(I.da);
         r.push_back(I.db);
+        break;
+      case K::AccLogMix:
+        r.push_back(I.da);
+        r.push_back(I.db);
+        r.push_back(I.dc);
         break;
       default:
         break;
@@ -260,10 +273,14 @@ struct BlockGen {
     run_of.assign(n, -1);
     for (size_t i = 0; i < n;) {
       const bool f = inline_ok(p.code[i]);
+      const uint16_t g = p.code[i].guards;
       size_t j = i + 1;
       if (f)
-        while (j < n && inline_ok(p.code[j])) ++j;
-      runs.push_back(Run{i, j, f});
+        while (j < n && inline_ok(p.code[j]) && p.code[j].guards == g) ++j;
+      else if (g != 0)
+        // Non-fused guarded ops share a run only with the same guard mask.
+        while (j < n && !inline_ok(p.code[j]) && p.code[j].guards == g) ++j;
+      runs.push_back(Run{i, j, f, g});
       for (size_t k = i; k < j; ++k) run_of[k] = (int)runs.size() - 1;
       i = j;
     }
@@ -282,6 +299,10 @@ struct BlockGen {
       }
     }
     for (int32_t t : p.target_tiles) always_store[(size_t)t] = 1;
+    // Guard conditions must be in memory unless loop-invariant.
+    for (const auto& G : p.guards)
+      if (G.cond >= 0 && (size_t)G.cond < always_store.size())
+        always_store[(size_t)G.cond] = 1;
     // The loop variable's tile: in memory when a call or the commit reads
     // it; fused runs compute it.
     if (p.iv >= 0) {
@@ -577,6 +598,22 @@ struct BlockGen {
           case BinaryOp::Or:
             set_mask(it, I.y, b().bor(nonzero(it, I.a), nonzero(it, I.b)));
             return;
+          case BinaryOp::Fmax:
+          case BinaryOp::Fmin: {
+            const bool is_max = (BinaryOp)I.sub == BinaryOp::Fmax;
+            const Value b_nan = b().cmp(Cond::Ne, z, z);
+            const Value cmp = b().cmp(is_max ? Cond::Gt : Cond::Lt, x, z);
+            const Value both_z = b().band(b().cmp(Cond::Eq, x, vsplat(0.0)),
+                                          b().cmp(Cond::Eq, z, vsplat(0.0)));
+            const Value xb = b().bitcast(x, Type::I64V);
+            const Value zb = b().bitcast(z, Type::I64V);
+            const Value zpick = b().bitcast(
+                is_max ? b().band(xb, zb) : b().bor(xb, zb), Type::F64V);
+            y = b().vselect(cmp, x, z);
+            y = b().vselect(both_z, zpick, y);
+            y = b().vselect(b_nan, x, y);
+            break;
+          }
           default:
             y = b().div(x, z);
             break;
@@ -691,8 +728,11 @@ struct BlockGen {
         return;
       case K::RejectNonFinite: {
         const Value a = get(it, I.a);
-        if (I.flag)
+        if (I.flag == 1)
           fail_unless(it, b().cmp(Cond::Lt, b().abs(a), vsplat(kInf)));
+        else if (I.flag == 2)
+          fail_unless(it, b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
+                                   b().cmp(Cond::Le, a, vsplat(1.0))));
         else
           fail_any(it, b().cmp(Cond::Ne, a, a));
         return;
@@ -728,6 +768,35 @@ struct BlockGen {
         return;
       }
       case K::AccBinary: {
+        const auto bo = (BinaryOp)I.sub;
+        if (bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) {
+          const bool is_max = bo == BinaryOp::Fmax;
+          const bool a_active = I.law == 0 || (I.law & 1u) != 0;
+          const bool b_active = I.law == 0 || (I.law & 2u) != 0;
+          const bool ge_law = (I.law == 1);
+          const Value x = get(it, I.a), y = get(it, I.b), t = get(it, I.d);
+          const Value x_nan = b().cmp(Cond::Ne, x, x);
+          const Value y_nan = b().cmp(Cond::Ne, y, y);
+          const Value both_nan = b().band(x_nan, y_nan);
+          const Value beats = b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
+                                             : (ge_law ? Cond::Le : Cond::Lt),
+                                      x, y);
+          const Value not_x_nan = b().cmp(Cond::Eq, x, x);
+          const Value a_wins = b().bor(y_nan, b().band(not_x_nan, beats));
+          const Value nan_v = vsplat(std::numeric_limits<double>::quiet_NaN());
+          if (I.da != p.sink && a_active) {
+            const Value cur = get(it, I.da);
+            const Value miss = ge_law ? b().add(cur, vsplat(0.0)) : cur;
+            const Value routed = b().vselect(a_wins, b().add(cur, t), miss);
+            set(it, I.da, b().vselect(both_nan, nan_v, routed));
+          }
+          if (I.db != p.sink && b_active) {
+            const Value cur = get(it, I.db);
+            const Value routed = b().vselect(a_wins, cur, b().add(cur, t));
+            set(it, I.db, b().vselect(both_nan, nan_v, routed));
+          }
+          return;
+        }
         // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
         const Value t = get(it, I.d);
         Value pa, pb;
@@ -955,6 +1024,29 @@ struct BlockGen {
                      0b111111},
                  {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), n,
                   e.ci32((int32_t)I.law)});
+        return;
+      case K::LogMix:
+        if (full && I.callout)
+          b().call(I.callout,
+                   Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I64, Type::I32},
+                       0b1111},
+                   {T(I.a), T(I.b), T(I.c), T(I.y), n32});
+        else
+          b().call((const void*)I.lane,
+                   Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64},
+                       0b1111},
+                   {T(I.a), T(I.b), T(I.c), T(I.y), n});
+        return;
+      case K::AccLogMix:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                      Type::I64, Type::I64, Type::I64, Type::I64},
+                     0b11111111},
+                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.y), T(I.da), T(I.db),
+                  T(I.dc), n});
         return;
       default:
         e.fail("block: unexpected call instruction");
@@ -1614,7 +1706,8 @@ struct BlockGen {
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
     if (B > 0 && B < blk::kTile) tile_lanes = B;
-    fuse_commit = runs.size() == 1 && runs[0].fused && scatters_commute();
+    fuse_commit = p.guards.empty() && runs.size() == 1 && runs[0].fused &&
+                  scatters_commute();
     fuse_chunk = fuse_commit && chunk && chunk_accs() <= chunk_acc_room();
     if (chunk && !fuse_chunk) fuse_commit = false;
     chunk_scatter = fuse_chunk && no_lane_fails();
@@ -1995,6 +2088,93 @@ struct BlockGen {
         inv[I.y] = b().load(Type::F64, tile_addr(I.y), 0, bank_tag);
       }
     }
+    if (!p.guards.empty()) {
+      Value gok = e.ci32(0);
+      for (size_t g = 0; g < p.guards.size(); ++g) {
+        Value fin = e.ci32(1);
+        for (uint32_t v : plan.arm_guards[g].finite) {
+          const Value val =
+              b().load(Type::F64, e.V_, (int32_t)(e.voff(ValueId{v}) * 8),
+                       e.key_tag(e.voff(ValueId{v})));
+          fin = b().band(fin, finite(val));
+        }
+        gok = b().bor(gok, b().shl(fin, e.ci32((int32_t)g)));
+      }
+      guards_ok_ = gok;
+    }
+  }
+
+  // Returns i32: 0 = mixed, 1 = all false (== 0.0), 2 = all true (!= 0.0).
+  Value eval_guard_cond(int32_t cond_tile, Value n) {
+    const auto it_inv = inv.find(cond_tile);
+    if (it_inv != inv.end()) {
+      const Value nz = b().cmp(Cond::Ne, it_inv->second, cf(0.0));
+      return b().select(nz, e.ci32(2), e.ci32(1));
+    }
+    const int32_t all_bits = (1 << W) - 1;
+    const mj::Block head = e.block({Type::I64, Type::I32, Type::I32});
+    const mj::Block chk_end = e.block();
+    const mj::Block body = e.block();
+    const mj::Block done = e.block({Type::I32});
+    b().br(head, {ci(0), e.ci32(0), e.ci32(0)});
+    b().set_block(head);
+    const Value i = b().param(head, 0);
+    const Value st = b().param(head, 1);
+    const Value sf = b().param(head, 2);
+    const Value mixed = b().band(b().cmp(Cond::Ne, st, e.ci32(0)),
+                                 b().cmp(Cond::Ne, sf, e.ci32(0)));
+    b().br_cond(mixed, done, {e.ci32(0)}, chk_end, {});
+    b().set_block(chk_end);
+    const Value end_res =
+        b().select(b().cmp(Cond::Eq, st, e.ci32(0)), e.ci32(1), e.ci32(2));
+    b().br_cond(b().cmp(Cond::Ge, i, n), done, {end_res}, body, {});
+    b().set_block(body);
+    const Value cv = lane_ld(Type::F64V, cond_tile, i);
+    const Value mm = b().band(b().movemask(b().cmp(Cond::Ne, cv, vsplat(0.0))),
+                              e.ci32(all_bits));
+    const Value nst = b().bor(st, mm);
+    const Value nsf = b().bor(sf, b().bxor(mm, e.ci32(all_bits)));
+    b().br(head, {b().add(i, ci(W)), nst, nsf});
+    b().set_block(done);
+    return b().param(done, 0);
+  }
+
+  // Fills shadow tiles skipped by `holds` in instruction range [first, last).
+  void fill_skipped_shadows(size_t first, size_t last, Value holds, Value n) {
+    if (p.fills.empty()) return;
+    for (size_t k = first; k < last; ++k) {
+      const Instr& I = p.code[k];
+      for (const int32_t t : {I.da, I.db, I.dc}) {
+        if (!is_shadow(t)) continue;
+        std::vector<const blk::Prog::Fill*> matches;
+        for (const blk::Prog::Fill& F : p.fills)
+          if (F.tile == t && ((I.guards >> F.guard) & 1u))
+            matches.push_back(&F);
+        if (matches.empty()) continue;
+        if (matches.size() == 1 &&
+            I.guards == (uint16_t)(1u << matches[0]->guard)) {
+          bcast_tile(t, matches[0]->v, n);
+          continue;
+        }
+        const mj::Block done = e.block();
+        for (size_t m = 0; m < matches.size(); ++m) {
+          const auto* F = matches[m];
+          const mj::Block do_fill = e.block();
+          const mj::Block next_check = e.block();
+          b().br_cond(
+              b().cmp(Cond::Ne,
+                      b().band(holds, e.ci32((int32_t)(1u << F->guard))),
+                      e.ci32(0)),
+              do_fill, {}, next_check, {});
+          b().set_block(do_fill);
+          bcast_tile(t, F->v, n);
+          b().br(done, {});
+          b().set_block(next_check);
+        }
+        b().br(done, {});
+        b().set_block(done);
+      }
+    }
   }
 
   // run_tiles(s, n, true): the shadows' start, then each run.
@@ -2020,8 +2200,59 @@ struct BlockGen {
         bcast_tile(p.shadow0 + k, -0.0, n);
       if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
     }
+    const bool use_guards = !p.guards.empty();
+    Value known = use_guards ? e.ci32(0) : Value{};
+    Value holds = use_guards ? e.ci32(0) : Value{};
     for (size_t r = 0; r < runs.size(); ++r) {
       const Run& R = runs[r];
+      if (!use_guards || R.guards == 0) {
+        if (R.fused) {
+          fused_run(R.first, R.last, (int)r, s, n, fail, false);
+        } else {
+          for (size_t k = R.first; k < R.last; ++k)
+            call_instr(p.code[k], n, true);
+        }
+        if (!e.err_.empty()) return;
+        continue;
+      }
+      // Lazily evaluate any unknown guards in R.guards & guards_ok_.
+      uint32_t seen_groups = 0;
+      for (uint32_t ask = (uint32_t)R.guards; ask; ask &= ask - 1) {
+        const uint32_t gi = (uint32_t)__builtin_ctz(ask);
+        if (gi >= p.guards.size()) continue;
+        const blk::Prog::Guard& G = p.guards[gi];
+        if (seen_groups & G.same) continue;
+        seen_groups |= G.same;
+        const Value unk =
+            b().band(b().band(e.ci32((int32_t)R.guards), guards_ok_),
+                     b().bxor(known, e.ci32(-1)));
+        const Value need = b().cmp(
+            Cond::Ne, b().band(unk, e.ci32((int32_t)G.same)), e.ci32(0));
+        const mj::Block do_chk = e.block(),
+                        after_chk = e.block({Type::I32, Type::I32});
+        b().br_cond(need, do_chk, {}, after_chk, {known, holds});
+        b().set_block(do_chk);
+        const Value st = eval_guard_cond(G.cond, n);
+        const Value nknown = b().bor(known, e.ci32((int32_t)G.same));
+        const Value h_true = b().band(guards_ok_, e.ci32((int32_t)G.same_true));
+        const Value h_false =
+            b().band(guards_ok_, e.ci32((int32_t)(G.same & ~G.same_true)));
+        const Value add_h = b().select(
+            b().cmp(Cond::Eq, st, e.ci32(2)), h_true,
+            b().select(b().cmp(Cond::Eq, st, e.ci32(1)), h_false, e.ci32(0)));
+        b().br(after_chk, {nknown, b().bor(holds, add_h)});
+        b().set_block(after_chk);
+        known = b().param(after_chk, 0);
+        holds = b().param(after_chk, 1);
+      }
+      const Value skip = b().cmp(
+          Cond::Ne, b().band(holds, e.ci32((int32_t)R.guards)), e.ci32(0));
+      const mj::Block skip_b = e.block(), run_b = e.block(), cont_b = e.block();
+      b().br_cond(skip, skip_b, {}, run_b, {});
+      b().set_block(skip_b);
+      fill_skipped_shadows(R.first, R.last, holds, n);
+      b().br(cont_b, {});
+      b().set_block(run_b);
       if (R.fused) {
         fused_run(R.first, R.last, (int)r, s, n, fail, false);
       } else {
@@ -2029,6 +2260,8 @@ struct BlockGen {
           call_instr(p.code[k], n, true);
       }
       if (!e.err_.empty()) return;
+      b().br(cont_b, {});
+      b().set_block(cont_b);
     }
   }
   void bcast_tile(int32_t t, double x, Value n) {

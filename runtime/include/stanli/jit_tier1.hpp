@@ -1,7 +1,11 @@
 // Process-once veclift-JIT Tier 1 micro-kernels for portable builds:
 //   - dot_value, dot_pullback, bulk_add_adj
-//   - block_exp, block_log, block_log1p_unchecked, block_inv_logit,
-//     block_log1p_exp, block_erfc, block_lgamma
+//   - block_exp, block_log, block_log1p_unchecked, block_log1m_unchecked,
+//     block_expm1, block_tanh, block_tanh_slope, block_sinh, block_cosh,
+//     block_pow, block_inv_logit, block_log1p_exp, block_logit, block_phi,
+//     block_sin, block_cos, block_cos_slope, block_tan, block_atan, block_asin,
+//     block_acos, block_atan2, block_erfc, block_erfc_slope, block_erf,
+//     block_erf_slope, block_lgamma, block_digamma, block_lbeta
 //
 // Zero AOT SIMD bloat, zero -m compiler flags, zero Stan Math / Eigen / Boost
 // / veclift headers exposed here. Fork-safe on POSIX via getpid()-keyed atomic
@@ -51,6 +55,8 @@ using DotPullbackFn = void (*)(double* dst, const double* x, int64_t n,
                                double seed);
 using BulkAddAdjFn = void (*)(double* dst, const double* src, int64_t n);
 using BlockUnaryFn = void (*)(const double* in, double* out, int32_t nb);
+using BlockBinaryFn = void (*)(const double* a, const double* b, double* out,
+                               int32_t nb);
 using BlockUnaryFallbackFn = void (*)(const double* in, double* out, int32_t nb,
                                       double (*fallback)(double));
 using BlockLgammaFn = void (*)(const double* in, double* out, int32_t nb,
@@ -64,10 +70,32 @@ struct Kernels {
   BlockUnaryFn block_exp = nullptr;
   BlockUnaryFn block_log = nullptr;
   BlockUnaryFn block_log1p_unchecked = nullptr;
+  BlockUnaryFn block_log1m_unchecked = nullptr;
+  BlockUnaryFn block_expm1 = nullptr;
+  BlockUnaryFn block_tanh = nullptr;
+  BlockUnaryFn block_tanh_slope = nullptr;
+  BlockUnaryFn block_sinh = nullptr;
+  BlockUnaryFn block_cosh = nullptr;
+  BlockBinaryFn block_pow = nullptr;
   BlockUnaryFallbackFn block_inv_logit = nullptr;
   BlockUnaryFallbackFn block_log1p_exp = nullptr;
+  BlockUnaryFn block_logit = nullptr;
+  BlockUnaryFn block_phi = nullptr;
+  BlockUnaryFn block_sin = nullptr;
+  BlockUnaryFn block_cos = nullptr;
+  BlockUnaryFn block_cos_slope = nullptr;
+  BlockUnaryFn block_tan = nullptr;
+  BlockUnaryFn block_atan = nullptr;
+  BlockUnaryFn block_asin = nullptr;
+  BlockUnaryFn block_acos = nullptr;
+  BlockBinaryFn block_atan2 = nullptr;
   BlockUnaryFn block_erfc = nullptr;
+  BlockUnaryFn block_erfc_slope = nullptr;
+  BlockUnaryFn block_erf = nullptr;
+  BlockUnaryFn block_erf_slope = nullptr;
   BlockLgammaFn block_lgamma = nullptr;
+  BlockUnaryFn block_digamma = nullptr;
+  BlockBinaryFn block_lbeta = nullptr;
   uint64_t epoch = 0;  // owning process epoch (getpid() on POSIX)
 };
 
@@ -124,6 +152,26 @@ inline bool has_block_erfc() noexcept {
   const Kernels* k = dispatch();
   return k != nullptr && k->block_erfc != nullptr;
 }
+inline bool has_block_erfc_slope() noexcept {
+  const Kernels* k = dispatch();
+  return k != nullptr && k->block_erfc_slope != nullptr;
+}
+inline bool has_block_erf() noexcept {
+  const Kernels* k = dispatch();
+  return k != nullptr && k->block_erf != nullptr;
+}
+inline bool has_block_erf_slope() noexcept {
+  const Kernels* k = dispatch();
+  return k != nullptr && k->block_erf_slope != nullptr;
+}
+inline bool has_block_digamma() noexcept {
+  const Kernels* k = dispatch();
+  return k != nullptr && k->block_digamma != nullptr;
+}
+inline bool has_block_lbeta() noexcept {
+  const Kernels* k = dispatch();
+  return k != nullptr && k->block_lbeta != nullptr;
+}
 inline int target_lanes() noexcept { return detail::target_lanes_impl(); }
 inline bool target_has_fma() noexcept { return detail::target_has_fma_impl(); }
 
@@ -134,6 +182,11 @@ inline constexpr const Kernels* dispatch() noexcept { return nullptr; }
 inline constexpr bool available() noexcept { return false; }
 inline constexpr bool dispatch_active() noexcept { return false; }
 inline constexpr bool has_block_erfc() noexcept { return false; }
+inline constexpr bool has_block_erfc_slope() noexcept { return false; }
+inline constexpr bool has_block_erf() noexcept { return false; }
+inline constexpr bool has_block_erf_slope() noexcept { return false; }
+inline constexpr bool has_block_digamma() noexcept { return false; }
+inline constexpr bool has_block_lbeta() noexcept { return false; }
 inline constexpr int target_lanes() noexcept { return 0; }
 inline constexpr bool target_has_fma() noexcept { return false; }
 
