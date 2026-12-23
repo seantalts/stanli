@@ -164,7 +164,7 @@ class StanLirRunner {
   // accumulates in CmdStan).
   void reverse_continue(const double* out_adj, double lp_adj, double* in_adj);
   // The plain function on values only (log_prob<double>).
-  double forward_values(const double* in, double* out);
+  double forward_values(const double* in, double* out, WaRng* rng = nullptr);
   // The forward-only generated-quantities function.
   void write_array(const double* in, double* out, WaRng* rng = nullptr);
 

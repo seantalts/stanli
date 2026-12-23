@@ -93,7 +93,7 @@ struct Report {
     w.Key("callback");
     w.StartObject();
     str("name", *p.callback_name);
-    str("value_engine", p.callback_program ? "stanlir" : "mir_interpreter");
+    str("value_engine", p.callback_program ? "stanlir" : "unavailable");
     str("refusal", *p.callback_refusal);
     str("derivative", !reverse ? "not_used" : "solver_dependent");
     flag("fresh_interpreter_per_call", !p.callback_program);
@@ -327,7 +327,7 @@ void report_execution_function(const std::string& name, bool compiled,
   r.start("execution_function_selection");
   r.str("function", name);
   r.str("phase", "standalone_function");
-  r.str("value_engine", compiled ? "stanlir" : "mir_interpreter");
+  r.str("value_engine", compiled ? "stanlir" : "unavailable");
   r.str("refusal", refusal);
   r.number("values", values);
   emit_diagnostic(r.finish());

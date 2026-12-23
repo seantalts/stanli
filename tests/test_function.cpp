@@ -165,12 +165,30 @@ int main() {
     tuple_args.set_real("x", 1.5);
     tuple_args.set_real("p.1", 4.0);
     tuple_args.set_int("p.2", 3);
-    const std::vector<DataMap::Entry> leaves = tupled.results(tuple_args);
-    check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
-              leaves[0].dims.empty() &&
-              leaves[1].r == std::vector<double>({1.5, 1.5, 1.5}) &&
-              leaves[1].dims == std::vector<int64_t>{3},
-          "a tuple function returns each leaf");
+    tupled.set_execution_report(true);
+    {
+      stanli_test::StdoutCapture diagnostic(stderr);
+      const std::vector<DataMap::Entry> leaves = tupled.results(tuple_args);
+      const auto report = diagnostic.finish();
+      check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
+                leaves[0].dims.empty() &&
+                leaves[1].r == std::vector<double>({1.5, 1.5, 1.5}) &&
+                leaves[1].dims == std::vector<int64_t>{3} &&
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos,
+            "a tuple function returns each leaf on StanLIR");
+    }
+    {
+      DataMap empty_tuple_args = tuple_args;
+      empty_tuple_args.set_int("p.2", 0);
+      const std::vector<DataMap::Entry> leaves =
+          tupled.results(empty_tuple_args);
+      check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
+                leaves[0].dims.empty() && leaves[1].r.empty() &&
+                leaves[1].dims == std::vector<int64_t>{0},
+            "a tuple function preserves zero-length leaves");
+    }
     throws_with([&] { tupled(tuple_args); }, "returns a tuple",
                 "a tuple function refuses a single-result call");
 
@@ -215,8 +233,8 @@ int main() {
       check(got.r == want && got.dims == std::vector<int64_t>{n},
             "specialization follows every integer value and zero extent");
     }
-    // Isolated signatures after saturation use the established value engine;
-    // a repeated new signature then promotes without repeated compilation.
+    // Isolated signatures after saturation compile ephemerally without
+    // evicting cached plans; a repeated new signature then promotes into cache.
     for (int n : {20, 21}) {
       DataMap input;
       input.set_real("x", .5);
@@ -226,8 +244,11 @@ int main() {
       const auto report = diagnostic.finish();
       check(
           got.r.size() == (size_t)n &&
+              report.find("\"value_engine\":\"stanlir\"") !=
+                  std::string::npos &&
+              report.find("\"interpreter_events\":[]") != std::string::npos &&
               report.find("awaiting a repeated signature") != std::string::npos,
-          "one-off signatures avoid recompilation after cache saturation");
+          "one-off signatures avoid cache eviction after cache saturation");
     }
     {
       DataMap input;
@@ -358,8 +379,32 @@ int main() {
       const int n = x > 0 ? 2 : 3;
       check(got.r == std::vector<double>(n, x) &&
                 got.dims == std::vector<int64_t>{n} &&
-                report.find("\"event\":") != std::string::npos,
-            "shape-changing returns refuse without caching a real value");
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos &&
+                report.find("\"event\":") == std::string::npos,
+            "shape-changing returns run via concrete StanLIR specialization");
+    }
+    {
+      Function dynamic_print(
+          "functions {\n"
+          "  vector dyn_p(real x) {\n"
+          "    print(\"dyn:\", x);\n"
+          "    if (x > 0) return rep_vector(x, 2);\n"
+          "    return rep_vector(x, 3);\n"
+          "  }\n"
+          "}\n",
+          "dyn_p");
+      for (double x : {1., -1.}) {
+        DataMap input;
+        input.set_real("x", x);
+        stanli_test::StdoutCapture capture;
+        const auto got = compiled_call(dynamic_print, input);
+        const int n = x > 0 ? 2 : 3;
+        check(got.r == std::vector<double>(n, x) &&
+                  capture.finish() == "dyn:" + std::to_string((int)x) + "\n",
+              "concrete specialization executes print exactly once");
+      }
     }
     Function observed(source, "observed");
     for (double x : {1., -1., 2.}) {
@@ -385,11 +430,11 @@ int main() {
         throws_with([&] { (void)guarded(input); }, "linspaced_vector",
                     "constructor error occurs only on the executed branch");
       else
-        check(guarded(input).r == std::vector<double>{x},
-              "compile-time domain errors refuse without rejecting an untaken "
-              "branch");
+        check(compiled_call(guarded, input).r == std::vector<double>{x},
+              "compile-time constructor errors defer without rejecting an "
+              "untaken branch");
       check(capture.finish() == "checked:" + std::to_string((int)x) + "\n",
-            "refused speculative compilation preserves exactly one print");
+            "deferred constructor compilation preserves exactly one print");
     }
     Function rng(source, "unseeded_rng");
     throws_with([&] { (void)rng(DataMap{}); }, "normal_rng",
@@ -449,10 +494,10 @@ int main() {
             "integer fallback preserves negative division and remainder");
     }
     Function noop(source, "noop");
-    const auto empty_result = noop(DataMap{});
+    const auto empty_result = compiled_call(noop, DataMap{});
     check(empty_result.r.empty() && empty_result.i.empty() &&
               empty_result.dims.empty(),
-          "void fallback preserves the empty result writer call");
+          "void function compiles on StanLIR and preserves empty writer call");
 
     Function real_identity(source, "real_identity");
     const DataMap::Entry promoted_real = compiled_call(real_identity, ints);
@@ -500,6 +545,10 @@ int main() {
       const auto report = diagnostic.finish();
       check(!got.is_int && got.i.empty() &&
                 got.r == std::vector<double>{1.5 * (double)wide} &&
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos &&
+                report.find("\"event\":") == std::string::npos &&
                 report.find("integer input mirrors") != std::string::npos,
             "noncanonical integer mirrors preserve the legacy C++ API result");
       input.set_int("x", (int)wide);

@@ -1079,6 +1079,16 @@ class Lowerer {
   void check_matching_dims(const mir::Stmt& s);
   void deferred_error(MessageError error, const std::string& text);
   void validate_size(const mir::Stmt& s);
+  void validate_size_positive(const mir::Stmt& s);
+  void validate_size_unit_vector(const mir::Stmt& s);
+  void check_greater_or_equal(const mir::Stmt& s);
+  struct CsrTriple {
+    std::vector<double> w;
+    std::vector<double> v;
+    std::vector<double> u;
+  };
+  std::optional<CsrTriple> extract_csr(const Val& raw,
+                                       const std::string& name) const;
   void track_target_delta(const Val& v, ValueId x);
 
   // --- expressions
@@ -1309,6 +1319,8 @@ class Lowerer {
   std::optional<Val> jac_sum_;
   // LowerResult::jacobian_terms.
   bool jacobian_terms_ = false;
+  // LowerResult::used_rng.
+  bool used_rng_ = false;
   // write_array's columns in emission order.
   std::vector<Val> columns_;
   std::vector<WriteColumn> column_info_;
@@ -1387,8 +1399,8 @@ class Lowerer {
     if (recurring)
       refuse("recursive user-defined function '" + recurring->name +
              "' is not supported beyond inlining depth " +
-             std::to_string(active_udfs_.size()));
-    refuse("function inlining too deep");
+             std::to_string(active_udfs_.size()) + " (recursion too deep)");
+    refuse("function inlining too deep (recursion too deep)");
   }
 
   // A rolled loop of a whole model whose body refuses is unrolled where it
@@ -1423,6 +1435,7 @@ class Lowerer {
     size_t versioned_stmts = 0, versioned_lists = 0, origin_log = 0;
     std::string last_deferred;
     bool jacobian_terms = false;
+    bool used_rng = false;
   };
   LoopSnapshot take_snapshot();
   void restore_snapshot(const LoopSnapshot& at);
@@ -1488,8 +1501,8 @@ Binding* Lowerer::data_binding(const std::string& name) {
     refuse("data " + name + " does not match its view");
   if (values.empty()) {
     v.known = true;
-  } else if (v.scalar()) {
-    // Data never changes: a scalar folds.
+  } else if (v.scalar() || opts.fold_reals) {
+    // Data never changes: a scalar (or any data when fold_reals is set) folds.
     v.known = true;
     v.kv = values;
   } else {
@@ -2422,6 +2435,7 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.origin_log = origin_log_.size();
   at.last_deferred = last_deferred_;
   at.jacobian_terms = jacobian_terms_;
+  at.used_rng = used_rng_;
   return at;
 }
 
@@ -2476,6 +2490,7 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   versioned_lists_.resize(at.versioned_lists);
   last_deferred_ = at.last_deferred;
   jacobian_terms_ = at.jacobian_terms;
+  used_rng_ = at.used_rng;
 }
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
@@ -2883,6 +2898,14 @@ void Lowerer::stmt(const mir::Stmt& s) {
         validate_size(s);
         return;
       }
+      if (mir::internal_name(s) == "FnValidateSizePositive") {
+        validate_size_positive(s);
+        return;
+      }
+      if (mir::internal_name(s) == "FnValidateSizeUnitVector") {
+        validate_size_unit_vector(s);
+        return;
+      }
       if (mir::internal_name(s) == "FnWriteParam" && opts.write_columns) {
         write_param(s);
         return;
@@ -2893,6 +2916,10 @@ void Lowerer::stmt(const mir::Stmt& s) {
       }
       if (mir::library_name(s) == "check_matching_dims") {
         check_matching_dims(s);
+        return;
+      }
+      if (mir::library_name(s) == "check_greater_or_equal") {
+        check_greater_or_equal(s);
         return;
       }
       if (const auto action = message_action(mir::internal_name(s))) {
@@ -3121,15 +3148,67 @@ std::string csr_values_message(const std::string& name) {
          "matrix must be data";
 }
 
+// Scans a known or data-pool matrix in row-major order, matching
+// stan::math::csr_extract (x != 0.0, 1-based v and u).
+std::optional<Lowerer::CsrTriple> Lowerer::extract_csr(
+    const Val& raw, const std::string& name) const {
+  const Val a = chunk_view(raw);
+  if (a.kind != ViewKind::Matrix) refuse(name + ": argument must be a matrix");
+  if (!a.known && a.len != 0) return std::nullopt;
+  if ((int64_t)a.kv.size() != a.len) return std::nullopt;
+  CsrTriple out;
+  out.u.reserve((size_t)a.rows + 1);
+  for (int64_t r = 0; r < a.rows; ++r) {
+    out.u.push_back((double)(out.w.size() + 1));
+    for (int64_t c = 0; c < a.cols; ++c) {
+      const double x = a.kv[(size_t)(c * a.rows + r)];
+      if (x != 0.0) {
+        out.w.push_back(x);
+        out.v.push_back((double)(c + 1));
+      }
+    }
+  }
+  out.u.push_back((double)(out.w.size() + 1));
+  return out;
+}
+
 void Lowerer::multi_assign(const mir::Stmt& s) {
   const mir::Expr& call = s.rhs;
   if (call.kind != mir::Expr::FunApp)
     refuse("assignment of several results from " + call.name);
   std::vector<Val> values;
+  if (call.name == "csr_extract" && call.fn_lib == mir::Expr::Lib::StanLib &&
+      call.args.size() == 1) {
+    if (s.fn_args.size() != 3)
+      refuse("csr_extract returned the wrong number of values");
+    const Val arg = expr(call.args[0]);
+    if (std::optional<CsrTriple> csr = extract_csr(arg, call.name)) {
+      Val w;
+      w.kind = ViewKind::Vector;
+      w.len = (int64_t)csr->w.size();
+      w.known = true;
+      w.kv = std::move(csr->w);
+      Val v;
+      v.kind = ViewKind::Array;
+      v.len = (int64_t)csr->v.size();
+      v.dims = {v.len};
+      v.is_int = true;
+      v.known = true;
+      v.kv = std::move(csr->v);
+      Val u;
+      u.kind = ViewKind::Array;
+      u.len = (int64_t)csr->u.size();
+      u.dims = {u.len};
+      u.is_int = true;
+      u.known = true;
+      u.kv = std::move(csr->u);
+      values = {std::move(w), std::move(v), std::move(u)};
+    }
+  }
   const bool data_args =
       std::all_of(call.args.begin(), call.args.end(),
                   [](const mir::Expr& a) { return a.data_only; });
-  if (call.fn_lib == mir::Expr::Lib::StanLib && data_args &&
+  if (values.empty() && call.fn_lib == mir::Expr::Lib::StanLib && data_args &&
       opts.fold_results &&
       !shaped_builtin_spec(call.name, call.args.size(),
                            BuiltinShapePolicy::MatrixOp)) {
@@ -3900,6 +3979,121 @@ void Lowerer::validate_size(const mir::Stmt& s) {
       [] {});
 }
 
+void Lowerer::validate_size_positive(const mir::Stmt& s) {
+  if (!mir_common::named_check_args(s, 3))
+    refuse("malformed FnValidateSizePositive");
+  const Val n = expr(s.fn_args[2]);
+  if (!n.scalar() || !n.is_int)
+    refuse("FnValidateSizePositive of a non-integer");
+  const std::string head =
+      "Found dimension size less than one in constrained type declaration "
+      "(simplex, sum_to_zero_vector, etc.); variable=" +
+      s.fn_args[0].lit_s + "; dimension size expression=" + s.fn_args[1].lit_s +
+      "; expression value=";
+  if (n.known) {
+    if (n.kv[0] < 1)
+      deferred_error(MessageError::InvalidArgument,
+                     head + std::to_string((long)n.kv[0]));
+    return;
+  }
+  const ValueId v = materialize(n);
+  runtime_if(
+      b_.cmp(CmpOp::Lt, v, b_.constant_i32(1)),
+      [&] {
+        MessageSpec spec;
+        spec.chunks = {head, ""};
+        spec.error = MessageError::InvalidArgument;
+        MessageShape shape;
+        shape.integer = true;
+        spec.shapes = {shape};
+        b_.message(OpKind::Reject, spec, {v});
+      },
+      [] {});
+}
+
+void Lowerer::validate_size_unit_vector(const mir::Stmt& s) {
+  if (!mir_common::named_check_args(s, 3))
+    refuse("malformed FnValidateSizeUnitVector");
+  const Val n = expr(s.fn_args[2]);
+  if (!n.scalar() || !n.is_int)
+    refuse("FnValidateSizeUnitVector of a non-integer");
+  const std::string eq1 =
+      "Found dimension size one in unit vector declaration. "
+      "One-dimensional unit vector is discrete "
+      "but the target distribution must be continuous. "
+      "variable=" +
+      s.fn_args[0].lit_s + "; dimension size expression=" + s.fn_args[1].lit_s;
+  const std::string lt1_head =
+      "Found dimension size less than one in unit vector declaration; "
+      "variable=" +
+      s.fn_args[0].lit_s + "; dimension size expression=" + s.fn_args[1].lit_s +
+      "; expression value=";
+  if (n.known) {
+    if (n.kv[0] == 1)
+      deferred_error(MessageError::InvalidArgument, eq1);
+    else if (n.kv[0] < 1)
+      deferred_error(MessageError::InvalidArgument,
+                     lt1_head + std::to_string((long)n.kv[0]));
+    return;
+  }
+  const ValueId v = materialize(n);
+  runtime_if(
+      b_.cmp(CmpOp::Le, v, b_.constant_i32(1)),
+      [&] {
+        runtime_if(
+            b_.cmp(CmpOp::Eq, v, b_.constant_i32(1)),
+            [&] {
+              MessageSpec spec;
+              spec.chunks = {eq1};
+              spec.error = MessageError::InvalidArgument;
+              b_.message(OpKind::Reject, spec, {});
+            },
+            [&] {
+              MessageSpec spec;
+              spec.chunks = {lt1_head, ""};
+              spec.error = MessageError::InvalidArgument;
+              MessageShape shape;
+              shape.integer = true;
+              spec.shapes = {shape};
+              b_.message(OpKind::Reject, spec, {v});
+            });
+      },
+      [] {});
+}
+
+void Lowerer::check_greater_or_equal(const mir::Stmt& s) {
+  if (!mir_common::named_check_args(s, 4))
+    refuse("malformed check_greater_or_equal");
+  const Val y = expr(s.fn_args[2]);
+  const Val low = expr(s.fn_args[3]);
+  if (!y.scalar() || !y.is_int || !low.scalar() || !low.is_int)
+    refuse("check_greater_or_equal of a non-integer");
+  const std::string prefix =
+      s.fn_args[0].lit_s + ": " + s.fn_args[1].lit_s + " is ";
+  const std::string mid = ", but must be greater than or equal to ";
+  if (y.known && low.known) {
+    if (!(y.kv[0] >= low.kv[0]))
+      deferred_error(MessageError::Domain,
+                     prefix + std::to_string((long)y.kv[0]) + mid +
+                         std::to_string((long)low.kv[0]));
+    return;
+  }
+  const ValueId yv = materialize(y);
+  const ValueId lv = materialize(low);
+  runtime_if(
+      b_.cmp(CmpOp::Lt, yv, lv),
+      [&] {
+        MessageSpec spec;
+        spec.chunks = {prefix, mid, ""};
+        spec.error = MessageError::Domain;
+        MessageShape shape;
+        shape.integer = true;
+        spec.shapes = {shape, shape};
+        b_.message(OpKind::Reject, spec, {yv, lv});
+      },
+      [] {});
+}
+
 void Lowerer::deferred_error(MessageError error, const std::string& text) {
   MessageSpec spec;
   spec.chunks = {text};
@@ -3911,6 +4105,7 @@ void Lowerer::deferred_error(MessageError error, const std::string& text) {
 }
 
 void Lowerer::message(const mir::Stmt& s, MessageAction action) {
+  if (action == MessageAction::Print && opts.suppress_print) return;
   std::vector<ValueId> values;
   std::vector<MessageShape> shapes;
   MessageSpec spec = lower_message_arguments(
@@ -5338,9 +5533,9 @@ std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
 }
 
 Val Lowerer::rng(const mir::Expr& e) {
-  // Only generated quantities draw. A callback or a standalone function has
-  // no generator bound.
-  if (!opts.in_write_array)
+  // Only generated quantities (or blocks with allow_rng, such as transformed
+  // data) draw. A callback or a standalone function has no generator bound.
+  if (!opts.in_write_array && !opts.allow_rng)
     refuse("random number generator " + e.name +
            " outside generated "
            "quantities");
@@ -5630,6 +5825,7 @@ Val Lowerer::rng(const mir::Expr& e) {
         const ValueId loc =
             b_.gather_run(mu, b_.constant_i32((int32_t)(k * n)), (int32_t)n);
         draws.push_back(b_.rng(at, {loc, sigma}, {Type::vec((int32_t)n)})[0]);
+        used_rng_ = true;
       }
       Val drawn = args[0];
       drawn.leaf = ViewKind::Vector;
@@ -5665,6 +5861,7 @@ Val Lowerer::rng(const mir::Expr& e) {
   const uint32_t at = b_.add_site(std::move(site));
   const Type t = out.scalar() ? Type::scalar() : Type::vec((int32_t)out_len);
   ValueId y = b_.rng(at, ins, {t})[0];
+  used_rng_ = true;
   if (out.is_int && out.scalar()) y = b_.cast(CastOp::ToI32, y);
   out.v = y;
   return out;
@@ -8585,12 +8782,46 @@ Val Lowerer::call(const mir::Expr& e) {
       values.push_back(v.kv[0]);
     }
     ConstructorValue built;
+    const auto defer_ctor_error = [&](const std::exception& error) -> Val {
+      std::string msg = error.what();
+      if (msg.rfind(e.name + ":", 0) != 0) msg = e.name + ": " + msg;
+      deferred_error(message_error_of(error), msg);
+      Val empty;
+      empty.len = 0;
+      empty.is_int = e.unsized.leaf == mir::UnsizedLeaf::Int;
+      empty.known = true;
+      const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
+      if (e.unsized.depth > 0) {
+        empty.kind = ViewKind::Array;
+        empty.leaf = leaf;
+        empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
+      } else if (leaf != ViewKind::Flat) {
+        empty.kind = leaf;
+      } else {
+        switch (ctor->constructor_container) {
+          case FunctionContainerKind::Vector:
+            empty.kind = ViewKind::Vector;
+            break;
+          case FunctionContainerKind::RowVector:
+            empty.kind = ViewKind::RowVector;
+            break;
+          case FunctionContainerKind::Matrix:
+            empty.kind = ViewKind::Matrix;
+            break;
+          default:
+            empty.kind = ViewKind::Array;
+            empty.dims = {0};
+            break;
+        }
+      }
+      return empty;
+    };
     try {
       built = evaluate_constructor_builtin(*ctor, values);
     } catch (const std::domain_error& error) {
-      refuse(e.name + ": " + error.what());
+      return defer_ctor_error(error);
     } catch (const std::invalid_argument& error) {
-      refuse(e.name + ": " + error.what());
+      return defer_ctor_error(error);
     }
     Val out;
     out.known = true;
@@ -9420,6 +9651,28 @@ Val Lowerer::call(const mir::Expr& e) {
         return elementwise_unary(entry.second, 0, a, false);
       }
   }
+  if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
+       e.name == "csr_extract_u") &&
+      e.args.size() == 1) {
+    const Val arg = expr(e.args[0]);
+    if (std::optional<CsrTriple> csr = extract_csr(arg, e.name)) {
+      Val out;
+      out.known = true;
+      if (e.name == "csr_extract_w") {
+        out.kind = ViewKind::Vector;
+        out.len = (int64_t)csr->w.size();
+        out.kv = std::move(csr->w);
+      } else {
+        out.kind = ViewKind::Array;
+        out.is_int = true;
+        out.kv =
+            e.name == "csr_extract_v" ? std::move(csr->v) : std::move(csr->u);
+        out.len = (int64_t)out.kv.size();
+        out.dims = {out.len};
+      }
+      return out;
+    }
+  }
   if (std::optional<Val> v = extern_value(e)) return *v;
   if (e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
       e.name == "csr_extract_u")
@@ -9954,6 +10207,7 @@ LowerResult lower_model_once(
     r.reduce_sum_chunks = std::move(L.reduce_sum_chunks_);
     r.reduce_sum_notice = std::move(L.reduce_sum_notice_);
     r.jacobian_terms = L.jacobian_terms_;
+    r.used_rng = L.used_rng_;
     return r;
   } catch (const Refuse& r) {
     // A loop nested in the refused one that made a known integer unknown
@@ -10069,7 +10323,8 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args) {
+                                        const std::vector<CallbackArg>& args,
+                                        bool fold_reals) {
   if (f.arg_names.size() != args.size() ||
       f.arg_views.size() != f.arg_names.size())
     return refused("standalone function arguments do not match its formals");
@@ -10089,6 +10344,25 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
       const mir::UnsizedView& view = f.arg_views[k];
       vars.push_back(false);
       if (a.is_int) {
+        if (fold_reals && !a.reals.empty()) {
+          if (view.depth) {
+            if ((int64_t)a.reals.size() != a.len)
+              refuse("integer array values do not match its length");
+            Val v;
+            v.kind = ViewKind::Array;
+            v.dims = callback_array_dimensions(a, view);
+            v.len = a.len;
+            v.is_int = true;
+            v.known = true;
+            v.kv = a.reals;
+            vals.push_back(std::move(v));
+          } else {
+            if (a.reals.size() != 1)
+              refuse("an integer formal with several values");
+            vals.push_back(known_scalar(a.reals[0], true));
+          }
+          continue;
+        }
         if (view.depth) {
           std::vector<long> values(a.ints.begin(), a.ints.end());
           vals.push_back(
@@ -10101,7 +10375,13 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
         continue;
       }
       Val v = callback_view(view, a.len, &a);
-      if (v.scalar()) {
+      if (fold_reals && !a.reals.empty()) {
+        const int64_t expected = v.scalar() ? 1 : a.len;
+        if ((int64_t)a.reals.size() != expected)
+          refuse("concrete real argument values do not match its length");
+        v.known = true;
+        v.kv = a.reals;
+      } else if (v.scalar()) {
         v.v = b.param(Type::scalar(), false, false);
         ins.push_back(LiveIn{f.arg_names[k], 1, false, false});
       } else if (a.len == 0) {
@@ -10113,27 +10393,44 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
       vals.push_back(v);
     }
     const std::optional<Val> out = L.callee_body(f, vals, vars, false);
-    if (!out) refuse("standalone function returns no value");
-    b.set_results({L.as_real(*out)});
+    std::vector<Val> leaves;
+    if (f.results.empty()) {
+      // Void function: no outputs.
+    } else if (f.results.size() == 1) {
+      if (!out) refuse("standalone function returns no value");
+      leaves.push_back(*out);
+    } else {
+      if (L.results_.size() != f.results.size())
+        refuse("standalone function returned the wrong number of values");
+      leaves = L.results_;
+    }
+    std::vector<ValueId> results;
+    std::vector<LiveOut> outs;
+    std::vector<OuterValue> views;
+    views.reserve(leaves.size());
+    for (size_t k = 0; k < leaves.size(); ++k) {
+      const Val& v = leaves[k];
+      const int64_t n_out = v.scalar() ? 1 : v.len;
+      OuterValue view = outer_of(v);
+      view.active = false;
+      view.static_var = false;
+      views.push_back(std::move(view));
+      if (!v.scalar() && v.len == 0) continue;
+      results.push_back(L.as_real(v));
+      const std::string out_name =
+          leaves.size() == 1 ? "result" : "result." + std::to_string(k + 1);
+      outs.push_back(LiveOut{out_name, n_out, v.is_int});
+    }
+    b.set_results(results);
     auto p = finish_program(m, L.fn_, false, false);
     p->kind = ProgramKind::Function;
     p->ins = std::move(ins);
-    const int64_t n_out = out->scalar() ? 1 : out->len;
-    p->outs = {LiveOut{"result", n_out, out->is_int}};
-    OuterValue view;
-    view.kind = out->kind;
-    view.leaf = out->leaf;
-    view.len = n_out;
-    view.rows = out->rows;
-    view.cols = out->cols;
-    view.dims = out->dims;
-    view.is_int = out->is_int;
-    view.active = false;
-    view.static_var = false;
+    p->outs = std::move(outs);
     LowerResult r;
     r.ok = true;
     r.program = std::move(p);
-    r.out_views = {std::move(view)};
+    r.out_views = std::move(views);
+    r.used_rng = L.used_rng_;
     return r;
   } catch (const Refuse& r) {
     return refused(r.why);

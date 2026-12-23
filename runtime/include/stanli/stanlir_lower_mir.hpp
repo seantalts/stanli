@@ -104,6 +104,8 @@ struct LowerResult {
   // whether or not ModelLowerOptions::include_jacobian added it. Without
   // one, the programs for both settings are the same.
   bool jacobian_terms = false;
+  // Whether any OP_RNG draw site was emitted during lowering.
+  bool used_rng = false;
   int restarts = 0;
 };
 
@@ -218,6 +220,13 @@ struct ParamRead {
 struct ModelLowerOptions {
   const FunMap* funs = nullptr;
   bool in_write_array = false;
+  // Permit `_rng` calls outside write_array (e.g., transformed data).
+  bool allow_rng = false;
+  // Suppress FnPrint statements (e.g., data-extent probes).
+  bool suppress_print = false;
+  // Bind concrete data values (including real containers) as known constants
+  // so data-dependent control flow, indexing, and sizes fold at compile time.
+  bool fold_reals = false;
   // CmdStan's jacobian__: whether log_prob adds the log Jacobian of each
   // parameter's change of variables, `jacobian +=` terms and the `_jacobian`
   // transforms' terms. False gives the density that CmdStan's optimize
@@ -351,12 +360,17 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 
 // A standalone Stan function called with fixed integer arguments and fixed
 // shapes. Real arguments become inactive live-ins, in graph order, named
-// after their formals; integer arguments are compile-time constants. The
-// one output, "result", holds the return value in graph order, and
-// out_views[0] describes its shape.
+// after their formals; integer arguments are compile-time constants. When
+// `fold_reals` is true, concrete scalar/container argument values in
+// `CallbackArg::reals` (in graph order) are bound as known constants instead
+// of live-ins, enabling data-dependent return shapes and noncanonical integer
+// mirrors to lower. Outputs match `f.results` (0 for void, 1 for ordinary,
+// N for tuple-returning functions) in `out_views`; zero-length outputs are
+// omitted from `program->outs`.
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args);
+                                        const std::vector<CallbackArg>& args,
+                                        bool fold_reals = false);
 
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs

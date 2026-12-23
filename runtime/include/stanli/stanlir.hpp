@@ -1242,7 +1242,7 @@ class InterpRunner {
   // chunk accumulation bindings once at state construction).
   std::vector<int64_t> param_lengths() const;
   // log_prob<double>: the plain function, values only.
-  double forward_double(const double* params);
+  double forward_double(const double* params, WaRng* rng = nullptr);
   void write_array(const double* params, double* out, WaRng* rng = nullptr);
   // A callback: results of the Fwd, then one vector-Jacobian product per
   // seed. Multi-sweep pairs allow any number of backward sweeps.
