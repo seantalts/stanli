@@ -51,6 +51,61 @@
 // that an earlier test started, add nothing to a count.
 static thread_local bool g_count_allocations = false;
 static std::atomic<int64_t> g_allocated_bytes{0};
+static std::atomic<int64_t> g_malloc_events{0};
+#if defined(__APPLE__)
+#if defined(__has_feature)
+#define STANLI_TEST_HAS_SAN \
+  (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer))
+#else
+#define STANLI_TEST_HAS_SAN 0
+#endif
+#if !STANLI_TEST_HAS_SAN
+#define STANLI_TEST_USE_MALLOC_LOGGER 1
+extern "C" {
+using MallocLoggerFn = void (*)(uint32_t type, uintptr_t arg1, uintptr_t arg2,
+                                uintptr_t arg3, uintptr_t result,
+                                uint32_t num_hot_frames_to_skip);
+extern MallocLoggerFn malloc_logger;
+}
+static MallocLoggerFn g_prev_malloc_logger = nullptr;
+static void counted_malloc_logger(uint32_t type, uintptr_t arg1, uintptr_t arg2,
+                                  uintptr_t arg3, uintptr_t result,
+                                  uint32_t num_hot_frames_to_skip) {
+  // MALLOC_LOG_TYPE_ALLOCATE = 2, MALLOC_LOG_TYPE_DEALLOCATE = 4.
+  constexpr uint32_t kAlloc = 2u;
+  constexpr uint32_t kDealloc = 4u;
+  if (g_count_allocations && (type & (kAlloc | kDealloc)) == kAlloc)
+    g_malloc_events.fetch_add(1, std::memory_order_relaxed);
+  if (g_prev_malloc_logger)
+    g_prev_malloc_logger(type, arg1, arg2, arg3, result,
+                         num_hot_frames_to_skip);
+}
+#endif
+#endif
+struct AllocCountScope {
+  AllocCountScope() {
+    g_allocated_bytes.store(0, std::memory_order_relaxed);
+    g_malloc_events.store(0, std::memory_order_relaxed);
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+    g_prev_malloc_logger = malloc_logger;
+    malloc_logger = counted_malloc_logger;
+#endif
+    g_count_allocations = true;
+  }
+  ~AllocCountScope() {
+    g_count_allocations = false;
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+    malloc_logger = g_prev_malloc_logger;
+    g_prev_malloc_logger = nullptr;
+#endif
+  }
+  int64_t new_bytes() const {
+    return g_allocated_bytes.load(std::memory_order_relaxed);
+  }
+  int64_t malloc_count() const {
+    return g_malloc_events.load(std::memory_order_relaxed);
+  }
+};
 static void* counted_alloc(std::size_t n) {
   if (g_count_allocations)
     g_allocated_bytes.fetch_add(static_cast<int64_t>(n),
@@ -2462,6 +2517,390 @@ static void test_block_hold_reuses_long_buffers() {
             std::to_string(later) + " bytes)");
 }
 
+static void test_zero_heap_kernels() {
+  using namespace stanli;
+  ScratchArena arena;
+  EvalState es;
+  es.work = &arena;
+
+  // Self-check: on macOS without sanitizers, verify malloc_logger actually
+  // intercepts Eigen's direct malloc/posix_memalign allocations (not just
+  // operator new).
+#ifdef STANLI_TEST_USE_MALLOC_LOGGER
+  {
+    int64_t probe_events = 0;
+    {
+      AllocCountScope scope;
+      Eigen::MatrixXd m(16, 16);
+      m.setZero();
+      volatile double sink = m(0, 0);
+      (void)sink;
+      probe_events = scope.malloc_count();
+    }
+    check(probe_events > 0,
+          "zero-heap malloc_logger probe detects Eigen::MatrixXd malloc");
+  }
+#endif
+
+  auto run_zero_heap = [&](const char* label, uint16_t op, auto setup,
+                           bool bwd_only = false) {
+    const Kernel* k = find_kernel(op);
+    if (!k) {
+      check(false, std::string("zero-heap kernel missing: ") + label);
+      return;
+    }
+    KernelCtx ctx{};
+    ctx.eval_state = &es;
+    setup(ctx, k);
+    // Warm up scratch arena slab (and any persistent kernel state).
+    k->forward(ctx);
+    if (k->backward) k->backward(ctx);
+    const std::vector<double> out0(ctx.out.data, ctx.out.data + ctx.out.len);
+
+    // Steady state: must perform zero heap allocations and reproduce bits.
+    for (int i = 0; i < 6; ++i)
+      if (ctx.in_adj[i].data && ctx.in_adj[i].len > 0)
+        std::fill_n(ctx.in_adj[i].data, ctx.in_adj[i].len, 0.0);
+    int64_t bytes = 0;
+    int64_t mallocs = 0;
+    {
+      AllocCountScope scope;
+      if (!bwd_only) k->forward(ctx);
+      if (k->backward) k->backward(ctx);
+      bytes = scope.new_bytes();
+      mallocs = scope.malloc_count();
+    }
+    check(bytes == 0 && mallocs == 0,
+          std::string("zero-heap ") + label + " allocated " +
+              std::to_string(bytes) + " new-bytes / " +
+              std::to_string(mallocs) + " mallocs");
+    bool finite = true;
+    for (int64_t i = 0; i < ctx.out.len; ++i)
+      finite = finite && std::isfinite(ctx.out.data[i]);
+    check(finite, std::string("zero-heap ") + label + " finite output");
+    check(ctx.out.len == static_cast<int64_t>(out0.size()) &&
+              (ctx.out.len == 0 ||
+               std::memcmp(ctx.out.data, out0.data(),
+                           static_cast<size_t>(ctx.out.len) * sizeof(double)) ==
+                   0),
+          std::string("zero-heap ") + label + " repeatable output bits");
+  };
+
+  // 1. GP covariance (ARD + active x replay across all 4 families).
+  for (GpCov fam : {kGpExpQuad, kGpExponential, kGpMatern32, kGpMatern52}) {
+    constexpr int64_t N = 6, D = 3;
+    std::vector<double> x(N * D), rho = {0.7, 1.3, 2.1}, out(N * N),
+                                  out_adj(N * N, 0.25);
+    std::vector<double> x_adj(N * D, 0.0), rho_adj(D, 0.0);
+    double sigma = 1.4, sigma_adj = 0.0;
+    for (int64_t i = 0; i < N * D; ++i) x[i] = 0.3 * static_cast<double>(i + 1);
+    const int idata[2] = {static_cast<int>(N), static_cast<int>(D)};
+    GpCovMode mode;
+    mode.family = fam;
+    mode.per_dimension = true;
+    const char* name = fam == kGpExpQuad       ? "gp_exp_quad_ard"
+                       : fam == kGpExponential ? "gp_exponential_ard"
+                       : fam == kGpMatern32    ? "gp_matern32_ard"
+                                               : "gp_matern52_ard";
+    run_zero_heap(name, OP_GP_COV, [&](KernelCtx& ctx, const Kernel*) {
+      ctx.variant = mode.byte();
+      ctx.idata = idata;
+      ctx.n_idata = 2;
+      ctx.n_in = 3;
+      ctx.in[0] = {x.data(), N * D};
+      ctx.in[1] = {&sigma, 1};
+      ctx.in[2] = {rho.data(), D};
+      ctx.out = {out.data(), N * N};
+      ctx.out_adj_vec = {out_adj.data(), N * N};
+      ctx.in_adj[0] = {x_adj.data(), N * D};
+      ctx.in_adj[1] = {&sigma_adj, 1};
+      ctx.in_adj[2] = {rho_adj.data(), D};
+    });
+  }
+
+  // 2. Softmax / log_softmax (interleaved grouped).
+  {
+    constexpr int64_t G = 4, W = 5;
+    std::vector<double> x(G * W), out(G * W), out_adj(G * W, 0.1),
+        x_adj(G * W, 0.0);
+    for (int64_t i = 0; i < G * W; ++i) x[i] = 0.2 * static_cast<double>(i) - 1;
+    const int idata[3] = {static_cast<int>(G), static_cast<int>(W), 1};
+    for (auto op : {OP_SOFTMAX, OP_LOG_SOFTMAX}) {
+      run_zero_heap(
+          op == OP_SOFTMAX ? "softmax_grouped" : "log_softmax_grouped", op,
+          [&](KernelCtx& ctx, const Kernel*) {
+            ctx.idata = idata;
+            ctx.n_idata = 3;
+            ctx.n_in = 1;
+            ctx.in[0] = {x.data(), G * W};
+            ctx.out = {out.data(), G * W};
+            ctx.out_adj_vec = {out_adj.data(), G * W};
+            ctx.in_adj[0] = {x_adj.data(), G * W};
+          });
+    }
+  }
+
+  // 3. Matvec backward (noalias check).
+  {
+    constexpr int64_t R = 16, C = 8;
+    std::vector<double> X(R * C, 0.25), b(C, 0.5), out(R), out_adj(R, 0.1),
+        b_adj(C, 0.0);
+    const int idata[2] = {static_cast<int>(R), static_cast<int>(C)};
+    run_zero_heap("matvec", OP_MATVEC, [&](KernelCtx& ctx, const Kernel*) {
+      ctx.idata = idata;
+      ctx.n_idata = 2;
+      ctx.n_in = 2;
+      ctx.in[0] = {X.data(), R * C};
+      ctx.in[1] = {b.data(), C};
+      ctx.out = {out.data(), R};
+      ctx.out_adj_vec = {out_adj.data(), R};
+      ctx.in_adj[1] = {b_adj.data(), C};
+    });
+  }
+
+  // 4. Student-t quantile function backward with active nu.
+  {
+    std::vector<double> p = {0.2, 0.7, 0.85}, nu = {4.0, 5.0, 6.0},
+                        mu = {0.0, 0.1, -0.2}, sig = {1.0, 1.2, 0.8};
+    std::vector<double> out(3), out_adj(3, 0.5);
+    std::vector<double> pa(3), nua(3), mua(3), siga(3);
+    run_zero_heap("student_t_qf", OP_STUDENT_T_QF,
+                  [&](KernelCtx& ctx, const Kernel*) {
+                    ctx.n_in = 4;
+                    ctx.in[0] = {p.data(), 3};
+                    ctx.in[1] = {nu.data(), 3};
+                    ctx.in[2] = {mu.data(), 3};
+                    ctx.in[3] = {sig.data(), 3};
+                    ctx.out = {out.data(), 3};
+                    ctx.out_adj_vec = {out_adj.data(), 3};
+                    ctx.in_adj[0] = {pa.data(), 3};
+                    ctx.in_adj[1] = {nua.data(), 3};
+                    ctx.in_adj[2] = {mua.data(), 3};
+                    ctx.in_adj[3] = {siga.data(), 3};
+                  });
+  }
+
+  // 5. Wiener 4-param lpdf (including seeded pass via non-matching active).
+  {
+    std::vector<double> y = {0.8, 1.1}, a = {1.5, 1.5}, t = {0.2, 0.2},
+                        b = {0.5, 0.5}, d = {0.4, 0.4};
+    std::vector<double> ya(2), aa(2), ta(2), ba(2), da(2), scratch(10);
+    double out = 0.0;
+    run_zero_heap("wiener_lpdf", OP_WIENER_LPDF,
+                  [&](KernelCtx& ctx, const Kernel*) {
+                    ctx.n_in = 5;
+                    ctx.variant = DensityMode{0x1fu, false, false}.byte();
+                    ctx.in[0] = {y.data(), 2};
+                    ctx.in[1] = {a.data(), 2};
+                    ctx.in[2] = {t.data(), 2};
+                    ctx.in[3] = {b.data(), 2};
+                    ctx.in[4] = {d.data(), 2};
+                    ctx.out = {&out, 1};
+                    ctx.out_adj = 1.0;
+                    ctx.scratch = scratch.data();
+                    ctx.in_adj[0] = {ya.data(), 2};
+                    ctx.in_adj[1] = {aa.data(), 2};
+                    ctx.in_adj[2] = {ta.data(), 2};
+                    ctx.in_adj[3] = {ba.data(), 2};
+                    ctx.in_adj[4] = {da.data(), 2};
+                  });
+  }
+
+  // 6. Tail CDFs: von_mises_lcdf, neg_binomial_2_lcdf, neg_binomial_2_lccdf.
+  {
+    std::vector<double> x = {0.2, -0.5, 0.7}, mu = {0.1, 0.2, -0.1},
+                        kap = {2.0, 5.0, 12.0};
+    std::vector<double> xa(3), mua(3), kapa(3), scratch(9);
+    double out = 0.0;
+    run_zero_heap("von_mises_lcdf", OP_VON_MISES_LCDF,
+                  [&](KernelCtx& ctx, const Kernel*) {
+                    ctx.n_in = 3;
+                    ctx.in[0] = {x.data(), 3};
+                    ctx.in[1] = {mu.data(), 3};
+                    ctx.in[2] = {kap.data(), 3};
+                    ctx.out = {&out, 1};
+                    ctx.out_adj = 1.0;
+                    ctx.scratch = scratch.data();
+                    ctx.in_adj[0] = {xa.data(), 3};
+                    ctx.in_adj[1] = {mua.data(), 3};
+                    ctx.in_adj[2] = {kapa.data(), 3};
+                  });
+  }
+  {
+    const int n_int[3] = {2, 5, 8};
+    std::vector<double> mu = {3.0, 4.0, 6.0}, phi = {2.0, 2.5, 3.0};
+    std::vector<double> mua(3), phia(3), scratch(6);
+    double out = 0.0;
+    for (auto op : {OP_NEG_BINOMIAL_2_LCDF, OP_NEG_BINOMIAL_2_LCCDF}) {
+      run_zero_heap(op == OP_NEG_BINOMIAL_2_LCDF ? "nb2_lcdf" : "nb2_lccdf", op,
+                    [&](KernelCtx& ctx, const Kernel*) {
+                      ctx.n_in = 2;
+                      ctx.idata = n_int;
+                      ctx.n_idata = 3;
+                      ctx.in[0] = {mu.data(), 3};
+                      ctx.in[1] = {phi.data(), 3};
+                      ctx.out = {&out, 1};
+                      ctx.out_adj = 1.0;
+                      ctx.scratch = scratch.data();
+                      ctx.in_adj[0] = {mua.data(), 3};
+                      ctx.in_adj[1] = {phia.data(), 3};
+                    });
+    }
+  }
+
+  // 7. Structured constrains (unit_vector, corr_matrix, cov_matrix, chol_corr,
+  //    stochastic_column, sum_to_zero_mat).
+  {
+    constexpr int K = 4, raw_tri = K * (K - 1) / 2, raw_cov = K * (K + 1) / 2,
+                  raw_max = (K - 1) * K;
+    std::vector<double> y(raw_max, 0.2), out(K * K), out_adj(K * K, 0.1),
+        y_adj(raw_max, 0.0), scratch(1 + 3 * raw_tri + K, 0.0);
+    double lp = 0.0;
+    const int id_corr[3] = {1, raw_tri, K};
+    const int id_cov[3] = {1, raw_cov, K};
+    const int id_uv[3] = {1, K, K};
+    const int id_st[4] = {1, (K - 1) * K, K, K};
+    const int id_szm[4] = {1, (K - 1) * (K - 1), K, K};
+    auto bind_c = [&](KernelCtx& ctx, const int* id, int nid, int64_t r,
+                      int64_t c) {
+      ctx.idata = id;
+      ctx.n_idata = nid;
+      ctx.n_in = 1;
+      ctx.in[0] = {y.data(), r};
+      ctx.in_adj[0] = {y_adj.data(), r};
+      ctx.out = {out.data(), c};
+      ctx.out_adj_vec = {out_adj.data(), c};
+      ctx.out2 = {&lp, 1};
+      ctx.out2_adj = 1.0;
+      ctx.scratch = scratch.data();
+    };
+    // Forward passes for cov_matrix and chol_corr are zero-heap as well; the
+    // other four still delegate forward to Stan Math's owning *_constrain
+    // helpers, so verify their scratch-backed backward passes at 0 allocs.
+    run_zero_heap(
+        "constrain_unit_vector_bwd", OP_CONSTRAIN_UNIT_VECTOR,
+        [&](KernelCtx& ctx, const Kernel*) { bind_c(ctx, id_uv, 3, K, K); },
+        /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_corr_matrix_bwd", OP_CONSTRAIN_CORR_MATRIX,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_corr, 3, raw_tri, K * K);
+        },
+        /*bwd_only=*/true);
+    run_zero_heap("constrain_cov_matrix", OP_CONSTRAIN_COV_MATRIX,
+                  [&](KernelCtx& ctx, const Kernel*) {
+                    bind_c(ctx, id_cov, 3, raw_cov, K * K);
+                  });
+    run_zero_heap("constrain_chol_corr", OP_CONSTRAIN_CHOL_CORR,
+                  [&](KernelCtx& ctx, const Kernel*) {
+                    bind_c(ctx, id_corr, 3, raw_tri, K * K);
+                  });
+    run_zero_heap(
+        "constrain_stochastic_col_bwd", OP_CONSTRAIN_STOCHASTIC_COLUMN,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_st, 4, (K - 1) * K, K * K);
+        },
+        /*bwd_only=*/true);
+    run_zero_heap(
+        "constrain_sum_to_zero_mat_bwd", OP_CONSTRAIN_SUM_TO_ZERO_MAT,
+        [&](KernelCtx& ctx, const Kernel*) {
+          bind_c(ctx, id_szm, 4, (K - 1) * (K - 1), K * K);
+        },
+        /*bwd_only=*/true);
+  }
+
+  // 8. log_mix_vec and csr_to_dense_matrix backward.
+  {
+    std::vector<double> theta = {0.2, 0.3, 0.5},
+                        lam = {-1.0, -0.5, -0.2, -0.8, -0.1, -0.9};
+    std::vector<double> ta(3), la(6);
+    double out = 0.0;
+    const int idata[2] = {2, 3};
+    run_zero_heap(
+        "log_mix_vec_bwd", OP_LOG_MIX_VEC,
+        [&](KernelCtx& ctx, const Kernel*) {
+          ctx.idata = idata;
+          ctx.n_idata = 2;
+          ctx.n_in = 2;
+          ctx.in[0] = {theta.data(), 3};
+          ctx.in[1] = {lam.data(), 6};
+          ctx.out = {&out, 1};
+          ctx.out_adj = 1.0;
+          ctx.in_adj[0] = {ta.data(), 3};
+          ctx.in_adj[1] = {la.data(), 6};
+        },
+        /*bwd_only=*/true);
+  }
+  {
+    // 2x3 sparse matrix with 3 nonzeros: (1,1)=1, (1,3)=2, (2,2)=3
+    const int idata[] = {2, 3, 3, 1, 3, 2, 3, 1, 3, 4};
+    std::vector<double> w = {1.0, 2.0, 3.0}, wa(3), out(6), out_adj(6, 0.25);
+    run_zero_heap(
+        "csr_to_dense_bwd", OP_CSR_TO_DENSE_MATRIX,
+        [&](KernelCtx& ctx, const Kernel*) {
+          ctx.idata = idata;
+          ctx.n_idata = 10;
+          ctx.n_in = 1;
+          ctx.in[0] = {w.data(), 3};
+          ctx.out = {out.data(), 6};
+          ctx.out_adj_vec = {out_adj.data(), 6};
+          ctx.in_adj[0] = {wa.data(), 3};
+        },
+        /*bwd_only=*/true);
+  }
+
+  // 9. Edge-case parity: svd_bwd preserves left-to-right d_inv scaling before
+  // multiplying by In_VVt so large finite V_adj does not overflow.
+  {
+    const Kernel* k = find_kernel(OP_SVD);
+    check(k != nullptr && k->backward != nullptr, "svd kernel registered");
+    const int idata[2] = {1, 3};
+    double a[3] = {0.919402, 1.255926, 1.255926};
+    // Packed output: U (1x1), d (1), V (3x1).
+    double out[5] = {1.0, 2.0, 0.459701, 0.627963, 0.627963};
+    double out_adj[5] = {0.0, 0.0, 1.5e308, -1.5e308, -1.5e308};
+    double a_adj[3] = {0.0, 0.0, 0.0};
+    KernelCtx ctx{};
+    ctx.eval_state = &es;
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.n_in = 1;
+    ctx.in[0] = {a, 3};
+    ctx.in_adj[0] = {a_adj, 3};
+    ctx.out = {out, 5};
+    ctx.out_adj_vec = {out_adj, 5};
+    k->backward(ctx);
+    check(std::isfinite(a_adj[0]) && std::isfinite(a_adj[1]) &&
+              std::isfinite(a_adj[2]),
+          "svd_bwd large finite V_adj stays finite with left-associated d_inv");
+  }
+
+  // 10. Edge-case parity: ARD Matern-3/2 falls back to Stan Math when x/rho
+  // overflows to Inf so diagonal matches Stan Math's NaN.
+  {
+    const Kernel* k = find_kernel(OP_GP_COV);
+    check(k != nullptr && k->forward != nullptr, "gp_cov kernel registered");
+    const int idata[2] = {1, 1};
+    double x[1] = {1e300}, sigma = 1.0, rho[1] = {1e-100}, out[1] = {0.0};
+    GpCovMode mode;
+    mode.family = kGpMatern32;
+    mode.per_dimension = true;
+    KernelCtx ctx{};
+    ctx.eval_state = &es;
+    ctx.variant = mode.byte();
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.n_in = 3;
+    ctx.in[0] = {x, 1};
+    ctx.in[1] = {&sigma, 1};
+    ctx.in[2] = {rho, 1};
+    ctx.out = {out, 1};
+    k->forward(ctx);
+    check(std::isnan(out[0]),
+          "gp_matern32_cov ARD overflowed x/rho preserves NaN diagonal");
+  }
+}
+
 int main() {
   using namespace stanli;
 
@@ -2469,6 +2908,7 @@ int main() {
   test_write_array_foreach_array();
   test_size_query_loop_is_linear();
   test_block_hold_reuses_long_buffers();
+  test_zero_heap_kernels();
 
   // Section A1's five reductions must lower in the autodiff log density, not
   // merely in the generated-quantities program. A zero product and tied maximum

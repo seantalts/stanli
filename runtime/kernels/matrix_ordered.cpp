@@ -78,8 +78,8 @@ double ordered_prim(const KernelCtx& ctx) {
     return 0.0;
   }
   const std::vector<int> y(ctx.idata, ctx.idata + N);
-  const VecD location = CMapV(ctx.in[0].data, ctx.in[0].len);
-  const VecD cutpoints = CMapV(ctx.in[1].data, ctx.in[1].len);
+  const CMapV location(ctx.in[0].data, ctx.in[0].len);
+  const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
   if constexpr (Kind == kOrderedLogistic)
     return location.size() == 1 ? stan::math::ordered_logistic_lpmf<true>(
                                       y, location(0), cutpoints)
@@ -1070,7 +1070,7 @@ void olglm_fwd(KernelCtx& ctx) {
   double* loc = scratch.alloc<double>(static_cast<size_t>(rows));
   const CMapM X(ctx.in[0].data, rows, cols);
   const CMapV beta(ctx.in[1].data, cols);
-  Eigen::Map<VecD>(loc, rows) = X * beta;
+  Eigen::Map<VecD>(loc, rows).noalias() = X * beta;
   double loc_sum = 0.0;
   for (int64_t i = 0; i < rows; ++i) loc_sum += loc[i];
   if (!std::isfinite(loc_sum)) {
@@ -1084,7 +1084,8 @@ void olglm_fwd(KernelCtx& ctx) {
   const double logp = ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts,
                                             dloc, d_cuts, scratch.arena());
   if (need_grad) {
-    Eigen::Map<VecD>(d_beta, cols) = X.transpose() * CMapV(dloc, rows);
+    Eigen::Map<VecD>(d_beta, cols).noalias() =
+        X.transpose() * CMapV(dloc, rows);
     ctx.scratch[conn_off] = kOlglmLocationScratch;
   }
   ctx.out.data[0] = logp;

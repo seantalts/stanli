@@ -39,36 +39,43 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
   const libdbl::CMat A = libdbl::in_mat(ctx, a_slot, n, n);
   const libdbl::CMat B = libdbl::in_mat(ctx, b_slot, n, cols);
   const libdbl::CMat Y_adj = libdbl::seed_mat(ctx, 0, n, cols);
-  const MatD tAt = t * A.transpose();
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  const size_t n2 = static_cast<size_t>(n * n);
+  const size_t nc = static_cast<size_t>(n * cols);
+  Eigen::Map<MatD> tAt(arena->alloc<double>(n2), n, n);
+  tAt.noalias() = t * A.transpose();
   // Always compute Bbar = exp(tA)^T Ybar directly so overflow/underflow in
   // the 2n x 2n Frechet block exponential can never contaminate Bbar.
   if (b_adj)
-    libdbl::adj_mat(ctx, b_slot, n, cols) +=
+    libdbl::adj_mat(ctx, b_slot, n, cols).noalias() +=
         stan::math::matrix_exp(tAt) * Y_adj;
   if ((!a_adj && !t_adj) || cols == 0) return;
   const double ymax = Y_adj.cwiseAbs().maxCoeff();
   const double bmax = B.cwiseAbs().maxCoeff();
   if ((ymax == 0.0 || bmax == 0.0) && tAt.allFinite()) return;
-  MatD E;
+  Eigen::Map<MatD> E(arena->alloc<double>(n2), n, n);
   int total_exp = 0;
   if (ymax == 0.0 || bmax == 0.0) {
-    E = MatD::Zero(n, n);
+    E.setZero();
   } else if (std::isfinite(ymax) && std::isfinite(bmax)) {
     // Form E = Ybar B^T unscaled first so mixed-magnitude entries whose
     // product is already finite (e.g. [2^600, 2^-600] * [0, 2^600]^T = 1)
     // do not lose small entries to pre-scaling underflow. Only fall back to
     // separate power-of-two factor scaling when unscaled E overflows or
     // underflows near subnormal range.
-    E = Y_adj * B.transpose();
+    E.noalias() = Y_adj * B.transpose();
     double emax = E.cwiseAbs().maxCoeff();
     if (!E.allFinite() || emax < 1e-290) {
       const int e_y = std::clamp(std::ilogb(ymax), -1022, 1022);
       const int e_b = std::clamp(std::ilogb(bmax), -1022, 1022);
       // Materialize the scaled factors before multiplying so Eigen cannot fold
       // the two scalar factors together and form (Ybar * B^T) * (s_y * s_b).
-      const MatD Ys = Y_adj * std::ldexp(1.0, -e_y);
-      const MatD Bs = B.transpose() * std::ldexp(1.0, -e_b);
-      E = Ys * Bs;
+      Eigen::Map<MatD> Ys(arena->alloc<double>(nc), n, cols);
+      Eigen::Map<MatD> Bs(arena->alloc<double>(nc), cols, n);
+      Ys.noalias() = Y_adj * std::ldexp(1.0, -e_y);
+      Bs.noalias() = B.transpose() * std::ldexp(1.0, -e_b);
+      E.noalias() = Ys * Bs;
       total_exp = e_y + e_b;
       emax = E.cwiseAbs().maxCoeff();
     }
@@ -78,14 +85,15 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
       total_exp += e_e;
     }
   } else {
-    E = Y_adj * B.transpose();
+    E.noalias() = Y_adj * B.transpose();
   }
-  MatD block = MatD::Zero(2 * n, 2 * n);
+  Eigen::Map<MatD> block(
+      arena->alloc_zero<double>(static_cast<size_t>(4 * n * n)), 2 * n, 2 * n);
   block.topLeftCorner(n, n) = tAt;
   block.bottomRightCorner(n, n) = tAt;
   block.topRightCorner(n, n) = E;
   const MatD X = stan::math::matrix_exp(block);
-  const MatD Ls = X.topRightCorner(n, n);
+  const auto Ls = X.topRightCorner(n, n);
   if (a_adj) {
     if (std::isfinite(t)) {
       int e_t = 0;

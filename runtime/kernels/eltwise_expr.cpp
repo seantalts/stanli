@@ -4,6 +4,7 @@
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/builtin_registry.hpp>
+#include <stanli/jit_blas.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
@@ -644,19 +645,30 @@ void ordering_bwd(KernelCtx&) {}
 // Eigen's packet log, a ulp off libm on some arguments. The matching packet
 // exp is NOT taken: it puts kronecker_gp over its reference gate.
 // out[0..n) = log of in[0..n), as Eigen's array log. in and out may alias.
-static void packet_log(const double* in, double* out, int64_t n) {
-  const Eigen::ArrayXd x = Eigen::Map<const Eigen::ArrayXd>(in, n);
-  Eigen::Map<Eigen::ArrayXd>(out, n) = x.log();
+static void packet_log(const double* in, double* out, int64_t n,
+                       ScratchArena* arena) {
+  if (n <= 0) return;
+  if (in != out && jit_blas::buffers_overlap(in, n, out, n)) [[unlikely]] {
+    ScratchMark mark(arena);
+    double* tmp = mark.arena()->alloc<double>(static_cast<size_t>(n));
+    std::copy_n(in, n, tmp);
+    Eigen::Map<Eigen::ArrayXd>(out, n) =
+        Eigen::Map<const Eigen::ArrayXd>(tmp, n).log();
+    return;
+  }
+  Eigen::Map<Eigen::ArrayXd>(out, n) =
+      Eigen::Map<const Eigen::ArrayXd>(in, n).log();
 }
 
 // Variant kPacketUnaryVariant: one packet run per Eigen object of idata[0]
 // elements (packet_unary.hpp). Variant 0 keeps the whole input as one run.
 void logv_fwd(KernelCtx& ctx) {
   if (ctx.variant == kPacketUnaryVariant) {
+    ScratchArena* arena = ctx_scratch(ctx);
     const int64_t unit = ctx.n_idata > 0 ? ctx.idata[0] : ctx.out.len;
     for (int64_t at = 0; at < ctx.out.len; at += unit)
       packet_log(ctx.in[0].data + at, ctx.out.data + at,
-                 std::min(unit, ctx.out.len - at));
+                 std::min(unit, ctx.out.len - at), arena);
     return;
   }
   out_a(ctx) = in_a(ctx, 0).log();

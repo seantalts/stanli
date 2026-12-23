@@ -239,11 +239,17 @@ void log_mix_vec_bwd(KernelCtx& ctx) {
   const int64_t M = ctx.in[0].len;
   const int64_t arrays = ctx.idata[0] < 0 ? 1 : ctx.idata[0];
   const double w = ctx.out_adj;
+  ScratchMark scratch(ctx_scratch(ctx));
   const CMapVec theta(ctx.in[0].data, M);
-  const Vec<double> log_theta = theta.array().log();
+  Eigen::Map<Vec<double>> log_theta(
+      scratch.arena()->alloc<double>(static_cast<size_t>(M)), M);
+  log_theta = theta.array().log();
+  Eigen::Map<Vec<double>> tmp(
+      scratch.arena()->alloc<double>(static_cast<size_t>(M)), M);
   for (int64_t a = 0; a < arrays; ++a) {
     const CMapVec lam(ctx.in[1].data + a * M, M);
-    const double lp = stan::math::log_sum_exp(log_theta + lam);
+    tmp.noalias() = log_theta + lam;
+    const double lp = stan::math::log_sum_exp(tmp);
     for (int64_t m = 0; m < M; ++m) {
       const double e = std::exp(lam(m) - lp);
       if (a0) ctx.in_adj[0].data[m] += w * e;
@@ -327,7 +333,11 @@ void csr_to_dense_bwd(KernelCtx& ctx) {
   // Stan assigns Y(i, v[idx]) = w[idx] in order, so when a row names a
   // column twice only the last weight reaches Y. Walk each row backward and
   // give the adjoint to the first weight seen per column.
-  std::vector<int64_t> seen_in_row(static_cast<size_t>(ctx.idata[1]), -1);
+  ScratchMark scratch(ctx_scratch(ctx));
+  const int64_t ncols = ctx.idata[1];
+  int64_t* seen_in_row =
+      scratch.arena()->alloc<int64_t>(static_cast<size_t>(ncols));
+  std::fill_n(seen_in_row, ncols, int64_t{-1});
   for (int64_t i = 0; i < m; ++i) {
     const int start = u[i] - 1;
     const int end = u[i + 1] - 1;

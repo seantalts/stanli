@@ -34,38 +34,60 @@ void ginv_bwd(KernelCtx& ctx) {
   // The seed of inv(G), which is n x m.
   const libdbl::CMat inv_adj = libdbl::seed_mat(ctx, 0, n, m);
   libdbl::AdjMat G_adj = libdbl::adj_mat(ctx, 0, m, n);
-  MatD inv_G;
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  const size_t mn = static_cast<size_t>(m * n);
+  const size_t mm = static_cast<size_t>(m * m);
+  const size_t nn = static_cast<size_t>(n * n);
+  Eigen::Map<MatD> inv_G(arena->alloc<double>(mn), n, m);
   if (m == n) {
     Eigen::CompleteOrthogonalDecomposition<MatD> cod =
         G.completeOrthogonalDecomposition();
     if (!(cod.rank() < m)) {
-      inv_G = G.inverse();
-      G_adj -= inv_G.transpose() * inv_adj * inv_G.transpose();
+      inv_G.noalias() = G.inverse();
+      Eigen::Map<MatD> tmp(arena->alloc<double>(mm), m, m);
+      tmp.noalias() = inv_G.transpose() * inv_adj;
+      G_adj.noalias() -= tmp * inv_G.transpose();
       return;
     }
-    inv_G = cod.pseudoInverse();
+    inv_G.noalias() = cod.pseudoInverse();
   } else if (m < n) {
-    inv_G = (G * G.transpose()).ldlt().solve(G).transpose();
+    Eigen::Map<MatD> ggt(arena->alloc<double>(mm), m, m);
+    ggt.noalias() = G * G.transpose();
+    inv_G.noalias() = ggt.ldlt().solve(G).transpose();
   } else {
-    inv_G = (G.transpose() * G).ldlt().solve(G.transpose());
+    Eigen::Map<MatD> gtg(arena->alloc<double>(nn), n, n);
+    gtg.noalias() = G.transpose() * G;
+    inv_G.noalias() = gtg.ldlt().solve(G.transpose());
   }
   // Materialize each product left-to-right (preserving the original grouping
   // so seed scaling happens before multiplying two inv_G factors) and sum
   // into a single delta before adding to G_adj (avoiding premature
   // cancellation against a pre-existing adjoint).
-  const MatD t1a = inv_G.transpose() * inv_adj;
-  const MatD term1 = -(t1a * inv_G.transpose());
-  MatD mg = -(G * inv_G);
+  Eigen::Map<MatD> t1a(arena->alloc<double>(mm), m, m);
+  t1a.noalias() = inv_G.transpose() * inv_adj;
+  Eigen::Map<MatD> term1(arena->alloc<double>(mn), m, n);
+  term1.noalias() = -(t1a * inv_G.transpose());
+  Eigen::Map<MatD> mg(arena->alloc<double>(mm), m, m);
+  mg.noalias() = -(G * inv_G);
   mg.diagonal().array() += 1.0;
-  const MatD t2a = mg * inv_adj.transpose();
-  const MatD t2b = t2a * inv_G;
-  const MatD term2 = t2b * inv_G.transpose();
-  MatD gm = -(inv_G * G);
+  Eigen::Map<MatD> t2a(arena->alloc<double>(mn), m, n);
+  t2a.noalias() = mg * inv_adj.transpose();
+  Eigen::Map<MatD> t2b(arena->alloc<double>(mm), m, m);
+  t2b.noalias() = t2a * inv_G;
+  Eigen::Map<MatD> term2(arena->alloc<double>(mn), m, n);
+  term2.noalias() = t2b * inv_G.transpose();
+  Eigen::Map<MatD> gm(arena->alloc<double>(nn), n, n);
+  gm.noalias() = -(inv_G * G);
   gm.diagonal().array() += 1.0;
-  const MatD t3a = inv_G.transpose() * inv_G;
-  const MatD t3b = t3a * inv_adj.transpose();
-  const MatD term3 = t3b * gm;
-  MatD delta = term1 + term2;
+  Eigen::Map<MatD> t3a(arena->alloc<double>(mm), m, m);
+  t3a.noalias() = inv_G.transpose() * inv_G;
+  Eigen::Map<MatD> t3b(arena->alloc<double>(mn), m, n);
+  t3b.noalias() = t3a * inv_adj.transpose();
+  Eigen::Map<MatD> term3(arena->alloc<double>(mn), m, n);
+  term3.noalias() = t3b * gm;
+  Eigen::Map<MatD> delta(arena->alloc<double>(mn), m, n);
+  delta.noalias() = term1 + term2;
   delta += term3;
   G_adj += delta;
 }

@@ -17,7 +17,9 @@ namespace {
 void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
   const int64_t per_step =
       d.v_matrix ? mat_per_step(d.n, d.r) : vec_per_step(d.n, d.r);
-  std::vector<double> stash(static_cast<size_t>(d.T * per_step));
+  ScratchMark scratch(ctx_scratch(ctx));
+  const size_t stash_len = static_cast<size_t>(d.T * per_step);
+  double* stash = scratch.arena()->alloc<double>(stash_len);
   const double* p = ctx.in[1].data;
   const double* const F_ptr = p;
   p += d.n * d.r;
@@ -31,18 +33,21 @@ void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
   p += d.n;
   const double* const C0_ptr = p;
   KernelCtx replay = ctx;
-  replay.scratch = stash.data();
+  replay.scratch = stash;
   const bool unit_seed = !std::isfinite(ctx.out_adj);
-  std::vector<double> y_grad, packed_grad;
+  double* y_grad = nullptr;
+  double* packed_grad = nullptr;
   if (unit_seed) {
     replay.out_adj = 1.0;
     if (ctx.in_adj[0].data) {
-      y_grad.assign(static_cast<size_t>(ctx.in[0].len), 0.0);
-      replay.in_adj[0].data = y_grad.data();
+      y_grad = scratch.arena()->alloc_zero<double>(
+          static_cast<size_t>(ctx.in[0].len));
+      replay.in_adj[0].data = y_grad;
     }
     if (ctx.in_adj[1].data) {
-      packed_grad.assign(static_cast<size_t>(ctx.in[1].len), 0.0);
-      replay.in_adj[1].data = packed_grad.data();
+      packed_grad = scratch.arena()->alloc_zero<double>(
+          static_cast<size_t>(ctx.in[1].len));
+      replay.in_adj[1].data = packed_grad;
     }
   }
   if (d.v_matrix) {
@@ -55,10 +60,14 @@ void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
     vec_backward(replay, d, F_ptr, G_ptr);
   }
   if (!unit_seed) return;
-  for (size_t i = 0; i < y_grad.size(); ++i)
-    ctx.in_adj[0].data[i] += ctx.out_adj * y_grad[i];
-  for (size_t i = 0; i < packed_grad.size(); ++i)
-    ctx.in_adj[1].data[i] += ctx.out_adj * packed_grad[i];
+  if (y_grad) {
+    for (int64_t i = 0; i < ctx.in[0].len; ++i)
+      ctx.in_adj[0].data[i] += ctx.out_adj * y_grad[i];
+  }
+  if (packed_grad) {
+    for (int64_t i = 0; i < ctx.in[1].len; ++i)
+      ctx.in_adj[1].data[i] += ctx.out_adj * packed_grad[i];
+  }
 }
 
 }  // namespace
