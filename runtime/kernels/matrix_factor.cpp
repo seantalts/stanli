@@ -123,8 +123,17 @@ void chol_fwd(KernelCtx& ctx) {
   check_cholesky_input(ctx, function, a, n);
   MapM l(ctx.out.data, n, n);
   if (l.data() != a.data()) l = a;
-  Eigen::LLT<Eigen::Ref<MatD>> llt(l);
-  if (llt.info() != Eigen::Success || !(l.diagonal().array() > 0.0).all())
+  // For n < 32, Eigen::LLT itself dispatches to llt_inplace::unblocked; calling
+  // it directly preserves bitwise parity with Stan Math while skipping wrapper
+  // overhead. For n >= 32, Eigen::LLT uses blocked factorization.
+  const bool ok =
+      (n < 32)
+          ? (Eigen::internal::llt_inplace<double, Eigen::Lower>::unblocked(l) ==
+                 -1 &&
+             (l.diagonal().array() > 0.0).all())
+          : (Eigen::LLT<Eigen::Ref<MatD>>(l).info() == Eigen::Success &&
+             (l.diagonal().array() > 0.0).all());
+  if (!ok)
     stan::math::throw_domain_error(function, "Matrix",
                                    " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();

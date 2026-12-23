@@ -13,6 +13,7 @@
 // large enough that the two orders of adding could overflow differently,
 // and for an X from the module's data while the runner has other data bound.
 #include <stanli/debug_switch.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/sparse_data_product.hpp>
@@ -31,11 +32,11 @@ namespace stanli {
 SparseProductLimits sparse_product_limits(int64_t rows, int64_t cols,
                                           int64_t cb) {
   SparseProductLimits limits;
-  // The shapes at which the dense kernels call BLAS when it is present: keep
-  // these in step with blas::thresholds() in dense_blas.cpp. Without BLAS
-  // these limits are only more cautious than they need to be.
-  if (cb <= 1 ? (rows >= 256 && cols >= 64) || (rows >= 10000 && cols >= 10)
-              : std::min({rows, cols, cb}) >= 32) {
+  const blas::Thresholds& t = dense_blas::thresholds();
+  if (cb <= 1
+          ? (rows >= t.gemv_min_rows && cols >= t.gemv_min_cols) ||
+                (rows >= t.gemv_tall_min_rows && cols >= t.gemv_tall_min_cols)
+          : std::min({rows, cols, cb}) >= t.gemm_min_dim) {
     limits.max_density = cb <= 1 ? 0.03 : 0.01;
     limits.max_indicator_density = cb <= 1 ? 0.05 : 0.01;
   } else if (cb >= 4) {

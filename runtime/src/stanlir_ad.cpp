@@ -2692,7 +2692,8 @@ void ReverseAd::plan_fused_loops() {
                 ok = false;
                 return;
               }
-              if (pb_[boi.v] && !is_density_pullback(m_, bop) && s.may_throw) {
+              if (pb_[boi.v] && !is_density_pullback(m_, bop) && s.may_throw &&
+                  !(op.law & kForRowPanel)) {
                 ok = false;
                 return;
               }
@@ -2932,7 +2933,9 @@ void ReverseAd::emit_fused_for(OpId oi, RegionId dst) {
 
   b_.set_region(dst);
   const uint8_t law =
-      (orig_law & kForBlock) && block_safe_fused_body(m_, rr) ? kForBlock : 0;
+      ((orig_law & kForBlock) && block_safe_fused_body(m_, rr) ? kForBlock
+                                                               : 0) |
+      (orig_law & kForRowPanel);
   const OpId fused_oi = b_.emit(OpKind::For, 0, {lo, hi}, {}, 0, law, 0, 1, rr);
   for_pairs_.push_back({oi, fused_oi});
   for (uint32_t c : folds.flush) {

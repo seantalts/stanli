@@ -28,6 +28,7 @@
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -120,19 +121,44 @@ struct BlockGen {
   std::vector<std::set<int>> reader_runs;
   std::vector<uint8_t> always_store;
   bool iv_in_memory = false;
-  // Per shadow: whether its fused run starts each step from -0.0 in a
-  // register, so that the block does not fill the tile first.
+  // Per shadow: the fused run index that writes it from -0.0 in a register
+  // (-1 if the block must fill the shadow tile first).
   std::vector<uint8_t> sh_in_reg;
-  // The whole body is one fused run that commits as it goes (no chunk
-  // tree, no deferred scatter).
+  std::vector<int32_t> sh_writer_run;
+  // The whole body (or its chunk_run fused runs) commits / reduces sums in
+  // registers instead of spilling every tile to the bank.
   bool fuse_commit = false;
+  // True only when runs.size() == 1 && runs[0].fused && fuse_commit (partial
+  // blocks and non-chunk loops fuse commit_lane inside fused_run).
+  bool single_run_commit = false;
   // ... and a full block of a chunk-reduce loop sums in registers.
   bool fuse_chunk = false;
-  // ... and its scatters run in its loop (no lane can fail, so a block
-  // that has scattered never replays); a block whose chunk combine is not
-  // finite then commits lane by lane without scattering again.
+  // ... and at least one scatter runs inline inside chunk_run (no lane can
+  // fail and that scatter does not conflict with any other scatter/shadow).
   bool chunk_scatter = false;
-  bool no_scatter = false;  // while emitting that lane commit
+  bool no_scatter = false;  // while emitting relanes (skip inline scatters)
+  // Per instruction in p.code: 1 if AccIndex scatters inline (non-conflicting
+  // and no_lane_fails()); 0 if deferred to commit_deferred.
+  std::vector<uint8_t> scatter_inline;
+  bool has_inline_scatter = false;
+  bool has_deferred_scatter = false;
+  // Active-If mask state during emit_tiles (1-register uint64_t per cond).
+  Value if_masks_ptr;
+  std::vector<uint8_t> if_cond_ready;
+  int32_t cur_if_cond_tile = -1;
+  int32_t cur_if_slot = -1;
+  bool cur_if_want_true = false;
+  Value cur_if_n;
+  // Per-sum chunk_run plan: populated before emit_setup/chunk_run.
+  struct ChunkSum {
+    int32_t t = -1;
+    int32_t mask = -1;      // mask tile for partial shadow, or -1
+    int32_t prod_run = -1;  // run index producing t, or -1 (invariant)
+    bool is_target = false;
+    bool partial = false;
+    bool in_reg = false;  // accumulated in registers inside prod_run
+  };
+  std::vector<ChunkSum> chunk_sums;
 
   // --- classification ---------------------------------------------------
   static bool simple_unary(uint16_t sub) {
@@ -209,6 +235,8 @@ struct BlockGen {
         return !I.callout && inline_unary_pb((UnaryOp)I.sub);
       case K::LogMix:
       case K::AccLogMix:
+      case K::IfBegin:
+      case K::IfEnd:
         return false;
     }
     return false;
@@ -221,6 +249,11 @@ struct BlockGen {
   // Tiles that I reads (destinations it adds onto included).
   static void reads_of(const Instr& I, std::vector<int32_t>& r) {
     r.clear();
+    if (I.k == K::IfBegin) {
+      if (I.a >= 0) r.push_back(I.a);
+      return;
+    }
+    if (I.k == K::IfEnd) return;
     for (int32_t t : {I.a, I.b, I.c, I.d})
       if (t >= 0) r.push_back(t);
     if (I.k == K::AccLogMix && I.y >= 0) r.push_back(I.y);
@@ -328,15 +361,40 @@ struct BlockGen {
       always_store[(size_t)(p.shadow0 + k)] = 1;
       always_store[(size_t)(mask0 + k)] = 1;
     }
-    // A shadow that one fused run writes in every lane needs no fill: each
-    // step starts from -0.0 and stores the shadow's lanes.
+    // A shadow whose sole writer is a fused run (and is non-partial with
+    // shadow_fill) needs no initial -0.0 fill: each step starts from -0.0 in
+    // a register and writes the shadow's lanes.
     sh_in_reg.assign((size_t)n_sh, 0);
-    if (runs.size() == 1 && runs[0].fused)
-      for (int32_t k = 0; k < n_sh; ++k)
-        sh_in_reg[(size_t)k] =
-            p.shadow_fill[(size_t)k] && !p.shadow_partial[(size_t)k];
+    sh_writer_run.assign((size_t)n_sh, -1);
+    if (!p.has_if_mask) {
+      std::vector<int> sh_writer((size_t)n_sh, -1);
+      std::vector<int> sh_count((size_t)n_sh, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const Instr& I = p.code[i];
+        for (int32_t d : {I.da, I.db, I.dc}) {
+          if (is_shadow(d)) {
+            const size_t k = (size_t)(d - p.shadow0);
+            sh_writer[k] = run_of[i];
+            ++sh_count[k];
+          }
+        }
+      }
+      for (int32_t k = 0; k < n_sh; ++k) {
+        if (p.shadow_fill[(size_t)k] && !p.shadow_partial[(size_t)k] &&
+            sh_count[(size_t)k] == 1 && sh_writer[(size_t)k] >= 0 &&
+            runs[(size_t)sh_writer[(size_t)k]].fused &&
+            runs[(size_t)sh_writer[(size_t)k]].guards == 0) {
+          sh_in_reg[(size_t)k] = 1;
+          sh_writer_run[(size_t)k] = sh_writer[(size_t)k];
+        }
+      }
+    }
     const int32_t cell0 = p.shadow0 - (int32_t)plan.cell_tiles.size();
     for (int32_t t = cell0; t < p.shadow0; ++t) always_store[(size_t)t] = 1;
+    // Active-If condition tiles must live in memory for mask evaluation.
+    for (int32_t ct : p.if_conds)
+      if (ct >= 0 && (size_t)ct < always_store.size())
+        always_store[(size_t)ct] = 1;
   }
   bool live_out(int32_t t, int run) const {
     if (always_store[(size_t)t]) return true;
@@ -411,7 +469,18 @@ struct BlockGen {
     std::map<int32_t, Value> mask;
     // The step's checks, when they wait (see Pend); null: each branches.
     Pend* pend = nullptr;
+    // Active-If arm mask for the step's W lanes (invalid outside active If).
+    Value active_mask;
+    int32_t cell0 = -1;
   };
+  bool is_local_cell(int32_t t) const {
+    const int32_t cell0 = p.shadow0 - (int32_t)plan.cell_tiles.size();
+    return t >= cell0 && t < p.shadow0;
+  }
+  Value mask_cell_set(Iter& it, int32_t dst, Value nv) {
+    if (!it.active_mask.valid() || !is_local_cell(dst)) return nv;
+    return b().vselect(it.active_mask, nv, get(it, dst));
+  }
   // Iter::pre for the consecutive Extracts and AccIndex scatters of
   // instructions [first, last).
   std::map<PtrKey, Value> run_ptrs(size_t first, size_t last, Value s) {
@@ -658,8 +727,8 @@ struct BlockGen {
         set(it, I.y, b().vselect(nonzero(it, I.c), get(it, I.a), get(it, I.b)));
         return;
       case K::Copy:
-        if (it.aff.count(I.a)) it.aff[I.y] = it.aff[I.a];
-        set(it, I.y, get(it, I.a));
+        if (it.aff.count(I.a) && !is_local_cell(I.y)) it.aff[I.y] = it.aff[I.a];
+        set(it, I.y, mask_cell_set(it, I.y, get(it, I.a)));
         return;
       case K::Bool:
         set_mask(it, I.y, nonzero(it, I.a));
@@ -731,17 +800,52 @@ struct BlockGen {
         set(it, I.y, y);
         return;
       }
-      case K::Reject:
+      case K::Reject: {
         // Fails where the tile is not zero (flag), or where it is zero.
+        Value bad;
         if (I.flag)
-          fail_any(it, nonzero(it, I.a));
+          bad = nonzero(it, I.a);
         else if (it.mask.count(I.a))
-          fail_unless(it, it.mask[I.a]);
+          bad = b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0));
         else
-          fail_any(it, b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0)));
+          bad = b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0));
+        if (it.active_mask.valid()) {
+          fail_any(it, b().band(it.active_mask, bad));
+        } else if (I.flag) {
+          fail_any(it, bad);
+        } else if (it.mask.count(I.a)) {
+          fail_unless(it, it.mask[I.a]);
+        } else {
+          fail_any(it, bad);
+        }
         return;
+      }
       case K::RejectNonFinite: {
         const Value a = get(it, I.a);
+        if (it.active_mask.valid()) {
+          Value bad;
+          if (I.flag == 1)
+            bad = b().cmp(Cond::Ge, b().abs(a), vsplat(kInf));
+          else if (I.flag == 2)
+            bad = b().bor(b().cmp(Cond::Lt, a, vsplat(0.0)),
+                          b().cmp(Cond::Gt, a, vsplat(1.0)));
+          else
+            bad = b().cmp(Cond::Ne, a, a);
+          if (I.flag == 1 || I.flag == 2) {
+            // NaN also fails Ge/Lt/Gt negation: use !ok.
+            const Value ok = I.flag == 1
+                                 ? b().cmp(Cond::Lt, b().abs(a), vsplat(kInf))
+                                 : b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
+                                            b().cmp(Cond::Le, a, vsplat(1.0)));
+            const Value bad_v =
+                b().cmp(Cond::Ne, b().vselect(ok, vsplat(0.0), vsplat(1.0)),
+                        vsplat(0.0));
+            fail_any(it, b().band(it.active_mask, bad_v));
+          } else {
+            fail_any(it, b().band(it.active_mask, bad));
+          }
+          return;
+        }
         if (I.flag == 1)
           fail_unless(it, b().cmp(Cond::Lt, b().abs(a), vsplat(kInf)));
         else if (I.flag == 2)
@@ -752,32 +856,37 @@ struct BlockGen {
         return;
       }
       case K::AdjZero:
-        set(it, I.da, vsplat(0.0));
+        set(it, I.da, mask_cell_set(it, I.da, vsplat(0.0)));
         return;
       case K::AccAdd: {
         const Value a = get(it, I.a);
-        set(it, I.da, I.asg ? a : b().add(get(it, I.da), a));
+        const Value nv = I.asg ? a : b().add(get(it, I.da), a);
+        set(it, I.da, mask_cell_set(it, I.da, nv));
         return;
       }
       case K::AccLp: {
         const Value l = b().splat(lp_adj);
-        set(it, I.da, I.asg ? l : b().add(get(it, I.da), l));
+        const Value nv = I.asg ? l : b().add(get(it, I.da), l);
+        set(it, I.da, mask_cell_set(it, I.da, nv));
         return;
       }
       case K::AccSelect: {
         const Value taken = I.flag
                                 ? nonzero(it, I.c)
                                 : b().cmp(Cond::Eq, get(it, I.c), vsplat(0.0));
+        const Value m =
+            it.active_mask.valid() ? b().band(it.active_mask, taken) : taken;
         const Value a = get(it, I.a);
         if (I.asg) {
-          set(it, I.da, b().vselect(taken, a, vsplat(-0.0)));
+          set(it, I.da,
+              mask_cell_set(it, I.da, b().vselect(taken, a, vsplat(-0.0))));
         } else {
           const Value d = get(it, I.da);
-          set(it, I.da, b().vselect(taken, b().add(d, a), d));
+          set(it, I.da, b().vselect(m, b().add(d, a), d));
         }
         if (I.d >= 0) {
           const int32_t mt = mask0 + I.d;
-          set(it, mt, b().vselect(taken, vsplat(1.0), get(it, mt)));
+          set(it, mt, b().vselect(m, vsplat(1.0), get(it, mt)));
         }
         return;
       }
@@ -802,12 +911,14 @@ struct BlockGen {
             const Value cur = get(it, I.da);
             const Value miss = ge_law ? b().add(cur, vsplat(0.0)) : cur;
             const Value routed = b().vselect(a_wins, b().add(cur, t), miss);
-            set(it, I.da, b().vselect(both_nan, nan_v, routed));
+            set(it, I.da,
+                mask_cell_set(it, I.da, b().vselect(both_nan, nan_v, routed)));
           }
           if (I.db != p.sink && b_active) {
             const Value cur = get(it, I.db);
             const Value routed = b().vselect(a_wins, cur, b().add(cur, t));
-            set(it, I.db, b().vselect(both_nan, nan_v, routed));
+            set(it, I.db,
+                mask_cell_set(it, I.db, b().vselect(both_nan, nan_v, routed)));
           }
           return;
         }
@@ -821,10 +932,13 @@ struct BlockGen {
             [&] { return get(it, I.b); }, [&] { return get(it, I.c); }, nullptr,
             I.da != p.sink ? &pa : nullptr, I.db != p.sink ? &pb : nullptr,
             &sub_b);
-        if (I.da != p.sink) set(it, I.da, b().add(get(it, I.da), pa));
+        if (I.da != p.sink)
+          set(it, I.da, mask_cell_set(it, I.da, b().add(get(it, I.da), pa)));
         if (I.db != p.sink)
           set(it, I.db,
-              sub_b ? b().sub(get(it, I.db), pb) : b().add(get(it, I.db), pb));
+              mask_cell_set(it, I.db,
+                            sub_b ? b().sub(get(it, I.db), pb)
+                                  : b().add(get(it, I.db), pb)));
         return;
       }
       case K::AccUnary: {
@@ -836,7 +950,7 @@ struct BlockGen {
             (UnaryOp)I.sub, t, [&] { return get(it, I.da); },
             [&] { return get(it, I.a); }, [&] { return get(it, I.b); },
             nullptr);
-        set(it, I.da, y);
+        set(it, I.da, mask_cell_set(it, I.da, y));
         return;
       }
       case K::AccTernary: {
@@ -845,16 +959,19 @@ struct BlockGen {
         if (I.flag & 4) {
           Value v = b().mul(t, bb);
           if (neg_p) v = b().neg(v);
-          set(it, I.da, (I.asg & 1) ? v : b().add(get(it, I.da), v));
+          const Value nv = (I.asg & 1) ? v : b().add(get(it, I.da), v);
+          set(it, I.da, mask_cell_set(it, I.da, nv));
         }
         if (I.flag & 8) {
           Value v = b().mul(t, a);
           if (neg_p) v = b().neg(v);
-          set(it, I.db, (I.asg & 2) ? v : b().add(get(it, I.db), v));
+          const Value nv = (I.asg & 2) ? v : b().add(get(it, I.db), v);
+          set(it, I.db, mask_cell_set(it, I.db, nv));
         }
         if (I.flag & 16) {
           const Value v = neg_c ? b().neg(t) : t;
-          set(it, I.dc, (I.asg & 4) ? v : b().add(get(it, I.dc), v));
+          const Value nv = (I.asg & 4) ? v : b().add(get(it, I.dc), v);
+          set(it, I.dc, mask_cell_set(it, I.dc, nv));
         }
         return;
       }
@@ -892,10 +1009,10 @@ struct BlockGen {
           it.splats[t] = b().splat(iv->second);
       }
     }
-    // With the commit fused, lp, lp_comp and the shadows' cells ride in
-    // the loop: each step commits its W lanes in trip order, as
-    // commit_lanes does.
-    const bool commit = fuse_commit && !hoisted;
+    // With the commit fused (single-run fast path), lp, lp_comp and the
+    // shadows' cells ride in the loop: each step commits its W lanes in trip
+    // order, as commit_lanes does.
+    const bool commit = single_run_commit && !hoisted;
     std::vector<Value> init;
     if (commit) init = commit_init();
     std::vector<Type> types{Type::I64};
@@ -933,9 +1050,15 @@ struct BlockGen {
     } else if (!hoisted) {
       it.fail_args = {ci(0)};
       for (int32_t k = 0; k < n_sh; ++k)
-        if (sh_in_reg[(size_t)k]) set(it, p.shadow0 + k, vsplat(-0.0));
+        if (sh_in_reg[(size_t)k] && sh_writer_run[(size_t)k] == run)
+          set(it, p.shadow0 + k, vsplat(-0.0));
     }
     if (!hoisted) set_iv(it);  // iv[l] = lo + s + l
+    if (!hoisted && cur_if_cond_tile >= 0) {
+      const Value cv = lane_ld(Type::F64V, cur_if_cond_tile, it.i);
+      it.active_mask =
+          b().cmp(cur_if_want_true ? Cond::Ne : Cond::Eq, cv, vsplat(0.0));
+    }
     // A failing step replays from its first lane (or the block's).
     Pend pd;
     it.pend = &pd;
@@ -944,11 +1067,21 @@ struct BlockGen {
     flush(it, pd);
     for (int32_t t : it.wrote)
       if (hoisted || live_out(t, run)) step_st(it, it.cur[t], t);
+    if (commit && has_deferred_scatter) {
+      std::set<int32_t> stored;
+      for (size_t k = first; k < last; ++k) {
+        const Instr& I = p.code[k];
+        if (I.k != K::AccIndex || scatter_inline[k]) continue;
+        if (stored.insert(I.a).second) step_st(it, get(it, I.a), I.a);
+        if (I.b != p.iv && stored.insert(I.b).second)
+          step_st(it, get(it, I.b), I.b);
+      }
+    }
     std::vector<Value> back{b().add(it.i, ci(W))};
     if (commit) {
       for (int j = 0; j < W; ++j)
         commit_lane(c, [&](int32_t t) { return b().extract(get(it, t), j); });
-      if (!no_scatter) scatter_step(it);
+      if (!no_scatter) scatter_step(it, first, last, /*inline_only=*/true);
       back.insert(back.end(), c.begin(), c.end());
     }
     b().br(head, back);
@@ -958,6 +1091,8 @@ struct BlockGen {
       for (size_t k = 0; k < init.size(); ++k)
         fc.push_back(b().param(lane_fail, (int)k + 1));
       commit_store(fc);
+      if (has_deferred_scatter)
+        commit_deferred(s, b().param(lane_fail, 0), /*deferred_only=*/true);
       b().br(fail, {b().param(lane_fail, 0)});
     }
     b().set_block(done);
@@ -966,12 +1101,15 @@ struct BlockGen {
       for (size_t k = 0; k < init.size(); ++k)
         dc.push_back(b().param(done, (int)k + 1));
       commit_store(dc);
+      if (has_deferred_scatter) commit_deferred(s, n, /*deferred_only=*/true);
     }
     vconst.clear();  // other code need not follow this loop's entry
   }
 
   // A call of the program's lane loop or BLOCK_* callout for I.
-  void call_instr(const Instr& I, Value n, bool full) {
+  // Inside an active If arm, inactive lanes are never evaluated (matching
+  // scalar branch execution even for throwing unary/binary/log_mix ops).
+  void call_instr_unmasked(const Instr& I, Value n, bool full) {
     const auto T = [&](int32_t t) { return tile_addr(t); };
     const Value n32 = b().narrow(n);
     switch (I.k) {
@@ -1006,7 +1144,6 @@ struct BlockGen {
           b().call(I.callout,
                    Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
                    {T(I.a), T(p.scratch), n32});
-          // d[l] += t[l] * slope[l]
           const mj::Block head = e.block({Type::I64}), body = e.block(),
                           done = e.block();
           b().br(head, {ci(0)});
@@ -1066,6 +1203,93 @@ struct BlockGen {
         e.fail("block: unexpected call instruction");
         return;
     }
+  }
+  void call_instr_one_lane(const Instr& I, Value off) {
+    const auto TL = [&](int32_t t) { return b().add(tile_addr(t), off); };
+    switch (I.k) {
+      case K::Unary:
+        b().call(
+            (const void*)I.lane,
+            Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}, 0b11},
+            {TL(I.a), TL(I.y), ci(1), e.ci32((int32_t)I.aux)});
+        return;
+      case K::Binary:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64},
+                     0b111},
+                 {TL(I.a), TL(I.b), TL(I.y), ci(1)});
+        return;
+      case K::AccUnary:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                      Type::I32},
+                     0b1111},
+                 {TL(I.a), TL(I.b), TL(I.c), TL(I.da), ci(1),
+                  e.ci32((int32_t)I.aux)});
+        return;
+      case K::AccBinary:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                      Type::I64, Type::I64, Type::I32},
+                     0b111111},
+                 {TL(I.a), TL(I.b), TL(I.c), TL(I.d), TL(I.da), TL(I.db), ci(1),
+                  e.ci32((int32_t)I.law)});
+        return;
+      case K::LogMix:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64},
+                     0b1111},
+                 {TL(I.a), TL(I.b), TL(I.c), TL(I.y), ci(1)});
+        return;
+      case K::AccLogMix:
+        b().call((const void*)I.lane,
+                 Sig{Type::Void,
+                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
+                      Type::I64, Type::I64, Type::I64, Type::I64},
+                     0b11111111},
+                 {TL(I.a), TL(I.b), TL(I.c), TL(I.d), TL(I.y), TL(I.da),
+                  TL(I.db), TL(I.dc), ci(1)});
+        return;
+      default:
+        e.fail("block: unexpected call instruction");
+        return;
+    }
+  }
+  void call_instr(const Instr& I, Value n, bool full) {
+    if (cur_if_slot < 0) {
+      call_instr_unmasked(I, n, full);
+      return;
+    }
+    const Value all_mask = all_mask_i64(n);
+    const Value m = ensure_if_mask(cur_if_slot, n);
+    const Value arm_mask =
+        cur_if_want_true ? m : b().band(b().bxor(m, ci(-1)), all_mask);
+    const mj::Block all_b = e.block(), mix_b = e.block(), done_b = e.block();
+    b().br_cond(b().cmp(Cond::Eq, arm_mask, all_mask), all_b, {}, mix_b, {});
+    b().set_block(all_b);
+    call_instr_unmasked(I, n, full);
+    b().br(done_b, {});
+    b().set_block(mix_b);
+    const mj::Block head = e.block({Type::I64}), chk = e.block(),
+                    body = e.block(), step = e.block();
+    b().br(head, {ci(0)});
+    b().set_block(head);
+    const Value l = b().param(head, 0);
+    b().br_cond(b().cmp(Cond::Lt, l, n), chk, {}, done_b, {});
+    b().set_block(chk);
+    const Value take =
+        b().cmp(Cond::Ne, b().band(b().lshr(arm_mask, l), ci(1)), ci(0));
+    b().br_cond(take, body, {}, step, {});
+    b().set_block(body);
+    call_instr_one_lane(I, b().shl(l, ci(3)));
+    b().br(step, {});
+    b().set_block(step);
+    b().br(head, {b().add(l, ci(1))});
+    b().set_block(done_b);
   }
 
   // --- commits ------------------------------------------------------------
@@ -1152,8 +1376,64 @@ struct BlockGen {
     }
   }
 
+  // Returns the 64-bit active mask for `cond_tile` over `n` lanes (1 I64 reg).
+  Value eval_cond_mask64(int32_t cond_tile, Value n) {
+    const auto it_inv = inv.find(cond_tile);
+    if (it_inv != inv.end()) {
+      const Value nz = b().cmp(Cond::Ne, it_inv->second, cf(0.0));
+      const Value all = b().select(b().cmp(Cond::Eq, n, ci(64)), ci(-1),
+                                   b().sub(b().shl(ci(1), n), ci(1)));
+      return b().select(nz, all, ci(0));
+    }
+    const int32_t all_bits = (1 << W) - 1;
+    const mj::Block head = e.block({Type::I64, Type::I64}), body = e.block(),
+                    done = e.block({Type::I64});
+    b().br(head, {ci(0), ci(0)});
+    b().set_block(head);
+    const Value i = b().param(head, 0);
+    const Value acc = b().param(head, 1);
+    b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {acc});
+    b().set_block(body);
+    const Value cv = lane_ld(Type::F64V, cond_tile, i);
+    const Value mm = b().zext(b().band(
+        b().movemask(b().cmp(Cond::Ne, cv, vsplat(0.0))), e.ci32(all_bits)));
+    b().br(head, {b().add(i, ci(W)), b().bor(acc, b().shl(mm, i))});
+    b().set_block(done);
+    return b().param(done, 0);
+  }
+  Value all_mask_i64(Value n) {
+    return b().select(b().cmp(Cond::Eq, n, ci(64)), ci(-1),
+                      b().sub(b().shl(ci(1), n), ci(1)));
+  }
+  Value ensure_if_mask(int32_t slot, Value n) {
+    const int32_t off = slot * 8;
+    if (!if_cond_ready[(size_t)slot]) {
+      const Value m = eval_cond_mask64(p.if_conds[(size_t)slot], n);
+      b().store(m, if_masks_ptr, off);
+      if_cond_ready[(size_t)slot] = 1;
+      return m;
+    }
+    return b().load(Type::I64, if_masks_ptr, off);
+  }
+  Value ref_mask_i64(const blk::Prog::MaskRef& mr, Value n, Value all_mask) {
+    const Value m = ensure_if_mask(mr.slot, n);
+    return mr.want_true ? m : b().band(b().bxor(m, ci(-1)), all_mask);
+  }
+
   void commit_lanes(Value n) {
     const std::vector<Value> init = commit_init();
+    const Value all_mask = p.has_if_mask ? all_mask_i64(n) : Value{};
+    std::vector<Value> tmasks(plan.target_adds.size());
+    std::vector<Value> smasks((size_t)n_sh);
+    if (p.has_if_mask) {
+      for (size_t k = 0; k < plan.target_adds.size(); ++k)
+        if (p.target_masks[k].slot >= 0)
+          tmasks[k] = ref_mask_i64(p.target_masks[k], n, all_mask);
+      for (int32_t k = 0; k < n_sh; ++k)
+        if (p.shadow_mask[(size_t)k].slot >= 0)
+          smasks[(size_t)k] =
+              ref_mask_i64(p.shadow_mask[(size_t)k], n, all_mask);
+    }
     std::vector<Type> types{Type::I64};
     for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
     const mj::Block head = e.block(types), body = e.block(),
@@ -1170,7 +1450,38 @@ struct BlockGen {
     out.insert(out.end(), c.begin(), c.end());
     b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, out);
     b().set_block(body);
-    commit_lane(c, [&](int32_t t) { return lane_ld(Type::F64, t, l); });
+    if (p.has_if_mask) {
+      const size_t c0 =
+          plan.target_adds.empty() ? 0 : (any_comp_target() ? 2 : 1);
+      for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+        Value take;
+        if (tmasks[k].valid())
+          take =
+              b().cmp(Cond::Ne, b().band(b().lshr(tmasks[k], l), ci(1)), ci(0));
+        const Value v = lane_ld(Type::F64, p.target_tiles[k], l);
+        if (plan.target_adds[k].compensated)
+          fold(c[0], &c[1], v, take);
+        else
+          fold(c[0], nullptr, v, take);
+      }
+      for (int32_t k = 0; k < n_sh; ++k) {
+        Value take;
+        if (smasks[(size_t)k].valid())
+          take = b().cmp(
+              Cond::Ne, b().band(b().lshr(smasks[(size_t)k], l), ci(1)), ci(0));
+        else if (p.shadow_partial[(size_t)k])
+          take = b().cmp(Cond::Ne, lane_ld(Type::F64, mask0 + k, l), cf(0.0));
+        const Value v = lane_ld(Type::F64, p.shadow0 + k, l);
+        Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
+        if (sh_comp[(size_t)k] >= 0)
+          fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v,
+               take);
+        else
+          fold(cell, nullptr, v, take);
+      }
+    } else {
+      commit_lane(c, [&](int32_t t) { return lane_ld(Type::F64, t, l); });
+    }
     std::vector<Value> back{b().add(l, ci(1))};
     back.insert(back.end(), c.begin(), c.end());
     b().br(head, back);
@@ -1181,6 +1492,29 @@ struct BlockGen {
     commit_store(dc);
   }
 
+  // chunk_reduce_64_plain of 64 lanes filtered by a 64-bit uint64_t mask.
+  // Untaken lanes substitute -0.0 (identity of IEEE +; prevents 0*Inf=NaN).
+  Value chunk_reduce_mask64(int32_t t, Value mask64) {
+    const int nacc = 8 / W;
+    std::vector<Value> acc((size_t)nacc, vsplat(-0.0));
+    const Value zero = vsplat(0.0), one = cf(1.0), zf = cf(0.0);
+    for (int k = 0; k < 64; k += 8)
+      for (int q = 0; q < nacc; ++q) {
+        const int64_t lane = k + q * W;
+        Value v =
+            b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8), bank_tag);
+        Value mv = zero;
+        for (int j = 0; j < W; ++j) {
+          const Value bit = b().cmp(
+              Cond::Ne, b().band(b().lshr(mask64, ci(lane + j)), ci(1)), ci(0));
+          mv = b().insert(mv, b().select(bit, one, zf), j);
+        }
+        const Value m = b().cmp(Cond::Ne, mv, zero);
+        v = b().vselect(m, v, vsplat(-0.0));
+        acc[(size_t)q] = b().add(acc[(size_t)q], v);
+      }
+    return chunk_tree(acc);
+  }
   // chunk_reduce_64_plain of 64 lanes at `base` (bytes), lanes where `mask`
   // (a mask tile, or -1) is zero counting as -0.0; `any` gets whether some
   // mask lane is set (i32).
@@ -1247,7 +1581,20 @@ struct BlockGen {
     Value ok = e.ci32(1);
     Value tlp = b().load(Type::F64, e.F_, lp_d, Emitter::kFrameTag);
     Value tlpc = b().load(Type::F64, e.F_, lpc_d, Emitter::kFrameTag);
+    const Value all64 = ci(-1);
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+      if (p.has_if_mask && p.target_masks[k].slot >= 0) {
+        const Value am = ref_mask_i64(p.target_masks[k], ci(64), all64);
+        const Value any = b().cmp(Cond::Ne, am, ci(0));
+        const Value cs = chunk_reduce_mask64(p.target_tiles[k], am);
+        Value lp2 = tlp, lpc2 = tlpc, ok2 = ok;
+        combine(lp2, plan.target_adds[k].compensated ? &lpc2 : nullptr, cs,
+                ok2);
+        tlp = b().select(any, lp2, tlp);
+        tlpc = b().select(any, lpc2, tlpc);
+        ok = b().select(any, ok2, ok);
+        continue;
+      }
       const Value cs = red(p.target_tiles[k], -1, nullptr);
       combine(tlp, plan.target_adds[k].compensated ? &tlpc : nullptr, cs, ok);
     }
@@ -1274,6 +1621,17 @@ struct BlockGen {
     }
     for (int32_t k = 0; k < n_sh; ++k) {
       Tent& tc = tents[(size_t)tent_of[(size_t)k]];
+      if (p.has_if_mask && p.shadow_mask[(size_t)k].slot >= 0) {
+        const Value am = ref_mask_i64(p.shadow_mask[(size_t)k], ci(64), all64);
+        const Value any = b().cmp(Cond::Ne, am, ci(0));
+        const Value cs = chunk_reduce_mask64(p.shadow0 + k, am);
+        Value s2 = tc.s, e2 = tc.e, ok2 = ok;
+        combine(s2, sh_comp[(size_t)k] >= 0 ? &e2 : nullptr, cs, ok2);
+        tc.s = b().select(any, s2, tc.s);
+        tc.e = b().select(any, e2, tc.e);
+        ok = b().select(any, ok2, ok);
+        continue;
+      }
       const bool partial = p.shadow_partial[(size_t)k] != 0;
       Value any;
       const Value cs = red(p.shadow0 + k, partial ? mask0 + k : -1,
@@ -1319,166 +1677,223 @@ struct BlockGen {
     });
   }
 
-  // A full 64-lane block of a fused chunk-reduce loop: each target and
-  // shadow sums into 8 / W vector accumulators. One trip of the loop runs
-  // 8 / W steps of W lanes, and step q adds into accumulator q, so that
-  // accumulator q holds lanes q*W .. q*W + W-1 of every 8, as chunk_reduce
-  // adds them. (Unrolled, the accumulators stay put; rotated through the
-  // loop's parameters, each step would copy all of them.) Then the chunk
-  // commit, and after it the deferred scatters; when the combine is not
-  // finite, the block runs again at `lanes`, which commits and scatters
-  // lane by lane. A failing lane replays the whole block, before anything
-  // is committed or scattered.
+  // Full 64-lane block of a fused chunk-reduce loop (single-run or multi-run).
+  // For each run r in order:
+  //  - A callout run calls its BLOCK_* / lane loop over 64 lanes.
+  //  - A fused run runs 8 / W steps per 8 lanes. Its in_reg sums (chosen up to
+  //    that run's vector register budget, prioritizing targets first) sum into
+  //    8 / W vector accumulators, then collapse to a single scalar sum via
+  //    chunk_tree before any subsequent callout run (so only 1 scalar per sum
+  //    lives across callouts!). Overflow sums store to their bank tile via
+  //    step_st and reduce via chunk_reduce in commit_chunk.
+  //  - Non-conflicting inline scatters run inside their fused run's step;
+  //    conflicting or possibly-failing scatters defer to commit_deferred after
+  //    commit_chunk.
   void chunk_run(Value s, mj::Block fail, mj::Block lanes) {
-    const Run& R = runs[0];
-    const int nacc = 8 / W;
-    std::map<int32_t, Value> splats;
-    std::vector<int32_t> r;
-    for (size_t k = R.first; k < R.last; ++k) {
-      reads_of(p.code[k], r);
-      for (int32_t t : r) {
-        const auto iv = inv.find(t);
-        if (iv != inv.end() && !splats.count(t))
-          splats[t] = b().splat(iv->second);
-      }
+    if (iv_in_memory) {
+      // iv[l] = lo + s + l, for the callouts that read it.
+      const Value base = b().i64_to_f64(b().add(lo_, s));
+      const mj::Block head = e.block({Type::I64}), body = e.block(),
+                      done = e.block();
+      b().br(head, {ci(0)});
+      b().set_block(head);
+      const Value i = b().param(head, 0);
+      b().br_cond(b().cmp(Cond::Lt, i, ci(blk::kTile)), body, {}, done, {});
+      b().set_block(body);
+      const Value v =
+          b().add(b().splat(b().add(base, b().i64_to_f64(i))), lane_iota);
+      lane_st(v, p.iv, i);
+      b().br(head, {b().add(i, ci(W))});
+      b().set_block(done);
     }
-    // Per sum: its tile, its mask (or -1), and where its accumulators and
-    // its any-lane flag sit in the loop's parameters.
-    struct Sum {
-      int32_t t, mask;
-      int first, any;
-    };
-    std::vector<Sum> sums;
-    std::vector<Type> types{Type::I64};
-    std::vector<Value> args{ci(0)};
-    const auto add_sum = [&](int32_t t, int32_t mask) {
-      Sum su{t, mask, (int)types.size(), -1};
-      for (int q = 0; q < nacc; ++q) {
-        types.push_back(Type::F64V);
-        args.push_back(vsplat(-0.0));
+    const int nacc = 8 / W;
+    // Initialize any non-in_reg shadow tiles (including those written by
+    // callout runs, whose prod_run is -1!) before running any run.
+    for (int32_t k = 0; k < n_sh; ++k) {
+      bool is_reg = false;
+      for (const ChunkSum& cs : chunk_sums)
+        if (cs.t == p.shadow0 + k && cs.in_reg) is_reg = true;
+      if (!is_reg && p.shadow_fill[(size_t)k] && !sh_in_reg[(size_t)k])
+        bcast_tile(p.shadow0 + k, -0.0, ci(blk::kTile));
+      if (!is_reg && p.shadow_partial[(size_t)k])
+        bcast_tile(mask0 + k, 0.0, ci(blk::kTile));
+    }
+    std::map<int32_t, std::pair<Value, Value>> sum_of;
+    for (size_t ri = 0; ri < runs.size(); ++ri) {
+      const Run& R = runs[ri];
+      if (!R.fused) {
+        for (size_t k = R.first; k < R.last; ++k)
+          call_instr(p.code[k], ci(blk::kTile), true);
+        continue;
       }
-      if (mask >= 0) {
-        su.any = (int)types.size();
-        types.push_back(Type::I32);
-        args.push_back(e.ci32(0));
+      // Collect sums produced by this fused run.
+      std::vector<const ChunkSum*> run_in_reg;
+      std::vector<const ChunkSum*> run_overflow;
+      for (const ChunkSum& cs : chunk_sums) {
+        if (cs.prod_run != (int32_t)ri) continue;
+        if (cs.in_reg)
+          run_in_reg.push_back(&cs);
+        else
+          run_overflow.push_back(&cs);
       }
-      sums.push_back(su);
-    };
-    for (int32_t t : p.target_tiles) add_sum(t, -1);
-    for (int32_t k = 0; k < n_sh; ++k)
-      add_sum(p.shadow0 + k, p.shadow_partial[(size_t)k] ? mask0 + k : -1);
-    const mj::Block head = e.block(types), body = e.block(),
-                    done = e.block(types);
-    const std::map<PtrKey, Value> pre = run_ptrs(R.first, R.last, s);
-    b().br(head, args);
-    b().set_block(head);
-    const Value i8 = b().param(head, 0);  // the trip's first lane
-    std::vector<Value> c{i8};
-    for (size_t k = 1; k < types.size(); ++k)
-      c.push_back(b().param(head, (int)k));
-    b().br_cond(b().cmp(Cond::Lt, i8, ci(blk::kTile)), body, {}, done, c);
-    b().set_block(body);
-    std::vector<Value> back = c;
-    std::map<PtrKey, Value> ptrs;
-    // The trip's checks branch once, at its end.
-    Pend pd;
-    const Value bank_i0 = lane_ptr(i8);
-    for (int q = 0; q < nacc; ++q) {
-      Iter it;
-      it.s = s;
-      it.n = ci(blk::kTile);
-      it.fail = fail;
-      it.splats = splats;
-      it.i = q == 0 ? i8 : b().add(i8, ci(q * W));
-      it.pre = &pre;
-      it.ptrs = &ptrs;
-      it.i0 = i8;
-      it.lane_off = q * W;
-      it.bank_i0 = bank_i0;
-      it.pend = &pd;
-      // Nothing is committed yet: a failing lane replays the whole block.
-      it.fail_args = {ci(0)};
-      for (int32_t k = 0; k < n_sh; ++k) {
-        it.cur[p.shadow0 + k] = vsplat(-0.0);
-        if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
-      }
-      set_iv(it);
-      for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
-      std::set<int32_t> stored;
-      for (int32_t t : it.wrote)
-        if (live_out(t, 0)) {
-          step_st(it, it.cur[t], t);
-          stored.insert(t);
+      std::map<int32_t, Value> splats;
+      std::vector<int32_t> r;
+      for (size_t k = R.first; k < R.last; ++k) {
+        reads_of(p.code[k], r);
+        for (int32_t t : r) {
+          const auto iv = inv.find(t);
+          if (iv != inv.end() && !splats.count(t))
+            splats[t] = b().splat(iv->second);
         }
-      // The deferred scatters read their values (and indices) from the
-      // bank after the commit.
-      if (chunk_scatter) {
-        scatter_step(it);
-      } else {
-        for (const Instr& I : p.code) {
-          if (I.k != K::AccIndex) continue;
+      }
+      // Per in_reg sum: its tile, its mask (or -1), and where its accumulators
+      // and its any-lane flag sit in the loop's parameters.
+      struct Sum {
+        int32_t t, mask;
+        int first, any;
+      };
+      std::vector<Sum> sums;
+      std::vector<Type> types{Type::I64};
+      std::vector<Value> args{ci(0)};
+      for (const ChunkSum* cs : run_in_reg) {
+        Sum su{cs->t, cs->mask, (int)types.size(), -1};
+        for (int q = 0; q < nacc; ++q) {
+          types.push_back(Type::F64V);
+          args.push_back(vsplat(-0.0));
+        }
+        if (cs->mask >= 0) {
+          su.any = (int)types.size();
+          types.push_back(Type::I32);
+          args.push_back(e.ci32(0));
+        }
+        sums.push_back(su);
+      }
+      const mj::Block head = e.block(types), body = e.block(),
+                      done = e.block(types);
+      const std::map<PtrKey, Value> pre = run_ptrs(R.first, R.last, s);
+      prime_vconst();
+      b().br(head, args);
+      b().set_block(head);
+      const Value i8 = b().param(head, 0);  // the trip's first lane
+      std::vector<Value> c{i8};
+      for (size_t k = 1; k < types.size(); ++k)
+        c.push_back(b().param(head, (int)k));
+      b().br_cond(b().cmp(Cond::Lt, i8, ci(blk::kTile)), body, {}, done, c);
+      b().set_block(body);
+      std::vector<Value> back = c;
+      std::map<PtrKey, Value> ptrs;
+      Pend pd;
+      const Value bank_i0 = lane_ptr(i8);
+      for (int q = 0; q < nacc; ++q) {
+        Iter it;
+        it.s = s;
+        it.n = ci(blk::kTile);
+        it.fail = fail;
+        it.splats = splats;
+        it.i = q == 0 ? i8 : b().add(i8, ci(q * W));
+        it.pre = &pre;
+        it.ptrs = &ptrs;
+        it.i0 = i8;
+        it.lane_off = q * W;
+        it.bank_i0 = bank_i0;
+        it.pend = &pd;
+        // Nothing is committed yet: a failing lane replays the whole block.
+        it.fail_args = {ci(0)};
+        for (int32_t k = 0; k < n_sh; ++k) {
+          bool produced_here = false;
+          for (const ChunkSum& cs : chunk_sums)
+            if (cs.t == p.shadow0 + k && cs.prod_run == (int32_t)ri)
+              produced_here = true;
+          if (!produced_here) continue;
+          it.cur[p.shadow0 + k] = vsplat(-0.0);
+          if (p.shadow_partial[(size_t)k]) it.cur[mask0 + k] = vsplat(0.0);
+        }
+        set_iv(it);
+        for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
+        std::set<int32_t> stored;
+        for (int32_t t : it.wrote)
+          if (live_out(t, (int)ri)) {
+            step_st(it, it.cur[t], t);
+            stored.insert(t);
+          }
+        // Overflow sums store their lanes to the bank for chunk_reduce.
+        for (const ChunkSum* cs : run_overflow) {
+          if (stored.insert(cs->t).second) step_st(it, get(it, cs->t), cs->t);
+          if (cs->mask >= 0 && stored.insert(cs->mask).second)
+            step_st(it, get(it, cs->mask), cs->mask);
+        }
+        // Inline non-conflicting scatters run now; deferred scatters store
+        // their value (and non-iv index) tiles to the bank for commit_deferred.
+        scatter_step(it, R.first, R.last, /*inline_only=*/true);
+        for (size_t k = R.first; k < R.last; ++k) {
+          const Instr& I = p.code[k];
+          if (I.k != K::AccIndex || scatter_inline[k]) continue;
           if (stored.insert(I.a).second) step_st(it, get(it, I.a), I.a);
           if (I.b != p.iv && stored.insert(I.b).second)
             step_st(it, get(it, I.b), I.b);
         }
-      }
-      for (const Sum& su : sums) {
-        Value v = get(it, su.t);
-        if (su.mask >= 0) {
-          const Value m = b().cmp(Cond::Ne, get(it, su.mask), vsplat(0.0));
-          v = b().vselect(m, v, vsplat(-0.0));
-          back[(size_t)su.any] = b().bor(back[(size_t)su.any], b().any(m));
+        for (const Sum& su : sums) {
+          Value v = get(it, su.t);
+          if (su.mask >= 0) {
+            const Value m = b().cmp(Cond::Ne, get(it, su.mask), vsplat(0.0));
+            v = b().vselect(m, v, vsplat(-0.0));
+            back[(size_t)su.any] = b().bor(back[(size_t)su.any], b().any(m));
+          }
+          back[(size_t)(su.first + q)] =
+              b().add(back[(size_t)(su.first + q)], v);
         }
-        back[(size_t)(su.first + q)] = b().add(back[(size_t)(su.first + q)], v);
       }
-    }
-    {
-      Iter last;
-      last.fail = fail;
-      last.fail_args = {ci(0)};
-      flush(last, pd);
-    }
-    back[0] = b().add(i8, ci(8));
-    b().br(head, back);
-    b().set_block(done);
-    std::map<int32_t, std::pair<Value, Value>> sum_of;
-    for (const Sum& su : sums) {
-      std::vector<Value> acc;
-      for (int q = 0; q < nacc; ++q)
-        acc.push_back(b().param(done, su.first + q));
-      sum_of[su.t] = {chunk_tree(acc),
-                      su.mask >= 0 ? b().param(done, su.any) : Value{}};
+      {
+        Iter last;
+        last.fail = fail;
+        last.fail_args = {ci(0)};
+        flush(last, pd);
+      }
+      back[0] = b().add(i8, ci(8));
+      b().br(head, back);
+      b().set_block(done);
+      for (const Sum& su : sums) {
+        std::vector<Value> acc;
+        for (int q = 0; q < nacc; ++q)
+          acc.push_back(b().param(done, su.first + q));
+        sum_of[su.t] = {chunk_tree(acc),
+                        su.mask >= 0 ? b().param(done, su.any) : Value{}};
+      }
+      vconst.clear();
     }
     commit_chunk(
         ci(blk::kTile),
-        [&](int32_t t, int32_t, Value* any) {
-          const auto& sv = sum_of.at(t);
-          if (any) *any = sv.second;
-          return sv.first;
+        [&](int32_t t, int32_t mask, Value* any) {
+          const auto sv = sum_of.find(t);
+          if (sv != sum_of.end()) {
+            if (any) *any = sv->second.second;
+            return sv->second.first;
+          }
+          // Invariant target/shadow tile that no lane instruction wrote:
+          // reduce directly from its scalar value (setup may skip filling its
+          // bank tile when single_run_commit cleared always_store).
+          const auto iv = inv.find(t);
+          if (iv != inv.end() && mask < 0) {
+            const Value xv = b().splat(iv->second);
+            Value s8 = b().splat(cf(-0.0));
+            for (int k = 0; k < 64; k += 8) s8 = b().add(s8, xv);
+            return chunk_tree(std::vector<Value>((size_t)nacc, s8));
+          }
+          return chunk_reduce(t, mask, any);
         },
         lanes);
-    // Only the committed chunk gets here (`lanes` scatters on its own).
-    if (!chunk_scatter) commit_deferred(s, ci(blk::kTile));
+    // Only the committed chunk gets here (`lanes` scatters deferred on its
+    // own).
+    if (has_deferred_scatter)
+      commit_deferred(s, ci(blk::kTile), /*deferred_only=*/true);
   }
 
   // A fused chunk run keeps 8 / W accumulators per target and shadow.
   int64_t chunk_accs() const {
     return (int64_t)(p.target_tiles.size() + (size_t)n_sh) * (8 / W);
   }
-  // The vector registers left for those accumulators: the allocator's
-  // vector registers, less the invariants that the run splats and
-  // kLaneTemps for its lane values. 8 accumulators always fit, the cap
-  // before this budget existed. Past the budget, a spilled accumulator
-  // costs a load and a store per 8 lanes, which is what the bank's store
-  // and chunk_reduce's load cost, but the allocator may spill a splat or a
-  // lane value that every step reads instead. Measured on AArch64 (29
-  // vector registers): the 30 corpus loops that this budget refuses need
-  // 20 to 32 accumulators for a room of 13 to 17; fused anyway, arK,
-  // kidscore_interaction, ch09_m5_8s and logearn_height_male ran 12-20%
-  // slower and nes 2-4% slower. radon_pooled's 16 accumulators fit, and
-  // its gradient took 14% less time than through the bank.
   static constexpr int64_t kLaneTemps = 6;
-  int64_t chunk_acc_room() const {
+  int64_t run_chunk_acc_room(const Run& R) const {
     std::set<int32_t> invs;
     for (const auto& s : p.splats) invs.insert(s.tile);
     for (const auto& c : p.consts) invs.insert(c.tile);
@@ -1487,13 +1902,99 @@ struct BlockGen {
     for (const Instr& I : p.hoisted) invs.insert(I.y);
     std::set<int32_t> read;
     std::vector<int32_t> r;
-    for (const Instr& I : p.code) {
-      reads_of(I, r);
+    for (size_t k = R.first; k < R.last; ++k) {
+      reads_of(p.code[k], r);
       for (int32_t t : r)
         if (invs.count(t)) read.insert(t);
     }
     const int64_t nreg = mj::reg_info(e.target_).norder[1];
     return std::max<int64_t>(8, nreg - (int64_t)read.size() - kLaneTemps);
+  }
+  int64_t chunk_acc_room() const {
+    if (runs.empty()) return 8;
+    int64_t min_room = mj::reg_info(e.target_).norder[1];
+    for (const Run& R : runs)
+      if (R.fused) min_room = std::min(min_room, run_chunk_acc_room(R));
+    return std::max<int64_t>(8, min_room);
+  }
+  // Assigns each target and shadow sum to its producer run and chooses up to
+  // max_reg_sums = max(1, room / (8/W)) hottest sums per fused run to stay in
+  // registers (prioritizing targets first, then non-partial shadows, then
+  // partial shadows). Returns true if at least one sum is kept in registers.
+  bool plan_chunk_sums() {
+    chunk_sums.clear();
+    const int nacc = 8 / W;
+    // Map each tile to the run that writes it (or -1 if invariant).
+    std::map<int32_t, int32_t> writer_run;
+    std::map<int32_t, int32_t> writer_count;
+    for (size_t i = 0; i < p.code.size(); ++i) {
+      const Instr& I = p.code[i];
+      const int32_t ri = (int32_t)run_of[i];
+      if (I.k != K::AccLogMix && I.k != K::IfBegin && I.k != K::IfEnd &&
+          I.y >= 0) {
+        writer_run[I.y] = ri;
+        ++writer_count[I.y];
+      }
+      for (int32_t d : {I.da, I.db, I.dc}) {
+        if (d >= 0) {
+          writer_run[d] = ri;
+          ++writer_count[d];
+        }
+      }
+    }
+    const auto add_cs = [&](int32_t t, int32_t mask, bool is_target,
+                            bool partial) {
+      // Avoid duplicate entries for the same tile (e.g. target_tiles repeating
+      // a tile); chunk_run computes each distinct tile once.
+      for (const ChunkSum& existing : chunk_sums)
+        if (existing.t == t) return;
+      ChunkSum cs;
+      cs.t = t;
+      cs.mask = mask;
+      cs.is_target = is_target;
+      cs.partial = partial;
+      const auto wc = writer_count.find(t);
+      const auto wr = writer_run.find(t);
+      if (wc != writer_count.end() && wc->second == 1 &&
+          wr != writer_run.end() && runs[(size_t)wr->second].fused) {
+        cs.prod_run = wr->second;
+      }
+      chunk_sums.push_back(cs);
+    };
+    for (int32_t t : p.target_tiles) add_cs(t, -1, true, false);
+    for (int32_t k = 0; k < n_sh; ++k) {
+      const bool partial = p.shadow_partial[(size_t)k] != 0;
+      add_cs(p.shadow0 + k, partial ? mask0 + k : -1, false, partial);
+    }
+    bool any_in_reg = false;
+    for (size_t ri = 0; ri < runs.size(); ++ri) {
+      if (!runs[ri].fused) continue;
+      std::vector<size_t> idxs;
+      for (size_t k = 0; k < chunk_sums.size(); ++k)
+        if (chunk_sums[k].prod_run == (int32_t)ri) idxs.push_back(k);
+      if (idxs.empty()) continue;
+      // Prioritize: targets first, then non-partial shadows, then partial.
+      std::stable_sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+        const ChunkSum& A = chunk_sums[a];
+        const ChunkSum& B = chunk_sums[b];
+        if (A.is_target != B.is_target) return A.is_target;
+        if (A.partial != B.partial) return !A.partial;
+        return a < b;
+      });
+      const int64_t room = run_chunk_acc_room(runs[ri]);
+      const int64_t need = (int64_t)idxs.size() * nacc;
+      // When overflowing, reserve extra registers so step_st addressing and
+      // hoisted constants never force spills of splats/lane temps inside the
+      // hot 8-lane loop.
+      const int64_t eff_room =
+          need > room ? std::max<int64_t>(nacc, room - 2) : room;
+      const size_t max_reg = (size_t)std::max<int64_t>(1, eff_room / nacc);
+      for (size_t j = 0; j < idxs.size() && j < max_reg; ++j) {
+        chunk_sums[idxs[j]].in_reg = true;
+        any_in_reg = true;
+      }
+    }
+    return any_in_reg;
   }
 
   // Whether no lane of the program can fail: no check, and every Extract
@@ -1515,27 +2016,58 @@ struct BlockGen {
     return true;
   }
 
-  // The deferred AccIndex scatters, in the interpreter's order.
-  // Whether the deferred scatters can run lane by lane with the commit:
-  // each adds to its own array, which no shadow's cell is in, so that
-  // commit_deferred's order (scatter by scatter when every one is
-  // consecutive) gives the same sums.
-  bool scatters_commute() const {
-    std::vector<std::pair<int64_t, int64_t>> spans;
-    for (int64_t off : carried_offs) spans.push_back({off, off + 8});
-    for (const Instr& I : p.code) {
+  // Classifies each AccIndex individually: non-conflicting scatters when no
+  // lane can fail run inline inside their fused step; conflicting or
+  // possibly-failing scatters defer to commit_deferred.
+  void classify_scatters() {
+    const size_t n = p.code.size();
+    scatter_inline.assign(n, 0);
+    has_inline_scatter = false;
+    has_deferred_scatter = false;
+    const bool can_fail = !no_lane_fails();
+    std::vector<size_t> acc_idxs;
+    std::vector<std::pair<int64_t, int64_t>> acc_spans;
+    for (size_t i = 0; i < n; ++i) {
+      const Instr& I = p.code[i];
       if (I.k != K::AccIndex) continue;
-      const int64_t a = e.coff(ValueId{I.v}) * 8, z = a + e.L(ValueId{I.v}) * 8;
-      for (const auto& sp : spans)
-        if (a < sp.second && sp.first < z) return false;
-      spans.push_back({a, z});
+      acc_idxs.push_back(i);
+      const int64_t a = e.coff(ValueId{I.v}) * 8;
+      acc_spans.push_back({a, a + e.L(ValueId{I.v}) * 8});
     }
-    return true;
+    for (size_t idx = 0; idx < acc_idxs.size(); ++idx) {
+      const int64_t a = acc_spans[idx].first, z = acc_spans[idx].second;
+      bool conflict = can_fail || !runs[(size_t)run_of[acc_idxs[idx]]].fused ||
+                      p.has_if_mask || !p.guards.empty();
+      if (!conflict) {
+        for (int64_t off : carried_offs)
+          if (a < off + 8 && off < z) {
+            conflict = true;
+            break;
+          }
+      }
+      if (!conflict) {
+        for (size_t j = 0; j < acc_idxs.size(); ++j) {
+          if (j == idx) continue;
+          if (a < acc_spans[j].second && acc_spans[j].first < z) {
+            conflict = true;
+            break;
+          }
+        }
+      }
+      if (conflict) {
+        has_deferred_scatter = true;
+      } else {
+        scatter_inline[acc_idxs[idx]] = 1;
+        has_inline_scatter = true;
+      }
+    }
   }
-  // The scatters of one fused step: W lanes, in lane order.
-  void scatter_step(Iter& it) {
-    for (const Instr& I : p.code) {
+  // The scatters of one fused step in [first, last): W lanes, in lane order.
+  void scatter_step(Iter& it, size_t first, size_t last, bool inline_only) {
+    for (size_t k = first; k < last; ++k) {
+      const Instr& I = p.code[k];
       if (I.k != K::AccIndex) continue;
+      if (inline_only && !scatter_inline[k]) continue;
       const Value base = b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
       const mj::MemTag dt = cell_tag(ValueId{I.v});
       const Value ix = get(it, I.b), v = get(it, I.a);
@@ -1549,10 +2081,10 @@ struct BlockGen {
                     dt);
           continue;
         }
-        const Value first = af != it.aff.end() && it.iv_int.valid()
-                                ? b().add(it.iv_int, ci(af->second))
-                                : b().f64_to_i64(b().extract(ix, 0));
-        const Value pd = b().add(base, b().shl(first, ci(3)));
+        const Value first_i = af != it.aff.end() && it.iv_int.valid()
+                                  ? b().add(it.iv_int, ci(af->second))
+                                  : b().f64_to_i64(b().extract(ix, 0));
+        const Value pd = b().add(base, b().shl(first_i, ci(3)));
         b().store(b().add(b().load(Type::F64V, pd, 0, dt), v), pd, 0, dt);
         continue;
       }
@@ -1589,56 +2121,87 @@ struct BlockGen {
     }
     return true;
   }
-  void commit_deferred(Value s, Value n) {
+  void commit_deferred(Value s, Value n, bool deferred_only = false) {
     std::vector<const Instr*> acc;
-    for (const Instr& I : p.code)
-      if (I.k == K::AccIndex) acc.push_back(&I);
-    const bool consecutive = consecutive_commit(acc);
+    for (size_t k = 0; k < p.code.size(); ++k) {
+      if (p.code[k].k != K::AccIndex) continue;
+      if (deferred_only && scatter_inline[k]) continue;
+      acc.push_back(&p.code[k]);
+    }
     if (acc.empty()) return;
     const auto cell_base = [&](const Instr& I) {
       return b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
     };
-    if (consecutive) {
-      for (const Instr* I : acc) {
-        const Value first = scatter_index(*I, s, ci(0));
-        const Value d = b().add(cell_base(*I), b().shl(first, ci(3)));
-        const Value v = tile_addr(I->a);
-        // d[l] += v[l]: one add per element, W a step.
-        const mj::Block head = e.block({Type::I64}), body = e.block(),
-                        done = e.block();
-        b().br(head, {ci(0)});
-        b().set_block(head);
-        const Value i = b().param(head, 0);
-        b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
-        b().set_block(body);
-        const Value off = b().shl(i, ci(3));
-        const Value pd = b().add(d, off);
-        const mj::MemTag dt = cell_tag(ValueId{I->v});
-        b().store(b().add(b().load(Type::F64V, pd, 0, dt),
-                          b().load(Type::F64V, b().add(v, off), 0, bank_tag)),
-                  pd, 0, dt);
-        b().br(head, {b().add(i, ci(W))});
-        b().set_block(done);
+    const auto overlaps = [&](const Instr& A, const Instr& B) {
+      const ValueId va{A.v}, vb{B.v};
+      return e.coff(va) < e.coff(vb) + e.L(vb) &&
+             e.coff(vb) < e.coff(va) + e.L(va);
+    };
+    // Partition into connected components by overlapping cell spans:
+    // disjoint consecutive scatters stay vectorized; only conflicting pairs
+    // commit lane by lane in exact program/trip order.
+    std::vector<uint8_t> visited(acc.size(), 0);
+    for (size_t i = 0; i < acc.size(); ++i) {
+      if (visited[i]) continue;
+      std::vector<size_t> gidx;
+      std::vector<size_t> q{i};
+      visited[i] = 1;
+      while (!q.empty()) {
+        const size_t cur = q.back();
+        q.pop_back();
+        gidx.push_back(cur);
+        for (size_t j = 0; j < acc.size(); ++j) {
+          if (!visited[j] && overlaps(*acc[cur], *acc[j])) {
+            visited[j] = 1;
+            q.push_back(j);
+          }
+        }
       }
-      return;
+      std::sort(gidx.begin(), gidx.end());
+      std::vector<const Instr*> group;
+      group.reserve(gidx.size());
+      for (size_t gi : gidx) group.push_back(acc[gi]);
+      if (consecutive_commit(group)) {
+        for (const Instr* I : group) {
+          const Value first = scatter_index(*I, s, ci(0));
+          const Value d = b().add(cell_base(*I), b().shl(first, ci(3)));
+          const Value v = tile_addr(I->a);
+          const mj::Block head = e.block({Type::I64}), body = e.block(),
+                          done = e.block();
+          b().br(head, {ci(0)});
+          b().set_block(head);
+          const Value idx = b().param(head, 0);
+          b().br_cond(b().cmp(Cond::Lt, idx, n), body, {}, done, {});
+          b().set_block(body);
+          const Value off = b().shl(idx, ci(3));
+          const Value pd = b().add(d, off);
+          const mj::MemTag dt = cell_tag(ValueId{I->v});
+          b().store(b().add(b().load(Type::F64V, pd, 0, dt),
+                            b().load(Type::F64V, b().add(v, off), 0, bank_tag)),
+                    pd, 0, dt);
+          b().br(head, {b().add(idx, ci(W))});
+          b().set_block(done);
+        }
+        continue;
+      }
+      const mj::Block head = e.block({Type::I64}), body = e.block(),
+                      done = e.block();
+      b().br(head, {ci(0)});
+      b().set_block(head);
+      const Value l = b().param(head, 0);
+      b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, {});
+      b().set_block(body);
+      for (const Instr* I : group) {
+        const Value at = scatter_index(*I, s, l);
+        const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
+        const mj::MemTag dt = cell_tag(ValueId{I->v});
+        b().store(b().add(b().load(Type::F64, pd, 0, dt),
+                          lane_ld(Type::F64, I->a, l)),
+                  pd, 0, dt);
+      }
+      b().br(head, {b().add(l, ci(1))});
+      b().set_block(done);
     }
-    const mj::Block head = e.block({Type::I64}), body = e.block(),
-                    done = e.block();
-    b().br(head, {ci(0)});
-    b().set_block(head);
-    const Value l = b().param(head, 0);
-    b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, {});
-    b().set_block(body);
-    for (const Instr* I : acc) {
-      const Value at = scatter_index(*I, s, l);
-      const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
-      const mj::MemTag dt = cell_tag(ValueId{I->v});
-      b().store(
-          b().add(b().load(Type::F64, pd, 0, dt), lane_ld(Type::F64, I->a, l)),
-          pd, 0, dt);
-    }
-    b().br(head, {b().add(l, ci(1))});
-    b().set_block(done);
   }
 
   // --- the loop -----------------------------------------------------------
@@ -1670,6 +2233,7 @@ struct BlockGen {
       if (c >= 0 && carried_index(c) < 0) carried_offs.push_back(c);
     }
     plan_runs();
+    classify_scatters();
 
     // lo, hi -> trip as ForBlockCheck and ForFwdInit compute them.
     const Value lo = b().f64_to_i64(e.get(e.in(op, 0)));
@@ -1720,22 +2284,28 @@ struct BlockGen {
     }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
     if (B > 0 && B < blk::kTile) tile_lanes = B;
-    fuse_commit =
-        !use_guards_ && runs.size() == 1 && runs[0].fused && scatters_commute();
-    fuse_chunk = fuse_commit && chunk && chunk_accs() <= chunk_acc_room();
-    if (chunk && !fuse_chunk) fuse_commit = false;
-    chunk_scatter = fuse_chunk && no_lane_fails();
-    if (fuse_commit) {
+    const bool single_fused =
+        !use_guards_ && !p.has_if_mask && runs.size() == 1 && runs[0].fused;
+    const bool can_chunk =
+        !use_guards_ && !p.has_if_mask && chunk &&
+        (plan_chunk_sums() || (p.target_tiles.empty() && n_sh == 0));
+    fuse_chunk = can_chunk;
+    single_run_commit = single_fused && (!chunk || fuse_chunk);
+    fuse_commit = single_run_commit || fuse_chunk;
+    chunk_scatter = fuse_chunk && has_inline_scatter;
+    if (single_run_commit) {
       for (int32_t t : p.target_tiles) always_store[(size_t)t] = 0;
       for (int32_t k = 0; k < n_sh; ++k) {
         always_store[(size_t)(p.shadow0 + k)] = 0;
         always_store[(size_t)(mask0 + k)] = 0;
       }
-      for (const Instr& I : p.code)
-        if (I.k == K::AccIndex) {
+      for (size_t k = 0; k < p.code.size(); ++k) {
+        const Instr& I = p.code[k];
+        if (I.k == K::AccIndex && scatter_inline[k]) {
           always_store[(size_t)I.a] = 0;
           always_store[(size_t)I.b] = 0;
         }
+      }
       if (p.iv >= 0) iv_in_memory = always_store[(size_t)p.iv] != 0;
     }
 
@@ -1856,6 +2426,10 @@ struct BlockGen {
           b().set_block(clanes);
           emit_tiles(s, n, fail);
           if (!e.err_.empty()) return true;
+          if (!single_run_commit) {
+            commit_lanes(n);
+            commit_deferred(s, n);
+          }
           b().br(committed, {});
           if (chunk_scatter) {
             b().set_block(relanes);
@@ -1863,29 +2437,33 @@ struct BlockGen {
             emit_tiles(s, n, fail);
             no_scatter = false;
             if (!e.err_.empty()) return true;
+            if (!single_run_commit) {
+              commit_lanes(n);
+              commit_deferred(s, n, /*deferred_only=*/true);
+            }
             b().br(committed, {});
           }
           b().set_block(committed);
         } else {
           emit_tiles(s, n, fail);
+          if (!e.err_.empty()) return true;
+          if (single_run_commit) {
+          } else if (chunk) {
+            const mj::Block c64 = e.block(), clanes = e.block(),
+                            committed = e.block();
+            b().br_cond(b().cmp(Cond::Eq, n, ci(64)), c64, {}, clanes, {});
+            b().set_block(c64);
+            commit_chunk(n);
+            b().br(committed, {});
+            b().set_block(clanes);
+            commit_lanes(n);
+            b().br(committed, {});
+            b().set_block(committed);
+          } else {
+            commit_lanes(n);
+          }
+          if (!single_run_commit) commit_deferred(s, n);
         }
-        if (!e.err_.empty()) return true;
-        if (fuse_commit) {
-        } else if (chunk) {
-          const mj::Block c64 = e.block(), clanes = e.block(),
-                          committed = e.block();
-          b().br_cond(b().cmp(Cond::Eq, n, ci(64)), c64, {}, clanes, {});
-          b().set_block(c64);
-          commit_chunk(n);
-          b().br(committed, {});
-          b().set_block(clanes);
-          commit_lanes(n);
-          b().br(committed, {});
-          b().set_block(committed);
-        } else {
-          commit_lanes(n);
-        }
-        if (!fuse_commit) commit_deferred(s, n);
         const Value next = b().add(s, n);
         const mj::Block to_tail = e.block();
         b().br_cond(b().cmp(Cond::Eq, then, e.ci32(1)), full_head, {next},
@@ -2102,6 +2680,10 @@ struct BlockGen {
         inv[I.y] = b().load(Type::F64, tile_addr(I.y), 0, bank_tag);
       }
     }
+    if (p.has_if_mask) {
+      if_masks_ptr = b().alloca_((uint32_t)(p.if_conds.size() * 8), 8);
+      if_cond_ready.assign(p.if_conds.size(), 0);
+    }
     if (use_guards_) {
       Value gok = e.ci32(0);
       for (size_t g = 0; g < p.guards.size(); ++g) {
@@ -2209,16 +2791,64 @@ struct BlockGen {
       b().br(head, {b().add(i, ci(W))});
       b().set_block(done);
     }
-    for (int32_t k = 0; k < n_sh && !fuse_commit; ++k) {
+    for (int32_t k = 0; k < n_sh && !single_run_commit; ++k) {
       if (p.shadow_fill[(size_t)k] && !sh_in_reg[(size_t)k])
         bcast_tile(p.shadow0 + k, -0.0, n);
       if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
+    }
+    if (p.has_if_mask) {
+      if_cond_ready.assign(p.if_conds.size(), 0);
+      cur_if_cond_tile = -1;
+      cur_if_slot = -1;
+      cur_if_want_true = false;
+      cur_if_n = n;
     }
     const bool use_guards = use_guards_;
     Value known = use_guards ? e.ci32(0) : Value{};
     Value holds = use_guards ? e.ci32(0) : Value{};
     for (size_t r = 0; r < runs.size(); ++r) {
       const Run& R = runs[r];
+      if (R.last == R.first + 1 && p.code[R.first].k == K::IfBegin) {
+        const Instr& I = p.code[R.first];
+        const Value all_mask = all_mask_i64(n);
+        const Value m = ensure_if_mask(I.d, n);
+        const Value arm_mask =
+            I.flag ? b().band(b().bxor(m, ci(-1)), all_mask) : m;
+        // Find matching IfEnd run.
+        size_t end_r = r + 1;
+        while (end_r < runs.size() &&
+               !(runs[end_r].last == runs[end_r].first + 1 &&
+                 p.code[runs[end_r].first].k == K::IfEnd))
+          ++end_r;
+        const mj::Block enter_arm = e.block(), after_arm = e.block();
+        b().br_cond(b().cmp(Cond::Eq, arm_mask, ci(0)), after_arm, {},
+                    enter_arm, {});
+        b().set_block(enter_arm);
+        const int32_t saved_cond = cur_if_cond_tile;
+        const int32_t saved_slot = cur_if_slot;
+        const bool saved_want = cur_if_want_true;
+        cur_if_cond_tile = I.a;
+        cur_if_slot = I.d;
+        cur_if_want_true = I.flag == 0;
+        for (size_t ir = r + 1; ir < end_r; ++ir) {
+          const Run& IR = runs[ir];
+          if (IR.fused) {
+            fused_run(IR.first, IR.last, (int)ir, s, n, fail, false);
+          } else {
+            for (size_t k = IR.first; k < IR.last; ++k)
+              call_instr(p.code[k], n, true);
+          }
+          if (!e.err_.empty()) return;
+        }
+        cur_if_cond_tile = saved_cond;
+        cur_if_slot = saved_slot;
+        cur_if_want_true = saved_want;
+        b().br(after_arm, {});
+        b().set_block(after_arm);
+        r = end_r;
+        continue;
+      }
+      if (R.last == R.first + 1 && p.code[R.first].k == K::IfEnd) continue;
       if (!use_guards || R.guards == 0) {
         if (R.fused) {
           fused_run(R.first, R.last, (int)r, s, n, fail, false);

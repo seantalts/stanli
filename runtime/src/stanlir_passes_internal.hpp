@@ -35,6 +35,9 @@ int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx);
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                             const PassOptions& opt,
                                             int64_t min_k = 1);
+int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx);
+int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
+                                    const PassOptions& opt);
 std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
                                                          ValueId sum,
                                                          ValueId comp,

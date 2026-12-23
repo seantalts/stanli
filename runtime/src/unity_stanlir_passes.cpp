@@ -18,3 +18,4 @@
 #include "stanlir_pass_data.cpp"     // NOLINT(bugprone-suspicious-include)
 #include "stanlir_pass_loops.cpp"    // NOLINT(bugprone-suspicious-include)
 #include "stanlir_pass_sroa.cpp"     // NOLINT(bugprone-suspicious-include)
+#include "stanlir_row_panel.cpp"     // NOLINT(bugprone-suspicious-include)

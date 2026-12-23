@@ -12,6 +12,7 @@
 #include <stanli/data.hpp>
 #include "oplist.hpp"
 #include "stanlir_census.hpp"
+#include <stanli/stanlir_matprop.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -466,6 +467,262 @@ void check_fixture(const std::string& stem, int want_readers) {
 
 }  // namespace
 
+void check_matprop_lattice() {
+  using namespace stanli;
+  using namespace stanli::ir;
+
+  const auto make_site = [](uint16_t opcode, uint8_t variant,
+                            std::vector<int32_t> idata,
+                            std::vector<int64_t> in_len) {
+    KernelSite s;
+    s.opcode = opcode;
+    s.variant = variant;
+    s.n_in = static_cast<int>(in_len.size());
+    for (size_t i = 0; i < in_len.size(); ++i) s.in_len[i] = in_len[i];
+    s.idata = std::move(idata);
+    return s;
+  };
+  const auto emit_k = [&](Module& m, Builder& b, KernelSite s,
+                          std::initializer_list<ValueId> ins, Type out_t) {
+    const uint32_t si = static_cast<uint32_t>(m.sites.size());
+    m.sites.push_back(std::move(s));
+    return b.emit1(OpKind::CallKernel,
+                   static_cast<uint16_t>(KernelCall::Forward), ins, out_t, si);
+  };
+  const auto find_variant = [&](const Module& m, uint32_t fn_idx,
+                                uint16_t opcode, int nth = 0) -> int {
+    int seen = 0;
+    for (OpId oi : m.region(m.functions[fn_idx].body).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::CallKernel && op.aux < m.sites.size() &&
+          m.sites[op.aux].opcode == opcode) {
+        if (seen++ == nth) return m.sites[op.aux].variant;
+      }
+    }
+    return -1;
+  };
+  const auto emit_const = [&](Module& m, Builder& b, Type t,
+                              const std::vector<double>& vals) {
+    const uint32_t at = static_cast<uint32_t>(m.pool.size());
+    m.pool.insert(m.pool.end(), vals.begin(), vals.end());
+    t.flags = kData;
+    return b.emit1(OpKind::Const, 0, {}, t, at);
+  };
+
+  const int32_t n = 32;
+  const Type mat_t = Type::mat(n, n);
+  const Type vec_t = Type::vec(n);
+  const Type sc_t = Type::scalar();
+
+  // 1) cholesky_factor_corr -> OP_GEMM(L, B) gets kGemmLeftLowerTri (no full
+  //    adj flag because cholesky_corr_bwd ignores strict upper).
+  //    sigma * L -> OP_GEMM(sigma * L, B) gets kGemmLeftLowerTri |
+  //    kGemmCheckLeftFinite | kGemmFullTriAdj.
+  //    transpose(L) -> OP_GEMM(B, L') gets kGemmRightUpperTri.
+  //    32x1 OP_GEMM(L, z) stays variant 0 (preserves jit_veclift_linalg
+  //    inline micro-kernels).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fi = b.begin_function(FunctionRole::LogProb);
+    const int32_t raw_len = n * (n - 1) / 2;
+    const ValueId raw = emit_const(m, b, Type::vec(raw_len),
+                                   std::vector<double>((size_t)raw_len, 0.1));
+    const ValueId B =
+        emit_const(m, b, mat_t, std::vector<double>((size_t)(n * n), 1.0));
+    const ValueId B1 =
+        emit_const(m, b, Type::mat(n, 1), std::vector<double>((size_t)n, 1.0));
+    const ValueId sigma_c = emit_const(m, b, sc_t, {2.0});
+    const ValueId sigma_p = b.param(sc_t);
+    const ValueId L = emit_k(
+        m, b, make_site(OP_CONSTRAIN_CHOL_CORR, 0, {1, raw_len, n}, {raw_len}),
+        {raw}, mat_t);
+    const ValueId P0 = emit_k(
+        m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {L, B}, mat_t);
+    const ValueId sL_c =
+        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_c, L}, mat_t);
+    const ValueId P1 =
+        emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
+               {sL_c, B}, mat_t);
+    const ValueId sL_p =
+        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_p, L}, mat_t);
+    const ValueId P2 =
+        emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
+               {sL_p, B}, mat_t);
+    const ValueId Lt =
+        emit_k(m, b, make_site(OP_TRANSPOSE, 0, {n, n}, {n * n}), {L}, mat_t);
+    const ValueId P3 = emit_k(
+        m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {B, Lt}, mat_t);
+    const ValueId P4 =
+        emit_k(m, b, make_site(OP_GEMM, 0, {n, n, 1}, {n * n, n}), {L, B1},
+               Type::mat(n, 1));
+    b.set_results({P0, P1, P2, P3, P4});
+    PassOptions opt;
+    opt.dce = false;
+    opt.cse = false;
+    opt.const_fold = false;
+    opt.licm = false;
+    opt.store_forward = false;
+    opt.inplace_coalesce = false;
+    opt.unswitch = false;
+    opt.vectorize_for_interp = false;
+    opt.eigen_share = false;
+    opt.target_sums = false;
+    opt.gp_cov_fusion = false;
+    run_stanlir_passes(m, fi, opt);
+    check(find_variant(m, fi, OP_GEMM, 0) == kGemmLeftLowerTri,
+          "MatProp chol_corr -> kGemmLeftLowerTri");
+    check(find_variant(m, fi, OP_GEMM, 1) ==
+              (kGemmLeftLowerTri | kGemmFullTriAdj),
+          "MatProp const sigma * L -> kGemmLeftLowerTri | kGemmFullTriAdj");
+    check(find_variant(m, fi, OP_GEMM, 2) ==
+              (kGemmLeftLowerTri | kGemmCheckLeftFinite | kGemmFullTriAdj),
+          "MatProp param sigma * L -> kGemmLeftLowerTri | kGemmCheckLeftFinite "
+          "| kGemmFullTriAdj");
+    check(find_variant(m, fi, OP_GEMM, 3) == kGemmRightUpperTri,
+          "MatProp transpose(L) -> kGemmRightUpperTri");
+    check(find_variant(m, fi, OP_GEMM, 4) == 0,
+          "MatProp 32x1 L*z stays variant 0 for veclift");
+  }
+
+  // 2) Const exact-symmetric matrix -> OP_CHOLESKY gets kCholKnownSymmetric
+  //    and OP_QUAD_FORM_SYM gets kQfsExactSym.
+  //    diag_matrix -> kMatExactSym & kMatLowerTri & kMatUpperTri.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fi = b.begin_function(FunctionRole::LogProb);
+    std::vector<double> sym((size_t)(n * n), 0.25);
+    for (int i = 0; i < n; ++i) sym[(size_t)(i + i * n)] = 2.0;
+    const ValueId S = emit_const(m, b, mat_t, sym);
+    const ValueId B =
+        emit_const(m, b, mat_t, std::vector<double>((size_t)(n * n), 1.0));
+    const ValueId d =
+        emit_const(m, b, vec_t, std::vector<double>((size_t)n, 1.0));
+    const ValueId D =
+        emit_k(m, b, make_site(OP_DIAG_MATRIX, 0, {n}, {n}), {d}, mat_t);
+    const ValueId C0 =
+        emit_k(m, b, make_site(OP_CHOLESKY, 0, {n}, {n * n}), {S}, mat_t);
+    const ValueId Q0 =
+        emit_k(m, b, make_site(OP_QUAD_FORM_SYM, 0, {n, n}, {n * n, n * n}),
+               {S, B}, mat_t);
+    const ValueId C1 =
+        emit_k(m, b, make_site(OP_CHOLESKY, 0, {n}, {n * n}), {Q0}, mat_t);
+    const ValueId P = emit_k(
+        m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {D, B}, mat_t);
+    b.set_results({C0, C1, P});
+    PassOptions opt;
+    opt.dce = false;
+    opt.cse = false;
+    opt.const_fold = false;
+    opt.licm = false;
+    opt.store_forward = false;
+    opt.inplace_coalesce = false;
+    opt.unswitch = false;
+    opt.vectorize_for_interp = false;
+    opt.eigen_share = false;
+    opt.target_sums = false;
+    opt.gp_cov_fusion = false;
+    run_stanlir_passes(m, fi, opt);
+    check(find_variant(m, fi, OP_CHOLESKY, 0) == kCholKnownSymmetric,
+          "MatProp const sym -> kCholKnownSymmetric");
+    check(find_variant(m, fi, OP_QUAD_FORM_SYM, 0) == kQfsExactSym,
+          "MatProp const sym -> kQfsExactSym");
+    check(find_variant(m, fi, OP_CHOLESKY, 1) == kCholKnownSymmetric,
+          "MatProp quad_form_sym -> kCholKnownSymmetric");
+    check(find_variant(m, fi, OP_GEMM, 0) == kGemmLeftLowerTri,
+          "MatProp diag_matrix -> kGemmLeftLowerTri");
+  }
+
+  // 3) Flat rank-1 Type::vec(n * n) IR (matching stanlir_lower_mir output):
+  //    OP_GP_COV -> OP_CHOLESKY -> OP_GEMM(L, B) and OP_DIAG_MATRIX ->
+  //    OP_QUAD_FORM_SYM must propagate MatProp identically.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fi = b.begin_function(FunctionRole::LogProb);
+    const Type flat_mat = Type::vec(n * n);
+    const ValueId x =
+        emit_const(m, b, vec_t, std::vector<double>((size_t)n, 0.5));
+    const ValueId s = emit_const(m, b, sc_t, {1.0});
+    const ValueId B =
+        emit_const(m, b, flat_mat, std::vector<double>((size_t)(n * n), 1.0));
+    const ValueId K = emit_k(m, b, make_site(OP_GP_COV, 0, {n, 1}, {n, 1, 1}),
+                             {x, s, s}, flat_mat);
+    const ValueId L =
+        emit_k(m, b, make_site(OP_CHOLESKY, 0, {n}, {n * n}), {K}, flat_mat);
+    const ValueId P =
+        emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {L, B},
+               flat_mat);
+    const ValueId Q =
+        emit_k(m, b, make_site(OP_QUAD_FORM_SYM, 0, {n, n}, {n * n, n * n}),
+               {K, B}, flat_mat);
+    b.set_results({P, Q});
+    PassOptions opt;
+    opt.dce = false;
+    opt.cse = false;
+    opt.const_fold = false;
+    opt.licm = false;
+    opt.store_forward = false;
+    opt.inplace_coalesce = false;
+    opt.unswitch = false;
+    opt.vectorize_for_interp = false;
+    opt.eigen_share = false;
+    opt.target_sums = false;
+    opt.gp_cov_fusion = false;
+    run_stanlir_passes(m, fi, opt);
+    check(find_variant(m, fi, OP_CHOLESKY, 0) == kCholKnownSymmetric,
+          "MatProp rank-1 GP_COV -> kCholKnownSymmetric");
+    check(find_variant(m, fi, OP_GEMM, 0) == kGemmLeftLowerTri,
+          "MatProp rank-1 CHOLESKY -> kGemmLeftLowerTri");
+    check(find_variant(m, fi, OP_QUAD_FORM_SYM, 0) == kQfsExactSym,
+          "MatProp rank-1 GP_COV -> kQfsExactSym");
+  }
+
+  // 4) Non-Const Sin/InvLogit scale (value_never_inf == true, but may be NaN!)
+  //    must retain kGemmCheckLeftFinite on diag_pre_multiply(v, L) -> GEMM.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fi = b.begin_function(FunctionRole::LogProb);
+    const Type flat_mat = Type::vec(n * n);
+    const ValueId p = b.param(vec_t);
+    const ValueId v = b.unary(UnaryOp::InvLogit, p);
+    const int32_t raw_len = n * (n - 1) / 2;
+    const ValueId raw = emit_const(m, b, Type::vec(raw_len),
+                                   std::vector<double>((size_t)raw_len, 0.1));
+    const ValueId B =
+        emit_const(m, b, flat_mat, std::vector<double>((size_t)(n * n), 1.0));
+    const ValueId L = emit_k(
+        m, b, make_site(OP_CONSTRAIN_CHOL_CORR, 0, {1, raw_len, n}, {raw_len}),
+        {raw}, flat_mat);
+    const ValueId DL =
+        emit_k(m, b, make_site(OP_DIAG_MULTIPLY, 0, {n, n}, {n, n * n}), {v, L},
+               flat_mat);
+    const ValueId P =
+        emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {DL, B},
+               flat_mat);
+    b.set_results({P});
+    PassOptions opt;
+    opt.dce = false;
+    opt.cse = false;
+    opt.const_fold = false;
+    opt.licm = false;
+    opt.store_forward = false;
+    opt.inplace_coalesce = false;
+    opt.unswitch = false;
+    opt.vectorize_for_interp = false;
+    opt.eigen_share = false;
+    opt.target_sums = false;
+    opt.gp_cov_fusion = false;
+    run_stanlir_passes(m, fi, opt);
+    check(find_variant(m, fi, OP_GEMM, 0) ==
+              (kGemmLeftLowerTri | kGemmCheckLeftFinite | kGemmFullTriAdj),
+          "MatProp InvLogit(param) diag_pre_multiply retains "
+          "kGemmCheckLeftFinite");
+  }
+}
+
 int main() {
   using namespace stanli;
   const MatD a = first_matrix();
@@ -535,6 +792,7 @@ int main() {
   check_fixture("eigen_pair", 1);
   check_fixture("eigen_pair_store", 0);
   check_fixture("eigen_pair_loop", 0);
+  check_matprop_lattice();
 
   return finish("test_eigen");
 }

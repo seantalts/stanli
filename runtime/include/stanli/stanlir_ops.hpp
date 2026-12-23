@@ -23,6 +23,7 @@ enum ForLaw : uint8_t {
   kLoopPushTrip = 1u << 1,
   kForBlock = 1u << 2,
   kForChunkReduce = 1u << 3,
+  kForRowPanel = 1u << 4,
 };
 
 inline constexpr uint8_t kIfPushBit = 1u << 1;

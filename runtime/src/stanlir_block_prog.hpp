@@ -115,6 +115,8 @@ enum class K : uint8_t {
   BinVS,            // a (op) scalar b: Add, Sub, Mul, Div
   BinSV,            // scalar a (op) b
   RejectNonFinite,  // flag 0: NaN, 1: non-finite, 2: outside [0, 1]
+  IfBegin,          // a: cond tile; flag: 0 then, 1 else; d: slot; y: end pc
+  IfEnd,            // d: slot (matches IfBegin)
 };
 
 // Tile numbers are offsets into one bank in units of kTile doubles.
@@ -161,6 +163,15 @@ struct Prog {
   std::vector<int32_t> lp_tiles;      // tile = 0.0 + lp_adj
   std::vector<Instr> hoisted;         // run once per loop, after the above
   std::vector<int32_t> target_tiles;  // parallel to plan.target_adds
+  // 1-register uint64_t branch masks for active n_out==0 Ifs.
+  struct MaskRef {
+    int32_t slot = -1;      // index into if_conds (-1: unmasked)
+    uint8_t want_true = 0;  // 1: cond != 0, 0: cond == 0
+  };
+  std::vector<int32_t> if_conds;
+  std::vector<MaskRef> target_masks;  // parallel to target_tiles
+  std::vector<MaskRef> shadow_mask;   // parallel to shadow_writes
+  bool has_if_mask = false;
   // BlockLoopPlan::arm_guards, by tile.
   struct Guard {
     int32_t cond;

@@ -17650,6 +17650,680 @@ model {
 }
 #endif
 
+#ifdef STANLI_EMBED_STANC
+void check_model_vm_jit_bitwise(const std::string& tag,
+                                const std::shared_ptr<const StanLirProgram>& p,
+                                const std::vector<double>& q) {
+  auto bit_eq = [](double a, double b) {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    if (a == 0.0 && b == 0.0) return true;
+    uint64_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, sizeof ua);
+    std::memcpy(&ub, &b, sizeof ub);
+    return ua == ub;
+  };
+  const int64_t np = (int64_t)q.size();
+  std::vector<double> g_vm(np, 0.0), g_jit(np, 0.0);
+  double lp_vm = 0.0, lp_jit = 0.0;
+  bool vm_threw = false, jit_threw = false;
+  {
+    StanLirRunner rvm(p, /*allow_native=*/false);
+    std::vector<double> out(np, 0.0);
+    try {
+      lp_vm = rvm.gradient(nullptr, q.data(), out.data(), g_vm.data());
+    } catch (const std::exception&) {
+      vm_threw = true;
+    }
+  }
+  {
+    StanLirRunner rjit(p, /*allow_native=*/true);
+    std::vector<double> out(np, 0.0);
+    try {
+      lp_jit = rjit.gradient(nullptr, q.data(), out.data(), g_jit.data());
+    } catch (const std::exception&) {
+      jit_threw = true;
+    }
+  }
+  expect_true(tag + ": throw parity", vm_threw == jit_threw);
+  if (vm_threw) return;
+  expect_true(tag + ": lp bitwise match", bit_eq(lp_vm, lp_jit));
+  for (int64_t i = 0; i < np; ++i) {
+    expect_true(tag + ": grad[" + std::to_string(i) + "] bitwise match",
+                bit_eq(g_vm[(size_t)i], g_jit[(size_t)i]));
+    if (!bit_eq(g_vm[(size_t)i], g_jit[(size_t)i])) break;
+  }
+}
+
+void test_wave2b_row_panel_codex_r1() {
+  // 1. Scalar additive offset (Add/Sub) must stay outside the panel loop so
+  //    constants and active offsets are applied once overall, not per panel.
+  for (const BinaryOp bop : {BinaryOp::Add, BinaryOp::Sub}) {
+    for (const bool active_c : {false, true}) {
+      constexpr int64_t N = 600, ca = 4;
+      Prog p = build([&](Builder& b) {
+        const ValueId x = b.param(Type::vec(N * ca), false, false);
+        const ValueId beta = b.param(Type::vec(ca), true, true);
+        KernelSite ms;
+        expect_true("r1_offset: bind OP_MATVEC",
+                    bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                     nullptr, &ms));
+        const ValueId mv = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                         {Type::vec(N)})[0];
+        KernelSite ds;
+        expect_true("r1_offset: bind OP_DOT",
+                    bind_kernel_site(OP_DOT, 0, {N, N}, 1, {}, nullptr, &ds));
+        const ValueId d = b.call_kernel(b.add_site(std::move(ds)), {mv, mv},
+                                        {Type::scalar()})[0];
+        const ValueId c =
+            active_c ? b.param(Type::scalar(), true, true) : b.constant(3.0);
+        b.target_add(b.binary(bop, d, c));
+      });
+      p.m.functions[p.fn].role = FunctionRole::LogProb;
+      const std::string tag = std::string("r1_offset_") +
+                              (bop == BinaryOp::Add ? "add" : "sub") +
+                              (active_c ? "_param" : "_const");
+      expect_true(tag + ": not tiled",
+                  pass_detail_row_panel_tile(p.m, p.fn) == 0);
+      std::vector<double> q((size_t)(N * ca + ca + (active_c ? 1 : 0)), 0.0);
+      for (int64_t i = 0; i < N * ca; ++i)
+        q[(size_t)i] = 0.05 * std::sin(0.13 * (double)(i + 1));
+      for (int64_t i = 0; i < ca; ++i)
+        q[(size_t)(N * ca + i)] = 0.2 * std::cos(0.37 * (double)(i + 1));
+      if (active_c) q.back() = 3.0;
+      auto cm = compile(p, true);
+      const Outcome o = evaluate(*cm, q);
+      expect_true(tag + ": no throw", !o.threw);
+      double expected = 0.0;
+      for (int64_t r = 0; r < N; ++r) {
+        double s = 0.0;
+        for (int64_t k = 0; k < ca; ++k)
+          s += q[(size_t)(k * N + r)] * q[(size_t)(N * ca + k)];
+        expected += s * s;
+      }
+      expected += (bop == BinaryOp::Add ? 3.0 : -3.0);
+      expect_true(tag + ": exact lp", std::abs(o.lp - expected) < 1e-10);
+      if (active_c) {
+        expect_true(tag + ": exact d/dc",
+                    std::abs(o.grad.back() -
+                             (bop == BinaryOp::Add ? 1.0 : -1.0)) < 1e-12);
+      }
+    }
+  }
+
+  // 2. Multiplicative CDFs (_cdf) must NOT be sunk as additive panel terms.
+  {
+    constexpr int64_t N = 600, ca = 3;
+    Prog p = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      KernelSite ms;
+      expect_true("r1_cdf: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId mv = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                       {Type::vec(N)})[0];
+      KernelSite cs;
+      expect_true(
+          "r1_cdf: bind OP_NORMAL_CDF",
+          bind_kernel_site(OP_NORMAL_CDF, DensityMode{7, false, false}.byte(),
+                           {N, 1, 1}, 1, {}, nullptr, &cs));
+      cs.adjoint_mask = 1u;
+      const ValueId lp = b.call_kernel(b.add_site(std::move(cs)),
+                                       {mv, b.constant(0.0), b.constant(1.0)},
+                                       {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    Prog before = p;
+    expect_true("r1_cdf: normal_cdf not tiled",
+                pass_detail_row_panel_tile(p.m, p.fn) == 0);
+    std::vector<double> q((size_t)(N * ca + ca), 0.0);
+    for (int64_t i = 0; i < N * ca; ++i)
+      q[(size_t)i] = 0.02 * std::sin(0.19 * (double)(i + 1));
+    for (int64_t i = 0; i < ca; ++i) q[(size_t)(N * ca + i)] = 0.05;
+    check_parity("r1_cdf_vm", before, p, {q}, 0.0, false);
+    check_parity("r1_cdf_jit", before, p, {q}, 0.0, true);
+  }
+
+  // 3. Chained OP_GEMM -> OP_MATVEC -> OP_NORMAL_LPDF with m.sites at exact
+  //    capacity (forcing reallocation during resolve_in / slice_ext).
+  {
+    constexpr int64_t N = 600, ca = 4, cb = 3;
+    Prog p = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), false, false);
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId w1 = b.param(Type::vec(ca * cb), true, true);
+      const ValueId w2 = b.param(Type::vec(cb), true, true);
+      KernelSite gs;
+      expect_true("r1_sites: bind OP_GEMM",
+                  bind_kernel_site(OP_GEMM, 0, {N * ca, ca * cb}, N * cb,
+                                   {N, ca, cb}, nullptr, &gs));
+      const ValueId h = b.call_kernel(b.add_site(std::move(gs)), {x, w1},
+                                      {Type::vec(N * cb)})[0];
+      KernelSite ms;
+      expect_true("r1_sites: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * cb, cb}, N, {N, cb},
+                                   nullptr, &ms));
+      const ValueId mu =
+          b.call_kernel(b.add_site(std::move(ms)), {h, w2}, {Type::vec(N)})[0];
+      KernelSite ds;
+      expect_true(
+          "r1_sites: bind OP_NORMAL_LPDF",
+          bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                           {N, N, 1}, 1, {}, nullptr, &ds));
+      ds.adjoint_mask = 2u;
+      const ValueId lp =
+          b.call_kernel(b.add_site(std::move(ds)), {y, mu, b.constant(1.0)},
+                        {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    Prog before = p;
+    // Force m.sites capacity == size so any push_back triggers reallocation.
+    {
+      std::vector<KernelSite> exact(p.m.sites);
+      p.m.sites.swap(exact);
+    }
+    expect_true("r1_sites: exact capacity",
+                p.m.sites.capacity() == p.m.sites.size());
+    expect_true("r1_sites: tiled cleanly",
+                pass_detail_row_panel_tile(p.m, p.fn) >= 1);
+    std::vector<double> q((size_t)(N + N * ca + ca * cb + cb), 0.0);
+    for (size_t i = 0; i < q.size(); ++i)
+      q[i] = 0.08 * std::sin(0.23 * (double)(i + 1));
+    check_parity("r1_sites_vm", before, p, {q}, 1e-11, false);
+    check_parity("r1_sites_jit", before, p, {q}, 1e-11, true);
+  }
+
+  // 4. Downstream OP_MATVEC whose contracted RHS has length == N must NOT
+  //    slice operand 1 across row panels.
+  {
+    constexpr int64_t N = 512, ca = 2;
+    Prog p = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId w1 = b.param(Type::vec(ca * N), true, true);
+      const ValueId rhs = b.param(Type::vec(N), true, true);
+      KernelSite gs;
+      expect_true("r1_rhs: bind OP_GEMM",
+                  bind_kernel_site(OP_GEMM, 0, {N * ca, ca * N}, N * N,
+                                   {N, ca, N}, nullptr, &gs));
+      const ValueId h = b.call_kernel(b.add_site(std::move(gs)), {x, w1},
+                                      {Type::vec(N * N)})[0];
+      KernelSite ms;
+      expect_true(
+          "r1_rhs: bind OP_MATVEC",
+          bind_kernel_site(OP_MATVEC, 0, {N * N, N}, N, {N, N}, nullptr, &ms));
+      const ValueId mu =
+          b.call_kernel(b.add_site(std::move(ms)), {h, rhs}, {Type::vec(N)})[0];
+      KernelSite ds;
+      expect_true("r1_rhs: bind OP_DOT",
+                  bind_kernel_site(OP_DOT, 0, {N, N}, 1, {}, nullptr, &ds));
+      const ValueId lp = b.call_kernel(b.add_site(std::move(ds)), {mu, mu},
+                                       {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    Prog before = p;
+    expect_true("r1_rhs: tiled cleanly",
+                pass_detail_row_panel_tile(p.m, p.fn) >= 1);
+    std::vector<double> q((size_t)(N * ca + ca * N + N), 0.0);
+    for (size_t i = 0; i < q.size(); ++i)
+      q[i] = 0.04 * std::cos(0.11 * (double)(i + 1));
+    check_parity("r1_rhs_vm", before, p, {q}, 1e-11, false);
+    check_parity("r1_rhs_jit", before, p, {q}, 1e-11, true);
+  }
+
+  // 5. Effect ordering: never sink a throwing density past an intervening Print
+  //    (or Reject) before TargetAdd.
+  {
+    constexpr int64_t N = 600, ca = 3;
+    Prog p = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), false, false);
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      KernelSite ms;
+      expect_true("r1_eff: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId mu = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                       {Type::vec(N)})[0];
+      KernelSite ds;
+      expect_true(
+          "r1_eff: bind OP_NORMAL_LPDF",
+          bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                           {N, N, 1}, 1, {}, nullptr, &ds));
+      ds.may_throw = true;
+      ds.adjoint_mask = 6u;
+      const ValueId lp = b.call_kernel(b.add_site(std::move(ds)),
+                                       {y, mu, sigma}, {Type::scalar()})[0];
+      b.print("mid ", {sigma});
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    expect_true("r1_eff: throwing density not sunk past Print",
+                pass_detail_row_panel_tile(p.m, p.fn) == 0);
+  }
+}
+
+void test_wave2b_row_panel_codex_r2() {
+  // 1. Scalar multiplier invariance must be validated AFTER DAG traversal:
+  //    dot_self(-v) * dot_self(exp(v)) multiplies two whole-vector sums and
+  //    must NOT be rewritten into a sum of panel-local products.
+  {
+    constexpr int64_t N = 600, ca = 4;
+    Prog p = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      KernelSite ms;
+      expect_true("r2_cross_mul: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                      {Type::vec(N)})[0];
+      const ValueId nv = b.unary(UnaryOp::Neg, v);
+      const ValueId ev = b.unary(UnaryOp::Exp, v);
+      KernelSite d1s, d2s;
+      expect_true("r2_cross_mul: bind OP_DOT 1",
+                  bind_kernel_site(OP_DOT, 0, {N, N}, 1, {}, nullptr, &d1s));
+      expect_true("r2_cross_mul: bind OP_DOT 2",
+                  bind_kernel_site(OP_DOT, 0, {N, N}, 1, {}, nullptr, &d2s));
+      const ValueId d1 = b.call_kernel(b.add_site(std::move(d1s)), {nv, nv},
+                                       {Type::scalar()})[0];
+      const ValueId d2 = b.call_kernel(b.add_site(std::move(d2s)), {ev, ev},
+                                       {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::Mul, d1, d2));
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    expect_true("r2_cross_mul: not tiled",
+                pass_detail_row_panel_tile(p.m, p.fn) == 0);
+    std::vector<double> q((size_t)(N * ca + ca), 0.0);
+    for (int64_t i = 0; i < N * ca; ++i)
+      q[(size_t)i] = 0.05 * std::sin(0.17 * (double)(i + 1));
+    for (int64_t i = 0; i < ca; ++i)
+      q[(size_t)(N * ca + i)] = 0.25 * std::cos(0.31 * (double)(i + 1));
+    double s1 = 0.0, s2 = 0.0;
+    for (int64_t r = 0; r < N; ++r) {
+      double vr = 0.0;
+      for (int64_t k = 0; k < ca; ++k)
+        vr += q[(size_t)(k * N + r)] * q[(size_t)(N * ca + k)];
+      s1 += (-vr) * (-vr);
+      const double evr = std::exp(vr);
+      s2 += evr * evr;
+    }
+    const double expected = s1 * s2;
+    auto cm = compile(p, true);
+    const Outcome o = evaluate(*cm, q);
+    expect_true("r2_cross_mul: no throw", !o.threw);
+    expect_true("r2_cross_mul: exact product of sums",
+                std::abs(o.lp - expected) <= 1e-10 * std::abs(expected));
+  }
+
+  // 2. Finite-support density with a whole-call support guard
+  //    (uniform_lpdf(X * beta | 0, upper)): out-of-support last element must
+  //    still short-circuit every element's pullback to zero.
+  {
+    constexpr int64_t N = 600, ca = 3;
+    Prog p = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      const ValueId upper = b.param(Type::scalar(), true, true);
+      KernelSite ms;
+      expect_true("r2_unif: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                      {Type::vec(N)})[0];
+      KernelSite us;
+      expect_true(
+          "r2_unif: bind OP_UNIFORM_LPDF",
+          bind_kernel_site(OP_UNIFORM_LPDF, DensityMode{7, false, false}.byte(),
+                           {N, 1, 1}, 1, {}, nullptr, &us));
+      us.adjoint_mask = 5u;  // y (bit 0) and upper (bit 2) active
+      const ValueId lp =
+          b.call_kernel(b.add_site(std::move(us)), {v, b.constant(0.0), upper},
+                        {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    expect_true("r2_unif: uniform_lpdf not tiled",
+                pass_detail_row_panel_tile(p.m, p.fn) == 0);
+    std::vector<double> q((size_t)(N * ca + ca + 1), 0.0);
+    // Rows 0..N-2 give v[r] = 0.5 in [0, 1.0]; row N-1 gives v[N-1] = 2.0 > 1.0
+    for (int64_t r = 0; r < N; ++r) q[(size_t)r] = (r == N - 1) ? 2.0 : 0.5;
+    q[(size_t)(N * ca)] = 1.0;  // beta[0]
+    q.back() = 1.0;             // upper
+    auto cm = compile(p, true);
+    const Outcome o = evaluate(*cm, q);
+    expect_true("r2_unif: no throw", !o.threw);
+    expect_true("r2_unif: lp == -inf",
+                o.lp == -std::numeric_limits<double>::infinity());
+    expect_true("r2_unif: zero gradient on upper due to support short-circuit",
+                o.grad.back() == 0.0);
+  }
+
+  // 3. Preserve exception ordering between two throwing sunk ops:
+  //    mu = log1m(X * beta) followed by normal_lpdf(y | mu, sigma) with
+  //    element N-1 violating log1m (v[N-1] > 1) and sigma = -1.0 must NOT tile,
+  //    so log1m throws before normal_lpdf.
+  {
+    constexpr int64_t N = 600, ca = 3;
+    Prog p = build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), false, false);
+      const ValueId x = b.param(Type::vec(N * ca), false, false);
+      const ValueId beta = b.param(Type::vec(ca), true, true);
+      const ValueId sigma = b.param(Type::scalar(), true, true);
+      KernelSite ms;
+      expect_true("r2_throw: bind OP_MATVEC",
+                  bind_kernel_site(OP_MATVEC, 0, {N * ca, ca}, N, {N, ca},
+                                   nullptr, &ms));
+      const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
+                                      {Type::vec(N)})[0];
+      KernelSite ls;
+      expect_true("r2_throw: bind OP_LOG1M",
+                  bind_kernel_site(OP_LOG1M, 0, {N}, N, {}, nullptr, &ls));
+      ls.may_throw = true;
+      ls.adjoint_mask = 1u;
+      const ValueId mu =
+          b.call_kernel(b.add_site(std::move(ls)), {v}, {Type::vec(N)})[0];
+      KernelSite ds;
+      expect_true(
+          "r2_throw: bind OP_NORMAL_LPDF",
+          bind_kernel_site(OP_NORMAL_LPDF, DensityMode{7, false, false}.byte(),
+                           {N, N, 1}, 1, {}, nullptr, &ds));
+      ds.may_throw = true;
+      ds.adjoint_mask = 6u;
+      const ValueId lp = b.call_kernel(b.add_site(std::move(ds)),
+                                       {y, mu, sigma}, {Type::scalar()})[0];
+      b.target_add(lp);
+    });
+    p.m.functions[p.fn].role = FunctionRole::LogProb;
+    expect_true("r2_throw: 2 throwing sunk ops not tiled",
+                pass_detail_row_panel_tile(p.m, p.fn) == 0);
+    std::vector<double> q((size_t)(N + N * ca + ca + 1), 0.0);
+    for (int64_t r = 0; r < N; ++r)
+      q[(size_t)(N + r)] = (r == N - 1) ? 1.5 : 0.2;
+    q[(size_t)(N + N * ca)] = 1.0;  // beta[0]
+    q.back() = -1.0;                // invalid negative sigma
+    auto cm = compile(p, true);
+    const Outcome o = evaluate(*cm, q);
+    expect_true("r2_throw: throws", o.threw);
+    expect_true("r2_throw: log1m throws before normal_lpdf, got " + o.error,
+                o.error.find("log1m") != std::string::npos);
+  }
+}
+
+void test_wave2b_row_panel_cat_logit() {
+  // 1. tanh(X*A)*B -> categorical_logit with non-divisible N=600 (full panels
+  //    + tail panel).
+  const int N = 600, M = 8, J = 6, K = 4;
+  std::string x_json = "[";
+  for (int r = 0; r < N; ++r) {
+    x_json += (r ? ",[" : "[");
+    for (int c = 0; c < M; ++c) {
+      const double v = 0.25 * std::sin(0.31 * (r + 1) + 1.17 * (c + 1));
+      x_json += (c ? "," : "") + std::to_string(v);
+    }
+    x_json += "]";
+  }
+  x_json += "]";
+  std::string y_json = "[";
+  for (int r = 0; r < N; ++r)
+    y_json += (r ? "," : "") + std::to_string((r % K) + 1);
+  y_json += "]";
+  const std::string data = "{\"N\":" + std::to_string(N) +
+                           ",\"M\":" + std::to_string(M) +
+                           ",\"K\":" + std::to_string(K) + ",\"x\":" + x_json +
+                           ",\"y\":" + y_json + "}";
+  const std::string code = R"(
+data {
+  int<lower=1> N;
+  int<lower=1> M;
+  int<lower=2> K;
+  matrix[N, M] x;
+  array[N] int<lower=1, upper=K> y;
+}
+transformed data {
+  int J = 6;
+  vector[N] ones = rep_vector(1.0, N);
+  matrix[N, M + 1] x1 = append_col(ones, x);
+}
+parameters {
+  matrix[M, J] alpha;
+  matrix[J, K - 1] beta;
+  row_vector[J] alpha1;
+  row_vector[K - 1] beta1;
+}
+model {
+  matrix[N, K] v = append_col(
+      ones,
+      append_col(ones, tanh(x1 * append_row(alpha1, alpha)))
+          * append_row(beta1, beta));
+  alpha1 ~ normal(0, 1);
+  beta1 ~ normal(0, 1);
+  to_vector(alpha) ~ normal(0, 1);
+  to_vector(beta) ~ normal(0, 1);
+  for (n in 1:N) y[n] ~ categorical_logit(v[n]');
+}
+)";
+  const StancResult sr =
+      embedded_stanc_compile(code.c_str(), "wave2b_rp_cat.stan", nullptr, 0, 0);
+  expect_true("wave2b_rp_cat: stanc3 ok", sr.mir.has_value());
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  const auto& prog = cm.program.program;
+  const Module& m = *prog->module;
+  int n_rp_plain = 0, n_rp_ad = 0;
+  for (OpId oi : m.region(m.functions[prog->plain_fn].body).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForRowPanel)) ++n_rp_plain;
+  }
+  const uint32_t ad_fn =
+      prog->ad.fwdbwd_fn != kNone ? prog->ad.fwdbwd_fn : prog->ad.bwd_fn;
+  for (OpId oi : m.region(m.functions[ad_fn].body).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For && (op.law & kForRowPanel)) ++n_rp_ad;
+  }
+  expect_true("wave2b_rp_cat: kForRowPanel emitted in plain_fn",
+              n_rp_plain >= 1);
+  expect_true("wave2b_rp_cat: kForRowPanel fused in FwdBwd", n_rp_ad >= 1);
+  const size_t n_params = M * J + J * (K - 1) + J + (K - 1);
+  std::vector<double> q(n_params, 0.0);
+  for (size_t i = 0; i < n_params; ++i)
+    q[i] = 0.1 * std::cos(0.43 * (double)(i + 1));
+  check_model_vm_jit_bitwise("wave2b_rp_cat_finite", prog, q);
+  // Non-finite rejection parity: NaN/Inf logit parameter must throw in both.
+  std::vector<double> q_bad = q;
+  q_bad[0] = std::numeric_limits<double>::infinity();
+  check_model_vm_jit_bitwise("wave2b_rp_cat_inf", prog, q_bad);
+  q_bad[0] = std::numeric_limits<double>::quiet_NaN();
+  check_model_vm_jit_bitwise("wave2b_rp_cat_nan", prog, q_bad);
+
+  // 2. Escape safety: (a) a LogProb function whose matrix[N, K] v escapes
+  //    into fn.results MUST NOT be tiled; (b) write_array for a model with
+  //    `transformed parameters { matrix[N, K] v = ...; }` MUST NOT be tiled
+  //    and still evaluates bit-identically across VM and JIT.
+  {
+    ValueId esc_v{};
+    Prog esc_p = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(256 * 4));
+      const ValueId w = b.param(Type::vec(4 * 3));
+      KernelSite gs;
+      expect_true("bind OP_GEMM for escape test",
+                  bind_kernel_site(OP_GEMM, 0, {256 * 4, 4 * 3}, 256 * 3,
+                                   {256, 4, 3}, nullptr, &gs));
+      esc_v = b.call_kernel(b.add_site(std::move(gs)), {x, w},
+                            {Type::vec(256 * 3)})[0];
+      b.target_add(b.reduce(ReduceOp::Sum, esc_v));
+    });
+    esc_p.m.functions[esc_p.fn].results.push_back(esc_v);
+    esc_p.m.functions[esc_p.fn].role = FunctionRole::LogProb;
+    expect_true("wave2b_rp_esc: fn.results escape not tiled",
+                pass_detail_row_panel_tile(esc_p.m, esc_p.fn) == 0);
+  }
+  const std::string esc_code = R"(
+data {
+  int<lower=1> N;
+  int<lower=1> M;
+  int<lower=2> K;
+  matrix[N, M] x;
+  array[N] int<lower=1, upper=K> y;
+}
+transformed data {
+  int J = 6;
+  vector[N] ones = rep_vector(1.0, N);
+  matrix[N, M + 1] x1 = append_col(ones, x);
+}
+parameters {
+  matrix[M, J] alpha;
+  matrix[J, K - 1] beta;
+  row_vector[J] alpha1;
+  row_vector[K - 1] beta1;
+}
+transformed parameters {
+  matrix[N, K] v = append_col(
+      ones,
+      append_col(ones, tanh(x1 * append_row(alpha1, alpha)))
+          * append_row(beta1, beta));
+}
+model {
+  for (n in 1:N) y[n] ~ categorical_logit(v[n]');
+}
+)";
+  const StancResult sr_esc = embedded_stanc_compile(
+      esc_code.c_str(), "wave2b_rp_esc.stan", nullptr, 0, 0);
+  expect_true("wave2b_rp_esc: stanc3 ok", sr_esc.mir.has_value());
+  CompiledModel cm_esc =
+      compile_model(*sr_esc.mir, DataMap::from_json(data), 1);
+  if (cm_esc.program.program->wa_fn != kNone) {
+    const Module& me = *cm_esc.program.program->module;
+    int n_rp_wa = 0;
+    for (OpId oi :
+         me.region(me.functions[cm_esc.program.program->wa_fn].body).ops) {
+      const Op op = me.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForRowPanel)) ++n_rp_wa;
+    }
+    expect_true("wave2b_rp_esc: write_array not tiled", n_rp_wa == 0);
+  }
+  check_model_vm_jit_bitwise("wave2b_rp_esc_tp_parity", cm_esc.program.program,
+                             q);
+}
+
+void test_wave2b_producer_consumer_fusion() {
+  // 1. Direct pure producer->consumer fusion: mu[n] = a + b * x[n];
+  //    for (n in 1:N) y[n] ~ normal(mu[n], sigma) -> 1 fused kForBlock loop,
+  //    zero O(N) mu buffer.
+  const int N = 256, G = 8;
+  std::string g_json = "[", x_json = "[", y_json = "[";
+  for (int i = 0; i < N; ++i) {
+    g_json += (i ? "," : "") + std::to_string((i % G) + 1);
+    x_json += (i ? "," : "") + std::to_string(0.01 * (i - 128));
+    y_json += (i ? "," : "") + std::to_string(std::sin(0.17 * i));
+  }
+  g_json += "]";
+  x_json += "]";
+  y_json += "]";
+  const std::string data = "{\"N\":" + std::to_string(N) +
+                           ",\"G\":" + std::to_string(G) + ",\"g\":" + g_json +
+                           ",\"x\":" + x_json + ",\"y\":" + y_json + "}";
+  const std::string st_code = R"(
+data {
+  int<lower=1> N;
+  int<lower=1> G;
+  array[N] int<lower=1, upper=G> g;
+  vector[N] x;
+  vector[N] y;
+}
+parameters {
+  vector[G] a;
+  vector[G] b;
+  real<lower=0> sigma;
+}
+model {
+  vector[N] mu;
+  for (n in 1:N) mu[n] = a[g[n]] + b[g[n]] * x[n];
+  y ~ student_t(3, mu, sigma);
+}
+)";
+  const StancResult sr = embedded_stanc_compile(
+      st_code.c_str(), "wave2b_mu_st.stan", nullptr, 0, 0);
+  expect_true("wave2b_mu_st: stanc3 ok", sr.mir.has_value());
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  const auto& prog = cm.program.program;
+  const Module& m = *prog->module;
+  int n_prod_loops = 0, n_block_loops = 0;
+  for (OpId oi : m.region(m.functions[prog->plain_fn].body).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For && op.n_out > 0) ++n_prod_loops;
+    if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
+  }
+  expect_true("wave2b_mu_st: zero n_out>0 producer loops left",
+              n_prod_loops == 0);
+  expect_true("wave2b_mu_st: fused into kForBlock loop", n_block_loops >= 1);
+  std::vector<double> q(2 * G + 1, 0.25);
+  q.back() = 0.0;
+  check_model_vm_jit_bitwise("wave2b_mu_st", prog, q);
+}
+
+void test_wave2b_streaming_lse_k12() {
+  const int N = 200, K = 12;
+  std::string y_json = "[";
+  for (int i = 0; i < N; ++i)
+    y_json += (i ? "," : "") + std::to_string(0.05 * (i - 100));
+  y_json += "]";
+  const std::string data = "{\"K\":" + std::to_string(K) +
+                           ",\"N\":" + std::to_string(N) + ",\"y\":" + y_json +
+                           "}";
+  const std::string code = R"(
+data {
+  int<lower=1> K;
+  int<lower=1> N;
+  array[N] real y;
+}
+parameters {
+  simplex[K] theta;
+  array[K] real mu;
+  array[K] real<lower=0, upper=10> sigma;
+}
+model {
+  array[K] real ps;
+  mu ~ normal(0, 10);
+  for (n in 1:N) {
+    for (k in 1:K) {
+      ps[k] = log(theta[k]) + normal_lpdf(y[n] | mu[k], sigma[k]);
+    }
+    target += log_sum_exp(ps);
+  }
+}
+)";
+  const StancResult sr =
+      embedded_stanc_compile(code.c_str(), "wave2b_mix12.stan", nullptr, 0, 0);
+  expect_true("wave2b_mix12: stanc3 ok", sr.mir.has_value());
+  CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+  const auto& prog = cm.program.program;
+  const Module& m = *prog->module;
+  int n_lse_calls = 0, n_block_loops = 0;
+  std::function<void(RegionId)> scan = [&](RegionId r) {
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          m.sites[op.aux].opcode == OP_LOG_SUM_EXP)
+        ++n_lse_calls;
+      if (op.kind == OpKind::For && (op.law & kForBlock)) ++n_block_loops;
+      for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+    }
+  };
+  scan(m.functions[prog->plain_fn].body);
+  expect_true("wave2b_mix12: zero OP_LOG_SUM_EXP kernel calls",
+              n_lse_calls == 0);
+  expect_true("wave2b_mix12: lowered to kForBlock", n_block_loops >= 1);
+  const size_t n_params = (K - 1) + K + K;
+  std::vector<double> q(n_params, 0.0);
+  for (size_t i = 0; i < n_params; ++i)
+    q[i] = 0.2 * std::sin(0.51 * (double)(i + 1));
+  check_model_vm_jit_bitwise("wave2b_mix12", prog, q);
+}
+#endif
+
 // pass_merge_check_loops. logistic_lccdf(y | mu, sigma) over 64 parameters
 // emits a loop that checks y and a loop that tests y for +inf. Merged, they
 // must give the same value, gradient and first error as the two loops do,
@@ -18192,6 +18866,11 @@ int main() {
        test_literal_reduction_keeps_loop_rolled},
       {"literal_extrema_fold_matches_loop",
        test_literal_extrema_fold_matches_loop},
+      {"wave2b_row_panel_codex_r1", test_wave2b_row_panel_codex_r1},
+      {"wave2b_row_panel_codex_r2", test_wave2b_row_panel_codex_r2},
+      {"wave2b_row_panel_cat_logit", test_wave2b_row_panel_cat_logit},
+      {"wave2b_producer_consumer_fusion", test_wave2b_producer_consumer_fusion},
+      {"wave2b_streaming_lse_k12", test_wave2b_streaming_lse_k12},
 #endif
   };
   for (const auto& c : cases) {

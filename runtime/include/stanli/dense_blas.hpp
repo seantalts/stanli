@@ -134,13 +134,9 @@ namespace blas {
 bool prefers_direct_normal_glm(int64_t rows, int64_t cols, bool y_active,
                                bool x_active, bool beta_active);
 
-#ifdef STANLI_ACCELERATE
-// Dispatch check for hot kernels: cached when STANLI_NO_DEBUG_SWITCHES is
-// set, otherwise reflects STANLI_NO_ACCELERATE dynamically.
-bool active();
-
 // The smallest sizes at which each accelerated kernel is used. See
-// runtime/src/dense_blas.cpp for the measurements behind them.
+// runtime/src/dense_blas.cpp for the measurements behind them. Available on
+// all builds so callers such as sparse_product_limits share one table.
 struct Thresholds {
   int64_t gemm_min_dim;  // smallest of rows, inner and columns
   // A matrix-vector product with at least these rows and columns, or at
@@ -154,6 +150,11 @@ struct Thresholds {
   int64_t glm_min_rows, glm_min_cols;
 };
 const Thresholds& thresholds();
+
+#ifdef STANLI_ACCELERATE
+// Dispatch check for hot kernels: cached when STANLI_NO_DEBUG_SWITCHES is
+// set, otherwise reflects STANLI_NO_ACCELERATE dynamically.
+bool active();
 
 // Number of calls into BLAS or LAPACK since the process started, for tests.
 uint64_t call_count();
@@ -202,6 +203,7 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
 // non-Accelerate builds.
 namespace dense_blas {
 
+using blas::thresholds;
 using jit_blas::buffers_overlap;
 
 #ifdef STANLI_ACCELERATE
@@ -229,7 +231,8 @@ inline bool use_cholesky(int64_t n) noexcept {
 }
 inline bool use_tri_solve(int64_t n, int64_t k) noexcept {
   if (n < 4 || k < 1) return false;
-  return (n <= 16 || k >= 16 || (n >= 64 && k >= 12)) && blas::active();
+  return (n <= 16 || k == 1 || k == 4 || k >= 16 || (n >= 64 && k >= 12)) &&
+         blas::active();
 }
 inline bool use_mn_cov(int64_t n) noexcept {
   return n >= blas::thresholds().mn_cov_min_n && blas::active();

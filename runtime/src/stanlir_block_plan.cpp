@@ -174,7 +174,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   mark_body_val(iv_val);
   record_affine(iv_val, 0, false);
 
-  const auto note_outs = [&](const Op& x) {
+  const auto note_outs = [&](const auto& self, const Op& x) -> bool {
     for (int k = 0; k < x.n_out; ++k) {
       const ValueId y = m.out(x, k);
       if (len(y) != 1) return false;
@@ -185,30 +185,35 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         add_cell(off);
       }
     }
-    return true;
-  };
-  for (OpId oi : body.ops) {
-    const Op x = m.op(oi);
-    if (!note_outs(x)) return false;
-    if (x.kind == OpKind::If && x.n_regions == 2 && x.n_out > 0)
+    if (x.kind == OpKind::If && x.n_regions == 2)
       for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
         for (OpId ri : m.regions[r].ops)
-          if (!note_outs(m.op(ri))) return false;
-  }
-  for (OpId oi : body.ops) {
-    const Op x = m.op(oi);
-    if (x.kind == OpKind::AdjZero && x.n_in == 1) {
-      const ValueId v = m.in(x, 0);
-      if (len(v) != 1 || !defined[v.v]) return false;
-      const int64_t off = adj_offset(v);
-      if (off == kNo) return false;
-      add_cell(off);
+          if (!self(self, m.op(ri))) return false;
+    return true;
+  };
+  for (OpId oi : body.ops)
+    if (!note_outs(note_outs, m.op(oi))) return false;
+  const auto note_adj_ops = [&](const auto& self, uint32_t reg) -> bool {
+    for (OpId oi : m.regions[reg].ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::AdjZero && x.n_in == 1) {
+        const ValueId v = m.in(x, 0);
+        if (len(v) != 1 || !defined[v.v]) return false;
+        const int64_t off = adj_offset(v);
+        if (off == kNo) return false;
+        add_cell(off);
+      }
+      if (x.kind == OpKind::AdjRead && x.n_in == 1) {
+        const int64_t off = adj_offset(m.in(x, 0));
+        if (off == kNo || !is_cell(off)) return false;
+      }
+      if (x.kind == OpKind::If && x.n_regions == 2)
+        for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
+          if (!self(self, r)) return false;
     }
-    if (x.kind == OpKind::AdjRead && x.n_in == 1) {
-      const int64_t off = adj_offset(m.in(x, 0));
-      if (off == kNo || !is_cell(off)) return false;
-    }
-  }
+    return true;
+  };
+  if (!note_adj_ops(note_adj_ops, body_reg)) return false;
   if (out) plan.cell_tiles = cells;
 
   size_t n_vals = 0;
@@ -291,8 +296,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   std::vector<int64_t> shadow_offs;
   std::vector<std::pair<int64_t, int64_t>> comp_first;
   std::vector<std::array<int64_t, 2>> index_ranges;
-  std::vector<std::pair<uint32_t, int64_t>> checked_idx;
-  bool seen_direct_outer = false;
   size_t work = 0;
 
   const auto lens = [&](const Op& x, int first, int count) {
@@ -301,7 +304,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     return true;
   };
 
-  for (OpId oi : body.ops) {
+  // Outer scatters are deferred until all checks in the block pass (in both
+  // the interpreter's commit_deferred and the JIT's deferred scatter commit;
+  // inline scatters run only when no_lane_fails() holds). So checks, casts,
+  // extracts, and indexed scatters may appear in any order.
+  const auto scan_op = [&](const auto& self, OpId oi, uint32_t mask_cond,
+                           bool mask_when_true, bool in_active_if) -> bool {
     const Op x = m.op(oi);
     switch (x.kind) {
       case OpKind::Const: {
@@ -392,7 +400,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       case OpKind::Cast: {
         if (x.n_in != 1 || x.n_out != 1) return false;
         if ((CastOp)x.sub == CastOp::ToI32) {
-          if (seen_direct_outer || !cpu_has_native_round()) return false;
+          if (in_active_if || !cpu_has_native_round()) return false;
         }
         if (!lens(x, 0, 1) ||
             ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
@@ -405,11 +413,11 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       }
       case OpKind::Extract: {
-        if (seen_direct_outer || x.n_in != 2 || x.n_out != 1) return false;
+        if (x.n_in != 2 || x.n_out != 1) return false;
         const ValueId base = m.in(x, 0), idx = m.in(x, 1);
         if (body_vals[base.v] || len(idx) != 1) return false;
         if (len(base) > std::numeric_limits<int32_t>::max()) return false;
-        checked_idx.push_back({idx.v, len(base)});
+        if (in_active_if && aff[idx.v] == kNo) return false;
         if (aff[idx.v] != kNo) {
           if (out)
             plan.contig_checks.push_back(
@@ -422,7 +430,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       }
       case OpKind::CheckIndex: {
-        if (seen_direct_outer || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
+        if (in_active_if || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
           return false;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
@@ -437,11 +445,17 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           return false;
         const uint32_t rt = x.first_region, re = x.first_region + 1;
         if (x.n_out == 0) {
-          if (seen_direct_outer) return false;
           if (is_reject_only(rt) && is_empty(re)) {
             if (out) plan.reject_ifs.push_back({oi.v, true});
           } else if (is_empty(rt) && is_reject_only(re)) {
             if (out) plan.reject_ifs.push_back({oi.v, false});
+          } else if (!in_active_if) {
+            // Non-nested active If: tracked with a single uint64_t mask.
+            const uint32_t cond_v = m.in(x, 0).v;
+            for (OpId ri : m.regions[rt].ops)
+              if (!self(self, ri, cond_v, true, true)) return false;
+            for (OpId ri : m.regions[re].ops)
+              if (!self(self, ri, cond_v, false, true)) return false;
           } else {
             return false;
           }
@@ -460,7 +474,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 1 || !lens(x, 0, 1)) return false;
         const ValueId v = m.in(x, 0);
         if (out)
-          plan.target_adds.push_back({v.v, (x.flags & kCompensated) != 0});
+          plan.target_adds.push_back(
+              {v.v, (x.flags & kCompensated) != 0, mask_cond, mask_when_true});
         ++work;
         break;
       }
@@ -520,7 +535,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::Index: {
-            if (x.n_in != 3 || comp) return false;
+            if (in_active_if || x.n_in != 3 || comp) return false;
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
             const int64_t d_off = adj_offset(d);
@@ -535,17 +550,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                     {d.v, (int32_t)a, aff_wrapped[idx.v] != 0});
               index_ranges.push_back({d_off, len(d)});
             } else {
-              bool idx_proven = false;
-              for (const auto& ci : checked_idx) {
-                if (ci.first == idx.v && ci.second <= len(d)) {
-                  idx_proven = true;
-                  break;
-                }
-              }
-              if (seen_direct_outer && !idx_proven) return false;
               index_ranges.push_back({d_off, len(d)});
             }
-            seen_direct_outer = true;
             break;
           }
           case AdjMode::UnaryRule: {
@@ -604,7 +610,10 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       default:
         return false;
     }
-  }
+    return true;
+  };
+  for (OpId oi : body.ops)
+    if (!scan_op(scan_op, oi, kNone, false, false)) return false;
 
   // An indexed destination may not overlap the body's cells or a shadow.
   // Two indexed destinations may overlap: the engines commit such scatters
@@ -1097,6 +1106,16 @@ class ArmAnalysis {
           case OpKind::If:
             live = x.n_out == 0;
             for (int k = 0; k < x.n_out; ++k) live |= need[m_.out(x, k).v] != 0;
+            if (live && x.n_out == 0) {
+              for (int a = 0; a < x.n_regions; ++a)
+                for (OpId roi : m_.region(x.region_id(a)).ops) {
+                  const Op y = m_.op(roi);
+                  if (y.kind == OpKind::AdjRead && y.n_in == 1) {
+                    const int64_t c = cell_of(m_.in(y, 0));
+                    if (c >= 0) cell_live[c] = 1;
+                  }
+                }
+            }
             break;
           case OpKind::Cast:
             live = (CastOp)x.sub == CastOp::ToI32 || need[m_.out(x, 0).v];

@@ -808,7 +808,7 @@ STANLI_BLOCK_NOINLINE inline void block_lbeta(const double* a, const double* b,
     const double* sa = a + off;
     const double* sb = b + off;
     double* dst = out + off;
-    if (m >= 4) {
+    if (m >= jit_tier1::kMinBlockN) {
       bool all_small_y = true;
       bool all_both_big = true;
       for (int i = 0; i < m; ++i) {

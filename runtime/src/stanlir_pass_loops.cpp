@@ -666,6 +666,109 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       if (I.op_region[u.first.v] != loop.region_id(0)) escapes = true;
     if (escapes || (block_loops && loop_runs_better_in_blocks(m, fn_idx, li)))
       continue;
+    // Keep a single-use fresh-assignment producer For(lo, hi) writing mu[n]
+    // intact when its sole consumer is a matching For(lo, hi) loop or a
+    // stdlib-inlined density CallKernel (so pass_detail_fuse_producer_loops can
+    // fuse it directly into the consumer's kForBlock loop without materializing
+    // O(N) Gather/Add/Mul/mu DRAM buffers).
+    if (block_loops && m.functions[fn_idx].role == FunctionRole::LogProb &&
+        loop.n_out == 1 && loop.n_in == 3 && (lo == 0 || lo == 1) &&
+        !(loop.law & kForReverse)) {
+      const ValueId prod_out = m.out(loop, 0);
+      const Type& pt = m.type(prod_out);
+      const bool not_result =
+          std::find(m.functions[fn_idx].results.begin(),
+                    m.functions[fn_idx].results.end(),
+                    prod_out) == m.functions[fn_idx].results.end();
+      if (not_result && pt.elem == Elem::F64 && pt.rank == 1 &&
+          pt.size() == trip && I.n_uses(prod_out) >= 1) {
+        const ValueId iv_p = body_args[0], cur_vec = body_args[1];
+        const OpId y_def = I.def(m.in(*y0, 0));
+        Affine prod_a;
+        bool is_fresh_prod =
+            y_def.valid() && I.op_region[y_def.v] == loop.region_id(0) &&
+            m.op(y_def).kind == OpKind::Insert && m.op(y_def).n_in == 3 &&
+            !(m.op(y_def).law & (kInsertRun | kInsertSaveOld)) &&
+            m.in(m.op(y_def), 0) == cur_vec && I.users[cur_vec.v].size() == 1 &&
+            flat_index_affine(m, I, m.op(y_def), 1, 1, pt, &prod_a) &&
+            prod_a.iv == iv_p.v && prod_a.coef == 1 && prod_a.off == -lo;
+        if (is_fresh_prod) {
+          for (OpId boi : body_ops) {
+            if (boi == y_def || boi == yield_op) continue;
+            const Op bop = m.op(boi);
+            if (is_control(bop.kind) || bop.kind == OpKind::CallKernel ||
+                bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
+                bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
+                bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
+                bop.kind == OpKind::CheckIndex ||
+                (bop.flags & kMayThrow) != 0) {
+              is_fresh_prod = false;
+              break;
+            }
+          }
+        }
+        if (is_fresh_prod) {
+          // Check all users are either a single stdlib-inlined density
+          // CallKernel (non-GLM) or Extract(prod_out, ...) inside a single
+          // matching For(lo, hi) consumer loop.
+          const auto pusers = I.users[prod_out.v];
+          bool keep_prod = false;
+          if (pusers.size() == 1) {
+            const Op cu = m.op(pusers[0].first);
+            if (cu.kind == OpKind::CallKernel &&
+                static_cast<KernelCall>(cu.sub) == KernelCall::Forward &&
+                cu.n_out == 1) {
+              const uint16_t opc = m.site(cu.site_id()).opcode;
+              const bool is_glm = opc == OP_BERNOULLI_LOGIT_GLM_LPMF ||
+                                  opc == OP_NORMAL_ID_GLM_LPDF ||
+                                  opc == OP_POISSON_LOG_GLM_LPMF ||
+                                  opc == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF ||
+                                  opc == OP_CATEGORICAL_LOGIT_GLM_LPMF ||
+                                  opc == OP_ORDERED_LOGISTIC_LPMF;
+              if (!is_glm &&
+                  (stdlib_density_n_int(opc) >= 0 ||
+                   opc == OP_RUNTIME_INT_DENSITY) &&
+                  I.op_region[pusers[0].first.v] == I.op_region[li.v]) {
+                keep_prod = true;
+              }
+            }
+          }
+          if (!keep_prod) {
+            OpId cons_loop{};
+            bool all_same_for = true;
+            for (const auto& [uoi, uarg] : pusers) {
+              if (uarg != 0 || m.op(uoi).kind != OpKind::Extract ||
+                  m.op(uoi).n_in != 2) {
+                all_same_for = false;
+                break;
+              }
+              const RegionId ur = I.op_region[uoi.v];
+              const OpId owner = I.region_owner[ur.v];
+              if (!owner.valid() || m.op(owner).kind != OpKind::For ||
+                  (m.op(owner).law & kForReverse) ||
+                  I.op_region[owner.v] != I.op_region[li.v]) {
+                all_same_for = false;
+                break;
+              }
+              int64_t clo = 0, chi = -1;
+              if (!for_bounds(m, I, m.op(owner), &clo, &chi) ||
+                  chi - clo + 1 != trip) {
+                all_same_for = false;
+                break;
+              }
+              if (!cons_loop.valid())
+                cons_loop = owner;
+              else if (cons_loop != owner) {
+                all_same_for = false;
+                break;
+              }
+            }
+            if (all_same_for && cons_loop.valid()) keep_prod = true;
+          }
+          if (keep_prod) continue;
+        }
+      }
+    }
     auto outside = [&](ValueId v) {
       const RegionId r = I.region_of(v);
       return r.valid() && !I.within(r, loop.region_id(0));
@@ -3836,6 +3939,199 @@ int pass_detail_ifs_to_selects(Module& m, uint32_t fn_idx) {
 
 int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx) {
   return mark_block_loops(m, fn_idx);
+}
+
+// Fuses single-use fresh-assignment producer For(lo_p, hi_p) loops writing
+// `mu[i] = expr` directly into a consuming For(lo_c, hi_c) loop of the same
+// trip count, eliminating O(N) intermediate buffers and enabling 64-lane
+// kForBlock SIMD execution of the fused producer+consumer body.
+int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
+                                    const PassOptions& opt) {
+  if (fn_idx >= m.functions.size()) return 0;
+  if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
+  int fused = 0;
+  for (int round = 0; round < 16; ++round) {
+    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const Function& fn = m.functions[fn_idx];
+    bool did = false;
+    for (OpId p_oi : I.ops) {
+      const Op p_op = m.op(p_oi);
+      if (p_op.kind != OpKind::For || (p_op.law & kForReverse) ||
+          p_op.n_out != 1 || p_op.n_in != 3 || p_op.n_regions != 1)
+        continue;
+      int64_t p_lo = 0, p_hi = -1;
+      if (!for_bounds(m, I, p_op, &p_lo, &p_hi) || p_hi < p_lo) continue;
+      const int64_t trip = p_hi - p_lo + 1;
+      if (trip < 2 || trip > INT_MAX) continue;
+      const ValueId p_out = m.out(p_op, 0);
+      const Type& pt = m.type(p_out);
+      if (pt.elem != Elem::F64 || pt.rank != 1 || pt.size() != trip) continue;
+      if (std::find(fn.results.begin(), fn.results.end(), p_out) !=
+          fn.results.end())
+        continue;
+
+      const RegionId p_body = p_op.region_id(0);
+      const Region& pbr = m.region(p_body);
+      if (pbr.args.size() != 2 || pbr.ops.size() < 2) continue;
+      const Op py = m.op(pbr.ops.back());
+      if (py.kind != OpKind::Yield || py.n_in != 1) continue;
+      const ValueId p_iv = pbr.args[0], cur_vec = pbr.args[1];
+      const OpId ins_oi = I.def(m.in(py, 0));
+      if (!ins_oi.valid() || I.op_region[ins_oi.v] != p_body) continue;
+      const Op ins_op = m.op(ins_oi);
+      if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
+          (ins_op.law & (kInsertRun | kInsertSaveOld)) ||
+          m.in(ins_op, 0) != cur_vec || I.users[cur_vec.v].size() != 1)
+        continue;
+      Affine pa;
+      if (!flat_index_affine(m, I, ins_op, 1, 1, pt, &pa) || pa.iv != p_iv.v ||
+          pa.coef != 1 || pa.off != -p_lo)
+        continue;
+      const ValueId val_p = m.in(ins_op, 2);
+      if (len(m, val_p) != 1 || m.type(val_p).elem != Elem::F64) continue;
+
+      bool body_ok = true;
+      for (OpId boi : pbr.ops) {
+        if (boi == ins_oi || boi == pbr.ops.back()) continue;
+        const Op bop = m.op(boi);
+        if (is_control(bop.kind) || bop.kind == OpKind::CallKernel ||
+            bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
+            bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
+            bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert) {
+          body_ok = false;
+          break;
+        }
+        // Reject producer bodies with potentially-throwing ops if any
+        // error-order difference could arise against the consumer.
+        if (bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
+          body_ok = false;
+          break;
+        }
+      }
+      if (!body_ok) continue;
+
+      const auto pusers = I.users[p_out.v];
+      if (pusers.empty()) continue;
+      const RegionId parent_r = I.op_region[p_oi.v];
+      OpId c_oi{};
+      int64_t c_lo = 0, c_hi = -1;
+      bool users_ok = true;
+      std::vector<OpId> ext_ops;
+      for (const auto& [uoi, uarg] : pusers) {
+        if (uarg != 0) {
+          users_ok = false;
+          break;
+        }
+        const Op u = m.op(uoi);
+        if (u.kind != OpKind::Extract || u.n_in != 2 || u.n_out != 1 ||
+            len(m, m.out(u, 0)) != 1) {
+          users_ok = false;
+          break;
+        }
+        const RegionId ur = I.op_region[uoi.v];
+        const OpId owner = I.region_owner[ur.v];
+        if (!owner.valid() || m.op(owner).kind != OpKind::For ||
+            (m.op(owner).law & kForReverse) ||
+            I.op_region[owner.v] != parent_r) {
+          users_ok = false;
+          break;
+        }
+        if (!c_oi.valid()) {
+          c_oi = owner;
+          if (!for_bounds(m, I, m.op(c_oi), &c_lo, &c_hi) ||
+              c_hi - c_lo + 1 != trip) {
+            users_ok = false;
+            break;
+          }
+        } else if (c_oi != owner) {
+          users_ok = false;
+          break;
+        }
+        const ValueId c_iv = m.region(m.op(c_oi), 0).args[0];
+        Affine ca;
+        if (!flat_index_affine(m, I, u, 1, 1, pt, &ca) || ca.iv != c_iv.v ||
+            ca.coef != 1 || ca.off != -c_lo) {
+          users_ok = false;
+          break;
+        }
+        ext_ops.push_back(uoi);
+      }
+      if (!users_ok || !c_oi.valid()) continue;
+
+      // Ensure producer sits before consumer in parent_r and nothing between
+      // them could observe a missing side effect (producer is pure anyway).
+      const auto& pops = m.region(parent_r).ops;
+      const auto p_it = std::find(pops.begin(), pops.end(), p_oi);
+      const auto c_it = std::find(pops.begin(), pops.end(), c_oi);
+      if (p_it == pops.end() || c_it == pops.end() || p_it >= c_it) continue;
+
+      // Clone producer body right before the earliest Extract in c_body.
+      const RegionId c_body = m.op(c_oi).region_id(0);
+      const ValueId c_iv = m.region(c_body).args[0];
+      std::unordered_set<uint32_t> ext_set;
+      for (OpId eoi : ext_ops) ext_set.insert(eoi.v);
+      const vector<OpId> old_cops = m.region(c_body).ops;
+      size_t first_ext = old_cops.size();
+      for (size_t i = 0; i < old_cops.size(); ++i) {
+        if (ext_set.count(old_cops[i].v)) {
+          first_ext = i;
+          break;
+        }
+      }
+      if (first_ext == old_cops.size()) continue;
+
+      std::unordered_map<uint32_t, ValueId> vmap;
+      vector<OpId> cloned;
+      if (p_lo == c_lo) {
+        vmap[p_iv.v] = c_iv;
+      } else {
+        const double d_shift = static_cast<double>(p_lo - c_lo);
+        const auto [sci, scv] = new_const(m, Type::scalar(Elem::I32), &d_shift);
+        cloned.push_back(sci);
+        const ValueId shifted = add_value(m, Type::scalar(Elem::I32));
+        cloned.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                                {c_iv, scv}, {shifted}));
+        vmap[p_iv.v] = shifted;
+      }
+      const vector<OpId> p_body_ops = m.region(p_body).ops;
+      for (size_t j = 0; j + 1 < p_body_ops.size(); ++j) {
+        if (p_body_ops[j] == ins_oi) continue;
+        cloned.push_back(clone_op(m, p_body_ops[j], vmap));
+      }
+      const auto vit = vmap.find(val_p.v);
+      const ValueId new_val = vit != vmap.end() ? vit->second : val_p;
+
+      vector<OpId> new_cops;
+      new_cops.reserve(old_cops.size() + cloned.size());
+      for (size_t i = 0; i < old_cops.size(); ++i) {
+        if (i == first_ext)
+          new_cops.insert(new_cops.end(), cloned.begin(), cloned.end());
+        if (ext_set.count(old_cops[i].v)) continue;
+        new_cops.push_back(old_cops[i]);
+      }
+      m.region(c_body).ops = std::move(new_cops);
+
+      Remap rm;
+      for (OpId eoi : ext_ops) rm.set(m.out(m.op(eoi), 0), new_val);
+      apply_remap(m, fn_idx, rm);
+
+      // Remove producer loop from parent_r.
+      vector<OpId>& mut_pops = m.region(parent_r).ops;
+      mut_pops.erase(std::find(mut_pops.begin(), mut_pops.end(), p_oi));
+
+      ++fused;
+      did = true;
+      break;
+    }
+    if (!did) break;
+  }
+  if (fused > 0) {
+    if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn_idx, opt);
+    if (opt.cse) pass_cse(m, fn_idx, opt);
+    pass_dce_and_cleanup(m, fn_idx);
+    mark_block_loops(m, fn_idx);
+  }
+  return fused;
 }
 
 }  // namespace ir
