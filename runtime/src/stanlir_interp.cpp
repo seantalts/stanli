@@ -705,15 +705,15 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.aux = x.aux;
         I.lane = reinterpret_cast<void (*)()>(blk::kUnaryLoops[(size_t)u]);
         if (!pure) {
-          if (u == UnaryOp::Table &&
-              (x.aux == OP_PHI || x.aux == OP_INV_PHI)) {
+          if (u == UnaryOp::Table && (x.aux == OP_PHI || x.aux == OP_INV_PHI)) {
             Instr chk{};
             chk.k = K::RejectNonFinite;
             chk.a = I.a;
             chk.flag = x.aux == OP_PHI ? 0 : 2;
             p.code.push_back(chk);
           }
-          if (const auto* info = find_block_callout(OpKind::Unary, x.sub, x.aux);
+          if (const auto* info =
+                  find_block_callout(OpKind::Unary, x.sub, x.aux);
               info && (!info->for_block_req_aux0 || x.aux == 0))
             I.callout = callout_of(info);
         }
@@ -2150,12 +2150,12 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
         break;
       case K::LogMix:
         if (full && I.callout)
-          reinterpret_cast<stanli_jit_block_ternary_fn>(const_cast<void*>(
-              I.callout))(tile(I.a), tile(I.b), tile(I.c), tile(I.y),
-                          (int32_t)n);
+          reinterpret_cast<stanli_jit_block_ternary_fn>(
+              const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
+                                            tile(I.y), (int32_t)n);
         else
-          reinterpret_cast<blk::TernaryLoop>(I.lane)(
-              tile(I.a), tile(I.b), tile(I.c), tile(I.y), n);
+          reinterpret_cast<blk::TernaryLoop>(I.lane)(tile(I.a), tile(I.b),
+                                                     tile(I.c), tile(I.y), n);
         break;
       case K::AccLogMix:
         reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
@@ -6589,11 +6589,10 @@ extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
                           int32_t nb) noexcept {                         \
     stanli::block_math::C_FN(a, b, out, nb);                             \
   }
-#define STANLI_DEFINE_JIT_BLOCK_FN_3(WRAPPER, C_FN)                      \
-  extern "C" void WRAPPER(const double* a, const double* b,              \
-                          const double* c, double* out,                  \
-                          int32_t nb) noexcept {                         \
-    stanli::block_math::C_FN(a, b, c, out, nb);                          \
+#define STANLI_DEFINE_JIT_BLOCK_FN_3(WRAPPER, C_FN)                          \
+  extern "C" void WRAPPER(const double* a, const double* b, const double* c, \
+                          double* out, int32_t nb) noexcept {                \
+    stanli::block_math::C_FN(a, b, c, out, nb);                              \
   }
 #define STANLI_DEFINE_JIT_BLOCK_CALLOUT(suffix, wrapper, c_fn, kind, sub, \
                                         arity, ...)                       \

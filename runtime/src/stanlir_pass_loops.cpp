@@ -501,7 +501,8 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
         (op.kind == OpKind::Unary && ((UnaryOp)op.sub == UnaryOp::INeg ||
                                       (UnaryOp)op.sub == UnaryOp::IAbs));
     if (op.kind == OpKind::Insert ||
-        (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::LogMix) ||
+        (op.kind == OpKind::Ternary &&
+         (TernaryOp)op.sub == TernaryOp::LogMix) ||
         (!cheap_int && (block_lane_call(op) || block_pullback_lane_call(op))))
       ok = false;
   });

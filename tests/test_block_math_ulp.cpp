@@ -1560,16 +1560,43 @@ void check_tier1_special_and_log_callouts() {
     expect_true("tier1 special pointers non-null",
                 k->block_erfc_slope && k->block_erf && k->block_erf_slope &&
                     k->block_digamma && k->block_lbeta);
-    std::vector<double> xs = {0.0,     -0.0,    kInf,    -kInf,
-                              kNaN,    1e-300,  -1e-300, 1e-10,
-                              -1e-10,  0.25,    -0.25,   0.84375,
-                              1.24,    -1.24,   1.25,    -1.25,
+    std::vector<double> xs = {0.0,
+                              -0.0,
+                              kInf,
+                              -kInf,
+                              kNaN,
+                              1e-300,
+                              -1e-300,
+                              1e-10,
+                              -1e-10,
+                              0.25,
+                              -0.25,
+                              0.84375,
+                              1.24,
+                              -1.24,
+                              1.25,
+                              -1.25,
                               1.4616321449683623,
-                              2.0,     -2.0,    -1.5,    -2.5,
-                              -1.0,    -3.0,    5.99,    6.0,
-                              -6.0,    27.25,   -27.25,  27.5,
-                              -27.5,   30.0,    -30.0,   100.0,
-                              1e7,     1e300,   5e-324,  -5e-324};
+                              2.0,
+                              -2.0,
+                              -1.5,
+                              -2.5,
+                              -1.0,
+                              -3.0,
+                              5.99,
+                              6.0,
+                              -6.0,
+                              27.25,
+                              -27.25,
+                              27.5,
+                              -27.5,
+                              30.0,
+                              -30.0,
+                              100.0,
+                              1e7,
+                              1e300,
+                              5e-324,
+                              -5e-324};
     uint64_t st = 123456789ull;
     const auto unif = [&] {
       st = st * 6364136223846793005ull + 1442695040888963407ull;
@@ -1643,8 +1670,8 @@ void check_tier1_special_and_log_callouts() {
 
     // Tier-1 block_lbeta vs lbeta_unchecked_scalar (plus negative/NaN/Inf/0).
     std::vector<double> la, lb;
-    const double lspec[] = {-1.0,  0.0,   1e-20, 0.5,  1.0,  2.5,
-                            9.99,  10.0,  10.01, 50.0, 1e6,  kInf, kNaN};
+    const double lspec[] = {-1.0, 0.0,   1e-20, 0.5, 1.0,  2.5, 9.99,
+                            10.0, 10.01, 50.0,  1e6, kInf, kNaN};
     for (double a : lspec) {
       for (double b : lspec) {
         la.push_back(a);
@@ -1684,8 +1711,8 @@ void check_tier1_special_and_log_callouts() {
   }
 
   // BLOCK_LOG_SUM_EXP, BLOCK_LOG_DIFF_EXP, BLOCK_MULTIPLY_LOG, BLOCK_LOG_MIX.
-  const double vals[] = {-1000.0, -50.0, -10.0, -1.0,  -0.5, -0.0, 0.0,
-                         1e-12,   0.25,  0.5,   0.99,  1.0,  2.5,  10.0,
+  const double vals[] = {-1000.0, -50.0,  -10.0, -1.0, -0.5, -0.0, 0.0,
+                         1e-12,   0.25,   0.5,   0.99, 1.0,  2.5,  10.0,
                          50.0,    1000.0, -kInf, kInf, kNaN};
   std::vector<double> a, b, th;
   for (double x : vals) {
@@ -1793,9 +1820,8 @@ void check_tier1_all_remaining_and_part1() {
     return static_cast<double>(ulps(got, ref)) <= max_ulp;
   };
   auto check_u = [&](const char* name, stanli::jit_tier1::BlockUnaryFn fn,
-                     const std::vector<double>& xs,
-                     double (*ref_fn)(double), double max_ulp,
-                     bool strict_zero_sign = false) {
+                     const std::vector<double>& xs, double (*ref_fn)(double),
+                     double max_ulp, bool strict_zero_sign = false) {
     std::vector<double> out(xs.size());
     int bad = 0;
     for (int nb : {0, 1, 3, 15, 16, 17, 37, 63, 64, 200}) {
@@ -1829,20 +1855,14 @@ void check_tier1_all_remaining_and_part1() {
 
   // Independent scalar test inputs covering edges, boundaries, subnormals,
   // huge/tiny magnitudes, and pseudo-random samples.
-  std::vector<double> xs = {0.0,      -0.0,     kInf,     -kInf,
-                            kNaN,     5e-324,   -5e-324,  1e-300,
-                            -1e-300,  1e-12,    -1e-12,   1e-8,
-                            -1e-8,    0.0624,   0.0625,   -0.0625,
-                            0.25,     -0.25,    0.499,    0.5,
-                            -0.5,     0.785,    -0.785,   0.9999,
-                            1.0,      -1.0,     1.25,     -1.25,
-                            kPi / 4,  -kPi / 4, kPi / 2,  -kPi / 2,
-                            kPi,      -kPi,     8.25,     8.26,
-                            19.99,    20.0,     -20.0,    -37.5,
-                            -37.6,    349.9,    350.0,    351.0,
-                            699.9,    700.0,    701.0,    -700.0,
-                            -701.0,   1e6,      -1e6,     524288.0,
-                            524289.0, 1e200,    -1e200};
+  std::vector<double> xs = {
+      0.0,     -0.0,  kInf,   -kInf,    kNaN,     5e-324,   -5e-324, 1e-300,
+      -1e-300, 1e-12, -1e-12, 1e-8,     -1e-8,    0.0624,   0.0625,  -0.0625,
+      0.25,    -0.25, 0.499,  0.5,      -0.5,     0.785,    -0.785,  0.9999,
+      1.0,     -1.0,  1.25,   -1.25,    kPi / 4,  -kPi / 4, kPi / 2, -kPi / 2,
+      kPi,     -kPi,  8.25,   8.26,     19.99,    20.0,     -20.0,   -37.5,
+      -37.6,   349.9, 350.0,  351.0,    699.9,    700.0,    701.0,   -700.0,
+      -701.0,  1e6,   -1e6,   524288.0, 524289.0, 1e200,    -1e200};
   uint64_t st = 987654321ull;
   const auto unif = [&] {
     st = st * 6364136223846793005ull + 1442695040888963407ull;
@@ -1852,19 +1872,19 @@ void check_tier1_all_remaining_and_part1() {
     const double u = unif();
     xs.push_back((unif() < 0.5 ? -1.0 : 1.0) * std::exp2(20.0 * u - 10.0));
   }
-  std::vector<double> unit_xs = {0.0, -0.0, 5e-324, 1e-12, 0.001, 0.1, 0.25,
-                                 0.5, 0.75, 0.9, 0.9999, 1.0 - 1e-12, 1.0,
-                                 -0.1, 1.1, -kInf, kInf, kNaN};
+  std::vector<double> unit_xs = {0.0,  -0.0, 5e-324, 1e-12, 0.001,  0.1,
+                                 0.25, 0.5,  0.75,   0.9,   0.9999, 1.0 - 1e-12,
+                                 1.0,  -0.1, 1.1,    -kInf, kInf,   kNaN};
   for (int i = 0; i < 200; ++i) unit_xs.push_back(unif());
-  std::vector<double> trig_xs = {0.0, -0.0, 5e-324, -5e-324, 1e-10, -1e-10,
-                                 0.2, -0.2, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0,
-                                 1.5, -1.5, 3.0, -3.0, 10.0, -10.0, 100.0,
-                                 524288.0, 524289.0, 1e8, -kInf, kInf, kNaN};
+  std::vector<double> trig_xs = {
+      0.0,  -0.0,  5e-324, -5e-324,  1e-10,    -1e-10, 0.2,   -0.2, 0.5,
+      -0.5, 0.75,  -0.75,  1.0,      -1.0,     1.5,    -1.5,  3.0,  -3.0,
+      10.0, -10.0, 100.0,  524288.0, 524289.0, 1e8,    -kInf, kInf, kNaN};
   for (int i = 0; i < 240; ++i) trig_xs.push_back((unif() - 0.5) * 40.0);
-  std::vector<double> m11_xs = {-1.5, -1.0, -0.999999, -0.5001, -0.5, -0.4999,
-                                -0.1, -1e-10, -0.0, 0.0, 1e-10, 0.1, 0.4999,
-                                0.5, 0.5001, 0.999999, 1.0, 1.5, kInf, -kInf,
-                                kNaN};
+  std::vector<double> m11_xs = {
+      -1.5,   -1.0,     -0.999999, -0.5001, -0.5, -0.4999, -0.1,
+      -1e-10, -0.0,     0.0,       1e-10,   0.1,  0.4999,  0.5,
+      0.5001, 0.999999, 1.0,       1.5,     kInf, -kInf,   kNaN};
   for (int i = 0; i < 220; ++i) m11_xs.push_back(unif() * 2.0 - 1.0);
 
   // Direct C++ Part 1 block helpers vs independent scalar references.
@@ -1879,10 +1899,10 @@ void check_tier1_all_remaining_and_part1() {
     }
     expect_eq("block_logit matches std::log(x/(1-x))", (double)bad, 0.0);
 
-    std::vector<double> h_a = {0.0, -0.0, 3.0, 1e200, 1e-200, kInf, -kInf,
-                               kNaN, 1.0, 1e200, 5.0};
-    std::vector<double> h_b = {0.0, 0.0, 4.0, 1e200, 1e-200, kNaN, 1.0,
-                               kInf, kNaN, 0.0, -12.0};
+    std::vector<double> h_a = {0.0,   -0.0, 3.0, 1e200, 1e-200, kInf,
+                               -kInf, kNaN, 1.0, 1e200, 5.0};
+    std::vector<double> h_b = {0.0, 0.0,  4.0,  1e200, 1e-200, kNaN,
+                               1.0, kInf, kNaN, 0.0,   -12.0};
     for (int i = 0; i < 128; ++i) {
       h_a.push_back((unif() - 0.5) * 1e3);
       h_b.push_back((unif() - 0.5) * 1e3);
@@ -1910,15 +1930,16 @@ void check_tier1_all_remaining_and_part1() {
         bad += !std::isnan(p_out[i]);
         continue;
       }
-      const double w = x < kPhiUnderflowX  ? 0.0
-                       : x > kPhiOverflowX ? 1.0
-                                           : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
+      const double w = x < kPhiUnderflowX ? 0.0
+                       : x > kPhiOverflowX
+                           ? 1.0
+                           : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
       if (!close_ulp(p_out[i], w, 6.0)) ++bad;
     }
     expect_eq("block_phi matches erfc reference", (double)bad, 0.0);
 
-    std::vector<double> inv_p = {0.0, 1e-12, 1e-6, 0.01, 0.25, 0.5, 0.75,
-                                 0.99, 0.9999, 1.0 - 1e-12, 1.0};
+    std::vector<double> inv_p = {0.0,  1e-12, 1e-6,   0.01,        0.25, 0.5,
+                                 0.75, 0.99,  0.9999, 1.0 - 1e-12, 1.0};
     for (int i = 0; i < 120; ++i) inv_p.push_back(unif());
     std::vector<double> ip_out(inv_p.size());
     block_inv_phi(inv_p.data(), ip_out.data(), (int)inv_p.size());
@@ -1942,53 +1963,67 @@ void check_tier1_all_remaining_and_part1() {
                   k->block_acos && k->block_atan2);
 
   // All 15 unary Tier-1 kernels vs independent scalar references.
-  check_u("tier1 block_log1m_unchecked vs std::log1p(-x)",
-          k->block_log1m_unchecked, xs,
-          [](double x) { return std::log1p(-x); }, 2.0, true);
-  check_u("tier1 block_expm1 vs std::expm1", k->block_expm1, xs,
-          [](double x) { return std::expm1(x); }, 2.0, true);
-  check_u("tier1 block_sinh vs std::sinh", k->block_sinh, xs,
-          [](double x) { return std::sinh(x); }, 3.0, true);
-  check_u("tier1 block_cosh vs std::cosh", k->block_cosh, xs,
-          [](double x) { return std::cosh(x); }, 2.0, false);
-  check_u("tier1 block_tanh vs std::tanh", k->block_tanh, xs,
-          [](double x) { return std::tanh(x); }, 3.0, true);
-  check_u("tier1 block_tanh_slope vs 1/cosh^2", k->block_tanh_slope, xs,
-          [](double x) {
-            const double ch = std::cosh(x);
-            return 1.0 / (ch * ch);
-          },
-          4.0, false);
-  check_u("tier1 block_logit vs std::log(x/(1-x))", k->block_logit, unit_xs,
-          [](double x) { return std::log(x / (1.0 - x)); }, 4.0, false);
-  check_u("tier1 block_phi vs 0.5*erfc(-x/sqrt(2))", k->block_phi, xs,
-          [](double x) {
-            return std::isnan(x) ? x
-                   : x < kPhiUnderflowX  ? 0.0
-                   : x > kPhiOverflowX   ? 1.0
-                                         : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
-          },
-          6.0, false);
-  check_u("tier1 block_sin vs std::sin", k->block_sin, trig_xs,
-          [](double x) { return std::sin(x); }, 2.0, true);
-  check_u("tier1 block_cos vs std::cos", k->block_cos, trig_xs,
-          [](double x) { return std::cos(x); }, 2.0, false);
-  check_u("tier1 block_cos_slope vs -std::sin", k->block_cos_slope, trig_xs,
-          [](double x) { return -std::sin(x); }, 2.0, true);
-  check_u("tier1 block_tan vs std::tan", k->block_tan, trig_xs,
-          [](double x) { return std::tan(x); }, 4.0, true);
-  check_u("tier1 block_atan vs std::atan", k->block_atan, xs,
-          [](double x) { return std::atan(x); }, 2.0, true);
-  check_u("tier1 block_asin vs std::asin", k->block_asin, m11_xs,
-          [](double x) { return std::asin(x); }, 2.0, true);
-  check_u("tier1 block_acos vs std::acos", k->block_acos, m11_xs,
-          [](double x) { return std::acos(x); }, 2.0, false);
+  check_u(
+      "tier1 block_log1m_unchecked vs std::log1p(-x)", k->block_log1m_unchecked,
+      xs, [](double x) { return std::log1p(-x); }, 2.0, true);
+  check_u(
+      "tier1 block_expm1 vs std::expm1", k->block_expm1, xs,
+      [](double x) { return std::expm1(x); }, 2.0, true);
+  check_u(
+      "tier1 block_sinh vs std::sinh", k->block_sinh, xs,
+      [](double x) { return std::sinh(x); }, 3.0, true);
+  check_u(
+      "tier1 block_cosh vs std::cosh", k->block_cosh, xs,
+      [](double x) { return std::cosh(x); }, 2.0, false);
+  check_u(
+      "tier1 block_tanh vs std::tanh", k->block_tanh, xs,
+      [](double x) { return std::tanh(x); }, 3.0, true);
+  check_u(
+      "tier1 block_tanh_slope vs 1/cosh^2", k->block_tanh_slope, xs,
+      [](double x) {
+        const double ch = std::cosh(x);
+        return 1.0 / (ch * ch);
+      },
+      4.0, false);
+  check_u(
+      "tier1 block_logit vs std::log(x/(1-x))", k->block_logit, unit_xs,
+      [](double x) { return std::log(x / (1.0 - x)); }, 4.0, false);
+  check_u(
+      "tier1 block_phi vs 0.5*erfc(-x/sqrt(2))", k->block_phi, xs,
+      [](double x) {
+        return std::isnan(x)        ? x
+               : x < kPhiUnderflowX ? 0.0
+               : x > kPhiOverflowX  ? 1.0
+                                    : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
+      },
+      6.0, false);
+  check_u(
+      "tier1 block_sin vs std::sin", k->block_sin, trig_xs,
+      [](double x) { return std::sin(x); }, 2.0, true);
+  check_u(
+      "tier1 block_cos vs std::cos", k->block_cos, trig_xs,
+      [](double x) { return std::cos(x); }, 2.0, false);
+  check_u(
+      "tier1 block_cos_slope vs -std::sin", k->block_cos_slope, trig_xs,
+      [](double x) { return -std::sin(x); }, 2.0, true);
+  check_u(
+      "tier1 block_tan vs std::tan", k->block_tan, trig_xs,
+      [](double x) { return std::tan(x); }, 4.0, true);
+  check_u(
+      "tier1 block_atan vs std::atan", k->block_atan, xs,
+      [](double x) { return std::atan(x); }, 2.0, true);
+  check_u(
+      "tier1 block_asin vs std::asin", k->block_asin, m11_xs,
+      [](double x) { return std::asin(x); }, 2.0, true);
+  check_u(
+      "tier1 block_acos vs std::acos", k->block_acos, m11_xs,
+      [](double x) { return std::acos(x); }, 2.0, false);
 
   // Binary Tier-1 kernels: pow and atan2 vs std::pow / std::atan2.
   {
     std::vector<double> pa, pb;
-    const double pspec[] = {-2.0, -0.0, 0.0, 1e-12, 0.5, 0.999, 1.0,
-                            1.001, 2.0, 10.0, kInf, -kInf, kNaN};
+    const double pspec[] = {-2.0,  -0.0, 0.0,  1e-12, 0.5,   0.999, 1.0,
+                            1.001, 2.0,  10.0, kInf,  -kInf, kNaN};
     for (double a : pspec) {
       for (double b : pspec) {
         pa.push_back(a);

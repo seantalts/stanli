@@ -232,9 +232,9 @@ STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_prod_ci(Ops& o, typename Ops::F r,
 
 // High/low split of log_normal(x) for positive normal x (strictly unfused).
 template <typename Ops>
-STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(Ops& o, typename Ops::F x,
-                                              typename Ops::F& out_hi,
-                                              typename Ops::F& out_lo) noexcept {
+STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(
+    Ops& o, typename Ops::F x, typename Ops::F& out_hi,
+    typename Ops::F& out_lo) noexcept {
   const auto shift = o.f(mt::kRoundShift);
   const auto shift_bits = o.i(static_cast<int64_t>(mt::kRoundShiftBits));
   const auto ix = o.f_to_i(x);
@@ -246,22 +246,23 @@ STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(Ops& o, typename Ops::F x,
   const auto s = o.div(f, o.add(o.f(2.0), f));
   const auto z = o.mul(s, s);
   const auto w = o.mul(z, z);
-  const auto t1 = o.mul(
-      w, o.unfused_madd(w, o.unfused_madd(w, o.f(mt::kLog1pLp6), o.f(mt::kLog1pLp4)),
-                        o.f(mt::kLog1pLp2)));
+  const auto t1 =
+      o.mul(w, o.unfused_madd(
+                   w, o.unfused_madd(w, o.f(mt::kLog1pLp6), o.f(mt::kLog1pLp4)),
+                   o.f(mt::kLog1pLp2)));
   const auto t2 = o.mul(
-      z,
-      o.unfused_madd(
-          w,
-          o.unfused_madd(w, o.unfused_madd(w, o.f(mt::kLog1pLp7), o.f(mt::kLog1pLp5)),
-                         o.f(mt::kLog1pLp3)),
-          o.f(mt::kLog1pLp1)));
+      z, o.unfused_madd(
+             w,
+             o.unfused_madd(
+                 w, o.unfused_madd(w, o.f(mt::kLog1pLp7), o.f(mt::kLog1pLp5)),
+                 o.f(mt::kLog1pLp3)),
+             o.f(mt::kLog1pLp1)));
   const auto R = o.add(t2, t1);
   const auto hfsq = o.mul(o.mul(o.f(0.5), f), f);
   const auto dk = o.sub(o.i_to_f(o.add_i(shift_bits, k)), shift);
   out_hi = o.mul(dk, o.f(mt::kLn2Hi));
-  out_lo = o.sub(
-      f, o.sub(hfsq, o.add(o.mul(s, o.add(hfsq, R)), o.mul(dk, o.f(mt::kLn2Lo)))));
+  out_lo = o.sub(f, o.sub(hfsq, o.add(o.mul(s, o.add(hfsq, R)),
+                                      o.mul(dk, o.f(mt::kLn2Lo)))));
 }
 
 // Accurate log1p(u) for u in [-0.5, 0] (zero cancellation near 0).
@@ -318,24 +319,29 @@ STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> log_dd_pow(Ops& o,
               r_hi,
               o.add(
                   o.f(mt::kLog1pT4),
-                  o.mul(r_hi,
-                        o.add(o.f(mt::kLog1pT5),
-                              o.mul(r_hi,
-                                    o.add(o.f(mt::kLog1pT6),
-                                          o.mul(r_hi,
-                                                o.add(o.f(mt::kLog1pT7),
-                                                      o.mul(r_hi,
-                                                            o.f(mt::kLog1pT8))))))))))));
+                  o.mul(
+                      r_hi,
+                      o.add(
+                          o.f(mt::kLog1pT5),
+                          o.mul(
+                              r_hi,
+                              o.add(
+                                  o.f(mt::kLog1pT6),
+                                  o.mul(
+                                      r_hi,
+                                      o.add(o.f(mt::kLog1pT7),
+                                            o.mul(r_hi,
+                                                  o.f(mt::kLog1pT8))))))))))));
   const auto dk = o.i64_to_f64(k);
   const auto l0 = two_sum(o, o.mul(dk, o.f(mt::kLn2Hi)), log_hi);
   const auto l1 = two_sum(o, l0.hi, r_hi);
   const auto l2 = two_sum(o, l1.hi, h2.hi);
-  const auto lo = o.add(
-      o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
-                        o.mul(dk, o.f(mt::kLn2Lo))),
-                  log_lo),
-            r_lo),
-      p_tail);
+  const auto lo =
+      o.add(o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
+                              o.mul(dk, o.f(mt::kLn2Lo))),
+                        log_lo),
+                  r_lo),
+            p_tail);
   return quick_two_sum(o, l2.hi, lo);
 }
 
@@ -401,29 +407,28 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F digamma_small(
   const auto y = o.sel(lt1, o.add(x, one), x);
   const auto shift = o.sel(lt1, o.div(o.f(-1.0), x), o.f(0.0));
   const auto t = o.sub(o.sub(y, o.f(kDigammaRootHi)), o.f(kDigammaRootLo));
-  const auto p = o.madd(
-      t,
-      o.madd(
-          t,
-          o.madd(t,
-                 o.madd(t, o.madd(t, o.f(kDigammaSmallN[5]), o.f(kDigammaSmallN[4])),
-                        o.f(kDigammaSmallN[3])),
-                 o.f(kDigammaSmallN[2])),
-          o.f(kDigammaSmallN[1])),
-      o.f(kDigammaSmallN[0]));
-  const auto q = o.madd(
-      t,
-      o.madd(
-          t,
-          o.madd(t,
-                 o.madd(t, o.madd(t, o.f(kDigammaSmallD[4]), o.f(kDigammaSmallD[3])),
-                        o.f(kDigammaSmallD[2])),
-                 o.f(kDigammaSmallD[1])),
-          o.f(kDigammaSmallD[0])),
-      one);
-  const auto val =
-      o.add(o.f(kDigammaSmallC0Hi),
-            o.add(o.f(kDigammaSmallC0Lo), o.mul(t, o.div(p, q))));
+  const auto p = o.madd(t,
+                        o.madd(t,
+                               o.madd(t,
+                                      o.madd(t,
+                                             o.madd(t, o.f(kDigammaSmallN[5]),
+                                                    o.f(kDigammaSmallN[4])),
+                                             o.f(kDigammaSmallN[3])),
+                                      o.f(kDigammaSmallN[2])),
+                               o.f(kDigammaSmallN[1])),
+                        o.f(kDigammaSmallN[0]));
+  const auto q = o.madd(t,
+                        o.madd(t,
+                               o.madd(t,
+                                      o.madd(t,
+                                             o.madd(t, o.f(kDigammaSmallD[4]),
+                                                    o.f(kDigammaSmallD[3])),
+                                             o.f(kDigammaSmallD[2])),
+                                      o.f(kDigammaSmallD[1])),
+                               o.f(kDigammaSmallD[0])),
+                        one);
+  const auto val = o.add(o.f(kDigammaSmallC0Hi),
+                         o.add(o.f(kDigammaSmallC0Lo), o.mul(t, o.div(p, q))));
   return o.add(shift, o.mul(t, val));
 }
 
@@ -434,34 +439,32 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F digamma_big(
   log_normal_dd(o, x, hi, lo);
   const auto inv_x = o.div(o.f(1.0), x);
   const auto z = o.mul(inv_x, inv_x);
-  const auto p = o.madd(
-      z,
-      o.madd(
-          z,
-          o.madd(
-              z,
-              o.madd(z,
-                     o.madd(z,
-                            o.madd(z, o.f(kDigammaBigN[6]), o.f(kDigammaBigN[5])),
-                            o.f(kDigammaBigN[4])),
-                     o.f(kDigammaBigN[3])),
-              o.f(kDigammaBigN[2])),
-          o.f(kDigammaBigN[1])),
-      o.f(kDigammaBigN[0]));
-  const auto q = o.madd(
-      z,
-      o.madd(
-          z,
-          o.madd(
-              z,
-              o.madd(z,
-                     o.madd(z,
-                            o.madd(z, o.f(kDigammaBigD[5]), o.f(kDigammaBigD[4])),
-                            o.f(kDigammaBigD[3])),
-                     o.f(kDigammaBigD[2])),
-              o.f(kDigammaBigD[1])),
-          o.f(kDigammaBigD[0])),
-      o.f(1.0));
+  const auto p =
+      o.madd(z,
+             o.madd(z,
+                    o.madd(z,
+                           o.madd(z,
+                                  o.madd(z,
+                                         o.madd(z, o.f(kDigammaBigN[6]),
+                                                o.f(kDigammaBigN[5])),
+                                         o.f(kDigammaBigN[4])),
+                                  o.f(kDigammaBigN[3])),
+                           o.f(kDigammaBigN[2])),
+                    o.f(kDigammaBigN[1])),
+             o.f(kDigammaBigN[0]));
+  const auto q =
+      o.madd(z,
+             o.madd(z,
+                    o.madd(z,
+                           o.madd(z,
+                                  o.madd(z,
+                                         o.madd(z, o.f(kDigammaBigD[5]),
+                                                o.f(kDigammaBigD[4])),
+                                         o.f(kDigammaBigD[3])),
+                                  o.f(kDigammaBigD[2])),
+                           o.f(kDigammaBigD[1])),
+                    o.f(kDigammaBigD[0])),
+             o.f(1.0));
   const auto corr = o.sub(o.neg(o.mul(o.f(0.5), inv_x)), o.mul(z, o.div(p, q)));
   return o.add(hi, o.add(lo, corr));
 }
@@ -471,16 +474,16 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_stirling_diff(
     Ops& o, typename Ops::F x) noexcept {
   const auto inv_x = o.div(o.f(1.0), x);
   const auto z = o.mul(inv_x, inv_x);
-  const auto p = o.madd(
-      z,
-      o.madd(
-          z,
-          o.madd(z,
-                 o.madd(z, o.madd(z, o.f(kLbetaStirling[5]), o.f(kLbetaStirling[4])),
-                        o.f(kLbetaStirling[3])),
-                 o.f(kLbetaStirling[2])),
-          o.f(kLbetaStirling[1])),
-      o.f(kLbetaStirling[0]));
+  const auto p = o.madd(z,
+                        o.madd(z,
+                               o.madd(z,
+                                      o.madd(z,
+                                             o.madd(z, o.f(kLbetaStirling[5]),
+                                                    o.f(kLbetaStirling[4])),
+                                             o.f(kLbetaStirling[3])),
+                                      o.f(kLbetaStirling[2])),
+                               o.f(kLbetaStirling[1])),
+                        o.f(kLbetaStirling[0]));
   return o.mul(inv_x, p);
 }
 
@@ -503,14 +506,14 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_both_big(
     Ops& o, typename Ops::F xs, typename Ops::F ys) noexcept {
   const auto xys = o.add(xs, ys);
   const auto r = o.div(xs, xys);
-  const auto sdiff = o.sub(
-      o.add(lbeta_stirling_diff(o, xs), lbeta_stirling_diff(o, ys)),
-      lbeta_stirling_diff(o, xys));
-  const auto stir = o.sub(
-      o.add(o.add(o.mul(o.sub(xs, o.f(0.5)), o.log_normal(r)),
-                  o.mul(ys, log1p_neg_half(o, o.neg(r)))),
-            o.f(kLbetaHalfLogTwoPi)),
-      o.mul(o.f(0.5), o.log_normal(ys)));
+  const auto sdiff =
+      o.sub(o.add(lbeta_stirling_diff(o, xs), lbeta_stirling_diff(o, ys)),
+            lbeta_stirling_diff(o, xys));
+  const auto stir =
+      o.sub(o.add(o.add(o.mul(o.sub(xs, o.f(0.5)), o.log_normal(r)),
+                        o.mul(ys, log1p_neg_half(o, o.neg(r)))),
+                  o.f(kLbetaHalfLogTwoPi)),
+            o.mul(o.f(0.5), o.log_normal(ys)));
   return o.add(stir, sdiff);
 }
 
@@ -528,9 +531,9 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_mixed(
   const auto r = o.div(xs, xys);
   const auto sdiff =
       o.sub(lbeta_stirling_diff(o, ys), lbeta_stirling_diff(o, xys));
-  const auto stir = o.add(
-      o.mul(o.sub(ys, o.f(0.5)), log1p_neg_half(o, o.neg(r))),
-      o.mul(xs, o.sub(o.f(1.0), o.log_normal(xys))));
+  const auto stir =
+      o.add(o.mul(o.sub(ys, o.f(0.5)), log1p_neg_half(o, o.neg(r))),
+            o.mul(xs, o.sub(o.f(1.0), o.log_normal(xys))));
   return o.add(o.add(stir, lgamma_select(o, xs)), sdiff);
 }
 
@@ -551,8 +554,7 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F expm1_tiny(
   const auto q25 = o.madd(x2, p45, p23);
   const auto q69 = o.madd(x2, p89, p67);
   const auto p = o.madd(x4, o.madd(x4, p1011, q69), q25);
-  return o.sel(o.cmp_lt(o.abs(x), o.f(mt::kExpm1ZeroMax)), x,
-               o.madd(x2, p, x));
+  return o.sel(o.cmp_lt(o.abs(x), o.f(mt::kExpm1ZeroMax)), x, o.madd(x2, p, x));
 }
 
 template <typename Ops>
@@ -597,15 +599,15 @@ template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F tanh_tiny(
     Ops& o, typename Ops::F x) noexcept {
   const auto x2 = o.mul(x, x);
-  const auto p = o.madd(
-      x2,
+  const auto p =
       o.madd(x2,
              o.madd(x2,
-                    o.madd(x2, o.madd(x2, o.f(kTanhT13), o.f(kTanhT11)),
-                           o.f(kTanhT9)),
-                    o.f(kTanhT7)),
-             o.f(kTanhT5)),
-      o.f(kTanhT3));
+                    o.madd(x2,
+                           o.madd(x2, o.madd(x2, o.f(kTanhT13), o.f(kTanhT11)),
+                                  o.f(kTanhT9)),
+                           o.f(kTanhT7)),
+                    o.f(kTanhT5)),
+             o.f(kTanhT3));
   return o.sel(o.cmp_lt(o.abs(x), o.f(kTanhZeroMax)), x,
                o.madd(o.mul(x, x2), p, x));
 }
@@ -664,11 +666,9 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F sin_estrin(
   const auto p12 = o.madd(r2, o.f(kSinC2), o.f(kSinC1));
   const auto p34 = o.madd(r2, o.f(kSinC4), o.f(kSinC3));
   const auto p56 = o.madd(r2, o.f(kSinC6), o.f(kSinC5));
-  const auto p =
-      o.madd(r4, o.madd(r4, o.madd(r4, o.f(kSinC7), p56), p34), p12);
-  return o.add(
-      r_hi,
-      o.madd(o.mul(r_hi, r2), p, o.madd(o.mul(o.f(-0.5), r2), r_lo, r_lo)));
+  const auto p = o.madd(r4, o.madd(r4, o.madd(r4, o.f(kSinC7), p56), p34), p12);
+  return o.add(r_hi, o.madd(o.mul(r_hi, r2), p,
+                            o.madd(o.mul(o.f(-0.5), r2), r_lo, r_lo)));
 }
 
 template <typename Ops>
@@ -687,9 +687,9 @@ template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::M trig_fast_ok(
     Ops& o, typename Ops::F x, const TrigRed<Ops>& t) noexcept {
   const auto ax = o.abs(x);
-  const auto bad_cancel = o.band_m(
-      o.cmp_gt(ax, o.f(1.0)),
-      o.cmp_lt(o.abs(t.r_hi), o.add(o.f(kTrigCancelGuard), t.p2_abs)));
+  const auto bad_cancel =
+      o.band_m(o.cmp_gt(ax, o.f(1.0)),
+               o.cmp_lt(o.abs(t.r_hi), o.add(o.f(kTrigCancelGuard), t.p2_abs)));
   return o.band_m(o.cmp_le(ax, o.f(kTrigFastMax)), o.lnot(bad_cancel));
 }
 
@@ -818,11 +818,11 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F atan2_fast(
   const auto den = o.sel(swap, ay, ax);
   const auto a = atan_unit(o, o.div(num, den));
   const auto xneg = o.cmp_ne_i(o.lshr(o.f_to_i(x), 63), o.i(0));
-  const auto mag = o.sel(
-      swap,
-      o.sel(xneg, o.add(o.add(o.f(kPiO2Hi), a), o.f(kPiO2Lo)),
-            o.add(o.sub(o.f(kPiO2Hi), a), o.f(kPiO2Lo))),
-      o.sel(xneg, o.add(o.sub(o.f(kPiHi), a), o.f(kPiLo)), a));
+  const auto mag =
+      o.sel(swap,
+            o.sel(xneg, o.add(o.add(o.f(kPiO2Hi), a), o.f(kPiO2Lo)),
+                  o.add(o.sub(o.f(kPiO2Hi), a), o.f(kPiO2Lo))),
+            o.sel(xneg, o.add(o.sub(o.f(kPiHi), a), o.f(kPiLo)), a));
   return o.copysign(mag, y);
 }
 

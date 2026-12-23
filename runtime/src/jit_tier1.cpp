@@ -182,8 +182,8 @@ struct VecKit {
     return mj::math::MathEmitter::vec(b, W, use_fma).exp_tab(x, kConstTag);
   }
   void exp_tab_parts_v(Value x, Value& out_s, Value& out_p) {
-    const Value tab_ptr = b.ci64(
-        static_cast<int64_t>(reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
+    const Value tab_ptr = b.ci64(static_cast<int64_t>(
+        reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
     mj::math::MathEmitter::vec(b, W, use_fma)
         .exp_tab_parts(x, tab_ptr, kConstTag, out_s, out_p);
   }
@@ -1380,19 +1380,19 @@ bool build_block_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
 // ===========================================================================
 
 bool build_block_erfc_slope(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_total(
-      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
-        VecliftOps o(vk);
-        return bm::formulas::erfc_slope(o, xv);
-      });
+  return build_block_unary_total(target, mem, /*fma=*/bm::kBlockMathUseFma,
+                                 [](VecKit& vk, Value xv) {
+                                   VecliftOps o(vk);
+                                   return bm::formulas::erfc_slope(o, xv);
+                                 });
 }
 
 bool build_block_erf_slope(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_total(
-      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
-        VecliftOps o(vk);
-        return bm::formulas::erf_slope(o, xv);
-      });
+  return build_block_unary_total(target, mem, /*fma=*/bm::kBlockMathUseFma,
+                                 [](VecKit& vk, Value xv) {
+                                   VecliftOps o(vk);
+                                   return bm::formulas::erf_slope(o, xv);
+                                 });
 }
 
 bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
@@ -1471,10 +1471,10 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         b.br_cond(b.cmp(Cond::Lt, a, b.cf64(bm::kErfOneMax)), mid_b, {}, far_b,
                   {});
         b.set_block(mid_b);
-        b.br(cont, {b.extract(vk.copysign_v(b.sub(vk.vf(1.0),
-                                                  vk.erfc_far_v(b.abs(xv))),
-                                            xv),
-                              0)});
+        b.br(cont,
+             {b.extract(
+                 vk.copysign_v(b.sub(vk.vf(1.0), vk.erfc_far_v(b.abs(xv))), xv),
+                 0)});
         b.set_block(far_b);
         const Value fv =
             b.select(b.cmp(Cond::Eq, a, a),
@@ -1505,7 +1505,7 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
         b.br_cond(b.any(is_small), do_small, {}, after_small, {vk.vf(0.0)});
         b.set_block(do_small);
         b.br(after_small, {bm::formulas::digamma_small(
-                               o, b.vselect(is_small, xv, vk.vf(1.5)))});
+                              o, b.vselect(is_small, xv, vk.vf(1.5)))});
 
         b.set_block(after_small);
         const Value y0 = b.param(after_small, 0);
@@ -1553,23 +1553,22 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
       [](VecKit& vk, Value out, Value i, Value av, Value bv) {
         auto& b = vk.b;
         VecliftOps o(vk);
-        const Value pos_fin =
-            b.band(b.band(b.cmp(Cond::Gt, av, vk.vf(0.0)),
-                          b.cmp(Cond::Gt, bv, vk.vf(0.0))),
-                   b.band(b.cmp(Cond::Lt, av, vk.vf(kInf)),
-                          b.cmp(Cond::Lt, bv, vk.vf(kInf))));
+        const Value pos_fin = b.band(b.band(b.cmp(Cond::Gt, av, vk.vf(0.0)),
+                                            b.cmp(Cond::Gt, bv, vk.vf(0.0))),
+                                     b.band(b.cmp(Cond::Lt, av, vk.vf(kInf)),
+                                            b.cmp(Cond::Lt, bv, vk.vf(kInf))));
         const Value a_lt_b = b.cmp(Cond::Lt, av, bv);
         const Value x = b.vselect(a_lt_b, av, bv);
         const Value y = b.vselect(a_lt_b, bv, av);
         const Value xy = b.add(x, y);
-        const Value ok =
-            b.band(pos_fin, b.band(b.cmp(Cond::Lt, xy, vk.vf(kInf)),
-                                   b.cmp(Cond::Ge, x, vk.vf(bm::kLgammaLaneMin))));
+        const Value ok = b.band(
+            pos_fin, b.band(b.cmp(Cond::Lt, xy, vk.vf(kInf)),
+                            b.cmp(Cond::Ge, x, vk.vf(bm::kLgammaLaneMin))));
         const Value ten = vk.vf(bm::kLbetaStirlingUseful);
         const Value is_both_big = b.band(ok, b.cmp(Cond::Ge, x, ten));
         const Value is_small_y = b.band(ok, b.cmp(Cond::Lt, y, ten));
-        const Value is_mixed =
-            b.band(ok, b.band(b.cmp(Cond::Lt, x, ten), b.cmp(Cond::Ge, y, ten)));
+        const Value is_mixed = b.band(
+            ok, b.band(b.cmp(Cond::Lt, x, ten), b.cmp(Cond::Ge, y, ten)));
 
         const Block do_bb = b.block();
         const Block after_bb = b.block({Type::F64V});
@@ -1588,9 +1587,9 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
         const Value y0 = b.param(after_bb, 0);
         b.br_cond(b.any(is_small_y), do_sy, {}, after_sy, {y0});
         b.set_block(do_sy);
-        const Value rsy = bm::formulas::lbeta_small_y(
-            o, b.vselect(is_small_y, x, vk.vf(2.0)),
-            b.vselect(is_small_y, y, vk.vf(3.0)));
+        const Value rsy =
+            bm::formulas::lbeta_small_y(o, b.vselect(is_small_y, x, vk.vf(2.0)),
+                                        b.vselect(is_small_y, y, vk.vf(3.0)));
         b.br(after_sy, {b.vselect(is_small_y, rsy, y0)});
 
         b.set_block(after_sy);
@@ -1598,8 +1597,7 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
         b.br_cond(b.any(is_mixed), do_mx, {}, after_mx, {y1});
         b.set_block(do_mx);
         const Value rmx = bm::formulas::lbeta_mixed(
-            o, b.vselect(is_mixed, x, vk.vf(2.0)),
-            b.vselect(is_mixed, y, ten));
+            o, b.vselect(is_mixed, x, vk.vf(2.0)), b.vselect(is_mixed, y, ten));
         b.br(after_mx, {b.vselect(is_mixed, rmx, y1)});
 
         b.set_block(after_mx);
@@ -1705,9 +1703,9 @@ bool build_block_tanh(const Target& target, mj::OwnedExecMem& mem) {
 
         b.set_block(mix);
         const Value not_nan = b.cmp(Cond::Eq, a, a);
-        const Value rv =
-            b.vselect(is_tiny, bm::formulas::tanh_tiny(o, xv),
-                      bm::formulas::tanh_tab(o, b.vselect(not_nan, xv, vk.vf(0.0))));
+        const Value rv = b.vselect(
+            is_tiny, bm::formulas::tanh_tiny(o, xv),
+            bm::formulas::tanh_tab(o, b.vselect(not_nan, xv, vk.vf(0.0))));
         b.store_idx(b.vselect(not_nan, rv, xv), out, i, 3, kOutTag);
         b.br(cont);
 
@@ -1840,8 +1838,8 @@ bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
         const Value y0 = b.mul(vk.vf(0.5), b.param(store_b, 0));
         const Value y = b.vselect(
             b.cmp(Cond::Lt, xv, vk.vf(bm::kPhiUnderflowX)), vk.vf(0.0),
-            b.vselect(b.cmp(Cond::Gt, xv, vk.vf(bm::kPhiOverflowX)),
-                      vk.vf(1.0), y0));
+            b.vselect(b.cmp(Cond::Gt, xv, vk.vf(bm::kPhiOverflowX)), vk.vf(1.0),
+                      y0));
         b.store_idx(y, out, i, 3, kOutTag);
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
@@ -1997,9 +1995,9 @@ bool build_block_tan(const Target& target, mj::OwnedExecMem& mem) {
       },
       [](VecliftOps& o, Value vx, const TrigRedV& t, Value ok) {
         const Value z = o.f(0.0);
-        const TrigRedV ts{
-            o.sel(ok, t.r_hi, z), o.sel(ok, t.r_lo, z), o.sel(ok, t.p2_abs, z),
-            o.f_to_i(o.sel(ok, o.i_to_f(t.q), z))};
+        const TrigRedV ts{o.sel(ok, t.r_hi, z), o.sel(ok, t.r_lo, z),
+                          o.sel(ok, t.p2_abs, z),
+                          o.f_to_i(o.sel(ok, o.i_to_f(t.q), z))};
         return bm::formulas::tan_fast(o, o.sel(ok, vx, z), ts);
       },
       [](VecliftOps& o, const TrigRedV& t) {
@@ -2011,11 +2009,11 @@ bool build_block_tan(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 bool build_block_atan(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_total(
-      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
-        VecliftOps o(vk);
-        return bm::formulas::atan_full(o, xv);
-      });
+  return build_block_unary_total(target, mem, /*fma=*/bm::kBlockMathUseFma,
+                                 [](VecKit& vk, Value xv) {
+                                   VecliftOps o(vk);
+                                   return bm::formulas::atan_full(o, xv);
+                                 });
 }
 
 bool build_block_asin(const Target& target, mj::OwnedExecMem& mem) {
@@ -2091,10 +2089,12 @@ struct KernelSpec {
   void (*bind)(Kernels&, const mj::OwnedExecMem&);
 };
 
-#define STANLI_TIER1_SPEC(field, fn, ty)                          \
-  KernelSpec{&fn, [](Kernels& t, const mj::OwnedExecMem& m) {     \
-               t.field = m.entry_as<ty>();                        \
-             }}
+#define STANLI_TIER1_SPEC(field, fn, ty)             \
+  KernelSpec {                                       \
+    &fn, [](Kernels& t, const mj::OwnedExecMem& m) { \
+      t.field = m.entry_as<ty>();                    \
+    }                                                \
+  }
 
 constexpr KernelSpec kTier1Specs[] = {
     STANLI_TIER1_SPEC(dot_value, build_dot_value, DotValueFn),

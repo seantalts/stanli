@@ -607,9 +607,8 @@ struct BlockGen {
                                           b().cmp(Cond::Eq, z, vsplat(0.0)));
             const Value xb = b().bitcast(x, Type::I64V);
             const Value zb = b().bitcast(z, Type::I64V);
-            const Value zpick =
-                b().bitcast(is_max ? b().band(xb, zb) : b().bor(xb, zb),
-                            Type::F64V);
+            const Value zpick = b().bitcast(
+                is_max ? b().band(xb, zb) : b().bor(xb, zb), Type::F64V);
             y = b().vselect(cmp, x, z);
             y = b().vselect(both_z, zpick, y);
             y = b().vselect(b_nan, x, y);
@@ -779,10 +778,9 @@ struct BlockGen {
           const Value x_nan = b().cmp(Cond::Ne, x, x);
           const Value y_nan = b().cmp(Cond::Ne, y, y);
           const Value both_nan = b().band(x_nan, y_nan);
-          const Value beats =
-              b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
-                             : (ge_law ? Cond::Le : Cond::Lt),
-                      x, y);
+          const Value beats = b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
+                                             : (ge_law ? Cond::Le : Cond::Lt),
+                                      x, y);
           const Value not_x_nan = b().cmp(Cond::Eq, x, x);
           const Value a_wins = b().bor(y_nan, b().band(not_x_nan, beats));
           const Value nan_v = vsplat(std::numeric_limits<double>::quiet_NaN());
@@ -2225,9 +2223,9 @@ struct BlockGen {
         const blk::Prog::Guard& G = p.guards[gi];
         if (seen_groups & G.same) continue;
         seen_groups |= G.same;
-        const Value unk = b().band(
-            b().band(e.ci32((int32_t)R.guards), guards_ok_),
-            b().bxor(known, e.ci32(-1)));
+        const Value unk =
+            b().band(b().band(e.ci32((int32_t)R.guards), guards_ok_),
+                     b().bxor(known, e.ci32(-1)));
         const Value need = b().cmp(
             Cond::Ne, b().band(unk, e.ci32((int32_t)G.same)), e.ci32(0));
         const mj::Block do_chk = e.block(),
@@ -2249,8 +2247,7 @@ struct BlockGen {
       }
       const Value skip = b().cmp(
           Cond::Ne, b().band(holds, e.ci32((int32_t)R.guards)), e.ci32(0));
-      const mj::Block skip_b = e.block(), run_b = e.block(),
-                      cont_b = e.block();
+      const mj::Block skip_b = e.block(), run_b = e.block(), cont_b = e.block();
       b().br_cond(skip, skip_b, {}, run_b, {});
       b().set_block(skip_b);
       fill_skipped_shadows(R.first, R.last, holds, n);
