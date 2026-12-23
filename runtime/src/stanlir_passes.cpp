@@ -2943,34 +2943,59 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   }
   // Tag OP_CHOLESKY sites whose matrix input is produced directly by the
   // square form of OP_GP_COV (which guarantees bit-identical off-diagonal
-  // symmetry).
+  // symmetry), and tag OP_GEMM sites whose left input is produced directly by
+  // OP_CHOLESKY (guaranteed square lower-triangular with zero strict upper
+  // triangle).
   {
     const pass_detail::FnInfo info =
         pass_detail::analyze(m, fn_idx, /*activity=*/false);
     for (OpId oi : info.ops) {
       const Op op = m.op(oi);
       if (op.kind != OpKind::CallKernel ||
-          (KernelCall)op.sub != KernelCall::Forward || op.n_in != 1 ||
-          op.aux >= m.sites.size())
+          (KernelCall)op.sub != KernelCall::Forward || op.aux >= m.sites.size())
         continue;
       const KernelSite& site = m.sites[op.aux];
-      if (site.opcode != OP_CHOLESKY || (site.variant & kCholKnownSymmetric))
-        continue;
-      const OpId def_id = info.def(m.in(op, 0));
-      if (!def_id.valid()) continue;
-      const Op def = m.op(def_id);
-      if (def.kind != OpKind::CallKernel ||
-          (KernelCall)def.sub != KernelCall::Forward ||
-          def.aux >= m.sites.size())
-        continue;
-      const KernelSite& def_site = m.sites[def.aux];
-      if (def_site.opcode != OP_GP_COV || GpCovMode::of(def_site.variant).cross)
-        continue;
-      KernelSite tagged = site;
-      tagged.variant =
-          static_cast<uint8_t>(tagged.variant | kCholKnownSymmetric);
-      m.sites.push_back(std::move(tagged));
-      m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+      if (site.opcode == OP_CHOLESKY && op.n_in == 1 &&
+          !(site.variant & kCholKnownSymmetric)) {
+        const OpId def_id = info.def(m.in(op, 0));
+        if (!def_id.valid()) continue;
+        const Op def = m.op(def_id);
+        if (def.kind != OpKind::CallKernel ||
+            (KernelCall)def.sub != KernelCall::Forward ||
+            def.aux >= m.sites.size())
+          continue;
+        const KernelSite& def_site = m.sites[def.aux];
+        if (def_site.opcode != OP_GP_COV ||
+            GpCovMode::of(def_site.variant).cross)
+          continue;
+        KernelSite tagged = site;
+        tagged.variant =
+            static_cast<uint8_t>(tagged.variant | kCholKnownSymmetric);
+        m.sites.push_back(std::move(tagged));
+        m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+      } else if (site.opcode == OP_GEMM && op.n_in == 2 && site.n_in == 2 &&
+                 site.variant == 0 && site.udata == nullptr &&
+                 site.idata.size() == 3 && site.idata[0] > 0 &&
+                 site.idata[0] == site.idata[1] && site.idata[2] > 0 &&
+                 site.in_len[0] ==
+                     static_cast<int64_t>(site.idata[0]) * site.idata[0]) {
+        const OpId def_id = info.def(m.in(op, 0));
+        if (!def_id.valid()) continue;
+        const Op def = m.op(def_id);
+        if (def.kind != OpKind::CallKernel ||
+            (KernelCall)def.sub != KernelCall::Forward ||
+            def.aux >= m.sites.size())
+          continue;
+        const KernelSite& def_site = m.sites[def.aux];
+        if (def_site.opcode != OP_CHOLESKY || def_site.n_in != 1 ||
+            def_site.idata.size() != 1 || def_site.idata[0] != site.idata[0])
+          continue;
+        KernelSite tagged = site;
+        tagged.variant =
+            static_cast<uint8_t>(tagged.variant | kGemmLeftLowerTri);
+        m.sites.push_back(std::move(tagged));
+        m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
+      }
     }
   }
   if (opt.eigen_share) {

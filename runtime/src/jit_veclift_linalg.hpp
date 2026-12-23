@@ -143,8 +143,8 @@ inline bool matvec_takes(const KernelSite& site, const KernelSlot& k,
 // the pullback's three adjoint cells.
 inline bool gemm_takes(const KernelSite& site, const KernelSlot& k,
                        bool backward, int64_t* rows_out, int64_t* cols_out) {
-  if (site.opcode != OP_GEMM || site.udata || site.scratch_len != 0 ||
-      site.idata.size() != 3 || k.n != 2)
+  if (site.opcode != OP_GEMM || site.variant != 0 || site.udata ||
+      site.scratch_len != 0 || site.idata.size() != 3 || k.n != 2)
     return false;
   const int64_t rows = site.idata[0], cols = site.idata[1];
   if (site.idata[2] != 1 || rows < 2 || rows > 128 || cols < 2 || cols >= 128 ||

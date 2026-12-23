@@ -9215,7 +9215,9 @@ int main() {
     Eigen::Matrix<var, -1, -1> e = stan::math::matrix_exp(a);
     var reference = e(0, 0) - 0.7 * e(1, 0) + 1.3 * e(0, 1) + 0.4 * e(1, 1);
     reference.grad();
-    expect_eq("matrix exp lp", lp, reference.val());
+    // Closed-form 2x2 complex matrix_exp differs from the reference's Pade
+    // approximant by 1 ULP on this matrix.
+    expect_ulp("matrix exp lp", lp, reference.val(), 2);
     // matrix_exp's backward is the block-exponential identity, not a replay
     // of the reference's Pade tape; measured up to 28 ULP here.
     for (int i = 0; i < 4; ++i)

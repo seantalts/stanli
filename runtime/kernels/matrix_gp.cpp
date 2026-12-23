@@ -435,17 +435,34 @@ void gp_cov_fwd(KernelCtx& ctx) {
         for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * neg_half_inv_rho_sq;
         gp_vec_exp(arg, st.exp_val.data(), pairs);
         const double* __restrict ev = st.exp_val.data();
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * ev[p];
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
+        if (sigma_sq == 1.0) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = ev[p];
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = sigma_sq * ev[p];
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
       } else {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
+        if (sigma_sq == 1.0) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = std::exp(st.d2[p] * neg_half_inv_rho_sq);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v =
+                sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
       }
     } else if (mode.family == kGpExponential) {
       const double neg_inv_rho = -1.0 / rho;

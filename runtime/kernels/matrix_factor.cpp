@@ -175,38 +175,104 @@ void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
   double* adj = ctx.in_adj[0].data;
   for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
 }
+// Unrolled / stack-backed exact mirror of chol_bwd_unblocked for n <= 4.
+void chol_bwd_small(KernelCtx& ctx, int64_t n) {
+  const double* L_A = ctx.out.data;
+  const double* L_adj = ctx.out_adj_vec.data;
+  double* adj = ctx.in_adj[0].data;
+  if (n == 0) return;
+  if (n == 1) {
+    adj[0] += 0.5 * L_adj[0] / L_A[0];
+    return;
+  }
+  if (n == 2) {
+    const double l00 = L_A[0], l10 = L_A[1], l11 = L_A[3];
+    double g00 = L_adj[0], g10 = L_adj[1], g11 = L_adj[3];
+    const double a11 = 0.5 * g11 / l11;
+    g10 -= a11 * l10;
+    g10 -= a11 * l10;
+    const double a10 = g10 / l00;
+    g00 -= g10 * l10 / l00;
+    const double a00 = 0.5 * g00 / l00;
+    adj[0] += a00;
+    adj[1] += a10;
+    adj[3] += a11;
+    return;
+  }
+  double adjL[16];
+  double L_rm[16];
+  double adjA[16] = {};
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = j; i < n; ++i) {
+      adjL[i * n + j] = L_adj[j * n + i];
+      L_rm[i * n + j] = L_A[j * n + i];
+    }
+  }
+  for (int64_t i = n - 1; i >= 0; --i) {
+    double* adjL_i = adjL + i * n;
+    const double* L_i = L_rm + i * n;
+    const double a_ii = 0.5 * adjL_i[i] / L_i[i];
+    adjA[i * n + i] = a_ii;
+    for (int64_t k = 0; k < i; ++k) {
+      adjL_i[k] -= a_ii * L_i[k];
+      adjL_i[k] -= a_ii * L_i[k];
+    }
+    for (int64_t j = i - 1; j >= 0; --j) {
+      double* adjL_j = adjL + j * n;
+      const double* L_j = L_rm + j * n;
+      const double L_jj = L_j[j];
+      const double a_ij = adjL_i[j] / L_jj;
+      adjL_j[j] -= adjL_i[j] * L_i[j] / L_jj;
+      adjA[j * n + i] = a_ij;
+      for (int64_t k = 0; k < j; ++k) {
+        adjL_i[k] -= a_ij * L_j[k];
+        adjL_j[k] -= a_ij * L_i[k];
+      }
+    }
+  }
+  for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
+}
 // Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
 // the Cholesky decomposition", 2016) expression for expression, on the
-// saved factor and the executor's adjoints.
+// saved factor and the executor's adjoints, backed by the scratch arena.
 void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
   using Eigen::Lower;
   using Eigen::StrictlyUpper;
   using Eigen::Upper;
   const CMapM L_A(ctx.out.data, n, n);
-  Eigen::MatrixXd L_adj = Eigen::MatrixXd::Zero(n, n);
-  L_adj.triangularView<Lower>() = CMapM(ctx.out_adj_vec.data, n, n);
   const int M_ = static_cast<int>(n);
   int block_size_ = std::max(M_ / 8, 8);
   block_size_ = std::min(block_size_, 128);
+  ScratchMark mark(ctx_scratch(ctx));
+  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
+  const size_t bb =
+      static_cast<size_t>(block_size_) * static_cast<size_t>(block_size_);
+  double* d_ptr = mark.alloc<double>(bb);
+  double* tmp_d_ptr = mark.alloc<double>(bb);
+  MapM L_adj(mark.alloc_zero<double>(nn), n, n);
+  L_adj.triangularView<Lower>() = CMapM(ctx.out_adj_vec.data, n, n);
   for (int k = M_; k > 0; k -= block_size_) {
-    int j = std::max(0, k - block_size_);
-    auto R = L_A.block(j, 0, k - j, j);
-    auto D = L_A.block(j, j, k - j, k - j).eval();
-    auto B = L_A.block(k, 0, M_ - k, j);
-    auto C = L_A.block(k, j, M_ - k, k - j);
-    auto R_adj = L_adj.block(j, 0, k - j, j);
-    auto D_adj = L_adj.block(j, j, k - j, k - j);
-    auto B_adj = L_adj.block(k, 0, M_ - k, j);
-    auto C_adj = L_adj.block(k, j, M_ - k, k - j);
+    const int j = std::max(0, k - block_size_);
+    const int nb = k - j;
+    const int mb = M_ - k;
+    auto R = L_A.block(j, 0, nb, j);
+    MapM D(d_ptr, nb, nb);
+    D = L_A.block(j, j, nb, nb);
+    auto B = L_A.block(k, 0, mb, j);
+    auto C = L_A.block(k, j, mb, nb);
+    auto R_adj = L_adj.block(j, 0, nb, j);
+    auto D_adj = L_adj.block(j, j, nb, nb);
+    auto B_adj = L_adj.block(k, 0, mb, j);
+    auto C_adj = L_adj.block(k, j, mb, nb);
     D.transposeInPlace();
-    if (C_adj.size() > 0) {
-      C_adj = D.template triangularView<Upper>()
-                  .solve(C_adj.transpose())
-                  .transpose();
+    if (mb > 0) {
+      D.template triangularView<Upper>().solveInPlace(C_adj.transpose());
       B_adj.noalias() -= C_adj * R;
       D_adj.noalias() -= C_adj.transpose() * C;
     }
-    D_adj = (D * D_adj.template triangularView<Lower>()).eval();
+    MapM tmp_d(tmp_d_ptr, nb, nb);
+    tmp_d = D * D_adj.template triangularView<Lower>();
+    D_adj = tmp_d;
     D_adj.template triangularView<StrictlyUpper>() =
         D_adj.adjoint().template triangularView<StrictlyUpper>();
     D.template triangularView<Upper>().solveInPlace(D_adj);
@@ -224,6 +290,7 @@ void chol_bwd(KernelCtx& ctx) {
     chol_dense_bwd(ctx);
     return;
   }
+  if (n <= 4) return chol_bwd_small(ctx, n);
   // chol_bwd_unblocked uses the scratch bump arena and compiled -O3 loops,
   // beating veclift's generic scalar chol_bwd_gen loop on x86-64 (n = 8).
   if (n <= 35) return chol_bwd_unblocked(ctx, n);
