@@ -501,6 +501,8 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
         (op.kind == OpKind::Unary && ((UnaryOp)op.sub == UnaryOp::INeg ||
                                       (UnaryOp)op.sub == UnaryOp::IAbs));
     if (op.kind == OpKind::Insert ||
+        (op.kind == OpKind::Ternary &&
+         (TernaryOp)op.sub == TernaryOp::LogMix) ||
         (!cheap_int && (block_lane_call(op) || block_pullback_lane_call(op))))
       ok = false;
   });
@@ -3475,8 +3477,82 @@ namespace pass_detail {
 // body that holds such Ifs (lowering emits one for c ? a : b, and c ? a :
 // 0.0 materializes the 0.0 in its branch) then runs without a branch per
 // trip. Every mode.
+// Converts pure, non-throwing, side-effect-free If regions whose branches hold
+// only constants or small adjoint-safe scalar arithmetic into Select ops so
+// loop bodies become branch-free for kForBlock / SIMD lowering. Never hoists
+// Reject, FatalError, CastOp::ToI32, IDiv/IMod, kMayThrow, or unguarded
+// log/sqrt/div/pow/erfc ops, and preserves 0 * inf != NaN adjoint safety by
+// allowing non-unit-partial FP ops only on finite constants or inactive data.
 int ifs_to_selects(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
+  constexpr size_t kMaxBranchOps = 8;
+  const auto is_safe_pure_op = [&](OpId roi) -> bool {
+    const Op x = m.op(roi);
+    if (x.n_regions != 0 || (x.flags & (kEffect | kMayThrow)) != 0)
+      return false;
+    if (x.kind == OpKind::Const) return true;
+    if (x.n_out != 1 || len(m, m.out(x, 0)) != 1) return false;
+    for (int k = 0; k < x.n_in; ++k)
+      if (len(m, m.in(x, k)) != 1) return false;
+    const bool all_data = [&]() {
+      for (int k = 0; k < x.n_in; ++k)
+        if (m.type(m.in(x, k)).flags & kStaticVar) return false;
+      return true;
+    }();
+    switch (x.kind) {
+      case OpKind::Cmp:
+        return x.n_in == 2 && x.sub <= (uint16_t)CmpOp::Ne;
+      case OpKind::Select:
+        return x.n_in == 3;
+      case OpKind::Cast: {
+        const auto cop = (CastOp)x.sub;
+        return x.n_in == 1 && (cop == CastOp::ToF64 || cop == CastOp::ToI1);
+      }
+      case OpKind::Unary: {
+        const auto uop = (UnaryOp)x.sub;
+        if (x.n_in != 1) return false;
+        switch (uop) {
+          case UnaryOp::Neg:
+          case UnaryOp::INeg:
+          case UnaryOp::Not:
+          case UnaryOp::IAbs:
+          case UnaryOp::Floor:
+          case UnaryOp::Ceil:
+          case UnaryOp::Trunc:
+          case UnaryOp::Round:
+            return true;
+          case UnaryOp::Square:
+          case UnaryOp::Fabs:
+            return all_data;
+          default:
+            return false;
+        }
+      }
+      case OpKind::Binary: {
+        const auto bop = (BinaryOp)x.sub;
+        if (x.n_in != 2) return false;
+        switch (bop) {
+          case BinaryOp::Add:
+          case BinaryOp::Sub:
+          case BinaryOp::IAdd:
+          case BinaryOp::ISub:
+          case BinaryOp::IMul:
+          case BinaryOp::And:
+          case BinaryOp::Or:
+            return true;
+          case BinaryOp::Mul:
+            return all_data;
+          case BinaryOp::Fmax:
+          case BinaryOp::Fmin:
+            return all_data;
+          default:
+            return false;
+        }
+      }
+      default:
+        return false;
+    }
+  };
   int done = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
@@ -3485,13 +3561,15 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       continue;
     const Region& t = m.region(op, 0);
     const Region& e = m.region(op, 1);
-    const auto consts_then_yield = [&](const Region& r) {
-      if (r.ops.empty() || !r.args.empty()) return false;
+    const auto safe_then_yield = [&](const Region& r) {
+      if (r.ops.empty() || !r.args.empty() || r.ops.size() - 1 > kMaxBranchOps)
+        return false;
       for (size_t i = 0; i + 1 < r.ops.size(); ++i)
-        if (m.op(r.ops[i]).kind != OpKind::Const) return false;
+        if (!is_safe_pure_op(r.ops[i])) return false;
       return true;
     };
-    if (!consts_then_yield(t) || !consts_then_yield(e) ||
+    if (!safe_then_yield(t) || !safe_then_yield(e) ||
+        t.ops.size() + e.ops.size() - 2 > 12 ||
         m.type(m.in(op, 0)).elem != Elem::I1 || len(m, m.in(op, 0)) != 1)
       continue;
     const Op ty = m.op(t.ops.back());
@@ -3509,8 +3587,7 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       }
     }
     if (!ok) continue;
-    // The branches' constants, then one Select per output, in place of the
-    // If.
+    // The branches' pure ops, then one Select per output, in place of the If.
     vector<OpId> sel;
     for (RegionId br : {op.region_id(0), op.region_id(1)}) {
       vector<OpId>& bops = m.region(br).ops;

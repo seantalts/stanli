@@ -60,8 +60,8 @@ void stq_element_bwd(const double* a, const bool* active, double vi_adj,
   if (active[1]) {
     const double half_nu = nu_val / 2.0;
     const double nu_p1_div_2 = (1.0 + nu_val) / 2.0;
-    Eigen::VectorXd hyper_arg_a{{0.5, half_nu, half_nu}};
-    Eigen::VectorXd hyper_arg_b{{1.0 + half_nu, 1.0 + half_nu}};
+    Eigen::Matrix<double, 3, 1> hyper_arg_a{0.5, half_nu, half_nu};
+    Eigen::Matrix<double, 2, 1> hyper_arg_b{1.0 + half_nu, 1.0 + half_nu};
     const double hyper_arg =
         stan::math::hypergeometric_pFq(hyper_arg_a, hyper_arg_b, ibeta_arg);
     const double hyper2f1 = stan::math::hypergeometric_2F1(
@@ -81,11 +81,14 @@ void stq_element_bwd(const double* a, const bool* active, double vi_adj,
 }
 
 void student_t_qf_bwd(KernelCtx& ctx) {
+  ScratchMark scratch(ctx_scratch(ctx));
   bool active[4];
-  std::vector<double> acc[4];
+  double* acc[4] = {nullptr, nullptr, nullptr, nullptr};
   for (int k = 0; k < 4; ++k) {
     active[k] = ctx.in_adj[k].data != nullptr;
-    if (active[k]) acc[k].assign((size_t)ctx.in[k].len, 0.0);
+    if (active[k])
+      acc[k] = scratch.arena()->alloc_zero<double>(
+          static_cast<size_t>(ctx.in[k].len));
   }
   for (int64_t i = ctx.out.len - 1; i >= 0; --i) {
     double a[4];
@@ -93,7 +96,7 @@ void student_t_qf_bwd(KernelCtx& ctx) {
     for (int k = 0; k < 4; ++k) {
       const int64_t j = ctx.in[k].len == 1 ? 0 : i;
       a[k] = ctx.in[k].data[j];
-      if (active[k]) slot[k] = &acc[k][(size_t)j];
+      if (active[k]) slot[k] = &acc[k][j];
     }
     const double w = ctx.out.len == 1 ? ctx.out_adj : ctx.out_adj_vec.data[i];
     stq_element_bwd(a, active, 0.0 + w, slot);
@@ -101,7 +104,7 @@ void student_t_qf_bwd(KernelCtx& ctx) {
   for (int k = 0; k < 4; ++k)
     if (active[k])
       for (int64_t j = 0; j < ctx.in[k].len; ++j)
-        ctx.in_adj[k].data[j] += acc[k][(size_t)j];
+        ctx.in_adj[k].data[j] += acc[k][j];
 }
 
 }  // namespace

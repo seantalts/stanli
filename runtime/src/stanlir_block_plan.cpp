@@ -354,11 +354,17 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       }
       case OpKind::Ternary: {
-        // A contracted Fma, or an explicit fma (one rounding; no negation
-        // flags).
-        if (x.n_in != 3 || x.n_out != 1 || (TernaryOp)x.sub != TernaryOp::Fma ||
-            ((x.aux & kFmaContracted) == 0 && x.aux != 0) || !lens(x, 0, 3))
+        // A contracted Fma, an explicit fma (one rounding; no negation flags),
+        // or LogMix.
+        const auto top = (TernaryOp)x.sub;
+        if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
+        if (top == TernaryOp::Fma) {
+          if ((x.aux & kFmaContracted) == 0 && x.aux != 0) return false;
+        } else if (top == TernaryOp::LogMix) {
+          if (x.flags & kMayThrow) return false;
+        } else {
           return false;
+        }
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
         ++n_vals;
@@ -545,7 +551,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::UnaryRule: {
             if (x.n_in < 4) return false;
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
-            if (!unary_block_pb_ok(u)) return false;
+            if (!unary_block_pb_ok(u, x.aux >> 16)) return false;
             if (!lens(x, 1, 3)) return false;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
@@ -568,12 +574,23 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             break;
           }
           case AdjMode::TernaryRule: {
-            if (x.n_in < 8 || (TernaryOp)(x.aux & 0xFFFFu) != TernaryOp::Fma)
+            const auto top = (TernaryOp)(x.aux & 0xFFFFu);
+            if (x.n_in < 8 ||
+                (top != TernaryOp::Fma && top != TernaryOp::LogMix))
               return false;
             if (!lens(x, 3, 5)) return false;
             const bool act_a = ((x.aux >> 16) & 1u) != 0;
             const bool act_b = ((x.aux >> 17) & 1u) != 0;
             const bool act_c = ((x.aux >> 18) & 1u) != 0;
+            if (top == TernaryOp::LogMix) {
+              const int64_t ca = act_a ? adj_offset(m.in(x, 0)) : kNo;
+              const int64_t cb = act_b ? adj_offset(m.in(x, 1)) : kNo;
+              const int64_t cc = act_c ? adj_offset(m.in(x, 2)) : kNo;
+              if ((act_a && act_b && ca != kNo && ca == cb) ||
+                  (act_a && act_c && ca != kNo && ca == cc) ||
+                  (act_b && act_c && cb != kNo && cb == cc))
+                return false;
+            }
             if (act_a && !reg_dst(m.in(x, 0), 0)) return false;
             if (act_b && !reg_dst(m.in(x, 1), 1)) return false;
             if (act_c && !reg_dst(m.in(x, 2), 2)) return false;
@@ -1287,7 +1304,7 @@ bool block_lane_call(const Op& op) {
 
 bool block_pullback_lane_call(const Op& op) {
   if (op.kind == OpKind::Unary)
-    return unary_block_pb_lane_call(static_cast<UnaryOp>(op.sub));
+    return unary_block_pb_lane_call(static_cast<UnaryOp>(op.sub), op.aux);
   return op.kind == OpKind::Binary &&
          binary_block_pb_lane_call(static_cast<BinaryOp>(op.sub));
 }

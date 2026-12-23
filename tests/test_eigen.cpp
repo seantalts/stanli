@@ -511,6 +511,26 @@ int main() {
   compare(OP_EIGENVECTORS_SYM, "eigenvectors 30x30", big_vecs, big);
   check_scratch_sizes();
 
+  // Repeated eigenvalues are non-differentiable and must propagate non-finite
+  // gradients matching Stan Math (kronecker_gp point 2).
+  {
+    MatD rep = MatD::Identity(4, 4);
+    Runner rep_vecs(OP_EIGENVECTORS_SYM, 4);
+    const std::vector<double> w = weights(16);
+    const Result got = rep_vecs.run(rep, w);
+    const std::vector<double> want =
+        reference_grad(OP_EIGENVECTORS_SYM, rep, w);
+    bool saw_nonfinite = false;
+    for (size_t i = 0; i < got.grad.size(); ++i) {
+      if (!std::isfinite(got.grad[i])) saw_nonfinite = true;
+      check(std::isfinite(got.grad[i]) == std::isfinite(want[i]),
+            "eigenvectors repeated eigenvalue finiteness[" + std::to_string(i) +
+                "]");
+    }
+    check(saw_nonfinite,
+          "eigenvectors repeated eigenvalue produced non-finite");
+  }
+
   check_shared_pair();
   check_fixture("eigen_pair", 1);
   check_fixture("eigen_pair_store", 0);

@@ -561,6 +561,23 @@ constexpr auto kBinaryLoops =
     binary_loops(std::make_index_sequence<(size_t)BinaryOp::Count_>{});
 constexpr auto kBinaryPbLoops =
     binary_pb_loops(std::make_index_sequence<(size_t)BinaryOp::Count_>{});
+void log_mix_loop(const double* __restrict a, const double* __restrict b,
+                  const double* __restrict c, double* __restrict y, int64_t n) {
+  for (int64_t l = 0; l < n; ++l)
+    y[l] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[l], b[l], c[l]);
+}
+void log_mix_pb_loop(const double* a, const double* b, const double* c,
+                     const double* y, const double* t, double* da, double* db,
+                     double* dc, int64_t n) {
+  for (int64_t l = 0; l < n; ++l) {
+    double adj[3] = {da[l], db[l], dc[l]};
+    special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, a[l], b[l], c[l], y[l], t[l],
+                     adj);
+    da[l] = adj[0];
+    db[l] = adj[1];
+    dc[l] = adj[2];
+  }
+}
 
 }  // namespace blk
 
@@ -687,10 +704,19 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.y = out(0);
         I.aux = x.aux;
         I.lane = reinterpret_cast<void (*)()>(blk::kUnaryLoops[(size_t)u]);
-        if (!pure)
-          if (const auto* info = find_block_callout(OpKind::Unary, x.sub);
+        if (!pure) {
+          if (u == UnaryOp::Table && (x.aux == OP_PHI || x.aux == OP_INV_PHI)) {
+            Instr chk{};
+            chk.k = K::RejectNonFinite;
+            chk.a = I.a;
+            chk.flag = x.aux == OP_PHI ? 0 : 2;
+            p.code.push_back(chk);
+          }
+          if (const auto* info =
+                  find_block_callout(OpKind::Unary, x.sub, x.aux);
               info && (!info->for_block_req_aux0 || x.aux == 0))
             I.callout = callout_of(info);
+        }
         break;
       }
       case OpKind::Binary:
@@ -705,6 +731,32 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.callout = callout_of(info);
         break;
       case OpKind::Ternary:
+        if ((TernaryOp)x.sub == TernaryOp::LogMix) {
+          if (!pure) {
+            Instr chk_th{};
+            chk_th.k = K::RejectNonFinite;
+            chk_th.a = operand(in(0));
+            chk_th.flag = 2;  // theta outside [0, 1] or NaN replays scalar
+            p.code.push_back(chk_th);
+            for (int k = 1; k <= 2; ++k) {
+              Instr chk{};
+              chk.k = K::RejectNonFinite;
+              chk.a = operand(in(k));
+              chk.flag = 0;  // NaN log-density replays scalar
+              p.code.push_back(chk);
+            }
+          }
+          I.k = K::LogMix;
+          I.a = operand(in(0));
+          I.b = operand(in(1));
+          I.c = operand(in(2));
+          I.y = out(0);
+          I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_loop);
+          if (!pure)
+            if (const auto* info = find_block_callout(OpKind::Ternary, x.sub))
+              I.callout = callout_of(info);
+          break;
+        }
         I.k = K::Fma;
         I.a = operand(in(0));
         I.b = operand(in(1));
@@ -872,7 +924,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.lane =
                 reinterpret_cast<void (*)()>(blk::kUnaryPbLoops[(size_t)u]);
             if (const auto* info =
-                    find_block_callout(OpKind::Unary, (uint16_t)u);
+                    find_block_callout(OpKind::Unary, (uint16_t)u, I.aux);
                 info && info->adj_slope_fn_id >= 0)
               I.callout = stanli_jit_default_fns()[info->adj_slope_fn_id];
             break;
@@ -892,6 +944,20 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             break;
           }
           case AdjMode::TernaryRule:
+            if ((TernaryOp)(x.aux & 0xFFFFu) == TernaryOp::LogMix) {
+              I.k = K::AccLogMix;
+              I.a = operand(in(3));
+              I.b = operand(in(4));
+              I.c = operand(in(5));
+              I.d = operand(in(6));
+              // Seed tile index stored in I.y (unused on AccLogMix).
+              I.y = operand(in(7));
+              I.da = ((x.aux >> 16) & 1u) ? dst(in(0), false) : p.sink;
+              I.db = ((x.aux >> 17) & 1u) ? dst(in(1), false) : p.sink;
+              I.dc = ((x.aux >> 18) & 1u) ? dst(in(2), false) : p.sink;
+              I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_pb_loop);
+              break;
+            }
             I.k = K::AccTernary;
             I.a = operand(in(3));
             I.b = operand(in(4));
@@ -1024,12 +1090,13 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         dead(I.da))
       continue;
     if (I.k == K::Copy && dead(I.y)) continue;
-    if (I.k == K::AccUnary || I.k == K::AccBinary || I.k == K::AccTernary) {
+    if (I.k == K::AccUnary || I.k == K::AccBinary || I.k == K::AccTernary ||
+        I.k == K::AccLogMix) {
       if (dead(I.da)) I.da = p.sink;
       if (dead(I.db)) I.db = p.sink;
       if (dead(I.dc)) I.dc = p.sink;
       if (I.da == p.sink && (I.k == K::AccUnary || I.db == p.sink) &&
-          (I.k != K::AccTernary || I.dc == p.sink))
+          ((I.k != K::AccTernary && I.k != K::AccLogMix) || I.dc == p.sink))
         continue;
     }
     if (I.k == K::AccTernary)
@@ -1047,14 +1114,15 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     for (size_t i = p.code.size(); i-- > 0;) {
       const Instr& I = p.code[i];
       const bool pure = I.k == K::Unary || I.k == K::Binary || I.k == K::Fma ||
-                        I.k == K::Cmp || I.k == K::Select || I.k == K::Bool ||
-                        (I.k == K::Copy && I.y < cell0);
+                        I.k == K::LogMix || I.k == K::Cmp || I.k == K::Select ||
+                        I.k == K::Bool || (I.k == K::Copy && I.y < cell0);
       if (pure && !live[I.y]) {
         keep[i] = 0;
         continue;
       }
       for (int32_t t : {I.a, I.b, I.c, I.d})
         if (t >= 0) live[t] = 1;
+      if (I.k == K::AccLogMix && I.y >= 0) live[I.y] = 1;
     }
     std::vector<Instr> code;
     for (size_t i = 0; i < p.code.size(); ++i)
@@ -1066,13 +1134,15 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   // The four ops go when nothing else reads what they write.
   {
     std::vector<int32_t> uses((size_t)nt, 0);
-    for (const Instr& I : p.code)
+    for (const Instr& I : p.code) {
       for (int32_t t : {I.a, I.b, I.c, I.d})
         if (t >= 0) ++uses[t];
+      if (I.k == K::AccLogMix && I.y >= 0) ++uses[I.y];
+    }
     for (int32_t t : p.target_tiles) ++uses[t];
     const auto def_of = [&](size_t before, int32_t t) -> int64_t {
       for (size_t j = before; j-- > 0;)
-        if (p.code[j].y == t) return (int64_t)j;
+        if (p.code[j].k != K::AccLogMix && p.code[j].y == t) return (int64_t)j;
       return -1;
     };
     const auto is_inf_const = [&](int32_t t) {
@@ -1189,7 +1259,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       for (uint32_t g = 0; g < p.guards.size(); ++g)
         if (((I.guards >> g) & 1u) && !written[p.guards[g].cond])
           off |= 1u << g;
-      if (I.y >= 0) written[I.y] = 1;
+      if (I.k != K::AccLogMix && I.y >= 0) written[I.y] = 1;
     }
     for (Instr& I : p.code) I.guards &= (uint16_t)~off;
   }
@@ -2078,6 +2148,20 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
           reinterpret_cast<blk::BinaryLoop>(I.lane)(tile(I.a), tile(I.b),
                                                     tile(I.y), n);
         break;
+      case K::LogMix:
+        if (full && I.callout)
+          reinterpret_cast<stanli_jit_block_ternary_fn>(
+              const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
+                                            tile(I.y), (int32_t)n);
+        else
+          reinterpret_cast<blk::TernaryLoop>(I.lane)(tile(I.a), tile(I.b),
+                                                     tile(I.c), tile(I.y), n);
+        break;
+      case K::AccLogMix:
+        reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
+            tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.y), tile(I.da),
+            tile(I.db), tile(I.dc), n);
+        break;
       case K::Fma: {
         const double* __restrict a = tile(I.a);
         const double* __restrict b = tile(I.b);
@@ -2204,9 +2288,11 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
       case K::RejectNonFinite: {
         const double* __restrict a = tile(I.a);
         bool hit = false;
-        if (I.flag)
+        if (I.flag == 1)
           for (int64_t l = 0; l < n; ++l)
             hit |= !(std::fabs(a[l]) < std::numeric_limits<double>::infinity());
+        else if (I.flag == 2)
+          for (int64_t l = 0; l < n; ++l) hit |= !(a[l] >= 0.0 && a[l] <= 1.0);
         else
           for (int64_t l = 0; l < n; ++l) hit |= a[l] != a[l];
         if (hit) return false;
@@ -6503,11 +6589,17 @@ extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
                           int32_t nb) noexcept {                         \
     stanli::block_math::C_FN(a, b, out, nb);                             \
   }
+#define STANLI_DEFINE_JIT_BLOCK_FN_3(WRAPPER, C_FN)                          \
+  extern "C" void WRAPPER(const double* a, const double* b, const double* c, \
+                          double* out, int32_t nb) noexcept {                \
+    stanli::block_math::C_FN(a, b, c, out, nb);                              \
+  }
 #define STANLI_DEFINE_JIT_BLOCK_CALLOUT(suffix, wrapper, c_fn, kind, sub, \
                                         arity, ...)                       \
   STANLI_DEFINE_JIT_BLOCK_FN_##arity(wrapper, c_fn)
 STANLI_BLOCK_CALLOUT_LIST(STANLI_DEFINE_JIT_BLOCK_CALLOUT)
 #undef STANLI_DEFINE_JIT_BLOCK_CALLOUT
+#undef STANLI_DEFINE_JIT_BLOCK_FN_3
 #undef STANLI_DEFINE_JIT_BLOCK_FN_2
 #undef STANLI_DEFINE_JIT_BLOCK_FN_1
 

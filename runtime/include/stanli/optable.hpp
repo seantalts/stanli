@@ -975,6 +975,11 @@ inline constexpr uint8_t kVarianceOfVarArray = 1;
 // check_symmetric loop with a contiguous finiteness check and cold fallback.
 inline constexpr uint8_t kCholKnownSymmetric = 1;
 
+// OP_GEMM's variant: the left operand is statically proven square
+// lower-triangular (e.g. produced directly by OP_CHOLESKY), so gemm_fwd/bwd
+// can skip the zero strictly upper triangle.
+inline constexpr uint8_t kGemmLeftLowerTri = 1;
+
 // OP_GP_COV's variant selects the covariance function.
 enum GpCov : uint8_t {
   kGpExpQuad,

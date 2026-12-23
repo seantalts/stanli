@@ -31,19 +31,28 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t p = ctx.idata[0];
   if (p == 0) return;
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  const size_t p2 = static_cast<size_t>(p * p);
   const libdbl::CMat eigenvecs = libdbl::out_mat(ctx, 0, p, p);
   const libdbl::CMat eigenvals = libdbl::out_mat(ctx, p * p, p, 1);
   const libdbl::CMat eigenvecs_adj = libdbl::seed_mat(ctx, 0, p, p);
   const libdbl::CMat eigenvals_adj = libdbl::seed_mat(ctx, p * p, p, 1);
-  const MatD value_adj =
-      eigenvecs * eigenvals_adj.col(0).asDiagonal() * eigenvecs.transpose();
-  MatD diffs = eigenvals.rowwise().replicate(p).transpose() -
-               eigenvals.rowwise().replicate(p);
-  MatD f = (1.0 / diffs.array()).matrix();
-  f.diagonal().setZero();
-  const MatD eTe_adj = eigenvecs.transpose() * eigenvecs_adj;
-  const MatD scaled = f.cwiseProduct(eTe_adj);
-  const MatD vector_adj = eigenvecs * scaled * eigenvecs.transpose();
+  Eigen::Map<MatD> tmp(arena->alloc<double>(p2), p, p);
+  Eigen::Map<MatD> value_adj(arena->alloc<double>(p2), p, p);
+  tmp.noalias() = eigenvecs * eigenvals_adj.col(0).asDiagonal();
+  value_adj.noalias() = tmp * eigenvecs.transpose();
+  Eigen::Map<MatD> f(arena->alloc<double>(p2), p, p);
+  for (int64_t j = 0; j < p; ++j) {
+    const double ej = eigenvals(j, 0);
+    for (int64_t i = 0; i < p; ++i)
+      f(i, j) = (i == j) ? 0.0 : 1.0 / (ej - eigenvals(i, 0));
+  }
+  Eigen::Map<MatD> eTe_adj(arena->alloc<double>(p2), p, p);
+  eTe_adj.noalias() = eigenvecs.transpose() * eigenvecs_adj;
+  tmp.noalias() = eigenvecs * f.cwiseProduct(eTe_adj);
+  Eigen::Map<MatD> vector_adj(arena->alloc<double>(p2), p, p);
+  vector_adj.noalias() = tmp * eigenvecs.transpose();
   libdbl::adj_mat(ctx, 0, p, p) += value_adj + vector_adj;
 }
 
@@ -51,7 +60,7 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
 // idata = {m, n}.
 void svd_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
-  const MatD a = libdbl::in_mat(ctx, 0, m, n);
+  const libdbl::CMat a = libdbl::in_mat(ctx, 0, m, n);
   if (!a.allFinite()) {
     // Eigen's JacobiSVD returns early on non-finite input without initializing
     // matrixU()/matrixV(); fill deterministic NaNs instead of reading UB.
@@ -79,7 +88,16 @@ void svd_bwd(KernelCtx& ctx) {
   const libdbl::CMat U_adj = libdbl::seed_mat(ctx, 0, m, k);
   const libdbl::CMat d_adj = libdbl::seed_mat(ctx, m * k, k, 1);
   const libdbl::CMat V_adj = libdbl::seed_mat(ctx, m * k + k, n, k);
-  MatD Fp(k, k), Fm(k, k);
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  const size_t ksz = static_cast<size_t>(k);
+  const size_t k2sz = static_cast<size_t>(k * k);
+  const size_t m2sz = static_cast<size_t>(m * m);
+  const size_t n2sz = static_cast<size_t>(n * n);
+  const size_t mksz = static_cast<size_t>(m * k);
+  const size_t mnsz = static_cast<size_t>(m * n);
+  Eigen::Map<MatD> Fp(arena->alloc<double>(k2sz), k, k);
+  Eigen::Map<MatD> Fm(arena->alloc<double>(k2sz), k, k);
   for (int64_t i = 0; i < k; i++) {
     for (int64_t j = 0; j < k; j++) {
       const double a = 1.0 / (d(j) - d(i));
@@ -90,28 +108,49 @@ void svd_bwd(KernelCtx& ctx) {
   }
   Fp.diagonal().setZero();
   Fm.diagonal().setZero();
-  const MatD UUadjT = U.transpose() * U_adj;
-  const MatD u_skew =
+  Eigen::Map<MatD> UUadjT(arena->alloc<double>(k2sz), k, k);
+  UUadjT.noalias() = U.transpose() * U_adj;
+  Eigen::Map<MatD> u_skew(arena->alloc<double>(k2sz), k, k);
+  u_skew.noalias() =
       (Fp.array() * (UUadjT - UUadjT.transpose()).array()).matrix();
-  MatD Im_UUt = -(U * U.transpose());
+  Eigen::Map<MatD> Im_UUt(arena->alloc<double>(m2sz), m, m);
+  Im_UUt.noalias() = -(U * U.transpose());
   Im_UUt.diagonal().array() += 1.0;
-  const MatD u_adj_1 = (0.5 * U) * u_skew * V.transpose();
-  const Eigen::VectorXd d_inv_vec = d.col(0).cwiseInverse();
+  Eigen::Map<MatD> tmp_mk(arena->alloc<double>(mksz), m, k);
+  tmp_mk.noalias() = (0.5 * U) * u_skew;
+  Eigen::Map<MatD> u_adj(arena->alloc<double>(mnsz), m, n);
+  u_adj.noalias() = tmp_mk * V.transpose();
+  Eigen::Map<Eigen::VectorXd> d_inv_vec(arena->alloc<double>(ksz), k);
+  d_inv_vec = d.col(0).cwiseInverse();
   const auto d_inv = d_inv_vec.asDiagonal();
-  const MatD u_adj_2 = Im_UUt * U_adj * d_inv * V.transpose();
-  const MatD s_adj = U * d_adj.col(0).asDiagonal() * V.transpose();
-  const MatD VTVadj = V.transpose() * V_adj;
-  const MatD v_skew =
-      (Fm.array() * (VTVadj - VTVadj.transpose()).array()).matrix();
-  MatD In_VVt = -(V * V.transpose());
-  In_VVt.diagonal().array() += 1.0;
-  const MatD v_adj_1 = (0.5 * U) * v_skew * V.transpose();
-  const MatD v_adj_2 = U * d_inv * V_adj.transpose() * In_VVt;
-  MatD u_adj = u_adj_1;
+  tmp_mk.noalias() = Im_UUt * U_adj;
+  Eigen::Map<MatD> tmp_mk2(arena->alloc<double>(mksz), m, k);
+  tmp_mk2.noalias() = tmp_mk * d_inv;
+  Eigen::Map<MatD> u_adj_2(arena->alloc<double>(mnsz), m, n);
+  u_adj_2.noalias() = tmp_mk2 * V.transpose();
   u_adj += u_adj_2;
-  MatD v_adj = v_adj_1;
+  tmp_mk.noalias() = U * d_adj.col(0).asDiagonal();
+  Eigen::Map<MatD> s_adj(arena->alloc<double>(mnsz), m, n);
+  s_adj.noalias() = tmp_mk * V.transpose();
+  Eigen::Map<MatD> VTVadj(arena->alloc<double>(k2sz), k, k);
+  VTVadj.noalias() = V.transpose() * V_adj;
+  Eigen::Map<MatD> v_skew(arena->alloc<double>(k2sz), k, k);
+  v_skew.noalias() =
+      (Fm.array() * (VTVadj - VTVadj.transpose()).array()).matrix();
+  Eigen::Map<MatD> In_VVt(arena->alloc<double>(n2sz), n, n);
+  In_VVt.noalias() = -(V * V.transpose());
+  In_VVt.diagonal().array() += 1.0;
+  tmp_mk.noalias() = (0.5 * U) * v_skew;
+  Eigen::Map<MatD> v_adj(arena->alloc<double>(mnsz), m, n);
+  v_adj.noalias() = tmp_mk * V.transpose();
+  Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
+  tmp_mk.noalias() = U * d_inv;
+  tmp_mn.noalias() = tmp_mk * V_adj.transpose();
+  Eigen::Map<MatD> v_adj_2(arena->alloc<double>(mnsz), m, n);
+  v_adj_2.noalias() = tmp_mn * In_VVt;
   v_adj += v_adj_2;
-  MatD delta = u_adj + s_adj;
+  Eigen::Map<MatD> delta(arena->alloc<double>(mnsz), m, n);
+  delta.noalias() = u_adj + s_adj;
   delta += v_adj;
   libdbl::adj_mat(ctx, 0, m, n) += delta;
 }

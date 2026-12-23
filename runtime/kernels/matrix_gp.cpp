@@ -163,12 +163,11 @@ inline void gp_sq_dist_bwd(const double* a, const double* b, int64_t d,
   }
 }
 
+// Scale points into caller-provided buffer (length n * d).
 inline void gp_scale_points(const double* x, int64_t n, int64_t d,
-                            const double* l, std::vector<double>* out) {
-  out->resize(static_cast<size_t>(n * d));
+                            const double* l, double* out) {
   for (int64_t i = 0; i < n; ++i)
-    for (int64_t k = 0; k < d; ++k)
-      (*out)[static_cast<size_t>(i * d + k)] = x[i * d + k] / l[k];
+    for (int64_t k = 0; k < d; ++k) out[i * d + k] = x[i * d + k] / l[k];
 }
 
 inline void gp_divide_columns_bwd(const double* x, int64_t n, int64_t d,
@@ -435,17 +434,34 @@ void gp_cov_fwd(KernelCtx& ctx) {
         for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * neg_half_inv_rho_sq;
         gp_vec_exp(arg, st.exp_val.data(), pairs);
         const double* __restrict ev = st.exp_val.data();
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * ev[p];
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
+        if (sigma_sq == 1.0) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = ev[p];
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = sigma_sq * ev[p];
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
       } else {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
+        if (sigma_sq == 1.0) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v = std::exp(st.d2[p] * neg_half_inv_rho_sq);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
+            const double v =
+                sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
       }
     } else if (mode.family == kGpExponential) {
       const double neg_inv_rho = -1.0 / rho;
@@ -522,6 +538,77 @@ void gp_cov_fwd(KernelCtx& ctx) {
     }
     return;
   }
+  // Zero-heap ARD fast path for square non-periodic kernels. If any input
+  // fails the precondition checks or D == 0, fall through to Stan Math so
+  // every domain/size error message matches verbatim.
+  if (mode.per_dimension && N > 0 && D > 0 && ctx.in[2].len == D &&
+      std::isfinite(sigma) && sigma > 0.0) {
+    const double* x_raw = ctx.in[0].data;
+    const double* rho_ptr = ctx.in[2].data;
+    bool ok = true;
+    for (int64_t k = 0; k < D; ++k)
+      ok = ok && std::isfinite(rho_ptr[k]) && rho_ptr[k] > 0.0;
+    const int64_t x_len = N * D;
+    if (mode.family == kGpExpQuad) {
+      for (int64_t k = 0; k < x_len; ++k) ok = ok && std::isfinite(x_raw[k]);
+    } else {
+      for (int64_t k = 0; k < x_len; ++k) ok = ok && !std::isnan(x_raw[k]);
+    }
+    if (ok) {
+      ScratchMark scratch(ctx_scratch(ctx));
+      double* x_scaled =
+          scratch.arena()->alloc<double>(static_cast<size_t>(x_len));
+      gp_scale_points(x_raw, N, D, rho_ptr, x_scaled);
+      bool scaled_finite = true;
+      for (int64_t k = 0; k < x_len; ++k)
+        scaled_finite = scaled_finite && std::isfinite(x_scaled[k]);
+      if (scaled_finite) {
+        const double sigma_sq = sigma * sigma;
+        const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
+        double* out = ctx.out.data;
+        for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
+        if (mode.family == kGpExpQuad) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
+            const double v = sigma_sq * std::exp(d2 * -0.5);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else if (mode.family == kGpExponential) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double dist =
+                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
+            const double v = sigma_sq * std::exp(-dist);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else if (mode.family == kGpMatern32) {
+          const double root_3 = std::sqrt(3.0);
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double dist =
+                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
+            const double r = root_3 * dist;
+            const double v = sigma_sq * (1.0 + r) * std::exp(-r);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          const double root_5 = std::sqrt(5.0);
+          constexpr double five_thirds = 5.0 / 3.0;
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
+            const double dist = std::sqrt(d2);
+            const double r = root_5 * dist;
+            const double v =
+                sigma_sq * (1.0 + r + five_thirds * d2) * std::exp(-r);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
+        return;
+      }
+    }
+  }
   auto pts = gp_points(ctx);
   MatD c =
       mode.per_dimension
@@ -587,15 +674,19 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
 
   // General prim-template reverse sweep (covers active x, ARD, matern32/52,
   // and exponential).
+  ScratchMark scratch(ctx_scratch(ctx));
   const bool need_x_new = ard && (x_active || rho_active);
-  std::vector<double> x_scaled;
-  if (ard) gp_scale_points(x_raw, N, D, rho_ptr, &x_scaled);
-  const double* x = ard ? x_scaled.data() : x_raw;
+  double* x_scaled = nullptr;
+  if (ard) {
+    x_scaled = scratch.arena()->alloc<double>(static_cast<size_t>(N * D));
+    gp_scale_points(x_raw, N, D, rho_ptr, x_scaled);
+  }
+  const double* x = ard ? x_scaled : x_raw;
 
-  std::vector<double> x_adj_buf;
-  if (ard ? need_x_new : x_active)
-    x_adj_buf.assign(static_cast<size_t>(N * D), 0.0);
-  double* x_work = x_adj_buf.empty() ? nullptr : x_adj_buf.data();
+  double* x_work =
+      (ard ? need_x_new : x_active)
+          ? scratch.arena()->alloc_zero<double>(static_cast<size_t>(N * D))
+          : nullptr;
   const bool need_d2_adj = x_work != nullptr;
 
   GpHyperState hs;
@@ -632,19 +723,17 @@ void gp_cov_replay_bwd(KernelCtx& ctx) {
   });
 
   if (ard) {
-    std::vector<double> rho_adj_buf(static_cast<size_t>(rho_active ? D : 0),
-                                    0.0);
-    double* r_adj = rho_active ? rho_adj_buf.data() : nullptr;
+    double* r_adj =
+        rho_active ? scratch.arena()->alloc_zero<double>(static_cast<size_t>(D))
+                   : nullptr;
     if (x_work)
       gp_divide_columns_bwd(x_raw, N, D, rho_ptr, x_work,
                             x_active ? ctx.in_adj[0].data : nullptr, r_adj);
     if (rho_active)
-      for (int64_t d = 0; d < D; ++d)
-        ctx.in_adj[2].data[d] += rho_adj_buf[static_cast<size_t>(d)];
+      for (int64_t d = 0; d < D; ++d) ctx.in_adj[2].data[d] += r_adj[d];
   } else {
     if (x_active)
-      for (int64_t k = 0; k < N * D; ++k)
-        ctx.in_adj[0].data[k] += x_adj_buf[static_cast<size_t>(k)];
+      for (int64_t k = 0; k < N * D; ++k) ctx.in_adj[0].data[k] += x_work[k];
     hs.finish_scalar(rho_active ? ctx.in_adj[2].data : nullptr);
   }
   if (sigma_active) ctx.in_adj[1].data[0] += s_adj * 2.0 * sigma;

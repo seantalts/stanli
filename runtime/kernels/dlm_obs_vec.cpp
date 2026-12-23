@@ -62,7 +62,7 @@ double forward_vec_n1(int64_t r, int64_t T, bool include_const, bool need_stash,
 
 void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
                      double G, const double* stash, double* y_adj,
-                     double* packed_adj) {
+                     double* packed_adj, ScratchArena* arena_in) {
   const bool need_y = y_adj != nullptr;
   const bool need_packed = packed_adj != nullptr;
   const int64_t per_step = vec_per_step(1, r);
@@ -92,22 +92,10 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
   double bar_G = 0.0;
   double bar_W = 0.0;
 
-  // Stack-allocated accumulators for common small r; heap fallback for large r.
-  double stack_F[16];
-  double stack_V[16];
-  std::vector<double> heap_F;
-  std::vector<double> heap_V;
-  double* bar_F = stack_F;
-  double* bar_V = stack_V;
-  if (r <= 16) {
-    std::fill_n(bar_F, r, 0.0);
-    std::fill_n(bar_V, r, 0.0);
-  } else {
-    heap_F.assign(static_cast<size_t>(r), 0.0);
-    heap_V.assign(static_cast<size_t>(r), 0.0);
-    bar_F = heap_F.data();
-    bar_V = heap_V.data();
-  }
+  // Scratch-allocated accumulators (zero heap in steady state).
+  ScratchMark scratch(arena_in);
+  double* bar_F = scratch.arena()->alloc_zero<double>(static_cast<size_t>(r));
+  double* bar_V = scratch.arena()->alloc_zero<double>(static_cast<size_t>(r));
 
   for (int64_t i = T - 1; i >= 0; --i) {
     const double* step_base = stash + i * per_step;
@@ -268,7 +256,8 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
 template <int N>
 void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
                   const double* F_ptr, const double* G_ptr, const double* stash,
-                  double* y_adj_ptr, double* packed_adj_ptr) {
+                  double* y_adj_ptr, double* packed_adj_ptr,
+                  ScratchArena* arena_in) {
   using MatNN = Eigen::Matrix<double, N, N>;
   using MatNR = Eigen::Matrix<double, N, Eigen::Dynamic>;
   using VecN = Eigen::Matrix<double, N, 1>;
@@ -289,8 +278,10 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
   const int64_t off_e = n + nn + 2;
   const int64_t off_A = n + nn + 3;
 
-  VecN bar_m = VecN::Zero(n);
-  VecN tmp_n(n);
+  ScratchMark scratch(arena_in);
+  ScratchArena* arena = scratch.arena();
+  Eigen::Map<VecN> bar_m(arena->alloc_zero<double>(static_cast<size_t>(n)), n);
+  Eigen::Map<VecN> tmp_n(arena->alloc<double>(static_cast<size_t>(n)), n);
 
   if (!need_packed) {
     const double h = -0.5 * out_adj;
@@ -313,17 +304,24 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
   }
 
   const double h = -0.5 * out_adj;
-  MatNN bar_C = MatNN::Zero(n, n);
-  MatNR bar_F = MatNR::Zero(n, r);
-  MatNN bar_G = MatNN::Zero(n, n);
-  Eigen::VectorXd bar_V = Eigen::VectorXd::Zero(r);
-  MatNN bar_W = MatNN::Zero(n, n);
+  Eigen::Map<MatNN> bar_C(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
+                          n, n);
+  Eigen::Map<MatNR> bar_F(arena->alloc_zero<double>(static_cast<size_t>(n * r)),
+                          n, r);
+  Eigen::Map<MatNN> bar_G(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
+                          n, n);
+  Eigen::Map<Eigen::VectorXd> bar_V(
+      arena->alloc_zero<double>(static_cast<size_t>(r)), r);
+  Eigen::Map<MatNN> bar_W(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
+                          n, n);
 
-  MatNN S_C(n, n);
-  MatNN tmp_nn(n, n);
-  MatNN tmp_nn2(n, n);
-  VecN bar_p(n);
-  VecN bar_A(n);
+  Eigen::Map<MatNN> S_C(arena->alloc<double>(static_cast<size_t>(n * n)), n, n);
+  Eigen::Map<MatNN> tmp_nn(arena->alloc<double>(static_cast<size_t>(n * n)), n,
+                           n);
+  Eigen::Map<MatNN> tmp_nn2(arena->alloc<double>(static_cast<size_t>(n * n)), n,
+                            n);
+  Eigen::Map<VecN> bar_p(arena->alloc<double>(static_cast<size_t>(n)), n);
+  Eigen::Map<VecN> bar_A(arena->alloc<double>(static_cast<size_t>(n)), n);
 
   double dummy = 0.0;
   Eigen::Map<Eigen::MatrixXd> y_adj(need_y ? y_adj_ptr : &dummy, r,
@@ -426,11 +424,11 @@ void vec_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,
                   const double* G_ptr) {
   if (d.n == 1) {
     backward_vec_n1(d.r, d.T, ctx.out_adj, F_ptr, G_ptr[0], ctx.scratch,
-                    ctx.in_adj[0].data, ctx.in_adj[1].data);
+                    ctx.in_adj[0].data, ctx.in_adj[1].data, ctx_scratch(ctx));
   } else {
     backward_vec<Eigen::Dynamic>(d.n, d.r, d.T, ctx.out_adj, F_ptr, G_ptr,
                                  ctx.scratch, ctx.in_adj[0].data,
-                                 ctx.in_adj[1].data);
+                                 ctx.in_adj[1].data, ctx_scratch(ctx));
   }
 }
 

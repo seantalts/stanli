@@ -109,6 +109,72 @@ double mn_single_fwd_stack(KernelCtx& ctx, int64_t n, bool propto,
   return logp;
 }
 
+template <int MaxN>
+double mn_single_fwd_llt_stack(KernelCtx& ctx, int64_t n, bool propto,
+                               unsigned mask, bool record, bool* ok) {
+  using SMat =
+      Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, MaxN, MaxN>;
+  using SVec = Eigen::Matrix<double, Eigen::Dynamic, 1, 0, MaxN, 1>;
+  CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
+  CMapM sigma(ctx.in[2].data, n, n);
+  SMat sigma_copy = sigma;
+  Eigen::LLT<SMat> llt(sigma_copy);
+  if (llt.info() != Eigen::Success) {
+    *ok = false;
+    return 0.0;
+  }
+  double log_det_half = 0.0;
+  const auto& L = llt.matrixL();
+  for (int64_t i = 0; i < n; ++i) {
+    const double lii = L(i, i);
+    const double aii = sigma(i, i);
+    if (!(lii > 0.0 && std::isfinite(lii)) ||
+        !(aii > 0.0 && lii * lii > 1e-12 * aii)) {
+      *ok = false;
+      return 0.0;
+    }
+    log_det_half += std::log(lii);
+  }
+  if (!std::isfinite(log_det_half)) {
+    *ok = false;
+    return 0.0;
+  }
+  double logp = 0.0;
+  if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * n;
+  if (mask != 0 || !propto) {
+    const SVec difference = y - mu;
+    SVec half = difference;
+    llt.solveInPlace(half);
+    if (!propto || (mask & 4u)) logp += -log_det_half;
+    if (record && (mask & 4u)) {
+      SMat inverse = SMat::Identity(n, n);
+      llt.solveInPlace(inverse);
+      if (!inverse.allFinite() || !half.allFinite()) [[unlikely]] {
+        *ok = false;
+        return 0.0;
+      }
+      if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+      if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+      MapM(ctx.scratch + 2 * n, n, n) =
+          0.5 * (half * half.transpose() - inverse);
+    } else if (!half.allFinite()) [[unlikely]] {
+      *ok = false;
+      return 0.0;
+    } else if (record) {
+      if (!(mask & 1u)) std::fill_n(ctx.scratch, n, 0.0);
+      if (!(mask & 2u)) std::fill_n(ctx.scratch + n, n, 0.0);
+      if (!(mask & 4u)) std::fill_n(ctx.scratch + 2 * n, n * n, 0.0);
+    }
+    logp += -0.5 * difference.dot(half);
+    if (record && (mask & 1u)) Eigen::Map<VecD>(ctx.scratch, n) = -half;
+    if (record && (mask & 2u)) Eigen::Map<VecD>(ctx.scratch + n, n) = half;
+  } else if (record) {
+    std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+  }
+  *ok = true;
+  return logp;
+}
+
 double mn_single_fwd(KernelCtx& ctx) {
   static constexpr const char* function = "multi_normal_lpdf";
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
@@ -124,6 +190,13 @@ double mn_single_fwd(KernelCtx& ctx) {
   stan::math::check_symmetric(function, "Covariance matrix", sigma);
   if (n <= 4) return mn_single_fwd_stack<4>(ctx, n, propto, mask, record);
   if (n <= 8) return mn_single_fwd_stack<8>(ctx, n, propto, mask, record);
+  if (n <= 12) {
+    bool llt_ok = false;
+    const double lp =
+        mn_single_fwd_llt_stack<12>(ctx, n, propto, mask, record, &llt_ok);
+    if (llt_ok) return lp;
+    return mn_single_fwd_stack<12>(ctx, n, propto, mask, record);
+  }
   // For an active covariance above the dense BLAS threshold, compute the
   // inverse via potrf + spd_inverse_from_chol (dpotri on Accelerate,
   // scratch-backed trsm + syrk on jit_blas) when the matrix is well-conditioned

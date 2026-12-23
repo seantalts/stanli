@@ -989,18 +989,33 @@ static void test_matrix_pullback_edges() {
   expect_pullback("matrix_exp A=709 G=1e-200", big,
                   {8.2184074615549720421e+107}, 5e-13);
   {
-    // Stan Math's tape takes the derivative of the same approximant.
+    // 1x1 matrix_exp uses exact std::exp (matching Stan Math's fixed-size
+    // specialization), while Stan Math's dynamic matrix_exp tape runs Pade
+    // with 7 squarings (~1.4e-13 relative error at A=709).
     stan::math::nested_rev_autodiff scope;
     Eigen::Matrix<Var, -1, -1> av(1, 1);
     av(0, 0) = 709.0;
     Var objective = stan::math::matrix_exp(av)(0, 0) * 1e-200;
     stan::math::grad(objective.vi_);
     expect_pullback("matrix_exp A=709 G=1e-200 vs tape", big, {av(0, 0).adj()},
-                    1e-15);
+                    5e-13);
   }
   expect_pullback("matrix_exp A=-700 G=1e300",
                   square_pullback(OP_MATRIX_EXP, 1, {-700}, {1e300}),
                   {0.000098596765437597713744}, 5e-13);
+  expect_pullback("matrix_exp A=-750 G=1e300",
+                  square_pullback(OP_MATRIX_EXP, 1, {-750}, {1e300}),
+                  {1.9016849634750064e-26}, 5e-13);
+  expect_pullback("matrix_exp A=710 G=1e-200",
+                  square_pullback(OP_MATRIX_EXP, 1, {710}, {1e-200}),
+                  {2.2339947661617110e+108}, 5e-13);
+  // Subnormal exp(mu) in 2x2 repeated-eigenvalue case must fall back to
+  // scaled Pade so precision is preserved.
+  expect_pullback("matrix_exp A=-740*I2 G=1e300*I2",
+                  square_pullback(OP_MATRIX_EXP, 2, {-740, 0, 0, -740},
+                                  {1e300, 0, 0, 1e300}),
+                  {4.1887398800480489e-22, 0, 0, 4.1887398800480489e-22},
+                  5e-13);
   expect_pullback("matrix_exp A=709 G=1e-320",
                   square_pullback(OP_MATRIX_EXP, 1, {709}, {1e-320}),
                   {8.2183159675260660725e-13}, 5e-13);
@@ -1513,22 +1528,33 @@ static void qf_case(bool sym, uint16_t opcode, int n, int m, bool vec,
   const int64_t out_len = vec ? 1 : m * m;
   for (int i = 0; i < out_len; ++i)
     check(out.data()[i], ref_val[i], ("qf value" + tag).c_str());
+  // Comparing (0.125 + got_adj) vs (0.125 + want_adj) amplifies a 1-ULP
+  // difference in the summand when 0.125 cancels want_adj (e.g. -0.130).
+  // Allow up to 8 ULPs of the uncancelled magnitude (0.125 + |want_adj|),
+  // matching the zero-heap scratch / reused A*B rounding difference.
+  const auto check_qf_adj = [&](const std::string& label, double got,
+                                double adj_want) {
+    const double want = 0.125 + adj_want;
+    const double scale = 0.125 + std::abs(adj_want);
+    const double tol = 8.0 * std::numeric_limits<double>::epsilon() * scale;
+    const int64_t u = ulp_distance(got, want);
+    if (u > max_ulp && !(std::isfinite(got) && std::isfinite(want) &&
+                         std::abs(got - want) <= tol)) {
+      if (++failures < 12)
+        std::printf(
+            "FAIL %s got %.17g want %.17g (diff %.3e > tol %.3e, %lld ulp)\n",
+            label.c_str(), got, want, std::abs(got - want), tol, (long long)u);
+    }
+    g_max_qf_ulp = std::max(g_max_qf_ulp, (double)u);
+  };
   if (a_var)
-    for (int i = 0; i < n * n; ++i) {
-      const double want = 0.125 + av.data()[i].adj();
-      expect_ulp("qf A adj" + tag + " i=" + std::to_string(i), a_adj.data()[i],
-                 want, max_ulp);
-      g_max_qf_ulp =
-          std::max(g_max_qf_ulp, (double)ulp_distance(a_adj.data()[i], want));
-    }
+    for (int i = 0; i < n * n; ++i)
+      check_qf_adj("qf A adj" + tag + " i=" + std::to_string(i),
+                   a_adj.data()[i], av.data()[i].adj());
   if (b_var)
-    for (int i = 0; i < n * m; ++i) {
-      const double want = 0.125 + bv.data()[i].adj();
-      expect_ulp("qf B adj" + tag + " i=" + std::to_string(i), b_adj.data()[i],
-                 want, max_ulp);
-      g_max_qf_ulp =
-          std::max(g_max_qf_ulp, (double)ulp_distance(b_adj.data()[i], want));
-    }
+    for (int i = 0; i < n * m; ++i)
+      check_qf_adj("qf B adj" + tag + " i=" + std::to_string(i),
+                   b_adj.data()[i], bv.data()[i].adj());
 }
 
 static void qf_family(bool sym, uint16_t opcode, int64_t max_ulp) {
@@ -2093,8 +2119,93 @@ int main(int argc, char** argv) {
   for (double sigma : {1e-155, 1e-100, 1e100, 1e150})
     gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, sigma);
   gp(4, 2, 6, stanli::kGpExpQuad, false, 0.7, 1e150, 1e100);
-  for (int n : {0, 1, 2, 4, 5, 8, 9, 16, 32, 35, 36, 63, 64, 80, 128})
+  for (int n : {0, 1, 2, 4, 5, 8, 9, 16, 32, 35, 36, 40, 63, 64, 80, 101, 128})
     if (!unblocked_only || n <= 35) chol(n);
+  // Verify kGemmLeftLowerTri OP_GEMM matches full dense L * X forward and
+  // backward (on L's lower triangle and all of X) across Eigen triangularView
+  // and Accelerate dtrmm thresholds.
+  {
+    using namespace stanli;
+    const Kernel& k = *find_kernel(OP_GEMM);
+    for (const auto shape : {std::pair{4, 3}, {40, 1}, {101, 3}, {70, 12}}) {
+      const int n = shape.first, m = shape.second;
+      std::mt19937 rng(static_cast<unsigned>(n * 31 + m));
+      std::uniform_real_distribution<double> u(-1.0, 1.0);
+      Mat L = Mat::Zero(n, n), X(n, m), seed(n, m);
+      for (int j = 0; j < n; ++j)
+        for (int i = j; i < n; ++i) L(i, j) = u(rng);
+      for (int i = 0; i < n * m; ++i) {
+        X.data()[i] = u(rng);
+        seed.data()[i] = u(rng);
+      }
+      auto run_gemm = [&](uint8_t variant) {
+        Mat out(n, m), dL = Mat::Zero(n, n), dX = Mat::Zero(n, m);
+        int dims[] = {n, n, m};
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 3;
+        ctx.variant = variant;
+        ctx.in[0] = {L.data(), (int64_t)n * n};
+        ctx.in[1] = {X.data(), (int64_t)n * m};
+        ctx.in_adj[0] = {dL.data(), (int64_t)n * n};
+        ctx.in_adj[1] = {dX.data(), (int64_t)n * m};
+        ctx.out = {out.data(), (int64_t)n * m};
+        ctx.out_adj_vec = {seed.data(), (int64_t)n * m};
+        k.forward(ctx);
+        k.backward(ctx);
+        return std::tuple{out, dL, dX};
+      };
+      auto [out_d, dL_d, dX_d] = run_gemm(0);
+      auto [out_t, dL_t, dX_t] = run_gemm(kGemmLeftLowerTri);
+      for (int i = 0; i < n * m; ++i) {
+        check(out_t.data()[i], out_d.data()[i], "gemm_tri fwd");
+        check(dX_t.data()[i], dX_d.data()[i], "gemm_tri dX");
+      }
+      for (int j = 0; j < n; ++j)
+        for (int i = 0; i < n; ++i) {
+          if (i >= j)
+            check(dL_t(i, j), dL_d(i, j), "gemm_tri dL lower");
+          else
+            check(dL_t(i, j), 0.0, "gemm_tri dL strict upper untouched", true);
+        }
+    }
+    // Non-finite operand parity: 40x40 identity Cholesky factor times a vector
+    // containing Inf must preserve dense GEMM's 0 * Inf = NaN propagation.
+    {
+      constexpr int n = 40;
+      Mat L = Mat::Identity(n, n);
+      Mat X = Mat::Zero(n, 1);
+      X(0, 0) = std::numeric_limits<double>::infinity();
+      Mat seed = Mat::Constant(n, 1, 1.0);
+      auto run_nonfinite = [&](uint8_t variant) {
+        Mat out(n, 1), dL = Mat::Zero(n, n), dX = Mat::Zero(n, 1);
+        int dims[] = {n, n, 1};
+        KernelCtx ctx;
+        ctx.n_in = 2;
+        ctx.idata = dims;
+        ctx.n_idata = 3;
+        ctx.variant = variant;
+        ctx.in[0] = {L.data(), (int64_t)n * n};
+        ctx.in[1] = {X.data(), n};
+        ctx.in_adj[0] = {dL.data(), (int64_t)n * n};
+        ctx.in_adj[1] = {dX.data(), n};
+        ctx.out = {out.data(), n};
+        ctx.out_adj_vec = {seed.data(), n};
+        k.forward(ctx);
+        k.backward(ctx);
+        return std::tuple{out, dL, dX};
+      };
+      auto [out_d, dL_d, dX_d] = run_nonfinite(0);
+      auto [out_t, dL_t, dX_t] = run_nonfinite(kGemmLeftLowerTri);
+      for (int i = 0; i < n; ++i) {
+        check(out_t.data()[i], out_d.data()[i], "gemm_tri inf fwd", true);
+        check(dX_t.data()[i], dX_d.data()[i], "gemm_tri inf dX", true);
+      }
+      for (int i = 0; i < n * n; ++i)
+        check(dL_t.data()[i], dL_d.data()[i], "gemm_tri inf dL", true);
+    }
+  }
   for (int n : {1, 2, 3, 4, 7, 11, 16, 17, 31, 32, 33, 35, 36, 40, 64})
     for (int misalign : {0, 1})
       if (!unblocked_only || n <= 35) chol_in_place(n, misalign);
@@ -2135,6 +2246,56 @@ int main(int argc, char** argv) {
   qf_family(true, OP_QUAD_FORM_SYM, 2);
   std::printf("quad_form: max adj ulp=%.0f\n", g_max_qf_ulp);
   test_quad_form_sym_vector_overflow();
+  // quad_form_sym allows asymmetry up to CONSTRAINT_TOLERANCE (1e-8); verify
+  // backward preserves distinct A*b and A'*b contributions in that case.
+  {
+    using namespace stanli;
+    const Kernel& kern = *find_kernel(OP_QUAD_FORM_SYM);
+    double a[4] = {1.0, 0.0, 5e-9, 1.0};  // col-major [[1, 5e-9], [0, 1]]
+    double b[2] = {1.0, 0.0};
+    double out[1] = {0.0};
+    double b_adj[2] = {0.0, 0.0};
+    int dims[] = {2, 1};
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 2;
+    ctx.variant = 3u;  // active vector
+    ctx.in[0] = {a, 4};
+    ctx.in[1] = {b, 2};
+    ctx.in_adj[0] = {nullptr, 4};
+    ctx.in_adj[1] = {b_adj, 2};
+    ctx.out = {out, 1};
+    ctx.out_adj = 1.0;
+    kern.forward(ctx);
+    kern.backward(ctx);
+    check(b_adj[0], 2.0, "quad_form_sym near-sym dB[0]", true);
+    check(b_adj[1], 5e-9, "quad_form_sym near-sym dB[1]", true);
+  }
+  // Matrix quad_form forward must associate as (B' * A) * B so B' * (A * B)
+  // does not overflow when A * B overflows but B' * A stays unit-scale.
+  {
+    using namespace stanli;
+    const Kernel& kern = *find_kernel(OP_QUAD_FORM);
+    double a[4] = {0.0, 1e308, 1e-308,
+                   0.0};  // col-major [[0, 1e-308], [1e308, 0]]
+    double b[2] = {1e308, 1e-308};
+    double out[1] = {0.0};
+    int dims[] = {2, 1};
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.idata = dims;
+    ctx.n_idata = 2;
+    ctx.variant = 0u;  // matrix B (2 x 1)
+    ctx.in[0] = {a, 4};
+    ctx.in[1] = {b, 2};
+    ctx.out = {out, 1};
+    kern.forward(ctx);
+    const double want = stan::math::quad_form(
+        Eigen::Map<const Mat>(a, 2, 2), Eigen::Map<const Mat>(b, 2, 1))(0, 0);
+    expect_true("quad_form matrix (B'*A)*B finite", std::isfinite(out[0]));
+    check(out[0], want, "quad_form matrix (B'*A)*B association", true);
+  }
 
   test_add_diag_scalar_reverse_order();
   test_mult_lower_tri_self_transpose_pullback();

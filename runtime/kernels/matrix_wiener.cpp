@@ -172,17 +172,21 @@ void wiener4_tape_reverse(double y, double alpha, double tau, double beta,
     const double K = std::ceil(ks);
     const double tmp_expr1 = (K - 1.0) / 2.0;
     const double tmp_expr2 = std::ceil(tmp_expr1);
-    std::vector<double> ks_terms;
+    const double k_start = -std::floor(tmp_expr1);
+    int64_t n_terms = 0;
+    double k_last = k_start;
     double sum = 0;
-    for (double k = -std::floor(tmp_expr1); k <= tmp_expr2; k++) {
-      ks_terms.push_back(k);
+    for (double k = k_start; k <= tmp_expr2; k++) {
+      k_last = k;
+      ++n_terms;
       const double z = one_minus_beta + 2.0 * k;
       sum += z * std::exp(-(z * z) * 0.5 / x);
     }
     log_x_adj += -seed * 1.5;
     const double sum_adj = seed / sum;
-    for (size_t j = ks_terms.size(); j-- > 0;) {
-      const double z = one_minus_beta + 2.0 * ks_terms[j];
+    double k = k_last;
+    for (int64_t j = n_terms; j-- > 0; --k) {
+      const double z = one_minus_beta + 2.0 * k;
       const double h = -(z * z) * 0.5;
       const double ex = std::exp(h / x);
       const double z_adj = ex * sum_adj;
@@ -263,10 +267,12 @@ double wiener_run_fallback(KernelCtx& ctx, unsigned active, WienerPass pass) {
   for (int k = 0; k < 5; ++k) total += ctx.in[k].len;
   // One accumulator per element of each argument, argument-major. A
   // length-1 argument is one shared var on the tape, so one accumulator.
-  std::vector<double> sums(total, 0.0);
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* sums =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(total));
   double* base[5];
   for (int k = 0, off = 0; k < 5; off += (int)ctx.in[k].len, ++k)
-    base[k] = sums.data() + off;
+    base[k] = sums + off;
   // The density was checked above, so with n > 0 every argument has length
   // 1 or n. lp sums the observations in order; the sweep visits them last
   // to first.
@@ -334,9 +340,11 @@ bool wiener_run_double(KernelCtx& ctx, unsigned active, WienerPass pass,
   for (int k = 0; k < 5; ++k) total += ctx.in[k].len;
   // The partials pass stashes them in scratch for wiener_bwd; the seeded
   // pass must leave that stash alone.
-  std::vector<double> seeded;
-  if (pass == WienerPass::Seeded) seeded.resize(total);
-  double* sums = pass == WienerPass::Seeded ? seeded.data() : ctx.scratch;
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* sums =
+      pass == WienerPass::Seeded
+          ? scratch.arena()->alloc<double>(static_cast<size_t>(total))
+          : ctx.scratch;
   std::fill_n(sums, total, 0.0);
   double* base[5];
   for (int k = 0, off = 0; k < 5; off += (int)ctx.in[k].len, ++k)
