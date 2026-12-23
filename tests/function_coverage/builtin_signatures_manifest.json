@@ -3373,8 +3373,8 @@
     }
   ],
   "registry_name_count": 282,
-  "signature_dump_sha256": "e9d528c1e275a200679eee49cf7bd132c0b9be1574b50da891b2bf8d6cd49234",
-  "stanc_build_id": "stanc3 v2.40.0-201-gef38a6d",
+  "signature_dump_sha256": "c6de684fedd949c96fd9524ad157e9bc83ceace7227182ac22fc301da4b95ccc",
+  "stanc_build_id": "stanc3",
   "tested_case_count": 12754,
   "tested_signature_count": 7487
 }
