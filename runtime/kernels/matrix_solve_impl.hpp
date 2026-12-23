@@ -633,15 +633,12 @@ void solve_fwd(KernelCtx& ctx) {
       const bool overlap =
           dense_blas::buffers_overlap(ctx.out.data, n * k, a.data(), n * n);
       if (!overlap) {
-        if (ctx.variant & 2u) {
-          Eigen::Map<VecD> out_v(ctx.out.data, n);
-          if (out_v.data() != b.data()) out_v = CMapV(b.data(), n);
-          a.triangularView<Eigen::Lower>().solveInPlace(out_v);
-        } else {
-          MapM out(ctx.out.data, n, k);
-          if (out.data() != b.data()) out = b;
-          a.triangularView<Eigen::Lower>().solveInPlace(out);
-        }
+        // Always use the matrix MapM view rather than VecD: Eigen's vector
+        // triangular solver skips 0/0 when b[i] == 0 and a(i,i) == 0, whereas
+        // Stan Math's matrix solver produces NaN.
+        MapM out(ctx.out.data, n, k);
+        if (out.data() != b.data()) out = b;
+        a.triangularView<Eigen::Lower>().solveInPlace(out);
         return;
       }
       ScratchMark mark(ctx_scratch(ctx));
