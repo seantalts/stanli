@@ -2757,6 +2757,57 @@ static void test_zero_heap_kernels() {
                   },
                   /*bwd_only=*/true);
   }
+
+  // 9. Edge-case parity: svd_bwd preserves left-to-right d_inv scaling before
+  // multiplying by In_VVt so large finite V_adj does not overflow.
+  {
+    const Kernel* k = find_kernel(OP_SVD);
+    check(k != nullptr && k->backward != nullptr, "svd kernel registered");
+    const int idata[2] = {1, 3};
+    double a[3] = {0.919402, 1.255926, 1.255926};
+    // Packed output: U (1x1), d (1), V (3x1).
+    double out[5] = {1.0, 2.0, 0.459701, 0.627963, 0.627963};
+    double out_adj[5] = {0.0, 0.0, 1.5e308, -1.5e308, -1.5e308};
+    double a_adj[3] = {0.0, 0.0, 0.0};
+    KernelCtx ctx{};
+    ctx.eval_state = &es;
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.n_in = 1;
+    ctx.in[0] = {a, 3};
+    ctx.in_adj[0] = {a_adj, 3};
+    ctx.out = {out, 5};
+    ctx.out_adj_vec = {out_adj, 5};
+    k->backward(ctx);
+    check(std::isfinite(a_adj[0]) && std::isfinite(a_adj[1]) &&
+              std::isfinite(a_adj[2]),
+          "svd_bwd large finite V_adj stays finite with left-associated d_inv");
+  }
+
+  // 10. Edge-case parity: ARD Matern-3/2 falls back to Stan Math when x/rho
+  // overflows to Inf so diagonal matches Stan Math's NaN.
+  {
+    const Kernel* k = find_kernel(OP_GP_COV);
+    check(k != nullptr && k->forward != nullptr, "gp_cov kernel registered");
+    const int idata[2] = {1, 1};
+    double x[1] = {1e300}, sigma = 1.0, rho[1] = {1e-100}, out[1] = {0.0};
+    GpCovMode mode;
+    mode.family = kGpMatern32;
+    mode.per_dimension = true;
+    KernelCtx ctx{};
+    ctx.eval_state = &es;
+    ctx.variant = mode.byte();
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.n_in = 3;
+    ctx.in[0] = {x, 1};
+    ctx.in[1] = {&sigma, 1};
+    ctx.in[2] = {rho, 1};
+    ctx.out = {out, 1};
+    k->forward(ctx);
+    check(std::isnan(out[0]),
+          "gp_matern32_cov ARD overflowed x/rho preserves NaN diagonal");
+  }
 }
 
 int main() {

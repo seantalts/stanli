@@ -542,49 +542,54 @@ void gp_cov_fwd(KernelCtx& ctx) {
       double* x_scaled =
           scratch.arena()->alloc<double>(static_cast<size_t>(x_len));
       gp_scale_points(x_raw, N, D, rho_ptr, x_scaled);
-      const double sigma_sq = sigma * sigma;
-      const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
-      double* out = ctx.out.data;
-      for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
-      if (mode.family == kGpExpQuad) {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-          const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
-          const double v = sigma_sq * std::exp(d2 * -0.5);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else if (mode.family == kGpExponential) {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-          const double dist =
-              std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
-          const double v = sigma_sq * std::exp(-dist);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else if (mode.family == kGpMatern32) {
-        const double root_3 = std::sqrt(3.0);
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-          const double dist =
-              std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
-          const double r = root_3 * dist;
-          const double v = sigma_sq * (1.0 + r) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else {
-        const double root_5 = std::sqrt(5.0);
-        constexpr double five_thirds = 5.0 / 3.0;
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-          const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
-          const double dist = std::sqrt(d2);
-          const double r = root_5 * dist;
-          const double v =
-              sigma_sq * (1.0 + r + five_thirds * d2) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
+      bool scaled_finite = true;
+      for (int64_t k = 0; k < x_len; ++k)
+        scaled_finite = scaled_finite && std::isfinite(x_scaled[k]);
+      if (scaled_finite) {
+        const double sigma_sq = sigma * sigma;
+        const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
+        double* out = ctx.out.data;
+        for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
+        if (mode.family == kGpExpQuad) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
+            const double v = sigma_sq * std::exp(d2 * -0.5);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else if (mode.family == kGpExponential) {
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double dist =
+                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
+            const double v = sigma_sq * std::exp(-dist);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else if (mode.family == kGpMatern32) {
+          const double root_3 = std::sqrt(3.0);
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double dist =
+                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
+            const double r = root_3 * dist;
+            const double v = sigma_sq * (1.0 + r) * std::exp(-r);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        } else {
+          const double root_5 = std::sqrt(5.0);
+          constexpr double five_thirds = 5.0 / 3.0;
+          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
+            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
+            const double dist = std::sqrt(d2);
+            const double r = root_5 * dist;
+            const double v =
+                sigma_sq * (1.0 + r + five_thirds * d2) * std::exp(-r);
+            out[j * N + i] = v;
+            out[i * N + j] = v;
+          });
+        }
+        return;
       }
-      return;
     }
   }
   auto pts = gp_points(ctx);

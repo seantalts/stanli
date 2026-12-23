@@ -95,7 +95,6 @@ void svd_bwd(KernelCtx& ctx) {
   const size_t m2sz = static_cast<size_t>(m * m);
   const size_t n2sz = static_cast<size_t>(n * n);
   const size_t mksz = static_cast<size_t>(m * k);
-  const size_t nksz = static_cast<size_t>(n * k);
   const size_t mnsz = static_cast<size_t>(m * n);
   Eigen::Map<MatD> Fp(arena->alloc<double>(k2sz), k, k);
   Eigen::Map<MatD> Fm(arena->alloc<double>(k2sz), k, k);
@@ -144,11 +143,11 @@ void svd_bwd(KernelCtx& ctx) {
   tmp_mk.noalias() = (0.5 * U) * v_skew;
   Eigen::Map<MatD> v_adj(arena->alloc<double>(mnsz), m, n);
   v_adj.noalias() = tmp_mk * V.transpose();
-  Eigen::Map<MatD> tmp_kn(arena->alloc<double>(nksz), k, n);
+  Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
   tmp_mk.noalias() = U * d_inv;
-  tmp_kn.noalias() = V_adj.transpose() * In_VVt;
+  tmp_mn.noalias() = tmp_mk * V_adj.transpose();
   Eigen::Map<MatD> v_adj_2(arena->alloc<double>(mnsz), m, n);
-  v_adj_2.noalias() = tmp_mk * tmp_kn;
+  v_adj_2.noalias() = tmp_mn * In_VVt;
   v_adj += v_adj_2;
   Eigen::Map<MatD> delta(arena->alloc<double>(mnsz), m, n);
   delta.noalias() = u_adj + s_adj;
