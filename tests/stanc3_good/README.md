@@ -33,11 +33,14 @@ NaN, and an infinity only with the same infinity.
 ## Data
 
 `data.json.gz` holds frozen data for every model in stanc3's
-`test/integration/good` at `STANC3_SRC_SHA` (deps/pins.env), keyed by path
-relative to that directory:
+`test/integration/good`, keyed by path relative to that directory and stamped
+with `corpus_sha256` (the SHA-256 of the sorted `(relpath, source_sha256)`
+entries across `test/integration/good/**/*.stan`). `stanc3_sha` is recorded
+for provenance only, so bumping `STANC3_SRC_SHA` without changing any model in
+`test/integration/good` does not invalidate `data.json.gz`:
 
 ```
-{"schema": 1, "stanc3_sha": "...", "models": {"<path>": {
+{"schema": 1, "corpus_sha256": "...", "stanc3_sha": "...", "models": {"<path>": {
   "source_sha256": "...", "data": {...} | null,
   "origin": "generated" | "hand" | "none_needed",
   "attempts": N, "accepted": true | false, "note": "..."}}}
@@ -70,8 +73,13 @@ no seed; `--regenerate` redoes them. `--improve` retries the accepted
 entries that are not finite at every point and keeps a new candidate only
 if it evaluates at more points, or as many and is finite at more;
 `attempts` accumulates across such runs. `--check` (ctest
-`test_stanc3_good_data`) verifies the file covers exactly the pinned
-corpus with matching source hashes, and needs no CmdStan.
+`test_stanc3_good_data`) verifies the file covers exactly the corpus under
+`test/integration/good` with matching `corpus_sha256` and per-model source
+hashes, and needs no CmdStan. `--check-static` verifies schema, canonical JSON,
+`corpus_sha256`, accepted entries, and cross-references to `ledger.json` and
+`overrides.json` without needing `deps/stanc3-src` (run in CI `static project
+checks`). `--refresh-metadata` updates top-level `corpus_sha256` and
+`stanc3_sha` without touching any model entry.
 
 ### The generator's reference binaries
 

@@ -170,7 +170,7 @@ stanli_stancjs_expected_stamp() {
   local jsoo_version
   jsoo_version=$(_stanc_embed_package_version "$opam_switch" js_of_ocaml)
   printf '%s\n' \
-    'format=stanli-portable-stancjs-v3' \
+    'format=stanli-portable-stancjs-v4' \
     "stanc3_src_repo=$src_repo" \
     "stanc3_src_sha=$src_sha" \
     "opam_switch=$opam_switch" \
@@ -198,7 +198,7 @@ stanli_stancjs_artifact_matches() {
   fi
 
   [[ "$(_stanc_embed_stamp_value "$stamp" format)" == \
-       'stanli-portable-stancjs-v3' ]] &&
+       'stanli-portable-stancjs-v4' ]] &&
     [[ "$(_stanc_embed_stamp_value "$stamp" stanc3_src_repo)" == \
        "$src_repo" ]] &&
     [[ "$(_stanc_embed_stamp_value "$stamp" stanc3_src_sha)" == \

@@ -35,4 +35,4 @@ src/veclift/include/veclift/math_tables.hpp ... FDLIBM-derived special-function
 
 inst/js/stanc.js ... the stanc3 Stan compiler, compiled to JavaScript
     Copyright (c) Stan Developers and their Assignees. BSD 3-Clause.
-    inst/js/stanc.js.src names the stanc3 and stanli source revisions it was built from.
+    inst/js/stanc.js.src names the stanc3 source revision, producer inputs digest, and toolchain it was built from.
