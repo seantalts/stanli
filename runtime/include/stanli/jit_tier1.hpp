@@ -1,7 +1,10 @@
 // Process-once veclift-JIT Tier 1 micro-kernels for portable builds:
 //   - dot_value, dot_pullback, bulk_add_adj
-//   - block_exp, block_log, block_log1p_unchecked, block_inv_logit,
-//     block_log1p_exp, block_erfc, block_erfc_slope, block_erf,
+//   - block_exp, block_log, block_log1p_unchecked, block_log1m_unchecked,
+//     block_expm1, block_tanh, block_tanh_slope, block_sinh, block_cosh,
+//     block_pow, block_inv_logit, block_log1p_exp, block_logit, block_phi,
+//     block_sin, block_cos, block_cos_slope, block_tan, block_atan, block_asin,
+//     block_acos, block_atan2, block_erfc, block_erfc_slope, block_erf,
 //     block_erf_slope, block_lgamma, block_digamma, block_lbeta
 //
 // Zero AOT SIMD bloat, zero -m compiler flags, zero Stan Math / Eigen / Boost
@@ -67,8 +70,25 @@ struct Kernels {
   BlockUnaryFn block_exp = nullptr;
   BlockUnaryFn block_log = nullptr;
   BlockUnaryFn block_log1p_unchecked = nullptr;
+  BlockUnaryFn block_log1m_unchecked = nullptr;
+  BlockUnaryFn block_expm1 = nullptr;
+  BlockUnaryFn block_tanh = nullptr;
+  BlockUnaryFn block_tanh_slope = nullptr;
+  BlockUnaryFn block_sinh = nullptr;
+  BlockUnaryFn block_cosh = nullptr;
+  BlockBinaryFn block_pow = nullptr;
   BlockUnaryFallbackFn block_inv_logit = nullptr;
   BlockUnaryFallbackFn block_log1p_exp = nullptr;
+  BlockUnaryFn block_logit = nullptr;
+  BlockUnaryFn block_phi = nullptr;
+  BlockUnaryFn block_sin = nullptr;
+  BlockUnaryFn block_cos = nullptr;
+  BlockUnaryFn block_cos_slope = nullptr;
+  BlockUnaryFn block_tan = nullptr;
+  BlockUnaryFn block_atan = nullptr;
+  BlockUnaryFn block_asin = nullptr;
+  BlockUnaryFn block_acos = nullptr;
+  BlockBinaryFn block_atan2 = nullptr;
   BlockUnaryFn block_erfc = nullptr;
   BlockUnaryFn block_erfc_slope = nullptr;
   BlockUnaryFn block_erf = nullptr;

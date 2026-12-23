@@ -704,10 +704,19 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.y = out(0);
         I.aux = x.aux;
         I.lane = reinterpret_cast<void (*)()>(blk::kUnaryLoops[(size_t)u]);
-        if (!pure)
-          if (const auto* info = find_block_callout(OpKind::Unary, x.sub);
+        if (!pure) {
+          if (u == UnaryOp::Table &&
+              (x.aux == OP_PHI || x.aux == OP_INV_PHI)) {
+            Instr chk{};
+            chk.k = K::RejectNonFinite;
+            chk.a = I.a;
+            chk.flag = x.aux == OP_PHI ? 0 : 2;
+            p.code.push_back(chk);
+          }
+          if (const auto* info = find_block_callout(OpKind::Unary, x.sub, x.aux);
               info && (!info->for_block_req_aux0 || x.aux == 0))
             I.callout = callout_of(info);
+        }
         break;
       }
       case OpKind::Binary:
@@ -723,6 +732,20 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         break;
       case OpKind::Ternary:
         if ((TernaryOp)x.sub == TernaryOp::LogMix) {
+          if (!pure) {
+            Instr chk_th{};
+            chk_th.k = K::RejectNonFinite;
+            chk_th.a = operand(in(0));
+            chk_th.flag = 2;  // theta outside [0, 1] or NaN replays scalar
+            p.code.push_back(chk_th);
+            for (int k = 1; k <= 2; ++k) {
+              Instr chk{};
+              chk.k = K::RejectNonFinite;
+              chk.a = operand(in(k));
+              chk.flag = 0;  // NaN log-density replays scalar
+              p.code.push_back(chk);
+            }
+          }
           I.k = K::LogMix;
           I.a = operand(in(0));
           I.b = operand(in(1));
@@ -901,7 +924,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.lane =
                 reinterpret_cast<void (*)()>(blk::kUnaryPbLoops[(size_t)u]);
             if (const auto* info =
-                    find_block_callout(OpKind::Unary, (uint16_t)u);
+                    find_block_callout(OpKind::Unary, (uint16_t)u, I.aux);
                 info && info->adj_slope_fn_id >= 0)
               I.callout = stanli_jit_default_fns()[info->adj_slope_fn_id];
             break;
@@ -2265,9 +2288,11 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
       case K::RejectNonFinite: {
         const double* __restrict a = tile(I.a);
         bool hit = false;
-        if (I.flag)
+        if (I.flag == 1)
           for (int64_t l = 0; l < n; ++l)
             hit |= !(std::fabs(a[l]) < std::numeric_limits<double>::infinity());
+        else if (I.flag == 2)
+          for (int64_t l = 0; l < n; ++l) hit |= !(a[l] >= 0.0 && a[l] <= 1.0);
         else
           for (int64_t l = 0; l < n; ++l) hit |= a[l] != a[l];
         if (hit) return false;

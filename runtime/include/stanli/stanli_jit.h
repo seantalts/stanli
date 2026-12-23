@@ -155,7 +155,15 @@ typedef struct stanli_jit_jacobian_io {
   X(BLOCK_MULTIPLY_LOG, jit_block_multiply_log, block_multiply_log, Binary,    \
     MultiplyLog, 2, stanli_jit_block_binary_fn, 0, 0, -1, 0)                   \
   X(BLOCK_LOG_MIX, jit_block_log_mix, block_log_mix, Ternary, LogMix, 3,       \
-    stanli_jit_block_ternary_fn, 0, 0, -1, 0)
+    stanli_jit_block_ternary_fn, 0, 0, -1, 0)                                  \
+  X(BLOCK_LOGIT, jit_block_logit, block_logit, Unary, Logit, 1,                \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_HYPOT, jit_block_hypot, block_hypot, Binary, Hypot, 2,               \
+    stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
+  X(BLOCK_PHI, jit_block_phi, block_phi, Unary, Table, 1,                      \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
+  X(BLOCK_INV_PHI, jit_block_inv_phi, block_inv_phi, Unary, Table, 1,          \
+    stanli_jit_block_unary_fn, 0, 1, -1, 0)
 
 typedef enum stanli_jit_fn_id {
 #define STANLI_JIT_FN_ENUM_ENTRY(suffix, ...) STANLI_JIT_FN_##suffix,

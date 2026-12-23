@@ -79,6 +79,23 @@ constexpr bool kAotHasFma = false;
 double cold_exp(double x) noexcept { return std::exp(x); }
 double cold_log(double x) noexcept { return std::log(x); }
 double cold_log1p(double x) noexcept { return std::log1p(x); }
+double cold_log1m(double x) noexcept { return std::log1p(-x); }
+double cold_expm1(double x) noexcept { return std::expm1(x); }
+double cold_sinh(double x) noexcept { return std::sinh(x); }
+double cold_cosh(double x) noexcept { return std::cosh(x); }
+double cold_tanh_slope(double x) noexcept {
+  const double ch = std::cosh(x);
+  return 1.0 / (ch * ch);
+}
+double cold_pow(double a, double b) noexcept { return std::pow(a, b); }
+double cold_logit(double x) noexcept { return std::log(x / (1.0 - x)); }
+double cold_sin(double x) noexcept { return std::sin(x); }
+double cold_cos(double x) noexcept { return std::cos(x); }
+double cold_cos_slope(double x) noexcept { return -std::sin(x); }
+double cold_tan(double x) noexcept { return std::tan(x); }
+double cold_asin(double x) noexcept { return std::asin(x); }
+double cold_acos(double x) noexcept { return std::acos(x); }
+double cold_atan2(double y, double x) noexcept { return std::atan2(y, x); }
 double cold_lgamma(double x) noexcept { return std::lgamma(x); }
 double cold_digamma(double x) noexcept { return bm::digamma_scalar(x); }
 double cold_lbeta(double a, double b) noexcept {
@@ -160,6 +177,40 @@ struct VecKit {
   Value exp_tab_dd_v(Value hi, Value lo, int bias) {
     return mj::math::MathEmitter::vec(b, W, use_fma)
         .exp_tab_dd(hi, lo, bias, kConstTag);
+  }
+  Value exp_tab_v(Value x) {
+    return mj::math::MathEmitter::vec(b, W, use_fma).exp_tab(x, kConstTag);
+  }
+  void exp_tab_parts_v(Value x, Value& out_s, Value& out_p) {
+    const Value tab_ptr = b.ci64(
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)));
+    mj::math::MathEmitter::vec(b, W, use_fma)
+        .exp_tab_parts(x, tab_ptr, kConstTag, out_s, out_p);
+  }
+  struct DdV {
+    Value hi, lo;
+  };
+  DdV quick_two_sum_v(Value a, Value c) {
+    const Value s = b.add(a, c);
+    return {s, b.sub(c, b.sub(s, a))};
+  }
+  DdV two_sum_v(Value a, Value c) {
+    const Value s = b.add(a, c);
+    const Value v = b.sub(s, a);
+    return {s, b.add(b.sub(a, b.sub(s, v)), b.sub(c, v))};
+  }
+  DdV two_prod_v(Value a, Value c) {
+    const Value p = b.mul(a, c);
+    return {p, two_prod_err_v(a, c, p)};
+  }
+  DdV two_prod_ci_v(Value r, Value ci) {
+    const Value p = b.mul(r, ci);
+    if (use_fma) return {p, b.fma(r, ci, b.neg(p))};
+    const Value ksplit = vf(134217729.0);
+    const Value cr = b.mul(ksplit, r);
+    const Value rh = b.sub(cr, b.sub(cr, r));
+    const Value rl = b.sub(r, rh);
+    return {p, b.add(b.sub(b.mul(rh, ci), p), b.mul(rl, ci))};
   }
   Value unfused_madd(Value a, Value c, Value d) {
     return b.add(b.mul(a, c), d);
@@ -1089,73 +1140,259 @@ bool build_block_lgamma(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 // ===========================================================================
-// erfc_slope, erf_slope, erf, digamma, lbeta (mirroring block_math_special.hpp)
+// VecliftOps policy wrapping VecKit for shared block_math_formulas.hpp
 // ===========================================================================
 
-Value emit_erfc_slope_v(VecKit& vk, Value xv) {
+struct VecliftOps {
+  using F = Value;
+  using I = Value;
+  using M = Value;
+  // Runtime FMA flag lives in vk.use_fma; two_prod_err/two_prod_ci use vk
+  // directly (kUseFma = true compiles Madd branch when vk.use_fma is true —
+  // specialized via template parameter below).
+  VecKit& vk;
+  bool use_fma;
+  static constexpr bool kUseFma = bm::kBlockMathUseFma;
+
+  VecliftOps(VecKit& v) : vk(v), use_fma(v.use_fma) {}
+
+  Value f(double v) { return vk.vf(v); }
+  Value i(int64_t v) { return vk.vi(v); }
+  Value add(Value a, Value c) { return vk.b.add(a, c); }
+  Value sub(Value a, Value c) { return vk.b.sub(a, c); }
+  Value mul(Value a, Value c) { return vk.b.mul(a, c); }
+  Value div(Value a, Value c) { return vk.b.div(a, c); }
+  Value neg(Value a) { return vk.b.neg(a); }
+  Value abs(Value a) { return vk.b.abs(a); }
+  Value sqrt(Value a) { return vk.b.sqrt(a); }
+  Value madd(Value a, Value c, Value d) { return vk.madd(a, c, d); }
+  Value unfused_madd(Value a, Value c, Value d) {
+    return vk.unfused_madd(a, c, d);
+  }
+  Value add_i(Value a, Value c) { return vk.b.add(a, c); }
+  Value sub_i(Value a, Value c) { return vk.b.sub(a, c); }
+  Value band(Value a, Value c) { return vk.b.band(a, c); }
+  Value bor(Value a, Value c) { return vk.b.bor(a, c); }
+  Value shl(Value a, int s) { return vk.b.shl(a, vk.b.ci64(s)); }
+  Value lshr(Value a, int s) { return vk.b.lshr(a, vk.b.ci64(s)); }
+  Value band_m(Value a, Value c) { return vk.b.band(a, c); }
+  Value lnot(Value m) { return vk.not_m(m); }
+  Value cmp_lt(Value a, Value c) { return vk.b.cmp(Cond::Lt, a, c); }
+  Value cmp_le(Value a, Value c) { return vk.b.cmp(Cond::Le, a, c); }
+  Value cmp_gt(Value a, Value c) { return vk.b.cmp(Cond::Gt, a, c); }
+  Value cmp_ge(Value a, Value c) { return vk.b.cmp(Cond::Ge, a, c); }
+  Value cmp_eq(Value a, Value c) { return vk.b.cmp(Cond::Eq, a, c); }
+  Value cmp_ne_i(Value a, Value c) {
+    return vk.b.cmp(Cond::Ne, vk.b.bitcast(a, Type::F64V),
+                    vk.b.bitcast(c, Type::F64V));
+  }
+  Value sel(Value m, Value a, Value c) { return vk.b.vselect(m, a, c); }
+  Value copysign(Value mag, Value sgn) { return vk.copysign_v(mag, sgn); }
+  Value f_to_i(Value x) { return vk.b.bitcast(x, Type::I64V); }
+  Value i_to_f(Value x) { return vk.b.bitcast(x, Type::F64V); }
+  Value i64_to_f64(Value x) {
+    Value out = vk.vf(0.0);
+    for (int l = 0; l < vk.W; ++l) {
+      const Value v = vk.b.i64_to_f64(vk.b.extract(x, l));
+      out = (l == 0) ? vk.b.splat(v) : vk.b.insert(out, v, l);
+    }
+    return out;
+  }
+  Value log_normal(Value x) { return vk.log_normal_v(x); }
+  Value log1p_unit(Value u) { return vk.log1p_unit_v(u); }
+  Value log1p_tiny(Value x) {
+    return mj::math::MathEmitter::vec(vk.b, vk.W, vk.use_fma).log1p_tiny(x);
+  }
+  Value lgamma_small(Value x) { return vk.lgamma_small_v(x); }
+  Value lgamma_mid(Value x) { return vk.lgamma_mid_v(x); }
+  Value lgamma_big(Value x) { return vk.lgamma_big_v(x); }
+  Value exp_tab(Value x) { return vk.exp_tab_v(x); }
+  void exp_tab_parts(Value x, Value& s, Value& p) {
+    vk.exp_tab_parts_v(x, s, p);
+  }
+  template <int Bias>
+  Value exp_tab_dd(Value hi, Value lo) {
+    return vk.exp_tab_dd_v(hi, lo, Bias);
+  }
+  void log_tab_lookup(Value idx, Value& inv_c, Value& log_hi, Value& log_lo) {
+    auto& b = vk.b;
+    const Value off = b.shl(b.add(idx, b.shl(idx, b.ci64(1))), b.ci64(3));
+    const Value tab_ptr = b.ci64(static_cast<int64_t>(
+        reinterpret_cast<uintptr_t>(mj::math_tables::kLogTab)));
+    inv_c = vk.vf(0.0);
+    log_hi = vk.vf(0.0);
+    log_lo = vk.vf(0.0);
+    for (int l = 0; l < vk.W; ++l) {
+      const Value entry = b.add(tab_ptr, b.extract(off, l));
+      const Value ic_l = b.load(Type::F64, entry, 0, kConstTag);
+      const Value lh_l = b.load(Type::F64, entry, 8, kConstTag);
+      const Value ll_l = b.load(Type::F64, entry, 16, kConstTag);
+      if (l == 0) {
+        inv_c = b.splat(ic_l);
+        log_hi = b.splat(lh_l);
+        log_lo = b.splat(ll_l);
+      } else {
+        inv_c = b.insert(inv_c, ic_l, l);
+        log_hi = b.insert(log_hi, lh_l, l);
+        log_lo = b.insert(log_lo, ll_l, l);
+      }
+    }
+  }
+};
+
+// Shared Tier-1 kernel builders parameterized by formulas::*
+
+template <typename OkFn, typename FastFn>
+void emit_scalar_tail_libm2(VecKit& vk, Value out, Value it, Value as, Value bs,
+                            OkFn ok_fn, FastFn fast_fn, const void* cold_fn) {
   auto& b = vk.b;
-  const Value a0 = b.abs(xv);
-  const Value clamp = vk.vf(bm::kErfcClamp);
-  const Value big = vk.not_m(b.cmp(Cond::Le, a0, clamp));
-  const Value a = b.vselect(big, clamp, a0);
-  const Value hi = b.mul(a, a);
-  const Value lo = vk.two_prod_err_v(a, a, hi);
-  const Value e = vk.exp_tab_dd_v(b.neg(hi), b.neg(lo), bm::kErfcExpBias);
-  const Value y = b.mul(b.mul(vk.vf(-bm::kTwoOverSqrtPi), e),
-                        vk.vf(bm::kErfcExpUnscale));
-  const Value big_val = b.vselect(b.cmp(Cond::Eq, xv, xv), vk.vf(-0.0), xv);
-  return b.vselect(big, big_val, y);
+  const Value ok = ok_fn(b, as, bs);
+  const Block fast = b.block();
+  const Block cold = b.block();
+  const Block cont = b.block({Type::F64});
+  b.set_cold(cold);
+  b.br_cond(ok, fast, {}, cold, {});
+  b.set_block(fast);
+  b.br(cont, {fast_fn(vk, as, bs)});
+  b.set_block(cold);
+  b.br(cont, {b.call(cold_fn, kSigLibmBinary, {as, bs}, /*nomem=*/true)});
+  b.set_block(cont);
+  b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
 }
 
-bool build_block_erfc_slope(const Target& target, mj::OwnedExecMem& mem) {
+template <typename FastVecFn>
+bool build_block_unary_total(const Target& target, mj::OwnedExecMem& mem,
+                             bool fma, FastVecFn fast_vec_fn) {
+  return build_block_unary(
+      target, mem, fma,
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        vk.b.store_idx(fast_vec_fn(vk, xv), out, i, 3, kOutTag);
+      },
+      [=](VecKit& vk, Value out, Value it, Value xs) {
+        vk.b.store_idx(vk.b.extract(fast_vec_fn(vk, vk.b.splat(xs)), 0), out,
+                       it, 3, kOutTag);
+      });
+}
+
+template <typename OkFn, typename FastVecFn>
+bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
+                              bool fma, OkFn ok_fn, FastVecFn fast_vec_fn,
+                              const void* cold_fn) {
+  return build_block_unary(
+      target, mem, fma,
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        const Value ok = ok_fn(b, xv, /*is_vec=*/true);
+        const Value xs = b.vselect(ok, xv, vk.vf(0.0));
+        b.store_idx(fast_vec_fn(vk, xs), out, i, 3, kOutTag);
+        emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
+      },
+      [=](VecKit& vk, Value out, Value it, Value xs) {
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [=](Builder& b, Value x) { return ok_fn(b, x, /*is_vec=*/false); },
+            [=](VecKit& v, Value x) {
+              return v.b.extract(fast_vec_fn(v, v.b.splat(x)), 0);
+            },
+            cold_fn);
+      });
+}
+
+template <typename TinyFn, typename TabFn>
+bool build_block_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
+                           TinyFn tiny_fn, TabFn tab_fn, const void* cold_fn) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](VecKit& vk, Value out, Value i, Value xv) {
-        vk.b.store_idx(emit_erfc_slope_v(vk, xv), out, i, 3, kOutTag);
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        const Value a = b.abs(xv);
+        const Value ok = b.cmp(Cond::Le, a, vk.vf(bm::kExpTabMaxAbs));
+        const Value is_tiny = b.cmp(Cond::Lt, a, vk.vf(bm::kExpm1TinyMax));
+        const Value is_mid = b.band(ok, vk.not_m(is_tiny));
+
+        const Block all_mid = b.block();
+        const Block not_all_mid = b.block();
+        const Block all_tiny = b.block();
+        const Block mix = b.block();
+        const Block do_mid = b.block();
+        const Block after_mid = b.block({Type::F64V});
+        const Block do_tiny = b.block();
+        const Block after_tiny = b.block({Type::F64V});
+        const Block cont = b.block();
+
+        b.br_cond(b.all(is_mid), all_mid, {}, not_all_mid, {});
+        b.set_block(all_mid);
+        b.store_idx(tab_fn(vk, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(not_all_mid);
+        b.br_cond(b.all(is_tiny), all_tiny, {}, mix, {});
+        b.set_block(all_tiny);
+        b.store_idx(tiny_fn(vk, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(mix);
+        b.br_cond(b.any(is_mid), do_mid, {}, after_mid, {vk.vf(0.0)});
+        b.set_block(do_mid);
+        b.br(after_mid, {tab_fn(vk, b.vselect(ok, xv, vk.vf(0.0)))});
+
+        b.set_block(after_mid);
+        const Value y0 = b.param(after_mid, 0);
+        b.br_cond(b.any(is_tiny), do_tiny, {}, after_tiny, {y0});
+        b.set_block(do_tiny);
+        const Value xt = b.vselect(is_tiny, xv, vk.vf(0.0));
+        b.br(after_tiny, {b.vselect(is_tiny, tiny_fn(vk, xt), y0)});
+
+        b.set_block(after_tiny);
+        b.store_idx(b.param(after_tiny, 0), out, i, 3, kOutTag);
+        emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
+        b.br(cont);
+
+        b.set_block(cont);
       },
-      [](VecKit& vk, Value out, Value it, Value xs) {
-        const Value y = vk.b.extract(emit_erfc_slope_v(vk, vk.b.splat(xs)), 0);
-        vk.b.store_idx(y, out, it, 3, kOutTag);
+      [=](VecKit& vk, Value out, Value it, Value xs) {
+        auto& b = vk.b;
+        const Value a = b.abs(xs);
+        const Value ok = b.cmp(Cond::Le, a, b.cf64(bm::kExpTabMaxAbs));
+        const Block fast = b.block();
+        const Block tiny = b.block();
+        const Block mid = b.block();
+        const Block cold = b.block();
+        const Block cont = b.block({Type::F64});
+        b.set_cold(cold);
+        b.br_cond(ok, fast, {}, cold, {});
+        b.set_block(fast);
+        b.br_cond(b.cmp(Cond::Lt, a, b.cf64(bm::kExpm1TinyMax)), tiny, {}, mid,
+                  {});
+        b.set_block(tiny);
+        b.br(cont, {b.extract(tiny_fn(vk, b.splat(xs)), 0)});
+        b.set_block(mid);
+        b.br(cont, {b.extract(tab_fn(vk, b.splat(xs)), 0)});
+        b.set_block(cold);
+        b.br(cont, {b.call(cold_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+        b.set_block(cont);
+        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+      });
+}
+
+// ===========================================================================
+// erfc_slope, erf_slope, erf, digamma, lbeta (via shared block_math_formulas)
+// ===========================================================================
+
+bool build_block_erfc_slope(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_total(
+      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
+        VecliftOps o(vk);
+        return bm::formulas::erfc_slope(o, xv);
       });
 }
 
 bool build_block_erf_slope(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary(
-      target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](VecKit& vk, Value out, Value i, Value xv) {
-        vk.b.store_idx(vk.b.neg(emit_erfc_slope_v(vk, xv)), out, i, 3, kOutTag);
-      },
-      [](VecKit& vk, Value out, Value it, Value xs) {
-        const Value y =
-            vk.b.neg(vk.b.extract(emit_erfc_slope_v(vk, vk.b.splat(xs)), 0));
-        vk.b.store_idx(y, out, it, 3, kOutTag);
+  return build_block_unary_total(
+      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
+        VecliftOps o(vk);
+        return bm::formulas::erf_slope(o, xv);
       });
-}
-
-Value emit_erf_near_v(VecKit& vk, Value x) {
-  auto& b = vk.b;
-  const Value x2 = b.mul(x, x);
-  const Value x4 = b.mul(x2, x2);
-  const Value x8 = b.mul(x4, x4);
-  const Value p12 = vk.madd(x2, vk.vf(bm::kErfC2), vk.vf(bm::kErfC1));
-  const Value p34 = vk.madd(x2, vk.vf(bm::kErfC4), vk.vf(bm::kErfC3));
-  const Value p56 = vk.madd(x2, vk.vf(bm::kErfC6), vk.vf(bm::kErfC5));
-  const Value p78 = vk.madd(x2, vk.vf(bm::kErfC8), vk.vf(bm::kErfC7));
-  const Value p910 = vk.madd(x2, vk.vf(bm::kErfC10), vk.vf(bm::kErfC9));
-  const Value p1112 = vk.madd(x2, vk.vf(bm::kErfC12), vk.vf(bm::kErfC11));
-  const Value q14 = vk.madd(x4, p34, p12);
-  const Value q58 = vk.madd(x4, p78, p56);
-  const Value q912 = vk.madd(x4, p1112, p910);
-  const Value p = vk.madd(x8, vk.madd(x8, vk.vf(bm::kErfC13), q912), q58);
-  const Value q = vk.madd(x8, p, q14);
-  const Value k_hi = vk.vf(bm::kTwoOverSqrtPiHi);
-  const Value p0_hi = b.mul(x, k_hi);
-  const Value p0_lo = vk.two_prod_err_v(x, k_hi, p0_hi);
-  const Value r = b.add(
-      p0_hi,
-      b.add(p0_lo, vk.madd(b.mul(x, x2), q, b.mul(x, vk.vf(bm::kTwoOverSqrtPiLo)))));
-  return b.vselect(b.cmp(Cond::Lt, b.abs(x), vk.vf(bm::kTrigNearZeroMax)),
-                   p0_hi, r);
 }
 
 bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
@@ -1163,6 +1400,7 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
+        VecliftOps o(vk);
         const Value a = b.abs(xv);
         const Value is_near = b.cmp(Cond::Lt, a, vk.vf(bm::kErfNearMax));
         const Value is_mid = b.band(b.cmp(Cond::Ge, a, vk.vf(bm::kErfNearMax)),
@@ -1180,14 +1418,12 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         const Block cont = b.block();
 
         b.br_cond(b.all(is_near), all_near, {}, not_all_near, {});
-
         b.set_block(all_near);
-        b.store_idx(emit_erf_near_v(vk, xv), out, i, 3, kOutTag);
+        b.store_idx(bm::formulas::erf_near(o, xv), out, i, 3, kOutTag);
         b.br(cont);
 
         b.set_block(not_all_near);
         b.br_cond(b.all(is_mid), all_mid, {}, mix, {});
-
         b.set_block(all_mid);
         b.store_idx(vk.copysign_v(b.sub(one, vk.erfc_far_v(a)), xv), out, i, 3,
                     kOutTag);
@@ -1197,15 +1433,14 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         const Value far_v =
             b.vselect(b.cmp(Cond::Eq, a, a), vk.copysign_v(one, xv), xv);
         b.br_cond(b.any(is_near), do_near, {}, after_near, {far_v});
-
         b.set_block(do_near);
         const Value xn = b.vselect(is_near, xv, vk.vf(0.0));
-        b.br(after_near, {b.vselect(is_near, emit_erf_near_v(vk, xn), far_v)});
+        b.br(after_near,
+             {b.vselect(is_near, bm::formulas::erf_near(o, xn), far_v)});
 
         b.set_block(after_near);
         const Value y0 = b.param(after_near, 0);
         b.br_cond(b.any(is_mid), do_mid, {}, after_mid, {y0});
-
         b.set_block(do_mid);
         const Value am = b.vselect(is_mid, a, vk.vf(2.0));
         const Value ym = vk.copysign_v(b.sub(one, vk.erfc_far_v(am)), xv);
@@ -1219,6 +1454,7 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
         auto& b = vk.b;
+        VecliftOps o(vk);
         const Value a = b.abs(xs);
         const Value xv = b.splat(xs);
         const Block near_b = b.block();
@@ -1230,8 +1466,7 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         b.br_cond(b.cmp(Cond::Lt, a, b.cf64(bm::kErfNearMax)), near_b, {},
                   not_near, {});
         b.set_block(near_b);
-        b.br(cont, {b.extract(emit_erf_near_v(vk, xv), 0)});
-
+        b.br(cont, {b.extract(bm::formulas::erf_near(o, xv), 0)});
         b.set_block(not_near);
         b.br_cond(b.cmp(Cond::Lt, a, b.cf64(bm::kErfOneMax)), mid_b, {}, far_b,
                   {});
@@ -1240,136 +1475,14 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
                                                   vk.erfc_far_v(b.abs(xv))),
                                             xv),
                               0)});
-
         b.set_block(far_b);
         const Value fv =
             b.select(b.cmp(Cond::Eq, a, a),
                      b.extract(vk.copysign_v(vk.vf(1.0), xv), 0), xs);
         b.br(cont, {fv});
-
         b.set_block(cont);
         b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
       });
-}
-
-// Mirrors block_math::log_normal_dd (unfused operations, matching
-// block_math_prim.hpp:539-556).
-void emit_log_normal_dd_v(VecKit& vk, Value x, Value& out_hi, Value& out_lo) {
-  auto& b = vk.b;
-  const Value shift = vk.vf(bm::kRoundShift);
-  const Value shift_bits =
-      vk.vi(static_cast<int64_t>(veclift::math_tables::kRoundShiftBits));
-  const Value ix = b.bitcast(x, Type::I64V);
-  const Value k = b.sub(
-      b.lshr(b.add(ix, vk.vi(static_cast<int64_t>(
-                           veclift::math_tables::kLogMagic))),
-             b.ci64(52)),
-      vk.vi(1023));
-  const Value m = b.bitcast(b.sub(ix, b.shl(k, b.ci64(52))), Type::F64V);
-  const Value f = b.sub(m, vk.vf(1.0));
-  const Value s = b.div(f, b.add(vk.vf(2.0), f));
-  const Value z = b.mul(s, s);
-  const Value w = b.mul(z, z);
-  const Value t1 = b.mul(
-      w, vk.unfused_madd(w, vk.unfused_madd(w, vk.vf(veclift::math_tables::kLog1pLp6),
-                                            vk.vf(veclift::math_tables::kLog1pLp4)),
-                         vk.vf(veclift::math_tables::kLog1pLp2)));
-  const Value t2 = b.mul(
-      z, vk.unfused_madd(
-             w,
-             vk.unfused_madd(
-                 w,
-                 vk.unfused_madd(w, vk.vf(veclift::math_tables::kLog1pLp7),
-                                 vk.vf(veclift::math_tables::kLog1pLp5)),
-                 vk.vf(veclift::math_tables::kLog1pLp3)),
-             vk.vf(veclift::math_tables::kLog1pLp1)));
-  const Value R = b.add(t2, t1);
-  const Value hfsq = b.mul(b.mul(vk.vf(0.5), f), f);
-  const Value dk =
-      b.sub(b.bitcast(b.add(shift_bits, k), Type::F64V), shift);
-  out_hi = b.mul(dk, vk.vf(veclift::math_tables::kLn2Hi));
-  out_lo = b.sub(
-      f, b.sub(hfsq, b.add(b.mul(s, b.add(hfsq, R)),
-                           b.mul(dk, vk.vf(veclift::math_tables::kLn2Lo)))));
-}
-
-Value emit_digamma_small_v(VecKit& vk, Value x) {
-  auto& b = vk.b;
-  const Value one = vk.vf(1.0);
-  const Value lt1 = b.cmp(Cond::Lt, x, one);
-  const Value y = b.vselect(lt1, b.add(x, one), x);
-  const Value shift = b.vselect(lt1, b.div(vk.vf(-1.0), x), vk.vf(0.0));
-  const Value t =
-      b.sub(b.sub(y, vk.vf(bm::kDigammaRootHi)), vk.vf(bm::kDigammaRootLo));
-  const Value p = vk.madd(
-      t,
-      vk.madd(
-          t,
-          vk.madd(t,
-                  vk.madd(t,
-                          vk.madd(t, vk.vf(bm::kDigammaSmallN[5]),
-                                  vk.vf(bm::kDigammaSmallN[4])),
-                          vk.vf(bm::kDigammaSmallN[3])),
-                  vk.vf(bm::kDigammaSmallN[2])),
-          vk.vf(bm::kDigammaSmallN[1])),
-      vk.vf(bm::kDigammaSmallN[0]));
-  const Value q = vk.madd(
-      t,
-      vk.madd(
-          t,
-          vk.madd(t,
-                  vk.madd(t,
-                          vk.madd(t, vk.vf(bm::kDigammaSmallD[4]),
-                                  vk.vf(bm::kDigammaSmallD[3])),
-                          vk.vf(bm::kDigammaSmallD[2])),
-                  vk.vf(bm::kDigammaSmallD[1])),
-          vk.vf(bm::kDigammaSmallD[0])),
-      one);
-  const Value val = b.add(vk.vf(bm::kDigammaSmallC0Hi),
-                          b.add(vk.vf(bm::kDigammaSmallC0Lo),
-                                b.mul(t, b.div(p, q))));
-  return b.add(shift, b.mul(t, val));
-}
-
-Value emit_digamma_big_v(VecKit& vk, Value x) {
-  auto& b = vk.b;
-  Value hi, lo;
-  emit_log_normal_dd_v(vk, x, hi, lo);
-  const Value inv_x = b.div(vk.vf(1.0), x);
-  const Value z = b.mul(inv_x, inv_x);
-  const Value p = vk.madd(
-      z,
-      vk.madd(
-          z,
-          vk.madd(
-              z,
-              vk.madd(z,
-                      vk.madd(z,
-                              vk.madd(z, vk.vf(bm::kDigammaBigN[6]),
-                                      vk.vf(bm::kDigammaBigN[5])),
-                              vk.vf(bm::kDigammaBigN[4])),
-                      vk.vf(bm::kDigammaBigN[3])),
-              vk.vf(bm::kDigammaBigN[2])),
-          vk.vf(bm::kDigammaBigN[1])),
-      vk.vf(bm::kDigammaBigN[0]));
-  const Value q = vk.madd(
-      z,
-      vk.madd(
-          z,
-          vk.madd(
-              z,
-              vk.madd(z,
-                      vk.madd(z,
-                              vk.madd(z, vk.vf(bm::kDigammaBigD[5]),
-                                      vk.vf(bm::kDigammaBigD[4])),
-                              vk.vf(bm::kDigammaBigD[3])),
-                      vk.vf(bm::kDigammaBigD[2])),
-              vk.vf(bm::kDigammaBigD[1])),
-          vk.vf(bm::kDigammaBigD[0])),
-      vk.vf(1.0));
-  const Value corr = b.sub(b.neg(b.mul(vk.vf(0.5), inv_x)),
-                           b.mul(z, b.div(p, q)));
-  return b.add(hi, b.add(lo, corr));
 }
 
 bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
@@ -1378,6 +1491,7 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value xv) {
         auto& b = vk.b;
+        VecliftOps o(vk);
         const Value pos_fin = b.band(b.cmp(Cond::Gt, xv, vk.vf(0.0)),
                                      b.cmp(Cond::Lt, xv, vk.vf(kInf)));
         const Value is_small = b.band(pos_fin, b.cmp(Cond::Lt, xv, vk.vf(2.0)));
@@ -1390,15 +1504,16 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
 
         b.br_cond(b.any(is_small), do_small, {}, after_small, {vk.vf(0.0)});
         b.set_block(do_small);
-        const Value xs = b.vselect(is_small, xv, vk.vf(1.5));
-        b.br(after_small, {emit_digamma_small_v(vk, xs)});
+        b.br(after_small, {bm::formulas::digamma_small(
+                               o, b.vselect(is_small, xv, vk.vf(1.5)))});
 
         b.set_block(after_small);
         const Value y0 = b.param(after_small, 0);
         b.br_cond(b.any(is_big), do_big, {}, after_big, {y0});
         b.set_block(do_big);
-        const Value xb = b.vselect(is_big, xv, vk.vf(4.0));
-        b.br(after_big, {b.vselect(is_big, emit_digamma_big_v(vk, xb), y0)});
+        const Value yb =
+            bm::formulas::digamma_big(o, b.vselect(is_big, xv, vk.vf(4.0)));
+        b.br(after_big, {b.vselect(is_big, yb, y0)});
 
         b.set_block(after_big);
         b.store_idx(b.param(after_big, 0), out, i, 3, kOutTag);
@@ -1407,6 +1522,7 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
         auto& b = vk.b;
+        VecliftOps o(vk);
         const Value pos_fin = b.band(b.cmp(Cond::Gt, xs, b.cf64(0.0)),
                                      b.cmp(Cond::Lt, xs, b.cf64(kInf)));
         const Block fast = b.block();
@@ -1419,9 +1535,9 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
         b.set_block(fast);
         b.br_cond(b.cmp(Cond::Lt, xs, b.cf64(2.0)), sm, {}, bg, {});
         b.set_block(sm);
-        b.br(cont, {b.extract(emit_digamma_small_v(vk, b.splat(xs)), 0)});
+        b.br(cont, {b.extract(bm::formulas::digamma_small(o, b.splat(xs)), 0)});
         b.set_block(bg);
-        b.br(cont, {b.extract(emit_digamma_big_v(vk, b.splat(xs)), 0)});
+        b.br(cont, {b.extract(bm::formulas::digamma_big(o, b.splat(xs)), 0)});
         b.set_block(cold);
         b.br(cont, {b.call(reinterpret_cast<const void*>(&cold_digamma),
                            kSigLibmUnary, {xs}, /*nomem=*/true)});
@@ -1430,61 +1546,13 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
       });
 }
 
-Value emit_lbeta_stirling_diff_v(VecKit& vk, Value x) {
-  auto& b = vk.b;
-  const Value inv_x = b.div(vk.vf(1.0), x);
-  const Value z = b.mul(inv_x, inv_x);
-  const Value p = vk.madd(
-      z,
-      vk.madd(
-          z,
-          vk.madd(
-              z,
-              vk.madd(z,
-                      vk.madd(z, vk.vf(bm::kLbetaStirling[5]),
-                              vk.vf(bm::kLbetaStirling[4])),
-                      vk.vf(bm::kLbetaStirling[3])),
-              vk.vf(bm::kLbetaStirling[2])),
-          vk.vf(bm::kLbetaStirling[1])),
-      vk.vf(bm::kLbetaStirling[0]));
-  return b.mul(inv_x, p);
-}
-
-Value emit_log1p_tiny_v(VecKit& vk, Value x) {
-  return mj::math::MathEmitter::vec(vk.b, vk.W, vk.use_fma).log1p_tiny(x);
-}
-
-// Accurate log1p(u) for u in [-0.5, 0] (zero cancellation near 0).
-Value emit_log1p_neg_half_v(VecKit& vk, Value u) {
-  auto& b = vk.b;
-  const Value is_tiny =
-      b.cmp(Cond::Lt, b.abs(u), vk.vf(veclift::math_tables::kLog1pTinyMax));
-  const Value ut = b.vselect(is_tiny, u, vk.vf(0.0));
-  const Value ul = b.vselect(is_tiny, vk.vf(1.0), b.add(vk.vf(1.0), u));
-  return b.vselect(is_tiny, emit_log1p_tiny_v(vk, ut), vk.log_normal_v(ul));
-}
-
-Value emit_lgamma_lane_v(VecKit& vk, Value x) {
-  auto& b = vk.b;
-  const Value is_small = b.cmp(Cond::Lt, x, vk.vf(2.0));
-  const Value is_mid =
-      b.band(b.cmp(Cond::Ge, x, vk.vf(2.0)), b.cmp(Cond::Lt, x, vk.vf(8.0)));
-  const Value xs = b.vselect(is_small, x, vk.vf(1.5));
-  const Value xm = b.vselect(is_mid, x, vk.vf(4.5));
-  const Value is_big = b.cmp(Cond::Ge, x, vk.vf(8.0));
-  const Value xb = b.vselect(is_big, x, vk.vf(16.0));
-  const Value ys = vk.lgamma_small_v(xs);
-  const Value ym = vk.lgamma_mid_v(xm);
-  const Value yb = vk.lgamma_big_v(xb);
-  return b.vselect(is_small, ys, b.vselect(is_mid, ym, yb));
-}
-
 bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
   constexpr double kInf = std::numeric_limits<double>::infinity();
   return build_block_binary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value av, Value bv) {
         auto& b = vk.b;
+        VecliftOps o(vk);
         const Value pos_fin =
             b.band(b.band(b.cmp(Cond::Gt, av, vk.vf(0.0)),
                           b.cmp(Cond::Gt, bv, vk.vf(0.0))),
@@ -1512,55 +1580,27 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
 
         b.br_cond(b.any(is_both_big), do_bb, {}, after_bb, {vk.vf(0.0)});
         b.set_block(do_bb);
-        {
-          const Value xs = b.vselect(is_both_big, x, ten);
-          const Value ys = b.vselect(is_both_big, y, ten);
-          const Value xys = b.add(xs, ys);
-          const Value r = b.div(xs, xys);
-          const Value sdiff = b.sub(
-              b.add(emit_lbeta_stirling_diff_v(vk, xs),
-                    emit_lbeta_stirling_diff_v(vk, ys)),
-              emit_lbeta_stirling_diff_v(vk, xys));
-          const Value stir = b.sub(
-              b.add(b.add(b.mul(b.sub(xs, vk.vf(0.5)), vk.log_normal_v(r)),
-                          b.mul(ys, emit_log1p_neg_half_v(vk, b.neg(r)))),
-                    vk.vf(bm::kLbetaHalfLogTwoPi)),
-              b.mul(vk.vf(0.5), vk.log_normal_v(ys)));
-          b.br(after_bb, {b.add(stir, sdiff)});
-        }
+        b.br(after_bb,
+             {bm::formulas::lbeta_both_big(o, b.vselect(is_both_big, x, ten),
+                                           b.vselect(is_both_big, y, ten))});
 
         b.set_block(after_bb);
         const Value y0 = b.param(after_bb, 0);
         b.br_cond(b.any(is_small_y), do_sy, {}, after_sy, {y0});
         b.set_block(do_sy);
-        {
-          const Value xs = b.vselect(is_small_y, x, vk.vf(2.0));
-          const Value ys = b.vselect(is_small_y, y, vk.vf(3.0));
-          const Value res = b.sub(
-              b.add(emit_lgamma_lane_v(vk, xs), emit_lgamma_lane_v(vk, ys)),
-              emit_lgamma_lane_v(vk, b.add(xs, ys)));
-          b.br(after_sy, {b.vselect(is_small_y, res, y0)});
-        }
+        const Value rsy = bm::formulas::lbeta_small_y(
+            o, b.vselect(is_small_y, x, vk.vf(2.0)),
+            b.vselect(is_small_y, y, vk.vf(3.0)));
+        b.br(after_sy, {b.vselect(is_small_y, rsy, y0)});
 
         b.set_block(after_sy);
         const Value y1 = b.param(after_sy, 0);
         b.br_cond(b.any(is_mixed), do_mx, {}, after_mx, {y1});
         b.set_block(do_mx);
-        {
-          const Value xs = b.vselect(is_mixed, x, vk.vf(2.0));
-          const Value ys = b.vselect(is_mixed, y, ten);
-          const Value xys = b.add(xs, ys);
-          const Value r = b.div(xs, xys);
-          const Value sdiff = b.sub(emit_lbeta_stirling_diff_v(vk, ys),
-                                    emit_lbeta_stirling_diff_v(vk, xys));
-          const Value stir = b.add(
-              b.mul(b.sub(ys, vk.vf(0.5)),
-                    emit_log1p_neg_half_v(vk, b.neg(r))),
-              b.mul(xs, b.sub(vk.vf(1.0), vk.log_normal_v(xys))));
-          const Value res =
-              b.add(b.add(stir, emit_lgamma_lane_v(vk, xs)), sdiff);
-          b.br(after_mx, {b.vselect(is_mixed, res, y1)});
-        }
+        const Value rmx = bm::formulas::lbeta_mixed(
+            o, b.vselect(is_mixed, x, vk.vf(2.0)),
+            b.vselect(is_mixed, y, ten));
+        b.br(after_mx, {b.vselect(is_mixed, rmx, y1)});
 
         b.set_block(after_mx);
         b.store_idx(b.param(after_mx, 0), out, i, 3, kOutTag);
@@ -1576,27 +1616,531 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 // ===========================================================================
+// Remaining 15 + logit + phi Tier-1 kernels (all via block_math_formulas.hpp)
+// ===========================================================================
+
+bool build_block_log1m_unchecked(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value m1 = is_vec ? b.splat(b.cf64(-1.0)) : b.cf64(-1.0);
+        const Value p1 = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
+        return b.band(b.cmp(Cond::Ge, x, m1), b.cmp(Cond::Lt, x, p1));
+      },
+      [](VecKit& vk, Value xs) {
+        VecliftOps o(vk);
+        return bm::formulas::log1m_fast(o, xs);
+      },
+      reinterpret_cast<const void*>(&cold_log1m));
+}
+
+bool build_block_expm1(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_hyp(
+      target, mem,
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::expm1_tiny(o, x);
+      },
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::expm1_tab(o, x);
+      },
+      reinterpret_cast<const void*>(&cold_expm1));
+}
+
+bool build_block_sinh(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_hyp(
+      target, mem,
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::sinh_tiny(o, x);
+      },
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::sinh_tab(o, x);
+      },
+      reinterpret_cast<const void*>(&cold_sinh));
+}
+
+bool build_block_cosh(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value lim = is_vec ? b.splat(b.cf64(bm::kExpTabMaxAbs))
+                                 : b.cf64(bm::kExpTabMaxAbs);
+        return b.cmp(Cond::Le, b.abs(x), lim);
+      },
+      [](VecKit& vk, Value xs) {
+        VecliftOps o(vk);
+        return bm::formulas::cosh_tab(o, xs);
+      },
+      reinterpret_cast<const void*>(&cold_cosh));
+}
+
+bool build_block_tanh(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value a = b.abs(xv);
+        const Value is_tiny = b.cmp(Cond::Lt, a, vk.vf(bm::kExpm1TinyMax));
+        const Value is_mid = b.cmp(Cond::Ge, a, vk.vf(bm::kExpm1TinyMax));
+        const Block all_mid = b.block();
+        const Block not_mid = b.block();
+        const Block all_tiny = b.block();
+        const Block mix = b.block();
+        const Block cont = b.block();
+
+        b.br_cond(b.all(is_mid), all_mid, {}, not_mid, {});
+        b.set_block(all_mid);
+        b.store_idx(bm::formulas::tanh_tab(o, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(not_mid);
+        b.br_cond(b.all(is_tiny), all_tiny, {}, mix, {});
+        b.set_block(all_tiny);
+        b.store_idx(bm::formulas::tanh_tiny(o, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(mix);
+        const Value not_nan = b.cmp(Cond::Eq, a, a);
+        const Value rv =
+            b.vselect(is_tiny, bm::formulas::tanh_tiny(o, xv),
+                      bm::formulas::tanh_tab(o, b.vselect(not_nan, xv, vk.vf(0.0))));
+        b.store_idx(b.vselect(not_nan, rv, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(cont);
+      },
+      [](VecKit& vk, Value out, Value it, Value xs) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value a = b.abs(xs);
+        const Value xv = b.splat(xs);
+        const Block tiny = b.block();
+        const Block not_tiny = b.block();
+        const Block mid = b.block();
+        const Block nan_b = b.block();
+        const Block cont = b.block({Type::F64});
+        b.br_cond(b.cmp(Cond::Lt, a, b.cf64(bm::kExpm1TinyMax)), tiny, {},
+                  not_tiny, {});
+        b.set_block(tiny);
+        b.br(cont, {b.extract(bm::formulas::tanh_tiny(o, xv), 0)});
+        b.set_block(not_tiny);
+        b.br_cond(b.cmp(Cond::Eq, a, a), mid, {}, nan_b, {});
+        b.set_block(mid);
+        b.br(cont, {b.extract(bm::formulas::tanh_tab(o, xv), 0)});
+        b.set_block(nan_b);
+        b.br(cont, {xs});
+        b.set_block(cont);
+        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+      });
+}
+
+bool build_block_tanh_slope(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value lim = is_vec ? b.splat(b.cf64(350.0)) : b.cf64(350.0);
+        return b.cmp(Cond::Le, b.abs(x), lim);
+      },
+      [](VecKit& vk, Value xs) {
+        VecliftOps o(vk);
+        return bm::formulas::tanh_slope(o, xs);
+      },
+      reinterpret_cast<const void*>(&cold_tanh_slope));
+}
+
+bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_binary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](VecKit& vk, Value out, Value i, Value av, Value bv) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value x_ok = b.band(
+            b.band(b.cmp(Cond::Ge, av, vk.vf(bm::kMinNorm)),
+                   b.cmp(Cond::Le, av, vk.vf(bm::kMaxNorm))),
+            b.cmp(Cond::Ge, b.abs(b.sub(av, vk.vf(1.0))), vk.vf(0x1.0p-7)));
+        const Value ax = b.vselect(x_ok, av, vk.vf(2.0));
+        const auto la = bm::formulas::log_dd_pow(o, ax);
+        auto prod = bm::formulas::two_prod(o, bv, la.hi);
+        prod.lo = b.add(prod.lo, b.mul(bv, la.lo));
+        prod = bm::formulas::quick_two_sum(o, prod.hi, prod.lo);
+        const Value ok =
+            b.band(x_ok, b.cmp(Cond::Le, b.abs(prod.hi), vk.vf(700.0)));
+        const Value ph = b.vselect(ok, prod.hi, vk.vf(0.0));
+        const Value pl = b.vselect(ok, prod.lo, vk.vf(0.0));
+        b.store_idx(vk.exp_tab_dd_v(ph, pl, 0), out, i, 3, kOutTag);
+        emit_cold_lanes_libm2(vk, out, i, av, bv, ok,
+                              reinterpret_cast<const void*>(&cold_pow));
+      },
+      [](VecKit& vk, Value out, Value it, Value as, Value bs) {
+        auto& b = vk.b;
+        const Value y = b.call(reinterpret_cast<const void*>(&cold_pow),
+                               kSigLibmBinary, {as, bs}, /*nomem=*/true);
+        b.store_idx(y, out, it, 3, kOutTag);
+      });
+}
+
+bool build_block_logit(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary(
+      target, mem, /*fma=*/false,
+      [](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        const Value q = b.div(xv, b.sub(vk.vf(1.0), xv));
+        const Value ok = b.band(b.cmp(Cond::Ge, q, vk.vf(bm::kMinNorm)),
+                                b.cmp(Cond::Le, q, vk.vf(bm::kMaxNorm)));
+        b.store_idx(vk.log_normal_v(b.vselect(ok, q, vk.vf(1.0))), out, i, 3,
+                    kOutTag);
+        emit_cold_lanes_libm(vk, out, i, xv, ok,
+                             reinterpret_cast<const void*>(&cold_logit));
+      },
+      [](VecKit& vk, Value out, Value it, Value xs) {
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [](Builder& b, Value x) {
+              const Value q = b.div(x, b.sub(b.cf64(1.0), x));
+              return b.band(b.cmp(Cond::Ge, q, b.cf64(bm::kMinNorm)),
+                            b.cmp(Cond::Le, q, b.cf64(bm::kMaxNorm)));
+            },
+            [](VecKit& v, Value x) {
+              const Value q = v.b.div(x, v.b.sub(v.b.cf64(1.0), x));
+              return v.b.extract(v.log_normal_v(v.b.splat(q)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_logit));
+      });
+}
+
+bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        const Value arg = b.mul(vk.vf(-bm::kPhiInvSqrtTwo), xv);
+        const Value is_near =
+            b.cmp(Cond::Lt, b.abs(arg), vk.vf(bm::kErfcNearMax));
+        const Block near_b = b.block();
+        const Block not_all_near = b.block();
+        const Block far_b = b.block();
+        const Block mix_b = b.block();
+        const Block store_b = b.block({Type::F64V});
+
+        b.br_cond(b.all(is_near), near_b, {}, not_all_near, {});
+        b.set_block(near_b);
+        b.br(store_b, {vk.erfc_near_v(arg)});
+        b.set_block(not_all_near);
+        b.br_cond(b.any(is_near), mix_b, {}, far_b, {});
+        b.set_block(far_b);
+        b.br(store_b, {vk.erfc_far_v(arg)});
+        b.set_block(mix_b);
+        b.br(store_b,
+             {b.vselect(is_near, vk.erfc_near_v(arg), vk.erfc_far_v(arg))});
+        b.set_block(store_b);
+        const Value y0 = b.mul(vk.vf(0.5), b.param(store_b, 0));
+        const Value y = b.vselect(
+            b.cmp(Cond::Lt, xv, vk.vf(bm::kPhiUnderflowX)), vk.vf(0.0),
+            b.vselect(b.cmp(Cond::Gt, xv, vk.vf(bm::kPhiOverflowX)),
+                      vk.vf(1.0), y0));
+        b.store_idx(y, out, i, 3, kOutTag);
+      },
+      [](VecKit& vk, Value out, Value it, Value xs) {
+        auto& b = vk.b;
+        const Block lo_b = b.block();
+        const Block not_lo = b.block();
+        const Block hi_b = b.block();
+        const Block mid_b = b.block();
+        const Block near_b = b.block();
+        const Block far_b = b.block();
+        const Block cont = b.block({Type::F64});
+        b.br_cond(b.cmp(Cond::Lt, xs, b.cf64(bm::kPhiUnderflowX)), lo_b, {},
+                  not_lo, {});
+        b.set_block(lo_b);
+        b.br(cont, {b.cf64(0.0)});
+        b.set_block(not_lo);
+        b.br_cond(b.cmp(Cond::Gt, xs, b.cf64(bm::kPhiOverflowX)), hi_b, {},
+                  mid_b, {});
+        b.set_block(hi_b);
+        b.br(cont, {b.cf64(1.0)});
+        b.set_block(mid_b);
+        const Value arg = b.mul(b.cf64(-bm::kPhiInvSqrtTwo), xs);
+        const Value argv = b.splat(arg);
+        b.br_cond(b.cmp(Cond::Lt, b.abs(arg), b.cf64(bm::kErfcNearMax)), near_b,
+                  {}, far_b, {});
+        b.set_block(near_b);
+        b.br(cont, {b.mul(b.cf64(0.5), b.extract(vk.erfc_near_v(argv), 0))});
+        b.set_block(far_b);
+        b.br(cont, {b.mul(b.cf64(0.5), b.extract(vk.erfc_far_v(argv), 0))});
+        b.set_block(cont);
+        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+      });
+}
+
+using TrigRedV = bm::formulas::TrigRed<VecliftOps>;
+
+template <typename SmallFn, typename FastFn, typename OkExtraFn>
+bool build_block_trig(const Target& target, mj::OwnedExecMem& mem,
+                      SmallFn small_fn, FastFn fast_fn, OkExtraFn ok_extra_fn,
+                      const void* cold_fn) {
+  return build_block_unary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value small = b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kTrigPiO4));
+        const Block small_b = b.block();
+        const Block red_b = b.block();
+        const Block cont = b.block();
+
+        b.br_cond(b.all(small), small_b, {}, red_b, {});
+        b.set_block(small_b);
+        b.store_idx(small_fn(o, xv), out, i, 3, kOutTag);
+        b.br(cont);
+
+        b.set_block(red_b);
+        const Value range_ok =
+            b.cmp(Cond::Le, b.abs(xv), vk.vf(bm::kTrigFastMax));
+        const Value vx = b.vselect(range_ok, xv, vk.vf(0.0));
+        const TrigRedV t = bm::formulas::trig_reduce(o, vx);
+        const Value ok =
+            b.band(b.band(range_ok, bm::formulas::trig_fast_ok(o, vx, t)),
+                   ok_extra_fn(o, t));
+        b.store_idx(fast_fn(o, vx, t, ok), out, i, 3, kOutTag);
+        emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
+        b.br(cont);
+
+        b.set_block(cont);
+      },
+      [=](VecKit& vk, Value out, Value it, Value xs) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value xv = b.splat(xs);
+        const Value range_ok =
+            b.cmp(Cond::Le, b.abs(xs), b.cf64(bm::kTrigFastMax));
+        const Block try_b = b.block();
+        const Block cold_b = b.block();
+        const Block cont = b.block({Type::F64});
+        b.set_cold(cold_b);
+        b.br_cond(range_ok, try_b, {}, cold_b, {});
+        b.set_block(try_b);
+        const TrigRedV t = bm::formulas::trig_reduce(o, xv);
+        const Value ok =
+            b.band(bm::formulas::trig_fast_ok(o, xv, t), ok_extra_fn(o, t));
+        const Block fast_b = b.block();
+        b.br_cond(b.all(ok), fast_b, {}, cold_b, {});
+        b.set_block(fast_b);
+        b.br(cont, {b.extract(fast_fn(o, xv, t, ok), 0)});
+        b.set_block(cold_b);
+        b.br(cont, {b.call(cold_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+        b.set_block(cont);
+        b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+      });
+}
+
+bool build_block_sin(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_trig(
+      target, mem,
+      [](VecliftOps& o, Value r) {
+        const Value r2 = o.mul(r, r);
+        const Value sv =
+            bm::formulas::sin_estrin(o, r, r2, o.mul(r2, r2), o.f(0.0));
+        return o.sel(o.cmp_lt(o.abs(r), o.f(bm::kTrigNearZeroMax)), r, sv);
+      },
+      [](VecliftOps& o, Value vx, const TrigRedV& t, Value) {
+        return bm::formulas::sin_fast(o, vx, t);
+      },
+      [](VecliftOps& o, const TrigRedV&) { return o.vk.all_ones_m(); },
+      reinterpret_cast<const void*>(&cold_sin));
+}
+
+bool build_block_cos(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_trig(
+      target, mem,
+      [](VecliftOps& o, Value r) {
+        const Value r2 = o.mul(r, r);
+        return bm::formulas::cos_estrin(o, r, r2, o.mul(r2, r2), o.f(0.0));
+      },
+      [](VecliftOps& o, Value, const TrigRedV& t, Value) {
+        return bm::formulas::cos_fast(o, t);
+      },
+      [](VecliftOps& o, const TrigRedV&) { return o.vk.all_ones_m(); },
+      reinterpret_cast<const void*>(&cold_cos));
+}
+
+bool build_block_cos_slope(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_trig(
+      target, mem,
+      [](VecliftOps& o, Value r) {
+        const Value r2 = o.mul(r, r);
+        const Value sv =
+            bm::formulas::sin_estrin(o, r, r2, o.mul(r2, r2), o.f(0.0));
+        return o.neg(
+            o.sel(o.cmp_lt(o.abs(r), o.f(bm::kTrigNearZeroMax)), r, sv));
+      },
+      [](VecliftOps& o, Value vx, const TrigRedV& t, Value) {
+        return o.neg(bm::formulas::sin_fast(o, vx, t));
+      },
+      [](VecliftOps& o, const TrigRedV&) { return o.vk.all_ones_m(); },
+      reinterpret_cast<const void*>(&cold_cos_slope));
+}
+
+bool build_block_tan(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_trig(
+      target, mem,
+      [](VecliftOps& o, Value r) {
+        const Value r2 = o.mul(r, r);
+        const Value r4 = o.mul(r2, r2);
+        const Value sv = bm::formulas::sin_estrin(o, r, r2, r4, o.f(0.0));
+        const Value cv = bm::formulas::cos_estrin(o, r, r2, r4, o.f(0.0));
+        return o.sel(o.cmp_lt(o.abs(r), o.f(bm::kTrigNearZeroMax)), r,
+                     o.div(sv, cv));
+      },
+      [](VecliftOps& o, Value vx, const TrigRedV& t, Value ok) {
+        const Value z = o.f(0.0);
+        const TrigRedV ts{
+            o.sel(ok, t.r_hi, z), o.sel(ok, t.r_lo, z), o.sel(ok, t.p2_abs, z),
+            o.f_to_i(o.sel(ok, o.i_to_f(t.q), z))};
+        return bm::formulas::tan_fast(o, o.sel(ok, vx, z), ts);
+      },
+      [](VecliftOps& o, const TrigRedV& t) {
+        const Value pole = o.band_m(o.cmp_ne_i(o.band(t.q, o.i(1)), o.i(0)),
+                                    o.cmp_lt(o.abs(t.r_hi), o.f(1e-6)));
+        return o.lnot(pole);
+      },
+      reinterpret_cast<const void*>(&cold_tan));
+}
+
+bool build_block_atan(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_total(
+      target, mem, /*fma=*/bm::kBlockMathUseFma, [](VecKit& vk, Value xv) {
+        VecliftOps o(vk);
+        return bm::formulas::atan_full(o, xv);
+      });
+}
+
+bool build_block_asin(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value one = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
+        return b.cmp(Cond::Le, b.abs(x), one);
+      },
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::asin_fast(o, x);
+      },
+      reinterpret_cast<const void*>(&cold_asin));
+}
+
+bool build_block_acos(const Target& target, mj::OwnedExecMem& mem) {
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value one = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
+        return b.cmp(Cond::Le, b.abs(x), one);
+      },
+      [](VecKit& vk, Value x) {
+        VecliftOps o(vk);
+        return bm::formulas::acos_fast(o, x);
+      },
+      reinterpret_cast<const void*>(&cold_acos));
+}
+
+bool build_block_atan2(const Target& target, mj::OwnedExecMem& mem) {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  auto ok_pred = [](Builder& b, Value y, Value x, bool is_vec) {
+    const Value z = is_vec ? b.splat(b.cf64(0.0)) : b.cf64(0.0);
+    const Value inf = is_vec ? b.splat(b.cf64(kInf)) : b.cf64(kInf);
+    const Value ay = b.abs(y), ax = b.abs(x);
+    return b.band(b.band(b.cmp(Cond::Gt, ay, z), b.cmp(Cond::Gt, ax, z)),
+                  b.band(b.cmp(Cond::Lt, ay, inf), b.cmp(Cond::Lt, ax, inf)));
+  };
+  return build_block_binary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [=](VecKit& vk, Value out, Value i, Value yv, Value xv) {
+        auto& b = vk.b;
+        VecliftOps o(vk);
+        const Value ok = ok_pred(b, yv, xv, /*is_vec=*/true);
+        const Value ys = b.vselect(ok, yv, vk.vf(1.0));
+        const Value xs = b.vselect(ok, xv, vk.vf(1.0));
+        b.store_idx(bm::formulas::atan2_fast(o, ys, xs), out, i, 3, kOutTag);
+        emit_cold_lanes_libm2(vk, out, i, yv, xv, ok,
+                              reinterpret_cast<const void*>(&cold_atan2));
+      },
+      [=](VecKit& vk, Value out, Value it, Value ys, Value xs) {
+        emit_scalar_tail_libm2(
+            vk, out, it, ys, xs,
+            [=](Builder& b, Value y, Value x) {
+              return ok_pred(b, y, x, /*is_vec=*/false);
+            },
+            [](VecKit& v, Value y, Value x) {
+              VecliftOps o(v);
+              return v.b.extract(
+                  bm::formulas::atan2_fast(o, v.b.splat(y), v.b.splat(x)), 0);
+            },
+            reinterpret_cast<const void*>(&cold_atan2));
+      });
+}
+
+// ===========================================================================
 // Process-once bundle & strictly fork-safe initialization
 // ===========================================================================
+
+struct KernelSpec {
+  bool (*build)(const Target&, mj::OwnedExecMem&);
+  void (*bind)(Kernels&, const mj::OwnedExecMem&);
+};
+
+#define STANLI_TIER1_SPEC(field, fn, ty)                          \
+  KernelSpec{&fn, [](Kernels& t, const mj::OwnedExecMem& m) {     \
+               t.field = m.entry_as<ty>();                        \
+             }}
+
+constexpr KernelSpec kTier1Specs[] = {
+    STANLI_TIER1_SPEC(dot_value, build_dot_value, DotValueFn),
+    STANLI_TIER1_SPEC(dot_pullback, build_dot_pullback, DotPullbackFn),
+    STANLI_TIER1_SPEC(bulk_add_adj, build_bulk_add_adj, BulkAddAdjFn),
+    STANLI_TIER1_SPEC(block_exp, build_block_exp, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_log, build_block_log, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_log1p_unchecked, build_block_log1p_unchecked,
+                      BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_log1m_unchecked, build_block_log1m_unchecked,
+                      BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_expm1, build_block_expm1, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_tanh, build_block_tanh, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_tanh_slope, build_block_tanh_slope, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_sinh, build_block_sinh, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_cosh, build_block_cosh, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_pow, build_block_pow, BlockBinaryFn),
+    STANLI_TIER1_SPEC(block_inv_logit, build_block_inv_logit,
+                      BlockUnaryFallbackFn),
+    STANLI_TIER1_SPEC(block_log1p_exp, build_block_log1p_exp,
+                      BlockUnaryFallbackFn),
+    STANLI_TIER1_SPEC(block_logit, build_block_logit, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_phi, build_block_phi, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_sin, build_block_sin, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_cos, build_block_cos, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_cos_slope, build_block_cos_slope, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_tan, build_block_tan, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_atan, build_block_atan, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_asin, build_block_asin, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_acos, build_block_acos, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_atan2, build_block_atan2, BlockBinaryFn),
+    STANLI_TIER1_SPEC(block_erfc, build_block_erfc, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_erfc_slope, build_block_erfc_slope, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_erf, build_block_erf, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_erf_slope, build_block_erf_slope, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_lgamma, build_block_lgamma, BlockLgammaFn),
+    STANLI_TIER1_SPEC(block_digamma, build_block_digamma, BlockUnaryFn),
+    STANLI_TIER1_SPEC(block_lbeta, build_block_lbeta, BlockBinaryFn),
+};
+#undef STANLI_TIER1_SPEC
+constexpr size_t kNumTier1Specs = sizeof(kTier1Specs) / sizeof(kTier1Specs[0]);
 
 struct Tier1Bundle {
   int lanes = 0;
   bool has_fma = false;
-  mj::OwnedExecMem mem_dot_value;
-  mj::OwnedExecMem mem_dot_pullback;
-  mj::OwnedExecMem mem_bulk_add_adj;
-  mj::OwnedExecMem mem_block_exp;
-  mj::OwnedExecMem mem_block_log;
-  mj::OwnedExecMem mem_block_log1p;
-  mj::OwnedExecMem mem_block_inv_logit;
-  mj::OwnedExecMem mem_block_log1p_exp;
-  mj::OwnedExecMem mem_block_erfc;
-  mj::OwnedExecMem mem_block_erfc_slope;
-  mj::OwnedExecMem mem_block_erf;
-  mj::OwnedExecMem mem_block_erf_slope;
-  mj::OwnedExecMem mem_block_lgamma;
-  mj::OwnedExecMem mem_block_digamma;
-  mj::OwnedExecMem mem_block_lbeta;
+  mj::OwnedExecMem mems[kNumTier1Specs];
   Kernels table;
 
   Tier1Bundle() = default;
@@ -1681,47 +2225,13 @@ const Tier1Bundle* get_bundle(bool for_dispatch) noexcept {
           b.has_fma = target.has_fma;
           b.table.epoch = epoch;
 
-          bool ok = true;
-          ok = ok && build_dot_value(target, b.mem_dot_value);
-          ok = ok && build_dot_pullback(target, b.mem_dot_pullback);
-          ok = ok && build_bulk_add_adj(target, b.mem_bulk_add_adj);
-          ok = ok && build_block_exp(target, b.mem_block_exp);
-          ok = ok && build_block_log(target, b.mem_block_log);
-          ok = ok && build_block_log1p_unchecked(target, b.mem_block_log1p);
-          ok = ok && build_block_inv_logit(target, b.mem_block_inv_logit);
-          ok = ok && build_block_log1p_exp(target, b.mem_block_log1p_exp);
-          ok = ok && build_block_erfc(target, b.mem_block_erfc);
-          ok = ok && build_block_erfc_slope(target, b.mem_block_erfc_slope);
-          ok = ok && build_block_erf(target, b.mem_block_erf);
-          ok = ok && build_block_erf_slope(target, b.mem_block_erf_slope);
-          ok = ok && build_block_lgamma(target, b.mem_block_lgamma);
-          ok = ok && build_block_digamma(target, b.mem_block_digamma);
-          ok = ok && build_block_lbeta(target, b.mem_block_lbeta);
-          if (!ok) {
-            store_dispatch_disabled(epoch);
-            return false;
+          for (size_t i = 0; i < kNumTier1Specs; ++i) {
+            if (!kTier1Specs[i].build(target, b.mems[i])) {
+              store_dispatch_disabled(epoch);
+              return false;
+            }
+            kTier1Specs[i].bind(b.table, b.mems[i]);
           }
-
-          b.table.dot_value = b.mem_dot_value.entry_as<DotValueFn>();
-          b.table.dot_pullback = b.mem_dot_pullback.entry_as<DotPullbackFn>();
-          b.table.bulk_add_adj = b.mem_bulk_add_adj.entry_as<BulkAddAdjFn>();
-          b.table.block_exp = b.mem_block_exp.entry_as<BlockUnaryFn>();
-          b.table.block_log = b.mem_block_log.entry_as<BlockUnaryFn>();
-          b.table.block_log1p_unchecked =
-              b.mem_block_log1p.entry_as<BlockUnaryFn>();
-          b.table.block_inv_logit =
-              b.mem_block_inv_logit.entry_as<BlockUnaryFallbackFn>();
-          b.table.block_log1p_exp =
-              b.mem_block_log1p_exp.entry_as<BlockUnaryFallbackFn>();
-          b.table.block_erfc = b.mem_block_erfc.entry_as<BlockUnaryFn>();
-          b.table.block_erfc_slope =
-              b.mem_block_erfc_slope.entry_as<BlockUnaryFn>();
-          b.table.block_erf = b.mem_block_erf.entry_as<BlockUnaryFn>();
-          b.table.block_erf_slope =
-              b.mem_block_erf_slope.entry_as<BlockUnaryFn>();
-          b.table.block_lgamma = b.mem_block_lgamma.entry_as<BlockLgammaFn>();
-          b.table.block_digamma = b.mem_block_digamma.entry_as<BlockUnaryFn>();
-          b.table.block_lbeta = b.mem_block_lbeta.entry_as<BlockBinaryFn>();
           return true;
         } catch (...) {
           store_dispatch_disabled(epoch);

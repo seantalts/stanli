@@ -209,25 +209,19 @@ STANLI_BLOCK_ALWAYS_INLINE double erfc_scalar(double x) noexcept {
     return std::erfc(x);
 }
 
-// The slope of erfc, -2/sqrt(pi) exp(-x^2), for every double: x^2 split
-// into its double and its rounding error (branch-free FMA or Dekker for
-// |a| <= 27.5, where neither split nor square can overflow), so exp_tab_dd
-// takes the exact -x^2; biased by 2^600 so subnormal slopes keep their bits;
-// -0.0 past |x| = 27.5, NaN for NaN.
-STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
-  const double a0 = std::fabs(x);
-  const bool big = !(a0 <= 27.5);
-  const double a = big ? 27.5 : a0;
-  const double hi = a * a;
-  double lo;
-  if constexpr (kBlockMathUseFma) {
-    lo = madd(a, a, -hi);
-  } else {
-    lo = two_prod_dekker_err(a, a, hi);
+// The slope of erfc, -2/sqrt(pi) exp(-x^2), via shared block_math_formulas.
+namespace formulas {
+struct SpecialScalarOps : ScalarOpsBase {
+  template <int Bias>
+  static double exp_tab_dd(double hi, double lo) noexcept {
+    return ::stanli::block_math::exp_tab_dd<Bias>(hi, lo);
   }
-  const double e = exp_tab_dd<600>(-hi, -lo);
-  const double y = (-kTwoOverSqrtPi * e) * 0x1p-600;
-  return big ? (x == x ? -0.0 : x) : y;
+};
+}  // namespace formulas
+
+STANLI_BLOCK_ALWAYS_INLINE double erfc_slope_lane(double x) noexcept {
+  formulas::SpecialScalarOps ops;
+  return formulas::erfc_slope(ops, x);
 }
 
 // Scalar erfc'(x) = -2/sqrt(pi) * exp(-x^2): uses erfc_slope_lane where faster
@@ -256,7 +250,8 @@ STANLI_BLOCK_ALWAYS_INLINE double erf_lane(double x) noexcept {
 
 // The slope of erf, +2/sqrt(pi) * exp(-x^2) = -erfc_slope(x), for every double.
 STANLI_BLOCK_ALWAYS_INLINE double erf_slope_lane(double x) noexcept {
-  return -erfc_slope_lane(x);
+  formulas::SpecialScalarOps ops;
+  return formulas::erf_slope(ops, x);
 }
 
 // lgamma for positive x, after fdlibm's e_lgamma_r.c with each branch made a
@@ -518,81 +513,16 @@ STANLI_BLOCK_ALWAYS_INLINE double lgamma_scalar(double x) noexcept {
 // pi * cot(pi * x); poles (0, -1, -2, ..., -inf) and NaN return NaN.
 // ---------------------------------------------------------------------------
 
-inline constexpr double kDigammaPi = 3.1415926535897932384626433832795;
-inline constexpr double kDigammaRootHi = 0x1.762d86356be3fp+0;
-inline constexpr double kDigammaRootLo = 0x1.b86a722197829p-54;
-inline constexpr double kDigammaSmallC0Hi = 0x1.ef72bc8ee38acp-1;
-inline constexpr double kDigammaSmallC0Lo = -0x1.3879eb97bf58dp-55;
-inline constexpr double kDigammaSmallN[6] = {
-    -0x1.c563b54aa1a35p-2, -0x1.d0eb8aa2829bfp-2,  -0x1.40664d4f9cf48p-3,
-    -0x1.56d72d91a8516p-6, -0x1.ca1a182330137p-11, -0x1.f8fc6b23a1fb2p-23};
-inline constexpr double kDigammaSmallD[5] = {
-    0x1.9bf8caddbbf75p+0, 0x1.d86022aecc276p-1, 0x1.de59eec9704d4p-3,
-    0x1.a2aebc3a46dddp-6, 0x1.e4c15516af2f9p-11};
-inline constexpr double kDigammaBigN[7] = {
-    0x1.5555555555555p-4, 0x1.a5f30a5e162fcp+0, 0x1.4e5b279711ee1p+3,
-    0x1.9ea933536435bp+4, 0x1.8822007acf3a3p+4, 0x1.c7d5159cfd883p+2,
-    0x1.27b16d53117fap-2};
-inline constexpr double kDigammaBigD[6] = {
-    0x1.3e0fe1602a3b7p+4, 0x1.fd4b912c058bfp+6, 0x1.42d4db47ed9b8p+8,
-    0x1.413906c26ae8ep+8, 0x1.ac1ebd618fa9ep+6, 0x1.de288aee4a22bp+2};
+// Digamma constants live in block_math_formulas.hpp.
 
 STANLI_BLOCK_ALWAYS_INLINE double digamma_lane_small(double x) noexcept {
-  const bool lt1 = x < 1.0;
-  const double y = lt1 ? x + 1.0 : x;
-  const double shift = lt1 ? -1.0 / x : 0.0;
-  const double t = (y - kDigammaRootHi) - kDigammaRootLo;
-  const double p =
-      madd(t,
-           madd(t,
-                madd(t,
-                     madd(t, madd(t, kDigammaSmallN[5], kDigammaSmallN[4]),
-                          kDigammaSmallN[3]),
-                     kDigammaSmallN[2]),
-                kDigammaSmallN[1]),
-           kDigammaSmallN[0]);
-  const double q =
-      madd(t,
-           madd(t,
-                madd(t,
-                     madd(t, madd(t, kDigammaSmallD[4], kDigammaSmallD[3]),
-                          kDigammaSmallD[2]),
-                     kDigammaSmallD[1]),
-                kDigammaSmallD[0]),
-           1.0);
-  const double val = kDigammaSmallC0Hi + (kDigammaSmallC0Lo + t * (p / q));
-  return shift + t * val;
+  formulas::SpecialScalarOps ops;
+  return formulas::digamma_small(ops, x);
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double digamma_lane_big(double x) noexcept {
-  double hi, lo;
-  log_normal_dd(x, hi, lo);
-  const double inv_x = 1.0 / x;
-  const double z = inv_x * inv_x;
-  const double p =
-      madd(z,
-           madd(z,
-                madd(z,
-                     madd(z,
-                          madd(z, madd(z, kDigammaBigN[6], kDigammaBigN[5]),
-                               kDigammaBigN[4]),
-                          kDigammaBigN[3]),
-                     kDigammaBigN[2]),
-                kDigammaBigN[1]),
-           kDigammaBigN[0]);
-  const double q =
-      madd(z,
-           madd(z,
-                madd(z,
-                     madd(z,
-                          madd(z, madd(z, kDigammaBigD[5], kDigammaBigD[4]),
-                               kDigammaBigD[3]),
-                          kDigammaBigD[2]),
-                     kDigammaBigD[1]),
-                kDigammaBigD[0]),
-           1.0);
-  const double corr = -(0.5 * inv_x) - z * (p / q);
-  return hi + (lo + corr);
+  formulas::SpecialScalarOps ops;
+  return formulas::digamma_big(ops, x);
 }
 
 // digamma(x) for finite x > 0.
@@ -641,27 +571,11 @@ STANLI_BLOCK_ALWAYS_INLINE double digamma_scalar(double x) noexcept {
 // lbeta (pure-double, matching stan::math::lbeta's Stirling decomposition)
 // ---------------------------------------------------------------------------
 
-// Stirling difference constants (DLMF 5.11.1, matches Stan Math).
-inline constexpr double kLbetaStirlingUseful = 10.0;
-inline constexpr double kLbetaHalfLogTwoPi = 0.9189385332046727417803297364056;
-inline constexpr double kLbetaStirling[6] = {
-    0.0833333333333333333333333,   -0.00277777777777777777777778,
-    0.000793650793650793650793651, -0.000595238095238095238095238,
-    0.000841750841750841750841751, -0.00191752691752691752691753};
+// Stirling difference constants live in block_math_formulas.hpp.
 
 STANLI_BLOCK_ALWAYS_INLINE double lbeta_stirling_diff(double x) noexcept {
-  const double inv_x = 1.0 / x;
-  const double z = inv_x * inv_x;
-  const double p =
-      madd(z,
-           madd(z,
-                madd(z,
-                     madd(z, madd(z, kLbetaStirling[5], kLbetaStirling[4]),
-                          kLbetaStirling[3]),
-                     kLbetaStirling[2]),
-                kLbetaStirling[1]),
-           kLbetaStirling[0]);
-  return inv_x * p;
+  formulas::SpecialScalarOps ops;
+  return formulas::lbeta_stirling_diff(ops, x);
 }
 
 // lbeta(a, b) for non-negative a, b (or NaN if either is NaN). Caller checks

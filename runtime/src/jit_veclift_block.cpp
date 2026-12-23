@@ -729,8 +729,11 @@ struct BlockGen {
         return;
       case K::RejectNonFinite: {
         const Value a = get(it, I.a);
-        if (I.flag)
+        if (I.flag == 1)
           fail_unless(it, b().cmp(Cond::Lt, b().abs(a), vsplat(kInf)));
+        else if (I.flag == 2)
+          fail_unless(it, b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
+                                   b().cmp(Cond::Le, a, vsplat(1.0))));
         else
           fail_any(it, b().cmp(Cond::Ne, a, a));
         return;

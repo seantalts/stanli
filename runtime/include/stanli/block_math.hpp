@@ -110,6 +110,49 @@ inline void run_binary_overlap(const double* a, const double* b, double* out,
   }
 }
 
+inline bool try_dispatch_unary(const double* in, double* out, int nb,
+                               jit_tier1::BlockUnaryFn (*pick)(
+                                   const jit_tier1::Kernels*)) noexcept {
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      if (const auto fp = pick(k)) {
+        if (in != out && buffers_overlap(in, out, nb)) [[unlikely]] {
+          run_unary_overlap(in, out, nb,
+                            [fp](const double* s, double* d, int m) {
+                              call_jit(fp, s, d, m);
+                            });
+        } else {
+          call_jit(fp, in, out, nb);
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+inline bool try_dispatch_binary(const double* a, const double* b, double* out,
+                                int nb,
+                                jit_tier1::BlockBinaryFn (*pick)(
+                                    const jit_tier1::Kernels*)) noexcept {
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto* k = jit_tier1::dispatch()) {
+      if (const auto fp = pick(k)) {
+        if ((a != out && buffers_overlap(a, out, nb)) ||
+            (b != out && buffers_overlap(b, out, nb))) [[unlikely]] {
+          run_binary_overlap(a, b, out, nb,
+                             [fp](const double* sa, const double* sb, double* d,
+                                  int m) { call_jit(fp, sa, sb, d, m); });
+        } else {
+          call_jit(fp, a, b, out, nb);
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 STANLI_BLOCK_NOINLINE inline double stan_inv_logit_fallback(double x) noexcept {
   return stan::math::inv_logit(x);
 }
@@ -296,6 +339,10 @@ STANLI_BLOCK_NOINLINE inline void block_log1p(const double* in, double* out,
 STANLI_BLOCK_NOINLINE inline void block_log1m_unchecked(const double* in,
                                                         double* out,
                                                         int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_log1m_unchecked; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_log1m_unchecked);
     return;
@@ -366,6 +413,10 @@ STANLI_BLOCK_NOINLINE inline void block_log1m(const double* in, double* out,
 // keeps std::pow where glibc asm is faster.
 STANLI_BLOCK_NOINLINE inline void block_pow(const double* a, const double* b,
                                             double* out, int nb) noexcept {
+  if (detail::try_dispatch_binary(
+          a, b, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_pow; }))
+    return;
   if (detail::buffers_overlap(a, out, nb) ||
       detail::buffers_overlap(b, out, nb)) [[unlikely]] {
     detail::run_binary_overlap(a, b, out, nb, block_pow);
@@ -416,6 +467,10 @@ STANLI_BLOCK_NOINLINE inline void block_pow(const double* a, const double* b,
 // fallback outside.
 STANLI_BLOCK_NOINLINE inline void block_expm1(const double* in, double* out,
                                               int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_expm1; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_expm1);
     return;
@@ -478,6 +533,10 @@ STANLI_BLOCK_NOINLINE inline void block_expm1(const double* in, double* out,
 // (1/16 <= |x| <= 700), exact std::sinh fallback outside.
 STANLI_BLOCK_NOINLINE inline void block_sinh(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_sinh; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_sinh);
     return;
@@ -540,6 +599,10 @@ STANLI_BLOCK_NOINLINE inline void block_sinh(const double* in, double* out,
 // std::cosh fallback outside.
 STANLI_BLOCK_NOINLINE inline void block_cosh(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_cosh; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_cosh);
     return;
@@ -564,6 +627,10 @@ STANLI_BLOCK_NOINLINE inline void block_cosh(const double* in, double* out,
 // NaN passes through unchanged.
 STANLI_BLOCK_NOINLINE inline void block_tanh(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_tanh; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_tanh);
     return;
@@ -604,6 +671,10 @@ STANLI_BLOCK_NOINLINE inline void block_tanh(const double* in, double* out,
 STANLI_BLOCK_NOINLINE inline void block_tanh_slope(const double* in,
                                                    double* out,
                                                    int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_tanh_slope; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_tanh_slope);
     return;
@@ -994,6 +1065,10 @@ STANLI_BLOCK_NOINLINE inline void block_erfc_slope(const double* in,
 // NaN. On baseline x86-64 without AVX2, glibc's IFUNC libm is faster.
 STANLI_BLOCK_NOINLINE inline void block_sin(const double* in, double* out,
                                             int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_sin; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_sin);
     return;
@@ -1040,6 +1115,10 @@ STANLI_BLOCK_NOINLINE inline void block_sin(const double* in, double* out,
 // NaN. On baseline x86-64 without AVX2, glibc's IFUNC libm is faster.
 STANLI_BLOCK_NOINLINE inline void block_cos(const double* in, double* out,
                                             int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_cos; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_cos);
     return;
@@ -1084,6 +1163,10 @@ STANLI_BLOCK_NOINLINE inline void block_cos(const double* in, double* out,
 // stanlir_semantics.hpp (t * -std::sin(x)) including NaN sign behavior.
 STANLI_BLOCK_NOINLINE inline void block_cos_slope(const double* in, double* out,
                                                   int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_cos_slope; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_cos_slope);
     return;
@@ -1130,6 +1213,10 @@ STANLI_BLOCK_NOINLINE inline void block_cos_slope(const double* in, double* out,
 // for huge |x|, near-pole odd-quadrant lanes (|r_hi| < 1e-6), +-Inf, and NaN.
 STANLI_BLOCK_NOINLINE inline void block_tan(const double* in, double* out,
                                             int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_tan; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_tan);
     return;
@@ -1184,6 +1271,10 @@ STANLI_BLOCK_NOINLINE inline void block_tan(const double* in, double* out,
 // without AVX2, glibc's IFUNC libm is faster.
 STANLI_BLOCK_NOINLINE inline void block_atan(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_atan; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_atan);
     return;
@@ -1200,6 +1291,10 @@ STANLI_BLOCK_NOINLINE inline void block_atan(const double* in, double* out,
 // exact std::asin fallback for |x| > 1.0 or NaN.
 STANLI_BLOCK_NOINLINE inline void block_asin(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_asin; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_asin);
     return;
@@ -1223,6 +1318,10 @@ STANLI_BLOCK_NOINLINE inline void block_asin(const double* in, double* out,
 // exact std::acos fallback for |x| > 1.0 or NaN.
 STANLI_BLOCK_NOINLINE inline void block_acos(const double* in, double* out,
                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_acos; }))
+    return;
   if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
     detail::run_unary_overlap(in, out, nb, block_acos);
     return;
@@ -1248,6 +1347,10 @@ STANLI_BLOCK_NOINLINE inline void block_acos(const double* in, double* out,
 // via detail::run_binary_overlap.
 STANLI_BLOCK_NOINLINE inline void block_atan2(const double* a, const double* b,
                                               double* out, int nb) noexcept {
+  if (detail::try_dispatch_binary(
+          a, b, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_atan2; }))
+    return;
   if (detail::buffers_overlap(a, out, nb) ||
       detail::buffers_overlap(b, out, nb)) [[unlikely]] {
     detail::run_binary_overlap(a, b, out, nb, block_atan2);
@@ -1593,6 +1696,92 @@ STANLI_BLOCK_NOINLINE inline void block_log_mix(const double* th,
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 64-lane blocks: logit, hypot, Phi, inv_Phi
+// ---------------------------------------------------------------------------
+
+STANLI_BLOCK_NOINLINE inline void block_logit(const double* in, double* out,
+                                              int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_logit; }))
+    return;
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_logit);
+    return;
+  }
+  int special = 0;
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    const double q = x / (1.0 - x);
+    const bool ok = (q >= kMinNorm) & (q <= kMaxNorm);
+    special |= ok ? 0 : 1;
+    out[i] = log_normal(ok ? q : 1.0);
+  }
+  if (special) [[unlikely]] {
+    for (int i = 0; i < nb; ++i) {
+      const double x = in[i];
+      const double q = x / (1.0 - x);
+      if (!(q >= kMinNorm && q <= kMaxNorm)) out[i] = std::log(q);
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE inline void block_hypot(const double* a, const double* b,
+                                              double* out, int nb) noexcept {
+  if (detail::buffers_overlap(a, out, nb) ||
+      detail::buffers_overlap(b, out, nb)) [[unlikely]] {
+    detail::run_binary_overlap(a, b, out, nb, block_hypot);
+    return;
+  }
+  for (int i = 0; i < nb; ++i) out[i] = std::hypot(a[i], b[i]);
+}
+
+STANLI_BLOCK_NOINLINE inline void block_phi(const double* in, double* out,
+                                            int nb) noexcept {
+  if (detail::try_dispatch_unary(
+          in, out, nb,
+          [](const jit_tier1::Kernels* k) { return k->block_phi; }))
+    return;
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_phi);
+    return;
+  }
+  for (int off = 0; off < nb; off += kB) {
+    const int m = (nb - off) < kB ? (nb - off) : kB;
+    const double* x = in + off;
+    double* y = out + off;
+    if constexpr (!kBlockErfcLanes) {
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        y[i] = v < kPhiUnderflowX  ? 0.0
+               : v > kPhiOverflowX ? 1.0
+                                   : 0.5 * std::erfc(-kPhiInvSqrtTwo * v);
+      }
+      continue;
+    }
+    alignas(64) double arg[kB];
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) arg[i] = -kPhiInvSqrtTwo * x[i];
+    block_erfc(arg, y, m);
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      y[i] = v < kPhiUnderflowX ? 0.0 : (v > kPhiOverflowX ? 1.0 : 0.5 * y[i]);
+    }
+  }
+}
+
+STANLI_BLOCK_NOINLINE inline void block_inv_phi(const double* in, double* out,
+                                                int nb) noexcept {
+  if (detail::buffers_overlap(in, out, nb)) [[unlikely]] {
+    detail::run_unary_overlap(in, out, nb, block_inv_phi);
+    return;
+  }
+  for (int i = 0; i < nb; ++i) out[i] = inv_Phi_unchecked_scalar(in[i]);
 }
 
 }  // namespace block_math

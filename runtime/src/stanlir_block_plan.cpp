@@ -551,7 +551,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           case AdjMode::UnaryRule: {
             if (x.n_in < 4) return false;
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
-            if (!unary_block_pb_ok(u)) return false;
+            if (!unary_block_pb_ok(u, x.aux >> 16)) return false;
             if (!lens(x, 1, 3)) return false;
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
@@ -1304,7 +1304,7 @@ bool block_lane_call(const Op& op) {
 
 bool block_pullback_lane_call(const Op& op) {
   if (op.kind == OpKind::Unary)
-    return unary_block_pb_lane_call(static_cast<UnaryOp>(op.sub));
+    return unary_block_pb_lane_call(static_cast<UnaryOp>(op.sub), op.aux);
   return op.kind == OpKind::Binary &&
          binary_block_pb_lane_call(static_cast<BinaryOp>(op.sub));
 }

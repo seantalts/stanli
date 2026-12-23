@@ -593,7 +593,13 @@ inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
 #undef STANLI_BLOCK_CALLOUT_ROW
 
 inline constexpr const BlockCalloutInfo* find_block_callout(OpKind kind,
-                                                            uint16_t sub) {
+                                                            uint16_t sub,
+                                                            uint32_t aux = 0) {
+  if (kind == OpKind::Unary && sub == static_cast<uint16_t>(UnaryOp::Table)) {
+    if (aux == OP_PHI) return &kBlockCallouts[STANLI_JIT_FN_BLOCK_PHI];
+    if (aux == OP_INV_PHI) return &kBlockCallouts[STANLI_JIT_FN_BLOCK_INV_PHI];
+    return nullptr;
+  }
   for (size_t i = 0; i < kBlockCalloutCount; ++i) {
     const BlockCalloutInfo& info = kBlockCallouts[i];
     if (info.op_kind == kind && info.sub == sub && !info.slope_only)
@@ -604,12 +610,13 @@ inline constexpr const BlockCalloutInfo* find_block_callout(OpKind kind,
 
 inline constexpr bool op_has_block_callout(OpKind kind, uint16_t sub,
                                            uint32_t aux = 0) {
-  const BlockCalloutInfo* info = find_block_callout(kind, sub);
+  const BlockCalloutInfo* info = find_block_callout(kind, sub, aux);
   return info != nullptr && (!info->for_block_req_aux0 || aux == 0);
 }
 
-inline constexpr bool op_has_adj_slope_callout(OpKind kind, uint16_t sub) {
-  const BlockCalloutInfo* info = find_block_callout(kind, sub);
+inline constexpr bool op_has_adj_slope_callout(OpKind kind, uint16_t sub,
+                                               uint32_t aux = 0) {
+  const BlockCalloutInfo* info = find_block_callout(kind, sub, aux);
   return info != nullptr && info->adj_slope_fn_id >= 0;
 }
 
@@ -665,11 +672,11 @@ inline constexpr bool binary_block_fwd_ok(BinaryOp op) {
          binary_block_lane_call(op);
 }
 
-inline constexpr bool unary_block_pb_ok(UnaryOp op) {
+inline constexpr bool unary_block_pb_ok(UnaryOp op, uint32_t aux = 0) {
   if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
     return false;
   return !unary_block_lane_may_throw(op) ||
-         find_block_callout(OpKind::Unary, static_cast<uint16_t>(op)) !=
+         find_block_callout(OpKind::Unary, static_cast<uint16_t>(op), aux) !=
              nullptr;
 }
 inline constexpr bool binary_block_pb_ok(BinaryOp op) {
@@ -681,14 +688,15 @@ inline constexpr bool binary_block_pb_ok(BinaryOp op) {
               nullptr);
 }
 
-inline constexpr bool unary_block_pb_lane_call(UnaryOp op) {
+inline constexpr bool unary_block_pb_lane_call(UnaryOp op, uint32_t aux = 0) {
   if (static_cast<uint16_t>(op) >= static_cast<uint16_t>(UnaryOp::Count_))
     return false;
   return unary_has_pullback(op) && !unary_block_inline_pb(op) &&
          !unary_block_fast_pb(op) &&
-         !op_has_adj_slope_callout(OpKind::Unary, static_cast<uint16_t>(op)) &&
+         !op_has_adj_slope_callout(OpKind::Unary, static_cast<uint16_t>(op),
+                                   aux) &&
          (!unary_block_lane_may_throw(op) ||
-          find_block_callout(OpKind::Unary, static_cast<uint16_t>(op)) !=
+          find_block_callout(OpKind::Unary, static_cast<uint16_t>(op), aux) !=
               nullptr);
 }
 inline constexpr bool binary_block_pb_lane_call(BinaryOp op) {
@@ -700,7 +708,7 @@ inline constexpr bool binary_block_pb_lane_call(BinaryOp op) {
               nullptr);
 }
 
-static_assert(STANLI_JIT_FN_COUNT == 31,
+static_assert(STANLI_JIT_FN_COUNT == 35,
               "JIT_FNS count must match stanli_jit.h");
 static_assert(STANLI_JIT_SPECIAL_LOG_MIX == 4,
               "JIT_SPECIAL must match stanli_jit.h");

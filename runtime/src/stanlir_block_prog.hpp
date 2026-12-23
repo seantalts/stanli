@@ -114,7 +114,7 @@ enum class K : uint8_t {
   AccLogMix,        // log_mix pullback
   BinVS,            // a (op) scalar b: Add, Sub, Mul, Div
   BinSV,            // scalar a (op) b
-  RejectNonFinite,  // fail when a lane of a is NaN, or (flag) infinite
+  RejectNonFinite,  // flag 0: NaN, 1: non-finite, 2: outside [0, 1]
 };
 
 // Tile numbers are offsets into one bank in units of kTile doubles.

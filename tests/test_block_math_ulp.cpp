@@ -1658,7 +1658,10 @@ void check_tier1_special_and_log_callouts() {
     std::vector<double> lo(la.size()), ref(la.size());
     stanli::call_jit(k->block_lbeta, la.data(), lb.data(), lo.data(),
                      (int)la.size());
-    block_lbeta(la.data(), lb.data(), ref.data(), (int)la.size());
+    for (size_t i = 0; i < la.size(); ++i)
+      ref[i] = (la[i] < 0.0 || lb[i] < 0.0)
+                   ? kNaN
+                   : lbeta_unchecked_scalar(la[i], lb[i]);
     int lb_bad = 0;
     for (size_t i = 0; i < la.size(); ++i) {
       if (both_nan(lo[i], ref[i]) || same_bits(lo[i], ref[i])) continue;
@@ -1676,7 +1679,8 @@ void check_tier1_special_and_log_callouts() {
     for (size_t i = 0; i < la.size(); ++i) {
       if (!both_nan(la_ip[i], lo[i]) && !same_bits(la_ip[i], lo[i])) ++lb_bad;
     }
-    expect_eq("tier1 block_lbeta matches block_lbeta", (double)lb_bad, 0.0);
+    expect_eq("tier1 block_lbeta matches scalar reference", (double)lb_bad,
+              0.0);
   }
 
   // BLOCK_LOG_SUM_EXP, BLOCK_LOG_DIFF_EXP, BLOCK_MULTIPLY_LOG, BLOCK_LOG_MIX.
@@ -1760,6 +1764,253 @@ void check_tier1_special_and_log_callouts() {
   expect_eq("block log callouts in-place overlap exact", (double)ov_bad, 0.0);
 }
 
+void check_tier1_all_remaining_and_part1() {
+  constexpr double kPi = 3.1415926535897932384626433832795;
+  auto close_ulp = [](double got, double ref, double max_ulp) {
+    if (both_nan(got, ref) || same_bits(got, ref)) return true;
+    if (!std::isfinite(got) || !std::isfinite(ref)) return false;
+    if (ref == 0.0) return std::fabs(got) <= 1e-300;
+    return static_cast<double>(ulps(got, ref)) <= max_ulp;
+  };
+  auto check_u = [&](const char* name, stanli::jit_tier1::BlockUnaryFn fn,
+                     const std::vector<double>& xs,
+                     double (*ref_fn)(double), double max_ulp,
+                     bool strict_zero_sign = false) {
+    std::vector<double> out(xs.size());
+    int bad = 0;
+    for (int nb : {0, 1, 3, 15, 16, 17, 37, 63, 64, 200}) {
+      if (nb == 0) {
+        stanli::call_jit(fn, xs.data(), out.data(), 0);
+        continue;
+      }
+      for (size_t at = 0; at + (size_t)nb <= xs.size();
+           at += (size_t)nb * 5 + 1) {
+        stanli::call_jit(fn, xs.data() + at, out.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          const double x = xs[at + (size_t)i];
+          const double w = ref_fn(x);
+          const bool ok =
+              (strict_zero_sign && w == 0.0)
+                  ? same_bits(out[i], w)
+                  : (close_ulp(out[i], w, max_ulp) ||
+                     (std::fabs(w) == 0.0 && std::fabs(out[i]) == 0.0));
+          if (!ok) ++bad;
+        }
+      }
+    }
+    auto ip = xs;
+    stanli::call_jit(fn, ip.data(), ip.data(), (int)xs.size());
+    std::vector<double> ref_out(xs.size());
+    stanli::call_jit(fn, xs.data(), ref_out.data(), (int)xs.size());
+    for (size_t i = 0; i < xs.size(); ++i)
+      bad += !both_nan(ip[i], ref_out[i]) && !same_bits(ip[i], ref_out[i]);
+    expect_eq(name, (double)bad, 0.0);
+  };
+
+  // Independent scalar test inputs covering edges, boundaries, subnormals,
+  // huge/tiny magnitudes, and pseudo-random samples.
+  std::vector<double> xs = {0.0,      -0.0,     kInf,     -kInf,
+                            kNaN,     5e-324,   -5e-324,  1e-300,
+                            -1e-300,  1e-12,    -1e-12,   1e-8,
+                            -1e-8,    0.0624,   0.0625,   -0.0625,
+                            0.25,     -0.25,    0.499,    0.5,
+                            -0.5,     0.785,    -0.785,   0.9999,
+                            1.0,      -1.0,     1.25,     -1.25,
+                            kPi / 4,  -kPi / 4, kPi / 2,  -kPi / 2,
+                            kPi,      -kPi,     8.25,     8.26,
+                            19.99,    20.0,     -20.0,    -37.5,
+                            -37.6,    349.9,    350.0,    351.0,
+                            699.9,    700.0,    701.0,    -700.0,
+                            -701.0,   1e6,      -1e6,     524288.0,
+                            524289.0, 1e200,    -1e200};
+  uint64_t st = 987654321ull;
+  const auto unif = [&] {
+    st = st * 6364136223846793005ull + 1442695040888963407ull;
+    return (double)(st >> 11) * 0x1.0p-53;
+  };
+  for (int i = 0; i < 360; ++i) {
+    const double u = unif();
+    xs.push_back((unif() < 0.5 ? -1.0 : 1.0) * std::exp2(20.0 * u - 10.0));
+  }
+  std::vector<double> unit_xs = {0.0, -0.0, 5e-324, 1e-12, 0.001, 0.1, 0.25,
+                                 0.5, 0.75, 0.9, 0.9999, 1.0 - 1e-12, 1.0,
+                                 -0.1, 1.1, -kInf, kInf, kNaN};
+  for (int i = 0; i < 200; ++i) unit_xs.push_back(unif());
+  std::vector<double> trig_xs = {0.0, -0.0, 5e-324, -5e-324, 1e-10, -1e-10,
+                                 0.2, -0.2, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0,
+                                 1.5, -1.5, 3.0, -3.0, 10.0, -10.0, 100.0,
+                                 524288.0, 524289.0, 1e8, -kInf, kInf, kNaN};
+  for (int i = 0; i < 240; ++i) trig_xs.push_back((unif() - 0.5) * 40.0);
+  std::vector<double> m11_xs = {-1.5, -1.0, -0.999999, -0.5001, -0.5, -0.4999,
+                                -0.1, -1e-10, -0.0, 0.0, 1e-10, 0.1, 0.4999,
+                                0.5, 0.5001, 0.999999, 1.0, 1.5, kInf, -kInf,
+                                kNaN};
+  for (int i = 0; i < 220; ++i) m11_xs.push_back(unif() * 2.0 - 1.0);
+
+  // Direct C++ Part 1 block helpers vs independent scalar references.
+  {
+    std::vector<double> out(unit_xs.size());
+    block_logit(unit_xs.data(), out.data(), (int)unit_xs.size());
+    int bad = 0;
+    for (size_t i = 0; i < unit_xs.size(); ++i) {
+      const double x = unit_xs[i];
+      const double w = std::log(x / (1.0 - x));
+      if (!close_ulp(out[i], w, 4.0)) ++bad;
+    }
+    expect_eq("block_logit matches std::log(x/(1-x))", (double)bad, 0.0);
+
+    std::vector<double> h_a = {0.0, -0.0, 3.0, 1e200, 1e-200, kInf, -kInf,
+                               kNaN, 1.0, 1e200, 5.0};
+    std::vector<double> h_b = {0.0, 0.0, 4.0, 1e200, 1e-200, kNaN, 1.0,
+                               kInf, kNaN, 0.0, -12.0};
+    for (int i = 0; i < 128; ++i) {
+      h_a.push_back((unif() - 0.5) * 1e3);
+      h_b.push_back((unif() - 0.5) * 1e3);
+    }
+    std::vector<double> h_out(h_a.size());
+    block_hypot(h_a.data(), h_b.data(), h_out.data(), (int)h_a.size());
+    bad = 0;
+    for (size_t i = 0; i < h_a.size(); ++i) {
+      const double w = std::hypot(h_a[i], h_b[i]);
+      if (!close_ulp(h_out[i], w, 2.0)) ++bad;
+    }
+    auto ha_ip = h_a;
+    block_hypot(ha_ip.data(), h_b.data(), ha_ip.data(), (int)h_a.size());
+    for (size_t i = 0; i < h_a.size(); ++i)
+      bad += !both_nan(ha_ip[i], h_out[i]) && !same_bits(ha_ip[i], h_out[i]);
+    expect_eq("block_hypot matches std::hypot (incl overflow/underflow/NaN)",
+              (double)bad, 0.0);
+
+    std::vector<double> p_out(xs.size());
+    block_phi(xs.data(), p_out.data(), (int)xs.size());
+    bad = 0;
+    for (size_t i = 0; i < xs.size(); ++i) {
+      const double x = xs[i];
+      if (std::isnan(x)) {
+        bad += !std::isnan(p_out[i]);
+        continue;
+      }
+      const double w = x < kPhiUnderflowX  ? 0.0
+                       : x > kPhiOverflowX ? 1.0
+                                           : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
+      if (!close_ulp(p_out[i], w, 6.0)) ++bad;
+    }
+    expect_eq("block_phi matches erfc reference", (double)bad, 0.0);
+
+    std::vector<double> inv_p = {0.0, 1e-12, 1e-6, 0.01, 0.25, 0.5, 0.75,
+                                 0.99, 0.9999, 1.0 - 1e-12, 1.0};
+    for (int i = 0; i < 120; ++i) inv_p.push_back(unif());
+    std::vector<double> ip_out(inv_p.size());
+    block_inv_phi(inv_p.data(), ip_out.data(), (int)inv_p.size());
+    bad = 0;
+    for (size_t i = 0; i < inv_p.size(); ++i) {
+      const double w = inv_Phi_unchecked_scalar(inv_p[i]);
+      bad += !same_bits(ip_out[i], w);
+    }
+    expect_eq("block_inv_phi matches inv_Phi_unchecked_scalar bitwise",
+              (double)bad, 0.0);
+  }
+
+  const auto* k = stanli::jit_tier1::kernels();
+  if (!k) return;
+  expect_true("tier1 all 17 new pointers non-null",
+              k->block_log1m_unchecked && k->block_expm1 && k->block_tanh &&
+                  k->block_tanh_slope && k->block_sinh && k->block_cosh &&
+                  k->block_pow && k->block_logit && k->block_phi &&
+                  k->block_sin && k->block_cos && k->block_cos_slope &&
+                  k->block_tan && k->block_atan && k->block_asin &&
+                  k->block_acos && k->block_atan2);
+
+  // All 15 unary Tier-1 kernels vs independent scalar references.
+  check_u("tier1 block_log1m_unchecked vs std::log1p(-x)",
+          k->block_log1m_unchecked, xs,
+          [](double x) { return std::log1p(-x); }, 2.0, true);
+  check_u("tier1 block_expm1 vs std::expm1", k->block_expm1, xs,
+          [](double x) { return std::expm1(x); }, 2.0, true);
+  check_u("tier1 block_sinh vs std::sinh", k->block_sinh, xs,
+          [](double x) { return std::sinh(x); }, 3.0, true);
+  check_u("tier1 block_cosh vs std::cosh", k->block_cosh, xs,
+          [](double x) { return std::cosh(x); }, 2.0, false);
+  check_u("tier1 block_tanh vs std::tanh", k->block_tanh, xs,
+          [](double x) { return std::tanh(x); }, 3.0, true);
+  check_u("tier1 block_tanh_slope vs 1/cosh^2", k->block_tanh_slope, xs,
+          [](double x) {
+            const double ch = std::cosh(x);
+            return 1.0 / (ch * ch);
+          },
+          4.0, false);
+  check_u("tier1 block_logit vs std::log(x/(1-x))", k->block_logit, unit_xs,
+          [](double x) { return std::log(x / (1.0 - x)); }, 4.0, false);
+  check_u("tier1 block_phi vs 0.5*erfc(-x/sqrt(2))", k->block_phi, xs,
+          [](double x) {
+            return std::isnan(x) ? x
+                   : x < kPhiUnderflowX  ? 0.0
+                   : x > kPhiOverflowX   ? 1.0
+                                         : 0.5 * std::erfc(-kPhiInvSqrtTwo * x);
+          },
+          6.0, false);
+  check_u("tier1 block_sin vs std::sin", k->block_sin, trig_xs,
+          [](double x) { return std::sin(x); }, 2.0, true);
+  check_u("tier1 block_cos vs std::cos", k->block_cos, trig_xs,
+          [](double x) { return std::cos(x); }, 2.0, false);
+  check_u("tier1 block_cos_slope vs -std::sin", k->block_cos_slope, trig_xs,
+          [](double x) { return -std::sin(x); }, 2.0, true);
+  check_u("tier1 block_tan vs std::tan", k->block_tan, trig_xs,
+          [](double x) { return std::tan(x); }, 4.0, true);
+  check_u("tier1 block_atan vs std::atan", k->block_atan, xs,
+          [](double x) { return std::atan(x); }, 2.0, true);
+  check_u("tier1 block_asin vs std::asin", k->block_asin, m11_xs,
+          [](double x) { return std::asin(x); }, 2.0, true);
+  check_u("tier1 block_acos vs std::acos", k->block_acos, m11_xs,
+          [](double x) { return std::acos(x); }, 2.0, false);
+
+  // Binary Tier-1 kernels: pow and atan2 vs std::pow / std::atan2.
+  {
+    std::vector<double> pa, pb;
+    const double pspec[] = {-2.0, -0.0, 0.0, 1e-12, 0.5, 0.999, 1.0,
+                            1.001, 2.0, 10.0, kInf, -kInf, kNaN};
+    for (double a : pspec) {
+      for (double b : pspec) {
+        pa.push_back(a);
+        pb.push_back(b);
+      }
+    }
+    for (int i = 0; i < 200; ++i) {
+      pa.push_back(std::exp2(12.0 * unif() - 6.0));
+      pb.push_back((unif() - 0.5) * 10.0);
+    }
+    std::vector<double> po(pa.size());
+    stanli::call_jit(k->block_pow, pa.data(), pb.data(), po.data(),
+                     (int)pa.size());
+    int pow_bad = 0;
+    for (size_t i = 0; i < pa.size(); ++i) {
+      const double w = std::pow(pa[i], pb[i]);
+      if (!close_ulp(po[i], w, 3.0)) ++pow_bad;
+    }
+    auto pa_ip = pa;
+    stanli::call_jit(k->block_pow, pa_ip.data(), pb.data(), pa_ip.data(),
+                     (int)pa.size());
+    for (size_t i = 0; i < pa.size(); ++i)
+      pow_bad += !both_nan(pa_ip[i], po[i]) && !same_bits(pa_ip[i], po[i]);
+    expect_eq("tier1 block_pow vs std::pow", (double)pow_bad, 0.0);
+
+    std::vector<double> ao(pa.size());
+    stanli::call_jit(k->block_atan2, pa.data(), pb.data(), ao.data(),
+                     (int)pa.size());
+    int atan2_bad = 0;
+    for (size_t i = 0; i < pa.size(); ++i) {
+      const double w = std::atan2(pa[i], pb[i]);
+      if (!close_ulp(ao[i], w, 2.0)) ++atan2_bad;
+    }
+    auto pb_ip = pb;
+    stanli::call_jit(k->block_atan2, pa.data(), pb_ip.data(), pb_ip.data(),
+                     (int)pa.size());
+    for (size_t i = 0; i < pa.size(); ++i)
+      atan2_bad += !both_nan(pb_ip[i], ao[i]) && !same_bits(pb_ip[i], ao[i]);
+    expect_eq("tier1 block_atan2 vs std::atan2", (double)atan2_bad, 0.0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1772,5 +2023,6 @@ int main() {
   check_block_libm_and_pow();
   check_block_trig_and_erf();
   check_tier1_special_and_log_callouts();
+  check_tier1_all_remaining_and_part1();
   return finish("test_block_math_ulp");
 }

@@ -40,6 +40,7 @@
 #include <cstring>
 #include <limits>
 
+#include <stanli/block_math_formulas.hpp>
 #include <veclift/math_tables.hpp>
 
 // Portable auto-vectorization hint for independent 64-lane block loops: the
@@ -234,7 +235,7 @@ STANLI_BLOCK_ALWAYS_INLINE double madd(double a, double b, double c) noexcept {
 // TwoProd (Veltkamp-Dekker fallback keeps baseline x86-64 free of FMA/libm).
 // ---------------------------------------------------------------------------
 
-inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
+// kTwoOverSqrtPi lives in block_math_formulas.hpp.
 
 struct Dd {
   double hi = 0.0;
@@ -534,27 +535,6 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
   return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
 }
 
-// High/low split of log_normal(x) for positive normal x >= 2 (hi is exact,
-// |lo| <= 0.42, hi + lo preserves ~60 bits of accuracy without a table load).
-STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(double x, double& hi,
-                                              double& lo) noexcept {
-  const uint64_t ix = double_bits(x);
-  const uint64_t k = ((ix + kLogMagic) >> 52) - 1023;
-  const double m = bits_double(ix - (k << 52));
-  const double f = m - 1.0;
-  const double s = f / (2.0 + f);
-  const double z = s * s;
-  const double w = z * z;
-  const double t1 = w * (kLog1pLp2 + w * (kLog1pLp4 + w * kLog1pLp6));
-  const double t2 =
-      z * (kLog1pLp1 + w * (kLog1pLp3 + w * (kLog1pLp5 + w * kLog1pLp7)));
-  const double R = t2 + t1;
-  const double hfsq = 0.5 * f * f;
-  const double dk = bits_double(double_bits(kRoundShift) + k) - kRoundShift;
-  hi = dk * kLn2Hi;
-  lo = f - (hfsq - (s * (hfsq + R) + dk * kLn2Lo));
-}
-
 using veclift::math_tables::kLog1pUnitCorrScale;
 using veclift::math_tables::kLog1pUnitSqrt2;
 
@@ -598,6 +578,92 @@ STANLI_BLOCK_ALWAYS_INLINE double log1p_tiny(double x) noexcept {
   const double q1013 = madd(x2, p1213, p1011);
   const double p = madd(x4, madd(x4, q1013, q69), q25);
   return madd(x2, p, x);
+}
+
+// ScalarOps policy for C++ block_math* helpers (shares formulas with Tier-1).
+namespace formulas {
+struct ScalarOpsBase {
+  using F = double;
+  using I = uint64_t;
+  using M = bool;
+  static constexpr bool kUseFma = kBlockMathUseFma;
+
+  static double f(double v) noexcept { return v; }
+  static uint64_t i(int64_t v) noexcept { return static_cast<uint64_t>(v); }
+  static double add(double a, double b) noexcept { return a + b; }
+  static double sub(double a, double b) noexcept { return a - b; }
+  static double mul(double a, double b) noexcept { return a * b; }
+  static double div(double a, double b) noexcept { return a / b; }
+  static double neg(double a) noexcept { return -a; }
+  static double abs(double a) noexcept { return std::fabs(a); }
+  static double sqrt(double a) noexcept { return std::sqrt(a); }
+  static double madd(double a, double b, double c) noexcept {
+    return ::stanli::block_math::madd(a, b, c);
+  }
+  static double unfused_madd(double a, double b, double c) noexcept {
+    return a * b + c;
+  }
+  static uint64_t add_i(uint64_t a, uint64_t b) noexcept { return a + b; }
+  static uint64_t sub_i(uint64_t a, uint64_t b) noexcept { return a - b; }
+  static uint64_t band(uint64_t a, uint64_t b) noexcept { return a & b; }
+  static uint64_t bor(uint64_t a, uint64_t b) noexcept { return a | b; }
+  static uint64_t shl(uint64_t a, int s) noexcept { return a << s; }
+  static uint64_t lshr(uint64_t a, int s) noexcept { return a >> s; }
+  static bool band_m(bool a, bool b) noexcept { return a & b; }
+  static bool lnot(bool m) noexcept { return !m; }
+  static bool cmp_lt(double a, double b) noexcept { return a < b; }
+  static bool cmp_le(double a, double b) noexcept { return a <= b; }
+  static bool cmp_gt(double a, double b) noexcept { return a > b; }
+  static bool cmp_ge(double a, double b) noexcept { return a >= b; }
+  static bool cmp_eq(double a, double b) noexcept { return a == b; }
+  static bool cmp_ne_i(uint64_t a, uint64_t b) noexcept { return a != b; }
+  static double sel(bool m, double a, double b) noexcept { return m ? a : b; }
+  static double copysign(double mag, double sgn) noexcept {
+    return std::copysign(mag, sgn);
+  }
+  static uint64_t f_to_i(double x) noexcept { return double_bits(x); }
+  static double i_to_f(uint64_t x) noexcept { return bits_double(x); }
+  static double i64_to_f64(uint64_t x) noexcept {
+    return static_cast<double>(static_cast<int64_t>(x));
+  }
+  static double log_normal(double x) noexcept {
+    return ::stanli::block_math::log_normal(x);
+  }
+  static double log1p_unit(double u) noexcept {
+    return ::stanli::block_math::log1p_unit(u);
+  }
+  static double log1p_tiny(double x) noexcept {
+    return ::stanli::block_math::log1p_tiny(x);
+  }
+  static double exp_tab(double x) noexcept {
+    return ::stanli::block_math::exp_tab(x);
+  }
+  static void exp_tab_parts(double x, double& out_s, double& out_p) noexcept {
+    const double z = x * kExpInvLn2N + kRoundShift;
+    const double kd = z - kRoundShift;
+    const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
+    const double r = (x - kd * kExpTabHi) - kd * kExpTabLo;
+    const ExpTabEntry& e = kExpTab[ki & 127];
+    out_s = bits_double(e.sbits + (ki << 45));
+    const double r2 = r * r;
+    out_p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+            (r2 * r2) * madd(r, kExpC5, kExpC4);
+  }
+  static void log_tab_lookup(uint64_t idx, double& inv_c, double& log_hi,
+                             double& log_lo) noexcept {
+    const LogTabEntry& e = kLogTab[idx];
+    inv_c = e.inv_c;
+    log_hi = e.log_hi;
+    log_lo = e.log_lo;
+  }
+};
+}  // namespace formulas
+
+// High/low split of log_normal(x) for positive normal x >= 2.
+STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(double x, double& hi,
+                                              double& lo) noexcept {
+  formulas::ScalarOpsBase ops;
+  formulas::log_normal_dd(ops, x, hi, lo);
 }
 
 // Division-free log1p(x) for finite x > -1 (<= 1 ULP):
@@ -672,46 +738,16 @@ using veclift::math_tables::kExpm1E9;
 using veclift::math_tables::kExpm1TinyMax;
 using veclift::math_tables::kExpm1ZeroMax;
 
-// Pure mathematical Taylor coefficients of tanh(x) around 0 (generated via
-// 80-digit mpmath).
-inline constexpr double kTanhZeroMax = 0x1.0p-28;
-inline constexpr double kSinhZeroMax = 0x1.0p-28;
-inline constexpr double kTanhT3 = -0x1.5555555555555p-2;
-inline constexpr double kTanhT5 = 0x1.1111111111111p-3;
-inline constexpr double kTanhT7 = -0x1.ba1ba1ba1ba1cp-5;
-inline constexpr double kTanhT9 = 0x1.664f4882c10fap-6;
-inline constexpr double kTanhT11 = -0x1.226e355e6c23dp-7;
-inline constexpr double kTanhT13 = 0x1.d6d3d0e157de0p-9;
-
-// expm1(x) for |x| < kExpm1TinyMax (1/16): Estrin degree-11 Taylor polynomial.
-// Preserves +-0.0 and subnormals via kExpm1ZeroMax (2^-54).
+// expm1(x) for |x| < kExpm1TinyMax (1/16): delegates to shared formula.
 STANLI_BLOCK_ALWAYS_INLINE double expm1_tiny_lane(double x) noexcept {
-  const double x2 = x * x;
-  const double x4 = x2 * x2;
-  const double p23 = madd(x, kExpC3, kExpC2);
-  const double p45 = madd(x, kExpC5, kExpC4);
-  const double p67 = madd(x, kExpm1E7, kExpm1E6);
-  const double p89 = madd(x, kExpm1E9, kExpm1E8);
-  const double p1011 = madd(x, kExpm1E11, kExpm1E10);
-  const double q25 = madd(x2, p45, p23);
-  const double q69 = madd(x2, p89, p67);
-  const double p = madd(x4, madd(x4, p1011, q69), q25);
-  return std::fabs(x) < kExpm1ZeroMax ? x : madd(x2, p, x);
+  formulas::ScalarOpsBase ops;
+  return formulas::expm1_tiny(ops, x);
 }
 
-// expm1(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 1 ULP): reuses
-// kExpTab[128] with madd(s, p, s - 1.0).
+// expm1(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 1 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double expm1_tab_lane(double x) noexcept {
-  const double z = x * kExpInvLn2N + kRoundShift;
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double r = (x - kd * kExpTabHi) - kd * kExpTabLo;
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  const double s = bits_double(e.sbits + (ki << 45));
-  const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-                   (r2 * r2) * madd(r, kExpC5, kExpC4);
-  return madd(s, p, s - 1.0);
+  formulas::ScalarOpsBase ops;
+  return formulas::expm1_tab(ops, x);
 }
 
 // expm1(x) for |x| <= kExpTabMaxAbs (<= 1 ULP):
@@ -727,126 +763,56 @@ STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
   return expm1_tab_lane(x);
 }
 
-// sinh(x) for |x| < kExpm1TinyMax (1/16): odd degree-11 Taylor polynomial
-// reusing kExpC3/kExpC5/kExpm1E7/E9/E11 (|x|^13/13! < 4e-24; <= 1 ULP).
+// sinh(x) for |x| < kExpm1TinyMax (1/16).
 STANLI_BLOCK_ALWAYS_INLINE double sinh_tiny_lane(double x) noexcept {
-  const double x2 = x * x;
-  const double p = madd(
-      x2, madd(x2, madd(x2, madd(x2, kExpm1E11, kExpm1E9), kExpm1E7), kExpC5),
-      kExpC3);
-  return std::fabs(x) < kSinhZeroMax ? x : madd(x * x2, p, x);
+  formulas::ScalarOpsBase ops;
+  return formulas::sinh_tiny(ops, x);
 }
 
-// sinh(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 2 ULP):
-// cancellation-free 0.5 * (t + t / (t + 1)) with t = expm1(|x|).
+// sinh(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 2 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double sinh_tab_lane(double x) noexcept {
-  const double t = expm1_tab_lane(std::fabs(x));
-  return std::copysign(0.5 * (t + t / (t + 1.0)), x);
+  formulas::ScalarOpsBase ops;
+  return formulas::sinh_tab(ops, x);
 }
 
-// cosh(x) for |x| <= kExpTabMaxAbs (<= 1 ULP): 0.5 * (e + 1 / e) with
-// e = exp_tab(|x|). No cancellation anywhere.
+// cosh(x) for |x| <= kExpTabMaxAbs (<= 1 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double cosh_tab_lane(double x) noexcept {
-  const double e = exp_tab(std::fabs(x));
-  return 0.5 * (e + 1.0 / e);
+  formulas::ScalarOpsBase ops;
+  return formulas::cosh_tab(ops, x);
 }
 
-// tanh(x) for |x| < kExpm1TinyMax (1/16): odd degree-13 Taylor polynomial
-// (|x|^15 * |T15| < 4e-21; <= 1 ULP; preserves +-0.0 and subnormals).
+// tanh(x) for |x| < kExpm1TinyMax (1/16).
 STANLI_BLOCK_ALWAYS_INLINE double tanh_tiny_lane(double x) noexcept {
-  const double x2 = x * x;
-  const double p = madd(
-      x2,
-      madd(x2,
-           madd(x2, madd(x2, madd(x2, kTanhT13, kTanhT11), kTanhT9), kTanhT7),
-           kTanhT5),
-      kTanhT3);
-  return std::fabs(x) < kTanhZeroMax ? x : madd(x * x2, p, x);
+  formulas::ScalarOpsBase ops;
+  return formulas::tanh_tiny(ops, x);
 }
 
-// tanh(x) for finite |x| >= kExpm1TinyMax (and +-Inf): single kExpTab lookup
-// at -2 * min(|x|, 20). Uses u / (2 - u) with u = -expm1(-2|x|) for |x| < 0.5
-// and 1 - 2*em / (1 + em) for |x| >= 0.5 to avoid cancellation near 0 and 1.
-// Returns +-1.0 for |x| >= 20.0 (including +-Inf).
+// tanh(x) for finite |x| >= kExpm1TinyMax (and +-Inf).
 STANLI_BLOCK_ALWAYS_INLINE double tanh_tab_lane(double x) noexcept {
-  const double a = std::fabs(x);
-  const double ax = a < 20.0 ? a : 20.0;
-  const double mx = -2.0 * ax;
-  const double z = mx * kExpInvLn2N + kRoundShift;
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double r = (mx - kd * kExpTabHi) - kd * kExpTabLo;
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  const double s = bits_double(e.sbits + (ki << 45));
-  const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-                   (r2 * r2) * madd(r, kExpC5, kExpC4);
-  const double u = -madd(s, p, s - 1.0);
-  const double em = madd(s, p, s);
-  const double r_lo = u / (2.0 - u);
-  const double r_hi = 1.0 - (2.0 * em) / (1.0 + em);
-  const double mag = a >= 20.0 ? 1.0 : (a >= 0.5 ? r_hi : r_lo);
-  return std::copysign(mag, x);
+  formulas::ScalarOpsBase ops;
+  return formulas::tanh_tab(ops, x);
 }
 
-// sech(x)^2 = 1 / cosh(x)^2 for |x| <= 350.0: computes r = 2e / (1 + e^2) with
-// e = exp_tab(-|x|), avoiding overflow and premature 1 - tanh^2 cancellation
-// on [19, 350].
+// sech(x)^2 = 1 / cosh(x)^2 for |x| <= 350.0.
 STANLI_BLOCK_ALWAYS_INLINE double tanh_slope_lane(double x) noexcept {
-  const double e = exp_tab(-std::fabs(x));
-  const double r = (2.0 * e) / madd(e, e, 1.0);
-  return r * r;
+  formulas::ScalarOpsBase ops;
+  return formulas::tanh_slope(ops, x);
 }
 
 // Exact product r * ci where ci = 1 + (2*idx+1)/256 has at most 9 significant
 // bits (uses hardware FMA when available, single-operand split otherwise).
 STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_ci(double r, double ci) noexcept {
-  if constexpr (kBlockMathUseFma) {
-    const double p = r * ci;
-    return {p, madd(r, ci, -p)};
-  } else {
-    constexpr double kSplit = 134217729.0;  // 2^27 + 1
-    const double cr = kSplit * r;
-    const double rh = cr - (cr - r);
-    const double rl = r - rh;
-    const double p = r * ci;
-    return {p, (rh * ci - p) + rl * ci};
-  }
+  formulas::ScalarOpsBase ops;
+  const auto p = formulas::two_prod_ci(ops, r, ci);
+  return {p.hi, p.lo};
 }
 
 // Extended-precision log(x) (~85+ bits) for positive normal finite x with
-// |x - 1| >= 1/128 using kLogTab[128]. Feeds pow(a, b) so |b * log(a)| <= 700
-// stays within 1 ULP even for adversarial exponents.
+// |x - 1| >= 1/128 using kLogTab[128]. Feeds pow(a, b).
 STANLI_BLOCK_ALWAYS_INLINE Dd log_dd_pow_lane(double x) noexcept {
-  const uint64_t ix = double_bits(x);
-  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
-  const uint64_t mant = ix & 0x000fffffffffffffULL;
-  const uint64_t idx = (mant >> 45) & 127;
-  const double m = bits_double(mant | 0x3ff0000000000000ULL);
-  const double ci =
-      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
-  const LogTabEntry& e = kLogTab[idx];
-  const double f = m - ci;  // exact Sterbenz
-  const double r_hi = f * e.inv_c;
-  const Dd rc = two_prod_ci(r_hi, ci);
-  const double r_lo = ((f - rc.hi) - rc.lo) * e.inv_c;
-  // Exact -0.5*r_hi^2 split + two_sum keeps cancellation near 1 + 1/128 tiny.
-  const double r2 = r_hi * r_hi;
-  const Dd h2 = two_prod(-0.5 * r_hi, r_hi);
-  const double p_tail =
-      (r2 * r_hi) *
-      (kLog1pT3 +
-       r_hi *
-           (kLog1pT4 +
-            r_hi * (kLog1pT5 +
-                    r_hi * (kLog1pT6 + r_hi * (kLog1pT7 + r_hi * kLog1pT8)))));
-  const double dk = static_cast<double>(k);
-  const Dd l0 = two_sum(dk * kLn2Hi, e.log_hi);
-  const Dd l1 = two_sum(l0.hi, r_hi);
-  const Dd l2 = two_sum(l1.hi, h2.hi);
-  const double lo =
-      l0.lo + l1.lo + l2.lo + h2.lo + dk * kLn2Lo + e.log_lo + r_lo + p_tail;
-  return quick_two_sum(l2.hi, lo);
+  formulas::ScalarOpsBase ops;
+  const auto r = formulas::log_dd_pow(ops, x);
+  return {r.hi, r.lo};
 }
 
 // exp(hi + lo) for |hi| <= 700.0 reusing kExpTab[128].
@@ -922,95 +888,8 @@ STANLI_BLOCK_ALWAYS_INLINE double pow_scalar(double x, double y) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// Portable SIMD elementary math: sin, cos, tan, atan, atan2, asin, acos, erf.
-// All polynomial and Lambert continued-fraction rational coefficients below
-// are freshly generated from exact mathematical definitions via 100-digit
-// mpmath (no third-party constants copied).
+// Portable SIMD elementary math: delegates to block_math_formulas.hpp.
 // ---------------------------------------------------------------------------
-
-// Cody-Waite 3-part pi/2 constants (33 + 33 + 53 = 119 bits): kd * kPiO2_1 and
-// kd * kPiO2_2 are exact for |kd| <= 2^19 (|x| <= kTrigFastMax = 2^19).
-inline constexpr double kTrigFastMax = 0x1.0p19;
-inline constexpr double kTrigNearZeroMax = 0x1.0p-27;
-inline constexpr double kTrigCancelGuard = 0x1.0p-30;
-inline constexpr double kTwoOverPi = 0x1.45f306dc9c883p-1;
-inline constexpr double kPiO2_1 = 0x1.921fb54400000p+0;
-inline constexpr double kPiO2_2 = 0x1.0b4611a600000p-34;
-inline constexpr double kPiO2_3 = 0x1.3198a2e037073p-69;
-
-inline constexpr double kPiHi = 0x1.921fb54442d18p+1;
-inline constexpr double kPiLo = 0x1.1a62633145c07p-53;
-inline constexpr double kPiO2Hi = 0x1.921fb54442d18p+0;
-inline constexpr double kPiO2Lo = 0x1.1a62633145c07p-54;
-inline constexpr double kTanPiO8 = 0x1.a827999fcef32p-2;
-inline constexpr double kTan3PiO8 = 0x1.3504f333f9de6p+1;
-inline constexpr double kTwoOverSqrtPiHi = 0x1.20dd750429b6dp+0;
-inline constexpr double kTwoOverSqrtPiLo = 0x1.1ae3a914fed80p-56;
-
-// Chebyshev minimax for (sin(r)/r - 1)/r^2 on [0, (pi/4)^2], max rel err 7e-21.
-inline constexpr double kSinC1 = -0x1.5555555555555p-3;
-inline constexpr double kSinC2 = 0x1.1111111111110p-7;
-inline constexpr double kSinC3 = -0x1.a01a01a019938p-13;
-inline constexpr double kSinC4 = 0x1.71de3a5460a17p-19;
-inline constexpr double kSinC5 = -0x1.ae645412d7c83p-26;
-inline constexpr double kSinC6 = 0x1.61217f18c2927p-33;
-inline constexpr double kSinC7 = -0x1.ab17db2f2454bp-41;
-
-// Chebyshev minimax for (cos(r) - 1 + 0.5*r^2)/r^4 on [0, (pi/4)^2],
-// max abs err 4.9e-19.
-inline constexpr double kCosC1 = 0x1.5555555555555p-5;
-inline constexpr double kCosC2 = -0x1.6c16c16c16967p-10;
-inline constexpr double kCosC3 = 0x1.a01a019f4ebc8p-16;
-inline constexpr double kCosC4 = -0x1.27e4fa17e834bp-22;
-inline constexpr double kCosC5 = 0x1.1eeb68f65afa5p-29;
-inline constexpr double kCosC6 = -0x1.907dabea175ddp-37;
-
-// Chebyshev minimax for (atan(t)/t - 1)/t^2 on [0, tan(pi/8)^2],
-// max rel err 5.3e-18.
-inline constexpr double kAtanC1 = -0x1.5555555555555p-2;
-inline constexpr double kAtanC2 = 0x1.999999999937bp-3;
-inline constexpr double kAtanC3 = -0x1.24924924384f6p-3;
-inline constexpr double kAtanC4 = 0x1.c71c718681e47p-4;
-inline constexpr double kAtanC5 = -0x1.745d0b587715cp-4;
-inline constexpr double kAtanC6 = 0x1.3b126712f995bp-4;
-inline constexpr double kAtanC7 = -0x1.10faad2c3c903p-4;
-inline constexpr double kAtanC8 = 0x1.dfe9b40b7ab76p-5;
-inline constexpr double kAtanC9 = -0x1.a0aa7efdfe697p-5;
-inline constexpr double kAtanC10 = 0x1.4190f7be36a8cp-5;
-inline constexpr double kAtanC11 = -0x1.3a9d3ecd55026p-6;
-
-// Chebyshev minimax for (asin(s)/s - 1)/s^2 on [0, 0.25], max rel err 3.5e-18.
-inline constexpr double kAsinC1 = 0x1.5555555555556p-3;
-inline constexpr double kAsinC2 = 0x1.3333333332e87p-4;
-inline constexpr double kAsinC3 = 0x1.6db6db6e3844bp-5;
-inline constexpr double kAsinC4 = 0x1.f1c71c19f8d29p-6;
-inline constexpr double kAsinC5 = 0x1.6e8bb25868b49p-6;
-inline constexpr double kAsinC6 = 0x1.1c4d28ea04196p-6;
-inline constexpr double kAsinC7 = 0x1.c9d07d4d03ddbp-7;
-inline constexpr double kAsinC8 = 0x1.78186416c6a4ep-7;
-inline constexpr double kAsinC9 = 0x1.529a9bba29802p-7;
-inline constexpr double kAsinC10 = 0x1.62c22a53244ebp-8;
-inline constexpr double kAsinC11 = 0x1.1f0750c0651fcp-6;
-inline constexpr double kAsinC12 = -0x1.ec92eb603f636p-7;
-inline constexpr double kAsinC13 = 0x1.d924a1e3b6e41p-6;
-
-// Chebyshev minimax for (erf(x)/x - 2/sqrt(pi))/x^2 on [0, 1.25^2],
-// max rel err 3.2e-18.
-inline constexpr double kErfNearMax = 1.25;
-inline constexpr double kErfOneMax = 6.0;
-inline constexpr double kErfC1 = -0x1.812746b0379e7p-2;
-inline constexpr double kErfC2 = 0x1.ce2f21a042bbep-4;
-inline constexpr double kErfC3 = -0x1.b82ce31287709p-6;
-inline constexpr double kErfC4 = 0x1.565bcd0e228a9p-8;
-inline constexpr double kErfC5 = -0x1.c02db3efbc5f4p-11;
-inline constexpr double kErfC6 = 0x1.f9a324b5fd75fp-14;
-inline constexpr double kErfC7 = -0x1.f4d229216ac42p-17;
-inline constexpr double kErfC8 = 0x1.b9e3c2cb34aafp-20;
-inline constexpr double kErfC9 = -0x1.5f54a0f881c90p-23;
-inline constexpr double kErfC10 = 0x1.fafed0670536ep-27;
-inline constexpr double kErfC11 = -0x1.4918b05277817p-30;
-inline constexpr double kErfC12 = 0x1.657be5274e4e8p-34;
-inline constexpr double kErfC13 = -0x1.e610df07917fbp-39;
 
 struct TrigRed {
   double r_hi;
@@ -1019,225 +898,95 @@ struct TrigRed {
   uint64_t q;
 };
 
-// Fast Cody-Waite reduction x = k*(pi/2) + (r_hi + r_lo) with r in [-pi/4,
-// pi/4], valid for |x| <= kTrigFastMax. Exact whenever |r_hi| >= |kd * kPiO2_2|
-// (enforced by trig_fast_ok). Preserves exact +-0.0.
 STANLI_BLOCK_ALWAYS_INLINE TrigRed trig_reduce(double x) noexcept {
-  const double z = madd(x, kTwoOverPi, kRoundShift);
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double t1 = madd(-kd, kPiO2_1, x);
-  const double p2 = kd * kPiO2_2;
-  const double r_hi = t1 - p2;
-  const double r_lo = madd(-kd, kPiO2_3, (t1 - r_hi) - p2);
-  return {r_hi, r_lo, std::fabs(p2), ki};
+  formulas::ScalarOpsBase ops;
+  const auto t = formulas::trig_reduce(ops, x);
+  return {t.r_hi, t.r_lo, t.p2_abs, t.q};
 }
-
-inline constexpr double kTrigPiO4 = 0x1.921fb54442d18p-1;
 
 STANLI_BLOCK_ALWAYS_INLINE double sin_estrin_lane(double r_hi, double r2,
                                                   double r4,
                                                   double r_lo) noexcept {
-  const double p12 = madd(r2, kSinC2, kSinC1);
-  const double p34 = madd(r2, kSinC4, kSinC3);
-  const double p56 = madd(r2, kSinC6, kSinC5);
-  const double p = madd(r4, madd(r4, madd(r4, kSinC7, p56), p34), p12);
-  return r_hi + madd(r_hi * r2, p, madd(-0.5 * r2, r_lo, r_lo));
+  formulas::ScalarOpsBase ops;
+  return formulas::sin_estrin(ops, r_hi, r2, r4, r_lo);
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double cos_estrin_lane(double r_hi, double r2,
                                                   double r4,
                                                   double r_lo) noexcept {
-  const double p12 = madd(r2, kCosC2, kCosC1);
-  const double p34 = madd(r2, kCosC4, kCosC3);
-  const double p56 = madd(r2, kCosC6, kCosC5);
-  const double p = madd(r4, madd(r4, p56, p34), p12);
-  const Dd w = quick_two_sum(1.0, -0.5 * r2);
-  return w.hi + (w.lo + madd(r4, p, -(r_hi * r_lo)));
+  formulas::ScalarOpsBase ops;
+  return formulas::cos_estrin(ops, r_hi, r2, r4, r_lo);
 }
 
 STANLI_BLOCK_ALWAYS_INLINE bool trig_fast_ok(double x,
                                              const TrigRed& t) noexcept {
-  const double ax = std::fabs(x);
-  return (ax <= kTrigFastMax) &
-         !((ax > 1.0) & (std::fabs(t.r_hi) < kTrigCancelGuard + t.p2_abs));
+  formulas::ScalarOpsBase ops;
+  return formulas::trig_fast_ok(
+      ops, x, formulas::TrigRed<formulas::ScalarOpsBase>{t.r_hi, t.r_lo,
+                                                         t.p2_abs, t.q});
 }
 
-// Fast sin(x) for |x| <= kTrigFastMax (and no extreme near-pi/2 cancellation).
-// Preserves +-0.0 and subnormals.
 STANLI_BLOCK_ALWAYS_INLINE double sin_fast_lane(double x,
                                                 const TrigRed& t) noexcept {
-  const double r2 = t.r_hi * t.r_hi;
-  const double r4 = r2 * r2;
-  const double sv = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double cv = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double mag = (t.q & 1u) ? cv : sv;
-  const double signed_v = (t.q & 2u) ? -mag : mag;
-  return std::fabs(x) < kTrigNearZeroMax ? x : signed_v;
+  formulas::ScalarOpsBase ops;
+  return formulas::sin_fast(
+      ops, x, formulas::TrigRed<formulas::ScalarOpsBase>{t.r_hi, t.r_lo,
+                                                         t.p2_abs, t.q});
 }
 
-// Fast cos(x) for |x| <= kTrigFastMax (and no extreme near-pi/2 cancellation).
 STANLI_BLOCK_ALWAYS_INLINE double cos_fast_lane(const TrigRed& t) noexcept {
-  const double r2 = t.r_hi * t.r_hi;
-  const double r4 = r2 * r2;
-  const double sv = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double cv = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double mag = (t.q & 1u) ? sv : cv;
-  return ((t.q + 1u) & 2u) ? -mag : mag;
+  formulas::ScalarOpsBase ops;
+  return formulas::cos_fast(
+      ops, formulas::TrigRed<formulas::ScalarOpsBase>{t.r_hi, t.r_lo,
+                                                      t.p2_abs, t.q});
 }
 
-// Fast tan(x) reusing sin_estrin_lane / cos_estrin_lane (<= 1.7 ULP vs mpmath,
-// zero extra constants).
 STANLI_BLOCK_ALWAYS_INLINE double tan_fast_lane(double x,
                                                 const TrigRed& t) noexcept {
-  const double r2 = t.r_hi * t.r_hi;
-  const double r4 = r2 * r2;
-  const double s = sin_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double c = cos_estrin_lane(t.r_hi, r2, r4, t.r_lo);
-  const double v = (t.q & 1u) ? (-c / s) : (s / c);
-  return std::fabs(x) < kTrigNearZeroMax ? x : v;
+  formulas::ScalarOpsBase ops;
+  return formulas::tan_fast(
+      ops, x, formulas::TrigRed<formulas::ScalarOpsBase>{t.r_hi, t.r_lo,
+                                                         t.p2_abs, t.q});
 }
 
-// Odd degree-21 minimax polynomial atan(t) for |t| <= tan(pi/8).
 STANLI_BLOCK_ALWAYS_INLINE double atan_core_lane(double t) noexcept {
-  const double t2 = t * t;
-  const double t4 = t2 * t2;
-  const double p12 = madd(t2, kAtanC2, kAtanC1);
-  const double p34 = madd(t2, kAtanC4, kAtanC3);
-  const double p56 = madd(t2, kAtanC6, kAtanC5);
-  const double p78 = madd(t2, kAtanC8, kAtanC7);
-  const double p910 = madd(t2, kAtanC10, kAtanC9);
-  const double q14 = madd(t4, p34, p12);
-  const double q58 = madd(t4, p78, p56);
-  const double q911 = madd(t4, kAtanC11, p910);
-  const double p = madd(t4 * t4, madd(t4 * t4, q911, q58), q14);
-  return madd(t * t2, p, t);
+  formulas::ScalarOpsBase ops;
+  return formulas::atan_core(ops, t);
 }
 
-// Branch-free atan(x) for every double (including +-0.0, subnormals, +-Inf,
-// NaN) via 3-region reduction onto [-tan(pi/8), tan(pi/8)]. Uses exact
-// two_sum/two_prod residual for the (a - 1) / (a + 1) transform so accuracy
-// stays <= 1 ULP everywhere (including near tan(pi/8)).
 STANLI_BLOCK_ALWAYS_INLINE double atan_lane(double x) noexcept {
-  const double a = std::fabs(x);
-  const bool r0 = a <= kTanPiO8;
-  const bool r2 = a > kTan3PiO8;
-  const bool r1 = !r0 & !r2;
-  const double num = r0 ? a : (r2 ? -1.0 : a - 1.0);
-  const Dd den = r1 ? two_sum(a, 1.0) : Dd{r0 ? 1.0 : a, 0.0};
-  const double inv_d = r0 ? 1.0 : (1.0 / den.hi);
-  const double t = r0 ? a : (num * inv_d);
-  const Dd tp = two_prod(-t, den.hi);
-  const double t_lo = r1 ? (((tp.hi + num) + tp.lo) - t * den.lo) * inv_d : 0.0;
-  const double off_hi = r0 ? 0.0 : (r2 ? kPiO2Hi : 0.5 * kPiO2Hi);
-  const double off_lo = r0 ? 0.0 : (r2 ? kPiO2Lo : 0.5 * kPiO2Lo);
-  const double tv = atan_core_lane(t);
-  const double corr = t_lo * madd(-t, t, 1.0);
-  const Dd s = quick_two_sum(off_hi, tv);
-  const double mag = s.hi + (s.lo + (off_lo + corr));
-  const double res = std::copysign(mag, x);
-  return a == a ? (a < kTrigNearZeroMax ? x : res) : x;
+  formulas::ScalarOpsBase ops;
+  return formulas::atan_full(ops, x);
 }
 
-// atan(r) for r in [0, 1] (used by atan2_fast_lane after swap so r <= 1).
 STANLI_BLOCK_ALWAYS_INLINE double atan_unit_lane(double r) noexcept {
-  const bool hi = r > kTanPiO8;
-  const double num = hi ? r - 1.0 : r;
-  const Dd den = hi ? two_sum(r, 1.0) : Dd{1.0, 0.0};
-  const double inv_d = hi ? (1.0 / den.hi) : 1.0;
-  const double t = hi ? (num * inv_d) : r;
-  const Dd tp = two_prod(-t, den.hi);
-  const double t_lo = hi ? (((tp.hi + num) + tp.lo) - t * den.lo) * inv_d : 0.0;
-  const double off_hi = hi ? 0.5 * kPiO2Hi : 0.0;
-  const double off_lo = hi ? 0.5 * kPiO2Lo : 0.0;
-  const double tv = atan_core_lane(t);
-  const double corr = t_lo * madd(-t, t, 1.0);
-  const Dd s = quick_two_sum(off_hi, tv);
-  return s.hi + (s.lo + (off_lo + corr));
+  formulas::ScalarOpsBase ops;
+  return formulas::atan_unit(ops, r);
 }
 
-// Fast branch-free atan2(y, x) for finite nonzero (y, x).
 STANLI_BLOCK_ALWAYS_INLINE double atan2_fast_lane(double y, double x) noexcept {
-  const double ay = std::fabs(y);
-  const double ax = std::fabs(x);
-  const bool swap = ay > ax;
-  const double num = swap ? ax : ay;
-  const double den = swap ? ay : ax;
-  const double r = num / den;
-  const double a = atan_unit_lane(r);
-  const bool xneg = (double_bits(x) >> 63) != 0;
-  const double mag =
-      swap ? (xneg ? (kPiO2Hi + a) + kPiO2Lo : (kPiO2Hi - a) + kPiO2Lo)
-           : (xneg ? (kPiHi - a) + kPiLo : a);
-  return std::copysign(mag, y);
+  formulas::ScalarOpsBase ops;
+  return formulas::atan2_fast(ops, y, x);
 }
 
-// asin(s) - s = s^3 * P(s^2) on s in [0, 0.5].
 STANLI_BLOCK_ALWAYS_INLINE double asin_tail_lane(double s) noexcept {
-  const double s2 = s * s;
-  const double s4 = s2 * s2;
-  const double s8 = s4 * s4;
-  const double p12 = madd(s2, kAsinC2, kAsinC1);
-  const double p34 = madd(s2, kAsinC4, kAsinC3);
-  const double p56 = madd(s2, kAsinC6, kAsinC5);
-  const double p78 = madd(s2, kAsinC8, kAsinC7);
-  const double p910 = madd(s2, kAsinC10, kAsinC9);
-  const double p1112 = madd(s2, kAsinC12, kAsinC11);
-  const double q14 = madd(s4, p34, p12);
-  const double q58 = madd(s4, p78, p56);
-  const double q912 = madd(s4, p1112, p910);
-  const double q = madd(s8, madd(s8, kAsinC13, q912), q58);
-  return (s * s2) * madd(s8, q, q14);
+  formulas::ScalarOpsBase ops;
+  return formulas::asin_tail(ops, s);
 }
 
-// Branch-free asin(x) for |x| <= 1.0 (preserves +-0.0 and subnormals).
 STANLI_BLOCK_ALWAYS_INLINE double asin_fast_lane(double x) noexcept {
-  const double a = std::fabs(x);
-  const bool hi = a > 0.5;
-  const double s = hi ? std::sqrt(0.5 * (1.0 - a)) : a;
-  const double tail = asin_tail_lane(s);
-  const double lo_v = a + tail;
-  const Dd w = two_sum(kPiO2Hi, -2.0 * s);
-  const double hi_v = w.hi + (w.lo + (kPiO2Lo - 2.0 * tail));
-  const double res = std::copysign(hi ? hi_v : lo_v, x);
-  return a < kTrigNearZeroMax ? x : res;
+  formulas::ScalarOpsBase ops;
+  return formulas::asin_fast(ops, x);
 }
 
-// Branch-free acos(x) for |x| <= 1.0 (exact +0.0 at x = 1.0, full precision
-// as x -> 1^- via half-angle sqrt((1 - x) / 2)).
 STANLI_BLOCK_ALWAYS_INLINE double acos_fast_lane(double x) noexcept {
-  const double a = std::fabs(x);
-  const bool hi = a > 0.5;
-  const double s = hi ? std::sqrt(0.5 * (1.0 - a)) : x;
-  const double tail = asin_tail_lane(s);
-  const Dd wl = two_sum(kPiO2Hi, -x);
-  const double lo_v = wl.hi + (wl.lo + (kPiO2Lo - tail));
-  const double pos_hi = 2.0 * (s + tail);
-  const Dd wn = two_sum(kPiHi, -2.0 * s);
-  const double neg_hi = wn.hi + (wn.lo + (kPiLo - 2.0 * tail));
-  return hi ? (x >= 0.0 ? pos_hi : neg_hi) : lo_v;
+  formulas::ScalarOpsBase ops;
+  return formulas::acos_fast(ops, x);
 }
 
-// Odd degree-25 minimax polynomial for erf(x) on |x| < 1.25. Preserves +-0.0
-// and subnormal linearity erf(x) ~ (2/sqrt(pi)) * x.
 STANLI_BLOCK_ALWAYS_INLINE double erf_near_lane(double x) noexcept {
-  const double x2 = x * x;
-  const double x4 = x2 * x2;
-  const double x8 = x4 * x4;
-  const double p12 = madd(x2, kErfC2, kErfC1);
-  const double p34 = madd(x2, kErfC4, kErfC3);
-  const double p56 = madd(x2, kErfC6, kErfC5);
-  const double p78 = madd(x2, kErfC8, kErfC7);
-  const double p910 = madd(x2, kErfC10, kErfC9);
-  const double p1112 = madd(x2, kErfC12, kErfC11);
-  const double q14 = madd(x4, p34, p12);
-  const double q58 = madd(x4, p78, p56);
-  const double q912 = madd(x4, p1112, p910);
-  const double p = madd(x8, madd(x8, kErfC13, q912), q58);
-  const double q = madd(x8, p, q14);
-  const Dd p0 = two_prod(x, kTwoOverSqrtPiHi);
-  const double r = p0.hi + (p0.lo + madd(x * x2, q, x * kTwoOverSqrtPiLo));
-  return std::fabs(x) < kTrigNearZeroMax ? x * kTwoOverSqrtPiHi : r;
+  formulas::ScalarOpsBase ops;
+  return formulas::erf_near(ops, x);
 }
 
 // ---------------------------------------------------------------------------
