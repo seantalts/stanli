@@ -399,16 +399,19 @@ int main() {
   const std::string source = slurp("tests/fixtures/execution_legacy_ode.mir");
   const auto data = DataMap::from_json("{}");
   ExecutionTrace trace;
+  trace.forbid_mir = true;
   CompiledModel model;
   {
     ExecutionTraceScope scope(trace);
     model = compile_model(source, data);
+    trace.check();
   }
   auto manifest = execution_report(model, &trace);
   parse(manifest);
   check(has(manifest, "graph_rhs") && has(manifest, "region_rhs"),
         "manifest reaches nested callback sites");
-  check(!trace.events.empty(), "preparation interpreter observations captured");
+  check(trace.events.empty(),
+        "model compilation runs without entering the MIR interpreter");
   {
     auto rng_model =
         compile_model(slurp("tests/fixtures/execution_rng.mir"), data);

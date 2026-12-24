@@ -637,8 +637,8 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
         region_scalar_real(c, e.args[5], "algebra_solver relative tolerance");
     spec->function_tolerance =
         region_scalar_real(c, e.args[6], "algebra_solver function tolerance");
-    spec->max_num_steps =
-        region_scalar_int(c, e.args[7], "algebra_solver maximum steps");
+    spec->max_num_steps = static_cast<long>(
+        region_scalar_real(c, e.args[7], "algebra_solver maximum steps"));
   }
 
   const ir::RegionValue x = c.value(e.args[1]);

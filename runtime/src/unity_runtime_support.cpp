@@ -11,7 +11,6 @@
 #include "execution_report.cpp"    // NOLINT(bugprone-suspicious-include)
 #include "lower_host.cpp"          // NOLINT(bugprone-suspicious-include)
 #include "lower_solver_hooks.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "higher_order_eval.cpp"   // NOLINT(bugprone-suspicious-include)
 #include "callback_compile.cpp"    // NOLINT(bugprone-suspicious-include)
 #include "mir_tuples.cpp"          // NOLINT(bugprone-suspicious-include)
 #include "large_stack.cpp"         // NOLINT(bugprone-suspicious-include)

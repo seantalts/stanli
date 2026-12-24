@@ -35,6 +35,7 @@
 #ifndef STANLI_STANLIR_LOWER_MIR_HPP
 #define STANLI_STANLIR_LOWER_MIR_HPP
 
+#include <stanli/data.hpp>
 #include <stanli/function_view_shape.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/rhs_arg.hpp>
@@ -234,6 +235,9 @@ struct ModelLowerOptions {
   bool include_jacobian = true;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
+  // Refuse propto density calls whose dropped terms depend on autodiff types
+  // unavailable during compile-time evaluation.
+  bool refuse_propto = false;
   // A data-only integer read whose indices the region already resolved.
   std::function<bool(const mir::Expr&, long*)> extern_int;
   std::function<bool(const mir::Expr&, std::vector<long>*,
@@ -241,16 +245,10 @@ struct ModelLowerOptions {
       extern_ints;
   // A data-only real scalar: a caller's variable, or a complete UDF call
   // (which handles recursion without inlining a call tree), evaluated once
-  // by the host's data interpreter. The region substitutes its known
+  // by the host's compile-time evaluator. The region substitutes its known
   // integer locals first; it does not call the hook for an expression that
   // reads any other local.
   std::function<bool(const mir::Expr&, double*)> extern_real;
-  // A data-only call (real, or an integer array) that the lowerer has no
-  // rule for, such as csr_extract_w of data: its values in graph order and
-  // its view, evaluated once by the host's data interpreter. The same
-  // substitution of known integer locals applies as for extern_real.
-  std::function<bool(const mir::Expr&, OuterValue*, std::vector<double>*)>
-      extern_value;
   // Refuses a program whose plain function has more ops than this before
   // reverse-mode AD runs, so an oversized body costs no adjoint (0: no
   // limit).
@@ -271,15 +269,11 @@ struct ModelLowerOptions {
   // values. False for a name that is not data.
   std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
       bind_data;
+  // Raw DataMap lookup for FnReadData(dst, context__, "key") in prepare_data.
+  std::function<bool(const std::string&, DataMap::Entry*)> read_data;
   // write_array: each FnWriteParam is a column, returned as the next
   // result and described in LowerResult::columns.
   bool write_columns = false;
-  // A multiple assignment from a library call whose arguments are all data
-  // (csr_extract, svd of data): the host evaluates it while it compiles and
-  // returns each result's values in graph order, given the targets' views.
-  std::function<bool(const mir::Stmt&, const std::vector<OuterValue>&,
-                     std::vector<std::vector<double>>*)>
-      fold_results;
   ReduceSumPolicy reduce_sum;
 };
 
@@ -409,6 +403,85 @@ struct TransformInitsOptions {
 // OP_INIT_CONSTRAIN only on a live read.
 LowerResult lower_mir_transform_inits(const std::vector<mir::Stmt>& body,
                                       const TransformInitsOptions& options);
+
+// Options for lowering a slice [start, end) of `prepare_data` statements
+// (transformed data + data checks/loads) into a forward-only VM program.
+struct PrepareDataOptions {
+  const FunMap* funs = nullptr;
+  bool allow_rng = true;
+  bool suppress_print = false;
+  bool fold_reals = false;
+  bool propto = true;
+  bool refuse_propto = true;
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  std::function<bool(const std::string&, DataMap::Entry*)> read_data;
+  std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
+      higher_order;
+  // Optional: input variable names whose top-level Decl and direct FnReadData
+  // statements are skipped (prebound fast path).
+  const std::set<std::string>* skip_prebound_inputs = nullptr;
+  // Optional: input variable names that may hydrate from read_data on an
+  // uninitialized top-level Decl.
+  const std::set<std::string>* input_names = nullptr;
+  // Optional: compile-time integer evaluator used only during single-statement
+  // recovery when an extent/index expression calls a non-folding op.
+  std::function<bool(const mir::Expr&, long*)> fallback_int;
+};
+
+struct PrepareDataOutput {
+  std::string name;
+  OuterValue view;
+  bool known = false;
+  std::vector<double> known_values;  // graph order, when known
+  int output_index = -1;             // index into program->outs when !known
+};
+
+struct PrepareDataResult {
+  bool ok = false;
+  std::string why;
+  // When !ok: absolute index in `body` of the statement that refused.
+  size_t refused_stmt_index = 0;
+  // True when !ok is a recoverable Lowerer refusal (eligible for chunk split
+  // or compound-statement stepping) rather than a hard semantic error.
+  bool recoverable_refusal = false;
+  std::shared_ptr<const StanLirProgram> program;
+  std::vector<PrepareDataOutput> outputs;
+  bool used_rng = false;
+  bool needs_run = false;
+};
+
+PrepareDataResult lower_mir_prepare_data(const std::vector<mir::Stmt>& body,
+                                         size_t start, size_t end,
+                                         const PrepareDataOptions& options);
+
+// Options for evaluating a single MIR expression against host data/int
+// bindings via StanLIR (with an O(1) constant-fold fast path that skips
+// building a StanLirProgram/StanLirRunner when the expression folds cleanly).
+struct EvalExprOptions {
+  const FunMap* funs = nullptr;
+  bool suppress_print = false;
+  bool fold_reals = false;
+  bool propto = true;
+  bool refuse_propto = true;
+  bool allow_rng = false;
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
+      higher_order;
+  WaRng* rng = nullptr;
+};
+
+struct EvalExprResult {
+  bool ok = false;
+  std::string why;
+  OuterValue view;
+  std::vector<double> values;  // graph order
+  bool used_rng = false;
+};
+
+EvalExprResult eval_mir_expr(const mir::Expr& e,
+                             const EvalExprOptions& options);
 
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs
