@@ -14,7 +14,8 @@
   stanli_ir
   stanli_pipeline
   stanli_transform_mir
-  stanli_tuples))
+  stanli_tuples
+  stanli_vectorize))
 
 (executable
  (name stanli_stancjs)

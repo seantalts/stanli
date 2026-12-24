@@ -1685,8 +1685,8 @@ void check_tuple_interface() {
   check(at.value == 3.0 + 6.0 * 2.0 && at.gradient == 6.0,
         "tuple data is read under its keys in CmdStan's element order");
 
-  // stanc3 prefixes a C++ keyword with _stan_, which the finalizer strips;
-  // the CmdStan key is the source name.
+  // Legacy v5 documents still unmangle _stan_ C++ keyword prefixes; the
+  // CmdStan key is the source name.
   WireTuples mangled_wire;
   mangled_wire.types["_stan_class"] = tuple;
   mangled_wire.leaves = {{"_stan_class.1", "_stan_class", {{1, 1}}},
@@ -1703,7 +1703,7 @@ void check_tuple_interface() {
   mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
   mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
   const mir::Program unmangled =
-      decode_program(write_portable(mangled, mangled_wire));
+      decode_program(write_portable(mangled, mangled_wire, 5));
   const mir::detail::TupleLeaf* keyword =
       mir::detail::tuple_leaf(unmangled, "class.2");
   check(keyword && keyword->base == "class" && keyword->key == "class.2" &&
@@ -1875,6 +1875,56 @@ void check_function_annotations() {
   check(write_program_object(from_v5) ==
             write_program_object(decode_program(write_portable(unannotated))),
         "a v5 document with functions decodes as v6 without annotations");
+}
+
+void check_unexpanded_vectorize_diagnostic() {
+  using namespace build;
+  const auto make_program = [](bool vectorized, bool overloaded) {
+    mir::Program program;
+    mir::FunDef f;
+    f.name = "f";
+    f.arg_names = {"x"};
+    f.arg_views = {kReal};
+    f.arg_data_only = {false};
+    f.results = {kReal};
+    if (vectorized) f.annotations = {{"vectorize", {}}};
+    mir::Stmt ret;
+    ret.kind = mir::Stmt::Return;
+    ret.fn_args = {var("x", kReal)};
+    f.body = {ret};
+    program.fun_defs.push_back(std::move(f));
+    if (overloaded) {
+      mir::FunDef f_int;
+      f_int.name = "f";
+      f_int.arg_names = {"x"};
+      f_int.arg_views = {kInt};
+      f_int.arg_data_only = {true};
+      f_int.results = {kReal};
+      mir::Stmt ret_int;
+      ret_int.kind = mir::Stmt::Return;
+      ret_int.fn_args = {var("x", kInt, true)};
+      f_int.body = {ret_int};
+      program.fun_defs.push_back(std::move(f_int));
+    }
+    program.log_prob.push_back(decl("v", sized("SVector", {2})));
+    mir::Expr unexpanded =
+        call("f", {var("v", kVector)}, kVector, mir::Expr::Lib::UserDefined);
+    program.log_prob.push_back(target(call("sum", {unexpanded}, kReal)));
+    return program;
+  };
+  const char* const want =
+      "mir: unexpanded @vectorize call to f; this STANLI6 program was emitted "
+      "by an older compiler — recompile the model";
+  expect_error(write_portable(make_program(true, false)), want,
+               "unexpanded @vectorize call in STANLI6 reports recompile error");
+  expect_error(write_portable(make_program(false, false)),
+               "mir: user function argument type mismatch for f",
+               "non-@vectorize argument mismatch keeps original error");
+  expect_error(write_portable(make_program(true, true)), want,
+               "unexpanded overloaded @vectorize call reports recompile error");
+  expect_error(write_portable(make_program(false, true)),
+               "mir: no overload of f matches its call",
+               "non-@vectorize overload mismatch keeps original error");
 }
 
 void check_structural_rejections() {
@@ -2388,6 +2438,7 @@ int main() {
   check_nullary_math_constants();
   check_output_annotations();
   check_function_annotations();
+  check_unexpanded_vectorize_diagnostic();
   check_structural_rejections();
   check_v2_rejections();
 

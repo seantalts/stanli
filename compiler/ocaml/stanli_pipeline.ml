@@ -174,8 +174,12 @@ let guard f =
   | Ok (Error message) -> Error (Unsupported message)
   | Ok (Ok value) -> Ok value
 
-(* Split tuples. *)
-let split mir = guard (fun () -> Stanli_tuples.scalarize mir)
+(* Split tuples and expand @vectorize calls into loop overloads. *)
+let split mir =
+  guard (fun () ->
+      try Stanli_vectorize.expand (Stanli_tuples.scalarize mir)
+      with Stanli_ir.Not_supported message ->
+        raise (Portable_mir.Not_supported message))
 
 (* Upstream O1 with stability preserved and loop vectorization, but without
    function inlining: the runtime inlines every call itself when it lowers

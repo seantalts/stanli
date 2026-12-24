@@ -359,7 +359,7 @@ Program read_portable_payload(std::string_view payload, WireVersion version) {
   Program result = read_program(reader, version);
   reader.finish();
   validate_portable_program(result);
-  finalize_program(result);
+  finalize_program(result, version);
   return result;
 }
 
