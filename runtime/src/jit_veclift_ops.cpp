@@ -1263,9 +1263,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
           const Value t = get(s, k);
           Value pa = t, pb = t;
           if (bop == BinaryOp::Mul) {
-            const Value ra = get(va, k * sa), rb = get(vb, k * sb);
-            pa = b().mul(t, rb);
-            pb = b().mul(t, ra);
+            if (ca >= 0) pa = b().mul(t, get(vb, k * sb));
+            if (cb >= 0) pb = b().mul(t, get(va, k * sa));
           }
           if (ca >= 0) acc_adj(ca + 8 * k * sa, pa, ow, false);
           if (cb >= 0) acc_adj(cb + 8 * k * sb, pb, ow, bop == BinaryOp::Sub);
@@ -1278,9 +1277,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
         const Value t = get(s);
         Value pa = t, pb = t;
         if (bop == BinaryOp::Mul) {
-          const Value ra = get(va), rb = get(vb);
-          pa = b().mul(t, rb);
-          pb = b().mul(t, ra);
+          if (ca >= 0) pa = b().mul(t, get(vb));
+          if (cb >= 0) pb = b().mul(t, get(va));
         }
         if (ca >= 0) acc_adj(ca, pa, ow, false);
         if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
@@ -1359,11 +1357,9 @@ bool Emitter::lower_adj_accum(const Op& op) {
         return false;
       const bool neg_p = (op.aux & kRuleNegProduct) != 0;
       const bool neg_c = (op.aux & kRuleNegAddend) != 0;
-      const Value t = get(s), ra = get(va), rb = get(vb);
-      const Value p_a = b().mul(t, rb);  // product for a
-      const Value p_b = b().mul(t, ra);  // product for b
-      if (act[0]) acc_adj(coff(cells[0]) * 8, p_a, ow, neg_p);
-      if (act[1]) acc_adj(coff(cells[1]) * 8, p_b, ow, neg_p);
+      const Value t = get(s);
+      if (act[0]) acc_adj(coff(cells[0]) * 8, b().mul(t, get(vb)), ow, neg_p);
+      if (act[1]) acc_adj(coff(cells[1]) * 8, b().mul(t, get(va)), ow, neg_p);
       if (act[2]) acc_adj(coff(cells[2]) * 8, t, ow, neg_c);
       return true;
     }

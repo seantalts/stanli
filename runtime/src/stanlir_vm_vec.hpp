@@ -130,6 +130,14 @@ inline void adj_binary_fold_loop(BinaryOp bop, uint8_t law, const double* av,
                                  const double* sv, double* ca, double* cb,
                                  double* ea, double* eb, int64_t len,
                                  int64_t sa, int64_t sb) {
+  if (bop == BinaryOp::Mul) {
+    for (int64_t n = 0; n < len; ++n) {
+      const int64_t ia = n * sa, ib = n * sb;
+      if (ca) fold_cell(ca + ia, ea ? ea + ia : nullptr, sv[n] * bv[ib]);
+      if (cb) fold_cell(cb + ib, eb ? eb + ib : nullptr, sv[n] * av[ia]);
+    }
+    return;
+  }
   for (int64_t n = 0; n < len; ++n) {
     const int64_t ia = n * sa, ib = n * sb;
     double ta = -0.0, tb = -0.0;

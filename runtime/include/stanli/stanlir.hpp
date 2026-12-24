@@ -651,13 +651,24 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
         return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
       }
       case AdjMode::BinaryRule: {
-        const uint8_t r = binary_reads(static_cast<BinaryOp>(op.aux & 0xFFFFu));
+        const auto bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
+        if (bop == BinaryOp::Mul) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 2 && !act_b) || (k == 3 && !act_a) || k == 4;
+        }
+        const uint8_t r = binary_reads(bop);
         return (k == 2 && !(r & kReadsA)) || (k == 3 && !(r & kReadsB)) ||
                (k == 4 && !(r & kReadsY));
       }
       case AdjMode::TernaryRule: {
-        const uint8_t r =
-            ternary_reads(static_cast<TernaryOp>(op.aux & 0xFFFFu));
+        const auto top = static_cast<TernaryOp>(op.aux & 0xFFFFu);
+        if (top == TernaryOp::Fma) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 3 && !act_b) || (k == 4 && !act_a) || k == 5 || k == 6;
+        }
+        const uint8_t r = ternary_reads(top);
         return (k == 3 && !(r & kReadsA)) || (k == 4 && !(r & kReadsB)) ||
                (k == 5 && !(r & kReadsC)) || (k == 6 && !(r & kReadsY));
       }

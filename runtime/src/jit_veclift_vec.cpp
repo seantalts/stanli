@@ -949,10 +949,13 @@ struct VecGen {
     if (simple && apart && (sa == 0 || e.L(va) == n) &&
         (sb == 0 || e.L(vb) == n)) {
       const bool ow = (op.flags & kAdjOverwrite) != 0;
+      const bool need_a = bo != BinaryOp::Mul || act_b;
+      const bool need_b = bo != BinaryOp::Mul || act_a;
       in_mem(s);
-      in_mem(va);
-      in_mem(vb);
-      const Value ra = scalar_of(va), rb = scalar_of(vb);
+      if (need_a) in_mem(va);
+      if (need_b) in_mem(vb);
+      const Value ra = need_a ? scalar_of(va) : Value{};
+      const Value rb = need_b ? scalar_of(vb) : Value{};
       const auto term = [&](ValueId other, Value r) {
         return [&, other, r](Value k, Type t) {
           const Value sk = elem(s, Value{}, k, t);
@@ -1096,9 +1099,10 @@ struct VecGen {
         const bool neg_p = (op.aux & kRuleNegProduct) != 0;
         const bool neg_c = (op.aux & kRuleNegAddend) != 0;
         in_mem(s);
-        in_mem(va);
-        in_mem(vb);
-        const Value ra = scalar_of(va), rb = scalar_of(vb);
+        if (act[1]) in_mem(va);
+        if (act[0]) in_mem(vb);
+        const Value ra = act[1] ? scalar_of(va) : Value{};
+        const Value rb = act[0] ? scalar_of(vb) : Value{};
         const auto prod = [&](ValueId other, Value r) {
           return [&, other, r](Value k, Type t) {
             return b().mul(elem(s, Value{}, k, t), elem(other, r, k, t));
