@@ -9,7 +9,6 @@
 
 #include "lower_direct.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "mir_reader.cpp"           // NOLINT(bugprone-suspicious-include)
-#include "mir_vectorize.cpp"        // NOLINT(bugprone-suspicious-include)
 #include "mir_decode.cpp"           // NOLINT(bugprone-suspicious-include)
 #include "portable_mir_reader.cpp"  // NOLINT(bugprone-suspicious-include)
 #include "init_interp.cpp"          // NOLINT(bugprone-suspicious-include)

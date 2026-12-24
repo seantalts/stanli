@@ -1685,8 +1685,8 @@ void check_tuple_interface() {
   check(at.value == 3.0 + 6.0 * 2.0 && at.gradient == 6.0,
         "tuple data is read under its keys in CmdStan's element order");
 
-  // stanc3 prefixes a C++ keyword with _stan_, which the finalizer strips;
-  // the CmdStan key is the source name.
+  // Legacy v5 documents still unmangle _stan_ C++ keyword prefixes; the
+  // CmdStan key is the source name.
   WireTuples mangled_wire;
   mangled_wire.types["_stan_class"] = tuple;
   mangled_wire.leaves = {{"_stan_class.1", "_stan_class", {{1, 1}}},
@@ -1703,7 +1703,7 @@ void check_tuple_interface() {
   mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
   mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
   const mir::Program unmangled =
-      decode_program(write_portable(mangled, mangled_wire));
+      decode_program(write_portable(mangled, mangled_wire, 5));
   const mir::detail::TupleLeaf* keyword =
       mir::detail::tuple_leaf(unmangled, "class.2");
   check(keyword && keyword->base == "class" && keyword->key == "class.2" &&

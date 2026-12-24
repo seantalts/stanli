@@ -940,6 +940,174 @@ let collect_tuple_leaves input_vars output_vars =
       emit name out_constrained_st);
   List.rev !rev_leaves
 
+(* Alpha-rename nested declarations and loop variables that shadow a visible
+   name in an enclosing block, matching the flat binding discipline expected by
+   runtime lowering and evaluation. Handles else-if chains iteratively to avoid
+   deep recursion on JavaScript runtimes. *)
+let rename_shadowed (program : program) : program =
+  let fresh = ref 0 in
+  let rec lookup frames name =
+    match frames with
+    | [] -> None
+    | frame :: rest -> (
+        match String.Map.find_opt name frame with
+        | Some mapped -> Some mapped
+        | None -> lookup rest name) in
+  let declare frames name =
+    match frames with
+    | [] -> assert false
+    | frame :: rest ->
+        let mapped =
+          match lookup frames name with
+          | None -> name
+          | Some _ ->
+              incr fresh;
+              name ^ "shadow" ^ Int.to_string !fresh ^ "__" in
+        (String.Map.add ~key:name ~data:mapped frame :: rest, mapped) in
+  let rec r_expr frames (e : expr) : expr =
+    let desc =
+      match e.desc with
+      | Var (name, ft) -> (
+          match lookup frames name with
+          | Some mapped -> Var (mapped, ft)
+          | None -> e.desc)
+      | FunApp {kind; propto; args} ->
+          FunApp {kind; propto; args= List.map args ~f:(r_expr frames)}
+      | Indexed args -> Indexed (List.map args ~f:(r_expr frames))
+      | TernaryIf (c, t, f) ->
+          TernaryIf (r_expr frames c, r_expr frames t, r_expr frames f)
+      | EOr (a, b) -> EOr (r_expr frames a, r_expr frames b)
+      | EAnd (a, b) -> EAnd (r_expr frames a, r_expr frames b)
+      | IndexSingle a -> IndexSingle (r_expr frames a)
+      | IndexUpfrom a -> IndexUpfrom (r_expr frames a)
+      | IndexBetween (a, b) -> IndexBetween (r_expr frames a, r_expr frames b)
+      | IndexMulti a -> IndexMulti (r_expr frames a)
+      | LitInt _ | LitReal _ | LitStr _ | Unsupported | IndexAll -> e.desc in
+    {e with desc} in
+  let rec r_sized frames (st : sized_type) : sized_type =
+    { st with
+      dims= List.map st.dims ~f:(r_expr frames)
+    ; components= Option.map st.components ~f:(List.map ~f:(r_sized frames)) } in
+  let r_trans frames = function
+    | Lower e -> Lower (r_expr frames e)
+    | Upper e -> Upper (r_expr frames e)
+    | LowerUpper (a, b) -> LowerUpper (r_expr frames a, r_expr frames b)
+    | Offset e -> Offset (r_expr frames e)
+    | Multiplier e -> Multiplier (r_expr frames e)
+    | OffsetMultiplier (a, b) ->
+        OffsetMultiplier (r_expr frames a, r_expr frames b)
+    | other -> other in
+  let r_payload frames = function
+    | Payload_check {trans; var_name; value} ->
+        Payload_check
+          { trans= r_trans frames trans
+          ; var_name= Option.value (lookup frames var_name) ~default:var_name
+          ; value= r_expr frames value }
+    | Payload_write_param {unconstrain; value} ->
+        Payload_write_param
+          { unconstrain= Option.map unconstrain ~f:(r_trans frames)
+          ; value= r_expr frames value }
+    | (Payload_none | Payload_print_layout _) as p -> p in
+  let rec r_stmts frames acc = function
+    | [] -> (frames, List.rev acc)
+    | s :: rest ->
+        let frames, s = r_stmt frames s in
+        r_stmts frames (s :: acc) rest
+  and r_stmt frames (s : stmt) : _ * stmt =
+    match s with
+    | Decl {id; typ; data_only; init; read_transform; read_dims} ->
+        let typ =
+          match typ with
+          | Sized st -> Sized (r_sized frames st)
+          | Unsized _ as u -> u in
+        let init = Option.map init ~f:(r_expr frames) in
+        let read_transform = Option.map read_transform ~f:(r_trans frames) in
+        let read_dims = List.map read_dims ~f:(r_expr frames) in
+        let frames, id = declare frames id in
+        (frames, Decl {id; typ; data_only; init; read_transform; read_dims})
+    | Assignment {lhs; indices; rhs} ->
+        let indices = List.map indices ~f:(r_expr frames) in
+        let rhs = r_expr frames rhs in
+        let lhs = Option.value (lookup frames lhs) ~default:lhs in
+        (frames, Assignment {lhs; indices; rhs})
+    | MultiAssign {targets; call} ->
+        let call = r_expr frames call in
+        let targets =
+          List.map targets ~f:(fun t ->
+              Option.value (lookup frames t) ~default:t) in
+        (frames, MultiAssign {targets; call})
+    | TargetPE e -> (frames, TargetPE (r_expr frames e))
+    | JacobianPE e -> (frames, JacobianPE (r_expr frames e))
+    | NRFunApp {kind; args; payload} ->
+        let args = List.map args ~f:(r_expr frames) in
+        let payload = r_payload frames payload in
+        (frames, NRFunApp {kind; args; payload})
+    | Return es -> (frames, Return (List.map es ~f:(r_expr frames)))
+    | SList body ->
+        let frames, body = r_stmts frames [] body in
+        (frames, SList body)
+    | IfElse _ | Block [_] ->
+        (* Walk else-if chains (including Block/SList wrappers) iteratively to
+           avoid deep recursion on JavaScript runtimes. *)
+        let rec descend cur_frames links = function
+          | IfElse {cond; then_branch; else_branch= Some next} ->
+              let cond = r_expr cur_frames cond in
+              let _, then_branch =
+                r_stmt (String.Map.empty :: cur_frames) then_branch in
+              descend (String.Map.empty :: cur_frames)
+                (`Else (cond, then_branch) :: links) next
+          | IfElse {cond; then_branch; else_branch= None} ->
+              let cond = r_expr cur_frames cond in
+              let _, then_branch =
+                r_stmt (String.Map.empty :: cur_frames) then_branch in
+              (IfElse {cond; then_branch; else_branch= None}, links)
+          | Block [inner] ->
+              descend (String.Map.empty :: cur_frames) (`Block :: links) inner
+          | SList [inner] -> descend cur_frames (`SList :: links) inner
+          | other ->
+              let _, other = r_stmt cur_frames other in
+              (other, links) in
+        let tail, links = descend frames [] s in
+        let rebuilt =
+          List.fold_left links ~init:tail ~f:(fun els -> function
+            | `Else (cond, then_branch) ->
+                IfElse {cond; then_branch; else_branch= Some els}
+            | `Block -> Block [els]
+            | `SList -> SList [els]) in
+        (frames, rebuilt)
+    | Block body ->
+        let _, body = r_stmts (String.Map.empty :: frames) [] body in
+        (frames, Block body)
+    | For {loopvar; lower; upper; body} ->
+        let lower = r_expr frames lower in
+        let upper = r_expr frames upper in
+        let inner, loopvar = declare (String.Map.empty :: frames) loopvar in
+        let _, body = r_stmt inner body in
+        (frames, For {loopvar; lower; upper; body})
+    | While {cond; body} ->
+        let cond = r_expr frames cond in
+        let _, body = r_stmt (String.Map.empty :: frames) body in
+        (frames, While {cond; body})
+    | (Break | Continue | Skip | Unsupported _) as leaf -> (frames, leaf) in
+  let section ?(visible = []) body =
+    let base =
+      List.fold_left visible ~init:String.Map.empty ~f:(fun m name ->
+          String.Map.add ~key:name ~data:name m) in
+    snd (r_stmts [base] [] body) in
+  let wa_frames, wa_before_tp = r_stmts [String.Map.empty] [] program.wa_before_tp in
+  let wa_frames, wa_tp = r_stmts wa_frames [] program.wa_tp in
+  let _, wa_gq = r_stmts wa_frames [] program.wa_gq in
+  { program with
+    prepare_data= section program.prepare_data
+  ; log_prob= section program.log_prob
+  ; wa_before_tp
+  ; wa_tp
+  ; wa_gq
+  ; fun_defs=
+      List.map program.fun_defs ~f:(fun f ->
+          {f with body= section ~visible:f.arg_names f.body})
+  ; transform_inits= section program.transform_inits }
+
 let of_mir (program : Program.Typed.t) : program =
   check_split_overloads program.functions_block;
   let input_vars =
@@ -969,13 +1137,14 @@ let of_mir (program : Program.Typed.t) : program =
     lower_stmts String.Map.empty program.transform_inits in
   let tuple_leaves =
     collect_tuple_leaves program.input_vars program.output_vars in
-  { input_vars
-  ; prepare_data
-  ; log_prob
-  ; wa_before_tp
-  ; wa_tp
-  ; wa_gq
-  ; fun_defs
-  ; output_vars
-  ; transform_inits
-  ; tuple_leaves }
+  rename_shadowed
+    { input_vars
+    ; prepare_data
+    ; log_prob
+    ; wa_before_tp
+    ; wa_tp
+    ; wa_gq
+    ; fun_defs
+    ; output_vars
+    ; transform_inits
+    ; tuple_leaves }
