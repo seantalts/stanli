@@ -1681,7 +1681,9 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                         self.assertTrue(enabled(self.jobs[name], event))
 
     def run_step(self, name, view="", view_status=1, listing="[]", tarballs=6,
-                 main_tree="tree-a", sha_tree="tree-a"):
+                 main_tree="tree-a", sha_tree="tree-a", main_sha=None):
+        if main_sha is None:
+            main_sha = self.sha
         step = next(item for item in self.job["steps"] if item.get("name") == name)
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -1696,6 +1698,7 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                 '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
                 'if [ "$1" = api ]; then\n'
                 '  case "$2" in\n'
+                '    */commits/main) printf "%s" "$GH_MAIN_SHA" ;;\n'
                 '    *ref=main) printf "%s" "$GH_MAIN_TREE" ;;\n'
                 '    *ref=$GITHUB_SHA) printf "%s" "$GH_SHA_TREE" ;;\n'
                 '    *) exit 1 ;;\n'
@@ -1714,7 +1717,8 @@ class DevRuntimeReleaseTest(unittest.TestCase):
                          PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
                          GITHUB_SHA=self.sha, GH_LOG=str(log), GH_VIEW=view,
                          GH_VIEW_STATUS=str(view_status), GH_LIST=listing,
-                         GH_MAIN_TREE=main_tree, GH_SHA_TREE=sha_tree))
+                         GH_MAIN_TREE=main_tree, GH_SHA_TREE=sha_tree,
+                         GH_MAIN_SHA=main_sha))
             return result.returncode, log.read_text() if log.exists() else ""
 
     def publish(self, **kwargs):
@@ -1766,6 +1770,24 @@ class DevRuntimeReleaseTest(unittest.TestCase):
         self.assertIn("gh release delete dev-0123456789ab --yes", log)
         self.assertNotIn("gh release upload", log)
         self.assertNotIn("--draft=false", log)
+
+    def test_superseded_main_commit_skips_publish_and_deletes_draft(self):
+        newer = "fedcba9876543210fedcba9876543210fedcba98"
+        status, log = self.publish(main_sha=newer)
+        self.assertEqual(status, 0)
+        self.assertNotIn("gh release create", log)
+        self.assertNotIn("gh release upload", log)
+        status, log = self.publish(view="true", view_status=0, main_sha=newer)
+        self.assertEqual(status, 0)
+        self.assertIn("gh release delete dev-0123456789ab --yes", log)
+        self.assertNotIn("gh release upload", log)
+
+    def test_superseded_main_commit_skips_prune(self):
+        newer = "fedcba9876543210fedcba9876543210fedcba98"
+        status, log = self.run_step("Prune old dev releases", main_sha=newer)
+        self.assertEqual(status, 0)
+        self.assertNotIn("gh release delete", log)
+        self.assertNotIn("gh release list", log)
 
     def test_a_missing_platform_publishes_nothing(self):
         status, log = self.publish(tarballs=5)
@@ -2528,6 +2550,14 @@ class SilentFailureGuardTest(unittest.TestCase):
         dev_conc = doc["jobs"]["dev-runtime-release"]["concurrency"]
         self.assertEqual(dev_conc["group"], "dev-runtime-release")
         self.assertEqual(dev_conc["cancel-in-progress"], "false")
+
+    def test_asan_jit_creates_stanc_dir_before_install(self):
+        step = next(s for s in workflow("wheels.yml")["jobs"]["asan-jit"]["steps"]
+                    if s.get("name") == "Stage stanli-compile")
+        script = step["run"]
+        self.assertIn("mkdir -p deps/stanc3", script)
+        self.assertLess(script.index("mkdir -p deps/stanc3"),
+                        script.index("install -m 755 browser-compilers/stanli-compile"))
 
 if __name__ == "__main__":
     unittest.main()

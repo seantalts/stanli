@@ -2607,6 +2607,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
+          mkdir -p deps/stanc3
           install -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Swap, so a compiler memory spike degrades instead of killing
@@ -4383,6 +4384,16 @@ jobs:
             echo "$tag is already published"
             exit 0
           fi
+          # Per-SHA concurrency lets main runs finish out of order, so an
+          # older commit must never publish over or prune a newer main head.
+          main_sha=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$main_sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::Main is now at $main_sha (past $GITHUB_SHA), so $tag is skipped."
+            if [ "$draft" = true ]; then
+              gh release delete "$tag" --yes
+            fi
+            exit 0
+          fi
           # GitHub refuses (HTTP 403) to let GITHUB_TOKEN create a tag at a
           # commit whose workflow files match no branch head. That happens
           # when a pull request that changes them merges while this run is
@@ -4411,6 +4422,11 @@ jobs:
       - name: Prune old dev releases
         continue-on-error: true
         run: |
+          main_sha=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$main_sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::Main is now at $main_sha (past $GITHUB_SHA), skipping dev release prune."
+            exit 0
+          fi
           gh release list --limit 1000 --exclude-drafts \
               --json tagName,publishedAt |
             jq -r '[.[] | select(.tagName | startswith("dev-"))]
