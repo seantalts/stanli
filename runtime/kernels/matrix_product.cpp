@@ -533,16 +533,21 @@ void gemm_bwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb, bool full_adj) {
         return;
       }
     }
+    constexpr Eigen::UpLoType kTransTri =
+        (Tri == Eigen::Lower) ? Eigen::Upper : Eigen::Lower;
+    static_assert(Tri == Eigen::Lower || Tri == Eigen::Upper,
+                  "gemm_bwd_left_tri only supports Lower/Upper");
     CMapM A(A_ptr, n, n);
     CMapM dO(dO_ptr, n, cb);
     if (!overlap) {
-      MapM(dB_ptr, n, cb).noalias() += A.triangularView<Tri>().transpose() * dO;
+      MapM(dB_ptr, n, cb).noalias() +=
+          A.transpose().template triangularView<kTransTri>() * dO;
     } else {
       ScratchMark mark(ctx_scratch(ctx));
       MapM tmp(
           mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(cb)),
           n, cb);
-      tmp.noalias() = A.triangularView<Tri>().transpose() * dO;
+      tmp.noalias() = A.transpose().template triangularView<kTransTri>() * dO;
       MapM(dB_ptr, n, cb) += tmp;
     }
   }
@@ -571,17 +576,21 @@ void gemm_bwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n, bool full_adj) {
       }
     }
     if (!done) {
+      constexpr Eigen::UpLoType kTransTri =
+          (Tri == Eigen::Lower) ? Eigen::Upper : Eigen::Lower;
+      static_assert(Tri == Eigen::Lower || Tri == Eigen::Upper,
+                    "gemm_bwd_right_tri only supports Lower/Upper");
       CMapM dO(dO_ptr, ra, n);
       CMapM B(B_ptr, n, n);
       if (!overlap) {
         MapM(dA_ptr, ra, n).noalias() +=
-            dO * B.triangularView<Tri>().transpose();
+            dO * B.transpose().template triangularView<kTransTri>();
       } else {
         ScratchMark mark(ctx_scratch(ctx));
         MapM tmp(mark.alloc<double>(static_cast<size_t>(ra) *
                                     static_cast<size_t>(n)),
                  ra, n);
-        tmp.noalias() = dO * B.triangularView<Tri>().transpose();
+        tmp.noalias() = dO * B.transpose().template triangularView<kTransTri>();
         MapM(dA_ptr, ra, n) += tmp;
       }
     }
