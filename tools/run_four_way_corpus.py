@@ -107,7 +107,17 @@ def main(argv=None):
             cases = ci.corpus_cases(
                 pdb_path, collection=args.collection, include_language=True)
         else:
-            cases = ci.local_cases(include_language=True)
+            if args.collection == "posteriordb":
+                sys.exit("--collection posteriordb requires --pdb")
+            local = ci.local_cases(include_language=True)
+            if args.collection == "all":
+                cases = local
+            else:
+                wanted = ci.GROUPS.get(args.collection, {args.collection})
+                cases = {
+                    name: case for name, case in local.items()
+                    if case.collection in wanted
+                }
 
         compile_jobs = []
         data_map = {}
@@ -154,7 +164,7 @@ def main(argv=None):
 
         if emit_failures:
             for name, msg in sorted(emit_failures):
-                print(f"EMIT_SKIP [model={name}] {msg}", flush=True)
+                print(f"EMIT_FAIL [model={name}] {msg}", flush=True)
 
         manifest_path = Path(args.manifest_out).resolve() if args.manifest_out else (tmp_dir / "manifest.tsv")
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +180,7 @@ def main(argv=None):
         print(
             f"run_four_way_corpus: manifest={len(entries)} "
             f"(corpus={len(emitted)} fixtures={fixture_count} "
-            f"emit_skips={len(emit_failures)}) prep={prep_s:.2f}s",
+            f"emit_failures={len(emit_failures)}) prep={prep_s:.2f}s",
             flush=True,
         )
         if not entries:
@@ -191,8 +201,14 @@ def main(argv=None):
         if args.jit_only:
             cmd.append("--jit-only")
         rc = subprocess.call(cmd, env=env)
+        if emit_failures and rc == 0:
+            rc = 1
         total_s = time.monotonic() - t0
-        print(f"run_four_way_corpus: rc={rc} total_elapsed={total_s:.2f}s", flush=True)
+        print(
+            f"run_four_way_corpus: rc={rc} emit_failures={len(emit_failures)} "
+            f"total_elapsed={total_s:.2f}s",
+            flush=True,
+        )
         return rc
     finally:
         if args.keep_tmp:
