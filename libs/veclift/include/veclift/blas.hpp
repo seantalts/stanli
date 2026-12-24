@@ -121,7 +121,7 @@ int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
           int64_t ldc);
 
 // Register-resident (n = 1..4) and stack-scratch (n = 5..16) small-matrix
-// linear algebra micro-kernels.
+// pure linear algebra micro-kernels.
 //
 // Return codes:
 //   0  success
@@ -159,18 +159,6 @@ int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                         const double* b, int64_t ldb, double* x, int64_t ldx,
                         double sym_tol = 1e-8) noexcept;
 
-int spd_solve_left_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
-                       const double* x, int64_t ldx, const double* g,
-                       int64_t ldg, bool divisor_var, bool dividend_var,
-                       double* adj_a, int64_t ld_aa, double* adj_b,
-                       int64_t ld_ab) noexcept;
-
-int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
-                        const double* x, int64_t ldx, const double* g,
-                        int64_t ldg, bool divisor_var, bool dividend_var,
-                        double* adj_a, int64_t ld_aa, double* adj_b,
-                        int64_t ld_ab) noexcept;
-
 int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
          const double* a, int64_t lda, double* b, int64_t ldb) noexcept;
 
@@ -182,18 +170,6 @@ int orgqr(int64_t m, int64_t n, double* a, int64_t lda,
 int qr_solve_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                  const double* b, int64_t ldb, double* x, int64_t ldx,
                  double* qr_out = nullptr, double* tau_out = nullptr) noexcept;
-
-int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
-                 const double* x, int64_t ldx, const double* g, int64_t ldg,
-                 const double* qr_in, const double* tau_in, bool divisor_var,
-                 bool dividend_var, double* adj_a, int64_t ld_aa, double* adj_b,
-                 int64_t ld_ab) noexcept;
-
-// Register-resident (n = 1..4) multi_normal_cholesky forward; returns -1 for
-// n > 4.
-int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
-            unsigned mask, bool propto, bool record, double* scratch,
-            double* out_logp) noexcept;
 
 }  // namespace small
 

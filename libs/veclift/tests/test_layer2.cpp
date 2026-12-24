@@ -1,6 +1,6 @@
 // Standalone unit tests for veclift Layer 2 headers and BLAS/small_linalg:
 //   - veclift/cache.hpp       (OwnedExecMem, EpochInitState, OnceCache)
-//   - veclift/loop.hpp        (emit_for_simd, strided/hsum)
+//   - veclift/loop.hpp        (load_strided_col, store_strided_col)
 //   - veclift/math_tables.hpp (kExpTab, kLogTab sanity)
 //   - veclift/math.hpp        (F64 & F64V emitters across W = 2, 4, 8)
 //   - veclift/blas.hpp        (0-spill codegen across all targets + native ops)
@@ -228,135 +228,40 @@ void test_cache() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. loop.hpp (W = 2, 4, 8 via interpreter + native host)
+// 2. loop.hpp (strided load/store for W = 2, 4, 8 via interpreter)
 // ---------------------------------------------------------------------------
 void test_loop() {
   for (int W : {2, 4, 8}) {
     veclift::Function fn;
     veclift::Builder b(fn, W,
-                       veclift::Sig{veclift::Type::F64,
+                       veclift::Sig{veclift::Type::Void,
                                     {veclift::Type::I64, veclift::Type::I64,
                                      veclift::Type::I64},
                                     0b011});
-    const auto px = b.arg(0);
-    const auto py = b.arg(1);
-    const auto n = b.arg(2);
-    const auto z = b.splat(b.cf64(0.0));
-    const auto tag = veclift::loop::may_alias_ro();
-    veclift::loop::SimdLoopConfig cfg{W, /*unroll4=*/true, /*unroll2=*/true};
-    auto out = veclift::loop::emit_for_simd(
-        b, n, cfg, {veclift::Type::F64V}, {z},
-        [&](veclift::Value i, int unroll,
-            const std::vector<veclift::Value>& c) {
-          veclift::Value acc = c[0];
-          const veclift::Value off = b.shl(i, b.ci64(3));
-          const veclift::Value xp = b.add(px, off);
-          const veclift::Value yp = b.add(py, off);
-          for (int u = 0; u < unroll; ++u) {
-            const int32_t disp = u * W * 8;
-            const auto xv = b.load(veclift::Type::F64V, xp, disp, tag);
-            const auto yv = b.load(veclift::Type::F64V, yp, disp, tag);
-            acc = b.add(acc, b.mul(xv, yv));
-          }
-          return std::vector<veclift::Value>{acc};
-        },
-        [&](veclift::Value i, const std::vector<veclift::Value>& c) {
-          const auto xv = b.load_idx(veclift::Type::F64, px, i, 3, tag);
-          const auto yv = b.load_idx(veclift::Type::F64, py, i, 3, tag);
-          const auto acc =
-              b.insert(c[0], b.add(b.extract(c[0], 0), b.mul(xv, yv)), 0);
-          return std::vector<veclift::Value>{acc};
-        });
-    b.ret(veclift::loop::hsum_f64v(b, W, out[0]));
-
-    std::string err;
-    CHECK(veclift::verify(fn, &err));
-
-    std::vector<double> x(73), y(73);
-    double expected = 0.0;
-    for (size_t i = 0; i < x.size(); ++i) {
-      x[i] = 0.25 * static_cast<double>(i + 1);
-      y[i] = 0.5 * static_cast<double>(73 - i);
-      expected += x[i] * y[i];
-    }
-    for (int64_t len : {int64_t{0}, int64_t{1}, int64_t{7}, int64_t{15},
-                        int64_t{31}, int64_t{37}, int64_t{73}}) {
-      double ref = 0.0;
-      for (int64_t i = 0; i < len; ++i) ref += x[i] * y[i];
-      uint64_t args[3] = {
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x.data())),
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(y.data())),
-          static_cast<uint64_t>(len)};
-      uint64_t res = 0;
-      CHECK(veclift::interp(fn, W, args, &res, &err));
-      CHECK_NEAR(veclift::sem::f64(res), ref, 1e-11);
-    }
-    (void)expected;
-  }
-
-  // Test strided load/store + hmax_f64v via interpreter.
-  {
-    const int W = 4;
-    veclift::Function fn;
-    veclift::Builder b(fn, W,
-                       veclift::Sig{veclift::Type::F64,
-                                    {veclift::Type::I64, veclift::Type::I64,
-                                     veclift::Type::I64},
-                                    0b011});
-    const auto tag = veclift::loop::may_alias_rw();
+    const veclift::MemTag tag{0, /*readonly=*/false, /*movable=*/false};
     const auto v =
         veclift::loop::load_strided_col(b, W, b.arg(0), b.arg(2), 1, tag);
     veclift::loop::store_strided_col(b, W, v, b.arg(1), b.arg(2), 0, tag);
-    b.ret(veclift::loop::hmax_f64v(b, W, v));
-    std::string err;
-    CHECK(veclift::verify(fn, &err));
-    double src[12] = {0, 1.5, 9, 0, 3.25, 9, 0, -2.0, 9, 0, 7.5, 9};
-    double dst[12] = {};
-    uint64_t args[3] = {static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src)),
-                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)),
-                        static_cast<uint64_t>(3 * 8)};
-    uint64_t res = 0;
-    CHECK(veclift::interp(fn, W, args, &res, &err));
-    CHECK_NEAR(veclift::sem::f64(res), 7.5, 0.0);
-    CHECK_NEAR(dst[0], 1.5, 0.0);
-    CHECK_NEAR(dst[3], 3.25, 0.0);
-    CHECK_NEAR(dst[6], -2.0, 0.0);
-    CHECK_NEAR(dst[9], 7.5, 0.0);
-  }
-
-  // Test hmax_f64v NaN propagation across every lane for W = 2, 4, 8.
-  for (int W : {2, 4, 8}) {
-    veclift::Function fn;
-    veclift::Builder b(
-        fn, W, veclift::Sig{veclift::Type::F64, {veclift::Type::I64}, 0b1});
-    const auto v = b.load(veclift::Type::F64V, b.arg(0), 0);
-    b.ret(veclift::loop::hmax_f64v(b, W, v));
+    b.ret();
     std::string err;
     CHECK(veclift::verify(fn, &err));
 
-    std::vector<double> vals(static_cast<size_t>(W));
-    // All finite, varying positions.
-    for (int i = 0; i < W; ++i) vals[static_cast<size_t>(i)] = -5.0 + i * 2.0;
-    uint64_t arg =
-        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vals.data()));
-    uint64_t res = 0;
-    CHECK(veclift::interp(fn, W, &arg, &res, &err));
-    CHECK_NEAR(veclift::sem::f64(res), -5.0 + (W - 1) * 2.0, 0.0);
-
-    // All negative.
-    for (int i = 0; i < W; ++i) vals[static_cast<size_t>(i)] = -10.0 - i;
-    CHECK(veclift::interp(fn, W, &arg, &res, &err));
-    CHECK_NEAR(veclift::sem::f64(res), -10.0, 0.0);
-
-    // NaN in EVERY lane 0..W-1 must propagate NaN.
-    for (int nan_lane = 0; nan_lane < W; ++nan_lane) {
-      for (int i = 0; i < W; ++i) {
-        vals[static_cast<size_t>(i)] = 1.0 + i;
-      }
-      vals[static_cast<size_t>(nan_lane)] =
-          std::numeric_limits<double>::quiet_NaN();
-      CHECK(veclift::interp(fn, W, &arg, &res, &err));
-      CHECK(std::isnan(veclift::sem::f64(res)));
+    std::vector<double> src(static_cast<size_t>(W * 3), 0.0);
+    std::vector<double> dst(static_cast<size_t>(W * 3), -99.0);
+    for (int r = 0; r < W; ++r) {
+      src[static_cast<size_t>(r * 3 + 1)] = 1.5 + 2.25 * r - (r == 2 ? 7.5 : 0);
+      src[static_cast<size_t>(r * 3 + 2)] = 9.0;
+    }
+    uint64_t args[3] = {
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src.data())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst.data())),
+        static_cast<uint64_t>(3 * 8)};
+    CHECK(veclift::interp(fn, W, args, nullptr, &err));
+    for (int r = 0; r < W; ++r) {
+      CHECK_NEAR(dst[static_cast<size_t>(r * 3)],
+                 src[static_cast<size_t>(r * 3 + 1)], 0.0);
+      CHECK_NEAR(dst[static_cast<size_t>(r * 3 + 1)], -99.0, 0.0);
+      CHECK_NEAR(dst[static_cast<size_t>(r * 3 + 2)], -99.0, 0.0);
     }
   }
 }
@@ -506,7 +411,7 @@ void test_blas() {
 
   // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return
   // -1.
-  CHECK(veclift::blas::small::info().num_kernels == 41);
+  CHECK(veclift::blas::small::info().num_kernels == 22);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
     for (int64_t j = 0; j < n; ++j) {
