@@ -731,7 +731,8 @@ void StanLirRunner::reverse_continue(const double* out_adj, double lp_adj,
   impl_->interp.reverse_continue(out_adj, lp_adj, in_adj);
 }
 
-double StanLirRunner::forward_values(const double* in, double* out) {
+double StanLirRunner::forward_values(const double* in, double* out,
+                                     WaRng* rng) {
   const StanLirProgram& p = *impl_->program;
   const uint32_t fn = p.plain_fn != kNone       ? p.plain_fn
                       : p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn
@@ -739,7 +740,7 @@ double StanLirRunner::forward_values(const double* in, double* out) {
   if (fn == kNone)
     throw std::logic_error("StanLIR: the program has no value function");
   impl_->on_run(impl_->values_group);
-  const double lp = impl_->interp.forward_double(in);
+  const double lp = impl_->interp.forward_double(in, rng);
   if (out) impl_->interp.read_results(fn, out);
   return lp;
 }

@@ -1840,7 +1840,7 @@ KernelState* record_state_shape(const KernelShape& shape) {
 // KernelShape::kMaxInputs inputs and rejects one more before it indexes
 // the array. It carries the site's udata, and kernel_shape(site) follows
 // the site's unit_seed mark unless the caller overrides it.
-// test_mir_reduction_fallback checks call_shape the same way.
+// test_stanlir_reduction_ops checks call_shape the same way.
 void test_kernel_shape_bounds() {
   auto rejects = [](const std::function<void()>& f) {
     try {
@@ -11307,6 +11307,9 @@ void test_vm_frame_and_chunk_edges() {
     const uint32_t site = b.add_site(site_of(nested_chunk_forward, nullptr, 1));
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     const ValueId a = b.param(Type::vec(N));
+    // A top-level target_add outside the chunk loop ensures a nested
+    // evaluation on the same runner does not inherit the outer chunk's capture.
+    b.target_add(b.constant(10.0));
     b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
                [&](ValueId iv, const std::vector<ValueId>&) {
                  const ValueId xi = b.extract(a, {iv});
@@ -11322,6 +11325,7 @@ void test_vm_frame_and_chunk_edges() {
     std::vector<double> p(N);
     double sum = 0.0;
     for (int k = 0; k < N; ++k) sum += (p[(size_t)k] = (double)(k + 1));
+    const double expect_one = 10.0 + sum;
     NestedChunkCall& g = g_nested_chunk;
     const auto run = [&](bool nested, bool throw_inner) {
       g = NestedChunkCall{};
@@ -11330,13 +11334,13 @@ void test_vm_frame_and_chunk_edges() {
       g.throw_inner = throw_inner;
       return r.forward_double(p.data());
     };
-    expect_eq("nested_chunk plain lp", run(false, false), sum);
+    expect_eq("nested_chunk plain lp", run(false, false), expect_one);
     // The nested run leaves its own sum in lp, and the outer chunk adds its
     // sum to that.
     const double lp = run(true, false);
     expect_true("nested_chunk ran nested", g.nested_done);
-    expect_eq("nested_chunk inner lp", g.inner_lp, sum);
-    expect_eq("nested_chunk outer lp", lp, 2.0 * sum);
+    expect_eq("nested_chunk inner lp", g.inner_lp, expect_one);
+    expect_eq("nested_chunk outer lp", lp, 2.0 * expect_one - 10.0);
     bool threw = false;
     try {
       run(true, true);
@@ -11345,8 +11349,9 @@ void test_vm_frame_and_chunk_edges() {
     }
     expect_true("nested_chunk inner throw fails the outer run", threw);
     expect_eq("nested_chunk depth unwound", (int64_t)g.depth, (int64_t)0);
-    expect_eq("nested_chunk reuse nested lp", run(true, false), 2.0 * sum);
-    expect_eq("nested_chunk reuse plain lp", run(false, false), sum);
+    expect_eq("nested_chunk reuse nested lp", run(true, false),
+              2.0 * expect_one - 10.0);
+    expect_eq("nested_chunk reuse plain lp", run(false, false), expect_one);
   }
 
   // 4. A chunk-reduce loop (that the block executor does not take) whose
@@ -11446,6 +11451,39 @@ void test_vm_frame_and_chunk_edges() {
                 same_bits(got.adj[(size_t)(1 + kBad)], -1.5));
     expect_true("chunk_fail_writes later trips untouched",
                 same_bits(got.adj[(size_t)(1 + kBad + 1)], 0.0));
+  }
+
+  // 5. A valid zero-length adjoint cell (vec(0), n_adj == 0, frame.adj == null)
+  // must be treated as a valid no-op by AdjZero, AdjRead, and AdjAccum rather
+  // than mistaken for a missing cell.
+  {
+    Module em;
+    Builder b(em);
+    const uint32_t fn_idx = b.begin_function(FunctionRole::LogProb);
+    const ValueId z = b.param(Type::vec(0));
+    b.emit(OpKind::AdjZero, 0, {z}, {}, 0, 0, kEffect);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {z, z}, {}, 0, 0,
+           kEffect | kAdjOverwrite);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Assign, {z, z}, {}, 0, 0,
+           kEffect);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Lp, {z}, {}, 0, 0,
+           kEffect | kAdjOverwrite);
+    (void)b.emit1(OpKind::AdjRead, 0, {z}, Type::vec(0));
+    Function& fn = em.functions[fn_idx];
+    fn.val_to_adj_cell.assign(em.types.size(), kNone);
+    fn.val_to_adj_cell[z.v] = 0;
+    fn.adj_cell_offset = {0};
+    fn.n_adj = 0;
+    layout_values(em);
+    IrFrame f;
+    f.vals = nullptr;
+    f.n_vals = 0;
+    f.adj = nullptr;
+    f.n_adj = 0;
+    f.pool = em.pool.data();
+    expect_eq("empty_adj_cell rc == 0", (int64_t)interpret(em, fn_idx, f),
+              (int64_t)0);
+    expect_true("empty_adj_cell no exception", !f.exception);
   }
 }
 

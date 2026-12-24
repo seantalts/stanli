@@ -20,11 +20,13 @@
 // not hide the next one. The exit status is 0 once the model compiled; read
 // the per-point results.
 //
-// --status-json PATH writes what the run found out as JSON lines, one
-// record each, flushed as written: a "compile" record, then a "point"
-// record per evaluated point. tools/check_status.py documents the fields
-// and reads them. stdout keeps the values and stderr the human-readable
-// notes.
+// --status-json PATH is the machine-readable JSON-lines result protocol:
+// one record per line, flushed as written (a "compile" record, then a
+// "point" record per evaluated point carrying lp_grad and wa values). When
+// --status-json is given, stdout is kept strictly for model print() output
+// (and stderr holds human-readable notes). tools/check_status.py documents
+// and reads the records. Without --status-json, stdout carries a concise
+// human-readable summary (OK / COMPILE_FAIL / EVAL_FAIL / WANAMES / WAVALS).
 //
 // The model is compiled by the embedded stanc3 pipeline, the same one
 // stanli_run and the language packages use. A build without the embedded
@@ -50,7 +52,6 @@
 #include "check_protocol.hpp"
 
 #include <stanli/compile.hpp>
-#include <stanli/mir_decode.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/rng_draw.hpp>
@@ -74,6 +75,7 @@
 
 using stanli::check_protocol::build_once;
 using stanli::check_protocol::eval_point;
+using stanli::check_protocol::format_real;
 using stanli::check_protocol::one_line;
 using stanli::check_protocol::parse_points;
 using Json = stanli::json::Value;
@@ -86,6 +88,7 @@ class StatusFile {
     file_ = std::fopen(path.c_str(), "w");
     if (!file_) throw std::runtime_error("cannot write status file " + path);
   }
+  bool is_open() const { return file_ != nullptr; }
   void write(const Json& record) {
     if (!file_) return;
     // dump() replaces any byte of a message that is not UTF-8.
@@ -134,14 +137,7 @@ static Json failure(const char* stage, const std::exception& e) {
 }
 
 // MSVC's printf writes NaN as -nan(ind), which no reader parses.
-static void print_real(double x) {
-  if (std::isnan(x))
-    std::printf(" nan");
-  else if (std::isinf(x))
-    std::printf(x > 0 ? " inf" : " -inf");
-  else
-    std::printf(" %.17g", x);
-}
+static void print_real(double x) { std::printf(" %s", format_real(x).c_str()); }
 
 static void print_sweep_point(int k, double lp,
                               const std::vector<double>& grad) {
@@ -158,44 +154,6 @@ static std::string read_mir(const std::string& path) {
   contents << file.rdbuf();
   if (file.bad()) throw std::runtime_error("cannot read MIR file " + path);
   return contents.str();
-}
-
-// True if any expression in log_prob or user functions carries fn_propto
-// (i.e. a ~ statement, _lupdf/_lupmf call, or propto callback reference).
-static bool expr_has_propto(const stanli::mir::Expr& e) {
-  if (e.fn_propto) return true;
-  for (const auto& a : e.args)
-    if (expr_has_propto(a)) return true;
-  return false;
-}
-
-static bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts);
-
-static bool stmt_has_propto(const stanli::mir::Stmt& s) {
-  if (expr_has_propto(s.init) || expr_has_propto(s.rhs) ||
-      expr_has_propto(s.target) || expr_has_propto(s.lower) ||
-      expr_has_propto(s.upper) || expr_has_propto(s.cond))
-    return true;
-  for (const auto& e : s.lhs_idx)
-    if (expr_has_propto(e)) return true;
-  for (const auto& e : s.fn_args)
-    if (expr_has_propto(e)) return true;
-  for (const auto& e : s.read_dims)
-    if (expr_has_propto(e)) return true;
-  return stmts_has_propto(s.body);
-}
-
-static bool stmts_has_propto(const std::vector<stanli::mir::Stmt>& stmts) {
-  for (const auto& s : stmts)
-    if (stmt_has_propto(s)) return true;
-  return false;
-}
-
-static bool mir_has_propto(const stanli::mir::Program& p) {
-  if (stmts_has_propto(p.log_prob)) return true;
-  for (const auto& f : p.fun_defs)
-    if (stmts_has_propto(f.body)) return true;
-  return false;
 }
 
 int main(int argc, char** argv) {
@@ -359,9 +317,11 @@ int main(int argc, char** argv) {
     status.write(failure("stanc", e));
     const std::string what = e.what();
     std::fprintf(stderr, "%s\n", what.c_str());
-    std::printf("COMPILE_FAIL %s\n",
-                points.empty() ? what.substr(0, what.find('\n')).c_str()
-                               : one_line(what).c_str());
+    if (!status.is_open()) {
+      std::printf("COMPILE_FAIL %s\n",
+                  points.empty() ? what.substr(0, what.find('\n')).c_str()
+                                 : one_line(what).c_str());
+    }
     return 1;
   }
 
@@ -455,7 +415,10 @@ int main(int argc, char** argv) {
     const size_t nl = what.find('\n');
     if (nl != std::string::npos && points.empty()) what = what.substr(0, nl);
     if (!points.empty()) what = one_line(what);
-    std::printf("COMPILE_FAIL %s\n", what.c_str());
+    if (status.is_open())
+      std::fprintf(stderr, "%s\n", e.what());
+    else
+      std::printf("COMPILE_FAIL %s\n", what.c_str());
     return 1;
   }
 
@@ -470,7 +433,7 @@ int main(int argc, char** argv) {
     }
     status.write({{"record", "compile"},
                   {"ok", true},
-                  {"has_propto", mir_has_propto(stanli::decode_program(mir))},
+                  {"has_propto", cm.has_propto},
                   {"interpreter_fallbacks", Json::array()},
                   {"write_array", wa}});
   }
@@ -540,7 +503,7 @@ int main(int argc, char** argv) {
       const auto wa_failed = [&](const std::exception& we) {
         record["write_array"] = {
             {"ok", false}, {"error", error_kind(we)}, {"message", we.what()}};
-        if (wa_values)
+        if (wa_values && !status.is_open())
           std::printf("WANAMES FAIL %s\nWAVALS FAIL\n", msg(we.what()).c_str());
       };
       const auto wa_done = [&](size_t columns, int64_t values, int64_t bad) {
@@ -583,18 +546,33 @@ int main(int argc, char** argv) {
           }
           wa_done(cm.write_array->columns.size(), width, bad);
           if (wa_values) {
-            std::string joined;
-            for (const auto& nm :
-                 stanli::CompiledModel::csv_names(cm.write_array->columns)) {
-              if (!joined.empty()) joined += ',';
-              joined += nm;
-            }
-            std::printf("WANAMES %s\nWAVALS", joined.c_str());
+            const auto names =
+                stanli::CompiledModel::csv_names(cm.write_array->columns);
+            Json::Array wa_names_json;
+            wa_names_json.reserve(names.size());
+            for (const auto& nm : names) wa_names_json.emplace_back(nm);
+            Json::Array wa_vals_json;
+            wa_vals_json.reserve(static_cast<size_t>(width));
             for (const auto& c : cm.write_array->columns) {
               const double* p = wex.value_ptr(c.slot);
-              for (int64_t i = 0; i < c.len; ++i) print_real(p[i]);
+              for (int64_t i = 0; i < c.len; ++i)
+                wa_vals_json.emplace_back(format_real(p[i]));
             }
-            std::printf("\n");
+            record["wa"] = {{"names", std::move(wa_names_json)},
+                            {"values", std::move(wa_vals_json)}};
+            if (!status.is_open()) {
+              std::string joined;
+              for (const auto& nm : names) {
+                if (!joined.empty()) joined += ',';
+                joined += nm;
+              }
+              std::printf("WANAMES %s\nWAVALS", joined.c_str());
+              for (const auto& c : cm.write_array->columns) {
+                const double* p = wex.value_ptr(c.slot);
+                for (int64_t i = 0; i < c.len; ++i) print_real(p[i]);
+              }
+              std::printf("\n");
+            }
           }
         } catch (const std::exception& we) {
           std::fprintf(stderr, "write_array graph threw: %s\n", we.what());
@@ -622,14 +600,22 @@ int main(int argc, char** argv) {
         std::fill(grad.begin(), grad.end(), 0.0);
         print_sweep_point(0, ex.gradient(grad.data()), grad);
       }
-      std::printf("OK");
-      print_real(lp);
-      for (double g : grad) print_real(g);
-      std::printf("\n");
+      Json::Array lp_grad;
+      lp_grad.reserve(static_cast<size_t>(n) + 1);
+      lp_grad.emplace_back(format_real(lp));
+      for (double g : grad) lp_grad.emplace_back(format_real(g));
+      record["lp_grad"] = std::move(lp_grad);
       record["ok"] = true;
+      if (!status.is_open()) {
+        std::printf("OK");
+        print_real(lp);
+        for (double g : grad) print_real(g);
+        std::printf("\n");
+      }
       status.write(record);
     } catch (const std::exception& e) {
-      std::printf("EVAL_FAIL %s\n", msg(e.what()).c_str());
+      if (!status.is_open())
+        std::printf("EVAL_FAIL %s\n", msg(e.what()).c_str());
       record["ok"] = false;
       record["error"] = error_kind(e);
       record["message"] = e.what();
@@ -641,7 +627,7 @@ int main(int argc, char** argv) {
 
   if (points.empty()) return eval_at(variant);
   for (int k : points) {
-    std::printf("POINT %d\n", k);
+    if (!status.is_open()) std::printf("POINT %d\n", k);
     eval_at(k);
     std::fflush(stdout);
   }

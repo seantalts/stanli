@@ -1,26 +1,26 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-wave4-batch/build-rel/bench_grad",
-      "build_timeout": 900,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-wave4-batch/deps/cmdstan",
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/build-rel/bench_grad",
+      "build_timeout": 900.0,
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/cmdstan",
       "corpus": "all",
       "filter": "",
-      "gradient_timeout": 60,
+      "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "models": "arma11,log10earn_height",
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-wave4-batch/deps/posteriordb",
+      "models": "arma11,kidscore_momiq,one_comp_mm_elim_abs,sesame_one_pred_a",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-wave4-batch/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-wave4-batch/deps/stanc3/embed/75b830150baabed1/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/stanc3/embed/6e2b6418e56d7745/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "7d29b5127361cde689ab412feb1eac2d684a07c0459f0ef78bf110f1c916f4ca",
+      "bench": "acd8d3271bc9cb492b454d7120d57975cb2c679538e937c69e8b45c14b15c9fd",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "stanli_compile": "e11b5804c9ffa0c35bbcd1488474c2f4491e9e14e7c95206ae7a18da6705a1b8"
+      "stanli_compile": "453cada844e65cb9fbc635dbd6a0573b4990ecf6a655dbdbacada5037754b7cd"
     },
     "inputs": {
       "arma11": {
@@ -32,14 +32,32 @@
         "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
         "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
       },
-      "log10earn_height": {
+      "kidscore_momiq": {
         "collection": "posteriordb",
-        "data": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
-        "gradient_count": 142544,
+        "data": "8f6026d1d51013be5956cdeec880e4fd522c1a98a8d1c3600f12dd438924f21b",
+        "gradient_count": 60118,
         "point_source": "reference_run",
-        "points_sha256": "f76db82fe8ff6f0bb56ad8295ac1cc681c09506c638bb07b05879e677e3a0d3a",
-        "reference_sha256": "e69861586bdc2337f5ca13386adb2886c3b737e8619295bcc579fc424a753bda",
-        "stan": "69df8e51be53f4e4ac8a2756927a3b7dc2ca61cbaf4c6a65d790298287a049c2"
+        "points_sha256": "fdb21f89331ea36770a55d923e4c9183feb02d191115ab0f3e191c886047447c",
+        "reference_sha256": "c08c3651a9c00997e522cc82d73301160880214d24de7c96808bc16096e08845",
+        "stan": "4a09d0baf54d23c5a9f2aebaaf212c4017b839ba5b9f04910ec98cb698593a2f"
+      },
+      "one_comp_mm_elim_abs": {
+        "collection": "posteriordb",
+        "data": "8df0f4206783394f97241d81f8ba53680dd559f1bc9ad3a721ee438c9151093e",
+        "gradient_count": 18922,
+        "point_source": "reference_run",
+        "points_sha256": "55519bed18e81ab9d34d7959ad7ff7d985ad51c901be9f2fb40647bc2a0c153a",
+        "reference_sha256": "40e6a7bd151c42907b9cc845d1194ae8202f333402880f6dc238519b2a5c1c35",
+        "stan": "dbb2bdf39dd21bdf83f062b59a2d5f210b5ccd372d93631302d723a5b5f57d9c"
+      },
+      "sesame_one_pred_a": {
+        "collection": "posteriordb",
+        "data": "66f163f15d329a745161bc12b50c0c92964436de01f87a786e6e7a6bb6366262",
+        "gradient_count": 15535,
+        "point_source": "reference_run",
+        "points_sha256": "718aaf17494278164932475a9c31a2ef450bca4a47547bb2360e2c670afce319",
+        "reference_sha256": "94c4b36db795d7935df167eaa1bc05c6df6254122f30d325a1a29ba12219bf27",
+        "stan": "8fa82cd7e6c4d1f23db8de2cd0f8a5eb6efedc8369ddccc5e4f3476a61d6fc73"
       }
     },
     "machine": {
@@ -48,7 +66,7 @@
       "platform": "macOS-26.6.2-arm64-arm-64bit",
       "processor": "arm"
     },
-    "points_file_sha256": "191a38e9d7435b5c3b595797f0edba3fffe5f66fbb77c439cecaced74f62c6e0",
+    "points_file_sha256": "8e6f94ac5f9a2a97fbf9aaff79ecf68e3448d148232190870a71fc4c465a6cdf",
     "protocol": "stanli-corpus-v6",
     "reference_settings": {
       "chains": 1,
@@ -65,13 +83,13 @@
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
       "tools/bench_grad.cpp": "df640511dfb1c58985ba6736362e86eff63658f994c6e3706c1e3f0f19b4b286",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
-      "tools/cmdstan_ref.py": "7201b28ffbb40a2b18669646e852e0b4741adb84e0ba31b11f033536724a9658",
+      "tools/cmdstan_ref.py": "80386c13a50d2945b4612f5e0386f3d8451a55f7dcf4564e4cc231392ed0be8c",
       "tools/corpus_inventory.py": "5e100d7fb0310a19ec3cc686ae691d9834cf30b259124522e47a509dfec41205",
-      "tools/numerical_gates.py": "2177aad00b534b4ecbf4b4c2e054abeabe9f960b4b7b9910377f0d1e8b29720c",
-      "tools/verify_refs.py": "38b6def005dcdecf5c30363b4027614da1cb41ab035f4877547937b93239530b"
+      "tools/numerical_gates.py": "61c62a6e4d91a72f027d325dcc39895e33f2096d6919a3412f82dec81ab90048",
+      "tools/verify_refs.py": "b159adb6eac62ed182f4d43aa279483b968f0be1ee84643310e4b15bf9ebc664"
     },
     "stanli_source": {
-      "head": "3008ea407278aca4d56477f6d129b42aca39f973",
+      "head": "953542e03a31dfbb3682b8d2223b082dedad43ae",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -127,6 +145,6 @@
       }
     }
   },
-  "run_id": "8f9ba2f6c86a8295",
-  "started_utc": "2026-12-23T22:23:49Z"
+  "run_id": "ddd33f9eddbc6faa",
+  "started_utc": "2026-12-24T04:17:10Z"
 }

@@ -20,7 +20,6 @@
 #include <stanli/execution_report.hpp>
 #include "oplist.hpp"
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/rng_draw.hpp>
 

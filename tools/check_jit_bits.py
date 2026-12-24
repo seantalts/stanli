@@ -53,6 +53,7 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
+import check_status  # noqa: E402
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
 
 FIXTURES = REPO / "tests" / "fixtures"
@@ -92,7 +93,6 @@ SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
 SUMMARY = re.compile(r"stanli_jit summary: compiled=(\d+) fallback=(\d+) "
                      r"jit_runs=\d+ interp_runs=(\d+)")
 FALLBACK = re.compile(r"stanli_jit: stanlir island fallback=(\w+)")
-COMPILE_FAIL = re.compile(r"^COMPILE_FAIL (.*)$", re.MULTILINE)
 TIMEOUT = 900
 
 
@@ -111,39 +111,68 @@ def run(check, case, data, env, mode, cpu):
     if isinstance(case, FixtureCase):
         argv += ["--mir", str(case.mir)]
     try:
-        p = subprocess.run(pinned(argv, cpu), env={**base, **env},
-                           capture_output=True, text=True, timeout=TIMEOUT)
+        return check_status.run_check(
+            pinned(argv, cpu), timeout=TIMEOUT, env={**base, **env})
     except subprocess.TimeoutExpired:
         return None
-    return p
+
+
+def _normalize_status(status):
+    """Normalize NaN signs in JSONL records for JIT-vs-interpreter diff."""
+    def norm_val(s):
+        return "nan" if s in ("-nan", "nan", "NaN", "-NaN") else s
+
+    points = {}
+    for k, rec in sorted(status.points.items()):
+        r = dict(rec)
+        if "lp_grad" in r:
+            r["lp_grad"] = [norm_val(x) for x in r["lp_grad"]]
+        if "wa" in r:
+            r["wa"] = {"names": r["wa"]["names"],
+                       "values": [norm_val(x) for x in r["wa"]["values"]]}
+        points[k] = r
+    return {"compile": status.compile, "points": points, "torn": status.torn}
 
 
 def check_mode(check, case, data, mode, expected, cpu):
     """The problems of one case in one mode (empty: none)."""
     at = f"{case.name} [{mode}]"
-    jit = run(check, case, data,
-              {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, mode, cpu)
-    interp = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, mode, cpu)
-    if jit is None or interp is None:
+    jit_res = run(check, case, data,
+                  {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, mode, cpu)
+    interp_res = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, mode, cpu)
+    if jit_res is None or interp_res is None:
         return [f"{at}: timeout"]
-    if jit.returncode != interp.returncode or jit.stdout != interp.stdout:
-        a, b = jit.stdout.splitlines(), interp.stdout.splitlines()
-        first = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]),
-                     min(len(a), len(b)))
-        show = lambda lines: lines[first][:160] if first < len(lines) else "-"
+    jit, jit_status = jit_res
+    interp, interp_status = interp_res
+    jit_norm = _normalize_status(jit_status)
+    interp_norm = _normalize_status(interp_status)
+    if (jit.returncode != interp.returncode or jit.stdout != interp.stdout
+            or jit_norm != interp_norm):
+        if jit.stdout != interp.stdout:
+            a, b = jit.stdout.splitlines(), interp.stdout.splitlines()
+            first = next((i for i in range(min(len(a), len(b)))
+                          if a[i] != b[i]), min(len(a), len(b)))
+            show = lambda ls: ls[first][:160] if first < len(ls) else "-"
+            return [f"{at}: the JIT and the interpreter differ on stdout "
+                    f"(exit {jit.returncode} vs {interp.returncode}), line "
+                    f"{first + 1}:\n  jit:    {show(a)}\n  interp: {show(b)}"]
         return [f"{at}: the JIT and the interpreter differ "
-                f"(exit {jit.returncode} vs {interp.returncode}), line "
-                f"{first + 1}:\n  jit:    {show(a)}\n  interp: {show(b)}"]
+                f"(exit {jit.returncode} vs {interp.returncode}):\n"
+                f"  jit:    {json.dumps(jit_norm, sort_keys=True)[:320]}\n"
+                f"  interp: {json.dumps(interp_norm, sort_keys=True)[:320]}"]
     rejected = expected["rejected"].get(case.name)
-    fail = COMPILE_FAIL.search(interp.stdout)
+    compile_rec = interp_status.compile or {}
+    fail_msg = (compile_rec.get("message", "").split("\n")[0]
+                if compile_rec.get("ok") is False else None)
     if rejected is not None:
-        if interp.returncode == 0 or not fail or fail.group(1) != rejected:
-            got = fail.group(1) if fail else f"exit {interp.returncode}"
+        if interp.returncode == 0 or fail_msg != rejected:
+            got = fail_msg if fail_msg is not None else f"exit {interp.returncode}"
             return [f"{at}: expected COMPILE_FAIL {rejected!r}, got {got!r}; "
                     "update check_jit_bits_expected.json"]
         return []
     if interp.returncode != 0:
-        why = fail.group(1) if fail else (interp.stderr.strip()[-160:] or "-")
+        why = fail_msg if fail_msg is not None else (
+            interp.stderr.strip()[-160:] or "-")
         return [f"{at}: exit {interp.returncode}: {why}"]
     problems = []
     stats = SUMMARY.search(jit.stderr)

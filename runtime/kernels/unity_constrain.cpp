@@ -9,5 +9,4 @@
 
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
-#include "constrain.cpp"                 // NOLINT(bugprone-suspicious-include)
-#include "../src/program_transform.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "constrain.cpp"  // NOLINT(bugprone-suspicious-include)

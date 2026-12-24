@@ -23,8 +23,8 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/stanc_result.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
@@ -271,7 +271,7 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   expect_true("std_normal_lcdf: derivative within 1e-4 of finite differences",
               max_fd <= 1e-4);
 
-  // Values point by point, through MirInterp, against Stan Math,
+  // Values point by point, through StanLIR eval_mir_expr, against Stan Math,
   // which runs the same operations in the same order (measured: 0 ULP).
   {
     mir::Expr call;
@@ -279,20 +279,31 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
     call.fn_lib = mir::Expr::Lib::StanLib;
     call.name = "std_normal_lcdf";
     call.unsized = {0, mir::UnsizedLeaf::Real};
+    call.data_only = true;
     mir::Expr arg;
     arg.kind = mir::Expr::Var;
     arg.name = "y";
     arg.unsized = {0, mir::UnsizedLeaf::Real};
+    arg.data_only = true;
     call.args = {arg};
-    const std::map<std::string, const mir::FunDef*> none;
-    MirInterp interp(none, "std_normal_lcdf values");
     for (double y : x) {
-      DataMap::Entry e;
-      e.r = {y};
-      interp.env()["y"] = e;
-      const double got = interp.eval(call).r.at(0);
-      max_val_ulp =
-          std::max(max_val_ulp, ulps(got, stan::math::std_normal_lcdf(y)));
+      ir::EvalExprOptions opts;
+      opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
+                           std::vector<double>* vals) {
+        if (name != "y") return false;
+        view->kind = ViewKind::Flat;
+        view->len = 1;
+        view->active = false;
+        view->static_var = false;
+        *vals = {y};
+        return true;
+      };
+      const auto res = ir::eval_mir_expr(call, opts);
+      expect_true("std_normal_lcdf eval_mir_expr ok",
+                  res.ok && res.values.size() == 1);
+      if (res.ok && res.values.size() == 1)
+        max_val_ulp = std::max(
+            max_val_ulp, ulps(res.values[0], stan::math::std_normal_lcdf(y)));
     }
     std::printf("std_normal_lcdf: values max %llu ULP from Stan Math\n",
                 (unsigned long long)max_val_ulp);
@@ -699,31 +710,40 @@ model { for (n in 1:N) target += cl_lpmf(Y[n] | b * x[n], c); }
     parity("log_inv_logit_diff in a data loop", mir, json, q);
   }
 
-  // MirInterp: the vector form's values against Stan Math.
+  // StanLIR eval_mir_expr: the vector form's values against Stan Math.
   {
     mir::Expr call;
     call.kind = mir::Expr::FunApp;
     call.fn_lib = mir::Expr::Lib::StanLib;
     call.name = "log_inv_logit_diff";
     call.unsized = {0, mir::UnsizedLeaf::Vector};
+    call.data_only = true;
     mir::Expr a, b;
     a.kind = b.kind = mir::Expr::Var;
     a.name = "a";
     b.name = "b";
     a.unsized = b.unsized = {0, mir::UnsizedLeaf::Vector};
+    a.data_only = b.data_only = true;
     call.args = {a, b};
-    const std::map<std::string, const mir::FunDef*> none;
-    MirInterp interp(none, "log_inv_logit_diff values");
-    DataMap::Entry av, bv;
-    av.dims = bv.dims = {6};
-    av.r = a6;
-    bv.r = b6;
-    interp.env()["a"] = av;
-    interp.env()["b"] = bv;
-    DataMap::Entry out = interp.eval(call);
-    for (size_t k = 0; k < 6; ++k) {
-      near("MirInterp log_inv_logit_diff value", out.r[k],
-           stan::math::log_inv_logit_diff(a6[k], b6[k]), 1e-14);
+    ir::EvalExprOptions opts;
+    opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
+                         std::vector<double>* vals) {
+      if (name != "a" && name != "b") return false;
+      view->kind = ViewKind::Vector;
+      view->len = 6;
+      view->active = false;
+      view->static_var = false;
+      *vals = name == "a" ? a6 : b6;
+      return true;
+    };
+    const auto out = ir::eval_mir_expr(call, opts);
+    expect_true("StanLIR log_inv_logit_diff ok",
+                out.ok && out.values.size() == 6);
+    if (out.ok && out.values.size() == 6) {
+      for (size_t k = 0; k < 6; ++k) {
+        near("StanLIR log_inv_logit_diff value", out.values[k],
+             stan::math::log_inv_logit_diff(a6[k], b6[k]), 1e-14);
+      }
     }
   }
 }
@@ -731,11 +751,11 @@ model { for (n in 1:N) target += cl_lpmf(Y[n] | b * x[n], c); }
 // ---------------------------------------------------------------- user @vjp
 
 // A user function with @vjp, called from another user function, evaluated for
-// values in MirInterp and for gradients in the compiled StanLIR program. Each
-// pullback is 3 times the true derivative, so a gradient that matches shows
-// that the pullback ran. k takes an int actual for a real formal; p returns a
-// tuple.
-void user_vjp_in_mir_interp() {
+// values as a standalone StanLIR function and for gradients in the compiled
+// StanLIR program. Each pullback is 3 times the true derivative, so a gradient
+// that matches shows that the pullback ran. k takes an int actual for a real
+// formal; p returns a tuple.
+void user_vjp_standalone() {
   const std::string src = R"(
 functions {
   tuple(real, real) k_vjp(real a, real b, real y, real dy) {
@@ -766,16 +786,20 @@ model { target += caller(theta); }
   }
   expect_true("user @vjp: caller decoded", caller != nullptr);
   if (caller == nullptr) return;
+  ir::CallbackArg t_arg;
+  t_arg.len = 1;
+  const ir::LowerResult standalone =
+      ir::compile_standalone_function(*caller, funs, {t_arg}, false);
+  expect_true("user @vjp: standalone compiled", standalone.ok);
   for (double t : {-1.25, 0.5, 2.0}) {
     const double lp = 2 * t + t * t + t * t + std::sin(t);
     const double g = 3 * 2 + 3 * 2 * t + 3 * (2 * t + std::cos(t));
     const std::string at = "user @vjp at " + std::to_string(t);
-    {
-      MirInterp interp(funs, "user @vjp");
-      DataMap::Entry tv;
-      tv.r = {t};
-      DataMap::Entry out = interp.call(*caller, {tv});
-      near(at + ": MirInterp value", out.r.at(0), lp, 1e-15);
+    if (standalone.ok) {
+      ir::StanLirRunner runner(standalone.program);
+      double out = 0.0;
+      runner.forward_values(&t, &out);
+      near(at + ": standalone value", out, lp, 1e-15);
     }
     const Run r = run(mir, "{}", {t});
     near(at + ": program value", r.lp, lp, 1e-15);
@@ -854,7 +878,7 @@ model {
 
 int main() {
   in_solver_callback();
-  user_vjp_in_mir_interp();
+  user_vjp_standalone();
   std_normal_lcdf_checks();
   log_inv_logit_diff_checks();
   return finish("test_stdlib_custom_vjp");

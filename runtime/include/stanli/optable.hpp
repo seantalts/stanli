@@ -22,6 +22,7 @@ double cold_lambert_w0(double x);
 double cold_lambert_wm1(double x);
 double cold_log_modified_bessel_first_kind(double v, double z);
 int cold_choose(int n, int k);
+double cold_binomial_coefficient_log(double n, double k);
 
 // The enum and the name table are generated from STANLI_ALL_OPCODES below.
 #define STANLI_OPCODE_LIST(X)         \
@@ -39,7 +40,6 @@ int cold_choose(int n, int k);
   X(OP_CHOLESKY)                      \
   X(OP_MULTI_NORMAL_CHOL_LPDF)        \
   X(OP_MULTI_NORMAL_LPDF)             \
-  X(OP_MULTI_NORMAL_PREC_LPDF)        \
   X(OP_GEMM)                          \
   X(OP_MDIVIDE_LEFT)                  \
   X(OP_MDIVIDE_RIGHT)                 \
@@ -49,25 +49,10 @@ int cold_choose(int n, int k);
   X(OP_MDIVIDE_RIGHT_TRI_LOW)         \
   X(OP_LOG_SOFTMAX)                   \
   X(OP_CONSTRAIN_CHOL_CORR)           \
-  X(OP_LKJ_CORR_CHOL_LPDF)            \
-  X(OP_LKJ_CORR_LPDF)                 \
-  X(OP_WISHART_LPDF)                  \
-  X(OP_INV_WISHART_LPDF)              \
-  X(OP_WISHART_CHOL_LPDF)             \
-  X(OP_INV_WISHART_CHOL_LPDF)         \
-  X(OP_MULTI_GP_LPDF)                 \
-  X(OP_MULTI_GP_CHOL_LPDF)            \
-  X(OP_MULTI_STUDENT_T_LPDF)          \
-  X(OP_MULTI_STUDENT_T_CHOL_LPDF)     \
-  X(OP_MULTINOMIAL_LPMF)              \
-  X(OP_MULTINOMIAL_LOGIT_LPMF)        \
-  X(OP_DIRICHLET_MULTINOMIAL_LPMF)    \
   X(OP_ORDERED_PROBIT_LPMF)           \
   X(OP_ORDERED_LOGISTIC_LPMF)         \
   X(OP_WIENER_LPDF)                   \
   X(OP_WIENER_PACKED_LPDF)            \
-  X(OP_LKJ_COV_LPDF)                  \
-  X(OP_BINOMIAL_LOGIT_GLM_LPMF)       \
   X(OP_CATEGORICAL_LOGIT_GLM_LPMF)    \
   X(OP_ORDERED_LOGISTIC_GLM_LPMF)     \
   X(OP_NORMAL_ID_GLM_LPDF)            \
@@ -127,7 +112,6 @@ int cold_choose(int n, int k);
   X(OP_CATEGORICAL)                   \
   X(OP_ALL_INTEGER_DENSITY)           \
   X(OP_RUNTIME_INT_DENSITY)           \
-  X(OP_DIRICHLET_LPDF)                \
   X(OP_PROD_VEC)                      \
   X(OP_MATRIX_EXP)                    \
   X(OP_QUAD_FORM_SYM)                 \
@@ -141,7 +125,6 @@ int cold_choose(int n, int k);
   X(OP_DAE)                           \
   X(OP_ODE_ADJOINT)                   \
   X(OP_STUDENT_T_QF)                  \
-  X(OP_POISSON_BINOMIAL)              \
   X(OP_SEGMENT_SUM)                   \
   X(OP_TO_INT)                        \
   X(OP_CHECK_OFFSET_MULTIPLIER)       \
@@ -154,8 +137,6 @@ int cold_choose(int n, int k);
   X(OP_QR_THIN_Q)                     \
   X(OP_QR_THIN_R)                     \
   X(OP_MATRIX_POWER)                  \
-  X(OP_TRACE_QUAD_FORM)               \
-  X(OP_TRACE_GEN_QUAD_FORM)           \
   X(OP_MATRIX_EXP_MULTIPLY)           \
   X(OP_SCALE_MATRIX_EXP_MULTIPLY)     \
   X(OP_TRACE_DOT)                     \
@@ -173,15 +154,15 @@ int cold_choose(int n, int k);
   X(OP_HMM_HIDDEN_STATE_PROB)         \
   X(OP_GAUSSIAN_DLM_OBS_LPDF)         \
   X(OP_QUANTILE)                      \
-  X(OP_CSR_MATRIX_TIMES_VECTOR)       \
-  X(OP_CSR_TO_DENSE_MATRIX)           \
   X(OP_CHECK_LUB_FREE)                \
   X(OP_QR)                            \
   X(OP_QR_THIN)                       \
   X(OP_EIGENDECOMPOSE_SYM)            \
   X(OP_SVD)                           \
   X(OP_DIAG_MULTIPLY)                 \
-  X(OP_FREE_STRUCTURED)
+  X(OP_FREE_STRUCTURED)               \
+  X(OP_INIT_UNCONSTRAIN)              \
+  X(OP_INIT_CONSTRAIN)
 
 // Scalar densities, one line each: this list generates the opcode, the
 // name, the kernel, its registration, and the lowering table entry

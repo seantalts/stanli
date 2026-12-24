@@ -43,7 +43,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # Executor gradient path), fused_glm_gather.cpp and elementwise.cpp. So does
 # matrix_mvn.cpp: next to matrix_factor.cpp and matrix_fns.cpp, GCC 13 called
 # Eigen's LDLT::compute and DenseStorage::resize out of line from its
-# densities, and s2_cosy and ch15_m15_7 ran about 3% more instructions per
+# densities, and brms_cosy and ch15_m15_7 ran about 3% more instructions per
 # gradient (compiled alone it adds about 8 s to the serial GCC -g -O2 build).
 # Before adding a hot kernel to a bundle, compare instructions per gradient on
 # Linux GCC with perf stat.
@@ -53,7 +53,9 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # of in each of them. The hot single sources above do not include it.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
+  runtime/src/rng_draw.cpp
   runtime/src/unity_runtime_support.cpp
+  runtime/src/sparse_factor.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
   runtime/src/unity_services.cpp
@@ -69,7 +71,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/unity_library_matrix_exp.cpp
   runtime/kernels/unity_library_qr.cpp
   runtime/kernels/unity_library_ginv.cpp
-  runtime/kernels/unity_solvers.cpp
+  runtime/kernels/unity_ode.cpp
+  runtime/kernels/unity_quadrature.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/unity_constrain.cpp
   runtime/src/nuts.cpp

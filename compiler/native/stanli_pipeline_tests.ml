@@ -25,7 +25,7 @@ let lower code =
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile"
 
-let encode mir = Portable_mir.encode mir
+let encode mir = Portable_mir.encode (Stanli_ir.of_mir mir)
 
 let compile_result ~passes code =
   Stanli_pipeline.compile_mir ~passes
@@ -537,8 +537,10 @@ module Wire = struct
     Buffer.contents out
 
   let read encoded =
-    let prefix = "STANLI6:" in
-    if not (String.starts_with ~prefix encoded) then failwith "missing STANLI6:";
+    let module T = Portable_mir_tags in
+    let prefix = T.magic_v6 in
+    if not (String.starts_with ~prefix encoded) then
+      failwith ("missing " ^ prefix);
     let s =
       decode_base64
         (String.sub encoded (String.length prefix)
@@ -563,24 +565,30 @@ module Wire = struct
     let view () =
       let depth = u8 () in
       let leaf = u8 () in
-      if leaf > 6 then failwith ("unknown view leaf " ^ string_of_int leaf);
+      if leaf > T.leaf_matrix then
+        failwith ("unknown view leaf " ^ string_of_int leaf);
       (depth, leaf) in
     let function_type () =
       ignore (list view); ignore (u8 ()); ignore (bool ()) in
     let rec expr () =
       let kind = u8 () in
       let name = ref "" and args = ref [] and lit_s = ref "" in
-      (match kind with
-      | 0 -> name := string (); ignore (optional function_type)
-      | 1 -> skip 4
-      | 2 -> skip 8
-      | 3 -> lit_s := string ()
-      | 4 ->
-          ignore (u8 ()); name := string (); ignore (u8 ()); ignore (bool ());
-          args := list expr
-      | 10 -> ()
-      | k when k >= 5 && k <= 15 -> args := list expr
-      | k -> failwith ("unknown expression kind " ^ string_of_int k));
+      (if kind = T.expr_var then (
+         name := string ();
+         ignore (optional function_type))
+       else if kind = T.expr_lit_int then skip 4
+       else if kind = T.expr_lit_real then skip 8
+       else if kind = T.expr_lit_str then lit_s := string ()
+       else if kind = T.expr_fun_app then (
+         ignore (u8 ());
+         name := string ();
+         ignore (u8 ());
+         ignore (bool ());
+         args := list expr)
+       else if kind = T.expr_unsupported then ()
+       else if kind >= T.expr_promotion && kind <= T.expr_index_multi then
+         args := list expr
+       else failwith ("unknown expression kind " ^ string_of_int kind));
       let v = view () in
       ignore (bool ()); ignore (bool ()); ignore (string ());
       let e = {kind; name= !name; args= !args; view= v; lit_s= !lit_s} in
@@ -588,7 +596,8 @@ module Wire = struct
       e in
     let transform () =
       let kind = u8 () in
-      if kind > 18 then failwith ("unknown transform kind " ^ string_of_int kind);
+      if kind > T.transform_unsupported then
+        failwith ("unknown transform kind " ^ string_of_int kind);
       ignore (list expr); ignore (string ()) in
     let rec sized () =
       let base = string () in
@@ -598,59 +607,83 @@ module Wire = struct
       if base = "STuple" || (base = "SArray" && elem = "STuple") then
         ignore (list sized) in
     let rec item () =
-      match u8 () with
-      | 0 -> Arg
-      | 1 -> let depth = u8 () in Tuple (depth, list item)
-      | k -> failwith ("unknown print item " ^ string_of_int k) in
+      let k = u8 () in
+      if k = T.print_item_arg then Arg
+      else if k = T.print_item_tuple then
+        let depth = u8 () in
+        Tuple (depth, list item)
+      else failwith ("unknown print item " ^ string_of_int k) in
     let rec stmt () =
-      match u8 () with
-      | 0 ->
-          let id = string () in
-          let v =
-            match u8 () with
-            | 0 -> sized (); None
-            | 1 -> let v = view () in ignore (string ()); Some v
-            | _ -> failwith "bad decl type" in
-          let data_only = bool () in
-          if bool () then ignore (expr ());
-          ignore (optional transform); ignore (list expr); ignore (string ());
-          Decl {id; view= v; data_only}
-      | 1 ->
-          let lhs = string () in
-          ignore (list expr);
-          let rhs = expr () in
-          ignore (string ()); Assign (lhs, rhs)
-      | (2 | 14) as k -> let e = expr () in ignore (string ()); Other (k, [e])
-      | (3 | 4) as k -> let b = list stmt in ignore (string ()); Body (k, b)
-      | 5 ->
-          ignore (string ()); ignore (expr ()); ignore (expr ());
-          let b = list stmt in ignore (string ()); Body (5, b)
-      | (6 | 7) as k ->
-          ignore (expr ()); let b = list stmt in ignore (string ()); Body (k, b)
-      | 8 ->
-          ignore (u8 ());
-          let name = string () in
-          ignore (u8 ());
-          let args = list expr in
-          let layout =
-            match u8 () with
-            | 0 -> None
-            | 1 -> transform (); ignore (string ()); ignore (expr ()); None
-            | 2 -> ignore (optional transform); ignore (expr ()); None
-            | 3 -> Some (list item)
-            | k -> failwith ("unknown payload " ^ string_of_int k) in
-          ignore (string ()); Call {name; args; layout}
-      | 9 -> let values = list expr in ignore (string ()); Return values
-      | (10 | 11) as k -> Other (k, [])
-      | 12 -> ignore (string ()); Other (12, [])
-      | 13 -> ignore (string ()); Unsupported
-      | 15 ->
-          let targets = list string in
-          if List.length targets < 2 then
-            failwith "MultiAssign of fewer than two values";
-          let call = expr () in
-          ignore (string ()); Multi (targets, call)
-      | k -> failwith ("unknown statement kind " ^ string_of_int k) in
+      let k = u8 () in
+      if k = T.stmt_decl then
+        let id = string () in
+        let v =
+          let dt = u8 () in
+          if dt = T.decl_sized then (sized (); None)
+          else if dt = T.decl_unsized then (
+            let v = view () in
+            ignore (string ());
+            Some v)
+          else failwith "bad decl type" in
+        let data_only = bool () in
+        if bool () then ignore (expr ());
+        ignore (optional transform); ignore (list expr); ignore (string ());
+        Decl {id; view= v; data_only}
+      else if k = T.stmt_assignment then
+        let lhs = string () in
+        ignore (list expr);
+        let rhs = expr () in
+        ignore (string ());
+        Assign (lhs, rhs)
+      else if k = T.stmt_target_pe || k = T.stmt_jacobian_pe then
+        let e = expr () in
+        ignore (string ());
+        Other (k, [e])
+      else if k = T.stmt_block || k = T.stmt_s_list then
+        let b = list stmt in
+        ignore (string ());
+        Body (k, b)
+      else if k = T.stmt_for then
+        let () = ignore (string ()); ignore (expr ()); ignore (expr ()) in
+        let b = list stmt in
+        ignore (string ());
+        Body (T.stmt_for, b)
+      else if k = T.stmt_if_else || k = T.stmt_while then
+        let () = ignore (expr ()) in
+        let b = list stmt in
+        ignore (string ());
+        Body (k, b)
+      else if k = T.stmt_nr_fun_app then
+        let () = ignore (u8 ()) in
+        let name = string () in
+        ignore (u8 ());
+        let args = list expr in
+        let layout =
+          let p = u8 () in
+          if p = T.stmt_payload_none then None
+          else if p = T.stmt_payload_check then (
+            transform (); ignore (string ()); ignore (expr ()); None)
+          else if p = T.stmt_payload_write_param then (
+            ignore (optional transform); ignore (expr ()); None)
+          else if p = T.stmt_payload_print_layout then Some (list item)
+          else failwith ("unknown payload " ^ string_of_int p) in
+        ignore (string ());
+        Call {name; args; layout}
+      else if k = T.stmt_return then
+        let values = list expr in
+        ignore (string ());
+        Return values
+      else if k = T.stmt_break || k = T.stmt_continue then Other (k, [])
+      else if k = T.stmt_skip then (ignore (string ()); Other (T.stmt_skip, []))
+      else if k = T.stmt_unsupported then (ignore (string ()); Unsupported)
+      else if k = T.stmt_multi_assign then
+        let targets = list string in
+        if List.length targets < 2 then
+          failwith "MultiAssign of fewer than two values";
+        let call = expr () in
+        ignore (string ());
+        Multi (targets, call)
+      else failwith ("unknown statement kind " ^ string_of_int k) in
     let inputs = list (fun () -> let n = string () in sized (); n) in
     let prepare = list stmt in
     let log_prob = list stmt in
@@ -706,7 +739,7 @@ module Wire = struct
 
   let has_unsupported program =
     List.mem Unsupported (all_stmts program)
-    || List.exists (fun e -> e.kind = 10) program.exprs
+    || List.exists (fun e -> e.kind = Portable_mir_tags.expr_unsupported) program.exprs
 end
 
 let find_function (program : Wire.program) name =
@@ -805,7 +838,8 @@ let tuple_wire_tests () =
     leaves;
   let reads =
     List.concat_map Wire.stmt_exprs stmts
-    |> List.filter_map (fun e -> if e.Wire.kind = 0 then Some e.name else None) in
+    |> List.filter_map (fun e ->
+           if e.Wire.kind = Portable_mir_tags.expr_var then Some e.name else None) in
   List.iter
     (fun leaf -> require (List.mem leaf reads) ("leaf " ^ leaf ^ " not read"))
     leaves;
@@ -878,7 +912,9 @@ let tuple_print_test () =
         | Wire.Call {name= "FnPrint"; args; layout} ->
             Some
               ( List.map
-                  (fun e -> if e.Wire.kind = 3 then e.lit_s else e.name)
+                  (fun e ->
+                    if e.Wire.kind = Portable_mir_tags.expr_lit_str then e.lit_s
+                    else e.name)
                   args
               , layout )
         | _ -> None)
@@ -923,7 +959,9 @@ let tuple_print_source_test () =
         | Wire.Call {name= "FnPrint"; args; layout} ->
             Some
               ( List.map
-                  (fun e -> if e.Wire.kind = 3 then e.lit_s else "?")
+                  (fun e ->
+                    if e.Wire.kind = Portable_mir_tags.expr_lit_str then e.lit_s
+                    else "?")
                   args
               , layout )
         | _ -> None)
@@ -1824,11 +1862,11 @@ let streaming_encoder_edge_tests () =
         ; meta= loc } ] in
   let ifelse_wire = Wire.read (encode ifelse_prog) in
   (match List.nth ifelse_wire.procedures 1 with
-  | [Wire.Body (6, arms)] ->
+  | [Wire.Body (k, arms)] when k = Portable_mir_tags.stmt_if_else ->
       let arm_decls =
         List.map
           (function
-            | Wire.Body (4, decls) ->
+            | Wire.Body (bk, decls) when bk = Portable_mir_tags.stmt_s_list ->
                 List.filter_map
                   (function Wire.Decl {id; _} -> Some id | _ -> None)
                   decls
@@ -1961,7 +1999,7 @@ let tuple_leaf_scope_tests () =
           (function
             (* An SList is not a scope: its declarations belong to the
                enclosing one. *)
-            | Wire.Body (4, body) ->
+            | Wire.Body (bk, body) when bk = Portable_mir_tags.stmt_s_list ->
                 List.filter_map
                   (function Wire.Decl {id; _} -> Some id | _ -> None)
                   body

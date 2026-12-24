@@ -194,7 +194,7 @@ let add_output_writes (outputs : (string * _ * _ Program.outvar) list)
                      out.out_constrained_st) }
         else None)
       outputs in
-  let starts section s = Portable_mir.write_array_section s = Some section in
+  let starts section s = Stanli_ir.write_array_section s = Some section in
   let rec insert_before guard inserted = function
     | [] -> inserted
     | s :: rest when guard s -> inserted @ (s :: rest)

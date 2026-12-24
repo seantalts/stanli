@@ -308,39 +308,40 @@ class WasmCheckDriver(unittest.TestCase):
                                                "--points", "0,1,2",
                                                "--wa-values")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        blocks = check_status.strict_points(proc.stdout, [0, 1, 2])
-        self.assertIsNotNone(blocks, proc.stdout)
+        # With --status-json, stdout carries only model print() output.
+        self.assertEqual(proc.stdout, "")
         self.assertTrue(status.compile["ok"])
         self.assertEqual(set(status.points), {0, 1, 2})
         self.assertEqual(log["models"], 1)
         self.assert_released(log)
-        # Point 1 threw: its real message, on one line; the status record
-        # keeps it as it was.
-        self.assertEqual(blocks[1], "EVAL_FAIL boom | second line\n")
+        # Point 1 threw: raw message preserved in JSONL.
         self.assertFalse(status.points[1]["ok"])
         self.assertEqual(status.points[1]["message"], "boom\nsecond line\n")
         # The other points reseed write_array, so they draw what a run of
-        # their own draws, and the result line comes last.
+        # their own draws.
         self.assertEqual(log["seeds"], 2)
-        self.assertEqual(blocks[0].splitlines()[-1].split()[0], "OK")
+        q0 = [check_status.eval_point(i, 0) for i in range(3)]
+        self.assertEqual(
+            [float(x) for x in status.point_lp_grad(0)],
+            [sum(q0), *[2.0 * x for x in q0]])
         for k in (0, 1, 2):
             single, single_status, _, _ = self.run_driver(
                 "--mir", self.mir, "--point", k, "--wa-values")
-            self.assertEqual(check_status.prelude(proc.stdout) + blocks[k],
-                             single.stdout, f"point {k}")
+            self.assertEqual(single.stdout, "", f"point {k}")
             self.assertEqual(single.returncode, 1 if k == 1 else 0)
             self.assertEqual(single_status.points[k], status.points[k])
-        self.assertIn("WAVALS 0.1 1234", blocks[0])
-        self.assertIn("WAVALS 0 1234", blocks[2])
+        self.assertEqual(status.point_wa(0), (["a", "b"], ["0.1", "1234"]))
+        self.assertEqual(status.point_wa(2), (["a", "b"], ["0", "1234"]))
 
     def test_write_array_runs_only_under_wa_values(self):
         # write_array dominates a --no-wa replay's time in WASM.
         proc, status, log, _ = self.run_driver("--mir", self.mir,
                                                "--points", "0,2")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
         self.assertEqual(log["seeds"], 0)
-        self.assertNotIn("WANAMES", proc.stdout)
         self.assertNotIn("write_array", status.points[0])
+        self.assertNotIn("wa", status.points[0])
 
     def test_gradient_only_runs_skip_write_array_buffers(self):
         # The stub has two write_array columns, so the row buffer is 16
@@ -369,9 +370,10 @@ class WasmCheckDriver(unittest.TestCase):
         proc, status, log, argv = self.run_driver(
             "--mir", self.work / "missing.mir")
         self.assertEqual(proc.returncode, 1)
-        self.assertTrue(proc.stdout.startswith("COMPILE_FAIL cannot read MIR"))
+        self.assertEqual(proc.stdout, "")
         self.assertIsNone(argv)
         self.assertEqual(status.compile["stage"], "stanc")
+        self.assertIn("cannot read MIR", status.compile["message"])
 
     @unittest.skipIf(os.name == "nt", "the stub stanli_check is a sh script")
     def test_passes_go_to_the_native_compiler(self):
@@ -415,12 +417,16 @@ class WasmCheckDriver(unittest.TestCase):
         mir.write_text("BADMODEL")
         proc, status, log, _ = self.run_driver("--mir", mir, "--points", "0")
         self.assertEqual(proc.returncode, 1)
-        self.assertEqual(proc.stdout,
-                         "COMPILE_FAIL bad model | second line\n")
+        self.assertEqual(proc.stdout, "")
         self.assertFalse(status.compile["ok"])
+        self.assertEqual(status.compile["message"], "bad model\nsecond line\n")
         self.assert_released(log)
-        proc, _, _, _ = self.run_driver("--mir", mir, "--point", "0")
-        self.assertEqual(proc.stdout, "COMPILE_FAIL bad model\n")
+        # Human stdout mode (without --status-json) keeps one-line output.
+        human = subprocess.run(
+            [self.node, str(WASM_CHECK), str(self.model), str(self.data),
+             "--mir", str(mir), "--point", "0"],
+            env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(human.stdout, "COMPILE_FAIL bad model\n")
 
     def test_columns(self):
         proc, _, log, _ = self.run_driver("--mir", self.mir, "--columns")

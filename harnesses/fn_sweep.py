@@ -259,7 +259,7 @@ def sweep_one(spec, cs, tmp, keep, density=True):
         return name, status, note, None, None
 
     worst, n_cmp, err = compare_points(exe, REPO / BUILD / "stanli_check",
-                                       stan, data, ulp_distance, run=run)
+                                       stan, data, ulp_distance)
     if err:
         return name, err[0], err[1], None, None
     if n_cmp == 0:

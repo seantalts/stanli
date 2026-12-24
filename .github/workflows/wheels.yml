@@ -253,6 +253,12 @@ jobs:
           python3 tests/test_std_normal_lcdf_gen.py
       - name: Verify the bundled JavaScript compiler provenance
         run: bash tools/check_bundled_stanc_js.sh
+      - name: Check stanc3_good data integrity and signature manifests
+        run: |
+          python3 tools/gen_stanc3_good_data.py --check-static
+          python3 tests/test_stanc3_good.py
+          python3 tests/test_signature_manifests.py
+          python3 tests/test_update_stanc3.py
       - name: Check that the package versions agree
         run: bash tools/check_versions.sh
       - name: Check development setup contracts
@@ -1353,7 +1359,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_EMBED_STANC=ON
-          cmake --build build-rel -j 4 --target stanli_check
+          cmake --build build-rel -j 4 --target stanli_check test_stanlir_program_conformance test_block_math_ulp
           ccache -s
 
       - name: Collect the compiler cache delta
@@ -1372,6 +1378,11 @@ jobs:
         with:
           path: .ccache-delta
           key: ${{ steps.ccache-snapshot.outputs.key }}
+
+      - name: ARM64 NEON FMA and ULP checks
+        run: >-
+          ctest --test-dir build-rel --timeout 120 --output-on-failure --no-tests=error
+          -R '^(test_stanlir_program_conformance|test_block_math_ulp)$'
 
       - name: Restore posteriordb (models and data only)
         uses: ./.github/actions/posteriordb

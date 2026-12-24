@@ -571,9 +571,9 @@ int main() {
   test_iteration_limit_warnings();
   test_pathfinder_mean();
   test_resolve_latent_indices();
-  test_brms_probe_equals_dense("s2_mm", {"z_1"});
-  test_brms_probe_equals_dense("sw_re_slope", {"z_1"});
-  test_brms_probe_equals_dense("i319_pois_re", {"z_1"});
+  test_brms_probe_equals_dense("brms_mm", {"z_1"});
+  test_brms_probe_equals_dense("brms_re_slope", {"z_1"});
+  test_brms_probe_equals_dense("brms_pois_re", {"z_1"});
   if (failures) {
     std::printf("test_laplace_capi: %d failures\n", failures);
     return 1;

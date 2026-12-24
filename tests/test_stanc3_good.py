@@ -7,7 +7,9 @@ here needs a build, CmdStan or the stanc3 checkout.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
+import json
 import pathlib
 import subprocess
 import sys
@@ -20,16 +22,44 @@ sys.path.insert(0, str(REPO / "tools"))
 
 import check_stanc3_good as g  # noqa: E402
 import check_status  # noqa: E402
+import gen_stanc3_good_data as gd  # noqa: E402
 
 
 def stanli(points, pre=None, code=0):
-    """stanli_check --points output: {k: (status line, wa lines)}."""
-    lines = [pre] if pre else []
+    """Build (run_tuple, CheckStatus) from {k: (status line, wa lines)}."""
+    comp = {"record": "compile", "ok": True, "interpreter_fallbacks": [],
+            "write_array": {"section": "graph", "columns": 2, "truncated": None}}
+    if pre and pre.startswith("COMPILE_FAIL "):
+        comp = {"record": "compile", "ok": False, "stage": "model",
+                "error": "compile_error", "message": pre[len("COMPILE_FAIL "):]}
+    pt_map = {}
     for k, (status, wa) in sorted(points.items()):
-        lines.append(f"POINT {k}")
-        lines += wa
-        lines.append(status)
-    return code, "\n".join(lines) + "\n", ""
+        if status.startswith("OK "):
+            rec = {"record": "point", "point": k, "ok": True,
+                   "lp_grad": status[3:].split()}
+            names, vals = None, None
+            for line in wa:
+                if line.startswith("WANAMES FAIL"):
+                    rec["write_array"] = {"ok": False, "error": "runtime_error",
+                                          "message": line[len("WANAMES FAIL"):].strip()}
+                elif line.startswith("WANAMES "):
+                    names = line[8:].split(",") if line[8:] else []
+                elif line == "WANAMES":
+                    names = []
+                elif line.startswith("WAVALS ") and not line.startswith("WAVALS FAIL"):
+                    vals = line[7:].split()
+                elif line == "WAVALS":
+                    vals = []
+            if names is not None and vals is not None:
+                rec["wa"] = {"names": names, "values": vals}
+                rec["write_array"] = {"ok": True, "columns": len(names),
+                                      "values": len(vals), "nonfinite": 0}
+        else:
+            msg = status[len("EVAL_FAIL"):].strip() if status.startswith("EVAL_FAIL") else status
+            rec = {"record": "point", "point": k, "ok": False,
+                   "error": "domain_error", "message": msg}
+        pt_map[k] = rec
+    return (code, "", ""), check_status.CheckStatus(comp, pt_map)
 
 
 WA = ["WANAMES a,b", "WAVALS 1 2"]
@@ -44,11 +74,17 @@ def failed(error):
 
 def compiled(write_arrays, section="graph"):
     """A compiled model's status, with per-point write_array records."""
+    pts = {}
+    for k, wa in write_arrays.items():
+        rec = {"record": "point", "point": k, "ok": True,
+               "lp_grad": ["-1", "0.5"]}
+        if wa is not None:
+            rec["write_array"] = wa
+        pts[k] = rec
     return check_status.CheckStatus(
         {"record": "compile", "ok": True, "interpreter_fallbacks": [],
          "write_array": {"section": section, "columns": 2, "truncated": None}},
-        {k: {"record": "point", "point": k, "ok": True, "write_array": wa}
-         for k, wa in write_arrays.items()})
+        pts)
 
 
 def ref_ok(lp_grad=("-1", "0.5"), wa=(["a", "b"], ["1", "2"])):
@@ -61,8 +97,13 @@ def all_points(status, wa=WA):
     return {k: (status, wa) for k in g.POINTS}
 
 
-def replay_stub(overrides, ref, ledger_entry, run):
+def replay_stub(overrides, ref, ledger_entry, run_or_pair):
     """The problem replay_one reports for model m.stan, or None."""
+    if isinstance(run_or_pair, tuple) and len(run_or_pair) == 2 and isinstance(
+            run_or_pair[1], check_status.CheckStatus):
+        run, status = run_or_pair
+    else:
+        run, status = run_or_pair, check_status.CheckStatus()
     ref = dict(ref, source_sha256="s",
                data_sha256=g.sha256(g.data_bytes({})))
     ctx = {"overrides": overrides, "data": {}, "timeout": 1, "seconds": {},
@@ -71,7 +112,8 @@ def replay_stub(overrides, ref, ledger_entry, run):
     with mock.patch.object(g, "model_input",
                            lambda *a: (pathlib.Path("m.stan"), {})), \
             mock.patch.object(g, "source_digest", lambda p: "s"), \
-            mock.patch.object(g, "run_process", lambda *a: run):
+            mock.patch.object(g, "run_process", lambda *a: run), \
+            mock.patch.object(check_status, "read", lambda p: status):
         return g.replay_one("m.stan", ctx)[4]
 
 
@@ -87,36 +129,26 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
-class ParseTest(unittest.TestCase):
-    def test_last_status_wins_and_points_split(self):
-        out = "POINT 0\nOK 1 2\nWANAMES x\nWAVALS 3\nPOINT 1\n" \
-              "OK print text\nEVAL_FAIL bad: y is 1, but must be positive\n"
-        parsed = g.parse_output(out)
-        self.assertEqual(parsed["points"][0]["status"], ("OK", ["1", "2"]))
-        self.assertEqual(parsed["points"][0]["wa"], ("ok", ["x"], ["3"]))
-        self.assertEqual(parsed["points"][1]["status"][0], "EVAL_FAIL")
-
-    def test_empty_write_array_row(self):
-        parsed = g.parse_output("POINT 0\nWANAMES \nWAVALS\nOK 0\n")
-        self.assertEqual(parsed["points"][0]["wa"], ("ok", [], []))
-        parsed = g.parse_output("POINT 0\nWANAMES\nWAVALS\nOK 0\n")
-        self.assertEqual(parsed["points"][0]["wa"], ("ok", [], []))
-
-    def test_compile_fail_before_points(self):
-        parsed = g.parse_output("COMPILE_FAIL unsupported function foo\n")
-        self.assertEqual(parsed["pre"], ("COMPILE_FAIL",
-                                         "unsupported function foo"))
-
-
 class ClassifyTest(unittest.TestCase):
+    def classify(self, ref, pair, unstable=(), status=None,
+                 cmdstan_nan_grad=None):
+        if pair is None:
+            return g.classify(ref, None, unstable, status, cmdstan_nan_grad)
+        if isinstance(pair, tuple) and len(pair) == 2 and isinstance(
+                pair[1], check_status.CheckStatus):
+            run, default_status = pair
+            return g.classify(ref, run, unstable, status or default_status,
+                              cmdstan_nan_grad)
+        return g.classify(ref, pair, unstable, status, cmdstan_nan_grad)
+
     def test_verified(self):
-        self.assertEqual(g.classify(ref_ok(), stanli(all_points("OK -1 0.5")))[0],
+        self.assertEqual(self.classify(ref_ok(), stanli(all_points("OK -1 0.5")))[0],
                          "verified")
 
     def test_gradient_mismatch_is_named_per_point(self):
         points = all_points("OK -1 0.5")
         points[3] = ("OK -1 0.6", WA)
-        status, bad, details = g.classify(ref_ok(), stanli(points))
+        status, bad, details = self.classify(ref_ok(), stanli(points))
         self.assertEqual((status, bad), ("points", {"3": "mismatch"}))
         self.assertIn("lp_grad[1]", details[0])
 
@@ -125,18 +157,18 @@ class ClassifyTest(unittest.TestCase):
         points[0] = ("OK inf 0.5", WA)
         ref = ref_ok()
         ref["points"]["0"]["lp_grad"] = ["-inf", "0.5"]
-        self.assertEqual(g.classify(ref, stanli(points))[1], {"0": "mismatch"})
+        self.assertEqual(self.classify(ref, stanli(points))[1], {"0": "mismatch"})
 
     def test_same_nan_agrees(self):
         ref = ref_ok(lp_grad=("-1", "nan"))
-        self.assertEqual(g.classify(ref, stanli(all_points("OK -1 nan")))[0],
+        self.assertEqual(self.classify(ref, stanli(all_points("OK -1 nan")))[0],
                          "verified")
 
     def test_write_array_value_and_names(self):
         points = all_points("OK -1 0.5")
         points[1] = ("OK -1 0.5", ["WANAMES a,b", "WAVALS 1 2.5"])
         points[2] = ("OK -1 0.5", ["WANAMES b,a", "WAVALS 1 2"])
-        status, bad, details = g.classify(ref_ok(), stanli(points))
+        status, bad, details = self.classify(ref_ok(), stanli(points))
         self.assertEqual(bad, {"1": "mismatch", "2": "mismatch"})
         self.assertTrue(any("write_array[b]" in d for d in details))
 
@@ -148,9 +180,9 @@ class ClassifyTest(unittest.TestCase):
         points = all_points("OK -1 0.5")
         points[2] = ("EVAL_FAIL normal_lpdf: Scale parameter is "
                      "-0.10000000000000001, but must be positive!", [])
-        self.assertEqual(g.classify(ref, stanli(points))[0], "verified")
+        self.assertEqual(self.classify(ref, stanli(points))[0], "verified")
         points[2] = ("EVAL_FAIL something else entirely", [])
-        self.assertEqual(g.classify(ref, stanli(points))[1],
+        self.assertEqual(self.classify(ref, stanli(points))[1],
                          {"2": "message_mismatch"})
 
     def test_boost_template_argument_is_platform_dependent(self):
@@ -181,14 +213,14 @@ class ClassifyTest(unittest.TestCase):
         ref = ref_ok(lp_grad=("nan", "nan"))
         points = all_points("OK nan nan")
         points[2] = ("EVAL_FAIL stanli threw here", [])
-        self.assertEqual(g.classify(ref, stanli(points))[1],
+        self.assertEqual(self.classify(ref, stanli(points))[1],
                          {"2": "message_mismatch"})
 
     def test_all_nan_rows_agree(self):
         ref = ref_ok(lp_grad=("nan", "nan"))
-        self.assertEqual(g.classify(ref, stanli(all_points("OK nan nan")))[0],
+        self.assertEqual(self.classify(ref, stanli(all_points("OK nan nan")))[0],
                          "rejected_both")
-        self.assertEqual(g.classify(ref, stanli(all_points("OK -1 0.5")))[1],
+        self.assertEqual(self.classify(ref, stanli(all_points("OK -1 0.5")))[1],
                          {str(k): "one_side_threw" for k in g.POINTS})
 
     def test_one_side_threw_either_way(self):
@@ -196,7 +228,7 @@ class ClassifyTest(unittest.TestCase):
         ref["points"]["1"] = {"threw": "boom"}
         points = all_points("OK -1 0.5")
         points[0] = ("EVAL_FAIL nope", [])
-        self.assertEqual(g.classify(ref, stanli(points))[1],
+        self.assertEqual(self.classify(ref, stanli(points))[1],
                          {"0": "one_side_threw", "1": "one_side_threw"})
 
     def test_all_points_refused_by_both(self):
@@ -204,80 +236,90 @@ class ClassifyTest(unittest.TestCase):
                "points": {str(k): {"threw": "f: x is 1, but must be 2"}
                           for k in g.POINTS}}
         run = stanli(all_points("EVAL_FAIL f: x is 1.0, but must be 2", []))
-        self.assertEqual(g.classify(ref, run)[0], "rejected_both")
+        self.assertEqual(self.classify(ref, run)[0], "rejected_both")
 
     def test_compile_failures(self):
         ref = ref_ok()
         run = stanli({}, pre="COMPILE_FAIL unsupported function foo", code=1)
-        self.assertEqual(g.classify(ref, run, (), failed("compile_error"))[0],
+        self.assertEqual(self.classify(ref, run, (), failed("compile_error"))[0],
                          "unsupported")
-        self.assertEqual(g.classify(ref, run, (), failed("mir_error"))[0],
+        self.assertEqual(self.classify(ref, run, (), failed("mir_error"))[0],
                          "unsupported")
-        run = stanli({}, pre="COMPILE_FAIL f: y is 3, but must be <= 2", code=1)
-        self.assertEqual(g.classify(ref, run, (), failed("domain_error"))[0],
+        msg = "f: y is 3, but must be <= 2"
+        run = stanli({}, pre=f"COMPILE_FAIL {msg}", code=1)
+        fail_dom = check_status.CheckStatus({"record": "compile", "ok": False,
+                                             "stage": "model",
+                                             "error": "domain_error",
+                                             "message": msg})
+        self.assertEqual(self.classify(ref, run, (), fail_dom)[0],
                          "one_side_threw")
         rejected = {"outcome": "data_fail",
                     "message": "Exception: f: y is 3, but must be <= 2 (in 'x')"}
-        self.assertEqual(g.classify(rejected, run, (),
-                                    failed("domain_error"))[0],
+        self.assertEqual(self.classify(rejected, run, (), fail_dom)[0],
                          "data_rejected")
-        self.assertEqual(g.classify(rejected, stanli(all_points("OK -1 0.5")))[0],
+        self.assertEqual(self.classify(rejected, stanli(all_points("OK -1 0.5")))[0],
                          "one_side_threw")
 
     def test_the_error_kind_decides_not_the_wording(self):
         run = stanli({}, pre="COMPILE_FAIL x not supported here", code=1)
-        self.assertEqual(g.classify(ref_ok(), run, (),
-                                    failed("invalid_argument"))[0],
+        self.assertEqual(self.classify(ref_ok(), run, (),
+                                       failed("invalid_argument"))[0],
                          "one_side_threw")
         rejected = {"outcome": "data_fail", "message": "something else"}
-        self.assertEqual(g.classify(rejected, run, (),
-                                    failed("out_of_range"))[0],
+        self.assertEqual(self.classify(rejected, run, (),
+                                       failed("out_of_range"))[0],
                          "data_message_mismatch")
-        self.assertEqual(g.classify(rejected, run, (),
-                                    failed("compile_error"))[0],
+        self.assertEqual(self.classify(rejected, run, (),
+                                       failed("compile_error"))[0],
                          "unsupported")
 
     def test_a_compile_failure_without_its_record_is_a_crash(self):
-        run = stanli({}, pre="COMPILE_FAIL unsupported function foo", code=1)
-        self.assertEqual(g.classify(ref_ok(), run)[0], "crashed")
+        run = (1, "", "")
+        self.assertEqual(self.classify(ref_ok(), run)[0], "crashed")
 
     def test_write_array_outcome_comes_from_the_status(self):
         threw = all_points("OK -1 0.5", ["WANAMES FAIL f is unsupported",
                                          "WAVALS FAIL"])
         unsupported = compiled({k: {"ok": False, "error": "compile_error",
                                     "message": "f"} for k in g.POINTS})
-        self.assertEqual(g.classify(ref_ok(), stanli(threw), (),
-                                    unsupported)[1],
+        self.assertEqual(self.classify(ref_ok(), stanli(threw), (),
+                                       unsupported)[1],
                          {str(k): "wa_unsupported" for k in g.POINTS})
         rejected = compiled({k: {"ok": False, "error": "domain_error",
                                  "message": "f"} for k in g.POINTS})
-        self.assertEqual(g.classify(ref_ok(), stanli(threw), (), rejected)[1],
+        self.assertEqual(self.classify(ref_ok(), stanli(threw), (), rejected)[1],
                          {str(k): "one_side_threw" for k in g.POINTS})
         empty = ref_ok(wa=([], []))
         no_row = stanli(all_points("OK -1 0.5", []))
-        self.assertEqual(g.classify(empty, no_row, (),
-                                    compiled({}, section="none"))[0],
+        empty_pts = {k: None for k in g.POINTS}
+        self.assertEqual(self.classify(empty, no_row, (),
+                                       compiled(empty_pts, section="none"))[0],
                          "verified")
-        self.assertEqual(g.classify(empty, no_row, (), compiled({}))[0],
+        self.assertEqual(self.classify(empty, no_row, (), compiled(empty_pts))[0],
                          "points")
 
     def test_timeouts_and_crashes(self):
-        self.assertEqual(g.classify(ref_ok(), None)[0], "timeout")
-        self.assertEqual(g.classify({"outcome": "timeout"}, None)[0],
+        self.assertEqual(self.classify(ref_ok(), None)[0], "timeout")
+        self.assertEqual(self.classify({"outcome": "timeout"}, None)[0],
                          "cmdstan_timeout")
-        self.assertEqual(g.classify(ref_ok(), (-11, "", ""))[0], "crashed")
+        self.assertEqual(self.classify(ref_ok(), (-11, "", ""))[0], "crashed")
 
 
 class LedgerTest(unittest.TestCase):
+    def classify(self, ref, pair, unstable=(), status=None,
+                 cmdstan_nan_grad=None):
+        return ClassifyTest().classify(ref, pair, unstable, status,
+                                       cmdstan_nan_grad)
+
     def test_platform_dependent_point_tolerates_only_value_mismatches(self):
         points = all_points("OK -1 0.5")
         points[4] = ("OK -1 nan", WA)
-        self.assertEqual(g.classify(ref_ok(), stanli(points), {"4"})[0],
+        self.assertEqual(self.classify(ref_ok(), stanli(points), {"4"})[0],
                          "verified")
-        self.assertEqual(g.classify(ref_ok(), stanli(points), {"3"})[:2],
+        self.assertEqual(self.classify(ref_ok(), stanli(points), {"3"})[:2],
                          ("points", {"4": "mismatch"}))
         points[4] = ("EVAL_FAIL boom", WA)
-        self.assertEqual(g.classify(ref_ok(), stanli(points), {"4"})[:2],
+        self.assertEqual(self.classify(ref_ok(), stanli(points), {"4"})[:2],
                          ("points", {"4": "one_side_threw"}))
 
     def test_platform_dependent_comes_from_overrides(self):
@@ -298,31 +340,31 @@ class LedgerTest(unittest.TestCase):
         points = all_points("OK -1 nan 0.5")
         points[4] = ("OK -1 0 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[0],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[0],
             "verified")
         # Arbitrary finite values (e.g. 1e300 or 1e-12) MUST FAIL.
         points[4] = ("OK -1 1e300 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
         points[4] = ("OK -1 1e-12 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
         # Unmarked index, unmarked point, wrong lp, or inf MUST FAIL.
         points[4] = ("OK -1 0 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [2]})[:2],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [2]})[:2],
             ("points", {"4": "mismatch"}))
-        self.assertEqual(g.classify(ref, stanli(points))[:2],
+        self.assertEqual(self.classify(ref, stanli(points))[:2],
                          ("points", {"4": "mismatch"}))
         points[4] = ("OK -2 0 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
         points[4] = ("OK -1 inf 0.5", WA)
         self.assertEqual(
-            g.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
+            self.classify(ref, stanli(points), cmdstan_nan_grad={"4": [1]})[:2],
             ("points", {"4": "mismatch"}))
 
     def test_agreement_needs_no_entry(self):
@@ -561,6 +603,146 @@ class RecordWriteTest(unittest.TestCase):
         # The failed model keeps its old row; its stale source_sha256
         # makes the next recording try it again.
         self.assertEqual(models["bad.stan"]["source_sha256"], "old")
+
+
+class GoodDataCheckTest(unittest.TestCase):
+    """Tests for tools/gen_stanc3_good_data.py's corpus_sha256 and static checks."""
+
+    def _write_fixture(self, root, *, stanc3_sha="a" * 40,
+                       corpus_sha=None, models=None, ledger=None,
+                       overrides=None, canonical=True):
+        corpus = root / "good"
+        corpus.mkdir(exist_ok=True)
+        suite = root / "suite"
+        suite.mkdir(exist_ok=True)
+        sources = {"a.stan": b"parameters { real x; }\n",
+                   "sub/b.stan": b"data { int N; }\n"}
+        hashes = {}
+        for rel, body in sources.items():
+            p = corpus / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+            hashes[rel] = gd.sha256(body)
+        if models is None:
+            models = {
+                "a.stan": {
+                    "source_sha256": hashes["a.stan"],
+                    "data": {},
+                    "origin": "none_needed",
+                    "attempts": 1,
+                    "accepted": True,
+                    "note": "",
+                },
+                "sub/b.stan": {
+                    "source_sha256": hashes["sub/b.stan"],
+                    "data": {"N": 1},
+                    "origin": "generated",
+                    "attempts": 1,
+                    "accepted": True,
+                    "note": "",
+                },
+            }
+        doc = {
+            "schema": 1,
+            "corpus_sha256": (gd.corpus_digest(hashes)
+                              if corpus_sha is None else corpus_sha),
+            "stanc3_sha": stanc3_sha,
+            "models": models,
+        }
+        out = suite / "data.json.gz"
+        if canonical:
+            out.write_bytes(gd.serialize(doc))
+        else:
+            out.write_bytes(gzip.compress(
+                (json.dumps(doc, indent=2) + "\n").encode(), mtime=0))
+        ledger_path = suite / "ledger.json"
+        ledger_path.write_text(json.dumps(ledger or {}, indent=1) + "\n")
+        overrides_path = suite / "overrides.json"
+        overrides_path.write_text(json.dumps(overrides or {}, indent=1) + "\n")
+        return corpus, suite, out, ledger_path, overrides_path, hashes
+
+    def test_check_accepts_different_stanc3_sha_when_corpus_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, _ = self._write_fixture(
+                pathlib.Path(tmp), stanc3_sha="b" * 40)
+            buf = io.StringIO()
+            with mock.patch.object(gd, "pinned_sha", lambda: "c" * 40), \
+                    contextlib.redirect_stdout(buf):
+                rc = gd.check(out, corpus, ledger, overrides, suite)
+            self.assertEqual(rc, 0)
+            self.assertIn("ok: 2 models", buf.getvalue())
+
+    def test_check_fails_when_corpus_model_changes_or_is_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, _ = self._write_fixture(
+                pathlib.Path(tmp))
+            (corpus / "a.stan").write_bytes(b"parameters { real y; }\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check(out, corpus, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            self.assertIn("corpus_sha256", err.getvalue())
+            self.assertIn("source changed: a.stan", err.getvalue())
+
+    def test_check_static_validates_structure_canonical_and_cross_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    gd.check_static(out, ledger, overrides, suite), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(
+                root, canonical=False)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check_static(out, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            self.assertIn("canonical form", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(
+                root,
+                ledger={"ghost.stan": {"status": "unsupported", "cause": "x"},
+                        "a.stan": {"status": "unsupported", "cause": "UNTRIAGED: y"}},
+                overrides={"sub/b.stan": {"note": "test", "data": "missing.json"}})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check_static(out, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            text = err.getvalue()
+            self.assertIn("ledger entry for unknown model: ghost.stan", text)
+            self.assertIn("UNTRIAGED", text)
+            self.assertIn("missing data file: missing.json", text)
+
+    def test_refresh_metadata_preserves_model_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, hashes = self._write_fixture(
+                pathlib.Path(tmp), stanc3_sha="1" * 40, corpus_sha="0" * 64)
+            before_models = gd.load(out)["models"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = gd.refresh_metadata(out, corpus, stanc3_sha="2" * 40)
+            self.assertEqual(rc, 0)
+            after = gd.load(out)
+            self.assertEqual(after["models"], before_models)
+            self.assertEqual(after["corpus_sha256"], gd.corpus_digest(hashes))
+            self.assertEqual(after["stanc3_sha"], "2" * 40)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    gd.check(out, corpus, ledger, overrides, suite), 0)
+
+    def test_refresh_metadata_refuses_drifted_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, _, out, _, _, _ = self._write_fixture(pathlib.Path(tmp))
+            (corpus / "new.stan").write_bytes(b"model {}\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.refresh_metadata(out, corpus, stanc3_sha="2" * 40)
+            self.assertEqual(rc, 1)
+            self.assertIn("missing: new.stan", err.getvalue())
 
 
 if __name__ == "__main__":

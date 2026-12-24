@@ -1,27 +1,25 @@
-// A solver callback compiled to StanLIR against the interpreter.
+// A solver callback compiled to StanLIR against explicit reference formulas
+// and finite-difference gradients.
 //
-// compile_ode_callback (stanlir_lower_mir.hpp) is a second implementation
-// of the semantics that MirInterp gives a right-hand side, and a fast second
-// implementation is exactly the kind that drifts. So every supported shape
-// is run both ways on the same inputs and required to agree bitwise -- not
-// to a tolerance: the two evaluate the same operations in the same order,
-// and anything else is a bug, not rounding. The values and a weighted
-// reverse sweep of the outputs are both checked.
+// compile_ode_callback (stanlir_lower_mir.hpp) lowers Stan ODE right-hand-side
+// functions to StanLIR programs. Every supported shape is checked against its
+// exact Stan reference formula for values and against central finite
+// differences for weighted reverse-mode gradients.
 //
 // The other half is refusal: return paths with incompatible logical shapes and
 // malformed geometry are rejected by the callback compiler, with a reason.
-#include "callback_oracle.hpp"
 #include "expect.hpp"
 
 #include <limits>
 #include <stanli/callback.hpp>
 #include <stanli/callback_runner.hpp>
+#include <stanli/container_shape.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -111,6 +109,186 @@ Run run_compiled(const Program& p, double t, const std::vector<double>& y,
   return out;
 }
 
+// Analytical reference implementations matching tests/fixtures/odefns.stan
+// and tests/fixtures/viewa_program_arrays.stan.
+std::vector<double> reference_ode_rhs(const std::string& name, double t,
+                                      const std::vector<double>& z,
+                                      const std::vector<double>& theta,
+                                      const std::vector<double>& x_r,
+                                      const std::vector<int>& x_i) {
+  auto scale = [](double a, double b) {
+    return a * b + stan::math::inv_logit(a);
+  };
+  auto first_scale = [](double a, double b) { return a * b; };
+  auto conditional_scale = [](double a, double b) {
+    return a > 0 ? a * b : a + b;
+  };
+  if (name == "rhs_flat") {
+    return {theta[0] * z[0] + x_r[0] + x_i[0]};
+  }
+  if (name == "f_lin") {
+    double u = z[0], v = z[1];
+    return {(theta[0] - theta[1] * v) * u, (-theta[2] + theta[3] * u) * v};
+  }
+  if (name == "f_branch") {
+    double dose = 0.0;
+    if (t > 0.5) dose = std::exp(-theta[0] * t) * x_r[0] / x_r[1];
+    std::vector<double> dz(2);
+    for (int k = 0; k < 2; ++k) {
+      dz[k] = dose - theta[k] * z[k] / (1.0 + std::abs(z[k])) +
+              x_i[0] * std::sqrt(z[k] * z[k] + 1.0);
+    }
+    return dz;
+  }
+  if (name == "f_udf") {
+    return {scale(z[0], theta[0]), z[1] > 0 ? -theta[1] * z[1] : theta[1]};
+  }
+  if (name == "f_early" || name == "f_while_early") {
+    if (t > 0.5) return {theta[0] * z[0], theta[1] * z[1]};
+    return {-z[0], -z[1]};
+  }
+  if (name == "f_nested_early" || name == "f_while_pair") {
+    if (t > 0.5) {
+      if (z[0] > 0) return {theta[0] * z[0], theta[1] * z[1]};
+      return {z[0], z[1]};
+    }
+    return {-z[0], -z[1]};
+  }
+  if (name == "f_call_in_while") {
+    double value = 0.0;
+    for (int i = 0; i < 2;) {
+      value += first_scale(z[0], theta[0]);
+      i += 1;
+      if (i == 1) continue;
+      value += conditional_scale(z[1], theta[1]);
+    }
+    return {value, -value};
+  }
+  if (name == "f_loop_exits") {
+    for (int k = 1; k <= 3; ++k) {
+      if (t < 0.3) continue;
+      if (t > 0.7) break;
+      return {theta[0] * z[0], theta[1] * z[1]};
+    }
+    return {-z[0], -z[1]};
+  }
+  if (name == "f_return_in_loop") {
+    double v = z[0];
+    int i = 0;
+    while (i < 3) {
+      i += 1;
+      if (i == 1) continue;
+      if (t < 0.3) break;
+      if (t > 0.7) return {v, z[1]};
+      v += theta[0];
+    }
+    return {v, -z[1]};
+  }
+  if (name == "f_runtime_for") {
+    int lo = t > 0.5 ? -2 : 2;
+    int hi = z[0] > 0 ? 4 : 1;
+    double value = z[0], hits = 0.0;
+    for (int k = lo; k <= hi; ++k) {
+      if (k == 0) continue;
+      if (k == 3 && t > 0.7) break;
+      hits += 1.0;
+      value += theta[0] * k;
+    }
+    return {value, hits * z[1]};
+  }
+  if (name == "f_runtime_for_nested") {
+    int trips = t > 0.5 ? 3 : 0;
+    double value = 0.0;
+    for (int i = 1; i <= trips; ++i) {
+      int flag = i > 1 ? 1 : 0;
+      double hits = 0.0;
+      for (int j = 1; j <= i; ++j) {
+        hits += 1.0;
+        if (j == 2) continue;
+        value += first_scale(z[0], theta[0]) * hits;
+      }
+      double k = 0.0;
+      while (k < 2.0) {
+        k += 1.0;
+        value += z[1];
+      }
+      value += hits + flag;
+    }
+    return {value, -value};
+  }
+  if (name == "f_runtime_for_return") {
+    int trips = t > 0.5 ? 3 : 0;
+    for (int i = 1; i <= trips; ++i) {
+      if (i == 1) continue;
+      if (z[0] > 0) return {theta[0] * z[0], z[1]};
+      break;
+    }
+    return {z[0], -z[1]};
+  }
+  if (name == "f_runtime_for_max") {
+    int64_t first = t > 0.5 ? 2147483647LL : 2147483646LL;
+    double value = z[0];
+    for (int64_t i = first; i <= 2147483647LL; ++i) value += theta[0];
+    return {value, z[1]};
+  }
+  if (name == "f_runtime_for_in_while") {
+    int trips = t > 0.5 ? 3 : 0;
+    double outer = 0.0, value = 0.0;
+    while (outer < 2.0) {
+      int hits = 0;
+      for (int i = 1; i <= trips; ++i) hits = i;
+      value += hits * z[0];
+      outer += 1.0;
+    }
+    return {value, z[1]};
+  }
+  if (name == "f_runtime_for_shift") {
+    int trips = t > 0.5 ? 4 : 0;
+    double previous = 0.0, value = z[0];
+    for (int k = 1; k <= trips; ++k) {
+      double current = theta[0] * k;
+      value += previous;
+      previous = current;
+    }
+    return {value, previous * z[1]};
+  }
+  if (name == "f_runtime_for_int_data") {
+    int first = t > 0.5 ? 1 : 2;
+    double value = 0.0;
+    for (int k = first; k <= static_cast<int>(x_i.size()); ++k)
+      value += x_i[(size_t)(k - 1)] * z[0];
+    return {value, z[1]};
+  }
+  if (name == "f_no_loop_integer_overflow") {
+    uint32_t count = t > 0.5 ? 2147483647u : 1u;
+    int32_t wrapped = static_cast<int32_t>(count + 1u);
+    return {static_cast<double>(wrapped) * z[0], z[1]};
+  }
+  if (name == "f_runtime_for_mutates_bound") {
+    int end = t > 0.5 ? 3 : 0;
+    double value = 0.0;
+    for (int i = 1; i <= end; ++i) {
+      value += z[0];
+      end = 1;
+    }
+    return {value, z[1]};
+  }
+  if (name == "f_runtime_for_int_array") {
+    int trips = t > 0.5 ? 2 : 1;
+    int pos = 1;
+    for (int i = 1; i <= trips; ++i) pos = i;
+    return {z[(size_t)(pos - 1)], z[1]};
+  }
+  if (name == "f_runtime_for_integer_overflow") {
+    int trips = t > 0.5 ? 2 : 1;
+    uint32_t count = 2147483647u;
+    for (int i = 1; i <= trips; ++i) count += 1u;
+    int32_t wrapped = static_cast<int32_t>(count);
+    return {static_cast<double>(wrapped) * z[0], z[1]};
+  }
+  throw std::logic_error("missing reference_ode_rhs for " + name);
+}
+
 void check(const std::string& name, const stanli::mir::FunDef& f,
            const Funs& funs, int n_y, int n_th, const std::vector<double>& x_r,
            const std::vector<int>& x_i, bool want_ok,
@@ -146,31 +324,28 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
     for (int i = 0; i < n_th; ++i) th[(size_t)i] = probe(trial * 11 + i) + 0.2;
     if (trial % 2 == 0 && !y.empty()) y[0] = -y[0];
 
-    MirInterp ev(funs, "ODE function");
-    std::vector<double> tv{t}, xrv(x_r.begin(), x_r.end());
-    const std::vector<double> want = ev.call(f, {tv, y, th, xrv}, {x_i});
+    const std::vector<double> want =
+        reference_ode_rhs(name, t, y, th, x_r, x_i);
     std::vector<double> seed;
     for (size_t k = 0; k < want.size(); ++k) seed.push_back(0.7 + 0.2 * k);
     const Run got = run_compiled(p, t, y, th, x_r, seed);
 
     if (got.values.size() != want.size()) {
       ++failures;
-      std::printf("FAIL %s: %zu outputs, interpreter gave %zu\n", name.c_str(),
+      std::printf("FAIL %s: %zu outputs, reference gave %zu\n", name.c_str(),
                   got.values.size(), want.size());
       return;
     }
     for (size_t k = 0; k < want.size(); ++k) {
-      if (got.values[k] != bits(want[k])) {  // same ops, same order
-        ++failures;
-        std::printf("FAIL %s trial %d out %zu: %.17g\n", name.c_str(), trial, k,
-                    want[k]);
-        return;
-      }
+      double got_v = 0.0;
+      std::memcpy(&got_v, &got.values[k], sizeof got_v);
+      expect_ulp(name + " trial " + std::to_string(trial) + " out " +
+                     std::to_string(k),
+                 got_v, want[k], 4);
     }
     auto eval_vec = [&](const std::vector<double>& y_in,
                         const std::vector<double>& th_in) {
-      MirInterp interp(funs, "callback gradient fd");
-      return interp.call(f, {tv, y_in, th_in, xrv}, {x_i});
+      return reference_ode_rhs(name, t, y_in, th_in, x_r, x_i);
     };
     auto fd_dot = [&](const std::vector<double>& vp,
                       const std::vector<double>& vm, double h) {
@@ -208,7 +383,7 @@ void check(const std::string& name, const stanli::mir::FunDef& f,
   }
 }
 
-void check_interpreted_density_activity() {
+void check_density_activity() {
   using namespace stanli;
   using stan::math::var;
   const auto mir =
@@ -225,6 +400,12 @@ void check_interpreted_density_activity() {
     v.data_only = data;
     return v;
   };
+  mir::Stmt decl_x;
+  decl_x.kind = mir::Stmt::Decl;
+  decl_x.decl_id = "x";
+  decl_x.decl_type = mir::SizedType{"SReal", {}, "", ""};
+  decl_x.read_transform = mir::Transform{};
+
   mir::Expr call;
   call.kind = mir::Expr::FunApp;
   call.fn_lib = mir::Expr::Lib::UserDefined;
@@ -232,17 +413,78 @@ void check_interpreted_density_activity() {
   call.name = "shifted_lpdf";
   call.unsized = {0, mir::UnsizedLeaf::Real};
   call.args = {real_var("x", false), real_var("mu", true), real_var("s", true)};
-  {
-    MirInterp interp(funs, "interpreted density activity");
-    interp.set_model_types(true);
-    for (const auto& [name, value] :
-         {std::pair<const char*, double>{"x", 0.7}, {"mu", 1.0}, {"s", 3.0}}) {
-      DataMap::Entry bound;
-      bound.r = {value};
-      interp.env()[name] = bound;
+
+  mir::Stmt add_lp;
+  add_lp.kind = mir::Stmt::TargetPE;
+  add_lp.target = std::move(call);
+
+  ir::ModelLowerOptions opts;
+  opts.funs = &funs;
+  opts.propto = true;
+  opts.params_len = 1;
+  opts.read_param = [](const mir::Stmt&, ir::ParamRead* out) {
+    out->offset = 0;
+    out->raw_len = 1;
+    out->con.kind = ViewKind::Flat;
+    out->con.len = 1;
+    out->con.active = true;
+    out->con.static_var = true;
+    return true;
+  };
+  opts.bind_data = [](const std::string& name, ir::OuterValue* view,
+                      std::vector<double>* vals) {
+    if (name == "mu" || name == "s") {
+      view->kind = ViewKind::Flat;
+      view->len = 1;
+      view->active = false;
+      view->static_var = false;
+      *vals = {name == "mu" ? 1.0 : 3.0};
+      return true;
     }
-    expect_ulp("interpreted density call", interp.eval(call).r.at(0), want, 2);
+    return false;
+  };
+  const ir::LowerResult lowered =
+      ir::lower_mir_model({decl_x, add_lp}, opts, ir::ModelPasses{});
+  expect_true("density activity lowers to StanLIR", lowered.ok);
+  if (lowered.ok) {
+    ir::StanLirRunner runner(lowered.program);
+    const double x = 0.7;
+    double out_param = 0.0;
+    const double lp = runner.forward_values(&x, &out_param);
+    expect_ulp("density activity call", lp, want, 2);
   }
+}
+
+std::vector<double> reference_matrix_callback(
+    const std::string& name, double t, const std::vector<double>& y,
+    const std::vector<double>& A_col, const std::vector<double>& B_col) {
+  auto A = [&](int r, int c) { return A_col[(size_t)((c - 1) * 2 + (r - 1))]; };
+  auto B = [&](int r, int c) { return B_col[(size_t)((c - 1) * 2 + (r - 1))]; };
+  if (name == "matrix_early") {
+    if (t > 0.5) return {A(1, 2) * y[0] + B(2, 3), A(2, 3) * y[1] - B(1, 2)};
+    return {A(2, 1) * y[1] + B(1, 3), A(1, 3) * y[0] - B(2, 2)};
+  }
+  if (name == "matrix_dynamic") {
+    return {A(1, 2) * y[0] + B(2, 3), A(2, 3) * y[1] - B(1, 2)};
+  }
+  if (name == "matrix_bounds") {
+    int i = t < 0 ? 0 : t > 1 ? 3 : 1;
+    return {A(i, 2) * y[0], B(2, 3) * y[1]};
+  }
+  if (name == "matrix_gather") {
+    int i = y[0] > 0 ? 1 : 2;
+    std::vector<double> C_col = A_col;
+    auto C_at = [&](int r, int c) -> double& {
+      return C_col[(size_t)((c - 1) * 2 + (r - 1))];
+    };
+    // C[{i, i}, {2, 1}] = A[{2, 1}, {1, 2}]: last write to row i wins (row 1 of
+    // A).
+    C_at(i, 2) = A(1, 1);
+    C_at(i, 1) = A(1, 2);
+    // row = C[i], gathered = C[{i, i}, :]
+    return {C_at(i, 2) + C_at(i, 1) * y[0], C_at(i, 2) * y[1] + B(1, 3)};
+  }
+  throw std::logic_error("missing reference_matrix_callback for " + name);
 }
 
 void check_matrix_callbacks() {
@@ -276,53 +518,16 @@ void check_matrix_callbacks() {
       std::vector<double> y{trial % 2 ? -0.4 : 0.4, 0.8};
       std::vector<double> theta;
       for (int k = 0; k < 6; ++k) theta.push_back(probe(trial * 6 + k));
-      const auto run_vals = [&](int mode, const std::vector<double>& y_in,
-                                const std::vector<double>& th_in,
-                                bool check_msgs) {
-        MirInterp interp(funs, "matrix callback test");
-        std::vector<std::string> messages;
-        set_message_sink([&](const char* text, size_t len) {
-          messages.emplace_back(text, len);
-        });
-        std::vector<double> out;
-        if (mode == 1) {
-          out = interpret_retained_callback(interp, f, {{t}, y_in, th_in, xr},
-                                            {}, args);
-        } else {
-          std::vector<MirInterp::Value> values(4);
-          values[0].r = {t};
-          values[1].r = y_in;
-          values[1].dims = {2};
-          values[2].r = th_in;
-          values[2].dims = {2, 3};
-          values[3].r = xr;
-          values[3].dims = {2, 3};
-          out = interp.call(f, values).r;
-        }
-        set_message_sink(nullptr);
-        if (check_msgs) {
-          expect_true(
-              "matrix callback effects happen exactly once",
-              messages ==
-                  (dynamic ? std::vector<std::string>{"matrix callback effect"}
-                           : std::vector<std::string>{}));
-        }
-        return out;
-      };
-      const auto ref_v = run_vals(2, y, theta, true);
-      const auto mode1_v = run_vals(1, y, theta, true);
-      std::vector<uint64_t> ref_bits, mode1_bits;
+      const auto ref_v = reference_matrix_callback(name, t, y, theta, xr);
+      std::vector<uint64_t> ref_bits;
       for (double v : ref_v) ref_bits.push_back(bits(v));
-      for (double v : mode1_v) mode1_bits.push_back(bits(v));
-      expect_true(std::string(name) + ": fallback values exact",
-                  mode1_bits == ref_bits);
       if (compiled) {
         const Run got = run_compiled(compiled, t, y, theta, xr, {0.37, -0.29});
         expect_true(std::string(name) + ": compiled values exact",
                     got.values == ref_bits);
         auto eval_w = [&](const std::vector<double>& y_in,
                           const std::vector<double>& th_in) {
-          const auto v = run_vals(2, y_in, th_in, false);
+          const auto v = reference_matrix_callback(name, t, y_in, th_in, xr);
           return v[0] * 0.37 + v[1] * -0.29;
         };
         bool grad_ok = got.gradient.size() == y.size() + theta.size();
@@ -364,22 +569,14 @@ void check_matrix_callbacks() {
     const auto& bounds = *funs.at("matrix_bounds");
     const Program program = compile(bounds, funs, 2, args);
     for (double t : {-0.5, 1.5}) {
-      for (bool compiled_path : {false, true}) {
-        bool rejected = false;
-        try {
-          std::vector<double> y{0.2, 0.8}, a(6, 0.3), out;
-          if (compiled_path && program)
-            (void)run_compiled(program, t, y, a, xr, {});
-          else {
-            MirInterp interp(funs, "matrix bounds test");
-            out = interpret_retained_callback(interp, bounds, {{t}, y, a, xr},
-                                              {}, args);
-          }
-        } catch (const std::exception&) {
-          rejected = true;
-        }
-        expect_true("runtime matrix row rejects each invalid axis", rejected);
+      bool rejected = false;
+      try {
+        std::vector<double> y{0.2, 0.8}, a(6, 0.3);
+        if (program) (void)run_compiled(program, t, y, a, xr, {});
+      } catch (const std::exception&) {
+        rejected = true;
       }
+      expect_true("runtime matrix row rejects each invalid axis", rejected);
     }
   }
   const auto& f = *funs.at("matrix_shape");
@@ -398,10 +595,6 @@ void check_matrix_callbacks() {
       expect_true(
           "matrix geometry stays distinct at equal flattened length",
           run_compiled(compiled, 0.0, y, theta, {}, {}).values == want_bits);
-    MirInterp interp(funs, "matrix shape test");
-    expect_true("matrix fallback preserves empty axes",
-                interpret_retained_callback(interp, f, {{0.0}, y, theta}, {},
-                                            {arg}) == want);
   }
   for (int invalid = 0; invalid < 6; ++invalid) {
     RhsArg arg = active;
@@ -413,15 +606,6 @@ void check_matrix_callbacks() {
     if (invalid == 5) arg.is_int = true;
     expect_true("malformed matrix geometry refuses compilation",
                 !compile(f, funs, 2, {arg}));
-    bool refused = false;
-    try {
-      MirInterp interp(funs, "invalid matrix test");
-      interpret_retained_callback(
-          interp, f, {{0.0}, {0.2, 0.8}, std::vector<double>(6)}, {}, {arg});
-    } catch (const std::invalid_argument&) {
-      refused = true;
-    }
-    expect_true("malformed matrix geometry refuses interpretation", refused);
   }
   auto nested = f;
   nested.arg_views[2].depth = 1;
@@ -450,40 +634,31 @@ void check_nested_callbacks() {
   const Program compiled = compile(f, funs, 2, args, &why);
   expect_true("nested array callback compiles", compiled != nullptr);
   if (!compiled) std::printf("nested refusal: %s\n", why.c_str());
+  // Serialized indexing helper: first index fastest.
+  auto ser3 = [](const std::vector<double>& v, int d0, int d1, int i, int j,
+                 int k) {
+    return v[(size_t)((i - 1) + d0 * ((j - 1) + d1 * (k - 1)))];
+  };
+  auto ser2 = [](const auto& v, int d0, int i, int j) {
+    return v[(size_t)((i - 1) + d0 * (j - 1))];
+  };
   for (int trial = 0; trial < 8; ++trial) {
     std::vector<double> av, bv;
     for (int k = 0; k < 12; ++k) av.push_back(probe(trial * 12 + k));
     for (int k = 0; k < 6; ++k) bv.push_back(probe(trial * 6 + 19 + k));
     const auto xr = graph_container_order(bv, data.dims, 2);
     const std::vector<double> y0{0.4, -0.8};
-    const auto run_vals = [&](int mode, const std::vector<double>& y_in,
+    const auto ref_vals = [&](const std::vector<double>& y_in,
                               const std::vector<double>& a_in) {
-      MirInterp interp(funs, "nested callback test");
-      if (mode == 1) {
-        const auto packed = graph_container_order(a_in, active.dims, 1);
-        return interpret_retained_callback(interp, f, {{0.2}, y_in, packed, xr},
-                                           {integers.ints}, args);
-      }
-      std::vector<MirInterp::Value> values(5);
-      values[0].r = {0.2};
-      values[1].r = y_in;
-      values[1].dims = {2};
-      values[2].r = a_in;
-      values[2].dims = active.dims;
-      values[3].r = bv;
-      values[3].dims = data.dims;
-      values[4].is_int = true;
-      values[4].i = integers.ints;
-      values[4].r.assign(integers.ints.begin(), integers.ints.end());
-      values[4].dims = integers.dims;
-      return interp.call(f, values).r;
+      return std::vector<double>{
+          ser3(a_in, 2, 2, 2, 1, 3) * y_in[0] + ser2(bv, 2, 2, 3) +
+              ser2(integers.ints, 2, 2, 1),
+          ser3(a_in, 2, 2, 1, 2, 1) * y_in[1] - ser2(bv, 2, 1, 2) +
+              ser2(integers.ints, 2, 1, 2)};
     };
-    const auto ref_v = run_vals(2, y0, av);
-    const auto mode1_v = run_vals(1, y0, av);
-    std::vector<uint64_t> ref_bits, mode1_bits;
+    const auto ref_v = ref_vals(y0, av);
+    std::vector<uint64_t> ref_bits;
     for (double v : ref_v) ref_bits.push_back(bits(v));
-    for (double v : mode1_v) mode1_bits.push_back(bits(v));
-    expect_true("nested fallback values exact", mode1_bits == ref_bits);
     if (compiled) {
       const auto packed = graph_container_order(av, active.dims, 1);
       const Run got =
@@ -491,7 +666,7 @@ void check_nested_callbacks() {
       expect_true("nested compiled values exact", got.values == ref_bits);
       auto eval_w = [&](const std::vector<double>& y_in,
                         const std::vector<double>& a_in) {
-        const auto v = run_vals(2, y_in, a_in);
+        const auto v = ref_vals(y_in, a_in);
         return v[0] * 0.37 + v[1] * -0.29;
       };
       std::vector<double> packed_adj;
@@ -543,10 +718,6 @@ void check_nested_callbacks() {
       expect_true("array geometry keeps empty and equal-size extents",
                   run_compiled(p, 0.0, y, theta, {}, {}).values ==
                       std::vector<uint64_t>{bits(want[0]), bits(want[1])});
-    MirInterp interp(funs, "nested shape test");
-    expect_true("nested fallback keeps empty axes",
-                interpret_retained_callback(interp, shape, {{0.0}, y, theta},
-                                            {}, {a}) == want);
   }
   for (const std::vector<int64_t> dims :
        {std::vector<int64_t>{2, 6}, {2, 2, 4}, {0, -1, 0}, {}}) {
@@ -554,17 +725,6 @@ void check_nested_callbacks() {
     bad.dims = dims;
     expect_true("incomplete or invalid nested geometry refuses compilation",
                 !compile(f, funs, 2, {bad, data, integers}));
-    bool refused = false;
-    try {
-      MirInterp interp(funs, "invalid nested test");
-      interpret_retained_callback(
-          interp, f,
-          {{0.0}, {0.2, 0.8}, std::vector<double>(12), std::vector<double>(6)},
-          {integers.ints}, {bad, data, integers});
-    } catch (const std::exception&) {
-      refused = true;
-    }
-    expect_true("invalid nested geometry refuses interpretation", refused);
   }
 }
 
@@ -691,7 +851,7 @@ int main() {
           c.refusal);
   }
   // Check both sides of each guard, including the nested return pair,
-  // against an explicit formula as well as the interpreter.
+  // against an explicit formula.
   for (const char* name :
        {"f_early", "f_while_early", "f_nested_early", "f_while_pair"}) {
     for (double t : {0.25, 0.75})
@@ -713,15 +873,10 @@ int main() {
             std::string(name) + ": compiled path selects the executed return",
             compiled && run_compiled(compiled, t, y, theta, x_r, {}).values ==
                             want_bits);
-        MirInterp interp(funs, "early-return oracle");
-        expect_true(
-            std::string(name) + ": interpreter selects the executed return",
-            interp.call(*funs.at(name), {{t}, y, theta, x_r}, {x_i}) ==
-                expected);
       }
   }
   check_matrix_callbacks();
-  check_interpreted_density_activity();
+  check_density_activity();
   check_nested_callbacks();
 
   // A right-hand side whose arity is not the integrate_ode_* one is refused

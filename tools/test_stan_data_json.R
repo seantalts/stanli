@@ -105,18 +105,18 @@ unlink(tmp, recursive = TRUE)
 
 # Representative tests/brms/*.stan files
 brms_expected <- list(
-  "tests/brms/sw_re_bern.stan" = list(
+  "tests/brms/brms_re_bern.stan" = list(
     N = 0, Y = 1, K = 0, X = 2, Kc = 0,
     N_1 = 0, M_1 = 0, J_1 = 1, Z_1_1 = 1, prior_only = 0),
-  "tests/brms/sw_mono.stan" = list(
+  "tests/brms/brms_mono.stan" = list(
     N = 0, Y = 1, Ksp = 0, Imo = 0, Jmo = 1,
     Xmo_1 = 1, con_simo_1 = 1, prior_only = 0),
-  "tests/brms/s2_t2_by.stan" = list(
+  "tests/brms/brms_t2_by.stan" = list(
     N = 0, Y = 1, Ks = 0, Xs = 2, nb_1 = 0, knots_1 = 1,
     Zs_1_1 = 2, Zs_1_2 = 2, Zs_1_3 = 2,
     nb_2 = 0, knots_2 = 1, Zs_2_1 = 2, Zs_2_2 = 2, Zs_2_3 = 2,
     prior_only = 0),
-  "tests/brms/s2_gp_by_approx.stan" = list(
+  "tests/brms/brms_gp_by_approx.stan" = list(
     N = 0, Y = 1, Kgp_1 = 0, Dgp_1 = 0, NBgp_1 = 0, Ngp_1 = 1,
     Igp_1_1 = 1, Cgp_1_1 = 1, Igp_1_2 = 1, Cgp_1_2 = 1,
     Nsubgp_1 = 1, Jgp_1_1 = 1, Jgp_1_2 = 1,

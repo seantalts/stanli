@@ -17,16 +17,10 @@ struct KernelSite;
 struct StanLirProgram;
 }  // namespace ir
 
-// Opt-in, thread-local observation of coarse interpreter boundaries. Counts
-// describe constructions/probes, never instruction counts or exclusive time.
-// A scope must outlive all operations it observes; worker threads need their
-// own scopes. This is deliberately independent of STANLI_NO_INTERPRETER.
-struct ExecutionTrace {
-  std::map<std::pair<std::string, std::string>, uint64_t> events;
-  bool forbid_mir = false;
-  bool violation = false;
-  void check() const;
-};
+// Opt-in, thread-local diagnostic scope active while compiling or calling a
+// standalone function with execution reporting enabled. While a scope is open
+// on the calling thread, parallel write_array lowering stays sequential.
+struct ExecutionTrace {};
 
 class ExecutionTraceScope {
  public:
@@ -36,12 +30,9 @@ class ExecutionTraceScope {
   ExecutionTraceScope& operator=(const ExecutionTraceScope&) = delete;
 
  private:
-  friend void record_interpreter_event(const std::string&, const char*);
   ExecutionTraceScope* previous_;
-  ExecutionTrace& trace_;
 };
 
-void record_interpreter_event(const std::string& phase, const char* event);
 // True while a scope is open on the calling thread.
 bool execution_trace_active();
 bool execution_reporting_enabled();

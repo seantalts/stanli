@@ -108,10 +108,8 @@ KNOWN_UNSTAGED_INCLUDES = {
     "msinttypes/stdint.h", "msinttypes/inttypes.h", "rapidjson/...",
 }
 # Runtime files that a source includes only on some CPUs, so the trace on
-# the host that builds the tarball may not reach them. The package stages
-# them on every host. fused_glm_math.hpp includes the table only for ARM64 or
-# a compiler that targets FMA, which a baseline x86-64 host does not.
-ALWAYS_STAGED = ["runtime/kernels/fused_glm_tables.inc"]
+# the host that builds the tarball may not reach them.
+ALWAYS_STAGED: tuple[str, ...] = ()
 KNOWN_UNSTAGED_SUFFIXES: tuple[str, ...] = ()
 
 # Umbrella headers whose include guards runtime/src/pure_nuts.hpp and

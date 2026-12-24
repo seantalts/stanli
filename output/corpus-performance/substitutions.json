@@ -1,28 +1,16 @@
 {
-  "primary_run_id": "9730c3b5829f6a4e",
+  "primary_run_id": "c497a762ae0b18ca",
   "max_load": 6.0,
   "reruns": [
-    "de7c14555055b177",
-    "8f9ba2f6c86a8295"
+    "ddd33f9eddbc6faa",
+    "4e46dcb4a0e5476d"
   ],
   "models": {
-    "arma11": "8f9ba2f6c86a8295",
-    "ch09_m9_2": "de7c14555055b177",
-    "examplemodels_stochvol_optimized": "de7c14555055b177",
-    "gp_pois_regr": "de7c14555055b177",
-    "gp_regr": "de7c14555055b177",
-    "gpcm_latent_reg_irt": "de7c14555055b177",
-    "grsm_latent_reg_irt": "de7c14555055b177",
-    "hbayesdm_dd_hyperbolic": "de7c14555055b177",
-    "kilpisjarvi": "de7c14555055b177",
-    "kronecker_gp": "de7c14555055b177",
-    "ldaK2": "de7c14555055b177",
-    "ldaK5": "de7c14555055b177",
-    "log10earn_height": "8f9ba2f6c86a8295",
-    "logearn_height": "de7c14555055b177"
+    "arma11": "4e46dcb4a0e5476d",
+    "kidscore_momiq": "ddd33f9eddbc6faa",
+    "one_comp_mm_elim_abs": "ddd33f9eddbc6faa",
+    "sesame_one_pred_a": "ddd33f9eddbc6faa"
   },
-  "still_loaded": [
-    "arma11"
-  ],
+  "still_loaded": [],
   "max_spread": 0.25
 }

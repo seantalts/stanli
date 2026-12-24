@@ -51,7 +51,8 @@ import toolchain
 # The deviation arithmetic and the reference format live in the replay
 # script, not here, so a change to either cannot land in the recorder
 # without landing in the CI gate.
-from check_status import accepted, parse_status, parse_wa
+import check_status
+from check_status import accepted
 from verify_refs import (CORPORA, POINTS, REFS_PATH, SCHEMA,
                          default_check_bin, fixture_models, load_refs,
                          model_files, pair_dev)
@@ -100,8 +101,8 @@ def provenance(cs, cxx="clang++"):
     return p
 
 
-def inside_support(fields):
-    """Is this `OK lp grad...` line from a point the model is defined at?
+def inside_support(lp_grad):
+    """Is this lp_grad list from a point the model is defined at?
 
     A point outside a declared support prints a finite gradient next to an
     lp of -inf. Both engines agree on it and the density is never
@@ -111,7 +112,7 @@ def inside_support(fields):
     way; this only picks the primary one.
     """
     try:
-        return math.isfinite(float(fields[1]))
+        return bool(lp_grad) and math.isfinite(float(lp_grad[0]))
     except (IndexError, ValueError):
         return False
 
@@ -205,23 +206,20 @@ def build_ref(cs, work, model, stan, cxx="clang++"):
 
 
 def evaluate(exe, check_bin, stan, dj, point, timeout=600):
-    """Both engines at one point. (ref fields, ref stdout, got, got stdout)."""
-    ref_out = subprocess.run([str(exe), str(dj), str(point)],
-                             capture_output=True, text=True,
-                             timeout=timeout).stdout
-    ref = parse_status(ref_out)
-    got_out = subprocess.run(
+    """Both engines at one point. (ref lp_grad, ref wa, got lp_grad, got wa)."""
+    _, ref_status = check_status.run_check(
+        [str(exe), str(dj), "--point", str(point)], timeout=timeout)
+    _, got_status = check_status.run_check(
         [str(check_bin), str(stan), str(dj), "--point", str(point),
-         "--wa-values"], capture_output=True, text=True, cwd=REPO,
-        timeout=timeout).stdout
-    got = parse_status(got_out)
-    return ref, ref_out, got, got_out
+         "--wa-values"], timeout=timeout, cwd=REPO)
+    return (ref_status.point_lp_grad(point), ref_status.point_wa(point),
+            got_status.point_lp_grad(point), got_status.point_wa(point))
 
 
 def compare(ref, got):
-    """(status, max_rel, max_ulp, n) for one point's two OK lines."""
-    rv = [float(x) for x in ref[1:]]
-    gv = [float(x) for x in got[1:]]
+    """(status, max_rel, max_ulp, n) for one point's two lp_grad lists."""
+    rv = [float(x) for x in ref]
+    gv = [float(x) for x in got]
     if len(rv) != len(gv):
         return ("SHAPE_FAIL", None, 0, len(rv))
     worst, worst_ulp = 0.0, 0
@@ -240,7 +238,15 @@ def compare(ref, got):
             len(rv))
 
 
-def record_wa(_stan, point_entry, ref_out, got_out):
+def _wa_csv_pair(wa):
+    """(names_csv, values_list) from either (list[str], list[str]) or None."""
+    if not wa:
+        return None
+    names = wa[0] if isinstance(wa[0], str) else ",".join(wa[0])
+    return (names, list(wa[1]))
+
+
+def record_wa(_stan, point_entry, ref_wa, got_wa):
     """CmdStan's write_array row, when stanli reproduces it. Returns a note.
 
     Both drivers start Stan's RNG stream from the same seed and chain, so RNG
@@ -249,7 +255,7 @@ def record_wa(_stan, point_entry, ref_out, got_out):
     come out in is exactly what a transposed array of matrices got wrong while
     every gradient stayed right.
     """
-    wa, got_wa = parse_wa(ref_out), parse_wa(got_out)
+    wa, got_wa = _wa_csv_pair(ref_wa), _wa_csv_pair(got_wa)
     if not wa:
         return ""
     if not got_wa:
@@ -267,15 +273,15 @@ def record_wa(_stan, point_entry, ref_out, got_out):
     return f"; WA {len(wa[1])} values recorded (max rel {worst:.2e})"
 
 
-def strict_outputs(model, point, ref, output):
+def strict_outputs(model, point, ref_lp_grad, ref_wa):
     """Require a complete finite CmdStan oracle independently of Stanli."""
-    wa = parse_wa(output)
-    if not accepted(ref) or wa is None:
+    wa = _wa_csv_pair(ref_wa)
+    if not accepted(ref_lp_grad) or wa is None:
         raise ValueError(f"Incomplete CmdStan outputs: {model} point {point}")
     names = wa[0].split(",") if wa[0] else []
     if len(names) != len(wa[1]) or len(names) != len(set(names)):
         raise ValueError(f"Invalid CmdStan output shape/names: {model} point {point}")
-    if not all(math.isfinite(float(v)) for v in ref[1:] + wa[1]):
+    if not all(math.isfinite(float(v)) for v in ref_lp_grad + wa[1]):
         raise ValueError(f"Nonfinite CmdStan outputs: {model} point {point}")
     return {"names": wa[0], "values": wa[1]}
 
@@ -289,12 +295,12 @@ def record_model(model, stan, dj, exe, check_bin, strict=False):
     points, lines, primary, fallback = {}, [], None, None
     for point in POINTS:
         try:
-            ref, ref_out, got, got_out = evaluate(exe, check_bin, stan, dj,
-                                                  point)
+            ref, ref_wa, got, got_wa = evaluate(exe, check_bin, stan, dj,
+                                                point)
         except subprocess.TimeoutExpired:
             lines.append(f"  point {point}: TIMEOUT, not recorded")
             continue
-        full_wa = strict_outputs(model, point, ref, ref_out) if strict else None
+        full_wa = strict_outputs(model, point, ref, ref_wa) if strict else None
         ref_ok, got_ok = accepted(ref), accepted(got)
         if not ref_ok:
             # CmdStan refuses the point. Recorded as a refusal rather than
@@ -306,14 +312,14 @@ def record_model(model, stan, dj, exe, check_bin, strict=False):
                          + ("  (CmdStan rejects it and stanli does not)"
                             if got_ok else ""))
             continue
-        entry = {"values": ref[1:]}
+        entry = {"values": list(ref)}
         if full_wa is not None:
             entry["wa"] = full_wa
         points[str(point)] = entry
         if not got_ok:
             entry["status"] = "CMDSTAN_ONLY"
             entry["max_rel"] = None
-            lines.append(f"  point {point}: CMDSTAN_ONLY, {len(ref) - 1} "
+            lines.append(f"  point {point}: CMDSTAN_ONLY, {len(ref)} "
                          f"values recorded; stanli refuses this point")
             continue
         status, worst, worst_ulp, n = compare(ref, got)
@@ -321,7 +327,7 @@ def record_model(model, stan, dj, exe, check_bin, strict=False):
         entry["max_rel"] = worst
         entry["max_ulp"] = (worst_ulp if worst_ulp is None
                             or math.isfinite(worst_ulp) else None)
-        note = record_wa(stan, entry, ref_out, got_out)
+        note = record_wa(stan, entry, ref_wa, got_wa)
         shown = "no finite deviation" if worst is None else f"{worst:.2e}"
         shown_ulp = "inf" if entry["max_ulp"] is None else str(entry["max_ulp"])
         lines.append(f"  point {point}: {status}, max rel diff {shown} "
@@ -384,18 +390,17 @@ def record_local(model, stan, dj, exe, strict):
     """One local corpus entry, from CmdStan alone."""
     points = {}
     for point in POINTS:
-        out = subprocess.run([str(exe), str(dj), str(point)],
-                             capture_output=True, text=True,
-                             timeout=600).stdout
-        ref = parse_status(out)
+        _, ref_status = check_status.run_check(
+            [str(exe), str(dj), "--point", str(point)], timeout=600)
+        ref = ref_status.point_lp_grad(point)
+        wa = _wa_csv_pair(ref_status.point_wa(point))
         if strict:
-            points[str(point)] = {"values": ref[1:], "wa": strict_outputs(
-                model, point, ref, out)}
+            points[str(point)] = {"values": list(ref or []), "wa": strict_outputs(
+                model, point, ref, wa)}
             continue
         if not accepted(ref):
             raise ValueError(f"CmdStan rejects {model} at point {point}")
-        points[str(point)] = {"values": ref[1:]}
-        wa = parse_wa(out)
+        points[str(point)] = {"values": list(ref)}
         if wa:
             points[str(point)]["wa"] = {"names": wa[0], "values": wa[1]}
     return {"source_sha256": source_digest(stan),

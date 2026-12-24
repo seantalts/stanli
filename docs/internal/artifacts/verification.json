@@ -195,6 +195,874 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "brms_acat": {
+  "max_rel": 3.6802300134873437e-14,
+  "max_ulp": 196,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_acat_cs": {
+  "max_rel": 4.7680044321788635e-14,
+  "max_ulp": 383,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_ar": {
+  "max_rel": 6.245004513516506e-17,
+  "max_ulp": 9,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_ar_cov": {
+  "max_rel": 3.3076817185734873e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_arma": {
+  "max_rel": 4.251376658853009e-16,
+  "max_ulp": 2,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_asymlaplace": {
+  "max_rel": 7.497335695138397e-16,
+  "max_ulp": 5,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_bernoulli": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_beta": {
+  "max_rel": 1.676223357353142e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_beta_binomial": {
+  "max_rel": 2.220446049250313e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_binomial": {
+  "max_rel": 7.142500147949294e-16,
+  "max_ulp": 4,
+  "n_values": 3,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_car": {
+  "max_rel": 1.5837963950330792e-16,
+  "max_ulp": 4,
+  "n_values": 11,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_car_esicar": {
+  "max_rel": 1.9252958229128352e-16,
+  "max_ulp": 1,
+  "n_values": 9,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_car_icar": {
+  "max_rel": 1.422712872041751e-16,
+  "max_ulp": 1,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_categorical": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_categorical_re": {
+  "max_rel": 8.881784197001252e-16,
+  "max_ulp": 16,
+  "n_values": 17,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cens": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cens_interval": {
+  "max_rel": 3.335805084827785e-16,
+  "max_ulp": 3,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_com_poisson": {
+  "max_rel": 7.495603793017863e-16,
+  "max_ulp": 6,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cosy": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cox": {
+  "max_rel": 1.3322676295501878e-15,
+  "max_ulp": 12,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cox_cens": {
+  "max_rel": 1.579992909544923e-16,
+  "max_ulp": 1,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cratio": {
+  "max_rel": 4.412026299860372e-13,
+  "max_ulp": 3974,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cratio_cs": {
+  "max_rel": 2.76167160784974e-13,
+  "max_ulp": 1528,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cumulative": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cumulative_cauchit": {
+  "max_rel": 5.614970411184088e-16,
+  "max_ulp": 4,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cumulative_cloglog": {
+  "max_rel": 2.592905879900823e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cumulative_cs": {
+  "max_rel": 3.253508573664021e-13,
+  "max_ulp": 5861,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_cumulative_probit": {
+  "max_rel": 3.285224540699177e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_custom_vint": {
+  "max_rel": 2.220446049250313e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_custom_vreal": {
+  "max_rel": 3.6265657318145985e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_dirichlet": {
+  "max_rel": 2.6595414015485444e-16,
+  "max_ulp": 2,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_discrete_weibull": {
+  "max_rel": 1.975589201865363e-15,
+  "max_ulp": 16,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_dist_sigma": {
+  "max_rel": 4.440892098500626e-16,
+  "max_ulp": 4,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_dist_sigma_re": {
+  "max_rel": 2.2237976922382183e-16,
+  "max_ulp": 2,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_exgaussian": {
+  "max_rel": 1.3140717311443162e-16,
+  "max_ulp": 1,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_fcor": {
+  "max_rel": 2.782721616170751e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_frechet": {
+  "max_rel": 2.027635904383465e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gamma": {
+  "max_rel": 2.8407003682662073e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gauss_re": {
+  "max_rel": 1.124073050266679e-16,
+  "max_ulp": 1,
+  "n_values": 67,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gaussian": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gev": {
+  "max_rel": 7.499257872855382e-16,
+  "max_ulp": 4,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 45,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp_approx": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp_by_approx": {
+  "max_rel": 1.6236977727378312e-16,
+  "max_ulp": 1,
+  "n_values": 17,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp_by_gr": {
+  "max_rel": 4.440892098500626e-16,
+  "max_ulp": 8,
+  "n_values": 53,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp_expquad": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 35,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gp_matern32": {
+  "max_rel": 3.636767893890477e-14,
+  "max_ulp": 256,
+  "n_values": 35,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gr_by": {
+  "max_rel": 1.8678657738647976e-16,
+  "max_ulp": 1,
+  "n_values": 11,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_gr_student": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 16,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_hurdle_cumulative": {
+  "max_rel": 2.220446049250313e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_hurdle_gamma": {
+  "max_rel": 2.8407003682662073e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_hurdle_lognormal": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_hurdle_negbin": {
+  "max_rel": 9.997372985281497e-16,
+  "max_ulp": 8,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_hurdle_pois": {
+  "max_rel": 2.1928447396934674e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_index_mi": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_invgaussian": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 0,
+  "point": 0,
+  "status": "REJECTED_BOTH"
+ },
+ "brms_logistic_normal": {
+  "max_rel": 3.4671059234716965e-16,
+  "max_ulp": 3,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_lognormal": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_ma": {
+  "max_rel": 1.2212453270876722e-15,
+  "max_ulp": 176,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_me": {
+  "max_rel": 3.579771080421726e-16,
+  "max_ulp": 3,
+  "n_values": 46,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_me2": {
+  "max_rel": 1.3651161069134437e-16,
+  "max_ulp": 1,
+  "n_values": 90,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_me2_nomecor": {
+  "max_rel": 8.731445395131029e-16,
+  "max_ulp": 4,
+  "n_values": 89,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mi": {
+  "max_rel": 1.2223079731599358e-16,
+  "max_ulp": 1,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mi_lognormal": {
+  "max_rel": 2.6359629104031846e-16,
+  "max_ulp": 2,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mi_nhanes": {
+  "max_rel": 1.3877787807814457e-17,
+  "max_ulp": 1,
+  "n_values": 28,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mi_trunc_lb": {
+  "max_rel": 4.3910136404208904e-16,
+  "max_ulp": 2,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mixture": {
+  "max_rel": 4.1660493898426127e-16,
+  "max_ulp": 4,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mixture_theta": {
+  "max_rel": 5.551115123125783e-16,
+  "max_ulp": 5,
+  "n_values": 9,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mm": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mm_weights": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mmc": {
+  "max_rel": 1.1102230246251565e-15,
+  "max_ulp": 10,
+  "n_values": 17,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mo_simo_prior": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mono": {
+  "max_rel": 1.6653345369377348e-16,
+  "max_ulp": 6,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_multinomial": {
+  "max_rel": 2.0600635161297394e-16,
+  "max_ulp": 1,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mv_norescor": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mv_rescor": {
+  "max_rel": 2.626122360789915e-16,
+  "max_ulp": 2,
+  "n_values": 8,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mv_shared_re": {
+  "max_rel": 1.8670546485885117e-16,
+  "max_ulp": 1,
+  "n_values": 20,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_mv_subset": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_negbin_fixed": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_negbin_re": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 67,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_negbinomial": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_nl_noloop": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_nlf": {
+  "max_rel": 1.2923879718778155e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_nonlinear": {
+  "max_rel": 5.551115123125783e-16,
+  "max_ulp": 5,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_pois_fixed": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_pois_re": {
+  "max_rel": 2.2965363360676365e-16,
+  "max_ulp": 2,
+  "n_values": 66,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_pois_re2": {
+  "max_rel": 1.7675024900337938e-16,
+  "max_ulp": 1,
+  "n_values": 303,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_pois_trunc_both": {
+  "max_rel": 1.6647214501283718e-15,
+  "max_ulp": 13,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_pois_trunc_ub": {
+  "max_rel": 1.6647214501283718e-15,
+  "max_ulp": 13,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_poisson": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_rate": {
+  "max_rel": 2.852433880208022e-16,
+  "max_ulp": 2,
+  "n_values": 3,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_re_bern": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 9,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_re_gauss": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_re_negbin": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 10,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_re_pois": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 9,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_re_slope": {
+  "max_rel": 2.123301225335912e-16,
+  "max_ulp": 1,
+  "n_values": 17,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_s_by": {
+  "max_rel": 2.220446049250313e-16,
+  "max_ulp": 8,
+  "n_values": 53,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_s_cc": {
+  "max_rel": 1.943185198270174e-16,
+  "max_ulp": 1,
+  "n_values": 12,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_sar": {
+  "max_rel": 4.950555267475152e-16,
+  "max_ulp": 4,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_sar_error": {
+  "max_rel": 3.2823538285980836e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_se": {
+  "max_rel": 1.2460516984843854e-16,
+  "max_ulp": 1,
+  "n_values": 3,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_shifted_lognormal": {
+  "max_rel": 1.5084754462535265e-16,
+  "max_ulp": 1,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_skewnormal": {
+  "max_rel": 9.43689570931383e-16,
+  "max_ulp": 68,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_spline_s": {
+  "max_rel": 1.942890293094024e-16,
+  "max_ulp": 28,
+  "n_values": 13,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_spline_t2": {
+  "max_rel": 1.1102230246251565e-16,
+  "max_ulp": 1,
+  "n_values": 30,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_sratio": {
+  "max_rel": 4.412026299860372e-13,
+  "max_ulp": 3974,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_sratio_cs": {
+  "max_rel": 1.8318679906315083e-15,
+  "max_ulp": 66,
+  "n_values": 9,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_sratio_plain": {
+  "max_rel": 1.4529228077417952e-15,
+  "max_ulp": 7,
+  "n_values": 7,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_student": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_t2_by": {
+  "max_rel": 1.2144024733712952e-16,
+  "max_ulp": 1,
+  "n_values": 57,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_threading": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_trunc": {
+  "max_rel": 1.8396546696659295e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_unstr": {
+  "max_rel": 7.711911070902828e-16,
+  "max_ulp": 10,
+  "n_values": 32,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_vonmises": {
+  "max_rel": 9.78771632987868e-16,
+  "max_ulp": 5,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_weibull": {
+  "max_rel": 1.6653345369377348e-15,
+  "max_ulp": 120,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_weights": {
+  "max_rel": 1.0547118733938987e-15,
+  "max_ulp": 19,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_weights_trunc": {
+  "max_rel": 1.2950123107660062e-16,
+  "max_ulp": 1,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_wiener": {
+  "max_rel": 2.5842946125547523e-16,
+  "max_ulp": 2,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zi_asymlaplace": {
+  "max_rel": 8.188178959117066e-16,
+  "max_ulp": 4,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zi_beta": {
+  "max_rel": 3.623108311533577e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zi_binomial": {
+  "max_rel": 7.142500147949294e-16,
+  "max_ulp": 4,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zi_negbin": {
+  "max_rel": 4.196478303655471e-16,
+  "max_ulp": 2,
+  "n_values": 5,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zi_poisson": {
+  "max_rel": 3.892599860895256e-16,
+  "max_ulp": 2,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "brms_zoi_beta": {
+  "max_rel": 3.8177796298419246e-16,
+  "max_ulp": 2,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "bym2_offset_only": {
   "max_rel": 1.3235302085538967e-15,
   "max_ulp": 8,
@@ -1210,97 +2078,6 @@
   "point": 0,
   "status": "VERIFIED"
  },
- "i319_gauss_re": {
-  "max_rel": 1.124073050266679e-16,
-  "max_ulp": 1,
-  "n_values": 67,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i319_negbin_fixed": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i319_negbin_re": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 67,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i319_pois_fixed": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i319_pois_re": {
-  "max_rel": 2.2965363360676365e-16,
-  "max_ulp": 2,
-  "n_values": 66,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i319_pois_re2": {
-  "max_rel": 1.7675024900337938e-16,
-  "max_ulp": 1,
-  "n_values": 303,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_gp_expquad": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 35,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_gp_matern32": {
-  "max_rel": 3.636767893890477e-14,
-  "max_ulp": 256,
-  "n_values": 35,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_mi_nhanes": {
-  "max_rel": 1.3877787807814457e-17,
-  "max_ulp": 1,
-  "n_values": 28,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_pois_trunc_both": {
-  "max_rel": 1.6647214501283718e-15,
-  "max_ulp": 13,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_pois_trunc_ub": {
-  "max_rel": 1.6647214501283718e-15,
-  "max_ulp": 13,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_sratio_cs": {
-  "max_rel": 1.8318679906315083e-15,
-  "max_ulp": 66,
-  "n_values": 9,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "i320_sratio_plain": {
-  "max_rel": 1.4529228077417952e-15,
-  "max_ulp": 7,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
  "iohmm_reg": {
   "max_rel": 2.3092638912203256e-14,
   "max_ulp": 2768,
@@ -1812,426 +2589,6 @@
   "point": 0,
   "status": "VERIFIED"
  },
- "s2_ar_cov": {
-  "max_rel": 3.3076817185734873e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_beta_binomial": {
-  "max_rel": 2.220446049250313e-16,
-  "max_ulp": 2,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_car": {
-  "max_rel": 1.5837963950330792e-16,
-  "max_ulp": 4,
-  "n_values": 11,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_car_esicar": {
-  "max_rel": 1.9252958229128352e-16,
-  "max_ulp": 1,
-  "n_values": 9,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_car_icar": {
-  "max_rel": 1.422712872041751e-16,
-  "max_ulp": 1,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_categorical_re": {
-  "max_rel": 8.881784197001252e-16,
-  "max_ulp": 16,
-  "n_values": 17,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cens_interval": {
-  "max_rel": 3.335805084827785e-16,
-  "max_ulp": 3,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_com_poisson": {
-  "max_rel": 7.495603793017863e-16,
-  "max_ulp": 6,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cosy": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cox": {
-  "max_rel": 1.3322676295501878e-15,
-  "max_ulp": 12,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cox_cens": {
-  "max_rel": 1.579992909544923e-16,
-  "max_ulp": 1,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cumulative_cauchit": {
-  "max_rel": 5.614970411184088e-16,
-  "max_ulp": 4,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cumulative_cloglog": {
-  "max_rel": 2.592905879900823e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_cumulative_probit": {
-  "max_rel": 3.285224540699177e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_custom_vint": {
-  "max_rel": 2.220446049250313e-16,
-  "max_ulp": 2,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_custom_vreal": {
-  "max_rel": 3.6265657318145985e-16,
-  "max_ulp": 2,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_dirichlet": {
-  "max_rel": 2.6595414015485444e-16,
-  "max_ulp": 2,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_discrete_weibull": {
-  "max_rel": 1.975589201865363e-15,
-  "max_ulp": 16,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_dist_sigma_re": {
-  "max_rel": 2.2237976922382183e-16,
-  "max_ulp": 2,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_fcor": {
-  "max_rel": 2.782721616170751e-16,
-  "max_ulp": 2,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_frechet": {
-  "max_rel": 2.027635904383465e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gev": {
-  "max_rel": 7.499257872855382e-16,
-  "max_ulp": 4,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gp_approx": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gp_by_approx": {
-  "max_rel": 1.6236977727378312e-16,
-  "max_ulp": 1,
-  "n_values": 17,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gp_by_gr": {
-  "max_rel": 4.440892098500626e-16,
-  "max_ulp": 8,
-  "n_values": 53,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gr_by": {
-  "max_rel": 1.8678657738647976e-16,
-  "max_ulp": 1,
-  "n_values": 11,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_gr_student": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 16,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_hurdle_cumulative": {
-  "max_rel": 2.220446049250313e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_hurdle_negbin": {
-  "max_rel": 9.997372985281497e-16,
-  "max_ulp": 8,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_index_mi": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_invgaussian": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 0,
-  "point": 0,
-  "status": "REJECTED_BOTH"
- },
- "s2_logistic_normal": {
-  "max_rel": 3.4671059234716965e-16,
-  "max_ulp": 3,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_me2": {
-  "max_rel": 1.3651161069134437e-16,
-  "max_ulp": 1,
-  "n_values": 90,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_me2_nomecor": {
-  "max_rel": 8.731445395131029e-16,
-  "max_ulp": 4,
-  "n_values": 89,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mi_lognormal": {
-  "max_rel": 2.6359629104031846e-16,
-  "max_ulp": 2,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mi_trunc_lb": {
-  "max_rel": 4.3910136404208904e-16,
-  "max_ulp": 2,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mixture_theta": {
-  "max_rel": 5.551115123125783e-16,
-  "max_ulp": 5,
-  "n_values": 9,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mm": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mm_weights": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mmc": {
-  "max_rel": 1.1102230246251565e-15,
-  "max_ulp": 10,
-  "n_values": 17,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mo_simo_prior": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_multinomial": {
-  "max_rel": 2.0600635161297394e-16,
-  "max_ulp": 1,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mv_shared_re": {
-  "max_rel": 1.8670546485885117e-16,
-  "max_ulp": 1,
-  "n_values": 20,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_mv_subset": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_nl_noloop": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_nlf": {
-  "max_rel": 1.2923879718778155e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_rate": {
-  "max_rel": 2.852433880208022e-16,
-  "max_ulp": 2,
-  "n_values": 3,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_s_by": {
-  "max_rel": 2.220446049250313e-16,
-  "max_ulp": 8,
-  "n_values": 53,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_s_cc": {
-  "max_rel": 1.943185198270174e-16,
-  "max_ulp": 1,
-  "n_values": 12,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_sar": {
-  "max_rel": 4.950555267475152e-16,
-  "max_ulp": 4,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_sar_error": {
-  "max_rel": 3.2823538285980836e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_shifted_lognormal": {
-  "max_rel": 1.5084754462535265e-16,
-  "max_ulp": 1,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_t2_by": {
-  "max_rel": 1.2144024733712952e-16,
-  "max_ulp": 1,
-  "n_values": 57,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_threading": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_unstr": {
-  "max_rel": 7.711911070902828e-16,
-  "max_ulp": 10,
-  "n_values": 32,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_weights_trunc": {
-  "max_rel": 1.2950123107660062e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_wiener": {
-  "max_rel": 2.5842946125547523e-16,
-  "max_ulp": 2,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_zi_asymlaplace": {
-  "max_rel": 8.188178959117066e-16,
-  "max_ulp": 4,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_zi_beta": {
-  "max_rel": 3.623108311533577e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "s2_zoi_beta": {
-  "max_rel": 3.8177796298419246e-16,
-  "max_ulp": 2,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
  "seeds_centered_model": {
   "max_rel": 0.0,
   "max_ulp": 0,
@@ -2327,363 +2684,6 @@
   "max_rel": 0.0,
   "max_ulp": 0,
   "n_values": 15,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_acat": {
-  "max_rel": 3.6802300134873437e-14,
-  "max_ulp": 196,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_acat_cs": {
-  "max_rel": 4.7680044321788635e-14,
-  "max_ulp": 383,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_ar": {
-  "max_rel": 6.245004513516506e-17,
-  "max_ulp": 9,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_arma": {
-  "max_rel": 4.251376658853009e-16,
-  "max_ulp": 2,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_asymlaplace": {
-  "max_rel": 7.497335695138397e-16,
-  "max_ulp": 5,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_bernoulli": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_beta": {
-  "max_rel": 1.676223357353142e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_binomial": {
-  "max_rel": 7.142500147949294e-16,
-  "max_ulp": 4,
-  "n_values": 3,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_categorical": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_cens": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_cratio": {
-  "max_rel": 4.412026299860372e-13,
-  "max_ulp": 3974,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_cratio_cs": {
-  "max_rel": 2.76167160784974e-13,
-  "max_ulp": 1528,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_cumulative": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_cumulative_cs": {
-  "max_rel": 3.253508573664021e-13,
-  "max_ulp": 5861,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_dist_sigma": {
-  "max_rel": 4.440892098500626e-16,
-  "max_ulp": 4,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_exgaussian": {
-  "max_rel": 1.3140717311443162e-16,
-  "max_ulp": 1,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_gamma": {
-  "max_rel": 2.8407003682662073e-16,
-  "max_ulp": 2,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_gaussian": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_gp": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 45,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_hurdle_gamma": {
-  "max_rel": 2.8407003682662073e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_hurdle_lognormal": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_hurdle_pois": {
-  "max_rel": 2.1928447396934674e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_lognormal": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_ma": {
-  "max_rel": 1.2212453270876722e-15,
-  "max_ulp": 176,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_me": {
-  "max_rel": 3.579771080421726e-16,
-  "max_ulp": 3,
-  "n_values": 46,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_mi": {
-  "max_rel": 1.2223079731599358e-16,
-  "max_ulp": 1,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_mixture": {
-  "max_rel": 4.1660493898426127e-16,
-  "max_ulp": 4,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_mono": {
-  "max_rel": 1.6653345369377348e-16,
-  "max_ulp": 6,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_mv_norescor": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 7,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_mv_rescor": {
-  "max_rel": 2.626122360789915e-16,
-  "max_ulp": 2,
-  "n_values": 8,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_negbinomial": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_nonlinear": {
-  "max_rel": 5.551115123125783e-16,
-  "max_ulp": 5,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_poisson": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_re_bern": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 9,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_re_gauss": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_re_negbin": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 10,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_re_pois": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 9,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_re_slope": {
-  "max_rel": 2.123301225335912e-16,
-  "max_ulp": 1,
-  "n_values": 17,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_se": {
-  "max_rel": 1.2460516984843854e-16,
-  "max_ulp": 1,
-  "n_values": 3,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_skewnormal": {
-  "max_rel": 9.43689570931383e-16,
-  "max_ulp": 68,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_spline_s": {
-  "max_rel": 1.942890293094024e-16,
-  "max_ulp": 28,
-  "n_values": 13,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_spline_t2": {
-  "max_rel": 1.1102230246251565e-16,
-  "max_ulp": 1,
-  "n_values": 30,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_sratio": {
-  "max_rel": 4.412026299860372e-13,
-  "max_ulp": 3974,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_student": {
-  "max_rel": 0.0,
-  "max_ulp": 0,
-  "n_values": 6,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_trunc": {
-  "max_rel": 1.8396546696659295e-16,
-  "max_ulp": 1,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_vonmises": {
-  "max_rel": 9.78771632987868e-16,
-  "max_ulp": 5,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_weibull": {
-  "max_rel": 1.6653345369377348e-15,
-  "max_ulp": 120,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_weights": {
-  "max_rel": 1.0547118733938987e-15,
-  "max_ulp": 19,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_zi_binomial": {
-  "max_rel": 7.142500147949294e-16,
-  "max_ulp": 4,
-  "n_values": 4,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_zi_negbin": {
-  "max_rel": 4.196478303655471e-16,
-  "max_ulp": 2,
-  "n_values": 5,
-  "point": 0,
-  "status": "VERIFIED"
- },
- "sw_zi_poisson": {
-  "max_rel": 3.892599860895256e-16,
-  "max_ulp": 2,
-  "n_values": 4,
   "point": 0,
   "status": "VERIFIED"
  },

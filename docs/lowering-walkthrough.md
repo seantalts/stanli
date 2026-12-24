@@ -3,7 +3,7 @@
 This walkthrough traces three small Stan models step by step through every
 layer of stanli's StanLIR architecture—from Stan source to Portable MIR
 (`STANLI6:`), StanLIR-High, optimization passes and reverse-mode AD,
-`BlockLoopPlan` and StanLIR-Core, and execution on the bytecode VM, the native
+`BlockLoopPlan` and StanLIR-Core, and execution on the direct IR walker, the native
 JIT, or the WASM SIMD128 JIT:
 
 1. **A linear regression.** The normal path taken by nearly every real model.
@@ -20,8 +20,8 @@ If you have not read [how-it-works.md](how-it-works.md), the short version is:
 stanli does not generate or compile C++ for a model. It lowers the model's
 Portable MIR into **StanLIR-High**, runs data-aware optimization passes,
 differentiates the IR statically with `ReverseAd` into paired forward and
-backward programs, lowers to **StanLIR-Core**, and runs immediately on a flat
-pre-decoded bytecode VM (`VmFunc`) while handing off to the native JIT (or the
+backward programs, lowers to **StanLIR-Core**, and runs immediately on a
+direct IR walker (`DirectEval`) while handing off to the native JIT (or the
 WASM SIMD128 JIT in browsers/Node/webR).
 
 ### Key terms
@@ -148,7 +148,7 @@ Several layers cooperate on this loop:
    loop-invariant work out of the body.
 3. For independent loops with enough iterations, `ReverseAd` marks the loop
    `kForBlock`, and [`plan_block_loop`](../runtime/src/stanlir_block_plan.cpp)
-   builds a 64-lane SIMD **`BlockLoopPlan`** that the bytecode VM, the native
+   builds a 64-lane SIMD **`BlockLoopPlan`** that the direct IR walker, the native
    JIT, and the WASM SIMD128 JIT share.
 4. When within-chain parallelism is enabled and the loop is large enough,
    `pass_outline_parfor_loops`
@@ -184,10 +184,10 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
 
 ### Layer 5: executing StanLIR-Core
 
-- **Bytecode VM (`VmFunc`):**
+- **Direct IR walker (`DirectEval`):**
   [`runtime/src/stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp)
-  compiles the StanLIR-Core functions into a flat, pre-decoded instruction
-  array and runs the first evaluations immediately with zero JIT startup delay.
+  walks StanLIR-Core directly over preallocated `IrFrame` slots and runs the
+  first evaluations immediately with zero JIT startup delay.
 - **Native JIT:** once the program reaches `min_runs` (16 by default),
   [`runtime/src/stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)
   compiles it on a background thread. The JIT's frontend
@@ -203,13 +203,11 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
   WebAssembly module that shares `env.memory` zero-copy with `stanli.wasm`
   and runs vector code as `f64x2` (`v128`) SIMD128.
 
-### Where `MirInterp` runs
+### Where `transformed data` runs
 
-`transformed data` (not present in this small model) runs once at model load on
-the double-only MIR interpreter
-([`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)),
-which also answers data-only size/condition probes during lowering. `log_prob`
-and `write_array` always execute as StanLIR-Core.
+`transformed data` (not present in this small model) lowers through the same
+MIR-to-StanLIR compiler once at model load and evaluates on the StanLIR
+interpreter, alongside `log_prob`, `write_array`, and `transform_inits`.
 
 ## Part 2: a branch on a parameter
 
@@ -314,7 +312,7 @@ the required per-trip values onto the tape, and the backward loop runs from
 `t = 10` down to `1`, popping those values in reverse and accumulating adjoints
 into the carried state.
 
-At startup, `VmFunc` interprets the 10-trip loop immediately; after `min_runs`
+At startup, `DirectEval` interprets the 10-trip loop immediately; after `min_runs`
 evaluations, the native JIT compiles the entire forward and backward loops
 into native machine code (still calling precompiled kernels where needed, such
 as `lgamma`).
@@ -346,6 +344,6 @@ build-rel/stanli_check ex1.stan ex1.json --dump-passes=lower,stanlir_passes,inli
 ```
 
 Run the same commands on `ex2.stan` and `ex3.stan` with `ex23.json`. Set
-`STANLI_DISABLE_JIT=1` to run on the flat bytecode VM alone, or
+`STANLI_DISABLE_JIT=1` to run on the direct IR walker alone, or
 `STANLI_JIT_SYNC=1` to compile on the thread that runs the model instead of
 on a background thread.

@@ -347,7 +347,7 @@ int main(int argc, char** argv) {
   for (int i = 3; i < argc; ++i) {
     const std::string flag = argv[i];
     if (flag == "--forbid-mir") {
-      trace.forbid_mir = true;
+      // Retained as a CLI no-op: StanLIR is the sole execution engine.
     } else if (flag == "--execution-report") {
       options.execution_report = true;
     } else {
@@ -360,7 +360,6 @@ int main(int argc, char** argv) {
   stanli::ExecutionTraceScope scope(trace);
   try {
     const auto cm = stanli::compile_model(slurp(argv[1]), data, 1, options);
-    trace.check();
     std::puts(stanli::execution_report(cm, &trace).c_str());
     return 0;
   } catch (const std::exception& e) {

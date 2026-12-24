@@ -17,12 +17,14 @@
 #include <stanli/init_interp.hpp>
 #include <stanli/unconstrain.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -295,6 +297,54 @@ void partial_inits(stanli::CompiledModel& cm) {
   }
 }
 
+void concurrent_eval(stanli::CompiledModel& cm) {
+  using namespace stanli;
+  if (!cm.transform_inits || !cm.transform_inits->interp) return;
+  const InitInterp& interp = *cm.transform_inits->interp;
+
+  Executor ex(cm.program);
+  const int64_t n = ex.n_params();
+  const std::vector<double> q0 = free_point(n, 0);
+  const std::vector<double> q1 = free_point(n, 1);
+  for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q0[(size_t)i];
+  ex.run_forward_only();
+  const std::map<std::string, DataMap::Entry> con0 = cm.constrained_env(ex);
+  for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = q1[(size_t)i];
+  ex.run_forward_only();
+  const std::map<std::string, DataMap::Entry> con1 = cm.constrained_env(ex);
+
+  std::atomic<int> bad{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 4; ++t) {
+    workers.emplace_back([&, t]() {
+      const auto& con = (t % 2 == 0) ? con0 : con1;
+      const auto& q = (t % 2 == 0) ? q0 : q1;
+      const auto& fb = (t % 2 == 0) ? q1 : q0;
+      for (int iter = 0; iter < 8; ++iter) {
+        const std::vector<double> full = interp.eval(con);
+        if (full.size() != q.size()) {
+          bad.fetch_add(1);
+          return;
+        }
+        for (size_t i = 0; i < q.size(); ++i)
+          if (std::abs(full[i] - q[i]) > 1e-9) {
+            bad.fetch_add(1);
+            return;
+          }
+        const std::vector<double> empty_p =
+            interp.eval_partial({}, fb.data(), fb.size());
+        if (empty_p != fb) {
+          bad.fetch_add(1);
+          return;
+        }
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  check(bad.load() == 0,
+        "concurrent eval and eval_partial share cached StanLIR safely");
+}
+
 void parameterless_model() {
   using namespace stanli;
   DataMap data;
@@ -344,6 +394,7 @@ int main() {
   round_trip(cm, 1);
   refusals(cm);
   partial_inits(cm);
+  concurrent_eval(cm);
   {
     // LowerUpper cancellation resistance: [-1, 1] at x = 1e-17 must give
     // tanh(0.5e-17) = 5e-18 (matching bound_transform::lu_value), not 0.

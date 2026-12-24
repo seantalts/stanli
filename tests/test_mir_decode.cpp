@@ -2,7 +2,8 @@
 // objects in this file are test-only deep-comparison values; the wire encoder
 // below mirrors the production OCaml layout for malformed-input coverage.
 #include <stanli/compile.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 #include <stanli/mir_decode.hpp>
@@ -748,7 +749,7 @@ void check_full_span_assignment_lowering() {
                          "full-span vector orientation mismatch");
   }
 
-  // A transformed-data scalar array reaches MirInterp during concrete data
+  // A transformed-data scalar array lowers through StanLIR during concrete data
   // specialization, then the program consumes the assigned values.
   {
     std::string fixture = slurp("tests/fixtures/rangeclamp.mir");
@@ -1135,20 +1136,27 @@ void check_multi_results() {
   data.log_prob.back().target.args[1].data_only = false;
   const Density prepared = density(write_portable(data), DataMap{}, 3.0);
   check(prepared.value == 16.0 && prepared.gradient == 4.0,
-        "the MIR interpreter assigns each result in transformed data");
+        "transformed data assigns each tuple result");
 
-  // The interpreter's entry point for a function returning a tuple.
+  // Standalone StanLIR entry point for a function returning a tuple.
   std::map<std::string, const mir::FunDef*> functions;
   for (const mir::FunDef& f : decoded.fun_defs)
     functions[mir::function_key(f)] = &f;
-  MirInterp interpreter(functions, "test");
-  DataMap::Entry x;
-  x.r = {3.0};
-  const std::vector<DataMap::Entry> results =
-      interpreter.call_values(decoded.fun_defs[0], {x});
-  check(results.size() == 2 && results[0].r == std::vector<double>{9.0} &&
-            results[1].r == std::vector<double>{3.0, 3.0},
-        "the interpreter returns each result of a function returning a "
+  ir::CallbackArg x_arg;
+  x_arg.len = 1;
+  const ir::LowerResult standalone = ir::compile_standalone_function(
+      decoded.fun_defs[0], functions, {x_arg}, false);
+  bool tuple_ok = standalone.ok && standalone.out_views.size() == 2 &&
+                  standalone.program->n_outputs() == 3;
+  if (tuple_ok) {
+    ir::StanLirRunner run(standalone.program);
+    const double x_val = 3.0;
+    std::vector<double> out(3);
+    run.forward_values(&x_val, out.data());
+    tuple_ok = out == std::vector<double>{9.0, 3.0, 3.0};
+  }
+  check(tuple_ok,
+        "standalone StanLIR returns each result of a function returning a "
         "tuple");
 
   // Validation.
@@ -1677,8 +1685,8 @@ void check_tuple_interface() {
   check(at.value == 3.0 + 6.0 * 2.0 && at.gradient == 6.0,
         "tuple data is read under its keys in CmdStan's element order");
 
-  // stanc3 prefixes a C++ keyword with _stan_, which the finalizer strips;
-  // the CmdStan key is the source name.
+  // Legacy v5 documents still unmangle _stan_ C++ keyword prefixes; the
+  // CmdStan key is the source name.
   WireTuples mangled_wire;
   mangled_wire.types["_stan_class"] = tuple;
   mangled_wire.leaves = {{"_stan_class.1", "_stan_class", {{1, 1}}},
@@ -1695,7 +1703,7 @@ void check_tuple_interface() {
   mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
   mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
   const mir::Program unmangled =
-      decode_program(write_portable(mangled, mangled_wire));
+      decode_program(write_portable(mangled, mangled_wire, 5));
   const mir::detail::TupleLeaf* keyword =
       mir::detail::tuple_leaf(unmangled, "class.2");
   check(keyword && keyword->base == "class" && keyword->key == "class.2" &&
@@ -1867,6 +1875,56 @@ void check_function_annotations() {
   check(write_program_object(from_v5) ==
             write_program_object(decode_program(write_portable(unannotated))),
         "a v5 document with functions decodes as v6 without annotations");
+}
+
+void check_unexpanded_vectorize_diagnostic() {
+  using namespace build;
+  const auto make_program = [](bool vectorized, bool overloaded) {
+    mir::Program program;
+    mir::FunDef f;
+    f.name = "f";
+    f.arg_names = {"x"};
+    f.arg_views = {kReal};
+    f.arg_data_only = {false};
+    f.results = {kReal};
+    if (vectorized) f.annotations = {{"vectorize", {}}};
+    mir::Stmt ret;
+    ret.kind = mir::Stmt::Return;
+    ret.fn_args = {var("x", kReal)};
+    f.body = {ret};
+    program.fun_defs.push_back(std::move(f));
+    if (overloaded) {
+      mir::FunDef f_int;
+      f_int.name = "f";
+      f_int.arg_names = {"x"};
+      f_int.arg_views = {kInt};
+      f_int.arg_data_only = {true};
+      f_int.results = {kReal};
+      mir::Stmt ret_int;
+      ret_int.kind = mir::Stmt::Return;
+      ret_int.fn_args = {var("x", kInt, true)};
+      f_int.body = {ret_int};
+      program.fun_defs.push_back(std::move(f_int));
+    }
+    program.log_prob.push_back(decl("v", sized("SVector", {2})));
+    mir::Expr unexpanded =
+        call("f", {var("v", kVector)}, kVector, mir::Expr::Lib::UserDefined);
+    program.log_prob.push_back(target(call("sum", {unexpanded}, kReal)));
+    return program;
+  };
+  const char* const want =
+      "mir: unexpanded @vectorize call to f; this STANLI6 program was emitted "
+      "by an older compiler — recompile the model";
+  expect_error(write_portable(make_program(true, false)), want,
+               "unexpanded @vectorize call in STANLI6 reports recompile error");
+  expect_error(write_portable(make_program(false, false)),
+               "mir: user function argument type mismatch for f",
+               "non-@vectorize argument mismatch keeps original error");
+  expect_error(write_portable(make_program(true, true)), want,
+               "unexpanded overloaded @vectorize call reports recompile error");
+  expect_error(write_portable(make_program(false, true)),
+               "mir: no overload of f matches its call",
+               "non-@vectorize overload mismatch keeps original error");
 }
 
 void check_structural_rejections() {
@@ -2380,6 +2438,7 @@ int main() {
   check_nullary_math_constants();
   check_output_annotations();
   check_function_annotations();
+  check_unexpanded_vectorize_diagnostic();
   check_structural_rejections();
   check_v2_rejections();
 

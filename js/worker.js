@@ -1,25 +1,28 @@
-// The sampling worker: stanc3 (js_of_ocaml) compiles the model to MIR,
-// stanli.wasm lowers it and runs NUTS or WALNUTS. Everything heavy lives
-// here so the page never blocks. Protocol: {cmd: "run", code, dataJson,
-// seed, chainId, warmup, samples, delta, sampler, maxError, pathfinderInit}
-// in; {status} progress messages and one {done} or {error} out. `sampler` is "nuts",
-// "walnuts" or "pathfinder".
+// The stanli worker serves two orthogonal roles:
+// - Compiler worker: loads only stanli-compiler.js (stanc3 -> portable MIR)
+//   and handles {cmd: "compile"} or {cmd: "preload", stanc: true, wasm: false}.
+// - Sampling worker: loads only stanli.js / stanli.wasm and handles
+//   {cmd: "run", mir, ...}, {cmd: "diagnose", ...}, or
+//   {cmd: "preload", stanc: false, wasm: true}.
+// Each heavy artifact is loaded lazily on first use so neither role pays for
+// the other.
 "use strict";
-importScripts("stanli.js");
 
-// The runtime starts loading as soon as the worker does, so that it loads
-// while the first request compiles. A failed load is forgotten once it has
-// rejected, and the next request that needs the runtime tries again.
+// Load the WASM runtime lazily on the first command that needs it, so a
+// compile-only worker never downloads or instantiates stanli.wasm. A failed
+// load is forgotten once it has rejected, and the next request that needs the
+// runtime tries again.
 let ready = null;
 function runtime() {
   if (!ready) {
+    if (typeof globalThis.createStanli !== "function")
+      importScripts("stanli.js");
     const p = createStanli();
     ready = p;
     p.catch(() => { if (ready === p) ready = null; });
   }
   return ready;
 }
-runtime();
 
 // The shortest interval between two ordinary live sampler messages. The
 // first transition and the last transition of each phase are always
@@ -517,7 +520,7 @@ function runModel(M, req, mir, t0, tStanc, say, cancel) {
           say);
       const tCompile = reused ? tStanc : performance.now();
       const postCancelled = () => {
-        postMessage({ cancelled: true, stanc: hasStanc(), tdRng });
+        postMessage({ cancelled: true, tdRng });
       };
       if (cancel.isCancelled()) {
         postCancelled();
@@ -626,23 +629,24 @@ onmessage = async (e) => {
   const cancel = cancelProbe(req);
   try {
     if (cancel.isCancelled()) {
-      postMessage({ cancelled: true, stanc: hasStanc() });
+      postMessage({ cancelled: true });
       return;
     }
     if (req.cmd === "preload") {
-      // Warm the worker before anyone needs it: instantiate the wasm
-      // runtime and, when asked, parse the 3.0 MB compiler. Sent by the
-      // page at idle so the first Run pays neither load.
+      // Warm only the requested artifact: compiler workers pass
+      // {stanc: true, wasm: false}; sampling workers pass
+      // {stanc: false, wasm: true} (defaulting wasm to true for callers
+      // that omit it).
       if (req.stanc) ensureStanc();
-      await runtime();
+      if (req.wasm !== false) await runtime();
       postMessage({ done: { warmed: true,
                             stanc: hasStanc(),
                             ms: { preload: performance.now() - t0 } } });
       return;
     }
     if (req.cmd === "compile") {
-      // Compile once here, sample everywhere: chain workers take the MIR
-      // and never load the compiler.
+      // Compile once in the dedicated compiler worker: sampling workers take
+      // portable MIR and never load stanc3.
       say("compiling Stan -> MIR (stanc3)");
       const sc = compileMir(req.code, req.modelOnly !== false);
       postMessage({ done: { mir: sc.mir,
@@ -656,26 +660,12 @@ onmessage = async (e) => {
       return;
     }
     if (cancel.isCancelled()) {
-      postMessage({ cancelled: true, stanc: hasStanc() });
+      postMessage({ cancelled: true });
       return;
     }
-    let mir = req.mir;
-    if (!mir) {
-      say("compiling Stan -> MIR (stanc3)");
-      try {
-        ({ mir } = compileMir(req.code, req.modelOnly !== false));
-      } catch (err) {
-        // A failed run keeps no model, whatever the step that failed: the
-        // page forgets this worker's model on any error reply.
-        releaseModel(M);
-        throw err;
-      }
-      if (cancel.isCancelled()) {
-        postMessage({ cancelled: true, stanc: hasStanc() });
-        return;
-      }
-    }
-    runModel(M, req, mir, t0, performance.now(), say, cancel);
+    if (!req.mir)
+      throw new Error("stanli worker: run request requires compiled MIR");
+    runModel(M, req, req.mir, t0, performance.now(), say, cancel);
   } catch (err) {
     // `stanc` tells the page whether this worker has the compiler, so a
     // compiler that failed to load is loaded again by the next request.

@@ -159,7 +159,6 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": unknown algebraic system " + e.args[0].name);
 
   auto spec = std::make_shared<AlgebraSpec>();
-  spec->adopt(fun_defs);
   spec->system_name = mir::function_key(*system);
   spec->select(*call);
   ir::RegionValue controls;
@@ -182,7 +181,7 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   if (x.view.kind != ViewKind::Vector)
     c.refuse(e.name + ": initial guess must be a vector");
   const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
-  compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+  compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, spec->args,
                            active == 0 || c.values_only());
   if (!spec->prog)
@@ -223,7 +222,6 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   if (!integrand) c.refuse(e.name + ": unknown integrand " + e.args[0].name);
 
   auto spec = std::make_shared<QuadratureSpec>();
-  spec->adopt(fun_defs);
   spec->callback_name = mir::function_key(*integrand);
   spec->method = call->method;
   ir::RegionValue controls;
@@ -254,8 +252,9 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (spec->parameter_count != 0 ? 0x4u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Quadrature, *spec->callback(),
-                           1, spec->args, variant == 0 || c.values_only());
+  compile_callback_program(*spec, CallbackFamily::Quadrature, *integrand,
+                           fun_defs, 1, spec->args,
+                           variant == 0 || c.values_only());
   if (!spec->prog) {
     refuse_callback("the quadrature integrand " + spec->callback_name,
                     spec->prog_why);
@@ -285,11 +284,13 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a right-hand side, state, and times");
 
+  const mir::FunDef* rhs = mir::find_function(fun_defs, e.args[0]);
+  if (!rhs)
+    c.refuse(e.name + ": unknown right-hand side " +
+             mir::function_key(e.args[0]));
+
   auto spec = std::make_shared<OdeSpec>();
-  spec->adopt(fun_defs);
-  spec->rhs_name = mir::function_key(e.args[0]);
-  if (!spec->rhs())
-    c.refuse(e.name + ": unknown right-hand side " + spec->rhs_name);
+  spec->rhs_name = mir::function_key(*rhs);
   spec->solver = ode_solver(call->method);
   spec->legacy = call->legacy;
   spec->with_tolerance = call->with_tolerance;
@@ -397,7 +398,7 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                 (theta_active ? 0x2u : 0u) |
                 (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
                 (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+  compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
                            spec->args, activity == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
@@ -434,12 +435,14 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a right-hand side and solver controls");
 
+  const mir::FunDef* rhs = mir::find_function(fun_defs, e.args[0]);
+  if (!rhs)
+    c.refuse(e.name + ": unknown right-hand side " +
+             mir::function_key(e.args[0]));
+
   auto spec = std::make_shared<OdeAdjointSpec>();
-  spec->adopt(fun_defs);
-  spec->rhs_name = mir::function_key(e.args[0]);
+  spec->rhs_name = mir::function_key(*rhs);
   spec->callback_name = spec->rhs_name;
-  if (!spec->rhs())
-    c.refuse(e.name + ": unknown right-hand side " + spec->rhs_name);
   const auto real = [&](size_t i, const char* role) {
     return region_scalar_real(c, e.args[i], std::string("adjoint ODE ") + role);
   };
@@ -510,7 +513,7 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (c.autodiff(e.args[3]) ? 0x4u : 0u) |
                                  (parameter_count != 0 ? 0x8u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Ode, *spec->rhs(), (int)S,
+  compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
                            spec->args, activity == 0 || c.values_only());
   if (!spec->prog)
     refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
@@ -537,12 +540,13 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
       e.args[0].kind != mir::Expr::Var)
     c.refuse(e.name + ": expected a residual, initial conditions, and times");
 
+  const mir::FunDef* residual = mir::find_function(fun_defs, e.args[0]);
+  if (!residual)
+    c.refuse(e.name + ": unknown residual " + mir::function_key(e.args[0]));
+
   auto spec = std::make_shared<DaeSpec>();
-  spec->adopt(fun_defs);
-  spec->residual_name = mir::function_key(e.args[0]);
+  spec->residual_name = mir::function_key(*residual);
   spec->callback_name = spec->residual_name;
-  if (!spec->residual())
-    c.refuse(e.name + ": unknown residual " + spec->residual_name);
   spec->t0 = region_scalar_real(c, e.args[3], "DAE initial time");
   spec->ts = region_vector_real(c, e.args[4], "DAE output times");
   ir::RegionValue controls;
@@ -575,7 +579,7 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (parameter_count != 0 ? 0x4u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Dae, *spec->residual(),
+  compile_callback_program(*spec, CallbackFamily::Dae, *residual, fun_defs,
                            (int)S, spec->args,
                            activity == 0 || c.values_only());
   if (!spec->prog)
@@ -620,7 +624,6 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse("algebra_solver: system argument metadata is incomplete");
 
   auto spec = std::make_shared<AlgebraSpec>();
-  spec->adopt(fun_defs);
   spec->system_name = mir::function_key(*system);
   spec->select(*mir::algebra_call(e.name));
   spec->x_r = region_vector_real(c, e.args[3], "algebra_solver x_r");
@@ -637,8 +640,8 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
         region_scalar_real(c, e.args[5], "algebra_solver relative tolerance");
     spec->function_tolerance =
         region_scalar_real(c, e.args[6], "algebra_solver function tolerance");
-    spec->max_num_steps =
-        region_scalar_int(c, e.args[7], "algebra_solver maximum steps");
+    spec->max_num_steps = static_cast<long>(
+        region_scalar_real(c, e.args[7], "algebra_solver maximum steps"));
   }
 
   const ir::RegionValue x = c.value(e.args[1]);
@@ -655,7 +658,7 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   args[2].is_int = true;
   args[2].ints = spec->x_i;
   const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
-  compile_callback_program(*spec, CallbackFamily::Algebra, *spec->system(),
+  compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, args,
                            active == 0 || c.values_only());
   if (!spec->prog)

@@ -52,6 +52,7 @@ constexpr int32_t tape(size_t field) {
 }
 constexpr int32_t vals = (int32_t)offsetof(IrFrame, vals);
 constexpr int32_t adj = (int32_t)offsetof(IrFrame, adj);
+constexpr int32_t data = (int32_t)offsetof(IrFrame, data);
 constexpr int32_t ctxs = (int32_t)offsetof(IrFrame, ctxs);
 constexpr int32_t lp = (int32_t)offsetof(IrFrame, lp);
 constexpr int32_t lp_adj = (int32_t)offsetof(IrFrame, lp_adj);
@@ -250,7 +251,6 @@ class Emitter {
   // the interpreter for the whole module).
   bool build(mj::Function& out);
   const std::string& error() const { return err_; }
-  std::string fallback_kinds() const;
 
  private:
   // --- the module -----------------------------------------------------------
@@ -443,14 +443,11 @@ class Emitter {
   // and ends the block.
   void fail_if(mj::Value cond);
   void fail_now();
-  // The VM's helper for one op. `narrow` (a cold slow path): store only the
-  // frame fields and the op's own inputs and outputs, which are all that
-  // the helper of an op without regions reads or partly writes. When the
-  // helper fails, nothing reads vals again (see build()); when it succeeds,
-  // the values that stay cached are still right.
-  void fallback(OpId oi, const Op& op, int depth, bool count = true,
-                bool narrow = false);
-  std::map<std::string, int> fb_kinds_;
+  // Unconditional cold error helpers (store exception and trap with status 1).
+  void store_cold_lp();
+  void emit_throw_logic(const char* msg);
+  void emit_throw_invalid_arg(const char* msg);
+  void emit_throw_tape_underflow(int32_t which);
 
   // --- control flow ---------------------------------------------------------
   // Ends the current block with a branch to a new block that takes the
@@ -503,6 +500,12 @@ class Emitter {
   };
   std::vector<LoopIv> loop_ivs_;
   int depth_ = 0;
+  // Non-block kForChunkReduce capture state (active only while emitting the
+  // 64-trip chunk body).
+  struct ChunkCap {
+    mj::Value buf;
+    const std::unordered_map<uint32_t, int32_t>* site_idx = nullptr;
+  } chunk_cap_;
 
   // --- the walker -----------------------------------------------------------
   void emit_region(RegionId r, OpId* yield, int depth);
@@ -518,15 +521,18 @@ class Emitter {
 
   bool lower_unary(const Op& op);
   bool lower_binary(const Op& op);
+  bool lower_arg(const Op& op);
+  bool lower_message(const Op& op, int32_t kind);
+  bool lower_target_add(OpId oi, const Op& op);
   mj::Value emit_exp_scalar(mj::Value x);
   mj::Value emit_log1p_tiny(mj::Value x);
   mj::Value emit_log1p_scalar(mj::Value x);
   mj::Value emit_log_scalar(mj::Value x);
   mj::Value emit_expm1_scalar(mj::Value x);
   mj::Value emit_pow_const(mj::Value x, double y);
-  bool lower_extract(OpId oi, const Op& op, int depth);
-  bool lower_check_index(OpId oi, const Op& op, int depth);
-  bool lower_insert(OpId oi, const Op& op, int depth);
+  bool lower_extract(const Op& op);
+  bool lower_check_index(const Op& op);
+  bool lower_insert(const Op& op);
   bool lower_adj_accum(const Op& op);
   // acc after unary_pullback_of<u>(x, y, s, acc), for the rules that are a
   // few IEEE operations (Neg, Exp, Log, Square, Sqrt, Atan); an invalid
@@ -540,13 +546,15 @@ class Emitter {
   bool lower_adj_fold_binary(const Op& op);
   bool lower_adj_fold_unary(const Op& op);
   bool lower_adj_fold_fma(const Op& op);
-  bool lower_adj_indexed(OpId oi, const Op& op, int depth);
+  bool lower_adj_indexed(const Op& op);
   bool lower_push_f64(const Op& op);
-  bool lower_pop_f64(OpId oi, const Op& op, int depth);
+  bool lower_pop_f64(const Op& op);
   bool lower_kernel(OpId oi, const Op& op);
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
+  bool lower_chunk_for(const Op& op, int depth, mj::Value lo, mj::Value trip,
+                       mj::Value end);
   void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
   // A For with constant bounds and few trips (kUnrollOps), emitted as
   // copies of its body; false, with nothing emitted, for any other loop.
@@ -559,10 +567,14 @@ class Emitter {
   void unrolled_trips(const Op& op, int depth, int64_t first, int64_t n);
   bool lower_while(const Op& op, int depth);
 
-  // Index checks. A checked index of scalar v into `size` elements: the
-  // i64 index, after a branch to `slow` when the interpreter's
-  // checked_index would throw.
-  mj::Value index_of(ValueId v, int64_t size, mj::Block slow);
+  // Index checks. A checked index into `size` elements: returns the i64 index,
+  // branching to a cold h_throw_index + fail_now block when out of range or
+  // non-integer.
+  mj::Value checked_index_val(mj::Value raw, int64_t size);
+  mj::Value checked_index_of(ValueId v, int64_t size);
+  mj::Value checked_run_start(ValueId idx, int64_t size, int64_t n);
+  // Column-major flat index matching ColdCtx::flat_index.
+  mj::Value emit_flat_index(const Op& op, int first, int count, const Type& t);
   // The counter of loop variable v when every value it takes indexes
   // `size` elements; else an invalid value.
   mj::Value iv_in_range(ValueId v, int64_t size) const;
@@ -571,15 +583,6 @@ class Emitter {
   // Branches to a new cold block when `bad` (i32) is nonzero; returns it.
   // The hot path continues in a new current block.
   mj::Block branch_cold(mj::Value bad);
-  // Emits the fast path; a slow path runs the op through the interpreter,
-  // which raises the op's error (or, should it succeed, writes the op's
-  // outputs, which the join then reads back). With `raises`, the fast path
-  // takes every input that the interpreter accepts (index_of is exactly
-  // checked_index), so the slow path always fails: it exits, and the fast
-  // path continues without a join. FORCE_SLOW keeps the join.
-  void with_slow_path(OpId oi, const Op& op, int depth,
-                      const std::function<void(mj::Block slow)>& fast,
-                      bool raises = false);
 
   // Compensated addition (fold_add in stanlir_block_prog.hpp): returns the
   // new (c, e) for c + x.
@@ -640,7 +643,7 @@ class Emitter {
   // Copies values src -> dst (memcpy order), skipping identical slots.
   void copy_values(const ValueId* src, const ValueId* dst, size_t n);
   bool sequential_ok(const ValueId* src, const ValueId* dst, size_t n) const;
-  bool copy_values_parallel(const ValueId* src, const ValueId* dst, size_t n);
+  void copy_values_parallel(const ValueId* src, const ValueId* dst, size_t n);
   bool arm_fails(RegionId r) const;
   bool arm_empty(RegionId r) const;
   bool cold_if_shape(const Op& op) const;
@@ -657,10 +660,9 @@ class Emitter {
   bool explicit_fma_ok() const;
 
   // Developer switches (debug_env).
-  int64_t native_limit_ = -1, native_count_ = 0;
   bool no_block_ = false, list_ops_ = false, why_ = false;
   bool count_fb_ = false;
-  bool force_slow_ = false;  // every with_slow_path takes its slow arm
+  bool force_slow_ = false;  // push_bit_or_trip takes its helper path
 };
 
 }  // namespace cppjit

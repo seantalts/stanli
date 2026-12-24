@@ -16,8 +16,8 @@ import hashlib
 import pathlib
 import subprocess
 
-from check_status import (accepted, parse_status,  # noqa: F401
-                          point_results, split_points)
+import check_status  # noqa: F401
+from check_status import accepted  # noqa: F401
 
 # ref_driver.cpp includes this header, so a reference binary depends on it.
 PROTOCOL = pathlib.Path(__file__).resolve().parent / "check_protocol.hpp"
@@ -70,6 +70,10 @@ def _plain(cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def _run_checked(cmd):
+    return check_status.run_check(cmd)
+
+
 def build_reference(cs, workdir, stan, driver, stanc, name="ref", opt="-O1",
                     sundials=True, run=_plain, trim=90):
     """stanc + compile in workdir; returns (exe, None) or (None, reason)."""
@@ -84,39 +88,32 @@ def build_reference(cs, workdir, stan, driver, stanc, name="ref", opt="-O1",
 
 
 def compare_points(ref_exe, check_bin, stan, data, metric, n=3,
-                   run=_plain):
+                   run=_run_checked):
     """Compare reference and stanli at n deterministic points.
 
     Returns (worst, n_compared, error), where error is None or a
     (kind, detail) pair the caller formats its own way.
 
     Both engines rejecting a point is agreement (the point is outside the
-    support); one rejecting is a real disagreement. The two spell the
-    rejection differently, and reading that as disagreement would be
-    wrong: stanli_check reports EVAL_FAIL and prints no OK line, while
-    CmdStan's log_prob returns a row of nan and only throws later, out of
-    write_array. A unit_vector at the origin is exactly this. So an
-    all-nan reference row counts as a rejection.
+    support); one rejecting is a real disagreement. A unit_vector at the
+    origin returns a row of nan from CmdStan's log_prob without throwing,
+    so an all-nan reference row counts as a rejection.
     """
     worst, n_cmp = 0, 0
     for point in range(n):
-        ref = run([str(ref_exe), str(data), str(point)])
-        got = run([str(check_bin), str(stan), str(data), "--point",
-                   str(point)])
-        rf = parse_status(ref.stdout)
-        gf = parse_status(got.stdout)
-        # An all-nan row, or a bare OK line, counts as a rejection. all()
-        # stops at the first value that is not nan, so a word after it is
-        # never parsed; accepted() would parse every value first.
-        ref_ok = rf[:1] == ["OK"] and len(rf) > 1 and not all(
-            v != v for v in (float(x) for x in rf[1:]))
-        got_ok = gf[:1] == ["OK"]
+        _, ref_status = run([str(ref_exe), str(data), "--point", str(point)])
+        _, got_status = run([str(check_bin), str(stan), str(data), "--point",
+                             str(point)])
+        rf = ref_status.point_lp_grad(point)
+        gf = got_status.point_lp_grad(point)
+        ref_ok = bool(rf) and not all(v != v for v in (float(x) for x in rf))
+        got_ok = bool(gf)
         if not ref_ok or not got_ok:
             if ref_ok != got_ok:
                 return worst, n_cmp, ("one_side_threw", f"point {point}")
             continue
-        a = [float(x) for x in rf[1:]]
-        b = [float(x) for x in gf[1:]]
+        a = [float(x) for x in rf]
+        b = [float(x) for x in gf]
         if len(a) != len(b):
             return (worst, n_cmp,
                     ("shape_mismatch", f"cmdstan {len(a)}, stanli {len(b)}"))

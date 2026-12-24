@@ -404,8 +404,20 @@ def test_whiten_preserves_construct_opts_and_log_prob_grad_scratch():
     perm = np.array([0])
     chol = scipy.sparse.csc_matrix(np.array([[1.0]]))
     whitened = inner.whiten(q_hat, perm, chol)
-    # Different seed on a model with transformed_data_rng triggers _construct().
-    fit = whitened.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
+    assert whitened._allow_interpreter == inner._allow_interpreter
+    assert whitened._parallel_blas == inner._parallel_blas
+    assert whitened._parallel_write_array == inner._parallel_write_array
+    assert whitened._threads_per_chain == inner._threads_per_chain
+    # Different seed on a whitened model with transformed_data_rng must raise
+    # rather than silently apply stale (q_hat, perm, L) to new transformed data.
+    try:
+        whitened.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
+    except ValueError as exc:
+        assert "whitened" in str(exc) and "seed" in str(exc), exc
+    else:
+        raise AssertionError("expected ValueError on re-seeding whitened TD-RNG model")
+    # Matching seed succeeds.
+    fit = whitened.sample(chains=1, seed=1, warmup=10, samples=10, refresh=0)
     assert fit.draws().shape[:2] == (1, 10)
     # Exercise cached err_buf/lp_buf and contiguous/non-contiguous inputs.
     lp1, g1 = whitened.log_prob_grad(np.array([0.25], dtype=np.float64))

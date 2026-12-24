@@ -38,6 +38,7 @@ using Sig = mj::Sig;
 namespace {
 const Sig kSigUnary{Type::F64, {Type::F64}};
 const Sig kSigBinary{Type::F64, {Type::F64, Type::F64}};
+const Sig kSigTernary{Type::F64, {Type::F64, Type::F64, Type::F64}};
 const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
 constexpr double kInf = std::numeric_limits<double>::infinity();
 
@@ -93,29 +94,44 @@ bool Emitter::explicit_fma_ok() const { return libm_fma_is_exact(); }
 bool Emitter::lower(OpId oi, const Op& op, int depth) {
   switch (op.kind) {
     case OpKind::Const: {
-      if (op.n_out != 1 || L(out(op)) != 1) return false;
+      if (op.n_out != 1) return false;
+      const int64_t n = L(out(op));
+      if (n == 0) return true;
+      if (n != 1) return false;
       put(out(op), 0, cf(m_.pool[op.aux]));
       return true;
     }
+    case OpKind::Arg:
+      return lower_arg(op);
     case OpKind::Unary:
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       return lower_unary(op);
     case OpKind::Binary:
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       return lower_binary(op);
     case OpKind::Ternary: {
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       const int64_t n = elementwise_len(op);
       if (n < 0 || (TernaryOp)op.sub != TernaryOp::Fma) return false;
       const bool contracted = (op.aux & kFmaContracted) != 0;
-      if (!contracted && !libm_fma_is_exact()) return false;
+      const bool use_hw_fma = !contracted && libm_fma_is_exact();
       for (int64_t k = 0; k < n; ++k) {
         Value a = el(in(op, 0), k), bb = el(in(op, 1), k), c = el(in(op, 2), k);
         if (contracted && (op.aux & kFmaNegProduct)) a = b().neg(a);
         if (contracted && (op.aux & kFmaNegAddend)) c = b().neg(c);
-        put(out(op), k,
-            contracted ? this->contracted(a, bb, c) : b().fma(a, bb, c));
+        Value r;
+        if (contracted)
+          r = this->contracted(a, bb, c);
+        else if (use_hw_fma)
+          r = b().fma(a, bb, c);
+        else
+          r = call_pure((const void*)&std_fma_pure, kSigTernary, {a, bb, c});
+        put(out(op), k, r);
       }
       return true;
     }
     case OpKind::Cmp: {
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       const int64_t n = elementwise_len(op);
       static const Cond conds[] = {Cond::Lt, Cond::Le, Cond::Gt,
                                    Cond::Ge, Cond::Eq, Cond::Ne};
@@ -128,6 +144,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       return true;
     }
     case OpKind::Select: {
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       const int64_t n = elementwise_len(op);
       if (n < 0) return false;
       for (int64_t k = 0; k < n; ++k) {
@@ -141,6 +158,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       return true;
     }
     case OpKind::Cast: {
+      if (op.n_out == 1 && L(out(op)) == 0) return true;
       if (!all_scalar(op)) return false;
       if ((CastOp)op.sub == CastOp::ToF64) {
         const auto it = env_.find(voff(in(op, 0)));
@@ -163,30 +181,34 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
       return false;
     }
     case OpKind::Extract:
-      return lower_extract(oi, op, depth);
+      return lower_extract(op);
     case OpKind::CheckIndex:
-      return lower_check_index(oi, op, depth);
-    case OpKind::TargetAdd: {
-      if (L(in(op, 0)) != 1) return false;
-      const Value x = get(in(op, 0));
-      if (op.flags & kCompensated) {
-        Value c = getk(kKeyLp), e = getk(kKeyLpComp);
-        fold_add(c, e, x);
-        putk(kKeyLp, c);
-        putk(kKeyLpComp, e);
-      } else {
-        putk(kKeyLp, b().add(getk(kKeyLp), x));
-      }
-      return true;
-    }
+      return lower_check_index(op);
+    case OpKind::TargetAdd:
+      return lower_target_add(oi, op);
     case OpKind::TapePushF64:
       return lower_push_f64(op);
     case OpKind::TapePopF64:
     case OpKind::TapeReadF64:
-      return lower_pop_f64(oi, op, depth);
+      return lower_pop_f64(op);
+    case OpKind::TapePushBit:
+      if (op.n_in < 1 || L(in(op, 0)) != 1) return false;
+      push_tape_bit(in(op, 0));
+      return true;
+    case OpKind::TapePushTrip:
+      if (op.n_in < 1 || L(in(op, 0)) != 1) return false;
+      push_tape_trip(b().f64_to_i64(get(in(op, 0))));
+      return true;
+    case OpKind::Print:
+      return lower_message(op, 0);
+    case OpKind::Reject:
+      return lower_message(op, 1);
+    case OpKind::FatalError:
+      return lower_message(op, 2);
     case OpKind::AdjRead: {
       if (op.n_in != 1 || !has_cell(in(op, 0))) return false;
       const int64_t n = L(out(op));
+      if (n == 0) return true;
       if (n < 1 || n > kMaxUnroll || L(in(op, 0)) < n) return false;
       for (int64_t k = 0; k < n; ++k)
         put(out(op), k, load_adj((coff(in(op, 0)) + k) * 8));
@@ -218,34 +240,38 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
             L(in(op, 2)) != 1)
           return false;
         const int64_t size = L(in(op, 0)), c = coff(in(op, 0));
-        with_slow_path(
-            oi, op, depth,
-            [&](mj::Block slow) {
-              const Value lo = get(in(op, 1));
-              const Value hi = get(in(op, 2));
-              const Value hi_i = b().f64_to_i64(hi);
-              const Value ok = b().band(
-                  b().cmp(mj::Cond::Eq, lo, cf(1.0)),
-                  b().band(b().cmp(mj::Cond::Eq, b().i64_to_f64(hi_i), hi),
-                           b().cmp(mj::Cond::Ule, hi_i, ci(size))));
-              const mj::Block cont = block();
-              b().br_cond(ok, cont, {}, slow, {});
-              b().set_block(cont);
-              const mj::Block do_zero = block(), done = block();
-              b().br_cond(b().cmp(mj::Cond::Gt, hi_i, ci(0)), do_zero, {}, done,
-                          {});
-              b().set_block(do_zero);
-              call_pure((const void*)&h_zero, mj::sig_of(&h_zero),
-                        {adj_addr(c * 8), hi_i});
-              last_adj_ = LastAdj{};
-              b().br(done, {});
-              b().set_block(done);
-            },
-            false);
+        const Value lo = get(in(op, 1));
+        const Value hi = get(in(op, 2));
+        const mj::Block check_blk = block(), done = block();
+        // Empty when !(hi >= lo) (NaN included), matching checked_range.
+        b().br_cond(b().cmp(Cond::Ge, hi, lo), check_blk, {}, done, {});
+        b().set_block(check_blk);
+        const Value lo_i = b().f64_to_i64(lo);
+        const Value hi_i = b().f64_to_i64(hi);
+        const Value ok =
+            b().band(b().band(b().cmp(Cond::Ge, lo, cf(1.0)),
+                              b().cmp(Cond::Le, hi, cf((double)size))),
+                     b().band(b().cmp(Cond::Eq, b().i64_to_f64(lo_i), lo),
+                              b().cmp(Cond::Eq, b().i64_to_f64(hi_i), hi)));
+        const mj::Block bad = branch_cold(b().cmp(Cond::Eq, ok, ci32(0)));
+        const mj::Block cont = b().current();
+        b().set_block(bad);
+        store_cold_lp();
+        b().call((const void*)&h_throw_range, mj::sig_of(&h_throw_range), {F_});
+        fail_now();
+        b().set_block(cont);
+        const Value begin = b().sub(lo_i, ci(1));
+        const Value len = b().sub(hi_i, begin);
+        const Value dst = b().add(adj_addr(c * 8), b().shl(begin, ci(3)));
+        call_pure((const void*)&h_zero, mj::sig_of(&h_zero), {dst, len});
+        b().br(done, {});
+        b().set_block(done);
+        last_adj_ = LastAdj{};
         return true;
       }
       if (op.n_in != 1 || !has_cell(in(op, 0))) return false;
       const int64_t n = L(in(op, 0)), c = coff(in(op, 0));
+      if (n == 0) return true;
       if (n <= 16) {
         for (int64_t k = 0; k < n; ++k) store_adj((c + k) * 8, cf(0.0));
       } else {
@@ -258,11 +284,12 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::AdjAccum:
       if ((AdjMode)op.sub == AdjMode::Index ||
           (AdjMode)op.sub == AdjMode::InsertPull)
-        return lower_adj_indexed(oi, op, depth);
+        return lower_adj_indexed(op);
       return lower_adj_accum(op);
     case OpKind::Insert:
-      return lower_insert(oi, op, depth);
+      return lower_insert(op);
     case OpKind::CallKernel:
+    case OpKind::Rng:
       return lower_kernel(oi, op);
     case OpKind::For:
       return lower_for(oi, op, depth);
@@ -273,6 +300,84 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     default:
       return false;
   }
+}
+
+bool Emitter::lower_arg(const Op& op) {
+  if (op.n_out != 1) return false;
+  const ValueId y = out(op);
+  const int64_t len = L(y);
+  if (len <= 0) return true;
+  const Value data = load_ptr(F_, fo::data, kFramePtrTag);
+  const mj::Block cold = branch_cold(b().cmp(Cond::Eq, data, ci(0)));
+  const mj::Block cont = b().current();
+  b().set_block(cold);
+  store_cold_lp();
+  b().call((const void*)&h_throw_logic, mj::sig_of(&h_throw_logic),
+           {F_, ptr("StanLIR: no data bound")});
+  fail_now();
+  b().set_block(cont);
+  const Value src = b().add(data, ci((int64_t)op.aux * 8));
+  if (len <= 4) {
+    for (int64_t k = 0; k < len; ++k)
+      put(y, k, b().load(Type::F64, src, (int32_t)(k * 8)));
+    return true;
+  }
+  forget_value(y);
+  call_pure((const void*)&h_copy, mj::sig_of(&h_copy),
+            {b().add(V_, ci(voff(y) * 8)), src, ci(len)});
+  return true;
+}
+
+bool Emitter::lower_message(const Op& op, int32_t kind) {
+  auto slot = std::make_unique<MessageSlot>();
+  slot->kind = kind;
+  slot->aux = op.aux;
+  slot->offs.reserve((size_t)op.n_in);
+  slot->lens.reserve((size_t)op.n_in);
+  for (int k = 0; k < op.n_in; ++k) {
+    const ValueId v = in(op, k);
+    flush_range(voff(v), voff(v) + L(v));
+    slot->offs.push_back(voff(v));
+    slot->lens.push_back(L(v));
+  }
+  Value rc;
+  if (kind == 0) {
+    rc = call_helper((const void*)&h_message, mj::sig_of(&h_message),
+                     {F_, ptr(slot.get())});
+  } else {
+    store_cold_lp();
+    rc = b().call((const void*)&h_message, mj::sig_of(&h_message),
+                  {F_, ptr(slot.get())});
+  }
+  code_.messages.push_back(std::move(slot));
+  check_rc(rc);
+  return true;
+}
+
+bool Emitter::lower_target_add(OpId oi, const Op& op) {
+  const ValueId x = in(op, 0);
+  const int64_t len = L(x);
+  if (len == 0) return true;
+  if (len != 1) return false;  // vector TargetAdd handled in lower_vec
+  const Value v = get(x);
+  const bool comp = (op.flags & kCompensated) != 0;
+  if (chunk_cap_.buf.valid()) {
+    const auto it = chunk_cap_.site_idx->find(oi.v);
+    if (it != chunk_cap_.site_idx->end()) {
+      b().call((const void*)&h_chunk_record, mj::sig_of(&h_chunk_record),
+               {chunk_cap_.buf, ci32(it->second), ci32(comp ? 1 : 0), v});
+      return true;
+    }
+  }
+  if (comp) {
+    Value c = getk(kKeyLp), e = getk(kKeyLpComp);
+    fold_add(c, e, v);
+    putk(kKeyLp, c);
+    putk(kKeyLpComp, e);
+  } else {
+    putk(kKeyLp, b().add(getk(kKeyLp), v));
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +519,7 @@ bool Emitter::lower_unary(const Op& op) {
           const mj::Block cold = branch_cold(bad);
           const mj::Block cont = b().current();
           b().set_block(cold);
+          store_cold_lp();
           // A plain call: unary_value reads only x, and the fast path's env
           // must not see the stores that call_helper's flush would make
           // here, on the cold path alone.
@@ -458,6 +564,7 @@ bool Emitter::lower_unary(const Op& op) {
         const mj::Block cold = branch_cold(bad);
         const mj::Block cont = b().current();
         b().set_block(cold);
+        store_cold_lp();
         b().call((const void*)&h_unary, mj::sig_of(&h_unary),
                  {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
                   b().add(V_, ci(voff(out(op)) * 8))});
@@ -472,8 +579,12 @@ bool Emitter::lower_unary(const Op& op) {
       // interpreter's unary_value does. vm_vunary_disjoint runs InvLogit
       // and Log1pExp over four or more elements through block_math, whose
       // bits differ from libm's.
-      const bool block_math =
+      bool block_math =
           n >= 4 && (u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp);
+#if defined(__wasm_simd128__)
+      block_math =
+          block_math || (n >= 4 && (u == UnaryOp::Exp || u == UnaryOp::Log));
+#endif
       const PureUnary f = block_math ? nullptr : pure_unary(op.sub, op.aux);
       if (f) {
         for (int64_t k = 0; k < n; ++k)
@@ -582,6 +693,7 @@ bool Emitter::lower_binary(const Op& op) {
       const mj::Block cold = branch_cold(bad);
       const mj::Block cont = b().current();
       b().set_block(cold);
+      store_cold_lp();
       b().call((const void*)&h_binary, mj::sig_of(&h_binary),
                {F_, ci32((int32_t)op.sub), a, z,
                 b().add(V_, ci(voff(out(op)) * 8))});
@@ -648,14 +760,38 @@ mj::Block Emitter::branch_cold(Value bad) {
   return cold;
 }
 
-// The index of scalar v into `size` elements, as the interpreter's
-// checked_index takes it: a double that is an exact int in [0, size).
-Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
+// The checked index of raw (f64) into `size` elements, as the interpreter's
+// checked_index takes it: an exact int in [0, size). Out of range or
+// non-integer branches to a cold h_throw_index + fail_now block.
+Value Emitter::checked_index_val(Value raw, int64_t size) {
+  const Value x = b().f64_to_i64(raw);
+  const Value back = b().i64_to_f64(x);
+  const Value bad =
+      b().bor(b().cmp(Cond::Ne, back, raw), b().cmp(Cond::Uge, x, ci(size)));
+  const mj::Block cold = branch_cold(bad);
+  const mj::Block cont = b().current();
+  b().set_block(cold);
+  store_cold_lp();
+  b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+           {F_, raw, ci(size)});
+  fail_now();
+  b().set_block(cont);
+  return x;
+}
+
+Value Emitter::checked_index_of(ValueId v, int64_t size) {
+  if (const int64_t k = const_index(v, size); k >= 0) return ci(k);
+  if (const Value ctr = iv_in_range(v, size); ctr.valid()) return ctr;
   for (const LoopIv& iv : loop_ivs_)
     if (iv.v == v.v) {
       const Value bad = b().cmp(Cond::Uge, iv.ctr, ci(size));
-      const mj::Block cont = block();
-      b().br_cond(bad, slow, {}, cont, {});
+      const mj::Block cold = branch_cold(bad);
+      const mj::Block cont = b().current();
+      b().set_block(cold);
+      store_cold_lp();
+      b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+               {F_, b().i64_to_f64(iv.ctr), ci(size)});
+      fail_now();
       b().set_block(cont);
       return iv.ctr;
     }
@@ -666,187 +802,179 @@ Value Emitter::index_of(ValueId v, int64_t size, mj::Block slow) {
   if (exact) {
     const Value x = b().sext(i);
     const Value bad = b().cmp(Cond::Uge, x, ci(size));
-    const mj::Block cont = block();
-    b().br_cond(bad, slow, {}, cont, {});
+    const mj::Block cold = branch_cold(bad);
+    const mj::Block cont = b().current();
+    b().set_block(cold);
+    store_cold_lp();
+    b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+             {F_, b().i64_to_f64(x), ci(size)});
+    fail_now();
     b().set_block(cont);
     return x;
   }
-  const Value d = get(v);
-  const Value x = b().f64_to_i64(d);
-  const Value back = b().i64_to_f64(x);
-  // Not an int (or NaN), or out of range.
-  const Value bad =
-      b().bor(b().cmp(Cond::Ne, back, d), b().cmp(Cond::Uge, x, ci(size)));
-  const mj::Block cont = block();
-  b().br_cond(bad, slow, {}, cont, {});
+  return checked_index_val(get(v), size);
+}
+
+Value Emitter::checked_run_start(ValueId idx, int64_t size, int64_t n) {
+  const Value s = checked_index_of(idx, size);
+  const Value bad = b().cmp(Cond::Gt, ci(n), b().sub(ci(size), s));
+  const mj::Block cold = branch_cold(bad);
+  const mj::Block cont = b().current();
+  b().set_block(cold);
+  store_cold_lp();
+  b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+           {F_, cf((double)size), ci(size)});
+  fail_now();
   b().set_block(cont);
-  return x;
+  return s;
 }
 
-void Emitter::with_slow_path(OpId oi, const Op& op, int depth,
-                             const std::function<void(mj::Block)>& fast,
-                             bool raises) {
-  const mj::Block slow = block({}, true);
-  Env before = env_;
-  if (raises && !force_slow_) {
-    fast(slow);
-    const mj::Block cont = b().current();
-    Env fast_env = std::move(env_);
-    b().set_block(slow);
-    env_ = std::move(before);
-    fallback(oi, op, depth, false, true);
-    fail_now();
-    b().set_block(cont);
-    env_ = std::move(fast_env);
-    return;
+// Column-major flat index matching ColdCtx::flat_index.
+Value Emitter::emit_flat_index(const Op& op, int first, int count,
+                               const ir::Type& t) {
+  const int64_t size = t.size();
+  if (count == 1 && (t.rank == 1 || L(in(op, first)) == 1))
+    return checked_index_of(in(op, first), size);
+  if (count != t.rank) {
+    emit_throw_logic("StanLIR: index count does not match rank");
+    return ci(0);
   }
-  if (force_slow_) {
-    // A flag read at run time, so that the optimizer keeps the fast arm.
-    static const int32_t kTrue = 1;
-    const Value f = b().load(Type::I32, ptr(&kTrue), 0);
-    const mj::Block cont = block();
-    b().br_cond(b().cmp(Cond::Ne, f, ci32(0)), slow, {}, cont, {});
-    b().set_block(cont);
-  }
-  fast(slow);
-  std::vector<Arm> arms;
-  arms.reserve(2);  // fast_env below refers into arms[0]
-  arms.push_back(Arm{b().current(), std::move(env_)});
-  // The slow path: the interpreter raises the op's error. Should it succeed
-  // after all, its outputs are in memory. The slow arm reads back those
-  // that the fast arm holds, so that the join passes them as parameters
-  // and the fast path need not store and reload them.
-  const Env& fast_env = arms[0].env;
-  b().set_block(slow);
-  env_ = std::move(before);
-  fallback(oi, op, depth, false, true);
-  if (op.n_regions == 0)
-    for (int k = 0; k < op.n_out; ++k) {
-      const ValueId y = out(op, k);
-      for (int64_t j = 0; j < L(y); ++j)
-        if (fast_env.count(voff(y) + j)) get(y, j);
+  bool all_const = true;
+  int64_t cflat = 0, cstride = 1;
+  for (int d = 0; d < count; ++d) {
+    const int64_t k = const_index(in(op, first + d), t.dims[(size_t)d]);
+    if (k < 0) {
+      all_const = false;
+      break;
     }
-  arms.push_back(Arm{b().current(), std::move(env_)});
-  join(std::move(arms));
+    cflat += k * cstride;
+    cstride *= t.dims[(size_t)d];
+  }
+  if (all_const) return ci(cflat);
+  Value flat;
+  int64_t stride = 1;
+  for (int d = 0; d < count; ++d) {
+    const Value i = checked_index_of(in(op, first + d), t.dims[(size_t)d]);
+    const Value term = stride == 1 ? i : b().mul(i, ci(stride));
+    flat = d == 0 ? term : b().add(flat, term);
+    stride *= t.dims[(size_t)d];
+  }
+  return flat;
 }
 
-bool Emitter::lower_extract(OpId oi, const Op& op, int depth) {
+bool Emitter::lower_extract(const Op& op) {
+  if (op.n_in < 2 || op.n_out != 1 || L(out(op)) != 1) return false;
   const ValueId x = in(op, 0);
   const auto& t = m_.type(x);
-  if (op.n_in != 2 || L(in(op, 1)) != 1 || L(out(op)) != 1) return false;
-  if (!(t.rank == 1 || (t.rank != 1 && L(in(op, 1)) == 1))) return false;
   const int64_t size = t.size();
   if (size >= (1ll << 31)) return false;
-  if (const int64_t k = const_index(in(op, 1), size); k >= 0) {
-    put(out(op), 0, get(x, k));
-    return true;
+  if (op.n_in == 2 && (t.rank == 1 || L(in(op, 1)) == 1)) {
+    if (const int64_t k = const_index(in(op, 1), size); k >= 0) {
+      put(out(op), 0, get(x, k));
+      return true;
+    }
+    if (const Value ctr = iv_in_range(in(op, 1), size); ctr.valid()) {
+      flush_range(voff(x), voff(x) + size);
+      const ElemAddr a = elem_addr(V_, voff(x), ctr);
+      put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
+      return true;
+    }
   }
-  if (const Value ctr = iv_in_range(in(op, 1), size); ctr.valid()) {
-    // A deferred value stored inside x would be read stale.
-    flush_range(voff(x), voff(x) + size);
-    const ElemAddr a = elem_addr(V_, voff(x), ctr);
-    put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
-    return true;
-  }
+  const Value idx = emit_flat_index(op, 1, op.n_in - 1, t);
   flush_range(voff(x), voff(x) + size);
-  with_slow_path(
-      oi, op, depth,
-      [&](mj::Block slow) {
-        const Value idx = index_of(in(op, 1), size, slow);
-        const ElemAddr a = elem_addr(V_, voff(x), idx);
-        put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
-      },
-      true);
+  const ElemAddr a = elem_addr(V_, voff(x), idx);
+  put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
   return true;
 }
 
-bool Emitter::lower_check_index(OpId oi, const Op& op, int depth) {
-  if (L(in(op, 0)) != 1) return false;
-  with_slow_path(
-      oi, op, depth,
-      [&](mj::Block slow) {
-        const Value r = get(in(op, 0));
-        // r < 1 (or NaN) or r > aux fails.
-        const Value bad =
-            b().bor(b().cmp(Cond::Ne, b().cmp(Cond::Ge, r, cf(1.0)), ci32(1)),
-                    b().cmp(Cond::Gt, r, cf((double)op.aux)));
-        const mj::Block cont = block();
-        b().br_cond(bad, slow, {}, cont, {});
-        b().set_block(cont);
-        if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
-          Value iv;
-          const bool exact = get_exact_int(in(op, 0), 0, &iv);
-          put(out(op), 0, r, iv, exact);
-        }
-      },
-      true);  // check_index_fail always throws
+bool Emitter::lower_check_index(const Op& op) {
+  if (op.n_in < 1 || L(in(op, 0)) != 1) return false;
+  const Value r = get(in(op, 0));
+  // r < 1 (or NaN) or r > aux fails.
+  const Value bad =
+      b().bor(b().cmp(Cond::Ne, b().cmp(Cond::Ge, r, cf(1.0)), ci32(1)),
+              b().cmp(Cond::Gt, r, cf((double)op.aux)));
+  const mj::Block cold = branch_cold(bad);
+  const mj::Block cont = b().current();
+  b().set_block(cold);
+  store_cold_lp();
+  b().call((const void*)&h_throw_check_index, mj::sig_of(&h_throw_check_index),
+           {F_, r, ci((int64_t)op.aux), ci32((int32_t)op.sub)});
+  fail_now();
+  b().set_block(cont);
+  if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
+    Value iv;
+    const bool exact = get_exact_int(in(op, 0), 0, &iv);
+    put(out(op), 0, r, iv, exact);
+  }
   return true;
 }
 
 // kInsertSaveOld: the old element goes onto the f64 tape after the index
 // check and before the write, as in exec_insert.
-bool Emitter::lower_insert(OpId oi, const Op& op, int depth) {
-  if (op.n_in != 3 || (op.law & kInsertRun)) return false;
+bool Emitter::lower_insert(const Op& op) {
+  if (op.n_in < 3 || (op.law & kInsertRun)) return false;
+  const int n_idx = op.n_in - 2;
+  if (n_idx == 1 && m_.type(in(op, 1)).rank >= 1) return false;  // lower_vec
   const bool save_old = (op.law & kInsertSaveOld) != 0;
-  const ValueId x = in(op, 0), idx = in(op, 1), v = in(op, 2), y = out(op);
-  if (L(idx) != 1 || L(v) != 1) return false;
+  const ValueId x = in(op, 0), v = in(op, op.n_in - 1), y = out(op);
+  if (L(v) != 1) return false;
   const auto& t = m_.type(x);
-  if (!(t.rank == 1 || L(idx) == 1)) return false;
   const int64_t size = L(x);
   if (L(y) != size) return false;
-  if (const int64_t k = const_index(idx, size);
-      k >= 0 && (voff(y) == voff(x) || size <= kMaxUnroll)) {
-    if (save_old) push_tape_f64(get(x, k));
-    if (voff(y) != voff(x))
-      for (int64_t j = 0; j < size; ++j)
-        if (j != k) put(y, j, get(x, j));
-    put(y, k, get(v));
-    return true;
+  if (n_idx == 1 && (t.rank == 1 || L(in(op, 1)) == 1)) {
+    const ValueId idx = in(op, 1);
+    const bool ov = voff(y) != voff(x) && voff(y) < voff(x) + size &&
+                    voff(x) < voff(y) + size;
+    if (!ov) {
+      if (const int64_t k = const_index(idx, size);
+          k >= 0 && (voff(y) == voff(x) || size <= kMaxUnroll)) {
+        if (save_old) push_tape_f64(get(x, k));
+        if (voff(y) != voff(x))
+          for (int64_t j = 0; j < size; ++j)
+            if (j != k) put(y, j, get(x, j));
+        put(y, k, get(v));
+        return true;
+      }
+      if (const Value ctr = iv_in_range(idx, size);
+          ctr.valid() && voff(y) == voff(x)) {
+        const Value rv = get(v);
+        flush_range(voff(y), voff(y) + size);
+        forget_range(voff(y), voff(y) + size);
+        const ElemAddr a = elem_addr(V_, voff(y), ctr);
+        if (save_old)
+          push_tape_f64(b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(y)));
+        b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
+        return true;
+      }
+    }
   }
-  // The paths below store into y at a run-time index (and copy x).
-  if (const Value ctr = iv_in_range(idx, size);
-      ctr.valid() && voff(y) == voff(x)) {
-    const Value rv = get(v);
-    flush_range(voff(y), voff(y) + size);
-    forget_range(voff(y), voff(y) + size);
-    const ElemAddr a = elem_addr(V_, voff(y), ctr);
-    if (save_old)
-      push_tape_f64(b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(y)));
-    b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
-    return true;
-  }
+  const Value at = emit_flat_index(op, 1, n_idx, t);
+  const Value rv = get(v);
   flush_range(voff(x), voff(x) + size);
   flush_range(voff(y), voff(y) + size);
-  with_slow_path(
-      oi, op, depth,
-      [&](mj::Block slow) {
-        const Value at = index_of(idx, size, slow);
-        const Value rv = get(v);
-        if (save_old) {
-          const ElemAddr o = elem_addr(V_, voff(x), at);
-          push_tape_f64(b().load_idx(Type::F64, o.base, o.idx, 3, vtag_idx(x)));
-        }
-        if (!(op.law & kInsertSkipBase) && voff(y) != voff(x)) {
-          if (size <= kMaxUnroll) {
-            for (int64_t k = 0; k < size; ++k) {
-              const Value e =
-                  b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8),
-                           vtag(voff(x) + k, voff(x) + k + 1));
-              b().store(e, V_, (int32_t)((voff(y) + k) * 8),
-                        vtag(voff(y) + k, voff(y) + k + 1));
-            }
-          } else {
-            const Value d = b().add(V_, ci(voff(y) * 8));
-            const Value s = b().add(V_, ci(voff(x) * 8));
-            call_pure((const void*)&h_copy, mj::sig_of(&h_copy),
-                      {d, s, ci(size)});
-          }
-        }
-        forget_range(voff(y), voff(y) + size);
-        const ElemAddr a = elem_addr(V_, voff(y), at);
-        b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
-      },
-      true);
+  if (save_old) {
+    const ElemAddr o = elem_addr(V_, voff(x), at);
+    push_tape_f64(b().load_idx(Type::F64, o.base, o.idx, 3, vtag_idx(x)));
+  }
+  if (!(op.law & kInsertSkipBase) && voff(y) != voff(x)) {
+    const bool ov = voff(y) < voff(x) + size && voff(x) < voff(y) + size;
+    if (!ov && size <= kMaxUnroll) {
+      for (int64_t k = 0; k < size; ++k) {
+        const Value e = b().load(Type::F64, V_, (int32_t)((voff(x) + k) * 8),
+                                 vtag(voff(x) + k, voff(x) + k + 1));
+        b().store(e, V_, (int32_t)((voff(y) + k) * 8),
+                  vtag(voff(y) + k, voff(y) + k + 1));
+      }
+    } else {
+      const Value d = b().add(V_, ci(voff(y) * 8));
+      const Value s = b().add(V_, ci(voff(x) * 8));
+      call_pure((const void*)&h_copy, mj::sig_of(&h_copy), {d, s, ci(size)});
+    }
+  }
+  forget_range(voff(y), voff(y) + size);
+  const ElemAddr a = elem_addr(V_, voff(y), at);
+  b().store_idx(rv, a.base, a.idx, 3, vtag_idx(y));
   return true;
 }
 
@@ -1250,68 +1378,65 @@ bool Emitter::lower_adj_accum(const Op& op) {
   }
 }
 
-// AdjAccum.Index (AdjIndex1D) and AdjAccum.InsertPull with one index.
-bool Emitter::lower_adj_indexed(OpId oi, const Op& op, int depth) {
+// AdjAccum.Index and AdjAccum.InsertPull (1-D or multi-index scalar).
+bool Emitter::lower_adj_indexed(const Op& op) {
   if (op.flags & kCompensated) return false;
   const bool pull = (AdjMode)op.sub == AdjMode::InsertPull;
   const ValueId d = in(op, 0);
   if (!has_cell(d)) return false;
   if (!pull) {
-    // adj[d + checked(idx)] += vals[src]
-    if (op.n_in != 3 || L(in(op, 2)) != 1 || L(in(op, 1)) != 1) return false;
-    if (!(m_.type(d).rank == 1 || L(in(op, 2)) == 1)) return false;
+    // adj[d + flat_index] += vals[src]
+    if (op.n_in < 3 || L(in(op, 1)) != 1) return false;
     const int64_t size = L(d);
-    if (const int64_t k = const_index(in(op, 2), size); k >= 0) {
-      acc_adj((coff(d) + k) * 8, get(in(op, 1)), false, false);
-      return true;
+    if (op.n_in == 3 && (m_.type(d).rank == 1 || L(in(op, 2)) == 1)) {
+      if (const int64_t k = const_index(in(op, 2), size); k >= 0) {
+        acc_adj((coff(d) + k) * 8, get(in(op, 1)), false, false);
+        return true;
+      }
+      if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
+        const Value x = get(in(op, 1));
+        const ElemAddr a = elem_addr(A_, coff(d), ctr);
+        const mj::MemTag t = atag_idx(d);
+        const Value old = b().load_idx(Type::F64, a.base, a.idx, 3, t);
+        b().store_idx(b().add(old, x), a.base, a.idx, 3, t);
+        last_adj_ = LastAdj{};
+        return true;
+      }
     }
-    const auto indexed = [&](Value idx) {
-      const Value x = get(in(op, 1));
-      const ElemAddr a = elem_addr(A_, coff(d), idx);
-      const mj::MemTag t = atag_idx(d);
-      const Value old = b().load_idx(Type::F64, a.base, a.idx, 3, t);
-      b().store_idx(b().add(old, x), a.base, a.idx, 3, t);
-      last_adj_ = LastAdj{};
-    };
-    if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
-      indexed(ctr);
-      return true;
-    }
-    with_slow_path(
-        oi, op, depth,
-        [&](mj::Block slow) { indexed(index_of(in(op, 2), size, slow)); },
-        true);
-    return true;
-  }
-  // cv[0] += cx[at]; cx[at] = 0 (flat_index with one scalar index)
-  const ValueId xp = in(op, 1);
-  if (!has_cell(xp) || op.n_in != 3 || L(in(op, 2)) != 1 || L(d) != 1)
-    return false;
-  if (op.law & kInsertRun) return false;
-  const auto& t = m_.type(xp);
-  if (!(t.rank == 1 || L(in(op, 2)) == 1)) return false;
-  const int64_t size = L(xp);
-  if (const int64_t k = const_index(in(op, 2), size); k >= 0) {
-    const Value cx = load_adj((coff(xp) + k) * 8);
-    const Value cv = b().add(load_adj(coff(d) * 8), cx);
-    store_adj(coff(d) * 8, cv);
-    store_adj((coff(xp) + k) * 8, cf(0.0));  // cx[at] = +0.0
+    const Value idx = emit_flat_index(op, 2, op.n_in - 2, m_.type(d));
+    const Value x = get(in(op, 1));
+    const ElemAddr a = elem_addr(A_, coff(d), idx);
+    const mj::MemTag t = atag_idx(d);
+    const Value old = b().load_idx(Type::F64, a.base, a.idx, 3, t);
+    b().store_idx(b().add(old, x), a.base, a.idx, 3, t);
     last_adj_ = LastAdj{};
     return true;
   }
-  with_slow_path(
-      oi, op, depth,
-      [&](mj::Block slow) {
-        const Value at = index_of(in(op, 2), size, slow);
-        const ElemAddr a = elem_addr(A_, coff(xp), at);
-        const mj::MemTag t = atag_idx(xp);
-        const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3, t);
-        const Value cv = b().add(load_adj(coff(d) * 8), cx);
-        store_adj(coff(d) * 8, cv);
-        b().store_idx(cf(0.0), a.base, a.idx, 3, t);  // cx[at] = +0.0
-        last_adj_ = LastAdj{};
-      },
-      true);
+  // cv[0] += cx[at]; cx[at] = 0 (flat_index, non-run, non-vector-index)
+  const ValueId xp = in(op, 1);
+  if (!has_cell(xp) || op.n_in < 3 || L(d) != 1) return false;
+  if (op.law & kInsertRun) return false;
+  if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) return false;
+  const auto& t = m_.type(xp);
+  const int64_t size = L(xp);
+  if (op.n_in == 3 && (t.rank == 1 || L(in(op, 2)) == 1)) {
+    if (const int64_t k = const_index(in(op, 2), size); k >= 0) {
+      const Value cx = load_adj((coff(xp) + k) * 8);
+      const Value cv = b().add(load_adj(coff(d) * 8), cx);
+      store_adj(coff(d) * 8, cv);
+      store_adj((coff(xp) + k) * 8, cf(0.0));  // cx[at] = +0.0
+      last_adj_ = LastAdj{};
+      return true;
+    }
+  }
+  const Value at = emit_flat_index(op, 2, op.n_in - 2, t);
+  const ElemAddr a = elem_addr(A_, coff(xp), at);
+  const mj::MemTag xtag = atag_idx(xp);
+  const Value cx = b().load_idx(Type::F64, a.base, a.idx, 3, xtag);
+  const Value cv = b().add(load_adj(coff(d) * 8), cx);
+  store_adj(coff(d) * 8, cv);
+  b().store_idx(cf(0.0), a.base, a.idx, 3, xtag);  // cx[at] = +0.0
+  last_adj_ = LastAdj{};
   return true;
 }
 
@@ -1376,44 +1501,45 @@ bool Emitter::lower_push_f64(const Op& op) {
   return true;
 }
 
-bool Emitter::lower_pop_f64(OpId oi, const Op& op, int depth) {
+bool Emitter::lower_pop_f64(const Op& op) {
   const bool read = op.kind == OpKind::TapeReadF64;
   int64_t total = 0;
   for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
-  if (total >= (1ll << 28) || total < 1) return false;
+  if (total == 0) return true;
+  if (total >= (1ll << 28)) return false;
   const bool big = total > kTapeInline;
   const int64_t key = read ? kKeyTapeCur : kKeyTapeTop;
-  with_slow_path(oi, op, depth, [&](mj::Block slow) {
-    const Value pos = getk(key);
-    const mj::Block cont = block();
-    b().br_cond(b().cmp(Cond::Lt, pos, ci(total)), slow, {}, cont, {});
-    b().set_block(cont);
-    const Value np = b().sub(pos, ci(total));
-    putk(key, np);
-    const Value at = b().add(getk(kKeyTapeBase), b().shl(np, ci(3)));
-    int64_t p = 0;
-    for (int k = 0; k < op.n_out; ++k) {
-      const ValueId y = out(op, k);
-      if (!big) {
-        for (int64_t j = 0; j < L(y); ++j, ++p)
-          put(y, j, b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag));
-        continue;
-      }
-      forget_value(y);  // overwritten in memory below
-      if (L(y) > kMaxUnroll) {
-        call_pure(
-            (const void*)&h_copy, mj::sig_of(&h_copy),
-            {b().add(V_, ci(voff(y) * 8)), b().add(at, ci(p * 8)), ci(L(y))});
-        p += L(y);
-        continue;
-      }
-      // y's slots may lie past the 32-bit displacement: address from y.
-      const Value dst = b().add(V_, ci(voff(y) * 8));
+  const Value pos = getk(key);
+  const mj::Block cold = branch_cold(b().cmp(Cond::Lt, pos, ci(total)));
+  const mj::Block cont = b().current();
+  b().set_block(cold);
+  emit_throw_tape_underflow(0);
+  b().set_block(cont);
+  const Value np = b().sub(pos, ci(total));
+  putk(key, np);
+  const Value at = b().add(getk(kKeyTapeBase), b().shl(np, ci(3)));
+  int64_t p = 0;
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId y = out(op, k);
+    if (!big) {
       for (int64_t j = 0; j < L(y); ++j, ++p)
-        b().store(b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag), dst,
-                  (int32_t)(j * 8), vtag(voff(y) + j, voff(y) + j + 1));
+        put(y, j, b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag));
+      continue;
     }
-  });
+    forget_value(y);  // overwritten in memory below
+    if (L(y) > kMaxUnroll) {
+      call_pure(
+          (const void*)&h_copy, mj::sig_of(&h_copy),
+          {b().add(V_, ci(voff(y) * 8)), b().add(at, ci(p * 8)), ci(L(y))});
+      p += L(y);
+      continue;
+    }
+    // y's slots may lie past the 32-bit displacement: address from y.
+    const Value dst = b().add(V_, ci(voff(y) * 8));
+    for (int64_t j = 0; j < L(y); ++j, ++p)
+      b().store(b().load(Type::F64, at, (int32_t)(p * 8), kTapeTag), dst,
+                (int32_t)(j * 8), vtag(voff(y) + j, voff(y) + j + 1));
+  }
   return true;
 }
 
@@ -1497,16 +1623,25 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   k.out2_adj = -1;
   const bool backward = op.sub >= (uint16_t)KernelCall::BackwardPop;
   if (!backward) {
-    if (op.n_in > 6 || op.n_out < 1) return false;
+    if (op.n_in > 6) {
+      emit_throw_logic("StanLIR: a kernel takes at most 6");
+      return true;
+    }
     k.n = op.n_in;
     for (int q = 0; q < k.n; ++q) {
       k.in_off[q] = voff(in(op, q));
       k.in_len[q] = L(in(op, q));
       set_src(k, q, in(op, q));
       k.in_adj[q] = -1;
+      k.in_adj_len[q] = 0;
     }
-    k.out_off = voff(out(op, 0));
-    k.out_len = L(out(op, 0));
+    if (op.n_out >= 1) {
+      k.out_off = voff(out(op, 0));
+      k.out_len = L(out(op, 0));
+    } else {
+      k.out_off = 0;
+      k.out_len = 0;
+    }
     if (op.n_out > 1) {
       k.out2_off = voff(out(op, 1));
       k.out2_len = L(out(op, 1));
@@ -1523,7 +1658,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
       set_src(k, q, val);
       const bool receives = has_cell(orig) && ((site.adjoint_mask >> q) & 1u);
       k.in_adj[q] = receives ? coff(orig) : -1;
-      if (L(orig) != L(val)) return false;  // in_adj len is L(orig)
+      k.in_adj_len[q] = L(orig);
     }
     const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
     k.out_off = voff(val0);
@@ -1548,7 +1683,10 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                              c = FoldCell{coff(v), e / 8, L(v)};
                              return true;
                            });
-    if (k.n_fold < 0) return false;
+    if (k.n_fold < 0) {
+      emit_throw_logic("StanLIR: too many compensated kernel inputs");
+      return true;
+    }
     k.fold_direct = kernel_fold_direct_eligible(site, k.n_fold);
   }
   // The kernel reads its inputs in memory and writes its outputs there.

@@ -1,10 +1,11 @@
-// MIR reductions, matrix algebra and discrete densities vs the graph kernel
-// table; the discrete densities by the default tier's contract against
-// 60-digit values.
+// StanLIR MIR-lowered reductions, matrix algebra and discrete densities vs
+// the graph kernel table; the discrete densities by the default tier's
+// contract against 60-digit values.
 #include <stanli/kernel_call.hpp>
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -70,15 +71,21 @@ void call_kernel(uint16_t opcode, uint8_t variant, uint8_t /*unused_mask*/,
     out[(size_t)i] = reg[(size_t)(call.out + i)];
 }
 
-using stanli::MirInterp;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::Stmt;
+using stanli::mir::UnsizedLeaf;
+using stanli::mir::UnsizedView;
 
 int failures = 0;
 
 template <typename T>
-using Val = MirInterp::Value;
+struct Val {
+  std::vector<T> r;
+  std::vector<int> i;
+  std::vector<int64_t> dims;
+  bool is_int = false;
+};
 
 // One test argument: a real/int scalar, vector or (with explicit dims) matrix.
 struct Arg {
@@ -155,7 +162,7 @@ double sum_r(const std::vector<double>& r) {
 }
 
 // Reference log-density values to 60 digits (mpmath at mp.dps = 60, evaluated
-// at the same binary inputs) for value-only MirInterp contract checks.
+// at the same binary inputs) for value-only contract checks.
 struct Truth {
   const char* name;
   double lp;
@@ -225,27 +232,69 @@ void check_call_shape() {
   expect("rejects seven inputs", rejected);
 }
 
-// Runs MIR<double>/MIR<var> on name(args...) and compares value and gradient
-// against expected(vals), a generic (std::vector<Val<T>>&) -> Val<T> lambda:
-// within 2 ULP, or by the contract against kTruth where it holds the call.
+UnsizedView arg_view_of(const Arg& a) {
+  if (a.is_int) {
+    return a.dims.empty()
+               ? UnsizedView{0, UnsizedLeaf::Int}
+               : UnsizedView{(uint8_t)a.dims.size(), UnsizedLeaf::Int};
+  }
+  if (a.dims.empty()) return {0, UnsizedLeaf::Real};
+  if (a.dims.size() == 1) return {0, UnsizedLeaf::Vector};
+  return {0, UnsizedLeaf::Matrix};
+}
+
+UnsizedView result_view_of(const std::vector<int64_t>& dims) {
+  if (dims.empty()) return {0, UnsizedLeaf::Real};
+  if (dims.size() == 1) return {0, UnsizedLeaf::Vector};
+  return {0, UnsizedLeaf::Matrix};
+}
+
+// Lowers name(args...) through StanLIR (compile_standalone_function) and
+// compares value against expected(vals): within 2 ULP, or by the contract
+// against kTruth where it holds the call.
 template <typename Expected>
 void check(const std::string& name, std::vector<Arg> args, Expected expected) {
   const Truth* truth = truth_of(name);
+  std::vector<Val<double>> vals;
+  for (auto& a : args) vals.push_back(to_val<double>(a));
+  Val<double> ref = expected(vals);
+  const UnsizedView res_view = result_view_of(ref.dims);
+
   FunDef f;
   f.name = "rhs";
+  f.results = {res_view};
   Expr call;
   call.kind = Expr::FunApp;
   call.name = name;
-  call.unsized = {0, mir::UnsizedLeaf::Real};
+  call.unsized = res_view;
   call.fn_lib = Expr::Lib::StanLib;
+  std::vector<ir::CallbackArg> cb_args;
+  std::vector<double> flat_in;
   for (size_t i = 0; i < args.size(); ++i) {
     const std::string nm = "a" + std::to_string(i);
+    const UnsizedView av = arg_view_of(args[i]);
     f.arg_names.push_back(nm);
+    f.arg_views.push_back(av);
     Expr v;
     v.kind = Expr::Var;
     v.name = nm;
-    v.unsized = {0, mir::UnsizedLeaf::Real};
+    v.unsized = av;
     call.args.push_back(v);
+
+    ir::CallbackArg ca;
+    ca.is_int = args[i].is_int;
+    ca.len = (int)args[i].vals.size();
+    ca.dims = args[i].dims;
+    if (args[i].dims.size() == 2 && !args[i].is_int) {
+      ca.rows = (int)args[i].dims[0];
+      ca.cols = (int)args[i].dims[1];
+    }
+    if (args[i].is_int) {
+      ca.ints.assign(args[i].vals.begin(), args[i].vals.end());
+    } else {
+      flat_in.insert(flat_in.end(), args[i].vals.begin(), args[i].vals.end());
+    }
+    cb_args.push_back(std::move(ca));
   }
   Stmt ret;
   ret.kind = Stmt::Return;
@@ -254,21 +303,23 @@ void check(const std::string& name, std::vector<Arg> args, Expected expected) {
   f.body = {std::move(ret)};
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
-  {
-    std::vector<Val<double>> vals;
-    for (auto& a : args) vals.push_back(to_val<double>(a));
-    Val<double> ref = expected(vals);
-    MirInterp interp(defs, name + " double");
-    auto out = interp.call(f, vals);
-    if (truth)
-      expect_contract(name + " MIR", sum_r(out.r), sum_r(ref.r), truth->lp);
-    else
-      expect_close(name + " MIR", sum_r(out.r), sum_r(ref.r));
+  const auto r = ir::compile_standalone_function(f, defs, cb_args, false);
+  if (!r.ok) {
+    ++failures;
+    std::printf("FAIL %-40s compile refused: %s\n", name.c_str(),
+                r.why.c_str());
+    return;
   }
+  ir::StanLirRunner run(r.program);
+  std::vector<double> out((size_t)r.program->n_outputs());
+  run.forward_values(flat_in.data(), out.data());
+  if (truth)
+    expect_contract(name + " StanLIR", sum_r(out), sum_r(ref.r), truth->lp);
+  else
+    expect_close(name + " StanLIR", sum_r(out), sum_r(ref.r));
 }
 
-// Reference Stan Math evaluators for the discrete LPMF checks (AOT density
-// kernels are retired; MirInterp evaluates them via stdlib_density_eval).
+// Reference Stan Math evaluators for the discrete LPMF checks.
 template <typename Fn>
 auto lpmf_ref(Fn fn) {
   return [fn](auto& a) {
@@ -454,6 +505,6 @@ int main() {
   check_call_shape();
 
   if (failures == 0)
-    std::printf("test_mir_reduction_fallback: all cases passed\n");
+    std::printf("test_stanlir_reduction_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

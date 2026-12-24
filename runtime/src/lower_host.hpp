@@ -2,7 +2,7 @@
 //
 // compile_model lowers MIR straight to StanLIR (stanlir_lower_mir.hpp,
 // lower_mir_model). The host prepares what that lowering asks of the
-// model's data: it runs transformed data once in the MIR interpreter,
+// model's data: it runs transformed data once through StanLIR's VM,
 // evaluates sizes and data-only expressions, lays out the parameters, names
 // the output columns and supplies the solver hooks (lower_solver_hooks.cpp).
 // It emits no operations of its own.
@@ -18,11 +18,9 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/function_view_shape.hpp>
-#include <stanli/higher_order_eval.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_decode.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/mir_message.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
@@ -360,38 +358,26 @@ struct Lowering {
   // input like the data.
   WaRng td_rng;
   std::map<std::string, const mir::FunDef*> fun_defs;
-  // The MIR interpreter instance for everything DataOnly: prepare_data,
-  // data-only conditions, size expressions. Its environment doubles as the
-  // host's view of transformed data. Hooks route FnReadData to the
-  // DataMap, unknown variables to int_env, and RNG draws to td_rng.
-  // Compile-time folding of model and generated-quantities expressions
-  // goes through try_eval_interpreter, which refuses anything
-  // expr_effectful (every `_rng`), so those draws cannot reach this stream.
-  MirInterp td{
-      fun_defs, "prepare_data",
-      MirHooks{
-          [this](const std::string& n) -> const DataMap::Entry* {
-            return data_entry(n);
-          },
-          [this](const std::string& n, long* value) {
-            auto it = int_env.find(n);
-            if (it == int_env.end()) return false;
-            *value = it->second;
-            return true;
-          },
-          [this](MirInterp& in, const mir::Expr& e, DataMap::Entry* result) {
-            if (interpreted_rng_call(in, e, result, td_rng)) {
-              out.transformed_data_draws = true;
-              return true;
-            }
-            return evaluate_retained_higher_order(
-                fun_defs, e,
-                [&in](const mir::Expr& arg) { return in.eval(arg); }, result);
-          },
-          [this](const mir::Stmt& st) {
-            return data_extent_scope && st.kind == mir::Stmt::NRFunApp &&
-                   message_action(st.fn_name) == MessageAction::Print;
-          }}};
+  // Transformed data and bound input values (Stan serialized order).
+  std::map<std::string, DataMap::Entry> td_env;
+  // Declared dimensions of prebound inputs, preserving trailing extents for
+  // empty outer arrays that JSON [] cannot represent.
+  std::map<std::string, std::vector<int64_t>> td_decl_dims;
+  bool propto_ctx = true;
+  DataMap::Entry* td_find(const std::string& name) {
+    auto it = td_env.find(name);
+    return it == td_env.end() ? nullptr : &it->second;
+  }
+  const DataMap::Entry* td_find(const std::string& name) const {
+    auto it = td_env.find(name);
+    return it == td_env.end() ? nullptr : &it->second;
+  }
+  bool bind_td_entry(const std::string& name, ir::OuterValue* ov,
+                     std::vector<double>* values) const;
+  std::optional<DataMap::Entry> eval_via_stanlir(const mir::Expr& e,
+                                                 bool allow_rng = false,
+                                                 bool suppress_print = false);
+  long eval_int_via_stanlir(const mir::Expr& e, bool allow_rng = false);
   // The parameter views, tuple parameter leaves and transformed data's
   // draws that the host records for the compiled model.
   CompiledModel out;
@@ -532,14 +518,6 @@ struct Lowering {
   void validate_data_dims(const std::string& name, const mir::SizedType& t);
   void bind_declared_shape(const std::string& key, const mir::SizedType& type,
                            const mir::detail::TupleLeaf* leaf);
-  // The statement FnReadData(x, context__, "x"), with which stanc's
-  // prepare_data reads the input x.
-  static bool direct_input_load(const mir::Stmt& s,
-                                const std::set<std::string>& inputs) {
-    return mir::internal_name(s) == "FnReadData" && s.fn_args.size() == 3 &&
-           s.fn_args[0].kind == mir::Expr::Var &&
-           inputs.count(s.fn_args[0].name);
-  }
   // Runs prepare_data once and records each data variable's view.
   void bind_data(const mir::Program& p);
   [[noreturn]] void report_missing_data(const mir::Program& p);
@@ -695,9 +673,6 @@ struct Lowering {
 
   // Each data variable's declared view.
   std::map<std::string, DeclView> decls;
-
-  // Drops a transformed-data value that the lowering has consumed.
-  void td_erase(const std::string& name) { td.env().erase(name); }
 };
 
 // compile_model's lowering: one StanLIR program for log_prob and one for

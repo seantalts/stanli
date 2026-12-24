@@ -1,12 +1,12 @@
 // Cancelling a call through its AbortSignal: the promise rejects with the
 // signal's reason, the worker that held the call is terminated and leaves
-// the pool, and a later call gets a fresh worker. A worker that raises an
-// error or a message error leaves the pool the same way. Calls that need
-// the compiler share one worker, and dispose() and configure() manage the
-// pool, and sample() checks its chainId. A run goes to the idle worker
-// that keeps its model. The workers here are stand-ins that never answer a run unless its
-// seed is 99, or 98 when the test calls reply(); they answer every preload
-// and a compile of the code "ok". No wasm build is needed.
+// its role, and a later call gets a fresh worker. A worker that raises an
+// error or a message error leaves cleanly the same way. Compilation runs on
+// a dedicated lazy singleton compiler worker with deduplication and caching,
+// outside the sampling pool, and sampling workers receive pure MIR only.
+// The workers here are stand-ins that never answer a run unless its seed is
+// 99, or 98 when the test calls reply(); they answer every preload and
+// compile of "ok", "keep...", or "parameters ...". No wasm build is needed.
 //
 //   node tests/test_worker_abort.cjs [index.mjs]
 "use strict";
@@ -68,15 +68,18 @@ globalThis.Worker = class {
       reply = { error: "NetworkError: stanli-compiler.js failed to load",
                 stanc: false };
     } else if (msg.cmd === "preload") reply = { done: { warmed: true } };
-    else if (msg.cmd === "compile" && msg.code === "ok")
-      reply = { done: { mir: "m", warnings: [] } };
-    else if (msg.seed === 99) reply = done();
-    // A run of MIR or code "keep..." answers too. "keep-td" stands for a
-    // model with transformed data RNG, and "keep-fail" for a run that
-    // fails. A run of the code "bad" fails to compile.
-    else if (msg.cmd === "run" && msg.code === "bad")
+    else if (msg.cmd === "compile" && msg.code === "bad")
       reply = { error: "Syntax error", stanc: true };
-    else if (/^keep/.test(msg.mir || msg.code || "")) {
+    else if (msg.cmd === "compile" && msg.code === "ok")
+      reply = { done: { mir: "m", warnings: [], ms: { stanc: 12 } } };
+    else if (msg.cmd === "compile" && /^keep/.test(msg.code || ""))
+      reply = { done: { mir: msg.code, warnings: [], ms: { stanc: 12 } } };
+    else if (msg.cmd === "compile" && /^parameters/.test(msg.code || ""))
+      reply = { done: { mir: "m", warnings: [], ms: { stanc: 12 } } };
+    else if (msg.seed === 99) reply = done();
+    // A run of MIR "keep..." answers too. "keep-td" stands for a model with
+    // transformed data RNG, and "keep-fail" for a run that fails.
+    else if (/^keep/.test(msg.mir || "")) {
       reply = msg.mir === "keep-fail" ? { error: "run failed", stanc: false }
           : { done: { ...done().done, tdRng: msg.mir === "keep-td" } };
     }
@@ -196,13 +199,14 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   const done = await queued;
   assert.deepEqual(Array.from(done.columns.x), [1.5]);
 
-  // A call that waits in the queue leaves it when aborted, and never runs.
-  // Both workers are busy: one with `other`, one with seed 7.
+  // A call that waits in the sampling queue leaves it when aborted, and
+  // never runs. Both sampling workers are busy: one with `other`, one with
+  // seed 7.
   sample({ mir: "m", seed: 7, signal: rest.signal }).catch(() => {});
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(live().length, 2);
   const b = new AbortController();
-  const waiting = compile({ code: "x", signal: b.signal });
+  const waiting = sample({ mir: "m", seed: 8, signal: b.signal });
   await new Promise((r) => setTimeout(r, 0));
   const postedBefore = created.reduce((n, w) => n + w.posted.length, 0);
   b.abort();
@@ -275,7 +279,7 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     const busy = sample({ mir: "m", seed: 13, signal: slow.signal });
     busy.catch(() => {});
     await tick();
-    const queuedFake = compile({ code: "x", signal: fake.signal });
+    const queuedFake = sample({ mir: "m", seed: 18, signal: fake.signal });
     await tick();
     assert.equal(live().length, 2);
     const sent = posted();
@@ -301,7 +305,7 @@ function counted(signal, n = { added: 0, removed: 0 }) {
       const other2 = sample({ mir: "m", seed: 15, signal: fill.signal });
       other2.catch(() => {});
       await tick();
-      const wait = compile({ code: "x", signal: hidden.signal });
+      const wait = sample({ mir: "m", seed: 19, signal: hidden.signal });
       await tick();
       hidden.abort();
       await assert.rejects(run, isAbort);
@@ -450,56 +454,75 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   assert.deepEqual(configure({ maxWorkers: 3 }), { maxWorkers: 3 });
   assert.deepEqual(configure(), { maxWorkers: 3 });
 
-  // preload() puts the compiler in one worker. Chains with MIR run on the
-  // other workers, and a compile goes back to the compiler's worker.
+  // preload() warms one dedicated compiler worker (stanc: true, wasm: false)
+  // plus `chains` sampling workers (stanc: false, wasm: true). Sampling
+  // workers never receive compile requests or stanc: true, and the compiler
+  // worker never receives run requests even when the sampling pool is full.
   await preload({ chains: 2 });
-  assert.equal(fresh().length, 2);
-  const [stancWorker, runtimeWorker] = fresh();
+  assert.equal(fresh().length, 3);
+  const [stancWorker, runtimeWorker1, runtimeWorker2] = fresh();
   assert.ok(loadedStanc(stancWorker));
-  assert.ok(!loadedStanc(runtimeWorker));
+  assert.equal(stancWorker.posted[0].wasm, false);
+  assert.ok(!loadedStanc(runtimeWorker1));
+  assert.equal(runtimeWorker1.posted[0].wasm, true);
+  assert.ok(!loadedStanc(runtimeWorker2));
+  assert.equal(runtimeWorker2.posted[0].wasm, true);
   const chains = await Promise.all([sample({ mir: "m", seed: 99 }),
                                     sample({ mir: "m", seed: 99 })]);
   assert.equal(chains.length, 2);
-  assert.equal(fresh().length, 3, "the second chain gets a new worker");
+  assert.equal(fresh().length, 3, "both chains reuse warmed sampling workers");
   assert.ok(!stancWorker.posted.some((m) => m.cmd === "run"),
-            "a chain with MIR does not take the compiler's worker");
+            "the compiler worker never runs sampling");
   const compiled = await compile({ code: "ok" });
   assert.equal(compiled.mir, "m");
   assert.equal(stancWorker.posted[stancWorker.posted.length - 1].cmd,
                "compile");
-  // preload() again neither loads a second compiler nor starts workers.
+  // preload() again neither loads a second compiler nor starts extra workers.
   await preload({ chains: 2 });
-  await preload({ chains: 3 });
   assert.equal(fresh().length, 3);
   assert.deepEqual(fresh().filter(loadedStanc), [stancWorker]);
-  // sample() with code compiles, so it goes to the compiler's worker too.
+  await preload({ chains: 3 });
+  assert.equal(fresh().length, 4);
+  assert.deepEqual(fresh().filter(loadedStanc), [stancWorker]);
+  // sample() with code compiles on stancWorker (or hits cache) and dispatches
+  // pure MIR to a sampling worker.
   const fromCode = await sample({ code: "parameters { real x; }", seed: 99 });
   assert.deepEqual(Array.from(fromCode.columns.x), [1.5]);
-  const lastRun = stancWorker.posted[stancWorker.posted.length - 1];
+  assert.equal(fromCode.ms.stanc, 12);
+  assert.equal(fromCode.ms.total, 12);
+  assert.ok(!stancWorker.posted.some((m) => m.cmd === "run"));
+  const lastRun = runtimeWorker1.posted.concat(runtimeWorker2.posted)
+      .filter((m) => m.cmd === "run").pop();
   assert.equal(lastRun.cmd, "run");
-  assert.equal(lastRun.stanc, true);
+  assert.equal(lastRun.mir, "m");
+  assert.equal(lastRun.stanc, undefined);
+  assert.equal(lastRun.code, undefined);
 
-  // A chain with MIR takes the compiler's worker only when every other
-  // worker is busy and the pool is full.
+  // Even when every sampling worker is busy and the pool is full, a new
+  // chain with MIR queues rather than taking the compiler worker.
   const s1 = new AbortController();
   const busy = [sample({ mir: "m", seed: 30, signal: s1.signal }),
-                sample({ mir: "m", seed: 31, signal: s1.signal })];
+                sample({ mir: "m", seed: 31, signal: s1.signal }),
+                sample({ mir: "m", seed: 32, signal: s1.signal })];
   for (const p of busy) p.catch(() => {});
   await tick();
-  assert.equal(holder(30) === stancWorker || holder(31) === stancWorker,
-               false);
-  const third = sample({ mir: "m", seed: 32, signal: s1.signal });
-  third.catch(() => {});
+  assert.equal(holder(30) === stancWorker || holder(31) === stancWorker ||
+               holder(32) === stancWorker, false);
+  const queuedMir = sample({ mir: "m", seed: 33, signal: s1.signal });
+  queuedMir.catch(() => {});
   await tick();
-  assert.equal(holder(32), stancWorker);
+  assert.equal(holder(33), undefined, "queued chain waits for sampling pool");
+  assert.ok(!stancWorker.posted.some((m) => m.cmd === "run"));
   s1.abort();
-  for (const p of [...busy, third]) await assert.rejects(p, isAbort);
-  assert.equal(fresh().length, 0);
+  for (const p of [...busy, queuedMir]) await assert.rejects(p, isAbort);
+  assert.equal(fresh().length, 1, "only compiler worker survives pool abort");
+  assert.equal(fresh()[0], stancWorker);
+  dispose();
 
-  // After the compiler's worker fails, a compile runs on a new worker.
+  // After the compiler's worker fails, a compile runs on a new compiler worker.
   await preload({ chains: 1 });
-  const loader = fresh()[0];
-  assert.ok(loadedStanc(loader));
+  const loader = fresh().find(loadedStanc);
+  assert.ok(loader);
   const pending = compile({ code: "never" });
   await tick();
   loader.fail("error");
@@ -510,6 +533,7 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   assert.ok(replacement && replacement !== loader);
   await preload({ chains: 1 });
   assert.deepEqual(fresh().filter(loadedStanc), [replacement]);
+  dispose();
 
   // dispose() rejects running and queued calls, terminates every worker
   // once, takes every listener off the signals, and the next call starts
@@ -570,12 +594,15 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.equal(live().length, 0);
   }
 
-  // Two preload() calls in one tick load the compiler in one worker.
+  // Two preload() calls in one tick load the compiler once on the dedicated
+  // compiler worker and warm `chains` sampling workers.
   const twice = created.length;
   await Promise.all([preload({ chains: 2 }), preload({ chains: 2 })]);
   const warmed = created.slice(twice).filter((w) => !w.terminated);
-  assert.equal(warmed.length, 2);
+  assert.equal(warmed.length, 3);
   assert.equal(warmed.filter(loadedStanc).length, 1);
+  assert.equal(stancPosts() - created.slice(0, twice).reduce(
+      (n, w) => n + w.posted.filter((m) => m.stanc === true).length, 0), 1);
   dispose();
 
   // A compiler that fails to load is loaded again by the next preload().
@@ -674,35 +701,39 @@ function counted(signal, n = { added: 0, removed: 0 }) {
                      "a failed run's worker keeps no model");
     dispose();
 
-    // So does a run whose code fails to compile: a successful run of code
-    // "keep-c" on the second worker, then a compile failure there, and
-    // keep-c has no worker of its own.
+    // A syntax error in sample({ code: "bad" }) happens on the compiler
+    // worker and preserves cached WASM models on sampling workers.
     {
       const [wc, wd] = await runOn({ code: "keep-a" }, { code: "keep-c" });
-      assert.ok(wc !== wd && live()[0] === wc && live().length === 2);
+      assert.ok(wc !== wd && wd !== undefined);
       assert.deepEqual(await runOn({ code: "keep-c" }), [wd],
-                       "a run of code goes to the worker that keeps it");
+                       "a repeat run of code hits compile and model caches");
       const held2 = sample({ mir: "m", seed: 98 });
       await tick();
       assert.equal(holder(98), wc);
       const before2 = postLog.length;
       await assert.rejects(sample({ code: "bad", seed: 1 }), /Syntax error/);
-      assert.equal(postLog[before2].worker, wd);
+      const duringBad = postLog.slice(before2);
+      assert.ok(duringBad.every((e) => e.msg.cmd === "compile"),
+                "syntax error must never dispatch to sampling workers");
       wc.reply();
       await held2;
-      assert.deepEqual(await runOn({ code: "keep-c" }), [wc],
-                       "a failed compile's worker keeps no model");
+      assert.deepEqual(await runOn({ code: "keep-c" }), [wd],
+                       "a syntax error must preserve cached WASM model");
+      // Cross-API reuse: sample({ mir }) hits the model cached by sample({ code }).
+      assert.deepEqual(await runOn({ mir: "keep-c" }), [wd],
+                       "sample({ mir }) reuses model built from sample({ code })");
       dispose();
     }
 
-    // When both workers keep the model, a run with MIR leaves the
-    // compiler's worker free, even though it comes first in the pool.
+    // Sampling workers never receive stanc: true, and the compiler worker
+    // never receives cmd: "run".
     await preload({ chains: 2 });
-    const [withStanc, without] = live();
-    assert.ok(loadedStanc(withStanc) && !loadedStanc(without));
+    const [compW, sampA, sampB] = live();
+    assert.ok(loadedStanc(compW) && !loadedStanc(sampA) && !loadedStanc(sampB));
     await runOn({ mir: "keep-a" }, { mir: "keep-a" });
-    assert.deepEqual(await runOn({ mir: "keep-a" }), [without]);
-    assert.deepEqual(await runOn({ mir: "keep-a" }), [without]);
+    assert.ok(!compW.posted.some((m) => m.cmd === "run"));
+    assert.ok(!loadedStanc(sampA) && !loadedStanc(sampB));
     dispose();
   }
 
@@ -839,20 +870,96 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.equal(n.added, n.removed);
   }
 
-  // modelOnly defaults to true and propagates explicit false.
+  // modelOnly defaults to true and propagates explicit false on compile;
+  // run messages carry pure MIR only.
   {
     await compile({ code: "ok" });
-    let last = postLog[postLog.length - 1].msg;
-    assert.equal(last.modelOnly, true);
+    let lastCompile = postLog.filter((e) => e.msg.cmd === "compile").pop().msg;
+    assert.equal(lastCompile.modelOnly, true);
     await compile({ code: "ok", modelOnly: false });
-    last = postLog[postLog.length - 1].msg;
-    assert.equal(last.modelOnly, false);
+    lastCompile = postLog.filter((e) => e.msg.cmd === "compile").pop().msg;
+    assert.equal(lastCompile.modelOnly, false);
     await sample({ code: "keep-m", seed: 99 });
-    last = postLog[postLog.length - 1].msg;
-    assert.equal(last.modelOnly, true);
+    lastCompile = postLog.filter((e) => e.msg.cmd === "compile").pop().msg;
+    assert.equal(lastCompile.modelOnly, true);
+    let lastRunMsg = postLog.filter((e) => e.msg.cmd === "run").pop().msg;
+    assert.equal(lastRunMsg.mir, "keep-m");
+    assert.equal(lastRunMsg.code, undefined);
+    assert.equal(lastRunMsg.stanc, undefined);
     await sample({ code: "keep-m", modelOnly: false, seed: 99 });
-    last = postLog[postLog.length - 1].msg;
-    assert.equal(last.modelOnly, false);
+    lastCompile = postLog.filter((e) => e.msg.cmd === "compile").pop().msg;
+    assert.equal(lastCompile.modelOnly, false);
+    dispose();
+  }
+
+  // Regression tests for decoupled compiler worker & compile cache:
+  // (b) Concurrent sample({ code }) compiles once on the compiler worker and
+  //     never loads stanc3 in sampling workers.
+  // (c) Repeat sample({ code }) hits the compile cache (ms.stanc === 0).
+  {
+    configure({ maxWorkers: 4 });
+    const startLog = postLog.length;
+    const fits = await Promise.all([1, 2, 3, 4].map((chainId) =>
+        sample({ code: "keep-dedup", data: { N: 1 }, seed: 99, chainId })));
+    assert.equal(fits.length, 4);
+    const during = postLog.slice(startLog);
+    const compiles = during.filter((e) => e.msg.cmd === "compile");
+    const runs = during.filter((e) => e.msg.cmd === "run");
+    assert.equal(compiles.length, 1, "concurrent sample({code}) compiles once");
+    assert.equal(runs.length, 4);
+    for (const r of runs) {
+      assert.equal(r.msg.mir, "keep-dedup");
+      assert.equal(r.msg.stanc, undefined);
+      assert.ok(r.worker !== compiles[0].worker);
+    }
+    const repeatLog = postLog.length;
+    const repeat = await sample({ code: "keep-dedup", data: { N: 1 },
+                                  seed: 99, chainId: 1 });
+    assert.equal(repeat.ms.stanc, 0, "repeat sample hits compile cache");
+    assert.equal(repeat.ms.lower, 0);
+    assert.equal(postLog.slice(repeatLog)
+                     .filter((e) => e.msg.cmd === "compile").length, 0);
+    dispose();
+    configure({ maxWorkers: null });
+  }
+
+  // Aborting one caller sharing an in-flight compile keeps it running for
+  // the other caller.
+  {
+    const ac1 = new AbortController();
+    const p1 = compile({ code: "keep-shared", signal: ac1.signal });
+    const p2 = compile({ code: "keep-shared" });
+    ac1.abort();
+    await assert.rejects(p1, isAbort);
+    assert.equal((await p2).mir, "keep-shared");
+    dispose();
+  }
+
+  // (e) Aborting a sampling chain without SharedArrayBuffer terminates only
+  //     the sampling worker and keeps the compiler worker alive.
+  {
+    const savedSAB = globalThis.SharedArrayBuffer;
+    globalThis.SharedArrayBuffer = undefined;
+    try {
+      await preload({ chains: 1 });
+      const compWorker = live().find(loadedStanc);
+      assert.ok(compWorker);
+      const ac = new AbortController();
+      const p = sample({ mir: "m", seed: 77, signal: ac.signal });
+      await tick();
+      const sampWorker = holder(77);
+      assert.ok(sampWorker && sampWorker !== compWorker);
+      ac.abort();
+      await assert.rejects(p, isAbort);
+      assert.equal(sampWorker.terminated, true);
+      assert.equal(compWorker.terminated, false,
+                   "non-SAB sampling abort must keep compiler worker alive");
+      // Compiler worker still serves requests without respawning.
+      assert.equal((await compile({ code: "ok" })).mir, "m");
+      assert.equal(compWorker.terminated, false);
+    } finally {
+      globalThis.SharedArrayBuffer = savedSAB;
+    }
     dispose();
   }
 
@@ -878,6 +985,24 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.equal(w.terminated, false);
     assert.equal(terminations, beforeTerms);
     dispose();
+  }
+
+  // Regression: with a warm compile cache, calling sample({ code }) followed
+  // immediately by dispose(reason) must reject with that reason and must not
+  // spawn a sampling worker after the cached compile resolves.
+  {
+    await compile({ code: "keep-warm-dispose" });
+    const why = new Error("disposed during warm sample");
+    const later = new Error("second dispose");
+    const beforeTerms = live().length;
+    const p = sample({ code: "keep-warm-dispose", seed: 99 });
+    dispose(why);
+    assert.equal(live().length, 0);
+    dispose(later);
+    await assert.rejects(p, (e) => e === why);
+    assert.equal(live().length, 0,
+                 "warm sample must not restart a sampling worker after dispose");
+    assert.ok(beforeTerms >= 1);
   }
 
   completed = true;

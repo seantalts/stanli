@@ -13,11 +13,10 @@
 
 namespace stanli {
 
-bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
-                              const mir::FunDef& f, int n_y,
-                              const std::vector<RhsArg>& args,
-                              bool values_only) {
-  const ir::FunMap& funs = *spec.funs();
+bool compile_callback_program(
+    RetainedCallback& spec, CallbackFamily family, const mir::FunDef& f,
+    const std::map<std::string, const mir::FunDef*>& funs, int n_y,
+    const std::vector<RhsArg>& args, bool values_only) {
   ir::LowerResult r;
   switch (family) {
     case CallbackFamily::Ode:

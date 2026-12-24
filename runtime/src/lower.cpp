@@ -52,6 +52,27 @@ bool has_recursive_functions(const mir::Program& p) {
   return false;
 }
 
+bool mir_has_propto(const mir::Program& p) {
+  bool found = false;
+  std::function<void(const mir::Expr&)> expr = [&](const mir::Expr& e) {
+    if (found) return;
+    if (e.fn_propto) {
+      found = true;
+      return;
+    }
+    for (const mir::Expr& arg : e.args) expr(arg);
+  };
+  std::function<void(const mir::Stmt&)> stmt = [&](const mir::Stmt& s) {
+    if (found) return;
+    mir::for_each_expr(s, expr);
+    for (const mir::Stmt& child : s.body) stmt(child);
+  };
+  for (const mir::Stmt& s : p.log_prob) stmt(s);
+  for (const mir::FunDef& f : p.fun_defs)
+    for (const mir::Stmt& s : f.body) stmt(s);
+  return found;
+}
+
 // The inverse parameter transforms. Nothing is interpreted here: the
 // section runs only when a caller actually supplies constrained starting
 // values, so a model nobody inits by name never pays for a bound expression
@@ -144,22 +165,21 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
              static_cast<int64_t>(mir_text.size()));
   Lowering lo(data, prep, dumper, "log_prob", WaRng(seed));
   lo.compile_options = options;
-  // Every model lowers directly from MIR to one StanLIR program per entry
-  // point (lower_direct.cpp); MirInterp runs only transformed data and the
-  // constrained inits.
+  // Every section lowers directly from MIR to StanLIR (transformed data,
+  // log_prob, write_array, and transform_inits).
   CompiledModel cm = lower_direct(lo, *prog, lo.compile_options);
+  cm.has_propto = mir_has_propto(*prog);
   for (const mir::OutputVar& out : prog->output_vars)
     if (!out.annotations.empty())
       cm.annotations.emplace_back(out.name, out.annotations);
   cm.transform_inits = transform_inits_of(
       cm, prog,
       std::make_shared<const std::map<std::string, DataMap::Entry>>(
-          std::move(lo.td.env())));
+          std::move(lo.td_env)));
   prep.plain("compile", "total", compile_time);
   prep.report();
   cm.execution_report = report_enabled;
   if (report_enabled) {
-    execution_trace.check();
     emit_diagnostic(execution_report(cm, &execution_trace));
   }
   return cm;

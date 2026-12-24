@@ -433,12 +433,12 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
 # On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
 # 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
 # add_diag and mul), and how fast they run depended on where the linker put
-# them. After a commit that changed none of them (#847), s2_sar ran the same
+# them. After a commit that changed none of them (#847), brms_sar ran the same
 # instructions per gradient 15% slower on an i9-13900K: the cycles that it
 # lost were in add_diag_fwd, add_diag_bwd and mul_fwd, and most of them were
 # cycles in which the front end delivered no uops. The flag brought it back.
-# Aligning to 64 bytes fixed s2_sar too, but slowed some of the smallest
-# models by 5% to 17%. Aligning every kernel file to 32 bytes left s2_sar
+# Aligning to 64 bytes fixed brms_sar too, but slowed some of the smallest
+# models by 5% to 17%. Aligning every kernel file to 32 bytes left brms_sar
 # 4% slow.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
    CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
@@ -1769,7 +1769,7 @@ set(STANLI_TESTS
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
-  test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_stanlir_eval test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
   test_novar_p2
   test_sum_accuracy
@@ -1779,10 +1779,10 @@ set(STANLI_TESTS
   test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling
-  test_ode_prog test_mir_program_conformance test_fixed_nvector
+  test_ode_prog test_stanlir_program_conformance test_fixed_nvector
   test_ode_adjoint_direct
   test_structured_checks
-  test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
+  test_stanlir_unary_ops test_stanlir_binary_ops test_stanlir_reduction_ops
   test_pass_dump
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse

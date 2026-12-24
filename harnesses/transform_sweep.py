@@ -145,8 +145,7 @@ def sweep_one(case, cs, tmp, build):
 
     # shape_mismatch here is the unconstrained-size check: a wrong
     # free-parameter count for corr_matrix vs cov_matrix lands exactly there.
-    worst, n_cmp, err = compare_points(exe, check, stan, data, ulp_distance,
-                                       run=run)
+    worst, n_cmp, err = compare_points(exe, check, stan, data, ulp_distance)
     if err:
         return (name,) + err
     if n_cmp == 0:

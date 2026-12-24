@@ -2,19 +2,15 @@
 // runtime/stdlib, Stan functions that stanc --stdlib compiled to portable
 // MIR, one program per file (tools/stdlib_emit/gen_stdlib_mir.py), each
 // decoded lazily the first time that a call names one of its functions. The
-// MIR
-// lowering (Lowerer::stdlib_call) and the MIR interpreter
-// (MirInterp::stdlib_call) inline a stdlib function where a model calls the
-// Stan function of the same name with arguments that one of its overloads
-// takes. runtime/stdlib/README.md says how the functions are written: their
-// intrinsics (any_empty, stanli_idx, fixed6, ldlt_d), their
+// MIR lowering (Lowerer::stdlib_call) inlines a stdlib function where a model
+// calls the Stan function of the same name with arguments that one of its
+// overloads takes. runtime/stdlib/README.md says how the functions are
+// written: their intrinsics (any_empty, stanli_idx, fixed6, ldlt_d), their
 // check helpers and @vjp.
 #ifndef STANLI_STDLIB_MIR_HPP
 #define STANLI_STDLIB_MIR_HPP
 
 #include <stanli/mir.hpp>
-
-#include <Eigen/Dense>
 
 #include <cstdint>
 #include <map>
@@ -66,10 +62,9 @@ bool stdlib_intrinsic(std::string_view name);
 //
 // A model's call of one stays a kernel call through the passes that match
 // density calls (pass_reroll_densities and the sums of density runs).
-// pass_inline_stdlib_densities then lowers every call from the parts below,
-// and MirInterp::stdlib_density_eval runs the same parts. A vectorized call
-// runs each check over every element, in argument order, before the terms,
-// as Stan Math does.
+// pass_inline_stdlib_densities then lowers every call from the parts below.
+// A vectorized call runs each check over every element, in argument order,
+// before the terms, as Stan Math does.
 //
 // The function's statements must come in this order, which the splitter in
 // stdlib_mir.cpp checks when it first decodes the density:
@@ -128,13 +123,6 @@ int stdlib_density_n_int(uint16_t opcode);
 // std::logic_error, naming it.
 const StdlibDensity* stdlib_density(uint16_t opcode);
 const StdlibDensity* stdlib_density(std::string_view name);
-// The terms of `d` for a propto call whose autodiff arguments are `active`
-// (bits over d's arguments), as the MIR interpreter runs them: each
-// additive term of the result that reads none of them becomes 0. These are
-// the terms that pass_inline_stdlib_densities drops (prune_additive_terms
-// with DropIfDisjoint). Built on first use for each mask.
-const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
-                                               uint32_t active);
 // The same for a @vectorize user density `f` (mir::propto_user_density):
 // the body that both the lowering and the MIR interpreter run for a propto
 // call of it. Only a body whose early returns all return a non-finite
@@ -148,10 +136,10 @@ std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
 std::vector<const StdlibDensity*> stdlib_densities();
 
 // ldlt_d(a): the diagonal D of Eigen's pivoted LDLT of the lower triangle
-// of a, the factorization that Stan Math's LDLT_factor and
-// check_pos_definite compute, in pivot order. Values only: a check reads it,
-// and it has no derivative. Both engines call this one function.
-Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a);
+// of a (n x n column-major), the factorization that Stan Math's LDLT_factor
+// and check_pos_definite compute, in pivot order. Values only: a check reads
+// it, and it has no derivative. Both engines call this one function.
+void stdlib_ldlt_d(const double* data, int64_t n, double* out);
 
 }  // namespace stanli
 

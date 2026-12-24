@@ -1,6 +1,4 @@
-format=stanli-portable-stancjs-v3
-stanli_src_repo=https://github.com/seantalts/stanli.git
-stanli_src_sha=136cc1da0fad900754217caf1f7f8010e6109908
+format=stanli-portable-stancjs-v4
 stanc3_src_repo=https://github.com/seantalts/stanc3.git
 stanc3_src_sha=05432940532f632a8e6a8c978d3327c197ab9bd7
 opam_switch=stanc3-552
@@ -8,7 +6,7 @@ ocaml_version=5.5.2
 ocaml_target=aarch64-apple-darwin25.6.0
 dune_version=3.24.2
 js_of_ocaml_version=6.4.1
-producer_inputs_sha256=c6973a0e358ad08848411a2642663275244be7fd2394f6ddbac4493c49314353
+producer_inputs_sha256=cfd74ea8c332d26d618f3927fefccc43414ebf855a854907442638abe6661384
 dune_profile=release
 dune_subst=1
-artifact_sha256=b69da42369e0da1920221643036877edc1e95038efcb58abf1a6c20d3fe0b02d
+artifact_sha256=5aa7d82ff96e687a76bf1d8491e2c6112d531eff67896cb4a0c975c8b2c6c798

@@ -84,8 +84,12 @@ EXPORTS
   stanli_thread_safe
   stanli_accelerated_kernels
   stanli_metric_opts_init
+  stanli_adapt_opts_init
+  stanli_adapt_opts_check
+  stanli_model_get_threading_info
   stanli_sample_check
   stanli_sample_multi_metric
+  stanli_sample_multi_stream
   stanli_resume_size
   stanli_sampler_column_name
   stanli_n_sampler_columns

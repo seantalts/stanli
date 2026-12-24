@@ -297,8 +297,8 @@ void test_tape_growth() {
 // A For loop whose yield swaps its two carried vectors of width w, so that
 // each trip must read both before it writes either. With constant bounds
 // and 3 trips the JIT unrolls the loop; with 1001 trips, or bounds from
-// the data, it emits a loop. A vector longer than the JIT holds in
-// registers makes the compile fail, and the runner interprets.
+// the data, it emits a loop. Short vectors swap in registers; longer ones
+// swap via h_copy_parallel and still compile and run natively.
 // lp = 3 * sum(a) + sum(b) after the trips, from a = theta * (1..w) and
 // b = 2 * a.
 std::unique_ptr<Model> swap_loop(int w, int trips, bool from_data) {
@@ -337,18 +337,7 @@ void test_permuted_yields() {
         const Grad want = gradient(*runner(*M), x);
         const double s = 0.75 * w * (w + 1) / 2.0;
         expect_true(what + " interpreter lp", same_bits(want.lp, 7.0 * s));
-        if (w <= 2) {
-          same_on_jit(what, *M, x);
-          continue;
-        }
-        const auto code = compile(*M, what);
-        expect_true(
-            what + " refuses: " + code->fallback(),
-            !code->compiled() &&
-                code->fallback().find("parallel yield") != std::string::npos);
-        auto rj = runner(*M);
-        rj->set_jit(code);
-        expect_true(what + " interpreted", same_grad(gradient(*rj, x), want));
+        same_on_jit(what, *M, x);
       }
 }
 
@@ -529,6 +518,727 @@ void test_special_fn_parity_and_rejections() {
   same_on_jit("lbeta aliased", *M_lbeta_alias, {2.5});
 }
 
+void prefill_frame(const Module& m, std::vector<double>& vals) {
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    if (op.n_out != 1) continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
+    if (op.kind == OpKind::Const &&
+        (size_t)op.aux + (size_t)len <= m.pool.size())
+      std::memcpy(vals.data() + off, m.pool.data() + op.aux,
+                  (size_t)len * sizeof(double));
+    else if (op.kind == OpKind::Arg &&
+             (size_t)op.aux + (size_t)len <= m.data_pool.size())
+      std::memcpy(vals.data() + off, m.data_pool.data() + op.aux,
+                  (size_t)len * sizeof(double));
+  }
+}
+
+// Helper: verify both interpreter and JIT throw the same exception message
+// (and leave frame.lp bit-identical when inspect_lp is true).
+void same_throw_on_jit(const std::string& what, const Model& M,
+                       const std::vector<double>& x,
+                       bool check_lp_on_throw = false) {
+  bool ithrew = false, jthrew = false;
+  std::string imsg, jmsg;
+  double ilp = 0.0, jlp = 0.0;
+  try {
+    auto ri = runner(M);
+    (void)ri->forward(x.data());
+  } catch (const std::exception& e) {
+    ithrew = true;
+    imsg = e.what();
+  }
+  const auto code = compile(M, what);
+  expect_true(what + " compiles: " + code->fallback(), code->compiled());
+  if (!code->compiled()) return;
+  expect_true(what + " runs forward natively", code->runs_native(M.ad.fwd_fn));
+  try {
+    auto rj = runner(M);
+    rj->set_jit(code);
+    (void)rj->forward(x.data());
+  } catch (const std::exception& e) {
+    jthrew = true;
+    jmsg = e.what();
+  }
+  expect_true(what + " both throw", ithrew && jthrew);
+  expect_true(what + " same error (" + imsg + " vs " + jmsg + ")",
+              imsg == jmsg);
+  if (check_lp_on_throw) {
+    // Run raw frame directly to compare frame.lp after exception.
+    auto run_raw = [&](const std::shared_ptr<const JitRunner>& jit,
+                       double* out_lp) {
+      SiteStorage storage(M.m);
+      EvalState eval;
+      IrFrame f;
+      std::vector<double> vals((size_t)M.m.n_vals, 0.0);
+      prefill_frame(M.m, vals);
+      f.vals = vals.data();
+      f.n_vals = M.m.n_vals;
+      storage.bind(M.m, f, eval);
+      JitRunner::bind_sites(M.m, f);
+      // Copy params into param storage slots.
+      const auto& fn = M.m.functions[M.ad.fwd_fn];
+      size_t pos = 0;
+      for (ValueId p : fn.params) {
+        const int64_t len = M.m.type(p).size();
+        const int64_t off = M.m.val_offset[p.v];
+        for (int64_t k = 0; k < len && pos < x.size(); ++k)
+          vals[(size_t)(off + k)] = x[pos++];
+      }
+      const int rc =
+          jit ? jit->run(M.m, M.ad.fwd_fn, f) : interpret(M.m, M.ad.fwd_fn, f);
+      expect_true(what + " raw rc != 0", rc != 0 && (bool)f.exception);
+      expect_true(
+          what + " active_chunk unwound",
+          !f.op_cache ||
+              static_cast<FrameOpCache*>(f.op_cache)->active_chunk == nullptr);
+      *out_lp = f.lp;
+    };
+    run_raw(nullptr, &ilp);
+    run_raw(code, &jlp);
+    expect_true(what + " same frame.lp on throw", same_value(ilp, jlp));
+  }
+}
+
+// OpKind::Select for L > 16 (broadcast & vector cond/arms, plus compensated
+// SelectRoute in reverse AD inside a loop).
+void test_select_wide() {
+  constexpr int N = 40;
+  auto M = make([&](Builder& b) {
+    const ValueId a = b.param(Type::vec(N));
+    const ValueId v = b.param(Type::vec(N));
+    const ValueId s = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    // Vector cond, vec/vec arms (L = 40 > 16).
+    const ValueId cvec = b.cmp(CmpOp::Gt, a, v);
+    const ValueId r1 = b.select(cvec, a, v);
+    // Vector cond, scalar/vec and vec/scalar arms.
+    const ValueId r2 = b.select(cvec, s, v);
+    const ValueId r3 = b.select(cvec, a, s);
+    // Scalar cond, vec/vec arms.
+    const ValueId csc = b.cmp(CmpOp::Gt, flag, b.constant(0.0));
+    const ValueId r4 = b.select(csc, r1, r2);
+    // Loop with >= 100 trips to trigger compensated SelectRoute on r4 / s.
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(120), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          const ValueId fiv = b.cast(CastOp::ToF64, iv);
+          const ValueId lc = b.cmp(
+              CmpOp::Gt, b.binary(BinaryOp::Mul, flag, fiv), b.constant(10.0));
+          const ValueId sel = b.select(lc, r4, r3);
+          const ValueId pick = b.select(lc, b.reduce(ReduceOp::Sum, sel), s);
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], pick)};
+        });
+    b.target_add(out[0]);
+  });
+  std::vector<double> x;
+  for (int i = 0; i < N; ++i) x.push_back(0.1 * (i - 20));
+  for (int i = 0; i < N; ++i) x.push_back(0.05 * (15 - i));
+  x.push_back(1.25);  // s
+  x.push_back(0.5);   // flag > 0
+  same_on_jit("select wide flag>0", *M, x);
+  x.back() = -0.5;
+  same_on_jit("select wide flag<0", *M, x);
+}
+
+// Multi-index (2D & 3D) Extract, Insert, AdjRead, AdjZero, AdjAccum(Index,
+// InsertPull) in both plain and compensated (in-loop) forms, plus OOB checks.
+void test_multi_index_ops() {
+  // 2D [4, 5] and 3D [2, 3, 4] extract & insert inside a 100-trip loop.
+  auto M = make([&](Builder& b) {
+    Type t3;
+    t3.rank = 3;
+    t3.dims = {2, 3, 4, 1};
+    const ValueId m2 = b.param(Type::mat(4, 5));
+    const ValueId a3 = b.param(t3);
+    const ValueId v = b.param(Type::scalar());
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(100), {m2, a3, b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          // 0-based indices cycling through valid extents.
+          const ValueId i0 = b.binary(BinaryOp::IMod, iv, b.constant_i32(4));
+          const ValueId i1 = b.binary(BinaryOp::IMod, iv, b.constant_i32(5));
+          const ValueId d0 = b.binary(BinaryOp::IMod, iv, b.constant_i32(2));
+          const ValueId d1 = b.binary(BinaryOp::IMod, iv, b.constant_i32(3));
+          const ValueId d2 = b.binary(BinaryOp::IMod, iv, b.constant_i32(4));
+          const ValueId e2 = b.extract(c[0], {i0, i1});
+          const ValueId e3 = b.extract(c[1], {d0, d1, d2});
+          const ValueId nv2 = b.binary(
+              BinaryOp::Add, b.binary(BinaryOp::Mul, e2, v), b.constant(0.1));
+          const ValueId nv3 =
+              b.binary(BinaryOp::Add, e3, b.binary(BinaryOp::Mul, v, e2));
+          const ValueId nm2 = b.insert(c[0], {i0, i1}, nv2);
+          const ValueId na3 = b.insert(c[1], {d0, d1, d2}, nv3);
+          const ValueId acc =
+              b.binary(BinaryOp::Add, c[2], b.binary(BinaryOp::Add, e2, e3));
+          return std::vector<ValueId>{nm2, na3, acc};
+        });
+    b.target_add(out[2]);
+    b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+    b.target_add(b.reduce(ReduceOp::Sum, out[1]));
+  });
+  std::vector<double> x;
+  for (int i = 0; i < 20; ++i) x.push_back(0.05 * (i + 1));
+  for (int i = 0; i < 24; ++i) x.push_back(-0.03 * (i + 1));
+  x.push_back(0.75);
+  same_on_jit("multi-index 2d/3d extract+insert", *M, x);
+
+  // OOB on 2nd dimension of 2D extract and 3rd dimension of 3D insert.
+  auto M_oob = make([&](Builder& b) {
+    const ValueId m2 = b.param(Type::mat(4, 5));
+    const ValueId bad_j = b.param(Type::scalar());
+    const ValueId e =
+        b.extract(m2, {b.constant_i32(2), b.cast(CastOp::ToI32, bad_j)});
+    b.target_add(e);
+  });
+  std::vector<double> xo(21, 1.0);
+  xo[20] = 6.0;
+  same_throw_on_jit("multi-index 2d oob", *M_oob, xo, true);
+}
+
+// Insert with vector index (scalar & vector v, with & without kInsertSaveOld),
+// Insert with kInsertRun | kInsertSaveOld in a loop, and OOB throws.
+void test_insert_vec_and_save_old() {
+  // Vector-index insert (both scalar v and vector v) inside a loop so AD sets
+  // kInsertSaveOld and runs InsertPull with vector indices!
+  auto M_vec = make([&](Builder& b) {
+    const ValueId base = b.param(Type::vec(12));
+    const ValueId vvec = b.param(Type::vec(4));
+    const ValueId vsc = b.param(Type::scalar());
+    const ValueId idx1 = b.constant_ivec({1, 4, 7, 10});
+    const ValueId idx2 = b.constant_ivec({0, 3, 6, 9});
+    const auto out = b.for_loop(b.constant_i32(1), b.constant_i32(5), {base},
+                                [&](ValueId, const std::vector<ValueId>& c) {
+                                  const ValueId t1 =
+                                      b.insert(c[0], {idx1}, vvec);
+                                  const ValueId t2 = b.insert(t1, {idx2}, vsc);
+                                  return std::vector<ValueId>{t2};
+                                });
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Square, out[0])));
+  });
+  std::vector<double> xv;
+  for (int i = 0; i < 12; ++i) xv.push_back(0.2 * (i + 1));
+  for (int i = 0; i < 4; ++i) xv.push_back(-0.3 * (i + 1));
+  xv.push_back(1.5);
+  same_on_jit("insert vec-idx with save_old", *M_vec, xv);
+
+  // kInsertRun with kInsertSaveOld inside a loop (writing a 4-element run at
+  // shifting starts) + reverse AD InsertPull.
+  auto M_run = make([&](Builder& b) {
+    const ValueId base = b.param(Type::vec(20));
+    const ValueId chunk = b.param(Type::vec(4));
+    const auto out =
+        b.for_loop(b.constant_i32(0), b.constant_i32(9), {base},
+                   [&](ValueId iv, const std::vector<ValueId>& c) {
+                     const ValueId scaled = b.binary(BinaryOp::Mul, chunk,
+                                                     b.cast(CastOp::ToF64, iv));
+                     const ValueId next = b.insert_run(c[0], iv, scaled);
+                     return std::vector<ValueId>{next};
+                   });
+    b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Square, out[0])));
+  });
+  std::vector<double> xr;
+  for (int i = 0; i < 20; ++i) xr.push_back(0.1 * (i + 1));
+  for (int i = 0; i < 4; ++i) xr.push_back(0.25 * (i + 1));
+  same_on_jit("insert run with save_old", *M_run, xr);
+
+  // OOB vector index insert.
+  auto M_oob = make([&](Builder& b) {
+    const ValueId base = b.param(Type::vec(6));
+    const ValueId vvec = b.param(Type::vec(2));
+    const ValueId idx = b.constant_ivec({2, 9});
+    const ValueId r = b.insert(base, {idx}, vvec);
+    b.target_add(b.reduce(ReduceOp::Sum, r));
+  });
+  same_throw_on_jit("insert vec-idx oob", *M_oob, {1, 2, 3, 4, 5, 6, 7, 8},
+                    true);
+}
+
+// OpKind::ScatterAdd (ascending & descending, scalar & vector v) and
+// AdjAccum(GatherFrom) in both plain and compensated (in-loop) forms.
+void test_scatter_add_and_gather_from() {
+  for (bool desc : {false, true}) {
+    auto M = make([&](Builder& b) {
+      const ValueId base = b.param(Type::vec(10));
+      const ValueId vvec = b.param(Type::vec(6));
+      const ValueId vsc = b.param(Type::scalar());
+      const ValueId idx = b.constant_ivec({2, 0, 2, 6, 9, 2});
+      const auto out = b.for_loop(
+          b.constant_i32(1), b.constant_i32(120), {base},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            const ValueId s1 = b.scatter_add(c[0], idx, vvec);
+            if (desc) {
+              const OpId oi = b.module().region(b.current_region()).ops.back();
+              b.module().or_op_law(oi, kDescending);
+            }
+            const ValueId s2 = b.scatter_add(s1, idx, vsc);
+            if (desc) {
+              const OpId oi = b.module().region(b.current_region()).ops.back();
+              b.module().or_op_law(oi, kDescending);
+            }
+            return std::vector<ValueId>{s2};
+          });
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Square, out[0])));
+    });
+    std::vector<double> x;
+    for (int i = 0; i < 10; ++i) x.push_back(0.05 * (i + 1));
+    for (int i = 0; i < 6; ++i) x.push_back(-0.02 * (i + 1));
+    x.push_back(0.01);
+    same_on_jit(desc ? "scatter_add desc" : "scatter_add asc", *M, x);
+  }
+
+  // OOB index in ScatterAdd.
+  auto M_oob = make([&](Builder& b) {
+    const ValueId base = b.param(Type::vec(4));
+    const ValueId v = b.param(Type::vec(2));
+    const ValueId r = b.scatter_add(base, b.constant_ivec({1, 5}), v);
+    b.target_add(b.reduce(ReduceOp::Sum, r));
+  });
+  same_throw_on_jit("scatter_add oob", *M_oob, {1, 2, 3, 4, 5, 6}, true);
+}
+
+// Compensated AD variants: BinaryRule (Div, Pow, wide Add n=40), aliased Fma
+// (fma(x, x, y)), Lp, and DensityBackward inside a loop.
+void test_compensated_ad_variants() {
+  constexpr int N = 40;
+  auto M = make([&](Builder& b) {
+    const ValueId a = b.param(Type::vec(N));
+    const ValueId p = b.param(Type::scalar());
+    const ValueId q = b.param(Type::scalar());
+    const ValueId y_obs = b.constant_vec({0.3, -1.1, 2.0});
+    const ValueId mu = b.param(Type::vec(3));
+    const ValueId ls = b.param(Type::scalar());
+    const ValueId sig = b.unary(UnaryOp::Exp, ls);
+    // Build skew_normal_lcdf site for DensityBackward inside a loop.
+    KernelSite ds;
+    const bool ok = bind_kernel_site(OP_SKEW_NORMAL_LCDF,
+                                     DensityMode{0x6, false, false}.byte(),
+                                     {3, 3, 1, 1}, 1, {}, nullptr, &ds);
+    expect_true("skew_normal_lcdf site binds", ok);
+    ds.adjoint_mask = 0x6;
+    const uint32_t dsite = b.add_site(std::move(ds));
+    const ValueId alpha = b.constant(0.5);
+
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(160), {b.constant(0.0)},
+        [&](ValueId iv, const std::vector<ValueId>& c) {
+          const ValueId fiv = b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, iv),
+                                       b.constant(0.005));
+          // Wide BinaryRule Add (n = 40 > 16)
+          const ValueId wide =
+              b.binary(BinaryOp::Add, a, b.broadcast(fiv, Type::vec(N)));
+          const ValueId wsum = b.reduce(ReduceOp::Sum, wide);
+          // Non-Add/Sub/Mul BinaryRule: Div & Pow
+          const ValueId dv = b.binary(BinaryOp::Div, p, q);
+          const ValueId pw = b.binary(BinaryOp::Pow, q, p);
+          // Aliased FMA: fma(p, p, q) -> hits h_adj_fma_fold_alias
+          const ValueId fm = b.fma(p, p, q);
+          // DensityBackward (kCompensated inside 160-trip loop)
+          const ValueId lp_d = b.call_kernel(dsite, {y_obs, mu, sig, alpha},
+                                             {Type::scalar()})[0];
+          // TargetAdd inside loop (triggers compensated AdjAccum::Lp)
+          b.target_add(lp_d);
+          const ValueId term = b.binary(
+              BinaryOp::Add,
+              b.binary(BinaryOp::Add, wsum, b.binary(BinaryOp::Add, dv, pw)),
+              fm);
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], term)};
+        });
+    b.target_add(out[0]);
+  });
+  std::vector<double> x;
+  for (int i = 0; i < N; ++i) x.push_back(0.02 * (i + 1));
+  x.push_back(1.2);   // p
+  x.push_back(2.3);   // q
+  x.push_back(0.9);   // mu[0]
+  x.push_back(-0.4);  // mu[1]
+  x.push_back(1.3);   // mu[2]
+  x.push_back(0.4);   // ls
+  same_on_jit("compensated ad variants", *M, x);
+}
+
+// Non-block kForChunkReduce loop (body contains a CallKernel so plan_block_loop
+// refuses, forcing lower_chunk_for): tests 64-lane chunking + tail, mid-chunk
+// Reject unwind, AND a throwing C++ kernel inside the chunk loop (exercising
+// stanli_ir_call error return + in-frame h_chunk_unwind without reading an
+// expired stack alloca_ buffer).
+void test_nonblock_chunk_reduce() {
+  static auto scale_fwd =
+      +[](KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0] * 1.5; };
+  static auto throw_on_neg_fwd = +[](KernelCtx& ctx) {
+    if (ctx.in[0].data[0] < 0.0)
+      throw std::domain_error("kernel threw mid-chunk");
+    ctx.out.data[0] = ctx.in[0].data[0] * 1.5;
+  };
+  static auto scale_bwd = +[](KernelCtx& ctx) {
+    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj * 1.5;
+  };
+  auto make_chunk_model = [&](bool reject_mid_chunk, bool kernel_throws) {
+    auto M = std::make_unique<Model>();
+    Builder b(M->m);
+    M->lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId arr = b.param(Type::vec(150));
+    KernelSite s;
+    s.n_in = 1;
+    s.forward = kernel_throws ? throw_on_neg_fwd : scale_fwd;
+    s.backward = scale_bwd;
+    s.may_throw = kernel_throws;
+    s.in_len[0] = 1;
+    s.out_len = 1;
+    const uint32_t sid = b.add_site(std::move(s));
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(149), {},
+        [&](ValueId iv, const std::vector<ValueId>&) {
+          const ValueId v = b.extract(arr, {iv});
+          if (reject_mid_chunk) {
+            const ValueId is79 = b.cmp(CmpOp::Eq, iv, b.constant_i32(79));
+            b.if_else(
+                is79,
+                [&]() {
+                  b.reject("mid-chunk reject");
+                  return std::vector<ValueId>{};
+                },
+                [&]() { return std::vector<ValueId>{}; });
+          }
+          const ValueId sc = b.call_kernel(sid, {v}, {Type::scalar()})[0];
+          b.target_add(sc);
+          return std::vector<ValueId>{};
+        });
+    const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
+    M->m.or_op_law(for_oi, kForBlock | kForChunkReduce);
+    M->ad = build_reverse_ad(M->m, M->lp);
+    lower_to_core(M->m);
+    // Ensure the forward loop keeps kForBlock | kForChunkReduce
+    // (plan_block_loop refuses the CallKernel body, exercising non-block
+    // lower_chunk_for).
+    for (OpId oi : M->m.region(M->m.functions[M->ad.fwd_fn].body).ops)
+      if (M->m.op(oi).kind == OpKind::For)
+        M->m.or_op_law(oi, kForBlock | kForChunkReduce);
+    return M;
+  };
+
+  std::vector<double> x(150, 0.0);
+  // Put cancellation values in chunk 0 (1e16, 1.0, -1e16) and chunk 1 (1e16,
+  // 2.0, -1e16) plus tail values so chunk reduction differs from naive sum.
+  x[0] = 1e16;
+  x[1] = 1.0;
+  x[2] = -1e16;
+  x[64] = 1e16;
+  x[65] = 2.0;
+  x[66] = -1e16;
+  for (int i = 128; i < 150; ++i) x[(size_t)i] = 0.25;
+
+  auto M_ok = make_chunk_model(false, false);
+  same_on_jit("non-block chunk_reduce normal", *M_ok, x);
+
+  auto M_err = make_chunk_model(true, false);
+  same_throw_on_jit("non-block chunk_reduce mid-chunk reject", *M_err, x, true);
+
+  // Trigger a C++ exception inside a kernel on trip 79 (mid chunk 1, after
+  // chunk 0 committed and chunk 1 recorded positive values on trips 64..78).
+  std::vector<double> x_kerr(150, 0.5);
+  x_kerr[0] = 1e16;
+  x_kerr[1] = 1.0;
+  x_kerr[2] = 0.5;
+  x_kerr[79] = -1.0;
+  auto M_kerr = make_chunk_model(false, true);
+  same_throw_on_jit("non-block chunk_reduce mid-chunk kernel throw", *M_kerr,
+                    x_kerr, true);
+}
+
+// While loop carrying two wide (L = 40 > 16) vectors swapped each trip,
+// exercising h_copy_parallel on While yields and reverse AD.
+void test_while_parallel_yield_wide() {
+  constexpr int W = 40;
+  auto M = make([&](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    std::vector<double> ramp((size_t)W);
+    for (int k = 0; k < W; ++k) ramp[(size_t)k] = (k + 1) * 0.1;
+    const ValueId a0 = b.binary(BinaryOp::Mul, b.broadcast(th, Type::vec(W)),
+                                b.constant_vec(ramp));
+    const ValueId b0 = b.binary(BinaryOp::Mul, a0, b.constant(2.0));
+    const auto out = b.while_loop(
+        {b.constant_i32(0), a0, b0},
+        [&](const std::vector<ValueId>& c) {
+          return std::make_pair(b.cmp(CmpOp::Lt, c[0], b.constant_i32(5)),
+                                std::vector<ValueId>{c[0], c[2], c[1]});
+        },
+        [&](const std::vector<ValueId>& f) {
+          const ValueId ni = b.binary(BinaryOp::Add, f[0], b.constant_i32(1));
+          return std::vector<ValueId>{ni, f[1], f[2]};
+        });
+    b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, out[1]),
+                          b.constant(3.0)));
+    b.target_add(b.reduce(ReduceOp::Sum, out[2]));
+  });
+  same_on_jit("while parallel yield w=40", *M, {0.75});
+}
+
+// OpKind::Rng in a WriteArray function, and non-fill-once OpKind::Arg inside a
+// loop.
+void test_rng_and_non_fill_once_arg() {
+  // 1. OpKind::Rng via a deterministic kernel site.
+  static auto det_rng =
+      +[](KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0] * 2.0 + 0.5; };
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId p = b.param(Type::scalar(), false, false);
+    KernelSite s;
+    s.n_in = 1;
+    s.forward = det_rng;
+    s.may_throw = false;
+    s.in_len[0] = 1;
+    s.out_len = 1;
+    const uint32_t sid = b.add_site(std::move(s));
+    const ValueId draw = b.rng(sid, {p}, {Type::scalar()})[0];
+    b.set_results({draw});
+    lower_to_core(m);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, "rng_op");
+    expect_true("rng compiles: " + code->fallback(), code->compiled());
+    if (code->compiled()) {
+      expect_true("rng runs natively", code->runs_native(fn));
+      auto run_fn = [&](const std::shared_ptr<const JitRunner>& jit) {
+        SiteStorage storage(m);
+        EvalState eval;
+        IrFrame f;
+        std::vector<double> vals((size_t)m.n_vals, 0.0);
+        prefill_frame(m, vals);
+        f.vals = vals.data();
+        f.n_vals = m.n_vals;
+        storage.bind(m, f, eval);
+        JitRunner::bind_sites(m, f);
+        vals[(size_t)m.val_offset[p.v]] = 3.25;
+        const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+        expect_true("rng rc == 0", rc == 0);
+        return vals[(size_t)m.val_offset[draw.v]];
+      };
+      const double want = run_fn(nullptr);
+      const double got = run_fn(code);
+      expect_true("rng exact value",
+                  same_bits(want, 7.0) && same_bits(got, want));
+    }
+  }
+
+  // 2. Non-fill-once OpKind::Arg inside a For loop (also exercising Data).
+  {
+    Module m;
+    Builder b(m);
+    m.data_pool = {2.5, 4.5};
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::scalar());
+    const auto out =
+        b.for_loop(b.constant_i32(1), b.constant_i32(4), {b.constant(0.0)},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     // Emit a nested OpKind::Arg referencing data_pool[1] (aux
+                     // = 1).
+                     const ValueId d =
+                         b.emit1(OpKind::Arg, 0, {}, Type::scalar(), /*aux=*/1);
+                     return std::vector<ValueId>{b.binary(
+                         BinaryOp::Add, c[0], b.binary(BinaryOp::Mul, p, d))};
+                   });
+    b.target_add(out[0]);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, "non_fill_once_arg");
+    expect_true("non_fill_once_arg compiles: " + code->fallback(),
+                code->compiled());
+    if (code->compiled()) {
+      expect_true("non_fill_once_arg runs natively", code->runs_native(fn));
+      auto run_fn = [&](const std::shared_ptr<const JitRunner>& jit) {
+        SiteStorage storage(m);
+        EvalState eval;
+        IrFrame f;
+        std::vector<double> vals((size_t)m.n_vals, 0.0);
+        prefill_frame(m, vals);
+        f.vals = vals.data();
+        f.n_vals = m.n_vals;
+        storage.bind(m, f, eval);
+        JitRunner::bind_sites(m, f);
+        vals[(size_t)m.val_offset[p.v]] = 2.0;
+        const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+        expect_true("non_fill_once_arg rc == 0", rc == 0);
+        return f.lp;
+      };
+      const double want = run_fn(nullptr);
+      const double got = run_fn(code);
+      expect_true("non_fill_once_arg exact lp",
+                  same_bits(want, 36.0) && same_bits(got, want));
+    }
+  }
+}
+
+// Cold Print, Reject, FatalError, CheckIndex, Cast::ToI32 overflow,
+// kAdjZeroRange, and explicit TapePushBit/Trip + underflow.
+void test_cold_messages_and_errors() {
+  // 1. Print with print_sink parity.
+  {
+    auto M = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      b.print("val=", {p});
+      b.target_add(p);
+    });
+    const auto code = compile(*M, "print_msg");
+    expect_true("print compiles: " + code->fallback(), code->compiled());
+    if (code->compiled()) {
+      auto run_print = [&](const std::shared_ptr<const JitRunner>& jit) {
+        SiteStorage storage(M->m);
+        EvalState eval;
+        IrFrame f;
+        std::string sink;
+        std::vector<double> vals((size_t)M->m.n_vals, 0.0);
+        prefill_frame(M->m, vals);
+        f.vals = vals.data();
+        f.n_vals = M->m.n_vals;
+        f.print_sink = &sink;
+        storage.bind(M->m, f, eval);
+        JitRunner::bind_sites(M->m, f);
+        vals[(size_t)
+                 M->m.val_offset[M->m.functions[M->ad.fwd_fn].params[0].v]] =
+            3.5;
+        const int rc = jit ? jit->run(M->m, M->ad.fwd_fn, f)
+                           : interpret(M->m, M->ad.fwd_fn, f);
+        expect_true("print rc == 0", rc == 0);
+        return sink;
+      };
+      const std::string want = run_print(nullptr);
+      const std::string got = run_print(code);
+      expect_true("print sink matches (" + got + ")",
+                  !want.empty() && got == want);
+    }
+  }
+
+  // 2. Reject and FatalError after target_add (check exact message & frame.lp).
+  {
+    auto M_rej = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      b.target_add(b.binary(BinaryOp::Mul, p, b.constant(2.0)));
+      b.reject("bad param ", {p});
+    });
+    same_throw_on_jit("cold reject", *M_rej, {1.5}, true);
+
+    auto M_fat = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      b.target_add(b.binary(BinaryOp::Mul, p, b.constant(3.0)));
+      b.fatal_error("fatal param ", {p});
+    });
+    same_throw_on_jit("cold fatal_error", *M_fat, {2.5}, true);
+  }
+
+  // 3. CheckIndex (with label) and CastOp::ToI32 out-of-range throws.
+  {
+    auto M_chk = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      b.target_add(p);
+      const ValueId i = b.cast(CastOp::ToI32, p);
+      (void)b.check_index(i, 5, "vector[uni] indexing");
+    });
+    same_throw_on_jit("check_index labeled oob", *M_chk, {6.0}, true);
+    same_throw_on_jit("cast_to_i32 overflow", *M_chk, {1e20}, true);
+  }
+
+  // 4. Explicit TapePushBit/TapePopBit, TapePushTrip/TapePopTrip, and
+  // kAdjZeroRange (normal & OOB throw).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    const ValueId x = b.param(Type::vec(6));
+    const ValueId lo = b.param(Type::scalar(), false, false);
+    const ValueId hi = b.param(Type::scalar(), false, false);
+    // Push a bit and a trip, then pop them back.
+    b.emit(OpKind::TapePushBit, 0, {b.constant_i32(1)}, {});
+    b.emit(OpKind::TapePushTrip, 0, {b.constant_i32(7)}, {});
+    const ValueId bit =
+        b.emit1(OpKind::TapePopBit, 0, {}, Type::scalar(Elem::I32));
+    const ValueId trip =
+        b.emit1(OpKind::TapePopTrip, 0, {}, Type::scalar(Elem::I32));
+    // Seed x adjoint, zero [lo..hi], read back via AdjRead.
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
+           {x, b.constant_vec({1, 2, 3, 4, 5, 6})}, {});
+    b.emit(OpKind::AdjZero, 0,
+           {x, b.cast(CastOp::ToI32, lo), b.cast(CastOp::ToI32, hi)}, {}, 0,
+           kAdjZeroRange);
+    const ValueId r = b.emit1(OpKind::AdjRead, 0, {x}, Type::vec(6));
+    b.target_add(b.binary(BinaryOp::Add, b.reduce(ReduceOp::Sum, r),
+                          b.binary(BinaryOp::Add, b.cast(CastOp::ToF64, bit),
+                                   b.cast(CastOp::ToF64, trip))));
+    // Build adjoint cell for x manually.
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[x.v] = 0;
+    m.functions[fn].adj_cell_offset = {0};
+    m.functions[fn].n_adj_cells = 1;
+    m.functions[fn].n_adj = 6;
+    lower_to_core(m);
+    layout_values(m);
+
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, "tape_and_adj_range");
+    expect_true("tape_and_adj_range compiles: " + code->fallback(),
+                code->compiled());
+    if (code->compiled()) {
+      expect_true("tape_and_adj_range runs natively", code->runs_native(fn));
+      auto run_case = [&](double lo_v, double hi_v, bool expect_err) {
+        auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                           double* out_lp, std::string* err) {
+          SiteStorage storage(m);
+          EvalState eval;
+          IrFrame f;
+          std::vector<double> vals((size_t)m.n_vals, 0.0);
+          prefill_frame(m, vals);
+          std::vector<double> adj(6, 0.0);
+          f.vals = vals.data();
+          f.n_vals = m.n_vals;
+          f.adj = adj.data();
+          f.n_adj = 6;
+          storage.bind(m, f, eval);
+          JitRunner::bind_sites(m, f);
+          vals[(size_t)m.val_offset[lo.v]] = lo_v;
+          vals[(size_t)m.val_offset[hi.v]] = hi_v;
+          const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+          *out_lp = f.lp;
+          if (rc != 0 && f.exception) {
+            try {
+              std::rethrow_exception(f.exception);
+            } catch (const std::exception& ex) {
+              *err = ex.what();
+            }
+          }
+          return rc;
+        };
+        double ilp = 0, jlp = 0;
+        std::string ierr, jerr;
+        const int irc = run_one(nullptr, &ilp, &ierr);
+        const int jrc = run_one(code, &jlp, &jerr);
+        if (expect_err) {
+          expect_true("adj_range oob both fail", irc != 0 && jrc != 0);
+          expect_true("adj_range oob same msg", ierr == jerr);
+        } else {
+          expect_true("adj_range ok", irc == 0 && jrc == 0);
+          expect_true("adj_range same lp", same_bits(ilp, jlp));
+        }
+      };
+      run_case(2.0, 4.0, false);  // zeroes indices 2..4 -> sum = 1+5+6+1+7 = 20
+      run_case(5.0, 2.0, false);  // empty range -> sum = 21+1+7 = 29
+      run_case(2.0, 8.0, true);   // hi > 6 -> throws out_of_range
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -545,6 +1255,15 @@ int main() {
       {"pow_pullback_edges", test_pow_pullback_edges},
       {"special_fn_parity_and_rejections",
        test_special_fn_parity_and_rejections},
+      {"select_wide", test_select_wide},
+      {"multi_index_ops", test_multi_index_ops},
+      {"insert_vec_and_save_old", test_insert_vec_and_save_old},
+      {"scatter_add_and_gather_from", test_scatter_add_and_gather_from},
+      {"compensated_ad_variants", test_compensated_ad_variants},
+      {"nonblock_chunk_reduce", test_nonblock_chunk_reduce},
+      {"while_parallel_yield_wide", test_while_parallel_yield_wide},
+      {"rng_and_non_fill_once_arg", test_rng_and_non_fill_once_arg},
+      {"cold_messages_and_errors", test_cold_messages_and_errors},
   };
   for (const auto& c : cases) {
     const int before = failures;

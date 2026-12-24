@@ -29,11 +29,13 @@ def run_with(cpu, taskset):
     done = subprocess.CompletedProcess([], 0, "", "")
     which = mock.patch.object(check_jit_bits.shutil, "which",
                               return_value=taskset)
-    with which, mock.patch.object(check_jit_bits.subprocess, "run",
+    with which, mock.patch.object(check_jit_bits.check_status.subprocess, "run",
                                   return_value=done) as run:
-        got = check_jit_bits.run("stanli_check", Case(), "d.json",
-                                 {"STANLI_JIT_FORCE": "1"}, "default", cpu)
+        got, status = check_jit_bits.run(
+            "stanli_check", Case(), "d.json",
+            {"STANLI_JIT_FORCE": "1"}, "default", cpu)
     assert got is done
+    assert status.compile is None
     (argv,), kwargs = run.call_args
     return argv, kwargs
 
@@ -42,19 +44,23 @@ class Pinning(unittest.TestCase):
     BASE = ["stanli_check", "m.stan", "d.json", "--points",
             check_jit_bits.POINTS, "--wa-values"]
 
+    def _assert_argv(self, got, prefix=()):
+        self.assertEqual(got[:-2], list(prefix) + self.BASE)
+        self.assertEqual(got[-2], "--status-json")
+
     def test_a_cpu_runs_under_taskset(self):
         argv, kwargs = run_with(3, "/usr/bin/taskset")
-        self.assertEqual(argv, ["/usr/bin/taskset", "-c", "3"] + self.BASE)
+        self._assert_argv(argv, ["/usr/bin/taskset", "-c", "3"])
         self.assertNotIn("preexec_fn", kwargs)
 
     def test_no_cpu_runs_unpinned(self):
         argv, kwargs = run_with(None, "/usr/bin/taskset")
-        self.assertEqual(argv, self.BASE)
+        self._assert_argv(argv)
         self.assertNotIn("preexec_fn", kwargs)
 
     def test_no_taskset_runs_unpinned(self):
         argv, kwargs = run_with(0, None)
-        self.assertEqual(argv, self.BASE)
+        self._assert_argv(argv)
         self.assertNotIn("preexec_fn", kwargs)
 
     def test_the_environment_still_reaches_the_run(self):

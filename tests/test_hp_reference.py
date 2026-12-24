@@ -614,8 +614,8 @@ class Report(unittest.TestCase):
         self.assertEqual(row["validity"], "valid")
 
     def test_excluded_point_is_not_scored(self):
-        r = self.result("s2_com_poisson", [(1e-16, 1e-16), (0.9, 0.9)])
-        row = self.report.summarize({"s2_com_poisson": r})["s2_com_poisson"]
+        r = self.result("brms_com_poisson", [(1e-16, 1e-16), (0.9, 0.9)])
+        row = self.report.summarize({"brms_com_poisson": r})["brms_com_poisson"]
         self.assertEqual(row["default", "grad"], 1e-16)
         self.assertEqual(row["default", "lp"], 0.9)
         self.assertEqual(row["validity"], "gate_fail")
@@ -923,6 +923,70 @@ class HpOracleFixes(unittest.TestCase):
                 ledger_accuracy.write_true_values(args, {}, td_path)
 
             self.assertEqual(len(calls), 3)
+
+
+class PortableMirWire(unittest.TestCase):
+    def test_promotion_tag_is_rejected_on_decode(self):
+        import portable_mir_wire as wire
+
+        real = wire.UnsizedView(0, "Real")
+        promo = wire.Expr(
+            kind="Promotion",
+            unsized=real,
+            data_only=True,
+            promoted=False,
+            raw="",
+            args=[],
+        )
+        prog = wire.Program(
+            input_vars=[],
+            prepare_data=[],
+            log_prob=[wire.Stmt(kind="TargetPE", target=promo)],
+            generate_quantities=[],
+            transformed_parameters_begin=0,
+            generated_quantities_begin=0,
+            fun_defs=[],
+            output_vars=[],
+            transform_inits=[],
+            tuple_leaves=[],
+        )
+        encoded = wire.encode_program(prog)
+        with self.assertRaisesRegex(ValueError, r"expression tag 5 \(Promotion\)"):
+            wire.decode_program(encoded)
+
+    def test_v5_round_trip_omits_function_annotations(self):
+        import portable_mir_wire as wire
+
+        real = wire.UnsizedView(0, "Real")
+        fn = wire.FunDef(
+            name="f",
+            arg_names=["x"],
+            arg_views=[real],
+            arg_data_only=[False],
+            results=[real],
+            body=[wire.Stmt(kind="Return", values=[wire.Expr(kind="Var", unsized=real, data_only=False, promoted=False, raw="", name="x")])],
+            annotations=[wire.FunAnnotation("vjp", ["f_vjp"])],
+        )
+        prog = wire.Program(
+            input_vars=[],
+            prepare_data=[],
+            log_prob=[],
+            generate_quantities=[],
+            transformed_parameters_begin=0,
+            generated_quantities_begin=0,
+            fun_defs=[fn],
+            output_vars=[],
+            transform_inits=[],
+            tuple_leaves=[],
+        )
+        v6 = wire.encode_program(prog, version=6)
+        self.assertTrue(v6.startswith(wire.MAGIC_V6))
+        self.assertEqual(wire.decode_program(v6), prog)
+
+        v5 = wire.encode_program(prog, version=5)
+        self.assertTrue(v5.startswith(wire.MAGIC_V5))
+        decoded_v5 = wire.decode_program(v5)
+        self.assertEqual(decoded_v5.fun_defs[0].annotations, [])
 
 
 if __name__ == "__main__":

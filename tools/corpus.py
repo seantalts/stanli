@@ -19,7 +19,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
-from check_status import parse_status  # noqa: E402
+import check_status  # noqa: E402
 from numerical_gates import NOTES  # noqa: E402
 from verify_refs import REFS_PATH, default_check_bin, load_refs  # noqa: E402
 
@@ -57,22 +57,27 @@ def main():
             # Same point walk as verify_sample/ref_driver: a model can be
             # legitimately out of support at one probe point (dogs_log's
             # uniform priors reject point 0) and fine at the next.
-            for point in ("0", "1", "2"):
-                out = subprocess.run(
-                    [str(CHECK), str(stan), str(dj), "--point", point],
-                    capture_output=True,
-                    text=True, timeout=120, cwd=REPO).stdout
-                status_fields = parse_status(out)
-                if status_fields[:1] == ["OK"]:
+            status, msg = "CRASH", ""
+            for point in (0, 1, 2):
+                proc, rec = check_status.run_check(
+                    [str(CHECK), str(stan), str(dj), "--point", str(point)],
+                    timeout=120, cwd=REPO)
+                if rec.compile and rec.compile.get("ok") is False:
+                    status, msg = "COMPILE_FAIL", rec.compile.get("message", "")
                     break
+                pt = rec.points.get(point)
+                if pt and pt.get("ok") is True:
+                    status, msg = "OK", ""
+                    break
+                if pt and pt.get("ok") is False:
+                    status, msg = "EVAL_FAIL", pt.get("message", "")
+                else:
+                    status, msg = "CRASH", (proc.stderr or proc.stdout).strip()
         except subprocess.TimeoutExpired:
-            out = "EVAL_FAIL timeout"
-            status_fields = ["EVAL_FAIL", "timeout"]
-        if status_fields[:1] == ["OK"]:
+            status, msg = "EVAL_FAIL", "timeout"
+        if status == "OK":
             results[model] = ("OK", "")
         else:
-            status = status_fields[0] if status_fields else "CRASH"
-            msg = " ".join(status_fields[1:]) if status_fields else out.strip()
             results[model] = (status, msg)
             # Classify by the interesting token.
             key = msg

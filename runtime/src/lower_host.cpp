@@ -5,9 +5,44 @@
 
 #include <stanli/execution_report.hpp>
 #include <stanli/int_arith.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 namespace stanli {
 namespace lower_detail {
+
+namespace {
+
+DataMap::Entry entry_from_graph(const ir::OuterValue& ov,
+                                std::vector<double> graph_vals) {
+  DataMap::Entry entry;
+  entry.is_int = ov.is_int;
+  if (ov.kind == ViewKind::Array) {
+    entry.dims = ov.dims;
+    if (ov.dims.size() > 1 && !graph_vals.empty()) {
+      const size_t outer_rank =
+          ov.dims.size() - (ov.leaf == ViewKind::Matrix ? 2u : 0u);
+      entry.r = serialized_container_order(graph_vals, ov.dims, outer_rank);
+    } else {
+      entry.r = std::move(graph_vals);
+    }
+  } else if (ov.kind == ViewKind::Matrix) {
+    entry.dims = {ov.rows, ov.cols};
+    entry.r = std::move(graph_vals);
+  } else if (ov.kind == ViewKind::Vector || ov.kind == ViewKind::RowVector) {
+    entry.dims = {ov.len};
+    entry.r = std::move(graph_vals);
+  } else {
+    entry.dims.clear();
+    entry.r = std::move(graph_vals);
+  }
+  if (entry.is_int) {
+    entry.i.reserve(entry.r.size());
+    for (double x : entry.r) entry.i.push_back(static_cast<int>(x));
+  }
+  return entry;
+}
+
+}  // namespace
 
 Lowering::Lowering(const DataMap& d, PrepTrace& p, PassDumper& dump_to,
                    const char* graph_name, WaRng stream,
@@ -17,9 +52,7 @@ Lowering::Lowering(const DataMap& d, PrepTrace& p, PassDumper& dump_to,
       prep(p),
       dumper(dump_to),
       prep_graph(graph_name),
-      td_rng(std::move(stream)) {
-  td.refuse_propto_densities();
-}
+      td_rng(std::move(stream)) {}
 Lowering Lowering::fork_region_trial() {
   Lowering copy(data, prep, dumper, prep_graph, td_rng,
                 std::make_shared<ShapeInterner>(*shape_pool));
@@ -27,12 +60,110 @@ Lowering Lowering::fork_region_trial() {
   copy.reshaped_data = reshaped_data;
   copy.fun_defs = fun_defs;
   copy.decls = decls;
-  copy.td.env() = td.env();
+  copy.td_env = td_env;
+  copy.td_decl_dims = td_decl_dims;
   copy.int_env = int_env;
   copy.int_env_data = int_env_data;
   copy.prepared_names = prepared_names;
-  copy.td.set_propto_context(td.propto_context());
+  copy.propto_ctx = propto_ctx;
   return copy;
+}
+bool Lowering::bind_td_entry(const std::string& name, ir::OuterValue* ov,
+                             std::vector<double>* values) const {
+  const DataMap::Entry* en = td_find(name);
+  if (!en) {
+    auto it = int_env.find(name);
+    if (it == int_env.end()) return false;
+    *ov = ir::OuterValue{};
+    ov->kind = ViewKind::Flat;
+    ov->len = 1;
+    ov->is_int = true;
+    ov->active = false;
+    ov->static_var = false;
+    *values = {static_cast<double>(it->second)};
+    return true;
+  }
+  const auto dl = decls.find(name);
+  if (dl != decls.end()) {
+    const SlotInfo& si = dl->second.si;
+    DataMap::Entry tmp = *en;
+    if (tmp.is_int && tmp.r.size() != tmp.i.size())
+      tmp.r.assign(tmp.i.begin(), tmp.i.end());
+    const bool nested_matrix =
+        is_array(si) && array_shape(si).leaf == ViewKind::Matrix;
+    const int64_t expected_len = si.kind == ViewKind::Flat ? 1 : dl->second.len;
+    if (static_cast<int64_t>(tmp.r.size()) != expected_len) return false;
+    *values = graph_order(tmp, is_matrix(si), nested_matrix);
+    *ov = ir::OuterValue{};
+    ov->len = dl->second.len;
+    ov->kind = si.kind;
+    ov->rows = si.rows;
+    ov->cols = si.cols;
+    if (is_array(si)) {
+      const ArrayShape& arr = array_shape(si);
+      ov->dims = arr.dims;
+      ov->leaf = arr.leaf;
+    }
+    ov->is_int = tmp.is_int;
+    ov->active = false;
+    ov->static_var = false;
+    return true;
+  }
+  // Not in `decls`: scalar int (always omitted from decls) or a local
+  // variable without a recorded DeclView.
+  std::vector<double> r = en->r;
+  if (en->is_int && r.size() != en->i.size())
+    r.assign(en->i.begin(), en->i.end());
+  *ov = ir::OuterValue{};
+  ov->is_int = en->is_int;
+  ov->active = false;
+  ov->static_var = false;
+  if (en->dims.empty()) {
+    if (r.size() != 1) return false;
+    ov->kind = ViewKind::Flat;
+    ov->len = 1;
+    *values = std::move(r);
+    return true;
+  }
+  ov->kind = ViewKind::Array;
+  ov->leaf = ViewKind::Flat;
+  ov->dims = en->dims;
+  ov->len = static_cast<int64_t>(r.size());
+  if (en->dims.size() > 1 && !r.empty())
+    *values = graph_container_order(r, en->dims, en->dims.size());
+  else
+    *values = std::move(r);
+  return true;
+}
+std::optional<DataMap::Entry> Lowering::eval_via_stanlir(const mir::Expr& e,
+                                                         bool allow_rng,
+                                                         bool suppress_print) {
+  ir::EvalExprOptions opts;
+  opts.funs = &fun_defs;
+  opts.suppress_print = suppress_print;
+  opts.propto = propto_ctx;
+  opts.refuse_propto = true;
+  opts.allow_rng = allow_rng;
+  opts.rng = allow_rng ? &td_rng : nullptr;
+  opts.bind_data = [this](const std::string& name, ir::OuterValue* ov,
+                          std::vector<double>* values) {
+    return bind_td_entry(name, ov, values);
+  };
+  opts.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
+                             ir::RegionValue* out_val) {
+    return region_higher_order(x, c, out_val);
+  };
+  ir::EvalExprResult res = ir::eval_mir_expr(e, opts);
+  if (!res.ok) return std::nullopt;
+  if (res.used_rng) out.transformed_data_draws = true;
+  return entry_from_graph(res.view, std::move(res.values));
+}
+long Lowering::eval_int_via_stanlir(const mir::Expr& e, bool allow_rng) {
+  auto evaluated = eval_via_stanlir(e, allow_rng, data_extent_scope);
+  if (!evaluated) fail("size expression could not be evaluated", e.raw);
+  if (evaluated->is_int && evaluated->i.size() == 1) return evaluated->i[0];
+  if (evaluated->r.size() == 1) return static_cast<long>(evaluated->r[0]);
+  fail("size expression did not evaluate to a scalar integer", e.raw);
 }
 void Lowering::validate_data_dims(const std::string& name,
                                   const mir::SizedType& t) {
@@ -98,7 +229,7 @@ void Lowering::bind_data(const mir::Program& p) {
     // irrelevant mirror for a large real matrix.
     const DataMap::Entry& src = *data_entry(key);
     if (!use_prebound) {
-      td.env()[name] = src;
+      td_env[name] = src;
       continue;
     }
     DataMap::Entry dst;
@@ -111,23 +242,23 @@ void Lowering::bind_data(const mir::Program& p) {
       if (!src.i.empty()) {
         dst.i = src.i;
       } else if (!src.r.empty()) {
-        // Preserve the interpreter's existing error/coercion behavior for
-        // malformed data instead of silently truncating real values here.
+        // Preserve the checked error behavior for malformed data instead of
+        // silently truncating real values here.
         use_prebound = false;
       }
     }
-    td.env()[name] = std::move(dst);
+    td_env[name] = std::move(dst);
   }
   use_prebound = use_prebound && all_inputs_bound;
   if (use_prebound) {
     // The generated reconstruction allocated the MIR-declared shape and
     // copied exactly that many flat elements. Normalize to the same shape;
     // a malformed length or a size that cannot be computed, such as a
-    // negative one, falls back to that checked interpreter path.
+    // negative one, falls back to the declaration-order checked path.
     ExtentScope extents(data_extent_scope);
     try {
       for (const auto& [name, type] : p.input_vars) {
-        DataMap::Entry& dst = td.env().at(name);
+        DataMap::Entry& dst = td_env.at(name);
         if (static_cast<int64_t>(dst.r.size()) !=
             sized_len(type, nullptr, nullptr, name)) {
           use_prebound = false;
@@ -142,13 +273,12 @@ void Lowering::bind_data(const mir::Program& p) {
     }
   }
   if (use_prebound) {
-    // Skipping the generated declarations also skips MirInterp's normal
-    // declaration-geometry bookkeeping. Preserve it explicitly so checks
-    // on an empty outer array still see its trailing vector/matrix extents,
-    // which JSON [] cannot represent.
+    // Preserve declaration geometry explicitly so checks on an empty outer
+    // array still see its trailing vector/matrix extents, which JSON []
+    // cannot represent.
     for (const auto& input : p.input_vars) {
       const std::string& name = input.first;
-      td.set_declared_dims(name, td.env().at(name).dims);
+      td_decl_dims[name] = td_env.at(name).dims;
     }
   }
   auto record = [&](const std::string& name, const mir::SizedType& type) {
@@ -179,42 +309,251 @@ void Lowering::bind_data(const mir::Program& p) {
     if (!data_entry(key)) report_missing_data(p);
     validate_data_dims(key, *input_types.at(name));
   };
-  // CmdStan reads the data block in declaration order: it computes each
-  // variable's sizes, checks that the variable is there and has those dims,
-  // and checks its constraints before it moves to the next variable. So a
-  // variable's data is checked at its declaration here, after the
-  // statements before it, which compute its sizes and check the
-  // constraints of earlier variables.
-  for (const auto& st : p.prepare_data) {
-    if (st.kind == mir::Stmt::Decl) {
-      if (input_names.count(st.decl_id)) {
-        ExtentScope extents(data_extent_scope);
-        record(st.decl_id, st.decl_type);
-        check_input(st.decl_id);
-      } else {
-        record(st.decl_id, st.decl_type);
+  bool all_inputs_valid_upfront = use_prebound;
+  if (all_inputs_valid_upfront) {
+    ExtentScope extents(data_extent_scope);
+    try {
+      for (const auto& [name, type] : p.input_vars) {
+        const std::string& key = mir::detail::data_key(p, name);
+        if (!data_entry(key)) {
+          all_inputs_valid_upfront = false;
+          break;
+        }
+        validate_data_dims(key, type);
+      }
+    } catch (const std::exception&) {
+      all_inputs_valid_upfront = false;
+    }
+  }
+
+  // Higher-order calls in transformed data are values-only (no autodiff).
+  const bool saved_in_wa = in_write_array;
+  in_write_array = true;
+  ScopeExit restore_wa{[&] { in_write_array = saved_in_wa; }};
+
+  const auto apply_prepare_result = [&](const ir::PrepareDataResult& res) {
+    if (res.used_rng) out.transformed_data_draws = true;
+    std::vector<double> out_buf;
+    std::vector<size_t> out_offsets;
+    if (res.needs_run && res.program) {
+      const int64_t total_out = res.program->n_outputs();
+      out_buf.resize(static_cast<size_t>(total_out), 0.0);
+      ir::StanLirRunner runner(res.program, /*allow_native=*/false);
+      runner.forward_values(nullptr, out_buf.empty() ? nullptr : out_buf.data(),
+                            &td_rng);
+      out_offsets.reserve(res.program->outs.size());
+      size_t off = 0;
+      for (const ir::LiveOut& lo_out : res.program->outs) {
+        out_offsets.push_back(off);
+        off += static_cast<size_t>(lo_out.len);
       }
     }
-    // stanc's prepare_data first declares every input and reads it with one
-    // FnReadData statement. DataMap has already parsed the data into the
-    // same typed, column-major representation above, so both are skipped.
-    // FnReadData is compiler-internal and cannot occur in source
-    // transformed-data code, so such a statement is input hydration, not
-    // user computation.
-    if (use_prebound &&
-        ((st.kind == mir::Stmt::Decl && input_names.count(st.decl_id)) ||
-         direct_input_load(st, input_names)))
-      continue;
-    record_interpreter_event("prepare_data", "statement_entry");
-    (void)td.exec(st);
+    for (const ir::PrepareDataOutput& ov : res.outputs) {
+      std::vector<double> graph_vals;
+      if (ov.known) {
+        graph_vals = ov.known_values;
+      } else if (ov.output_index >= 0 && res.program) {
+        const size_t idx = static_cast<size_t>(ov.output_index);
+        const size_t off = out_offsets[idx];
+        const size_t len = static_cast<size_t>(res.program->outs[idx].len);
+        graph_vals.assign(
+            out_buf.begin() + static_cast<std::ptrdiff_t>(off),
+            out_buf.begin() + static_cast<std::ptrdiff_t>(off + len));
+      }
+      DataMap::Entry entry = entry_from_graph(ov.view, std::move(graph_vals));
+      td_decl_dims[ov.name] = entry.dims;
+      td_env[ov.name] = std::move(entry);
+      if (!(ov.view.kind == ViewKind::Flat && ov.view.is_int)) {
+        DeclView dv;
+        dv.len = ov.view.len;
+        dv.int_array = ov.view.is_int && ov.view.kind == ViewKind::Array;
+        dv.si.param_free = true;
+        dv.si.kind = ov.view.kind;
+        dv.si.rows = ov.view.rows;
+        dv.si.cols = ov.view.cols;
+        if (ov.view.kind == ViewKind::Array)
+          dv.si.shape = shape_pool->intern(ov.view.dims, ov.view.leaf);
+        decls[ov.name] = dv;
+      }
+    }
+  };
+
+  const auto make_prepare_opts = [&](const std::set<std::string>* skip_prebound,
+                                     bool fold_reals, bool with_fallback_int) {
+    ir::PrepareDataOptions opts;
+    opts.funs = &fun_defs;
+    opts.allow_rng = true;
+    opts.rng = &td_rng;
+    opts.suppress_print = false;
+    opts.fold_reals = fold_reals;
+    opts.propto = propto_ctx;
+    opts.refuse_propto = true;
+    opts.skip_prebound_inputs = skip_prebound;
+    opts.input_names = &input_names;
+    opts.bind_data = [this](const std::string& name, ir::OuterValue* ov,
+                            std::vector<double>* values) {
+      return bind_td_entry(name, ov, values);
+    };
+    opts.read_data = [this](const std::string& key, DataMap::Entry* dst) {
+      const DataMap::Entry* found = data_entry(key);
+      if (!found) return false;
+      *dst = *found;
+      return true;
+    };
+    opts.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
+                               ir::RegionValue* out_val) {
+      return region_higher_order(x, c, out_val);
+    };
+    if (with_fallback_int) {
+      opts.fallback_int = [this](const mir::Expr& x, long* out_val) {
+        auto evaluated = eval_via_stanlir(x, /*allow_rng=*/false,
+                                          /*suppress_print=*/false);
+        if (!evaluated || !evaluated->is_int || evaluated->i.size() != 1)
+          return false;
+        *out_val = evaluated->i[0];
+        return true;
+      };
+    }
+    return opts;
+  };
+
+  enum class PrepFlow { Next, Break, Continue };
+  std::function<PrepFlow(const std::vector<mir::Stmt>&, size_t, size_t,
+                         const std::set<std::string>*)>
+      exec_prepare_slice;
+  exec_prepare_slice =
+      [&](const std::vector<mir::Stmt>& stmts, size_t start, size_t end,
+          const std::set<std::string>* skip_prebound) -> PrepFlow {
+    size_t pos = start;
+    while (pos < end) {
+      ir::PrepareDataOptions opts =
+          make_prepare_opts(skip_prebound, /*fold_reals=*/false,
+                            /*with_fallback_int=*/false);
+      ir::PrepareDataResult res =
+          ir::lower_mir_prepare_data(stmts, pos, end, opts);
+      if (res.ok) {
+        apply_prepare_result(res);
+        return PrepFlow::Next;
+      }
+      if (!res.recoverable_refusal) fail(res.why);
+      const size_t k = res.refused_stmt_index;
+      if (k > pos) {
+        ir::PrepareDataResult prefix =
+            ir::lower_mir_prepare_data(stmts, pos, k, opts);
+        if (!prefix.ok) fail(prefix.why);
+        apply_prepare_result(prefix);
+        pos = k;
+        continue;
+      }
+      const mir::Stmt& st = stmts[pos];
+      if (st.kind == mir::Stmt::SList || st.kind == mir::Stmt::Block) {
+        const PrepFlow flow =
+            exec_prepare_slice(st.body, 0, st.body.size(), nullptr);
+        if (flow != PrepFlow::Next) return flow;
+        ++pos;
+        continue;
+      }
+      if (st.kind == mir::Stmt::IfElse) {
+        if (!st.body.empty()) {
+          auto cond = eval_via_stanlir(st.cond, /*allow_rng=*/true);
+          if (!cond || cond->r.empty())
+            fail("if condition in transformed data could not be evaluated",
+                 st.raw);
+          const size_t arm = cond->r[0] != 0.0 ? 0 : 1;
+          if (arm < st.body.size()) {
+            const PrepFlow flow =
+                exec_prepare_slice(st.body, arm, arm + 1, nullptr);
+            if (flow != PrepFlow::Next) return flow;
+          }
+        }
+        ++pos;
+        continue;
+      }
+      if (st.kind == mir::Stmt::For) {
+        const long lo = eval_int_via_stanlir(st.lower, /*allow_rng=*/true);
+        for (int64_t iv = lo;
+             iv <= eval_int_via_stanlir(st.upper, /*allow_rng=*/true); ++iv) {
+          DataMap::Entry lv;
+          lv.is_int = true;
+          lv.i = {static_cast<int>(iv)};
+          lv.r = {static_cast<double>(iv)};
+          td_env[st.loopvar] = std::move(lv);
+          const PrepFlow flow =
+              exec_prepare_slice(st.body, 0, st.body.size(), nullptr);
+          if (flow == PrepFlow::Break) break;
+        }
+        td_env.erase(st.loopvar);
+        ++pos;
+        continue;
+      }
+      if (st.kind == mir::Stmt::While) {
+        int64_t guard = 0;
+        while (true) {
+          if (++guard > 100000000) fail("while loop did not terminate");
+          auto cond = eval_via_stanlir(st.cond, /*allow_rng=*/true);
+          if (!cond || cond->r.empty())
+            fail("while condition in transformed data could not be evaluated",
+                 st.raw);
+          if (cond->r[0] == 0.0) break;
+          const PrepFlow flow =
+              exec_prepare_slice(st.body, 0, st.body.size(), nullptr);
+          if (flow == PrepFlow::Break) break;
+        }
+        ++pos;
+        continue;
+      }
+      if (st.kind == mir::Stmt::Break) return PrepFlow::Break;
+      if (st.kind == mir::Stmt::Continue) return PrepFlow::Continue;
+      if (st.kind == mir::Stmt::Skip) {
+        ++pos;
+        continue;
+      }
+      ir::PrepareDataOptions retry_opts =
+          make_prepare_opts(skip_prebound, /*fold_reals=*/true,
+                            /*with_fallback_int=*/true);
+      ir::PrepareDataResult retry =
+          ir::lower_mir_prepare_data(stmts, pos, pos + 1, retry_opts);
+      if (!retry.ok) fail(retry.why);
+      apply_prepare_result(retry);
+      ++pos;
+    }
+    return PrepFlow::Next;
+  };
+
+  // CmdStan reads the data block in declaration order: it computes each
+  // variable's sizes, checks that the variable is there and has those dims,
+  // and checks its constraints before it moves to the next variable. When all
+  // inputs already passed pre-check, run the whole section as one StanLIR VM
+  // chunk; otherwise flush before each input declaration so prints and checks
+  // happen in exact CmdStan order.
+  if (all_inputs_valid_upfront) {
+    exec_prepare_slice(p.prepare_data, 0, p.prepare_data.size(), &input_names);
+  } else {
+    size_t seg_start = 0;
+    const std::set<std::string>* skip = use_prebound ? &input_names : nullptr;
+    for (size_t i = 0; i < p.prepare_data.size(); ++i) {
+      const mir::Stmt& st = p.prepare_data[i];
+      if (st.kind == mir::Stmt::Decl && input_names.count(st.decl_id)) {
+        if (i > seg_start)
+          exec_prepare_slice(p.prepare_data, seg_start, i, skip);
+        {
+          ExtentScope extents(data_extent_scope);
+          record(st.decl_id, st.decl_type);
+          check_input(st.decl_id);
+        }
+        seg_start = use_prebound ? i + 1 : i;
+      }
+    }
+    if (seg_start < p.prepare_data.size())
+      exec_prepare_slice(p.prepare_data, seg_start, p.prepare_data.size(),
+                         skip);
   }
-  {
+  if (!all_inputs_valid_upfront) {
     ExtentScope extents(data_extent_scope);
     for (const auto& input : p.input_vars) check_input(input.first);
   }
-  // The interpreter keeps a block's locals after the block ends. Drop them,
-  // so a later local of the same name cannot start from transformed data's
-  // last value for it.
+  // Drop block-scoped locals after prepare_data ends, so a later local of the
+  // same name cannot start from transformed data's last value for it.
   prepared_names = input_names;
   const auto top_level = [&](const auto& self, const mir::Stmt& st) -> void {
     if (st.kind == mir::Stmt::Decl) prepared_names.insert(st.decl_id);
@@ -222,11 +561,11 @@ void Lowering::bind_data(const mir::Program& p) {
       for (const auto& k : st.body) self(self, k);
   };
   for (const auto& st : p.prepare_data) top_level(top_level, st);
-  for (auto it = td.env().begin(); it != td.env().end();)
-    it = prepared_names.count(it->first) ? std::next(it) : td.env().erase(it);
+  for (auto it = td_env.begin(); it != td_env.end();)
+    it = prepared_names.count(it->first) ? std::next(it) : td_env.erase(it);
   for (auto it = decls.begin(); it != decls.end();)
     it = prepared_names.count(it->first) ? std::next(it) : decls.erase(it);
-  for (auto& [name, e] : td.env()) {
+  for (auto& [name, e] : td_env) {
     if (e.is_int && e.i.size() == 1 && e.dims.empty()) int_env[name] = e.i[0];
   }
   int_env_data = int_env;
@@ -499,7 +838,7 @@ long Lowering::eval_int(const mir::Expr& e) {
     if (!data_extent_scope || effects != kMessageEffect)
       fail("effectful expression cannot be used as a compile-time integer",
            e.raw);
-    return td.as_int(e);
+    return eval_int_via_stanlir(e);
   }
   switch (e.kind) {
     case mir::Expr::LitInt:
@@ -507,7 +846,7 @@ long Lowering::eval_int(const mir::Expr& e) {
     case mir::Expr::Var: {
       auto it = int_env.find(e.name);
       if (it != int_env.end()) return it->second;
-      DataMap::Entry* en = td.find(e.name);
+      DataMap::Entry* en = td_find(e.name);
       if (en && en->is_int && en->i.size() == 1) return en->i[0];
       fail("size expression needs unknown int " + e.name);
     }
@@ -516,7 +855,7 @@ long Lowering::eval_int(const mir::Expr& e) {
       // integer access, just as it does for real-valued expressions.
       if (e.args.size() == 1) return eval_int(e.args[0]);
       const DataMap::Entry* en =
-          e.args[0].kind == mir::Expr::Var ? td.find(e.args[0].name) : nullptr;
+          e.args[0].kind == mir::Expr::Var ? td_find(e.args[0].name) : nullptr;
       bool all_single = en && en->is_int;
       // A computed base, such as the result of a user function call.
       std::optional<DataMap::Entry> computed;
@@ -658,23 +997,22 @@ long Lowering::eval_int(const mir::Expr& e) {
             fail(e.name + ": operand has no compile-time extent", e.raw);
           return answer_shape_query(e, dl->second.si, dl->second.len);
         }
-        // A name td knows but decls does not: the scalar `int` input, which
+        // A name td_env knows but decls does not: the scalar `int` input, which
         // has no declared view. The data_only branch below does not catch
         // it, because a shape query in a real-valued context is not
-        // data_only (`real p = size(n)` in transformed parameters). The
-        // interpreter answers rows/cols off the MIR type.
-        if (td.find(e.args[0].name)) {
+        // data_only (`real p = size(n)` in transformed parameters).
+        if (td_find(e.args[0].name)) {
           try {
-            return td.as_int(e);
+            return eval_int_via_stanlir(e);
           } catch (const CompileError&) {
           }
         }
       }
-      // Anything else data-only the td interpreter can evaluate (sum of an
+      // Anything else data-only that StanLIR can evaluate (sum of an
       // int array in a size expression, etc.).
       if (e.data_only) {
         try {
-          return td.as_int(e);
+          return eval_int_via_stanlir(e);
         } catch (const CompileError&) {
         }
       }
@@ -693,7 +1031,7 @@ long Lowering::eval_int(const mir::Expr& e) {
           a.data_only = true;
         }
         call.data_only = true;
-        return td.as_int(call);
+        return eval_int_via_stanlir(call);
       }
       fail("unsupported int size function " + e.name, e.raw);
     default:
@@ -775,7 +1113,7 @@ void Lowering::validate_view(const SlotInfo& si, int64_t len, const char* kind,
 }
 bool Lowering::missing_input(const mir::Expr& e) {
   if (e.kind == mir::Expr::Var)
-    return !td.env().count(e.name) && !int_env.count(e.name);
+    return !td_env.count(e.name) && !int_env.count(e.name);
   if (e.kind == mir::Expr::EAnd || e.kind == mir::Expr::EOr ||
       e.kind == mir::Expr::TernaryIf)
     return !e.args.empty() && missing_input(e.args[0]);
@@ -805,16 +1143,17 @@ std::optional<DataMap::Entry> Lowering::try_eval_interpreter(
     const mir::Expr& e) {
   if (expr_effectful(e)) return std::nullopt;
   // Unknown variables are an ordinary answer to a speculative probe, not
-  // an interpreter error.
+  // an evaluation error.
   if (missing_input(e)) return std::nullopt;
   try {
-    record_interpreter_event("lowering", "folding_probe");
-    return td.eval(e);
+    return eval_via_stanlir(e, /*allow_rng=*/false, data_extent_scope);
   } catch (const CompileError&) {
     return std::nullopt;
   } catch (const std::domain_error&) {
     return std::nullopt;
   } catch (const std::invalid_argument&) {
+    return std::nullopt;
+  } catch (const std::out_of_range&) {
     return std::nullopt;
   }
 }

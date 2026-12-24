@@ -364,7 +364,7 @@ for architecture, verification, and speed numbers.
 
 `inst/js/stanc.js` is the `stanc3` Stan compiler, built from its OCaml source
 with `js_of_ocaml` (the browser-compiler CI job, using this repository's
-`compiler/js` wrapper). `inst/js/stanc.js.src` records both the `stanli` and
-`stanc3` source repositories and revisions, the OCaml, dune and `js_of_ocaml`
-versions that built it, and the SHA-256 of the file, which
-`tools/check_bundled_stanc_js.sh` checks.
+`compiler/js` wrapper). `inst/js/stanc.js.src` records the `stanc3` source
+repository and revision, the SHA-256 of the `compiler/js` and `compiler/ocaml`
+producer inputs, the OCaml, dune and `js_of_ocaml` versions that built it, and
+the SHA-256 of the file, which `tools/check_bundled_stanc_js.sh` checks.

@@ -7,7 +7,7 @@
 #include "portable_mir_writer.hpp"
 #include "stdout_capture.hpp"
 #include <stanli/compile.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/container_shape.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/dae.hpp>
 #include <stanli/density_registry.hpp>
@@ -320,9 +320,9 @@ static stanli::DataMap bound_check_data(double raw = 0.0, int N = 1, int M = 1,
 }
 
 // Compile and evaluate once with either the direct data preload or its
-// interpreter oracle.  The escape hatch is compile-time only; always clear it
-// before execution (and on exceptions) so one comparison cannot contaminate
-// the next test in this process.
+// declaration-order FnReadData oracle.  The escape hatch is compile-time only;
+// always clear it before execution (and on exceptions) so one comparison cannot
+// contaminate the next test in this process.
 struct LowerSnapshot {
   double lp = 0.0;
   std::vector<double> grad;
@@ -2809,7 +2809,7 @@ static void test_zero_heap_kernels() {
         /*bwd_only=*/true);
   }
 
-  // 8. log_mix_vec and csr_to_dense_matrix backward.
+  // 8. log_mix_vec backward.
   {
     std::vector<double> theta = {0.2, 0.3, 0.5},
                         lam = {-1.0, -0.5, -0.2, -0.8, -0.1, -0.9};
@@ -2828,23 +2828,6 @@ static void test_zero_heap_kernels() {
           ctx.out_adj = 1.0;
           ctx.in_adj[0] = {ta.data(), 3};
           ctx.in_adj[1] = {la.data(), 6};
-        },
-        /*bwd_only=*/true);
-  }
-  {
-    // 2x3 sparse matrix with 3 nonzeros: (1,1)=1, (1,3)=2, (2,2)=3
-    const int idata[] = {2, 3, 3, 1, 3, 2, 3, 1, 3, 4};
-    std::vector<double> w = {1.0, 2.0, 3.0}, wa(3), out(6), out_adj(6, 0.25);
-    run_zero_heap(
-        "csr_to_dense_bwd", OP_CSR_TO_DENSE_MATRIX,
-        [&](KernelCtx& ctx, const Kernel*) {
-          ctx.idata = idata;
-          ctx.n_idata = 10;
-          ctx.n_in = 1;
-          ctx.in[0] = {w.data(), 3};
-          ctx.out = {out.data(), 6};
-          ctx.out_adj_vec = {out_adj.data(), 6};
-          ctx.in_adj[0] = {wa.data(), 3};
         },
         /*bwd_only=*/true);
   }
@@ -7176,7 +7159,7 @@ int main() {
       std::vector<var> u, lu, wm, pos;
       // inv_logit's and Phi_approx's slopes are stanli's logistic_slope
       // (optable.hpp), not Stan Math's y * (1 - y); the reference spells
-      // them the same way, and tests/test_mir_unary_fallback.cpp holds both
+      // them the same way, and tests/test_stanlir_unary_ops.cpp holds both
       // to their true values.
       // inv_logit with logistic_slope's derivative.
       const auto inv_logit_slope = [](const var& x) {
@@ -7235,7 +7218,7 @@ int main() {
       // the project's 2 ULP budget rather than on it -- measured at 1 ULP
       // on one element of one point and 0 everywhere else. The per-function
       // pullbacks themselves are pinned bitwise in
-      // tests/test_mir_unary_fallback.cpp.
+      // tests/test_stanlir_unary_ops.cpp.
       for (int i = 0; i < 3; ++i)
         expect_ulp("unaryfns grad", grad[i], a[i].adj());
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());
@@ -8507,10 +8490,10 @@ int main() {
           "conditional size: false arms allow zero extents");
   }
 
-  // Matrix functions used in transformed data run through MirInterp rather
-  // than the kernels. diag_matrix must preserve column-major layout and
-  // zero every off-diagonal entry on that path too; diagonal must extract a
-  // rectangular matrix with the rows+1 column-major stride.
+  // Matrix functions used in transformed data lower through StanLIR.
+  // diag_matrix must preserve column-major layout and zero every off-diagonal
+  // entry; diagonal must extract a rectangular matrix with the rows+1
+  // column-major stride.
   {
     DataMap d;
     d.set_real_array("diagonal", {1.0, 2.0, 3.0}, {3});
@@ -9688,9 +9671,8 @@ int main() {
       expect_eq("add_diag gradient " + std::to_string(i), gradient[i], want[i]);
   }
 
-  // Transformed data runs MirInterp rather than the kernels, and the
-  // compiled write_array runs StanLIR. Both new functions must exist on
-  // both paths.
+  // Both transformed data and write_array lower through StanLIR. Both new
+  // functions must exist on both paths.
   {
     DataMap d = DataMap::from_json(R"({"a":[7],"m":[[0,0],[0,0]]})");
     CompiledModel fm =
@@ -10575,10 +10557,8 @@ int main() {
     }
   }
 
-  // MirInterp FnMakeArray / FnMakeRowVec shape validation (no heap OOB read or
+  // StanLIR FnMakeArray / FnMakeRowVec shape validation (no heap OOB read or
   // silent truncation on ragged elements) and valid nested/mixed literals.
-  // Note: Stanli's flat rectangular MirVal cannot represent ragged nested array
-  // temporaries; rejecting them with std::invalid_argument prevents OOB reads.
   {
     namespace pw = stanli::portable_writer;
     const mir::UnsizedView kRowVec{0, mir::UnsizedLeaf::RowVector};
@@ -10587,49 +10567,70 @@ int main() {
     const mir::UnsizedView kIntArr2{2, mir::UnsizedLeaf::Int};
     const mir::UnsizedView kMatArr1{1, mir::UnsizedLeaf::Matrix};
 
-    std::map<std::string, const mir::FunDef*> funcs;
-    MirInterp interp(funcs, "fn_make_array_validation");
-
+    struct Entry {
+      ir::OuterValue view;
+      std::vector<double> vals;
+    };
+    std::map<std::string, Entry> env;
     auto make_internal = [](const std::string& name, mir::UnsizedView view,
                             std::vector<mir::Expr> args) {
       mir::Expr e = pw::call(name, view, std::move(args));
       e.fn_lib = mir::Expr::Lib::Internal;
       return e;
     };
-    auto set_entry = [&](const std::string& name, std::vector<double> r,
-                         std::vector<int64_t> dims, bool is_int = false) {
-      DataMap::Entry v;
-      v.is_int = is_int;
-      v.r = std::move(r);
-      if (is_int) {
-        v.i.reserve(v.r.size());
-        for (double x : v.r) v.i.push_back((int)x);
-      }
-      v.dims = std::move(dims);
-      interp.env()[name] = std::move(v);
+    auto set_rowvec = [&](const std::string& name, std::vector<double> r) {
+      ir::OuterValue v;
+      v.kind = ViewKind::RowVector;
+      v.len = (int64_t)r.size();
+      v.active = false;
+      v.static_var = false;
+      env[name] = {v, std::move(r)};
     };
-    auto throws_invalid_arg = [&](const mir::Expr& e) {
+    auto set_mat = [&](const std::string& name, std::vector<double> r,
+                       int64_t rows, int64_t cols) {
+      ir::OuterValue v;
+      v.kind = ViewKind::Matrix;
+      v.rows = rows;
+      v.cols = cols;
+      v.len = rows * cols;
+      v.active = false;
+      v.static_var = false;
+      env[name] = {v, std::move(r)};
+    };
+    auto eval_expr = [&](const mir::Expr& e) {
+      ir::EvalExprOptions opts;
+      opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
+                           std::vector<double>* vals) {
+        auto it = env.find(name);
+        if (it == env.end()) return false;
+        *view = it->second.view;
+        *vals = it->second.vals;
+        return true;
+      };
+      return ir::eval_mir_expr(e, opts);
+    };
+    auto rejects_shape = [&](const mir::Expr& e) {
       try {
-        (void)interp.eval(e);
+        const auto r = eval_expr(e);
+        return !r.ok;
       } catch (const std::invalid_argument&) {
         return true;
       }
-      return false;
     };
 
-    set_entry("rv2", {1.0, 2.0}, {2});
-    set_entry("rv3", {3.0, 4.0, 5.0}, {3});
-    set_entry("m2x3", {1, 2, 3, 4, 5, 6}, {2, 3});
-    set_entry("m3x2", {1, 2, 3, 4, 5, 6}, {3, 2});
+    set_rowvec("rv2", {1.0, 2.0});
+    set_rowvec("rv3", {3.0, 4.0, 5.0});
+    set_mat("m2x3", {1, 2, 3, 4, 5, 6}, 2, 3);
+    set_mat("m3x2", {1, 2, 3, 4, 5, 6}, 3, 2);
 
     // (1) [a, b] with size(a) < size(b) (previously heap OOB read)
-    check(throws_invalid_arg(make_internal(
+    check(rejects_shape(make_internal(
               "FnMakeRowVec", kMat,
               {pw::var("rv2", kRowVec), pw::var("rv3", kRowVec)})),
           "FnMakeRowVec rejects ragged rows (shorter then longer)");
 
     // (2) [a, b] with size(a) > size(b) (previously silent truncation)
-    check(throws_invalid_arg(make_internal(
+    check(rejects_shape(make_internal(
               "FnMakeRowVec", kMat,
               {pw::var("rv3", kRowVec), pw::var("rv2", kRowVec)})),
           "FnMakeRowVec rejects ragged rows (longer then shorter)");
@@ -10640,24 +10641,22 @@ int main() {
     mir::Expr iarr3 =
         make_internal("FnMakeArray", kIntArr1,
                       {pw::lit_int(3), pw::lit_int(4), pw::lit_int(5)});
-    check(throws_invalid_arg(
-              make_internal("FnMakeArray", kIntArr2, {iarr2, iarr3})),
+    check(rejects_shape(make_internal("FnMakeArray", kIntArr2, {iarr2, iarr3})),
           "FnMakeArray rejects ragged int array {{1, 2}, {3, 4, 5}}");
-    check(throws_invalid_arg(
-              make_internal("FnMakeArray", kIntArr2, {iarr3, iarr2})),
+    check(rejects_shape(make_internal("FnMakeArray", kIntArr2, {iarr3, iarr2})),
           "FnMakeArray rejects ragged int array {{3, 4, 5}, {1, 2}}");
 
     // (4) {M_2x3, M_3x2} equal element count but mismatched shapes
-    check(throws_invalid_arg(
+    check(rejects_shape(
               make_internal("FnMakeArray", kMatArr1,
                             {pw::var("m2x3", kMat), pw::var("m3x2", kMat)})),
           "FnMakeArray rejects {M_2x3, M_3x2} shape mismatch");
 
     // (4b) Mixed scalar and non-scalar elements
-    check(throws_invalid_arg(
+    check(rejects_shape(
               make_internal("FnMakeArray", kIntArr2, {pw::lit_int(1), iarr2})),
           "FnMakeArray rejects mixed scalar then container");
-    check(throws_invalid_arg(
+    check(rejects_shape(
               make_internal("FnMakeArray", kIntArr2, {iarr2, pw::lit_int(1)})),
           "FnMakeArray rejects mixed container then scalar");
 
@@ -10670,22 +10669,21 @@ int main() {
       mir::Expr row1 =
           make_internal("FnMakeArray", kIntArr1,
                         {pw::lit_int(4), pw::lit_int(5), pw::lit_int(6)});
-      const DataMap::Entry v =
-          interp.eval(make_internal("FnMakeArray", kIntArr2, {row0, row1}));
-      check(v.is_int && v.dims == std::vector<int64_t>({2, 3}) &&
-                v.i == std::vector<int>({1, 4, 2, 5, 3, 6}) &&
-                v.r == std::vector<double>({1, 4, 2, 5, 3, 6}),
-            "FnMakeArray rectangular int array preserves dims and col-major "
-            "order");
+      const auto v =
+          eval_expr(make_internal("FnMakeArray", kIntArr2, {row0, row1}));
+      check(v.ok && v.view.is_int &&
+                v.view.dims == std::vector<int64_t>({2, 3}) &&
+                stanli::serialized_container_order(v.values, {2, 3}, 2) ==
+                    std::vector<double>({1, 4, 2, 5, 3, 6}),
+            "FnMakeArray rectangular int array preserves dims and order");
     }
     {
-      set_entry("rv2b", {3.5, 4.5}, {2});
-      const DataMap::Entry v = interp.eval(
+      set_rowvec("rv2b", {3.5, 4.5});
+      const auto v = eval_expr(
           make_internal("FnMakeRowVec", kMat,
                         {pw::var("rv2", kRowVec), pw::var("rv2b", kRowVec)}));
-      check(!v.is_int && v.i.empty() &&
-                v.dims == std::vector<int64_t>({2, 2}) &&
-                v.r == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
+      check(v.ok && !v.view.is_int && v.view.rows == 2 && v.view.cols == 2 &&
+                v.values == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
             "FnMakeRowVec valid matrix literal");
     }
     {
@@ -10693,43 +10691,45 @@ int main() {
                                      {pw::lit_int(1), pw::lit_int(2)});
       mir::Expr rrow = make_internal("FnMakeRowVec", kRowVec,
                                      {pw::lit_real(3.5), pw::lit_real(4.5)});
-      const DataMap::Entry v1 =
-          interp.eval(make_internal("FnMakeRowVec", kMat, {irow, rrow}));
-      check(!v1.is_int && v1.i.empty() &&
-                v1.dims == std::vector<int64_t>({2, 2}) &&
-                v1.r == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
+      const auto v1 =
+          eval_expr(make_internal("FnMakeRowVec", kMat, {irow, rrow}));
+      check(v1.ok && !v1.view.is_int && v1.view.rows == 2 &&
+                v1.view.cols == 2 &&
+                v1.values == std::vector<double>({1.0, 3.5, 2.0, 4.5}),
             "FnMakeRowVec mixed int-then-real matrix literal");
-      const DataMap::Entry v2 =
-          interp.eval(make_internal("FnMakeRowVec", kMat, {rrow, irow}));
-      check(!v2.is_int && v2.i.empty() &&
-                v2.dims == std::vector<int64_t>({2, 2}) &&
-                v2.r == std::vector<double>({3.5, 1.0, 4.5, 2.0}),
+      const auto v2 =
+          eval_expr(make_internal("FnMakeRowVec", kMat, {rrow, irow}));
+      check(v2.ok && !v2.view.is_int && v2.view.rows == 2 &&
+                v2.view.cols == 2 &&
+                v2.values == std::vector<double>({3.5, 1.0, 4.5, 2.0}),
             "FnMakeRowVec mixed real-then-int matrix literal");
     }
     {
-      set_entry("m2x3_b", {10, 20, 30, 40, 50, 60}, {2, 3});
-      const DataMap::Entry v = interp.eval(
+      set_mat("m2x3_b", {10, 20, 30, 40, 50, 60}, 2, 3);
+      const auto v = eval_expr(
           make_internal("FnMakeArray", kMatArr1,
                         {pw::var("m2x3", kMat), pw::var("m2x3_b", kMat)}));
-      check(!v.is_int && v.dims == std::vector<int64_t>({2, 2, 3}) &&
-                v.r == std::vector<double>(
-                           {1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60}),
+      check(v.ok && !v.view.is_int &&
+                v.view.dims == std::vector<int64_t>({2, 2, 3}) &&
+                stanli::serialized_container_order(v.values, {2, 2, 3}, 1) ==
+                    std::vector<double>(
+                        {1, 10, 2, 20, 3, 30, 4, 40, 5, 50, 6, 60}),
             "FnMakeArray valid array of 2x3 matrices preserves exact cells");
     }
     {
       // Empty [] and matching zero-sized containers {matrix[0, 3], matrix[0,
       // 3]}.
-      const DataMap::Entry empty_rv =
-          interp.eval(make_internal("FnMakeRowVec", kRowVec, {}));
-      check(!empty_rv.is_int && empty_rv.i.empty() && empty_rv.r.empty() &&
-                empty_rv.dims == std::vector<int64_t>({0}),
-            "FnMakeRowVec empty [] has dims {0} and is real");
-      set_entry("m0x3", {}, {0, 3});
-      const DataMap::Entry zarr = interp.eval(
+      const auto empty_rv =
+          eval_expr(make_internal("FnMakeRowVec", kRowVec, {}));
+      check(empty_rv.ok && !empty_rv.view.is_int && empty_rv.values.empty() &&
+                empty_rv.view.len == 0,
+            "FnMakeRowVec empty [] has len 0 and is real");
+      set_mat("m0x3", {}, 0, 3);
+      const auto zarr = eval_expr(
           make_internal("FnMakeArray", kMatArr1,
                         {pw::var("m0x3", kMat), pw::var("m0x3", kMat)}));
-      check(!zarr.is_int && zarr.r.empty() &&
-                zarr.dims == std::vector<int64_t>({2, 0, 3}),
+      check(zarr.ok && !zarr.view.is_int && zarr.values.empty() &&
+                zarr.view.dims == std::vector<int64_t>({2, 0, 3}),
             "FnMakeArray matching zero-sized matrices preserves dims {2,0,3}");
     }
     {
@@ -10739,14 +10739,14 @@ int main() {
           make_internal("FnMakeRowVec", kRowVec, {pw::lit_int(50000)});
       mir::Expr scaled =
           pw::call("Times__", kRowVec, {pw::lit_int(50000), rv1});
-      const DataMap::Entry v = interp.eval(scaled);
-      check(!v.is_int && v.i.empty() && v.dims == std::vector<int64_t>({1}) &&
-                v.r.size() == 1 && v.r[0] == 2500000000.0,
-            "MirInterp 50000 * [50000] stays real 2500000000.0");
+      const auto v = eval_expr(scaled);
+      check(v.ok && !v.view.is_int && v.view.len == 1 && v.values.size() == 1 &&
+                v.values[0] == 2500000000.0,
+            "StanLIR 50000 * [50000] stays real 2500000000.0");
     }
   }
 
-  // Signed-overflow-free integer arithmetic in MirInterp and StanLIR lowering
+  // Signed-overflow-free integer arithmetic in StanLIR lowering
   // (constant-folded and runtime): abs(INT_MIN), INT_MAX + 1, INT_MIN - 1,
   // 50000 * 50000, -INT_MIN.
   {
@@ -10756,15 +10756,11 @@ int main() {
     const int kMin = std::numeric_limits<int>::min();
     const int kMax = std::numeric_limits<int>::max();
 
-    std::map<std::string, const mir::FunDef*> funcs;
-    MirInterp interp(funcs, "int_arith_wrap");
-
     auto check_int_val = [&](const char* label, const mir::Expr& e, int want) {
-      const DataMap::Entry v = interp.eval(e);
-      check(
-          v.is_int && v.i.size() == 1 && v.r.size() == 1 && v.i[0] == want &&
-              v.r[0] == (double)want,
-          std::string("MirInterp ") + label + " wraps cleanly with synced r/i");
+      const auto v = ir::eval_mir_expr(e, ir::EvalExprOptions{});
+      check(v.ok && v.view.is_int && v.values.size() == 1 &&
+                v.values[0] == (double)want,
+            std::string("StanLIR ") + label + " wraps cleanly");
     };
 
     check_int_val("abs(INT_MIN)", pw::call("abs", kInt, {pw::lit_int(kMin)}),
@@ -10779,31 +10775,55 @@ int main() {
         "50000 * 50000",
         pw::call("Times__", kInt, {pw::lit_int(50000), pw::lit_int(50000)}),
         stanli::int_arith(stanli::IntOp::Mul, 50000, 50000));
-    {
-      // Exercise the untyped Times__ scalar-int fallback directly (clear
-      // operand type metadata so builtin registry lookup returns nullptr).
-      mir::Expr lhs = pw::lit_int(50000);
-      lhs.unsized = mir::UnsizedView{};
-      mir::Expr untyped_mul =
-          pw::call("Times__", mir::UnsizedView{}, {lhs, pw::lit_int(50000)});
-      check(stanli::function_spec(untyped_mul) == nullptr,
-            "untyped Times__ bypasses builtin registry");
-      check_int_val("untyped 50000 * 50000", untyped_mul,
-                    stanli::int_arith(stanli::IntOp::Mul, 50000, 50000));
-    }
     check_int_val("-INT_MIN", pw::call("PMinus__", kInt, {pw::lit_int(kMin)}),
                   kMin);
 
-    // Uninitialized int local defaults to INT_MIN in MirInterp; abs(uninit)
-    // must wrap cleanly without UB.
+    // Uninitialized int local defaults to INT_MIN; abs(uninit) wraps cleanly.
     {
-      mir::Stmt decl;
-      decl.kind = mir::Stmt::Decl;
-      decl.decl_id = "u";
-      decl.decl_type.base = "SInt";
-      (void)interp.exec(decl);
-      check_int_val("abs(uninit int local)",
-                    pw::call("abs", kInt, {pw::var("u", kInt)}), kMin);
+      mir::Stmt decl_u;
+      decl_u.kind = mir::Stmt::Decl;
+      decl_u.decl_id = "u";
+      decl_u.decl_type.base = "SInt";
+      mir::Stmt decl_res;
+      decl_res.kind = mir::Stmt::Decl;
+      decl_res.decl_id = "res";
+      decl_res.decl_type.base = "SInt";
+      mir::Stmt assign_res;
+      assign_res.kind = mir::Stmt::Assignment;
+      assign_res.lhs = "res";
+      assign_res.rhs = pw::call("abs", kInt, {pw::var("u", kInt)});
+      const std::vector<mir::Stmt> body{decl_u, decl_res, assign_res};
+      const auto pr = ir::lower_mir_prepare_data(body, 0, body.size(),
+                                                 ir::PrepareDataOptions{});
+      bool ok = pr.ok;
+      double got = 0.0;
+      if (pr.ok) {
+        std::vector<double> flat_out;
+        if (pr.needs_run && pr.program) {
+          flat_out.resize((size_t)pr.program->n_outputs());
+          ir::StanLirRunner run(pr.program, false);
+          run.forward_values(nullptr,
+                             flat_out.empty() ? nullptr : flat_out.data());
+        }
+        int64_t pos = 0;
+        std::vector<int64_t> offsets;
+        if (pr.program) {
+          for (const auto& o : pr.program->outs) {
+            offsets.push_back(pos);
+            pos += o.len;
+          }
+        }
+        ok = false;
+        for (const auto& o : pr.outputs) {
+          if (o.name == "res") {
+            got = o.known
+                      ? o.known_values.at(0)
+                      : flat_out.at((size_t)offsets[(size_t)o.output_index]);
+            ok = o.view.is_int && got == (double)kMin;
+          }
+        }
+      }
+      check(ok, "StanLIR abs(uninit int local) wraps cleanly");
     }
 
     // Constant-folded and genuinely runtime (branch-selected) abs(INT_MIN)

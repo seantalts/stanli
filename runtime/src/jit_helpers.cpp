@@ -171,6 +171,18 @@ void h_adj_fma_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   vmvec::vm_adj_fma_fold(v, f->vals, f->adj);
 }
 
+void h_adj_fma_fold_alias(IrFrame* f, const AdjRuleSlot* r) noexcept {
+  const vmvec::VmFmaFoldRule v{
+      off32(r->ca),    off32(r->ea),
+      off32(r->cb),    off32(r->eb),
+      off32(r->cc),    off32(r->ec),
+      off32(r->va),    off32(r->vb),
+      off32(r->vseed), (uint32_t)r->len,
+      r->sa,           r->sb,
+      r->sc,           (uint8_t)((r->neg_p ? 1u : 0u) | (r->neg_c ? 2u : 0u))};
+  vmvec::vm_adj_fma_fold_alias(v, f->vals, f->adj);
+}
+
 int32_t h_log_mix_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     const double* const v = f->vals;
@@ -274,36 +286,292 @@ int32_t h_velem(IrFrame* f, const VElemSlot* s) noexcept {
   }
 }
 
-uint64_t FallbackSlot::next_uid() noexcept {
-  static std::atomic<uint64_t> n{0};
-  return n.fetch_add(1, std::memory_order_relaxed);
+namespace {
+int64_t helper_checked_index(double raw, int64_t size) {
+  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
+    throw std::domain_error("StanLIR: index is not an integer");
+  const int64_t i = (int64_t)raw;
+  if (i < 0 || i >= size)
+    throw std::out_of_range(
+        "index " + std::to_string(i + 1) +
+        " out of range; expecting index to be between 1 and " +
+        std::to_string(size));
+  return i;
+}
+}  // namespace
+
+int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept {
+  try {
+    double* const vals = f->vals;
+    size_t total = 0;
+    for (const CopyPair& p : s->pairs) total += (size_t)p.len;
+    double small[256];
+    std::unique_ptr<double[]> big;
+    double* buf = small;
+    if (total > 256) {
+      big = std::make_unique<double[]>(total);
+      buf = big.get();
+    }
+    size_t at = 0;
+    for (const CopyPair& p : s->pairs) {
+      std::memcpy(buf + at, vals + p.src, (size_t)p.len * sizeof(double));
+      at += (size_t)p.len;
+    }
+    at = 0;
+    for (const CopyPair& p : s->pairs) {
+      std::memcpy(vals + p.dst, buf + at, (size_t)p.len * sizeof(double));
+      at += (size_t)p.len;
+    }
+    return 0;
+  } catch (...) {
+    return store_exception(f);
+  }
 }
 
-// The op as interpret_op runs it, compiled once per frame and kept in the
-// frame's FrameOpCache: the compiled op addresses the frame's memory and
-// has scratch of its own, so frames (and threads) never share one. A frame
-// is run by one thread at a time, so the cache needs no lock.
-int32_t h_fallback(IrFrame* f, const FallbackSlot* s) noexcept {
-  if (s->count) s->calls.fetch_add(1, std::memory_order_relaxed);
-  auto* cache = static_cast<FrameOpCache*>(f->op_cache);
-  if (!cache) return interpret_op(*s->m, s->fn, *f, OpId{s->op});
-  void* p = nullptr;
-  auto it = cache->ops.find(s->uid);
-  if (it != cache->ops.end()) {
-    p = it->second;
+int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept {
+  try {
+    const Module& m = *static_cast<const Module*>(f->module);
+    const size_t n = s->offs.size();
+    std::vector<const double*> values(n);
+    for (size_t k = 0; k < n; ++k) values[k] = f->vals + s->offs[k];
+    exec_op_message(m, *f, s->kind, s->aux, n, values.data(), s->lens.data());
+    return s->kind == 0 ? 0 : 1;
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept {
+  try {
+    if (s->lv != s->n_idx && s->lv != 1)
+      throw std::invalid_argument("StanLIR: assignment size mismatch");
+    double* const vals = f->vals;
+    const double* const idx = vals + s->idx_off;
+    const int64_t n = s->n_idx;
+    int64_t small[64];
+    std::unique_ptr<int64_t[]> big;
+    int64_t* at = small;
+    if (n > 64) {
+      big = std::make_unique<int64_t[]>((size_t)n);
+      at = big.get();
+    }
+    for (int64_t k = 0; k < n; ++k)
+      at[k] = helper_checked_index(idx[k], s->size);
+    if (s->save_old) {
+      f->tape.reserve_f64(f->tape.f64_top + n);
+      for (int64_t k = 0; k < n; ++k)
+        f->tape.f64[f->tape.f64_top + k] = vals[s->x_off + at[k]];
+      f->tape.f64_top += n;
+    }
+    if (s->y_off != s->x_off)
+      std::memmove(vals + s->y_off, vals + s->x_off,
+                   (size_t)s->size * sizeof(double));
+    const double* const vv = vals + s->v_off;
+    double* const yv = vals + s->y_off;
+    for (int64_t k = 0; k < n; ++k) yv[at[k]] = vv[s->lv == 1 ? 0 : k];
+    return 0;
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_index(IrFrame* f, double raw, int64_t size) noexcept {
+  try {
+    (void)helper_checked_index(raw, size);
+    throw std::out_of_range("index out of range");
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_check_index(IrFrame* f, double raw, int64_t size,
+                            uint32_t sub) noexcept {
+  try {
+    const Module& m = *static_cast<const Module*>(f->module);
+    exec_check_index_fail(m, raw, size, sub);
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_cast_i32(IrFrame* f) noexcept {
+  try {
+    throw std::domain_error("StanLIR: real value out of the range of int");
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_range(IrFrame* f) noexcept {
+  try {
+    throw std::domain_error("logical range exceeds graph capacity");
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_tape_underflow(IrFrame* f, int32_t which) noexcept {
+  try {
+    switch (which) {
+      case 0:
+        throw std::logic_error("StanLIR: f64 tape underflow");
+      case 1:
+        throw std::logic_error("StanLIR: bit tape underflow");
+      case 2:
+        throw std::logic_error("StanLIR: trip tape underflow");
+      default:
+        throw std::logic_error("StanLIR: scratch underflow");
+    }
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_logic(IrFrame* f, const char* msg) noexcept {
+  try {
+    throw std::logic_error(msg);
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_throw_invalid_arg(IrFrame* f, const char* msg) noexcept {
+  try {
+    throw std::invalid_argument(msg);
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+namespace {
+struct ChunkLayout {
+  ChunkHeader* hdr;
+  int32_t* order;
+  int32_t* pos;
+  double* lanes;
+  double* log_val;
+  uint8_t* site_comp;
+  uint8_t* log_comp;
+};
+ChunkLayout chunk_layout(void* buf, int64_t max_sites, int64_t max_log) {
+  auto* p = static_cast<uint8_t*>(buf);
+  ChunkLayout l;
+  l.hdr = reinterpret_cast<ChunkHeader*>(p);
+  p += (sizeof(ChunkHeader) + 7) & ~size_t{7};
+  l.order = reinterpret_cast<int32_t*>(p);
+  p += max_sites * (int64_t)sizeof(int32_t);
+  l.pos = reinterpret_cast<int32_t*>(p);
+  p += max_sites * (int64_t)sizeof(int32_t);
+  l.lanes = reinterpret_cast<double*>(p);
+  p += max_sites * 64 * (int64_t)sizeof(double);
+  l.log_val = reinterpret_cast<double*>(p);
+  p += max_log * (int64_t)sizeof(double);
+  l.site_comp = p;
+  p += max_sites;
+  l.log_comp = p;
+  return l;
+}
+}  // namespace
+
+int64_t chunk_buf_bytes(int64_t max_sites, int64_t max_log) noexcept {
+  const int64_t hdr_bytes = (int64_t)((sizeof(ChunkHeader) + 7) & ~size_t{7});
+  const int64_t raw = hdr_bytes + max_sites * 8 + max_sites * 64 * 8 +
+                      max_log * 8 + max_sites + max_log;
+  return (raw + 7) & ~int64_t{7};
+}
+
+void h_chunk_reset(IrFrame* f, void* buf, int64_t max_sites,
+                   int64_t max_log) noexcept {
+  const ChunkLayout l = chunk_layout(buf, max_sites, max_log);
+  l.hdr->lane = 0;
+  l.hdr->n_sites = 0;
+  l.hdr->n_log = 0;
+  l.hdr->max_sites = max_sites;
+  l.hdr->max_log = max_log;
+  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
+  if (cache) {
+    l.hdr->prev_chunk = cache->active_chunk;
+    cache->active_chunk = buf;
   } else {
-    p = interpret_op_prepare(*s->m, s->fn, *f, OpId{s->op}, s->sk);
-    if (p) {
-      try {
-        cache->ops.emplace(s->uid, p);
-      } catch (...) {  // out of memory: release the op and interpret
-        interpret_op_release(p);
-        p = nullptr;
+    l.hdr->prev_chunk = nullptr;
+  }
+  for (int64_t k = 0; k < max_sites; ++k) l.pos[k] = -1;
+}
+
+void h_chunk_record(void* buf, int32_t site_idx, int32_t comp,
+                    double v) noexcept {
+  auto* hdr = static_cast<ChunkHeader*>(buf);
+  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
+  if (l.pos[site_idx] < 0) {
+    l.pos[site_idx] = (int32_t)hdr->n_sites;
+    l.order[hdr->n_sites++] = site_idx;
+    l.site_comp[site_idx] = (uint8_t)(comp != 0 ? 1 : 0);
+    std::memset(l.lanes + (int64_t)site_idx * 64, 0, 64 * sizeof(double));
+  }
+  l.lanes[(int64_t)site_idx * 64 + hdr->lane] += v;
+  if (hdr->n_log < hdr->max_log) {
+    const int64_t li = hdr->n_log++;
+    l.log_val[li] = v;
+    l.log_comp[li] = (uint8_t)(comp != 0 ? 1 : 0);
+  }
+}
+
+void h_chunk_commit(IrFrame* f, void* buf) noexcept {
+  auto* hdr = static_cast<ChunkHeader*>(buf);
+  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
+  if (cache && cache->active_chunk == buf)
+    cache->active_chunk = hdr->prev_chunk;
+  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
+  double tent_lp = f->lp;
+  double tent_comp = f->lp_comp;
+  bool ok = true;
+  for (int64_t k = 0; k < hdr->n_sites; ++k) {
+    const int32_t si = l.order[k];
+    const double cs = chunk_reduce_64_plain(l.lanes + (int64_t)si * 64);
+    if (l.site_comp[si]) {
+      if (!try_combine_chunk_comp(tent_lp, tent_comp, cs, tent_lp, tent_comp)) {
+        ok = false;
+        break;
       }
+    } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
+      ok = false;
+      break;
     }
   }
-  if (!p) return interpret_op(*s->m, s->fn, *f, OpId{s->op});
-  return interpret_op_cached(p, *s->m, s->fn, *f, OpId{s->op});
+  if (ok) {
+    f->lp = tent_lp;
+    f->lp_comp = tent_comp;
+  } else {
+    for (int64_t k = 0; k < hdr->n_log; ++k) {
+      if (l.log_comp[k])
+        fold_add(f->lp, l.log_val[k], f->lp_comp);
+      else
+        f->lp += l.log_val[k];
+    }
+  }
+}
+
+namespace {
+void unwind_chunk_chain(IrFrame* f, void* buf) noexcept {
+  if (!buf) return;
+  auto* hdr = static_cast<ChunkHeader*>(buf);
+  unwind_chunk_chain(f, hdr->prev_chunk);
+  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
+  for (int64_t k = 0; k < hdr->n_log; ++k) {
+    if (l.log_comp[k])
+      fold_add(f->lp, l.log_val[k], f->lp_comp);
+    else
+      f->lp += l.log_val[k];
+  }
+}
+}  // namespace
+
+void h_chunk_unwind(IrFrame* f) noexcept {
+  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
+  if (!cache || !cache->active_chunk) return;
+  void* head = cache->active_chunk;
+  cache->active_chunk = nullptr;
+  unwind_chunk_chain(f, head);
 }
 
 int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,
@@ -423,7 +691,7 @@ void bind_views(IrFrame* f, const KernelSlot* s, KernelCtx& ctx,
     ctx.in[k] = Desc{kin(f, s, k), s->in_len[k]};
     ctx.in_adj[k] = backward
                         ? Desc{s->in_adj[k] >= 0 ? adj + s->in_adj[k] : nullptr,
-                               s->in_len[k]}
+                               s->in_adj_len[k]}
                         : Desc{nullptr, 0};
   }
   ctx.n_in = s->n;
@@ -509,6 +777,24 @@ int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept {
   return s->n_fold > 0 ? kernel_fold(f, s) : kernel_call(f, s);
 }
 
+int32_t h_density_bwd_fold(IrFrame* f, const DensityBwdSlot* s) noexcept {
+  try {
+    const auto run = [&]() -> int32_t {
+      density_bwd_apply(
+          f->tape, s->scratch_len, s->is_read != 0, s->ow != 0,
+          s->out_adj >= 0 ? f->adj + s->out_adj : nullptr, [&](auto&& apply) {
+            for (int k = 0; k < s->n_args; ++k)
+              apply(f->adj + s->arg_cell[k], s->arg_off[k], s->arg_len[k]);
+          });
+      return 0;
+    };
+    if (s->n_fold == 0) return run();
+    return run_kernel_fold_cells(f->adj, s->fold, s->n_fold, run);
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
 // Stores the fields of each fast-path kernel call's own context that stay
 // the same from call to call, as h_kernel stores them. The per-call code
 // stores the output adjoints and the scratch.
@@ -560,6 +846,49 @@ int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
       unary_pullback(uop, uaux, xv[n], yv[n], sv[n], t);
       const int64_t i = r->sa ? n : 0;
       h_fold_cell(c + i, e ? e + i : nullptr, t);
+    }
+    return 0;
+  } catch (...) {
+    return store_exception(f);
+  }
+}
+
+int32_t h_adj_bin_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
+  try {
+    double* const adj = f->adj;
+    double* const ca = r->ca >= 0 ? adj + r->ca : nullptr;
+    double* const cb = r->cb >= 0 ? adj + r->cb : nullptr;
+    double* const ea = r->ea >= 0 ? adj + r->ea : nullptr;
+    double* const eb = r->eb >= 0 ? adj + r->eb : nullptr;
+    const double* const av = f->vals + r->va;
+    const double* const bv = f->vals + r->vb;
+    const double* const yv = f->vals + r->vy;
+    const double* const sv = f->vals + r->vseed;
+    const BinaryOp bop = (BinaryOp)r->op_aux;
+    const uint8_t law = r->law;
+    for (int64_t n = 0; n < r->len; ++n) {
+      const int64_t ia = n * r->sa, ib = n * r->sb;
+      double ta = -0.0, tb = -0.0;
+      const double t = sv[n];
+      switch (bop) {
+        case BinaryOp::Add:
+          ta += t;
+          tb += t;
+          break;
+        case BinaryOp::Sub:
+          ta += t;
+          tb -= t;
+          break;
+        case BinaryOp::Mul:
+          ta += t * bv[ib];
+          tb += t * av[ia];
+          break;
+        default:
+          binary_pullback(bop, law, av[ia], bv[ib], yv[n], t, ta, tb);
+          break;
+      }
+      if (ca) h_fold_cell(ca + ia, ea ? ea + ia : nullptr, ta);
+      if (cb) h_fold_cell(cb + ib, eb ? eb + ib : nullptr, tb);
     }
     return 0;
   } catch (...) {
@@ -709,6 +1038,9 @@ PureBinary pure_binary(uint16_t op) noexcept {
 }
 
 double std_log_pure(double x) noexcept { return std::log(x); }
+double std_fma_pure(double a, double b, double c) noexcept {
+  return std::fma(a, b, c);
+}
 double erfc_slope_pure(double x) noexcept {
   return block_math::erfc_slope_scalar(x);
 }

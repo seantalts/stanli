@@ -405,12 +405,14 @@ def test_transformed_data_resize_across_seeds():
           theta ~ normal(mu, 1);
         }
         """)
+    orig_n = m.n_unconstrained
     seen_sizes = set()
     for seed in range(1, 15):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             whitened, rep = stanli.laplace_whiten(m, latent=["theta"], seed=seed)
-        assert rep.n == m.n_unconstrained == whitened.n_unconstrained
+        assert rep.n == whitened.n_unconstrained
+        assert m.n_unconstrained == orig_n
         assert rep.n_latent == rep.n - 1 and rep.n_theta == 1
         assert rep.L.shape == (rep.n, rep.n)
         val, grad = whitened.log_prob_grad(np.zeros(rep.n))

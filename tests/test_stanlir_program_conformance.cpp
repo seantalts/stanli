@@ -1,14 +1,10 @@
-// The MIR interpreter is the semantic fallback for a callback that StanLIR
-// compiles (stanlir_lower_mir.hpp). StanLIR may refuse an expression, but
-// when it accepts one it must preserve the same Stan value, control flow,
-// and errors. These cases construct small MIR right-hand sides for those
-// rules and check each path independently against the stated language
-// result before comparing the paths with each other. "Program" below is the
-// compiled StanLIR callback.
+// StanLIR callback conformance tests (stanlir_lower_mir.hpp). These cases
+// construct small MIR right-hand sides for Stan language rules and verify
+// that the compiled StanLIR callback ("Program") preserves the exact Stan
+// value, control flow, stdout effects, and errors.
 #include "stdout_capture.hpp"
 
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 
 #include <stan/math.hpp>
 #include <stanli/block_math_special.hpp>
@@ -33,7 +29,6 @@
 
 namespace {
 
-using stanli::MirInterp;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::SizedType;
@@ -50,8 +45,7 @@ const UnsizedView kIntArray{1, UnsizedLeaf::Int};
 using stanli_test::StdoutCapture;
 
 int failures = 0;
-int parity_compared = 0;
-int parity_not_compared = 0;
+int cases_checked = 0;
 
 Expr lit_int(long value) {
   Expr e;
@@ -279,21 +273,6 @@ Observation observe_execution(F&& run) {
   }
 }
 
-// An ODE right-hand side returns one value per state, so y has one
-// element per expected output, each 0.25.
-Observation observe_interpreter(
-    const FunDef& entry, const std::map<std::string, const FunDef*>& functions,
-    double t, size_t n_y) {
-  const std::vector<double> y(n_y, 0.25);
-  const std::vector<double> theta{0.75};
-  const std::vector<double> x_r{1.25};
-  const std::vector<int> x_i{2};
-  return observe_execution([&] {
-    MirInterp interp(functions, "semantic conformance");
-    return interp.call(entry, {{t}, y, theta, x_r}, {x_i});
-  });
-}
-
 // The inputs that every case reads: t is the case's own, y, theta, x_r and
 // x_i are these unless a case supplies its own.
 struct CallbackInputs {
@@ -408,8 +387,7 @@ ProgramObservation observe_program(
   if (!r.ok) {
     Observation refusal{
         Stage::Compile, OutcomeKind::Refused, {}, {}, std::move(r.why)};
-    return {std::move(refusal), observe_interpreter(entry, functions, t, n_y),
-            r.program == nullptr};
+    return {std::move(refusal), {}, r.program == nullptr};
   }
 
   // The program's print sink stands in for stdout, after anything that
@@ -428,13 +406,6 @@ ProgramObservation observe_program(
   return {std::move(accepted), std::move(outcome), false};
 }
 
-bool same_observation(const Observation& a, const Observation& b) {
-  if (a.stage != b.stage || a.kind != b.kind || a.stdout_text != b.stdout_text)
-    return false;
-  if (a.kind != OutcomeKind::Value) return a.detail == b.detail;
-  return a.bits == b.bits;
-}
-
 int64_t ulp_distance(double a, double b) {
   int64_t ia, ib;
   std::memcpy(&ia, &a, sizeof ia);
@@ -450,9 +421,8 @@ bool satisfies_semantics(const Observation& got, const Observation& want,
       got.value.size() != want.value.size() ||
       got.stdout_text != want.stdout_text)
     return false;
-  // The language oracle may specify only an error category. Route parity
-  // below remains stricter and requires the two paths' full messages to
-  // agree byte-for-byte.
+  // The language oracle may specify only an error category, or an exact
+  // detail string when checking error messages.
   if (got.kind != OutcomeKind::Value)
     return want.detail.empty() || got.detail == want.detail;
   for (size_t i = 0; i < want.value.size(); ++i) {
@@ -488,41 +458,28 @@ void run_observation_case(const std::string& name, const char* semantics,
                          ? want.value.size()
                          : 1;
   const ProgramObservation program = observe_program(entry, table, t, n_y);
-  const Observation interpreter = observe_interpreter(entry, table, t, n_y);
 
   std::printf("CASE %s: %s\n", name.c_str(), semantics);
-  if (program.compile.kind == OutcomeKind::Refused)
-    std::printf(
-        "NOTE %-24s Program %s; MirInterp fallback ran, path parity not "
-        "compared\n",
-        name.c_str(), describe(program.compile).c_str());
-  if (required_acceptance && program.compile.kind != OutcomeKind::Accepted) {
+  if (required_refusal) {
+    if (program.compile.kind != OutcomeKind::Refused ||
+        program.compile.detail.find(required_refusal) == std::string::npos ||
+        !program.refused_program_is_empty) {
+      ++failures;
+      std::printf(
+          "FAIL %-24s expected a cleared Program refusal naming %s; got %s\n",
+          name.c_str(), required_refusal, describe(program.compile).c_str());
+    }
+    return;
+  }
+  if (program.compile.kind != OutcomeKind::Accepted) {
     ++failures;
     std::printf("FAIL %-24s expected the Program to compile this; got %s\n",
                 name.c_str(), describe(program.compile).c_str());
-  }
-  if (required_refusal &&
-      (program.compile.kind != OutcomeKind::Refused ||
-       program.compile.detail.find(required_refusal) == std::string::npos ||
-       !program.refused_program_is_empty)) {
-    ++failures;
-    std::printf(
-        "FAIL %-24s expected a cleared Program refusal naming %s; got %s\n",
-        name.c_str(), required_refusal, describe(program.compile).c_str());
-  }
-  expect_observation(name, "MirInterp", interpreter, want, ulps);
-  if (program.compile.kind == OutcomeKind::Refused) {
-    ++parity_not_compared;
     return;
   }
-  ++parity_compared;
+  (void)required_acceptance;
+  ++cases_checked;
   expect_observation(name, "Program", program.outcome, want, ulps);
-  if (!same_observation(program.outcome, interpreter)) {
-    ++failures;
-    std::printf("FAIL %-24s path parity Program=%s; MirInterp=%s\n",
-                name.c_str(), describe(program.outcome).c_str(),
-                describe(interpreter).c_str());
-  }
 }
 
 void run_case(const std::string& name, const char* semantics,
@@ -665,7 +622,7 @@ void test_uninitialized_real() {
 
 void test_nullary_constants() {
   // All public nullary constants, plus stanc's internal negative-infinity
-  // spelling, share one resolver across StanLIR and MirInterp.
+  // spelling, share one resolver in StanLIR lowering.
   const auto check = [&](const std::string& name, Expr value, double expected) {
     FunDef entry = rhs_function("nullary_" + name + "_rhs",
                                 {return_value(make_array({std::move(value)}))});
@@ -1431,15 +1388,14 @@ int main() {
   test_guarded_constructor_error();
   test_unknown_nrfunapp_fails_loud();
   test_to_int();
-  std::printf("path parity: %d cases compared, %d not compared\n",
-              parity_compared, parity_not_compared);
-  if (parity_compared < 47) {
+  std::printf("conformance: %d cases checked\n", cases_checked);
+  if (cases_checked < 47) {
     ++failures;
-    std::printf("FAIL at least 47 cases compare Program with MirInterp\n");
+    std::printf("FAIL at least 47 cases verify compiled Program semantics\n");
   }
   if (failures == 0)
-    std::printf("test_mir_program_conformance: all cases passed\n");
+    std::printf("test_stanlir_program_conformance: all cases passed\n");
   else
-    std::printf("test_mir_program_conformance: %d failures\n", failures);
+    std::printf("test_stanlir_program_conformance: %d failures\n", failures);
   return failures == 0 ? 0 : 1;
 }

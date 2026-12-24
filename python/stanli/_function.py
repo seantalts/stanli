@@ -1,6 +1,7 @@
 """Python/NumPy adapter for the native, value-only Stan function interface."""
 import ctypes
 from collections.abc import Mapping
+import os
 
 import numpy as np
 
@@ -8,6 +9,11 @@ from . import _abi
 from ._compile import _resolve_program
 from ._output import _mir_has_messages, _native_output
 from ._runtime import _lib
+
+_getpid = os.getpid
+_FUNCTION_FORK_ERROR = (
+    "this stanli Function was created in a different process before fork(); "
+    "build a new Function in the child process")
 
 
 _INT_MIN = np.iinfo(np.intc).min
@@ -68,6 +74,7 @@ class Function:
     def __init__(self, name, *, stan_file=None, stan_code=None, mir=None,
                  include_paths=None):
         self._function = None
+        self._pid = _getpid()
         if not isinstance(name, str) or not name or "\0" in name:
             raise ValueError("function name must be a nonempty string without NUL")
         self.name = name
@@ -81,11 +88,19 @@ class Function:
             raise RuntimeError(err.value.decode())
 
     def __del__(self):
-        if getattr(self, "_function", None):
-            _lib.stanli_function_free(self._function)
+        try:
+            if getattr(self, "_pid", None) != _getpid():
+                return
+        except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
+            return
+        fn = getattr(self, "_function", None)
+        if fn:
             self._function = None
+            _lib.stanli_function_free(fn)
 
     def __call__(self, arguments=None, /, **kwargs):
+        if self._pid != _getpid():
+            raise RuntimeError(_FUNCTION_FORK_ERROR)
         if arguments is None:
             arguments = kwargs
         elif kwargs:

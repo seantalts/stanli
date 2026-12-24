@@ -795,9 +795,8 @@ struct IrFrame {
   // a loop, or of several terms): added to lp when the function that made
   // them returns.
   double lp_comp = 0.0;
-  // The C++ JIT's fallback ops as prepared for this frame (FrameOpCache),
-  // owned by the SiteStorage that bound the frame; null for a frame that
-  // has none, whose fallback ops run uncached.
+  // Per-frame scratch for the C++ JIT (FrameOpCache: tile bank for FOR_BLOCK
+  // and chunk-reduce loops), owned by the SiteStorage that bound the frame.
   void* op_cache = nullptr;
   // Per-site LIFO KernelState stacks (one per KernelSite when any site in the
   // module has KernelSite::state_stack; otherwise null).
@@ -1112,20 +1111,20 @@ struct FastGradFn {
 // The kernel contexts and states of a module's sites, which every frame
 // that runs the module's functions needs. InterpRunner owns one, and so
 // does the passes' evaluator, which runs single ops of High-stage IR.
-// Ops that a C++ JIT fallback has prepared for one frame (each holds
-// pointers into the frame's memory), by the fallback slot's unique id.
+// Per-frame scratch owned by SiteStorage for C++ JIT block loops.
 struct FrameOpCache {
   FrameOpCache() = default;
   FrameOpCache(const FrameOpCache&) = delete;
   FrameOpCache& operator=(const FrameOpCache&) = delete;
-  ~FrameOpCache();
-  std::unordered_map<uint64_t, void*> ops;
+  ~FrameOpCache() = default;
   // 64-byte-aligned tile scratch for C++ JIT FOR_BLOCK loops (h_block_bank).
   // Owned per frame rather than thread_local to avoid non-trivial TLS
   // destructors in Windows MinGW-w64 static-posix DLLs.
   std::unique_ptr<double[]> block_bank_raw;
   double* block_bank = nullptr;
   int64_t block_bank_cap = 0;
+  // Active non-block kForChunkReduce capture buffer (for replay on error).
+  void* active_chunk = nullptr;
 };
 
 // Per-site LIFO pool of KernelState instances for stateful kernels called
@@ -1242,7 +1241,7 @@ class InterpRunner {
   // chunk accumulation bindings once at state construction).
   std::vector<int64_t> param_lengths() const;
   // log_prob<double>: the plain function, values only.
-  double forward_double(const double* params);
+  double forward_double(const double* params, WaRng* rng = nullptr);
   void write_array(const double* params, double* out, WaRng* rng = nullptr);
   // A callback: results of the Fwd, then one vector-Jacobian product per
   // seed. Multi-sweep pairs allow any number of backward sweeps.

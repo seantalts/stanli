@@ -55,14 +55,8 @@ const char* layout(const stanli::FunctionSpec& spec) {
   switch (density.shape) {
     case stanli::DensityShape::Plain:
       return "density_plain";
-    case stanli::DensityShape::PoissonBinomial:
-      return "density_poisson_binomial";
     case stanli::DensityShape::Categorical:
       return "density_categorical";
-    case stanli::DensityShape::FirstMatrixRows:
-      return "density_first_matrix_rows";
-    case stanli::DensityShape::FirstMatrixDimensions:
-      return "density_first_matrix_dimensions";
     case stanli::DensityShape::VectorizedVectors:
       return "density_vectorized_vectors";
     case stanli::DensityShape::LastMatrixRowsAndRepetitions:

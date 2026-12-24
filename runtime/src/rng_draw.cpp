@@ -1,10 +1,8 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/rng_draw.hpp>
 
-#include "mir_tuples.hpp"
-
 #include <stanli/function_registry.hpp>
-#include <stanli/higher_order_eval.hpp>
-#include <stanli/mir_interp.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 // Some Stan Math headers below call these without including them.
@@ -705,145 +703,6 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
           rng_matrix(a[0]), rng_vector(a[1]), rng_vector(a[2]), g));
   }
   throw std::logic_error("unknown library RNG family");
-}
-
-namespace {
-// A library RNG call in the interpreter, with the same argument rules as the
-// graph lowering: the containers are single vectors and matrices, and a row
-// vector design matrix for the GLM RNG is one row.
-bool interpreted_library_rng(const LibraryRngSpec& spec, const mir::Expr& e,
-                             const std::vector<DataMap::Entry>& av,
-                             DataMap::Entry* out, WaRng& rng) {
-  if (av.size() != spec.arity) return false;
-  RngArgument args[3]{};
-  for (size_t k = 0; k < spec.arity; ++k) {
-    const mir::UnsizedView& type = e.args[k].unsized;
-    if (type.depth != 0) return false;
-    const DataMap::Entry& v = av[k];
-    args[k] = {v.r.data(), v.r.size(),
-               spec.args[k] == RngArgumentKind::Real ||
-                   spec.args[k] == RngArgumentKind::Int};
-    if (spec.args[k] == RngArgumentKind::Matrix) {
-      if (spec.family == LibraryRng::BernoulliLogitGlm && k == 0 &&
-          type.leaf == mir::UnsizedLeaf::RowVector && v.dims.size() == 1) {
-        args[k].rows = 1;
-        args[k].cols = static_cast<size_t>(v.dims[0]);
-        continue;
-      }
-      if (type.leaf != mir::UnsizedLeaf::Matrix || v.dims.size() != 2)
-        return false;
-      args[k].rows = static_cast<size_t>(v.dims[0]);
-      args[k].cols = static_cast<size_t>(v.dims[1]);
-    }
-  }
-  RngDraw draw = library_rng_draw(spec, args, spec.arity, rng);
-  out->r = std::move(draw.values);
-  out->is_int = spec.result == RngResultKind::Int ||
-                spec.result == RngResultKind::IntArray;
-  out->dims.clear();
-  if (spec.result == RngResultKind::Matrix)
-    out->dims = {draw.rows, draw.cols};
-  else if (spec.result != RngResultKind::Int)
-    out->dims = {static_cast<int64_t>(out->r.size())};
-  out->i.clear();
-  if (out->is_int)
-    for (double x : out->r) out->i.push_back(static_cast<int>(x));
-  return true;
-}
-}  // namespace
-
-bool interpreted_rng_call(MirInterp& in, const mir::Expr& e,
-                          DataMap::Entry* out, WaRng& rng) {
-  const std::string& f = e.name;
-  if (e.kind != mir::Expr::FunApp || e.fn_lib != mir::Expr::Lib::StanLib ||
-      e.fn_suffix != mir::FnSuffix::Rng || f.size() < 5)
-    return false;
-  const std::string base = f.substr(0, f.size() - 4);
-
-  std::vector<DataMap::Entry> av;
-  for (const auto& a : e.args) av.push_back(in.eval(a));
-
-  // Vector-valued draw from a mean vector and covariance (or Cholesky
-  // factor) matrix. Admitted shapes share their owning-Eigen helper with
-  // OP_RNG so validation and engine schedules cannot drift between modes.
-  if (base == "multi_normal" || base == "multi_normal_cholesky") {
-    const auto& mu = av.at(0);
-    const auto& S = av.at(1);
-    const int64_t K = (int64_t)mu.r.size();
-    out->dims = {K};
-    out->r.resize(static_cast<size_t>(K));
-    if (S.dims.size() != 2)
-      throw std::logic_error("malformed multi-normal covariance shape");
-    multi_normal_rng_draw(mu.r.data(), mu.r.size(), S.r.data(), S.r.size(),
-                          static_cast<size_t>(S.dims[0]),
-                          static_cast<size_t>(S.dims[1]), out->r.data(),
-                          out->r.size(), rng, base == "multi_normal_cholesky");
-    return true;
-  }
-
-  // Whole-vector concentration argument, one simplex draw.
-  if (base == "dirichlet") {
-    const auto& alpha = av.at(0);
-    const int64_t K = (int64_t)alpha.r.size();
-    out->dims = {K};
-    out->r.resize(static_cast<size_t>(K));
-    dirichlet_rng_draw(alpha.r.data(), alpha.r.size(), out->r.data(),
-                       out->r.size(), rng);
-    return true;
-  }
-
-  // Whole-vector arguments with one integer draw. Use the same owning
-  // Eigen instantiation and validation in every execution path.
-  if (base == "poisson_binomial" || base == "categorical" ||
-      base == "categorical_logit") {
-    const uint8_t variant =
-        base == "poisson_binomial"    ? kPoissonBinomialRngVariant
-        : base == "categorical_logit" ? kCategoricalLogitRngVariant
-                                      : kCategoricalRngVariant;
-    const int k = vector_integer_rng_draw(av.at(0).r.data(), av.at(0).r.size(),
-                                          rng, variant);
-    out->is_int = true;
-    out->i = {k};
-    out->r = {static_cast<double>(k)};
-    return true;
-  }
-
-  if (const LibraryRngSpec* spec = library_rng_spec(f))
-    return interpreted_library_rng(*spec, e, av, out, rng);
-
-  const ScalarRng* family = scalar_rng_family(f);
-  if (!family) return false;
-  const size_t arity = scalar_rng_arity(*family);
-  if (av.size() != arity)
-    throw std::logic_error("malformed scalar RNG arguments");
-
-  RngArgument args[3]{};
-  bool container = false;
-  size_t n = 1;
-  for (size_t k = 0; k < arity; ++k) {
-    const auto& type = e.args[k].unsized;
-    const bool scalar =
-        type.depth == 0 && (type.leaf == mir::UnsizedLeaf::Real ||
-                            type.leaf == mir::UnsizedLeaf::Int);
-    args[k] = {av[k].r.data(), av[k].r.size(), scalar};
-    if (!scalar && !container) n = av[k].r.size();
-    container = container || !scalar;
-  }
-  out->r.resize(n);
-  out->is_int = scalar_rng_is_int(*family);
-  if (container) {
-    container_rng_draw(*family, args, arity, out->r.data(), n, rng);
-    out->dims = {static_cast<int64_t>(n)};
-  } else {
-    double values[3]{};
-    for (size_t k = 0; k < arity; ++k) values[k] = av[k].r.at(0);
-    out->r[0] = scalar_rng_draw(*family, values, arity, rng);
-  }
-  if (out->is_int) {
-    out->i.resize(n);
-    for (size_t k = 0; k < n; ++k) out->i[k] = static_cast<int>(out->r[k]);
-  }
-  return true;
 }
 
 }  // namespace stanli

@@ -2,7 +2,7 @@
 // one for write_array (stanlir_lower_mir.hpp, lower_mir_model).
 //
 // The Lowering here is a host only (lower_host.hpp). It prepares the data
-// (transformed data runs once in the MIR interpreter), evaluates sizes and
+// (transformed data runs once on StanLIR's VM), evaluates sizes and
 // data-only expressions, lays out the parameters and names the columns, and
 // supplies the solver hooks (region_higher_order). The programs come from
 // lower_mir_model alone.
@@ -238,8 +238,8 @@ class DirectHost {
     if (policy == ParallelWriteArray::Force) return true;
     constexpr uint64_t kMinWork = 1000;
     constexpr uint64_t kMaxDataBytes = uint64_t{64} << 20;
-    if (data_payload_bytes(lo_.td.env()) > kMaxDataBytes) return false;
-    LoweringWork work(p_, lo_.int_env_data, lo_.td.env(), kMinWork);
+    if (data_payload_bytes(lo_.td_env) > kMaxDataBytes) return false;
+    LoweringWork work(p_, lo_.int_env_data, lo_.td_env, kMinWork);
     return work.of(p_.generate_quantities) >= kMinWork &&
            work.of(p_.log_prob) >= kMinWork;
   }
@@ -361,7 +361,7 @@ class DirectHost {
     o.funs = &lo_.fun_defs;
     o.in_write_array = write_array;
     o.include_jacobian = options_.include_jacobian;
-    o.propto = lo_.td.propto_context();
+    o.propto = lo_.propto_ctx;
     o.params_len = n_unconstrained_;
     if (!write_array) {
       o.reduce_sum.enabled = true;
@@ -376,6 +376,18 @@ class DirectHost {
     }
     o.extern_int = [this](const mir::Expr& x, long* out) {
       if (!x.data_only) return false;
+      if (x.kind == mir::Expr::Var) {
+        if (auto it = lo_.int_env.find(x.name); it != lo_.int_env.end()) {
+          *out = it->second;
+          return true;
+        }
+        if (const DataMap::Entry* en = lo_.td_find(x.name);
+            en && en->is_int && en->i.size() == 1 && en->dims.empty()) {
+          *out = en->i[0];
+          return true;
+        }
+        return false;
+      }
       auto evaluated = lo_.try_eval_pure(x);
       if (!evaluated || !evaluated->is_int || evaluated->i.size() != 1)
         return false;
@@ -383,56 +395,17 @@ class DirectHost {
       return true;
     };
     o.extern_real = [this](const mir::Expr& x, double* value) {
+      if (x.kind == mir::Expr::Var) {
+        const DataMap::Entry* en = lo_.td_find(x.name);
+        if (!en || en->is_int || en->r.size() != 1 || !en->dims.empty())
+          return false;
+        *value = en->r[0];
+        return true;
+      }
       auto evaluated = lo_.try_eval_pure(x);
       if (!evaluated || evaluated->is_int || evaluated->r.size() != 1)
         return false;
       *value = evaluated->r[0];
-      return true;
-    };
-    o.extern_value = [this](const mir::Expr& x, ir::OuterValue* ov,
-                            std::vector<double>* values) {
-      const bool integer = x.unsized.leaf == mir::UnsizedLeaf::Int;
-      if (!integer && x.unsized.leaf != mir::UnsizedLeaf::Real &&
-          x.unsized.leaf != mir::UnsizedLeaf::Vector &&
-          x.unsized.leaf != mir::UnsizedLeaf::RowVector &&
-          x.unsized.leaf != mir::UnsizedLeaf::Matrix)
-        return false;
-      auto evaluated = lo_.try_eval_pure(x);
-      if (!evaluated || evaluated->is_int != integer) return false;
-      DataMap::Entry& en = *evaluated;
-      if (integer) en.r.assign(en.i.begin(), en.i.end());
-      const size_t depth = x.unsized.depth;
-      const bool matrix = x.unsized.leaf == mir::UnsizedLeaf::Matrix;
-      const size_t leaf_rank =
-          integer || x.unsized.leaf == mir::UnsizedLeaf::Real ? 0
-          : matrix                                            ? 2
-                                                              : 1;
-      if (en.dims.size() != depth + leaf_rank) return false;
-      int64_t len = 1;
-      for (int64_t d : en.dims) len *= d;
-      if ((int64_t)en.r.size() != len) return false;
-      *ov = ir::OuterValue{};
-      ov->len = len;
-      ov->is_int = integer;
-      ov->static_var = false;
-      ov->active = false;
-      const ViewKind leaf =
-          x.unsized.leaf == mir::UnsizedLeaf::Vector      ? ViewKind::Vector
-          : x.unsized.leaf == mir::UnsizedLeaf::RowVector ? ViewKind::RowVector
-          : matrix                                        ? ViewKind::Matrix
-                                                          : ViewKind::Flat;
-      if (matrix) {
-        ov->rows = en.dims[depth];
-        ov->cols = en.dims[depth + 1];
-      }
-      if (depth > 0) {
-        ov->kind = ViewKind::Array;
-        ov->leaf = leaf;
-        ov->dims = en.dims;
-      } else {
-        ov->kind = leaf;
-      }
-      *values = graph_order(en, depth == 0 && matrix, depth > 0 && matrix);
       return true;
     };
     o.extern_ints = [this](const mir::Expr& x, std::vector<long>* values,
@@ -440,6 +413,13 @@ class DirectHost {
       if (!x.data_only || x.unsized.depth == 0 ||
           x.unsized.leaf != mir::UnsizedLeaf::Int)
         return false;
+      if (x.kind == mir::Expr::Var) {
+        const DataMap::Entry* en = lo_.td_find(x.name);
+        if (!en || !en->is_int || en->i.size() != en->r.size()) return false;
+        values->assign(en->i.begin(), en->i.end());
+        *dims = en->dims;
+        return true;
+      }
       auto evaluated = lo_.try_eval_pure(x);
       if (!evaluated || !evaluated->is_int ||
           evaluated->i.size() != evaluated->r.size())
@@ -454,7 +434,7 @@ class DirectHost {
     };
     o.bind_data = [this](const std::string& name, ir::OuterValue* ov,
                          std::vector<double>* values) {
-      DataMap::Entry* en = lo_.td.find(name);
+      DataMap::Entry* en = lo_.td_find(name);
       if (!en) return false;
       const auto dl = lo_.decls.find(name);
       if (en->r.empty() && dl == lo_.decls.end()) return false;
@@ -466,36 +446,6 @@ class DirectHost {
       lo_.validate_view(si, (int64_t)values->size(), "data value ", name);
       *ov = outer_of_slot(lo_, si, (int64_t)values->size(), en->is_int, false);
       return true;
-    };
-    o.fold_results = [this](const mir::Stmt& s,
-                            const std::vector<ir::OuterValue>& views,
-                            std::vector<std::vector<double>>* values) {
-      if (s.fn_args.size() != views.size()) return false;
-      try {
-        (void)lo_.td.exec(s);
-      } catch (const std::exception&) {
-        return false;
-      }
-      values->clear();
-      bool ok = true;
-      for (size_t k = 0; k < views.size(); ++k) {
-        const std::string& name = s.fn_args[k].name;
-        DataMap::Entry* en = lo_.td.find(name);
-        if (!en) {
-          ok = false;
-          continue;
-        }
-        const ir::OuterValue& ov = views[k];
-        const bool nested_matrix =
-            ov.kind == ViewKind::Array && ov.leaf == ViewKind::Matrix;
-        DataMap::Entry value = *en;
-        if (value.is_int && value.r.size() != value.i.size())
-          value.r.assign(value.i.begin(), value.i.end());
-        values->push_back(
-            graph_order(value, ov.kind == ViewKind::Matrix, nested_matrix));
-        lo_.td_erase(name);
-      }
-      return ok;
     };
     o.read_param = [this, write_array](const mir::Stmt& s, ir::ParamRead* pr) {
       const auto found = params_.find(s.decl_id);

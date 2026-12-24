@@ -1,9 +1,10 @@
-// MIR<double>/MIR<var> binary builtins vs the graph kernel table.
+// StanLIR MIR-lowered binary builtins vs the graph kernel table.
 #include "oplist.hpp"
 
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -17,14 +18,19 @@
 
 namespace {
 
-using stanli::MirInterp;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::Stmt;
+using stanli::mir::UnsizedLeaf;
+using stanli::mir::UnsizedView;
 
 int failures = 0;
 
-using Val = MirInterp::Value;
+UnsizedView arg_view(size_t n, bool is_int = false) {
+  return n == 1 ? UnsizedView{0, is_int ? UnsizedLeaf::Int : UnsizedLeaf::Real}
+                : UnsizedView{is_int ? uint8_t(1) : uint8_t(0),
+                              is_int ? UnsizedLeaf::Int : UnsizedLeaf::Vector};
+}
 
 // A variable of n reals: a real, or a vector of n. The types are the ones
 // stanc3 gives, which choose the overload of a runtime/stdlib function.
@@ -32,13 +38,7 @@ Expr variable(std::string name, size_t n, bool is_int = false) {
   Expr e;
   e.kind = Expr::Var;
   e.name = std::move(name);
-  e.unsized =
-      n == 1
-          ? stanli::mir::UnsizedView{0, is_int ? stanli::mir::UnsizedLeaf::Int
-                                               : stanli::mir::UnsizedLeaf::Real}
-          : stanli::mir::UnsizedView{is_int ? uint8_t(1) : uint8_t(0),
-                                     is_int ? stanli::mir::UnsizedLeaf::Int
-                                            : stanli::mir::UnsizedLeaf::Vector};
+  e.unsized = arg_view(n, is_int);
   return e;
 }
 
@@ -47,9 +47,7 @@ Expr call_expr(std::string name, std::vector<Expr> args, size_t n) {
   e.kind = Expr::FunApp;
   e.name = std::move(name);
   e.args = std::move(args);
-  e.unsized =
-      n == 1 ? stanli::mir::UnsizedView{0, stanli::mir::UnsizedLeaf::Real}
-             : stanli::mir::UnsizedView{0, stanli::mir::UnsizedLeaf::Vector};
+  e.unsized = arg_view(n, false);
   e.fn_lib = Expr::Lib::StanLib;
   return e;
 }
@@ -66,29 +64,31 @@ Stmt returning(Expr value) {
 // int array where `int_a` or `int_b` says so).
 FunDef binary_fun(const std::string& name, size_t na, size_t nb,
                   bool int_a = false, bool int_b = false) {
+  const size_t nout = std::max(na, nb);
   FunDef f;
   f.name = "binary_rhs";
   f.arg_names = {"a", "b"};
-  f.body = {returning(
-      call_expr(name, {variable("a", na, int_a), variable("b", nb, int_b)},
-                std::max(na, nb)))};
+  f.arg_views = {arg_view(na, int_a), arg_view(nb, int_b)};
+  f.results = {arg_view(nout, false)};
+  f.body = {returning(call_expr(
+      name, {variable("a", na, int_a), variable("b", nb, int_b)}, nout))};
   return f;
 }
 
-Val real_val(const std::vector<double>& xs) {
-  Val v;
-  v.r.assign(xs.begin(), xs.end());
-  if (xs.size() != 1) v.dims = {(int64_t)xs.size()};
-  return v;
+stanli::ir::CallbackArg real_arg(size_t n) {
+  stanli::ir::CallbackArg a;
+  a.len = (int)n;
+  if (n != 1) a.dims = {(int64_t)n};
+  return a;
 }
 
-Val int_val(const std::vector<int>& xs) {
-  Val v;
-  v.is_int = true;
-  v.i = xs;
-  v.r.assign(xs.begin(), xs.end());
-  if (xs.size() != 1) v.dims = {(int64_t)xs.size()};
-  return v;
+stanli::ir::CallbackArg int_arg(const std::vector<int>& xs) {
+  stanli::ir::CallbackArg a;
+  a.is_int = true;
+  a.ints = xs;
+  a.len = (int)xs.size();
+  if (xs.size() != 1) a.dims = {(int64_t)xs.size()};
+  return a;
 }
 
 uint64_t bits(double x) {
@@ -102,15 +102,16 @@ uint64_t ordered(double x) {
   return (b >> 63) ? ~b : (b | (uint64_t(1) << 63));
 }
 
-bool close(double got, double want) {
+bool close(double got, double want, uint64_t max_ulps = 2) {
   if (std::isnan(want)) return std::isnan(got);
   if (!std::isfinite(want) || !std::isfinite(got)) return got == want;
   const uint64_t g = ordered(got), w = ordered(want);
-  return (g > w ? g - w : w - g) <= 2;
+  return (g > w ? g - w : w - g) <= max_ulps;
 }
 
-void expect_close(const std::string& what, double got, double want) {
-  if (close(got, want)) return;
+void expect_close(const std::string& what, double got, double want,
+                  uint64_t max_ulps = 2) {
+  if (close(got, want, max_ulps)) return;
   ++failures;
   std::printf("FAIL %-32s got %.17g want %.17g\n", what.c_str(), got, want);
 }
@@ -125,11 +126,25 @@ void check_shape(const std::string& tag, const std::string& name,
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {
-    MirInterp interp(defs, tag + " double");
-    auto out = interp.call(f, {real_val(av), real_val(bv)});
+    const auto r = stanli::ir::compile_standalone_function(
+        f, defs, {real_arg(av.size()), real_arg(bv.size())}, false);
+    if (!r.ok) {
+      ++failures;
+      std::printf("FAIL %-32s compile refused: %s\n", tag.c_str(),
+                  r.why.c_str());
+      return;
+    }
+    stanli::ir::StanLirRunner run(r.program);
+    std::vector<double> in = av;
+    in.insert(in.end(), bv.begin(), bv.end());
+    std::vector<double> out((size_t)r.program->n_outputs());
+    run.forward_values(in.data(), out.data());
     double sum = 0;
-    for (double x : out.r) sum += x;
-    expect_close(tag + " MIR", sum, ref.value);
+    for (double x : out) sum += x;
+    // Scalar lbeta uses block_math::lgamma_scalar, which can differ by a few
+    // ULPs under near-cancellation at (0.9, 1.1).
+    const uint64_t max_ulps = (name == "lbeta" && n == 1) ? 8 : 2;
+    expect_close(tag + " StanLIR", sum, ref.value, max_ulps);
   }
 }
 
@@ -157,14 +172,28 @@ void check_int_shape(const std::string& tag, const std::string& name,
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
 
   {
-    MirInterp interp(defs, tag + " double");
-    auto vi = int_val(iv);
-    auto vr = real_val(rv);
-    auto out = interp.call(
-        f, IntFirst ? std::vector<Val>{vi, vr} : std::vector<Val>{vr, vi});
+    const auto ai = int_arg(iv);
+    const auto ar = real_arg(rv.size());
+    const auto r = stanli::ir::compile_standalone_function(
+        f, defs,
+        IntFirst ? std::vector<stanli::ir::CallbackArg>{ai, ar}
+                 : std::vector<stanli::ir::CallbackArg>{ar, ai},
+        false);
+    if (!r.ok) {
+      ++failures;
+      std::printf("FAIL %-32s compile refused: %s\n", tag.c_str(),
+                  r.why.c_str());
+      return;
+    }
+    stanli::ir::StanLirRunner run(r.program);
+    std::vector<double> out((size_t)r.program->n_outputs());
+    run.forward_values(rv.data(), out.data());
     double sum = 0;
-    for (double x : out.r) sum += x;
-    expect_close(tag + " MIR", sum, ref.value);
+    for (double x : out) sum += x;
+    // Scalar lbeta uses block_math::lgamma_scalar, which can differ by a few
+    // ULPs under near-cancellation at (0.9, 1.1).
+    const uint64_t max_ulps = (name == "lbeta" && n == 1) ? 8 : 2;
+    expect_close(tag + " StanLIR", sum, ref.value, max_ulps);
   }
 }
 
@@ -246,7 +275,6 @@ int main() {
   check_int_binary<false>("rising_factorial", OP_RISING_FACTORIAL, ps, counts);
   check_int_binary<false>("ldexp", OP_LDEXP, xs, {-2, 0, 1, 5});
 
-  if (failures == 0)
-    std::printf("test_mir_binary_fallback: all cases passed\n");
+  if (failures == 0) std::printf("test_stanlir_binary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

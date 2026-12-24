@@ -8,17 +8,19 @@
 //   const fits = await Promise.all([1, 2, 3, 4].map((chainId) =>
 //       sample({ mir, data, seed: 1, chainId })));
 //
-// Workers pool up to the hardware's concurrency, so independent calls --
-// one chain each -- run simultaneously. Compiling once and passing `mir`
-// keeps the 3.0 MB compiler in a single worker (or out of the page entirely,
-// if the model's MIR was saved from an earlier compile()). Calls that need
-// the compiler go to a worker that already has it when one is idle, and
-// calls that do not go to other workers first. configure() changes the pool size and dispose()
-// terminates every worker, so that a page can free their memory.
+// Compilation and sampling use separate worker roles so neither pays for the
+// other:
+// - One lazy singleton compiler worker loads only `stanli-compiler.js` (0 bytes
+//   of WASM). It handles compile() sequentially with in-flight deduplication
+//   and a small bounded LRU cache keyed by (code, modelOnly).
+// - A pool of up to `maxWorkers` sampling workers loads only `stanli.js` /
+//   `stanli.wasm` (0 bytes of stanc3). Each worker keeps the lowered model of
+//   its last run, so a later sample() with the same MIR, data (and seed when
+//   transformed data uses an RNG) skips building and JIT-compiling it again.
 //
-// A worker keeps the model of its last run, so a later sample() with the
-// same model and data skips building and compiling it again. Such a call
-// goes to that worker when it is idle.
+// sample({ code }) compiles once on the compiler worker and then dispatches
+// pure MIR to the sampling pool. configure() changes the sampling pool size
+// and dispose() terminates every worker and clears the compile cache.
 
 const pool = [];
 const waiters = [];
@@ -28,25 +30,40 @@ const defaultMaxWorkers = () => Math.max(
 let maxWorkers = null;  // set on first use, so a later navigator counts
 const limit = () => maxWorkers == null ? defaultMaxWorkers() : maxWorkers;
 
-// `hasStanc` is true once the worker has answered with stanc3 loaded.
-// `stancPending` is true while it holds a request that loads stanc3; a
-// failed or cancelled request clears it, so a later preload() tries again.
+const COMPILE_CACHE_MAX = 4;
+let compilerSlot = null;
+const compilerQueue = [];
+const compileCache = new Map();
+const compileInFlight = new Map();
+let disposeToken = { disposed: false, reason: undefined };
+
+function cacheGet(key) {
+  if (!compileCache.has(key)) return undefined;
+  const val = compileCache.get(key);
+  compileCache.delete(key);
+  compileCache.set(key, val);
+  return val;
+}
+
+function cacheSet(key, val) {
+  compileCache.delete(key);
+  compileCache.set(key, val);
+  if (compileCache.size > COMPILE_CACHE_MAX)
+    compileCache.delete(compileCache.keys().next().value);
+}
+
 // `reason` is why dispose() terminated it. `model` is the key of the model
-// that the worker keeps from its last run, or null.
-function spawn(loadsStanc) {
+// that the sampling worker keeps from its last run, or null.
+function spawn() {
   const slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
-                 busy: true, dead: false, hasStanc: false,
-                 stancPending: !!loadsStanc, cancel: null,
+                 busy: true, dead: false, cancel: null,
                  reason: undefined, model: null };
   pool.push(slot);
   return slot;
 }
 
-// The slot is marked at once, so that a call in the same tick (a second
-// preload(), say) already sees which worker will have the compiler.
-function claim(slot, loadsStanc) {
+function claim(slot) {
   slot.busy = true;
-  if (loadsStanc) slot.stancPending = true;
   return Promise.resolve(slot);
 }
 
@@ -62,29 +79,28 @@ function privateSignal(signal) {
       ? AbortSignal.any([signal]) : signal;
 }
 
-// A request that is still waiting for a worker leaves the queue as soon
-// as its signal aborts, so a stopped run gives up its place in line.
-// A waiter is handed a slot, or the error that kept it from getting one.
-// An idle worker that keeps the model for `key` is taken first, and among
-// several, one that has the compiler exactly when `wantStanc` asks for it.
-// Then, with `wantStanc`, an idle worker that has the compiler; without it,
-// an idle worker without the compiler, then a new worker, and only then the
-// compiler's worker. A waiter takes the first worker freed.
-function acquire(signal, wantStanc, loadsStanc, key) {
+function detachWorker(slot) {
+  slot.cancel = null;
+  slot.worker.onmessage = null;
+  slot.worker.onerror = null;
+  slot.worker.onmessageerror = null;
+}
+
+// A request that is still waiting for a sampling worker leaves the queue as
+// soon as its signal aborts, so a stopped run gives up its place in line.
+// An idle worker that keeps the model for `key` is taken first, then any idle
+// worker, then a new worker while below `limit()`.
+function acquire(signal, key) {
   const idle = pool.filter((s) => !s.busy);
-  const keepers = key ? idle.filter((s) => keepsModel(s, key)) : [];
-  const preferred = keepers.find((s) => s.hasStanc === wantStanc) ||
-      keepers[0] || idle.find((s) => s.hasStanc === wantStanc);
-  if (preferred) return claim(preferred, loadsStanc);
-  if (wantStanc && idle.length) return claim(idle[0], loadsStanc);
+  const preferred = (key && idle.find((s) => keepsModel(s, key))) || idle[0];
+  if (preferred) return claim(preferred);
   if (pool.length < limit()) {
     try {
-      return Promise.resolve(spawn(loadsStanc));
+      return Promise.resolve(spawn());
     } catch (e) {
       return Promise.reject(e);
     }
   }
-  if (idle.length) return claim(idle[0], loadsStanc);
   return new Promise((resolve, reject) => {
     const done = () => {
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -118,13 +134,12 @@ function nextWaiter() {
   return null;
 }
 
-// Whether the worker in `slot` keeps the model that a run with `key` needs.
-// The kept seed is null when the model does not depend on it.
+// Whether the sampling worker in `slot` keeps the model that a run with `key`
+// needs. The kept seed is null when the model does not depend on it.
 function keepsModel(slot, key) {
   const m = slot.model;
-  return !!m && m.mir === key.mir && m.code === key.code &&
-      m.modelOnly === key.modelOnly &&
-      m.dataJson === key.dataJson && (m.seed === null || m.seed === key.seed);
+  return !!m && m.mir === key.mir && m.dataJson === key.dataJson &&
+      (m.seed === null || m.seed === key.seed);
 }
 
 function release(slot) {
@@ -144,13 +159,163 @@ function release(slot) {
 // dropped.
 function discard(slot) {
   slot.dead = true;
-  slot.cancel = null;
-  slot.worker.onmessage = null;
-  slot.worker.onerror = null;
-  slot.worker.onmessageerror = null;
+  detachWorker(slot);
   slot.worker.terminate();
   const k = pool.indexOf(slot);
   if (k >= 0) pool.splice(k, 1);
+}
+
+function discardCompiler(slot) {
+  slot.dead = true;
+  detachWorker(slot);
+  slot.worker.terminate();
+  if (compilerSlot === slot) compilerSlot = null;
+}
+
+function drainCompilerQueue() {
+  if ((compilerSlot && compilerSlot.busy) || !compilerQueue.length) return;
+  const job = compilerQueue.shift();
+  if (job.cancelled) {
+    drainCompilerQueue();
+    return;
+  }
+  let slot = compilerSlot;
+  if (!slot || slot.dead) {
+    try {
+      slot = { worker: new Worker(new URL("./worker.js", import.meta.url)),
+               busy: false, dead: false, hasStanc: false, cancel: null,
+               reason: undefined };
+      compilerSlot = slot;
+    } catch (e) {
+      job.reject(e);
+      drainCompilerQueue();
+      return;
+    }
+  }
+  slot.busy = true;
+  const finish = () => {
+    if (!slot.dead) {
+      detachWorker(slot);
+      slot.busy = false;
+    }
+    drainCompilerQueue();
+  };
+  let started = false;
+  const fail = (err) => {
+    if (job.cancelled) return;
+    job.cancelled = true;
+    discardCompiler(slot);
+    job.reject(err);
+    drainCompilerQueue();
+  };
+  const cancel = (err) => {
+    if (job.cancelled) return;
+    job.cancelled = true;
+    if (started) discardCompiler(slot);
+    else if (!slot.dead) {
+      detachWorker(slot);
+      slot.busy = false;
+    }
+    job.reject(err);
+    drainCompilerQueue();
+  };
+  job.setCancel(cancel);
+  slot.cancel = fail;
+  Promise.resolve().then(() => {
+    if (job.cancelled) return;
+    if (slot.dead) {
+      job.cancelled = true;
+      job.reject(slot.reason === undefined
+          ? new Error("stanli: the compiler worker was terminated")
+          : slot.reason);
+      drainCompilerQueue();
+      return;
+    }
+    if (job.msg.cmd === "preload" && slot.hasStanc) {
+      job.resolve({ warmed: true, stanc: true, ms: { preload: 0 } });
+      finish();
+      return;
+    }
+    started = true;
+    const w = slot.worker;
+    w.onmessage = (e) => {
+      const m = e.data;
+      if (m.status) {
+        if (job.onProgress) job.onProgress(m.status);
+        return;
+      }
+      if (m.error) {
+        if (m.stanc === true) slot.hasStanc = true;
+        job.reject(new Error(m.error));
+      } else {
+        if (job.msg.stanc === true || job.msg.cmd === "compile")
+          slot.hasStanc = true;
+        job.resolve(m.done);
+      }
+      finish();
+    };
+    w.onerror = (e) => {
+      fail(new Error("stanli worker: " + (e && e.message ||
+                                          "failed to load")));
+    };
+    w.onmessageerror = () => {
+      fail(new Error("stanli worker: a reply could not be deserialized"));
+    };
+    w.postMessage(job.msg);
+  });
+}
+
+function enqueueCompiler(msg, opts) {
+  let cancelFn = null;
+  const promise = new Promise((resolve, reject) => {
+    const job = {
+      msg,
+      onProgress: opts && opts.onProgress,
+      cancelled: false,
+      resolve: (v) => { job.cancelled = true; resolve(v); },
+      reject: (e) => { job.cancelled = true; reject(e); },
+      setCancel: (fn) => { cancelFn = fn; },
+    };
+    cancelFn = (err) => {
+      if (job.cancelled) return;
+      job.cancelled = true;
+      const k = compilerQueue.indexOf(job);
+      if (k >= 0) compilerQueue.splice(k, 1);
+      reject(err);
+    };
+    compilerQueue.push(job);
+    drainCompilerQueue();
+  });
+  if (opts && opts.setCancel) opts.setCancel((err) => cancelFn(err));
+  return promise;
+}
+
+function preloadCompiler(opts) {
+  const signal = privateSignal(opts.signal);
+  if (signal && signal.aborted) return Promise.reject(signal.reason);
+  if (compilerSlot && !compilerSlot.dead && compilerSlot.hasStanc)
+    return Promise.resolve({ warmed: true, stanc: true, ms: { preload: 0 } });
+  let cancelJob = null;
+  let onAbort = null;
+  const detach = () => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+    onAbort = null;
+  };
+  const jobPromise = enqueueCompiler(
+      { cmd: "preload", stanc: true, wasm: false },
+      { onProgress: opts.onProgress,
+        setCancel: (fn) => { cancelJob = fn; } });
+  if (!signal) return jobPromise;
+  return new Promise((resolve, reject) => {
+    onAbort = () => {
+      if (!signal.aborted) return;
+      detach();
+      if (cancelJob) cancelJob(signal.reason);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort);
+    jobPromise.then(resolve, reject).finally(detach);
+  });
 }
 
 // Grace period for a cooperatively-cancelled worker to exit its C poll_cb
@@ -196,29 +361,21 @@ function refill() {
 
 // `opts.signal` is an optional AbortSignal. Aborting it rejects the
 // request with the signal's reason (an AbortError unless the caller gave
-// another) and terminates the worker if the request already holds one.
-// Once the worker has answered, an abort changes nothing. `msg.stanc`
-// says whether the request loads stanc3 in its worker, and
-// `opts.wantStanc` overrides which worker it would rather have. A run
-// passes the key of its model as `opts.modelKey`.
+// another) and terminates the worker if the request already holds one (unless
+// cooperative SharedArrayBuffer cancel succeeds). Once the worker has
+// answered, an abort changes nothing. A run passes the key of its model as
+// `opts.modelKey`.
 function request(msg, opts) {
   const signal = privateSignal(opts.signal);
   if (signal && signal.aborted) return Promise.reject(signal.reason);
-  const loadsStanc = msg.stanc === true;
-  const wantStanc = opts.wantStanc == null ? loadsStanc : opts.wantStanc;
   const key = opts.modelKey || null;
-  return acquire(signal, wantStanc, loadsStanc, key).then((slot) => {
-    // A waiter is handed its slot unmarked.
-    if (loadsStanc) slot.stancPending = true;
-    const unmark = () => { if (loadsStanc) slot.stancPending = false; };
+  return acquire(signal, key).then((slot) => {
     // dispose() can terminate the worker before this call reaches it.
     if (slot.dead) {
-      unmark();
       throw slot.reason === undefined
           ? new Error("stanli: the worker was terminated") : slot.reason;
     }
     if (signal && signal.aborted) {
-      unmark();
       release(slot);
       throw signal.reason;
     }
@@ -236,10 +393,7 @@ function request(msg, opts) {
       }
       if (onAbort) signal.removeEventListener("abort", onAbort);
       onAbort = null;
-      w.onmessage = null;
-      w.onerror = null;
-      w.onmessageerror = null;
-      slot.cancel = null;
+      detachWorker(slot);
     };
     return new Promise((resolve, reject) => {
       const settle = (f, x) => {
@@ -261,24 +415,19 @@ function request(msg, opts) {
           return;
         }
         if (m.cancelled) {
-          if (m.stanc === true) slot.hasStanc = true;
           if (key && typeof m.tdRng === "boolean")
             slot.model = { ...key, seed: m.tdRng ? key.seed : null };
           settle(reject, signal && signal.aborted
               ? signal.reason : new Error("stanli: the run was cancelled"));
           return;
         }
-        // An error reply says whether the worker has the compiler, since
-        // the error may have come from loading it.
         // A run leaves its model in the worker when it succeeds, and none
         // when it fails.
         if (m.error) {
-          if (m.stanc === true) slot.hasStanc = true;
           if (key) slot.model = null;
           settle(reject, cancelSent && signal && signal.aborted
               ? signal.reason : new Error(m.error));
         } else {
-          if (loadsStanc) slot.hasStanc = true;
           if (key)
             slot.model = { ...key, seed: m.done.tdRng ? key.seed : null };
           if (cancelSent && signal && signal.aborted)
@@ -324,39 +473,34 @@ function request(msg, opts) {
       w.postMessage(cancelBuf ? { ...msg, cancel: cancelBuf } : msg);
     }).finally(() => {
       detach();
-      unmark();
       if (!slot.dead) release(slot);
     });
   });
 }
 
-/** Load the heavy artifacts before they are needed. Resolves when one
- * worker holds the parsed stanc3 compiler and `chains - 1` more hold the
- * instantiated wasm runtime, so a later compile() or sample() starts at
- * full speed instead of paying the fetch+parse on the user's click.
- * Safe to call more than once; the pool reuses warmed workers, and once a
- * worker has the compiler no other worker loads it for preload().
+/** Load the heavy artifacts before they are needed. Resolves when the
+ * dedicated compiler worker holds the parsed stanc3 compiler (without WASM)
+ * and `chains` sampling workers hold the instantiated WASM runtime (without
+ * stanc3), so a later compile() or sample() starts at full speed instead of
+ * paying fetch+parse on the user's click. Safe to call more than once; warmed
+ * workers are reused without reloading.
  * @param {object} [opts]
- * @param {number} [opts.chains=2] Workers to warm (first gets stanc3).
+ * @param {number} [opts.chains=2] Sampling workers to warm.
  * @param {function} [opts.onProgress]
  * @param {AbortSignal} [opts.signal]
  */
 export function preload(opts) {
   const o = opts || {};
   const n = Math.max(1, Math.min(limit(), o.chains || 2));
-  // A worker that is still loading the compiler counts, so that two
-  // preload() calls in one tick load it once.
-  const loaded = pool.some((s) => !s.dead && (s.hasStanc || s.stancPending));
-  const jobs = [request({ cmd: "preload", stanc: !loaded },
-                        { ...o, wantStanc: true })];
-  for (let k = 1; k < n; ++k)
-    jobs.push(request({ cmd: "preload", stanc: false }, o));
+  const jobs = [preloadCompiler(o)];
+  for (let k = 0; k < n; ++k)
+    jobs.push(request({ cmd: "preload", stanc: false, wasm: true }, o));
   return Promise.all(jobs);
 }
 
-/** Set how many workers the pool may hold. The default is the hardware's
- * concurrency, between 2 and 8. A lower limit takes effect as busy workers
- * finish; idle workers above it are terminated at once.
+/** Set how many sampling workers the pool may hold. The default is the
+ * hardware's concurrency, between 2 and 8. A lower limit takes effect as busy
+ * workers finish; idle workers above it are terminated at once.
  * @param {object} opts
  * @param {number} [opts.maxWorkers]  A positive integer, or null for the
  *   default.
@@ -377,13 +521,26 @@ export function configure(opts) {
   return { maxWorkers: limit() };
 }
 
-/** Terminate every worker in the pool, which frees their WASM memory.
- * Calls that are running or waiting for a worker reject with `reason`
- * (an Error by default). A later call starts fresh workers.
+/** Terminate the compiler worker and every sampling worker in the pool, and
+ * clear the compile cache. Calls that are running or waiting reject with
+ * `reason` (an Error by default). A later call starts fresh workers.
  * @param {*} [reason] */
 export function dispose(reason) {
   const err = reason === undefined
       ? new Error("stanli: the worker pool was disposed") : reason;
+  const oldToken = disposeToken;
+  oldToken.disposed = true;
+  oldToken.reason = err;
+  disposeToken = { disposed: false, reason: undefined };
+  compileCache.clear();
+  compileInFlight.clear();
+  for (const job of compilerQueue.splice(0)) job.reject(err);
+  if (compilerSlot) {
+    const slot = compilerSlot;
+    slot.reason = err;
+    if (slot.cancel) slot.cancel(err);
+    else discardCompiler(slot);
+  }
   for (const w of waiters.splice(0)) w.fail(err);
   for (const slot of pool.slice()) {
     slot.reason = err;
@@ -392,21 +549,107 @@ export function dispose(reason) {
   }
 }
 
-/** Compile Stan source to portable MIR (one worker loads stanc3).
+function startCompileJob(key, code, modelOnly) {
+  let active = null;
+  let lastStatus = null;
+  let settled = false;
+  const subscribers = new Set();
+  const onProgress = (status) => {
+    lastStatus = status;
+    for (const sub of subscribers) {
+      if (sub.onProgress) sub.onProgress(status);
+    }
+  };
+  const promise = enqueueCompiler(
+      { cmd: "compile", code, modelOnly, stanc: true },
+      { onProgress,
+        setCancel: (fn) => { active = fn; } })
+      .then((done) => {
+        settled = true;
+        if (compileInFlight.get(key) === job) compileInFlight.delete(key);
+        const entry = { mir: done.mir, warnings: done.warnings || [] };
+        cacheSet(key, entry);
+        return { mir: entry.mir, warnings: entry.warnings,
+                 ms: done.ms || { stanc: 0 } };
+      }, (err) => {
+        settled = true;
+        if (compileInFlight.get(key) === job) compileInFlight.delete(key);
+        throw err;
+      });
+  // Individual callers may abort and detach while the shared job still settles.
+  promise.catch(() => {});
+  const job = {
+    promise,
+    subscribers,
+    get lastStatus() { return lastStatus; },
+    cancel(reason) {
+      if (settled) return;
+      settled = true;
+      if (compileInFlight.get(key) === job) compileInFlight.delete(key);
+      if (active) active(reason);
+    },
+  };
+  compileInFlight.set(key, job);
+  return job;
+}
+
+/** Compile Stan source to portable MIR on the dedicated compiler worker (which
+ * loads only stanc3, not the WASM runtime). Concurrent identical calls share
+ * one compile, and recent results are cached in memory until dispose().
  * @param {Object} opts
  * @param {string} opts.code
  * @param {boolean} [opts.modelOnly=true]  When true (default), allow the
  *   compiler to prune user-defined functions unreachable from the model.
  *   Pass false to keep standalone functions for export.
- * @param {AbortSignal} [opts.signal]  Aborting it stops the compile, as
- *   in sample().
+ * @param {function(string)} [opts.onProgress]  Stage announcements.
+ * @param {AbortSignal} [opts.signal]  Aborting it stops waiting for the
+ *   compile; the compiler worker is interrupted only when no other caller
+ *   shares the same in-flight compile.
  * @returns {Promise<{mir: string, warnings: string[],
  *                    ms: {stanc: number}}>}
  *   `warnings` are the compiler's warnings. */
 export function compile(opts) {
+  const signal = privateSignal(opts.signal);
+  if (signal && signal.aborted) return Promise.reject(signal.reason);
   const modelOnly = opts.modelOnly !== false;
-  return request({ cmd: "compile", code: opts.code, modelOnly, stanc: true },
-                 opts);
+  const key = (modelOnly ? "1:" : "0:") + opts.code;
+  const cached = cacheGet(key);
+  if (cached)
+    return Promise.resolve({ mir: cached.mir, warnings: cached.warnings.slice(),
+                             ms: { stanc: 0 } });
+  const job = compileInFlight.get(key) ||
+      startCompileJob(key, opts.code, modelOnly);
+  const sub = { onProgress: opts.onProgress || null };
+  job.subscribers.add(sub);
+  if (job.lastStatus && sub.onProgress) sub.onProgress(job.lastStatus);
+  return new Promise((resolve, reject) => {
+    let onAbort = null;
+    const detach = () => {
+      job.subscribers.delete(sub);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    };
+    if (signal) {
+      onAbort = () => {
+        if (!signal.aborted) return;
+        detach();
+        if (!job.subscribers.size) job.cancel(signal.reason);
+        reject(signal.reason);
+      };
+      signal.addEventListener("abort", onAbort);
+    }
+    job.promise.then(
+        (res) => {
+          detach();
+          if (signal && signal.aborted) reject(signal.reason);
+          else resolve({ mir: res.mir, warnings: res.warnings.slice(),
+                         ms: { ...res.ms } });
+        },
+        (err) => {
+          detach();
+          reject(err);
+        });
+  });
 }
 
 // A chain id as CmdStan takes it: an integer from 0 to 2^31 - 1.
@@ -540,41 +783,50 @@ export function sample(opts) {
       ? opts.data
       : JSON.stringify(opts.data || {}, stanNumber);
   const seed = opts.seed == null ? 1 : opts.seed;
-  // The model a run needs. Stan source compiles to the same MIR every time,
-  // so either one names it. The worker builds the model from the seed as
-  // an unsigned 32-bit integer.
-  const modelOnly = opts.mir ? null : opts.modelOnly !== false;
-  const modelKey = { mir: opts.mir || null, code: opts.mir ? null : opts.code,
-                     modelOnly, dataJson, seed: seed >>> 0 };
-  return request({
-    cmd: "run",
-    code: opts.code,
-    mir: opts.mir,
-    modelOnly: modelOnly !== false,
-    stanc: !opts.mir,  // without MIR, the worker compiles with stanc3
-    live: !!opts.onLive,
-    dataJson,
-    seed,
-    chainId,
-    warmup: opts.warmup == null ? 1000 : opts.warmup,
-    samples: opts.samples == null ? 1000 : opts.samples,
-    delta: opts.delta == null ? 0.8 : opts.delta,
-    sampler,
-    maxError: opts.maxError == null ? 0 : opts.maxError,
-    pathfinderInit,
-  }, { ...opts, modelKey }).then((done) => {
-    const { names, samples, generatedStart, ms, exactLp, pathfinder,
-            sampler, maxDepth } = done;
-    const flat = new Float64Array(done.columns);
-    const columns = {};
-    names.forEach((name, i) => {
-      columns[name] = flat.subarray(i * samples, (i + 1) * samples);
+  const signal = privateSignal(opts.signal);
+  const runOnPool = (mir, stancMs) => {
+    // The worker builds the model from the seed as an unsigned 32-bit integer.
+    const modelKey = { mir, dataJson, seed: seed >>> 0 };
+    return request({
+      cmd: "run",
+      mir,
+      live: !!opts.onLive,
+      dataJson,
+      seed,
+      chainId,
+      warmup: opts.warmup == null ? 1000 : opts.warmup,
+      samples: opts.samples == null ? 1000 : opts.samples,
+      delta: opts.delta == null ? 0.8 : opts.delta,
+      sampler,
+      maxError: opts.maxError == null ? 0 : opts.maxError,
+      pathfinderInit,
+    }, { ...opts, signal, modelKey }).then((done) => {
+      const { names, samples, generatedStart, exactLp, pathfinder,
+              sampler, maxDepth } = done;
+      const ms = stancMs > 0
+          ? { ...done.ms, stanc: done.ms.stanc + stancMs,
+              total: done.ms.total + stancMs }
+          : done.ms;
+      const flat = new Float64Array(done.columns);
+      const columns = {};
+      names.forEach((name, i) => {
+        columns[name] = flat.subarray(i * samples, (i + 1) * samples);
+      });
+      const samplerStats = done.samplerStats
+          ? new Float64Array(done.samplerStats) : null;
+      return { names, samples, generatedStart, columns, ms, exactLp,
+               pathfinder, sampler, maxDepth, samplerStats };
     });
-    const samplerStats = done.samplerStats
-        ? new Float64Array(done.samplerStats) : null;
-    return { names, samples, generatedStart, columns, ms, exactLp,
-             pathfinder, sampler, maxDepth, samplerStats };
-  });
+  };
+  if (opts.mir) return runOnPool(opts.mir, 0);
+  const token = disposeToken;
+  return compile({ code: opts.code, modelOnly: opts.modelOnly !== false,
+                   signal, onProgress: opts.onProgress })
+      .then((compiled) => {
+        if (token.disposed) throw token.reason;
+        if (signal && signal.aborted) throw signal.reason;
+        return runOnPool(compiled.mir, compiled.ms && compiled.ms.stanc || 0);
+      });
 }
 
 /** Diagnose one NUTS fit, or an array of chains from the same model and

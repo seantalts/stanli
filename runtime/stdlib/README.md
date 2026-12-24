@@ -39,7 +39,7 @@ loop fusion, and 64-lane SIMD block lowering:
   64-element SIMD blocks with no temporary buffers — see
   [block-vs-vector-loops](../../notes/performance/2026-12-16-block-vs-vector-loops.md)).
 - Single-threaded against CmdStan (see [docs/benchmarks.md](../../docs/benchmarks.md)),
-  `s2_com_poisson` runs **23.3× faster** and `radon_pooled` **32.8× faster**.
+  `brms_com_poisson` runs **23.3× faster** and `radon_pooled` **32.8× faster**.
 
 ## Browsing the folders
 
@@ -287,7 +287,6 @@ decodes only the programs of the functions that it calls
 | Decoding programs, choosing an overload, the intrinsic names, splitting a scalar density | `runtime/src/stdlib_mir.cpp`, `runtime/include/stanli/stdlib_mir.hpp` |
 | Inlining a call, `propto` pruning (`prune_additive_terms`), both-arm selects (`Lowerer::stdlib_select`) | `Lowerer::stdlib_call` in `runtime/src/stanlir_lower_mir.cpp` |
 | Lowering every scalar density call, scalar or vectorized | `pass_inline_stdlib_densities` in `runtime/src/stanlir_stdlib_inline.cpp` |
-| The MIR interpreter's version of the same | `MirInterp::stdlib_call` and `MirInterp::stdlib_density_eval` in `runtime/src/mir_interp.cpp` |
 | Placeholder kernels for the scalar densities, which throw if they ever run | `runtime/kernels/densities.cpp` |
 
 **Tests.** From a build directory configured as in

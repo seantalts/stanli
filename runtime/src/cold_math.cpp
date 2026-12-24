@@ -4,6 +4,7 @@
 // function header graphs into dozens of translation units.
 #include <stanli/optable.hpp>
 
+#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
 #include <stan/math/prim/fun/choose.hpp>
 #include <stan/math/prim/fun/inv_erfc.hpp>
 #include <stan/math/prim/fun/lambert_w.hpp>
@@ -18,5 +19,8 @@ double cold_log_modified_bessel_first_kind(double v, double z) {
   return stan::math::log_modified_bessel_first_kind(v, z);
 }
 int cold_choose(int n, int k) { return stan::math::choose(n, k); }
+double cold_binomial_coefficient_log(double n, double k) {
+  return stan::math::binomial_coefficient_log(n, k);
+}
 
 }  // namespace stanli

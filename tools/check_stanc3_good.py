@@ -125,16 +125,15 @@ def data_bytes(obj):
 
 
 # ---------------------------------------------------------------------------
-# Parsing driver output: check_status.parse_sections.
-
-parse_output = check_status.parse_sections
+# Process runner.
 
 
 def run_process(argv, timeout):
     """(returncode, stdout, stderr) or None on timeout."""
     try:
         r = subprocess.run([str(a) for a in argv], capture_output=True,
-                           text=True, timeout=timeout, cwd=REPO)
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, cwd=REPO)
     except subprocess.TimeoutExpired:
         return None
     return r.returncode, r.stdout, r.stderr
@@ -151,7 +150,7 @@ def message_core(message):
     and may nest it. The leading function name is dropped too: stanli may
     report the variant it called (dae_tol for dae).
     """
-    text = message.replace("\n", " ")
+    text = message.replace(" | ", " ").replace("\n", " ")
     text = text.split("Exception: ")[-1]
     text = re.split(r" \(in '", text)[0]
     text = re.sub(r"^[\w:]+: ", "", text)
@@ -181,11 +180,9 @@ def messages_agree(cmdstan, stanli):
     return core in got if core else not got
 
 
-def accepted(status):
-    """Did this side return values? An all-NaN row counts as a refusal.
-    `status` is a (kind, payload) pair from parse_output."""
-    return (bool(status) and status[0] == "OK"
-            and check_status.accepted(["OK", *status[1]]))
+def accepted(lp_grad):
+    """Did this side return values? An all-NaN row counts as a refusal."""
+    return bool(lp_grad) and check_status.accepted(lp_grad)
 
 
 def compare_values(want, got, field, labels=None,
@@ -217,80 +214,75 @@ def unsupported(record):
     return record.get("error") in check_status.UNSUPPORTED
 
 
-def with_status(got, status, k):
-    """A point from parse_output, completed from the status records.
-
-    stanli_check prints no write_array row for a model with no section or
-    no columns; that is an empty row. It runs write_array only after the
-    log density, so a point where that threw has no row. A row that threw
-    says why in the point record.
-    """
-    got = dict(got or {"status": None, "wa": None})
-    record = status.points.get(k, {}).get("write_array")
-    section = status.write_array()
-    ran = got["status"] is not None and got["status"][0] == "OK"
-    if got["wa"] is None and record is None and ran and (
-            section["section"] == "none" or section.get("columns") == 0):
-        got["wa"] = ("ok", [], [])
-    got["wa_unsupported"] = bool(record) and not record["ok"] and unsupported(
-        record)
-    return got
+def _wa_unsupported(record):
+    wa_meta = (record or {}).get("write_array")
+    return bool(wa_meta) and not wa_meta.get("ok") and unsupported(wa_meta)
 
 
-def point_verdict(want, got, cmdstan_nan_zero_indices=None, lp_offset=0.0):
-    """(verdict, details) for one point. want is the reference entry."""
-    status = got["status"] if got else None
-    if "threw" not in want and not accepted(("OK", want["lp_grad"])):
+def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
+                  lp_offset=0.0):
+    """(verdict, details) for one point from its JSONL record."""
+    if "threw" not in want and not accepted(want.get("lp_grad")):
         # An all-NaN row is how log_prob refuses without throwing.
         want = {"threw": ""}
+    ok = rec.get("ok") if rec else None
+    lp_grad = rec.get("lp_grad") if ok is True else None
     if "threw" in want:
-        if status and (status[0] == "EVAL_FAIL" or not accepted(status)):
-            stanli_msg = status[1] if status[0] == "EVAL_FAIL" else ""
-            if status[0] == "OK" or messages_agree(want["threw"], stanli_msg):
+        if ok is False:
+            stanli_msg = rec.get("message", "")
+            if messages_agree(want["threw"], stanli_msg):
                 return "both_threw", []
             return "message_mismatch", [f"CmdStan: {want['threw']}",
                                         f"stanli: {stanli_msg}"]
+        if ok is True and not accepted(lp_grad):
+            return "both_threw", []
         return "one_side_threw", [f"CmdStan threw: {want['threw']}",
                                   "stanli returned values"]
-    if not status or status[0] != "OK":
-        msg = status[1] if status else "no output"
+    if ok is not True or not lp_grad:
+        msg = (rec or {}).get("message", "no output")
         return "one_side_threw", [f"stanli threw: {msg}",
                                   "CmdStan returned values"]
-    if not accepted(status):
+    if not accepted(lp_grad):
         return "one_side_threw", ["stanli returned all-NaN",
                                   "CmdStan returned values"]
-    got_lp_grad = status[1]
+    got_lp_grad = list(lp_grad)
     if lp_offset != 0.0 and got_lp_grad and math.isfinite(float(got_lp_grad[0])):
-        got_lp_grad = [repr(float(got_lp_grad[0]) - lp_offset)] + list(got_lp_grad[1:])
+        got_lp_grad[0] = repr(float(got_lp_grad[0]) - lp_offset)
     details = compare_values(
         want["lp_grad"], got_lp_grad, "lp_grad",
         cmdstan_nan_zero_indices=cmdstan_nan_zero_indices)
-    wa_want, wa_got = want.get("wa"), got.get("wa")
+    wa_want = want.get("wa")
+    wa_got = rec.get("wa")
+    wa_meta = rec.get("write_array")
+    if (wa_got is None and wa_meta is None and (
+            section.get("section") == "none" or section.get("columns") == 0)):
+        wa_got = {"names": [], "values": []}
     if wa_want is not None:
         if "threw" in wa_want:
-            if wa_got is None or wa_got[0] != "threw":
+            if not wa_meta or wa_meta.get("ok") is not False:
                 return "one_side_threw", [
                     f"CmdStan write_array threw: {wa_want['threw']}",
                     "stanli write_array did not"] + details
-            if not messages_agree(wa_want["threw"], wa_got[1]):
+            msg = wa_meta.get("message", "")
+            if not messages_agree(wa_want["threw"], msg):
                 details.append(f"write_array messages: CmdStan "
-                               f"{wa_want['threw']!r}, stanli {wa_got[1]!r}")
+                               f"{wa_want['threw']!r}, stanli {msg!r}")
                 return ("mismatch" if len(details) > 1
                         else "message_mismatch"), details
-        elif wa_got is None or wa_got[0] != "ok":
-            why = wa_got[1] if wa_got else "no write_array output"
-            if got.get("wa_unsupported"):
+        elif wa_got is None:
+            why = (wa_meta or {}).get("message") or "no write_array output"
+            if _wa_unsupported(rec):
                 return ("mismatch" if details else "wa_unsupported"), [
                     f"stanli write_array unsupported: {why}"] + details
             return "one_side_threw", [f"stanli write_array threw: {why}",
                                       "CmdStan write_array returned values"
                                       ] + details
-        elif wa_want["names"] != wa_got[1]:
+        elif wa_want["names"] != wa_got["names"]:
             details.append("write_array names differ: CmdStan "
                            f"{','.join(wa_want['names'])[:120]} stanli "
-                           f"{','.join(wa_got[1])[:120]}")
+                           f"{','.join(wa_got['names'])[:120]}")
         else:
-            details += compare_values(wa_want["values"], wa_got[2],
+            details += compare_values(wa_want["values"], wa_got["values"],
                                       "write_array", wa_want["names"])
     return ("mismatch" if details else "ok"), details
 
@@ -304,8 +296,8 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     `cmdstan_nan_grad` (mapping point str -> list of lp_grad indices >= 1),
     an exact 0.0 stanli gradient entry at a listed index counts as agreement
     where CmdStan produced NaN (e.g. erfc underflow to 0/0 on an unread
-    transformed parameter), while lp, unlisted or non-NaN gradients, non-zero
-    values and write_array are still checked strictly.
+    transformed parameter), while lp, unlisted or non-zero values and
+    write_array are still checked strictly.
 
     status is one of the status groups above; points maps each non-ok point
     to its verdict when the status is "points". `run` is (returncode, stdout,
@@ -323,28 +315,24 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     if run is None:
         return "timeout", {}, ["stanli did not finish"]
     code, out, err = run
-    parsed = parse_output(out)
-    pre = parsed["pre"]
+    comp = records.compile
     if outcome == "stanc_fail":
-        if pre and pre[0] == "COMPILE_FAIL":
+        if comp is not None and comp.get("ok") is False:
             return "stanc_rejected", {}, [ref["message"]]
         return "one_side_threw", {}, ["stanc rejects it, stanli compiled it"]
-    if pre and pre[0] == "COMPILE_FAIL":
-        msg = pre[1]
-        failure = records.compile
-        if failure is None or failure["ok"]:
-            return "crashed", {}, [f"no compile failure record: {msg[:200]}"]
+    if comp is not None and comp.get("ok") is False:
+        msg = comp.get("message", "")
         if outcome == "data_fail":
             if messages_agree(ref["message"], msg):
                 return "data_rejected", {}, [ref["message"]]
-            if not unsupported(failure):
+            if not unsupported(comp):
                 return "data_message_mismatch", {}, [
                     f"CmdStan: {ref['message']}", f"stanli: {msg}"]
             return "unsupported", {}, [msg]
-        if not unsupported(failure):
+        if not unsupported(comp):
             return "one_side_threw", {}, [f"stanli rejects the data: {msg}"]
         return "unsupported", {}, [msg]
-    if code not in (0, 1) or not parsed["points"]:
+    if code not in (0, 1) or records.torn or not records.points:
         tail = (err or out).strip().splitlines()[-1:] or [f"exit {code}"]
         return "crashed", {}, [f"exit {code}: {tail[0][:200]}"]
     if outcome == "data_fail":
@@ -358,12 +346,12 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     lp_pairs = []
     for k in POINTS:
         w = ref["points"][str(k)]
-        g = parsed["points"].get(k) or {}
-        st = g.get("status")
+        rec = records.points.get(k) or {}
+        gl_list = rec.get("lp_grad") if rec.get("ok") is True else None
         if ("threw" not in w and w.get("lp_grad")
-                and accepted(("OK", w["lp_grad"]))
-                and st and st[0] == "OK" and accepted(st) and st[1]):
-            wl, gl = float(w["lp_grad"][0]), float(st[1][0])
+                and accepted(w["lp_grad"])
+                and gl_list and accepted(gl_list)):
+            wl, gl = float(w["lp_grad"][0]), float(gl_list[0])
             if math.isfinite(wl) and math.isfinite(gl):
                 lp_pairs.append((wl, gl))
     lp_offset = 0.0
@@ -375,6 +363,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
             if all(not compare_values([repr(w)], [repr(g - cand)], "lp_grad")
                    for w, g in lp_pairs[1:]):
                 lp_offset = cand
+    section = records.write_array()
     verdicts, details = {}, []
     for k in POINTS:
         want = ref["points"][str(k)]
@@ -383,7 +372,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
         nan_zero = (set(cmdstan_nan_grad.get(str(k), ()))
                     if cmdstan_nan_grad else None)
         verdict, why = point_verdict(
-            want, with_status(parsed["points"].get(k), records, k),
+            want, records.points.get(k), section,
             cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset)
         if verdict == "mismatch" and str(k) in unstable:
             verdict, why = "ok", []
@@ -641,33 +630,39 @@ def record(models, ctx, args):
         with tempfile.TemporaryDirectory(prefix="stanc3_good_ref_") as tmp:
             data_file = pathlib.Path(tmp) / "data.json"
             data_file.write_bytes(blob)
+            status_file = pathlib.Path(tmp) / "status.jsonl"
             r = run_process([exe, data_file, "--points",
-                             ",".join(map(str, POINTS))], args.ref_timeout)
+                             ",".join(map(str, POINTS)),
+                             "--status-json", status_file], args.ref_timeout)
+            records = check_status.read(status_file)
         if r is None:
             return path, dict(entry, outcome="timeout")
-        parsed = parse_output(r[1])
-        if parsed["pre"] and parsed["pre"][0] in ("DATA_FAIL", "EVAL_FAIL"):
+        if records.compile is not None and records.compile.get("ok") is False:
             return path, dict(entry, outcome="data_fail",
-                              message=strip_paths(parsed["pre"][1]))
-        if set(parsed["points"]) != set(POINTS) or r[0] not in (0, 1):
+                              message=strip_paths(
+                                  records.compile.get("message", "")))
+        if (records.torn or set(records.points) != set(POINTS)
+                or r[0] not in (0, 1)):
             tail = (r[2] or r[1]).strip().splitlines()[-1:] or [f"exit {r[0]}"]
             return path, dict(entry, outcome="crashed",
                               message=strip_paths(
                                   f"exit {r[0]}: {tail[0][:300]}"))
         points = {}
         for k in POINTS:
-            sec = parsed["points"][k]
-            st = sec["status"]
-            if st is None or st[0] != "OK":
-                points[str(k)] = {"threw": strip_paths(st[1]) if st
-                                  else "no output"}
+            rec = records.points[k]
+            if rec.get("ok") is not True:
+                points[str(k)] = {"threw": strip_paths(
+                    rec.get("message", "no output"))}
                 continue
-            pt = {"lp_grad": st[1]}
-            wa = sec["wa"]
-            if wa is None:
+            pt = {"lp_grad": rec["lp_grad"]}
+            wa = rec.get("wa")
+            wa_meta = rec.get("write_array")
+            if wa is not None:
+                pt["wa"] = {"names": wa["names"], "values": wa["values"]}
+            elif wa_meta is not None and wa_meta.get("ok") is False:
+                pt["wa"] = {"threw": strip_paths(wa_meta.get("message", ""))}
+            else:
                 raise RuntimeError(f"{path}: no write_array output at {k}")
-            pt["wa"] = ({"threw": strip_paths(wa[1])} if wa[0] == "threw"
-                        else {"names": wa[1], "values": wa[2]})
             points[str(k)] = pt
         named = [p["wa"] for p in points.values() if "names" in p.get("wa", {})]
         if named and all(w["names"] == named[0]["names"] for w in named):

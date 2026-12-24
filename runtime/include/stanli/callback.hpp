@@ -58,8 +58,6 @@ inline std::vector<int64_t> callback_array_dimensions(
 }
 
 struct RetainedCallback {
-  std::map<std::string, mir::FunDef> owned;
-  std::map<std::string, const mir::FunDef*> funs_map;
   std::string callback_name;
 
   // Real callback arguments are packed in source order: runtime values into
@@ -75,35 +73,20 @@ struct RetainedCallback {
   // compiler refused it; `prog_why` then says why.
   std::shared_ptr<const ir::StanLirProgram> prog;
   std::string prog_why;
-
-  void adopt(const std::map<std::string, const mir::FunDef*>& src) {
-    for (const auto& [name, def] : src) owned[name] = *def;
-    for (const auto& [name, def] : owned) funs_map[name] = &def;
-  }
-  const mir::FunDef* callback() const {
-    auto it = owned.find(callback_name);
-    return it == owned.end() ? nullptr : &it->second;
-  }
-  const mir::FunDef* callback(const std::string& name) const {
-    auto it = owned.find(name);
-    return it == owned.end() ? nullptr : &it->second;
-  }
-  const std::map<std::string, const mir::FunDef*>* funs() const {
-    return &funs_map;
-  }
 };
 
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
 // Compile `f` for `spec` into spec.prog, or leave it null and say why in
-// spec.prog_why. `args` are the callback's bound arguments after its
-// leading formals; an algebra system gets its synthetic leading time
-// formal here (with_leading_time). `values_only`: no derivative of the
-// solve leaves it (ir::compile_ode_callback). Returns whether it compiled.
-bool compile_callback_program(RetainedCallback& spec, CallbackFamily family,
-                              const mir::FunDef& f, int n_y,
-                              const std::vector<RhsArg>& args,
-                              bool values_only);
+// spec.prog_why. `funs` supplies the user-function table `f` may call into.
+// `args` are the callback's bound arguments after its leading formals; an
+// algebra system gets its synthetic leading time formal here
+// (with_leading_time). `values_only`: no derivative of the solve leaves it
+// (ir::compile_ode_callback). Returns whether it compiled.
+bool compile_callback_program(
+    RetainedCallback& spec, CallbackFamily family, const mir::FunDef& f,
+    const std::map<std::string, const mir::FunDef*>& funs, int n_y,
+    const std::vector<RhsArg>& args, bool values_only);
 
 // spec.prog again when the solvers may use its own double Jacobian instead
 // of a nested var evaluation (exact_direct_callback); null otherwise, with

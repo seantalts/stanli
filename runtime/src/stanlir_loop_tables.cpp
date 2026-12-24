@@ -2719,19 +2719,89 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
 
 namespace pass_detail {
 
+int run_trip_slice_and_gather_rewrites(
+    Module& m, uint32_t fn_idx, const PassOptions& opt, PassStats* stats,
+    PrepEvalBudget* budget,
+    const std::unordered_map<uint32_t, size_t>* spec_by_op,
+    std::unordered_set<size_t>* failed_spec, int64_t* rem_evals_io,
+    int64_t* rem_doubles_io) {
+  int64_t local_evals =
+      budget ? std::max<int64_t>(0, budget->max_eval_ops - budget->eval_ops)
+             : PrepEvalBudget::kDefaultMaxEvalOps;
+  int64_t local_doubles =
+      budget ? std::max<int64_t>(
+                   0, budget->max_table_bytes - budget->table_bytes) /
+                   (int64_t)sizeof(double)
+             : PrepEvalBudget::kDefaultMaxTableBytes / (int64_t)sizeof(double);
+  const int64_t init_evals = local_evals;
+  const int64_t init_doubles = local_doubles;
+  int64_t& rem_evals = rem_evals_io ? *rem_evals_io : local_evals;
+  int64_t& rem_doubles = rem_doubles_io ? *rem_doubles_io : local_doubles;
+
+  std::unordered_set<size_t> spec_helped;
+  // Hoist per-trip vector ops over data tables and collapse copy loops to one
+  // Gather (innermost loops first so nested loops can collapse bottom-up).
+  vector<OpId> fors;
+  walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
+    if (m.op(oi).kind == OpKind::For) fors.push_back(oi);
+  });
+  int slice_changes = 0;
+  std::optional<FnInfo> cached_I;
+  std::optional<AliasClasses> cached_alias;
+  const auto ensure_I = [&]() -> const FnInfo& {
+    if (!cached_I) cached_I = analyze(m, fn_idx, /*activity=*/true);
+    return *cached_I;
+  };
+  for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
+    const int h = hoist_trip_slices(m, fn_idx, *it, ensure_I(), cached_alias);
+    if (h) {
+      dead_code(m, fn_idx);
+      cached_I.reset();
+      cached_alias.reset();
+      slice_changes += h;
+    }
+    const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt, &rem_evals,
+                                   &rem_doubles, cached_alias);
+    if (g) {
+      cached_I.reset();
+      cached_alias.reset();
+      slice_changes += g;
+    }
+    if ((h || g) && spec_by_op) {
+      const auto sit = spec_by_op->find(it->v);
+      if (sit != spec_by_op->end()) spec_helped.insert(sit->second);
+    }
+  }
+  if (failed_spec && spec_by_op) {
+    for (const auto& kv : *spec_by_op)
+      if (!spec_helped.count(kv.second)) failed_spec->insert(kv.second);
+    if (!failed_spec->empty()) return 0;
+  }
+  if (slice_changes || !spec_by_op) {
+    slice_changes += fuse_const_gathers(m, fn_idx, &rem_doubles);
+    if (slice_changes) {
+      const int removed = dead_code(m, fn_idx);
+      if (stats) stats->ops_removed += removed;
+    }
+  }
+  if (budget && !rem_evals_io && !rem_doubles_io) {
+    budget->eval_ops += std::max<int64_t>(0, init_evals - rem_evals);
+    budget->table_bytes += std::max<int64_t>(0, init_doubles - rem_doubles) *
+                           (int64_t)sizeof(double);
+  }
+  return slice_changes;
+}
+
 int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  const LoopTableOptions& topt, PassStats* stats,
                                  PrepEvalBudget* budget) {
   LoopTableOptions eff_topt = topt;
   if (budget) {
-    const int64_t avail_evals = std::max<int64_t>(
-        0, budget->record_max_eval_ops - budget->record_eval_ops);
-    const int64_t avail_bytes = std::max<int64_t>(
-        0, budget->record_max_table_bytes - budget->record_table_bytes -
-               budget->table_bytes);
-    eff_topt.max_evals = std::min(topt.max_evals, avail_evals);
-    eff_topt.cap_bytes = std::min(topt.cap_bytes, avail_bytes);
+    eff_topt.max_evals =
+        std::min(topt.max_evals, budget->remaining_record_evals());
+    eff_topt.cap_bytes =
+        std::min(topt.cap_bytes, budget->remaining_record_table_bytes());
   }
   Recorder rec(m, fn_idx, opt, eff_topt, stats);
   rec.record();
@@ -2757,53 +2827,12 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
     int64_t rem_doubles = rec.remaining_doubles();
     std::unordered_map<uint32_t, size_t> spec_by_op;
     for (const auto& kv : spec_loops) spec_by_op[kv.second.v] = kv.first;
-    std::unordered_set<size_t> spec_helped;
-    // Hoist per-trip vector ops over data tables and collapse copy loops to one
-    // Gather (innermost loops first so nested loops can collapse bottom-up).
-    vector<OpId> fors;
-    walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
-      if (m.op(oi).kind == OpKind::For) fors.push_back(oi);
-    });
-    int slice_changes = 0;
-    std::optional<FnInfo> cached_I;
-    std::optional<AliasClasses> cached_alias;
-    const auto ensure_I = [&]() -> const FnInfo& {
-      if (!cached_I) cached_I = analyze(m, fn_idx, /*activity=*/true);
-      return *cached_I;
-    };
-    for (auto it = fors.rbegin(); it != fors.rend(); ++it) {
-      const int h = hoist_trip_slices(m, fn_idx, *it, ensure_I(), cached_alias);
-      if (h) {
-        dead_code(m, fn_idx);
-        cached_I.reset();
-        cached_alias.reset();
-        slice_changes += h;
-      }
-      const int g = gather_copy_loop(m, fn_idx, *it, ensure_I(), opt,
-                                     &rem_evals, &rem_doubles, cached_alias);
-      if (g) {
-        cached_I.reset();
-        cached_alias.reset();
-        slice_changes += g;
-      }
-      if (h || g) {
-        const auto sit = spec_by_op.find(it->v);
-        if (sit != spec_by_op.end()) spec_helped.insert(sit->second);
-      }
-    }
-    if (failed_spec) {
-      for (const auto& kv : spec_loops)
-        if (!spec_helped.count(kv.first)) failed_spec->insert(kv.first);
-      if (!failed_spec->empty()) return 0;
-    }
-    if (slice_changes) {
-      slice_changes += fuse_const_gathers(m, fn_idx, &rem_doubles);
-      const int removed = dead_code(m, fn_idx);
-      if (stats) stats->ops_removed += removed;
-      total += slice_changes;
-    }
+    const int slice_changes = run_trip_slice_and_gather_rewrites(
+        m, fn_idx, opt, stats, budget, has_spec ? &spec_by_op : nullptr,
+        failed_spec, &rem_evals, &rem_doubles);
+    if (failed_spec && !failed_spec->empty()) return 0;
     final_rem_doubles = rem_doubles;
-    return total;
+    return total + slice_changes;
   };
   vector<std::pair<size_t, OpId>> spec_loops;
   int total = rec.apply(has_spec ? &spec_loops : nullptr);
@@ -3086,6 +3115,14 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                                                    nullptr);
 }
 
+int pass_hoist_trip_slices_and_gathers(Module& m, uint32_t fn_idx,
+                                       const PassOptions& opt,
+                                       PassStats* stats) {
+  pass_detail::PrepEvalBudget budget;
+  return pass_detail::run_trip_slice_and_gather_rewrites(m, fn_idx, opt, stats,
+                                                         &budget);
+}
+
 namespace {
 
 bool data_pure_subtree(const Module& m, const Op& op) {
@@ -3143,14 +3180,6 @@ bool all_slices_identical(const vector<double>& data, int64_t T,
 
 class LoopDataHoistAndSpec {
  public:
-  static constexpr int64_t kMaxTuples = 4096;
-  static constexpr int64_t kMax1DTuples = 65536;
-  static constexpr int64_t kMaxZeroTableTrips = int64_t{1} << 20;
-  static constexpr int kMaxLoopDepth = 8;
-  static constexpr int64_t kMaxTableBytes = 65536;
-  static constexpr int64_t kMax1DTableBytes = 65536 * (int64_t)sizeof(double);
-  static constexpr int64_t kMaxValueElems = 4096;
-
   LoopDataHoistAndSpec(Module& m, uint32_t fn_idx, const PassOptions& opt,
                        PassStats* stats, const StageMap& stage,
                        PrepEvalBudget* budget)
@@ -3239,7 +3268,7 @@ class LoopDataHoistAndSpec {
     int64_t T = 1;
     vector<int32_t> parent_map;
     vector<LoopFrame> loops;
-    vector<std::array<int64_t, kMaxLoopDepth>> tuples;
+    vector<std::array<int64_t, PrepEvalBudget::kMaxLoopDepth>> tuples;
     mutable std::unordered_map<uint32_t, ValEntry> local_vals;
   };
 
@@ -3360,9 +3389,11 @@ class LoopDataHoistAndSpec {
         }
       }
       if (dims.empty()) return false;
-      const int64_t max_tuples = dims.size() == 1 ? kMax1DTuples : kMaxTuples;
-      const int64_t max_bytes =
-          dims.size() == 1 ? kMax1DTableBytes : kMaxTableBytes;
+      const int64_t max_tuples = dims.size() == 1 ? budget_->max_1d_tuples
+                                                  : budget_->max_nested_tuples;
+      const int64_t max_bytes = dims.size() == 1
+                                    ? budget_->max_1d_table_bytes
+                                    : budget_->max_per_loop_table_bytes;
       int64_t P = 1;
       for (int d : dims) {
         if (P > max_tuples / sc.loops[(size_t)d].trip) return false;
@@ -3549,7 +3580,7 @@ class LoopDataHoistAndSpec {
         return;
       }
       const int64_t L = len(m_, y);
-      if (L <= 0 || (!all_uniform && L > kMaxValueElems)) {
+      if (L <= 0 || (!all_uniform && L > budget_->max_value_elems)) {
         maybe_replace_uniform_operands(oi, op, sc);
         return;
       }
@@ -3735,7 +3766,8 @@ class LoopDataHoistAndSpec {
       const ValEntry* vt = lookup(m_.in(*yt, j), s_then);
       const ValEntry* ve = lookup(m_.in(*ye, j), s_else);
       const int64_t L = len(m_, out_v);
-      if (!vt || !ve || L <= 0 || L > kMaxValueElems || sc.T * L > 65536) {
+      if (!vt || !ve || L <= 0 || L > budget_->max_value_elems ||
+          sc.T * L > 65536) {
         all_outs_uniform = false;
         continue;
       }
@@ -3822,7 +3854,8 @@ class LoopDataHoistAndSpec {
       }
       const bool trip_within_cap =
           known_trip < 0 ||
-          known_trip <= (o1_space ? kMaxZeroTableTrips : kMax1DTuples);
+          known_trip <= (o1_space ? budget_->max_zero_table_trips
+                                  : budget_->max_1d_tuples);
       if (all_known && trip_within_cap &&
           (all_uniform || sc.T * sum_out <= 65536)) {
         const int64_t n_eval = all_uniform ? 1 : sc.T;
@@ -3919,8 +3952,10 @@ class LoopDataHoistAndSpec {
         }
         return;
       }
-      const int64_t max_t = sc.loops.empty() ? kMax1DTuples : kMaxTuples;
-      if (sc.loops.size() < kMaxLoopDepth && trip <= max_t / sc.T) {
+      const int64_t max_t = sc.loops.empty() ? budget_->max_1d_tuples
+                                             : budget_->max_nested_tuples;
+      if (sc.loops.size() < PrepEvalBudget::kMaxLoopDepth &&
+          trip <= max_t / sc.T) {
         const size_t d = sc.loops.size();
         Scope child;
         child.parent = &sc;
@@ -3977,7 +4012,7 @@ class LoopDataHoistAndSpec {
       // this loop alone. Its values that depend only on its own index and
       // on uniform outer values are the same on every outer trip, so they
       // can still become a table of `trip` entries indexed by this loop.
-      if (sc.T > 1 && trip >= 2 && trip <= kMax1DTuples) {
+      if (sc.T > 1 && trip >= 2 && trip <= budget_->max_1d_tuples) {
         Scope child;
         child.parent = &sc;
         child.inherit_nonuniform = false;
@@ -4314,29 +4349,12 @@ int pass_loop_data_hoist_and_spec(Module& m, uint32_t fn_idx,
 namespace {
 
 bool is_heavy_partition_op(const Module& m, const Op& op) {
-  if (op.kind == OpKind::Unary) {
-    switch ((UnaryOp)op.sub) {
-      case UnaryOp::Log:
-      case UnaryOp::Log1m:
-      case UnaryOp::Log1p:
-      case UnaryOp::Log1pExp:
-      case UnaryOp::Exp:
-      case UnaryOp::Lgamma:
-      case UnaryOp::Digamma:
-      case UnaryOp::Erfc:
-      case UnaryOp::InvLogit:
-        return true;
-      default:
-        return false;
-    }
-  }
-  if (op.kind == OpKind::Binary && ((BinaryOp)op.sub == BinaryOp::Pow ||
-                                    (BinaryOp)op.sub == BinaryOp::Lbeta))
-    return true;
+  if (op.kind == OpKind::Unary) return unary_is_heavy((UnaryOp)op.sub);
+  if (op.kind == OpKind::Binary) return binary_is_heavy((BinaryOp)op.sub);
   if (op.kind == OpKind::CallKernel &&
       (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size()) {
     const uint16_t opc = m.sites[op.aux].opcode;
-    if (opc == OP_LBETA || opc == OP_LCHOOSE) return true;
+    return opc == OP_LBETA || opc == OP_LCHOOSE;
   }
   return false;
 }
@@ -5041,6 +5059,17 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     };
 
     int round_rewrites = 0;
+
+    if (sopt.slice_and_gather && !b->eval_exhausted()) {
+      cached_ev.reset();
+      const int n =
+          run_trip_slice_and_gather_rewrites(m, fn_idx, opt, stats, b);
+      if (n > 0) {
+        res.slice_and_gather_rewrites += n;
+        round_rewrites += n;
+        invalidate();
+      }
+    }
 
     if (sopt.hoist_and_spec && !b->eval_exhausted()) {
       cached_ev.reset();

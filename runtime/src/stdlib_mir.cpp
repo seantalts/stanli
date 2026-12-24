@@ -8,6 +8,8 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/optable.hpp>
 
+#include <Eigen/Cholesky>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -942,26 +944,17 @@ std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
 
 }  // namespace
 
-const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
-                                               uint32_t active) {
-  static std::mutex lock;
-  static std::map<std::pair<const StdlibDensity*, uint32_t>,
-                  std::unique_ptr<mir::FunDef>>
-      built;
-  const std::lock_guard<std::mutex> guard(lock);
-  auto& slot = built[{&d, active}];
-  if (!slot) slot = propto_terms(d.terms, active, false);
-  return *slot;
-}
-
 std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
                                                        uint32_t active) {
   return propto_terms(f, active, true);
 }
 
-Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a) {
-  if (a.size() == 0) return Eigen::VectorXd(0);
-  return Eigen::LDLT<Eigen::MatrixXd>(a).vectorD();
+void stdlib_ldlt_d(const double* data, int64_t n, double* out) {
+  if (n <= 0) return;
+  Eigen::Map<Eigen::VectorXd>(out, n) =
+      Eigen::LDLT<Eigen::MatrixXd>(
+          Eigen::Map<const Eigen::MatrixXd>(data, n, n))
+          .vectorD();
 }
 
 }  // namespace stanli

@@ -1,8 +1,8 @@
 // The lower, upper, lower-upper and offset-multiplier transforms, element by
 // element and with their reverse pass, in one place. The constraint kernels
-// (runtime/kernels/constrain.cpp) and the callable transforms
-// (runtime/src/program_transform.cpp) both call these functions, so a
-// transform gives the same bits on every path.
+// (runtime/kernels/constrain.cpp) and unconstrain/constrain helpers
+// (runtime/src/unconstrain.cpp) share these functions, so a transform gives
+// the same bits on every path.
 //
 // Most of the arithmetic is that of the REV *_constrain overloads. Two
 // things differ from Stan Math, because they are closer to the true value:
@@ -193,10 +193,9 @@ inline double masked_sum(const double* x, const double* bound, int64_t n,
 // The matrix-bound overload differs only in reading the bound per element, and
 // in giving the bound its own adjoint lane instead of the sum of all of them.
 //
-// These and the lower_ and upper_ wrappers below are forced inline.
-// constrain.cpp and program_transform.cpp compile as one translation unit
-// (unity_constrain.cpp), and there GCC called them out of line. That made
-// models with a lower-bounded scalar up to 9% slower on x86-64.
+// These and the lower_ and upper_ wrappers below are forced inline so the
+// hot scalar-parameter constraint kernels do not pay for an out-of-line call
+// (which previously cost up to 9% on x86-64).
 template <bool IsLower>
 [[gnu::always_inline]] inline void one_sided_forward(const Args& c) {
   constexpr double kInf = IsLower ? kNegInf : kPosInf;
@@ -603,9 +602,9 @@ inline void check_offset_multiplier(const T* mu, int64_t mu_len, const T* sigma,
 
 // Unified span-based structured transform dispatch (all 12 transforms, both
 // constrain and unconstrain, including sum_to_zero_matrix) keyed by
-// CallableTransformKind. Shared by the graph constraint kernels
-// (runtime/kernels/constrain.cpp) and callable transforms
-// (runtime/src/program_transform.cpp).
+// CallableTransformKind. Shared by the constraint kernels
+// (runtime/kernels/constrain.cpp) and unconstrain/constrain helpers
+// (runtime/src/unconstrain.cpp).
 namespace structured {
 
 struct Shape {
@@ -646,7 +645,7 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
   // Unqualified calls: for an autodiff Y, argument-dependent lookup at the
   // point of instantiation adds the autodiff overloads, which this header
   // does not include. A caller that instantiates this with autodiff scalars
-  // includes them itself (runtime/src/program_transform.cpp).
+  // includes them itself.
   using stan::math::cholesky_corr_constrain;
   using stan::math::cholesky_factor_constrain;
   using stan::math::corr_matrix_constrain;

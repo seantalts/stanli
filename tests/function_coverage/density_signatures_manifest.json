@@ -543,7 +543,6 @@
   ],
   "registry_name_count": 180,
   "signature_dump_sha256": "c6de684fedd949c96fd9524ad157e9bc83ceace7227182ac22fc301da4b95ccc",
-  "stanc_build_id": "stanc3 v2.40.0-267-g0543294",
   "tested_case_count": 54137,
   "tested_registry_name_count": 180,
   "tested_registry_names": [

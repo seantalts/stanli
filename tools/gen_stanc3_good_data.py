@@ -14,7 +14,9 @@ unchanged and which were accepted are kept, because stanc has no seed and
 regenerating would invalidate everything recorded against them.
 
   tools/gen_stanc3_good_data.py [--jobs N] [--filter SUBSTR] [--regenerate]
+  tools/gen_stanc3_good_data.py --refresh-metadata
   tools/gen_stanc3_good_data.py --check
+  tools/gen_stanc3_good_data.py --check-static
 
 See tests/stanc3_good/README.md for the file and the binary cache layout.
 """
@@ -35,14 +37,17 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
-from check_status import parse_status, point_results  # noqa: E402
+import check_status  # noqa: E402
 from cmdstan_ref import compile_cmd, driver_digest  # noqa: E402
 from corpus_inventory import stanc3_good_models  # noqa: E402
 import toolchain  # noqa: E402
 
 CORPUS = REPO / "deps" / "stanc3-src" / "test" / "integration" / "good"
-OUT = REPO / "tests" / "stanc3_good" / "data.json.gz"
-HAND = REPO / "tests" / "stanc3_good" / "hand_data.json"
+SUITE = REPO / "tests" / "stanc3_good"
+OUT = SUITE / "data.json.gz"
+HAND = SUITE / "hand_data.json"
+LEDGER = SUITE / "ledger.json"
+OVERRIDES = SUITE / "overrides.json"
 CACHE = REPO / "build-stanc3-ref"
 STANC = toolchain.PINNED_STANC
 CMDSTAN = REPO / "deps" / "cmdstan"
@@ -52,6 +57,16 @@ STANC_FLAGS = []
 OPT = "-O1"
 BUILD_TIMEOUT = 900
 RUN_TIMEOUT = 60
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+LEDGER_STATUSES = frozenset({
+    "data_message_mismatch", "unsupported", "one_side_threw",
+    "timeout", "crashed",
+})
+LEDGER_POINT_VERDICTS = frozenset({
+    "mismatch", "one_side_threw", "message_mismatch", "wa_unsupported",
+})
+VALID_POINT_KEYS = frozenset(map(str, POINTS))
 
 
 def sha256(data):
@@ -62,9 +77,17 @@ def pinned_sha():
     return toolchain.pins()["STANC3_SRC_SHA"]
 
 
-def corpus_models():
-    return {rel: sha256((CORPUS / rel).read_bytes())
-            for rel in stanc3_good_models(CORPUS)}
+def corpus_models(corpus=CORPUS):
+    return {rel: sha256((corpus / rel).read_bytes())
+            for rel in stanc3_good_models(corpus)}
+
+
+def corpus_digest(models):
+    """Deterministic SHA-256 over sorted (relpath, source_sha256) pairs."""
+    h = hashlib.sha256()
+    for rel in sorted(models):
+        h.update(f"{rel}\0{models[rel]}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def serialize(doc):
@@ -153,22 +176,23 @@ def evaluate(exe, data_text, work):
     points that threw)."""
     path = work / "data.json"
     path.write_text(data_text)
-    r = run([exe, path, "--points", ",".join(map(str, POINTS))], RUN_TIMEOUT)
-    if r is None:
+    try:
+        r, status = check_status.run_check(
+            [exe, path, "--points", ",".join(map(str, POINTS))],
+            timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
         return "driver timed out", 0, []
-    head = parse_status(r.stdout)
-    if head[:1] == ["DATA_FAIL"]:
-        msg = " ".join(head[1:])
+    if status.compile is not None and status.compile.get("ok") is False:
+        msg = status.compile.get("message", "")
         return re.sub(r"\(in '[^']*/good/", "(in '", msg)[:200], 0, [msg]
-    results = {k: f for k, f in point_results(r.stdout).items()
-               if f[:1] in (["OK"], ["EVAL_FAIL"])}
-    if len(results) != len(POINTS):
+    if status.torn or len(status.points) != len(POINTS):
         return f"driver exited {r.returncode}: {last_line(r.stderr)}", 0, []
-    finite = sum(f[:1] == ["OK"] and all(math.isfinite(float(v))
-                                         for v in f[1:])
-                 for f in results.values())
-    thrown = [" ".join(f[1:]) for f in results.values()
-              if f[:1] == ["EVAL_FAIL"]]
+    finite = sum(
+        rec.get("ok") is True and bool(rec.get("lp_grad"))
+        and all(math.isfinite(float(v)) for v in rec["lp_grad"])
+        for rec in status.points.values())
+    thrown = [rec.get("message", "") for rec in status.points.values()
+              if rec.get("ok") is False]
     return None, finite, thrown
 
 
@@ -491,34 +515,203 @@ def load(path):
     return json.loads(gzip.decompress(path.read_bytes()))
 
 
-def check():
+def static_errors(out=OUT, ledger_path=LEDGER, overrides_path=OVERRIDES,
+                  suite=SUITE):
+    """Validate schema, canonical JSON, entries, corpus_sha256, and
+    cross-references to ledger.json and overrides.json without needing
+    deps/stanc3-src."""
     errors = []
-    doc = load(OUT)
+    raw_json = gzip.decompress(out.read_bytes())
+    doc = json.loads(raw_json)
+    if not isinstance(doc, dict):
+        return ["top-level document is not a JSON object"], doc, {}
     if doc.get("schema") != 1:
         errors.append("schema is not 1")
-    if doc.get("stanc3_sha") != pinned_sha():
-        errors.append(f"stanc3_sha {doc.get('stanc3_sha')} is not the pinned "
-                      f"{pinned_sha()}")
-    models, recorded = corpus_models(), doc.get("models", {})
+    stanc3_sha = doc.get("stanc3_sha")
+    if stanc3_sha is not None and not (isinstance(stanc3_sha, str)
+                                       and SHA1_RE.match(stanc3_sha)):
+        errors.append(f"invalid stanc3_sha: {stanc3_sha!r}")
+    recorded = doc.get("models")
+    if not isinstance(recorded, dict) or not recorded:
+        errors.append("models must be a non-empty JSON object")
+        return errors, doc, {}
+    recorded_hashes = {}
+    for rel in sorted(recorded):
+        e = recorded[rel]
+        if not isinstance(rel, str) or not rel.endswith(".stan") or "\\" in rel:
+            errors.append(f"bad model path: {rel!r}")
+        if not isinstance(e, dict):
+            errors.append(f"entry is not an object: {rel}")
+            continue
+        src_sha = e.get("source_sha256")
+        if not (isinstance(src_sha, str) and SHA256_RE.match(src_sha)):
+            errors.append(f"bad source_sha256: {rel}")
+        else:
+            recorded_hashes[rel] = src_sha
+        origin = e.get("origin")
+        if origin not in ("generated", "hand", "none_needed"):
+            errors.append(f"bad origin: {rel}")
+        accepted = e.get("accepted")
+        if not isinstance(accepted, bool):
+            errors.append(f"bad accepted flag: {rel}")
+        attempts = e.get("attempts")
+        if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
+            errors.append(f"bad attempts: {rel}")
+        if not isinstance(e.get("note"), str):
+            errors.append(f"bad note: {rel}")
+        data = e.get("data")
+        if accepted is True and not isinstance(data, dict):
+            errors.append(f"accepted entry has non-object data: {rel}")
+        elif data is not None and not isinstance(data, dict):
+            errors.append(f"bad data value: {rel}")
+        if origin == "none_needed" and data != {}:
+            errors.append(f"none_needed entry has non-empty data: {rel}")
+    recorded_corpus_sha = doc.get("corpus_sha256")
+    if not (isinstance(recorded_corpus_sha, str)
+            and SHA256_RE.match(recorded_corpus_sha)):
+        errors.append(f"missing or invalid corpus_sha256: {recorded_corpus_sha!r}")
+    elif len(recorded_hashes) == len(recorded):
+        expected_recorded_sha = corpus_digest(recorded_hashes)
+        if recorded_corpus_sha != expected_recorded_sha:
+            errors.append(
+                f"corpus_sha256 {recorded_corpus_sha} does not match recorded "
+                f"models ({expected_recorded_sha})")
+    # Compare the JSON, not the gzip bytes, which differ between zlib builds.
+    if gzip.decompress(serialize(doc)) != raw_json:
+        errors.append("file is not in canonical form")
+
+    if ledger_path and ledger_path.exists():
+        ledger = json.loads(ledger_path.read_text())
+        if not isinstance(ledger, dict):
+            errors.append(f"{ledger_path.name} is not a JSON object")
+        else:
+            for rel in sorted(ledger.keys() - recorded.keys()):
+                errors.append(f"ledger entry for unknown model: {rel}")
+            for rel, entry in sorted(ledger.items()):
+                if not isinstance(entry, dict):
+                    errors.append(f"ledger entry {rel} is not an object")
+                    continue
+                cause = entry.get("cause")
+                if not isinstance(cause, str) or not cause.strip():
+                    errors.append(f"ledger entry {rel} needs a non-empty cause")
+                elif cause.startswith("UNTRIAGED"):
+                    errors.append(f"ledger entry {rel} has UNTRIAGED cause")
+                has_status = "status" in entry
+                has_points = "points" in entry
+                if has_status + has_points != 1:
+                    errors.append(f"ledger entry {rel} needs exactly one of "
+                                  "status or points")
+                elif has_status and entry["status"] not in LEDGER_STATUSES:
+                    errors.append(f"ledger entry {rel}: unknown status "
+                                  f"{entry['status']!r}")
+                elif has_points:
+                    pts = entry["points"]
+                    if (not isinstance(pts, dict) or not pts
+                            or not set(pts) <= VALID_POINT_KEYS
+                            or not set(pts.values()) <= LEDGER_POINT_VERDICTS):
+                        errors.append(f"ledger entry {rel}: invalid points {pts!r}")
+
+    if overrides_path and overrides_path.exists():
+        overrides = json.loads(overrides_path.read_text())
+        if not isinstance(overrides, dict):
+            errors.append(f"{overrides_path.name} is not a JSON object")
+        else:
+            for rel in sorted(overrides.keys() - recorded.keys()):
+                errors.append(f"override for unknown model: {rel}")
+            for rel, entry in sorted(overrides.items()):
+                if not isinstance(entry, dict):
+                    errors.append(f"override entry {rel} is not an object")
+                    continue
+                note = entry.get("note")
+                if not isinstance(note, str) or not note.strip():
+                    errors.append(f"override entry {rel} needs a non-empty note")
+                for key in ("source", "copy", "data"):
+                    if key not in entry:
+                        continue
+                    target = suite / entry[key]
+                    if not target.is_file():
+                        errors.append(f"override {rel} references missing "
+                                      f"{key} file: {entry[key]}")
+                    elif key == "data":
+                        try:
+                            parsed = json.loads(target.read_text())
+                        except json.JSONDecodeError as exc:
+                            errors.append(f"override {rel} has invalid JSON in "
+                                          f"{entry[key]}: {exc}")
+                        else:
+                            if not isinstance(parsed, dict):
+                                errors.append(f"override {rel} data {entry[key]} "
+                                              "is not a JSON object")
+    return errors, doc, recorded
+
+
+def check_static(out=OUT, ledger_path=LEDGER, overrides_path=OVERRIDES,
+                 suite=SUITE):
+    errors, doc, recorded = static_errors(out, ledger_path, overrides_path, suite)
+    for e in errors:
+        print(e, file=sys.stderr)
+    if not errors:
+        n = sum(e["accepted"] for e in recorded.values())
+        print(f"ok (static): {len(recorded)} models, {n} with accepted data, "
+              f"corpus_sha256={doc['corpus_sha256'][:12]}")
+    return 1 if errors else 0
+
+
+def check(out=OUT, corpus=CORPUS, ledger_path=LEDGER, overrides_path=OVERRIDES,
+          suite=SUITE):
+    errors, doc, recorded = static_errors(out, ledger_path, overrides_path, suite)
+    models = corpus_models(corpus)
+    expected_corpus_sha = corpus_digest(models)
+    if doc.get("corpus_sha256") != expected_corpus_sha:
+        errors.append(
+            f"corpus_sha256 {doc.get('corpus_sha256')} does not match "
+            f"test/integration/good ({expected_corpus_sha})")
     for rel in sorted(models.keys() - recorded.keys()):
         errors.append(f"missing: {rel}")
     for rel in sorted(recorded.keys() - models.keys()):
         errors.append(f"not in the corpus: {rel}")
     for rel in sorted(models.keys() & recorded.keys()):
         e = recorded[rel]
-        if e.get("source_sha256") != models[rel]:
+        if isinstance(e, dict) and e.get("source_sha256") != models[rel]:
             errors.append(f"source changed: {rel}")
-        if e.get("origin") not in ("generated", "hand", "none_needed"):
-            errors.append(f"bad origin: {rel}")
-    # Compare the JSON, not the gzip bytes, which differ between zlib builds.
-    if gzip.decompress(serialize(doc)) != gzip.decompress(OUT.read_bytes()):
-        errors.append("file is not in canonical form")
     for e in errors:
         print(e, file=sys.stderr)
     if not errors:
         n = sum(e["accepted"] for e in recorded.values())
-        print(f"ok: {len(recorded)} models, {n} with accepted data")
+        print(f"ok: {len(recorded)} models, {n} with accepted data, "
+              f"corpus_sha256={expected_corpus_sha[:12]}")
     return 1 if errors else 0
+
+
+def refresh_metadata(out=OUT, corpus=CORPUS, stanc3_sha=None):
+    """Update top-level corpus_sha256 and informational stanc3_sha without
+    modifying any model entry. Fails if any model was added, removed, or
+    changed in the corpus."""
+    doc = load(out)
+    models = corpus_models(corpus)
+    recorded = doc.get("models", {})
+    problems = []
+    for rel in sorted(models.keys() - recorded.keys()):
+        problems.append(f"missing: {rel}")
+    for rel in sorted(recorded.keys() - models.keys()):
+        problems.append(f"not in the corpus: {rel}")
+    for rel in sorted(models.keys() & recorded.keys()):
+        if recorded[rel].get("source_sha256") != models[rel]:
+            problems.append(f"source changed: {rel}")
+    if problems:
+        for p in problems:
+            print(p, file=sys.stderr)
+        print("cannot refresh metadata when corpus models changed; "
+              "run tools/gen_stanc3_good_data.py", file=sys.stderr)
+        return 1
+    digest = corpus_digest(models)
+    sha = pinned_sha() if stanc3_sha is None else stanc3_sha
+    updated = {"schema": 1, "corpus_sha256": digest, "stanc3_sha": sha,
+               "models": recorded}
+    out.write_bytes(serialize(updated))
+    print(f"refreshed metadata: {len(recorded)} models, "
+          f"corpus_sha256={digest[:12]}, stanc3_sha={sha[:12]}")
+    return 0
 
 
 def main():
@@ -537,11 +730,21 @@ def main():
                     help="link prebuilt <sha256>/model.o objects from DIR "
                          "(with its FLAGS file) instead of compiling")
     ap.add_argument("--check", action="store_true",
-                    help="verify the file against the pinned corpus; "
+                    help="verify the file against test/integration/good; "
                          "needs no CmdStan")
+    ap.add_argument("--check-static", action="store_true",
+                    help="verify schema, canonical JSON, corpus_sha256, and "
+                         "ledger/overrides without needing deps/stanc3-src")
+    ap.add_argument("--refresh-metadata", action="store_true",
+                    help="refresh top-level corpus_sha256 and stanc3_sha "
+                         "without modifying model entries")
     args = ap.parse_args()
+    if args.check_static:
+        return check_static()
     if args.check:
         return check()
+    if args.refresh_metadata:
+        return refresh_metadata()
 
     models = corpus_models()
     old = load(OUT)["models"] if OUT.exists() else {}
@@ -576,7 +779,10 @@ def main():
 
     def save():
         OUT.parent.mkdir(parents=True, exist_ok=True)
-        OUT.write_bytes(serialize({"schema": 1, "stanc3_sha": pinned_sha(),
+        digest = corpus_digest({rel: e["source_sha256"]
+                                for rel, e in result.items()})
+        OUT.write_bytes(serialize({"schema": 1, "corpus_sha256": digest,
+                                   "stanc3_sha": pinned_sha(),
                                    "models": result}))
 
     print(f"{sum(map(len, todo.values()))} models to generate, "

@@ -26,18 +26,14 @@ def main(tool, host):
         assert report["host_probe"] == "not_run"
         assert report["write_array"]["status"] == "lowered"
         assert report["write_array"]["value_engine"] == "stanlir"
-        assert report["interpreter_events"]
-        # Transformed data still runs the MIR interpreter. The existing policy
-        # allows that preparation, while the explicit strict diagnostic
-        # rejects even constructing the interpreter.
-        strict = subprocess.run(command + ["--forbid-mir"], text=True, capture_output=True)
-        assert strict.returncode == 1
-        assert json.loads(strict.stdout)["strict_violation"]
-        assert "strict execution diagnostic" in strict.stderr
-        nested = subprocess.run(command + ["--forbid-mir", "--execution-report"],
-                                text=True, capture_output=True)
-        assert nested.returncode == 1
-        assert json.loads(nested.stdout)["strict_violation"]
+        assert not report["interpreter_events"]
+        # Transformed data, log_prob, write_array, and transform_inits all run
+        # on StanLIR without entering the MIR interpreter, so --forbid-mir
+        # passes cleanly.
+        strict = run_checked(command + ["--forbid-mir"])
+        assert not json.loads(strict.stdout)["strict_violation"]
+        nested = run_checked(command + ["--forbid-mir", "--execution-report"])
+        assert not json.loads(nested.stdout)["strict_violation"]
 
         # A write_array that cannot be lowered keeps log_prob and names why;
         # the drivers that write draws refuse it (test_capi).

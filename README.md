@@ -3,7 +3,7 @@
 Stanli is a Stan Language Interpreter. It runs upstream Stan (the `stanc3`
 compiler, Stan Math, and Stan's algorithms and services) with **no C++
 toolchain** on your machine. Across <!--gen:benchmark_models-->404<!--/gen-->
-real models, median gradients are **<!--gen:corpus_median-->3.69x<!--/gen-->**
+real models, median gradients are **<!--gen:corpus_median-->3.73x<!--/gen-->**
 faster than CmdStan's, with an estimated
 **<!--gen:corpus_total_median-->36x<!--/gen-->** speedup in total
 compile+sample time (model setup plus warm gradient time over a fixed
@@ -61,7 +61,7 @@ parallel runs are byte-identical to sequential runs. See the
   full-rank ADVI, single-path Pathfinder, Laplace approximation,
   fixed-parameter sampling, and WALNUTS (R and JavaScript).
 - **Sampling starts at once, then speeds up:** the first gradients run on a
-  bytecode VM with no compile wait. Meanwhile [`veclift`](https://github.com/seantalts/veclift)
+  direct IR walker with no compile wait. Meanwhile [`veclift`](https://github.com/seantalts/veclift)
   compiles the model to machine code (on a spare core when one is free), and
   the chains switch to it mid-run with bit-identical finite results. It emits
   ARM64 NEON, x86-64 (SSE2, SSE4.1, AVX2/FMA, or opt-in AVX-512), and
@@ -100,7 +100,7 @@ parallel runs are byte-identical to sequential runs. See the
   hoisting, `propto` constant pruning, static AD, and 64-lane SIMD fusion—for
   example, SIMD block fusion speeds up a 5,000-term Student-t loop by **3×**
   (75.6 → 25.2 µs), `radon_pooled` (inlining `normal_lpdf` from the stdlib)
-  runs **33× faster**, and `s2_com_poisson` (inlining a custom `brms`
+  runs **33× faster**, and `brms_com_poisson` (inlining a custom `brms`
   user-defined density) runs **23× faster** than CmdStan.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
@@ -136,7 +136,7 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
 ## Verified correctness and speed
 
 - **Speed:** Across <!--gen:benchmark_models-->404<!--/gen--> models, the
-  median gradient is <!--gen:corpus_median-->3.69x<!--/gen--> faster than
+  median gradient is <!--gen:corpus_median-->3.73x<!--/gen--> faster than
   CmdStan's ([benchmarks](docs/benchmarks.md)).
 - **Model coverage:** We compare <!--gen:corpus_reference_models-->418<!--/gen-->
   models against CmdStan's recorded log densities and gradients at three
@@ -185,11 +185,11 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   in browsers, Node.js, and webR). Process-once `veclift` Layer 2 micro-kernels
   also accelerate BLAS/LAPACK, block math, fused GLMs, and small-matrix linear
   algebra.
-- **Bytecode VM fallback & oracle:** before native code is ready—and on
-  W^X-restricted or JIT-disabled paths—a flat pre-decoded bytecode VM (`VmFunc`)
+- **Direct IR walker fallback & oracle:** before native code is ready—and on
+  W^X-restricted or JIT-disabled paths—a direct IR walker (`DirectEval`)
   executes immediately over preallocated slots with no compilation wait and
-  serves as the reference oracle verified bit-identical to the JIT on finite
-  values.
+  serves as the reference oracle verified bit-identical to the JIT (which
+  covers 100% of StanLIR-Core ops) on finite values.
 - **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files are
   written in plain Stan (getting staging, automatic `propto` pruning, SIMD, and
   JIT compilation for free) on top of pure-double BLAS/LAPACK primitives (with

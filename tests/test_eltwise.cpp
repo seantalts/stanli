@@ -5,10 +5,10 @@
 
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stan/math.hpp>
 #include <stan/model/indexing.hpp>
 #include <algorithm>
@@ -813,17 +813,17 @@ static void test_product_exact_grouping() {
     cases.push_back(std::move(values));
   }
 
-  std::map<std::string, const mir::FunDef*> funs;
-  MirInterp interp(funs, "product grouping test");
   mir::Expr variable;
   variable.kind = mir::Expr::Var;
   variable.name = "x";
   variable.unsized.leaf = mir::UnsizedLeaf::Vector;
+  variable.data_only = true;
   mir::Expr call;
   call.kind = mir::Expr::FunApp;
   call.name = "prod";
   call.fn_lib = mir::Expr::Lib::StanLib;
   call.unsized.leaf = mir::UnsizedLeaf::Real;
+  call.data_only = true;
   call.args = {variable};
 
   // Stan Math's product is the reference. Where a plain in-order product
@@ -847,16 +847,26 @@ static void test_product_exact_grouping() {
     for (size_t i = 0; i < values.size(); ++i) pinned[i] = values[i];
     const double want = stan::math::prod(pinned);
 
-    DataMap::Entry entry;
-    entry.r = values;
-    entry.dims = {static_cast<int64_t>(values.size())};
-    interp.env()["x"] = std::move(entry);
-    const double interpreted = interp.eval(call).r.at(0);
-    if (!agrees(interpreted, want, values)) {
+    ir::EvalExprOptions opts;
+    opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
+                         std::vector<double>* vals) {
+      if (name != "x") return false;
+      view->kind = ViewKind::Vector;
+      view->len = static_cast<int64_t>(values.size());
+      view->active = false;
+      view->static_var = false;
+      *vals = values;
+      return true;
+    };
+    const ir::EvalExprResult eval_res = ir::eval_mir_expr(call, opts);
+    if (!eval_res.ok || eval_res.values.size() != 1 ||
+        !agrees(eval_res.values[0], want, values)) {
       ++failures;
-      std::printf("FAIL product interpreter case %zu: got %llx want %llx\n", c,
-                  static_cast<unsigned long long>(reduction_bits(interpreted)),
-                  static_cast<unsigned long long>(reduction_bits(want)));
+      const double got = eval_res.values.empty() ? 0.0 : eval_res.values[0];
+      std::printf("FAIL product StanLIR case %zu: got %llx want %llx (%s)\n", c,
+                  static_cast<unsigned long long>(reduction_bits(got)),
+                  static_cast<unsigned long long>(reduction_bits(want)),
+                  eval_res.why.c_str());
     }
 
     // The product must not depend on the input's address.
@@ -911,52 +921,69 @@ static void test_gathered_product_adjoints() {
 static void test_extrema_empty_containers() {
   using namespace stanli;
   const double inf = std::numeric_limits<double>::infinity();
-  // The generic interpreter keeps scalar-fold behavior outside the audited
-  // direct write_array surface, except that Stan's defined empty-container
-  // results/errors must not become an out_of_range accident.
-  std::map<std::string, const mir::FunDef*> funs;
-  MirInterp interp(funs, "empty extrema legacy test");
+  // Stan's defined empty-container extrema results/errors must be preserved.
   mir::Expr arg;
   arg.kind = mir::Expr::Var;
   arg.name = "a";
   arg.unsized.leaf = mir::UnsizedLeaf::Real;
   arg.unsized.depth = 1;
+  arg.data_only = true;
   mir::Expr call;
   call.kind = mir::Expr::FunApp;
   call.name = "min";
   call.fn_lib = mir::Expr::Lib::StanLib;
   call.unsized.leaf = mir::UnsizedLeaf::Real;
+  call.data_only = true;
   call.args = {arg};
-  DataMap::Entry empty_real;
-  empty_real.dims = {0};
-  interp.env()["a"] = empty_real;
-  if (reduction_bits(interp.eval(call).r.at(0)) != reduction_bits(inf)) {
-    ++failures;
-    std::printf("FAIL empty real legacy min is not +infinity\n");
+  auto eval_empty = [&](const mir::Expr& e, bool is_int) {
+    ir::EvalExprOptions opts;
+    opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
+                         std::vector<double>* vals) {
+      if (name != "a") return false;
+      view->kind = ViewKind::Array;
+      view->leaf = ViewKind::Flat;
+      view->dims = {0};
+      view->len = 0;
+      view->is_int = is_int;
+      view->active = false;
+      view->static_var = false;
+      vals->clear();
+      return true;
+    };
+    return ir::eval_mir_expr(e, opts);
+  };
+  {
+    const auto r = eval_empty(call, false);
+    if (!r.ok || r.values.size() != 1 ||
+        reduction_bits(r.values[0]) != reduction_bits(inf)) {
+      ++failures;
+      std::printf("FAIL empty real min is not +infinity\n");
+    }
   }
   call.name = "max";
-  if (reduction_bits(interp.eval(call).r.at(0)) != reduction_bits(-inf)) {
-    ++failures;
-    std::printf("FAIL empty real legacy max is not -infinity\n");
+  {
+    const auto r = eval_empty(call, false);
+    if (!r.ok || r.values.size() != 1 ||
+        reduction_bits(r.values[0]) != reduction_bits(-inf)) {
+      ++failures;
+      std::printf("FAIL empty real max is not -infinity\n");
+    }
   }
   arg.unsized.leaf = mir::UnsizedLeaf::Int;
+  call.unsized.leaf = mir::UnsizedLeaf::Int;
   call.args = {arg};
-  DataMap::Entry empty_int;
-  empty_int.is_int = true;
-  empty_int.dims = {0};
-  interp.env()["a"] = empty_int;
   for (const char* name : {"min", "max"}) {
     call.name = name;
     bool invalid = false;
     try {
-      (void)interp.eval(call);
+      (void)eval_empty(call, true);
     } catch (const std::invalid_argument&) {
       invalid = true;
     }
     if (!invalid) {
       ++failures;
-      std::printf(
-          "FAIL empty int legacy %s did not preserve invalid_argument\n", name);
+      std::printf("FAIL empty int %s did not preserve invalid_argument\n",
+                  name);
     }
   }
 }

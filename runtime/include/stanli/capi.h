@@ -864,6 +864,50 @@ typedef struct {
  * and the metric, no outputs. */
 void stanli_metric_opts_init(stanli_metric_opts* o);
 
+/* Dual-averaging and HMC adaptation controls (CmdStan defaults). Call
+ * stanli_adapt_opts_init before setting fields: gamma 0.05, kappa 0.75,
+ * t0 10.0, init_buffer 75, term_buffer 50, window 25, stepsize_jitter 0.0. */
+typedef struct {
+  double gamma;
+  double kappa;
+  double t0;
+  int init_buffer;
+  int term_buffer;
+  int window;
+  double stepsize_jitter;
+} stanli_adapt_opts;
+void stanli_adapt_opts_init(stanli_adapt_opts* o);
+/* gamma, kappa, t0 finite and > 0; init_buffer, term_buffer >= 0;
+ * window >= 1; stepsize_jitter finite and in [0, 1]. */
+int stanli_adapt_opts_check(const stanli_adapt_opts* o, char* err,
+                            size_t err_len);
+
+/* Read-only threading diagnostics for a constructed model. Strings are owned
+ * by the model (empty string when unset). */
+typedef struct {
+  int32_t threads_per_chain;
+  int32_t threads_auto;
+  int64_t reduce_sum_count;
+  int64_t row_chunk_count;
+  int64_t parfor_count;
+  int32_t stan_num_threads_pinned;
+  const char* reduce_sum_notice;
+} stanli_model_threading_info;
+void stanli_model_get_threading_info(const stanli_model* m,
+                                     stanli_model_threading_info* out);
+
+/* Invoked on each chain's worker thread for every stored draw when passed to
+ * stanli_sample_multi_stream. `q` holds n_unconstrained doubles (null only if
+ * n_unconstrained == 0). `stats` holds STANLI_N_SAMPLER_COLS doubles in
+ * stanli_sampler_column_name order. When values were requested, `wa_values`
+ * holds `n_wa` output column doubles (valid only during the callback; when
+ * write_array threw a domain error, `wa_values` is filled with NaNs and
+ * `wa_error` holds the message, else null). */
+typedef void (*stanli_sample_draw_cb)(int32_t chain_index, int64_t stored_index,
+                                      const double* q, const double* stats,
+                                      const double* wa_values, int64_t n_wa,
+                                      const char* wa_error, void* user);
+
 /* Everything stanli_sample_multi_metric checks before it starts, apart from
  * the values in the inverse metric and resume records:
  * stanli_sample_opts_check, a known metric kind, and, as in CmdStan, warmup >=
@@ -931,6 +975,37 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
                                void* poll_user, int* interrupted,
                                stanli_sample_report* reports, char* err,
                                size_t err_len);
+
+/* Streaming variant of stanli_sample_multi_metric sharing the same internal
+ * orchestration. Adds optional CmdStan adaptation controls (`adapt`, null for
+ * defaults), accepts any `0 < delta < 1` and `warmup == 0` with `adapt_engaged`
+ * nonzero (running `init_stepsize` without warmup transitions, matching the
+ * CLI), optionally invokes `draw_cb` per stored draw so callers can stream
+ * without allocating `chains * n_stored * W` doubles in RAM, and optionally
+ * writes per-chain gradient evaluation counts for this call into
+ * `n_grad_evals[0..chains-1]`.
+ *
+ * When `values` is non-null, output rows are written into `values` (and
+ * passed to `draw_cb` if non-null). When `values` is null and `compute_values`
+ * is nonzero with a non-null `draw_cb`, each draw is evaluated into a pooled
+ * reusable scratch buffer (no per-draw heap allocation) and passed to
+ * `draw_cb`. When `values` is null and `compute_values` is zero, generated
+ * quantities do not run and `draw_cb` receives `wa_values = null, n_wa = 0`.
+ * When `log_messages` is nonzero, `"Chain [id]"` notices are emitted to the
+ * message sink as in `stanli_sample_multi_metric`; pass 0 to keep stdout pure
+ * CSV. When `setup_seconds` is non-null, it receives the seconds spent inside
+ * this call before sampling transitions begin (validation, executor cloning,
+ * worker-team construction, and write_array pool allocation), preserving the
+ * CLI `prep_s` / `sample_s` timing boundary. */
+int stanli_sample_multi_stream(
+    stanli_model* m, const stanli_sample_opts* opts,
+    const stanli_metric_opts* metric, const stanli_adapt_opts* adapt,
+    int refresh, int compute_values, int log_messages, double* draws,
+    double* stats, double* values, stanli_sample_draw_cb draw_cb,
+    void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
+    stanli_sample_report* reports, int64_t* n_grad_evals, double* setup_seconds,
+    char* err, size_t err_len);
 
 /* Bytes in one chain's resume record for this model.
  *

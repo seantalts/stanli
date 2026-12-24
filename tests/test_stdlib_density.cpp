@@ -6,7 +6,8 @@
 #include "test_stdlib_density_common.hpp"
 
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/stdlib_mir.hpp>
 
 #include <cstdio>
@@ -2850,12 +2851,13 @@ void test_codex_batch3_regressions() {
 using namespace stdlib_density_test;
 
 // Every density, CDF and LPMF that optable.hpp lists as a stdlib function,
-// through both engines that run it: the StanLIR program that
-// pass_inline_stdlib_densities makes (run_density) and MirInterp's
-// stdlib_density_eval. At the first point of a fixed grid where MirInterp
-// returns a finite value, the two give the same value and gradient, with
-// and without propto, and with every real argument active or only the first.
-// A family with no such point fails; none is skipped.
+// through both lowering paths: the StanLIR program that
+// pass_inline_stdlib_densities makes (run_density) and direct MIR-to-StanLIR
+// model lowering (lower_mir_model). At the first point of a fixed grid where
+// the call returns a finite value, the two give the same value and gradient
+// (and match central finite differences), with and without propto, and with
+// every real argument active or only the first. A family with no such point
+// fails; none is skipped.
 void test_every_family() {
   using stan::math::var;
   std::vector<uint16_t> ops(std::begin(kStdlibOps), std::end(kStdlibOps));
@@ -2871,14 +2873,31 @@ void test_every_family() {
     const std::string name = d->f->name;
     const int K = (int)d->f->arg_names.size();
     const int n_real = K - d->n_int;
-    // MirInterp on the call name(a0, ...), every argument a variable.
-    const auto mir_call = [&](unsigned active, bool propto) {
-      mir::Expr e;
-      e.kind = mir::Expr::FunApp;
-      e.fn_lib = mir::Expr::Lib::StanLib;
-      e.name = name;
-      e.unsized = {0, mir::UnsizedLeaf::Real};
-      e.fn_propto = propto;
+    // Lower and evaluate name(a0, ...) through lower_mir_model.
+    const auto mir_value = [&](const std::vector<int>& iv,
+                               const std::vector<double>& rv, bool* ok,
+                               unsigned active = 0u, bool propto = false) {
+      std::vector<mir::Stmt> body;
+      std::map<std::string, int64_t> param_offsets;
+      std::vector<double> param_vals;
+      for (int k = 0; k < n_real; ++k) {
+        if (((active >> k) & 1u) == 0) continue;
+        const std::string nm = "a" + std::to_string(d->n_int + k);
+        mir::Stmt decl;
+        decl.kind = mir::Stmt::Decl;
+        decl.decl_id = nm;
+        decl.decl_type = mir::SizedType{"SReal", {}, "", ""};
+        decl.read_transform = mir::Transform{};
+        body.push_back(std::move(decl));
+        param_offsets[nm] = (int64_t)param_vals.size();
+        param_vals.push_back(rv[(size_t)k]);
+      }
+      mir::Expr call;
+      call.kind = mir::Expr::FunApp;
+      call.fn_lib = mir::Expr::Lib::StanLib;
+      call.name = name;
+      call.unsized = {0, mir::UnsizedLeaf::Real};
+      call.fn_propto = propto;
       for (int k = 0; k < K; ++k) {
         mir::Expr v;
         v.kind = mir::Expr::Var;
@@ -2887,29 +2906,56 @@ void test_every_family() {
         v.unsized = {0,
                      is_int ? mir::UnsizedLeaf::Int : mir::UnsizedLeaf::Real};
         v.data_only = is_int || ((active >> (k - d->n_int)) & 1u) == 0;
-        e.args.push_back(v);
+        call.args.push_back(std::move(v));
       }
-      return e;
-    };
-    const std::map<std::string, const mir::FunDef*> no_functions;
-    const auto mir_value = [&](const std::vector<int>& iv,
-                               const std::vector<double>& rv, bool* ok,
-                               unsigned active = 0u, bool propto = false) {
-      MirInterp interp(no_functions, "every family");
-      interp.set_model_types(true);
-      for (int k = 0; k < K; ++k) {
-        DataMap::Entry x;
+      mir::Stmt add;
+      add.kind = mir::Stmt::TargetPE;
+      add.target = std::move(call);
+      body.push_back(std::move(add));
+
+      ir::ModelLowerOptions opts;
+      opts.propto = true;
+      opts.params_len = (int64_t)param_vals.size();
+      opts.read_param = [&](const mir::Stmt& s, ir::ParamRead* out) {
+        auto it = param_offsets.find(s.decl_id);
+        if (it == param_offsets.end()) return false;
+        out->offset = it->second;
+        out->raw_len = 1;
+        out->con.kind = ViewKind::Flat;
+        out->con.len = 1;
+        out->con.active = true;
+        out->con.static_var = true;
+        return true;
+      };
+      opts.bind_data = [&](const std::string& vname, ir::OuterValue* view,
+                           std::vector<double>* vals) {
+        if (vname.empty() || vname[0] != 'a') return false;
+        const int k = std::stoi(vname.substr(1));
+        view->kind = ViewKind::Flat;
+        view->len = 1;
+        view->active = false;
+        view->static_var = false;
         if (k < d->n_int) {
-          x.is_int = true;
-          x.i = {iv[(size_t)k]};
-          x.r = {(double)iv[(size_t)k]};
+          view->is_int = true;
+          *vals = {(double)iv[(size_t)k]};
         } else {
-          x.r = {rv[(size_t)(k - d->n_int)]};
+          view->is_int = false;
+          *vals = {rv[(size_t)(k - d->n_int)]};
         }
-        interp.env()["a" + std::to_string(k)] = x;
-      }
+        return true;
+      };
       try {
-        const double v = interp.eval(mir_call(active, propto)).r.at(0);
+        const ir::LowerResult lowered =
+            ir::lower_mir_model(body, opts, ir::ModelPasses{});
+        if (!lowered.ok) {
+          *ok = false;
+          return 0.0;
+        }
+        ir::StanLirRunner runner(lowered.program, /*allow_native=*/false);
+        std::vector<double> out_params(param_vals.size());
+        const double v = runner.forward_values(
+            param_vals.empty() ? nullptr : param_vals.data(),
+            out_params.empty() ? nullptr : out_params.data());
         *ok = std::isfinite(v);
         return v;
       } catch (const std::exception&) {
@@ -2917,7 +2963,7 @@ void test_every_family() {
         return 0.0;
       }
     };
-    // The first grid point where MirInterp gives a finite value.
+    // The first grid point where the density gives a finite value.
     std::vector<int> iv((size_t)d->n_int);
     std::vector<double> rv((size_t)n_real);
     bool found = false;
@@ -2958,12 +3004,12 @@ void test_every_family() {
             op, idata, in, DensityMode{(uint8_t)active, false, propto}, 1);
         bool mv_ok = false;
         const double lp_val = mir_value(iv, rv, &mv_ok, active, propto);
-        check(mv_ok, tag + " MirInterp finite");
+        check(mv_ok, tag + " MIR lowering finite");
         check(got.error.empty(), tag + " runs: " + got.error);
         if (!got.error.empty() || !mv_ok) continue;
         check(close(got.lp, lp_val, 1e-12),
               tag + " value: StanLIR " + std::to_string(got.lp) +
-                  " MirInterp " + std::to_string(lp_val));
+                  " MIR lowering " + std::to_string(lp_val));
         for (int k = 0; k < n_real; ++k) {
           if (!((active >> k) & 1u)) continue;
           const double h = 1e-6 * std::max(1.0, std::abs(rv[(size_t)k]));

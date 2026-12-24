@@ -2391,7 +2391,175 @@ void expect_sample_options_validated() {
                       "metric must be STANLI_METRIC_UNIT, "
                       "STANLI_METRIC_DIAG or "
                       "STANLI_METRIC_DENSE");
+
+  // Adapt options validation and streaming NUTS parity / grad_evals delta.
+  stanli_adapt_opts adapt;
+  stanli_adapt_opts_init(&adapt);
+  expect_true("default adapt options pass the check",
+              stanli_adapt_opts_check(&adapt, err, sizeof err) == 0);
+  auto bad_adapt = adapt;
+  bad_adapt.gamma = 0.0;
+  expect_true("adapt check rejects gamma <= 0",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+  bad_adapt = adapt;
+  bad_adapt.window = 0;
+  expect_true("adapt check rejects window < 1",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+  bad_adapt = adapt;
+  bad_adapt.stepsize_jitter = 1.5;
+  expect_true("adapt check rejects stepsize_jitter > 1",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+
+  stanli_model_threading_info tinfo;
+  stanli_model_get_threading_info(model, &tinfo);
+  expect_true(
+      "threading info populated",
+      tinfo.threads_per_chain >= 1 && tinfo.reduce_sum_notice != nullptr);
+
+  stanli_sample_opts stream_opts;
+  stanli_sample_opts_init(&stream_opts);
+  stream_opts.seed = 19;
+  stream_opts.chains = 2;
+  stream_opts.chain_id = 1;
+  stream_opts.warmup = 20;
+  stream_opts.samples = 15;
+  stream_opts.num_threads = 2;
+  stanli_metric_opts ref_metric, stream_metric;
+  stanli_metric_opts_init(&ref_metric);
+  stanli_metric_opts_init(&stream_metric);
+  const int64_t n = stanli_n_unconstrained(model);
+  const int64_t w = stanli_n_output_columns(model);
+  const int64_t stored = stanli_n_stored_draws(&stream_opts);
+  std::vector<double> ref_draws((size_t)(2 * stored * n)),
+      ref_stats((size_t)(2 * stored * STANLI_N_SAMPLER_COLS)),
+      ref_vals((size_t)(2 * stored * w)), ref_eps(2), ref_inv((size_t)(2 * n));
+  ref_metric.adapted_step_size = ref_eps.data();
+  ref_metric.adapted_inv_metric = ref_inv.data();
+  expect_true("reference multi_metric succeeds",
+              stanli_sample_multi_metric(
+                  model, &stream_opts, &ref_metric, 0, ref_draws.data(),
+                  ref_stats.data(), ref_vals.data(), nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr, err, sizeof err) == 0);
+
+  struct StreamCap {
+    std::vector<double> draws, stats, vals;
+    std::vector<int64_t> counts;
+    int64_t n = 0, w = 0, stored = 0;
+    bool saw_null_wa = false;
+    std::mutex mu;
+  } cap;
+  cap.draws.assign((size_t)(2 * stored * n), 0.0);
+  cap.stats.assign((size_t)(2 * stored * STANLI_N_SAMPLER_COLS), 0.0);
+  cap.vals.assign((size_t)(2 * stored * w), 0.0);
+  cap.counts.assign(2, 0);
+  cap.n = n;
+  cap.w = w;
+  cap.stored = stored;
+  auto draw_cb = [](int32_t c, int64_t row, const double* q, const double* s,
+                    const double* wa, int64_t n_wa, const char* wa_err,
+                    void* user) {
+    auto* self = static_cast<StreamCap*>(user);
+    const int64_t at = (int64_t)c * self->stored + row;
+    if (self->n > 0) std::copy_n(q, self->n, self->draws.data() + at * self->n);
+    std::copy_n(s, STANLI_N_SAMPLER_COLS,
+                self->stats.data() + at * STANLI_N_SAMPLER_COLS);
+    if (wa == nullptr) {
+      std::lock_guard<std::mutex> lk(self->mu);
+      self->saw_null_wa = true;
+    } else if (n_wa == self->w && wa_err == nullptr) {
+      std::copy_n(wa, self->w, self->vals.data() + at * self->w);
+    }
+    std::lock_guard<std::mutex> lk(self->mu);
+    self->counts[(size_t)c] += 1;
+  };
+  std::vector<double> st_eps(2), st_inv((size_t)(2 * n));
+  stream_metric.adapted_step_size = st_eps.data();
+  stream_metric.adapted_inv_metric = st_inv.data();
+  int64_t grads1[2] = {0, 0}, grads2[2] = {0, 0};
+  double setup_s = -1.0;
+  expect_true(
+      "streaming multi_stream succeeds",
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 1, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads1, &setup_s, err, sizeof err) == 0 &&
+          setup_s >= 0.0);
+  expect_true("streaming matches multi_metric draws/stats/values/adaptation",
+              cap.counts[0] == stored && cap.counts[1] == stored &&
+                  !cap.saw_null_wa && cap.draws == ref_draws &&
+                  cap.stats == ref_stats && cap.vals == ref_vals &&
+                  st_eps == ref_eps && st_inv == ref_inv && grads1[0] > 0 &&
+                  grads1[1] > 0);
+  // Repeating the same call must report per-run grad evals, not cumulative.
+  expect_true(
+      "second streaming call reports per-run grad_evals",
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads2, nullptr, err, sizeof err) == 0 &&
+          cap.saw_null_wa && grads2[0] == grads1[0] && grads2[1] == grads1[1]);
+  // Small delta (< 0.1) is allowed by stanli_sample_multi_stream.
+  stream_opts.delta = 0.05;
+  expect_true("streaming accepts delta 0.05 while sample_opts_check rejects it",
+              stanli_sample_opts_check(&stream_opts, err, sizeof err) != 0 &&
+                  stanli_sample_multi_stream(
+                      model, &stream_opts, &stream_metric, &adapt, 0, 0, 0,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, err, sizeof err) == 0);
+  // Zero warmup with default adapt_engaged == 1 matches the CLI on the
+  // streaming path while stanli_sample_check still enforces warmup >= 1.
+  stream_opts.delta = 0.8;
+  stream_opts.warmup = 0;
+  stream_opts.samples = 5;
+  stream_metric.adapt_engaged = 1;
+  expect_true(
+      "streaming accepts warmup 0 with adapt_engaged while sample_check "
+      "rejects it",
+      stanli_sample_check(&stream_opts, &stream_metric, err, sizeof err) != 0 &&
+          stanli_sample_multi_stream(model, &stream_opts, &stream_metric,
+                                     &adapt, 0, 0, 0, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, err, sizeof err) == 0);
   stanli_model_free(model);
+
+  // Domain error in generated quantities reports wa_error and NaNs.
+  const std::string rej_mir = slurp("tests/fixtures/execution_rng_reject.mir");
+  stanli_model* rej_m = stanli_model_new_with_opts(rej_mir.c_str(), "{}",
+                                                   nullptr, err, sizeof err);
+  expect_true("build rejecting gq model", rej_m != nullptr);
+  if (rej_m != nullptr) {
+    struct RejCap {
+      int n_err = 0;
+      bool all_nan = true;
+      std::string msg;
+    } rej_cap;
+    auto rej_cb = [](int32_t, int64_t, const double*, const double*,
+                     const double* wa, int64_t n_wa, const char* wa_err,
+                     void* user) {
+      auto* self = static_cast<RejCap*>(user);
+      if (wa_err != nullptr) {
+        ++self->n_err;
+        if (self->msg.empty()) self->msg = wa_err;
+      }
+      for (int64_t i = 0; i < n_wa; ++i)
+        if (!std::isnan(wa[i])) self->all_nan = false;
+    };
+    stanli_sample_opts rej_opts;
+    stanli_sample_opts_init(&rej_opts);
+    rej_opts.chains = 1;
+    rej_opts.warmup = 10;
+    rej_opts.samples = 5;
+    expect_true(
+        "streaming gq reject surfaces wa_error and NaNs",
+        stanli_sample_multi_stream(
+            rej_m, &rej_opts, nullptr, nullptr, 0, 1, 0, nullptr, nullptr,
+            nullptr, rej_cb, &rej_cap, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0 &&
+            rej_cap.n_err == 5 && rej_cap.all_nan && !rej_cap.msg.empty());
+    stanli_model_free(rej_m);
+  }
 }
 
 double type7_quantile(std::vector<double> x, double p) {
@@ -4752,6 +4920,67 @@ void expect_unconstrain_inits_partial() {
     }
   }
 
+  // 5f. Chained omitted parameter dependencies (a -> b -> c) plus
+  // runtime-guarded branch over a supplied parameter so omitted u=(0,0) is
+  // constrained only when the runtime branch is taken.
+  {
+    const char* code =
+        "parameters {\n"
+        "  real<lower=0> a;\n"
+        "  real<lower=a> b;\n"
+        "  real<lower=b> c;\n"
+        "  unit_vector[2] u;\n"
+        "  real<lower=(c > 10 ? u[1] : 0)> d;\n"
+        "}\n"
+        "model {\n"
+        "  a ~ exponential(1); b ~ normal(a, 1); c ~ normal(b, 1);\n"
+        "  u ~ std_normal(); d ~ exponential(1);\n"
+        "}\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      // a = exp(0.5), b = a + exp(0.25), c supplied = b + exp(0.75) < 10.
+      const double a_val = std::exp(0.5);
+      const double b_val = a_val + std::exp(0.25);
+      const double c_val = b_val + std::exp(0.75);
+      const std::vector<double> fb = {0.5, 0.25, 0.0, 0.0, 0.0, 0.0};
+      char json_buf[256];
+      std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g, \"d\": 2.0}",
+                    c_val);
+      std::vector<double> out(6, -99.0);
+      if (stanli_unconstrain_inits_partial(
+              m, json_buf, fb.data(), 6, out.data(), 6, err, sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL chained omitted deps (untaken branch) threw: %s\n",
+                    err);
+      } else if (out[0] != 0.5 || out[1] != 0.25 ||
+                 std::abs(out[2] - 0.75) > 1e-9 || out[3] != 0.0 ||
+                 out[4] != 0.0 || std::abs(out[5] - std::log(2.0)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL chained omitted deps values mismatch\n");
+      }
+      // Now supply c = 20.0 > 10 so the runtime branch IS taken and u=(0,0)
+      // must reject, while u=(0.6,0.8) succeeds with lower bound 0.6.
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb.data(), 6, out.data(), 6, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL runtime branch accepted singular u=(0,0)\n");
+      }
+      const std::vector<double> fb_ok = {0.5, 0.25, 0.0, 0.6, 0.8, 0.0};
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb_ok.data(), 6, out.data(), 6, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL runtime branch valid u threw: %s\n", err);
+      } else if (std::abs(out[5] - std::log(2.0 - 0.6)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL runtime branch d got %.17g want %.17g\n", out[5],
+                    std::log(2.0 - 0.6));
+      }
+      stanli_model_free(m);
+    }
+  }
+
   // 6. Coupled whitened model: empty {} preserves fallback_q in whitened
   // coordinates, and partial init merges in base unconstrained coordinates.
   {
@@ -5258,6 +5487,179 @@ void expect_callback_print_each_evaluation() {
               per_evaluation[0] > 0 && per_evaluation[1] == per_evaluation[0]);
   stanli_capture_messages(0);
   stanli_model_free(model);
+}
+
+// Transformed-data csr_extract_w(f(x)) executes an effectful f(x) exactly once
+// in exact statement order, and preserves preceding prints when f(x) rejects.
+void test_csr_extract_effect_order() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [[1.0, 0.0], [0.0, 2.0]]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(w)); }\n",
+        "csr_extract_print_once.stan");
+    expect_true("csr_extract print-once model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("csr_extract print-once constructs: ") + err,
+                  m != nullptr);
+      expect_eq("csr_extract prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 6.0, lp = 0.0, grad = 0.0;
+        expect_true("csr_extract print-once grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // 2 * [[1, 0], [0, 2]] has w = [2, 4], sum(w) = 6 => lp = 0 at q = 6.
+        expect_near("csr_extract print-once lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    reject(\"CSR_BOOM\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta); }\n",
+        "csr_extract_reject_order.stan");
+    expect_true("csr_extract reject model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true("csr_extract rejecting f fails model construction",
+                  m == nullptr);
+      expect_true(std::string("csr_extract rejection names CSR_BOOM: ") + err,
+                  std::string(err).find("CSR_BOOM") != std::string::npos);
+      expect_eq("csr_extract rejecting f preserves BEFORE and IN_F prints",
+                msgs, "BEFORE\nIN_F\n");
+      if (m != nullptr) stanli_model_free(m);
+    }
+  }
+}
+
+// Concrete extent expressions inside user functions called from transformed
+// data (both pure and effectful extent helpers).
+void test_udf_concrete_extent_in_td() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [2.0, 3.0]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  vector f(data vector x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return rep_vector(1, to_int(sum(x)));\n"
+        "  }\n"
+        "  vector g(data vector x) {\n"
+        "    vector[to_int(mean(x) * 2)] out = rep_vector(2, to_int(mean(x) * "
+        "2));\n"
+        "    return out;\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  vector[5] b = g(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - (sum(a) + sum(b))); }\n",
+        "udf_concrete_extent_td.stan");
+    expect_true("udf concrete extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf concrete extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf concrete extent td prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 15.0, lp = 0.0, grad = 0.0;
+        expect_true("udf concrete extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // sum(a) = 5, sum(b) = 10 => target = 0 at q = 15.
+        expect_near("udf concrete extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  int get_n(data vector x) {\n"
+        "    print(\"GET_N\");\n"
+        "    return to_int(mean(x) * 2);\n"
+        "  }\n"
+        "  vector f(data vector x) {\n"
+        "    return rep_vector(1, get_n(x));\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(a)); }\n",
+        "udf_effectful_extent_td.stan");
+    expect_true("udf effectful extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf effectful extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf effectful extent td prints BEFORE, GET_N once, AFTER",
+                msgs, "BEFORE\nGET_N\nAFTER\n");
+      if (m != nullptr) {
+        double q = 5.0, lp = 0.0, grad = 0.0;
+        expect_true("udf effectful extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        expect_near("udf effectful extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
 }
 
 // Tuple names as CmdStan's generated constrained_param_names and
@@ -7935,6 +8337,8 @@ int main() {
   expect_parameter_declarations();
   expect_complex_data_declarations();
   expect_callback_print_each_evaluation();
+  test_csr_extract_effect_order();
+  test_udf_concrete_extent_in_td();
   expect_parameterless_unconstrain();
   expect_parameterless_sampling();
   expect_whiten_width_overflow_refused();
