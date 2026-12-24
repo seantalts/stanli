@@ -176,6 +176,19 @@ read_utf8_file <- function(path) {
   value
 }
 
+resolve_model_data_json <- function(data, mir) {
+  if (is.null(data)) {
+    "{}"
+  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
+    read_utf8_file(data)
+  } else if (is.character(data) && length(data) == 1) {
+    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
+    data
+  } else {
+    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
+  }
+}
+
 #' Compile a Stan model
 #'
 #' @param file Path to a `.stan` file.
@@ -255,19 +268,6 @@ read_utf8_file <- function(path) {
 #'   m <- stanli_model(code = code, seed = 1L)
 #'   print(m)
 #' }
-resolve_model_data_json <- function(data, mir) {
-  if (is.null(data)) {
-    "{}"
-  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
-    read_utf8_file(data)
-  } else if (is.character(data) && length(data) == 1) {
-    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
-    data
-  } else {
-    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
-  }
-}
-
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
