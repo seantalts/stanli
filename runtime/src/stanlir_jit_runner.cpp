@@ -884,7 +884,10 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       if (rc < 0) {
         // A trap may have partly written vals, adj, the tape or lp, so the
         // interpreter cannot run this frame again. Fail this run and stop
-        // running the module.
+        // running the module. Also drop any active_chunk pointer without
+        // dereferencing the unwound WebAssembly stack.
+        if (auto* cache = static_cast<FrameOpCache*>(frame.op_cache))
+          cache->active_chunk = nullptr;
         if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
           emit_diagnostic("stanli_jit: " + I.label + " wasm trap, failing run");
         if (!frame.exception)
@@ -892,10 +895,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
               std::runtime_error("StanLIR: WebAssembly trap during execution"));
         return 1;
       }
-      if (rc != 0) {
-        cppjit::h_chunk_unwind(&frame);
-        frame.lp_comp = 0.0;  // as run_vm_function leaves it
-      }
+      if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
       if (I.count) {
         // The first run in WebAssembly says so, as a compile does: an
         // Emscripten build never reaches the summary at exit.

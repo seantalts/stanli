@@ -28,7 +28,6 @@ namespace cppjit {
 
 namespace {
 int32_t store_exception(IrFrame* f) noexcept {
-  h_chunk_unwind(f);
   f->exception = std::current_exception();
   return 1;
 }
@@ -568,20 +567,27 @@ void h_chunk_commit(IrFrame* f, void* buf) noexcept {
   }
 }
 
+namespace {
+void unwind_chunk_chain(IrFrame* f, void* buf) noexcept {
+  if (!buf) return;
+  auto* hdr = static_cast<ChunkHeader*>(buf);
+  unwind_chunk_chain(f, hdr->prev_chunk);
+  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
+  for (int64_t k = 0; k < hdr->n_log; ++k) {
+    if (l.log_comp[k])
+      fold_add(f->lp, l.log_val[k], f->lp_comp);
+    else
+      f->lp += l.log_val[k];
+  }
+}
+}  // namespace
+
 void h_chunk_unwind(IrFrame* f) noexcept {
   auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
-  while (cache && cache->active_chunk) {
-    void* buf = cache->active_chunk;
-    auto* hdr = static_cast<ChunkHeader*>(buf);
-    cache->active_chunk = hdr->prev_chunk;
-    const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
-    for (int64_t k = 0; k < hdr->n_log; ++k) {
-      if (l.log_comp[k])
-        fold_add(f->lp, l.log_val[k], f->lp_comp);
-      else
-        f->lp += l.log_val[k];
-    }
-  }
+  if (!cache || !cache->active_chunk) return;
+  void* head = cache->active_chunk;
+  cache->active_chunk = nullptr;
+  unwind_chunk_chain(f, head);
 }
 
 int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,

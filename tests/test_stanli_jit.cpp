@@ -590,6 +590,10 @@ void same_throw_on_jit(const std::string& what, const Model& M,
       const int rc =
           jit ? jit->run(M.m, M.ad.fwd_fn, f) : interpret(M.m, M.ad.fwd_fn, f);
       expect_true(what + " raw rc != 0", rc != 0 && (bool)f.exception);
+      expect_true(
+          what + " active_chunk unwound",
+          !f.op_cache ||
+              static_cast<FrameOpCache*>(f.op_cache)->active_chunk == nullptr);
       *out_lp = f.lp;
     };
     run_raw(nullptr, &ilp);
@@ -856,24 +860,31 @@ void test_compensated_ad_variants() {
 }
 
 // Non-block kForChunkReduce loop (body contains a CallKernel so plan_block_loop
-// refuses, forcing lower_chunk_for): tests 64-lane chunking + tail AND error
-// unwind replay (h_chunk_unwind) preserving bit-exact frame.lp.
+// refuses, forcing lower_chunk_for): tests 64-lane chunking + tail, mid-chunk
+// Reject unwind, AND a throwing C++ kernel inside the chunk loop (exercising
+// stanli_ir_call error return + in-frame h_chunk_unwind without reading an
+// expired stack alloca_ buffer).
 void test_nonblock_chunk_reduce() {
   static auto scale_fwd =
       +[](KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0] * 1.5; };
+  static auto throw_on_neg_fwd = +[](KernelCtx& ctx) {
+    if (ctx.in[0].data[0] < 0.0)
+      throw std::domain_error("kernel threw mid-chunk");
+    ctx.out.data[0] = ctx.in[0].data[0] * 1.5;
+  };
   static auto scale_bwd = +[](KernelCtx& ctx) {
     if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj * 1.5;
   };
-  auto make_chunk_model = [&](bool reject_mid_chunk) {
+  auto make_chunk_model = [&](bool reject_mid_chunk, bool kernel_throws) {
     auto M = std::make_unique<Model>();
     Builder b(M->m);
     M->lp = b.begin_function(FunctionRole::LogProb);
     const ValueId arr = b.param(Type::vec(150));
     KernelSite s;
     s.n_in = 1;
-    s.forward = scale_fwd;
+    s.forward = kernel_throws ? throw_on_neg_fwd : scale_fwd;
     s.backward = scale_bwd;
-    s.may_throw = false;
+    s.may_throw = kernel_throws;
     s.in_len[0] = 1;
     s.out_len = 1;
     const uint32_t sid = b.add_site(std::move(s));
@@ -919,11 +930,22 @@ void test_nonblock_chunk_reduce() {
   x[66] = -1e16;
   for (int i = 128; i < 150; ++i) x[(size_t)i] = 0.25;
 
-  auto M_ok = make_chunk_model(false);
+  auto M_ok = make_chunk_model(false, false);
   same_on_jit("non-block chunk_reduce normal", *M_ok, x);
 
-  auto M_err = make_chunk_model(true);
+  auto M_err = make_chunk_model(true, false);
   same_throw_on_jit("non-block chunk_reduce mid-chunk reject", *M_err, x, true);
+
+  // Trigger a C++ exception inside a kernel on trip 79 (mid chunk 1, after
+  // chunk 0 committed and chunk 1 recorded positive values on trips 64..78).
+  std::vector<double> x_kerr(150, 0.5);
+  x_kerr[0] = 1e16;
+  x_kerr[1] = 1.0;
+  x_kerr[2] = 0.5;
+  x_kerr[79] = -1.0;
+  auto M_kerr = make_chunk_model(false, true);
+  same_throw_on_jit("non-block chunk_reduce mid-chunk kernel throw", *M_kerr,
+                    x_kerr, true);
 }
 
 // While loop carrying two wide (L = 40 > 16) vectors swapped each trip,

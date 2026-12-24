@@ -541,10 +541,7 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
   const EntryFn fn = entry_fn(code, entry);
   if (!fn) return -1;
   const int32_t rc = mj::call_entry(fn, &frame, nullptr);
-  if (rc != 0) {
-    h_chunk_unwind(&frame);
-    frame.lp_comp = 0.0;  // as run_vm_function leaves it
-  }
+  if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
   return rc;
 }
 
@@ -1040,10 +1037,30 @@ Value Emitter::call_pure(const void* fn, const Sig& sig,
 
 void Emitter::check_rc(Value rc) { fail_if(rc); }
 
-// A TrapIf: no failure block with an edge from every check.
-void Emitter::fail_if(Value cond) { b().trap_if(cond, 1); }
+// A TrapIf: no failure block with an edge from every check, except inside a
+// non-block kForChunkReduce loop where active stack chunk captures must be
+// unwound before leaving the frame.
+void Emitter::fail_if(Value cond) {
+  if (chunk_cap_.buf.valid()) {
+    const mj::Block cold = branch_cold(cond);
+    const mj::Block cont = b().current();
+    b().set_block(cold);
+    store_cold_lp();
+    b().call((const void*)&h_chunk_unwind, mj::sig_of(&h_chunk_unwind), {F_});
+    b().ret(ci32(1));
+    b().set_block(cont);
+    return;
+  }
+  b().trap_if(cond, 1);
+}
 
-void Emitter::fail_now() { b().ret(ci32(1)); }
+void Emitter::fail_now() {
+  if (chunk_cap_.buf.valid()) {
+    store_cold_lp();
+    b().call((const void*)&h_chunk_unwind, mj::sig_of(&h_chunk_unwind), {F_});
+  }
+  b().ret(ci32(1));
+}
 
 void Emitter::store_cold_lp() {
   for (int64_t k : {kKeyLp, kKeyLpComp}) {
