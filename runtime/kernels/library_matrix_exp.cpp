@@ -169,12 +169,14 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int64_t n = d[0], cols = d[3];
   if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
     const CMapM A(ctx.in[1].data, n, n);
-    if (!std::isfinite(t) || !A.allFinite()) {
+    // Keep infinite scalar t delegating to Stan Math (t = +/-inf is valid),
+    // while guarding non-finite A where set_approx_order triggers SIGFPE.
+    if (!A.allFinite()) {
       std::fill_n(ctx.out.data, n * cols,
                   std::numeric_limits<double>::quiet_NaN());
       return;
     }
-    if (n <= 16) {
+    if (std::isfinite(t) && n <= 16) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const size_t n2 = static_cast<size_t>(n * n);
