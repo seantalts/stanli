@@ -41,11 +41,10 @@ Five terms cover most of the vocabulary in the codebase:
 - **Pass**: a transformation that rewrites a StanLIR function into an
   equivalent, faster one
   ([`stanlir_passes.hpp`](../runtime/include/stanli/stanlir_passes.hpp)).
-- **Adjoint & tape**: reverse-mode automatic differentiation runs a **forward**
-  function (computing the log density and pushing needed values onto a reusable
-  value-only **tape**) followed by a **backward** function (reading the tape
-  and propagating adjoints back to the parameters). Unlike CmdStan, stanli
-  generates the backward program once at model load time.
+- **Adjoint & tape**: reverse-mode automatic differentiation emits a **joint
+  `FwdBwd`** function by default (keeping forward/backward in one function for
+  register reuse and lower tape traffic; split forward/backward functions remain
+  for callback entry points) backed by a reusable value-only **tape**.
 
 ## The StanLIR pipeline
 
@@ -54,7 +53,7 @@ model.stan + data.json
   |  stanc3 parse / typecheck / Stan-Math transform (forked OCaml)
   v  compiler/ocaml/stanli_pipeline.ml + portable_mir.ml (O1 + vectorize_loops)
 compact portable MIR
-  |  mir_decode.cpp + mir_reader.cpp (decode, resolve, validate)
+  |  portable_mir_reader.cpp + mir_reader.cpp (decode, resolve, validate)
   v
 compile_model (lower.cpp, lower_direct.cpp, lower_host.cpp)
   |  bind data, run transformed data once on StanLIR, lay out params
@@ -66,7 +65,7 @@ run_model_pipeline (stanlir_pipeline.cpp)
   |  Prep-Data -> Scalar/Loop fixed point -> Stdlib-Inline -> Loop cleanup -> ParFor
   v
 build_reverse_ad + lower_to_core (stanlir_ad.cpp, stanlir_core.cpp)
-  |  forward + backward StanLIR-Core functions; 64-lane SIMD block plan (stanlir_block_plan.cpp)
+  |  joint FwdBwd (default) or split fwd/bwd StanLIR-Core functions; 64-lane SIMD block plan (stanlir_block_plan.cpp)
   v
 Executor (stanlir_model_runner.hpp) -> ir::StanLirRunner
   |  direct IR walker (stanlir_interp.cpp),
@@ -195,8 +194,8 @@ backward() -> gradient
 | Path | Owns |
 | --- | --- |
 | [`runtime/include/stanli/`](../runtime/include/stanli/README.md) | Public and internal headers: `capi.h` (stable C ABI), `stanlir.hpp` (IR), `stanlir_ops.hpp` (op enums and traits), `kernel_types.hpp` (`KernelShape`, `KernelCtx`, `ScratchArena`), `optable.hpp` (opcodes). |
-| [`compiler/ocaml/`](../compiler/ocaml/), [`compiler/native/`](../compiler/native/), [`compiler/js/`](../compiler/js/) | Shared OCaml O1 + `vectorize_loops` pipeline, portable MIR encoder, native embed callback, and `js_of_ocaml` / CLI wrappers. |
-| [`runtime/src/mir_decode.cpp`](../runtime/src/mir_decode.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Compact portable MIR decoder, name resolution, and validation. |
+| [`compiler/ocaml/`](../compiler/ocaml/), [`compiler/portable_ir/`](../compiler/portable_ir/), [`compiler/native/`](../compiler/native/), [`compiler/js/`](../compiler/js/) | Shared OCaml pipeline (`stanli_ir.ml`, `stanli_vectorize.ml`, `stanli_tuples.ml`, `portable_mir.ml`), `wire_spec.json` + tag generator, native embed callback, and `js_of_ocaml` / CLI wrappers. |
+| [`runtime/src/portable_mir_reader.cpp`](../runtime/src/portable_mir_reader.cpp), [`mir_reader.cpp`](../runtime/src/mir_reader.cpp) | Compact portable MIR decoder, name resolution, and validation. |
 | [`runtime/src/lower.cpp`](../runtime/src/lower.cpp), [`lower_direct.cpp`](../runtime/src/lower_direct.cpp), [`lower_host.cpp`](../runtime/src/lower_host.cpp), [`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp) | `compile_model`: data binding, transformed data, parameter layout, solver hooks. |
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | MIR-to-StanLIR lowering for models, solver callbacks, and standalone functions. |
 | [`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp), [`stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp) | Canonical pass schedule, scalar/loop optimizations, GLM fusion, stdlib density inlining. |
@@ -256,10 +255,10 @@ kernel site and passes the result to every call as `ctx.state`.
 Rules every kernel and pass must uphold:
 
 - **Check for null `in_adj[k].data`.** Null means input `k` is data; skip it.
-- **Preserve floating-point summation order.** stanli targets bitwise or tight
-  ULP parity with CmdStan (`-ffp-contract=off` is enabled on Stan Math builds).
-  Reordering a sum can pass a `1e-9` corpus check while failing
-  [`test_matvec.cpp`](../tests/test_matvec.cpp) at 1 ULP.
+- **Follow the numerical accuracy contract.** Summation order is free when
+  the result stays at least as accurate under [`TESTING.md`](../TESTING.md)
+  (and never depends on thread timing), while domain checks, rejection
+  behavior, and `NaN`/infinity semantics stay exact.
 - **Keep scratch private.** Never alias scratch across ops; use `ScratchMark`
   on `EvalState`'s `ScratchArena` for transient work inside a kernel call.
 - **Never clobber live values needed by backward.** Any pass that reuses
@@ -303,7 +302,7 @@ First decide which layer owns the function:
      that lowering and passes emit the expected op, and check ULP parity with
      `harnesses/fn_sweep.py deps/cmdstan --filter yourfn`.
 
-4. **StanLIR op schema changes.**
+3. **StanLIR op schema changes.**
    If you add or modify an IR op kind, edit `runtime/include/stanli/stanlir_ops.hpp` directly.
 
 ## Building
@@ -396,7 +395,7 @@ label `debug_switches` (`STANLI_DEBUG_SWITCH_TESTS` in `CMakeLists.txt`, or
 ctest --test-dir build -L debug_switches
 ```
 
-`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, `STANLI_NO_FUSED_DENSITY`, and
+`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, and
 the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
 `STANLI_DISABLE_JIT` variables are always compiled in and work in every build.
 
@@ -416,8 +415,7 @@ the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
   prints JSON describing which engines, kernels, and callbacks a model uses.
   Pass `--program` to dump the final StanLIR `log_prob` and `write_array`
   programs as deterministic text — usually the first thing to diff when
-  changing lowering or passes. Pass `--forbid-mir` to assert the MIR
-  interpreter is never constructed.
+  changing lowering or passes.
 - **`bench_grad`** ([`tools/bench_grad.cpp`](../tools/bench_grad.cpp)):
   measures warm gradient time, or file-to-bound-executor prep time and peak RSS
   with `--prep` (`STANLI_PROFILE_PREP=1` prints per-stage compile timings).
@@ -446,12 +444,13 @@ The switches below are developer switches: they work only in builds with
 `-DSTANLI_DEBUG_SWITCHES=ON`. The code that reads them is in
 `runtime/src/jit_veclift*.cpp`.
 
-- `STANLI_CPP_JIT_TARGET=avx2|sse41|sse2` picks the x86-64 tier (default:
-  the best tier that the CPU has). It has no effect on other CPUs.
-- `STANLI_CPP_JIT_WHY=1` prints each op that falls back to the interpreter,
-  and the plan of each block program.
-- `STANLI_CPP_JIT_COUNT=1` counts the calls of each fallback at run time and
-  prints the counts when the code is freed.
+- `STANLI_CPP_JIT_TARGET=avx512|avx2|sse41|sse2` picks the x86-64 tier
+  (default: the best tier that the CPU supports; `avx512` is opt-in). It has
+  no effect on other CPUs.
+- `STANLI_CPP_JIT_WHY=1` prints the plan and eligibility decisions of each
+  block program.
+- `STANLI_CPP_JIT_COUNT=1` prints block-loop execution counters when the code
+  is freed.
 - `STANLI_CPP_JIT_LIST=1` lists every op and marks the ones that the JIT
   lowers natively.
 - `STANLI_CPP_JIT_DUMP_IR=1` prints the veclift IR as the JIT builds it.
@@ -474,9 +473,6 @@ The switches below are developer switches: they work only in builds with
   slow path (an index check, or scratch memory for a kernel) down its slow
   path. The slow path is the interpreter's helper, and it must give the same
   results.
-- `STANLI_CPP_JIT_NATIVE_LIMIT=<n>` lowers only the first n ops natively and
-  leaves the rest to the interpreter. Use it to find the op that causes a
-  mismatch by bisection.
 
 ## Testing and verification
 
@@ -543,8 +539,7 @@ python3 tools/check_isa_baseline.py build-rel/libstanli.so
   build-fuzz/fuzz_manifest -max_total_time=300 \
     -dict=tests/fuzz/manifest.dict /tmp/fuzz-manifest tests/fuzz/corpus/manifest
   ```
-- **Stdlib density oracle**: build with `-DSTANLI_STAN_DENSITY_ORACLE=ON` (the
-  default for `build/`) and run `ctest --test-dir build -R test_stdlib_density`
+- **Stdlib density oracle**: run `ctest --test-dir build -R test_stdlib_density`
   to compare every stdlib scalar density against Stan Math across all activity
   masks and shapes.
 - **Stan language conformance & sampling**:

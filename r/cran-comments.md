@@ -8,7 +8,7 @@ This is a new submission.
 
 stanli compiles and samples Stan models without a C++ toolchain. The source
 package builds the Stan Math runtime — including the native `veclift` JIT on
-ARM64 and x86-64 (falling back to the bytecode interpreter on other CPUs) —
+ARM64 and x86-64 (falling back to the direct IR walker on other CPUs) —
 into `stanli.so`, so the package works offline after installation. The bundled
 `inst/js/stanc.js` (the stanc3 Stan compiler) compiles models in QuickJSR, or
 in V8 when V8 is installed.
@@ -25,7 +25,7 @@ in V8 when V8 is installed.
   down from `2.62 GiB` in `0.40.0`).
 * 3-OS GitHub Actions `R CMD check --as-cran` (`ubuntu-latest` release/devel,
   `macos-latest`, `windows-latest` Rtools45), win-builder (R-release and
-  R-devel), and mac-builder: run on the final `0.44.0` tarball prior to
+  R-devel), and mac-builder: run on the final `0.45.0` tarball prior to
   submission.
 
 ## R CMD check results

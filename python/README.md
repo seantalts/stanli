@@ -30,12 +30,13 @@ pip install -U stanli     # or: uv tool upgrade stanli
 
 ## Highlights
 
-- **No compile wait:** sampling starts at once on a bytecode VM, and chains
-  switch mid-run to native machine code once the JIT has compiled it, with
-  bit-identical finite results.
+- **No compile wait:** sampling starts at once on a direct IR walker, and
+  chains switch mid-run to native machine code once the JIT has compiled it,
+  with bit-identical finite results.
 - **Parallel loops without `reduce_sum`:** with `threads_per_chain > 1`,
-  heavy independent `for` loops run on several threads per chain, and the
-  draws match a one-thread run bit for bit
+  heavy independent `for` loops run on several threads per chain; draws are
+  bit-identical across `"auto"` and every count above 1 (`threads_per_chain=1`
+  skips outlining and matches to floating-point tolerance)
   ([within-chain parallelism](https://github.com/seantalts/stanli/blob/main/python/README.md#within-chain-parallelism)).
 - **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
   repeated rows, sufficient statistics, and constant terms under `~` are
@@ -127,7 +128,9 @@ Set `threads_per_chain` when constructing `Model` to give each chain several
 threads. They run explicit `reduce_sum` and `reduce_sum_static` calls, and
 also heavy independent `for` loops (at least 200 us of estimated work) that
 stanli splits into chunks on its own, so you don't need to rewrite the model.
-Draws are bit-identical for every thread count.
+Draws are bit-identical across `"auto"` and every `threads_per_chain > 1`
+(pinning `1` skips outlining and matches to floating-point tolerance, though
+chaotic NUTS trajectories can diverge).
 
 ```python
 model = stanli.Model(stan_file="model.stan", data="data.json", threads_per_chain=4)

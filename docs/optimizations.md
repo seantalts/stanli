@@ -9,7 +9,7 @@ backwards on each leapfrog step).
 `stanli` instead lowers your model to a compact intermediate representation
 (**StanLIR**), runs a sequence of optimization passes while your data is already
 known, differentiates the optimized program once ahead of time, and executes it
-via an optional native or WebAssembly JIT (or a bytecode interpreter when JIT is
+via an optional native or WebAssembly JIT (or a direct IR walker when JIT is
 disabled). Because these passes see the model's statistical structure—loops,
 index vectors, distributions, and parameter bounds—they eliminate work a
 general-purpose C++ compiler never could.
@@ -28,11 +28,11 @@ multiply-add) are permitted, while domain checks, rejection behavior, and
 
 | Model pattern | Optimization | Real corpus speedup |
 | --- | --- | ---: |
-| Repeated rows / sufficient-statistic GLM (`ch12_m12_4`) | Sufficient-statistic / repeated-row collapse | **4,070×** vs. CmdStan (1T) |
-| Discrete / logit design matrix (`nes_logit_model`) | Sufficient-statistic / repeated-row collapse | **58.3×** vs. CmdStan (1T) |
-| Vectorized likelihoods (`radon_pooled`) | Stdlib inlining, staging & SIMD fusion | **32.8×** vs. CmdStan (1T) |
-| User-defined densities (`brms_com_poisson`) | Stan function inlining + hoisting + static AD + `veclift` JIT | **23.3×** vs. CmdStan (1T) |
-| Small fixed-size matrix ops (`ctsem_ctsm_400`) | Inline small-matrix lowering | **15.3×** vs. CmdStan (1T) |
+| Repeated rows / sufficient-statistic GLM (`ch12_m12_4`) | Sufficient-statistic / repeated-row collapse | **4,120×** vs. CmdStan (1T) |
+| Discrete / logit design matrix (`nes_logit_model`) | Sufficient-statistic / repeated-row collapse | **59.5×** vs. CmdStan (1T) |
+| Vectorized likelihoods (`radon_pooled`) | Stdlib inlining, staging & SIMD fusion | **33.7×** vs. CmdStan (1T) |
+| User-defined densities (`brms_com_poisson`) | Stan function inlining + hoisting + static AD + `veclift` JIT | **27.6×** vs. CmdStan (1T) |
+| Small fixed-size matrix ops (`ctsem_ctsm_400`) | Inline small-matrix lowering | **16.2×** vs. CmdStan (1T) |
 | Heavy independent per-observation loop (`cm_invgaussian`) | Automatic `OP_PAR_FOR` | **6.9×** (1T → 8T) |
 | Multi-subject resetting recurrence (`ctsem_ctsm_post4_100`) | Data-segmented `OP_PAR_FOR` | **5.8×** (1T → 8T) |
 | Hand-written scalar likelihood loop (5,000-term Student-t) | 64-lane SIMD block loop fusion | **3×** (75.6 → 25.2 µs) |
@@ -434,11 +434,11 @@ for (i in 1:N_subjects)
 
 | Model | Optimization family | Speedup |
 | --- | --- | ---: |
-| `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,070×** |
-| `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **58.3×** |
-| `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **32.8×** |
-| `brms_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **23.3×** |
-| `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **15.3×** |
+| `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,120×** |
+| `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **59.5×** |
+| `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **33.7×** |
+| `brms_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **27.6×** |
+| `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **16.2×** |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
 | `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.6×** |
 | `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.7×** |

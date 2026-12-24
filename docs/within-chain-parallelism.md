@@ -165,9 +165,11 @@ at 2T/4T: `cm_invgaussian` `1.95×`/`3.71×`, `normal_mixture_k` `1.91×`/`3.16�
 
 These multi-thread speedups stack on top of stanli's single-threaded baseline
 against CmdStan (see [benchmarks.md](benchmarks.md)): before adding threads,
-`ctsem_ctsm_400` is **15.3×**, `ctsem_ctsm` **12.7×**, `cm_ddm` **8.43×**,
-`ldaK5` **3.84×**, `ctsem_ctsm_post4_100` **3.12×**, `normal_mixture_k`
-**2.26×**, and `cm_invgaussian` **2.13×** faster than CmdStan.
+`ctsem_ctsm_400` is **16.2×**, `ctsem_ctsm` **16.7×**, `normal_mixture_k`
+**9.09×**, `cm_ddm` **8.57×**, `ldaK5` **4.23×**, `ctsem_ctsm_post4_100`
+**3.66×**, and `cm_invgaussian` **2.37×** faster than CmdStan. (Note: the
+`normal_mixture_k` 1T/8T scaling row above predates the latest single-thread
+speedup, which brought its gradient time below the 50 µs `auto` threshold.)
 
 ## How it works under the hood
 

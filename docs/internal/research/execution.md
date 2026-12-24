@@ -1,5 +1,10 @@
 # Execution coverage and interpreter research
 
+> **Status:** Historical research log, superseded by StanLIR and the shipped
+> `veclift` native / WebAssembly SIMD128 JIT. See
+> [`docs/how-it-works.md`](../../how-it-works.md) and
+> [`docs/hacking.md`](../../hacking.md) for the current architecture and ownership.
+
 Latest function slice: [hypergeometric_1F0](../../../notes/execution/2026-09-29-hypergeometric-1f0.md)
 uses the existing shared scalar kernel across compiled engines and MIR. Its
 report refreshes ten function gaps across five contexts and separates missing
@@ -55,8 +60,8 @@ All these prototypes and code-generation probes were
 A general dynamic-value replacement is
 [deferred](../../../notes/execution/2026-09-28-general-value-program-decision.md).
 Do not recreate a removed backend merely to reduce interpreter counters.
-A Cranelift JIT crate (StanLIR milestone 0B) was built at the user's
-request; nothing in the runtime calls it. It compiles 0A's SLR1 modules
+A historical Cranelift JIT crate (StanLIR milestone 0B) was later replaced by
+`veclift` and removed. It compiled 0A's SLR1 modules
 and matches `InterpRunner` bit for bit on the cases tested. On a fused GLM
 loop it matches a scalar reference bit for bit but runs about 4–5× slower
 than clang, because it keeps every value in memory
@@ -72,7 +77,7 @@ with it they prepare in 2–5 ms, and their gradients are level or faster
 ([2026-12-12, one stdlib program](../../../notes/execution/2026-12-12-stdlib-unified-mir.md)).
 The 88 scalar densities, CDFs and LPMFs are one Stan function per file in
 `runtime/stdlib/scalar`. The inline pass reads them and lowers the calls
-that it accepts to StanLIR, for the interpreter, the Cranelift JIT and the
+that it accepts to StanLIR, for the direct IR walker, the `veclift` JIT and the
 WASM JIT; their generated C++ kernels are gone. A model whose scalar
 density calls inline prepares 0.3–1.5 ms slower for it
 ([2026-12-12, scalar densities](../../../notes/execution/2026-12-12-stdlib-scalar-migration.md)).

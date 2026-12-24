@@ -92,8 +92,12 @@ only printable ASCII.
 
 The canonical tag numbers and version constants are declared in
 `compiler/portable_ir/wire_spec.json`; `compiler/portable_ir/gen_wire_tags.py`
-generates both `compiler/ocaml/portable_mir_tags.ml` and
-`runtime/include/stanli/portable_mir_tags.hpp` from that specification.
+generates all five artifacts from that specification:
+`compiler/ocaml/portable_mir_tags.ml`,
+`runtime/include/stanli/portable_mir_tags.hpp`,
+`runtime/src/portable_mir_reader_gen.inc`,
+`tests/portable_mir_writer_gen.inc`, and
+`tools/hp/portable_mir_wire.py`.
 
 Tags are protocol numbers, not serialized C++ enum ordinals. The decoder maps
 each number explicitly so reordering an implementation enum does not change
@@ -526,6 +530,15 @@ Malformed input therefore becomes a compiler error rather than undefined
 behavior. `data_only` is producer metadata and is checked only where the
 compiler phase makes equality meaningful; generated-quantities reads can
 legitimately differ from declaration-level autodiff metadata.
+
+## Producer invariants
+
+The current v6 OCaml producer (`compiler/ocaml/stanli_ir.ml`) additionally
+guarantees:
+
+- `@vectorize` annotations are expanded before encoding; the runtime reader
+  rejects unexpanded `@vectorize` calls with a recompile error.
+- Shadowed local/loop bindings are renamed uniquely before encoding.
 
 ## Resource limits
 
