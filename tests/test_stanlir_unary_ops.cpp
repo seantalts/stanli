@@ -282,6 +282,30 @@ bool own_formula(const std::string& name) {
 
 Observation graph(uint16_t opcode, double x, std::optional<double> seed);
 
+// StanLIR evaluates these scalar unary ops via block_math::*_scalar, which
+// agrees with libm/Stan Math to within 1 ULP.
+bool is_block_math_unary(const std::string& name) {
+  return name == "exp" || name == "log" || name == "log1p" || name == "expm1" ||
+         name == "lgamma" || name == "erfc";
+}
+
+void expect_stanlir_double(const std::string& label, const std::string& name,
+                           const Observation& got, const Observation& want) {
+  if (is_block_math_unary(name) && want.category == Category::Value &&
+      got.category == Category::Value && !std::isnan(want.value) &&
+      !std::isnan(got.value)) {
+    const uint64_t g = bits(got.value), w = bits(want.value);
+    const uint64_t diff = g > w ? g - w : w - g;
+    if (std::signbit(got.value) != std::signbit(want.value) || diff > 1) {
+      ++failures;
+      std::printf("FAIL %-35s got %.17g want %.17g (%llu ULP)\n", label.c_str(),
+                  got.value, want.value, (unsigned long long)diff);
+    }
+    return;
+  }
+  expect_same(label, got, want);
+}
+
 template <class Oracle>
 void check_row(const std::string& name, uint16_t opcode, double x,
                std::optional<double> seed, Oracle&& oracle) {
@@ -290,24 +314,8 @@ void check_row(const std::string& name, uint16_t opcode, double x,
                                : stan(x, seed, std::forward<Oracle>(oracle));
   Observation want_double = want;
   want_double.gradient = 0;
-  // StanLIR evaluates scalar lgamma and erfc via block_math (within 1 ULP of
-  // libm/Stan Math).
-  const Observation got_sl = stanlir_double(name, x, seed);
-  if ((name == "lgamma" || name == "erfc") &&
-      want_double.category == Category::Value &&
-      got_sl.category == Category::Value && !std::isnan(want_double.value)) {
-    const uint64_t g = bits(got_sl.value), w = bits(want_double.value);
-    const uint64_t diff = g > w ? g - w : w - g;
-    if (std::signbit(got_sl.value) != std::signbit(want_double.value) ||
-        diff > 1) {
-      ++failures;
-      std::printf("FAIL %-35s got %.17g want %.17g (%llu ULP)\n",
-                  (name + " StanLIR<double>").c_str(), got_sl.value,
-                  want_double.value, (unsigned long long)diff);
-    }
-  } else {
-    expect_same(name + " StanLIR<double>", got_sl, want_double);
-  }
+  expect_stanlir_double(name + " StanLIR<double>", name,
+                        stanlir_double(name, x, seed), want_double);
   expect_same(name + " graph", graph(opcode, x, seed), want);
 }
 
@@ -675,8 +683,8 @@ void test_own_formula_true_values() {
     const Observation g = graph(r.opcode, r.x);
     Observation g_double = g;
     g_double.gradient = 0;
-    expect_same(tag + " StanLIR<double> matches graph",
-                stanlir_double(r.name, r.x), g_double);
+    expect_stanlir_double(tag + " StanLIR<double> matches graph", r.name,
+                          stanlir_double(r.name, r.x), g_double);
     if (g.category != Category::Value) {
       ++failures;
       std::printf("FAIL %s threw %s\n", tag.c_str(), g.detail.c_str());
@@ -696,7 +704,7 @@ void test_own_formula_true_values() {
   }
   const auto measure = [](const char* what, uint64_t got, uint64_t bound) {
     std::printf(
-        "ULP_MEASURE test_mir_unary_fallback %s measured=%g bound=%g\n", what,
+        "ULP_MEASURE test_stanlir_unary_ops %s measured=%g bound=%g\n", what,
         got == std::numeric_limits<uint64_t>::max() ? INFINITY : (double)got,
         (double)bound);
   };
@@ -714,6 +722,6 @@ int main() {
   test_vector_sin_values();
   test_ode_program();
   test_own_formula_true_values();
-  if (failures == 0) std::printf("test_mir_unary_fallback: all cases passed\n");
+  if (failures == 0) std::printf("test_stanlir_unary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

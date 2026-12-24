@@ -146,7 +146,7 @@ void test_binary_ops() {
 void test_unary_ops() {
   // inv_logit's derivative is stanli's own y * (1 - y) formula, which
   // keeps its digits near y = 1 where Stan Math's loses them
-  // (test_mir_unary_fallback holds it to the true value); it may differ
+  // (test_stanlir_unary_ops holds it to the true value); it may differ
   // from Stan Math's by a couple of ULP.
   struct Unary {
     const char* name;

@@ -1394,8 +1394,8 @@ int main() {
     std::printf("FAIL at least 47 cases verify compiled Program semantics\n");
   }
   if (failures == 0)
-    std::printf("test_mir_program_conformance: all cases passed\n");
+    std::printf("test_stanlir_program_conformance: all cases passed\n");
   else
-    std::printf("test_mir_program_conformance: %d failures\n", failures);
+    std::printf("test_stanlir_program_conformance: %d failures\n", failures);
   return failures == 0 ? 0 : 1;
 }

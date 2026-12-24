@@ -1769,7 +1769,7 @@ set(STANLI_TESTS
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
-  test_mir test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_stanlir_eval test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
   test_novar_p2
   test_sum_accuracy
@@ -1779,10 +1779,10 @@ set(STANLI_TESTS
   test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling
-  test_ode_prog test_mir_program_conformance test_fixed_nvector
+  test_ode_prog test_stanlir_program_conformance test_fixed_nvector
   test_ode_adjoint_direct
   test_structured_checks
-  test_mir_unary_fallback test_mir_binary_fallback test_mir_reduction_fallback
+  test_stanlir_unary_ops test_stanlir_binary_ops test_stanlir_reduction_ops
   test_pass_dump
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse

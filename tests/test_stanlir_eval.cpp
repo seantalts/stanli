@@ -62,7 +62,7 @@ OuterValue make_view(ViewKind kind, std::vector<int64_t> dims,
   if (kind == ViewKind::Flat) {
     v.len = 1;
   } else {
-    v.len = stanli::checked_container_size(dims, "test_mir");
+    v.len = stanli::checked_container_size(dims, "test_stanlir_eval");
     if (kind == ViewKind::Matrix && dims.size() == 2) {
       v.rows = dims[0];
       v.cols = dims[1];
@@ -1958,6 +1958,6 @@ int main(int argc, char** argv) {
 
   mir_checks::run();
 
-  if (failures == 0) std::printf("test_mir OK\n");
+  if (failures == 0) std::printf("test_stanlir_eval OK\n");
   return failures == 0 ? 0 : 1;
 }
