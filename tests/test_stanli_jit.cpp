@@ -590,10 +590,6 @@ void same_throw_on_jit(const std::string& what, const Model& M,
       const int rc =
           jit ? jit->run(M.m, M.ad.fwd_fn, f) : interpret(M.m, M.ad.fwd_fn, f);
       expect_true(what + " raw rc != 0", rc != 0 && (bool)f.exception);
-      expect_true(
-          what + " active_chunk unwound",
-          !f.op_cache ||
-              static_cast<FrameOpCache*>(f.op_cache)->active_chunk == nullptr);
       *out_lp = f.lp;
     };
     run_raw(nullptr, &ilp);
@@ -859,60 +855,35 @@ void test_compensated_ad_variants() {
   same_on_jit("compensated ad variants", *M, x);
 }
 
-// Non-block kForChunkReduce loop (body contains a CallKernel so plan_block_loop
-// refuses, forcing lower_chunk_for): tests 64-lane chunking + tail, mid-chunk
-// Reject unwind, AND a throwing C++ kernel inside the chunk loop (exercising
-// stanli_ir_call error return + in-frame h_chunk_unwind without reading an
-// expired stack alloca_ buffer).
-void test_nonblock_chunk_reduce() {
-  static auto scale_fwd =
-      +[](KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0] * 1.5; };
-  static auto throw_on_neg_fwd = +[](KernelCtx& ctx) {
-    if (ctx.in[0].data[0] < 0.0)
-      throw std::domain_error("kernel threw mid-chunk");
-    ctx.out.data[0] = ctx.in[0].data[0] * 1.5;
-  };
-  static auto scale_bwd = +[](KernelCtx& ctx) {
-    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj * 1.5;
-  };
-  auto make_chunk_model = [&](bool reject_mid_chunk, bool kernel_throws) {
+// Block-eligible kForChunkReduce loop: tests 64-lane chunking + tail and
+// mid-chunk Reject prefix replay on both interpreter and JIT.
+void test_block_chunk_reduce() {
+  auto make_chunk_model = [&](bool reject_mid_chunk) {
     auto M = std::make_unique<Model>();
     Builder b(M->m);
     M->lp = b.begin_function(FunctionRole::LogProb);
     const ValueId arr = b.param(Type::vec(150));
-    KernelSite s;
-    s.n_in = 1;
-    s.forward = kernel_throws ? throw_on_neg_fwd : scale_fwd;
-    s.backward = scale_bwd;
-    s.may_throw = kernel_throws;
-    s.in_len[0] = 1;
-    s.out_len = 1;
-    const uint32_t sid = b.add_site(std::move(s));
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32(149), {},
-        [&](ValueId iv, const std::vector<ValueId>&) {
-          const ValueId v = b.extract(arr, {iv});
-          if (reject_mid_chunk) {
-            const ValueId is79 = b.cmp(CmpOp::Eq, iv, b.constant_i32(79));
-            b.if_else(
-                is79,
-                [&]() {
-                  b.reject("mid-chunk reject");
-                  return std::vector<ValueId>{};
-                },
-                [&]() { return std::vector<ValueId>{}; });
-          }
-          const ValueId sc = b.call_kernel(sid, {v}, {Type::scalar()})[0];
-          b.target_add(sc);
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32(149), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId v = b.extract(arr, {iv});
+                 if (reject_mid_chunk) {
+                   const ValueId is79 =
+                       b.cmp(CmpOp::Eq, iv, b.constant_i32(79));
+                   b.if_else(
+                       is79,
+                       [&]() {
+                         b.reject("mid-chunk reject");
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                 }
+                 b.target_add(b.binary(BinaryOp::Mul, v, b.constant(1.5)));
+                 return std::vector<ValueId>{};
+               });
     const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
     M->m.or_op_law(for_oi, kForBlock | kForChunkReduce);
     M->ad = build_reverse_ad(M->m, M->lp);
     lower_to_core(M->m);
-    // Ensure the forward loop keeps kForBlock | kForChunkReduce
-    // (plan_block_loop refuses the CallKernel body, exercising non-block
-    // lower_chunk_for).
     for (OpId oi : M->m.region(M->m.functions[M->ad.fwd_fn].body).ops)
       if (M->m.op(oi).kind == OpKind::For)
         M->m.or_op_law(oi, kForBlock | kForChunkReduce);
@@ -930,22 +901,11 @@ void test_nonblock_chunk_reduce() {
   x[66] = -1e16;
   for (int i = 128; i < 150; ++i) x[(size_t)i] = 0.25;
 
-  auto M_ok = make_chunk_model(false, false);
-  same_on_jit("non-block chunk_reduce normal", *M_ok, x);
+  auto M_ok = make_chunk_model(false);
+  same_on_jit("block chunk_reduce normal", *M_ok, x);
 
-  auto M_err = make_chunk_model(true, false);
-  same_throw_on_jit("non-block chunk_reduce mid-chunk reject", *M_err, x, true);
-
-  // Trigger a C++ exception inside a kernel on trip 79 (mid chunk 1, after
-  // chunk 0 committed and chunk 1 recorded positive values on trips 64..78).
-  std::vector<double> x_kerr(150, 0.5);
-  x_kerr[0] = 1e16;
-  x_kerr[1] = 1.0;
-  x_kerr[2] = 0.5;
-  x_kerr[79] = -1.0;
-  auto M_kerr = make_chunk_model(false, true);
-  same_throw_on_jit("non-block chunk_reduce mid-chunk kernel throw", *M_kerr,
-                    x_kerr, true);
+  auto M_err = make_chunk_model(true);
+  same_throw_on_jit("block chunk_reduce mid-chunk reject", *M_err, x, true);
 }
 
 // While loop carrying two wide (L = 40 > 16) vectors swapped each trip,
@@ -1260,7 +1220,7 @@ int main() {
       {"insert_vec_and_save_old", test_insert_vec_and_save_old},
       {"scatter_add_and_gather_from", test_scatter_add_and_gather_from},
       {"compensated_ad_variants", test_compensated_ad_variants},
-      {"nonblock_chunk_reduce", test_nonblock_chunk_reduce},
+      {"block_chunk_reduce", test_block_chunk_reduce},
       {"while_parallel_yield_wide", test_while_parallel_yield_wide},
       {"rng_and_non_fill_once_arg", test_rng_and_non_fill_once_arg},
       {"cold_messages_and_errors", test_cold_messages_and_errors},

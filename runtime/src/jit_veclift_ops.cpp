@@ -361,14 +361,6 @@ bool Emitter::lower_target_add(OpId oi, const Op& op) {
   if (len != 1) return false;  // vector TargetAdd handled in lower_vec
   const Value v = get(x);
   const bool comp = (op.flags & kCompensated) != 0;
-  if (chunk_cap_.buf.valid()) {
-    const auto it = chunk_cap_.site_idx->find(oi.v);
-    if (it != chunk_cap_.site_idx->end()) {
-      b().call((const void*)&h_chunk_record, mj::sig_of(&h_chunk_record),
-               {chunk_cap_.buf, ci32(it->second), ci32(comp ? 1 : 0), v});
-      return true;
-    }
-  }
   if (comp) {
     Value c = getk(kKeyLp), e = getk(kKeyLpComp);
     fold_add(c, e, v);

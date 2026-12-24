@@ -10189,31 +10189,25 @@ void test_interp_flat_vm_parity() {
     expect_true("frame_too_large throws length_error", refused);
   }
 
-  // Case 12: Manually marked kForChunkReduce loop whose body needs more
-  // value tiles than the block planner's bank holds must use the 64-lane
-  // canonical chunk-reduction tree (the VM's ForChunk), giving 1.0 for
-  // [1e16, 1, -1e16, 0, ...] instead of 0.0.
+  // Case 12: Block-eligible kForChunkReduce loops use the 64-lane canonical
+  // chunk-reduction tree, giving 1.0 for [1e16, 1, -1e16, 0, ...] instead of
+  // 0.0.
   {
     Module cm;
     Builder cb(cm);
     const uint32_t cfn = cb.begin_function(FunctionRole::LogProb);
     ValueId arr = cb.param(Type::vec(64));
-    ValueId zero = cb.constant(0.0);
     cb.for_loop(cb.constant_i32(0), cb.constant_i32(63), {},
                 [&](ValueId iv, const std::vector<ValueId>&) {
-                  ValueId v = cb.extract(arr, {iv});
-                  // More value tiles than plan_block_loop's bank holds.
-                  for (int k = 0; k < 1100; ++k)
-                    v = cb.binary(BinaryOp::Add, v, zero);
-                  cb.target_add(v);
+                  cb.target_add(cb.extract(arr, {iv}));
                   return std::vector<ValueId>{};
                 });
     const OpId for_oi = cm.region(cm.functions[cfn].body).ops.back();
     cm.set_op_law(for_oi, cm.op(for_oi).law | kForBlock | kForChunkReduce);
     layout_values(cm);
-    expect_true("chunk_reduce_64_fallback exceeds block planner",
-                !plan_block_loop(cm, cm.functions[cfn],
-                                 cm.op(for_oi).first_region, nullptr));
+    expect_true("chunk_reduce_64 is block-planner eligible",
+                plan_block_loop(cm, cm.functions[cfn],
+                                cm.op(for_oi).first_region, nullptr));
     AdResult ad;
     ad.fwd_fn = cfn;
     InterpRunner r(cm, ad, cfn);
@@ -10222,38 +10216,33 @@ void test_interp_flat_vm_parity() {
     pt[1] = 1.0;
     pt[2] = -1e16;
     const double lp = r.forward_double(pt.data());
-    expect_true("chunk_reduce_64_fallback lp == 1.0", same_bits(lp, 1.0));
+    expect_true("chunk_reduce_64 lp == 1.0", same_bits(lp, 1.0));
 
-    // 12a. Compensated kForChunkReduce fallback: incoming 1e16 + 64-trip chunk
-    // summing to 1.0 + tail -1e16 == 1.0 (requires try_combine_chunk_comp).
+    // 12a. Compensated kForChunkReduce: incoming 1e16 + 64-trip chunk summing
+    // to 1.0 + tail -1e16 == 1.0 (requires try_combine_chunk_comp).
     {
       Module cc;
       Builder b(cc);
       const uint32_t fn = b.begin_function(FunctionRole::LogProb);
       ValueId arr = b.param(Type::vec(65));
       ValueId init = b.param(Type::scalar());
-      ValueId zero = b.constant(0.0);
       b.target_add(init);
       const OpId init_ta = cc.region(cc.functions[fn].body).ops.back();
       cc.or_op_flags(init_ta, kCompensated);
       b.for_loop(b.constant_i32(0), b.constant_i32(64), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
-                   ValueId v = b.extract(arr, {iv});
-                   for (int k = 0; k < 1100; ++k)
-                     v = b.binary(BinaryOp::Add, v, zero);
-                   b.target_add(v);
+                   b.target_add(b.extract(arr, {iv}));
                    return std::vector<ValueId>{};
                  });
       const OpId fi = cc.region(cc.functions[fn].body).ops.back();
       cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
-      // Mark the loop body's TargetAdd as kCompensated.
       for (OpId boi : cc.region(cc.op(fi), 0).ops)
         if (cc.op(boi).kind == OpKind::TargetAdd)
           cc.or_op_flags(boi, kCompensated);
       layout_values(cc);
-      expect_true("chunk_reduce_64_comp exceeds block planner",
-                  !plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
-                                   nullptr));
+      expect_true("chunk_reduce_64_comp is block-planner eligible",
+                  plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                  nullptr));
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);
@@ -10265,73 +10254,52 @@ void test_interp_flat_vm_parity() {
                   same_bits(cr.forward_double(cpt.data()), 1.0));
     }
 
-    // 12b. Two plain TargetAdd sites in one fallback chunk:
+    // 12b. Two plain TargetAdd sites in one chunk:
     // site 0 has [1e16, 0, -1e16, 0, ...] -> chunk sum 0.0;
     // site 1 has [1.0, 0, 0, 0, ...] -> chunk sum 1.0;
-    // combined == 1.0 (whereas collapsing per lane first gives 1e16+1=1e16 ->
-    // 1e16-1e16 = 0.0!).
+    // combined == 1.0.
     {
       Module cc;
       Builder b(cc);
       const uint32_t fn = b.begin_function(FunctionRole::LogProb);
       ValueId a0 = b.param(Type::vec(64));
       ValueId a1 = b.param(Type::vec(64));
-      ValueId zero = b.constant(0.0);
       b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
-                   ValueId v0 = b.extract(a0, {iv});
-                   ValueId v1 = b.extract(a1, {iv});
-                   for (int k = 0; k < 1100; ++k)
-                     v0 = b.binary(BinaryOp::Add, v0, zero);
-                   b.target_add(v0);
-                   b.target_add(v1);
+                   b.target_add(b.extract(a0, {iv}));
+                   b.target_add(b.extract(a1, {iv}));
                    return std::vector<ValueId>{};
                  });
       const OpId fi = cc.region(cc.functions[fn].body).ops.back();
       cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
       layout_values(cc);
+      expect_true("chunk_reduce_64_two_sites is block-planner eligible",
+                  plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                  nullptr));
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);
       std::vector<double> cpt(128, 0.0);
       cpt[0] = 1e16;
       cpt[2] = -1e16;
-      cpt[64 + 0] = 1.0;  // same lane 0 as 1e16!
+      cpt[64 + 0] = 1.0;
       expect_true("chunk_reduce_64_two_sites lp == 1.0",
                   same_bits(cr.forward_double(cpt.data()), 1.0));
     }
 
     // 12c. Mid-chunk Reject after incoming 1e16, lane 0 adding -1e16, lane 1
     // adding +1.0, lane 2 rejecting: exact scalar prefix replay leaves
-    // frame.lp == 1.0 and executes the loop body ops exactly once per executed
-    // trip (0..2) without double-execution (valid kForBlock IR).
+    // frame.lp == 1.0.
     {
       Module cc;
       Builder b(cc);
       const uint32_t fn = b.begin_function(FunctionRole::LogProb);
       ValueId arr = b.param(Type::vec(64));
       ValueId init = b.param(Type::scalar());
-      ValueId zero = b.constant(0.0);
       b.target_add(init);
-      std::vector<int64_t> seen_trips;
-      KernelSite cs = site_of(
-          [](KernelCtx& c) {
-            auto* seen =
-                static_cast<std::vector<int64_t>*>(const_cast<void*>(c.udata));
-            seen->push_back((int64_t)c.in[0].data[0]);
-            c.out.data[0] = c.in[1].data[0];
-          },
-          nullptr, 2);
-      cs.udata = std::shared_ptr<const void>(&seen_trips, [](const void*) {});
-      cs.in_len[0] = 1;
-      cs.in_len[1] = 1;
-      cs.out_len = 1;
-      const uint32_t csite = b.add_site(cs);
       b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
-                   ValueId v = b.call_kernel(
-                       csite, {b.cast(CastOp::ToF64, iv), b.extract(arr, {iv})},
-                       {Type::scalar()})[0];
+                   ValueId v = b.extract(arr, {iv});
                    ValueId bad = b.cmp(CmpOp::Eq, iv, b.constant_i32(2));
                    b.if_else(
                        bad,
@@ -10340,14 +10308,15 @@ void test_interp_flat_vm_parity() {
                          return std::vector<ValueId>{};
                        },
                        [&] { return std::vector<ValueId>{}; });
-                   for (int k = 0; k < 1100; ++k)
-                     v = b.binary(BinaryOp::Add, v, zero);
                    b.target_add(v);
                    return std::vector<ValueId>{};
                  });
       const OpId fi = cc.region(cc.functions[fn].body).ops.back();
       cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
       layout_values(cc);
+      expect_true("chunk_reduce_64_reject is block-planner eligible",
+                  plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                  nullptr));
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);
@@ -10365,14 +10334,11 @@ void test_interp_flat_vm_parity() {
       expect_true("chunk_reduce_64_reject threw domain_error", threw);
       expect_true("chunk_reduce_64_reject frame.lp == 1.0",
                   same_bits(cr.frame().lp, 1.0));
-      expect_true("chunk_reduce_64_reject body ran once per trip 0..2",
-                  seen_trips == (std::vector<int64_t>{0, 1, 2}));
     }
 
     // 12d. Combine-overflow fallback: site 1 has finite chunk sum 1.5*H which
     // overflows init + 1.5*H = 0.5*H + 1.5*H = +inf so try_combine_chunk_plain
-    // returns false, and replay_log() computes 0.5*H - H + 1.5*H == H (!= init)
-    // in exact scalar trip order.
+    // returns false, and scalar replay computes 0.5*H - H + 1.5*H == H.
     {
       Module cc;
       Builder b(cc);
@@ -10380,21 +10346,19 @@ void test_interp_flat_vm_parity() {
       ValueId a1 = b.param(Type::vec(64));
       ValueId a2 = b.param(Type::vec(64));
       ValueId init = b.param(Type::scalar());
-      ValueId zero = b.constant(0.0);
       b.target_add(init);
       b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
                  [&](ValueId iv, const std::vector<ValueId>&) {
-                   ValueId v1 = b.extract(a1, {iv});
-                   ValueId v2 = b.extract(a2, {iv});
-                   for (int k = 0; k < 1100; ++k)
-                     v1 = b.binary(BinaryOp::Add, v1, zero);
-                   b.target_add(v1);
-                   b.target_add(v2);
+                   b.target_add(b.extract(a1, {iv}));
+                   b.target_add(b.extract(a2, {iv}));
                    return std::vector<ValueId>{};
                  });
       const OpId fi = cc.region(cc.functions[fn].body).ops.back();
       cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
       layout_values(cc);
+      expect_true("chunk_reduce_64_combine_overflow is block-planner eligible",
+                  plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                  nullptr));
       AdResult cad;
       cad.fwd_fn = fn;
       InterpRunner cr(cc, cad, fn);

@@ -167,16 +167,6 @@ struct DensityBwdSlot {
   uint8_t ow = 0;
 };
 
-// Header of the flat POD buffer used by non-block kForChunkReduce loops.
-struct ChunkHeader {
-  int64_t lane;
-  int64_t n_sites;
-  int64_t n_log;
-  int64_t max_sites;
-  int64_t max_log;
-  void* prev_chunk;
-};
-
 struct AdjRuleSlot;
 struct VElemSlot;
 
@@ -321,15 +311,6 @@ void h_zero(double* dst, int64_t n) noexcept;
 int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept;
 int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept;
 int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept;
-
-// Non-block kForChunkReduce capture helpers (flat POD buffer).
-int64_t chunk_buf_bytes(int64_t max_sites, int64_t max_log) noexcept;
-void h_chunk_reset(IrFrame* f, void* buf, int64_t max_sites,
-                   int64_t max_log) noexcept;
-void h_chunk_record(void* buf, int32_t site_idx, int32_t comp,
-                    double v) noexcept;
-void h_chunk_commit(IrFrame* f, void* buf) noexcept;
-void h_chunk_unwind(IrFrame* f) noexcept;
 
 // Cold error-throw helpers: store the exact interpreter exception and return 1.
 int32_t h_throw_index(IrFrame* f, double raw, int64_t size) noexcept;

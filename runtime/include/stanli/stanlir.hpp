@@ -1123,8 +1123,6 @@ struct FrameOpCache {
   std::unique_ptr<double[]> block_bank_raw;
   double* block_bank = nullptr;
   int64_t block_bank_cap = 0;
-  // Active non-block kForChunkReduce capture buffer (for replay on error).
-  void* active_chunk = nullptr;
 };
 
 // Per-site LIFO pool of KernelState instances for stateful kernels called
