@@ -1,6 +1,6 @@
 // Exercise the worker's compile command without loading the WASM runtime.
 // importScripts is replaced with a loader for the actual generated compiler
-// artifact; the compile command needs only the runtime's resolved promise.
+// artifact and fails if stanli.js is ever imported.
 //
 //   node tests/test_worker_compiler.cjs worker.js stanli-compiler.js
 "use strict";
@@ -19,8 +19,7 @@ let failCompiler = false;
 globalThis.importScripts = (asset) => {
   imports.push(asset);
   if (asset === "stanli.js") {
-    globalThis.createStanli = () => Promise.resolve({});
-    return;
+    throw new Error("compile-only worker must not import stanli.js");
   }
   if (asset === "stanli-compiler.js") {
     if (failCompiler) {
@@ -69,7 +68,7 @@ async function reply(request) {
   // A compiler that failed to load says so in the error reply, and the
   // next request loads it again.
   failCompiler = true;
-  const failed = await result({cmd: "preload", stanc: true});
+  const failed = await result({cmd: "preload", stanc: true, wasm: false});
   if (!failed.error || failed.stanc !== false)
     throw new Error("a failed compiler load replied " +
                     JSON.stringify(failed));
@@ -77,8 +76,7 @@ async function reply(request) {
   if (typeof plain.mir !== "string" || !plain.mir.startsWith("STANLI6:"))
     throw new Error("worker did not return portable MIR");
   if (JSON.stringify(imports) !==
-      JSON.stringify(["stanli.js", "stanli-compiler.js",
-                      "stanli-compiler.js"]))
+      JSON.stringify(["stanli-compiler.js", "stanli-compiler.js"]))
     throw new Error("unexpected import order: " + JSON.stringify(imports));
   // A compile error comes from a loaded compiler.
   const bad = await result({cmd: "compile", code: "model { x ~ ; }"});

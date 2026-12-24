@@ -5,12 +5,13 @@
 // allocation is checked: a null malloc is out of memory and nothing is
 // written at address 0, a size past 32 bits never reaches malloc, and a
 // failed constrain call fails the run. A runtime that fails to load once is
-// loaded again by the next request that needs it. The diagnostics text and
-// counts come from one native call, NUTS passes no per-chain report buffer,
-// and the chain id of a request reaches every sampler. A worker keeps the
-// model of its last successful run for the next run that can use it, never
-// holds two models at once, and keeps none after a failed run, including
-// a run whose Stan code fails to compile.
+// loaded again by the next request that needs it, and compile/preload with
+// wasm: false never import stanli.js. The diagnostics text and counts come
+// from one native call, NUTS passes no per-chain report buffer, and the chain
+// id of a request reaches every sampler. A worker keeps the model of its last
+// successful run for the next run that can use it, never holds two models at
+// once, and keeps none after a failed run; run requests without MIR reject
+// without evicting the kept model.
 //
 //   node tests/test_worker_leaks.cjs js/worker.js
 "use strict";
@@ -730,17 +731,24 @@ function openWorker(overrides) {
       assert.equal(finals.length, 1);
       return finals[0];
     };
-    const label = inFlight ? "load fails while awaited" : "load fails idle";
+    const label = inFlight ? "load fails while awaited" : "load fails immediate";
     if (inFlight) {
-      const first = await send({ cmd: "preload", stanc: false });
+      const first = await send({ cmd: "preload", stanc: false, wasm: true });
       assert.match(String(first.error), /fetch failed/, label);
     } else {
       const compiled = await send({ cmd: "compile", code: "model {}" });
       assert.equal(compiled.done.mir, "STANLI5:dummy", label);
+      assert.equal(loads, 0, "compile must not load stanli.js");
+      const warmedCompiler = await send({ cmd: "preload", stanc: true,
+                                          wasm: false });
+      assert.ok(warmedCompiler.done && warmedCompiler.done.warmed);
+      assert.equal(loads, 0, "compiler preload must not load stanli.js");
+      const first = await send({ cmd: "preload", stanc: false, wasm: true });
+      assert.match(String(first.error), /fetch failed/, label);
     }
     await new Promise((r) => setTimeout(r, 10));
     assert.deepEqual(unhandled, [], label + ": unhandled rejection");
-    const warmed = await send({ cmd: "preload", stanc: false });
+    const warmed = await send({ cmd: "preload", stanc: false, wasm: true });
     assert.ok(warmed.done && warmed.done.warmed, label + ": " +
               JSON.stringify(warmed));
     const sampled = await send({ ...run, warmup: 1, samples: 2,
@@ -879,25 +887,28 @@ function openWorker(overrides) {
     }
   }
 
-  // 14. A run whose Stan code fails to compile frees the kept model too,
-  // since the page forgets the worker's model on any error reply. The next
-  // run builds its model again.
+  // 14. Pure-MIR run requests: missing MIR fails cleanly without evicting
+  // the kept model, and compile errors do not touch cached WASM models.
   {
     const base = { dataJson: "{}", seed: 1, warmup: 2, samples: 3,
                    sampler: "nuts" };
     const w = openWorker({});
-    assert.ok((await w.send({ ...base, code: "model {}" })).final.done);
-    w.mock.assertClean("compile failure, kept", 1);
-    const { final } = await w.send({ ...base, code: "bad" });
-    assert.match(String(final.error), /Syntax error/);
-    w.mock.assertClean("compile failure", 0);
-    const { final: again, messages } = await w.send({ ...base,
-                                                      code: "model {}" });
+    assert.ok((await w.send({ ...base, mir: "STANLI5:model {}" })).final.done);
+    w.mock.assertClean("missing mir, kept", 1);
+    const { final: missingMir } = await w.send({ ...base, code: "model {}" });
+    assert.match(String(missingMir.error), /requires compiled MIR/);
+    w.mock.assertClean("missing mir leaves kept model", 1);
+    const { final: badCompile } = await w.send({ cmd: "compile", code: "bad" });
+    assert.match(String(badCompile.error), /Syntax error/);
+    w.mock.assertClean("compile error leaves kept model", 1);
+    const { final: again, messages } = await w.send({
+      ...base, mir: "STANLI5:model {}",
+    });
     assert.ok(again.done, JSON.stringify(again));
-    assert.ok(messages.some((m) => /lowering/.test(m.status)),
-              "the run after a compile failure builds its model again");
-    assert.equal(w.mock.stats().modelsBuilt, 2);
-    w.mock.assertClean("compile failure, rebuilt", 1);
+    assert.ok(!messages.some((m) => /lowering/.test(m.status)),
+              "cached model should still be reused");
+    assert.equal(w.mock.stats().modelsBuilt, 1);
+    w.mock.assertClean("kept model reused", 1);
   }
 
   // 15. Cooperative SharedArrayBuffer abort cleans up all WASM buffers and

@@ -62,12 +62,14 @@ quantities, `generatedStart === fit.names.length`.
 
 ## Sampling and diagnostics
 
-Each `sample()` call runs one chain. stanli keeps a pool of workers, one per
-core up to a maximum of eight, so independent calls run at the same time.
-`configure({maxWorkers})` changes that limit. `compile()` and
-`sample({code})` go to a worker that already has the compiler when one is
-idle, and chains that get `mir` run on the other workers first. To run several chains, compile once and pass
-`mir` to each call. Give every chain the same `seed` and its own `chainId`
+Each `sample()` call runs one chain. stanli separates compilation from sampling:
+one lazy singleton compiler worker loads only `stanli-compiler.js` (without the
+WASM runtime), and a pool of sampling workers (one per core up to a maximum of
+eight) loads only `stanli.js`/`stanli.wasm` (without the compiler).
+`configure({maxWorkers})` changes the sampling pool limit. Concurrent identical
+`compile()` (or `sample({code})`) calls share one compilation, and recent
+results are cached in memory. To run several chains explicitly, compile once and
+pass `mir` to each call. Give every chain the same `seed` and its own `chainId`
 (1, 2, ...), as CmdStan, Python and R do:
 
 ```js
@@ -82,11 +84,12 @@ Each chain then draws from its own random stream, while transformed data
 that uses an RNG is drawn once from `seed`, so every chain sees the same
 data. `chainId` defaults to 1 and must be an integer from 0 to 2147483647.
 
-A worker keeps the model of its last run. A later `sample()` with the same
-`mir` (or `code`) and data goes to that worker when it is idle and skips
-building the model again; its `ms.lower` is 0. A model whose transformed
-data draws from an RNG is reused only for the same `seed`. `dispose()` frees
-the kept models along with the workers.
+Each sampling worker keeps the model of its last run. A later `sample()` with
+the same `mir` (or `code`, which resolves to the same cached `mir`) and data
+goes to that worker when it is idle and skips building the model again; its
+`ms.lower` is 0. A model whose transformed data draws from an RNG is reused only
+for the same `seed`. `dispose()` frees the compile cache, the compiler worker,
+and every sampling worker with its kept model.
 
 `diagnose()` returns the same text report as the R and Python packages. The
 report covers divergences, maximum-treedepth saturation, E-BFMI,
@@ -136,7 +139,7 @@ mode does no PSIS resampling.
 | `compile({code, signal})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
 | `diagnose(fit \| fits)` | Text diagnostic report for NUTS fits. |
 | `diagnoseReport(fit \| fits)` | `{ text, failed, unavailable }`: the report and its verdict as counts. |
-| `preload({chains})` | Start loading the compiler and WASM runtime in the background. |
+| `preload({chains})` | Warm the compiler worker (without WASM) and `chains` sampling workers (without the compiler) in the background. |
 | `configure({maxWorkers})` | Set how many workers the pool may hold (`null` for the default). Returns `{maxWorkers}`. |
 | `dispose(reason)` | Terminate every worker and free its memory. Running and queued calls reject with `reason`; the next call starts fresh workers. |
 
