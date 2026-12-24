@@ -261,7 +261,18 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
       C_adj[i] = ci;
       dot_cc += ci * C[i];
     }
-    d_adj = (d_adj - dot_cc) * inv;
+    const double d_raw = d_adj - dot_cc;
+    d_adj = d_raw * inv;
+    const bool d_ok = std::isfinite(d_adj);
+    const double half_d_adj = d_ok ? 0.5 * d_adj : d_raw * (0.5 * inv);
+    auto sub_diag = [&](double& w, double dj, double rj) {
+      if (d_ok) [[likely]] {
+        w -= dj + d_adj * rj;
+      } else {
+        w -= dj + half_d_adj * rj;
+        w -= half_d_adj * rj;
+      }
+    };
     int64_t j = 0;
     for (; j + 3 < k; j += 4) {
       const double r0 = L[k + (j + 0) * n], r1 = L[k + (j + 1) * n];
@@ -286,10 +297,10 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
         Ba3[i] -= ci * r3;
         d3 += ci * B3[i];
       }
-      W[k + (j + 0) * n] -= d0 + d_adj * r0;
-      W[k + (j + 1) * n] -= d1 + d_adj * r1;
-      W[k + (j + 2) * n] -= d2 + d_adj * r2;
-      W[k + (j + 3) * n] -= d3 + d_adj * r3;
+      sub_diag(W[k + (j + 0) * n], d0, r0);
+      sub_diag(W[k + (j + 1) * n], d1, r1);
+      sub_diag(W[k + (j + 2) * n], d2, r2);
+      sub_diag(W[k + (j + 3) * n], d3, r3);
     }
     for (; j < k; ++j) {
       const double rj = L[k + j * n];
@@ -301,9 +312,9 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
         Baj[i] -= ci * rj;
         dj += ci * Bj[i];
       }
-      W[k + j * n] -= dj + d_adj * rj;
+      sub_diag(W[k + j * n], dj, rj);
     }
-    W[k + k * n] = 0.5 * d_adj;
+    W[k + k * n] = half_d_adj;
   }
   double* __restrict adj = ctx.in_adj[0].data;
   for (int64_t c = 0; c < n; ++c) {

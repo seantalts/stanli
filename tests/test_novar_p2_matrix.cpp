@@ -913,6 +913,24 @@ void von_mises_cases() {
                   (unsigned)op, r.adj[2].empty() ? 0.0 : r.adj[2][0]);
     }
   }
+  // Finite deep-tail lcdf must keep a finite gradient matching forward CDF.
+  {
+    Call c;
+    c.opcode = stanli::OP_VON_MISES_LCDF;
+    c.in = {
+        {-2.4223718655821092}, {-0.077772878867853112}, {21.583238490586215}};
+    c.active = {true, true, true};
+    c.out_adj = 1.0;
+    c.init = 0.0;
+    const Result r = run_kernel(c);
+    if (r.threw || !std::isfinite(r.out[0]) || !std::isfinite(r.adj[0][0]) ||
+        std::abs(r.adj[0][0] - 52256.0) > 1000.0) {
+      ++failures;
+      std::printf("FAIL von_mises deep-tail lcdf out=%.17g adj0=%.17g\n",
+                  r.out.empty() ? 0.0 : r.out[0],
+                  r.adj[0].empty() ? 0.0 : r.adj[0][0]);
+    }
+  }
 }
 
 const uint16_t kNbOps[2] = {stanli::OP_NEG_BINOMIAL_2_LCDF,

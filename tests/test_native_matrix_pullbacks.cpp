@@ -581,6 +581,25 @@ static void chol_warmed_arena(bool unblocked_only) {
     check(adj[1], want_a10, "Cholesky n=2 large finite seed a10", true);
     check(adj[3], 1e308, "Cholesky n=2 large finite seed a11", true);
   }
+  // Same large-finite-seed check for chol_bwd_murray_col (n = 3, A = 0.25*I).
+  {
+    int dims[] = {3};
+    double L[9] = {0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5};
+    double G[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e308};
+    double adj[9] = {};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 9};
+    ctx.in_adj[0] = {adj, 9};
+    ctx.out = {L, 9};
+    ctx.out_adj_vec = {G, 9};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    for (int i = 0; i < 8; ++i)
+      check(adj[i], 0.0, "Cholesky n=3 large finite seed off-diag", true);
+    check(adj[8], 1e308, "Cholesky n=3 large finite seed a22", true);
+  }
 }
 
 // A scaling-and-squaring matrix exponential coded independently of

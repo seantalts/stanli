@@ -181,10 +181,12 @@ VmDual vm_series_dual(double x, double k) {
     cn = cn_next;
     dcn_x = dcn_nx;
     dcn_k = dcn_nk;
-    // Rewrite R_new = 1 / (2*pm/k + R) = k / (2*pm + k*R) so dR/dk avoids
-    // forming 1 / (k * k), which overflows for valid tiny k (e.g. 1e-154).
+    // Use Stan Math's exact R_new for normal k so the primal CDF matches
+    // forward evaluation bit-for-bit in deep log tails (where 1-ULP drift can
+    // round cdf ~ 1e-17 to 0); rewrite as k / (2*pm + k*R) for tiny k and for
+    // dR/dk so 1 / (k * k) never overflows (e.g. k = 1e-154).
     const double inv_D = 1.0 / (2.0 * pm + k * R);
-    const double R_new = k * inv_D;
+    const double R_new = k >= 1e-100 ? 1.0 / (2.0 * pm / k + R) : k * inv_D;
     dR_x = -(R_new * (R_new * dR_x));
     dR_k = inv_D * (2.0 * pm * inv_D) - R_new * (R_new * dR_k);
     R = R_new;
