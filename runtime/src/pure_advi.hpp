@@ -7,14 +7,14 @@
 #include "service_model.hpp"
 
 #include <stan/callbacks/logger.hpp>
-#include <stan/math/prim/fun/constants.hpp>
-#include <stan/math/prim/prob/normal_rng.hpp>
 #include <stan/services/error_codes.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <stan/variational/print_progress.hpp>
 
 #include <Eigen/Core>
 #include <boost/circular_buffer.hpp>
+#include <boost/random/normal_distribution.hpp>
+#include <boost/random/variate_generator.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -29,6 +29,16 @@
 
 namespace stanli {
 namespace pure_advi {
+
+constexpr double kLogTwoPi =
+    1.8378770664093454835606594728112352797227949472756;
+
+template <class RNG>
+inline double std_normal_draw(RNG& rng) {
+  boost::variate_generator<RNG&, boost::normal_distribution<>> norm_rng(
+      rng, boost::normal_distribution<>(0.0, 1.0));
+  return norm_rng();
+}
 
 inline void check_positive(const char* fn, const char* name, double v) {
   if (!(v > 0))
@@ -150,7 +160,7 @@ class NormalMeanfield {
   }
 
   double entropy() const {
-    return 0.5 * static_cast<double>(dim_) * (1.0 + stan::math::LOG_TWO_PI) +
+    return 0.5 * static_cast<double>(dim_) * (1.0 + kLogTwoPi) +
            omega_.sum();
   }
 
@@ -167,13 +177,13 @@ class NormalMeanfield {
   }
 
   void sample(stan::rng_t& rng, Eigen::VectorXd& eta) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
     eta = transform(eta);
   }
 
   void sample_log_g(stan::rng_t& rng, Eigen::VectorXd& eta,
                     double& log_g) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
     log_g = calc_log_g(eta);
     eta = transform(eta);
   }
@@ -194,7 +204,7 @@ class NormalMeanfield {
 
     static const int n_retries = 10;
     for (int i = 0, n_drop = 0; i < n_mc;) {
-      for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+      for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
       zeta = transform(eta);
       try {
         m.value_and_grad(zeta, tmp_lp, tmp_mu_grad);
@@ -314,7 +324,7 @@ class NormalFullrank {
   }
 
   double entropy() const {
-    static const double mult = 0.5 * (1.0 + stan::math::LOG_TWO_PI);
+    static const double mult = 0.5 * (1.0 + kLogTwoPi);
     double result = mult * dim_;
     for (int d = 0; d < dim_; ++d) {
       double tmp = std::fabs(L_chol_(d, d));
@@ -336,13 +346,13 @@ class NormalFullrank {
   }
 
   void sample(stan::rng_t& rng, Eigen::VectorXd& eta) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
     eta = transform(eta);
   }
 
   void sample_log_g(stan::rng_t& rng, Eigen::VectorXd& eta,
                     double& log_g) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
     log_g = calc_log_g(eta);
     eta = transform(eta);
   }
@@ -363,7 +373,7 @@ class NormalFullrank {
 
     static const int n_retries = 10;
     for (int i = 0, n_drop = 0; i < n_mc;) {
-      for (int d = 0; d < dim_; ++d) eta(d) = stan::math::normal_rng(0, 1, rng);
+      for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
       zeta = transform(eta);
       try {
         m.value_and_grad(zeta, tmp_lp, tmp_mu_grad);

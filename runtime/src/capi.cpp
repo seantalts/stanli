@@ -32,8 +32,6 @@
 #include "service_poll.hpp"
 #include "x87_control.hpp"
 
-#include <stan/math/prim/fun/finite_diff_stepsize.hpp>
-
 #include <algorithm>
 #include <cctype>
 #include <atomic>
@@ -2133,8 +2131,10 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
       std::vector<double> gp((size_t)n);
       std::vector<double> gm((size_t)n);
       if (n > 0) std::copy_n(q, n, x.data());
+      static const double cbrt_epsilon =
+          std::cbrt(std::numeric_limits<double>::epsilon());
       for (int64_t k = 0; k < n; ++k) {
-        const double eps = stan::math::finite_diff_stepsize(q[k]);
+        const double eps = cbrt_epsilon * std::fmax(1.0, std::fabs(q[k]));
         x[(size_t)k] = q[k] + eps;
         (void)value_and_gradient(x.data(), gp.data());
         x[(size_t)k] = q[k] - eps;

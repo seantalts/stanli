@@ -13,14 +13,11 @@
 #ifndef STANLI_KERNELS_DENSITIES_IMPL_HPP
 #define STANLI_KERNELS_DENSITIES_IMPL_HPP
 
-// Deliberately depend on the kernel-facing layouts and Eigen rather than on
-// the program/runner headers, <stanli/recorder.hpp>, or <stan/math/prim.hpp>:
-// otherwise any edit to those reinstantiates every consumer, and this header
-// would drag the full Stan Math aggregate into non-Stan-Math TUs such as
-// densities.cpp and stanlir_ad.cpp. (stdlib_densities*.cpp currently still
-// reach <stan/math.hpp> transitively via stdlib_density.hpp ->
-// adjoint_rules.hpp.)
-#include <stan/math/prim/fun/Eigen.hpp>
+// Deliberately depend only on the kernel-facing layouts rather than on
+// Eigen, the program/runner headers, <stanli/recorder.hpp>, or
+// <stan/math/prim.hpp>: otherwise any edit to those reinstantiates every
+// consumer, and this header would drag Eigen / Stan Math into callers such
+// as densities.cpp and stanlir_ad.cpp.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -98,12 +95,14 @@ void density_bwd(KernelCtx& ctx) {
   int64_t off = 0;
   for (int k = 0; k < NArgs; ++k) {
     if (((mask >> k) & 1u) != 0 && ctx.in_adj[k].data != nullptr) {
-      if (ctx.in[k].len == 1)
+      if (ctx.in[k].len == 1) {
         accumulate_partial(ctx.in_adj[k].data, ctx.out_adj, ctx.scratch[off]);
-      else
-        Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
-            ctx.out_adj *
-            Eigen::Map<const Eigen::ArrayXd>(ctx.scratch + off, ctx.in[k].len);
+      } else {
+        double* dst = ctx.in_adj[k].data;
+        const double* src = ctx.scratch + off;
+        const double oa = ctx.out_adj;
+        for (int64_t i = 0; i < ctx.in[k].len; ++i) dst[i] += oa * src[i];
+      }
     }
     off += ctx.in[k].len;
   }

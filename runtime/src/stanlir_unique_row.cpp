@@ -7,9 +7,6 @@
 
 #include "stanlir_passes_internal.hpp"
 
-#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -70,6 +67,22 @@ std::optional<RowGroups> group_rows(const std::vector<const double*>& cols,
 }
 
 namespace {
+
+// Matches stan::math::binomial_coefficient_log(int n, int k) for 0 <= k <= n.
+double lchoose_int(int n, int k) {
+  if (k > n - k) k = n - k;
+  if (k == 0) return 0.0;
+  const double n_dbl = static_cast<double>(n);
+  const double k_dbl = static_cast<double>(k);
+  const double n_plus_1 = n_dbl + 1.0;
+  const double n_plus_1_mk = n_plus_1 - k_dbl;
+  if (n_plus_1 < 10.0) {
+    return std::lgamma(n_plus_1) - std::lgamma(k_dbl + 1.0) -
+           std::lgamma(n_plus_1_mk);
+  }
+  return -stanli::block_math::lbeta_unchecked_scalar(n_plus_1_mk, k_dbl + 1.0) -
+         stanli::block_math::log1p_scalar(n_dbl);
+}
 
 // Fewer rows than this are not worth an analysis.
 constexpr int64_t kMinRows = 16;
@@ -643,8 +656,8 @@ class UniqueRows {
           for (int64_t n = 0; n < N; ++n) {
             st[(size_t)g.group_of[(size_t)n]].add(t.trials[(size_t)n]);
             if (!propto)
-              lchoose.add(stan::math::binomial_coefficient_log(
-                  (int)t.trials[(size_t)n], (int)t.y[(size_t)n]));
+              lchoose.add(
+                  lchoose_int((int)t.trials[(size_t)n], (int)t.y[(size_t)n]));
           }
           for (int64_t u = 0; u < U; ++u) m[(size_t)u] = st[(size_t)u].value();
         }
@@ -673,9 +686,9 @@ class UniqueRows {
           // poisson_log, and the GLM for a vector y, once per row.
           CompSum lg;
           if (t.glm && t.scalar_y)
-            lg.add(stan::math::lgamma(t.y[0] + 1.0));
+            lg.add(std::lgamma(t.y[0] + 1.0));
           else
-            for (double y : t.y) lg.add(stan::math::lgamma(y + 1.0));
+            for (double y : t.y) lg.add(std::lgamma(y + 1.0));
           lp = b.binary(BinaryOp::Add, lp, b.constant(-lg.value()));
         }
         return lp;
