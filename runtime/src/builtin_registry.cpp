@@ -2,35 +2,15 @@
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
 
+#include <stan/math/prim/err/check_bounded.hpp>
+#include <stan/math/prim/err/check_finite.hpp>
 #include <stan/math/prim/err/check_greater.hpp>
+#include <stan/math/prim/err/check_greater_or_equal.hpp>
 #include <stan/math/prim/err/check_less_or_equal.hpp>
-#include <stan/math/prim/err/check_matching_dims.hpp>
 #include <stan/math/prim/err/check_nonnegative.hpp>
+#include <stan/math/prim/err/check_positive.hpp>
 #include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/err/out_of_range.hpp>
-#include <stan/math/prim/fun/identity_matrix.hpp>
-#include <stan/math/prim/fun/linspaced_array.hpp>
-#include <stan/math/prim/fun/linspaced_int_array.hpp>
-#include <stan/math/prim/fun/rank.hpp>
-#include <stan/math/prim/fun/sort_asc.hpp>
-#include <stan/math/prim/fun/sort_desc.hpp>
-#include <stan/math/prim/fun/sort_indices.hpp>
-#include <stan/math/prim/fun/to_int.hpp>
-#include <stan/math/prim/fun/linspaced_row_vector.hpp>
-#include <stan/math/prim/fun/linspaced_vector.hpp>
-#include <stan/math/prim/fun/one_hot_array.hpp>
-#include <stan/math/prim/fun/one_hot_int_array.hpp>
-#include <stan/math/prim/fun/ones_array.hpp>
-#include <stan/math/prim/fun/zeros_array.hpp>
-#include <stan/math/prim/fun/one_hot_row_vector.hpp>
-#include <stan/math/prim/fun/one_hot_vector.hpp>
-#include <stan/math/prim/fun/ones_int_array.hpp>
-#include <stan/math/prim/fun/ones_row_vector.hpp>
-#include <stan/math/prim/fun/ones_vector.hpp>
-#include <stan/math/prim/fun/uniform_simplex.hpp>
-#include <stan/math/prim/fun/zeros_int_array.hpp>
-#include <stan/math/prim/fun/zeros_row_vector.hpp>
-#include <stan/math/prim/fun/zeros_vector.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -551,83 +531,115 @@ ConstructorValue evaluate_constructor_builtin(
     return static_cast<int>(std::llround(arguments[index]));
   };
   const int n = as_int(0);
-
-  ConstructorValue result;
-  // The Stan Math builders return lazy Eigen expressions; materialize by
-  // coefficient so every overload lands in one flat buffer.
-  const auto from_vector = [&](const auto& built) {
-    const int64_t size = built.size();
-    result.values.reserve(static_cast<size_t>(size));
-    for (int64_t k = 0; k < size; ++k) result.values.push_back(built(k));
-    result.dimensions = {size};
-  };
-  const auto from_array = [&](const std::vector<double>& built) {
-    result.values = built;
-    result.dimensions = {static_cast<int64_t>(built.size())};
-  };
-  const auto from_int_array = [&](const std::vector<int>& built) {
-    result.integers = built;
-    result.values.reserve(built.size());
-    for (const int value : built) result.values.push_back(value);
-    result.dimensions = {static_cast<int64_t>(built.size())};
-  };
   const bool row =
       spec.constructor_container == FunctionContainerKind::RowVector;
+  const bool array = spec.constructor_container == FunctionContainerKind::Array;
   const bool integer_result = spec.result == FunctionArgumentKind::Integer;
 
+  const auto fn_name = [&](const char* int_arr, const char* arr,
+                           const char* row_vec, const char* vec) {
+    return integer_result ? int_arr : array ? arr : row ? row_vec : vec;
+  };
+
+  ConstructorValue result;
   switch (spec.constructor) {
     case BuiltinConstructor::Zeros:
-      if (integer_result)
-        from_int_array(stan::math::zeros_int_array(n));
-      else if (spec.constructor_container == FunctionContainerKind::Array)
-        from_array(stan::math::zeros_array(n));
-      else if (row)
-        from_vector(stan::math::zeros_row_vector(n));
-      else
-        from_vector(stan::math::zeros_vector(n));
-      return result;
-    case BuiltinConstructor::Ones:
-      if (integer_result)
-        from_int_array(stan::math::ones_int_array(n));
-      else if (spec.constructor_container == FunctionContainerKind::Array)
-        from_array(stan::math::ones_array(n));
-      else if (row)
-        from_vector(stan::math::ones_row_vector(n));
-      else
-        from_vector(stan::math::ones_vector(n));
-      return result;
-    case BuiltinConstructor::LinSpaced:
-      if (integer_result)
-        from_int_array(
-            stan::math::linspaced_int_array(n, as_int(1), as_int(2)));
-      else if (spec.constructor_container == FunctionContainerKind::Array)
-        from_array(stan::math::linspaced_array(n, arguments[1], arguments[2]));
-      else if (row)
-        from_vector(
-            stan::math::linspaced_row_vector(n, arguments[1], arguments[2]));
-      else
-        from_vector(
-            stan::math::linspaced_vector(n, arguments[1], arguments[2]));
-      return result;
-    case BuiltinConstructor::Identity: {
-      const Eigen::MatrixXd built = stan::math::identity_matrix(n);
-      result.values.assign(built.data(), built.data() + built.size());
-      result.dimensions = {built.rows(), built.cols()};
+    case BuiltinConstructor::Ones: {
+      const bool ones = spec.constructor == BuiltinConstructor::Ones;
+      const char* fn = ones ? fn_name("ones_int_array", "ones_array",
+                                      "ones_row_vector", "ones_vector")
+                            : fn_name("zeros_int_array", "zeros_array",
+                                      "zeros_row_vector", "zeros_vector");
+      stan::math::check_nonnegative(fn, "size", n);
+      const size_t sz = static_cast<size_t>(n);
+      if (integer_result) result.integers.assign(sz, ones ? 1 : 0);
+      result.values.assign(sz, ones ? 1.0 : 0.0);
+      result.dimensions = {n};
       return result;
     }
-    case BuiltinConstructor::OneHot:
-      if (integer_result)
-        from_int_array(stan::math::one_hot_int_array(n, as_int(1)));
-      else if (spec.constructor_container == FunctionContainerKind::Array)
-        from_array(stan::math::one_hot_array(n, as_int(1)));
-      else if (row)
-        from_vector(stan::math::one_hot_row_vector(n, as_int(1)));
-      else
-        from_vector(stan::math::one_hot_vector(n, as_int(1)));
+    case BuiltinConstructor::LinSpaced: {
+      const char* fn = fn_name("linspaced_int_array", "linspaced_array",
+                               "linspaced_row_vector", "linspaced_vector");
+      stan::math::check_nonnegative(fn, "size", n);
+      if (integer_result) {
+        const int low = as_int(1);
+        const int high = as_int(2);
+        stan::math::check_greater_or_equal(fn, "high", high, low);
+        result.dimensions = {n};
+        if (n == 0) return result;
+        // Exact match with Eigen::VectorXi::LinSpaced(n, low, high).
+        const int eff_low = (n == 1) ? high : low;
+        const int diff = high - eff_low;
+        const int abs_diff = diff < 0 ? -diff : diff;
+        const int multiplier = diff / (n <= 1 ? 1 : n - 1);
+        const int denom = (abs_diff + 1) == 0 ? 1 : (abs_diff + 1);
+        const int divisor = ((high >= eff_low ? n : -n) + diff) / denom;
+        const bool use_divisor = n > 1 && (abs_diff + 1) < n;
+        result.integers.resize(static_cast<size_t>(n));
+        result.values.resize(static_cast<size_t>(n));
+        for (int k = 0; k < n; ++k) {
+          const int v =
+              use_divisor ? eff_low + k / divisor : eff_low + k * multiplier;
+          result.integers[static_cast<size_t>(k)] = v;
+          result.values[static_cast<size_t>(k)] = static_cast<double>(v);
+        }
+        return result;
+      }
+      const double low = arguments[1];
+      const double high = arguments[2];
+      stan::math::check_finite(fn, "low", low);
+      stan::math::check_finite(fn, "high", high);
+      stan::math::check_greater_or_equal(fn, "high", high, low);
+      result.dimensions = {n};
+      if (n == 0) return result;
+      // Exact match with Eigen::VectorXd::LinSpaced(n, low, high).
+      const double eff_low = (n == 1) ? high : low;
+      const int64_t size1 = (n == 1) ? 1 : (n - 1);
+      const double step =
+          (n == 1) ? 0.0 : (high - eff_low) / static_cast<double>(n - 1);
+      const bool flip = std::fabs(high) < std::fabs(eff_low);
+      result.values.resize(static_cast<size_t>(n));
+      for (int64_t k = 0; k < n; ++k) {
+        result.values[static_cast<size_t>(k)] =
+            flip
+                ? (k == 0 ? eff_low
+                          : high - static_cast<double>(size1 - k) * step)
+                : (k == size1 ? high : eff_low + static_cast<double>(k) * step);
+      }
       return result;
-    case BuiltinConstructor::UniformSimplex:
-      from_vector(stan::math::uniform_simplex(n));
+    }
+    case BuiltinConstructor::Identity: {
+      stan::math::check_nonnegative("identity_matrix", "size", n);
+      const int64_t nn = static_cast<int64_t>(n);
+      result.values.assign(static_cast<size_t>(nn * nn), 0.0);
+      for (int64_t k = 0; k < nn; ++k)
+        result.values[static_cast<size_t>(k * nn + k)] = 1.0;
+      result.dimensions = {nn, nn};
       return result;
+    }
+    case BuiltinConstructor::OneHot: {
+      const char* fn = fn_name("one_hot_int_array", "one_hot_array",
+                               "one_hot_row_vector", "one_hot_vector");
+      const int k = as_int(1);
+      stan::math::check_positive(fn, "size", n);
+      stan::math::check_bounded(fn, "k", k, 1, n);
+      const size_t sz = static_cast<size_t>(n);
+      if (integer_result) {
+        result.integers.assign(sz, 0);
+        result.integers[static_cast<size_t>(k - 1)] = 1;
+      }
+      result.values.assign(sz, 0.0);
+      result.values[static_cast<size_t>(k - 1)] = 1.0;
+      result.dimensions = {n};
+      return result;
+    }
+    case BuiltinConstructor::UniformSimplex: {
+      stan::math::check_positive("uniform_simplex", "size", n);
+      result.values.assign(static_cast<size_t>(n),
+                           1.0 / static_cast<double>(n));
+      result.dimensions = {n};
+      return result;
+    }
     case BuiltinConstructor::None:
       break;
   }
@@ -1144,13 +1156,10 @@ BuiltinGroupedDotMap builtin_grouped_dot_map(const BuiltinSpec& spec,
     // Stan Math's own size validation. The AoS reverse-mode overload the
     // model block instantiates passes "check_matching_dims" itself as
     // columns_dot_product's function name; rows_dot_product uses its own.
-    const Eigen::MatrixXd shape_a(a.rows, a.columns);
-    const Eigen::MatrixXd shape_b(b.rows, b.columns);
-    stan::math::check_matching_dims(spec.slice == BuiltinSlice::ColumnsDot
-                                        ? "check_matching_dims"
-                                        : "rows_dot_product",
-                                    "v1", shape_a, "v2", shape_b);
-    throw std::invalid_argument("arguments must have matching dimensions");
+    throw std::invalid_argument(matrix_dims_mismatch_message(
+        spec.slice == BuiltinSlice::ColumnsDot ? "check_matching_dims"
+                                               : "rows_dot_product",
+        "v1", lhs, "v2", rhs));
   }
   BuiltinGroupedDotMap map;
   if (spec.slice == BuiltinSlice::ColumnsDot) {
@@ -1366,37 +1375,6 @@ BuiltinMatrixMap builtin_matrix_map(
       for (const BuiltinArgumentShape& part : map.parts)
         total += part.storage_size;
       map.result = vector_shape(total);
-      return map;
-    }
-    case BuiltinMatrixOp::TraceQuadForm: {
-      const int64_t n = require_square(a);
-      const BuiltinArgumentShape& b = shapes[1];
-      const bool b_matrix = b.container == FunctionContainerKind::Matrix;
-      if (!b_matrix && b.container != FunctionContainerKind::Vector)
-        throw std::invalid_argument(
-            "second argument is not a matrix or vector");
-      const int64_t rb = b_matrix ? b.dimensions[0] : b.storage_size;
-      if (rb != n)
-        throw std::invalid_argument(
-            "inner dimension mismatch (" + std::to_string(n) + "x" +
-            std::to_string(n) + " against " + std::to_string(rb) + ")");
-      map.idata = {n, b_matrix ? b.dimensions[1] : 1};
-      map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
-      return map;
-    }
-    case BuiltinMatrixOp::TraceGenQuadForm: {
-      const AppendBlock d = require_matrix(a);
-      const AppendBlock block_a = require_matrix(shapes[1]);
-      const AppendBlock block_b = require_matrix(shapes[2]);
-      map.idata = {d.rows,          d.columns,    block_a.rows,
-                   block_a.columns, block_b.rows, block_b.columns};
-      map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
       return map;
     }
     case BuiltinMatrixOp::MatrixExpMultiply:
@@ -1842,37 +1820,6 @@ int evaluate_predicate_builtin(const BuiltinSpec& spec, double lhs,
   throw std::invalid_argument("descriptor is not a predicate");
 }
 
-std::vector<int> evaluate_ordering_builtin(const BuiltinSpec& spec,
-                                           const std::vector<double>& values,
-                                           int position) {
-  return evaluate_ordering(spec.ordering, values, position);
-}
-
-std::vector<int> evaluate_ordering(BuiltinOrdering kind,
-                                   const std::vector<double>& values,
-                                   int position) {
-  switch (kind) {
-    case BuiltinOrdering::SortAsc:
-    case BuiltinOrdering::SortDesc: {
-      std::vector<int> integers(values.size());
-      for (size_t k = 0; k < values.size(); ++k)
-        integers[k] = static_cast<int>(std::llround(values[k]));
-      return kind == BuiltinOrdering::SortAsc
-                 ? stan::math::sort_asc(std::move(integers))
-                 : stan::math::sort_desc(std::move(integers));
-    }
-    case BuiltinOrdering::IndicesAsc:
-      return stan::math::sort_indices<true>(values);
-    case BuiltinOrdering::IndicesDesc:
-      return stan::math::sort_indices<false>(values);
-    case BuiltinOrdering::Rank:
-      return {stan::math::rank(values, position)};
-    case BuiltinOrdering::None:
-      break;
-  }
-  throw std::invalid_argument("descriptor is not an ordering function");
-}
-
 int evaluate_integer_binary_builtin(const BuiltinSpec& spec, int lhs, int rhs) {
   if (spec.arity != 2 || spec.result != FunctionArgumentKind::Integer ||
       !builtin_argument_is_integer(spec, 0) ||
@@ -1917,7 +1864,10 @@ int evaluate_integer_unary_builtin(const BuiltinSpec& spec, int value) {
 int evaluate_real_to_integer_builtin(const BuiltinSpec& spec, double value) {
   if (spec.opcode != OP_TO_INT || builtin_argument_is_integer(spec, 0))
     throw std::logic_error("builtin is not a real-to-integer function");
-  return stan::math::to_int(value);
+  stan::math::check_bounded("to_int", "x", value,
+                            std::numeric_limits<int>::min(),
+                            std::numeric_limits<int>::max());
+  return static_cast<int>(value);
 }
 
 }  // namespace stanli

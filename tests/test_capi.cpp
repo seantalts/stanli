@@ -2391,7 +2391,175 @@ void expect_sample_options_validated() {
                       "metric must be STANLI_METRIC_UNIT, "
                       "STANLI_METRIC_DIAG or "
                       "STANLI_METRIC_DENSE");
+
+  // Adapt options validation and streaming NUTS parity / grad_evals delta.
+  stanli_adapt_opts adapt;
+  stanli_adapt_opts_init(&adapt);
+  expect_true("default adapt options pass the check",
+              stanli_adapt_opts_check(&adapt, err, sizeof err) == 0);
+  auto bad_adapt = adapt;
+  bad_adapt.gamma = 0.0;
+  expect_true("adapt check rejects gamma <= 0",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+  bad_adapt = adapt;
+  bad_adapt.window = 0;
+  expect_true("adapt check rejects window < 1",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+  bad_adapt = adapt;
+  bad_adapt.stepsize_jitter = 1.5;
+  expect_true("adapt check rejects stepsize_jitter > 1",
+              stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
+
+  stanli_model_threading_info tinfo;
+  stanli_model_get_threading_info(model, &tinfo);
+  expect_true(
+      "threading info populated",
+      tinfo.threads_per_chain >= 1 && tinfo.reduce_sum_notice != nullptr);
+
+  stanli_sample_opts stream_opts;
+  stanli_sample_opts_init(&stream_opts);
+  stream_opts.seed = 19;
+  stream_opts.chains = 2;
+  stream_opts.chain_id = 1;
+  stream_opts.warmup = 20;
+  stream_opts.samples = 15;
+  stream_opts.num_threads = 2;
+  stanli_metric_opts ref_metric, stream_metric;
+  stanli_metric_opts_init(&ref_metric);
+  stanli_metric_opts_init(&stream_metric);
+  const int64_t n = stanli_n_unconstrained(model);
+  const int64_t w = stanli_n_output_columns(model);
+  const int64_t stored = stanli_n_stored_draws(&stream_opts);
+  std::vector<double> ref_draws((size_t)(2 * stored * n)),
+      ref_stats((size_t)(2 * stored * STANLI_N_SAMPLER_COLS)),
+      ref_vals((size_t)(2 * stored * w)), ref_eps(2), ref_inv((size_t)(2 * n));
+  ref_metric.adapted_step_size = ref_eps.data();
+  ref_metric.adapted_inv_metric = ref_inv.data();
+  expect_true("reference multi_metric succeeds",
+              stanli_sample_multi_metric(
+                  model, &stream_opts, &ref_metric, 0, ref_draws.data(),
+                  ref_stats.data(), ref_vals.data(), nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr, err, sizeof err) == 0);
+
+  struct StreamCap {
+    std::vector<double> draws, stats, vals;
+    std::vector<int64_t> counts;
+    int64_t n = 0, w = 0, stored = 0;
+    bool saw_null_wa = false;
+    std::mutex mu;
+  } cap;
+  cap.draws.assign((size_t)(2 * stored * n), 0.0);
+  cap.stats.assign((size_t)(2 * stored * STANLI_N_SAMPLER_COLS), 0.0);
+  cap.vals.assign((size_t)(2 * stored * w), 0.0);
+  cap.counts.assign(2, 0);
+  cap.n = n;
+  cap.w = w;
+  cap.stored = stored;
+  auto draw_cb = [](int32_t c, int64_t row, const double* q, const double* s,
+                    const double* wa, int64_t n_wa, const char* wa_err,
+                    void* user) {
+    auto* self = static_cast<StreamCap*>(user);
+    const int64_t at = (int64_t)c * self->stored + row;
+    if (self->n > 0) std::copy_n(q, self->n, self->draws.data() + at * self->n);
+    std::copy_n(s, STANLI_N_SAMPLER_COLS,
+                self->stats.data() + at * STANLI_N_SAMPLER_COLS);
+    if (wa == nullptr) {
+      std::lock_guard<std::mutex> lk(self->mu);
+      self->saw_null_wa = true;
+    } else if (n_wa == self->w && wa_err == nullptr) {
+      std::copy_n(wa, self->w, self->vals.data() + at * self->w);
+    }
+    std::lock_guard<std::mutex> lk(self->mu);
+    self->counts[(size_t)c] += 1;
+  };
+  std::vector<double> st_eps(2), st_inv((size_t)(2 * n));
+  stream_metric.adapted_step_size = st_eps.data();
+  stream_metric.adapted_inv_metric = st_inv.data();
+  int64_t grads1[2] = {0, 0}, grads2[2] = {0, 0};
+  double setup_s = -1.0;
+  expect_true(
+      "streaming multi_stream succeeds",
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 1, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads1, &setup_s, err, sizeof err) == 0 &&
+          setup_s >= 0.0);
+  expect_true("streaming matches multi_metric draws/stats/values/adaptation",
+              cap.counts[0] == stored && cap.counts[1] == stored &&
+                  !cap.saw_null_wa && cap.draws == ref_draws &&
+                  cap.stats == ref_stats && cap.vals == ref_vals &&
+                  st_eps == ref_eps && st_inv == ref_inv && grads1[0] > 0 &&
+                  grads1[1] > 0);
+  // Repeating the same call must report per-run grad evals, not cumulative.
+  expect_true(
+      "second streaming call reports per-run grad_evals",
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads2, nullptr, err, sizeof err) == 0 &&
+          cap.saw_null_wa && grads2[0] == grads1[0] && grads2[1] == grads1[1]);
+  // Small delta (< 0.1) is allowed by stanli_sample_multi_stream.
+  stream_opts.delta = 0.05;
+  expect_true("streaming accepts delta 0.05 while sample_opts_check rejects it",
+              stanli_sample_opts_check(&stream_opts, err, sizeof err) != 0 &&
+                  stanli_sample_multi_stream(
+                      model, &stream_opts, &stream_metric, &adapt, 0, 0, 0,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, err, sizeof err) == 0);
+  // Zero warmup with default adapt_engaged == 1 matches the CLI on the
+  // streaming path while stanli_sample_check still enforces warmup >= 1.
+  stream_opts.delta = 0.8;
+  stream_opts.warmup = 0;
+  stream_opts.samples = 5;
+  stream_metric.adapt_engaged = 1;
+  expect_true(
+      "streaming accepts warmup 0 with adapt_engaged while sample_check "
+      "rejects it",
+      stanli_sample_check(&stream_opts, &stream_metric, err, sizeof err) != 0 &&
+          stanli_sample_multi_stream(model, &stream_opts, &stream_metric,
+                                     &adapt, 0, 0, 0, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, err, sizeof err) == 0);
   stanli_model_free(model);
+
+  // Domain error in generated quantities reports wa_error and NaNs.
+  const std::string rej_mir = slurp("tests/fixtures/execution_rng_reject.mir");
+  stanli_model* rej_m = stanli_model_new_with_opts(rej_mir.c_str(), "{}",
+                                                   nullptr, err, sizeof err);
+  expect_true("build rejecting gq model", rej_m != nullptr);
+  if (rej_m != nullptr) {
+    struct RejCap {
+      int n_err = 0;
+      bool all_nan = true;
+      std::string msg;
+    } rej_cap;
+    auto rej_cb = [](int32_t, int64_t, const double*, const double*,
+                     const double* wa, int64_t n_wa, const char* wa_err,
+                     void* user) {
+      auto* self = static_cast<RejCap*>(user);
+      if (wa_err != nullptr) {
+        ++self->n_err;
+        if (self->msg.empty()) self->msg = wa_err;
+      }
+      for (int64_t i = 0; i < n_wa; ++i)
+        if (!std::isnan(wa[i])) self->all_nan = false;
+    };
+    stanli_sample_opts rej_opts;
+    stanli_sample_opts_init(&rej_opts);
+    rej_opts.chains = 1;
+    rej_opts.warmup = 10;
+    rej_opts.samples = 5;
+    expect_true(
+        "streaming gq reject surfaces wa_error and NaNs",
+        stanli_sample_multi_stream(
+            rej_m, &rej_opts, nullptr, nullptr, 0, 1, 0, nullptr, nullptr,
+            nullptr, rej_cb, &rej_cap, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0 &&
+            rej_cap.n_err == 5 && rej_cap.all_nan && !rej_cap.msg.empty());
+    stanli_model_free(rej_m);
+  }
 }
 
 double type7_quantile(std::vector<double> x, double p) {

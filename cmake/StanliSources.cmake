@@ -53,7 +53,9 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # of in each of them. The hot single sources above do not include it.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
+  runtime/src/rng_draw.cpp
   runtime/src/unity_runtime_support.cpp
+  runtime/src/sparse_factor.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
   runtime/src/unity_services.cpp
@@ -69,7 +71,8 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/unity_library_matrix_exp.cpp
   runtime/kernels/unity_library_qr.cpp
   runtime/kernels/unity_library_ginv.cpp
-  runtime/kernels/unity_solvers.cpp
+  runtime/kernels/unity_ode.cpp
+  runtime/kernels/unity_quadrature.cpp
   runtime/kernels/fixed_nvector.cpp
   runtime/kernels/unity_constrain.cpp
   runtime/src/nuts.cpp

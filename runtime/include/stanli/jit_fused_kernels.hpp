@@ -81,31 +81,6 @@ bool bernoulli_logit_block_k1(const double* yt, const double* sign, double* lp,
                               int64_t inner8_end, int do_sums, double* lps4,
                               double* ds4, double* p8, int* did_sums) noexcept;
 
-// Single-pass fused Bernoulli-logit GLM block for K == 1 with no gathers or
-// scalar offset a: computes sign, eta = x0 * beta0, yt = sign * (eta + base),
-// exp(-|yt|), lp, d, Redux4 and Inner8 in one streaming loop with no
-// intermediate buffers. When do_sums == 0, returns immediately with
-// *did_sums = 0 without writing lp, d, or sums. When do_sums != 0 and
-// write_out == 0, lp and d are not stored.
-// Returns true iff JIT ran; sets *did_sums = 1 iff do_sums != 0 and all m rows
-// had |yt| <= 20 (leaving lps4/ds4/p8 untouched when *did_sums == 0).
-bool bernoulli_logit_block_k1_fused(const int32_t* y, const double* x0,
-                                    double beta0, const double* base,
-                                    int64_t base_step, double* lp, double* d,
-                                    int64_t m, int64_t inner8_end, int do_sums,
-                                    int write_out, double* lps4, double* ds4,
-                                    double* p8, int* did_sums) noexcept;
-
-// Single-pass fused Bernoulli-logit GLM block for K in [1, 4] with Pair2
-// column accumulation (no gathers or scalar offset a). Same contract as above;
-// callers handle the odd-last-row Eigen tail separately when K >= 2.
-bool bernoulli_logit_block_fused(const int32_t* y, const double* const* x_cols,
-                                 const double* beta, const double* base,
-                                 int64_t base_step, int64_t n_cols, double* lp,
-                                 double* d, int64_t m, int do_sums,
-                                 int write_out, double* lps4, double* ds4,
-                                 double* cols_pair2, int* did_sums) noexcept;
-
 // Poisson-log GLM element pass:
 // theta = eta + al; e = exp_tab(theta) for |theta| <= 700 (<= 1 ULP, matching
 // vector loop and scalar tail bit-for-bit) and std::exp(theta) outside;

@@ -7,9 +7,6 @@
 
 #include "stanlir_passes_internal.hpp"
 
-#include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -301,7 +298,6 @@ class UniqueRows {
         t->family = Family::BernoulliLogit;
         break;
       case OP_BINOMIAL_LOGIT_LPMF:
-      case OP_BINOMIAL_LOGIT_GLM_LPMF:
         t->family = Family::BinomialLogit;
         break;
       case OP_POISSON_LOG_LPMF:
@@ -316,7 +312,6 @@ class UniqueRows {
         return false;
     }
     t->glm = t->glm || s.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF ||
-             s.opcode == OP_BINOMIAL_LOGIT_GLM_LPMF ||
              s.opcode == OP_POISSON_LOG_GLM_LPMF;
     const bool normal = t->family == Family::Normal;
     if (t->glm ? !glm_term(op, s, t) : !vector_term(op, s, t)) return false;
@@ -643,7 +638,7 @@ class UniqueRows {
           for (int64_t n = 0; n < N; ++n) {
             st[(size_t)g.group_of[(size_t)n]].add(t.trials[(size_t)n]);
             if (!propto)
-              lchoose.add(stan::math::binomial_coefficient_log(
+              lchoose.add(stanli::cold_binomial_coefficient_log(
                   (int)t.trials[(size_t)n], (int)t.y[(size_t)n]));
           }
           for (int64_t u = 0; u < U; ++u) m[(size_t)u] = st[(size_t)u].value();
@@ -673,9 +668,9 @@ class UniqueRows {
           // poisson_log, and the GLM for a vector y, once per row.
           CompSum lg;
           if (t.glm && t.scalar_y)
-            lg.add(stan::math::lgamma(t.y[0] + 1.0));
+            lg.add(std::lgamma(t.y[0] + 1.0));
           else
-            for (double y : t.y) lg.add(stan::math::lgamma(y + 1.0));
+            for (double y : t.y) lg.add(std::lgamma(y + 1.0));
           lp = b.binary(BinaryOp::Add, lp, b.constant(-lg.value()));
         }
         return lp;

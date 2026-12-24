@@ -1747,8 +1747,7 @@ static LibRun run_lib(uint16_t opcode, const std::vector<int>& idata,
   // Matrix and vector results take a seed vector even when they have one
   // entry.
   const bool vector_out =
-      opcode == OP_CHOL2INV || opcode == OP_CSR_MATRIX_TIMES_VECTOR ||
-      opcode == OP_CSR_TO_DENSE_MATRIX || opcode == OP_HMM_HIDDEN_STATE_PROB;
+      opcode == OP_CHOL2INV || opcode == OP_HMM_HIDDEN_STATE_PROB;
   if (!vector_out)
     ctx.out_adj = seed[0];
   else
@@ -1922,55 +1921,6 @@ static void test_library_pullbacks() {
                  return std::vector<Var>{stan::math::log_mix(xs[0], lam)};
                });
     }
-  }
-  // CSR 3x4 with an empty row; csr_to_dense also names column 3 twice in
-  // row 0, where Stan keeps the last weight. Columns are sorted within each
-  // row for the comparison with csr_matrix_times_vector: Stan Math's reverse
-  // mode misplaces the weight adjoints of a row whose columns are not sorted
-  // (pinned separately below).
-  {
-    const int m = 3, n = 4;
-    const std::vector<int> v = {1, 3, 1, 2, 4}, u = {1, 3, 3, 6};
-    std::vector<int> idata = {m, n, (int)v.size()};
-    idata.insert(idata.end(), v.begin(), v.end());
-    idata.push_back((int)u.size());
-    idata.insert(idata.end(), u.begin(), u.end());
-    const std::vector<double> w = {1.5, -2.0, 0.5, 3.0, -1.25};
-    const std::vector<double> b = {0.3, -0.7, 1.1, 2.0};
-    lib_case("csr_matrix_times_vector", OP_CSR_MATRIX_TIMES_VECTOR, idata,
-             {w, b}, m, [&](auto& xs) {
-               VarVec r = stan::math::csr_matrix_times_vector(m, n, xs[0], v, u,
-                                                              xs[1]);
-               return std::vector<Var>(r.data(), r.data() + r.size());
-             });
-    lib_case("csr_to_dense_matrix", OP_CSR_TO_DENSE_MATRIX, idata, {w}, m * n,
-             [&](auto& xs) {
-               return flat(stan::math::csr_to_dense_matrix(m, n, xs[0], v, u));
-             });
-    const std::vector<int> vd = {3, 3, 2, 4, 1};
-    std::vector<int> idd = {m, n, (int)vd.size()};
-    idd.insert(idd.end(), vd.begin(), vd.end());
-    idd.push_back((int)u.size());
-    idd.insert(idd.end(), u.begin(), u.end());
-    lib_case("csr_to_dense_matrix duplicate", OP_CSR_TO_DENSE_MATRIX, idd, {w},
-             m * n, [&](auto& xs) {
-               return flat(stan::math::csr_to_dense_matrix(m, n, xs[0], vd, u));
-             });
-    // Unsorted row 2 (columns 2, 4, 1): d w[idx] = dy[row] * b[v[idx] - 1].
-    const std::vector<int> vu = {1, 3, 2, 4, 1};
-    std::vector<int> idu = {m, n, (int)vu.size()};
-    idu.insert(idu.end(), vu.begin(), vu.end());
-    idu.push_back((int)u.size());
-    idu.insert(idu.end(), u.begin(), u.end());
-    const std::vector<double> dy = {0.5, -1.0, 2.0};
-    const LibRun r =
-        run_lib(OP_CSR_MATRIX_TIMES_VECTOR, idu, {w, b}, m, dy, 3u);
-    lib_close("csr_matrix_times_vector unsorted dw", r.adj[0],
-              {0.5 * b[0], 0.5 * b[2], 2.0 * b[1], 2.0 * b[3], 2.0 * b[0]},
-              1e-15);
-    lib_close("csr_matrix_times_vector unsorted db", r.adj[1],
-              {0.5 * w[0] + 2.0 * w[4], 2.0 * w[2], 0.5 * w[1], 2.0 * w[3]},
-              1e-15);
   }
   {
     const int k = 3, steps = 4;

@@ -17,6 +17,10 @@
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/logit.hpp>
+#include <stan/math/prim/fun/rank.hpp>
+#include <stan/math/prim/fun/sort_asc.hpp>
+#include <stan/math/prim/fun/sort_desc.hpp>
+#include <stan/math/prim/fun/sort_indices.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -641,6 +645,35 @@ void ordering_fwd(KernelCtx& ctx) {
     ctx.out.data[k] = static_cast<double>(result[k]);
 }
 void ordering_bwd(KernelCtx&) {}
+
+}  // namespace
+
+std::vector<int> evaluate_ordering(BuiltinOrdering kind,
+                                   const std::vector<double>& values,
+                                   int position) {
+  switch (kind) {
+    case BuiltinOrdering::SortAsc:
+    case BuiltinOrdering::SortDesc: {
+      std::vector<int> integers(values.size());
+      for (size_t k = 0; k < values.size(); ++k)
+        integers[k] = static_cast<int>(std::llround(values[k]));
+      return kind == BuiltinOrdering::SortAsc
+                 ? stan::math::sort_asc(std::move(integers))
+                 : stan::math::sort_desc(std::move(integers));
+    }
+    case BuiltinOrdering::IndicesAsc:
+      return stan::math::sort_indices<true>(values);
+    case BuiltinOrdering::IndicesDesc:
+      return stan::math::sort_indices<false>(values);
+    case BuiltinOrdering::Rank:
+      return {stan::math::rank(values, position)};
+    case BuiltinOrdering::None:
+      break;
+  }
+  throw std::invalid_argument("descriptor is not an ordering function");
+}
+
+namespace {
 
 // Eigen's packet log, a ulp off libm on some arguments. The matching packet
 // exp is NOT taken: it puts kronecker_gp over its reference gate.

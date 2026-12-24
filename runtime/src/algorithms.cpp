@@ -5,14 +5,14 @@
 #include "pure_advi.hpp"
 #include "service_model.hpp"
 
-#include <stan/math/prim/fun/finite_diff_stepsize.hpp>
-#include <stan/math/prim/prob/std_normal_rng.hpp>
 #include <stan/services/error_codes.hpp>
 #include <stan/services/util/create_rng.hpp>
 #include <stan/services/util/experimental_message.hpp>
 
 #include <Eigen/Cholesky>
 #include <Eigen/LU>
+#include <boost/random/normal_distribution.hpp>
+#include <boost/random/variate_generator.hpp>
 
 #include <cmath>
 #include <iomanip>
@@ -33,6 +33,12 @@ bool refuse(AlgorithmResult& out, bool bad, const char* message) {
   return true;
 }
 
+double finite_diff_stepsize(double u) {
+  static const double cbrt_epsilon =
+      std::cbrt(std::numeric_limits<double>::epsilon());
+  return cbrt_epsilon * std::fmax(1.0, std::fabs(u));
+}
+
 void finite_diff_hessian_from_grad(const detail::ServiceModel& model,
                                    const Eigen::VectorXd& x, double& fx,
                                    Eigen::VectorXd& grad_fx,
@@ -48,7 +54,7 @@ void finite_diff_hessian_from_grad(const detail::ServiceModel& model,
 
   for (int i = 0; i < d; ++i) {
     Eigen::VectorXd x_temp(x);
-    epsilons[(size_t)i] = stan::math::finite_diff_stepsize(x(i));
+    epsilons[(size_t)i] = finite_diff_stepsize(x(i));
     x_temp(i) += epsilons[(size_t)i];
     model.value_and_grad(x_temp, tmp, g_plus[(size_t)i]);
   }
@@ -212,8 +218,11 @@ AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
           logger.info(refresh_msg);
           refresh_msg.str(std::string());
         }
-        for (int n = 0; n < num_unc; ++n)
-          z(n) = stan::math::std_normal_rng(rng);
+        for (int n = 0; n < num_unc; ++n) {
+          boost::variate_generator<stan::rng_t&, boost::normal_distribution<>>
+              norm_rng(rng, boost::normal_distribution<>(0.0, 1.0));
+          z(n) = norm_rng();
+        }
         unc_draw = theta_hat + inv_sqrt_neg_hessian * z;
         model.write_array(rng, unc_draw, draw_vec, true);
         const double log_p = cfg.calculate_lp

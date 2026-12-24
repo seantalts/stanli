@@ -12,8 +12,6 @@
 
 #include <stanli/mir.hpp>
 
-#include <Eigen/Dense>
-
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -145,10 +143,10 @@ std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
 std::vector<const StdlibDensity*> stdlib_densities();
 
 // ldlt_d(a): the diagonal D of Eigen's pivoted LDLT of the lower triangle
-// of a, the factorization that Stan Math's LDLT_factor and
-// check_pos_definite compute, in pivot order. Values only: a check reads it,
-// and it has no derivative. Both engines call this one function.
-Eigen::VectorXd stdlib_ldlt_d(const Eigen::MatrixXd& a);
+// of a (n x n column-major), the factorization that Stan Math's LDLT_factor
+// and check_pos_definite compute, in pivot order. Values only: a check reads
+// it, and it has no derivative. Both engines call this one function.
+void stdlib_ldlt_d(const double* data, int64_t n, double* out);
 
 }  // namespace stanli
 

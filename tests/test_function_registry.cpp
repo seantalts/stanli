@@ -133,10 +133,10 @@ static void check_builtin_layouts() {
 static void check_density_activity_guard() {
   using namespace stanli;
   DensitySpec spec;
-  spec.opcode = OP_LKJ_CORR_LPDF;
+  spec.opcode = OP_WIENER_LPDF;
   spec.arity = 2;
   spec.integer_args = 0;
-  spec.shape = DensityShape::FirstMatrixRows;
+  spec.shape = DensityShape::Plain;
   spec.activity_mask = 0x1;
   std::vector<DensityCallArgument> args(2);
   args[0].shape.container = FunctionContainerKind::Matrix;
@@ -187,9 +187,10 @@ static void check_density_integer_slots() {
   int planned = 0;
   for (const FunctionSpec& fs : function_specs()) {
     const DensitySpec* spec = fs.density();
-    if (spec == nullptr || spec->integer_args < 1 ||
+    if (spec == nullptr || spec->opcode == OP_COUNT_ ||
+        spec->integer_args < 1 ||
         spec->evaluation != DensityEvaluationPolicy::GraphKernel ||
-        spec->glm_layout || spec->shape == DensityShape::PoissonBinomial)
+        spec->glm_layout)
       continue;
     const int n_real = spec->arity - spec->integer_args;
     // Every real argument a scalar; the first a vector of 3; all vectors.
@@ -482,12 +483,6 @@ static void check_glm_singleton_vectors() {
              stan_error([&] {
                stan::math::neg_binomial_2_log_glm_lpmf(y3, x32, v1, v2, 1.0);
              }));
-  check_case(
-      "binomial_logit_glm vector[1] alpha",
-      plan_error("binomial_logit_glm_lpmf",
-                 {ints(y3, false), ints(y3, false), mat(3, 2), vec(1), vec(2)}),
-      stan_error(
-          [&] { stan::math::binomial_logit_glm_lpmf(y3, y3, x32, v1, v2); }));
 }
 
 // A density's size check must name the arguments, and report the message,

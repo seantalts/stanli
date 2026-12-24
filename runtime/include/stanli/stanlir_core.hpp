@@ -38,6 +38,13 @@ void strip_custom_vjps(Module& m, RegionId root);
 // Runs assert_module_valid(m, IrStage::Core, "lower_to_core") on exit.
 void lower_to_core(Module& m);
 
+// Out-of-line scalar evaluators (defined in stanlir_interp.cpp) so callers
+// such as parfor_loop.cpp can constant-fold High-stage scalar ops without
+// pulling stanlir_semantics.hpp / adjoint_rules.hpp / Stan Math headers.
+double eval_unary_value(UnaryOp op, uint32_t aux, double x);
+double eval_binary_value(BinaryOp op, double a, double b);
+double eval_contracted_fma(double a, double b, double c);
+
 }  // namespace ir
 }  // namespace stanli
 

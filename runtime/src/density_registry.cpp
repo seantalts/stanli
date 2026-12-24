@@ -891,8 +891,7 @@ DensityCallPlan density_call_plan(
     int64_t instances = rows;
     const bool row_design = (spec.opcode == OP_POISSON_LOG_GLM_LPMF ||
                              spec.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF ||
-                             spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF ||
-                             spec.opcode == OP_BINOMIAL_LOGIT_GLM_LPMF) &&
+                             spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF) &&
                             real_shapes[spec.glm_matrix_arg].container ==
                                 FunctionContainerKind::RowVector;
     if (row_design) {
@@ -946,9 +945,8 @@ DensityCallPlan density_call_plan(
             ? "bernoulli_logit_glm_lpmf"
         : spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
             ? "neg_binomial_2_log_glm_lpmf"
-        : spec.opcode == OP_BINOMIAL_LOGIT_GLM_LPMF ? "binomial_logit_glm_lpmf"
-        : spec.opcode == OP_NORMAL_ID_GLM_LPDF      ? "normal_id_glm_lpdf"
-                                                    : nullptr;
+        : spec.opcode == OP_NORMAL_ID_GLM_LPDF ? "normal_id_glm_lpdf"
+                                               : nullptr;
     if (glm_function != nullptr) {
       const size_t alpha = spec.glm_matrix_arg + 1u;
       int64_t expected = instances;
@@ -958,16 +956,6 @@ DensityCallPlan density_call_plan(
         expected = real_shapes[0].container == FunctionContainerKind::Scalar
                        ? 1
                        : real_shapes[0].storage_size;
-      // binomial_logit_glm takes the instance count from all of n, N, x
-      // and alpha.
-      if (spec.opcode == OP_BINOMIAL_LOGIT_GLM_LPMF) {
-        expected = rows;
-        for (size_t k = 0; k < 2; ++k)
-          expected = std::max(
-              expected, static_cast<int64_t>(arguments[k].integers.size()));
-        if (real_shapes[alpha].container != FunctionContainerKind::Scalar)
-          expected = std::max(expected, real_shapes[alpha].storage_size);
-      }
       // Stan Math checks y, beta, sigma or phi, then alpha. The kernel
       // checks beta.
       if (spec.opcode == OP_NORMAL_ID_GLM_LPDF) {
@@ -992,35 +980,6 @@ DensityCallPlan density_call_plan(
                       glm_flags);
   }
 
-  if (spec.shape == DensityShape::PoissonBinomial) {
-    const auto& theta = arguments[1].shape;
-    const auto leaf = function_leaf(theta);
-    const bool real_array = theta.container == FunctionContainerKind::Array &&
-                            leaf == FunctionContainerKind::Scalar &&
-                            theta.array_depth == 1;
-    if (!real_array && ((leaf != FunctionContainerKind::Vector &&
-                         leaf != FunctionContainerKind::RowVector) ||
-                        theta.array_depth != 0))
-      throw std::invalid_argument(
-          "poisson_binomial expects vector, row_vector or array[] real");
-    if (arguments[0].shape.array_depth > 1 || !arguments[0].data_only)
-      throw std::invalid_argument(
-          "poisson_binomial expects data int or array[] int");
-    const int width = as_int_extent(theta.storage_size);
-    // Math indexes y[0] even for an empty outcome array. Reject before its
-    // unchecked scalar_seq_view access; empty probability vectors are valid.
-    if (arguments[0].integers.empty())
-      throw std::invalid_argument(
-          "poisson_binomial requires nonempty outcomes");
-    plan.integer_slots.clear();
-    plan.idata = {width, arguments[0].scalar ? 1 : 0};
-    plan.idata.insert(plan.idata.end(), arguments[0].integers.begin(),
-                      arguments[0].integers.end());
-    plan.variant = PoissonBinomialMode{spec.poisson_binomial,
-                                       plan.activity_mask != 0, propto}
-                       .byte();
-    return plan;
-  }
   if (spec.shape == DensityShape::Categorical) {
     const FunctionArgumentShape& outcome = arguments[0].shape;
     const FunctionArgumentShape& probabilities = arguments[1].shape;
@@ -1052,19 +1011,8 @@ DensityCallPlan density_call_plan(
     plan.variant = DensityMode{active, false, propto}.byte();
   }
 
-  if (spec.shape == DensityShape::FirstMatrixRows ||
-      spec.shape == DensityShape::FirstMatrixDimensions)
-    plan.integer_slots.clear();
-  if (spec.shape == DensityShape::FirstMatrixRows) {
-    const auto [rows, cols] = matrix_dimensions(0);
-    plan.idata = {as_int_extent(rows), as_int_extent(cols)};
-  } else if (spec.shape == DensityShape::FirstMatrixDimensions) {
-    const auto [rows, cols] = matrix_dimensions(0);
-    const auto [s_rows, s_cols] = matrix_dimensions(1);
-    plan.idata = {as_int_extent(rows), as_int_extent(cols),
-                  as_int_extent(s_rows), as_int_extent(s_cols)};
-  } else if (spec.shape == DensityShape::LastMatrixRowsAndRepetitions ||
-             spec.shape == DensityShape::VectorizedVectors) {
+  if (spec.shape == DensityShape::LastMatrixRowsAndRepetitions ||
+      spec.shape == DensityShape::VectorizedVectors) {
     const VectorizedDensityLayout layout =
         vectorized_density_layout(spec, real_shapes);
     plan.empty_result =

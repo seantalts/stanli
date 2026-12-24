@@ -88,6 +88,14 @@ class stanli_metric_opts(ctypes.Structure):
     """Mirrors stanli_metric_opts in stanli/capi.h."""
 
 
+class stanli_adapt_opts(ctypes.Structure):
+    """Mirrors stanli_adapt_opts in stanli/capi.h."""
+
+
+class stanli_model_threading_info(ctypes.Structure):
+    """Mirrors stanli_model_threading_info in stanli/capi.h."""
+
+
 class stanli_optimize_opts(ctypes.Structure):
     """Mirrors stanli_optimize_opts in stanli/capi.h."""
 
@@ -125,6 +133,11 @@ stanli_sample_poll_cb = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
 stanli_sample_progress_cb = ctypes.CFUNCTYPE(
     None, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
     ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+)
+stanli_sample_draw_cb = ctypes.CFUNCTYPE(
+    None, ctypes.c_int32, ctypes.c_int64, ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+    ctypes.c_int64, ctypes.c_char_p, ctypes.c_void_p,
 )
 stanli_draw_cb = ctypes.CFUNCTYPE(
     None, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
@@ -220,6 +233,26 @@ stanli_metric_opts._fields_ = [
     ("adapt_metric", ctypes.c_int),
     ("adapted_step_size", ctypes.POINTER(ctypes.c_double)),
     ("adapted_inv_metric", ctypes.POINTER(ctypes.c_double)),
+]
+
+stanli_adapt_opts._fields_ = [
+    ("gamma", ctypes.c_double),
+    ("kappa", ctypes.c_double),
+    ("t0", ctypes.c_double),
+    ("init_buffer", ctypes.c_int),
+    ("term_buffer", ctypes.c_int),
+    ("window", ctypes.c_int),
+    ("stepsize_jitter", ctypes.c_double),
+]
+
+stanli_model_threading_info._fields_ = [
+    ("threads_per_chain", ctypes.c_int32),
+    ("threads_auto", ctypes.c_int32),
+    ("reduce_sum_count", ctypes.c_int64),
+    ("row_chunk_count", ctypes.c_int64),
+    ("parfor_count", ctypes.c_int64),
+    ("stan_num_threads_pinned", ctypes.c_int32),
+    ("reduce_sum_notice", ctypes.c_char_p),
 ]
 
 stanli_optimize_opts._fields_ = [
@@ -330,6 +363,8 @@ STRUCTS = {
     "stanli_sample_opts": stanli_sample_opts,
     "stanli_sample_report": stanli_sample_report,
     "stanli_metric_opts": stanli_metric_opts,
+    "stanli_adapt_opts": stanli_adapt_opts,
+    "stanli_model_threading_info": stanli_model_threading_info,
     "stanli_optimize_opts": stanli_optimize_opts,
     "stanli_pathfinder_init_opts": stanli_pathfinder_init_opts,
     "stanli_fixed_param_opts": stanli_fixed_param_opts,
@@ -554,6 +589,13 @@ PROTOTYPES = {
     "stanli_thread_safe": (ctypes.c_int, []),
     "stanli_accelerated_kernels": (ctypes.c_int, []),
     "stanli_metric_opts_init": (None, [ctypes.POINTER(stanli_metric_opts)]),
+    "stanli_adapt_opts_init": (None, [ctypes.POINTER(stanli_adapt_opts)]),
+    "stanli_adapt_opts_check": (ctypes.c_int, [
+        ctypes.POINTER(stanli_adapt_opts), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_model_get_threading_info": (None, [
+        ctypes.c_void_p, ctypes.POINTER(stanli_model_threading_info),
+    ]),
     "stanli_sample_check": (ctypes.c_int, [
         ctypes.POINTER(stanli_sample_opts), ctypes.POINTER(stanli_metric_opts),
         ctypes.c_char_p, ctypes.c_size_t,
@@ -566,6 +608,17 @@ PROTOTYPES = {
         ctypes.c_void_p, stanli_sample_poll_cb, ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(stanli_sample_report),
         ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_sample_multi_stream": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.POINTER(stanli_sample_opts),
+        ctypes.POINTER(stanli_metric_opts), ctypes.POINTER(stanli_adapt_opts),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), stanli_sample_draw_cb,
+        ctypes.c_void_p, stanli_sample_progress_cb, ctypes.c_void_p,
+        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(stanli_sample_report), ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_resume_size": (ctypes.c_size_t, [ctypes.c_void_p]),
     "stanli_sampler_column_name": (ctypes.c_char_p, [ctypes.c_int]),

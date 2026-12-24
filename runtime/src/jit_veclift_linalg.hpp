@@ -41,7 +41,7 @@
 
 #include "jit_veclift.hpp"
 
-#include <stan/math/prim/fun/Eigen.hpp>
+#include <Eigen/Core>
 
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>

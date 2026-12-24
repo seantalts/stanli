@@ -9,6 +9,7 @@
 #include <stanli/short_lse.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
+#include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -182,6 +183,18 @@ double table_value(uint32_t opcode, double x) {
   }
   throw std::logic_error("StanLIR: opcode " + std::to_string(opcode) +
                          " is not a scalar unary table row");
+}
+
+double eval_unary_value(UnaryOp op, uint32_t aux, double x) {
+  return unary_value(op, aux, x);
+}
+
+double eval_binary_value(BinaryOp op, double a, double b) {
+  return binary_value(op, a, b);
+}
+
+double eval_contracted_fma(double a, double b, double c) {
+  return contracted_fma(a, b, c);
 }
 
 STANLI_ALIGN_FUNCTION_64 void dot_pullback(double* __restrict c,

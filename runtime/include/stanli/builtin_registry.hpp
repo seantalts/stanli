@@ -139,8 +139,6 @@ enum class BuiltinMatrixOp : uint8_t {
   QrThinQ,
   QrThinR,
   MatrixPower,
-  TraceQuadForm,
-  TraceGenQuadForm,
   MatrixExpMultiply,
   ScaleMatrixExpMultiply,
   TraceDot,
@@ -389,9 +387,6 @@ struct ConstructorValue {
 ConstructorValue evaluate_constructor_builtin(
     const BuiltinSpec& spec, const std::vector<double>& arguments);
 
-std::vector<int> evaluate_ordering_builtin(const BuiltinSpec& spec,
-                                           const std::vector<double>& values,
-                                           int position = 0);
 std::vector<int> evaluate_ordering(BuiltinOrdering kind,
                                    const std::vector<double>& values,
                                    int position = 0);

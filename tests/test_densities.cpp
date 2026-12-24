@@ -1133,14 +1133,6 @@ static void check_density_modes() {
       all_integer = all_integer && (int)m.density == d && m.propto == p;
     }
   expect_true("all-integer mode round trips", all_integer);
-  bool poisson_binomial = true;
-  for (int k = 0; k < 4; ++k)
-    for (bool a : {false, true}) {
-      const PoissonBinomialMode m = PoissonBinomialMode::of(
-          PoissonBinomialMode{(PoissonBinomialKind)k, a}.byte());
-      poisson_binomial = poisson_binomial && (int)m.kind == k && m.active == a;
-    }
-  expect_true("poisson_binomial mode round trips", poisson_binomial);
 
   // A lone propto bit drops every term of a data-only normal; a lone
   // elementwise bit writes each element's full lp with no partials.
