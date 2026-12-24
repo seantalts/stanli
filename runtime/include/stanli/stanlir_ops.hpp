@@ -68,6 +68,9 @@ enum BlockOpFlags : uint8_t {
   // through out-of-line jit_*_pullback per lane (keeps simple rules fast in
   // block loops without claiming JIT inline emission).
   kBlockFastPb = 1u << 3,
+  // Heavy transcendental op whose presence justifies data-guard loop
+  // partitioning when unique to one branch arm.
+  kBlockHeavy = 1u << 4,
 };
 
 inline constexpr int64_t kFoldMinTerms = 256;
@@ -151,9 +154,9 @@ struct OpTraits {
 // X(name, id, reads, has_pullback, overwrites, block_flags)
 #define STANLI_IR_UNARY_OPS(X)                                                                           \
   X(Neg,      0,  0,                 true,  true,  kBlockInline | kBlockInlinePb)                        \
-  X(Exp,      1,  kReadsY,           true,  true,  kBlockInlinePb)                                       \
-  X(Log,      2,  kReadsA,           true,  true,  kBlockInlinePb)                                       \
-  X(Log1p,    3,  kReadsA,           true,  true,  kBlockMayThrowLane | kBlockFastPb)                    \
+  X(Exp,      1,  kReadsY,           true,  true,  kBlockInlinePb | kBlockHeavy)                         \
+  X(Log,      2,  kReadsA,           true,  true,  kBlockInlinePb | kBlockHeavy)                         \
+  X(Log1p,    3,  kReadsA,           true,  true,  kBlockMayThrowLane | kBlockFastPb | kBlockHeavy)      \
   X(Expm1,    4,  kReadsA | kReadsY, true,  true,  kBlockNoFlags)                                        \
   X(Sin,      5,  kReadsA,           true,  true,  kBlockNoFlags)                                        \
   X(Cos,      6,  kReadsA,           true,  true,  kBlockNoFlags)                                        \
@@ -167,23 +170,23 @@ struct OpTraits {
   X(Atan,     14, kReadsA,           true,  true,  kBlockNoFlags)                                        \
   X(Asin,     15, kReadsA,           true,  true,  kBlockNoFlags)                                        \
   X(Acos,     16, kReadsA,           true,  true,  kBlockNoFlags)                                        \
-  X(Lgamma,   17, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Lgamma,   17, kReadsA,           true,  true,  kBlockHeavy)                                          \
   X(Erf,      18, kReadsA,           true,  true,  kBlockNoFlags)                                        \
-  X(Erfc,     19, kReadsA,           true,  true,  kBlockNoFlags)                                        \
+  X(Erfc,     19, kReadsA,           true,  true,  kBlockHeavy)                                          \
   X(Floor,    20, 0,                 false, false, kBlockInline)                                         \
   X(Ceil,     21, 0,                 false, false, kBlockInline)                                         \
   X(Trunc,    22, 0,                 false, false, kBlockInline)                                         \
   X(Round,    23, 0,                 false, false, kBlockInline)                                         \
   X(Inv,      24, kReadsA,           true,  true,  kBlockInline | kBlockFastPb)                          \
-  X(InvLogit, 25, kReadsA | kReadsY, true,  true,  kBlockNoFlags)                                        \
+  X(InvLogit, 25, kReadsA | kReadsY, true,  true,  kBlockHeavy)                                          \
   X(Logit,    26, kReadsA,           true,  true,  kBlockNoFlags)                                        \
   X(INeg,     27, 0,                 false, false, kBlockNoFlags)                                        \
   X(Not,      28, 0,                 false, false, kBlockInline)                                         \
-  X(Log1m,    29, kReadsA,           true,  true,  kBlockInlinePb | kBlockMayThrowLane)                  \
+  X(Log1m,    29, kReadsA,           true,  true,  kBlockInlinePb | kBlockMayThrowLane | kBlockHeavy)    \
   X(IAbs,     30, 0,                 false, false, kBlockNoFlags)                                        \
   X(Table,    31, kReadsA | kReadsY, true,  true,  kBlockMayThrowLane)                                   \
-  X(Digamma,  32, kReadsA,           true,  true,  kBlockNoFlags)                                        \
-  X(Log1pExp, 33, kReadsA,           true,  true,  kBlockNoFlags)
+  X(Digamma,  32, kReadsA,           true,  true,  kBlockHeavy)                                          \
+  X(Log1pExp, 33, kReadsA,           true,  true,  kBlockHeavy)
 
 // X(name, id, reads, has_pullback, overwrites, block_flags)
 #define STANLI_IR_BINARY_OPS(X)                                                                          \
@@ -191,7 +194,7 @@ struct OpTraits {
   X(Sub,         1,  0,                           true,  true,  kBlockInline | kBlockInlinePb)           \
   X(Mul,         2,  kReadsA | kReadsB,           true,  true,  kBlockInline | kBlockInlinePb)           \
   X(Div,         3,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockInline | kBlockInlinePb)           \
-  X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockNoFlags)                           \
+  X(Pow,         4,  kReadsA | kReadsB | kReadsY, true,  true,  kBlockHeavy)                             \
   X(Fmax,        5,  kReadsA | kReadsB,           true,  false, kBlockInline | kBlockInlinePb)           \
   X(Fmin,        6,  kReadsA | kReadsB,           true,  false, kBlockInline | kBlockInlinePb)           \
   X(Atan2,       7,  kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
@@ -207,7 +210,7 @@ struct OpTraits {
   X(LogSumExp,   17, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
   X(LogDiffExp,  18, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
   X(MultiplyLog, 19, kReadsA | kReadsB,           true,  true,  kBlockNoFlags)                           \
-  X(Lbeta,       20, kReadsA | kReadsB,           true,  true,  kBlockMayThrowLane)
+  X(Lbeta,       20, kReadsA | kReadsB,           true,  true,  kBlockMayThrowLane | kBlockHeavy)
 
 // X(name, id, reads)
 #define STANLI_IR_TERNARY_OPS(X)            \
@@ -405,6 +408,10 @@ inline constexpr uint8_t unary_block_flags(UnaryOp op) {
   return kBlockMayThrowLane;
 }
 
+inline constexpr bool unary_is_heavy(UnaryOp op) {
+  return (unary_block_flags(op) & kBlockHeavy) != 0;
+}
+
 inline constexpr uint8_t binary_reads(BinaryOp op) {
   switch (op) {
 #define STANLI_BINARY_READS(name, id, reads, pb, ow, bf) \
@@ -442,6 +449,10 @@ inline constexpr uint8_t binary_block_flags(BinaryOp op) {
       return kBlockMayThrowLane;
   }
   return kBlockMayThrowLane;
+}
+
+inline constexpr bool binary_is_heavy(BinaryOp op) {
+  return (binary_block_flags(op) & kBlockHeavy) != 0;
 }
 
 inline constexpr uint8_t ternary_reads(TernaryOp op) {

@@ -17118,6 +17118,52 @@ void test_unified_loop_data_eval() {
                 rb_bud.record_eval_ops >= 20);
     expect_count("unified Recorder rollback releases record_table_bytes",
                  (int)rb_bud.record_table_bytes, 0);
+
+    // Decoupled trip-slice/gather pass runs independently of Recorder via
+    // StagedLoopEvalOptions::slice_and_gather and stand-alone entry point.
+    const std::vector<double> idx_data{0.0, 1.0, 2.0, 3.0};
+    Prog p_sg = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(4));
+          const ValueId g1 = b.gather(x, b.constant_ivec({3, 2, 1, 0}));
+          const ValueId g2 = b.gather(g1, b.constant_ivec({3, 2, 1, 0}));
+          b.target_add(b.reduce(ReduceOp::Sum, g2));
+        },
+        idx_data);
+    PassStats sg_st;
+    pass_detail::PrepEvalBudget sg_bud;
+    pass_detail::StagedLoopEvalOptions sg_opt;
+    sg_opt.slice_and_gather = true;
+    const auto sg_res = pass_detail::run_staged_loop_partial_eval(
+        p_sg.m, p_sg.fn, opt, sg_opt, &sg_bud, &sg_st);
+    expect_true("standalone slice_and_gather fuses const gather chain",
+                sg_res.slice_and_gather_rewrites > 0);
+    // A pure copy/permutation loop collapses to a Gather standalone without
+    // Recorder.
+    Prog p_sl = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(4));
+          const ValueId d = b.data(Type::vec(4), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 3), {b.constant_vec({0.0, 0.0, 0.0, 0.0})},
+              [&](ValueId i, const std::vector<ValueId>& c) {
+                const ValueId j = b.cast(CastOp::ToI32, b.extract(d, {i}));
+                const ValueId v = b.extract(th, {j});
+                return std::vector<ValueId>{b.insert(c[0], {i}, v)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        idx_data);
+    expect_true("pass_hoist_trip_slices_and_gathers runs standalone",
+                pass_hoist_trip_slices_and_gathers(p_sl.m, p_sl.fn, opt) > 0);
+    expect_true("unary_is_heavy metadata marks transcendentals",
+                unary_is_heavy(UnaryOp::Exp) && unary_is_heavy(UnaryOp::Log) &&
+                    !unary_is_heavy(UnaryOp::Neg) &&
+                    !unary_is_heavy(UnaryOp::Sqrt));
+    expect_true(
+        "binary_is_heavy metadata marks transcendentals",
+        binary_is_heavy(BinaryOp::Pow) && binary_is_heavy(BinaryOp::Lbeta) &&
+            !binary_is_heavy(BinaryOp::Add) && !binary_is_heavy(BinaryOp::Mul));
   }
 }
 
