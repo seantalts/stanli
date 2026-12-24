@@ -18537,6 +18537,38 @@ model { y ~ beta_binomial(N, alpha, beta); }
                     std::to_string(n_lchoose) + ")",
                 n_lchoose == 0);
   }
+  // Unchecked user-defined @vectorize densities must preserve domain checks
+  // on lchoose even under propto=true (y ~ d(mu)).
+  {
+    const char* const udf = R"(
+functions {
+  @vectorize real d_lpdf(real y, real mu) {
+    return -square(mu) + lchoose(y, 2.0);
+  }
+}
+data { vector[2] y; }
+parameters { real mu; }
+model { y ~ d(mu); }
+)";
+    const StancResult sr =
+        embedded_stanc_compile(udf, "udf_lchoose_domain.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_domain: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm =
+        compile_model(*sr.mir, DataMap::from_json(R"({"y":[-5,-5]})"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 0.04;
+    double g = 0.0;
+    bool threw_domain = false;
+    try {
+      (void)ex.gradient(&g);
+    } catch (const std::domain_error& e) {
+      threw_domain = std::string(e.what()).find("binomial_coefficient_log") !=
+                     std::string::npos;
+    }
+    expect_true(
+        "udf_lchoose_domain: preserves binomial_coefficient_log domain check",
+        threw_domain);
+  }
 }
 #endif
 
