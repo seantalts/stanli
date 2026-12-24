@@ -123,7 +123,7 @@ differences in ULP are `ms` (50,581 ULP, 1.4e-12 relative), `ode_one_comp_mm`
 (41,984 ULP, 1.0e-13), `probit_multi_good` (4,096) and `mr_ss` (1,457). The
 others are 76 ULP or less.
 
-All 23 models replay in full (`KNOWN_GAPS` in `tools/verify_refs.py` is empty).
+All 23 models replay in full.
 At `ode_one_comp_mm`'s third point the
 `write_array` rows differ by 1.8e-9 relative (the ODE output of the two
 engines), above the replay gate, so that point has no recorded row either.

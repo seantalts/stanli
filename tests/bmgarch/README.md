@@ -50,4 +50,4 @@ as for the other imported collections (see
 match within the 1e-9 gate at every point, in default and fast mode; the
 largest distance is 70 ULP.
 
-Both models replay in full (`KNOWN_GAPS` in `tools/verify_refs.py` is empty).
+Both models replay in full.

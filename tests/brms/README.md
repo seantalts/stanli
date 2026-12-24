@@ -217,7 +217,7 @@ is 1. stan-math's reverse-mode `pow` sends a data exponent of 1, -1, -2
 or -0.5 to the base itself, `inv`, `inv_square` or `inv_sqrt` before it
 reaches its zero-base guard, so those four carry a partial the guard
 drops. Both points were quarantined with the CmdStan values that settled
-them; both match now and `QUARANTINED` is empty.
+them; both match now.
 
 `brms_invgaussian` is undefined at all three points. Its link is
 `inv_sqrt(mu)` over a centred linear predictor, which takes both signs

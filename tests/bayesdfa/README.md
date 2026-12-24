@@ -48,4 +48,4 @@ as for the other imported collections (see
 `bayesdfa_dfa` matches within the 1e-9 gate at every point, in default and fast
 mode; the largest distance is 2,949 ULP (2.1e-14 relative).
 
-`bayesdfa_dfa_gp` replays in full (`KNOWN_GAPS` in `tools/verify_refs.py` is empty).
+`bayesdfa_dfa_gp` replays in full.

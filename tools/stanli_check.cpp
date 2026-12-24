@@ -141,14 +141,6 @@ static Json failure(const char* stage, const std::exception& e) {
 // MSVC's printf writes NaN as -nan(ind), which no reader parses.
 static void print_real(double x) { std::printf(" %s", format_real(x).c_str()); }
 
-static void print_sweep_point(int k, double lp,
-                              const std::vector<double>& grad) {
-  std::printf("SWEEP_POINT %d", k);
-  print_real(lp);
-  for (double g : grad) print_real(g);
-  std::printf("\n");
-}
-
 static std::string read_mir(const std::string& path) {
   std::ifstream file(path, std::ios::binary);
   if (!file) throw std::runtime_error("cannot open MIR file " + path);
@@ -189,7 +181,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: stanli_check model.stan data.json "
                  "[--stanli-compile PATH | --mir PATH]\n"
-                 "       [--point N | --points N,N,...] [--sweep K] "
+                 "       [--point N | --points N,N,...] "
                  "[--columns] [--passes SPEC]\n"
                  "       [--paths] [--cross [--cross-one lp|grad|wa] "
                  "[--draw-variant N] [--cross-points N] [--cross-rel-tol T]\n"
@@ -204,7 +196,6 @@ int main(int argc, char** argv) {
   std::string mir_path;
   int variant = 0;
   std::vector<int> points;
-  int sweep = 0;
   bool columns_only = false;
   bool wa_values = false;
   bool paths_only = false;
@@ -275,9 +266,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "stanli_check: bad --points list\n");
         return 2;
       }
-    } else if (a == "--sweep" && i + 1 < argc)
-      sweep = std::atoi(argv[++i]);
-    else {
+    } else {
       std::fprintf(stderr, "stanli_check: unknown option '%s'\n", a.c_str());
       return 2;
     }
@@ -436,7 +425,6 @@ int main(int argc, char** argv) {
     status.write({{"record", "compile"},
                   {"ok", true},
                   {"has_propto", cm.has_propto},
-                  {"interpreter_fallbacks", Json::array()},
                   {"write_array", wa}});
   }
 
@@ -580,27 +568,6 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "write_array graph threw: %s\n", we.what());
           wa_failed(we);
         }
-      }
-      if (sweep > 0) {
-        int evaluated = 0;
-        for (int k = 1; k <= sweep; ++k) {
-          for (int64_t i = 0; i < n; ++i)
-            ex.params_data()[i] = eval_point(i, variant) +
-                                  0.6 * std::sin(1.9 * k + 2.3 * i + 0.4) +
-                                  0.2 * (k - sweep / 2);
-          try {
-            std::fill(grad.begin(), grad.end(), 0.0);
-            print_sweep_point(k, ex.gradient(grad.data()), grad);
-            ++evaluated;
-          } catch (const std::exception&) {
-          }
-        }
-        std::fprintf(stderr, "SWEEP %d points, %d evaluated\n", sweep,
-                     evaluated);
-        for (int64_t i = 0; i < n; ++i)
-          ex.params_data()[i] = eval_point(i, variant);
-        std::fill(grad.begin(), grad.end(), 0.0);
-        print_sweep_point(0, ex.gradient(grad.data()), grad);
       }
       Json::Array lp_grad;
       lp_grad.reserve(static_cast<size_t>(n) + 1);

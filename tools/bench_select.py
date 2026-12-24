@@ -140,23 +140,17 @@ def run(argv, timeout):
 
 
 def resolve_compiler(embed_dir):
-    embed_dir = pathlib.Path(embed_dir)
-    cli = embed_dir / "stanli-compile"
-    if cli.exists():
-        return cli, ["--model-only"]
-    probe = embed_dir / "stanli-vectorize-probe"
-    if probe.exists():
-        return probe, ["--vectorize-loops", "on"]
-    return cli, ["--model-only"]
+    return pathlib.Path(embed_dir) / "stanli-compile", ["--model-only"]
 
 
 def arm_tools(build):
+    import sys
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    import toolchain
     build = build.absolute()
     cache = (build / "CMakeCache.txt").read_text()
     source = pathlib.Path(re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$", cache, re.M).group(1))
-    embed = subprocess.check_output(
-        ["bash", "-c", "source tools/stanc_embed/provenance.sh && stanc_embed_dir"],
-        cwd=source, text=True).strip()
+    embed = toolchain.embed_dir(source, strict=True)
     compiler, compiler_args = resolve_compiler(embed)
     tools = dict(build=build, source=source, compiler=compiler,
                  compiler_args=compiler_args,

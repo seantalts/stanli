@@ -79,6 +79,39 @@ class EmbedDirTests(unittest.TestCase):
         self.assertEqual(toolchain.stanli_compile(),
                          pathlib.Path(out) / "stanli-compile")
 
+    def test_resolve_stanli_compile_precedence_and_pin_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            embed = root / "embed"
+            embed.mkdir()
+            embed_cli = embed / "stanli-compile"
+            deps_dir = root / "deps" / "stanc3"
+            deps_dir.mkdir(parents=True)
+            deps_cli = deps_dir / "stanli-compile"
+            deps_stanc = deps_dir / "stanc"
+            with mock.patch.object(toolchain, "embed_dir", return_value=embed), \
+                 mock.patch.dict("os.environ", {}, clear=True):
+                self.assertEqual(
+                    toolchain.resolve_stanli_compile(root, allow_fallback=False),
+                    embed_cli)
+                deps_stanc.write_text("")
+                self.assertEqual(
+                    toolchain.resolve_stanli_compile(root), deps_stanc)
+                deps_cli.write_text("")
+                self.assertEqual(
+                    toolchain.resolve_stanli_compile(root), deps_cli)
+                embed_cli.write_text("")
+                self.assertEqual(
+                    toolchain.resolve_stanli_compile(root), embed_cli)
+                with mock.patch.object(toolchain, "pins",
+                                       return_value={"STANC3_SRC_SHA": "abc"}):
+                    with self.assertRaisesRegex(RuntimeError, "built from no record"):
+                        toolchain.resolve_stanli_compile(root, verify_pin=True)
+                    (embed / "stanli-compile.stamp").write_text("stanc3_src_sha=abc\n")
+                    self.assertEqual(
+                        toolchain.resolve_stanli_compile(root, verify_pin=True),
+                        embed_cli)
+
 
 class UpstreamAgreementTests(unittest.TestCase):
     def setUp(self):

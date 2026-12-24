@@ -193,7 +193,7 @@ async function main(o) {
     if (!m) return compileFailed("model", M.UTF8ToString(errPtr));
 
     const nWa = Number(M._stanli_wa_n_columns(m));
-    status({ record: "compile", ok: true, interpreter_fallbacks: [],
+    status({ record: "compile", ok: true,
              write_array: nWa > 0
                  ? { section: "graph", columns: nWa, truncated: null }
                  : { section: "none" } });

@@ -320,7 +320,7 @@ int main(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr,
                  "usage: execution_manifest model.mir data.json "
-                 "[--forbid-mir] [--execution-report] | --program "
+                 "[--execution-report] | --program "
                  "[--messages] [--adj-cells]\n");
     return 2;
   }
@@ -346,14 +346,12 @@ int main(int argc, char** argv) {
   stanli::CompileOptions options;
   for (int i = 3; i < argc; ++i) {
     const std::string flag = argv[i];
-    if (flag == "--forbid-mir") {
-      // Retained as a CLI no-op: StanLIR is the sole execution engine.
-    } else if (flag == "--execution-report") {
+    if (flag == "--execution-report") {
       options.execution_report = true;
     } else {
       std::fprintf(stderr,
-                   "execution_manifest accepts only --forbid-mir and "
-                   "--execution-report, or --program alone\n");
+                   "execution_manifest accepts only --execution-report, "
+                   "or --program alone\n");
       return 2;
     }
   }

@@ -1181,14 +1181,9 @@ GCC. A CmdStan gradient can differ by hundreds of ULP between platforms and
 compilers. The replay chooses the recording from the platform and compiler of
 the binary that it tests. It chooses before it evaluates anything.
 
-`tools/verify_refs.py` has three lists that can excuse a failure:
-
-- `KNOWN_GAPS`, for a model that stanli refuses
-- `QUARANTINED`, for a point with an open bug
-- `CORPUS_INTERPRETED`, for a model that runs through the interpreter
-
-All three are empty today. If a listed model starts to pass, the run fails
-until someone deletes the entry.
+Every model and every point in `POINTS` must have a recorded CmdStan
+reference and execute on StanLIR; missing references fail loudly with
+`REFERENCE_INCOMPLETE`.
 
 ### Unit tests
 

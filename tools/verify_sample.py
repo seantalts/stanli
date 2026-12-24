@@ -246,7 +246,7 @@ def compare(ref, got):
         # One side nonfinite where the other is not. There is no gate
         # above infinity, so the point is recorded with no deviation at
         # all and verify_refs holds it to the clean threshold, where it
-        # fails until it is fixed or written into QUARANTINED by hand.
+        # fails until it is fixed.
         finite_ulp = worst_ulp if math.isfinite(worst_ulp) else None
         return ("MISMATCH", None, finite_ulp, len(rv))
     return ("VERIFIED" if worst < 1e-10 else "MISMATCH", worst, worst_ulp,

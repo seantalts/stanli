@@ -11,6 +11,7 @@ import ast
 import pathlib
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -33,7 +34,7 @@ def run_with(cpu, taskset):
                                   return_value=done) as run:
         got, status = check_jit_bits.run(
             "stanli_check", Case(), "d.json",
-            {"STANLI_JIT_FORCE": "1"}, "default", cpu)
+            {"STANLI_JIT_FORCE": "1"}, cpu)
     assert got is done
     assert status.compile is None
     (argv,), kwargs = run.call_args
@@ -73,6 +74,40 @@ class Pinning(unittest.TestCase):
         names = [k.arg for node in ast.walk(tree)
                  if isinstance(node, ast.Call) for k in node.keywords]
         self.assertNotIn("preexec_fn", names)
+
+
+class FixtureEligibility(unittest.TestCase):
+    def _write_fixture(self, root, name, stan, data=None):
+        mir = root / f"{name}.mir"
+        mir.write_text("{}")
+        if stan is not None:
+            (root / f"{name}.stan").write_text(stan)
+        if data is not None:
+            (root / f"{name}.json").write_text(data)
+        return mir
+
+    def test_classifies_json_data_free_comments_include_and_inline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self._write_fixture(root, "with_json", "data { int N; } model {}", '{"N": 1}')
+            self._write_fixture(root, "data_free", "parameters { real y; } model { y ~ std_normal(); }")
+            self._write_fixture(root, "empty_data", "data { // none\n /* still empty */ } model {}")
+            self._write_fixture(root, "has_include", '#include "data.stan"\ndata { int N; } model {}')
+            self._write_fixture(root, "inline_only", "data { int N; } parameters { real y; } model {}")
+            self._write_fixture(root, "empty_json_with_data", "data { int N; } model {}", "{}")
+            with mock.patch.object(check_jit_bits, "FIXTURES", root):
+                cases, skipped = check_jit_bits.fixture_cases()
+            self.assertEqual(skipped, 2)
+            self.assertEqual(sorted(cases), [
+                "fixtures/data_free",
+                "fixtures/empty_data",
+                "fixtures/has_include",
+                "fixtures/with_json",
+            ])
+            self.assertEqual(cases["fixtures/with_json"].data, root / "with_json.json")
+            self.assertEqual(cases["fixtures/data_free"].data, check_jit_bits.EMPTY_DATA)
+            self.assertEqual(cases["fixtures/empty_data"].data, check_jit_bits.EMPTY_DATA)
+            self.assertEqual(cases["fixtures/has_include"].data, check_jit_bits.EMPTY_DATA)
 
 
 if __name__ == "__main__":
