@@ -924,18 +924,55 @@ void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
   if (K <= 0) return;
   ScratchMark scratch(arena);
   double* L = scratch.arena()->alloc<double>(static_cast<size_t>(K * K));
+  bool all_finite = true;
   for (int64_t j = 0; j < K; ++j) {
     for (int64_t i = 0; i < j; ++i) L[i + j * K] = 0.0;
-    for (int64_t i = j; i < K; ++i) L[i + j * K] = y[i + j * K];
+    for (int64_t i = j; i < K; ++i) {
+      L[i + j * K] = y[i + j * K];
+      all_finite = all_finite && std::isfinite(L[i + j * K]);
+    }
   }
   dense_blas::potrf_lower_or_portable(K, L, K);
   double* G = scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   int64_t pos = 0;
   for (int64_t m = 0; m < K; ++m) {
-    for (int64_t j = 0; j < m; ++j) G[m + j * K] = 0.0 + seed[pos++];
-    G[m + m * K] = (0.0 + seed[pos++]) / L[m + m * K];
+    for (int64_t j = 0; j < m; ++j) {
+      const double g = 0.0 + seed[pos++];
+      G[m + j * K] = g;
+      all_finite = all_finite && std::isfinite(g);
+    }
+    const double d = L[m + m * K];
+    const double g = (0.0 + seed[pos++]) / d;
+    G[m + m * K] = g;
+    all_finite = all_finite && std::isfinite(d) && d > 0.0 && std::isfinite(g);
   }
-  chol_bwd_lower(L, G, K, y_adj, scratch.arena());
+  if (all_finite) {
+    chol_bwd_lower(L, G, K, y_adj, scratch.arena());
+    return;
+  }
+  // Preserve exact non-finite / bad-diagonal seed handling without blocked
+  // matrix products turning 0 * inf into NaN.
+  double* adjY =
+      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
+  for (int64_t i = K - 1; i >= 0; --i) {
+    for (int64_t j = i; j >= 0; --j) {
+      const double g = G[i + j * K];
+      if (g == 0.0) continue;
+      double a_ij;
+      if (i == j) {
+        a_ij = 0.5 * g / L[i + j * K];
+      } else {
+        a_ij = g / L[j + j * K];
+        G[j + j * K] -= g * L[i + j * K] / L[j + j * K];
+      }
+      adjY[i + j * K] = a_ij;
+      for (int64_t k = j - 1; k >= 0; --k) {
+        G[i + k * K] -= a_ij * L[j + k * K];
+        G[j + k * K] -= a_ij * L[i + k * K];
+      }
+    }
+  }
+  for (int64_t i = 0; i < K * K; ++i) y_adj[i] += adjY[i];
 }
 
 void corr_matrix_free_bwd(const double* y, const double* seed, int64_t K,

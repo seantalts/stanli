@@ -893,6 +893,13 @@ void run_free_suite() {
     if (!con.threw && f.out_leaf() > 0)
       check_free_fd(f, con.out, draw_seed(rng, (size_t)f.out_leaf(), false));
   }
+  // R2 P2 regression: cov_matrix_free on I_2 with output seed [+inf, 0, 0]
+  // must preserve [+inf, 0, 0, 0] instead of introducing 0 * inf NaNs.
+  {
+    const Free f = make_free(make_constrain(K::CovMatrix, false, 2, 0));
+    check_free_case(f, 1, {1.0, 0.0, 0.0, 1.0}, {kInf, 0.0, 0.0},
+                    {0.0, 0.0, 0.0, 0.0}, "cov I_2 +inf seed");
+  }
 }
 
 }  // namespace
