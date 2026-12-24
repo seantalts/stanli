@@ -1115,7 +1115,9 @@ class ReverseAd {
   void mark_reads(OpId oi);
   bool immutable_table(ValueId x) const;
   bool remat_op(OpId oi) const;
+  bool remat_alu_op(OpId oi) const;
   bool plan_remat();
+  void plan_remat_alu();
   bool has_reverse(OpId oi) const;
   void plan_fused_loops();
   // Whether a loop's forward may add to the cell of v, an active value
@@ -2586,6 +2588,120 @@ bool ReverseAd::plan_remat() {
   return any;
 }
 
+// Pure, non-throwing ALU op eligible for cost-bounded tape rematerialization
+// when all closure operands are already saved, rematerialized, or outer.
+bool ReverseAd::remat_alu_op(OpId oi) const {
+  const Op op = m_.op(oi);
+  if (op.n_out != 1 || op.n_regions != 0 || (op.flags & (kEffect | kMayThrow)))
+    return false;
+  switch (op.kind) {
+    case OpKind::Const:
+      return true;
+    case OpKind::Unary:
+      switch ((UnaryOp)op.sub) {
+        case UnaryOp::Neg:
+        case UnaryOp::Fabs:
+        case UnaryOp::Square:
+        case UnaryOp::Not:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Binary:
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::Add:
+        case BinaryOp::Sub:
+        case BinaryOp::Mul:
+        case BinaryOp::IAdd:
+        case BinaryOp::ISub:
+        case BinaryOp::IMul:
+        case BinaryOp::Fmax:
+        case BinaryOp::Fmin:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Ternary:
+      return (TernaryOp)op.sub == TernaryOp::Fma;
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+      return true;
+    case OpKind::Cast:
+      return (CastOp)op.sub == CastOp::ToF64 || (CastOp)op.sub == CastOp::ToI1;
+    default:
+      return false;
+  }
+}
+
+// Recomputes needed values inside tape-repeated regions via a small closure
+// (<= 4 pure ALU ops, each output <= saved word count) whose leaves are
+// already saved, already rematerialized, or defined outside every repeated
+// loop. Never adds a new TapePushF64 word. Runs after plan_remat()/save_old_
+// so needed_ is maximal, and applies identically to joint FwdBwd, split
+// Fwd/Bwd, and While-bearing regions.
+void ReverseAd::plan_remat_alu() {
+  constexpr size_t kMaxRematClosure = 4;
+  // Also skip if a needed value is overwritten in place (save_old_ owns it).
+  auto is_overwritten = [&](ValueId v) {
+    return v.v < overwriter_.size() && overwriter_[v.v].valid();
+  };
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (OpId oi : info_.ops) {
+      const Op op = m_.op(oi);
+      if (op.n_out != 1) continue;
+      const ValueId y = m_.out(op);
+      const RegionId r = info_.op_region[oi.v];
+      if (!needed_[y.v] || remat_[y.v] || !tape_repeated_[r.v] ||
+          is_overwritten(y) || !remat_alu_op(oi))
+        continue;
+      const int64_t saved_words = m_.type(y).size();
+      if (saved_words <= 0) continue;
+
+      std::vector<OpId> closure;
+      std::unordered_set<uint32_t> visited;
+      std::function<bool(ValueId, bool)> collect = [&](ValueId v,
+                                                       bool is_root) -> bool {
+        if (visited.count(v.v)) return true;
+        if (!is_root) {
+          if (remat_[v.v]) return true;
+          const RegionId dr = info_.def_region[v.v];
+          if (!dr.valid() || !tape_repeated_[dr.v]) return true;
+          if (needed_[v.v] && !is_overwritten(v)) return true;
+        }
+        if (is_overwritten(v)) return false;
+        const OpId doi = info_.def_op[v.v];
+        if (!doi.valid() || info_.def_region[v.v] != r) return false;
+        if (closure.size() >= kMaxRematClosure) return false;
+        const Op dop = m_.op(doi);
+        if (!remat_alu_op(doi) && !remat_op(doi)) return false;
+        if (m_.type(v).size() > saved_words) return false;
+        for (int k = 0; k < dop.n_in; ++k) {
+          const ValueId inp = m_.in(dop, k);
+          if (is_overwritten(inp)) return false;
+          if (!collect(inp, false)) return false;
+        }
+        if (closure.size() >= kMaxRematClosure) return false;
+        visited.insert(v.v);
+        closure.push_back(doi);
+        return true;
+      };
+
+      if (!collect(y, true) || closure.empty()) continue;
+      for (OpId coi : closure) {
+        const ValueId cy = m_.out(m_.op(coi));
+        remat_[cy.v] = 1;
+        needed_[cy.v] = 1;
+      }
+      changed = true;
+    }
+  }
+}
+
 // Whether control op `oi` takes part in the reverse sweep for a reason that
 // plan_saves cannot change: a pullback inside it, or an active result or
 // region argument. plan_rev may add an op only through an overwritten
@@ -2803,6 +2919,7 @@ void ReverseAd::plan_saves() {
       changed = true;
     }
   }
+  plan_remat_alu();
   saves_.assign(m_.regions.size(), {});
   for (RegionId r : info_.regions) {
     if (!tape_repeated_[r.v]) continue;

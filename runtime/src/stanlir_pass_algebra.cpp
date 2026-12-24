@@ -2276,7 +2276,6 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx) {
   }
   fold_constants_post_ad(m, fn_idx);
   dead_code(m, fn_idx);
-  pass_remat_tape(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
 }
 

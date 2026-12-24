@@ -8210,8 +8210,8 @@ void test_remat_tape() {
     const AdResult ads = build_reverse_ad(ms, p.fn);
     const int split_push = tape_push_slots(ms, ms.functions[ads.fwd_fn].body);
     const int split_pop = tape_pop_slots(ms, ms.functions[ads.bwd_fn].body);
-    expect_count("split stateful loop saves both s and y", split_push, 2);
-    expect_count("split stateful loop pops both s and y", split_pop, 2);
+    expect_count("split stateful loop drops y from TapePushF64", split_push, 1);
+    expect_count("split stateful loop drops y from TapePopF64", split_pop, 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8250,8 +8250,8 @@ void test_remat_tape() {
         {0.5, -1.2, 0.8, 2.1, -0.3});
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split data-index loop pushes i and y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 2);
+    expect_count("split data-index loop keeps only i in TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8284,8 +8284,8 @@ void test_remat_tape() {
     });
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split outer-alu loop pushes y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+    expect_count("split outer-alu loop deletes empty TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 0);
 
     Module mj = p.m;
     AdOptions opt;
