@@ -604,7 +604,10 @@ void test_fork_after_fast_callback() {
   cb.values(ref_val.data());
 
   const stanli::ir::FastCallbackFn fc = cb.fast();
-  if (stanli::ir::jit_available()) {
+  stanli::ir::JitPolicy policy;
+  policy.apply_env();
+  if (stanli::ir::jit_compiled_in() && stanli::ir::jit_available() &&
+      policy.mode != stanli::ir::JitMode::Off) {
     expect_true("fork-cb: has_values under JIT", fc.has_values());
     expect_true("fork-cb: has_vjp under JIT", fc.has_vjp());
     expect_true("fork-cb: has_jac under JIT", fc.has_jac());
