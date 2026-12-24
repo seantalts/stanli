@@ -132,9 +132,16 @@ inline bool exp_norm_safe(const CMapM& m) {
 void matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int* d = ctx.idata;
   const int64_t n = d[0], cols = d[3];
-  if (n > 0 && n <= 16 && d[0] == d[1] && d[2] == n && cols > 0) {
+  if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
     const CMapM A(ctx.in[0].data, n, n);
-    if (exp_norm_safe(A)) {
+    // Stan Math's matrix_exp_action_handler::set_approx_order converts NaN or
+    // +Inf cost to INT_MIN and divides by m == 0 (SIGFPE on x86-64).
+    if (!A.allFinite()) {
+      std::fill_n(ctx.out.data, n * cols,
+                  std::numeric_limits<double>::quiet_NaN());
+      return;
+    }
+    if (n <= 16 && exp_norm_safe(A)) {
       ScratchMark scratch(ctx_scratch(ctx));
       ScratchArena* arena = scratch.arena();
       const CMapM B(ctx.in[1].data, n, cols);
@@ -160,21 +167,31 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int* d = ctx.idata;
   const double t = ctx.in[0].data[0];
   const int64_t n = d[0], cols = d[3];
-  if (std::isfinite(t) && n > 0 && n <= 16 && d[0] == d[1] && d[2] == n &&
-      cols > 0) {
-    ScratchMark scratch(ctx_scratch(ctx));
-    ScratchArena* arena = scratch.arena();
-    const size_t n2 = static_cast<size_t>(n * n);
-    MapM tA(arena->alloc<double>(n2), n, n);
-    tA.noalias() = t * CMapM(ctx.in[1].data, n, n);
-    const CMapM tA_c(tA.data(), n, n);
-    if (exp_norm_safe(tA_c)) {
-      MapM exptA(arena->alloc<double>(n2), n, n);
-      matrix_exp_eval(arena, tA_c, exptA);
-      if (exptA.allFinite()) {
-        MapM out(ctx.out.data, n, cols);
-        out.noalias() = exptA * CMapM(ctx.in[2].data, n, cols);
-        if (out.allFinite()) return;
+  if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
+    const CMapM A(ctx.in[1].data, n, n);
+    // Keep t == 0 and infinite scalar t delegating to Stan Math (both bypass
+    // set_approx_order()'s INT_MIN / 0 SIGFPE), while guarding non-zero finite
+    // t with non-finite A.
+    if (t != 0.0 && !A.allFinite()) {
+      std::fill_n(ctx.out.data, n * cols,
+                  std::numeric_limits<double>::quiet_NaN());
+      return;
+    }
+    if (std::isfinite(t) && n <= 16) {
+      ScratchMark scratch(ctx_scratch(ctx));
+      ScratchArena* arena = scratch.arena();
+      const size_t n2 = static_cast<size_t>(n * n);
+      MapM tA(arena->alloc<double>(n2), n, n);
+      tA.noalias() = t * A;
+      const CMapM tA_c(tA.data(), n, n);
+      if (exp_norm_safe(tA_c)) {
+        MapM exptA(arena->alloc<double>(n2), n, n);
+        matrix_exp_eval(arena, tA_c, exptA);
+        if (exptA.allFinite()) {
+          MapM out(ctx.out.data, n, cols);
+          out.noalias() = exptA * CMapM(ctx.in[2].data, n, cols);
+          if (out.allFinite()) return;
+        }
       }
     }
   }

@@ -4191,22 +4191,28 @@ void test_loop_licm() {
 void test_licm_lazy_preheader() {
   const MemTag kRo{kIn, true, true}, kRw{kOutF, false, true};
   const int W = 2;
-  const auto check_run = [](const std::string& name, const Function& fn,
-                            const std::vector<double>& in_v, int64_t n,
-                            int64_t flag, double want_ret, double want_out0) {
+  Target native_target = Target::host();
+  if (native_target.lanes != W && native_target.isa == Isa::X64)
+    native_target = Target::x64_sse41(native_target.abi);
+  const auto check_run = [native_target](
+                             const std::string& name, const Function& fn,
+                             const std::vector<double>& in_v, int64_t n,
+                             int64_t flag, double want_ret, double want_out0) {
     {
       WasmModule wm;
       std::string werr;
       expect(compile_wasm({{&fn, "f"}}, WasmOptions(), wm, &werr),
              name + ": compile_wasm: " + werr);
     }
-    if (!install_supported() || !host_can_run(Target::host())) return;
+    if (!install_supported() || native_target.lanes != W ||
+        !host_can_run(native_target))
+      return;
     for (int opt_pass = 0; opt_pass < 2; ++opt_pass) {
       Function cur = fn;
       if (opt_pass) optimize(cur);
       Code code;
       std::string err;
-      if (!compile(cur, Target::host(), code, &err)) {
+      if (!compile(cur, native_target, code, &err)) {
         expect(false, name + ": compile: " + err);
         return;
       }

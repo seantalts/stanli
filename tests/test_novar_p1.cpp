@@ -650,6 +650,43 @@ void test_matrix_exp() {
     const Run rn = run_kernel(c_nan, {0.0}, {true, true}, true, 0.0);
     expect_true("matrix_exp_multiply NaN A zero seed propagates NaN",
                 std::isnan(rn.adj[0][0]));
+
+    // Infinite scaling factors t = +/-inf remain valid in Stan Math, while
+    // non-finite A = +/-inf must return NaN without triggering SIGFPE.
+    Call sc_pinf{
+        OP_SCALE_MATRIX_EXP_MULTIPLY, {{inf}, {1.0}, {2.0}}, {1, 1, 1, 1}, 1};
+    const Run r_pinf = run_kernel(sc_pinf, {1.0}, {false, false, false}, false);
+    expect_eq("scale_matrix_exp_multiply t=+inf out", r_pinf.out[0], inf);
+    Call sc_ninf{
+        OP_SCALE_MATRIX_EXP_MULTIPLY, {{-inf}, {1.0}, {2.0}}, {1, 1, 1, 1}, 1};
+    const Run r_ninf = run_kernel(sc_ninf, {1.0}, {false, false, false}, false);
+    expect_eq("scale_matrix_exp_multiply t=-inf out", r_ninf.out[0], 0.0);
+    for (double bad_a : {inf, -inf}) {
+      Call c_bad{OP_MATRIX_EXP_MULTIPLY, {{bad_a}, {2.0}}, {1, 1, 1, 1}, 1};
+      const Run r_bad = run_kernel(c_bad, {1.0}, {false, false}, false);
+      expect_true("matrix_exp_multiply +/-inf A out is NaN",
+                  std::isnan(r_bad.out[0]));
+      Call sc_bad{OP_SCALE_MATRIX_EXP_MULTIPLY,
+                  {{1.0}, {bad_a}, {2.0}},
+                  {1, 1, 1, 1},
+                  1};
+      const Run rs_bad =
+          run_kernel(sc_bad, {1.0}, {false, false, false}, false);
+      expect_true("scale_matrix_exp_multiply +/-inf A out is NaN",
+                  std::isnan(rs_bad.out[0]));
+    }
+    // t == 0 bypasses set_approx_order() in Stan Math, returning B even with
+    // non-finite off-diagonal entries in A.
+    for (double off : {inf, -inf, qnan}) {
+      Call sc_zero_off{OP_SCALE_MATRIX_EXP_MULTIPLY,
+                       {{0.0}, {0.0, 0.0, off, 0.0}, {2.0, 3.0}},
+                       {2, 2, 2, 1},
+                       2};
+      const Run r0 =
+          run_kernel(sc_zero_off, {1.0, 1.0}, {false, false, false}, false);
+      expect_close_vec("scale_matrix_exp_multiply t=0 non-finite off-diag",
+                       r0.out, {2.0, 3.0}, 0.0);
+    }
   }
 }
 

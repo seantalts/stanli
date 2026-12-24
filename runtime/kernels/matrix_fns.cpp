@@ -98,9 +98,21 @@ void add_diag_fwd(KernelCtx& ctx) {
 }
 void add_diag_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  if (ctx.in_adj[0].data)
-    MapM(ctx.in_adj[0].data, rows, cols) +=
-        CMapM(ctx.out_adj_vec.data, rows, cols);
+  if (ctx.in_adj[0].data) {
+    double* dst = ctx.in_adj[0].data;
+    const double* src = ctx.out_adj_vec.data;
+    const int64_t total = rows * cols;
+    int64_t i = 0;
+    for (; i + 3 < total; i += 4) {
+      const double s0 = src[i], s1 = src[i + 1], s2 = src[i + 2],
+                   s3 = src[i + 3];
+      dst[i] += s0;
+      dst[i + 1] += s1;
+      dst[i + 2] += s2;
+      dst[i + 3] += s3;
+    }
+    for (; i < total; ++i) dst[i] += src[i];
+  }
   if (!ctx.in_adj[1].data) return;
   const int64_t n = std::min(rows, cols);
   if (ctx.variant == 1) {
