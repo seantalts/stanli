@@ -255,6 +255,38 @@ class ComparePointsTest(unittest.TestCase):
             (0, 0, ("stanli_crashed", "point 0")),
         )
 
+    def test_compile_failure_is_not_treated_as_crash(self):
+        ref_ok = (
+            unittest.mock.Mock(returncode=0),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": True},
+                points={0: {"record": "point", "point": 0, "ok": True,
+                            "lp_grad": ["-1.0", "0.5"]}},
+            ),
+        )
+        stanli_compile_fail = (
+            unittest.mock.Mock(returncode=1),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": False,
+                         "error": "compile_error", "message": "unsupported"},
+                points={},
+            ),
+        )
+        with unittest.mock.patch("verify_sample.check_status.run_check",
+                                 side_effect=[ref_ok, stanli_compile_fail]):
+            ref, _, got, _ = evaluate("ref", "check", "m.stan", "d.json", 0)
+        self.assertEqual(ref, ["-1.0", "0.5"])
+        self.assertIsNone(got)
+
+        ref_crash = (
+            unittest.mock.Mock(returncode=-11),
+            check_status.CheckStatus(compile=None, points={}),
+        )
+        with unittest.mock.patch("verify_sample.check_status.run_check",
+                                 return_value=ref_crash):
+            with self.assertRaises(RuntimeError):
+                evaluate("ref", "check", "m.stan", "d.json", 0)
+
     def test_a_bare_ok_reference_is_a_rejection(self):
         self.assertEqual(self.compare([], None),
                          (0, 0, None))

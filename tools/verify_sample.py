@@ -208,6 +208,8 @@ def build_ref(cs, work, model, stan, cxx="clang++"):
 def _check_driver_crash(label, proc, status, point):
     if status.torn:
         raise RuntimeError(f"{label} wrote torn status output at point {point}")
+    if status.compile and status.compile.get("ok") is False:
+        return
     if point not in status.points and getattr(proc, "returncode", 0) != 0:
         raise RuntimeError(
             f"{label} exited with code {proc.returncode} at point {point} "
