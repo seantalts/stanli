@@ -3171,7 +3171,8 @@ struct SegPlan {
 };
 
 // Collects Stage::Data outer ops reachable from `for_op`'s carried initializers
-// so FoldEvaluator allocates storage only for values needed by segmentation.
+// (including values captured by outer region bodies such as initializer For
+// loops) so FoldEvaluator allocates and evaluates every dependency first.
 void collect_fold_ops(const Module& m, const StageMap& stage,
                       const std::vector<OpId>& def, OpId for_op,
                       std::vector<OpId>* out_ops) {
@@ -3186,6 +3187,11 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
     const Op op = m.op(oid);
     if (op.kind != OpKind::Const && op.kind != OpKind::Arg) {
       for (int k = 0; k < op.n_in; ++k) visit(m.in(op, k), depth + 1);
+      for (int rk = 0; rk < op.n_regions; ++rk) {
+        std::vector<ValueId> caps;
+        collect_outer_uses(m, op.region_id(rk), &caps);
+        for (ValueId cv : caps) visit(cv, depth + 1);
+      }
     }
     post.push_back(oid);
   };
@@ -3193,6 +3199,21 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
   for (int k = 0; k < fop.n_out; ++k) visit(m.in(fop, 2 + k), 0);
   *out_ops = std::move(post);
   out_ops->push_back(for_op);
+}
+
+bool region_is_fold_pure(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::Yield) continue;
+    if (op.kind == OpKind::If || op.kind == OpKind::For) {
+      for (int rk = 0; rk < op.n_regions; ++rk) {
+        if (!region_is_fold_pure(m, op.region_id(rk))) return false;
+      }
+      continue;
+    }
+    if (!is_fold_pure_op(op)) return false;
+  }
+  return true;
 }
 
 SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
@@ -3296,21 +3317,36 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         continue;
       }
       bool inputs_ok = true;
+      auto val_ok = [&](ValueId iv) {
+        return iv.valid() && iv.v < def.size() && def[iv.v].valid() &&
+               outer_ok[def[iv.v].v];
+      };
       for (int j = 0; j < o.n_in; ++j) {
-        const ValueId iv = m.in(o, j);
-        if (iv.v >= def.size() || !def[iv.v].valid() ||
-            !outer_ok[def[iv.v].v]) {
+        if (!val_ok(m.in(o, j))) {
           inputs_ok = false;
           break;
         }
       }
+      if (inputs_ok && o.n_regions > 0) {
+        for (int rk = 0; rk < o.n_regions && inputs_ok; ++rk) {
+          std::vector<ValueId> caps;
+          collect_outer_uses(m, o.region_id(rk), &caps);
+          for (ValueId cv : caps) {
+            if (!val_ok(cv)) {
+              inputs_ok = false;
+              break;
+            }
+          }
+        }
+      }
       if (!inputs_ok) continue;
       if (o.kind == OpKind::For) {
-        const int64_t fl = (int64_t)(*ev.value(m.in(o, 0)));
-        const int64_t fh = (int64_t)(*ev.value(m.in(o, 1)));
-        if (!fits_int32(fl) || !fits_int32(fh) || fh < fl ||
-            (fh - fl + 1) > kSegMaxInnerForTrips)
+        int64_t fl = 0, fh = 0;
+        if (!as_int(*ev.value(m.in(o, 0)), &fl) ||
+            !as_int(*ev.value(m.in(o, 1)), &fh) || !fits_int32(fl) ||
+            !fits_int32(fh) || fh < fl || (fh - fl + 1) > kSegMaxInnerForTrips)
           continue;
+        if (!region_is_fold_pure(m, o.region_id(0))) continue;
       }
       if (o.kind == OpKind::For || is_fold_pure_op(o)) {
         if (ev.run_counted(oid, &outer_budget)) outer_ok[oid.v] = 1;

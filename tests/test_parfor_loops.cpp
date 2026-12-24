@@ -3248,6 +3248,47 @@ void check_segmented_soundness_regressions() {
                 expect_321 ? a.safe : !a.safe);
   }
 
+  // #4c: Outer data-For capturing a non-Const/Arg expression (1 + 1) must
+  // evaluate the capture before folding (yielding 6, never 0).
+  for (bool expect_6 : {true, false}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId cap =
+        b.binary(BinaryOp::Add, b.constant(1.0), b.constant(1.0));
+    const auto init_arr = b.for_loop(
+        b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], cap)};
+        });
+    const ValueId init_val = init_arr[0];
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {init_val},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId cond =
+              b.cmp(CmpOp::Eq, st[0], b.constant(expect_6 ? 6.0 : 0.0));
+          const ValueId next = b.if_else(
+              cond, [&]() { return std::vector<ValueId>{st[0]}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              })[0];
+          b.target_add(b.binary(BinaryOp::Mul, next, p0));
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    int seen = 0;
+    OpId second{};
+    for (OpId oi : m->region(m->functions[fn].body).ops)
+      if (m->op(oi).kind == OpKind::For && ++seen == 2) second = oi;
+    const auto a = analyze_segmented_parfor_loop(*m, fn, second);
+    expect_true(expect_6
+                    ? "#4c outer data-For captured (1+1) folds to 6"
+                    : "#4c outer data-For captured (1+1) does not fold to 0",
+                expect_6 ? a.safe : !a.safe);
+  }
+
   // #5a: isnan(sqrt(p)) non-hole-fill counterexample must be refused.
   {
     auto m = std::make_shared<Module>();
