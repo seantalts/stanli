@@ -12,6 +12,7 @@
 // this file to nothing.
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
+#include "stanlir_vm_vec.hpp"
 #include "jit_veclift_pullbacks.hpp"
 
 #include <stanli/adjoint_rules.hpp>
@@ -73,19 +74,10 @@ void h_pow_pb1(double* ca, double* cb, double a, double b, double y, double t,
 // throw.
 void h_log_mix_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   const double* const v = f->vals;
-  double* const adj = f->adj;
   const int64_t cell[3] = {r->ca, r->cb, r->cc},
                 comp[3] = {r->ea, r->eb, r->ec};
-  for (int64_t n = 0; n < r->len; ++n) {
-    const int64_t i[3] = {n * r->sa, n * r->sb, n * r->sc};
-    double d[3] = {-0.0, -0.0, -0.0};
-    log_mix_rule(v[r->vseed + n], v[r->va + i[0]], v[r->vb + i[1]],
-                 v[r->vc + i[2]], d[0], d[1], d[2]);
-    for (int k = 0; k < 3; ++k)
-      if (cell[k] >= 0)
-        h_fold_cell(adj + cell[k] + i[k],
-                    comp[k] >= 0 ? adj + comp[k] + i[k] : nullptr, d[k]);
-  }
+  vmvec::log_mix_fold_loop(v + r->va, v + r->vb, v + r->vc, v + r->vseed,
+                           f->adj, cell, comp, r->len, r->sa, r->sb, r->sc);
 }
 }  // namespace
 
@@ -1808,7 +1800,7 @@ struct VecGen {
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
     if ((BinaryOp)op.sub == BinaryOp::Pow && e.L(a) == n && e.L(c) == n &&
-        n > 16)
+        n > vmvec::kBlockPowMinLen)
       return false;  // route through h_velem -> block_math::block_pow
     for (ValueId v : {a, c}) {
       if (e.L(v) != 1 && e.L(v) != n) return false;
@@ -2124,27 +2116,13 @@ struct VecGen {
     return true;
   }
 
-  // TargetAdd of a vector: lp += x[n] in order (fold_add when compensated),
-  // or chunk capture when inside a non-block kForChunkReduce loop.
+  // TargetAdd of a vector: lp += x[n] in order (fold_add when compensated).
   bool target_add(OpId oi, const Op& op) {
+    (void)oi;
     const ValueId x = e.in(op, 0);
     const int64_t n = e.L(x);
     if (n < 2) return false;
     const bool comp = (op.flags & kCompensated) != 0;
-    if (e.chunk_cap_.buf.valid()) {
-      const auto it = e.chunk_cap_.site_idx->find(oi.v);
-      if (it != e.chunk_cap_.site_idx->end()) {
-        in_mem(x);
-        const Value xb = vaddr(e.voff(x));
-        loop(n, [&](Value k) {
-          const Value v = b().load_idx(Type::F64, xb, k, 3, vt(x));
-          b().call(
-              (const void*)&h_chunk_record, mj::sig_of(&h_chunk_record),
-              {e.chunk_cap_.buf, e.ci32(it->second), e.ci32(comp ? 1 : 0), v});
-        });
-        return true;
-      }
-    }
     if (n <= 4) {
       for (int64_t k = 0; k < n; ++k) {
         const Value v = e.get(x, k);

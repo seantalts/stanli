@@ -291,11 +291,7 @@ namespace {
 
 // A stored integer as an index into `size` elements.
 int64_t checked_index(double raw, int64_t size) {
-  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
-    throw std::domain_error("StanLIR: index is not an integer");
-  const int64_t i = (int64_t)raw;
-  if (i < 0 || i >= size) index_error(i, size);
-  return i;
+  return vmvec::checked_index_value(raw, size);
 }
 
 // The start of a run of n elements of a value of `size` (kGatherRun),
@@ -1428,48 +1424,9 @@ struct BlockScratch {
   std::vector<uint8_t> if_mask_ready;
 };
 
-struct ChunkSite {
-  uint32_t oi;
-  bool compensated;
-  double lanes[64];
-};
-struct ChunkTerm {
-  double v;
-  bool compensated;
-};
-struct ChunkCapture {
-  std::vector<ChunkSite> sites;
-  std::vector<ChunkTerm> log;
-  int64_t lane = 0;
-
-  void record(uint32_t oi, bool comp, double v) {
-    ChunkSite* dst = nullptr;
-    for (ChunkSite& s : sites) {
-      if (s.oi == oi) {
-        dst = &s;
-        break;
-      }
-    }
-    if (!dst) {
-      sites.push_back(ChunkSite{oi, comp, {}});
-      dst = &sites.back();
-    }
-    dst->lanes[lane] += v;
-    log.push_back(ChunkTerm{v, comp});
-  }
-};
-
 struct VmScratch {
   std::vector<double> par_buf;
   BlockScratch block;
-  // The lanes of the kForChunkReduce loop that run_chunk_for runs, which
-  // TargetAdd records into while `capture` points at it. `chunk_in_use`
-  // stays true across nested function calls that temporarily clear `capture`,
-  // so a nested chunk loop allocates its own ChunkCapture rather than
-  // overwriting the outer loop's `chunk`.
-  ChunkCapture chunk;
-  ChunkCapture* capture = nullptr;
-  bool chunk_in_use = false;
 };
 
 int32_t vm_run_block_for(const Module& m, uint32_t fn_idx, IrFrame& f,
@@ -1572,21 +1529,10 @@ struct ColdCtx {
     const bool multi = n_idx == 1 && m_.type(in(op, 1)).rank >= 1;
     if (multi) {
       const ValueId idx = in(op, 1);
-      const int64_t n = L(idx);
-      if (lv != n && lv != 1)
-        throw std::invalid_argument("StanLIR: assignment size mismatch");
-      std::vector<int64_t> at((size_t)n);
-      for (int64_t k = 0; k < n; ++k)
-        at[(size_t)k] = checked_index(V(idx)[k], size);
-      if (op.law & kInsertSaveOld) {
-        f_.tape.reserve_f64(f_.tape.f64_top + n);
-        for (int64_t k = 0; k < n; ++k)
-          f_.tape.f64[f_.tape.f64_top + k] = V(x)[at[(size_t)k]];
-        f_.tape.f64_top += n;
-      }
-      if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
-      for (int64_t k = 0; k < n; ++k)
-        V(y)[at[(size_t)k]] = V(v)[lv == 1 ? 0 : k];
+      vmvec::insert_vec_apply(
+          f_.vals, (int64_t)(V(x) - f_.vals), (int64_t)(V(y) - f_.vals),
+          (int64_t)(V(v) - f_.vals), (int64_t)(V(idx) - f_.vals), size, lv,
+          L(idx), (op.law & kInsertSaveOld) != 0, f_.tape);
     } else {
       const int64_t at = flat_index(op, 1, n_idx, m_.type(x));
       if (op.law & kInsertSaveOld) f_.tape.push_f64(V(x) + at, 1);
@@ -1777,35 +1723,44 @@ struct ColdCtx {
     };
     switch (mode) {
       case AdjMode::Assign: {
-        const ValueId dst = in(op, 0), src = in(op, 1);
-        std::memcpy(C(dst), V(src), (size_t)L(dst) * sizeof(double));
+        if constexpr (kComp) {
+          const ValueId dst = in(op, 0), src = in(op, 1);
+          std::memcpy(C(dst), V(src), (size_t)L(dst) * sizeof(double));
+        }
         return;
       }
       case AdjMode::Whole: {
-        const Acc c = acc(0);
-        const ValueId src = in(op, 1);
-        const double* sv = V(src);
-        const int64_t ld = L(in(op, 0)), ls = L(src);
-        if (ld == ls)
-          for (int64_t n = 0; n < ld; ++n) c(n, sv[n]);
-        else if (ld == 1)
-          for (int64_t n = 0; n < ls; ++n) c(0, sv[n]);
-        else if (ls == 1)
-          for (int64_t n = 0; n < ld; ++n) c(n, sv[0]);
-        else
-          throw std::logic_error("StanLIR: adjoint size mismatch");
+        if constexpr (kComp) {
+          const Acc c = acc(0);
+          const ValueId src = in(op, 1);
+          const double* sv = V(src);
+          const int64_t ld = L(in(op, 0)), ls = L(src);
+          if (ld == ls)
+            for (int64_t n = 0; n < ld; ++n) c(n, sv[n]);
+          else if (ld == 1)
+            for (int64_t n = 0; n < ls; ++n) c(0, sv[n]);
+          else if (ls == 1)
+            for (int64_t n = 0; n < ld; ++n) c(n, sv[0]);
+          else
+            throw std::logic_error("StanLIR: adjoint size mismatch");
+        }
         return;
       }
       case AdjMode::Index: {
-        const Acc c = acc(0);
-        c(flat_index(op, 2, op.n_in - 2, m_.type(in(op, 0))), V(in(op, 1))[0]);
+        if constexpr (kComp) {
+          const Acc c = acc(0);
+          c(flat_index(op, 2, op.n_in - 2, m_.type(in(op, 0))),
+            V(in(op, 1))[0]);
+        }
         return;
       }
       case AdjMode::Slice: {
-        const Acc c = acc(0);
-        const double* sv = V(in(op, 1));
-        for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n)
-          c(n, sv[op.aux + n]);
+        if constexpr (kComp) {
+          const Acc c = acc(0);
+          const double* sv = V(in(op, 1));
+          for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n)
+            c(n, sv[op.aux + n]);
+        }
         return;
       }
       case AdjMode::Scatter: {
@@ -1882,8 +1837,10 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Lp: {
-        const Acc c = acc(0);
-        for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n) c(n, f_.lp_adj);
+        if constexpr (kComp) {
+          const Acc c = acc(0);
+          for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n) c(n, f_.lp_adj);
+        }
         return;
       }
       case AdjMode::SelectRoute: {
@@ -1917,111 +1874,83 @@ struct ColdCtx {
         return;
       }
       case AdjMode::UnaryRule: {
-        const Acc c = acc(0);
-        const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2),
-                      seed = in(op, 3);
-        const int64_t ld = L(dst);
-        for (int64_t n = 0, len = L(seed); n < len; ++n) {
-          double t = -0.0;
-          unary_pullback((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16, V(x)[n],
-                         V(y)[n], V(seed)[n], t);
-          c(ld == 1 ? 0 : n, t);
+        if constexpr (kComp) {
+          const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2),
+                        seed = in(op, 3);
+          vmvec::adj_unary_fold_loop((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
+                                     V(x), V(y), V(seed), C(dst), comp_of(dst),
+                                     L(seed), L(dst) == 1 ? 0 : 1);
         }
         return;
       }
       case AdjMode::BinaryRule: {
-        const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
-        const Acc ca = act_a ? acc(0) : Acc{nullptr, nullptr};
-        const Acc cb = act_b ? acc(1) : Acc{nullptr, nullptr};
-        const ValueId a = in(op, 2), b = in(op, 3), y = in(op, 4),
-                      seed = in(op, 5);
-        const int64_t la = L(a), lb = L(b);
-        const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-        const double *av = V(a), *bv = V(b), *yv = V(y), *sv = V(seed);
-        const auto loop = [&](auto rule) __attribute__((always_inline)) {
-          for (int64_t n = 0, len = L(seed); n < len; ++n) {
-            const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n;
-            double ta = -0.0, tb = -0.0;
-            rule(av[ia], bv[ib], yv[n], sv[n], ta, tb);
-            if (act_a) ca(ia, ta);
-            if (act_b) cb(ib, tb);
-          }
-        };
-        switch (bop) {
-          case BinaryOp::Add:
-            loop([](double, double, double, double t, double& ta, double& tb) {
-              ta += t;
-              tb += t;
-            });
-            break;
-          case BinaryOp::Sub:
-            loop([](double, double, double, double t, double& ta, double& tb) {
-              ta += t;
-              tb -= t;
-            });
-            break;
-          case BinaryOp::Mul:
-            loop([](double a, double b, double, double t, double& ta,
-                    double& tb) {
-              ta += t * b;
-              tb += t * a;
-            });
-            break;
-          default: {
-            const uint8_t law = op.law;
-            loop([bop, law](double a, double b, double y, double t, double& ta,
-                            double& tb) {
-              binary_pullback(bop, law, a, b, y, t, ta, tb);
-            });
-            break;
-          }
+        if constexpr (kComp) {
+          const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+          const ValueId da = in(op, 0), db = in(op, 1);
+          const ValueId a = in(op, 2), b = in(op, 3), y = in(op, 4),
+                        seed = in(op, 5);
+          vmvec::adj_binary_fold_loop(
+              (BinaryOp)(op.aux & 0xFFFFu), op.law, V(a), V(b), V(y), V(seed),
+              act_a ? C(da) : nullptr, act_b ? C(db) : nullptr,
+              act_a ? comp_of(da) : nullptr, act_b ? comp_of(db) : nullptr,
+              L(seed), L(a) == 1 ? 0 : 1, L(b) == 1 ? 0 : 1);
         }
         return;
       }
       case AdjMode::TernaryRule: {
         const ValueId a = in(op, 3), b = in(op, 4), c = in(op, 5);
         const ValueId y = in(op, 6), seed = in(op, 7);
-        const int64_t la = L(a), lb = L(b), lc = L(c);
-        const double *av = V(a), *bv = V(b), *cv = V(c), *yv = V(y),
-                     *sv = V(seed);
-        const Acc none{nullptr, nullptr};
-        const Acc ca = ((op.aux >> 16) & 1u) ? acc(0) : none;
-        const Acc cb = ((op.aux >> 17) & 1u) ? acc(1) : none;
-        const Acc cc = ((op.aux >> 18) & 1u) ? acc(2) : none;
+        const int64_t sa = L(a) == 1 ? 0 : 1, sb = L(b) == 1 ? 0 : 1,
+                      sc = L(c) == 1 ? 0 : 1;
+        const bool act_a = ((op.aux >> 16) & 1u) != 0;
+        const bool act_b = ((op.aux >> 17) & 1u) != 0;
+        const bool act_c = ((op.aux >> 18) & 1u) != 0;
         const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
-        const bool neg_p = (op.aux & kRuleNegProduct) != 0;
-        const bool neg_c = (op.aux & kRuleNegAddend) != 0;
-        // An overwriting rule stores 0.0 + its term (a cell that a
-        // broadcast operand names keeps the last).
-        const auto put = [&](const Acc& to, int64_t i, double x) {
-          if (!to.c) return;
-          if constexpr (!kComp) {
-            if (ow) {
-              to.c[i] = x;
-              return;
-            }
+        if (mix) {
+          if constexpr (kComp) {
+            const double* const ea = act_a ? comp_of(in(op, 0)) : nullptr;
+            const double* const eb = act_b ? comp_of(in(op, 1)) : nullptr;
+            const double* const ec = act_c ? comp_of(in(op, 2)) : nullptr;
+            const int64_t cell[3] = {
+                act_a ? (int64_t)(C(in(op, 0)) - f_.adj) : -1,
+                act_b ? (int64_t)(C(in(op, 1)) - f_.adj) : -1,
+                act_c ? (int64_t)(C(in(op, 2)) - f_.adj) : -1};
+            const int64_t comp[3] = {ea ? (int64_t)(ea - f_.adj) : -1,
+                                     eb ? (int64_t)(eb - f_.adj) : -1,
+                                     ec ? (int64_t)(ec - f_.adj) : -1};
+            vmvec::log_mix_fold_loop(V(a), V(b), V(c), V(seed), f_.adj, cell,
+                                     comp, L(seed), sa, sb, sc);
+          } else {
+            vmvec::log_mix_pb_loop(
+                V(a), V(b), V(c), V(y), V(seed), act_a ? C(in(op, 0)) : nullptr,
+                act_b ? C(in(op, 1)) : nullptr, act_c ? C(in(op, 2)) : nullptr,
+                L(seed), sa, sb, sc, ow);
           }
-          to(i, x);
-        };
-        const double z = ow ? 0.0 : -0.0;
-        for (int64_t n = 0, len = L(seed); n < len; ++n) {
-          const double t = sv[n];
-          const int64_t ia = la == 1 ? 0 : n, ib = lb == 1 ? 0 : n,
-                        ic = lc == 1 ? 0 : n;
-          if (mix) {
-            double d[3] = {z, z, z};
-            special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, av[ia], bv[ib], cv[ic],
-                             yv[n], t, d);
-            put(ca, ia, d[0]);
-            put(cb, ib, d[1]);
-            put(cc, ic, d[2]);
-            continue;
+          return;
+        }
+        if constexpr (kComp) {
+          const Acc none{nullptr, nullptr};
+          const Acc ca = act_a ? acc(0) : none;
+          const Acc cb = act_b ? acc(1) : none;
+          const Acc cc = act_c ? acc(2) : none;
+          const bool neg_p = (op.aux & kRuleNegProduct) != 0;
+          const bool neg_c = (op.aux & kRuleNegAddend) != 0;
+          const double *av = V(a), *bv = V(b), *sv = V(seed);
+          const double z = ow ? 0.0 : -0.0;
+          for (int64_t n = 0, len = L(seed); n < len; ++n) {
+            const int64_t ia = n * sa, ib = n * sb, ic = n * sc;
+            vmvec::fma_pb_elem(
+                av[ia], bv[ib], sv[n], z, neg_p, neg_c,
+                [&](double x) {
+                  if (ca.c) ca(ia, x);
+                },
+                [&](double x) {
+                  if (cb.c) cb(ib, x);
+                },
+                [&](double x) {
+                  if (cc.c) cc(ic, x);
+                });
           }
-          vmvec::fma_pb_elem(
-              av[ia], bv[ib], t, z, neg_p, neg_c,
-              [&](double x) { put(ca, ia, x); },
-              [&](double x) { put(cb, ib, x); },
-              [&](double x) { put(cc, ic, x); });
         }
         return;
       }
@@ -2063,10 +1992,27 @@ struct ColdCtx {
   }
 };
 
+struct GuardedChunkCapture {
+  struct Site {
+    uint32_t op_idx = 0;
+    bool compensated = false;
+    bool any = false;
+    std::array<double, 64> vals{};
+  };
+  int64_t lane = 0;
+  std::vector<Site> target_sites;
+};
+
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
                            BlockPlanCache* block_cache, ValueId iv_val,
                            int64_t lo, int64_t start, int64_t count);
+
+int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
+                                   Skips skips, VmScratch& sc,
+                                   BlockPlanCache* block_cache, const Op& op,
+                                   const CachedBlockPlan& cp, int64_t lo,
+                                   int64_t trip);
 
 // Plan-driven 64-lane executor for forward kForBlock loops. Every build runs
 // it, so the interpreter and the JIT (natively and in WebAssembly) give the
@@ -2882,13 +2828,23 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   BlockPlanCache& cache = block_plans ? *block_plans : local_cache.emplace();
   const CachedBlockPlan& cp = find_or_plan_block_loop(m, fn, oi, op, cache);
   if (!cp.eligible) return -1;
+  bool contig_ok = true;
   for (const auto& cc : cp.plan.contig_checks) {
     const int64_t size = m.types[cc.base].size();
     const int64_t first =
         cc.wrapped
             ? (int64_t)(int32_t)((uint32_t)(int32_t)lo + (uint32_t)cc.off)
             : lo + (int64_t)cc.off;
-    if (size < trip || first < 0 || first > size - trip) return -1;
+    if (size < trip || first < 0 || first > size - trip) {
+      contig_ok = false;
+      break;
+    }
+  }
+  if (!contig_ok) {
+    if ((op.law & kForChunkReduce) != 0 && trip >= 64 && cp.prog.has_if_mask)
+      return vm_run_chunk_reduce_scalar(m, fn_idx, f, skips, sc, block_plans,
+                                        op, cp, lo, trip);
+    return -1;
   }
   int64_t B = (cp.const_bounds && trip < 64) ? (trip & ~int64_t{3}) : 64;
   if (trip < kMinBlockTrips || trip < B) B = 0;
@@ -3171,14 +3127,17 @@ struct DirectEval : ColdCtx {
   uint32_t fn_idx_;
   VmScratch& sc_;
   BlockPlanCache* block_plans_;
+  GuardedChunkCapture* chunk_cap_;
   const double* pool_;
 
   DirectEval(const Module& m, uint32_t fn_idx, IrFrame& f, Skips skips,
-             VmScratch& sc, BlockPlanCache* block_plans = nullptr)
+             VmScratch& sc, BlockPlanCache* block_plans = nullptr,
+             GuardedChunkCapture* chunk_cap = nullptr)
       : ColdCtx{m, m.functions[fn_idx], f, skips},
         fn_idx_(fn_idx),
         sc_(sc),
         block_plans_(block_plans),
+        chunk_cap_(chunk_cap),
         pool_(f.pool ? f.pool : (m.pool.empty() ? nullptr : m.pool.data())) {
     if (m.n_vals > (int64_t)kNone || fn_.n_adj > (int64_t)kNone) [[unlikely]]
       throw std::length_error(
@@ -3210,16 +3169,6 @@ struct DirectEval : ColdCtx {
     return (int64_t)a0 < (int64_t)b0 + blen && (int64_t)b0 < (int64_t)a0 + alen;
   }
 
-  bool region_has_loop(const Region& r) const {
-    for (OpId oi : r.ops) {
-      const Op& op = m_.op(oi);
-      if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
-      for (int k = 0; k < op.n_regions; ++k)
-        if (region_has_loop(m_.region(op, k))) return true;
-    }
-    return false;
-  }
-
   void assign_values(const ValueId* src, const ValueId* dst, size_t n,
                      bool parallel) {
     if (n == 0) return;
@@ -3240,24 +3189,24 @@ struct DirectEval : ColdCtx {
         }
       }
       if (overlap) {
-        sc_.par_buf.clear();
+        struct Pair {
+          uint32_t src, dst;
+          int64_t len;
+        };
+        std::vector<Pair> pairs;
+        pairs.reserve(n);
+        size_t total = 0;
         for (size_t k = 0; k < n; ++k) {
           const uint32_t s = voff(src[k]), d = voff(dst[k]);
           if (s != d) {
             const int64_t len = L(dst[k]);
-            sc_.par_buf.insert(sc_.par_buf.end(), vals + s, vals + s + len);
+            pairs.push_back(Pair{s, d, len});
+            total += (size_t)len;
           }
         }
-        size_t at = 0;
-        for (size_t k = 0; k < n; ++k) {
-          const uint32_t s = voff(src[k]), d = voff(dst[k]);
-          if (s != d) {
-            const int64_t len = L(dst[k]);
-            std::memcpy(vals + d, sc_.par_buf.data() + at,
-                        (size_t)len * sizeof(double));
-            at += (size_t)len;
-          }
-        }
+        sc_.par_buf.resize(total);
+        vmvec::copy_parallel_pairs(vals, pairs.data(), pairs.size(),
+                                   sc_.par_buf.data());
         return;
       }
     }
@@ -3565,85 +3514,6 @@ struct DirectEval : ColdCtx {
     }
   }
 
-  // Full chunks of 64 trips of a kForChunkReduce loop that the block executor
-  // cannot take, giving the same 64-lane sum as the block executor and JIT.
-  [[gnu::noinline]] int32_t run_chunk_for(const Region& body, int64_t lo,
-                                          int64_t trip, int64_t& done) {
-    std::unique_ptr<ChunkCapture> own;
-    ChunkCapture* const outer = sc_.capture;
-    const bool use_own = sc_.chunk_in_use || outer != nullptr;
-    if (use_own) own = std::make_unique<ChunkCapture>();
-    ChunkCapture& cap = use_own ? *own : sc_.chunk;
-    double* const iv = V(body.args[0]);
-    const bool prev_in_use = sc_.chunk_in_use;
-    if (!use_own) sc_.chunk_in_use = true;
-    struct Guard {
-      VmScratch& sc;
-      ChunkCapture* outer;
-      bool prev_in_use;
-      ~Guard() {
-        sc.capture = outer;
-        sc.chunk_in_use = prev_in_use;
-      }
-    } guard{sc_, outer, prev_in_use};
-    const auto replay_log = [&]() {
-      for (const ChunkTerm& t : cap.log) {
-        if (t.compensated)
-          fold_add(f_.lp, t.v, f_.lp_comp);
-        else
-          f_.lp += t.v;
-      }
-    };
-    done = 0;
-    for (; done + 64 <= trip; done += 64) {
-      cap.sites.clear();
-      cap.log.clear();
-      sc_.capture = &cap;
-      for (int64_t l = 0; l < 64; ++l) {
-        cap.lane = l;
-        *iv = (double)(lo + done + l);
-        int32_t rc = 0;
-        OpId y;
-        try {
-          rc = exec_region(body, y);
-        } catch (...) {
-          sc_.capture = outer;
-          replay_log();
-          throw;
-        }
-        if (rc != 0) {
-          sc_.capture = outer;
-          replay_log();
-          return 1;
-        }
-      }
-      sc_.capture = outer;
-      double tent_lp = f_.lp;
-      double tent_comp = f_.lp_comp;
-      bool ok = true;
-      for (const ChunkSite& site : cap.sites) {
-        const double cs = chunk_reduce_64_plain(site.lanes);
-        if (site.compensated) {
-          if (!try_combine_chunk_comp(tent_lp, tent_comp, cs, tent_lp,
-                                      tent_comp)) {
-            ok = false;
-            break;
-          }
-        } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        f_.lp = tent_lp;
-        f_.lp_comp = tent_comp;
-      } else {
-        replay_log();
-      }
-    }
-    return 0;
-  }
-
   int32_t exec_if(const Op& op) {
     const bool cond = V(in(op, 0))[0] != 0.0;
     const ValueId* outs =
@@ -3672,27 +3542,18 @@ struct DirectEval : ColdCtx {
     const size_t n_carried = body.args.size() - 1;
     const ValueId* carried = n_carried ? body.args.data() + 1 : nullptr;
     const bool push_trip = (op.law & kLoopPushTrip) != 0;
-    int64_t start_off = 0;
-    if ((op.law & (kForBlock | kForChunkReduce)) && !push_trip &&
-        op.n_out == 0 && op.n_regions == 1 && n_carried == 0) {
-      if ((op.law & kForBlock) && trip >= kMinTileTrips) {
-        const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, sc_, oi,
-                                             lo, trip, block_plans_);
-        if (brc > 0) return 1;
-        if (brc == 0) return 0;
-      }
-      if ((op.law & kForChunkReduce) && trip >= 64 && !region_has_loop(body)) {
-        int64_t done = 0;
-        if (run_chunk_for(body, lo, trip, done) != 0) return 1;
-        if (done == trip) return 0;
-        start_off = done;
-      }
+    if ((op.law & kForBlock) && !push_trip && op.n_out == 0 &&
+        op.n_regions == 1 && n_carried == 0 && trip >= kMinTileTrips) {
+      const int32_t brc = vm_run_block_for(m_, fn_idx_, f_, skips_, sc_, oi, lo,
+                                           trip, block_plans_);
+      if (brc > 0) return 1;
+      if (brc == 0) return 0;
     }
     if (n_carried > 0)
       assign_values(m_.operands.data() + op.first_in + 2, carried, n_carried,
                     false);
     double* const iv = V(body.args[0]);
-    for (int64_t i = lo + start_off; i < lo + trip; ++i) {
+    for (int64_t i = lo; i < lo + trip; ++i) {
       *iv = (double)i;
       OpId y;
       if (exec_region(body, y) != 0) return 1;
@@ -3845,60 +3706,17 @@ struct DirectEval : ColdCtx {
         const uint8_t strides = (uint8_t)((sa << 1) | sb);
         const bool alias =
             ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb);
-        double* const yv = f_.vals + yo;
-        const double *av = f_.vals + ao, *bv = f_.vals + bo;
-        switch (bop) {
-          case BinaryOp::Add:
-            if (alias)
-              vm_vbin_alias<BinaryOp::Add>(yv, av, bv, (uint32_t)len, strides);
-            else
-              vm_vbin_disjoint<BinaryOp::Add>(yv, av, bv, (uint32_t)len,
-                                              strides);
-            break;
-          case BinaryOp::Sub:
-            if (alias)
-              vm_vbin_alias<BinaryOp::Sub>(yv, av, bv, (uint32_t)len, strides);
-            else
-              vm_vbin_disjoint<BinaryOp::Sub>(yv, av, bv, (uint32_t)len,
-                                              strides);
-            break;
-          case BinaryOp::Mul:
-            if (alias)
-              vm_vbin_alias<BinaryOp::Mul>(yv, av, bv, (uint32_t)len, strides);
-            else
-              vm_vbin_disjoint<BinaryOp::Mul>(yv, av, bv, (uint32_t)len,
-                                              strides);
-            break;
-          case BinaryOp::Div:
-            if (alias)
-              vm_vbin_alias<BinaryOp::Div>(yv, av, bv, (uint32_t)len, strides);
-            else
-              vm_vbin_disjoint<BinaryOp::Div>(yv, av, bv, (uint32_t)len,
-                                              strides);
-            break;
-          default:
-            if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
-                len <= std::numeric_limits<int>::max()) {
-              stanli::block_math::block_pow(av, bv, yv, static_cast<int>(len));
-            } else {
-              for (int64_t n = 0; n < len; ++n)
-                yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
-            }
-            break;
-        }
+        vmvec::velem_bin_dispatch(f_.vals + yo, f_.vals + ao, f_.vals + bo,
+                                  (uint32_t)len, bop, strides, alias);
         return 0;
       }
       case OpKind::Ternary: {
         const ValueId a = in(op, 0), b = in(op, 1), c = in(op, 2), y = out(op);
         const int64_t len = L(y);
         if ((TernaryOp)op.sub == TernaryOp::LogMix) {
-          const int64_t la = L(a), lb = L(b), lc = L(c);
-          double* const yv = V(y);
-          const double *ap = V(a), *bp = V(b), *cp = V(c);
-          for (int64_t n = 0; n < len; ++n)
-            yv[n] =
-                special_value(STANLI_JIT_SPECIAL_LOG_MIX, ap[la == 1 ? 0 : n],
-                              bp[lb == 1 ? 0 : n], cp[lc == 1 ? 0 : n]);
+          vmvec::log_mix_val_loop(V(y), V(a), V(b), V(c), len,
+                                  L(a) == 1 ? 0 : 1, L(b) == 1 ? 0 : 1,
+                                  L(c) == 1 ? 0 : 1);
           return 0;
         }
         if (len == 1) {
@@ -4084,10 +3902,16 @@ struct DirectEval : ColdCtx {
         const double* const xv = V(x);
         const int64_t len = L(x);
         const bool comp = (op.flags & kCompensated) != 0;
-        if (sc_.capture) [[unlikely]] {
-          for (int64_t n = 0; n < len; ++n)
-            sc_.capture->record(oi.v, comp, xv[n]);
-        } else if (len == 1) {
+        if (chunk_cap_ && len == 1) {
+          for (auto& s : chunk_cap_->target_sites) {
+            if (s.op_idx == oi.v) {
+              s.vals[(size_t)chunk_cap_->lane] = xv[0];
+              s.any = true;
+              return 0;
+            }
+          }
+        }
+        if (len == 1) {
           if (comp)
             fold_add(f_.lp, xv[0], f_.lp_comp);
           else
@@ -4266,15 +4090,203 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   return 0;
 }
 
+// Preserves 64-lane canonical chunk-reduction semantics when a valid
+// kForChunkReduce loop fails runtime contig_checks (e.g., an Extract inside an
+// active If guard on an array shorter than the loop trip count).
+int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
+                                   Skips skips, VmScratch& sc,
+                                   BlockPlanCache* block_cache, const Op& op,
+                                   const CachedBlockPlan& cp, int64_t lo,
+                                   int64_t trip) {
+  const Function& fn = m.functions[fn_idx];
+  const Region& body = m.region(op, 0);
+  const ValueId iv_val = body.args[0];
+  double* const iv_ptr = f.vals + m.val_offset[iv_val.v];
+
+  GuardedChunkCapture cap;
+  struct IndexBackup {
+    int64_t off = 0;
+    int64_t len = 0;
+    std::vector<double> saved;
+  };
+  std::vector<IndexBackup> idx_backups;
+  const auto collect_ops = [&](const auto& self, uint32_t reg_id) -> void {
+    for (OpId oi : m.regions[reg_id].ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::TargetAdd) {
+        cap.target_sites.push_back(
+            {oi.v, (x.flags & kCompensated) != 0, false, {}});
+      } else if (x.kind == OpKind::AdjAccum &&
+                 (AdjMode)x.sub == AdjMode::Index && x.n_in == 3) {
+        const ValueId d = m.in(x, 0);
+        if (d.v < fn.val_to_adj_cell.size() &&
+            fn.val_to_adj_cell[d.v] != kNone) {
+          const int64_t off = fn.adj_cell_offset[fn.val_to_adj_cell[d.v]];
+          const int64_t len = m.types[d.v].size();
+          bool seen = false;
+          for (const auto& b : idx_backups)
+            if (b.off == off && b.len == len) seen = true;
+          if (!seen && f.adj && off >= 0 && len > 0)
+            idx_backups.push_back({off, len, std::vector<double>((size_t)len)});
+        }
+      } else if (x.kind == OpKind::If && x.n_out == 0 && x.n_regions == 2) {
+        self(self, x.first_region);
+        self(self, x.first_region + 1);
+      }
+    }
+  };
+  collect_ops(collect_ops, op.first_region);
+
+  struct ShadowSlot {
+    double* cell = nullptr;
+    double* comp = nullptr;
+    double saved_s = 0.0;
+    double saved_e = 0.0;
+    std::array<double, 64> vals{};
+  };
+  std::vector<ShadowSlot> shadows;
+  bool shadows_distinct = true;
+  for (const auto& sw : cp.plan.shadow_writes) {
+    double* cell = f.adj + sw.adj_off;
+    double* comp = nullptr;
+    if (sw.compensated && !fn.comp_cell.empty() &&
+        sw.dst < fn.val_to_adj_cell.size()) {
+      const uint32_t c = fn.val_to_adj_cell[sw.dst];
+      if (c != kNone && c < fn.comp_cell.size() && fn.comp_cell[c] != kNone)
+        comp = f.adj + fn.adj_cell_offset[fn.comp_cell[c]];
+    }
+    for (const auto& existing : shadows)
+      if (existing.cell == cell) shadows_distinct = false;
+    shadows.push_back({cell, comp, *cell, comp ? *comp : 0.0, {}});
+  }
+  if (!shadows_distinct) {
+    // Multiple ops accumulate into the same shadow cell; replay in exact
+    // chunk-free scalar order rather than conflating per-op sites.
+    return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
+                              iv_val, lo, 0, trip);
+  }
+
+  DirectEval eval(m, fn_idx, f, skips, sc, block_cache, &cap);
+  int64_t s = 0;
+  for (; s + 64 <= trip; s += 64) {
+    const double saved_lp = f.lp;
+    const double saved_lp_comp = f.lp_comp;
+    for (auto& ts : cap.target_sites) {
+      ts.any = false;
+      ts.vals.fill(-0.0);
+    }
+    for (auto& sh : shadows) {
+      sh.saved_s = *sh.cell;
+      sh.saved_e = sh.comp ? *sh.comp : 0.0;
+      sh.vals.fill(-0.0);
+    }
+    for (auto& ib : idx_backups)
+      std::memcpy(ib.saved.data(), f.adj + ib.off,
+                  (size_t)ib.len * sizeof(double));
+    const auto restore = [&]() {
+      f.lp = saved_lp;
+      f.lp_comp = saved_lp_comp;
+      for (auto& sh : shadows) {
+        *sh.cell = sh.saved_s;
+        if (sh.comp) *sh.comp = sh.saved_e;
+      }
+      for (const auto& ib : idx_backups)
+        std::memcpy(f.adj + ib.off, ib.saved.data(),
+                    (size_t)ib.len * sizeof(double));
+    };
+    int64_t failed_at = -1;
+    for (int64_t l = 0; l < 64; ++l) {
+      for (auto& sh : shadows) {
+        *sh.cell = -0.0;
+        if (sh.comp) *sh.comp = 0.0;
+      }
+      cap.lane = l;
+      *iv_ptr = (double)(lo + s + l);
+      OpId y;
+      int32_t rc = 0;
+      try {
+        rc = eval.exec_region(body, y);
+      } catch (...) {
+        f.exception = std::current_exception();
+        rc = 1;
+      }
+      if (rc != 0) {
+        failed_at = l;
+        break;
+      }
+      for (auto& sh : shadows) sh.vals[(size_t)l] = *sh.cell;
+    }
+    if (failed_at >= 0) {
+      restore();
+      f.exception = nullptr;
+      return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
+                                iv_val, lo, s, failed_at + 1);
+    }
+    f.lp = saved_lp;
+    f.lp_comp = saved_lp_comp;
+    for (auto& sh : shadows) {
+      *sh.cell = sh.saved_s;
+      if (sh.comp) *sh.comp = sh.saved_e;
+    }
+    double tent_lp = f.lp, tent_lp_comp = f.lp_comp;
+    bool ok = true;
+    for (const auto& ts : cap.target_sites) {
+      if (!ts.any) continue;
+      const double cs = chunk_reduce_64_plain(ts.vals.data());
+      if (ts.compensated) {
+        if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
+                                    tent_lp_comp)) {
+          ok = false;
+          break;
+        }
+      } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
+        ok = false;
+        break;
+      }
+    }
+    std::vector<std::pair<double, double>> tent_sh(shadows.size());
+    for (size_t k = 0; ok && k < shadows.size(); ++k) {
+      const auto& sh = shadows[k];
+      const double cs = chunk_reduce_64_plain(sh.vals.data());
+      double ns = sh.saved_s, ne = sh.saved_e;
+      if (sh.comp) {
+        if (!try_combine_chunk_comp(ns, ne, cs, ns, ne)) ok = false;
+      } else if (!try_combine_chunk_plain(ns, cs, ns)) {
+        ok = false;
+      }
+      tent_sh[k] = {ns, ne};
+    }
+    if (ok) {
+      if (!cap.target_sites.empty()) {
+        f.lp = tent_lp;
+        f.lp_comp = tent_lp_comp;
+      }
+      for (size_t k = 0; k < shadows.size(); ++k) {
+        *shadows[k].cell = tent_sh[k].first;
+        if (shadows[k].comp) *shadows[k].comp = tent_sh[k].second;
+      }
+    } else {
+      for (const auto& ib : idx_backups)
+        std::memcpy(f.adj + ib.off, ib.saved.data(),
+                    (size_t)ib.len * sizeof(double));
+      if (vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache, iv_val,
+                             lo, s, 64) != 0)
+        return 1;
+    }
+  }
+  if (s < trip) {
+    if (vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache, iv_val,
+                           lo, s, trip - s) != 0)
+      return 1;
+  } else if (trip > 0) {
+    *iv_ptr = (double)(lo + trip - 1);
+  }
+  return 0;
+}
+
 int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
                             Skips skips, VmScratch& sc,
                             BlockPlanCache* block_plans = nullptr) noexcept {
-  struct CaptureGuard {
-    VmScratch& sc;
-    ChunkCapture* saved;
-    ~CaptureGuard() { sc.capture = saved; }
-  } cap_guard{sc, sc.capture};
-  sc.capture = nullptr;
   try {
     const double outer_comp = frame.lp_comp;
     frame.lp_comp = 0.0;

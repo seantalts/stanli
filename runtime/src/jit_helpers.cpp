@@ -186,10 +186,8 @@ void h_adj_fma_fold_alias(IrFrame* f, const AdjRuleSlot* r) noexcept {
 int32_t h_log_mix_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     const double* const v = f->vals;
-    double* const y = f->vals + r->vy;
-    for (int64_t n = 0; n < r->len; ++n)
-      y[n] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, v[r->va + n * r->sa],
-                           v[r->vb + n * r->sb], v[r->vc + n * r->sc]);
+    vmvec::log_mix_val_loop(f->vals + r->vy, v + r->va, v + r->vb, v + r->vc,
+                            r->len, r->sa, r->sb, r->sc);
     return 0;
   } catch (...) {
     return store_exception(f);
@@ -199,26 +197,11 @@ int32_t h_log_mix_v(IrFrame* f, const AdjRuleSlot* r) noexcept {
 int32_t h_log_mix_pb(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     const double* const v = f->vals;
-    double* const ca = r->ca >= 0 ? f->adj + r->ca : nullptr;
-    double* const cb = r->cb >= 0 ? f->adj + r->cb : nullptr;
-    double* const cc = r->cc >= 0 ? f->adj + r->cc : nullptr;
-    const bool ow = r->ow != 0;
-    for (int64_t n = 0; n < r->len; ++n) {
-      const int64_t ia = n * r->sa, ib = n * r->sb, ic = n * r->sc;
-      const double z = ow ? 0.0 : -0.0;
-      double d[3] = {z, z, z};
-      special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, v[r->va + ia], v[r->vb + ib],
-                       v[r->vc + ic], v[r->vy + n], v[r->vseed + n], d);
-      if (ow) {
-        if (ca) ca[ia] = d[0];
-        if (cb) cb[ib] = d[1];
-        if (cc) cc[ic] = d[2];
-      } else {
-        if (ca) ca[ia] += d[0];
-        if (cb) cb[ib] += d[1];
-        if (cc) cc[ic] += d[2];
-      }
-    }
+    vmvec::log_mix_pb_loop(v + r->va, v + r->vb, v + r->vc, v + r->vy,
+                           v + r->vseed, r->ca >= 0 ? f->adj + r->ca : nullptr,
+                           r->cb >= 0 ? f->adj + r->cb : nullptr,
+                           r->cc >= 0 ? f->adj + r->cc : nullptr, r->len, r->sa,
+                           r->sb, r->sc, r->ow != 0);
     return 0;
   } catch (...) {
     return store_exception(f);
@@ -245,64 +228,16 @@ int32_t h_velem(IrFrame* f, const VElemSlot* s) noexcept {
         vmvec::vm_vfma_disjoint(y, a, b, c, len, (uint8_t)s->aux, s->strides);
       return 0;
     }
-    const uint8_t st = (uint8_t)s->strides;
-    const auto vbin = [&](auto op) {
-      constexpr BinaryOp OP = decltype(op)::value;
-      if (s->alias)
-        vmvec::vm_vbin_alias<OP>(y, a, b, len, st);
-      else
-        vmvec::vm_vbin_disjoint<OP>(y, a, b, len, st);
-    };
-    switch ((BinaryOp)s->op) {
-      case BinaryOp::Add:
-        vbin(std::integral_constant<BinaryOp, BinaryOp::Add>{});
-        return 0;
-      case BinaryOp::Sub:
-        vbin(std::integral_constant<BinaryOp, BinaryOp::Sub>{});
-        return 0;
-      case BinaryOp::Mul:
-        vbin(std::integral_constant<BinaryOp, BinaryOp::Mul>{});
-        return 0;
-      case BinaryOp::Div:
-        vbin(std::integral_constant<BinaryOp, BinaryOp::Div>{});
-        return 0;
-      default: {  // VBinGen
-        const uint32_t sa = (st >> 1) & 1u, sb = st & 1u;
-        const BinaryOp bop = (BinaryOp)s->op;
-        // Must stay above jit_veclift's kMaxUnroll (16) so JIT and interp match
-        // bit for bit on small unrolled Pow ops.
-        if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
-            len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-          block_math::block_pow(a, b, y, static_cast<int>(len));
-          return 0;
-        }
-        for (uint32_t n = 0; n < len; ++n)
-          y[n] = binary_value(bop, a[n * sa], b[n * sb]);
-        return 0;
-      }
-    }
+    vmvec::velem_bin_dispatch(y, a, b, len, (BinaryOp)s->op,
+                              (uint8_t)s->strides, s->alias != 0);
+    return 0;
   } catch (...) {
     return store_exception(f);
   }
 }
 
-namespace {
-int64_t helper_checked_index(double raw, int64_t size) {
-  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
-    throw std::domain_error("StanLIR: index is not an integer");
-  const int64_t i = (int64_t)raw;
-  if (i < 0 || i >= size)
-    throw std::out_of_range(
-        "index " + std::to_string(i + 1) +
-        " out of range; expecting index to be between 1 and " +
-        std::to_string(size));
-  return i;
-}
-}  // namespace
-
 int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept {
   try {
-    double* const vals = f->vals;
     size_t total = 0;
     for (const CopyPair& p : s->pairs) total += (size_t)p.len;
     double small[256];
@@ -312,16 +247,7 @@ int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept {
       big = std::make_unique<double[]>(total);
       buf = big.get();
     }
-    size_t at = 0;
-    for (const CopyPair& p : s->pairs) {
-      std::memcpy(buf + at, vals + p.src, (size_t)p.len * sizeof(double));
-      at += (size_t)p.len;
-    }
-    at = 0;
-    for (const CopyPair& p : s->pairs) {
-      std::memcpy(vals + p.dst, buf + at, (size_t)p.len * sizeof(double));
-      at += (size_t)p.len;
-    }
+    vmvec::copy_parallel_pairs(f->vals, s->pairs.data(), s->pairs.size(), buf);
     return 0;
   } catch (...) {
     return store_exception(f);
@@ -343,32 +269,9 @@ int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept {
 
 int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept {
   try {
-    if (s->lv != s->n_idx && s->lv != 1)
-      throw std::invalid_argument("StanLIR: assignment size mismatch");
-    double* const vals = f->vals;
-    const double* const idx = vals + s->idx_off;
-    const int64_t n = s->n_idx;
-    int64_t small[64];
-    std::unique_ptr<int64_t[]> big;
-    int64_t* at = small;
-    if (n > 64) {
-      big = std::make_unique<int64_t[]>((size_t)n);
-      at = big.get();
-    }
-    for (int64_t k = 0; k < n; ++k)
-      at[k] = helper_checked_index(idx[k], s->size);
-    if (s->save_old) {
-      f->tape.reserve_f64(f->tape.f64_top + n);
-      for (int64_t k = 0; k < n; ++k)
-        f->tape.f64[f->tape.f64_top + k] = vals[s->x_off + at[k]];
-      f->tape.f64_top += n;
-    }
-    if (s->y_off != s->x_off)
-      std::memmove(vals + s->y_off, vals + s->x_off,
-                   (size_t)s->size * sizeof(double));
-    const double* const vv = vals + s->v_off;
-    double* const yv = vals + s->y_off;
-    for (int64_t k = 0; k < n; ++k) yv[at[k]] = vv[s->lv == 1 ? 0 : k];
+    vmvec::insert_vec_apply(f->vals, s->x_off, s->y_off, s->v_off, s->idx_off,
+                            s->size, s->lv, s->n_idx, s->save_old != 0,
+                            f->tape);
     return 0;
   } catch (...) {
     return store_exception(f);
@@ -377,7 +280,7 @@ int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept {
 
 int32_t h_throw_index(IrFrame* f, double raw, int64_t size) noexcept {
   try {
-    (void)helper_checked_index(raw, size);
+    (void)vmvec::checked_index_value(raw, size);
     throw std::out_of_range("index out of range");
   } catch (...) {
     return store_exception(f);
@@ -441,137 +344,6 @@ int32_t h_throw_invalid_arg(IrFrame* f, const char* msg) noexcept {
   } catch (...) {
     return store_exception(f);
   }
-}
-
-namespace {
-struct ChunkLayout {
-  ChunkHeader* hdr;
-  int32_t* order;
-  int32_t* pos;
-  double* lanes;
-  double* log_val;
-  uint8_t* site_comp;
-  uint8_t* log_comp;
-};
-ChunkLayout chunk_layout(void* buf, int64_t max_sites, int64_t max_log) {
-  auto* p = static_cast<uint8_t*>(buf);
-  ChunkLayout l;
-  l.hdr = reinterpret_cast<ChunkHeader*>(p);
-  p += (sizeof(ChunkHeader) + 7) & ~size_t{7};
-  l.order = reinterpret_cast<int32_t*>(p);
-  p += max_sites * (int64_t)sizeof(int32_t);
-  l.pos = reinterpret_cast<int32_t*>(p);
-  p += max_sites * (int64_t)sizeof(int32_t);
-  l.lanes = reinterpret_cast<double*>(p);
-  p += max_sites * 64 * (int64_t)sizeof(double);
-  l.log_val = reinterpret_cast<double*>(p);
-  p += max_log * (int64_t)sizeof(double);
-  l.site_comp = p;
-  p += max_sites;
-  l.log_comp = p;
-  return l;
-}
-}  // namespace
-
-int64_t chunk_buf_bytes(int64_t max_sites, int64_t max_log) noexcept {
-  const int64_t hdr_bytes = (int64_t)((sizeof(ChunkHeader) + 7) & ~size_t{7});
-  const int64_t raw = hdr_bytes + max_sites * 8 + max_sites * 64 * 8 +
-                      max_log * 8 + max_sites + max_log;
-  return (raw + 7) & ~int64_t{7};
-}
-
-void h_chunk_reset(IrFrame* f, void* buf, int64_t max_sites,
-                   int64_t max_log) noexcept {
-  const ChunkLayout l = chunk_layout(buf, max_sites, max_log);
-  l.hdr->lane = 0;
-  l.hdr->n_sites = 0;
-  l.hdr->n_log = 0;
-  l.hdr->max_sites = max_sites;
-  l.hdr->max_log = max_log;
-  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
-  if (cache) {
-    l.hdr->prev_chunk = cache->active_chunk;
-    cache->active_chunk = buf;
-  } else {
-    l.hdr->prev_chunk = nullptr;
-  }
-  for (int64_t k = 0; k < max_sites; ++k) l.pos[k] = -1;
-}
-
-void h_chunk_record(void* buf, int32_t site_idx, int32_t comp,
-                    double v) noexcept {
-  auto* hdr = static_cast<ChunkHeader*>(buf);
-  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
-  if (l.pos[site_idx] < 0) {
-    l.pos[site_idx] = (int32_t)hdr->n_sites;
-    l.order[hdr->n_sites++] = site_idx;
-    l.site_comp[site_idx] = (uint8_t)(comp != 0 ? 1 : 0);
-    std::memset(l.lanes + (int64_t)site_idx * 64, 0, 64 * sizeof(double));
-  }
-  l.lanes[(int64_t)site_idx * 64 + hdr->lane] += v;
-  if (hdr->n_log < hdr->max_log) {
-    const int64_t li = hdr->n_log++;
-    l.log_val[li] = v;
-    l.log_comp[li] = (uint8_t)(comp != 0 ? 1 : 0);
-  }
-}
-
-void h_chunk_commit(IrFrame* f, void* buf) noexcept {
-  auto* hdr = static_cast<ChunkHeader*>(buf);
-  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
-  if (cache && cache->active_chunk == buf)
-    cache->active_chunk = hdr->prev_chunk;
-  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
-  double tent_lp = f->lp;
-  double tent_comp = f->lp_comp;
-  bool ok = true;
-  for (int64_t k = 0; k < hdr->n_sites; ++k) {
-    const int32_t si = l.order[k];
-    const double cs = chunk_reduce_64_plain(l.lanes + (int64_t)si * 64);
-    if (l.site_comp[si]) {
-      if (!try_combine_chunk_comp(tent_lp, tent_comp, cs, tent_lp, tent_comp)) {
-        ok = false;
-        break;
-      }
-    } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
-      ok = false;
-      break;
-    }
-  }
-  if (ok) {
-    f->lp = tent_lp;
-    f->lp_comp = tent_comp;
-  } else {
-    for (int64_t k = 0; k < hdr->n_log; ++k) {
-      if (l.log_comp[k])
-        fold_add(f->lp, l.log_val[k], f->lp_comp);
-      else
-        f->lp += l.log_val[k];
-    }
-  }
-}
-
-namespace {
-void unwind_chunk_chain(IrFrame* f, void* buf) noexcept {
-  if (!buf) return;
-  auto* hdr = static_cast<ChunkHeader*>(buf);
-  unwind_chunk_chain(f, hdr->prev_chunk);
-  const ChunkLayout l = chunk_layout(buf, hdr->max_sites, hdr->max_log);
-  for (int64_t k = 0; k < hdr->n_log; ++k) {
-    if (l.log_comp[k])
-      fold_add(f->lp, l.log_val[k], f->lp_comp);
-    else
-      f->lp += l.log_val[k];
-  }
-}
-}  // namespace
-
-void h_chunk_unwind(IrFrame* f) noexcept {
-  auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
-  if (!cache || !cache->active_chunk) return;
-  void* head = cache->active_chunk;
-  cache->active_chunk = nullptr;
-  unwind_chunk_chain(f, head);
 }
 
 int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,
@@ -824,29 +596,17 @@ int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept {
 // c += x, compensated into e when e is non-null (ColdCtx::exec_adj_accum's
 // Acc).
 void h_fold_cell(double* c, double* e, double x) noexcept {
-  if (e)
-    fold_add(*c, x, *e);
-  else
-    *c += x;
+  vmvec::fold_cell(c, e, x);
 }
 
 // The interpreter's compensated UnaryRule (ColdCtx::exec_adj_accum): per
 // element, t = -0.0 + pullback, then a compensated add into its cell.
 int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
-    double* const c = f->adj + r->ca;
-    double* const e = r->ea >= 0 ? f->adj + r->ea : nullptr;
-    const double* const xv = f->vals + r->va;
-    const double* const yv = f->vals + r->vy;
-    const double* const sv = f->vals + r->vseed;
-    const UnaryOp uop = (UnaryOp)(r->op_aux & 0xFFFFu);
-    const uint32_t uaux = r->op_aux >> 16;
-    for (int64_t n = 0; n < r->len; ++n) {
-      double t = -0.0;
-      unary_pullback(uop, uaux, xv[n], yv[n], sv[n], t);
-      const int64_t i = r->sa ? n : 0;
-      h_fold_cell(c + i, e ? e + i : nullptr, t);
-    }
+    vmvec::adj_unary_fold_loop(
+        (UnaryOp)(r->op_aux & 0xFFFFu), r->op_aux >> 16, f->vals + r->va,
+        f->vals + r->vy, f->vals + r->vseed, f->adj + r->ca,
+        r->ea >= 0 ? f->adj + r->ea : nullptr, r->len, r->sa);
     return 0;
   } catch (...) {
     return store_exception(f);
@@ -856,40 +616,11 @@ int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
 int32_t h_adj_bin_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
   try {
     double* const adj = f->adj;
-    double* const ca = r->ca >= 0 ? adj + r->ca : nullptr;
-    double* const cb = r->cb >= 0 ? adj + r->cb : nullptr;
-    double* const ea = r->ea >= 0 ? adj + r->ea : nullptr;
-    double* const eb = r->eb >= 0 ? adj + r->eb : nullptr;
-    const double* const av = f->vals + r->va;
-    const double* const bv = f->vals + r->vb;
-    const double* const yv = f->vals + r->vy;
-    const double* const sv = f->vals + r->vseed;
-    const BinaryOp bop = (BinaryOp)r->op_aux;
-    const uint8_t law = r->law;
-    for (int64_t n = 0; n < r->len; ++n) {
-      const int64_t ia = n * r->sa, ib = n * r->sb;
-      double ta = -0.0, tb = -0.0;
-      const double t = sv[n];
-      switch (bop) {
-        case BinaryOp::Add:
-          ta += t;
-          tb += t;
-          break;
-        case BinaryOp::Sub:
-          ta += t;
-          tb -= t;
-          break;
-        case BinaryOp::Mul:
-          ta += t * bv[ib];
-          tb += t * av[ia];
-          break;
-        default:
-          binary_pullback(bop, law, av[ia], bv[ib], yv[n], t, ta, tb);
-          break;
-      }
-      if (ca) h_fold_cell(ca + ia, ea ? ea + ia : nullptr, ta);
-      if (cb) h_fold_cell(cb + ib, eb ? eb + ib : nullptr, tb);
-    }
+    vmvec::adj_binary_fold_loop(
+        (BinaryOp)r->op_aux, r->law, f->vals + r->va, f->vals + r->vb,
+        f->vals + r->vy, f->vals + r->vseed, r->ca >= 0 ? adj + r->ca : nullptr,
+        r->cb >= 0 ? adj + r->cb : nullptr, r->ea >= 0 ? adj + r->ea : nullptr,
+        r->eb >= 0 ? adj + r->eb : nullptr, r->len, r->sa, r->sb);
     return 0;
   } catch (...) {
     return store_exception(f);

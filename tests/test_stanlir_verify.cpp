@@ -2035,6 +2035,34 @@ void test_for_chunk_reduce_flag_legality() {
                    "chunk_reduce: illegal with carried outputs",
                    "kForChunkReduce requires forward kForBlock");
   }
+
+  // 6. Invalid: kForChunkReduce whose body is refused by plan_block_loop.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    KernelSite ks;
+    ks.n_in = 1;
+    ks.in_len[0] = 1;
+    ks.out_len = 1;
+    ks.forward =
+        +[](stanli::KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0]; };
+    const uint32_t sid = b.add_site(std::move(ks));
+    b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId v = b.call_kernel(sid, {b.extract(x, {iv})},
+                                                 {Type::scalar()})[0];
+                 b.target_add(v);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kForChunkReduce);
+    expect_invalid(
+        m, IrStage::PostAD, "chunk_reduce: body refused by plan_block_loop",
+        "kForChunkReduce requires a block-planner-eligible For body");
+  }
 }
 
 void test_for_block_and_keep_unread_invariants() {

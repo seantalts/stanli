@@ -10,6 +10,7 @@
 
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
@@ -590,10 +591,6 @@ void same_throw_on_jit(const std::string& what, const Model& M,
       const int rc =
           jit ? jit->run(M.m, M.ad.fwd_fn, f) : interpret(M.m, M.ad.fwd_fn, f);
       expect_true(what + " raw rc != 0", rc != 0 && (bool)f.exception);
-      expect_true(
-          what + " active_chunk unwound",
-          !f.op_cache ||
-              static_cast<FrameOpCache*>(f.op_cache)->active_chunk == nullptr);
       *out_lp = f.lp;
     };
     run_raw(nullptr, &ilp);
@@ -859,63 +856,40 @@ void test_compensated_ad_variants() {
   same_on_jit("compensated ad variants", *M, x);
 }
 
-// Non-block kForChunkReduce loop (body contains a CallKernel so plan_block_loop
-// refuses, forcing lower_chunk_for): tests 64-lane chunking + tail, mid-chunk
-// Reject unwind, AND a throwing C++ kernel inside the chunk loop (exercising
-// stanli_ir_call error return + in-frame h_chunk_unwind without reading an
-// expired stack alloca_ buffer).
-void test_nonblock_chunk_reduce() {
-  static auto scale_fwd =
-      +[](KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0] * 1.5; };
-  static auto throw_on_neg_fwd = +[](KernelCtx& ctx) {
-    if (ctx.in[0].data[0] < 0.0)
-      throw std::domain_error("kernel threw mid-chunk");
-    ctx.out.data[0] = ctx.in[0].data[0] * 1.5;
-  };
-  static auto scale_bwd = +[](KernelCtx& ctx) {
-    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += ctx.out_adj * 1.5;
-  };
-  auto make_chunk_model = [&](bool reject_mid_chunk, bool kernel_throws) {
+// Block-eligible kForChunkReduce loop: tests 64-lane chunking + tail and
+// mid-chunk Reject prefix replay on both interpreter and JIT (plus verifying
+// that STANLI_CPP_JIT_NO_BLOCK does not silently fall back to sequential
+// accumulation).
+void test_block_chunk_reduce() {
+  auto make_chunk_model = [&](bool reject_mid_chunk) {
     auto M = std::make_unique<Model>();
     Builder b(M->m);
     M->lp = b.begin_function(FunctionRole::LogProb);
     const ValueId arr = b.param(Type::vec(150));
-    KernelSite s;
-    s.n_in = 1;
-    s.forward = kernel_throws ? throw_on_neg_fwd : scale_fwd;
-    s.backward = scale_bwd;
-    s.may_throw = kernel_throws;
-    s.in_len[0] = 1;
-    s.out_len = 1;
-    const uint32_t sid = b.add_site(std::move(s));
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32(149), {},
-        [&](ValueId iv, const std::vector<ValueId>&) {
-          const ValueId v = b.extract(arr, {iv});
-          if (reject_mid_chunk) {
-            const ValueId is79 = b.cmp(CmpOp::Eq, iv, b.constant_i32(79));
-            b.if_else(
-                is79,
-                [&]() {
-                  b.reject("mid-chunk reject");
-                  return std::vector<ValueId>{};
-                },
-                [&]() { return std::vector<ValueId>{}; });
-          }
-          const ValueId sc = b.call_kernel(sid, {v}, {Type::scalar()})[0];
-          b.target_add(sc);
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32(149), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId v = b.extract(arr, {iv});
+                 if (reject_mid_chunk) {
+                   const ValueId is79 =
+                       b.cmp(CmpOp::Eq, iv, b.constant_i32(79));
+                   b.if_else(
+                       is79,
+                       [&]() {
+                         b.reject("mid-chunk reject");
+                         return std::vector<ValueId>{};
+                       },
+                       [&]() { return std::vector<ValueId>{}; });
+                 }
+                 b.target_add(b.binary(BinaryOp::Mul, v, b.constant(1.5)));
+                 return std::vector<ValueId>{};
+               });
     const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
     M->m.or_op_law(for_oi, kForBlock | kForChunkReduce);
-    M->ad = build_reverse_ad(M->m, M->lp);
-    lower_to_core(M->m);
-    // Ensure the forward loop keeps kForBlock | kForChunkReduce
-    // (plan_block_loop refuses the CallKernel body, exercising non-block
-    // lower_chunk_for).
-    for (OpId oi : M->m.region(M->m.functions[M->ad.fwd_fn].body).ops)
-      if (M->m.op(oi).kind == OpKind::For)
-        M->m.or_op_law(oi, kForBlock | kForChunkReduce);
+    layout_values(M->m);
+    expect_true("block chunk_reduce is block-planner eligible",
+                plan_block_loop(M->m, M->m.functions[M->lp],
+                                M->m.op(for_oi).first_region, nullptr));
+    M->ad.fwd_fn = M->lp;
     return M;
   };
 
@@ -930,22 +904,135 @@ void test_nonblock_chunk_reduce() {
   x[66] = -1e16;
   for (int i = 128; i < 150; ++i) x[(size_t)i] = 0.25;
 
-  auto M_ok = make_chunk_model(false, false);
-  same_on_jit("non-block chunk_reduce normal", *M_ok, x);
+  auto run_lp = [&](const Model& M, const std::shared_ptr<const JitRunner>& jit,
+                    std::string* err, double* out_lp) {
+    SiteStorage storage(M.m);
+    EvalState eval;
+    IrFrame f;
+    std::vector<double> vals((size_t)M.m.n_vals, 0.0);
+    prefill_frame(M.m, vals);
+    f.vals = vals.data();
+    f.n_vals = M.m.n_vals;
+    storage.bind(M.m, f, eval);
+    JitRunner::bind_sites(M.m, f);
+    const ValueId p = M.m.functions[M.lp].params[0];
+    const int64_t off = M.m.val_offset[p.v];
+    for (size_t k = 0; k < x.size(); ++k) vals[(size_t)off + k] = x[k];
+    const int rc = jit ? jit->run(M.m, M.lp, f) : interpret(M.m, M.lp, f);
+    *out_lp = f.lp;
+    if (rc != 0) {
+      if (f.exception) {
+        try {
+          std::rethrow_exception(f.exception);
+        } catch (const std::exception& e) {
+          *err = e.what();
+        }
+      } else {
+        *err = "non-zero rc without exception";
+      }
+    }
+    return rc;
+  };
 
-  auto M_err = make_chunk_model(true, false);
-  same_throw_on_jit("non-block chunk_reduce mid-chunk reject", *M_err, x, true);
+  auto M_ok = make_chunk_model(false);
+  const auto code_ok = compile(*M_ok, "block chunk_reduce normal");
+  expect_true("block chunk_reduce normal compiles: " + code_ok->fallback(),
+              code_ok->compiled());
+  if (code_ok->compiled()) {
+    expect_true("block chunk_reduce normal runs native",
+                code_ok->runs_native(M_ok->lp));
+    std::string ierr, jerr;
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_lp(*M_ok, nullptr, &ierr, &ilp);
+    const int jrc = run_lp(*M_ok, code_ok, &jerr, &jlp);
+    expect_true("block chunk_reduce normal rc == 0", irc == 0 && jrc == 0);
+    expect_true("block chunk_reduce normal lp == 12.75",
+                same_value(ilp, 12.75));
+    expect_true("block chunk_reduce normal interp == jit",
+                same_value(ilp, jlp));
+  }
 
-  // Trigger a C++ exception inside a kernel on trip 79 (mid chunk 1, after
-  // chunk 0 committed and chunk 1 recorded positive values on trips 64..78).
-  std::vector<double> x_kerr(150, 0.5);
-  x_kerr[0] = 1e16;
-  x_kerr[1] = 1.0;
-  x_kerr[2] = 0.5;
-  x_kerr[79] = -1.0;
-  auto M_kerr = make_chunk_model(false, true);
-  same_throw_on_jit("non-block chunk_reduce mid-chunk kernel throw", *M_kerr,
-                    x_kerr, true);
+  auto M_err = make_chunk_model(true);
+  const auto code_err = compile(*M_err, "block chunk_reduce mid-chunk reject");
+  expect_true(
+      "block chunk_reduce mid-chunk reject compiles: " + code_err->fallback(),
+      code_err->compiled());
+  if (code_err->compiled()) {
+    expect_true("block chunk_reduce mid-chunk reject runs native",
+                code_err->runs_native(M_err->lp));
+    std::string ierr, jerr;
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_lp(*M_err, nullptr, &ierr, &ilp);
+    const int jrc = run_lp(*M_err, code_err, &jerr, &jlp);
+    expect_true("block chunk_reduce mid-chunk reject both throw",
+                irc != 0 && jrc != 0);
+    expect_true("block chunk_reduce mid-chunk reject same error", ierr == jerr);
+    expect_true("block chunk_reduce mid-chunk reject same lp",
+                same_value(ilp, jlp));
+  }
+
+  // Guarded Extract shorter than trip count (fails contig_checks): 128-trip
+  // kForBlock | kForChunkReduce loop guarded by iv < 64 adding a[iv] from a
+  // 64-element array [1e16, 1, -1e16, 0, ...] must preserve 64-lane chunk
+  // reduction (lp == 1.0) on both interpreter and JIT (via fallback).
+  {
+    Model M_g;
+    Builder b(M_g.m);
+    M_g.lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId arr = b.param(Type::vec(64));
+    const ValueId c64 = b.constant_i32(64);
+    b.for_loop(b.constant_i32(0), b.constant_i32(127), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId in_range = b.cmp(CmpOp::Lt, iv, c64);
+                 b.if_else(
+                     in_range,
+                     [&]() {
+                       b.target_add(b.extract(arr, {iv}));
+                       return std::vector<ValueId>{};
+                     },
+                     [&]() { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+    const OpId for_oi = M_g.m.region(M_g.m.functions[M_g.lp].body).ops.back();
+    M_g.m.or_op_law(for_oi, kForBlock | kForChunkReduce);
+    layout_values(M_g.m);
+    expect_true("guarded contig chunk_reduce is block-planner eligible",
+                plan_block_loop(M_g.m, M_g.m.functions[M_g.lp],
+                                M_g.m.op(for_oi).first_region, nullptr));
+    M_g.ad.fwd_fn = M_g.lp;
+    std::vector<double> gx(64, 0.0);
+    gx[0] = 1e16;
+    gx[1] = 1.0;
+    gx[2] = -1e16;
+    auto run_g = [&](const std::shared_ptr<const JitRunner>& jit,
+                     double* out_lp) {
+      SiteStorage storage(M_g.m);
+      EvalState eval;
+      IrFrame f;
+      std::vector<double> vals((size_t)M_g.m.n_vals, 0.0);
+      prefill_frame(M_g.m, vals);
+      f.vals = vals.data();
+      f.n_vals = M_g.m.n_vals;
+      storage.bind(M_g.m, f, eval);
+      JitRunner::bind_sites(M_g.m, f);
+      const int64_t off = M_g.m.val_offset[arr.v];
+      for (size_t k = 0; k < gx.size(); ++k) vals[(size_t)off + k] = gx[k];
+      const int rc =
+          jit ? jit->run(M_g.m, M_g.lp, f) : interpret(M_g.m, M_g.lp, f);
+      *out_lp = f.lp;
+      return rc;
+    };
+    const auto code_g = compile(M_g, "guarded contig chunk_reduce");
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_g(nullptr, &ilp);
+    const int jrc =
+        code_g->compiled() ? run_g(code_g, &jlp) : run_g(nullptr, &jlp);
+    expect_true("guarded contig chunk_reduce rc == 0", irc == 0 && jrc == 0);
+    expect_true("guarded contig chunk_reduce interp lp == 1.0",
+                same_value(ilp, 1.0));
+    expect_true("guarded contig chunk_reduce interp == jit",
+                same_value(ilp, jlp));
+  }
 }
 
 // While loop carrying two wide (L = 40 > 16) vectors swapped each trip,
@@ -1260,7 +1347,7 @@ int main() {
       {"insert_vec_and_save_old", test_insert_vec_and_save_old},
       {"scatter_add_and_gather_from", test_scatter_add_and_gather_from},
       {"compensated_ad_variants", test_compensated_ad_variants},
-      {"nonblock_chunk_reduce", test_nonblock_chunk_reduce},
+      {"block_chunk_reduce", test_block_chunk_reduce},
       {"while_parallel_yield_wide", test_while_parallel_yield_wide},
       {"rng_and_non_fill_once_arg", test_rng_and_non_fill_once_arg},
       {"cold_messages_and_errors", test_cold_messages_and_errors},
