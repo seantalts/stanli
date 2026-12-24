@@ -172,31 +172,15 @@ void h_adj_fma_fold(IrFrame* f, const AdjRuleSlot* r) noexcept {
 }
 
 void h_adj_fma_fold_alias(IrFrame* f, const AdjRuleSlot* r) noexcept {
-  const double* const av = f->vals + r->va;
-  const double* const bv = f->vals + r->vb;
-  const double* const sv = f->vals + r->vseed;
-  double* const adj = f->adj;
-  double* const ca = r->ca >= 0 ? adj + r->ca : nullptr;
-  double* const cb = r->cb >= 0 ? adj + r->cb : nullptr;
-  double* const cc = r->cc >= 0 ? adj + r->cc : nullptr;
-  double* const ea = r->ea >= 0 ? adj + r->ea : nullptr;
-  double* const eb = r->eb >= 0 ? adj + r->eb : nullptr;
-  double* const ec = r->ec >= 0 ? adj + r->ec : nullptr;
-  const bool neg_p = r->neg_p != 0;
-  const bool neg_c = r->neg_c != 0;
-  for (int64_t n = 0; n < r->len; ++n) {
-    const double t = sv[n];
-    const int64_t ia = n * r->sa, ib = n * r->sb, ic = n * r->sc;
-    const double pa = t * bv[ib], pb = t * av[ia];
-    if (ca)
-      h_fold_cell(ca + ia, ea ? ea + ia : nullptr,
-                  neg_p ? -0.0 - pa : -0.0 + pa);
-    if (cb)
-      h_fold_cell(cb + ib, eb ? eb + ib : nullptr,
-                  neg_p ? -0.0 - pb : -0.0 + pb);
-    if (cc)
-      h_fold_cell(cc + ic, ec ? ec + ic : nullptr, neg_c ? -0.0 - t : -0.0 + t);
-  }
+  const vmvec::VmFmaFoldRule v{
+      off32(r->ca),    off32(r->ea),
+      off32(r->cb),    off32(r->eb),
+      off32(r->cc),    off32(r->ec),
+      off32(r->va),    off32(r->vb),
+      off32(r->vseed), (uint32_t)r->len,
+      r->sa,           r->sb,
+      r->sc,           (uint8_t)((r->neg_p ? 1u : 0u) | (r->neg_c ? 2u : 0u))};
+  vmvec::vm_adj_fma_fold_alias(v, f->vals, f->adj);
 }
 
 int32_t h_log_mix_v(IrFrame* f, const AdjRuleSlot* r) noexcept {

@@ -1974,10 +1974,11 @@ struct ColdCtx {
             put(cc, ic, d[2]);
             continue;
           }
-          const double pa = t * bv[ib], pb = t * av[ia];
-          put(ca, ia, neg_p ? z - pa : z + pa);
-          put(cb, ib, neg_p ? z - pb : z + pb);
-          put(cc, ic, neg_c ? z - t : z + t);
+          vmvec::fma_pb_elem(
+              av[ia], bv[ib], t, z, neg_p, neg_c,
+              [&](double x) { put(ca, ia, x); },
+              [&](double x) { put(cb, ib, x); },
+              [&](double x) { put(cc, ic, x); });
         }
         return;
       }
