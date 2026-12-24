@@ -7758,15 +7758,26 @@ ValueId prune_additive_terms(
 
   // Each rebuilt op is placed directly after the op that defined the original
   // value in its own region, preserving SSA dominance across all uses.
-  std::unordered_map<uint32_t, ValueId> memo;
+  // Memo key pairs (value id, can_mutate) so a read-only visit through a
+  // shared ancestor never interferes with a single-use visit.
+  std::unordered_map<uint64_t, ValueId> memo;
 
-  std::function<ValueId(ValueId)> prune = [&](ValueId v) -> ValueId {
+  // Propagate `can_mutate` down the recursion: pure ops (Add/Sub/Neg/Select)
+  // emit fresh SSA values and may still simplify through shared ancestors
+  // (e.g. hoisting shared subexpressions), while in-place region rewrites
+  // (If/For) require `cur_mutate` (every ancestor from `result`, plus `v`
+  // itself, has use_count <= 1) so no nonlinear/shared consumer is corrupted.
+  std::function<ValueId(ValueId, bool)> prune =
+      [&](ValueId v, bool can_mutate) -> ValueId {
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
     const auto dit = def_op.find(v.v);
     if (dit == def_op.end()) return is_drop(v) ? ValueId{} : v;
-    const auto mit = memo.find(v.v);
+    const bool cur_mutate = can_mutate && use_count[v.v] <= 1;
+    const uint64_t memo_key =
+        (static_cast<uint64_t>(v.v) << 1) | (cur_mutate ? 1u : 0u);
+    const auto mit = memo.find(memo_key);
     if (mit != memo.end()) return mit->second;
 
     const OpId oi = dit->second;
@@ -7782,8 +7793,8 @@ ValueId prune_additive_terms(
       handled = true;
       const ValueId lhs = m.in(op, 0);
       const ValueId rhs = m.in(op, 1);
-      const ValueId pl = prune(lhs);
-      const ValueId pr = prune(rhs);
+      const ValueId pl = prune(lhs, cur_mutate);
+      const ValueId pr = prune(rhs, cur_mutate);
       if ((BinaryOp)op.sub == BinaryOp::Add) {
         if (!pl.valid() && !pr.valid())
           res = ValueId{};
@@ -7814,7 +7825,7 @@ ValueId prune_additive_terms(
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       handled = true;
       const ValueId arg = m.in(op, 0);
-      const ValueId pa = prune(arg);
+      const ValueId pa = prune(arg, cur_mutate);
       if (!pa.valid())
         res = ValueId{};
       else if (pa == arg)
@@ -7829,8 +7840,8 @@ ValueId prune_additive_terms(
         handled = true;
         const ValueId tv = m.in(op, 1);
         const ValueId fv = m.in(op, 2);
-        const ValueId pt = prune(tv);
-        const ValueId pf = prune(fv);
+        const ValueId pt = prune(tv, cur_mutate);
+        const ValueId pf = prune(fv, cur_mutate);
         if (!pt.valid() && !pf.valid())
           res = ValueId{};
         else if (pt == tv && pf == fv)
@@ -7843,7 +7854,7 @@ ValueId prune_additive_terms(
       }
     } else if (op.kind == OpKind::If && op.n_regions == 2 &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
-               use_count[v.v] <= 1) {
+               cur_mutate) {
       const ValueId cond = m.in(op, 0);
       if (cond_allows(cond)) {
         const int j = def_out[v.v];
@@ -7853,8 +7864,8 @@ ValueId prune_additive_terms(
         const OpId y1_oi = m.region(r1).ops.back();
         const ValueId yt = m.in(m.op(y0_oi), j);
         const ValueId yf = m.in(m.op(y1_oi), j);
-        const ValueId pt = prune(yt);
-        const ValueId pf = prune(yf);
+        const ValueId pt = prune(yt, cur_mutate);
+        const ValueId pf = prune(yf, cur_mutate);
         handled = true;
         if (!pt.valid() && !pf.valid()) {
           res = ValueId{};
@@ -7878,7 +7889,7 @@ ValueId prune_additive_terms(
       }
     } else if (op.kind == OpKind::For && op.n_regions == 1 &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
-               use_count[v.v] <= 1 && cond_allows(m.in(op, 0)) &&
+               cur_mutate && cond_allows(m.in(op, 0)) &&
                cond_allows(m.in(op, 1))) {
       const int j = def_out[v.v];
       const RegionId r_body = op.region_id(0);
@@ -7902,8 +7913,8 @@ ValueId prune_additive_terms(
             delta = n0;
           if (delta.valid()) {
             handled = true;
-            const ValueId p_init = prune(init);
-            const ValueId p_delta = prune(delta);
+            const ValueId p_init = prune(init, cur_mutate);
+            const ValueId p_delta = prune(delta, cur_mutate);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
@@ -7936,11 +7947,11 @@ ValueId prune_additive_terms(
       res = ValueId{};
     }
 
-    memo[v.v] = res;
+    memo[memo_key] = res;
     return res;
   };
 
-  const ValueId final_res = prune(result);
+  const ValueId final_res = prune(result, use_count[result.v] <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
   // Never remove any pinned op (kEffect, kMayThrow, kKeepUnread) or any op

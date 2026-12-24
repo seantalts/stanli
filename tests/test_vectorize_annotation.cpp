@@ -803,6 +803,61 @@ model { y ~ p(mu); }
   const Run rp = run("shared_pinned", pinned, data, {0.5});
   same("shared cond pinned: lp", rp.lp, 13.0);
   same("shared cond pinned: grad", rp.grad[0], 6.0);
+  // A loop output consumed by a shared Add (or Sub) that feeds a nonlinear use
+  // must not be mutated in place either.
+  const std::string shared_add = R"(
+functions {
+  @vectorize
+  real a_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    z += mu;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ a(mu); }
+)";
+  const Run ra = run("shared_add", shared_add, R"({"N": 1, "y": [2]})", {0.1});
+  near("shared add: lp", ra.lp, 122.96, 1e-12);
+  near("shared add: grad", ra.grad[0], 133.2, 1e-12);
+  const std::string shared_sub = R"(
+functions {
+  @vectorize
+  real s_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    z -= 0.1;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ s(mu); }
+)";
+  // Pure constant -0.1 is dropped from the additive copy only, leaving the
+  // loop and square(z) untouched (so lp shifts by +0.1 and grad is exact).
+  const Run rs = run("shared_sub", shared_sub, R"({"N": 1, "y": [2]})", {0.5});
+  near("shared sub: lp", rs.lp, 166.26, 1e-12);
+  near("shared sub: grad", rs.grad[0], 129.0, 1e-12);
+  const std::string shared_if = R"(
+functions {
+  @vectorize
+  real si_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    if (y > 0) z += mu;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ si(mu); }
+)";
+  const Run rsi = run("shared_if", shared_if, R"({"N": 1, "y": [2]})", {0.1});
+  near("shared if: lp", rsi.lp, 122.96, 1e-12);
+  near("shared if: grad", rsi.grad[0], 133.2, 1e-12);
 }
 
 // @vectorize composes with @grad and @vjp: the gradient comes from their
