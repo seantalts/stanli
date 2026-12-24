@@ -167,7 +167,6 @@ VmDual vm_series_dual(double x, double k) {
   double cn = std::cos(px), dcn_x = -std::sin(px) * p, dcn_k = 0.0;
   double R = 0.0, dR_x = 0.0, dR_k = 0.0;
   double V = 0.0, dV_x = 0.0, dV_k = 0.0;
-  const double inv_k2 = 1.0 / (k * k);
   for (int n = 1; n < p; ++n) {
     const double pm = p - n;
     const double sn_next = sn * c - cn * s;
@@ -182,13 +181,12 @@ VmDual vm_series_dual(double x, double k) {
     cn = cn_next;
     dcn_x = dcn_nx;
     dcn_k = dcn_nk;
-    const double a1 = 2.0 * pm / k + R;
-    const double da1_x = dR_x;
-    const double da1_k = -2.0 * pm * inv_k2 + dR_k;
-    const double R_new = 1.0 / a1;
-    const double neg_r2 = -R_new * R_new;
-    dR_x = neg_r2 * da1_x;
-    dR_k = neg_r2 * da1_k;
+    // Rewrite R_new = 1 / (2*pm/k + R) = k / (2*pm + k*R) so dR/dk avoids
+    // forming 1 / (k * k), which overflows for valid tiny k (e.g. 1e-154).
+    const double inv_D = 1.0 / (2.0 * pm + k * R);
+    const double R_new = k * inv_D;
+    dR_x = -(R_new * (R_new * dR_x));
+    dR_k = inv_D * (2.0 * pm * inv_D) - R_new * (R_new * dR_k);
     R = R_new;
     const double a2 = sn / pm + V;
     const double da2_x = dsn_x / pm + dV_x;

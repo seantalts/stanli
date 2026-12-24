@@ -898,6 +898,21 @@ void von_mises_cases() {
     for (double k : {0.7, 5.0, 30.0, 70.0})
       tail_case(op, kVm, 3, {{0.6, -1.1}, {0.2, -0.5}, {k, k + 1}}, 7, 1.0, {},
                 false, true);
+  // Valid tiny concentration must not overflow 1 / (k * k) in vm_series_dual.
+  for (uint16_t op : kVmOps) {
+    Call c;
+    c.opcode = op;
+    c.in = {{1.0}, {0.0}, {1e-154}};
+    c.active = {true, true, true};
+    c.out_adj = 1.0;
+    c.init = 0.0;
+    const Result r = run_kernel(c);
+    if (r.threw || !std::isfinite(r.adj[2][0])) {
+      ++failures;
+      std::printf("FAIL von_mises tiny k=%g op=%u adj2=%.17g\n", 1e-154,
+                  (unsigned)op, r.adj[2].empty() ? 0.0 : r.adj[2][0]);
+    }
+  }
 }
 
 const uint16_t kNbOps[2] = {stanli::OP_NEG_BINOMIAL_2_LCDF,

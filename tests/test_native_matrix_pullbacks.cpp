@@ -562,6 +562,25 @@ static void chol_warmed_arena(bool unblocked_only) {
       chol_vs_stan(ctx, b, seed_of(n), tag);
     }
   }
+  // Large finite seed must not overflow 2.0 * a11 before multiplying by l10.
+  {
+    int dims[] = {2};
+    double L[4] = {1.0, 0.1, 0.0, 0.5};
+    double G[4] = {0.0, 0.0, 0.0, 1e308};
+    double adj[4] = {0.0, 0.0, 0.0, 0.0};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 4};
+    ctx.in_adj[0] = {adj, 4};
+    ctx.out = {L, 4};
+    ctx.out_adj_vec = {G, 4};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    const double want_a10 = -(1e308 * 0.1) - (1e308 * 0.1);
+    check(adj[1], want_a10, "Cholesky n=2 large finite seed a10", true);
+    check(adj[3], 1e308, "Cholesky n=2 large finite seed a11", true);
+  }
 }
 
 // A scaling-and-squaring matrix exponential coded independently of

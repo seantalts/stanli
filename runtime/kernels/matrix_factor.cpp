@@ -151,7 +151,8 @@ void chol_bwd_small(KernelCtx& ctx, int64_t n) {
   const double l00 = L_A[0], l10 = L_A[1], l11 = L_A[3];
   double g00 = L_adj[0], g10 = L_adj[1], g11 = L_adj[3];
   const double a11 = 0.5 * g11 / l11;
-  g10 -= 2.0 * a11 * l10;
+  g10 -= a11 * l10;
+  g10 -= a11 * l10;
   const double a10 = g10 / l00;
   g00 -= g10 * l10 / l00;
   const double a00 = 0.5 * g00 / l00;
