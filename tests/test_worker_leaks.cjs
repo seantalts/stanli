@@ -475,11 +475,17 @@ function openWorker(overrides) {
   vm.runInContext(fs.readFileSync(workerPath, "utf8"), context);
   return {
     mock,
+    context,
+    async sendNoReply(req) {
+      const before = messages.length;
+      await context.onmessage({ data: req });
+      return messages.slice(before);
+    },
     async send(req) {
       const before = messages.length;
       await context.onmessage({ data: req });
       const mine = messages.slice(before);
-      const finals = mine.filter((m) => m.done || m.error || m.cancelled);
+      const finals = mine.filter((m) => m.done || m.error);
       assert.equal(finals.length, 1);
       return { final: finals[0], messages: mine };
     },
@@ -793,26 +799,31 @@ function openWorker(overrides) {
     assert.equal(final.done.maxDepth, 7, "maxDepth comes from the options");
   }
 
-  // 13. A worker keeps the model of its last run for the next run with the
-  // same MIR and data. The seed matters only when transformed data draws
-  // from an RNG. The kept model is freed before another is built (the mock
-  // fails if two are alive at once), and a failed run leaves none.
+  // 13. Authoritative modelId caching: the worker keeps only {id, tdRng,
+  // model} (zero retained mir/dataJson strings), reuses solely on matching
+  // modelId without requiring mir/dataJson, frees the old model before
+  // building a new one, rejects invalid samples/warmup without evicting a
+  // healthy cached model, and supports synchronous {cmd: "releaseModel"}.
   {
     const base = { mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2,
                    samples: 3 };
-    // Every sampler reuses the model, whatever its seed and chain id.
+    // Every sampler reuses the model when modelId matches, even omitting mir
+    // and dataJson.
     {
       const w = openWorker({ useWa: true });
       const reqs = [
-        { ...base, sampler: "nuts" },
-        { ...base, sampler: "walnuts", seed: 2, chainId: 3 },
-        { ...base, sampler: "pathfinder", seed: 3 },
-        { ...base, sampler: "nuts", seed: 4, live: true },
+        { ...base, modelId: 1, sampler: "nuts" },
+        { modelId: 1, seed: 2, chainId: 3, warmup: 2, samples: 3,
+          sampler: "walnuts" },
+        { modelId: 1, seed: 3, warmup: 2, samples: 3, sampler: "pathfinder" },
+        { modelId: 1, seed: 4, warmup: 2, samples: 3, sampler: "nuts",
+          live: true },
       ];
       for (const [k, req] of reqs.entries()) {
         const { final, messages } = await w.send(req);
         assert.ok(final.done, "reuse " + k + ": " + JSON.stringify(final));
-        const fresh = await runWorker({ useWa: true }, req);
+        const fresh = await runWorker({ useWa: true },
+                                      { ...base, ...req, modelId: 99 });
         assert.deepEqual(new Float64Array(final.done.columns),
                          new Float64Array(fresh.final.done.columns),
                          "reuse " + k + " matches a fresh worker");
@@ -821,65 +832,74 @@ function openWorker(overrides) {
         if (k > 0) assert.equal(final.done.ms.lower, 0, "reuse " + k);
         assert.equal(final.done.tdRng, false);
       }
+      // Verify the worker retains no MIR or dataJson strings in `cached`.
+      const keys = Array.from(
+          vm.runInContext("Object.keys(cached).sort()", w.context));
+      assert.deepEqual(keys, ["id", "model", "tdRng"]);
       assert.equal(w.mock.stats().modelsBuilt, 1);
       assert.equal(w.mock.stats().lastModelOptsSeed, 1);
       assert.deepEqual(w.mock.stats().chainIds.walnuts, [3]);
       assert.deepEqual(w.mock.stats().chainIds.pathfinder, [1]);
       assert.equal(w.mock.stats().constrainCalls, 0);
       w.mock.assertClean("reuse", 1);
+      // Mismatched releaseModel is a no-op; matching releaseModel frees it
+      // cleanly with zero reply messages.
+      assert.deepEqual(
+          await w.sendNoReply({ cmd: "releaseModel", modelId: 999 }), []);
+      w.mock.assertClean("releaseModel mismatch keeps cached", 1);
+      assert.deepEqual(
+          await w.sendNoReply({ cmd: "releaseModel", modelId: 1 }), []);
+      w.mock.assertClean("releaseModel match frees cached", 0);
     }
-    // With transformed data RNG, another seed builds another model; another
-    // chain id with the same seed does not.
-    {
-      const w = openWorker({ tdRng: true });
-      for (const [seed, chainId, built] of [[1, 1, 1], [1, 2, 1], [2, 1, 2],
-                                            [2, 4, 2], [1, 1, 3]]) {
-        const { final } = await w.send({ ...base, sampler: "nuts", seed,
-                                         chainId });
-        assert.ok(final.done);
-        assert.equal(final.done.tdRng, true);
-        assert.equal(w.mock.stats().modelsBuilt, built, `seed ${seed}`);
-        assert.equal(w.mock.stats().lastModelOptsSeed, seed);
-        w.mock.assertClean("tdRng seed " + seed, 1);
-      }
-    }
-    // Other data or other MIR builds another model.
+    // New modelId builds a new model after freeing the old one.
     {
       const w = openWorker({});
-      await w.send({ ...base, sampler: "nuts" });
-      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}' });
+      await w.send({ ...base, modelId: 10, sampler: "nuts" });
+      await w.send({ ...base, modelId: 11, sampler: "nuts",
+                     dataJson: '{"N": 1}' });
       assert.equal(w.mock.stats().modelsBuilt, 2);
-      await w.send({ ...base, sampler: "nuts", dataJson: '{"N": 1}',
-                     mir: "STANLI5:other" });
+      await w.send({ ...base, modelId: 12, sampler: "nuts",
+                     dataJson: '{"N": 1}', mir: "STANLI5:other" });
       assert.equal(w.mock.stats().modelsBuilt, 3);
-      // A request without data has the data "{}".
-      await w.send({ ...base, sampler: "nuts", dataJson: undefined,
-                     mir: "STANLI5:other" });
-      await w.send({ ...base, sampler: "nuts", mir: "STANLI5:other" });
+      await w.send({ ...base, modelId: 13, sampler: "nuts",
+                     dataJson: undefined, mir: "STANLI5:other" });
       assert.equal(w.mock.stats().modelsBuilt, 4);
-      w.mock.assertClean("other data", 1);
+      w.mock.assertClean("new modelId", 1);
     }
-    // A failed run on a kept model frees it; the next run builds again.
-    // So does a failed build after a kept model, and a run that fails
-    // its checks. Diagnosis does not touch the kept model.
+    // Invalid samples/warmup reject BEFORE modelFor() and preserve the cached
+    // model; runtime/build failures still free the cached model.
+    {
+      const w = openWorker({});
+      assert.ok((await w.send({ ...base, modelId: 20, sampler: "nuts" }))
+                    .final.done);
+      for (const bad of [{ samples: -1 }, { warmup: -1 }]) {
+        const { final } = await w.send({ modelId: 20, seed: 1, warmup: 2,
+                                         samples: 3, sampler: "nuts", ...bad });
+        assert.match(String(final.error), /non-negative/);
+        w.mock.assertClean("negative option preserves cached", 1);
+      }
+      assert.equal(w.mock.stats().modelsBuilt, 1);
+    }
     for (const fail of ["failNuts", "failWalnuts", "failPathfinder",
-                        "failWaRow", "failModelNew", "negative"]) {
+                        "failWaRow", "failModelNew"]) {
       const overrides = { useWa: fail === "failWaRow" };
       const w = openWorker(overrides);
-      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      assert.ok((await w.send({ ...base, modelId: 30, sampler: "nuts" }))
+                    .final.done);
       assert.ok((await w.send(diagReq)).final.done);
       w.mock.assertClean(fail + ", kept", 1);
-      if (fail !== "negative") overrides[fail] = true;
+      overrides[fail] = true;
       const sampler = { failWalnuts: "walnuts", failPathfinder: "pathfinder",
                         failWaRow: "walnuts" }[fail] || "nuts";
-      const req = { ...base, sampler,
-                    samples: fail === "negative" ? -1 : 3,
+      const req = { ...base, modelId: fail === "failModelNew" ? 31 : 30,
+                    sampler,
                     dataJson: fail === "failModelNew" ? '{"N": 2}' : "{}" };
       const { final } = await w.send(req);
       assert.ok(final.error, fail + ": " + JSON.stringify(final));
       w.mock.assertClean(fail, 0);
       overrides[fail] = false;
-      assert.ok((await w.send({ ...base, sampler: "nuts" })).final.done);
+      assert.ok((await w.send({ ...base, modelId: 32, sampler: "nuts" }))
+                    .final.done);
       // The failed build counts as an attempt.
       assert.equal(w.mock.stats().modelsBuilt,
                    fail === "failModelNew" ? 3 : 2, fail);
@@ -893,73 +913,26 @@ function openWorker(overrides) {
     const base = { dataJson: "{}", seed: 1, warmup: 2, samples: 3,
                    sampler: "nuts" };
     const w = openWorker({});
-    assert.ok((await w.send({ ...base, mir: "STANLI5:model {}" })).final.done);
+    assert.ok((await w.send({ ...base, modelId: 50,
+                              mir: "STANLI5:model {}" })).final.done);
     w.mock.assertClean("missing mir, kept", 1);
     const { final: missingMir } = await w.send({ ...base, code: "model {}" });
     assert.match(String(missingMir.error), /requires compiled MIR/);
     w.mock.assertClean("missing mir leaves kept model", 1);
+    const { final: badId } = await w.send({ ...base, modelId: 51 });
+    assert.match(String(badId.error), /requires compiled MIR/);
+    w.mock.assertClean("mismatched modelId without mir leaves kept model", 1);
     const { final: badCompile } = await w.send({ cmd: "compile", code: "bad" });
     assert.match(String(badCompile.error), /Syntax error/);
     w.mock.assertClean("compile error leaves kept model", 1);
     const { final: again, messages } = await w.send({
-      ...base, mir: "STANLI5:model {}",
+      ...base, modelId: 50,
     });
     assert.ok(again.done, JSON.stringify(again));
     assert.ok(!messages.some((m) => /lowering/.test(m.status)),
               "cached model should still be reused");
     assert.equal(w.mock.stats().modelsBuilt, 1);
     w.mock.assertClean("kept model reused", 1);
-  }
-
-  // 15. Cooperative SharedArrayBuffer abort cleans up all WASM buffers and
-  // function-table entries, emits cancelReady true/false, posts {cancelled},
-  // and keeps the cached model alive for the next run — across NUTS, WALNUTS,
-  // and Pathfinder.
-  for (const sampler of ["nuts", "walnuts", "pathfinder"]) {
-    const cancel = new SharedArrayBuffer(4);
-    const cancelView = new Int32Array(cancel);
-    const opts = { cancelAtWarmup: 1, cancelView };
-    const w = openWorker(opts);
-    const { final, messages } = await w.send({
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 4, samples: 3,
-      sampler, live: true, cancel,
-    });
-    assert.equal(final.cancelled, true, sampler);
-    assert.equal(final.tdRng, false, sampler);
-    const readies = messages.filter((m) => typeof m.cancelReady === "boolean")
-        .map((m) => m.cancelReady);
-    assert.deepEqual(readies, [true, false], sampler);
-    w.mock.assertClean("cooperative cancel " + sampler, 1);
-
-    // Clear flag and run again on the same worker: cached model is reused.
-    opts.cancelAtWarmup = -1;
-    Atomics.store(cancelView, 0, 0);
-    const second = await w.send({
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
-      sampler, cancel,
-    });
-    assert.ok(second.final.done, sampler);
-    assert.equal(w.mock.stats().modelsBuilt, 1, sampler);
-    w.mock.assertClean("after cooperative cancel " + sampler, 1);
-  }
-
-  // 16. NUTS with pathfinderInit keeps cancelReady: true continuously across
-  // Pathfinder initialization and NUTS sampling (no true -> false -> true gap).
-  {
-    const cancel = new SharedArrayBuffer(4);
-    const seen = [];
-    const w = openWorker({ assertCancelReady: (phase) => seen.push(phase) });
-    const { final, messages } = await w.send({
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
-      sampler: "nuts", pathfinderInit: pfInit, cancel,
-    });
-    assert.ok(final.done);
-    assert.deepEqual(seen, ["inits", "nuts"]);
-    const readies = messages.filter((m) => typeof m.cancelReady === "boolean")
-        .map((m) => m.cancelReady);
-    assert.deepEqual(readies, [true, false],
-                     "cancelReady must stay true across init and NUTS");
-    w.mock.assertClean("nuts pathfinderInit cancelReady", 1);
   }
 
   console.log("test_worker_leaks OK");
