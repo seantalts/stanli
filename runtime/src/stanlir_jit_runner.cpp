@@ -699,19 +699,13 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
                      .count();
   if (policy.stats)
     emit_diagnostic(
-        "cppjit: " + label + " target=" + c.stats.target +
-        " native_ops=" + std::to_string(c.stats.ops_native) +
-        " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
+        "cppjit: " + label + " target=" + c.stats.target + " native_ops=" +
+        std::to_string(c.stats.ops_native) + " fallback_ops=0" +
         " kernel_calls=" + std::to_string(c.stats.kernel_calls) +
         " block_loops=" + std::to_string(c.stats.block_loops) +
-        " guarded_loops=" + std::to_string(c.stats.guarded_loops) +
-        " vm_loops=" + std::to_string(c.stats.vm_loops) +
         " unrolled_loops=" + std::to_string(c.stats.unrolled_loops) +
         " env_spills=" + std::to_string(c.stats.env_spills) +
-        " code_bytes=" + std::to_string(c.stats.code_bytes) +
-        (c.stats.fallback_kinds.empty()
-             ? ""
-             : " fallback_kinds=" + c.stats.fallback_kinds));
+        " code_bytes=" + std::to_string(c.stats.code_bytes));
   finish("");
   return r;
 #elif defined(STANLI_HAS_WASM_JIT)
@@ -757,15 +751,11 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   }
   if (policy.stats)
     emit_diagnostic("stanli_jit: " + label +
-                    " wasm simd128 target=" + c.stats.target +
-                    " native_ops=" + std::to_string(c.stats.ops_native) +
-                    " fallback_ops=" + std::to_string(c.stats.ops_fallback) +
+                    " wasm simd128 target=" + c.stats.target + " native_ops=" +
+                    std::to_string(c.stats.ops_native) + " fallback_ops=0" +
                     " block_loops=" + std::to_string(c.stats.block_loops) +
                     " locals=" + std::to_string(c.stats.wasm_locals) +
-                    " dispatched=" + std::to_string(c.stats.wasm_dispatched) +
-                    (c.stats.fallback_kinds.empty()
-                         ? ""
-                         : " fallback_kinds=" + c.stats.fallback_kinds));
+                    " dispatched=" + std::to_string(c.stats.wasm_dispatched));
   const int32_t handle = stanli_wasm_jit_instantiate(
       c.code->wasm.data(), static_cast<int32_t>(c.code->wasm.size()));
   if (handle < 0) {
@@ -902,7 +892,10 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
               std::runtime_error("StanLIR: WebAssembly trap during execution"));
         return 1;
       }
-      if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
+      if (rc != 0) {
+        cppjit::h_chunk_unwind(&frame);
+        frame.lp_comp = 0.0;  // as run_vm_function leaves it
+      }
       if (I.count) {
         // The first run in WebAssembly says so, as a compile does: an
         // Emscripten build never reaches the summary at exit.

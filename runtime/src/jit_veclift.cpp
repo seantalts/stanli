@@ -288,11 +288,6 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
 
 Code::~Code() {
 #ifndef STANLI_NO_STDIO
-  for (const auto& s : slots)
-    if (s->count)
-      std::fprintf(stderr, "cppjit-fbcount: %s op=%u calls=%llu\n",
-                   s->label.c_str(), s->op,
-                   (unsigned long long)s->calls.load());
   for (const auto& c : block_counts)
     std::fprintf(stderr,
                  "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
@@ -410,8 +405,6 @@ Compiled compile(const Module& m,
       if (code->source.empty()) code->source.assign(m.types.size(), -1);
       code->source[y.v] = (int32_t)oi;
     }
-    code->skip = skip;
-    std::string kinds;
     c.stats.target =
         std::string(target.name()) + "/W" + std::to_string(target.f64_lanes());
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
@@ -456,8 +449,6 @@ Compiled compile(const Module& m,
       (void)dump;
       (void)dump_opt;
 #endif
-      if (!kinds.empty()) kinds += ";";
-      kinds += em.fallback_kinds();
       if (wasm) {
         wasm_fns.push_back(std::move(fn));
         wasm_entries.push_back(e);
@@ -516,7 +507,6 @@ Compiled compile(const Module& m,
       c.error = "no executable memory";
       return c;
     }
-    c.stats.fallback_kinds = kinds;
     c.code = std::move(code);
   } catch (const std::exception& e) {
     c.error = std::string("exception: ") + e.what();
@@ -551,7 +541,10 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept {
   const EntryFn fn = entry_fn(code, entry);
   if (!fn) return -1;
   const int32_t rc = mj::call_entry(fn, &frame, nullptr);
-  if (rc != 0) frame.lp_comp = 0.0;  // as run_vm_function leaves it
+  if (rc != 0) {
+    h_chunk_unwind(&frame);
+    frame.lp_comp = 0.0;  // as run_vm_function leaves it
+  }
   return rc;
 }
 
@@ -570,8 +563,6 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
       target_(target),
       W_(target.f64_lanes()) {
   // Developer switches (STANLI_DEBUG_SWITCHES builds only).
-  const char* lim = debug_env("STANLI_CPP_JIT_NATIVE_LIMIT");
-  native_limit_ = lim ? std::atoll(lim) : -1;
   no_block_ = debug_env("STANLI_CPP_JIT_NO_BLOCK") != nullptr;
   list_ops_ = debug_env("STANLI_CPP_JIT_LIST") != nullptr;
   why_ = debug_env("STANLI_CPP_JIT_WHY") != nullptr;
@@ -836,15 +827,6 @@ void Emitter::read_by(const Op& op) {
   }
 }
 
-std::string Emitter::fallback_kinds() const {
-  std::string s;
-  for (auto& kv : fb_kinds_) {
-    if (!s.empty()) s += ",";
-    s += kv.first + "x" + std::to_string(kv.second);
-  }
-  return s;
-}
-
 // ===========================================================================
 // The function
 // ===========================================================================
@@ -1063,69 +1045,32 @@ void Emitter::fail_if(Value cond) { b().trap_if(cond, 1); }
 
 void Emitter::fail_now() { b().ret(ci32(1)); }
 
-void Emitter::fallback(OpId oi, const Op& op, int depth, bool count,
-                       bool narrow) {
-  auto slot = std::make_unique<FallbackSlot>();
-  slot->m = &m_;
-  slot->sk = FallbackSkips{code_.skip.data(), code_.skip.size(),
-                           m_.data_pool.empty() ? nullptr : m_.data_pool.data(),
-                           code_.source.empty() ? nullptr : code_.source.data(),
-                           code_.source.size()};
-  slot->fn = fn_idx_;
-  slot->op = oi.v;
-  if (count_fb_) {
-    slot->count = true;
-    slot->label = std::string(kind_name(op.kind)) + "." +
-                  std::to_string(op.sub) + (depth > 0 ? "@loop" : "");
+void Emitter::store_cold_lp() {
+  for (int64_t k : {kKeyLp, kKeyLpComp}) {
+    const auto it = env_.find(k);
+    if (it != env_.end() && it->second.dirty) store_key(k, it->second.v);
   }
-  Value rc;
-  if (narrow && op.n_regions == 0) {
-    flush_range(kKeyMin, 0);
-    for (int k = 0; k < op.n_in; ++k)
-      flush_range(voff(in(op, k)), voff(in(op, k)) + L(in(op, k)));
-    for (int k = 0; k < op.n_out; ++k)
-      flush_range(voff(out(op, k)), voff(out(op, k)) + L(out(op, k)));
-    forget_frame();
-    last_adj_ = LastAdj{};
-    rc = b().call((const void*)&h_fallback, mj::sig_of(&h_fallback),
-                  {F_, ptr(slot.get())});
-  } else {
-    rc = call_helper((const void*)&h_fallback, mj::sig_of(&h_fallback),
-                     {F_, ptr(slot.get())});
-  }
-  code_.slots.push_back(std::move(slot));
+}
+
+void Emitter::emit_throw_logic(const char* msg) {
+  store_cold_lp();
+  const Value rc = b().call((const void*)&h_throw_logic,
+                            mj::sig_of(&h_throw_logic), {F_, ptr(msg)});
   check_rc(rc);
-  // The op wrote its outputs (and, with regions, whatever they write).
-  if (op.n_regions > 0) {
-    env_.clear();
-  } else {
-    for (int k = 0; k < op.n_out; ++k) forget_value(out(op, k));
-  }
-  if (!count) return;
-#ifndef STANLI_NO_STDIO  // no stderr to print to
-  if (why_) {
-    std::string ins, outs;
-    for (int k = 0; k < op.n_in; ++k) {
-      const ValueId v = in(op, k);
-      ins += std::to_string(L(v)) + (has_cell(v) ? "c" : "") + " ";
-    }
-    for (int k = 0; k < op.n_out; ++k)
-      outs += std::to_string(L(out(op, k))) + " ";
-    std::fprintf(stderr,
-                 "cppjit-why: d%d %s.%u law=%u fl=%u aux=%u in=[%s] out=[%s]\n",
-                 depth, kind_name(op.kind), op.sub, op.law, op.flags, op.aux,
-                 ins.c_str(), outs.c_str());
-  }
-#else
-  (void)depth;
-#endif
-  ++st_.ops_fallback;
-  if (op.kind == OpKind::CallKernel || op.kind == OpKind::Rng)
-    ++st_.kernel_calls;
-  char key[48];
-  std::snprintf(key, sizeof key, "%s.%u%s", kind_name(op.kind), op.sub,
-                depth > 0 ? "@loop" : "");
-  ++fb_kinds_[key];
+}
+
+void Emitter::emit_throw_invalid_arg(const char* msg) {
+  store_cold_lp();
+  const Value rc = b().call((const void*)&h_throw_invalid_arg,
+                            mj::sig_of(&h_throw_invalid_arg), {F_, ptr(msg)});
+  check_rc(rc);
+}
+
+void Emitter::emit_throw_tape_underflow(int32_t which) {
+  store_cold_lp();
+  b().call((const void*)&h_throw_tape_underflow,
+           mj::sig_of(&h_throw_tape_underflow), {F_, ci32(which)});
+  fail_now();
 }
 
 // ===========================================================================
@@ -1486,41 +1431,62 @@ bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
 }
 
 // Copies src to dst as one parallel assignment, such as a loop that yields
-// its carried values in another order. It reads every source before it
-// writes any destination, so it handles only values short enough to hold
-// in registers; it returns false for longer ones.
-bool Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
+// its carried values in another order. Short values go through registers;
+// longer overlapping values go through h_copy_parallel.
+void Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
                                    size_t n) {
   if (sequential_ok(src, dst, n)) {
     copy_values(src, dst, n);
-    return true;
+    return;
   }
+  bool fits_regs = true;
   for (size_t k = 0; k < n; ++k)
-    if (L(dst[k]) > kMaxUnroll) return false;
-  struct Lane {
-    Value v, i;
-    bool exact = false;
-  };
-  std::vector<std::vector<Lane>> got(n);
+    if (L(dst[k]) > kMaxUnroll) {
+      fits_regs = false;
+      break;
+    }
+  if (fits_regs) {
+    struct Lane {
+      Value v, i;
+      bool exact = false;
+    };
+    std::vector<std::vector<Lane>> got(n);
+    for (size_t k = 0; k < n; ++k) {
+      const int64_t len = L(dst[k]);
+      got[k].resize((size_t)len);
+      for (int64_t j = 0; j < len; ++j) {
+        Lane& g = got[k][(size_t)j];
+        const auto it = env_.find(voff(src[k]) + j);
+        if (it != env_.end()) {
+          g.i = it->second.i;
+          g.exact = it->second.iexact;
+        }
+        g.v = get(src[k], j);
+      }
+    }
+    for (size_t k = 0; k < n; ++k)
+      for (int64_t j = 0; j < L(dst[k]); ++j) {
+        const Lane& g = got[k][(size_t)j];
+        put(dst[k], j, g.v, g.i, g.exact);
+      }
+    return;
+  }
+  auto slot = std::make_unique<CopyParallelSlot>();
+  slot->pairs.reserve(n);
   for (size_t k = 0; k < n; ++k) {
     const int64_t len = L(dst[k]);
-    got[k].resize((size_t)len);
-    for (int64_t j = 0; j < len; ++j) {
-      Lane& g = got[k][(size_t)j];
-      const auto it = env_.find(voff(src[k]) + j);
-      if (it != env_.end()) {
-        g.i = it->second.i;
-        g.exact = it->second.iexact;
-      }
-      g.v = get(src[k], j);
-    }
+    if (len <= 0) continue;
+    flush_range(voff(src[k]), voff(src[k]) + len);
+    flush_range(voff(dst[k]), voff(dst[k]) + len);
+    slot->pairs.push_back(CopyPair{voff(dst[k]), voff(src[k]), len});
   }
-  for (size_t k = 0; k < n; ++k)
-    for (int64_t j = 0; j < L(dst[k]); ++j) {
-      const Lane& g = got[k][(size_t)j];
-      put(dst[k], j, g.v, g.i, g.exact);
-    }
-  return true;
+  if (slot->pairs.empty()) return;
+  const Value rc =
+      b().call((const void*)&h_copy_parallel, mj::sig_of(&h_copy_parallel),
+               {F_, ptr(slot.get())});
+  code_.copy_parallels.push_back(std::move(slot));
+  check_rc(rc);
+  for (size_t k = 0; k < n; ++k) forget_value(dst[k]);
 }
 
 // An If whose one arm fails and whose other arm is empty: a test and a
@@ -1561,8 +1527,8 @@ bool Emitter::lower_if(const Op& op, int depth) {
     if (!err_.empty()) return true;
     if (op.n_out > 0) {
       if (!y.valid()) return fail("if without yield"), true;
-      copy_values(&m_.operands[m_.op(y).first_in], &m_.operands[op.first_out],
-                  op.n_out);
+      copy_values_parallel(&m_.operands[m_.op(y).first_in],
+                           &m_.operands[op.first_out], op.n_out);
     }
     arms.push_back(Arm{b().current(), env_});
   }
@@ -1581,7 +1547,7 @@ void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
   const Value cap = b().load(Type::I64, F_, cap_at, kFrameTag);
   Value full = b().cmp(mj::Cond::Ge, top, cap);
   if (force_slow_) {
-    // A flag read at run time, as in with_slow_path.
+    // A flag read at run time, so that the optimizer keeps the fast arm.
     static const int32_t kTrue = 1;
     const Value f = b().load(Type::I32, ptr(&kTrue), 0);
     full = b().bor(full, b().cmp(mj::Cond::Ne, f, ci32(0)));
@@ -1655,7 +1621,6 @@ bool Emitter::lower_while(const Op& op, int depth) {
   if ((size_t)op.n_in != nb) return false;
   const ValueId* init = &m_.operands[op.first_in];
   const ValueId* outs = &m_.operands[op.first_out];
-  if (nb > 0 && !sequential_ok(init, before.args.data(), nb)) return false;
   OpId yb{}, ya{};
   for (OpId oi : before.ops)
     if (m_.op(oi).kind == OpKind::Yield) yb = oi;
@@ -1669,11 +1634,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
     return false;
   const ValueId* yb_vals = &m_.operands[yob.first_in + 1];
   const ValueId* ya_vals = &m_.operands[yoa.first_in];
-  if ((na > 0 && !sequential_ok(yb_vals, after.args.data(), na)) ||
-      (op.n_out > 0 && !sequential_ok(yb_vals, outs, op.n_out)) ||
-      (nb > 0 && !sequential_ok(ya_vals, before.args.data(), nb)))
-    return false;
-  if (nb > 0) copy_values(init, before.args.data(), nb);
+  if (nb > 0) copy_values_parallel(init, before.args.data(), nb);
   std::vector<int64_t> must;
   for (size_t k = 0; k < nb; ++k)
     if (L(before.args[k]) == 1) must.push_back(voff(before.args[k]));
@@ -1692,11 +1653,11 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const Env at_cond = env_;
   b().br_cond(c, body, {}, exit, {});
   b().set_block(body);
-  if (na > 0) copy_values(yb_vals, after.args.data(), na);
+  if (na > 0) copy_values_parallel(yb_vals, after.args.data(), na);
   emit_region(op.region_id(1), &y, depth + 1);
   if (!err_.empty()) return true;
   if (y.v != ya.v) return fail("while without a yield"), true;
-  if (nb > 0) copy_values(ya_vals, before.args.data(), nb);
+  if (nb > 0) copy_values_parallel(ya_vals, before.args.data(), nb);
   {
     // What either region defines and memory needs is stored on the back
     // edge: the next trip starts from the head, which holds only what it
@@ -1716,7 +1677,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   b().br(head, args);
   b().set_block(exit);
   env_ = at_cond;
-  if (op.n_out > 0) copy_values(yb_vals, outs, op.n_out);
+  if (op.n_out > 0) copy_values_parallel(yb_vals, outs, op.n_out);
   if (push) push_tape_trip(n);
   return true;
 }
@@ -1777,8 +1738,7 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   if (n_carried > 0) {
     if (!y.valid()) return (void)fail("for without yield");
     const ValueId* ys = &m_.operands[m_.op(y).first_in];
-    if (!copy_values_parallel(ys, carried, n_carried))
-      return (void)fail("parallel yield");
+    copy_values_parallel(ys, carried, n_carried);
   }
   {
     std::unordered_set<int64_t> kk(keys.begin(), keys.end());
@@ -1857,8 +1817,7 @@ void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
     if (n_carried > 0) {
       if (!y.valid()) return (void)fail("for without yield");
       const ValueId* ys = &m_.operands[m_.op(y).first_in];
-      if (!copy_values_parallel(ys, carried, n_carried))
-        return (void)fail("parallel yield");
+      copy_values_parallel(ys, carried, n_carried);
     }
   }
 }
@@ -1896,14 +1855,13 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   const size_t n_carried = body.args.size() - 1;
   const ValueId* carried = body.args.data() + 1;
   const ValueId* init = &m_.operands[op.first_in + 2u];
-  if (n_carried > 0 && !sequential_ok(init, carried, n_carried)) return false;
-  if (n_carried > 0) copy_values(init, carried, n_carried);
+  if (n_carried > 0) copy_values_parallel(init, carried, n_carried);
   std::vector<int64_t> keep;
   for (const auto& kv : env_) keep.push_back(kv.first);
   unrolled_trips(op, depth, lo, n);
   if (!err_.empty()) return true;
   const ValueId* outs = &m_.operands[op.first_out];
-  if (n_carried > 0) copy_values(carried, outs, n_carried);
+  if (n_carried > 0) copy_values_parallel(carried, outs, n_carried);
   // As at a plain loop's exit, the environment forgets what the copies
   // loaded or defined (stored first when memory needs it), so that a later
   // loop does not keep those values in registers. A key that it held
@@ -1924,6 +1882,109 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   }
   if (op.law & kLoopPushTrip) push_tape_trip(ci(n));
   ++st_.unrolled_loops;
+  return true;
+}
+
+// Non-block kForChunkReduce loop: runs full 64-trip chunks natively with
+// TargetAdd capture into a flat POD buffer, commits each chunk with
+// chunk_reduce_64_plain (replaying on combine overflow), and runs any
+// remaining < 64 trips with plain_loop. Bit-identical to vm_run_chunk_for.
+bool Emitter::lower_chunk_for(const Op& op, int depth, Value lo, Value trip,
+                              Value end) {
+  const RegionId r = op.region_id(0);
+  const Region& body = m_.region(r);
+  if (body.args.size() != 1) return false;
+  std::unordered_map<uint32_t, int32_t> site_idx;
+  int64_t max_terms_per_trip = 0;
+  std::function<void(RegionId)> scan_ta = [&](RegionId reg) {
+    for (OpId k : m_.region(reg).ops) {
+      const Op o = m_.op(k);
+      if (o.kind == OpKind::TargetAdd) {
+        if (site_idx.emplace(k.v, (int32_t)site_idx.size()).second)
+          max_terms_per_trip += L(in(o, 0));
+      }
+      for (int q = 0; q < o.n_regions; ++q) scan_ta(o.region_id(q));
+    }
+  };
+  scan_ta(r);
+  if (site_idx.empty() || max_terms_per_trip == 0) {
+    plain_loop(op, depth, lo, end);
+    return true;
+  }
+  const int64_t max_sites = (int64_t)site_idx.size();
+  const int64_t max_log = 64 * max_terms_per_trip;
+  const int64_t buf_bytes = chunk_buf_bytes(max_sites, max_log);
+
+  spill_all();
+  last_adj_ = LastAdj{};
+
+  const mj::Block chunk_setup = block();
+  const mj::Block tail_blk = block({Type::I64});
+  b().br_cond(b().cmp(mj::Cond::Ge, trip, ci(64)), chunk_setup, {}, tail_blk,
+              {ci(0)});
+
+  b().set_block(chunk_setup);
+  Value buf;
+  if (buf_bytes <= 16384) {
+    buf = b().alloca_((uint32_t)buf_bytes, 16);
+  } else {
+    buf = b().call((const void*)&h_block_bank, mj::sig_of(&h_block_bank),
+                   {F_, ci(buf_bytes)});
+    fail_if(b().cmp(mj::Cond::Eq, buf, ci(0)));
+  }
+
+  const mj::Block chunk_head = block({Type::I64});
+  const mj::Block chunk_body = block();
+  b().br(chunk_head, {ci(0)});
+  b().set_block(chunk_head);
+  const Value done = b().param(chunk_head, 0);
+  b().br_cond(b().cmp(mj::Cond::Le, b().add(done, ci(64)), trip), chunk_body,
+              {}, tail_blk, {done});
+
+  b().set_block(chunk_body);
+  b().call((const void*)&h_chunk_reset, mj::sig_of(&h_chunk_reset),
+           {F_, buf, ci(max_sites), ci(max_log)});
+
+  const mj::Block lane_head = block({Type::I64});
+  const mj::Block lane_body = block();
+  const mj::Block chunk_done = block();
+  b().br(lane_head, {ci(0)});
+  b().set_block(lane_head);
+  const Value l = b().param(lane_head, 0);
+  b().br_cond(b().cmp(mj::Cond::Lt, l, ci(64)), lane_body, {}, chunk_done, {});
+
+  b().set_block(lane_body);
+  b().store(l, buf, (int32_t)offsetof(ChunkHeader, lane));
+  const Value ctr = b().add(b().add(lo, done), l);
+  env_.clear();
+  put(body.args[0], 0, b().i64_to_f64(ctr));
+  loop_ivs_.push_back(LoopIv{body.args[0].v, ctr, false, 0, 0});
+  const ChunkCap saved_cap = chunk_cap_;
+  chunk_cap_ = ChunkCap{buf, &site_idx};
+  const std::vector<uint32_t> rem_save = remaining_;
+  OpId y;
+  emit_region(r, &y, depth + 1);
+  chunk_cap_ = saved_cap;
+  loop_ivs_.pop_back();
+  if (!err_.empty()) return true;
+  spill_all();
+  last_adj_ = LastAdj{};
+  b().br(lane_head, {b().add(l, ci(1))});
+
+  b().set_block(chunk_done);
+  b().call((const void*)&h_chunk_commit, mj::sig_of(&h_chunk_commit),
+           {F_, buf});
+  b().br(chunk_head, {b().add(done, ci(64))});
+
+  b().set_block(tail_blk);
+  const Value tail_done = b().param(tail_blk, 0);
+  remaining_ = rem_save;
+  env_.clear();
+  last_adj_ = LastAdj{};
+  plain_loop(op, depth, b().add(lo, tail_done), end);
+  if (!err_.empty()) return true;
+  spill_all();
+  last_adj_ = LastAdj{};
   return true;
 }
 
@@ -1963,10 +2024,6 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   // Fewer trips than kMinBlockTrips: every engine runs the plain loop,
   // whose copies give its bits.
   if (lower_unrolled_for(op, depth)) return true;
-  // FOR_BLOCK and chunk-reduce loops: the VM changes the summation order
-  // (64-lane blocks, chunk trees), so they run there unless the block
-  // lowering takes them. A kForBlock loop that the planner rejects runs as
-  // a plain loop in the VM too, unless it is also a chunk-reduce loop.
   const bool plain_shape =
       !(op.law & kLoopPushTrip) && op.n_out == 0 && op.n_regions == 1;
   const bool block_ok =
@@ -1974,53 +2031,22 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
   const bool capture = plain_shape && (op.law & kForChunkReduce) &&
                        !region_has_loop(op.region_id(0));
-  const bool chunky = block_ok || capture;
   if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
-  if (chunky && (op.n_out != 0 || body.args.size() != 1)) return false;
-  const size_t n_carried = body.args.size() - 1;
-  const ValueId* carried = body.args.data() + 1;
-  const ValueId* init = &m_.operands[op.first_in + 2u];
-  if (n_carried > 0 && !sequential_ok(init, carried, n_carried)) return false;
   // lo, hi -> trip = max(0, hi - lo + 1), as the VM's ForFwdInit computes them.
   const Value lo = b().f64_to_i64(get(in(op, 0)));
   const Value hi = b().f64_to_i64(get(in(op, 1)));
   const Value t0 = b().add(b().sub(hi, lo), ci(1));
   const Value trip = b().select(b().cmp(mj::Cond::Gt, t0, ci(0)), t0, ci(0));
   const Value end = b().add(lo, trip);
-  mj::Block vm_path;
-  Env env_vm;
-  // The VM arm reads what the body reads; the plain arm, emitted first,
-  // counts those reads as done, so the VM arm gets the counts from before.
-  std::vector<uint32_t> rem_vm;
-  if (chunky) {
-    // The VM runs trips of 64 and more in 64-lane blocks or chunk trees; a
-    // shorter loop gives the bits of the plain loop, which runs here.
-    vm_path = block({}, true);
-    const mj::Block plain = block();
-    b().br_cond(b().cmp(mj::Cond::Ge, trip, ci(block_ok ? kMinTileTrips : 64)),
-                vm_path, {}, plain, {});
-    env_vm = env_;
-    rem_vm = remaining_;
-    b().set_block(plain);
-    ++st_.guarded_loops;
-  }
-  if (n_carried > 0) copy_values(init, carried, n_carried);
+  if (capture && lower_chunk_for(op, depth, lo, trip, end)) return true;
+  const size_t n_carried = body.args.size() - 1;
+  const ValueId* carried = body.args.data() + 1;
+  const ValueId* init = &m_.operands[op.first_in + 2u];
+  if (n_carried > 0) copy_values_parallel(init, carried, n_carried);
   plain_loop(op, depth, lo, end);
   if (!err_.empty()) return true;
-  if (chunky) {
-    std::vector<Arm> arms;
-    arms.push_back(Arm{b().current(), env_});
-    b().set_block(vm_path);
-    env_ = env_vm;
-    std::swap(remaining_, rem_vm);
-    fallback(oi, op, depth, false);
-    std::swap(remaining_, rem_vm);
-    ++st_.vm_loops;
-    arms.push_back(Arm{b().current(), env_});
-    join(std::move(arms));
-  }
   if (n_carried > 0)
-    copy_values(carried, &m_.operands[op.first_out], n_carried);
+    copy_values_parallel(carried, &m_.operands[op.first_out], n_carried);
   if (op.law & kLoopPushTrip) push_tape_trip(trip);
   return true;
 }
@@ -2030,7 +2056,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
 // ===========================================================================
 
 void Emitter::plan_adj_read_aliases() {
-  if (native_limit_ >= 0 || force_slow_) return;
+  if (force_slow_) return;
   std::unordered_map<uint32_t, uint32_t> uses;
   std::unordered_map<uint32_t, uint32_t> defs;
   auto scan_counts = [&](auto&& self, RegionId r) -> void {
@@ -2160,25 +2186,21 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
   }
 #endif
   ++op_seq_;
-  bool native = native_limit_ < 0 || native_count_ < native_limit_;
-  if (native) {
-    native = lower(oi, op, depth);
-    if (!native && err_.empty()) native = lower_vec(oi, op, depth);
-  }
+  bool native = lower(oi, op, depth);
+  if (!native && err_.empty()) native = lower_vec(oi, op, depth);
   if (!err_.empty()) return;
-  if (native) {
-    read_by(op);
-#ifndef STANLI_NO_STDIO
-    if (list_ops_)
-      std::fprintf(stderr, "cppjit-native: %u #%lld\n", oi.v,
-                   (long long)native_count_);
-#endif
-    ++native_count_;
-    ++st_.ops_native;
-  } else {
-    fallback(oi, op, depth);
-    read_by(op);
+  if (!native) {
+    fail(std::string("unlowered op ") + kind_name(op.kind) + "." +
+         std::to_string(op.sub));
+    return;
   }
+  read_by(op);
+#ifndef STANLI_NO_STDIO
+  if (list_ops_)
+    std::fprintf(stderr, "cppjit-native: %u #%llu\n", oi.v,
+                 (unsigned long long)st_.ops_native);
+#endif
+  ++st_.ops_native;
 }
 
 }  // namespace cppjit

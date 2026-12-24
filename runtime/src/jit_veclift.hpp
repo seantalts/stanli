@@ -59,22 +59,13 @@
 namespace stanli {
 namespace ir {
 
-// Per-op interpreter fallback for ops that the JIT does not lower yet
-// (stanlir_interp.cpp): interpret_op with the op's VM code compiled once.
-// skip/source are InterpRunner's prefill arrays, so that kernels read data
-// operands of two or more elements in place as InterpRunner does.
-struct FallbackSkips {
-  const uint8_t* skip = nullptr;
-  size_t n = 0;
-  const double* data = nullptr;
-  const int32_t* source = nullptr;
-  size_t n_source = 0;
-};
-void* interpret_op_prepare(const Module& m, uint32_t fn_idx, IrFrame& frame,
-                           OpId oi, const FallbackSkips& sk) noexcept;
-int32_t interpret_op_cached(void* prepared, const Module& m, uint32_t fn_idx,
-                            IrFrame& frame, OpId oi) noexcept;
-void interpret_op_release(void* prepared) noexcept;
+// Shared message and CheckIndex error formatting (stanlir_interp.cpp), used by
+// jit_helpers.cpp so native code produces identical messages and exceptions.
+void exec_op_message(const Module& m, IrFrame& f, int32_t kind, uint32_t aux,
+                     size_t n, const double* const* values,
+                     const int64_t* lens);
+[[noreturn]] void exec_check_index_fail(const Module& m, double raw,
+                                        int64_t size, uint32_t sub);
 
 #ifdef STANLI_CPPJIT_FRONTEND  // the JIT itself
 namespace cppjit {
@@ -84,17 +75,13 @@ bool built() noexcept;
 
 struct Stats {
   uint64_t ops_native = 0;      // static ops lowered to machine code
-  uint64_t ops_fallback = 0;    // static ops that call the interpreter
   uint64_t kernel_calls = 0;    // CallKernel/Rng sites
-  uint64_t block_loops = 0;     // FOR_BLOCK loops run as NEON blocks
-  uint64_t guarded_loops = 0;   // FOR_BLOCK loops native below the threshold
-  uint64_t vm_loops = 0;        // ... that hand longer loops to the VM
+  uint64_t block_loops = 0;     // FOR_BLOCK loops run as SIMD blocks
   uint64_t unrolled_loops = 0;  // For loops emitted as copies of the body
   uint64_t env_spills = 0;      // times the environment grew past kEnvCap
   uint64_t code_bytes = 0;
   double compile_us = 0;
-  std::string fallback_kinds;  // "Kind.sub xN,..." of the fallback ops
-  std::string target;          // the veclift target and lanes: "x64-avx2/W4"
+  std::string target;  // the veclift target and lanes: "x64-avx2/W4"
   // A WebAssembly target: locals after reuse, and functions that run as a
   // dispatch loop (irreducible control flow).
   int wasm_locals = 0;
@@ -102,13 +89,14 @@ struct Stats {
 };
 
 // One kernel call (CallKernel Forward/ForwardSaveScratch/BackwardPop/
-// BackwardRead with static lengths) with the interpreter's lookups done.
+// BackwardRead or Rng with static lengths) with the interpreter's lookups done.
 struct KernelSlot {
   uint32_t site;
   uint8_t call;  // KernelCall
   uint8_t unit_seed;
-  int n;                                    // inputs
-  int64_t in_off[6], in_len[6], in_adj[6];  // vals / adj offsets (-1 none)
+  int n;  // inputs
+  int64_t in_off[6], in_len[6], in_adj[6],
+      in_adj_len[6];  // vals / adj offsets (-1 none)
   uint8_t in_src[6];  // 0: vals; 1: pool + in_aux (Const); 2: data + in_aux
   uint32_t in_aux[6];
   int64_t out_off, out_len, out2_off, out2_len;
@@ -141,22 +129,52 @@ struct BinRule {
   uint8_t bop, law, ow;
 };
 
-struct FallbackSlot {
-  FallbackSkips sk;
-  const Module* m = nullptr;
-  uint32_t fn = 0;
-  uint32_t op = 0;
-  // STANLI_CPP_JIT_COUNT (debug switch): how often the slot ran, and its
-  // label ("Kind.sub" with "@loop" inside a loop); Code's destructor prints
-  // the counts.
-  bool count = false;
-  mutable std::atomic<uint64_t> calls{0};
-  std::string label;
-  // The key of this slot's prepared op in each frame's FrameOpCache:
-  // unique in the process, so that a later slot at the same address never
-  // finds this one's op.
-  const uint64_t uid = next_uid();
-  static uint64_t next_uid() noexcept;
+// Parallel copy pairs for overlapping carried values / yields of length > 16.
+struct CopyPair {
+  int64_t dst, src, len;
+};
+struct CopyParallelSlot {
+  std::vector<CopyPair> pairs;
+};
+
+// Cold Print / Reject / FatalError op metadata.
+struct MessageSlot {
+  int32_t kind = 0;  // 0: Print, 1: Reject, 2: FatalError
+  uint32_t aux = 0;
+  std::vector<int64_t> offs;
+  std::vector<int64_t> lens;
+};
+
+// Vector-indexed OpKind::Insert metadata.
+struct InsertVecSlot {
+  int64_t y_off = 0, x_off = 0, size = 0;
+  int64_t idx_off = 0, n_idx = 0;
+  int64_t v_off = 0, lv = 0;
+  uint8_t save_old = 0;
+};
+
+// Compensated DensityBackwardPop / DensityBackwardRead metadata.
+struct DensityBwdSlot {
+  int64_t scratch_len = 0;
+  int64_t out_adj = -1;
+  int n_args = 0;
+  int64_t arg_cell[6] = {};
+  int64_t arg_off[6] = {};
+  int64_t arg_len[6] = {};
+  int n_fold = 0;
+  FoldCell fold[kMaxFoldCells] = {};
+  uint8_t is_read = 0;
+  uint8_t ow = 0;
+};
+
+// Header of the flat POD buffer used by non-block kForChunkReduce loops.
+struct ChunkHeader {
+  int64_t lane;
+  int64_t n_sites;
+  int64_t n_log;
+  int64_t max_sites;
+  int64_t max_log;
+  void* prev_chunk;
 };
 
 struct AdjRuleSlot;
@@ -210,12 +228,10 @@ struct Code {
   veclift::Code fn[STANLI_JIT_FUNCTION_ENTRY_COUNT];
   bool has[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {false, false, false, false};
   const Module* m = nullptr;
-  // The interpreter fallback reads Arg slots that InterpRunner fills from
-  // the module's own data; with other data bound, run() declines.
+  // Fill-once Arg ops skipped at compile time expect the module's own data;
+  // with other data bound, run() declines.
   bool needs_own_data = false;
-  std::vector<uint8_t> skip;
   std::vector<int32_t> source;
-  std::vector<std::unique_ptr<FallbackSlot>> slots;
   // STANLI_CPP_JIT_COUNT (debug switch): per block loop, how often it was
   // entered, failed its entry checks, ran a block, and replayed a block.
   struct BlockCounts {
@@ -230,6 +246,10 @@ struct Code {
   std::vector<uint8_t> defer_shared;
   std::vector<std::unique_ptr<AdjRuleSlot>> adj_rules;
   std::vector<std::unique_ptr<VElemSlot>> velems;
+  std::vector<std::unique_ptr<CopyParallelSlot>> copy_parallels;
+  std::vector<std::unique_ptr<MessageSlot>> messages;
+  std::vector<std::unique_ptr<InsertVecSlot>> insert_vecs;
+  std::vector<std::unique_ptr<DensityBwdSlot>> density_bwds;
   // Set when the module asked for a Jacobian entry (compile's `jacobian`).
   std::unique_ptr<JacPlan> jac;
   veclift::Target target;
@@ -285,19 +305,41 @@ int32_t run(const Code& code, int entry, IrFrame& frame) noexcept;
 
 // ---- Helpers that generated code calls (jit_helpers.cpp) ------------------
 // C ABI, never throw: 0 ok, 1 with the exception stored in the frame.
-int32_t h_fallback(IrFrame* f, const FallbackSlot* s) noexcept;
 int32_t h_unary(IrFrame* f, uint32_t op, uint32_t aux, double x,
                 double* out) noexcept;
 int32_t h_binary(IrFrame* f, uint32_t op, double a, double b,
                  double* out) noexcept;
 int32_t h_kernel(IrFrame* f, const KernelSlot* s) noexcept;
 int32_t h_fill_ctxs(IrFrame* f, const CtxFill* c) noexcept;
+int32_t h_density_bwd_fold(IrFrame* f, const DensityBwdSlot* s) noexcept;
 void h_fold_cell(double* c, double* e, double x) noexcept;
 int32_t h_tape_grow(IrFrame* f, int32_t which, int64_t need) noexcept;
 int32_t h_push_bit(IrFrame* f, double c) noexcept;
 int32_t h_push_trip(IrFrame* f, int64_t t) noexcept;
 void h_copy(double* dst, const double* src, int64_t n) noexcept;
 void h_zero(double* dst, int64_t n) noexcept;
+int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept;
+int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept;
+int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept;
+
+// Non-block kForChunkReduce capture helpers (flat POD buffer).
+int64_t chunk_buf_bytes(int64_t max_sites, int64_t max_log) noexcept;
+void h_chunk_reset(IrFrame* f, void* buf, int64_t max_sites,
+                   int64_t max_log) noexcept;
+void h_chunk_record(void* buf, int32_t site_idx, int32_t comp,
+                    double v) noexcept;
+void h_chunk_commit(IrFrame* f, void* buf) noexcept;
+void h_chunk_unwind(IrFrame* f) noexcept;
+
+// Cold error-throw helpers: store the exact interpreter exception and return 1.
+int32_t h_throw_index(IrFrame* f, double raw, int64_t size) noexcept;
+int32_t h_throw_check_index(IrFrame* f, double raw, int64_t size,
+                            uint32_t sub) noexcept;
+int32_t h_throw_cast_i32(IrFrame* f) noexcept;
+int32_t h_throw_range(IrFrame* f) noexcept;
+int32_t h_throw_tape_underflow(IrFrame* f, int32_t which) noexcept;
+int32_t h_throw_logic(IrFrame* f, const char* msg) noexcept;
+int32_t h_throw_invalid_arg(IrFrame* f, const char* msg) noexcept;
 
 // FOR_BLOCK loops (jit_lower_block.cpp). h_block_bank returns this
 // thread's tile bank, 64-byte aligned, zeroed when it grows, of at least
@@ -320,6 +362,7 @@ struct AdjRuleSlot {
   uint8_t neg_c;  // FMA rule: kRuleNegAddend
 };
 int32_t h_adj_unary_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
+int32_t h_adj_bin_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
 // The helpers that run them (vm_adj_unary_v and vm_adj_bin_gen), compiled
 // for the rule's op where there is a copy for it.
 const void* adj_unary_v_fn(uint32_t op_aux);
@@ -330,6 +373,7 @@ const void* unary_pb_fn(uint32_t aux);
 const void* binary_pb_fn(uint32_t op);
 void h_adj_fma_v(IrFrame* f, const AdjRuleSlot* r) noexcept;
 void h_adj_fma_fold(IrFrame* f, const AdjRuleSlot* r) noexcept;
+void h_adj_fma_fold_alias(IrFrame* f, const AdjRuleSlot* r) noexcept;
 // LogMix over len elements: y = special_value(LOG_MIX, a, b, c), and its
 // pullback as ColdCtx::exec_adj_accum runs it (va, vb, vc, vy, vseed; sa, sb,
 // sc; ca, cb, cc; ow).
@@ -357,6 +401,7 @@ PureBinary pure_binary(uint16_t op) noexcept;
 // libm std::log for adjoint rules (pow_rule, lmultiply_rule) that call
 // std::log directly rather than unary_value_of<UnaryOp::Log>.
 double std_log_pure(double x) noexcept;
+double std_fma_pure(double a, double b, double c) noexcept;
 double erfc_slope_pure(double x) noexcept;
 double digamma_pure(double x) noexcept;
 double phi_unchecked_pure(double x) noexcept;

@@ -382,6 +382,17 @@ double short_log_sum_exp(const double* x, int64_t n) {
 
 }  // namespace
 
+void exec_op_message(const Module& m, IrFrame& f, int32_t kind, uint32_t aux,
+                     size_t n, const double* const* values,
+                     const int64_t* lens) {
+  run_message(m, kind, aux, op_message(m, aux, n, values, lens), f.print_sink);
+}
+
+[[noreturn]] void exec_check_index_fail(const Module& m, double raw,
+                                        int64_t size, uint32_t sub) {
+  check_index_fail(m, raw, size, sub);
+}
+
 double log_sum_exp_value(const double* x, int64_t n) {
   const double y =
       stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(x, n));
@@ -5791,56 +5802,6 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
-// The JIT's per-op fallback (jit_veclift.hpp): interpret_op with the op's
-// VM code compiled once and kept, and a block-plan cache of its own, so
-// that an op that the JIT does not lower costs what it costs in the VM.
-struct CachedOpVm {
-  VmFunc vm;
-  BlockPlanCache plans;
-  VmScratch sc;
-  const double* data = nullptr;
-  bool kernel = false;
-  Skips skips;
-};
-
-void* interpret_op_prepare(const Module& m, uint32_t fn_idx, IrFrame& frame,
-                           OpId oi, const FallbackSkips& sk) noexcept {
-  try {
-    auto c = std::make_unique<CachedOpVm>();
-    const Op op = m.op(oi);
-    c->kernel = op.kind == OpKind::CallKernel || op.kind == OpKind::Rng;
-    c->data = frame.data;
-    c->skips = Skips{sk.skip, sk.n, sk.data, sk.source, sk.n_source};
-    if (!c->kernel) {
-      VmCompiler compiler(m, m.functions[fn_idx], frame, c->skips, &c->plans);
-      compiler.compile_single_op_into(oi, c->vm);
-    }
-    return c.release();
-  } catch (...) {
-    return nullptr;
-  }
-}
-
-void interpret_op_release(void* p) noexcept {
-  delete static_cast<CachedOpVm*>(p);
-}
-
-int32_t interpret_op_cached(void* p, const Module& m, uint32_t fn_idx,
-                            IrFrame& frame, OpId oi) noexcept {
-  auto* c = static_cast<CachedOpVm*>(p);
-  if (!c || (!c->kernel && c->data != frame.data))
-    return interpret_op(m, fn_idx, frame, oi);
-  try {
-    if (c->kernel)
-      return ColdCtx{m, m.functions[fn_idx], frame, c->skips}.exec_fallback_op(
-          oi);
-    return exec_vm(c->vm, m, fn_idx, frame, c->skips, c->sc, &c->plans);
-  } catch (...) {
-    frame.exception = std::current_exception();
-    return 1;
-  }
-}
-
 struct InterpRunner::VmCache {
   struct Slot {
     std::unique_ptr<VmFunc> func;
@@ -5891,10 +5852,6 @@ void SiteStorage::reset_state_stacks() noexcept {
 void SiteStorage::rewind_state_stacks() noexcept {
   if (state_stacks_.empty()) return;
   for (KernelStateStack& s : state_stacks_) s.rewind_cursor();
-}
-
-FrameOpCache::~FrameOpCache() {
-  for (auto& kv : ops) interpret_op_release(kv.second);
 }
 
 namespace {
