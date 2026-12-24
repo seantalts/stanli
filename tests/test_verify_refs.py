@@ -287,6 +287,48 @@ class ComparePointsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 evaluate("ref", "check", "m.stan", "d.json", 0)
 
+    def test_compare_points_preserves_explicit_compile_rejection(self):
+        import cmdstan_ref
+
+        def compile_fail():
+            return (
+                unittest.mock.Mock(returncode=1),
+                check_status.CheckStatus(
+                    compile={"record": "compile", "ok": False,
+                             "error": "data_error", "message": "invalid data"},
+                    points={},
+                ),
+            )
+
+        def run_both_reject(cmd):
+            return compile_fail()
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1,
+                                       run=run_both_reject),
+            (0, 0, None),
+        )
+
+        def run_ref_only_reject(cmd):
+            if "ref" in cmd[0]:
+                return compile_fail()
+            return (
+                unittest.mock.Mock(returncode=0),
+                check_status.CheckStatus(
+                    compile={"record": "compile", "ok": True},
+                    points={0: {"record": "point", "point": 0, "ok": True,
+                                "lp_grad": ["-1.0", "0.5"]}},
+                ),
+            )
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1,
+                                       run=run_ref_only_reject),
+            (0, 0, ("one_side_threw", "point 0")),
+        )
+
     def test_a_bare_ok_reference_is_a_rejection(self):
         self.assertEqual(self.compare([], None),
                          (0, 0, None))

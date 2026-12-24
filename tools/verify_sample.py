@@ -42,6 +42,7 @@ import math
 import pathlib
 import platform
 import subprocess
+import sys
 import tempfile
 import threading
 
