@@ -238,6 +238,17 @@ class DeRows {
       for (auto& flag : ready) flag.store(0, std::memory_order_relaxed);
     }
 
+    void copy_ready_from(const Table& prev) {
+      const size_t limit = std::min(prev.abscissas.size(), abscissas.size());
+      for (size_t k = 0; k < limit; ++k) {
+        if (prev.ready[k].load(std::memory_order_acquire)) {
+          abscissas[k] = prev.abscissas[k];
+          weights[k] = prev.weights[k];
+          ready[k].store(1, std::memory_order_relaxed);
+        }
+      }
+    }
+
     const std::vector<double>& get(size_t k, bool is_weight) const {
       if (k >= abscissas.size())
         throw std::out_of_range("quadrature: DE row index out of range");
@@ -261,8 +272,25 @@ class DeRows {
   Table sinh_sinh;
 };
 
+// Share one lazily populated DeRows table across all workspaces so fresh
+// workspaces and stack-local calls never recompute invariant DE grids.
+// Growing keeps the prior shared_ptr immutable for any in-flight caller and
+// copies already-populated rows into the larger table.
 std::shared_ptr<DeRows> make_de_rows(size_t rows) {
-  return std::make_shared<DeRows>(rows);
+  static std::mutex cache_mutex;
+  static std::shared_ptr<DeRows> cached;
+  static size_t cached_rows = 0;
+  std::lock_guard<std::mutex> guard(cache_mutex);
+  if (cached && rows <= cached_rows) return cached;
+  auto next = std::make_shared<DeRows>(std::max(rows, cached_rows));
+  if (cached) {
+    next->tanh_sinh.copy_ready_from(cached->tanh_sinh);
+    next->exp_sinh.copy_ready_from(cached->exp_sinh);
+    next->sinh_sinh.copy_ready_from(cached->sinh_sinh);
+  }
+  cached_rows = std::max(rows, cached_rows);
+  cached = next;
+  return cached;
 }
 
 const std::vector<double>& de_row(const DeRows& rows, DeRule rule, size_t k,

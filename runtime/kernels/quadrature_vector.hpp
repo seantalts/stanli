@@ -119,10 +119,11 @@ inline size_t effective_refinements(size_t mr) {
   return std::max(mr, kLiteralRows - 1);
 }
 
-// Node tables for the three double-exponential rules, built on demand from
-// public hyperbolic formulas matching Boost's double grids (tanh_sinh,
-// exp_sinh, sinh_sinh) without depending on Boost's private detail members.
-// DeRows holds one lazily populated table per rule for rows 0 to `rows - 1`.
+// Node tables for the three double-exponential rules, built lazily once per
+// process from public hyperbolic formulas matching Boost's double grids
+// (tanh_sinh, exp_sinh, sinh_sinh) without depending on Boost's private detail
+// members. DeRows holds one lazily populated table per rule for rows 0 to
+// `rows - 1` and is shared across workspaces.
 enum class DeRule { TanhSinh, ExpSinh, SinhSinh };
 class DeRows;
 std::shared_ptr<DeRows> make_de_rows(size_t rows);
