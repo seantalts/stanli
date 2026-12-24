@@ -187,7 +187,8 @@ static void check_density_integer_slots() {
   int planned = 0;
   for (const FunctionSpec& fs : function_specs()) {
     const DensitySpec* spec = fs.density();
-    if (spec == nullptr || spec->integer_args < 1 ||
+    if (spec == nullptr || spec->opcode == OP_COUNT_ ||
+        spec->integer_args < 1 ||
         spec->evaluation != DensityEvaluationPolicy::GraphKernel ||
         spec->glm_layout)
       continue;

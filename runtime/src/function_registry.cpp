@@ -595,6 +595,12 @@ const std::vector<FunctionSpec>& function_specs() {
             matrix_builtin(BuiltinMatrixOp::QrThinR, OP_QR_THIN_R, 1));
     builtin("matrix_power", matrix_power_builtin());
     builtin("quantile", quantile_builtin());
+    // Stdlib-migrated matrix functions (no C++ kernel opcode; retained here for
+    // mir_reader arity validation and dump_function_specs signature coverage).
+    builtin("trace_quad_form",
+            matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 2));
+    builtin("trace_gen_quad_form",
+            matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 3));
     builtin("matrix_exp_multiply",
             matrix_builtin(BuiltinMatrixOp::MatrixExpMultiply,
                            OP_MATRIX_EXP_MULTIPLY, 2));
@@ -897,6 +903,34 @@ const std::vector<FunctionSpec>& function_specs() {
                                     0, DensityEvaluationPolicy::GraphKernel,
                                     AllIntegerDensity::None, 0x2});
     density("wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain});
+    // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
+    // kernel opcode; retained here for mir_reader arity validation and
+    // dump_function_specs signature coverage).
+    const auto stdlib_density_entry = [&](const char* name, int arity,
+                                          int integer_args) {
+      density(name, {OP_COUNT_, arity, integer_args});
+    };
+    stdlib_density_entry("poisson_binomial_lpmf", 2, 1);
+    stdlib_density_entry("poisson_binomial_cdf", 2, 1);
+    stdlib_density_entry("poisson_binomial_lcdf", 2, 1);
+    stdlib_density_entry("poisson_binomial_lccdf", 2, 1);
+    stdlib_density_entry("binomial_logit_glm_lpmf", 5, 2);
+    stdlib_density_entry("dirichlet_lpdf", 2, 0);
+    stdlib_density_entry("multi_normal_prec_lpdf", 3, 0);
+    stdlib_density_entry("lkj_corr_cholesky_lpdf", 2, 0);
+    stdlib_density_entry("lkj_corr_lpdf", 2, 0);
+    stdlib_density_entry("lkj_cov_lpdf", 4, 0);
+    stdlib_density_entry("multi_gp_lpdf", 3, 0);
+    stdlib_density_entry("multi_gp_cholesky_lpdf", 3, 0);
+    stdlib_density_entry("multi_student_t_lpdf", 4, 0);
+    stdlib_density_entry("multi_student_t_cholesky_lpdf", 4, 0);
+    stdlib_density_entry("multinomial_lpmf", 2, 1);
+    stdlib_density_entry("multinomial_logit_lpmf", 2, 1);
+    stdlib_density_entry("dirichlet_multinomial_lpmf", 2, 1);
+    stdlib_density_entry("wishart_lpdf", 3, 0);
+    stdlib_density_entry("inv_wishart_lpdf", 3, 0);
+    stdlib_density_entry("wishart_cholesky_lpdf", 3, 0);
+    stdlib_density_entry("inv_wishart_cholesky_lpdf", 3, 0);
     return result;
   }();
   return entries;
