@@ -395,6 +395,17 @@ double short_log_sum_exp(const double* x, int64_t n) {
 
 }  // namespace
 
+void exec_op_message(const Module& m, IrFrame& f, int32_t kind, uint32_t aux,
+                     size_t n, const double* const* values,
+                     const int64_t* lens) {
+  run_message(m, kind, aux, op_message(m, aux, n, values, lens), f.print_sink);
+}
+
+[[noreturn]] void exec_check_index_fail(const Module& m, double raw,
+                                        int64_t size, uint32_t sub) {
+  check_index_fail(m, raw, size, sub);
+}
+
 double log_sum_exp_value(const double* x, int64_t n) {
   const double y =
       stan::math::log_sum_exp(Eigen::Map<const Eigen::VectorXd>(x, n));
@@ -2006,10 +2017,11 @@ struct ColdCtx {
             put(cc, ic, d[2]);
             continue;
           }
-          const double pa = t * bv[ib], pb = t * av[ia];
-          put(ca, ia, neg_p ? z - pa : z + pa);
-          put(cb, ib, neg_p ? z - pb : z + pb);
-          put(cc, ic, neg_c ? z - t : z + t);
+          vmvec::fma_pb_elem(
+              av[ia], bv[ib], t, z, neg_p, neg_c,
+              [&](double x) { put(ca, ia, x); },
+              [&](double x) { put(cb, ib, x); },
+              [&](double x) { put(cc, ic, x); });
         }
         return;
       }
@@ -4299,42 +4311,6 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
-// Per-op fallback cache for the JIT (jit_veclift.hpp): keeps the op's
-// BlockPlanCache and VmScratch across calls without recompiling.
-struct CachedOpVm {
-  BlockPlanCache plans;
-  VmScratch sc;
-  Skips skips;
-};
-
-void* interpret_op_prepare(const Module&, uint32_t, IrFrame&, OpId,
-                           const FallbackSkips& sk) noexcept {
-  try {
-    auto c = std::make_unique<CachedOpVm>();
-    c->skips = Skips{sk.skip, sk.n, sk.data, sk.source, sk.n_source};
-    return c.release();
-  } catch (...) {
-    return nullptr;
-  }
-}
-
-void interpret_op_release(void* p) noexcept {
-  delete static_cast<CachedOpVm*>(p);
-}
-
-int32_t interpret_op_cached(void* p, const Module& m, uint32_t fn_idx,
-                            IrFrame& frame, OpId oi) noexcept {
-  auto* c = static_cast<CachedOpVm*>(p);
-  if (!c) return interpret_op(m, fn_idx, frame, oi);
-  try {
-    DirectEval eval(m, fn_idx, frame, c->skips, c->sc, &c->plans);
-    return eval.exec_op(oi, m.op(oi));
-  } catch (...) {
-    frame.exception = std::current_exception();
-    return 1;
-  }
-}
-
 struct InterpRunner::VmCache {
   std::vector<BlockPlanCache> block_plans;
   VmScratch scratch;
@@ -4381,10 +4357,6 @@ void SiteStorage::reset_state_stacks() noexcept {
 void SiteStorage::rewind_state_stacks() noexcept {
   if (state_stacks_.empty()) return;
   for (KernelStateStack& s : state_stacks_) s.rewind_cursor();
-}
-
-FrameOpCache::~FrameOpCache() {
-  for (auto& kv : ops) interpret_op_release(kv.second);
 }
 
 namespace {

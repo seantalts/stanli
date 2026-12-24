@@ -252,6 +252,26 @@ template <BinaryOp OP>
   }
 }
 
+// Signed-zero / negation term for an FMA pullback: z - p when neg, z + p
+// otherwise (z is 0.0 for overwriting rules, -0.0 for accumulating rules).
+[[gnu::always_inline]] inline double fma_pb_term(double z, double p,
+                                                 bool neg) noexcept {
+  return neg ? z - p : z + p;
+}
+
+// Single-element FMA pullback in canonical (a, b, c) update order, shared by
+// ColdCtx::exec_adj_accum and vm_adj_fma_fold_alias.
+template <typename PutA, typename PutB, typename PutC>
+[[gnu::always_inline]] inline void fma_pb_elem(double a, double b, double seed,
+                                               double z, bool neg_p, bool neg_c,
+                                               PutA&& put_a, PutB&& put_b,
+                                               PutC&& put_c) {
+  const double pa = seed * b, pb = seed * a;
+  put_a(fma_pb_term(z, pa, neg_p));
+  put_b(fma_pb_term(z, pb, neg_p));
+  put_c(fma_pb_term(z, seed, neg_c));
+}
+
 // One operand of vm_adj_fma_fold: adds -0.0 + prod(n) (or -0.0 - prod(n)
 // when kNeg) into the cell c, compensated into e when e is non-null. A
 // cell of one element (c_vec false) takes every term.
@@ -261,7 +281,7 @@ template <bool kNeg, typename Prod>
                                                   bool c_vec, uint32_t len,
                                                   Prod prod) {
   const auto term = [](double p) __attribute__((always_inline)) {
-    return kNeg ? -0.0 - p : -0.0 + p;
+    return fma_pb_term(-0.0, p, kNeg);
   };
   if (!c_vec) {
     double c0 = c[0];
@@ -321,6 +341,41 @@ template <bool kNeg, typename Prod>
   if (r.cc != kNone)
     fma_fold_side(adj + r.cc, comp(r.ec), r.sc, sv, nullptr, false, r.len,
                   neg_c);
+}
+
+// Compensated FMA pullback when operand cells may alias: walks element by
+// element in canonical (a, b, c) update order via fma_pb_elem.
+[[gnu::noinline]] inline void vm_adj_fma_fold_alias(
+    const VmFmaFoldRule& r, const double* __restrict vals, double* adj) {
+  const double* const av = vals + r.va;
+  const double* const bv = vals + r.vb;
+  const double* const sv = vals + r.vseed;
+  const bool neg_p = (r.flags & 1u) != 0;
+  const bool neg_c = (r.flags & 2u) != 0;
+  const auto cell = [adj](uint32_t off) {
+    return off != kNone ? adj + off : nullptr;
+  };
+  double* const ca = cell(r.ca);
+  double* const cb = cell(r.cb);
+  double* const cc = cell(r.cc);
+  double* const ea = cell(r.ea);
+  double* const eb = cell(r.eb);
+  double* const ec = cell(r.ec);
+  const auto fold_at = [](double* c, double* e, uint32_t i, double x) {
+    if (!c) return;
+    if (e)
+      fold_add(c[i], x, e[i]);
+    else
+      c[i] += x;
+  };
+  for (uint32_t n = 0; n < r.len; ++n) {
+    const uint32_t ia = n * r.sa, ib = n * r.sb, ic = n * r.sc;
+    fma_pb_elem(
+        av[ia], bv[ib], sv[n], -0.0, neg_p, neg_c,
+        [&](double x) { fold_at(ca, ea, ia, x); },
+        [&](double x) { fold_at(cb, eb, ib, x); },
+        [&](double x) { fold_at(cc, ec, ic, x); });
+  }
 }
 
 // OP of the pullback helpers below: a UnaryOp or BinaryOp fixed at compile
