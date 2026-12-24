@@ -5401,6 +5401,99 @@ void test_csr_extract_effect_order() {
   }
 }
 
+// Concrete extent expressions inside user functions called from transformed
+// data (both pure and effectful extent helpers).
+void test_udf_concrete_extent_in_td() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [2.0, 3.0]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  vector f(data vector x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return rep_vector(1, to_int(sum(x)));\n"
+        "  }\n"
+        "  vector g(data vector x) {\n"
+        "    vector[to_int(mean(x) * 2)] out = rep_vector(2, to_int(mean(x) * "
+        "2));\n"
+        "    return out;\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  vector[5] b = g(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - (sum(a) + sum(b))); }\n",
+        "udf_concrete_extent_td.stan");
+    expect_true("udf concrete extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf concrete extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf concrete extent td prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 15.0, lp = 0.0, grad = 0.0;
+        expect_true("udf concrete extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // sum(a) = 5, sum(b) = 10 => target = 0 at q = 15.
+        expect_near("udf concrete extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  int get_n(data vector x) {\n"
+        "    print(\"GET_N\");\n"
+        "    return to_int(mean(x) * 2);\n"
+        "  }\n"
+        "  vector f(data vector x) {\n"
+        "    return rep_vector(1, get_n(x));\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(a)); }\n",
+        "udf_effectful_extent_td.stan");
+    expect_true("udf effectful extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf effectful extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf effectful extent td prints BEFORE, GET_N once, AFTER",
+                msgs, "BEFORE\nGET_N\nAFTER\n");
+      if (m != nullptr) {
+        double q = 5.0, lp = 0.0, grad = 0.0;
+        expect_true("udf effectful extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        expect_near("udf effectful extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+}
+
 // Tuple names as CmdStan's generated constrained_param_names and
 // unconstrained_param_names spell them: ':' before a slot, '.' before an
 // index, a simplex's free values one fewer.
@@ -8077,6 +8170,7 @@ int main() {
   expect_complex_data_declarations();
   expect_callback_print_each_evaluation();
   test_csr_extract_effect_order();
+  test_udf_concrete_extent_in_td();
   expect_parameterless_unconstrain();
   expect_parameterless_sampling();
   expect_whiten_width_overflow_refused();

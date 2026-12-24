@@ -1212,6 +1212,9 @@ class Lowerer {
   // form: autodiff in log_prob, the MIR adlevel in write_array.
   bool var_operand(const mir::Expr& e) const;
   long int_of(const mir::Expr& e);
+  std::optional<long> eval_concrete_int(
+      const mir::Expr& e, bool had_prior_effect, bool* ev_used_rng,
+      std::optional<std::pair<MessageError, std::string>>* deferred_err);
   bool try_int(const mir::Expr& e, long* out);
   // An integer expression as c + sum(k_v * v) over unknown integer SSA
   // values v, from literals, known integers, unknown integer names, +, -
@@ -1425,6 +1428,8 @@ class Lowerer {
   WaRng* prepare_rng_ = nullptr;
   std::vector<CsrTriple>* csr_memo_ = nullptr;
   size_t csr_memo_cursor_ = 0;
+  std::vector<long>* int_memo_ = nullptr;
+  size_t int_memo_cursor_ = 0;
   std::function<bool(const mir::Expr&, long*)> fallback_int_;
   bool bind_read_data_value(const std::string& name, const std::string& key,
                             const DataMap::Entry& entry, Val* v, bool strict);
@@ -1577,6 +1582,8 @@ class Lowerer {
     std::string last_deferred;
     bool jacobian_terms = false;
     bool used_rng = false;
+    size_t csr_memo_cursor = 0;
+    size_t int_memo_cursor = 0;
     int64_t init_free_cursor = 0;
     size_t init_outputs = 0;
     std::map<std::string, DeferredInit> deferred_inits;
@@ -2582,6 +2589,8 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.last_deferred = last_deferred_;
   at.jacobian_terms = jacobian_terms_;
   at.used_rng = used_rng_;
+  at.csr_memo_cursor = csr_memo_cursor_;
+  at.int_memo_cursor = int_memo_cursor_;
   at.init_free_cursor = init_free_cursor_;
   at.init_outputs = init_outputs_.size();
   at.deferred_inits = deferred_inits_;
@@ -2641,6 +2650,8 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   last_deferred_ = at.last_deferred;
   jacobian_terms_ = at.jacobian_terms;
   used_rng_ = at.used_rng;
+  csr_memo_cursor_ = at.csr_memo_cursor;
+  int_memo_cursor_ = at.int_memo_cursor;
   init_free_cursor_ = at.init_free_cursor;
   init_outputs_.resize(at.init_outputs);
   deferred_inits_ = at.deferred_inits;
@@ -5084,18 +5095,130 @@ bool Lowerer::affine_int(const mir::Expr& e, Affine* out) {
   return false;
 }
 
+std::optional<long> Lowerer::eval_concrete_int(
+    const mir::Expr& e, bool had_prior_effect, bool* ev_used_rng,
+    std::optional<std::pair<MessageError, std::string>>* deferred_err) {
+  const bool effectful = expr_has_observable_effects(e, opts.funs);
+  if (effectful) {
+    // Only evaluate an effectful extent expression inside prepare_data once
+    // preceding statements have flushed (the single-statement fold_reals retry
+    // at top level with no earlier unexecuted effects), memoized across
+    // lowering restarts so side effects never repeat.
+    if (!in_prepare_data_ || !opts.fold_reals ||
+        b_.current_region() != m_.functions[fn_].body || had_prior_effect)
+      return std::nullopt;
+    if (int_memo_ && int_memo_cursor_ < int_memo_->size())
+      return (*int_memo_)[int_memo_cursor_++];
+  }
+  EvalExprOptions ev_opts;
+  ev_opts.funs = opts.funs;
+  ev_opts.suppress_print = opts.suppress_print;
+  ev_opts.fold_reals = true;
+  ev_opts.propto = frames_.back().propto;
+  ev_opts.refuse_propto = true;
+  ev_opts.allow_rng = effectful && in_prepare_data_ && opts.allow_rng &&
+                      prepare_rng_ != nullptr;
+  ev_opts.rng = ev_opts.allow_rng ? prepare_rng_ : nullptr;
+  ev_opts.higher_order = opts.higher_order;
+  ev_opts.bind_data = [&](const std::string& name, OuterValue* ov,
+                          std::vector<double>* values) -> bool {
+    if (const Binding* b = find_local(name)) {
+      const Val v = chunk_view(b->val);
+      if (!v.known && (v.scalar() || v.len != 0)) return false;
+      *ov = outer_of(v);
+      ov->active = false;
+      ov->static_var = false;
+      *values = v.kv;
+      return true;
+    }
+    if (frames_.size() == 1 && opts.bind_data)
+      return opts.bind_data(name, ov, values);
+    return false;
+  };
+  try {
+    EvalExprResult ev = eval_mir_expr(e, ev_opts);
+    if (ev.used_rng && ev_used_rng) *ev_used_rng = true;
+    if (!ev.ok || !ev.view.is_int || ev.view.kind != ViewKind::Flat ||
+        ev.values.size() != 1)
+      return std::nullopt;
+    const long out = static_cast<long>(ev.values[0]);
+    if (effectful && int_memo_) {
+      int_memo_->push_back(out);
+      ++int_memo_cursor_;
+    }
+    return out;
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::domain_error& err) {
+    if (!effectful && in_prepare_data_ && !opts.fold_reals && had_prior_effect)
+      return std::nullopt;
+    if (!effectful && deferred_err) {
+      deferred_err->emplace(message_error_of(err), err.what());
+      return 0;
+    }
+    throw;
+  } catch (const std::invalid_argument& err) {
+    if (!effectful && in_prepare_data_ && !opts.fold_reals && had_prior_effect)
+      return std::nullopt;
+    if (!effectful && deferred_err) {
+      deferred_err->emplace(message_error_of(err), err.what());
+      return 0;
+    }
+    throw;
+  } catch (const std::out_of_range& err) {
+    if (!effectful && in_prepare_data_ && !opts.fold_reals && had_prior_effect)
+      return std::nullopt;
+    if (!effectful && deferred_err) {
+      deferred_err->emplace(message_error_of(err), err.what());
+      return 0;
+    }
+    throw;
+  }
+}
+
 long Lowerer::int_of(const mir::Expr& e) {
-  const auto mark =
-      fallback_int_ ? std::optional<Builder::Mark>(b_.mark()) : std::nullopt;
+  if (e.kind == mir::Expr::LitInt) return e.lit_i;
+  const bool had_prior_effect = used_rng_ || has_observable_ir_effect(m_);
+  const bool may_fallback =
+      e.kind != mir::Expr::Var && (opts.fold_reals || in_prepare_data_ ||
+                                   fallback_int_ != nullptr || e.data_only);
+  struct SnapshotGuard {
+    Lowerer& L;
+    std::optional<LoopSnapshot> at;
+    SnapshotGuard(Lowerer& lowerer, bool enable) : L(lowerer) {
+      if (enable) {
+        ++L.open_snapshots_;
+        at = L.take_snapshot();
+      }
+    }
+    ~SnapshotGuard() {
+      if (at) --L.open_snapshots_;
+    }
+  } snap(*this, may_fallback);
   const Val v = expr(e);
   if (v.known && v.is_int && v.scalar()) return (long)v.kv[0];
-  if (fallback_int_ && frames_.size() == 1 &&
-      b_.current_region() == m_.functions[fn_].body) {
-    mir::Expr literal = e;
-    long out = 0;
-    if (literalize_locals(&literal) && fallback_int_(literal, &out)) {
-      if (mark) b_.rollback(*mark);
-      return out;
+  if (may_fallback) {
+    bool ev_used_rng = false;
+    std::optional<std::pair<MessageError, std::string>> deferred_err;
+    if (std::optional<long> out = eval_concrete_int(
+            e, had_prior_effect, &ev_used_rng, &deferred_err)) {
+      const size_t saved_int_cursor = int_memo_cursor_;
+      if (snap.at) restore_snapshot(*snap.at);
+      int_memo_cursor_ = saved_int_cursor;
+      if (ev_used_rng) used_rng_ = true;
+      if (deferred_err)
+        deferred_error(deferred_err->first, deferred_err->second);
+      return *out;
+    }
+    if (fallback_int_ && frames_.size() == 1 &&
+        b_.current_region() == m_.functions[fn_].body &&
+        !expr_has_observable_effects(e, opts.funs)) {
+      mir::Expr literal = e;
+      long out = 0;
+      if (literalize_locals(&literal) && fallback_int_(literal, &out)) {
+        if (snap.at) restore_snapshot(*snap.at);
+        return out;
+      }
     }
   }
   refuse_unknown_int(
@@ -6911,13 +7034,15 @@ Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
 Val Lowerer::sum(const Val& a, bool integer, SumGrouping grouping) {
   if (a.scalar()) return a;
   if (a.known) {
-    double total = 0.0;
     if (integer) {
       int acc = 0;
       for (double x : a.kv) acc = int_arith(IntOp::Add, acc, (int)x);
       return known_scalar(acc, true);
     }
-    (void)total;
+    if (opts.fold_reals)
+      return known_scalar(reduce_row_value(ReduceOp::Sum, (uint8_t)grouping, 0,
+                                           a.kv.data(), (int64_t)a.kv.size()),
+                          false);
   }
   if (a.len == 0) return known_scalar(0, integer);
   if (a.len == 1) {
@@ -9591,6 +9716,11 @@ Val Lowerer::call(const mir::Expr& e) {
           e.name, e.args.size(), BuiltinShapePolicy::Constructor)) {
     std::vector<double> values;
     for (size_t k = 0; k < e.args.size(); ++k) {
+      if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
+          e.args[k].unsized.depth == 0) {
+        values.push_back((double)int_of(e.args[k]));
+        continue;
+      }
       const Val v = expr(e.args[k]);
       if (!v.known || !v.scalar()) refuse(e.name + ": arguments must be known");
       values.push_back(v.kv[0]);
@@ -9687,13 +9817,16 @@ Val Lowerer::call(const mir::Expr& e) {
         std::vector<Val> runtime(e.args.size() - 1);
         bool all_known = true;
         for (size_t k = 1; k < e.args.size(); ++k) {
+          if (!slice_position_axis(slice->slice, k - 1)) {
+            indexes.push_back(int_of(e.args[k]));
+            continue;
+          }
           const Val v = expr(e.args[k]);
           if (v.known && v.is_int && v.scalar()) {
             indexes.push_back((long)v.kv[0]);
             continue;
           }
-          if (!v.scalar() || !v.is_int ||
-              !slice_position_axis(slice->slice, k - 1))
+          if (!v.scalar() || !v.is_int)
             refuse_unknown_int(
                 "an extent or index is not an integer known at compile "
                 "time" +
@@ -11522,8 +11655,8 @@ PrepareDataResult lower_prepare_data_once(
     const std::map<std::string, OuterValue>& local_shapes,
     std::set<const mir::Stmt*>& unroll_loops,
     std::set<const mir::Stmt*>& version_stmts,
-    std::vector<Lowerer::CsrTriple>& csr_memo, const mir::Stmt** refused_loop,
-    const mir::Stmt** version) {
+    std::vector<Lowerer::CsrTriple>& csr_memo, std::vector<long>& int_memo,
+    const mir::Stmt** refused_loop, const mir::Stmt** version) {
   auto m = std::make_shared<Module>();
   Lowerer L(*m, options.funs);
   L.opts.funs = options.funs;
@@ -11542,6 +11675,8 @@ PrepareDataResult lower_prepare_data_once(
   L.prepare_rng_ = options.rng;
   L.csr_memo_ = &csr_memo;
   L.csr_memo_cursor_ = 0;
+  L.int_memo_ = &int_memo;
+  L.int_memo_cursor_ = 0;
   L.fallback_int_ = options.fallback_int;
   L.roll_first_ = true;
   L.unroll_loops_ = &unroll_loops;
@@ -11701,13 +11836,14 @@ PrepareDataResult lower_mir_prepare_data(const std::vector<mir::Stmt>& body,
   std::map<std::string, OuterValue> local_shapes;
   std::set<const mir::Stmt*> unroll_loops, version_stmts;
   std::vector<Lowerer::CsrTriple> csr_memo;
+  std::vector<long> int_memo;
   while (true) {
     try {
       const mir::Stmt* refused_loop = nullptr;
       const mir::Stmt* version = nullptr;
       PrepareDataResult r = lower_prepare_data_once(
           body, start, end, options, kUnrollMax, local_shapes, unroll_loops,
-          version_stmts, csr_memo, &refused_loop, &version);
+          version_stmts, csr_memo, int_memo, &refused_loop, &version);
       if (!r.ok && r.recoverable_refusal && version &&
           version_stmts.insert(version).second)
         continue;

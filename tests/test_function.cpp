@@ -680,6 +680,53 @@ int main() {
       check(printed.find("BEFORE") != std::string::npos,
             "preceding print executes before dot_product size error");
     }
+
+    // Concrete extent expressions inside user functions (sum, non-folding
+    // reductions like mean, local variables, and preceding prints).
+    {
+      const std::string extent_src =
+          "functions {\n"
+          "  vector rep_sum(data vector x) {\n"
+          "    return rep_vector(1, to_int(sum(x)));\n"
+          "  }\n"
+          "  vector rep_mean_print(data vector x) {\n"
+          "    print(\"BEFORE_MEAN\");\n"
+          "    vector[to_int(mean(x) * 2)] out = rep_vector(2, to_int(mean(x) "
+          "* "
+          "2));\n"
+          "    return out;\n"
+          "  }\n"
+          "  vector rep_local_sum(data vector x) {\n"
+          "    real s = sum(x);\n"
+          "    return rep_vector(3, to_int(s));\n"
+          "  }\n"
+          "}\n";
+      DataMap vec_arg;
+      vec_arg.set_real_array("x", {2.0, 3.0});
+      Function rep_sum(extent_src, "rep_sum");
+      const DataMap::Entry sum_res = rep_sum(vec_arg);
+      check(sum_res.r == std::vector<double>({1.0, 1.0, 1.0, 1.0, 1.0}) &&
+                sum_res.dims == std::vector<int64_t>{5},
+            "standalone UDF rep_vector(1, to_int(sum(x))) evaluates concrete "
+            "extent");
+      Function rep_mean_print(extent_src, "rep_mean_print");
+      {
+        stanli_test::StdoutCapture capture;
+        const DataMap::Entry mean_res = rep_mean_print(vec_arg);
+        const std::string printed = capture.finish();
+        check(mean_res.r == std::vector<double>({2.0, 2.0, 2.0, 2.0, 2.0}) &&
+                  mean_res.dims == std::vector<int64_t>{5},
+              "standalone UDF non-folding mean extent evaluates concrete "
+              "extent");
+        check(printed == "BEFORE_MEAN\n",
+              "standalone UDF concrete extent preserves preceding print once");
+      }
+      Function rep_local_sum(extent_src, "rep_local_sum");
+      const DataMap::Entry local_res = rep_local_sum(vec_arg);
+      check(local_res.r == std::vector<double>({3.0, 3.0, 3.0, 3.0, 3.0}) &&
+                local_res.dims == std::vector<int64_t>{5},
+            "standalone UDF local sum(x) folds into extent");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;
