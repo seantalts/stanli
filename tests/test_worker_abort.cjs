@@ -987,6 +987,24 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     dispose();
   }
 
+  // Regression: with a warm compile cache, calling sample({ code }) followed
+  // immediately by dispose(reason) must reject with that reason and must not
+  // spawn a sampling worker after the cached compile resolves.
+  {
+    await compile({ code: "keep-warm-dispose" });
+    const why = new Error("disposed during warm sample");
+    const later = new Error("second dispose");
+    const beforeTerms = live().length;
+    const p = sample({ code: "keep-warm-dispose", seed: 99 });
+    dispose(why);
+    assert.equal(live().length, 0);
+    dispose(later);
+    await assert.rejects(p, (e) => e === why);
+    assert.equal(live().length, 0,
+                 "warm sample must not restart a sampling worker after dispose");
+    assert.ok(beforeTerms >= 1);
+  }
+
   completed = true;
   console.log("test_worker_abort: ok");
 })().catch((e) => {

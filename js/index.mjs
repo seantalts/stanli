@@ -35,6 +35,7 @@ let compilerSlot = null;
 const compilerQueue = [];
 const compileCache = new Map();
 const compileInFlight = new Map();
+let disposeToken = { disposed: false, reason: undefined };
 
 function cacheGet(key) {
   if (!compileCache.has(key)) return undefined;
@@ -527,6 +528,10 @@ export function configure(opts) {
 export function dispose(reason) {
   const err = reason === undefined
       ? new Error("stanli: the worker pool was disposed") : reason;
+  const oldToken = disposeToken;
+  oldToken.disposed = true;
+  oldToken.reason = err;
+  disposeToken = { disposed: false, reason: undefined };
   compileCache.clear();
   compileInFlight.clear();
   for (const job of compilerQueue.splice(0)) job.reject(err);
@@ -814,9 +819,11 @@ export function sample(opts) {
     });
   };
   if (opts.mir) return runOnPool(opts.mir, 0);
+  const token = disposeToken;
   return compile({ code: opts.code, modelOnly: opts.modelOnly !== false,
                    signal, onProgress: opts.onProgress })
       .then((compiled) => {
+        if (token.disposed) throw token.reason;
         if (signal && signal.aborted) throw signal.reason;
         return runOnPool(compiled.mir, compiled.ms && compiled.ms.stanc || 0);
       });
