@@ -71,8 +71,8 @@ Portable MIR is text of the form `STANLI6:` followed by standard base64 (with
 [`compiler/ocaml/portable_mir.ml`](../compiler/ocaml/portable_mir.ml) and read
 by [`runtime/src/portable_mir_reader.cpp`](../runtime/src/portable_mir_reader.cpp).
 
-The runtime currently accepts `STANLI5:` and `STANLI6:` headers and rejects
-anything else with `"missing STANLI5 or STANLI6 header"`. Because two commits
+The runtime accepts `STANLI6:` headers and rejects anything else with
+`"missing STANLI6 header"`. Because two commits
 can share a wire header while changing lowered operations, build
 `stanli-compile` from the exact same stanli commit and pinned stanc3 revision
 as the runtime:

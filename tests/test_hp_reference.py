@@ -927,7 +927,7 @@ class HpOracleFixes(unittest.TestCase):
 
 class PortableMirWire(unittest.TestCase):
     def test_promotion_tag_is_rejected_on_decode(self):
-        import portable_mir_wire as wire
+        import portable_mir as wire
 
         real = wire.UnsizedView(0, "Real")
         promo = wire.Expr(
@@ -954,8 +954,8 @@ class PortableMirWire(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"expression tag 5 \(Promotion\)"):
             wire.decode_program(encoded)
 
-    def test_v5_round_trip_omits_function_annotations(self):
-        import portable_mir_wire as wire
+    def test_v6_round_trip_and_v5_rejected(self):
+        import portable_mir as wire
 
         real = wire.UnsizedView(0, "Real")
         fn = wire.FunDef(
@@ -979,14 +979,12 @@ class PortableMirWire(unittest.TestCase):
             transform_inits=[],
             tuple_leaves=[],
         )
-        v6 = wire.encode_program(prog, version=6)
+        v6 = wire.encode_program(prog)
         self.assertTrue(v6.startswith(wire.MAGIC_V6))
         self.assertEqual(wire.decode_program(v6), prog)
 
-        v5 = wire.encode_program(prog, version=5)
-        self.assertTrue(v5.startswith(wire.MAGIC_V5))
-        decoded_v5 = wire.decode_program(v5)
-        self.assertEqual(decoded_v5.fun_defs[0].annotations, [])
+        with self.assertRaisesRegex(ValueError, r"unsupported header 'STANLI5:'"):
+            wire.decode_program("STANLI5:" + v6[len(wire.MAGIC_V6):])
 
 
 if __name__ == "__main__":

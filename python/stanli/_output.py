@@ -26,12 +26,11 @@ _thread_output = threading.local()
 def _mir_has_messages(mir):
     """Whether portable MIR text may emit messages via print() during eval.
 
-    STANLI5/STANLI6 envelopes are plain base64 carrying literal UTF-8 opcode
+    STANLI6 envelopes are plain base64 carrying literal UTF-8 opcode
     names, where FnPrint is the only message-emitting eval op. Returns True
     conservatively if the envelope format is unrecognized or cannot be decoded.
     """
-    if (not isinstance(mir, str)
-            or not mir.startswith(("STANLI5:", "STANLI6:"))):
+    if not isinstance(mir, str) or not mir.startswith("STANLI6:"):
         return True
     try:
         payload = base64.b64decode(mir[8:], validate=True)

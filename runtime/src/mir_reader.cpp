@@ -797,52 +797,6 @@ void resolve_calls(Stmt& s, const Overloads& overloads) {
   for (Stmt& k : s.body) resolve_calls(k, overloads);
 }
 
-void unmangle(std::string& name) {
-  constexpr std::string_view prefix = "_stan_";
-  if (name.compare(0, prefix.size(), prefix) == 0) name.erase(0, prefix.size());
-}
-
-void unmangle(Expr& e) {
-  unmangle(e.name);
-  for (Expr& arg : e.args) unmangle(arg);
-}
-
-void unmangle(SizedType& type) {
-  for_each_dim(type, [](Expr& dim) { unmangle(dim); });
-}
-
-void unmangle(Stmt& s) {
-  for (std::string* name :
-       {&s.decl_id, &s.lhs, &s.loopvar, &s.fn_name, &s.check_var_name})
-    unmangle(*name);
-  for_each_expr(s, [](Expr& e) { unmangle(e); });
-  for (Stmt& child : s.body) unmangle(child);
-}
-
-void unmangle(Program& prog) {
-  for (auto& [name, type] : prog.input_vars) {
-    unmangle(name);
-    unmangle(type);
-  }
-  for (auto* body : {&prog.prepare_data, &prog.log_prob,
-                     &prog.generate_quantities, &prog.transform_inits})
-    for (Stmt& s : *body) unmangle(s);
-  for (FunDef& f : prog.fun_defs) {
-    unmangle(f.name);
-    for (std::string& arg : f.arg_names) unmangle(arg);
-    for (Stmt& s : f.body) unmangle(s);
-    // @vjp(g) and @grad(vg) name a function, which keeps the name its
-    // definition has.
-    for (FunAnnotation& a : f.annotations)
-      if (a.name == "vjp" || a.name == "grad")
-        for (std::string& arg : a.args) unmangle(arg);
-  }
-  for (OutputVar& var : prog.output_vars) {
-    unmangle(var.name);
-    unmangle(var.type);
-  }
-}
-
 void resolve_overloads(Program& prog) {
   std::map<std::string, std::vector<FunDef*>> by_name;
   for (FunDef& f : prog.fun_defs) by_name[f.name].push_back(&f);
@@ -881,11 +835,6 @@ SizedType detail::unsized_declaration(const UnsizedView& view,
   return type;
 }
 
-std::string detail::unmangled(std::string name) {
-  unmangle(name);
-  return name;
-}
-
 UnsizedView detail::declaration_view(const SizedType& type) {
   return declared_view(type);
 }
@@ -893,34 +842,6 @@ UnsizedView detail::declaration_view(const SizedType& type) {
 void detail::validate_portable_program(const Program& prog) {
   validate_program_shape(prog);
 }
-
-namespace {
-
-// stanc3 wraps an argument in eval() to force an Eigen expression; the value
-// is the argument's.
-void strip_eval(Expr& e) {
-  for (Expr& arg : e.args) strip_eval(arg);
-  if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::StanLib &&
-      e.name == "eval" && e.args.size() == 1) {
-    Expr inner = std::move(e.args[0]);
-    e = std::move(inner);
-  }
-}
-
-void strip_eval(Stmt& s) {
-  for_each_expr(s, [](Expr& e) { strip_eval(e); });
-  for (Stmt& child : s.body) strip_eval(child);
-}
-
-void strip_eval(Program& prog) {
-  for (auto* body : {&prog.prepare_data, &prog.log_prob,
-                     &prog.generate_quantities, &prog.transform_inits})
-    for (Stmt& s : *body) strip_eval(s);
-  for (FunDef& f : prog.fun_defs)
-    for (Stmt& s : f.body) strip_eval(s);
-}
-
-}  // namespace
 
 namespace {
 
@@ -938,11 +859,7 @@ void validate_returns(const Stmt& s, const FunDef& f) {
 
 }  // namespace
 
-void detail::finalize_program(Program& prog, WireVersion version) {
-  if (version == WireVersion::V5) {
-    strip_eval(prog);
-    unmangle(prog);
-  }
+void detail::finalize_program(Program& prog) {
   resolve_overloads(prog);
   finish_multi_assigns(prog);
   record_tuple_reads(prog);

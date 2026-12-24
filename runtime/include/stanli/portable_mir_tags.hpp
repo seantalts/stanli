@@ -12,11 +12,9 @@ namespace mir {
 namespace wire {
 
 constexpr int kVersion = 6;
-constexpr int kMinVersion = 5;
 constexpr size_t kMagicSize = 8;
-constexpr std::string_view kMagicV5 = "STANLI5:";
 constexpr std::string_view kMagicV6 = "STANLI6:";
-static_assert(kMagicV5.size() == kMagicSize && kMagicV6.size() == kMagicSize);
+static_assert(kMagicV6.size() == kMagicSize);
 
 constexpr uint8_t kLeafUnknown = 0;
 constexpr uint8_t kLeafInt = 1;

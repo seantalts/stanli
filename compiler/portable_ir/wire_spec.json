@@ -1,8 +1,6 @@
 {
   "version": 6,
-  "min_version": 5,
   "magic_size": 8,
-  "magic_v5": "STANLI5:",
   "magic_v6": "STANLI6:",
   "envelope_max_payload_bytes": 201326586,
   "tables": {
@@ -138,7 +136,7 @@
         {"name": "arg_data_only", "type": "list<bool>"},
         {"name": "results", "type": "list<UnsizedView>"},
         {"name": "body", "type": "list<Stmt>"},
-        {"name": "annotations", "type": "list<FunAnnotation>", "min_version": 6}
+        {"name": "annotations", "type": "list<FunAnnotation>"}
       ],
       "InputVar": [
         {"name": "name", "type": "string"},

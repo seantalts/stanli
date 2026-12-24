@@ -2,9 +2,7 @@
    Do not edit by hand. *)
 
 let version = 6
-let min_version = 5
 let magic_size = 8
-let magic_v5 = "STANLI5:"
 let magic_v6 = "STANLI6:"
 let envelope_max_payload_bytes = 201326586
 

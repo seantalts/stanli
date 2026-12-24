@@ -1685,31 +1685,6 @@ void check_tuple_interface() {
   check(at.value == 3.0 + 6.0 * 2.0 && at.gradient == 6.0,
         "tuple data is read under its keys in CmdStan's element order");
 
-  // Legacy v5 documents still unmangle _stan_ C++ keyword prefixes; the
-  // CmdStan key is the source name.
-  WireTuples mangled_wire;
-  mangled_wire.types["_stan_class"] = tuple;
-  mangled_wire.leaves = {{"_stan_class.1", "_stan_class", {{1, 1}}},
-                         {"_stan_class.2", "_stan_class", {{1, 2}}}};
-  mir::Program mangled = program;
-  mangled.input_vars[0].first = "_stan_class";
-  for (size_t k : {0u, 2u})
-    mangled.prepare_data[k].decl_id =
-        k == 0 ? "_stan_class.1" : "_stan_class.2";
-  mangled.prepare_data[1].fn_args[0].name = "_stan_class.1";
-  mangled.prepare_data[1].fn_args[2].lit_s = "class.1";
-  mangled.prepare_data[3].fn_args[0].name = "_stan_class.2";
-  mangled.prepare_data[3].fn_args[2].lit_s = "class.2";
-  mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
-  mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
-  const mir::Program unmangled =
-      decode_program(write_portable(mangled, mangled_wire, 5));
-  const mir::detail::TupleLeaf* keyword =
-      mir::detail::tuple_leaf(unmangled, "class.2");
-  check(keyword && keyword->base == "class" && keyword->key == "class.2" &&
-            unmangled.input_vars[1].first == "class.2",
-        "a tuple named by a C++ keyword is unmangled with its leaves");
-
   WireTuples missing = wire;
   missing.leaves.pop_back();
   expect_error(write_portable(program, missing), "a leaf of d has no variable",
@@ -1850,31 +1825,11 @@ void check_function_annotations() {
   for (size_t i = 1; i < decoded.fun_defs.size(); ++i)
     check(decoded.fun_defs[i].annotations.empty(),
           "unannotated functions stay empty");
-  // The v6 bytes under the v5 header misread from the first annotation
-  // list on.
-  expect_error("STANLI5:" + text.substr(8), "portable mir at byte",
-               "a v5 header reads the v5 layout");
-  // A program without functions has the same payload in both versions.
-  mir::Program no_functions = decode_program(slurp("tests/fixtures/es.mir"));
-  const std::string v6 = write_portable(no_functions);
-  check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
-            write_program_object(decode_program(v6)),
-        "a v5 document decodes as v6 without function annotations");
-  // A v5 document with functions: the reader takes no annotation lists, and
-  // every function decodes as it was written, without annotations.
-  const std::string v5 = write_portable(program, {}, 5);
-  check(v5.rfind("STANLI5:", 0) == 0, "the writer writes v5 on request");
-  const mir::Program from_v5 = decode_program(v5);
-  check(from_v5.fun_defs.size() == program.fun_defs.size(),
-        "a v5 document keeps its functions");
-  for (const mir::FunDef& g : from_v5.fun_defs)
-    check(g.annotations.empty() && g.vjp_fn() == nullptr,
-          "a v5 function has no annotations");
-  mir::Program unannotated = program;
-  for (mir::FunDef& g : unannotated.fun_defs) g.annotations.clear();
-  check(write_program_object(from_v5) ==
-            write_program_object(decode_program(write_portable(unannotated))),
-        "a v5 document with functions decodes as v6 without annotations");
+  // Function annotations decode with their arguments in STANLI6; STANLI5 is
+  // retired and rejected.
+  expect_error("STANLI5:" + text.substr(8),
+               "is from a different stanli compiler",
+               "retired portable v5 envelope");
 }
 
 void check_unexpanded_vectorize_diagnostic() {
@@ -2148,6 +2103,9 @@ void check_structural_rejections() {
 void check_v2_rejections() {
   expect_error("STANLI7:", "is from a different stanli compiler",
                "unknown portable version");
+  // STANLI5 is retired and rejected with the standard recompile diagnostic.
+  expect_error("STANLI5:AAAAAA==", "is from a different stanli compiler",
+               "retired portable v5 envelope");
   expect_error("STANLI4:AAAAAA==", "is from a different stanli compiler",
                "retired portable v4 envelope");
   expect_error("STANLI3:AAAAAA==", "is from a different stanli compiler",
@@ -2156,7 +2114,7 @@ void check_v2_rejections() {
                "retired portable v2 envelope");
   expect_error("{\"stanli_ir\":1}", "not portable MIR",
                "retired portable v1 envelope");
-  expect_error(" STANLI5:", "not portable MIR", "v2 leading whitespace");
+  expect_error(" STANLI6:", "not portable MIR", "v2 leading whitespace");
   expect_error("[]", "not portable MIR", "unknown input format");
   // Stock stanc's s-expression MIR, which an earlier reader accepted.
   expect_error("((functions_block ()) (input_vars ()) (log_prob ()))",
@@ -2234,14 +2192,14 @@ void check_v2_rejections() {
   check_real_bits(UINT64_C(0x7ff8000000000042),
                   "v2 preserves binary64 NaN payload bits");
 
-  expect_error("STANLI5:AAA", "multiple of 4", "v2 incomplete base64 quartet");
-  expect_error("STANLI5:!!!!", "invalid base64 character",
+  expect_error("STANLI6:AAA", "multiple of 4", "v2 incomplete base64 quartet");
+  expect_error("STANLI6:!!!!", "invalid base64 character",
                "v2 invalid base64 character");
-  expect_error("STANLI5:AA==AAAA", "padding before final quartet",
+  expect_error("STANLI6:AA==AAAA", "padding before final quartet",
                "v2 early base64 padding");
-  expect_error("STANLI5:AB==", "non-canonical base64 tail",
+  expect_error("STANLI6:AB==", "non-canonical base64 tail",
                "v2 non-canonical one-byte tail");
-  expect_error("STANLI5:AAB=", "non-canonical base64 tail",
+  expect_error("STANLI6:AAB=", "non-canonical base64 tail",
                "v2 non-canonical two-byte tail");
 
   std::string truncated = empty_v2_payload();
