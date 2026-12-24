@@ -27,6 +27,7 @@
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/quadrature.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -38,6 +39,11 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -168,6 +174,27 @@ void test_temporary_functor_and_bind_invariants() {
     expect_close("temp functor f2 val", f2.val(), -1.75 * 0.8, 1e-12);
     expect_close("temp functor dloss/ds1", s1.adj(), 3.0 * 0.3, 1e-12);
     expect_close("temp functor dloss/ds2", s2.adj(), -2.0 * 0.8, 1e-12);
+  }
+
+  // Null program and missing-module program must throw std::logic_error
+  // before touching interpreter arguments.
+  {
+    bool threw_null = false;
+    try {
+      stanli::ir::StanLirRunner bad(nullptr);
+    } catch (const std::logic_error&) {
+      threw_null = true;
+    }
+    expect_true("StanLirRunner(nullptr) throws logic_error", threw_null);
+
+    bool threw_no_mod = false;
+    try {
+      auto empty = std::make_shared<stanli::ir::StanLirProgram>();
+      stanli::ir::StanLirRunner bad(empty);
+    } catch (const std::logic_error&) {
+      threw_no_mod = true;
+    }
+    expect_true("StanLirRunner(empty module) throws logic_error", threw_no_mod);
   }
 
   // Rebinding an already-bound CallbackRunner to a different program must
@@ -548,6 +575,113 @@ void test_quadrature_state_fallback_lifetime_and_gradients() {
       prog_ref.use_count() == 1);
 }
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+void test_fork_after_fast_callback() {
+  CompiledModel cm =
+      compile_model(slurp("tests/fixtures/ode_active_times.mir"), DataMap{});
+  const stanli::OdeSpec* spec = nullptr;
+  for (const stanli::ir::KernelSite* site :
+       stanli::testutil::direct_sites(cm.program)) {
+    if (site->opcode == OP_ODE) {
+      const auto* sp = static_cast<const stanli::OdeSpec*>(site->udata.get());
+      if (sp && sp->prog) {
+        spec = sp;
+        break;
+      }
+    }
+  }
+  expect_true("fork-cb: found ODE spec", spec && spec->prog);
+  if (!spec || !spec->prog) return;
+
+  CallbackRunner cb(spec->prog);
+  const stanli::ir::CallbackLayout& L = spec->prog->callback;
+  const double t = 0.25;
+  std::vector<double> y((size_t)L.n_y, 0.4);
+  std::vector<double> th((size_t)L.n_theta, 0.8);
+  const double* xr = spec->x_r.data();
+  std::vector<double> ref_val((size_t)spec->prog->n_outputs(), 0.0);
+  cb.pack(t, y.data(), nullptr, th.data(), xr);
+  cb.values(ref_val.data());
+
+  const stanli::ir::FastCallbackFn fc = cb.fast();
+  stanli::ir::JitPolicy policy;
+  policy.apply_env();
+  if (stanli::ir::jit_compiled_in() && stanli::ir::jit_available() &&
+      policy.mode != stanli::ir::JitMode::Off) {
+    expect_true("fork-cb: has_values under JIT", fc.has_values());
+    expect_true("fork-cb: has_vjp under JIT", fc.has_vjp());
+    expect_true("fork-cb: has_jac under JIT", fc.has_jac());
+  }
+  std::vector<double> ref_jy((size_t)(L.n_y * L.n_y), 0.0);
+  std::vector<double> ref_jth((size_t)(L.n_y * std::max<int64_t>(L.n_theta, 1)),
+                              0.0);
+  std::vector<double> ref_f((size_t)L.n_y, 0.0);
+  std::vector<double> ref_seed((size_t)L.n_y, 1.0);
+  std::vector<double> ref_grad((size_t)spec->prog->n_inputs(), 0.0);
+
+  const double* inputs[4] = {&t, y.data(), nullptr, nullptr};
+  size_t n_in = 2;
+  if (L.n_theta) inputs[n_in++] = th.data();
+  if (L.n_xr) inputs[n_in++] = xr;
+  double* cols[4] = {nullptr, ref_jy.data(),
+                     L.n_theta ? ref_jth.data() : nullptr, nullptr};
+  const int64_t strides[4] = {0, L.n_y, L.n_theta, 0};
+  const stanli::ir::JacobianIo ref_io{inputs, ref_f.data(), cols, strides};
+  cb.jacobian(ref_io);
+
+  if (fc.has_vjp()) {
+    const bool ok = CallbackRunner::call_vjp_flat(fc, inputs, ref_seed.data(),
+                                                  ref_grad.data(), false);
+    expect_true("fork-cb: parent vjp succeeded", ok);
+  }
+
+  const pid_t pid = fork();
+  expect_true("fork-cb: fork succeeded", pid >= 0);
+  if (pid == 0) {
+    bool ok = true;
+    // Across fork(), a previously hoisted FastCallbackFn must detect the
+    // stale fork epoch and return false instead of executing stale native code.
+    if (fc.has_values()) {
+      std::vector<double> out(ref_val.size(), 0.0);
+      ok = ok && !CallbackRunner::call_values_flat(fc, L, t, y.data(), nullptr,
+                                                   th.data(), xr, out.data());
+      cb.pack(t, y.data(), nullptr, th.data(), xr);
+      cb.values(out.data());
+      for (size_t i = 0; i < ref_val.size(); ++i)
+        ok = ok && std::fabs(out[i] - ref_val[i]) <= 1e-12;
+    }
+    if (fc.has_vjp()) {
+      std::vector<double> cg(ref_grad.size(), 0.0);
+      ok = ok && !CallbackRunner::call_vjp_flat(fc, inputs, ref_seed.data(),
+                                                cg.data(), false);
+    }
+    if (fc.has_jac()) {
+      std::vector<double> cf(ref_f.size(), 0.0);
+      std::vector<double> cjy(ref_jy.size(), 0.0);
+      std::vector<double> cjth(ref_jth.size(), 0.0);
+      double* ccols[4] = {nullptr, cjy.data(),
+                          L.n_theta ? cjth.data() : nullptr, nullptr};
+      const stanli::ir::JacobianIo cio{inputs, cf.data(), ccols, strides};
+      // call_jac_flat falls back automatically to cb.jacobian(cio) when stale,
+      // recovering valid post-fork results and refreshing fast_callback().
+      CallbackRunner::call_jac_flat(fc, cio, cb);
+      for (size_t i = 0; i < ref_f.size(); ++i)
+        ok = ok && std::fabs(cf[i] - ref_f[i]) <= 1e-12;
+      for (size_t i = 0; i < ref_jy.size(); ++i)
+        ok = ok && std::fabs(cjy[i] - ref_jy[i]) <= 1e-12;
+      for (size_t i = 0; i < ref_jth.size(); ++i)
+        ok = ok && std::fabs(cjth[i] - ref_jth[i]) <= 1e-12;
+    }
+    _exit(ok ? 0 : 1);
+  } else if (pid > 0) {
+    int status = 0;
+    waitpid(pid, &status, 0);
+    expect_true("fork-cb: child detected stale fast callback and recovered",
+                WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -557,5 +691,8 @@ int main() {
   test_ode_fallback_lifetime_and_gradients();
   test_ode_adjoint_lifetime_and_fallback();
   test_quadrature_state_fallback_lifetime_and_gradients();
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+  test_fork_after_fast_callback();
+#endif
   return finish("test_callback_runner_lifetime");
 }

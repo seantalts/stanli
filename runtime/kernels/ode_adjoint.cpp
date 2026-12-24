@@ -523,7 +523,7 @@ class DirectAdjoint {
     vjp_fwd_valid_ = false;
     if (CallbackRunner::call_values_flat(fast_cb_, spec_->prog->callback, t, y,
                                          nullptr, theta_.data(),
-                                         spec_->x_r.data(), f, cb_))
+                                         spec_->x_r.data(), f))
       return;
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
@@ -549,7 +549,7 @@ class DirectAdjoint {
     if (L.n_theta) inputs[n_in++] = theta_.data();
     if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
     if (CallbackRunner::call_vjp_flat(fast_cb_, inputs, seed_.data(),
-                                      cb_.grad.data(), cb_, reuse_fwd)) {
+                                      cb_.grad.data(), reuse_fwd)) {
       vjp_fwd_valid_ = allow_cache;
     } else {
       cb_.in[0] = t;
