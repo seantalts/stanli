@@ -1407,10 +1407,12 @@ inline void fwd_rows(mj::Builder& b, bool has_fma, mj::Value X, mj::MemTag tx,
           b, has_fma, b.load(mj::Type::F64V, p, (int32_t)(8 * v * w), tx), xv,
           b.param(head, 2 + v)));
   }
+  // Scalar tail rows use two roundings (acc + a * x) to match Eigen's
+  // non-packet gemv accumulation.
   for (int s = 0; s < ns; ++s)
-    next.push_back(fma_or_muladd(
-        b, has_fma, b.load(mj::Type::F64, p, (int32_t)(8 * (nv * w + s)), tx),
-        xj, b.param(head, 2 + nv + s)));
+    next.push_back(b.add(
+        b.param(head, 2 + nv + s),
+        b.mul(b.load(mj::Type::F64, p, (int32_t)(8 * (nv * w + s)), tx), xj)));
   b.br_cond(b.cmp(mj::Cond::Ne, next[1], end_xp), head, next, exit, next);
   b.set_block(exit);
   const mj::Value o = b.add(out, i_bytes);
