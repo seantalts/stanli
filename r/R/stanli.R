@@ -294,7 +294,16 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   }
   data_file <- if (is.character(data) && length(data) == 1 && file.exists(data))
     normalizePath(data) else NULL
-  data_json <- resolve_model_data_json(data, mir)
+  data_file_md5 <- NULL
+  if (!is.null(data_file)) {
+    data_file_md5 <- unname(tools::md5sum(data_file))
+    data_json <- read_utf8_file(data_file)
+    if (is.na(data_file_md5) ||
+        !identical(unname(tools::md5sum(data_file)), data_file_md5))
+      stop("data file changed while reading: ", data_file, call. = FALSE)
+  } else {
+    data_json <- resolve_model_data_json(data, mir)
+  }
   initial_seed <- if (!seed_omitted) {
     seed
   } else if (.Call("stanli_r_mir_has_transformed_data_rng", mir)) {
@@ -309,7 +318,8 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
     parallel_blas = parallel_blas,
-    data_file = data_file)
+    data_file = data_file,
+    data_file_md5 = data_file_md5)
 }
 
 #' Check Stan code for syntax and type errors
@@ -372,7 +382,7 @@ build_model <- function(mir, data_json, seed,
                         model_name = "stanli_model", model_code = character(0),
                         threads_per_chain = 1,
                         whitening = NULL, parallel_blas = FALSE,
-                        data_file = NULL) {
+                        data_file = NULL, data_file_md5 = NULL) {
   ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
                TRUE, parallel_blas)
@@ -381,13 +391,19 @@ build_model <- function(mir, data_json, seed,
   schema <- build_variable_schema(variables)
   td_rng <- isTRUE(.Call("stanli_r_transformed_data_rng", ptr))
   # Retain data_json only when transformed data draws random numbers (needed
-  # to rebuild under another run seed). Keep only the file path (if any) on
-  # non-TD-RNG models so large in-memory datasets are not pinned in R.
+  # to rebuild under another run seed). Keep only the file path and its md5
+  # digest (if any) on non-TD-RNG models so large in-memory datasets are not
+  # pinned in R and post-build file edits are caught on reread.
   source <- list(code = mir)
   if (td_rng) {
     source$data_json <- data_json
   } else if (!is.null(data_file)) {
     source$data_file <- data_file
+    source$data_file_md5 <- if (is.null(data_file_md5)) {
+      unname(tools::md5sum(data_file))
+    } else {
+      data_file_md5
+    }
   }
   param_decls <- .Call("stanli_r_parameter_declarations", mir)
   structure(list(ptr = ptr,
@@ -438,6 +454,21 @@ resolve_run_seed <- function(seed) {
 # happened and the seed differs, or when a deprecated thread count differs.
 # The rebuilt model is what the run uses and what the fit carries as
 # `fit$model`; the caller's own object is a value and keeps its seed.
+read_verified_data_file <- function(source, msg_suffix = "") {
+  path <- source$data_file
+  if (!file.exists(path))
+    stop("data file no longer exists: ", path, msg_suffix, call. = FALSE)
+  expected <- source$data_file_md5
+  actual <- unname(tools::md5sum(path))
+  if (is.na(actual) || (!is.null(expected) && !identical(actual, expected)))
+    stop("data file changed after the model was built: ", path, msg_suffix,
+         call. = FALSE)
+  text <- read_utf8_file(path)
+  if (!is.null(expected) && !identical(unname(tools::md5sum(path)), expected))
+    stop("data file changed while reading: ", path, msg_suffix, call. = FALSE)
+  text
+}
+
 with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_chain) {
   if (!.Call("stanli_r_transformed_data_rng", model$ptr)) seed <- model$seed
   if (seed == model$seed && threads_per_chain == model$threads_per_chain)
@@ -449,7 +480,10 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
   data_json <- if (!is.null(model$source$data_json)) {
     model$source$data_json
   } else if (!is.null(model$source$data_file)) {
-    read_utf8_file(model$source$data_file)
+    read_verified_data_file(
+      model$source,
+      paste0("; rebuild it with stanli_model(threads_per_chain = ",
+             threads_per_chain, ")"))
   } else {
     stop("this model did not retain its in-memory data; rebuild it with ",
          "stanli_model(threads_per_chain = ", threads_per_chain, ")",
@@ -460,7 +494,8 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
               threads_per_chain,
               whitening = model$whitening,
               parallel_blas = isTRUE(model$parallel_blas),
-              data_file = model$source$data_file)
+              data_file = model$source$data_file,
+              data_file_md5 = model$source$data_file_md5)
 }
 
 # The declared variables behind a model's columns, from the runtime: a named

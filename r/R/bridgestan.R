@@ -36,7 +36,7 @@ bridgestan_data <- function(model, data = NULL) {
   } else if (!is.null(model$source$data_json)) {
     model$source$data_json
   } else if (!is.null(model$source$data_file)) {
-    read_utf8_file(model$source$data_file)
+    read_verified_data_file(model$source, "; pass data = to bridgestan_data()")
   } else {
     stop("this model did not retain its in-memory data JSON (it has no ",
          "transformed data RNG); pass data = to bridgestan_data()",

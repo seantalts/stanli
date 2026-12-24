@@ -101,6 +101,27 @@ test_that("bridgestan_data keeps the content of a data file", {
   expect_error(bridgestan_data(list()), "stanli_model")
 })
 
+test_that("retained data files reject edits or removal on reread", {
+  skip_without_runtime()
+  path <- tempfile(fileext = ".json")
+  writeLines("{\"N\": 1, \"y\": [0.25]}", path)
+  on.exit(unlink(path), add = TRUE)
+  model <- stanli_model(code = bridgestan_code, data = path)
+  expect_type(model$source$data_file_md5, "character")
+  expect_true(nzchar(model$source$data_file_md5))
+  expect_identical(parse_bridgestan_data(bridgestan_data(model))$N, 1L)
+
+  writeLines("{\"N\": 2, \"y\": [1.0, 2.0]}", path)
+  expect_error(bridgestan_data(model), "data file changed")
+  expect_error(stanli:::with_run_seed(model, model$seed, threads_per_chain = 2L),
+               "data file changed")
+  # Explicit data = overrides the stale file digest cleanly.
+  expect_identical(parse_bridgestan_data(bridgestan_data(model, data = path))$N, 2L)
+
+  unlink(path)
+  expect_error(bridgestan_data(model), "no longer exists")
+})
+
 test_that("bridgestan_data preserves whitening on whitened models", {
   skip_without_runtime()
   code <- "

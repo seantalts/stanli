@@ -271,3 +271,40 @@ test_that("sample_walnuts prints progress only when refresh is positive", {
   expect_true(any(grepl("Chain [1] Iteration:    1 / 500 [  0%]  (Warmup)",
                         loud, fixed = TRUE)))
 })
+
+test_that("sample_walnuts selects columns after transformed-data RNG rebuild", {
+  skip_without_runtime()
+  code <- "
+    transformed data { int<lower=1> k = 1 + poisson_rng(2); }
+    parameters { vector[k] x; }
+    model { x ~ std_normal(); }
+    generated quantities { real s = sum(x); }"
+  m <- stanli_model(code = code, seed = 1L)
+  k0 <- length(m$columns) - 1L
+  seed_b <- NULL
+  k_b <- NULL
+  for (cand in 2:50) {
+    rebuilt <- stanli:::with_run_seed(m, cand)
+    if (length(rebuilt$columns) != length(m$columns)) {
+      seed_b <- cand
+      k_b <- length(rebuilt$columns) - 1L
+      break
+    }
+  }
+  expect_false(is.null(seed_b))
+  expect_false(identical(k_b, k0))
+
+  expected_all <- c(paste0("x[", seq_len(k_b), "]"), "s")
+  fit_all <- sample_walnuts(m, chains = 1, seed = seed_b, warmup = 10,
+                            samples = 5, refresh = 0)
+  expect_identical(fit_all$columns, expected_all)
+  expect_identical(dim(fit_all$draws)[3L], length(expected_all))
+  expect_identical(dimnames(fit_all$draws)[[3L]], expected_all)
+
+  expected_x <- paste0("x[", seq_len(k_b), "]")
+  fit_x <- sample_walnuts(m, chains = 1, seed = seed_b, warmup = 10,
+                          samples = 5, refresh = 0, pars = "x")
+  expect_identical(fit_x$columns, expected_x)
+  expect_identical(dim(fit_x$draws)[3L], length(expected_x))
+  expect_identical(dimnames(fit_x$draws)[[3L]], expected_x)
+})
