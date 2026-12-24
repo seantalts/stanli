@@ -86,6 +86,7 @@ inline void div_col_by_diag(int64_t m, double diag, double* col) noexcept {
   }
 }
 
+#ifdef VECLIFT_BLAS_BACKEND
 bool has_nonzero_tau(const double* tau, int64_t count,
                      int64_t stride = 1) noexcept {
   for (int64_t i = 0; i < count; ++i) {
@@ -93,6 +94,7 @@ bool has_nonzero_tau(const double* tau, int64_t count,
   }
   return false;
 }
+#endif
 
 // Applies H = I - t * v * v^T from the left to C (rows x cols), where v has an
 // implicit leading 1.0 and tail v_tail[0..rows-2]. Read-only on v_tail.
@@ -221,6 +223,7 @@ void geqr2(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {
   }
 }
 
+#ifdef VECLIFT_BLAS_BACKEND
 void org2r(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
            const double* tau) noexcept {
   for (int64_t j = k; j < n; ++j) {
@@ -239,6 +242,7 @@ void org2r(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
     for (int64_t r = 0; r < i; ++r) a[r + i * lda] = 0.0;
   }
 }
+#endif
 
 template <bool Lower, bool Trans, bool Unit, int TileJ>
 void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,

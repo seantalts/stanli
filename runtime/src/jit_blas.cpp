@@ -33,11 +33,14 @@ Ret dispatch_if_enabled(Ret fallback, Fn&& fn) {
   if (jit_disabled_by_env()) return fallback;
   return fn();
 }
+#else
+template <typename Ret, typename Fn>
+Ret dispatch_if_enabled(Ret fallback, Fn&&) noexcept {
+  return fallback;
+}
+#endif
 #define STANLI_JIT_BLAS_CALL(fallback, call) \
   return dispatch_if_enabled((fallback), [&]() { return (call); })
-#else
-#define STANLI_JIT_BLAS_CALL(fallback, call) return (fallback)
-#endif
 
 }  // namespace
 
