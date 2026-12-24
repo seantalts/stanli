@@ -2641,7 +2641,10 @@ static int sample_check_impl(const stanli_sample_opts* o,
             "metric must be STANLI_METRIC_UNIT, STANLI_METRIC_DIAG or "
             "STANLI_METRIC_DENSE");
   // A continued run has no warmup and no adaptation by definition.
-  r.require(o->resume_in != nullptr || mo.adapt_engaged == 0 || o->warmup > 0,
+  // The streaming path accepts warmup == 0 with adapt_engaged nonzero to match
+  // run_nuts_chains and the CLI (which still runs init_stepsize).
+  r.require(allow_small_delta || o->resume_in != nullptr ||
+                mo.adapt_engaged == 0 || o->warmup > 0,
             "warmup must be an integer >= 1 when adaptation is engaged; set "
             "adapt_engaged to 0 to sample without warmup");
   return r.report(err, err_len);

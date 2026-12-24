@@ -2504,6 +2504,20 @@ void expect_sample_options_validated() {
               model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
               nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
               nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0);
+  // Zero warmup with default adapt_engaged == 1 matches the CLI on the
+  // streaming path while stanli_sample_check still enforces warmup >= 1.
+  stream_opts.delta = 0.8;
+  stream_opts.warmup = 0;
+  stream_opts.samples = 5;
+  stream_metric.adapt_engaged = 1;
+  expect_true(
+      "streaming accepts warmup 0 with adapt_engaged while sample_check "
+      "rejects it",
+      stanli_sample_check(&stream_opts, &stream_metric, err, sizeof err) != 0 &&
+          stanli_sample_multi_stream(
+              model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
+              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+              nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0);
   stanli_model_free(model);
 
   // Domain error in generated quantities reports wa_error and NaNs.

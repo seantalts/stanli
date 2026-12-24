@@ -978,10 +978,12 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
 
 /* Streaming variant of stanli_sample_multi_metric sharing the same internal
  * orchestration. Adds optional CmdStan adaptation controls (`adapt`, null for
- * defaults), accepts any `0 < delta < 1`, optionally invokes `draw_cb` per
- * stored draw so callers can stream without allocating `chains * n_stored * W`
- * doubles in RAM, and optionally writes per-chain gradient evaluation counts
- * for this call into `n_grad_evals[0..chains-1]`.
+ * defaults), accepts any `0 < delta < 1` and `warmup == 0` with `adapt_engaged`
+ * nonzero (running `init_stepsize` without warmup transitions, matching the
+ * CLI), optionally invokes `draw_cb` per stored draw so callers can stream
+ * without allocating `chains * n_stored * W` doubles in RAM, and optionally
+ * writes per-chain gradient evaluation counts for this call into
+ * `n_grad_evals[0..chains-1]`.
  *
  * When `values` is non-null, output rows are written into `values` (and
  * passed to `draw_cb` if non-null). When `values` is null and `compute_values`
