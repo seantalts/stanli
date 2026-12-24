@@ -4594,21 +4594,24 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
 // Runs fn through direct_'s entry `entry` when its code is current, and
 // through run_or_throw otherwise. A fork leaves direct_'s entries stale:
 // run_or_throw installs the code again, and direct_ takes the new entries.
-#define STANLI_RUN_DIRECT(entry, fn)                                           \
-  do {                                                                         \
-    if (direct_ && JitRunner::current(direct_)) {                              \
-      if (stanli::call_jit(direct_.entry, &frame_, direct_.base) != 0)         \
-        throw_failure();                                                       \
-    } else if (direct_) {                                                      \
-      direct_ = JitDirect();                                                   \
-      update_fast_grad();                                                      \
-      run_or_throw(fn);                                                        \
-      direct_ = ad_.fwdbwd_fn != kNone ? jit_->direct(ad_.fwdbwd_fn, kNone)    \
-                                       : jit_->direct(ad_.fwd_fn, ad_.bwd_fn); \
-      update_fast_grad();                                                      \
-    } else {                                                                   \
-      run_or_throw(fn);                                                        \
-    }                                                                          \
+#define STANLI_RUN_DIRECT(entry, fn)                                   \
+  do {                                                                 \
+    if (direct_ && JitRunner::current(direct_)) {                      \
+      if (stanli::call_jit(direct_.entry, &frame_, direct_.base) != 0) \
+        throw_failure();                                               \
+    } else if (direct_) {                                              \
+      direct_ = JitDirect();                                           \
+      update_fast_grad();                                              \
+      update_fast_callback();                                          \
+      run_or_throw(fn);                                                \
+      direct_ = ad_.fwdbwd_fn != kNone                                 \
+                    ? jit_->direct(ad_.fwdbwd_fn, kNone, lp_fn_)       \
+                    : jit_->direct(ad_.fwd_fn, ad_.bwd_fn, lp_fn_);    \
+      update_fast_grad();                                              \
+      update_fast_callback();                                          \
+    } else {                                                           \
+      run_or_throw(fn);                                                \
+    }                                                                  \
   } while (0)
 
 void InterpRunner::load_params(const Function& fn, const double* params) {
@@ -4618,6 +4621,36 @@ void InterpRunner::load_params(const Function& fn, const double* params) {
     params += len;
   }
 }
+
+namespace {
+
+#ifdef STANLI_HAS_JIT
+inline bool fast_exec_current(const void* exec, const IrFrame* frame,
+                              const double* expected_data) noexcept {
+  return exec != nullptr &&
+         cppjit::is_current(*static_cast<const cppjit::ExecMem*>(exec)) &&
+         frame->data == expected_data;
+}
+
+inline void prepare_fast_frame(IrFrame* f, EvalState* ev, int32_t mode,
+                               bool values_only, bool reset_tape,
+                               double lp_adj) noexcept {
+  f->reverse_ready = false;
+  if (f->exception) [[unlikely]]
+    f->exception = nullptr;
+  ev->values_only = values_only;
+  ev->no_reverse = values_only;
+  ev->wa_rng = nullptr;
+  if (reset_tape) {
+    f->tape.reset();
+    f->lp = 0.0;
+    f->lp_adj = lp_adj;
+    f->mode = mode;
+  }
+}
+#endif
+
+}  // namespace
 
 struct InterpRunner::FastGradState {
   static constexpr size_t kMaxInlineScalars = 16;
@@ -4643,24 +4676,11 @@ struct InterpRunner::FastGradState {
 
 #ifdef STANLI_HAS_JIT
   static inline bool current(const FastGradState& s) noexcept {
-    return s.exec != nullptr &&
-           cppjit::is_current(*static_cast<const cppjit::ExecMem*>(s.exec)) &&
-           s.frame->data == s.expected_data;
+    return fast_exec_current(s.exec, s.frame, s.expected_data);
   }
 
   static inline void prepare(const FastGradState& s) noexcept {
-    IrFrame* f = s.frame;
-    f->reverse_ready = false;
-    if (f->exception) [[unlikely]]
-      f->exception = nullptr;
-    EvalState* ev = s.eval;
-    ev->values_only = false;
-    ev->no_reverse = false;
-    ev->wa_rng = nullptr;
-    f->tape.reset();
-    f->lp = 0.0;
-    f->lp_adj = 1.0;
-    f->mode = 0;
+    prepare_fast_frame(s.frame, s.eval, 0, false, true, 1.0);
   }
 
   template <bool Negate>
@@ -4816,40 +4836,178 @@ FastGradFn InterpRunner::fast_grad() const noexcept {
   return fast_grad_ ? fast_grad_->fn : FastGradFn{};
 }
 
-FastCallbackFn InterpRunner::fast_callback() const noexcept {
-  FastCallbackFn fc;
+struct InterpRunner::FastCallbackState {
+  InterpRunner* owner = nullptr;
+  IrFrame* frame = nullptr;
+  EvalState* eval = nullptr;
+  const void* base = nullptr;
+  const void* exec = nullptr;
+  const double* expected_data = nullptr;
+  JitDirect::EntryFn fwd = nullptr;
+  JitDirect::EntryFn bwd = nullptr;
+  JitDirect::EntryFn plain = nullptr;
+  JitDirect::JacobianFn jac = nullptr;
+  double* vals = nullptr;
+  double* adj = nullptr;
+  size_t adj_zero = 0;
+  const CellAt* param_vals = nullptr;
+  size_t n_param_vals = 0;
+  const CellAt* param_cells = nullptr;
+  size_t n_param_cells = 0;
+  const CellAt* result_cells = nullptr;
+  size_t n_result_cells = 0;
+  const CellAt* plain_param_vals = nullptr;
+  size_t n_plain_param_vals = 0;
+  const CellAt* plain_result_vals = nullptr;
+  size_t n_plain_result_vals = 0;
+  FastCallbackFn fn;
+
 #ifdef STANLI_HAS_JIT
-  if (!direct_ || !jit_ || frame_.state_stacks) return fc;
-  if (prefill_ && frame_.data != prefill_->data) return fc;
-  if (!JitRunner::current(direct_)) return fc;
-  fc.frame = const_cast<IrFrame*>(&frame_);
-  fc.eval = const_cast<EvalState*>(&eval_);
-  fc.base = direct_.base;
-  if (ad_.fwdbwd_fn == kNone && ad_.fwd_fn != kNone && ad_.bwd_fn != kNone &&
-      direct_.bwd) {
-    fc.fwd = direct_.fwd;
-    fc.bwd = direct_.bwd;
-    fc.jac = direct_.jac;
-    fc.vals = const_cast<double*>(vals_.data());
-    fc.adj = const_cast<double*>(adj_.data());
-    fc.adj_zero = static_cast<size_t>(adj_zero_);
-    fc.param_vals = param_vals_.data();
-    fc.n_param_vals = param_vals_.size();
-    fc.param_cells = param_cells_.data();
-    fc.n_param_cells = param_cells_.size();
-    fc.result_cells = result_cells_.data();
-    fc.n_result_cells = result_cells_.size();
+  static inline bool current(const FastCallbackState& s) noexcept {
+    return fast_exec_current(s.exec, s.frame, s.expected_data);
   }
-  if (lp_fn_ != kNone && direct_.plain) {
-    fc.plain = direct_.plain;
-    fc.vals = const_cast<double*>(vals_.data());
-    fc.plain_param_vals = plain_param_vals_.data();
-    fc.n_plain_param_vals = plain_param_vals_.size();
-    fc.plain_result_vals = plain_result_vals_.data();
-    fc.n_plain_result_vals = plain_result_vals_.size();
+
+  static bool call_values(void* ctx, const double* const* inputs,
+                          size_t n_inputs, double* out) {
+    const auto& s = *static_cast<const FastCallbackState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return false;
+    IrFrame* frame = s.frame;
+    prepare_fast_frame(frame, s.eval, 1, true, true, 0.0);
+    double* vals = s.vals;
+    for (size_t p = 0; p < s.n_plain_param_vals && p < n_inputs; ++p) {
+      const auto& pv = s.plain_param_vals[p];
+      copy_values(vals + pv.off, inputs[p], pv.len);
+    }
+    const int32_t rc = stanli::call_jit(s.plain, frame, s.base);
+    frame->tape.reset();
+    if (rc != 0) [[unlikely]]
+      s.owner->rethrow_failure();
+    if (out) {
+      for (size_t r = 0; r < s.n_plain_result_vals; ++r) {
+        const auto& rv = s.plain_result_vals[r];
+        copy_values(out, vals + rv.off, rv.len);
+        out += rv.len;
+      }
+    }
+    return true;
+  }
+
+  static bool call_jac(void* ctx, const JacobianIo& io) {
+    const auto& s = *static_cast<const FastCallbackState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return false;
+    IrFrame* frame = s.frame;
+    prepare_fast_frame(frame, s.eval, 0, false, false, 0.0);
+    if (stanli::call_jit(s.jac, frame, s.base, &io) != 0) [[unlikely]]
+      s.owner->rethrow_failure();
+    return true;
+  }
+
+  static bool call_vjp(void* ctx, const double* const* inputs,
+                       const double* seeds, double* grad, bool reuse_fwd) {
+    const auto& s = *static_cast<const FastCallbackState*>(ctx);
+    if (!current(s)) [[unlikely]]
+      return false;
+    IrFrame* frame = s.frame;
+    prepare_fast_frame(frame, s.eval, 0, false, !reuse_fwd, 0.0);
+    if (!reuse_fwd) {
+      double* vals = s.vals;
+      for (size_t p = 0; p < s.n_param_vals; ++p) {
+        const auto& pv = s.param_vals[p];
+        copy_values(vals + pv.off, inputs[p], pv.len);
+      }
+      if (stanli::call_jit(s.fwd, frame, s.base) != 0) [[unlikely]]
+        s.owner->rethrow_failure();
+    }
+    double* adj = s.adj;
+    zero_values(adj, s.adj_zero);
+    frame->tape.rewind_cursors();
+    frame->lp_adj = 0.0;
+    frame->mode = 0;
+    const double* seed = seeds;
+    for (size_t r = 0; r < s.n_result_cells; ++r) {
+      const auto& rc = s.result_cells[r];
+      if (rc.off >= 0) {
+        double* c = adj + rc.off;
+        for (int64_t k = 0; k < rc.len; ++k) c[k] += seed[k];
+      }
+      seed += rc.len;
+    }
+    if (stanli::call_jit(s.bwd, frame, s.base) != 0) [[unlikely]]
+      s.owner->rethrow_failure();
+    for (size_t p = 0; p < s.n_param_cells; ++p) {
+      const auto& pc = s.param_cells[p];
+      if (pc.off >= 0) {
+        copy_values(grad, adj + pc.off, pc.len);
+      } else {
+        for (int64_t k = 0; k < pc.len; ++k) grad[k] = 0.0;
+      }
+      grad += pc.len;
+    }
+    return true;
   }
 #endif
-  return fc;
+};
+
+void InterpRunner::update_fast_callback() {
+  if (fast_cb_) {
+    fast_cb_->exec = nullptr;
+    fast_cb_->fwd = nullptr;
+    fast_cb_->bwd = nullptr;
+    fast_cb_->plain = nullptr;
+    fast_cb_->jac = nullptr;
+    fast_cb_->base = nullptr;
+    fast_cb_->fn = FastCallbackFn{};
+  }
+#ifdef STANLI_HAS_JIT
+  if (!direct_ || !jit_ || frame_.state_stacks) return;
+  if (prefill_ && frame_.data != prefill_->data) return;
+  if (!JitRunner::current(direct_)) return;
+  const bool has_ad = ad_.fwdbwd_fn == kNone && ad_.fwd_fn != kNone &&
+                      ad_.bwd_fn != kNone && direct_.bwd != nullptr;
+  const bool has_plain = lp_fn_ != kNone && direct_.plain != nullptr;
+  if (!has_ad && !has_plain) return;
+  if (!fast_cb_) fast_cb_ = std::make_shared<FastCallbackState>();
+  FastCallbackState* s = fast_cb_.get();
+  s->owner = this;
+  s->frame = &frame_;
+  s->eval = &eval_;
+  s->base = direct_.base;
+  s->expected_data = frame_.data;
+  s->vals = vals_.data();
+  s->fn.ctx = s;
+  if (has_ad) {
+    s->fwd = direct_.fwd;
+    s->bwd = direct_.bwd;
+    s->jac = direct_.jac;
+    s->adj = adj_.data();
+    s->adj_zero = static_cast<size_t>(adj_zero_);
+    s->param_vals = param_vals_.data();
+    s->n_param_vals = param_vals_.size();
+    s->param_cells = param_cells_.data();
+    s->n_param_cells = param_cells_.size();
+    s->result_cells = result_cells_.data();
+    s->n_result_cells = result_cells_.size();
+    s->fn.vjp_fn = &FastCallbackState::call_vjp;
+    if (direct_.jac) s->fn.jac_fn = &FastCallbackState::call_jac;
+  }
+  if (has_plain) {
+    s->plain = direct_.plain;
+    s->plain_param_vals = plain_param_vals_.data();
+    s->n_plain_param_vals = plain_param_vals_.size();
+    s->plain_result_vals = plain_result_vals_.data();
+    s->n_plain_result_vals = plain_result_vals_.size();
+    s->fn.values_fn = &FastCallbackState::call_values;
+  }
+  s->exec = direct_.exec;
+#endif
+}
+
+FastCallbackFn InterpRunner::fast_callback() const noexcept {
+  if (!fast_cb_ || (prefill_ && frame_.data != prefill_->data))
+    return FastCallbackFn{};
+  return fast_cb_->fn;
 }
 
 void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
@@ -4866,6 +5024,7 @@ void InterpRunner::set_jit(std::shared_ptr<const JitRunner> code) {
       direct_ = jit_->direct(lp_fn_, kNone, lp_fn_);
   }
   update_fast_grad();
+  update_fast_callback();
 }
 
 void InterpRunner::set_values_jit(std::shared_ptr<const JitRunner> code) {
@@ -5125,8 +5284,10 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
     // Installed before a fork: run() installs the code again, and direct_
     // takes its new entries.
     direct_ = JitDirect();
+    update_fast_callback();
     run_or_throw(ad_.fwd_fn);
     direct_ = jit_->direct(ad_.fwd_fn, ad_.bwd_fn, lp_fn_);
+    update_fast_callback();
     native = direct_ && JitRunner::current(direct_);
   } else {
     run_or_throw(ad_.fwd_fn);

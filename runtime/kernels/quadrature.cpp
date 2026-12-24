@@ -317,7 +317,7 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   auto eval_f_plain = [&](double x, double xc) -> double {
     double out = 0.0;
     if (!CallbackRunner::call_values_flat(fast_cb, layout, x, &xc, nullptr,
-                                          theta, x_r, &out, cb)) {
+                                          theta, x_r, &out)) {
       run_callback<double>(cb, x, &xc, static_cast<const double*>(nullptr),
                            theta, x_r, &out);
     }

@@ -452,8 +452,7 @@ class DirectRkSystem {
     if constexpr (!YAutodiff && !ThetaAutodiff) {
       // Stan Math's double system: f alone, on doubles.
       if (!CallbackRunner::call_values_flat(fast_cb_, layout_, t, z, nullptr,
-                                            theta_, x_r_, dz,
-                                            workspace_.callback)) {
+                                            theta_, x_r_, dz)) {
         run_callback(workspace_.callback, t, z, nullptr, theta_, x_r_, dz);
       }
       return;
@@ -622,8 +621,7 @@ class FixedDirectRkRhs {
   void eval_raw(const double* z, double* dz, double t) const {
     if constexpr (!YAutodiff && !ThetaAutodiff) {
       if (!CallbackRunner::call_values_flat(fast_cb_, layout_, t, z, nullptr,
-                                            theta_, x_r_, dz,
-                                            workspace_.callback)) {
+                                            theta_, x_r_, dz)) {
         run_callback(workspace_.callback, t, z, nullptr, theta_, x_r_, dz);
       }
       return;
@@ -926,7 +924,7 @@ struct DirectCvodesCallbacks {
       if (!ws.callback) ws.callback.reset(self->spec->prog);
       if (!CallbackRunner::call_values_flat(
               self->fast_cb, self->spec->prog->callback, t, NV_DATA_S(y),
-              nullptr, self->theta, self->x_r, NV_DATA_S(ydot), ws.callback)) {
+              nullptr, self->theta, self->x_r, NV_DATA_S(ydot))) {
         run_callback(ws.callback, t, NV_DATA_S(y), nullptr, self->theta,
                      self->x_r, NV_DATA_S(ydot));
       }
@@ -1180,7 +1178,7 @@ void ode_time_columns(KernelCtx& ctx, const OdeSpec& spec,
   double* f = workspace.f.data();
   if (t0_active) {
     if (!CallbackRunner::call_values_flat(fast_cb, layout, t0, ctx.in[0].data,
-                                          nullptr, theta, x_r, f, cb)) {
+                                          nullptr, theta, x_r, f)) {
       run_callback(cb, t0, ctx.in[0].data, nullptr, theta, x_r, f);
     }
     for (size_t o = 0; o < n_ts * S; ++o) {
@@ -1194,7 +1192,7 @@ void ode_time_columns(KernelCtx& ctx, const OdeSpec& spec,
     for (size_t n = 0; n < n_ts; ++n) {
       if (!CallbackRunner::call_values_flat(fast_cb, layout, ts_values[n],
                                             ctx.out.data + n * S, nullptr,
-                                            theta, x_r, f, cb)) {
+                                            theta, x_r, f)) {
         run_callback(cb, ts_values[n], ctx.out.data + n * S, nullptr, theta,
                      x_r, f);
       }

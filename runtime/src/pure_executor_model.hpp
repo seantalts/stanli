@@ -60,7 +60,7 @@ class PureExecutorModel {
   void log_prob_grad(const Eigen::VectorXd& x, double& f,
                      Eigen::VectorXd& grad_f,
                      stan::callbacks::logger& logger) const {
-    const Executor::FastGrad& fg = ex_->fast_grad();
+    const ir::FastGradFn& fg = ex_->fast_grad();
     if (fg) [[likely]] {
       const int64_t n = ex_->n_params();
       if (grad_f.size() != n) grad_f.resize(n);
@@ -84,7 +84,7 @@ class PureExecutorModel {
   void neg_log_prob_grad(const Eigen::VectorXd& x, double& neg_f,
                          Eigen::VectorXd& neg_grad_f,
                          stan::callbacks::logger& logger) const {
-    const Executor::FastGrad& fg = ex_->fast_grad();
+    const ir::FastGradFn& fg = ex_->fast_grad();
     if (fg) [[likely]] {
       const int64_t n = ex_->n_params();
       if (neg_grad_f.size() != n) neg_grad_f.resize(n);

@@ -145,10 +145,11 @@ struct JitPart {
   ~JitPart() { delete result.load(); }
 };
 
-struct JitSlot;
 // Queues group g of `slot` on this process's worker thread; false when the
 // caller must compile it (no worker in this build or this process).
 bool queue_compile(std::shared_ptr<JitSlot> slot, JitGroup g);
+
+}  // namespace
 
 struct JitSlot : std::enable_shared_from_this<JitSlot> {
   JitPolicy policy;
@@ -209,6 +210,8 @@ struct JitSlot : std::enable_shared_from_this<JitSlot> {
     return q.result.load(std::memory_order_acquire);
   }
 };
+
+namespace {
 
 // The program's slot, made with the policy of the environment when its
 // first runner is built; null when the JIT is off.
@@ -558,74 +561,61 @@ void hold_background_jit(bool hold) {
 #endif
 }
 
-struct StanLirRunner::Impl {
-  Impl(std::shared_ptr<const StanLirProgram> prog, bool jit)
-      : program(std::move(prog)),
-        interp(*program->module, program->ad, program->plain_fn,
-               program->wa_fn),
-        slot(jit ? jit_slot(*program) : nullptr),
-        values_group(separate_values(*program) ? kValuesGroup : kMainGroup) {
-    // Without a separate values group, the main group's code serves both.
-    attached[kValuesGroup] = values_group == kMainGroup;
-    if (slot) slot->runners.fetch_add(1, std::memory_order_relaxed);
-  }
-  ~Impl() { release_slot(); }
-
-  // Counts a run of group g, and attaches the group's compiled code once
-  // there is some. Reverse sweeps follow a forward, so only forwards count.
-  // Only the start of an evaluation calls it, so a runner never switches
-  // within one, and a reverse sweep reads the tape of its own forward.
-  // A runner that never runs the values group keeps its slot, so every
-  // evaluation passes here: the test stays inline and attach does the rest.
-  void on_run(JitGroup g = kMainGroup) {
-    if (slot && !attached[g]) attach(g);
-  }
-
-  [[gnu::noinline]] void attach(JitGroup g) {
-    const JitResult* r = slot->on_run(g);
-    if (!r) return;
-    if (r->jit) {
-      if (g == kMainGroup)
-        interp.set_jit(r->jit);
-      else
-        interp.set_values_jit(r->jit);
-    }
-    attached[g] = true;
-    if (attached[kMainGroup] && attached[kValuesGroup]) release_slot();
-  }
-
-  void release_slot() {
-    if (!slot) return;
-    slot->runners.fetch_sub(1, std::memory_order_relaxed);
-    slot.reset();
-  }
-
-  std::shared_ptr<const StanLirProgram> program;
-  InterpRunner interp;
-  std::shared_ptr<JitSlot> slot;
-  JitGroup values_group;
-  bool attached[2] = {false, false};
-};
+namespace {
+const Module& require_module(const std::shared_ptr<const StanLirProgram>& p) {
+  if (!p || !p->module)
+    throw std::logic_error("StanLIR: a runner needs a program");
+  return *p->module;
+}
+}  // namespace
 
 StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
-                             bool allow_native) {
-  if (!program || !program->module)
-    throw std::logic_error("StanLIR: a runner needs a program");
-  impl_ = std::make_unique<Impl>(std::move(program), allow_native);
+                             bool allow_native)
+    : program_(std::move(program)),
+      interp_(require_module(program_), program_->ad, program_->plain_fn,
+              program_->wa_fn),
+      slot_(allow_native ? jit_slot(*program_) : nullptr),
+      values_group_(separate_values(*program_) ? kValuesGroup : kMainGroup) {
+  // Without a separate values group, the main group's code serves both.
+  attached_[kValuesGroup] = values_group_ == kMainGroup;
+  if (slot_) slot_->runners.fetch_add(1, std::memory_order_relaxed);
 }
 
-StanLirRunner::~StanLirRunner() = default;
-StanLirRunner::StanLirRunner(StanLirRunner&&) noexcept = default;
-StanLirRunner& StanLirRunner::operator=(StanLirRunner&&) noexcept = default;
+StanLirRunner::~StanLirRunner() { release_slot(); }
+
+// Counts a run of group g, and attaches the group's compiled code once there
+// is some. Reverse sweeps follow a forward, so only forwards count. Only the
+// start of an evaluation calls it, so a runner never switches within one, and
+// a reverse sweep reads the tape of its own forward. A runner that never runs
+// the values group keeps its slot, so every evaluation passes here: the test
+// stays inline and attach does the rest.
+void StanLirRunner::attach(uint8_t g) {
+  const JitResult* r = slot_->on_run(static_cast<JitGroup>(g));
+  if (!r) return;
+  if (r->jit) {
+    if (g == kMainGroup)
+      interp_.set_jit(r->jit);
+    else
+      interp_.set_values_jit(r->jit);
+  }
+  attached_[g] = true;
+  if (attached_[kMainGroup] && attached_[kValuesGroup]) release_slot();
+}
+
+void StanLirRunner::release_slot() noexcept {
+  if (!slot_) return;
+  slot_->runners.fetch_sub(1, std::memory_order_relaxed);
+  slot_.reset();
+}
 
 Engine StanLirRunner::engine() const {
-  return impl_->interp.jit() ? Engine::Native : Engine::Interp;
+  return interp_.jit() ? Engine::Native : Engine::Interp;
 }
 
 Engine StanLirRunner::gradient_engine() const {
   // gradient() runs fwdbwd_fn alone, or fwd_fn and then bwd_fn.
-  const AdResult& ad = impl_->program->ad;
-  const JitRunner* code = impl_->interp.gradient_jit();
+  const AdResult& ad = program_->ad;
+  const JitRunner* code = interp_.gradient_jit();
   const bool native =
       code != nullptr &&
       (ad.fwdbwd_fn != kNone
@@ -634,66 +624,66 @@ Engine StanLirRunner::gradient_engine() const {
   return native ? Engine::Native : Engine::Interp;
 }
 
-const StanLirProgram& StanLirRunner::program() const { return *impl_->program; }
+const StanLirProgram& StanLirRunner::program() const { return *program_; }
 
 void StanLirRunner::set_print_sink(std::string* sink) {
-  impl_->interp.set_print_sink(sink);
+  interp_.set_print_sink(sink);
 }
 
 void StanLirRunner::set_reduce_context(ReduceExecutionContext* context) {
-  impl_->interp.set_reduce_context(context);
+  interp_.set_reduce_context(context);
 }
 
 double StanLirRunner::forward(const double* in, double* out) {
-  const StanLirProgram& p = *impl_->program;
+  const StanLirProgram& p = *program_;
   if (p.ad.fwdbwd_fn != kNone) {
-    impl_->on_run(impl_->values_group);
-    const double lp = impl_->interp.forward(in);
+    on_run(values_group_);
+    const double lp = interp_.forward(in);
     if (out)
-      impl_->interp.read_results(
-          p.plain_fn != kNone ? p.plain_fn : p.ad.fwdbwd_fn, out);
+      interp_.read_results(p.plain_fn != kNone ? p.plain_fn : p.ad.fwdbwd_fn,
+                           out);
     return lp;
   }
   if (p.ad.fwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no gradient function");
-  impl_->on_run();
-  const double lp = impl_->interp.forward(in);
-  if (out) impl_->interp.read_results(p.ad.fwd_fn, out);
+  on_run();
+  const double lp = interp_.forward(in);
+  if (out) interp_.read_results(p.ad.fwd_fn, out);
   return lp;
 }
 
 void StanLirRunner::reverse(const double* out_adj, double lp_adj,
                             double* in_adj) {
-  const StanLirProgram& p = *impl_->program;
+  const StanLirProgram& p = *program_;
   if (p.ad.fwdbwd_fn != kNone) {
-    impl_->on_run();
-    impl_->interp.reverse(out_adj, lp_adj, in_adj);
+    on_run();
+    interp_.reverse(out_adj, lp_adj, in_adj);
     return;
   }
   if (p.ad.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
-  impl_->interp.reverse(out_adj, lp_adj, in_adj);
+  interp_.reverse(out_adj, lp_adj, in_adj);
 }
 
 double StanLirRunner::gradient(ReduceExecutionContext* context,
                                const double* in, double* out, double* grad) {
-  const StanLirProgram& p = *impl_->program;
+  const StanLirProgram& p = *program_;
   if (p.ad.fwdbwd_fn != kNone) {
-    impl_->interp.set_reduce_context(context);
-    impl_->on_run();
-    const double lp = impl_->interp.gradient(in, 1.0, grad);
-    if (out) impl_->interp.read_results(p.ad.fwdbwd_fn, out);
+    interp_.set_reduce_context(context);
+    on_run();
+    const double lp = interp_.gradient(in, 1.0, grad);
+    if (out) interp_.read_results(p.ad.fwdbwd_fn, out);
     return lp;
   }
   if (p.ad.fwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no gradient function");
   if (p.ad.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
-  impl_->interp.set_reduce_context(context);
-  impl_->on_run();
-  const double lp = impl_->interp.forward(in);
-  if (out) impl_->interp.read_results(p.ad.fwd_fn, out);
-  impl_->interp.reverse(nullptr, 1.0, grad);
+  interp_.set_reduce_context(context);
+  on_run();
+  const double lp = interp_.forward(in);
+  if (out) interp_.read_results(p.ad.fwd_fn, out);
+  interp_.reverse(nullptr, 1.0, grad);
   return lp;
 }
 
@@ -702,66 +692,66 @@ bool StanLirRunner::gradient_chunk_add(ReduceExecutionContext* context,
                                        bool skip_prefix,
                                        double* const* dst_ptrs, size_t n_dsts,
                                        double* lp_out, bool* prefix_clean_out) {
-  impl_->interp.set_reduce_context(context);
-  impl_->on_run();
-  return impl_->interp.gradient_chunk_add(in, reload_all, skip_prefix, dst_ptrs,
-                                          n_dsts, lp_out, prefix_clean_out);
+  interp_.set_reduce_context(context);
+  on_run();
+  return interp_.gradient_chunk_add(in, reload_all, skip_prefix, dst_ptrs,
+                                    n_dsts, lp_out, prefix_clean_out);
 }
 
 std::vector<int64_t> StanLirRunner::param_lengths() const {
-  return impl_->interp.param_lengths();
+  return interp_.param_lengths();
 }
 
 FastGradFn StanLirRunner::fast_grad() const noexcept {
-  if (impl_->slot && !impl_->attached[kMainGroup]) return FastGradFn{};
-  return impl_->interp.fast_grad();
+  if (slot_ && !attached_[kMainGroup]) return FastGradFn{};
+  return interp_.fast_grad();
 }
 
 FastCallbackFn StanLirRunner::fast_callback() {
-  impl_->on_run();
-  return impl_->interp.fast_callback();
+  on_run();
+  return interp_.fast_callback();
 }
 
-void StanLirRunner::rethrow_failure() { impl_->interp.rethrow_failure(); }
+void StanLirRunner::rethrow_failure() { interp_.rethrow_failure(); }
 
 void StanLirRunner::reverse_continue(const double* out_adj, double lp_adj,
                                      double* in_adj) {
-  if (impl_->program->ad.bwd_fn == kNone)
+  if (program_->ad.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no reverse function");
-  impl_->interp.reverse_continue(out_adj, lp_adj, in_adj);
+  interp_.reverse_continue(out_adj, lp_adj, in_adj);
 }
 
 double StanLirRunner::forward_values(const double* in, double* out,
                                      WaRng* rng) {
-  const StanLirProgram& p = *impl_->program;
+  const StanLirProgram& p = *program_;
   const uint32_t fn = p.plain_fn != kNone       ? p.plain_fn
                       : p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn
                                                 : p.ad.fwd_fn;
   if (fn == kNone)
     throw std::logic_error("StanLIR: the program has no value function");
-  impl_->on_run(impl_->values_group);
-  const double lp = impl_->interp.forward_double(in, rng);
-  if (out) impl_->interp.read_results(fn, out);
+  on_run(values_group_);
+  const double lp = interp_.forward_double(in, rng);
+  if (out) interp_.read_results(fn, out);
   return lp;
 }
 
 void StanLirRunner::write_array(const double* in, double* out, WaRng* rng) {
-  impl_->on_run();
-  impl_->interp.write_array(in, out, rng);
+  on_run();
+  interp_.write_array(in, out, rng);
 }
 
 void StanLirRunner::read_outputs(double* out) const {
-  const StanLirProgram& p = *impl_->program;
-  impl_->interp.read_results(
-      p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn, out);
+  const StanLirProgram& p = *program_;
+  interp_.read_results(p.ad.fwdbwd_fn != kNone ? p.ad.fwdbwd_fn : p.ad.fwd_fn,
+                       out);
 }
 
 void StanLirRunner::callback_jacobian(const JacobianIo& io) {
-  const StanLirProgram& p = *impl_->program;
+  const StanLirProgram& p = *program_;
   if (p.ad.fwd_fn == kNone || p.ad.bwd_fn == kNone)
     throw std::logic_error("StanLIR: the program has no gradient function");
-  impl_->on_run();
-  impl_->interp.callback_jacobian(io);
+  on_run();
+  interp_.callback_jacobian(io);
 }
 
 }  // namespace ir

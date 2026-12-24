@@ -140,7 +140,7 @@ void Executor::run_forward_only() {
 
 void Executor::run_forward_only(EvalState state) {
   reverse_ready_ = false;
-  if (state.reduce != reduce_context_) fast_grad_ = FastGrad{};
+  if (state.reduce != reduce_context_) fast_grad_ = ir::FastGradFn{};
   const BlasScopeIf parallel_blas(model_->parallel_blas);
   runner_->set_reduce_context(state.reduce);
   outs_pending_ = false;
@@ -176,11 +176,10 @@ bool Executor::runs_native() const {
 
 void Executor::refresh_fast_grad_() const noexcept {
   if (model_->forward_only || model_->parallel_blas || model_->whiten) {
-    fast_grad_ = FastGrad{};
+    fast_grad_ = ir::FastGradFn{};
     return;
   }
-  const ir::FastGradFn fg = runner_->fast_grad();
-  fast_grad_ = FastGrad{fg.fn, fg.fn_neg, fg.ctx};
+  fast_grad_ = runner_->fast_grad();
 }
 
 double Executor::handle_fast_grad_error(int32_t rc, const double* q,
@@ -192,7 +191,7 @@ double Executor::handle_fast_grad_error(int32_t rc, const double* q,
     runner_->rethrow_failure();
   }
   auto* self = const_cast<Executor*>(this);
-  self->fast_grad_ = FastGrad{};
+  self->fast_grad_ = ir::FastGradFn{};
   if (q != self->in_.data() && n_params_ > 0) {
     std::copy_n(q, static_cast<size_t>(n_params_), self->in_.data());
   }
