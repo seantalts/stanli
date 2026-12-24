@@ -2468,7 +2468,7 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
                              : 0;
     Value o;
     o.is_int = true;
-    o.i = evaluate_ordering_builtin(*ordering, values, position);
+    o.i = evaluate_ordering(ordering->ordering, values, position);
     o.r.reserve(o.i.size());
     for (const int value : o.i) o.r.push_back(static_cast<double>(value));
     if (ordering->ordering == BuiltinOrdering::SortAsc ||

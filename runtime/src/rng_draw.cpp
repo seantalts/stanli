@@ -1,3 +1,5 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/rng_draw.hpp>
 
 #include "mir_tuples.hpp"

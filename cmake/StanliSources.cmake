@@ -53,6 +53,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 # of in each of them. The hot single sources above do not include it.
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
+  runtime/src/rng_draw.cpp
   runtime/src/unity_runtime_support.cpp
   runtime/src/sparse_factor.cpp
   runtime/src/stanlir_model_runner.cpp
