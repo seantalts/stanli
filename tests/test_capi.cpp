@@ -8785,6 +8785,244 @@ void test_abi9_struct_size_has_print_and_grad() {
   }
 }
 
+void test_capi_null_handle_matrix() {
+  struct NullCase {
+    const char* name;
+    bool (*check)();
+  };
+  static const NullCase kCases[] = {
+      {"model_new_with_opts(null mir)",
+       [] {
+         char err[256] = "";
+         return stanli_model_new_with_opts(nullptr, "{}", nullptr, err,
+                                           sizeof err) == nullptr &&
+                err[0] != '\0';
+       }},
+      {"model_new_with_opts(null data_json)",
+       [] {
+         const std::string mir = slurp("tests/fixtures/es.mir");
+         char err[256] = "";
+         // es.mir requires data, so it must fail cleanly with a data error
+         // rather than crashing on std::string(nullptr).
+         stanli_model* m = stanli_model_new_with_opts(mir.c_str(), nullptr,
+                                                      nullptr, err, sizeof err);
+         if (m != nullptr) stanli_model_free(m);
+         return m == nullptr && err[0] != '\0';
+       }},
+      {"model_new_with_opts(null data_json empty model)",
+       [] {
+         char err[256] = "";
+         stanli_compilation* c = stanli_compile_stan(
+             "parameters { real x; } model { x ~ normal(0, 1); }", "null.stan",
+             nullptr, 0, 1);
+         if (c == nullptr || stanli_compilation_mir(c) == nullptr) {
+           stanli_compilation_free(c);
+           return true;  // non-embedded stanc3 build
+         }
+         stanli_model* m = stanli_model_new_with_opts(
+             stanli_compilation_mir(c), nullptr, nullptr, err, sizeof err);
+         stanli_compilation_free(c);
+         const bool ok = m != nullptr;
+         stanli_model_free(m);
+         return ok;
+       }},
+      {"model_new_from_stan(null code)",
+       [] {
+         char err[256] = "";
+         return stanli_model_new_from_stan(nullptr, "x.stan", "{}", nullptr,
+                                           err, sizeof err) == nullptr &&
+                err[0] != '\0';
+       }},
+      {"compilation accessors(null)",
+       [] {
+         stanli_compilation_free(nullptr);
+         return stanli_compilation_mir(nullptr) == nullptr &&
+                stanli_compilation_error(nullptr) == nullptr &&
+                stanli_compilation_n_messages(nullptr) == 0 &&
+                stanli_compilation_message_kind(nullptr, 0) ==
+                    STANLI_COMPILER_MESSAGE_NONE &&
+                stanli_compilation_message(nullptr, 0) == nullptr;
+       }},
+      {"data_declarations accessors(null)",
+       [] {
+         char err[256] = "";
+         stanli_data_declarations_free(nullptr);
+         return stanli_data_declarations_new(nullptr, err, sizeof err) ==
+                    nullptr &&
+                stanli_parameter_declarations_new(nullptr, err, sizeof err) ==
+                    nullptr &&
+                stanli_data_declarations_n(nullptr) == 0 &&
+                stanli_data_declaration_name(nullptr, 0) == nullptr &&
+                stanli_data_declaration_type(nullptr, 0) == -1 &&
+                stanli_type_kind_of(nullptr, 0) == STANLI_TYPE_NONE &&
+                stanli_type_n_array_dims(nullptr, 0) == -1 &&
+                stanli_type_n_dims(nullptr, 0) == -1 &&
+                stanli_type_dim(nullptr, 0, 0) == -1 &&
+                stanli_type_n_parts(nullptr, 0) == 0 &&
+                stanli_type_part(nullptr, 0, 0) == -1;
+       }},
+      {"model accessors(null)",
+       [] {
+         stanli_model_free(nullptr);
+         stanli_wa_seed(nullptr, 1, 1);
+         return stanli_model_has_print(nullptr) == 0 &&
+                stanli_n_unconstrained(nullptr) == 0 &&
+                stanli_n_constrained(nullptr) == 0 &&
+                stanli_constrained_name(nullptr, 0) == nullptr &&
+                stanli_n_param_blocks(nullptr) == 0 &&
+                stanli_param_block_name(nullptr, 0) == nullptr &&
+                stanli_param_block_size(nullptr, 0) == -1 &&
+                stanli_wa_n_columns(nullptr) == 0 &&
+                stanli_wa_n_generated_start(nullptr) == 0 &&
+                stanli_wa_column_name(nullptr, 0) == nullptr &&
+                stanli_n_output_columns(nullptr) == 0 &&
+                stanli_output_column_name(nullptr, 0) == nullptr &&
+                stanli_model_n_compiler_messages(nullptr) == 0 &&
+                stanli_model_compiler_message_kind(nullptr, 0) ==
+                    STANLI_COMPILER_MESSAGE_NONE &&
+                stanli_model_compiler_message(nullptr, 0) == nullptr &&
+                stanli_n_variables(nullptr, STANLI_OUTPUT_COLUMNS) == 0 &&
+                stanli_variable_name(nullptr, STANLI_OUTPUT_COLUMNS, 0) ==
+                    nullptr &&
+                stanli_variable_n_dims(nullptr, STANLI_OUTPUT_COLUMNS, 0) ==
+                    0 &&
+                stanli_variable_dim(nullptr, STANLI_OUTPUT_COLUMNS, 0, 0) ==
+                    0 &&
+                stanli_variable_n_annotations(nullptr, STANLI_OUTPUT_COLUMNS,
+                                              0) == 0 &&
+                stanli_variable_annotation(nullptr, STANLI_OUTPUT_COLUMNS, 0,
+                                           0) == nullptr &&
+                stanli_resume_size(nullptr) == 0 &&
+                stanli_reduce_sum_count(nullptr) == 0 &&
+                stanli_n_reduce_sum_fallbacks(nullptr) == 0 &&
+                stanli_reduce_sum_fallback(nullptr, 0) == nullptr &&
+                stanli_transformed_data_rng(nullptr) == 0;
+       }},
+      {"whitening and sparse_factor accessors(null)",
+       [] {
+         double buf = 0.0;
+         int64_t i64 = 0;
+         stanli_whitening_report wr;
+         stanli_whitening_report_init(&wr);
+         stanli_whitening_get_report(nullptr, &wr);
+         stanli_whitening_get_report(nullptr, nullptr);
+         stanli_whitening_get_spec(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, nullptr, nullptr);
+         stanli_whitening_get_theta(nullptr, nullptr, nullptr);
+         stanli_whitening_free(nullptr);
+         stanli_sparse_factor_stats(nullptr, &i64, &buf);
+         stanli_sparse_factor_get(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr);
+         stanli_sparse_factor_free(nullptr);
+         char err[256] = "";
+         return stanli_whitening_outer_message(nullptr) == nullptr &&
+                stanli_whitening_n_warnings(nullptr) == 0 &&
+                stanli_whitening_warning(nullptr, 0) == nullptr &&
+                stanli_whitening_get_precision(nullptr, &buf) != 0 &&
+                stanli_sparse_factor_nnz(nullptr) == 0 &&
+                stanli_sparse_factor_lowrank(nullptr, 1, nullptr, nullptr,
+                                             nullptr, nullptr, err,
+                                             sizeof err) != 0;
+       }},
+      {"init and check functions(null)",
+       [] {
+         stanli_run_callbacks_init(nullptr);
+         stanli_model_opts_init(nullptr);
+         stanli_laplace_whiten_opts_init(nullptr);
+         stanli_whitening_report_init(nullptr);
+         stanli_walnuts_opts_init(nullptr);
+         stanli_pathfinder_init_opts_init(nullptr);
+         stanli_sample_opts_init(nullptr);
+         stanli_sample_report_init(nullptr);
+         stanli_metric_opts_init(nullptr);
+         stanli_adapt_opts_init(nullptr);
+         stanli_model_threading_info_init(nullptr);
+         stanli_model_get_threading_info(nullptr, nullptr);
+         stanli_optimize_opts_init(nullptr);
+         stanli_fixed_param_opts_init(nullptr);
+         stanli_laplace_opts_init(nullptr);
+         stanli_pathfinder_opts_init(nullptr);
+         stanli_variational_opts_init(nullptr);
+         char err[256] = "";
+         return stanli_sample_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_sample_check(nullptr, nullptr, err, sizeof err) != 0 &&
+                stanli_adapt_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_pathfinder_init_opts_check(nullptr, err, sizeof err) !=
+                    0 &&
+                stanli_optimize_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_fixed_param_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_laplace_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_pathfinder_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_variational_opts_check(nullptr, err, sizeof err) != 0 &&
+                stanli_n_stored_draws(nullptr) == 0 &&
+                stanli_fixed_param_n_draws(nullptr) == 0 &&
+                stanli_pathfinder_max_draws(nullptr) == 0;
+       }},
+      {"entry points(null model/opts/buffers)",
+       [] {
+         char err[256] = "";
+         double lp = 0.0;
+         stanli_string_free(nullptr);
+         stanli_message_queue_free(nullptr);
+         stanli_parfor_dispatch_counts(nullptr, nullptr, nullptr, nullptr);
+         return stanli_message_queue_take(nullptr) == nullptr &&
+                stanli_model_bridgestan_data(nullptr, nullptr, nullptr, nullptr,
+                                             err, sizeof err) == nullptr &&
+                stanli_unconstrain_inits(nullptr, nullptr, nullptr, 0, nullptr,
+                                         0, err, sizeof err) != 0 &&
+                stanli_model_whiten(nullptr, nullptr, 0, nullptr, nullptr,
+                                    nullptr, nullptr, 0, 0, nullptr, nullptr,
+                                    nullptr, err, sizeof err) == nullptr &&
+                stanli_resolve_latent_indices(nullptr, 0, nullptr, nullptr,
+                                              nullptr, err, sizeof err) != 0 &&
+                stanli_laplace_whiten(nullptr, nullptr, 0, nullptr, nullptr,
+                                      nullptr, err, sizeof err) == nullptr &&
+                stanli_grad(nullptr, nullptr, 1, &lp, nullptr, err,
+                            sizeof err) != STANLI_EVAL_OK &&
+                stanli_log_prob_batch(nullptr, nullptr, 0, 1, 1, nullptr,
+                                      nullptr, err, sizeof err) != 0 &&
+                stanli_hessian(nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, err, sizeof err) != 0 &&
+                stanli_sample(nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, nullptr, nullptr, err,
+                              sizeof err) != 0 &&
+                stanli_sample_walnuts(nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, err, sizeof err) != 0 &&
+                stanli_run_pathfinder(nullptr, 1, 1, 1, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr, err,
+                                      sizeof err) != 0 &&
+                stanli_pathfinder_inits(nullptr, 1, 1, 1, nullptr, nullptr,
+                                        nullptr, err, sizeof err) != 0 &&
+                stanli_pathfinder_mean(nullptr, 1, 1, 1, nullptr, nullptr, err,
+                                       sizeof err) != 0 &&
+                stanli_summary_stats(nullptr, 1, 1, 1, nullptr) != 0 &&
+                stanli_sampling_warnings(nullptr, nullptr, nullptr, nullptr,
+                                         0) == 0 &&
+                stanli_diagnose_report(nullptr, 1, 1, 1, nullptr, nullptr, 10,
+                                       nullptr, nullptr, nullptr, 0) == 0 &&
+                stanli_optimize(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, err, sizeof err) != 0 &&
+                stanli_fixed_param(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   err, sizeof err) != 0 &&
+                stanli_laplace_sample(nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, err,
+                                      sizeof err) != 0 &&
+                stanli_pathfinder(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, err,
+                                  sizeof err) != 0 &&
+                stanli_variational(nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, err, sizeof err) != 0 &&
+                stanli_mir_has_transformed_data_rng(nullptr, err, sizeof err) <
+                    0 &&
+                stanli_wa_row(nullptr, nullptr, nullptr) != 0 &&
+                stanli_constrain(nullptr, nullptr, nullptr) != 0;
+       }},
+  };
+  for (const NullCase& tc : kCases) {
+    expect_true(tc.name, tc.check());
+  }
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -8903,6 +9141,7 @@ int main() {
   test_n_stored_draws_overflow();
   test_cran_limit_cores_parser();
   test_abi9_struct_size_has_print_and_grad();
+  test_capi_null_handle_matrix();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;
