@@ -1464,7 +1464,6 @@ jobs:
           use-public-rspm: true
           extra-repositories: |
             https://stan-dev.r-universe.dev
-            https://andytimm.r-universe.dev
 
       # V8 and jsonlite exercise the compiler the R package actually ships.
       - uses: r-lib/actions/setup-r-dependencies@v2
@@ -1473,7 +1472,6 @@ jobs:
           extra-packages: >-
             any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite,
             any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
-            ${{ github.event_name != 'pull_request' && 'any::nutpieR' || '' }}
           dependencies: '"hard"'
 
       # Through R CMD check rather than testthat directly, so the tests run
@@ -1487,9 +1485,6 @@ jobs:
         env:
           _R_CHECK_FORCE_SUGGESTS_: 'false'
           STANLI_REQUIRE_RUNTIME: '1'
-          # nutpieR builds from source, about 3 minutes, so PRs skip its
-          # tests. Runs after merge install it and require them.
-          STANLI_REQUIRE_NUTPIER: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: |
           R CMD build .
           R CMD check --no-manual --ignore-vignettes stanli_*.tar.gz
@@ -1582,7 +1577,6 @@ jobs:
           use-public-rspm: always
           extra-repositories: |
             https://stan-dev.r-universe.dev
-            https://andytimm.r-universe.dev
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r
@@ -3983,7 +3977,6 @@ jobs:
           use-public-rspm: true
           extra-repositories: |
             https://stan-dev.r-universe.dev
-            https://andytimm.r-universe.dev
 
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
@@ -4012,7 +4005,7 @@ jobs:
       # An R package that needs a newer runtime than its pin fails here
       # instead of shipping. STANLI_REQUIRE_RUNTIME=1 makes a missing
       # runtime a failure. A few tests skip: the CSV oracle needs
-      # STANLI_RUN, and the nutpieR and brms tests need packages not installed here.
+      # STANLI_RUN, and the brms tests need packages not installed here.
       - name: Run the installed tests against that runtime
         env:
           R_USER_CACHE_DIR: ${{ runner.temp }}/r-cache
@@ -4140,90 +4133,6 @@ jobs:
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
             git push --force "https://github.com/${GITHUB_REPOSITORY}.git" \
               HEAD:refs/heads/cran-source
-
-  # The runtime for each main commit, so an R package installed from that
-  # commit can run stanli_install("dev"). Published assets are immutable and
-  # a deleted release's tag can never be reused, so every commit gets a new
-  # prerelease and only the newest one is kept. Main runs share one
-  # concurrency group without cancelling, so two of these never overlap.
-  dev-runtime-release:
-    # Named results: windows can succeed after a skipped stanc-embed-windows.
-    if: >-
-      !cancelled() &&
-      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-      needs.static_checks.result == 'success' &&
-      needs.build.result == 'success' &&
-      needs.oracle.result == 'success' &&
-      needs.windows.result == 'success' &&
-      needs.wasm-webr.result == 'success' &&
-      needs.r-tests.result == 'success' &&
-      needs.r-platform-tests.result == 'success'
-    needs: [static_checks, build, oracle, windows, wasm-webr, r-tests, r-platform-tests]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write  # create, publish and delete dev releases
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: runtime
-          pattern: runtime-*
-          merge-multiple: true
-
-      - name: Publish the prerelease
-        run: |
-          ls -la runtime/
-          n=$(ls runtime/*.tar.gz | wc -l)
-          echo "$n runtime assets"
-          [ "$n" -eq 6 ]
-          tag="dev-${GITHUB_SHA::12}"
-          # As in runtime-release: attach everything while it is a draft.
-          # A rerun after publishing must not upload, since that fails.
-          draft=$(gh release view "$tag" --json isDraft --jq .isDraft) ||
-            draft=missing
-          if [ "$draft" = false ]; then
-            echo "$tag is already published"
-            exit 0
-          fi
-          # GitHub refuses (HTTP 403) to let GITHUB_TOKEN create a tag at a
-          # commit whose workflow files match no branch head. That happens
-          # when a pull request that changes them merges while this run is
-          # in progress. The newer main commit gets its own dev release.
-          workflows() {
-            gh api "repos/$GH_REPO/contents/.github?ref=$1" \
-              --jq '.[] | select(.name == "workflows") | .sha'
-          }
-          if [ "$(workflows "$GITHUB_SHA")" != "$(workflows main)" ]; then
-            echo "::notice::Main has changed its workflow files since $GITHUB_SHA, so $tag is skipped."
-            if [ "$draft" = true ]; then
-              gh release delete "$tag" --yes
-            fi
-            exit 0
-          fi
-          if [ "$draft" = missing ]; then
-            gh release create "$tag" --draft --prerelease --latest=false \
-              --target "$GITHUB_SHA" --title "stanli dev ${GITHUB_SHA::12}" \
-              --notes "Development build of main at $GITHUB_SHA, for stanli_install(\"dev\") from an R package installed from that commit. This is not a release."
-          fi
-          gh release upload "$tag" runtime/*.tar.gz --clobber
-          gh release edit "$tag" --draft=false --latest=false
-
-      # A failed prune leaves extra releases until the next push; it should
-      # not mark the build failed.
-      - name: Prune old dev releases
-        continue-on-error: true
-        run: |
-          gh release list --limit 1000 --exclude-drafts \
-              --json tagName,publishedAt |
-            jq -r '[.[] | select(.tagName | startswith("dev-"))]
-                   | sort_by(.publishedAt) | reverse | .[1:] | .[].tagName' |
-            while read -r tag; do
-              gh release delete "$tag" --cleanup-tag --yes ||
-                echo "::warning::could not delete $tag"
-            done
 
   publish:
     # Tags only. PyPI versions can never be reused, so this must not fire

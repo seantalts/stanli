@@ -648,7 +648,6 @@ test_that("compile_stan_mir passes model_only on without the embedded compiler",
   local_mocked_bindings(
     load_runtime = function(...) invisible(TRUE),
     has_embedded_stanc = function() FALSE,
-    commit_mismatch_note = function(...) NULL,
     stanc_mir = function(code, include_paths, file, model_only = FALSE) {
       seen <<- model_only
       "STANLI5:ZmFrZQ=="

@@ -72,9 +72,8 @@ current directory for `code`). Nested includes use the same search path.
 Included source is compiled once and retained when sampling rebuilds the
 model, even if the files later change or move. Ignored when `mir` is supplied.}
 
-\item{allow_interpreter}{`FALSE` makes it an error, naming the parts, when
-part of the model has no compiled path and would run through the much
-slower MIR interpreter. Defaults to `TRUE`.}
+\item{allow_interpreter}{Deprecated compatibility argument (ignored). All
+models compile through StanLIR. Defaults to `TRUE`.}
 
 \item{parallel_blas}{`TRUE` lets this model's large dense operations, which
 the macOS runtime on Apple silicon runs through Apple's Accelerate on
@@ -90,11 +89,7 @@ the same result in every run. Elsewhere it does nothing.}
 \value{
 An object of class `stanli_model` whose `columns` name every
   output the way the posterior package reads them, `theta[1,2]` for an
-  indexed value. Warns, naming the part and the
-  reason, when part of the model has no compiled path and runs through
-  the much slower MIR interpreter; with `allow_interpreter = FALSE` (or the
-  environment variable `STANLI_NO_INTERPRETER` set) that is an error
-  instead. Either message is what to include in a bug report.
+  indexed value.
 }
 \description{
 Compile a Stan model

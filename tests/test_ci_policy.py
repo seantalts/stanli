@@ -143,21 +143,6 @@ class CiPolicyTest(unittest.TestCase):
                 with self.subTest(item=item.get("name", item.get("uses")), event=event):
                     self.assertEqual(enabled(item, event), event != "pull_request")
 
-    def test_nutpie_is_installed_and_required_only_after_merge(self):
-        install = next(step for step in self.jobs["r-tests"]["steps"]
-                       if "setup-r-dependencies" in step.get("uses", ""))
-        packages = install["with"]["extra-packages"]
-        required = self.step("r-tests", "Build and check")["env"]["STANLI_REQUIRE_NUTPIER"]
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                after_merge = event != "pull_request"
-                listed = re.sub(r"\$\{\{(.*?)\}\}",
-                                lambda m: expression(m[1], {"github.event_name": event}),
-                                packages)
-                self.assertEqual("any::nutpieR" in listed.split(), after_merge)
-                self.assertEqual(expression(required, {"github.event_name": event}),
-                                 "1" if after_merge else "")
-
     def test_windows_wheel_and_prerequisites_follow_source_scope(self):
         self.assertNotIn("stanc-windows", self.jobs)
         self.assertNotIn("windows-compiler", self.jobs)
@@ -488,18 +473,15 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertNotIn("if", self.step("windows", "Check compiler provenance"))
         # Jobs after windows name their needs' results, because a skipped
         # stanc-embed-windows would otherwise skip them.
-        for name in ("r-platform-tests", "dev-runtime-release"):
-            job = self.jobs[name]
-            with self.subTest(job=name):
-                self.assertIn("!cancelled()", job["if"])
-                for need in job["needs"]:
-                    self.assertIn(f"needs.{need}.result == 'success'", job["if"])
+        job = self.jobs["r-platform-tests"]
+        self.assertIn("!cancelled()", job["if"])
+        for need in job["needs"]:
+            self.assertIn(f"needs.{need}.result == 'success'", job["if"])
 
     def test_windows_wheel_keeps_compiler_and_cache_alignment(self):
         # The required wheel links a freshly built embedded compiler; release
         # publishers promote from a green main run through release-source.
         self.assertIn("stanc-embed-windows", self.jobs["windows"]["needs"])
-        self.assertIn("windows", self.jobs["dev-runtime-release"]["needs"])
         for publisher in ("publish", "runtime-release", "npm-publish"):
             self.assertEqual(self.jobs[publisher]["needs"], ["release-source"])
 
@@ -599,9 +581,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertIn("-L '^(debug_switches|stan_math_oracle)$'", step["run"])
         self.assertIn("ccache -s", self.jobs["oracle"]["steps"][-1]["run"])
         self.assertEqual(self.jobs["oracle"]["steps"][-1]["if"], "always()")
-        for job in ("pr-gate", "dev-runtime-release"):
-            with self.subTest(job=job):
-                self.assertIn("oracle", self.jobs[job]["needs"])
+        self.assertIn("oracle", self.jobs["pr-gate"]["needs"])
 
     def test_sanitizers_need_only_the_jobs_whose_artifacts_they_use(self):
         # A matrix need waits for every leg, and the sanitizers use only
@@ -1651,142 +1631,6 @@ class NpmPublishTest(unittest.TestCase):
         status, log = self.publish("", 1)
         self.assertEqual(status, 0)
         self.assertIn("npm publish", log)
-
-
-class DevRuntimeReleaseTest(unittest.TestCase):
-    sha = "0123456789abcdef0123456789abcdef01234567"
-
-    @classmethod
-    def setUpClass(cls):
-        cls.jobs = workflow("wheels.yml")["jobs"]
-        cls.job = cls.jobs["dev-runtime-release"]
-
-    def test_runs_only_on_main_after_merge(self):
-        for event in ("pull_request", "push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assertEqual(enabled(self.job, event), event != "pull_request")
-        self.assertFalse(enabled(self.job, "push", ref="refs/tags/v1.0.0"))
-        self.assertFalse(enabled(self.job, "push", ref="refs/heads/other"))
-
-    def test_needs_jobs_that_run_on_a_push_to_main(self):
-        # A skipped need would skip the release too.
-        needs = self.job["needs"]
-        for name in ("static_checks", "build", "oracle", "windows", "wasm-webr",
-                     "r-tests", "r-platform-tests"):
-            with self.subTest(need=name):
-                self.assertIn(name, needs)
-                if name != "r-tests":
-                    for event in ("push", "workflow_dispatch"):
-                        self.assertTrue(enabled(self.jobs[name], event))
-
-    def run_step(self, name, view="", view_status=1, listing="[]", tarballs=6,
-                 main_tree="tree-a", sha_tree="tree-a"):
-        step = next(item for item in self.job["steps"] if item.get("name") == name)
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            (tmp / "runtime").mkdir()
-            for i in range(tarballs):
-                (tmp / "runtime" / f"stanli-runtime-{i}.tar.gz").write_text("")
-            bin_dir = tmp / "bin"
-            bin_dir.mkdir()
-            log = tmp / "log"
-            fake = bin_dir / "gh"
-            fake.write_text(
-                '#!/usr/bin/env bash\necho "gh $*" >> "$GH_LOG"\n'
-                'if [ "$1" = api ]; then\n'
-                '  case "$2" in\n'
-                '    *ref=main) printf "%s" "$GH_MAIN_TREE" ;;\n'
-                '    *ref=$GITHUB_SHA) printf "%s" "$GH_SHA_TREE" ;;\n'
-                '    *) exit 1 ;;\n'
-                '  esac\n'
-                '  exit 0\n'
-                'fi\n'
-                'case "$2" in\n'
-                '  view) printf "%s" "$GH_VIEW"; exit "$GH_VIEW_STATUS" ;;\n'
-                '  list) printf "%s" "$GH_LIST" ;;\n'
-                'esac\n')
-            fake.chmod(0o755)
-            result = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
-                cwd=tmp, capture_output=True, text=True,
-                env=dict(os.environ,
-                         PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
-                         GITHUB_SHA=self.sha, GH_LOG=str(log), GH_VIEW=view,
-                         GH_VIEW_STATUS=str(view_status), GH_LIST=listing,
-                         GH_MAIN_TREE=main_tree, GH_SHA_TREE=sha_tree))
-            return result.returncode, log.read_text() if log.exists() else ""
-
-    def publish(self, **kwargs):
-        return self.run_step("Publish the prerelease", **kwargs)
-
-    def test_a_new_commit_gets_a_draft_prerelease_that_is_then_published(self):
-        status, log = self.publish()
-        self.assertEqual(status, 0)
-        lines = log.splitlines()
-        create = next(line for line in lines if line.startswith("gh release create"))
-        self.assertIn("dev-0123456789ab", create)
-        for flag in ("--draft", "--prerelease", "--latest=false",
-                     "--target " + self.sha):
-            self.assertIn(flag, create)
-        upload = lines.index(next(l for l in lines if l.startswith("gh release upload")))
-        edit = lines.index(next(l for l in lines if l.startswith("gh release edit")))
-        self.assertLess(lines.index(create), upload)
-        self.assertLess(upload, edit)
-        self.assertIn("--draft=false", lines[edit])
-        self.assertIn("--latest=false", lines[edit])
-
-    def test_a_draft_left_by_a_failed_run_is_finished(self):
-        status, log = self.publish(view="true", view_status=0)
-        self.assertEqual(status, 0)
-        self.assertNotIn("gh release create", log)
-        self.assertIn("gh release upload", log)
-        self.assertIn("--draft=false", log)
-
-    def test_a_rerun_after_publishing_uploads_nothing(self):
-        status, log = self.publish(view="false", view_status=0)
-        self.assertEqual(status, 0)
-        self.assertNotIn("gh release upload", log)
-        self.assertNotIn("gh release edit", log)
-
-    def test_a_commit_whose_workflows_main_has_since_changed_is_skipped(self):
-        # GITHUB_TOKEN cannot create a tag at a commit whose workflow files
-        # match no branch head, so the release would fail with HTTP 403.
-        status, log = self.publish(main_tree="tree-b")
-        self.assertEqual(status, 0)
-        self.assertNotIn("gh release create", log)
-        self.assertNotIn("gh release upload", log)
-        self.assertIn("ref=" + self.sha, log)
-        self.assertIn("ref=main", log)
-
-    def test_a_draft_whose_workflows_main_has_since_changed_is_deleted(self):
-        # Publishing the draft would create the tag and fail the same way.
-        status, log = self.publish(view="true", view_status=0, main_tree="tree-b")
-        self.assertEqual(status, 0)
-        self.assertIn("gh release delete dev-0123456789ab --yes", log)
-        self.assertNotIn("gh release upload", log)
-        self.assertNotIn("--draft=false", log)
-
-    def test_a_missing_platform_publishes_nothing(self):
-        status, log = self.publish(tarballs=5)
-        self.assertNotEqual(status, 0)
-        self.assertNotIn("gh release create", log)
-
-    def test_prune_keeps_only_the_newest_dev_release(self):
-        releases = [{"tagName": "dev-%012x" % i,
-                     "publishedAt": "2026-11-%02dT00:00:00Z" % (i + 1)}
-                    for i in range(13)]
-        releases.append({"tagName": "v0.30.0",
-                         "publishedAt": "2026-01-01T00:00:00Z"})
-        step = next(item for item in self.job["steps"]
-                    if item.get("name") == "Prune old dev releases")
-        self.assertEqual(step.get("continue-on-error"), "true")
-        status, log = self.run_step("Prune old dev releases",
-                                    listing=json.dumps(releases))
-        self.assertEqual(status, 0)
-        deleted = sorted(re.findall(r"gh release delete (\S+)", log))
-        self.assertEqual(deleted, ["dev-%012x" % i for i in range(12)])
-        self.assertEqual(log.count("--cleanup-tag --yes"), 12)
-        self.assertIn("--exclude-drafts", log)
 
 
 class ReleasePromotionTest(unittest.TestCase):

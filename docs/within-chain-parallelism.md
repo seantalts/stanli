@@ -42,8 +42,7 @@ thread and accepts a positive integer or auto mode:
 - **Python:** default is `1`. Pass `threads_per_chain="auto"` (or `0`) to let
   stanli use spare performance cores for long outlined loops. `continue_from`
   keeps `"auto"` without rebuilding the model.
-- **R:** default is `1` (auto is not supported). `sample_nutpie()` runs through
-  BridgeStan and does not use `threads_per_chain`.
+- **R:** default is `1` (auto is not supported).
 - **`stanli` CLI:** default is `0` (auto). Pass `--threads-per-chain 1` to keep
   each chain on one thread, for example when sharing a machine across processes.
 

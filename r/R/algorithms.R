@@ -45,11 +45,6 @@ nuts_spec <- list(engine = "nuts", stan_metric = TRUE, resumable = TRUE,
                   sampler_t = "NUTS")
 fit_specs <- list(
   sampling = nuts_spec,
-  nutpie = utils::modifyList(nuts_spec, list(
-    stan_metric = FALSE, resumable = FALSE,
-    no_metric = paste("a fit from sample_nutpie() has no Stan inverse metric:",
-                      "nutpie's mass matrix is not one another run can start",
-                      "from"))),
   walnuts = list(engine = "walnuts", stan_metric = FALSE,
                  no_metric = paste("a fit from sample_walnuts() has no Stan",
                                    "inverse metric: WALNUTS does not report",
@@ -69,8 +64,7 @@ fit_specs <- list(
   laplace = approximation_spec("laplace", "lbfgs"))
 
 fit_spec <- function(fit) {
-  key <- if (identical(fit$sampler_backend, "nutpie")) "nutpie" else
-    fit_algorithm(fit)
+  key <- fit_algorithm(fit)
   spec <- fit_specs[[key]]
   if (is.null(spec)) stop("unknown algorithm '", key, "'", call. = FALSE)
   spec

@@ -31,9 +31,8 @@ Encoding: UTF-8
 Depends: R (>= 4.0)
 Imports: utils, tools, methods, stats, jsonlite, QuickJSR (>= 1.8.1)
 Suggests: V8, posterior, bayesplot, loo, rstantools, tidybayes,
-    callr, rstan, cmdstanr, shinystan, brms, nutpieR (>= 1.9.0), bridgesampling,
+    callr, rstan, cmdstanr, shinystan, brms, bridgesampling,
     coda, Matrix, RcppParallel, testthat (>= 3.0.0)
-Additional_repositories: https://stan-dev.r-universe.dev,
-    https://andytimm.r-universe.dev
+Additional_repositories: https://stan-dev.r-universe.dev
 NeedsCompilation: yes
 Config/roxygen2/version: 8.1.0

@@ -22,6 +22,3 @@ object with one added key, `"__stanli"`, holding the runtime build id,
 the compiled model and its name. The runtime refuses a payload whose
 build id is not its own.
 }
-\seealso{
-[sample_nutpie()] for a client that is wired up already.
-}

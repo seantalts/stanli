@@ -22,29 +22,25 @@ other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 
 Re-run the same `install.packages(...)` command above.
 
-### Optional standalone runtime and development builds
+### Optional standalone runtime
 
 `stanli::stanli_install()` is optional for R-universe and CRAN installs. It
 downloads the standalone prebuilt runtime (7.2–8.8 MB compressed, ~17.1–22.4 MB
 unpacked; see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
 into `tools::R_user_dir("stanli", "cache")`, which embeds the native `stanc3`
-compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides the
-shared library used by `nutpieR` (`as_bridgestan()`). `stanli_runtime_info()`
-reports which runtime a session is using, and `STANLI_RUNTIME` points at a
-locally built library.
+compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides a
+shared library for BridgeStan clients (`bridgestan_data()`).
+`stanli_runtime_info()` reports which runtime a session is using, and
+`STANLI_RUNTIME` points at a locally built library.
 
-To install directly from GitHub without compiling C++, or to try unreleased
-changes from `main`, install the lightweight R bridge and fetch the matching
-prebuilt runtime:
+To track unreleased changes from `main`, install the prebuilt binary from
+R-universe (`https://seantalts.r-universe.dev`) using the `install.packages(...)`
+command above. To install a release from GitHub without compiling C++:
 
 ```r
 # Latest release from GitHub
 remotes::install_github("seantalts/stanli@*release", subdir = "r")
 stanli::stanli_install()
-
-# Unreleased changes from main
-remotes::install_github("seantalts/stanli", subdir = "r")
-stanli::stanli_install("dev")
 ```
 
 ## Highlights
@@ -62,8 +58,8 @@ stanli::stanli_install("dev")
   handled automatically, with no edits to your `.stan` file
   ([optimization passes](https://github.com/seantalts/stanli/blob/main/docs/optimizations.md)).
 - **More than NUTS:** WALNUTS, L-BFGS, ADVI, Pathfinder, Laplace, chain
-  continuation with `sample_more()`, `nutpie`, and experimental
-  [Laplace whitening](#bridgestan-nutpie-and-laplace-whitening).
+  continuation with `sample_more()`, BridgeStan export via `bridgestan_data()`,
+  and experimental [Laplace whitening](#bridgestan-and-laplace-whitening).
 - **Works with the R Stan ecosystem:** `posterior`, `bayesplot`, `loo`,
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
@@ -231,14 +227,16 @@ fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfin
   ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), built into the
   runtime.
 
-## BridgeStan, nutpie, and Laplace whitening
+## BridgeStan and Laplace whitening
 
-`stanli` implements the BridgeStan C interface, so external samplers can drive
-any `stanli_model` via `stanli_runtime_info()$path` and `bridgestan_data(m)`.
+`stanli` implements the BridgeStan C interface, so external samplers (such as
+`nutpieR`) can drive any `stanli_model` via `stanli_runtime_info()$path` and
+`bridgestan_data(m)`.
 
 ```r
-# Sample with nutpie (requires nutpieR >= 1.9.0)
-fit <- sample_nutpie(m, chains = 4, adaptation = "low_rank")
+# Use the standalone runtime with any BridgeStan client
+lib <- stanli_runtime_info()$path
+data_json <- bridgestan_data(m)
 ```
 
 For hierarchical models with correlated random effects, the experimental
@@ -246,7 +244,7 @@ internal helpers `stanli:::laplace_whiten(m, latent = "a")` (requires `Matrix`)
 and `stanli:::whiten(...)` reparameterize random effects around a Laplace mode
 ([Laplace whitening](https://github.com/seantalts/stanli/blob/main/docs/laplace-whitening.md)).
 `bridgestan_data(stanli:::whiten(...))` preserves the whitening transform, so
-`sample_nutpie()` and other BridgeStan clients see the whitened parameter space.
+BridgeStan clients see the whitened parameter space.
 
 <a id="fit-adapters"></a>
 
@@ -313,8 +311,6 @@ variational_model(m, algorithm = "meanfield", seed = NULL, iter = 10000,
                   draws = 1000, ...)
 pathfinder_model(m, seed = NULL, num_paths = 1, draws = 1000, ...)
 laplace_model(m, seed = NULL, draws = 1000, mode = NULL, jacobian = TRUE, ...)
-sample_nutpie(m, chains = 4, seed = NULL, warmup = NULL, samples = 1000,
-              adaptation = "diag", ...)
 sample_walnuts(m, chains = 4, seed = NULL, warmup = 1000, samples = 1000,
                max_error = 0.5, ...)
 

@@ -66,8 +66,7 @@ stanli_runtime_path <- function() {
   bundled <- system.file("runtime", runtime_filename(), package = "stanli")
   if (nzchar(bundled)) return(bundled)
   pinned <- file.path(runtime_cache_dir(), runtime_filename())
-  dev <- file.path(runtime_cache_dir("dev"), runtime_filename())
-  if (!file.exists(pinned) && file.exists(dev)) dev else pinned
+  pinned
 }
 
 #' Is the stanli runtime available?
@@ -147,15 +146,7 @@ stanli_runtime_info <- function() {
 #' @param version Release tag to fetch. Defaults to the release this
 #'   version of the package was built against, which is the pairing its
 #'   ABI check will accept. Only that release's runtime is loaded by
-#'   default; to run a different build, set
-#'   `STANLI_RUNTIME`. `"dev"` fetches the runtime built from the commit
-#'   that the package was installed from, for a package installed from
-#'   the main branch on GitHub. A package without a recorded commit gets
-#'   the newest dev runtime. The runtime for a commit appears about an
-#'   hour after the commit lands on main, and only the newest one is
-#'   kept. Installing the dev runtime removes the release runtime from
-#'   the cache, and installing a release removes the dev runtime, so the
-#'   one installed last is used.
+#'   default; to run a different build, set `STANLI_RUNTIME`.
 #' @param quiet Passed to [utils::download.file()].
 #' @param overwrite Re-download even if the runtime is already present.
 #' @return The path it was installed to, invisibly.
@@ -172,41 +163,31 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
          " runtime and looks for no other; pass a release tag to fetch ",
          "one anyway, and point STANLI_RUNTIME at it to use it.",
          call. = FALSE)
-  dev <- identical(version, "dev")
-  # Every dev runtime shares one directory, and the tag file in it says
-  # which commit's runtime is there.
-  tag <- if (dev) dev_release_tag(quiet = quiet) else version
+  if (identical(version, "dev"))
+    stop("stanli_install(\"dev\") has been retired. Install development ",
+         "binaries from https://seantalts.r-universe.dev instead, or build ",
+         "from source and point STANLI_RUNTIME at the result.", call. = FALSE)
   dest_dir <- runtime_cache_dir(version)
   dir.create(dest_dir, recursive = TRUE, showWarnings = FALSE)
   dest <- file.path(dest_dir, runtime_filename())
-  tag_file <- file.path(dest_dir, "tag")
-  pinned <- file.path(runtime_cache_dir(), runtime_filename())
-  if (file.exists(dest) && !overwrite &&
-      (!dev || (identical(installed_dev_tag(), tag) && !file.exists(pinned)))) {
+  if (file.exists(dest) && !overwrite) {
     if (!quiet) message("stanli runtime already at ", dest)
     return(invisible(dest))
   }
-  # Windows cannot delete or replace a DLL that this session has loaded,
-  # and loading stanli loads the cached runtime, so clearing the cache has
-  # to happen before stanli is loaded.
-  if (dev && on_windows() && external_runtime_loaded() &&
-      !nzchar(Sys.getenv("STANLI_RUNTIME")) &&
-      (file.exists(pinned) || file.exists(dest)))
-    stop("this R session has loaded a stanli runtime, which Windows does ",
-         "not let stanli_install() replace. Restart R and, before loading ",
-         "stanli, run\n  unlink(tools::R_user_dir(\"stanli\", \"cache\"), ",
-         "recursive = TRUE)\n  stanli::stanli_install(\"dev\")", call. = FALSE)
   asset <- runtime_asset()
   base <- "https://github.com/seantalts/stanli/releases"
-  url <- file.path(base, "download", tag, asset)
+  url <- file.path(base, "download", version, asset)
   tmp <- tempfile(fileext = ".tar.gz")
   on.exit(unlink(tmp), add = TRUE)
   tryCatch(
     download_runtime(url, tmp, quiet),
     error = function(e) {
-      stop(download_failure_message(url, tag, asset, conditionMessage(e),
-                                    release_published(base, tag)),
-           call. = FALSE)
+      stop("could not download the stanli runtime from ", url, ": ",
+           conditionMessage(e),
+           "\nCheck the network connection and try again. If release ",
+           version, " is unpublished or has no ", asset,
+           " for this platform, build the runtime from source and point ",
+           "STANLI_RUNTIME at the result.", call. = FALSE)
     })
   # download.file() reports some failures through a non-zero status
   # rather than a condition, and a proxy or an error page can arrive as
@@ -216,26 +197,15 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
          if (file.exists(tmp)) file.size(tmp) else 0, " bytes). ",
          "If this platform has no release asset, build from source and ",
          "point STANLI_RUNTIME at the result.", call. = FALSE)
-  # The dev directory holds an older commit's files, which a new archive
-  # may not overwrite.
-  if (dev) {
-    unlink(dest_dir, recursive = TRUE)
-    dir.create(dest_dir, recursive = TRUE, showWarnings = FALSE)
-  }
   utils::untar(tmp, exdir = dest_dir)
   if (!file.exists(dest))
     stop("the downloaded archive did not contain ", runtime_filename(),
          call. = FALSE)
-  if (dev) writeLines(tag, tag_file)
-  # Runtimes for other releases, and the unversioned file that packages
-  # before 0.9.3 wrote, are tens of MB each of cache that nothing looks
-  # for now.
-  # The pinned release's runtime goes too once dev is installed, since
-  # stanli_runtime_path() would prefer it.
+  # Runtimes for other releases are tens of MB each of cache that nothing
+  # looks for now.
   root <- tools::R_user_dir("stanli", "cache")
-  unlink(file.path(root, runtime_filename()))
   stale <- setdiff(list.dirs(root, recursive = FALSE),
-                   c(dest_dir, if (!dev) runtime_cache_dir()))
+                   c(dest_dir, runtime_cache_dir()))
   unlink(stale, recursive = TRUE)
   if (!quiet) message("stanli runtime installed to ", dest)
   if (identical(dest, stanli_runtime_path())) {
@@ -246,8 +216,6 @@ stanli_install <- function(version = stanli_runtime_release, quiet = FALSE,
                           "session; restart R to use the one just installed")
     } else {
       load_runtime()
-      note <- commit_mismatch_note()
-      if (!quiet && !is.null(note)) message(note)
     }
   } else if (!quiet) {
     message("this package loads the ", stanli_runtime_release,
@@ -262,150 +230,6 @@ download_runtime <- function(url, dest, quiet) {
 
 # TRUE once this session has chosen a runtime, built-in or loaded from a file.
 runtime_loaded <- function() .Call("stanli_bridge_loaded")
-
-# TRUE when this session loaded a runtime file, which Windows then locks.
-external_runtime_loaded <- function()
-  identical(.Call("stanli_bridge_info")$mode, "external")
-
-# The runtime file this session uses or will load: NA once the built-in
-# runtime is in use.
-runtime_file_in_use <- function() {
-  bridge <- .Call("stanli_bridge_info")
-  switch(bridge$mode,
-         external = bridge$path,
-         builtin = NA_character_,
-         stanli_runtime_path())
-}
-
-on_windows <- function() .Platform$OS.type == "windows"
-
-installed_dev_tag <- function() {
-  path <- file.path(runtime_cache_dir("dev"), "tag")
-  if (file.exists(path)) readLines(path, n = 1, warn = FALSE) else NA_character_
-}
-
-github_releases_json <- function() {
-  api <- "https://api.github.com/repos/seantalts/stanli/releases?per_page=100"
-  paste(readLines(api, warn = FALSE), collapse = "\n")
-}
-
-# The dev release for the commit the package was installed from. Without a
-# recorded commit, the newest one: GitHub lists releases newest first, and
-# lists drafts only to the repository's owners.
-dev_release_tag <- function(sha = installed_commit(), quiet = FALSE) {
-  if (!is.na(sha)) return(paste0("dev-", substr(sha, 1, 12)))
-  json <- tryCatch(github_releases_json(), error = function(e)
-    stop("could not list stanli's releases on GitHub to find a development ",
-         "runtime: ", conditionMessage(e), call. = FALSE))
-  tag <- first_dev_tag(json)
-  if (is.na(tag))
-    stop("GitHub lists no development runtime for stanli. Install a release ",
-         "with stanli_install() instead.", call. = FALSE)
-  if (!quiet)
-    message("this package does not record the commit it was installed from; ",
-            "using the newest development runtime, ", tag)
-  tag
-}
-
-first_dev_tag <- function(json) {
-  found <- regmatches(json, regexec('"tag_name"\\s*:\\s*"(dev-[0-9a-f]{12})"',
-                                    json))[[1]]
-  if (length(found) == 2) found[2] else NA_character_
-}
-
-# The newest published dev release, or NA when GitHub cannot be asked.
-newest_dev_tag <- function() {
-  tryCatch(first_dev_tag(github_releases_json()),
-           error = function(e) NA_character_)
-}
-
-# TRUE when the release page exists, FALSE when GitHub answers 404 for it,
-# NA when that cannot be told (offline, a proxy, an old R).
-release_published <- function(base, version) {
-  status <- tryCatch(
-    attr(curlGetHeaders(paste0(base, "/tag/", version)), "status"),
-    error = function(e) NA_integer_)
-  if (identical(status, 200L)) TRUE else if (identical(status, 404L)) FALSE else NA
-}
-
-download_failure_message <- function(url, version, asset, reason,
-                                     release_found,
-                                     paired = identical(version,
-                                                        stanli_runtime_release),
-                                     newest_dev = newest_dev_tag()) {
-  if (isFALSE(release_found) && startsWith(version, "dev-")) {
-    newest <- if (is.na(newest_dev)) NA_character_ else substring(newest_dev, 5)
-    return(paste0(
-      "the stanli runtime for commit ", substring(version, 5), " is not ",
-      "published. Only the newest commit on main that has a runtime keeps ",
-      "it, and a commit's runtime appears about an hour after the commit ",
-      "lands on main.\n",
-      if (!is.na(newest)) paste0(
-        "The newest runtime is for commit ", newest, ". To use it, install ",
-        "the package from that commit and run stanli_install(\"dev\") again:\n",
-        "  remotes::install_github(\"seantalts/stanli@", newest,
-        "\", subdir = \"r\")\n")
-      else paste0(
-        "Reinstall the package from main and run stanli_install(\"dev\") ",
-        "again once that commit's runtime is published:\n",
-        "  remotes::install_github(\"seantalts/stanli\", subdir = \"r\")\n"),
-      "Or install the latest release instead:\n",
-      "  remotes::install_github(\"seantalts/stanli@*release\", subdir = \"r\")\n",
-      "  stanli::stanli_install()"))
-  }
-  if (isFALSE(release_found))
-    return(paste0(
-      "stanli release ", version, " is not published on GitHub, so its ",
-      "runtime cannot be downloaded. ",
-      if (paired) paste0(
-        "This R package pairs with it, which happens when the package was ",
-        "installed from a commit while that release was being built. "),
-      "Install the latest published release with ",
-      "remotes::install_github(\"seantalts/stanli@*release\", subdir = \"r\") ",
-      "and run stanli_install() again, or wait until ", version,
-      " is published."))
-  if (isTRUE(release_found))
-    return(paste0(
-      "stanli release ", version, " has no ", asset, " for this platform. ",
-      "Build the runtime from source and point STANLI_RUNTIME at the result."))
-  paste0("could not download the stanli runtime from ", url, ": ", reason,
-         "\nCheck the network connection and try again. If this platform ",
-         "has no release asset, build the runtime from source and point ",
-         "STANLI_RUNTIME at the result.")
-}
-
-# remotes and pak record the commit that install_github() installed.
-installed_commit <- function() {
-  sha <- utils::packageDescription("stanli", fields = "RemoteSha")
-  if (is.character(sha) && grepl("^[0-9a-f]{40}$", sha)) sha else NA_character_
-}
-
-runtime_commit <- function(build_id = tryCatch(stanli_build_id(),
-                                               error = function(e) "")) {
-  m <- regmatches(build_id, regexec("^abi[0-9]+-([0-9a-f]{12})-", build_id))[[1]]
-  if (length(m) == 2) m[2] else NA_character_
-}
-
-# The runtime compiles the model as well as running it. A package installed
-# from a commit after a release still gets that release's runtime, which
-# lacks anything merged since.
-commit_mismatch_note <- function(package = installed_commit(),
-                                 runtime = runtime_commit()) {
-  if (is.na(package) || is.na(runtime) || startsWith(package, runtime))
-    return(NULL)
-  paste0("This R package was installed from commit ", substr(package, 1, 12),
-         ", but the runtime, which compiles and runs the model, was built ",
-         "from commit ", runtime, ". Changes merged after that runtime are ",
-         "not in it. To get a package and runtime from the same release, run ",
-         "remotes::install_github(\"seantalts/stanli@*release\", ",
-         "subdir = \"r\") and then stanli_install(overwrite = TRUE).")
-}
-
-with_commit_note <- function(expr, note = commit_mismatch_note()) {
-  if (is.null(note)) return(expr)
-  tryCatch(expr, error = function(e)
-    stop(conditionMessage(e), "\n", note, call. = FALSE))
-}
 
 native_state <- new.env(parent = emptyenv())
 

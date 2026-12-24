@@ -226,9 +226,8 @@ read_utf8_file <- function(path) {
 #'   current directory for `code`). Nested includes use the same search path.
 #'   Included source is compiled once and retained when sampling rebuilds the
 #'   model, even if the files later change or move. Ignored when `mir` is supplied.
-#' @param allow_interpreter `FALSE` makes it an error, naming the parts, when
-#'   part of the model has no compiled path and would run through the much
-#'   slower MIR interpreter. Defaults to `TRUE`.
+#' @param allow_interpreter Deprecated compatibility argument (ignored). All
+#'   models compile through StanLIR. Defaults to `TRUE`.
 #' @param parallel_blas `TRUE` lets this model's large dense operations, which
 #'   the macOS runtime on Apple silicon runs through Apple's Accelerate on
 #'   macOS 15 or later, use Accelerate's own threads while the chains that
@@ -241,11 +240,7 @@ read_utf8_file <- function(path) {
 #'   the same result in every run. Elsewhere it does nothing.
 #' @return An object of class `stanli_model` whose `columns` name every
 #'   output the way the posterior package reads them, `theta[1,2]` for an
-#'   indexed value. Warns, naming the part and the
-#'   reason, when part of the model has no compiled path and runs through
-#'   the much slower MIR interpreter; with `allow_interpreter = FALSE` (or the
-#'   environment variable `STANLI_NO_INTERPRETER` set) that is an error
-#'   instead. Either message is what to include in a bug report.
+#'   indexed value.
 #' @section Numerical stability:
 #'   The model's log density and gradient are accurate to within the
 #'   tolerances documented in \link{stanli_testing}, not bit for bit: their
@@ -301,17 +296,13 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     0L
   }
-  model <- with_commit_note(build_model(
+  build_model(
     mir, data_json, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
-    allow_interpreter = allow_interpreter,
-    parallel_blas = parallel_blas))
-  note <- .Call("stanli_r_warnings", model$ptr)
-  if (nzchar(note)) warning(note, call. = FALSE)
-  model
+    parallel_blas = parallel_blas)
 }
 
 #' Check Stan code for syntax and type errors
@@ -345,10 +336,10 @@ compile_stan_mir <- function(code, include_paths = NULL, file = NULL,
                                                            file)) {
   force(paths)
   load_runtime()
-  with_commit_note(if (has_embedded_stanc())
+  if (has_embedded_stanc())
     embedded_mir(code, paths, file, model_only = model_only) else
     stanc_mir(code, include_paths = paths, file = file,
-              model_only = model_only))
+              model_only = model_only)
 }
 
 has_embedded_stanc <- function() .Call("stanli_r_has_embedded_stanc")
@@ -373,11 +364,10 @@ looks_like_path <- function(x) {
 build_model <- function(mir, data_json, seed,
                         model_name = "stanli_model", model_code = character(0),
                         threads_per_chain = 1,
-                        allow_interpreter = TRUE,
                         whitening = NULL, parallel_blas = FALSE) {
   ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
-               allow_interpreter, parallel_blas)
+               TRUE, parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
   schema <- build_variable_schema(variables)
@@ -391,7 +381,6 @@ build_model <- function(mir, data_json, seed,
                  source = list(code = mir, data_json = data_json,
                                is_mir = TRUE),
                  seed = seed, threads_per_chain = threads_per_chain,
-                 allow_interpreter = allow_interpreter,
                  parallel_blas = parallel_blas,
                  reduce_sum_count = .Call("stanli_r_reduce_sum_count", ptr),
                  reduce_sum_fallbacks =
@@ -437,7 +426,7 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
   build_model(model$source$code, model$source$data_json,
               seed, model$model_name, model$model_code,
               threads_per_chain,
-              !isFALSE(model$allow_interpreter), whitening = model$whitening,
+              whitening = model$whitening,
               parallel_blas = isTRUE(model$parallel_blas))
 }
 
@@ -1099,8 +1088,7 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
          "threads_per_chain can be given; got ", paste(extra, collapse = ", "), call. = FALSE)
   require_nuts_fit(fit, "sample_more()")
   if (!fit_spec(fit)$resumable)
-    stop("this fit has no resume record: sample_nutpie() fits cannot be ",
-         "continued", call. = FALSE)
+    stop("this fit has no resume record and cannot be continued", call. = FALSE)
   if (!is.list(fit$resume) || length(fit$resume) != fit$chains)
     stop("this fit has no resume record to continue from; fits made by ",
          "earlier stanli versions carry none", call. = FALSE)

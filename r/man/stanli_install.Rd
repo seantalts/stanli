@@ -14,15 +14,7 @@ stanli_install(
 \item{version}{Release tag to fetch. Defaults to the release this
 version of the package was built against, which is the pairing its
 ABI check will accept. Only that release's runtime is loaded by
-default; to run a different build, set
-`STANLI_RUNTIME`. `"dev"` fetches the runtime built from the commit
-that the package was installed from, for a package installed from
-the main branch on GitHub. A package without a recorded commit gets
-the newest dev runtime. The runtime for a commit appears about an
-hour after the commit lands on main, and only the newest one is
-kept. Installing the dev runtime removes the release runtime from
-the cache, and installing a release removes the dev runtime, so the
-one installed last is used.}
+default; to run a different build, set `STANLI_RUNTIME`.}
 
 \item{quiet}{Passed to [utils::download.file()].}
 
