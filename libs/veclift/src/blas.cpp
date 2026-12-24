@@ -2502,7 +2502,11 @@ bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
 #ifdef VECLIFT_BLAS_BACKEND
   const MicroKernels* mk = get_kernels();
   if (!mk || !mk->small_gemv_fwd) return false;
-  if (rows <= 0 || cols <= 0) return true;
+  if (rows <= 0) return true;
+  if (cols <= 0) {
+    std::fill_n(out, rows, 0.0);
+    return true;
+  }
   call_entry(mk->small_gemv_fwd, rows, cols, x_mat, x_vec, out);
   return true;
 #else
@@ -2543,7 +2547,12 @@ bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
 void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
                          Value x_vec, MemTag tx_vec, Value out, MemTag tout,
                          int64_t rows, int64_t cols) {
-  if (rows <= 0 || cols <= 0) return;
+  if (rows <= 0) return;
+  if (cols <= 0) {
+    for (int64_t i = 0; i < rows; ++i)
+      b.store(b.cf64(0.0), out, (int32_t)(8 * i), tout);
+    return;
+  }
   const int w = b.lanes();
   const int64_t nvec = rows / w;
   const int64_t nblk = nvec / small_gemv_emit::kRowVecs;

@@ -764,6 +764,17 @@ void run_microbench() {
   std::printf("  chol_151x151 best: %.2f us\n", best_us);
 }
 
+void test_small_gemv_empty_cols() {
+  double out[2] = {17.0, 23.0};
+  CHECK(stanli::jit_blas::small_gemv_fwd(2, 0, nullptr, nullptr, out),
+        "small_gemv_fwd empty cols returned false");
+  CHECK(out[0] == 0.0 && out[1] == 0.0,
+        "small_gemv_fwd empty cols did not zero output: got {%g, %g}", out[0],
+        out[1]);
+  CHECK(stanli::jit_blas::small_gemv_fwd(0, 0, nullptr, nullptr, nullptr),
+        "small_gemv_fwd empty rows/cols returned false");
+}
+
 }  // namespace
 
 int main() {
@@ -775,6 +786,7 @@ int main() {
   test_cholesky();
   test_qr();
   test_blas2_and_ormqr();
+  test_small_gemv_empty_cols();
   if (g_failures == 0) {
     std::printf("test_jit_blas: PASS\n");
     run_microbench();
