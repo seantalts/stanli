@@ -414,14 +414,8 @@
   "status": "unsupported"
  },
  "promotion/complex_functions.stan": {
-  "cause": "CmdStan's write_array throws an index error before reaching norm(complex); stanli's write_array stops earlier because it does not support norm of a complex argument.",
-  "points": {
-   "0": "message_mismatch",
-   "1": "message_mismatch",
-   "2": "message_mismatch",
-   "3": "message_mismatch",
-   "4": "message_mismatch"
-  }
+  "cause": "imaginary literals are not supported",
+  "status": "unsupported"
  },
  "promotion/return_position.stan": {
   "cause": "complex numbers are not supported yet (in variable c) | in: (SComplexVector ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
