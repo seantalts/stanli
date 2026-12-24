@@ -120,7 +120,7 @@ jobs:
               tools/dev_setup.sh|harnesses/conformance/build_stanc.sh) echo true ;;
               CMakeLists.txt|cmake/*) echo true ;;
               tools/stanli_check.cpp|tools/stanc_process.cpp|tools/*.hpp) echo true ;;
-              tests/cross_path.hpp|tests/env_helpers.hpp|tests/tbb_stub.cpp) echo true ;;
+              tests/cross_path.hpp|tests/env_helpers.hpp|runtime/src/tbb_stub.cpp) echo true ;;
               tools/verify_refs.py|tools/numerical_gates.py|tools/corpus_inventory.py|tools/check_status.py) echo true ;;
               tools/toolchain.py|tools/gen_fixtures.py|tools/hp/*) echo true ;;
               tests/ulp_ledger.json|docs/internal/artifacts/corpus-refs*.json.gz) echo true ;;
@@ -3210,7 +3210,7 @@ jobs:
           # whose -fPIC objects cannot satisfy this browser build; after every
           # main run a PR therefore restored the wrong ~500 MB cache first.
           key: >-
-            ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-browser-emsdk6.0.6-v4-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
@@ -3303,7 +3303,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-wasm-webr-emsdk4.0.8-side-v4-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
