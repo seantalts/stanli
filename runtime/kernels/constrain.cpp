@@ -41,6 +41,8 @@
 #include <vector>
 
 namespace stanli {
+void chol_bwd_lower(const double* L, const double* G, int64_t n,
+                    double* dst_adj, ScratchArena* arena);
 namespace {
 
 int64_t matrix_rows(const KernelCtx& ctx) {
@@ -927,36 +929,13 @@ void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
     for (int64_t i = j; i < K; ++i) L[i + j * K] = y[i + j * K];
   }
   dense_blas::potrf_lower_or_portable(K, L, K);
-  const auto l_at = [L, K](int64_t i, int64_t j) { return L[i + j * K]; };
-  // Row-major working adjoint matching unblocked_cholesky_lambda.
-  double* adjL =
-      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
+  double* G = scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   int64_t pos = 0;
   for (int64_t m = 0; m < K; ++m) {
-    for (int64_t j = 0; j < m; ++j) adjL[m * K + j] = 0.0 + seed[pos++];
-    adjL[m * K + m] = (0.0 + seed[pos++]) / l_at(m, m);
+    for (int64_t j = 0; j < m; ++j) G[m + j * K] = 0.0 + seed[pos++];
+    G[m + m * K] = (0.0 + seed[pos++]) / L[m + m * K];
   }
-  double* adjY =
-      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
-  for (int64_t i = K - 1; i >= 0; --i) {
-    for (int64_t j = i; j >= 0; --j) {
-      const double g = adjL[i * K + j];
-      if (g == 0.0) continue;
-      double a_ij;
-      if (i == j) {
-        a_ij = 0.5 * g / l_at(i, j);
-      } else {
-        a_ij = g / l_at(j, j);
-        adjL[j * K + j] -= g * l_at(i, j) / l_at(j, j);
-      }
-      adjY[j * K + i] = a_ij;
-      for (int64_t k = j - 1; k >= 0; --k) {
-        adjL[i * K + k] -= a_ij * l_at(j, k);
-        adjL[j * K + k] -= a_ij * l_at(i, k);
-      }
-    }
-  }
-  for (int64_t i = 0; i < K * K; ++i) y_adj[i] += adjY[i];
+  chol_bwd_lower(L, G, K, y_adj, scratch.arena());
 }
 
 void corr_matrix_free_bwd(const double* y, const double* seed, int64_t K,

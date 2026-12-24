@@ -837,7 +837,7 @@ template <int K, bool ScalarY>
       float64x2_t dk[K], ek[K];
       for (int k = 0; k < K; ++k) {
         dk[k] = vsubq_f64(lk[k], mx);
-        ek[k] = ir::lse_exp_f64x2_checked(dk[k], all_ok);
+        ek[k] = block_math::exp_tab_f64x2_checked(dk[k], all_ok);
       }
       float64x2_t sum = ek[0];
       for (int k = 1; k < K; ++k) sum = vaddq_f64(sum, ek[k]);

@@ -228,6 +228,21 @@ inline int64_t scatter_add_run(double* slots, double* comp, int64_t k,
   return k;
 }
 
+template <typename Slot, typename Value>
+[[gnu::always_inline]] inline int64_t accumulate_run_4lane(
+    int64_t k, int64_t n, int64_t run, const Slot& slot, const Value& value,
+    double (&c)[kScatterLanes], double (&e)[kScatterLanes]) {
+  constexpr int L = kScatterLanes;
+  do {
+    for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
+    k += L;
+  } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
+           static_cast<int64_t>(slot(k + 1)) == run &&
+           static_cast<int64_t>(slot(k + 2)) == run &&
+           static_cast<int64_t>(slot(k + 3)) == run);
+  return k;
+}
+
 template <bool Persistent, typename Slot, typename Value>
 void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
                        const Slot& slot, const Value& value,
@@ -244,13 +259,7 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
     if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3]) {
       const int64_t run = s[0];
       double c[L] = {}, e[L] = {};
-      do {
-        for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
-        k += L;
-      } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
-               static_cast<int64_t>(slot(k + 1)) == run &&
-               static_cast<int64_t>(slot(k + 2)) == run &&
-               static_cast<int64_t>(slot(k + 3)) == run);
+      k = accumulate_run_4lane(k, n, run, slot, value, c, e);
       for (int l = 0; l < L; ++l) {
         if constexpr (Persistent) {
           two_sum_finite_into(sum[l * n_slots + run], c[l],
@@ -381,13 +390,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
           static_cast<int64_t>(slot(k + 3)) == run) {
         const int64_t run_start = k;
         double c[L] = {}, e[L] = {};
-        do {
-          for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
-          k += L;
-        } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
-                 static_cast<int64_t>(slot(k + 1)) == run &&
-                 static_cast<int64_t>(slot(k + 2)) == run &&
-                 static_cast<int64_t>(slot(k + 3)) == run);
+        k = accumulate_run_4lane(k, n, run, slot, value, c, e);
         double sv = slots[run], ce = comp[run];
         double sv_try = sv, ce_try = ce;
         bool lane_finite = true;
@@ -508,11 +511,8 @@ void scatter_add(double* slots, int64_t n_slots, int64_t n, const Slot& slot,
     Correction c = corrections[s];
     const bool first_touch = (c.count == 0);
     do {
-      const double b = value(k), next = sum + b;
-      c.error +=
-          std::abs(sum) >= std::abs(b) ? (sum - next) + b : (b - next) + sum;
+      two_sum_finite_into(sum, value(k), c.error);
       ++c.count;
-      sum = next;
     } while (++k < n && static_cast<size_t>(slot(k)) == s);
     slots[s] = sum;
     corrections[s] = c;

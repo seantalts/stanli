@@ -1,6 +1,7 @@
 #ifndef STANLI_ADJOINT_RULES_HPP
 #define STANLI_ADJOINT_RULES_HPP
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math/prim/fun/Phi.hpp>
@@ -173,12 +174,7 @@ inline void log_softmax_rule(int64_t n, const double* out,
     }
     const double a = std::fabs(v);
     if (a > max_abs) max_abs = a;
-    const double t = sum + v;
-    if (std::fabs(sum) >= a)
-      comp += (sum - t) + v;
-    else
-      comp += (v - t) + sum;
-    sum = t;
+    block_math::two_sum_finite_into(sum, v, comp);
   }
   if (!all_finite || max_abs == 0.0) {
     double s = out_adj[0];
@@ -208,20 +204,12 @@ inline void log_softmax_rule(int64_t n, const double* out,
   double big_comp = 0.0;
   double small_sum = 0.0;
   double small_comp = 0.0;
-  auto neumaier_add = [](double& sum, double& comp, double v) {
-    const double t = sum + v;
-    if (std::fabs(sum) >= std::fabs(v))
-      comp += (sum - t) + v;
-    else
-      comp += (v - t) + sum;
-    sum = t;
-  };
   for (int64_t k = 0; k < n; ++k) {
     const double raw = out_adj[k * stride];
     if (std::fabs(raw) >= split) {
-      neumaier_add(big_sum, big_comp, std::ldexp(raw, -exp));
+      block_math::two_sum_finite_into(big_sum, std::ldexp(raw, -exp), big_comp);
     } else {
-      neumaier_add(small_sum, small_comp, raw);
+      block_math::two_sum_finite_into(small_sum, raw, small_comp);
     }
   }
   const double s_big = big_sum + big_comp;
