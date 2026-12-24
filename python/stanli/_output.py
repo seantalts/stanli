@@ -247,20 +247,33 @@ class _NativeRun:
         return False
 
 
+def _load_data_source(data):
+    """Return ``(json_text, resolved_path)`` for file/string/None data sources.
+
+    Returns ``(None, None)`` for in-memory mappings or arrays that need JSON
+    serialization by the caller.
+    """
+    if data is None:
+        return "{}", None
+    if isinstance(data, pathlib.Path):
+        path = data.resolve()
+        return path.read_text(), path
+    if isinstance(data, str):
+        if data.lstrip().startswith("{"):
+            return data, None
+        path = pathlib.Path(data).resolve()
+        return path.read_text(), path
+    return None, None
+
+
 def _data_to_json(data) -> str:
     """Accept what callers naturally have: a dict, a path, or JSON text.
 
     numpy arrays are converted, since data almost always arrives as one.
     """
-    if data is None:
-        return "{}"
-    if isinstance(data, pathlib.Path):
-        return data.read_text()
-    if isinstance(data, str):
-        stripped = data.lstrip()
-        if stripped.startswith("{"):
-            return data
-        return pathlib.Path(data).read_text()
+    text, _path = _load_data_source(data)
+    if text is not None:
+        return text
 
     def encode(value):
         if hasattr(value, "tolist"):

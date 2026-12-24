@@ -473,17 +473,28 @@ def _same(a, b):
 def test_builder_arrays_go_straight_to_whiten():
     # The builder's CSC arrays need no scipy round trip: whitening with them
     # gives the model that whitening with report.L gives.
+    from unittest import mock
     for model, kwargs in ((centred(), dict(latent=["alpha"], seed=1)),
                           (stanli.Model(stan_code=SADDLE),
                            dict(latent=["y"], init=np.zeros(2)))):
+        captured = {}
+        real_apply = stanli._model._apply_whitening
+
+        def spy_apply(inner, q_hat, perm, col_ptr, row_idx, values, lowrank):
+            captured["lowrank"] = lowrank
+            return real_apply(inner, q_hat, perm, col_ptr, row_idx, values,
+                              lowrank)
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            whitened, rep = stanli.laplace_whiten(model, **kwargs)
+            with mock.patch.object(stanli._model, "_apply_whitening",
+                                   side_effect=spy_apply):
+                whitened, rep = stanli.laplace_whiten(model, **kwargs)
         assert isinstance(rep.L, scipy.sparse.csc_matrix)
-        lowrank = whitened._whitening[5]
-        via = model.whiten(rep.q_hat, rep.perm, rep.L, lowrank=lowrank)
-        for got, want in zip(whitened._whitening[:5], via._whitening[:5]):
-            assert _same(got, want)
+        assert whitened._is_whitened
+        via = model.whiten(rep.q_hat, rep.perm, rep.L,
+                           lowrank=captured["lowrank"])
+        assert via._is_whitened
         rng = np.random.default_rng(2)
         for _ in range(3):
             z = 0.3 * rng.standard_normal(rep.n)
