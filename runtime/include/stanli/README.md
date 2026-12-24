@@ -20,8 +20,7 @@ Three kinds of file, and the reason each is a header:
   ([`mir.hpp`](mir.hpp)), and one small header per pass or subsystem
   ([`stanlir_passes.hpp`](stanlir_passes.hpp), [`nuts.hpp`](nuts.hpp), ...)
   declaring what its `.cpp` in `runtime/src/` defines.
-- **Templates that must instantiate in more than one TU.** The recording
-  scalar ([`recorder.hpp`](recorder.hpp)) and the X-macro op tables
+- **Headers that generate code into multiple TUs.** The X-macro op tables
   ([`optable.hpp`](optable.hpp)) generate code into whichever TU
   includes them. Header-only is not a style choice for these; it is
   what lets one implementation serve every instantiation.

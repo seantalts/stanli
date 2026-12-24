@@ -179,9 +179,8 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
   [`matrix_mvn.cpp`](../runtime/kernels/matrix_mvn.cpp),
   [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp))—alongside fused
   GLM kernels ([`fused_glm_gather.cpp`](../runtime/kernels/fused_glm_gather.cpp),
-  [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), a recording-scalar
-  path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and
-  pure-double analytic pullbacks and solvers across every remaining kernel.
+  [`glm_kernels.cpp`](../runtime/kernels/glm_kernels.cpp)), and pure-double
+  analytic pullbacks and solvers across every remaining kernel.
 
 ## The flat register/slot machine: `IrFrame` and the `DirectEval` IR walker
 
