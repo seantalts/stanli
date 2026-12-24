@@ -1992,10 +1992,27 @@ struct ColdCtx {
   }
 };
 
+struct GuardedChunkCapture {
+  struct Site {
+    uint32_t op_idx = 0;
+    bool compensated = false;
+    bool any = false;
+    std::array<double, 64> vals{};
+  };
+  int64_t lane = 0;
+  std::vector<Site> target_sites;
+};
+
 int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
                            IrFrame& f, Skips skips, VmScratch& sc,
                            BlockPlanCache* block_cache, ValueId iv_val,
                            int64_t lo, int64_t start, int64_t count);
+
+int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
+                                   Skips skips, VmScratch& sc,
+                                   BlockPlanCache* block_cache, const Op& op,
+                                   const CachedBlockPlan& cp, int64_t lo,
+                                   int64_t trip);
 
 // Plan-driven 64-lane executor for forward kForBlock loops. Every build runs
 // it, so the interpreter and the JIT (natively and in WebAssembly) give the
@@ -2811,13 +2828,23 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
   BlockPlanCache& cache = block_plans ? *block_plans : local_cache.emplace();
   const CachedBlockPlan& cp = find_or_plan_block_loop(m, fn, oi, op, cache);
   if (!cp.eligible) return -1;
+  bool contig_ok = true;
   for (const auto& cc : cp.plan.contig_checks) {
     const int64_t size = m.types[cc.base].size();
     const int64_t first =
         cc.wrapped
             ? (int64_t)(int32_t)((uint32_t)(int32_t)lo + (uint32_t)cc.off)
             : lo + (int64_t)cc.off;
-    if (size < trip || first < 0 || first > size - trip) return -1;
+    if (size < trip || first < 0 || first > size - trip) {
+      contig_ok = false;
+      break;
+    }
+  }
+  if (!contig_ok) {
+    if ((op.law & kForChunkReduce) != 0 && trip >= 64 && cp.prog.has_if_mask)
+      return vm_run_chunk_reduce_scalar(m, fn_idx, f, skips, sc, block_plans,
+                                        op, cp, lo, trip);
+    return -1;
   }
   int64_t B = (cp.const_bounds && trip < 64) ? (trip & ~int64_t{3}) : 64;
   if (trip < kMinBlockTrips || trip < B) B = 0;
@@ -3100,14 +3127,17 @@ struct DirectEval : ColdCtx {
   uint32_t fn_idx_;
   VmScratch& sc_;
   BlockPlanCache* block_plans_;
+  GuardedChunkCapture* chunk_cap_;
   const double* pool_;
 
   DirectEval(const Module& m, uint32_t fn_idx, IrFrame& f, Skips skips,
-             VmScratch& sc, BlockPlanCache* block_plans = nullptr)
+             VmScratch& sc, BlockPlanCache* block_plans = nullptr,
+             GuardedChunkCapture* chunk_cap = nullptr)
       : ColdCtx{m, m.functions[fn_idx], f, skips},
         fn_idx_(fn_idx),
         sc_(sc),
         block_plans_(block_plans),
+        chunk_cap_(chunk_cap),
         pool_(f.pool ? f.pool : (m.pool.empty() ? nullptr : m.pool.data())) {
     if (m.n_vals > (int64_t)kNone || fn_.n_adj > (int64_t)kNone) [[unlikely]]
       throw std::length_error(
@@ -3872,6 +3902,15 @@ struct DirectEval : ColdCtx {
         const double* const xv = V(x);
         const int64_t len = L(x);
         const bool comp = (op.flags & kCompensated) != 0;
+        if (chunk_cap_ && len == 1) {
+          for (auto& s : chunk_cap_->target_sites) {
+            if (s.op_idx == oi.v) {
+              s.vals[(size_t)chunk_cap_->lane] = xv[0];
+              s.any = true;
+              return 0;
+            }
+          }
+        }
         if (len == 1) {
           if (comp)
             fold_add(f_.lp, xv[0], f_.lp_comp);
@@ -4047,6 +4086,200 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
     *iv_ptr = (double)(lo + t);
     OpId y;
     if (eval.exec_region(body, y) != 0) return 1;
+  }
+  return 0;
+}
+
+// Preserves 64-lane canonical chunk-reduction semantics when a valid
+// kForChunkReduce loop fails runtime contig_checks (e.g., an Extract inside an
+// active If guard on an array shorter than the loop trip count).
+int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
+                                   Skips skips, VmScratch& sc,
+                                   BlockPlanCache* block_cache, const Op& op,
+                                   const CachedBlockPlan& cp, int64_t lo,
+                                   int64_t trip) {
+  const Function& fn = m.functions[fn_idx];
+  const Region& body = m.region(op, 0);
+  const ValueId iv_val = body.args[0];
+  double* const iv_ptr = f.vals + m.val_offset[iv_val.v];
+
+  GuardedChunkCapture cap;
+  struct IndexBackup {
+    int64_t off = 0;
+    int64_t len = 0;
+    std::vector<double> saved;
+  };
+  std::vector<IndexBackup> idx_backups;
+  const auto collect_ops = [&](const auto& self, uint32_t reg_id) -> void {
+    for (OpId oi : m.regions[reg_id].ops) {
+      const Op x = m.op(oi);
+      if (x.kind == OpKind::TargetAdd) {
+        cap.target_sites.push_back(
+            {oi.v, (x.flags & kCompensated) != 0, false, {}});
+      } else if (x.kind == OpKind::AdjAccum &&
+                 (AdjMode)x.sub == AdjMode::Index && x.n_in == 3) {
+        const ValueId d = m.in(x, 0);
+        if (d.v < fn.val_to_adj_cell.size() &&
+            fn.val_to_adj_cell[d.v] != kNone) {
+          const int64_t off = fn.adj_cell_offset[fn.val_to_adj_cell[d.v]];
+          const int64_t len = m.types[d.v].size();
+          bool seen = false;
+          for (const auto& b : idx_backups)
+            if (b.off == off && b.len == len) seen = true;
+          if (!seen && f.adj && off >= 0 && len > 0)
+            idx_backups.push_back({off, len, std::vector<double>((size_t)len)});
+        }
+      } else if (x.kind == OpKind::If && x.n_out == 0 && x.n_regions == 2) {
+        self(self, x.first_region);
+        self(self, x.first_region + 1);
+      }
+    }
+  };
+  collect_ops(collect_ops, op.first_region);
+
+  struct ShadowSlot {
+    double* cell = nullptr;
+    double* comp = nullptr;
+    double saved_s = 0.0;
+    double saved_e = 0.0;
+    std::array<double, 64> vals{};
+  };
+  std::vector<ShadowSlot> shadows;
+  bool shadows_distinct = true;
+  for (const auto& sw : cp.plan.shadow_writes) {
+    double* cell = f.adj + sw.adj_off;
+    double* comp = nullptr;
+    if (sw.compensated && !fn.comp_cell.empty() &&
+        sw.dst < fn.val_to_adj_cell.size()) {
+      const uint32_t c = fn.val_to_adj_cell[sw.dst];
+      if (c != kNone && c < fn.comp_cell.size() && fn.comp_cell[c] != kNone)
+        comp = f.adj + fn.adj_cell_offset[fn.comp_cell[c]];
+    }
+    for (const auto& existing : shadows)
+      if (existing.cell == cell) shadows_distinct = false;
+    shadows.push_back({cell, comp, *cell, comp ? *comp : 0.0, {}});
+  }
+  if (!shadows_distinct) {
+    // Multiple ops accumulate into the same shadow cell; replay in exact
+    // chunk-free scalar order rather than conflating per-op sites.
+    return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
+                              iv_val, lo, 0, trip);
+  }
+
+  DirectEval eval(m, fn_idx, f, skips, sc, block_cache, &cap);
+  int64_t s = 0;
+  for (; s + 64 <= trip; s += 64) {
+    const double saved_lp = f.lp;
+    const double saved_lp_comp = f.lp_comp;
+    for (auto& ts : cap.target_sites) {
+      ts.any = false;
+      ts.vals.fill(-0.0);
+    }
+    for (auto& sh : shadows) {
+      sh.saved_s = *sh.cell;
+      sh.saved_e = sh.comp ? *sh.comp : 0.0;
+      sh.vals.fill(-0.0);
+    }
+    for (auto& ib : idx_backups)
+      std::memcpy(ib.saved.data(), f.adj + ib.off,
+                  (size_t)ib.len * sizeof(double));
+    const auto restore = [&]() {
+      f.lp = saved_lp;
+      f.lp_comp = saved_lp_comp;
+      for (auto& sh : shadows) {
+        *sh.cell = sh.saved_s;
+        if (sh.comp) *sh.comp = sh.saved_e;
+      }
+      for (const auto& ib : idx_backups)
+        std::memcpy(f.adj + ib.off, ib.saved.data(),
+                    (size_t)ib.len * sizeof(double));
+    };
+    int64_t failed_at = -1;
+    for (int64_t l = 0; l < 64; ++l) {
+      for (auto& sh : shadows) {
+        *sh.cell = -0.0;
+        if (sh.comp) *sh.comp = 0.0;
+      }
+      cap.lane = l;
+      *iv_ptr = (double)(lo + s + l);
+      OpId y;
+      int32_t rc = 0;
+      try {
+        rc = eval.exec_region(body, y);
+      } catch (...) {
+        f.exception = std::current_exception();
+        rc = 1;
+      }
+      if (rc != 0) {
+        failed_at = l;
+        break;
+      }
+      for (auto& sh : shadows) sh.vals[(size_t)l] = *sh.cell;
+    }
+    if (failed_at >= 0) {
+      restore();
+      f.exception = nullptr;
+      return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
+                                iv_val, lo, s, failed_at + 1);
+    }
+    f.lp = saved_lp;
+    f.lp_comp = saved_lp_comp;
+    for (auto& sh : shadows) {
+      *sh.cell = sh.saved_s;
+      if (sh.comp) *sh.comp = sh.saved_e;
+    }
+    double tent_lp = f.lp, tent_lp_comp = f.lp_comp;
+    bool ok = true;
+    for (const auto& ts : cap.target_sites) {
+      if (!ts.any) continue;
+      const double cs = chunk_reduce_64_plain(ts.vals.data());
+      if (ts.compensated) {
+        if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
+                                    tent_lp_comp)) {
+          ok = false;
+          break;
+        }
+      } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
+        ok = false;
+        break;
+      }
+    }
+    std::vector<std::pair<double, double>> tent_sh(shadows.size());
+    for (size_t k = 0; ok && k < shadows.size(); ++k) {
+      const auto& sh = shadows[k];
+      const double cs = chunk_reduce_64_plain(sh.vals.data());
+      double ns = sh.saved_s, ne = sh.saved_e;
+      if (sh.comp) {
+        if (!try_combine_chunk_comp(ns, ne, cs, ns, ne)) ok = false;
+      } else if (!try_combine_chunk_plain(ns, cs, ns)) {
+        ok = false;
+      }
+      tent_sh[k] = {ns, ne};
+    }
+    if (ok) {
+      if (!cap.target_sites.empty()) {
+        f.lp = tent_lp;
+        f.lp_comp = tent_lp_comp;
+      }
+      for (size_t k = 0; k < shadows.size(); ++k) {
+        *shadows[k].cell = tent_sh[k].first;
+        if (shadows[k].comp) *shadows[k].comp = tent_sh[k].second;
+      }
+    } else {
+      for (const auto& ib : idx_backups)
+        std::memcpy(f.adj + ib.off, ib.saved.data(),
+                    (size_t)ib.len * sizeof(double));
+      if (vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache, iv_val,
+                             lo, s, 64) != 0)
+        return 1;
+    }
+  }
+  if (s < trip) {
+    if (vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache, iv_val,
+                           lo, s, trip - s) != 0)
+      return 1;
+  } else if (trip > 0) {
+    *iv_ptr = (double)(lo + trip - 1);
   }
   return 0;
 }

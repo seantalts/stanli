@@ -10371,6 +10371,45 @@ void test_interp_flat_vm_parity() {
       expect_true("chunk_reduce_64_combine_overflow finite H != init",
                   same_bits(lp_ovf, H) && !same_bits(lp_ovf, 0.5 * H));
     }
+
+    // 12e. Guarded Extract shorter than trip count (fails runtime
+    // contig_checks): 128-trip kForBlock | kForChunkReduce loop guarded by
+    // iv < 64 adding a[iv] from [1e16, 1, -1e16, 0, ...] must still preserve
+    // 64-lane chunk reduction (lp == 1.0, not sequential 0.0).
+    {
+      Module cc;
+      Builder b(cc);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      ValueId arr = b.param(Type::vec(64));
+      ValueId c64 = b.constant_i32(64);
+      b.for_loop(b.constant_i32(0), b.constant_i32(127), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   ValueId in_range = b.cmp(CmpOp::Lt, iv, c64);
+                   b.if_else(
+                       in_range,
+                       [&] {
+                         b.target_add(b.extract(arr, {iv}));
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   return std::vector<ValueId>{};
+                 });
+      const OpId fi = cc.region(cc.functions[fn].body).ops.back();
+      cc.set_op_law(fi, cc.op(fi).law | kForBlock | kForChunkReduce);
+      layout_values(cc);
+      expect_true("chunk_reduce_64_guarded_contig is block-planner eligible",
+                  plan_block_loop(cc, cc.functions[fn], cc.op(fi).first_region,
+                                  nullptr));
+      AdResult cad;
+      cad.fwd_fn = fn;
+      InterpRunner cr(cc, cad, fn);
+      std::vector<double> cpt(64, 0.0);
+      cpt[0] = 1e16;
+      cpt[1] = 1.0;
+      cpt[2] = -1e16;
+      expect_true("chunk_reduce_64_guarded_contig lp == 1.0",
+                  same_bits(cr.forward_double(cpt.data()), 1.0));
+    }
   }
 }
 

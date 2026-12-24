@@ -970,6 +970,69 @@ void test_block_chunk_reduce() {
     expect_true("block chunk_reduce mid-chunk reject same lp",
                 same_value(ilp, jlp));
   }
+
+  // Guarded Extract shorter than trip count (fails contig_checks): 128-trip
+  // kForBlock | kForChunkReduce loop guarded by iv < 64 adding a[iv] from a
+  // 64-element array [1e16, 1, -1e16, 0, ...] must preserve 64-lane chunk
+  // reduction (lp == 1.0) on both interpreter and JIT (via fallback).
+  {
+    Model M_g;
+    Builder b(M_g.m);
+    M_g.lp = b.begin_function(FunctionRole::LogProb);
+    const ValueId arr = b.param(Type::vec(64));
+    const ValueId c64 = b.constant_i32(64);
+    b.for_loop(b.constant_i32(0), b.constant_i32(127), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId in_range = b.cmp(CmpOp::Lt, iv, c64);
+                 b.if_else(
+                     in_range,
+                     [&]() {
+                       b.target_add(b.extract(arr, {iv}));
+                       return std::vector<ValueId>{};
+                     },
+                     [&]() { return std::vector<ValueId>{}; });
+                 return std::vector<ValueId>{};
+               });
+    const OpId for_oi = M_g.m.region(M_g.m.functions[M_g.lp].body).ops.back();
+    M_g.m.or_op_law(for_oi, kForBlock | kForChunkReduce);
+    layout_values(M_g.m);
+    expect_true("guarded contig chunk_reduce is block-planner eligible",
+                plan_block_loop(M_g.m, M_g.m.functions[M_g.lp],
+                                M_g.m.op(for_oi).first_region, nullptr));
+    M_g.ad.fwd_fn = M_g.lp;
+    std::vector<double> gx(64, 0.0);
+    gx[0] = 1e16;
+    gx[1] = 1.0;
+    gx[2] = -1e16;
+    auto run_g = [&](const std::shared_ptr<const JitRunner>& jit,
+                     double* out_lp) {
+      SiteStorage storage(M_g.m);
+      EvalState eval;
+      IrFrame f;
+      std::vector<double> vals((size_t)M_g.m.n_vals, 0.0);
+      prefill_frame(M_g.m, vals);
+      f.vals = vals.data();
+      f.n_vals = M_g.m.n_vals;
+      storage.bind(M_g.m, f, eval);
+      JitRunner::bind_sites(M_g.m, f);
+      const int64_t off = M_g.m.val_offset[arr.v];
+      for (size_t k = 0; k < gx.size(); ++k) vals[(size_t)off + k] = gx[k];
+      const int rc =
+          jit ? jit->run(M_g.m, M_g.lp, f) : interpret(M_g.m, M_g.lp, f);
+      *out_lp = f.lp;
+      return rc;
+    };
+    const auto code_g = compile(M_g, "guarded contig chunk_reduce");
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_g(nullptr, &ilp);
+    const int jrc =
+        code_g->compiled() ? run_g(code_g, &jlp) : run_g(nullptr, &jlp);
+    expect_true("guarded contig chunk_reduce rc == 0", irc == 0 && jrc == 0);
+    expect_true("guarded contig chunk_reduce interp lp == 1.0",
+                same_value(ilp, 1.0));
+    expect_true("guarded contig chunk_reduce interp == jit",
+                same_value(ilp, jlp));
+  }
 }
 
 // While loop carrying two wide (L = 40 > 16) vectors swapped each trip,

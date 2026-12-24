@@ -2405,6 +2405,14 @@ struct BlockGen {
         }
       }
     }
+    if (static_trip && strip >= 64 && !static_ok && p.has_if_mask &&
+        (op.law & kForChunkReduce) != 0) {
+      // Preserve 64-lane chunk-reduce semantics via the interpreter when
+      // compile-time contig_checks fail on a >=64-trip loop (e.g., guarded
+      // Extract from an array shorter than the trip count).
+      e.err_ = "kForChunkReduce contig check failed";
+      return true;
+    }
     const bool chunk = B == 64 && (op.law & kForChunkReduce) != 0;
     if (B > 0 && B < blk::kTile) tile_lanes = B;
     const bool single_fused =
