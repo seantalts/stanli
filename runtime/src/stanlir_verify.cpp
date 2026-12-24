@@ -552,7 +552,7 @@ struct Verifier {
     switch (mode) {
       case AdjMode::Whole:
         if (op.n_in != 2) return bad_arity("2");
-        if (len_of(0) <= 0 || len_of(1) <= 0 ||
+        if (len_of(0) < 0 || len_of(1) < 0 ||
             !(len_of(0) == len_of(1) || len_of(0) == 1 || len_of(1) == 1)) {
           return fail("AdjAccum::Whole operand lengths incompatible", fn_id, r,
                       oi);
@@ -2542,7 +2542,9 @@ struct Verifier {
     };
 
     // Values defined in non-Bwd functions and read at runtime by Bwd must stay
-    // live across the whole defining function.
+    // live across the whole defining function. Exclude values defined inside
+    // Bwd itself so backward-local slots may be reused in forward functions.
+    build_non_bwd_defs();
     Bits cross_fn_live(nw, 0);
     for (const Function& f : m.functions) {
       if (f.role != FunctionRole::Bwd) continue;
@@ -2553,8 +2555,11 @@ struct Verifier {
         for (OpId oi : m.regions[r.v].ops) {
           const Op op = m.op(oi);
           for (int k = 0; k < op.n_in; ++k) {
-            if (!is_cell_operand(op, k) && !is_unused_primal_operand(m, op, k))
-              bit_set(cross_fn_live, m.in(op, k).v);
+            const ValueId v = m.in(op, k);
+            if (!is_cell_operand(op, k) &&
+                !is_unused_primal_operand(m, op, k) && v.valid() &&
+                v.v < non_bwd_defs.size() && non_bwd_defs[v.v])
+              bit_set(cross_fn_live, v.v);
           }
           for (int k = 0; k < op.n_regions; ++k)
             stack.push_back(op.region_id(k));

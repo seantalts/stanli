@@ -2966,6 +2966,29 @@ void test_call_kernel_and_adj_mode_checks() {
     expect_invalid(m, IrStage::Core, "backward CallKernel law > 8 rejected",
                    "exceeds adjoint_mask width");
   }
+  // Empty Broadcast and Reshape pullbacks emit AdjAccum::Whole with a
+  // zero-length seed (scalar dst / vec(0) seed, and vec(0) / vec(0)).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId s_dst = b.param(Type::scalar());
+    ValueId empty_seed = b.param(Type::vec(0));
+    ValueId v_dst = b.param(Type::vec(0));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {s_dst, empty_seed}, {}, 0, 0, kEffect);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {v_dst, empty_seed}, {}, 0, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[s_dst.v] = 0;
+    f.val_to_adj_cell[v_dst.v] = 1;
+    f.adj_cell_offset = {0, 1};
+    f.n_adj_cells = 2;
+    f.n_adj = 1;
+    f.n_adj_entry = 1;
+    expect_valid(m, IrStage::Core, "zero-length AdjAccum::Whole accepted");
+  }
   // AdjAccum::Slice out of source bounds & DotRule wrong arity.
   {
     Module m;
@@ -3191,6 +3214,32 @@ void test_storage_layout_and_copy_alias_checks() {
     m.n_vals = 4;
     expect_invalid(m, IrStage::Core, "If copy-group aliasing rejected",
                    "copy aliasing");
+  }
+  // Bwd-local value sharing storage with a Fwd value must not be treated as
+  // cross-function live across Fwd.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {y});
+    m.functions[fwd].results = {y};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId blocal = b.new_value(Type::scalar());
+    ValueId bcopy = b.new_value(Type::scalar());
+    b.emit(OpKind::Const, 0, {}, {blocal}, 0);
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {blocal},
+           {bcopy});
+    m.pool = {1.0};
+    m.functions[bwd].results = {bcopy};
+    // Fwd's y and Bwd's blocal share slot 1 (different functions, not live
+    // across Fwd); Bwd does not read any non-Bwd value at runtime.
+    m.storage_of = {x.v, y.v, y.v, bcopy.v};
+    m.val_offset = {0, 1, 1, 2};
+    m.n_vals = 3;
+    expect_valid(m, IrStage::Core,
+                 "Bwd-local value excluded from Fwd cross_fn_live");
   }
 }
 
