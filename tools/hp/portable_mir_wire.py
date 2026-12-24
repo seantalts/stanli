@@ -14,6 +14,12 @@ VERSION: int = 6
 MAGIC_SIZE: int = 8
 MAGIC_V6: str = "STANLI6:"
 ENVELOPE_MAX_PAYLOAD_BYTES: int = 201326586
+MAX_INPUT_BYTES: int = 268435456
+MAX_STRING_BYTES: int = 16777216
+MAX_TOTAL_STRING_BYTES: int = 268435456
+MAX_LIST_ITEMS: int = 1000000
+MAX_TOTAL_LIST_ITEMS: int = 10000000
+MAX_VALUES: int = 10000000
 
 LEAF_TAGS: Tuple[str, ...] = ('Unknown', 'Int', 'Real', 'Complex', 'Vector', 'RowVector', 'Matrix',)
 LEAF_TAGS_BY_NAME: Dict[str, int] = {'Unknown': 0, 'Int': 1, 'Real': 2, 'Complex': 3, 'Vector': 4, 'RowVector': 5, 'Matrix': 6}

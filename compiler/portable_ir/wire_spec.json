@@ -3,6 +3,14 @@
   "magic_size": 8,
   "magic_v6": "STANLI6:",
   "envelope_max_payload_bytes": 201326586,
+  "limits": {
+    "max_input_bytes": 268435456,
+    "max_string_bytes": 16777216,
+    "max_total_string_bytes": 268435456,
+    "max_list_items": 1000000,
+    "max_total_list_items": 10000000,
+    "max_values": 10000000
+  },
   "tables": {
     "leaf": [
       {"name": "Unknown", "tag": 0},

@@ -447,7 +447,9 @@ let rec lower_expr_inner (env : env) ~outer_meta ~promoted ~override_raw
           make_meta ~outer_meta ~promoted ~override_raw
             ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
             ~base_raw:"" }
-  | Lit ((Imaginary | Str), spelling) ->
+  | Lit (Imaginary, _) ->
+      raise (Not_supported "imaginary literals are not supported")
+  | Lit (Str, spelling) ->
       { desc= LitStr spelling
       ; meta=
           make_meta ~outer_meta ~promoted ~override_raw

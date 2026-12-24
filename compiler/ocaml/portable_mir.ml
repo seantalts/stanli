@@ -15,10 +15,17 @@ let strip_arrays = Stanli_ir.strip_arrays
 let write_array_section = Stanli_ir.write_array_section
 
 module Buffer_writer = struct
-  type t = {mutable buf: bytes; mutable len: int}
+  type t =
+    { mutable buf: bytes
+    ; mutable len: int
+    ; mutable total_string_bytes: int
+    ; mutable total_list_items: int }
 
   let create capacity =
-    {buf= Stdlib.Bytes.create (Int.max 16 capacity); len= 0}
+    { buf= Stdlib.Bytes.create (Int.max 16 capacity)
+    ; len= 0
+    ; total_string_bytes= 0
+    ; total_list_items= 0 }
 
   let ensure_space w extra =
     let max_len = Sys.max_string_length in
@@ -80,7 +87,8 @@ module Buffer_writer = struct
     let length = String.length string in
     let continuation byte = byte land 0xc0 = 0x80 in
     let require condition =
-      if not condition then invalid_arg "portable MIR: invalid UTF-8" in
+      if not condition then
+        raise (Not_supported "string literals must be valid UTF-8") in
     let rec loop i =
       if i < length then
         let byte = Char.code string.[i] in
@@ -109,23 +117,37 @@ module Buffer_writer = struct
              else if byte = 0xf4 then second >= 0x80 && second <= 0x8f
              else continuation second);
           loop (i + 4))
-        else invalid_arg "portable MIR: invalid UTF-8" in
+        else raise (Not_supported "string literals must be valid UTF-8") in
     loop 0
 
   let add_string w string =
     validate_utf8 string;
     let n = String.length string in
+    if n > Portable_mir_tags.max_string_bytes then
+      raise (Not_supported "portable MIR: model is too large (string limit)");
+    if n > Portable_mir_tags.max_total_string_bytes - w.total_string_bytes then
+      raise
+        (Not_supported "portable MIR: model is too large (total string limit)");
     add_u32 w n;
     if n > 0 then (
       ensure_space w n;
       Stdlib.Bytes.blit_string string 0 w.buf w.len n;
-      w.len <- w.len + n)
+      w.len <- w.len + n;
+      w.total_string_bytes <- w.total_string_bytes + n)
 
   let add_empty_string w = add_u32 w 0
   let add_bool w value = add_u8 w (if value then 1 else 0)
 
   let add_list add_item w items =
-    add_u32 w (List.length items);
+    let n = List.length items in
+    if n > Portable_mir_tags.max_list_items then
+      raise (Not_supported "portable MIR: model is too large (list item limit)");
+    if n > Portable_mir_tags.max_total_list_items - w.total_list_items then
+      raise
+        (Not_supported
+           "portable MIR: model is too large (total list item limit)");
+    w.total_list_items <- w.total_list_items + n;
+    add_u32 w n;
     List.iter items ~f:(add_item w)
 
   let add_optional add_value w = function
@@ -176,7 +198,7 @@ let base64_alphabet =
 let encode_envelope (w : Buffer_writer.t) =
   let length = w.len in
   if length > Portable_mir_tags.envelope_max_payload_bytes then
-    invalid_arg "portable MIR: payload exceeds envelope limit";
+    raise (Not_supported "portable MIR: model is too large (envelope limit)");
   let input = w.buf in
   let magic = Portable_mir_tags.magic_v6 in
   let magic_len = Portable_mir_tags.magic_size in

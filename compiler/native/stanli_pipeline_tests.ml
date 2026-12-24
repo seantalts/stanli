@@ -1966,7 +1966,21 @@ let streaming_encoder_edge_tests () =
   require (dt <= 0.25)
     (Printf.sprintf "depth-4096 nested then-chain took %.3fs (> 0.25s)" dt);
   require (String.length encoded_then > 0)
-    "depth-4096 nested then-chain encoded output empty"
+    "depth-4096 nested then-chain encoded output empty";
+
+  (* 7. Imaginary literals raise Not_supported instead of becoming LitStr. *)
+  let imag_lit = mk_e (Lit (Imaginary, "2")) UComplex in
+  (match encode (mk_prog [print_stmt imag_lit]) with
+  | _ -> failwith "imaginary literal print: expected Not_supported"
+  | exception Portable_mir.Not_supported msg ->
+      require (String.length msg > 0) "imaginary literal error message empty");
+
+  (* 8. Non-UTF-8 string literals raise Not_supported instead of Invalid_argument. *)
+  let latin1_str = mk_e (Lit (Str, "caf\xe9")) UReal in
+  match encode (mk_prog [print_stmt latin1_str]) with
+  | _ -> failwith "non-UTF-8 string literal: expected Not_supported"
+  | exception Portable_mir.Not_supported msg ->
+      require (String.length msg > 0) "non-UTF-8 error message empty"
 
 
 (* The encoder names a tuple temporary's leaves after the temporary, with no

@@ -23,15 +23,15 @@ namespace mir {
 namespace detail {
 namespace {
 
-// The STANLI6 envelope prefix.
+// The STANLI6 envelope prefix and shared schema limits.
 using wire::kMagicSize;
 using wire::kMagicV6;
-constexpr size_t kMaxInputBytes = size_t{256} * 1024 * 1024;
-constexpr size_t kMaxStringBytes = size_t{16} * 1024 * 1024;
-constexpr size_t kMaxTotalStringBytes = size_t{256} * 1024 * 1024;
-constexpr size_t kMaxListStorageBytes = size_t{256} * 1024 * 1024;
-constexpr uint32_t kMaxListItems = 1000000;
-constexpr size_t kMaxValues = 10000000;
+using wire::kMaxInputBytes;
+using wire::kMaxListItems;
+using wire::kMaxStringBytes;
+using wire::kMaxTotalListItems;
+using wire::kMaxTotalStringBytes;
+using wire::kMaxValues;
 
 [[noreturn]] void fail_wire(size_t offset, const std::string& message) {
   throw std::runtime_error("portable mir at byte " + std::to_string(offset) +
@@ -203,9 +203,9 @@ class Reader {
     Depth depth(*this);
     const uint32_t size = list_size();
     std::vector<T> result;
-    if (size > (kMaxListStorageBytes - list_storage_bytes_) / sizeof(T))
-      fail("decoded list storage exceeds 268435456 bytes");
-    list_storage_bytes_ += static_cast<size_t>(size) * sizeof(T);
+    if (size > kMaxTotalListItems - total_list_items_)
+      fail("decoded list items exceed " + std::to_string(kMaxTotalListItems));
+    total_list_items_ += size;
     result.reserve(size);
     for (uint32_t i = 0; i < size; ++i) result.push_back(read());
     return result;
@@ -270,7 +270,7 @@ class Reader {
   size_t position_ = 0;
   size_t values_ = 0;
   size_t total_string_bytes_ = 0;
-  size_t list_storage_bytes_ = 0;
+  size_t total_list_items_ = 0;
   unsigned depth_ = 0;
   unsigned peak_ = 0;
 };
@@ -341,6 +341,14 @@ std::pair<std::string, SizedType> attach_input_tuple_type(Reader& reader,
 #include "portable_mir_reader_gen.inc"
 
 }  // namespace
+
+Program read_portable_program_raw(std::string_view bytes) {
+  const std::string payload = decode_payload(bytes);
+  Reader reader(payload);
+  Program result = read_program(reader);
+  reader.finish();
+  return result;
+}
 
 Program read_portable_program(std::string_view bytes) {
   const std::string payload = decode_payload(bytes);

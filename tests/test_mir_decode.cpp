@@ -9,6 +9,7 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/rng_draw.hpp>
 
+#include "../runtime/src/mir_reader_internal.hpp"
 #include "../runtime/src/mir_tuples.hpp"
 #include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
@@ -562,6 +563,125 @@ void check_round_trip(const std::string& path) {
   const mir::Program again = decode_program(write_portable(decoded));
   check(write_program_object(again) == write_program_object(decoded),
         path + " survives a round trip through the writer");
+}
+
+// Re-encoding the raw decoded AST (before finalization mutates overloads or
+// multi-assigns) reproduces the OCaml encoder's STANLI6 bytes identically.
+void check_byte_exact_round_trip(const std::string& path) {
+  const std::string text = slurp(path);
+  check(!text.empty(), path + " exists");
+  const mir::Program raw = mir::detail::read_portable_program_raw(text);
+  const std::string reencoded = write_portable(raw);
+  check(reencoded == text, path + " re-encodes byte-for-byte identically");
+}
+
+// Older or hand-crafted STANLI6 MIR with nested shadowed variable names
+// decodes cleanly and evaluates with proper lexical scoping (not flat-scope
+// clobbering of the outer binding).
+void check_shadowed_binding_scoping() {
+  const auto int_lit = [](int32_t v) {
+    mir::Expr e;
+    e.kind = mir::Expr::LitInt;
+    e.lit_i = v;
+    e.lit = static_cast<double>(v);
+    e.unsized = {0, mir::UnsizedLeaf::Int};
+    return e;
+  };
+  const auto var_expr = [](const std::string& name, mir::UnsizedLeaf leaf) {
+    mir::Expr e;
+    e.kind = mir::Expr::Var;
+    e.name = name;
+    e.unsized = {0, leaf};
+    return e;
+  };
+  const auto add_int = [](const mir::Expr& a, const mir::Expr& b) {
+    mir::Expr e;
+    e.kind = mir::Expr::FunApp;
+    e.fn_lib = mir::Expr::Lib::StanLib;
+    e.name = "Plus__";
+    e.args = {a, b};
+    e.unsized = {0, mir::UnsizedLeaf::Int};
+    return e;
+  };
+  mir::Program p;
+  // parameters { real mu; }
+  mir::Stmt param_decl;
+  param_decl.kind = mir::Stmt::Decl;
+  param_decl.decl_id = "mu";
+  param_decl.decl_type.base = "SReal";
+  param_decl.decl_type.raw = "real";
+  p.log_prob.push_back(param_decl);
+  // int acc = 0; for (i in 1:3) { int x = 1; { int x = 2; acc = acc + x; } acc
+  // = acc + x; } With proper scoping: 3 * (2 + 1) = 9. With flat-scope
+  // clobbering: 3 * (2 + 2) = 12.
+  mir::Stmt acc_decl;
+  acc_decl.kind = mir::Stmt::Decl;
+  acc_decl.decl_id = "acc";
+  acc_decl.decl_type.base = "SInt";
+  acc_decl.decl_type.raw = "int";
+  acc_decl.has_init = true;
+  acc_decl.init = int_lit(0);
+  p.log_prob.push_back(acc_decl);
+
+  mir::Stmt outer_x;
+  outer_x.kind = mir::Stmt::Decl;
+  outer_x.decl_id = "x";
+  outer_x.decl_type.base = "SInt";
+  outer_x.decl_type.raw = "int";
+  outer_x.has_init = true;
+  outer_x.init = int_lit(1);
+
+  mir::Stmt inner_x = outer_x;
+  inner_x.init = int_lit(2);
+
+  mir::Stmt add_x;
+  add_x.kind = mir::Stmt::Assignment;
+  add_x.lhs = "acc";
+  add_x.rhs = add_int(var_expr("acc", mir::UnsizedLeaf::Int),
+                      var_expr("x", mir::UnsizedLeaf::Int));
+
+  mir::Stmt inner_blk;
+  inner_blk.kind = mir::Stmt::Block;
+  inner_blk.body = {inner_x, add_x};
+
+  mir::Stmt outer_blk;
+  outer_blk.kind = mir::Stmt::Block;
+  outer_blk.body = {outer_x, inner_blk, add_x};
+
+  mir::Stmt loop;
+  loop.kind = mir::Stmt::For;
+  loop.loopvar = "i";
+  loop.lower = int_lit(1);
+  loop.upper = int_lit(3);
+  loop.body = {outer_blk};
+  p.log_prob.push_back(loop);
+
+  // target += acc;
+  mir::Stmt target_pe;
+  target_pe.kind = mir::Stmt::TargetPE;
+  target_pe.target = var_expr("acc", mir::UnsizedLeaf::Int);
+  p.log_prob.push_back(target_pe);
+
+  const std::string wire = write_portable(p);
+  CompiledModel m = compile_model(wire, DataMap{});
+  Executor ex(std::move(m.program));
+  if (ex.n_params() > 0) ex.params_data()[0] = 0.0;
+  std::vector<double> grad(static_cast<size_t>(ex.n_params()));
+  const double lp = ex.gradient(grad.data());
+  check(lp == 9.0, "nested shadowed binding evaluates to 9.0 (got " +
+                       std::to_string(lp) + ")");
+}
+
+// Item-count limits allow >158k statements (previously rejected by the
+// sizeof(Stmt)-based 256 MiB byte cap).
+void check_item_count_list_limit() {
+  mir::Program p;
+  p.log_prob.resize(160000);
+  for (mir::Stmt& s : p.log_prob) s.kind = mir::Stmt::Skip;
+  const std::string wire = write_portable(p);
+  const mir::Program decoded = decode_program(wire);
+  check(decoded.log_prob.size() == 160000,
+        "160000-statement MIR decodes cleanly under item-count limits");
 }
 
 // The eight schools fixture lowers to the same program after a round trip
@@ -2224,15 +2344,14 @@ void check_v2_rejections() {
   expect_error(wire_envelope(impossible_list),
                "list count exceeds remaining input",
                "v2 impossible list count");
-  std::string oversized_list_storage;
-  append_u32(oversized_list_storage, 0);  // input_vars
-  const uint32_t statement_count =
-      static_cast<uint32_t>(268435456 / sizeof(mir::Stmt) + 1);
-  append_u32(oversized_list_storage, statement_count);  // prepare_data
-  oversized_list_storage.append(statement_count, '\0');
-  expect_error(wire_envelope(oversized_list_storage),
-               "decoded list storage exceeds 268435456 bytes",
-               "v2 aggregate list storage limit");
+  std::string oversized_list_items;
+  append_u32(oversized_list_items, 0);  // input_vars
+  append_u32(oversized_list_items,
+             static_cast<uint32_t>(mir::wire::kMaxListItems + 1));
+  expect_error(
+      wire_envelope(oversized_list_items),
+      "list exceeds " + std::to_string(mir::wire::kMaxListItems) + " items",
+      "v2 per-list item limit");
   std::string oversized_string;
   append_u32(oversized_string, 1);         // one input
   append_u32(oversized_string, 16777217);  // its name
@@ -2384,6 +2503,18 @@ int main() {
   check_round_trip("tests/fixtures/shape_indexed_guard.mir");
   check_round_trip("tests/fixtures/shape_guard_lazy.mir");
   check_round_trip("tests/fixtures/shape_partial_guard.mir");
+  for (const char* path :
+       {"tests/fixtures/es.mir", "tests/fixtures/tdvocab.mir",
+        "tests/fixtures/wanames.mir", "tests/fixtures/odefns.mir",
+        "tests/fixtures/view_udf_local_data_branch.mir",
+        "tests/fixtures/paramcond_break.mir",
+        "tests/fixtures/shape_named_guard.mir",
+        "tests/fixtures/shape_indexed_guard.mir",
+        "tests/fixtures/shape_guard_lazy.mir",
+        "tests/fixtures/shape_partial_guard.mir"})
+    check_byte_exact_round_trip(path);
+  check_shadowed_binding_scoping();
+  check_item_count_list_limit();
   check_round_trip_lowering();
   check_full_span_assignment_lowering();
   check_overload_finalization();

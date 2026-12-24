@@ -2086,7 +2086,7 @@ endif()
 # under CTest in every build, so the harnesses cannot rot, and a crash input
 # added to tests/fuzz/corpus/ becomes a regression test. STANLI_FUZZ links
 # the same harnesses against libFuzzer.
-foreach(_fuzz manifest lowrank data)
+foreach(_fuzz manifest lowrank data mir)
   add_executable(fuzz_${_fuzz}_replay tests/fuzz/fuzz_${_fuzz}.cpp
     tests/fuzz/replay_main.cpp $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(fuzz_${_fuzz}_replay PRIVATE

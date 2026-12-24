@@ -272,6 +272,24 @@ def validate_spec(spec: dict) -> None:
         for cname, cspec in var_spec["cases"].items():
             fields, _ = _case_fields(cspec)
             _validate_field_list(spec, fields, known, f"variant {var_name}.{cname}")
+    limits = spec.get("limits")
+    required_limits = (
+        "max_input_bytes",
+        "max_string_bytes",
+        "max_total_string_bytes",
+        "max_list_items",
+        "max_total_list_items",
+        "max_values",
+    )
+    if not isinstance(limits, dict):
+        raise ValueError("missing limits section")
+    for key in required_limits:
+        if not isinstance(limits.get(key), int) or limits[key] <= 0:
+            raise ValueError(f"limit {key!r} must be a positive integer")
+    stmt_cases = schema["variants"]["Stmt"]["cases"]
+    for a, b in (("Block", "SList"), ("IfElse", "While"), ("Break", "Continue"), ("Skip", "Unsupported")):
+        if stmt_cases[a] != stmt_cases[b]:
+            raise ValueError(f"Stmt.{a} and Stmt.{b} share emitter logic and must match in wire_spec.json")
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +306,8 @@ def render_ocaml_tags(spec: dict) -> str:
         f'let magic_v6 = "{spec["magic_v6"]}"',
         f"let envelope_max_payload_bytes = {spec['envelope_max_payload_bytes']}",
     ]
+    for key, val in spec["limits"].items():
+        lines.append(f"let {key} = {val}")
     for table_name, entries in spec["tables"].items():
         prefix = OCAML_PREFIX[table_name]
         lines.append("")
@@ -573,7 +593,12 @@ def render_cpp_tags(spec: dict) -> str:
         f"constexpr size_t kMagicSize = {spec['magic_size']};",
         f'constexpr std::string_view kMagicV6 = "{spec["magic_v6"]}";',
         "static_assert(kMagicV6.size() == kMagicSize);",
+        "",
+        f"constexpr size_t kEnvelopeMaxPayloadBytes = {spec['envelope_max_payload_bytes']};",
     ]
+    for key, val in spec["limits"].items():
+        cname = "k" + "".join(part.capitalize() for part in key.split("_"))
+        lines.append(f"constexpr size_t {cname} = {val};")
     for table_name, entries in spec["tables"].items():
         prefix = CPP_PREFIX[table_name]
         lines.append("")
@@ -1262,8 +1287,10 @@ def render_python_wire(spec: dict) -> str:
         f"MAGIC_SIZE: int = {spec['magic_size']}",
         f'MAGIC_V6: str = "{spec["magic_v6"]}"',
         f"ENVELOPE_MAX_PAYLOAD_BYTES: int = {spec['envelope_max_payload_bytes']}",
-        "",
     ]
+    for key, val in spec["limits"].items():
+        lines.append(f"{key.upper()}: int = {val}")
+    lines.append("")
     for tname, entries in spec["tables"].items():
         by_name = ", ".join(f"{e['name']!r}: {e['tag']}" for e in entries)
         if tname in ("decl_type", "print_item", "stmt_payload"):

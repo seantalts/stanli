@@ -117,7 +117,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-fuzz -j2 \
-            --target fuzz_manifest fuzz_lowrank fuzz_data
+            --target fuzz_manifest fuzz_lowrank fuzz_data fuzz_mir
           ccache -s
 
       - name: Save the compiler cache
@@ -141,7 +141,7 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
           status=0
-          for t in manifest lowrank data; do
+          for t in manifest lowrank data mir; do
             mkdir -p "fuzz-out/$t/corpus"
             dict=
             [ -f "tests/fuzz/$t.dict" ] && dict="-dict=tests/fuzz/$t.dict"
