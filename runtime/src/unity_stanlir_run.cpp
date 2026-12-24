@@ -7,9 +7,9 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
-#include "block_spans.cpp"          // NOLINT(bugprone-suspicious-include)
-#include "stanlir_sparse_mv.cpp"    // NOLINT(bugprone-suspicious-include)
-#include "stanlir_unique_row.cpp"   // NOLINT(bugprone-suspicious-include)
-#include "stdlib_mir.cpp"             // NOLINT(bugprone-suspicious-include)
-#include "../kernels/row_panel.cpp"   // NOLINT(bugprone-suspicious-include)
-#include "stanlir_loop_tables.cpp"    // NOLINT(bugprone-suspicious-include)
+#include "block_spans.cpp"           // NOLINT(bugprone-suspicious-include)
+#include "stanlir_sparse_mv.cpp"     // NOLINT(bugprone-suspicious-include)
+#include "stanlir_unique_row.cpp"    // NOLINT(bugprone-suspicious-include)
+#include "stdlib_mir.cpp"            // NOLINT(bugprone-suspicious-include)
+#include "../kernels/row_panel.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "stanlir_loop_tables.cpp"   // NOLINT(bugprone-suspicious-include)

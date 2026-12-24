@@ -78,10 +78,10 @@ void validate_funapp_arity(const Expr& e) {
     require_arity(e, 2);
     return;
   }
-  if (named(e, {"trace_gen_quad_form", "multi_normal_prec_lpdf",
-                "multi_gp_lpdf", "multi_gp_cholesky_lpdf", "wishart_lpdf",
-                "inv_wishart_lpdf", "wishart_cholesky_lpdf",
-                "inv_wishart_cholesky_lpdf"})) {
+  if (named(e,
+            {"trace_gen_quad_form", "multi_normal_prec_lpdf", "multi_gp_lpdf",
+             "multi_gp_cholesky_lpdf", "wishart_lpdf", "inv_wishart_lpdf",
+             "wishart_cholesky_lpdf", "inv_wishart_cholesky_lpdf"})) {
     require_arity(e, 3);
     return;
   }

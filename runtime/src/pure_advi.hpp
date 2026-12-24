@@ -160,8 +160,7 @@ class NormalMeanfield {
   }
 
   double entropy() const {
-    return 0.5 * static_cast<double>(dim_) * (1.0 + kLogTwoPi) +
-           omega_.sum();
+    return 0.5 * static_cast<double>(dim_) * (1.0 + kLogTwoPi) + omega_.sum();
   }
 
   Eigen::VectorXd transform(const Eigen::VectorXd& eta) const {

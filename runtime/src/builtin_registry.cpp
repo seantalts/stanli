@@ -546,11 +546,10 @@ ConstructorValue evaluate_constructor_builtin(
     case BuiltinConstructor::Zeros:
     case BuiltinConstructor::Ones: {
       const bool ones = spec.constructor == BuiltinConstructor::Ones;
-      const char* fn =
-          ones ? fn_name("ones_int_array", "ones_array", "ones_row_vector",
-                         "ones_vector")
-               : fn_name("zeros_int_array", "zeros_array", "zeros_row_vector",
-                         "zeros_vector");
+      const char* fn = ones ? fn_name("ones_int_array", "ones_array",
+                                      "ones_row_vector", "ones_vector")
+                            : fn_name("zeros_int_array", "zeros_array",
+                                      "zeros_row_vector", "zeros_vector");
       stan::math::check_nonnegative(fn, "size", n);
       const size_t sz = static_cast<size_t>(n);
       if (integer_result) result.integers.assign(sz, ones ? 1 : 0);
@@ -559,9 +558,8 @@ ConstructorValue evaluate_constructor_builtin(
       return result;
     }
     case BuiltinConstructor::LinSpaced: {
-      const char* fn =
-          fn_name("linspaced_int_array", "linspaced_array",
-                  "linspaced_row_vector", "linspaced_vector");
+      const char* fn = fn_name("linspaced_int_array", "linspaced_array",
+                               "linspaced_row_vector", "linspaced_vector");
       stan::math::check_nonnegative(fn, "size", n);
       if (integer_result) {
         const int low = as_int(1);
@@ -603,10 +601,10 @@ ConstructorValue evaluate_constructor_builtin(
       result.values.resize(static_cast<size_t>(n));
       for (int64_t k = 0; k < n; ++k) {
         result.values[static_cast<size_t>(k)] =
-            flip ? (k == 0 ? eff_low
-                           : high - static_cast<double>(size1 - k) * step)
-                 : (k == size1 ? high
-                               : eff_low + static_cast<double>(k) * step);
+            flip
+                ? (k == 0 ? eff_low
+                          : high - static_cast<double>(size1 - k) * step)
+                : (k == size1 ? high : eff_low + static_cast<double>(k) * step);
       }
       return result;
     }
