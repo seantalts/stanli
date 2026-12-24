@@ -32,6 +32,7 @@ matrix gp_matern52_cov(array[] vector x1, array[] vector x2, real sigma,
   check_not_nan_gp_vec("gp_matern52_cov", "x1", x2);
   check_positive_finite("gp_matern52_cov", "magnitude", sigma);
   check_positive_finite("gp_matern52_cov", "length scale", length_scale);
+  check_gp_row_sizes_cross("gp_matern52_cov", x1, x2);
   real sigma_sq = square(sigma);
   real root_5_inv_l = sqrt(5.0) / length_scale;
   real inv_l_sq_5_3 = 5.0 / (3.0 * square(length_scale));

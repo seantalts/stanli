@@ -389,6 +389,35 @@ int main() {
 #endif
   }
 
+  // Rejection policy: only std::domain_error rejects a proposed point; every
+  // other exception (FatalError, out_of_range, invalid_argument, length_error,
+  // runtime_error, logic_error, bad_alloc) ends the run.
+  {
+    const std::domain_error dom("dom");
+    const std::invalid_argument inv("inv");
+    const std::out_of_range oor("oor");
+    const std::length_error len("len");
+    const std::runtime_error rt("rt");
+    const std::logic_error logic("logic");
+    const std::bad_alloc ba;
+    const FatalError fe("fatal");
+    expect("rejection: domain_error rejects",
+           rejects_point(dom) && !ends_run(dom));
+    expect("rejection: invalid_argument ends run",
+           !rejects_point(inv) && ends_run(inv));
+    expect("rejection: out_of_range ends run",
+           !rejects_point(oor) && ends_run(oor));
+    expect("rejection: length_error ends run",
+           !rejects_point(len) && ends_run(len));
+    expect("rejection: runtime_error ends run",
+           !rejects_point(rt) && ends_run(rt));
+    expect("rejection: logic_error ends run",
+           !rejects_point(logic) && ends_run(logic));
+    expect("rejection: bad_alloc ends run", !rejects_point(ba) && ends_run(ba));
+    expect("rejection: FatalError ends run",
+           !rejects_point(fe) && ends_run(fe));
+  }
+
   if (failures == 0) std::printf("test_model_adapter OK\n");
   return failures == 0 ? 0 : 1;
 }

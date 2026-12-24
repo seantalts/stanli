@@ -741,6 +741,30 @@ void test_initialize() {
 
   bs_rng_destruct(rng);
   bs_model_destruct(m);
+
+  // fatal_error() must stop bs_param_initialize immediately with its message
+  // instead of retrying max_tries times and reporting generic exhaustion.
+  {
+    const std::string fatal_mir = slurp("tests/fixtures/fatal_error.mir");
+    err = nullptr;
+    bs_model* fm =
+        bs_model_from_mir(fatal_mir.c_str(), "{\"N\": 101}", 1, &err);
+    if (fm == nullptr) {
+      fail(std::string("fatal_error construct: ") + (err ? err : "(null)"));
+      bs_free_error_msg(err);
+    } else {
+      err = nullptr;
+      bs_rng* frng = bs_rng_construct(1, &err);
+      double q0 = 0.0;
+      err = nullptr;
+      expect_refused(
+          "bs_param_initialize stops on fatal_error",
+          bs_param_initialize(fm, nullptr, frng, 2.0, 10, true, &q0, &err),
+          &err, "N too large: 101");
+      bs_rng_destruct(frng);
+      bs_model_destruct(fm);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

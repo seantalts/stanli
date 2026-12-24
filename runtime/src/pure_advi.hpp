@@ -6,6 +6,8 @@
 
 #include "service_model.hpp"
 
+#include <stanli/rejection.hpp>
+
 #include <stan/callbacks/logger.hpp>
 #include <stan/services/error_codes.hpp>
 #include <stan/services/util/create_rng.hpp>
@@ -213,7 +215,8 @@ class NormalMeanfield {
         ++i;
       } catch (const detail::Interrupted&) {
         throw;
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        if (ends_run(e)) throw;
         ++n_drop;
         if (n_drop >= n_retries * n_mc) throw_max_drops(fn, n_retries * n_mc);
       }
@@ -384,7 +387,8 @@ class NormalFullrank {
         ++i;
       } catch (const detail::Interrupted&) {
         throw;
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        if (ends_run(e)) throw;
         ++n_drop;
         if (n_drop >= n_retries * n_mc) throw_max_drops(fn, n_retries * n_mc);
       }

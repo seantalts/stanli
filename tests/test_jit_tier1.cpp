@@ -664,6 +664,7 @@ void test_threads_and_fork() {
 
   // Verify STANLI_NO_JIT and tier1-specific disable switches consistently
   // disable both kernels() and dispatch() in a fresh fork epoch.
+#ifndef STANLI_NO_DEBUG_SWITCHES
   for (const char* env_name :
        {"STANLI_NO_JIT", "STANLI_DISABLE_JIT_TIER1", "STANLI_NO_JIT_TIER1"}) {
     std::fflush(nullptr);
@@ -683,6 +684,7 @@ void test_threads_and_fork() {
     expect_true(std::string("env-disable child ") + env_name,
                 WIFEXITED(dstatus) && WEXITSTATUS(dstatus) == 0);
   }
+#endif
 #endif
 }
 

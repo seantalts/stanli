@@ -1394,9 +1394,12 @@ if(STANLI_ENABLE_JIT)
   stanli_add_test(test_stanli_jit OPTIMIZED)
 endif()
 stanli_add_test(test_jit_tier1 OPTIMIZED)
-add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
-set_tests_properties(test_jit_tier1_disabled PROPERTIES
-  ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+if(STANLI_DEBUG_SWITCHES)
+  add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
+  set_tests_properties(test_jit_tier1_disabled PROPERTIES
+    ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+  list(APPEND STANLI_DEBUG_SWITCH_TESTS test_jit_tier1_disabled)
+endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_test(NAME test_prep_only

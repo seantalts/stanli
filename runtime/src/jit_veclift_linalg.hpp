@@ -70,6 +70,19 @@ struct GemvArith {
   int packet = 0;  // 0: not written down, nothing is taken
   bool fused = false;
 };
+// Eigen 3.4 (used by RcppEigen on CRAN) does not define EIGEN_VECTORIZE_FMA
+// on ARM, yet its NEON pmadd<Packet2d> emits vfmaq_f64 when __ARM_FEATURE_FMA
+// is defined. Eigen 5.0+ gates pmadd<Packet2d> on EIGEN_VECTORIZE_FMA directly.
+constexpr bool eigen_pmadd_fused(bool has_vec_fma, bool is_eigen_lt5,
+                                 bool has_neon, bool is_arm64,
+                                 bool has_arm_fma) {
+  return has_vec_fma || (is_eigen_lt5 && has_neon && is_arm64 && has_arm_fma);
+}
+static_assert(eigen_pmadd_fused(true, false, false, false, false));
+static_assert(eigen_pmadd_fused(false, true, true, true, true));
+static_assert(!eigen_pmadd_fused(false, true, true, true, false));
+static_assert(!eigen_pmadd_fused(false, false, true, true, true));
+static_assert(!eigen_pmadd_fused(false, true, true, false, true));
 constexpr GemvArith eigen_gemv_arith() {
   using Traits = Eigen::internal::packet_traits<double>;
   using Half = Eigen::internal::unpacket_traits<typename Traits::half>;
@@ -80,10 +93,32 @@ constexpr GemvArith eigen_gemv_arith() {
   if (!Traits::Vectorizable) return GemvArith{1, false};
 #endif
 #ifdef EIGEN_VECTORIZE_FMA
-  constexpr bool fused = true;
+  constexpr bool has_vec_fma = true;
 #else
-  constexpr bool fused = false;
+  constexpr bool has_vec_fma = false;
 #endif
+#ifdef EIGEN_WORLD_VERSION
+  constexpr bool is_eigen_lt5 = !EIGEN_VERSION_AT_LEAST(5, 0, 0);
+#else
+  constexpr bool is_eigen_lt5 = false;
+#endif
+#ifdef EIGEN_VECTORIZE_NEON
+  constexpr bool has_neon = true;
+#else
+  constexpr bool has_neon = false;
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+  constexpr bool is_arm64 = true;
+#else
+  constexpr bool is_arm64 = false;
+#endif
+#ifdef __ARM_FEATURE_FMA
+  constexpr bool has_arm_fma = true;
+#else
+  constexpr bool has_arm_fma = false;
+#endif
+  constexpr bool fused = eigen_pmadd_fused(has_vec_fma, is_eigen_lt5, has_neon,
+                                           is_arm64, has_arm_fma);
   if (Traits::size == 2 && Half::size == 2) return GemvArith{2, fused};
   return GemvArith{};
 }
