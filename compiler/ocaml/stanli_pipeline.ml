@@ -304,5 +304,5 @@ let compile_portable ?include_source ?stdlib_mode ?model_only ?passes
   let result =
     match compiled.result with
     | Error error -> Error error
-    | Ok mir -> guard (fun () -> Portable_mir.encode mir) in
+    | Ok mir -> guard (fun () -> Portable_mir.encode (Stanli_ir.of_mir mir)) in
   {result; warnings= compiled.warnings}
