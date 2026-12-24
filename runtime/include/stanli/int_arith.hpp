@@ -13,10 +13,8 @@
 #ifndef STANLI_INT_ARITH_HPP
 #define STANLI_INT_ARITH_HPP
 
-#include <stan/math/prim/fun/divide.hpp>
-#include <stan/math/prim/fun/modulus.hpp>
-
 #include <cstdint>
+#include <stdexcept>
 
 namespace stanli {
 
@@ -32,11 +30,13 @@ inline int int_arith(IntOp op, int a, int b) {
     case IntOp::Mul:
       return static_cast<int>(x * y);
     case IntOp::Div:
+      if (b == 0) throw std::domain_error("divide: denominator is 0");
       if (b == -1) return static_cast<int>(0u - x);
-      return stan::math::divide(a, b);
+      return a / b;
     case IntOp::Mod:
+      if (b == 0) throw std::domain_error("modulus: divisor is 0");
       if (b == -1) return 0;
-      return stan::math::modulus(a, b);
+      return a % b;
   }
   return 0;
 }

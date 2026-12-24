@@ -16,7 +16,6 @@
 #include "mir_tuples.cpp"          // NOLINT(bugprone-suspicious-include)
 #include "large_stack.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "whiten.cpp"              // NOLINT(bugprone-suspicious-include)
-#include "sparse_factor.cpp"       // NOLINT(bugprone-suspicious-include)
 #include "reduce_sum.cpp"          // NOLINT(bugprone-suspicious-include)
 #include "stanlir_parfor.cpp"      // NOLINT(bugprone-suspicious-include)
 #include "row_kernel.cpp"          // NOLINT(bugprone-suspicious-include)

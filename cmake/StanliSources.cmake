@@ -54,6 +54,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
 set(STANLI_RUNTIME_SOURCES
   runtime/src/unity_registries.cpp
   runtime/src/unity_runtime_support.cpp
+  runtime/src/sparse_factor.cpp
   runtime/src/stanlir_model_runner.cpp
   runtime/src/unity_mir.cpp
   runtime/src/unity_services.cpp

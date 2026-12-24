@@ -10,7 +10,6 @@
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_parfor.hpp>
 #include <stanli/stanlir_passes.hpp>
-#include <stanli/stanlir_semantics.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/threading.hpp>
@@ -1173,13 +1172,14 @@ bool seg_as_int(double d, int64_t* out) {
 }
 
 // Evaluates a pure High-stage scalar op using StanLIR's canonical semantics
-// (`ir::unary_value` / `ir::binary_value`, which delegate integer ops to
-// `int_arith.hpp` and transcendentals to the canonical runtime/block_math
-// implementations). Returns false when the op is unsupported or throws.
+// (`ir::eval_unary_value` / `ir::eval_binary_value`, which delegate integer
+// ops to `int_arith.hpp` and transcendentals to the canonical
+// runtime/block_math implementations). Returns false when the op is
+// unsupported or throws.
 bool eval_data_unary(UnaryOp u, uint32_t aux, double a, double* y) {
   if (u >= UnaryOp::Count_) return false;
   try {
-    *y = ir::unary_value(u, aux, a);
+    *y = ir::eval_unary_value(u, aux, a);
     return true;
   } catch (...) {
     return false;
@@ -1189,7 +1189,7 @@ bool eval_data_unary(UnaryOp u, uint32_t aux, double a, double* y) {
 bool eval_data_binary(BinaryOp b, double a, double c, double* y) {
   if (b >= BinaryOp::Count_) return false;
   try {
-    *y = ir::binary_value(b, a, c);
+    *y = ir::eval_binary_value(b, a, c);
     return true;
   } catch (...) {
     return false;
@@ -1368,7 +1368,7 @@ bool eval_data_pure_op(const Module& m, const Op& op,
         if ((op.aux & kFmaContracted) != 0) {
           if (op.aux & kFmaNegProduct) a = -a;
           if (op.aux & kFmaNegAddend) c = -c;
-          return ir::contracted_fma(a, b, c);
+          return ir::eval_contracted_fma(a, b, c);
         }
         return std::fma(a, b, c);
       });
