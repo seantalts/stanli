@@ -2334,9 +2334,9 @@ if(Python3_Interpreter_FOUND)
   # moves.
   set(STANLI_SIGNATURE_TIMEOUT_ARGS "")
   if(STANLI_SANITIZE)
-    # Match the sanitizer job's ctest --timeout 600 ceiling with headroom for
+    # Match the sanitizer job's ctest --timeout 900 ceiling with headroom for
     # large stdlib-inlined density signature models under ASan -O1 -g1.
-    set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 580)
+    set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 860)
   endif()
   # A fixed subset of the signature models also carries the label
   # signature_refs_smoke. The win_amd64 job runs only this subset on pull
