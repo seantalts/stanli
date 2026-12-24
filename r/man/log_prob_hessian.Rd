@@ -7,17 +7,17 @@
 log_prob_hessian(model, q)
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
 \item{q}{A point on the unconstrained scale.}
 }
 \value{
-A list with `lp`, `grad` and `hessian`, an `n` x `n` symmetric
-  matrix.
+A list with \code{lp}, \code{grad} and \code{hessian}, an \code{n} x \code{n} symmetric
+matrix.
 }
 \description{
-The density and gradient of [log_prob_grad()] plus the Hessian at `q`. The
+The density and gradient of \code{\link[=log_prob_grad]{log_prob_grad()}} plus the Hessian at \code{q}. The
 Hessian is Stan's finite-difference Hessian of the gradient, the routine
-behind its Laplace approximation, so it costs `1 + 2n` gradient evaluations
-for `n` unconstrained parameters and carries finite-difference error.
+behind its Laplace approximation, so it costs \verb{1 + 2n} gradient evaluations
+for \code{n} unconstrained parameters and carries finite-difference error.
 }

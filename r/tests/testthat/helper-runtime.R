@@ -17,23 +17,6 @@ skip_if_runtime_bundled <- function(
   skip_if(bundled, "this build bundles its runtime, so the user cache is unused")
 }
 
-# STANLI_REQUIRE_NUTPIER=1 does the same for nutpieR.
-skip_without_nutpie <- function(
-    installed = requireNamespace("nutpieR", quietly = TRUE)) {
-  if (!installed) {
-    if (identical(Sys.getenv("STANLI_REQUIRE_NUTPIER"), "1"))
-      stop("STANLI_REQUIRE_NUTPIER=1 but nutpieR cannot be loaded")
-    skip("nutpieR cannot be loaded")
-  }
-  skip_without_runtime()
-  if (identical(stanli_runtime_info()$mode, "builtin")) {
-    if (identical(Sys.getenv("STANLI_REQUIRE_NUTPIER"), "1"))
-      stop("STANLI_REQUIRE_NUTPIER=1 but this session uses the built-in ",
-           "runtime, which nutpieR cannot load")
-    skip("nutpieR needs a runtime library file, not the built-in runtime")
-  }
-}
-
 subprocess_available <- function(os = R.version$os, bin = R.home("bin")) {
   !grepl("emscripten", os, fixed = TRUE) && dir.exists(bin)
 }

@@ -242,7 +242,7 @@ createStanli().then((M) => {
       M.HEAPF64[qPtr / 8 + i] = q[i];
     }
 
-    const grc = M._stanli_grad(model, qPtr, lpPtr, gradPtr);
+    const grc = M._stanli_grad(model, qPtr, 1, lpPtr, gradPtr, errPtr, errLen);
     if (grc !== 0) fail(c.name + " _stanli_grad returned " + grc);
     const lp = M.HEAPF64[lpPtr / 8];
     const grad = Array.from(M.HEAPF64.subarray(gradPtr / 8, gradPtr / 8 + n));
@@ -254,13 +254,37 @@ createStanli().then((M) => {
     }
     if (c.checkExact) c.checkExact(q, lp, grad);
 
+    const layoutOf = (type) => {
+      const entries = M._stanli_field_layouts();
+      const count = Number(M._stanli_n_field_layouts());
+      const fields = {};
+      let size = 0;
+      for (let i = 0; i < count; ++i) {
+        const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+        if (M.UTF8ToString(e[0]) === type) {
+          fields[M.UTF8ToString(e[1])] = e[2];
+          size = e[4];
+        }
+      }
+      return { fields, size };
+    };
+
     let sampledDraws = null;
     if (c.sample) {
       const { warmup, samples } = c.sample;
       const drawsPtr = M._malloc(8 * samples * n);
-      const rc = M._stanli_sample_stream_stats_init(
-          model, 42, warmup, samples, 0.8, 0, drawsPtr, 0, 0, 0, errPtr,
-          errLen);
+      const so = layoutOf("stanli_sample_opts");
+      const optsPtr = M._malloc(so.size);
+      M._stanli_sample_opts_init(optsPtr);
+      new Uint32Array(M.HEAPF64.buffer, optsPtr + so.fields.seed, 1)[0] = 42;
+      new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields.chains, 1)[0] = 1;
+      new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields.chain_id, 1)[0] = 1;
+      new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields.warmup, 1)[0] = warmup;
+      new Int32Array(M.HEAPF64.buffer, optsPtr + so.fields.samples, 1)[0] = samples;
+      new Float64Array(M.HEAPF64.buffer, optsPtr + so.fields.delta, 1)[0] = 0.8;
+      const rc = M._stanli_sample(
+          model, optsPtr, 0, 0, drawsPtr, 0, 0, 0, 0, errPtr, errLen);
+      M._free(optsPtr);
       if (rc !== 0) fail(c.name + " sample: " + M.UTF8ToString(errPtr));
       const draws = M.HEAPF64.subarray(drawsPtr / 8,
                                        drawsPtr / 8 + samples * n);
@@ -280,7 +304,7 @@ createStanli().then((M) => {
       const waRowPtr = M._malloc(8 * nWa);
       const srcQ = sampledDraws || q;
       for (let i = 0; i < n; ++i) M.HEAPF64[waQPtr / 8 + i] = srcQ[i];
-      M._stanli_wa_seed_chain(model, 7, 1);
+      M._stanli_wa_seed(model, 7, 1);
       const wrc = M._stanli_wa_row(model, waQPtr, waRowPtr);
       if (wrc !== 0) fail(c.name + " _stanli_wa_row returned " + wrc);
       const row = M.HEAPF64.subarray(waRowPtr / 8, waRowPtr / 8 + nWa);
@@ -327,18 +351,39 @@ createStanli().then((M) => {
     const gradPtr = M._malloc(8);
 
     M.HEAPF64[qPtr / 8] = 0.0;
-    if (M._stanli_grad(model, qPtr, lpPtr, gradPtr) !== 0) {
+    if (M._stanli_grad(model, qPtr, 1, lpPtr, gradPtr, errPtr, errLen) !== 0) {
       fail("reject_domain_error: expected ok at x=0");
     }
     M.HEAPF64[qPtr / 8] = 1.0;
-    if (M._stanli_grad(model, qPtr, lpPtr, gradPtr) === 0) {
+    if (M._stanli_grad(model, qPtr, 1, lpPtr, gradPtr, errPtr, errLen) === 0) {
       fail("reject_domain_error: expected non-zero rc on reject() at x=1");
     }
     const initPtr = M._malloc(8);
     M.HEAPF64[initPtr / 8] = -0.5;
     const drawsPtr = M._malloc(8 * 25);
-    const rc = M._stanli_sample_stream_stats_init(
-        model, 17, 25, 25, 0.8, initPtr, drawsPtr, 0, 0, 0, errPtr, errLen);
+    const entries = M._stanli_field_layouts();
+    const count = Number(M._stanli_n_field_layouts());
+    const soFields = {};
+    let soSize = 0;
+    for (let i = 0; i < count; ++i) {
+      const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+      if (M.UTF8ToString(e[0]) === "stanli_sample_opts") {
+        soFields[M.UTF8ToString(e[1])] = e[2];
+        soSize = e[4];
+      }
+    }
+    const optsPtr = M._malloc(soSize);
+    M._stanli_sample_opts_init(optsPtr);
+    new Uint32Array(M.HEAPF64.buffer, optsPtr + soFields.seed, 1)[0] = 17;
+    new Int32Array(M.HEAPF64.buffer, optsPtr + soFields.chains, 1)[0] = 1;
+    new Int32Array(M.HEAPF64.buffer, optsPtr + soFields.chain_id, 1)[0] = 1;
+    new Int32Array(M.HEAPF64.buffer, optsPtr + soFields.warmup, 1)[0] = 25;
+    new Int32Array(M.HEAPF64.buffer, optsPtr + soFields.samples, 1)[0] = 25;
+    new Float64Array(M.HEAPF64.buffer, optsPtr + soFields.delta, 1)[0] = 0.8;
+    new Uint32Array(M.HEAPF64.buffer, optsPtr + soFields.inits, 1)[0] = initPtr;
+    const rc = M._stanli_sample(
+        model, optsPtr, 0, 0, drawsPtr, 0, 0, 0, 0, errPtr, errLen);
+    M._free(optsPtr);
     if (rc !== 0) {
       fail("reject_domain_error sample: " + M.UTF8ToString(errPtr));
     }

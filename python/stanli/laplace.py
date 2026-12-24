@@ -107,9 +107,9 @@ def _pathfinder_mean(model, seed, n):
     mean = np.empty(n, dtype=np.float64)
     err = ctypes.create_string_buffer(4096)
     rc = model._run_native(
-        lambda m, run: _lib.stanli_pathfinder_mean_with_poll(
-            m, seed, 1, num_draws, _dptr(mean), run.poll, None,
-            ctypes.byref(run.interrupted), err, len(err)))
+        lambda m, run: _lib.stanli_pathfinder_mean(
+            m, seed, 1, num_draws, _dptr(mean), ctypes.byref(run.callbacks()),
+            err, len(err)))
     if rc != 0:
         msg = err.value.decode(errors="replace")
         if "pass init" in msg:
@@ -136,10 +136,10 @@ def _run(model, q_start, iu, opts):
 
     def call(m, run):
         nonlocal handle
+        cb = run.callbacks()
         handle = _lib.stanli_laplace_whiten(
             m, _dptr(q_start), len(iu), iu.ctypes.data_as(_I64),
-            ctypes.byref(opts), run.poll, None,
-            ctypes.byref(run.interrupted), err, len(err))
+            ctypes.byref(opts), ctypes.byref(cb), err, len(err))
         return 0
 
     try:
@@ -150,6 +150,7 @@ def _run(model, q_start, iu, opts):
             raise RuntimeError("laplace_whiten: "
                                + err.value.decode(errors="replace"))
         rep = _Report()
+        _lib.stanli_whitening_report_init(ctypes.byref(rep))
         _lib.stanli_whitening_get_report(handle, ctypes.byref(rep))
         n, k = rep.n, rep.rank
         out = dict(q_hat=np.empty(n), perm=np.empty(n, dtype=np.int64),

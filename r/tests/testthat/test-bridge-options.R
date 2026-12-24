@@ -55,7 +55,7 @@ test_that("option-bearing .Call entry points validate named option lists", {
     init_radius = 2, refresh = 0L, chain_id = 1L
   )
   walnuts_opts <- list(
-    seed = 7L, warmup = 10L, samples = 4L, max_error = 0.3,
+    seed = 7L, chains = 1L, warmup = 10L, samples = 4L, max_error = 0.3,
     refresh = 0L, chain_id = 1L, init_radius = 2
   )
   laplace_opts <- list(
@@ -106,11 +106,11 @@ test_that("option-bearing .Call entry points validate named option lists", {
   )
   check_named_option_validation(
     function(o) .Call("stanli_r_fixed_param", model$ptr, o, numeric(0), NULL,
-                      PACKAGE = "stanli"),
+                      TRUE, PACKAGE = "stanli"),
     fixed_param_opts
   )
   check_named_option_validation(
-    function(o) .Call("stanli_r_walnuts", model$ptr, o, numeric(0),
+    function(o) .Call("stanli_r_walnuts", model$ptr, o, numeric(0), NULL,
                       PACKAGE = "stanli"),
     walnuts_opts
   )
@@ -176,18 +176,18 @@ test_that("swapped-order named option lists produce identical results", {
     init_radius = 2, refresh = 0L, chain_id = 1L
   )
   f1 <- .Call("stanli_r_fixed_param", model$ptr, fp_opts, numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   f2 <- .Call("stanli_r_fixed_param", model$ptr, rev(fp_opts), numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   expect_identical(f1$values, f2$values)
 
   w_opts <- list(
-    seed = 19L, warmup = 15L, samples = 6L, max_error = 0.3,
+    seed = 19L, chains = 1L, warmup = 15L, samples = 6L, max_error = 0.3,
     refresh = 0L, chain_id = 1L, init_radius = 2
   )
-  w1 <- .Call("stanli_r_walnuts", model$ptr, w_opts, numeric(0),
+  w1 <- .Call("stanli_r_walnuts", model$ptr, w_opts, numeric(0), NULL,
               PACKAGE = "stanli")
-  w2 <- .Call("stanli_r_walnuts", model$ptr, rev(w_opts), numeric(0),
+  w2 <- .Call("stanli_r_walnuts", model$ptr, rev(w_opts), numeric(0), NULL,
               PACKAGE = "stanli")
   expect_identical(w1$values, w2$values)
 
@@ -285,9 +285,9 @@ test_that("distinct option values reach the right fields in any order", {
     init_radius = 1.5, refresh = 0L, chain_id = 4L
   )
   f1 <- .Call("stanli_r_fixed_param", model$ptr, fp_opts, numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   f2 <- .Call("stanli_r_fixed_param", model$ptr, rev(fp_opts), numeric(0),
-              NULL, PACKAGE = "stanli")
+              NULL, TRUE, PACKAGE = "stanli")
   expect_identical(f1$values, f2$values)
   expect_identical(dim(f1$values)[1:2], c(4L, 3L))
 })

@@ -295,7 +295,6 @@ test_that("the data is written from its declarations, as cmdstanr 1.0 does", {
   expect_equal(echo_draw(m, "out"),
                c(3, 4, 1.5, 4, 12, 21, 122, 22, 41, 242, 0.5, 7, 111, 221,
                  1, 6))
-  expect_true(m$source$is_mir)
   expect_identical(m$model_code, code)
 })
 

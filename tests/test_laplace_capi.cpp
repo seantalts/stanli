@@ -35,8 +35,8 @@ std::string slurp(const char* path) {
 
 stanli_model* from_stan(const std::string& code, const std::string& data) {
   char err[8192]{};
-  stanli_model* m = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data.c_str(), nullptr, err, sizeof err);
+  stanli_model* m = stanli_model_new_from_stan(
+      code.c_str(), nullptr, data.c_str(), nullptr, err, sizeof err);
   if (m == nullptr) {
     ++failures;
     std::printf("FAIL compiling a test model: %s\n", err);
@@ -125,12 +125,11 @@ void build(Built& out, stanli_model* m, const std::vector<double>& start,
            const std::vector<int64_t>& latent,
            const stanli_laplace_whiten_opts& o) {
   char err[4096]{};
-  int stopped = 0;
   out.r = stanli_laplace_whiten(m, start.data(), (int64_t)latent.size(),
-                                latent.data(), &o, nullptr, nullptr, &stopped,
-                                err, sizeof err);
+                                latent.data(), &o, nullptr, err, sizeof err);
   out.error = err;
   if (out.r == nullptr) return;
+  stanli_whitening_report_init(&out.rep);
   stanli_whitening_get_report(out.r, &out.rep);
   const int64_t n = out.rep.n, k = out.rep.rank;
   out.q_hat.resize(n);
@@ -159,8 +158,9 @@ stanli_model* whitened(stanli_model* m, const Built& b) {
       b.rep.rank == 0
           ? stanli_model_whiten(m, b.q_hat.data(), b.rep.n, b.perm.data(),
                                 b.col_ptr.data(), b.row_idx.data(),
-                                b.values.data(), b.rep.nnz, err, sizeof err)
-          : stanli_model_whiten_lowrank(
+                                b.values.data(), b.rep.nnz, 0, nullptr, nullptr,
+                                nullptr, err, sizeof err)
+          : stanli_model_whiten(
                 m, b.q_hat.data(), b.rep.n, b.perm.data(), b.col_ptr.data(),
                 b.row_idx.data(), b.values.data(), b.rep.nnz, b.rep.rank,
                 b.c.data(), b.b.data(), b.w.data(), err, sizeof err);
@@ -175,7 +175,7 @@ std::vector<double> dense_hessian(stanli_model* m,
   double lp;
   char err[4096]{};
   expect_true(std::string("stanli_hessian: ") + err,
-              stanli_hessian(m, q.data(), &lp, g.data(), h.data(), err,
+              stanli_hessian(m, q.data(), &lp, g.data(), h.data(), nullptr, err,
                              sizeof err) == 0);
   return h;
 }
@@ -257,22 +257,24 @@ void test_centred_model() {
 
   int64_t bad = n;
   char err[4096]{};
-  stanli_whitening* r =
-      stanli_laplace_whiten(m, start.data(), 1, &bad, nullptr, nullptr, nullptr,
-                            nullptr, err, sizeof err);
+  stanli_whitening* r = stanli_laplace_whiten(m, start.data(), 1, &bad, nullptr,
+                                              nullptr, err, sizeof err);
   expect_true(
       "an index outside the vector is refused",
       r == nullptr && std::string(err).find("outside") != std::string::npos);
   const int64_t twice[] = {3, 3};
   err[0] = '\0';
-  r = stanli_laplace_whiten(m, start.data(), 2, twice, nullptr, nullptr,
-                            nullptr, nullptr, err, sizeof err);
+  r = stanli_laplace_whiten(m, start.data(), 2, twice, nullptr, nullptr, err,
+                            sizeof err);
   expect_true("a repeated index is refused", r == nullptr && err[0] != '\0');
 
   int stopped = 0;
-  r = stanli_laplace_whiten(
-      m, start.data(), (int64_t)latent.size(), latent.data(), nullptr,
-      [](void*) { return 1; }, nullptr, &stopped, err, sizeof err);
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.poll = [](void*) { return 1; };
+  cb.interrupted = &stopped;
+  r = stanli_laplace_whiten(m, start.data(), (int64_t)latent.size(),
+                            latent.data(), nullptr, &cb, err, sizeof err);
   expect_true("a poll stops the call", r == nullptr && stopped == 1);
   stanli_model_free(m);
 }
@@ -304,8 +306,9 @@ void test_saddle_repairs() {
       const double z[] = {0.1, -0.2};
       double lp, g[2];
       expect_true("the repaired whitening evaluates",
-                  stanli_grad(wh, z, &lp, g) == 0 && std::isfinite(lp) &&
-                      std::isfinite(g[0]) && std::isfinite(g[1]));
+                  stanli_grad(wh, z, 1, &lp, g, nullptr, 0) == 0 &&
+                      std::isfinite(lp) && std::isfinite(g[0]) &&
+                      std::isfinite(g[1]));
       stanli_model_free(wh);
     }
   }
@@ -401,10 +404,12 @@ void test_pathfinder_mean() {
   std::vector<double> mean(n, 0.0);
   char err[4096]{};
   int interrupted = 0;
-  int rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, num_draws, mean.data(),
-                                            nullptr, nullptr, &interrupted, err,
-                                            sizeof err);
-  expect_true(std::string("stanli_pathfinder_mean_with_poll: ") + err,
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.interrupted = &interrupted;
+  int rc = stanli_pathfinder_mean(m, 1u, 1, num_draws, mean.data(), &cb, err,
+                                  sizeof err);
+  expect_true(std::string("stanli_pathfinder_mean: ") + err,
               rc == 0 && interrupted == 0);
 
   std::vector<double> draws((size_t)num_draws * (size_t)n, 0.0);
@@ -439,22 +444,21 @@ void test_pathfinder_mean() {
   }
 
   interrupted = 0;
-  rc = stanli_pathfinder_mean_with_poll(
-      m, 1u, 1, num_draws, mean.data(), [](void*) { return 1; }, nullptr,
-      &interrupted, err, sizeof err);
+  cb.poll = [](void*) { return 1; };
+  rc = stanli_pathfinder_mean(m, 1u, 1, num_draws, mean.data(), &cb, err,
+                              sizeof err);
   expect_true("pathfinder_mean honours poll", rc == 0 && interrupted == 1);
+  cb.poll = nullptr;
 
   // Null arguments and invalid counts/chain_id.
   err[0] = '\0';
-  rc =
-      stanli_pathfinder_mean_with_poll(nullptr, 1u, 1, 10, mean.data(), nullptr,
-                                       nullptr, &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(nullptr, 1u, 1, 10, mean.data(), &cb, err,
+                              sizeof err);
   expect_true("pathfinder_mean rejects null model",
               rc != 0 && err[0] != '\0' && interrupted == 0);
 
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 10, nullptr, nullptr, nullptr,
-                                        &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(m, 1u, 1, 10, nullptr, &cb, err, sizeof err);
   expect_true("pathfinder_mean rejects null mean_out when n > 0",
               rc != 0 && err[0] != '\0' && interrupted == 0);
 
@@ -466,8 +470,8 @@ void test_pathfinder_mean() {
               stanli_pathfinder_start_draws(63) == 1260);
   std::vector<double> auto_mean(n, 0.0);
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, 0, auto_mean.data(), nullptr,
-                                        nullptr, &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(m, 1u, 1, 0, auto_mean.data(), &cb, err,
+                              sizeof err);
   expect_true(std::string("pathfinder_mean num_draws == 0: ") + err,
               rc == 0 && interrupted == 0);
   expect_true("pathfinder_mean with num_draws == 0 equals num_draws == 1000",
@@ -477,20 +481,17 @@ void test_pathfinder_mean() {
                          }));
 
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, 1, -5, mean.data(), nullptr,
-                                        nullptr, &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(m, 1u, 1, -5, mean.data(), &cb, err, sizeof err);
   expect_true("pathfinder_mean rejects negative num_draws",
               rc != 0 && err[0] != '\0');
 
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, -1, 10, mean.data(), nullptr,
-                                        nullptr, &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(m, 1u, -1, 10, mean.data(), &cb, err, sizeof err);
   expect_true("pathfinder_mean rejects negative chain_id",
               rc != 0 && err[0] != '\0');
 
   err[0] = '\0';
-  rc = stanli_pathfinder_mean_with_poll(m, 1u, 0, 10, mean.data(), nullptr,
-                                        nullptr, &interrupted, err, sizeof err);
+  rc = stanli_pathfinder_mean(m, 1u, 0, 10, mean.data(), &cb, err, sizeof err);
   expect_true("pathfinder_mean accepts chain_id == 0", rc == 0);
 
   stanli_model_free(m);
@@ -501,9 +502,8 @@ void test_pathfinder_mean() {
   if (empty_m) {
     err[0] = '\0';
     interrupted = 0;
-    rc = stanli_pathfinder_mean_with_poll(empty_m, 1u, 1, 10, nullptr, nullptr,
-                                          nullptr, &interrupted, err,
-                                          sizeof err);
+    rc = stanli_pathfinder_mean(empty_m, 1u, 1, 10, nullptr, &cb, err,
+                                sizeof err);
     expect_true("pathfinder_mean succeeds cleanly on zero-parameter model",
                 rc == 0 && interrupted == 0);
     stanli_model_free(empty_m);
@@ -516,9 +516,7 @@ void test_pathfinder_mean() {
     double out = 0.0;
     err[0] = '\0';
     interrupted = 0;
-    rc = stanli_pathfinder_mean_with_poll(fail_m, 1u, 1, 10, &out, nullptr,
-                                          nullptr, &interrupted, err,
-                                          sizeof err);
+    rc = stanli_pathfinder_mean(fail_m, 1u, 1, 10, &out, &cb, err, sizeof err);
     expect_true("pathfinder_mean surfaces service failure",
                 rc != 0 && err[0] != '\0' && interrupted == 0);
     stanli_model_free(fail_m);

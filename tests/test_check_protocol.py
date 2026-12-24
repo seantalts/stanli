@@ -211,8 +211,6 @@ module.exports = function createStanli() {
       if (m !== model || log.model_freed) throw new Error("bad model free");
       log.model_freed = true;
     },
-    _stanli_warnings: () => emptyPtr,
-    _stanli_n_interpreter_fallbacks: () => 0n,
     _stanli_wa_n_columns: () => 2n,
     _stanli_wa_column_name: (m, i) => {
       ++log.column_name_calls;
@@ -221,7 +219,7 @@ module.exports = function createStanli() {
       return p;
     },
     _stanli_n_unconstrained: () => 3n,
-    _stanli_grad_err: (m, q, lp, grad, err) => {
+    _stanli_grad: (m, q, jac, lp, grad, err) => {
       if (heap[q / 8] < 0) {
         strings.set(err, "boom\nsecond line\n");
         heap[lp / 8] = -Infinity;

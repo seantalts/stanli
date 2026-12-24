@@ -146,13 +146,13 @@ append_schema_variable <- function(schema, name, dims = integer(0)) {
   )
 }
 
-# Cached schema for a model or fit's model, with fallback for legacy objects
-# deserialized before schemas were stored.
+# Cached schema for a model or fit's model.
 model_variable_schema <- function(x) {
   model <- if (inherits(x, "stanli_model")) x else x$model
   if (!is.null(model$variable_schema)) return(model$variable_schema)
   if (!is.null(model$variables)) return(build_variable_schema(model$variables))
-  build_variable_schema(stanfit_column_layout(x$columns)$dimensions)
+  stop("this object lacks variable schema metadata; rebuild the model or ",
+       "resample with the current Stanli version", call. = FALSE)
 }
 
 # Cached schema for a fit, honoring a stored filtered schema when present.
@@ -161,12 +161,12 @@ fit_variable_schema <- function(x) {
   model_variable_schema(x)
 }
 
-# The variables of a model or of a fit's model. A model saved before models
-# carried their variables has only its column names to go on.
+# The variables of a model or of a fit's model.
 model_variables <- function(x) {
   model <- if (inherits(x, "stanli_model")) x else x$model
   if (!is.null(model$variables)) return(model$variables)
-  stanfit_column_layout(x$columns)$dimensions
+  stop("this object lacks variable metadata; rebuild the model or resample ",
+       "with the current Stanli version", call. = FALSE)
 }
 
 variable_layout <- function(variables) {
@@ -175,13 +175,9 @@ variable_layout <- function(variables) {
 
 # How a fit's columns map to the model's variables: `col_vars` names the
 # variable of each column, and `variables` keeps the variables that have
-# columns. When a variable has only some of its columns, as after a filtered
-# read of CSV output, `rebuild` makes the layout again from the column names
-# themselves, and col_vars then follows that layout. Without `rebuild`,
-# col_vars always names the model's variables (NA for a column the model does
-# not have), as extract() and summary() need for element subsets.
-fit_column_variables <- function(variables, columns, rebuild = TRUE,
-                                 schema = NULL) {
+# columns. `col_vars` always names the model's variables (NA for a column
+# the model does not have), as summary() and adapters expect.
+fit_column_variables <- function(variables, columns, schema = NULL) {
   if (!is.null(schema)) {
     all_cols <- schema$columns
     all_col_vars <- schema$col_vars
@@ -194,14 +190,7 @@ fit_column_variables <- function(variables, columns, rebuild = TRUE,
     return(list(variables = variables, col_vars = all_col_vars))
   col_vars <- all_col_vars[match(columns, all_cols)]
   present <- unique(col_vars[!is.na(col_vars)])
-  whole <- !anyNA(col_vars) && all(vapply(present, function(v)
-    identical(columns[col_vars == v], all_cols[all_col_vars == v]),
-    logical(1)))
-  if (whole || !rebuild)
-    return(list(variables = variables[present], col_vars = col_vars))
-  rebuilt <- stanfit_column_layout(columns)$dimensions
-  list(variables = rebuilt,
-       col_vars = as.character(column_variables(rebuilt)))
+  list(variables = variables[present], col_vars = col_vars)
 }
 
 # Canonical column selection primitive.
@@ -292,93 +281,4 @@ unflatten_variables <- function(values, variables, declared_dims = NULL,
     if (identical(names(slots), base)) slots[[1L]] else
       tuple_init_value(slots, natural = tuple_natural)
   })
-}
-
-# Recover rectangular shapes from indexed column names, never from model source.
-# Each group's coordinates must enumerate a complete array with its first
-# index varying fastest. Supports tuple `:` column names (`tp:1`, `tp:2[1,2]`,
-# `g[1:2]`, `g[1:2,3]`). Zero-length declarations leave no columns to recover.
-stanfit_column_layout <- function(columns) {
-  if (!is.character(columns) || anyNA(columns) || anyDuplicated(columns))
-    stop("columns must be unique, nonmissing Stan names", call. = FALSE)
-  idx <- "[1-9][0-9]*"
-  seg <- paste0(idx, "(,", idx, ")*")
-  pattern <- paste0(
-    "^[A-Za-z][A-Za-z0-9_]*",
-    "((:", idx, ")+(\\[", seg, "\\])?",
-    "|\\[", seg, "(:", idx, "(,", idx, ")*)*\\])?$"
-  )
-  if (any(!grepl(pattern, columns)))
-    stop("invalid Stan column name", call. = FALSE)
-  # Parse each column into its runtime variable name (`base`) and its trailing
-  # array index text (`""` for scalars or scalar tuple slots).
-  has_bracket <- grepl("[", columns, fixed = TRUE)
-  base <- columns
-  index_text <- character(length(columns))
-  if (any(has_bracket)) {
-    sub_cols <- columns[has_bracket]
-    has_colon <- grepl(":", sub_cols, fixed = TRUE)
-    if (any(!has_colon)) {
-      plain <- sub_cols[!has_colon]
-      b_idx <- which(has_bracket)[!has_colon]
-      base[b_idx] <- sub("\\[.*$", "", plain)
-      index_text[b_idx] <- substr(plain, nchar(base[b_idx]) + 2L,
-                                  nchar(plain) - 1L)
-    }
-    if (any(has_colon)) {
-      tup <- sub_cols[has_colon]
-      t_idx <- which(has_bracket)[has_colon]
-      # Convert `g[1:2,3]` -> `g.1:2.3` and `tp:2[1,2]` -> `tp:2.1.2`.
-      csv <- gsub(",", ".", sub("\\]$", "", sub("[", ".", tup, fixed = TRUE)),
-                  fixed = TRUE)
-      # Split after the last `:`: the first integer token is the tuple slot
-      # index, and any remaining dot-separated tokens are the slot's array dims.
-      pos <- regexpr(":[^:]*$", csv)
-      head <- substr(csv, 1L, pos)
-      tail <- substr(csv, pos + 1L, nchar(csv))
-      has_dot <- grepl(".", tail, fixed = TRUE)
-      slot_part <- ifelse(has_dot, sub("\\..*$", "", tail), tail)
-      base[t_idx] <- paste0(head, slot_part)
-      index_text[t_idx] <- ifelse(has_dot,
-                                  gsub(".", ",", sub("^[^.]+\\.", "", tail),
-                                       fixed = TRUE),
-                                  "")
-    }
-  }
-  parameters <- unique(base)
-  dims <- vector("list", length(parameters))
-  names(dims) <- parameters
-  cursor <- 1L
-  for (parameter in parameters) {
-    positions <- which(base == parameter)
-    if (!identical(positions, seq.int(cursor, length.out = length(positions))))
-      stop("columns for '", parameter, "' must be contiguous", call. = FALSE)
-    cursor <- cursor + length(positions)
-    texts <- index_text[positions]
-    if (identical(texts, "")) {
-      dims[[parameter]] <- integer(0)
-      next
-    }
-    if (any(!nzchar(texts)))
-      stop("mixed scalar and indexed columns for '", parameter, "'", call. = FALSE)
-    indices <- lapply(texts, function(text)
-      suppressWarnings(as.integer(strsplit(text, ",", fixed = TRUE)[[1L]])))
-    rank <- lengths(indices)
-    if (length(unique(rank)) != 1L || anyNA(unlist(indices)))
-      stop("invalid index dimensions for '", parameter, "'", call. = FALSE)
-    coordinates <- matrix(unlist(indices), nrow = length(positions), byrow = TRUE)
-    shape <- as.integer(apply(coordinates, 2L, max))
-    if (prod(shape) != length(positions))
-      stop("incomplete rectangular columns for '", parameter, "'", call. = FALSE)
-    stride <- 1
-    for (axis in seq_along(shape)) {
-      expected <- (seq_along(positions) - 1L) %/% stride %% shape[axis] + 1L
-      if (!all(coordinates[, axis] == expected))
-        stop("columns for '", parameter, "' are not in Stan column order",
-             call. = FALSE)
-      stride <- stride * shape[axis]
-    }
-    dims[[parameter]] <- shape
-  }
-  list(parameters = parameters, dimensions = dims)
 }

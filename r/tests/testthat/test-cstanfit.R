@@ -7,7 +7,12 @@ cstan_fixture <- function(warmup = 20L, samples = 80L, thin = 1L, save_warmup = 
   sampler <- array(round(rnorm(n*4*7)*1024)/1024, c(n,4,7), dimnames=list(NULL,NULL,
     c("lp__","accept_stat__","stepsize__","treedepth__","n_leapfrog__","divergent__","energy__")))
   sampler[, , "divergent__"] <- 0
-  structure(list(draws=draws, sampler=sampler, columns=columns, model=NULL,
+  model <- list(
+    variables = list(mu = integer(0), theta = 2L, A = c(2L, 2L), log_lik = 2L),
+    columns = columns,
+    model_name = "stanli_model"
+  )
+  structure(list(draws=draws, sampler=sampler, columns=columns, model=model,
     warmup=warmup, samples=samples, thin=thin, chains=4L, save_warmup=save_warmup,
     warmup_draws=if(save_warmup) ceiling(warmup/thin) else 0L, seed=1L, delta=.8,
     max_depth=10L, report=list(warmup_seconds=1:4,sampling_seconds=5:8)),
@@ -176,8 +181,6 @@ test_that("zero-output models expose lp and diagnostics through native adapters"
   expect_identical(posterior::variables(fit$draws()),"lp__")
   expect_equal(dim(fit$draws()),c(5,1,1))
   expect_equal(dim(fit$sampler_diagnostics()),c(5,1,6))
-  rfit <- stanli:::as_rfit(fit$stanli_fit())
-  expect_equal(dim(stanli:::extract(rfit,permuted=FALSE)),c(5,1,1))
 })
 
 test_that("stored method delegates use the installed package implementation", {

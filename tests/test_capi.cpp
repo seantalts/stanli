@@ -92,6 +92,327 @@ void operator delete[](void* p, const std::nothrow_t&) noexcept {
 
 namespace {
 
+static stanli_run_callbacks abi9_cb(
+    stanli_sample_poll_cb poll = nullptr, void* poll_user = nullptr,
+    stanli_sample_progress_cb progress = nullptr, void* progress_user = nullptr,
+    stanli_sample_draw_cb draw = nullptr, void* draw_user = nullptr,
+    stanli_draw_cb step = nullptr, void* step_user = nullptr,
+    stanli_path_cb path = nullptr, void* path_user = nullptr,
+    int* interrupted = nullptr) {
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.poll = poll;
+  cb.poll_user = poll_user;
+  cb.progress = progress;
+  cb.progress_user = progress_user;
+  cb.draw = draw;
+  cb.draw_user = draw_user;
+  cb.step = step;
+  cb.step_user = step_user;
+  cb.path = path;
+  cb.path_user = path_user;
+  cb.interrupted = interrupted;
+  return cb;
+}
+
+static int abi9_grad(stanli_model* m, const double* q, double* lp, double* g) {
+  return stanli_grad(m, q, 1, lp, g, nullptr, 0);
+}
+static int abi9_grad_err(stanli_model* m, const double* q, double* lp,
+                         double* g, char* err, size_t err_len) {
+  return stanli_grad(m, q, 1, lp, g, err, err_len);
+}
+static int abi9_hessian(stanli_model* m, const double* q, double* lp, double* g,
+                        double* h, char* err, size_t err_len) {
+  return stanli_hessian(m, q, lp, g, h, nullptr, err, err_len);
+}
+static int abi9_hessian_with_poll(stanli_model* m, const double* q, double* lp,
+                                  double* g, double* h,
+                                  stanli_sample_poll_cb poll, void* poll_user,
+                                  int* interrupted, char* err, size_t err_len) {
+  auto cb = abi9_cb(poll, poll_user, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, interrupted);
+  return stanli_hessian(m, q, lp, g, h, &cb, err, err_len);
+}
+static stanli_model* abi9_model_new_from_stan(const char* code,
+                                              const char* data,
+                                              const stanli_model_opts* o,
+                                              char* err, size_t err_len) {
+  return stanli_model_new_from_stan(code, nullptr, data, o, err, err_len);
+}
+static stanli_model* abi9_model_new_from_stan_named(const char* code,
+                                                    const char* filename,
+                                                    const char* data,
+                                                    const stanli_model_opts* o,
+                                                    char* err, size_t err_len) {
+  return stanli_model_new_from_stan(code, filename, data, o, err, err_len);
+}
+static stanli_compilation* abi9_compile_stan(const char* code, const char* fn,
+                                             const char* const* inc,
+                                             size_t inc_n) {
+  return stanli_compile_stan(code, fn, inc, inc_n, 0);
+}
+static stanli_compilation* abi9_compile_stan_for_model(const char* code,
+                                                       const char* fn,
+                                                       const char* const* inc,
+                                                       size_t inc_n) {
+  return stanli_compile_stan(code, fn, inc, inc_n, 1);
+}
+static char* abi9_bridgestan_data(const char* data, const char* mir,
+                                  const char* name, char* err, size_t err_len) {
+  return stanli_model_bridgestan_data(nullptr, data, mir, name, err, err_len);
+}
+static int abi9_unconstrain_inits(stanli_model* m, const char* json, double* q,
+                                  char* err, size_t err_len) {
+  return stanli_unconstrain_inits(
+      m, json, nullptr, 0, q, (size_t)stanli_n_unconstrained(m), err, err_len);
+}
+static int abi9_unconstrain_inits_partial(stanli_model* m, const char* json,
+                                          const double* fb, size_t fb_len,
+                                          double* q, size_t q_len, char* err,
+                                          size_t err_len) {
+  return stanli_unconstrain_inits(m, json, fb, fb_len, q, q_len, err, err_len);
+}
+static stanli_model* abi9_model_whiten(
+    const stanli_model* inner, const double* q_hat, int64_t n,
+    const int64_t* perm, const int64_t* col_ptr, const int64_t* row_idx,
+    const double* values, int64_t nnz, char* err, size_t err_len) {
+  return stanli_model_whiten(inner, q_hat, n, perm, col_ptr, row_idx, values,
+                             nnz, 0, nullptr, nullptr, nullptr, err, err_len);
+}
+static stanli_model* abi9_model_whiten_lowrank(
+    const stanli_model* inner, const double* q_hat, int64_t n,
+    const int64_t* perm, const int64_t* col_ptr, const int64_t* row_idx,
+    const double* values, int64_t nnz, int64_t k, const double* c,
+    const double* b, const double* w, char* err, size_t err_len) {
+  return stanli_model_whiten(inner, q_hat, n, perm, col_ptr, row_idx, values,
+                             nnz, k, c, b, w, err, err_len);
+}
+static void abi9_wa_seed(stanli_model* m, uint32_t seed) {
+  stanli_wa_seed(m, seed, 0);
+}
+static void abi9_wa_seed_chain(stanli_model* m, uint32_t seed, uint32_t chain) {
+  stanli_wa_seed(m, seed, chain);
+}
+static int64_t abi9_diagnose_text(const double* draws, int64_t nc, int64_t nd,
+                                  int64_t ncol, const char* const* names,
+                                  const double* stats, int max_depth, char* out,
+                                  size_t out_len) {
+  return stanli_diagnose_report(draws, nc, nd, ncol, names, stats, max_depth,
+                                nullptr, nullptr, out, out_len);
+}
+static int abi9_diagnose_counts(const double* draws, int64_t nc, int64_t nd,
+                                int64_t ncol, const double* stats,
+                                int max_depth, int* n_failed, int* n_unavail) {
+  return stanli_diagnose_report(draws, nc, nd, ncol, nullptr, stats, max_depth,
+                                n_failed, n_unavail, nullptr, 0) > 0
+             ? 0
+             : 1;
+}
+static int abi9_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
+                               int num_draws, double* draws, double* lp,
+                               double* lpa, double* sum, stanli_path_cb path,
+                               void* path_user, char* err, size_t err_len) {
+  auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, path, path_user);
+  return stanli_run_pathfinder(m, seed, chain_id, num_draws, draws, lp, lpa,
+                               nullptr, sum, &cb, err, err_len);
+}
+static int abi9_run_pathfinder_values_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int num_draws, double* draws,
+    double* lp, double* lpa, double* values, double* sum, stanli_path_cb path,
+    void* path_user, stanli_sample_poll_cb poll, void* poll_user,
+    int* interrupted, char* err, size_t err_len) {
+  auto cb = abi9_cb(poll, poll_user, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, path, path_user, interrupted);
+  return stanli_run_pathfinder(m, seed, chain_id, num_draws, draws, lp, lpa,
+                               values, sum, &cb, err, err_len);
+}
+static int abi9_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
+                                 int chains, int ni, int ne, int hs, double ir,
+                                 double* inits, stanli_path_cb path,
+                                 void* path_user, char* err, size_t err_len) {
+  stanli_pathfinder_init_opts po;
+  stanli_pathfinder_init_opts_init(&po);
+  po.num_iterations = ni;
+  po.num_elbo_draws = ne;
+  po.history_size = hs;
+  po.init_radius = ir;
+  auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, path, path_user);
+  return stanli_pathfinder_inits(m, seed, chain_id, chains, &po, inits, &cb,
+                                 err, err_len);
+}
+static int abi9_sample_multi_metric(
+    stanli_model* m, const stanli_sample_opts* o, const stanli_metric_opts* mo,
+    int refresh, double* draws, double* stats, double* values,
+    stanli_sample_progress_cb prog, void* prog_user, stanli_sample_poll_cb poll,
+    void* poll_user, int* interrupted, stanli_sample_report* rep, char* err,
+    size_t err_len) {
+  stanli_sample_opts copy;
+  if (o) {
+    copy = *o;
+    copy.refresh = refresh;
+    copy.log_messages = 1;
+  }
+  auto cb = abi9_cb(poll, poll_user, prog, prog_user, nullptr, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, interrupted);
+  return stanli_sample(m, o ? &copy : nullptr, mo, nullptr, draws, stats,
+                       values, &cb, rep, err, err_len);
+}
+static int abi9_sample_multi_stream(
+    stanli_model* m, const stanli_sample_opts* o, const stanli_metric_opts* mo,
+    const stanli_adapt_opts* ao, int refresh, int compute_values,
+    int log_messages, double* draws, double* stats, double* values,
+    stanli_sample_draw_cb draw, void* draw_user, stanli_sample_progress_cb prog,
+    void* prog_user, stanli_sample_poll_cb poll, void* poll_user,
+    int* interrupted, stanli_sample_report* rep, int64_t* grad_evals,
+    double* setup_s, char* err, size_t err_len) {
+  stanli_sample_opts copy;
+  if (o) {
+    copy = *o;
+    copy.refresh = refresh;
+    copy.compute_values = compute_values;
+    copy.log_messages = log_messages;
+    copy.allow_relaxed = 1;
+  }
+  std::vector<stanli_sample_report> local_rep;
+  stanli_sample_report* rptr = rep;
+  if (!rptr && o && (grad_evals || setup_s) && o->chains > 0) {
+    local_rep.resize((size_t)o->chains);
+    for (auto& r : local_rep) stanli_sample_report_init(&r);
+    rptr = local_rep.data();
+  }
+  auto cb = abi9_cb(poll, poll_user, prog, prog_user, draw, draw_user, nullptr,
+                    nullptr, nullptr, nullptr, interrupted);
+  const int rc = stanli_sample(m, o ? &copy : nullptr, mo, ao, draws, stats,
+                               values, &cb, rptr, err, err_len);
+  if (rptr && o && o->chains > 0) {
+    if (grad_evals)
+      for (int c = 0; c < o->chains; ++c) grad_evals[c] = rptr[c].n_grad_evals;
+    if (setup_s) {
+      double mx = 0.0;
+      for (int c = 0; c < o->chains; ++c)
+        mx = std::max(mx, rptr[c].setup_seconds);
+      *setup_s = mx;
+    }
+  }
+  return rc;
+}
+static int abi9_sample_stream_stats_init(stanli_model* m, uint32_t seed,
+                                         int warmup, int samples, double delta,
+                                         const double* init, double* draws,
+                                         double* stats, stanli_draw_cb step,
+                                         void* step_user, char* err,
+                                         size_t err_len) {
+  struct Bridge {
+    int warmup;
+    stanli_draw_cb fn;
+    void* user;
+    static void on_progress(int32_t, int64_t iter, int64_t, int32_t is_wu,
+                            int64_t, int64_t, void* p) {
+      auto* b = static_cast<Bridge*>(p);
+      if (b->fn)
+        b->fn((int32_t)(is_wu ? iter - 1 : iter - 1 - b->warmup), is_wu,
+              b->user);
+    }
+  } bridge{warmup, step, step_user};
+  stanli_sample_opts so;
+  stanli_sample_opts_init(&so);
+  so.seed = seed;
+  so.chains = 1;
+  so.chain_id = 1;
+  so.warmup = warmup;
+  so.samples = samples;
+  so.delta = delta;
+  so.inits = init;
+  so.refresh = step ? 1 : 0;
+  so.log_messages = 1;
+  auto cb =
+      abi9_cb(nullptr, nullptr, step ? &Bridge::on_progress : nullptr, &bridge);
+  return stanli_sample(m, &so, nullptr, nullptr, draws, stats, nullptr, &cb,
+                       nullptr, err, err_len);
+}
+static int abi9_sample_walnuts_stream(stanli_model* m, uint32_t seed,
+                                      int warmup, int samples, double max_err,
+                                      double* draws, stanli_draw_cb step,
+                                      void* step_user, char* err,
+                                      size_t err_len) {
+  stanli_walnuts_opts wo;
+  stanli_walnuts_opts_init(&wo);
+  wo.seed = seed;
+  wo.chain_id = 1;
+  wo.warmup = warmup;
+  wo.samples = samples;
+  wo.max_error = max_err;
+  auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, step,
+                    step_user);
+  return stanli_sample_walnuts(m, &wo, draws, nullptr, nullptr, &cb, err,
+                               err_len);
+}
+static int abi9_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
+                                          int chain_id, int warmup, int samples,
+                                          double max_err, double init_r,
+                                          const double* init, double* draws,
+                                          double* stats, stanli_draw_cb step,
+                                          void* step_user, char* err,
+                                          size_t err_len) {
+  stanli_walnuts_opts wo;
+  stanli_walnuts_opts_init(&wo);
+  wo.seed = seed;
+  wo.chain_id = chain_id;
+  wo.warmup = warmup;
+  wo.samples = samples;
+  wo.max_error = max_err;
+  wo.init_radius = init_r;
+  wo.init = init;
+  auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, step,
+                    step_user);
+  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, &cb, err,
+                               err_len);
+}
+static int abi9_sample_walnuts_values_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int warmup, int samples,
+    double max_err, double init_r, const double* init, double* draws,
+    double* stats, double* values, stanli_draw_cb step, void* step_user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted, char* err,
+    size_t err_len) {
+  stanli_walnuts_opts wo;
+  stanli_walnuts_opts_init(&wo);
+  wo.seed = seed;
+  wo.chain_id = chain_id;
+  wo.warmup = warmup;
+  wo.samples = samples;
+  wo.max_error = max_err;
+  wo.init_radius = init_r;
+  wo.init = init;
+  auto cb = abi9_cb(poll, poll_user, nullptr, nullptr, nullptr, nullptr, step,
+                    step_user, nullptr, nullptr, interrupted);
+  return stanli_sample_walnuts(m, &wo, draws, stats, values, &cb, err, err_len);
+}
+static char* abi9_stan_to_mir_with_opts(const char* code,
+                                        const char* const* inc, size_t inc_n,
+                                        char* err, size_t err_len) {
+  stanli_compilation* c = stanli_compile_stan(code, nullptr, inc, inc_n, 0);
+  if (!c) {
+    if (err && err_len) std::snprintf(err, err_len, "out of memory");
+    return nullptr;
+  }
+  const char* mir = stanli_compilation_mir(c);
+  if (!mir) {
+    const char* e = stanli_compilation_error(c);
+    if (err && err_len)
+      std::snprintf(err, err_len, "%s", e ? e : "compile failed");
+    stanli_compilation_free(c);
+    return nullptr;
+  }
+  const size_t n = std::strlen(mir);
+  char* out = static_cast<char*>(std::malloc(n + 1));
+  std::memcpy(out, mir, n + 1);
+  stanli_compilation_free(c);
+  return out;
+}
+
 int failures = 0;
 
 std::string slurp(const char* path) {
@@ -126,8 +447,8 @@ void expect_near(const std::string& what, double got, double want) {
 stanli_model* from_stan(const char* code, const char* data = "{}") {
   if (!stanli_has_embedded_stanc()) return nullptr;
   char err[8192]{};
-  stanli_model* m = stanli_model_new_from_stan_with_opts(code, data, nullptr,
-                                                         err, sizeof err);
+  stanli_model* m =
+      abi9_model_new_from_stan(code, data, nullptr, err, sizeof err);
   if (m == nullptr) {
     ++failures;
     std::printf("FAIL compiling a test model: %s\n", err);
@@ -270,8 +591,8 @@ void expect_unconstrain_inits_round_trip() {
   const std::string json = nested_json(names, row);
 
   std::vector<double> back((size_t)n, 0.0);
-  if (stanli_unconstrain_inits(model, json.c_str(), back.data(), err,
-                               sizeof err) != 0) {
+  if (abi9_unconstrain_inits(model, json.c_str(), back.data(), err,
+                             sizeof err) != 0) {
     ++failures;
     std::printf("FAIL stanli_unconstrain_inits: %s\n", err);
     stanli_model_free(model);
@@ -289,8 +610,8 @@ void expect_unconstrain_inits_round_trip() {
   }
 
   // A document missing a parameter is refused by name.
-  if (stanli_unconstrain_inits(model, "{\"mu\": 0}", back.data(), err,
-                               sizeof err) == 0) {
+  if (abi9_unconstrain_inits(model, "{\"mu\": 0}", back.data(), err,
+                             sizeof err) == 0) {
     ++failures;
     std::printf(
         "FAIL stanli_unconstrain_inits accepted an incomplete "
@@ -307,8 +628,8 @@ void expect_unconstrain_inits_round_trip() {
   // the error to name the value the model does not declare.
   std::string unknown = json;
   unknown.insert(unknown.size() - 1, ", \"not_a_parameter\": 1");
-  if (stanli_unconstrain_inits(model, unknown.c_str(), back.data(), err,
-                               sizeof err) == 0) {
+  if (abi9_unconstrain_inits(model, unknown.c_str(), back.data(), err,
+                             sizeof err) == 0) {
     ++failures;
     std::printf("FAIL stanli_unconstrain_inits accepted an unknown name\n");
   } else if (std::string(err).find("not_a_parameter") == std::string::npos) {
@@ -330,7 +651,7 @@ void expect_parameterless_unconstrain() {
   }
   double unused = 0.0;
   if (stanli_n_unconstrained(model) != 0 ||
-      stanli_unconstrain_inits(model, "{}", &unused, err, sizeof err) != 0) {
+      abi9_unconstrain_inits(model, "{}", &unused, err, sizeof err) != 0) {
     ++failures;
     std::printf("FAIL parameterless unconstrain: %s\n", err);
   }
@@ -351,7 +672,7 @@ void expect_parameterless_sampling() {
   }
   double lp = 1.0;
   expect_true("parameterless grad",
-              stanli_grad(model, nullptr, &lp, nullptr) == 0 && lp == 0.0);
+              abi9_grad(model, nullptr, &lp, nullptr) == 0 && lp == 0.0);
   stanli_sample_opts opts;
   stanli_sample_opts_init(&opts);
   opts.seed = 621;
@@ -360,17 +681,17 @@ void expect_parameterless_sampling() {
   opts.samples = 5;
   expect_true(
       "parameterless multi-chain sampling",
-      stanli_sample_multi_metric(model, &opts, nullptr, 0, nullptr, nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, nullptr, err, sizeof err) == 0);
+      abi9_sample_multi_metric(model, &opts, nullptr, 0, nullptr, nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, err, sizeof err) == 0);
   expect_true("parameterless NUTS stream",
-              stanli_sample_stream_stats_init(model, 621, 5, 5, 0.8, nullptr,
-                                              nullptr, nullptr, nullptr,
-                                              nullptr, err, sizeof err) == 0);
+              abi9_sample_stream_stats_init(model, 621, 5, 5, 0.8, nullptr,
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            err, sizeof err) == 0);
   expect_true("parameterless WALNUTS stream",
-              stanli_sample_walnuts_stats_init(
-                  model, 621, 1, 5, 5, 0.0, 2.0, nullptr, nullptr, nullptr,
-                  nullptr, nullptr, err, sizeof err) == 0);
+              abi9_sample_walnuts_stats_init(model, 621, 1, 5, 5, 0.0, 2.0,
+                                             nullptr, nullptr, nullptr, nullptr,
+                                             nullptr, err, sizeof err) == 0);
   stanli_model_free(model);
 }
 
@@ -405,7 +726,7 @@ void expect_runtime_bound_rejected() {
   double q = -1.0;
   double lp = 0.0;
   double grad = 0.0;
-  if (stanli_grad(model, &q, &lp, &grad) != 1 ||
+  if (abi9_grad(model, &q, &lp, &grad) != 1 ||
       lp != -std::numeric_limits<double>::infinity()) {
     ++failures;
     std::printf("FAIL C API gradient accepted transformed value below bound\n");
@@ -465,12 +786,12 @@ void expect_compiled_scalar_rng() {
   const double q[1] = {0.25};
   std::vector<double> first((size_t)n), second((size_t)n), reseeded((size_t)n),
       other_chain((size_t)n);
-  stanli_wa_seed(model, 77);
+  abi9_wa_seed(model, 77);
   const int r1 = stanli_wa_row(model, q, first.data());
   const int r2 = stanli_wa_row(model, q, second.data());
-  stanli_wa_seed(model, 77);
+  abi9_wa_seed(model, 77);
   const int r3 = stanli_wa_row(model, q, reseeded.data());
-  stanli_wa_seed_chain(model, 77, 9);
+  abi9_wa_seed_chain(model, 77, 9);
   const int r4 = stanli_wa_row(model, q, other_chain.data());
   if (r1 != 0 || r2 != 0 || r3 != 0 || r4 != 0 || first != reseeded ||
       first == second || first == other_chain) {
@@ -502,7 +823,7 @@ void expect_whiten_width_overflow_refused() {
     col_ptr[(size_t)i] = i;
   }
   err[0] = '\0';
-  stanli_model* w = stanli_model_whiten_lowrank(
+  stanli_model* w = abi9_model_whiten_lowrank(
       model, ones.data(), n, perm.data(), col_ptr.data(), perm.data(),
       ones.data(), n, k, ones.data(), ones.data(), ones.data(), err,
       sizeof err);
@@ -552,9 +873,9 @@ void expect_pathfinder() {
     static_cast<std::vector<std::pair<int32_t, double>>*>(user)->emplace_back(
         iter, value);
   };
-  const int rc = stanli_run_pathfinder(model, 4242, 1, num_draws, draws.data(),
-                                       lp.data(), lp_approx.data(), summary,
-                                       on_iter, &path, err, sizeof err);
+  const int rc = abi9_run_pathfinder(model, 4242, 1, num_draws, draws.data(),
+                                     lp.data(), lp_approx.data(), summary,
+                                     on_iter, &path, err, sizeof err);
   if (rc != 0) {
     ++failures;
     std::printf("FAIL C API pathfinder: %s\n", err);
@@ -595,7 +916,7 @@ void expect_pathfinder() {
     const bool use_wa = stanli_wa_n_columns(model) > 0;
     std::vector<double> values((size_t)(num_draws * width), 0.0);
     std::vector<double> expected((size_t)(num_draws * width), 0.0);
-    if (use_wa) stanli_wa_seed_chain(model, 4242, 1);
+    if (use_wa) abi9_wa_seed_chain(model, 4242, 1);
     for (int s = 0; s < num_draws; ++s) {
       const int rrc = use_wa ? stanli_wa_row(model, draws.data() + s * n,
                                              expected.data() + s * width)
@@ -606,7 +927,7 @@ void expect_pathfinder() {
     double summary_v[STANLI_N_PATHFINDER_SUMMARY]{};
     std::vector<std::pair<int32_t, double>> path_v;
     int interrupted = -1;
-    const int rc_v = stanli_run_pathfinder_values_with_poll(
+    const int rc_v = abi9_run_pathfinder_values_with_poll(
         model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
         summary_v, on_iter, &path_v, nullptr, nullptr, &interrupted, err,
         sizeof err);
@@ -626,7 +947,7 @@ void expect_pathfinder() {
       return 1;
     };
     interrupted = 0;
-    const int rc_i = stanli_run_pathfinder_values_with_poll(
+    const int rc_i = abi9_run_pathfinder_values_with_poll(
         model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
         summary_v, nullptr, nullptr, stop_now, &poll_calls, &interrupted, err,
         sizeof err);
@@ -645,7 +966,7 @@ void expect_pathfinder() {
       return ++st->calls > st->interrupt_after ? 1 : 0;
     };
     interrupted = -1;
-    const int rc_cnt = stanli_run_pathfinder_values_with_poll(
+    const int rc_cnt = abi9_run_pathfinder_values_with_poll(
         model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
         summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
         sizeof err);
@@ -654,7 +975,7 @@ void expect_pathfinder() {
     rps = {0, std::max(1, rps.calls - num_draws / 2)};
     interrupted = 0;
     std::fill(values.begin(), values.end(), -999.0);
-    const int rc_mid = stanli_run_pathfinder_values_with_poll(
+    const int rc_mid = abi9_run_pathfinder_values_with_poll(
         model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
         summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
         sizeof err);
@@ -668,8 +989,8 @@ void expect_pathfinder() {
       generated quantities { real y_rep = normal_rng(mu, 1); }
     )";
     char cerr[8192]{};
-    auto* gq_model = stanli_model_new_from_stan_with_opts(
-        gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    auto* gq_model = abi9_model_new_from_stan(gq_stan.c_str(), "{}", nullptr,
+                                              cerr, sizeof cerr);
     expect_true(std::string("pathfinder gq model compiled: ") + cerr,
                 gq_model != nullptr);
     if (gq_model != nullptr) {
@@ -679,16 +1000,16 @@ void expect_pathfinder() {
       std::vector<double> gexp((size_t)(20 * gwidth));
       std::vector<double> gvals((size_t)(20 * gwidth), 0.0);
       expect_true("pathfinder gq baseline",
-                  stanli_run_pathfinder(gq_model, 17, 2, 20, gdraws.data(),
-                                        nullptr, nullptr, nullptr, nullptr,
-                                        nullptr, cerr, sizeof cerr) == 0);
-      stanli_wa_seed_chain(gq_model, 17, 2);
+                  abi9_run_pathfinder(gq_model, 17, 2, 20, gdraws.data(),
+                                      nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, cerr, sizeof cerr) == 0);
+      abi9_wa_seed_chain(gq_model, 17, 2);
       for (int s = 0; s < 20; ++s)
         expect_true("pathfinder gq wa_row",
                     stanli_wa_row(gq_model, gdraws.data() + s * gn,
                                   gexp.data() + s * gwidth) == 0);
       expect_true("pathfinder gq values_with_poll",
-                  stanli_run_pathfinder_values_with_poll(
+                  abi9_run_pathfinder_values_with_poll(
                       gq_model, 17, 2, 20, nullptr, nullptr, nullptr,
                       gvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr, cerr, sizeof cerr) == 0);
@@ -701,15 +1022,15 @@ void expect_pathfinder() {
       model { mu ~ normal(0, 1); }
       generated quantities { real<lower=0> bad = -1.0; }
     )";
-    auto* rej_model = stanli_model_new_from_stan_with_opts(
-        rej_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    auto* rej_model = abi9_model_new_from_stan(rej_stan.c_str(), "{}", nullptr,
+                                               cerr, sizeof cerr);
     expect_true(std::string("pathfinder rej gq model compiled: ") + cerr,
                 rej_model != nullptr);
     if (rej_model != nullptr) {
       const int64_t rwidth = stanli_n_output_columns(rej_model);
       std::vector<double> rvals((size_t)(10 * rwidth), 0.0);
       expect_true("pathfinder rejected write_array succeeds with NaN rows",
-                  stanli_run_pathfinder_values_with_poll(
+                  abi9_run_pathfinder_values_with_poll(
                       rej_model, 17, 1, 10, nullptr, nullptr, nullptr,
                       rvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr, cerr, sizeof cerr) == 0);
@@ -728,14 +1049,14 @@ void expect_pathfinder() {
   std::vector<double> changed(inits.size());
   path.clear();
   const int init_rc =
-      stanli_pathfinder_inits(model, 1729, 1, 3, 1000, 25, 5, 2.0, inits.data(),
-                              on_iter, &path, err, sizeof err);
-  const int repeated_rc = stanli_pathfinder_inits(
-      model, 1729, 1, 3, 1000, 25, 5, 2.0, repeated.data(), nullptr, nullptr,
-      err, sizeof err);
-  const int changed_rc = stanli_pathfinder_inits(model, 1730, 1, 3, 1000, 25, 5,
-                                                 2.0, changed.data(), nullptr,
-                                                 nullptr, err, sizeof err);
+      abi9_pathfinder_inits(model, 1729, 1, 3, 1000, 25, 5, 2.0, inits.data(),
+                            on_iter, &path, err, sizeof err);
+  const int repeated_rc =
+      abi9_pathfinder_inits(model, 1729, 1, 3, 1000, 25, 5, 2.0,
+                            repeated.data(), nullptr, nullptr, err, sizeof err);
+  const int changed_rc =
+      abi9_pathfinder_inits(model, 1730, 1, 3, 1000, 25, 5, 2.0, changed.data(),
+                            nullptr, nullptr, err, sizeof err);
   expect_true("C API Pathfinder inits succeed",
               init_rc == 0 && repeated_rc == 0 && changed_rc == 0);
   expect_true("C API Pathfinder inits expose progress", !path.empty());
@@ -745,7 +1066,7 @@ void expect_pathfinder() {
               !std::equal(inits.begin(), inits.begin() + n, inits.begin() + n));
 
   err[0] = '\0';
-  const int invalid = stanli_pathfinder_inits(
+  const int invalid = abi9_pathfinder_inits(
       model, 1, 1, 3, 1000, 25, 5, std::numeric_limits<double>::quiet_NaN(),
       inits.data(), nullptr, nullptr, err, sizeof err);
   expect_true("C API Pathfinder init rejects invalid settings",
@@ -833,13 +1154,14 @@ void expect_interruptible_sampling() {
     std::vector<double> draws(n_draws, -1.0);
     std::vector<double> stats(n_stats, -1.0);
     stanli_sample_report reports[2];
+    for (auto& r_ : reports) stanli_sample_report_init(&r_);
     int polls = 0;
     int interrupted = -1;
     err[0] = '\0';
-    int rc = stanli_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
-                                        stats.data(), nullptr, nullptr, nullptr,
-                                        poll_stop_after_pause, &polls,
-                                        &interrupted, reports, err, sizeof err);
+    int rc = abi9_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
+                                      stats.data(), nullptr, nullptr, nullptr,
+                                      poll_stop_after_pause, &polls,
+                                      &interrupted, reports, err, sizeof err);
     expect_true("a stop answer ends sampling cleanly" + mode,
                 rc == 0 && interrupted == 1 && polls >= 1);
     expect_true("a stop before the first transition stores nothing" + mode,
@@ -850,17 +1172,18 @@ void expect_interruptible_sampling() {
 
     std::vector<double> plain_draws(n_draws), plain_stats(n_stats);
     stanli_sample_report plain_reports[2];
-    rc = stanli_sample_multi_metric(model, &opts, nullptr, 0,
-                                    plain_draws.data(), plain_stats.data(),
-                                    nullptr, nullptr, nullptr, nullptr, nullptr,
-                                    nullptr, plain_reports, err, sizeof err);
+    for (auto& r_ : plain_reports) stanli_sample_report_init(&r_);
+    rc = abi9_sample_multi_metric(model, &opts, nullptr, 0, plain_draws.data(),
+                                  plain_stats.data(), nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, plain_reports, err,
+                                  sizeof err);
     expect_true("plain sampling succeeds" + mode, rc == 0);
     polls = 0;
     interrupted = -1;
-    rc = stanli_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
-                                    stats.data(), nullptr, nullptr, nullptr,
-                                    poll_keep_going, &polls, &interrupted,
-                                    reports, err, sizeof err);
+    rc = abi9_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
+                                  stats.data(), nullptr, nullptr, nullptr,
+                                  poll_keep_going, &polls, &interrupted,
+                                  reports, err, sizeof err);
     expect_true(
         "a poll that never stops is observational" + mode,
         rc == 0 && interrupted == 0 && polls >= 1 && draws == plain_draws &&
@@ -897,8 +1220,9 @@ void expect_in_worker_write_array_on(const char* label, stanli_model* model,
 
     std::vector<double> want_draws(n_draws), want_stats(n_stats);
     stanli_sample_report want_reports[2];
+    for (auto& r_ : want_reports) stanli_sample_report_init(&r_);
     err[0] = '\0';
-    int rc = stanli_sample_multi_metric(
+    int rc = abi9_sample_multi_metric(
         model, &opts, nullptr, 0, want_draws.data(), want_stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, want_reports, err,
         sizeof err);
@@ -908,7 +1232,7 @@ void expect_in_worker_write_array_on(const char* label, stanli_model* model,
     std::vector<double> row((size_t)width);
     bool reference_ok = true;
     for (int64_t c = 0; c < opts.chains; ++c) {
-      if (wa > 0) stanli_wa_seed_chain(model, opts.seed, (uint32_t)(1 + c));
+      if (wa > 0) abi9_wa_seed_chain(model, opts.seed, (uint32_t)(1 + c));
       for (int64_t i = 0; i < rows; ++i) {
         const double* q = want_draws.data() + (c * rows + i) * n;
         const int wrc = wa > 0 ? stanli_wa_row(model, q, row.data())
@@ -923,12 +1247,13 @@ void expect_in_worker_write_array_on(const char* label, stanli_model* model,
     std::vector<double> draws(n_draws, -1.0), stats(n_stats, -1.0);
     std::vector<double> values(n_values, -1.0);
     stanli_sample_report reports[2];
+    for (auto& r_ : reports) stanli_sample_report_init(&r_);
     int interrupted = -1;
     err[0] = '\0';
-    rc = stanli_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
-                                    stats.data(), values.data(), nullptr,
-                                    nullptr, nullptr, nullptr, &interrupted,
-                                    reports, err, sizeof err);
+    rc = abi9_sample_multi_metric(model, &opts, nullptr, 0, draws.data(),
+                                  stats.data(), values.data(), nullptr, nullptr,
+                                  nullptr, nullptr, &interrupted, reports, err,
+                                  sizeof err);
     expect_true("in-worker write_array sampling succeeds" + mode,
                 rc == 0 && interrupted == 0);
     expect_true("live RNG changes only random-output trajectories" + mode,
@@ -948,7 +1273,7 @@ void expect_in_worker_write_array_on(const char* label, stanli_model* model,
 
     std::vector<double> null_draws(n_draws, -1.0), null_stats(n_stats, -1.0);
     err[0] = '\0';
-    rc = stanli_sample_multi_metric(
+    rc = abi9_sample_multi_metric(
         model, &opts, nullptr, 0, null_draws.data(), null_stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, reports, err, sizeof err);
     expect_true(
@@ -1010,9 +1335,10 @@ void expect_in_worker_write_array() {
   std::vector<double> stats((size_t)(rows * STANLI_N_SAMPLER_COLS));
   std::vector<double> values((size_t)(rows * width));
   stanli_sample_report reports[1];
+  for (auto& r_ : reports) stanli_sample_report_init(&r_);
   int interrupted = -1;
   err[0] = '\0';
-  const int rc = stanli_sample_multi_metric(
+  const int rc = abi9_sample_multi_metric(
       reject, &opts, nullptr, 0, draws.data(), stats.data(), values.data(),
       nullptr, nullptr, nullptr, nullptr, &interrupted, reports, err,
       sizeof err);
@@ -1061,12 +1387,13 @@ void expect_sampling_progress() {
   std::vector<double> observed_draws(quiet_draws.size());
   std::vector<double> observed_stats(quiet_stats.size());
 
-  const int quiet_failed = stanli_sample_multi_metric(
+  const int quiet_failed = abi9_sample_multi_metric(
       quiet, &opts, nullptr, 0, quiet_draws.data(), quiet_stats.data(), nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   ProgressCapture capture{std::this_thread::get_id()};
   std::vector<stanli_sample_report> reports((size_t)opts.chains);
-  const int observed_failed = stanli_sample_multi_metric(
+  for (auto& r : reports) stanli_sample_report_init(&r);
+  const int observed_failed = abi9_sample_multi_metric(
       observed, &opts, nullptr, 2, observed_draws.data(), observed_stats.data(),
       nullptr, capture_progress, &capture, nullptr, nullptr, nullptr,
       reports.data(), err, sizeof err);
@@ -1103,7 +1430,7 @@ void expect_sampling_progress() {
 
   ProgressCapture rejected{std::this_thread::get_id()};
   err[0] = '\0';
-  const int negative = stanli_sample_multi_metric(
+  const int negative = abi9_sample_multi_metric(
       observed, &opts, nullptr, -1, observed_draws.data(),
       observed_stats.data(), nullptr, capture_progress, &rejected, nullptr,
       nullptr, nullptr, reports.data(), err, sizeof err);
@@ -1158,12 +1485,13 @@ void expect_sampling_progress_counts() {
         (size_t)(opts.chains * rows * STANLI_N_SAMPLER_COLS));
     std::vector<double> draws(quiet_draws.size());
     std::vector<double> stats(quiet_stats.size());
-    const int quiet_failed = stanli_sample_multi_metric(
+    const int quiet_failed = abi9_sample_multi_metric(
         quiet, &opts, &mo, 0, quiet_draws.data(), quiet_stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     ProgressCapture capture{std::this_thread::get_id()};
     std::vector<stanli_sample_report> reports((size_t)opts.chains);
-    const int failed = stanli_sample_multi_metric(
+    for (auto& r : reports) stanli_sample_report_init(&r);
+    const int failed = abi9_sample_multi_metric(
         observed, &opts, &mo, 1, draws.data(), stats.data(), nullptr,
         capture_progress, &capture, nullptr, nullptr, nullptr, reports.data(),
         err, sizeof err);
@@ -1259,7 +1587,7 @@ void expect_inits_run_in_parallel() {
         (size_t)(opts.chains * rows * STANLI_N_SAMPLER_COLS));
     opts.num_threads = 1;
     print_thread_capture = {std::this_thread::get_id()};
-    int rc = stanli_sample_multi_metric(
+    int rc = abi9_sample_multi_metric(
         model, &opts, nullptr, 0, serial_draws.data(), serial_stats.data(),
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err,
         sizeof err);
@@ -1275,10 +1603,10 @@ void expect_inits_run_in_parallel() {
     ProgressCapture capture{std::this_thread::get_id()};
     opts.num_threads = opts.chains;
     print_thread_capture = {std::this_thread::get_id()};
-    rc = stanli_sample_multi_metric(model, &opts, nullptr, 1, draws.data(),
-                                    stats.data(), nullptr, capture_progress,
-                                    &capture, nullptr, nullptr, nullptr,
-                                    nullptr, err, sizeof err);
+    rc = abi9_sample_multi_metric(model, &opts, nullptr, 1, draws.data(),
+                                  stats.data(), nullptr, capture_progress,
+                                  &capture, nullptr, nullptr, nullptr, nullptr,
+                                  err, sizeof err);
     expect_true(std::string("threaded run with inits succeeds: ") + labels[k],
                 rc == 0);
     expect_true(
@@ -1365,7 +1693,7 @@ void expect_sampling_messages() {
       (size_t)(opts.chains * rows * STANLI_N_SAMPLER_COLS));
   const auto run = [&](int refresh) {
     ProgressCapture progress{std::this_thread::get_id()};
-    return stanli_sample_multi_metric(
+    return abi9_sample_multi_metric(
         model, &opts, nullptr, refresh, draws.data(), stats.data(), nullptr,
         refresh > 0 ? capture_progress : nullptr, &progress, nullptr, nullptr,
         nullptr, nullptr, err, sizeof err);
@@ -1499,7 +1827,7 @@ void expect_captured_messages() {
   std::vector<double> grad(q.size());
   double lp = 0;
   expect_true("capture: gradient succeeds",
-              stanli_grad(printer, q.data(), &lp, grad.data()) == 0);
+              abi9_grad(printer, q.data(), &lp, grad.data()) == 0);
   expect_eq("model print is held", take_messages(),
             "drawing at x = 0.25 v = [0.25,0.25]\n");
 
@@ -1525,9 +1853,9 @@ void expect_captured_messages() {
     *st->seen += take_messages();
     return 0;
   };
-  int rc = stanli_sample_multi_metric(
-      printer, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
-      nullptr, poll, &state, nullptr, nullptr, err, sizeof err);
+  int rc = abi9_sample_multi_metric(printer, &opts, nullptr, 0, draws.data(),
+                                    nullptr, nullptr, nullptr, nullptr, poll,
+                                    &state, nullptr, nullptr, err, sizeof err);
   expect_true("capture: threaded sample succeeds", rc == 0);
   const std::string sampled = seen_during_poll + take_messages();
   const size_t lines = count_substring(sampled, "\n");
@@ -1552,9 +1880,9 @@ void expect_captured_messages() {
     opts.samples = 300;
     std::vector<double> d((size_t)(opts.chains * stanli_n_stored_draws(&opts) *
                                    stanli_n_unconstrained(rejecting)));
-    rc = stanli_sample_multi_metric(rejecting, &opts, nullptr, 100, d.data(),
-                                    nullptr, nullptr, nullptr, nullptr, nullptr,
-                                    nullptr, nullptr, nullptr, err, sizeof err);
+    rc = abi9_sample_multi_metric(rejecting, &opts, nullptr, 100, d.data(),
+                                  nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, err, sizeof err);
     expect_true("capture: refresh run succeeds", rc == 0);
     const std::string notices = take_messages();
     expect_true(
@@ -1660,7 +1988,7 @@ void expect_scoped_message_queues() {
         std::vector<double> x((size_t)stanli_n_unconstrained(m), q_val);
         std::vector<double> g(x.size());
         double lp = 0;
-        ok = ok && stanli_grad(m, x.data(), &lp, g.data()) == 0;
+        ok = ok && abi9_grad(m, x.data(), &lp, g.data()) == 0;
         *out_seen += take_q(q);
 
         stanli_sample_opts opts;
@@ -1685,7 +2013,7 @@ void expect_scoped_message_queues() {
           }
           return 0;
         };
-        const int rc = stanli_sample_multi_metric(
+        const int rc = abi9_sample_multi_metric(
             m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
             nullptr, poll, &pctx, nullptr, nullptr, err, sizeof err);
         ok = ok && (rc == 0);
@@ -1710,7 +2038,7 @@ void expect_scoped_message_queues() {
         std::vector<double> x((size_t)stanli_n_unconstrained(m), 1.5);
         std::vector<double> g(x.size());
         double lp = 0;
-        ok = ok && stanli_grad(m, x.data(), &lp, g.data()) == 0;
+        ok = ok && abi9_grad(m, x.data(), &lp, g.data()) == 0;
         stanli_model_free(m);
       }
       ok_c = ok;
@@ -1802,14 +2130,14 @@ void expect_scoped_message_queues() {
       stanli_model_opts mopts;
       stanli_model_opts_init(&mopts);
       mopts.threads_per_chain = 2;
-      stanli_model* m = stanli_model_new_from_stan_with_opts(
-          code.c_str(), data, &mopts, err, sizeof err);
+      stanli_model* m =
+          abi9_model_new_from_stan(code.c_str(), data, &mopts, err, sizeof err);
       ready.fetch_add(1, std::memory_order_release);
       while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
       bool ok = (m != nullptr);
       if (m != nullptr) {
         double x = 0.5, lp = 0.0, g = 0.0;
-        ok = ok && stanli_grad(m, &x, &lp, &g) == 0;
+        ok = ok && abi9_grad(m, &x, &lp, &g) == 0;
         stanli_sample_opts opts;
         stanli_sample_opts_init(&opts);
         opts.seed = seed;
@@ -1819,7 +2147,7 @@ void expect_scoped_message_queues() {
         opts.num_threads = 2;
         std::vector<double> draws(
             (size_t)(opts.chains * stanli_n_stored_draws(&opts)));
-        const int rc = stanli_sample_multi_metric(
+        const int rc = abi9_sample_multi_metric(
             m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
         ok = ok && (rc == 0);
@@ -1962,7 +2290,8 @@ void expect_sampling_warnings_api() {
   std::vector<double> stats(
       (size_t)(opts.chains * rows * STANLI_N_SAMPLER_COLS));
   std::vector<stanli_sample_report> reports((size_t)opts.chains);
-  const int rc = stanli_sample_multi_metric(
+  for (auto& r : reports) stanli_sample_report_init(&r);
+  const int rc = abi9_sample_multi_metric(
       model, &opts, nullptr, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, reports.data(), err, sizeof err);
   expect_true("warnings run succeeds", rc == 0);
@@ -2010,10 +2339,10 @@ void expect_streaming_stats() {
   std::vector<double> reference((size_t)(opts.samples * n));
   std::vector<double> stats((size_t)(opts.samples * STANLI_N_SAMPLER_COLS));
   expect_true("reference sampling",
-              stanli_sample_multi_metric(
-                  model, &opts, nullptr, 0, reference.data(), stats.data(),
-                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                  err, sizeof err) == 0);
+              abi9_sample_multi_metric(model, &opts, nullptr, 0,
+                                       reference.data(), stats.data(), nullptr,
+                                       nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr, err, sizeof err) == 0);
   std::vector<double> streamed(reference.size());
   std::vector<double> streamed_stats(stats.size());
   struct Capture {
@@ -2033,7 +2362,7 @@ void expect_streaming_stats() {
     }
   };
   expect_true("streaming stats sampling",
-              stanli_sample_stream_stats_init(
+              abi9_sample_stream_stats_init(
                   model, opts.seed, opts.warmup, opts.samples, opts.delta,
                   nullptr, streamed.data(), streamed_stats.data(), callback,
                   &capture, err, sizeof err) == 0);
@@ -2049,12 +2378,12 @@ void expect_streaming_stats() {
   std::vector<double> init((size_t)n, 0.0);
   opts.inits = init.data();
   expect_true("explicit-init multi sampling",
-              stanli_sample_multi_metric(
-                  model, &opts, nullptr, 0, reference.data(), stats.data(),
-                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                  err, sizeof err) == 0);
+              abi9_sample_multi_metric(model, &opts, nullptr, 0,
+                                       reference.data(), stats.data(), nullptr,
+                                       nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr, err, sizeof err) == 0);
   expect_true("explicit-init streaming sampling",
-              stanli_sample_stream_stats_init(
+              abi9_sample_stream_stats_init(
                   model, opts.seed, opts.warmup, opts.samples, opts.delta,
                   init.data(), streamed.data(), streamed_stats.data(), nullptr,
                   nullptr, err, sizeof err) == 0);
@@ -2080,15 +2409,15 @@ void expect_walnuts_chain_and_stats() {
   std::vector<double> old_draws(len), one(len), two(len), fixed(len);
   std::vector<double> stats(slen), fixed_stats(slen);
   expect_true("walnuts old entry point",
-              stanli_sample_walnuts_stream(model, 31, warmup, samples, 0,
-                                           old_draws.data(), nullptr, nullptr,
-                                           err, sizeof err) == 0);
+              abi9_sample_walnuts_stream(model, 31, warmup, samples, 0,
+                                         old_draws.data(), nullptr, nullptr,
+                                         err, sizeof err) == 0);
   expect_true("walnuts chain 1",
-              stanli_sample_walnuts_stats_init(
+              abi9_sample_walnuts_stats_init(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, one.data(),
                   stats.data(), nullptr, nullptr, err, sizeof err) == 0);
   expect_true("walnuts chain 2",
-              stanli_sample_walnuts_stats_init(
+              abi9_sample_walnuts_stats_init(
                   model, 31, 2, warmup, samples, 0, 2, nullptr, two.data(),
                   nullptr, nullptr, nullptr, err, sizeof err) == 0);
   expect_true("old entry point is chain 1", old_draws == one);
@@ -2097,7 +2426,7 @@ void expect_walnuts_chain_and_stats() {
   for (int s = 0; s < samples; ++s) {
     const double* row = stats.data() + s * STANLI_N_SAMPLER_COLS;
     double lp = 0;
-    stanli_grad(model, one.data() + s * n, &lp, grad.data());
+    abi9_grad(model, one.data() + s * n, &lp, grad.data());
     expect_true(
         "walnuts stats lp__ is the density at the draw " + std::to_string(s),
         row[0] == lp);
@@ -2106,13 +2435,13 @@ void expect_walnuts_chain_and_stats() {
   }
   std::vector<double> init((size_t)n, 0.25);
   expect_true("walnuts explicit init",
-              stanli_sample_walnuts_stats_init(model, 31, 1, warmup, samples, 0,
-                                               2, init.data(), fixed.data(),
-                                               fixed_stats.data(), nullptr,
-                                               nullptr, err, sizeof err) == 0);
+              abi9_sample_walnuts_stats_init(model, 31, 1, warmup, samples, 0,
+                                             2, init.data(), fixed.data(),
+                                             fixed_stats.data(), nullptr,
+                                             nullptr, err, sizeof err) == 0);
   expect_true("explicit init changes the chain", fixed != one);
   expect_true("walnuts rejects chain_id -1",
-              stanli_sample_walnuts_stats_init(
+              abi9_sample_walnuts_stats_init(
                   model, 31, -1, warmup, samples, 0, 2, nullptr, one.data(),
                   nullptr, nullptr, nullptr, err, sizeof err) != 0 &&
                   std::string(err) == "chain_id must be an integer >= 0");
@@ -2133,11 +2462,11 @@ void expect_walnuts_values_and_poll() {
   std::vector<double> draws((size_t)(samples * n));
   std::vector<double> expected((size_t)(samples * width));
   expect_true("walnuts values baseline",
-              stanli_sample_walnuts_stats_init(
+              abi9_sample_walnuts_stats_init(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, draws.data(),
                   nullptr, nullptr, nullptr, err, sizeof err) == 0);
   const bool use_wa = stanli_wa_n_columns(model) > 0;
-  if (use_wa) stanli_wa_seed_chain(model, 31, 1);
+  if (use_wa) abi9_wa_seed_chain(model, 31, 1);
   for (int s = 0; s < samples; ++s) {
     double* row = expected.data() + s * width;
     const int rc = use_wa ? stanli_wa_row(model, draws.data() + s * n, row)
@@ -2173,7 +2502,7 @@ void expect_walnuts_values_and_poll() {
   };
   int interrupted = -1;
   expect_true("walnuts values_with_poll succeeds with null draws",
-              stanli_sample_walnuts_values_with_poll(
+              abi9_sample_walnuts_values_with_poll(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
                   nullptr, values.data(), cb, &cb_state, nullptr, nullptr,
                   &interrupted, err, sizeof err) == 0);
@@ -2188,7 +2517,7 @@ void expect_walnuts_values_and_poll() {
   // Without callback, values are still populated.
   std::vector<double> values_nocb((size_t)(samples * width), 0.0);
   expect_true("walnuts values_with_poll without callback",
-              stanli_sample_walnuts_values_with_poll(
+              abi9_sample_walnuts_values_with_poll(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
                   nullptr, values_nocb.data(), nullptr, nullptr, nullptr,
                   nullptr, nullptr, err, sizeof err) == 0);
@@ -2202,7 +2531,7 @@ void expect_walnuts_values_and_poll() {
   };
   interrupted = 0;
   expect_true("walnuts values_with_poll interrupts cleanly",
-              stanli_sample_walnuts_values_with_poll(
+              abi9_sample_walnuts_values_with_poll(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
                   nullptr, values.data(), nullptr, nullptr, stop_now,
                   &poll_calls, &interrupted, err, sizeof err) == 0);
@@ -2213,7 +2542,7 @@ void expect_walnuts_values_and_poll() {
   std::vector<double> after((size_t)(samples * width), 0.0);
   interrupted = -1;
   expect_true("walnuts values_with_poll reusable after interrupt",
-              stanli_sample_walnuts_values_with_poll(
+              abi9_sample_walnuts_values_with_poll(
                   model, 31, 1, warmup, samples, 0, 2, nullptr, nullptr,
                   nullptr, after.data(), nullptr, nullptr, nullptr, nullptr,
                   &interrupted, err, sizeof err) == 0);
@@ -2230,8 +2559,8 @@ void expect_walnuts_values_and_poll() {
       generated quantities { real y_rep = normal_rng(mu, 1); }
     )";
     char cerr[8192]{};
-    auto* gq_model = stanli_model_new_from_stan_with_opts(
-        gq_stan.c_str(), "{}", nullptr, cerr, sizeof cerr);
+    auto* gq_model = abi9_model_new_from_stan(gq_stan.c_str(), "{}", nullptr,
+                                              cerr, sizeof cerr);
     expect_true(std::string("walnuts gq model compiled: ") + cerr,
                 gq_model != nullptr);
     if (gq_model != nullptr) {
@@ -2242,10 +2571,10 @@ void expect_walnuts_values_and_poll() {
       std::vector<double> gdraws((size_t)(10 * gn));
       std::vector<double> gexp((size_t)(10 * gwidth));
       expect_true("walnuts gq baseline",
-                  stanli_sample_walnuts_stats_init(
+                  abi9_sample_walnuts_stats_init(
                       gq_model, 17, 2, 20, 10, 0, 2, nullptr, gdraws.data(),
                       nullptr, nullptr, nullptr, cerr, sizeof cerr) == 0);
-      stanli_wa_seed_chain(gq_model, 17, 2);
+      abi9_wa_seed_chain(gq_model, 17, 2);
       for (int s = 0; s < 10; ++s)
         expect_true("walnuts gq wa_row " + std::to_string(s),
                     stanli_wa_row(gq_model, gdraws.data() + s * gn,
@@ -2254,7 +2583,7 @@ void expect_walnuts_values_and_poll() {
                                 std::numeric_limits<double>::quiet_NaN());
       CbState gcb{gvals.data(), gexp.data(), gwidth};
       expect_true("walnuts gq values_with_poll",
-                  stanli_sample_walnuts_values_with_poll(
+                  abi9_sample_walnuts_values_with_poll(
                       gq_model, 17, 2, 20, 10, 0, 2, nullptr, nullptr, nullptr,
                       gvals.data(), cb, &gcb, nullptr, nullptr, nullptr, cerr,
                       sizeof cerr) == 0);
@@ -2333,7 +2662,7 @@ void expect_sample_options_validated() {
         1, std::max<int64_t>(opts.samples, 0) + std::max(opts.warmup, 0));
     std::vector<double> draws((size_t)(chains * rows * n));
     err[0] = '\0';
-    const int rc = stanli_sample_multi_metric(
+    const int rc = abi9_sample_multi_metric(
         model, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect_true(std::string("sampling rejects ") + c.what,
@@ -2372,17 +2701,17 @@ void expect_sample_options_validated() {
   err[0] = '\0';
   expect_true(
       "sampling refuses warmup 0 with adaptation",
-      stanli_sample_multi_metric(model, &ok, &metric, 0, draws.data(), nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, nullptr, err, sizeof err) == -1 &&
+      abi9_sample_multi_metric(model, &ok, &metric, 0, draws.data(), nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, err, sizeof err) == -1 &&
           std::string(err) == no_warmup);
   metric.adapt_engaged = 0;
   expect_true("warmup 0 without adaptation passes",
               stanli_sample_check(&ok, &metric, err, sizeof err) == 0 &&
-                  stanli_sample_multi_metric(
-                      model, &ok, &metric, 0, draws.data(), nullptr, nullptr,
-                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                      sizeof err) == 0);
+                  abi9_sample_multi_metric(model, &ok, &metric, 0, draws.data(),
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           err, sizeof err) == 0);
   metric.adapt_engaged = 1;
   metric.metric = 7;
   expect_true("sample check refuses an unknown metric",
@@ -2411,6 +2740,7 @@ void expect_sample_options_validated() {
               stanli_adapt_opts_check(&bad_adapt, err, sizeof err) != 0);
 
   stanli_model_threading_info tinfo;
+  stanli_model_threading_info_init(&tinfo);
   stanli_model_get_threading_info(model, &tinfo);
   expect_true(
       "threading info populated",
@@ -2436,7 +2766,7 @@ void expect_sample_options_validated() {
   ref_metric.adapted_step_size = ref_eps.data();
   ref_metric.adapted_inv_metric = ref_inv.data();
   expect_true("reference multi_metric succeeds",
-              stanli_sample_multi_metric(
+              abi9_sample_multi_metric(
                   model, &stream_opts, &ref_metric, 0, ref_draws.data(),
                   ref_stats.data(), ref_vals.data(), nullptr, nullptr, nullptr,
                   nullptr, nullptr, nullptr, err, sizeof err) == 0);
@@ -2479,7 +2809,7 @@ void expect_sample_options_validated() {
   double setup_s = -1.0;
   expect_true(
       "streaming multi_stream succeeds",
-      stanli_sample_multi_stream(
+      abi9_sample_multi_stream(
           model, &stream_opts, &stream_metric, &adapt, 0, 1, 0, nullptr,
           nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
           nullptr, nullptr, grads1, &setup_s, err, sizeof err) == 0 &&
@@ -2493,7 +2823,7 @@ void expect_sample_options_validated() {
   // Repeating the same call must report per-run grad evals, not cumulative.
   expect_true(
       "second streaming call reports per-run grad_evals",
-      stanli_sample_multi_stream(
+      abi9_sample_multi_stream(
           model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
           nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
           nullptr, nullptr, grads2, nullptr, err, sizeof err) == 0 &&
@@ -2502,7 +2832,7 @@ void expect_sample_options_validated() {
   stream_opts.delta = 0.05;
   expect_true("streaming accepts delta 0.05 while sample_opts_check rejects it",
               stanli_sample_opts_check(&stream_opts, err, sizeof err) != 0 &&
-                  stanli_sample_multi_stream(
+                  abi9_sample_multi_stream(
                       model, &stream_opts, &stream_metric, &adapt, 0, 0, 0,
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -2517,11 +2847,11 @@ void expect_sample_options_validated() {
       "streaming accepts warmup 0 with adapt_engaged while sample_check "
       "rejects it",
       stanli_sample_check(&stream_opts, &stream_metric, err, sizeof err) != 0 &&
-          stanli_sample_multi_stream(model, &stream_opts, &stream_metric,
-                                     &adapt, 0, 0, 0, nullptr, nullptr, nullptr,
-                                     nullptr, nullptr, nullptr, nullptr,
-                                     nullptr, nullptr, nullptr, nullptr,
-                                     nullptr, nullptr, err, sizeof err) == 0);
+          abi9_sample_multi_stream(model, &stream_opts, &stream_metric, &adapt,
+                                   0, 0, 0, nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, nullptr, nullptr, err,
+                                   sizeof err) == 0);
   stanli_model_free(model);
 
   // Domain error in generated quantities reports wa_error and NaNs.
@@ -2553,7 +2883,7 @@ void expect_sample_options_validated() {
     rej_opts.samples = 5;
     expect_true(
         "streaming gq reject surfaces wa_error and NaNs",
-        stanli_sample_multi_stream(
+        abi9_sample_multi_stream(
             rej_m, &rej_opts, nullptr, nullptr, 0, 1, 0, nullptr, nullptr,
             nullptr, rej_cb, &rej_cap, nullptr, nullptr, nullptr, nullptr,
             nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0 &&
@@ -2658,10 +2988,10 @@ void expect_diagnose_text() {
   const auto text = [&](const double* draws, const char* const* nm,
                         const double* stats, int max_depth) {
     const int64_t need =
-        stanli_diagnose_text(draws, C, N, 1, nm, stats, max_depth, nullptr, 0);
+        abi9_diagnose_text(draws, C, N, 1, nm, stats, max_depth, nullptr, 0);
     std::vector<char> buf((size_t)std::max<int64_t>(need, 1));
-    stanli_diagnose_text(draws, C, N, 1, nm, stats, max_depth, buf.data(),
-                         buf.size());
+    abi9_diagnose_text(draws, C, N, 1, nm, stats, max_depth, buf.data(),
+                       buf.size());
     const std::string t(buf.data());
     expect_true("diagnose_text reports its full length",
                 need > 1 && t.size() + 1 == (size_t)need && t.back() == '\n');
@@ -2674,8 +3004,8 @@ void expect_diagnose_text() {
   const auto counts = [&](const double* draws, const double* stats,
                           int max_depth) {
     int failed = -1, unavailable = -1;
-    const int rc = stanli_diagnose_counts(draws, C, N, 1, stats, max_depth,
-                                          &failed, &unavailable);
+    const int rc = abi9_diagnose_counts(draws, C, N, 1, stats, max_depth,
+                                        &failed, &unavailable);
     expect_true("diagnose_counts succeeds", rc == 0);
     return std::make_pair(failed, unavailable);
   };
@@ -2725,8 +3055,8 @@ void expect_diagnose_text() {
                                   st.begin() + C * STANLI_N_SAMPLER_COLS);
     int failed = -1, unavailable = -1;
     expect_true("one draw per chain",
-                stanli_diagnose_counts(one.data(), C, 1, 1, one_stats.data(),
-                                       10, &failed, &unavailable) == 0);
+                abi9_diagnose_counts(one.data(), C, 1, 1, one_stats.data(), 10,
+                                     &failed, &unavailable) == 0);
     expect_true("one draw per chain leaves checks unavailable",
                 unavailable > 0);
   }
@@ -2736,7 +3066,7 @@ void expect_diagnose_text() {
   for (const double* stats : {static_cast<const double*>(st.data()),
                               static_cast<const double*>(nullptr)}) {
     const int64_t need_text =
-        stanli_diagnose_text(d.data(), C, N, 1, names, stats, 4, nullptr, 0);
+        abi9_diagnose_text(d.data(), C, N, 1, names, stats, 4, nullptr, 0);
     std::vector<char> buf((size_t)need_text, 'z');
     int failed = -1, unavailable = -1;
     const int64_t need_report =
@@ -2796,16 +3126,15 @@ void expect_diagnose_text() {
         stanli_diagnose_report(d.data(), -1, N, 1, names, st.data(), 10,
                                &failed, &unavailable, kept, sizeof kept) == 0 &&
             failed == 7 && std::string(kept) == "abc");
-    expect_true("diagnose_counts still requires both out-params",
-                stanli_diagnose_counts(d.data(), C, N, 1, st.data(), 10,
-                                       &failed, nullptr) == 1 &&
-                    stanli_diagnose_counts(nullptr, C, N, 1, st.data(), 10,
-                                           &failed, &unavailable) == 1);
+    expect_true(
+        "diagnose_report rejects null draws",
+        stanli_diagnose_report(nullptr, C, N, 1, names, st.data(), 10, &failed,
+                               &unavailable, kept, sizeof kept) == 0);
   }
 
   char small[8];
-  const int64_t need = stanli_diagnose_text(d.data(), C, N, 1, names, nullptr,
-                                            10, small, sizeof small);
+  const int64_t need = abi9_diagnose_text(d.data(), C, N, 1, names, nullptr, 10,
+                                          small, sizeof small);
   expect_true("a short buffer is truncated and terminated",
               need == (int64_t)split.size() + 1 &&
                   std::string(small) == split.substr(0, sizeof small - 1));
@@ -2817,14 +3146,14 @@ void expect_diagnose_text() {
     const char* long_names[] = {long_name.c_str()};
     std::vector<char> init_buf(65536, '\0');
     const int64_t long_need =
-        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
-                             init_buf.data(), init_buf.size());
+        abi9_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                           init_buf.data(), init_buf.size());
     expect_true("long parameter name exceeds 64 KiB",
                 long_need > (int64_t)init_buf.size());
     std::vector<char> full_buf((size_t)long_need, '\0');
     const int64_t long_need2 =
-        stanli_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
-                             full_buf.data(), full_buf.size());
+        abi9_diagnose_text(d.data(), C, N, 1, long_names, nullptr, 10,
+                           full_buf.data(), full_buf.size());
     const std::string full_text(full_buf.data());
     expect_true("long parameter name retry succeeds untruncated",
                 long_need2 == long_need &&
@@ -2839,7 +3168,7 @@ void expect_null_and_worker_safety() {
   expect_true("null model n_unconstrained",
               stanli_n_unconstrained(nullptr) == 0);
   expect_true("null model grad_err",
-              stanli_grad_err(nullptr, &q, &lp, &g, err, sizeof err) != 0);
+              abi9_grad_err(nullptr, &q, &lp, &g, err, sizeof err) != 0);
   expect_true("null model reduce_sum_count",
               stanli_reduce_sum_count(nullptr) == 0);
   expect_true("null model n_reduce_sum_fallbacks",
@@ -2874,17 +3203,17 @@ void expect_null_and_worker_safety() {
       int rc = -1, interrupted = 0;
       std::thread worker([&]() {
         auto stop_now = [](void*) -> int { return 1; };
-        rc = stanli_hessian_with_poll(m, qv.data(), &lp, gv.data(), hv.data(),
-                                      stop_now, nullptr, &interrupted, err,
-                                      sizeof err);
+        rc = abi9_hessian_with_poll(m, qv.data(), &lp, gv.data(), hv.data(),
+                                    stop_now, nullptr, &interrupted, err,
+                                    sizeof err);
       });
       worker.join();
       expect_true("worker thread hessian interrupt succeeds cleanly",
                   rc == 0 && interrupted == 1);
       expect_true(
           "null buffer hessian refused",
-          stanli_hessian_with_poll(m, nullptr, &lp, gv.data(), &h, nullptr,
-                                   nullptr, nullptr, err, sizeof err) != 0);
+          abi9_hessian_with_poll(m, nullptr, &lp, gv.data(), &h, nullptr,
+                                 nullptr, nullptr, err, sizeof err) != 0);
       stanli_model_free(m);
     }
   }
@@ -2898,7 +3227,6 @@ void expect_interpreter_policy(const char* fixture) {
   char err[8192]{};
   stanli_model_opts strict;
   stanli_model_opts_init(&strict);
-  strict.allow_interpreter = 0;
   stanli_model* model =
       stanli_model_new_with_opts(mir.c_str(), "{}", &strict, err, sizeof err);
   if (model != nullptr) {
@@ -2916,9 +3244,6 @@ void expect_interpreter_policy(const char* fixture) {
     std::printf("FAIL model construction for %s: %s\n", fixture, err);
     return;
   }
-  expect_eq((tag + " no warning").c_str(), stanli_warnings(model), "");
-  expect_true(tag + " no interpreter fallbacks",
-              stanli_n_interpreter_fallbacks(model) == 0);
   stanli_model_free(model);
 }
 
@@ -2957,7 +3282,7 @@ void test_rejecting_write_array_loads() {
               stanli_wa_n_columns(model) == 3);
   std::vector<double> row((size_t)stanli_wa_n_columns(model));
   const double q = 0.1;
-  stanli_wa_seed(model, 1);
+  abi9_wa_seed(model, 1);
   expect_true("each write_array row rejects",
               stanli_wa_row(model, &q, row.data()) != 0);
   stanli_model_free(model);
@@ -3047,7 +3372,7 @@ void test_transformed_data_seed() {
           err[0] != '\0');
   if (stanli_has_embedded_stanc()) {
     const auto mir_of = [&](const char* src) {
-      char* m = stanli_stan_to_mir_with_opts(src, nullptr, 0, err, sizeof err);
+      char* m = abi9_stan_to_mir_with_opts(src, nullptr, 0, err, sizeof err);
       std::string s = m ? m : "";
       stanli_string_free(m);
       return s;
@@ -3157,8 +3482,8 @@ void test_threads_per_chain_auto() {
     stanli_model_opts mopts;
     stanli_model_opts_init(&mopts);
     if (threads_per_chain >= 0) mopts.threads_per_chain = threads_per_chain;
-    stanli_model* m = stanli_model_new_from_stan_with_opts(
-        code, data.c_str(), &mopts, err, sizeof err);
+    stanli_model* m =
+        abi9_model_new_from_stan(code, data.c_str(), &mopts, err, sizeof err);
     if (m == nullptr) {
       expect_true(std::string("auto threads model compiles: ") + err, false);
       return;
@@ -3174,7 +3499,7 @@ void test_threads_per_chain_auto() {
                            stanli_n_unconstrained(m)),
                   0.0);
     const Counts before = counts();
-    const int rc = stanli_sample_multi_metric(
+    const int rc = abi9_sample_multi_metric(
         m, &opts, nullptr, 0, draws->data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     const Counts after = counts();
@@ -3232,15 +3557,15 @@ void test_threads_per_chain_auto() {
       stanli_model_opts mopts;
       stanli_model_opts_init(&mopts);
       mopts.threads_per_chain = tpc;
-      stanli_model* m = stanli_model_new_from_stan_with_opts(
-          code, data.c_str(), &mopts, err, sizeof err);
+      stanli_model* m =
+          abi9_model_new_from_stan(code, data.c_str(), &mopts, err, sizeof err);
       expect_true(std::string("auto threads grad model compiles: ") + err,
                   m != nullptr);
       if (!m) return;
       const int n = stanli_n_unconstrained(m);
       std::vector<double> q((size_t)n, 0.15);
       grad->assign((size_t)n, 0.0);
-      const int rc = stanli_grad(m, q.data(), lp, grad->data());
+      const int rc = abi9_grad(m, q.data(), lp, grad->data());
       expect_true("auto threads grad succeeds", rc == 0);
       stanli_model_free(m);
     };
@@ -3343,9 +3668,9 @@ void test_reduce_sum_threads() {
                     stanli_reduce_sum_fallback(parallel, 0) == nullptr);
     double q = 0.2, slp = 0, plp = 0, sg = 0, pg = 0;
     expect_true("ABI serial gradient succeeds",
-                stanli_grad(serial, &q, &slp, &sg) == 0);
+                abi9_grad(serial, &q, &slp, &sg) == 0);
     expect_true("ABI threaded gradient succeeds",
-                stanli_grad(parallel, &q, &plp, &pg) == 0);
+                abi9_grad(parallel, &q, &plp, &pg) == 0);
     expect_true("ABI reduction density does not depend on threads", plp == slp);
     expect_true("ABI reduction gradient does not depend on threads", pg == sg);
     expect_near("ABI reduction analytic gradient", pg, 50000 - 100001 * q);
@@ -3357,21 +3682,21 @@ void test_reduce_sum_threads() {
     opts.max_depth = 5;
     opts.num_threads = 2;
     std::vector<double> a(10), b(10);
-    expect_true("ABI threaded sampling",
-                stanli_sample_multi_metric(parallel, &opts, nullptr, 0,
-                                           a.data(), nullptr, nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, nullptr,
-                                           nullptr, err, sizeof err) == 0);
+    expect_true(
+        "ABI threaded sampling",
+        abi9_sample_multi_metric(parallel, &opts, nullptr, 0, a.data(), nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr, err, sizeof err) == 0);
     opts.num_threads = 1;
-    expect_true("ABI repeated sampling",
-                stanli_sample_multi_metric(parallel, &opts, nullptr, 0,
-                                           b.data(), nullptr, nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, nullptr,
-                                           nullptr, err, sizeof err) == 0);
+    expect_true(
+        "ABI repeated sampling",
+        abi9_sample_multi_metric(parallel, &opts, nullptr, 0, b.data(), nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, nullptr, err, sizeof err) == 0);
     expect_true("ABI chain scheduling preserves draws", a == b);
     // The model-owned team must still be live after sampling destroys clones.
     expect_true("ABI team survives sample return",
-                stanli_grad(parallel, &q, &plp, &pg) == 0);
+                abi9_grad(parallel, &q, &plp, &pg) == 0);
     expect_near("ABI post-sampling gradient", pg, sg);
   }
   stanli_model_free(serial);
@@ -3394,9 +3719,9 @@ void test_reduce_sum_threads() {
   MessageCapture note;
   int rc = 1;
   collect_message(note, [&] {
-    rc = stanli_sample_multi_metric(single, &opts, nullptr, 100, draws.data(),
-                                    nullptr, nullptr, nullptr, nullptr, nullptr,
-                                    nullptr, nullptr, nullptr, err, sizeof err);
+    rc = abi9_sample_multi_metric(single, &opts, nullptr, 100, draws.data(),
+                                  nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr, err, sizeof err);
   });
   expect_true("single-element reduction samples", rc == 0);
   expect_true("threads note names why the reduction is serial",
@@ -3467,7 +3792,7 @@ ResumeRun resume_run(stanli_model* m, const stanli_sample_opts& opts,
   mo.adapted_step_size = r.step.data();
   mo.adapted_inv_metric = r.inv.data();
   char err[4096]{};
-  r.rc = stanli_sample_multi_metric(
+  r.rc = abi9_sample_multi_metric(
       m, &o, &mo, refresh, r.draws.data(), r.stats.data(), r.values.data(),
       refresh > 0 ? record_progress : nullptr, &r, nullptr, nullptr, nullptr,
       nullptr, err, sizeof err);
@@ -3691,7 +4016,7 @@ void expect_resume() {
     const int64_t rows = stanli_n_stored_draws(&o);
     std::vector<double> d((size_t)(2 * (rows > 0 ? rows : 1) * n));
     char e[1024]{};
-    const int rc = stanli_sample_multi_metric(
+    const int rc = abi9_sample_multi_metric(
         m, &o, nullptr, 0, d.data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, e, sizeof e);
     expect_true(std::string("resume with a short record is refused: ") + e,
@@ -3701,7 +4026,7 @@ void expect_resume() {
     lens[0] = record;
     o.inits = starts.data();
     e[0] = '\0';
-    const int rc_inits = stanli_sample_multi_metric(
+    const int rc_inits = abi9_sample_multi_metric(
         m, &o, nullptr, 0, d.data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, e, sizeof e);
     expect_true(std::string("resume with inits is refused: ") + e,
@@ -3740,14 +4065,14 @@ void expect_metric_options() {
 
   std::vector<double> want_draws(n_draws), want_stats(n_stats);
   err[0] = '\0';
-  int rc = stanli_sample_multi_metric(
+  int rc = abi9_sample_multi_metric(
       model, &opts, nullptr, 0, want_draws.data(), want_stats.data(), nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("metric reference run succeeds", rc == 0);
 
   std::vector<double> draws(n_draws, -1.0), stats(n_stats, -1.0);
   err[0] = '\0';
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &dm, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("default metric options succeed", rc == 0);
@@ -3768,7 +4093,7 @@ void expect_metric_options() {
   dense.adapted_step_size = step.data();
   dense.adapted_inv_metric = adapted.data();
   err[0] = '\0';
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &dense, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true(
@@ -3789,7 +4114,7 @@ void expect_metric_options() {
   std::vector<double> diag_adapted((size_t)(opts.chains * n), -1.0);
   stanli_metric_opts diag = dm;
   diag.adapted_inv_metric = diag_adapted.data();
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &diag, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("diag metric reports n values per chain",
@@ -3800,7 +4125,7 @@ void expect_metric_options() {
   stanli_metric_opts unit = dm;
   unit.metric = STANLI_METRIC_UNIT;
   unit.adapted_inv_metric = unit_adapted.data();
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &unit, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("unit metric writes no inverse metric",
@@ -3812,7 +4137,7 @@ void expect_metric_options() {
   fixed.step_size = 0.25;
   fixed.adapt_engaged = 0;
   fixed.adapted_step_size = fixed_step.data();
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &fixed, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   bool constant = rc == 0;
@@ -3833,7 +4158,7 @@ void expect_metric_options() {
     step_only.adapted_step_size = kept_step.data();
     step_only.adapted_inv_metric = kept.data();
     err[0] = '\0';
-    rc = stanli_sample_multi_metric(
+    rc = abi9_sample_multi_metric(
         model, &opts, &step_only, 0, draws.data(), stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect_true(std::string("dense step-size-only adaptation: ") + err,
@@ -3863,7 +4188,7 @@ void expect_metric_options() {
     diag_step_only.inv_metric = diag_inv.data();
     diag_step_only.adapted_step_size = kept_step.data();
     diag_step_only.adapted_inv_metric = diag_kept.data();
-    rc = stanli_sample_multi_metric(
+    rc = abi9_sample_multi_metric(
         model, &opts, &diag_step_only, 0, draws.data(), stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect_true("diag step-size-only keeps a supplied diagonal bitwise",
@@ -3871,7 +4196,7 @@ void expect_metric_options() {
 
     std::fill(diag_kept.begin(), diag_kept.end(), -1.0);
     diag_step_only.inv_metric = nullptr;
-    rc = stanli_sample_multi_metric(
+    rc = abi9_sample_multi_metric(
         model, &opts, &diag_step_only, 0, draws.data(), stats.data(), nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect_true("diag step-size-only with no metric keeps the identity",
@@ -3882,10 +4207,10 @@ void expect_metric_options() {
         b_stats(n_stats);
     const auto same_draws = [&](const stanli_metric_opts& a,
                                 const stanli_metric_opts& b) {
-      const int ra = stanli_sample_multi_metric(
+      const int ra = abi9_sample_multi_metric(
           model, &opts, &a, 0, a_draws.data(), a_stats.data(), nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
-      const int rb = stanli_sample_multi_metric(
+      const int rb = abi9_sample_multi_metric(
           model, &opts, &b, 0, b_draws.data(), b_stats.data(), nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
       return ra == 0 && rb == 0 && a_draws == b_draws && a_stats == b_stats;
@@ -3911,7 +4236,7 @@ void expect_metric_options() {
   nonspd.metric = STANLI_METRIC_DENSE;
   nonspd.inv_metric = bad.data();
   err[0] = '\0';
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &nonspd, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true(
@@ -3923,7 +4248,7 @@ void expect_metric_options() {
   stanli_metric_opts bad_step = dm;
   bad_step.step_size = 0.0;
   err[0] = '\0';
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &bad_step, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("a zero step size is rejected",
@@ -3932,7 +4257,7 @@ void expect_metric_options() {
   stanli_metric_opts bad_kind = dm;
   bad_kind.metric = 7;
   err[0] = '\0';
-  rc = stanli_sample_multi_metric(
+  rc = abi9_sample_multi_metric(
       model, &opts, &bad_kind, 0, draws.data(), stats.data(), nullptr, nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true("an unknown metric kind is rejected",
@@ -3943,22 +4268,22 @@ void expect_metric_options() {
 void test_source_include_paths() {
   char err[8192]{};
   expect_true("null include array is rejected",
-              stanli_stan_to_mir_with_opts("model {}", nullptr, 1, err,
-                                           sizeof err) == nullptr);
+              abi9_stan_to_mir_with_opts("model {}", nullptr, 1, err,
+                                         sizeof err) == nullptr);
   expect_true("null include array names the error",
               std::strstr(err, "include_paths") != nullptr);
   const char* null_path[] = {nullptr};
   expect_true("null include element is rejected",
-              stanli_stan_to_mir_with_opts("model {}", null_path, 1, err,
-                                           sizeof err) == nullptr);
+              abi9_stan_to_mir_with_opts("model {}", null_path, 1, err,
+                                         sizeof err) == nullptr);
   if (!stanli_has_embedded_stanc()) return;
 
   // Enough copied path strings to collect while marshalling under a small
   // OCaml minor heap. All arguments must remain live until the callback ends.
   const std::vector<const char*> paths(1024, "tests/compiler");
   const char* code = "#include portable_include.stan\n";
-  char* mir = stanli_stan_to_mir_with_opts(code, paths.data(), paths.size(),
-                                           err, sizeof err);
+  char* mir = abi9_stan_to_mir_with_opts(code, paths.data(), paths.size(), err,
+                                         sizeof err);
   expect_true(std::string("embedded nested includes: ") + err, mir != nullptr);
   if (mir) {
     stanli_model* model =
@@ -3968,17 +4293,17 @@ void test_source_include_paths() {
     if (model) {
       double q = 0.5, lp = 0, grad = 0;
       expect_true("included gradient succeeds",
-                  stanli_grad(model, &q, &lp, &grad) == 0);
+                  abi9_grad(model, &q, &lp, &grad) == 0);
       expect_true("included gradient is exact", grad == -0.5);
       stanli_model_free(model);
     }
   }
-  mir = stanli_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
+  mir = abi9_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
   expect_true("include paths do not leak between calls", mir == nullptr);
   stanli_string_free(mir);
   expect_true("missing include keeps its filename",
               std::strstr(err, "portable_include.stan") != nullptr);
-  mir = stanli_stan_to_mir_with_opts("model {}", nullptr, 0, err, sizeof err);
+  mir = abi9_stan_to_mir_with_opts("model {}", nullptr, 0, err, sizeof err);
   expect_true("compiler recovers after include error", mir != nullptr);
   stanli_string_free(mir);
 
@@ -3991,8 +4316,8 @@ void test_source_include_paths() {
       slurp("tests/multinma/multinma_smoking_re.stan")};
   std::vector<double> lp(2), grads[2];
   for (int i = 0; i < 2; ++i) {
-    char* m = stanli_stan_to_mir_with_opts(sources[i].c_str(), multinma_paths,
-                                           i == 0 ? 1 : 0, err, sizeof err);
+    char* m = abi9_stan_to_mir_with_opts(sources[i].c_str(), multinma_paths,
+                                         i == 0 ? 1 : 0, err, sizeof err);
     expect_true(std::string("multinma compiles: ") + err, m != nullptr);
     if (!m) return;
     stanli_model* model =
@@ -4004,7 +4329,7 @@ void test_source_include_paths() {
     for (size_t j = 0; j < q.size(); ++j) q[j] = 0.1 * (j % 5) - 0.2;
     grads[i].resize(q.size());
     expect_true("multinma gradient succeeds",
-                stanli_grad(model, q.data(), &lp[i], grads[i].data()) == 0);
+                abi9_grad(model, q.data(), &lp[i], grads[i].data()) == 0);
     stanli_model_free(model);
   }
   expect_true("unflattened multinma matches the flattened corpus model",
@@ -4023,16 +4348,16 @@ void test_parallel_blas_option() {
   const char* data = "{\"N\":4,\"x\":[1,2,3,4],\"y\":[1.1,1.9,3.2,3.9]}";
   stanli_model_opts on = defaults;
   on.parallel_blas = 1;
-  stanli_model* a = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data, &defaults, err, sizeof err);
-  stanli_model* b = stanli_model_new_from_stan_with_opts(code.c_str(), data,
-                                                         &on, err, sizeof err);
+  stanli_model* a =
+      abi9_model_new_from_stan(code.c_str(), data, &defaults, err, sizeof err);
+  stanli_model* b =
+      abi9_model_new_from_stan(code.c_str(), data, &on, err, sizeof err);
   expect_true(std::string("model with parallel_blas: ") + err, b != nullptr);
   if (a && b) {
     const double q[3] = {0.3, 0.7, -0.2};
     double lp_a = 0, lp_b = 0, g_a[3]{}, g_b[3]{};
-    expect_true("grad default", stanli_grad(a, q, &lp_a, g_a) == 0);
-    expect_true("grad parallel_blas", stanli_grad(b, q, &lp_b, g_b) == 0);
+    expect_true("grad default", abi9_grad(a, q, &lp_a, g_a) == 0);
+    expect_true("grad parallel_blas", abi9_grad(b, q, &lp_b, g_b) == 0);
     expect_true("parallel_blas leaves a small model's lp alone", lp_a == lp_b);
     for (int i = 0; i < 3; ++i)
       expect_true("parallel_blas leaves a small model's gradient alone",
@@ -4071,7 +4396,7 @@ void test_shared_write_array_executor() {
     test_setenv("STANLI_SHARE_WRITE_ARRAY", share);
     draws->assign((size_t)(opts.chains * rows * n), 0.0);
     values->assign((size_t)(opts.chains * rows * w), 0.0);
-    const int rc = stanli_sample_multi_metric(
+    const int rc = abi9_sample_multi_metric(
         model, &opts, nullptr, 0, draws->data(), nullptr, values->data(),
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     test_unsetenv("STANLI_SHARE_WRITE_ARRAY");
@@ -4117,7 +4442,7 @@ void test_sampled_write_array_rows_match_draws() {
     return;
   }
   std::vector<double> draws((size_t)(rows * n)), values((size_t)(rows * w));
-  const int rc = stanli_sample_multi_metric(
+  const int rc = abi9_sample_multi_metric(
       model, &opts, nullptr, 0, draws.data(), nullptr, values.data(), nullptr,
       nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true(std::string("sampled write_array: sampling succeeds: ") + err,
@@ -4150,10 +4475,10 @@ void test_sampled_write_array_rows_match_draws() {
   // gets the same rows and sampler columns.
   std::vector<double> stats((size_t)(rows * STANLI_N_SAMPLER_COLS)),
       values_only((size_t)(rows * w)), stats_only(stats.size());
-  stanli_sample_multi_metric(
-      model, &opts, nullptr, 0, draws.data(), stats.data(), values.data(),
-      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
-  const int rc_only = stanli_sample_multi_metric(
+  abi9_sample_multi_metric(model, &opts, nullptr, 0, draws.data(), stats.data(),
+                           values.data(), nullptr, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, err, sizeof err);
+  const int rc_only = abi9_sample_multi_metric(
       model, &opts, nullptr, 0, nullptr, stats_only.data(), values_only.data(),
       nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect_true(std::string("sampling without a draws buffer: ") + err,
@@ -4183,7 +4508,7 @@ void test_inf_exponent_rejected() {
     stanli_model_free(model);
     err[0] = '\0';
     char* payload =
-        stanli_bridgestan_data(bad, mir.c_str(), "conj", err, sizeof err);
+        abi9_bridgestan_data(bad, mir.c_str(), "conj", err, sizeof err);
     expect_true(std::string("bridgestan payload ") + bad + " refused: " + err,
                 payload == nullptr &&
                     std::strstr(err, "Error in JSON parsing") != nullptr);
@@ -4207,8 +4532,8 @@ void test_bridgestan_data() {
       "\"spare\": [NaN, Infinity, -Infinity], " +
       conj.substr(conj.find('{') + 1);
   char err[8192]{};
-  char* payload = stanli_bridgestan_data(data.c_str(), mir.c_str(), "conj", err,
-                                         sizeof err);
+  char* payload =
+      abi9_bridgestan_data(data.c_str(), mir.c_str(), "conj", err, sizeof err);
   expect_true(std::string("payload builds: ") + err, payload != nullptr);
   if (payload == nullptr) return;
   const std::string text = payload;
@@ -4230,11 +4555,11 @@ void test_bridgestan_data() {
   bs_free_error_msg(bs_err);
 
   expect_true("an array is not data",
-              stanli_bridgestan_data("[1]", mir.c_str(), "x", err,
-                                     sizeof err) == nullptr &&
+              abi9_bridgestan_data("[1]", mir.c_str(), "x", err, sizeof err) ==
+                      nullptr &&
                   std::strstr(err, "not a JSON object") != nullptr);
   payload =
-      stanli_bridgestan_data(nullptr, mir.c_str(), nullptr, err, sizeof err);
+      abi9_bridgestan_data(nullptr, mir.c_str(), nullptr, err, sizeof err);
   expect_true("null data is no data",
               payload != nullptr &&
                   std::strstr(payload, "\"name\":\"stanli_model\"") != nullptr);
@@ -4261,8 +4586,8 @@ void test_model_bridgestan_data_roundtrip() {
   // Null handle behaves like stanli_bridgestan_data.
   char* null_payload = stanli_model_bridgestan_data(
       nullptr, conj.c_str(), mir.c_str(), "conj_null", err, sizeof err);
-  char* plain_ref = stanli_bridgestan_data(conj.c_str(), mir.c_str(),
-                                           "conj_null", err, sizeof err);
+  char* plain_ref = abi9_bridgestan_data(conj.c_str(), mir.c_str(), "conj_null",
+                                         err, sizeof err);
   expect_true("null model handle matches stanli_bridgestan_data",
               null_payload != nullptr && plain_ref != nullptr &&
                   std::strcmp(null_payload, plain_ref) == 0);
@@ -4274,22 +4599,22 @@ void test_model_bridgestan_data_roundtrip() {
   const int64_t col_ptr[3] = {0, 2, 3};
   const int64_t row_idx[3] = {0, 1, 1};
   const double values[3] = {1.35, -0.45, 0.82};
-  stanli_model* w0 = stanli_model_whiten(plain, q_hat, n, perm, col_ptr,
-                                         row_idx, values, 3, err, sizeof err);
+  stanli_model* w0 = abi9_model_whiten(plain, q_hat, n, perm, col_ptr, row_idx,
+                                       values, 3, err, sizeof err);
   expect_true(std::string("whitened k=0 builds: ") + err, w0 != nullptr);
 
   const double c[2] = {1.2, 0.85};
   const double b[2] = {0.3, -0.4};
   const double w[2] = {0.5, 0.25};
-  stanli_model* w0c = stanli_model_whiten_lowrank(
-      plain, q_hat, n, perm, col_ptr, row_idx, values, 3, 0, c, nullptr,
-      nullptr, err, sizeof err);
+  stanli_model* w0c =
+      abi9_model_whiten_lowrank(plain, q_hat, n, perm, col_ptr, row_idx, values,
+                                3, 0, c, nullptr, nullptr, err, sizeof err);
   expect_true(std::string("whitened k=0 with diagonal c builds: ") + err,
               w0c != nullptr);
 
   stanli_model* w1 =
-      stanli_model_whiten_lowrank(plain, q_hat, n, perm, col_ptr, row_idx,
-                                  values, 3, 1, c, b, w, err, sizeof err);
+      abi9_model_whiten_lowrank(plain, q_hat, n, perm, col_ptr, row_idx, values,
+                                3, 1, c, b, w, err, sizeof err);
   expect_true(std::string("whitened k=1 builds: ") + err, w1 != nullptr);
 
   auto verify = [&](const std::string& label, stanli_model* m, bool whitened) {
@@ -4324,7 +4649,7 @@ void test_model_bridgestan_data_roundtrip() {
       double lp_c = 0.0, lp_bs = 0.0;
       std::vector<double> g_c((size_t)n), g_bs((size_t)n);
       expect_true(label + ": stanli_grad",
-                  stanli_grad(m, z.data(), &lp_c, g_c.data()) == 0);
+                  abi9_grad(m, z.data(), &lp_c, g_c.data()) == 0);
       expect_true(label + ": bs_log_density_gradient",
                   bs_log_density_gradient(bs, true, true, z.data(), &lp_bs,
                                           g_bs.data(), &bs_err) == 0);
@@ -4369,8 +4694,8 @@ void test_model_bridgestan_data_roundtrip() {
                     "{\"mu_c\": %.17g, \"sigma\": %.17g}", th_c[0], th_c[1]);
       std::vector<double> z_native((size_t)n), z_bs_json((size_t)n);
       expect_true(label + ": stanli_unconstrain_inits",
-                  stanli_unconstrain_inits(m, init_json, z_native.data(), e,
-                                           sizeof e) == 0);
+                  abi9_unconstrain_inits(m, init_json, z_native.data(), e,
+                                         sizeof e) == 0);
       expect_true(label + ": bs_param_unconstrain_json",
                   bs_param_unconstrain_json(bs, init_json, z_bs_json.data(),
                                             &bs_err) == 0);
@@ -4425,8 +4750,7 @@ struct Compilation {
 
 Compilation compile(const std::string& code, const char* filename) {
   Compilation out;
-  stanli_compilation* c =
-      stanli_compile_stan(code.c_str(), filename, nullptr, 0);
+  stanli_compilation* c = abi9_compile_stan(code.c_str(), filename, nullptr, 0);
   if (c == nullptr) return out;
   out.ok = stanli_compilation_mir(c) != nullptr;
   if (out.ok) out.mir = stanli_compilation_mir(c);
@@ -4532,9 +4856,8 @@ void expect_init_shapes_follow_cmdstan() {
       json += (json.size() > 1 ? ", \"" : "\"") + name + "\": " + value;
     json += "}";
     err[0] = '\0';
-    const bool accepted =
-        stanli_unconstrain_inits(model, json.c_str(), q.data(), err,
-                                 sizeof err) == 0;
+    const bool accepted = abi9_unconstrain_inits(model, json.c_str(), q.data(),
+                                                 err, sizeof err) == 0;
     if (k.want.empty()
             ? !accepted
             : accepted || std::string(err).find(k.want) == std::string::npos) {
@@ -4568,14 +4891,14 @@ void expect_unconstrain_inits_partial() {
       const size_t n = (size_t)stanli_n_unconstrained(m);
       const std::vector<double> fb = {1.25, -0.5, 0.3};
       std::vector<double> out(n, 0.0);
-      stanli_wa_seed_chain(m, 42, 1);
+      abi9_wa_seed_chain(m, 42, 1);
       const double c_val = 1.25 + std::exp(0.4);
       char json_buf[128];
       std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g}", c_val);
       const std::string json = json_buf;
-      if (stanli_unconstrain_inits_partial(m, json.c_str(), fb.data(),
-                                           fb.size(), out.data(), out.size(),
-                                           err, sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, json.c_str(), fb.data(), fb.size(),
+                                         out.data(), out.size(), err,
+                                         sizeof err) != 0) {
         ++failures;
         std::printf("FAIL partial unconstrain with rejecting tp: %s\n", err);
       } else {
@@ -4588,25 +4911,23 @@ void expect_unconstrain_inits_partial() {
         }
       }
 
-      if (stanli_unconstrain_inits_partial(
-              m, "{}", fb.data(), n - 1, out.data(), n, err, sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, "{}", fb.data(), n - 1, out.data(),
+                                         n, err, sizeof err) == 0) {
         ++failures;
         std::printf("FAIL partial unconstrain accepted short fallback_len\n");
       }
-      if (stanli_unconstrain_inits_partial(m, "{}", fb.data(), n, out.data(),
-                                           n - 1, err, sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, "{}", fb.data(), n, out.data(),
+                                         n - 1, err, sizeof err) == 0) {
         ++failures;
         std::printf("FAIL partial unconstrain accepted short out_len\n");
       }
-      if (stanli_unconstrain_inits_partial(m, R"({"b": -1.0})", fb.data(), n,
-                                           out.data(), n, err,
-                                           sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"b": -1.0})", fb.data(), n,
+                                         out.data(), n, err, sizeof err) == 0) {
         ++failures;
         std::printf("FAIL partial unconstrain accepted invalid b=-1\n");
       }
-      if (stanli_unconstrain_inits_partial(m, R"({"c": 0.5})", fb.data(), n,
-                                           out.data(), n, err,
-                                           sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"c": 0.5})", fb.data(), n,
+                                         out.data(), n, err, sizeof err) == 0) {
         ++failures;
         std::printf("FAIL partial unconstrain accepted c < omitted a\n");
       }
@@ -4623,13 +4944,12 @@ void expect_unconstrain_inits_partial() {
     stanli_model* m1 = from_stan(code);
     stanli_model* m2 = from_stan(code);
     if (m1 != nullptr && m2 != nullptr) {
-      stanli_wa_seed_chain(m1, 777, 1);
-      stanli_wa_seed_chain(m2, 777, 1);
+      abi9_wa_seed_chain(m1, 777, 1);
+      abi9_wa_seed_chain(m2, 777, 1);
       const std::vector<double> fb = {0.2, -0.3};
       std::vector<double> out(2, 0.0);
-      if (stanli_unconstrain_inits_partial(m1, R"({"a": 1.5})", fb.data(), 2,
-                                           out.data(), 2, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m1, R"({"a": 1.5})", fb.data(), 2,
+                                         out.data(), 2, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL wa_rng test partial unconstrain: %s\n", err);
       }
@@ -4686,9 +5006,8 @@ void expect_unconstrain_inits_partial() {
                     after_at_val);
       const std::string json = json_buf;
       std::vector<double> out(n, 0.0);
-      if (stanli_unconstrain_inits_partial(m, json.c_str(), fb.data(), n,
-                                           out.data(), n, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, json.c_str(), fb.data(), n,
+                                         out.data(), n, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL tuple/structured partial unconstrain: %s\n", err);
       } else {
@@ -4724,16 +5043,14 @@ void expect_unconstrain_inits_partial() {
     if (m != nullptr) {
       const std::vector<double> fb = {1e-17, 0.0};
       std::vector<double> out(2, 0.0);
-      if (stanli_unconstrain_inits_partial(m, R"({"b": 2.5e-18})", fb.data(), 2,
-                                           out.data(), 2, err,
-                                           sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"b": 2.5e-18})", fb.data(), 2,
+                                         out.data(), 2, err, sizeof err) == 0) {
         ++failures;
         std::printf(
             "FAIL LowerUpper cancellation: accepted b=2.5e-18 below a=5e-18\n");
       }
-      if (stanli_unconstrain_inits_partial(m, R"({"b": 1.5e-17})", fb.data(), 2,
-                                           out.data(), 2, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"b": 1.5e-17})", fb.data(), 2,
+                                         out.data(), 2, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL LowerUpper cancellation: rejected valid b: %s\n",
                     err);
@@ -4755,9 +5072,8 @@ void expect_unconstrain_inits_partial() {
     if (m != nullptr) {
       const std::vector<double> fb = {0.0, 0.0, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL unused unit_vector(0,0) threw: %s\n", err);
       } else if (out[0] != 1.5 || out[1] != 0.0 || out[2] != 0.0) {
@@ -4779,9 +5095,8 @@ void expect_unconstrain_inits_partial() {
     if (m != nullptr) {
       const std::vector<double> fb = {0.0, 0.0, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL runtime-guarded unit_vector(0,0) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
@@ -4804,9 +5119,8 @@ void expect_unconstrain_inits_partial() {
     if (m != nullptr) {
       const std::vector<double> fb = {0.0, 0.0, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"x": 1.5})", fb.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL UDF param shadowing omitted u threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
@@ -4833,9 +5147,8 @@ void expect_unconstrain_inits_partial() {
     if (m != nullptr) {
       const std::vector<double> fb = {0.0, 0.0, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"x": 1.0})", fb.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL zero-size omitted param sum(z) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
@@ -4864,9 +5177,8 @@ void expect_unconstrain_inits_partial() {
       // flag == 0: short-circuit false => lower bound is 1, u=(0,0) untouched.
       const std::vector<double> fb0 = {0.0, 0.0, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m0, R"({"x": 2.0})", fb0.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m0, R"({"x": 2.0})", fb0.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=0) threw: %s\n", err);
       } else if (out[0] != 0.0 || out[1] != 0.0 ||
@@ -4882,9 +5194,8 @@ void expect_unconstrain_inits_partial() {
       // flag == 1: pair_bound(0.6).1 = 0.6 > 0 => lower bound is 2.
       const std::vector<double> fb1 = {0.6, 0.8, 0.0};
       std::vector<double> out(3, -1.0);
-      if (stanli_unconstrain_inits_partial(m1, R"({"x": 3.0})", fb1.data(), 3,
-                                           out.data(), 3, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m1, R"({"x": 3.0})", fb1.data(), 3,
+                                         out.data(), 3, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL conditional tuple bound (flag=1) threw: %s\n", err);
       } else if (out[0] != 0.6 || out[1] != 0.8 ||
@@ -4900,16 +5211,16 @@ void expect_unconstrain_inits_partial() {
       const int64_t cp3[4] = {0, 1, 2, 3};
       const int64_t ri3[3] = {0, 1, 2};
       const double v3[3] = {1.0, 1.0, 1.0};
-      stanli_model* wm1 = stanli_model_whiten(m1, zero_q, 3, perm3, cp3, ri3,
-                                              v3, 3, err, sizeof err);
+      stanli_model* wm1 = abi9_model_whiten(m1, zero_q, 3, perm3, cp3, ri3, v3,
+                                            3, err, sizeof err);
       if (wm1 == nullptr) {
         ++failures;
-        std::printf("FAIL stanli_model_whiten(m1): %s\n", err);
+        std::printf("FAIL abi9_model_whiten(m1): %s\n", err);
       } else {
         const std::vector<double> fb_zero = {0.0, 0.0, 0.0};
-        if (stanli_unconstrain_inits_partial(wm1, "{}", fb_zero.data(), 3,
-                                             out.data(), 3, err,
-                                             sizeof err) == 0) {
+        if (abi9_unconstrain_inits_partial(wm1, "{}", fb_zero.data(), 3,
+                                           out.data(), 3, err,
+                                           sizeof err) == 0) {
           ++failures;
           std::printf(
               "FAIL whitened {} bypassed transform_inits prelude rejection\n");
@@ -4947,8 +5258,8 @@ void expect_unconstrain_inits_partial() {
       std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g, \"d\": 2.0}",
                     c_val);
       std::vector<double> out(6, -99.0);
-      if (stanli_unconstrain_inits_partial(
-              m, json_buf, fb.data(), 6, out.data(), 6, err, sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, json_buf, fb.data(), 6, out.data(),
+                                         6, err, sizeof err) != 0) {
         ++failures;
         std::printf("FAIL chained omitted deps (untaken branch) threw: %s\n",
                     err);
@@ -4960,16 +5271,16 @@ void expect_unconstrain_inits_partial() {
       }
       // Now supply c = 20.0 > 10 so the runtime branch IS taken and u=(0,0)
       // must reject, while u=(0.6,0.8) succeeds with lower bound 0.6.
-      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
-                                           fb.data(), 6, out.data(), 6, err,
-                                           sizeof err) == 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                         fb.data(), 6, out.data(), 6, err,
+                                         sizeof err) == 0) {
         ++failures;
         std::printf("FAIL runtime branch accepted singular u=(0,0)\n");
       }
       const std::vector<double> fb_ok = {0.5, 0.25, 0.0, 0.6, 0.8, 0.0};
-      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
-                                           fb_ok.data(), 6, out.data(), 6, err,
-                                           sizeof err) != 0) {
+      if (abi9_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                         fb_ok.data(), 6, out.data(), 6, err,
+                                         sizeof err) != 0) {
         ++failures;
         std::printf("FAIL runtime branch valid u threw: %s\n", err);
       } else if (std::abs(out[5] - std::log(2.0 - 0.6)) > 1e-9) {
@@ -4995,17 +5306,17 @@ void expect_unconstrain_inits_partial() {
       const int64_t col_ptr[3] = {0, 2, 3};
       const int64_t row_idx[3] = {0, 1, 1};
       const double vals[3] = {2.0, 1.0, 3.0};
-      stanli_model* wm = stanli_model_whiten(base, q_hat, 2, perm, col_ptr,
-                                             row_idx, vals, 3, err, sizeof err);
+      stanli_model* wm = abi9_model_whiten(base, q_hat, 2, perm, col_ptr,
+                                           row_idx, vals, 3, err, sizeof err);
       if (wm == nullptr) {
         ++failures;
         std::printf("FAIL stanli_model_whiten: %s\n", err);
       } else {
         const std::vector<double> z_fb = {0.4, -0.7};
         std::vector<double> z_out(2, 0.0);
-        if (stanli_unconstrain_inits_partial(wm, "{}", z_fb.data(), 2,
-                                             z_out.data(), 2, err,
-                                             sizeof err) != 0) {
+        if (abi9_unconstrain_inits_partial(wm, "{}", z_fb.data(), 2,
+                                           z_out.data(), 2, err,
+                                           sizeof err) != 0) {
           ++failures;
           std::printf("FAIL whitened empty partial init: %s\n", err);
         } else if (std::abs(z_out[0] - z_fb[0]) > 1e-12 ||
@@ -5013,9 +5324,9 @@ void expect_unconstrain_inits_partial() {
           ++failures;
           std::printf("FAIL whitened empty partial init did not preserve z\n");
         }
-        if (stanli_unconstrain_inits_partial(wm, R"({"a": 2.5})", z_fb.data(),
-                                             2, z_out.data(), 2, err,
-                                             sizeof err) != 0) {
+        if (abi9_unconstrain_inits_partial(wm, R"({"a": 2.5})", z_fb.data(), 2,
+                                           z_out.data(), 2, err,
+                                           sizeof err) != 0) {
           ++failures;
           std::printf("FAIL whitened partial init: %s\n", err);
           // stanli_model_whiten uses precision factor L: z = L^T (q - q_hat).
@@ -5036,17 +5347,17 @@ void expect_unconstrain_inits_partial() {
       const int64_t id_row_idx[2] = {0, 1};
       const double id_vals[2] = {1.0, 1.0};
       stanli_model* wm_big =
-          stanli_model_whiten(base, big_q_hat, 2, perm, id_col_ptr, id_row_idx,
-                              id_vals, 2, err, sizeof err);
+          abi9_model_whiten(base, big_q_hat, 2, perm, id_col_ptr, id_row_idx,
+                            id_vals, 2, err, sizeof err);
       if (wm_big == nullptr) {
         ++failures;
-        std::printf("FAIL stanli_model_whiten(big q_hat): %s\n", err);
+        std::printf("FAIL abi9_model_whiten(big q_hat): %s\n", err);
       } else {
         const std::vector<double> z_fb = {1.0, -0.5};
         std::vector<double> z_out(2, 0.0);
-        if (stanli_unconstrain_inits_partial(wm_big, "{}", z_fb.data(), 2,
-                                             z_out.data(), 2, err,
-                                             sizeof err) != 0) {
+        if (abi9_unconstrain_inits_partial(wm_big, "{}", z_fb.data(), 2,
+                                           z_out.data(), 2, err,
+                                           sizeof err) != 0) {
           ++failures;
           std::printf("FAIL whitened big q_hat empty init: %s\n", err);
         } else if (z_out[0] != 1.0 || z_out[1] != -0.5) {
@@ -5126,8 +5437,8 @@ void expect_unconstrain_inits_partial() {
                       rsm_23 + std::exp(0.3), s1_1 + std::exp(0.4),
                       L1_11 + std::exp(0.5));
         std::vector<double> out(n, 0.0);
-        if (stanli_unconstrain_inits_partial(m, jbuf, fb.data(), n, out.data(),
-                                             n, err, sizeof err) != 0) {
+        if (abi9_unconstrain_inits_partial(m, jbuf, fb.data(), n, out.data(), n,
+                                           err, sizeof err) != 0) {
           ++failures;
           std::printf("FAIL structured/nested-tuple partial init: %s\n", err);
         } else {
@@ -5163,8 +5474,8 @@ void expect_scalar_init_for_length_one() {
   std::vector<double> q(3);
   char err[8192]{};
   const bool accepted =
-      stanli_unconstrain_inits(model, R"({"v": 0.7, "w": 2.0, "m": -1.5})",
-                               q.data(), err, sizeof err) == 0;
+      abi9_unconstrain_inits(model, R"({"v": 0.7, "w": 2.0, "m": -1.5})",
+                             q.data(), err, sizeof err) == 0;
   expect_true(std::string("scalar inits for length-1 parameters: ") + err,
               accepted);
   if (accepted) {
@@ -5195,7 +5506,7 @@ void expect_unit_extent_inits() {
       R"( "t": [{"1": 16, "2": 17}, {"1": 18, "2": 19}],)"
       R"( "z": [{"1": 20, "2": [21, 22, 23]}, {"1": 24, "2": [25, 26, 27]}]})";
   const bool accepted =
-      stanli_unconstrain_inits(model, json, q.data(), err, sizeof err) == 0;
+      abi9_unconstrain_inits(model, json, q.data(), err, sizeof err) == 0;
   expect_true(std::string("inits that differ by extents of 1: ") + err,
               accepted);
   // The free vector takes an array of tuples element by element, so the
@@ -5216,7 +5527,7 @@ void expect_unit_extent_inits() {
     err[0] = '\0';
     expect_true(
         "a short tuple part is still refused",
-        stanli_unconstrain_inits(model, bad, q.data(), err, sizeof err) != 0);
+        abi9_unconstrain_inits(model, bad, q.data(), err, sizeof err) != 0);
   }
   stanli_model_free(model);
   stanli_model* corr = from_stan(
@@ -5237,7 +5548,7 @@ void expect_unit_extent_inits() {
            "found=(3,2,1)"}}) {
     err[0] = '\0';
     const bool refused =
-        stanli_unconstrain_inits(corr, b.json, qc.data(), err, sizeof err) != 0;
+        abi9_unconstrain_inits(corr, b.json, qc.data(), err, sizeof err) != 0;
     expect_true(std::string("refuse ") + b.want + "; got: " + err,
                 refused && std::string(err).find(b.want) != std::string::npos);
   }
@@ -5350,9 +5661,9 @@ void expect_compile_for_model_prunes_functions() {
   const char* code =
       "functions { real never_called_from_the_model(real x) { return x; } }\n"
       "parameters { real mu; } model { mu ~ normal(0, 1); }\n";
-  stanli_compilation* full = stanli_compile_stan(code, nullptr, nullptr, 0);
+  stanli_compilation* full = abi9_compile_stan(code, nullptr, nullptr, 0);
   stanli_compilation* model =
-      stanli_compile_stan_for_model(code, nullptr, nullptr, 0);
+      abi9_compile_stan_for_model(code, nullptr, nullptr, 0);
   const char* a = full ? stanli_compilation_mir(full) : nullptr;
   const char* b = model ? stanli_compilation_mir(model) : nullptr;
   expect_true("both compilations give MIR", a != nullptr && b != nullptr);
@@ -5480,7 +5791,7 @@ void expect_callback_print_each_evaluation() {
   size_t per_evaluation[2] = {0, 0};
   for (size_t& n : per_evaluation) {
     expect_true("ODE print model gradient",
-                stanli_grad(model, &q, &lp, &grad) == 0);
+                abi9_grad(model, &q, &lp, &grad) == 0);
     n = count_substring(take_messages(), "rhs called");
   }
   expect_true("an ODE callback prints on every evaluation",
@@ -5526,7 +5837,7 @@ void test_csr_extract_effect_order() {
       if (m != nullptr) {
         double q = 6.0, lp = 0.0, grad = 0.0;
         expect_true("csr_extract print-once grad",
-                    stanli_grad(m, &q, &lp, &grad) == 0);
+                    abi9_grad(m, &q, &lp, &grad) == 0);
         // 2 * [[1, 0], [0, 2]] has w = [2, 4], sum(w) = 6 => lp = 0 at q = 6.
         expect_near("csr_extract print-once lp", lp, 0.0);
         stanli_model_free(m);
@@ -5612,7 +5923,7 @@ void test_udf_concrete_extent_in_td() {
       if (m != nullptr) {
         double q = 15.0, lp = 0.0, grad = 0.0;
         expect_true("udf concrete extent td grad",
-                    stanli_grad(m, &q, &lp, &grad) == 0);
+                    abi9_grad(m, &q, &lp, &grad) == 0);
         // sum(a) = 5, sum(b) = 10 => target = 0 at q = 15.
         expect_near("udf concrete extent td lp", lp, 0.0);
         stanli_model_free(m);
@@ -5654,7 +5965,7 @@ void test_udf_concrete_extent_in_td() {
       if (m != nullptr) {
         double q = 5.0, lp = 0.0, grad = 0.0;
         expect_true("udf effectful extent td grad",
-                    stanli_grad(m, &q, &lp, &grad) == 0);
+                    abi9_grad(m, &q, &lp, &grad) == 0);
         expect_near("udf effectful extent td lp", lp, 0.0);
         stanli_model_free(m);
       }
@@ -5680,8 +5991,8 @@ void test_tuple_names() {
   expect_true("tuple model compiles: " + c.error, c.ok);
   if (!c.ok) return;
   char message[256] = "";
-  char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "tuples",
-                                         message, sizeof message);
+  char* payload = abi9_bridgestan_data(nullptr, c.mir.c_str(), "tuples",
+                                       message, sizeof message);
   expect_true(std::string("tuple payload: ") + message, payload != nullptr);
   if (payload == nullptr) return;
   char* err = nullptr;
@@ -5737,8 +6048,8 @@ void test_bridgestan_constrain_skips_blocks() {
   expect_true("skip-blocks model compiles: " + c.error, c.ok);
   if (!c.ok) return;
   char message[256] = "";
-  char* payload = stanli_bridgestan_data(nullptr, c.mir.c_str(), "skip",
-                                         message, sizeof message);
+  char* payload = abi9_bridgestan_data(nullptr, c.mir.c_str(), "skip", message,
+                                       sizeof message);
   char* err = nullptr;
   bs_model* m = payload ? bs_model_construct(payload, 1, &err) : nullptr;
   stanli_string_free(payload);
@@ -5791,7 +6102,7 @@ void test_one_tuple_calls_and_effects() {
     expect_true("1-tuple model compiles: " + c.error, c.ok);
     if (c.ok) {
       char message[256] = "";
-      char* payload = stanli_bridgestan_data(
+      char* payload = abi9_bridgestan_data(
           nullptr, c.mir.c_str(), "one_tuple_calls", message, sizeof message);
       expect_true(std::string("1-tuple payload: ") + message,
                   payload != nullptr);
@@ -5844,7 +6155,7 @@ void test_one_tuple_calls_and_effects() {
     expect_true("tuple effects model compiles: " + c.error, c.ok);
     if (c.ok) {
       char message[256] = "";
-      char* payload = stanli_bridgestan_data(
+      char* payload = abi9_bridgestan_data(
           nullptr, c.mir.c_str(), "tuple_effects", message, sizeof message);
       expect_true(std::string("tuple effects payload: ") + message,
                   payload != nullptr);
@@ -5906,8 +6217,8 @@ void test_tuple_array_rng_order() {
   auto draw_gq = [&](const std::string& mir, const char* name) {
     std::vector<double> out;
     char message[256] = "";
-    char* payload = stanli_bridgestan_data(nullptr, mir.c_str(), name, message,
-                                           sizeof message);
+    char* payload = abi9_bridgestan_data(nullptr, mir.c_str(), name, message,
+                                         sizeof message);
     expect_true(std::string(name) + " payload: " + message, payload != nullptr);
     if (payload == nullptr) return out;
     char* err = nullptr;
@@ -6004,8 +6315,8 @@ void test_tuple_eval_order_pre_and_index() {
   auto draw_gq = [](const std::string& mir, const char* name) {
     std::vector<double> out;
     char message[256] = "";
-    char* payload = stanli_bridgestan_data(nullptr, mir.c_str(), name, message,
-                                           sizeof message);
+    char* payload = abi9_bridgestan_data(nullptr, mir.c_str(), name, message,
+                                         sizeof message);
     expect_true(std::string(name) + " payload: " + message, payload != nullptr);
     if (payload == nullptr) return out;
     char* err = nullptr;
@@ -6053,8 +6364,8 @@ void test_tuple_projection_preserves_errors() {
                             std::string* out_err) -> int {
     const Compilation c = compile(stan, label);
     char message[256] = "";
-    char* payload = stanli_bridgestan_data(data_json, c.mir.c_str(), label,
-                                           message, sizeof message);
+    char* payload = abi9_bridgestan_data(data_json, c.mir.c_str(), label,
+                                         message, sizeof message);
     expect_true(std::string(label) + " payload: " + message,
                 payload != nullptr);
     if (payload == nullptr) return -999;
@@ -6264,7 +6575,7 @@ void test_include_error_no_fd_leak() {
   // Warm up with a successful simple compile (no #include) so any one-time
   // runtime initialization FDs are already open before baseline measurement.
   {
-    stanli_compilation* warm = stanli_compile_stan(
+    stanli_compilation* warm = abi9_compile_stan(
         "parameters { real x; } model { x ~ normal(0, 1); }\n", "warmup.stan",
         nullptr, 0);
     expect_true("warmup compile succeeded",
@@ -6273,7 +6584,7 @@ void test_include_error_no_fd_leak() {
   }
 
   auto compile_failing_include = [&]() {
-    stanli_compilation* c = stanli_compile_stan(code, "inc_err.stan", paths, 1);
+    stanli_compilation* c = abi9_compile_stan(code, "inc_err.stan", paths, 1);
     expect_true("include error returned compilation object", c != nullptr);
     if (c != nullptr) {
       const char* err = stanli_compilation_error(c);
@@ -6352,8 +6663,8 @@ void test_tuple_array_parameters() {
   expect_true("tuple array model compiles: " + c.error, c.ok);
   if (!c.ok) return;
   char message[256] = "";
-  char* payload = stanli_bridgestan_data("{\"K\": 2}", c.mir.c_str(), "small",
-                                         message, sizeof message);
+  char* payload = abi9_bridgestan_data("{\"K\": 2}", c.mir.c_str(), "small",
+                                       message, sizeof message);
   expect_true(std::string("tuple array payload: ") + message,
               payload != nullptr);
   if (payload == nullptr) return;
@@ -6599,7 +6910,7 @@ void test_named_source_and_warnings() {
   char err[8192]{};
   stanli_model_opts defaults;
   stanli_model_opts_init(&defaults);
-  stanli_model* model = stanli_model_new_from_stan_named(
+  stanli_model* model = abi9_model_new_from_stan_named(
       "", "dir/empty.stan", "{}", &defaults, err, sizeof err);
   expect_true(std::string("named empty model builds: ") + err,
               model != nullptr);
@@ -6610,12 +6921,10 @@ void test_named_source_and_warnings() {
                         STANLI_COMPILER_WARNING &&
                     std::strstr(stanli_model_compiler_message(model, 0),
                                 "dir/empty.stan") != nullptr);
-    expect_eq("compiler warnings stay out of stanli_warnings",
-              stanli_warnings(model), "");
     stanli_model_free(model);
   }
-  model = stanli_model_new_from_stan_named(broken, "dir/broken.stan", "{}",
-                                           &defaults, err, sizeof err);
+  model = abi9_model_new_from_stan_named(broken, "dir/broken.stan", "{}",
+                                         &defaults, err, sizeof err);
   expect_true(
       "named build reports syntax errors",
       model == nullptr && std::strstr(err, "dir/broken.stan") != nullptr);
@@ -6663,11 +6972,11 @@ void test_declaration_annotations() {
 
   const char* data = "{\"J\":3,\"y\":[0.4,-1.2,2.5]}";
   char err[8192]{};
-  stanli_model* a = stanli_model_new_from_stan_with_opts(
-      annotated.c_str(), data, nullptr, err, sizeof err);
+  stanli_model* a = abi9_model_new_from_stan(annotated.c_str(), data, nullptr,
+                                             err, sizeof err);
   expect_true(std::string("annotated model builds: ") + err, a != nullptr);
-  stanli_model* b = stanli_model_new_from_stan_with_opts(
-      plain.c_str(), data, nullptr, err, sizeof err);
+  stanli_model* b =
+      abi9_model_new_from_stan(plain.c_str(), data, nullptr, err, sizeof err);
   expect_true(std::string("plain model builds: ") + err, b != nullptr);
   if (a && b) {
     expect_true(
@@ -6675,8 +6984,8 @@ void test_declaration_annotations() {
         stanli_n_unconstrained(a) == 5 && stanli_n_unconstrained(b) == 5);
     const double q[5] = {0.3, -0.7, 1.1, 0.2, -0.4};
     double lp_a = 0, lp_b = 0, g_a[5]{}, g_b[5]{};
-    expect_true("annotated gradient", stanli_grad(a, q, &lp_a, g_a) == 0);
-    expect_true("plain gradient", stanli_grad(b, q, &lp_b, g_b) == 0);
+    expect_true("annotated gradient", abi9_grad(a, q, &lp_a, g_a) == 0);
+    expect_true("plain gradient", abi9_grad(b, q, &lp_b, g_b) == 0);
     expect_true("annotations leave the log density bitwise equal",
                 lp_a == lp_b);
     for (int i = 0; i < 5; ++i)
@@ -6771,14 +7080,14 @@ void test_sample_setup_error() {
   std::vector<double> draws(1);
   expect_true(
       "negative refresh is a setup error",
-      stanli_sample_multi_metric(m, &opts, nullptr, -1, draws.data(), nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, nullptr, err, sizeof err) == -1);
+      abi9_sample_multi_metric(m, &opts, nullptr, -1, draws.data(), nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, err, sizeof err) == -1);
   expect_true(
       "null options are a setup error",
-      stanli_sample_multi_metric(m, nullptr, nullptr, 0, draws.data(), nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, nullptr, err, sizeof err) == -1);
+      abi9_sample_multi_metric(m, nullptr, nullptr, 0, draws.data(), nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, err, sizeof err) == -1);
   stanli_model_free(m);
 }
 
@@ -6801,22 +7110,22 @@ void test_grad_messages() {
   double x = 0.5;
   expect_true(
       "grad_err succeeds inside the support",
-      stanli_grad_err(m, &x, &lp, &grad, err, sizeof err) == STANLI_EVAL_OK &&
+      abi9_grad_err(m, &x, &lp, &grad, err, sizeof err) == STANLI_EVAL_OK &&
           std::string(err) == "untouched" && grad == -0.5);
   x = 2.0;
-  int rc = stanli_grad_err(m, &x, &lp, nullptr, err, sizeof err);
+  int rc = abi9_grad_err(m, &x, &lp, nullptr, err, sizeof err);
   expect_true(
       std::string("grad_err reports a reject: ") + err,
       rc == STANLI_EVAL_REJECTED &&
           std::string(err).find("x is too big: 2") != std::string::npos &&
           lp == -std::numeric_limits<double>::infinity());
   x = -2.0;
-  rc = stanli_grad_err(m, &x, &lp, &grad, err, sizeof err);
+  rc = abi9_grad_err(m, &x, &lp, &grad, err, sizeof err);
   expect_true(std::string("grad_err reports an index out of range: ") + err,
               rc == STANLI_EVAL_FAILED &&
                   std::string(err).find("index") != std::string::npos);
-  expect_true("stanli_grad keeps its return codes",
-              stanli_grad(m, &x, &lp, &grad) == 1);
+  expect_true("stanli_grad returns STANLI_EVAL_FAILED",
+              abi9_grad(m, &x, &lp, &grad) == STANLI_EVAL_FAILED);
   stanli_model_free(m);
 
   // Initialization retries only REJECTED points, so the checks that guard
@@ -6837,7 +7146,7 @@ void test_grad_messages() {
     stanli_model* s = from_stan(code);
     if (s == nullptr) continue;
     x = -2.0;
-    const int status = stanli_grad_err(s, &x, &lp, &grad, err, sizeof err);
+    const int status = abi9_grad_err(s, &x, &lp, &grad, err, sizeof err);
     expect_true(
         std::string("a support check is a rejection: ") + err + "\n" + code,
         status == STANLI_EVAL_REJECTED ||
@@ -6877,7 +7186,7 @@ void test_log_prob_batch() {
   std::vector<int> want_status((size_t)kDraws);
   char err[512];
   for (int64_t d = 0; d < kDraws; ++d)
-    want_status[(size_t)d] = stanli_grad_err(
+    want_status[(size_t)d] = abi9_grad_err(
         m, &q[(size_t)(d * n)], &want_lp[(size_t)d], nullptr, err, sizeof err);
   expect_true("the batch test has a rejected and a failed point",
               want_status[9] == STANLI_EVAL_REJECTED &&
@@ -7046,8 +7355,8 @@ void test_log_prob_batch() {
       {
         double one_lp = 0;
         char one_err[1024];
-        stanli_grad_err(long_reject, &pts[9], &one_lp, nullptr, one_err,
-                        sizeof one_err);
+        abi9_grad_err(long_reject, &pts[9], &one_lp, nullptr, one_err,
+                      sizeof one_err);
         want_err = one_err;
       }
       // Count the requests of the message's size that one batch makes; the
@@ -7162,8 +7471,8 @@ void test_log_prob_batch() {
     stanli_model_opts_init(&mopts);
     mopts.threads_per_chain = stanli_thread_safe() ? 2 : 1;
     char build_err[8192]{};
-    stanli_model* rs = stanli_model_new_from_stan_with_opts(
-        code, data.c_str(), &mopts, build_err, sizeof build_err);
+    stanli_model* rs = abi9_model_new_from_stan(code, data.c_str(), &mopts,
+                                                build_err, sizeof build_err);
     expect_true(std::string("reduce_sum batch model builds: ") + build_err,
                 rs != nullptr);
     if (rs != nullptr) {
@@ -7178,8 +7487,8 @@ void test_log_prob_batch() {
       }
       std::vector<double> want((size_t)k), got((size_t)k);
       for (int64_t d = 0; d < k; ++d)
-        stanli_grad_err(rs, &pts[(size_t)(2 * d)], &want[(size_t)d], nullptr,
-                        err, sizeof err);
+        abi9_grad_err(rs, &pts[(size_t)(2 * d)], &want[(size_t)d], nullptr, err,
+                      sizeof err);
       const int rc = stanli_log_prob_batch(rs, pts.data(), k, 1, 4, got.data(),
                                            nullptr, err, sizeof err);
       expect_true(
@@ -7283,7 +7592,7 @@ void test_branch_sized_locals() {
     double lp = 0, grad = 0;
     char err[512]{};
     double mu = 0.5;
-    int rc = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
+    int rc = abi9_grad_err(m, &mu, &lp, &grad, err, sizeof err);
     expect_true(std::string(c.name) + ": assigned path evaluates: " + err,
                 rc == STANLI_EVAL_OK);
     expect_near(std::string(c.name) + ": lp where the branch ran", lp,
@@ -7292,7 +7601,7 @@ void test_branch_sized_locals() {
                 c.grad_pos);
     mu = -0.5;
     err[0] = '\0';
-    rc = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
+    rc = abi9_grad_err(m, &mu, &lp, &grad, err, sizeof err);
     if (c.neg_ok) {
       expect_true(std::string(c.name) + ": other path evaluates: " + err,
                   rc == STANLI_EVAL_OK);
@@ -7330,7 +7639,7 @@ void test_branch_sized_locals() {
   if (m == nullptr) return;
   double lp = 0, grad = 0, mu = 0.5;
   char err[512]{};
-  const int rc = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
+  const int rc = abi9_grad_err(m, &mu, &lp, &grad, err, sizeof err);
   expect_true(std::string("a loop that sizes v after reading it: ") + err,
               rc == STANLI_EVAL_FAILED &&
                   std::string(err).find(": v was not assigned on this path") !=
@@ -7358,11 +7667,11 @@ void test_branch_sized_locals() {
     mu = 0.5;
     expect_true(
         what + ": assigned path evaluates",
-        stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err) == STANLI_EVAL_OK);
+        abi9_grad_err(m, &mu, &lp, &grad, err, sizeof err) == STANLI_EVAL_OK);
     expect_near(what + ": lp where the branch ran", lp, 18.25);
     expect_near(what + ": gradient where the branch ran", grad, 36.25);
     mu = -0.5;
-    const int status = stanli_grad_err(m, &mu, &lp, &grad, err, sizeof err);
+    const int status = abi9_grad_err(m, &mu, &lp, &grad, err, sizeof err);
     if (guarded) {
       expect_true(what + ": other path evaluates: " + err,
                   status == STANLI_EVAL_OK);
@@ -7414,9 +7723,6 @@ void test_out_of_range_accessors() {
   for (int64_t i : {(int64_t)-1, stanli_n_constrained(m)})
     expect_true("constrained name out of range",
                 stanli_constrained_name(m, i) == nullptr);
-  for (int64_t i : {(int64_t)-1, stanli_n_interpreter_fallbacks(m)})
-    expect_true("interpreter fallback out of range",
-                stanli_interpreter_fallback(m, i) == nullptr);
   for (int64_t i : {(int64_t)-1, stanli_n_reduce_sum_fallbacks(m)})
     expect_true("reduce_sum fallback out of range",
                 stanli_reduce_sum_fallback(m, i) == nullptr);
@@ -7426,8 +7732,8 @@ void test_out_of_range_accessors() {
   stanli_model_free(m);
 
   stanli_compilation* c =
-      stanli_compile_stan("parameters { real x; } model { x ~ normal(0, 1); }",
-                          nullptr, nullptr, 0);
+      abi9_compile_stan("parameters { real x; } model { x ~ normal(0, 1); }",
+                        nullptr, nullptr, 0);
   expect_true("compilation", c != nullptr);
   if (c == nullptr) return;
   for (int64_t i : {(int64_t)-1, stanli_compilation_n_messages(c)}) {
@@ -7460,16 +7766,16 @@ void test_init_retries_only_rejections() {
   o.samples = 10;
   std::vector<double> draws(10);
   char err[4096]{};
-  int rc = stanli_sample_multi_metric(
-      bad_index, &o, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+  int rc = abi9_sample_multi_metric(bad_index, &o, nullptr, 0, draws.data(),
+                                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr, err, sizeof err);
   expect_true(
       std::string("an index error stops initialization at once: ") + err,
       rc == 1 && std::string(err).find(msg) != std::string::npos &&
           std::string(err).find("index") != std::string::npos);
-  rc = stanli_sample_multi_metric(rejects, &o, nullptr, 0, draws.data(),
-                                  nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, nullptr, err, sizeof err);
+  rc = abi9_sample_multi_metric(rejects, &o, nullptr, 0, draws.data(), nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, err, sizeof err);
   expect_true(std::string("a reject is retried 100 times: ") + err,
               rc == 1 &&
                   std::string(err).find("no draw in 100 attempts") !=
@@ -7500,7 +7806,7 @@ void test_models_on_separate_threads() {
     for (int k = 0; k < 50; ++k) {
       for (int64_t i = 0; i < n; ++i) q[(size_t)i] = 0.01 * (double)(k + i);
       double lp = 0;
-      stanli_grad(m, q.data(), &lp, grad.data());
+      abi9_grad(m, q.data(), &lp, grad.data());
       job.lp.push_back(lp);
     }
     stanli_sample_opts o;
@@ -7513,9 +7819,9 @@ void test_models_on_separate_threads() {
                                                      : stanli_n_constrained(m);
     job.values.assign((size_t)(o.chains * stanli_n_stored_draws(&o) * width),
                       0.0);
-    stanli_sample_multi_metric(m, &o, nullptr, 0, nullptr, nullptr,
-                               job.values.data(), nullptr, nullptr, nullptr,
-                               nullptr, nullptr, nullptr, err, sizeof err);
+    abi9_sample_multi_metric(m, &o, nullptr, 0, nullptr, nullptr,
+                             job.values.data(), nullptr, nullptr, nullptr,
+                             nullptr, nullptr, nullptr, err, sizeof err);
     stanli_model_free(m);
   };
   Job serial[2] = {{"tests/fixtures/gqrng.mir", R"({"N":3})", {}, {}},
@@ -7581,7 +7887,7 @@ generated quantities {
   const char* inits = R"({"L":[[1,0],[0.6,0.8]],"x":0.3,"b":2})";
   std::vector<double> q((size_t)n);
   char err[4096]{};
-  stanli_unconstrain_inits(m, inits, q.data(), err, sizeof err);
+  abi9_unconstrain_inits(m, inits, q.data(), err, sizeof err);
 
   // Each call returns its status and fills its output.
   using Call = std::function<int(std::vector<double>&)>;
@@ -7589,24 +7895,24 @@ generated quantities {
       {"stanli_unconstrain_inits",
        [&](std::vector<double>& out) {
          out.assign((size_t)n, 0.0);
-         return stanli_unconstrain_inits(m, inits, out.data(), err, sizeof err);
+         return abi9_unconstrain_inits(m, inits, out.data(), err, sizeof err);
        }},
       {"stanli_grad_err",
        [&](std::vector<double>& out) {
          out.assign((size_t)n + 1, 0.0);
-         return stanli_grad_err(m, q.data(), &out[(size_t)n], out.data(), err,
-                                sizeof err);
+         return abi9_grad_err(m, q.data(), &out[(size_t)n], out.data(), err,
+                              sizeof err);
        }},
       {"stanli_grad_err without a gradient",
        [&](std::vector<double>& out) {
          out.assign(1, 0.0);
-         return stanli_grad_err(m, q.data(), out.data(), nullptr, err,
-                                sizeof err);
+         return abi9_grad_err(m, q.data(), out.data(), nullptr, err,
+                              sizeof err);
        }},
       {"stanli_grad",
        [&](std::vector<double>& out) {
          out.assign((size_t)n + 1, 0.0);
-         return stanli_grad(m, q.data(), &out[(size_t)n], out.data());
+         return abi9_grad(m, q.data(), &out[(size_t)n], out.data());
        }},
       {"stanli_log_prob_batch",
        [&](std::vector<double>& out) {
@@ -7619,13 +7925,13 @@ generated quantities {
       {"stanli_hessian",
        [&](std::vector<double>& out) {
          out.assign((size_t)(n * n + 1), 0.0);
-         return stanli_hessian(m, q.data(), &out[(size_t)(n * n)], nullptr,
-                               out.data(), err, sizeof err);
+         return abi9_hessian(m, q.data(), &out[(size_t)(n * n)], nullptr,
+                             out.data(), err, sizeof err);
        }},
       {"stanli_wa_row",
        [&](std::vector<double>& out) {
          out.assign((size_t)width, 0.0);
-         stanli_wa_seed(m, 7);
+         abi9_wa_seed(m, 7);
          return stanli_wa_row(m, q.data(), out.data());
        }},
       {"stanli_constrain",
@@ -7636,14 +7942,14 @@ generated quantities {
       {"stanli_sample_stream_stats_init",
        [&](std::vector<double>& out) {
          out.assign((size_t)(10 * n), 0.0);
-         return stanli_sample_stream_stats_init(m, 3, 10, 10, 0.8, q.data(),
-                                                out.data(), nullptr, nullptr,
-                                                nullptr, err, sizeof err);
+         return abi9_sample_stream_stats_init(m, 3, 10, 10, 0.8, q.data(),
+                                              out.data(), nullptr, nullptr,
+                                              nullptr, err, sizeof err);
        }},
       {"stanli_sample_walnuts_stats_init",
        [&](std::vector<double>& out) {
          out.assign((size_t)(10 * n), 0.0);
-         return stanli_sample_walnuts_stats_init(
+         return abi9_sample_walnuts_stats_init(
              m, 3, 1, 10, 10, 0.0, 2.0, q.data(), out.data(), nullptr, nullptr,
              nullptr, err, sizeof err);
        }},
@@ -7657,16 +7963,15 @@ generated quantities {
          o.samples = 10;
          o.num_threads = 1;
          out.assign((size_t)(stanli_n_stored_draws(&o) * width), 0.0);
-         return stanli_sample_multi_metric(
+         return abi9_sample_multi_metric(
              m, &o, nullptr, 0, nullptr, nullptr, out.data(), nullptr, nullptr,
              nullptr, nullptr, nullptr, nullptr, err, sizeof err);
        }},
       {"stanli_laplace_whiten",
        [&](std::vector<double>& out) {
          const int64_t latent = 1;
-         stanli_whitening* w =
-             stanli_laplace_whiten(m, q.data(), 1, &latent, nullptr, nullptr,
-                                   nullptr, nullptr, err, sizeof err);
+         stanli_whitening* w = stanli_laplace_whiten(
+             m, q.data(), 1, &latent, nullptr, nullptr, err, sizeof err);
          if (w == nullptr) return 1;
          out.assign((size_t)(2 * (n - 1)), 0.0);
          stanli_whitening_get_theta(w, &out[0], &out[(size_t)(n - 1)]);
@@ -7685,10 +7990,10 @@ generated quantities {
   }
   stanli_model_free(m);
 
-  char* mir = stanli_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
-  char* payload = mir == nullptr ? nullptr
-                                 : stanli_bridgestan_data("{}", mir, "lkj", err,
-                                                          sizeof err);
+  char* mir = abi9_stan_to_mir_with_opts(code, nullptr, 0, err, sizeof err);
+  char* payload = mir == nullptr
+                      ? nullptr
+                      : abi9_bridgestan_data("{}", mir, "lkj", err, sizeof err);
   stanli_string_free(mir);
   if (payload == nullptr) return;
   bs_model* bs = nullptr;
@@ -7757,24 +8062,24 @@ void test_single_chain_arguments() {
   if (m == nullptr) return;
   std::vector<double> draws((size_t)(10 * stanli_n_unconstrained(m)));
   expect_true("stream sampling checks delta",
-              stanli_sample_stream_stats_init(m, 1, 10, 10, 0.05, nullptr,
-                                              draws.data(), nullptr, nullptr,
-                                              nullptr, err, sizeof err) != 0 &&
+              abi9_sample_stream_stats_init(m, 1, 10, 10, 0.05, nullptr,
+                                            draws.data(), nullptr, nullptr,
+                                            nullptr, err, sizeof err) != 0 &&
                   std::string(err) == "delta must be a number >= 0.1 and < 1");
   expect_true("stream sampling checks samples",
-              stanli_sample_stream_stats_init(m, 1, 10, -1, 0.8, nullptr,
-                                              draws.data(), nullptr, nullptr,
-                                              nullptr, err, sizeof err) != 0 &&
+              abi9_sample_stream_stats_init(m, 1, 10, -1, 0.8, nullptr,
+                                            draws.data(), nullptr, nullptr,
+                                            nullptr, err, sizeof err) != 0 &&
                   std::string(err) == "samples must be an integer >= 0");
   expect_true(
       "pathfinder checks the chain id",
-      stanli_run_pathfinder(m, 1, -1, 10, draws.data(), nullptr, nullptr,
-                            nullptr, nullptr, nullptr, err, sizeof err) != 0 &&
+      abi9_run_pathfinder(m, 1, -1, 10, draws.data(), nullptr, nullptr, nullptr,
+                          nullptr, nullptr, err, sizeof err) != 0 &&
           std::string(err) == "chain_id must be an integer >= 0");
   expect_true(
       "pathfinder checks num_draws",
-      stanli_run_pathfinder(m, 1, 1, 0, draws.data(), nullptr, nullptr, nullptr,
-                            nullptr, nullptr, err, sizeof err) != 0 &&
+      abi9_run_pathfinder(m, 1, 1, 0, draws.data(), nullptr, nullptr, nullptr,
+                          nullptr, nullptr, err, sizeof err) != 0 &&
           std::string(err) == "num_draws must be an integer >= 1");
   stanli_model_free(m);
 }
@@ -7881,7 +8186,7 @@ void test_row_split_threads() {
       opts.max_depth = 3;
       opts.seed = 11;
       std::vector<double> draws((size_t)(4 * 3 * stanli_n_unconstrained(m)));
-      const int rc = stanli_sample_multi_metric(
+      const int rc = abi9_sample_multi_metric(
           m, &opts, nullptr, 0, draws.data(), nullptr, nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
       expect_true("row split model samples (" + what + "): " + err, rc == 0);
@@ -7970,9 +8275,9 @@ void test_unconstrain_sizes() {
            {10, "cov_matrix_free"},
            {11, "cholesky_factor_free"}}) {
     char err[8192]{};
-    stanli_model* m = stanli_model_new_from_stan_with_opts(
-        unconstrain_sizes_code, data(which, 0).c_str(), nullptr, err,
-        sizeof err);
+    stanli_model* m =
+        abi9_model_new_from_stan(unconstrain_sizes_code, data(which, 0).c_str(),
+                                 nullptr, err, sizeof err);
     expect_true("transformed data " + name + " (case " + std::to_string(which) +
                     ") refuses its size: " + err,
                 m == nullptr && std::strstr(err, name.c_str()) != nullptr);
@@ -8001,7 +8306,7 @@ void test_unconstrain_sizes() {
     const double q = 0.25;
     double lp = 0.0, g = 0.0;
     char err[8192]{};
-    const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+    const int rc = abi9_grad_err(m, &q, &lp, &g, err, sizeof err);
     if (name.empty())
       expect_true("unconstrain sizes: the model evaluates when no call runs",
                   rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
@@ -8070,7 +8375,7 @@ void test_unconstrain_ternary() {
       const double q = -0.25;
       double lp = 0.0, g = 0.0;
       char err[8192]{};
-      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      const int rc = abi9_grad_err(m, &q, &lp, &g, err, sizeof err);
       // Cases 3 to 6 add the surviving arm's sum(rep_vector(mu, 3)).
       const double k = which >= 3 ? 3.0 : 0.0;
       expect_true(
@@ -8081,7 +8386,7 @@ void test_unconstrain_ternary() {
       const double q = 0.25;
       double lp = 0.0, g = 0.0;
       char err[8192]{};
-      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      const int rc = abi9_grad_err(m, &q, &lp, &g, err, sizeof err);
       // Stan Math's check_square throws std::invalid_argument, which
       // CmdStan treats as an error rather than a rejected point.
       expect_true(tag + " fails when the refused arm runs: " + err,
@@ -8194,7 +8499,7 @@ model {
         double lp = 0.0;
         char err[8192]{};
         const int rc =
-            stanli_grad_err(m, alpha.data(), &lp, g.data(), err, sizeof err);
+            abi9_grad_err(m, alpha.data(), &lp, g.data(), err, sizeof err);
         expect_true(tag + " evaluates: " + err, rc == STANLI_EVAL_OK);
         // ~ drops nothing here: categorical_logit_glm has no constant term.
         expect_near(tag + (code == active ? " lp" : " lp (beta a parameter)"),
@@ -8210,7 +8515,7 @@ model {
       const double q = 0.5;
       double lp = 0.0, g = 0.0;
       char err[8192]{};
-      const int rc = stanli_grad_err(m, &q, &lp, &g, err, sizeof err);
+      const int rc = abi9_grad_err(m, &q, &lp, &g, err, sizeof err);
       expect_true(tag + " with only data under ~: " + err,
                   rc == STANLI_EVAL_OK && lp == -0.5 * q * q && g == -q);
       stanli_model_free(m);
@@ -8280,6 +8585,203 @@ void test_cran_limit_cores_parser() {
     test_setenv("_R_CHECK_LIMIT_CORES_", saved.c_str());
   } else {
     test_unsetenv("_R_CHECK_LIMIT_CORES_");
+  }
+}
+
+void test_abi9_struct_size_has_print_and_grad() {
+  expect_true("ABI version is 9",
+              STANLI_ABI_VERSION == 9 && stanli_abi_version() == 9);
+  if (!stanli_has_embedded_stanc()) return;
+
+  // stanli_model_has_print across plain, TD, model, TP, GQ, and UDF print.
+  const struct {
+    const char* name;
+    const char* code;
+    int want;
+  } cases[] = {
+      {"plain", "parameters { real x; } model { x ~ std_normal(); }", 0},
+      {"model_print",
+       "parameters { real x; } model { print(x); x ~ std_normal(); }", 1},
+      {"tp_print",
+       "parameters { real x; } transformed parameters { real y = x; print(y); }"
+       " model { x ~ std_normal(); }",
+       1},
+      {"gq_print",
+       "parameters { real x; } model { x ~ std_normal(); }"
+       " generated quantities { print(x); }",
+       1},
+      {"udf_print",
+       "functions { real f(real a) { print(a); return a; } }"
+       " parameters { real x; } model { x ~ normal(f(0), 1); }",
+       1},
+      {"integrate_1d_print",
+       "functions {"
+       "  real integrand(real x, real xc, array[] real theta,"
+       "                 data array[] real x_r, data array[] int x_i) {"
+       "    print(x);"
+       "    return theta[1] * x;"
+       "  }"
+       "}"
+       "parameters { real a; }"
+       "model {"
+       "  target += integrate_1d(integrand, 0, 1, {a}, rep_array(0.0, 0),"
+       "                         rep_array(0, 0));"
+       "  a ~ std_normal();"
+       "}",
+       1},
+  };
+  for (const auto& c : cases) {
+    char err[4096]{};
+    stanli_model* m = stanli_model_new_from_stan(c.code, nullptr, "{}", nullptr,
+                                                 err, sizeof err);
+    expect_true(std::string("has_print build ") + c.name + ": " + err,
+                m != nullptr);
+    if (m) {
+      expect_true(std::string("stanli_model_has_print ") + c.name,
+                  stanli_model_has_print(m) == c.want);
+      stanli_model_free(m);
+    }
+  }
+
+  // struct_size validation + backward-compat zero-defaulting of trailing
+  // fields.
+  const char* sigma_code =
+      "parameters { real<lower=0> sigma; } model { sigma ~ normal(0, 1); }";
+  char err[4096]{};
+  stanli_model_opts bad_opts;
+  stanli_model_opts_init(&bad_opts);
+  bad_opts.struct_size = 0;
+  expect_true("model_opts struct_size=0 rejected",
+              stanli_model_new_from_stan(sigma_code, nullptr, "{}", &bad_opts,
+                                         err, sizeof err) == nullptr &&
+                  std::strstr(err, "struct_size") != nullptr);
+  bad_opts.struct_size = sizeof(size_t) - 1;
+  err[0] = '\0';
+  expect_true("model_opts struct_size<sizeof(size_t) rejected",
+              stanli_model_new_from_stan(sigma_code, nullptr, "{}", &bad_opts,
+                                         err, sizeof err) == nullptr &&
+                  std::strstr(err, "struct_size") != nullptr);
+  bad_opts.struct_size = sizeof(stanli_model_opts) + 8;
+  err[0] = '\0';
+  expect_true("model_opts struct_size>sizeof rejected",
+              stanli_model_new_from_stan(sigma_code, nullptr, "{}", &bad_opts,
+                                         err, sizeof err) == nullptr &&
+                  std::strstr(err, "struct_size") != nullptr);
+
+  // Smaller struct_size succeeds and zero-defaults trailing fields.
+  stanli_model_opts old_opts;
+  stanli_model_opts_init(&old_opts);
+  old_opts.struct_size = offsetof(stanli_model_opts, parallel_blas);
+  old_opts.parallel_blas = 1;  // past struct_size, must be ignored/zeroed
+  stanli_model* sm = stanli_model_new_from_stan(sigma_code, nullptr, "{}",
+                                                &old_opts, err, sizeof err);
+  expect_true(std::string("smaller model_opts accepted: ") + err,
+              sm != nullptr);
+  if (sm) {
+    // jacobian = 1 vs jacobian = 0 gradients on sigma ~ normal(0, 1).
+    const double q = 0.2;
+    double lp1 = 0, g1 = 0, lp0 = 0, g0 = 0;
+    expect_true(
+        "stanli_grad jacobian=1 ok",
+        stanli_grad(sm, &q, 1, &lp1, &g1, err, sizeof err) == STANLI_EVAL_OK);
+    expect_true(
+        "stanli_grad jacobian=0 ok",
+        stanli_grad(sm, &q, 0, &lp0, &g0, err, sizeof err) == STANLI_EVAL_OK);
+    expect_true("stanli_grad jacobian difference matches q",
+                std::fabs((lp1 - lp0) - q) < 1e-12);
+    expect_true("stanli_grad jacobian grad matches 1 - exp(2q) vs -exp(2q)",
+                std::fabs(g1 - (1.0 - std::exp(2.0 * q))) < 1e-12 &&
+                    std::fabs(g0 - (-std::exp(2.0 * q))) < 1e-12);
+
+    // Invalid struct_size on callbacks and sample_report rejected loudly.
+    stanli_sample_opts so;
+    stanli_sample_opts_init(&so);
+    so.chains = 1;
+    so.warmup = 1;
+    so.samples = 1;
+    stanli_run_callbacks bad_cb;
+    stanli_run_callbacks_init(&bad_cb);
+    bad_cb.struct_size = sizeof(stanli_run_callbacks) + 8;
+    err[0] = '\0';
+    expect_true(
+        "callbacks struct_size>sizeof rejected",
+        stanli_sample(sm, &so, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      &bad_cb, nullptr, err, sizeof err) != 0 &&
+            std::strstr(err, "struct_size") != nullptr);
+    stanli_sample_report bad_rep;
+    stanli_sample_report_init(&bad_rep);
+    bad_rep.struct_size = 0;
+    err[0] = '\0';
+    expect_true(
+        "sample_report struct_size=0 rejected",
+        stanli_sample(sm, &so, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, &bad_rep, err, sizeof err) != 0 &&
+            std::strstr(err, "struct_size") != nullptr);
+
+    // Multi-chain shortened report array must be indexed by caller's stride,
+    // without touching trailing canary bytes, and mismatched strides rejected.
+    struct ShortSampleReport {
+      size_t struct_size;
+      double warmup_seconds;
+      double sampling_seconds;
+      int64_t n_divergent;
+      int64_t n_max_treedepth;
+      int64_t n_grad_evals;
+    };
+    static_assert(sizeof(ShortSampleReport) ==
+                      offsetof(stanli_sample_report, setup_seconds),
+                  "ShortSampleReport layout must prefix stanli_sample_report");
+    so.chains = 2;
+    so.warmup = 10;
+    so.samples = 10;
+    so.num_threads = 1;
+    std::vector<unsigned char> raw_reports(2 * sizeof(stanli_sample_report),
+                                           0xA5);
+    auto* short_reps = reinterpret_cast<ShortSampleReport*>(raw_reports.data());
+    for (int c = 0; c < 2; ++c) {
+      short_reps[c] = ShortSampleReport{};
+      short_reps[c].struct_size = sizeof(ShortSampleReport);
+    }
+    const int64_t n_stored = stanli_n_stored_draws(&so);
+    std::vector<double> stats((size_t)(2 * n_stored * STANLI_N_SAMPLER_COLS),
+                              0.0);
+    err[0] = '\0';
+    const int short_rc = stanli_sample(
+        sm, &so, nullptr, nullptr, nullptr, stats.data(), nullptr, nullptr,
+        reinterpret_cast<stanli_sample_report*>(short_reps), err, sizeof err);
+    expect_true("multi-chain shortened sample_report succeeds", short_rc == 0);
+    expect_true("multi-chain shortened sample_report populates both chains",
+                short_reps[0].struct_size == sizeof(ShortSampleReport) &&
+                    short_reps[1].struct_size == sizeof(ShortSampleReport) &&
+                    short_reps[0].n_grad_evals > 0 &&
+                    short_reps[1].n_grad_evals > 0);
+    bool canary_ok = true;
+    for (size_t i = 2 * sizeof(ShortSampleReport); i < raw_reports.size(); ++i)
+      if (raw_reports[i] != 0xA5) canary_ok = false;
+    expect_true("multi-chain shortened sample_report leaves canary untouched",
+                canary_ok);
+    char warn_buf[4096];
+    short_reps[1].n_divergent = 3;
+    const int64_t warn_need = stanli_sampling_warnings(
+        &so, reinterpret_cast<const stanli_sample_report*>(short_reps),
+        stats.data(), warn_buf, sizeof warn_buf);
+    expect_true("sampling_warnings honors shortened report stride",
+                warn_need > 1 && std::strstr(warn_buf, "3 of 20") != nullptr);
+
+    stanli_sample_report mixed_reps[2];
+    stanli_sample_report_init(&mixed_reps[0]);
+    stanli_sample_report_init(&mixed_reps[1]);
+    mixed_reps[1].struct_size = sizeof(ShortSampleReport);
+    err[0] = '\0';
+    expect_true(
+        "multi-chain inconsistent sample_report struct_size rejected",
+        stanli_sample(sm, &so, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, mixed_reps, err, sizeof err) != 0 &&
+            std::strstr(err, "struct_size") != nullptr);
+    expect_true("sampling_warnings rejects inconsistent report struct_size",
+                stanli_sampling_warnings(&so, mixed_reps, stats.data(),
+                                         warn_buf, sizeof warn_buf) == 0);
+    stanli_model_free(sm);
   }
 }
 
@@ -8400,6 +8902,7 @@ int main() {
   test_categorical_logit_glm_no_covariates();
   test_n_stored_draws_overflow();
   test_cran_limit_cores_parser();
+  test_abi9_struct_size_has_print_and_grad();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;

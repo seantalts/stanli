@@ -8,25 +8,27 @@ stanli_runtime_info()
 }
 \value{
 A list with
-  * `available`: whether a runtime is loaded (`mode != "none"`).
-  * `mode`: `"builtin"` for the runtime compiled into the package,
-    `"external"` for a runtime library loaded from `path`, or `"none"`
-    when no runtime could be loaded.
-  * `path`: the library that was loaded, or `NA` for the built-in runtime.
-  * `build_id`: the runtime's build id (the string a BridgeStan client's
-    model payload must carry; see [bridgestan_data()]), or `NA`.
-  * `thread_safe`: whether the loaded runtime supports parallel threads,
-    or `NA` when no runtime could be loaded.
-  * `builtin_available`: whether this build of the package has a built-in
-    runtime.
-  * `note`: why a runtime file was not used, or `NA`.
+\itemize{
+\item \code{available}: whether a runtime is loaded (\code{mode != "none"}).
+\item \code{mode}: \code{"builtin"} for the runtime compiled into the package,
+\code{"external"} for a runtime library loaded from \code{path}, or \code{"none"}
+when no runtime could be loaded.
+\item \code{path}: the library that was loaded, or \code{NA} for the built-in runtime.
+\item \code{build_id}: the runtime's build id (the string a BridgeStan client's
+model payload must carry; see \code{\link[=bridgestan_data]{bridgestan_data()}}), or \code{NA}.
+\item \code{thread_safe}: whether the loaded runtime supports parallel threads,
+or \code{NA} when no runtime could be loaded.
+\item \code{builtin_available}: whether this build of the package has a built-in
+runtime.
+\item \code{note}: why a runtime file was not used, or \code{NA}.
+}
 }
 \description{
 The CRAN build of stanli compiles a runtime into the package, which needs
 nothing downloaded. On ARM64 and x86-64 its JIT compiler turns models into
 machine code; on other CPUs it runs them on stanli's portable interpreter.
-[stanli_install()] downloads the prebuilt runtime; when it is installed, or
-when `STANLI_RUNTIME` names a runtime file, a new R session loads that file
+\code{\link[=stanli_install]{stanli_install()}} downloads the prebuilt runtime; when it is installed, or
+when \code{STANLI_RUNTIME} names a runtime file, a new R session loads that file
 instead. Other builds have no built-in runtime and always load a file.
 }
 \details{

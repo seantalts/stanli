@@ -25,9 +25,9 @@ pathfinder_model(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+\item{seed}{Optional integer seed, or \code{NULL} (default) to draw one from
 R's RNG.}
 
 \item{num_paths}{Must be 1. Multi-path Pathfinder, which runs several
@@ -43,12 +43,12 @@ path.}
 
 \item{history_size, init_alpha, tol_obj, tol_rel_obj, tol_grad, tol_rel_grad, tol_param}{L-BFGS settings, as in CmdStan.}
 
-\item{calculate_lp}{Evaluate the log density at each draw. With `FALSE`,
-`lp__` is `NaN` except for the first `num_elbo_draws` draws, which Stan
+\item{calculate_lp}{Evaluate the log density at each draw. With \code{FALSE},
+\code{lp__} is \code{NaN} except for the first \code{num_elbo_draws} draws, which Stan
 has already evaluated.}
 
 \item{init}{Optional starting point on the unconstrained scale; see
-[unconstrain()].}
+\code{\link[=unconstrain]{unconstrain()}}.}
 
 \item{init_radius}{A random start is drawn uniform(-r, r).}
 
@@ -56,27 +56,27 @@ has already evaluated.}
 L-BFGS iterations. 0 prints nothing.}
 }
 \value{
-A `stanli_fit` with one chain of `draws` draws. Its `sampler`
-  element holds `lp__`, `lp_approx__`, and `path__`, which is 1 on every
-  draw.
+A \code{stanli_fit} with one chain of \code{draws} draws. Its \code{sampler}
+element holds \code{lp__}, \code{lp_approx__}, and \code{path__}, which is 1 on every
+draw.
 }
 \description{
 Follows an L-BFGS path towards the posterior mode, builds a normal
 approximation at each point along it, keeps the one with the highest
 evidence lower bound, and draws from that. This is Stan's own single-path
-Pathfinder, what CmdStan's `pathfinder` method runs with `num_paths = 1`.
+Pathfinder, what CmdStan's \code{pathfinder} method runs with \code{num_paths = 1}.
 }
 \details{
 Multi-path Pathfinder is held back because the multi-path
-  service of Stan 2.40, the version stanli is built on, reads past the end
-  of an array while it resamples. `num_paths` is kept as an argument so
-  that code written for it says what it means; any value but 1 is an
-  error. cmdstanr's default is four paths, so its default results are not
-  what this function returns.
+service of Stan 2.40, the version stanli is built on, reads past the end
+of an array while it resamples. \code{num_paths} is kept as an argument so
+that code written for it says what it means; any value but 1 is an
+error. cmdstanr's default is four paths, so its default results are not
+what this function returns.
 
-  A single path is one normal approximation, with no importance
-  resampling and no Pareto k diagnostic. It can be far from the posterior
-  and nothing in the fit says so: compare with [sample_model()] before
-  relying on it. `sample_model(pathfinder_init = )` uses the same
-  algorithm to start NUTS.
+A single path is one normal approximation, with no importance
+resampling and no Pareto k diagnostic. It can be far from the posterior
+and nothing in the fit says so: compare with \code{\link[=sample_model]{sample_model()}} before
+relying on it. \code{sample_model(pathfinder_init = )} uses the same
+algorithm to start NUTS.
 }

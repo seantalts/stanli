@@ -1,5 +1,5 @@
-# Slots of `array[2, 3] tuple(real, array[2] real) g` as stanli:::extract() holds
-# them: each slot is an array with the draw first.
+# Slots of `array[2, 3] tuple(real, array[2] real) g` as nest_tuple_slots()
+# holds them: each slot is an array with the draw first.
 tuple_slot_fixture <- function(ndraw = 4L) {
   names <- character(0)
   values <- list()
@@ -14,7 +14,7 @@ tuple_slot_fixture <- function(ndraw = 4L) {
   stats::setNames(values, names)
 }
 
-test_that("stanli:::extract() nests tuple slots whatever order they arrive in", {
+test_that("nest_tuple_slots() nests tuple slots whatever order they arrive in", {
   slots <- tuple_slot_fixture()
   ordered <- stanli:::nest_tuple_slots(slots)
   expect_identical(names(ordered), c("1", "2"))
@@ -28,7 +28,7 @@ test_that("stanli:::extract() nests tuple slots whatever order they arrive in", 
                      ordered)
 })
 
-test_that("inits and stanli:::extract() fold tuple slots into the same tree", {
+test_that("inits and nest_tuple_slots() fold tuple slots into the same tree", {
   slots <- tuple_slot_fixture(ndraw = 1L)
   # One draw: drop the draw dim to get the values of a constrained init.
   init <- lapply(slots, function(v) if (length(dim(v)) > 1L) v[1L, ] else v[[1L]])

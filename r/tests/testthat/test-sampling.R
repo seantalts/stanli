@@ -664,11 +664,6 @@ test_that("the interpreter switches refuse nothing that compiles", {
   expect_warning(m <- stanli_model(code = code), NA)
   expect_warning(es_model(), NA)
   want <- log_prob_grad(m, 0.3)
-  expect_warning(strict <- stanli_model(code = code, allow_interpreter = FALSE),
-                 NA)
-  expect_identical(log_prob_grad(strict, 0.3), want)
-  expect_error(stanli_model(code = code, allow_interpreter = NA),
-               "allow_interpreter")
   Sys.setenv(STANLI_NO_INTERPRETER = "1")
   on.exit(Sys.unsetenv("STANLI_NO_INTERPRETER"), add = TRUE)
   expect_warning(env <- stanli_model(code = code), NA)
@@ -1081,12 +1076,19 @@ test_that("tuple variables group under their base names", {
                      "w:2[2:1]", "w:2[2:2,1]", "w:2[2:2,2]"))
   expect_identical(cfit$summary("q")$variable, c("q:1", "q:2:1", "q:2:2"))
 
-  # stanli:::extract() gives a tuple as CmdStan's JSON shape, a list keyed "1", "2";
-  # an array of tuples puts its array dims after the draws, before each
-  # slot's own dims.
-  ex <- stanli:::extract(fit)
-  expect_identical(names(ex),
-                   c("mu", "tp", "q", "c", "g", "h", "w", "m", "lp__"))
+  # nest_tuple_slots() gives a tuple as CmdStan's JSON shape, a list keyed
+  # "1", "2"; an array of tuples puts its array dims after the draws, before
+  # each slot's own dims.
+  schema <- stanli:::fit_variable_schema(fit)
+  flat <- matrix(fit$draws, nrow = dim(fit$draws)[1L] * dim(fit$draws)[2L])
+  bases <- stanli:::column_base(names(schema$variables))
+  ex <- lapply(stats::setNames(nm = c("tp", "q", "g", "h", "w")), function(par) {
+    slots <- names(schema$variables)[bases == par]
+    stanli:::nest_tuple_slots(lapply(stats::setNames(nm = slots), function(slot) {
+      index <- match(schema$columns[schema$col_vars == slot], fit$columns)
+      array(flat[, index], dim = c(nrow(flat), schema$variables[[slot]]))
+    }))
+  })
   expect_identical(names(ex$tp), c("1", "2"))
   expect_equal(ex$tp[["2"]][["2"]][1, ], c(3.5, 4.5))
   expect_identical(dim(ex$tp[["2"]][["2"]]), c(6L, 2L))
@@ -1100,7 +1102,6 @@ test_that("tuple variables group under their base names", {
   expect_equal(ex$h[["2"]][1, 1, 2, , ], rbind(c(12, 24), c(36, 48)))
   expect_equal(ex$w[["2"]][["1"]][1, ], c(2, 5))
   expect_equal(ex$w[["2"]][["2"]][1, 2, ], c(6, 7))
-  expect_identical(names(stanli:::extract(fit, pars = c("g", "m"))), c("g", "m"))
 })
 
 test_that("tuple parameters take nested starting values", {

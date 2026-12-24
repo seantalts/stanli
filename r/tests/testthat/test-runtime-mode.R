@@ -75,22 +75,6 @@ test_that("a missing STANLI_RUNTIME file is noted, not fatal, with a built-in ru
   expect_match(result$note, "does not exist", fixed = TRUE)
 })
 
-test_that("runtime_file_in_use() reflects the active runtime mode", {
-  info <- stanli_runtime_info()
-  if (identical(info$mode, "builtin")) {
-    expect_identical(stanli:::runtime_file_in_use(), NA_character_)
-    expect_false(stanli:::external_runtime_loaded())
-  } else if (identical(info$mode, "external")) {
-    expect_identical(stanli:::runtime_file_in_use(), info$path)
-    expect_identical(info$path, normalizePath(info$path))
-    expect_true(stanli:::external_runtime_loaded())
-  } else {
-    expect_identical(info$mode, "none")
-    expect_identical(stanli:::runtime_file_in_use(), stanli:::stanli_runtime_path())
-    expect_false(stanli:::external_runtime_loaded())
-  }
-})
-
 # The bridge, not the R namespace, remembers which file it loaded, so loading
 # the namespace again keeps the path.
 test_that("the runtime path survives loading the namespace again", {

@@ -14,17 +14,9 @@ stanli_install(
 \item{version}{Release tag to fetch. Defaults to the release this
 version of the package was built against, which is the pairing its
 ABI check will accept. Only that release's runtime is loaded by
-default; to run a different build, set
-`STANLI_RUNTIME`. `"dev"` fetches the runtime built from the commit
-that the package was installed from, for a package installed from
-the main branch on GitHub. A package without a recorded commit gets
-the newest dev runtime. The runtime for a commit appears about an
-hour after the commit lands on main, and only the newest one is
-kept. Installing the dev runtime removes the release runtime from
-the cache, and installing a release removes the dev runtime, so the
-one installed last is used.}
+default; to run a different build, set \code{STANLI_RUNTIME}.}
 
-\item{quiet}{Passed to [utils::download.file()].}
+\item{quiet}{Passed to \code{\link[utils:download.file]{utils::download.file()}}.}
 
 \item{overwrite}{Re-download even if the runtime is already present.}
 }
@@ -40,10 +32,10 @@ about 17 to 23 MB, depending on the platform.
 }
 \details{
 The CRAN build of stanli compiles a runtime into the package, with the
-native `veclift` JIT on ARM64 and x86-64, so it works offline without this
+native \code{veclift} JIT on ARM64 and x86-64, so it works offline without this
 step. There the download is an optional upgrade: the prebuilt runtime
-also embeds the native `stanc3` compiler, whereas the CRAN build compiles
-models with the bundled JavaScript `stanc3` (`inst/js/stanc.js`), and on
+also embeds the native \code{stanc3} compiler, whereas the CRAN build compiles
+models with the bundled JavaScript \code{stanc3} (\code{inst/js/stanc.js}), and on
 Apple silicon Macs it uses Apple Accelerate for BLAS. R sessions started after the
-download use it. [stanli_runtime_info()] tells which runtime is in use.
+download use it. \code{\link[=stanli_runtime_info]{stanli_runtime_info()}} tells which runtime is in use.
 }

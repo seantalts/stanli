@@ -7,78 +7,80 @@
 as_stanmodel(x, model_name = NULL, include_paths = NULL)
 }
 \arguments{
-\item{x}{Stan code as a single string, the path of a `.stan` file, or an
-rstan `stanmodel`, of which only the Stan code is used. A `stanli_stanmodel`
-is returned as it is unless `model_name` renames it, `include_paths` is
-given, its `@model_code` or `@include_paths` slot was edited, or it is a
+\item{x}{Stan code as a single string, the path of a \code{.stan} file, or an
+rstan \code{stanmodel}, of which only the Stan code is used. A \code{stanli_stanmodel}
+is returned as it is unless \code{model_name} renames it, \code{include_paths} is
+given, its \verb{@model_code} or \verb{@include_paths} slot was edited, or it is a
 legacy object without cached MIR; a renamed copy keeps its cached MIR and
 include directories.}
 
 \item{model_name}{Name stored in the model and in its fits. Defaults to the
-file name without extension, the name of `x` when it is a `stanmodel`, and
-`"anon_model"` for code.}
+file name without extension, the name of \code{x} when it is a \code{stanmodel}, and
+\code{"anon_model"} for code.}
 
-\item{include_paths}{Directories searched for Stan `#include` files; see
-[stanli_model()]. Resolved and read when the model object is created,
-together with the working directory, or the directory of `x` when it is a
-`.stan` file, and cached as compiled MIR for reuse across `sampling()`,
-`vb()` and `optimizing()`.}
+\item{include_paths}{Directories searched for Stan \verb{#include} files; see
+\code{\link[=stanli_model]{stanli_model()}}. Resolved and read when the model object is created,
+together with the working directory, or the directory of \code{x} when it is a
+\code{.stan} file, and cached as compiled MIR for reuse across \code{sampling()},
+\code{vb()} and \code{optimizing()}.}
 }
 \value{
-A `stanli_stanmodel`.
+A \code{stanli_stanmodel}.
 }
 \description{
-Wraps Stan code as a `stanli_stanmodel`, an S4 subclass of rstan's
-`stanmodel`. `rstan::sampling()` and `rstan::vb()` on it run stanli's
-runtime instead of compiling C++, and return a `stanli_stanfit`. The
+Wraps Stan code as a \code{stanli_stanmodel}, an S4 subclass of rstan's
+\code{stanmodel}. \code{rstan::sampling()} and \code{rstan::vb()} on it run stanli's
+runtime instead of compiling C++, and return a \code{stanli_stanfit}. The
 subclass is registered when rstan loads; stanli does not alter any rstan
 object.
 }
 \details{
 The code is compiled to cached MIR (and checked for syntax and type
-  errors) here. Each `sampling()`, `vb()` or `optimizing()` call binds the
-  data to that cached MIR without recompiling unless the source or include
-  paths were edited or the object was saved by an older version without MIR.
+errors) here. Each \code{sampling()}, \code{vb()} or \code{optimizing()} call binds the
+data to that cached MIR without recompiling unless the source or include
+paths were edited or the object was saved by an older version without MIR.
 
-  `sampling()` takes rstan's arguments. `iter`, `warmup`, `thin`, `chains`,
-  `seed`, `init`, `pars`, `include`, `cores`, `control` and `algorithm =
-  "Fixed_param"` work as in rstan, and `chain_id`, `init_r`, `refresh` and
-  `save_warmup` are accepted through `...`. `chain_id` may be one id, which
-  numbers the chains from it, or one id per chain; stanli numbers a run's
-  chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
-  `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
-  and, as a stanli addition, `adapt_metric` (see [sample_model()]); any
-  other entry prints an error naming it, then `sampling()` messages "error
-  in specifying arguments; sampling not done" and returns an empty fit, as
-  rstan does. A model that cannot be built from the data, such as one whose
-  transformed data rejects, is reported the same way with "failed to create the sampler;
-  sampling not done". `algorithm = "HMC"`, `sample_file` and
-  `diagnostic_file` are errors. `init` may be `"random"`, a radius, `"0"`, a
-  list for all chains, a list of lists with one per chain, or a function
-  called as `f(chain_id = k)` when it has that argument and `f()` otherwise.
-  Parameters a list leaves out start at random points within `init_r`, and
-  entries that are not parameters are ignored. A start whose log density or
-  gradient is not finite is redrawn up to 100 times.
+\code{sampling()} takes rstan's arguments. \code{iter}, \code{warmup}, \code{thin}, \code{chains},
+\code{seed}, \code{init}, \code{pars}, \code{include}, \code{cores}, \code{control}, \code{show_messages} and
+\code{algorithm = "Fixed_param"} work as in rstan, and \code{chain_id}, \code{init_r},
+\code{refresh} and \code{save_warmup} are accepted through \code{...}. \code{verbose},
+\code{open_progress} and \code{check_data} are accepted for compatibility and have
+no effect. \code{chain_id} may be one id, which
+numbers the chains from it, or one id per chain; stanli numbers a run's
+chains consecutively, so those ids must be \verb{k, k+1, ...}. \code{control} takes
+\code{adapt_delta}, \code{max_treedepth}, \code{stepsize}, \code{metric}, \code{adapt_engaged}
+and, as a stanli addition, \code{adapt_metric} (see \code{\link[=sample_model]{sample_model()}}); any
+other entry prints an error naming it, then \code{sampling()} messages "error
+in specifying arguments; sampling not done" and returns an empty fit, as
+rstan does. A model that cannot be built from the data, such as one whose
+transformed data rejects, is reported the same way with "failed to create the sampler;
+sampling not done". \code{algorithm = "HMC"}, \code{sample_file} and
+\code{diagnostic_file} are errors. \code{init} may be \code{"random"}, a radius, \code{"0"}, a
+list for all chains, a list of lists with one per chain, or a function
+called as \code{f(chain_id = k)} when it has that argument and \code{f()} otherwise.
+Parameters a list leaves out start at random points within \code{init_r}, and
+entries that are not parameters are ignored. A start whose log density or
+gradient is not finite is redrawn up to 100 times.
 
-  `vb()` runs ADVI. `importance_resampling = TRUE`, `keep_every` other than
-  1 and `sample_file` are errors.
+\code{vb()} runs ADVI. \code{importance_resampling = TRUE}, \code{keep_every} other than
+1 and \code{sample_file} are errors.
 
-  `optimizing()` runs [optimize_model()] with `jacobian = FALSE` and
-  returns the penalized maximum likelihood that rstan reports, as a list
-  of `par`, `value` (the log density there, without the Jacobian),
-  `return_code` and `theta_tilde`. It takes `init`, `seed`, `as_vector`,
-  `constrained` and, through `...`, `iter`; `refresh` and `verbose` are
-  accepted and print nothing. `algorithm` other than `"LBFGS"`,
-  `hessian = TRUE`, `draws` other than 0, `importance_resampling`,
-  `sample_file` and the optimizer's tolerances are errors, and an
-  optimization that does not converge is an error rather than a warning.
+\code{optimizing()} runs \code{\link[=optimize_model]{optimize_model()}} with \code{jacobian = FALSE} and
+returns the penalized maximum likelihood that rstan reports, as a list
+of \code{par}, \code{value} (the log density there, without the Jacobian),
+\code{return_code} and \code{theta_tilde}. It takes \code{init}, \code{seed}, \code{as_vector},
+\code{constrained} and, through \code{...}, \code{iter}; \code{refresh} and \code{verbose} are
+accepted and print nothing. \code{algorithm} other than \code{"LBFGS"},
+\code{hessian = TRUE}, \code{draws} other than 0, \code{importance_resampling},
+\code{sample_file} and the optimizer's tolerances are errors, and an
+optimization that does not converge is an error rather than a warning.
 
-  The caller's random seed is advanced only by the default `seed` draw, as
-  in rstan, and is restored afterwards.
+The caller's random seed is advanced only by the default \code{seed} draw, as
+in rstan, and is restored afterwards.
 
-  Packages that ship precompiled models, such as rstanarm, RBesT,
-  OncoBayes2 and prophet, do not call `sampling()` on a model you can
-  replace, and are not supported.
+Packages that ship precompiled models, such as rstanarm, RBesT,
+OncoBayes2 and prophet, do not call \code{sampling()} on a model you can
+replace, and are not supported.
 }
 \examples{
 \donttest{

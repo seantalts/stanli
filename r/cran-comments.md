@@ -33,9 +33,8 @@ in V8 when V8 is installed.
 macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
 0 warnings | 1 note.
 
-* New submission. `Additional_repositories` lists the r-universe repositories
-  of two suggested packages, cmdstanr and nutpieR. The tests use them only
-  when they are installed.
+* New submission. `Additional_repositories` lists the r-universe repository
+  of the suggested package cmdstanr. The tests use it only when installed.
 * Installed size. On macOS arm64 the installed package is ~18 MB
   (`libs/` ~15 MB, `js/` 2.7 MB). On Linux with R's default `-g -O2`,
   `R CMD INSTALL --strip` (`strip --strip-unneeded`) reduces `libs/stanli.so`

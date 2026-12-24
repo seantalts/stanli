@@ -52,14 +52,16 @@ test_that("sample_model pars inclusion matches unfiltered draws bit-for-bit", {
   expect_identical(sub_ord$draws,
                    full$draws[, , sub_ord$columns, drop = FALSE])
 
-  # Downstream summary, extract, cstanfit metadata, and diagnostics work
+  # Downstream summary, cstanfit metadata, extract (via rstan), and diagnostics work
   s <- summary(sub_base)
   expect_identical(s$variable, sub_base$columns)
   expect_equal(s$mean, summary(full)$mean[match(sub_base$columns, full$columns)])
-  ext <- stanli:::extract(sub_base)
-  expect_identical(sort(names(ext)), c("alpha", "beta", "lp__"))
-  expect_identical(dim(ext$beta), c(80L, 3L))
-  expect_equal(ext$beta, stanli:::extract(full)$beta)
+  if (requireNamespace("rstan", quietly = TRUE)) {
+    ext <- rstan::extract(as_stanfit(sub_base))
+    expect_identical(sort(names(ext)), c("alpha", "beta", "lp__"))
+    expect_identical(dim(ext$beta), c(80L, 3L))
+    expect_equal(ext$beta, rstan::extract(as_stanfit(full))$beta)
+  }
   meta <- as_cstanfit(sub_base)$metadata()
   expect_identical(meta$stan_variables, c("lp__", "alpha", "beta"))
   expect_identical(meta$stan_variable_sizes,

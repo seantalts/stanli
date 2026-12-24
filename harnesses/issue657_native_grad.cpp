@@ -31,17 +31,23 @@ int main(int argc, char** argv) {
     char error[8192]{};
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    std::unique_ptr<char, decltype(&stanli_string_free)> mir(
-        stanli_stan_to_mir_with_opts(source.c_str(), nullptr, 0, 0, error,
-                                     sizeof(error)),
-        stanli_string_free);
-    if (!mir) throw std::runtime_error(error);
+    stanli_compilation* comp =
+        stanli_compile_stan(source.c_str(), nullptr, nullptr, 0, 1);
+    if (!comp) throw std::runtime_error("out of memory compiling Stan source");
+    const char* mir_text = stanli_compilation_mir(comp);
+    if (!mir_text) {
+      const char* msg = stanli_compilation_error(comp);
+      std::string err_msg = msg ? msg : "compilation failed";
+      stanli_compilation_free(comp);
+      throw std::runtime_error(err_msg);
+    }
+    std::string mir(mir_text);
+    stanli_compilation_free(comp);
     const auto compiled = Clock::now();
     stanli_model_opts options;
     stanli_model_opts_init(&options);
-    options.allow_interpreter = 0;
     std::unique_ptr<stanli_model, decltype(&stanli_model_free)> model(
-        stanli_model_new_with_opts(mir.get(), data.c_str(), &options, error,
+        stanli_model_new_with_opts(mir.c_str(), data.c_str(), &options, error,
                                    sizeof(error)),
         stanli_model_free);
     if (!model) throw std::runtime_error(error);
@@ -58,8 +64,8 @@ int main(int argc, char** argv) {
         throw std::runtime_error("stanli_grad failed with status " +
                                  std::to_string(status));
 #else
-      if (stanli_grad_err(model.get(), q.data(), &lp, grad.data(), error,
-                          sizeof(error)) != STANLI_EVAL_OK)
+      if (stanli_grad(model.get(), q.data(), 1, &lp, grad.data(), error,
+                      sizeof(error)) != STANLI_EVAL_OK)
         throw std::runtime_error(error);
 #endif
     };

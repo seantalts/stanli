@@ -26,9 +26,11 @@
 #'   paths were edited or the object was saved by an older version without MIR.
 #'
 #'   `sampling()` takes rstan's arguments. `iter`, `warmup`, `thin`, `chains`,
-#'   `seed`, `init`, `pars`, `include`, `cores`, `control` and `algorithm =
-#'   "Fixed_param"` work as in rstan, and `chain_id`, `init_r`, `refresh` and
-#'   `save_warmup` are accepted through `...`. `chain_id` may be one id, which
+#'   `seed`, `init`, `pars`, `include`, `cores`, `control`, `show_messages` and
+#'   `algorithm = "Fixed_param"` work as in rstan, and `chain_id`, `init_r`,
+#'   `refresh` and `save_warmup` are accepted through `...`. `verbose`,
+#'   `open_progress` and `check_data` are accepted for compatibility and have
+#'   no effect. `chain_id` may be one id, which
 #'   numbers the chains from it, or one id per chain; stanli numbers a run's
 #'   chains consecutively, so those ids must be `k, k+1, ...`. `control` takes
 #'   `adapt_delta`, `max_treedepth`, `stepsize`, `metric`, `adapt_engaged`
@@ -421,6 +423,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
   refresh <- if (is.null(dots$refresh)) max(iter %/% 10L, 1L) else dots$refresh
   save_warmup <- if (is.null(dots$save_warmup)) TRUE else dots$save_warmup
   check_flag(save_warmup, "save_warmup")
+  check_flag(show_messages, "show_messages")
 
   preserve_random_seed({
     model <- stanmodel_build(object, data, seed, .caller)
@@ -451,6 +454,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
                      samples = iter - warmup, thin = thin, init = start$init,
                      init_radius = start$init_radius, refresh = refresh,
                      fixed_param = TRUE, chain_id = chain_id,
+                     show_messages = show_messages,
                      pars = filter_pars, include = is.null(filter_pars))
       } else {
         sample_model(model, chains = chains, seed = seed, warmup = warmup,
@@ -466,6 +470,7 @@ stanmodel_sampling <- function(object, data = list(), pars = NA, chains = 4,
                        settings$adapt_engaged,
                      adapt_metric = settings$adapt_metric,
                      chain_id = chain_id,
+                     show_messages = show_messages,
                      pars = filter_pars, include = is.null(filter_pars))
       }
       as_stanfit(fit, exclude = exclude)

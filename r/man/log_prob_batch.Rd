@@ -7,31 +7,31 @@
 log_prob_batch(model, q, jacobian = TRUE, cores = 1L)
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
 \item{q}{A matrix of points on the unconstrained scale, one per row, with
 one column per unconstrained parameter. A vector is one point.}
 
-\item{jacobian}{`TRUE` (default) for the density of [log_prob_grad()], with
-the Jacobian of the parameter transforms. `FALSE` leaves it out, as
-CmdStan's `jacobian = false` does; a model with Jacobian terms compiles
+\item{jacobian}{\code{TRUE} (default) for the density of \code{\link[=log_prob_grad]{log_prob_grad()}}, with
+the Jacobian of the parameter transforms. \code{FALSE} leaves it out, as
+CmdStan's \code{jacobian = false} does; a model with Jacobian terms compiles
 its density without them the first time it is asked.}
 
 \item{cores}{The number of threads, at least 1. The runtime uses no more
 threads than there are points, and one in a build without threads (see
-`thread_safe` in [stanli_runtime_info()]).}
+\code{thread_safe} in \code{\link[=stanli_runtime_info]{stanli_runtime_info()}}).}
 }
 \value{
-A numeric vector with one log density per row of `q`. A point
-  where the model rejects the parameters or cannot be evaluated has `-Inf`,
-  and a warning gives the number of such points and the first message.
+A numeric vector with one log density per row of \code{q}. A point
+where the model rejects the parameters or cannot be evaluated has \code{-Inf},
+and a warning gives the number of such points and the first message.
 }
 \description{
-The log density of [log_prob_grad()] at every row of `q`, evaluated by the
-runtime on `cores` native threads of this R process. Nothing is forked, so
-this is safe for models that run threads of their own (`threads_per_chain`,
-`reduce_sum` or `parallel_blas`), and it works the same way on Windows.
+The log density of \code{\link[=log_prob_grad]{log_prob_grad()}} at every row of \code{q}, evaluated by the
+runtime on \code{cores} native threads of this R process. Nothing is forked, so
+this is safe for models that run threads of their own (\code{threads_per_chain},
+\code{reduce_sum} or \code{parallel_blas}), and it works the same way on Windows.
 Each value has the same bits as one evaluation at that point, whatever
-`cores` is. (With `parallel_blas = TRUE` the results can differ by rounding,
-as [stanli_model()] describes.)
+\code{cores} is. (With \code{parallel_blas = TRUE} the results can differ by rounding,
+as \code{\link[=stanli_model]{stanli_model()}} describes.)
 }

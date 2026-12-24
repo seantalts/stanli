@@ -14,39 +14,39 @@ optimize_model(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{seed, iter}{Optimizer configuration. When `seed` is `NULL` (default),
-a seed is drawn from R's RNG; an explicit `seed` leaves `.Random.seed`
+\item{seed, iter}{Optimizer configuration. When \code{seed} is \code{NULL} (default),
+a seed is drawn from R's RNG; an explicit \code{seed} leaves \code{.Random.seed}
 untouched.}
 
 \item{init}{Optional start on the unconstrained scale; see
-[unconstrain()] to build one from constrained values.}
+\code{\link[=unconstrain]{unconstrain()}} to build one from constrained values.}
 
 \item{init_radius}{Random start radius.}
 
-\item{jacobian}{`FALSE` (default) for the penalized maximum likelihood,
-`TRUE` for the posterior mode of the unconstrained parameters.}
+\item{jacobian}{\code{FALSE} (default) for the penalized maximum likelihood,
+\code{TRUE} for the posterior mode of the unconstrained parameters.}
 }
 \value{
-A list with `values` (named), `unconstrained`, `lp` (the log
-  density at the optimum, with the Jacobian when `jacobian = TRUE`),
-  `jacobian`, and `seed`.
+A list with \code{values} (named), \code{unconstrained}, \code{lp} (the log
+density at the optimum, with the Jacobian when \code{jacobian = TRUE}),
+\code{jacobian}, and \code{seed}.
 }
 \description{
-Runs the L-BFGS optimizer of CmdStan's `optimize` method.
+Runs the L-BFGS optimizer of CmdStan's \code{optimize} method.
 }
 \details{
-With `jacobian = FALSE`, the default (matching CmdStan, cmdstanr and
-`rstan::optimizing()`), the result is the penalized maximum likelihood:
+With \code{jacobian = FALSE}, the default (matching CmdStan, cmdstanr and
+\code{rstan::optimizing()}), the result is the penalized maximum likelihood:
 the mode of the density of the constrained parameters, without the
-change-of-variables Jacobian. With `jacobian = TRUE`, the result is the
+change-of-variables Jacobian. With \code{jacobian = TRUE}, the result is the
 mode of the posterior density of the unconstrained parameters, which
-includes the log Jacobian of each change of variables; [laplace_model()]
+includes the log Jacobian of each change of variables; \code{\link[=laplace_model]{laplace_model()}}
 and Pathfinder use this mode. The two results differ for any constrained
 parameter.
 
-The first call with `jacobian = FALSE` compiles the model's log density
+The first call with \code{jacobian = FALSE} compiles the model's log density
 again without the Jacobian terms, once for each model that has any.
 }
 \examples{

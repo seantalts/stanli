@@ -23,8 +23,11 @@ test_that("parallel_blas is off by default and opt-in per model", {
 test_that("parallel_blas survives a rebuild for a new thread count", {
   skip_without_runtime()
   skip_without_threads()
+  data_file <- tempfile(fileext = ".json")
+  on.exit(unlink(data_file), add = TRUE)
+  writeLines(stanli:::to_json(parallel_blas_data), data_file)
   threaded <- stanli_model(code = parallel_blas_code,
-                           data = parallel_blas_data, parallel_blas = TRUE)
+                           data = data_file, parallel_blas = TRUE)
   rebuilt <- stanli:::with_run_seed(threaded, seed = 7, threads_per_chain = 2)
   expect_true(rebuilt$parallel_blas)
 })

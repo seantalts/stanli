@@ -295,26 +295,8 @@ def test_sampling_through_bridgestan_matches_in_process():
     assert gap.max() < 6.0, dict(zip(names, gap))
 
 
-def test_legacy_runtime_fallback_and_nul_rejection():
+def test_nul_rejection():
     inner = es_model()
-    fx = Fixture(inner, seed=9)
-    saved = stanli._runtime._lib.stanli_model_bridgestan_data
-    try:
-        stanli._runtime._lib.stanli_model_bridgestan_data = None
-        # Unwhitened model falls back cleanly to stanli_bridgestan_data.
-        plain_text = inner.bridgestan_data(name="plain_legacy")
-        plain_obj = json.loads(plain_text)
-        assert "__stanli" in plain_obj and "whiten" not in plain_obj["__stanli"]
-        assert plain_obj["__stanli"]["name"] == "plain_legacy"
-        # Whitened model raises a clear upgrade error instead of dropping whiten.
-        try:
-            fx.model.bridgestan_data(name="whiten_legacy")
-            raise AssertionError("expected RuntimeError on legacy runtime")
-        except RuntimeError as exc:
-            assert "whitened" in str(exc)
-    finally:
-        stanli._runtime._lib.stanli_model_bridgestan_data = saved
-
     # Embedded NUL bytes are rejected before crossing ctypes.
     for bad_kw in ({"name": "bad\x00name"},):
         try:

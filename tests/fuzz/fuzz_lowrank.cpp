@@ -1,5 +1,5 @@
 // Fuzzes the sizes and arrays that the C API passes to make_whiten_spec
-// (stanli_model_whiten_lowrank) and to sparse_ldlt and sparse_lowrank
+// (stanli_model_whiten) and to sparse_ldlt and sparse_lowrank
 // (stanli_sparse_factor_new and stanli_sparse_factor_lowrank).
 //
 // These functions take raw pointers, so the harness allocates every array at

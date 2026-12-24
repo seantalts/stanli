@@ -16,14 +16,16 @@ sample_walnuts(
   chain_id = 1L,
   refresh = 100,
   pathfinder_init = NULL,
+  pars = NULL,
+  include = TRUE,
   ...
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{chains, seed, warmup, samples}{Number of chains, seed (`NULL` draws
-from R's RNG; an explicit integer leaves `.Random.seed` untouched),
+\item{chains, seed, warmup, samples}{Number of chains, seed (\code{NULL} draws
+from R's RNG; an explicit integer leaves \code{.Random.seed} untouched),
 warmup iterations and post-warmup draws per chain.}
 
 \item{max_error}{The largest change in the Hamiltonian allowed across one
@@ -32,33 +34,38 @@ steps where the posterior is hard.}
 
 \item{init}{Optional starting point on the unconstrained scale: one vector
 for every chain, or a matrix with one row per chain, as in
-[sample_model()]. See [unconstrain()].}
+\code{\link[=sample_model]{sample_model()}}. See \code{\link[=unconstrain]{unconstrain()}}.}
 
 \item{init_radius}{Random starts are drawn uniform(-r, r); 0 starts at the
 origin.}
 
 \item{chain_id}{Id of the first chain, a positive integer, as in
-[sample_model()].}
+\code{\link[=sample_model]{sample_model()}}.}
 
-\item{refresh}{Print a progress update every `refresh` iterations within
+\item{refresh}{Print a progress update every \code{refresh} iterations within
 each phase, plus the first and last iteration of the phase. Set to 0 for
 no output.}
 
 \item{pathfinder_init}{Optional named list enabling Pathfinder-generated
-starts, as in [sample_model()]. An empty list uses defaults; supported
-entries are `num_iterations` (1000), `num_elbo_draws` (25),
-`history_size` (5), and Pathfinder's own `init_radius` (2). Uses `seed`
-and the first `chain_id`, returns one start per chain, and cannot be
-combined with `init`. Single-path Pathfinder does not perform PSIS
+starts, as in \code{\link[=sample_model]{sample_model()}}. An empty list uses defaults; supported
+entries are \code{num_iterations} (1000), \code{num_elbo_draws} (25),
+\code{history_size} (5), and Pathfinder's own \code{init_radius} (2). Uses \code{seed}
+and the first \code{chain_id}, returns one start per chain, and cannot be
+combined with \code{init}. Single-path Pathfinder does not perform PSIS
 resampling.}
 
-\item{...}{Not used. Options that WALNUTS lacks, such as `thin` or
-`delta`, are an error.}
+\item{pars}{Optional names of variables to keep, as in \code{\link[=sample_model]{sample_model()}}.}
+
+\item{include}{If \code{TRUE} (default), keep only \code{pars}; if \code{FALSE}, drop
+\code{pars}.}
+
+\item{...}{Not used. Options that WALNUTS lacks, such as \code{thin} or
+\code{delta}, are an error.}
 }
 \value{
-An object of class `stanli_fit` with `algorithm` and
-  `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
-  and `step_size` the adapted macro step size of each chain.
+An object of class \code{stanli_fit} with \code{algorithm} and
+\code{sampler_backend} set to \code{"walnuts"}, \code{max_error} recording the setting
+and \code{step_size} the adapted macro step size of each chain.
 }
 \description{
 Runs WALNUTS, the within-orbit adaptive step-length No-U-Turn sampler
@@ -66,51 +73,53 @@ Runs WALNUTS, the within-orbit adaptive step-length No-U-Turn sampler
 runtime. NUTS uses one step size
 for a whole trajectory. WALNUTS halves the step inside a trajectory where
 the energy error grows too large, which helps on funnels and other
-posteriors whose curvature changes from place to place. [sample_model()]
+posteriors whose curvature changes from place to place. \code{\link[=sample_model]{sample_model()}}
 stays the default sampler.
 }
 \details{
 The chains run one after another on the calling thread, because the
 runtime samples one WALNUTS chain at a time on one model. Each chain uses
-the model's `threads_per_chain`.
+the model's \code{threads_per_chain}.
 
-Chain `c` uses the random stream for `(seed, chain_id + c - 1)`, as in
-[sample_model()]. Without `pathfinder_init`, a run of chains 1 to 4 gives
+Chain \code{c} uses the random stream for \verb{(seed, chain_id + c - 1)}, as in
+\code{\link[=sample_model]{sample_model()}}. Without \code{pathfinder_init}, a run of chains 1 to 4 gives
 the same draws, chain for chain, as four one-chain runs with
-`chain_id = 1:4` and the same `seed`.
-Without `init` or `pathfinder_init`, a chain starts where the NUTS chain
-with the same `seed` and chain id starts. With `pathfinder_init`, all
+\code{chain_id = 1:4} and the same \code{seed}.
+Without \code{init} or \code{pathfinder_init}, a chain starts where the NUTS chain
+with the same \code{seed} and chain id starts. With \code{pathfinder_init}, all
 chains' starts come from one Pathfinder run seeded by the first chain's
 id, so splitting the run into separate calls can change the starts.
-Generated quantities draw from the stream that [sample_model()] would
+Generated quantities draw from the stream that \code{\link[=sample_model]{sample_model()}} would
 give that seed and chain id, but they do not match its draws, because
 NUTS shares that stream with the sampler.
 
-The result is a `stanli_fit`, so [summary.stanli_fit()],
-`posterior::as_draws_array()`, `rstantools::log_lik()`, [as_stanfit()], and
-[as_cstanfit()] work on it.
+The result is a \code{stanli_fit}, so \code{\link[=summary.stanli_fit]{summary.stanli_fit()}},
+\code{posterior::as_draws_array()}, \code{rstantools::log_lik()}, \code{\link[=as_stanfit]{as_stanfit()}}, and
+\code{\link[=as_cstanfit]{as_cstanfit()}} work on it.
 The runtime reports less about a WALNUTS run than about a NUTS run:
-* `fit$sampler` holds `lp__`, the log density at each draw, the same
-  quantity as in [sample_model()], and `stepsize__`, the macro step size
-  that warmup adapted. WALNUTS halves that step within a trajectory, so a
-  transition can use smaller steps. There are no divergences, tree depths,
-  leapfrog counts, energies or acceptance statistics.
-* The adapted metric is not reported, so `fit$inv_metric` is `NULL` and
-  `as_cstanfit(fit)$inv_metric()` is an error.
-* The maximum tree depth is 10 and a macro step can be halved at most 5
-  times. Neither can be changed.
-* There is no thinning and no saved warmup.
-* `report$warmup_seconds` is `NA`, and `report$sampling_seconds` is the
-  wall time of each chain, warmup included.
-* [sample_more()], [stanli_diagnose()], and `nuts_params()` need a NUTS fit
-  and refuse this one.
+\itemize{
+\item \code{fit$sampler} holds \code{lp__}, the log density at each draw, the same
+quantity as in \code{\link[=sample_model]{sample_model()}}, and \code{stepsize__}, the macro step size
+that warmup adapted. WALNUTS halves that step within a trajectory, so a
+transition can use smaller steps. There are no divergences, tree depths,
+leapfrog counts, energies or acceptance statistics.
+\item The adapted metric is not reported, so \code{fit$inv_metric} is \code{NULL} and
+\code{as_cstanfit(fit)$inv_metric()} is an error.
+\item The maximum tree depth is 10 and a macro step can be halved at most 5
+times. Neither can be changed.
+\item There is no thinning and no saved warmup.
+\item \code{report$warmup_seconds} is \code{NA}, and \code{report$sampling_seconds} is the
+wall time of each chain, warmup included.
+\item \code{\link[=sample_more]{sample_more()}}, \code{\link[=stanli_diagnose]{stanli_diagnose()}}, and \code{nuts_params()} need a NUTS fit
+and refuse this one.
+}
 
-Transformed data that draws random numbers uses `seed`, as it does in
-[sample_model()], and the fit's `model` is the model built under it.
+Transformed data that draws random numbers uses \code{seed}, as it does in
+\code{\link[=sample_model]{sample_model()}}, and the fit's \code{model} is the model built under it.
 
 Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
-  run when the current chain finishes, because the runtime cannot stop a
-  WALNUTS chain partway. It then raises the usual interrupt and returns no
-  fit. An R error raised during the run, such as a time limit from
-  setTimeLimit(), stops it the same way and is then raised as that error.
+running WALNUTS chain cooperatively on current runtimes, raises the usual
+interrupt, and returns no fit. An R error raised during the run, such as
+a time limit from setTimeLimit(), stops it the same way and is then
+raised as that error.
 }
