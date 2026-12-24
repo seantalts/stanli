@@ -8811,13 +8811,14 @@ void test_capi_null_handle_matrix() {
        }},
       {"model_new_with_opts(null data_json empty model)",
        [] {
+         if (!stanli_has_embedded_stanc()) return true;
          char err[256] = "";
          stanli_compilation* c = stanli_compile_stan(
              "parameters { real x; } model { x ~ normal(0, 1); }", "null.stan",
              nullptr, 0, 1);
          if (c == nullptr || stanli_compilation_mir(c) == nullptr) {
            stanli_compilation_free(c);
-           return true;  // non-embedded stanc3 build
+           return false;
          }
          stanli_model* m = stanli_model_new_with_opts(
              stanli_compilation_mir(c), nullptr, nullptr, err, sizeof err);
