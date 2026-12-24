@@ -3,6 +3,7 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/jit_blas.hpp>
 #include <stanli/stanlir_matprop.hpp>
 #include <stan/math/prim/err/check_multiplicable.hpp>
 #include <stan/math/prim/err/check_symmetric.hpp>
@@ -653,6 +654,11 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
       dense_blas::buffers_overlap(O_ptr, ra * cb, A_ptr, ra * ca);
   const bool overlap_b =
       dense_blas::buffers_overlap(O_ptr, ra * cb, B_ptr, ca * cb);
+  if (v == 0 && cb == 1 && ra >= 1 && ra <= 128 && ca >= 1 && ca < 128 &&
+      !overlap_a && !overlap_b &&
+      jit_blas::small_gemv_fwd(ra, ca, A_ptr, B_ptr, O_ptr)) {
+    return;
+  }
   CMapM A(A_ptr, ra, ca);
   CMapM B(B_ptr, ca, cb);
   if (!overlap_a && !overlap_b) {
@@ -717,6 +723,24 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
   const double* A_ptr = ctx.in[0].data;
   const double* B_ptr = ctx.in[1].data;
   const double* dO_ptr = ctx.out_adj_vec.data;
+  if (v == 0 && cb == 1 && ra >= 1 && ra <= 128 && ca >= 1 && ca < 128) {
+    double* dA_ptr = ctx.in_adj[0].data;
+    double* dB_ptr = ctx.in_adj[1].data;
+    const bool ok_a =
+        !dA_ptr || (!dense_blas::buffers_overlap(dA_ptr, ra * ca, dO_ptr, ra) &&
+                    !dense_blas::buffers_overlap(dA_ptr, ra * ca, B_ptr, ca));
+    const bool ok_b =
+        !dB_ptr || (!dense_blas::buffers_overlap(dB_ptr, ca, dO_ptr, ra) &&
+                    !dense_blas::buffers_overlap(dB_ptr, ca, A_ptr, ra * ca));
+    const bool ok_ab =
+        !dA_ptr || !dB_ptr ||
+        !dense_blas::buffers_overlap(dA_ptr, ra * ca, dB_ptr, ca);
+    if (ok_a && ok_b && ok_ab && jit_blas::active()) {
+      if (dA_ptr) jit_blas::small_gemv_outer(ra, ca, dO_ptr, B_ptr, dA_ptr);
+      if (dB_ptr) jit_blas::small_gemv_bwd(ra, ca, A_ptr, dO_ptr, dB_ptr);
+      return;
+    }
+  }
   if (cb == 1 && ra > 0 && ca > 0 &&
       ra + ca + 1 < EIGEN_GEMM_TO_COEFFBASED_THRESHOLD) {
     if (ctx.in_adj[0].data) {

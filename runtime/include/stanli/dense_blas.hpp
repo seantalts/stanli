@@ -444,8 +444,8 @@ inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
   return false;
 }
 
-// Match jit_veclift_linalg.hpp::matvec_takes() so inline model-JIT keeps
-// ownership of (rows <= 128 && cols < 128) for bit-exact VM/JIT parity.
+// Keep (rows <= 128 && cols < 128) on the shared veclift small_gemv path so
+// interpreter and model-JIT share bit-exact SIMD kernels.
 inline bool use_gemv(int64_t rows, int64_t cols) noexcept {
   return (rows > 128 || cols >= 128) && jit_blas::use_gemv(rows, cols);
 }

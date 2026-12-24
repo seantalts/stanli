@@ -1356,6 +1356,383 @@ using GemvN4Fn = void (*)(int64_t m, const double* a, int64_t lda,
 using GemvT4Fn = void (*)(int64_t m, const double* a, int64_t lda,
                           const double* x, double* out4);
 
+using SmallGemvFn = void (*)(int64_t rows, int64_t cols, const double* a,
+                             const double* x, double* out);
+
+// Shared canonical small-GEMV IR emitters. Every row of fwd, every column of
+// bwd, and every element of outer performs the exact same IEEE sequence
+// whether rows/cols are compile-time constants (inlined into a model JIT) or
+// runtime arguments (compiled once into MicroKernels below).
+namespace small_gemv_emit {
+
+inline constexpr int kRowVecs = 8;
+inline constexpr int kBwdCols = 4;
+
+inline mj::Value fma_or_muladd(mj::Builder& b, bool has_fma, mj::Value a,
+                               mj::Value x, mj::Value acc) {
+  return has_fma ? b.fma(a, x, acc, mj::FmaKind::MulAdd)
+                 : b.add(b.mul(a, x), acc);
+}
+
+inline void fwd_rows(mj::Builder& b, bool has_fma, mj::Value X, mj::MemTag tx,
+                     mj::Value x, mj::MemTag txv, mj::Value out, mj::MemTag to,
+                     mj::Value row_stride_bytes, mj::Value end_xp, mj::Value i,
+                     int nv, int ns) {
+  const int w = b.lanes();
+  const mj::Value i_bytes = b.shl(i, b.ci64(3));
+  std::vector<mj::Type> types{mj::Type::I64, mj::Type::I64};
+  std::vector<mj::Value> init{b.add(X, i_bytes), x};
+  const mj::Value zv = nv > 0 ? b.splat(b.cf64(0.0)) : mj::Value{};
+  for (int v = 0; v < nv; ++v) {
+    types.push_back(mj::Type::F64V);
+    init.push_back(zv);
+  }
+  for (int s = 0; s < ns; ++s) {
+    types.push_back(mj::Type::F64);
+    init.push_back(b.cf64(0.0));
+  }
+  const mj::Block head = b.block(types), exit = b.block(types);
+  b.br(head, init);
+  b.set_block(head);
+  const mj::Value p = b.param(head, 0), xp = b.param(head, 1);
+  const mj::Value xj = b.load(mj::Type::F64, xp, 0, txv);
+  std::vector<mj::Value> next{b.add(p, row_stride_bytes), b.add(xp, b.ci64(8))};
+  if (nv > 0) {
+    const mj::Value xv = b.splat(xj);
+    for (int v = 0; v < nv; ++v)
+      next.push_back(fma_or_muladd(
+          b, has_fma, b.load(mj::Type::F64V, p, (int32_t)(8 * v * w), tx), xv,
+          b.param(head, 2 + v)));
+  }
+  for (int s = 0; s < ns; ++s)
+    next.push_back(fma_or_muladd(
+        b, has_fma, b.load(mj::Type::F64, p, (int32_t)(8 * (nv * w + s)), tx),
+        xj, b.param(head, 2 + nv + s)));
+  b.br_cond(b.cmp(mj::Cond::Ne, next[1], end_xp), head, next, exit, next);
+  b.set_block(exit);
+  const mj::Value o = b.add(out, i_bytes);
+  for (int v = 0; v < nv; ++v)
+    b.store(b.param(exit, 2 + v), o, (int32_t)(8 * v * w), to);
+  for (int s = 0; s < ns; ++s)
+    b.store(b.param(exit, 2 + nv + s), o, (int32_t)(8 * (nv * w + s)), to);
+}
+
+inline void bwd_cols(mj::Builder& b, bool has_fma, mj::Value X, mj::MemTag tx,
+                     mj::Value d, mj::MemTag td, mj::Value adj, mj::MemTag ta,
+                     mj::Value rows_val, mj::Value full_val,
+                     mj::Value row_stride_bytes, mj::Value k, int nc,
+                     int64_t fixed_rows) {
+  const int w = b.lanes();
+  const mj::Value col0 = b.add(X, b.shl(b.mul(k, rows_val), b.ci64(3)));
+  std::vector<mj::Value> col(static_cast<size_t>(nc));
+  for (int c = 0; c < nc; ++c)
+    col[static_cast<size_t>(c)] =
+        c == 0 ? col0 : b.add(col0, b.mul(row_stride_bytes, b.ci64(c)));
+  std::vector<mj::Value> cc(static_cast<size_t>(nc));
+  const bool know_rows = fixed_rows >= 0;
+  const int64_t fixed_full = know_rows ? (fixed_rows / w) * w : -1;
+  if (!know_rows || fixed_full > 0) {
+    mj::Block scalar_entry;
+    if (!know_rows) {
+      const mj::Block vec_entry = b.block();
+      scalar_entry = b.block();
+      b.br_cond(b.cmp(mj::Cond::Gt, full_val, b.ci64(0)), vec_entry, {},
+                scalar_entry, {});
+      b.set_block(vec_entry);
+    }
+    std::vector<mj::Type> types{mj::Type::I64};
+    std::vector<mj::Value> init{b.ci64(0)};
+    const mj::Value zv = b.splat(b.cf64(0.0));
+    for (int c = 0; c < nc; ++c) {
+      types.push_back(mj::Type::F64V);
+      init.push_back(zv);
+    }
+    const mj::Block head = b.block(types), exit = b.block(types);
+    b.br(head, init);
+    b.set_block(head);
+    const mj::Value j = b.param(head, 0);
+    const mj::Value dv = b.load_idx(mj::Type::F64V, d, j, 3, td);
+    std::vector<mj::Value> next{b.add(j, b.ci64(w))};
+    for (int c = 0; c < nc; ++c)
+      next.push_back(fma_or_muladd(
+          b, has_fma,
+          b.load_idx(mj::Type::F64V, col[static_cast<size_t>(c)], j, 3, tx), dv,
+          b.param(head, 1 + c)));
+    b.br_cond(b.cmp(mj::Cond::Ne, next[0], full_val), head, next, exit, next);
+    b.set_block(exit);
+    for (int c = 0; c < nc; ++c) {
+      const mj::Value v = b.param(exit, 1 + c);
+      cc[static_cast<size_t>(c)] = w == 1 ? b.extract(v, 0) : b.hadd(v);
+    }
+    if (!know_rows) {
+      const mj::Block tail_join = b.block(
+          std::vector<mj::Type>(static_cast<size_t>(nc), mj::Type::F64));
+      b.br(tail_join, cc);
+      b.set_block(scalar_entry);
+      b.br(tail_join,
+           std::vector<mj::Value>(static_cast<size_t>(nc), b.cf64(0.0)));
+      b.set_block(tail_join);
+      for (int c = 0; c < nc; ++c)
+        cc[static_cast<size_t>(c)] = b.param(tail_join, c);
+    }
+  } else {
+    for (int c = 0; c < nc; ++c) cc[static_cast<size_t>(c)] = b.cf64(0.0);
+  }
+  if (!know_rows) {
+    std::vector<mj::Type> types{mj::Type::I64};
+    std::vector<mj::Value> init{full_val};
+    for (int c = 0; c < nc; ++c) {
+      types.push_back(mj::Type::F64);
+      init.push_back(cc[static_cast<size_t>(c)]);
+    }
+    const mj::Block head = b.block(types), body = b.block(),
+                    exit = b.block(types);
+    b.br(head, init);
+    b.set_block(head);
+    const mj::Value j = b.param(head, 0);
+    std::vector<mj::Value> cur{j};
+    for (int c = 0; c < nc; ++c) cur.push_back(b.param(head, 1 + c));
+    b.br_cond(b.cmp(mj::Cond::Lt, j, rows_val), body, {}, exit, cur);
+    b.set_block(body);
+    const mj::Value dj = b.load_idx(mj::Type::F64, d, j, 3, td);
+    std::vector<mj::Value> next{b.add(j, b.ci64(1))};
+    for (int c = 0; c < nc; ++c)
+      next.push_back(fma_or_muladd(
+          b, has_fma,
+          b.load_idx(mj::Type::F64, col[static_cast<size_t>(c)], j, 3, tx), dj,
+          b.param(head, 1 + c)));
+    b.br(head, next);
+    b.set_block(exit);
+    for (int c = 0; c < nc; ++c)
+      cc[static_cast<size_t>(c)] = b.param(exit, 1 + c);
+  } else {
+    for (int64_t j = fixed_full; j < fixed_rows; ++j) {
+      const mj::Value dj = b.load(mj::Type::F64, d, (int32_t)(8 * j), td);
+      for (int c = 0; c < nc; ++c)
+        cc[static_cast<size_t>(c)] =
+            fma_or_muladd(b, has_fma,
+                          b.load(mj::Type::F64, col[static_cast<size_t>(c)],
+                                 (int32_t)(8 * j), tx),
+                          dj, cc[static_cast<size_t>(c)]);
+    }
+  }
+  const mj::Value a = b.add(adj, b.shl(k, b.ci64(3)));
+  for (int c = 0; c < nc; ++c) {
+    const mj::Value old = b.load(mj::Type::F64, a, 8 * c, ta);
+    b.store(b.add(old, cc[static_cast<size_t>(c)]), a, 8 * c, ta);
+  }
+}
+
+inline void outer_col(mj::Builder& b, mj::Value u, mj::MemTag tu, mj::Value vj,
+                      mj::Value p, mj::MemTag ta, mj::Value rows_val,
+                      mj::Value full_bytes, int64_t fixed_rows) {
+  const int w = b.lanes();
+  const bool know_rows = fixed_rows >= 0;
+  const int64_t fixed_full = know_rows ? (fixed_rows / w) * w : -1;
+  if (!know_rows || fixed_full > 0) {
+    mj::Block scalar_entry;
+    if (!know_rows) {
+      const mj::Block vec_entry = b.block();
+      scalar_entry = b.block();
+      b.br_cond(b.cmp(mj::Cond::Gt, full_bytes, b.ci64(0)), vec_entry, {},
+                scalar_entry, {});
+      b.set_block(vec_entry);
+    }
+    const mj::Value vv = b.splat(vj);
+    const mj::Block row = b.block({mj::Type::I64}), done = b.block();
+    b.br(row, {b.ci64(0)});
+    b.set_block(row);
+    const mj::Value q = b.param(row, 0);
+    const mj::Value t = b.mul(b.load(mj::Type::F64V, b.add(u, q), 0, tu), vv);
+    const mj::Value a = b.add(p, q);
+    b.store(b.add(b.load(mj::Type::F64V, a, 0, ta), t), a, 0, ta);
+    const mj::Value qn = b.add(q, b.ci64(8 * w));
+    b.br_cond(b.cmp(mj::Cond::Ne, qn, full_bytes), row, {qn}, done, {});
+    b.set_block(done);
+    if (!know_rows) {
+      const mj::Block join = b.block();
+      b.br(join, {});
+      b.set_block(scalar_entry);
+      b.br(join, {});
+      b.set_block(join);
+    }
+  }
+  if (!know_rows) {
+    const mj::Value end_b = b.shl(rows_val, b.ci64(3));
+    const mj::Block row = b.block({mj::Type::I64}), body = b.block(),
+                    done = b.block();
+    b.br(row, {full_bytes});
+    b.set_block(row);
+    const mj::Value q = b.param(row, 0);
+    b.br_cond(b.cmp(mj::Cond::Lt, q, end_b), body, {}, done, {});
+    b.set_block(body);
+    const mj::Value t = b.mul(b.load(mj::Type::F64, b.add(u, q), 0, tu), vj);
+    const mj::Value a = b.add(p, q);
+    b.store(b.add(b.load(mj::Type::F64, a, 0, ta), t), a, 0, ta);
+    b.br(row, {b.add(q, b.ci64(8))});
+    b.set_block(done);
+  } else {
+    for (int64_t i = fixed_full; i < fixed_rows; ++i) {
+      const int32_t off = (int32_t)(8 * i);
+      const mj::Value t = b.mul(b.load(mj::Type::F64, u, off, tu), vj);
+      b.store(b.add(b.load(mj::Type::F64, p, off, ta), t), p, off, ta);
+    }
+  }
+}
+
+}  // namespace small_gemv_emit
+
+bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
+                                 std::string* err) {
+  const int w = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b11100};
+  mj::Builder b(fn, w, sig);
+  const mj::Value rows = b.arg(0), cols = b.arg(1);
+  const mj::Value X = b.arg(2), x = b.arg(3), out = b.arg(4);
+  const mj::MemTag tx{1, true, false}, txv{2, true, false}, to{3, false, false};
+  const mj::Block non_empty = b.block(), ret_blk = b.block();
+  const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
+  const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
+  b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
+  b.set_block(non_empty);
+  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
+  const mj::Value end_xp = b.add(x, b.shl(cols, b.ci64(3)));
+  const int64_t step8 = small_gemv_emit::kRowVecs * w;
+  const mj::Value nvec = b.band(rows, b.ci64(-w));
+  const mj::Value lim8 = b.band(rows, b.ci64(-step8));
+  const mj::Block h8 = b.block({mj::Type::I64}), b8 = b.block(),
+                  h1 = b.block({mj::Type::I64}), b1 = b.block(),
+                  hs = b.block({mj::Type::I64}), bs = b.block();
+  b.br(h8, {b.ci64(0)});
+  b.set_block(h8);
+  const mj::Value i8 = b.param(h8, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, i8, lim8), b8, {}, h1, {i8});
+  b.set_block(b8);
+  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                            row_stride_b, end_xp, i8, small_gemv_emit::kRowVecs,
+                            0);
+  b.br(h8, {b.add(i8, b.ci64(step8))});
+  b.set_block(h1);
+  const mj::Value i1 = b.param(h1, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, i1, nvec), b1, {}, hs, {i1});
+  b.set_block(b1);
+  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                            row_stride_b, end_xp, i1, 1, 0);
+  b.br(h1, {b.add(i1, b.ci64(w))});
+  b.set_block(hs);
+  const mj::Value is = b.param(hs, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, is, rows), bs, {}, ret_blk, {});
+  b.set_block(bs);
+  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                            row_stride_b, end_xp, is, 0, 1);
+  b.br(hs, {b.add(is, b.ci64(1))});
+  b.set_block(ret_blk);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
+bool build_small_gemv_bwd_kernel(const mj::Target& target, mj::Code& code,
+                                 std::string* err) {
+  const int w = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b11100};
+  mj::Builder b(fn, w, sig);
+  const mj::Value rows = b.arg(0), cols = b.arg(1);
+  const mj::Value X = b.arg(2), d = b.arg(3), adj = b.arg(4);
+  const mj::MemTag tx{1, true, false}, td{2, true, false}, ta{3, false, false};
+  const mj::Block non_empty = b.block(), ret_blk = b.block();
+  const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
+  const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
+  b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
+  b.set_block(non_empty);
+  const mj::Value full = b.band(rows, b.ci64(-w));
+  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
+  const mj::Value lim4 = b.band(cols, b.ci64(-small_gemv_emit::kBwdCols));
+  const mj::Block h4 = b.block({mj::Type::I64}), b4 = b.block(),
+                  h1 = b.block({mj::Type::I64}), b1 = b.block();
+  b.br(h4, {b.ci64(0)});
+  b.set_block(h4);
+  const mj::Value k4 = b.param(h4, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, k4, lim4), b4, {}, h1, {k4});
+  b.set_block(b4);
+  small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta, rows,
+                            full, row_stride_b, k4, small_gemv_emit::kBwdCols,
+                            -1);
+  b.br(h4, {b.add(k4, b.ci64(small_gemv_emit::kBwdCols))});
+  b.set_block(h1);
+  const mj::Value k1 = b.param(h1, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, k1, cols), b1, {}, ret_blk, {});
+  b.set_block(b1);
+  small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta, rows,
+                            full, row_stride_b, k1, 1, -1);
+  b.br(h1, {b.add(k1, b.ci64(1))});
+  b.set_block(ret_blk);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
+bool build_small_gemv_outer_kernel(const mj::Target& target, mj::Code& code,
+                                   std::string* err) {
+  const int w = target.f64_lanes();
+  mj::Function fn;
+  const mj::Sig sig{mj::Type::Void,
+                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
+                     mj::Type::I64},
+                    0b11100};
+  mj::Builder b(fn, w, sig);
+  const mj::Value rows = b.arg(0), cols = b.arg(1);
+  const mj::Value u = b.arg(2), v = b.arg(3), adj = b.arg(4);
+  const mj::MemTag tu{1, true, false}, tv{2, true, false}, ta{3, false, false};
+  const mj::Block non_empty = b.block(), ret_blk = b.block();
+  const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
+  const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
+  b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
+  b.set_block(non_empty);
+  const mj::Value full_b = b.shl(b.band(rows, b.ci64(-w)), b.ci64(3));
+  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
+  const mj::Value end_v = b.add(v, b.shl(cols, b.ci64(3)));
+  const mj::Block head = b.block({mj::Type::I64, mj::Type::I64});
+  b.br(head, {adj, v});
+  b.set_block(head);
+  const mj::Value p = b.param(head, 0), vp = b.param(head, 1);
+  const mj::Value vj = b.load(mj::Type::F64, vp, 0, tv);
+  small_gemv_emit::outer_col(b, u, tu, vj, p, ta, rows, full_b, -1);
+  const mj::Value vn = b.add(vp, b.ci64(8));
+  b.br_cond(b.cmp(mj::Cond::Ne, vn, end_v), head, {b.add(p, row_stride_b), vn},
+            ret_blk, {});
+  b.set_block(ret_blk);
+  b.ret();
+
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
 struct MicroKernels {
   mj::OwnedExecSlab slab;
   GebpFn beta0 = nullptr;
@@ -1363,6 +1740,9 @@ struct MicroKernels {
   GemvN4Fn gemv_n4_b0 = nullptr;
   GemvN4Fn gemv_n4_bgen = nullptr;
   GemvT4Fn gemv_t_dot4 = nullptr;
+  SmallGemvFn small_gemv_fwd = nullptr;
+  SmallGemvFn small_gemv_bwd = nullptr;
+  SmallGemvFn small_gemv_outer = nullptr;
   Info info{};
 };
 
@@ -1376,21 +1756,27 @@ const MicroKernels* get_kernels() noexcept {
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code codes[5];
+    mj::Code codes[8];
     std::string err;
     if (!build_gebp_kernel(target, mr, nr, true, codes[0], &err) ||
         !build_gebp_kernel(target, mr, nr, false, codes[1], &err) ||
         !build_gemv_n4_kernel(target, true, codes[2], &err) ||
         !build_gemv_n4_kernel(target, false, codes[3], &err) ||
-        !build_gemv_t_dot4_kernel(target, codes[4], &err)) {
+        !build_gemv_t_dot4_kernel(target, codes[4], &err) ||
+        !build_small_gemv_fwd_kernel(target, codes[5], &err) ||
+        !build_small_gemv_bwd_kernel(target, codes[6], &err) ||
+        !build_small_gemv_outer_kernel(target, codes[7], &err)) {
       return false;
     }
-    if (!mk.slab.install(codes, 5, &err)) return false;
+    if (!mk.slab.install(codes, 8, &err)) return false;
     mk.beta0 = mk.slab.entry_as<GebpFn>(0);
     mk.betagen = mk.slab.entry_as<GebpFn>(1);
     mk.gemv_n4_b0 = mk.slab.entry_as<GemvN4Fn>(2);
     mk.gemv_n4_bgen = mk.slab.entry_as<GemvN4Fn>(3);
     mk.gemv_t_dot4 = mk.slab.entry_as<GemvT4Fn>(4);
+    mk.small_gemv_fwd = mk.slab.entry_as<SmallGemvFn>(5);
+    mk.small_gemv_bwd = mk.slab.entry_as<SmallGemvFn>(6);
+    mk.small_gemv_outer = mk.slab.entry_as<SmallGemvFn>(7);
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
@@ -2110,6 +2496,142 @@ bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
   return false;
 #endif
 }
+
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk || !mk->small_gemv_fwd) return false;
+  if (rows <= 0) return true;
+  if (cols <= 0) {
+    std::fill_n(out, rows, 0.0);
+    return true;
+  }
+  call_entry(mk->small_gemv_fwd, rows, cols, x_mat, x_vec, out);
+  return true;
+#else
+  (void)rows, (void)cols, (void)x_mat, (void)x_vec, (void)out;
+  return false;
+#endif
+}
+
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk || !mk->small_gemv_bwd) return false;
+  if (rows <= 0 || cols <= 0) return true;
+  call_entry(mk->small_gemv_bwd, rows, cols, x_mat, d, adj);
+  return true;
+#else
+  (void)rows, (void)cols, (void)x_mat, (void)d, (void)adj;
+  return false;
+#endif
+}
+
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept {
+#ifdef VECLIFT_BLAS_BACKEND
+  const MicroKernels* mk = get_kernels();
+  if (!mk || !mk->small_gemv_outer) return false;
+  if (rows <= 0 || cols <= 0) return true;
+  call_entry(mk->small_gemv_outer, rows, cols, u, v, adj);
+  return true;
+#else
+  (void)rows, (void)cols, (void)u, (void)v, (void)adj;
+  return false;
+#endif
+}
+
+#ifdef VECLIFT_BLAS_BACKEND
+void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value x_vec, MemTag tx_vec, Value out, MemTag tout,
+                         int64_t rows, int64_t cols) {
+  if (rows <= 0) return;
+  if (cols <= 0) {
+    for (int64_t i = 0; i < rows; ++i)
+      b.store(b.cf64(0.0), out, (int32_t)(8 * i), tout);
+    return;
+  }
+  const int w = b.lanes();
+  const int64_t nvec = rows / w;
+  const int64_t nblk = nvec / small_gemv_emit::kRowVecs;
+  const int64_t step = small_gemv_emit::kRowVecs * w;
+  const Value row_stride_b = b.ci64(8 * rows);
+  const Value end_xp = b.add(x_vec, b.ci64(8 * cols));
+  if (nblk > 0) {
+    const Block head = b.block({Type::I64}), exit = b.block();
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    const Value i = b.param(head, 0);
+    small_gemv_emit::fwd_rows(b, has_fma, x_mat, tx_mat, x_vec, tx_vec, out,
+                              tout, row_stride_b, end_xp, i,
+                              small_gemv_emit::kRowVecs, 0);
+    const Value next = b.add(i, b.ci64(step));
+    b.br_cond(b.cmp(Cond::Ne, next, b.ci64(nblk * step)), head, {next}, exit,
+              {});
+    b.set_block(exit);
+  }
+  const int nv = static_cast<int>(nvec - nblk * small_gemv_emit::kRowVecs);
+  const int ns = static_cast<int>(rows - nvec * w);
+  if (nv + ns > 0) {
+    small_gemv_emit::fwd_rows(b, has_fma, x_mat, tx_mat, x_vec, tx_vec, out,
+                              tout, row_stride_b, end_xp, b.ci64(nblk * step),
+                              nv, ns);
+  }
+}
+
+void emit_small_gemv_bwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value d, MemTag td, Value adj, MemTag tadj,
+                         int64_t rows, int64_t cols) {
+  if (rows <= 0 || cols <= 0) return;
+  const int w = b.lanes();
+  const Value rows_val = b.ci64(rows);
+  const Value full_val = b.ci64((rows / w) * w);
+  const Value row_stride_b = b.ci64(8 * rows);
+  const int64_t ngrp = cols / small_gemv_emit::kBwdCols;
+  if (ngrp > 0) {
+    const Block head = b.block({Type::I64}), exit = b.block();
+    b.br(head, {b.ci64(0)});
+    b.set_block(head);
+    const Value k = b.param(head, 0);
+    small_gemv_emit::bwd_cols(b, has_fma, x_mat, tx_mat, d, td, adj, tadj,
+                              rows_val, full_val, row_stride_b, k,
+                              small_gemv_emit::kBwdCols, rows);
+    const Value next = b.add(k, b.ci64(small_gemv_emit::kBwdCols));
+    b.br_cond(b.cmp(Cond::Ne, next, b.ci64(ngrp * small_gemv_emit::kBwdCols)),
+              head, {next}, exit, {});
+    b.set_block(exit);
+  }
+  const int left = static_cast<int>(cols - ngrp * small_gemv_emit::kBwdCols);
+  if (left > 0) {
+    small_gemv_emit::bwd_cols(
+        b, has_fma, x_mat, tx_mat, d, td, adj, tadj, rows_val, full_val,
+        row_stride_b, b.ci64(ngrp * small_gemv_emit::kBwdCols), left, rows);
+  }
+}
+
+void emit_small_gemv_outer(Builder& b, bool has_fma, Value u, MemTag tu,
+                           Value v, MemTag tv, Value adj, MemTag tadj,
+                           int64_t rows, int64_t cols) {
+  (void)has_fma;
+  if (rows <= 0 || cols <= 0) return;
+  const int w = b.lanes();
+  const Value rows_val = b.ci64(rows);
+  const Value full_b = b.ci64(8 * (rows / w) * w);
+  const Value end = b.add(v, b.ci64(8 * cols));
+  const Block head = b.block({Type::I64, Type::I64}), exit = b.block();
+  b.br(head, {adj, v});
+  b.set_block(head);
+  const Value p = b.param(head, 0), vp = b.param(head, 1);
+  const Value vj = b.load(Type::F64, vp, 0, tv);
+  small_gemv_emit::outer_col(b, u, tu, vj, p, tadj, rows_val, full_b, rows);
+  const Value vn = b.add(vp, b.ci64(8));
+  b.br_cond(b.cmp(Cond::Ne, vn, end), head, {b.add(p, b.ci64(8 * rows)), vn},
+            exit, {});
+  b.set_block(exit);
+}
+#endif  // VECLIFT_BLAS_BACKEND
 
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,

@@ -8,6 +8,7 @@
 #include <stanli/block_math.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/density_registry.hpp>
+#include <stanli/jit_blas.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
@@ -10910,12 +10911,10 @@ void test_multiply_log_zero_factor() {
     }
 }
 
-// The inline products in jit_veclift_linalg.hpp handle Eigen packets of
-// at most two doubles (NEON, SSE2, scalar). With AVX the C++ JIT calls the
-// kernel.
-bool cpp_jit_inlines_gemv() {
-  return Eigen::internal::packet_traits<double>::size <= 2;
-}
+// Inline small-GEMV lowering uses the shared veclift::blas::emit_small_gemv_*
+// emitter whenever jit_blas is active (all shapes 1 <= rows <= 128 and
+// 1 <= cols < 128, across NEON, SSE2, AVX2, and AVX-512).
+bool cpp_jit_inlines_gemv() { return jit_blas::info().available; }
 
 // The C++ JIT emits OP_MATVEC inline (jit_veclift_linalg.hpp) with the
 // kernel's Eigen arithmetic: the forward out = X * beta and the pullback
@@ -11003,8 +11002,8 @@ void test_cpp_jit_matvec() {
       if (!code || !code->compiled()) continue;
       // Both entries emit the product inline unless Eigen takes a dot, or
       // Eigen's packet is wider than the emitter handles (AVX).
-      const bool inline_fwd = cpp_jit_inlines_gemv() && R > 1,
-                 inline_bwd = cpp_jit_inlines_gemv() && C > 1;
+      const bool inline_fwd = cpp_jit_inlines_gemv(),
+                 inline_bwd = cpp_jit_inlines_gemv();
       size_t calls = 0;
       for (size_t at = diag.find("kernel_calls="); at != std::string::npos;
            at = diag.find("kernel_calls=", at + 1))
@@ -11123,8 +11122,7 @@ void test_cpp_jit_gemm_column() {
       set_diagnostic_sink(nullptr);
       expect_true(tag + " compiles", code && code->compiled());
       if (!code || !code->compiled()) continue;
-      const bool taken =
-          cpp_jit_inlines_gemv() && R + C + 1 >= 20 && R > 1 && C > 1;
+      const bool taken = cpp_jit_inlines_gemv();
       size_t calls = 0;
       for (size_t at = diag.find("kernel_calls="); at != std::string::npos;
            at = diag.find("kernel_calls=", at + 1))
