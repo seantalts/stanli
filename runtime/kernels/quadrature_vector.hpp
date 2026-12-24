@@ -9,8 +9,10 @@
 // takes no further part; a node is evaluated when some component that is
 // still running needs it. So each component's estimate, error and L1 norm
 // are those of the scalar rule run on that component, and a component fails
-// where the scalar rule raises. The node tables are Boost's own
-// (make_boost_rows, in quadrature_vector.cpp).
+// where the scalar rule raises. The double-exponential node tables are built
+// from public sinh/cosh/tanh/exp formulas (make_de_rows, in
+// quadrature_vector.cpp) matching Boost's tanh_sinh, exp_sinh, and sinh_sinh
+// grids without accessing Boost private members.
 //
 // One more rule keeps the errors that Stan Math reports: Stan Math
 // integrates the value and then each partial in turn and stops at the first
@@ -117,18 +119,19 @@ inline size_t effective_refinements(size_t mr) {
   return std::max(mr, kLiteralRows - 1);
 }
 
-// Boost's own node tables of the three double-exponential rules. Boost
-// keeps them private; quadrature_vector.cpp reads them, so every node and
-// weight here is the double that the scalar rule uses. BoostRows holds one
-// detail object per rule, built for rows 0 to `rows - 1`.
+// Node tables for the three double-exponential rules, built lazily once per
+// process from public hyperbolic formulas matching Boost's double grids
+// (tanh_sinh, exp_sinh, sinh_sinh) without depending on Boost's private detail
+// members. DeRows holds one lazily populated table per rule for rows 0 to
+// `rows - 1` and is shared across workspaces.
 enum class DeRule { TanhSinh, ExpSinh, SinhSinh };
-class BoostRows;
-std::shared_ptr<BoostRows> make_boost_rows(size_t rows);
-const std::vector<double>& boost_row(const BoostRows& rows, DeRule rule,
-                                     size_t k, bool weights);
+class DeRows;
+std::shared_ptr<DeRows> make_de_rows(size_t rows);
+const std::vector<double>& de_row(const DeRows& rows, DeRule rule, size_t k,
+                                  bool weights);
 
 struct Tables {
-  std::shared_ptr<BoostRows> rows;
+  std::shared_ptr<DeRows> rows;
   size_t capacity = 0;
   // A rule calls this before it reads a row, with its effective refinement
   // limit. The tables are rebuilt only here, so a row that a rule holds stays
@@ -137,16 +140,16 @@ struct Tables {
     const size_t need = std::max<size_t>(max_refinements, 4) + 2;
     if (rows && need <= capacity) return;
     capacity = std::max(need, size_t{17});
-    rows = make_boost_rows(capacity);
+    rows = make_de_rows(capacity);
   }
   const std::vector<double>& ts_row(size_t k, bool weights) const {
-    return boost_row(*rows, DeRule::TanhSinh, k, weights);
+    return de_row(*rows, DeRule::TanhSinh, k, weights);
   }
   const std::vector<double>& es_row(size_t k, bool weights) const {
-    return boost_row(*rows, DeRule::ExpSinh, k, weights);
+    return de_row(*rows, DeRule::ExpSinh, k, weights);
   }
   const std::vector<double>& ss_row(size_t k, bool weights) const {
-    return boost_row(*rows, DeRule::SinhSinh, k, weights);
+    return de_row(*rows, DeRule::SinhSinh, k, weights);
   }
 };
 
