@@ -1877,6 +1877,56 @@ void check_function_annotations() {
         "a v5 document with functions decodes as v6 without annotations");
 }
 
+void check_unexpanded_vectorize_diagnostic() {
+  using namespace build;
+  const auto make_program = [](bool vectorized, bool overloaded) {
+    mir::Program program;
+    mir::FunDef f;
+    f.name = "f";
+    f.arg_names = {"x"};
+    f.arg_views = {kReal};
+    f.arg_data_only = {false};
+    f.results = {kReal};
+    if (vectorized) f.annotations = {{"vectorize", {}}};
+    mir::Stmt ret;
+    ret.kind = mir::Stmt::Return;
+    ret.fn_args = {var("x", kReal)};
+    f.body = {ret};
+    program.fun_defs.push_back(std::move(f));
+    if (overloaded) {
+      mir::FunDef f_int;
+      f_int.name = "f";
+      f_int.arg_names = {"x"};
+      f_int.arg_views = {kInt};
+      f_int.arg_data_only = {true};
+      f_int.results = {kReal};
+      mir::Stmt ret_int;
+      ret_int.kind = mir::Stmt::Return;
+      ret_int.fn_args = {var("x", kInt, true)};
+      f_int.body = {ret_int};
+      program.fun_defs.push_back(std::move(f_int));
+    }
+    program.log_prob.push_back(decl("v", sized("SVector", {2})));
+    mir::Expr unexpanded =
+        call("f", {var("v", kVector)}, kVector, mir::Expr::Lib::UserDefined);
+    program.log_prob.push_back(target(call("sum", {unexpanded}, kReal)));
+    return program;
+  };
+  const char* const want =
+      "mir: unexpanded @vectorize call to f; this STANLI6 program was emitted "
+      "by an older compiler — recompile the model";
+  expect_error(write_portable(make_program(true, false)), want,
+               "unexpanded @vectorize call in STANLI6 reports recompile error");
+  expect_error(write_portable(make_program(false, false)),
+               "mir: user function argument type mismatch for f",
+               "non-@vectorize argument mismatch keeps original error");
+  expect_error(write_portable(make_program(true, true)), want,
+               "unexpanded overloaded @vectorize call reports recompile error");
+  expect_error(write_portable(make_program(false, true)),
+               "mir: no overload of f matches its call",
+               "non-@vectorize overload mismatch keeps original error");
+}
+
 void check_structural_rejections() {
   mir::Expr indexed;
   indexed.kind = mir::Expr::Indexed;
@@ -2388,6 +2438,7 @@ int main() {
   check_nullary_math_constants();
   check_output_annotations();
   check_function_annotations();
+  check_unexpanded_vectorize_diagnostic();
   check_structural_rejections();
   check_v2_rejections();
 

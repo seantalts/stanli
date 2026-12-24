@@ -457,6 +457,19 @@ UnsizedView declared_view(const SizedType& type) {
   return view;
 }
 
+bool has_vectorize_annotation(const FunDef& f) {
+  for (const FunAnnotation& a : f.annotations)
+    if (a.name == "vectorize") return true;
+  return false;
+}
+
+[[noreturn]] void throw_unexpanded_vectorize(const std::string& name) {
+  throw mir::MirError(
+      "mir: unexpanded @vectorize call to " + name +
+      "; this STANLI6 program was emitted by an older compiler — recompile "
+      "the model");
+}
+
 void validate_bindings(const std::vector<Stmt>& body, Bindings& bindings,
                        BindingScope* scope, const Functions& functions);
 
@@ -513,9 +526,12 @@ void validate_expression(const Expr& e, const Bindings& bindings,
                           " returns several values outside a MultiAssign");
     for (size_t i = 0; i < e.args.size(); ++i) {
       if (e.args[i].unsized.depth != function.arg_views[i].depth ||
-          e.args[i].unsized.leaf != function.arg_views[i].leaf)
+          e.args[i].unsized.leaf != function.arg_views[i].leaf) {
+        if (has_vectorize_annotation(function))
+          throw_unexpanded_vectorize(e.name);
         throw mir::MirError("mir: user function argument type mismatch for " +
                             e.name);
+      }
       if (e.args[i].kind == Expr::Var && !e.args[i].promoted) {
         const auto binding = bindings.find(e.args[i].name);
         if (binding == bindings.end() ||
@@ -740,7 +756,7 @@ bool views_match(const std::vector<Expr>& args,
 
 template <typename Args>
 std::string resolve_overload(const Overloads::value_type& candidates,
-                             const Args& args) {
+                             const Args& args, bool is_call = false) {
   const FunDef* match = nullptr;
   for (const FunDef* f : candidates.second) {
     if (!views_match(args, f->arg_views)) continue;
@@ -748,9 +764,14 @@ std::string resolve_overload(const Overloads::value_type& candidates,
       throw mir::MirError("mir: ambiguous overload for " + candidates.first);
     match = f;
   }
-  if (!match)
+  if (!match) {
+    if (is_call)
+      for (const FunDef* f : candidates.second)
+        if (has_vectorize_annotation(*f) && f->arg_names.size() == args.size())
+          throw_unexpanded_vectorize(candidates.first);
     throw mir::MirError("mir: no overload of " + candidates.first +
                         " matches its call");
+  }
   return match->overload;
 }
 
@@ -762,14 +783,15 @@ void resolve_calls(Expr& e, const Overloads& overloads) {
   if (!call && !callback) return;
   const auto it = overloads.find(e.name);
   if (it == overloads.end()) return;
-  e.fn_overload = call ? resolve_overload(*it, e.args)
+  e.fn_overload = call ? resolve_overload(*it, e.args, true)
                        : resolve_overload(*it, e.fn_type->args);
 }
 
 void resolve_calls(Stmt& s, const Overloads& overloads) {
   if (s.kind == Stmt::NRFunApp && s.fn_lib == Expr::Lib::UserDefined) {
     const auto it = overloads.find(s.fn_name);
-    if (it != overloads.end()) s.fn_overload = resolve_overload(*it, s.fn_args);
+    if (it != overloads.end())
+      s.fn_overload = resolve_overload(*it, s.fn_args, true);
   }
   for_each_expr(s, [&](Expr& e) { resolve_calls(e, overloads); });
   for (Stmt& k : s.body) resolve_calls(k, overloads);
