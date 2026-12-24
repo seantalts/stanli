@@ -1467,9 +1467,15 @@ struct ColdCtx {
   Skips skips_;
 
   double* V(ValueId v) const { return f_.vals + m_.val_offset[v.v]; }
-  int64_t L(ValueId v) const { return m_.types[v.v].size(); }
+  int64_t L(ValueId v) const {
+    const Type& t = m_.types[v.v];
+    if (t.rank == 0) [[likely]]
+      return 1;
+    if (t.rank == 1) return t.dims[0];
+    return t.size();
+  }
   double* K(ValueId v) const {
-    if (v.v < skips_.n_source && skips_.source[v.v] >= 0) {
+    if (v.v < skips_.n_source && skips_.source[v.v] >= 0) [[unlikely]] {
       const Op op = m_.op(OpId{(uint32_t)skips_.source[v.v]});
       const double* pool =
           f_.pool ? f_.pool : (m_.pool.empty() ? nullptr : m_.pool.data());
@@ -1484,10 +1490,16 @@ struct ColdCtx {
     return v.v < fn_.val_to_adj_cell.size() &&
            fn_.val_to_adj_cell[v.v] != kNone;
   }
+  double* C_opt(ValueId v) const {
+    if (v.v >= fn_.val_to_adj_cell.size()) return nullptr;
+    const uint32_t cell = fn_.val_to_adj_cell[v.v];
+    return cell == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[cell];
+  }
   double* C(ValueId v) const {
-    if (!has_cell(v))
+    double* p = C_opt(v);
+    if (!p) [[unlikely]]
       throw std::logic_error("StanLIR: adjoint of a value without a cell");
-    return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
+    return p;
   }
   double* comp_of(ValueId v) const {
     if (fn_.comp_cell.empty() || v.v >= fn_.val_to_adj_cell.size())
@@ -1566,20 +1578,20 @@ struct ColdCtx {
     const int n = op.law;
     const DensityMode mode = DensityMode::of(site.variant);
     const ValueId out0 = in(op, 2 * n);
-    density_bwd_apply(f_.tape, site.scratch_len,
-                      (KernelCall)op.sub == KernelCall::DensityBackwardRead,
-                      (op.flags & kAdjOverwrite) != 0,
-                      has_cell(out0) ? C(out0) : nullptr, [&](auto&& apply) {
-                        int64_t off = 0;
-                        for (int k = 0; k < n; ++k) {
-                          const ValueId orig = in(op, k);
-                          const int64_t lk = L(in(op, n + k));
-                          if (mode.is_active(k) &&
-                              ((site.adjoint_mask >> k) & 1u) && has_cell(orig))
-                            apply(C(orig), off, lk);
-                          off += lk;
-                        }
-                      });
+    density_bwd_apply(
+        f_.tape, site.scratch_len,
+        (KernelCall)op.sub == KernelCall::DensityBackwardRead,
+        (op.flags & kAdjOverwrite) != 0, C_opt(out0), [&](auto&& apply) {
+          int64_t off = 0;
+          for (int k = 0; k < n; ++k) {
+            const ValueId orig = in(op, k);
+            const int64_t lk = L(in(op, n + k));
+            if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u)) {
+              if (double* c = C_opt(orig)) apply(c, off, lk);
+            }
+            off += lk;
+          }
+        });
   }
 
   // The views of the call's context: its inputs and outputs, and for a
@@ -1589,11 +1601,19 @@ struct ColdCtx {
     if (!backward) {
       const int n = op.n_in;
       if (n > 6) throw std::logic_error("StanLIR: a kernel takes at most 6");
-      for (int k = 0; k < n; ++k) ctx.in[k] = Desc{K(in(op, k)), L(in(op, k))};
+      for (int k = 0; k < n; ++k) {
+        const ValueId v = in(op, k);
+        ctx.in[k] = Desc{K(v), L(v)};
+      }
       ctx.n_in = n;
-      ctx.out = Desc{V(out(op, 0)), L(out(op, 0))};
-      ctx.out2 =
-          op.n_out > 1 ? Desc{V(out(op, 1)), L(out(op, 1))} : Desc{nullptr, 0};
+      const ValueId o0 = out(op, 0);
+      ctx.out = Desc{V(o0), L(o0)};
+      if (op.n_out > 1) {
+        const ValueId o1 = out(op, 1);
+        ctx.out2 = Desc{V(o1), L(o1)};
+      } else {
+        ctx.out2 = Desc{nullptr, 0};
+      }
       ctx.out_adj = 0.0;
       ctx.out_adj_vec = Desc{nullptr, 0};
       ctx.out2_adj = 0.0;
@@ -1604,23 +1624,25 @@ struct ColdCtx {
     for (int k = 0; k < n; ++k) {
       const ValueId orig = in(op, k), val = in(op, n + k);
       ctx.in[k] = Desc{K(val), L(val)};
-      const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
-      ctx.in_adj[k] = Desc{receives ? C(orig) : nullptr, L(orig)};
+      double* c = ((site.adjoint_mask >> k) & 1u) ? C_opt(orig) : nullptr;
+      ctx.in_adj[k] = Desc{c, L(orig)};
     }
     ctx.n_in = n;
     const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
     ctx.out = Desc{V(val0), L(val0)};
-    if (has_cell(out0)) {
-      ctx.out_adj_vec = Desc{C(out0), L(out0)};
-      ctx.out_adj = L(out0) > 0 ? C(out0)[0] : 0.0;
+    const int64_t l0 = L(out0);
+    if (double* c0 = C_opt(out0)) {
+      ctx.out_adj_vec = Desc{c0, l0};
+      ctx.out_adj = l0 > 0 ? c0[0] : 0.0;
     } else {
-      ctx.out_adj_vec = Desc{nullptr, L(out0)};
+      ctx.out_adj_vec = Desc{nullptr, l0};
       ctx.out_adj = 0.0;
     }
     if (k_out > 1) {
       const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
       ctx.out2 = Desc{V(val1), L(val1)};
-      ctx.out2_adj = has_cell(out1) && L(out1) > 0 ? C(out1)[0] : 0.0;
+      double* c1 = C_opt(out1);
+      ctx.out2_adj = (c1 && L(out1) > 0) ? c1[0] : 0.0;
     } else {
       ctx.out2 = Desc{nullptr, 0};
       ctx.out2_adj = 0.0;
@@ -1640,13 +1662,22 @@ struct ColdCtx {
     }
     const KernelSite& site = m_.sites[op.aux];
     const KernelCall call = (KernelCall)op.sub;
+    const bool backward =
+        call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
+    if (calls_directly(site) && !site.state_stack) {
+      KernelCtx& ctx = f_.ctxs[op.aux];
+      init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
+                           nullptr);
+      bind_kernel_views(op, site, ctx, backward);
+      ctx.scratch = nullptr;
+      (backward ? site.backward : site.forward)(ctx);
+      return 0;
+    }
     bool pushed_state = false;
     KernelState* const state =
         acquire_kernel_state(f_, op.aux, site, call, pushed_state);
     KernelCtx& ctx = f_.ctxs[op.aux];
     init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state, state);
-    const bool backward =
-        call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
     TapeArena& tape = f_.tape;
     bind_kernel_views(op, site, ctx, backward);
     const int64_t len = site.scratch_len;
@@ -2001,7 +2032,13 @@ struct ColdCtx {
     throw std::logic_error("StanLIR: bad adjoint mode");
   }
 
-  [[gnu::noinline]] int32_t exec_fallback_op(OpId oi) const {
+  int32_t exec_kernel_op(const Op& op) const {
+    if (op.flags & kCompensated) [[unlikely]]
+      return exec_kernel_fold(op);
+    return exec_kernel_cold(op);
+  }
+
+  int32_t exec_fallback_op(OpId oi) const {
     const Op op = m_.op(oi);
     switch (op.kind) {
       case OpKind::Ternary: {  // a LogMix over vectors
@@ -3228,60 +3265,30 @@ enum class VmOp : uint8_t {
   FallbackOp,
   Fail,  // throws vm_fail_message(flags): malformed control flow
   // Constants & copies
-  ConstS,
-  ConstV,
+  Const,
   ArgCopy,
-  SCopy,
-  VCopy,
+  Copy,
   Broadcast,
   AssignParallel,
-  // Scalar unary
-  SNeg,
-  SExp,
-  SLog,
-  SSqrt,
-  SSquare,
-  SInv,
-  SFabs,
-  SInvLogit,
-  SLog1pExp,
-  SLgamma,
-  SLog1p,
-  SLog1m,
-  SNot,
-  SUnaryGen,
-  // Vector unary
+  // Unary
+  SUnary,
   VUnary,
-  // Scalar binary
+  // Binary
   SAdd,
   SSub,
   SMul,
   SDiv,
-  SPow,
   SBinGen,
-  // Vector binary (same-len and broadcast)
-  VAdd,
-  VSub,
-  VMul,
-  VDiv,
-  VBinGen,
+  VBin,
   // Ternary
-  SFmaStd,
-  SFmaContracted,
-  SLogMix,
+  SFma,
   VFma,
   // Comparisons & select & casts
-  SLt,
-  SLe,
-  SGt,
-  SGe,
-  SEq,
-  SNe,
+  SCmp,
   VCmp,
   SSelect,
   VSelect,
-  SCastI1,
-  SCastI32,
+  SCast,
   // Indexing & gather
   Extract1D,
   Extract2D,
@@ -3290,62 +3297,35 @@ enum class VmOp : uint8_t {
   Gather,
   CheckIndex,
   // Target
-  TargetAddS,
-  TargetAddSComp,
-  TargetAddV,
-  TargetAddVComp,
+  TargetAdd,
   TargetAddCapture,
   // Tape
-  TapePushF64S,
-  TapePushF64V,
+  TapePushF64,
   TapeCheckF64,
-  TapePopF64S,
-  TapePopF64V,
-  TapeReadF64S,
-  TapeReadF64V,
+  TapePopF64,
   TapePushBit,
-  TapePushBitConst,
   TapePopBit,
-  TapeReadBit,
   TapePushTrip,
   TapePopTrip,
-  TapeReadTrip,
   // Adjoint zero / read
   AdjZeroPrefix,
-  AdjZeroS,
-  AdjZeroV,
-  AdjReadS,
-  AdjReadV,
+  AdjZero,
+  AdjRead,
   AdjRead1D,
   // Adjoint accumulate
   AdjWholeS,
-  AdjWholeSOw,
   AdjWholeV,
   AdjWholeSum,
   AdjWholeBcast,
-  AdjLpS,
-  AdjLpSOw,
-  AdjLpV,
+  AdjLp,
   AdjIndex1D,
-  AdjUnaryNegS,
-  AdjUnaryExpS,
-  AdjUnaryLogS,
-  AdjUnarySquareS,
-  AdjUnarySqrtS,
-  AdjUnaryGenS,
+  AdjUnaryS,
   AdjUnaryV,
-  AdjBinAddS,
-  AdjBinSubS,
-  AdjBinMulS,
+  AdjBinS,
   AdjBinGen,
   AdjFmaRule,
   AdjFmaFold,
-  // Kernels
-  CallKernelNoexceptFwd,
-  CallKernelNoexceptBwd,
-  CallKernelFwd,
-  CallKernelBwd,
-  DensityBwd,
+  CallKernel,
   // Control flow
   Jump,
   JumpIfZero,
@@ -3381,43 +3361,6 @@ struct VmCopyPair {
 
 using namespace vmvec;
 
-struct VmDensityArg {
-  uint32_t adj_off;
-  uint32_t len;
-  // 64 bits: a kernel that repeats one operand can need more scratch than
-  // the frame has values.
-  int64_t scratch_off;
-};
-
-struct VmDensityBwd {
-  int64_t scratch_len;
-  uint32_t out_adj_off;  // kNone if inactive
-  uint32_t first_arg;
-  uint32_t n_args;
-  uint8_t is_read;
-  uint8_t ow;
-};
-
-struct VmKernelCall {
-  KernelCtx* ctx;
-  KernelFn fn;
-  const KernelSite* site;
-  const int32_t* idata;
-  int64_t n_idata;
-  KernelState* state;
-  int64_t scratch_len;
-  Desc in[6];
-  Desc in_adj[6];
-  Desc out;
-  Desc out2;
-  Desc out_adj_vec;
-  const double* out_adj_ptr;
-  const double* out2_adj_ptr;
-  uint8_t unit_seed;
-  uint8_t n_in;
-  uint8_t save_or_read;  // ForwardSaveScratch / BackwardRead
-};
-
 struct VmFunc {
   static constexpr uint32_t kInlineCap = 8;
   VmInst inline_code[kInlineCap];
@@ -3429,9 +3372,6 @@ struct VmFunc {
   std::vector<VmFmaRule> fma_rules;
   std::vector<VmFmaFoldRule> fma_fold_rules;
   std::vector<VmUnaryVRule> unary_v_rules;
-  std::vector<VmDensityArg> density_args;
-  std::vector<VmDensityBwd> density_bwds;
-  std::vector<VmKernelCall> kernels;
   // The bodies of the kForChunkReduce loops that VmOp::ForChunk runs,
   // compiled with their TargetAdds recording into VmScratch::capture, and
   // the offset of each loop's induction variable.
@@ -3543,16 +3483,6 @@ class VmCompiler {
     const uint32_t comp = fn_.comp_cell[cell];
     return comp == kNone ? kNone : (uint32_t)fn_.adj_cell_offset[comp];
   }
-  double* kptr(ValueId v) const {
-    if (v.v < skips_.n_source && skips_.source[v.v] >= 0) {
-      const Op sop = m_.op(OpId{(uint32_t)skips_.source[v.v]});
-      const double* pool =
-          f_.pool ? f_.pool : (m_.pool.empty() ? nullptr : m_.pool.data());
-      const double* base = sop.kind == OpKind::Const ? pool : f_.data;
-      if (base) return const_cast<double*>(base + sop.aux);
-    }
-    return f_.vals + m_.val_offset[v.v];
-  }
   bool filled_const(OpId oi) const {
     return oi.v < skips_.n && skips_.skip[oi.v] == 1;
   }
@@ -3642,10 +3572,7 @@ class VmCompiler {
       const uint32_t s = voff(src[k]), d = voff(dst[k]);
       if (s == d) continue;
       const int64_t len = vlen(dst[k]);
-      if (len == 1)
-        emit(VmOp::SCopy, 0, 0, d, s);
-      else if (len > 1)
-        emit(VmOp::VCopy, 0, 0, d, s, (uint32_t)len);
+      if (len > 0) emit(VmOp::Copy, 0, 0, d, s, (uint32_t)len);
     }
   }
 
@@ -3668,11 +3595,8 @@ class VmCompiler {
       case OpKind::Const: {
         if (filled_const(oi)) return;
         const ValueId y = m_.out(op);
-        const int64_t len = vlen(y);
-        if (len == 1)
-          emit(VmOp::ConstS, 0, 0, voff(y), op.aux);
-        else if (len > 1)
-          emit(VmOp::ConstV, 0, 0, voff(y), op.aux, (uint32_t)len);
+        if (const int64_t len = vlen(y); len > 0)
+          emit(VmOp::Const, 0, 0, voff(y), op.aux, (uint32_t)len);
         return;
       }
       case OpKind::Arg: {
@@ -3687,50 +3611,8 @@ class VmCompiler {
         const int64_t len = vlen(y);
         const uint32_t yo = voff(y), xo = voff(x);
         if (len == 1) {
-          switch ((UnaryOp)op.sub) {
-            case UnaryOp::Neg:
-              emit(VmOp::SNeg, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Exp:
-              emit(VmOp::SExp, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Log:
-              emit(VmOp::SLog, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Sqrt:
-              emit(VmOp::SSqrt, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Square:
-              emit(VmOp::SSquare, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Inv:
-              emit(VmOp::SInv, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Fabs:
-              emit(VmOp::SFabs, 0, 0, yo, xo);
-              return;
-            case UnaryOp::InvLogit:
-              emit(VmOp::SInvLogit, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Log1pExp:
-              emit(VmOp::SLog1pExp, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Lgamma:
-              emit(VmOp::SLgamma, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Log1p:
-              emit(VmOp::SLog1p, 0, (uint16_t)op.aux, yo, xo);
-              return;
-            case UnaryOp::Log1m:
-              emit(VmOp::SLog1m, 0, 0, yo, xo);
-              return;
-            case UnaryOp::Not:
-              emit(VmOp::SNot, 0, 0, yo, xo);
-              return;
-            default:
-              emit(VmOp::SUnaryGen, (uint8_t)op.sub, 0, yo, xo, op.aux);
-              return;
-          }
+          emit(VmOp::SUnary, (uint8_t)op.sub, 0, yo, xo, op.aux);
+          return;
         }
         const uint16_t alias = ranges_overlap(yo, len, xo, vlen(x)) ? 1u : 0u;
         emit(VmOp::VUnary, (uint8_t)op.sub, alias, yo, xo, (uint32_t)len,
@@ -3755,9 +3637,6 @@ class VmCompiler {
             case BinaryOp::Div:
               emit(VmOp::SDiv, 0, 0, yo, ao, bo);
               return;
-            case BinaryOp::Pow:
-              emit(VmOp::SPow, 0, 0, yo, ao, bo);
-              return;
             default:
               emit(VmOp::SBinGen, (uint8_t)op.sub, 0, yo, ao, bo);
               return;
@@ -3770,60 +3649,36 @@ class VmCompiler {
             (ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb))
                 ? 4u
                 : 0u;
-        const uint8_t strides = (uint8_t)((sa << 1) | sb | alias);
-        switch ((BinaryOp)op.sub) {
-          case BinaryOp::Add:
-            emit(VmOp::VAdd, strides, 0, yo, ao, bo, (uint32_t)len);
-            return;
-          case BinaryOp::Sub:
-            emit(VmOp::VSub, strides, 0, yo, ao, bo, (uint32_t)len);
-            return;
-          case BinaryOp::Mul:
-            emit(VmOp::VMul, strides, 0, yo, ao, bo, (uint32_t)len);
-            return;
-          case BinaryOp::Div:
-            emit(VmOp::VDiv, strides, 0, yo, ao, bo, (uint32_t)len);
-            return;
-          default:
-            emit(VmOp::VBinGen, (uint8_t)op.sub, (uint16_t)((sa << 1) | sb), yo,
-                 ao, bo, (uint32_t)len);
-            return;
-        }
+        const uint16_t strides = (uint16_t)((sa << 1) | sb | alias);
+        emit(VmOp::VBin, (uint8_t)op.sub, strides, yo, ao, bo, (uint32_t)len);
+        return;
       }
       case OpKind::Ternary: {
         const ValueId a = m_.in(op, 0), b = m_.in(op, 1), c = m_.in(op, 2),
                       y = m_.out(op);
         const int64_t len = vlen(y);
-        const bool mix = (TernaryOp)op.sub == TernaryOp::LogMix;
+        if ((TernaryOp)op.sub == TernaryOp::LogMix) {
+          emit_fallback(oi);
+          return;
+        }
         if (len == 1) {
-          if (mix) {
-            emit(VmOp::SLogMix, 0, 0, voff(y), voff(a), voff(b), voff(c));
-          } else if (op.aux & kFmaContracted) {
-            emit(VmOp::SFmaContracted, (uint8_t)op.aux, 0, voff(y), voff(a),
-                 voff(b), voff(c));
-          } else {
-            emit(VmOp::SFmaStd, 0, 0, voff(y), voff(a), voff(b), voff(c));
-          }
+          emit(VmOp::SFma, (uint8_t)op.aux, 0, voff(y), voff(a), voff(b),
+               voff(c));
           return;
         }
-        if (!mix) {
-          const int64_t la = vlen(a), lb = vlen(b), lc = vlen(c);
-          const uint32_t yo = voff(y), ao = voff(a), bo = voff(b), co = voff(c);
-          const uint8_t sa = la == 1 ? 0 : 1;
-          const uint8_t sb = lb == 1 ? 0 : 1;
-          const uint8_t sc = lc == 1 ? 0 : 1;
-          const uint16_t alias = (ranges_overlap(yo, len, ao, la) ||
-                                  ranges_overlap(yo, len, bo, lb) ||
-                                  ranges_overlap(yo, len, co, lc))
-                                     ? 8u
-                                     : 0u;
-          const uint16_t strides =
-              (uint16_t)((sa << 2) | (sb << 1) | sc | alias);
-          emit(VmOp::VFma, (uint8_t)op.aux, strides, yo, ao, bo, co,
-               (uint32_t)len);
-          return;
-        }
-        emit_fallback(oi);
+        const int64_t la = vlen(a), lb = vlen(b), lc = vlen(c);
+        const uint32_t yo = voff(y), ao = voff(a), bo = voff(b), co = voff(c);
+        const uint8_t sa = la == 1 ? 0 : 1;
+        const uint8_t sb = lb == 1 ? 0 : 1;
+        const uint8_t sc = lc == 1 ? 0 : 1;
+        const uint16_t alias =
+            (ranges_overlap(yo, len, ao, la) ||
+             ranges_overlap(yo, len, bo, lb) || ranges_overlap(yo, len, co, lc))
+                ? 8u
+                : 0u;
+        const uint16_t strides = (uint16_t)((sa << 2) | (sb << 1) | sc | alias);
+        emit(VmOp::VFma, (uint8_t)op.aux, strides, yo, ao, bo, co,
+             (uint32_t)len);
         return;
       }
       case OpKind::Cmp: {
@@ -3831,29 +3686,8 @@ class VmCompiler {
         const int64_t len = vlen(y);
         const uint32_t yo = voff(y), ao = voff(a), bo = voff(b);
         if (len == 1) {
-          switch ((CmpOp)op.sub) {
-            case CmpOp::Lt:
-              emit(VmOp::SLt, 0, 0, yo, ao, bo);
-              return;
-            case CmpOp::Le:
-              emit(VmOp::SLe, 0, 0, yo, ao, bo);
-              return;
-            case CmpOp::Gt:
-              emit(VmOp::SGt, 0, 0, yo, ao, bo);
-              return;
-            case CmpOp::Ge:
-              emit(VmOp::SGe, 0, 0, yo, ao, bo);
-              return;
-            case CmpOp::Eq:
-              emit(VmOp::SEq, 0, 0, yo, ao, bo);
-              return;
-            case CmpOp::Ne:
-              emit(VmOp::SNe, 0, 0, yo, ao, bo);
-              return;
-            default:
-              emit_fallback(oi);
-              return;
-          }
+          emit(VmOp::SCmp, (uint8_t)op.sub, 0, yo, ao, bo);
+          return;
         }
         const uint8_t sa = vlen(a) == 1 ? 0 : 1;
         const uint8_t sb = vlen(b) == 1 ? 0 : 1;
@@ -3880,18 +3714,14 @@ class VmCompiler {
         const ValueId x = m_.in(op, 0), y = m_.out(op);
         const int64_t len = vlen(y);
         if (len == 1) {
-          switch ((CastOp)op.sub) {
-            case CastOp::ToF64:
-              if (voff(y) != voff(x)) emit(VmOp::SCopy, 0, 0, voff(y), voff(x));
-              return;
-            case CastOp::ToI1:
-              emit(VmOp::SCastI1, 0, 0, voff(y), voff(x));
-              return;
-            case CastOp::ToI32:
-              emit(VmOp::SCastI32, 0, 0, voff(y), voff(x));
-              return;
-            default:
-              break;
+          const CastOp cop = (CastOp)op.sub;
+          if (cop == CastOp::ToF64) {
+            if (voff(y) != voff(x)) emit(VmOp::Copy, 0, 0, voff(y), voff(x), 1);
+            return;
+          }
+          if (cop == CastOp::ToI1 || cop == CastOp::ToI32) {
+            emit(VmOp::SCast, (uint8_t)cop, 0, voff(y), voff(x));
+            return;
           }
         }
         emit_fallback(oi);
@@ -3947,24 +3777,17 @@ class VmCompiler {
           return;
         }
         if (voff(x) == voff(y)) return;
-        if (len == 1)
-          emit(VmOp::SCopy, 0, 0, voff(y), voff(x));
-        else if (len > 1)
-          emit(VmOp::VCopy, 0, 0, voff(y), voff(x), (uint32_t)len);
+        if (len > 0) emit(VmOp::Copy, 0, 0, voff(y), voff(x), (uint32_t)len);
         return;
       }
       case OpKind::TargetAdd: {
         const ValueId x = m_.in(op, 0);
         const int64_t len = vlen(x);
-        const bool comp = (op.flags & kCompensated) != 0;
+        const uint8_t comp = (op.flags & kCompensated) ? 1 : 0;
         if (capture_)
-          emit(VmOp::TargetAddCapture, comp ? 1 : 0, 0, voff(x), (uint32_t)len,
-               oi.v);
-        else if (len == 1)
-          emit(comp ? VmOp::TargetAddSComp : VmOp::TargetAddS, 0, 0, voff(x));
+          emit(VmOp::TargetAddCapture, comp, 0, voff(x), (uint32_t)len, oi.v);
         else
-          emit(comp ? VmOp::TargetAddVComp : VmOp::TargetAddV, 0, 0, voff(x),
-               (uint32_t)len);
+          emit(VmOp::TargetAdd, comp, 0, voff(x), (uint32_t)len);
         return;
       }
       case OpKind::CheckIndex: {
@@ -3976,31 +3799,23 @@ class VmCompiler {
       case OpKind::TapePushF64: {
         for (int k = 0; k < op.n_in; ++k) {
           const ValueId x = m_.in(op, k);
-          const int64_t len = vlen(x);
-          if (len == 1)
-            emit(VmOp::TapePushF64S, 0, 0, voff(x));
-          else if (len > 0)
-            emit(VmOp::TapePushF64V, 0, 0, voff(x), (uint32_t)len);
+          if (const int64_t len = vlen(x); len > 0)
+            emit(VmOp::TapePushF64, 0, 0, voff(x), (uint32_t)len);
         }
         return;
       }
       case OpKind::TapePopF64:
       case OpKind::TapeReadF64: {
-        const bool read = op.kind == OpKind::TapeReadF64;
+        const uint8_t read = op.kind == OpKind::TapeReadF64 ? 1 : 0;
         if (op.n_out > 1) {
           int64_t total = 0;
           for (int k = 0; k < op.n_out; ++k) total += vlen(m_.out(op, k));
-          if (total > 0)
-            emit(VmOp::TapeCheckF64, read ? 1 : 0, 0, (uint32_t)total);
+          if (total > 0) emit(VmOp::TapeCheckF64, read, 0, (uint32_t)total);
         }
         for (int k = op.n_out - 1; k >= 0; --k) {
           const ValueId y = m_.out(op, k);
-          const int64_t len = vlen(y);
-          if (len == 1)
-            emit(read ? VmOp::TapeReadF64S : VmOp::TapePopF64S, 0, 0, voff(y));
-          else if (len > 0)
-            emit(read ? VmOp::TapeReadF64V : VmOp::TapePopF64V, 0, 0, voff(y),
-                 (uint32_t)len);
+          if (const int64_t len = vlen(y); len > 0)
+            emit(VmOp::TapePopF64, read, 0, voff(y), (uint32_t)len);
         }
         return;
       }
@@ -4011,7 +3826,7 @@ class VmCompiler {
         emit(VmOp::TapePopBit, 0, 0, voff(m_.out(op)));
         return;
       case OpKind::TapeReadBit:
-        emit(VmOp::TapeReadBit, 0, 0, voff(m_.out(op)));
+        emit(VmOp::TapePopBit, 1, 0, voff(m_.out(op)));
         return;
       case OpKind::TapePushTrip:
         emit(VmOp::TapePushTrip, 0, 0, voff(m_.in(op, 0)));
@@ -4020,7 +3835,7 @@ class VmCompiler {
         emit(VmOp::TapePopTrip, 0, 0, voff(m_.out(op)));
         return;
       case OpKind::TapeReadTrip:
-        emit(VmOp::TapeReadTrip, 0, 0, voff(m_.out(op)));
+        emit(VmOp::TapePopTrip, 1, 0, voff(m_.out(op)));
         return;
       case OpKind::AdjZero: {
         if (op.law & kAdjZeroPrefix) {
@@ -4029,11 +3844,8 @@ class VmCompiler {
         }
         const ValueId v = m_.in(op, 0);
         if (op.n_in == 1 && has_cell(v)) {
-          const int64_t len = vlen(v);
-          if (len == 1)
-            emit(VmOp::AdjZeroS, 0, 0, coff(v));
-          else if (len > 1)
-            emit(VmOp::AdjZeroV, 0, 0, coff(v), (uint32_t)len);
+          if (const int64_t len = vlen(v); len > 0)
+            emit(VmOp::AdjZero, 0, 0, coff(v), (uint32_t)len);
           return;
         }
         emit_fallback(oi);
@@ -4046,11 +3858,8 @@ class VmCompiler {
           return;
         }
         if (op.n_in == 1) {
-          const int64_t len = vlen(y);
-          if (len == 1)
-            emit(VmOp::AdjReadS, 0, 0, voff(y), coff(v));
-          else if (len > 1)
-            emit(VmOp::AdjReadV, 0, 0, voff(y), coff(v), (uint32_t)len);
+          if (const int64_t len = vlen(y); len > 0)
+            emit(VmOp::AdjRead, 0, 0, voff(y), coff(v), (uint32_t)len);
           return;
         }
         if (op.n_in == 2 && (m_.type(v).rank == 1 || vlen(m_.in(op, 1)) == 1)) {
@@ -4066,7 +3875,7 @@ class VmCompiler {
         return;
       case OpKind::CallKernel:
       case OpKind::Rng:
-        compile_kernel(oi, op);
+        emit(VmOp::CallKernel, 0, 0, oi.v);
         return;
       case OpKind::If:
         compile_if(oi, op);
@@ -4135,7 +3944,7 @@ class VmCompiler {
         const int64_t ld = vlen(dst), ls = vlen(src);
         const uint32_t co = coff(dst), so = voff(src);
         if (ld == 1 && ls == 1) {
-          emit(ow ? VmOp::AdjWholeSOw : VmOp::AdjWholeS, 0, 0, co, so);
+          emit(VmOp::AdjWholeS, ow ? 1 : 0, 0, co, so);
         } else if (ld == ls) {
           emit(VmOp::AdjWholeV, ow ? 1 : 0, 0, co, so, (uint32_t)ld);
         } else if (ld == 1) {
@@ -4155,7 +3964,7 @@ class VmCompiler {
         }
         const int64_t ld = vlen(dst);
         if (ld == 1)
-          emit(VmOp::AdjWholeSOw, 0, 0, coff(dst), voff(src));
+          emit(VmOp::AdjWholeS, 1, 0, coff(dst), voff(src));
         else
           emit(VmOp::AdjWholeV, 1, 0, coff(dst), voff(src), (uint32_t)ld);
         return;
@@ -4169,7 +3978,7 @@ class VmCompiler {
         const int64_t ld = vlen(dst);
         const uint32_t so = voff(src) + op.aux;
         if (ld == 1)
-          emit(ow ? VmOp::AdjWholeSOw : VmOp::AdjWholeS, 0, 0, coff(dst), so);
+          emit(VmOp::AdjWholeS, ow ? 1 : 0, 0, coff(dst), so);
         else
           emit(VmOp::AdjWholeV, ow ? 1 : 0, 0, coff(dst), so, (uint32_t)ld);
         return;
@@ -4180,11 +3989,7 @@ class VmCompiler {
           emit_fallback(oi);
           return;
         }
-        const int64_t ld = vlen(dst);
-        if (ld == 1)
-          emit(ow ? VmOp::AdjLpSOw : VmOp::AdjLpS, 0, 0, coff(dst));
-        else
-          emit(VmOp::AdjLpV, ow ? 1 : 0, 0, coff(dst), (uint32_t)ld);
+        emit(VmOp::AdjLp, ow ? 1 : 0, 0, coff(dst), (uint32_t)vlen(dst));
         return;
       }
       case AdjMode::Index: {
@@ -4209,27 +4014,8 @@ class VmCompiler {
         const uint32_t co = coff(dst), xo = voff(x), yo = voff(y),
                        so = voff(seed);
         if (len == 1) {
-          const UnaryOp uop = (UnaryOp)(op.aux & 0xFFFFu);
-          switch (uop) {
-            case UnaryOp::Neg:
-              emit(VmOp::AdjUnaryNegS, ow ? 1 : 0, 0, co, so);
-              return;
-            case UnaryOp::Exp:
-              emit(VmOp::AdjUnaryExpS, ow ? 1 : 0, 0, co, yo, so);
-              return;
-            case UnaryOp::Log:
-              emit(VmOp::AdjUnaryLogS, ow ? 1 : 0, 0, co, xo, so);
-              return;
-            case UnaryOp::Square:
-              emit(VmOp::AdjUnarySquareS, ow ? 1 : 0, 0, co, xo, so);
-              return;
-            case UnaryOp::Sqrt:
-              emit(VmOp::AdjUnarySqrtS, ow ? 1 : 0, 0, co, yo, so);
-              return;
-            default:
-              emit(VmOp::AdjUnaryGenS, ow ? 1 : 0, 0, co, xo, yo, so, op.aux);
-              return;
-          }
+          emit(VmOp::AdjUnaryS, ow ? 1 : 0, 0, co, xo, yo, so, op.aux);
+          return;
         }
         const uint32_t idx = (uint32_t)vm_->unary_v_rules.size();
         vm_->unary_v_rules.push_back(
@@ -4250,21 +4036,11 @@ class VmCompiler {
         const uint32_t cb = act_b ? coff(db) : kNone;
         const int64_t len = vlen(seed);
         const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-        if (len == 1) {
-          switch (bop) {
-            case BinaryOp::Add:
-              emit(VmOp::AdjBinAddS, ow ? 1 : 0, 0, ca, cb, voff(seed));
-              return;
-            case BinaryOp::Sub:
-              emit(VmOp::AdjBinSubS, ow ? 1 : 0, 0, ca, cb, voff(seed));
-              return;
-            case BinaryOp::Mul:
-              emit(VmOp::AdjBinMulS, ow ? 1 : 0, 0, ca, cb, voff(a), voff(b),
-                   voff(seed));
-              return;
-            default:
-              break;
-          }
+        if (len == 1 && (bop == BinaryOp::Add || bop == BinaryOp::Sub ||
+                         bop == BinaryOp::Mul)) {
+          emit(VmOp::AdjBinS, ow ? 1 : 0, (uint16_t)bop, ca, cb, voff(a),
+               voff(b), voff(seed));
+          return;
         }
         const uint32_t idx = (uint32_t)vm_->bin_rules.size();
         vm_->bin_rules.push_back(
@@ -4310,123 +4086,6 @@ class VmCompiler {
     }
   }
 
-  void compile_kernel(OpId oi, const Op& op) {
-    if (op.flags & kCompensated) {
-      emit_fallback(oi);
-      return;
-    }
-    if (op.kind == OpKind::CallKernel &&
-        op.sub >= (uint16_t)KernelCall::DensityBackwardPop) {
-      const KernelSite& site = m_.sites[op.aux];
-      const int n = op.law;
-      const DensityMode mode = DensityMode::of(site.variant);
-      const ValueId out0 = m_.in(op, 2 * n);
-      const uint32_t first_arg = (uint32_t)vm_->density_args.size();
-      int64_t off = 0;
-      for (int k = 0; k < n; ++k) {
-        const ValueId orig = m_.in(op, k);
-        const int64_t lk = vlen(m_.in(op, n + k));
-        if (mode.is_active(k) && ((site.adjoint_mask >> k) & 1u) &&
-            has_cell(orig)) {
-          vm_->density_args.push_back({coff(orig), (uint32_t)lk, off});
-        }
-        off += lk;
-      }
-      const uint32_t n_args = (uint32_t)vm_->density_args.size() - first_arg;
-      const uint32_t idx = (uint32_t)vm_->density_bwds.size();
-      vm_->density_bwds.push_back(
-          {site.scratch_len, has_cell(out0) ? coff(out0) : kNone, first_arg,
-           n_args,
-           (uint8_t)((KernelCall)op.sub == KernelCall::DensityBackwardRead),
-           (uint8_t)((op.flags & kAdjOverwrite) != 0)});
-      emit(VmOp::DensityBwd, 0, 0, idx);
-      return;
-    }
-    const KernelSite& site = m_.sites[op.aux];
-    if (site.state_stack) {
-      emit_fallback(oi);
-      return;
-    }
-    const KernelCall call = (KernelCall)op.sub;
-    const bool backward =
-        call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
-    if (!backward && op.n_in > 6) {
-      emit_fallback(oi);
-      return;
-    }
-    if (backward && op.law > 6) {
-      emit_fallback(oi);
-      return;
-    }
-    VmKernelCall kc{};
-    kc.ctx = &f_.ctxs[op.aux];
-    kc.fn = backward ? site.backward : site.forward;
-    kc.site = &site;
-    kc.idata = site.idata.empty() ? nullptr : site.idata.data();
-    kc.n_idata = (int64_t)site.idata.size();
-    kc.state = f_.states ? f_.states[op.aux] : nullptr;
-    kc.scratch_len = site.scratch_len;
-    kc.unit_seed =
-        (uint8_t)((site.unit_seed ? kCtxUnitSeed : 0) |
-                  ((op.flags & kAdjOverwrite) ? kCtxAdjOverwrite : 0));
-    if (!backward) {
-      kc.n_in = (uint8_t)op.n_in;
-      for (int k = 0; k < op.n_in; ++k) {
-        const ValueId v = m_.in(op, k);
-        kc.in[k] = Desc{kptr(v), vlen(v)};
-      }
-      const ValueId o0 = m_.out(op, 0);
-      kc.out = Desc{f_.vals + voff(o0), vlen(o0)};
-      if (op.n_out > 1) {
-        const ValueId o1 = m_.out(op, 1);
-        kc.out2 = Desc{f_.vals + voff(o1), vlen(o1)};
-      } else {
-        kc.out2 = Desc{nullptr, 0};
-      }
-      kc.save_or_read = (uint8_t)(call == KernelCall::ForwardSaveScratch);
-    } else {
-      const int n = op.law;
-      const int k_out = (op.n_in - 2 * n) / 2;
-      kc.n_in = (uint8_t)n;
-      for (int k = 0; k < n; ++k) {
-        const ValueId orig = m_.in(op, k), val = m_.in(op, n + k);
-        kc.in[k] = Desc{kptr(val), vlen(val)};
-        const bool receives = has_cell(orig) && ((site.adjoint_mask >> k) & 1u);
-        kc.in_adj[k] =
-            Desc{receives ? (f_.adj + coff(orig)) : nullptr, vlen(orig)};
-      }
-      const ValueId out0 = m_.in(op, 2 * n), val0 = m_.in(op, 2 * n + k_out);
-      kc.out = Desc{f_.vals + voff(val0), vlen(val0)};
-      if (has_cell(out0)) {
-        double* c0 = f_.adj + coff(out0);
-        kc.out_adj_vec = Desc{c0, vlen(out0)};
-        kc.out_adj_ptr = vlen(out0) > 0 ? c0 : nullptr;
-      } else {
-        kc.out_adj_vec = Desc{nullptr, vlen(out0)};
-        kc.out_adj_ptr = nullptr;
-      }
-      if (k_out > 1) {
-        const ValueId out1 = m_.in(op, 2 * n + 1),
-                      val1 = m_.in(op, 2 * n + k_out + 1);
-        kc.out2 = Desc{f_.vals + voff(val1), vlen(val1)};
-        kc.out2_adj_ptr =
-            has_cell(out1) && vlen(out1) > 0 ? (f_.adj + coff(out1)) : nullptr;
-      } else {
-        kc.out2 = Desc{nullptr, 0};
-        kc.out2_adj_ptr = nullptr;
-      }
-      kc.save_or_read = (uint8_t)(call == KernelCall::BackwardRead);
-    }
-    const uint32_t idx = (uint32_t)vm_->kernels.size();
-    vm_->kernels.push_back(kc);
-    if (calls_directly(site)) {
-      emit(backward ? VmOp::CallKernelNoexceptBwd : VmOp::CallKernelNoexceptFwd,
-           0, 0, idx);
-    } else {
-      emit(backward ? VmOp::CallKernelBwd : VmOp::CallKernelFwd, 0, 0, idx);
-    }
-  }
-
   // The copies of a yield's operands from `first` on into dst, or, when it
   // has another number of them, an instruction that throws if it runs.
   void emit_yield(OpId y, int first, const ValueId* dst, size_t n,
@@ -4451,7 +4110,7 @@ class VmCompiler {
     OpId yt;
     compile_region(rt, yt);
     if (op.n_out > 0) emit_yield(yt, 0, outs, op.n_out, false);
-    if (op.law & kIfPushBit) emit(VmOp::TapePushBitConst, 1);
+    if (op.law & kIfPushBit) emit(VmOp::TapePushBit, 1, 1);
     const bool has_else = !re.ops.empty() || (op.law & kIfPushBit);
     uint32_t jmp_pc = kNone;
     if (has_else) jmp_pc = emit(VmOp::Jump, 0, 0, 0);
@@ -4460,7 +4119,7 @@ class VmCompiler {
       OpId ye;
       compile_region(re, ye);
       if (op.n_out > 0) emit_yield(ye, 0, outs, op.n_out, false);
-      if (op.law & kIfPushBit) emit(VmOp::TapePushBitConst, 0);
+      if (op.law & kIfPushBit) emit(VmOp::TapePushBit, 1, 0);
       inst_at(jmp_pc).a = code_size();
     }
   }
@@ -4581,6 +4240,13 @@ class VmCompiler {
       OpId{op_id});
 }
 
+[[gnu::noinline]] int32_t vm_run_kernel(const Module& m, uint32_t fn_idx,
+                                        IrFrame& f, Skips skips,
+                                        uint32_t op_id) {
+  return ColdCtx{m, m.functions[fn_idx], f, skips}.exec_kernel_op(
+      m.op(OpId{op_id}));
+}
+
 [[noreturn, gnu::noinline]] void vm_fail(uint8_t why) {
   throw std::logic_error(vm_fail_message(why));
 }
@@ -4607,62 +4273,17 @@ int32_t vm_run_chunk_for(const VmFunc::ChunkLoop& cl, const Module& m,
   }
 }
 
-[[gnu::noinline]] void vm_density_bwd(const VmDensityBwd& d,
-                                      const VmDensityArg* args, TapeArena& tape,
-                                      double* __restrict adj) {
-  density_bwd_apply(tape, d.scratch_len, d.is_read, d.ow,
-                    d.out_adj_off != kNone ? adj + d.out_adj_off : nullptr,
-                    [&](auto&& apply) {
-                      for (uint32_t k = 0; k < d.n_args; ++k)
-                        apply(adj + args[k].adj_off, args[k].scratch_off,
-                              args[k].len);
-                    });
+[[gnu::noinline]] double vm_unary_value(UnaryOp op, uint32_t aux, double x) {
+  return unary_value(op, aux, x);
 }
 
-// The fields that VmCompiler::compile_kernel bound, and the call's views.
-void vm_bind_kernel(const VmKernelCall& kc, IrFrame& f, bool backward) {
-  KernelCtx& ctx = *kc.ctx;
-  init_kernel_ctx_meta(ctx, *kc.site, kc.unit_seed, f.eval_state, kc.state);
-  ctx.n_in = kc.n_in;
-  for (uint8_t k = 0; k < kc.n_in; ++k) {
-    ctx.in[k] = kc.in[k];
-    if (backward) ctx.in_adj[k] = kc.in_adj[k];
-  }
-  ctx.out = kc.out;
-  ctx.out2 = kc.out2;
-  if (backward) {
-    ctx.out_adj_vec = kc.out_adj_vec;
-    ctx.out_adj = kc.out_adj_ptr ? *kc.out_adj_ptr : 0.0;
-    ctx.out2_adj = kc.out2_adj_ptr ? *kc.out2_adj_ptr : 0.0;
-  } else {
-    ctx.out_adj = 0.0;
-    ctx.out_adj_vec = Desc{nullptr, 0};
-    ctx.out2_adj = 0.0;
-  }
+[[gnu::noinline]] double vm_binary_value(BinaryOp op, double a, double b) {
+  return binary_value(op, a, b);
 }
 
-[[gnu::noinline]] int32_t vm_call_kernel_fwd(const VmKernelCall& kc,
-                                             IrFrame& f) {
-  vm_bind_kernel(kc, f, false);
-  KernelCtx& ctx = *kc.ctx;
-  TapeArena& tape = f.tape;
-  const int64_t len = kc.scratch_len;
-  const int64_t saved_top = tape.f64_top;
-  int64_t pad = 0;
-  ctx.scratch = tape_alloc_scratch(tape, len, pad);
-  if (stanli_ir_call(&ctx, kc.fn, &f) != 0) return 1;
-  tape_commit_scratch(tape, saved_top, len, pad, kc.save_or_read);
-  return 0;
-}
-
-[[gnu::noinline]] int32_t vm_call_kernel_bwd(const VmKernelCall& kc,
-                                             IrFrame& f) {
-  vm_bind_kernel(kc, f, true);
-  KernelCtx& ctx = *kc.ctx;
-  const int64_t len = kc.scratch_len;
-  ctx.scratch =
-      len > 0 ? tape_pop_scratch(f.tape, len, kc.save_or_read) : nullptr;
-  return stanli_ir_call(&ctx, kc.fn, &f);
+[[gnu::noinline]] void vm_unary_pullback(uint32_t op_aux, double x, double y,
+                                         double t, double& acc) {
+  unary_pullback((UnaryOp)(op_aux & 0xFFFFu), op_aux >> 16, x, y, t, acc);
 }
 
 int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
@@ -4707,112 +4328,58 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
       &&L_Halt,
       &&L_FallbackOp,
       &&L_Fail,
-      &&L_ConstS,
-      &&L_ConstV,
+      &&L_Const,
       &&L_ArgCopy,
-      &&L_SCopy,
-      &&L_VCopy,
+      &&L_Copy,
       &&L_Broadcast,
       &&L_AssignParallel,
-      &&L_SNeg,
-      &&L_SExp,
-      &&L_SLog,
-      &&L_SSqrt,
-      &&L_SSquare,
-      &&L_SInv,
-      &&L_SFabs,
-      &&L_SInvLogit,
-      &&L_SLog1pExp,
-      &&L_SLgamma,
-      &&L_SLog1p,
-      &&L_SLog1m,
-      &&L_SNot,
-      &&L_SUnaryGen,
+      &&L_SUnary,
       &&L_VUnary,
       &&L_SAdd,
       &&L_SSub,
       &&L_SMul,
       &&L_SDiv,
-      &&L_SPow,
       &&L_SBinGen,
-      &&L_VAdd,
-      &&L_VSub,
-      &&L_VMul,
-      &&L_VDiv,
-      &&L_VBinGen,
-      &&L_SFmaStd,
-      &&L_SFmaContracted,
-      &&L_SLogMix,
+      &&L_VBin,
+      &&L_SFma,
       &&L_VFma,
-      &&L_SLt,
-      &&L_SLe,
-      &&L_SGt,
-      &&L_SGe,
-      &&L_SEq,
-      &&L_SNe,
+      &&L_SCmp,
       &&L_VCmp,
       &&L_SSelect,
       &&L_VSelect,
-      &&L_SCastI1,
-      &&L_SCastI32,
+      &&L_SCast,
       &&L_Extract1D,
       &&L_Extract2D,
       &&L_Insert1DInPlace,
       &&L_GatherRun,
       &&L_Gather,
       &&L_CheckIndex,
-      &&L_TargetAddS,
-      &&L_TargetAddSComp,
-      &&L_TargetAddV,
-      &&L_TargetAddVComp,
+      &&L_TargetAdd,
       &&L_TargetAddCapture,
-      &&L_TapePushF64S,
-      &&L_TapePushF64V,
+      &&L_TapePushF64,
       &&L_TapeCheckF64,
-      &&L_TapePopF64S,
-      &&L_TapePopF64V,
-      &&L_TapeReadF64S,
-      &&L_TapeReadF64V,
+      &&L_TapePopF64,
       &&L_TapePushBit,
-      &&L_TapePushBitConst,
       &&L_TapePopBit,
-      &&L_TapeReadBit,
       &&L_TapePushTrip,
       &&L_TapePopTrip,
-      &&L_TapeReadTrip,
       &&L_AdjZeroPrefix,
-      &&L_AdjZeroS,
-      &&L_AdjZeroV,
-      &&L_AdjReadS,
-      &&L_AdjReadV,
+      &&L_AdjZero,
+      &&L_AdjRead,
       &&L_AdjRead1D,
       &&L_AdjWholeS,
-      &&L_AdjWholeSOw,
       &&L_AdjWholeV,
       &&L_AdjWholeSum,
       &&L_AdjWholeBcast,
-      &&L_AdjLpS,
-      &&L_AdjLpSOw,
-      &&L_AdjLpV,
+      &&L_AdjLp,
       &&L_AdjIndex1D,
-      &&L_AdjUnaryNegS,
-      &&L_AdjUnaryExpS,
-      &&L_AdjUnaryLogS,
-      &&L_AdjUnarySquareS,
-      &&L_AdjUnarySqrtS,
-      &&L_AdjUnaryGenS,
+      &&L_AdjUnaryS,
       &&L_AdjUnaryV,
-      &&L_AdjBinAddS,
-      &&L_AdjBinSubS,
-      &&L_AdjBinMulS,
+      &&L_AdjBinS,
       &&L_AdjBinGen,
       &&L_AdjFmaRule,
       &&L_AdjFmaFold,
-      &&L_CallKernelNoexceptFwd,
-      &&L_CallKernelNoexceptBwd,
-      &&L_CallKernelFwd,
-      &&L_CallKernelBwd,
-      &&L_DensityBwd,
+      &&L_CallKernel,
       &&L_Jump,
       &&L_JumpIfZero,
       &&L_ForBlockCheck,
@@ -4854,12 +4421,11 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   vm_fail(ins.flags);
   VM_NEXT()
 
-  VM_CASE(ConstS)
-  vals[ins.a] = pool[ins.b];
-  VM_NEXT()
-
-  VM_CASE(ConstV)
-  std::memcpy(vals + ins.a, pool + ins.b, (size_t)ins.c * sizeof(double));
+  VM_CASE(Const)
+  if (ins.c == 1)
+    vals[ins.a] = pool[ins.b];
+  else
+    std::memcpy(vals + ins.a, pool + ins.b, (size_t)ins.c * sizeof(double));
   VM_NEXT()
 
   VM_CASE(ArgCopy)
@@ -4869,12 +4435,11 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(SCopy)
-  vals[ins.a] = vals[ins.b];
-  VM_NEXT()
-
-  VM_CASE(VCopy)
-  std::memcpy(vals + ins.a, vals + ins.b, (size_t)ins.c * sizeof(double));
+  VM_CASE(Copy)
+  if (ins.c == 1)
+    vals[ins.a] = vals[ins.b];
+  else
+    std::memcpy(vals + ins.a, vals + ins.b, (size_t)ins.c * sizeof(double));
   VM_NEXT()
 
   VM_CASE(Broadcast)
@@ -4885,62 +4450,46 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   vm_assign_parallel(sc, vals, vm.copy_pairs.data() + ins.a, ins.b);
   VM_NEXT()
 
-  VM_CASE(SNeg)
-  vals[ins.a] = -vals[ins.b];
-  VM_NEXT()
-
-  VM_CASE(SExp)
-  vals[ins.a] = unary_value_of<UnaryOp::Exp>(0, vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SLog)
-  vals[ins.a] = unary_value_of<UnaryOp::Log>(0, vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SSqrt)
-  vals[ins.a] = std::sqrt(vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SSquare) {
+  VM_CASE(SUnary) {
     const double x = vals[ins.b];
-    vals[ins.a] = x * x;
+    double r;
+    switch ((UnaryOp)ins.flags) {
+      case UnaryOp::Neg:
+        r = -x;
+        break;
+      case UnaryOp::Square:
+        r = x * x;
+        break;
+      case UnaryOp::Inv:
+        r = 1.0 / x;
+        break;
+      case UnaryOp::Sqrt:
+        r = std::sqrt(x);
+        break;
+      case UnaryOp::Fabs:
+        r = std::fabs(x);
+        break;
+      case UnaryOp::Not:
+        r = x == 0.0 ? 1.0 : 0.0;
+        break;
+      case UnaryOp::Exp:
+        r = unary_value_of<UnaryOp::Exp>(0, x);
+        break;
+      case UnaryOp::Log:
+        r = unary_value_of<UnaryOp::Log>(0, x);
+        break;
+      case UnaryOp::InvLogit:
+        r = stan::math::inv_logit(x);
+        break;
+      case UnaryOp::Log1pExp:
+        r = stan::math::log1p_exp(x);
+        break;
+      default:
+        r = vm_unary_value((UnaryOp)ins.flags, ins.c, x);
+        break;
+    }
+    vals[ins.a] = r;
   }
-  VM_NEXT()
-
-  VM_CASE(SInv)
-  vals[ins.a] = 1.0 / vals[ins.b];
-  VM_NEXT()
-
-  VM_CASE(SFabs)
-  vals[ins.a] = std::fabs(vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SInvLogit)
-  vals[ins.a] = stan::math::inv_logit(vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SLog1pExp)
-  vals[ins.a] = stan::math::log1p_exp(vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SLgamma)
-  vals[ins.a] = unary_value_of<UnaryOp::Lgamma>(0, vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SLog1p)
-  vals[ins.a] = unary_value_of<UnaryOp::Log1p>(ins.aux, vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SLog1m)
-  vals[ins.a] = unary_value_of<UnaryOp::Log1m>(0, vals[ins.b]);
-  VM_NEXT()
-
-  VM_CASE(SNot)
-  vals[ins.a] = vals[ins.b] == 0.0 ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SUnaryGen)
-  vals[ins.a] = unary_value((UnaryOp)ins.flags, ins.c, vals[ins.b]);
   VM_NEXT()
 
   VM_CASE(VUnary)
@@ -4968,84 +4517,70 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   vals[ins.a] = vals[ins.b] / vals[ins.c];
   VM_NEXT()
 
-  VM_CASE(SPow)
-  vals[ins.a] = binary_value_of<BinaryOp::Pow>(vals[ins.b], vals[ins.c]);
-  VM_NEXT()
-
   VM_CASE(SBinGen)
-  vals[ins.a] = binary_value((BinaryOp)ins.flags, vals[ins.b], vals[ins.c]);
+  vals[ins.a] = vm_binary_value((BinaryOp)ins.flags, vals[ins.b], vals[ins.c]);
   VM_NEXT()
 
-  VM_CASE(VAdd)
-  if (ins.flags & 4u)
-    vm_vbin_alias<BinaryOp::Add>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                 ins.d, ins.flags & 3u);
-  else
-    vm_vbin_disjoint<BinaryOp::Add>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                    ins.d, ins.flags);
-  VM_NEXT()
-
-  VM_CASE(VSub)
-  if (ins.flags & 4u)
-    vm_vbin_alias<BinaryOp::Sub>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                 ins.d, ins.flags & 3u);
-  else
-    vm_vbin_disjoint<BinaryOp::Sub>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                    ins.d, ins.flags);
-  VM_NEXT()
-
-  VM_CASE(VMul)
-  if (ins.flags & 4u)
-    vm_vbin_alias<BinaryOp::Mul>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                 ins.d, ins.flags & 3u);
-  else
-    vm_vbin_disjoint<BinaryOp::Mul>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                    ins.d, ins.flags);
-  VM_NEXT()
-
-  VM_CASE(VDiv)
-  if (ins.flags & 4u)
-    vm_vbin_alias<BinaryOp::Div>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                 ins.d, ins.flags & 3u);
-  else
-    vm_vbin_disjoint<BinaryOp::Div>(vals + ins.a, vals + ins.b, vals + ins.c,
-                                    ins.d, ins.flags);
-  VM_NEXT()
-
-  VM_CASE(VBinGen) {
+  VM_CASE(VBin) {
     double* const yv = vals + ins.a;
     const double* const av = vals + ins.b;
     const double* const bv = vals + ins.c;
     const uint32_t len = ins.d;
     const BinaryOp bop = (BinaryOp)ins.flags;
-    const uint32_t sa = (ins.aux >> 1) & 1u, sb = ins.aux & 1u;
-    // Must stay above jit_veclift's kMaxUnroll (16) so JIT and interp match
-    // bit for bit on small unrolled Pow ops.
-    if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
-        len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-      stanli::block_math::block_pow(av, bv, yv, static_cast<int>(len));
-    } else {
-      for (uint32_t n = 0; n < len; ++n)
-        yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+    const uint8_t strides = (uint8_t)(ins.aux & 3u);
+    const bool alias = (ins.aux & 4u) != 0;
+    switch (bop) {
+      case BinaryOp::Add:
+        if (alias)
+          vm_vbin_alias<BinaryOp::Add>(yv, av, bv, len, strides);
+        else
+          vm_vbin_disjoint<BinaryOp::Add>(yv, av, bv, len, strides);
+        break;
+      case BinaryOp::Sub:
+        if (alias)
+          vm_vbin_alias<BinaryOp::Sub>(yv, av, bv, len, strides);
+        else
+          vm_vbin_disjoint<BinaryOp::Sub>(yv, av, bv, len, strides);
+        break;
+      case BinaryOp::Mul:
+        if (alias)
+          vm_vbin_alias<BinaryOp::Mul>(yv, av, bv, len, strides);
+        else
+          vm_vbin_disjoint<BinaryOp::Mul>(yv, av, bv, len, strides);
+        break;
+      case BinaryOp::Div:
+        if (alias)
+          vm_vbin_alias<BinaryOp::Div>(yv, av, bv, len, strides);
+        else
+          vm_vbin_disjoint<BinaryOp::Div>(yv, av, bv, len, strides);
+        break;
+      default: {
+        const uint32_t sa = (strides >> 1) & 1u, sb = strides & 1u;
+        // Must stay above jit_veclift's kMaxUnroll (16) so JIT and interp match
+        // bit for bit on small unrolled Pow ops.
+        if (bop == BinaryOp::Pow && sa == 1 && sb == 1 && len > 16 &&
+            len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+          stanli::block_math::block_pow(av, bv, yv, static_cast<int>(len));
+        } else {
+          for (uint32_t n = 0; n < len; ++n)
+            yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+        }
+        break;
+      }
     }
   }
   VM_NEXT()
 
-  VM_CASE(SFmaStd)
-  vals[ins.a] = std::fma(vals[ins.b], vals[ins.c], vals[ins.d]);
-  VM_NEXT()
-
-  VM_CASE(SFmaContracted) {
+  VM_CASE(SFma) {
     double av = vals[ins.b], bv = vals[ins.c], cv = vals[ins.d];
-    if (ins.flags & kFmaNegProduct) av = -av;
-    if (ins.flags & kFmaNegAddend) cv = -cv;
-    vals[ins.a] = contracted_fma(av, bv, cv);
+    if (ins.flags & kFmaContracted) {
+      if (ins.flags & kFmaNegProduct) av = -av;
+      if (ins.flags & kFmaNegAddend) cv = -cv;
+      vals[ins.a] = contracted_fma(av, bv, cv);
+    } else {
+      vals[ins.a] = std::fma(av, bv, cv);
+    }
   }
-  VM_NEXT()
-
-  VM_CASE(SLogMix)
-  vals[ins.a] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, vals[ins.b],
-                              vals[ins.c], vals[ins.d]);
   VM_NEXT()
 
   VM_CASE(VFma)
@@ -5057,28 +4592,9 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
                      ins.e, ins.flags, ins.aux);
   VM_NEXT()
 
-  VM_CASE(SLt)
-  vals[ins.a] = vals[ins.b] < vals[ins.c] ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SLe)
-  vals[ins.a] = vals[ins.b] <= vals[ins.c] ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SGt)
-  vals[ins.a] = vals[ins.b] > vals[ins.c] ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SGe)
-  vals[ins.a] = vals[ins.b] >= vals[ins.c] ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SEq)
-  vals[ins.a] = vals[ins.b] == vals[ins.c] ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SNe)
-  vals[ins.a] = vals[ins.b] != vals[ins.c] ? 1.0 : 0.0;
+  VM_CASE(SCmp)
+  vals[ins.a] =
+      cmp_value((CmpOp)ins.flags, vals[ins.b], vals[ins.c]) ? 1.0 : 0.0;
   VM_NEXT()
 
   VM_CASE(VCmp) {
@@ -5110,15 +4626,15 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(SCastI1)
-  vals[ins.a] = vals[ins.b] != 0.0 ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(SCastI32) {
+  VM_CASE(SCast) {
     const double v = vals[ins.b];
-    if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
-      throw std::domain_error("StanLIR: real value out of the range of int");
-    vals[ins.a] = std::trunc(v);
+    if ((CastOp)ins.flags == CastOp::ToI1) {
+      vals[ins.a] = v != 0.0 ? 1.0 : 0.0;
+    } else {
+      if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
+        throw std::domain_error("StanLIR: real value out of the range of int");
+      vals[ins.a] = std::trunc(v);
+    }
   }
   VM_NEXT()
 
@@ -5167,21 +4683,18 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(TargetAddS)
-  f.lp += vals[ins.a];
-  VM_NEXT()
-
-  VM_CASE(TargetAddSComp)
-  fold_add(f.lp, vals[ins.a], f.lp_comp);
-  VM_NEXT()
-
-  VM_CASE(TargetAddV)
-  for (uint32_t n = 0; n < ins.b; ++n) f.lp += vals[ins.a + n];
-  VM_NEXT()
-
-  VM_CASE(TargetAddVComp)
-  for (uint32_t n = 0; n < ins.b; ++n)
-    fold_add(f.lp, vals[ins.a + n], f.lp_comp);
+  VM_CASE(TargetAdd)
+  if (ins.b == 1) [[likely]] {
+    if (ins.flags)
+      fold_add(f.lp, vals[ins.a], f.lp_comp);
+    else
+      f.lp += vals[ins.a];
+  } else if (ins.flags) {
+    for (uint32_t n = 0; n < ins.b; ++n)
+      fold_add(f.lp, vals[ins.a + n], f.lp_comp);
+  } else {
+    for (uint32_t n = 0; n < ins.b; ++n) f.lp += vals[ins.a + n];
+  }
   VM_NEXT()
 
   VM_CASE(TargetAddCapture)
@@ -5189,15 +4702,11 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
     sc.capture->record(ins.c, ins.flags != 0, vals[ins.a + n]);
   VM_NEXT()
 
-  VM_CASE(TapePushF64S)
-  if (tape.f64_top < tape.f64_cap) [[likely]]
+  VM_CASE(TapePushF64)
+  if (ins.b == 1 && tape.f64_top < tape.f64_cap) [[likely]]
     tape.f64[tape.f64_top++] = vals[ins.a];
   else
-    tape.push_f64(vals + ins.a, 1);
-  VM_NEXT()
-
-  VM_CASE(TapePushF64V)
-  tape.push_f64(vals + ins.a, (int64_t)ins.b);
+    tape.push_f64(vals + ins.a, (int64_t)ins.b);
   VM_NEXT()
 
   VM_CASE(TapeCheckF64) {
@@ -5207,68 +4716,40 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(TapePopF64S)
-  if (tape.f64_top < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: f64 tape underflow");
-  vals[ins.a] = tape.f64[--tape.f64_top];
-  VM_NEXT()
-
-  VM_CASE(TapePopF64V)
-  if (tape.f64_top < (int64_t)ins.b) [[unlikely]]
-    throw std::logic_error("StanLIR: f64 tape underflow");
-  tape.f64_top -= (int64_t)ins.b;
-  std::memcpy(vals + ins.a, tape.f64 + tape.f64_top,
-              (size_t)ins.b * sizeof(double));
-  VM_NEXT()
-
-  VM_CASE(TapeReadF64S)
-  if (tape.f64_cursor < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: f64 tape underflow");
-  vals[ins.a] = tape.f64[--tape.f64_cursor];
-  VM_NEXT()
-
-  VM_CASE(TapeReadF64V)
-  if (tape.f64_cursor < (int64_t)ins.b) [[unlikely]]
-    throw std::logic_error("StanLIR: f64 tape underflow");
-  tape.f64_cursor -= (int64_t)ins.b;
-  std::memcpy(vals + ins.a, tape.f64 + tape.f64_cursor,
-              (size_t)ins.b * sizeof(double));
+  VM_CASE(TapePopF64) {
+    int64_t& pos = ins.flags ? tape.f64_cursor : tape.f64_top;
+    if (pos < (int64_t)ins.b) [[unlikely]]
+      throw std::logic_error("StanLIR: f64 tape underflow");
+    pos -= (int64_t)ins.b;
+    if (ins.b == 1)
+      vals[ins.a] = tape.f64[pos];
+    else
+      std::memcpy(vals + ins.a, tape.f64 + pos, (size_t)ins.b * sizeof(double));
+  }
   VM_NEXT()
 
   VM_CASE(TapePushBit)
-  tape.push_bit(vals[ins.a] != 0.0);
+  tape.push_bit(ins.flags ? (ins.aux != 0) : (vals[ins.a] != 0.0));
   VM_NEXT()
 
-  VM_CASE(TapePushBitConst)
-  tape.push_bit(ins.flags != 0);
-  VM_NEXT()
-
-  VM_CASE(TapePopBit)
-  if (tape.bit_top < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: bit tape underflow");
-  vals[ins.a] = tape.bit_at(--tape.bit_top) ? 1.0 : 0.0;
-  VM_NEXT()
-
-  VM_CASE(TapeReadBit)
-  if (tape.bit_cursor < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: bit tape underflow");
-  vals[ins.a] = tape.bit_at(--tape.bit_cursor) ? 1.0 : 0.0;
+  VM_CASE(TapePopBit) {
+    int64_t& pos = ins.flags ? tape.bit_cursor : tape.bit_top;
+    if (pos < 1) [[unlikely]]
+      throw std::logic_error("StanLIR: bit tape underflow");
+    vals[ins.a] = tape.bit_at(--pos) ? 1.0 : 0.0;
+  }
   VM_NEXT()
 
   VM_CASE(TapePushTrip)
   tape.push_trip((int64_t)vals[ins.a]);
   VM_NEXT()
 
-  VM_CASE(TapePopTrip)
-  if (tape.trip_top < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: trip tape underflow");
-  vals[ins.a] = (double)tape.trips[--tape.trip_top];
-  VM_NEXT()
-
-  VM_CASE(TapeReadTrip)
-  if (tape.trip_cursor < 1) [[unlikely]]
-    throw std::logic_error("StanLIR: trip tape underflow");
-  vals[ins.a] = (double)tape.trips[--tape.trip_cursor];
+  VM_CASE(TapePopTrip) {
+    int64_t& pos = ins.flags ? tape.trip_cursor : tape.trip_top;
+    if (pos < 1) [[unlikely]]
+      throw std::logic_error("StanLIR: trip tape underflow");
+    vals[ins.a] = (double)tape.trips[--pos];
+  }
   VM_NEXT()
 
   VM_CASE(AdjZeroPrefix)
@@ -5281,11 +4762,7 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(AdjZeroS)
-  adj[ins.a] = 0.0;
-  VM_NEXT()
-
-  VM_CASE(AdjZeroV)
+  VM_CASE(AdjZero)
   if (ins.b <= 16) {
     for (uint32_t k = 0; k < ins.b; ++k) adj[ins.a + k] = 0.0;
   } else {
@@ -5293,12 +4770,11 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(AdjReadS)
-  vals[ins.a] = adj[ins.b];
-  VM_NEXT()
-
-  VM_CASE(AdjReadV)
-  std::memcpy(vals + ins.a, adj + ins.b, (size_t)ins.c * sizeof(double));
+  VM_CASE(AdjRead)
+  if (ins.c == 1)
+    vals[ins.a] = adj[ins.b];
+  else
+    std::memcpy(vals + ins.a, adj + ins.b, (size_t)ins.c * sizeof(double));
   VM_NEXT()
 
   VM_CASE(AdjRead1D)
@@ -5306,11 +4782,10 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   VM_NEXT()
 
   VM_CASE(AdjWholeS)
-  adj[ins.a] += vals[ins.b];
-  VM_NEXT()
-
-  VM_CASE(AdjWholeSOw)
-  adj[ins.a] = vals[ins.b];
+  if (ins.flags)
+    adj[ins.a] = vals[ins.b];
+  else
+    adj[ins.a] += vals[ins.b];
   VM_NEXT()
 
   VM_CASE(AdjWholeV)
@@ -5342,16 +4817,13 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   }
   VM_NEXT()
 
-  VM_CASE(AdjLpS)
-  adj[ins.a] += f.lp_adj;
-  VM_NEXT()
-
-  VM_CASE(AdjLpSOw)
-  adj[ins.a] = f.lp_adj;
-  VM_NEXT()
-
-  VM_CASE(AdjLpV)
-  if (ins.flags) {
+  VM_CASE(AdjLp)
+  if (ins.b == 1) [[likely]] {
+    if (ins.flags)
+      adj[ins.a] = f.lp_adj;
+    else
+      adj[ins.a] += f.lp_adj;
+  } else if (ins.flags) {
     std::fill_n(adj + ins.a, ins.b, f.lp_adj);
   } else {
     double* const c = adj + ins.a;
@@ -5363,58 +4835,31 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   adj[ins.a + vm_checked_index(vals[ins.c], (int64_t)ins.d)] += vals[ins.b];
   VM_NEXT()
 
-  VM_CASE(AdjUnaryNegS)
-  if (ins.flags) {
-    double acc = 0.0;
-    acc -= vals[ins.b];
-    adj[ins.a] = acc;
-  } else {
-    adj[ins.a] -= vals[ins.b];
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjUnaryExpS)
-  if (ins.flags) {
-    double acc = 0.0;
-    acc += vals[ins.c] * vals[ins.b];
-    adj[ins.a] = acc;
-  } else {
-    adj[ins.a] += vals[ins.c] * vals[ins.b];
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjUnaryLogS)
-  if (ins.flags) {
-    double acc = 0.0;
-    acc += vals[ins.c] / vals[ins.b];
-    adj[ins.a] = acc;
-  } else {
-    adj[ins.a] += vals[ins.c] / vals[ins.b];
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjUnarySquareS)
-  if (ins.flags) {
-    double acc = 0.0;
-    acc += vals[ins.c] * 2.0 * vals[ins.b];
-    adj[ins.a] = acc;
-  } else {
-    adj[ins.a] += vals[ins.c] * 2.0 * vals[ins.b];
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjUnarySqrtS) {
+  VM_CASE(AdjUnaryS) {
     double acc = ins.flags ? 0.0 : adj[ins.a];
-    const double y = vals[ins.b];
-    if (y != 0.0) acc += vals[ins.c] / (2.0 * y);
-    adj[ins.a] = acc;
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjUnaryGenS) {
-    double acc = ins.flags ? 0.0 : adj[ins.a];
-    unary_pullback((UnaryOp)(ins.e & 0xFFFFu), ins.e >> 16, vals[ins.b],
-                   vals[ins.c], vals[ins.d], acc);
+    const double t = vals[ins.d];
+    switch ((UnaryOp)(ins.e & 0xFFFFu)) {
+      case UnaryOp::Neg:
+        acc -= t;
+        break;
+      case UnaryOp::Exp:
+        acc += t * vals[ins.c];
+        break;
+      case UnaryOp::Log:
+        acc += t / vals[ins.b];
+        break;
+      case UnaryOp::Square:
+        acc += t * 2.0 * vals[ins.b];
+        break;
+      case UnaryOp::Sqrt: {
+        const double y = vals[ins.c];
+        if (y != 0.0) acc += t / (2.0 * y);
+        break;
+      }
+      default:
+        vm_unary_pullback(ins.e, vals[ins.b], vals[ins.c], t, acc);
+        break;
+    }
     adj[ins.a] = acc;
   }
   VM_NEXT()
@@ -5423,38 +4868,33 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   vm_adj_unary_v(vm.unary_v_rules[ins.a], vals, adj);
   VM_NEXT()
 
-  VM_CASE(AdjBinAddS) {
-    const double t = vals[ins.c];
-    if (ins.flags) {
-      if (ins.a != kNone) adj[ins.a] = t;
-      if (ins.b != kNone) adj[ins.b] = t;
-    } else {
-      if (ins.a != kNone) adj[ins.a] += t;
-      if (ins.b != kNone) adj[ins.b] += t;
-    }
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjBinSubS) {
-    const double t = vals[ins.c];
-    if (ins.flags) {
-      if (ins.a != kNone) adj[ins.a] = t;
-      if (ins.b != kNone) adj[ins.b] = -t;
-    } else {
-      if (ins.a != kNone) adj[ins.a] += t;
-      if (ins.b != kNone) adj[ins.b] -= t;
-    }
-  }
-  VM_NEXT()
-
-  VM_CASE(AdjBinMulS) {
+  VM_CASE(AdjBinS) {
     const double t = vals[ins.e];
-    if (ins.flags) {
-      if (ins.a != kNone) adj[ins.a] = t * vals[ins.d];
-      if (ins.b != kNone) adj[ins.b] = t * vals[ins.c];
+    const BinaryOp bop = (BinaryOp)ins.aux;
+    if (bop == BinaryOp::Mul) {
+      if (ins.flags) {
+        if (ins.a != kNone) adj[ins.a] = t * vals[ins.d];
+        if (ins.b != kNone) adj[ins.b] = t * vals[ins.c];
+      } else {
+        if (ins.a != kNone) adj[ins.a] += t * vals[ins.d];
+        if (ins.b != kNone) adj[ins.b] += t * vals[ins.c];
+      }
+    } else if (bop == BinaryOp::Sub) {
+      if (ins.flags) {
+        if (ins.a != kNone) adj[ins.a] = t;
+        if (ins.b != kNone) adj[ins.b] = -t;
+      } else {
+        if (ins.a != kNone) adj[ins.a] += t;
+        if (ins.b != kNone) adj[ins.b] -= t;
+      }
     } else {
-      if (ins.a != kNone) adj[ins.a] += t * vals[ins.d];
-      if (ins.b != kNone) adj[ins.b] += t * vals[ins.c];
+      if (ins.flags) {
+        if (ins.a != kNone) adj[ins.a] = t;
+        if (ins.b != kNone) adj[ins.b] = t;
+      } else {
+        if (ins.a != kNone) adj[ins.a] += t;
+        if (ins.b != kNone) adj[ins.b] += t;
+      }
     }
   }
   VM_NEXT()
@@ -5471,46 +4911,8 @@ int32_t exec_vm(const VmFunc& vm, const Module& m, uint32_t fn_idx, IrFrame& f,
   vm_adj_fma_fold(vm.fma_fold_rules[ins.a], vals, adj);
   VM_NEXT()
 
-  VM_CASE(CallKernelNoexceptFwd) {
-    const VmKernelCall& kc = vm.kernels[ins.a];
-    KernelCtx& ctx = *kc.ctx;
-    ctx.idata = kc.idata;
-    ctx.n_idata = kc.n_idata;
-    ctx.n_in = kc.n_in;
-    for (uint8_t k = 0; k < kc.n_in; ++k) ctx.in[k] = kc.in[k];
-    ctx.out = kc.out;
-    kc.fn(ctx);
-  }
-  VM_NEXT()
-
-  VM_CASE(CallKernelNoexceptBwd) {
-    const VmKernelCall& kc = vm.kernels[ins.a];
-    KernelCtx& ctx = *kc.ctx;
-    ctx.idata = kc.idata;
-    ctx.n_idata = kc.n_idata;
-    ctx.n_in = kc.n_in;
-    for (uint8_t k = 0; k < kc.n_in; ++k) {
-      ctx.in[k] = kc.in[k];
-      ctx.in_adj[k] = kc.in_adj[k];
-    }
-    ctx.out = kc.out;
-    ctx.unit_seed = kc.unit_seed & kCtxAdjOverwrite;
-    kc.fn(ctx);
-  }
-  VM_NEXT()
-
-  VM_CASE(CallKernelFwd)
-  if (vm_call_kernel_fwd(vm.kernels[ins.a], f) != 0) return 1;
-  VM_NEXT()
-
-  VM_CASE(CallKernelBwd)
-  if (vm_call_kernel_bwd(vm.kernels[ins.a], f) != 0) return 1;
-  VM_NEXT()
-
-  VM_CASE(DensityBwd) {
-    const VmDensityBwd& d = vm.density_bwds[ins.a];
-    vm_density_bwd(d, vm.density_args.data() + d.first_arg, tape, adj);
-  }
+  VM_CASE(CallKernel)
+  if (vm_run_kernel(m, fn_idx, f, skips, ins.a) != 0) return 1;
   VM_NEXT()
 
   VM_CASE(Jump)
