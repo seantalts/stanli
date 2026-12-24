@@ -382,8 +382,8 @@ def test_omitted_scalar_data_is_still_an_error():
 def test_model_seed_draws_transformed_data():
     # The construction seed owns transformed data's RNG draws, so the log
     # density at a fixed point repeats under the same seed and moves under
-    # another. A run forwards its seed there the way CmdStan does: sampling
-    # at seed 7 rebuilds the seed-8 model into the seed-7 one.
+    # another. Sampling with a different run seed runs on an ephemeral handle
+    # for that seed and leaves this Model unchanged.
     src = ("transformed data { real z = normal_rng(0, 1); }\n"
            "parameters { real mu; }\nmodel { mu ~ normal(z, 1); }\n")
     q = np.zeros(1)
@@ -392,34 +392,44 @@ def test_model_seed_draws_transformed_data():
     assert lp[0] == lp[1], lp
     assert lp[0] != lp[2], lp
     m = stanli.Model(stan_code=src, seed=8)
-    m.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
-    assert m.log_prob_grad(q)[0] == lp[0]
-    # A model whose transformed data never draws is not rebuilt.
+    handle = m._m
+    fresh7 = stanli.Model(stan_code=src, seed=7)
+    fit = m.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
+    want = fresh7.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
+    np.testing.assert_array_equal(fit.draws(), want.draws())
+    assert m._m == handle and m._seed == 8
+    assert m.log_prob_grad(q)[0] == lp[2]
+    # A model whose transformed data never draws reuses its own handle.
     plain = stanli.Model(stan_code="parameters { real mu; } model { mu ~ normal(0, 1); }")
-    handle = plain._m
+    plain_handle = plain._m
     plain.sample(chains=1, seed=7, warmup=10, samples=10, refresh=0)
-    assert plain._m == handle
+    assert plain._m == plain_handle
 
 
 def test_rebuild_refreshes_sized_parameters():
-    # Transformed data can size a parameter, so a rebuild under the run seed
-    # can change the free vector and the columns, not only the draws. The
-    # object must describe the model it now holds: the metadata after the
-    # forwarded rebuild equals a fresh construction under that seed.
+    # Transformed data can size a parameter, so running under another seed can
+    # change the free vector and the columns for that run while leaving the
+    # Model object itself immutable at its construction seed.
     src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
            "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
     first = stanli.Model(stan_code=src, seed=1)
+    orig_handle = first._m
+    orig_n = first.n_unconstrained
+    orig_names = list(first.constrained_names)
+    orig_lp = first.log_prob_grad(np.zeros(orig_n))[0]
     other = next(s for s in range(2, 64)
                  if stanli.Model(stan_code=src, seed=s).n_unconstrained
-                 != first.n_unconstrained)
+                 != orig_n)
     fresh = stanli.Model(stan_code=src, seed=other)
-    first.sample(chains=1, seed=other, warmup=10, samples=10, refresh=0)
-    assert first.n_unconstrained == fresh.n_unconstrained
-    assert first.constrained_names == fresh.constrained_names
-    q = np.zeros(fresh.n_unconstrained)
-    assert first.log_prob_grad(q)[0] == fresh.log_prob_grad(q)[0]
     fit = first.sample(chains=1, seed=other, warmup=10, samples=10, refresh=0)
+    want = fresh.sample(chains=1, seed=other, warmup=10, samples=10, refresh=0)
     assert all(name in fit.names for name in fresh.constrained_names)
+    assert fit.variables["mu"] == (fresh.n_unconstrained,)
+    np.testing.assert_array_equal(fit.draws(), want.draws())
+    assert first._m == orig_handle and first._seed == 1
+    assert first.n_unconstrained == orig_n
+    assert first.constrained_names == orig_names
+    assert first.log_prob_grad(np.zeros(orig_n))[0] == orig_lp
 
 
 def test_log_prob_grad():
@@ -3011,11 +3021,18 @@ def test_reduce_sum_threads_per_chain():
     serial = m.sample(**args)
     for invalid in (-1, 1.5, True, "2", "Auto", 2**40):
         try:
-            m.sample(**args, threads_per_chain=invalid)
+            stanli.Model(stan_code=REDUCE_SUM_SOURCE, data=data,
+                         threads_per_chain=invalid)
         except (ValueError, TypeError, OverflowError) as e:
             assert "threads_per_chain" in str(e)
         else:
             raise AssertionError(f"accepted invalid thread count {invalid!r}")
+    try:
+        m.sample(**args, threads_per_chain=2)
+    except TypeError as e:
+        assert "threads_per_chain" in str(e)
+    else:
+        raise AssertionError("sample() still accepted threads_per_chain")
     if not stanli.thread_safe():
         try:
             stanli.Model(stan_code=REDUCE_SUM_SOURCE, data=data,
@@ -3081,37 +3098,33 @@ def test_sample_keeps_the_models_threads_per_chain():
     require_thread_safe()
     m = _reduce_sum_model(2)
     handle = m._m
-    for given in ({}, {"threads_per_chain": 2}):
-        fit, deprecations = _sample_and_deprecations(
-            m, samples=10, **REDUCE_SUM_ARGS, **given)
-        assert not deprecations, [str(w.message) for w in deprecations]
-        assert m._m == handle, f"sample({given}) rebuilt the model"
-        assert m.threads_per_chain == 2 and m.reduce_sum_count == 1
-        assert fit.threads_per_chain == 2
+    fit = m.sample(samples=10, **REDUCE_SUM_ARGS)
+    assert m._m == handle, "sample() rebuilt the model"
+    assert m.threads_per_chain == 2 and m.reduce_sum_count == 1
+    assert fit.threads_per_chain == 2
 
 
-def test_sample_threads_per_chain_is_deprecated():
+def test_sample_rejects_threads_per_chain():
     require_thread_safe()
     m = _reduce_sum_model(2)
-    fit, deprecations = _sample_and_deprecations(
-        m, samples=10, **REDUCE_SUM_ARGS, threads_per_chain=1)
-    assert len(deprecations) == 1, deprecations
-    assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
-    assert deprecations[0].filename == __file__
-    assert fit.threads_per_chain == 1 and m.reduce_sum_count == 1
-    serial = _reduce_sum_model(1).sample(samples=10, **REDUCE_SUM_ARGS)
-    assert _same_bits(fit.draws(), serial.draws())
-
-
-def test_continue_from_threads_per_chain_is_deprecated():
-    require_thread_safe()
-    m = _reduce_sum_model(2)
+    handle = m._m
+    for extra in (dict(samples=10, **REDUCE_SUM_ARGS),
+                  dict(fixed_param=True, chains=1, samples=2, seed=1,
+                       refresh=0)):
+        try:
+            m.sample(**extra, threads_per_chain=1)
+        except TypeError as exc:
+            assert "threads_per_chain" in str(exc)
+        else:
+            raise AssertionError(f"sample({extra}) accepted threads_per_chain")
     first = m.sample(samples=10, **REDUCE_SUM_ARGS)
-    more, deprecations = _sample_and_deprecations(
-        m, continue_from=first, samples=5, refresh=0, threads_per_chain=1)
-    assert len(deprecations) == 1, deprecations
-    assert "Model(..., threads_per_chain=1)" in str(deprecations[0].message)
-    assert more.threads_per_chain == 1 and m.reduce_sum_count == 1
+    try:
+        m.sample(continue_from=first, samples=5, refresh=0, threads_per_chain=1)
+    except TypeError as exc:
+        assert "threads_per_chain" in str(exc)
+    else:
+        raise AssertionError("sample(continue_from=...) accepted threads_per_chain")
+    assert m._m == handle and m.threads_per_chain == 2
 
 
 def test_reduce_sum_threads_preserve_transformed_data_seed():
@@ -3121,15 +3134,18 @@ def test_reduce_sum_threads_preserve_transformed_data_seed():
     code = code.replace("mu ~ normal(0, 1)", "mu ~ normal(shift, 1)")
     data = {"N": 100000, "y": [0.5] * 100000}
     m = stanli.Model(stan_code=code, data=data, seed=2, threads_per_chain=2)
+    orig = stanli.Model(stan_code=code, data=data, seed=2, threads_per_chain=2)
+    handle = m._m
     args = dict(chains=1, warmup=10, samples=5, seed=17, refresh=0,
                 max_depth=5)
     first = m.sample(**args)
     fresh = stanli.Model(stan_code=code, data=data, seed=17, threads_per_chain=2)
     second = fresh.sample(**args)
+    assert m._m == handle and m._seed == 2
     assert m.reduce_sum_count == fresh.reduce_sum_count == 1
     np.testing.assert_array_equal(first.draws(), second.draws())
     np.testing.assert_array_equal(m.log_prob_grad([0.2])[1],
-                                  fresh.log_prob_grad([0.2])[1])
+                                  orig.log_prob_grad([0.2])[1])
 
 
 FAST_MATH_SOURCE = """
@@ -3151,7 +3167,6 @@ def test_parallel_blas_is_off_by_default_and_opt_in():
     threaded_lp, threaded_grad = threaded.log_prob_grad(q)
     assert threaded_lp == lp
     np.testing.assert_array_equal(threaded_grad, grad)
-    threaded._prepare_run(7)
     assert threaded.parallel_blas is True
     for bad in (1, "yes", None):
         try:
@@ -4435,15 +4450,16 @@ def test_sample_fixed_param_validation_and_threads():
     f2 = gq.fixed_param(chains=1, samples=6, seed=9, chain_id=3, refresh=0)
     assert np.array_equal(f1.draws(), f2.draws())
 
-    # threads_per_chain triggers DeprecationWarning and rebuilds model handle.
+    # threads_per_chain was retired from sample(); configure it on Model.
     assert gq.threads_per_chain == 1
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        f_thr = gq.sample(fixed_param=True, chains=1, samples=4, seed=9,
-                          threads_per_chain=2, refresh=0)
-    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
-    assert gq.threads_per_chain == 2
-    assert f_thr.threads_per_chain == 2
+    try:
+        gq.sample(fixed_param=True, chains=1, samples=4, seed=9,
+                  threads_per_chain=2, refresh=0)
+    except TypeError as exc:
+        assert "threads_per_chain" in str(exc)
+    else:
+        raise AssertionError("sample(fixed_param=True, threads_per_chain=...) was accepted")
+    assert gq.threads_per_chain == 1
 
 
 def test_boolean_int_args_and_laplace_mode_validation():
@@ -4735,11 +4751,15 @@ def test_model_compiles_stan_once_for_rebuilds_and_bridgestan_data():
     with mock.patch("stanli._model._compile_stan", side_effect=counting_compile):
         model = stanli.Model(stan_code=rng_code, seed=1)
         old_handle = model._m
-        # transformed data draws from the RNG, so another seed rebuilds.
+        # transformed data draws from the RNG, so another seed uses an
+        # ephemeral handle while leaving model unchanged and compiling once.
         fit = model.sample(chains=1, warmup=5, samples=5, seed=2, refresh=0)
         new_handle = model._m
+    fresh = stanli.Model(stan_code=rng_code, seed=2)
+    want = fresh.sample(chains=1, warmup=5, samples=5, seed=2, refresh=0)
     assert fit.draws().shape[:2] == (1, 5)
-    assert old_handle != new_handle, "the seed change did not rebuild"
+    np.testing.assert_array_equal(fit.draws(), want.draws())
+    assert old_handle == new_handle, "the seed change mutated the model handle"
     assert compile_calls == [True], compile_calls
 
     warn_code = "parameters { @foo real x; }\nmodel { x ~ normal(0, 1); }\n"
@@ -5261,8 +5281,8 @@ def test_output_schema_is_scanned_once_per_handle():
 
 
 def test_output_schema_is_read_again_after_a_rebuild():
-    # A rebuild under the run seed can change the columns, so the cache
-    # must follow the handle.
+    # A run under another seed can change the columns for that run, so the
+    # ephemeral handle reads its own schema without disturbing the original.
     src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
            "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
     first = stanli.Model(stan_code=src, seed=1)
@@ -5277,17 +5297,18 @@ def test_output_schema_is_read_again_after_a_rebuild():
                            refresh=0)
         again = first.sample(chains=1, seed=other, warmup=10, samples=5,
                              refresh=0)
-    assert first._m != old_handle
-    assert calls == [first._m], calls
+    assert first._m == old_handle
+    assert first._column_names() == before
+    assert len(calls) == 2 and all(h != old_handle for h in calls), calls
     fresh = stanli.Model(stan_code=src, seed=other)
     assert fit.names == again.names == fresh._column_names() != before
     assert list(fit.variables) == ["mu"]
     assert fit.variables["mu"] == (fresh.n_unconstrained,)
 
 
-def test_interrupted_rebuild_does_not_keep_the_old_output_schema():
-    # Ctrl-C while _adopt reads the new handle's metadata must not leave
-    # the old handle's output columns cached for the new handle.
+def test_interrupted_ephemeral_build_leaves_model_unchanged():
+    # Ctrl-C while _from_handle reads an ephemeral handle's metadata must
+    # free the ephemeral handle and leave the original Model untouched.
     src = ("transformed data { int k = 1 + poisson_rng(2.0); }\n"
            "parameters { vector[k] mu; }\nmodel { mu ~ normal(0, 1); }\n")
     first = stanli.Model(stan_code=src, seed=1)
@@ -5296,18 +5317,28 @@ def test_interrupted_rebuild_does_not_keep_the_old_output_schema():
                  != first.n_unconstrained)
     before = first._column_names()  # Cache the seed-1 columns.
     old_handle = first._m
+    freed = []
+    real_free = stanli._runtime._lib.stanli_model_free
+
+    def spy_free(ptr):
+        freed.append(ptr)
+        return real_free(ptr)
+
     with mock.patch.object(stanli._model, "_variable_columns",
-                           side_effect=KeyboardInterrupt):
+                           side_effect=KeyboardInterrupt), \
+            mock.patch.object(stanli._runtime._lib, "stanli_model_free",
+                              spy_free):
         try:
             first.sample(chains=1, seed=other, warmup=10, samples=5,
                          refresh=0)
         except KeyboardInterrupt:
             pass
         else:
-            raise AssertionError("the rebuild was not interrupted")
-    assert first._m != old_handle and not first._in_native_call
+            raise AssertionError("the ephemeral build was not interrupted")
+    assert first._m == old_handle and not first._in_native_call
+    assert first._column_names() == before
+    assert len(freed) == 1 and freed[0] != old_handle, freed
     fresh = stanli.Model(stan_code=src, seed=other)
-    assert first._column_names() == fresh._column_names() != before
     fit = first.sample(chains=1, seed=other, warmup=10, samples=5, refresh=0)
     assert fit.names == fresh._column_names()
     assert fit.variables["mu"] == (fresh.n_unconstrained,)
@@ -5523,92 +5554,107 @@ def test_sample_inits_on_a_parameter_free_model_match_fixed_param():
                     f"inits of shape {bad.shape} were accepted")
 
 
-def test_sample_threads_per_chain_warns_once_in_both_branches():
-    require_thread_safe()
-    for fixed in (False, True):
-        m = _reduce_sum_model(1)
-        kwargs = (dict(fixed_param=True, chains=1, samples=2, seed=1,
-                       refresh=0)
-                  if fixed else dict(samples=5, **REDUCE_SUM_ARGS))
-        _, deprecations = _sample_and_deprecations(m, threads_per_chain=1,
-                                                   **kwargs)
-        assert not deprecations, (fixed, deprecations)
-        fit, deprecations = _sample_and_deprecations(m, threads_per_chain=2,
-                                                     **kwargs)
-        assert len(deprecations) == 1, (fixed, deprecations)
-        assert "Model(..., threads_per_chain=2)" in str(deprecations[0].message)
-        assert deprecations[0].filename == __file__
-        assert m.threads_per_chain == 2 and fit.threads_per_chain == 2
-
-
-# ---------------------------------------------------------------------------
-# threads_per_chain="auto": C's STANLI_THREADS_PER_CHAIN_AUTO.
-
-
-def test_threads_per_chain_auto_is_accepted_and_reported():
-    code = "parameters { real x; } model { x ~ normal(0, 1); }"
-    for given in ("auto", 0, np.int32(0)):
-        m = stanli.Model(stan_code=code, threads_per_chain=given)
-        assert m.threads_per_chain == "auto", given
-    m = stanli.Model(stan_code=code, threads_per_chain="auto")
-    fit = m.sample(chains=2, warmup=20, samples=5, refresh=0, seed=1)
-    assert fit.threads_per_chain == "auto"
-    assert m.fixed_param(chains=1, samples=2, seed=1).threads_per_chain == "auto"
-    assert m.pathfinder(seed=1, draws=5).threads_per_chain == "auto"
-    assert stanli.Model(stan_code=code).threads_per_chain == 1
-    for bad, kind in (("Auto", ValueError), ("2", ValueError),
-                      ("", ValueError), (-1, ValueError), (True, TypeError),
-                      (None, TypeError), (1.0, TypeError),
-                      (2**40, OverflowError)):
-        try:
-            stanli.Model(stan_code=code, threads_per_chain=bad)
-        except kind as exc:
-            assert "threads_per_chain" in str(exc), (bad, exc)
-        else:
-            raise AssertionError(f"accepted threads_per_chain={bad!r}")
-
-
-def test_threads_per_chain_auto_reaches_the_runtime_as_zero():
-    code = "parameters { real x; } model { x ~ normal(0, 1); }"
-    seen = []
-    real = stanli._runtime._lib.stanli_model_new_with_opts
-
-    def spy(mir, data, opts, err, n):
-        seen.append(
-            ctypes.cast(opts, ctypes.POINTER(stanli._runtime._ModelOpts))
-            .contents.threads_per_chain)
-        return real(mir, data, opts, err, n)
-
-    with mock.patch.object(
-            stanli._runtime._lib, "stanli_model_new_with_opts", spy):
-        stanli.Model(stan_code=code, threads_per_chain="auto")
-        stanli.Model(stan_code=code, threads_per_chain=0)
-        stanli.Model(stan_code=code)
-    assert seen == [0, 0, 1], seen
-
-
 def test_sample_threads_per_chain_auto_on_an_auto_model_does_not_rebuild():
     m = stanli.Model(stan_code="parameters { real x; } model { x ~ normal(0, 1); }",
                      threads_per_chain="auto")
     handle = m._m
-    for given in ("auto", 0, None):
-        _, deprecations = _sample_and_deprecations(
-            m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
-            threads_per_chain=given)
-        assert not deprecations, (given, deprecations)
-        assert m._m == handle and m.threads_per_chain == "auto"
-    fit, deprecations = _sample_and_deprecations(
-        m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
-        threads_per_chain=1)
-    assert len(deprecations) == 1
-    assert m.threads_per_chain == 1 and fit.threads_per_chain == 1
-    fit, deprecations = _sample_and_deprecations(
-        m, chains=1, warmup=10, samples=5, refresh=0, seed=1,
-        threads_per_chain="auto")
-    assert len(deprecations) == 1
-    assert "Model(..., threads_per_chain='auto')" in str(
-        deprecations[0].message)
-    assert m.threads_per_chain == "auto" and fit.threads_per_chain == "auto"
+    fit = m.sample(chains=1, warmup=10, samples=5, refresh=0, seed=1)
+    assert m._m == handle and m.threads_per_chain == "auto"
+    assert fit.threads_per_chain == "auto"
+    try:
+        m.sample(chains=1, warmup=10, samples=5, refresh=0, seed=1,
+                 threads_per_chain=1)
+    except TypeError as exc:
+        assert "threads_per_chain" in str(exc)
+    else:
+        raise AssertionError("sample() accepted threads_per_chain=1")
+    assert m._m == handle and m.threads_per_chain == "auto"
+
+
+def test_non_td_rng_model_drops_in_memory_data_json():
+    import gc
+    import tracemalloc
+
+    code = "data { int<lower=0> N; vector[N] y; } parameters { real mu; } model { y ~ normal(mu, 1); }"
+    n = 150000
+    payload = '{"N": ' + str(n) + ', "y": [' + ",".join(["0.5"] * n) + "]}"
+    assert len(payload) > 500_000
+    big_dict = {"N": n, "y": [0.5] * n}
+    gc.collect()
+    tracemalloc.start()
+    try:
+        snap_before = tracemalloc.take_snapshot()
+        m_dict = stanli.Model(stan_code=code, data=big_dict)
+        del big_dict
+        gc.collect()
+        snap_after = tracemalloc.take_snapshot()
+    finally:
+        tracemalloc.stop()
+    assert m_dict._data_json is None
+    assert m_dict._data_path is None
+    assert not hasattr(m_dict, "_source")
+    # Retained Python allocations must be far smaller than the serialized JSON.
+    delta_bytes = sum(stat.size_diff for stat in snap_after.compare_to(snap_before, "lineno")
+                      if stat.size_diff > 0)
+    assert delta_bytes < len(payload) // 2, (delta_bytes, len(payload))
+    try:
+        m_dict.bridgestan_data()
+    except ValueError as exc:
+        assert "data=" in str(exc), exc
+    else:
+        raise AssertionError("expected ValueError when omitting data= on non-TD-RNG dict model")
+    # Passing data= explicitly works, as does a file path without data=.
+    bs_explicit = m_dict.bridgestan_data(data={"N": n, "y": [0.5] * n})
+    assert '"__stanli"' in bs_explicit
+    with tempfile.TemporaryDirectory() as tmp:
+        data_file = pathlib.Path(tmp) / "data.json"
+        data_file.write_text(payload, encoding="utf-8")
+        m_path = stanli.Model(stan_code=code, data=data_file)
+        assert m_path._data_json is None
+        assert m_path._data_path == data_file.resolve()
+        bs_path = m_path.bridgestan_data()
+        assert '"__stanli"' in bs_path
+    # A TD-RNG model retains its JSON snapshot so ephemeral runs work.
+    rng_code = ("data { int<lower=0> N; vector[N] y; }\n"
+                "transformed data { real z = normal_rng(0, 1); }\n"
+                "parameters { real mu; }\nmodel { y ~ normal(mu + z, 1); }\n")
+    m_rng = stanli.Model(stan_code=rng_code, data={"N": 2, "y": [0.1, 0.2]}, seed=1)
+    assert m_rng._data_json is not None
+    assert '"__stanli"' in m_rng.bridgestan_data()
+
+
+def test_reseeding_whitened_td_rng_model_raises():
+    code = (
+        "transformed data { real r = normal_rng(0, 1); }\n"
+        "parameters { real mu; }\n"
+        "model { mu ~ normal(r, 1); }\n"
+    )
+    inner = stanli.Model(stan_code=code, data={}, seed=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", stanli.ExperimentalWarning)
+        whitened = inner.whiten(
+            np.array([0.0]), np.array([0]),
+            (np.array([0, 1]), np.array([0]), np.array([1.0])))
+    handle = whitened._m
+    # Matching seed succeeds.
+    fit = whitened.sample(chains=1, seed=1, warmup=10, samples=5, refresh=0)
+    assert fit.draws().shape[:2] == (1, 5)
+    # Different seed raises across inference services without mutating handle.
+    for call in (
+        lambda: whitened.sample(chains=1, seed=2, warmup=10, samples=5, refresh=0),
+        lambda: whitened.optimize(seed=2),
+        lambda: whitened.fixed_param(chains=1, seed=2, samples=2),
+        lambda: whitened.laplace(seed=2, draws=2),
+        lambda: whitened.pathfinder(seed=2, draws=2),
+        lambda: whitened.variational(seed=2, draws=2, iter=20),
+    ):
+        try:
+            call()
+        except ValueError as exc:
+            assert "whitened" in str(exc) and "seed" in str(exc), exc
+        else:
+            raise AssertionError("expected ValueError when re-seeding whitened TD-RNG model")
+    assert whitened._m == handle and whitened._seed == 1
 
 
 # The model of test_threads_per_chain_auto in tests/test_capi.cpp: a long

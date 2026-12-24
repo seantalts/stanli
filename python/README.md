@@ -182,6 +182,11 @@ bs = model.bridgestan_model()                          # for the bridgestan pack
 lib, data_json = stanli.runtime_path(), model.bridgestan_data()
 ```
 
+Models built from an in-memory dict or JSON string drop the serialized dataset
+after construction when transformed data does not use an RNG; pass `data=...`
+to `model.bridgestan_data(data=...)` or `model.bridgestan_model(data=...)` in
+that case.
+
 For hierarchical models with correlated random effects, `model.whiten(...)`
 and the experimental `stanli.laplace_whiten(model, latent=...)` reparameterize
 latent variables around a Laplace mode
@@ -254,7 +259,7 @@ vi  = model.variational(algorithm="meanfield", seed=None, iter=10000, draws=1000
                         show_messages=True)
 
 w   = model.whiten(q_hat, perm, L, lowrank=None)
-bs  = model.bridgestan_model()
+bs  = model.bridgestan_model()                         # pass data=... if built from a dict
 lib, text = stanli.runtime_path(), model.bridgestan_data()
 fn  = stanli.Function("name", stan_file="functions.stan")
 mir = stanli.stan_to_mir(src, include_paths=None)

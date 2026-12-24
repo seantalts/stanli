@@ -267,14 +267,13 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
     # close the model between its steps. Each native call below marks
     # itself, which is what stops a callback from closing the model or
     # calling into it while the call runs.
-    with model._session():
-        model._prepare_run(seed)
-        iu = _resolve_latent(model, latent)
-        n = model.n_unconstrained
+    with model._session(), model._for_run(seed) as target:
+        iu = _resolve_latent(target, latent)
+        n = target.n_unconstrained
         pathfinder_seconds = 0.0
         if init is None:
             t = time.time()
-            q_start = _pathfinder_mean(model, seed, n)
+            q_start = _pathfinder_mean(target, seed, n)
             pathfinder_seconds = time.time() - t
         else:
             q_start = _as_aligned_f64(init)
@@ -293,13 +292,13 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         opts.dense_pattern = int(pattern == "dense")
         opts.dense_hessian = int(hessian == "dense")
         opts.keep_precision = int(bool(keep_precision))
-        rep, out = _run(model, q_start, np.ascontiguousarray(iu, dtype=np.int64),
+        rep, out = _run(target, q_start, np.ascontiguousarray(iu, dtype=np.int64),
                         opts)
         # The builder's arrays are already in the form the runtime takes:
         # CSC with each column's diagonal first, and row-major n by k
         # low-rank factors.
         lowrank = (out["c"], out["b"], out["w"]) if rep.rank else None
-        whitened = model.whiten(
+        whitened = target.whiten(
             out["q_hat"], out["perm"],
             (out["col_ptr"], out["row_idx"], out["values"]), lowrank=lowrank)
     for message in out["warnings"]:
