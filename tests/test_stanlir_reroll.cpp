@@ -536,12 +536,13 @@ void test_partial_credit_items() {
 // output may not be. A print after lane `print_at` (-1: none) separates
 // the lanes before it from those after.
 Prog occupancy(int n, int distinct, bool bare_rows, int print_at) {
-  const int params = 26;
+  const int n_sites = distinct > 0 ? 21 : std::max(21, n / 2);
+  const int params = n_sites + 5;
   return build([&](Builder& b) {
     const ValueId theta = b.param(Type::vec(params));
     const ValueId omega = b.extract(theta, {i32(b, 0)});
     std::vector<int32_t> run;
-    for (int k = 1; k <= 25; ++k) run.push_back(k);
+    for (int k = 1; k < params; ++k) run.push_back(k);
     const ValueId rows = b.binary(
         BinaryOp::Mul, b.gather(theta, b.constant_ivec(run)), b.constant(0.5));
     if (bare_rows) b.module().types[rows.v].flags &= (uint8_t)~kStaticVar;
@@ -554,7 +555,7 @@ Prog occupancy(int n, int distinct, bool bare_rows, int print_at) {
     for (int k = 0; k < n; ++k) {
       if (k == print_at) b.print("halfway");
       const int lane = distinct > 0 ? k % distinct : k;
-      const int j = 1 + (lane / 2) % 21;
+      const int j = 1 + (lane / 2) % n_sites;
       if (k % 2 == 0) {
         const int32_t N = 3 + lane % 4, y = lane % (N + 1);
         const uint32_t s = b.add_site(
@@ -579,19 +580,19 @@ Prog occupancy(int n, int distinct, bool bare_rows, int print_at) {
   });
 }
 
-std::vector<std::vector<double>> occupancy_points() {
-  std::vector<double> good = point(26, 0.75, 0.25);
+std::vector<std::vector<double>> occupancy_points(int params = 26) {
+  std::vector<double> good = point(params, 0.75, 0.25);
   good[0] = 0.375;
   std::vector<double> bad = good;
   bad[0] = 1.5;  // omega out of [0, 1]: every bernoulli call throws
   std::vector<double> nan = good;
   nan[4] = std::nan("");  // binomial_logit rejects a NaN logit
-  return {good, point(26, 0.25, 1.0), bad, nan};
+  return {good, point(params, 0.25, 1.0), bad, nan};
 }
 
 void test_compound_terms() {
-  const int n = 80;
-  const auto pts = occupancy_points();
+  const int n = 140;  // 70 distinct lanes per shape (> kSmallCompoundMax).
+  const auto pts = occupancy_points(n / 2 + 5);
   for (bool bare : {false, true}) {
     const std::string tag = bare ? "bare rows " : "";
     const Prog before = occupancy(n, 0, bare, -1);
@@ -618,30 +619,93 @@ void test_compound_terms() {
   {
     // 40 lanes on each side of a print: no shape has more than
     // kPlainSumMax lanes between barriers.
-    Prog p = occupancy(n, 0, false, n / 2);
+    Prog p = occupancy(80, 0, false, 40);
     expect_count("print splits compound lanes",
                  pass_reroll_densities(p.m, p.fn), 0);
-    expect_count("print compound target adds", count(p, OpKind::TargetAdd), n);
+    expect_count("print compound target adds", count(p, OpKind::TargetAdd), 80);
   }
 }
 
 void test_compound_repeated_lanes() {
-  // Lanes repeat with period 6: each shape has 3 distinct terms, each
-  // computed once and weighted by its count.
+  // Lanes repeat with period 6: each shape has only 3 distinct terms, so
+  // reroll leaves them scalar for pass_cse + pass_split_target_sums.
   const int n = 80;
-  const Prog before = occupancy(n, 6, false, -1);
-  Prog p = before;
-  expect_count("repeated compound rewritten", pass_reroll_densities(p.m, p.fn),
-               2);
-  int64_t len = 0;
-  expect_count("repeated binomial calls",
-               kernel_calls(p, OP_BINOMIAL_LOGIT_LPMF, &len), 1);
-  expect_count("repeated binomial lanes", (int)len, 3);
-  expect_count("repeated bernoulli_logit calls",
-               kernel_calls(p, OP_BERNOULLI_LOGIT_LPMF, &len), 1);
-  expect_count("repeated bernoulli_logit elements", (int)len, 15);
-  check_parity("repeated compound", before, p, occupancy_points(), 1e-13,
-               1e-13);
+  Prog p = occupancy(n, 6, false, -1);
+  expect_count("repeated compound left to CSE",
+               pass_reroll_densities(p.m, p.fn), 0);
+  expect_count("repeated compound target adds", count(p, OpKind::TargetAdd), n);
+}
+
+void test_repeated_run_at_3x_stays() {
+  // 72 lanes cycling over 24 distinct terms (3x average repetition) stay
+  // scalar so pass_cse + pass_split_target_sums avoid redundant vector work.
+  const int n = 72, distinct = 24;
+  Prog p = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(distinct));
+    const uint8_t variant = DensityMode{1, false, false}.byte();
+    for (int k = 0; k < n; ++k) {
+      const int idx = k % distinct;
+      const uint32_t s =
+          b.add_site(site_for(OP_BERNOULLI_LPMF, variant, {1}, {idx % 2}));
+      b.target_add(b.call_kernel(s, {b.extract(th, {i32(b, idx)})},
+                                 {Type::scalar()})[0]);
+    }
+  });
+  expect_count("3x repeated run left to CSE", pass_reroll_densities(p.m, p.fn),
+               0);
+  expect_count("3x repeated run target adds", count(p, OpKind::TargetAdd), n);
+}
+
+void test_small_compound_narrowing() {
+  // 1) 40 distinct lanes of bernoulli(1|w) + poisson_log(y_k|eta_k)
+  //    (w==1, vector_ops==2): left scalar for straight-line JIT.
+  const int n = 40;
+  const uint8_t one = DensityMode{1, false, false}.byte();
+  Prog zi_pois = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n + 1));
+    const ValueId w = b.extract(th, {i32(b, n)});
+    for (int k = 0; k < n; ++k) {
+      const ValueId b1 =
+          b.call_kernel(b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {1})),
+                        {w}, {Type::scalar()})[0];
+      const ValueId p = b.call_kernel(
+          b.add_site(site_for(OP_POISSON_LOG_LPMF, one, {1}, {k % 6})),
+          {b.extract(th, {i32(b, k)})}, {Type::scalar()})[0];
+      b.target_add(b.binary(BinaryOp::Add, b1, p));
+    }
+  });
+  expect_count("small lightweight compound skipped",
+               pass_reroll_densities(zi_pois.m, zi_pois.fn), 0);
+  expect_count("small lightweight compound target adds",
+               count(zi_pois, OpKind::TargetAdd), n);
+  // 2) 40 lanes of log_sum_exp(bernoulli(1|w) +
+  // neg_binomial_2_log(y_k|eta,phi),
+  //    bernoulli(0|w)) with only 6 distinct y values: left scalar so pass_cse
+  //    collapses lgamma(y + phi).
+  const uint8_t two = DensityMode{3, false, false}.byte();
+  Prog zi_nb = build([&](Builder& b) {
+    const ValueId th = b.param(Type::vec(n + 2));
+    const ValueId w = b.extract(th, {i32(b, n)});
+    const ValueId phi = b.extract(th, {i32(b, n + 1)});
+    for (int k = 0; k < n; ++k) {
+      const ValueId b1 =
+          b.call_kernel(b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {1})),
+                        {w}, {Type::scalar()})[0];
+      const ValueId b0 =
+          b.call_kernel(b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {0})),
+                        {w}, {Type::scalar()})[0];
+      const ValueId nb =
+          b.call_kernel(b.add_site(site_for(OP_NEG_BINOMIAL_2_LOG_LPMF, two,
+                                            {1, 1}, {k % 6})),
+                        {b.extract(th, {i32(b, k)}), phi}, {Type::scalar()})[0];
+      b.target_add(
+          b.binary(BinaryOp::LogSumExp, b.binary(BinaryOp::Add, b1, nb), b0));
+    }
+  });
+  expect_count("small repeated-y lgamma compound skipped",
+               pass_reroll_densities(zi_nb.m, zi_nb.fn), 0);
+  expect_count("small repeated-y lgamma compound target adds",
+               count(zi_nb, OpKind::TargetAdd), n);
 }
 
 void test_compound_without_density_stays() {
@@ -762,6 +826,8 @@ int main() {
       {"partial_credit_items", test_partial_credit_items},
       {"compound_terms", test_compound_terms},
       {"compound_repeated_lanes", test_compound_repeated_lanes},
+      {"repeated_run_at_3x_stays", test_repeated_run_at_3x_stays},
+      {"small_compound_narrowing", test_small_compound_narrowing},
       {"compound_without_density_stays", test_compound_without_density_stays},
       {"insert_chain_density_reroll", test_insert_chain_density_reroll},
   };
