@@ -2663,6 +2663,7 @@ void ReverseAd::plan_remat_alu() {
       if (saved_words <= 0) continue;
 
       std::vector<OpId> closure;
+      std::vector<ValueId> outer_leaves;
       std::unordered_set<uint32_t> visited;
       std::function<bool(ValueId, bool)> collect = [&](ValueId v,
                                                        bool is_root) -> bool {
@@ -2670,7 +2671,11 @@ void ReverseAd::plan_remat_alu() {
         if (!is_root) {
           if (remat_[v.v]) return true;
           const RegionId dr = info_.def_region[v.v];
-          if (!dr.valid() || !tape_repeated_[dr.v]) return true;
+          if (!dr.valid() || !tape_repeated_[dr.v]) {
+            if (is_overwritten(v)) return false;
+            outer_leaves.push_back(v);
+            return true;
+          }
           if (needed_[v.v] && !is_overwritten(v)) return true;
         }
         if (is_overwritten(v)) return false;
@@ -2692,6 +2697,7 @@ void ReverseAd::plan_remat_alu() {
       };
 
       if (!collect(y, true) || closure.empty()) continue;
+      for (ValueId leaf : outer_leaves) needed_[leaf.v] = 1;
       for (OpId coi : closure) {
         const ValueId cy = m_.out(m_.op(coi));
         remat_[cy.v] = 1;

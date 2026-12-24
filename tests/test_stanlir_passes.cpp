@@ -8299,6 +8299,73 @@ void test_remat_tape() {
     check_bits_eq("remat_tape full drop", p,
                   {{0.4, -0.7, 0.3}, {1.5, 0.2, -1.1}, {-0.9, 2.3, 0.5}});
   }
+
+  // Outer container read by a rematerialized ALU closure must be marked
+  // needed_ before plan_versions(), otherwise VersionCoalescer can overwrite
+  // its storage with a post-loop update (v + 10) before the reverse loop
+  // rematerializes y = v + broadcast(s).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::vec(2));
+      ValueId s0 = b.param(Type::scalar());
+      ValueId v = b.unary(UnaryOp::Neg, x);
+      auto out = b.for_loop(i32(b, 0), i32(b, 2), {s0},
+                            [&](ValueId, const std::vector<ValueId>& cur) {
+                              ValueId s = cur[0];
+                              ValueId y =
+                                  add(b, v, b.broadcast(s, Type::vec(2)));
+                              ValueId sq = b.unary(UnaryOp::Square, y);
+                              ValueId sum_sq = b.reduce(ReduceOp::Sum, sq);
+                              return std::vector<ValueId>{
+                                  add(b, b.unary(UnaryOp::Square, s), sum_sq)};
+                            });
+      ValueId w = add(b, v, b.broadcast(b.constant(10.0), Type::vec(2)));
+      b.target_add(add(b, out[0], b.reduce(ReduceOp::Sum, w)));
+    });
+    const std::vector<std::vector<double>> pts = {
+        {0.5, -1.0, 0.5}, {-0.25, 0.75, -0.5}, {1.2, 0.3, -0.2}};
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const auto& x = pts[k];
+      std::vector<double> gs(x.size()), gj(x.size()), fd(x.size());
+      Module ms = p.m;
+      const AdResult ads = build_reverse_ad(ms, p.fn);
+      lower_to_core(ms);
+      InterpRunner rs(ms, ads, p.fn);
+      const double lps = rs.forward(x.data());
+      rs.backward(gs.data());
+
+      Module mj = p.m;
+      AdOptions opt;
+      opt.joint = true;
+      const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+      lower_to_core(mj);
+      InterpRunner rj(mj, adj, p.fn);
+      const double lpj = rj.gradient(x.data(), 1.0, gj.data());
+
+      constexpr double h = 1e-6;
+      for (size_t i = 0; i < x.size(); ++i) {
+        std::vector<double> xp = x, xm = x;
+        xp[i] += h;
+        xm[i] -= h;
+        fd[i] = (rs.forward(xp.data()) - rs.forward(xm.data())) / (2.0 * h);
+      }
+      bool ok =
+          std::memcmp(&lps, &lpj, sizeof(double)) == 0 &&
+          std::memcmp(gs.data(), gj.data(), x.size() * sizeof(double)) == 0;
+      for (size_t i = 0; i < x.size(); ++i) {
+        ok &= std::abs(gs[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+        ok &= std::abs(gj[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+      }
+      if (!ok) {
+        std::printf(
+            "FAIL remat_tape outer leaf pt %zu: split=(%.6g,%.6g,%.6g) "
+            "joint=(%.6g,%.6g,%.6g) fd=(%.6g,%.6g,%.6g)\n",
+            k, gs[0], gs[1], gs[2], gj[0], gj[1], gj[2], fd[0], fd[1], fd[2]);
+      }
+      expect_true("remat_tape outer leaf pt " + std::to_string(k), ok);
+    }
+    check_bits_eq("remat_tape outer leaf", p, pts);
+  }
 }
 
 void test_inline_int_error_messages() {
