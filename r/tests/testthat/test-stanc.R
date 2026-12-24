@@ -91,7 +91,7 @@ test_that("each JavaScript engine calls stanli_compile and reports its messages"
       globalThis.__stanli_calls.arguments = arguments.length;
       globalThis.__stanli_calls.name = name;
       globalThis.__stanli_calls.source = source;
-      return {result: 'STANLI5:ZmFrZQ==', warnings: ['warning with θ']};
+      return {result: 'STANLI6:ZmFrZQ==', warnings: ['warning with θ']};
     }; 0")
     restore <- use_js_compiler(engine, js$ctx)
     on.exit(restore(), add = TRUE)
@@ -102,7 +102,7 @@ test_that("each JavaScript engine calls stanli_compile and reports its messages"
     expect_warning(
       mir <- stanli:::mir_from_js(source, enc2utf8("portable_π"), engine = engine),
       "warning with θ", fixed = TRUE)
-    expect_identical(mir, "STANLI5:ZmFrZQ==")
+    expect_identical(mir, "STANLI6:ZmFrZQ==")
     expect_identical(calls()$portable, 1L)
     expect_identical(calls()$arguments, 3L)
     expect_identical(calls()$name, enc2utf8("portable_π"))
@@ -111,7 +111,7 @@ test_that("each JavaScript engine calls stanli_compile and reports its messages"
     js$eval("globalThis.stanli_compile = function(name, source, includes, file) {
       globalThis.__stanli_calls.arguments = arguments.length;
       globalThis.__stanli_calls.file = file;
-      return {result: 'STANLI5:ZmFrZQ==', warnings: []};
+      return {result: 'STANLI6:ZmFrZQ==', warnings: []};
     }; 0")
     expect_no_warning(
       stanli:::mir_from_js(source, file = "models/θ.stan", engine = engine))
@@ -241,7 +241,7 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
     globalThis.__stanli_calls.arguments = arguments.length;
     globalThis.__stanli_calls.name = name;
     globalThis.__stanli_calls.source = source;
-    var r = {result: 'STANLI5:ZmFrZQ==', warnings: ['warning with ☃']};
+    var r = {result: 'STANLI6:ZmFrZQ==', warnings: ['warning with ☃']};
     globalThis.__stanli_calls.warnings = r.warnings.length;
     return r;
   };")
@@ -274,7 +274,7 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
   expect_warning(
     mir <- stanli:::mir_from_webr(eval_js, source, model_name),
     "warning with ☃", fixed = TRUE)
-  expect_identical(mir, "STANLI5:ZmFrZQ==")
+  expect_identical(mir, "STANLI6:ZmFrZQ==")
   calls <- jsonlite::fromJSON(
     ctx$eval("JSON.stringify(globalThis.__stanli_calls)"))
   expect_identical(calls$portable, 1L)
@@ -296,7 +296,7 @@ test_that("the webR helper calls stanli_compile and reports its messages", {
     globalThis.__stanli_calls.portable += 1;
     globalThis.__stanli_calls.arguments = arguments.length;
     globalThis.__stanli_calls.file = file;
-    return {result: 'STANLI5:ZmFrZQ==', warnings: []};
+    return {result: 'STANLI6:ZmFrZQ==', warnings: []};
   };")
   expect_no_warning(
     stanli:::mir_from_webr(eval_js, "model {}", file = "models/θ.stan"))
@@ -540,11 +540,11 @@ test_that("model_only selects the stanli_compile_model export in each JavaScript
     js$eval("globalThis.__stanli_called = [];
     globalThis.stanli_compile = function() {
       globalThis.__stanli_called.push('stanli_compile');
-      return {result: 'STANLI5:ZnVsbA==', warnings: []};
+      return {result: 'STANLI6:ZnVsbA==', warnings: []};
     };
     globalThis.stanli_compile_model = function() {
       globalThis.__stanli_called.push('stanli_compile_model');
-      return {result: 'STANLI5:bW9kZWw=', warnings: []};
+      return {result: 'STANLI6:bW9kZWw=', warnings: []};
     }; 0")
     restore <- use_js_compiler(engine, js$ctx)
     on.exit(restore(), add = TRUE)
@@ -552,9 +552,9 @@ test_that("model_only selects the stanli_compile_model export in each JavaScript
       js$eval("JSON.stringify(globalThis.__stanli_called)"))
     expect_identical(stanli:::mir_from_js("model {}", engine = engine,
                                           model_only = TRUE),
-                     "STANLI5:bW9kZWw=")
+                     "STANLI6:bW9kZWw=")
     expect_identical(stanli:::mir_from_js("model {}", engine = engine),
-                     "STANLI5:ZnVsbA==")
+                     "STANLI6:ZnVsbA==")
     expect_identical(called(), c("stanli_compile_model", "stanli_compile"))
     # A compiler without the export is an error, not a full compilation.
     js$eval("delete globalThis.stanli_compile_model; 0")
@@ -599,11 +599,11 @@ test_that("model_only selects the stanli_compile_model export under webR", {
   }};
   globalThis.stanli_compile = function() {
     globalThis.__stanli_called.push('stanli_compile');
-    return {result: 'STANLI5:ZnVsbA==', warnings: []};
+    return {result: 'STANLI6:ZnVsbA==', warnings: []};
   };
   globalThis.stanli_compile_model = function() {
     globalThis.__stanli_called.push('stanli_compile_model');
-    return {result: 'STANLI5:bW9kZWw=', warnings: []};
+    return {result: 'STANLI6:bW9kZWw=', warnings: []};
   };")
   # The mock filesystem keeps the MIR in a global; copy it to the real file.
   eval_js <- function(script) {
@@ -617,9 +617,9 @@ test_that("model_only selects the stanli_compile_model export under webR", {
   }
   expect_identical(stanli:::mir_from_webr(eval_js, "model {}",
                                           model_only = TRUE),
-                   "STANLI5:bW9kZWw=")
+                   "STANLI6:bW9kZWw=")
   expect_identical(stanli:::mir_from_webr(eval_js, "model {}"),
-                   "STANLI5:ZnVsbA==")
+                   "STANLI6:ZnVsbA==")
   expect_identical(jsonlite::fromJSON(
     ctx$eval("JSON.stringify(globalThis.__stanli_called)")),
     c("stanli_compile_model", "stanli_compile"))
@@ -629,7 +629,7 @@ test_that("model_only reaches every compiler that stanc_mir can choose", {
   seen <- list()
   record <- function(backend) function(...) {
     seen[[backend]] <<- list(...)$model_only
-    "STANLI5:ZmFrZQ=="
+    "STANLI6:ZmFrZQ=="
   }
   local_mocked_bindings(mir_from_webr = record("webr"),
                         mir_from_js = record("js"), .package = "stanli")
@@ -650,7 +650,7 @@ test_that("compile_stan_mir passes model_only on without the embedded compiler",
     has_embedded_stanc = function() FALSE,
     stanc_mir = function(code, include_paths, file, model_only = FALSE) {
       seen <<- model_only
-      "STANLI5:ZmFrZQ=="
+      "STANLI6:ZmFrZQ=="
     }, .package = "stanli")
   stanli:::compile_stan_mir("model {}", model_only = TRUE, paths = character())
   expect_true(seen)

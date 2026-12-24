@@ -20,7 +20,7 @@ v2 (`STANLI2:`) was the layout before every stanc3 fact the runtime reads
 became a typed field.
 v3 (`STANLI3:`) lacked the per-output-variable annotation list.
 v4 (`STANLI4:`) added the annotation list but had no tuples.
-v5 (`STANLI5:`) adds tuples. The compiler splits every tuple variable into one
+v5 (`STANLI5:`) added tuples. The compiler splits every tuple variable into one
 variable per leaf before encoding, so procedure bodies hold no tuple types or
 projections, and a tuple argument to a function is one argument per leaf.
 What remains of tuples is a call that returns several values, a function
@@ -28,11 +28,10 @@ that returns them, the shape of an array of tuples printed by `print`, and
 the tuple types of the model's inputs and outputs, each a typed field
 described below.
 v6 (`STANLI6:`) adds each function definition's annotation list, which
-carries `@vjp(f_vjp)`. The runtime reads v6, and v5 as a v6 document whose
-functions have no annotations. No older version is accepted; a `STANLI<n>:`
-document of another version is rejected with a request to recompile the
-model. It is the only MIR the runtime reads: the stanc3 S-expression reader
-was retired, and an S-expression input is rejected like any other text.
+carries `@vjp(f_vjp)`. The runtime reads only v6. All older versions (v1-v5) are
+rejected with a request to recompile the model. It is the only MIR the runtime
+reads: the stanc3 S-expression reader was retired, and an S-expression input is
+rejected like any other text.
 
 ## Envelope and format detection
 
@@ -48,15 +47,14 @@ padding. There is no whitespace, BOM, or final newline.
 
 The decoder dispatches as follows:
 
-1. An exact `STANLI6:` prefix selects this decoder, and an exact `STANLI5:`
-   prefix selects it without the function annotation lists.
+1. An exact `STANLI6:` prefix selects this decoder.
 2. Any other `STANLI` prefix is a document of another version and is
    rejected with a request to recompile the model.
 3. Every other input, stock stanc's S-expression MIR included, is rejected
    with an error that names the compilers that write this format.
 
-Once a v5 or v6 prefix is seen, malformed base64 or a malformed payload is a
-hard error.
+Once a v6 prefix is seen, malformed base64 or a malformed payload is a hard
+error.
 
 Canonical base64 has exactly one spelling. Padding may occur only in the final
 quartet, and unused tail bits must be zero. A decoder rejects non-canonical
@@ -92,12 +90,9 @@ only printable ASCII.
 
 The canonical tag numbers and version constants are declared in
 `compiler/portable_ir/wire_spec.json`; `compiler/portable_ir/gen_wire_tags.py`
-generates all five artifacts from that specification:
-`compiler/ocaml/portable_mir_tags.ml`,
-`runtime/include/stanli/portable_mir_tags.hpp`,
-`runtime/src/portable_mir_reader_gen.inc`,
-`tests/portable_mir_writer_gen.inc`, and
-`tools/hp/portable_mir_wire.py`.
+generates the OCaml, C++, and Python wire tags and codecs (`portable_mir_tags.ml`,
+`portable_mir_gen.ml`, `portable_mir_tags.hpp`, `portable_mir_reader_gen.inc`,
+`portable_mir_writer_gen.inc`, `portable_mir_wire.py`) from that specification.
 
 Tags are protocol numbers, not serialized C++ enum ordinals. The decoder maps
 each number explicitly so reordering an implementation enum does not change

@@ -1,6 +1,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/mir_decode.hpp>
+#include <stanli/portable_mir_tags.hpp>
 
 #include "mir_reader_internal.hpp"
 
@@ -16,13 +17,13 @@ bool is_space(char c) {
 }
 
 mir::Program decode_text(std::string_view text) {
-  if (mir::detail::wire_version(text))
+  if (text.substr(0, mir::wire::kMagicSize) == mir::wire::kMagicV6)
     return mir::detail::read_portable_program(text);
   if (text.substr(0, 6) == "STANLI")
     throw std::runtime_error(
         "mir: portable MIR " + std::string(text.substr(0, 8)) +
-        " is from a different stanli compiler; this runtime reads STANLI5 and "
-        "STANLI6; recompile the model");
+        " is from a different stanli compiler; this runtime reads STANLI6; "
+        "recompile the model");
 
   size_t first = 0;
   while (first < text.size() && is_space(text[first])) ++first;

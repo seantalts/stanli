@@ -489,7 +489,7 @@ function openWorker(overrides) {
         // The code "bad" does not compile; any other compiles to its MIR.
         const compileStub = (_name, code) => code === "bad"
             ? { errors: ["Syntax error"] }
-            : { result: "STANLI5:" + code, warnings: [] };
+            : { result: "STANLI6:" + code, warnings: [] };
         context.stanli_compile = compileStub;
         context.stanli_compile_model = compileStub;
       } else {
@@ -522,7 +522,7 @@ function openWorker(overrides) {
   // 1. Model creation error must free errPtr/optsPtr/mirPtr/dataPtr.
   {
     const { final, mock } = await runWorker({ failModelNew: true }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 42,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 42,
       warmup: 2, samples: 4, sampler: "walnuts",
     });
     assert.match(final.error, /bad data json/);
@@ -533,7 +533,7 @@ function openWorker(overrides) {
   // 2. Negative samples / warmup rejected cleanly with zero leaks.
   {
     const { final, mock } = await runWorker({}, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
       warmup: 2, samples: -3, sampler: "walnuts",
     });
     assert.match(final.error, /non-negative/);
@@ -543,7 +543,7 @@ function openWorker(overrides) {
   // 3. WALNUTS failure frees model, errPtr, drawsPtr, rowPtr, cbPtr.
   {
     const { final, mock } = await runWorker({ failWalnuts: true }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
       warmup: 2, samples: 5, sampler: "walnuts", live: true,
     });
     assert.match(final.error, /walnuts failed/);
@@ -553,7 +553,7 @@ function openWorker(overrides) {
   // 4. Pathfinder failure frees optsPtr, reportPtr, cbPtr, drawsPtr, model, errPtr.
   {
     const { final, mock } = await runWorker({ failPathfinder: true }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
       warmup: 0, samples: 5, sampler: "pathfinder",
     });
     assert.match(final.error, /pathfinder failed/);
@@ -568,7 +568,7 @@ function openWorker(overrides) {
       const label = "failNuts" + (live ? " live" : "") +
           (pathfinderInit ? " pathfinderInit" : "");
       const { final, mock } = await runWorker({ failNuts: true }, {
-        mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
+        mir: "STANLI6:dummy", dataJson: "{}", seed: 1, warmup: 2, samples: 3,
         sampler: "nuts", live, pathfinderInit,
       });
       assert.match(String(final.error), /nuts failed/, label);
@@ -579,7 +579,7 @@ function openWorker(overrides) {
   // 5. write_array failure frees rowPtr, drawsPtr, model, errPtr.
   {
     const { final, mock } = await runWorker({ useWa: true, failWaRow: true }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
       warmup: 1, samples: 4, sampler: "walnuts", live: true,
     });
     assert.match(final.error, /write_array failed/);
@@ -590,7 +590,7 @@ function openWorker(overrides) {
   // calls _stanli_constrain (zero callback re-entrancy on the handle).
   {
     const { final, mock } = await runWorker({ useWa: false }, {
-      mir: "STANLI5:dummy", dataJson: "{}", seed: 1,
+      mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
       warmup: 3, samples: 5, sampler: "walnuts", live: true,
     });
     assert.ok(final.done, "expected done, got: " + JSON.stringify(final));
@@ -604,7 +604,7 @@ function openWorker(overrides) {
   // 7. A null malloc anywhere is out of memory: the run fails, nothing is
   // written at address 0, and every earlier allocation is freed. Each
   // request below fails its k-th malloc for every k it reaches.
-  const run = { mir: "STANLI5:dummy", dataJson: "{}", seed: 1 };
+  const run = { mir: "STANLI6:dummy", dataJson: "{}", seed: 1 };
   const pfInit = { numIterations: 10, numElboDraws: 5, historySize: 3,
                    initRadius: 2 };
   const diagReq = {
@@ -741,7 +741,7 @@ function openWorker(overrides) {
             return new Promise((_, reject) => { rejectFirst = reject; });
           };
         } else if (asset === "stanli-compiler.js") {
-          const compileStub = () => ({ result: "STANLI5:dummy", warnings: [] });
+          const compileStub = () => ({ result: "STANLI6:dummy", warnings: [] });
           context.stanli_compile = compileStub;
           context.stanli_compile_model = compileStub;
         } else {
@@ -769,7 +769,7 @@ function openWorker(overrides) {
       assert.match(String(first.error), /fetch failed/, label);
     } else {
       const compiled = await send({ cmd: "compile", code: "model {}" });
-      assert.equal(compiled.done.mir, "STANLI5:dummy", label);
+      assert.equal(compiled.done.mir, "STANLI6:dummy", label);
       assert.equal(loads, 0, "compile must not load stanli.js");
       const warmedCompiler = await send({ cmd: "preload", stanc: true,
                                           wasm: false });
@@ -831,7 +831,7 @@ function openWorker(overrides) {
   // building a new one, rejects invalid samples/warmup without evicting a
   // healthy cached model, and supports synchronous {cmd: "releaseModel"}.
   {
-    const base = { mir: "STANLI5:dummy", dataJson: "{}", seed: 1, warmup: 2,
+    const base = { mir: "STANLI6:dummy", dataJson: "{}", seed: 1, warmup: 2,
                    samples: 3 };
     // Every sampler reuses the model when modelId matches, even omitting mir
     // and dataJson.
@@ -885,10 +885,10 @@ function openWorker(overrides) {
                      dataJson: '{"N": 1}' });
       assert.equal(w.mock.stats().modelsBuilt, 2);
       await w.send({ ...base, modelId: 12, sampler: "nuts",
-                     dataJson: '{"N": 1}', mir: "STANLI5:other" });
+                     dataJson: '{"N": 1}', mir: "STANLI6:other" });
       assert.equal(w.mock.stats().modelsBuilt, 3);
       await w.send({ ...base, modelId: 13, sampler: "nuts",
-                     dataJson: undefined, mir: "STANLI5:other" });
+                     dataJson: undefined, mir: "STANLI6:other" });
       assert.equal(w.mock.stats().modelsBuilt, 4);
       w.mock.assertClean("new modelId", 1);
     }
@@ -940,7 +940,7 @@ function openWorker(overrides) {
                    sampler: "nuts" };
     const w = openWorker({});
     assert.ok((await w.send({ ...base, modelId: 50,
-                              mir: "STANLI5:model {}" })).final.done);
+                              mir: "STANLI6:model {}" })).final.done);
     w.mock.assertClean("missing mir, kept", 1);
     const { final: missingMir } = await w.send({ ...base, code: "model {}" });
     assert.match(String(missingMir.error), /requires compiled MIR/);

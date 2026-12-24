@@ -9,6 +9,7 @@
 #include <stanli/mir_decode.hpp>
 #include <stanli/rng_draw.hpp>
 
+#include "../runtime/src/mir_reader_internal.hpp"
 #include "../runtime/src/mir_tuples.hpp"
 #include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
@@ -562,6 +563,125 @@ void check_round_trip(const std::string& path) {
   const mir::Program again = decode_program(write_portable(decoded));
   check(write_program_object(again) == write_program_object(decoded),
         path + " survives a round trip through the writer");
+}
+
+// Re-encoding the raw decoded AST (before finalization mutates overloads or
+// multi-assigns) reproduces the OCaml encoder's STANLI6 bytes identically.
+void check_byte_exact_round_trip(const std::string& path) {
+  const std::string text = slurp(path);
+  check(!text.empty(), path + " exists");
+  const mir::Program raw = mir::detail::read_portable_program_raw(text);
+  const std::string reencoded = write_portable(raw);
+  check(reencoded == text, path + " re-encodes byte-for-byte identically");
+}
+
+// Older or hand-crafted STANLI6 MIR with nested shadowed variable names
+// decodes cleanly and evaluates with proper lexical scoping (not flat-scope
+// clobbering of the outer binding).
+void check_shadowed_binding_scoping() {
+  const auto int_lit = [](int32_t v) {
+    mir::Expr e;
+    e.kind = mir::Expr::LitInt;
+    e.lit_i = v;
+    e.lit = static_cast<double>(v);
+    e.unsized = {0, mir::UnsizedLeaf::Int};
+    return e;
+  };
+  const auto var_expr = [](const std::string& name, mir::UnsizedLeaf leaf) {
+    mir::Expr e;
+    e.kind = mir::Expr::Var;
+    e.name = name;
+    e.unsized = {0, leaf};
+    return e;
+  };
+  const auto add_int = [](const mir::Expr& a, const mir::Expr& b) {
+    mir::Expr e;
+    e.kind = mir::Expr::FunApp;
+    e.fn_lib = mir::Expr::Lib::StanLib;
+    e.name = "Plus__";
+    e.args = {a, b};
+    e.unsized = {0, mir::UnsizedLeaf::Int};
+    return e;
+  };
+  mir::Program p;
+  // parameters { real mu; }
+  mir::Stmt param_decl;
+  param_decl.kind = mir::Stmt::Decl;
+  param_decl.decl_id = "mu";
+  param_decl.decl_type.base = "SReal";
+  param_decl.decl_type.raw = "real";
+  p.log_prob.push_back(param_decl);
+  // int acc = 0; for (i in 1:3) { int x = 1; { int x = 2; acc = acc + x; } acc
+  // = acc + x; } With proper scoping: 3 * (2 + 1) = 9. With flat-scope
+  // clobbering: 3 * (2 + 2) = 12.
+  mir::Stmt acc_decl;
+  acc_decl.kind = mir::Stmt::Decl;
+  acc_decl.decl_id = "acc";
+  acc_decl.decl_type.base = "SInt";
+  acc_decl.decl_type.raw = "int";
+  acc_decl.has_init = true;
+  acc_decl.init = int_lit(0);
+  p.log_prob.push_back(acc_decl);
+
+  mir::Stmt outer_x;
+  outer_x.kind = mir::Stmt::Decl;
+  outer_x.decl_id = "x";
+  outer_x.decl_type.base = "SInt";
+  outer_x.decl_type.raw = "int";
+  outer_x.has_init = true;
+  outer_x.init = int_lit(1);
+
+  mir::Stmt inner_x = outer_x;
+  inner_x.init = int_lit(2);
+
+  mir::Stmt add_x;
+  add_x.kind = mir::Stmt::Assignment;
+  add_x.lhs = "acc";
+  add_x.rhs = add_int(var_expr("acc", mir::UnsizedLeaf::Int),
+                      var_expr("x", mir::UnsizedLeaf::Int));
+
+  mir::Stmt inner_blk;
+  inner_blk.kind = mir::Stmt::Block;
+  inner_blk.body = {inner_x, add_x};
+
+  mir::Stmt outer_blk;
+  outer_blk.kind = mir::Stmt::Block;
+  outer_blk.body = {outer_x, inner_blk, add_x};
+
+  mir::Stmt loop;
+  loop.kind = mir::Stmt::For;
+  loop.loopvar = "i";
+  loop.lower = int_lit(1);
+  loop.upper = int_lit(3);
+  loop.body = {outer_blk};
+  p.log_prob.push_back(loop);
+
+  // target += acc;
+  mir::Stmt target_pe;
+  target_pe.kind = mir::Stmt::TargetPE;
+  target_pe.target = var_expr("acc", mir::UnsizedLeaf::Int);
+  p.log_prob.push_back(target_pe);
+
+  const std::string wire = write_portable(p);
+  CompiledModel m = compile_model(wire, DataMap{});
+  Executor ex(std::move(m.program));
+  if (ex.n_params() > 0) ex.params_data()[0] = 0.0;
+  std::vector<double> grad(static_cast<size_t>(ex.n_params()));
+  const double lp = ex.gradient(grad.data());
+  check(lp == 9.0, "nested shadowed binding evaluates to 9.0 (got " +
+                       std::to_string(lp) + ")");
+}
+
+// Item-count limits allow >158k statements (previously rejected by the
+// sizeof(Stmt)-based 256 MiB byte cap).
+void check_item_count_list_limit() {
+  mir::Program p;
+  p.log_prob.resize(160000);
+  for (mir::Stmt& s : p.log_prob) s.kind = mir::Stmt::Skip;
+  const std::string wire = write_portable(p);
+  const mir::Program decoded = decode_program(wire);
+  check(decoded.log_prob.size() == 160000,
+        "160000-statement MIR decodes cleanly under item-count limits");
 }
 
 // The eight schools fixture lowers to the same program after a round trip
@@ -1685,31 +1805,6 @@ void check_tuple_interface() {
   check(at.value == 3.0 + 6.0 * 2.0 && at.gradient == 6.0,
         "tuple data is read under its keys in CmdStan's element order");
 
-  // Legacy v5 documents still unmangle _stan_ C++ keyword prefixes; the
-  // CmdStan key is the source name.
-  WireTuples mangled_wire;
-  mangled_wire.types["_stan_class"] = tuple;
-  mangled_wire.leaves = {{"_stan_class.1", "_stan_class", {{1, 1}}},
-                         {"_stan_class.2", "_stan_class", {{1, 2}}}};
-  mir::Program mangled = program;
-  mangled.input_vars[0].first = "_stan_class";
-  for (size_t k : {0u, 2u})
-    mangled.prepare_data[k].decl_id =
-        k == 0 ? "_stan_class.1" : "_stan_class.2";
-  mangled.prepare_data[1].fn_args[0].name = "_stan_class.1";
-  mangled.prepare_data[1].fn_args[2].lit_s = "class.1";
-  mangled.prepare_data[3].fn_args[0].name = "_stan_class.2";
-  mangled.prepare_data[3].fn_args[2].lit_s = "class.2";
-  mangled.log_prob[1].target.args[0].args[0].name = "_stan_class.2";
-  mangled.log_prob[2].target.args[0].args[0].name = "_stan_class.1";
-  const mir::Program unmangled =
-      decode_program(write_portable(mangled, mangled_wire, 5));
-  const mir::detail::TupleLeaf* keyword =
-      mir::detail::tuple_leaf(unmangled, "class.2");
-  check(keyword && keyword->base == "class" && keyword->key == "class.2" &&
-            unmangled.input_vars[1].first == "class.2",
-        "a tuple named by a C++ keyword is unmangled with its leaves");
-
   WireTuples missing = wire;
   missing.leaves.pop_back();
   expect_error(write_portable(program, missing), "a leaf of d has no variable",
@@ -1850,31 +1945,11 @@ void check_function_annotations() {
   for (size_t i = 1; i < decoded.fun_defs.size(); ++i)
     check(decoded.fun_defs[i].annotations.empty(),
           "unannotated functions stay empty");
-  // The v6 bytes under the v5 header misread from the first annotation
-  // list on.
-  expect_error("STANLI5:" + text.substr(8), "portable mir at byte",
-               "a v5 header reads the v5 layout");
-  // A program without functions has the same payload in both versions.
-  mir::Program no_functions = decode_program(slurp("tests/fixtures/es.mir"));
-  const std::string v6 = write_portable(no_functions);
-  check(write_program_object(decode_program("STANLI5:" + v6.substr(8))) ==
-            write_program_object(decode_program(v6)),
-        "a v5 document decodes as v6 without function annotations");
-  // A v5 document with functions: the reader takes no annotation lists, and
-  // every function decodes as it was written, without annotations.
-  const std::string v5 = write_portable(program, {}, 5);
-  check(v5.rfind("STANLI5:", 0) == 0, "the writer writes v5 on request");
-  const mir::Program from_v5 = decode_program(v5);
-  check(from_v5.fun_defs.size() == program.fun_defs.size(),
-        "a v5 document keeps its functions");
-  for (const mir::FunDef& g : from_v5.fun_defs)
-    check(g.annotations.empty() && g.vjp_fn() == nullptr,
-          "a v5 function has no annotations");
-  mir::Program unannotated = program;
-  for (mir::FunDef& g : unannotated.fun_defs) g.annotations.clear();
-  check(write_program_object(from_v5) ==
-            write_program_object(decode_program(write_portable(unannotated))),
-        "a v5 document with functions decodes as v6 without annotations");
+  // Function annotations decode with their arguments in STANLI6; STANLI5 is
+  // retired and rejected.
+  expect_error("STANLI5:" + text.substr(8),
+               "is from a different stanli compiler",
+               "retired portable v5 envelope");
 }
 
 void check_unexpanded_vectorize_diagnostic() {
@@ -2148,6 +2223,9 @@ void check_structural_rejections() {
 void check_v2_rejections() {
   expect_error("STANLI7:", "is from a different stanli compiler",
                "unknown portable version");
+  // STANLI5 is retired and rejected with the standard recompile diagnostic.
+  expect_error("STANLI5:AAAAAA==", "is from a different stanli compiler",
+               "retired portable v5 envelope");
   expect_error("STANLI4:AAAAAA==", "is from a different stanli compiler",
                "retired portable v4 envelope");
   expect_error("STANLI3:AAAAAA==", "is from a different stanli compiler",
@@ -2156,7 +2234,7 @@ void check_v2_rejections() {
                "retired portable v2 envelope");
   expect_error("{\"stanli_ir\":1}", "not portable MIR",
                "retired portable v1 envelope");
-  expect_error(" STANLI5:", "not portable MIR", "v2 leading whitespace");
+  expect_error(" STANLI6:", "not portable MIR", "v2 leading whitespace");
   expect_error("[]", "not portable MIR", "unknown input format");
   // Stock stanc's s-expression MIR, which an earlier reader accepted.
   expect_error("((functions_block ()) (input_vars ()) (log_prob ()))",
@@ -2234,14 +2312,14 @@ void check_v2_rejections() {
   check_real_bits(UINT64_C(0x7ff8000000000042),
                   "v2 preserves binary64 NaN payload bits");
 
-  expect_error("STANLI5:AAA", "multiple of 4", "v2 incomplete base64 quartet");
-  expect_error("STANLI5:!!!!", "invalid base64 character",
+  expect_error("STANLI6:AAA", "multiple of 4", "v2 incomplete base64 quartet");
+  expect_error("STANLI6:!!!!", "invalid base64 character",
                "v2 invalid base64 character");
-  expect_error("STANLI5:AA==AAAA", "padding before final quartet",
+  expect_error("STANLI6:AA==AAAA", "padding before final quartet",
                "v2 early base64 padding");
-  expect_error("STANLI5:AB==", "non-canonical base64 tail",
+  expect_error("STANLI6:AB==", "non-canonical base64 tail",
                "v2 non-canonical one-byte tail");
-  expect_error("STANLI5:AAB=", "non-canonical base64 tail",
+  expect_error("STANLI6:AAB=", "non-canonical base64 tail",
                "v2 non-canonical two-byte tail");
 
   std::string truncated = empty_v2_payload();
@@ -2266,15 +2344,14 @@ void check_v2_rejections() {
   expect_error(wire_envelope(impossible_list),
                "list count exceeds remaining input",
                "v2 impossible list count");
-  std::string oversized_list_storage;
-  append_u32(oversized_list_storage, 0);  // input_vars
-  const uint32_t statement_count =
-      static_cast<uint32_t>(268435456 / sizeof(mir::Stmt) + 1);
-  append_u32(oversized_list_storage, statement_count);  // prepare_data
-  oversized_list_storage.append(statement_count, '\0');
-  expect_error(wire_envelope(oversized_list_storage),
-               "decoded list storage exceeds 268435456 bytes",
-               "v2 aggregate list storage limit");
+  std::string oversized_list_items;
+  append_u32(oversized_list_items, 0);  // input_vars
+  append_u32(oversized_list_items,
+             static_cast<uint32_t>(mir::wire::kMaxListItems + 1));
+  expect_error(
+      wire_envelope(oversized_list_items),
+      "list exceeds " + std::to_string(mir::wire::kMaxListItems) + " items",
+      "v2 per-list item limit");
   std::string oversized_string;
   append_u32(oversized_string, 1);         // one input
   append_u32(oversized_string, 16777217);  // its name
@@ -2426,6 +2503,18 @@ int main() {
   check_round_trip("tests/fixtures/shape_indexed_guard.mir");
   check_round_trip("tests/fixtures/shape_guard_lazy.mir");
   check_round_trip("tests/fixtures/shape_partial_guard.mir");
+  for (const char* path :
+       {"tests/fixtures/es.mir", "tests/fixtures/tdvocab.mir",
+        "tests/fixtures/wanames.mir", "tests/fixtures/odefns.mir",
+        "tests/fixtures/view_udf_local_data_branch.mir",
+        "tests/fixtures/paramcond_break.mir",
+        "tests/fixtures/shape_named_guard.mir",
+        "tests/fixtures/shape_indexed_guard.mir",
+        "tests/fixtures/shape_guard_lazy.mir",
+        "tests/fixtures/shape_partial_guard.mir"})
+    check_byte_exact_round_trip(path);
+  check_shadowed_binding_scoping();
+  check_item_count_list_limit();
   check_round_trip_lowering();
   check_full_span_assignment_lowering();
   check_overload_finalization();

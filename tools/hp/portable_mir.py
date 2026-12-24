@@ -1,18 +1,20 @@
-"""Pure-Python decoder for Stanli Portable MIR (STANLI5:/STANLI6:).
+"""Pure-Python decoder and encoder for Stanli Portable MIR (STANLI6:).
 
-Wire tags, dataclasses, and structural decoding are generated in
+Wire tags, dataclasses, and structural codecs are generated in
 tools/hp/portable_mir_wire.py from compiler/portable_ir/wire_spec.json so
 Python stays locked to the OCaml and C++ implementations.
 """
 
 from __future__ import annotations
 
+import base64
 import collections
 import decimal
 import pathlib
 import re
+import struct
 import sys
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TypeVar
 
 _TOOLS_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(_TOOLS_DIR) not in sys.path:
@@ -20,19 +22,20 @@ if str(_TOOLS_DIR) not in sys.path:
 import stan_source  # noqa: E402
 
 try:
+    from . import portable_mir_wire as _wire  # noqa: E402
     from .portable_mir_wire import (  # noqa: E402, F401
         BLOCK_TAGS,
         DECL_TYPE,
+        ENVELOPE_MAX_PAYLOAD_BYTES,
         EXPR_TAGS,
         LEAF_TAGS,
         LIB_TAGS,
         MAGIC_SIZE,
-        MAGIC_V5,
         MAGIC_V6,
-        MIN_VERSION,
         PRINT_ITEM,
         STMT_PAYLOAD,
         STMT_TAGS,
+        STMT_TAGS_BY_NAME,
         SUFFIX_TAGS,
         TRANSFORM_TAGS,
         VERSION,
@@ -44,31 +47,38 @@ try:
         OutputVar,
         PrintItem,
         Program,
-        Reader as _Reader,
         SizedType,
         Stmt,
         Transform,
         TupleLeaf,
         TupleSlot,
         UnsizedView,
-        decode_envelope as _decode_envelope,
-        decode_program,
-        encode_program,
+        is_tuple_sized,
+        read_program,
+        write_decl_type,
+        write_expr,
+        write_expr_fun_app_head,
+        write_expr_meta,
+        write_optional_transform,
+        write_output_var,
+        write_program,
+        write_stmt,
     )
 except ImportError:
+    import portable_mir_wire as _wire  # noqa: E402
     from portable_mir_wire import (  # noqa: E402, F401
         BLOCK_TAGS,
         DECL_TYPE,
+        ENVELOPE_MAX_PAYLOAD_BYTES,
         EXPR_TAGS,
         LEAF_TAGS,
         LIB_TAGS,
         MAGIC_SIZE,
-        MAGIC_V5,
         MAGIC_V6,
-        MIN_VERSION,
         PRINT_ITEM,
         STMT_PAYLOAD,
         STMT_TAGS,
+        STMT_TAGS_BY_NAME,
         SUFFIX_TAGS,
         TRANSFORM_TAGS,
         VERSION,
@@ -80,17 +90,194 @@ except ImportError:
         OutputVar,
         PrintItem,
         Program,
-        Reader as _Reader,
         SizedType,
         Stmt,
         Transform,
         TupleLeaf,
         TupleSlot,
         UnsizedView,
-        decode_envelope as _decode_envelope,
-        decode_program,
-        encode_program,
+        is_tuple_sized,
+        read_program,
+        write_decl_type,
+        write_expr,
+        write_expr_fun_app_head,
+        write_expr_meta,
+        write_optional_transform,
+        write_output_var,
+        write_program,
+        write_stmt,
     )
+
+_T = TypeVar("_T")
+
+
+class Reader:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+
+    def fail(self, message: str) -> None:
+        raise ValueError(f"portable mir at byte {self.pos}: {message}")
+
+    def _take(self, n: int) -> bytes:
+        end = self.pos + n
+        if end > len(self.data):
+            self.fail("truncated input")
+        chunk = self.data[self.pos : end]
+        self.pos = end
+        return chunk
+
+    def u8(self) -> int:
+        return self._take(1)[0]
+
+    def boolean(self) -> bool:
+        value = self.u8()
+        if value > 1:
+            self.fail("boolean is not 0 or 1")
+        return value == 1
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self._take(4))[0]
+
+    def i32(self) -> int:
+        return struct.unpack("<i", self._take(4))[0]
+
+    def f64(self) -> float:
+        return struct.unpack("<d", self._take(8))[0]
+
+    def string(self) -> str:
+        length = self.u32()
+        try:
+            return self._take(length).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            self.fail(f"invalid UTF-8 string: {exc}")
+
+    def read_list(self, item_fn: Callable[[], _T]) -> List[_T]:
+        count = self.u32()
+        return [item_fn() for _ in range(count)]
+
+    def tag(self, table: Tuple[str, ...], label: str) -> str:
+        value = self.u8()
+        if value >= len(table):
+            self.fail(f"unknown {label} tag {value}")
+        return table[value]
+
+    def finish(self) -> None:
+        if self.pos != len(self.data):
+            self.fail(f"trailing bytes ({len(self.data) - self.pos})")
+
+
+class Writer:
+    def __init__(self) -> None:
+        self.buf = bytearray()
+
+    def raw(self, data: bytes) -> None:
+        self.buf.extend(data)
+
+    def u8(self, value: int) -> None:
+        if value < 0 or value > 0xFF:
+            raise ValueError(f"invalid u8: {value}")
+        self.buf.append(value)
+
+    def bool(self, value: bool) -> None:
+        self.buf.append(1 if value else 0)
+
+    def u32(self, value: int) -> None:
+        self.buf.extend(struct.pack("<I", value))
+
+    def i32(self, value: int) -> None:
+        self.buf.extend(struct.pack("<i", value))
+
+    def f64(self, value: float) -> None:
+        self.buf.extend(struct.pack("<d", value))
+
+    def string(self, text: str) -> None:
+        data = text.encode("utf-8")
+        self.u32(len(data))
+        self.buf.extend(data)
+
+    def write_list(
+        self, items: Sequence[_T], item_fn: Callable[[_T], None]
+    ) -> None:
+        self.u32(len(items))
+        for item in items:
+            item_fn(item)
+
+    def to_bytes(self) -> bytes:
+        return bytes(self.buf)
+
+    def envelope(self) -> str:
+        return encode_envelope(bytes(self.buf))
+
+
+def decode_envelope(text: str) -> Tuple[int, bytes]:
+    if len(text) < MAGIC_SIZE:
+        raise ValueError("portable mir: missing STANLI6 header")
+    prefix = text[:MAGIC_SIZE]
+    if prefix != MAGIC_V6:
+        raise ValueError(f"portable mir: unsupported header {prefix!r}")
+    encoded = text[MAGIC_SIZE:]
+    if len(encoded) % 4 != 0:
+        raise ValueError(
+            "portable mir: base64 length is not a multiple of 4"
+        )
+    try:
+        payload = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise ValueError(
+            f"portable mir: invalid base64 payload: {exc}"
+        ) from exc
+    if base64.b64encode(payload).decode("ascii") != encoded:
+        raise ValueError("portable mir: non-canonical base64 payload")
+    return VERSION, payload
+
+
+def encode_envelope(payload: bytes) -> str:
+    if len(payload) > ENVELOPE_MAX_PAYLOAD_BYTES:
+        raise ValueError("portable mir: payload exceeds envelope limit")
+    return MAGIC_V6 + base64.b64encode(payload).decode("ascii")
+
+
+def decode_program(text: str) -> Program:
+    """Decode a STANLI6: portable MIR string into a Program tree."""
+    _, payload = decode_envelope(text)
+    r = Reader(payload)
+    prog = read_program(r)
+    r.finish()
+    return prog
+
+
+def encode_program(prog: Program) -> str:
+    """Encode a Program tree as a canonical STANLI6: envelope."""
+    w = Writer()
+    write_program(w, prog)
+    return w.envelope()
+
+
+def encode_program_bytes(
+    log_prob_stmts: Sequence[bytes],
+    outputs: Sequence[Tuple[str, str]],
+    generated_stmts: Sequence[bytes] = (),
+    first_generated: int = 0,
+) -> str:
+    """Encode a minimal program with pre-encoded statement byte blobs."""
+    w = Writer()
+    w.u32(0)  # input_vars
+    w.u32(0)  # prepare_data
+    w.write_list(log_prob_stmts, w.raw)
+    w.write_list(generated_stmts, w.raw)
+    w.u32(first_generated)
+    w.u32(first_generated)
+    w.u32(0)  # fun_defs
+    w.write_list(
+        outputs,
+        lambda pair: write_output_var(
+            w, OutputVar(pair[0], pair[1], SizedType("SReal", [], "", ""), [])
+        ),
+    )
+    w.u32(0)  # transform_inits
+    w.u32(0)  # tuple_leaves
+    return w.envelope()
 
 
 _REAL_LIT_RE = re.compile(

@@ -267,7 +267,7 @@ Before the first compile it checks the provenance stamp beside
 `stanli-compile` against `STANC3_SRC_SHA` in `deps/pins.env`, and stops with
 the command that rebuilds the compiler when it does not match.
 
-`portable_mir.py` decodes `STANLI5:`/`STANLI6:` envelopes directly using
+`portable_mir.py` decodes `STANLI6:` envelopes directly using
 `compiler/portable_ir/wire_spec.json` into typed Python dataclasses consumed by
 `mpinterp.py` and `census.py`. `tests/test_hp_reference.py` and
 `tests/test_hp_oracle.py` compile small models through this path end to end.

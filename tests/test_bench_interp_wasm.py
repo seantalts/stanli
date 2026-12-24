@@ -175,13 +175,13 @@ class BenchInterpWasmTest(unittest.TestCase):
             if os.name == "nt":
                 comp1 = root / "comp1.cmd"
                 comp2 = root / "comp2.cmd"
-                comp1.write_text("@echo off\r\necho STANLI5:v1:%1\r\n")
-                comp2.write_text("@echo off\r\necho STANLI5:v2:%1\r\n")
+                comp1.write_text("@echo off\r\necho STANLI6:v1:%1\r\n")
+                comp2.write_text("@echo off\r\necho STANLI6:v2:%1\r\n")
             else:
                 comp1 = root / "comp1"
                 comp2 = root / "comp2"
-                comp1.write_text("#!/bin/sh\necho \"STANLI5:v1:$1\"\n")
-                comp2.write_text("#!/bin/sh\necho \"STANLI5:v2:$1\"\n")
+                comp1.write_text("#!/bin/sh\necho \"STANLI6:v1:$1\"\n")
+                comp2.write_text("#!/bin/sh\necho \"STANLI6:v2:$1\"\n")
                 comp1.chmod(0o755)
                 comp2.chmod(0o755)
             stan.write_text("model { }")
@@ -189,14 +189,14 @@ class BenchInterpWasmTest(unittest.TestCase):
             case = biw.ResolvedCase("m-m", "tiny", "m", "d", stan, data)
 
             mir1, dat1 = biw.materialize_case(case, comp1, work, timeout=10.0)
-            self.assertEqual(mir1.read_text().strip(), "STANLI5:v1:--model-only")
+            self.assertEqual(mir1.read_text().strip(), "STANLI6:v1:--model-only")
             self.assertEqual(dat1.read_text(), '{"x": 1}')
 
             # Different compiler produces a distinct hashed MIR file (no stale reuse).
             mir2, dat2 = biw.materialize_case(case, comp2, work, timeout=10.0)
             self.assertNotEqual(mir1, mir2)
             self.assertEqual(dat1, dat2)
-            self.assertEqual(mir2.read_text().strip(), "STANLI5:v2:--model-only")
+            self.assertEqual(mir2.read_text().strip(), "STANLI6:v2:--model-only")
 
             # Same-path replacement of Stan source invalidates cache without clearing globals.
             stan.write_text("parameters { real x; } model { x ~ std_normal(); }")
@@ -211,7 +211,7 @@ class BenchInterpWasmTest(unittest.TestCase):
             root = Path(tmp)
             mir = root / "example.mir"
             dat = root / "example.json"
-            mir.write_text("STANLI5:stub")
+            mir.write_text("STANLI6:stub")
             dat.write_text("{}")
 
             def write_stub(name: str, grad_body: str) -> Path:
@@ -488,7 +488,7 @@ class BenchInterpWasmTest(unittest.TestCase):
             def fake_materialize(case, comp, work_dir, timeout):
                 mir = work_dir / f"{case.model_name}.mir"
                 dat = work_dir / f"{case.data_name}.json"
-                mir.write_text("STANLI5:fake")
+                mir.write_text("STANLI6:fake")
                 dat.write_text("{}")
                 return mir, dat
 

@@ -62,11 +62,8 @@ inline std::string encode_base64(std::string_view bytes) {
   return result;
 }
 
-inline std::string wire_envelope(std::string_view payload,
-                                 int version = mir::wire::kVersion) {
-  const std::string_view magic =
-      version < mir::wire::kVersion ? mir::wire::kMagicV5 : mir::wire::kMagicV6;
-  return std::string(magic) + encode_base64(payload);
+inline std::string wire_envelope(std::string_view payload) {
+  return std::string(mir::wire::kMagicV6) + encode_base64(payload);
 }
 
 inline void append_bool(std::string& bytes, bool value) {

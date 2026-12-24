@@ -117,7 +117,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-fuzz -j2 \
-            --target fuzz_manifest fuzz_lowrank fuzz_data
+            --target fuzz_manifest fuzz_lowrank fuzz_data fuzz_mir
           ccache -s
 
       - name: Save the compiler cache
@@ -145,7 +145,7 @@ jobs:
           base_seed=$(( ( $(date -u +%Y%m%d) * 100 + ${GITHUB_RUN_NUMBER:-0} % 100 ) & 0x7fffffff ))
           [ "$base_seed" -gt 0 ] || base_seed=1
           echo "libFuzzer base seed: $base_seed"
-          for t in manifest lowrank data; do
+          for t in manifest lowrank data mir; do
             mkdir -p "fuzz-out/$t/corpus"
             dict=
             [ -f "tests/fuzz/$t.dict" ] && dict="-dict=tests/fuzz/$t.dict"

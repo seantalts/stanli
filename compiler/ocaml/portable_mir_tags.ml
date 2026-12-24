@@ -2,11 +2,15 @@
    Do not edit by hand. *)
 
 let version = 6
-let min_version = 5
 let magic_size = 8
-let magic_v5 = "STANLI5:"
 let magic_v6 = "STANLI6:"
 let envelope_max_payload_bytes = 201326586
+let max_input_bytes = 268435456
+let max_string_bytes = 16777216
+let max_total_string_bytes = 268435456
+let max_list_items = 1000000
+let max_total_list_items = 10000000
+let max_values = 10000000
 
 let leaf_unknown = 0
 let leaf_int = 1

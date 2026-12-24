@@ -3,132 +3,81 @@
 
 inline uint8_t leaf_tag(mir::UnsizedLeaf value) {
   switch (value) {
-    case mir::UnsizedLeaf::Unknown:
-      return mir::wire::kLeafUnknown;
-    case mir::UnsizedLeaf::Int:
-      return mir::wire::kLeafInt;
-    case mir::UnsizedLeaf::Real:
-      return mir::wire::kLeafReal;
-    case mir::UnsizedLeaf::Complex:
-      return mir::wire::kLeafComplex;
-    case mir::UnsizedLeaf::Vector:
-      return mir::wire::kLeafVector;
-    case mir::UnsizedLeaf::RowVector:
-      return mir::wire::kLeafRowVector;
-    case mir::UnsizedLeaf::Matrix:
-      return mir::wire::kLeafMatrix;
+    case mir::UnsizedLeaf::Unknown: return mir::wire::kLeafUnknown;
+    case mir::UnsizedLeaf::Int: return mir::wire::kLeafInt;
+    case mir::UnsizedLeaf::Real: return mir::wire::kLeafReal;
+    case mir::UnsizedLeaf::Complex: return mir::wire::kLeafComplex;
+    case mir::UnsizedLeaf::Vector: return mir::wire::kLeafVector;
+    case mir::UnsizedLeaf::RowVector: return mir::wire::kLeafRowVector;
+    case mir::UnsizedLeaf::Matrix: return mir::wire::kLeafMatrix;
   }
   return mir::wire::kLeafUnknown;
 }
 
 inline uint8_t lib_tag(mir::Expr::Lib value) {
   switch (value) {
-    case mir::Expr::Lib::StanLib:
-      return mir::wire::kLibStanLib;
-    case mir::Expr::Lib::Internal:
-      return mir::wire::kLibInternal;
-    case mir::Expr::Lib::UserDefined:
-      return mir::wire::kLibUserDefined;
+    case mir::Expr::Lib::StanLib: return mir::wire::kLibStanLib;
+    case mir::Expr::Lib::Internal: return mir::wire::kLibInternal;
+    case mir::Expr::Lib::UserDefined: return mir::wire::kLibUserDefined;
   }
   return mir::wire::kLibStanLib;
 }
 
 inline uint8_t suffix_tag(mir::FnSuffix value) {
   switch (value) {
-    case mir::FnSuffix::Plain:
-      return mir::wire::kSuffixPlain;
-    case mir::FnSuffix::Rng:
-      return mir::wire::kSuffixRng;
-    case mir::FnSuffix::Lpdf:
-      return mir::wire::kSuffixLpdf;
-    case mir::FnSuffix::Lpmf:
-      return mir::wire::kSuffixLpmf;
-    case mir::FnSuffix::Target:
-      return mir::wire::kSuffixTarget;
-    case mir::FnSuffix::Jacobian:
-      return mir::wire::kSuffixJacobian;
+    case mir::FnSuffix::Plain: return mir::wire::kSuffixPlain;
+    case mir::FnSuffix::Rng: return mir::wire::kSuffixRng;
+    case mir::FnSuffix::Lpdf: return mir::wire::kSuffixLpdf;
+    case mir::FnSuffix::Lpmf: return mir::wire::kSuffixLpmf;
+    case mir::FnSuffix::Target: return mir::wire::kSuffixTarget;
+    case mir::FnSuffix::Jacobian: return mir::wire::kSuffixJacobian;
   }
   return mir::wire::kSuffixPlain;
 }
 
 inline uint8_t expr_tag(mir::Expr::Kind value) {
   switch (value) {
-    case mir::Expr::Var:
-      return mir::wire::kExprVar;
-    case mir::Expr::LitInt:
-      return mir::wire::kExprLitInt;
-    case mir::Expr::LitReal:
-      return mir::wire::kExprLitReal;
-    case mir::Expr::LitStr:
-      return mir::wire::kExprLitStr;
-    case mir::Expr::FunApp:
-      return mir::wire::kExprFunApp;
-    case mir::Expr::Promotion:
-      return mir::wire::kExprPromotion;
-    case mir::Expr::Indexed:
-      return mir::wire::kExprIndexed;
-    case mir::Expr::TernaryIf:
-      return mir::wire::kExprTernaryIf;
-    case mir::Expr::EOr:
-      return mir::wire::kExprEOr;
-    case mir::Expr::EAnd:
-      return mir::wire::kExprEAnd;
-    case mir::Expr::Unsupported:
-      return mir::wire::kExprUnsupported;
-    case mir::Expr::IndexAll:
-      return mir::wire::kExprIndexAll;
-    case mir::Expr::IndexSingle:
-      return mir::wire::kExprIndexSingle;
-    case mir::Expr::IndexUpfrom:
-      return mir::wire::kExprIndexUpfrom;
-    case mir::Expr::IndexBetween:
-      return mir::wire::kExprIndexBetween;
-    case mir::Expr::IndexMulti:
-      return mir::wire::kExprIndexMulti;
+    case mir::Expr::Var: return mir::wire::kExprVar;
+    case mir::Expr::LitInt: return mir::wire::kExprLitInt;
+    case mir::Expr::LitReal: return mir::wire::kExprLitReal;
+    case mir::Expr::LitStr: return mir::wire::kExprLitStr;
+    case mir::Expr::FunApp: return mir::wire::kExprFunApp;
+    case mir::Expr::Promotion: return mir::wire::kExprPromotion;
+    case mir::Expr::Indexed: return mir::wire::kExprIndexed;
+    case mir::Expr::TernaryIf: return mir::wire::kExprTernaryIf;
+    case mir::Expr::EOr: return mir::wire::kExprEOr;
+    case mir::Expr::EAnd: return mir::wire::kExprEAnd;
+    case mir::Expr::Unsupported: return mir::wire::kExprUnsupported;
+    case mir::Expr::IndexAll: return mir::wire::kExprIndexAll;
+    case mir::Expr::IndexSingle: return mir::wire::kExprIndexSingle;
+    case mir::Expr::IndexUpfrom: return mir::wire::kExprIndexUpfrom;
+    case mir::Expr::IndexBetween: return mir::wire::kExprIndexBetween;
+    case mir::Expr::IndexMulti: return mir::wire::kExprIndexMulti;
   }
   return mir::wire::kExprUnsupported;
 }
 
 inline uint8_t transform_tag(mir::Transform::Kind value) {
   switch (value) {
-    case mir::Transform::Identity:
-      return mir::wire::kTransformIdentity;
-    case mir::Transform::Lower:
-      return mir::wire::kTransformLower;
-    case mir::Transform::Upper:
-      return mir::wire::kTransformUpper;
-    case mir::Transform::LowerUpper:
-      return mir::wire::kTransformLowerUpper;
-    case mir::Transform::Offset:
-      return mir::wire::kTransformOffset;
-    case mir::Transform::Multiplier:
-      return mir::wire::kTransformMultiplier;
-    case mir::Transform::OffsetMultiplier:
-      return mir::wire::kTransformOffsetMultiplier;
-    case mir::Transform::Simplex:
-      return mir::wire::kTransformSimplex;
-    case mir::Transform::Ordered:
-      return mir::wire::kTransformOrdered;
-    case mir::Transform::PositiveOrdered:
-      return mir::wire::kTransformPositiveOrdered;
-    case mir::Transform::CholeskyCorr:
-      return mir::wire::kTransformCholeskyCorr;
-    case mir::Transform::UnitVector:
-      return mir::wire::kTransformUnitVector;
-    case mir::Transform::SumToZero:
-      return mir::wire::kTransformSumToZero;
-    case mir::Transform::Correlation:
-      return mir::wire::kTransformCorrelation;
-    case mir::Transform::Covariance:
-      return mir::wire::kTransformCovariance;
-    case mir::Transform::CholeskyCov:
-      return mir::wire::kTransformCholeskyCov;
-    case mir::Transform::StochasticColumn:
-      return mir::wire::kTransformStochasticColumn;
-    case mir::Transform::StochasticRow:
-      return mir::wire::kTransformStochasticRow;
-    case mir::Transform::Unsupported:
-      return mir::wire::kTransformUnsupported;
+    case mir::Transform::Identity: return mir::wire::kTransformIdentity;
+    case mir::Transform::Lower: return mir::wire::kTransformLower;
+    case mir::Transform::Upper: return mir::wire::kTransformUpper;
+    case mir::Transform::LowerUpper: return mir::wire::kTransformLowerUpper;
+    case mir::Transform::Offset: return mir::wire::kTransformOffset;
+    case mir::Transform::Multiplier: return mir::wire::kTransformMultiplier;
+    case mir::Transform::OffsetMultiplier: return mir::wire::kTransformOffsetMultiplier;
+    case mir::Transform::Simplex: return mir::wire::kTransformSimplex;
+    case mir::Transform::Ordered: return mir::wire::kTransformOrdered;
+    case mir::Transform::PositiveOrdered: return mir::wire::kTransformPositiveOrdered;
+    case mir::Transform::CholeskyCorr: return mir::wire::kTransformCholeskyCorr;
+    case mir::Transform::UnitVector: return mir::wire::kTransformUnitVector;
+    case mir::Transform::SumToZero: return mir::wire::kTransformSumToZero;
+    case mir::Transform::Correlation: return mir::wire::kTransformCorrelation;
+    case mir::Transform::Covariance: return mir::wire::kTransformCovariance;
+    case mir::Transform::CholeskyCov: return mir::wire::kTransformCholeskyCov;
+    case mir::Transform::StochasticColumn: return mir::wire::kTransformStochasticColumn;
+    case mir::Transform::StochasticRow: return mir::wire::kTransformStochasticRow;
+    case mir::Transform::Unsupported: return mir::wire::kTransformUnsupported;
   }
   return mir::wire::kTransformUnsupported;
 }
@@ -136,48 +85,30 @@ inline uint8_t transform_tag(mir::Transform::Kind value) {
 inline uint8_t stmt_tag(mir::Stmt::Kind kind, bool jacobian) {
   if (jacobian) return mir::wire::kStmtJacobianPE;
   switch (kind) {
-    case mir::Stmt::Decl:
-      return mir::wire::kStmtDecl;
-    case mir::Stmt::Assignment:
-      return mir::wire::kStmtAssignment;
-    case mir::Stmt::TargetPE:
-      return mir::wire::kStmtTargetPE;
-    case mir::Stmt::Block:
-      return mir::wire::kStmtBlock;
-    case mir::Stmt::SList:
-      return mir::wire::kStmtSList;
-    case mir::Stmt::For:
-      return mir::wire::kStmtFor;
-    case mir::Stmt::IfElse:
-      return mir::wire::kStmtIfElse;
-    case mir::Stmt::While:
-      return mir::wire::kStmtWhile;
-    case mir::Stmt::NRFunApp:
-      return mir::wire::kStmtNRFunApp;
-    case mir::Stmt::Return:
-      return mir::wire::kStmtReturn;
-    case mir::Stmt::Break:
-      return mir::wire::kStmtBreak;
-    case mir::Stmt::Continue:
-      return mir::wire::kStmtContinue;
-    case mir::Stmt::Skip:
-      return mir::wire::kStmtSkip;
-    case mir::Stmt::Unsupported:
-      return mir::wire::kStmtUnsupported;
-    case mir::Stmt::MultiAssign:
-      return mir::wire::kStmtMultiAssign;
+    case mir::Stmt::Decl: return mir::wire::kStmtDecl;
+    case mir::Stmt::Assignment: return mir::wire::kStmtAssignment;
+    case mir::Stmt::TargetPE: return mir::wire::kStmtTargetPE;
+    case mir::Stmt::Block: return mir::wire::kStmtBlock;
+    case mir::Stmt::SList: return mir::wire::kStmtSList;
+    case mir::Stmt::For: return mir::wire::kStmtFor;
+    case mir::Stmt::IfElse: return mir::wire::kStmtIfElse;
+    case mir::Stmt::While: return mir::wire::kStmtWhile;
+    case mir::Stmt::NRFunApp: return mir::wire::kStmtNRFunApp;
+    case mir::Stmt::Return: return mir::wire::kStmtReturn;
+    case mir::Stmt::Break: return mir::wire::kStmtBreak;
+    case mir::Stmt::Continue: return mir::wire::kStmtContinue;
+    case mir::Stmt::Skip: return mir::wire::kStmtSkip;
+    case mir::Stmt::Unsupported: return mir::wire::kStmtUnsupported;
+    case mir::Stmt::MultiAssign: return mir::wire::kStmtMultiAssign;
   }
   return mir::wire::kStmtUnsupported;
 }
 
 inline uint8_t block_tag(mir::OutputVar::Block value) {
   switch (value) {
-    case mir::OutputVar::Block::Parameters:
-      return mir::wire::kBlockParameters;
-    case mir::OutputVar::Block::TransformedParameters:
-      return mir::wire::kBlockTransformedParameters;
-    case mir::OutputVar::Block::GeneratedQuantities:
-      return mir::wire::kBlockGeneratedQuantities;
+    case mir::OutputVar::Block::Parameters: return mir::wire::kBlockParameters;
+    case mir::OutputVar::Block::TransformedParameters: return mir::wire::kBlockTransformedParameters;
+    case mir::OutputVar::Block::GeneratedQuantities: return mir::wire::kBlockGeneratedQuantities;
   }
   return mir::wire::kBlockParameters;
 }
@@ -195,26 +126,15 @@ inline void append_function_type(std::string& bytes, const mir::FunctionType& va
 
 inline void append_expr(std::string& bytes, const mir::Expr& value);
 inline void append_stmt(std::string& bytes, const mir::Stmt& value);
-
-inline void append_expr_list(std::string& bytes, const std::vector<mir::Expr>& values) {
-  append_list(bytes, values, [](std::string& out, const mir::Expr& expression) {
-    append_expr(out, expression);
-  });
-}
-
-inline void append_stmt_list(std::string& bytes, const std::vector<mir::Stmt>& values) {
-  append_list(bytes, values, [](std::string& out, const mir::Stmt& statement) {
-    append_stmt(out, statement);
-  });
-}
+inline void append_expr_list(std::string& bytes, const std::vector<mir::Expr>& values) { append_list(bytes, values, [](std::string& out, const mir::Expr& e) { append_expr(out, e); }); }
+inline void append_stmt_list(std::string& bytes, const std::vector<mir::Stmt>& values) { append_list(bytes, values, [](std::string& out, const mir::Stmt& s) { append_stmt(out, s); }); }
 
 inline void append_expr(std::string& bytes, const mir::Expr& value) {
   append_u8(bytes, expr_tag(value.kind));
   switch (value.kind) {
     case mir::Expr::Var:
       append_string(bytes, value.name);
-      append_bool(bytes, value.fn_type.has_value());
-      if (value.fn_type) append_function_type(bytes, *value.fn_type);
+      append_bool(bytes, value.fn_type.has_value()); if (value.fn_type) append_function_type(bytes, *value.fn_type);
       break;
     case mir::Expr::LitInt:
       append_u32(bytes, static_cast<uint32_t>(static_cast<int32_t>(value.lit_i)));
@@ -273,8 +193,7 @@ inline void append_sized(std::string& bytes, const mir::SizedType& value) {
 
 inline void append_interface_type(std::string& bytes, const mir::detail::TupleType& value) {
   append_sized(bytes, value.type);
-  if (mir::detail::is_tuple(value.type))
-    append_list(bytes, value.components, append_interface_type);
+  if (mir::detail::is_tuple(value.type)) append_list(bytes, value.components, append_interface_type);
 }
 
 inline void append_print_item(std::string& bytes, const mir::PrintItem& item) {
@@ -291,18 +210,13 @@ inline void append_stmt(std::string& bytes, const mir::Stmt& value) {
   switch (value.kind) {
     case mir::Stmt::Decl:
       append_string(bytes, value.decl_id);
-      if (!value.decl_type.base.empty() ||
-          value.decl_type.unsized.leaf == mir::UnsizedLeaf::Unknown) {
-        append_u8(bytes, mir::wire::kDeclTypeSized);
-        append_sized(bytes, value.decl_type);
+      if (!value.decl_type.base.empty() || value.decl_type.unsized.leaf == mir::UnsizedLeaf::Unknown) {
+        append_u8(bytes, mir::wire::kDeclTypeSized); append_sized(bytes, value.decl_type);
       } else {
-        append_u8(bytes, mir::wire::kDeclTypeUnsized);
-        append_view(bytes, value.decl_type.unsized);
-        append_string(bytes, value.decl_type.raw);
+        append_u8(bytes, mir::wire::kDeclTypeUnsized); append_view(bytes, value.decl_type.unsized); append_string(bytes, value.decl_type.raw);
       }
       append_bool(bytes, value.decl_data_only);
-      append_bool(bytes, value.has_init);
-      if (value.has_init) append_expr(bytes, value.init);
+      append_bool(bytes, value.has_init); if (value.has_init) append_expr(bytes, value.init);
       append_optional_transform(bytes, value.read_transform);
       append_expr_list(bytes, value.read_dims);
       append_string(bytes, value.raw);
@@ -336,20 +250,12 @@ inline void append_stmt(std::string& bytes, const mir::Stmt& value) {
       append_string(bytes, value.raw);
       break;
     case mir::Stmt::NRFunApp:
-      append_u8(bytes, lib_tag(value.fn_lib));
-      append_string(bytes, value.fn_name);
-      append_u8(bytes, suffix_tag(value.fn_suffix));
-      if (mir::internal_name(value) == "FnCheck" ||
-          mir::internal_name(value) == "FnWriteParam") {
+      append_u8(bytes, lib_tag(value.fn_lib)); append_string(bytes, value.fn_name); append_u8(bytes, suffix_tag(value.fn_suffix));
+      if (mir::internal_name(value) == "FnCheck" || mir::internal_name(value) == "FnWriteParam") {
         const bool check = mir::internal_name(value) == "FnCheck";
-        const std::vector<mir::Expr> args =
-            value.fn_args.empty()
-                ? std::vector<mir::Expr>{}
-                : std::vector<mir::Expr>(value.fn_args.begin() + 1,
-                                         value.fn_args.end());
+        const std::vector<mir::Expr> args = value.fn_args.empty() ? std::vector<mir::Expr>{} : std::vector<mir::Expr>(value.fn_args.begin() + 1, value.fn_args.end());
         append_expr_list(bytes, args);
-        append_u8(bytes, check ? mir::wire::kStmtPayloadCheck
-                               : mir::wire::kStmtPayloadWriteParam);
+        append_u8(bytes, check ? mir::wire::kStmtPayloadCheck : mir::wire::kStmtPayloadWriteParam);
         if (check) {
           append_transform(bytes, value.check_transform.value_or(mir::Transform{}));
           append_string(bytes, value.check_var_name);
@@ -359,11 +265,8 @@ inline void append_stmt(std::string& bytes, const mir::Stmt& value) {
         append_expr(bytes, value.fn_args.empty() ? mir::Expr{} : value.fn_args.front());
       } else {
         append_expr_list(bytes, value.fn_args);
-        append_u8(bytes, value.print_layout.empty()
-                             ? mir::wire::kStmtPayloadNone
-                             : mir::wire::kStmtPayloadPrintLayout);
-        if (!value.print_layout.empty())
-          append_list(bytes, value.print_layout, append_print_item);
+        append_u8(bytes, value.print_layout.empty() ? mir::wire::kStmtPayloadNone : mir::wire::kStmtPayloadPrintLayout);
+        if (!value.print_layout.empty()) append_list(bytes, value.print_layout, append_print_item);
       }
       append_string(bytes, value.raw);
       break;
@@ -386,67 +289,54 @@ inline void append_stmt(std::string& bytes, const mir::Stmt& value) {
   }
 }
 
-inline void append_fun_annotation(std::string& bytes, const mir::FunAnnotation& annotation) {
-  append_string(bytes, annotation.name);
-  append_strings(bytes, annotation.args);
+inline void append_fun_annotation(std::string& bytes, const mir::FunAnnotation& value) {
+  append_string(bytes, value.name);
+  append_strings(bytes, value.args);
 }
 
-inline void append_fun(std::string& bytes, const mir::FunDef& value, int version = mir::wire::kVersion) {
+inline void append_fun(std::string& bytes, const mir::FunDef& value) {
   append_string(bytes, value.name);
   append_strings(bytes, value.arg_names);
   append_list(bytes, value.arg_views, append_view);
   append_bools(bytes, value.arg_data_only);
   append_list(bytes, value.results, append_view);
   append_stmt_list(bytes, value.body);
-  if (version < mir::wire::kVersion) return;
   append_list(bytes, value.annotations, append_fun_annotation);
 }
 
-inline void append_tuple_slot(std::string& bytes, const mir::detail::TupleSlot& slot) {
-  append_u32(bytes, static_cast<uint32_t>(slot.before));
-  append_u32(bytes, static_cast<uint32_t>(slot.component));
+inline void append_tuple_slot(std::string& bytes, const mir::detail::TupleSlot& value) {
+  append_u32(bytes, static_cast<uint32_t>(value.before));
+  append_u32(bytes, static_cast<uint32_t>(value.component));
 }
 
-inline void append_tuple_leaf(std::string& bytes, const mir::detail::WireTupleLeaf& leaf) {
-  append_string(bytes, leaf.variable);
-  append_string(bytes, leaf.base);
-  append_list(bytes, leaf.path, append_tuple_slot);
+inline void append_tuple_leaf(std::string& bytes, const mir::detail::WireTupleLeaf& value) {
+  append_string(bytes, value.variable);
+  append_string(bytes, value.base);
+  append_list(bytes, value.path, append_tuple_slot);
 }
 
-inline std::string write_portable(const mir::Program& value,
-                                  const WireTuples& tuples = {},
-                                  int version = mir::wire::kVersion) {
-  const auto append_type = [&](std::string& out, const std::string& name,
-                               const mir::SizedType& type) {
+inline std::string write_portable(const mir::Program& value, const WireTuples& tuples = {}) {
+  const auto append_type = [&](std::string& out, const std::string& name, const mir::SizedType& type) {
     const auto found = tuples.types.find(name);
-    if (found != tuples.types.end())
-      append_interface_type(out, found->second);
-    else
-      append_sized(out, type);
+    if (found != tuples.types.end()) append_interface_type(out, found->second);
+    else append_sized(out, type);
   };
   std::string payload;
   append_u32(payload, static_cast<uint32_t>(value.input_vars.size()));
-  for (const auto& input : value.input_vars) {
-    append_string(payload, input.first);
-    append_type(payload, input.first, input.second);
-  }
+  for (const auto& input : value.input_vars) { append_string(payload, input.first); append_type(payload, input.first, input.second); }
   append_stmt_list(payload, value.prepare_data);
   append_stmt_list(payload, value.log_prob);
   append_stmt_list(payload, value.generate_quantities);
   append_u32(payload, static_cast<uint32_t>(value.transformed_parameters_begin));
   append_u32(payload, static_cast<uint32_t>(value.generated_quantities_begin));
-  append_list(payload, value.fun_defs,
-              [&](std::string& out, const mir::FunDef& definition) {
-                append_fun(out, definition, version);
-              });
-  append_list(payload, value.output_vars,
-              [&](std::string& out, const mir::OutputVar& var) {
-                append_string(out, var.name);
-                append_u8(out, block_tag(var.block));
-                append_type(out, var.name, var.type);
-                append_strings(out, var.annotations);
-              });
+  append_list(payload, value.fun_defs, append_fun);
+  append_list(payload, value.output_vars, [&](std::string& out, const mir::OutputVar& var) {
+    append_string(out, var.name);
+    append_u8(out, block_tag(var.block));
+    append_type(out, var.name, var.type);
+    append_strings(out, var.annotations);
+  });
   append_stmt_list(payload, value.transform_inits);
   append_list(payload, tuples.leaves, append_tuple_leaf);
-  return wire_envelope(payload, version);
+  return wire_envelope(payload);
 }

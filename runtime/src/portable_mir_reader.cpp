@@ -23,16 +23,15 @@ namespace mir {
 namespace detail {
 namespace {
 
-// The envelope of each version that wire_version accepts.
+// The STANLI6 envelope prefix and shared schema limits.
 using wire::kMagicSize;
-using wire::kMagicV5;
 using wire::kMagicV6;
-constexpr size_t kMaxInputBytes = size_t{256} * 1024 * 1024;
-constexpr size_t kMaxStringBytes = size_t{16} * 1024 * 1024;
-constexpr size_t kMaxTotalStringBytes = size_t{256} * 1024 * 1024;
-constexpr size_t kMaxListStorageBytes = size_t{256} * 1024 * 1024;
-constexpr uint32_t kMaxListItems = 1000000;
-constexpr size_t kMaxValues = 10000000;
+using wire::kMaxInputBytes;
+using wire::kMaxListItems;
+using wire::kMaxStringBytes;
+using wire::kMaxTotalListItems;
+using wire::kMaxTotalStringBytes;
+using wire::kMaxValues;
 
 [[noreturn]] void fail_wire(size_t offset, const std::string& message) {
   throw std::runtime_error("portable mir at byte " + std::to_string(offset) +
@@ -51,7 +50,8 @@ int base64_value(unsigned char byte) {
 std::string decode_payload(std::string_view wire) {
   if (wire.size() > kMaxInputBytes)
     fail_wire(0, "input exceeds 268435456 bytes");
-  if (!wire_version(wire)) fail_wire(0, "missing STANLI5 or STANLI6 header");
+  if (wire.substr(0, kMagicSize) != kMagicV6)
+    fail_wire(0, "missing STANLI6 header");
   const std::string_view encoded = wire.substr(kMagicSize);
   if (encoded.size() % 4 != 0)
     fail_wire(wire.size(), "base64 length is not a multiple of 4");
@@ -203,9 +203,9 @@ class Reader {
     Depth depth(*this);
     const uint32_t size = list_size();
     std::vector<T> result;
-    if (size > (kMaxListStorageBytes - list_storage_bytes_) / sizeof(T))
-      fail("decoded list storage exceeds 268435456 bytes");
-    list_storage_bytes_ += static_cast<size_t>(size) * sizeof(T);
+    if (size > kMaxTotalListItems - total_list_items_)
+      fail("decoded list items exceed " + std::to_string(kMaxTotalListItems));
+    total_list_items_ += size;
     result.reserve(size);
     for (uint32_t i = 0; i < size; ++i) result.push_back(read());
     return result;
@@ -270,7 +270,7 @@ class Reader {
   size_t position_ = 0;
   size_t values_ = 0;
   size_t total_string_bytes_ = 0;
-  size_t list_storage_bytes_ = 0;
+  size_t total_list_items_ = 0;
   unsigned depth_ = 0;
   unsigned peak_ = 0;
 };
@@ -342,24 +342,25 @@ std::pair<std::string, SizedType> attach_input_tuple_type(Reader& reader,
 
 }  // namespace
 
-std::optional<WireVersion> wire_version(std::string_view text) {
-  const std::string_view magic = text.substr(0, kMagicSize);
-  if (magic == kMagicV6) return WireVersion::V6;
-  if (magic == kMagicV5) return WireVersion::V5;
-  return std::nullopt;
+Program read_portable_program_raw(std::string_view bytes) {
+  const std::string payload = decode_payload(bytes);
+  Reader reader(payload);
+  Program result = read_program(reader);
+  reader.finish();
+  return result;
 }
 
 Program read_portable_program(std::string_view bytes) {
   const std::string payload = decode_payload(bytes);
-  return read_portable_payload(payload, *wire_version(bytes));
+  return read_portable_payload(payload);
 }
 
-Program read_portable_payload(std::string_view payload, WireVersion version) {
+Program read_portable_payload(std::string_view payload) {
   Reader reader(payload);
-  Program result = read_program(reader, version);
+  Program result = read_program(reader);
   reader.finish();
   validate_portable_program(result);
-  finalize_program(result, version);
+  finalize_program(result);
   return result;
 }
 
