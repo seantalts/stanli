@@ -2663,6 +2663,10 @@ struct Verifier {
           }
           const size_t n_carry = static_cast<size_t>(op.n_out);
           if (check && n_carry > 0) {
+            // For back-edge Yield runs as a parallel assignment in both the
+            // interpreter (exec_yield(..., true)) and JIT
+            // (copy_values_parallel), so only sequential init/exit copies are
+            // checked for aliasing here.
             if (!check_copy_group(fn_id, r, oi, "For init",
                                   &m.operands[op.first_in + 2],
                                   body.args.data() + 1, n_carry) ||
@@ -2670,15 +2674,6 @@ struct Verifier {
                                   body.args.data() + 1,
                                   &m.operands[op.first_out], n_carry))
               return false;
-            if (!body.ops.empty()) {
-              const Op y = m.op(body.ops.back());
-              if (y.kind == OpKind::Yield && y.n_in == op.n_out) {
-                if (!check_copy_group(fn_id, body_id, body.ops.back(),
-                                      "For back-edge", &m.operands[y.first_in],
-                                      body.args.data() + 1, n_carry))
-                  return false;
-              }
-            }
           }
           Bits base_out = live;
           for (int k = 0; k < op.n_out; ++k) bit_clr(base_out, m.out(op, k).v);
@@ -2723,17 +2718,10 @@ struct Verifier {
                   return false;
               }
             }
-            if (!ra.ops.empty()) {
-              const Op ya = m.op(ra.ops.back());
-              if (ya.kind == OpKind::Yield && ya.n_in == op.n_in &&
-                  op.n_in > 0) {
-                if (!check_copy_group(fn_id, ra_id, ra.ops.back(),
-                                      "While back-edge",
-                                      &m.operands[ya.first_in], rb.args.data(),
-                                      static_cast<size_t>(op.n_in)))
-                  return false;
-              }
-            }
+            // While back-edge Yield runs as a parallel assignment in both the
+            // interpreter (exec_yield(..., true)) and JIT
+            // (copy_values_parallel), so only sequential init/exit/after-arg
+            // copies are checked for aliasing here.
           }
           Bits base_out = live;
           for (int k = 0; k < op.n_out; ++k) bit_clr(base_out, m.out(op, k).v);
@@ -3454,7 +3442,17 @@ struct Verifier {
 #endif
 }
 
+thread_local bool g_verify_suppressed = false;
+
 }  // namespace
+
+ScopedVerifyIrSuppress::ScopedVerifyIrSuppress() : prev(g_verify_suppressed) {
+  g_verify_suppressed = true;
+}
+
+ScopedVerifyIrSuppress::~ScopedVerifyIrSuppress() {
+  g_verify_suppressed = prev;
+}
 
 bool verify_ir_enabled() {
   static const bool enabled = []() {
@@ -3496,7 +3494,7 @@ bool verify_module(const Module& m, IrStage stage, VerifyError* err,
 
 void assert_module_valid(const Module& m, IrStage stage,
                          const char* pass_name) {
-  if (!verify_ir_enabled()) return;
+  if (!verify_ir_enabled() || g_verify_suppressed) return;
   VerifyError err;
   if (!verify_module(m, stage, &err, pass_name))
     abort_verification(m, stage, pass_name, err);
@@ -3504,7 +3502,7 @@ void assert_module_valid(const Module& m, IrStage stage,
 
 void assert_function_valid(const Module& m, FuncId fn_id, IrStage stage,
                            const char* pass_name) {
-  if (!verify_ir_enabled()) return;
+  if (!verify_ir_enabled() || g_verify_suppressed) return;
   VerifyError err;
   if (!verify_function(m, fn_id, stage, &err, pass_name))
     abort_verification(m, stage, pass_name, err);

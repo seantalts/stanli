@@ -5275,6 +5275,9 @@ void test_codex_adversarial_and_edge_cases() {
   //    checks interpreter runtime rejection and JIT compile refusal ("copy
   //    size mismatch"), not generated-code exception throwing.
   {
+    // Deliberately mismatched Reshape(vec(2) -> vec(3)) to test runtime/JIT
+    // rejection rather than verifier abort.
+    ScopedVerifyIrSuppress suppress_verify;
     for (int outer_idx : {2, 0}) {
       const std::string tag =
           std::string("reshape mismatch ") + std::to_string(outer_idx);
@@ -11145,6 +11148,9 @@ void test_unified_goal_guards() {
   // 2b. Scalar Select with a vector selector only reads lane 0 and must NOT
   //     establish a whole-vector fact on v (so v[1] != v[1] must stay intact).
   {
+    // Deliberately passes a vec(2) selector to scalar Select to test guard
+    // soundness without tripping the verifier.
+    ScopedVerifyIrSuppress suppress_verify;
     const Prog before = build([&](Builder& b) {
       const ValueId v = b.param(Type::vec(2));
       const ValueId z = b.param(Type::scalar());
@@ -13108,6 +13114,8 @@ void test_adj_read_alias_snapshot() {
   ad_only.fwdbwd_fn = fn_idx;
   for (bool native : {false, true}) {
     if (native && !jit_available()) continue;
+    // Deliberately aliases adjoint cells d1 and v to verify snapshot safety.
+    ScopedVerifyIrSuppress suppress_verify;
     InterpRunner r(m, ad_only);
     if (native) {
       JitPolicy policy;
