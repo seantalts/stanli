@@ -357,6 +357,8 @@ def read_expr(r: Reader) -> Expr:
         fn_suffix = r.tag(SUFFIX_TAGS, "function-suffix")
         fn_propto = r.boolean()
         args = r.read_list(lambda: read_expr(r))
+    elif kind == "Promotion":
+        r.fail("expression tag 5 (Promotion) is not written by any compiler")
     elif kind == "Unsupported":
         pass
     else:

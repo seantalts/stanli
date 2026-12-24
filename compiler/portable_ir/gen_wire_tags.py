@@ -1767,7 +1767,8 @@ def render_python_wire(spec: dict) -> str:
         cname = entry["name"]
         fields, reject = _case_fields(expr_var["cases"][cname])
         if (
-            len(fields) == 1
+            not reject
+            and len(fields) == 1
             and fields[0]["name"] == "args"
             and fields[0]["type"] == "list<Expr>"
         ):
