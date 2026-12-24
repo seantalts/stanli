@@ -10,6 +10,7 @@ import operator
 import os
 import pathlib
 import threading
+from typing import NamedTuple
 import time
 import weakref
 
@@ -28,6 +29,7 @@ from ._output import (
     _NativeRun,
     _data_to_json,
     _flush_messages,
+    _load_data_source,
     _native_output,
     _print_sample_progress,
     _print_sample_reports,
@@ -304,22 +306,52 @@ def _native_threads_per_chain(value):
 _UNSET = object()
 
 
+class _ModelMeta(NamedTuple):
+    """Immutable build and source metadata shared across cloned handles."""
+
+    parallel_write_array: int
+    parallel_blas: bool
+    label: object
+    mir: str
+    data_path: object
+    data_empty: bool
+    threads_per_chain: object
+
+
 def _resolve_model_data(data):
     """Return ``(data_json, data_path, data_empty)`` for ``Model.__init__``.
 
     File paths are resolved and stored as a lightweight ``Path`` so
     ``bridgestan_data()`` can re-read them without keeping the JSON pinned.
     """
-    if data is None:
-        return "{}", None, True
-    if isinstance(data, pathlib.Path):
-        path = data.resolve()
-        return path.read_text(), path, False
-    if isinstance(data, str) and not data.lstrip().startswith("{"):
-        path = pathlib.Path(data).resolve()
-        return path.read_text(), path, False
-    data_json = _data_to_json(data)
-    return data_json, None, data_json == "{}"
+    text, path = _load_data_source(data)
+    if text is None:
+        text = _data_to_json(data)
+    return text, path, path is None and text == "{}"
+
+
+def _apply_whitening(inner, q_hat, perm, col_ptr, row_idx, values, lowrank):
+    """Create a whitened native model handle from contiguous CSC/low-rank arrays."""
+    err = ctypes.create_string_buffer(4096)
+    if lowrank is None:
+        c = b = w = None
+        k = 0
+    else:
+        c, b, w = lowrank
+        k = b.shape[1]
+        c, b, w = (_dptr(c), _dptr(b), _dptr(w))
+    m = _lib.stanli_model_whiten(
+        inner,
+        q_hat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        q_hat.size,
+        perm.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        col_ptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        row_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+        values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        values.size, k, c, b, w, err, len(err))
+    if not m:
+        raise ValueError(err.value.decode())
+    return m
 
 
 def _construct_handle(mir, data_json, seed, threads_per_chain, *,
@@ -455,19 +487,18 @@ class Model:
                 stan_code, paths, label, model_only=True,
                 emit_warnings=False)
         data_json, data_path, data_empty = _resolve_model_data(data)
-        # Register before constructing so a fork during construction marks
-        # this object unusable in the child rather than half built.
-        self._init_shell(
+        meta = _ModelMeta(
             parallel_write_array=parallel_write_array,
             parallel_blas=parallel_blas,
             label=label,
             mir=mir,
             data_path=data_path,
             data_empty=data_empty,
-            whitening=None,
-            seed=seed,
             threads_per_chain=threads_per_chain,
         )
+        # Register before constructing so a fork during construction marks
+        # this object unusable in the child rather than half built.
+        self._init_shell(meta, is_whitened=False, seed=seed)
         with self._lock:
             m = _construct_handle(
                 mir, data_json, seed, threads_per_chain,
@@ -486,25 +517,17 @@ class Model:
         # error is not hidden when warnings are turned into errors.
         _warn_compiler_messages(compiler_messages)
 
-    def _init_shell(self, *, parallel_write_array,
-                    parallel_blas, label, mir, data_path,
-                    data_empty, whitening, seed, threads_per_chain):
+    def _init_shell(self, meta, *, is_whitened, seed):
         self._pid = _getpid()
         self._lock = threading.RLock()
         self._in_native_call = False
-        self._parallel_write_array = parallel_write_array
-        self._parallel_blas = parallel_blas
-        self._label = label
-        self._mir = mir
+        self._meta = meta
         self._has_messages = True
         self._no_jacobian_ready = False
         self._data_json = None
-        self._data_path = data_path
-        self._data_empty = data_empty
         self._has_td_rng = False
-        self._whitening = whitening
+        self._is_whitened = bool(is_whitened)
         self._seed = seed
-        self._threads_per_chain = threads_per_chain
         self._m = None
         self._output_columns = None
         self._err_buf = ctypes.create_string_buffer(4096)
@@ -512,6 +535,22 @@ class Model:
         self._lp_ptr = _byref(self._lp_buf)
         self._guard = _NativeCallGuard(self)
         self._guard_output = _native_output()
+
+    @property
+    def _parallel_write_array(self):
+        return self._meta.parallel_write_array
+
+    @property
+    def _parallel_blas(self):
+        return self._meta.parallel_blas
+
+    @property
+    def _data_path(self):
+        return self._meta.data_path
+
+    @property
+    def _threads_per_chain(self):
+        return self._meta.threads_per_chain
 
     def _attach_handle(self, m, *, data_json=None, has_td_rng=None):
         """Attach an immutable native handle and derive all cached metadata."""
@@ -534,10 +573,8 @@ class Model:
             raise
 
     @classmethod
-    def _from_handle(cls, m, *, parallel_write_array,
-                     parallel_blas, label, mir, data_json=None,
-                     data_path=None, data_empty=False, whitening=None, seed,
-                     threads_per_chain, has_td_rng=None):
+    def _from_handle(cls, m, *, meta, data_json=None, is_whitened=False, seed,
+                     has_td_rng=None):
         """Construct a Model around an already-built native handle.
 
         Shared by ``whiten()`` and ephemeral run-scoped handles so every Model
@@ -545,23 +582,36 @@ class Model:
         raises (when still in the owning process).
         """
         out = cls.__new__(cls)
-        out._init_shell(
-            parallel_write_array=parallel_write_array,
-            parallel_blas=parallel_blas,
-            label=label,
-            mir=mir,
-            data_path=data_path,
-            data_empty=data_empty,
-            whitening=whitening,
-            seed=seed,
-            threads_per_chain=threads_per_chain,
-        )
+        out._init_shell(meta, is_whitened=is_whitened, seed=seed)
         with out._lock:
             out._attach_handle(m, data_json=data_json, has_td_rng=has_td_rng)
         return out
 
+    def _adopt_clone(self, m, *, is_whitened, seed, has_td_rng):
+        """Adopt a freshly constructed handle with this Model's metadata.
+
+        Checks fork status before adoption and frees ``m`` on failure only in
+        the owning process.
+        """
+        out = None
+        try:
+            _check_owner_pid(self)
+            out = Model._from_handle(
+                m,
+                meta=self._meta,
+                data_json=self._data_json,
+                is_whitened=is_whitened,
+                seed=seed,
+                has_td_rng=has_td_rng,
+            )
+        except BaseException:
+            if self._pid == _getpid() and (out is None or out._m is not m):
+                _lib.stanli_model_free(m)
+            raise
+        return out
+
     def _native_call(self):
-        return _NativeCallGuard(self)
+        return self._guard
 
     @contextlib.contextmanager
     def _session(self):
@@ -656,31 +706,6 @@ class Model:
             raise RuntimeError(f"{label} failed: {err.value.decode()}")
         return elapsed
 
-    def _apply_whitening(self, inner, whitening=None):
-        if whitening is None:
-            whitening = self._whitening
-        q_hat, perm, col_ptr, row_idx, values, lowrank = whitening
-        err = ctypes.create_string_buffer(4096)
-        if lowrank is None:
-            c = b = w = None
-            k = 0
-        else:
-            c, b, w = lowrank
-            k = b.shape[1]
-            c, b, w = (_dptr(c), _dptr(b), _dptr(w))
-        m = _lib.stanli_model_whiten(
-            inner,
-            q_hat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            q_hat.size,
-            perm.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            col_ptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            row_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
-            values.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            values.size, k, c, b, w, err, len(err))
-        if not m:
-            raise ValueError(err.value.decode())
-        return m
-
     @_one_call_at_a_time
     def bridgestan_data(self, name=None, data=_UNSET):
         """The data argument that makes the runtime serve this model to BridgeStan.
@@ -702,13 +727,14 @@ class Model:
         ``data=...`` explicitly.
         """
         handle = self._handle
+        meta = self._meta
         if data is not _UNSET:
             data_json = _data_to_json(data)
         elif self._data_json is not None:
             data_json = self._data_json
-        elif self._data_path is not None:
-            data_json = self._data_path.read_text()
-        elif self._data_empty:
+        elif meta.data_path is not None:
+            data_json = meta.data_path.read_text()
+        elif meta.data_empty:
             data_json = "{}"
         else:
             raise ValueError(
@@ -716,9 +742,9 @@ class Model:
                 "data=... to bridgestan_data(data=...), construct Model from "
                 "a data file path, or call stanli.bridgestan_data(...)")
         if name is None:
-            name = (pathlib.Path(self._label).stem if self._label
+            name = (pathlib.Path(meta.label).stem if meta.label
                     else "stanli_model")
-        return _call_bridgestan_data(handle, data_json, self._mir, name)
+        return _call_bridgestan_data(handle, data_json, meta.mir, name)
 
     def bridgestan_model(self, name=None, data=_UNSET, **kw):
         """A ``bridgestan.StanModel`` over ``bridgestan_data(name, data=data)``."""
@@ -794,44 +820,31 @@ class Model:
                     or B.shape != W.shape or B.shape[1] < 1):
                 raise ValueError(f"lowrank must be (c, B, W) with c of "
                                  f"shape ({n},) and B, W of shape ({n}, k)")
-            lowrank = (c.copy(), B.copy(), W.copy())
-        whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
-                     row_idx.copy(), values.copy(), lowrank)
+            lowrank = (c, B, W)
         # The callback records the new handle as soon as it exists, so
         # that an error raised when the call ends (Ctrl-C, a callback
         # error, a failed flush) or by _from_handle cannot leak it.
         built = []
 
         def build(m, _run):
-            built.append(self._apply_whitening(m, whitening))
+            built.append(_apply_whitening(
+                m, q_hat, perm, col_ptr, row_idx, values, lowrank))
             return built[0]
 
-        out = None
         try:
             self._run_native(build)
-            _check_owner_pid(self)
-            out = Model._from_handle(
-                built[0],
-                parallel_write_array=self._parallel_write_array,
-                parallel_blas=self._parallel_blas,
-                label=self._label,
-                mir=self._mir,
-                data_json=self._data_json,
-                data_path=self._data_path,
-                data_empty=self._data_empty,
-                whitening=whitening,
-                seed=self._seed,
-                threads_per_chain=self._threads_per_chain,
-                has_td_rng=self._has_td_rng,
-            )
         except BaseException:
             # In the child of a fork made during the build, the handle
             # may be half built, so the child leaks it rather than free it.
-            if (built and self._pid == _getpid()
-                    and (out is None or out._m is not built[0])):
+            if built and self._pid == _getpid():
                 _lib.stanli_model_free(built[0])
             raise
-        return out
+        return self._adopt_clone(
+            built[0],
+            is_whitened=True,
+            seed=self._seed,
+            has_td_rng=self._has_td_rng,
+        )
 
     @property
     def _handle(self):
@@ -886,40 +899,22 @@ class Model:
         if seed == self._seed or not has_td_rng:
             yield self
             return
-        if self._whitening is not None:
+        if self._is_whitened:
             raise ValueError(
                 "cannot run a whitened Model with a different seed when "
                 "transformed data draws from an RNG: the whitening factor "
                 f"was fit to seed={self._seed}, got seed={seed}. Build a new "
                 "Model with the desired seed and whiten it instead.")
+        meta = self._meta
         m = _construct_handle(
-            self._mir, self._data_json, seed, self._threads_per_chain,
-            parallel_write_array=self._parallel_write_array,
-            parallel_blas=self._parallel_blas,
+            meta.mir, self._data_json, seed, meta.threads_per_chain,
+            parallel_write_array=meta.parallel_write_array,
+            parallel_blas=meta.parallel_blas,
             show_messages=show_messages,
             owner=self,
         )
-        temp = None
-        try:
-            _check_owner_pid(self)
-            temp = Model._from_handle(
-                m,
-                parallel_write_array=self._parallel_write_array,
-                parallel_blas=self._parallel_blas,
-                label=self._label,
-                mir=self._mir,
-                data_json=self._data_json,
-                data_path=self._data_path,
-                data_empty=self._data_empty,
-                whitening=None,
-                seed=seed,
-                threads_per_chain=self._threads_per_chain,
-                has_td_rng=True,
-            )
-        except BaseException:
-            if self._pid == _getpid():
-                _lib.stanli_model_free(m)
-            raise
+        temp = self._adopt_clone(m, is_whitened=False, seed=seed,
+                                 has_td_rng=True)
         try:
             with self._native_call():
                 yield temp
@@ -1029,19 +1024,16 @@ class Model:
         err = self._err_buf
         need_output = self._has_messages or (
             not jacobian and not self._no_jacobian_ready)
-        try:
-            self._in_native_call = True
-            if need_output:
-                with self._guard_output:
-                    status = _lib.stanli_log_prob_batch(
-                        m, q_ptr, n_draws, int(jacobian), n_threads,
-                        lp_ptr, None, err, len(err))
-            else:
+        if need_output:
+            with self._guard, self._guard_output:
                 status = _lib.stanli_log_prob_batch(
                     m, q_ptr, n_draws, int(jacobian), n_threads,
                     lp_ptr, None, err, len(err))
-        finally:
-            self._in_native_call = False
+        else:
+            with self._guard:
+                status = _lib.stanli_log_prob_batch(
+                    m, q_ptr, n_draws, int(jacobian), n_threads,
+                    lp_ptr, None, err, len(err))
         if not jacobian and status == 0:
             self._no_jacobian_ready = True
         if status != 0:
