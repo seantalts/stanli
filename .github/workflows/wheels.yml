@@ -47,7 +47,7 @@ permissions:
 # whatever lands next. github.ref distinguishes them, and the group is
 # per-ref so a PR never cancels main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -177,7 +177,7 @@ jobs:
                 passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
                   --jq '[.jobs[] | select(.conclusion == "success") | .name] | join("|")') || continue
                 for job in "build (manylinux_2_28_x86_64)" \
-                    "differential tests against Stan Math" \
+                    "developer-switch tests" \
                     "portable browser compiler"; do
                   case "|$passed|" in *"|$job|"*) ;; *) continue 2 ;; esac
                 done
@@ -507,7 +507,7 @@ jobs:
           plat: ${{ matrix.plat }}
           opam-arch: ${{ matrix.opam_arch }}
           key: >-
-            stanc-embed-v3-${{ matrix.plat }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}${{ runner.os == 'macOS' && format('-hostdeps-v2-{0}', hashFiles('.github/macos/**')) || '' }}
+            stanc-embed-v4-${{ matrix.plat }}-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}${{ runner.os == 'macOS' && format('-hostdeps-v2-{0}', hashFiles('.github/macos/**')) || '' }}
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
@@ -563,7 +563,6 @@ jobs:
           fi
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
             "${compiler_args[@]}" \
@@ -725,6 +724,8 @@ jobs:
       # seconds between them.
       - name: Corpus verification against CmdStan references
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          STANLI_VERIFY_IR: ${{ github.event_name != 'pull_request' && '1' || '' }}
         run: |
           python3 tools/check_rethinking.py
           # Default tier: Pro-FMA + the JIT under PR #752 contract (k=20, kappa_max=2^19).
@@ -782,9 +783,21 @@ jobs:
 
       # The library is the whole wheel; these tests prove it loads, samples,
       # and fails the way the API promises.
-      - name: Install the wheel and run the Python tests
+      - name: Install reference BridgeStan
+        id: bs-pkg
+        if: matrix.plat == 'manylinux_2_28_x86_64' && github.event_name != 'pull_request'
         run: |
           python3 -m venv /tmp/wheeltest
+          /tmp/wheeltest/bin/pip install bridgestan
+          version=$(/tmp/wheeltest/bin/python \
+            -c 'import bridgestan; print(bridgestan.__version__)')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install the wheel and run the Python tests
+        env:
+          STANLI_REQUIRE_BRIDGESTAN: ${{ matrix.plat == 'manylinux_2_28_x86_64' && github.event_name != 'pull_request' && '1' || '' }}
+        run: |
+          [ -d /tmp/wheeltest ] || python3 -m venv /tmp/wheeltest
           /tmp/wheeltest/bin/pip install dist/*.whl
           /tmp/wheeltest/bin/python tests/test_python.py
           # The BridgeStan transport: the manifest embedded in the data
@@ -807,6 +820,8 @@ jobs:
 
       # scipy is optional for the package, so it is installed only for these.
       - name: Laplace whitening and annotation tests
+        env:
+          STANLI_REQUIRE_BRIDGESTAN: ${{ matrix.plat == 'manylinux_2_28_x86_64' && github.event_name != 'pull_request' && '1' || '' }}
         run: |
           /tmp/wheeltest/bin/pip install numpy scipy
           /tmp/wheeltest/bin/python tests/test_whiten.py
@@ -833,15 +848,6 @@ jobs:
       # this step's output, never on a version string written in this
       # file -- a hardcoded key would silently keep serving a stale cache
       # after PyPI resolves a new bridgestan release.
-      - name: Install reference BridgeStan
-        id: bs-pkg
-        if: matrix.plat == 'manylinux_2_28_x86_64' && github.event_name != 'pull_request'
-        run: |
-          /tmp/wheeltest/bin/pip install bridgestan
-          version=$(/tmp/wheeltest/bin/python \
-            -c 'import bridgestan; print(bridgestan.__version__)')
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
       # bridgestan.download.get_bridgestan_src() always unpacks to
       # ~/.bridgestan/bridgestan-<version> -- it ignores $BRIDGESTAN,
       # which only steers where the *compiler* looks, not the download --
@@ -1043,17 +1049,16 @@ jobs:
           name: r-oracle-cli-${{ matrix.runtime }}
           path: build-rel/stanli_run
 
-  # build-rel is the shipped configuration: no Stan Math kernels for the
-  # fused densities and no developer switches, so ctest there skips the
-  # cases that need a switch and disables the tests that have none left.
-  # This job builds the same sources with both kept, to run the differential
-  # tests, the STANLI_NO_FUSED_DENSITY oracle and the switch tests. One
-  # platform is enough. It has its own job so that pull requests do not wait
-  # for this second build after the first one and its tests, and so that its
-  # objects go into a cache of their own. It runs in the same container,
-  # with the same compiler and -j as the Linux x86-64 leg of build.
+  # build-rel is the shipped configuration: no developer switches, so ctest
+  # there skips the cases that need a switch and disables the tests that have
+  # none left. This job builds the same sources with STANLI_DEBUG_SWITCHES=ON
+  # to run the debug_switches tests. One platform is enough. It has its own
+  # job so that pull requests do not wait for this second build after the
+  # first one and its tests, and so that its objects go into a cache of their
+  # own. It runs in the same container, with the same compiler and -j as the
+  # Linux x86-64 leg of build.
   oracle:
-    name: differential tests against Stan Math
+    name: developer-switch tests
     permissions:
       contents: read
       packages: read
@@ -1125,7 +1130,7 @@ jobs:
           plat: manylinux_2_28_x86_64
           opam-arch: x86_64-linux
           key: >-
-            stanc-embed-v3-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+            stanc-embed-v4-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
@@ -1179,7 +1184,6 @@ jobs:
             compiler_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX")
           fi
           cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=ON \
             -DSTANLI_DEBUG_SWITCHES=ON \
             -DSTANLI_ENABLE_JIT=ON \
             "${compiler_args[@]}" \
@@ -1222,13 +1226,11 @@ jobs:
           path: .ccache-oracle-delta
           key: ${{ steps.ccache-snapshot.outputs.key }}
 
-      # test_density_fused carries the stan_math_oracle label, so one call
-      # runs it with the tests that need developer switches.
-      - name: Differential tests against Stan Math
+      - name: Developer-switch tests
         run: |
           cores=$(nproc 2>/dev/null || echo 2)
           ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
-            --output-on-failure -L '^(debug_switches|stan_math_oracle)$'
+            --output-on-failure -L debug_switches
 
       # ctest hides the output of a passing test. These lines give the distance
       # that each ULP bound measured on this platform.
@@ -1316,7 +1318,7 @@ jobs:
           plat: macosx_11_0_arm64
           opam-arch: arm64-macos
           key: >-
-            stanc-embed-v3-macosx_11_0_arm64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}-hostdeps-v2-${{ hashFiles('.github/macos/**') }}
+            stanc-embed-v4-macosx_11_0_arm64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}-hostdeps-v2-${{ hashFiles('.github/macos/**') }}
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
@@ -1353,7 +1355,6 @@ jobs:
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -1975,7 +1976,6 @@ jobs:
           # An explicit STANLI_ENABLE_JIT=ON makes a host without JIT
           # support an error instead of an interpreter-only wheel.
           cmake -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
             -DSTANLI_EMBED_STANC=ON \
@@ -2130,12 +2130,17 @@ jobs:
         shell: pwsh
         run: |
           python -m venv wheeltest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $whl = Get-Item dist\*.whl
           wheeltest\Scripts\pip install $whl.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_bridgestan_embed.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The wheel runs generated code, not only the interpreter.
           wheeltest\Scripts\python tests\test_wheel_jit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The `stanli` console script runs the command line through the
           # wheel's library. pwsh does not stop on a failed native command,
           # so check each exit code.
@@ -2158,12 +2163,19 @@ jobs:
         shell: pwsh
         run: |
           wheeltest\Scripts\pip install numpy scipy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_whiten.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_laplace_whiten.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_sparse_laplace.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_laplace_pattern.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_annotations.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wheeltest\Scripts\python tests\test_bridgestan_whiten.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -2279,7 +2291,7 @@ jobs:
           plat: manylinux_2_28_x86_64
           opam-arch: x86_64-linux
           key: >-
-            stanc-embed-v3-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+            stanc-embed-v4-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
@@ -2537,6 +2549,116 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           # Linux UBSan reports a file and line but no stack by default.
           UBSAN_OPTIONS: print_stacktrace=1
+
+  # Post-merge ASan+UBSan coverage for the JIT frontend, StanLIR verifier,
+  # StanLIR fuzzer, and veclift suites (the full `asan` job builds with
+  # STANLI_ENABLE_JIT=OFF).
+  asan-jit:
+    name: JIT tests under AddressSanitizer and UBSan signed overflow
+    permissions:
+      contents: read
+      packages: read
+      actions: write
+    needs: [stanc-linux, browser-compiler]
+    if: >-
+      github.event_name != 'pull_request' &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pins
+      - name: Install the Clang C/C++ compiler
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
+      - name: Fingerprint the Clang C++ compiler
+        id: toolchain
+        run: |
+          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Restore the compiler cache
+        id: asan-jit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-asan-jit-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-jit-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+      - name: Install the portable compiler from the browser-compiler job
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-compilers
+          path: browser-compilers
+      - name: Stage stanli-compile
+        run: |
+          source tools/stanc_embed/provenance.sh
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
+            deps/stanc3/stanli-compile
+      - name: Swap, so a compiler memory spike degrades instead of killing
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile-asan-jit
+          sudo chmod 600 /mnt/swapfile-asan-jit
+          sudo mkswap /mnt/swapfile-asan-jit
+          sudo swapon /mnt/swapfile-asan-jit
+          swapon --show && free -h
+      - name: Build JIT and verifier targets under ASan+UBSan
+        id: build
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-asan-jit -DCMAKE_BUILD_TYPE=None \
+            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
+            -DSTANLI_SANITIZE=address,signed-integer-overflow \
+            -DSTANLI_DEBUG_SWITCHES=ON \
+            -DSTANLI_ENABLE_JIT=ON \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
+          cmake --build build-asan-jit -j2 --target \
+            test_stanli_jit test_stanlir_fuzzer test_stanlir_verify \
+            test_stanlir_background_jit test_row_kernel \
+            test_veclift test_veclift_layer2 fuzz_veclift
+          ccache -s
+      - name: Save the compiler cache
+        id: save-ccache
+        if: >-
+          always() && github.ref == 'refs/heads/main' &&
+          steps.build.outcome == 'success' &&
+          steps.asan-jit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.asan-jit-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.asan-jit-cache.outputs.cache-primary-key }}
+      - name: ctest (ASan+UBSan JIT)
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+          STANLI_VERIFY_IR: '1'
+        run: >-
+          ctest --test-dir build-asan-jit --timeout 600 --parallel "$(nproc)"
+          --output-on-failure -R '^(test_stanli_jit|test_stanlir_fuzzer|test_stanlir_verify|test_stanlir_background_jit|test_row_kernel|veclift_unit|veclift_layer2|veclift_fuzz)$'
 
   # The threaded and concurrent C++ tests (CTest label tsan_threaded,
   # excluding no_tsan) under ThreadSanitizer. Selecting by CTest label rather
@@ -3004,7 +3126,6 @@ jobs:
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-jit-off -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=OFF \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
@@ -3097,7 +3218,7 @@ jobs:
           export CCACHE_BASEDIR="$(dirname "$RUNNER_TEMP")"
           ccache -z
           emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -3190,7 +3311,7 @@ jobs:
           export CCACHE_BASEDIR="$(dirname "$RUNNER_TEMP")"
           ccache -z
           emcmake cmake -B build-wasm-side -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=OFF \
             -DSTANLI_WASM_SIDE=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -3340,6 +3461,7 @@ jobs:
           cat deps/stanc3/stanli-compiler.js.stamp
 
       - name: Native and JavaScript compilers emit identical bytes
+        shell: bash
         run: |
           {
             node tests/test_portable_stancjs.cjs \
@@ -3500,7 +3622,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: browser-compilers
-          path: web/
+          path: browser-compilers/
+      - name: Copy only the browser compiler into the demo site
+        run: cp browser-compilers/stanli-compiler.js web/
 
       # The demo page offers every posteriordb model stanli has verified,
       # so the deploy needs the corpus that tools/gen_web_models.py copies
@@ -3563,6 +3687,29 @@ jobs:
     outputs:
       run_id: ${{ steps.locate.outputs.run_id }}
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Check package versions and tag agree
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          bash tools/check_versions.sh
+          py=$(sed -n 's/^__version__ = "\([^"]*\)"$/\1/p' python/stanli/__init__.py)
+          js=$(python3 -c "import json; print(json.load(open('js/package.json'))['version'])")
+          r=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              tag="${GITHUB_REF_NAME#v}"
+              [ "$tag" = "$py" ] && [ "$tag" = "$js" ] ;;
+            refs/tags/npm-v*)
+              tag="${GITHUB_REF_NAME#npm-v}"
+              [ "$tag" = "$js" ] ;;
+            refs/tags/r-v*)
+              tag="${GITHUB_REF_NAME#r-v}"
+              [ "$tag" = "$r" ] ;;
+          esac
+
       - name: Find a green main wheels run for this commit
         id: locate
         env:
@@ -3611,8 +3758,12 @@ jobs:
                   "build (macosx_10_15_x86_64)",
                   "build (manylinux_2_28_x86_64)",
                   "build (manylinux_2_28_aarch64)",
-                  "differential tests against Stan Math",
+                  "developer-switch tests",
                   "win_amd64",
+                  "ctest under AddressSanitizer and UBSan signed overflow",
+                  "threaded tests under ThreadSanitizer",
+                  "native tests without the JIT (Region Interpreter)",
+                  "runtime without stdio",
                   "wasm (browser build)",
                   "webR runtime",
                   "portable browser compiler",
@@ -3802,6 +3953,32 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Pack and smoke-test clean install
+        run: |
+          pack_dir="$RUNNER_TEMP/npm-pack"
+          install_dir="$RUNNER_TEMP/npm-install-test"
+          rm -rf "$pack_dir" "$install_dir"
+          mkdir -p "$pack_dir" "$install_dir"
+          (cd js && npm pack --pack-destination "$pack_dir")
+          set -- "$pack_dir"/*.tgz
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          tgz="$1"
+          contents=$(tar tzf "$tgz")
+          for req in package/index.mjs package/worker.js package/stanli.js \
+              package/stanli.wasm package/stanli-compiler.js; do
+            echo "$contents" | grep -qx "$req" || {
+              echo "missing required file in tarball: $req" >&2
+              exit 1
+            }
+          done
+          (
+            cd "$install_dir"
+            npm init -y >/dev/null
+            npm install --no-audit --no-fund "$tgz"
+            node --input-type=module -e \
+              "import * as s from '@seantalts/stanli'; if (typeof s.sample !== 'function' || typeof s.compile !== 'function') throw new Error('missing exports');"
+          )
+
       # Trusted publishing landed in npm 11.5.1; whatever Node ships is
       # not a promise about that.
       - name: npm new enough to exchange the OIDC token
@@ -3919,9 +4096,16 @@ jobs:
           # draft and publishing is the last step. Publishing first and
           # uploading after is a 422; worse, deleting the failed release
           # tombstones the tag name forever (v0.5.0 is such a casualty).
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+          draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft) ||
+            draft=missing
+          if [ "$draft" = false ]; then
+            echo "$GITHUB_REF_NAME is already published"
+            exit 0
+          fi
+          if [ "$draft" = missing ]; then
             gh release create "$GITHUB_REF_NAME" --draft \
               --title "stanli ${GITHUB_REF_NAME#v}" --generate-notes
+          fi
           gh release upload "$GITHUB_REF_NAME" \
             runtime/*.tar.gz stanli_*.tar.gz \
             cli/stanli-cli-* SHA256SUMS \
@@ -4087,7 +4271,7 @@ jobs:
         needs.r-release.result == 'success'))
     needs: [runtime-release, r-release]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
@@ -4103,12 +4287,20 @@ jobs:
       - uses: r-lib/actions/setup-r@v2
         with:
           use-public-rspm: always
-      # The packager traces includes against the LinkingTo packages.
+      # The packager traces includes against the LinkingTo packages, and the
+      # compile check below needs the package's Imports (jsonlite, QuickJSR).
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
-          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders
+          packages: any::BH, any::RcppEigen, any::RcppParallel, any::StanHeaders, any::jsonlite, any::QuickJSR
       - name: Build and verify the staged CRAN source tarball
         run: python3 tools/build_cran_tarball.py --out cran --check
+      - name: Compile the staged CRAN source tarball
+        env:
+          MAKEFLAGS: -j3
+        run: |
+          set -- cran/stanli_*.tar.gz
+          [ "$#" -eq 1 ] && [ -f "$1" ]
+          R CMD INSTALL --no-multiarch "$1"
       - name: Publish orphan cran-source branch
         shell: bash
         env:
@@ -4147,6 +4339,9 @@ jobs:
   # prerelease and only the newest one is kept. Main runs share one
   # concurrency group without cancelling, so two of these never overlap.
   dev-runtime-release:
+    concurrency:
+      group: dev-runtime-release
+      cancel-in-progress: false
     # Named results: windows can succeed after a skipped stanc-embed-windows.
     if: >-
       !cancelled() &&

@@ -143,8 +143,8 @@ DEPENDENCY_VERSIONS = {
 }
 
 # Preprocessor flags for every source. They mirror the CMake build with
-# -DSTANLI_STAN_DENSITY_ORACLE=OFF and STANLI_DEBUG_SWITCHES OFF, as release
-# packaging builds configure it, and STANLI_NO_STDIO, which removes the
+# STANLI_DEBUG_SWITCHES OFF, as release packaging builds configure it, and
+# STANLI_NO_STDIO, which removes the
 # runtime's references to the standard streams, abort and exit.
 DEFINES = [
     "-DSTANLI_NO_STDIO",
@@ -153,7 +153,6 @@ DEFINES = [
     "-DSTAN_THREADS",
     "-DTBB_INTERFACE_NEW",
     "-DBOOST_DISABLE_ASSERTS",
-    "-DSTANLI_FUSED_ONLY=1",
     "-DSTANLI_NO_DEBUG_SWITCHES=1",
     # r/src/bridge.c calls the runtime compiled into the package when no
     # runtime file is found, instead of only loading one with dlopen.

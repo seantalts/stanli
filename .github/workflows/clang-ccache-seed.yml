@@ -126,7 +126,7 @@ jobs:
           plat: manylinux_2_28_x86_64
           opam-arch: x86_64-linux
           key: >-
-            stanc-embed-v3-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+            stanc-embed-v4-manylinux_2_28_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
           overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
 
@@ -142,7 +142,6 @@ jobs:
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" \
@@ -177,9 +176,9 @@ jobs:
           path: .ccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}
 
-      # The oracle job rebuilds everything with Stan Math's own density
-      # kernels and the developer switches kept. Its build directory has the
-      # same name as there, because ccache hashes absolute paths.
+      # The developer-switch job rebuilds everything with the developer
+      # switches kept. Its build directory has the same name as there, because
+      # ccache hashes absolute paths.
       - name: Compile the oracle target graph
         id: build-oracle
         timeout-minutes: 45
@@ -190,7 +189,6 @@ jobs:
           export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           cmake -B build-oracle -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=ON \
             -DSTANLI_DEBUG_SWITCHES=ON \
             -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" \

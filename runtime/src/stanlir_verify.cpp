@@ -2101,7 +2101,7 @@ bool verify_ir_enabled() {
       if (env_falsy(env)) return false;
       if (env_truthy(env)) return true;
     }
-#if !defined(NDEBUG) || defined(STANLI_VERIFY_IR_DEFAULT)
+#if !defined(NDEBUG)
     return true;
 #else
     return false;

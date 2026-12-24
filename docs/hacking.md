@@ -396,7 +396,7 @@ label `debug_switches` (`STANLI_DEBUG_SWITCH_TESTS` in `CMakeLists.txt`, or
 ctest --test-dir build -L debug_switches
 ```
 
-`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, `STANLI_NO_FUSED_DENSITY`, and
+`STANLI_VERIFY_IR`, `STANLI_NO_INTERPRETER`, and
 the `STANLI_JIT_FORCE`, `STANLI_JIT_SYNC`, `STANLI_JIT_STATS` and
 `STANLI_DISABLE_JIT` variables are always compiled in and work in every build.
 
@@ -543,8 +543,7 @@ python3 tools/check_isa_baseline.py build-rel/libstanli.so
   build-fuzz/fuzz_manifest -max_total_time=300 \
     -dict=tests/fuzz/manifest.dict /tmp/fuzz-manifest tests/fuzz/corpus/manifest
   ```
-- **Stdlib density oracle**: build with `-DSTANLI_STAN_DENSITY_ORACLE=ON` (the
-  default for `build/`) and run `ctest --test-dir build -R test_stdlib_density`
+- **Stdlib density oracle**: run `ctest --test-dir build -R test_stdlib_density`
   to compare every stdlib scalar density against Stan Math across all activity
   masks and shapes.
 - **Stan language conformance & sampling**:

@@ -9,10 +9,6 @@ cd "$(dirname "$0")/.."
 source tools/build_jobs.sh
 BUILD_JOBS=$(stanli_detect_build_jobs)
 
-if ! grep -q '^STANLI_STAN_DENSITY_ORACLE:BOOL=OFF' build-rel/CMakeCache.txt 2>/dev/null; then
-  echo "warning: build-rel keeps Stan Math's kernels for the fused densities;" \
-       "configure it with -DSTANLI_STAN_DENSITY_ORACLE=OFF for a release wheel" >&2
-fi
 if grep -q '^STANLI_DEBUG_SWITCHES:BOOL=ON' build-rel/CMakeCache.txt 2>/dev/null; then
   echo "build-rel reads the developer STANLI_* switches, which a wheel must" \
        "not ship; configure it with -DSTANLI_DEBUG_SWITCHES=OFF:" >&2

@@ -93,8 +93,9 @@ def classify(mnemonic, operands):
     return None
 
 
-def scan_lines(lines):
+def scan_lines_with_count(lines):
     hits = {}
+    row_count = 0
     symbol = None
     for line in lines:
         line = line.rstrip("\n")
@@ -108,11 +109,17 @@ def scan_lines(lines):
         mnemonic, operands = mnemonic_and_operands(row.group(2))
         if not mnemonic:
             continue
+        row_count += 1
         extension = classify(mnemonic, operands)
         if extension:
             hits.setdefault(extension, []).append(
                 (int(row.group(1), 16), line.strip(), symbol)
             )
+    return hits, row_count
+
+
+def scan_lines(lines):
+    hits, _ = scan_lines_with_count(lines)
     return hits
 
 
@@ -124,7 +131,7 @@ def find_objdump():
     )
 
 
-def scan_file(path, objdump):
+def scan_file_with_count(path, objdump):
     with subprocess.Popen(
         [objdump, "-d", "--no-show-raw-insn", path],
         stdout=subprocess.PIPE,
@@ -132,9 +139,14 @@ def scan_file(path, objdump):
         errors="replace",
         bufsize=1 << 20,
     ) as process:
-        hits = scan_lines(process.stdout)
+        hits, row_count = scan_lines_with_count(process.stdout)
     if process.returncode != 0:
         raise RuntimeError(f"{objdump} failed on {path}")
+    return hits, row_count
+
+
+def scan_file(path, objdump):
+    hits, _ = scan_file_with_count(path, objdump)
     return hits
 
 
@@ -148,7 +160,11 @@ def main(argv=None):
     objdump = args.objdump or find_objdump()
     failed = False
     for path in args.binaries:
-        hits = scan_file(path, objdump)
+        hits, row_count = scan_file_with_count(path, objdump)
+        if row_count == 0:
+            failed = True
+            print(f"{path}: no instructions decoded")
+            continue
         if not hits:
             print(f"{path}: x86-64 baseline")
             continue

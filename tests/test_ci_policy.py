@@ -592,11 +592,12 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertEqual(oracle["container"]["image"],
                          "ghcr.io/seantalts/stanli-manylinux:2_28-x86_64")
         names = [step.get("name") for step in build["steps"]]
-        self.assertNotIn("Differential tests against Stan Math", names)
+        self.assertNotIn("Developer-switch tests", names)
         self.assertNotIn("build-oracle", json.dumps(build))
-        step = self.step("oracle", "Differential tests against Stan Math")
+        step = self.step("oracle", "Developer-switch tests")
         self.assertTrue(enabled(step, "pull_request"))
-        self.assertIn("-L '^(debug_switches|stan_math_oracle)$'", step["run"])
+        self.assertIn("-L debug_switches", step["run"])
+        self.assertNotIn("stan_math_oracle", step["run"])
         self.assertIn("ccache -s", self.jobs["oracle"]["steps"][-1]["run"])
         self.assertEqual(self.jobs["oracle"]["steps"][-1]["if"], "always()")
         for job in ("pr-gate", "dev-runtime-release"):
@@ -890,7 +891,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                          render(build["with"]["key"], pr))
 
     def scope(self, paths, main_diff=(), gh_fails=False,
-              jobs="build (manylinux_2_28_x86_64)|differential tests against Stan Math|portable browser compiler",
+              jobs="build (manylinux_2_28_x86_64)|developer-switch tests|portable browser compiler",
               artifacts="runtime-linux-x86_64 r-oracle-cli-linux-x86_64 browser-compilers"):
         """Run the classifier with git and gh replaced by fixtures.
 
@@ -1005,9 +1006,9 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             "main differs outside r/": {"main_diff": ["r/R/fit.R", "runtime/src/a.cpp"]},
             "main differs in the bundled compiler": {"main_diff": ["r/inst/js/stanc.js"]},
             "lookup fails": {"gh_fails": True},
-            "main build failed": {"jobs": "differential tests against Stan Math|portable browser compiler"},
+            "main build failed": {"jobs": "developer-switch tests|portable browser compiler"},
             "main differential tests failed": {"jobs": "build (manylinux_2_28_x86_64)|portable browser compiler"},
-            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)|differential tests against Stan Math"},
+            "main compiler failed": {"jobs": "build (manylinux_2_28_x86_64)|developer-switch tests"},
             "artifact expired": {"artifacts": "runtime-linux-x86_64 browser-compilers"},
         }.items():
             with self.subTest(name):
@@ -1406,7 +1407,7 @@ class CacheBudgetTest(unittest.TestCase):
                                   step.get("if", "") + job.get("if", ""))
                     following = steps[index + 1] if index + 1 < len(steps) else {}
                     self.assertEqual(following.get("uses"), self.DROP)
-        self.assertEqual(covered, 14)
+        self.assertEqual(covered, 15)
 
     def drop_script(self):
         action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")
@@ -1797,8 +1798,12 @@ class ReleasePromotionTest(unittest.TestCase):
         "build (macosx_10_15_x86_64)",
         "build (manylinux_2_28_x86_64)",
         "build (manylinux_2_28_aarch64)",
-        "differential tests against Stan Math",
+        "developer-switch tests",
         "win_amd64",
+        "ctest under AddressSanitizer and UBSan signed overflow",
+        "threaded tests under ThreadSanitizer",
+        "native tests without the JIT (Region Interpreter)",
+        "runtime without stdio",
         "wasm (browser build)",
         "webR runtime",
         "portable browser compiler",
@@ -1960,7 +1965,8 @@ class ReleasePromotionTest(unittest.TestCase):
 
         Each item in sequence is (runs_list, {run_id: jobs_list}, {run_id: artifacts_list}).
         """
-        script = self.jobs["release-source"]["steps"][0]["run"]
+        script = next(s["run"] for s in self.jobs["release-source"]["steps"]
+                      if s.get("name") == "Find a green main wheels run for this commit")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             state_file = root / "state.json"
@@ -2028,7 +2034,7 @@ class ReleasePromotionTest(unittest.TestCase):
     def test_v_tag_promotes_green_main_run_even_if_unrelated_jobs_failed(self):
         jobs = self.ok_jobs(self.v_jobs) + [
             {"id": 99, "name": "deploy the browser demo", "status": "completed", "conclusion": "failure"},
-            {"id": 100, "name": "ctest under AddressSanitizer and UBSan signed overflow",
+            {"id": 100, "name": "JIT tests under AddressSanitizer and UBSan signed overflow",
              "status": "completed", "conclusion": "failure"},
         ]
         code, out, _ = self.run_locator(
@@ -2048,6 +2054,17 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(out, {})
         self.assertIn("win_amd64=failure", msg)
+
+        asan_bad = [dict(j, conclusion="failure")
+                    if j["name"] == "ctest under AddressSanitizer and UBSan signed overflow"
+                    else j for j in self.ok_jobs(self.v_jobs)]
+        code, out, msg = self.run_locator(
+            "refs/tags/v0.34.0",
+            [([self.make_run(503)], {"503": asan_bad}, {"503": self.ok_artifacts(self.v_artifacts)})],
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, {})
+        self.assertIn("AddressSanitizer", msg)
 
         expired = [dict(a, expired=True) if a["name"] == "wheel-win_amd64" else a
                    for a in self.ok_artifacts(self.v_artifacts)]
@@ -2382,8 +2399,8 @@ class RReleaseTest(unittest.TestCase):
 
 
 class CheckVersionsTest(unittest.TestCase):
-    def run_check(self, python="0.33.0", runtime="0.33.0", r="0.33.0",
-                  pin="v0.33.0"):
+    def run_check(self, python="0.33.0", runtime="0.33.0", js="0.33.0",
+                  r="0.33.0", pin="v0.33.0"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tools").mkdir()
@@ -2394,6 +2411,9 @@ class CheckVersionsTest(unittest.TestCase):
             (tmp / "runtime/src").mkdir(parents=True)
             (tmp / "runtime/src/version.hpp").write_text(
                 f'#define STANLI_VERSION "{runtime}"\n')
+            (tmp / "js").mkdir(parents=True)
+            (tmp / "js/package.json").write_text(
+                json.dumps({"name": "@seantalts/stanli", "version": js}) + "\n")
             (tmp / "r/R").mkdir(parents=True)
             (tmp / "r/DESCRIPTION").write_text(
                 f"Package: stanli\nVersion: {r}\n")
@@ -2416,7 +2436,7 @@ class CheckVersionsTest(unittest.TestCase):
                 self.assertIn("r/DESCRIPTION " + r, out)
 
     def test_mismatches_fail(self):
-        for kwargs in ({"runtime": "0.32.0"}, {"r": "0.33.1"}, {"r": "0.32.0.1"},
+        for kwargs in ({"runtime": "0.32.0"}, {"js": "0.32.0"}, {"r": "0.33.1"}, {"r": "0.32.0.1"},
                        {"r": "0.33.0.x"}, {"r": "0.33.0.0"}, {"r": "0.33.0."},
                        {"pin": "v0.32.0"}, {"pin": "0.33.0"}):
             with self.subTest(**kwargs):
@@ -2433,6 +2453,81 @@ class MpmathRequiredTest(unittest.TestCase):
         self.assertEqual(steps[names.index("Tests")]["env"],
                          {"STANLI_REQUIRE_MPMATH": "1"})
 
+
+
+class SilentFailureGuardTest(unittest.TestCase):
+    def test_tee_pipes_enable_pipefail(self):
+        files = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        files += sorted((ROOT / ".github/actions").glob("*/action.yml"))
+        tee_re = re.compile(r"\|\s*tee\b")
+        for path in files:
+            doc = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+            wf_shell = (doc.get("defaults", {}) or {}).get("run", {}).get("shell")
+            if "jobs" in doc:
+                containers = [(name, job.get("steps", []),
+                               (job.get("defaults", {}) or {}).get("run", {}).get("shell") or wf_shell)
+                              for name, job in doc["jobs"].items()]
+            else:
+                containers = [(path.parent.name, (doc.get("runs", {}) or {}).get("steps", []), wf_shell)]
+            for owner, steps, default_shell in containers:
+                for step in steps:
+                    script = step.get("run", "")
+                    if not tee_re.search(script):
+                        continue
+                    shell = step.get("shell") or default_shell
+                    has_pipefail = (shell == "bash") or ("set -o pipefail" in script) or (
+                        bool(re.search(r"set\s+-[a-zA-Z]*o\s+pipefail", script))
+                    )
+                    with self.subTest(file=str(path.relative_to(ROOT)), owner=owner,
+                                      step=step.get("name")):
+                        self.assertTrue(
+                            has_pipefail,
+                            f"{path.name}:{owner}/{step.get('name')} uses '| tee' without shell: bash / pipefail",
+                        )
+
+    def test_windows_pwsh_python_steps_check_exit_codes(self):
+        doc = workflow("wheels.yml")
+        cmd_re = re.compile(r"^\s*(?:python|wheeltest\\Scripts\\(?:pip|python))\b")
+        for step in doc["jobs"]["windows"]["steps"]:
+            if step.get("shell") != "pwsh":
+                continue
+            lines = step.get("run", "").splitlines()
+            for idx, line in enumerate(lines):
+                if not cmd_re.match(line):
+                    continue
+                next_line = lines[idx + 1] if idx + 1 < len(lines) else ""
+                with self.subTest(step=step.get("name"), line=line.strip()):
+                    self.assertIn(
+                        "$LASTEXITCODE",
+                        next_line,
+                        f"Missing $LASTEXITCODE check after: {line.strip()}",
+                    )
+
+    def test_no_dead_density_oracle_flag(self):
+        dead = ("STANLI_STAN_DENSITY_ORACLE", "stan_math_oracle", "STANLI_FUSED_ONLY")
+        targets = (
+            ".github/workflows/wheels.yml",
+            ".github/workflows/clang-ccache-seed.yml",
+            "CMakeLists.txt",
+            "tools/build_wheel.sh",
+            "tools/build_web.sh",
+            "tools/dev_setup.sh",
+            "tools/build_cran_tarball.py",
+        )
+        for rel in targets:
+            content = (ROOT / rel).read_text(encoding="utf-8")
+            for sym in dead:
+                with self.subTest(file=rel, symbol=sym):
+                    self.assertNotIn(sym, content)
+
+    def test_main_push_concurrency_includes_sha(self):
+        doc = workflow("wheels.yml")
+        group = doc["concurrency"]["group"]
+        self.assertIn("github.sha", group)
+        self.assertIn("refs/heads/main", group)
+        dev_conc = doc["jobs"]["dev-runtime-release"]["concurrency"]
+        self.assertEqual(dev_conc["group"], "dev-runtime-release")
+        self.assertEqual(dev_conc["cancel-in-progress"], "false")
 
 if __name__ == "__main__":
     unittest.main()

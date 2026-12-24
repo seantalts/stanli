@@ -15,6 +15,7 @@ Needs numpy and scipy. Run against an installed wheel or a local build:
 import base64
 import ctypes
 import json
+import os
 import pathlib
 import sys
 
@@ -266,6 +267,9 @@ def test_sampling_through_bridgestan_matches_in_process():
     try:
         import bridgestan  # noqa: F401
     except ImportError:
+        if os.environ.get("STANLI_REQUIRE_BRIDGESTAN") == "1":
+            raise AssertionError(
+                "STANLI_REQUIRE_BRIDGESTAN=1 but bridgestan is not installed")
         print("skip: bridgestan not installed, sampling not compared")
         return
     from test_whiten import radon_data

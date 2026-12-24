@@ -20,6 +20,8 @@ on:
       - 'compiler/ocaml/**'
       - 'runtime/include/stanli/capi.h'
       - 'tools/check_r_capi_copy.sh'
+      - 'tools/build_cran_tarball.py'
+      - 'tools/cran/**'
       - 'tools/dev_setup.sh'
       - 'deps/pins.env'
       - 'tools/stanc_embed/**'
