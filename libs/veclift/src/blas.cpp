@@ -95,10 +95,8 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
 
   std::vector<mj::Type> epi_params(static_cast<size_t>(nacc), mj::Type::F64V);
 
-  const mj::Block pre4 = b.block();
   const mj::Block hdr4 = b.block(loop_params);
   const mj::Block body4 = b.block();
-  const mj::Block pre1 = b.block(loop_params);
   const mj::Block hdr1 = b.block(loop_params);
   const mj::Block body1 = b.block();
   const mj::Block epi = b.block(epi_params);
@@ -111,9 +109,6 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
   init_args.push_back(b_in);
   const mj::Value zero_v = b.splat(b.cf64(0.0));
   for (int i = 0; i < nacc; ++i) init_args.push_back(zero_v);
-  b.br(pre4);
-
-  b.set_block(pre4);
   b.br(hdr4, init_args);
 
   // 4x unrolled k-loop: while (k_rem >= 4)
@@ -131,7 +126,7 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
   pass4.push_back(a4);
   pass4.push_back(b4);
   for (int i = 0; i < nacc; ++i) pass4.push_back(acc4[static_cast<size_t>(i)]);
-  b.br_cond(b.cmp(mj::Cond::Ge, k4, b.ci64(4)), body4, {}, pre1, pass4);
+  b.br_cond(b.cmp(mj::Cond::Ge, k4, b.ci64(4)), body4, {}, hdr1, pass4);
 
   b.set_block(body4);
   for (int u = 0; u < 4; ++u) emit_k_step(a4, b4, u, acc4);
@@ -142,13 +137,6 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
   next4.push_back(b.add(b4, b.ci64(4 * nr * 8)));
   for (int i = 0; i < nacc; ++i) next4.push_back(acc4[static_cast<size_t>(i)]);
   b.br(hdr4, next4);
-
-  // Pre-header for 1x tail loop
-  b.set_block(pre1);
-  std::vector<mj::Value> tail_init(3 + static_cast<size_t>(nacc));
-  for (size_t i = 0; i < tail_init.size(); ++i)
-    tail_init[i] = b.param(pre1, static_cast<int>(i));
-  b.br(hdr1, tail_init);
 
   // 1x tail k-loop: while (k_rem > 0)
   b.set_block(hdr1);
@@ -313,19 +301,14 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
   const std::vector<mj::Type> lp = {mj::Type::I64, mj::Type::I64,
                                     mj::Type::I64, mj::Type::I64,
                                     mj::Type::I64, mj::Type::I64};
-  const mj::Block pre2 = b.block();
   const mj::Block hdr2 = b.block(lp);
   const mj::Block body2 = b.block();
-  const mj::Block pre_v = b.block(lp);
   const mj::Block hdr_v = b.block(lp);
   const mj::Block body_v = b.block();
-  const mj::Block pre_s = b.block(lp);
   const mj::Block hdr_s = b.block(lp);
   const mj::Block body_s = b.block();
   const mj::Block done = b.block();
 
-  b.br(pre2);
-  b.set_block(pre2);
   b.br(hdr2, {m_in, a0_in, a1_in, a2_in, a3_in, y_in});
 
   b.set_block(hdr2);
@@ -335,7 +318,7 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
                   p2_y = b.param(hdr2, 5);
   const mj::Value step2 = b.ci64(2 * lanes);
   const mj::Value step2_b = b.ci64(2 * lanes * 8);
-  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, pre_v,
+  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, hdr_v,
             {r2, p2_0, p2_1, p2_2, p2_3, p2_y});
 
   b.set_block(body2);
@@ -345,10 +328,6 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
        {b.sub(r2, step2), b.add(p2_0, step2_b), b.add(p2_1, step2_b),
         b.add(p2_2, step2_b), b.add(p2_3, step2_b), b.add(p2_y, step2_b)});
 
-  b.set_block(pre_v);
-  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
-               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5)});
-
   b.set_block(hdr_v);
   const mj::Value rv = b.param(hdr_v, 0);
   const mj::Value pv_0 = b.param(hdr_v, 1), pv_1 = b.param(hdr_v, 2),
@@ -356,7 +335,7 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
                   pv_y = b.param(hdr_v, 5);
   const mj::Value step_v = b.ci64(lanes);
   const mj::Value step_vb = b.ci64(lanes * 8);
-  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, pre_s,
+  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, hdr_s,
             {rv, pv_0, pv_1, pv_2, pv_3, pv_y});
 
   b.set_block(body_v);
@@ -364,10 +343,6 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
   b.br(hdr_v,
        {b.sub(rv, step_v), b.add(pv_0, step_vb), b.add(pv_1, step_vb),
         b.add(pv_2, step_vb), b.add(pv_3, step_vb), b.add(pv_y, step_vb)});
-
-  b.set_block(pre_s);
-  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
-               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5)});
 
   b.set_block(hdr_s);
   const mj::Value rs = b.param(hdr_s, 0);
@@ -458,23 +433,18 @@ bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
   const std::vector<mj::Type> ep = {mj::Type::F64V, mj::Type::F64V,
                                     mj::Type::F64V, mj::Type::F64V};
 
-  const mj::Block pre2 = b.block();
   const mj::Block hdr2 = b.block(lp2);
   const mj::Block body2 = b.block();
   const mj::Block merge2 = b.block(lp2);
-  const mj::Block pre_v = b.block(lp);
   const mj::Block hdr_v = b.block(lp);
   const mj::Block body_v = b.block();
   const mj::Block reduce_blk = b.block(ep);
-  const mj::Block pre_s = b.block(lps);
   const mj::Block hdr_s = b.block(lps);
   const mj::Block body_s = b.block();
   const mj::Block done =
       b.block({mj::Type::F64, mj::Type::F64, mj::Type::F64, mj::Type::F64});
 
   const mj::Value zero_v = b.splat(b.cf64(0.0));
-  b.br(pre2);
-  b.set_block(pre2);
   b.br(hdr2, {m_in, a0_in, a1_in, a2_in, a3_in, x_in, zero_v, zero_v, zero_v,
               zero_v, zero_v, zero_v, zero_v, zero_v});
 
@@ -519,18 +489,12 @@ bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
               c0a, c1a, c2a, c3a, c0b, c1b, c2b, c3b});
 
   b.set_block(merge2);
-  b.br(pre_v, {b.param(merge2, 0), b.param(merge2, 1), b.param(merge2, 2),
+  b.br(hdr_v, {b.param(merge2, 0), b.param(merge2, 1), b.param(merge2, 2),
                b.param(merge2, 3), b.param(merge2, 4), b.param(merge2, 5),
                b.add(b.param(merge2, 6), b.param(merge2, 10)),
                b.add(b.param(merge2, 7), b.param(merge2, 11)),
                b.add(b.param(merge2, 8), b.param(merge2, 12)),
                b.add(b.param(merge2, 9), b.param(merge2, 13))});
-
-  b.set_block(pre_v);
-  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
-               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5),
-               b.param(pre_v, 6), b.param(pre_v, 7), b.param(pre_v, 8),
-               b.param(pre_v, 9)});
 
   b.set_block(hdr_v);
   const mj::Value rv = b.param(hdr_v, 0);
@@ -555,13 +519,7 @@ bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
   const mj::Value hs1 = emit_hsum(b, lanes, b.param(reduce_blk, 1));
   const mj::Value hs2 = emit_hsum(b, lanes, b.param(reduce_blk, 2));
   const mj::Value hs3 = emit_hsum(b, lanes, b.param(reduce_blk, 3));
-  b.br(pre_s, {rv, pv_0, pv_1, pv_2, pv_3, pv_x, hs0, hs1, hs2, hs3});
-
-  b.set_block(pre_s);
-  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
-               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5),
-               b.param(pre_s, 6), b.param(pre_s, 7), b.param(pre_s, 8),
-               b.param(pre_s, 9)});
+  b.br(hdr_s, {rv, pv_0, pv_1, pv_2, pv_3, pv_x, hs0, hs1, hs2, hs3});
 
   b.set_block(hdr_s);
   const mj::Value rs = b.param(hdr_s, 0);
@@ -670,19 +628,14 @@ bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
   const std::vector<mj::Type> lp = {mj::Type::I64, mj::Type::I64,
                                     mj::Type::I64, mj::Type::I64,
                                     mj::Type::I64, mj::Type::I64};
-  const mj::Block pre2 = b.block();
   const mj::Block hdr2 = b.block(lp);
   const mj::Block body2 = b.block();
-  const mj::Block pre_v = b.block(lp);
   const mj::Block hdr_v = b.block(lp);
   const mj::Block body_v = b.block();
-  const mj::Block pre_s = b.block(lp);
   const mj::Block hdr_s = b.block(lp);
   const mj::Block body_s = b.block();
   const mj::Block done = b.block();
 
-  b.br(pre2);
-  b.set_block(pre2);
   b.br(hdr2, {m_in, x_in, a0_in, a1_in, a2_in, a3_in});
 
   b.set_block(hdr2);
@@ -692,7 +645,7 @@ bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
                   p2_3 = b.param(hdr2, 5);
   const mj::Value step2 = b.ci64(2 * lanes);
   const mj::Value step2_b = b.ci64(2 * lanes * 8);
-  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, pre_v,
+  b.br_cond(b.cmp(mj::Cond::Ge, r2, step2), body2, {}, hdr_v,
             {r2, x2, p2_0, p2_1, p2_2, p2_3});
 
   b.set_block(body2);
@@ -702,10 +655,6 @@ bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
        {b.sub(r2, step2), b.add(x2, step2_b), b.add(p2_0, step2_b),
         b.add(p2_1, step2_b), b.add(p2_2, step2_b), b.add(p2_3, step2_b)});
 
-  b.set_block(pre_v);
-  b.br(hdr_v, {b.param(pre_v, 0), b.param(pre_v, 1), b.param(pre_v, 2),
-               b.param(pre_v, 3), b.param(pre_v, 4), b.param(pre_v, 5)});
-
   b.set_block(hdr_v);
   const mj::Value rv = b.param(hdr_v, 0);
   const mj::Value xv = b.param(hdr_v, 1), pv_0 = b.param(hdr_v, 2),
@@ -713,7 +662,7 @@ bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
                   pv_3 = b.param(hdr_v, 5);
   const mj::Value step_v = b.ci64(lanes);
   const mj::Value step_vb = b.ci64(lanes * 8);
-  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, pre_s,
+  b.br_cond(b.cmp(mj::Cond::Ge, rv, step_v), body_v, {}, hdr_s,
             {rv, xv, pv_0, pv_1, pv_2, pv_3});
 
   b.set_block(body_v);
@@ -721,10 +670,6 @@ bool build_ger4_kernel(const mj::Target& target, mj::Code& code,
   b.br(hdr_v,
        {b.sub(rv, step_v), b.add(xv, step_vb), b.add(pv_0, step_vb),
         b.add(pv_1, step_vb), b.add(pv_2, step_vb), b.add(pv_3, step_vb)});
-
-  b.set_block(pre_s);
-  b.br(hdr_s, {b.param(pre_s, 0), b.param(pre_s, 1), b.param(pre_s, 2),
-               b.param(pre_s, 3), b.param(pre_s, 4), b.param(pre_s, 5)});
 
   b.set_block(hdr_s);
   const mj::Value rs = b.param(hdr_s, 0);

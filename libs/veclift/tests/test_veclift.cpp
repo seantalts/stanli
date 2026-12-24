@@ -4181,6 +4181,255 @@ void test_loop_licm() {
   }
 }
 
+// Opt::loop_licm synthesizes a preheader lazily only when hoisting or scalar
+// promotion emits code into it:
+//   - 1 outside BrCond edge (split_edge): hoists Vsplat/load & promotes out[0]
+//   - 2 distinct outside entry edges: shared preheader with matching params
+//   - BrCond whose both arms target the header with distinct args
+//   - BrCond-guarded loop with nothing invariant/promotable: 0 blocks added
+//   - Nested loop with BrCond-guarded inner header
+void test_licm_lazy_preheader() {
+  const MemTag kRo{kIn, true, true}, kRw{kOutF, false, true};
+  const int W = 2;
+  const auto check_run = [](const std::string& name, const Function& fn,
+                            const std::vector<double>& in_v, int64_t n,
+                            int64_t flag, double want_ret, double want_out0) {
+    {
+      WasmModule wm;
+      std::string werr;
+      expect(compile_wasm({{&fn, "f"}}, WasmOptions(), wm, &werr),
+             name + ": compile_wasm: " + werr);
+    }
+    if (!install_supported() || !host_can_run(Target::host())) return;
+    for (int opt_pass = 0; opt_pass < 2; ++opt_pass) {
+      Function cur = fn;
+      if (opt_pass) optimize(cur);
+      Code code;
+      std::string err;
+      if (!compile(cur, Target::host(), code, &err)) {
+        expect(false, name + ": compile: " + err);
+        return;
+      }
+      ExecMem m;
+      if (!install(code, m, &err)) {
+        expect(false, name + ": install: " + err);
+        return;
+      }
+      std::vector<double> out(4, 1.5);
+      using F = double (*)(int64_t, int64_t, const void*, void*);
+      const double got = entry_as<F>(m)(n, flag, in_v.data(), out.data());
+      ++g_runs;
+      expect(got == want_ret && out[0] == want_out0,
+             name + (opt_pass ? " (pre-opt)" : "") + ": got=" +
+                 std::to_string(got) + " out[0]=" + std::to_string(out[0]) +
+                 " want=(" + std::to_string(want_ret) + ", " +
+                 std::to_string(want_out0) + ")");
+    }
+  };
+
+  // Case 1: single outside BrCond edge (also hosts Vsplat + readonly load +
+  // promoted RMW word out[0]).
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block h = b.block({Type::I64, Type::F64}),
+                  done = b.block({Type::F64});
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), h, {b.ci64(0), b.cf64(0.0)},
+                done, {b.cf64(0.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.extract(sv, 0));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, upd}, done, {upd});
+      b.set_block(done);
+      b.ret(b.param(done, 0));
+      (void)flag;
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (1 BrCond): verify: " + err);
+    // 1 synthesized preheader (entry->h) + 1 split exit edge (h->done).
+    expect(opt.blocks.size() == nb_before + 2,
+           "licm lazy (1 BrCond): expected preheader + split exit");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0,
+           "licm lazy (1 BrCond): Vsplat hoisted out of loop");
+    expect(count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (1 BrCond): load/store promoted out of header");
+    const std::string d = dump(opt);
+    expect(d.find("Vsplat") != std::string::npos, "licm lazy (1 BrCond) dump");
+    check_run("licm lazy (1 BrCond, n=4)", fn, {2.5, 0.0}, 4, 0, 1.5 + 10.0,
+              1.5 + 10.0);
+    check_run("licm lazy (1 BrCond, n=0)", fn, {2.5, 0.0}, 0, 0, 0.0, 1.5);
+  }
+
+  // Case 2: two distinct outside entry edges to h with different params.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block e1 = b.block(), e2 = b.block(),
+                  h = b.block({Type::I64, Type::F64}), done = b.block();
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Ne, flag, b.ci64(0)), e1, {}, e2, {});
+      b.set_block(e1);
+      b.br(h, {b.ci64(0), b.cf64(1.0)});
+      b.set_block(e2);
+      b.br(h, {b.ci64(1), b.cf64(2.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.add(acc, b.extract(sv, 0)));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, acc}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (2 entries): verify: " + err);
+    expect(opt.blocks.size() == nb_before + 1,
+           "licm lazy (2 entries): expected 1 shared preheader");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0 &&
+               count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (2 entries): Vsplat & RMW moved out of header");
+    check_run("licm lazy (2 entries, flag=1)", fn, {3.0, 0.0}, 3, 1,
+              1.5 + 3.0 * (1.0 + 3.0), 1.5 + 3.0 * (1.0 + 3.0));
+    check_run("licm lazy (2 entries, flag=0)", fn, {3.0, 0.0}, 3, 0,
+              1.5 + 2.0 * (2.0 + 3.0), 1.5 + 2.0 * (2.0 + 3.0));
+  }
+
+  // Case 3: BrCond whose BOTH arms target header h with distinct args.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block h = b.block({Type::I64, Type::F64}), done = b.block();
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Ne, flag, b.ci64(0)), h, {b.ci64(0), b.cf64(1.0)},
+                h, {b.ci64(1), b.cf64(4.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.add(acc, b.extract(sv, 0)));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, acc}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (both arms): verify: " + err);
+    expect(opt.blocks.size() == nb_before + 1,
+           "licm lazy (both arms): expected 1 shared preheader");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0 &&
+               count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (both arms): Vsplat & RMW moved out of header");
+    check_run("licm lazy (both arms, flag=1)", fn, {2.0, 0.0}, 3, 1,
+              1.5 + 3.0 * (1.0 + 2.0), 1.5 + 3.0 * (1.0 + 2.0));
+    check_run("licm lazy (both arms, flag=0)", fn, {2.0, 0.0}, 3, 0,
+              1.5 + 2.0 * (4.0 + 2.0), 1.5 + 2.0 * (4.0 + 2.0));
+  }
+
+  // Case 4: nothing to hoist or promote -> 0 preheader blocks created.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0);
+      const Block h = b.block({Type::I64, Type::I64}), done = b.block();
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), h, {b.ci64(0), b.ci64(0)}, done,
+                {});
+      b.set_block(h);
+      Value i = b.param(h, 0), s = b.param(h, 1);
+      Value i2 = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, i2, n), h, {i2, b.add(s, i2)}, done, {});
+      b.set_block(done);
+      b.ret(b.i64_to_f64(n));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (no move): verify: " + err);
+    expect(opt.blocks.size() == nb_before,
+           "licm lazy (no move): expected 0 new blocks, got " +
+               std::to_string(opt.blocks.size() - nb_before));
+  }
+
+  // Case 5: nested loop whose inner header is entered via BrCond.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t inner_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block outer = b.block({Type::I64}), inner = b.block({Type::I64}),
+                  latch = b.block(), done = b.block();
+      inner_id = inner.id;
+      b.br(outer, {b.ci64(0)});
+      b.set_block(outer);
+      Value i = b.param(outer, 0);
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), inner, {b.ci64(0)}, latch, {});
+      b.set_block(inner);
+      Value j = b.param(inner, 0);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.extract(sv, 0));
+      b.store(upd, outp, 0, kRw);
+      Value j2 = b.add(j, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, j2, n), inner, {j2}, latch, {});
+      b.set_block(latch);
+      Value i2 = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, i2, flag), outer, {i2}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (nested): verify: " + err);
+    expect(count_op(opt, Op::Vsplat, {inner_id}) == 0 &&
+               count_op(opt, Op::Load, {inner_id}) == 0 &&
+               count_op(opt, Op::Store, {inner_id}) == 0,
+           "licm lazy (nested): inner Vsplat & RMW moved out");
+    check_run("licm lazy (nested 3x2)", fn, {2.0, 0.0}, 2, 3, 1.5 + 12.0,
+              1.5 + 12.0);
+  }
+}
+
 // OptOptions' fields from before promote_budget keep their positions, so
 // that positional initializers written for them mean the same.
 static_assert(offsetof(OptOptions, hoist) < offsetof(OptOptions, promote) &&
@@ -4822,6 +5071,7 @@ int main() {
   test_select_on_compare();
   test_select_on_any_compare();
   test_loop_licm();
+  test_licm_lazy_preheader();
   test_licm_address_in_loop();
   test_opt_options_order();
   test_wide_args();
