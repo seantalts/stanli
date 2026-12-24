@@ -176,7 +176,7 @@ if [ "$WANT_BUILD" = 1 ]; then
     ${EMBED_FLAGS[@]+"${EMBED_FLAGS[@]}"}
   cmake --build build --parallel "$BUILD_JOBS"
   cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
-    -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=ON \
+    -DSTANLI_DEBUG_SWITCHES=ON \
     "${CMAKE_FLAGS[@]}" \
     ${EMBED_FLAGS[@]+"${EMBED_FLAGS[@]}"}
   cmake --build build-rel --parallel "$BUILD_JOBS" \
@@ -269,7 +269,7 @@ echo "corpus:      ${PYTHON##*/} tools/corpus.py deps/posteriordb"
 echo "verify:      ${PYTHON##*/} tools/verify_sample.py deps/cmdstan deps/posteriordb MODEL..."
 if stanc_embed_artifact_matches "$(stanc_embed_dir)/stanc_embed.o" \
      "$STANC3_SRC_SHA"; then
-  echo "wheel:       tools/build_wheel.sh"
+  echo "wheel:       cmake -B build-rel -DSTANLI_DEBUG_SWITCHES=OFF && tools/build_wheel.sh"
 else
   echo "wheel:       rerun tools/dev_setup.sh --embed, then tools/build_wheel.sh"
 fi

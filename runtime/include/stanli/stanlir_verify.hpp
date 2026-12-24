@@ -36,7 +36,7 @@ struct VerifyError {
 };
 
 // Returns true when inter-pass verification is enabled: by default in debug
-// builds (!NDEBUG) or when STANLI_VERIFY_IR_DEFAULT is defined, or when the
+// builds (!NDEBUG) or when the
 // STANLI_VERIFY_IR environment variable is set to a truthy value. Cached once.
 bool verify_ir_enabled();
 

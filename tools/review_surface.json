@@ -1,0 +1,304 @@
+{
+  "owner": "@seantalts",
+  "max_full_read_loc": 500,
+  "categories": [
+    {
+      "id": "referees",
+      "title": "Referees (Verifiers, Oracles & Policy Gates)",
+      "elevated": true
+    },
+    {
+      "id": "release_and_governance",
+      "title": "Release & Governance",
+      "elevated": true
+    },
+    {
+      "id": "ir_spine",
+      "title": "IR Spine & Wire Contract",
+      "elevated": false
+    },
+    {
+      "id": "api_and_boundaries",
+      "title": "Public APIs & Untrusted Input Boundaries",
+      "elevated": false
+    },
+    {
+      "id": "numerics_and_determinism",
+      "title": "Numerics, Rejection & Determinism",
+      "elevated": false
+    },
+    {
+      "id": "concurrency_and_wx",
+      "title": "Concurrency, Signal Safety & W^X",
+      "elevated": false
+    }
+  ],
+  "entries": [
+    {
+      "path": "tests/ulp_ledger.json",
+      "category": "referees",
+      "invariant": "Measured ULP tolerances only tighten or record explicitly justified hardware/math bounds.",
+      "check": "No bound is widened silently to mask a regression.",
+      "read_focus": "Inspect only the changed model/function entries in the diff; do not read the full ledger."
+    },
+    {
+      "path": "tools/hp/contract.py",
+      "category": "referees",
+      "invariant": "Defines the authoritative numerical accuracy contract shared by replay tools.",
+      "check": "Gate limits and refusal rules match TESTING.md and AGENTS.md."
+    },
+    {
+      "path": "tools/verify_refs.py",
+      "category": "referees",
+      "invariant": "Replays fixtures and posteriordb against CmdStan references without silently skipping models.",
+      "check": "Skip/gap tables stay accurate and nonzero exit occurs on any real mismatch or crash.",
+      "read_focus": "floored_outputs(), replay_refs(), ulp_distance(), and gap/refusal comparison logic."
+    },
+    {
+      "path": "tools/check_jit_bits.py",
+      "category": "referees",
+      "invariant": "JIT and interpreter produce bitwise-identical finite results and matching refusals.",
+      "check": "Both engines run on the same inputs with strict bit equality and no silent skips."
+    },
+    {
+      "path": "runtime/src/stanlir_verify.cpp",
+      "category": "referees",
+      "invariant": "Structural StanLIR verifier enforces stage legality, SSA dominance, types, and AD contracts.",
+      "check": "Checks remain independent of optimization passes and are never weakened to hide pass bugs.",
+      "read_focus": "verify_ir_enabled(), verify_function(), verify_module(), and assert_module_valid()."
+    },
+    {
+      "path": "tests/test_stanlir_fuzzer.cpp",
+      "category": "referees",
+      "invariant": "Differential fuzzer exercises the real StanLIR pipeline across interpreter and JIT.",
+      "check": "Pipeline invocation mirrors production and violations fail loudly.",
+      "read_focus": "run_full_optimization_pipeline() and verify_or_report()."
+    },
+    {
+      "path": "tests/test_ci_policy.py",
+      "category": "referees",
+      "invariant": "Enforces CI routing, sanitizer/release gating, cache safety, and silent-failure guards.",
+      "check": "Assertions reflect real gates; never weaken a check just to turn a red workflow green.",
+      "read_focus": "CiPolicyTest, DevRuntimeReleaseTest, ReleasePromotionTest, CheckVersionsTest, SilentFailureGuardTest."
+    },
+    {
+      "path": ".github/workflows/wheels.yml",
+      "category": "release_and_governance",
+      "invariant": "Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow.",
+      "check": "PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks.",
+      "read_focus": "changes, static_checks, asan-jit, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
+    },
+    {
+      "path": "tools/check_versions.sh",
+      "category": "release_and_governance",
+      "invariant": "Python, runtime header, JS package, R package, and R runtime pin move in lockstep.",
+      "check": "Every shipped package manifest is read and verified before release."
+    },
+    {
+      "path": "tools/build_cran_tarball.py",
+      "category": "release_and_governance",
+      "invariant": "Builds and checks the self-contained CRAN source tarball with exact CMake flags/sources.",
+      "check": "DEPENDENCY_VERSIONS, DEFINES, and traced source lists stay aligned with CMakeLists.txt.",
+      "read_focus": "runtime_sources(), veclift_sources(), bundled_sources(), and DEFINES/DEPENDENCY_VERSIONS."
+    },
+    {
+      "path": "deps/pins.env",
+      "category": "release_and_governance",
+      "invariant": "Single source of truth for pinned Stan, Stan Math, stanc3, BridgeStan, OCaml, and Dune versions.",
+      "check": "Bumps update exact SHAs and match upstream release tags/checksums."
+    },
+    {
+      "path": "AGENTS.md",
+      "category": "release_and_governance",
+      "invariant": "Repository-wide engineering rules, numerical contract, and review workflow.",
+      "check": "Stays general-purpose (no machine-specific policies) and matches actual repo tooling."
+    },
+    {
+      "path": "TESTING.md",
+      "category": "release_and_governance",
+      "invariant": "Documents the accuracy contract, reproducibility guarantees, and active CI suites.",
+      "check": "Claims match actual CMake labels, workflow triggers, and runtime behavior.",
+      "read_focus": "Sections 'What this means for your models & downstream packages', 'Two tiers', and 'The checks'."
+    },
+    {
+      "path": "compiler/portable_ir/wire_spec.json",
+      "category": "ir_spine",
+      "invariant": "Canonical schema for portable MIR wire tags, fields, and code generation.",
+      "check": "Tag/field changes preserve version gating and regenerate all derived codec files."
+    },
+    {
+      "path": "compiler/portable_ir/SCHEMA.md",
+      "category": "ir_spine",
+      "invariant": "Human-readable contract matching wire_spec.json and decoder invariants.",
+      "check": "Envelope, tag tables, validation, and resource limits match producer and reader.",
+      "read_focus": "Sections 'Envelope and format detection', 'Validation and finalization', and 'Resource limits'."
+    },
+    {
+      "path": "compiler/ocaml/stanli_ir.ml",
+      "category": "ir_spine",
+      "invariant": "Lowers typed stanc3 AST into Stanli's portable MIR without losing semantics.",
+      "check": "Unsupported constructs raise Not_supported instead of silently emitting wrong IR.",
+      "read_focus": "lower_fun_kind, lower_transform, lower_print_value, lower_fun, and scope/shadowing handling."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir.hpp",
+      "category": "ir_spine",
+      "invariant": "Core StanLIR data structures, function roles, and value/storage layout fields.",
+      "check": "Invariants on Op, Region, Function, and Module remain explicit and verified.",
+      "read_focus": "Elem, Op, Region, FunctionRole, Function, and Module structs."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir_ops.hpp",
+      "category": "ir_spine",
+      "invariant": "Authoritative X-macro table defining every StanLIR opcode, arity, and effect trait.",
+      "check": "Every new opcode declares accurate traits consumed by verifier, AD, passes, and engines.",
+      "read_focus": "OpTraits and the STANLI_IR_OPS(X) table."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir_stage.hpp",
+      "category": "ir_spine",
+      "invariant": "Defines the exact ordered StanLIR lowering and AD stage progression.",
+      "check": "Stage transitions remain monotonic and match verifier legality rules."
+    },
+    {
+      "path": "libs/veclift/include/veclift/ir.hpp",
+      "category": "ir_spine",
+      "invariant": "Defines veclift IR types, opcodes, purity, and memory-aliasing tag contracts.",
+      "check": "New ops default safely (not erroneously pure/movable) and match backend verification.",
+      "read_focus": "Memory-tag contract comment, Type, Op, Cond, FmaKind, and Function."
+    },
+    {
+      "path": "runtime/include/stanli/capi.h",
+      "category": "api_and_boundaries",
+      "invariant": "Exception-free C ABI contract shared by Python, R, CLI, and WASM callers.",
+      "check": "Struct layout/ABI version bumps are deliberate and keep all contracts accurately documented.",
+      "read_focus": "STANLI_ABI_VERSION, opts/report structs, error-handling comments, and changed declarations."
+    },
+    {
+      "path": "r/src/stanli_capi.h",
+      "category": "api_and_boundaries",
+      "invariant": "Byte-identical vendored copy of runtime/include/stanli/capi.h for the R package.",
+      "check": "Matches runtime/include/stanli/capi.h exactly (tools/check_r_capi_copy.sh).",
+      "read_focus": "Diff only against runtime/include/stanli/capi.h; never edit independently."
+    },
+    {
+      "path": "tools/exported_symbols.def",
+      "category": "api_and_boundaries",
+      "invariant": "Exact export list for the Windows DLL matching capi.h.",
+      "check": "Every public C ABI symbol is exported once with zero internal symbol leaks."
+    },
+    {
+      "path": "r/src/bridge.c",
+      "category": "api_and_boundaries",
+      "invariant": "R-to-C-ABI bridge enforcing length checks, safe dynamic loading, and no longjmp across C++.",
+      "check": "No R errors/interrupts cross C++ frames and every SEXP length/type is validated before deref.",
+      "read_focus": "STANLI_ENTRY_POINTS binding, callback wrappers (R_ToplevelExec), and input/output array checks."
+    },
+    {
+      "path": "runtime/src/data.cpp",
+      "category": "api_and_boundaries",
+      "invariant": "Parses caller-supplied JSON data with depth, duplicate-key, and shape limits.",
+      "check": "Untrusted JSON cannot cause unbounded recursion, UB, or unchecked allocations."
+    },
+    {
+      "path": "runtime/src/portable_mir_reader.cpp",
+      "category": "api_and_boundaries",
+      "invariant": "Decodes untrusted portable MIR payloads within strict size and version limits.",
+      "check": "All reads are bounds-checked and malformed/oversized inputs fail with MirError."
+    },
+    {
+      "path": "runtime/src/mir_reader.cpp",
+      "category": "api_and_boundaries",
+      "invariant": "Validates decoded MIR arity, shape, types, and binding discipline before lowering.",
+      "check": "Invalid arities, unexpanded annotations, or malformed bindings are rejected clearly.",
+      "read_focus": "validate_funapp_arity(), validate_statement_shape(), validate_program_shape(), and BindingScope."
+    },
+    {
+      "path": "python/stanli/_abi.py",
+      "category": "api_and_boundaries",
+      "invariant": "Generated ctypes mirror of runtime/include/stanli/capi.h structs and signatures.",
+      "check": "Generated cleanly by tools/gen_python_abi.py; field order and types match capi.h.",
+      "read_focus": "ctypes.Structure definitions and changed argtypes/restype entries (verified by gen_python_abi.py --check)."
+    },
+    {
+      "path": "r/NAMESPACE",
+      "category": "api_and_boundaries",
+      "invariant": "Defines the R package's public exports, S3 methods, and imports.",
+      "check": "Only intended user-facing APIs are exported and match roxygen docs."
+    },
+    {
+      "path": "js/index.mjs",
+      "category": "api_and_boundaries",
+      "invariant": "Public browser/ESM entry point managing worker lifecycle, validation, and cancellation.",
+      "check": "Caller options are validated consistently and dispose/abort release worker resources.",
+      "read_focus": "Exported functions: preload(), configure(), dispose(), compile(), sample(), diagnose(), diagnoseReport()."
+    },
+    {
+      "path": "runtime/include/stanli/rejection.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Single policy distinguishing rejectable domain errors from run-ending fatal/internal errors.",
+      "check": "Comments and helpers agree on which exceptions reject a point vs abort the run."
+    },
+    {
+      "path": "runtime/include/stanli/jit_blas.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Defines JIT-vs-portable BLAS dispatch contract preserving bit-identical mid-run switching.",
+      "check": "Thresholds and fallback semantics preserve exact parity across engine handoff."
+    },
+    {
+      "path": "runtime/src/jit_veclift_linalg.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Inline JIT linear-algebra lowering matching Eigen rounding/FMA semantics on each ISA/version.",
+      "check": "FMA fusion selection agrees with the compiled Eigen/target ABI on x86-64 and ARM64."
+    },
+    {
+      "path": "runtime/src/stanlir_block_prog.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Defines block-loop lowering and chunk-reduction metadata shared by planner, interpreter, and JIT.",
+      "check": "Reduction order and trip-count thresholds agree identically between interpreter and JIT."
+    },
+    {
+      "path": "runtime/src/initialize.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Initializes parameters safely with bounded retries and strict finite density/gradient checks.",
+      "check": "Retries only rejectable domain errors and validates init buffer lengths."
+    },
+    {
+      "path": "runtime/include/stanli/threading.hpp",
+      "category": "numerics_and_determinism",
+      "invariant": "Governs thread-count selection and CRAN core-limit enforcement.",
+      "check": "Thread limits stay respected across all sampling, diagnostics, and batch entry points."
+    },
+    {
+      "path": "runtime/include/stanli/executor_pool.hpp",
+      "category": "concurrency_and_wx",
+      "invariant": "Thread-pool lifetime, synchronization, and exception-propagation interface.",
+      "check": "Shutdown joins all workers cleanly with no dangling state or uncaught worker exceptions."
+    },
+    {
+      "path": "runtime/include/stanli/message_sink.hpp",
+      "category": "concurrency_and_wx",
+      "invariant": "Thread-safe message routing contract for Stan print()/reject() output.",
+      "check": "Per-thread sinks avoid data races and never write directly to stdout/stderr under STANLI_NO_STDIO."
+    },
+    {
+      "path": "runtime/include/stanli/large_stack.hpp",
+      "category": "concurrency_and_wx",
+      "invariant": "Runs deep recursive compiler/solver work safely on a bounded stack without UB.",
+      "check": "Stack allocation, cleanup, and exception propagation remain safe on every platform."
+    },
+    {
+      "path": "js/worker.js",
+      "category": "concurrency_and_wx",
+      "invariant": "Isolates WASM execution and compiler loading inside a Web Worker with clean cancellation.",
+      "check": "Memory allocations are freed on errors/abort and option handling matches index.mjs.",
+      "read_focus": "Message dispatch handlers, cached model lifecycle, and WASM memory cleanup paths."
+    },
+    {
+      "path": "libs/veclift/src/exec.cpp",
+      "category": "concurrency_and_wx",
+      "invariant": "Manages JIT executable memory allocation under strict W^X transitions and cache flushing.",
+      "check": "Pages are never simultaneously writable and executable; unmap/free paths are leak-free."
+    }
+  ]
+}

@@ -166,20 +166,6 @@ if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     APPEND PROPERTY COMPILE_OPTIONS -fmath-errno)
 endif()
 
-# normal, cauchy, student_t, lognormal, beta, gamma and ordered_logistic
-# (shared cutpoints) have fused kernels (runtime/kernels/density_fused.cpp).
-# With this option ON the Stan Math instantiations they replace stay compiled,
-# which is what STANLI_NO_FUSED_DENSITY=1 and the differential tests compare
-# against. OFF drops them: 3.7 MB smaller. Release and packaging builds pass
-# OFF. It defaults ON so that a plain developer build runs the whole ctest
-# suite.
-option(STANLI_STAN_DENSITY_ORACLE
-  "Keep Stan Math's own kernels for the fused densities (oracle and differential tests)"
-  ON)
-if(NOT STANLI_STAN_DENSITY_ORACLE)
-  target_compile_definitions(stanmath INTERFACE STANLI_FUSED_ONLY=1)
-endif()
-
 # The STANLI_* environment variables that turn passes off, force paths, set
 # tuning limits or print diagnostics (runtime/include/stanli/debug_switch.hpp).
 # Tests and investigations use them. OFF, the default and what packaging
@@ -188,8 +174,7 @@ endif()
 # label (STANLI_DEBUG_SWITCH_TESTS below). In an OFF build a case that needs a
 # switch skips itself (tests/env_helpers.hpp), and a test whose every case
 # needs one is built but not registered with CTest; tools/dev_setup.sh
-# configures ON. STANLI_NO_INTERPRETER and STANLI_NO_FUSED_DENSITY are not
-# developer switches.
+# configures ON. STANLI_NO_INTERPRETER is not a developer switch.
 option(STANLI_DEBUG_SWITCHES
   "Read the developer STANLI_* environment switches" OFF)
 if(NOT STANLI_DEBUG_SWITCHES)
@@ -2516,7 +2501,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600
+                         ENVIRONMENT "STANLI_VERIFY_IR=1")
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})
@@ -2683,6 +2669,8 @@ foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
                  LABELS san_pr)
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
                  ENVIRONMENT "STANLI_VERIFY_IR=1")
+  else()
+    message(STATUS "STANLI_SAN_PR_TESTS: skipping ${_stanli_san_pr_test} (not configured in this build)")
   endif()
 endforeach()
 
