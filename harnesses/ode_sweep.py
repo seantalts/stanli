@@ -28,6 +28,7 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
+import check_status  # noqa: E402
 from cmdstan_ref import build_reference, compare_points  # noqa: E402
 import toolchain  # noqa: E402
 
@@ -180,31 +181,24 @@ def reldiff(a, b):
     return d / scale
 
 
-def output_line(stdout, prefix):
-    for line in stdout.splitlines():
-        if line.startswith(prefix + " "):
-            return line[len(prefix) + 1:]
-    return None
-
-
 def compare_legacy_write_array(exe, check, stan, data):
     """Compare every output column at three points."""
     worst, n_cmp = 0.0, 0
     env = os.environ.copy()
     for point in range(3):
-        ref = run([exe, data, point])
-        got = run([check, stan, data, "--point", point, "--wa-values"],
-                  env=env)
-        rn = output_line(ref.stdout, "WANAMES")
-        gn = output_line(got.stdout, "WANAMES")
-        rv = output_line(ref.stdout, "WAVALS")
-        gv = output_line(got.stdout, "WAVALS")
-        if None in (rn, gn, rv, gv) or any(
-                v.startswith("FAIL") for v in (rn, gn, rv, gv)):
+        _, ref_status = check_status.run_check(
+            [exe, data, "--point", str(point)])
+        _, got_status = check_status.run_check(
+            [check, stan, data, "--point", str(point), "--wa-values"], env=env)
+        rwa = ref_status.point_wa(point)
+        gwa = got_status.point_wa(point)
+        if rwa is None or gwa is None:
             return worst, n_cmp, ("wa_failed", f"point {point}")
+        rn, rv = rwa
+        gn, gv = gwa
         if rn != gn:
             return worst, n_cmp, ("wa_names", f"point {point}")
-        a, b = [float(v) for v in rv.split()], [float(v) for v in gv.split()]
+        a, b = [float(v) for v in rv], [float(v) for v in gv]
         if len(a) != len(b):
             return worst, n_cmp, (
                 "wa_shape", f"point {point}: cmdstan {len(a)}, stanli {len(b)}")
@@ -236,8 +230,7 @@ def sweep_one(case, cs, tmp, build, legacy=False):
     if exe is None:
         return name, "ref_fail", err
 
-    worst, n_cmp, err = compare_points(exe, check, stan, data, reldiff,
-                                       run=run)
+    worst, n_cmp, err = compare_points(exe, check, stan, data, reldiff)
     if err:
         return (name,) + err
     if n_cmp == 0:

@@ -35,7 +35,7 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
-from check_status import parse_status, point_results  # noqa: E402
+import check_status  # noqa: E402
 from cmdstan_ref import compile_cmd, driver_digest  # noqa: E402
 from corpus_inventory import stanc3_good_models  # noqa: E402
 import toolchain  # noqa: E402
@@ -153,22 +153,23 @@ def evaluate(exe, data_text, work):
     points that threw)."""
     path = work / "data.json"
     path.write_text(data_text)
-    r = run([exe, path, "--points", ",".join(map(str, POINTS))], RUN_TIMEOUT)
-    if r is None:
+    try:
+        r, status = check_status.run_check(
+            [exe, path, "--points", ",".join(map(str, POINTS))],
+            timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
         return "driver timed out", 0, []
-    head = parse_status(r.stdout)
-    if head[:1] == ["DATA_FAIL"]:
-        msg = " ".join(head[1:])
+    if status.compile is not None and status.compile.get("ok") is False:
+        msg = status.compile.get("message", "")
         return re.sub(r"\(in '[^']*/good/", "(in '", msg)[:200], 0, [msg]
-    results = {k: f for k, f in point_results(r.stdout).items()
-               if f[:1] in (["OK"], ["EVAL_FAIL"])}
-    if len(results) != len(POINTS):
+    if status.torn or len(status.points) != len(POINTS):
         return f"driver exited {r.returncode}: {last_line(r.stderr)}", 0, []
-    finite = sum(f[:1] == ["OK"] and all(math.isfinite(float(v))
-                                         for v in f[1:])
-                 for f in results.values())
-    thrown = [" ".join(f[1:]) for f in results.values()
-              if f[:1] == ["EVAL_FAIL"]]
+    finite = sum(
+        rec.get("ok") is True and bool(rec.get("lp_grad"))
+        and all(math.isfinite(float(v)) for v in rec["lp_grad"])
+        for rec in status.points.values())
+    thrown = [rec.get("message", "") for rec in status.points.values()
+              if rec.get("ok") is False]
     return None, finite, thrown
 
 
