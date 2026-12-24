@@ -562,17 +562,18 @@ void hold_background_jit(bool hold) {
 }
 
 namespace {
-const Module& require_module(const std::shared_ptr<const StanLirProgram>& p) {
+std::shared_ptr<const StanLirProgram> require_program(
+    std::shared_ptr<const StanLirProgram> p) {
   if (!p || !p->module)
     throw std::logic_error("StanLIR: a runner needs a program");
-  return *p->module;
+  return p;
 }
 }  // namespace
 
 StanLirRunner::StanLirRunner(std::shared_ptr<const StanLirProgram> program,
                              bool allow_native)
-    : program_(std::move(program)),
-      interp_(require_module(program_), program_->ad, program_->plain_fn,
+    : program_(require_program(std::move(program))),
+      interp_(*program_->module, program_->ad, program_->plain_fn,
               program_->wa_fn),
       slot_(allow_native ? jit_slot(*program_) : nullptr),
       values_group_(separate_values(*program_) ? kValuesGroup : kMainGroup) {

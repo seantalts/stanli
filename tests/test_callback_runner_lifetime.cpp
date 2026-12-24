@@ -176,6 +176,27 @@ void test_temporary_functor_and_bind_invariants() {
     expect_close("temp functor dloss/ds2", s2.adj(), -2.0 * 0.8, 1e-12);
   }
 
+  // Null program and missing-module program must throw std::logic_error
+  // before touching interpreter arguments.
+  {
+    bool threw_null = false;
+    try {
+      stanli::ir::StanLirRunner bad(nullptr);
+    } catch (const std::logic_error&) {
+      threw_null = true;
+    }
+    expect_true("StanLirRunner(nullptr) throws logic_error", threw_null);
+
+    bool threw_no_mod = false;
+    try {
+      auto empty = std::make_shared<stanli::ir::StanLirProgram>();
+      stanli::ir::StanLirRunner bad(empty);
+    } catch (const std::logic_error&) {
+      threw_no_mod = true;
+    }
+    expect_true("StanLirRunner(empty module) throws logic_error", threw_no_mod);
+  }
+
   // Rebinding an already-bound CallbackRunner to a different program must
   // throw and leave the original binding and state untouched.
   {
