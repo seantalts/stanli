@@ -6,6 +6,7 @@
 #ifndef VECLIFT_SMALL_LINALG_IR_HPP
 #define VECLIFT_SMALL_LINALG_IR_HPP
 
+#include "veclift/cache.hpp"
 #include "veclift/codegen.hpp"
 #include "veclift/exec.hpp"
 #include "veclift/ir.hpp"
