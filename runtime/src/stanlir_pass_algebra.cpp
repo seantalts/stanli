@@ -742,7 +742,8 @@ namespace pass_detail {
 // `ops`: every op that run() may be given. `evals`, when given, counts
 // the ops that run() evaluates.
 FoldEvaluator::FoldEvaluator(Module& m, const double* data,
-                             const vector<OpId>& ops, int64_t* evals)
+                             const vector<OpId>& ops, int64_t* evals,
+                             const vector<ValueId>* extra_vals)
     : m_(m), evals_(evals), sites_(m) {
   saved_storage_ = m.storage_of;
   saved_offset_ = m.val_offset;
@@ -754,7 +755,7 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   f.role = FunctionRole::LogProb;
   f.body = region_;
   m.functions.push_back(f);
-  layout(ops);
+  layout(ops, extra_vals);
   vals_.assign((size_t)m.n_vals, 0.0);
   frame_.vals = vals_.data();
   frame_.n_vals = (int64_t)vals_.size();
@@ -1031,7 +1032,8 @@ bool FoldEvaluator::run_high_ops(const vector<OpId>& ops) {
 // never run and share offset 0. A module's other values may be many and
 // large, and a frame for all of them would cost far more than the
 // folding.
-void FoldEvaluator::layout(const vector<OpId>& ops) {
+void FoldEvaluator::layout(const vector<OpId>& ops,
+                           const vector<ValueId>* extra_vals) {
   const size_t nv = m_.types.size();
   vector<uint8_t>& used = used_;
   used.assign(nv, 0);
@@ -1046,6 +1048,10 @@ void FoldEvaluator::layout(const vector<OpId>& ops) {
     }
   };
   for (OpId oi : ops) mark(oi);
+  if (extra_vals) {
+    for (ValueId v : *extra_vals)
+      if (v.valid() && v.v < nv) used[v.v] = 1;
+  }
   m_.storage_of.resize(nv);
   for (size_t v = 0; v < nv; ++v) m_.storage_of[v] = (uint32_t)v;
   // Containers start on a 16-byte boundary, as in layout_values.

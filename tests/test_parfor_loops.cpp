@@ -4235,6 +4235,27 @@ void check_segmented_soundness_regressions() {
     expect_true("R2 #5 nested 128x128 4096-elem carry stays bounded",
                 a.reason.find("memory budget") == std::string::npos);
   }
+
+  // R2 P2: Carrying an unchanged 10M-element symbolic parameter vector must not
+  // allocate a 10M-double folding frame inside FoldEvaluator.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId big_p = b.param(Type::vec(10'000'000), true, true);
+    const ValueId ci0 = b.constant_i32(0);
+    b.for_loop(ci0, b.constant_i32(7), {big_p},
+               [&](ValueId, const std::vector<ValueId>& st) {
+                 b.target_add(b.extract(st[0], {ci0}));
+                 return std::vector<ValueId>{st[0]};
+               });
+    b.set_results({});
+    const int64_t before_bytes = m->n_vals;
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 P2 10M symbolic carry analyzes safely without huge alloc",
+                a.safe && m->n_vals == before_bytes &&
+                    a.n_readonly_slots == 1 && a.n_data_carried_slots == 0);
+  }
 }
 
 }  // namespace

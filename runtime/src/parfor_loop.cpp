@@ -1768,6 +1768,10 @@ struct SegTracer {
   }
 
   void set_data(ValueId v, const double* data) {
+    if (!ev.has_value(v)) {
+      set_sym(v.v, SymTag{});
+      return;
+    }
     ev.set(v, data);
     set_sym(v.v, {SymTag::KnownData, -1});
   }
@@ -1795,7 +1799,8 @@ struct SegTracer {
       const Op dop = m.op(def[v.v]);
       if (dop.kind == OpKind::Const || dop.kind == OpKind::Arg) {
         const int64_t sz = m.type(v).size();
-        if (sz >= 0 && sz <= kSegMaxDataElems) return {SymTag::KnownData, -1};
+        if (sz >= 0 && sz <= kSegMaxDataElems && ev.has_value(v))
+          return {SymTag::KnownData, -1};
       }
     }
     return SymTag{};
@@ -1803,7 +1808,7 @@ struct SegTracer {
 
   const double* lookup_data(ValueId v) {
     const SymTag st = lookup_sym(v);
-    if (st.kind != SymTag::KnownData) return nullptr;
+    if (st.kind != SymTag::KnownData || !ev.has_value(v)) return nullptr;
     return ev.value(v);
   }
 
@@ -1979,6 +1984,12 @@ struct SegTracer {
     if (!is_fold_pure_op(op) || !all_inputs_data(op)) return false;
     const int64_t out_sz = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 0;
     if (out_sz < 0 || out_sz > kSegMaxDataElems) return false;
+    for (int k = 0; k < op.n_in; ++k) {
+      if (!ev.has_value(m.in(op, k))) return false;
+    }
+    for (int k = 0; k < op.n_out; ++k) {
+      if (!ev.has_value(m.out(op, k))) return false;
+    }
     if (op.kind == OpKind::Const || op.kind == OpKind::Arg) {
       if (op.n_out > 0) set_sym(m.out(op, 0).v, {SymTag::KnownData, -1});
       return true;
@@ -2270,7 +2281,8 @@ struct SegTracer {
       case OpKind::Const:
       case OpKind::Arg: {
         const int64_t sz = m.type(m.out(op, 0)).size();
-        set_sym(m.out(op, 0).v, (sz >= 0 && sz <= kSegMaxDataElems)
+        set_sym(m.out(op, 0).v, (sz >= 0 && sz <= kSegMaxDataElems &&
+                                 ev.has_value(m.out(op, 0)))
                                     ? SymTag{SymTag::KnownData, -1}
                                     : SymTag{});
         return;
@@ -2280,7 +2292,8 @@ struct SegTracer {
         const SymTag src = lookup_sym(m.in(op, 0));
         if (src.kind == SymTag::KnownData) {
           const int64_t sz = m.type(m.out(op, 0)).size();
-          if (sz >= 0 && sz <= kSegMaxDataElems && ev.run_one(oi)) {
+          if (sz >= 0 && sz <= kSegMaxDataElems && ev.has_value(m.in(op, 0)) &&
+              ev.has_value(m.out(op, 0)) && ev.run_one(oi)) {
             set_sym(m.out(op, 0).v, src);
             return;
           }
@@ -2299,7 +2312,8 @@ struct SegTracer {
           const int64_t out_sz = m.type(m.out(op, 0)).size();
           if (chosen_sz == out_sz) {
             if (cv.kind == SymTag::KnownData) {
-              if (out_sz >= 0 && out_sz <= kSegMaxDataElems) {
+              if (out_sz >= 0 && out_sz <= kSegMaxDataElems &&
+                  ev.has_value(chosen) && ev.has_value(m.out(op, 0))) {
                 ev.set(m.out(op, 0), ev.value(chosen));
                 set_sym(m.out(op, 0).v, cv);
                 return;
@@ -2311,7 +2325,7 @@ struct SegTracer {
             return;
           }
           if (cv.kind == SymTag::KnownData && chosen_sz == 1 && out_sz >= 0 &&
-              out_sz <= kSegMaxDataElems) {
+              out_sz <= kSegMaxDataElems && ev.has_value(chosen)) {
             const DataVec filled((size_t)out_sz, ev.value(chosen)[0]);
             set_data(m.out(op, 0), filled.data());
             return;
@@ -2412,7 +2426,7 @@ struct SegTracer {
         for (int k = 1; k <= n_idx; ++k) read_whole(m.in(op, k));
         read_whole(val);
         const SymTag bsv = lookup_sym(base);
-        if (bsv.kind == SymTag::KnownData &&
+        if (bsv.kind == SymTag::KnownData && ev.has_value(base) &&
             is_all_nan(ev.value(base), m.type(base).size()) &&
             (op.law & kInsertRun) == 0 &&
             !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1)) {
@@ -2551,9 +2565,16 @@ struct SegTracer {
           for (int k = 0; k < op.n_out; ++k) {
             const ValueId ysrc = m.in(yop, k);
             const SymTag yv = lookup_sym(ysrc);
-            if (yv.kind == SymTag::KnownData)
-              ev.set(m.out(op, k), ev.value(ysrc));
-            set_sym(m.out(op, k).v, yv);
+            if (yv.kind == SymTag::KnownData) {
+              if (ev.has_value(ysrc) && ev.has_value(m.out(op, k))) {
+                ev.set(m.out(op, k), ev.value(ysrc));
+                set_sym(m.out(op, k).v, yv);
+              } else {
+                set_sym(m.out(op, k).v, SymTag{});
+              }
+            } else {
+              set_sym(m.out(op, k).v, yv);
+            }
           }
           return;
         }
@@ -2568,9 +2589,12 @@ struct SegTracer {
             const Op yop = m.op(yid);
             const ValueId ysrc = m.in(yop, 0);
             const SymTag yv = lookup_sym(ysrc);
-            if (yv.kind == SymTag::KnownData)
-              ev.set(m.out(op, 0), ev.value(ysrc));
-            set_sym(m.out(op, 0).v, yv);
+            if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
+              set_data(m.out(op, 0), ev.value(ysrc));
+            else if (yv.kind == SymTag::KnownData)
+              set_sym(m.out(op, 0).v, SymTag{});
+            else
+              set_sym(m.out(op, 0).v, yv);
             return;
           }
           ValueId raw_cv = cv;
@@ -2712,9 +2736,12 @@ struct SegTracer {
                 const Op yop = m.op(yid);
                 const ValueId ysrc = m.in(yop, 0);
                 const SymTag yv = lookup_sym(ysrc);
-                if (yv.kind == SymTag::KnownData)
-                  ev.set(m.out(op, 0), ev.value(ysrc));
-                set_sym(m.out(op, 0).v, yv);
+                if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
+                  set_data(m.out(op, 0), ev.value(ysrc));
+                else if (yv.kind == SymTag::KnownData)
+                  set_sym(m.out(op, 0).v, SymTag{});
+                else
+                  set_sym(m.out(op, 0).v, yv);
                 return;
               }
             }
@@ -2797,6 +2824,7 @@ struct SegTracer {
           const SymTag a = then_y[(size_t)k];
           const SymTag b = else_y[(size_t)k];
           if (a.kind == SymTag::KnownData && b.kind == SymTag::KnownData &&
+              ev.has_value(else_src[(size_t)k]) && ev.has_value(m.out(op, k)) &&
               doubles_bits_equal(then_data[(size_t)k].data(),
                                  ev.value(else_src[(size_t)k]),
                                  then_data[(size_t)k].size())) {
@@ -3171,17 +3199,22 @@ struct SegPlan {
 };
 
 // Collects Stage::Data outer ops reachable from `for_op`'s carried initializers
-// (including values captured by outer region bodies such as initializer For
-// loops) so FoldEvaluator allocates and evaluates every dependency first.
+// (including values captured by outer region bodies) plus only bounded,
+// foldable pure ops inside `for_op` so FoldEvaluator never allocates buffers
+// for symbolic-only or oversized (> kSegMaxDataElems) containers.
 void collect_fold_ops(const Module& m, const StageMap& stage,
                       const std::vector<OpId>& def, OpId for_op,
-                      std::vector<OpId>* out_ops) {
+                      std::vector<OpId>* out_ops,
+                      std::vector<ValueId>* out_extra_vals,
+                      size_t* out_outer_count) {
   std::unordered_set<uint32_t> seen;
-  std::vector<OpId> post;
+  std::vector<OpId> outer_post;
   std::function<void(ValueId, int)> visit = [&](ValueId v, int depth) {
     if (depth > 16 || !v.valid() || v.v >= def.size() || !def[v.v].valid())
       return;
     if (stage.of(v).kind > Stage::Data) return;
+    const int64_t sz = m.type(v).size();
+    if (sz < 0 || sz > kSegMaxDataElems) return;
     const OpId oid = def[v.v];
     if (!seen.insert(oid.v).second) return;
     const Op op = m.op(oid);
@@ -3193,12 +3226,49 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
         for (ValueId cv : caps) visit(cv, depth + 1);
       }
     }
-    post.push_back(oid);
+    outer_post.push_back(oid);
   };
   const Op fop = m.op(for_op);
-  for (int k = 0; k < fop.n_out; ++k) visit(m.in(fop, 2 + k), 0);
-  *out_ops = std::move(post);
-  out_ops->push_back(for_op);
+  for (int k = 0; k < fop.n_out; ++k) {
+    const ValueId iv = m.in(fop, 2 + k);
+    if (m.type(iv).size() <= kSegMaxDataSlotLen) visit(iv, 0);
+  }
+  *out_outer_count = outer_post.size();
+  *out_ops = std::move(outer_post);
+
+  auto small_val = [&](ValueId v) {
+    const int64_t sz = m.type(v).size();
+    return sz >= 0 && sz <= kSegMaxDataElems;
+  };
+  auto slot_val = [&](ValueId v) {
+    const int64_t sz = m.type(v).size();
+    return sz >= 0 && sz <= kSegMaxDataSlotLen;
+  };
+  std::function<void(RegionId)> walk_body = [&](RegionId r) {
+    const Region& reg = m.region(r);
+    for (size_t ai = 0; ai < reg.args.size(); ++ai) {
+      if (slot_val(reg.args[ai])) out_extra_vals->push_back(reg.args[ai]);
+    }
+    for (OpId oi : reg.ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.n_regions > 0) {
+        for (int k = 0; k < op.n_out; ++k) {
+          if (slot_val(m.out(op, k))) out_extra_vals->push_back(m.out(op, k));
+        }
+        for (int rk = 0; rk < op.n_regions; ++rk) walk_body(op.region_id(rk));
+        continue;
+      }
+      if (!is_fold_pure_op(op)) continue;
+      bool bounded = true;
+      for (int k = 0; k < op.n_in && bounded; ++k)
+        bounded = small_val(m.in(op, k));
+      for (int k = 0; k < op.n_out && bounded; ++k)
+        bounded = small_val(m.out(op, k));
+      if (bounded && seen.insert(oi.v).second) out_ops->push_back(oi);
+    }
+  };
+  walk_body(fop.region_id(0));
 }
 
 bool region_is_fold_pure(const Module& m, RegionId r) {
@@ -3297,19 +3367,21 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     }
   }
 
-  // Construct FoldEvaluator ONCE for this loop and evaluate outer Stage::Data
-  // initializers (respecting kForReverse and a bounded op budget).
+  // Construct FoldEvaluator ONCE for this loop using only bounded foldable ops
+  // so symbolic-only / oversized containers allocate zero folding storage.
   std::vector<OpId> fold_ops;
-  collect_fold_ops(m, stage, def, for_op, &fold_ops);
+  std::vector<ValueId> fold_extra_vals;
+  size_t outer_fold_count = 0;
+  collect_fold_ops(m, stage, def, for_op, &fold_ops, &fold_extra_vals,
+                   &outer_fold_count);
   const double* data_ptr = m.data_pool.empty() ? nullptr : m.data_pool.data();
-  FoldEvaluator ev(m, data_ptr, fold_ops);
+  FoldEvaluator ev(m, data_ptr, fold_ops, nullptr, &fold_extra_vals);
 
-  // Evaluate outer data ops in topological order (all except the trailing
-  // for_op itself).
+  // Evaluate outer data ops in topological order.
   {
     std::unordered_map<uint32_t, uint8_t> outer_ok;
     int64_t outer_budget = kSegMaxInnerForTrips * 64;
-    for (size_t i = 0; i + 1 < fold_ops.size(); ++i) {
+    for (size_t i = 0; i < outer_fold_count; ++i) {
       const OpId oid = fold_ops[i];
       const Op o = m.op(oid);
       if (o.kind == OpKind::Const || o.kind == OpKind::Arg) {
