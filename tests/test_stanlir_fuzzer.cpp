@@ -43,6 +43,7 @@
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -62,6 +63,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -69,10 +71,7 @@
 using namespace stanli;
 using namespace stanli::ir;
 
-// Declared in stanlir_passes.cpp; run_model_passes calls it last.
-namespace stanli::ir {
-int pass_gather_kernels(Module& m, uint32_t fn_idx);
-}  // namespace stanli::ir
+// Includes <string_view> via standard headers above.
 
 namespace {
 
@@ -247,72 +246,68 @@ struct FuzzStats {
 };
 
 // ---------------------------------------------------------------------------
-// Optimization pipeline mirroring run_model_passes (stanlir_lower_mir.cpp)
+// Optimization pipeline delegating directly to production run_model_pipeline.
+
+int64_t count_ops_kind(const Module& m, uint32_t fn, OpKind kind) {
+  int64_t total = 0;
+  std::vector<RegionId> stack{m.functions[fn].body};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == kind) ++total;
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+    }
+  }
+  return total;
+}
 
 void run_full_optimization_pipeline(Module& m, uint32_t fn, FuzzStats& stats,
                                     bool verbose) {
-  PassOptions opt;
-  int64_t hoist_table_bytes = 0;
-  int64_t hoist_eval_ops = 0;
-
-  pass_loop_data_tables(m, fn, opt);
-  if (pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                    &hoist_eval_ops) > 0) {
-    pass_loop_data_tables(m, fn, opt);
-  }
-  pass_reroll_densities(m, fn);
-  run_stanlir_passes(m, fn, opt);
-
-  const int n_fold1 =
-      pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops);
-  stats.target_terms_folded += n_fold1;
-  pass_sum_density_runs(m, fn);
-  pass_fuse_run_dots(m, fn, true);
-
-  const int n_inlined = pass_inline_stdlib_densities(m, fn, opt);
-  stats.stdlib_inlined += n_inlined;
-  int n_part = 0;
-  if (n_inlined > 0) {
-    pass_loop_data_hoist_and_spec(m, fn, opt, nullptr, &hoist_table_bytes,
-                                  &hoist_eval_ops);
-    pass_const_fold_and_licm(m, fn, opt);
-    pass_dce_and_cleanup(m, fn);
-    n_part = pass_partition_data_select_loops(m, fn, opt);
-    stats.loops_partitioned += n_part;
-    if (n_part > 0) {
-      pass_cse(m, fn, opt);
-      pass_dce_and_cleanup(m, fn);
+  int64_t prev_for = 0;
+  int64_t prev_call = 0;
+  int n_inlined = 0, n_part = 0, n_fused = 0, n_fold = 0;
+  int n_hoist = 0, n_pow = 0, n_gather = 0;
+  ModelPasses passes;
+  passes.after_stage = [&](const char* name, const Module& mod, uint32_t fidx) {
+    const std::string_view stage(name);
+    const int64_t cur_for = count_ops_kind(mod, fidx, OpKind::For);
+    const int64_t cur_call = count_ops_kind(mod, fidx, OpKind::CallKernel);
+    if (stage == "inline_stdlib_densities") {
+      if (cur_for > prev_for || cur_call < prev_call) ++n_inlined;
+    } else if (stage == "partition_data_select_loops") {
+      ++n_part;
+    } else if (stage == "fuse_elementwise_into_loops") {
+      ++n_fused;
+    } else if (stage == "fold_loop_target_terms" ||
+               stage == "fold_loop_target_terms_post_stdlib") {
+      ++n_fold;
+    } else if (stage == "hoist_unary_past_gather") {
+      ++n_hoist;
+    } else if (stage == "lower_pow_int") {
+      ++n_pow;
+    } else if (stage == "gather_kernels") {
+      if (cur_call > prev_call) ++n_gather;
     }
-  }
-  const int n_fused = pass_fuse_elementwise_into_loops(m, fn, opt);
+    prev_for = cur_for;
+    prev_call = cur_call;
+  };
+  run_model_pipeline(m, fn, passes, /*forward_only=*/false,
+                     /*outline_parfor=*/true);
+  stats.stdlib_inlined += n_inlined;
+  stats.loops_partitioned += n_part;
   stats.loops_fused += n_fused;
-  if (n_fused > 0) {
-    pass_const_fold_and_licm(m, fn, opt);
-    pass_cse(m, fn, opt);
-    pass_dce_and_cleanup(m, fn);
-  }
-  if (n_inlined > 0 || n_fused > 0) {
-    const int n_fold2 =
-        pass_fold_loop_target_terms(m, fn, opt, nullptr, &hoist_eval_ops);
-    stats.target_terms_folded += n_fold2;
-    if (n_fold2 > 0) pass_dce_and_cleanup(m, fn);
-  }
-  if (pass_guard_inv_target_loops(m, fn) > 0) {
-    pass_dce_and_cleanup(m, fn);
-  }
-  const int n_hoist = pass_hoist_unary_past_gather(m, fn);
+  stats.target_terms_folded += n_fold;
   stats.unary_hoisted += n_hoist;
-  const int n_pow = pass_lower_pow_int(m, fn);
   stats.pow_int_lowered += n_pow;
-  if (n_pow > 0) pass_dce_and_cleanup(m, fn);
-  const int n_gather = pass_gather_kernels(m, fn);
   stats.gather_kernels += n_gather;
 
   if (verbose) {
     std::printf(
         "  passes: inlined=%d part=%d fused=%d fold=%d hoist=%d pow=%d "
         "gather=%d\n",
-        n_inlined, n_part, n_fused, n_fold1, n_hoist, n_pow, n_gather);
+        n_inlined, n_part, n_fused, n_fold, n_hoist, n_pow, n_gather);
   }
 }
 
