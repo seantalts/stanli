@@ -383,12 +383,16 @@ export function createRuntime(opts) {
         const modelId = slot.model.id;
         slot.inFlightModel = { id: modelId, mir: key.mir,
                                dataJson: key.dataJson, seed: key.seed };
+        if (o.modelState && o.modelState.disposed)
+          slot.pendingReleaseId = modelId;
         // Cache hit: omit mir and dataJson to avoid cross-thread cloning.
         return { ...msg, modelId };
       }
       const modelId = nextModelId++;
       slot.inFlightModel = { id: modelId, mir: key.mir,
                              dataJson: key.dataJson, seed: key.seed };
+      if (o.modelState && o.modelState.disposed)
+        slot.pendingReleaseId = modelId;
       return { ...msg, modelId, mir: key.mir, dataJson: key.dataJson };
     },
     onReply(slot, msg, m, o) {
@@ -400,7 +404,9 @@ export function createRuntime(opts) {
         if (inflight && slot.pendingReleaseId === inflight.id)
           slot.pendingReleaseId = null;
       } else if (inflight) {
-        if (slot.pendingReleaseId === inflight.id) {
+        if (slot.pendingReleaseId === inflight.id ||
+            (o.modelState && o.modelState.disposed)) {
+          slot.pendingReleaseId = inflight.id;
           slot.model = null;
         } else {
           slot.model = {
@@ -564,25 +570,25 @@ export function createRuntime(opts) {
   }
 
   function makeModel(mir, dataJson, seed) {
-    let modelDisposed = false;
+    const modelState = { disposed: false };
     const defaultSeedU32 = seed >>> 0;
     const ownedSeeds = new Set([defaultSeedU32]);
     return {
       get mir() { return mir; },
       get dataJson() { return dataJson; },
       get seed() { return seed; },
-      get disposed() { return modelDisposed; },
+      get disposed() { return modelState.disposed; },
       sample(sampleOpts) {
-        if (modelDisposed)
+        if (modelState.disposed)
           throw new Error("stanli: the model was disposed");
         const s = sampleOpts || {};
         const runSeed = s.seed == null ? seed : s.seed;
         ownedSeeds.add(runSeed >>> 0);
-        return runOnPool(mir, dataJson, runSeed, s, 0);
+        return runOnPool(mir, dataJson, runSeed, { ...s, modelState }, 0);
       },
       dispose() {
-        if (modelDisposed) return;
-        modelDisposed = true;
+        if (modelState.disposed) return;
+        modelState.disposed = true;
         releaseMatchingModels((m) =>
           m.mir === mir && m.dataJson === dataJson &&
           (m.seed === null || ownedSeeds.has(m.seed)));

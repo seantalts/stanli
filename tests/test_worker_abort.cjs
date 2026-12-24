@@ -942,6 +942,58 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     dispose();
   }
 
+  // model.dispose() called immediately after model.sample() (same tick, before
+  // prepareMsg runs) or while queued behind another run still releases the
+  // model on completion and prevents reuse.
+  {
+    const beforeLog = postLog.length;
+    const model = await prepare({ mir: "keep-pending", data: { N: 1 },
+                                  seed: 1 });
+    const p = model.sample({ samples: 0 });
+    model.dispose();
+    await p;
+    const msgs = postLog.slice(beforeLog);
+    const run = msgs.find((e) => e.msg.cmd === "run");
+    const rel = msgs.find((e) => e.msg.cmd === "releaseModel");
+    assert.ok(run && rel, "pending disposed sample must emit releaseModel");
+    assert.equal(rel.msg.modelId, run.msg.modelId);
+    const beforeNext = postLog.length;
+    await sample({ mir: "keep-pending", data: { N: 1 }, seed: 1 });
+    const nextRun = postLog.slice(beforeNext).find((e) => e.msg.cmd === "run");
+    assert.equal(nextRun.msg.mir, "keep-pending",
+                 "subsequent request must not reuse disposed model");
+    assert.notEqual(nextRun.msg.modelId, run.msg.modelId);
+    dispose();
+  }
+  {
+    configure({ maxWorkers: 1 });
+    const blocker = sample({ mir: "m", seed: 98 });
+    await tick();
+    const w = holder(98);
+    assert.ok(w);
+    const model = await prepare({ mir: "keep-queued", data: { N: 1 },
+                                  seed: 1 });
+    const beforeLog = postLog.length;
+    const queued = model.sample({ samples: 0 });
+    model.dispose();
+    w.reply();
+    await blocker;
+    await queued;
+    const msgs = postLog.slice(beforeLog);
+    const run = msgs.find((e) => e.msg.cmd === "run");
+    const rel = msgs.find((e) => e.msg.cmd === "releaseModel");
+    assert.ok(run && rel, "queued disposed sample must emit releaseModel");
+    assert.equal(rel.msg.modelId, run.msg.modelId);
+    const beforeNext = postLog.length;
+    await sample({ mir: "keep-queued", data: { N: 1 }, seed: 1 });
+    const nextRun = postLog.slice(beforeNext).find((e) => e.msg.cmd === "run");
+    assert.equal(nextRun.msg.mir, "keep-queued",
+                 "subsequent request must not reuse disposed queued model");
+    assert.notEqual(nextRun.msg.modelId, run.msg.modelId);
+    configure({ maxWorkers: null });
+    dispose();
+  }
+
   // modelOnly defaults to true and propagates explicit false on compile;
   // run messages carry pure MIR only.
   {
