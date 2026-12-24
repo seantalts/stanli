@@ -2219,10 +2219,15 @@ bool checks_domain(const Module& m, const Op& op) {
 bool domain_proved_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                       OpId hoist_root = {}, OpId hoist_to = {}) {
   if (is_lchoose_kernel(m, op)) {
-    // Stan Math's binomial_coefficient_log(n, k) is safe whenever
-    // n >= 0, k >= 0, and k <= n (for non-NaN elements; NaN returns NaN).
+    // Stan Math's binomial_coefficient_log(n, k) is safe whenever n and k are
+    // finite with n >= 0, k >= 0, and k <= n (n = k = +inf yields NaN in
+    // n - k + 1 and throws; NaN inputs return NaN without throwing).
     const ValueId n = m.in(op, 0), k = m.in(op, 1);
-    return prove_bound_at(m, I, at, n, true, 0.0, false, 0, hoist_root,
+    return prove_at(m, I, at, n, Goal::of(ValProp::Finite), 0, hoist_root,
+                    hoist_to) &&
+           prove_at(m, I, at, k, Goal::of(ValProp::Finite), 0, hoist_root,
+                    hoist_to) &&
+           prove_bound_at(m, I, at, n, true, 0.0, false, 0, hoist_root,
                           hoist_to) &&
            prove_bound_at(m, I, at, k, true, 0.0, false, 0, hoist_root,
                           hoist_to) &&

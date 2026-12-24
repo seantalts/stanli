@@ -18622,6 +18622,42 @@ model { y ~ gd(N, mu); }
                     std::to_string(n_reject) + ")",
                 n_reject == 0);
   }
+  // Guarded user-defined @vectorize lchoose with N = y = +inf must NOT drop
+  // OP_LCHOOSE: n - k + 1 is NaN and binomial_coefficient_log throws.
+  {
+    const char* const inf_udf = R"(
+functions {
+  @vectorize real gd_lpdf(real y, real N, real mu) {
+    if (N < 0 || y < 0 || y > N) reject("out of domain");
+    return -square(mu) + lchoose(N, y);
+  }
+}
+transformed data {
+  vector[4] N = rep_vector(positive_infinity(), 4);
+  vector[4] y = N;
+}
+parameters { real mu; }
+model { y ~ gd(N, mu); }
+)";
+    const StancResult sr =
+        embedded_stanc_compile(inf_udf, "udf_lchoose_inf.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_inf: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 0.2;
+    double g = 0.0;
+    bool threw_domain = false;
+    try {
+      (void)ex.gradient(&g);
+    } catch (const std::domain_error& e) {
+      threw_domain = std::string(e.what()).find("binomial_coefficient_log") !=
+                     std::string::npos;
+    }
+    expect_true(
+        "udf_lchoose_inf: preserves binomial_coefficient_log domain check on "
+        "+inf",
+        threw_domain);
+  }
   // Unchecked user-defined @vectorize densities must preserve domain checks
   // on lchoose even under propto=true (y ~ d(mu)).
   {
