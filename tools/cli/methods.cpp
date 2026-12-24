@@ -39,8 +39,6 @@ class Model {
     m_ = stanli_model_new_with_opts(mir.c_str(), data.c_str(), &opts, err,
                                     sizeof err);
     if (!m_) throw std::runtime_error(err);
-    const char* warnings = stanli_warnings(m_);
-    if (warnings && *warnings) std::fprintf(stderr, "%s\n", warnings);
   }
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
@@ -59,7 +57,8 @@ class Model {
   std::vector<double> unconstrain(const std::string& json) const {
     std::vector<double> q((size_t)n_params());
     char err[kErrLen] = {0};
-    if (stanli_unconstrain_inits(m_, json.c_str(), q.data(), err, sizeof err))
+    if (stanli_unconstrain_inits(m_, json.c_str(), nullptr, 0, q.data(),
+                                 (size_t)n_params(), err, sizeof err))
       throw std::runtime_error(err);
     return q;
   }
@@ -287,8 +286,11 @@ int run_fixed_param(const Invocation& inv) {
   std::vector<double> values((size_t)(o.chains * n_draws) * names.size());
   std::vector<double> seconds((size_t)o.chains);
   LogTarget log{inv.to_file() ? stdout : stderr};
-  check(stanli_fixed_param(model.get(), &o, values.data(), seconds.data(),
-                           &LogTarget::log, &log, nullptr, nullptr, nullptr,
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = &LogTarget::log;
+  cb.log_user = &log;
+  check(stanli_fixed_param(model.get(), &o, values.data(), seconds.data(), &cb,
                            err, sizeof err),
         err);
   const bool stats = inv.to_file() || inv.sampler_stats;
@@ -359,7 +361,7 @@ int run_optimize(const Invocation& inv) {
   char err[kErrLen] = {0};
   const auto start = std::chrono::steady_clock::now();
   const int rc = stanli_optimize(model.get(), &o, q.data(), values.data(), &lp,
-                                 err, sizeof err);
+                                 nullptr, err, sizeof err);
   const double elapsed = seconds_since(start);
   out.header({"lp__"}, names);
   out.row(0, {lp}, values.data(), (int64_t)values.size());
@@ -409,10 +411,13 @@ int run_variational(const Invocation& inv) {
   std::vector<double> mean((size_t)w), values((size_t)(n * w)), lp((size_t)n),
       lp_approx((size_t)n);
   VariationalLog log{{inv.to_file() ? stdout : stderr}, ""};
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = &VariationalLog::log;
+  cb.log_user = &log;
   const auto start = std::chrono::steady_clock::now();
   check(stanli_variational(model.get(), &o, mean.data(), values.data(),
-                           lp.data(), lp_approx.data(), &VariationalLog::log,
-                           &log, nullptr, nullptr, nullptr, err, sizeof err),
+                           lp.data(), lp_approx.data(), &cb, err, sizeof err),
         err);
   const double elapsed = seconds_since(start);
   // CmdStan's layout: the adapted step size when adaptation ran (CmdStanPy
@@ -472,10 +477,14 @@ int run_pathfinder(const Invocation& inv) {
       lp_approx((size_t)max), path((size_t)max);
   int64_t n = 0;
   LogTarget log{inv.to_file() ? stdout : stderr};
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = &LogTarget::log;
+  cb.log_user = &log;
   const auto start = std::chrono::steady_clock::now();
   check(stanli_pathfinder(model.get(), &o, values.data(), lp.data(),
-                          lp_approx.data(), path.data(), &n, &LogTarget::log,
-                          &log, nullptr, nullptr, nullptr, err, sizeof err),
+                          lp_approx.data(), path.data(), &n, &cb, err,
+                          sizeof err),
         err);
   const double elapsed = seconds_since(start);
   out.header({"lp_approx__", "lp__", "path__"}, names);
@@ -506,7 +515,7 @@ std::vector<double> laplace_mode(const Invocation& inv, const Model& model,
     std::vector<double> q((size_t)model.n_params());
     double lp = 0;
     char err[kErrLen] = {0};
-    check(stanli_optimize(model.get(), &o, q.data(), nullptr, &lp, err,
+    check(stanli_optimize(model.get(), &o, q.data(), nullptr, &lp, nullptr, err,
                           sizeof err),
           err);
     return q;
@@ -550,11 +559,15 @@ int run_laplace(const Invocation& inv) {
   std::vector<double> values((size_t)(n * w)), lp((size_t)n),
       lp_approx((size_t)n);
   LogTarget log{inv.to_file() ? stdout : stderr};
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = &LogTarget::log;
+  cb.log_user = &log;
   const auto start = std::chrono::steady_clock::now();
-  check(stanli_laplace_sample(model.get(), &o, mode.data(), values.data(),
-                              lp.data(), lp_approx.data(), &LogTarget::log,
-                              &log, nullptr, nullptr, nullptr, err, sizeof err),
-        err);
+  check(
+      stanli_laplace_sample(model.get(), &o, mode.data(), values.data(),
+                            lp.data(), lp_approx.data(), &cb, err, sizeof err),
+      err);
   const double elapsed = seconds_since(start);
   out.header({"log_p__", "log_q__"}, names);
   for (int64_t i = 0; i < n; ++i)
@@ -595,7 +608,7 @@ int run_generate_quantities(const Invocation& inv) {
   for (int c = 0; c < n_chains; ++c) {
     const CsvDraws& csv = inputs[(size_t)c];
     const auto start = std::chrono::steady_clock::now();
-    stanli_wa_seed_chain(m, seed, (uint32_t)(id + c));
+    stanli_wa_seed(m, seed, (uint32_t)(id + c));
     int64_t rejected = 0;
     for (int64_t i = csv.n_warmup; i < csv.n_rows(); ++i) {
       const auto q = model.unconstrain(model.parameters_json(csv, i));

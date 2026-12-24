@@ -360,6 +360,7 @@ std::shared_ptr<const FunctionPlan> compile_function(
 struct stanli_function {
   // Select diagnostics at handle construction, not inside the repeated call.
   bool report_execution = stanli::execution_reporting_enabled();
+  bool has_print = false;
   std::shared_ptr<const stanli::mir::Program> program;
   std::string requested_name;
   // Built once, then read-only. The immutable Program owns every pointed-to
@@ -551,6 +552,69 @@ std::vector<stanli::DataMap::Entry> run_function(
   }
   return results;
 }
+bool expr_has_print(const stanli::mir::Expr& e,
+                    const std::vector<stanli::mir::FunDef>& fun_defs,
+                    std::set<const stanli::mir::FunDef*>* seen);
+
+bool stmt_has_print(const stanli::mir::Stmt& s,
+                    const std::vector<stanli::mir::FunDef>& fun_defs,
+                    std::set<const stanli::mir::FunDef*>* seen) {
+  if (s.kind == stanli::mir::Stmt::NRFunApp && s.fn_name == "FnPrint")
+    return true;
+  bool found = false;
+  stanli::mir::for_each_expr(s, [&](const stanli::mir::Expr& e) {
+    if (!found) found = expr_has_print(e, fun_defs, seen);
+  });
+  if (found) return true;
+  if (s.kind == stanli::mir::Stmt::NRFunApp &&
+      s.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
+    const std::string key = stanli::mir::function_key(s.fn_name, s.fn_overload);
+    for (const auto& f : fun_defs) {
+      if ((key.empty()
+               ? f.name == s.fn_name
+               : stanli::mir::function_key(f) == key || f.name == s.fn_name) &&
+          seen->insert(&f).second) {
+        for (const auto& st : f.body)
+          if (stmt_has_print(st, fun_defs, seen)) return true;
+      }
+    }
+  }
+  for (const auto& child : s.body)
+    if (stmt_has_print(child, fun_defs, seen)) return true;
+  return false;
+}
+
+bool expr_has_print(const stanli::mir::Expr& e,
+                    const std::vector<stanli::mir::FunDef>& fun_defs,
+                    std::set<const stanli::mir::FunDef*>* seen) {
+  if (e.kind == stanli::mir::Expr::FunApp &&
+      e.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
+    const std::string key = stanli::mir::function_key(e);
+    for (const auto& f : fun_defs) {
+      if ((stanli::mir::function_key(f) == key || f.name == e.name) &&
+          seen->insert(&f).second) {
+        for (const auto& st : f.body)
+          if (stmt_has_print(st, fun_defs, seen)) return true;
+      }
+    }
+  }
+  for (const auto& a : e.args)
+    if (expr_has_print(a, fun_defs, seen)) return true;
+  return false;
+}
+
+bool function_candidates_have_print(
+    const std::vector<const stanli::mir::FunDef*>& candidates,
+    const std::vector<stanli::mir::FunDef>& fun_defs) {
+  std::set<const stanli::mir::FunDef*> seen;
+  for (const auto* f : candidates) {
+    if (!seen.insert(f).second) continue;
+    for (const auto& st : f->body)
+      if (stmt_has_print(st, fun_defs, &seen)) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 extern "C" {
@@ -574,6 +638,8 @@ stanli_function* stanli_function_new_from_mir(const char* mir_text,
     if (out->candidates.empty())
       throw std::runtime_error("Stan function not found: " +
                                std::string(function_name));
+    out->has_print =
+        function_candidates_have_print(out->candidates, out->program->fun_defs);
     return out.release();
   } catch (const std::exception& e) {
     put_err(err, err_len, e.what());
@@ -589,11 +655,27 @@ stanli_function* stanli_function_new_from_stan(const char* stan_code,
     return nullptr;
   }
 #if STANLI_FUNCTION_HAS_CAPI
-  char* mir = stanli_stan_to_mir_with_opts(stan_code, nullptr, 0, err, err_len);
-  if (mir == nullptr) return nullptr;
+  stanli_compilation* comp =
+      stanli_compile_stan(stan_code, nullptr, nullptr, 0, 0);
+  if (comp == nullptr) {
+    put_err(err, err_len, "out of memory");
+    return nullptr;
+  }
+  const int64_t n_msg = stanli_compilation_n_messages(comp);
+  for (int64_t i = 0; i < n_msg; ++i) {
+    if (const char* msg = stanli_compilation_message(comp, i))
+      stanli::emit_diagnostic(msg);
+  }
+  const char* mir = stanli_compilation_mir(comp);
+  if (mir == nullptr) {
+    const char* ce = stanli_compilation_error(comp);
+    put_err(err, err_len, ce != nullptr ? ce : "compilation failed");
+    stanli_compilation_free(comp);
+    return nullptr;
+  }
   stanli_function* out =
       stanli_function_new_from_mir(mir, function_name, err, err_len);
-  stanli_string_free(mir);
+  stanli_compilation_free(comp);
   return out;
 #else
   put_err(err, err_len,
@@ -608,6 +690,10 @@ void stanli_function_free(stanli_function* function) { delete function; }
 void stanli_function_set_execution_report(stanli_function* function,
                                           int enabled) {
   if (function != nullptr) function->report_execution = enabled != 0;
+}
+
+int stanli_function_has_print(const stanli_function* function) {
+  return function != nullptr && function->has_print ? 1 : 0;
 }
 
 int stanli_function_call(const stanli_function* function,

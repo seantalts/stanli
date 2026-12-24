@@ -192,14 +192,8 @@ async function main(o) {
     m = M._stanli_model_new_with_opts(mirPtr, dataPtr, 0, errPtr, errLen);
     if (!m) return compileFailed("model", M.UTF8ToString(errPtr));
 
-    const note = M.UTF8ToString(M._stanli_warnings(m));
-    if (note) console.error(note);
-    const fallbacks = [];
-    for (let i = 0; i < Number(M._stanli_n_interpreter_fallbacks(m)); ++i)
-      fallbacks.push(
-          M.UTF8ToString(M._stanli_interpreter_fallback(m, BigInt(i))));
     const nWa = Number(M._stanli_wa_n_columns(m));
-    status({ record: "compile", ok: true, interpreter_fallbacks: fallbacks,
+    status({ record: "compile", ok: true, interpreter_fallbacks: [],
              write_array: nWa > 0
                  ? { section: "graph", columns: nWa, truncated: null }
                  : { section: "none" } });
@@ -231,8 +225,8 @@ async function main(o) {
     // stdout only when --status-json is not given).
     const evalAt = (point) => {
       for (let i = 0; i < n; ++i) M.HEAPF64[qPtr / 8 + i] = evalPoint(i, point);
-      if (M._stanli_grad_err(m, qPtr, lpPtr, gradPtr, evalErrPtr,
-                             errLen) !== 0) {
+      if (M._stanli_grad(m, qPtr, 1, lpPtr, gradPtr, evalErrPtr,
+                         errLen) !== 0) {
         const message = M.UTF8ToString(evalErrPtr);
         if (!o.statusPath) console.log("EVAL_FAIL " + oneLine(message));
         status({ record: "point", point, ok: false, error: "runtime_error",
@@ -261,7 +255,7 @@ async function main(o) {
       if (nWa > 0 && o.waValues) {
         // The same seed at every point, so a point of a --points run draws
         // what a --point run of its own draws.
-        M._stanli_wa_seed(m, 1234);
+        M._stanli_wa_seed(m, 1234, 0);
         if (M._stanli_wa_row(m, qPtr, waPtr) !== 0) {
           record.write_array = { ok: false, error: "runtime_error",
                                  message: "wa_row failed" };

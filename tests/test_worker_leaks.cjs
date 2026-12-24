@@ -76,25 +76,44 @@ function makeMockWasm(overrides = {}) {
   };
 
   const layouts = [
-    ["stanli_model_opts", "seed", 0, 4, 24],
-    ["stanli_model_opts", "threads_per_chain", 4, 4, 24],
-    ["stanli_model_opts", "allow_interpreter", 8, 4, 24],
+    ["stanli_model_opts", "struct_size", 0, 4, 24],
+    ["stanli_model_opts", "seed", 4, 4, 24],
+    ["stanli_model_opts", "threads_per_chain", 8, 4, 24],
     ["stanli_model_opts", "execution_report", 12, 4, 24],
     ["stanli_model_opts", "parallel_write_array", 16, 4, 24],
     ["stanli_model_opts", "parallel_blas", 20, 4, 24],
-    ["stanli_sample_opts", "seed", 0, 4, 40],
-    ["stanli_sample_opts", "chains", 4, 4, 40],
-    ["stanli_sample_opts", "chain_id", 8, 4, 40],
-    ["stanli_sample_opts", "warmup", 12, 4, 40],
-    ["stanli_sample_opts", "samples", 16, 4, 40],
-    ["stanli_sample_opts", "inits", 20, 4, 40],
-    ["stanli_sample_opts", "delta", 24, 8, 40],
-    ["stanli_sample_opts", "max_depth", 32, 4, 40],
-    ["stanli_metric_opts", "adapt_engaged", 0, 4, 16],
-    ["stanli_pathfinder_init_opts", "num_iterations", 0, 4, 24],
-    ["stanli_pathfinder_init_opts", "num_elbo_draws", 4, 4, 24],
-    ["stanli_pathfinder_init_opts", "history_size", 8, 4, 24],
+    ["stanli_sample_opts", "struct_size", 0, 4, 48],
+    ["stanli_sample_opts", "seed", 4, 4, 48],
+    ["stanli_sample_opts", "chains", 8, 4, 48],
+    ["stanli_sample_opts", "chain_id", 12, 4, 48],
+    ["stanli_sample_opts", "warmup", 16, 4, 48],
+    ["stanli_sample_opts", "samples", 20, 4, 48],
+    ["stanli_sample_opts", "inits", 24, 4, 48],
+    ["stanli_sample_opts", "delta", 32, 8, 48],
+    ["stanli_sample_opts", "max_depth", 40, 4, 48],
+    ["stanli_sample_opts", "refresh", 44, 4, 48],
+    ["stanli_metric_opts", "struct_size", 0, 4, 16],
+    ["stanli_metric_opts", "adapt_engaged", 4, 4, 16],
+    ["stanli_pathfinder_init_opts", "struct_size", 0, 4, 24],
+    ["stanli_pathfinder_init_opts", "num_iterations", 4, 4, 24],
+    ["stanli_pathfinder_init_opts", "num_elbo_draws", 8, 4, 24],
+    ["stanli_pathfinder_init_opts", "history_size", 12, 4, 24],
     ["stanli_pathfinder_init_opts", "init_radius", 16, 8, 24],
+    ["stanli_walnuts_opts", "struct_size", 0, 4, 40],
+    ["stanli_walnuts_opts", "seed", 4, 4, 40],
+    ["stanli_walnuts_opts", "chain_id", 8, 4, 40],
+    ["stanli_walnuts_opts", "warmup", 12, 4, 40],
+    ["stanli_walnuts_opts", "samples", 16, 4, 40],
+    ["stanli_walnuts_opts", "max_error", 24, 8, 40],
+    ["stanli_walnuts_opts", "init_radius", 32, 8, 40],
+    ["stanli_run_callbacks", "struct_size", 0, 4, 32],
+    ["stanli_run_callbacks", "poll", 4, 4, 32],
+    ["stanli_run_callbacks", "progress", 8, 4, 32],
+    ["stanli_run_callbacks", "log", 12, 4, 32],
+    ["stanli_run_callbacks", "draw", 16, 4, 32],
+    ["stanli_run_callbacks", "step", 20, 4, 32],
+    ["stanli_run_callbacks", "path", 24, 4, 32],
+    ["stanli_run_callbacks", "interrupted", 28, 4, 32],
   ];
   // Static layout table in low memory (not tracked in liveAllocs).
   const allocStatic = (bytes) => {
@@ -148,9 +167,10 @@ function makeMockWasm(overrides = {}) {
     _stanli_n_field_layouts: () => BigInt(layouts.length),
     _stanli_model_opts_init: (ptr) => {
       new Uint32Array(buf, ptr, 6).fill(0);  // 24 bytes
+      new Uint32Array(buf, ptr, 1)[0] = 24;
     },
     _stanli_model_new_with_opts: (_mir, _data, optsPtr, errPtr, errLen) => {
-      lastModelOptsSeed = new Uint32Array(buf, optsPtr, 1)[0];
+      lastModelOptsSeed = new Uint32Array(buf, optsPtr + 4, 1)[0];
       // The worker frees the model it keeps before it builds another.
       assert.equal(liveModels.size, 0, "a second model was built while " +
                    "another was alive");
@@ -168,11 +188,6 @@ function makeMockWasm(overrides = {}) {
       liveModels.delete(id);
     },
     _stanli_transformed_data_rng: () => overrides.tdRng ? 1 : 0,
-    _stanli_warnings: () => {
-      const ptr = 8;
-      u8[ptr] = 0;
-      return ptr;
-    },
     _stanli_n_unconstrained: () => 2n,
     _stanli_n_constrained: () => 2n,
     _stanli_wa_n_columns: () => overrides.useWa ? 2n : 0n,
@@ -191,27 +206,28 @@ function makeMockWasm(overrides = {}) {
       f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 20;
       return 0;
     },
-    _stanli_wa_seed_chain: (_m, _seed, chainId) => {
-      sawChain("wa_seed_chain", chainId);
+    _stanli_run_callbacks_init: (ptr) => {
+      new Uint8Array(buf, ptr, 32).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 32;
     },
-    _stanli_wa_row: (_m, inPtr, outPtr) => {
-      if (overrides.failWaRow) return -1;
-      if (!inPtr || !outPtr) return 1;
-      f64[outPtr / 8] = f64[inPtr / 8] + 100;
-      f64[outPtr / 8 + 1] = f64[inPtr / 8 + 1] + 200;
-      return 0;
+    _stanli_walnuts_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 40).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 40;
+      new Float64Array(buf, ptr + 32, 1)[0] = 2.0;
     },
     // As in capi.cpp: the worker asks for no draws, no stats, and no init,
-    // and writes output rows into valuesPtr BEFORE firing the draw callback.
-    _stanli_sample_walnuts_values_with_poll: (_m, _seed, chainId, warmup,
-                                              samples, _me, initRadius,
-                                              initPtr, drawsPtr, statsPtr,
-                                              valuesPtr, cbPtr, _u, pollPtr,
-                                              _pu, interruptedPtr, errPtr,
-                                              errLen) => {
+    // and writes output rows into valuesPtr BEFORE firing the step callback.
+    _stanli_sample_walnuts: (_m, wOptsPtr, drawsPtr, statsPtr, valuesPtr,
+                             runCbPtr, errPtr, errLen) => {
+      const chainId = new Int32Array(buf, wOptsPtr + 8, 1)[0];
+      const warmup = new Int32Array(buf, wOptsPtr + 12, 1)[0];
+      const samples = new Int32Array(buf, wOptsPtr + 16, 1)[0];
+      const initRadius = new Float64Array(buf, wOptsPtr + 32, 1)[0];
+      const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 20, 1)[0] : 0;
+      const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;
+      const interruptedPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 28, 1)[0] : 0;
       sawChain("walnuts", chainId);
       assert.equal(initRadius, 2);
-      assert.equal(initPtr, 0);
       assert.equal(drawsPtr, 0);
       assert.equal(statsPtr, 0);
       if (overrides.failWalnuts) {
@@ -257,9 +273,12 @@ function makeMockWasm(overrides = {}) {
     },
     // As in capi.cpp: null draws, lp, lp_approx, values, summary are optional,
     // and C++ writes constrained/write_array rows with cooperative polling.
-    _stanli_run_pathfinder_values_with_poll: (
+    _stanli_run_pathfinder: (
         _m, _s, chainId, numDraws, drawsPtr, _lp, _lpa, valuesPtr, sumPtr,
-        cbPtr, _u, pollPtr, _pu, interruptedPtr, errPtr, errLen) => {
+        runCbPtr, errPtr, errLen) => {
+      const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 24, 1)[0] : 0;
+      const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;
+      const interruptedPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 28, 1)[0] : 0;
       sawChain("pathfinder", chainId);
       assert.equal(drawsPtr, 0);
       if (overrides.failPathfinder) {
@@ -303,11 +322,12 @@ function makeMockWasm(overrides = {}) {
     },
     _stanli_pathfinder_init_opts_init: (ptr) => {
       new Uint8Array(buf, ptr, 24).fill(0);
-      new Int32Array(buf, ptr, 3).set([1000, 25, 5]);
+      new Uint32Array(buf, ptr, 1)[0] = 24;
+      new Int32Array(buf, ptr + 4, 3).set([1000, 25, 5]);
       new Float64Array(buf, ptr + 16, 1)[0] = 2.0;
     },
     _stanli_pathfinder_init_opts_check: (ptr, errPtr, errLen) => {
-      const iv = new Int32Array(buf, ptr, 3);
+      const iv = new Int32Array(buf, ptr + 4, 3);
       const r = new Float64Array(buf, ptr + 16, 1)[0];
       if (iv[0] < 1 || iv[1] < 1 || iv[2] < 1) {
         writeCString(errPtr, "must be >= 1", errLen);
@@ -320,9 +340,11 @@ function makeMockWasm(overrides = {}) {
       }
       return 0;
     },
-    _stanli_pathfinder_inits_with_poll: (_m, _s, chainId, _chains, _ni, _ne,
-                                         _hs, _ir, initPtr, cbPtr, _u, pollPtr,
-                                         _pu, interruptedPtr, errPtr, errLen) => {
+    _stanli_pathfinder_inits: (_m, _s, chainId, _chains, _optsPtr, initPtr,
+                               runCbPtr, errPtr, errLen) => {
+      const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 24, 1)[0] : 0;
+      const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;
+      const interruptedPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 28, 1)[0] : 0;
       sawChain("pathfinder_inits", chainId);
       if (!initPtr) {
         writeCString(errPtr, "null inits buffer", errLen);
@@ -341,16 +363,18 @@ function makeMockWasm(overrides = {}) {
       return 0;
     },
     _stanli_sample_opts_init: (ptr) => {
-      new Uint8Array(buf, ptr, 40).fill(0);
-      new Int32Array(buf, ptr + 32, 1)[0] = overrides.maxDepth ?? 10;
+      new Uint8Array(buf, ptr, 48).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 48;
+      new Int32Array(buf, ptr + 40, 1)[0] = overrides.maxDepth ?? 10;
     },
-    _stanli_metric_opts_init: (ptr) => { new Uint8Array(buf, ptr, 16).fill(0); },
+    _stanli_metric_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 16).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 16;
+    },
     // As in capi.cpp: null stats and values are optional, so a null buffer
     // is skipped and the call still succeeds.
-    _stanli_sample_multi_metric: (_m, optsPtr, _metric, _refresh, _draws,
-                                  statsPtr, valuesPtr, cbPtr, _u, pollPtr,
-                                  _pu, interruptedPtr, reportsPtr, errPtr,
-                                  errLen) => {
+    _stanli_sample: (_m, optsPtr, _metric, _adapt, _draws, statsPtr,
+                     valuesPtr, runCbPtr, reportsPtr, errPtr, errLen) => {
       // The worker reads no per-chain report, so it passes none rather
       // than a buffer whose size it would have to know.
       assert.equal(reportsPtr, 0, "stanli_sample_report buffer passed");
@@ -363,9 +387,12 @@ function makeMockWasm(overrides = {}) {
         return 1;
       }
       if (overrides.assertCancelReady) overrides.assertCancelReady("nuts");
-      const o = new Int32Array(buf, optsPtr, 5);
+      const o = new Int32Array(buf, optsPtr + 4, 5);
       const warmup = o[3], samples = o[4];
       sawChain("nuts", o[2]);
+      const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 8, 1)[0] : 0;
+      const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;
+      const interruptedPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 28, 1)[0] : 0;
       const cb = cbPtr ? liveFns.get(cbPtr) : null;
       const poll = pollPtr ? liveFns.get(pollPtr) : null;
       const checkPoll = () => {
@@ -408,7 +435,6 @@ function makeMockWasm(overrides = {}) {
       if (outPtr && outLen > 0) writeCString(outPtr, text, outLen);
       return BigInt(Buffer.byteLength(text) + 1);
     },
-    _stanli_exact_lp: () => 1,
   };
 
   return {

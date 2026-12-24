@@ -10,7 +10,7 @@ extern SEXP stanli_bridge_loaded(void);
 extern SEXP stanli_bridge_load_builtin(void);
 extern SEXP stanli_bridge_info(void);
 static SEXP stanli_bridge_schema_id(void);
-extern SEXP stanli_r_model_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP stanli_r_model_new(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_variables(SEXP, SEXP);
 extern SEXP stanli_r_reduce_sum_count(SEXP);
 extern SEXP stanli_r_reduce_sum_fallbacks(SEXP);
@@ -24,7 +24,7 @@ extern SEXP stanli_r_model_bridgestan_data(SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP stanli_r_n_unconstrained(SEXP);
 extern SEXP stanli_r_transformed_data_rng(SEXP);
 extern SEXP stanli_r_mir_has_transformed_data_rng(SEXP);
-extern SEXP stanli_r_grad(SEXP, SEXP);
+extern SEXP stanli_r_grad(SEXP, SEXP, SEXP);
 extern SEXP stanli_r_hessian(SEXP, SEXP);
 extern SEXP stanli_r_model_whiten(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP,
                                   SEXP, SEXP);
@@ -59,7 +59,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"stanli_bridge_load_builtin", (DL_FUNC)&stanli_bridge_load_builtin, 0},
     {"stanli_bridge_info", (DL_FUNC)&stanli_bridge_info, 0},
     {"stanli_bridge_schema_id", (DL_FUNC)&stanli_bridge_schema_id, 0},
-    {"stanli_r_model_new", (DL_FUNC)&stanli_r_model_new, 6},
+    {"stanli_r_model_new", (DL_FUNC)&stanli_r_model_new, 5},
     {"stanli_r_variables", (DL_FUNC)&stanli_r_variables, 2},
     {"stanli_r_reduce_sum_count", (DL_FUNC)&stanli_r_reduce_sum_count, 1},
     {"stanli_r_reduce_sum_fallbacks", (DL_FUNC)&stanli_r_reduce_sum_fallbacks,
@@ -78,7 +78,7 @@ static const R_CallMethodDef CallEntries[] = {
      1},
     {"stanli_r_mir_has_transformed_data_rng",
      (DL_FUNC)&stanli_r_mir_has_transformed_data_rng, 1},
-    {"stanli_r_grad", (DL_FUNC)&stanli_r_grad, 2},
+    {"stanli_r_grad", (DL_FUNC)&stanli_r_grad, 3},
     {"stanli_r_hessian", (DL_FUNC)&stanli_r_hessian, 2},
     {"stanli_r_model_whiten", (DL_FUNC)&stanli_r_model_whiten, 9},
     {"stanli_r_parameter_annotations", (DL_FUNC)&stanli_r_parameter_annotations,

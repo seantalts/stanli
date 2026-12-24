@@ -221,8 +221,7 @@ import stanli
 
 model = stanli.Model(
     stan_file=None, data=None, stan_code=None, mir=None, seed=None,
-    threads_per_chain=1, include_paths=None, allow_interpreter=True,
-    parallel_blas=False,
+    threads_per_chain=1, include_paths=None, parallel_blas=False,
 )
 
 model.n_unconstrained                         # length of unconstrained vector

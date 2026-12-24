@@ -11,7 +11,6 @@ import os
 import pathlib
 import threading
 import time
-import warnings
 import weakref
 
 import numpy as np
@@ -29,7 +28,6 @@ from ._output import (
     _NativeRun,
     _data_to_json,
     _flush_messages,
-    _mir_has_messages,
     _native_output,
     _print_sample_progress,
     _print_sample_reports,
@@ -89,38 +87,20 @@ def _pathfinder_init_options(value):
             "unknown pathfinder_init option"
             + ("s" if len(unknown) > 1 else "")
             + ": " + ", ".join(sorted(map(str, unknown))))
-    opts = _PathfinderInitOpts()
-    _lib.stanli_pathfinder_init_opts_init(_byref(opts))
+    fields = {}
     for name in _PATHFINDER_INIT_INT_KEYS:
         if name in value:
-            raw = value[name]
-            if isinstance(raw, (bool, np.bool_)):
-                raise TypeError(
-                    f"pathfinder_init {name} must be a positive integer")
-            try:
-                v = operator.index(raw)
-            except TypeError:
-                raise TypeError(
-                    f"pathfinder_init {name} must be a positive integer"
-                ) from None
-            if v < -2147483648 or v > 2147483647:
-                raise OverflowError(
-                    f"pathfinder_init {name} does not fit in a C int")
-            setattr(opts, name, v)
+            fields[name] = _int_arg(f"pathfinder_init {name}", value[name])
     if "init_radius" in value:
-        radius = value["init_radius"]
-        if isinstance(radius, (bool, np.bool_)):
-            raise TypeError("pathfinder_init init_radius must be nonnegative")
-        try:
-            radius = float(radius)
-        except (TypeError, ValueError):
-            raise TypeError(
-                "pathfinder_init init_radius must be nonnegative") from None
-        opts.init_radius = radius
-    err = ctypes.create_string_buffer(256)
-    if _lib.stanli_pathfinder_init_opts_check(_byref(opts), err, len(err)):
-        raise ValueError("pathfinder_init: " + err.value.decode())
-    return {name: getattr(opts, name) for name in _PATHFINDER_INIT_KEYS}
+        fields["init_radius"] = _real_arg(
+            "pathfinder_init init_radius", value["init_radius"])
+    try:
+        opts, _err = _init_checked_opts(
+            _PathfinderInitOpts, _lib.stanli_pathfinder_init_opts_init,
+            _lib.stanli_pathfinder_init_opts_check, **fields)
+    except ValueError as exc:
+        raise ValueError("pathfinder_init: " + str(exc)) from None
+    return opts
 
 
 def _reject_named_start(name, value):
@@ -343,7 +323,7 @@ def _resolve_model_data(data):
 
 
 def _construct_handle(mir, data_json, seed, threads_per_chain, *,
-                      allow_interpreter, parallel_write_array, parallel_blas,
+                      parallel_write_array, parallel_blas,
                       show_messages=True, owner=None):
     """Build a native model handle from portable MIR and JSON data text."""
     err = ctypes.create_string_buffer(8192)
@@ -351,7 +331,6 @@ def _construct_handle(mir, data_json, seed, threads_per_chain, *,
     _lib.stanli_model_opts_init(ctypes.byref(opts))
     opts.seed = seed
     opts.threads_per_chain = _native_threads_per_chain(threads_per_chain)
-    opts.allow_interpreter = int(allow_interpreter)
     opts.parallel_write_array = parallel_write_array
     opts.parallel_blas = int(parallel_blas)
     pid = _getpid()
@@ -441,10 +420,6 @@ class Model:
     each such operation on one thread, with the same result in every run.
     Elsewhere it does nothing.
 
-    ``allow_interpreter=False`` makes construction raise, naming the parts,
-    when parts of the model have no compiled path and would run through the
-    much slower MIR interpreter.
-
     ``close()`` frees the native model at once rather than when the Model
     is garbage collected, and ``with Model(...) as m:`` closes it at the
     end of the block. A closed Model's native calls raise ``RuntimeError``.
@@ -462,7 +437,6 @@ class Model:
 
     def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
                  seed=None, threads_per_chain=1, include_paths=None,
-                 allow_interpreter=True,
                  parallel_blas=False, _parallel_write_array="auto"):
         threads_per_chain = _threads_per_chain(threads_per_chain)
         if _parallel_write_array not in _PARALLEL_WRITE_ARRAY:
@@ -470,8 +444,6 @@ class Model:
                              + ", ".join(_PARALLEL_WRITE_ARRAY))
         parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
         seed = _resolve_seed(seed)
-        if not isinstance(allow_interpreter, bool):
-            raise TypeError("allow_interpreter must be True or False")
         if not isinstance(parallel_blas, bool):
             raise TypeError("parallel_blas must be True or False")
         label = None
@@ -483,16 +455,13 @@ class Model:
                 stan_code, paths, label, model_only=True,
                 emit_warnings=False)
         data_json, data_path, data_empty = _resolve_model_data(data)
-        has_messages = _mir_has_messages(mir)
         # Register before constructing so a fork during construction marks
         # this object unusable in the child rather than half built.
         self._init_shell(
-            allow_interpreter=allow_interpreter,
             parallel_write_array=parallel_write_array,
             parallel_blas=parallel_blas,
             label=label,
             mir=mir,
-            has_messages=has_messages,
             data_path=data_path,
             data_empty=data_empty,
             whitening=None,
@@ -502,16 +471,12 @@ class Model:
         with self._lock:
             m = _construct_handle(
                 mir, data_json, seed, threads_per_chain,
-                allow_interpreter=allow_interpreter,
                 parallel_write_array=parallel_write_array,
                 parallel_blas=parallel_blas,
                 owner=self,
             )
             try:
                 self._attach_handle(m, data_json=data_json)
-                # Read under the lock, so that no other thread can close the
-                # Model between reading the handle and using it.
-                note = _lib.stanli_warnings(self._handle)
             except BaseException:
                 self._m = None
                 if self._pid == _getpid():
@@ -520,21 +485,19 @@ class Model:
         # Compiler warnings wait for construction, so that a construction
         # error is not hidden when warnings are turned into errors.
         _warn_compiler_messages(compiler_messages)
-        if note:
-            warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
 
-    def _init_shell(self, *, allow_interpreter, parallel_write_array,
-                    parallel_blas, label, mir, has_messages, data_path,
+    def _init_shell(self, *, parallel_write_array,
+                    parallel_blas, label, mir, data_path,
                     data_empty, whitening, seed, threads_per_chain):
         self._pid = _getpid()
         self._lock = threading.RLock()
         self._in_native_call = False
-        self._allow_interpreter = allow_interpreter
         self._parallel_write_array = parallel_write_array
         self._parallel_blas = parallel_blas
         self._label = label
         self._mir = mir
-        self._has_messages = has_messages
+        self._has_messages = True
+        self._no_jacobian_ready = False
         self._data_json = None
         self._data_path = data_path
         self._data_empty = data_empty
@@ -557,6 +520,7 @@ class Model:
         _check_owner_pid(self)
         self._m = m
         try:
+            self._has_messages = bool(_lib.stanli_model_has_print(m))
             self._has_td_rng = (bool(_lib.stanli_transformed_data_rng(m))
                                 if has_td_rng is None else bool(has_td_rng))
             # Drop serialized data JSON when transformed data does not use an
@@ -570,8 +534,8 @@ class Model:
             raise
 
     @classmethod
-    def _from_handle(cls, m, *, allow_interpreter, parallel_write_array,
-                     parallel_blas, label, mir, has_messages, data_json=None,
+    def _from_handle(cls, m, *, parallel_write_array,
+                     parallel_blas, label, mir, data_json=None,
                      data_path=None, data_empty=False, whitening=None, seed,
                      threads_per_chain, has_td_rng=None):
         """Construct a Model around an already-built native handle.
@@ -582,12 +546,10 @@ class Model:
         """
         out = cls.__new__(cls)
         out._init_shell(
-            allow_interpreter=allow_interpreter,
             parallel_write_array=parallel_write_array,
             parallel_blas=parallel_blas,
             label=label,
             mir=mir,
-            has_messages=has_messages,
             data_path=data_path,
             data_empty=data_empty,
             whitening=whitening,
@@ -706,7 +668,7 @@ class Model:
             c, b, w = lowrank
             k = b.shape[1]
             c, b, w = (_dptr(c), _dptr(b), _dptr(w))
-        m = _lib.stanli_model_whiten_lowrank(
+        m = _lib.stanli_model_whiten(
             inner,
             q_hat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             q_hat.size,
@@ -756,9 +718,7 @@ class Model:
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")
-        return _call_bridgestan_data(
-            handle, data_json, self._mir, name,
-            is_whitened=self._whitening is not None)
+        return _call_bridgestan_data(handle, data_json, self._mir, name)
 
     def bridgestan_model(self, name=None, data=_UNSET, **kw):
         """A ``bridgestan.StanModel`` over ``bridgestan_data(name, data=data)``."""
@@ -852,12 +812,10 @@ class Model:
             _check_owner_pid(self)
             out = Model._from_handle(
                 built[0],
-                allow_interpreter=self._allow_interpreter,
                 parallel_write_array=self._parallel_write_array,
                 parallel_blas=self._parallel_blas,
                 label=self._label,
                 mir=self._mir,
-                has_messages=self._has_messages,
                 data_json=self._data_json,
                 data_path=self._data_path,
                 data_empty=self._data_empty,
@@ -924,8 +882,7 @@ class Model:
         so the whitening factor is never applied to different transformed data.
         """
         handle = self._handle
-        has_td_rng = (self._has_td_rng if hasattr(self, "_has_td_rng")
-                      else bool(_lib.stanli_transformed_data_rng(handle)))
+        has_td_rng = self._has_td_rng
         if seed == self._seed or not has_td_rng:
             yield self
             return
@@ -937,7 +894,6 @@ class Model:
                 "Model with the desired seed and whiten it instead.")
         m = _construct_handle(
             self._mir, self._data_json, seed, self._threads_per_chain,
-            allow_interpreter=self._allow_interpreter,
             parallel_write_array=self._parallel_write_array,
             parallel_blas=self._parallel_blas,
             show_messages=show_messages,
@@ -948,12 +904,10 @@ class Model:
             _check_owner_pid(self)
             temp = Model._from_handle(
                 m,
-                allow_interpreter=self._allow_interpreter,
                 parallel_write_array=self._parallel_write_array,
                 parallel_blas=self._parallel_blas,
                 label=self._label,
                 mir=self._mir,
-                has_messages=self._has_messages,
                 data_json=self._data_json,
                 data_path=self._data_path,
                 data_empty=self._data_empty,
@@ -1010,8 +964,9 @@ class Model:
             _lib.stanli_model_free(m)
 
     @_one_call_at_a_time
-    def log_prob_grad(self, q):
-        """log density (jacobian included) and gradient at unconstrained q."""
+    def log_prob_grad(self, q, *, jacobian=True):
+        """log density and gradient at unconstrained q."""
+        jacobian = _bool_arg("jacobian", jacobian)
         n = self.n_unconstrained
         if not (isinstance(q, np.ndarray) and q.dtype == np.float64
                 and q.flags.c_contiguous and q.flags.aligned):
@@ -1033,14 +988,18 @@ class Model:
         else:
             grad_ptr = None
             q_ptr = None
-        if self._has_messages:
+        need_output = self._has_messages or (
+            not jacobian and not self._no_jacobian_ready)
+        if need_output:
             with self._guard, self._guard_output:
-                status = _lib.stanli_grad_err(
-                    m, q_ptr, lp_ptr, grad_ptr, err, len(err))
+                status = _lib.stanli_grad(
+                    m, q_ptr, int(jacobian), lp_ptr, grad_ptr, err, len(err))
         else:
             with self._guard:
-                status = _lib.stanli_grad_err(
-                    m, q_ptr, lp_ptr, grad_ptr, err, len(err))
+                status = _lib.stanli_grad(
+                    m, q_ptr, int(jacobian), lp_ptr, grad_ptr, err, len(err))
+        if not jacobian and status == 0:
+            self._no_jacobian_ready = True
         if status != 0:
             # The gradient buffer is uninitialized on failure; never let a
             # caller see it.
@@ -1068,9 +1027,11 @@ class Model:
         q_ptr = _dptr(q) if n > 0 else None
         lp_ptr = _byref(_c_double_from_buffer(lp))
         err = self._err_buf
+        need_output = self._has_messages or (
+            not jacobian and not self._no_jacobian_ready)
         try:
             self._in_native_call = True
-            if self._has_messages or not jacobian:
+            if need_output:
                 with self._guard_output:
                     status = _lib.stanli_log_prob_batch(
                         m, q_ptr, n_draws, int(jacobian), n_threads,
@@ -1081,6 +1042,8 @@ class Model:
                     lp_ptr, None, err, len(err))
         finally:
             self._in_native_call = False
+        if not jacobian and status == 0:
+            self._no_jacobian_ready = True
         if status != 0:
             raise RuntimeError(f"{_EVAL_FAILURE[status]}: "
                                f"{err.value.decode(errors='replace')}")
@@ -1104,9 +1067,9 @@ class Model:
         grad = np.empty(n)
         hess = np.empty((n, n))
         err = ctypes.create_string_buffer(4096)
-        rc = self._run_native(lambda m, run: _lib.stanli_hessian_with_poll(
+        rc = self._run_native(lambda m, run: _lib.stanli_hessian(
             m, _dptr(q), ctypes.byref(lp), _dptr(grad), _dptr(hess),
-            run.poll, None, ctypes.byref(run.interrupted), err, len(err)))
+            ctypes.byref(run.callbacks()), err, len(err)))
         if rc != 0:
             raise RuntimeError("Hessian evaluation failed at this point: "
                                + err.value.decode(errors="replace"))
@@ -1136,21 +1099,11 @@ class Model:
         q = np.empty(self.n_unconstrained)
         err = ctypes.create_string_buffer(4096)
         rc = self._run_native(lambda m, _run: _lib.stanli_unconstrain_inits(
-            m, document, _dptr(q), err, len(err)))
+            m, document, None, 0, _dptr(q), self.n_unconstrained,
+            err, len(err)))
         if rc != 0:
             raise ValueError(err.value.decode())
         return q
-
-    @_one_call_at_a_time
-    def _unconstrained_layout(self):
-        """[(parameter name, unconstrained entries)] in vector order.
-
-        Empty for a whitened model, whose vector is not in the declared
-        parameters' terms.
-        """
-        return [(_lib.stanli_param_block_name(self._handle, i).decode(),
-                 _lib.stanli_param_block_size(self._handle, i))
-                for i in range(_lib.stanli_n_param_blocks(self._handle))]
 
     def _column_names(self):
         """The CSV columns of a draw: the row every entry point writes."""
@@ -1258,9 +1211,9 @@ class Model:
             lp = ctypes.c_double()
             target._run_service(
                 "optimize", err,
-                lambda m, run: _lib.stanli_optimize_with_poll(
+                lambda m, run: _lib.stanli_optimize(
                     m, _byref(opts), _dptr(q), _dptr(vals), _byref(lp),
-                    run.poll, None, _byref(run.interrupted), err, len(err)),
+                    _byref(run.callbacks()), err, len(err)),
                 init_arr=init_arr, show_messages=show_messages)
         out = OptimizeResult({n: vals[i] for i, n in enumerate(names)},
                              variables)
@@ -1311,15 +1264,12 @@ class Model:
             raise ValueError(
                 "inits and pathfinder_init are mutually exclusive")
         if pathfinder_init is not None:
-            pf = _pathfinder_init_options(pathfinder_init)
+            pf_opts = _pathfinder_init_options(pathfinder_init)
             init_arr = np.empty((opts.chains, self.n_unconstrained))
             rc = self._run_native(
-                lambda m, run: _lib.stanli_pathfinder_inits_with_poll(
-                    m, opts.seed, opts.chain_id, opts.chains,
-                    pf["num_iterations"], pf["num_elbo_draws"],
-                    pf["history_size"], pf["init_radius"], _dptr(init_arr),
-                    _abi.stanli_path_cb(), None, run.poll, None,
-                    _byref(run.interrupted), err, len(err)),
+                lambda m, run: _lib.stanli_pathfinder_inits(
+                    m, opts.seed, opts.chain_id, opts.chains, _byref(pf_opts),
+                    _dptr(init_arr), _byref(run.callbacks()), err, len(err)),
                 show_messages=show_messages)
             if rc != 0:
                 raise RuntimeError(
@@ -1525,9 +1475,10 @@ class Model:
             max_depth=_int_arg("max_depth", max_depth),
             save_warmup=1 if save_warmup else 0,
             init_radius=_real_arg("init_radius", init_radius),
-            num_threads=parallel_chains)
+            num_threads=parallel_chains,
+            refresh=refresh)
         with self._for_run(seed, show_messages=show_messages) as target:
-            # Held until stanli_sample_multi_metric returns: opts borrows them.
+            # Held until stanli_sample returns: opts borrows them.
             init_arr = target._prepare_sample_inits(
                 opts, err, inits, pathfinder_init, show_messages)
             metric_opts, inv_metric_arr, adapted_step, adapted_inv = (
@@ -1542,6 +1493,8 @@ class Model:
             names, variables = target._output_schema()
             out = np.empty((opts.chains, n_stored, len(names)))
             reports = (_SampleReport * opts.chains)()
+            for c in range(opts.chains):
+                _lib.stanli_sample_report_init(_byref(reports[c]))
 
             def progress(chain_id, iteration, total, is_warmup, n_divergent,
                          n_max_treedepth, _user):
@@ -1554,11 +1507,12 @@ class Model:
                 # Keep the callback object in this frame until the sampler returns;
                 # ctypes does not accept None for a CFUNCTYPE argtype.
                 progress_cb = (_SampleProgressCallback(run.guarded(progress))
-                               if refresh else _SampleProgressCallback())
-                return _lib.stanli_sample_multi_metric(
-                    m, _byref(opts), _byref(metric_opts), refresh, None,
-                    _dptr(stats), _dptr(out), progress_cb, None, run.poll, None,
-                    _byref(run.interrupted), reports, err, len(err))
+                               if refresh else None)
+                cb = run.callbacks(progress=progress_cb)
+                return _lib.stanli_sample(
+                    m, _byref(opts), _byref(metric_opts), None, None,
+                    _dptr(stats), _dptr(out), _byref(cb), reports,
+                    err, len(err))
 
             try:
                 failed = target._run_native(run_sampler, show_messages=show_messages)
@@ -1634,8 +1588,8 @@ class Model:
             target._run_service(
                 "fixed_param", err,
                 lambda m, run: _lib.stanli_fixed_param(
-                    m, _byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
-                    None, run.poll, None, _byref(run.interrupted), err, len(err)),
+                    m, _byref(opts), _dptr(out), _dptr(seconds),
+                    _byref(run.callbacks(log=True)), err, len(err)),
                 init_arr=init_arr, verbose=opts.refresh > 0,
                 show_messages=show_messages)
 
@@ -1718,8 +1672,8 @@ class Model:
                 "laplace", err,
                 lambda m, run: _lib.stanli_laplace_sample(
                     m, _byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
-                    _dptr(lp_approx), run.log_cb, None, run.poll, None,
-                    _byref(run.interrupted), err, len(err)),
+                    _dptr(lp_approx), _byref(run.callbacks(log=True)),
+                    err, len(err)),
                 verbose=opts.refresh > 0, show_messages=show_messages)
 
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
@@ -1798,8 +1752,8 @@ class Model:
                 "pathfinder", err,
                 lambda m, run: _lib.stanli_pathfinder(
                     m, _byref(opts), _dptr(vals), _dptr(lp), _dptr(lp_approx),
-                    _dptr(path), _byref(n_draws), run.log_cb, None, run.poll,
-                    None, _byref(run.interrupted), err, len(err)),
+                    _dptr(path), _byref(n_draws),
+                    _byref(run.callbacks(log=True)), err, len(err)),
                 init_arr=init_arr, verbose=opts.refresh > 0,
                 show_messages=show_messages)
 
@@ -1865,8 +1819,8 @@ class Model:
                 "variational", err,
                 lambda m, run: _lib.stanli_variational(
                     m, _byref(opts), _dptr(mean_buf), _dptr(out), _dptr(lp),
-                    _dptr(lp_approx), run.log_cb, None, run.poll, None,
-                    _byref(run.interrupted), err, len(err)),
+                    _dptr(lp_approx), _byref(run.callbacks(log=True)),
+                    err, len(err)),
                 init_arr=init_arr, verbose=refresh > 0,
                 show_messages=show_messages)
 

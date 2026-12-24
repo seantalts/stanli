@@ -96,11 +96,11 @@ if (!compilerOnly) {
     }, error = function(e) conditionMessage(e), finally = block_eval(FALSE))
     if (!is.null(loaded)) stop('FAIL dyn.load with eval() blocked: ', loaded)
     syms <- c('stanli_abi_version', 'stanli_model_new_with_opts',
-              'stanli_exact_lp', 'stanli_grad', 'stanli_hessian',
-              'stanli_sample_multi_metric',
+              'stanli_grad', 'stanli_hessian',
+              'stanli_sample',
               'stanli_sample_opts_check', 'stanli_resume_size',
-              'stanli_optimize', 'stanli_diagnose_text', 'stanli_wa_row',
-              'stanli_model_whiten', 'stanli_model_whiten_lowrank',
+              'stanli_optimize', 'stanli_diagnose_report', 'stanli_wa_row',
+              'stanli_model_whiten',
               'stanli_laplace_whiten_opts_init', 'stanli_laplace_whiten',
               'stanli_whitening_get_report', 'stanli_whitening_get_spec',
               'stanli_whitening_get_theta', 'stanli_whitening_outer_message',
@@ -350,7 +350,7 @@ if (!compilerOnly && compilerPath) {
         for (let i = 0; i < n; ++i)
           new Float64Array(wasmMemory.buffer)[q / 8 + i] = 0.1 * (i + 1);
         let rc = 0;
-        for (let k = 0; k < 3; ++k) rc |= call(f.grad)(m, q, lp, g);
+        for (let k = 0; k < 3; ++k) rc |= call(f.grad)(m, q, 1, lp, g, err, 4096);
         const v = new Float64Array(wasmMemory.buffer);
         const out = {rc, modules, finite: Number.isFinite(v[lp / 8]),
                      lp: bits(lp, 1)[0], grad: bits(g, n),

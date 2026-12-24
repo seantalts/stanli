@@ -551,7 +551,7 @@ export function createRuntime(opts) {
       maxError: runOpts.maxError == null ? 0 : runOpts.maxError,
       pathfinderInit,
     }, { ...runOpts, key: modelKey }).then((done) => {
-      const { names, samples: nSamples, generatedStart, exactLp, pathfinder,
+      const { names, samples: nSamples, generatedStart, pathfinder,
               sampler: usedSampler, maxDepth } = done;
       const ms = stancMs > 0
           ? { ...done.ms, stanc: done.ms.stanc + stancMs,
@@ -564,7 +564,7 @@ export function createRuntime(opts) {
       });
       const samplerStats = done.samplerStats
           ? new Float64Array(done.samplerStats) : null;
-      return { names, samples: nSamples, generatedStart, columns, ms, exactLp,
+      return { names, samples: nSamples, generatedStart, columns, ms,
                pathfinder, sampler: usedSampler, maxDepth, samplerStats };
     });
   }

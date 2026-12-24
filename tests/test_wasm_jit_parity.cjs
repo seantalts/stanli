@@ -17,7 +17,7 @@
 //
 // For each model and mode the test compares, at several points, the log
 // density and the gradient bit for bit (NaN equals NaN), the status of
-// stanli_grad_err and its message. In the JIT modes it also requires the
+// stanli_grad and its message. In the JIT modes it also requires the
 // JIT to have compiled each program and never to have trapped
 // (STANLI_JIT_STATS lines), so a silent fallback cannot pass as parity.
 //
@@ -449,7 +449,7 @@ async function runModel(inst, mode, model, mir) {
     let last = null;
     for (let r = 0; r < REPEATS; ++r) {
       new Uint8Array(M.HEAPF64.buffer)[errPtr] = 0;
-      const rc = M._stanli_grad_err(h, qPtr, lpPtr, gPtr, errPtr, errLen);
+      const rc = M._stanli_grad(h, qPtr, 1, lpPtr, gPtr, errPtr, errLen);
       const lp = M.HEAPF64[lpPtr / 8];
       const g = Float64Array.from(M.HEAPF64.subarray(gPtr / 8, gPtr / 8 + n));
       const msg = rc === 0 ? "" : M.UTF8ToString(errPtr);
@@ -563,7 +563,7 @@ async function checkTrapBoundary(model, mir, want, failures) {
   try {
     for (let r = 0; r < 2; ++r) {
       new Uint8Array(M.HEAPF64.buffer)[errPtr] = 0;
-      const rc = M._stanli_grad_err(h, qPtr, lpPtr, gPtr, errPtr, errLen);
+      const rc = M._stanli_grad(h, qPtr, 1, lpPtr, gPtr, errPtr, errLen);
       runs.push({
         rc, lp: M.HEAPF64[lpPtr / 8],
         g: rc === 0 ? Float64Array.from(M.HEAPF64.subarray(gPtr / 8, gPtr / 8 + n))

@@ -288,7 +288,7 @@ stanli_install(); stanli_available(); stanli_runtime_info()
 
 m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL,
                   seed = NULL, threads_per_chain = 1, include_paths = NULL,
-                  allow_interpreter = TRUE, parallel_blas = FALSE)
+                  parallel_blas = FALSE)
 stanli_check_syntax(code, include_paths = NULL)
 log_prob_grad(m, q); log_prob_hessian(m, q); log_prob_batch(m, q)
 parameter_names(m)

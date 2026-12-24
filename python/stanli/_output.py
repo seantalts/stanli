@@ -1,10 +1,8 @@
 """Native message routing, interrupt/service-call guards, formatting, and JSON."""
-import base64
 from collections.abc import Mapping
 import ctypes
 import json
 import math
-import os
 import pathlib
 import signal
 import sys
@@ -14,6 +12,7 @@ import numpy as np
 
 from ._runtime import (
     _LogCallback,
+    _RunCallbacks,
     _SamplePollCallback,
     _dptr,
     _lib,
@@ -21,23 +20,6 @@ from ._runtime import (
 )
 
 _thread_output = threading.local()
-
-
-def _mir_has_messages(mir):
-    """Whether portable MIR text may emit messages via print() during eval.
-
-    STANLI5/STANLI6 envelopes are plain base64 carrying literal UTF-8 opcode
-    names, where FnPrint is the only message-emitting eval op. Returns True
-    conservatively if the envelope format is unrecognized or cannot be decoded.
-    """
-    if (not isinstance(mir, str)
-            or not mir.startswith(("STANLI5:", "STANLI6:"))):
-        return True
-    try:
-        payload = base64.b64decode(mir[8:], validate=True)
-    except Exception:  # noqa: BLE001 - conservative fallback
-        return True
-    return b"FnPrint" in payload
 
 
 def _flush_messages(show=True, queue=None):
@@ -64,44 +46,6 @@ def _flush_messages(show=True, queue=None):
         out.flush()
 
 
-class _QueuePool(list):
-    """This thread's spare native message queues, reused across calls.
-
-    A queue that a call has finished with, uninstalled and drained is kept
-    here instead of freed, so the next call on the thread need not allocate
-    one. Nested calls each take their own. The pool lives in a
-    threading.local, so its __del__ frees the queues when the thread ends.
-
-    The pool stores the pid of the process that made it. The child of a
-    fork drops its forking thread's pool in an at-fork hook, and a pool
-    never frees queues in a process other than its own: they belong to the
-    parent. (A fork made from C runs no hook, so its child may reuse the
-    pooled queues it inherited. That is safe: a pooled queue is installed
-    on no thread and holds no lock or text.)
-    """
-
-    __slots__ = ("pid",)
-    MAX = 4
-
-    def __init__(self):
-        super().__init__()
-        self.pid = os.getpid()
-
-    def __del__(self):
-        try:
-            if self.pid != os.getpid():
-                return
-            while self:
-                _lib.stanli_message_queue_free(self.pop())
-        except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
-            pass
-
-
-def _new_queue_pool():
-    pool = _thread_output.pool = _QueuePool()
-    return pool
-
-
 def _new_queue():
     q = _lib.stanli_message_queue_new()
     if not q:
@@ -109,51 +53,31 @@ def _new_queue():
     return q
 
 
-def _drop_queue_pool_in_child():
-    _thread_output.__dict__.pop("pool", None)
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_drop_queue_pool_in_child)
-
-
 class _native_output:
     """Routes a native call's printed messages to this thread's stdout.
 
-    Installs a thread-scoped message queue for the duration of the call so
-    concurrent Python handles and BridgeStan callers sharing this runtime
-    never steal, drop, or accumulate each other's messages. Outside a call
-    no queue is installed. The queue comes from this thread's pool and goes
-    back to it when the call ends cleanly; any other ending frees it, which
-    also uninstalls it from the thread.
+    Allocates a thread-scoped message queue for the duration of the call,
+    installs it on the calling thread, and unconditionally restores, flushes,
+    and frees it on exit (stanli_message_queue_free safely detaches even if
+    nested scopes unwound out of order).
     """
 
-    __slots__ = ("show", "_queue", "_prev_native", "_prev_py", "_pool")
+    __slots__ = ("show", "_queue", "_prev_native", "_prev_py")
 
     def __init__(self, show=True):
         self.show = show
         self._queue = None
         self._prev_native = None
         self._prev_py = None
-        self._pool = None
 
     def __enter__(self):
-        try:
-            pool = _thread_output.pool
-        except AttributeError:
-            pool = _new_queue_pool()
-        q = pool.pop() if pool else _new_queue()
+        q = _new_queue()
         prev_py = getattr(_thread_output, "queue", None)
         try:
-            # Native stanli_set_thread_message_queue records the previous queue
-            # atomically with the swap, so stanli_message_queue_free(q)
-            # restores the exact outer queue even if KeyboardInterrupt fires
-            # before the return value is assigned in Python.
             prev_native = _lib.stanli_set_thread_message_queue(q)
             self._queue = q
             self._prev_native = prev_native
             self._prev_py = prev_py
-            self._pool = pool
             _thread_output.queue = q
             return self
         except BaseException:
@@ -165,41 +89,26 @@ class _native_output:
             raise
 
     def __exit__(self, exc_type, *_rest):
-        clean = False
+        q = self._queue
+        prev_native = self._prev_native
+        prev_py = self._prev_py
+        self._queue = None
+        self._prev_native = None
+        self._prev_py = None
+        if not q:
+            return False
         try:
-            q = self._queue
-            prev_native = self._prev_native
-            prev_py = self._prev_py
-            if not q:
-                return False
-            installed = _lib.stanli_set_thread_message_queue(prev_native)
+            _lib.stanli_set_thread_message_queue(prev_native)
             _thread_output.queue = prev_py
             try:
                 _flush_messages(self.show, q)
             except Exception:
                 if exc_type is None:
                     raise
-            else:
-                # Only a queue that was still the installed one has left the
-                # native restore stack; any other is freed, which also
-                # removes the stack's entries for it.
-                clean = installed == q
         finally:
-            q = self._queue
-            prev_py = self._prev_py
-            pool = self._pool
-            self._queue = None
-            self._prev_native = None
-            self._prev_py = None
-            self._pool = None
-            if q:
-                if getattr(_thread_output, "queue", None) == q:
-                    _thread_output.queue = prev_py
-                if clean and len(pool) < pool.MAX:
-                    # Uninstalled and drained: safe to hand to the next call.
-                    pool.append(q)
-                else:
-                    _lib.stanli_message_queue_free(q)
+            if getattr(_thread_output, "queue", None) == q:
+                _thread_output.queue = prev_py
+            _lib.stanli_message_queue_free(q)
         return False
 
 
@@ -294,6 +203,18 @@ class _NativeRun:
             if out is not None:
                 out.write(text + "\n")
                 out.flush()
+
+    def callbacks(self, *, progress=None, log=False):
+        """Return a sized stanli_run_callbacks populated for this run."""
+        cb = _RunCallbacks()
+        _lib.stanli_run_callbacks_init(ctypes.byref(cb))
+        cb.poll = self.poll
+        cb.interrupted = ctypes.pointer(self.interrupted)
+        if log:
+            cb.log = self.log_cb
+        if progress is not None:
+            cb.progress = progress
+        return cb
 
     def __enter__(self):
         self.watch.__enter__()

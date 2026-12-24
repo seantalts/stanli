@@ -199,13 +199,17 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
     const valuesPtr = scope.alloc(8 * samples * width);
     const sumPtr = scope.alloc(8 * 4);
     const path = [];
+    const co = structLayout(M, "stanli_run_callbacks");
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_run_callbacks_init(runCbPtr);
     const cbPtr = scope.addFn((iter, lp) => {
       path.push({ iter, lp });
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
-    const rc = M._stanli_run_pathfinder_values_with_poll(
+    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    const rc = M._stanli_run_pathfinder(
         model, req.seed >>> 0, chainIdOf(req), samples, 0, 0, 0,
-        valuesPtr, sumPtr, cbPtr, 0, 0, 0, 0, errPtr, errLen);
+        valuesPtr, sumPtr, runCbPtr, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
     return {
@@ -238,19 +242,17 @@ function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
                        optsPtr + po.fields.init_radius, 1)[0] = opts.initRadius;
     if (M._stanli_pathfinder_init_opts_check(optsPtr, errPtr, errLen) !== 0)
       throw new RangeError("pathfinderInit: " + M.UTF8ToString(errPtr));
-    const numIterations = getI32("num_iterations");
-    const numElboDraws = getI32("num_elbo_draws");
-    const historySize = getI32("history_size");
-    const initRadius = new Float64Array(
-        M.HEAPF64.buffer, optsPtr + po.fields.init_radius, 1)[0];
+    const co = structLayout(M, "stanli_run_callbacks");
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_run_callbacks_init(runCbPtr);
     const cbPtr = scope.addFn((iter, lp) => {
       if (req.live)
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
-    const rc = M._stanli_pathfinder_inits_with_poll(
-        model, req.seed >>> 0, chainIdOf(req), 1, numIterations,
-        numElboDraws, historySize, initRadius, initPtr,
-        cbPtr, 0, 0, 0, 0, errPtr, errLen);
+    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    const rc = M._stanli_pathfinder_inits(
+        model, req.seed >>> 0, chainIdOf(req), 1, optsPtr, initPtr,
+        runCbPtr, errPtr, errLen);
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
                       M.UTF8ToString(errPtr));
@@ -297,10 +299,13 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
   return withWasmScope(M, (scope) => {
     const so = structLayout(M, "stanli_sample_opts");
     const mo = structLayout(M, "stanli_metric_opts");
+    const co = structLayout(M, "stanli_run_callbacks");
     const optsPtr = scope.alloc(so.size);
     const metricPtr = scope.alloc(mo.size);
+    const runCbPtr = scope.alloc(co.size);
     M._stanli_sample_opts_init(optsPtr);
     M._stanli_metric_opts_init(metricPtr);
+    M._stanli_run_callbacks_init(runCbPtr);
     const u32 = (field, v) =>
       new Uint32Array(M.HEAPF64.buffer, optsPtr + so.fields[field], 1)[0] = v;
     const i32 = (field, v) =>
@@ -310,6 +315,7 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
     i32("chain_id", chainIdOf(req));
     i32("warmup", warmup);
     i32("samples", samples);
+    i32("refresh", live ? 1 : 0);
     new Float64Array(M.HEAPF64.buffer, optsPtr + so.fields.delta, 1)[0] =
         +req.delta;
     if (initPtr) u32("inits", initPtr);
@@ -326,9 +332,12 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
       if (isWarmup) live.onWarmup(i);
       else live.onRow(i - warmup, valuesPtr + 8 * (i - warmup) * width);
     }, "vijjijji");
-    const rc = M._stanli_sample_multi_metric(
-        model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
-        cbPtr, 0, 0, 0, 0, 0, errPtr, errLen);
+    if (cbPtr)
+      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.progress, 1)[0] =
+          cbPtr;
+    const rc = M._stanli_sample(
+        model, optsPtr, metricPtr, 0, 0, statsPtr, valuesPtr,
+        runCbPtr, 0, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     return {
       cols: transposeCols(M, valuesPtr, samples, width),
@@ -389,17 +398,36 @@ function liveStream(M, names, nLive, warmup, samples) {
 function sampleWalnuts(M, model, req, warmup, samples, width, live,
                        errPtr, errLen) {
   return withWasmScope(M, (scope) => {
+    const wo = structLayout(M, "stanli_walnuts_opts");
+    const co = structLayout(M, "stanli_run_callbacks");
+    const wOptsPtr = scope.alloc(wo.size);
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_walnuts_opts_init(wOptsPtr);
+    M._stanli_run_callbacks_init(runCbPtr);
+    new Uint32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.seed, 1)[0] =
+        req.seed >>> 0;
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.chain_id, 1)[0] =
+        chainIdOf(req);
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.warmup, 1)[0] =
+        warmup;
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.samples, 1)[0] =
+        samples;
+    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.max_error, 1)[0] =
+        +req.maxError || 0;
+    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.init_radius, 1)[0] =
+        2;
     const valuesPtr = scope.alloc(8 * samples * width);
     const cbPtr = !live ? 0 : scope.addFn((i, wu) => {
       if (wu) live.onWarmup(i);
       else live.onRow(i, valuesPtr + 8 * i * width);
     }, "viii");
+    if (cbPtr)
+      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.step, 1)[0] =
+          cbPtr;
     // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
     // counterpart for most NUTS sampler columns, so it returns no stats.
-    const rc = M._stanli_sample_walnuts_values_with_poll(
-        model, req.seed >>> 0, chainIdOf(req), warmup, samples,
-        +req.maxError || 0, 2, 0, 0, 0, valuesPtr, cbPtr, 0, 0, 0, 0,
-        errPtr, errLen);
+    const rc = M._stanli_sample_walnuts(
+        model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     return {
       cols: transposeCols(M, valuesPtr, samples, width),
@@ -454,8 +482,6 @@ function modelFor(M, req, errPtr, errLen, say) {
   if (!model) throw new Error(M.UTF8ToString(errPtr));
   const tdRng = M._stanli_transformed_data_rng(model) !== 0;
   cached = { id: req.modelId ?? null, tdRng, model };
-  const note = M.UTF8ToString(M._stanli_warnings(model));
-  if (note) console.warn(note);
   return { model, reused: false, tdRng };
 }
 
@@ -535,7 +561,6 @@ function runModel(M, req, t0, tStanc, say) {
           names, samples, generatedStart, pathfinder: pf, sampler,
           maxDepth,
           samplerStats: samplerStats ? samplerStats.buffer : null,
-          exactLp: M._stanli_exact_lp() !== 0,
           columns: cols.buffer,
           // Tells the page whether this model depends on its build seed.
           tdRng,

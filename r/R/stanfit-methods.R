@@ -67,8 +67,8 @@ stanfit_upars <- function(model, upars) {
 
 # RStan's public density contract is propto=true with a Jacobian by default.
 # Value-only log_prob(..., adjust_transform = FALSE, gradient = FALSE) uses
-# stanli_log_prob_batch(..., jacobian = 0). No-Jacobian gradients await a C
-# API entry point in the next ABI revision.
+# stanli_log_prob_batch(..., jacobian = 0), and gradients use stanli_grad with
+# the requested jacobian flag.
 stanfit_density_model <- function(object, adjust_transform) {
   check_flag(adjust_transform, "adjust_transform")
   stanfit_live_model(object)

@@ -80,11 +80,7 @@ _FieldLayout = _abi.stanli_field_layout
 _SampleProgressCallback = _abi.stanli_sample_progress_cb
 _SamplePollCallback = _abi.stanli_sample_poll_cb
 _LogCallback = _abi.stanli_log_cb
-
-# Each struct that the runtime lists in its layout table, by C name: all but
-# the table's own row type.
-_MIRRORS = {name: cls for name, cls in _abi.STRUCTS.items()
-            if cls is not _FieldLayout}
+_RunCallbacks = _abi.stanli_run_callbacks
 
 # stanli_metric_opts.metric for each metric name.
 _METRICS = {"unit_e": _abi.STANLI_METRIC_UNIT,
@@ -148,18 +144,13 @@ def build_id() -> str:
     return _lib.stanli_build_id().decode()
 
 
-def exact_lp() -> bool:
-    """Always True: every build reproduces CmdStan's lp__ exactly."""
-    return bool(_lib.stanli_exact_lp())
-
-
 def thread_safe() -> bool:
     """True if this build can run chains in parallel threads.
 
     stan-math's autodiff stack is a plain static unless STAN_THREADS is
-    defined at build time, and the legacy kernels build nested var tapes
-    on it. Where this is False, ``parallel_chains`` is clamped to 1 rather
-    than honoured -- a slow answer instead of a wrong one.
+    defined at build time. Where this is False, ``parallel_chains`` is
+    clamped to 1 rather than honoured -- a slow answer instead of a wrong
+    one.
     """
     return bool(_lib.stanli_thread_safe())
 

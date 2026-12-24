@@ -12,7 +12,6 @@ stanli_model(
   seed = NULL,
   threads_per_chain = 1,
   include_paths = NULL,
-  allow_interpreter = TRUE,
   parallel_blas = FALSE
 )
 }
@@ -71,9 +70,6 @@ Stan `#include` files, followed by the directory containing `file` (or the
 current directory for `code`). Nested includes use the same search path.
 Included source is compiled once and retained when sampling rebuilds the
 model, even if the files later change or move. Ignored when `mir` is supplied.}
-
-\item{allow_interpreter}{Deprecated compatibility argument (ignored). All
-models compile through StanLIR. Defaults to `TRUE`.}
 
 \item{parallel_blas}{`TRUE` lets this model's large dense operations, which
 the macOS runtime on Apple silicon runs through Apple's Accelerate on

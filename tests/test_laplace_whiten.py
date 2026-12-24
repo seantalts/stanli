@@ -111,13 +111,6 @@ def centred():
     return stanli.Model(stan_code=CENTRED, data=radon_data(J=J, N=120, seed=5))
 
 
-def test_unconstrained_layout():
-    m = stanli.Model(stan_code=STRUCTURED)
-    layout = m._unconstrained_layout()
-    assert layout == [("tau", 1), ("s", 3), ("Lc", 3), ("v", 2)], layout
-    assert sum(k for _, k in layout) == m.n_unconstrained
-
-
 def test_latent_selects_index_range():
     m = stanli.Model(stan_code=STRUCTURED)
     _, report = stanli.laplace_whiten(m, latent=["s", "v"],
@@ -522,9 +515,11 @@ def test_default_pathfinder_draws_come_from_the_runtime():
         out = np.empty(m.n_unconstrained)
         err = ctypes.create_string_buffer(4096)
         interrupted = ctypes.c_int(0)
-        rc = lp._lib.stanli_pathfinder_mean_with_poll(
-            m._handle, 3, 1, num_draws, lp._dptr(out),
-            lp._abi.stanli_sample_poll_cb(), None, ctypes.byref(interrupted),
+        cb = lp._abi.stanli_run_callbacks()
+        lp._lib.stanli_run_callbacks_init(ctypes.byref(cb))
+        cb.interrupted = ctypes.pointer(interrupted)
+        rc = lp._lib.stanli_pathfinder_mean(
+            m._handle, 3, 1, num_draws, lp._dptr(out), ctypes.byref(cb),
             err, len(err))
         assert rc == 0, err.value
         return out
@@ -606,9 +601,9 @@ def test_callbacks_cannot_close_or_reenter_the_model_during_the_build():
                     lp._lib, "stanli_laplace_whiten",
                     track("builder", lp._lib.stanli_laplace_whiten)), \
                     mock.patch.object(
-                        lp._lib, "stanli_pathfinder_mean_with_poll",
+                        lp._lib, "stanli_pathfinder_mean",
                         track("pathfinder",
-                              lp._lib.stanli_pathfinder_mean_with_poll)):
+                              lp._lib.stanli_pathfinder_mean)):
                 warnings.simplefilter("ignore")
                 whitened, _ = stanli.laplace_whiten(
                     m, seed=1, init=None if init is None else q)

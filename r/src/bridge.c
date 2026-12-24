@@ -100,16 +100,16 @@ static int g_mode = RUNTIME_NONE;
 /* Every entry point the R side uses. A runtime must have the REQUIRED ones
  * to load. Older runtimes lack the OPTIONAL ones, and the calls that need
  * one say so: the data declarations (without them, data is written without
- * its declarations), stanli_compile_stan_for_model (stanli_compile_stan
- * instead), stanli_log_prob_batch (one point at a time on this thread), the
- * experimental Laplace whitening and the WALNUTS statistics. */
+ * its declarations), stanli_log_prob_batch (one point at a time on this
+ * thread), and the experimental Laplace whitening. */
 #define STANLI_ENTRY_POINTS(REQUIRED, OPTIONAL) \
   REQUIRED(abi_version)                         \
   REQUIRED(n_field_layouts)                     \
   REQUIRED(field_layouts)                       \
+  REQUIRED(model_opts_init)                     \
   REQUIRED(model_new_with_opts)                 \
+  REQUIRED(run_callbacks_init)                  \
   REQUIRED(compile_stan)                        \
-  OPTIONAL(compile_stan_for_model)              \
   OPTIONAL(data_declarations_new)               \
   OPTIONAL(parameter_declarations_new)          \
   OPTIONAL(data_declarations_free)              \
@@ -145,16 +145,16 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(thread_safe)                         \
   REQUIRED(resume_size)                         \
   REQUIRED(build_id)                            \
-  REQUIRED(bridgestan_data)                     \
-  OPTIONAL(model_bridgestan_data)               \
+  REQUIRED(model_bridgestan_data)               \
   REQUIRED(n_unconstrained)                     \
-  REQUIRED(grad_err)                            \
+  REQUIRED(grad)                                \
   OPTIONAL(log_prob_batch)                      \
-  REQUIRED(hessian_with_poll)                   \
-  OPTIONAL(model_whiten_lowrank)                \
+  REQUIRED(hessian)                             \
+  OPTIONAL(model_whiten)                        \
   OPTIONAL(laplace_whiten_opts_init)            \
   OPTIONAL(resolve_latent_indices)              \
   OPTIONAL(laplace_whiten)                      \
+  OPTIONAL(whitening_report_init)               \
   OPTIONAL(whitening_get_report)                \
   OPTIONAL(whitening_get_spec)                  \
   OPTIONAL(whitening_get_theta)                 \
@@ -168,31 +168,31 @@ static int g_mode = RUNTIME_NONE;
   OPTIONAL(variable_n_annotations)              \
   OPTIONAL(variable_annotation)                 \
   REQUIRED(unconstrain_inits)                   \
-  OPTIONAL(unconstrain_inits_partial)           \
   REQUIRED(constrain)                           \
   REQUIRED(sample_opts_init)                    \
+  REQUIRED(sample_report_init)                  \
+  REQUIRED(metric_opts_init)                    \
   REQUIRED(n_stored_draws)                      \
   REQUIRED(sample_opts_check)                   \
-  REQUIRED(sample_multi_metric)                 \
-  OPTIONAL(sample_walnuts_stats_init)           \
-  OPTIONAL(sample_walnuts_values_with_poll)     \
-  OPTIONAL(pathfinder_init_opts_init)           \
-  OPTIONAL(pathfinder_init_opts_check)          \
-  REQUIRED(pathfinder_inits_with_poll)          \
-  OPTIONAL(pathfinder_mean_with_poll)           \
-  OPTIONAL(pathfinder_start_draws)              \
+  REQUIRED(sample)                              \
+  REQUIRED(walnuts_opts_init)                   \
+  REQUIRED(sample_walnuts)                      \
+  REQUIRED(pathfinder_init_opts_init)           \
+  REQUIRED(pathfinder_init_opts_check)          \
+  REQUIRED(pathfinder_inits)                    \
+  REQUIRED(pathfinder_mean)                     \
+  REQUIRED(pathfinder_start_draws)              \
   REQUIRED(sampler_column_name)                 \
   REQUIRED(summary_stats)                       \
-  REQUIRED(diagnose_text)                       \
+  REQUIRED(diagnose_report)                     \
   REQUIRED(sampling_warnings)                   \
   REQUIRED(wa_n_columns)                        \
   REQUIRED(n_output_columns)                    \
-  REQUIRED(wa_seed_chain)                       \
   REQUIRED(wa_row)                              \
   REQUIRED(transformed_data_rng)                \
   REQUIRED(mir_has_transformed_data_rng)        \
   REQUIRED(optimize_opts_init)                  \
-  REQUIRED(optimize_with_poll)                  \
+  REQUIRED(optimize)                            \
   REQUIRED(fixed_param_opts_init)               \
   REQUIRED(fixed_param_opts_check)              \
   REQUIRED(fixed_param_n_draws)                 \
@@ -220,6 +220,7 @@ static void unbind_all(void){STANLI_ENTRY_POINTS(CLEAR, CLEAR)}
  * Returns the name of the first struct that differs, or NULL. */
 #define LAYOUT(T, f) {#T, #f, offsetof(T, f), sizeof(((T*)0)->f), sizeof(T)}
 static const stanli_field_layout k_layouts[] = {
+  LAYOUT(stanli_sample_opts, struct_size),
   LAYOUT(stanli_sample_opts, seed),
   LAYOUT(stanli_sample_opts, chains),
   LAYOUT(stanli_sample_opts, chain_id),
@@ -235,10 +236,18 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_sample_opts, resume_in),
   LAYOUT(stanli_sample_opts, resume_in_len),
   LAYOUT(stanli_sample_opts, resume_out),
+  LAYOUT(stanli_sample_opts, refresh),
+  LAYOUT(stanli_sample_opts, compute_values),
+  LAYOUT(stanli_sample_opts, log_messages),
+  LAYOUT(stanli_sample_opts, allow_relaxed),
+  LAYOUT(stanli_sample_report, struct_size),
   LAYOUT(stanli_sample_report, warmup_seconds),
   LAYOUT(stanli_sample_report, sampling_seconds),
   LAYOUT(stanli_sample_report, n_divergent),
   LAYOUT(stanli_sample_report, n_max_treedepth),
+  LAYOUT(stanli_sample_report, n_grad_evals),
+  LAYOUT(stanli_sample_report, setup_seconds),
+  LAYOUT(stanli_metric_opts, struct_size),
   LAYOUT(stanli_metric_opts, metric),
   LAYOUT(stanli_metric_opts, inv_metric),
   LAYOUT(stanli_metric_opts, step_size),
@@ -246,6 +255,29 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_metric_opts, adapt_metric),
   LAYOUT(stanli_metric_opts, adapted_step_size),
   LAYOUT(stanli_metric_opts, adapted_inv_metric),
+  LAYOUT(stanli_run_callbacks, struct_size),
+  LAYOUT(stanli_run_callbacks, poll),
+  LAYOUT(stanli_run_callbacks, poll_user),
+  LAYOUT(stanli_run_callbacks, progress),
+  LAYOUT(stanli_run_callbacks, progress_user),
+  LAYOUT(stanli_run_callbacks, log),
+  LAYOUT(stanli_run_callbacks, log_user),
+  LAYOUT(stanli_run_callbacks, draw),
+  LAYOUT(stanli_run_callbacks, draw_user),
+  LAYOUT(stanli_run_callbacks, step),
+  LAYOUT(stanli_run_callbacks, step_user),
+  LAYOUT(stanli_run_callbacks, path),
+  LAYOUT(stanli_run_callbacks, path_user),
+  LAYOUT(stanli_run_callbacks, interrupted),
+  LAYOUT(stanli_walnuts_opts, struct_size),
+  LAYOUT(stanli_walnuts_opts, seed),
+  LAYOUT(stanli_walnuts_opts, chain_id),
+  LAYOUT(stanli_walnuts_opts, warmup),
+  LAYOUT(stanli_walnuts_opts, samples),
+  LAYOUT(stanli_walnuts_opts, max_error),
+  LAYOUT(stanli_walnuts_opts, init_radius),
+  LAYOUT(stanli_walnuts_opts, init),
+  LAYOUT(stanli_optimize_opts, struct_size),
   LAYOUT(stanli_optimize_opts, seed),
   LAYOUT(stanli_optimize_opts, chain_id),
   LAYOUT(stanli_optimize_opts, iter),
@@ -259,6 +291,7 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_optimize_opts, history_size),
   LAYOUT(stanli_optimize_opts, init_radius),
   LAYOUT(stanli_optimize_opts, init),
+  LAYOUT(stanli_fixed_param_opts, struct_size),
   LAYOUT(stanli_fixed_param_opts, seed),
   LAYOUT(stanli_fixed_param_opts, chains),
   LAYOUT(stanli_fixed_param_opts, chain_id),
@@ -267,11 +300,13 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_fixed_param_opts, init_radius),
   LAYOUT(stanli_fixed_param_opts, inits),
   LAYOUT(stanli_fixed_param_opts, refresh),
+  LAYOUT(stanli_laplace_opts, struct_size),
   LAYOUT(stanli_laplace_opts, seed),
   LAYOUT(stanli_laplace_opts, draws),
   LAYOUT(stanli_laplace_opts, jacobian),
   LAYOUT(stanli_laplace_opts, calculate_lp),
   LAYOUT(stanli_laplace_opts, refresh),
+  LAYOUT(stanli_pathfinder_opts, struct_size),
   LAYOUT(stanli_pathfinder_opts, seed),
   LAYOUT(stanli_pathfinder_opts, chain_id),
   LAYOUT(stanli_pathfinder_opts, num_paths),
@@ -291,6 +326,7 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_pathfinder_opts, psis_resample),
   LAYOUT(stanli_pathfinder_opts, calculate_lp),
   LAYOUT(stanli_pathfinder_opts, refresh),
+  LAYOUT(stanli_variational_opts, struct_size),
   LAYOUT(stanli_variational_opts, seed),
   LAYOUT(stanli_variational_opts, chain_id),
   LAYOUT(stanli_variational_opts, algorithm),
@@ -305,13 +341,14 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_variational_opts, output_samples),
   LAYOUT(stanli_variational_opts, init_radius),
   LAYOUT(stanli_variational_opts, init),
+  LAYOUT(stanli_pathfinder_init_opts, struct_size),
   LAYOUT(stanli_pathfinder_init_opts, num_iterations),
   LAYOUT(stanli_pathfinder_init_opts, num_elbo_draws),
   LAYOUT(stanli_pathfinder_init_opts, history_size),
   LAYOUT(stanli_pathfinder_init_opts, init_radius),
+  LAYOUT(stanli_model_opts, struct_size),
   LAYOUT(stanli_model_opts, seed),
   LAYOUT(stanli_model_opts, threads_per_chain),
-  LAYOUT(stanli_model_opts, allow_interpreter),
   LAYOUT(stanli_model_opts, execution_report),
   LAYOUT(stanli_model_opts, parallel_write_array),
   LAYOUT(stanli_model_opts, parallel_blas),
@@ -324,9 +361,6 @@ static const char* layout_mismatch(void) {
   for (size_t i = 0; i < sizeof k_layouts / sizeof k_layouts[0]; ++i) {
     const stanli_field_layout* ours = &k_layouts[i];
     const char* type = ours->type;
-    if (strcmp(type, "stanli_pathfinder_init_opts") == 0 &&
-        p_pathfinder_init_opts_init == NULL)
-      continue;
     int found = 0;
     for (int64_t j = 0; j < n && !found; ++j) {
       if (strcmp(runtime[j].type, type) != 0 ||
@@ -405,8 +439,7 @@ SEXP stanli_bridge_load(SEXP path) {
     return load_failed(msg);
   }
   BIND_REQUIRED(n_field_layouts)
-  BIND_REQUIRED(field_layouts)
-  BIND_OPTIONAL(pathfinder_init_opts_init) {
+  BIND_REQUIRED(field_layouts) {
     const char* bad = layout_mismatch();
     if (bad != NULL) {
       char msg[768];
@@ -536,8 +569,7 @@ static void flush_messages_cb(void* unused) {
 }
 
 SEXP stanli_r_model_new(SEXP mir, SEXP data_json, SEXP seed,
-                        SEXP threads_per_chain, SEXP allow_interpreter,
-                        SEXP parallel_blas) {
+                        SEXP threads_per_chain, SEXP parallel_blas) {
   require_loaded();
   char err[8192];
   err[0] = '\0';
@@ -546,12 +578,11 @@ SEXP stanli_r_model_new(SEXP mir, SEXP data_json, SEXP seed,
   const uint32_t construction_seed = (uint32_t)asReal(seed);
   const int threads = asInteger(threads_per_chain);
   if (threads < 1) error("threads_per_chain must be positive");
-  stanli_model_opts opts = {construction_seed,
-                            threads,
-                            asLogical(allow_interpreter) == TRUE,
-                            0,
-                            0,
-                            asLogical(parallel_blas) == TRUE};
+  stanli_model_opts opts;
+  p_model_opts_init(&opts);
+  opts.seed = construction_seed;
+  opts.threads_per_chain = threads;
+  opts.parallel_blas = asLogical(parallel_blas) == TRUE;
   stanli_model* m = p_model_new_with_opts(text, data, &opts, err, sizeof err);
   flush_messages();
   if (m == NULL) error("%s", err[0] ? err : "stanli: model compilation failed");
@@ -636,12 +667,9 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP file,
   const char** paths = (const char**)R_alloc(count, sizeof(char*));
   for (size_t i = 0; i < count; ++i)
     paths[i] = Rf_translateCharUTF8(STRING_ELT(include_paths, i));
-  __typeof__(stanli_compile_stan)* compile =
-      asLogical(model_only) == TRUE && p_compile_stan_for_model != NULL
-          ? p_compile_stan_for_model
-          : p_compile_stan;
-  stanli_compilation* c = compile(Rf_translateCharUTF8(STRING_ELT(code, 0)),
-                                  file_label(file), paths, count);
+  stanli_compilation* c = p_compile_stan(
+      Rf_translateCharUTF8(STRING_ELT(code, 0)), file_label(file), paths, count,
+      asLogical(model_only) == TRUE);
   flush_messages();
   if (c == NULL) error("stanli: out of memory compiling Stan source");
   const char* mir = p_compilation_mir(c);
@@ -778,17 +806,9 @@ SEXP stanli_r_model_bridgestan_data(SEXP m, SEXP data, SEXP mir, SEXP name,
   const char* data_s = Rf_translateCharUTF8(STRING_ELT(data, 0));
   const char* mir_s = Rf_translateCharUTF8(STRING_ELT(mir, 0));
   const char* name_s = Rf_translateCharUTF8(STRING_ELT(name, 0));
-  char* payload = NULL;
-  if (p_model_bridgestan_data != NULL) {
-    payload = p_model_bridgestan_data(model_ptr(m), data_s, mir_s, name_s, err,
-                                      sizeof err);
-  } else if (asLogical(is_whitened) == TRUE) {
-    error(
-        "this stanli runtime does not support bridgestan_data() on a "
-        "whitened model. " OLDER_RUNTIME_ADVICE);
-  } else {
-    payload = p_bridgestan_data(data_s, mir_s, name_s, err, sizeof err);
-  }
+  (void)is_whitened;
+  char* payload = p_model_bridgestan_data(model_ptr(m), data_s, mir_s, name_s,
+                                          err, sizeof err);
   if (payload == NULL) error("%s", err[0] ? err : "bridgestan_data failed");
   return take_owned_utf8(payload);
 }
@@ -825,7 +845,7 @@ SEXP stanli_r_write_array(SEXP m, SEXP q) {
   return out;
 }
 
-/* An error for a failed stanli_grad_err, by its stanli_eval_status. */
+/* An error for a failed stanli_grad, by its stanli_eval_status. */
 static void eval_error(int status, const char* message) {
   const char* what =
       status == STANLI_EVAL_REJECTED ? "the log density rejected this point"
@@ -846,7 +866,7 @@ SEXP stanli_r_log_prob(SEXP m, SEXP q) {
     error("upars must contain %lld unconstrained values", (long long)n);
   double lp = 0;
   char err[4096];
-  const int status = p_grad_err(mm, REAL(q), &lp, NULL, err, sizeof err);
+  const int status = p_grad(mm, REAL(q), 1, &lp, NULL, err, sizeof err);
   flush_messages();
   if (status != 0) eval_error(status, err);
   return ScalarReal(lp);
@@ -895,7 +915,7 @@ SEXP stanli_r_log_prob_batch(SEXP m, SEXP q, SEXP jacobian, SEXP threads) {
     char why[4096];
     for (R_xlen_t d = 0; d < n_draws; ++d) {
       const int s =
-          p_grad_err(mm, REAL(q) + d * n, REAL(lp) + d, NULL, why, sizeof why);
+          p_grad(mm, REAL(q) + d * n, 1, REAL(lp) + d, NULL, why, sizeof why);
       INTEGER(status)[d] = s;
       if (s != STANLI_EVAL_OK && rc == STANLI_EVAL_OK) {
         rc = s;
@@ -943,8 +963,9 @@ SEXP stanli_r_unconstrain_inits(SEXP m, SEXP json) {
   SEXP q = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
   char err[4096];
   err[0] = '\0';
-  const int rc = p_unconstrain_inits(mm, CHAR(STRING_ELT(json, 0)), REAL(q),
-                                     err, sizeof err);
+  const int rc =
+      p_unconstrain_inits(mm, CHAR(STRING_ELT(json, 0)), NULL, 0,
+                          n > 0 ? REAL(q) : NULL, (size_t)n, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(1);
@@ -956,8 +977,6 @@ SEXP stanli_r_unconstrain_inits(SEXP m, SEXP json) {
 
 SEXP stanli_r_unconstrain_inits_partial(SEXP m, SEXP json, SEXP fallback_q) {
   require_loaded();
-  if (p_unconstrain_inits_partial == NULL)
-    error("loaded stanli runtime does not support partial init unconstraining");
   stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (TYPEOF(fallback_q) != REALSXP)
@@ -966,7 +985,7 @@ SEXP stanli_r_unconstrain_inits_partial(SEXP m, SEXP json, SEXP fallback_q) {
   SEXP q = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
   char err[4096];
   err[0] = '\0';
-  const int rc = p_unconstrain_inits_partial(
+  const int rc = p_unconstrain_inits(
       mm, CHAR(STRING_ELT(json, 0)), fb_len > 0 ? REAL(fallback_q) : NULL,
       fb_len, n > 0 ? REAL(q) : NULL, (size_t)n, err, sizeof err);
   flush_messages();
@@ -978,17 +997,20 @@ SEXP stanli_r_unconstrain_inits_partial(SEXP m, SEXP json, SEXP fallback_q) {
   return q;
 }
 
-SEXP stanli_r_grad(SEXP m, SEXP q) {
+SEXP stanli_r_grad(SEXP m, SEXP q, SEXP jacobian) {
   require_loaded();
   stanli_model* mm = model_ptr(m);
   const int64_t n = p_n_unconstrained(mm);
   if (XLENGTH(q) != n)
     error("q has %lld elements, model has %lld unconstrained parameters",
           (long long)XLENGTH(q), (long long)n);
+  const int use_jacobian = asLogical(jacobian);
+  if (use_jacobian == NA_LOGICAL) error("jacobian must be TRUE or FALSE");
   SEXP grad = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
   double lp = 0;
   char err[4096];
-  const int status = p_grad_err(mm, REAL(q), &lp, REAL(grad), err, sizeof err);
+  const int status = p_grad(mm, REAL(q), use_jacobian == TRUE, &lp, REAL(grad),
+                            err, sizeof err);
   flush_messages();
   if (status != 0) {
     UNPROTECT(1);
@@ -1080,9 +1102,12 @@ SEXP stanli_r_hessian(SEXP m, SEXP q) {
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
   const int rc =
-      p_hessian_with_poll(mm, REAL(q), &lp, REAL(grad), REAL(hess), sample_poll,
-                          NULL, &interrupted, err, sizeof err);
+      p_hessian(mm, REAL(q), &lp, REAL(grad), REAL(hess), &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(2);
@@ -1107,7 +1132,7 @@ SEXP stanli_r_hessian(SEXP m, SEXP q) {
 
 static void require_whiten(void) {
   require_loaded();
-  if (p_model_whiten_lowrank == NULL || p_n_param_blocks == NULL ||
+  if (p_model_whiten == NULL || p_n_param_blocks == NULL ||
       p_param_block_name == NULL || p_param_block_size == NULL ||
       p_variable_n_annotations == NULL || p_variable_annotation == NULL)
     error(
@@ -1117,10 +1142,10 @@ static void require_whiten(void) {
 static void require_laplace_whiten(void) {
   require_whiten();
   if (p_laplace_whiten_opts_init == NULL || p_laplace_whiten == NULL ||
-      p_whitening_get_report == NULL || p_whitening_get_spec == NULL ||
-      p_whitening_get_theta == NULL || p_whitening_outer_message == NULL ||
-      p_whitening_n_warnings == NULL || p_whitening_warning == NULL ||
-      p_whitening_free == NULL)
+      p_whitening_report_init == NULL || p_whitening_get_report == NULL ||
+      p_whitening_get_spec == NULL || p_whitening_get_theta == NULL ||
+      p_whitening_outer_message == NULL || p_whitening_n_warnings == NULL ||
+      p_whitening_warning == NULL || p_whitening_free == NULL)
     error(
         "this stanli runtime has no laplace_whiten "
         "builder. " OLDER_RUNTIME_ADVICE);
@@ -1185,9 +1210,9 @@ SEXP stanli_r_model_whiten(SEXP m, SEXP q_hat, SEXP perm, SEXP col_ptr,
   }
   char err[4096];
   err[0] = '\0';
-  stanli_model* out = p_model_whiten_lowrank(
-      inner, REAL(q_hat), n, perm_i, col_i, row_i, REAL(values),
-      (int64_t)XLENGTH(values), k, c, b, w, err, sizeof err);
+  stanli_model* out =
+      p_model_whiten(inner, REAL(q_hat), n, perm_i, col_i, row_i, REAL(values),
+                     (int64_t)XLENGTH(values), k, c, b, w, err, sizeof err);
   flush_messages();
   if (out == NULL) error("%s", err[0] ? err : "stanli: whitening failed");
   SEXP ext = PROTECT(R_MakeExternalPtr(out, R_NilValue, R_NilValue));
@@ -1376,9 +1401,13 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
   stanli_whitening* r =
-      p_laplace_whiten(mm, REAL(q_start), (int64_t)XLENGTH(latent), iu, &o,
-                       sample_poll, NULL, &interrupted, err, sizeof err);
+      p_laplace_whiten(mm, REAL(q_start), (int64_t)XLENGTH(latent), iu, &o, &cb,
+                       err, sizeof err);
   flush_messages();
   if (interrupted) return interrupted_result();
   if (r == NULL) error("laplace_whiten: %s", err[0] ? err : "unknown error");
@@ -1386,6 +1415,7 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
   /* Copy everything out before any R allocation, which could jump past the
    * free. */
   stanli_whitening_report rep;
+  p_whitening_report_init(&rep);
   p_whitening_get_report(r, &rep);
   const int64_t k = rep.rank;
   double* q_hat = (double*)R_alloc((size_t)n, sizeof(double));
@@ -1660,15 +1690,20 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   SEXP fields = PROTECT(
       extract_named_options(options, "stanli_r_pathfinder_inits", keys,
                             (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
-  const int num_iterations = asInteger(VECTOR_ELT(fields, 0));
-  const int num_elbo_draws = asInteger(VECTOR_ELT(fields, 1));
-  const int history_size = asInteger(VECTOR_ELT(fields, 2));
-  const double init_radius = asReal(VECTOR_ELT(fields, 3));
+  stanli_pathfinder_init_opts po;
+  p_pathfinder_init_opts_init(&po);
+  po.num_iterations = asInteger(VECTOR_ELT(fields, 0));
+  po.num_elbo_draws = asInteger(VECTOR_ELT(fields, 1));
+  po.history_size = asInteger(VECTOR_ELT(fields, 2));
+  po.init_radius = asReal(VECTOR_ELT(fields, 3));
   UNPROTECT(1);
-  const int rc = p_pathfinder_inits_with_poll(
-      mm, (uint32_t)asInteger(seed), asInteger(chain_id), nchain,
-      num_iterations, num_elbo_draws, history_size, init_radius, raw, NULL,
-      NULL, sample_poll, NULL, &interrupted, err, sizeof err);
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
+  const int rc =
+      p_pathfinder_inits(mm, (uint32_t)asInteger(seed), asInteger(chain_id),
+                         nchain, &po, raw, &cb, err, sizeof err);
   flush_messages();
   if (rc != 0)
     error("Pathfinder initialization failed: %s",
@@ -1696,24 +1731,19 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
   /* 0 lets the runtime choose the count (laplace_whiten's default). */
   if (ndraw == NA_INTEGER || ndraw < 0)
     error("num_draws must be 0 (the default) or positive");
-  if (p_pathfinder_mean_with_poll == NULL)
-    error(
-        "this stanli runtime does not support "
-        "pathfinder_mean(). " OLDER_RUNTIME_ADVICE);
-  if (ndraw == 0 && p_pathfinder_start_draws == NULL)
-    error(
-        "this stanli runtime does not support default Pathfinder draw "
-        "counts. " OLDER_RUNTIME_ADVICE);
   const int64_t n = p_n_unconstrained(mm);
   const uint32_t u_seed = check_uint32_seed(seed, "seed");
   const int cid = asInteger(chain_id);
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
   SEXP out = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
-  const int rc = p_pathfinder_mean_with_poll(
-      mm, u_seed, cid, ndraw, n > 0 ? REAL(out) : NULL, sample_poll, NULL,
-      &interrupted, err, sizeof err);
+  const int rc = p_pathfinder_mean(
+      mm, u_seed, cid, ndraw, n > 0 ? REAL(out) : NULL, &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(1);
@@ -1896,6 +1926,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   const int* col_idx = parse_keep_cols(keep_cols, ncol, &n_keep);
   stanli_sample_report* reports =
       (stanli_sample_report*)R_alloc((size_t)nchain, sizeof(*reports));
+  for (int64_t c = 0; c < nchain; ++c) p_sample_report_init(&reports[c]);
 
   char err[4096];
   err[0] = '\0';
@@ -1908,6 +1939,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
       metric_list, "stanli_r_sample metric options", metric_keys,
       (R_xlen_t)(sizeof(metric_keys) / sizeof(metric_keys[0]))));
   stanli_metric_opts mo;
+  p_metric_opts_init(&mo);
   mo.metric = asInteger(VECTOR_ELT(metric_fields, 0));
   SEXP inv_metric_in = VECTOR_ELT(metric_fields, 1);
   mo.inv_metric = XLENGTH(inv_metric_in) > 0 ? REAL(inv_metric_in) : NULL;
@@ -1951,11 +1983,17 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   }
 
   int interrupted = 0;
+  o.refresh = refresh_rate;
+  o.log_messages = 1;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.progress = refresh_rate > 0 ? sample_progress : NULL;
+  cb.progress_user = &o.max_depth;
+  cb.interrupted = &interrupted;
   messages_shown = asLogical(show_messages) == TRUE;
-  const int failed = p_sample_multi_metric(
-      mm, &o, &mo, refresh_rate, raw_buf, stats_buf, vals_buf,
-      refresh_rate > 0 ? sample_progress : NULL, &o.max_depth, sample_poll,
-      NULL, &interrupted, reports, err, sizeof err);
+  const int failed = p_sample(mm, &o, &mo, NULL, raw_buf, stats_buf, vals_buf,
+                              &cb, reports, err, sizeof err);
   flush_messages();
   messages_shown = 1;
   if (failed < 0) {
@@ -2107,8 +2145,9 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
     error("stanli: out of memory");
   }
   buf[0] = '\0';
-  const int64_t need = p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm,
-                                       packed_stats, depth, buf, cap);
+  const int64_t need =
+      p_diagnose_report(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
+                        depth, NULL, NULL, buf, cap);
   if (need > (int64_t)cap) {
     char* grown = (char*)realloc(buf, (size_t)need);
     if (grown == NULL) {
@@ -2118,8 +2157,8 @@ SEXP stanli_r_diagnose(SEXP draws, SEXP dims, SEXP names, SEXP stats,
       error("stanli: out of memory");
     }
     buf = grown;
-    p_diagnose_text(packed_draws, nchain, ndraw, ncol, nm, packed_stats, depth,
-                    buf, (size_t)need);
+    p_diagnose_report(packed_draws, nchain, ndraw, ncol, nm, packed_stats,
+                      depth, NULL, NULL, buf, (size_t)need);
   }
   free(packed_draws);
   free(packed_stats);
@@ -2154,9 +2193,12 @@ SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
   char err[4096];
   err[0] = '\0';
   int interrupted = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
   const int rc =
-      p_optimize_with_poll(mm, &o, REAL(q), REAL(vals), &lp, sample_poll, NULL,
-                           &interrupted, err, sizeof err);
+      p_optimize(mm, &o, REAL(q), REAL(vals), &lp, &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(2);
@@ -2271,10 +2313,15 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   run_log log;
   run_log_init(&log, o.refresh > 0);
   int interrupted = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.log = run_logger;
+  cb.log_user = &log;
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
   SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)o.chains));
   const int rc =
-      p_fixed_param(mm, &o, vals_buf, REAL(seconds), run_logger, &log,
-                    sample_poll, NULL, &interrupted, err, sizeof err);
+      p_fixed_param(mm, &o, vals_buf, REAL(seconds), &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(1);
@@ -2351,10 +2398,6 @@ static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
 SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   require_loaded();
   poll_reset();
-  if (p_sample_walnuts_values_with_poll == NULL &&
-      p_sample_walnuts_stats_init == NULL)
-    error(
-        "this stanli runtime cannot run WALNUTS from R. " OLDER_RUNTIME_ADVICE);
   stanli_model* mm = model_ptr(m);
   static const char* const keys[] = {"seed",     "chains",     "warmup",
                                      "samples",  "max_error",  "refresh",
@@ -2382,7 +2425,6 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   const int64_t width = p_n_output_columns(mm);
   int64_t n_keep = width;
   const int* col_idx = parse_keep_cols(keep_cols, width, &n_keep);
-  const int wa = p_wa_n_columns(mm) > 0;
   const int ncols = p_n_sampler_columns();
   int lp_col = -1, step_col = -1;
   for (int c = 0; c < ncols; ++c) {
@@ -2410,12 +2452,11 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   double* samp_out = REAL(sampler);
   const R_xlen_t plane = (R_xlen_t)run.samples * (R_xlen_t)nchain;
   SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
-  const int use_poll = p_sample_walnuts_values_with_poll != NULL;
 
   for (int32_t ch = 0; ch < nchain; ++ch) {
     run.chain = first_chain + ch;
     run.interrupted = 0;
-    run.can_poll = use_poll;
+    run.can_poll = 1;
     run.polled = clock();
     const double* init_ch =
         has_inits ? REAL(inits) + (size_t)ch * (size_t)n : NULL;
@@ -2424,19 +2465,24 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
         vals_buf + (size_t)ch * (size_t)run.samples * (size_t)width;
     char err[4096];
     err[0] = '\0';
+    stanli_walnuts_opts wo;
+    p_walnuts_opts_init(&wo);
+    wo.seed = seed;
+    wo.chain_id = run.chain;
+    wo.warmup = run.warmup;
+    wo.samples = run.samples;
+    wo.max_error = max_error;
+    wo.init_radius = init_radius;
+    wo.init = init_ch;
+    stanli_run_callbacks cb;
+    p_run_callbacks_init(&cb);
+    cb.step = walnuts_progress;
+    cb.step_user = &run;
+    cb.poll = sample_poll;
+    cb.interrupted = &run.interrupted;
     const double t0 = walnuts_wall_seconds();
-    int rc = 0;
-    if (use_poll) {
-      rc = p_sample_walnuts_values_with_poll(
-          mm, seed, run.chain, run.warmup, run.samples, max_error, init_radius,
-          init_ch, raw_ch, chain_stats, vals_ch, walnuts_progress, &run,
-          sample_poll, NULL, &run.interrupted, err, sizeof err);
-    } else {
-      rc = p_sample_walnuts_stats_init(mm, seed, run.chain, run.warmup,
-                                       run.samples, max_error, init_radius,
-                                       init_ch, raw_ch, chain_stats,
-                                       walnuts_progress, &run, err, sizeof err);
-    }
+    const int rc = p_sample_walnuts(mm, &wo, raw_ch, chain_stats, vals_ch, &cb,
+                                    err, sizeof err);
     REAL(seconds)[ch] = walnuts_wall_seconds() - t0;
     flush_messages();
     if (rc != 0) {
@@ -2446,20 +2492,6 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
     if (run.interrupted) {
       UNPROTECT(2);
       return interrupted_result();
-    }
-    if (!use_poll) {
-      if (wa) p_wa_seed_chain(mm, seed, (uint32_t)run.chain);
-      for (int64_t s = 0; s < run.samples; ++s) {
-        const double* q = raw_ch + s * n;
-        double* row = vals_ch + s * width;
-        const int bad = wa ? p_wa_row(mm, q, row) : p_constrain(mm, q, row);
-        if (bad != 0) {
-          flush_messages();
-          UNPROTECT(2);
-          error("write_array failed on draw %lld", (long long)(s + 1));
-        }
-      }
-      flush_messages();
     }
     const R_xlen_t col_off = (R_xlen_t)ch * (R_xlen_t)run.samples;
     for (int64_t s = 0; s < run.samples; ++s) {
@@ -2514,9 +2546,14 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
   run_log log;
   run_log_init(&log, o.refresh > 0);
   int interrupted = 0;
-  const int rc = p_laplace_sample(
-      mm, &o, REAL(mode), vals_buf, REAL(values[1]), REAL(values[2]),
-      run_logger, &log, sample_poll, NULL, &interrupted, err, sizeof err);
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.log = run_logger;
+  cb.log_user = &log;
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
+  const int rc = p_laplace_sample(mm, &o, REAL(mode), vals_buf, REAL(values[1]),
+                                  REAL(values[2]), &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(2);
@@ -2589,9 +2626,14 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   run_log_init(&log, o.refresh > 0);
   int interrupted = 0;
   int64_t rows = 0;
-  const int rc =
-      p_pathfinder(mm, &o, raw, lp, lp_approx, path, &rows, run_logger, &log,
-                   sample_poll, NULL, &interrupted, err, sizeof err);
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.log = run_logger;
+  cb.log_user = &log;
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
+  const int rc = p_pathfinder(mm, &o, raw, lp, lp_approx, path, &rows, &cb, err,
+                              sizeof err);
   flush_messages();
   if (rc != 0) error("pathfinder failed: %s", err[0] ? err : "(no message)");
   if (interrupted) return interrupted_result();
@@ -2661,9 +2703,15 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
   run_log log;
   run_log_init(&log, refresh > 0);
   int interrupted = 0;
-  const int rc = p_variational(
-      mm, &o, REAL(values[0]), vals_buf, REAL(values[2]), REAL(values[3]),
-      run_logger, &log, sample_poll, NULL, &interrupted, err, sizeof err);
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  cb.log = run_logger;
+  cb.log_user = &log;
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
+  const int rc =
+      p_variational(mm, &o, REAL(values[0]), vals_buf, REAL(values[2]),
+                    REAL(values[3]), &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) {
     UNPROTECT(3);

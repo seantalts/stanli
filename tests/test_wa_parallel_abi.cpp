@@ -85,8 +85,7 @@ std::string account(const Model& m, int parallel_write_array) {
     << "\n";
   for (int64_t i = 0; i < cols; ++i)
     o << stanli_wa_column_name(model, i) << " ";
-  o << "\nwarnings [" << stanli_warnings(model) << "] td_rng "
-    << stanli_transformed_data_rng(model) << " reduce_sum "
+  o << "\ntd_rng " << stanli_transformed_data_rng(model) << " reduce_sum "
     << stanli_reduce_sum_count(model) << "\n";
 
   std::vector<double> q(static_cast<size_t>(n));
@@ -94,7 +93,7 @@ std::string account(const Model& m, int parallel_write_array) {
     q[static_cast<size_t>(i)] = 0.1 + 0.05 * static_cast<double>(i % 7);
   double lp = 0;
   std::vector<double> grad(static_cast<size_t>(n));
-  const int grc = stanli_grad(model, q.data(), &lp, grad.data());
+  const int grc = stanli_grad(model, q.data(), 1, &lp, grad.data(), nullptr, 0);
   o << "grad rc " << grc;
   put_bits(o, lp);
   for (double g : grad) put_bits(o, g);
@@ -102,7 +101,7 @@ std::string account(const Model& m, int parallel_write_array) {
 
   if (cols > 0) {
     std::vector<double> row(static_cast<size_t>(cols));
-    stanli_wa_seed_chain(model, 99, 0);
+    stanli_wa_seed(model, 99, 0);
     const int rc = stanli_wa_row(model, q.data(), row.data());
     o << "wa_row rc " << rc;
     for (double v : row) put_bits(o, v);
@@ -120,9 +119,9 @@ std::string account(const Model& m, int parallel_write_array) {
   const int64_t width = cols > 0 ? cols : n_con;
   std::vector<double> draws(static_cast<size_t>(so.chains * rows * n));
   std::vector<double> values(static_cast<size_t>(so.chains * rows * width));
-  const int src = stanli_sample_multi_metric(
-      model, &so, nullptr, 0, draws.data(), nullptr, values.data(), nullptr,
-      nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+  const int src =
+      stanli_sample(model, &so, nullptr, nullptr, draws.data(), nullptr,
+                    values.data(), nullptr, nullptr, err, sizeof err);
   o << "sample rc " << src;
   for (double d : draws) put_bits(o, d);
   o << "\nvalues";

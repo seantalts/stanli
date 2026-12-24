@@ -7,14 +7,14 @@
  * different handles may run at the same time on different threads,
  * construction and compilation included (the embedded compiler runs one
  * compilation at a time by itself). One handle is NOT safe for concurrent
- * use. A call that evaluates the model (stanli_grad, stanli_grad_err,
- * stanli_log_prob_batch, stanli_hessian*, stanli_constrain, stanli_wa_row,
- * stanli_wa_seed*, stanli_unconstrain_inits, the samplers, optimize,
- * stanli_laplace_whiten and the other algorithms) uses the handle's own
- * executors and its stanli_wa_seed stream, so at most one such call may run on
- * a handle at a time, and none while stanli_model_free runs. Calls that only
- * read what construction fixed (counts, names, variables, layouts, warnings,
- * messages, stanli_resume_size) may run at any time while the handle lives. A
+ * use. A call that evaluates the model (stanli_grad, stanli_log_prob_batch,
+ * stanli_hessian, stanli_constrain, stanli_wa_row, stanli_wa_seed,
+ * stanli_unconstrain_inits, the samplers, optimize, stanli_laplace_whiten and
+ * the other algorithms) uses the handle's own executors and its stanli_wa_seed
+ * stream, so at most one such call may run on a handle at a time, and none
+ * while stanli_model_free runs. Calls that only read what construction fixed
+ * (counts, names, variables, layouts, messages, stanli_resume_size,
+ * stanli_model_has_print) may run at any time while the handle lives. A
  * call's callbacks (progress, poll, log) run on the calling thread during the
  * call and must not evaluate the same handle. A sampling call runs its chains
  * on threads of its own; that is internal to the call. To evaluate one model on
@@ -49,21 +49,21 @@ typedef struct stanli_model stanli_model;
  * from the wrong seed with the wrong step size. A binding must compare
  * this against the value it was compiled against before calling
  * anything, and refuse on a mismatch. */
-#define STANLI_ABI_VERSION 8
+#define STANLI_ABI_VERSION 9
 int stanli_abi_version(void);
 
 /* 1 if this build embeds stanc3, else 0. */
 int stanli_has_embedded_stanc(void);
 
 /* Model construction options. Call stanli_model_opts_init before setting
- * fields: seed 1, threads_per_chain STANLI_THREADS_PER_CHAIN_AUTO,
- * allow_interpreter 1, execution_report 0, parallel_write_array
+ * fields: struct_size sizeof(stanli_model_opts), seed 1, threads_per_chain
+ * STANLI_THREADS_PER_CHAIN_AUTO, execution_report 0, parallel_write_array
  * STANLI_PARALLEL_WA_AUTO, parallel_blas 0.
  *
  * seed is the model-construction seed: RNG calls in transformed data draw from
  * create_rng(seed, 0) once, when the model is built, exactly as CmdStan's
  * generated constructor does, so the same seed reproduces the same transformed
- * data. Generated-quantities draws are separate; see stanli_wa_seed_chain.
+ * data. Generated-quantities draws are separate; see stanli_wa_seed.
  *
  * threads_per_chain is STANLI_THREADS_PER_CHAIN_AUTO (0, the default) or
  * positive; >1 requires stanli_thread_safe(). Eligible reduce_sum calls
@@ -95,10 +95,6 @@ int stanli_has_embedded_stanc(void);
  * spare threads are used or not. Set 1 to keep every chain on one thread and
  * skip automatic loop outlining.
  *
- * allow_interpreter 0 makes construction fail, naming the parts, when parts
- * of the model have no compiled path and would run through the MIR
- * interpreter.
- *
  * execution_report 1 emits the execution manifest, then the host's
  * write_array selection, through the diagnostic sink while the model is
  * built.
@@ -129,14 +125,57 @@ typedef enum {
 } stanli_parallel_wa;
 #define STANLI_THREADS_PER_CHAIN_AUTO 0
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int threads_per_chain;
-  int allow_interpreter;
   int execution_report;
   int parallel_write_array; /* a stanli_parallel_wa */
   int parallel_blas;
 } stanli_model_opts;
 void stanli_model_opts_init(stanli_model_opts* o);
+
+/* Unified callback table passed to long-running algorithms. Call
+ * stanli_run_callbacks_init before setting fields. Any unused callback pointer
+ * may be null.
+ *
+ * poll: asked on the calling thread about every 100 ms; nonzero stops the run
+ *   and sets *interrupted = 1 when interrupted is non-null.
+ * progress: completed NUTS transitions selected by refresh (on calling thread).
+ * log: service log lines (level 0 info, 1 warning, 2 error; on calling thread).
+ * draw: per-stored-draw streaming callback for NUTS (may run on worker thread).
+ * step: per-transition callback for single-chain WALNUTS.
+ * path: per-L-BFGS-iterate callback for Pathfinder.
+ * interrupted: optional out-flag set to 1 when poll stops the run, else 0. */
+typedef int (*stanli_sample_poll_cb)(void* user);
+typedef void (*stanli_sample_progress_cb)(int32_t chain_id, int64_t iteration,
+                                          int64_t total, int32_t warmup,
+                                          int64_t n_divergent,
+                                          int64_t n_max_treedepth, void* user);
+typedef void (*stanli_log_cb)(int32_t level, const char* text, void* user);
+typedef void (*stanli_sample_draw_cb)(int32_t chain_index, int64_t stored_index,
+                                      const double* q, const double* stats,
+                                      const double* wa_values, int64_t n_wa,
+                                      const char* wa_error, void* user);
+typedef void (*stanli_draw_cb)(int32_t i, int32_t warmup, void* user);
+typedef void (*stanli_path_cb)(int32_t iter, double lp, void* user);
+
+typedef struct {
+  size_t struct_size;
+  stanli_sample_poll_cb poll;
+  void* poll_user;
+  stanli_sample_progress_cb progress;
+  void* progress_user;
+  stanli_log_cb log;
+  void* log_user;
+  stanli_sample_draw_cb draw;
+  void* draw_user;
+  stanli_draw_cb step;
+  void* step_user;
+  stanli_path_cb path;
+  void* path_user;
+  int* interrupted;
+} stanli_run_callbacks;
+void stanli_run_callbacks_init(stanli_run_callbacks* cb);
 
 /* Compile stanli portable MIR (the STANLI6 text that stanli-compile, the
  * embedded compiler, stanli_compile_stan and the JavaScript compiler write)
@@ -151,38 +190,16 @@ stanli_model* stanli_model_new_with_opts(const char* mir_text,
                                          char* err, size_t err_len);
 
 /* Like stanli_model_new_with_opts but takes Stan source code directly,
- * compiled by the embedded stanc3 (in-process; no subprocess). Fails with a
- * message if this build does not embed stanc. */
-stanli_model* stanli_model_new_from_stan_with_opts(
-    const char* stan_code, const char* data_json, const stanli_model_opts* opts,
-    char* err, size_t err_len);
-
-/* Like stanli_model_new_from_stan_with_opts, naming the source file in
- * compiler messages (null filename: the compiler's default label). The
+ * compiled by the embedded stanc3 (in-process; no subprocess). `filename`
+ * names the source file in compiler messages (null: default label). The
  * compiler's messages are kept on the model; see
- * stanli_model_n_compiler_messages. */
-stanli_model* stanli_model_new_from_stan_named(const char* stan_code,
-                                               const char* filename,
-                                               const char* data_json,
-                                               const stanli_model_opts* opts,
-                                               char* err, size_t err_len);
-
-/* Compile Stan source to transformed-MIR text WITHOUT building a model,
- * for a caller that wants to keep the MIR: cache it, ship it, or hand it
- * to stanli_model_new_with_opts later or elsewhere. Returns null on failure
- * with a message in err; on success the caller owns the string and frees it
- * with stanli_string_free. Needs a build that embeds stanc3.
- *
- * Directories in include_paths are searched in order for Stan #include
- * directives. No implicit directory is added. Paths and source are UTF-8; the
- * array and its strings are borrowed for this call only. A null array is valid
- * only when include_path_count is zero. Nested includes use the same search
- * path. Stan's preprocessor owns expansion, cycle detection, and diagnostics.
- */
-char* stanli_stan_to_mir_with_opts(const char* stan_code,
-                                   const char* const* include_paths,
-                                   size_t include_path_count, char* err,
-                                   size_t err_len);
+ * stanli_model_n_compiler_messages. Fails with a message if this build does
+ * not embed stanc. */
+stanli_model* stanli_model_new_from_stan(const char* stan_code,
+                                         const char* filename,
+                                         const char* data_json,
+                                         const stanli_model_opts* opts,
+                                         char* err, size_t err_len);
 
 /* What the compiler says besides the MIR: a warning from stanc3. Value 1
  * was a notice that O1 had been skipped; no release after 0.30.1 reports
@@ -193,15 +210,18 @@ typedef enum {
 } stanli_compiler_message_kind;
 
 /* One compilation of Stan source, with the source file named in compiler
- * messages (null: the compiler's default label). The other arguments are
- * those of stanli_stan_to_mir_with_opts. A failure of any kind is reported
- * through stanli_compilation_error; the result is null only when there is
- * not memory to say so. Free with stanli_compilation_free. */
+ * messages (null: the compiler's default label). When `model_only` is nonzero,
+ * the compiler may remove functions unreachable from the model blocks (which
+ * standalone functions would need). Directories in include_paths are searched
+ * in order for #include directives. A failure of any kind is reported through
+ * stanli_compilation_error; the result is null only when out of memory. Free
+ * with stanli_compilation_free. */
 typedef struct stanli_compilation stanli_compilation;
 stanli_compilation* stanli_compile_stan(const char* stan_code,
                                         const char* filename,
                                         const char* const* include_paths,
-                                        size_t include_path_count);
+                                        size_t include_path_count,
+                                        int model_only);
 /* The MIR, or null when compilation failed. */
 const char* stanli_compilation_mir(const stanli_compilation* c);
 /* The error, or null when compilation succeeded. */
@@ -212,12 +232,6 @@ stanli_compiler_message_kind stanli_compilation_message_kind(
     const stanli_compilation* c, int64_t i);
 const char* stanli_compilation_message(const stanli_compilation* c, int64_t i);
 void stanli_compilation_free(stanli_compilation* c);
-/* stanli_compile_stan for MIR that only builds a model, as
- * stanli_model_new_from_stan does: the compiler may remove functions that
- * the model cannot reach, which standalone functions would need. */
-stanli_compilation* stanli_compile_stan_for_model(
-    const char* stan_code, const char* filename,
-    const char* const* include_paths, size_t include_path_count);
 
 /* The data block's declarations, read from MIR before any data, so that a
  * host can write each value the way its declaration needs. Variable i has a
@@ -319,23 +333,20 @@ const char* stanli_build_id(void);
 /* The data argument a BridgeStan client passes to bs_model_construct to
  * get this model from this runtime: the object in data_json (null means no
  * data) with a "__stanli" member holding stanli_build_id(), mir and name.
- * Returns null with a message in err when data_json is not a JSON object;
- * on success the caller frees the string with stanli_string_free. */
-char* stanli_bridgestan_data(const char* data_json, const char* mir,
-                             const char* name, char* err, size_t err_len);
-
-/* Like stanli_bridgestan_data, for an existing model: when m is a whitened
- * model (stanli_model_whiten / stanli_model_whiten_lowrank), the "__stanli"
- * manifest also carries a "whiten" object encoding the whitening transform
- * (little-endian base64 arrays) so bs_model_construct reproduces the whitened
- * model bitwise. Passing m == NULL behaves like stanli_bridgestan_data. */
+ * When m is non-null and whitened (stanli_model_whiten), the "__stanli"
+ * manifest also carries a "whiten" object encoding the whitening transform so
+ * bs_model_construct reproduces the whitened model bitwise. Pass m == NULL for
+ * an unwhitened program. Returns null with a message in err when data_json is
+ * not a JSON object; on success free the string with stanli_string_free. */
 char* stanli_model_bridgestan_data(const stanli_model* m, const char* data_json,
                                    const char* mir, const char* name, char* err,
                                    size_t err_len);
 
-/* Always 1: every build reproduces CmdStan's lp__ exactly. Kept so callers
- * written against earlier builds keep linking. */
-int stanli_exact_lp(void);
+/* 1 if the model's log_prob program (including transformed parameters and
+ * transitively called user functions) contains any print() operation, else 0.
+ * Excludes transformed data, generated quantities, unused user functions, and
+ * string literals. */
+int stanli_model_has_print(const stanli_model* m);
 
 /* Retained native reduction count, and the reasons graph lowering kept
  * reduce_sum calls serial, one per refusal. Diagnostics cover graph
@@ -368,49 +379,20 @@ int64_t stanli_n_unconstrained(const stanli_model* m);
 /* Starting values on the CONSTRAINED scale, turned into the n_unconstrained
  * free values the samplers and stanli_grad read.
  *
- * `inits_json` is a CmdStan-style JSON object naming every declared
- * parameter, except that a zero-size one may be left out. Each value is
- * checked by CmdStan's rule for JSON data: its dims must be the declared
- * ones, and any empty value, such as [], stands for a zero-size parameter.
- * Unlike CmdStan, extents of 1 may also be added or left out. Writes
- * n_unconstrained doubles to `q`. Returns 0 on success, or nonzero with a
- * message in err: a missing, unknown, wrongly shaped, or out-of-support value
- * names the parameter, and a model whose MIR carries no inverse parameter
- * transforms says so.
+ * `inits_json` is a CmdStan-style JSON object naming parameters. When
+ * `fallback_q` is null, every declared parameter must be supplied (except
+ * zero-size ones). When `fallback_q` is non-null, any omitted parameter (or
+ * tuple leaf in nested JSON form) copies its unconstrained coordinates from
+ * `fallback_q[0..fallback_len)` and constrains lazily on first read; both
+ * `fallback_len` and `out_len` must equal `stanli_n_unconstrained(m)`.
  *
- * The sampler entry points keep taking UNCONSTRAINED inits
- * (StanliSampleOpts::inits below). Unconstraining is a host-boundary step,
- * done once per chain, and keeping it out of the sampler leaves one contract
- * for a start rather than two. */
-int stanli_unconstrain_inits(stanli_model* m, const char* inits_json, double* q,
-                             char* err, size_t err_len);
-
-/* Partial variant of stanli_unconstrain_inits: any parameter (or tuple leaf,
- * supplied in nested JSON form such as `{"nt":{"2":{"1":0.75}}}` — dotted
- * names like `"nt.2.1"` are internal flattened keys and are ignored by the
- * JSON reader) omitted from `inits_json` copies its unconstrained coordinates
- * from
- * `fallback_q[0..fallback_len)` and constrains that parameter lazily on first
- * read (compiler-hoisted prelude expressions for tuple-returning bounds run in
- * declaration order), without running transformed parameters or generated
- * quantities or advancing the model's write_array RNG.
- *
- * `fallback_q` and `out_q` are in the model's working unconstrained
- * coordinates. For a whitened model (`stanli_model_whiten*`), `fallback_q` is
- * mapped to base unconstrained coordinates before merging omitted and supplied
- * parameters, and the merged point is mapped back to whitened coordinates in
- * `out_q`. Both `fallback_len` and `out_len` must equal
- * `stanli_n_unconstrained(m)`. Returns 0 on success, nonzero with a message
- * in `err` on failure. */
-int stanli_unconstrain_inits_partial(stanli_model* m, const char* inits_json,
-                                     const double* fallback_q,
-                                     size_t fallback_len, double* out_q,
-                                     size_t out_len, char* err, size_t err_len);
-
-/* log_prob (propto=true, jacobian included) and its gradient at
- * unconstrained q[n]. grad may be null for value-only. Returns 0 on success,
- * 1 on a rejected evaluation (domain error; *lp set to -inf). */
-int stanli_grad(stanli_model* m, const double* q, double* lp, double* grad);
+ * Writes n_unconstrained doubles to `out_q` (`out_len` must equal
+ * `stanli_n_unconstrained(m)`). Returns 0 on success, or nonzero with a
+ * message in `err`. */
+int stanli_unconstrain_inits(stanli_model* m, const char* inits_json,
+                             const double* fallback_q, size_t fallback_len,
+                             double* out_q, size_t out_len, char* err,
+                             size_t err_len);
 
 /* Why an evaluation failed. REJECTED is a std::domain_error, which is how
  * Stan's reject() and its argument checks refuse a point: CmdStan's samplers
@@ -429,11 +411,13 @@ typedef enum {
   STANLI_EVAL_INTERNAL_ERROR = 3
 } stanli_eval_status;
 
-/* stanli_grad with the reason for a failure: returns a stanli_eval_status
- * and, unless it is STANLI_EVAL_OK, writes the evaluation's message into err
- * and sets *lp to -inf. err is not touched on success. */
-int stanli_grad_err(stanli_model* m, const double* q, double* lp, double* grad,
-                    char* err, size_t err_len);
+/* log_prob (propto=true; Jacobian included when `jacobian` is nonzero) and its
+ * gradient at unconstrained q[n]. grad may be null for value-only. Returns a
+ * stanli_eval_status and, unless it is STANLI_EVAL_OK, writes the evaluation's
+ * message into err (when non-null) and sets *lp to -inf. err is not touched on
+ * success. */
+int stanli_grad(stanli_model* m, const double* q, int jacobian, double* lp,
+                double* grad, char* err, size_t err_len);
 
 /* The log density at many unconstrained points in one call, optionally on
  * several threads. Each value is the one that stanli_grad_err returns
@@ -490,26 +474,13 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
  * error is that of a finite difference. Besides the caller's buffers it needs
  * only O(n) memory: it keeps one pair of gradients at a time.
  *
- * Returns 0 on success. Returns nonzero with a message in `err` on null
- * arguments or when any evaluation is rejected (domain error); the outputs are
- * then unspecified. */
+ * Returns 0 when every point evaluated, or nonzero on error. A non-null
+ * `callbacks` may supply `poll` (asked on the calling thread about every
+ * 100 ms, and once before the first gradient) and `interrupted` (set to 1
+ * when poll stopped the call, returning 0 with unspecified outputs). */
 int stanli_hessian(stanli_model* m, const double* q, double* lp, double* grad,
-                   double* hessian, char* err, size_t err_len);
-
-/* How a long call learns that its caller wants it to stop (Ctrl-C, say).
- * Asked on the calling thread; a nonzero answer stops the call. Sampling
- * asks about every 100 ms while chains run and stops every chain after its
- * current transition. */
-typedef int (*stanli_sample_poll_cb)(void* user);
-
-/* stanli_hessian, asking `poll` on the calling thread about every 100 ms, and
- * once before the first gradient. A nonzero answer abandons the call, which
- * returns 0 with *interrupted set to 1 and nothing usable in the outputs.
- * `poll` and `interrupted` may be null. */
-int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
-                             double* grad, double* hessian,
-                             stanli_sample_poll_cb poll, void* poll_user,
-                             int* interrupted, char* err, size_t err_len);
+                   double* hessian, const stanli_run_callbacks* callbacks,
+                   char* err, size_t err_len);
 
 /* EXPERIMENTAL. A new model over whitened coordinates z, with
  *     q = q_hat + P^T L^{-T} z,   (P v)[i] = v[perm[i]],
@@ -535,6 +506,10 @@ int stanli_hessian_with_poll(stanli_model* m, const double* q, double* lp,
  * entry, followed by strictly increasing row indices below it. perm[n] must be
  * a permutation of 0..n-1. n must equal stanli_n_unconstrained(inner).
  *
+ * With k > 0, inserts the factor C = diag(c) + tril(W B^T, -1) of a
+ * diagonal-plus-low-rank matrix: q = q_hat + P^T L^{-T} C^{-T} z. c has n
+ * entries; b and w are n by k, row-major. With k = 0, c, b and w may be null.
+ *
  * The arrays are copied. The result does not refer to `inner`, which can be
  * freed independently. Whitening an already-whitened model is refused.
  * Returns null with a message in `err` on invalid input. Free the result with
@@ -543,20 +518,9 @@ stanli_model* stanli_model_whiten(const stanli_model* inner,
                                   const double* q_hat, int64_t n,
                                   const int64_t* perm, const int64_t* col_ptr,
                                   const int64_t* row_idx, const double* values,
-                                  int64_t nnz, char* err, size_t err_len);
-
-/* EXPERIMENTAL. Like stanli_model_whiten, with the factor
- * C = diag(c) + tril(W B^T, -1) of a diagonal-plus-low-rank matrix inserted:
- *     q = q_hat + P^T L^{-T} C^{-T} z.
- * With L unit lower triangular and C C^T = D + W0 W0^T this whitens a
- * precision Q' = P^T L (D + W0 W0^T) L^T P, as stanli_sparse_factor_lowrank
- * computes. c has n entries; b and w are n by k, row-major. Per-gradient cost
- * is O(nnz(L) + n k). With k = 0, b and w may be null. */
-stanli_model* stanli_model_whiten_lowrank(
-    const stanli_model* inner, const double* q_hat, int64_t n,
-    const int64_t* perm, const int64_t* col_ptr, const int64_t* row_idx,
-    const double* values, int64_t nnz, int64_t k, const double* c,
-    const double* b, const double* w, char* err, size_t err_len);
+                                  int64_t nnz, int64_t k, const double* c,
+                                  const double* b, const double* w, char* err,
+                                  size_t err_len);
 
 /* EXPERIMENTAL. Sparse LDL^T of a symmetric matrix A, given as the lower
  * triangle in compressed sparse column form (entries above the diagonal are
@@ -621,6 +585,7 @@ typedef enum {
   STANLI_WHITEN_REPAIR_CLIP = 2
 } stanli_whiten_repair;
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int max_outer;
   int inner_iter;
@@ -661,11 +626,11 @@ typedef struct stanli_whitening stanli_laplace;
 stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
                                         int64_t n_latent, const int64_t* latent,
                                         const stanli_laplace_whiten_opts* opts,
-                                        stanli_sample_poll_cb poll,
-                                        void* poll_user, int* interrupted,
+                                        const stanli_run_callbacks* callbacks,
                                         char* err, size_t err_len);
 
 typedef struct {
+  size_t struct_size;
   int64_t n;
   int64_t n_latent;
   int64_t n_theta;
@@ -686,6 +651,7 @@ typedef struct {
   int pattern_fallback; /* the probe failed; the pattern is the dense one */
   int has_precision;
 } stanli_whitening_report;
+void stanli_whitening_report_init(stanli_whitening_report* r);
 void stanli_whitening_get_report(const stanli_whitening* r,
                                  stanli_whitening_report* out);
 /* The arguments of stanli_model_whiten_lowrank: q_hat[n], perm[n],
@@ -718,6 +684,7 @@ void stanli_whitening_free(stanli_whitening* r);
  * diagnostics read. */
 
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int chains;   /* number of chains */
   int chain_id; /* id of the FIRST chain; chain c uses chain_id + c,
@@ -734,11 +701,7 @@ typedef struct {
   double init_radius;  /* uniform(-r, r) on the unconstrained scale; 0
                         * starts at the origin (CmdStan's `init=0`) */
   const double* inits; /* chains * n_unconstrained on the UNCONSTRAINED
-                        * scale, or null for random inits. Start from
-                        * constrained values by running them through
-                        * stanli_unconstrain_inits first: it is a per-chain
-                        * host-boundary step, and one scale here means one
-                        * contract for what a start is. */
+                        * scale, or null for random inits. */
   int num_threads;     /* honoured only when stanli_thread_safe(); see there */
   /* Continue earlier chains instead of starting new ones: one resume record
    * per chain (resume_in[c], resume_in_len[c] bytes), as an earlier run wrote
@@ -748,6 +711,12 @@ typedef struct {
   /* chains * stanli_resume_size(m) bytes receiving each chain's record after
    * the run, chain c at c * stanli_resume_size(m); null writes none. */
   uint8_t* resume_out;
+  int refresh;        /* progress interval; 0 disables progress callbacks */
+  int compute_values; /* when values is null and callbacks->draw is set,
+                       * nonzero evaluates write_array into scratch */
+  int log_messages;   /* nonzero emits "Chain [id]" notices to message sink */
+  int allow_relaxed;  /* nonzero accepts 0 < delta < 1 and warmup == 0 with
+                       * adapt_engaged (CLI init_stepsize behavior) */
 } stanli_sample_opts;
 
 /* Fill with CmdStan's defaults: seed 1, 4 chains from id 1, 1000 warmup,
@@ -804,24 +773,15 @@ int stanli_accelerated_kernels(void);
 /* Per-chain facts that are not properties of one stored draw. Counts cover
  * every post-warmup transition even when thinning drops rows. */
 typedef struct {
+  size_t struct_size;
   double warmup_seconds;
   double sampling_seconds;
   int64_t n_divergent;
   int64_t n_max_treedepth;
+  int64_t n_grad_evals;
+  double setup_seconds;
 } stanli_sample_report;
-
-/* A completed transition selected by `refresh`. The iteration is one-based
- * across warmup and sampling together, `total` is warmup + samples, and
- * warmup is nonzero for the warmup phase. `n_divergent` and `n_max_treedepth`
- * count that chain's post-warmup transitions so far and end at the values in
- * its stanli_sample_report; both are zero during warmup. Callbacks are
- * serialized on the thread that called stanli_sample_multi_metric, never a
- * sampler worker, so language bindings may safely write to their own
- * consoles. */
-typedef void (*stanli_sample_progress_cb)(int32_t chain_id, int64_t iteration,
-                                          int64_t total, int32_t warmup,
-                                          int64_t n_divergent,
-                                          int64_t n_max_treedepth, void* user);
+void stanli_sample_report_init(stanli_sample_report* r);
 
 /* Metric kinds for stanli_metric_opts::metric, as CmdStan's unit_e, diag_e and
  * dense_e. */
@@ -851,6 +811,7 @@ enum {
  * warmup in the layout of `inv_metric` (nothing for UNIT). Both are filled
  * only for chains that ran. */
 typedef struct {
+  size_t struct_size;
   int metric;
   const double* inv_metric;
   double step_size;
@@ -868,6 +829,7 @@ void stanli_metric_opts_init(stanli_metric_opts* o);
  * stanli_adapt_opts_init before setting fields: gamma 0.05, kappa 0.75,
  * t0 10.0, init_buffer 75, term_buffer 50, window 25, stepsize_jitter 0.0. */
 typedef struct {
+  size_t struct_size;
   double gamma;
   double kappa;
   double t0;
@@ -885,6 +847,7 @@ int stanli_adapt_opts_check(const stanli_adapt_opts* o, char* err,
 /* Read-only threading diagnostics for a constructed model. Strings are owned
  * by the model (empty string when unset). */
 typedef struct {
+  size_t struct_size;
   int32_t threads_per_chain;
   int32_t threads_auto;
   int64_t reduce_sum_count;
@@ -893,119 +856,29 @@ typedef struct {
   int32_t stan_num_threads_pinned;
   const char* reduce_sum_notice;
 } stanli_model_threading_info;
+void stanli_model_threading_info_init(stanli_model_threading_info* out);
 void stanli_model_get_threading_info(const stanli_model* m,
                                      stanli_model_threading_info* out);
 
-/* Invoked on each chain's worker thread for every stored draw when passed to
- * stanli_sample_multi_stream. `q` holds n_unconstrained doubles (null only if
- * n_unconstrained == 0). `stats` holds STANLI_N_SAMPLER_COLS doubles in
- * stanli_sampler_column_name order. When values were requested, `wa_values`
- * holds `n_wa` output column doubles (valid only during the callback; when
- * write_array threw a domain error, `wa_values` is filled with NaNs and
- * `wa_error` holds the message, else null). */
-typedef void (*stanli_sample_draw_cb)(int32_t chain_index, int64_t stored_index,
-                                      const double* q, const double* stats,
-                                      const double* wa_values, int64_t n_wa,
-                                      const char* wa_error, void* user);
-
-/* Everything stanli_sample_multi_metric checks before it starts, apart from
- * the values in the inverse metric and resume records:
- * stanli_sample_opts_check, a known metric kind, and, as in CmdStan, warmup >=
- * 1 whenever adaptation is engaged on a run that does not continue from resume
- * records. A null metric means the defaults. */
+/* Everything stanli_sample checks before it starts, apart from the values in
+ * the inverse metric and resume records. A null metric means the defaults. */
 int stanli_sample_check(const stanli_sample_opts* o,
                         const stanli_metric_opts* metric, char* err,
                         size_t err_len);
 
-/* Run opts->chains chains. draws, when non-null, holds
- * chains * stanli_n_stored_draws(opts) * n_unconstrained doubles; stats,
- * when non-null, holds chains * stanli_n_stored_draws(opts) * 7 (the
- * CmdStan sampler columns, see stanli_sampler_column_name). Each stored
- * draw is written into these buffers as the chain stores it; the library
- * keeps no copy of the run.
+/* Run opts->chains NUTS chains. `draws`, `stats`, and `values` are
+ * chain-major and each may be null. `metric`, `adapt`, `callbacks`, and
+ * `reports` may each be null. When `reports` is non-null, each element must
+ * have its `struct_size` initialized (e.g. via stanli_sample_report_init).
  *
- * Returns 0 when every chain succeeded. Returns the NUMBER OF FAILED
- * CHAINS otherwise, with the first failure's message in err: a run where
- * three of four chains sampled is a partial result the caller may want.
- * A failed chain's rows hold what it stored before it failed, and the rest
- * of its rows are left untouched. Returns -1 with a message in err when the
- * run could not start: bad options, metric or resume records.
- *
- * `refresh` follows CmdStan's convention: in each phase, report the first
- * transition, every refresh-th transition, and the phase's final transition.
- * Zero disables callbacks; negative values are rejected. `reports`, when
- * non-null, holds opts->chains entries.
- *
- * The run sends its own notices to the message sink (the one print() uses),
- * each line prefixed "Chain [id]": a proposal rejected because the model
- * threw, and the adaptation-window warnings. As in CmdStan they do not
- * depend on `refresh`, which controls only the progress callbacks. A
- * positive `refresh` also adds a note when threads_per_chain exceeds 1 on a
- * model that runs no reduce_sum call in parallel, with the reasons from
- * stanli_reduce_sum_fallback.
- *
- * `poll` is asked on the calling thread about every 100 ms. A stopped run
- * returns 0 with `*interrupted` set to 1 and only the rows stored before the
- * stop written; the binding raises its language's interrupt from that. `poll`,
- * `progress` and `interrupted` may be null.
- *
- * Each chain also writes its stored draws through write_array on its own
- * thread as they are stored, so the work runs in parallel across chains,
- * inside the sampling progress. `values` receives
- * chains * stanli_n_stored_draws(opts) rows of W doubles, chain-major exactly
- * like `draws`, where W is stanli_n_output_columns(m). Generated quantities
- * advance the live sampler RNG between stored transitions, as in CmdStan. Thus
- * RNG-bearing models have different seeded trajectories when `values` is null,
- * since generated quantities then do not run. The model's own stanli_wa_seed
- * stream is untouched.
- *
- * A domain error while producing a row fills that output row with NaNs and
- * sampling continues, retaining any consumed randomness. Other exceptions
- * fail the chain and err names its chain and draw.
- *
- * `metric` holds the metric controls (null means the defaults of
- * stanli_metric_opts_init). An invalid metric, inverse metric or step size
- * fails before any chain starts, returns -1, and puts Stan's message in
- * err. */
-int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
-                               const stanli_metric_opts* metric, int refresh,
-                               double* draws, double* stats, double* values,
-                               stanli_sample_progress_cb progress,
-                               void* progress_user, stanli_sample_poll_cb poll,
-                               void* poll_user, int* interrupted,
-                               stanli_sample_report* reports, char* err,
-                               size_t err_len);
-
-/* Streaming variant of stanli_sample_multi_metric sharing the same internal
- * orchestration. Adds optional CmdStan adaptation controls (`adapt`, null for
- * defaults), accepts any `0 < delta < 1` and `warmup == 0` with `adapt_engaged`
- * nonzero (running `init_stepsize` without warmup transitions, matching the
- * CLI), optionally invokes `draw_cb` per stored draw so callers can stream
- * without allocating `chains * n_stored * W` doubles in RAM, and optionally
- * writes per-chain gradient evaluation counts for this call into
- * `n_grad_evals[0..chains-1]`.
- *
- * When `values` is non-null, output rows are written into `values` (and
- * passed to `draw_cb` if non-null). When `values` is null and `compute_values`
- * is nonzero with a non-null `draw_cb`, each draw is evaluated into a pooled
- * reusable scratch buffer (no per-draw heap allocation) and passed to
- * `draw_cb`. When `values` is null and `compute_values` is zero, generated
- * quantities do not run and `draw_cb` receives `wa_values = null, n_wa = 0`.
- * When `log_messages` is nonzero, `"Chain [id]"` notices are emitted to the
- * message sink as in `stanli_sample_multi_metric`; pass 0 to keep stdout pure
- * CSV. When `setup_seconds` is non-null, it receives the seconds spent inside
- * this call before sampling transitions begin (validation, executor cloning,
- * worker-team construction, and write_array pool allocation), preserving the
- * CLI `prep_s` / `sample_s` timing boundary. */
-int stanli_sample_multi_stream(
-    stanli_model* m, const stanli_sample_opts* opts,
-    const stanli_metric_opts* metric, const stanli_adapt_opts* adapt,
-    int refresh, int compute_values, int log_messages, double* draws,
-    double* stats, double* values, stanli_sample_draw_cb draw_cb,
-    void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
-    stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
-    stanli_sample_report* reports, int64_t* n_grad_evals, double* setup_seconds,
-    char* err, size_t err_len);
+ * Returns 0 when every chain succeeded (including when interrupted via
+ * callbacks->poll, which sets *callbacks->interrupted = 1), the number of
+ * failed chains (> 0) on partial failure, or -1 if the run could not start. */
+int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
+                  const stanli_metric_opts* metric,
+                  const stanli_adapt_opts* adapt, double* draws, double* stats,
+                  double* values, const stanli_run_callbacks* callbacks,
+                  stanli_sample_report* reports, char* err, size_t err_len);
 
 /* Bytes in one chain's resume record for this model.
  *
@@ -1093,30 +966,15 @@ int64_t stanli_diagnose_report(const double* draws, int64_t n_chains,
                                int max_depth, int* n_failed, int* n_unavailable,
                                char* out, size_t out_len);
 
-/* stanli_diagnose_report without the counts. */
-int64_t stanli_diagnose_text(const double* draws, int64_t n_chains,
-                             int64_t n_draws, int64_t n_cols,
-                             const char* const* names, const double* stats,
-                             int max_depth, char* out, size_t out_len);
-
-/* The warnings to print after a stanli_sample_multi_metric run: divergent
- * transitions, transitions that hit the maximum treedepth, and chains whose
- * E-BFMI is below 0.3, in CmdStanR's wording. `opts` is the options the run
- * used, `reports` its per-chain reports and `stats` its sampler columns
- * (STANLI_N_SAMPLER_COLS wide, chain-major, as filled by the run). E-BFMI is
- * taken over the stored post-warmup rows. Writes at most out_len bytes
- * including the terminator and returns the number of bytes the full text
- * needs, 1 when nothing is wrong, 0 on bad arguments. */
+/* The warnings to print after a stanli_sample run: divergent transitions,
+ * transitions that hit the maximum treedepth, and chains whose E-BFMI is below
+ * 0.3, in CmdStanR's wording. Writes at most out_len bytes including the
+ * terminator and returns the number of bytes the full text needs, 1 when
+ * nothing is wrong, 0 on bad arguments. */
 int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
                                  const stanli_sample_report* reports,
                                  const double* stats, char* out,
                                  size_t out_len);
-
-/* stanli_diagnose_report without the text or the names. Both out-params are
- * required. Returns 0 on success and 1 on bad arguments. */
-int stanli_diagnose_counts(const double* draws, int64_t n_chains,
-                           int64_t n_draws, int64_t n_cols, const double* stats,
-                           int max_depth, int* n_failed, int* n_unavailable);
 
 /* ---- optimization --------------------------------------------------------
  *
@@ -1124,6 +982,7 @@ int stanli_diagnose_counts(const double* draws, int64_t n_chains,
  * the sampler uses. */
 
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int chain_id;
   int iter;
@@ -1145,35 +1004,20 @@ typedef struct {
   const double* init; /* unconstrained, or null for a random start */
 } stanli_optimize_opts;
 
-/* CmdStan's defaults, except jacobian = 1. Call before setting fields, for
- * the same reason stanli_sample_opts_init exists. */
+/* CmdStan's defaults, except jacobian = 1. Call before setting fields. */
 void stanli_optimize_opts_init(stanli_optimize_opts* o);
-/* chain_id, iter >= 1, history_size >= 1, init_alpha and the five tolerances
- * > 0, init_radius. */
 int stanli_optimize_opts_check(const stanli_optimize_opts* o, char* err,
                                size_t err_len);
 
 /* Writes the mode to `unconstrained` (n_unconstrained doubles) and, when
  * `values` is non-null, every CSV column there (stanli_n_output_columns). *lp
- * receives the log density at the mode. The start and the generated quantities
- * at the mode draw from the stream of (seed, chain_id), in that order, as in
- * CmdStan; the model's stanli_wa_seed stream is not touched.
- *
- * Returns 0 when the optimizer converged, nonzero otherwise with a
- * message in err -- and in that case the buffers still hold the last
- * point it reached, which is usually what a user wants to look at. */
+ * receives the log density at the mode. Returns 0 when converged, nonzero
+ * otherwise with a message in err. When `callbacks` asks to stop via `poll`,
+ * returns 0 with *callbacks->interrupted set to 1. */
 int stanli_optimize(stanli_model* m, const stanli_optimize_opts* opts,
                     double* unconstrained, double* values, double* lp,
-                    char* err, size_t err_len);
-
-/* stanli_optimize, asking `poll` on the calling thread between iterations,
- * about every 100 ms and once before the first. A nonzero answer abandons the
- * run, which returns 0 with *interrupted set to 1 and nothing usable in the
- * outputs. `poll` and `interrupted` may be null. */
-int stanli_optimize_with_poll(stanli_model* m, const stanli_optimize_opts* opts,
-                              double* unconstrained, double* values, double* lp,
-                              stanli_sample_poll_cb poll, void* poll_user,
-                              int* interrupted, char* err, size_t err_len);
+                    const stanli_run_callbacks* callbacks, char* err,
+                    size_t err_len);
 
 /* Constrained view: flattened parameter values for one unconstrained q.
  * n_constrained gives the output length; names are "mu", "theta.1", ... */
@@ -1190,116 +1034,47 @@ const char* stanli_param_block_name(const stanli_model* m, int64_t i);
 int64_t stanli_param_block_size(const stanli_model* m, int64_t i);
 int stanli_constrain(stanli_model* m, const double* q, double* out);
 
-/* Single-chain NUTS with diagonal-metric adaptation. `cb`, when non-null,
- * fires after every transition. During warmup (`warmup` nonzero) the buffer is
- * untouched; after it, draw `i` is written to `draws` before its callback, so
- * rows [0, i] are readable mid-run. draws must hold samples * n_unconstrained
- * doubles (row-major, one draw per row). `init`, when non-null, is one
- * n_unconstrained vector on the unconstrained scale. On success, `stats`, when
- * non-null, receives samples * STANLI_N_SAMPLER_COLS doubles in draw-major
- * order, excluding warmup; stats are available after return, not during
- * callbacks. The maximum treedepth is 10. Returns 0 on success, nonzero with
- * message in err otherwise. */
-typedef void (*stanli_draw_cb)(int32_t i, int32_t warmup, void* user);
-int stanli_sample_stream_stats_init(stanli_model* m, uint32_t seed, int warmup,
-                                    int samples, double delta,
-                                    const double* init, double* draws,
-                                    double* stats, stanli_draw_cb cb,
-                                    void* user, char* err, size_t err_len);
+/* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746) single
+ * chain. Call stanli_walnuts_opts_init before setting fields.
+ * `draws`, `stats`, `values`, and `callbacks` may each be null.
+ * `callbacks->step`, when non-null, fires after each transition (rows [0, i]
+ * already written into `draws` / `values` post-warmup).
+ * `callbacks->poll`, when non-null, stops the run and sets
+ * `*callbacks->interrupted = 1`. */
+typedef struct {
+  size_t struct_size;
+  uint32_t seed;
+  int chain_id;
+  int warmup;
+  int samples;
+  double max_error;
+  double init_radius;
+  const double* init;
+} stanli_walnuts_opts;
+void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
+int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
+                          double* draws, double* stats, double* values,
+                          const stanli_run_callbacks* callbacks, char* err,
+                          size_t err_len);
 
-/* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746),
- * same streaming contract as stanli_sample_stream_stats_init. `max_error` is
- * the sampler's tunable in place of NUTS's `delta`: the largest drift in
- * the joint log density allowed across one macro step before the step
- * is halved within the trajectory; pass 0 for the default (0.5). */
-int stanli_sample_walnuts_stream(stanli_model* m, uint32_t seed, int warmup,
-                                 int samples, double max_error, double* draws,
-                                 stanli_draw_cb cb, void* user, char* err,
-                                 size_t err_len);
-
-/* WALNUTS with the chain's stream and start chosen as for NUTS: the sampler
- * and the starting point use (seed, chain_id), chain_id >= 0, and `init`,
- * when non-null, is one n_unconstrained start on the unconstrained scale;
- * otherwise the start is drawn uniformly in (-init_radius, init_radius).
- * stanli_sample_walnuts_stream is this call with chain_id 1, init_radius 2,
- * no init and no stats. `stats`, when non-null, receives samples *
- * STANLI_N_SAMPLER_COLS doubles in the NUTS column order after return:
- * lp__ and stepsize__ (the adapted macro step) are set, the other columns
- * are NaN because WALNUTS has no counterpart for them. */
-int stanli_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
-                                     int chain_id, int warmup, int samples,
-                                     double max_error, double init_radius,
-                                     const double* init, double* draws,
-                                     double* stats, stanli_draw_cb cb,
-                                     void* user, char* err, size_t err_len);
-
-/* WALNUTS with pre-written output rows and cooperative polling.
- * Same sampler contract as stanli_sample_walnuts_stats_init, plus:
- * - `values`, when non-null, receives samples * stanli_n_output_columns(m)
- *   doubles in row-major order (using write_array with the chain's
- *   (seed, chain_id) stream when stanli_wa_n_columns(m) > 0, or constrained
- *   parameters otherwise). A rejected write_array row fills that row with NaN,
- *   matching stanli_sample_multi_metric. Each post-warmup row is written into
- *   `values` (and `draws`, when non-null) BEFORE `cb` fires, so `cb` can read
- *   rows [0, i] without re-entering the model handle.
- * - `poll`, when non-null, is asked periodically on the calling thread; a
- *   nonzero answer abandons the run, returning 0 with `*interrupted` set to 1.
- *   `poll`, `poll_user`, and `interrupted` may be null.
- * `draws`, `stats`, and `values` may each be null. */
-int stanli_sample_walnuts_values_with_poll(
-    stanli_model* m, uint32_t seed, int chain_id, int warmup, int samples,
-    double max_error, double init_radius, const double* init, double* draws,
-    double* stats, double* values, stanli_draw_cb cb, void* user,
-    stanli_sample_poll_cb poll, void* poll_user, int* interrupted, char* err,
-    size_t err_len);
-
-/* Single-path Pathfinder: a normal approximation fitted along an L-BFGS
- * path, drawn from in milliseconds where a sampler takes seconds. Draws
- * come back UNCONSTRAINED, num_draws rows of stanli_n_unconstrained
- * doubles, the same layout stanli_sample_stream_stats_init writes, so the
- * same stanli_wa_row call constrains them.
- *
- * `lp` and `lp_approx` each receive num_draws doubles: the model's log
- * density at the draw, and the approximation's. Their difference is the
- * log importance ratio k-hat is fitted to. Either may be null.
- *
- * `cb`, when non-null, fires once per L-BFGS iterate as the optimizer
- * climbs, which is the whole path -- there is no other way to get it.
- *
- * `summary` receives STANLI_N_PATHFINDER_SUMMARY doubles. */
+/* Single-path Pathfinder: unconstrained draws plus optional constrained output
+ * rows (`values`), log densities, summary, `callbacks->path`, and
+ * `callbacks->poll`. */
 #define STANLI_PATHFINDER_KHAT 0
 #define STANLI_PATHFINDER_SELECTED_ITER 1
 #define STANLI_PATHFINDER_SELECTED_ELBO 2
 #define STANLI_PATHFINDER_ELAPSED_MS 3
 #define STANLI_N_PATHFINDER_SUMMARY 4
-typedef void (*stanli_path_cb)(int32_t iter, double lp, void* user);
 int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
                           int num_draws, double* draws, double* lp,
-                          double* lp_approx, double* summary, stanli_path_cb cb,
-                          void* user, char* err, size_t err_len);
-
-/* stanli_run_pathfinder, with optional constrained output rows and cooperative
- * polling.
- *
- * - `values`, when non-null, receives num_draws rows of
- *   stanli_n_output_columns(m) doubles in row-major order (using write_array
- *   with the chain's (seed, chain_id) stream when stanli_wa_n_columns(m) > 0,
- *   or constrained parameters otherwise). A rejected write_array row fills
- *   that row with NaN, matching stanli_sample_multi_metric,
- *   stanli_sample_walnuts_values_with_poll, and stanli_pathfinder.
- * - `poll`, when non-null, is asked periodically on the calling thread; a
- *   nonzero answer abandons the run, returning 0 with `*interrupted` set to 1.
- *   `poll`, `poll_user`, and `interrupted` may be null.
- * `draws`, `lp`, `lp_approx`, `values`, and `summary` may each be null. */
-int stanli_run_pathfinder_values_with_poll(
-    stanli_model* m, uint32_t seed, int chain_id, int num_draws, double* draws,
-    double* lp, double* lp_approx, double* values, double* summary,
-    stanli_path_cb cb, void* user, stanli_sample_poll_cb poll, void* poll_user,
-    int* interrupted, char* err, size_t err_len);
+                          double* lp_approx, double* values, double* summary,
+                          const stanli_run_callbacks* callbacks, char* err,
+                          size_t err_len);
 
 /* Options for single-path Pathfinder initialization of NUTS/WALNUTS chains.
  * Defaults come from stanli::PathfinderConfig (1000, 25, 5, 2.0). */
 typedef struct {
+  size_t struct_size;
   int num_iterations;
   int num_elbo_draws;
   int history_size;
@@ -1310,59 +1085,25 @@ void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o);
 int stanli_pathfinder_init_opts_check(const stanli_pathfinder_init_opts* o,
                                       char* err, size_t err_len);
 
-/* Generate one unconstrained NUTS starting point per chain from a single-path
- * Pathfinder approximation. `inits` receives chains * n_unconstrained
- * doubles in chain-major order, ready for stanli_sample_opts::inits. The
- * sampling seed owns reproducibility: Pathfinder uses (seed, chain_id), then
- * returns `chains` draws from the selected approximation. Single-path
- * Pathfinder performs no PSIS resampling.
- *
- * The four tunables are the deliberately small initialization surface. Pass
- * CmdStan defaults (from stanli_pathfinder_init_opts_init) unless the host's
- * dedicated Pathfinder options object overrides them. `cb`, when non-null,
- * observes the L-BFGS path and can provide initialization progress in an
- * interactive caller. */
+/* Generate one unconstrained starting point per chain from a single-path
+ * Pathfinder approximation. `opts` null uses stanli_pathfinder_init_opts_init
+ * defaults. `callbacks` may supply `path`, `poll`, and `interrupted`. */
 int stanli_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
-                            int chains, int num_iterations, int num_elbo_draws,
-                            int history_size, double init_radius, double* inits,
-                            stanli_path_cb cb, void* user, char* err,
+                            int chains, const stanli_pathfinder_init_opts* opts,
+                            double* inits,
+                            const stanli_run_callbacks* callbacks, char* err,
                             size_t err_len);
 
-/* stanli_pathfinder_inits, asking `poll` as stanli_optimize_with_poll does. */
-int stanli_pathfinder_inits_with_poll(stanli_model* m, uint32_t seed,
-                                      int chain_id, int chains,
-                                      int num_iterations, int num_elbo_draws,
-                                      int history_size, double init_radius,
-                                      double* inits, stanli_path_cb cb,
-                                      void* user, stanli_sample_poll_cb poll,
-                                      void* poll_user, int* interrupted,
-                                      char* err, size_t err_len);
-
 /* Run single-path Pathfinder with CmdStan defaults and write the mean of its
- * finite unconstrained draws into `mean_out` (length n_unconstrained). Shared
- * by R and Python laplace_whiten so both compute the exact same starting point
- * without transferring the full draw matrix or diverging in summation order.
- *
- * `num_draws` 0 picks the count that laplace_whiten uses by default,
- * max(1000, min(20 n, 20000, 25000000 / n)) for n = n_unconstrained; a
- * positive count is used as given and a negative one is refused.
- *
- * Non-finite filtering is whole-row: any draw with at least one non-finite
- * coordinate is excluded from the mean, and zero finite draws fails with a
- * nonzero return code. `poll`, when non-null, is asked periodically; a nonzero
- * answer abandons the run, returning 0 with `*interrupted` set to 1. `mean_out`
- * is written and valid only when the function returns 0, `*interrupted` is 0,
- * and `n_unconstrained > 0`. */
-int stanli_pathfinder_mean_with_poll(stanli_model* m, uint32_t seed,
-                                     int chain_id, int num_draws,
-                                     double* mean_out,
-                                     stanli_sample_poll_cb poll,
-                                     void* poll_user, int* interrupted,
-                                     char* err, size_t err_len);
+ * finite unconstrained draws into `mean_out` (length n_unconstrained).
+ * `num_draws` 0 uses stanli_pathfinder_start_draws(n_unconstrained). */
+int stanli_pathfinder_mean(stanli_model* m, uint32_t seed, int chain_id,
+                           int num_draws, double* mean_out,
+                           const stanli_run_callbacks* callbacks, char* err,
+                           size_t err_len);
 
-/* The draw count that stanli_pathfinder_mean_with_poll uses for num_draws 0
- * on a model with n_unconstrained parameters. A host that finds this symbol
- * knows the runtime accepts num_draws 0. */
+/* The draw count that stanli_pathfinder_mean uses for num_draws 0 on a model
+ * with n_unconstrained parameters. */
 int stanli_pathfinder_start_draws(int64_t n_unconstrained);
 
 /* ---- fixed_param, Laplace, Pathfinder, ADVI -------------------------------
@@ -1391,12 +1132,8 @@ int stanli_pathfinder_start_draws(int64_t n_unconstrained);
  * Each returns 0 on success and nonzero with a message in err otherwise.
  * Call the _init function before setting fields: a zeroed struct is not the
  * defaults. */
-typedef void (*stanli_log_cb)(int32_t level, const char* text, void* user);
-
-/* The parameters stay at each chain's starting point and only generated
- * quantities are drawn: stan::services::sample::fixed_param, once per chain,
- * chain c on the stream of (seed, chain_id + c). */
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int chains;
   int chain_id;
@@ -1409,25 +1146,18 @@ typedef struct {
 
 /* seed 1, 4 chains from id 1, 1000 samples, thin 1, radius 2, no progress. */
 void stanli_fixed_param_opts_init(stanli_fixed_param_opts* o);
-/* chains >= 1, chain_id, samples >= 0, thin >= 1, init_radius,
- * refresh >= 0. */
 int stanli_fixed_param_opts_check(const stanli_fixed_param_opts* o, char* err,
                                   size_t err_len);
-/* Stored rows per chain under these options. */
 int64_t stanli_fixed_param_n_draws(const stanli_fixed_param_opts* o);
-/* `values` holds chains * stanli_fixed_param_n_draws(opts) rows, chain-major.
- * There are no per-draw diagnostics: lp__ is zero by definition. A row whose
- * generated quantities are rejected is NaN, as in CmdStan. `seconds`, when
- * non-null, receives each chain's wall time, opts->chains doubles. */
 int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
-                       double* values, double* seconds, stanli_log_cb log,
-                       void* log_user, stanli_sample_poll_cb poll,
-                       void* poll_user, int* interrupted, char* err,
+                       double* values, double* seconds,
+                       const stanli_run_callbacks* callbacks, char* err,
                        size_t err_len);
 
 /* Draws from the normal approximation at a mode, whose covariance is the
  * inverse of the negative Hessian there: stan::services::laplace_sample. */
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int draws;
   int jacobian;     /* as stanli_optimize_opts.jacobian; the mode should come
@@ -1438,31 +1168,17 @@ typedef struct {
 
 /* seed 1, 1000 draws, jacobian 1, calculate_lp 1, no progress. */
 void stanli_laplace_opts_init(stanli_laplace_opts* o);
-/* draws >= 1, refresh >= 0. */
 int stanli_laplace_opts_check(const stanli_laplace_opts* o, char* err,
                               size_t err_len);
-/* `mode` is n_unconstrained doubles, normally stanli_optimize's
- * `unconstrained` from a run with the same jacobian setting. `values` holds
- * opts->draws rows. `lp` and `lp_approx`, each opts->draws doubles or null,
- * receive the model's log density at each draw and the approximation's
- * unnormalized log density (CmdStan's log_p__ and log_q__). */
 int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
                           const double* mode, double* values, double* lp,
-                          double* lp_approx, stanli_log_cb log, void* log_user,
-                          stanli_sample_poll_cb poll, void* poll_user,
-                          int* interrupted, char* err, size_t err_len);
+                          double* lp_approx,
+                          const stanli_run_callbacks* callbacks, char* err,
+                          size_t err_len);
 
-/* Single-path Pathfinder with constrained rows:
- * stan::services::pathfinder::pathfinder_lbfgs_single. For unconstrained
- * draws, the L-BFGS path and k-hat, see stanli_run_pathfinder above.
- *
- * MULTI-PATH PATHFINDER IS NOT AVAILABLE in this version. Stan 2.40's
- * multi-path service reads past the end of an array while resampling, so
- * num_paths must be 1 and any other value is refused with a message saying
- * so. num_psis_draws and psis_resample belong to multi-path only; they are
- * not read, and stay in the struct so its layout does not change when
- * multi-path returns. */
+/* Single-path Pathfinder with constrained rows. */
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int chain_id;
   int num_paths;      /* must be 1 */
@@ -1485,32 +1201,21 @@ typedef struct {
   int refresh;
 } stanli_pathfinder_opts;
 
-/* seed 1, chain id 1, one path, 1000 draws, 25 ELBO draws, 1000 L-BFGS
- * iterations, history 5, L-BFGS tolerances as in stanli_optimize_opts,
- * radius 2, lp on. */
 void stanli_pathfinder_opts_init(stanli_pathfinder_opts* o);
-/* chain_id, num_paths, num_draws, num_elbo_draws, max_lbfgs_iters and
- * history_size >= 1, init_alpha and the tolerances > 0, init_radius,
- * refresh >= 0. num_paths other than 1 passes and is refused by the run. */
 int stanli_pathfinder_opts_check(const stanli_pathfinder_opts* o, char* err,
                                  size_t err_len);
-/* The rows a run under these options returns: num_draws, or 0 for options
- * the run would refuse. */
 int64_t stanli_pathfinder_max_draws(const stanli_pathfinder_opts* o);
-/* `values` holds stanli_pathfinder_max_draws(opts) rows; `lp`, `lp_approx`
- * and `path` that many doubles each, or null. *n_draws receives the rows
- * written. `path` is CmdStan's path__, which is chain_id on every row. */
 int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
                       double* values, double* lp, double* lp_approx,
-                      double* path, int64_t* n_draws, stanli_log_cb log,
-                      void* log_user, stanli_sample_poll_cb poll,
-                      void* poll_user, int* interrupted, char* err,
+                      double* path, int64_t* n_draws,
+                      const stanli_run_callbacks* callbacks, char* err,
                       size_t err_len);
 
 /* ADVI: stan::services::experimental::advi::meanfield or fullrank. */
 #define STANLI_ADVI_MEANFIELD 0
 #define STANLI_ADVI_FULLRANK 1
 typedef struct {
+  size_t struct_size;
   uint32_t seed;
   int chain_id;
   int algorithm; /* STANLI_ADVI_MEANFIELD or STANLI_ADVI_FULLRANK */
@@ -1527,26 +1232,13 @@ typedef struct {
   const double* init; /* n_unconstrained, or null */
 } stanli_variational_opts;
 
-/* CmdStan's defaults: seed 1, chain id 1, meanfield, 10000 iterations, 1
- * gradient sample, 100 ELBO samples, eta 1 with adaptation on for 50
- * iterations, tol_rel_obj 0.01, ELBO every 100 iterations, 1000 output
- * samples, radius 2. */
 void stanli_variational_opts_init(stanli_variational_opts* o);
-/* chain_id, a known algorithm, iter, grad_samples, elbo_samples, adapt_iter,
- * eval_elbo and output_samples >= 1, eta and tol_rel_obj > 0, init_radius. */
 int stanli_variational_opts_check(const stanli_variational_opts* o, char* err,
                                   size_t err_len);
-/* `mean`, one row or null, receives the columns at the mean of the
- * approximation, which is the row Stan writes ahead of the draws. `values`
- * holds opts->output_samples rows. `lp` and `lp_approx`, each
- * opts->output_samples doubles or null, receive Stan's log_p__ and log_g__.
- * Running out of iterations is not a failure: Stan says so through `log` and
- * returns the approximation it reached. */
 int stanli_variational(stanli_model* m, const stanli_variational_opts* opts,
                        double* mean, double* values, double* lp,
-                       double* lp_approx, stanli_log_cb log, void* log_user,
-                       stanli_sample_poll_cb poll, void* poll_user,
-                       int* interrupted, char* err, size_t err_len);
+                       double* lp_approx, const stanli_run_callbacks* callbacks,
+                       char* err, size_t err_len);
 
 /* write_array: every CSV column CmdStan would emit for one draw --
  * constrained parameters, transformed parameters, generated quantities,
@@ -1569,13 +1261,8 @@ const char* stanli_output_column_name(const stanli_model* m, int64_t i);
  * Returns 0 when write_array is unavailable. */
 int64_t stanli_wa_n_generated_start(const stanli_model* m);
 const char* stanli_wa_column_name(const stanli_model* m, int64_t i);
-void stanli_wa_seed(stanli_model* m, uint32_t seed);
-void stanli_wa_seed_chain(stanli_model* m, uint32_t seed, uint32_t chain);
+void stanli_wa_seed(stanli_model* m, uint32_t seed, uint32_t chain);
 int stanli_wa_row(stanli_model* m, const double* q, double* out);
-/* Empty unless parts of the model have no compiled path and run through
- * the MIR interpreter. Then a message to show once per model: which parts,
- * why, and where to report it. Owned by the model. */
-const char* stanli_warnings(const stanli_model* m);
 /* The compiler's messages for a model built from Stan source, as
  * stanli_compilation_message* report them; none for a model built from MIR.
  * i must satisfy 0 <= i < stanli_model_n_compiler_messages(m). Strings are
@@ -1635,10 +1322,6 @@ int stanli_transformed_data_rng(const stanli_model* m);
  * in err). Generated-quantities draws do not count. */
 int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
                                         size_t err_len);
-/* The parts of the model stanli_warnings is about, one entry each: what
- * runs through the MIR interpreter and why. Owned by the model. */
-int64_t stanli_n_interpreter_fallbacks(const stanli_model* m);
-const char* stanli_interpreter_fallback(const stanli_model* m, int64_t i);
 
 #ifdef __cplusplus
 }

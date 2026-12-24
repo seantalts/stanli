@@ -32,6 +32,9 @@ void stanli_function_free(stanli_function* function);
 // not while another thread calls the handle.
 void stanli_function_set_execution_report(stanli_function* function,
                                           int enabled);
+// 1 if the resolved function (or any user function it may call) contains any
+// print() statement, else 0.
+int stanli_function_has_print(const stanli_function* function);
 
 // Results are borrowed only for the duration of this callback. Keeping the
 // copy on the caller side avoids transferring STL-owned storage across the

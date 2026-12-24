@@ -664,11 +664,6 @@ test_that("the interpreter switches refuse nothing that compiles", {
   expect_warning(m <- stanli_model(code = code), NA)
   expect_warning(es_model(), NA)
   want <- log_prob_grad(m, 0.3)
-  expect_warning(strict <- stanli_model(code = code, allow_interpreter = FALSE),
-                 NA)
-  expect_identical(log_prob_grad(strict, 0.3), want)
-  expect_error(stanli_model(code = code, allow_interpreter = NA),
-               "allow_interpreter")
   Sys.setenv(STANLI_NO_INTERPRETER = "1")
   on.exit(Sys.unsetenv("STANLI_NO_INTERPRETER"), add = TRUE)
   expect_warning(env <- stanli_model(code = code), NA)

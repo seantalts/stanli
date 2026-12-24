@@ -57,11 +57,16 @@ test_that("live methods validate flags, coordinates, and model attachment", {
   expect_equal(rstan::log_prob(sf, 0.2) -
                  rstan::log_prob(sf, 0.2, adjust_transform = FALSE), 0.2)
   expect_equal(as.numeric(rstan::grad_log_prob(sf, 0.2)), 1 - exp(0.4))
-  expect_error(rstan::log_prob(sf, 0, adjust_transform = FALSE,
-                               gradient = TRUE), "jacobian = FALSE")
-  expect_error(rstan::grad_log_prob(sf, 0, adjust_transform = FALSE),
-               "jacobian = FALSE")
-  expect_error(log_prob_grad(model, 0, jacobian = FALSE), "jacobian = FALSE")
+  lp_noj <- rstan::log_prob(sf, 0.2, adjust_transform = FALSE, gradient = TRUE)
+  expect_equal(as.numeric(lp_noj), -0.5 * exp(0.4))
+  expect_equal(attr(lp_noj, "gradient"), -exp(0.4))
+  g_noj <- rstan::grad_log_prob(sf, 0.2, adjust_transform = FALSE)
+  expect_equal(as.numeric(g_noj), -exp(0.4))
+  expect_equal(attr(g_noj, "log_prob"), -0.5 * exp(0.4))
+  direct_noj <- log_prob_grad(model, 0.2, jacobian = FALSE)
+  expect_equal(direct_noj$lp, -0.5 * exp(0.4))
+  expect_equal(direct_noj$grad, -exp(0.4))
+  expect_error(log_prob_grad(model, 0, jacobian = NA), "jacobian must be")
   expect_error(rstan::log_prob(sf, 0, gradient = NA), "gradient must be")
   expect_error(rstan::log_prob(sf, 0, adjust_transform = c(TRUE, FALSE)),
                "adjust_transform must be")

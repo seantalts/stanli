@@ -71,7 +71,6 @@ def _model(lib, mir, data, seed):
     opts = _abi.stanli_model_opts()
     lib.stanli_model_opts_init(ctypes.byref(opts))
     opts.seed, opts.threads_per_chain = seed, 1
-    opts.allow_interpreter = 1
     err = ctypes.create_string_buffer(ERR_LEN)
     handle = lib.stanli_model_new_with_opts(pathlib.Path(mir).read_text().encode(),
                                             pathlib.Path(data).read_bytes(), ctypes.byref(opts),
@@ -101,13 +100,15 @@ def _sample(lib, handle, seed, warmup, draws, init_radius=DEFAULT_INIT_RADIUS):
     if 0 < rows * width <= MAX_VALUE_DOUBLES:
         values = (ctypes.c_double * (rows * width))()
     reports = (_abi.stanli_sample_report * 1)()
+    lib.stanli_sample_report_init(ctypes.byref(reports[0]))
+    cb = _abi.stanli_run_callbacks()
+    lib.stanli_run_callbacks_init(ctypes.byref(cb))
     err = ctypes.create_string_buffer(ERR_LEN)
     interrupted = ctypes.c_int(0)
-    failed = lib.stanli_sample_multi_metric(
-        handle, ctypes.byref(opts), ctypes.byref(metric), 0, chain, stats,
-        values, _abi.stanli_sample_progress_cb(), None,
-        _abi.stanli_sample_poll_cb(), None, ctypes.byref(interrupted),
-        reports, err, ERR_LEN)
+    cb.interrupted = ctypes.pointer(interrupted)
+    failed = lib.stanli_sample(
+        handle, ctypes.byref(opts), ctypes.byref(metric), None, chain, stats,
+        values, ctypes.byref(cb), reports, err, ERR_LEN)
     if failed:
         raise RuntimeError("sampling failed: " + err.value.decode(errors="replace"))
     return n, rows, chain, stats, reports[0]
@@ -156,7 +157,7 @@ def reference_run(lib_path, mir_path, data_path, seed, warmup, draws, points=POI
     for index in chosen:
         q = (ctypes.c_double * n)(*chain[index * n:(index + 1) * n])
         lp, grad = ctypes.c_double(), (ctypes.c_double * n)()
-        status = lib.stanli_grad(handle, q, ctypes.byref(lp), grad)
+        status = lib.stanli_grad(handle, q, 1, ctypes.byref(lp), grad, None, 0)
         if status or not math.isfinite(lp.value) or not all(math.isfinite(g) for g in grad) \
                 or not all(math.isfinite(v) for v in q):
             return dict(result, error=f"reference run point at iteration {index} has a non-finite "

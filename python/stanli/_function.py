@@ -7,7 +7,7 @@ import numpy as np
 
 from . import _abi
 from ._compile import _resolve_program
-from ._output import _mir_has_messages, _native_output
+from ._output import _native_output
 from ._runtime import _lib
 
 _getpid = os.getpid
@@ -79,13 +79,13 @@ class Function:
             raise ValueError("function name must be a nonempty string without NUL")
         self.name = name
         mir, _ = _resolve_program(stan_file, stan_code, mir, None, include_paths)
-        self._has_messages = _mir_has_messages(mir)
         err = ctypes.create_string_buffer(8192)
         with _native_output():
             self._function = _lib.stanli_function_new_from_mir(
                 mir.encode(), name.encode(), err, len(err))
         if not self._function:
             raise RuntimeError(err.value.decode())
+        self._has_messages = bool(_lib.stanli_function_has_print(self._function))
 
     def __del__(self):
         try:

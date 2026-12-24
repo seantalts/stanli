@@ -10,10 +10,9 @@ EXPORTS
   stanli_abi_version
   stanli_has_embedded_stanc
   stanli_model_opts_init
+  stanli_run_callbacks_init
   stanli_model_new_with_opts
-  stanli_model_new_from_stan_with_opts
-  stanli_model_new_from_stan_named
-  stanli_stan_to_mir_with_opts
+  stanli_model_new_from_stan
   stanli_compile_stan
   stanli_compilation_mir
   stanli_compilation_error
@@ -21,7 +20,6 @@ EXPORTS
   stanli_compilation_message_kind
   stanli_compilation_message
   stanli_compilation_free
-  stanli_compile_stan_for_model
   stanli_data_declarations_new
   stanli_parameter_declarations_new
   stanli_data_declarations_free
@@ -42,9 +40,8 @@ EXPORTS
   stanli_message_queue_take
   stanli_set_thread_message_queue
   stanli_build_id
-  stanli_bridgestan_data
   stanli_model_bridgestan_data
-  stanli_exact_lp
+  stanli_model_has_print
   stanli_reduce_sum_count
   stanli_n_reduce_sum_fallbacks
   stanli_reduce_sum_fallback
@@ -53,14 +50,10 @@ EXPORTS
   stanli_model_free
   stanli_n_unconstrained
   stanli_unconstrain_inits
-  stanli_unconstrain_inits_partial
   stanli_grad
-  stanli_grad_err
   stanli_log_prob_batch
   stanli_hessian
-  stanli_hessian_with_poll
   stanli_model_whiten
-  stanli_model_whiten_lowrank
   stanli_sparse_factor_new
   stanli_sparse_factor_nnz
   stanli_sparse_factor_stats
@@ -70,6 +63,7 @@ EXPORTS
   stanli_laplace_whiten_opts_init
   stanli_resolve_latent_indices
   stanli_laplace_whiten
+  stanli_whitening_report_init
   stanli_whitening_get_report
   stanli_whitening_get_spec
   stanli_whitening_get_theta
@@ -83,13 +77,14 @@ EXPORTS
   stanli_n_stored_draws
   stanli_thread_safe
   stanli_accelerated_kernels
+  stanli_sample_report_init
   stanli_metric_opts_init
   stanli_adapt_opts_init
   stanli_adapt_opts_check
+  stanli_model_threading_info_init
   stanli_model_get_threading_info
   stanli_sample_check
-  stanli_sample_multi_metric
-  stanli_sample_multi_stream
+  stanli_sample
   stanli_resume_size
   stanli_sampler_column_name
   stanli_n_sampler_columns
@@ -97,30 +92,23 @@ EXPORTS
   stanli_n_summary_stats
   stanli_summary_stats
   stanli_diagnose_report
-  stanli_diagnose_text
   stanli_sampling_warnings
-  stanli_diagnose_counts
   stanli_optimize_opts_init
   stanli_optimize_opts_check
   stanli_optimize
-  stanli_optimize_with_poll
   stanli_n_constrained
   stanli_constrained_name
   stanli_n_param_blocks
   stanli_param_block_name
   stanli_param_block_size
   stanli_constrain
-  stanli_sample_stream_stats_init
-  stanli_sample_walnuts_stream
-  stanli_sample_walnuts_stats_init
-  stanli_sample_walnuts_values_with_poll
+  stanli_walnuts_opts_init
+  stanli_sample_walnuts
   stanli_run_pathfinder
-  stanli_run_pathfinder_values_with_poll
   stanli_pathfinder_init_opts_init
   stanli_pathfinder_init_opts_check
   stanli_pathfinder_inits
-  stanli_pathfinder_inits_with_poll
-  stanli_pathfinder_mean_with_poll
+  stanli_pathfinder_mean
   stanli_pathfinder_start_draws
   stanli_fixed_param_opts_init
   stanli_fixed_param_opts_check
@@ -142,9 +130,7 @@ EXPORTS
   stanli_wa_n_generated_start
   stanli_wa_column_name
   stanli_wa_seed
-  stanli_wa_seed_chain
   stanli_wa_row
-  stanli_warnings
   stanli_model_n_compiler_messages
   stanli_model_compiler_message_kind
   stanli_model_compiler_message
@@ -158,13 +144,12 @@ EXPORTS
   stanli_field_layouts
   stanli_transformed_data_rng
   stanli_mir_has_transformed_data_rng
-  stanli_n_interpreter_fallbacks
-  stanli_interpreter_fallback
   stanli_cli_run
   stanli_function_new_from_stan
   stanli_function_new_from_mir
   stanli_function_free
   stanli_function_set_execution_report
+  stanli_function_has_print
   stanli_function_call
   stanli_function_call_values
   bs_major_version DATA

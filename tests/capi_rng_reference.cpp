@@ -51,10 +51,9 @@ int main(int argc, char** argv) {
                          (opts.samples + opts.thin - 1) / opts.thin;
     const int64_t count = opts.chains * rows;
     std::vector<double> q(count * n), stats(count * 7), values(count * width);
-    if (stanli_sample_multi_metric(model.get(), &opts, nullptr, 0, q.data(),
-                                   stats.data(), values.data(), nullptr,
-                                   nullptr, nullptr, nullptr, nullptr, nullptr,
-                                   err, sizeof err) != 0)
+    if (stanli_sample(model.get(), &opts, nullptr, nullptr, q.data(),
+                      stats.data(), values.data(), nullptr, nullptr, err,
+                      sizeof err) != 0)
       throw std::runtime_error(err);
     if (char* notices = stanli_take_messages()) {
       std::cerr << notices;

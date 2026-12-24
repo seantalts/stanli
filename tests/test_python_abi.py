@@ -198,16 +198,15 @@ class FunctionsTest(unittest.TestCase):
     def test_memory_the_caller_frees_stays_an_address(self):
         # c_char_p would copy the string and lose the pointer to free.
         for name in ("stanli_take_messages", "stanli_message_queue_take",
-                     "stanli_bridgestan_data", "stanli_stan_to_mir_with_opts"):
+                     "stanli_model_bridgestan_data"):
             self.assertIs(abi.PROTOTYPES[name][0], ctypes.c_void_p, name)
         self.assertEqual(abi.PROTOTYPES["stanli_string_free"],
                          (None, [ctypes.c_void_p]))
         self.assertIs(abi.PROTOTYPES["stanli_build_id"][0], ctypes.c_char_p)
 
     def test_callbacks_are_typed(self):
-        args = abi.PROTOTYPES["stanli_sample_multi_metric"][1]
-        self.assertIn(abi.stanli_sample_progress_cb, args)
-        self.assertIn(abi.stanli_sample_poll_cb, args)
+        args = abi.PROTOTYPES["stanli_sample"][1]
+        self.assertIn(ctypes.POINTER(abi.stanli_run_callbacks), args)
         self.assertIn(ctypes.POINTER(abi.stanli_sample_report), args)
 
     def test_bind_sets_prototypes_and_skips_missing_functions(self):
@@ -263,44 +262,6 @@ class StructsAndConstantsTest(unittest.TestCase):
         self.assertEqual(abi.STANLI_N_SUMMARY_STATS, 10)
         self.assertEqual(abi.STANLI_N_SUMMARY_STATS, len(
             re.findall(r"^\s+STANLI_STAT_\w+", text, re.M)))
-
-    def test_check_layouts_optional_pathfinder_init_opts(self):
-        class Lib:
-            def __init__(self, has_init, entries):
-                self._entries = entries
-                if has_init:
-                    self.stanli_pathfinder_init_opts_init = lambda: None
-
-            def stanli_n_field_layouts(self):
-                return len(self._entries)
-
-            def stanli_field_layouts(self):
-                return self._entries
-
-        def make_entry(type_name, mirror, field_name):
-            f = getattr(mirror, field_name)
-            return abi.stanli_field_layout(
-                type_name.encode(), field_name.encode(),
-                f.offset, f.size, ctypes.sizeof(mirror))
-
-        sample_m = abi.stanli_sample_opts
-        pf_m = abi.stanli_pathfinder_init_opts
-        base_entries = [
-            make_entry("stanli_sample_opts", sample_m, name)
-            for name, _ in sample_m._fields_
-        ]
-        mirrors = {
-            "stanli_sample_opts": sample_m,
-            "stanli_pathfinder_init_opts": pf_m,
-        }
-        abi.check_layouts(Lib(False, base_entries), mirrors)
-        with self.assertRaises(ImportError):
-            abi.check_layouts(Lib(True, base_entries), mirrors)
-        full_entries = base_entries + [
-            make_entry("stanli_pathfinder_init_opts", pf_m, name)
-            for name, _ in pf_m._fields_
-        ]
-        abi.check_layouts(Lib(True, full_entries), mirrors)
 
 
 if __name__ == "__main__":

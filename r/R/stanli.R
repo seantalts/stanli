@@ -239,8 +239,6 @@ resolve_model_data_json <- function(data, mir) {
 #'   current directory for `code`). Nested includes use the same search path.
 #'   Included source is compiled once and retained when sampling rebuilds the
 #'   model, even if the files later change or move. Ignored when `mir` is supplied.
-#' @param allow_interpreter Deprecated compatibility argument (ignored). All
-#'   models compile through StanLIR. Defaults to `TRUE`.
 #' @param parallel_blas `TRUE` lets this model's large dense operations, which
 #'   the macOS runtime on Apple silicon runs through Apple's Accelerate on
 #'   macOS 15 or later, use Accelerate's own threads while the chains that
@@ -271,12 +269,10 @@ resolve_model_data_json <- function(data, mir) {
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
-                         allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
   seed_omitted <- is.null(seed)
   if (!seed_omitted) check_integer(seed, "seed", min = 0L)
   check_integer(threads_per_chain, "threads_per_chain", min = 1L)
-  check_flag(allow_interpreter, "allow_interpreter")
   check_flag(parallel_blas, "parallel_blas")
   load_runtime()
   source_file <- NULL
@@ -385,7 +381,7 @@ build_model <- function(mir, data_json, seed,
                         data_file = NULL, data_file_md5 = NULL) {
   ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
-               TRUE, parallel_blas)
+               parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
   schema <- build_variable_schema(variables)
@@ -517,9 +513,8 @@ print.stanli_model <- function(x, ...) {
 #' @param model A `stanli_model`.
 #' @param q A point on the unconstrained scale.
 #' @param jacobian `TRUE` (default) for the density with the Jacobian of the
-#'   parameter transforms. `FALSE` is not yet supported by the runtime C API
-#'   for gradients (see [log_prob_batch()] for value-only evaluation without
-#'   the Jacobian).
+#'   parameter transforms. `FALSE` omits the parameter-transform Jacobian,
+#'   matching CmdStan's `jacobian = false`.
 #' @return A list with `lp` and `grad`.
 #' @examples
 #' if (stanli_available()) {
@@ -529,12 +524,8 @@ print.stanli_model <- function(x, ...) {
 #' }
 #' @export
 log_prob_grad <- function(model, q, jacobian = TRUE) {
-  if (!check_flag(jacobian, "jacobian"))
-    stop("jacobian = FALSE is not yet supported for gradients by this ",
-         "runtime C API (use log_prob_batch(..., jacobian = FALSE) or ",
-         "rstan::log_prob(..., adjust_transform = FALSE, gradient = FALSE) ",
-         "for value-only evaluation)", call. = FALSE)
-  .Call("stanli_r_grad", model$ptr, as.double(q))
+  use_jacobian <- check_flag(jacobian, "jacobian")
+  .Call("stanli_r_grad", model$ptr, as.double(q), use_jacobian)
 }
 
 #' Log density at many points
