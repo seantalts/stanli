@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -700,6 +701,14 @@ struct PrepEvalBudget {
   static constexpr int64_t kDefaultMaxTableBytes = int64_t{4} << 20;
   static constexpr int64_t kDefaultRecordMaxEvalOps = int64_t{1} << 24;
   static constexpr int64_t kDefaultRecordMaxTableBytes = int64_t{64} << 20;
+  static constexpr int64_t kDefaultMaxNestedTuples = 4096;
+  static constexpr int64_t kDefaultMax1DTuples = 65536;
+  static constexpr int64_t kDefaultMaxZeroTableTrips = int64_t{1} << 20;
+  static constexpr int kMaxLoopDepth = 8;
+  static constexpr int64_t kDefaultMaxPerLoopTableBytes = 65536;
+  static constexpr int64_t kDefaultMax1DTableBytes =
+      65536 * static_cast<int64_t>(sizeof(double));
+  static constexpr int64_t kDefaultMaxValueElems = 4096;
 
   int64_t eval_ops = 0;
   int64_t record_eval_ops = 0;
@@ -709,6 +718,12 @@ struct PrepEvalBudget {
   int64_t max_table_bytes = kDefaultMaxTableBytes;
   int64_t record_max_eval_ops = kDefaultRecordMaxEvalOps;
   int64_t record_max_table_bytes = kDefaultRecordMaxTableBytes;
+  int64_t max_nested_tuples = kDefaultMaxNestedTuples;
+  int64_t max_1d_tuples = kDefaultMax1DTuples;
+  int64_t max_zero_table_trips = kDefaultMaxZeroTableTrips;
+  int64_t max_per_loop_table_bytes = kDefaultMaxPerLoopTableBytes;
+  int64_t max_1d_table_bytes = kDefaultMax1DTableBytes;
+  int64_t max_value_elems = kDefaultMaxValueElems;
 
   bool eval_exhausted() const { return eval_ops >= max_eval_ops; }
   bool can_eval(int64_t n) const {
@@ -716,6 +731,13 @@ struct PrepEvalBudget {
   }
   bool can_table(int64_t bytes) const {
     return bytes >= 0 && table_bytes <= max_table_bytes - bytes;
+  }
+  int64_t remaining_record_evals() const {
+    return std::max<int64_t>(0, record_max_eval_ops - record_eval_ops);
+  }
+  int64_t remaining_record_table_bytes() const {
+    return std::max<int64_t>(
+        0, record_max_table_bytes - record_table_bytes - table_bytes);
   }
 };
 
@@ -791,6 +813,7 @@ class LoopDataSliceEvaluator {
 };
 
 struct StagedLoopEvalOptions {
+  bool slice_and_gather = false;
   bool hoist_and_spec = false;
   bool partition_selects = false;
   bool fold_target_terms = false;
@@ -800,10 +823,18 @@ struct StagedLoopEvalOptions {
 };
 
 struct StagedLoopEvalResult {
+  int slice_and_gather_rewrites = 0;
   int hoist_and_spec_rewrites = 0;
   int partition_rewrites = 0;
   int target_fold_rewrites = 0;
 };
+
+int run_trip_slice_and_gather_rewrites(
+    Module& m, uint32_t fn_idx, const PassOptions& opt, PassStats* stats,
+    PrepEvalBudget* budget,
+    const std::unordered_map<uint32_t, size_t>* spec_by_op = nullptr,
+    std::unordered_set<size_t>* failed_spec = nullptr,
+    int64_t* rem_evals_io = nullptr, int64_t* rem_doubles_io = nullptr);
 
 int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,

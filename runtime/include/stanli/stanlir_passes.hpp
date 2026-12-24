@@ -303,6 +303,14 @@ int pass_loop_data_tables(Module& m, uint32_t fn_idx, const PassOptions& opt,
                           const LoopTableOptions& topt = {},
                           PassStats* stats = nullptr);
 
+// Standalone contiguous trip-slice hoisting, pure copy-loop-to-Gather
+// collapse, and constant Gather chain composition, independent of the
+// multi-shape trace recorder in pass_loop_data_tables. Returns the number
+// of rewrites applied.
+int pass_hoist_trip_slices_and_gathers(Module& m, uint32_t fn_idx,
+                                       const PassOptions& opt = {},
+                                       PassStats* stats = nullptr);
+
 // Nested Stage::Data hoisting, uniform-predicate If specialization, static
 // CheckIndex elimination, zero-table data-only check loop elimination,
 // O(1)-space pure-data scalar reductions, and compact lookup-table replacement
