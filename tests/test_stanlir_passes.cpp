@@ -18149,7 +18149,8 @@ void test_wave2b_row_panel_codex_r2() {
       const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
                                       {Type::vec(N)})[0];
       const ValueId mu = b.unary(UnaryOp::Log1m, v);
-      p.m.set_op_flags(OpId{p.m.num_ops() - 1}, kMayThrow);
+      p.m.set_op_flags(OpId{static_cast<uint32_t>(p.m.num_ops() - 1)},
+                       kMayThrow);
       KernelSite ds;
       expect_true(
           "r2_throw: bind OP_NORMAL_LPDF",

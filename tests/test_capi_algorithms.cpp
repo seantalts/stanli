@@ -1004,8 +1004,7 @@ void test_laplace(stanli_model* m) {
       std::vector<double> srows((size_t)(10 * stanli_n_output_columns(sm)));
       err[0] = '\0';
       rc = stanli_laplace_sample(sm, &lo, &saddle_mode, srows.data(), nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, err, sizeof err);
+                                 nullptr, nullptr, err, sizeof err);
       expect(std::string("laplace refuses saddle point: ") + err,
              rc != 0 && std::strstr(err, "not positive definite") != nullptr);
       stanli_model_free(sm);
