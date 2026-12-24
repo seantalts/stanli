@@ -32,6 +32,9 @@
 #define STANLI_BLOCK_MATH_PRIM_HPP
 
 #include <cmath>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 #if !defined(_WIN32) && !defined(__MINGW32__)
 #include <math.h>
 #endif
@@ -470,6 +473,55 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_scalar(double x) noexcept {
   if (std::fabs(x) <= kExpTabMaxAbs) return exp_tab(x);
   return std::exp(x);
 }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+// Canonical 2-lane NEON exp_tab matching block_math::exp_tab bit-for-bit for
+// |x| <= kExpTabMaxAbs (shared by matrix_gp and matrix_ordered).
+STANLI_BLOCK_ALWAYS_INLINE float64x2_t exp_tab_f64x2(float64x2_t x) noexcept {
+  const float64x2_t shift = vdupq_n_f64(kRoundShift);
+  const float64x2_t z =
+      vaddq_f64(vmulq_f64(x, vdupq_n_f64(kExpInvLn2N)), shift);
+  const float64x2_t kd = vsubq_f64(z, shift);
+  const uint64x2_t ki =
+      vsubq_u64(vreinterpretq_u64_f64(z),
+                vdupq_n_u64(veclift::math_tables::kRoundShiftBits));
+  const float64x2_t r =
+      vsubq_f64(vsubq_f64(x, vmulq_f64(kd, vdupq_n_f64(kExpTabHi))),
+                vmulq_f64(kd, vdupq_n_f64(kExpTabLo)));
+  const uint64x2_t idx = vandq_u64(ki, vdupq_n_u64(127));
+  const auto* e0 = &kExpTab[vgetq_lane_u64(idx, 0)];
+  const auto* e1 = &kExpTab[vgetq_lane_u64(idx, 1)];
+  const float64x2_t row0 = vld1q_f64(reinterpret_cast<const double*>(e0));
+  const float64x2_t row1 = vld1q_f64(reinterpret_cast<const double*>(e1));
+  const float64x2_t tail = vtrn1q_f64(row0, row1);
+  const uint64x2_t sbits = vreinterpretq_u64_f64(vtrn2q_f64(row0, row1));
+  const float64x2_t s =
+      vreinterpretq_f64_u64(vaddq_u64(sbits, vshlq_n_u64(ki, 45)));
+  const float64x2_t r2 = vmulq_f64(r, r);
+  const float64x2_t r4 = vmulq_f64(r2, r2);
+  const float64x2_t c23 =
+      vfmaq_f64(vdupq_n_f64(kExpC2), r, vdupq_n_f64(kExpC3));
+  const float64x2_t c45 =
+      vfmaq_f64(vdupq_n_f64(kExpC4), r, vdupq_n_f64(kExpC5));
+  const float64x2_t p = vaddq_f64(
+      vaddq_f64(vaddq_f64(tail, r), vmulq_f64(r2, c23)), vmulq_f64(r4, c45));
+  return vfmaq_f64(s, s, p);
+}
+
+// Evaluate exp(d) on 2 lanes: exp_tab for |d| <= 700, 0.0 for d < -746, and
+// clears all_ok if any lane needs std::exp (NaN, [-746, -700), or > 700).
+STANLI_BLOCK_ALWAYS_INLINE float64x2_t
+exp_tab_f64x2_checked(float64x2_t d, uint64x2_t& all_ok) noexcept {
+  const float64x2_t max_abs = vdupq_n_f64(kExpTabMaxAbs);
+  const float64x2_t zero_cut = vdupq_n_f64(-746.0);
+  const float64x2_t zero = vdupq_n_f64(0.0);
+  const uint64x2_t ok = vcaleq_f64(d, max_abs);
+  const uint64x2_t is_zero = vcltq_f64(d, zero_cut);
+  all_ok = vandq_u64(all_ok, vorrq_u64(ok, is_zero));
+  const float64x2_t y = exp_tab_f64x2(vbslq_f64(ok, d, zero));
+  return vbslq_f64(is_zero, zero, y);
+}
+#endif
 
 // inv_logit(x) for |x| <= 700 as one lane computes it: exp_normal and one
 // division, <= 4 ULP. Outside that range, and for NaN, the caller uses Stan

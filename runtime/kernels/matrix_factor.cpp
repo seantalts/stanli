@@ -162,23 +162,24 @@ void chol_bwd_small(KernelCtx& ctx, int64_t n) {
 }
 // Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
 // the Cholesky decomposition", 2016) expression for expression, on the
-// saved factor and the executor's adjoints, backed by the scratch arena.
-void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
+// saved factor and adjoint seed, backed by the scratch arena.
+void chol_bwd_blocked_core(const double* L_data, const double* G_data,
+                           int64_t n, double* dst_adj, ScratchArena* arena) {
   using Eigen::Lower;
   using Eigen::StrictlyUpper;
   using Eigen::Upper;
-  const CMapM L_A(ctx.out.data, n, n);
+  const CMapM L_A(L_data, n, n);
   const int M_ = static_cast<int>(n);
   int block_size_ = std::max(M_ / 8, 8);
   block_size_ = std::min(block_size_, 128);
-  ScratchMark mark(ctx_scratch(ctx));
+  ScratchMark mark(arena);
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   const size_t bb =
       static_cast<size_t>(block_size_) * static_cast<size_t>(block_size_);
   double* d_ptr = mark.alloc<double>(bb);
   double* tmp_d_ptr = mark.alloc<double>(bb);
   MapM L_adj(mark.alloc_zero<double>(nn), n, n);
-  L_adj.triangularView<Lower>() = CMapM(ctx.out_adj_vec.data, n, n);
+  L_adj.triangularView<Lower>() = CMapM(G_data, n, n);
   for (int k = M_; k > 0; k -= block_size_) {
     const int j = std::max(0, k - block_size_);
     const int nb = k - j;
@@ -209,18 +210,17 @@ void chol_bwd_blocked(KernelCtx& ctx, int64_t n) {
     R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
     D_adj.diagonal() *= 0.5;
   }
-  MapM(ctx.in_adj[0].data, n, n).triangularView<Lower>() += L_adj;
+  MapM(dst_adj, n, n).triangularView<Lower>() += L_adj;
 }
 // Pure C++ column-major rank-1 Murray (2016) reverse pass for Cholesky
 // (L = chol(A)). All inner loops over rows i > k are unit-stride with 4-column
 // j blocking so C_adj is loaded once per 4 columns. Zero Eigen, zero heap,
-// uses only n*n + n scratch doubles. Falls back to chol_bwd_blocked if any
+// uses only n*n + n scratch doubles. Falls back to chol_bwd_blocked_core if any
 // diagonal entry is non-normal/zero/non-finite.
-void chol_bwd_blocked(KernelCtx& ctx, int64_t n);
-void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
-  const double* __restrict L = ctx.out.data;
-  const double* __restrict G = ctx.out_adj_vec.data;
-  ScratchMark mark(ctx_scratch(ctx));
+void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
+                         int64_t n, double* __restrict adj,
+                         ScratchArena* arena) {
+  ScratchMark mark(arena);
   double* __restrict W = mark.alloc<double>(static_cast<size_t>(n * n));
   double* __restrict inv_d = mark.alloc<double>(static_cast<size_t>(n));
   uint32_t nonfinite = 0;
@@ -228,10 +228,10 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
     const double d = L[c + c * n];
     const double inv = 1.0 / d;
     // Allow d == +inf (where 1/d == 0 cleanly zeroes that pivot's adjoints
-    // without triggering chol_bwd_blocked's NaN in solveInPlace).
+    // without triggering chol_bwd_blocked_core's NaN in solveInPlace).
     if (!(d > 0.0) ||
         (std::isfinite(d) && (!std::isfinite(inv) || inv == 0.0))) {
-      chol_bwd_blocked(ctx, n);
+      chol_bwd_blocked_core(L, G, n, adj, arena);
       return;
     }
     inv_d[c] = inv;
@@ -245,7 +245,7 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
     }
   }
   if (nonfinite) {
-    chol_bwd_blocked(ctx, n);
+    chol_bwd_blocked_core(L, G, n, adj, arena);
     return;
   }
   for (int64_t k = n - 1; k >= 0; --k) {
@@ -316,7 +316,6 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
     }
     W[k + k * n] = half_d_adj;
   }
-  double* __restrict adj = ctx.in_adj[0].data;
   for (int64_t c = 0; c < n; ++c) {
     const double* __restrict wc = W + c * n;
     double* __restrict ac = adj + c * n;
@@ -331,7 +330,8 @@ void chol_bwd(KernelCtx& ctx) {
     return;
   }
   if (n <= 2) return chol_bwd_small(ctx, n);
-  chol_bwd_murray_col(ctx, n);
+  chol_bwd_murray_col(ctx.out.data, ctx.out_adj_vec.data, n, ctx.in_adj[0].data,
+                      ctx_scratch(ctx));
 }
 
 // ---- inverse / inverse_spd / log_determinant -----------------------------
@@ -404,6 +404,12 @@ void ldlt_d_fwd(KernelCtx& ctx) {
 }
 
 }  // namespace
+
+void chol_bwd_lower(const double* L, const double* G, int64_t n,
+                    double* dst_adj, ScratchArena* arena) {
+  if (n <= 0) return;
+  chol_bwd_murray_col(L, G, n, dst_adj, arena);
+}
 
 void register_matrix_factor_kernels() {
   register_kernel(OP_LDLT_D, Kernel{ldlt_d_fwd, nullptr, nullptr});

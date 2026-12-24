@@ -32,42 +32,6 @@ namespace {
 
 constexpr size_t kGpVecExpMinPairs = 16;
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-// 2-lane NEON exp_tab matching block_math::exp_tab (<= 1 ULP, 99.8%
-// bit-exact vs Apple libm) for |x| <= kExpTabMaxAbs.
-[[gnu::always_inline]] inline float64x2_t gp_exp_tab_f64x2(
-    float64x2_t x) noexcept {
-  const float64x2_t shift = vdupq_n_f64(block_math::kRoundShift);
-  const float64x2_t z =
-      vaddq_f64(vmulq_f64(x, vdupq_n_f64(block_math::kExpInvLn2N)), shift);
-  const float64x2_t kd = vsubq_f64(z, shift);
-  const uint64x2_t ki =
-      vsubq_u64(vreinterpretq_u64_f64(z),
-                vdupq_n_u64(veclift::math_tables::kRoundShiftBits));
-  const float64x2_t r =
-      vsubq_f64(vsubq_f64(x, vmulq_f64(kd, vdupq_n_f64(block_math::kExpTabHi))),
-                vmulq_f64(kd, vdupq_n_f64(block_math::kExpTabLo)));
-  const uint64x2_t idx = vandq_u64(ki, vdupq_n_u64(127));
-  const auto* e0 = &block_math::kExpTab[vgetq_lane_u64(idx, 0)];
-  const auto* e1 = &block_math::kExpTab[vgetq_lane_u64(idx, 1)];
-  const float64x2_t row0 = vld1q_f64(reinterpret_cast<const double*>(e0));
-  const float64x2_t row1 = vld1q_f64(reinterpret_cast<const double*>(e1));
-  const float64x2_t tail = vtrn1q_f64(row0, row1);
-  const uint64x2_t sbits = vreinterpretq_u64_f64(vtrn2q_f64(row0, row1));
-  const float64x2_t s =
-      vreinterpretq_f64_u64(vaddq_u64(sbits, vshlq_n_u64(ki, 45)));
-  const float64x2_t r2 = vmulq_f64(r, r);
-  const float64x2_t r4 = vmulq_f64(r2, r2);
-  const float64x2_t c23 = vfmaq_f64(vdupq_n_f64(block_math::kExpC2), r,
-                                    vdupq_n_f64(block_math::kExpC3));
-  const float64x2_t c45 = vfmaq_f64(vdupq_n_f64(block_math::kExpC4), r,
-                                    vdupq_n_f64(block_math::kExpC5));
-  const float64x2_t p = vaddq_f64(
-      vaddq_f64(vaddq_f64(tail, r), vmulq_f64(r2, c23)), vmulq_f64(r4, c45));
-  return vfmaq_f64(s, s, p);
-}
-#endif
-
 inline void gp_vec_exp(const double* __restrict in, double* __restrict out,
                        size_t n) {
   if (n == 0) return;
@@ -85,14 +49,14 @@ inline void gp_vec_exp(const double* __restrict in, double* __restrict out,
     const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
     const uint64x2_t ok1 = vcaleq_f64(x1, max_abs);
     all_ok = vandq_u64(all_ok, vandq_u64(ok0, ok1));
-    vst1q_f64(out + i, gp_exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
-    vst1q_f64(out + i + 2, gp_exp_tab_f64x2(vbslq_f64(ok1, x1, zero)));
+    vst1q_f64(out + i, block_math::exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+    vst1q_f64(out + i + 2, block_math::exp_tab_f64x2(vbslq_f64(ok1, x1, zero)));
   }
   for (; i + 2 <= n; i += 2) {
     const float64x2_t x0 = vld1q_f64(in + i);
     const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
     all_ok = vandq_u64(all_ok, ok0);
-    vst1q_f64(out + i, gp_exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+    vst1q_f64(out + i, block_math::exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
   }
   if (i < n) {
     out[i] = block_math::exp_scalar(in[i]);
