@@ -474,6 +474,101 @@ void test_matrix_exp() {
     expect_eq("scale_matrix_exp_multiply mixed-mag B adj[1]", rs.adj[2][1],
               tiny);
   }
+  // n > 16 (previously above the 2n <= 32 scratch cap): exercise the shared
+  // direct Pade pullback path for both ops against Stan Math and FD.
+  {
+    const int n = 20, cols = 3;
+    const auto a = random_vec(n * n, 311, 0.35);
+    const auto b = random_vec(n * cols, 317);
+    Call c{OP_MATRIX_EXP_MULTIPLY, {a, b}, {n, n, n, cols}, (int64_t)n * cols};
+    check_oracle(
+        "matrix_exp_multiply 20x3", c,
+        [&](std::vector<VarVec>& xs) {
+          std::vector<var> out;
+          append(out, stan::math::matrix_exp_multiply(as_mat(xs[0], n, n),
+                                                      as_mat(xs[1], n, cols)));
+          return out;
+        },
+        1e-11, 19, 1e-11);
+    check_fd("matrix_exp_multiply 20x3", c, {0, 1}, 1e-6);
+
+    Call sc{OP_SCALE_MATRIX_EXP_MULTIPLY,
+            {{0.7}, a, b},
+            {n, n, n, cols},
+            (int64_t)n * cols};
+    check_oracle(
+        "scale_matrix_exp_multiply 20x3", sc,
+        [&](std::vector<VarVec>& xs) {
+          std::vector<var> out;
+          append(out,
+                 stan::math::scale_matrix_exp_multiply(
+                     xs[0](0), as_mat(xs[1], n, n), as_mat(xs[2], n, cols)));
+          return out;
+        },
+        1e-11, 23, 1e-8);
+    check_fd("scale_matrix_exp_multiply 20x3", sc, {0, 1, 2}, 1e-6);
+  }
+  // 2x2 near-repeated and complex-eigenvalue branches through the shared
+  // closed-form matrix_exp_eval / matrix_exp_pullback. For near-repeated
+  // eigenvalues (delta = 2e-12), Stan Math's matrix_exp_2x2 tape cancels and
+  // loses ~4 digits, so verify against finite differences and the analytic
+  // e^2 * Y_adj * B^T limit (matching test_native_matrix_pullbacks).
+  {
+    const auto b = random_vec(6, 331);
+    {
+      const std::vector<double> a_nr = {2.0, 1e-12, 1e-12, 2.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_nr, b}, {2, 2, 2, 3}, 6};
+      check_fd("matrix_exp_multiply 2x2 near-repeated", c, {0, 1}, 1e-6);
+      const std::vector<double> seed = random_vec(6, 41);
+      const Run r = run_kernel(c, seed, {true, true}, true, 0.0);
+      const Eigen::Map<const MatD> bm(b.data(), 2, 3);
+      const Eigen::Map<const MatD> ym(seed.data(), 2, 3);
+      const MatD want_a = std::exp(2.0) * (ym * bm.transpose());
+      const MatD want_b = std::exp(2.0) * ym;
+      expect_close_vec("matrix_exp_multiply 2x2 near-repeated A adj", r.adj[0],
+                       flat(want_a), 1e-10);
+      expect_close_vec("matrix_exp_multiply 2x2 near-repeated B adj", r.adj[1],
+                       flat(want_b), 1e-10);
+    }
+    {
+      const std::vector<double> a_cx = {0.1, 1.5, -1.5, 0.1};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_cx, b}, {2, 2, 2, 3}, 6};
+      check_oracle(
+          "matrix_exp_multiply 2x2 complex", c,
+          [&](std::vector<VarVec>& xs) {
+            std::vector<var> out;
+            append(out, stan::math::matrix_exp_multiply(as_mat(xs[0], 2, 2),
+                                                        as_mat(xs[1], 2, 3)));
+            return out;
+          },
+          1e-11, 42, 1e-11);
+      check_fd("matrix_exp_multiply 2x2 complex", c, {0, 1}, 1e-6);
+    }
+  }
+  // Extreme diagonal scale A = diag(700, -700, 0) with unit seeds (every entry
+  // of both A_adj and B_adj is mathematically finite), plus non-finite A with
+  // zero seed (must not silently drop NaN).
+  {
+    const std::vector<double> a_diag = {700.0, 0.0, 0.0, 0.0, -700.0,
+                                        0.0,   0.0, 0.0, 0.0};
+    const std::vector<double> b_diag = {1.0, 1.0, 1.0};
+    Call c{OP_MATRIX_EXP_MULTIPLY, {a_diag, b_diag}, {3, 3, 3, 1}, 3};
+    const Run r = run_kernel(c, {1.0, 1.0, 1.0}, {true, true}, true, 0.0);
+    for (double v : r.adj[0])
+      expect_true("matrix_exp_multiply diag(700,-700,0) A adj finite",
+                  std::isfinite(v));
+    expect_close_vec("matrix_exp_multiply diag(700,-700,0) A adj diag",
+                     {r.adj[0][0], r.adj[0][4], r.adj[0][8]},
+                     {std::exp(700.0), std::exp(-700.0), 1.0}, 1e-10);
+    expect_close_vec("matrix_exp_multiply diag(700,-700,0) B adj", r.adj[1],
+                     {std::exp(700.0), std::exp(-700.0), 1.0}, 1e-10);
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    Call c_nan{OP_MATRIX_EXP_MULTIPLY, {{qnan}, {1.0}}, {1, 1, 1, 1}, 1};
+    const Run rn = run_kernel(c_nan, {0.0}, {true, true}, true, 0.0);
+    expect_true("matrix_exp_multiply NaN A zero seed propagates NaN",
+                std::isnan(rn.adj[0][0]));
+  }
 }
 
 // ---- eigendecompose_sym, svd ----------------------------------------------
