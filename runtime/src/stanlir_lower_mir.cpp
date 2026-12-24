@@ -468,6 +468,82 @@ bool observable_effects(const mir::FunDef& f, const FunMap* funs) {
   return found;
 }
 
+// Whether evaluating `e` may trigger observable effects (print, reject,
+// fatal_error, FnCheck, RNG, or target/Jacobian state), directly or through
+// any user function it calls.
+bool expr_has_observable_effects(const mir::Expr& root, const FunMap* funs) {
+  std::set<std::string> seen;
+  std::vector<const mir::FunDef*> todo;
+  bool found = false;
+  std::function<void(const mir::Expr&)> visit_expr = [&](const mir::Expr& e) {
+    if (found) return;
+    if (mir::stateful_intrinsic_kind(e) ||
+        (e.kind == mir::Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)) {
+      found = true;
+      return;
+    }
+    if (e.kind == mir::Expr::FunApp &&
+        e.fn_lib == mir::Expr::Lib::UserDefined) {
+      if (!funs) {
+        found = true;
+        return;
+      }
+      const std::string key = mir::function_key(e);
+      const auto g = funs->find(key);
+      if (g == funs->end()) {
+        found = true;
+        return;
+      }
+      if (seen.insert(key).second) todo.push_back(g->second);
+    } else if (funs && e.kind == mir::Expr::Var) {
+      const std::string key = mir::function_key(e);
+      const auto g = funs->find(key);
+      if (g != funs->end() && seen.insert(key).second)
+        todo.push_back(g->second);
+    }
+    for (const mir::Expr& a : e.args) visit_expr(a);
+  };
+  std::function<void(const mir::Stmt&)> visit_stmt = [&](const mir::Stmt& s) {
+    if (found) return;
+    const std::string_view internal = mir::internal_name(s);
+    if (s.kind == mir::Stmt::TargetPE || message_action(internal) ||
+        internal == "FnCheck") {
+      found = true;
+      return;
+    }
+    if (const auto call = mir::user_defined_statement_call(s))
+      visit_expr(*call);
+    mir::for_each_expr(s, visit_expr);
+    for (const mir::Stmt& child : s.body) visit_stmt(child);
+  };
+  visit_expr(root);
+  while (!todo.empty() && !found) {
+    const mir::FunDef* g = todo.back();
+    todo.pop_back();
+    for (const mir::Stmt& st : g->body) visit_stmt(st);
+  }
+  return found;
+}
+
+bool has_observable_ir_effect(const Module& m) {
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    if ((op.kind == OpKind::Print || op.kind == OpKind::Reject ||
+         op.kind == OpKind::FatalError) &&
+        (op.flags & kEffect))
+      return true;
+  }
+  return false;
+}
+
+bool has_unsupported_check_op(const Module& m) {
+  for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
+    const Op op = m.op(OpId{oi});
+    if (op.kind == OpKind::Reject && !(op.flags & kEffect)) return true;
+  }
+  return false;
+}
+
 // The legacy graph lowering's estimate of the time that ops take: 0.3 ns
 // per instruction and 0.8 ns per element that a kernel reads or writes.
 constexpr double kNsPerInstruction = 0.3;
@@ -1346,6 +1422,9 @@ class Lowerer {
   }
   bool in_prepare_data_ = false;
   const std::set<std::string>* prepare_input_names_ = nullptr;
+  WaRng* prepare_rng_ = nullptr;
+  std::vector<CsrTriple>* csr_memo_ = nullptr;
+  size_t csr_memo_cursor_ = 0;
   std::function<bool(const mir::Expr&, long*)> fallback_int_;
   bool bind_read_data_value(const std::string& name, const std::string& key,
                             const DataMap::Entry& entry, Val* v, bool strict);
@@ -3279,25 +3358,86 @@ std::optional<Lowerer::CsrTriple> Lowerer::extract_csr(
 
 std::optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(
     const mir::Expr& mat_expr, const std::string& name) {
+  // Bare variables emit no IR ops; scan directly from known/data_pool values.
+  if (mat_expr.kind == mir::Expr::Var) {
+    const Val arg = expr(mat_expr);
+    return extract_csr(arg, name);
+  }
+  const bool effectful = expr_has_observable_effects(mat_expr, opts.funs);
+  if (!effectful && mat_expr.data_only) {
+    mir::Expr literal = mat_expr;
+    if (literalize_locals(&literal)) {
+      EvalExprOptions ev_opts;
+      ev_opts.funs = opts.funs;
+      ev_opts.suppress_print = opts.suppress_print;
+      ev_opts.propto = frames_.back().propto;
+      ev_opts.refuse_propto = true;
+      ev_opts.allow_rng = false;
+      ev_opts.bind_data = opts.bind_data;
+      ev_opts.higher_order = opts.higher_order;
+      const bool defer_error_to_split =
+          in_prepare_data_ && !opts.fold_reals &&
+          (used_rng_ || has_observable_ir_effect(m_));
+      try {
+        EvalExprResult ev = eval_mir_expr(literal, ev_opts);
+        if (ev.ok && ev.view.kind == ViewKind::Matrix) {
+          Val evaluated = val_of(ev.view);
+          evaluated.known = true;
+          evaluated.kv = std::move(ev.values);
+          if (std::optional<CsrTriple> csr = extract_csr(evaluated, name))
+            return csr;
+        }
+      } catch (const std::bad_alloc&) {
+        throw;
+      } catch (const std::exception&) {
+        if (defer_error_to_split) return std::nullopt;
+        throw;
+      }
+    }
+  }
+  if (effectful) {
+    // In prepare_data, evaluate an effectful CSR matrix expression only once
+    // preceding statements have flushed (the single-statement fold_reals retry
+    // at top level with no earlier unexecuted effects in this statement),
+    // memoizing across lowering restarts so effects execute at most once.
+    // Outside prepare_data, never execute effects speculatively at compile
+    // time.
+    if (in_prepare_data_) {
+      if (!opts.fold_reals || !mat_expr.data_only ||
+          b_.current_region() != m_.functions[fn_].body || used_rng_ ||
+          has_observable_ir_effect(m_))
+        return std::nullopt;
+      if (csr_memo_ && csr_memo_cursor_ < csr_memo_->size())
+        return (*csr_memo_)[csr_memo_cursor_++];
+      mir::Expr literal = mat_expr;
+      if (!literalize_locals(&literal)) return std::nullopt;
+      EvalExprOptions ev_opts;
+      ev_opts.funs = opts.funs;
+      ev_opts.suppress_print = opts.suppress_print;
+      ev_opts.propto = frames_.back().propto;
+      ev_opts.refuse_propto = true;
+      ev_opts.allow_rng = opts.allow_rng && prepare_rng_ != nullptr;
+      ev_opts.rng = prepare_rng_;
+      ev_opts.bind_data = opts.bind_data;
+      ev_opts.higher_order = opts.higher_order;
+      EvalExprResult ev = eval_mir_expr(literal, ev_opts);
+      if (ev.used_rng) used_rng_ = true;
+      if (!ev.ok || ev.view.kind != ViewKind::Matrix) return std::nullopt;
+      Val evaluated = val_of(ev.view);
+      evaluated.known = true;
+      evaluated.kv = std::move(ev.values);
+      std::optional<CsrTriple> csr = extract_csr(evaluated, name);
+      if (csr && csr_memo_) {
+        csr_memo_->push_back(*csr);
+        ++csr_memo_cursor_;
+      }
+      return csr;
+    }
+    const Val arg = expr(mat_expr);
+    return extract_csr(arg, name);
+  }
   const Val arg = expr(mat_expr);
-  if (std::optional<CsrTriple> csr = extract_csr(arg, name)) return csr;
-  if (!mat_expr.data_only) return std::nullopt;
-  mir::Expr literal = mat_expr;
-  if (!literalize_locals(&literal)) return std::nullopt;
-  EvalExprOptions ev_opts;
-  ev_opts.funs = opts.funs;
-  ev_opts.suppress_print = opts.suppress_print;
-  ev_opts.propto = frames_.back().propto;
-  ev_opts.refuse_propto = true;
-  ev_opts.allow_rng = false;
-  ev_opts.bind_data = opts.bind_data;
-  ev_opts.higher_order = opts.higher_order;
-  EvalExprResult ev = eval_mir_expr(literal, ev_opts);
-  if (!ev.ok || ev.view.kind != ViewKind::Matrix) return std::nullopt;
-  Val evaluated = val_of(ev.view);
-  evaluated.known = true;
-  evaluated.kv = std::move(ev.values);
-  return extract_csr(evaluated, name);
+  return extract_csr(arg, name);
 }
 
 void Lowerer::multi_assign(const mir::Stmt& s) {
@@ -6944,6 +7084,34 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
   BuiltinLayout layout;
   try {
     layout = builtin_layout(spec, shapes, e.name, any_autodiff(e));
+  } catch (const StanMathError& error) {
+    if (spec.shape == BuiltinShapePolicy::Elementwise && !args.empty()) {
+      deferred_error(MessageError::InvalidArgument, error.what());
+      Val standin = args[0];
+      for (const Val& a : args) {
+        if (!a.scalar()) {
+          standin = a;
+          break;
+        }
+      }
+      standin.is_int = spec.result == FunctionArgumentKind::Integer;
+      if (standin.scalar()) standin.len = 1;
+      const bool one_dimensional =
+          standin.kind == ViewKind::Vector ||
+          standin.kind == ViewKind::RowVector ||
+          (standin.kind == ViewKind::Array && standin.dims.size() == 1 &&
+           standin.leaf == ViewKind::Flat);
+      if (one_dimensional && e.unsized.depth == 0 &&
+          (e.unsized.leaf == mir::UnsizedLeaf::Vector ||
+           e.unsized.leaf == mir::UnsizedLeaf::RowVector)) {
+        standin.kind = leaf_of_unsized(e.unsized.leaf);
+        standin.leaf = ViewKind::Flat;
+        standin.dims.clear();
+        standin.rows = standin.cols = 0;
+      }
+      return filler(standin);
+    }
+    refuse(builtin_error_message(e.name, error));
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e.name, error));
   }
@@ -7050,6 +7218,9 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
                   std::move(idata), e.name);
   } catch (const DensitySizeError& error) {
     deferred_error(MessageError::InvalidArgument, e.name + ": " + error.what());
+    return known_scalar(0.0, false);
+  } catch (const StanMathError& error) {
+    deferred_error(MessageError::InvalidArgument, error.what());
     return known_scalar(0.0, false);
   } catch (const Refuse&) {
     throw;
@@ -8946,6 +9117,9 @@ Val Lowerer::paired_reduction(const mir::Expr& e, const BuiltinSpec& paired,
     std::vector<FunctionArgumentShape> shapes{shape_of(a, false)};
     if (paired.arity == 2) shapes.push_back(shape_of(b, false));
     (void)builtin_layout(paired, shapes, e.name, any_autodiff(e));
+  } catch (const StanMathError& error) {
+    deferred_error(MessageError::InvalidArgument, error.what());
+    return known_scalar(0.0, false);
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e.name, error));
   }
@@ -10090,8 +10264,16 @@ Val Lowerer::call(const mir::Expr& e) {
         // After an error that this region always throws first (an earlier
         // size mismatch, whose stand-in result can give this product the
         // wrong shape), the product never runs, as in Stan: it takes a
-        // stand-in of the shape that its operands' kinds give.
-        if (!unreachable()) refuse(builtin_error_message(e.name, error));
+        // stand-in of the shape that its operands' kinds give. Outside a
+        // whole-model log_prob/write_array (standalone functions and
+        // prepare_data), defer StanMathError to runtime so preceding prints
+        // flush first.
+        if (!unreachable()) {
+          if (!whole_model_ && dynamic_cast<const StanMathError*>(&error))
+            deferred_error(MessageError::InvalidArgument, error.what());
+          else
+            refuse(builtin_error_message(e.name, error));
+        }
         const int64_t rows = a.kind == ViewKind::Matrix ? a.rows : a.len;
         const int64_t cols = b.kind == ViewKind::Matrix ? b.cols : b.len;
         Val out;
@@ -10481,146 +10663,170 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
     if (!supported_callback_view(f.arg_views[i]))
       return refused(std::string(what) + " argument " + std::to_string(i + 1) +
                      " has an unsupported logical view");
-  auto m = std::make_shared<Module>();
-  Lowerer L(*m, &funs);
-  L.callback_values_only_ = values_only;
-  try {
-    L.begin(FunctionRole::Callback);
-    int64_t n_th = 0, n_xr = 0;
-    // Data with known, finite values binds as constants
-    // (binds_as_constant), so that what the callback computes from data
-    // alone folds when it is lowered.
-    for (const CallbackArg& a : args) {
-      if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
-      (a.is_param ? n_th : n_xr) += a.len;
-    }
-    Builder& b = L.builder();
-    std::vector<LiveIn> ins;
-    // t: the solvers never need its derivative.
-    const ValueId t = b.param(Type::scalar(), false, false);
-    ins.push_back(LiveIn{"t", 1, false, false});
-    const auto state = [&](const char* name) {
-      const bool scalar = quadrature;
-      const ValueId v =
-          b.param(scalar ? Type::scalar() : Type::vec(n_y), true, true);
-      ins.push_back(LiveIn{name, scalar ? 1 : n_y, true, true});
-      return v;
-    };
-    const ValueId y = state("y");
-    const ValueId yp = dae ? state("yp") : ValueId{};
-    const ValueId th =
-        n_th ? b.param(Type::vec((int32_t)n_th), true, true) : ValueId{};
-    if (n_th) ins.push_back(LiveIn{"theta", n_th, true, true});
-    const ValueId xr =
-        n_xr ? b.param(Type::vec((int32_t)n_xr), false, false) : ValueId{};
-    if (n_xr) ins.push_back(LiveIn{"x_r", n_xr, false, false});
+  std::map<std::string, OuterValue> local_shapes;
+  int restarts = 0;
+  while (true) {
+    auto m = std::make_shared<Module>();
+    Lowerer L(*m, &funs);
+    L.callback_values_only_ = values_only;
+    L.local_shapes = local_shapes;
+    try {
+      L.begin(FunctionRole::Callback);
+      int64_t n_th = 0, n_xr = 0;
+      // Data with known, finite values binds as constants
+      // (binds_as_constant), so that what the callback computes from data
+      // alone folds when it is lowered.
+      for (const CallbackArg& a : args) {
+        if ((a.is_int && !a.is_param) || binds_as_constant(a)) continue;
+        (a.is_param ? n_th : n_xr) += a.len;
+      }
+      Builder& b = L.builder();
+      std::vector<LiveIn> ins;
+      // t: the solvers never need its derivative.
+      const ValueId t = b.param(Type::scalar(), false, false);
+      ins.push_back(LiveIn{"t", 1, false, false});
+      const auto state = [&](const char* name) {
+        const bool scalar = quadrature;
+        const ValueId v =
+            b.param(scalar ? Type::scalar() : Type::vec(n_y), true, true);
+        ins.push_back(LiveIn{name, scalar ? 1 : n_y, true, true});
+        return v;
+      };
+      const ValueId y = state("y");
+      const ValueId yp = dae ? state("yp") : ValueId{};
+      const ValueId th =
+          n_th ? b.param(Type::vec((int32_t)n_th), true, true) : ValueId{};
+      if (n_th) ins.push_back(LiveIn{"theta", n_th, true, true});
+      const ValueId xr =
+          n_xr ? b.param(Type::vec((int32_t)n_xr), false, false) : ValueId{};
+      if (n_xr) ins.push_back(LiveIn{"x_r", n_xr, false, false});
 
-    std::vector<Val> vals;
-    std::vector<bool> vars;
-    Val tv;
-    tv.v = t;
-    vals.push_back(tv);
-    vars.push_back(false);
-    Val yv = quadrature ? Val{} : callback_view(f.arg_views[1], n_y, nullptr);
-    yv.v = y;
-    vals.push_back(yv);
-    vars.push_back(true);
-    if (dae) {
-      Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
-      ypv.v = yp;
-      vals.push_back(ypv);
+      std::vector<Val> vals;
+      std::vector<bool> vars;
+      Val tv;
+      tv.v = t;
+      vals.push_back(tv);
+      vars.push_back(false);
+      Val yv = quadrature ? Val{} : callback_view(f.arg_views[1], n_y, nullptr);
+      yv.v = y;
+      vals.push_back(yv);
       vars.push_back(true);
-    }
-    int64_t th_at = 0, xr_at = 0;
-    for (size_t k = 0; k < args.size(); ++k) {
-      const CallbackArg& a = args[k];
-      const mir::UnsizedView& view = f.arg_views[k + lead];
-      if (a.is_int && !a.is_param) {
-        if (view.depth) {
-          const std::vector<int64_t> dims = callback_array_dimensions(a, view);
-          std::vector<long> values(a.ints.begin(), a.ints.end());
-          vals.push_back(known_int_array(values, dims));
-        } else {
-          if (a.ints.size() != 1)
-            refuse("an integer formal with several values");
-          vals.push_back(known_scalar(a.ints[0], true));
+      if (dae) {
+        Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
+        ypv.v = yp;
+        vals.push_back(ypv);
+        vars.push_back(true);
+      }
+      int64_t th_at = 0, xr_at = 0;
+      for (size_t k = 0; k < args.size(); ++k) {
+        const CallbackArg& a = args[k];
+        const mir::UnsizedView& view = f.arg_views[k + lead];
+        if (a.is_int && !a.is_param) {
+          if (view.depth) {
+            const std::vector<int64_t> dims =
+                callback_array_dimensions(a, view);
+            std::vector<long> values(a.ints.begin(), a.ints.end());
+            vals.push_back(known_int_array(values, dims));
+          } else {
+            if (a.ints.size() != 1)
+              refuse("an integer formal with several values");
+            vals.push_back(known_scalar(a.ints[0], true));
+          }
+          vars.push_back(false);
+          continue;
         }
-        vars.push_back(false);
-        continue;
-      }
-      if (binds_as_constant(a)) {
+        if (binds_as_constant(a)) {
+          Val v = callback_view(view, a.len, &a);
+          if (v.scalar()) v = known_scalar(a.reals[0], false);
+          v.known = true;
+          v.kv = a.reals;
+          vals.push_back(v);
+          vars.push_back(false);
+          continue;
+        }
+        const ValueId src = a.is_param ? th : xr;
+        int64_t& at = a.is_param ? th_at : xr_at;
         Val v = callback_view(view, a.len, &a);
-        if (v.scalar()) v = known_scalar(a.reals[0], false);
-        v.known = true;
-        v.kv = a.reals;
+        v.is_int = a.is_int;
+        if (v.scalar()) {
+          ValueId x = b.extract(src, {b.constant_i32((int32_t)at)});
+          if (a.is_int) x = b.cast(CastOp::ToI32, x);
+          v.v = x;
+        } else if (a.len == 0) {
+          v.known = true;
+        } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
+          v.v = src;
+        } else {
+          std::vector<int32_t> idx;
+          for (int64_t i = 0; i < a.len; ++i) idx.push_back((int32_t)(at + i));
+          v.v = b.gather(src, b.constant_ivec(idx));
+        }
+        at += a.len;
         vals.push_back(v);
-        vars.push_back(false);
-        continue;
+        vars.push_back(a.is_param && !a.is_int);
       }
-      const ValueId src = a.is_param ? th : xr;
-      int64_t& at = a.is_param ? th_at : xr_at;
-      Val v = callback_view(view, a.len, &a);
-      v.is_int = a.is_int;
-      if (v.scalar()) {
-        ValueId x = b.extract(src, {b.constant_i32((int32_t)at)});
-        if (a.is_int) x = b.cast(CastOp::ToI32, x);
-        v.v = x;
-      } else if (a.len == 0) {
-        v.known = true;
-      } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
-        v.v = src;
-      } else {
-        std::vector<int32_t> idx;
-        for (int64_t i = 0; i < a.len; ++i) idx.push_back((int32_t)(at + i));
-        v.v = b.gather(src, b.constant_ivec(idx));
+      if (quadrature) vals[1].v = y;
+      // f returns n_y values, as its state does: a vector, or an array of
+      // reals in the integrate_ode_* interface (an integrand returns a real).
+      std::optional<Val> shape;
+      if (!quadrature && f.results.size() == 1 &&
+          (mir::is_unsized(f.results[0], mir::UnsizedLeaf::Vector) ||
+           (f.results[0].depth == 1 &&
+            f.results[0].leaf == mir::UnsizedLeaf::Real)))
+        shape = callback_view(f.results[0], n_y, nullptr);
+      const std::optional<Val> out =
+          L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
+      if (!out) refuse(std::string(what) + " returns no value");
+      const int64_t n_out = out->scalar() ? 1 : out->len;
+      const int64_t want = quadrature ? 1 : n_y;
+      // An ODE right-hand side or an algebraic system of the wrong size
+      // compiles: the solver, as Stan Math's, rejects the size when it runs.
+      const bool solver_checks =
+          family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
+      if (n_out != want && !solver_checks)
+        refuse(std::string(what) + " returns " + std::to_string(n_out) +
+               " values for " + std::to_string(want) + " states");
+      b.set_results({L.as_real(*out)});
+      // A solver callback keeps CmdStan's order of evaluation: CmdStan's
+      // right-hand side is a var function, which contracts nothing.
+      auto p = finish_program(m, L.fn_, true, true, false);
+      p->kind = ProgramKind::Callback;
+      p->ins = std::move(ins);
+      p->outs = {LiveOut{"f", n_out, false}};
+      p->callback.n_y = quadrature ? 1 : n_y;
+      p->callback.n_yp = dae ? n_y : 0;
+      p->callback.n_theta = n_th;
+      p->callback.n_xr = n_xr;
+      p->callback.dae = dae;
+      LowerResult r;
+      r.ok = true;
+      r.program = std::move(p);
+      r.restarts = restarts;
+      return r;
+    } catch (const AdoptShape& adopt) {
+      if (!adopt.local) {
+        LowerResult r =
+            refused("internal: outer " + adopt.name + " has no size");
+        r.restarts = restarts;
+        return r;
       }
-      at += a.len;
-      vals.push_back(v);
-      vars.push_back(a.is_param && !a.is_int);
+      if (!local_shapes.emplace(adopt.name, adopt.view).second) {
+        LowerResult r = refused("internal: " + adopt.name + " sized twice");
+        r.restarts = restarts;
+        return r;
+      }
+      ++restarts;
+    } catch (const Refuse& r) {
+      LowerResult res = refused(r.why);
+      res.restarts = restarts;
+      return res;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (const std::exception& error) {
+      LowerResult res = refused(error.what());
+      res.restarts = restarts;
+      return res;
     }
-    if (quadrature) vals[1].v = y;
-    // f returns n_y values, as its state does: a vector, or an array of
-    // reals in the integrate_ode_* interface (an integrand returns a real).
-    std::optional<Val> shape;
-    if (!quadrature && f.results.size() == 1 &&
-        (mir::is_unsized(f.results[0], mir::UnsizedLeaf::Vector) ||
-         (f.results[0].depth == 1 &&
-          f.results[0].leaf == mir::UnsizedLeaf::Real)))
-      shape = callback_view(f.results[0], n_y, nullptr);
-    const std::optional<Val> out =
-        L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
-    if (!out) refuse(std::string(what) + " returns no value");
-    const int64_t n_out = out->scalar() ? 1 : out->len;
-    const int64_t want = quadrature ? 1 : n_y;
-    // An ODE right-hand side or an algebraic system of the wrong size
-    // compiles: the solver, as Stan Math's, rejects the size when it runs.
-    const bool solver_checks =
-        family == CallbackFamily::Ode || family == CallbackFamily::Algebra;
-    if (n_out != want && !solver_checks)
-      refuse(std::string(what) + " returns " + std::to_string(n_out) +
-             " values for " + std::to_string(want) + " states");
-    b.set_results({L.as_real(*out)});
-    // A solver callback keeps CmdStan's order of evaluation: CmdStan's
-    // right-hand side is a var function, which contracts nothing.
-    auto p = finish_program(m, L.fn_, true, true, false);
-    p->kind = ProgramKind::Callback;
-    p->ins = std::move(ins);
-    p->outs = {LiveOut{"f", n_out, false}};
-    p->callback.n_y = quadrature ? 1 : n_y;
-    p->callback.n_yp = dae ? n_y : 0;
-    p->callback.n_theta = n_th;
-    p->callback.n_xr = n_xr;
-    p->callback.dae = dae;
-    LowerResult r;
-    r.ok = true;
-    r.program = std::move(p);
-    return r;
-  } catch (const Refuse& r) {
-    return refused(r.why);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception& error) {
-    return refused(error.what());
   }
 }
 
@@ -10954,113 +11160,169 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
   for (const mir::UnsizedView& view : f.arg_views)
     if (!supported_callback_view(view))
       return refused("standalone argument has unsupported type metadata");
-  auto m = std::make_shared<Module>();
-  Lowerer L(*m, &funs);
-  try {
-    L.begin(FunctionRole::Callback);
-    Builder& b = L.builder();
-    std::vector<LiveIn> ins;
-    std::vector<Val> vals;
-    std::vector<bool> vars;
-    for (size_t k = 0; k < args.size(); ++k) {
-      const CallbackArg& a = args[k];
-      const mir::UnsizedView& view = f.arg_views[k];
-      vars.push_back(false);
-      if (a.is_int) {
-        if (fold_reals && !a.reals.empty()) {
+  std::map<std::string, OuterValue> local_shapes;
+  std::set<const mir::Stmt*> unroll_loops, version_stmts;
+  int restarts = 0;
+  while (true) {
+    auto m = std::make_shared<Module>();
+    Lowerer L(*m, &funs);
+    L.opts.funs = &funs;
+    L.opts.fold_reals = fold_reals;
+    L.roll_first_ = true;
+    L.unroll_loops_ = &unroll_loops;
+    L.version_stmts_ = &version_stmts;
+    L.unroll_max = kUnrollMax;
+    L.local_shapes = local_shapes;
+    try {
+      L.begin(FunctionRole::Callback);
+      Builder& b = L.builder();
+      std::vector<LiveIn> ins;
+      std::vector<Val> vals;
+      std::vector<bool> vars;
+      for (size_t k = 0; k < args.size(); ++k) {
+        const CallbackArg& a = args[k];
+        const mir::UnsizedView& view = f.arg_views[k];
+        vars.push_back(false);
+        if (a.is_int) {
+          if (fold_reals && !a.reals.empty()) {
+            if (view.depth) {
+              if ((int64_t)a.reals.size() != a.len)
+                refuse("integer array values do not match its length");
+              Val v;
+              v.kind = ViewKind::Array;
+              v.dims = callback_array_dimensions(a, view);
+              v.len = a.len;
+              v.is_int = true;
+              v.known = true;
+              v.kv = a.reals;
+              vals.push_back(std::move(v));
+            } else {
+              if (a.reals.size() != 1)
+                refuse("an integer formal with several values");
+              vals.push_back(known_scalar(a.reals[0], true));
+            }
+            continue;
+          }
           if (view.depth) {
-            if ((int64_t)a.reals.size() != a.len)
-              refuse("integer array values do not match its length");
-            Val v;
-            v.kind = ViewKind::Array;
-            v.dims = callback_array_dimensions(a, view);
-            v.len = a.len;
-            v.is_int = true;
-            v.known = true;
-            v.kv = a.reals;
-            vals.push_back(std::move(v));
+            std::vector<long> values(a.ints.begin(), a.ints.end());
+            vals.push_back(
+                known_int_array(values, callback_array_dimensions(a, view)));
           } else {
-            if (a.reals.size() != 1)
+            if (a.ints.size() != 1)
               refuse("an integer formal with several values");
-            vals.push_back(known_scalar(a.reals[0], true));
+            vals.push_back(known_scalar(a.ints[0], true));
           }
           continue;
         }
-        if (view.depth) {
-          std::vector<long> values(a.ints.begin(), a.ints.end());
-          vals.push_back(
-              known_int_array(values, callback_array_dimensions(a, view)));
+        Val v = callback_view(view, a.len, &a);
+        if (fold_reals && !a.reals.empty()) {
+          const int64_t expected = v.scalar() ? 1 : a.len;
+          if ((int64_t)a.reals.size() != expected)
+            refuse("concrete real argument values do not match its length");
+          v.known = true;
+          v.kv = a.reals;
+        } else if (v.scalar()) {
+          v.v = b.param(Type::scalar(), false, false);
+          ins.push_back(LiveIn{f.arg_names[k], 1, false, false});
+        } else if (a.len == 0) {
+          v.known = true;
         } else {
-          if (a.ints.size() != 1)
-            refuse("an integer formal with several values");
-          vals.push_back(known_scalar(a.ints[0], true));
+          v.v = b.param(Type::vec((int32_t)a.len), false, false);
+          ins.push_back(LiveIn{f.arg_names[k], a.len, false, false});
         }
+        vals.push_back(v);
+      }
+      const std::optional<Val> out = L.callee_body(f, vals, vars, false);
+      if (!fold_reals && has_unsupported_check_op(*m))
+        refuse(
+            "standalone function requires concrete specialization for dynamic "
+            "local size");
+      std::vector<Val> leaves;
+      if (f.results.empty()) {
+        // Void function: no outputs.
+      } else if (f.results.size() == 1) {
+        if (!out) refuse("standalone function returns no value");
+        leaves.push_back(*out);
+      } else {
+        if (L.results_.size() != f.results.size())
+          refuse("standalone function returned the wrong number of values");
+        leaves = L.results_;
+      }
+      std::vector<ValueId> results;
+      std::vector<LiveOut> outs;
+      std::vector<OuterValue> views;
+      views.reserve(leaves.size());
+      for (size_t k = 0; k < leaves.size(); ++k) {
+        const Val& v = leaves[k];
+        const int64_t n_out = v.scalar() ? 1 : v.len;
+        OuterValue view = outer_of(v);
+        view.active = false;
+        view.static_var = false;
+        views.push_back(std::move(view));
+        if (!v.scalar() && v.len == 0) continue;
+        results.push_back(L.as_real(v));
+        const std::string out_name =
+            leaves.size() == 1 ? "result" : "result." + std::to_string(k + 1);
+        outs.push_back(LiveOut{out_name, n_out, v.is_int});
+      }
+      b.set_results(results);
+      auto p = finish_program(m, L.fn_, false, false);
+      p->kind = ProgramKind::Function;
+      p->ins = std::move(ins);
+      p->outs = std::move(outs);
+      LowerResult r;
+      r.ok = true;
+      r.program = std::move(p);
+      r.out_views = std::move(views);
+      r.used_rng = L.used_rng_;
+      r.restarts = restarts;
+      return r;
+    } catch (const AdoptShape& adopt) {
+      if (!adopt.local) {
+        LowerResult r =
+            refused("internal: outer " + adopt.name + " has no size");
+        r.restarts = restarts;
+        return r;
+      }
+      if (!local_shapes.emplace(adopt.name, adopt.view).second) {
+        LowerResult r = refused("internal: " + adopt.name + " sized twice");
+        r.restarts = restarts;
+        return r;
+      }
+      ++restarts;
+    } catch (const Refuse& r) {
+      const mir::Stmt* refused_loop = nullptr;
+      const mir::Stmt* version = nullptr;
+      const auto& int_loops = L.int_loops_;
+      if (r.refused_loop)
+        for (size_t k = int_loops.size();
+             !refused_loop && k-- > r.refused_mark;)
+          if (!unroll_loops.count(int_loops[k])) refused_loop = int_loops[k];
+      if (!refused_loop && r.version_stmt) {
+        version = r.version_stmt;
+      } else {
+        if (!refused_loop) refused_loop = r.refused_loop;
+        for (size_t k = int_loops.size(); !refused_loop && k-- > 0;)
+          if (!unroll_loops.count(int_loops[k])) refused_loop = int_loops[k];
+      }
+      if (version && version_stmts.insert(version).second) {
+        ++restarts;
         continue;
       }
-      Val v = callback_view(view, a.len, &a);
-      if (fold_reals && !a.reals.empty()) {
-        const int64_t expected = v.scalar() ? 1 : a.len;
-        if ((int64_t)a.reals.size() != expected)
-          refuse("concrete real argument values do not match its length");
-        v.known = true;
-        v.kv = a.reals;
-      } else if (v.scalar()) {
-        v.v = b.param(Type::scalar(), false, false);
-        ins.push_back(LiveIn{f.arg_names[k], 1, false, false});
-      } else if (a.len == 0) {
-        v.known = true;
-      } else {
-        v.v = b.param(Type::vec((int32_t)a.len), false, false);
-        ins.push_back(LiveIn{f.arg_names[k], a.len, false, false});
+      if (refused_loop && unroll_loops.insert(refused_loop).second) {
+        ++restarts;
+        continue;
       }
-      vals.push_back(v);
+      LowerResult res = refused(r.why);
+      res.restarts = restarts;
+      return res;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (const std::exception& error) {
+      LowerResult res = refused(error.what());
+      res.restarts = restarts;
+      return res;
     }
-    const std::optional<Val> out = L.callee_body(f, vals, vars, false);
-    std::vector<Val> leaves;
-    if (f.results.empty()) {
-      // Void function: no outputs.
-    } else if (f.results.size() == 1) {
-      if (!out) refuse("standalone function returns no value");
-      leaves.push_back(*out);
-    } else {
-      if (L.results_.size() != f.results.size())
-        refuse("standalone function returned the wrong number of values");
-      leaves = L.results_;
-    }
-    std::vector<ValueId> results;
-    std::vector<LiveOut> outs;
-    std::vector<OuterValue> views;
-    views.reserve(leaves.size());
-    for (size_t k = 0; k < leaves.size(); ++k) {
-      const Val& v = leaves[k];
-      const int64_t n_out = v.scalar() ? 1 : v.len;
-      OuterValue view = outer_of(v);
-      view.active = false;
-      view.static_var = false;
-      views.push_back(std::move(view));
-      if (!v.scalar() && v.len == 0) continue;
-      results.push_back(L.as_real(v));
-      const std::string out_name =
-          leaves.size() == 1 ? "result" : "result." + std::to_string(k + 1);
-      outs.push_back(LiveOut{out_name, n_out, v.is_int});
-    }
-    b.set_results(results);
-    auto p = finish_program(m, L.fn_, false, false);
-    p->kind = ProgramKind::Function;
-    p->ins = std::move(ins);
-    p->outs = std::move(outs);
-    LowerResult r;
-    r.ok = true;
-    r.program = std::move(p);
-    r.out_views = std::move(views);
-    r.used_rng = L.used_rng_;
-    return r;
-  } catch (const Refuse& r) {
-    return refused(r.why);
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception& error) {
-    return refused(error.what());
   }
 }
 
@@ -11259,7 +11521,8 @@ PrepareDataResult lower_prepare_data_once(
     const PrepareDataOptions& options, int64_t unroll_max,
     const std::map<std::string, OuterValue>& local_shapes,
     std::set<const mir::Stmt*>& unroll_loops,
-    std::set<const mir::Stmt*>& version_stmts, const mir::Stmt** refused_loop,
+    std::set<const mir::Stmt*>& version_stmts,
+    std::vector<Lowerer::CsrTriple>& csr_memo, const mir::Stmt** refused_loop,
     const mir::Stmt** version) {
   auto m = std::make_shared<Module>();
   Lowerer L(*m, options.funs);
@@ -11276,6 +11539,9 @@ PrepareDataResult lower_prepare_data_once(
   L.opts.higher_order = options.higher_order;
   L.in_prepare_data_ = true;
   L.prepare_input_names_ = options.input_names;
+  L.prepare_rng_ = options.rng;
+  L.csr_memo_ = &csr_memo;
+  L.csr_memo_cursor_ = 0;
   L.fallback_int_ = options.fallback_int;
   L.roll_first_ = true;
   L.unroll_loops_ = &unroll_loops;
@@ -11434,13 +11700,14 @@ PrepareDataResult lower_mir_prepare_data(const std::vector<mir::Stmt>& body,
                                          const PrepareDataOptions& options) {
   std::map<std::string, OuterValue> local_shapes;
   std::set<const mir::Stmt*> unroll_loops, version_stmts;
+  std::vector<Lowerer::CsrTriple> csr_memo;
   while (true) {
     try {
       const mir::Stmt* refused_loop = nullptr;
       const mir::Stmt* version = nullptr;
       PrepareDataResult r = lower_prepare_data_once(
           body, start, end, options, kUnrollMax, local_shapes, unroll_loops,
-          version_stmts, &refused_loop, &version);
+          version_stmts, csr_memo, &refused_loop, &version);
       if (!r.ok && r.recoverable_refusal && version &&
           version_stmts.insert(version).second)
         continue;

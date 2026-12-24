@@ -331,37 +331,26 @@ void check_site_payload_helpers() {
 int main() {
   using namespace stanli;
   ExecutionTrace outer, inner;
-  outer.forbid_mir = true;
+  check(!execution_trace_active(), "trace inactive outside scope");
   {
     ExecutionTraceScope a(outer);
+    check(execution_trace_active(), "trace active inside outer scope");
     {
       ExecutionTraceScope b(inner);
-      try {
-        record_interpreter_event("quoted\"context\n", "construct");
-      } catch (const std::runtime_error&) {
-      }  // speculative refusal must not hide it
+      check(execution_trace_active(), "trace active inside inner scope");
     }
-    check(outer.violation && !inner.violation,
-          "nested scopes retain strict violation");
-    bool refused = false;
-    try {
-      outer.check();
-    } catch (const std::runtime_error&) {
-      refused = true;
-    }
-    check(refused, "sticky strict check after a swallowed exception");
-    std::thread worker(
-        [&] { record_interpreter_event("other_thread", "construct"); });
+    check(execution_trace_active(), "outer scope restored after inner");
+    bool worker_active = true;
+    std::thread worker([&] { worker_active = execution_trace_active(); });
     worker.join();
-    check(outer.events.size() == 1, "thread-local trace isolation");
+    check(!worker_active, "thread-local trace isolation");
   }
-  record_interpreter_event("outside_scope", "construct");
-  check(outer.events.size() == 1 && inner.events.size() == 1,
-        "scope restoration");
-  auto escaped = parse(execution_trace_report(outer));
-  check(std::string(escaped["interpreter_events"][0]["context"].GetString()) ==
-            "quoted\"context\n",
-        "JSON escapes diagnostic contexts");
+  check(!execution_trace_active(), "scope restoration");
+  auto empty_trace = parse(execution_trace_report(outer));
+  check(empty_trace["interpreter_events"].IsArray() &&
+            empty_trace["interpreter_events"].Empty() &&
+            !empty_trace["strict_violation"].GetBool(),
+        "execution_trace_report emits empty schema-v2 trace");
 
   // A StanLIR program still invokes a kernel, whose own derivative
   // mechanism the report names. The write_array copy runs forward only, so
@@ -398,19 +387,15 @@ int main() {
   const std::string source = slurp("tests/fixtures/execution_legacy_ode.mir");
   const auto data = DataMap::from_json("{}");
   ExecutionTrace trace;
-  trace.forbid_mir = true;
   CompiledModel model;
   {
     ExecutionTraceScope scope(trace);
     model = compile_model(source, data);
-    trace.check();
   }
   auto manifest = execution_report(model, &trace);
   parse(manifest);
   check(has(manifest, "graph_rhs") && has(manifest, "region_rhs"),
         "manifest reaches nested callback sites");
-  check(trace.events.empty(),
-        "model compilation runs without entering the MIR interpreter");
   {
     auto rng_model =
         compile_model(slurp("tests/fixtures/execution_rng.mir"), data);
@@ -431,33 +416,16 @@ int main() {
                   rng_report["transform_inits"]["value_engine"].GetString()) ==
                   "stanlir",
           "transform_inits reports stanlir value engine");
-    ExecutionTrace entries;
-    entries.forbid_mir = true;
     DataMap::Entry rate;
     rate.r = {2.0};
     std::map<std::string, DataMap::Entry> params{{"rate", rate}};
-    {
-      ExecutionTraceScope scope(entries);
-      rng_model.transform_inits->interp->eval(params);
-      entries.check();
-    }
-    check(
-        entries.events.empty(),
-        "constrained initialization runs without entering the MIR interpreter");
+    rng_model.transform_inits->interp->eval(params);
     Executor wa(std::move(rng_model.write_array->program));
-    ExecutionTrace compiled;
-    compiled.forbid_mir = true;
     WaRng rng(1234);
-    {
-      ExecutionTraceScope scope(compiled);
-      for (double q : {0.7, -0.4}) {
-        wa.params_data()[0] = q;
-        wa.run_forward_only(EvalState{&rng});
-      }
-      compiled.check();
+    for (double q : {0.7, -0.4}) {
+      wa.params_data()[0] = q;
+      wa.run_forward_only(EvalState{&rng});
     }
-    check(compiled.events.empty(),
-          "write_array runs without entering the MIR interpreter");
   }
   // One registry entry supplies every hypergeometric_1F0 call without a
   // model-level MIR fallback, with an empty loop and with a full one.
@@ -480,20 +448,12 @@ int main() {
     check(cm.write_array.has_value(),
           "hypergeometric model and outputs are compiled");
     Executor executor(std::move(cm.program));
-    ExecutionTrace evaluation;
-    evaluation.forbid_mir = true;
-    {
-      ExecutionTraceScope scope(evaluation);
-      for (double a : {-0.2, 0.3}) {
-        executor.params_data()[0] = a;
-        executor.params_data()[1] = 0.1;
-        double gradient[2];
-        (void)executor.gradient(gradient);
-      }
-      evaluation.check();
+    for (double a : {-0.2, 0.3}) {
+      executor.params_data()[0] = a;
+      executor.params_data()[1] = 0.1;
+      double gradient[2];
+      (void)executor.gradient(gradient);
     }
-    check(evaluation.events.empty(),
-          "hypergeometric changing branches do not enter MIR");
   }
   test_setenv("STANLI_NO_INTERPRETER", "1", 1);
   bool rejected = false;

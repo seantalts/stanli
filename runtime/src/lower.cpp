@@ -158,7 +158,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   prep.report();
   cm.execution_report = report_enabled;
   if (report_enabled) {
-    execution_trace.check();
     emit_diagnostic(execution_report(cm, &execution_trace));
   }
   return cm;

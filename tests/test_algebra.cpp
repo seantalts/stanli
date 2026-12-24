@@ -130,7 +130,6 @@ int main() {
     check_kernel(*active_spec, "compiled callback");
 
     AlgebraSpec fallback;
-    fallback.adopt(*active_spec->funs());
     fallback.system_name = active_spec->system_name;
     fallback.x_r = active_spec->x_r;
     fallback.x_i = active_spec->x_i;

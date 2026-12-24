@@ -632,7 +632,7 @@ void test_data_arrays() {
   check(empty_fast == Outcome::Accepted,
         "zero outer batch executes zero structured leaf checks");
   check(empty_fast == empty_oracle,
-        "preloaded empty structured arrays match interpreter oracle");
+        "preloaded empty structured arrays match declaration-order oracle");
 
   // Decode the fixture, change the generated-quantity check of
   // gq_sum_to_zero, and encode it again.

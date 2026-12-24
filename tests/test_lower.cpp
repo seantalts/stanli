@@ -320,9 +320,9 @@ static stanli::DataMap bound_check_data(double raw = 0.0, int N = 1, int M = 1,
 }
 
 // Compile and evaluate once with either the direct data preload or its
-// interpreter oracle.  The escape hatch is compile-time only; always clear it
-// before execution (and on exceptions) so one comparison cannot contaminate
-// the next test in this process.
+// declaration-order FnReadData oracle.  The escape hatch is compile-time only;
+// always clear it before execution (and on exceptions) so one comparison cannot
+// contaminate the next test in this process.
 struct LowerSnapshot {
   double lp = 0.0;
   std::vector<double> grad;

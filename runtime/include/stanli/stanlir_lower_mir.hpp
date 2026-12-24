@@ -427,6 +427,7 @@ struct PrepareDataOptions {
   // Optional: compile-time integer evaluator used only during single-statement
   // recovery when an extent/index expression calls a non-folding op.
   std::function<bool(const mir::Expr&, long*)> fallback_int;
+  WaRng* rng = nullptr;
 };
 
 struct PrepareDataOutput {

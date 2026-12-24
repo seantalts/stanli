@@ -505,7 +505,6 @@ void test_ode_program() {
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
   const std::vector<int> x_i{2};
   auto spec = std::make_shared<stanli::OdeSpec>();
-  spec->adopt(defs);
   spec->rhs_name = f.name;
   spec->ts = {0.4};
   spec->x_r = {1.25};
@@ -518,8 +517,8 @@ void test_ode_program() {
   spec->args[1].len = 1;
   spec->args[2].is_int = true;
   spec->args[2].ints = x_i;
-  stanli::compile_callback_program(*spec, stanli::CallbackFamily::Ode, f, 1,
-                                   spec->args, false);
+  stanli::compile_callback_program(*spec, stanli::CallbackFamily::Ode, f, defs,
+                                   1, spec->args, false);
 
   const double want = 1.1 * std::exp(std::sin(0.2) * 0.4);
   if (!spec->prog) {

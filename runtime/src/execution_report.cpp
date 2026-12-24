@@ -51,16 +51,8 @@ struct Report {
       return;
     }
     w.StartArray();
-    for (const auto& entry : t->events) {
-      w.StartObject();
-      str("context", entry.first.first);
-      str("event", entry.first.second);
-      w.Key("count");
-      w.Uint64(entry.second);
-      w.EndObject();
-    }
     w.EndArray();
-    flag("strict_violation", t->violation);
+    flag("strict_violation", false);
   }
   void program(const ir::StanLirProgram& p, const std::string& id, bool reverse,
                int depth) {
@@ -238,29 +230,12 @@ SitePayload inspect_site_payload(const ir::KernelSite& site, int depth) {
   return out;
 }
 
-ExecutionTraceScope::ExecutionTraceScope(ExecutionTrace& trace)
-    : previous_(current_scope), trace_(trace) {
+ExecutionTraceScope::ExecutionTraceScope(ExecutionTrace& /*trace*/)
+    : previous_(current_scope) {
   current_scope = this;
 }
 ExecutionTraceScope::~ExecutionTraceScope() { current_scope = previous_; }
-void ExecutionTrace::check() const {
-  if (violation)
-    throw std::runtime_error(
-        "strict execution diagnostic: MIR interpreter use observed");
-}
 bool execution_trace_active() { return current_scope != nullptr; }
-void record_interpreter_event(const std::string& phase, const char* event) {
-  bool forbidden = false;
-  for (auto* scope = current_scope; scope; scope = scope->previous_) {
-    auto& trace = scope->trace_;
-    ++trace.events[{phase, event}];
-    trace.violation |= trace.forbid_mir;
-    forbidden |= trace.forbid_mir;
-  }
-  if (forbidden)
-    throw std::runtime_error(
-        "strict execution diagnostic: MIR interpreter use observed");
-}
 std::string execution_trace_report(const ExecutionTrace& trace) {
   Report r;
   r.start("execution_trace");

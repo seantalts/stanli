@@ -383,6 +383,7 @@ void Lowering::bind_data(const mir::Program& p) {
     ir::PrepareDataOptions opts;
     opts.funs = &fun_defs;
     opts.allow_rng = true;
+    opts.rng = &td_rng;
     opts.suppress_print = false;
     opts.fold_reals = fold_reals;
     opts.propto = propto_ctx;

@@ -11,7 +11,6 @@ namespace stanli {
 
 struct DaeSpec : RetainedCallback {
   std::string residual_name;
-  const mir::FunDef* residual() const { return callback(residual_name); }
   double t0 = 0;
   std::vector<double> ts;
   double rtol = 1e-10;

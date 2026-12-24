@@ -518,14 +518,6 @@ struct Lowering {
   void validate_data_dims(const std::string& name, const mir::SizedType& t);
   void bind_declared_shape(const std::string& key, const mir::SizedType& type,
                            const mir::detail::TupleLeaf* leaf);
-  // The statement FnReadData(x, context__, "x"), with which stanc's
-  // prepare_data reads the input x.
-  static bool direct_input_load(const mir::Stmt& s,
-                                const std::set<std::string>& inputs) {
-    return mir::internal_name(s) == "FnReadData" && s.fn_args.size() == 3 &&
-           s.fn_args[0].kind == mir::Expr::Var &&
-           inputs.count(s.fn_args[0].name);
-  }
   // Runs prepare_data once and records each data variable's view.
   void bind_data(const mir::Program& p);
   [[noreturn]] void report_missing_data(const mir::Program& p);

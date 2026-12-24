@@ -5321,6 +5321,86 @@ void expect_callback_print_each_evaluation() {
   stanli_model_free(model);
 }
 
+// Transformed-data csr_extract_w(f(x)) executes an effectful f(x) exactly once
+// in exact statement order, and preserves preceding prints when f(x) rejects.
+void test_csr_extract_effect_order() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [[1.0, 0.0], [0.0, 2.0]]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(w)); }\n",
+        "csr_extract_print_once.stan");
+    expect_true("csr_extract print-once model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("csr_extract print-once constructs: ") + err,
+                  m != nullptr);
+      expect_eq("csr_extract prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 6.0, lp = 0.0, grad = 0.0;
+        expect_true("csr_extract print-once grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // 2 * [[1, 0], [0, 2]] has w = [2, 4], sum(w) = 6 => lp = 0 at q = 6.
+        expect_near("csr_extract print-once lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    reject(\"CSR_BOOM\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta); }\n",
+        "csr_extract_reject_order.stan");
+    expect_true("csr_extract reject model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true("csr_extract rejecting f fails model construction",
+                  m == nullptr);
+      expect_true(std::string("csr_extract rejection names CSR_BOOM: ") + err,
+                  std::string(err).find("CSR_BOOM") != std::string::npos);
+      expect_eq("csr_extract rejecting f preserves BEFORE and IN_F prints",
+                msgs, "BEFORE\nIN_F\n");
+      if (m != nullptr) stanli_model_free(m);
+    }
+  }
+}
+
 // Tuple names as CmdStan's generated constrained_param_names and
 // unconstrained_param_names spell them: ':' before a slot, '.' before an
 // index, a simplex's free values one fewer.
@@ -7996,6 +8076,7 @@ int main() {
   expect_parameter_declarations();
   expect_complex_data_declarations();
   expect_callback_print_each_evaluation();
+  test_csr_extract_effect_order();
   expect_parameterless_unconstrain();
   expect_parameterless_sampling();
   expect_whiten_width_overflow_refused();

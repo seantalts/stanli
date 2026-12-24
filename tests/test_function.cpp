@@ -631,6 +631,55 @@ int main() {
         stanli::evaluate_function(source, "plus_one", ints);
     check(one_shot.i == std::vector<int>({42}),
           "one-shot evaluate_function entry point");
+
+    // Conditional resizing of a zero-length local inside a tuple-returning
+    // standalone function triggers AdoptShape + concrete specialization rather
+    // than leaking an uncaught internal exception.
+    {
+      Function adopt_tuple(
+          "functions {\n"
+          "  tuple(real, real) f(real x) {\n"
+          "    vector[0] v;\n"
+          "    if (x > 0) v = rep_vector(1, 2);\n"
+          "    return (sum(v), x);\n"
+          "  }\n"
+          "}\n",
+          "f");
+      DataMap pos_arg;
+      pos_arg.set_real("x", 1.0);
+      const std::vector<DataMap::Entry> pos = adopt_tuple.results(pos_arg);
+      check(pos.size() == 2 && pos[0].r == std::vector<double>{2.0} &&
+                pos[1].r == std::vector<double>{1.0},
+            "AdoptShape tuple function f(1.0) returns (2, 1)");
+      DataMap neg_arg;
+      neg_arg.set_real("x", -1.0);
+      const std::vector<DataMap::Entry> neg = adopt_tuple.results(neg_arg);
+      check(neg.size() == 2 && neg[0].r == std::vector<double>{0.0} &&
+                neg[1].r == std::vector<double>{-1.0},
+            "AdoptShape tuple function f(-1.0) returns (0, -1)");
+    }
+
+    // Preceding print statements flush before a deferred builtin size check
+    // throws at runtime.
+    {
+      Function print_before_size_err(
+          "functions {\n"
+          "  real f(real x) {\n"
+          "    print(\"BEFORE\");\n"
+          "    return dot_product(rep_vector(x, 1), rep_vector(1, 2));\n"
+          "  }\n"
+          "}\n",
+          "f");
+      DataMap arg;
+      arg.set_real("x", 3.0);
+      stanli_test::StdoutCapture capture;
+      throws_with([&] { (void)print_before_size_err(arg); },
+                  "must match in size",
+                  "dot_product size mismatch throws at runtime");
+      const std::string printed = capture.finish();
+      check(printed.find("BEFORE") != std::string::npos,
+            "preceding print executes before dot_product size error");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;
