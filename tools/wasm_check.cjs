@@ -104,8 +104,10 @@ function oneLine(s) {
 }
 
 // %.17g equivalent: shortest round-trip representation, which is what
-// Number.prototype.toString gives for doubles.
+// Number.prototype.toString gives for doubles. Match C++ lowercase nonfinite.
 function fmt(x) {
+  if (Number.isNaN(x)) return "nan";
+  if (!Number.isFinite(x)) return x > 0 ? "inf" : "-inf";
   return String(x);
 }
 
@@ -115,12 +117,14 @@ async function main(o) {
     if (o.statusPath)
       fs.appendFileSync(o.statusPath, JSON.stringify(record) + "\n");
   };
-  // stanli_check prints a compile error's first line under --point and the
-  // whole message on one line under --points.
+  // With --status-json, stdout is kept strictly for model print() output.
+  // Without it, stanli_check prints a compile error's first line under
+  // --point and the whole message on one line under --points.
   const compileFailed = (stage, message) => {
     status({ record: "compile", ok: false, stage, error: "runtime_error",
              message });
-    console.log("COMPILE_FAIL " + (o.points
+    if (o.statusPath) console.error(message);
+    else console.log("COMPILE_FAIL " + (o.points
         ? oneLine(message) : String(message).split("\n")[0]));
     return 1;
   };
@@ -223,14 +227,14 @@ async function main(o) {
     const evalErrPtr = alloc(errLen);
     const waPtr = nWa > 0 && o.waValues ? alloc(8 * nWa) : 0;
 
-    // One point, printed and recorded as stanli_check does: the write_array
-    // lines come before the result line, which is always the last.
+    // One point, recorded via the flushed JSONL status stream (and printed to
+    // stdout only when --status-json is not given).
     const evalAt = (point) => {
       for (let i = 0; i < n; ++i) M.HEAPF64[qPtr / 8 + i] = evalPoint(i, point);
       if (M._stanli_grad_err(m, qPtr, lpPtr, gradPtr, evalErrPtr,
                              errLen) !== 0) {
         const message = M.UTF8ToString(evalErrPtr);
-        console.log("EVAL_FAIL " + oneLine(message));
+        if (!o.statusPath) console.log("EVAL_FAIL " + oneLine(message));
         status({ record: "point", point, ok: false, error: "runtime_error",
                  message });
         return 1;
@@ -240,16 +244,16 @@ async function main(o) {
       // as that one or the WASM replay stops being the same oracle.
       const lp = M.HEAPF64[lpPtr / 8];
       let nBad = 0;
-      const parts = ["OK", fmt(lp)];
+      const lpGrad = [fmt(lp)];
       for (let i = 0; i < n; ++i) {
         const g = M.HEAPF64[gradPtr / 8 + i];
         if (!Number.isFinite(g)) ++nBad;
-        parts.push(fmt(g));
+        lpGrad.push(fmt(g));
       }
       if (!Number.isFinite(lp) || nBad > 0)
         console.error("wasm_check: nonfinite lp=" +
                       (Number.isFinite(lp) ? 0 : 1) + " gradients=" + nBad);
-      const record = { record: "point", point, ok: true };
+      const record = { record: "point", point, ok: true, lp_grad: lpGrad };
       // write_array runs only under --wa-values. stanli_check runs it at
       // every point for the status record, but in WASM that costs most of
       // a --no-wa corpus replay (264 s against 15 s), so the point records
@@ -261,7 +265,7 @@ async function main(o) {
         if (M._stanli_wa_row(m, qPtr, waPtr) !== 0) {
           record.write_array = { ok: false, error: "runtime_error",
                                  message: "wa_row failed" };
-          console.log("WANAMES FAIL wa_row failed\nWAVALS FAIL");
+          if (!o.statusPath) console.log("WANAMES FAIL wa_row failed\nWAVALS FAIL");
         } else {
           const vals = [];
           let bad = 0;
@@ -270,15 +274,18 @@ async function main(o) {
             if (!Number.isFinite(v)) ++bad;
             vals.push(fmt(v));
           }
+          record.wa = { names: names.slice(), values: vals };
           record.write_array = { ok: true, columns: nWa, values: nWa,
                                  nonfinite: bad };
-          console.log("WANAMES " + names.join(","));
-          console.log("WAVALS " + vals.join(" "));
+          if (!o.statusPath) {
+            console.log("WANAMES " + names.join(","));
+            console.log("WAVALS " + vals.join(" "));
+          }
         }
-      } else if (o.waValues) {
+      } else if (o.waValues && !o.statusPath) {
         console.log("WANAMES FAIL no write_array\nWAVALS FAIL");
       }
-      console.log(parts.join(" "));
+      if (!o.statusPath) console.log("OK " + lpGrad.join(" "));
       status(record);
       return 0;
     };
@@ -287,7 +294,7 @@ async function main(o) {
     // Once the model compiled the exit status is 0; read the per-point
     // results.
     for (const k of o.points) {
-      console.log("POINT " + k);
+      if (!o.statusPath) console.log("POINT " + k);
       evalAt(k);
     }
     return 0;
@@ -304,7 +311,8 @@ if (require.main === module) {
     process.exitCode = 2;
   } else {
     main(o).then((code) => { process.exitCode = code; }, (e) => {
-      console.log("EVAL_FAIL " + oneLine(String(e)));
+      if (o.statusPath) console.error(String(e));
+      else console.log("EVAL_FAIL " + oneLine(String(e)));
       process.exitCode = 1;
     });
   }

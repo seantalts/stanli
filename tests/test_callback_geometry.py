@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from verify_refs import parse_status, parse_wa
+import check_status  # noqa: E402
 
 
 def callbacks(node):
@@ -112,15 +112,18 @@ def main(check, manifest):
                 env.pop("STANLI_NO_ODE_DIRECT_RK", None)
                 if disabled:
                     env["STANLI_NO_ODE_DIRECT_RK"] = "1"
-                run = subprocess.run([check, str(stem.with_suffix(".stan")),
-                    str(stem.with_suffix(".json")), "--mir",
-                    str(stem.with_suffix(".mir")), "--wa-values", "--point", str(point)],
-                    env=env, capture_output=True, text=True, check=True)
-                values = parse_status(run.stdout)
-                assert values[0] == "OK", run.stdout
-                wa = parse_wa(run.stdout)
-                assert wa
-                results.append((wa[0], [struct.pack("d", float(v)) for v in [*values[1:], *wa[1]]]))
+                run, status = check_status.run_check(
+                    [check, str(stem.with_suffix(".stan")),
+                     str(stem.with_suffix(".json")), "--mir",
+                     str(stem.with_suffix(".mir")), "--wa-values",
+                     "--point", str(point)],
+                    env=env)
+                assert run.returncode == 0, run.stderr
+                values = status.point_lp_grad(point)
+                assert values is not None, status.points
+                wa = status.point_wa(point)
+                assert wa is not None, status.points
+                results.append((",".join(wa[0]), [struct.pack("d", float(v)) for v in [*values, *wa[1]]]))
             assert results[0] == results[1], (name, point, results)
     print("Matrix callback engine selection and direct-RK bitwise parity OK")
 

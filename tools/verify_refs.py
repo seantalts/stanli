@@ -61,7 +61,7 @@ from corpus_inventory import (CorpusCase, corpus_cases, local_cases, materialize
                               source_digest)
 import toolchain
 import check_status
-from check_status import accepted, parse_status, parse_wa  # noqa: F401
+from check_status import accepted  # noqa: F401
 import importlib.util
 
 
@@ -747,20 +747,10 @@ def load_ulp_ledger(path=ULP_LEDGER_PATH):
 def run_check(cmd, timeout=None):
     """(process, CheckStatus) for one stanli_check run.
 
-    The status file holds what the run found out beyond the values on
-    stdout; see tools/check_status.py.
+    The flushed JSON-lines status file is the sole machine-readable result
+    protocol; stdout carries only model print() output.
     """
-    fd, path = tempfile.mkstemp(prefix="stanli_status_", suffix=".jsonl")
-    os.close(fd)
-    # A crash can tear stdout in the middle of a UTF-8 character too.
-    kwargs = {"capture_output": True, "text": True, "encoding": "utf-8",
-              "errors": "replace", "cwd": REPO, "timeout": timeout}
-    try:
-        proc = subprocess.run([str(a) for a in cmd] + ["--status-json", path],
-                              **kwargs)
-        return proc, check_status.read(path)
-    finally:
-        pathlib.Path(path).unlink(missing_ok=True)
+    return check_status.run_check(cmd, timeout=timeout, cwd=REPO)
 
 
 # STANLI_VERIFY_SINGLE_POINT=1 runs every point in a stanli_check process
@@ -773,31 +763,15 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
 
     wanted maps each point to the reference recorded there, and args and
     no_wa are as in check_point. The model is compiled once instead of
-    once per point, which is most of the cost of a replay. Each result
-    reads exactly as a separate `--point k` run of the same command would:
-
-      * stdout is what the run printed before any point (the model's
-        transformed data prints, check_status.prelude), then point k's
-        block, without the WANAMES/WAVALS lines when that point would not
-        have asked for them (--wa-values goes on the run when any point
-        needs it, and only changes what is printed);
-      * the status holds the compile record and point k's record;
-      * stderr is empty and the exit status 0. Neither can be attributed
-        to one point, which is why only a point that check_point would
-        pass without reading them is answered here (batch_settles).
+    once per point, which is most of the cost of a replay. Because the
+    flushed JSON-lines stream carries every point's structured values,
+    model print() output on stdout can never interfere with framing.
 
     A point missing from the result runs alone through check_point, which
     is what keeps a failure's detail -- its exit status, signal and last
     line of stderr -- the same as before. A run that times out, exits
-    nonzero, failed to compile, or left a status file it cannot read is
-    not trusted at all: every point runs alone, and so is one whose status
-    file holds a torn record. Neither is a run whose
-    framing is in doubt (check_status.strict_points: a model print that
-    reads as `POINT k`, a block that does not end with its result), or
-    one where a block's result line and the point's status record
-    disagree about whether evaluation threw. The run gets the per-point
-    timeout, since it does all that any one point's run does and more, so
-    a point that would time out alone cannot pass here.
+    nonzero, failed to compile, or left a torn/incomplete status file falls
+    back to running every point alone.
     """
     want_wa = {k: "values" in pt and not no_wa for k, pt in wanted.items()}
     points = list(wanted)
@@ -808,39 +782,30 @@ def batch_points(stan, dj, check_bin, wanted, timeout, args=(), no_wa=False):
     try:
         proc, status = run_check(cmd, timeout)
     except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
-        # ValueError covers json.JSONDecodeError: a status file that a
-        # crash tore anywhere but at its last line.
         return {}
-    blocks = check_status.strict_points(proc.stdout, points)
     if (proc.returncode != 0 or status.torn
             or not (status.compile or {}).get("ok")
-            or blocks is None or set(status.points) != set(points)):
+            or set(status.points) != set(points)):
         return {}
-    kinds = {k: parse_status(text)[:1] for k, text in blocks.items()}
-    if any((kinds[k] == ["OK"]) != (status.points[k].get("ok") is True)
-           for k in points):
-        return {}
-    ran, head = {}, check_status.prelude(proc.stdout)
+    ran = {}
     for k in points:
-        text = blocks[k]
+        rec = dict(status.points[k])
         if not want_wa[k]:
-            text = "".join(line for line in check_status.lines(
-                               text, keepends=True)
-                           if not line.startswith(("WANAMES", "WAVALS")))
-        single = subprocess.CompletedProcess(cmd, 0, head + text, "")
-        if batch_settles(wanted[k], kinds[k]):
+            rec.pop("wa", None)
+        single = subprocess.CompletedProcess(cmd, 0, proc.stdout, "")
+        if batch_settles(wanted[k], rec):
             ran[k] = (single, check_status.CheckStatus(
-                compile=status.compile, points={k: status.points[k]}))
+                compile=status.compile, points={k: rec}))
     return ran
 
 
-def batch_settles(pt, kind):
-    """Can check_point score this point from its batch block alone, given
-    the first field of the block's result line? Yes for an OK line, and
-    for a rejection where the reference records one; any other result
-    fails the point, and its detail needs the process of a run of its
-    own."""
-    return kind == ["OK"] or (kind == ["EVAL_FAIL"] and "values" not in pt)
+def batch_settles(pt, record):
+    """Can check_point score this point from its batch record alone? Yes for
+    a successful point record, and for a rejection where the reference
+    records one; any other result fails the point, and its detail needs the
+    process of a run of its own."""
+    ok = record.get("ok")
+    return ok is True or (ok is False and "values" not in pt)
 
 
 def corpus_models(pdb, wanted=(), contains="", excluded=()):
@@ -936,18 +901,18 @@ def check_wa_headers(pdb, check_bin, cmdstan, models, excluded=()):
     return 1 if bad else 0
 
 
-def fail_detail(proc, got):
-    """Why a stanli_check run did not print OK.
-
-    Say HOW it died, not just that it did: a negative returncode is a
-    signal (ldaK5's 49 GB compile came back as a bare RUN_FAIL because
-    the OOM killer leaves no stdout).
-    """
-    detail = " ".join(got[:3])
-    if not detail:
-        detail = (f"killed by signal {-proc.returncode}"
-                  if proc.returncode < 0
-                  else f"exit {proc.returncode}, no output")
+def _record_detail(proc, status, record):
+    """Concise failure summary from JSONL compile/point records and stderr."""
+    if record is not None and record.get("ok") is False:
+        msg = " ".join(record.get("message", "").replace("\n", " | ").split()[:2])
+        detail = f"EVAL_FAIL {msg}".strip()
+    elif status.compile is not None and status.compile.get("ok") is False:
+        msg = " ".join(status.compile.get("message", "").replace("\n", " | ").split()[:2])
+        detail = f"COMPILE_FAIL {msg}".strip()
+    elif proc.returncode < 0:
+        detail = f"killed by signal {-proc.returncode}"
+    else:
+        detail = f"exit {proc.returncode}, no output"
     err = proc.stderr.strip().splitlines()
     if err:
         detail += " | " + err[-1][:120]
@@ -1015,34 +980,31 @@ def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
             + (list(opts.args) if opts else []), timeout)
     except subprocess.TimeoutExpired:
         return ("POINT_TIMEOUT", "")
-    # A crash is decided before stdout is read, exactly as in check_point:
-    # a model's print can spell a result line.
     record = status.points.get(point)
     crash = crash_detail(proc, status, record)
     if crash:
         return ("CRASH", crash)
-    got = parse_status(proc.stdout)
-    if (record is not None and record.get("ok") is False
-            and got[:1] != ["EVAL_FAIL"]):
-        # The status record says evaluation threw, whatever stdout says.
-        got = ["EVAL_FAIL"]
-    kind = got[0] if got else ""
-    if kind == "EVAL_FAIL":
+    if record is not None and record.get("ok") is False:
         return ("OK", "")
-    if kind != "OK":
-        return ("POINT_COMPILE_FAIL" if kind == "COMPILE_FAIL" else "CRASH",
-                fail_detail(proc, got))
-    lp = float(got[1])
+    if record is None or record.get("ok") is not True:
+        comp_failed = (status.compile is not None
+                       and status.compile.get("ok") is False)
+        return ("POINT_COMPILE_FAIL" if comp_failed else "CRASH",
+                _record_detail(proc, status, record))
+    lp_grad = record.get("lp_grad") or []
+    if not lp_grad:
+        return ("CRASH", _record_detail(proc, status, record))
+    lp = float(lp_grad[0])
     if math.isnan(lp) or lp == math.inf:
-        return ("POINT_NONFINITE_LP", f"lp {got[1]}")
+        return ("POINT_NONFINITE_LP", f"lp {lp_grad[0]}")
     if lp == -math.inf:
         return ("OK", "")
-    bad = sum(1 for x in got[2:] if not math.isfinite(float(x)))
+    bad = sum(1 for x in lp_grad[1:] if not math.isfinite(float(x)))
     excused = ((model, point) in NONFINITE_GRAD_OK
                or (model, point) in QUARANTINED)
     if bad and not excused:
         return ("POINT_NONFINITE_GRAD",
-                f"lp {got[1]} but {bad}/{len(got) - 2} gradients nonfinite")
+                f"lp {lp_grad[0]} but {bad}/{len(lp_grad) - 1} gradients nonfinite")
     return ("OK", "")
 
 
@@ -1182,49 +1144,36 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         except subprocess.TimeoutExpired:
             return ("TIMEOUT", 0.0, 0, 0, f"point {point}")
     record = status.points.get(point)
-    # A crash first, decided without reading stdout: a model's print can
-    # spell any result line, and a run that died after printing one has no
-    # result at all. stanli_check exits 0 after an OK line, and writes the
-    # point record before it exits 1 after EVAL_FAIL, so a nonzero exit
-    # with no point record is a crash unless compilation failed.
     crash = crash_detail(proc, status, record)
     if crash:
         return ("CRASH", 0.0, 0, 0, f"point {point}: {crash}")
-    got = parse_status(proc.stdout)
-    if (record is not None and record.get("ok") is False
-            and got[:1] != ["EVAL_FAIL"]):
-        # Evaluation threw, whatever stdout seems to say: the status record
-        # is structured, and a line of the message (or of an older
-        # stanli_check that printed it unjoined) could read as a result,
-        # OK or COMPILE_FAIL alike.
-        got = ["EVAL_FAIL"] + check_status.one_line(
-            record.get("message", "")).split()
-    kind = got[0] if got else ""
+    comp_failed = (status.compile is not None
+                   and status.compile.get("ok") is False)
     if "values" not in pt:
-        if kind == "EVAL_FAIL":
+        if record is not None and record.get("ok") is False:
             return ("OK", 0.0, 0, 0, "")
-        if kind == "OK":
-            if not accepted(got):
+        if record is not None and record.get("ok") is True:
+            lp_grad = record.get("lp_grad") or []
+            if not accepted(lp_grad):
                 return ("OK", 0.0, 0, 0, "")
             return ("POINT_NOT_REJECTED", 0.0, 0, 0,
                     f"point {point}: CmdStan rejects it, stanli returned "
-                    f"lp {got[1]}")
-        # Refusing for the wrong reason is not agreement: COMPILE_FAIL
+                    f"lp {lp_grad[0]}")
+        # Refusing for the wrong reason is not agreement: compile failure
         # says the model never ran, and a crash says nothing at all.
-        return ("POINT_COMPILE_FAIL" if kind == "COMPILE_FAIL" else "CRASH",
-                0.0, 0, 0, f"point {point}: {fail_detail(proc, got)}")
-    if kind != "OK":
-        # A death with nothing to say (a signal, or a nonzero exit and no
-        # machine-readable line) is reported as a crash even here, where a
-        # reference exists: "stanli disagrees with CmdStan" and "stanli
-        # segfaulted" are different bugs and reading the first one for the
-        # second is how reductions_allowed stayed green for a month.
-        crashed = proc.returncode < 0 or not got
+        return ("POINT_COMPILE_FAIL" if comp_failed else "CRASH",
+                0.0, 0, 0, f"point {point}: {_record_detail(proc, status, record)}")
+    if record is None or record.get("ok") is not True:
+        crashed = proc.returncode < 0 or (record is None and not comp_failed)
         return ("CRASH" if crashed else "RUN_FAIL", 0.0, 0, 0,
-                f"point {point}: {fail_detail(proc, got)}")
+                f"point {point}: {_record_detail(proc, status, record)}")
     if status.compile is None:
         return ("CRASH", 0.0, 0, 0,
                 f"point {point}: stanli_check wrote no status record")
+    lp_grad = record.get("lp_grad")
+    if not lp_grad:
+        return ("CRASH", 0.0, 0, 0,
+                f"point {point}: status record missing lp_grad")
     expected = opts.interpreted if opts else model in CORPUS_INTERPRETED
     interpreted = density_interpreted(status) if wa_gap else status.interpreted
     if interpreted != expected:
@@ -1235,7 +1184,7 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
                                       if not expected
                                       else "expected the MIR interpreter"))
     rv = [float(x) for x in pt["values"]]
-    gv = [float(x) for x in got[1:]]
+    gv = [float(x) for x in lp_grad]
     if len(rv) != len(gv):
         return ("SHAPE_FAIL", 0.0, 0, 0,
                 f"point {point}: {len(rv)} vs {len(gv)}")
@@ -1248,9 +1197,10 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if d_status != "OK":
         return (d_status, worst, worst_ulp, len(rv), where)
     non_density_start = len(failed)
+    wa_pair = status.point_wa(point)
+    wa = (",".join(wa_pair[0]), wa_pair[1]) if wa_pair is not None else None
     for i, expected in (opts.independent if opts else {}).items():
         label = density_label(i, opts)
-        wa = parse_wa(proc.stdout)
         want = expected([float(x) for x in wa[1]]) if wa else None
         apart = (math.inf if want is None or not math.isfinite(want)
                  else scaled_ulp(want, gv[i], 0))
@@ -1264,14 +1214,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
         # The write_array reference: column names must match exactly, and
         # the values (constrained parameters, transformed parameters and
         # generated quantities at the same point) share the model's gate.
-        #
-        # A row is demanded even where the reference holds none. The
-        # recorder drops the `wa` block whenever the two engines disagreed
-        # about it, stanli's included, so a model whose write_array fails
-        # outright records no reference and used to be replayed as if it
-        # had no section at all. Every model has a row: the constrained
-        # parameters are one.
-        wa = parse_wa(proc.stdout)
         if wa is None:
             return ("WA_FAIL", worst, worst_ulp, n,
                     f"point {point}: no or failed write_array output")

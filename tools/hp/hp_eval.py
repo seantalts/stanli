@@ -87,16 +87,18 @@ def stanli(check, stan, dj, point, wa=False):
     cmd = [check, str(stan), str(dj), "--point", str(point)]
     if wa:
         cmd.append("--wa-values")
-    p = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO, timeout=900)
-    got = v.parse_status(p.stdout)
-    if not got or got[0] != "OK" or not v.accepted(got):
+    _, status = v.run_check(cmd, timeout=900)
+    pt = int(point)
+    lp_grad = status.point_lp_grad(pt)
+    if not v.accepted(lp_grad):
         return None, None
-    row = v.parse_wa(p.stdout) if wa else None
-    return [float(x) for x in got[1:]], (wa_dict(*row) if row else None)
+    row = status.point_wa(pt) if wa else None
+    return [float(x) for x in lp_grad], (wa_dict(*row) if row else None)
 
 
 def wa_dict(names, values):
-    return dict(zip(names.split(","), [float(x) for x in values]))
+    cols = names.split(",") if isinstance(names, str) else names
+    return dict(zip(cols, [float(x) for x in values]))
 
 
 def wa_scores(entry, rp, arms, wanted):
