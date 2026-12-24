@@ -744,8 +744,10 @@ jobs:
         run: |
           python3 tools/check_rethinking.py
           # Default tier: Pro-FMA + the JIT under PR #752 contract (k=20, kappa_max=2^19).
+          # Main runs enable STANLI_VERIFY_IR=1 (~1.6x compile/verify overhead on large
+          # models like examplemodels_ms on macos-15-intel), so allow 600s per model.
           python3 tools/verify_refs.py deps/posteriordb \
-            --check build-rel/stanli_check --jobs 4
+            --check build-rel/stanli_check --jobs 4 --timeout 600
 
       - name: Wheel
         run: ./tools/build_wheel.sh
