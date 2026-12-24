@@ -3599,6 +3599,9 @@ jobs:
   # to GitHub Pages on every main push.
   pages:
     name: deploy the browser demo
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [static_checks, wasm, browser-compiler]
     runs-on: ubuntu-latest
@@ -3658,16 +3661,36 @@ jobs:
           name: npm-package
           path: "*stanli-*.tgz"
 
-      - uses: actions/upload-pages-artifact@v3
+      # Per-SHA concurrency lets main runs finish out of order, so an older
+      # commit must not roll the public demo back after a newer deployment.
+      - name: Check that this commit is still main head
+        id: main-head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          main_sha=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          if [ "$main_sha" != "$GITHUB_SHA" ]; then
+            echo "::notice::Main is now at $main_sha (past $GITHUB_SHA), skipping Pages deploy."
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.main-head.outputs.stale != 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: web/
 
       # deploy-pages lists the run's artifacts, and the listing can lag an
       # upload that finished a moment ago (actions/deploy-pages#451).
       - name: Wait for the artifact listing
+        if: steps.main-head.outputs.stale != 'true'
         run: sleep 15
 
       - id: deployment
+        if: steps.main-head.outputs.stale != 'true'
         uses: actions/deploy-pages@v4
 
   # Release tags promote the verified artifacts from a green wheels run on

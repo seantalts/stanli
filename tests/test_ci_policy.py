@@ -2559,5 +2559,22 @@ class SilentFailureGuardTest(unittest.TestCase):
         self.assertLess(script.index("mkdir -p deps/stanc3"),
                         script.index("install -m 755 browser-compilers/stanli-compile"))
 
+    def test_pages_deploy_serialized_and_guarded_on_main_head(self):
+        pages = workflow("wheels.yml")["jobs"]["pages"]
+        self.assertEqual(pages["concurrency"]["group"], "pages")
+        self.assertEqual(pages["concurrency"]["cancel-in-progress"], "false")
+        steps = pages["steps"]
+        guard = next(s for s in steps if s.get("id") == "main-head")
+        self.assertIn("commits/main", guard["run"])
+        self.assertIn("stale=true", guard["run"])
+        for s in steps:
+            if s.get("uses", "").startswith(("actions/upload-pages-artifact@",
+                                              "actions/deploy-pages@")) or (
+                s.get("name") == "Wait for the artifact listing"
+            ):
+                with self.subTest(step=s.get("name") or s.get("uses")):
+                    self.assertIn("steps.main-head.outputs.stale != 'true'",
+                                  s.get("if", ""))
+
 if __name__ == "__main__":
     unittest.main()
