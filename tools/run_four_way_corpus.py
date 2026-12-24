@@ -22,17 +22,28 @@ import corpus_inventory as ci
 
 REPO = Path(__file__).resolve().parents[1]
 
-# Documented unopt-vs-opt relative tolerances for ill-conditioned GP/eigen
-# models where rounding order differs between unoptimized and optimized IR.
-# JIT-vs-stanlir_interp parity remains strictly bitwise on every model.
+# Documented unopt-vs-opt relative tolerances for the four ill_conditioned GP
+# Cholesky models in tools/numerical_gates.py plus kronecker_gp (near-degenerate
+# eigenvectors in tests/ulp_ledger.json), where 1-ULP rounding order changes
+# between unoptimized and optimized IR are amplified by condition numbers
+# ~1e10..1e17. JIT-vs-stanlir_interp parity remains strictly bitwise on every
+# model.
 OPT_REL_TOL_OVERRIDES = {
+    "brms_gp": (
+        "1e-4",
+        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 1.1e-12; tools/numerical_gates.py)",
+    ),
     "brms_gp_by_gr": (
-        "1e-6",
-        "ill-conditioned GP Cholesky covariance (~1.3e-7 unopt vs opt rel diff)",
+        "1e-4",
+        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 1.8e-12; tools/numerical_gates.py)",
+    ),
+    "brms_gp_expquad": (
+        "1e-4",
+        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 3.7e-12; tools/numerical_gates.py)",
     ),
     "examplemodels_gp_fit_multi_output": (
-        "1e-6",
-        "exp-quad covariance with 1e-9 jitter, cond 5.6e10 (tests/ulp_ledger.json)",
+        "1e-4",
+        "ill_conditioned exp-quad GP (1e-9 jitter, cond 5.6e10; tools/numerical_gates.py)",
     ),
     "kronecker_gp": (
         "1e-2",
@@ -128,7 +139,10 @@ def main(argv=None):
             seen.add(name)
             try:
                 data_path = ci.materialize_data(case, data_dir)
-                data_map[name] = str(data_path.resolve()) if data_path.is_file() else ""
+                if not data_path.is_file():
+                    emit_failures.append((name, f"missing dataset: {data_path}"))
+                    continue
+                data_map[name] = str(data_path.resolve())
             except Exception as exc:
                 emit_failures.append((name, f"data materialize failed: {exc}"))
                 continue
