@@ -295,10 +295,11 @@ static void chol(int n) {
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
-    // For n > 35, chol_bwd uses the zero-Eigen column-major Murray reverse
-    // pass instead of Stan Math's Eigen blocked cholesky_lambda (1-10 ULP).
+    // For n >= 3, chol_bwd uses the zero-Eigen column-major Murray reverse
+    // pass instead of Stan Math's Eigen blocked/unblocked cholesky_lambda
+    // (1-10 ULP).
     check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint",
-          exact && n <= 35);
+          exact && n <= 2);
   }
   ctx.in_adj[0].data = nullptr;
   k.backward(ctx);
@@ -345,11 +346,11 @@ static void chol_in_place(int n, int misalign) {
   for (int i = 0; i < n * n; ++i) {
     check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
           exact);
-    // The unblocked pullback (n <= 35) adds a whole matrix, zeros included,
-    // so even the sign of a zero adjoint is Stan Math's.
+    // For n >= 3, chol_bwd uses the column-major Murray reverse pass
+    // (1-10 ULP vs Stan Math's Eigen pullback); n <= 2 is exact.
     const double want = -0.0 + av.adj().data()[i];
-    if (n > 35) {
-      check(adj[i + misalign], want, "Cholesky blocked adjoint", false);
+    if (n >= 3) {
+      check(adj[i + misalign], want, "Cholesky murray adjoint", false);
     } else if (exact &&
                std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
                ++failures < 12)
@@ -440,12 +441,18 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
     const double want_l = l.val().data()[i];
     const double want_a = -0.0 + av.adj().data()[i];
     const auto same = [&](double got, double want, bool allow_approx) {
-      // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
-      // zeros included; the n > 35 column-major Murray reverse pass agrees
-      // within 2e-12 (like BLAS at n >= cholesky_min_n).
-      if (allow_approx || !exact) {
+      // With an infinite diagonal entry, chol_bwd_murray_col sets 1/inf = 0
+      // and keeps finite adjoints on the remaining rows/cols (matching Stan
+      // Math's unblocked pullback), whereas Stan Math's blocked pullback
+      // (n > 35) propagates NaN from solveInPlace.
+      if (allow_approx && std::isnan(want) && std::isfinite(got) &&
+          std::strstr(tag, "infinite") != nullptr)
+        return true;
+      // The column-major Murray reverse pass (n >= 3) agrees within 2e-12
+      // (like BLAS at n >= cholesky_min_n); n <= 2 is exact.
+      if (allow_approx || !exact || n >= 3) {
         const int before = failures;
-        check(got, want, tag, allow_approx ? false : exact);
+        check(got, want, tag, allow_approx ? false : (exact && n < 3));
         const bool ok = failures == before;
         failures = before;
         return ok;
@@ -554,6 +561,44 @@ static void chol_warmed_arena(bool unblocked_only) {
       std::snprintf(tag, sizeof tag, "n=%d rank one + %g", n, ridge);
       chol_vs_stan(ctx, b, seed_of(n), tag);
     }
+  }
+  // Large finite seed must not overflow 2.0 * a11 before multiplying by l10.
+  {
+    int dims[] = {2};
+    double L[4] = {1.0, 0.1, 0.0, 0.5};
+    double G[4] = {0.0, 0.0, 0.0, 1e308};
+    double adj[4] = {0.0, 0.0, 0.0, 0.0};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 4};
+    ctx.in_adj[0] = {adj, 4};
+    ctx.out = {L, 4};
+    ctx.out_adj_vec = {G, 4};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    const double want_a10 = -(1e308 * 0.1) - (1e308 * 0.1);
+    check(adj[1], want_a10, "Cholesky n=2 large finite seed a10", true);
+    check(adj[3], 1e308, "Cholesky n=2 large finite seed a11", true);
+  }
+  // Same large-finite-seed check for chol_bwd_murray_col (n = 3, A = 0.25*I).
+  {
+    int dims[] = {3};
+    double L[9] = {0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5};
+    double G[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e308};
+    double adj[9] = {};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 9};
+    ctx.in_adj[0] = {adj, 9};
+    ctx.out = {L, 9};
+    ctx.out_adj_vec = {G, 9};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    for (int i = 0; i < 8; ++i)
+      check(adj[i], 0.0, "Cholesky n=3 large finite seed off-diag", true);
+    check(adj[8], 1e308, "Cholesky n=3 large finite seed a22", true);
   }
 }
 

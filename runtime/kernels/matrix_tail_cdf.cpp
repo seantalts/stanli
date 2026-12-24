@@ -139,289 +139,140 @@ void tcdf_bwd(KernelCtx& ctx, Reverse&& reverse) {
 }
 
 // ---- von_mises_{cdf,lcdf,lccdf} --------------------------------------------
-// Transcribes stan/math/prim/prob/von_mises_cdf.hpp (and its lcdf, lccdf
-// siblings) with x, mu and k all var. floor() of a var is a new constant,
-// so the wrapping of x and mu into [-pi, pi] passes adjoints straight
-// through, and a clamp to 0 or 1 cuts the gradient of what it replaces.
-// Where Stan Math leaves the order of two operands to the compiler, this
-// follows Clang, which evaluates them left to right.
+// Single-pass forward-mode evaluation of stan/math/prim/prob/von_mises_cdf.hpp
+// (and its lcdf, lccdf siblings) with zero heap/arena trajectory arrays and no
+// reverse-tape replay. Wrapping x and mu into [-pi, pi] shifts by a constant
+// multiple of 2*pi, so derivatives pass straight through; clamps to 0 or 1
+// zero the derivatives.
 
-// The series expansion for k < 49. Sweeps the loop's nodes backwards from
-// the stored trajectory; k_adj is null when k is a double.
-void vm_series_bwd(double x, double k, double out_adj, double& x_adj,
-                   double* k_adj, ScratchArena* arena) {
+struct VmDual {
+  double v = 0.0;
+  double dx = 0.0;
+  double dk = 0.0;
+};
+
+// Series expansion for k < 49, matching von_mises_cdf_series in one pass.
+// Disable FP contraction so the rotation recurrence does not drift by 1 ULP
+// in the deep lcdf/lccdf tail (where 1 / cdf amplifies O(eps) cancellation).
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+VmDual vm_series_dual(double x, double k) {
   const double pi = stan::math::pi();
   const int p = static_cast<int>(28 + 0.5 * k - 100 / (k + 5) + 1);
   const double s = std::sin(x), c = std::cos(x);
+  const double ds = c, dc = -s;
   const double px = p * x;
-  // Index t holds the values after iteration t; index 0 is the start.
-  const size_t len = (size_t)std::max(p, 1);
-  ScratchMark mark(arena);
-  ScratchArena* a = mark.arena();
-  double* sn = a->alloc<double>(len);
-  double* cn = a->alloc<double>(len);
-  double* R = a->alloc<double>(len);
-  double* V = a->alloc<double>(len);
-  double* q = a->alloc<double>(len);
-  double* a1 = a->alloc<double>(len);
-  double* a2 = a->alloc<double>(len);
-  sn[0] = std::sin(px);
-  cn[0] = std::cos(px);
-  R[0] = 0.0;
-  V[0] = 0.0;
+  double sn = std::sin(px), dsn_x = std::cos(px) * p, dsn_k = 0.0;
+  double cn = std::cos(px), dcn_x = -std::sin(px) * p, dcn_k = 0.0;
+  double R = 0.0, dR_x = 0.0, dR_k = 0.0;
+  double V = 0.0, dV_x = 0.0, dV_k = 0.0;
   for (int n = 1; n < p; ++n) {
-    const size_t t = (size_t)n;
-    sn[t] = sn[t - 1] * c - cn[t - 1] * s;
-    cn[t] = cn[t - 1] * c + sn[t - 1] * s;
-    q[t] = 2.0 * (p - n) / k;
-    a1[t] = q[t] + R[t - 1];
-    R[t] = 1 / a1[t];
-    a2[t] = sn[t] / (p - n) + V[t - 1];
-    V[t] = R[t] * a2[t];
+    const double pm = p - n;
+    const double sn_next = sn * c - cn * s;
+    const double dsn_nx = dsn_x * c + sn * dc - (dcn_x * s + cn * ds);
+    const double dsn_nk = dsn_k * c - dcn_k * s;
+    const double cn_next = cn * c + sn * s;
+    const double dcn_nx = dcn_x * c + cn * dc + (dsn_x * s + sn * ds);
+    const double dcn_nk = dcn_k * c + dsn_k * s;
+    sn = sn_next;
+    dsn_x = dsn_nx;
+    dsn_k = dsn_nk;
+    cn = cn_next;
+    dcn_x = dcn_nx;
+    dcn_k = dcn_nk;
+    // Use Stan Math's exact R_new for normal k so the primal CDF matches
+    // forward evaluation bit-for-bit in deep log tails (where 1-ULP drift can
+    // round cdf ~ 1e-17 to 0); rewrite as k / (2*pm + k*R) for tiny k and for
+    // dR/dk so 1 / (k * k) never overflows (e.g. k = 1e-154).
+    const double inv_D = 1.0 / (2.0 * pm + k * R);
+    const double R_new = k >= 1e-100 ? 1.0 / (2.0 * pm / k + R) : k * inv_D;
+    dR_x = -(R_new * (R_new * dR_x));
+    dR_k = inv_D * (2.0 * pm * inv_D) - R_new * (R_new * dR_k);
+    R = R_new;
+    const double a2 = sn / pm + V;
+    const double da2_x = dsn_x / pm + dV_x;
+    const double da2_k = dsn_k / pm + dV_k;
+    dV_x = dR_x * a2 + R * da2_x;
+    dV_k = dR_k * a2 + R * da2_k;
+    V = R * a2;
   }
-  double* sn_adj = a->alloc_zero<double>(len);
-  double* cn_adj = a->alloc_zero<double>(len);
-  double* R_adj = a->alloc_zero<double>(len);
-  double* V_adj = a->alloc_zero<double>(len);
-  double s_adj = 0.0, c_adj = 0.0;
-  // 0.5 + x / TWO_PI + V / pi
-  const double h_adj = 0.0 + out_adj, vd_adj = 0.0 + out_adj;
-  V_adj[len - 1] += vd_adj / pi;
-  double xd_adj = 0.0;
-  xd_adj += h_adj;
-  x_adj += xd_adj / stan::math::TWO_PI;
-  for (int n = p - 1; n >= 1; --n) {
-    const size_t t = (size_t)n;
-    // V = R * (sn / (p - n) + V)
-    const double gV = V_adj[t];
-    R_adj[t] += a2[t] * gV;
-    double a2_adj = 0.0;
-    a2_adj += R[t] * gV;
-    if (p - n == 1) {
-      sn_adj[t] += a2_adj;  // sn / 1 is sn itself
-    } else {
-      double e_adj = 0.0;
-      e_adj += a2_adj;
-      sn_adj[t] += e_adj / (p - n);
-    }
-    V_adj[t - 1] += a2_adj;
-    // R = 1 / (2.0 * (p - n) / k + R)
-    double a1_adj = 0.0;
-    a1_adj -= R_adj[t] * 1 / (a1[t] * a1[t]);
-    if (k_adj) {
-      double q_adj = 0.0;
-      q_adj += a1_adj;
-      R_adj[t - 1] += a1_adj;
-      *k_adj -= q_adj * (2.0 * (p - n)) / (k * k);
-    } else {
-      R_adj[t - 1] += a1_adj;
-    }
-    // cn = cn * c + sn * s
-    double m3_adj = 0.0, m4_adj = 0.0;
-    m3_adj += cn_adj[t];
-    m4_adj += cn_adj[t];
-    sn_adj[t - 1] += s * m4_adj;
-    s_adj += sn[t - 1] * m4_adj;
-    cn_adj[t - 1] += c * m3_adj;
-    c_adj += cn[t - 1] * m3_adj;
-    // sn = sn * c - cn * s
-    double m1_adj = 0.0, m2_adj = 0.0;
-    m1_adj += sn_adj[t];
-    m2_adj -= sn_adj[t];
-    cn_adj[t - 1] += s * m2_adj;
-    s_adj += cn[t - 1] * m2_adj;
-    sn_adj[t - 1] += c * m1_adj;
-    c_adj += sn[t - 1] * m1_adj;
-  }
-  // sin(x), cos(x), sin(p * x), cos(p * x), each p * x its own node.
-  double pxb_adj = 0.0;
-  pxb_adj -= cn_adj[0] * std::sin(px);
-  x_adj += pxb_adj * p;
-  double pxa_adj = 0.0;
-  pxa_adj += sn_adj[0] * std::cos(px);
-  x_adj += pxa_adj * p;
-  x_adj -= c_adj * std::sin(x);
-  x_adj += s_adj * std::cos(x);
+  return {0.5 + x / stan::math::TWO_PI + V / pi,
+          1.0 / stan::math::TWO_PI + dV_x / pi, dV_k / pi};
 }
+#if defined(__clang__)
+#pragma clang fp contract(on)
+#endif
 
-double vm_series(double x, double k) {
-  return stan::math::internal::von_mises_cdf_series(x, k);
-}
-
-// normal_cdf(z, 0, 1) and its partial for z (stan/math/prim/prob/
-// normal_cdf.hpp with one autodiff argument).
-void vm_normal_cdf(double z, double& cdf, double& partial) {
+// Normal approximation for k >= 50.
+VmDual vm_normal_dual(double x, double k) {
   using stan::math::INV_SQRT_TWO;
   using stan::math::INV_SQRT_TWO_PI;
-  using stan::math::SQRT_TWO;
-  const double y_dbl = z, mu_dbl = 0, sigma_dbl = 1;
-  const double scaled_diff = (y_dbl - mu_dbl) / (sigma_dbl * SQRT_TWO);
-  double cdf_n;
-  if (scaled_diff < -37.5 * INV_SQRT_TWO) {
-    cdf_n = 0.0;
-  } else if (scaled_diff < -5.0 * INV_SQRT_TWO) {
-    cdf_n = 0.5 * std::erfc(-scaled_diff);
-  } else if (scaled_diff > 8.25 * INV_SQRT_TWO) {
-    cdf_n = 1;
-  } else {
-    cdf_n = 0.5 * (1.0 + std::erf(scaled_diff));
-  }
-  cdf = 1.0;
-  cdf *= cdf_n;
-  const double rep_deriv = (scaled_diff < -37.5 * INV_SQRT_TWO)
-                               ? 0.0
-                               : INV_SQRT_TWO_PI *
-                                     std::exp(-scaled_diff * scaled_diff) /
-                                     (cdf_n * sigma_dbl);
-  partial = 0.0;
-  partial += rep_deriv;
-  partial *= cdf;
-}
-
-// The normal approximation for k >= 50; k_adj is null when k is a double.
-void vm_normal_bwd(double x, double k, double out_adj, double& x_adj,
-                   double* k_adj) {
-  const double c0 = std::sqrt(2 / stan::math::pi());
-  double b, E = 0.0, M = 0.0, I = 0.0;
-  if (k_adj) {
-    E = std::exp(k);
-    M = c0 * E;
-    I = stan::math::modified_bessel_first_kind(0, k);
-    b = M / I;
-  } else {
-    b = c0 * std::exp(k) / stan::math::modified_bessel_first_kind(0, k);
-  }
-  const double xh = x / 2;
+  const double c0 = std::sqrt(2.0 / stan::math::pi());
+  const double E = std::exp(k);
+  const double I0 = stan::math::modified_bessel_first_kind(0, k);
+  const double I1 = stan::math::modified_bessel_first_kind(1, k);
+  const double b = (c0 * E) / I0;
+  // db/dk = b * (1 - I1(k) / I0(k)) without forming b * I1 before dividing.
+  const double db_dk = b - b * (I1 / I0);
+  const double xh = 0.5 * x;
   const double sx = std::sin(xh);
-  const double z = b * sx;
-  double cdf, partial;
-  vm_normal_cdf(z, cdf, partial);
-  double z_adj = 0.0;
-  z_adj += out_adj * partial;
-  double b_adj = 0.0, sx_adj = 0.0;
-  if (k_adj) {
-    b_adj += sx * z_adj;
-    sx_adj += b * z_adj;
-  } else if (b == 1.0) {
-    sx_adj += z_adj;  // 1.0 * v is v itself
-  } else {
-    sx_adj += z_adj * b;
+  const double scaled_diff = (b * sx) * INV_SQRT_TWO;
+  double cdf;
+  if (scaled_diff < -37.5 * INV_SQRT_TWO)
+    cdf = 0.0;
+  else if (scaled_diff < -5.0 * INV_SQRT_TWO)
+    cdf = 0.5 * std::erfc(-scaled_diff);
+  else if (scaled_diff > 8.25 * INV_SQRT_TWO)
+    cdf = 1.0;
+  else
+    cdf = 0.5 * (1.0 + std::erf(scaled_diff));
+  const double dz =
+      (scaled_diff < -37.5 * INV_SQRT_TWO)
+          ? 0.0
+          : INV_SQRT_TWO_PI * std::exp(-scaled_diff * scaled_diff);
+  return {cdf, dz * b * 0.5 * std::cos(xh), dz * db_dk * sx};
+}
+
+VmDual vm_centered_dual(double x, double k) {
+  if (k < 49.0) {
+    const VmDual d = vm_series_dual(x, k);
+    if (d.v < 0.0) return {0.0, 0.0, 0.0};
+    if (d.v > 1.0) return {1.0, 0.0, 0.0};
+    return d;
   }
-  double xh_adj = 0.0;
-  xh_adj += sx_adj * std::cos(xh);
-  x_adj += xh_adj / 2;
-  if (!k_adj) return;
-  // b = sqrt(2 / pi) * exp(k) / modified_bessel_first_kind(0, k)
-  double M_adj = 0.0, I_adj = 0.0, E_adj = 0.0;
-  M_adj += b_adj / I;
-  I_adj -= b_adj * M / (I * I);
-  *k_adj +=
-      I_adj * (-0.0 * I / k + stan::math::modified_bessel_first_kind(-1, k));
-  E_adj += M_adj * c0;
-  *k_adj += E_adj * E;
-}
-
-double vm_normal(double x, double k) {
-  return stan::math::internal::von_mises_cdf_normalapprox(x, k);
-}
-
-// von_mises_cdf_centered(x, k) with k var.
-void vm_centered_bwd(double x, double k, double out_adj, double& x_adj,
-                     double& k_adj, ScratchArena* arena) {
-  if (k < 49) {
-    const double f = vm_series(x, k);
-    // A clamp returns a constant, so the series receives nothing.
-    const double g = (f < 0 || f > 1) ? 0.0 : out_adj;
-    vm_series_bwd(x, k, g, x_adj, &k_adj, arena);
-  } else if (k < 50) {
-    // (50.0 - k) * series(x, 49.0) + (k - 49.0) * normalapprox(x, 50.0)
-    const double A = 50.0 - k, B = vm_series(x, 49.0);
-    const double C = k - 49.0, D = vm_normal(x, 50.0);
-    double AB_adj = 0.0, CD_adj = 0.0;
-    AB_adj += out_adj;
-    CD_adj += out_adj;
-    double C_adj = 0.0, D_adj = 0.0, A_adj = 0.0, B_adj = 0.0;
-    C_adj += D * CD_adj;
-    D_adj += C * CD_adj;
-    vm_normal_bwd(x, 50.0, D_adj, x_adj, nullptr);
-    k_adj += C_adj;
-    A_adj += B * AB_adj;
-    B_adj += A * AB_adj;
-    vm_series_bwd(x, 49.0, B_adj, x_adj, nullptr, arena);
-    k_adj -= A_adj;
-  } else {
-    vm_normal_bwd(x, k, out_adj, x_adj, &k_adj);
+  if (k < 50.0) {
+    // Match Stan Math's von_mises_cdf_centered: in [49, 50), blend the
+    // unclamped series at k = 49 with the normal approximation at k = 50.
+    const VmDual s = vm_series_dual(x, 49.0);
+    const VmDual n = vm_normal_dual(x, 50.0);
+    const double w1 = 50.0 - k, w2 = k - 49.0;
+    return {w1 * s.v + w2 * n.v, w1 * s.dx + w2 * n.dx, n.v - s.v};
   }
+  return vm_normal_dual(x, k);
 }
 
-// One element away from the ends of [-pi, pi]: its cdf_n before the clamp
-// to 0, and its pullback from the adjoint of that cdf_n.
-struct VmElement {
-  double x2 = 0.0, bound = 0.0, value = 0.0;
-  bool below_cut = false, clamped = false;
+struct VmElementGrad {
+  double value = 0.0;
+  double dx = 0.0;
+  double dmu = 0.0;
+  double dk = 0.0;
 };
 
-VmElement vm_element(double x_n, double mu_n, double k_n) {
+VmElementGrad vm_element_dual(double x_n, double mu_n, double k_n) {
   using stan::math::TWO_PI;
   const double pi = stan::math::pi();
-  VmElement e;
-  double x2 = x_n - mu_n;
-  x2 += pi;
-  const double x_floor = std::floor(x2 / TWO_PI);
-  const double x_modded = x2 - x_floor * TWO_PI;
-  x2 = x_modded - pi;
+  double x2 = (x_n - mu_n) + pi;
+  x2 = (x2 - std::floor(x2 / TWO_PI) * TWO_PI) - pi;
   double mu2 = mu_n + pi;
-  const double mu_floor = std::floor(mu2 / TWO_PI);
-  const double mu_modded = mu2 - mu_floor * TWO_PI;
-  mu2 = mu_modded - pi;
-  double cut = 0.0, bound_val = 0.0;
-  if (mu2 < 0) {
-    cut = mu2 + pi;
-    bound_val = -pi - mu2;
-  }
-  if (mu2 >= 0) {
-    cut = mu2 - pi;
-    bound_val = pi - mu2;
-  }
-  const double f_bound_val =
-      stan::math::internal::von_mises_cdf_centered(bound_val, k_n);
-  e.below_cut = x_n <= cut;
-  if (e.below_cut)
-    e.value =
-        stan::math::internal::von_mises_cdf_centered(x2, k_n) - f_bound_val;
-  else
-    e.value =
-        stan::math::internal::von_mises_cdf_centered(x2, k_n) + 1 - f_bound_val;
-  e.clamped = e.value < 0.0;
-  if (e.clamped) e.value = 0.0;
-  e.x2 = x2;
-  e.bound = bound_val;
-  return e;
-}
-
-void vm_element_bwd(const VmElement& e, double k_n, double g, double& x_adj,
-                    double& mu_adj, double& k_adj, ScratchArena* arena) {
-  // cdf_n = centered(x2) [+ 1] - f_bound_val
-  double C_adj = 0.0, F_adj = 0.0;
-  if (e.below_cut) {
-    C_adj += g;
-    F_adj -= g;
-  } else {
-    double t_adj = 0.0;
-    t_adj += g;
-    F_adj -= g;
-    C_adj += t_adj;
-  }
-  double x2_adj = 0.0, bound_adj = 0.0;
-  vm_centered_bwd(e.x2, k_n, C_adj, x2_adj, k_adj, arena);
-  vm_centered_bwd(e.bound, k_n, F_adj, bound_adj, k_adj, arena);
-  // bound_val = +-pi - mu2, then mu2's wrapping back to mu_n.
-  double mu2_adj = 0.0;
-  mu2_adj -= bound_adj;
-  mu_adj += mu2_adj;
-  // x2 = x_n - mu_n, then its wrapping.
-  x_adj += x2_adj;
-  mu_adj -= x2_adj;
+  mu2 = (mu2 - std::floor(mu2 / TWO_PI) * TWO_PI) - pi;
+  const double cut = mu2 < 0.0 ? mu2 + pi : mu2 - pi;
+  const double bound = mu2 < 0.0 ? -pi - mu2 : pi - mu2;
+  const VmDual C = vm_centered_dual(x2, k_n);
+  const VmDual F = vm_centered_dual(bound, k_n);
+  const double v = (x_n <= cut ? C.v : C.v + 1.0) - F.v;
+  if (v < 0.0) return {0.0, 0.0, 0.0, 0.0};
+  return {v, C.dx, -C.dx + F.dx, C.dk - F.dk};
 }
 
 enum class VmKind { Cdf, Lcdf, Lccdf };
@@ -433,57 +284,47 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
   const int64_t lx = ctx.in[0].len, lm = ctx.in[1].len, lk = ctx.in[2].len;
   if (lx == 0 || lm == 0 || lk == 0) return adj;
   const int64_t N = std::max(lx, std::max(lm, lk));
-  VmElement* el = arena->alloc<VmElement>(static_cast<size_t>(N));
-  // The running product's values, for the cdf's multiply nodes.
-  double* res_before = arena->alloc<double>(static_cast<size_t>(N));
-  double res = 1.0;
-  for (int64_t n = 0; n < N; ++n) {
-    const double x_n = tcdf_val(ctx, 0, n);
-    res_before[n] = res;
-    if (x_n == -pi) {
-      res = res * 0.0;
-    } else if (x_n != pi) {
-      el[n] = vm_element(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
-      res = res * el[n].value;
-    }
-  }
-  double res_adj = seed;
-  for (int64_t n = N - 1; n >= 0; --n) {
-    const double x_n = tcdf_val(ctx, 0, n);
-    const VmElement& e = el[n];
-    double g = 0.0;
-    if constexpr (Kind == VmKind::Cdf) {
+  if constexpr (Kind == VmKind::Cdf) {
+    VmElementGrad* el = arena->alloc<VmElementGrad>(static_cast<size_t>(N));
+    double* prefix = arena->alloc<double>(static_cast<size_t>(N));
+    double prod = 1.0;
+    for (int64_t n = 0; n < N; ++n) {
+      prefix[n] = prod;
+      const double x_n = tcdf_val(ctx, 0, n);
       if (x_n == -pi) {
-        double before = 0.0;
-        before += res_adj * 0.0;
-        res_adj = before;
-        continue;
+        el[n] = {0.0, 0.0, 0.0, 0.0};
+        prod = 0.0;
+      } else if (x_n == pi) {
+        el[n] = {1.0, 0.0, 0.0, 0.0};
+      } else {
+        el[n] = vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
+        prod *= el[n].value;
       }
-      if (x_n == pi) continue;
-      double before = 0.0, c_adj = 0.0;
-      before += e.value * res_adj;
-      c_adj += res_before[n] * res_adj;
-      res_adj = before;
-      g = e.clamped ? 0.0 : c_adj;
-    } else {
-      // res += NEGATIVE_INFTY or res += log[1m](cdf_n): the running sum
-      // passes its adjoint on unchanged.
-      double before = 0.0;
-      before += res_adj;
-      const double term_adj = before;
-      res_adj = before;
-      if (x_n == -pi || x_n == pi) continue;
-      double c_adj = 0.0;
-      if constexpr (Kind == VmKind::Lcdf)
-        c_adj += term_adj / e.value;
-      else
-        c_adj += term_adj / (e.value - 1.0);
-      g = e.clamped ? 0.0 : c_adj;
     }
-    vm_element_bwd(e, tcdf_val(ctx, 2, n), g,
-                   tcdf_at(adj.data[0], adj.len[0], n),
-                   tcdf_at(adj.data[1], adj.len[1], n),
-                   tcdf_at(adj.data[2], adj.len[2], n), arena);
+    double suffix = 1.0;
+    for (int64_t n = N - 1; n >= 0; --n) {
+      const double x_n = tcdf_val(ctx, 0, n);
+      if (x_n != -pi && x_n != pi) {
+        const double g = seed * prefix[n] * suffix;
+        tcdf_at(adj.data[0], adj.len[0], n) += g * el[n].dx;
+        tcdf_at(adj.data[1], adj.len[1], n) += g * el[n].dmu;
+        tcdf_at(adj.data[2], adj.len[2], n) += g * el[n].dk;
+      }
+      suffix *= el[n].value;
+    }
+  } else {
+    for (int64_t n = 0; n < N; ++n) {
+      const double x_n = tcdf_val(ctx, 0, n);
+      if (x_n == -pi || x_n == pi) continue;
+      const VmElementGrad e =
+          vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
+      if (e.dx == 0.0 && e.dmu == 0.0 && e.dk == 0.0) continue;
+      const double g =
+          Kind == VmKind::Lcdf ? seed / e.value : seed / (e.value - 1.0);
+      tcdf_at(adj.data[0], adj.len[0], n) += g * e.dx;
+      tcdf_at(adj.data[1], adj.len[1], n) += g * e.dmu;
+      tcdf_at(adj.data[2], adj.len[2], n) += g * e.dk;
+    }
   }
   return adj;
 }
