@@ -2409,5 +2409,62 @@ class SilentFailureGuardTest(unittest.TestCase):
                     self.assertIn("steps.main-head.outputs.stale != 'true'",
                                   s.get("if", ""))
 
+    def test_cmake_capi_exports_strip_comments_and_match_def(self):
+        cmake_bin = shutil.which("cmake")
+        if not cmake_bin:
+            self.skipTest("cmake is not installed")
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        match = re.search(
+            r"(  file\(READ runtime/include/stanli/capi\.h _capi_h\).*?"
+            r"  list\(JOIN _capi_names \",\" STANLI_CAPI_EXPORTS\))",
+            cmake_text,
+            re.S,
+        )
+        self.assertIsNotNone(match, "STANLI_CAPI_EXPORTS block not found in CMakeLists.txt")
+        block = "\n".join(
+            line for line in match.group(1).splitlines()
+            if "CMAKE_CONFIGURE_DEPENDS" not in line
+            and not line.strip().startswith("runtime/include/stanli/capi.h)")
+        )
+        block = block.replace("runtime/include/stanli/capi.h", "${INPUT_HEADER}")
+        script_body = block + '\nmessage(STATUS "EXPORTS=${STANLI_CAPI_EXPORTS}")\n'
+
+        def extract(header_path):
+            with tempfile.TemporaryDirectory() as tmp:
+                script = Path(tmp) / "extract.cmake"
+                script.write_text(script_body, encoding="utf-8")
+                res = subprocess.run(
+                    [cmake_bin, f"-DINPUT_HEADER={header_path}", "-P", str(script)],
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            out_match = re.search(r"-- EXPORTS=(.*)", res.stdout + res.stderr)
+            self.assertIsNotNone(out_match, res.stdout + res.stderr)
+            return [s for s in out_match.group(1).strip().split(",") if s]
+
+        def_symbols = set()
+        for line in (ROOT / "tools/exported_symbols.def").read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(";") or stripped == "EXPORTS":
+                continue
+            def_symbols.add(stripped.split()[0])
+
+        exported = extract(ROOT / "runtime/include/stanli/capi.h")
+        self.assertGreater(len(exported), 100)
+        missing = sorted(s.lstrip("_") for s in exported if s.lstrip("_") not in def_symbols)
+        self.assertEqual(missing, [], f"Extracted symbols absent from exported_symbols.def: {missing}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_h = Path(tmp) / "fake_capi.h"
+            fake_h.write_text(
+                "/* prose mentioning stanli_fake_block_fn (x) */\n"
+                "/** doc comment * with stanli_fake_doc_fn(x) **/\n"
+                "// line comment stanli_fake_line_fn (y)\n"
+                "int stanli_real_fn(void);\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(extract(fake_h), ["_stanli_real_fn"])
+
 if __name__ == "__main__":
     unittest.main()

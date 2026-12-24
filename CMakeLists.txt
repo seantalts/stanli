@@ -815,6 +815,10 @@ if(EMSCRIPTEN)
   # Configure again when capi.h changes, so the export list follows it.
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                runtime/include/stanli/capi.h)
+  # Strip C block and line comments before scanning declarations so prose
+  # mentions like "stanli_foo (args)" never leak into STANLI_CAPI_EXPORTS.
+  string(REGEX REPLACE "/\\*([^*]|\\*+[^*/])*\\*+/" "" _capi_h "${_capi_h}")
+  string(REGEX REPLACE "//[^\n]*" "" _capi_h "${_capi_h}")
   string(REGEX MATCHALL "(stanli|bs)_[a-zA-Z0-9_]+[ \t]*\\(" _capi_decls
          "${_capi_h}")
   set(_capi_names "")

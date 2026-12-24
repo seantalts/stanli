@@ -488,7 +488,7 @@ int stanli_hessian(stanli_model* m, const double* q, double* lp, double* grad,
  * Cholesky factor with P Q P^T = L L^T for some precision Q (typically the
  * negative Hessian at q_hat). The new model's log density is the inner one at
  * q(z) plus the constant log|det dq/dz| = -log|det L| (with
- * stanli_model_whiten_lowrank, also minus the sum of log|c[j]|), so it is a
+ * stanli_model_whiten, also minus the sum of log|c[j]|), so it is a
  * density over z with the inner model's normalizing constant. The constant
  * is included with either jacobian setting. Every entry point that takes
  * the unconstrained vector (stanli_grad, stanli_hessian, the samplers,
@@ -545,7 +545,7 @@ void stanli_sparse_factor_get(const stanli_sparse_factor* f, int64_t* perm,
                               int64_t* col_ptr, int64_t* row_idx,
                               double* values, double* d);
 /* For u, an n by k column-major matrix in A's own ordering, writes the
- * arguments of stanli_model_whiten_lowrank (c[n], b[n * k], w[n * k]) for
+ * arguments of stanli_model_whiten (c[n], b[n * k], w[n * k]) for
  * A + u u^T, with W0 = L^{-1} P u. Returns nonzero with a message when
  * A + u u^T is not positive definite. */
 int stanli_sparse_factor_lowrank(const stanli_sparse_factor* f, int64_t k,
@@ -554,7 +554,7 @@ int stanli_sparse_factor_lowrank(const stanli_sparse_factor* f, int64_t k,
 void stanli_sparse_factor_free(stanli_sparse_factor* f);
 
 /* EXPERIMENTAL. The Laplace whitening builder: everything that
- * stanli_model_whiten_lowrank needs to whiten a model with random effects u
+ * stanli_model_whiten needs to whiten a model with random effects u
  * (the `latent` block of the unconstrained vector) and hyperparameters theta
  * (the rest).
  *
@@ -654,7 +654,7 @@ typedef struct {
 void stanli_whitening_report_init(stanli_whitening_report* r);
 void stanli_whitening_get_report(const stanli_whitening* r,
                                  stanli_whitening_report* out);
-/* The arguments of stanli_model_whiten_lowrank: q_hat[n], perm[n],
+/* The arguments of stanli_model_whiten: q_hat[n], perm[n],
  * col_ptr[n + 1], row_idx[nnz], values[nnz], and c[n], b[n * rank] and
  * w[n * rank] (row-major). When rank is 0, c, b and w are not written and
  * may be null, and the whitening is stanli_model_whiten's. */
