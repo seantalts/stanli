@@ -75,8 +75,16 @@ inline double short_lse_nonfinite(const double* x, int64_t n,
   return m;
 }
 
-// The short log_sum_exp of one row x[0, n), n <= kShortLseMaxLen.
-inline double short_lse_row(const double* x, int64_t n) noexcept {
+STANLI_BLOCK_NOINLINE inline double short_lse_row_sum(const double* x,
+                                                      int64_t n,
+                                                      double m) noexcept {
+  double s = 0.0;
+  for (int64_t k = 0; k < n; ++k) s += lse_exp(x[k] - m);
+  return m + std::log(s);
+}
+
+STANLI_BLOCK_NOINLINE inline double short_lse_row_other(const double* x,
+                                                        int64_t n) noexcept {
   if (n == 0) return -std::numeric_limits<double>::infinity();
   double m = x[0];
   for (int64_t k = 1; k < n; ++k)
@@ -84,15 +92,74 @@ inline double short_lse_row(const double* x, int64_t n) noexcept {
   if (!std::isfinite(m)) [[unlikely]]
     return short_lse_nonfinite(x, n, m);
   if (n == 2) return m + std::log1p(lse_exp((x[1] > x[0] ? x[0] : x[1]) - m));
-  double s = 0.0;
-  for (int64_t k = 0; k < n; ++k) s += lse_exp(x[k] - m);
-  return m + std::log(s);
+  return short_lse_row_sum(x, n, m);
+}
+
+STANLI_BLOCK_NOINLINE inline void short_lse_row_pullback_other(
+    const double* x, int64_t n, double y, double t, double* c) noexcept {
+  for (int64_t k = 0; k < n; ++k) c[k] += t * lse_exp(x[k] - y);
+}
+
+// The short log_sum_exp of one row x[0, n), n <= kShortLseMaxLen.
+inline double short_lse_row(const double* x, int64_t n) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  if (n == 4) {
+    const float64x2_t v0 = vld1q_f64(x);
+    const float64x2_t v1 = vld1q_f64(x + 2);
+    // Preserve exact left-to-right max selection order (including NaN in x[0]).
+    double m = vgetq_lane_f64(v0, 0);
+    const double x1 = vgetq_lane_f64(v0, 1);
+    const double x2 = vgetq_lane_f64(v1, 0);
+    const double x3 = vgetq_lane_f64(v1, 1);
+    if (x1 > m) m = x1;
+    if (x2 > m) m = x2;
+    if (x3 > m) m = x3;
+    if (!std::isfinite(m)) [[unlikely]]
+      return short_lse_nonfinite(x, 4, m);
+    const float64x2_t mv = vdupq_n_f64(m);
+    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+    const float64x2_t e0 =
+        block_math::exp_tab_f64x2_checked(vsubq_f64(v0, mv), all_ok);
+    const float64x2_t e1 =
+        block_math::exp_tab_f64x2_checked(vsubq_f64(v1, mv), all_ok);
+    if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) != 0)
+        [[likely]] {
+      // Preserve exact ascending left-to-right sum order.
+      double s = vgetq_lane_f64(e0, 0);
+      s += vgetq_lane_f64(e0, 1);
+      s += vgetq_lane_f64(e1, 0);
+      s += vgetq_lane_f64(e1, 1);
+      return m + std::log(s);
+    }
+    return short_lse_row_sum(x, 4, m);
+  }
+#endif
+  return short_lse_row_other(x, n);
 }
 
 // Its pullback: c[k] += t * exp(x[k] - y), k in [0, n).
 inline void short_lse_row_pullback(const double* x, int64_t n, double y,
                                    double t, double* c) noexcept {
-  for (int64_t k = 0; k < n; ++k) c[k] += t * lse_exp(x[k] - y);
+#if defined(__aarch64__) || defined(_M_ARM64)
+  if (n == 4) {
+    const float64x2_t yv = vdupq_n_f64(y);
+    const float64x2_t tv = vdupq_n_f64(t);
+    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+    const float64x2_t e0 =
+        block_math::exp_tab_f64x2_checked(vsubq_f64(vld1q_f64(x), yv), all_ok);
+    const float64x2_t e1 = block_math::exp_tab_f64x2_checked(
+        vsubq_f64(vld1q_f64(x + 2), yv), all_ok);
+    if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) != 0)
+        [[likely]] {
+      vst1q_f64(c, vaddq_f64(vld1q_f64(c), vmulq_f64(tv, e0)));
+      vst1q_f64(c + 2, vaddq_f64(vld1q_f64(c + 2), vmulq_f64(tv, e1)));
+      return;
+    }
+    short_lse_row_pullback_other(x, 4, y, t, c);
+    return;
+  }
+#endif
+  short_lse_row_pullback_other(x, n, y, t, c);
 }
 
 // out[r] = short_lse_row(x + r * rs, K) for r in [0, R), K <=
