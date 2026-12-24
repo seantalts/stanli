@@ -3384,6 +3384,32 @@ int main() {
     expect_true("inv_gamma_cdf extreme scale dy finite",
                 std::isfinite(ig.grad[0]));
     expect_true("inv_gamma_cdf extreme scale dy positive", ig.grad[0] > 0.0);
+
+    // Divide by individual CDF before multiplying by P so poisson_cdf(0, 400)
+    // does not underflow the product to 0.
+    const auto pc =
+        testutil::run_one_op(OP_POISSON_CDF, {{400.0}}, {true}, {0}, 0x01u);
+    const double want_pc = -1.9151695967140057e-174;
+    expect_true("poisson_cdf(0, 400) dlambda nonzero", pc.grad[0] < 0.0);
+    expect_true("poisson_cdf(0, 400) dlambda accurate",
+                std::fabs(pc.grad[0] - want_pc) <= 1e-12 * std::fabs(want_pc));
+
+    // Avoid underflowing sd * pi_val to 0 in skew_normal_cdf(-38e-300, 0,
+    // 1e-300, 0).
+    const auto sn = testutil::run_one_op(
+        OP_SKEW_NORMAL_CDF, {{-38e-300}, {0.0}, {1e-300}, {0.0}},
+        {true, false, false, false}, {}, 0x01u);
+    const double want_sn = 1.0972210520576333e-14;
+    const double want_sn_subnormal =
+        stan::math::INV_SQRT_TWO_PI * std::exp(-0.5 * 38.0 * 38.0) / 1e-300;
+    expect_true("skew_normal_cdf tiny scale dy finite",
+                std::isfinite(sn.grad[0]));
+    // exp(-722) is subnormal (~34 bits of significand), so relative error vs
+    // exact arithmetic is ~5.7e-11.
+    expect_true("skew_normal_cdf tiny scale dy accurate",
+                std::fabs(sn.grad[0] - want_sn) <= 1e-9 * want_sn);
+    expect_eq("skew_normal_cdf tiny scale dy matches subnormal exp", sn.grad[0],
+              want_sn_subnormal);
   }
   return finish("test_densities");
 }

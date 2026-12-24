@@ -401,16 +401,13 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_BINOMIAL_LCCDF, binomial_lccdf, 1)           \
   X(OP_BINOMIAL_LCDF, binomial_lcdf, 1)
 
-// The distribution functions that cannot go through the recorder at all,
-// whatever list they are put on. These build their result with arithmetic
-// on the autodiff scalar rather than through stan-math's partials
-// propagator -- von_mises_cdf writes `res *= 0.0` and compares
-// `x_n == -pi`, neg_binomial_2_lcdf forms `phi_vec[i] / (phi_vec[i] +
-// mu_vec[i])` -- and rvar deliberately has no operators (recorder.hpp),
-// so listing them above produces a compile error rather than a wrong
-// answer. The discriminator is mechanical: `grep -c
-// operands_and_partials` on the prim header is 2 for everything on the
-// lists above and 0 for these five.
+// The distribution functions that build their result with arithmetic on the
+// autodiff scalar rather than through stan-math's partials propagator --
+// von_mises_cdf writes `res *= 0.0` and compares `x_n == -pi`,
+// neg_binomial_2_lcdf forms `phi_vec[i] / (phi_vec[i] + mu_vec[i])` -- so they
+// stay out of densities_cdf_a.cpp. The discriminator is mechanical: `grep -c
+// operands_and_partials` on the prim header is 2 for the former list and 0 for
+// these five.
 //
 // They get the nested var tape ordered_probit and wiener get, in
 // matrix_tail_cdf.cpp, which has no restriction on what a density does with

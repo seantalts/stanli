@@ -1267,17 +1267,15 @@ void poisson_cdf_impl(KernelCtx& ctx) {
   double P = 1.0;
   for (int64_t i = 0; i < N; ++i) {
     const double nd = n.at(i), ld = lam.at(i);
-    P *= stan::math::gamma_q(nd + 1.0, ld);
+    const double Pn = stan::math::gamma_q(nd + 1.0, ld);
+    P *= Pn;
+    if (out.act[0]) {
+      const double d = -std::exp(-ld) * stan::math::pow(ld, nd) /
+                       stan::math::tgamma(nd + 1.0);
+      out.add(0, i, (N == 1) ? d : (d / Pn));
+    }
   }
-  for (int64_t i = 0; i < N; ++i) {
-    const double nd = n.at(i), ld = lam.at(i);
-    if (out.act[0])
-      out.add(0, i,
-              -std::exp(-ld) * stan::math::pow(ld, nd) /
-                  stan::math::tgamma(nd + 1.0) * P /
-                  stan::math::gamma_q(nd + 1.0, ld));
-  }
-  out.finish(P);
+  out.finish(P, P, N != 1);
 }
 
 template <bool Comp>
@@ -1433,24 +1431,29 @@ void skew_normal_impl(KernelCtx& ctx) {
       acc *= pi_val;
     else
       acc += std::log(pi_val);
+    const bool cancel_single = (M == CdfMode::kCdf && N == 1);
     if (out.act[0] || out.act[1] || out.act[2]) {
       const double f_a = (M == CdfMode::kCdf)
                              ? stan::math::erfc(-ad * sc)
                              : (stan::math::erf(ad * sc) + 1.0);
-      const double rep = sign * f_a * stan::math::INV_SQRT_TWO_PI *
-                         std::exp(-0.5 * diff * diff) / (sd * pi_val);
+      const double num = sign * f_a * stan::math::INV_SQRT_TWO_PI *
+                         std::exp(-0.5 * diff * diff);
+      // Divide by pi_val before sd so sd * pi_val cannot underflow to 0; for
+      // single-element CDF the factor pi_val cancels with the returned P.
+      const double rep = cancel_single ? (num / sd) : ((num / pi_val) / sd);
       out.add(0, i, rep);
       out.add(1, i, -rep);
       out.add(2, i, -rep * diff);
     }
     if (out.act[3]) {
       const double a2 = ad * ad;
-      out.add(3, i,
-              -sign * 2.0 * std::exp(-0.5 * diff * diff * (1.0 + a2)) /
-                  ((1.0 + a2) * stan::math::TWO_PI * pi_val));
+      const double num = -sign * 2.0 *
+                         std::exp(-0.5 * diff * diff * (1.0 + a2)) /
+                         ((1.0 + a2) * stan::math::TWO_PI);
+      out.add(3, i, cancel_single ? num : (num / pi_val));
     }
   }
-  out.finish(acc, acc, M == CdfMode::kCdf);
+  out.finish(acc, acc, M == CdfMode::kCdf && N != 1);
 }
 
 // ---------------------------------------------------------------------------
