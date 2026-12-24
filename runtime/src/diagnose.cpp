@@ -114,17 +114,18 @@ std::vector<double> make_rank_normal_table(Eigen::Index size) {
 // Exact match to stan::analyze::rank_transform(chains), writing into pre-sized
 // `out` and leaving `val_idx` sorted by value so callers can read exact
 // quantiles in O(1) without sorting again.
-void rank_transform_into(const Eigen::MatrixXd& chains,
-                         const std::vector<double>& z_table,
-                         std::vector<std::pair<double, int>>& val_idx,
-                         Eigen::MatrixXd& out) {
+template <typename KeyFn>
+void rank_transform_by_into(const Eigen::MatrixXd& chains,
+                            const std::vector<double>& z_table, KeyFn&& key,
+                            std::vector<std::pair<double, int>>& val_idx,
+                            Eigen::MatrixXd& out) {
   const Eigen::Index rows = chains.rows();
   const Eigen::Index cols = chains.cols();
   const Eigen::Index size = rows * cols;
   val_idx.resize((size_t)size);
   const double* src = chains.data();
   for (Eigen::Index i = 0; i < size; ++i) {
-    val_idx[(size_t)i] = {src[i], (int)i};
+    val_idx[(size_t)i] = {key(src[i]), (int)i};
   }
   std::sort(val_idx.begin(), val_idx.end(),
             [](const std::pair<double, int>& a,
@@ -156,6 +157,14 @@ void rank_transform_into(const Eigen::MatrixXd& chains,
   }
 }
 
+void rank_transform_into(const Eigen::MatrixXd& chains,
+                         const std::vector<double>& z_table,
+                         std::vector<std::pair<double, int>>& val_idx,
+                         Eigen::MatrixXd& out) {
+  rank_transform_by_into(
+      chains, z_table, [](double v) { return v; }, val_idx, out);
+}
+
 // Rank-transforms |split_draws - median| directly into `out` without allocating
 // an intermediate folded matrix.
 void rank_transform_folded_into(const Eigen::MatrixXd& split_draws,
@@ -163,42 +172,9 @@ void rank_transform_folded_into(const Eigen::MatrixXd& split_draws,
                                 const std::vector<double>& z_table,
                                 std::vector<std::pair<double, int>>& val_idx,
                                 Eigen::MatrixXd& out) {
-  const Eigen::Index rows = split_draws.rows();
-  const Eigen::Index cols = split_draws.cols();
-  const Eigen::Index size = rows * cols;
-  val_idx.resize((size_t)size);
-  const double* src = split_draws.data();
-  for (Eigen::Index i = 0; i < size; ++i) {
-    val_idx[(size_t)i] = {std::abs(src[i] - median), (int)i};
-  }
-  std::sort(val_idx.begin(), val_idx.end(),
-            [](const std::pair<double, int>& a,
-               const std::pair<double, int>& b) { return a.first < b.first; });
-
-  out.resize(rows, cols);
-  double* dst = out.data();
-  const double denom = (double)size + 0.25;
-  for (Eigen::Index i = 0; i < size; ++i) {
-    Eigen::Index j = i + 1;
-    if (j == size || val_idx[(size_t)j].first != val_idx[(size_t)i].first) {
-      dst[val_idx[(size_t)i].second] = z_table[(size_t)i];
-      continue;
-    }
-    double sum_ranks = (double)j;
-    Eigen::Index count = 1;
-    while (j < size && val_idx[(size_t)j].first == val_idx[(size_t)i].first) {
-      sum_ranks += (double)(j + 1);
-      ++j;
-      ++count;
-    }
-    const double avg_rank = sum_ranks / (double)count;
-    const double p = (avg_rank - 0.375) / denom;
-    const double q = block_math::inv_Phi_unchecked_scalar(p);
-    for (Eigen::Index k = i; k < j; ++k) {
-      dst[val_idx[(size_t)k].second] = q;
-    }
-    i = j - 1;
-  }
+  rank_transform_by_into(
+      split_draws, z_table, [median](double v) { return std::abs(v - median); },
+      val_idx, out);
 }
 
 // Exact match to stan::math::quantile(vec, p) given `val_idx` already sorted by
@@ -559,6 +535,24 @@ struct PartialDiag {
       first_tail = false;
     }
   }
+
+  void merge(const PartialDiag& p) {
+    if (!p.first_rhat && (first_rhat || p.max_rhat > max_rhat)) {
+      max_rhat = p.max_rhat;
+      max_rhat_col = p.max_rhat_col;
+      first_rhat = false;
+    }
+    if (!p.first_bulk && (first_bulk || p.min_ess_bulk < min_ess_bulk)) {
+      min_ess_bulk = p.min_ess_bulk;
+      min_ess_bulk_col = p.min_ess_bulk_col;
+      first_bulk = false;
+    }
+    if (!p.first_tail && (first_tail || p.min_ess_tail < min_ess_tail)) {
+      min_ess_tail = p.min_ess_tail;
+      min_ess_tail_col = p.min_ess_tail_col;
+      first_tail = false;
+    }
+  }
 };
 
 template <typename NameLookup>
@@ -644,26 +638,7 @@ FitDiagnostics diagnose_draws_impl(const DrawSet& d, NameLookup&& name_at,
   // Deterministic reduction in ascending column/slice order so tie-breaking
   // matches the sequential 0..n_cols-1 scan identically.
   PartialDiag merged;
-  for (int64_t t = 0; t < n_threads; ++t) {
-    const PartialDiag& p = partials[(size_t)t];
-    if (!p.first_rhat && (merged.first_rhat || p.max_rhat > merged.max_rhat)) {
-      merged.max_rhat = p.max_rhat;
-      merged.max_rhat_col = p.max_rhat_col;
-      merged.first_rhat = false;
-    }
-    if (!p.first_bulk &&
-        (merged.first_bulk || p.min_ess_bulk < merged.min_ess_bulk)) {
-      merged.min_ess_bulk = p.min_ess_bulk;
-      merged.min_ess_bulk_col = p.min_ess_bulk_col;
-      merged.first_bulk = false;
-    }
-    if (!p.first_tail &&
-        (merged.first_tail || p.min_ess_tail < merged.min_ess_tail)) {
-      merged.min_ess_tail = p.min_ess_tail;
-      merged.min_ess_tail_col = p.min_ess_tail_col;
-      merged.first_tail = false;
-    }
-  }
+  for (int64_t t = 0; t < n_threads; ++t) merged.merge(partials[(size_t)t]);
 
   if (merged.first_rhat) {
     fd.max_rhat = kNaN;
@@ -863,29 +838,19 @@ FitDiagnostics diagnose(const DrawSet& d,
 
   // Worst-over-parameters, skipping NaN (a constant column carries no
   // information about convergence and must not become the reported worst).
-  bool first_rhat = true, first_bulk = true, first_tail = true;
-  for (const auto& s : summary) {
-    if (!std::isnan(s.rhat) && (first_rhat || s.rhat > fd.max_rhat)) {
-      fd.max_rhat = s.rhat;
-      fd.max_rhat_param = s.name;
-      first_rhat = false;
-    }
-    if (!std::isnan(s.ess_bulk) &&
-        (first_bulk || s.ess_bulk < fd.min_ess_bulk)) {
-      fd.min_ess_bulk = s.ess_bulk;
-      fd.min_ess_bulk_param = s.name;
-      first_bulk = false;
-    }
-    if (!std::isnan(s.ess_tail) &&
-        (first_tail || s.ess_tail < fd.min_ess_tail)) {
-      fd.min_ess_tail = s.ess_tail;
-      fd.min_ess_tail_param = s.name;
-      first_tail = false;
-    }
-  }
-  if (first_rhat) fd.max_rhat = kNaN;
-  if (first_bulk) fd.min_ess_bulk = kNaN;
-  if (first_tail) fd.min_ess_tail = kNaN;
+  PartialDiag worst;
+  for (size_t i = 0; i < summary.size(); ++i)
+    worst.consider((int64_t)i, summary[i].rhat, summary[i].ess_bulk,
+                   summary[i].ess_tail);
+  fd.max_rhat = worst.first_rhat ? kNaN : worst.max_rhat;
+  if (!worst.first_rhat)
+    fd.max_rhat_param = summary[(size_t)worst.max_rhat_col].name;
+  fd.min_ess_bulk = worst.first_bulk ? kNaN : worst.min_ess_bulk;
+  if (!worst.first_bulk)
+    fd.min_ess_bulk_param = summary[(size_t)worst.min_ess_bulk_col].name;
+  fd.min_ess_tail = worst.first_tail ? kNaN : worst.min_ess_tail;
+  if (!worst.first_tail)
+    fd.min_ess_tail_param = summary[(size_t)worst.min_ess_tail_col].name;
   return fd;
 }
 
@@ -913,34 +878,44 @@ FitDiagnostics diagnose_draws(const DrawSet& d, const char* const* names,
       stats, max_depth);
 }
 
-std::string format_summary(const std::vector<ParamSummary>& s) {
-  size_t w = 8;
-  for (const auto& r : s) w = std::max(w, r.name.size());
-  const auto pad = [](std::string v, size_t n, bool left) {
+std::string render_summary_table(
+    const std::vector<std::string>& headers,
+    const std::vector<std::vector<std::string>>& rows, bool auto_width) {
+  size_t name_width = 8, width = 11;
+  for (const auto& row : rows) {
+    name_width = std::max(name_width, row[0].size());
+    if (auto_width)
+      for (size_t i = 1; i < row.size(); ++i)
+        width = std::max(width, row[i].size() + 2);
+  }
+  const auto pad = [](const std::string& v, size_t n, bool left) {
     if (v.size() >= n) return v;
     const std::string sp(n - v.size(), ' ');
     return left ? v + sp : sp + v;
   };
-  static constexpr int kNum = 11;
-  std::string out = pad("name", w, true);
-  for (const char* h : {"Mean", "MCSE", "StdDev", "5%", "50%", "95%",
-                        "ESS_bulk", "ESS_tail", "R_hat"})
-    out += pad(h, kNum, false);
+  std::string out = pad("name", name_width, true);
+  for (const auto& h : headers) out += pad(h, width, false);
   out += "\n";
-  for (const auto& r : s) {
-    out += pad(r.name, w, true);
-    out += pad(fmt(r.mean), kNum, false);
-    out += pad(fmt(r.mcse_mean), kNum, false);
-    out += pad(fmt(r.sd), kNum, false);
-    out += pad(fmt(r.q5), kNum, false);
-    out += pad(fmt(r.q50), kNum, false);
-    out += pad(fmt(r.q95), kNum, false);
-    out += pad(fmt(r.ess_bulk, 0), kNum, false);
-    out += pad(fmt(r.ess_tail, 0), kNum, false);
-    out += pad(fmt(r.rhat, 3), kNum, false);
+  for (const auto& row : rows) {
+    out += pad(row[0], name_width, true);
+    for (size_t i = 1; i < row.size(); ++i) out += pad(row[i], width, false);
     out += "\n";
   }
   return out;
+}
+
+std::string format_summary(const std::vector<ParamSummary>& s) {
+  const std::vector<std::string> headers = {"Mean",     "MCSE",     "StdDev",
+                                            "5%",       "50%",      "95%",
+                                            "ESS_bulk", "ESS_tail", "R_hat"};
+  std::vector<std::vector<std::string>> rows;
+  rows.reserve(s.size());
+  for (const auto& r : s) {
+    rows.push_back({r.name, fmt(r.mean), fmt(r.mcse_mean), fmt(r.sd), fmt(r.q5),
+                    fmt(r.q50), fmt(r.q95), fmt(r.ess_bulk, 0),
+                    fmt(r.ess_tail, 0), fmt(r.rhat, 3)});
+  }
+  return render_summary_table(headers, rows, false);
 }
 
 std::string format_summary_with(const std::vector<ParamSummary>& s,
@@ -966,6 +941,7 @@ std::string format_summary_with(const std::vector<ParamSummary>& s,
   }
   headers.insert(headers.end(), {"ESS_bulk", "ESS_tail", "R_hat"});
   std::vector<std::vector<std::string>> rows;
+  rows.reserve(s.size());
   for (const auto& r : s) {
     std::vector<std::string> row = {r.name, number(r.mean, 4),
                                     number(r.mcse_mean, 4), number(r.sd, 4)};
@@ -981,26 +957,7 @@ std::string format_summary_with(const std::vector<ParamSummary>& s,
     row.push_back(number(r.rhat, 3));
     rows.push_back(std::move(row));
   }
-  size_t name_width = 8, width = 11;
-  for (const auto& row : rows) {
-    name_width = std::max(name_width, row[0].size());
-    for (size_t i = 1; i < row.size(); ++i)
-      width = std::max(width, row[i].size() + 2);
-  }
-  const auto pad = [](const std::string& v, size_t n, bool left) {
-    if (v.size() >= n) return v;
-    const std::string sp(n - v.size(), ' ');
-    return left ? v + sp : sp + v;
-  };
-  std::string out = pad("name", name_width, true);
-  for (const auto& h : headers) out += pad(h, width, false);
-  out += "\n";
-  for (const auto& row : rows) {
-    out += pad(row[0], name_width, true);
-    for (size_t i = 1; i < row.size(); ++i) out += pad(row[i], width, false);
-    out += "\n";
-  }
-  return out;
+  return render_summary_table(headers, rows, true);
 }
 
 std::string format_diagnostics(const FitDiagnostics& d) {

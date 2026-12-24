@@ -3,6 +3,7 @@
 // bitwise, plus the rejected-point path and internal-error propagation.
 #include "models.hpp"
 
+#include "test_helpers.hpp"
 #include "../runtime/src/pure_executor_model.hpp"
 #include <stanli/compile.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -51,12 +52,7 @@ static void expect_bit_eq(const std::string& what, double got, double want) {
                 static_cast<unsigned long long>(wb));
   }
 }
-static std::string slurp(const std::string& p) {
-  std::ifstream f(p);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 int main() {
   using namespace stanli;

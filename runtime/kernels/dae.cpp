@@ -161,24 +161,14 @@ class DaeSolve {
   // the exception that a callback raised inside it: Stan Math's callbacks
   // throw through IDAS, ours return -1 and keep the exception.
   void check(int flag, const char* call) {
-    if (error_) {
-      std::exception_ptr e = error_;
-      error_ = nullptr;
-      std::rethrow_exception(e);
-    }
+    cb_err_.rethrow();
     stan::math::idas_check(flag, call);
   }
 
   template <typename Fn>
   static int guarded(void* user, Fn&& fn) {
     auto* self = static_cast<DaeSolve*>(user);
-    try {
-      fn(*self);
-      return 0;
-    } catch (...) {
-      self->error_ = std::current_exception();
-      return -1;
-    }
+    return self->cb_err_.guard([&] { fn(*self); });
   }
 
   // dae_system::idas_res: the residual on doubles.
@@ -247,7 +237,7 @@ class DaeSolve {
   SUNMatrix A_ = nullptr;
   SUNLinearSolver LS_ = nullptr;
   std::vector<double> f_, yy_adj_, yp_adj_, g_;
-  std::exception_ptr error_;
+  CallbackError cb_err_;
 };
 
 // dae_tol_impl's checks, in its order, with its messages.

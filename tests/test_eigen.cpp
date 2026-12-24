@@ -6,6 +6,7 @@
 // both halves of the decomposition and a reader (kEigFromPair) that copies
 // them must give the bytes of two separate solves.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
@@ -436,12 +437,7 @@ void check_shared_pair() {
 
 // ---- the same, through lowering of a Stan model ---------------------------
 
-std::string slurp(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // The calls that read a shared decomposition in a compiled model's log
 // density program, before autodiff.

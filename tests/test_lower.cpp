@@ -3,6 +3,7 @@
 // evaluation order. Plus the unsupported-construct error path and many
 // smaller models that pin values, gradients and errors.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "categorical_check_mir.hpp"
 #include "portable_mir_writer.hpp"
 #include "stdout_capture.hpp"
@@ -147,11 +148,7 @@ static void expect_eq(const std::string& what, double got, double want) {
     std::printf("FAIL %-16s got %.17g want %.17g\n", what.c_str(), got, want);
   }
 }
-static int64_t ulp_key(double d) {
-  int64_t i;
-  std::memcpy(&i, &d, sizeof(i));
-  return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
-}
+using stanli_test::ulp_key;
 // Project parity budget: up to 2 ULP vs references is acceptable. A caller
 // whose reference reassociates -- or, for matrix_exp's block-exponential
 // identity, runs a different algorithm than the nested-tape replay it
@@ -188,12 +185,7 @@ static void expect_true_lp(std::string what, double got, double want,
               name.c_str(), (long long)d, (long long)max_ulp);
   expect_ulp(what, got, want, max_ulp);
 }
-static std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // One write_array row in column order from the compiled program. Empty when
 // the model has no complete write_array.

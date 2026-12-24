@@ -6,6 +6,7 @@
 // constructing many models at once, from several threads, gives each caller
 // what it would have got alone.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "lowering_digest.hpp"
 #include "../runtime/src/lower_work.hpp"
 #include "../runtime/src/lower_worker.hpp"
@@ -95,12 +96,7 @@ void expect_same(const std::string& what, const std::string& got,
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 struct EnvGuard {
   std::string name;

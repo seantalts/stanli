@@ -4,6 +4,7 @@
 // pieces are tested one by one in test_laplace.cpp.
 #include "build_expectations.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/capi.h>
 
 #include <algorithm>
@@ -26,12 +27,7 @@ void expect_true(const std::string& what, bool ok) {
   std::printf("FAIL %s\n", what.c_str());
 }
 
-std::string slurp(const char* path) {
-  std::ifstream f(path);
-  std::ostringstream out;
-  out << f.rdbuf();
-  return out.str();
-}
+using stanli_test::slurp;
 
 stanli_model* from_stan(const std::string& code, const std::string& data) {
   char err[8192]{};

@@ -13,6 +13,7 @@
 // return exactly -1 with a message, never a plausible number for flags it
 // did not implement.
 #include "../runtime/ext/bridgestan.h"
+#include "test_helpers.hpp"
 #include "categorical_check_mir.hpp"
 
 #include "../runtime/src/build_id.hpp"
@@ -70,12 +71,7 @@ void expect_bitwise(const std::string& what, double got, double want) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // Every unsupported entry has the same contract: exactly -1, a non-null
 // message, and the message frees cleanly. `mentions` pins WHICH refusal it

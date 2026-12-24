@@ -5,18 +5,9 @@ real multi_normal_prec_lpdf(vector y, vector mu, matrix Sigma) {
     reject("multi_normal_prec_lpdf: Precision matrix rows is ", rows(Sigma),
            ", but must be positive!");
   int K = rows(y);
-  if (K != rows(mu))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and rows of covariance parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and columns of covariance parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "size of location parameter", rows(mu));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "rows of covariance parameter", rows(Sigma));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "columns of covariance parameter", cols(Sigma));
   check_finite_vector("multi_normal_prec_lpdf", "Location parameter", mu);
   check_not_nan_vector("multi_normal_prec_lpdf", "Random variable", y);
   check_symmetric("multi_normal_prec_lpdf", "Precision matrix", Sigma);
@@ -38,18 +29,9 @@ real multi_normal_prec_lpdf(array[] vector y, vector mu, matrix Sigma) {
   int N = size(y);
   if (N == 0) return 0;
   int K = rows(y[1]);
-  if (K != rows(mu))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and rows of covariance parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and columns of covariance parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "size of location parameter", rows(mu));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "rows of covariance parameter", rows(Sigma));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "columns of covariance parameter", cols(Sigma));
   check_finite_vector("multi_normal_prec_lpdf", "Location parameter", mu);
   for (i in 1:N)
     check_not_nan_vector("multi_normal_prec_lpdf", "Random variable", y[i]);
@@ -74,18 +56,9 @@ real multi_normal_prec_lpdf(vector y, array[] vector mu, matrix Sigma) {
   int N = size(mu);
   if (N == 0) return 0;
   int K = rows(y);
-  if (K != rows(mu[1]))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and rows of covariance parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and columns of covariance parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "size of location parameter", rows(mu[1]));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "rows of covariance parameter", rows(Sigma));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "columns of covariance parameter", cols(Sigma));
   for (i in 1:N) {
     check_finite_vector("multi_normal_prec_lpdf", "Location parameter", mu[i]);
     if (i == 1)
@@ -114,18 +87,9 @@ real multi_normal_prec_lpdf(array[] vector y, array[] vector mu, matrix Sigma) {
   if (ny == 0 || nm == 0) return 0;
   check_consistent_sizes_mvt("multi_normal_prec_lpdf", "y", ny, "mu", nm);
   int K = rows(y[1]);
-  if (K != rows(mu[1]))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and rows of covariance parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_normal_prec_lpdf: Size of random variable (", K,
-                ") and columns of covariance parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "size of location parameter", rows(mu[1]));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "rows of covariance parameter", rows(Sigma));
+  check_size_match("multi_normal_prec_lpdf", "Size of random variable", K, "columns of covariance parameter", cols(Sigma));
   for (i in 1:ny) {
     check_finite_vector("multi_normal_prec_lpdf", "Location parameter", mu[i]);
     check_not_nan_vector("multi_normal_prec_lpdf", "Random variable", y[i]);

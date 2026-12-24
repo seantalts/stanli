@@ -25,13 +25,6 @@ void blg_check_nonneg_int(string fn, string arg, int x) {
     reject(fn, ": ", arg, " is ", x, ", but must be nonnegative!");
 }
 
-void blg_check_nonneg_arr(string fn, string arg, array[] int xs) {
-  for (i in 1:size(xs)) {
-    if (!(xs[i] >= 0))
-      reject(fn, ": ", arg, "[", i, "] is ", xs[i],
-             ", but must be nonnegative!");
-  }
-}
 
 void blg_check_bounded_ss(string fn, string arg, int n, int N) {
   if (!(n >= 0 && n <= N))
@@ -111,7 +104,7 @@ real binomial_logit_glm_lpmf(int n, array[] int N, matrix x, real alpha,
   blg_check_size("binomial_logit_glm_lpmf", "Weight vector", rows(beta),
                  cols(x));
   blg_check_bounded_sa("binomial_logit_glm_lpmf", "Successes variable", n, N);
-  blg_check_nonneg_arr("binomial_logit_glm_lpmf", "Population size parameter",
+  check_nonnegative_int_array("binomial_logit_glm_lpmf", "Population size parameter",
                        N);
   vector[rows(x)] theta = x * beta + alpha;
   return binomial_logit_lupmf(n | N, theta);
@@ -147,7 +140,7 @@ real binomial_logit_glm_lpmf(array[] int n, array[] int N, row_vector x,
   blg_check_size("binomial_logit_glm_lpmf", "Weight vector", rows(beta),
                  cols(x));
   blg_check_bounded_aa("binomial_logit_glm_lpmf", "Successes variable", n, N);
-  blg_check_nonneg_arr("binomial_logit_glm_lpmf", "Population size parameter",
+  check_nonnegative_int_array("binomial_logit_glm_lpmf", "Population size parameter",
                        N);
   real t0 = (x * beta) + alpha;
   if (is_inf(t0) || is_nan(t0)) {
@@ -176,7 +169,7 @@ real binomial_logit_glm_lpmf(array[] int n, array[] int N, row_vector x,
   blg_check_size("binomial_logit_glm_lpmf", "Vector of intercepts",
                  rows(alpha), K);
   blg_check_bounded_aa("binomial_logit_glm_lpmf", "Successes variable", n, N);
-  blg_check_nonneg_arr("binomial_logit_glm_lpmf", "Population size parameter",
+  check_nonnegative_int_array("binomial_logit_glm_lpmf", "Population size parameter",
                        N);
   real xb = x * beta;
   vector[rows(alpha)] theta = xb + alpha;
@@ -198,7 +191,7 @@ real binomial_logit_glm_lpmf(array[] int n, array[] int N, matrix x, real alpha,
   blg_check_size("binomial_logit_glm_lpmf", "Weight vector", rows(beta),
                  cols(x));
   blg_check_bounded_aa("binomial_logit_glm_lpmf", "Successes variable", n, N);
-  blg_check_nonneg_arr("binomial_logit_glm_lpmf", "Population size parameter",
+  check_nonnegative_int_array("binomial_logit_glm_lpmf", "Population size parameter",
                        N);
   vector[rows(x)] theta = x * beta + alpha;
   return binomial_logit_lupmf(n | N, theta);
@@ -221,7 +214,7 @@ real binomial_logit_glm_lpmf(array[] int n, array[] int N, matrix x,
   blg_check_size("binomial_logit_glm_lpmf", "Vector of intercepts",
                  rows(alpha), K);
   blg_check_bounded_aa("binomial_logit_glm_lpmf", "Successes variable", n, N);
-  blg_check_nonneg_arr("binomial_logit_glm_lpmf", "Population size parameter",
+  check_nonnegative_int_array("binomial_logit_glm_lpmf", "Population size parameter",
                        N);
   vector[rows(x)] theta = x * beta + alpha;
   return binomial_logit_lupmf(n | N, theta);

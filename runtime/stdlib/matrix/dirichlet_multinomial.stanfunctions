@@ -1,10 +1,7 @@
 // dirichlet_multinomial_lpmf(ns | alpha), after Stan Math's
 // prim/prob/dirichlet_multinomial_lpmf.hpp.
 real dirichlet_multinomial_lpmf(array[] int ns, vector alpha) {
-  if (size(ns) != rows(alpha))
-    fatal_error("dirichlet_multinomial_lpmf: Size of number of trials variable (",
-                size(ns), ") and rows of prior size parameter (", rows(alpha),
-                ") must match in size");
+  check_size_match("dirichlet_multinomial_lpmf", "Size of number of trials variable", size(ns), "rows of prior size parameter", rows(alpha));
   check_nonnegative_int_array("dirichlet_multinomial_lpmf",
                               "Number of trials variable", ns);
   check_positive_finite_vector("dirichlet_multinomial_lpmf",

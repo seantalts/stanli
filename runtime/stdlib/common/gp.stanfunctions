@@ -66,26 +66,20 @@ void check_positive_finite_gp_array(string fn, string arg, array[] real x) {
   }
 }
 
-void check_size_match_gp(string fn, string n1, int s1, string n2, int s2) {
-  if (s1 != s2)
-    fatal_error(fn, ": ", n1, " (", s1, ") and ", n2, " (", s2,
-                ") must match in size");
-}
-
 void check_gp_row_sizes_cross(string fn, array[] vector x1,
                               array[] vector x2) {
   int d = rows(x1[1]);
   for (i in 1:size(x1))
-    check_size_match_gp(fn, "x1's row", d, "x1's other row", rows(x1[i]));
+    check_size_match(fn, "x1's row", d, "x1's other row", rows(x1[i]));
   for (i in 1:size(x2))
-    check_size_match_gp(fn, "x1's row", d, "x2's other row", rows(x2[i]));
+    check_size_match(fn, "x1's row", d, "x2's other row", rows(x2[i]));
 }
 
 void check_gp_row_sizes_ard(string fn, string row_name, array[] vector x,
                             int l_size) {
   for (i in 1:size(x))
-    check_size_match_gp(fn, row_name, rows(x[i]), "number of length scales",
-                        l_size);
+    check_size_match(fn, row_name, rows(x[i]), "number of length scales",
+                     l_size);
 }
 
 int gp_any_inf_vec(array[] vector x) {

@@ -50,10 +50,9 @@ real ordered_probit_lpmf(array[] int y, vector lambda, array[] vector c) {
                 "non-zero size");
   check_consistent_sizes_mvt("ordered_probit", "Integers", size(y),
                              "Locations", N);
-  if (C > 1 && N != C)
-    fatal_error("ordered_probit: Length of location variables  (", N,
-                ") and Number of cutpoint vectors  (", C,
-                ") must match in size");
+  if (C > 1)
+    check_size_match("ordered_probit", "Length of location variables ", N,
+                     "Number of cutpoint vectors ", C);
   ordered_probit_check_cuts(y, c);
   check_finite_vector("ordered_probit", "Location parameter", lambda);
   real lp = 0;
@@ -70,8 +69,8 @@ real ordered_probit_lpmf(array[] int y, real lambda, array[] vector c) {
     fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
                 "non-zero size");
   if (C > 1)
-    fatal_error("ordered_probit: Length of location variables  (1) and ",
-                "Number of cutpoint vectors  (", C, ") must match in size");
+    check_size_match("ordered_probit", "Length of location variables ", 1,
+                     "Number of cutpoint vectors ", C);
   ordered_probit_check_cuts(y, c);
   check_finite("ordered_probit", "Location parameter", lambda);
   if (size(y) == 0) return 0;

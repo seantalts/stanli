@@ -1,4 +1,5 @@
 #include <stanli/execution_report.hpp>
+#include "test_helpers.hpp"
 #include <stanli/algebra.hpp>
 #include <stanli/callback.hpp>
 #include <stanli/compile.hpp>
@@ -30,12 +31,7 @@ void check(bool ok, const char* msg) {
     std::printf("FAIL %s\n", msg);
   }
 }
-std::string slurp(const char* name) {
-  std::ifstream f(name);
-  std::ostringstream s;
-  s << f.rdbuf();
-  return s.str();
-}
+using stanli_test::slurp;
 stanli_rapidjson::Document parse(const std::string& text) {
   stanli_rapidjson::Document d;
   d.Parse(text.c_str());

@@ -3,15 +3,9 @@
 // lognormal_lpdf<propto>, which keeps its -log(sqrt(2 pi)) whenever any of
 // its arguments is autodiff, even under propto.
 real lkj_cov_lpdf(matrix y, vector mu, vector sigma, real eta) {
-  if (rows(mu) != rows(sigma))
-    fatal_error("lkj_cov_lpdf: Rows of location parameter (", rows(mu),
-                ") and columns of scale parameter (", rows(sigma),
-                ") must match in size");
+  check_size_match("lkj_cov_lpdf", "Rows of location parameter", rows(mu), "columns of scale parameter", rows(sigma));
   check_square("lkj_cov_lpdf", "random variable", y);
-  if (rows(y) != rows(mu))
-    fatal_error("lkj_cov_lpdf: Rows of random variable (", rows(y),
-                ") and rows of location parameter (", rows(mu),
-                ") must match in size");
+  check_size_match("lkj_cov_lpdf", "Rows of random variable", rows(y), "rows of location parameter", rows(mu));
   check_positive("lkj_cov_lpdf", "Shape parameter", eta);
   check_finite_vector("lkj_cov_lpdf", "Location parameter", mu);
   check_finite_vector("lkj_cov_lpdf", "Scale parameter", sigma);

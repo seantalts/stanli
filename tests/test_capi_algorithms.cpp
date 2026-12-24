@@ -13,6 +13,7 @@
 // each is stated where it is used.
 #include "build_expectations.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/capi.h>
 
 #include <chrono>
@@ -46,12 +47,7 @@ void expect_near(const std::string& what, double got, double want, double tol) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 stanli_model* load(const std::string& stem) {
   const std::string mir = slurp("tests/fixtures/" + stem + ".mir");

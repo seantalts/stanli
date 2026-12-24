@@ -5565,6 +5565,28 @@ AdResult ReverseAd::run() {
   for (OpId oi : m_.region(src.body).ops) plan_rev(oi);
 
   // Joint FwdBwd: one function containing both forward and reverse sweeps.
+  auto mark_chunk_reduce = [&](uint32_t ad_fn, uint32_t bwd_fn) {
+    for (const auto& [src_oi, ad_oi] : for_pairs_) {
+      const Op sop = m_.op(src_oi);
+      const Op aop = m_.op(ad_oi);
+      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+          sop.n_out == 0 && (aop.law & kForBlock) &&
+          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+          block_simd_eligible(m_, m_.functions[ad_fn], aop.first_region)) {
+        m_.or_op_law(src_oi, kForChunkReduce);
+        m_.or_op_law(ad_oi, kForChunkReduce);
+      }
+    }
+    for (OpId oi : bwd_chunk_candidates_) {
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock) &&
+          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[bwd_fn], op.first_region))
+        m_.or_op_law(oi, kForChunkReduce);
+    }
+  };
   AdResult res;
   if (opt_.joint) {
     if (opt_.multi_sweep)
@@ -5600,30 +5622,7 @@ AdResult ReverseAd::run() {
     optimize_seq_insert_lse(m_, fn_idx_);
     optimize_seq_insert_lse(m_, res.fwdbwd_fn);
     layout_values(m_);
-    for (const auto& [src_oi, ad_oi] : for_pairs_) {
-      const Op sop = m_.op(src_oi);
-      const Op aop = m_.op(ad_oi);
-      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-          sop.n_out == 0 && (aop.law & kForBlock) &&
-          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-          block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
-                              aop.first_region)) {
-        m_.or_op_law(src_oi, kForChunkReduce);
-        m_.or_op_law(ad_oi, kForChunkReduce);
-      }
-    }
-    auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
-      for (OpId oi : cands) {
-        const Op op = m_.op(oi);
-        if (op.kind == OpKind::For && (op.law & kForBlock) &&
-            !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-            block_simd_eligible(m_, m_.functions[fn], op.first_region))
-          m_.or_op_law(oi, kForChunkReduce);
-      }
-    };
-    mark_one(res.fwdbwd_fn, bwd_chunk_candidates_);
+    mark_chunk_reduce(res.fwdbwd_fn, res.fwdbwd_fn);
     return res;
   }
 
@@ -5670,29 +5669,7 @@ AdResult ReverseAd::run() {
     fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
-  for (const auto& [src_oi, ad_oi] : for_pairs_) {
-    const Op sop = m_.op(src_oi);
-    const Op aop = m_.op(ad_oi);
-    if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-        (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-        sop.n_out == 0 && (aop.law & kForBlock) &&
-        !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-        block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-        block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
-      m_.or_op_law(src_oi, kForChunkReduce);
-      m_.or_op_law(ad_oi, kForChunkReduce);
-    }
-  }
-  auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
-    for (OpId oi : cands) {
-      const Op op = m_.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForBlock) &&
-          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn], op.first_region))
-        m_.or_op_law(oi, kForChunkReduce);
-    }
-  };
-  mark_one(res.bwd_fn, bwd_chunk_candidates_);
+  mark_chunk_reduce(res.fwd_fn, res.bwd_fn);
   return res;
 }
 

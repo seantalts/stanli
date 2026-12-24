@@ -3,6 +3,7 @@
 // order, constrained serialization order, and unconstrained naming separate
 // across OpList, compiled/direct-interpreted write_array, and BridgeStan.
 #include "portable_mir_writer.hpp"
+#include "test_helpers.hpp"
 #include "structured_array_oracles.hpp"
 
 #include "../runtime/ext/bridgestan.h"
@@ -28,12 +29,7 @@ namespace oracle = structured_array_oracle;
 
 int failures = 0;
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream out;
-  out << f.rdbuf();
-  return out.str();
-}
+using stanli_test::slurp;
 
 std::string data_json(int B) { return "{\"B\":" + std::to_string(B) + "}"; }
 

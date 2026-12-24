@@ -5,6 +5,7 @@
 // many models are built at once from several threads.
 #include "env_helpers.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/capi.h>
 
 #include <algorithm>
@@ -41,11 +42,8 @@ void expect_same(const std::string& what, const std::string& got,
               got.c_str(), want.c_str());
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
+inline std::string slurp(const std::string& path) {
+  return stanli_test::slurp_optional(path);
 }
 
 struct EnvGuard {

@@ -14,6 +14,7 @@
 // largest gradient entry. Rejections must carry the same message as the
 // unfused op.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/block_math_prim.hpp>
@@ -1491,12 +1492,7 @@ int count_opcode(const ir::Module& m, uint16_t opcode) {
   return n;
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 void check_rating_scale_models() {
   for (const char* name :

@@ -2,6 +2,7 @@
 // matrix slices, and lexical UDF shadowing must not depend on a slot's length
 // or on global name tables.
 #include <stanli/compile.hpp>
+#include "test_helpers.hpp"
 #include "env_helpers.hpp"
 #include "oplist.hpp"
 #include <stanli/mir.hpp>
@@ -28,12 +29,7 @@ namespace {
 
 int failures = 0;
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream out;
-  out << f.rdbuf();
-  return out.str();
-}
+using stanli_test::slurp;
 
 void check(bool ok, const std::string& what) {
   if (!ok) {
@@ -49,11 +45,7 @@ void eq(const std::string& what, double got, double want) {
   }
 }
 
-int64_t ulp_key(double d) {
-  int64_t i;
-  std::memcpy(&i, &d, sizeof(i));
-  return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
-}
+using stanli_test::ulp_key;
 // Project parity budget: up to 2 ULP vs references is acceptable.
 void eq_ulp(const std::string& what, double got, double want) {
   const int64_t d = std::llabs(ulp_key(got) - ulp_key(want));

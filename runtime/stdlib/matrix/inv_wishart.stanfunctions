@@ -3,10 +3,7 @@
 // LDLT_factor; a Cholesky factor of each one's symmetric part gives the same
 // values and derivatives.
 real inv_wishart_lpdf(matrix W, real nu, matrix S) {
-  if (rows(W) != rows(S))
-    fatal_error("inv_wishart_lpdf: Rows of random variable (", rows(W),
-                ") and columns of scale parameter (", rows(S),
-                ") must match in size");
+  check_size_match("inv_wishart_lpdf", "Rows of random variable", rows(W), "columns of scale parameter", rows(S));
   check_square("inv_wishart_lpdf", "random variable", W);
   check_square("inv_wishart_lpdf", "scale parameter", S);
   int k = rows(S);

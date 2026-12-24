@@ -82,6 +82,8 @@ PATH_LIMIT = 100
 EXCLUDED_SOURCES = {
     "runtime/src/stanc_embed_c.cpp":
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
+    "runtime/src/tbb_stub.cpp":
+        "stub for TBB symbols in standalone builds; R links RcppParallel",
     "libs/veclift/src/emit_wasm.cpp":
         "the WebAssembly back end, which only an Emscripten build calls",
     "libs/veclift/src/interp.cpp":
