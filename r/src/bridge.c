@@ -142,7 +142,6 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(string_free)                         \
   REQUIRED(capture_messages)                    \
   REQUIRED(take_messages)                       \
-  REQUIRED(exact_lp)                            \
   REQUIRED(thread_safe)                         \
   REQUIRED(resume_size)                         \
   REQUIRED(build_id)                            \
@@ -176,6 +175,7 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(sample_opts_check)                   \
   REQUIRED(sample_multi_metric)                 \
   OPTIONAL(sample_walnuts_stats_init)           \
+  OPTIONAL(sample_walnuts_values_with_poll)     \
   OPTIONAL(pathfinder_init_opts_init)           \
   OPTIONAL(pathfinder_init_opts_check)          \
   REQUIRED(pathfinder_inits_with_poll)          \
@@ -189,7 +189,6 @@ static int g_mode = RUNTIME_NONE;
   REQUIRED(n_output_columns)                    \
   REQUIRED(wa_seed_chain)                       \
   REQUIRED(wa_row)                              \
-  REQUIRED(warnings)                            \
   REQUIRED(transformed_data_rng)                \
   REQUIRED(mir_has_transformed_data_rng)        \
   REQUIRED(optimize_opts_init)                  \
@@ -736,10 +735,6 @@ SEXP stanli_r_parameter_declarations(SEXP mir) {
   return declarations(mir, p_parameter_declarations_new);
 }
 
-SEXP stanli_r_exact_lp(void) {
-  require_loaded();
-  return ScalarLogical(p_exact_lp());
-}
 SEXP stanli_r_thread_safe(void) {
   require_loaded();
   return ScalarLogical(p_thread_safe());
@@ -801,12 +796,6 @@ SEXP stanli_r_model_bridgestan_data(SEXP m, SEXP data, SEXP mir, SEXP name,
 SEXP stanli_r_n_unconstrained(SEXP m) {
   require_loaded();
   return ScalarInteger((int)p_n_unconstrained(model_ptr(m)));
-}
-
-SEXP stanli_r_warnings(SEXP m) {
-  require_loaded();
-  const char* s = p_warnings(model_ptr(m));
-  return mkString(s ? s : "");
 }
 
 /* Read-only validity check for handles serialized through saveRDS(). */
@@ -1205,27 +1194,6 @@ SEXP stanli_r_model_whiten(SEXP m, SEXP q_hat, SEXP perm, SEXP col_ptr,
   R_RegisterCFinalizerEx(ext, model_finalizer, TRUE);
   UNPROTECT(1);
   return ext;
-}
-
-/* list(name = character, size = integer): the blocks of the unconstrained
- * vector in order, empty for a whitened model. */
-SEXP stanli_r_param_blocks(SEXP m) {
-  require_whiten();
-  const stanli_model* mm = model_ptr(m);
-  const int64_t n = p_n_param_blocks(mm);
-  SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
-  SEXP sizes = PROTECT(allocVector(INTSXP, (R_xlen_t)n));
-  for (int64_t i = 0; i < n; ++i) {
-    SET_STRING_ELT(names, (R_xlen_t)i,
-                   mkCharCE(p_param_block_name(mm, i), CE_UTF8));
-    INTEGER(sizes)[i] = (int)p_param_block_size(mm, i);
-  }
-  const char* fields[] = {"name", "size", ""};
-  SEXP out = PROTECT(mkNamed(VECSXP, fields));
-  SET_VECTOR_ELT(out, 0, names);
-  SET_VECTOR_ELT(out, 1, sizes);
-  UNPROTECT(3);
-  return out;
 }
 
 /* list(name = character, annotations = list of character) for the declared
@@ -2331,26 +2299,37 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   return out;
 }
 
+static double walnuts_wall_seconds(void) {
+#ifdef _WIN32
+  return (double)GetTickCount64() / 1000.0;
+#else
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
+}
+
 typedef struct {
-  int chain;
-  int warmup;
-  int samples;
-  int refresh;
+  int32_t chain;
+  int32_t warmup;
+  int32_t samples;
+  int32_t refresh;
   int interrupted;
+  int can_poll;
   clock_t polled;
 } walnuts_run;
 
-/* The draw callback returns nothing, so an interrupt cannot stop the chain.
- * It is noted here, progress stops, and the chain runs to its end. */
 static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
   walnuts_run* run = (walnuts_run*)user;
-  if (run->interrupted) return;
-  const clock_t now = clock();
-  if (now - run->polled >= CLOCKS_PER_SEC / 10) {
-    run->polled = now;
-    if (poll_stop()) {
-      run->interrupted = 1;
-      return;
+  if (!run->can_poll) {
+    if (run->interrupted) return;
+    const clock_t now = clock();
+    if (now - run->polled >= CLOCKS_PER_SEC / 10) {
+      run->polled = now;
+      if (poll_stop()) {
+        run->interrupted = 1;
+        return;
+      }
     }
   }
   if (run->refresh <= 0) return;
@@ -2365,81 +2344,138 @@ static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
                   &max_depth);
 }
 
-/* One WALNUTS chain. optlist: seed, warmup, samples, max_error, refresh,
- * chain_id, init_radius. `init` is empty for a random start. */
-SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP init) {
+/* Multi-chain WALNUTS with C-side 3D draw assembly and cooperative mid-chain
+ * polling when supported by the loaded runtime.
+ * optlist: seed, chains, warmup, samples, max_error, refresh, chain_id,
+ * init_radius. `inits` is empty for random starts, or chains * n doubles. */
+SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   require_loaded();
   poll_reset();
-  if (p_sample_walnuts_stats_init == NULL)
+  if (p_sample_walnuts_values_with_poll == NULL &&
+      p_sample_walnuts_stats_init == NULL)
     error(
         "this stanli runtime cannot run WALNUTS from R. " OLDER_RUNTIME_ADVICE);
   stanli_model* mm = model_ptr(m);
-  static const char* const keys[] = {"seed",       "warmup",  "samples",
-                                     "max_error",  "refresh", "chain_id",
-                                     "init_radius"};
+  static const char* const keys[] = {"seed",     "chains",     "warmup",
+                                     "samples",  "max_error",  "refresh",
+                                     "chain_id", "init_radius"};
   SEXP fields = PROTECT(
       extract_named_options(optlist, "stanli_r_walnuts", keys,
                             (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   const uint32_t seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
+  const int32_t nchain = asInteger(VECTOR_ELT(fields, 1));
   walnuts_run run;
-  run.warmup = asInteger(VECTOR_ELT(fields, 1));
-  run.samples = asInteger(VECTOR_ELT(fields, 2));
-  const double max_error = asReal(VECTOR_ELT(fields, 3));
-  run.refresh = asInteger(VECTOR_ELT(fields, 4));
-  run.chain = asInteger(VECTOR_ELT(fields, 5));
-  const double init_radius = asReal(VECTOR_ELT(fields, 6));
+  run.warmup = asInteger(VECTOR_ELT(fields, 2));
+  run.samples = asInteger(VECTOR_ELT(fields, 3));
+  const double max_error = asReal(VECTOR_ELT(fields, 4));
+  run.refresh = asInteger(VECTOR_ELT(fields, 5));
+  const int32_t first_chain = asInteger(VECTOR_ELT(fields, 6));
+  const double init_radius = asReal(VECTOR_ELT(fields, 7));
   UNPROTECT(1);
-  run.interrupted = 0;
-  run.polled = clock();
-  if (run.warmup < 0 || run.samples < 1)
-    error("warmup must be nonnegative and samples positive");
+  if (nchain < 1 || run.warmup < 0 || run.samples < 1)
+    error("chains and samples must be positive and warmup nonnegative");
 
   const int64_t n = p_n_unconstrained(mm);
-  if (XLENGTH(init) != 0 && XLENGTH(init) != n)
-    error("init must hold %lld values", (long long)n);
+  const int has_inits = XLENGTH(inits) > 0;
+  if (has_inits && XLENGTH(inits) != (R_xlen_t)nchain * (R_xlen_t)n)
+    error("inits must hold %lld values", (long long)nchain * (long long)n);
   const int64_t width = p_n_output_columns(mm);
+  int64_t n_keep = width;
+  const int* col_idx = parse_keep_cols(keep_cols, width, &n_keep);
   const int wa = p_wa_n_columns(mm) > 0;
   const int ncols = p_n_sampler_columns();
-  const size_t raw_len = checked_draw_count(1, run.samples, n, "walnuts raw");
-  const size_t vals_len =
-      checked_draw_count(1, run.samples, width, "walnuts draws");
-  const size_t stats_len =
-      checked_draw_count(1, run.samples, ncols, "walnuts stats");
-  SEXP raw = PROTECT(allocVector(REALSXP, (R_xlen_t)raw_len));
-  SEXP vals = PROTECT(allocVector(REALSXP, (R_xlen_t)vals_len));
-  SEXP stats = PROTECT(allocVector(REALSXP, (R_xlen_t)stats_len));
-  char err[4096];
-  err[0] = '\0';
-  const int rc = p_sample_walnuts_stats_init(
-      mm, seed, run.chain, run.warmup, run.samples, max_error, init_radius,
-      XLENGTH(init) > 0 ? REAL(init) : NULL, REAL(raw), REAL(stats),
-      walnuts_progress, &run, err, sizeof err);
-  flush_messages();
-  if (rc != 0) {
-    UNPROTECT(3);
-    error("WALNUTS failed: %s", err[0] ? err : "(no message)");
+  int lp_col = -1, step_col = -1;
+  for (int c = 0; c < ncols; ++c) {
+    const char* name = p_sampler_column_name(c);
+    if (strcmp(name, "lp__") == 0) lp_col = c;
+    if (strcmp(name, "stepsize__") == 0) step_col = c;
   }
-  if (run.interrupted) {
-    UNPROTECT(3);
-    return interrupted_result();
-  }
+  if (lp_col < 0 || step_col < 0)
+    error("runtime does not report lp__ and stepsize__ sampler columns");
 
-  if (wa) p_wa_seed_chain(mm, seed, (uint32_t)run.chain);
-  for (int64_t s = 0; s < run.samples; ++s) {
-    const double* q = REAL(raw) + s * n;
-    double* row = REAL(vals) + s * width;
-    const int bad = wa ? p_wa_row(mm, q, row) : p_constrain(mm, q, row);
-    if (bad != 0) {
+  const size_t raw_len =
+      checked_draw_count(nchain, run.samples, n, "walnuts raw");
+  const size_t vals_len =
+      checked_draw_count(nchain, run.samples, width, "walnuts draws");
+  const size_t chain_stats_len =
+      checked_draw_count(1, run.samples, ncols, "walnuts stats");
+  double* raw_buf = (double*)R_alloc(raw_len > 0 ? raw_len : 1, sizeof(double));
+  double* vals_buf =
+      (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
+  double* chain_stats = (double*)R_alloc(
+      chain_stats_len > 0 ? chain_stats_len : 1, sizeof(double));
+
+  SEXP sampler =
+      PROTECT(alloc3DArray(REALSXP, (int)run.samples, (int)nchain, 2));
+  double* samp_out = REAL(sampler);
+  const R_xlen_t plane = (R_xlen_t)run.samples * (R_xlen_t)nchain;
+  SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
+  const int use_poll = p_sample_walnuts_values_with_poll != NULL;
+
+  for (int32_t ch = 0; ch < nchain; ++ch) {
+    run.chain = first_chain + ch;
+    run.interrupted = 0;
+    run.can_poll = use_poll;
+    run.polled = clock();
+    const double* init_ch =
+        has_inits ? REAL(inits) + (size_t)ch * (size_t)n : NULL;
+    double* raw_ch = raw_buf + (size_t)ch * (size_t)run.samples * (size_t)n;
+    double* vals_ch =
+        vals_buf + (size_t)ch * (size_t)run.samples * (size_t)width;
+    char err[4096];
+    err[0] = '\0';
+    const double t0 = walnuts_wall_seconds();
+    int rc = 0;
+    if (use_poll) {
+      rc = p_sample_walnuts_values_with_poll(
+          mm, seed, run.chain, run.warmup, run.samples, max_error, init_radius,
+          init_ch, raw_ch, chain_stats, vals_ch, walnuts_progress, &run,
+          sample_poll, NULL, &run.interrupted, err, sizeof err);
+    } else {
+      rc = p_sample_walnuts_stats_init(mm, seed, run.chain, run.warmup,
+                                       run.samples, max_error, init_radius,
+                                       init_ch, raw_ch, chain_stats,
+                                       walnuts_progress, &run, err, sizeof err);
+    }
+    REAL(seconds)[ch] = walnuts_wall_seconds() - t0;
+    flush_messages();
+    if (rc != 0) {
+      UNPROTECT(2);
+      error("WALNUTS failed: %s", err[0] ? err : "(no message)");
+    }
+    if (run.interrupted) {
+      UNPROTECT(2);
+      return interrupted_result();
+    }
+    if (!use_poll) {
+      if (wa) p_wa_seed_chain(mm, seed, (uint32_t)run.chain);
+      for (int64_t s = 0; s < run.samples; ++s) {
+        const double* q = raw_ch + s * n;
+        double* row = vals_ch + s * width;
+        const int bad = wa ? p_wa_row(mm, q, row) : p_constrain(mm, q, row);
+        if (bad != 0) {
+          flush_messages();
+          UNPROTECT(2);
+          error("write_array failed on draw %lld", (long long)(s + 1));
+        }
+      }
       flush_messages();
-      UNPROTECT(3);
-      error("write_array failed on draw %lld", (long long)(s + 1));
+    }
+    const R_xlen_t col_off = (R_xlen_t)ch * (R_xlen_t)run.samples;
+    for (int64_t s = 0; s < run.samples; ++s) {
+      samp_out[col_off + s] = chain_stats[s * ncols + lp_col];
+      samp_out[plane + col_off + s] = chain_stats[s * ncols + step_col];
     }
   }
-  flush_messages();
-  SEXP values[3] = {vals, raw, stats};
-  const char* names[] = {"values", "unconstrained", "stats"};
-  SEXP out = named_list(3, names, values);
-  UNPROTECT(3);
+
+  SEXP draws = PROTECT(transpose_draws_3d_buf(vals_buf, nchain, run.samples,
+                                              width, col_idx, n_keep));
+  SEXP raw =
+      PROTECT(transpose_draws_3d_buf(raw_buf, nchain, run.samples, n, NULL, n));
+  SEXP values[4] = {draws, sampler, raw, seconds};
+  const char* names[] = {"draws", "sampler", "unconstrained", "seconds"};
+  SEXP out = named_list(4, names, values);
+  UNPROTECT(4);
   return out;
 }
 

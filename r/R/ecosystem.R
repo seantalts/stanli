@@ -1,30 +1,10 @@
-# Optional-package S3 methods are registered by .onLoad, without importing
-# (or eagerly loading) the plotting and workflow packages.
-register_ecosystem_methods <- function() {
-  methods <- list(
-    bayesplot = c("nuts_params", "log_posterior", "rhat", "neff_ratio"),
-    loo = c("loo", "loo_compare"),
-    tidybayes = "tidy_draws",
-    bridgesampling = "bridge_sampler",
-    shinystan = "launch_shinystan"
-  )
-  for (package in names(methods)) {
-    local({
-      pkg <- package
-      generics <- methods[[pkg]]
-      register <- function(...) {
-        for (generic in generics)
-          registerS3method(generic, "stanli_fit",
-                           get(paste0(generic, ".stanli_fit"),
-                               envir = asNamespace("stanli")),
-                           envir = asNamespace(pkg))
-      }
-      if (pkg %in% loadedNamespaces()) register()
-      setHook(packageEvent(pkg, "onLoad"), register)
-    })
-  }
+# Optional-package S3 methods are registered declaratively in NAMESPACE via
+# @exportS3Method. Only the S4 generic shinystan::as.shinystan() needs an
+# .onLoad hook, because R's NAMESPACE cannot express S4 methods on an S3 class.
+register_shinystan_hook <- function() {
   if ("shinystan" %in% loadedNamespaces()) register_shinystan_method()
-  setHook(packageEvent("shinystan", "onLoad"), function(...) register_shinystan_method())
+  setHook(packageEvent("shinystan", "onLoad"),
+          function(...) register_shinystan_method())
 }
 
 # as.shinystan() is an S4 generic, so its method needs an S4 view of the
@@ -117,6 +97,7 @@ sampler_long <- function(object, pars, inc_warmup = FALSE, parameter = TRUE) {
 NULL
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method bayesplot::nuts_params
 nuts_params.stanli_fit <- function(object, pars = NULL, inc_warmup = FALSE, ...) {
   require_nuts_fit(object, "nuts_params()")
   if (is.null(pars))
@@ -125,6 +106,7 @@ nuts_params.stanli_fit <- function(object, pars = NULL, inc_warmup = FALSE, ...)
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method bayesplot::log_posterior
 log_posterior.stanli_fit <- function(object, inc_warmup = FALSE, ...) {
   sampler_long(object, "lp__", inc_warmup, parameter = FALSE)
 }
@@ -149,11 +131,13 @@ fit_diagnostic <- function(object, pars, column) {
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method bayesplot::rhat
 rhat.stanli_fit <- function(object, pars = NULL, ...) {
   fit_diagnostic(object, pars, "rhat")
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method bayesplot::neff_ratio
 neff_ratio.stanli_fit <- function(object, pars = NULL, ...) {
   fit_diagnostic(object, pars, "ess_bulk")
 }
@@ -188,6 +172,7 @@ log_lik.stanli_fit <- function(object, variable = "log_lik", ...) {
 #' @param variable Pointwise log-likelihood variable name in generated quantities.
 #' @param r_eff Optional relative effective sample sizes. By default computed
 #'   from the likelihood with `loo::relative_eff()` using the chain axis.
+#' @exportS3Method loo::loo
 loo.stanli_fit <- function(x, ..., variable = "log_lik", r_eff = NULL, cores = getOption("mc.cores", 1)) {
   ll <- log_lik.stanli_fit(x, variable = variable)
   if (is.null(r_eff)) r_eff <- fit_loo_r_eff(ll, cores)
@@ -207,6 +192,7 @@ fit_loo_r_eff <- function(ll, cores = 1L) {
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method loo::loo_compare
 loo_compare.stanli_fit <- function(x, ...) {
   fits <- list(x, ...)
   if (!all(vapply(fits, inherits, logical(1), "stanli_fit")))
@@ -215,11 +201,13 @@ loo_compare.stanli_fit <- function(x, ...) {
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method tidybayes::tidy_draws
 tidy_draws.stanli_fit <- function(model, ...) {
   tidybayes::tidy_draws(as_draws_array(model, include_sampler = TRUE), ...)
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method bridgesampling::bridge_sampler
 bridge_sampler.stanli_fit <- function(samples, repetitions = 1, method = "normal",
                                       cores = 1, use_neff = TRUE, maxiter = 1000,
                                       silent = FALSE, verbose = FALSE, ...) {
@@ -312,6 +300,7 @@ bridge_log_posterior <- function(ahead = NULL) {
 }
 
 #' @rdname stanli-ecosystem
+#' @exportS3Method shinystan::launch_shinystan
 launch_shinystan.stanli_fit <- function(object, ...) {
   shinystan::launch_shinystan(as_stanfit(object), ...)
 }

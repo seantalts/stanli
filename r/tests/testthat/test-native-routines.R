@@ -149,6 +149,11 @@ test_that("every .Call in the stanli namespace matches init.c name and arity", {
     }
   }
   expect_identical(problems, character())
+
+  # Reverse check: every registered .Call entry must be referenced in r/R/.
+  called <- unique(vapply(sites, function(s) s$name, character(1L)))
+  unused <- setdiff(names(reg_arities), called)
+  expect_identical(unused, character())
 })
 
 test_that("bridge schema hash matches live DLL and r/src/init.c", {

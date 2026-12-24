@@ -255,6 +255,19 @@ read_utf8_file <- function(path) {
 #'   m <- stanli_model(code = code, seed = 1L)
 #'   print(m)
 #' }
+resolve_model_data_json <- function(data, mir) {
+  if (is.null(data)) {
+    "{}"
+  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
+    read_utf8_file(data)
+  } else if (is.character(data) && length(data) == 1) {
+    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
+    data
+  } else {
+    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
+  }
+}
+
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
@@ -279,16 +292,9 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     mir <- compile_stan_mir(code, include_paths, file = source_file,
                             model_only = TRUE)
   }
-  data_json <- if (is.null(data)) {
-    "{}"
-  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
-    read_utf8_file(data)
-  } else if (is.character(data) && length(data) == 1) {
-    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
-    data
-  } else {
-    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
-  }
+  data_file <- if (is.character(data) && length(data) == 1 && file.exists(data))
+    normalizePath(data) else NULL
+  data_json <- resolve_model_data_json(data, mir)
   initial_seed <- if (!seed_omitted) {
     seed
   } else if (.Call("stanli_r_mir_has_transformed_data_rng", mir)) {
@@ -302,7 +308,8 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
-    parallel_blas = parallel_blas)
+    parallel_blas = parallel_blas,
+    data_file = data_file)
 }
 
 #' Check Stan code for syntax and type errors
@@ -364,22 +371,34 @@ looks_like_path <- function(x) {
 build_model <- function(mir, data_json, seed,
                         model_name = "stanli_model", model_code = character(0),
                         threads_per_chain = 1,
-                        whitening = NULL, parallel_blas = FALSE) {
+                        whitening = NULL, parallel_blas = FALSE,
+                        data_file = NULL) {
   ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
                TRUE, parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
   schema <- build_variable_schema(variables)
+  td_rng <- isTRUE(.Call("stanli_r_transformed_data_rng", ptr))
+  # Retain data_json only when transformed data draws random numbers (needed
+  # to rebuild under another run seed). Keep only the file path (if any) on
+  # non-TD-RNG models so large in-memory datasets are not pinned in R.
+  source <- list(code = mir)
+  if (td_rng) {
+    source$data_json <- data_json
+  } else if (!is.null(data_file)) {
+    source$data_file <- data_file
+  }
+  param_decls <- .Call("stanli_r_parameter_declarations", mir)
   structure(list(ptr = ptr,
                  n_unconstrained = .Call("stanli_r_n_unconstrained", ptr),
                  columns = schema$columns,
                  variables = schema$variables,
                  variable_schema = schema,
+                 parameter_declarations = param_decls,
                  model_name = model_name,
                  model_code = model_code,
-                 source = list(code = mir, data_json = data_json,
-                               is_mir = TRUE),
+                 source = source,
                  seed = seed, threads_per_chain = threads_per_chain,
                  parallel_blas = parallel_blas,
                  reduce_sum_count = .Call("stanli_r_reduce_sum_count", ptr),
@@ -423,11 +442,25 @@ with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_cha
   if (!.Call("stanli_r_transformed_data_rng", model$ptr)) seed <- model$seed
   if (seed == model$seed && threads_per_chain == model$threads_per_chain)
     return(model)
-  build_model(model$source$code, model$source$data_json,
+  if (is.null(model$source$code))
+    stop("this model no longer retains its source; rebuild it with ",
+         "stanli_model(threads_per_chain = ", threads_per_chain, ")",
+         call. = FALSE)
+  data_json <- if (!is.null(model$source$data_json)) {
+    model$source$data_json
+  } else if (!is.null(model$source$data_file)) {
+    read_utf8_file(model$source$data_file)
+  } else {
+    stop("this model did not retain its in-memory data; rebuild it with ",
+         "stanli_model(threads_per_chain = ", threads_per_chain, ")",
+         call. = FALSE)
+  }
+  build_model(model$source$code, data_json,
               seed, model$model_name, model$model_code,
               threads_per_chain,
               whitening = model$whitening,
-              parallel_blas = isTRUE(model$parallel_blas))
+              parallel_blas = isTRUE(model$parallel_blas),
+              data_file = model$source$data_file)
 }
 
 # The declared variables behind a model's columns, from the runtime: a named
@@ -448,6 +481,10 @@ print.stanli_model <- function(x, ...) {
 #'
 #' @param model A `stanli_model`.
 #' @param q A point on the unconstrained scale.
+#' @param jacobian `TRUE` (default) for the density with the Jacobian of the
+#'   parameter transforms. `FALSE` is not yet supported by the runtime C API
+#'   for gradients (see [log_prob_batch()] for value-only evaluation without
+#'   the Jacobian).
 #' @return A list with `lp` and `grad`.
 #' @examples
 #' if (stanli_available()) {
@@ -456,7 +493,12 @@ print.stanli_model <- function(x, ...) {
 #'   log_prob_grad(m, 0)
 #' }
 #' @export
-log_prob_grad <- function(model, q) {
+log_prob_grad <- function(model, q, jacobian = TRUE) {
+  if (!check_flag(jacobian, "jacobian"))
+    stop("jacobian = FALSE is not yet supported for gradients by this ",
+         "runtime C API (use log_prob_batch(..., jacobian = FALSE) or ",
+         "rstan::log_prob(..., adjust_transform = FALSE, gradient = FALSE) ",
+         "for value-only evaluation)", call. = FALSE)
   .Call("stanli_r_grad", model$ptr, as.double(q))
 }
 
@@ -629,14 +671,16 @@ unconstrain <- function(model, values, partial = FALSE, init_radius = 2,
   .Call("stanli_r_unconstrain_inits", model$ptr, json)
 }
 
-# The parameters block's declarations, read from the model's MIR once and
-# kept with the model, or NULL for a model or runtime without them.
+# The parameters block's declarations, read from the model's MIR once at
+# build time, or NULL for a model or runtime without them.
 parameter_declarations <- function(model) {
+  if (!is.null(model$parameter_declarations))
+    return(model$parameter_declarations)
   cache <- model$cache
   if (is.environment(cache) && exists("parameters", envir = cache,
                                       inherits = FALSE))
     return(get("parameters", envir = cache))
-  found <- if (isTRUE(model$source$is_mir))
+  found <- if (!is.null(model$source$code))
     .Call("stanli_r_parameter_declarations", model$source$code)
   if (is.environment(cache)) assign("parameters", found, envir = cache)
   found
@@ -1063,8 +1107,9 @@ append_draws <- function(a, b) {
 #'   output, as in [sample_model()].
 #' @param parallel_chains Chains to run at once. Defaults to all of them.
 #' @param threads_per_chain Deprecated, as in [sample_model()]: the run uses
-#'   the thread count of the fit's model. Another count gives a warning of
-#'   class `deprecatedWarning` and rebuilds the model with that count.
+#'   the thread count of the fit's model. Because fits do not retain model
+#'   source, requesting a different count gives a `deprecatedWarning` and
+#'   errors; rebuild with `stanli_model(threads_per_chain = ...)` instead.
 #' @param ... Not used; any other sampler setting is an error.
 #' @details Interrupting R stops every chain after its current transition and
 #'   raises the usual interrupt; no fit is returned.
@@ -1140,13 +1185,8 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   out$report$n_max_treedepth <- fit$report$n_max_treedepth +
     run$report$n_max_treedepth
   out$samples <- as.integer(fit$samples + samples)
-  out$model <- model
+  out$model <- strip_model_source(model)
   out$resume <- res$resume
-  # A fit from as_rfit() carries permutations of its old draw count; make
-  # them those of one run with all the draws.
-  if (!is.null(out$rfit_permutation))
-    out$rfit_permutation <- fit_permutations(out$seed, dim(out$draws)[2L],
-                                             length(post_warmup_rows(out)))
   out
 }
 

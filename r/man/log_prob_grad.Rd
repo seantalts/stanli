@@ -4,12 +4,17 @@
 \alias{log_prob_grad}
 \title{Log density and gradient}
 \usage{
-log_prob_grad(model, q)
+log_prob_grad(model, q, jacobian = TRUE)
 }
 \arguments{
 \item{model}{A `stanli_model`.}
 
 \item{q}{A point on the unconstrained scale.}
+
+\item{jacobian}{`TRUE` (default) for the density with the Jacobian of the
+parameter transforms. `FALSE` is not yet supported by the runtime C API
+for gradients (see [log_prob_batch()] for value-only evaluation without
+the Jacobian).}
 }
 \value{
 A list with `lp` and `grad`.

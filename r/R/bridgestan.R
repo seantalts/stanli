@@ -17,13 +17,31 @@ stanli_build_id <- function() {
 #' build id is not its own.
 #'
 #' @param model A `stanli_model`.
+#' @param data Optional data (a list, JSON string, or path to a JSON file).
+#'   Required when `model` has no `transformed data` RNG and was originally
+#'   built from in-memory data rather than a file path.
 #' @return A single JSON string.
 #' @export
-bridgestan_data <- function(model) {
+bridgestan_data <- function(model, data = NULL) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
   load_runtime()
-  # build_model() keeps every model's MIR as its source.
-  .Call("stanli_r_model_bridgestan_data", model$ptr, model$source$data_json,
-        model$source$code, model$model_name, !is.null(model$whitening))
+  mir <- model$source$code
+  if (is.null(mir))
+    stop("this model no longer retains its MIR source (fits do not embed ",
+         "model source); pass the live stanli_model returned by stanli_model()",
+         call. = FALSE)
+  data_json <- if (!is.null(data)) {
+    resolve_model_data_json(data, mir)
+  } else if (!is.null(model$source$data_json)) {
+    model$source$data_json
+  } else if (!is.null(model$source$data_file)) {
+    read_utf8_file(model$source$data_file)
+  } else {
+    stop("this model did not retain its in-memory data JSON (it has no ",
+         "transformed data RNG); pass data = to bridgestan_data()",
+         call. = FALSE)
+  }
+  .Call("stanli_r_model_bridgestan_data", model$ptr, data_json,
+        mir, model$model_name, !is.null(model$whitening))
 }

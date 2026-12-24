@@ -38,6 +38,11 @@ test_that("sample_walnuts returns a stanli_fit with WALNUTS's columns", {
   expect_identical(apply(step, 2L, function(s) length(unique(s))), c(1L, 1L))
   expect_true(all(is.finite(fit$draws)))
   expect_length(fit$report$sampling_seconds, 2L)
+
+  kept <- walnuts_fit(model, pars = c("mu", "mu2"))
+  expect_identical(dimnames(kept$draws)[[3L]], c("mu", "mu2"))
+  dropped <- walnuts_fit(model, pars = "z", include = FALSE)
+  expect_identical(dimnames(dropped$draws)[[3L]], c("mu", "tau", "mu2"))
 })
 
 test_that("sample_walnuts draws are constrained and lp__ is the model's density", {
@@ -136,7 +141,7 @@ test_that("sample_walnuts fits refuse NUTS-only operations", {
   fit <- walnuts_fit()
   expect_error(sample_more(fit), "sample_more\\(\\) needs a NUTS fit.*walnuts")
   expect_error(stanli_diagnose(fit), "needs a NUTS fit.*walnuts")
-  expect_error(stanli:::get_sampler_params(fit), "needs a NUTS fit.*walnuts")
+  expect_error(stanli:::nuts_params.stanli_fit(fit), "needs a NUTS fit.*walnuts")
 })
 
 test_that("sample_walnuts uses Pathfinder starts with the requested seed and chain id", {

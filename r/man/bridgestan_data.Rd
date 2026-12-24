@@ -4,10 +4,14 @@
 \alias{bridgestan_data}
 \title{A model as BridgeStan data}
 \usage{
-bridgestan_data(model)
+bridgestan_data(model, data = NULL)
 }
 \arguments{
 \item{model}{A `stanli_model`.}
+
+\item{data}{Optional data (a list, JSON string, or path to a JSON file).
+Required when `model` has no `transformed data` RNG and was originally
+built from in-memory data rather than a file path.}
 }
 \value{
 A single JSON string.

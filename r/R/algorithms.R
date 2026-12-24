@@ -84,6 +84,14 @@ fit_metric <- function(fit) {
     if (fit_spec(fit)$stan_metric) "diag_e"
 }
 
+strip_model_source <- function(model) {
+  if (inherits(model, "stanli_model")) {
+    model$source <- NULL
+    model$cache <- NULL
+  }
+  model
+}
+
 # Every producer builds its fit here, so that every fit records the fields
 # that the adapters read, including which algorithm and sampler made it.
 # The rest of `...` are fields of that algorithm, such as `delta` for NUTS.
@@ -94,7 +102,8 @@ new_stanli_fit <- function(draws, sampler, unconstrained, columns, model,
                            warmup_draws = 0L, ...) {
   fit <- structure(list(
     draws = draws, sampler = sampler, unconstrained = unconstrained,
-    columns = columns, model = model, seed = seed, report = report,
+    columns = columns, model = strip_model_source(model), seed = seed,
+    report = report,
     warmup = as.integer(warmup), samples = as.integer(samples),
     thin = as.integer(thin), chains = as.integer(chains),
     save_warmup = save_warmup, warmup_draws = as.integer(warmup_draws),
@@ -106,7 +115,7 @@ new_stanli_fit <- function(draws, sampler, unconstrained, columns, model,
 
 # Check that a fit's arrays agree with its metadata before an adapter reads
 # them, and return the fit's spec. With `metadata = "warmup"` only the arrays
-# and the warmup draw count are needed, which is all that as_rfit() reads.
+# and the warmup draw count are needed, which is all that as_stanfit() reads.
 # `require` names further fields that the adapter reads. Fits from older
 # versions, and hand-made ones, may lack `algorithm`; they are NUTS fits.
 validate_stanli_fit <- function(x, metadata = c("sampling", "warmup"),

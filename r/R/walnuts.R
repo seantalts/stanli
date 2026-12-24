@@ -70,13 +70,16 @@
 #'   and the first `chain_id`, returns one start per chain, and cannot be
 #'   combined with `init`. Single-path Pathfinder does not perform PSIS
 #'   resampling.
+#' @param pars Optional names of variables to keep, as in [sample_model()].
+#' @param include If `TRUE` (default), keep only `pars`; if `FALSE`, drop
+#'   `pars`.
 #' @param ... Not used. Options that WALNUTS lacks, such as `thin` or
 #'   `delta`, are an error.
 #' @details Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
-#'   run when the current chain finishes, because the runtime cannot stop a
-#'   WALNUTS chain partway. It then raises the usual interrupt and returns no
-#'   fit. An R error raised during the run, such as a time limit from
-#'   setTimeLimit(), stops it the same way and is then raised as that error.
+#'   running WALNUTS chain cooperatively on current runtimes, raises the usual
+#'   interrupt, and returns no fit. An R error raised during the run, such as
+#'   a time limit from setTimeLimit(), stops it the same way and is then
+#'   raised as that error.
 #' @return An object of class `stanli_fit` with `algorithm` and
 #'   `sampler_backend` set to `"walnuts"`, `max_error` recording the setting
 #'   and `step_size` the adapted macro step size of each chain.
@@ -84,7 +87,8 @@
 sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            samples = 1000, max_error = 0.5, init = NULL,
                            init_radius = 2, chain_id = 1L, refresh = 100,
-                           pathfinder_init = NULL, ...) {
+                           pathfinder_init = NULL, pars = NULL,
+                           include = TRUE, ...) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
   extra <- names(list(...))
@@ -94,7 +98,7 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                  if (length(extra) > 1L) "are" else "is"),
          " not available in sample_walnuts(): supported arguments are ",
          "model, chains, seed, warmup, samples, max_error, init, init_radius, ",
-         "chain_id, refresh and pathfinder_init", call. = FALSE)
+         "chain_id, refresh, pathfinder_init, pars and include", call. = FALSE)
   seed <- resolve_run_seed(seed)
   chains <- check_integer(chains, "chains", min = 1L)
   chain_id <- check_chain_id(chain_id, chains)
@@ -104,47 +108,29 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
   init_radius <- check_number(init_radius, "init_radius", min = 0)
   refresh <- check_integer(refresh, "refresh", min = 0L)
   pathfinder_init <- check_pathfinder_init(init, pathfinder_init)
+  selection <- select_sample_columns(model, pars, include)
   load_runtime()
   model <- with_run_seed(model, seed)
-  ncol <- length(model$columns)
-  n <- model$n_unconstrained
   if (!is.null(pathfinder_init))
     init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
   starts <- algorithm_inits(model, init, chains)
-  draws <- array(NA_real_, c(samples, chains, ncol),
-                 dimnames = list(NULL, NULL, model$columns))
-  unconstrained <- array(NA_real_, c(samples, chains, n))
-  reported <- c("lp__", "stepsize__")
-  sampler <- array(NA_real_, c(samples, chains, length(reported)),
-                   dimnames = list(NULL, NULL, reported))
-  stat_names <- .Call("stanli_r_sampler_columns")
-  seconds <- numeric(chains)
-  for (chain in seq_len(chains)) {
-    start <- if (length(starts)) starts[(chain - 1L) * n + seq_len(n)] else
-      numeric(0)
-    started <- proc.time()[["elapsed"]]
-    res <- .Call("stanli_r_walnuts", model$ptr,
-                 list(seed = as.integer(seed), warmup = warmup,
-                      samples = samples, max_error = max_error,
-                      refresh = refresh, chain_id = chain_id + (chain - 1L),
-                      init_radius = init_radius), start)
-    seconds[chain] <- proc.time()[["elapsed"]] - started
-    algorithm_interrupt(res, "sampling")
-    # C fills rows column-fastest; see sample_model().
-    draws[, chain, ] <- matrix(res$values, samples, ncol, byrow = TRUE)
-    unconstrained[, chain, ] <- matrix(res$unconstrained, samples, n,
-                                       byrow = TRUE)
-    stats <- matrix(res$stats, samples, length(stat_names), byrow = TRUE,
-                    dimnames = list(NULL, stat_names))
-    sampler[, chain, ] <- stats[, reported]
-  }
-  new_stanli_fit(
-    draws = draws, sampler = sampler, unconstrained = unconstrained,
-    columns = model$columns, model = model, seed = seed,
+  res <- .Call("stanli_r_walnuts", model$ptr,
+               list(seed = as.integer(seed), chains = chains, warmup = warmup,
+                    samples = samples, max_error = max_error,
+                    refresh = refresh, chain_id = chain_id,
+                    init_radius = init_radius), starts, selection$indices)
+  algorithm_interrupt(res, "sampling")
+  dimnames(res$draws) <- list(NULL, NULL, selection$columns)
+  dimnames(res$sampler) <- list(NULL, NULL, c("lp__", "stepsize__"))
+  fit <- new_stanli_fit(
+    draws = res$draws, sampler = res$sampler, unconstrained = res$unconstrained,
+    columns = selection$columns, model = model, seed = seed,
     report = list(warmup_seconds = rep(NA_real_, chains),
-                  sampling_seconds = seconds),
+                  sampling_seconds = res$seconds),
     warmup = warmup, samples = samples, thin = 1L, chains = chains,
     algorithm = "walnuts", sampler_backend = "walnuts", chain_id = chain_id,
     max_depth = 10L, max_error = max_error,
-    step_size = sampler[samples, , "stepsize__"])
+    step_size = res$sampler[samples, , "stepsize__"])
+  if (!is.null(selection$schema)) fit$variable_schema <- selection$schema
+  fit
 }

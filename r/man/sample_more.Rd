@@ -25,8 +25,9 @@ numbering continues from the fit's transitions. 0 prints no progress.}
 \item{parallel_chains}{Chains to run at once. Defaults to all of them.}
 
 \item{threads_per_chain}{Deprecated, as in [sample_model()]: the run uses
-the thread count of the fit's model. Another count gives a warning of
-class `deprecatedWarning` and rebuilds the model with that count.}
+the thread count of the fit's model. Because fits do not retain model
+source, requesting a different count gives a `deprecatedWarning` and
+errors; rebuild with `stanli_model(threads_per_chain = ...)` instead.}
 
 \item{show_messages}{`FALSE` drops the sampler's notices and the model's own
 output, as in [sample_model()].}

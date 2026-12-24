@@ -52,9 +52,16 @@ test_that("live methods validate flags, coordinates, and model attachment", {
   fit <- sample_model(model, chains = 1, warmup = 50, samples = 50, refresh = 0)
   sf <- as_stanfit(fit)
   expect_equal(rstan::log_prob(sf, 0.2), -0.5 * exp(0.4) + 0.2)
+  expect_equal(rstan::log_prob(sf, 0.2, adjust_transform = FALSE),
+               -0.5 * exp(0.4))
+  expect_equal(rstan::log_prob(sf, 0.2) -
+                 rstan::log_prob(sf, 0.2, adjust_transform = FALSE), 0.2)
   expect_equal(as.numeric(rstan::grad_log_prob(sf, 0.2)), 1 - exp(0.4))
-  expect_error(rstan::log_prob(sf, 0, adjust_transform = FALSE), "Jacobian")
-  expect_error(rstan::grad_log_prob(sf, 0, adjust_transform = FALSE), "Jacobian")
+  expect_error(rstan::log_prob(sf, 0, adjust_transform = FALSE,
+                               gradient = TRUE), "jacobian = FALSE")
+  expect_error(rstan::grad_log_prob(sf, 0, adjust_transform = FALSE),
+               "jacobian = FALSE")
+  expect_error(log_prob_grad(model, 0, jacobian = FALSE), "jacobian = FALSE")
   expect_error(rstan::log_prob(sf, 0, gradient = NA), "gradient must be")
   expect_error(rstan::log_prob(sf, 0, adjust_transform = c(TRUE, FALSE)),
                "adjust_transform must be")

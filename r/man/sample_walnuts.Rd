@@ -16,6 +16,8 @@ sample_walnuts(
   chain_id = 1L,
   refresh = 100,
   pathfinder_init = NULL,
+  pars = NULL,
+  include = TRUE,
   ...
 )
 }
@@ -51,6 +53,11 @@ entries are `num_iterations` (1000), `num_elbo_draws` (25),
 and the first `chain_id`, returns one start per chain, and cannot be
 combined with `init`. Single-path Pathfinder does not perform PSIS
 resampling.}
+
+\item{pars}{Optional names of variables to keep, as in [sample_model()].}
+
+\item{include}{If `TRUE` (default), keep only `pars`; if `FALSE`, drop
+`pars`.}
 
 \item{...}{Not used. Options that WALNUTS lacks, such as `thin` or
 `delta`, are an error.}
@@ -109,8 +116,8 @@ Transformed data that draws random numbers uses `seed`, as it does in
 [sample_model()], and the fit's `model` is the model built under it.
 
 Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
-  run when the current chain finishes, because the runtime cannot stop a
-  WALNUTS chain partway. It then raises the usual interrupt and returns no
-  fit. An R error raised during the run, such as a time limit from
-  setTimeLimit(), stops it the same way and is then raised as that error.
+  running WALNUTS chain cooperatively on current runtimes, raises the usual
+  interrupt, and returns no fit. An R error raised during the run, such as
+  a time limit from setTimeLimit(), stops it the same way and is then
+  raised as that error.
 }

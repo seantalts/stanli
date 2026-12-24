@@ -38,22 +38,26 @@ test_that("four-thread reduce_sum matches serial sampling across two chains", {
   skip_without_runtime()
   skip_if_not(isTRUE(stanli_runtime_info()$thread_safe))
   data <- list(N=100000L, y=seq(-1, 2, length.out=100000))
-  m <- stanli_model(code=reduce_source, data=data)
+  data_file <- tempfile(fileext = ".json")
+  on.exit(unlink(data_file), add = TRUE)
+  writeLines(stanli:::to_json(data), data_file)
+  m <- stanli_model(code=reduce_source, data=data_file)
   args <- list(chains=2, warmup=25, samples=10, refresh=0, seed=123, max_depth=6)
-  threaded <- stanli_model(code=reduce_source, data=data, threads_per_chain=4)
+  threaded <- stanli_model(code=reduce_source, data=data_file, threads_per_chain=4)
   a <- do.call(sample_model, c(list(threaded), args, list(parallel_chains=2)))
   expect_equal(a$model$reduce_sum_count, 1L)
   expect_length(a$model$reduce_sum_fallbacks, 0L)
   expect_equal(a$model$threads_per_chain, 4)
   expect_identical(dim(a$draws)[1:2], c(10L, 2L))
   serial <- do.call(sample_model, c(list(m), args))
-  expect_warning(restored <- do.call(sample_model, c(list(a$model), args,
+  expect_warning(restored <- do.call(sample_model, c(list(threaded), args,
                                                      list(threads_per_chain=1))),
                  class="deprecatedWarning")
   expect_equal(restored$model$reduce_sum_count, 1L)
   expect_identical(serial$draws, restored$draws)
   expect_identical(a$draws, serial$draws)
   # R models remain values: the deprecated rebuild does not mutate its input.
+  expect_equal(threaded$threads_per_chain, 4)
   expect_equal(a$model$threads_per_chain, 4)
   small <- stanli_model(code=reduce_source, data=list(N=3L, y=c(0,1,2)), threads_per_chain=4)
   expect_equal(small$reduce_sum_count, 0L)
@@ -64,7 +68,10 @@ test_that("sampling uses the thread count the model was built with", {
   skip_without_runtime()
   skip_without_threads()
   data <- list(N=100000L, y=seq(-1, 2, length.out=100000))
-  m <- stanli_model(code=reduce_source, data=data, threads_per_chain=2)
+  data_file <- tempfile(fileext = ".json")
+  on.exit(unlink(data_file), add = TRUE)
+  writeLines(stanli:::to_json(data), data_file)
+  m <- stanli_model(code=reduce_source, data=data_file, threads_per_chain=2)
   args <- list(chains=1, warmup=150, samples=5, refresh=0, max_depth=5)
   kept <- expect_silent(do.call(sample_model, c(list(m), args)))
   expect_equal(kept$model$threads_per_chain, 2)
@@ -80,9 +87,10 @@ test_that("sampling uses the thread count the model was built with", {
   more <- expect_silent(sample_more(kept, samples=5, refresh=0))
   expect_true(identical(more$model$ptr, m$ptr))
   expect_silent(sample_more(kept, samples=5, refresh=0, threads_per_chain=2))
-  expect_warning(more1 <- sample_more(kept, samples=5, refresh=0, threads_per_chain=1),
-                 class="deprecatedWarning")
-  expect_equal(more1$model$threads_per_chain, 1)
+  expect_warning(
+    expect_error(sample_more(kept, samples=5, refresh=0, threads_per_chain=1),
+                 "no longer retains its source"),
+    class="deprecatedWarning")
   path <- pathfinder_model(m, draws=5)
   expect_true(identical(path$model$ptr, m$ptr))
 })

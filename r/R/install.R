@@ -236,7 +236,7 @@ native_state <- new.env(parent = emptyenv())
 # FNV-1a 64-bit hash of the ordered CallEntries (name, NUL, uint32le arity)
 # in r/src/init.c. Verified against the live DLL and AST walker in
 # tests/testthat/test-native-routines.R.
-bridge_schema_id <- "2adf244764b5596c"
+bridge_schema_id <- "ea149a8893d8a4b1"
 
 # Updating stanli while it is loaded can leave R code from the new install
 # calling compiled code from the old one, which fails with "not resolved
@@ -289,20 +289,13 @@ load_runtime <- function(path = stanli_runtime_path()) {
 }
 
 .onLoad <- function(libname, pkgname) {
-  register_ecosystem_methods()
+  register_shinystan_hook()
   register_stanfit_hook()
   # Load the runtime now, quietly, when a runtime file happens to be there or
   # one is built in; never download. Code that reads a fit, such as summary(),
   # calls into the runtime without loading it first.
   p <- stanli_runtime_path()
   if (file.exists(p) || builtin_runtime()) try(load_runtime(p), silent = TRUE)
-}
-
-#' @keywords internal
-#' @noRd
-stanli_exact_lp <- function() {
-  load_runtime()
-  .Call("stanli_r_exact_lp")
 }
 
 #' @keywords internal

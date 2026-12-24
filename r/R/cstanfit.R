@@ -147,6 +147,13 @@ cstan_inv_metric <- function(x, matrix = TRUE) {
   out
 }
 
+get_elapsed_time <- function(object) {
+  out <- cbind(warmup = object$report$warmup_seconds,
+               sample = object$report$sampling_seconds)
+  rownames(out) <- paste0("chain:", fit_chain_ids(object, nrow(out)))
+  out
+}
+
 cstan_time <- function(x) {
   elapsed <- get_elapsed_time(x)
   chains <- data.frame(chain_id = fit_chain_ids(x), warmup = elapsed[, "warmup"],
