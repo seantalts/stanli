@@ -260,7 +260,9 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
     const double dd = (a == d)  ? e0
                       : (a > d) ? e0 * (-std::expm1(d - a)) / (a - d)
                                 : e1 * (-std::expm1(a - d)) / (d - a);
-    if (std::isnan(e0) || std::isnan(e1) || std::isnan(dd)) return false;
+    if (!std::isfinite(e0) || !(e0 > 0.0) || !std::isfinite(e1) ||
+        !(e1 > 0.0) || !std::isfinite(dd))
+      return false;
     adj[0] += g_in[0] * e0;
     adj[1] += g_in[1] * dd;
     adj[2] += g_in[2] * dd;

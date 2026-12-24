@@ -609,6 +609,23 @@ void test_matrix_exp() {
       expect_eq("diag(700,0) B adj[1]", r.adj[1][1], 1.0);
       expect_eq("diag(700,0) A adj[3]", r.adj[0][3], 1.0);
     }
+    // Overflowing/underflowing diagonal exponentials fall back to scaled Pade
+    // so representable gradients stay finite (not inf/nan or erased to 0).
+    {
+      Call c_710{stanli::OP_MATRIX_EXP, {{710.0, 0.0, 0.0, 0.0}}, {2, 2}, 4};
+      const Run r_710 =
+          run_kernel(c_710, {1e-200, 0.0, 0.0, 0.0}, {true}, true, 0.0);
+      const double want_710 = std::exp(710.0 + std::log(1e-200));
+      expect_close_vec("diag(710,0) scaled pullback", r_710.adj[0],
+                       {want_710, 0.0, 0.0, 0.0}, 1e-10);
+
+      Call c_m750{stanli::OP_MATRIX_EXP, {{-750.0, 0.0, 0.0, 0.0}}, {2, 2}, 4};
+      const Run r_m750 =
+          run_kernel(c_m750, {1e300, 0.0, 0.0, 0.0}, {true}, true, 0.0);
+      const double want_m750 = std::exp(-750.0 + std::log(1e300));
+      expect_close_vec("diag(-750,0) scaled pullback", r_m750.adj[0],
+                       {want_m750, 0.0, 0.0, 0.0}, 1e-10);
+    }
   }
   // Extreme diagonal scale A = diag(700, -700, 0) with unit seeds (every entry
   // of both A_adj and B_adj is mathematically finite), plus non-finite A with
