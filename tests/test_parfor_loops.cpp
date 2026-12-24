@@ -3318,6 +3318,21 @@ void check_segmented_soundness_regressions() {
     ChunkScope force(ChunkLayer::Loop, 4);
     expect_true("#5b speculative hole-fill outlined",
                 pass_outline_parfor_loops(*m, fn) == 1);
+    {
+      bool saw_bail = false;
+      bool saw_msg = false;
+      for (const auto& site : m->sites) {
+        if (site.opcode == OP_PAR_FOR && site.udata) {
+          const auto& spec = *static_cast<const ParForSpec*>(site.udata.get());
+          saw_msg = !spec.program->module->messages.empty();
+          for (const auto& cs : spec.program->module->sites) {
+            if (cs.opcode == OP_PAR_FOR_BAIL) saw_bail = true;
+          }
+        }
+      }
+      expect_true("#5b uses typed OP_PAR_FOR_BAIL with no message sentinel",
+                  saw_bail && !saw_msg);
+    }
     auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
     const std::vector<double> x_fast = {0.5, 4.0};
     std::vector<double> og_fast(2, 0.0);

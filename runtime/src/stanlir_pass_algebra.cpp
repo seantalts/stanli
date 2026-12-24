@@ -843,7 +843,9 @@ bool FoldEvaluator::run_counted(OpId oi, int64_t* budget) {
       return false;
   } else if (o.kind == OpKind::For) {
     const double lo = *value(m_.in(o, 0)), hi = *value(m_.in(o, 1));
-    for (double t = lo; t <= hi; t += 1.0) {
+    const bool rev = (o.law & kForReverse) != 0;
+    for (double t = rev ? hi : lo; rev ? (t >= lo) : (t <= hi);
+         t += rev ? -1.0 : 1.0) {
       if (--*budget < 0) return false;
       if (evals_) ++*evals_;
       cur.insert(cur.begin(), vector<double>{t});
@@ -955,13 +957,14 @@ bool FoldEvaluator::run_high_op(OpId oi) {
     const int64_t lo = (int64_t)f.vals[m_.val_offset[m_.in(o, 0).v]];
     const int64_t hi = (int64_t)f.vals[m_.val_offset[m_.in(o, 1).v]];
     const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
+    const bool rev = (o.law & kForReverse) != 0;
     const Region& body = m_.region(o, 0);
     const size_t n_carried = body.args.size() - 1;
     for (size_t k = 0; k < n_carried; ++k)
       copy_val(body.args[1 + k], m_.in(o, (int)(2 + k)));
     vector<vector<double>> scratch(n_carried);
     for (int64_t t = 0; t < trip; ++t) {
-      f.vals[m_.val_offset[body.args[0].v]] = (double)(lo + t);
+      f.vals[m_.val_offset[body.args[0].v]] = (double)(rev ? hi - t : lo + t);
       OpId yid;
       if (!run_high_region(o.region_id(0), yid)) return false;
       if (n_carried > 0) {
