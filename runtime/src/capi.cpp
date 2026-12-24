@@ -379,13 +379,23 @@ bool check_report_size(const T* dst, size_t count, const char* type_name,
   return true;
 }
 
-bool program_has_print(const stanli::ModelProgram& mp) {
-  if (!mp.program || !mp.program->module) return false;
-  const auto& mod = *mp.program->module;
+bool ir_program_has_print(const stanli::ir::StanLirProgram* prog, int depth) {
+  if (prog == nullptr || prog->module == nullptr || depth > 16) return false;
+  const auto& mod = *prog->module;
   for (size_t i = 0; i < mod.num_ops(); ++i)
     if (mod.op(stanli::ir::OpId{(uint32_t)i}).kind == stanli::ir::OpKind::Print)
       return true;
+  for (const auto& site : mod.sites) {
+    const stanli::SitePayload p = stanli::inspect_site_payload(site, depth);
+    if (ir_program_has_print(p.callback_program, depth + 1)) return true;
+    for (const auto& child : p.children)
+      if (ir_program_has_print(child.program, depth + 1)) return true;
+  }
   return false;
+}
+
+bool program_has_print(const stanli::ModelProgram& mp) {
+  return ir_program_has_print(mp.program.get(), 0);
 }
 
 // The model, its log sink and its interrupt poll, as the algorithms see them.

@@ -587,6 +587,14 @@ bool stmt_has_print(const stanli::mir::Stmt& s,
 bool expr_has_print(const stanli::mir::Expr& e,
                     const std::vector<stanli::mir::FunDef>& fun_defs,
                     std::set<const stanli::mir::FunDef*>* seen) {
+  if (e.kind == stanli::mir::Expr::Var) {
+    for (const auto& f : fun_defs) {
+      if (f.name == e.name && seen->insert(&f).second) {
+        for (const auto& st : f.body)
+          if (stmt_has_print(st, fun_defs, seen)) return true;
+      }
+    }
+  }
   if (e.kind == stanli::mir::Expr::FunApp &&
       e.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
     const std::string key = stanli::mir::function_key(e);

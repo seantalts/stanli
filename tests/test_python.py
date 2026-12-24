@@ -5372,11 +5372,31 @@ def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
     print_f = stanli.Function(
         "noisy",
         stan_code="functions { real noisy(real x) { print(x); return x; } }")
+    ho_code = """
+        functions {
+          real integrand(real x, real xc, array[] real theta,
+                         data array[] real x_r, data array[] int x_i) {
+            print("int=", x);
+            return theta[1] * x;
+          }
+          real run_int(real a) {
+            return integrate_1d(integrand, 0.0, 1.0, {a},
+                                rep_array(0.0, 0), rep_array(0, 0));
+          }
+        }
+    """
+    ho_f = stanli.Function("run_int", stan_code=ho_code)
+    ho_m = stanli.Model(stan_code=ho_code + """
+        parameters { real a; }
+        model { target += run_int(a) - 0.5 * square(a); }
+    """)
     assert not plain_m._has_messages
     assert print_m._has_messages
     assert udf_print_m._has_messages
+    assert ho_m._has_messages
     assert not plain_f._has_messages
     assert print_f._has_messages
+    assert ho_f._has_messages
 
     calls = []
     real_set = stanli._runtime._lib.stanli_set_thread_message_queue
@@ -5395,6 +5415,9 @@ def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
         assert text_m == "udf=1.5\n", repr(text_m)
         _, text_f = _capture_stdout(lambda: print_f(x=3.5))
         assert text_f == "3.5\n", repr(text_f)
+        _, text_ho = _capture_stdout(
+            lambda: ho_m.log_prob_grad(np.array([2.0])))
+        assert "int=" in text_ho, repr(text_ho)
         assert calls
     finally:
         stanli._runtime._lib.stanli_set_thread_message_queue = real_set

@@ -295,6 +295,7 @@ int run_nuts(const Invocation& inv) {
       files.push_back(std::make_unique<OutputFile>(out_paths[(size_t)c]));
 
   stanli_model_threading_info tinfo;
+  stanli_model_threading_info_init(&tinfo);
   stanli_model_get_threading_info(model.m, &tinfo);
   if (tinfo.threads_per_chain == 1 && tinfo.reduce_sum_notice != nullptr &&
       *tinfo.reduce_sum_notice)

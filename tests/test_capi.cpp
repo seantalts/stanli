@@ -8614,6 +8614,21 @@ void test_abi9_struct_size_has_print_and_grad() {
        "functions { real f(real a) { print(a); return a; } }"
        " parameters { real x; } model { x ~ normal(f(0), 1); }",
        1},
+      {"integrate_1d_print",
+       "functions {"
+       "  real integrand(real x, real xc, array[] real theta,"
+       "                 data array[] real x_r, data array[] int x_i) {"
+       "    print(x);"
+       "    return theta[1] * x;"
+       "  }"
+       "}"
+       "parameters { real a; }"
+       "model {"
+       "  target += integrate_1d(integrand, 0, 1, {a}, rep_array(0.0, 0),"
+       "                         rep_array(0, 0));"
+       "  a ~ std_normal();"
+       "}",
+       1},
   };
   for (const auto& c : cases) {
     char err[4096]{};
