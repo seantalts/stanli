@@ -754,6 +754,57 @@ parameters { real mu; }
   }
 }
 
+// A shared conditional result (used both additively and nonlinearly) must not
+// mutate an inner loop's accumulator in place when pruning under propto.
+void propto_shared_conditional() {
+  const std::string fns = R"(
+functions {
+  @vectorize
+  real d_lpdf(real y, real mu) {
+    real z = 0;
+    if (y > 0) {
+      for (i in 1:5) z += mu + y;
+    } else {
+      z = mu;
+    }
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+)";
+  const std::string full = fns + "model { target += d_lpdf(y | mu); }\n";
+  const std::string tilde = fns + "model { y ~ d(mu); }\n";
+  const char* data = R"({"N": 2, "y": [2, -2]})";
+  const Run rf = run("shared_full", full, data, {0.5});
+  const Run rt = run("shared_tilde", tilde, data, {0.5});
+  same("shared cond: lp", rt.lp, rf.lp);
+  same("shared cond: lp value", rt.lp, 169.5);
+  same("shared cond: grad", rt.grad[0], 132.0);
+  // Also cover a conditional value that is returned and read by a pinned op.
+  const std::string pinned = R"(
+functions {
+  @vectorize
+  real p_lpdf(real y, real mu) {
+    real z = 0;
+    if (y > 0) {
+      for (i in 1:5) z += mu + y;
+    } else {
+      z = mu;
+    }
+    if (z < 0) reject("negative z");
+    return z;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ p(mu); }
+)";
+  const Run rp = run("shared_pinned", pinned, data, {0.5});
+  same("shared cond pinned: lp", rp.lp, 13.0);
+  same("shared cond pinned: grad", rp.grad[0], 6.0);
+}
+
 // @vectorize composes with @grad and @vjp: the gradient comes from their
 // partials, once per element.
 void composition() {
@@ -891,6 +942,7 @@ int main() {
                                          propto_keeps_checked_terms,
                                          propto_support_return,
                                          propto_parameter_branch,
+                                         propto_shared_conditional,
                                          propto_review_cases,
                                          size_mismatch,
                                          gathered_argument,

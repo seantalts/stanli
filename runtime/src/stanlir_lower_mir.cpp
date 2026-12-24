@@ -7576,6 +7576,10 @@ ValueId prune_additive_terms(
     }
   };
   index_region(root_r, start_op);
+  // Count the returned value itself as one use so a value that is both
+  // returned and read by another op (e.g. square(z)) is never treated as
+  // single-use.
+  ++use_count[result.v];
 
   // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
   std::function<void(RegionId, size_t, bool&)> analyze_region =
@@ -7838,7 +7842,8 @@ ValueId prune_additive_terms(
           });
       }
     } else if (op.kind == OpKind::If && op.n_regions == 2 &&
-               m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
+               m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
+               use_count[v.v] <= 1) {
       const ValueId cond = m.in(op, 0);
       if (cond_allows(cond)) {
         const int j = def_out[v.v];
@@ -7850,17 +7855,14 @@ ValueId prune_additive_terms(
         const ValueId yf = m.in(m.op(y1_oi), j);
         const ValueId pt = prune(yt);
         const ValueId pf = prune(yf);
+        handled = true;
         if (!pt.valid() && !pf.valid()) {
-          handled = true;
           res = ValueId{};
         } else if (pt == pf) {
-          handled = true;
           res = pt;
         } else if (pt == yt && pf == yf) {
-          handled = true;
           res = v;
-        } else if (use_count[v.v] <= 1) {
-          handled = true;
+        } else {
           const ValueId nt =
               pt.valid() ? pt : insert_op_at(r0, y0_oi, /*after=*/false, [&] {
                 return b.constant(0.0);
