@@ -45,7 +45,11 @@ void eq(const std::string& what, double got, double want) {
   }
 }
 
-using stanli_test::ulp_key;
+int64_t ulp_key(double d) {
+  int64_t i;
+  std::memcpy(&i, &d, sizeof(i));
+  return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
+}
 // Project parity budget: up to 2 ULP vs references is acceptable.
 void eq_ulp(const std::string& what, double got, double want) {
   const int64_t d = std::llabs(ulp_key(got) - ulp_key(want));

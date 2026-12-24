@@ -44,8 +44,6 @@
 #include <stanli/optable.hpp>
 #include <stanli/rng_draw.hpp>
 
-#include "test_helpers.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -78,7 +76,11 @@ inline bool same_bits(double a, double b) { return bits_of(a) == bits_of(b); }
 // Distance in representable doubles. Meaningful only for two finite values
 // of the same sign class; callers report "not comparable" otherwise, which
 // is why a nonfinite mismatch can never be covered by a ULP bound.
-using stanli_test::ulp_key;
+inline int64_t ulp_key(double d) {
+  int64_t i;
+  std::memcpy(&i, &d, sizeof(i));
+  return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
+}
 
 inline bool ulp_comparable(double a, double b) {
   return std::isfinite(a) && std::isfinite(b);

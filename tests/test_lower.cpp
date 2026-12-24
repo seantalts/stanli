@@ -148,7 +148,11 @@ static void expect_eq(const std::string& what, double got, double want) {
     std::printf("FAIL %-16s got %.17g want %.17g\n", what.c_str(), got, want);
   }
 }
-using stanli_test::ulp_key;
+static int64_t ulp_key(double d) {
+  int64_t i;
+  std::memcpy(&i, &d, sizeof(i));
+  return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
+}
 // Project parity budget: up to 2 ULP vs references is acceptable. A caller
 // whose reference reassociates -- or, for matrix_exp's block-exponential
 // identity, runs a different algorithm than the nested-tape replay it
