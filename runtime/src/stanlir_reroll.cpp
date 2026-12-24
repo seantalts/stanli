@@ -88,11 +88,22 @@ namespace {
 constexpr size_t kMaxLanes = 0xFFFF;
 // Lane expressions deeper than this are concatenated from their lanes.
 constexpr int kMaxDepth = 48;
-// A run stays scalar for pass_cse when its lanes
-// compute at most this many distinct terms, each at least kRepeatsMin
-// times on average (Reroller::repeats).
-constexpr size_t kRepeatedLanesMax = 64;
-constexpr size_t kRepeatsMin = 8;
+// A run stays scalar for pass_cse when its lanes compute at most this many
+// distinct terms, each at least kRepeatsMin times on average
+// (Reroller::repeats).
+constexpr size_t kRepeatedLanesMax = 512;
+constexpr size_t kRepeatsMin = 3;
+// Small single-element compound terms (above kPlainSumMax) stay scalar when
+// vectorizing them adds few elementwise ops to amortize gather/reduce overhead,
+// or when an integer-outcome density with expensive lgamma(y + phi) terms
+// repeats outcomes heavily enough for scalar CSE to win.
+constexpr size_t kSmallCompoundMax = 64;
+constexpr int kSmallCompoundMinVecOps = 3;
+
+bool has_outcome_lgamma(uint16_t opcode) {
+  return opcode == OP_NEG_BINOMIAL_LPMF || opcode == OP_NEG_BINOMIAL_2_LPMF ||
+         opcode == OP_NEG_BINOMIAL_2_LOG_LPMF;
+}
 
 bool has_int_groups(uint16_t opcode) {
   return opcode == OP_BINOMIAL_LPMF || opcode == OP_BINOMIAL_LOGIT_LPMF ||
@@ -1204,16 +1215,72 @@ class Reroller {
         }
         counts[it.first->second] += 1.0;
       }
-      if (named && reps.size() * 2 <= c.roots.size())
-        roots = std::move(reps);
-      else
-        counts.clear();
+      if (named && reps.size() * 2 <= c.roots.size()) {
+        // Leave heavily repeated compound terms to pass_cse +
+        // pass_split_target_sums so duplicate terms stay scalar (and avoid
+        // emitting a vector kElementwiseBit + pairwise_sum call for a small
+        // deduplicated set).
+        if (trace_)
+          ::stanli::emit_diagnosticf(
+              "reroll: compound term x%zu (%zu distinct) left to CSE",
+              c.roots.size(), reps.size());
+        return 0;
+      }
+      counts.clear();
     }
     const Pending p = start();
     const Lanes l = node_lanes(roots);
     if (!l.v.valid() || (l.invariant && counts.empty())) {
       b_.rollback(p.mark);
       return 0;
+    }
+    // Small w==1 compound runs: skip when there are too few vector elementwise
+    // ops to amortize gather/reduce overhead, or when an outcome-dependent
+    // lgamma density repeats outcomes enough for scalar CSE to collapse them.
+    if (c.roots.size() <= kSmallCompoundMax) {
+      std::vector<int64_t> skey;
+      std::vector<size_t> sown;
+      int dens = 0;
+      bool wide = false;
+      shape(c.roots[0], skey, sown, &dens, &wide);
+      bool multi_elem = false;
+      bool outcome_cse = false;
+      for (size_t q : sown) {
+        const Op op = m_.op(body_ops_[q]);
+        int64_t w = 1;
+        if (density_node(op, &w)) {
+          if (w > 1) multi_elem = true;
+          if (!outcome_cse && has_outcome_lgamma(m_.sites[op.aux].opcode)) {
+            std::unordered_set<int32_t> uniq_y;
+            for (ValueId r : c.roots) {
+              std::vector<int64_t> rk;
+              std::vector<size_t> ro;
+              int rd = 0;
+              bool rw = false;
+              shape(r, rk, ro, &rd, &rw);
+              for (size_t rq : ro) {
+                const Op rop = m_.op(body_ops_[rq]);
+                if (rop.kind == OpKind::CallKernel &&
+                    m_.sites[rop.aux].opcode == m_.sites[op.aux].opcode &&
+                    !m_.sites[rop.aux].idata.empty()) {
+                  uniq_y.insert(m_.sites[rop.aux].idata[0]);
+                }
+              }
+            }
+            if (uniq_y.size() * 2 <= c.roots.size()) outcome_cse = true;
+          }
+        }
+      }
+      if (!multi_elem &&
+          (vector_ops_ < kSmallCompoundMinVecOps || outcome_cse)) {
+        b_.rollback(p.mark);
+        if (trace_)
+          ::stanli::emit_diagnosticf(
+              "reroll: compound term x%zu skipped (vector_ops=%d "
+              "outcome_cse=%d)",
+              c.roots.size(), vector_ops_, (int)outcome_cse);
+        return 0;
+      }
     }
     ValueId terms = l.v;
     if (!counts.empty()) {
