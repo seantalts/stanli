@@ -9,10 +9,12 @@
 //
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/bound_transform.hpp>
+#include <stanli/compile.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/unconstrain.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/constraint/corr_constrain.hpp>
@@ -45,8 +47,7 @@ int64_t matrix_rows(const KernelCtx& ctx) {
   return ctx.n_idata > 0 ? ctx.idata[0] : 0;
 }
 
-// The arithmetic is in bound_transform.hpp, which the register program's
-// callable transforms share.
+// The arithmetic is in bound_transform.hpp, which unconstrain.cpp shares.
 bound::Args bound_args(KernelCtx& ctx) {
   bound::Args c;
   c.n = ctx.in[0].len;
@@ -1223,6 +1224,92 @@ void free_structured_bwd(KernelCtx& ctx) {
   }
 }
 
+// Forward-only transform_inits kernels wrapping unconstrain_leaf /
+// constrain_leaf per batch. All inputs (values and bounds) and outputs are in
+// StanLIR graph order (outer-major arrays, column-major matrix leaves), which
+// matches the arena leaf order.
+void init_unconstrain_fwd(KernelCtx& ctx) {
+  const auto* spec = static_cast<const InitTransformSpec*>(ctx.udata);
+  if (spec == nullptr)
+    throw std::invalid_argument("OP_INIT_UNCONSTRAIN: missing spec");
+  if (spec->batches == 0 || spec->inner_con == 0) return;
+  const int64_t total_con = spec->batches * spec->inner_con;
+  const int64_t total_free = spec->batches * spec->inner_free;
+  if (ctx.n_in < 1 || ctx.in[0].len < total_con || ctx.out.len < total_free)
+    throw std::invalid_argument("OP_INIT_UNCONSTRAIN: span length mismatch");
+  std::vector<TransformArg> args;
+  args.reserve(static_cast<size_t>(ctx.n_in - 1));
+  for (int64_t b = 0; b < spec->batches; ++b) {
+    args.clear();
+    for (int k = 1; k < ctx.n_in; ++k) {
+      const Desc& bound = ctx.in[k];
+      if (bound.len == 0)
+        throw CompileError("a bound of " + spec->name +
+                           " evaluated to nothing");
+      if (bound.len == 1) {
+        args.push_back(TransformArg{bound.data, 1});
+      } else {
+        if ((b + 1) * spec->inner_con > bound.len)
+          throw CompileError("a bound of " + spec->name +
+                             " is shorter than the value it bounds");
+        args.push_back(
+            TransformArg{bound.data + b * spec->inner_con, spec->inner_con});
+      }
+    }
+    try {
+      unconstrain_leaf(spec->kind, spec->leaf_dims,
+                       ctx.in[0].data + b * spec->inner_con, args,
+                       ctx.out.data + b * spec->inner_free);
+    } catch (const CompileError&) {
+      throw;
+    } catch (const std::exception& e) {
+      throw CompileError(std::string(e.what()) + " (starting value for " +
+                         spec->name + ")");
+    }
+  }
+}
+
+void init_constrain_fwd(KernelCtx& ctx) {
+  const auto* spec = static_cast<const InitTransformSpec*>(ctx.udata);
+  if (spec == nullptr)
+    throw std::invalid_argument("OP_INIT_CONSTRAIN: missing spec");
+  if (spec->batches == 0 || spec->inner_con == 0) return;
+  const int64_t total_free = spec->batches * spec->inner_free;
+  const int64_t total_con = spec->batches * spec->inner_con;
+  if (ctx.n_in < 1 || ctx.in[0].len < total_free || ctx.out.len < total_con)
+    throw std::invalid_argument("OP_INIT_CONSTRAIN: span length mismatch");
+  std::vector<TransformArg> args;
+  args.reserve(static_cast<size_t>(ctx.n_in - 1));
+  for (int64_t b = 0; b < spec->batches; ++b) {
+    args.clear();
+    for (int k = 1; k < ctx.n_in; ++k) {
+      const Desc& bound = ctx.in[k];
+      if (bound.len == 0)
+        throw CompileError("a bound of " + spec->name +
+                           " evaluated to nothing");
+      if (bound.len == 1) {
+        args.push_back(TransformArg{bound.data, 1});
+      } else {
+        if ((b + 1) * spec->inner_con > bound.len)
+          throw CompileError("a bound of " + spec->name +
+                             " is shorter than the value it bounds");
+        args.push_back(
+            TransformArg{bound.data + b * spec->inner_con, spec->inner_con});
+      }
+    }
+    try {
+      constrain_leaf(spec->kind, spec->leaf_dims,
+                     ctx.in[0].data + b * spec->inner_free, args,
+                     ctx.out.data + b * spec->inner_con);
+    } catch (const CompileError&) {
+      throw;
+    } catch (const std::exception& e) {
+      throw CompileError(std::string(e.what()) + " (starting value for " +
+                         spec->name + ")");
+    }
+  }
+}
+
 }  // namespace
 
 bool constant_lub_log_diff(const double* lb, int64_t lb_len, const double* ub,
@@ -1244,6 +1331,10 @@ bool constant_lub_log_diff(const double* lb, int64_t lb_len, const double* ub,
 }
 
 void register_constrain_kernels() {
+  register_kernel(OP_INIT_UNCONSTRAIN,
+                  Kernel{init_unconstrain_fwd, nullptr, nullptr});
+  register_kernel(OP_INIT_CONSTRAIN,
+                  Kernel{init_constrain_fwd, nullptr, nullptr});
   register_kernel(OP_FREE_STRUCTURED,
                   Kernel{free_structured_fwd, free_structured_bwd, nullptr});
   register_kernel(OP_CHECK_OFFSET_MULTIPLIER,

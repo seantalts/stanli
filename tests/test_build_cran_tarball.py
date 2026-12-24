@@ -126,7 +126,7 @@ class InventoryTest(unittest.TestCase):
         # A source that is both listed and in a bundle would be compiled
         # twice and define its symbols twice.
         bundled = cran.bundled_sources(REPO, cxx)
-        self.assertIn("runtime/src/program_transform.cpp", bundled)
+        self.assertIn("runtime/kernels/constrain.cpp", bundled)
         self.assertEqual(sorted(set(bundled) & set(cxx)), [])
         self.assertEqual(len(bundled), len(set(bundled)))
 

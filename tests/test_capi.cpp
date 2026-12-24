@@ -4752,6 +4752,67 @@ void expect_unconstrain_inits_partial() {
     }
   }
 
+  // 5f. Chained omitted parameter dependencies (a -> b -> c) plus
+  // runtime-guarded branch over a supplied parameter so omitted u=(0,0) is
+  // constrained only when the runtime branch is taken.
+  {
+    const char* code =
+        "parameters {\n"
+        "  real<lower=0> a;\n"
+        "  real<lower=a> b;\n"
+        "  real<lower=b> c;\n"
+        "  unit_vector[2] u;\n"
+        "  real<lower=(c > 10 ? u[1] : 0)> d;\n"
+        "}\n"
+        "model {\n"
+        "  a ~ exponential(1); b ~ normal(a, 1); c ~ normal(b, 1);\n"
+        "  u ~ std_normal(); d ~ exponential(1);\n"
+        "}\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      // a = exp(0.5), b = a + exp(0.25), c supplied = b + exp(0.75) < 10.
+      const double a_val = std::exp(0.5);
+      const double b_val = a_val + std::exp(0.25);
+      const double c_val = b_val + std::exp(0.75);
+      const std::vector<double> fb = {0.5, 0.25, 0.0, 0.0, 0.0, 0.0};
+      char json_buf[256];
+      std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g, \"d\": 2.0}",
+                    c_val);
+      std::vector<double> out(6, -99.0);
+      if (stanli_unconstrain_inits_partial(
+              m, json_buf, fb.data(), 6, out.data(), 6, err, sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL chained omitted deps (untaken branch) threw: %s\n",
+                    err);
+      } else if (out[0] != 0.5 || out[1] != 0.25 ||
+                 std::abs(out[2] - 0.75) > 1e-9 || out[3] != 0.0 ||
+                 out[4] != 0.0 || std::abs(out[5] - std::log(2.0)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL chained omitted deps values mismatch\n");
+      }
+      // Now supply c = 20.0 > 10 so the runtime branch IS taken and u=(0,0)
+      // must reject, while u=(0.6,0.8) succeeds with lower bound 0.6.
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb.data(), 6, out.data(), 6, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL runtime branch accepted singular u=(0,0)\n");
+      }
+      const std::vector<double> fb_ok = {0.5, 0.25, 0.0, 0.6, 0.8, 0.0};
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb_ok.data(), 6, out.data(), 6, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL runtime branch valid u threw: %s\n", err);
+      } else if (std::abs(out[5] - std::log(2.0 - 0.6)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL runtime branch d got %.17g want %.17g\n", out[5],
+                    std::log(2.0 - 0.6));
+      }
+      stanli_model_free(m);
+    }
+  }
+
   // 6. Coupled whitened model: empty {} preserves fallback_q in whitened
   // coordinates, and partial init merges in base unconstrained coordinates.
   {
@@ -5258,6 +5319,179 @@ void expect_callback_print_each_evaluation() {
               per_evaluation[0] > 0 && per_evaluation[1] == per_evaluation[0]);
   stanli_capture_messages(0);
   stanli_model_free(model);
+}
+
+// Transformed-data csr_extract_w(f(x)) executes an effectful f(x) exactly once
+// in exact statement order, and preserves preceding prints when f(x) rejects.
+void test_csr_extract_effect_order() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [[1.0, 0.0], [0.0, 2.0]]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(w)); }\n",
+        "csr_extract_print_once.stan");
+    expect_true("csr_extract print-once model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("csr_extract print-once constructs: ") + err,
+                  m != nullptr);
+      expect_eq("csr_extract prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 6.0, lp = 0.0, grad = 0.0;
+        expect_true("csr_extract print-once grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // 2 * [[1, 0], [0, 2]] has w = [2, 4], sum(w) = 6 => lp = 0 at q = 6.
+        expect_near("csr_extract print-once lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  matrix f(matrix x) {\n"
+        "    print(\"IN_F\");\n"
+        "    reject(\"CSR_BOOM\");\n"
+        "    return 2 * x;\n"
+        "  }\n"
+        "}\n"
+        "data { matrix[2, 2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[2] w = csr_extract_w(f(x));\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta); }\n",
+        "csr_extract_reject_order.stan");
+    expect_true("csr_extract reject model compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true("csr_extract rejecting f fails model construction",
+                  m == nullptr);
+      expect_true(std::string("csr_extract rejection names CSR_BOOM: ") + err,
+                  std::string(err).find("CSR_BOOM") != std::string::npos);
+      expect_eq("csr_extract rejecting f preserves BEFORE and IN_F prints",
+                msgs, "BEFORE\nIN_F\n");
+      if (m != nullptr) stanli_model_free(m);
+    }
+  }
+}
+
+// Concrete extent expressions inside user functions called from transformed
+// data (both pure and effectful extent helpers).
+void test_udf_concrete_extent_in_td() {
+  if (!stanli_has_embedded_stanc()) return;
+  const char* data_json = R"({"x": [2.0, 3.0]})";
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  vector f(data vector x) {\n"
+        "    print(\"IN_F\");\n"
+        "    return rep_vector(1, to_int(sum(x)));\n"
+        "  }\n"
+        "  vector g(data vector x) {\n"
+        "    vector[to_int(mean(x) * 2)] out = rep_vector(2, to_int(mean(x) * "
+        "2));\n"
+        "    return out;\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  vector[5] b = g(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - (sum(a) + sum(b))); }\n",
+        "udf_concrete_extent_td.stan");
+    expect_true("udf concrete extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf concrete extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf concrete extent td prints BEFORE, IN_F once, AFTER", msgs,
+                "BEFORE\nIN_F\nAFTER\n");
+      if (m != nullptr) {
+        double q = 15.0, lp = 0.0, grad = 0.0;
+        expect_true("udf concrete extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        // sum(a) = 5, sum(b) = 10 => target = 0 at q = 15.
+        expect_near("udf concrete extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
+  {
+    const Compilation c = compile(
+        "functions {\n"
+        "  int get_n(data vector x) {\n"
+        "    print(\"GET_N\");\n"
+        "    return to_int(mean(x) * 2);\n"
+        "  }\n"
+        "  vector f(data vector x) {\n"
+        "    return rep_vector(1, get_n(x));\n"
+        "  }\n"
+        "}\n"
+        "data { vector[2] x; }\n"
+        "transformed data {\n"
+        "  print(\"BEFORE\");\n"
+        "  vector[5] a = f(x);\n"
+        "  print(\"AFTER\");\n"
+        "}\n"
+        "parameters { real theta; }\n"
+        "model { target += -0.5 * square(theta - sum(a)); }\n",
+        "udf_effectful_extent_td.stan");
+    expect_true("udf effectful extent td compiles: " + c.error, c.ok);
+    if (c.ok) {
+      stanli_capture_messages(1);
+      char err[8192]{};
+      stanli_model* m = stanli_model_new_with_opts(c.mir.c_str(), data_json,
+                                                   nullptr, err, sizeof err);
+      const std::string msgs = take_messages();
+      stanli_capture_messages(0);
+      expect_true(std::string("udf effectful extent td constructs: ") + err,
+                  m != nullptr);
+      expect_eq("udf effectful extent td prints BEFORE, GET_N once, AFTER",
+                msgs, "BEFORE\nGET_N\nAFTER\n");
+      if (m != nullptr) {
+        double q = 5.0, lp = 0.0, grad = 0.0;
+        expect_true("udf effectful extent td grad",
+                    stanli_grad(m, &q, &lp, &grad) == 0);
+        expect_near("udf effectful extent td lp", lp, 0.0);
+        stanli_model_free(m);
+      }
+    }
+  }
 }
 
 // Tuple names as CmdStan's generated constrained_param_names and
@@ -7935,6 +8169,8 @@ int main() {
   expect_parameter_declarations();
   expect_complex_data_declarations();
   expect_callback_print_each_evaluation();
+  test_csr_extract_effect_order();
+  test_udf_concrete_extent_in_td();
   expect_parameterless_unconstrain();
   expect_parameterless_sampling();
   expect_whiten_width_overflow_refused();

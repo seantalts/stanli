@@ -1,7 +1,7 @@
-// Compile-time description of a legacy algebra_solver call.  The algebraic
-// system remains callable after lowering because the root finder chooses the
-// unknown vector values at runtime.  This owns the MIR function table, data,
-// tolerances, and (when possible) a compiled StanLIR program for the system.
+// Compile-time description of an algebra_solver call. The algebraic system
+// remains callable after lowering because the root finder chooses the unknown
+// vector values at runtime. Holds the compiled StanLIR program, data, and
+// tolerances.
 #ifndef STANLI_ALGEBRA_HPP
 #define STANLI_ALGEBRA_HPP
 
@@ -15,14 +15,11 @@ namespace stanli {
 struct AlgebraSpec : RetainedCallback {
   enum Solver { Powell, Newton };
 
-  // Compatibility name retained for tooling/tests; storage and lookup live
-  // in the shared RetainedCallback base.
   std::string system_name;
-  const mir::FunDef* system() const { return callback(system_name); }
 
   // Variadic solve_* calls pack all active real callback arguments into the
   // kernel's second input and all data reals into x_r. `args` reconstructs
-  // the original positional signature for the compiled/interpreted callback.
+  // the original positional signature for the compiled callback.
   bool variadic = false;
   // Newton's first control is its scaling step, kept under the Powell name.
   double relative_tolerance = 1e-10;
@@ -41,8 +38,7 @@ struct AlgebraSpec : RetainedCallback {
 
 // Algebra systems take (unknown, ...) while the callback convention leads
 // with a scalar time. A synthetic, unused time formal lets the callback
-// compiler take the system unchanged; the retained definition keeps the
-// source signature for the interpreter fallback.
+// compiler take the system unchanged.
 inline mir::FunDef with_leading_time(const mir::FunDef& system) {
   mir::FunDef adapted = system;
   adapted.arg_names.insert(adapted.arg_names.begin(), "__stanli_unused_time");

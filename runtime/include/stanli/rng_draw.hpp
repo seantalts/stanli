@@ -2,9 +2,9 @@
 //
 // WaRng is the stream a caller owns while drawing: one per chain or thread,
 // never one per model. The draw helpers below are the one implementation of
-// each RNG family that the OP_RNG kernel, write_array's StanLIR programs and
-// the transformed-data interpreter (interpreted_rng_call) all call, so every
-// path invokes the exact same Stan Math function with the exact same stream.
+// each RNG family that the OP_RNG kernel calls across transformed data and
+// write_array, so every path invokes the exact same Stan Math function with
+// the exact same stream.
 #ifndef STANLI_RNG_DRAW_HPP
 #define STANLI_RNG_DRAW_HPP
 
@@ -22,8 +22,6 @@
 #include <vector>
 
 namespace stanli {
-
-class MirInterp;
 
 // The generated-quantities RNG stream. The CALLER owns it, because a
 // stream belongs to whoever is drawing rather than to the model: two
@@ -44,8 +42,9 @@ class WaRng {
 };
 
 // The draw helpers for the families rng_family.hpp classifies. One helper
-// per family, shared by OP_RNG and the transformed-data interpreter, so both
-// paths invoke the exact same Stan Math function with the exact same stream.
+// per family, called by OP_RNG across transformed data and write_array, so
+// every path invokes the exact same Stan Math function with the exact same
+// stream.
 double scalar_rng_draw(ScalarRng family, const double* args, size_t nargs,
                        WaRng& rng);
 // Preserve language scalar/container identity even for zero/one elements.
@@ -78,13 +77,6 @@ struct RngDraw {
 };
 RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
                          size_t nargs, WaRng& rng);
-
-// The interpreter's RNG vocabulary: every `_rng` spelling transformed data
-// can draw, evaluated with `in` and advancing `rng`. Returns false for a name
-// outside the vocabulary; the caller then falls through to its remaining hooks
-// and finally to "unsupported".
-bool interpreted_rng_call(MirInterp& in, const mir::Expr& e,
-                          DataMap::Entry* out, WaRng& rng);
 
 }  // namespace stanli
 

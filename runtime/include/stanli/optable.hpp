@@ -181,7 +181,9 @@ int cold_choose(int n, int k);
   X(OP_EIGENDECOMPOSE_SYM)            \
   X(OP_SVD)                           \
   X(OP_DIAG_MULTIPLY)                 \
-  X(OP_FREE_STRUCTURED)
+  X(OP_FREE_STRUCTURED)               \
+  X(OP_INIT_UNCONSTRAIN)              \
+  X(OP_INIT_CONSTRAIN)
 
 // Scalar densities, one line each: this list generates the opcode, the
 // name, the kernel, its registration, and the lowering table entry

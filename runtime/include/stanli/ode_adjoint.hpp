@@ -12,7 +12,6 @@ namespace stanli {
 
 struct OdeAdjointSpec : RetainedCallback {
   std::string rhs_name;
-  const mir::FunDef* rhs() const { return callback(rhs_name); }
 
   double relative_tolerance_forward = 0;
   std::vector<double> absolute_tolerance_forward;

@@ -144,9 +144,8 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
              static_cast<int64_t>(mir_text.size()));
   Lowering lo(data, prep, dumper, "log_prob", WaRng(seed));
   lo.compile_options = options;
-  // Every model lowers directly from MIR to one StanLIR program per entry
-  // point (lower_direct.cpp); MirInterp runs only transformed data and the
-  // constrained inits.
+  // Every section lowers directly from MIR to StanLIR (transformed data,
+  // log_prob, write_array, and transform_inits).
   CompiledModel cm = lower_direct(lo, *prog, lo.compile_options);
   for (const mir::OutputVar& out : prog->output_vars)
     if (!out.annotations.empty())
@@ -154,12 +153,11 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   cm.transform_inits = transform_inits_of(
       cm, prog,
       std::make_shared<const std::map<std::string, DataMap::Entry>>(
-          std::move(lo.td.env())));
+          std::move(lo.td_env)));
   prep.plain("compile", "total", compile_time);
   prep.report();
   cm.execution_report = report_enabled;
   if (report_enabled) {
-    execution_trace.check();
     emit_diagnostic(execution_report(cm, &execution_trace));
   }
   return cm;

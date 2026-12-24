@@ -7,8 +7,7 @@
 // pins three things at once.
 //
 //   * the discriminator: a matrix divisor is a solve, a scalar divisor and
-//     `./` are not, and the compiled program must pick the same one the MIR
-//     interpreter picks (mir_interp.hpp, `LDivide__`);
+//     `./` are not (`LDivide__` / `Divide__`);
 //   * the numbers: lp and gradient against a var reference that calls the
 //     same stan::math functions CmdStan's generated code would, in the same
 //     order, for all four shapes -- matrix/matrix, row_vector/matrix,
@@ -196,10 +195,8 @@ int main() {
       expect_ulp("grad[" + std::to_string(i) + "]", grad[i], gref[i], 10);
   }
 
-  // Generated quantities: the whole section lowers, so the compiled program --
-  // not the per-draw interpreter -- produces the CSV row. That is the point of
-  // giving the solves kernels at all; a truncated write_array drags the
-  // entire section through mir_interp.hpp for every draw.
+  // Generated quantities: the whole section lowers to a compiled StanLIR
+  // program that produces the CSV row.
   check(cm.write_array.has_value(), "solve has a write_array");
   check(!cm.write_array->truncated, "solve write_array not truncated: " +
                                         cm.write_array->truncated.value_or(""));
@@ -217,8 +214,7 @@ int main() {
   }
   check(row.size() == names.size(), "one value per column name");
 
-  // Generated quantities run at double, so the reference is the prim call
-  // -- which is also exactly what mir_interp.hpp evaluates.
+  // Generated quantities run at double, so the reference is the prim call.
   {
     Eigen::VectorXd vd(3);
     Eigen::RowVectorXd rvd(3);

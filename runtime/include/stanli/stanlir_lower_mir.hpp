@@ -35,6 +35,7 @@
 #ifndef STANLI_STANLIR_LOWER_MIR_HPP
 #define STANLI_STANLIR_LOWER_MIR_HPP
 
+#include <stanli/data.hpp>
 #include <stanli/function_view_shape.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/rhs_arg.hpp>
@@ -104,6 +105,8 @@ struct LowerResult {
   // whether or not ModelLowerOptions::include_jacobian added it. Without
   // one, the programs for both settings are the same.
   bool jacobian_terms = false;
+  // Whether any OP_RNG draw site was emitted during lowering.
+  bool used_rng = false;
   int restarts = 0;
 };
 
@@ -218,6 +221,13 @@ struct ParamRead {
 struct ModelLowerOptions {
   const FunMap* funs = nullptr;
   bool in_write_array = false;
+  // Permit `_rng` calls outside write_array (e.g., transformed data).
+  bool allow_rng = false;
+  // Suppress FnPrint statements (e.g., data-extent probes).
+  bool suppress_print = false;
+  // Bind concrete data values (including real containers) as known constants
+  // so data-dependent control flow, indexing, and sizes fold at compile time.
+  bool fold_reals = false;
   // CmdStan's jacobian__: whether log_prob adds the log Jacobian of each
   // parameter's change of variables, `jacobian +=` terms and the `_jacobian`
   // transforms' terms. False gives the density that CmdStan's optimize
@@ -225,6 +235,9 @@ struct ModelLowerOptions {
   bool include_jacobian = true;
   // The caller's propto__, which `_lupdf` calls inherit.
   bool propto = true;
+  // Refuse propto density calls whose dropped terms depend on autodiff types
+  // unavailable during compile-time evaluation.
+  bool refuse_propto = false;
   // A data-only integer read whose indices the region already resolved.
   std::function<bool(const mir::Expr&, long*)> extern_int;
   std::function<bool(const mir::Expr&, std::vector<long>*,
@@ -232,16 +245,10 @@ struct ModelLowerOptions {
       extern_ints;
   // A data-only real scalar: a caller's variable, or a complete UDF call
   // (which handles recursion without inlining a call tree), evaluated once
-  // by the host's data interpreter. The region substitutes its known
+  // by the host's compile-time evaluator. The region substitutes its known
   // integer locals first; it does not call the hook for an expression that
   // reads any other local.
   std::function<bool(const mir::Expr&, double*)> extern_real;
-  // A data-only call (real, or an integer array) that the lowerer has no
-  // rule for, such as csr_extract_w of data: its values in graph order and
-  // its view, evaluated once by the host's data interpreter. The same
-  // substitution of known integer locals applies as for extern_real.
-  std::function<bool(const mir::Expr&, OuterValue*, std::vector<double>*)>
-      extern_value;
   // Refuses a program whose plain function has more ops than this before
   // reverse-mode AD runs, so an oversized body costs no adjoint (0: no
   // limit).
@@ -262,15 +269,11 @@ struct ModelLowerOptions {
   // values. False for a name that is not data.
   std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
       bind_data;
+  // Raw DataMap lookup for FnReadData(dst, context__, "key") in prepare_data.
+  std::function<bool(const std::string&, DataMap::Entry*)> read_data;
   // write_array: each FnWriteParam is a column, returned as the next
   // result and described in LowerResult::columns.
   bool write_columns = false;
-  // A multiple assignment from a library call whose arguments are all data
-  // (csr_extract, svd of data): the host evaluates it while it compiles and
-  // returns each result's values in graph order, given the targets' views.
-  std::function<bool(const mir::Stmt&, const std::vector<OuterValue>&,
-                     std::vector<std::vector<double>>*)>
-      fold_results;
   ReduceSumPolicy reduce_sum;
 };
 
@@ -351,12 +354,135 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 
 // A standalone Stan function called with fixed integer arguments and fixed
 // shapes. Real arguments become inactive live-ins, in graph order, named
-// after their formals; integer arguments are compile-time constants. The
-// one output, "result", holds the return value in graph order, and
-// out_views[0] describes its shape.
+// after their formals; integer arguments are compile-time constants. When
+// `fold_reals` is true, concrete scalar/container argument values in
+// `CallbackArg::reals` (in graph order) are bound as known constants instead
+// of live-ins, enabling data-dependent return shapes and noncanonical integer
+// mirrors to lower. Outputs match `f.results` (0 for void, 1 for ordinary,
+// N for tuple-returning functions) in `out_views`; zero-length outputs are
+// omitted from `program->outs`.
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
-                                        const std::vector<CallbackArg>& args);
+                                        const std::vector<CallbackArg>& args,
+                                        bool fold_reals = false);
+
+// One parameter leaf as transform_inits reads and writes it.
+struct TransformInitsParam {
+  std::string name;
+  std::string key;
+  std::vector<int64_t> dims;
+  int64_t constrained_len = 1;
+  int64_t free_len = 0;
+  int leaf_rank = 0;
+  // Offset into the supplied_in LiveIn when !omitted && constrained_len > 0.
+  int64_t supplied_offset = 0;
+  bool omitted = false;
+};
+
+struct TransformInitsOptions {
+  const FunMap* funs = nullptr;
+  std::vector<TransformInitsParam> params;
+  int64_t total_supplied = 0;
+  int64_t total_free = 0;
+  bool partial = false;
+  // A base_env (data / transformed data) variable: its view and values in
+  // graph order. False for a name not in base_env.
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  // Unconstrained leaf size for a transform kind and leaf dimensions.
+  std::function<int64_t(mir::Transform::Kind, const std::vector<int64_t>&)>
+      free_leaf_size;
+};
+
+// Lowers stanc3's `transform_inits` section into a forward-only StanLIR
+// program. Inputs are a single flat LiveIn of all supplied constrained
+// parameters in graph order (when total_supplied > 0), followed by
+// fallback_q (when partial && total_free > 0). Outputs are the free
+// unconstrained slices in declaration / write order. Omitted parameters copy
+// their fallback_q slice directly to outputs and materialize lazily via
+// OP_INIT_CONSTRAIN only on a live read.
+LowerResult lower_mir_transform_inits(const std::vector<mir::Stmt>& body,
+                                      const TransformInitsOptions& options);
+
+// Options for lowering a slice [start, end) of `prepare_data` statements
+// (transformed data + data checks/loads) into a forward-only VM program.
+struct PrepareDataOptions {
+  const FunMap* funs = nullptr;
+  bool allow_rng = true;
+  bool suppress_print = false;
+  bool fold_reals = false;
+  bool propto = true;
+  bool refuse_propto = true;
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  std::function<bool(const std::string&, DataMap::Entry*)> read_data;
+  std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
+      higher_order;
+  // Optional: input variable names whose top-level Decl and direct FnReadData
+  // statements are skipped (prebound fast path).
+  const std::set<std::string>* skip_prebound_inputs = nullptr;
+  // Optional: input variable names that may hydrate from read_data on an
+  // uninitialized top-level Decl.
+  const std::set<std::string>* input_names = nullptr;
+  // Optional: compile-time integer evaluator used only during single-statement
+  // recovery when an extent/index expression calls a non-folding op.
+  std::function<bool(const mir::Expr&, long*)> fallback_int;
+  WaRng* rng = nullptr;
+};
+
+struct PrepareDataOutput {
+  std::string name;
+  OuterValue view;
+  bool known = false;
+  std::vector<double> known_values;  // graph order, when known
+  int output_index = -1;             // index into program->outs when !known
+};
+
+struct PrepareDataResult {
+  bool ok = false;
+  std::string why;
+  // When !ok: absolute index in `body` of the statement that refused.
+  size_t refused_stmt_index = 0;
+  // True when !ok is a recoverable Lowerer refusal (eligible for chunk split
+  // or compound-statement stepping) rather than a hard semantic error.
+  bool recoverable_refusal = false;
+  std::shared_ptr<const StanLirProgram> program;
+  std::vector<PrepareDataOutput> outputs;
+  bool used_rng = false;
+  bool needs_run = false;
+};
+
+PrepareDataResult lower_mir_prepare_data(const std::vector<mir::Stmt>& body,
+                                         size_t start, size_t end,
+                                         const PrepareDataOptions& options);
+
+// Options for evaluating a single MIR expression against host data/int
+// bindings via StanLIR (with an O(1) constant-fold fast path that skips
+// building a StanLirProgram/StanLirRunner when the expression folds cleanly).
+struct EvalExprOptions {
+  const FunMap* funs = nullptr;
+  bool suppress_print = false;
+  bool fold_reals = false;
+  bool propto = true;
+  bool refuse_propto = true;
+  bool allow_rng = false;
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>
+      higher_order;
+  WaRng* rng = nullptr;
+};
+
+struct EvalExprResult {
+  bool ok = false;
+  std::string why;
+  OuterValue view;
+  std::vector<double> values;  // graph order
+  bool used_rng = false;
+};
+
+EvalExprResult eval_mir_expr(const mir::Expr& e,
+                             const EvalExprOptions& options);
 
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs

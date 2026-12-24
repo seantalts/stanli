@@ -51,14 +51,10 @@ std::vector<double> row_of(const Executor& wex, const CompiledModel& cm) {
       row.push_back(wex.value_ptr(col.slot)[col.storage_index(i)]);
   return row;
 }
-// The compiled program run with the MIR interpreter forbidden.
+// The compiled program run via StanLIR.
 std::vector<double> run_compiled_only(Executor& wex, const CompiledModel& cm,
                                       WaRng& rng) {
-  ExecutionTrace trace;
-  trace.forbid_mir = true;
-  ExecutionTraceScope scope(trace);
   wex.run_forward_only(EvalState{&rng});
-  trace.check();
   return row_of(wex, cm);
 }
 

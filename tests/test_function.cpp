@@ -165,12 +165,30 @@ int main() {
     tuple_args.set_real("x", 1.5);
     tuple_args.set_real("p.1", 4.0);
     tuple_args.set_int("p.2", 3);
-    const std::vector<DataMap::Entry> leaves = tupled.results(tuple_args);
-    check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
-              leaves[0].dims.empty() &&
-              leaves[1].r == std::vector<double>({1.5, 1.5, 1.5}) &&
-              leaves[1].dims == std::vector<int64_t>{3},
-          "a tuple function returns each leaf");
+    tupled.set_execution_report(true);
+    {
+      stanli_test::StdoutCapture diagnostic(stderr);
+      const std::vector<DataMap::Entry> leaves = tupled.results(tuple_args);
+      const auto report = diagnostic.finish();
+      check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
+                leaves[0].dims.empty() &&
+                leaves[1].r == std::vector<double>({1.5, 1.5, 1.5}) &&
+                leaves[1].dims == std::vector<int64_t>{3} &&
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos,
+            "a tuple function returns each leaf on StanLIR");
+    }
+    {
+      DataMap empty_tuple_args = tuple_args;
+      empty_tuple_args.set_int("p.2", 0);
+      const std::vector<DataMap::Entry> leaves =
+          tupled.results(empty_tuple_args);
+      check(leaves.size() == 2 && leaves[0].r == std::vector<double>{6.0} &&
+                leaves[0].dims.empty() && leaves[1].r.empty() &&
+                leaves[1].dims == std::vector<int64_t>{0},
+            "a tuple function preserves zero-length leaves");
+    }
     throws_with([&] { tupled(tuple_args); }, "returns a tuple",
                 "a tuple function refuses a single-result call");
 
@@ -215,8 +233,8 @@ int main() {
       check(got.r == want && got.dims == std::vector<int64_t>{n},
             "specialization follows every integer value and zero extent");
     }
-    // Isolated signatures after saturation use the established value engine;
-    // a repeated new signature then promotes without repeated compilation.
+    // Isolated signatures after saturation compile ephemerally without
+    // evicting cached plans; a repeated new signature then promotes into cache.
     for (int n : {20, 21}) {
       DataMap input;
       input.set_real("x", .5);
@@ -226,8 +244,11 @@ int main() {
       const auto report = diagnostic.finish();
       check(
           got.r.size() == (size_t)n &&
+              report.find("\"value_engine\":\"stanlir\"") !=
+                  std::string::npos &&
+              report.find("\"interpreter_events\":[]") != std::string::npos &&
               report.find("awaiting a repeated signature") != std::string::npos,
-          "one-off signatures avoid recompilation after cache saturation");
+          "one-off signatures avoid cache eviction after cache saturation");
     }
     {
       DataMap input;
@@ -358,8 +379,32 @@ int main() {
       const int n = x > 0 ? 2 : 3;
       check(got.r == std::vector<double>(n, x) &&
                 got.dims == std::vector<int64_t>{n} &&
-                report.find("\"event\":") != std::string::npos,
-            "shape-changing returns refuse without caching a real value");
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos &&
+                report.find("\"event\":") == std::string::npos,
+            "shape-changing returns run via concrete StanLIR specialization");
+    }
+    {
+      Function dynamic_print(
+          "functions {\n"
+          "  vector dyn_p(real x) {\n"
+          "    print(\"dyn:\", x);\n"
+          "    if (x > 0) return rep_vector(x, 2);\n"
+          "    return rep_vector(x, 3);\n"
+          "  }\n"
+          "}\n",
+          "dyn_p");
+      for (double x : {1., -1.}) {
+        DataMap input;
+        input.set_real("x", x);
+        stanli_test::StdoutCapture capture;
+        const auto got = compiled_call(dynamic_print, input);
+        const int n = x > 0 ? 2 : 3;
+        check(got.r == std::vector<double>(n, x) &&
+                  capture.finish() == "dyn:" + std::to_string((int)x) + "\n",
+              "concrete specialization executes print exactly once");
+      }
     }
     Function observed(source, "observed");
     for (double x : {1., -1., 2.}) {
@@ -385,11 +430,11 @@ int main() {
         throws_with([&] { (void)guarded(input); }, "linspaced_vector",
                     "constructor error occurs only on the executed branch");
       else
-        check(guarded(input).r == std::vector<double>{x},
-              "compile-time domain errors refuse without rejecting an untaken "
-              "branch");
+        check(compiled_call(guarded, input).r == std::vector<double>{x},
+              "compile-time constructor errors defer without rejecting an "
+              "untaken branch");
       check(capture.finish() == "checked:" + std::to_string((int)x) + "\n",
-            "refused speculative compilation preserves exactly one print");
+            "deferred constructor compilation preserves exactly one print");
     }
     Function rng(source, "unseeded_rng");
     throws_with([&] { (void)rng(DataMap{}); }, "normal_rng",
@@ -449,10 +494,10 @@ int main() {
             "integer fallback preserves negative division and remainder");
     }
     Function noop(source, "noop");
-    const auto empty_result = noop(DataMap{});
+    const auto empty_result = compiled_call(noop, DataMap{});
     check(empty_result.r.empty() && empty_result.i.empty() &&
               empty_result.dims.empty(),
-          "void fallback preserves the empty result writer call");
+          "void function compiles on StanLIR and preserves empty writer call");
 
     Function real_identity(source, "real_identity");
     const DataMap::Entry promoted_real = compiled_call(real_identity, ints);
@@ -500,6 +545,10 @@ int main() {
       const auto report = diagnostic.finish();
       check(!got.is_int && got.i.empty() &&
                 got.r == std::vector<double>{1.5 * (double)wide} &&
+                report.find("\"value_engine\":\"stanlir\"") !=
+                    std::string::npos &&
+                report.find("\"interpreter_events\":[]") != std::string::npos &&
+                report.find("\"event\":") == std::string::npos &&
                 report.find("integer input mirrors") != std::string::npos,
             "noncanonical integer mirrors preserve the legacy C++ API result");
       input.set_int("x", (int)wide);
@@ -582,6 +631,102 @@ int main() {
         stanli::evaluate_function(source, "plus_one", ints);
     check(one_shot.i == std::vector<int>({42}),
           "one-shot evaluate_function entry point");
+
+    // Conditional resizing of a zero-length local inside a tuple-returning
+    // standalone function triggers AdoptShape + concrete specialization rather
+    // than leaking an uncaught internal exception.
+    {
+      Function adopt_tuple(
+          "functions {\n"
+          "  tuple(real, real) f(real x) {\n"
+          "    vector[0] v;\n"
+          "    if (x > 0) v = rep_vector(1, 2);\n"
+          "    return (sum(v), x);\n"
+          "  }\n"
+          "}\n",
+          "f");
+      DataMap pos_arg;
+      pos_arg.set_real("x", 1.0);
+      const std::vector<DataMap::Entry> pos = adopt_tuple.results(pos_arg);
+      check(pos.size() == 2 && pos[0].r == std::vector<double>{2.0} &&
+                pos[1].r == std::vector<double>{1.0},
+            "AdoptShape tuple function f(1.0) returns (2, 1)");
+      DataMap neg_arg;
+      neg_arg.set_real("x", -1.0);
+      const std::vector<DataMap::Entry> neg = adopt_tuple.results(neg_arg);
+      check(neg.size() == 2 && neg[0].r == std::vector<double>{0.0} &&
+                neg[1].r == std::vector<double>{-1.0},
+            "AdoptShape tuple function f(-1.0) returns (0, -1)");
+    }
+
+    // Preceding print statements flush before a deferred builtin size check
+    // throws at runtime.
+    {
+      Function print_before_size_err(
+          "functions {\n"
+          "  real f(real x) {\n"
+          "    print(\"BEFORE\");\n"
+          "    return dot_product(rep_vector(x, 1), rep_vector(1, 2));\n"
+          "  }\n"
+          "}\n",
+          "f");
+      DataMap arg;
+      arg.set_real("x", 3.0);
+      stanli_test::StdoutCapture capture;
+      throws_with([&] { (void)print_before_size_err(arg); },
+                  "must match in size",
+                  "dot_product size mismatch throws at runtime");
+      const std::string printed = capture.finish();
+      check(printed.find("BEFORE") != std::string::npos,
+            "preceding print executes before dot_product size error");
+    }
+
+    // Concrete extent expressions inside user functions (sum, non-folding
+    // reductions like mean, local variables, and preceding prints).
+    {
+      const std::string extent_src =
+          "functions {\n"
+          "  vector rep_sum(data vector x) {\n"
+          "    return rep_vector(1, to_int(sum(x)));\n"
+          "  }\n"
+          "  vector rep_mean_print(data vector x) {\n"
+          "    print(\"BEFORE_MEAN\");\n"
+          "    vector[to_int(mean(x) * 2)] out = rep_vector(2, to_int(mean(x) "
+          "* "
+          "2));\n"
+          "    return out;\n"
+          "  }\n"
+          "  vector rep_local_sum(data vector x) {\n"
+          "    real s = sum(x);\n"
+          "    return rep_vector(3, to_int(s));\n"
+          "  }\n"
+          "}\n";
+      DataMap vec_arg;
+      vec_arg.set_real_array("x", {2.0, 3.0});
+      Function rep_sum(extent_src, "rep_sum");
+      const DataMap::Entry sum_res = rep_sum(vec_arg);
+      check(sum_res.r == std::vector<double>({1.0, 1.0, 1.0, 1.0, 1.0}) &&
+                sum_res.dims == std::vector<int64_t>{5},
+            "standalone UDF rep_vector(1, to_int(sum(x))) evaluates concrete "
+            "extent");
+      Function rep_mean_print(extent_src, "rep_mean_print");
+      {
+        stanli_test::StdoutCapture capture;
+        const DataMap::Entry mean_res = rep_mean_print(vec_arg);
+        const std::string printed = capture.finish();
+        check(mean_res.r == std::vector<double>({2.0, 2.0, 2.0, 2.0, 2.0}) &&
+                  mean_res.dims == std::vector<int64_t>{5},
+              "standalone UDF non-folding mean extent evaluates concrete "
+              "extent");
+        check(printed == "BEFORE_MEAN\n",
+              "standalone UDF concrete extent preserves preceding print once");
+      }
+      Function rep_local_sum(extent_src, "rep_local_sum");
+      const DataMap::Entry local_res = rep_local_sum(vec_arg);
+      check(local_res.r == std::vector<double>({3.0, 3.0, 3.0, 3.0, 3.0}) &&
+                local_res.dims == std::vector<int64_t>{5},
+            "standalone UDF local sum(x) folds into extent");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

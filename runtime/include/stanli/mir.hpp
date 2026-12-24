@@ -163,9 +163,8 @@ inline bool is_index(const Expr& e) {
 
 // stanc leaves these calls in MIR rather than folding them: four have
 // non-finite/platform values, while the mathematical constants are still part
-// of the same language surface. Keep name recognition and values together so
-// the StanLIR lowering and MirInterp cannot grow different
-// subsets. FnNegInf is the optimizer's internal spelling of the same
+// of the same language surface. Keep name recognition and values together in
+// one resolver. FnNegInf is the optimizer's internal spelling of the same
 // negative-infinity constant.
 enum class NullaryConstantKind : uint8_t {
   E,
@@ -688,9 +687,8 @@ struct FunDef {
 // A density (_lpdf or _lpmf) that `@vectorize` marks, without @vjp or
 // @grad. A call of one with propto (`~`, `_lupdf`, `_lupmf`) runs its body
 // without the top-level additive terms of its result that read no autodiff
-// argument, as Stan's own densities drop them; its checks still run. Both
-// engines run the same rewritten body (user_density_propto_terms in
-// Lowerer::user_call and MirInterp::udf_scope).
+// argument, as Stan's own densities drop them; its checks still run
+// (user_density_propto_terms in Lowerer::user_call).
 inline bool propto_user_density(const FunDef& f) {
   const auto ends_with = [&](std::string_view suffix) {
     return f.name.size() >= suffix.size() &&

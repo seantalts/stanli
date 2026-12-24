@@ -66,6 +66,19 @@ void constrain_leaf(mir::Transform::Kind kind,
                     const std::vector<int64_t>& leaf_dims, const double* free,
                     const std::vector<TransformArg>& args, double* out);
 
+// Immutable payload (`KernelSite::udata`) for OP_INIT_UNCONSTRAIN and
+// OP_INIT_CONSTRAIN. Inputs and outputs are laid out in StanLIR graph order
+// (= arena order: outer array dimensions outer-major, matrix leaf
+// column-major).
+struct InitTransformSpec {
+  mir::Transform::Kind kind = mir::Transform::Identity;
+  std::vector<int64_t> leaf_dims;
+  int64_t batches = 0;
+  int64_t inner_con = 0;
+  int64_t inner_free = 0;
+  std::string name;
+};
+
 }  // namespace stanli
 
 #endif

@@ -6760,11 +6760,12 @@ void InterpRunner::read_results(uint32_t fn, double* out) const {
   }
 }
 
-double InterpRunner::forward_double(const double* params) {
+double InterpRunner::forward_double(const double* params, WaRng* rng) {
   const uint32_t fn = lp_fn_ != kNone          ? lp_fn_
                       : ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
                                                : ad_.fwd_fn;
   prepare(1, true);
+  eval_.wa_rng = rng;
   load_params(m_.functions[fn], params);
   run_or_throw(fn);
   frame_.tape.reset();

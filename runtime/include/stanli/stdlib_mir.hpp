@@ -2,12 +2,10 @@
 // runtime/stdlib, Stan functions that stanc --stdlib compiled to portable
 // MIR, one program per file (tools/stdlib_emit/gen_stdlib_mir.py), each
 // decoded lazily the first time that a call names one of its functions. The
-// MIR
-// lowering (Lowerer::stdlib_call) and the MIR interpreter
-// (MirInterp::stdlib_call) inline a stdlib function where a model calls the
-// Stan function of the same name with arguments that one of its overloads
-// takes. runtime/stdlib/README.md says how the functions are written: their
-// intrinsics (any_empty, stanli_idx, fixed6, ldlt_d), their
+// MIR lowering (Lowerer::stdlib_call) inlines a stdlib function where a model
+// calls the Stan function of the same name with arguments that one of its
+// overloads takes. runtime/stdlib/README.md says how the functions are
+// written: their intrinsics (any_empty, stanli_idx, fixed6, ldlt_d), their
 // check helpers and @vjp.
 #ifndef STANLI_STDLIB_MIR_HPP
 #define STANLI_STDLIB_MIR_HPP
@@ -66,10 +64,9 @@ bool stdlib_intrinsic(std::string_view name);
 //
 // A model's call of one stays a kernel call through the passes that match
 // density calls (pass_reroll_densities and the sums of density runs).
-// pass_inline_stdlib_densities then lowers every call from the parts below,
-// and MirInterp::stdlib_density_eval runs the same parts. A vectorized call
-// runs each check over every element, in argument order, before the terms,
-// as Stan Math does.
+// pass_inline_stdlib_densities then lowers every call from the parts below.
+// A vectorized call runs each check over every element, in argument order,
+// before the terms, as Stan Math does.
 //
 // The function's statements must come in this order, which the splitter in
 // stdlib_mir.cpp checks when it first decodes the density:
