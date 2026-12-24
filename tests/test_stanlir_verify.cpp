@@ -2984,6 +2984,41 @@ void test_call_kernel_and_adj_mode_checks() {
     expect_invalid(m, IrStage::Core, "AdjAccum::Slice OOB rejected",
                    "AdjAccum::Slice range out of source bounds");
   }
+  // Zero-length AdjAccum::Slice (empty Concat operand) accepted when aux <= ls.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::vec(0));
+    ValueId src = b.param(Type::vec(4));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Slice), {dst, src},
+           {}, /*aux=*/2, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 0;
+    expect_valid(m, IrStage::Core, "zero-length AdjAccum::Slice accepted");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::vec(0));
+    ValueId src = b.param(Type::vec(4));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Slice), {dst, src},
+           {}, /*aux=*/5, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 0;
+    expect_invalid(m, IrStage::Core,
+                   "zero-length AdjAccum::Slice with aux > ls rejected",
+                   "AdjAccum::Slice range out of source bounds");
+  }
   {
     Module m;
     Builder b(m);
@@ -3039,7 +3074,42 @@ void test_tape_pairing_checks() {
     ValueId t = b.new_value(Type::scalar(Elem::I32));
     b.emit(OpKind::TapePopTrip, 0, {}, {t}, 0, 0, kEffect);
     expect_invalid(m, IrStage::Core, "tape bit vs trip mismatch rejected",
-                   "tape event kind mismatch");
+                   "tape event count mismatch");
+  }
+  // Independent tape stacks: pushing F64 then Bit and popping F64 then Bit
+  // must pass in both Fwd/Bwd and FwdBwd.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId v2 = b.param(Type::vec(2));
+    ValueId bit = b.param(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePushF64, 0, {v2}, {}, 0, 0, kEffect);
+    b.emit(OpKind::TapePushBit, 0, {bit}, {}, 0, 0, kEffect);
+    m.functions[fwd].results = {v2};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId p2 = b.new_value(Type::vec(2));
+    ValueId pbit = b.new_value(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePopF64, 0, {}, {p2}, 0, 0, kEffect);
+    b.emit(OpKind::TapePopBit, 0, {}, {pbit}, 0, 0, kEffect);
+    expect_valid(m, IrStage::Core,
+                 "Fwd/Bwd independent F64 and Bit tape stacks accepted");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId v2 = b.param(Type::vec(2));
+    ValueId bit = b.param(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePushF64, 0, {v2}, {}, 0, 0, kEffect);
+    b.emit(OpKind::TapePushBit, 0, {bit}, {}, 0, 0, kEffect);
+    ValueId p2 = b.new_value(Type::vec(2));
+    ValueId pbit = b.new_value(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePopF64, 0, {}, {p2}, 0, 0, kEffect);
+    b.emit(OpKind::TapePopBit, 0, {}, {pbit}, 0, 0, kEffect);
+    m.functions[fn].results = {v2};
+    expect_valid(m, IrStage::Core,
+                 "FwdBwd independent F64 and Bit tape stacks accepted");
   }
 }
 
