@@ -201,8 +201,9 @@ STANLI_ALIGN_FUNCTION_64 void dot_pullback(double* __restrict c,
                                            const double* __restrict x,
                                            int64_t n, double seed) noexcept {
   if (n >= jit_tier1::kMinPullbackN) {
-    if (const auto* k = jit_tier1::dispatch()) {
-      call_jit(k->dot_pullback, c, x, n, seed);
+    if (const auto fp = jit_tier1::dispatch_op<jit_tier1::DotPullbackFn>(
+            jit_tier1::Op::dot_pullback)) {
+      call_jit(fp, c, x, n, seed);
       return;
     }
   }
@@ -5331,8 +5332,10 @@ extern "C" void jit_bulk_copy(double* dst, const double* src,
 extern "C" STANLI_ALIGN_FUNCTION_64 void jit_bulk_add_adj(
     double* __restrict dst, const double* __restrict src, int64_t n) noexcept {
   if (n >= stanli::jit_tier1::kMinBulkAddN) {
-    if (const auto* k = stanli::jit_tier1::dispatch()) {
-      stanli::call_jit(k->bulk_add_adj, dst, src, n);
+    if (const auto fp =
+            stanli::jit_tier1::dispatch_op<stanli::jit_tier1::BulkAddAdjFn>(
+                stanli::jit_tier1::Op::bulk_add_adj)) {
+      stanli::call_jit(fp, dst, src, n);
       return;
     }
   }

@@ -78,7 +78,10 @@ void test_disabled_fallback() {
   expect_true("disabled fork succeeded", dpid >= 0);
   if (dpid == 0) {
     if (stanli::jit_tier1::kernels() != nullptr) ::_exit(2);
-    if (stanli::jit_tier1::dispatch() != nullptr) ::_exit(3);
+    if (stanli::jit_tier1::dispatch_epoch() != 0) ::_exit(3);
+    if (stanli::jit_tier1::dispatch_op<stanli::jit_tier1::BlockUnaryFn>(
+            stanli::jit_tier1::Op::block_exp) != nullptr)
+      ::_exit(4);
     ::_exit(0);
   }
   int dstatus = 0;
@@ -626,12 +629,12 @@ void test_threads_and_fork() {
 
 #ifndef _WIN32
   const auto* kp = stanli::jit_tier1::kernels();
-  const auto* dp = stanli::jit_tier1::dispatch();
+  const uint64_t dp = stanli::jit_tier1::dispatch_epoch();
   const uint64_t parent_pid = static_cast<uint64_t>(::getpid());
   expect_true("parent kernels epoch matches pid",
               kp != nullptr && kp->epoch == parent_pid);
-  if (dp) {
-    expect_true("parent dispatch epoch matches pid", dp->epoch == parent_pid);
+  if (dp != 0) {
+    expect_true("parent dispatch epoch matches pid", dp == parent_pid);
   }
   std::fflush(nullptr);
   pid_t pid = ::fork();
@@ -639,8 +642,24 @@ void test_threads_and_fork() {
   if (pid == 0) {
     const uint64_t child_pid = static_cast<uint64_t>(::getpid());
     if (child_pid == parent_pid) ::_exit(10);
+    // Before kernels(), verify lazy dispatch compiles only requested ops.
+    if (stanli::jit_tier1::compiled_count() != 0) ::_exit(11);
+    if (dp != 0) {
+      const uint64_t kd = stanli::jit_tier1::dispatch_epoch();
+      if (kd == 0 || kd == dp || kd != child_pid) ::_exit(5);
+      if (stanli::jit_tier1::compiled_count() != 0) ::_exit(12);
+      double bx[16], by[16];
+      for (int i = 0; i < 16; ++i) bx[i] = -0.5 + 0.05 * i;
+      stanli::block_math::block_exp(bx, by, 16);
+      for (int i = 0; i < 16; ++i) {
+        if (ulps(by[i], std::exp(bx[i])) > 2) ::_exit(6);
+      }
+      if (stanli::jit_tier1::compiled_count() != 1) ::_exit(13);
+    }
     const auto* kc = stanli::jit_tier1::kernels();
     if (!kc || kc == kp || kc->epoch != child_pid) ::_exit(2);
+    if (stanli::jit_tier1::compiled_count() != stanli::jit_tier1::kNumOps)
+      ::_exit(14);
     double x[12], y[12];
     for (int i = 0; i < 12; ++i) x[i] = -0.5 + 0.1 * i;
     kc->block_exp(x, y, 12);
@@ -649,16 +668,6 @@ void test_threads_and_fork() {
     }
     double a[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     if (std::fabs(kc->dot_value(a, a, 8) - 204.0) > 1e-12) ::_exit(4);
-    if (dp != nullptr) {
-      const auto* kd = stanli::jit_tier1::dispatch();
-      if (!kd || kd == dp || kd->epoch != child_pid) ::_exit(5);
-      double bx[16], by[16];
-      for (int i = 0; i < 16; ++i) bx[i] = -0.5 + 0.05 * i;
-      stanli::block_math::block_exp(bx, by, 16);
-      for (int i = 0; i < 16; ++i) {
-        if (ulps(by[i], std::exp(bx[i])) > 2) ::_exit(6);
-      }
-    }
     ::_exit(0);
   }
   int status = 0;
@@ -677,7 +686,7 @@ void test_threads_and_fork() {
     if (dpid == 0) {
       ::setenv(env_name, "1", 1);
       if (stanli::jit_tier1::kernels() != nullptr) ::_exit(2);
-      if (stanli::jit_tier1::dispatch() != nullptr) ::_exit(3);
+      if (stanli::jit_tier1::dispatch_epoch() != 0) ::_exit(3);
       if (stanli::jit_tier1::available()) ::_exit(4);
       if (stanli::jit_tier1::dispatch_active()) ::_exit(5);
       ::_exit(0);
@@ -731,8 +740,8 @@ int main() {
     double a[4] = {1, 2, 3, 4};
     if (std::fabs(kc->dot_value(a, a, 4) - 30.0) > 1e-12) ::_exit(3);
 #if STANLI_JIT_TIER1_DISPATCH
-    const auto* kd = stanli::jit_tier1::dispatch();
-    if (kd && kd->epoch != child_pid) ::_exit(4);
+    const uint64_t kd = stanli::jit_tier1::dispatch_epoch();
+    if (kd != 0 && kd != child_pid) ::_exit(4);
 #endif
     ::_exit(0);
   }

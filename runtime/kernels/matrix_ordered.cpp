@@ -982,196 +982,51 @@ template <int K, bool ScalarY>
 
 [[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, TailSink& s,
                                           const int* y_data, bool scalar_y,
-                                          int64_t rows, int64_t cols,
-                                          int64_t classes,
+                                          int64_t rows, int64_t classes,
                                           unsigned active_mask) {
   if (classes < 2 || classes > 8) return false;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   const double* __restrict x = ctx.in[0].data;
   const double* __restrict alpha = ctx.in[1].data;
   const double* __restrict beta = ctx.in[2].data;
-  if (cols == 1) {
-    double logp = 0.0;
-    bool ok = false;
-    auto run = [&](auto k_tag) {
-      constexpr int K = decltype(k_tag)::value;
-      return scalar_y ? clglm_rows_small_k_c1<K, true>(
-                            x, alpha, beta, y_data, rows, active_mask,
-                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp)
-                      : clglm_rows_small_k_c1<K, false>(
-                            x, alpha, beta, y_data, rows, active_mask,
-                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp);
-    };
-    switch (classes) {
-      case 2:
-        ok = run(std::integral_constant<int, 2>{});
-        break;
-      case 3:
-        ok = run(std::integral_constant<int, 3>{});
-        break;
-      case 4:
-        ok = run(std::integral_constant<int, 4>{});
-        break;
-      case 5:
-        ok = run(std::integral_constant<int, 5>{});
-        break;
-      case 6:
-        ok = run(std::integral_constant<int, 6>{});
-        break;
-      case 7:
-        ok = run(std::integral_constant<int, 7>{});
-        break;
-      case 8:
-        ok = run(std::integral_constant<int, 8>{});
-        break;
-      default:
-        return false;
-    }
-    if (!ok) return false;
-    if (need_grad) {
-      s.deposited = true;
-      *s.connected = 1.0;
-    }
-    s.value = logp;
-    return true;
+  double logp = 0.0;
+  bool ok = false;
+  auto run = [&](auto k_tag) {
+    constexpr int K = decltype(k_tag)::value;
+    return scalar_y ? clglm_rows_small_k_c1<K, true>(
+                          x, alpha, beta, y_data, rows, active_mask, need_grad,
+                          s.buf[0], s.buf[1], s.buf[2], logp)
+                    : clglm_rows_small_k_c1<K, false>(
+                          x, alpha, beta, y_data, rows, active_mask, need_grad,
+                          s.buf[0], s.buf[1], s.buf[2], logp);
+  };
+  switch (classes) {
+    case 2:
+      ok = run(std::integral_constant<int, 2>{});
+      break;
+    case 3:
+      ok = run(std::integral_constant<int, 3>{});
+      break;
+    case 4:
+      ok = run(std::integral_constant<int, 4>{});
+      break;
+    case 5:
+      ok = run(std::integral_constant<int, 5>{});
+      break;
+    case 6:
+      ok = run(std::integral_constant<int, 6>{});
+      break;
+    case 7:
+      ok = run(std::integral_constant<int, 7>{});
+      break;
+    case 8:
+      ok = run(std::integral_constant<int, 8>{});
+      break;
+    default:
+      return false;
   }
-  bool ab_ok = true;
-  for (int64_t k = 0; k < classes; ++k)
-    ab_ok = ab_ok && std::isfinite(alpha[k]);
-  for (int64_t c = 0; c < cols; ++c) {
-    double b_min = beta[c], b_max = beta[c];
-    for (int64_t k = 0; k < classes; ++k) {
-      const double bck = beta[c + k * cols];
-      ab_ok = ab_ok && std::isfinite(bck);
-      if (bck < b_min) b_min = bck;
-      if (bck > b_max) b_max = bck;
-    }
-    if ((active_mask & 1u) && !std::isfinite(b_max - b_min)) ab_ok = false;
-  }
-  if (__builtin_expect(!ab_ok, 0)) return false;
-  constexpr int64_t kTile = 64;
-  alignas(64) double diff[kTile * 8];
-  alignas(64) double exps[kTile * 8];
-  alignas(64) double lin_max[kTile];
-  alignas(64) double inv_sum[kTile];
-  alignas(64) double row_lp[kTile];
-  double da[8]{};
-  if (need_grad && (active_mask & 4u))
-    std::fill_n(s.buf[2], static_cast<size_t>(cols * classes), 0.0);
-  double logp_sum = 0.0;
-  double logp_err = 0.0;
-  const int c0 = scalar_y ? (y_data[0] - 1) : 0;
-  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
-    const int64_t m = std::min<int64_t>(rows - r0, kTile);
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict lk = diff + k * m;
-      const double ak = alpha[k];
-      std::fill_n(lk, static_cast<size_t>(m), 0.0);
-      for (int64_t c = 0; c < cols; ++c) {
-        const double* __restrict xc = x + c * rows + r0;
-        const double bck = beta[c + k * cols];
-        STANLI_LANES
-        for (int64_t j = 0; j < m; ++j) lk[j] = std::fma(xc[j], bck, lk[j]);
-      }
-      STANLI_LANES
-      for (int64_t j = 0; j < m; ++j) lk[j] += ak;
-    }
-    int bad = 0;
-    for (int64_t j = 0; j < m; ++j) {
-      double mx = diff[j];
-      bad |= !std::isfinite(mx);
-      for (int64_t k = 1; k < classes; ++k) {
-        const double v = diff[k * m + j];
-        bad |= !std::isfinite(v);
-        if (v > mx) mx = v;
-      }
-      lin_max[j] = mx;
-    }
-    if (__builtin_expect(bad != 0, 0)) return false;
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict lk = diff + k * m;
-      STANLI_LANES
-      for (int64_t j = 0; j < m; ++j) lk[j] -= lin_max[j];
-    }
-    ir::lse_exp_lanes(diff, exps, m * classes);
-    for (int64_t j = 0; j < m; ++j) {
-      double sum = exps[j];
-      for (int64_t k = 1; k < classes; ++k) sum += exps[k * m + j];
-      inv_sum[j] = 1.0 / sum;
-    }
-    for (int64_t j = 0; j < m; ++j) {
-      const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-      const double lpj = block_math::log_normal(inv_sum[j]) + diff[yi * m + j];
-      bad |= !std::isfinite(lpj);
-      row_lp[j] = lpj;
-    }
-    if (__builtin_expect(bad != 0, 0)) return false;
-    const double tile_lp = pairwise_sum(row_lp, m);
-    if (rows <= kTile)
-      logp_sum = tile_lp;
-    else
-      two_sum_finite_into(logp_sum, tile_lp, logp_err);
-    if (need_grad) {
-      for (int64_t k = 0; k < classes; ++k) {
-        double* __restrict ek = exps + k * m;
-        STANLI_LANES
-        for (int64_t j = 0; j < m; ++j) ek[j] *= inv_sum[j];
-      }
-      if (cols > 0 && (active_mask & 1u)) {
-        for (int64_t c = 0; c < cols; ++c) {
-          double* __restrict dxc = s.buf[0] + c * rows + r0;
-          for (int64_t j = 0; j < m; ++j) {
-            const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-            const double by = beta[c + yi * cols];
-            double acc = 0.0;
-            for (int64_t k = 0; k < classes; ++k)
-              acc += exps[k * m + j] * (beta[c + k * cols] - by);
-            dxc[j] = 0.0 - acc;
-          }
-        }
-      }
-      if (active_mask & 2u) {
-        for (int64_t k = 0; k < classes; ++k) {
-          const double* __restrict pk = exps + k * m;
-          double sum = 0.0;
-          for (int64_t j = 0; j < m; ++j) sum += pk[j];
-          da[k] -= sum;
-        }
-        if (scalar_y)
-          da[c0] += static_cast<double>(m);
-        else
-          for (int64_t j = 0; j < m; ++j) da[y_data[r0 + j] - 1] += 1.0;
-      }
-      if (active_mask & 4u) {
-        for (int64_t k = 0; k < classes; ++k) {
-          const double* __restrict pk = exps + k * m;
-          double* __restrict dbk = s.buf[2] + k * cols;
-          for (int64_t c = 0; c < cols; ++c) {
-            const double* __restrict xc = x + c * rows + r0;
-            double sum = 0.0;
-            for (int64_t j = 0; j < m; ++j) sum += xc[j] * pk[j];
-            dbk[c] -= sum;
-          }
-        }
-        for (int64_t j = 0; j < m; ++j) {
-          const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-          double* __restrict dby = s.buf[2] + yi * cols;
-          for (int64_t c = 0; c < cols; ++c) dby[c] += x[c * rows + r0 + j];
-        }
-      }
-    }
-  }
-  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
-                          ? logp_sum
-                          : (logp_sum + logp_err);
-  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
+  if (!ok) return false;
   if (need_grad) {
-    if (active_mask & 4u) {
-      for (int64_t i = 0; i < cols * classes; ++i)
-        if (__builtin_expect(!std::isfinite(s.buf[2][i]), 0)) return false;
-    }
-    if (active_mask & 2u)
-      for (int64_t k = 0; k < classes; ++k) s.buf[1][k] = da[k];
     s.deposited = true;
     *s.connected = 1.0;
   }
@@ -1193,9 +1048,8 @@ void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
                             unsigned active_mask) {
   const int64_t classes = ctx.in[1].len;
   clglm_check_outcomes(y_data, scalar_y, rows, classes);
-  if (classes >= 2 && classes <= 8 && cols >= 1 &&
-      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, cols, classes,
-                         active_mask))
+  if (cols == 1 && classes >= 2 && classes <= 8 &&
+      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, classes, active_mask))
     return;
   ScratchMark scratch(ctx_scratch(ctx));
   double* row_lp = scratch.alloc<double>(static_cast<size_t>(rows));

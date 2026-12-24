@@ -41,8 +41,8 @@ namespace jit_tier1 {
 
 namespace detail {
 #if STANLI_JIT_TIER1_DISPATCH
-std::atomic<uintptr_t> g_dispatch_ptr{kDispatchUninit};
-std::atomic<uint64_t> g_dispatch_epoch{0};
+std::atomic<uintptr_t> g_op_ptr[kNumOps];
+std::atomic<uint64_t> g_op_epoch[kNumOps];
 const std::atomic<uint64_t>* const g_live_epoch_ptr = &veclift::detail::g_epoch;
 #endif
 }  // namespace detail
@@ -81,8 +81,6 @@ double cold_log(double x) noexcept { return std::log(x); }
 double cold_log1p(double x) noexcept { return std::log1p(x); }
 double cold_log1m(double x) noexcept { return std::log1p(-x); }
 double cold_expm1(double x) noexcept { return std::expm1(x); }
-double cold_sinh(double x) noexcept { return std::sinh(x); }
-double cold_cosh(double x) noexcept { return std::cosh(x); }
 double cold_tanh_slope(double x) noexcept {
   const double ch = std::cosh(x);
   return 1.0 / (ch * ch);
@@ -93,8 +91,6 @@ double cold_sin(double x) noexcept { return std::sin(x); }
 double cold_cos(double x) noexcept { return std::cos(x); }
 double cold_cos_slope(double x) noexcept { return -std::sin(x); }
 double cold_tan(double x) noexcept { return std::tan(x); }
-double cold_asin(double x) noexcept { return std::asin(x); }
-double cold_acos(double x) noexcept { return std::acos(x); }
 double cold_atan2(double y, double x) noexcept { return std::atan2(y, x); }
 double cold_lgamma(double x) noexcept { return std::lgamma(x); }
 double cold_digamma(double x) noexcept { return bm::digamma_scalar(x); }
@@ -1676,35 +1672,6 @@ bool build_block_expm1(const Target& target, mj::OwnedExecMem& mem) {
       reinterpret_cast<const void*>(&cold_expm1));
 }
 
-bool build_block_sinh(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_hyp(
-      target, mem,
-      [](VecKit& vk, Value x) {
-        VecliftOps o(vk);
-        return bm::formulas::sinh_tiny(o, x);
-      },
-      [](VecKit& vk, Value x) {
-        VecliftOps o(vk);
-        return bm::formulas::sinh_tab(o, x);
-      },
-      reinterpret_cast<const void*>(&cold_sinh));
-}
-
-bool build_block_cosh(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_simple(
-      target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](Builder& b, Value x, bool is_vec) {
-        const Value lim = is_vec ? b.splat(b.cf64(bm::kExpTabMaxAbs))
-                                 : b.cf64(bm::kExpTabMaxAbs);
-        return b.cmp(Cond::Le, b.abs(x), lim);
-      },
-      [](VecKit& vk, Value xs) {
-        VecliftOps o(vk);
-        return bm::formulas::cosh_tab(o, xs);
-      },
-      reinterpret_cast<const void*>(&cold_cosh));
-}
-
 bool build_block_tanh(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
@@ -2046,34 +2013,6 @@ bool build_block_atan(const Target& target, mj::OwnedExecMem& mem) {
                                  });
 }
 
-bool build_block_asin(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_simple(
-      target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](Builder& b, Value x, bool is_vec) {
-        const Value one = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
-        return b.cmp(Cond::Le, b.abs(x), one);
-      },
-      [](VecKit& vk, Value x) {
-        VecliftOps o(vk);
-        return bm::formulas::asin_fast(o, x);
-      },
-      reinterpret_cast<const void*>(&cold_asin));
-}
-
-bool build_block_acos(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_simple(
-      target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](Builder& b, Value x, bool is_vec) {
-        const Value one = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
-        return b.cmp(Cond::Le, b.abs(x), one);
-      },
-      [](VecKit& vk, Value x) {
-        VecliftOps o(vk);
-        return bm::formulas::acos_fast(o, x);
-      },
-      reinterpret_cast<const void*>(&cold_acos));
-}
-
 bool build_block_atan2(const Target& target, mj::OwnedExecMem& mem) {
   constexpr double kInf = std::numeric_limits<double>::infinity();
   auto ok_pred = [](Builder& b, Value y, Value x, bool is_vec) {
@@ -2111,76 +2050,48 @@ bool build_block_atan2(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 // ===========================================================================
-// Process-once bundle & strictly fork-safe initialization
+// Lazy per-op compilation & strictly fork-safe initialization
 // ===========================================================================
 
 struct KernelSpec {
   bool (*build)(const Target&, mj::OwnedExecMem&);
-  void (*bind)(Kernels&, const mj::OwnedExecMem&);
+  void (*bind)(Kernels&, uintptr_t);
 };
 
-#define STANLI_TIER1_SPEC(field, fn, ty)             \
-  KernelSpec {                                       \
-    &fn, [](Kernels& t, const mj::OwnedExecMem& m) { \
-      t.field = m.entry_as<ty>();                    \
-    }                                                \
-  }
+#define STANLI_TIER1_SPEC(field, ty)                        \
+  KernelSpec{&build_##field, [](Kernels& t, uintptr_t fn) { \
+               t.field = reinterpret_cast<ty>(fn);          \
+             }},
 
-constexpr KernelSpec kTier1Specs[] = {
-    STANLI_TIER1_SPEC(dot_value, build_dot_value, DotValueFn),
-    STANLI_TIER1_SPEC(dot_pullback, build_dot_pullback, DotPullbackFn),
-    STANLI_TIER1_SPEC(bulk_add_adj, build_bulk_add_adj, BulkAddAdjFn),
-    STANLI_TIER1_SPEC(block_exp, build_block_exp, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_log, build_block_log, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_log1p_unchecked, build_block_log1p_unchecked,
-                      BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_log1m_unchecked, build_block_log1m_unchecked,
-                      BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_expm1, build_block_expm1, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_tanh, build_block_tanh, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_tanh_slope, build_block_tanh_slope, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_sinh, build_block_sinh, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_cosh, build_block_cosh, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_pow, build_block_pow, BlockBinaryFn),
-    STANLI_TIER1_SPEC(block_inv_logit, build_block_inv_logit,
-                      BlockUnaryFallbackFn),
-    STANLI_TIER1_SPEC(block_log1p_exp, build_block_log1p_exp,
-                      BlockUnaryFallbackFn),
-    STANLI_TIER1_SPEC(block_logit, build_block_logit, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_phi, build_block_phi, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_sin, build_block_sin, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_cos, build_block_cos, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_cos_slope, build_block_cos_slope, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_tan, build_block_tan, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_atan, build_block_atan, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_asin, build_block_asin, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_acos, build_block_acos, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_atan2, build_block_atan2, BlockBinaryFn),
-    STANLI_TIER1_SPEC(block_erfc, build_block_erfc, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_erfc_slope, build_block_erfc_slope, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_erf, build_block_erf, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_erf_slope, build_block_erf_slope, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_lgamma, build_block_lgamma, BlockLgammaFn),
-    STANLI_TIER1_SPEC(block_digamma, build_block_digamma, BlockUnaryFn),
-    STANLI_TIER1_SPEC(block_lbeta, build_block_lbeta, BlockBinaryFn),
-};
+constexpr KernelSpec kTier1Specs[kNumOps] = {
+    STANLI_TIER1_OPS(STANLI_TIER1_SPEC)};
 #undef STANLI_TIER1_SPEC
-constexpr size_t kNumTier1Specs = sizeof(kTier1Specs) / sizeof(kTier1Specs[0]);
 
-struct Tier1Bundle {
+struct DispatchMeta {
   int lanes = 0;
   bool has_fma = false;
-  mj::OwnedExecMem mems[kNumTier1Specs];
-  Kernels table;
-
-  Tier1Bundle() = default;
-  Tier1Bundle(const Tier1Bundle&) = delete;
-  Tier1Bundle& operator=(const Tier1Bundle&) = delete;
+  bool dispatch_ok = false;
+  uint64_t epoch = 0;
 };
 
-mj::OnceCache<Tier1Bundle> g_cache;
+struct Tier1OpSlot {
+  mj::OwnedExecMem mem;
+#if STANLI_JIT_TIER1_DISPATCH
+  detail::DispatchSlot slot{};
+#else
+  uintptr_t fn = 0;
+  uint64_t epoch = 0;
+#endif
+
+  Tier1OpSlot() = default;
+  Tier1OpSlot(const Tier1OpSlot&) = delete;
+  Tier1OpSlot& operator=(const Tier1OpSlot&) = delete;
+};
+
+mj::OnceCache<DispatchMeta> g_meta_cache;
+mj::OnceCache<Tier1OpSlot> g_op_caches[kNumOps];
+mj::OnceCache<Kernels> g_table_cache;
 std::atomic<uint64_t> g_env_cache{0};
-std::atomic<uint64_t> g_dispatch_skip_epoch{0};
 
 bool env_disabled(uint64_t epoch) noexcept {
   return jit_env::subsystem_disabled(
@@ -2197,114 +2108,158 @@ bool should_dispatch_for(int lanes, bool has_fma) noexcept {
 #endif
 }
 
-inline void store_dispatch_disabled(uint64_t epoch) noexcept {
-  g_dispatch_skip_epoch.store(epoch, std::memory_order_release);
+inline void store_op_disabled(size_t idx, uint64_t epoch) noexcept {
 #if STANLI_JIT_TIER1_DISPATCH
-  detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-  detail::g_dispatch_ptr.store(detail::kDispatchDisabled,
-                               std::memory_order_release);
-#endif
-}
-
-inline void store_dispatch_ready(uint64_t epoch, const Kernels* tbl) noexcept {
-#if STANLI_JIT_TIER1_DISPATCH
-  detail::g_dispatch_epoch.store(epoch, std::memory_order_release);
-  detail::g_dispatch_ptr.store(reinterpret_cast<uintptr_t>(tbl),
-                               std::memory_order_release);
+  detail::g_op_epoch[idx].store(epoch, std::memory_order_release);
+  detail::g_op_ptr[idx].store(detail::kDispatchDisabled,
+                              std::memory_order_release);
 #else
+  (void)idx;
   (void)epoch;
-  (void)tbl;
 #endif
 }
 
-const Tier1Bundle* get_bundle(bool for_dispatch) noexcept {
-  if (!for_dispatch) {
-    if (const Tier1Bundle* fast = g_cache.get_fast()) return fast;
-  } else {
-    const uint64_t epoch = mj::fork_epoch();
-    if (g_dispatch_skip_epoch.load(std::memory_order_acquire) == epoch) {
-      store_dispatch_disabled(epoch);
-      return nullptr;
-    }
-    if (g_cache.get_fast() == nullptr) {
-      const Target target = Target::host();
-      if (!should_dispatch_for(target.lanes, target.has_fma)) {
-        // Leave g_cache uninitialized so a later direct kernels() call can
-        // still compile on non-dispatched hosts (e.g. SSE2-only x86-64).
-        store_dispatch_disabled(epoch);
-        return nullptr;
-      }
-    }
-  }
+inline void store_op_ready(size_t idx, const Tier1OpSlot* s) noexcept {
+#if STANLI_JIT_TIER1_DISPATCH
+  detail::g_op_ptr[idx].store(reinterpret_cast<uintptr_t>(&s->slot),
+                              std::memory_order_release);
+#else
+  (void)idx;
+  (void)s;
+#endif
+}
 
-  const Tier1Bundle* bundle =
-      g_cache.get_or_init([](uint64_t epoch, Tier1Bundle& b) -> bool {
+const DispatchMeta* get_meta() noexcept {
+  if (const DispatchMeta* fast = g_meta_cache.get_fast()) return fast;
+  return g_meta_cache.get_or_init([](uint64_t epoch, DispatchMeta& m) -> bool {
+    try {
+      if (env_disabled(epoch)) return false;
+      const Target target = Target::host();
+      if (target.isa == mj::Isa::Wasm || !mj::host_can_run(target) ||
+          !mj::install_supported()) {
+        return false;
+      }
+      m.lanes = target.lanes;
+      m.has_fma = target.has_fma;
+      m.dispatch_ok = should_dispatch_for(target.lanes, target.has_fma);
+      m.epoch = epoch;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  });
+}
+
+const Tier1OpSlot* get_op_slot(size_t idx, bool for_dispatch) noexcept {
+  if (idx >= kNumOps) return nullptr;
+  const DispatchMeta* meta = get_meta();
+  if (!meta) {
+    store_op_disabled(idx, mj::fork_epoch());
+    return nullptr;
+  }
+  if (for_dispatch && !meta->dispatch_ok) {
+    store_op_disabled(idx, meta->epoch);
+    return nullptr;
+  }
+  if (const Tier1OpSlot* fast = g_op_caches[idx].get_fast()) {
+    if (for_dispatch) store_op_ready(idx, fast);
+    return fast;
+  }
+  const Tier1OpSlot* compiled =
+      g_op_caches[idx].get_or_init([idx](uint64_t epoch, Tier1OpSlot& s) {
         try {
-          if (env_disabled(epoch)) {
-            store_dispatch_disabled(epoch);
-            return false;
-          }
+          if (env_disabled(epoch)) return false;
           const Target target = Target::host();
           if (target.isa == mj::Isa::Wasm || !mj::host_can_run(target) ||
               !mj::install_supported()) {
-            store_dispatch_disabled(epoch);
             return false;
           }
-
-          b.lanes = target.lanes;
-          b.has_fma = target.has_fma;
-          b.table.epoch = epoch;
-
-          for (size_t i = 0; i < kNumTier1Specs; ++i) {
-            if (!kTier1Specs[i].build(target, b.mems[i])) {
-              store_dispatch_disabled(epoch);
-              return false;
-            }
-            kTier1Specs[i].bind(b.table, b.mems[i]);
-          }
+          if (!kTier1Specs[idx].build(target, s.mem)) return false;
+          const uintptr_t entry = reinterpret_cast<uintptr_t>(s.mem.entry());
+          if (!entry) return false;
+#if STANLI_JIT_TIER1_DISPATCH
+          s.slot.fn = entry;
+          s.slot.epoch = epoch;
+#else
+          s.fn = entry;
+          s.epoch = epoch;
+#endif
           return true;
         } catch (...) {
-          store_dispatch_disabled(epoch);
           return false;
         }
       });
-
-  if (!bundle) return nullptr;
-
-  const bool dispatch_ok = should_dispatch_for(bundle->lanes, bundle->has_fma);
-  if (dispatch_ok) {
-    store_dispatch_ready(bundle->table.epoch, &bundle->table);
+  if (!compiled) {
+    store_op_disabled(idx, mj::fork_epoch());
+    return nullptr;
+  }
+  if (meta->dispatch_ok) {
+    store_op_ready(idx, compiled);
   } else {
-    store_dispatch_disabled(bundle->table.epoch);
+    store_op_disabled(idx, meta->epoch);
     if (for_dispatch) return nullptr;
   }
-  return bundle;
+  return compiled;
+}
+
+const Kernels* get_table() noexcept {
+  if (const Kernels* fast = g_table_cache.get_fast()) return fast;
+  const DispatchMeta* meta = get_meta();
+  if (!meta) return nullptr;
+  return g_table_cache.get_or_init([](uint64_t epoch, Kernels& t) -> bool {
+    try {
+      if (env_disabled(epoch)) return false;
+      t.epoch = epoch;
+      for (size_t i = 0; i < kNumOps; ++i) {
+        const Tier1OpSlot* s = get_op_slot(i, /*for_dispatch=*/false);
+        if (!s) return false;
+#if STANLI_JIT_TIER1_DISPATCH
+        kTier1Specs[i].bind(t, s->slot.fn);
+#else
+        kTier1Specs[i].bind(t, s->fn);
+#endif
+      }
+      return true;
+    } catch (...) {
+      return false;
+    }
+  });
 }
 
 }  // namespace
 
 namespace detail {
 
-const Kernels* kernels_impl() noexcept {
-  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
-  return b ? &b->table : nullptr;
+const Kernels* kernels_impl() noexcept { return get_table(); }
+
+uint64_t dispatch_epoch_impl() noexcept {
+  const DispatchMeta* meta = get_meta();
+  return (meta && meta->dispatch_ok) ? meta->epoch : 0;
+}
+
+size_t compiled_count_impl() noexcept {
+  size_t count = 0;
+  for (size_t i = 0; i < kNumOps; ++i) {
+    if (g_op_caches[i].get_fast() != nullptr) ++count;
+  }
+  return count;
 }
 
 #if STANLI_JIT_TIER1_DISPATCH
-const Kernels* init_slow(bool for_dispatch) noexcept {
-  const Tier1Bundle* b = get_bundle(for_dispatch);
-  return b ? &b->table : nullptr;
+uintptr_t init_op_slow(Op op, bool for_dispatch) noexcept {
+  const Tier1OpSlot* s = get_op_slot(static_cast<size_t>(op), for_dispatch);
+  return s ? s->slot.fn : 0;
 }
 #endif
 
 int target_lanes_impl() noexcept {
-  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
-  return b ? b->lanes : 0;
+  const DispatchMeta* meta = get_meta();
+  return meta ? meta->lanes : 0;
 }
 
 bool target_has_fma_impl() noexcept {
-  const Tier1Bundle* b = get_bundle(/*for_dispatch=*/false);
-  return b ? b->has_fma : false;
+  const DispatchMeta* meta = get_meta();
+  return meta ? meta->has_fma : false;
 }
 
 }  // namespace detail
@@ -2319,16 +2274,18 @@ namespace stanli {
 namespace jit_tier1 {
 namespace detail {
 const Kernels* kernels_impl() noexcept { return nullptr; }
+uint64_t dispatch_epoch_impl() noexcept { return 0; }
+size_t compiled_count_impl() noexcept { return 0; }
 int target_lanes_impl() noexcept { return 0; }
 bool target_has_fma_impl() noexcept { return false; }
 #if STANLI_JIT_TIER1_DISPATCH
 namespace {
 std::atomic<uint64_t> g_stub_epoch{1};
 }  // namespace
-std::atomic<uintptr_t> g_dispatch_ptr{kDispatchDisabled};
-std::atomic<uint64_t> g_dispatch_epoch{1};
+std::atomic<uintptr_t> g_op_ptr[kNumOps];
+std::atomic<uint64_t> g_op_epoch[kNumOps];
 const std::atomic<uint64_t>* const g_live_epoch_ptr = &g_stub_epoch;
-const Kernels* init_slow(bool) noexcept { return nullptr; }
+uintptr_t init_op_slow(Op, bool) noexcept { return 0; }
 #endif
 }  // namespace detail
 }  // namespace jit_tier1
