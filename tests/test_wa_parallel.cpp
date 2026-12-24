@@ -399,15 +399,6 @@ void test_gates(const std::vector<Fixture>& fixtures) {
   const Run alone = construct_parallel(*model);
   expect(alone.parallel == kThreaded, "conj parallel when forced");
   {
-    // An active execution trace is thread_local; the second thread would
-    // record into nothing.
-    stanli::ExecutionTrace trace;
-    stanli::ExecutionTraceScope scope(trace);
-    const Run traced = construct_parallel(*model);
-    expect(!traced.parallel, "an active execution trace stays sequential");
-    expect_same("traced construction", traced.text, alone.text);
-  }
-  {
     // Dump file numbers advance across both lowerings in order.
     const fs::path dir = fs::temp_directory_path() / "stanli_wa_parallel_dump";
     fs::remove_all(dir);

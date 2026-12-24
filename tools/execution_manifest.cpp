@@ -357,7 +357,6 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  stanli::ExecutionTraceScope scope(trace);
   try {
     const auto cm = stanli::compile_model(slurp(argv[1]), data, 1, options);
     std::puts(stanli::execution_report(cm, &trace).c_str());

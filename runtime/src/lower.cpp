@@ -132,8 +132,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
       options.include_jacobian &&
       (options.execution_report || execution_reporting_enabled());
   ExecutionTrace execution_trace;
-  std::optional<ExecutionTraceScope> execution_scope;
-  if (report_enabled) execution_scope.emplace(execution_trace);
   if (options.reduce_sum_threads < 1 || options.reduce_sum_min_chunk_ns < 0 ||
       options.reduce_sum_max_chunks < 1)
     throw std::invalid_argument("invalid reduce_sum compilation options");

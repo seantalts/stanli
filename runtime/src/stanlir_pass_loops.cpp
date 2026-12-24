@@ -2974,7 +2974,6 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     // seen the passes that ran before: fold what depends only on data,
     // merge repeated reads and forward stores into the new containers.
     PassOptions o;
-    o.inplace_coalesce = false;
     pass_const_fold_and_licm(m, fn_idx, o, stats);
     if (vectorized) {
       pass_cse(m, fn_idx, o, stats);

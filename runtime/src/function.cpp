@@ -615,8 +615,7 @@ int stanli_function_call(const stanli_function* function,
                          stanli_function_result_writer write_result,
                          void* result_context, char* err, size_t err_len) {
   stanli::ExecutionTrace trace;
-  std::optional<stanli::ExecutionTraceScope> trace_scope;
-  if (function && function->report_execution) trace_scope.emplace(trace);
+  const bool report_trace = function && function->report_execution;
   try {
     if (function == nullptr || arguments == nullptr || write_result == nullptr)
       throw std::runtime_error(
@@ -674,12 +673,12 @@ int stanli_function_call(const stanli_function* function,
           throw std::runtime_error("function result writer failed");
       }
     }
-    if (trace_scope)
+    if (report_trace)
       stanli::emit_diagnostic(stanli::execution_trace_report(trace));
     return 0;
   } catch (const std::exception& e) {
     put_err(err, err_len, e.what());
-    if (trace_scope) {
+    if (report_trace) {
       try {
         stanli::emit_diagnostic(stanli::execution_trace_report(trace));
       } catch (...) {

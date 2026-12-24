@@ -9823,8 +9823,7 @@ Val Lowerer::call(const mir::Expr& e) {
       if (append) {
         b = expr(e.args[1]);
         map = builtin_append_map(*slice, shape_of(a, integer),
-                                 shape_of(b, integer),
-                                 SliceStorageOrder::OuterMajor);
+                                 shape_of(b, integer));
       } else {
         std::vector<int64_t> indexes;
         std::vector<Val> runtime(e.args.size() - 1);
@@ -9849,8 +9848,7 @@ Val Lowerer::call(const mir::Expr& e) {
           all_known = false;
         }
         if (all_known) {
-          map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
-                                  SliceStorageOrder::OuterMajor);
+          map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
         } else {
           // The known positions join the runtime ones, so that Stan Math's
           // checks of all of them run in its order and the static map at
@@ -9862,8 +9860,7 @@ Val Lowerer::call(const mir::Expr& e) {
             indexes[k] = 1;
           }
           try {
-            map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
-                                    SliceStorageOrder::OuterMajor);
+            map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
           } catch (const std::exception&) {
             // An extent fails a check that a position check might
             // precede.

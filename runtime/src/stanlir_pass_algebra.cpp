@@ -2347,24 +2347,6 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
       dead_code(m, fn_idx);
     }
   }
-  if (opt.inplace_coalesce && stats) {
-    // An Insert whose base nothing else reads, and which is not a
-    // parameter, constant or data: coalesce_versions lets the two share
-    // storage, so the Insert writes one element instead of copying.
-    const FnInfo I = analyze(m, fn_idx);
-    for (OpId oi : I.ops) {
-      const Op op = m.op(oi);
-      if (op.kind != OpKind::Insert) continue;
-      const ValueId base = m.in(op, 0);
-      const OpId d = I.def(base);
-      if (I.n_uses(base) != 1 || I.is_param[base.v]) continue;
-      if (d.valid()) {
-        const OpKind dk = m.op(d).kind;
-        if (dk == OpKind::Const || dk == OpKind::Arg) continue;
-      }
-      ++stats->inplace_coalesced;
-    }
-  }
 }
 
 }  // namespace ir

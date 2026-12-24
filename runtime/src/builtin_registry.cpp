@@ -140,13 +140,10 @@ int64_t slice_suffix_width(const BuiltinArgumentShape& input) {
   return width;
 }
 
-// head/tail/segment/reverse act on dimension zero alone. Cells sharing one
-// suffix coordinate are `width` chunks of the outer extent under OuterMajor
-// storage and `width` interleaved runs under FirstIndexFast storage.
+// head/tail/segment/reverse act on dimension zero alone. In outer-major
+// storage each element along dimension zero is a contiguous `width`-cell chunk.
 BuiltinSliceMap slice_along_outer(const BuiltinArgumentShape& input,
-                                  int64_t start, int64_t count, bool reversed,
-                                  SliceStorageOrder order) {
-  const int64_t outer = input.dimensions.empty() ? 0 : input.dimensions.front();
+                                  int64_t start, int64_t count, bool reversed) {
   const int64_t width = slice_suffix_width(input);
   BuiltinSliceMap map;
   map.count = count * width;
@@ -155,25 +152,18 @@ BuiltinSliceMap slice_along_outer(const BuiltinArgumentShape& input,
   map.result =
       make_function_shape(input.value, input.container, input.array_leaf,
                           std::move(dimensions), map.count);
-  if (!reversed && (order == SliceStorageOrder::OuterMajor || width == 1)) {
+  if (!reversed) {
     map.kind = BuiltinSliceMap::Kind::Contiguous;
     map.offset = start * width;
     return map;
   }
   map.kind = BuiltinSliceMap::Kind::Gather;
   map.gather.reserve(static_cast<size_t>(map.count));
-  if (order == SliceStorageOrder::OuterMajor) {
-    for (int64_t k = 0; k < count; ++k) {
-      const int64_t element = start + (reversed ? count - 1 - k : k);
-      for (int64_t cell = 0; cell < width; ++cell)
-        map.gather.push_back(element * width + cell);
-    }
-    return map;
+  for (int64_t k = 0; k < count; ++k) {
+    const int64_t element = start + (count - 1 - k);
+    for (int64_t cell = 0; cell < width; ++cell)
+      map.gather.push_back(element * width + cell);
   }
-  for (int64_t suffix = 0; suffix < width; ++suffix)
-    for (int64_t k = 0; k < count; ++k)
-      map.gather.push_back(suffix * outer + start +
-                           (reversed ? count - 1 - k : k));
   return map;
 }
 
@@ -648,8 +638,7 @@ ConstructorValue evaluate_constructor_builtin(
 
 BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
                                   const BuiltinArgumentShape& input,
-                                  const std::vector<int64_t>& indexes,
-                                  SliceStorageOrder order) {
+                                  const std::vector<int64_t>& indexes) {
   if (spec.shape != BuiltinShapePolicy::SliceView ||
       spec.slice == BuiltinSlice::None)
     throw std::logic_error("builtin is not a slice");
@@ -670,7 +659,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     const bool array = input.container == FunctionContainerKind::Array;
     const int64_t outer = input.dimensions.front();
     if (spec.slice == BuiltinSlice::Reverse)
-      return slice_along_outer(input, 0, outer, true, order);
+      return slice_along_outer(input, 0, outer, true);
     if (spec.slice == BuiltinSlice::Segment) {
       // The Eigen overload's checks name both bounds "n"; the std::vector
       // overload names them "i" and "i+n-1". Both throw std::domain_error.
@@ -678,14 +667,14 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       check_segment_bound(array ? "i" : "n", from, outer);
       if (count != 0)
         check_segment_bound(array ? "i+n-1" : "n", from + count - 1, outer);
-      return slice_along_outer(input, from - 1, count, false, order);
+      return slice_along_outer(input, from - 1, count, false);
     }
     const int64_t count = indexes[0];
     if (count != 0)
       check_slice_index(function, count, outer,
                         array ? " for n" : " for size of n");
     const int64_t start = spec.slice == BuiltinSlice::Head ? 0 : outer - count;
-    return slice_along_outer(input, start, count, false, order);
+    return slice_along_outer(input, start, count, false);
   }
 
   if (spec.slice == BuiltinSlice::Transpose) {
@@ -731,9 +720,9 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     auto map = slice_identity_map(make_function_shape(
         FunctionArgumentKind::Real, FunctionContainerKind::Array, leaf,
         {outer, width}, input.storage_size));
-    // Matrix inputs are column-major. Array storage varies by backend.
-    const bool identity = columns == (order == SliceStorageOrder::OuterMajor);
-    if (!identity) {
+    // Matrix inputs are column-major; outer-major column arrays share that
+    // order while row arrays transpose.
+    if (!columns) {
       map.kind = BuiltinSliceMap::Kind::Gather;
       for (int64_t i = 0; i < rows; ++i)
         for (int64_t j = 0; j < cols; ++j) map.gather.push_back(j * rows + i);
@@ -767,7 +756,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       const int64_t columns = vectors ? outer : width;
       // Column vectors become columns; row vectors and scalar arrays become
       // rows. An empty outer array loses its suffix extent in Stan Math.
-      if (vectors == (order == SliceStorageOrder::OuterMajor))
+      if (vectors)
         return slice_identity_map(make_function_shape(
             FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
             FunctionContainerKind::Scalar, {rows, columns},
@@ -813,33 +802,9 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
         input.array_leaf != FunctionContainerKind::Scalar)
       throw std::invalid_argument(
           "argument is not a vector, row vector, matrix, or scalar array");
-    // Stan flattens arrays row-major (leftmost index slowest). Outer-major
-    // storage already is that order; first-index-fast storage needs the
-    // mixed-radix reversal, which is what makes the historical identity
-    // shortcut on this storage wrong for rank two and deeper.
-    if (order == SliceStorageOrder::OuterMajor || input.dimensions.size() == 1)
-      return slice_identity_map(result_shape(input.value));
-    BuiltinSliceMap map;
-    map.kind = BuiltinSliceMap::Kind::Gather;
-    map.count = input.storage_size;
-    map.result = result_shape(input.value);
-    map.gather.reserve(static_cast<size_t>(map.count));
-    const std::vector<int64_t>& extents = input.dimensions;
-    std::vector<int64_t> stride(extents.size(), 1);
-    for (size_t d = 1; d < extents.size(); ++d)
-      stride[d] = stride[d - 1] * extents[d - 1];
-    std::vector<int64_t> coordinate(extents.size(), 0);
-    for (int64_t cell = 0; cell < map.count; ++cell) {
-      int64_t source = 0;
-      for (size_t d = 0; d < extents.size(); ++d)
-        source += coordinate[d] * stride[d];
-      map.gather.push_back(source);
-      for (size_t d = extents.size(); d-- > 0;) {
-        if (++coordinate[d] < extents[d]) break;
-        coordinate[d] = 0;
-      }
-    }
-    return map;
+    // Stan flattens arrays row-major (leftmost index slowest), matching
+    // outer-major storage directly.
+    return slice_identity_map(result_shape(input.value));
   }
 
   if (spec.slice == BuiltinSlice::RepVector ||
@@ -928,13 +893,9 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
                                      leaf, std::move(dimensions), map.count);
     map.kind = BuiltinSliceMap::Kind::Gather;
     map.gather.reserve(static_cast<size_t>(map.count));
-    // The element tiles as whole chunks under OuterMajor storage; under
-    // FirstIndexFast the prepended axes vary fastest, so each element cell
-    // spreads `copies` apart.
+    // In outer-major storage the element tiles as whole chunks.
     for (int64_t cell = 0; cell < map.count; ++cell)
-      map.gather.push_back(order == SliceStorageOrder::OuterMajor
-                               ? cell % width
-                               : cell / copies);
+      map.gather.push_back(cell % width);
     return map;
   }
 
@@ -1020,8 +981,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
 
 BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
                                    const BuiltinArgumentShape& lhs,
-                                   const BuiltinArgumentShape& rhs,
-                                   SliceStorageOrder order) {
+                                   const BuiltinArgumentShape& rhs) {
   if (spec.shape != BuiltinShapePolicy::SliceView ||
       !builtin_slice_is_append(spec.slice))
     throw std::logic_error("builtin is not an append");
@@ -1057,22 +1017,8 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
     map.result =
         make_function_shape(value, FunctionContainerKind::Array, lhs.array_leaf,
                             std::move(dimensions), total);
-    int64_t width = 1;
-    for (size_t d = 1; d < map.result.dimensions.size(); ++d)
-      width *= map.result.dimensions[d];
-    if (order == SliceStorageOrder::OuterMajor || width <= 1) {
-      map.kind = BuiltinSliceMap::Kind::Contiguous;
-      map.offset = 0;
-      return map;
-    }
-    map.kind = BuiltinSliceMap::Kind::Gather;
-    map.gather.reserve(static_cast<size_t>(total));
-    for (int64_t suffix = 0; suffix < width; ++suffix) {
-      for (int64_t k = 0; k < left_outer; ++k)
-        map.gather.push_back(suffix * left_outer + k);
-      for (int64_t k = 0; k < right_outer; ++k)
-        map.gather.push_back(left + suffix * right_outer + k);
-    }
+    map.kind = BuiltinSliceMap::Kind::Contiguous;
+    map.offset = 0;
     return map;
   }
 
@@ -1662,126 +1608,6 @@ std::vector<int64_t> builtin_shape_query(const BuiltinSpec& spec,
       break;
   }
   throw std::invalid_argument("descriptor is not a shape query");
-}
-
-BuiltinIndexMap builtin_index_map(
-    const BuiltinArgumentShape& input,
-    const std::vector<std::vector<int64_t>>& positions,
-    const std::vector<bool>& collapse, SliceStorageOrder order) {
-  const FunctionContainerKind leaf =
-      input.container == FunctionContainerKind::Array ? input.array_leaf
-                                                      : input.container;
-  return builtin_index_map(input.dimensions, function_leaf_rank(leaf),
-                           positions, collapse, order);
-}
-
-BuiltinIndexMap builtin_index_map(
-    const std::vector<int64_t>& extents, size_t leaf_rank,
-    const std::vector<std::vector<int64_t>>& positions,
-    const std::vector<bool>& collapse, SliceStorageOrder order) {
-  const size_t rank = extents.size();
-  if (positions.size() != collapse.size() || positions.size() > rank ||
-      leaf_rank > rank)
-    throw std::invalid_argument("malformed index selection");
-  const size_t array_rank = rank - leaf_rank;
-
-  std::vector<std::vector<int64_t>> selected(positions);
-  std::vector<bool> dropped(collapse);
-  selected.reserve(rank);
-  dropped.reserve(rank);
-  for (size_t d = selected.size(); d < rank; ++d) {
-    selected.emplace_back();
-    selected.back().reserve(static_cast<size_t>(extents[d]));
-    for (int64_t k = 0; k < extents[d]; ++k) selected.back().push_back(k);
-    dropped.push_back(false);
-  }
-
-  // Source strides. FirstIndexFast is Fortran over every logical axis;
-  // OuterMajor keeps each leaf contiguous (column-major) with the array
-  // axes row-major above it.
-  std::vector<int64_t> stride(rank, 1);
-  {
-    int64_t running = 1;
-    if (order == SliceStorageOrder::FirstIndexFast) {
-      for (size_t d = 0; d < rank; ++d) {
-        stride[d] = running;
-        running = checked_slice_product(running, extents[d]);
-      }
-    } else {
-      for (size_t d = array_rank; d < rank; ++d) {
-        stride[d] = running;
-        running = checked_slice_product(running, extents[d]);
-      }
-      for (size_t d = array_rank; d-- > 0;) {
-        stride[d] = running;
-        running = checked_slice_product(running, extents[d]);
-      }
-    }
-  }
-
-  // Result cells are enumerated in the same convention, over the surviving
-  // axes' selections (a collapsed axis contributes one fixed position).
-  std::vector<size_t> axis_order;
-  axis_order.reserve(rank);
-  if (order == SliceStorageOrder::FirstIndexFast) {
-    for (size_t d = 0; d < rank; ++d) axis_order.push_back(d);
-  } else {
-    for (size_t d = array_rank; d < rank; ++d) axis_order.push_back(d);
-    for (size_t d = array_rank; d-- > 0;) axis_order.push_back(d);
-  }
-
-  BuiltinIndexMap map;
-  int64_t total = 1;
-  for (size_t d = 0; d < rank; ++d) {
-    if (dropped[d] && selected[d].size() != 1)
-      throw std::invalid_argument("collapsed axis needs one position");
-    if (!dropped[d])
-      map.dimensions.push_back(static_cast<int64_t>(selected[d].size()));
-    total =
-        checked_slice_product(total, static_cast<int64_t>(selected[d].size()));
-  }
-  map.count = total;
-  map.gather.reserve(static_cast<size_t>(total));
-  std::vector<size_t> at(rank, 0);
-  for (int64_t cell = 0; cell < total; ++cell) {
-    int64_t offset = 0;
-    for (size_t d = 0; d < rank; ++d) offset += selected[d][at[d]] * stride[d];
-    map.gather.push_back(offset);
-    for (const size_t axis : axis_order) {
-      if (++at[axis] < selected[axis].size()) break;
-      at[axis] = 0;
-    }
-  }
-
-  const FlatOffsetRun run = classify_flat_offsets(map.gather);
-  map.kind = run.kind;
-  map.offset = run.offset;
-  map.stride = run.stride;
-  if (map.kind != BuiltinSliceMap::Kind::Gather) map.gather.clear();
-  return map;
-}
-
-FlatOffsetRun classify_flat_offsets(const std::vector<int64_t>& offsets) {
-  const int64_t total = static_cast<int64_t>(offsets.size());
-  bool constant_step = true;
-  const int64_t step = total > 1 ? offsets[1] - offsets[0] : 1;
-  for (int64_t cell = 1; constant_step && cell < total; ++cell)
-    constant_step = offsets[cell] - offsets[cell - 1] == step;
-  FlatOffsetRun run;
-  if (total == 0) {
-    run.kind = BuiltinSliceMap::Kind::Contiguous;
-    run.offset = 0;
-  } else if (constant_step && step == 1) {
-    run.kind = BuiltinSliceMap::Kind::Contiguous;
-    run.offset = offsets.front();
-  } else if (constant_step && step >= 0) {
-    run.kind = BuiltinSliceMap::Kind::Strided;
-    run.offset = offsets.front();
-    run.stride = step;
-  } else {
-    run.kind = BuiltinSliceMap::Kind::Gather;
-  }
-  return run;
 }
 
 int evaluate_predicate_builtin(const BuiltinSpec& spec, double lhs,

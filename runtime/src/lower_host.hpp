@@ -194,7 +194,6 @@ struct PassDumper {
 
 struct SlotInfo {
   int64_t rows = 0, cols = 0;  // set for matrices
-  bool param_free = false;     // independent of every model parameter
   ViewKind kind = ViewKind::Flat;
   ShapeId shape = 0;  // nonzero exactly for Array values
 };
@@ -253,52 +252,6 @@ struct ShapeInterner {
   }
 };
 
-// Where an index path lands in a flat buffer. `stride` is 1 unless the path
-// stops on a matrix row, which is not contiguous in column-major storage.
-struct Addr {
-  int64_t off = 0, len = 1, stride = 1;
-};
-
-// The one place that knows how a declared value is laid out.
-//
-// Dims are outer-to-inner, `mat` says the last two are a matrix's rows and
-// columns. Array dims are array-major (outer slowest, each element
-// contiguous); a matrix element is column-major inside. Those two rules
-// disagree about the last two indices, which is exactly the mistake that
-// transposed every array of matrices in the CSV while leaving the log
-// density right, so the read path, the write path and the data repack all
-// come here rather than each walking the strides themselves.
-inline Addr flat_addr(const std::vector<int64_t>& D, bool mat,
-                      const int64_t* ix, size_t n_ix) {
-  const size_t n_arr = D.size() - (mat ? 2 : 0);
-  const int64_t rows = mat ? D[n_arr] : 0;
-  const int64_t elem = mat ? rows * D[n_arr + 1] : 1;
-  Addr a;
-  int64_t stride = elem;
-  for (size_t d = n_arr; d-- > 0;) {
-    if (d < n_ix) a.off += ix[d] * stride;
-    stride *= D[d];
-  }
-  if (n_ix <= n_arr) {  // whole elements, contiguous
-    a.len = elem;
-    for (size_t d = n_ix; d < n_arr; ++d) a.len *= D[d];
-    return a;
-  }
-  if (n_ix == n_arr + 1) {  // one row of an element
-    a.off += ix[n_arr];
-    a.len = D[n_arr + 1];
-    a.stride = rows;
-    return a;
-  }
-  a.off += ix[n_arr + 1] * rows + ix[n_arr];  // one cell
-  return a;
-}
-
-inline Addr flat_addr(const std::vector<int64_t>& D, bool mat,
-                      const std::vector<int64_t>& ix) {
-  return flat_addr(D, mat, ix.data(), ix.size());
-}
-
 inline std::vector<double> graph_order(const DataMap::Entry& en,
                                        bool standalone_matrix,
                                        bool innermost_matrix) {
@@ -309,19 +262,7 @@ inline std::vector<double> graph_order(const DataMap::Entry& en,
 
 struct DeclView {
   int64_t len = 0;
-  bool autodiff = false;
   SlotInfo si;
-  bool int_array = false;
-  bool deferred_shape = false;
-  std::vector<int> runtime_dims;
-  // A runtime-control region chose this local's size, which may come from
-  // a branch that did not run.
-  bool sized_by_region = false;
-  // The declared kind of a deferred_shape local.
-  mir::UnsizedView unsized;
-  // Declared with a real type: a value that holds integral numbers, such as
-  // a literal of integers, is still real.
-  bool real_typed = false;
 };
 
 // Runs `restore` when the enclosing scope ends, by return or by exception.
@@ -471,7 +412,7 @@ struct Lowering {
   int64_t sized_len(const mir::SizedType& t, int64_t* rows = nullptr,
                     int64_t* cols = nullptr, const std::string& var = "");
 
-  SlotInfo view_of(const mir::SizedType& t, bool param_free = false);
+  SlotInfo view_of(const mir::SizedType& t);
   static SlotInfo view_of(const mir::UnsizedView& type) {
     SlotInfo si;
     if (mir::is_unsized(type, mir::UnsizedLeaf::Vector))
@@ -480,12 +421,10 @@ struct Lowering {
       si.kind = ViewKind::RowVector;
     return si;
   }
-  static SlotInfo matrix_view(int64_t rows, int64_t cols,
-                              bool param_free = false) {
+  static SlotInfo matrix_view(int64_t rows, int64_t cols) {
     SlotInfo si;
     si.rows = rows;
     si.cols = cols;
-    si.param_free = param_free;
     si.kind = ViewKind::Matrix;
     return si;
   }

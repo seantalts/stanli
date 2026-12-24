@@ -3428,10 +3428,8 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   }
   for (int round = 0; round < 3; ++round) {
     const PassStats before = st;
-    if (opt.store_forward || opt.inplace_coalesce) {
-      PassOptions o = opt;
-      o.inplace_coalesce = false;  // counted once, at the end
-      pass_forward_stores_and_inplace(m, fn_idx, o, &st);
+    if (opt.store_forward) {
+      pass_forward_stores_and_inplace(m, fn_idx, opt, &st);
       check("forward_stores_and_inplace");
     }
     if (opt.const_fold || opt.licm) {
@@ -3863,12 +3861,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   if (opt.dce) {
     pass_dce_and_cleanup(m, fn_idx, &st);
     check("dce_final");
-  }
-  if (opt.inplace_coalesce) {
-    PassOptions o = opt;
-    o.store_forward = false;
-    pass_forward_stores_and_inplace(m, fn_idx, o, &st);
-    check("inplace_coalesce_final");
   }
   return st;
 }

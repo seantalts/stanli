@@ -330,23 +330,8 @@ void check_site_payload_helpers() {
 
 int main() {
   using namespace stanli;
-  ExecutionTrace outer, inner;
-  check(!execution_trace_active(), "trace inactive outside scope");
-  {
-    ExecutionTraceScope a(outer);
-    check(execution_trace_active(), "trace active inside outer scope");
-    {
-      ExecutionTraceScope b(inner);
-      check(execution_trace_active(), "trace active inside inner scope");
-    }
-    check(execution_trace_active(), "outer scope restored after inner");
-    bool worker_active = true;
-    std::thread worker([&] { worker_active = execution_trace_active(); });
-    worker.join();
-    check(!worker_active, "thread-local trace isolation");
-  }
-  check(!execution_trace_active(), "scope restoration");
-  auto empty_trace = parse(execution_trace_report(outer));
+  ExecutionTrace trace;
+  auto empty_trace = parse(execution_trace_report(trace));
   check(empty_trace["interpreter_events"].IsArray() &&
             empty_trace["interpreter_events"].Empty() &&
             !empty_trace["strict_violation"].GetBool(),
@@ -386,12 +371,7 @@ int main() {
 
   const std::string source = slurp("tests/fixtures/execution_legacy_ode.mir");
   const auto data = DataMap::from_json("{}");
-  ExecutionTrace trace;
-  CompiledModel model;
-  {
-    ExecutionTraceScope scope(trace);
-    model = compile_model(source, data);
-  }
+  CompiledModel model = compile_model(source, data);
   auto manifest = execution_report(model, &trace);
   parse(manifest);
   check(has(manifest, "graph_rhs") && has(manifest, "region_rhs"),

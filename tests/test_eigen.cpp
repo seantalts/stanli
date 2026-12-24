@@ -563,7 +563,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -617,7 +616,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -664,7 +662,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -709,7 +706,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;

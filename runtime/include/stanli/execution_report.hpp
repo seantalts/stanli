@@ -17,24 +17,9 @@ struct KernelSite;
 struct StanLirProgram;
 }  // namespace ir
 
-// Opt-in, thread-local diagnostic scope active while compiling or calling a
-// standalone function with execution reporting enabled. While a scope is open
-// on the calling thread, parallel write_array lowering stays sequential.
+// Opt-in diagnostic trace carrier for schema-v2 execution reports.
 struct ExecutionTrace {};
 
-class ExecutionTraceScope {
- public:
-  explicit ExecutionTraceScope(ExecutionTrace& trace);
-  ~ExecutionTraceScope();
-  ExecutionTraceScope(const ExecutionTraceScope&) = delete;
-  ExecutionTraceScope& operator=(const ExecutionTraceScope&) = delete;
-
- private:
-  ExecutionTraceScope* previous_;
-};
-
-// True while a scope is open on the calling thread.
-bool execution_trace_active();
 bool execution_reporting_enabled();
 void report_execution_function(const std::string& name, bool compiled,
                                const std::string& refusal, int64_t values);

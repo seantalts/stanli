@@ -1383,7 +1383,6 @@ void test_target_sums_split_and_scale() {
   // Keeps the sum, and scales the repeated term: t, 2 * s.
   expect_count("target adds", count(p, OpKind::TargetAdd), 2);
   expect_count("scaled", st.target_terms_scaled, 1);
-  expect_count("not split", st.target_terms_split, 0);
   check_parity("target default", before, p, pts, 1e-15);
 }
 

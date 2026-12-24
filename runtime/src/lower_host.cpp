@@ -285,7 +285,7 @@ void Lowering::bind_data(const mir::Program& p) {
     if (type.base == "SInt") return;
     DeclView sh;
     sh.len = sized_len(type, nullptr, nullptr, name);
-    sh.si = view_of(type, true);
+    sh.si = view_of(type);
     decls[name] = sh;
   };
   std::map<std::string, const mir::SizedType*> input_types;
@@ -366,8 +366,6 @@ void Lowering::bind_data(const mir::Program& p) {
       if (!(ov.view.kind == ViewKind::Flat && ov.view.is_int)) {
         DeclView dv;
         dv.len = ov.view.len;
-        dv.int_array = ov.view.is_int && ov.view.kind == ViewKind::Array;
-        dv.si.param_free = true;
         dv.si.kind = ov.view.kind;
         dv.si.rows = ov.view.rows;
         dv.si.cols = ov.view.cols;
@@ -990,13 +988,8 @@ long Lowering::eval_int(const mir::Expr& e) {
       if (scalar_shape_query(e) && e.args.size() == 1 &&
           e.args[0].kind == mir::Expr::Var) {
         auto dl = decls.find(e.args[0].name);
-        if (dl != decls.end()) {
-          if (std::any_of(dl->second.runtime_dims.begin(),
-                          dl->second.runtime_dims.end(),
-                          [](int slot) { return slot >= 0; }))
-            fail(e.name + ": operand has no compile-time extent", e.raw);
+        if (dl != decls.end())
           return answer_shape_query(e, dl->second.si, dl->second.len);
-        }
         // A name td_env knows but decls does not: the scalar `int` input, which
         // has no declared view. The data_only branch below does not catch
         // it, because a shape query in a real-valued context is not
@@ -1059,9 +1052,8 @@ int64_t Lowering::sized_len(const mir::SizedType& t, int64_t* rows,
   if (t.base == "SArray") return checked_product(sized_dims(t), "array shape");
   fail("this variable type is not supported yet" + where, t.raw);
 }
-SlotInfo Lowering::view_of(const mir::SizedType& t, bool param_free) {
+SlotInfo Lowering::view_of(const mir::SizedType& t) {
   SlotInfo si;
-  si.param_free = param_free;
   if (t.base == "SVector")
     si.kind = ViewKind::Vector;
   else if (t.base == "SRowVector")
@@ -1223,15 +1215,10 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
     const mir::Expr& e) {
   if (e.kind == mir::Expr::Var) {
     auto declaration = decls.find(e.name);
-    if (declaration != decls.end()) {
-      if (std::any_of(declaration->second.runtime_dims.begin(),
-                      declaration->second.runtime_dims.end(),
-                      [](int slot) { return slot >= 0; }))
-        return {};
+    if (declaration != decls.end())
       return {StaticProbeState::Known,
               {declaration->second.len, declaration->second.si},
               {}};
-    }
     return {};
   }
   if (e.kind == mir::Expr::FunApp) {
@@ -1240,7 +1227,6 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
           return mir::language_scalar(a);
         })) {
       SlotInfo si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::RowVector});
-      si.param_free = e.data_only;
       return {StaticProbeState::Known, {(int64_t)e.args.size(), si}, {}};
     }
     if ((e.name == "rep_vector" || e.name == "rep_row_vector") &&
@@ -1250,7 +1236,6 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
       SlotInfo si = view_of(mir::UnsizedView{
           0, e.name == "rep_vector" ? mir::UnsizedLeaf::Vector
                                     : mir::UnsizedLeaf::RowVector});
-      si.param_free = e.data_only;
       return {StaticProbeState::Known, {n.value, si}, {}};
     }
     if (e.name == "rep_matrix" && e.args.size() == 3 &&
@@ -1262,7 +1247,7 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
         return {};
       return {StaticProbeState::Known,
               {checked_product({m.value, n.value}, "rep_matrix"),
-               matrix_view(m.value, n.value, e.data_only)},
+               matrix_view(m.value, n.value)},
               {}};
     }
     if ((e.name == "transpose" || e.name == "Transpose__") &&
@@ -1315,35 +1300,30 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
   StaticView out;
   out.len = checked_product({rows.value.count, cols.value.count},
                             "static matrix subview");
-  out.si.param_free = base.value.si.param_free;
   if (!rd && !cd) {
     if (!mir::is_unsized(e, mir::UnsizedLeaf::Matrix))
       return {StaticProbeState::Invalid,
               {},
               "static matrix subview has an inconsistent result type"};
-    out.si = matrix_view(rows.value.count, cols.value.count,
-                         base.value.si.param_free);
+    out.si = matrix_view(rows.value.count, cols.value.count);
   } else if (rd && !cd) {
     if (!mir::is_unsized(e, mir::UnsizedLeaf::RowVector))
       return {StaticProbeState::Invalid,
               {},
               "static matrix row has an inconsistent result type"};
     out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::RowVector});
-    out.si.param_free = base.value.si.param_free;
   } else if (!rd && cd) {
     if (!mir::is_unsized(e, mir::UnsizedLeaf::Vector))
       return {StaticProbeState::Invalid,
               {},
               "static matrix column has an inconsistent result type"};
     out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Vector});
-    out.si.param_free = base.value.si.param_free;
   } else {
     if (!mir::is_unsized(e, mir::UnsizedLeaf::Real))
       return {StaticProbeState::Invalid,
               {},
               "static matrix element has an inconsistent result type"};
     out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Real});
-    out.si.param_free = base.value.si.param_free;
   }
   return {StaticProbeState::Known, out, {}};
 }

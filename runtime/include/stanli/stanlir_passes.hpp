@@ -36,9 +36,6 @@ struct PassOptions {
   bool target_sums = true;
   bool gp_cov_fusion = true;
   bool store_forward = true;
-  // Counts the Inserts that build_reverse_ad's coalesce_versions can update
-  // in place; the IR is not changed (see pass_forward_stores_and_inplace).
-  bool inplace_coalesce = true;
   bool vectorize_for_interp = false;
   // With vectorize_for_interp: leave a log density's loop for the block
   // engines when they run it faster than its whole-container form
@@ -60,12 +57,10 @@ struct PassStats {
   int licm_hoisted = 0;
   int cse_eliminated = 0;
   int eigen_shared = 0;
-  int target_terms_split = 0;
   int target_terms_scaled = 0;
   int gp_diag_fused = 0;
   int stores_forwarded = 0;
   int dead_stores_elided = 0;
-  int inplace_coalesced = 0;
   int loops_vectorized = 0;
   int branches_folded = 0;
   int loops_unswitched = 0;

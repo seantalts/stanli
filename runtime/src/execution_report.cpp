@@ -17,7 +17,6 @@
 
 namespace stanli {
 namespace {
-thread_local ExecutionTraceScope* current_scope = nullptr;
 
 struct Report {
   JsonWriter w;
@@ -230,12 +229,6 @@ SitePayload inspect_site_payload(const ir::KernelSite& site, int depth) {
   return out;
 }
 
-ExecutionTraceScope::ExecutionTraceScope(ExecutionTrace& /*trace*/)
-    : previous_(current_scope) {
-  current_scope = this;
-}
-ExecutionTraceScope::~ExecutionTraceScope() { current_scope = previous_; }
-bool execution_trace_active() { return current_scope != nullptr; }
 std::string execution_trace_report(const ExecutionTrace& trace) {
   Report r;
   r.start("execution_trace");
