@@ -139,6 +139,28 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx,
   }
   const double a0 = *alpha;
   const double scale = std::max(std::abs(a0), x_max);
+  if (!nonfinite && scale >= 1e-120 && scale <= 1e120) {
+    // Unscaled Householder reflector in the safe normal range avoids extra
+    // scale/unscale roundings, matching Eigen's HouseholderQR bit-for-bit.
+    double tail_sq = 0.0;
+    for (int64_t i = 0; i < n - 1; ++i) {
+      const double xi = x[i * incx];
+      tail_sq += xi * xi;
+    }
+    if (tail_sq <= std::numeric_limits<double>::min()) {
+      *tau = 0.0;
+      *alpha = a0;
+      for (int64_t i = 0; i < n - 1; ++i) x[i * incx] = 0.0;
+      return;
+    }
+    double beta = std::sqrt(a0 * a0 + tail_sq);
+    if (a0 >= 0.0) beta = -beta;
+    const double denom = a0 - beta;
+    for (int64_t i = 0; i < n - 1; ++i) x[i * incx] /= denom;
+    *tau = (beta - a0) / beta;
+    *alpha = beta;
+    return;
+  }
   if (nonfinite || !std::isfinite(scale) || scale == 0.0) {
     double xnorm_sq = 0.0;
     for (int64_t i = 0; i < n - 1; ++i) {
