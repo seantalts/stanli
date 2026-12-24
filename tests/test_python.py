@@ -5654,10 +5654,12 @@ def test_native_output_pool_is_freed_when_its_thread_ends():
 def test_fork_child_drops_the_inherited_queue_pool():
     _run_fork_script(r"""
 import contextlib, io
-m = stanli.Model(stan_code=(
+code = (
     "parameters { real x; } "
     "model { print(x); target += std_normal_lpdf(x); }"
-))
+)
+mir = stanli.stan_to_mir(code)
+m = stanli.Model(mir=mir)
 q = np.zeros(m.n_unconstrained)
 with contextlib.redirect_stdout(io.StringIO()):
     want = m.log_prob_grad(q)
@@ -5678,10 +5680,12 @@ if pid == 0:
     del old  # A pool from another process never frees its queues.
     assert not freed
     if NATIVE_IN_CHILD:
+        fresh = stanli.Model(mir=mir)
         with contextlib.redirect_stdout(io.StringIO()):
-            assert m.log_prob_grad(q)[0] == want[0]
+            assert fresh.log_prob_grad(q)[0] == want[0]
         assert stanli._output._thread_output.pool
         assert not set(stanli._output._thread_output.pool) & set(inherited)
+        fresh.close()
     sys.exit(0)
 wait_for_child(pid)
 with contextlib.redirect_stdout(io.StringIO()):
