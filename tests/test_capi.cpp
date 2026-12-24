@@ -8717,6 +8717,70 @@ void test_abi9_struct_size_has_print_and_grad() {
         stanli_sample(sm, &so, nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr, &bad_rep, err, sizeof err) != 0 &&
             std::strstr(err, "struct_size") != nullptr);
+
+    // Multi-chain shortened report array must be indexed by caller's stride,
+    // without touching trailing canary bytes, and mismatched strides rejected.
+    struct ShortSampleReport {
+      size_t struct_size;
+      double warmup_seconds;
+      double sampling_seconds;
+      int64_t n_divergent;
+      int64_t n_max_treedepth;
+      int64_t n_grad_evals;
+    };
+    static_assert(sizeof(ShortSampleReport) ==
+                      offsetof(stanli_sample_report, setup_seconds),
+                  "ShortSampleReport layout must prefix stanli_sample_report");
+    so.chains = 2;
+    so.warmup = 10;
+    so.samples = 10;
+    so.num_threads = 1;
+    std::vector<unsigned char> raw_reports(2 * sizeof(stanli_sample_report),
+                                           0xA5);
+    auto* short_reps = reinterpret_cast<ShortSampleReport*>(raw_reports.data());
+    for (int c = 0; c < 2; ++c) {
+      short_reps[c] = ShortSampleReport{};
+      short_reps[c].struct_size = sizeof(ShortSampleReport);
+    }
+    const int64_t n_stored = stanli_n_stored_draws(&so);
+    std::vector<double> stats((size_t)(2 * n_stored * STANLI_N_SAMPLER_COLS),
+                              0.0);
+    err[0] = '\0';
+    const int short_rc = stanli_sample(
+        sm, &so, nullptr, nullptr, nullptr, stats.data(), nullptr, nullptr,
+        reinterpret_cast<stanli_sample_report*>(short_reps), err, sizeof err);
+    expect_true("multi-chain shortened sample_report succeeds", short_rc == 0);
+    expect_true("multi-chain shortened sample_report populates both chains",
+                short_reps[0].struct_size == sizeof(ShortSampleReport) &&
+                    short_reps[1].struct_size == sizeof(ShortSampleReport) &&
+                    short_reps[0].n_grad_evals > 0 &&
+                    short_reps[1].n_grad_evals > 0);
+    bool canary_ok = true;
+    for (size_t i = 2 * sizeof(ShortSampleReport); i < raw_reports.size(); ++i)
+      if (raw_reports[i] != 0xA5) canary_ok = false;
+    expect_true("multi-chain shortened sample_report leaves canary untouched",
+                canary_ok);
+    char warn_buf[4096];
+    short_reps[1].n_divergent = 3;
+    const int64_t warn_need = stanli_sampling_warnings(
+        &so, reinterpret_cast<const stanli_sample_report*>(short_reps),
+        stats.data(), warn_buf, sizeof warn_buf);
+    expect_true("sampling_warnings honors shortened report stride",
+                warn_need > 1 && std::strstr(warn_buf, "3 of 20") != nullptr);
+
+    stanli_sample_report mixed_reps[2];
+    stanli_sample_report_init(&mixed_reps[0]);
+    stanli_sample_report_init(&mixed_reps[1]);
+    mixed_reps[1].struct_size = sizeof(ShortSampleReport);
+    err[0] = '\0';
+    expect_true(
+        "multi-chain inconsistent sample_report struct_size rejected",
+        stanli_sample(sm, &so, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, mixed_reps, err, sizeof err) != 0 &&
+            std::strstr(err, "struct_size") != nullptr);
+    expect_true("sampling_warnings rejects inconsistent report struct_size",
+                stanli_sampling_warnings(&so, mixed_reps, stats.data(),
+                                         warn_buf, sizeof warn_buf) == 0);
     stanli_model_free(sm);
   }
 }

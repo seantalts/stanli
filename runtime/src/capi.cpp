@@ -365,17 +365,31 @@ bool read_callbacks(const stanli_run_callbacks* src, stanli_run_callbacks* dst,
 }
 
 template <typename T>
-bool check_report_size(const T* dst, size_t count, const char* type_name,
-                       char* err, size_t err_len) {
-  if (dst == nullptr) return true;
-  for (size_t i = 0; i < count; ++i) {
-    const size_t sz = dst[i].struct_size;
-    if (sz < sizeof(size_t) || sz > sizeof(T)) {
-      put_err(err, err_len,
-              (std::string("invalid struct_size in ") + type_name).c_str());
+bool check_report_size(const T* dst, size_t count, size_t* out_stride,
+                       const char* type_name, char* err, size_t err_len) {
+  if (dst == nullptr || count == 0) {
+    if (out_stride != nullptr) *out_stride = 0;
+    return true;
+  }
+  const size_t stride = dst->struct_size;
+  if (stride < sizeof(size_t) || stride > sizeof(T) ||
+      (count > 1 && stride > SIZE_MAX / count)) {
+    put_err(err, err_len,
+            (std::string("invalid struct_size in ") + type_name).c_str());
+    return false;
+  }
+  const auto* base = reinterpret_cast<const unsigned char*>(dst);
+  for (size_t i = 1; i < count; ++i) {
+    size_t sz = 0;
+    std::memcpy(&sz, base + i * stride, sizeof(size_t));
+    if (sz != stride) {
+      put_err(
+          err, err_len,
+          (std::string("inconsistent struct_size in ") + type_name).c_str());
       return false;
     }
   }
+  if (out_stride != nullptr) *out_stride = stride;
   return true;
 }
 
@@ -3202,22 +3216,19 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
                        err, err_len) ||
       !read_callbacks(callbacks, &cb, err, err_len))
     return -1;
+  size_t report_stride = 0;
   if (reports != nullptr && o.chains > 0 &&
-      !check_report_size(reports, (size_t)o.chains, "stanli_sample_report", err,
-                         err_len))
+      !check_report_size(reports, (size_t)o.chains, &report_stride,
+                         "stanli_sample_report", err, err_len))
     return -1;
   const int n_chains = o.chains > 0 ? o.chains : 0;
   std::vector<int64_t> grad_evals((size_t)n_chains, 0);
   double setup_s = 0.0;
   const bool want_values = values != nullptr || o.compute_values != 0;
-  std::vector<size_t> report_caps((size_t)n_chains, 0);
   std::vector<stanli_sample_report> tmp_reports((size_t)n_chains);
   if (reports != nullptr) {
-    for (int c = 0; c < n_chains; ++c) {
-      report_caps[(size_t)c] =
-          std::min(reports[c].struct_size, sizeof(stanli_sample_report));
+    for (int c = 0; c < n_chains; ++c)
       stanli_sample_report_init(&tmp_reports[(size_t)c]);
-    }
   }
   const int rc = sample_multi_impl(
       m, &o, &mo, &ao, o.refresh, want_values, o.log_messages != 0, draws,
@@ -3228,11 +3239,13 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
       reports != nullptr ? &setup_s : nullptr, o.allow_relaxed != 0, err,
       err_len);
   if (reports != nullptr && rc >= 0) {
+    auto* base = reinterpret_cast<unsigned char*>(reports);
     for (int c = 0; c < n_chains; ++c) {
-      tmp_reports[(size_t)c].struct_size = report_caps[(size_t)c];
+      tmp_reports[(size_t)c].struct_size = report_stride;
       tmp_reports[(size_t)c].n_grad_evals = grad_evals[(size_t)c];
       tmp_reports[(size_t)c].setup_seconds = setup_s;
-      std::memcpy(&reports[c], &tmp_reports[(size_t)c], report_caps[(size_t)c]);
+      std::memcpy(base + (size_t)c * report_stride, &tmp_reports[(size_t)c],
+                  report_stride);
     }
   }
   return rc;
@@ -3272,6 +3285,11 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
   try {
     if (opts == nullptr || reports == nullptr || stats == nullptr) return 0;
     const int64_t n_chains = opts->chains > 0 ? opts->chains : 1;
+    size_t report_stride = 0;
+    if (!check_report_size(reports, (size_t)n_chains, &report_stride,
+                           "stanli_sample_report", nullptr, 0))
+      return 0;
+    const auto* report_base = reinterpret_cast<const unsigned char*>(reports);
     const int64_t n_stored = stanli_n_stored_draws(opts);
     const int64_t thin = opts->thin > 0 ? (int64_t)opts->thin : 1;
     const int64_t warmup = opts->warmup > 0 ? (int64_t)opts->warmup : 0;
@@ -3280,9 +3298,11 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
     const int64_t kept_samples = n_stored - first;
     std::vector<stanli::ChainProblems> chains((size_t)n_chains);
     for (int64_t c = 0; c < n_chains; ++c) {
+      stanli_sample_report rep{};
+      std::memcpy(&rep, report_base + (size_t)c * report_stride, report_stride);
       auto& p = chains[(size_t)c];
-      p.n_divergent = reports[c].n_divergent;
-      p.n_max_treedepth = reports[c].n_max_treedepth;
+      p.n_divergent = rep.n_divergent;
+      p.n_max_treedepth = rep.n_max_treedepth;
       p.ebfmi =
           stanli::ebfmi(stats + (c * n_stored + first) * STANLI_N_SAMPLER_COLS +
                             stanli::COL_ENERGY,
