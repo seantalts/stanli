@@ -2594,8 +2594,9 @@ void stanli_sample_opts_init(stanli_sample_opts* o) {
   o->resume_out = nullptr;
 }
 
-int stanli_sample_opts_check(const stanli_sample_opts* o, char* err,
-                             size_t err_len) {
+static int sample_opts_check_impl(const stanli_sample_opts* o,
+                                  bool allow_small_delta, char* err,
+                                  size_t err_len) {
   if (o == nullptr) {
     put_err(err, err_len, "null options");
     return 1;
@@ -2605,18 +2606,31 @@ int stanli_sample_opts_check(const stanli_sample_opts* o, char* err,
   r.at_least("warmup", o->warmup, 0);
   r.at_least("samples", o->samples, 0);
   r.at_least("thin", o->thin, 1);
-  r.require(o->delta >= 0.1 && o->delta < 1.0,
-            "delta must be a number >= 0.1 and < 1");
+  if (allow_small_delta)
+    r.require(o->delta > 0.0 && o->delta < 1.0,
+              "delta must be a number > 0 and < 1");
+  else
+    r.require(o->delta >= 0.1 && o->delta < 1.0,
+              "delta must be a number >= 0.1 and < 1");
   r.at_least("max_depth", o->max_depth, 1);
   r.init_radius(o->init_radius);
   r.chain_ids(o->chain_id, o->chains);
   return r.report(err, err_len);
 }
 
-int stanli_sample_check(const stanli_sample_opts* o,
-                        const stanli_metric_opts* metric, char* err,
-                        size_t err_len) {
-  if (stanli_sample_opts_check(o, err, err_len) != 0) return 1;
+int stanli_sample_opts_check(const stanli_sample_opts* o, char* err,
+                             size_t err_len) {
+  return sample_opts_check_impl(o, false, err, err_len);
+}
+
+static int sample_check_impl(const stanli_sample_opts* o,
+                             const stanli_metric_opts* metric,
+                             const stanli_adapt_opts* adapt,
+                             bool allow_small_delta, char* err,
+                             size_t err_len) {
+  if (sample_opts_check_impl(o, allow_small_delta, err, err_len) != 0) return 1;
+  if (adapt != nullptr && stanli_adapt_opts_check(adapt, err, err_len) != 0)
+    return 1;
   stanli_metric_opts defaults;
   stanli_metric_opts_init(&defaults);
   const stanli_metric_opts& mo = metric != nullptr ? *metric : defaults;
@@ -2631,6 +2645,12 @@ int stanli_sample_check(const stanli_sample_opts* o,
             "warmup must be an integer >= 1 when adaptation is engaged; set "
             "adapt_engaged to 0 to sample without warmup");
   return r.report(err, err_len);
+}
+
+int stanli_sample_check(const stanli_sample_opts* o,
+                        const stanli_metric_opts* metric, char* err,
+                        size_t err_len) {
+  return sample_check_impl(o, metric, nullptr, false, err, err_len);
 }
 
 int64_t stanli_n_stored_draws(const stanli_sample_opts* o) {
@@ -2722,14 +2742,63 @@ void stanli_metric_opts_init(stanli_metric_opts* o) {
   o->adapt_metric = 1;
 }
 
-int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
-                               const stanli_metric_opts* metric, int refresh,
-                               double* draws, double* stats, double* values,
-                               stanli_sample_progress_cb progress,
-                               void* progress_user, stanli_sample_poll_cb poll,
-                               void* poll_user, int* interrupted,
-                               stanli_sample_report* reports, char* err,
-                               size_t err_len) {
+void stanli_adapt_opts_init(stanli_adapt_opts* o) {
+  if (o == nullptr) return;
+  *o = stanli_adapt_opts{};
+  o->gamma = 0.05;
+  o->kappa = 0.75;
+  o->t0 = 10.0;
+  o->init_buffer = 75;
+  o->term_buffer = 50;
+  o->window = 25;
+  o->stepsize_jitter = 0.0;
+}
+
+int stanli_adapt_opts_check(const stanli_adapt_opts* o, char* err,
+                            size_t err_len) {
+  if (o == nullptr) {
+    put_err(err, err_len, "null adapt options");
+    return 1;
+  }
+  Rules r;
+  r.positive("gamma", o->gamma);
+  r.positive("kappa", o->kappa);
+  r.positive("t0", o->t0);
+  r.at_least("init_buffer", o->init_buffer, 0);
+  r.at_least("term_buffer", o->term_buffer, 0);
+  r.at_least("window", o->window, 1);
+  r.require(std::isfinite(o->stepsize_jitter) && o->stepsize_jitter >= 0.0 &&
+                o->stepsize_jitter <= 1.0,
+            "stepsize_jitter must be a number from 0 to 1");
+  return r.report(err, err_len);
+}
+
+void stanli_model_get_threading_info(const stanli_model* m,
+                                     stanli_model_threading_info* out) {
+  if (out == nullptr) return;
+  *out = stanli_model_threading_info{};
+  if (m == nullptr) {
+    out->reduce_sum_notice = "";
+    return;
+  }
+  out->threads_per_chain = m->threads_per_chain;
+  out->threads_auto = m->threads_auto ? 1 : 0;
+  out->reduce_sum_count = m->reduce_sum_count;
+  out->row_chunk_count = m->row_chunk_count;
+  out->parfor_count = m->parfor_count;
+  out->stan_num_threads_pinned = stanli::stan_num_threads_pinned() ? 1 : 0;
+  out->reduce_sum_notice = m->cm.reduce_sum_notice.c_str();
+}
+
+static int sample_multi_impl(
+    stanli_model* m, const stanli_sample_opts* opts,
+    const stanli_metric_opts* metric, const stanli_adapt_opts* adapt,
+    int refresh, bool compute_values, bool log_messages, double* draws,
+    double* stats, double* values, stanli_sample_draw_cb draw_cb,
+    void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
+    stanli_sample_report* reports, int64_t* n_grad_evals,
+    bool allow_small_delta, char* err, size_t err_len) {
   try {
     if (interrupted != nullptr) *interrupted = 0;
     if (m == nullptr) {
@@ -2743,16 +2812,23 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     stanli_metric_opts defaults;
     stanli_metric_opts_init(&defaults);
     const stanli_metric_opts& mo = metric != nullptr ? *metric : defaults;
+    stanli_adapt_opts adapt_defaults;
+    stanli_adapt_opts_init(&adapt_defaults);
+    const stanli_adapt_opts& ao = adapt != nullptr ? *adapt : adapt_defaults;
     if (refresh < 0) {
       put_err(err, err_len, "refresh must be nonnegative");
       return -1;
     }
-    if (stanli_sample_check(opts, metric, err, err_len) != 0) return -1;
+    if (sample_check_impl(opts, metric, adapt, allow_small_delta, err,
+                          err_len) != 0)
+      return -1;
     const int n_chains = opts->chains;
     const int64_t n = m->ex->n_params();
     const int64_t n_stored = stanli_n_stored_draws(opts);
     if (reports != nullptr)
       for (int c = 0; c < n_chains; ++c) reports[c] = stanli_sample_report{};
+    if (n_grad_evals != nullptr)
+      for (int c = 0; c < n_chains; ++c) n_grad_evals[c] = 0;
 
     std::vector<stanli::ChainState> resumes;
     int64_t sample_offset = 0;
@@ -2787,11 +2863,18 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     cfg.samples = opts->samples;
     cfg.thin = opts->thin;
     cfg.delta = opts->delta;
+    cfg.gamma = ao.gamma;
+    cfg.kappa = ao.kappa;
+    cfg.t0 = ao.t0;
+    cfg.init_buffer = ao.init_buffer;
+    cfg.term_buffer = ao.term_buffer;
+    cfg.window = ao.window;
+    cfg.stepsize_jitter = ao.stepsize_jitter;
     cfg.max_depth = opts->max_depth;
     cfg.save_warmup = opts->save_warmup != 0;
     cfg.init_radius = opts->init_radius;
     // CmdStan's refresh controls only the progress lines.
-    cfg.log_messages = true;
+    cfg.log_messages = log_messages;
     cfg.sample_offset = sample_offset;
     struct FlushStdout {
       ~FlushStdout() {
@@ -2887,7 +2970,7 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     // use, and only once a loop measures as long (parfor_loop.hpp). A model
     // without such a loop, STAN_NUM_THREADS in the environment, or a build
     // without threads gets nothing.
-    if (m->threads_auto && m->parfor_count > 0 &&
+    if (stanli::thread_safe_build() && m->threads_auto && m->parfor_count > 0 &&
         !stanli::stan_num_threads_pinned()) {
       // The chains of other sampling calls that run now count too; each
       // team also shares the cores with every chain that runs when it
@@ -2926,15 +3009,24 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
       poll_fn = [poll, poll_user] { return poll(poll_user) != 0; };
 
     const int64_t width = row_width(*m);
+    const bool want_values =
+        values != nullptr || (draw_cb != nullptr && compute_values);
+    const bool need_scratch =
+        values == nullptr && draw_cb != nullptr && compute_values && width > 0;
+    struct WaSlot {
+      stanli::Executor* ex = nullptr;
+      std::vector<double> buf;
+    };
     std::vector<std::unique_ptr<stanli::Executor>> wa_clones;
-    std::vector<stanli::Executor*> wa_pool;
+    std::vector<WaSlot> wa_slots;
+    std::vector<WaSlot*> wa_pool;
     // Only as many write_array executors as concurrent worker threads can run
     // at once, bounded by the 1 GiB copy budget when sharing is not forced.
     const bool share_wa =
         m->wa_ex && stanli::share_across_chains(*m->wa_ex, max_workers);
     int wa_pool_size = 0;
-    if (values != nullptr && m->wa_ex) {
-      if (share_wa) {
+    if (want_values && (m->wa_ex || need_scratch)) {
+      if (m->wa_ex && share_wa) {
         const char* forced = stanli::debug_env("STANLI_SHARE_WRITE_ARRAY");
         if (forced != nullptr && forced[0] == '1') {
           wa_pool_size = 1;
@@ -2950,38 +3042,47 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
       } else {
         wa_pool_size = max_workers;
       }
+      wa_slots.resize((size_t)wa_pool_size);
       wa_pool.reserve((size_t)wa_pool_size);
-      wa_pool.push_back(m->wa_ex.get());
-      for (int k = 1; k < wa_pool_size; ++k) {
-        wa_clones.push_back(std::make_unique<stanli::Executor>(*m->wa_ex));
-        wa_pool.push_back(wa_clones.back().get());
+      for (int k = 0; k < wa_pool_size; ++k) {
+        if (m->wa_ex) {
+          if (k == 0) {
+            wa_slots[(size_t)k].ex = m->wa_ex.get();
+          } else {
+            wa_clones.push_back(std::make_unique<stanli::Executor>(*m->wa_ex));
+            wa_slots[(size_t)k].ex = wa_clones.back().get();
+          }
+        }
+        if (need_scratch) wa_slots[(size_t)k].buf.resize((size_t)width);
+        wa_pool.push_back(&wa_slots[(size_t)k]);
       }
     }
     std::mutex wa_mu;
     std::condition_variable wa_cv;
-    const auto checkout_wa = [&]() -> stanli::Executor* {
+    const auto checkout_wa = [&]() -> WaSlot* {
       if (wa_pool_size <= 0) return nullptr;
       if (max_workers <= 1) return wa_pool[0];
       std::unique_lock<std::mutex> lk(wa_mu);
       wa_cv.wait(lk, [&] { return !wa_pool.empty(); });
-      stanli::Executor* ex = wa_pool.back();
+      WaSlot* slot = wa_pool.back();
       wa_pool.pop_back();
-      return ex;
+      return slot;
     };
-    const auto checkin_wa = [&](stanli::Executor* ex) {
-      if (ex == nullptr || max_workers <= 1) return;
+    const auto checkin_wa = [&](WaSlot* slot) {
+      if (slot == nullptr || max_workers <= 1) return;
       {
         std::lock_guard<std::mutex> lk(wa_mu);
-        wa_pool.push_back(ex);
+        wa_pool.push_back(slot);
       }
       wa_cv.notify_one();
     };
 
-    // Every stored draw goes straight into the caller's buffers, so no copy
-    // of the run is held beside them.
+    // Every stored draw goes straight into the caller's buffers or callback,
+    // so no copy of the run is held beside them.
     cfg.retain_draws = false;
     stanli::StoredDrawWriter writer;
-    if (draws != nullptr || stats != nullptr || values != nullptr)
+    if (draws != nullptr || stats != nullptr || values != nullptr ||
+        draw_cb != nullptr)
       writer = [&](int c, int64_t row, const double* q, stanli::WaRng& rng,
                    const stanli::SamplerRow& sampler_row) {
         if (row >= n_stored) return;
@@ -2990,26 +3091,44 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
         if (stats != nullptr)
           std::memcpy(stats + at * STANLI_N_SAMPLER_COLS, sampler_row.data(),
                       sizeof(double) * STANLI_N_SAMPLER_COLS);
-        if (values == nullptr) return;
-        double* out = values + at * width;
-        stanli::Executor* wa = checkout_wa();
+        if (!want_values) {
+          if (draw_cb != nullptr)
+            draw_cb(c, row, n > 0 ? q : nullptr, sampler_row.data(), nullptr, 0,
+                    nullptr, draw_user);
+          return;
+        }
+        WaSlot* slot = checkout_wa();
         struct WaGuard {
           const decltype(checkin_wa)& fn;
-          stanli::Executor* ex;
-          ~WaGuard() { fn(ex); }
-        } wa_guard{checkin_wa, wa};
+          WaSlot* slot;
+          ~WaGuard() { fn(slot); }
+        } wa_guard{checkin_wa, slot};
+        double* out = values != nullptr ? values + at * width
+                      : slot != nullptr && !slot->buf.empty() ? slot->buf.data()
+                                                              : nullptr;
+        const char* wa_error = nullptr;
+        std::string wa_error_msg;
         try {
-          write_row(*m, *execs[(size_t)c], wa, q, out, rng);
-        } catch (const std::domain_error&) {
+          write_row(*m, *execs[(size_t)c], slot != nullptr ? slot->ex : nullptr,
+                    q, out, rng);
+        } catch (const std::domain_error& e) {
           // Match the CLI: a rejected output row does not discard the chain
           // or restore any randomness consumed before the rejection.
-          std::fill(out, out + width, std::numeric_limits<double>::quiet_NaN());
+          if (width > 0)
+            std::fill(out, out + width,
+                      std::numeric_limits<double>::quiet_NaN());
+          wa_error_msg = e.what();
+          wa_error = wa_error_msg.c_str();
         } catch (const std::exception& e) {
           throw std::runtime_error("write_array failed on draw " +
                                    std::to_string(row) + ": " + e.what());
         }
+        if (draw_cb != nullptr)
+          draw_cb(c, row, n > 0 ? q : nullptr, sampler_row.data(), out, width,
+                  wa_error, draw_user);
       };
 
+    const int64_t chain0_grad0 = m->ex->n_grad_evals();
     std::vector<stanli::ChainResult> res = stanli::run_nuts_chains(
         execs, cfg, req_threads, progress_observer, refresh, poll_fn, writer,
         opts->inits, mo.inv_metric, resumes.empty() ? nullptr : resumes.data());
@@ -3018,6 +3137,9 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     std::string first_error;
     for (int c = 0; c < n_chains; ++c) {
       const auto& r = res[(size_t)c];
+      if (n_grad_evals != nullptr)
+        n_grad_evals[c] =
+            execs[(size_t)c]->n_grad_evals() - (c == 0 ? chain0_grad0 : 0);
       if (reports != nullptr) {
         reports[c].warmup_seconds = r.report.warmup_seconds;
         reports[c].sampling_seconds = r.report.sampling_seconds;
@@ -3048,6 +3170,35 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
     put_err(err, err_len, e.what());
     return -1;
   }
+}
+
+int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
+                               const stanli_metric_opts* metric, int refresh,
+                               double* draws, double* stats, double* values,
+                               stanli_sample_progress_cb progress,
+                               void* progress_user, stanli_sample_poll_cb poll,
+                               void* poll_user, int* interrupted,
+                               stanli_sample_report* reports, char* err,
+                               size_t err_len) {
+  return sample_multi_impl(m, opts, metric, nullptr, refresh, values != nullptr,
+                           true, draws, stats, values, nullptr, nullptr,
+                           progress, progress_user, poll, poll_user,
+                           interrupted, reports, nullptr, false, err, err_len);
+}
+
+int stanli_sample_multi_stream(
+    stanli_model* m, const stanli_sample_opts* opts,
+    const stanli_metric_opts* metric, const stanli_adapt_opts* adapt,
+    int refresh, int compute_values, int log_messages, double* draws,
+    double* stats, double* values, stanli_sample_draw_cb draw_cb,
+    void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
+    stanli_sample_report* reports, int64_t* n_grad_evals, char* err,
+    size_t err_len) {
+  return sample_multi_impl(
+      m, opts, metric, adapt, refresh, compute_values != 0, log_messages != 0,
+      draws, stats, values, draw_cb, draw_user, progress, progress_user, poll,
+      poll_user, interrupted, reports, n_grad_evals, true, err, err_len);
 }
 
 int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
@@ -3716,6 +3867,20 @@ const stanli_field_layout kFieldLayouts[] = {
     STANLI_FIELD(stanli_metric_opts, adapt_metric),
     STANLI_FIELD(stanli_metric_opts, adapted_step_size),
     STANLI_FIELD(stanli_metric_opts, adapted_inv_metric),
+    STANLI_FIELD(stanli_adapt_opts, gamma),
+    STANLI_FIELD(stanli_adapt_opts, kappa),
+    STANLI_FIELD(stanli_adapt_opts, t0),
+    STANLI_FIELD(stanli_adapt_opts, init_buffer),
+    STANLI_FIELD(stanli_adapt_opts, term_buffer),
+    STANLI_FIELD(stanli_adapt_opts, window),
+    STANLI_FIELD(stanli_adapt_opts, stepsize_jitter),
+    STANLI_FIELD(stanli_model_threading_info, threads_per_chain),
+    STANLI_FIELD(stanli_model_threading_info, threads_auto),
+    STANLI_FIELD(stanli_model_threading_info, reduce_sum_count),
+    STANLI_FIELD(stanli_model_threading_info, row_chunk_count),
+    STANLI_FIELD(stanli_model_threading_info, parfor_count),
+    STANLI_FIELD(stanli_model_threading_info, stan_num_threads_pinned),
+    STANLI_FIELD(stanli_model_threading_info, reduce_sum_notice),
     STANLI_FIELD(stanli_optimize_opts, seed),
     STANLI_FIELD(stanli_optimize_opts, chain_id),
     STANLI_FIELD(stanli_optimize_opts, iter),
