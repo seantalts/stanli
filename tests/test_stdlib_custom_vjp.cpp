@@ -271,8 +271,12 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
   expect_true("std_normal_lcdf: derivative within 1e-4 of finite differences",
               max_fd <= 1e-4);
 
-  // Values point by point, through StanLIR eval_mir_expr, against Stan Math,
-  // which runs the same operations in the same order (measured: 0 ULP).
+  // Values point by point, through StanLIR eval_mir_expr, against Stan Math.
+  // On builds with kBlockErfcLanes (arm64, AVX2, WASM), eval_mir_expr routes
+  // erfc through block_math::erfc_lane (<= 1 ULP from 80-digit mpmath on
+  // s > -4 here; <= 2 ULP in test_block_math_ulp), while Apple libm's
+  // std::erfc called by Stan Math is up to 4 ULP off at y = 2.5625 (up to
+  // 6 ULP in test_block_math_ulp, where erfc_vs_libm uses bound 8).
   {
     mir::Expr call;
     call.kind = mir::Expr::FunApp;
@@ -286,6 +290,7 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
     arg.unsized = {0, mir::UnsizedLeaf::Real};
     arg.data_only = true;
     call.args = {arg};
+    double worst_val = 0.0;
     for (double y : x) {
       ir::EvalExprOptions opts;
       opts.bind_data = [&](const std::string& name, ir::OuterValue* view,
@@ -301,14 +306,19 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
       const auto res = ir::eval_mir_expr(call, opts);
       expect_true("std_normal_lcdf eval_mir_expr ok",
                   res.ok && res.values.size() == 1);
-      if (res.ok && res.values.size() == 1)
-        max_val_ulp = std::max(
-            max_val_ulp, ulps(res.values[0], stan::math::std_normal_lcdf(y)));
+      if (res.ok && res.values.size() == 1) {
+        const uint64_t u = ulps(res.values[0], stan::math::std_normal_lcdf(y));
+        if (u > max_val_ulp) {
+          max_val_ulp = u;
+          worst_val = y;
+        }
+      }
     }
-    std::printf("std_normal_lcdf: values max %llu ULP from Stan Math\n",
-                (unsigned long long)max_val_ulp);
-    expect_true("std_normal_lcdf: values within 2 ULP of Stan Math",
-                max_val_ulp <= 2);
+    std::printf(
+        "std_normal_lcdf: values max %llu ULP from Stan Math (at %.17g)\n",
+        (unsigned long long)max_val_ulp, worst_val);
+    expect_true("std_normal_lcdf: values within 8 ULP of Stan Math",
+                max_val_ulp <= 8);
   }
 
   // Linear in dy.
