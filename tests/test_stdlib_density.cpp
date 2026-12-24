@@ -880,7 +880,8 @@ void test_block_wrappers() {
 }
 
 void test_packet_edges() {
-  // Direct unit tests for block_exp and block_log1m (block_math.hpp) across
+  // Direct unit tests for block_exp and block_log1m_unchecked (block_math.hpp)
+  // across
   // partial and full block widths (nb = 1, 4, 7, kB) and IEEE edges, in ULP
   // of the libm value (exp(-745) is subnormal, exp(-1000) is 0).
   for (int nb : {1, 4, 7, 64}) {
@@ -905,11 +906,12 @@ void test_packet_edges() {
     }
     const double log1m_vals[] = {-1e10, -1.0, -0.0, 0.0, 0.5, 1.0 - 1e-12, 1.0};
     for (int i = 0; i < nb; ++i) in[i] = log1m_vals[i % 7];
-    stanli::block_math::block_log1m(in, out, nb);
+    stanli::block_math::block_log1m_unchecked(in, out, nb);
     for (int i = 0; i < nb; ++i) {
       const double want = std::log1p(-in[i]);
       check(ulp_near(out[i], want, 2),
-            "block_log1m nb=" + std::to_string(nb) + " i=" + std::to_string(i));
+            "block_log1m_unchecked nb=" + std::to_string(nb) +
+                " i=" + std::to_string(i));
     }
   }
   // block_math_prim & in-place (out == in) block_* edge cases:
@@ -1057,29 +1059,6 @@ void test_packet_edges() {
         check(ulp_near(buf[out_off + i], stan::math::inv_logit(invl_in[i]), 4),
               "overlap block_inv_logit shift=" + std::to_string(shift) +
                   " i=" + std::to_string(i));
-    }
-
-    // Checked block_log1p / block_log1m must still throw on right-shifted
-    // overlap (out = in + 1) when an invalid lane follows a valid lane.
-    {
-      double o[4] = {0.0, -2.0, 0.0, 0.0};
-      bool threw = false;
-      try {
-        stanli::block_math::block_log1p(o, o + 1, 2);
-      } catch (const std::domain_error&) {
-        threw = true;
-      }
-      check(threw, "shifted-overlap block_log1p({0, -2}) throws");
-    }
-    {
-      double o[4] = {0.0, 2.0, 0.0, 0.0};
-      bool threw = false;
-      try {
-        stanli::block_math::block_log1m(o, o + 1, 2);
-      } catch (const std::domain_error&) {
-        threw = true;
-      }
-      check(threw, "shifted-overlap block_log1m({0, 2}) throws");
     }
   }
   // All-false, mixed, and all-true guard blocks (specialize_guards) under

@@ -11,6 +11,8 @@
 #include "expect.hpp"
 
 #include <stanli/block_math.hpp>
+#include <stanli/jit_tier1.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/short_lse.hpp>
 
 #include <stan/math/prim/fun/Phi.hpp>

@@ -1,7 +1,7 @@
 // ordered_logistic and ordered_probit with one cutpoint vector, and
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
-#include <stanli/block_spans.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/short_lse.hpp>
 
 #include "matrix_fns_impl.hpp"

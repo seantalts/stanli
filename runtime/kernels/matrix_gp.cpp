@@ -4,7 +4,7 @@
 // Pullbacks reuse cached pairwise squared distances / distances for
 // fixed-location isotropic calls and replay Stan Math's reverse sweeps for
 // ARD and active-location paths.
-#include <stanli/block_math.hpp>
+#include <stanli/block_math_prim.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 

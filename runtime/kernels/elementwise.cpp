@@ -397,11 +397,14 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
 void register_elementwise_kernels() {
   register_kernel(OP_MATVEC, Kernel{matvec_fwd, matvec_bwd, nullptr, nullptr,
                                     backward_reads_bilinear});
-  register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr});
+  register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr, nullptr,
+                                     backward_reads_none});
   register_kernel(OP_SEGMENT_SUM,
-                  Kernel{segment_sum_fwd, segment_sum_bwd, nullptr});
+                  Kernel{segment_sum_fwd, segment_sum_bwd, nullptr, nullptr,
+                         backward_reads_none});
   register_kernel(OP_SLIDING_SUM,
-                  Kernel{sliding_sum_fwd, sliding_sum_bwd, nullptr});
+                  Kernel{sliding_sum_fwd, sliding_sum_bwd, nullptr, nullptr,
+                         backward_reads_none});
   register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr,
                                       nullptr, backward_reads_in0_only});
   register_kernel(OP_GATHER, Kernel{gather_fwd, gather_bwd, nullptr, nullptr,

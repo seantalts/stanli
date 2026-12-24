@@ -498,13 +498,14 @@ endif()
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
 target_include_directories(stanli_ir_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
-# Let GCC evaluate both arms of floating-point selects in block_math.hpp
+# Let GCC evaluate both arms of floating-point selects in block_math.cpp
 # (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
-# instead of leaving them scalar under -ftrapping-math. Scoped PRIVATE to the
-# stanli IR and runtime object libraries (not stanmath INTERFACE) so external
-# Stan Math/Services callers keep their default flags. Assumes the standard
-# masked-FP-exception environment; clang already defaults to -fno-trapping-math.
-target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
+# instead of leaving them scalar under -ftrapping-math. Scoped to
+# block_math.cpp (not stanmath INTERFACE) so external Stan Math/Services
+# callers keep their default flags. Assumes the standard masked-FP-exception
+# environment; clang already defaults to -fno-trapping-math.
+set_source_files_properties(runtime/src/block_math.cpp PROPERTIES
+                            COMPILE_OPTIONS -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
   # veclift and veclift_blas are defined further down (libs/veclift); every
   # library built from these objects links them as well.
@@ -547,7 +548,6 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
-target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
   target_compile_definitions(stanli_runtime_objects PRIVATE
                              STANLI_NO_JIT_TIER1_BUILD=1)

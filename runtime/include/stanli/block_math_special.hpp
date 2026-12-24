@@ -48,16 +48,8 @@ namespace block_math {
 // bits until the caller scales it back by 2^-bias, once.
 template <int bias>
 STANLI_BLOCK_ALWAYS_INLINE double exp_tab_dd(double hi, double lo) noexcept {
-  const double z = (hi + lo) * kExpInvLn2N + kRoundShift;
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double r = (hi - kd * kExpTabHi) + (lo - kd * kExpTabLo);
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  const double s =
-      bits_double(e.sbits + (ki << 45) + (static_cast<uint64_t>(bias) << 52));
-  const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  double s, p;
+  exp_tab_parts_dd<bias, true>(hi, lo, s, p);
   return madd(s, p, s);
 }
 

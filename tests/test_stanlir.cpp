@@ -5,7 +5,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
-#include <stanli/block_spans.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/kernel_types.hpp>
@@ -3242,9 +3242,9 @@ void test_fused_independent_loops() {
   }
 }
 
-// Activity-aware kernel primal reads (kBackwardValueFree, kBilinearPrimalReads,
-// OP_DIV, OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW) and in-place linear adjoint
-// aliasing (OP_ADD / OP_SUB).
+// Activity-aware kernel primal reads (backward_reads_none,
+// kBilinearPrimalReads, OP_DIV, OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW) and
+// in-place linear adjoint aliasing (OP_ADD / OP_SUB).
 // A fused loop that reads an active value defined in an enclosing If arm
 // which runs at most once: the arm's forward zeroes the value's cell before
 // the loop adds to it, and its reverse leaves the cell alone. Gradients
@@ -10763,7 +10763,7 @@ void test_aliased_lbeta_log_mix_exec_vs_jit() {
   }
 }
 
-// block_spans.hpp: exp and log1p over spans. Each element's bits depend
+// block_math.hpp: exp and log1p over spans. Each element's bits depend
 // on its input alone (not on the span's length, its position or in-place
 // use), the tails (NaN, +-inf, overflow, underflow, subnormals, the domain
 // edges) give libm's values, and the finite values stay within 2 ULP of libm.

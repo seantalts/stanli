@@ -2,8 +2,6 @@
 #ifndef STANLI_OPTABLE_HPP
 #define STANLI_OPTABLE_HPP
 
-#include <stanli/block_math_prim.hpp>
-#include <stanli/block_math_special.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/kernel_types.hpp>
 
@@ -531,12 +529,13 @@ inline double logistic_slope(double u, double y) {
                                     : logistic_slope_from_tail(u);
 }
 
-// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), routed through
-// block_math::erfc_slope_scalar (keeping the baseline x86-64 libm + two_prod
-// path and sharing one implementation with StanLIR and block_math).
-using block_math::kTwoOverSqrtPi;
+// Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), and log1p_exp'(x),
+// implemented out of line in runtime/src/block_math.cpp so optable.hpp does
+// not pull in block_math_{prim,special}.hpp.
+inline constexpr double kTwoOverSqrtPi = 1.1283791670955125738961589031215452;
 
-inline double erfc_slope(double x) { return block_math::erfc_slope_scalar(x); }
+double erfc_slope(double x) noexcept;
+double log1p_exp_slope(double x) noexcept;
 
 // Scalar unary math, one line each: opcode, kernel, registration, lowering
 // entry and interpreter branch all come from here. `x` is the argument, `y`
@@ -586,9 +585,7 @@ inline double erfc_slope(double x) { return block_math::erfc_slope_scalar(x); }
   X(OP_LOG1M_EXP, log1m_exp, stan::math::log1m_exp(x),                         \
     -(seed / std::expm1(-x)), UnaryTopology::Chained)                          \
   X(OP_LOG1P_EXP, log1p_exp, stan::math::log1p_exp(x),                         \
-    seed*(std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)                \
-                                : stan::math::inv_logit(x)),                   \
-    UnaryTopology::Chained)                                                    \
+    seed* log1p_exp_slope(x), UnaryTopology::Chained)                          \
   X(OP_LOG_INV_LOGIT, log_inv_logit, stan::math::log_inv_logit(x),             \
     seed* stan::math::inv_logit(-x), UnaryTopology::Chained)                   \
   X(OP_LOG1M_INV_LOGIT, log1m_inv_logit, stan::math::log1m_inv_logit(x),       \
@@ -874,8 +871,6 @@ constexpr uint8_t kMergeableDensity = 1 << 0;
 constexpr uint8_t kMergeableIdataDensity = 1 << 1;
 constexpr uint8_t kMergeableAnyDensity =
     kMergeableDensity | kMergeableIdataDensity;
-// Backward reads adjoints/scratch only, never input or output value buffers.
-constexpr uint8_t kBackwardValueFree = 1 << 3;
 }  // namespace op_trait
 
 // Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
@@ -908,30 +903,6 @@ constexpr uint8_t op_traits(uint16_t opcode) {
       STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_TRAIT)
 #undef STANLI_STDLIB_LPMF_TRAIT
       return op_trait::kMergeableIdataDensity;
-
-    // Backward routes adjoints without rereading input OR output values. This
-    // permits a later destructive update to reuse an input buffer, and a
-    // store-produced output to become the next update's base.
-    case OP_ADD:
-    case OP_SUB:
-    case OP_NEG:
-    case OP_SUM_VEC:
-    case OP_MEAN:
-    case OP_SD:
-    case OP_VARIANCE:
-    case OP_CUMSUM:
-    case OP_SORT_ASC:
-    case OP_SORT_DESC:
-    case OP_ORDERING:
-    case OP_TRANSPOSE:
-    case OP_DIAG_MATRIX:
-    case OP_ADD_DIAG:
-    case OP_TRACE:
-    case OP_GATHER:
-    case OP_LOG_SUM_EXP:
-    case OP_SEGMENT_SUM:
-    case OP_SLIDING_SUM:
-      return op_trait::kBackwardValueFree;
 
     default:
       return 0;

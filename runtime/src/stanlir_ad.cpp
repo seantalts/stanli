@@ -85,9 +85,6 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
   s.adj_overwrite = k->adj_overwrite;
-  if (s.primal_reads == nullptr &&
-      has_op_trait(opcode, op_trait::kBackwardValueFree))
-    s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);
   for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
