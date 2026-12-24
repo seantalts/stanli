@@ -725,9 +725,8 @@ model {
   double lp = 0.25;  // the Jacobian
   lp += -mu + (2 * std::log(mu) - mu) + (std::log(mu) - mu);
   for (double x : {0.5, -0.25, 1.0}) lp += std::expm1(x * mu);
-  // A body with an early finite return is kept whole under propto, so
-  // lgamma(k + 1) stays: lgamma(3) = log(2) for k = 2.
-  lp -= std::log(2.0);
+  // Under propto, SSA prune_additive_terms drops the data-only normalizing
+  // constant -lgamma(k + 1) even after an early return on data `k`.
   near("control flow", run("cf", src, data, {0.25}).lp, lp, 1e-12);
 }
 

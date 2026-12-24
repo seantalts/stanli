@@ -1511,13 +1511,29 @@ class Lowerer {
   std::vector<const mir::FunDef*> active_udfs_;
   // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
   // std::invalid_argument, and the stdlib intrinsics are defined.
+  void prune_propto_scalar(size_t start_op, const std::vector<Val>& args,
+                           const std::vector<bool>& vars, Val* val) {
+    if (!val || !val->scalar() || val->is_int) return;
+    if (val->known) {
+      if (!val->kv.empty() && std::isfinite(val->kv[0]))
+        *val = known_scalar(0.0, false);
+    } else if (val->v.valid()) {
+      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
+      uint32_t active_mask = 0u;
+      for (size_t k = 0; k < args.size() && k < 32; ++k) {
+        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
+        if (vars[k]) active_mask |= 1u << k;
+      }
+      const ValueId pruned =
+          prune_additive_terms(m_, b_, start_op, val->v, seed_deps, active_mask,
+                               AdditivePruneMode::DropIfDisjoint);
+      if (!pruned.valid())
+        *val = known_scalar(0.0, false);
+      else
+        val->v = pruned;
+    }
+  }
   int stdlib_depth_ = 0;
-  // The propto bodies of @vectorize densities, by function and active
-  // arguments (user_density_propto_terms). Lowering keys loops on statement
-  // addresses, so each body lives as long as the Lowerer.
-  std::map<std::pair<const mir::FunDef*, uint32_t>,
-           std::unique_ptr<mir::FunDef>>
-      propto_user_bodies_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -7860,7 +7876,8 @@ ValueId prune_additive_terms(
       }
     } else if (op.kind == OpKind::For && op.n_regions == 1 &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
-               use_count[v.v] <= 1) {
+               use_count[v.v] <= 1 && cond_allows(m.in(op, 0)) &&
+               cond_allows(m.in(op, 1))) {
       const int j = def_out[v.v];
       const RegionId r_body = op.region_id(0);
       const ValueId init = m.in(op, 2 + j);
@@ -7924,11 +7941,12 @@ ValueId prune_additive_terms(
   const ValueId final_res = prune(result);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
-  // Never remove any op with kTraitSideEffect or kTraitMayThrow (Reject,
-  // FatalError, CheckIndex, Print, TargetAdd, Rng).
+  // Never remove any pinned op (kEffect, kMayThrow, kKeepUnread) or any op
+  // with kTraitSideEffect or kTraitMayThrow.
   std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
     const Op op = m.op(oi);
-    if ((op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
+    if (op_is_pinned(op) ||
+        (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) {
@@ -8047,28 +8065,7 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     out = function_body(target_f, args, vars, propto);
   }
   if (!out) refuse(f.name + " returned no value");
-  if (propto && !shape && out->scalar() && !out->is_int) {
-    if (out->known) {
-      if (!out->kv.empty() && std::isfinite(out->kv[0])) {
-        *out = known_scalar(0.0, false);
-      }
-    } else if (out->v.valid()) {
-      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
-      uint32_t active_mask = 0u;
-      for (size_t k = 0; k < args.size() && k < 32; ++k) {
-        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
-        if (vars[k]) active_mask |= 1u << k;
-      }
-      const ValueId pruned =
-          prune_additive_terms(m_, b_, start_op, out->v, seed_deps, active_mask,
-                               AdditivePruneMode::DropIfDisjoint);
-      if (!pruned.valid()) {
-        *out = known_scalar(0.0, false);
-      } else {
-        out->v = pruned;
-      }
-    }
-  }
+  if (propto && !shape) prune_propto_scalar(start_op, args, vars, &*out);
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -8188,20 +8185,14 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   std::optional<mir::FunDef> check_only;
   if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
-  // A @vectorize density with propto runs its body without the terms that
-  // read no autodiff argument, the same MIR rewrite that the interpreter
-  // runs (user_density_propto_terms); its checks still run.
-  const mir::FunDef* body_f = &f;
-  if (!check_only && propto && e.fn_propto && stdlib_depth_ == 0 &&
-      mir::propto_user_density(f) && vars.size() <= 32) {
-    uint32_t active = 0;
-    for (size_t k = 0; k < vars.size(); ++k)
-      if (vars[k]) active |= 1u << k;
-    auto& slot = propto_user_bodies_[{&f, active}];
-    if (!slot) slot = user_density_propto_terms(f, active);
-    body_f = slot.get();
-  }
-  const mir::FunDef& target_f = check_only ? *check_only : *body_f;
+  // A @vectorize density with propto runs its lowered SSA body through
+  // prune_additive_terms to drop additive terms that read no autodiff argument
+  // while preserving non-finite support guards and throwing/side-effect checks.
+  const bool prune_user = !check_only && propto && e.fn_propto &&
+                          stdlib_depth_ == 0 && mir::propto_user_density(f) &&
+                          vars.size() <= 32;
+  const mir::FunDef& target_f = check_only ? *check_only : f;
+  const size_t start_op = m_.region(b_.current_region()).ops.size();
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
   if (!out) {
@@ -8216,6 +8207,8 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
       }
     } temp_guard(temp_mir_depth_, check_only.has_value());
     out = function_body(target_f, args, vars, propto);
+    if (prune_user && !void_call && out)
+      prune_propto_scalar(start_op, args, vars, &*out);
   }
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
