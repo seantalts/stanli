@@ -219,13 +219,6 @@ class ModelPipeline {
       pass_dce_and_cleanup(m_, fn_);
       stage("cse_post_partition");
     }
-    // A density's argument check and its support test loop over the same
-    // trips and compute the same values: one loop computes them once.
-    if (pass_merge_check_loops(m_, fn_) > 0) {
-      if (opt_.cse) pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
-      stage("merge_check_loops");
-    }
     return n_inlined;
   }
 
@@ -246,18 +239,9 @@ class ModelPipeline {
 
   // 5. Loop cleanup.
   void loop_cleanup(int n_inlined) {
-    const int n_prod_fused = pass_detail_fuse_producer_loops(m_, fn_, opt_);
-    if (n_prod_fused > 0) stage("fuse_producer_loops");
-    const int n_fused = pass_fuse_elementwise_into_loops(m_, fn_, opt_);
-    if (n_fused > 0) {
-      stage("fuse_elementwise_into_loops");
-      if (opt_.const_fold || opt_.licm) pass_const_fold_and_licm(m_, fn_, opt_);
-      if (opt_.cse) pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
-      stage("cleanup_post_fuse_elementwise");
-    }
-    if ((n_inlined > 0 || n_fused > 0 || n_prod_fused > 0) &&
-        fold_loop_target_terms()) {
+    const int n_fused = pass_fuse_loops(m_, fn_, opt_, kFuseAll);
+    if (n_fused > 0) stage("fuse_elementwise_into_loops");
+    if ((n_inlined > 0 || n_fused > 0) && fold_loop_target_terms()) {
       stage("fold_loop_target_terms_post_stdlib");
       pass_dce_and_cleanup(m_, fn_);
     }
