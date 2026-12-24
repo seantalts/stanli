@@ -5203,6 +5203,67 @@ void test_verify_allocation() {
     expect(!verify_allocation(fn, ri, 0, bad, &err),
            "verify_alloc must reject non-remat Loc::Imm");
   }
+
+  // 6) Loc::Imm referencing a different instruction.
+  {
+    Function f2;
+    uint32_t c1 = 0, c2 = 0;
+    {
+      Builder b(f2, t.lanes, {Type::F64, {}});
+      Value k1 = b.cf64(1.0);
+      Value k2 = b.cf64(2.0);
+      c1 = k1.id;
+      c2 = k2.id;
+      b.ret(k1);
+    }
+    Allocation al;
+    expect(allocate(f2, ri, 0, al, &err), "verify_alloc imm-ref allocate");
+    al.loc[c1] = Loc::imm(c2);
+    expect(!verify_allocation(f2, ri, 0, al, &err),
+           "verify_alloc must reject Loc::Imm referencing wrong instruction");
+  }
+
+  // 7) Invalid alloca_off (out-of-bounds, overlapping allocas, overlapping
+  //    spill slot).
+  {
+    Function fa;
+    uint32_t a1 = 0, a2 = 0, spv = 0;
+    {
+      Builder b(fa, t.lanes, {Type::I64, {Type::I64}});
+      Value p1 = b.alloca_(16, 16);
+      Value p2 = b.alloca_(16, 16);
+      Value s = b.add(b.arg(0), b.ci64(1));
+      b.store(s, p1, 0);
+      b.store(s, p2, 0);
+      a1 = p1.id;
+      a2 = p2.id;
+      spv = s.id;
+      b.ret(b.add(b.load(Type::I64, p1, 0), b.load(Type::I64, p2, 0)));
+    }
+    Allocation al;
+    expect(allocate(fa, ri, 0, al, &err), "verify_alloc alloca allocate");
+    expect(verify_allocation(fa, ri, 0, al, &err),
+           "verify_alloc alloca baseline: " + err);
+    {
+      Allocation bad = al;
+      bad.alloca_off[a1] = bad.frame_bytes + 64;
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject out-of-bounds alloca_off");
+    }
+    {
+      Allocation bad = al;
+      bad.alloca_off[a2] = bad.alloca_off[a1];
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject overlapping allocas");
+    }
+    {
+      Allocation bad = al;
+      bad.loc[spv] = Loc::sp(bad.alloca_off[a1]);
+      bad.save_slot[spv] = -1;
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject spill slot overlapping alloca");
+    }
+  }
 }
 
 void test_interp_mem_tags() {

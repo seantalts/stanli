@@ -1108,9 +1108,29 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       }
     }
   }
+  struct AllocaRange {
+    int64_t off, bytes;
+    uint32_t v;
+  };
+  std::vector<AllocaRange> allocas;
   for (uint32_t v = 0; v < nv; ++v) {
     if (def_blk[v] == kNone) continue;
     const Inst& in = fn.insts[v];
+    if (in.op == Op::Alloca) {
+      const int64_t off = al.alloca_off[v];
+      const int64_t bytes = in.a;
+      const int64_t align = in.b;
+      if (off < base || align <= 0 || (off % align) != 0 ||
+          off + bytes > frame_end)
+        return fail("v" + std::to_string(v) + " has invalid alloca_off " +
+                    std::to_string(off));
+      for (const AllocaRange& prev : allocas) {
+        if (off < prev.off + prev.bytes && prev.off < off + bytes)
+          return fail("alloca overlap between v" + std::to_string(v) +
+                      " and v" + std::to_string(prev.v));
+      }
+      allocas.push_back({off, bytes, v});
+    }
     if (in.type == Type::Void) continue;
     const Loc& loc = al.loc[v];
     const int cls = reg_class(in.type);
@@ -1126,6 +1146,10 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       if (remat_inst(fn, in, ri) == Remat::None)
         return fail("v" + std::to_string(v) +
                     " marked Loc::Imm but is not rematerializable");
+      if (loc.off != (int32_t)v)
+        return fail("v" + std::to_string(v) +
+                    " Loc::Imm references wrong instruction v" +
+                    std::to_string(loc.off));
       uint32_t root = kNone;
       if (!resolve_imm_base(v, [&](uint32_t r) { root = r; }))
         return fail("cyclic Loc::Imm Add chain at v" + std::to_string(v));
@@ -1147,6 +1171,24 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       if (!valid_slot(al.save_slot[v], v))
         return fail("v" + std::to_string(v) + " has invalid save_slot " +
                     std::to_string(al.save_slot[v]));
+    }
+  }
+  if (!allocas.empty()) {
+    for (uint32_t v = 0; v < nv; ++v) {
+      if (def_blk[v] == kNone || fn.insts[v].type == Type::Void) continue;
+      const int64_t bv = value_bytes(fn.insts[v].type, ri);
+      const auto check_slot = [&](int64_t off, const char* kind) {
+        for (const AllocaRange& a : allocas) {
+          if (off < a.off + a.bytes && a.off < off + bv)
+            return fail(std::string(kind) + " of v" + std::to_string(v) +
+                        " overlaps alloca v" + std::to_string(a.v));
+        }
+        return true;
+      };
+      if (al.loc[v].kind == Loc::Sp && !check_slot(al.loc[v].off, "spill slot"))
+        return false;
+      if (al.save_slot[v] >= 0 && !check_slot(al.save_slot[v], "save_slot"))
+        return false;
     }
   }
 
