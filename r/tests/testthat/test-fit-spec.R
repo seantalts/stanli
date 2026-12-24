@@ -72,7 +72,22 @@ test_that("the adapters share one check of a fit's arrays and metadata", {
   expect_s4_class(as_stanfit(fit, model = NULL), "stanfit")
 })
 
-test_that("WALNUTS fits do not report a Stan metric", {
+test_that("saved nutpie and WALNUTS fits do not report a Stan metric", {
+  nutpie <- legacy_fit()
+  nutpie$algorithm <- "sampling"
+  nutpie$sampler_backend <- "nutpie"
+  nutpie["metric"] <- list(NULL)
+  expect_identical(stanli:::fit_spec(nutpie), stanli:::fit_specs$nutpie)
+  expect_null(stanli:::fit_metric(nutpie))
+  cmd <- as_cstanfit(nutpie)
+  expect_identical(cmd$metadata()$metric, NA_character_)
+  expect_identical(cmd$metadata()$engine, "nuts")
+  expect_error(cmd$inv_metric(), "nutpie has no Stan inverse metric")
+  expect_error(sample_more(nutpie), "no resume record")
+  # A fit that records its metric reports it, whatever made it.
+  nutpie$metric <- "dense_e"
+  expect_identical(as_cstanfit(nutpie)$metadata()$metric, "dense_e")
+
   walnuts <- legacy_fit(c("lp__", "stepsize__"))
   walnuts$algorithm <- "walnuts"
   walnuts$sampler_backend <- "walnuts"
