@@ -1030,10 +1030,20 @@ SEXP stanli_r_grad(SEXP m, SEXP q, SEXP jacobian) {
 /* The condition that stopped the last poll, kept until interrupted_result()
  * takes it or the next call that polls clears it. */
 static SEXP poll_condition = NULL;
+/* Set when R_ToplevelExec catches an unwind during a callback (e.g. Rprintf or
+ * flush_messages), because the interrupt may already have been consumed before
+ * the next poll runs. */
+static int poll_aborted = 0;
 
 static void poll_reset(void) {
   if (poll_condition != NULL) R_ReleaseObject(poll_condition);
   poll_condition = NULL;
+  poll_aborted = 0;
+}
+
+static void run_toplevel_checked(void (*fn)(void*), void* arg) {
+  if (poll_aborted) return;
+  if (!R_ToplevelExec(fn, arg)) poll_aborted = 1;
 }
 
 static SEXP run_interrupt_check(void* unused) {
@@ -1065,14 +1075,18 @@ static void check_interrupt(void* stopped) {
 /* 1 when R wants the call stopped. Nothing may longjmp through the
  * runtime's C++ frames, so R_ToplevelExec catches any other unwind too. */
 static int poll_stop(void) {
+  if (poll_aborted) return 1;
   int stopped = 0;
-  if (!R_ToplevelExec(check_interrupt, &stopped)) stopped = 1;
+  if (!R_ToplevelExec(check_interrupt, &stopped)) {
+    poll_aborted = 1;
+    stopped = 1;
+  }
   return stopped;
 }
 
 static int sample_poll(void* user) {
   (void)user;
-  R_ToplevelExec(flush_messages_cb, NULL);
+  run_toplevel_checked(flush_messages_cb, NULL);
   return poll_stop();
 }
 
@@ -1113,7 +1127,7 @@ SEXP stanli_r_hessian(SEXP m, SEXP q) {
     UNPROTECT(2);
     error("Hessian evaluation failed at this point: %s", err);
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(2);
     return interrupted_result();
   }
@@ -1409,7 +1423,7 @@ SEXP stanli_r_laplace_whiten(SEXP m, SEXP q_start, SEXP latent, SEXP options) {
       p_laplace_whiten(mm, REAL(q_start), (int64_t)XLENGTH(latent), iu, &o, &cb,
                        err, sizeof err);
   flush_messages();
-  if (interrupted) return interrupted_result();
+  if (interrupted || poll_aborted) return interrupted_result();
   if (r == NULL) error("laplace_whiten: %s", err[0] ? err : "unknown error");
 
   /* Copy everything out before any R allocation, which could jump past the
@@ -1552,7 +1566,7 @@ static void sample_progress(int32_t chain_id, int64_t iteration, int64_t total,
   const int max_depth = *(const int*)user;
   sample_progress_ctx ctx = {chain_id,    iteration,       total,    warmup,
                              n_divergent, n_max_treedepth, max_depth};
-  R_ToplevelExec(sample_progress_cb, &ctx);
+  run_toplevel_checked(sample_progress_cb, &ctx);
 }
 
 static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
@@ -1727,7 +1741,7 @@ SEXP stanli_r_pathfinder_inits(SEXP m, SEXP seed, SEXP chains, SEXP options,
   if (rc != 0)
     error("Pathfinder initialization failed: %s",
           err[0] ? err : "unknown error");
-  if (interrupted) return interrupted_result();
+  if (interrupted || poll_aborted) return interrupted_result();
 
   /* Return an ordinary chains-by-parameters R matrix. R owns columns, while
    * the C ABI owns chain-major rows, so transpose the memory layout here. */
@@ -1768,7 +1782,7 @@ SEXP stanli_r_pathfinder_mean(SEXP m, SEXP seed, SEXP num_draws,
     UNPROTECT(1);
     error("Pathfinder failed: %s", err[0] ? err : "unknown error");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(1);
     return interrupted_result();
   }
@@ -2043,7 +2057,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
     error("%d of %d chains failed; first: %s", failed, (int)nchain,
           err[0] ? err : "(no message)");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     release_malloc_buf(raw_owner);
     release_malloc_buf(stats_owner);
     release_malloc_buf(vals_owner);
@@ -2240,7 +2254,7 @@ SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
     UNPROTECT(2);
     error("optimize failed: %s", err[0] ? err : "(no message)");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(2);
     return interrupted_result();
   }
@@ -2292,7 +2306,7 @@ static void run_logger(int32_t level, const char* text, void* user) {
   run_log* log = (run_log*)user;
   if (level >= 1) log_keep(log, text);
   run_logger_ctx ctx = {log->verbose && level == 0, text};
-  R_ToplevelExec(run_logger_cb, &ctx);
+  run_toplevel_checked(run_logger_cb, &ctx);
 }
 
 static void run_log_init(run_log* log, int verbose) {
@@ -2375,7 +2389,7 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols,
     UNPROTECT(1);
     error("fixed_param failed: %s", err[0] ? err : "(no message)");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(1);
     return interrupted_result();
   }
@@ -2537,7 +2551,7 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
       UNPROTECT(2);
       error("WALNUTS failed: %s", err[0] ? err : "(no message)");
     }
-    if (run.interrupted) {
+    if (run.interrupted || poll_aborted) {
       UNPROTECT(2);
       return interrupted_result();
     }
@@ -2607,7 +2621,7 @@ SEXP stanli_r_laplace(SEXP m, SEXP optlist, SEXP mode) {
     UNPROTECT(2);
     error("laplace failed: %s", err[0] ? err : "(no message)");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(2);
     return interrupted_result();
   }
@@ -2684,7 +2698,7 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
                               sizeof err);
   flush_messages();
   if (rc != 0) error("pathfinder failed: %s", err[0] ? err : "(no message)");
-  if (interrupted) return interrupted_result();
+  if (interrupted || poll_aborted) return interrupted_result();
 
   /* The row count is only known now; transpose directly to (draw, 1, var). */
   SEXP values[5];
@@ -2765,7 +2779,7 @@ SEXP stanli_r_variational(SEXP m, SEXP optlist, SEXP init) {
     UNPROTECT(3);
     error("variational inference failed: %s", err[0] ? err : "(no message)");
   }
-  if (interrupted) {
+  if (interrupted || poll_aborted) {
     UNPROTECT(3);
     return interrupted_result();
   }
