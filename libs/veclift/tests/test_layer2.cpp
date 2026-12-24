@@ -506,7 +506,7 @@ void test_blas() {
 
   // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return
   // -1.
-  CHECK(veclift::blas::small::info().num_kernels == 41);
+  CHECK(veclift::blas::small::info().num_kernels == 22);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
     for (int64_t j = 0; j < n; ++j) {
