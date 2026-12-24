@@ -1,9 +1,7 @@
 // The per-element arithmetic of the fused GLM kernel
 // (fused_glm_gather.cpp), written so that clang vectorizes it on arm64
-// (NEON) and x86-64. The bernoulli_logit_glm part, its tables and its
-// accuracy measurements come from the H2 spike (commit 808c3f9a,
-// bernoulli_glm_math.hpp); exp_tab extends its exp to the range that
-// poisson_log_glm needs.
+// (NEON) and x86-64. All transcendental tables and constants come from
+// veclift/math_tables.hpp and block_math_prim.hpp (single source of truth).
 //
 // Stan Math computes, for ytheta = sign * (x * beta + alpha) and
 // em = exp(-ytheta),
@@ -22,14 +20,6 @@
 // ytheta < 0, Stan takes log1p of a number up to exp(20), and this form
 // avoids that.
 //
-// exp and log1p only need these narrow ranges, so each is a short
-// branch-free polynomial. exp_neg_upto_20 reduces by ln 2 and evaluates a
-// degree-13 Taylor polynomial by Horner's rule with fused multiply-adds.
-// log1p_unit is fdlibm's log1p (Lp1..Lp7, the same minimax polynomial), with
-// fdlibm's two cases written as a select. Both are within about one ULP of
-// the correctly rounded result on their ranges; tests check this against a
-// 50-digit reference.
-//
 // Elements with |ytheta| > 20 or a NaN take Stan Math's own formula with
 // std::exp and std::log1p, in a separate scalar pass.
 #ifndef STANLI_FUSED_GLM_MATH_HPP
@@ -39,7 +29,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -52,8 +41,6 @@ using block_math::log1p_unit;
 using block_math::madd;
 
 inline constexpr double kCutoff = 20.0;
-inline constexpr double kLn2HiConst = 6.93147180369123816490e-01;
-inline constexpr double kLn2LoConst = 1.90821492927058770002e-10;
 
 // exp(-a) for a in [0, 20]. Callers clamp a; outside the range the result
 // is meaningless but finite.
@@ -62,200 +49,106 @@ inline constexpr double kLn2LoConst = 1.90821492927058770002e-10;
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
-// Table-driven forms of the two functions above. They need a fused
-// multiply-add to form log1p's reduced argument exactly, so a target
-// without one keeps the polynomials.
+// Table-driven exp over veclift::math_tables::kExpTab (needs FMA for accuracy
+// and throughput; targets without FMA keep the polynomial exp_normal).
 #define STANLI_FGLM_TABLES 1
-#include "fused_glm_tables.inc"
 
-// exp(-a) for a in [0, 20]: x = -a = (128 e + j) ln2 / 128 + r with
-// |r| <= ln2 / 256, so exp(x) = 2^e * 2^(j / 128) * exp(r), and exp(r) - 1
-// is a degree-5 polynomial (first neglected term r^6 / 720 < 6e-19).
-// 2^(j/128) is carried as kExpHi + kExpLo.
+// exp(-a) for a in [0, 20], reusing block_math::exp_tab / kExpTab.
 [[gnu::always_inline]] inline double exp_neg_upto_20_tab(double a) {
-  constexpr double kInvLn2N = 0x1.71547652b82fep+7;  // 128 / ln 2
-  // ln 2 / 128 split so that k * kLn2HiN is exact for |k| < 2^14.
-  constexpr double kLn2HiN = 0x1.62e42fefa0000p-8;
-  constexpr double kLn2LoN = 0x1.cf79abc9e3b3ap-47;
-  const double x = -a;
-  const double kf = std::rint(x * kInvLn2N);  // in [-3694, 0]
-  // One rounding each, as the NEON form's fused multiply-subtracts.
-  const double r = madd(-kf, kLn2LoN, madd(-kf, kLn2HiN, x));
-  const int64_t k = static_cast<int64_t>(kf);
-  const int64_t j = k & 127;
-  const int64_t e = k >> 7;  // floor(k / 128)
-  double q = 1.0 / 120.0;
-  q = madd(q, r, 1.0 / 24.0);
-  q = madd(q, r, 1.0 / 6.0);
-  q = madd(q, r, 0.5);
-  q = madd(q, r, 1.0);
-  q = q * r;  // exp(r) - 1
-  const double t = kExpHi[j];
-  const double res = t + madd(t, q, kExpLo[j]);
-  const int64_t bits = (e + 1023) << 52;
-  double scale;
-  std::memcpy(&scale, &bits, sizeof scale);
-  return res * scale;
+  return block_math::exp_tab(-a);
 }
 
-// exp(x) for any x: the same reduction as exp_neg_upto_20_tab for
-// |x| <= 700, where 2^e stays a normal number, and std::exp outside that
-// range and for NaN. Here k reaches about 1.3e5, beyond the 2^14 for which
-// k * kLn2HiN is exact; the fused multiply-add forms x - k * kLn2HiN with
-// one rounding of a result below ln2 / 256, an absolute error under 2^-61,
-// so exp(r) keeps its accuracy.
+// exp(x) for any x, reusing block_math::exp_scalar / kExpTab.
 [[gnu::always_inline]] inline double exp_tab(double x) {
-  if (!(std::fabs(x) <= 700.0)) return std::exp(x);
-  constexpr double kInvLn2N = 0x1.71547652b82fep+7;
-  constexpr double kLn2HiN = 0x1.62e42fefa0000p-8;
-  constexpr double kLn2LoN = 0x1.cf79abc9e3b3ap-47;
-  const double kf = std::rint(x * kInvLn2N);
-  const double r = madd(-kf, kLn2LoN, madd(-kf, kLn2HiN, x));
-  const int64_t k = static_cast<int64_t>(kf);
-  const int64_t j = k & 127;
-  const int64_t e = k >> 7;
-  double q = 1.0 / 120.0;
-  q = madd(q, r, 1.0 / 24.0);
-  q = madd(q, r, 1.0 / 6.0);
-  q = madd(q, r, 0.5);
-  q = madd(q, r, 1.0);
-  q = q * r;
-  const double t = kExpHi[j];
-  const double res = t + madd(t, q, kExpLo[j]);
-  const int64_t bits = (e + 1023) << 52;
-  double scale;
-  std::memcpy(&scale, &bits, sizeof scale);
-  return res * scale;
+  return block_math::exp_scalar(x);
 }
 
-// log1p(u) for u in [0, 1]. v = 1 + u = 2^e m with m in [1, 2) (e = 1 only
-// for v = 2); j is m's top seven fraction bits, c = kLogInv[j] is close to
-// 1 / m, and log(m) = -log(c) + log1p(m c - 1), with |m c - 1| < 1/128 and
-// m c - 1 formed exactly by one fused multiply-add. The rounding error of
-// 1 + u enters as err / v, taken as err c (1 - rr). Entry 0 of the tables
-// is c = 1, -log(c) = 0, so a small u loses no relative accuracy.
+// log1p(u) for u in [0, 1], reusing block_math::log1p_unit.
 [[gnu::always_inline]] inline double log1p_unit_tab(double u) {
-  constexpr double kLn2Hi = 6.93147180369123816490e-01;
-  constexpr double kLn2Lo = 1.90821492927058770002e-10;
-  const double v = 1.0 + u;
-  const double err = u - (v - 1.0);
-  uint64_t bits;
-  std::memcpy(&bits, &v, sizeof bits);
-  const double e = static_cast<double>(static_cast<int64_t>(bits >> 52) - 1023);
-  const uint64_t mbits = (bits & 0x000fffffffffffffULL) | 0x3ff0000000000000ULL;
-  double m;
-  std::memcpy(&m, &mbits, sizeof m);
-  const uint64_t j = (bits >> 45) & 127;
-  const double c = kLogInv[j];
-  const double rr = std::fma(m, c, -1.0);
-  // log1p(rr) - rr, degree 8 (first neglected term rr^9 / 9 < 1.3e-20).
-  double q = -1.0 / 8.0;
-  q = madd(q, rr, 1.0 / 7.0);
-  q = madd(q, rr, -1.0 / 6.0);
-  q = madd(q, rr, 1.0 / 5.0);
-  q = madd(q, rr, -1.0 / 4.0);
-  q = madd(q, rr, 1.0 / 3.0);
-  q = madd(q, rr, -0.5);
-  q = q * (rr * rr);
-  const double ec = err * c;
-  const double corr = madd(-ec, rr, ec);
-  const double hi = kLogHi[j] + e * kLn2Hi;
-  const double lo = (kLogLo[j] + e * kLn2Lo) + corr;
-  return hi + (rr + (lo + q));
+  return block_math::log1p_unit(u);
 }
 #endif
 
 #if defined(STANLI_FGLM_TABLES) && defined(__aarch64__)
-// The same two functions on two lanes with NEON intrinsics. Clang does not
-// vectorize the scalar forms, because their table reads are gathers; here
-// each lane's entry is loaded on its own. Lane for lane, the results equal
-// the scalar forms above bit for bit.
+// Two-lane NEON implementations reading solely from veclift::math_tables.
+// Lane for lane, the results equal block_math::exp_tab and
+// block_math::log1p_unit.
 #define STANLI_FGLM_NEON 1
-[[gnu::always_inline]] inline float64x2_t lookup(const double* table,
-                                                 uint64x2_t j) {
-  float64x2_t t = vld1q_dup_f64(table + vgetq_lane_u64(j, 0));
-  return vld1q_lane_f64(table + vgetq_lane_u64(j, 1), t, 1);
+
+// Shared NEON core for exp(x) over veclift::math_tables::kExpTab (|x| <= 700).
+[[gnu::always_inline]] inline float64x2_t exp_core_neon(float64x2_t x) {
+  namespace mt = veclift::math_tables;
+  const float64x2_t shift = vdupq_n_f64(mt::kRoundShift);
+  const uint64x2_t shift_bits = vdupq_n_u64(mt::kRoundShiftBits);
+  const float64x2_t z = vfmaq_f64(shift, x, vdupq_n_f64(mt::kExpInvLn2N));
+  const float64x2_t kd = vsubq_f64(z, shift);
+  const uint64x2_t ki = vsubq_u64(vreinterpretq_u64_f64(z), shift_bits);
+  float64x2_t r = vfmsq_f64(x, kd, vdupq_n_f64(mt::kExpTabHi));
+  r = vfmsq_f64(r, kd, vdupq_n_f64(mt::kExpTabLo));
+  const mt::ExpTabEntry& e0 = mt::kExpTab[vgetq_lane_u64(ki, 0) & 127];
+  const mt::ExpTabEntry& e1 = mt::kExpTab[vgetq_lane_u64(ki, 1) & 127];
+  float64x2_t tail = vld1q_dup_f64(&e0.tail);
+  tail = vld1q_lane_f64(&e1.tail, tail, 1);
+  uint64x2_t sbits = vld1q_dup_u64(&e0.sbits);
+  sbits = vld1q_lane_u64(&e1.sbits, sbits, 1);
+  const float64x2_t s =
+      vreinterpretq_f64_u64(vaddq_u64(sbits, vshlq_n_u64(ki, 45)));
+  const float64x2_t r2 = vmulq_f64(r, r);
+  const float64x2_t p23 =
+      vfmaq_f64(vdupq_n_f64(mt::kExpC2), r, vdupq_n_f64(mt::kExpC3));
+  const float64x2_t p45 =
+      vfmaq_f64(vdupq_n_f64(mt::kExpC4), r, vdupq_n_f64(mt::kExpC5));
+  const float64x2_t p = vaddq_f64(
+      vaddq_f64(tail, r),
+      vaddq_f64(vmulq_f64(r2, p23), vmulq_f64(vmulq_f64(r2, r2), p45)));
+  return vfmaq_f64(s, s, p);
 }
 
 [[gnu::always_inline]] inline float64x2_t exp_neg_upto_20_neon(float64x2_t a) {
-  const float64x2_t x = vnegq_f64(a);
-  const float64x2_t kf =
-      vrndnq_f64(vmulq_f64(x, vdupq_n_f64(0x1.71547652b82fep+7)));
-  float64x2_t r = vfmsq_f64(x, kf, vdupq_n_f64(0x1.62e42fefa0000p-8));
-  r = vfmsq_f64(r, kf, vdupq_n_f64(0x1.cf79abc9e3b3ap-47));
-  const int64x2_t k = vcvtq_s64_f64(kf);
-  const uint64x2_t j = vreinterpretq_u64_s64(vandq_s64(k, vdupq_n_s64(127)));
-  const int64x2_t e = vshrq_n_s64(k, 7);
-  float64x2_t q = vdupq_n_f64(1.0 / 120.0);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), q, r);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 6.0), q, r);
-  q = vfmaq_f64(vdupq_n_f64(0.5), q, r);
-  q = vfmaq_f64(vdupq_n_f64(1.0), q, r);
-  q = vmulq_f64(q, r);
-  const float64x2_t t = lookup(kExpHi, j);
-  const float64x2_t res = vaddq_f64(t, vfmaq_f64(lookup(kExpLo, j), t, q));
-  const float64x2_t scale =
-      vreinterpretq_f64_s64(vshlq_n_s64(vaddq_s64(e, vdupq_n_s64(1023)), 52));
-  return vmulq_f64(res, scale);
+  return exp_core_neon(vnegq_f64(a));
 }
 
-// exp_tab on two lanes, lane for lane the same as the scalar form for
-// |x| <= 700. Lanes outside that range (and NaN) come back as placeholders,
-// and *outside is set; the caller then takes exp_tab for them.
+// exp_tab on two lanes for |x| <= kExpTabMaxAbs. Lanes outside that range
+// (and NaN) come back as placeholders, and *outside is set; the caller then
+// takes exp_tab for them.
 [[gnu::always_inline]] inline float64x2_t exp_tab_neon(float64x2_t x,
                                                        bool* outside) {
-  const uint64x2_t in = vcaleq_f64(x, vdupq_n_f64(700.0));  // false for NaN
+  const uint64x2_t in =
+      vcaleq_f64(x, vdupq_n_f64(veclift::math_tables::kExpTabMaxAbs));
   *outside = (vgetq_lane_u64(in, 0) & vgetq_lane_u64(in, 1)) == 0;
-  x = vbslq_f64(in, x, vdupq_n_f64(0.0));
-  const float64x2_t kf =
-      vrndnq_f64(vmulq_f64(x, vdupq_n_f64(0x1.71547652b82fep+7)));
-  float64x2_t r = vfmsq_f64(x, kf, vdupq_n_f64(0x1.62e42fefa0000p-8));
-  r = vfmsq_f64(r, kf, vdupq_n_f64(0x1.cf79abc9e3b3ap-47));
-  const int64x2_t k = vcvtq_s64_f64(kf);
-  const uint64x2_t j = vreinterpretq_u64_s64(vandq_s64(k, vdupq_n_s64(127)));
-  const int64x2_t e = vshrq_n_s64(k, 7);
-  float64x2_t q = vdupq_n_f64(1.0 / 120.0);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 24.0), q, r);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 6.0), q, r);
-  q = vfmaq_f64(vdupq_n_f64(0.5), q, r);
-  q = vfmaq_f64(vdupq_n_f64(1.0), q, r);
-  q = vmulq_f64(q, r);
-  const float64x2_t t = lookup(kExpHi, j);
-  const float64x2_t res = vaddq_f64(t, vfmaq_f64(lookup(kExpLo, j), t, q));
-  const float64x2_t scale =
-      vreinterpretq_f64_s64(vshlq_n_s64(vaddq_s64(e, vdupq_n_s64(1023)), 52));
-  return vmulq_f64(res, scale);
+  return exp_core_neon(vbslq_f64(in, x, vdupq_n_f64(0.0)));
 }
 
+// Two-lane NEON form of block_math::log1p_unit (table-free FDLIBM minimax
+// polynomial over veclift::math_tables constants, u in [0, 1]).
 [[gnu::always_inline]] inline float64x2_t log1p_unit_neon(float64x2_t u) {
+  namespace mt = veclift::math_tables;
   const float64x2_t one = vdupq_n_f64(1.0);
-  const float64x2_t v = vaddq_f64(one, u);
-  const float64x2_t err = vsubq_f64(u, vsubq_f64(v, one));
-  const uint64x2_t bits = vreinterpretq_u64_f64(v);
-  const float64x2_t e = vcvtq_f64_s64(vsubq_s64(
-      vreinterpretq_s64_u64(vshrq_n_u64(bits, 52)), vdupq_n_s64(1023)));
-  const float64x2_t m = vreinterpretq_f64_u64(
-      vorrq_u64(vandq_u64(bits, vdupq_n_u64(0x000fffffffffffffULL)),
-                vdupq_n_u64(0x3ff0000000000000ULL)));
-  const uint64x2_t j = vandq_u64(vshrq_n_u64(bits, 45), vdupq_n_u64(127));
-  const float64x2_t c = lookup(kLogInv, j);
-  const float64x2_t rr = vfmaq_f64(vdupq_n_f64(-1.0), m, c);
-  float64x2_t q = vdupq_n_f64(-1.0 / 8.0);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 7.0), q, rr);
-  q = vfmaq_f64(vdupq_n_f64(-1.0 / 6.0), q, rr);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 5.0), q, rr);
-  q = vfmaq_f64(vdupq_n_f64(-1.0 / 4.0), q, rr);
-  q = vfmaq_f64(vdupq_n_f64(1.0 / 3.0), q, rr);
-  q = vfmaq_f64(vdupq_n_f64(-0.5), q, rr);
-  q = vmulq_f64(q, vmulq_f64(rr, rr));
-  const float64x2_t ec = vmulq_f64(err, c);
-  const float64x2_t corr = vfmsq_f64(ec, ec, rr);
-  const float64x2_t hi =
-      vaddq_f64(lookup(kLogHi, j), vmulq_f64(e, vdupq_n_f64(kLn2HiConst)));
-  const float64x2_t lo = vaddq_f64(
-      vaddq_f64(lookup(kLogLo, j), vmulq_f64(e, vdupq_n_f64(kLn2LoConst))),
-      corr);
-  return vaddq_f64(hi, vaddq_f64(rr, vaddq_f64(lo, q)));
+  const float64x2_t zero = vdupq_n_f64(0.0);
+  const float64x2_t u1 = vaddq_f64(one, u);
+  const uint64x2_t big = vcgeq_f64(u1, vdupq_n_f64(mt::kLog1pUnitSqrt2));
+  const float64x2_t k = vbslq_f64(big, one, zero);
+  const float64x2_t c_raw = vmulq_f64(vsubq_f64(u, vsubq_f64(u1, one)),
+                                      vdupq_n_f64(mt::kLog1pUnitCorrScale));
+  const float64x2_t c = vbslq_f64(big, c_raw, zero);
+  const float64x2_t f_big = vfmaq_f64(vdupq_n_f64(-1.0), vdupq_n_f64(0.5), u1);
+  const float64x2_t f = vbslq_f64(big, f_big, u);
+  const float64x2_t hfsq = vmulq_f64(vdupq_n_f64(0.5), vmulq_f64(f, f));
+  const float64x2_t s = vdivq_f64(f, vaddq_f64(vdupq_n_f64(2.0), f));
+  const float64x2_t z = vmulq_f64(s, s);
+  const float64x2_t w = vmulq_f64(z, z);
+  float64x2_t t1 =
+      vfmaq_f64(vdupq_n_f64(mt::kLog1pLp4), w, vdupq_n_f64(mt::kLog1pLp6));
+  t1 = vmulq_f64(w, vfmaq_f64(vdupq_n_f64(mt::kLog1pLp2), w, t1));
+  float64x2_t t2 =
+      vfmaq_f64(vdupq_n_f64(mt::kLog1pLp5), w, vdupq_n_f64(mt::kLog1pLp7));
+  t2 = vfmaq_f64(vdupq_n_f64(mt::kLog1pLp3), w, t2);
+  t2 = vmulq_f64(z, vfmaq_f64(vdupq_n_f64(mt::kLog1pLp1), w, t2));
+  const float64x2_t R = vaddq_f64(t2, t1);
+  const float64x2_t lo = vfmaq_f64(c, k, vdupq_n_f64(mt::kLn2Lo));
+  const float64x2_t inner =
+      vsubq_f64(hfsq, vfmaq_f64(lo, s, vaddq_f64(hfsq, R)));
+  return vsubq_f64(vmulq_f64(k, vdupq_n_f64(mt::kLn2Hi)), vsubq_f64(inner, f));
 }
 #endif
 
