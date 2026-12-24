@@ -160,6 +160,7 @@ void chol_bwd_small(KernelCtx& ctx, int64_t n) {
   const double a00 = 0.5 * g00 / l00;
   adj[0] += a00;
   adj[1] += a10;
+  adj[2] += 0.0;
   adj[3] += a11;
 }
 // Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
