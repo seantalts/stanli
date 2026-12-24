@@ -12,9 +12,13 @@
 #include <cstdint>
 
 namespace veclift {
+#if !defined(__EMSCRIPTEN__) && !defined(__wasm__) &&                    \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
 class Builder;
 struct MemTag;
 struct Value;
+#endif
 namespace blas {
 
 struct Info {
@@ -126,6 +130,9 @@ bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
 bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
                       const double* v, double* adj) noexcept;
 
+#if !defined(__EMSCRIPTEN__) && !defined(__wasm__) &&                    \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
 void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
                          Value x_vec, MemTag tx_vec, Value out, MemTag tout,
                          int64_t rows, int64_t cols);
@@ -135,6 +142,7 @@ void emit_small_gemv_bwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
 void emit_small_gemv_outer(Builder& b, bool has_fma, Value u, MemTag tu,
                            Value v, MemTag tv, Value adj, MemTag tadj,
                            int64_t rows, int64_t cols);
+#endif
 
 // Level 3 BLAS / LAPACK (column-major double).
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,

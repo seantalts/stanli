@@ -2539,6 +2539,7 @@ bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
 #endif
 }
 
+#ifdef VECLIFT_BLAS_BACKEND
 void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
                          Value x_vec, MemTag tx_vec, Value out, MemTag tout,
                          int64_t rows, int64_t cols) {
@@ -2621,6 +2622,7 @@ void emit_small_gemv_outer(Builder& b, bool has_fma, Value u, MemTag tu,
             exit, {});
   b.set_block(exit);
 }
+#endif  // VECLIFT_BLAS_BACKEND
 
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,

@@ -1726,6 +1726,9 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   // STANLI_CPP_JIT_TARGET override) or jit_blas is inactive so both engines
   // always execute identical arithmetic.
   const auto inline_small_gemv = [&]() -> bool {
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(__EMSCRIPTEN__) &&          \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
     if (site.udata || site.scratch_len != 0 || site.variant != 0 || k.n != 2)
       return false;
     const bool gemm = site.opcode == OP_GEMM;
@@ -1794,6 +1797,9 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                                          cols);
     }
     return true;
+#else
+    return false;
+#endif
   };
   if ((site.opcode == OP_MATVEC || site.opcode == OP_GEMM) &&
       inline_small_gemv()) {
