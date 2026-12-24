@@ -1840,7 +1840,7 @@ KernelState* record_state_shape(const KernelShape& shape) {
 // KernelShape::kMaxInputs inputs and rejects one more before it indexes
 // the array. It carries the site's udata, and kernel_shape(site) follows
 // the site's unit_seed mark unless the caller overrides it.
-// test_mir_reduction_fallback checks call_shape the same way.
+// test_stanlir_reduction_ops checks call_shape the same way.
 void test_kernel_shape_bounds() {
   auto rejects = [](const std::function<void()>& f) {
     try {

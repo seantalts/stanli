@@ -7159,7 +7159,7 @@ int main() {
       std::vector<var> u, lu, wm, pos;
       // inv_logit's and Phi_approx's slopes are stanli's logistic_slope
       // (optable.hpp), not Stan Math's y * (1 - y); the reference spells
-      // them the same way, and tests/test_mir_unary_fallback.cpp holds both
+      // them the same way, and tests/test_stanlir_unary_ops.cpp holds both
       // to their true values.
       // inv_logit with logistic_slope's derivative.
       const auto inv_logit_slope = [](const var& x) {
@@ -7218,7 +7218,7 @@ int main() {
       // the project's 2 ULP budget rather than on it -- measured at 1 ULP
       // on one element of one point and 0 everywhere else. The per-function
       // pullbacks themselves are pinned bitwise in
-      // tests/test_mir_unary_fallback.cpp.
+      // tests/test_stanlir_unary_ops.cpp.
       for (int i = 0; i < 3; ++i)
         expect_ulp("unaryfns grad", grad[i], a[i].adj());
       const double tol = 8 * 2.220446049250313e-16 * std::abs(acc.val());

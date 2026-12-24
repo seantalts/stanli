@@ -275,7 +275,6 @@ int main() {
   check_int_binary<false>("rising_factorial", OP_RISING_FACTORIAL, ps, counts);
   check_int_binary<false>("ldexp", OP_LDEXP, xs, {-2, 0, 1, 5});
 
-  if (failures == 0)
-    std::printf("test_mir_binary_fallback: all cases passed\n");
+  if (failures == 0) std::printf("test_stanlir_binary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

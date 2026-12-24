@@ -505,6 +505,6 @@ int main() {
   check_call_shape();
 
   if (failures == 0)
-    std::printf("test_mir_reduction_fallback: all cases passed\n");
+    std::printf("test_stanlir_reduction_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

@@ -1359,7 +1359,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_EMBED_STANC=ON
-          cmake --build build-rel -j 4 --target stanli_check test_mir_program_conformance test_block_math_ulp
+          cmake --build build-rel -j 4 --target stanli_check test_stanlir_program_conformance test_block_math_ulp
           ccache -s
 
       - name: Collect the compiler cache delta
@@ -1382,7 +1382,7 @@ jobs:
       - name: ARM64 NEON FMA and ULP checks
         run: >-
           ctest --test-dir build-rel --timeout 120 --output-on-failure --no-tests=error
-          -R '^(test_mir_program_conformance|test_block_math_ulp)$'
+          -R '^(test_stanlir_program_conformance|test_block_math_ulp)$'
 
       - name: Restore posteriordb (models and data only)
         uses: ./.github/actions/posteriordb
