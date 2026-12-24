@@ -39,7 +39,7 @@ loop fusion, and 64-lane SIMD block lowering:
   64-element SIMD blocks with no temporary buffers — see
   [block-vs-vector-loops](../../notes/performance/2026-12-16-block-vs-vector-loops.md)).
 - Single-threaded against CmdStan (see [docs/benchmarks.md](../../docs/benchmarks.md)),
-  `s2_com_poisson` runs **23.3× faster** and `radon_pooled` **32.8× faster**.
+  `brms_com_poisson` runs **23.3× faster** and `radon_pooled` **32.8× faster**.
 
 ## Browsing the folders
 

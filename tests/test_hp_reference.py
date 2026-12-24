@@ -614,8 +614,8 @@ class Report(unittest.TestCase):
         self.assertEqual(row["validity"], "valid")
 
     def test_excluded_point_is_not_scored(self):
-        r = self.result("s2_com_poisson", [(1e-16, 1e-16), (0.9, 0.9)])
-        row = self.report.summarize({"s2_com_poisson": r})["s2_com_poisson"]
+        r = self.result("brms_com_poisson", [(1e-16, 1e-16), (0.9, 0.9)])
+        row = self.report.summarize({"brms_com_poisson": r})["brms_com_poisson"]
         self.assertEqual(row["default", "grad"], 1e-16)
         self.assertEqual(row["default", "lp"], 0.9)
         self.assertEqual(row["validity"], "gate_fail")

@@ -206,7 +206,7 @@ def accepted(fields):
     did not, so a point it cannot evaluate also arrives as OK with a row
     of nan. CmdStan's log_prob hands back that same row and only throws
     later, out of write_array, so ref_driver prints OK first. A
-    unit_vector at the origin is one; s2_invgaussian is another, since
+    unit_vector at the origin is one; brms_invgaussian is another, since
     its inverse-square link takes inv_sqrt of a linear predictor that no
     evaluation point keeps positive. Reading the all-nan row as a value
     would record a reference no engine can be held to.

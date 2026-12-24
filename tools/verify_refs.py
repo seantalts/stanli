@@ -112,7 +112,7 @@ POINTS = (0, 1, 2)
 # Nothing may be added here on an argument. Every entry names the live
 # CmdStan run that settled it: tools/ref_driver.cpp compiled for that
 # model and run at that point. Empty since the pow-at-zero derivative that
-# held s2_ar_cov's two points was fixed.
+# held brms_ar_cov's two points was fixed.
 QUARANTINED = {}
 
 WRITE_ARRAY = "write_array"

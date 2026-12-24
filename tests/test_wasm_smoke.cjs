@@ -159,8 +159,8 @@ const CASES = [
   },
   {
     name: "brms_beta_binomial_stdlib",
-    stanFile: "tests/brms/s2_beta_binomial.stan",
-    dataFile: "tests/brms/s2_beta_binomial.json",
+    stanFile: "tests/brms/brms_beta_binomial.stan",
+    dataFile: "tests/brms/brms_beta_binomial.json",
     sample: { warmup: 15, samples: 15 },
     checkWa: true,
   },

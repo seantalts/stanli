@@ -8,7 +8,7 @@
 // loop bound, a declaration dimension. brms writes it in the middle of
 // real arithmetic, which reached "unsupported function rows" instead, so
 // every model with an `mo()` term failed to compile. The corpus models
-// sw_mono and s2_mo_simo_prior carry the same function and are replayed
+// brms_mono and brms_mo_simo_prior carry the same function and are replayed
 // against CmdStan, which pins the folded constant. What stays here is
 // what that replay cannot see: repeated evaluation at one point.
 #include <stanli/compile.hpp>

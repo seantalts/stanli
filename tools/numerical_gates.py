@@ -65,14 +65,14 @@ DEFAULT = Gate(limit=1e-9, lp_only=False, reason="every model without its own ga
 # ill_conditioned_lp_gate). Every brms entry factors an exponentiated-quadratic
 # covariance that brms holds up with a 1e-12 jitter on the diagonal, and the
 # smallest Cholesky pivot at the evaluation points is 3.7e-12 for
-# i320_gp_expquad, 1.1e-12 for sw_gp and 1.8e-12 for s2_gp_by_gr against a
+# brms_gp_expquad, 1.1e-12 for brms_gp and 1.8e-12 for brms_gp_by_gr against a
 # diagonal of 1, so the factorization is singular to machine precision. About
 # 4x the largest gradient deviation measured against the arm64 recording on
 # another platform:
-# - s2_gp_by_gr: 3.58e-7 on macOS x86-64 (main run 44727913083), and 4.15e-7
+# - brms_gp_by_gr: 3.58e-7 on macOS x86-64 (main run 44727913083), and 4.15e-7
 #   before the CmdStan 2.40 refresh (tests/brms/README.md)
-# - sw_gp: 1.72e-7 on Linux aarch64
-# - i320_gp_expquad: 1.03e-7 on Linux x86-64 before that platform had its own
+# - brms_gp: 1.72e-7 on Linux aarch64
+# - brms_gp_expquad: 1.03e-7 on Linux x86-64 before that platform had its own
 #   recording
 # Moving the GP covariates by 1 ULP on arm64 moves the latent-GP gradients at
 # point 2 by 1.9e-7 and 4.7e-8 relative. stanli matches the arm64 recording to
@@ -224,19 +224,19 @@ EXCEPTIONS: dict[str, ModelException] = {
             "grad[3] error is 2.29e-7 at pt 3 and 2.41e-8 at pt 7 vs CmdStan's 2.81e-7 and 1.01e-7 "
             "(stanli is strictly closer at both points; lp agrees to 4.1e-14 and grad[0..2] to 5.4e-13)")),
     ),
-    "i320_gp_expquad": ModelException(
+    "brms_gp_expquad": ModelException(
         ill_conditioned=(
             "cholesky_decompose of a jittered exp-quad covariance whose "
             "smallest pivot is 3.7e-12"),
         hp_diagnosis="Cholesky pivot 3.7e-12; reference converged (80 against 160 digits)",
     ),
-    "s2_gp_by_gr": ModelException(
+    "brms_gp_by_gr": ModelException(
         ill_conditioned=(
             "cholesky_decompose of five jittered exp-quad covariances whose "
             "smallest pivot is 1.8e-12"),
         hp_diagnosis="Cholesky pivot 1.8e-12; reference converged",
     ),
-    "sw_gp": ModelException(
+    "brms_gp": ModelException(
         bench_gate=Gate(ILL_CONDITIONED_GATE, lp_only=False, reason=(
             "cholesky_decompose of a jittered exp-quad covariance whose smallest pivot is 1.1e-12: "
             "factoring with Accelerate dpotrf instead of Eigen LLT shifts d/d(lscale) by up to "
@@ -275,7 +275,7 @@ EXCEPTIONS: dict[str, ModelException] = {
             "bernoulli_logit_glm drops log1p(exp(eta)) for eta below -20, up to "
             "2e-9 per observation; mirroring the cutoff brings the log density to 1e-14"),
     ),
-    "s2_com_poisson": ModelException(
+    "brms_com_poisson": ModelException(
         hp_diagnosis=(
             "gradient of shape at points 1 and 2 is 0 in all arms because the "
             "model branches on nu == 1 (excluded)"),
@@ -285,12 +285,12 @@ EXCEPTIONS: dict[str, ModelException] = {
         ),
     ),
     "cm_lba1": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "s2_cens_interval": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "s2_cumulative_probit": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "s2_mi_trunc_lb": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "s2_weights_trunc": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "sw_cens": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
-    "sw_trunc": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_cens_interval": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_cumulative_probit": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_mi_trunc_lb": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_weights_trunc": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_cens": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
+    "brms_trunc": ModelException(hp_diagnosis=_NORMAL_LCDF_DIAGNOSIS),
     "hmm_drive_0": ModelException(hp_diagnosis=_HMM_FORWARD_DIAGNOSIS),
     "hmm_drive_1": ModelException(hp_diagnosis=_HMM_FORWARD_DIAGNOSIS),
     "hmm_gaussian": ModelException(hp_diagnosis=_HMM_FORWARD_DIAGNOSIS),

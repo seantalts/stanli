@@ -74,7 +74,7 @@ class CorpusRowsTest(unittest.TestCase):
         self.assertLessEqual(set(table.load_accuracy()["models"]), set(self.rows))
 
     def test_a_model_that_cmdstan_rejects_everywhere_has_no_limits(self):
-        row = self.rows["s2_invgaussian"]
+        row = self.rows["brms_invgaussian"]
         self.assertEqual(row["cells"], [""] * 9)
         self.assertIn("rejects every point", row["note"])
 

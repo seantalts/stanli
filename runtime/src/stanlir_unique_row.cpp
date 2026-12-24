@@ -76,7 +76,7 @@ constexpr int64_t kMinRows = 16;
 
 // The fewest multiply-adds, (N - U) * P, that a deduplicated product must
 // save. With fewer, its fixed costs outweigh the saving: products of 40 rows
-// (s2_s_by: N = 40, P = 8, U = 9; sw_nonlinear and s2_nlf: N = 40, P = 1,
+// (brms_s_by: N = 40, P = 8, U = 9; brms_nonlinear and brms_nlf: N = 40, P = 1,
 // U = 1) ran 13% to 52% slower on x86_64. Measured on an M-series Mac,
 // products that save 400 to 2500 ran from 1% faster to 6% slower, and
 // prophet (N = 1169, P = 25, U = 26) ran 17% faster.

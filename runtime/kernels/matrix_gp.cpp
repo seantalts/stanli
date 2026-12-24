@@ -74,7 +74,7 @@ inline void gp_vec_exp(const double* __restrict in, double* __restrict out,
 #if defined(__aarch64__) || defined(_M_ARM64)
   // Vectorized table-driven exp_tab (<= 1 ULP, 0 ULP on 99.8% of inputs vs
   // Apple libm) with exact std::exp fallback for |x| > 700, +-Inf, and NaN so
-  // ill-conditioned GP Cholesky factors (e.g. sw_gp) stay well within gate.
+  // ill-conditioned GP Cholesky factors (e.g. brms_gp) stay well within gate.
   const float64x2_t max_abs = vdupq_n_f64(block_math::kExpTabMaxAbs);
   const float64x2_t zero = vdupq_n_f64(0.0);
   uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});

@@ -5,7 +5,7 @@
       "build_timeout": 900.0,
       "cmdstan": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/cmdstan",
       "corpus": "all",
-      "filter": "i319_",
+      "filter": "",
       "gradient_timeout": 60.0,
       "measure_ms": 40,
       "pdb": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/posteriordb",
@@ -14,7 +14,8 @@
       "stanc": "/Users/xitrium/.codex/worktrees/e688d4b7-0100-4415-af6a-57ad52961ceb/stanrt/build/corpus-current/stanc-o1vec-src/_build/default/src/stanc/stanc.exe",
       "stancflags": "--O1",
       "vectorize_probe": "/Users/xitrium/claud/stanrt/.worktrees/bench-publish/deps/stanc3/embed/0a5006d31d4889b8/stanli-vectorize-probe",
-      "warmup_ms": 20
+      "warmup_ms": 20,
+      "models": "brms_gauss_re,brms_negbin_fixed,brms_negbin_re,brms_pois_fixed,brms_pois_re,brms_pois_re2"
     },
     "executables": {
       "bench": "605b7b1c8e95f57276eb1e0c83ce3d4c754a0e3391c51cb87a2a62bc3624be5e",
@@ -22,7 +23,7 @@
       "vectorize_probe": "969f5fd3747185be6cb79afca25e6c8417fa41cbb5f7811353a23449c713ad8c"
     },
     "inputs": {
-      "i319_gauss_re": {
+      "brms_gauss_re": {
         "collection": "brms",
         "data": "7c56ac6180681111c94779752c83998fd81bdf2f59708335f73b62105dba1c50",
         "gradient_count": 41258,
@@ -31,7 +32,7 @@
         "reference_sha256": "c22ef34d61a9f37022070db7a723c1ad0503e0f6f1ea5bba5c3fdbe36a9a481f",
         "stan": "d725a5ac1f3faeab36c47d5d5412ab0234018ca83ef980a454a0a73b6ae95fb5"
       },
-      "i319_negbin_fixed": {
+      "brms_negbin_fixed": {
         "collection": "brms",
         "data": "7b1a73a3fb8eca9a4cbc6ff495cacb3d5b70712ab976dfe8852e817e209c4958",
         "gradient_count": 19395,
@@ -40,7 +41,7 @@
         "reference_sha256": "a73a410cf9f6427267e3bda675bbc0031a103291e768b15f361b3e50b4bc01a2",
         "stan": "374ea7c76cff74b04db642ff8675cdd003b594290b6fdd28934461c59d511ae1"
       },
-      "i319_negbin_re": {
+      "brms_negbin_re": {
         "collection": "brms",
         "data": "7c56ac6180681111c94779752c83998fd81bdf2f59708335f73b62105dba1c50",
         "gradient_count": 66699,
@@ -49,7 +50,7 @@
         "reference_sha256": "c906d44a4f21a4e11bf138e26dfc7e1eed7aea40b96eca0a25db97a3537630f5",
         "stan": "fe13629fa44384bc1b47f362299aa841b422092e1ece9771fcf9f5449867aa5a"
       },
-      "i319_pois_fixed": {
+      "brms_pois_fixed": {
         "collection": "brms",
         "data": "7b1a73a3fb8eca9a4cbc6ff495cacb3d5b70712ab976dfe8852e817e209c4958",
         "gradient_count": 24014,
@@ -58,7 +59,7 @@
         "reference_sha256": "cb7140e86876f51412a91e69ce9a5aa5af62666b8b46152513d524d69ce0b890",
         "stan": "f1282374d905dd14c78d6c37e484f27a7afaaaa348ea5ca2802808ec4a425440"
       },
-      "i319_pois_re": {
+      "brms_pois_re": {
         "collection": "brms",
         "data": "7c56ac6180681111c94779752c83998fd81bdf2f59708335f73b62105dba1c50",
         "gradient_count": 191872,
@@ -67,7 +68,7 @@
         "reference_sha256": "ab9fdfb72d31e3d5540a8fdef1b5a6f426d5269509a2bd6008f72f79a85c51b3",
         "stan": "eaba5db0eb1fc0941309e9e6363b182edb8a8d64e0cb55782df0bad41f38a1f6"
       },
-      "i319_pois_re2": {
+      "brms_pois_re2": {
         "collection": "brms",
         "data": "c98170daceca5b5ccd9e8e96ee0e338050add39bd5117640219b0a7d73876847",
         "gradient_count": 173289,

@@ -12,11 +12,11 @@ CmdStan stanc and build times for 6 of 6 models were reused from the build cache
 
 | Model | CmdStan / Stanli<br>gradient | Gradients | Stanli total<br>sampling (s) | CmdStan total<br>sampling (s) | CmdStan / Stanli<br>total sampling |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `i319_gauss_re` | 3.17x | 41.3k | 0.108 | 3.59 | 33.3x |
-| `i319_pois_re2` | 2.22x | 173k | 0.836 | 5.47 | 6.54x |
-| `i319_pois_re` | 1.85x | 192k | 0.72 | 4.65 | 6.46x |
-| `i319_negbin_re` | 1.34x | 66.7k | 0.66 | 4.46 | 6.76x |
-| `i319_pois_fixed` | 1.03x | 24k | 0.0734 | 2 | 27.2x |
-| `i319_negbin_fixed` | 1.02x | 19.4k | 0.187 | 2.37 | 12.7x |
+| `brms_gauss_re` | 3.17x | 41.3k | 0.108 | 3.59 | 33.3x |
+| `brms_pois_re2` | 2.22x | 173k | 0.836 | 5.47 | 6.54x |
+| `brms_pois_re` | 1.85x | 192k | 0.72 | 4.65 | 6.46x |
+| `brms_negbin_re` | 1.34x | 66.7k | 0.66 | 4.46 | 6.76x |
+| `brms_pois_fixed` | 1.03x | 24k | 0.0734 | 2 | 27.2x |
+| `brms_negbin_fixed` | 1.02x | 19.4k | 0.187 | 2.37 | 12.7x |
 
 Total sampling is an estimate: each engine's measured setup time + the number of gradients a 1,000 warmup + 1,000 draw run takes (measured once per model) × its warm gradient time, averaged over 10 points of that run. The same gradient count is used for both engines. Full sampling is not run.
