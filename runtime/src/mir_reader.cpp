@@ -70,8 +70,28 @@ void validate_funapp_arity(const Expr& e) {
   }
 
   if (named(e, {"Modulo__", "diag_pre_multiply", "diag_post_multiply",
-                "quad_form_diag"})) {
+                "quad_form_diag", "trace_quad_form", "lkj_corr_lpdf",
+                "lkj_corr_cholesky_lpdf", "dirichlet_lpdf", "multinomial_lpmf",
+                "multinomial_logit_lpmf", "dirichlet_multinomial_lpmf",
+                "poisson_binomial_lpmf", "poisson_binomial_cdf",
+                "poisson_binomial_lcdf", "poisson_binomial_lccdf"})) {
     require_arity(e, 2);
+    return;
+  }
+  if (named(e, {"trace_gen_quad_form", "multi_normal_prec_lpdf",
+                "multi_gp_lpdf", "multi_gp_cholesky_lpdf", "wishart_lpdf",
+                "inv_wishart_lpdf", "wishart_cholesky_lpdf",
+                "inv_wishart_cholesky_lpdf"})) {
+    require_arity(e, 3);
+    return;
+  }
+  if (named(e, {"lkj_cov_lpdf", "multi_student_t_lpdf",
+                "multi_student_t_cholesky_lpdf"})) {
+    require_arity(e, 4);
+    return;
+  }
+  if (e.name == "binomial_logit_glm_lpmf") {
+    require_arity(e, 5);
     return;
   }
   if (named(e, {"PPlus__", "plus", "prod", "categorical_rng", "tcrossprod"})) {

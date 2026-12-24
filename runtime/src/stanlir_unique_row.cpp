@@ -314,7 +314,6 @@ class UniqueRows {
         t->family = Family::BernoulliLogit;
         break;
       case OP_BINOMIAL_LOGIT_LPMF:
-      case OP_BINOMIAL_LOGIT_GLM_LPMF:
         t->family = Family::BinomialLogit;
         break;
       case OP_POISSON_LOG_LPMF:
@@ -329,7 +328,6 @@ class UniqueRows {
         return false;
     }
     t->glm = t->glm || s.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF ||
-             s.opcode == OP_BINOMIAL_LOGIT_GLM_LPMF ||
              s.opcode == OP_POISSON_LOG_GLM_LPMF;
     const bool normal = t->family == Family::Normal;
     if (t->glm ? !glm_term(op, s, t) : !vector_term(op, s, t)) return false;

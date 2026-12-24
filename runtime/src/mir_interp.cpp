@@ -34,6 +34,8 @@
 #include <stan/math/prim/fun/csr_extract_u.hpp>
 #include <stan/math/prim/fun/csr_extract_v.hpp>
 #include <stan/math/prim/fun/csr_extract_w.hpp>
+#include <stan/math/prim/fun/csr_matrix_times_vector.hpp>
+#include <stan/math/prim/fun/csr_to_dense_matrix.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/dot_self.hpp>
 #include <stan/math/prim/fun/exp.hpp>
@@ -3498,28 +3500,35 @@ MirInterp::Value MirInterp::eval_fun(const mir::Expr& e) {
   if ((e.name == "csr_matrix_times_vector" && e.args.size() == 6) ||
       (e.name == "csr_to_dense_matrix" && e.args.size() == 5)) {
     const bool product = e.name == "csr_matrix_times_vector";
-    std::vector<int> idata = {(int)as_int(e.args[0]), (int)as_int(e.args[1])};
-    for (size_t k = 3; k < 5; ++k) {
-      const Value value = eval(e.args[k]);
-      idata.push_back((int)value.r.size());
+    const int m = (int)as_int(e.args[0]), n = (int)as_int(e.args[1]);
+    const Value w_val = eval(e.args[2]);
+    auto read_ints = [&](const mir::Expr& arg) {
+      const Value value = eval(arg);
+      std::vector<int> out;
+      out.reserve(value.r.size());
       for (size_t j = 0; j < value.r.size(); ++j)
-        idata.push_back(value.i.size() == value.r.size()
-                            ? value.i[j]
-                            : (int)val(value.r[j]));
-    }
-    const int m = idata[0], n = idata[1];
-    std::vector<std::vector<double>> inputs;
-    inputs.push_back(eval(e.args[2]).r);
+        out.push_back(value.i.size() == value.r.size() ? value.i[j]
+                                                       : (int)val(value.r[j]));
+      return out;
+    };
+    const std::vector<int> v = read_ints(e.args[3]);
+    const std::vector<int> u = read_ints(e.args[4]);
+    const Eigen::Map<const Eigen::VectorXd> w(w_val.r.data(),
+                                              (Eigen::Index)w_val.r.size());
     if (product) {
-      inputs.push_back(eval(e.args[5]).r);
-    }
-    r.r = run_kernel_call(
-        e, product ? OP_CSR_MATRIX_TIMES_VECTOR : OP_CSR_TO_DENSE_MATRIX, 0,
-        std::move(idata), std::move(inputs), product ? m : (int64_t)m * n);
-    if (product)
+      const Value b_val = eval(e.args[5]);
+      const Eigen::Map<const Eigen::VectorXd> b(b_val.r.data(),
+                                                (Eigen::Index)b_val.r.size());
+      const Eigen::VectorXd res =
+          stan::math::csr_matrix_times_vector(m, n, w, v, u, b);
+      r.r.assign(res.data(), res.data() + res.size());
       r.dims = {(int64_t)m};
-    else
+    } else {
+      const Eigen::MatrixXd res =
+          stan::math::csr_to_dense_matrix(m, n, w, v, u);
+      r.r.assign(res.data(), res.data() + res.size());
       r.dims = {(int64_t)m, (int64_t)n};
+    }
     return r;
   }
   if (e.name == "csr_extract_w" && e.args.size() == 1) {

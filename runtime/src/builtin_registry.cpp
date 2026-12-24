@@ -1368,37 +1368,6 @@ BuiltinMatrixMap builtin_matrix_map(
       map.result = vector_shape(total);
       return map;
     }
-    case BuiltinMatrixOp::TraceQuadForm: {
-      const int64_t n = require_square(a);
-      const BuiltinArgumentShape& b = shapes[1];
-      const bool b_matrix = b.container == FunctionContainerKind::Matrix;
-      if (!b_matrix && b.container != FunctionContainerKind::Vector)
-        throw std::invalid_argument(
-            "second argument is not a matrix or vector");
-      const int64_t rb = b_matrix ? b.dimensions[0] : b.storage_size;
-      if (rb != n)
-        throw std::invalid_argument(
-            "inner dimension mismatch (" + std::to_string(n) + "x" +
-            std::to_string(n) + " against " + std::to_string(rb) + ")");
-      map.idata = {n, b_matrix ? b.dimensions[1] : 1};
-      map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
-      return map;
-    }
-    case BuiltinMatrixOp::TraceGenQuadForm: {
-      const AppendBlock d = require_matrix(a);
-      const AppendBlock block_a = require_matrix(shapes[1]);
-      const AppendBlock block_b = require_matrix(shapes[2]);
-      map.idata = {d.rows,          d.columns,    block_a.rows,
-                   block_a.columns, block_b.rows, block_b.columns};
-      map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
-      return map;
-    }
     case BuiltinMatrixOp::MatrixExpMultiply:
     case BuiltinMatrixOp::ScaleMatrixExpMultiply: {
       const bool scaled =

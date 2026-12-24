@@ -139,8 +139,6 @@ enum class BuiltinMatrixOp : uint8_t {
   QrThinQ,
   QrThinR,
   MatrixPower,
-  TraceQuadForm,
-  TraceGenQuadForm,
   MatrixExpMultiply,
   ScaleMatrixExpMultiply,
   TraceDot,

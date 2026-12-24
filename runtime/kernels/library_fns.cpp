@@ -13,8 +13,6 @@
 #include <stanli/dense_blas.hpp>
 
 #include <stan/math/prim/fun/chol2inv.hpp>
-#include <stan/math/prim/fun/csr_matrix_times_vector.hpp>
-#include <stan/math/prim/fun/csr_to_dense_matrix.hpp>
 #include <stan/math/prim/fun/determinant.hpp>
 #include <stan/math/prim/fun/distance.hpp>
 #include <stan/math/prim/fun/log_mix.hpp>
@@ -341,86 +339,6 @@ void hmm_hidden_state_prob_fwd(KernelCtx& ctx) {
 }
 void hmm_hidden_state_prob_bwd(KernelCtx&) {}
 
-std::vector<int> csr_ints(const KernelCtx& ctx, int64_t* at) {
-  const int64_t count = ctx.idata[*at];
-  std::vector<int> values(ctx.idata + *at + 1, ctx.idata + *at + 1 + count);
-  *at += 1 + count;
-  return values;
-}
-void csr_matvec_fwd(KernelCtx& ctx) {
-  int64_t at = 2;
-  const std::vector<int> v = csr_ints(ctx, &at);
-  const std::vector<int> u = csr_ints(ctx, &at);
-  const Vec<double> res = stan::math::csr_matrix_times_vector(
-      static_cast<int>(ctx.idata[0]), static_cast<int>(ctx.idata[1]),
-      CMapVec(ctx.in[0].data, ctx.in[0].len), v, u,
-      CMapVec(ctx.in[1].data, ctx.in[1].len));
-  MapVec(ctx.out.data, res.size()) = res;
-}
-void csr_matvec_bwd(KernelCtx& ctx) {
-  double* dw = ctx.in_adj[0].data;
-  double* db = ctx.in_adj[1].data;
-  if (!dw && !db) return;
-  const int64_t m = ctx.idata[0];
-  int64_t at = 2;
-  const int64_t v_count = ctx.idata[at];
-  const int* v = ctx.idata + at + 1;
-  at += 1 + v_count;
-  const int* u = ctx.idata + at + 1;
-  const double* w = ctx.in[0].data;
-  const double* b = ctx.in[1].data;
-  const double* dy = ctx.out_adj_vec.data;
-  for (int64_t i = 0; i < m; ++i) {
-    const double dyi = dy[i];
-    const int start = u[i] - 1;
-    const int end = u[i + 1] - 1;
-    for (int idx = start; idx < end; ++idx) {
-      const int col = v[idx] - 1;
-      if (dw) dw[idx] += dyi * b[col];
-      if (db) db[col] += dyi * w[idx];
-    }
-  }
-}
-
-void csr_to_dense_fwd(KernelCtx& ctx) {
-  int64_t at = 2;
-  const std::vector<int> v = csr_ints(ctx, &at);
-  const std::vector<int> u = csr_ints(ctx, &at);
-  const Mat<double> res = stan::math::csr_to_dense_matrix(
-      static_cast<int>(ctx.idata[0]), static_cast<int>(ctx.idata[1]),
-      CMapVec(ctx.in[0].data, ctx.in[0].len), v, u);
-  MapMat<double>(ctx.out.data, res.rows(), res.cols()) = res;
-}
-void csr_to_dense_bwd(KernelCtx& ctx) {
-  double* dw = ctx.in_adj[0].data;
-  if (!dw) return;
-  const int64_t m = ctx.idata[0];
-  int64_t at = 2;
-  const int64_t v_count = ctx.idata[at];
-  const int* v = ctx.idata + at + 1;
-  at += 1 + v_count;
-  const int* u = ctx.idata + at + 1;
-  const double* dY = ctx.out_adj_vec.data;
-  // Stan assigns Y(i, v[idx]) = w[idx] in order, so when a row names a
-  // column twice only the last weight reaches Y. Walk each row backward and
-  // give the adjoint to the first weight seen per column.
-  ScratchMark scratch(ctx_scratch(ctx));
-  const int64_t ncols = ctx.idata[1];
-  int64_t* seen_in_row =
-      scratch.arena()->alloc<int64_t>(static_cast<size_t>(ncols));
-  std::fill_n(seen_in_row, ncols, int64_t{-1});
-  for (int64_t i = 0; i < m; ++i) {
-    const int start = u[i] - 1;
-    const int end = u[i + 1] - 1;
-    for (int idx = end - 1; idx >= start; --idx) {
-      const int col = v[idx] - 1;
-      if (seen_in_row[col] == i) continue;
-      seen_in_row[col] = i;
-      dw[idx] += dY[static_cast<int64_t>(col) * m + i];
-    }
-  }
-}
-
 void quantile_fwd(KernelCtx& ctx) {
   const std::vector<double> samples(ctx.in[0].data,
                                     ctx.in[0].data + ctx.in[0].len);
@@ -440,10 +358,6 @@ void quantile_bwd(KernelCtx&) {}
 
 void register_library_kernels() {
   register_kernel(OP_QUANTILE, Kernel{quantile_fwd, quantile_bwd, nullptr});
-  register_kernel(OP_CSR_MATRIX_TIMES_VECTOR,
-                  Kernel{csr_matvec_fwd, csr_matvec_bwd, nullptr});
-  register_kernel(OP_CSR_TO_DENSE_MATRIX,
-                  Kernel{csr_to_dense_fwd, csr_to_dense_bwd, nullptr});
   register_kernel(OP_GAUSSIAN_DLM_OBS_LPDF, make_gaussian_dlm_obs_kernel());
   register_kernel(OP_LOG_MIX_VEC,
                   Kernel{log_mix_vec_fwd, log_mix_vec_bwd, nullptr});

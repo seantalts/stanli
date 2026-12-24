@@ -28,9 +28,6 @@ enum class DensityShape : uint8_t {
   // idata.  This preserves data-only expressions and the scalar-vs-array
   // overload distinction while the vector argument stays one atomic value.
   Categorical,
-  PoissonBinomial,
-  FirstMatrixRows,
-  FirstMatrixDimensions,
   // Two or more vector/row_vector arguments, each of which may independently
   // be an array of vectors. The innermost vector width and array counts are
   // validated and encoded once for every backend.
@@ -67,25 +64,6 @@ struct AllIntegerMode {
   }
   static constexpr AllIntegerMode of(uint8_t byte) {
     return {(AllIntegerDensity)(byte & ~DensityMode::kProptoBit),
-            (byte & DensityMode::kProptoBit) != 0};
-  }
-};
-
-enum class PoissonBinomialKind : uint8_t { Lpmf, Cdf, Lcdf, Lccdf };
-
-// OP_POISSON_BINOMIAL's variant: the probability function, whether its one
-// real argument is autodiff, and whether propto drops constant summands.
-struct PoissonBinomialMode {
-  PoissonBinomialKind kind = PoissonBinomialKind::Lpmf;
-  bool active = false;
-  bool propto = false;
-
-  constexpr uint8_t byte() const {
-    return (uint8_t)(((uint8_t)kind << 1) | (active ? 1u : 0u) |
-                     (propto ? DensityMode::kProptoBit : 0u));
-  }
-  static constexpr PoissonBinomialMode of(uint8_t byte) {
-    return {(PoissonBinomialKind)((byte >> 1) & 3u), (byte & 1u) != 0,
             (byte & DensityMode::kProptoBit) != 0};
   }
 };
@@ -175,7 +153,6 @@ struct DensitySpec {
   // which also accept an array of vectors.
   uint8_t vectorized_vector_args = 0;
   bool categorical_logit = false;
-  PoissonBinomialKind poisson_binomial = PoissonBinomialKind::Lpmf;
   const DensitySizeCheck* size_check = nullptr;
 };
 

@@ -595,11 +595,6 @@ const std::vector<FunctionSpec>& function_specs() {
             matrix_builtin(BuiltinMatrixOp::QrThinR, OP_QR_THIN_R, 1));
     builtin("matrix_power", matrix_power_builtin());
     builtin("quantile", quantile_builtin());
-    builtin("trace_quad_form", matrix_builtin(BuiltinMatrixOp::TraceQuadForm,
-                                              OP_TRACE_QUAD_FORM, 2));
-    builtin("trace_gen_quad_form",
-            matrix_builtin(BuiltinMatrixOp::TraceGenQuadForm,
-                           OP_TRACE_GEN_QUAD_FORM, 3));
     builtin("matrix_exp_multiply",
             matrix_builtin(BuiltinMatrixOp::MatrixExpMultiply,
                            OP_MATRIX_EXP_MULTIPLY, 2));
@@ -878,16 +873,6 @@ const std::vector<FunctionSpec>& function_specs() {
       spec.categorical_logit = true;
       return spec;
     }());
-    for (const auto& entry :
-         {std::pair{"poisson_binomial_lpmf", PoissonBinomialKind::Lpmf},
-          std::pair{"poisson_binomial_cdf", PoissonBinomialKind::Cdf},
-          std::pair{"poisson_binomial_lcdf", PoissonBinomialKind::Lcdf},
-          std::pair{"poisson_binomial_lccdf", PoissonBinomialKind::Lccdf}}) {
-      DensitySpec spec{OP_POISSON_BINOMIAL, 2, 1, false,
-                       DensityShape::PoissonBinomial};
-      spec.poisson_binomial = entry.second;
-      density(entry.first, spec);
-    }
     density("poisson_log_glm_lpmf", {OP_POISSON_LOG_GLM_LPMF, 4, 1, true,
                                      DensityShape::Plain, -1, true});
     density("neg_binomial_2_log_glm_lpmf",
@@ -895,8 +880,6 @@ const std::vector<FunctionSpec>& function_specs() {
              -1, true});
     density("bernoulli_logit_glm_lpmf", {OP_BERNOULLI_LOGIT_GLM_LPMF, 4, 1,
                                          true, DensityShape::Plain, -1, true});
-    density("binomial_logit_glm_lpmf", {OP_BINOMIAL_LOGIT_GLM_LPMF, 5, 2, true,
-                                        DensityShape::Plain, 0x7, true});
     density("categorical_logit_glm_lpmf",
             {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain,
              0x7, true});
@@ -905,49 +888,15 @@ const std::vector<FunctionSpec>& function_specs() {
              true});
     density("normal_id_glm_lpdf", {OP_NORMAL_ID_GLM_LPDF, 5, 0, true,
                                    DensityShape::Plain, -1, false, 1});
-    density("dirichlet_lpdf",
-            {OP_DIRICHLET_LPDF, 2, 0, false, DensityShape::VectorizedVectors,
-             -1, false, 0, DensityEvaluationPolicy::GraphKernel,
-             AllIntegerDensity::None, 0x3});
     density("multi_normal_cholesky_lpdf",
             vectorized_mvt_spec(OP_MULTI_NORMAL_CHOL_LPDF, 3, 0x3));
     density("multi_normal_lpdf",
             vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3));
-    density("multi_normal_prec_lpdf",
-            vectorized_mvt_spec(OP_MULTI_NORMAL_PREC_LPDF, 3, 0x3));
-    density("lkj_corr_cholesky_lpdf", {OP_LKJ_CORR_CHOL_LPDF, 2, 0, false,
-                                       DensityShape::FirstMatrixRows, -1});
-    density("lkj_corr_lpdf",
-            {OP_LKJ_CORR_LPDF, 2, 0, false, DensityShape::FirstMatrixRows, -1});
-    density("lkj_cov_lpdf",
-            {OP_LKJ_COV_LPDF, 4, 0, false, DensityShape::FirstMatrixRows});
-    density("multi_gp_lpdf", {OP_MULTI_GP_LPDF, 3, 0, false,
-                              DensityShape::FirstMatrixDimensions});
-    density("multi_gp_cholesky_lpdf", {OP_MULTI_GP_CHOL_LPDF, 3, 0, false,
-                                       DensityShape::FirstMatrixDimensions});
-    density("multi_student_t_lpdf",
-            vectorized_mvt_spec(OP_MULTI_STUDENT_T_LPDF, 4, 0x5));
-    density("multi_student_t_cholesky_lpdf",
-            vectorized_mvt_spec(OP_MULTI_STUDENT_T_CHOL_LPDF, 4, 0x5));
-    density("multinomial_lpmf",
-            {OP_MULTINOMIAL_LPMF, 2, 1, false, DensityShape::Plain});
-    density("multinomial_logit_lpmf",
-            {OP_MULTINOMIAL_LOGIT_LPMF, 2, 1, false, DensityShape::Plain});
-    density("dirichlet_multinomial_lpmf",
-            {OP_DIRICHLET_MULTINOMIAL_LPMF, 2, 1, false, DensityShape::Plain});
     density("ordered_probit_lpmf", {OP_ORDERED_PROBIT_LPMF, 3, 1, false,
                                     DensityShape::VectorizedVectors, 0x3, false,
                                     0, DensityEvaluationPolicy::GraphKernel,
                                     AllIntegerDensity::None, 0x2});
     density("wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain});
-    density("wishart_lpdf",
-            {OP_WISHART_LPDF, 3, 0, false, DensityShape::FirstMatrixRows});
-    density("inv_wishart_lpdf",
-            {OP_INV_WISHART_LPDF, 3, 0, false, DensityShape::FirstMatrixRows});
-    density("wishart_cholesky_lpdf",
-            {OP_WISHART_CHOL_LPDF, 3, 0, false, DensityShape::FirstMatrixRows});
-    density("inv_wishart_cholesky_lpdf", {OP_INV_WISHART_CHOL_LPDF, 3, 0, false,
-                                          DensityShape::FirstMatrixRows});
     return result;
   }();
   return entries;

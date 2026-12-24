@@ -6345,7 +6345,7 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
 Val Lowerer::runtime_outcome_density(const mir::Expr& e,
                                      const DensitySpec& spec) {
   if (spec.evaluation != DensityEvaluationPolicy::GraphKernel ||
-      spec.glm_layout || spec.shape == DensityShape::PoissonBinomial)
+      spec.glm_layout)
     refuse(e.name + ": integer outcomes must be known");
   // The call is planned once with each integer as 0; the plan's
   // integer_slots say where each evaluation writes the integers that it

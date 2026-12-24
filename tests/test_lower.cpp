@@ -2809,7 +2809,7 @@ static void test_zero_heap_kernels() {
         /*bwd_only=*/true);
   }
 
-  // 8. log_mix_vec and csr_to_dense_matrix backward.
+  // 8. log_mix_vec backward.
   {
     std::vector<double> theta = {0.2, 0.3, 0.5},
                         lam = {-1.0, -0.5, -0.2, -0.8, -0.1, -0.9};
@@ -2828,23 +2828,6 @@ static void test_zero_heap_kernels() {
           ctx.out_adj = 1.0;
           ctx.in_adj[0] = {ta.data(), 3};
           ctx.in_adj[1] = {la.data(), 6};
-        },
-        /*bwd_only=*/true);
-  }
-  {
-    // 2x3 sparse matrix with 3 nonzeros: (1,1)=1, (1,3)=2, (2,2)=3
-    const int idata[] = {2, 3, 3, 1, 3, 2, 3, 1, 3, 4};
-    std::vector<double> w = {1.0, 2.0, 3.0}, wa(3), out(6), out_adj(6, 0.25);
-    run_zero_heap(
-        "csr_to_dense_bwd", OP_CSR_TO_DENSE_MATRIX,
-        [&](KernelCtx& ctx, const Kernel*) {
-          ctx.idata = idata;
-          ctx.n_idata = 10;
-          ctx.n_in = 1;
-          ctx.in[0] = {w.data(), 3};
-          ctx.out = {out.data(), 6};
-          ctx.out_adj_vec = {out_adj.data(), 6};
-          ctx.in_adj[0] = {wa.data(), 3};
         },
         /*bwd_only=*/true);
   }
