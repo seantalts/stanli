@@ -1742,6 +1742,15 @@ int main() {
   test_ordered_logistic_glm_data_x_edges();
   test_ordered_logistic_glm_close_cutpoints();
   test_ordered_logistic_glm_many_cutpoints();
+  {
+    // Empty outcomes, 0x1 x, empty alpha, 1x0 beta: classes == 0 must not
+    // divide by zero when deriving beta row count.
+    std::vector<int> idata;
+    append_glm_layout(idata, 0, 1, 0);
+    auto r = testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {{}, {}, {}},
+                                  {true, true, true}, idata, 0x07u);
+    expect_eq("cat_glm zero classes lp", r.value, 0.0);
+  }
 
   return finish("test_glm");
 }

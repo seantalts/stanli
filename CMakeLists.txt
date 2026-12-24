@@ -498,13 +498,14 @@ endif()
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
 target_include_directories(stanli_ir_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
-# Let GCC evaluate both arms of floating-point selects in block_math.hpp
+# Let GCC evaluate both arms of floating-point selects in block_math.cpp
 # (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
-# instead of leaving them scalar under -ftrapping-math. Scoped PRIVATE to the
-# stanli IR and runtime object libraries (not stanmath INTERFACE) so external
-# Stan Math/Services callers keep their default flags. Assumes the standard
-# masked-FP-exception environment; clang already defaults to -fno-trapping-math.
-target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
+# instead of leaving them scalar under -ftrapping-math. Scoped to
+# block_math.cpp (not stanmath INTERFACE) so external Stan Math/Services
+# callers keep their default flags. Assumes the standard masked-FP-exception
+# environment; clang already defaults to -fno-trapping-math.
+set_source_files_properties(runtime/src/block_math.cpp PROPERTIES
+                            COMPILE_OPTIONS -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
   # veclift and veclift_blas are defined further down (libs/veclift); every
   # library built from these objects links them as well.
@@ -547,7 +548,6 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
-target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
   target_compile_definitions(stanli_runtime_objects PRIVATE
                              STANLI_NO_JIT_TIER1_BUILD=1)
@@ -1046,10 +1046,8 @@ if(STANLI_FAST_TEST_TUS)
 # REUSE_FROM is essential here.
 #
 # It holds Stan Math and no stanli header, so editing a stanli header never
-# rebuilds the PCH. A test that includes stanli/recorder.hpp cannot use it:
-# stan-math's prim value_of calls value_of unqualified from inside a
-# template, so stanli's rvar overload must be declared before that template
-# is defined.
+# Rebuild the PCH. A test that replaces a Stan Math overload before including
+# <stan/math.hpp> cannot use it.
 set(STANLI_TEST_PCH <stan/math.hpp>)
 
 # Clang records the modification time of every header in a PCH. A fresh
@@ -1069,7 +1067,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_e2e test_grad_annotation test_vectorize_annotation test_execution_report test_executor test_fixed_nvector
   test_function_shape test_init_interp test_json_writer test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
-  test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
+  test_rapidjson_ns test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
   test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_reroll test_stanlir_verify test_stdlib_programs
@@ -1758,7 +1756,7 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
-  test_executor test_recorder test_densities test_wiener test_tile_calls
+  test_executor test_densities test_wiener test_tile_calls
   test_matvec test_eigen
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts

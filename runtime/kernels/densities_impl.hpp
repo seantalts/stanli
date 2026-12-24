@@ -14,7 +14,7 @@
 #define STANLI_KERNELS_DENSITIES_IMPL_HPP
 
 // Deliberately depend only on the kernel-facing layouts rather than on
-// Eigen, the program/runner headers, <stanli/recorder.hpp>, or
+// Eigen or the program/runner headers.
 // <stan/math/prim.hpp>: otherwise any edit to those reinstantiates every
 // consumer, and this header would drag Eigen / Stan Math into callers such
 // as densities.cpp and stanlir_ad.cpp.

@@ -242,22 +242,6 @@ struct Dd {
   double lo = 0.0;
 };
 
-STANLI_BLOCK_ALWAYS_INLINE Dd quick_two_sum(double a, double b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double s = a + b;
-  return {s, b - (s - a)};
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double s = a + b;
-  return {s, two_sum_error(a, b, s)};
-}
-
 STANLI_BLOCK_ALWAYS_INLINE double two_prod_dekker_err(double a, double b,
                                                       double p) noexcept {
 #if defined(__clang__)
@@ -289,25 +273,10 @@ STANLI_BLOCK_NOINLINE inline double two_prod_dekker_safe_err(
   return 0x1p28 * two_prod_dekker_err(hi * 0x1p-28, lo, p * 0x1p-28);
 }
 
-STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_dekker(double a, double b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const double p = a * b;
-  double err = two_prod_dekker_err(a, b, p);
-  if (std::isfinite(p) && !std::isfinite(err)) [[unlikely]]
-    err = two_prod_dekker_safe_err(a, b, p);
-  return {p, err};
-}
-
-STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
-  if constexpr (kBlockMathUseFma) {
-    const double p = a * b;
-    return {p, madd(a, b, -p)};
-  } else {
-    return two_prod_dekker(a, b);
-  }
-}
+STANLI_BLOCK_ALWAYS_INLINE Dd quick_two_sum(double a, double b) noexcept;
+STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept;
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept;
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_dekker(double a, double b) noexcept;
 
 STANLI_BLOCK_ALWAYS_INLINE Dd dd_add(Dd a, Dd b) noexcept {
 #if defined(__clang__)
@@ -449,6 +418,37 @@ using veclift::math_tables::kExpTabHi;
 using veclift::math_tables::kExpTabLo;
 using veclift::math_tables::kExpTabMaxAbs;
 
+// Shared kExpTab[128] reduction + degree-5 polynomial for exp(hi + lo) *
+// 2^bias. When AddLoToZ is true, folds lo into the index rounding and pairs (hi
+// - kd * kExpTabHi) + (lo - kd * kExpTabLo) (matching exp_tab_dd<bias>);
+// otherwise adds lo after reducing hi (matching exp_tab / exp_dd_pow_lane).
+template <int Bias = 0, bool AddLoToZ = false>
+STANLI_BLOCK_ALWAYS_INLINE void exp_tab_parts_dd(double hi, double lo,
+                                                 double& out_s,
+                                                 double& out_p) noexcept {
+  double z, r;
+  double kd;
+  uint64_t ki;
+  if constexpr (AddLoToZ) {
+    z = (hi + lo) * kExpInvLn2N + kRoundShift;
+    kd = z - kRoundShift;
+    ki = double_bits(z) - double_bits(kRoundShift);
+    r = (hi - kd * kExpTabHi) + (lo - kd * kExpTabLo);
+  } else {
+    z = hi * kExpInvLn2N + kRoundShift;
+    kd = z - kRoundShift;
+    ki = double_bits(z) - double_bits(kRoundShift);
+    r = ((hi - kd * kExpTabHi) - kd * kExpTabLo) + lo;
+  }
+  const ExpTabEntry& e = kExpTab[ki & 127];
+  uint64_t sbits = e.sbits + (ki << 45);
+  if constexpr (Bias != 0) sbits += static_cast<uint64_t>(Bias) << 52;
+  out_s = bits_double(sbits);
+  const double r2 = r * r;
+  out_p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
+          (r2 * r2) * madd(r, kExpC5, kExpC4);
+}
+
 // exp(x) for |x| <= 700, within 1 ULP: x = (128 q + i) ln2/128 + r with
 // |r| <= ln2/256, exp(x) = 2^q 2^(i/128) exp(r), and exp(r) - 1 a degree-5
 // Taylor polynomial (truncation r^6/720 < 6e-19). kExpTabHi has 32
@@ -458,15 +458,8 @@ using veclift::math_tables::kExpTabMaxAbs;
 // points of [-700, 700] it differs from Apple's libm exp by at most 1 ULP,
 // in 0.2% of them.
 STANLI_BLOCK_ALWAYS_INLINE double exp_tab(double x) noexcept {
-  const double z = x * kExpInvLn2N + kRoundShift;
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double r = (x - kd * kExpTabHi) - kd * kExpTabLo;
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  const double s = bits_double(e.sbits + (ki << 45));
-  const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  double s, p;
+  exp_tab_parts_dd(x, 0.0, s, p);
   return madd(s, p, s);
 }
 
@@ -516,24 +509,7 @@ using veclift::math_tables::kLogTab;
 using veclift::math_tables::LogTabEntry;
 
 // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
-STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
-  const uint64_t ix = double_bits(x);
-  // Reduce m to [sqrt(2)/2, sqrt(2)] without branches. The exponent k is a
-  // two's-complement integer held in a uint64_t; kRoundShift converts it.
-  const uint64_t k = ((ix + kLogMagic) >> 52) - 1023;
-  const double m = bits_double(ix - (k << 52));
-  const double f = m - 1.0;
-  const double s = f / (2.0 + f);
-  const double z = s * s;
-  const double w = z * z;
-  const double t1 = w * (kLog1pLp2 + w * (kLog1pLp4 + w * kLog1pLp6));
-  const double t2 =
-      z * (kLog1pLp1 + w * (kLog1pLp3 + w * (kLog1pLp5 + w * kLog1pLp7)));
-  const double R = t2 + t1;
-  const double hfsq = 0.5 * f * f;
-  const double dk = bits_double(double_bits(kRoundShift) + k) - kRoundShift;
-  return dk * kLn2Hi - ((hfsq - (s * (hfsq + R) + dk * kLn2Lo)) - f);
-}
+STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept;
 
 using veclift::math_tables::kLog1pUnitCorrScale;
 using veclift::math_tables::kLog1pUnitSqrt2;
@@ -639,15 +615,7 @@ struct ScalarOpsBase {
     return ::stanli::block_math::exp_tab(x);
   }
   static void exp_tab_parts(double x, double& out_s, double& out_p) noexcept {
-    const double z = x * kExpInvLn2N + kRoundShift;
-    const double kd = z - kRoundShift;
-    const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-    const double r = (x - kd * kExpTabHi) - kd * kExpTabLo;
-    const ExpTabEntry& e = kExpTab[ki & 127];
-    out_s = bits_double(e.sbits + (ki << 45));
-    const double r2 = r * r;
-    out_p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-            (r2 * r2) * madd(r, kExpC5, kExpC4);
+    exp_tab_parts_dd(x, 0.0, out_s, out_p);
   }
   static void log_tab_lookup(uint64_t idx, double& inv_c, double& log_hi,
                              double& log_lo) noexcept {
@@ -657,13 +625,86 @@ struct ScalarOpsBase {
     log_lo = e.log_lo;
   }
 };
+struct DekkerScalarOps : ScalarOpsBase {
+  static constexpr bool kUseFma = false;
+};
 }  // namespace formulas
+
+STANLI_BLOCK_ALWAYS_INLINE Dd quick_two_sum(double a, double b) noexcept {
+  formulas::ScalarOpsBase ops;
+  const auto r = formulas::quick_two_sum(ops, a, b);
+  return {r.hi, r.lo};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_sum(double a, double b) noexcept {
+  formulas::ScalarOpsBase ops;
+  const auto r = formulas::two_sum(ops, a, b);
+  return {r.hi, r.lo};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod_dekker(double a, double b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  formulas::DekkerScalarOps ops;
+  const double p = a * b;
+  double err = formulas::two_prod_err(ops, a, b, p);
+  if (std::isfinite(p) && !std::isfinite(err)) [[unlikely]]
+    err = two_prod_dekker_safe_err(a, b, p);
+  return {p, err};
+}
+
+STANLI_BLOCK_ALWAYS_INLINE Dd two_prod(double a, double b) noexcept {
+  if constexpr (kBlockMathUseFma) {
+    formulas::ScalarOpsBase ops;
+    const auto r = formulas::two_prod(ops, a, b);
+    return {r.hi, r.lo};
+  } else {
+    return two_prod_dekker(a, b);
+  }
+}
+
+STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept {
+  double hi, lo;
+  formulas::ScalarOpsBase ops;
+  formulas::log_normal_dd(ops, x, hi, lo);
+  return hi + lo;
+}
 
 // High/low split of log_normal(x) for positive normal x >= 2.
 STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(double x, double& hi,
                                               double& lo) noexcept {
   formulas::ScalarOpsBase ops;
   formulas::log_normal_dd(ops, x, hi, lo);
+}
+
+// Shared kLogTab[128] reduction + degree-6 Taylor polynomial for positive
+// normal finite u (when HasCorr is true, folds scaled rounding error c).
+template <bool HasCorr>
+STANLI_BLOCK_ALWAYS_INLINE double log_tab_core(double u, double c) noexcept {
+  const uint64_t ix = double_bits(u);
+  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
+  const uint64_t mant = ix & 0x000fffffffffffffULL;
+  const uint64_t idx = (mant >> 45) & 127;
+  const double m = bits_double(mant | 0x3ff0000000000000ULL);
+  const double ci =
+      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
+  const LogTabEntry& e = kLogTab[idx];
+  const double r = (m - ci) * e.inv_c;
+  const double r2 = r * r;
+  const double p = r2 * (madd(r, kLog1pT3, kLog1pT2) +
+                         r2 * (madd(r, kLog1pT5, kLog1pT4) + r2 * kLog1pT6));
+  const double dk = static_cast<double>(k);
+  const double hi = dk * kLn2Hi + e.log_hi;
+  if constexpr (HasCorr) {
+    const double cu =
+        (c * bits_double(static_cast<uint64_t>(1023 - k) << 52)) * e.inv_c;
+    const double lo = dk * kLn2Lo + e.log_lo + cu + r + p;
+    return hi + lo;
+  } else {
+    const double lo = dk * kLn2Lo + e.log_lo + r + p;
+    return hi + lo;
+  }
 }
 
 // Division-free log1p(x) for finite x > -1 (<= 1 ULP):
@@ -678,24 +719,7 @@ STANLI_BLOCK_ALWAYS_INLINE double log1p_scalar(double x) noexcept {
   if (std::fabs(x) < kLog1pTinyMax) return log1p_tiny(x);
   const double u = 1.0 + x;
   const double c = (x > 1.0) ? (1.0 - (u - x)) : (x - (u - 1.0));
-  const uint64_t ix = double_bits(u);
-  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
-  const uint64_t mant = ix & 0x000fffffffffffffULL;
-  const uint64_t idx = (mant >> 45) & 127;
-  const double m = bits_double(mant | 0x3ff0000000000000ULL);
-  const double ci =
-      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
-  const LogTabEntry& e = kLogTab[idx];
-  const double r = (m - ci) * e.inv_c;
-  const double cu =
-      (c * bits_double(static_cast<uint64_t>(1023 - k) << 52)) * e.inv_c;
-  const double r2 = r * r;
-  const double p = r2 * (madd(r, kLog1pT3, kLog1pT2) +
-                         r2 * (madd(r, kLog1pT5, kLog1pT4) + r2 * kLog1pT6));
-  const double dk = static_cast<double>(k);
-  const double hi = dk * kLn2Hi + e.log_hi;
-  const double lo = dk * kLn2Lo + e.log_lo + cu + r + p;
-  return hi + lo;
+  return log_tab_core<true>(u, c);
 }
 
 // Division-free log(x) for positive normal finite x (<= 1 ULP):
@@ -711,22 +735,7 @@ STANLI_BLOCK_ALWAYS_INLINE double log_scalar(double x) noexcept {
     return std::log(x);
   const double t = x - 1.0;
   if (std::fabs(t) < kLog1pTinyMax) return log1p_tiny(t);
-  const uint64_t ix = double_bits(x);
-  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
-  const uint64_t mant = ix & 0x000fffffffffffffULL;
-  const uint64_t idx = (mant >> 45) & 127;
-  const double m = bits_double(mant | 0x3ff0000000000000ULL);
-  const double ci =
-      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
-  const LogTabEntry& e = kLogTab[idx];
-  const double r = (m - ci) * e.inv_c;
-  const double r2 = r * r;
-  const double p = r2 * (madd(r, kLog1pT3, kLog1pT2) +
-                         r2 * (madd(r, kLog1pT5, kLog1pT4) + r2 * kLog1pT6));
-  const double dk = static_cast<double>(k);
-  const double hi = dk * kLn2Hi + e.log_hi;
-  const double lo = dk * kLn2Lo + e.log_lo + r + p;
-  return hi + lo;
+  return log_tab_core<false>(x, 0.0);
 }
 
 using veclift::math_tables::kExpm1E10;
@@ -818,15 +827,8 @@ STANLI_BLOCK_ALWAYS_INLINE Dd log_dd_pow_lane(double x) noexcept {
 // exp(hi + lo) for |hi| <= 700.0 reusing kExpTab[128].
 STANLI_BLOCK_ALWAYS_INLINE double exp_dd_pow_lane(double hi,
                                                   double lo) noexcept {
-  const double z = hi * kExpInvLn2N + kRoundShift;
-  const double kd = z - kRoundShift;
-  const uint64_t ki = double_bits(z) - double_bits(kRoundShift);
-  const double r = ((hi - kd * kExpTabHi) - kd * kExpTabLo) + lo;
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  const double s = bits_double(e.sbits + (ki << 45));
-  const double r2 = r * r;
-  const double p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-                   (r2 * r2) * madd(r, kExpC5, kExpC4);
+  double s, p;
+  exp_tab_parts_dd(hi, lo, s, p);
   return madd(s, p, s);
 }
 
@@ -948,29 +950,14 @@ STANLI_BLOCK_ALWAYS_INLINE double tan_fast_lane(double x,
                                 t.r_hi, t.r_lo, t.p2_abs, t.q});
 }
 
-STANLI_BLOCK_ALWAYS_INLINE double atan_core_lane(double t) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::atan_core(ops, t);
-}
-
 STANLI_BLOCK_ALWAYS_INLINE double atan_lane(double x) noexcept {
   formulas::ScalarOpsBase ops;
   return formulas::atan_full(ops, x);
 }
 
-STANLI_BLOCK_ALWAYS_INLINE double atan_unit_lane(double r) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::atan_unit(ops, r);
-}
-
 STANLI_BLOCK_ALWAYS_INLINE double atan2_fast_lane(double y, double x) noexcept {
   formulas::ScalarOpsBase ops;
   return formulas::atan2_fast(ops, y, x);
-}
-
-STANLI_BLOCK_ALWAYS_INLINE double asin_tail_lane(double s) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::asin_tail(ops, s);
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double asin_fast_lane(double x) noexcept {

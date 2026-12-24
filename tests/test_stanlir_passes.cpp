@@ -10652,8 +10652,16 @@ void test_vectorize_affine_gather_run() {
 }
 
 void test_vectorize_sliding_sum() {
-  expect_true("OP_SLIDING_SUM is kBackwardValueFree",
-              has_op_trait(OP_SLIDING_SUM, op_trait::kBackwardValueFree));
+  {
+    KernelSite s;
+    expect_true(
+        "OP_SLIDING_SUM binds",
+        bind_kernel_site(OP_SLIDING_SUM, 0, {16}, 16, {4}, nullptr, &s));
+    expect_true("OP_SLIDING_SUM primal_reads is none",
+                s.primal_reads != nullptr &&
+                    s.primal_reads(0, 1, 1).input_mask == 0 &&
+                    s.primal_reads(0, 1, 1).output_mask == 0);
+  }
   // Test both Reduce(Sum) (W=11 <= kPlainSumMax) and OP_SUM_VEC (W=40 > 32),
   // in both Default (exact) and Fast (O(N) sliding window) modes.
   for (int W : {11, 40}) {

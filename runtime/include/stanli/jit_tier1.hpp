@@ -156,22 +156,6 @@ inline bool has_block_erfc_slope() noexcept {
   const Kernels* k = dispatch();
   return k != nullptr && k->block_erfc_slope != nullptr;
 }
-inline bool has_block_erf() noexcept {
-  const Kernels* k = dispatch();
-  return k != nullptr && k->block_erf != nullptr;
-}
-inline bool has_block_erf_slope() noexcept {
-  const Kernels* k = dispatch();
-  return k != nullptr && k->block_erf_slope != nullptr;
-}
-inline bool has_block_digamma() noexcept {
-  const Kernels* k = dispatch();
-  return k != nullptr && k->block_digamma != nullptr;
-}
-inline bool has_block_lbeta() noexcept {
-  const Kernels* k = dispatch();
-  return k != nullptr && k->block_lbeta != nullptr;
-}
 inline int target_lanes() noexcept { return detail::target_lanes_impl(); }
 inline bool target_has_fma() noexcept { return detail::target_has_fma_impl(); }
 
@@ -183,10 +167,6 @@ inline constexpr bool available() noexcept { return false; }
 inline constexpr bool dispatch_active() noexcept { return false; }
 inline constexpr bool has_block_erfc() noexcept { return false; }
 inline constexpr bool has_block_erfc_slope() noexcept { return false; }
-inline constexpr bool has_block_erf() noexcept { return false; }
-inline constexpr bool has_block_erf_slope() noexcept { return false; }
-inline constexpr bool has_block_digamma() noexcept { return false; }
-inline constexpr bool has_block_lbeta() noexcept { return false; }
 inline constexpr int target_lanes() noexcept { return 0; }
 inline constexpr bool target_has_fma() noexcept { return false; }
 

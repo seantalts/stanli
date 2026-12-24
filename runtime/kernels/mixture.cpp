@@ -458,7 +458,8 @@ BackwardPrimalReads special_binary_primal_reads(uint8_t variant,
 void register_mixture_kernels() {
   register_kernel(OP_SPECIAL_ELEMENTWISE,
                   Kernel{special_ew_fwd, special_ew_bwd, nullptr});
-  register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch});
+  register_kernel(OP_LOG_SUM_EXP, Kernel{lse_fwd, lse_bwd, lse_scratch, nullptr,
+                                         backward_reads_none});
   Kernel reduce_rows{reduce_rows_fwd, reduce_rows_bwd, nullptr, nullptr,
                      reduce_rows_primal_reads};
   reduce_rows.row_cost = reduce_rows_cost;

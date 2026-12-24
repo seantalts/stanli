@@ -13,6 +13,10 @@
 #include <stanli/jit_tier1.hpp>
 #include <stanli/stanlir.hpp>
 
+#include <stan/math/prim/fun/inv_logit.hpp>
+#include <stan/math/prim/fun/lgamma.hpp>
+#include <stan/math/prim/fun/log1p_exp.hpp>
+
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
