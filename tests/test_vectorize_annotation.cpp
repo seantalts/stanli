@@ -858,6 +858,65 @@ model { y ~ si(mu); }
   const Run rsi = run("shared_if", shared_if, R"({"N": 1, "y": [2]})", {0.1});
   near("shared if: lp", rsi.lp, 122.96, 1e-12);
   near("shared if: grad", rsi.grad[0], 133.2, 1e-12);
+  // A loop accumulator update `next = a + delta` whose result `next` is also
+  // consumed by square(next) (or a pinned op) must not mutate an inner loop.
+  const std::string shared_for = R"(
+functions {
+  @vectorize
+  real nf_lpdf(real y, real mu) {
+    real a = 0;
+    real b = 0;
+    for (i in 1:2) {
+      real d = 0;
+      for (k in 1:2) d += mu + y;
+      a += d;
+      b += square(a);
+    }
+    return a + b;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ nf(mu); }
+)";
+  const Run rnf = run("shared_for", shared_for, R"({"N": 1, "y": [2]})", {1.0});
+  same("shared for: lp", rnf.lp, 192.0);
+  same("shared for: grad", rnf.grad[0], 124.0);
+  // Same nested loop where `next` is shared with a pinned check instead.
+  const std::string shared_for_pinned = R"(
+functions {
+  @vectorize
+  real nfp_lpdf(real y, real mu) {
+    real a = 0;
+    for (i in 1:2) {
+      real d = 0;
+      for (k in 1:2) d += mu + y;
+      a += d;
+      if (a < 0) reject("negative a");
+    }
+    return a;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+)";
+  const std::string nfp_full =
+      shared_for_pinned + "model { target += nfp_lpdf(y | mu); }\n";
+  const std::string nfp_tilde = shared_for_pinned + "model { y ~ nfp(mu); }\n";
+  const Run rnfp_f =
+      run("shared_for_pinned_full", nfp_full, R"({"N": 1, "y": [2]})", {1.0});
+  const Run rnfp_t =
+      run("shared_for_pinned_tilde", nfp_tilde, R"({"N": 1, "y": [2]})", {1.0});
+  same("shared for pinned: lp", rnfp_t.lp, rnfp_f.lp);
+  same("shared for pinned: grad", rnfp_t.grad[0], rnfp_f.grad[0]);
+  bool rejected = false;
+  try {
+    (void)run("shared_for_pinned_reject", nfp_tilde, R"({"N": 1, "y": [-5]})",
+              {1.0});
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  expect_true("shared for pinned: rejects negative a", rejected);
 }
 
 // @vectorize composes with @grad and @vjp: the gradient comes from their

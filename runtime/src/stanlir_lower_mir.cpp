@@ -7913,8 +7913,12 @@ ValueId prune_additive_terms(
             delta = n0;
           if (delta.valid()) {
             handled = true;
+            // `next` must also be single-use: otherwise mutating `delta` in
+            // place would corrupt other consumers of `next` (e.g. square(next)
+            // or a pinned check inside the loop body).
             const ValueId p_init = prune(init, cur_mutate);
-            const ValueId p_delta = prune(delta, cur_mutate);
+            const ValueId p_delta =
+                prune(delta, cur_mutate && use_count[next.v] <= 1);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
