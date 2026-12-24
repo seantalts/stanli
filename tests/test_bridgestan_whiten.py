@@ -122,9 +122,10 @@ def inner_row(model, z, width):
     return names, out[:width]
 
 
-def check_bitwise(label, whitened, points):
+def check_bitwise(label, whitened, points, *, data=None):
     lib = bind()
-    m = construct(lib, whitened.bridgestan_data(name="whitened"))
+    bs_kw = {} if data is None else {"data": data}
+    m = construct(lib, whitened.bridgestan_data(name="whitened", **bs_kw))
     try:
         n = whitened.n_unconstrained
         assert lib.bs_param_unc_num(m) == n
@@ -170,11 +171,13 @@ def test_es_whitened_bitwise():
 
 
 def test_radon_whitened_bitwise():
+    from test_whiten import radon_data
     fx = Fixture(radon_model(), 5)
-    check_bitwise("radon", fx.model, fx.points(4))
+    check_bitwise("radon", fx.model, fx.points(4), data=radon_data())
 
 
 def test_lowrank_whitened_bitwise():
+    from test_whiten import radon_data
     inner = radon_model()
     rng = np.random.RandomState(9)
     n = inner.n_unconstrained
@@ -183,16 +186,17 @@ def test_lowrank_whitened_bitwise():
     L = scipy.sparse.csc_matrix(random_factor(n, rng))
     whitened = inner.whiten(q_hat, perm, L, lowrank=lowrank_for(n, rng))
     check_bitwise("radon lowrank", whitened,
-                  [0.4 * rng.randn(n) for _ in range(4)])
+                  [0.4 * rng.randn(n) for _ in range(4)], data=radon_data())
 
 
 def test_laplace_whitened_bitwise():
+    from test_whiten import radon_data
     inner = radon_model()
     whitened, _ = stanli.laplace_whiten(inner, latent=["alpha_raw"], seed=1)
     rng = np.random.RandomState(2)
     check_bitwise("radon laplace", whitened,
                   [0.5 * rng.randn(whitened.n_unconstrained)
-                   for _ in range(3)])
+                   for _ in range(3)], data=radon_data())
 
 
 def test_plain_model_has_no_whiten_block():
@@ -264,12 +268,14 @@ def test_sampling_through_bridgestan_matches_in_process():
     except ImportError:
         print("skip: bridgestan not installed, sampling not compared")
         return
+    from test_whiten import radon_data
+    data = radon_data()
     inner = radon_model()
     whitened, _ = stanli.laplace_whiten(inner, latent=["alpha_raw"], seed=1)
-    model = whitened.bridgestan_model(name="radon_whitened")
+    model = whitened.bridgestan_model(name="radon_whitened", data=data)
     assert model.param_unc_num() == whitened.n_unconstrained
     lib = bind()
-    m = construct(lib, whitened.bridgestan_data())
+    m = construct(lib, whitened.bridgestan_data(data=data))
     try:
         draws, accept = hmc_draws(lib, m, whitened.n_unconstrained, 3000,
                                   np.random.RandomState(4), 0.35, 8)

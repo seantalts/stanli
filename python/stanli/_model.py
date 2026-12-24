@@ -71,6 +71,7 @@ from ._variables import _variable_columns, _variables_from_shapes
 
 _byref = ctypes.byref
 _c_double_from_buffer = ctypes.c_double.from_buffer
+_getpid = os.getpid
 
 _PathfinderInitOpts = _abi.stanli_pathfinder_init_opts
 _PATHFINDER_INIT_INT_KEYS = (
@@ -182,7 +183,7 @@ def _inv_metric_buffer(inv_metric, metric, chains, n):
 # comes from the fit and is derived into _CONTINUE_FIXED from Model.sample.
 _CONTINUE_ALLOWED = frozenset({
     "self", "samples", "refresh", "show_messages",
-    "parallel_chains", "threads_per_chain", "continue_from",
+    "parallel_chains", "continue_from",
 })
 
 
@@ -213,8 +214,8 @@ def _continue_settings(fit, given):
     if passed:
         raise ValueError(
             "continue_from continues the fit's chains with the fit's "
-            "settings, so only samples, refresh, show_messages, "
-            "parallel_chains and threads_per_chain can be given; got " + ", ".join(passed))
+            "settings, so only samples, refresh, show_messages and "
+            "parallel_chains can be given; got " + ", ".join(passed))
     records = getattr(fit, "_resume", None)
     if not records or len(records) != fit.n_chains:
         raise ValueError(
@@ -224,143 +225,39 @@ def _continue_settings(fit, given):
     return records
 
 
-class _ModelLock:
-    """A Model's reentrant lock, which counts how deeply it is held.
-
-    Only the thread that holds the lock changes the count, so after a fork
-    the child can tell that some thread, possibly the one that forked, was
-    inside a call on the model. The lock alone cannot show that, because
-    the forking thread still owns it in the child and can take it again.
-    """
-
-    __slots__ = ("_rlock", "depth")
-
-    def __init__(self):
-        self._rlock = threading.RLock()
-        self.depth = 0
-
-    def __enter__(self):
-        self._rlock.acquire()
-        self.depth += 1
-        return self
-
-    def __exit__(self, *_exc):
-        self.depth -= 1
-        self._rlock.release()
-        return False
-
-
-# Every live Model, so that the child of a fork can reset their locks. A
-# fork copies only the thread that called it, so a lock that another thread
-# held stays held forever in the child, and the native state that the
-# thread was changing may be half changed. A WeakSet needs its members to be
-# hashable and weakly referenceable, so Model must keep the default
-# __hash__ (no __eq__ without one) and must not use __slots__ without
-# __weakref__.
-_MODELS = weakref.WeakSet()
-_MODELS_LOCK = threading.RLock()
-# The process whose Models are known to be reset. The after_in_child hook
-# below resets them right after a fork. Some code runs in the child before
-# that hook, such as an after_in_child hook that was registered before this
-# module was imported, and a fork made directly from C runs no hooks at all.
-# The package then sees a pid that differs from this one and resets the
-# Models before it uses any of them.
-_LAST_PID = os.getpid()
-# One lock per process for that reset. Any lock that existed before the
-# fork may be held by a thread that the child does not have, so the child
-# makes a new one under its own pid.
-_RESET_LOCKS = {}
-
-_FORK_ERROR = ("this stanli Model was in use when the process forked, so "
-               "its native state may be inconsistent in the child process; "
-               "build a new Model in the child")
-
-
-def _reset_after_fork():
-    """Reset every Model once in a process that a fork created."""
-    global _LAST_PID, _MODELS_LOCK
-    pid = os.getpid()
-    if pid == _LAST_PID:
-        return
-    with _RESET_LOCKS.setdefault(pid, threading.RLock()):
-        if pid == _LAST_PID:
-            return
-        # A new lock, never the old one: the old one may be held by a
-        # thread that the child does not have.
-        _MODELS_LOCK = threading.RLock()
-        # _after_fork_in_child catches its own errors, so one Model cannot
-        # stop the others from being reset. CPython would only report an
-        # exception from a fork hook as ignored and run the next hook.
-        for model in list(_MODELS):
-            model._after_fork_in_child()
-        _LAST_PID = pid
-        for old in [key for key in _RESET_LOCKS if key != pid]:
-            _RESET_LOCKS.pop(old, None)
-
-
-def _register_model(model):
-    # Reset first, so that a Model built in the child of a fork does not
-    # hide the fork from the Models that were inherited.
-    _reset_after_fork()
-    model._lock = _ModelLock()
-    model._in_native_call = False
-    with _MODELS_LOCK:
-        _MODELS.add(model)
-
-
-def _before_fork():
-    # Only the registry lock: taking a Model's lock here would make fork()
-    # wait for any run that another thread has in progress. A process that
-    # is itself an unreset child resets first, so that it never waits for
-    # a registry lock that a lost thread holds.
-    _reset_after_fork()
-    _MODELS_LOCK.acquire()
-
-
-def _after_fork_in_parent():
-    _MODELS_LOCK.release()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(before=_before_fork,
-                        after_in_parent=_after_fork_in_parent,
-                        after_in_child=_reset_after_fork)
-
-
-def _check_not_forked(model):
-    # The pid test is inline because every native call runs this check.
-    if os.getpid() != _LAST_PID:
-        _reset_after_fork()
-    if model._fork_error is not None:
-        raise RuntimeError(model._fork_error)
-
+_FORK_ERROR = (
+    "this stanli Model was created in a different process before fork(); "
+    "build a new Model in the child process")
 
 _REENTERED = "Model cannot be re-entered while a native call is active"
 
 
+def _check_owner_pid(model):
+    if model._pid != _getpid():
+        raise RuntimeError(_FORK_ERROR)
+
+
 def _check_usable(model):
-    # Run with the Model's lock held. The pid was checked before taking it;
-    # a fork while this thread waited for the lock marks the Model in the
-    # child.
-    if model._fork_error is not None:
-        raise RuntimeError(model._fork_error)
-    if getattr(model, "_in_native_call", False):
+    if model._pid != _getpid():
+        raise RuntimeError(_FORK_ERROR)
+    if model._in_native_call:
         raise RuntimeError(_REENTERED)
 
 
 def _one_call_at_a_time(method):
     """Hold the Model's lock for the call, as Model._session does.
 
-    The C API allows one evaluating call per handle at a time, and a run
-    can rebuild the model and free the old handle. This is the same
-    protocol as Model._session, written out because log_prob_grad pays for
-    it on every gradient.
+    The C API allows one evaluating call per handle at a time. This is the
+    same protocol as Model._session, written out because log_prob_grad pays
+    for it on every gradient.
     """
     @functools.wraps(method)
     def call(self, *args, **kwargs):
-        _check_not_forked(self)
+        if self._pid != _getpid():
+            raise RuntimeError(_FORK_ERROR)
         with self._lock:
-            _check_usable(self)
+            if self._in_native_call:
+                raise RuntimeError(_REENTERED)
             return method(self, *args, **kwargs)
     return call
 
@@ -424,6 +321,58 @@ def _native_threads_per_chain(value):
     return 0 if value == "auto" else value
 
 
+_UNSET = object()
+
+
+def _resolve_model_data(data):
+    """Return ``(data_json, data_path, data_empty)`` for ``Model.__init__``.
+
+    File paths are resolved and stored as a lightweight ``Path`` so
+    ``bridgestan_data()`` can re-read them without keeping the JSON pinned.
+    """
+    if data is None:
+        return "{}", None, True
+    if isinstance(data, pathlib.Path):
+        path = data.resolve()
+        return path.read_text(), path, False
+    if isinstance(data, str) and not data.lstrip().startswith("{"):
+        path = pathlib.Path(data).resolve()
+        return path.read_text(), path, False
+    data_json = _data_to_json(data)
+    return data_json, None, data_json == "{}"
+
+
+def _construct_handle(mir, data_json, seed, threads_per_chain, *,
+                      allow_interpreter, parallel_write_array, parallel_blas,
+                      show_messages=True, owner=None):
+    """Build a native model handle from portable MIR and JSON data text."""
+    err = ctypes.create_string_buffer(8192)
+    opts = _ModelOpts()
+    _lib.stanli_model_opts_init(ctypes.byref(opts))
+    opts.seed = seed
+    opts.threads_per_chain = _native_threads_per_chain(threads_per_chain)
+    opts.allow_interpreter = int(allow_interpreter)
+    opts.parallel_write_array = parallel_write_array
+    opts.parallel_blas = int(parallel_blas)
+    pid = _getpid()
+    guard = owner._native_call() if owner is not None else contextlib.nullcontext()
+    m = None
+    try:
+        with guard, _native_output(show_messages):
+            m = _lib.stanli_model_new_with_opts(
+                mir.encode(), data_json.encode(), ctypes.byref(opts),
+                err, len(err))
+    except BaseException:
+        # In the child of a fork made during the build, m may be half
+        # built, so the child leaks it rather than free it.
+        if m and _getpid() == pid and (owner is None or owner._pid == pid):
+            _lib.stanli_model_free(m)
+        raise
+    if not m:
+        raise RuntimeError(err.value.decode())
+    return m
+
+
 class Model:
     """A compiled (model, data) pair.
 
@@ -433,13 +382,21 @@ class Model:
 
     ``seed`` is the model-construction seed: RNG calls in transformed data
     draw from it once, here, the way CmdStan's generated constructor does,
-    so the same seed reproduces the same transformed data. ``sample`` and
-    ``optimize`` forward their own seed here when transformed data drew
-    from it, rebuilding the model for that run, so one seed governs a whole
-    run as it does in CmdStan. The rebuild replaces this object's model:
-    afterwards ``log_prob_grad``, ``n_unconstrained`` and
-    ``constrained_names`` all describe the model as built under the run
-    seed.
+    so the same seed reproduces the same transformed data. A ``Model`` and
+    its native handle are immutable after construction. When transformed
+    data draws from the RNG and an inference call (``sample``, ``optimize``,
+    ``fixed_param``, ``laplace``, ``pathfinder``, ``variational``, or
+    ``laplace_whiten``) passes a different ``seed``, that call runs on an
+    ephemeral handle built for the run seed and leaves this object
+    unchanged. Re-seeding a whitened model whose transformed data uses an
+    RNG raises ``ValueError``, because its whitening factor was fit to the
+    original transformed data.
+
+    When transformed data does not use an RNG, serialized in-memory ``data``
+    JSON is dropped after construction so large datasets are not pinned in
+    Python memory. ``bridgestan_data()`` still works without arguments when
+    ``data`` was ``None`` or a file path; for an in-memory dict or JSON
+    string on a non-RNG model, pass ``data=...`` to ``bridgestan_data()``.
 
     ``threads_per_chain`` is the number of threads each chain can use for
     eligible ``reduce_sum`` calls. The model is compiled for this count, and
@@ -492,79 +449,154 @@ class Model:
     is garbage collected, and ``with Model(...) as m:`` closes it at the
     end of the block. A closed Model's native calls raise ``RuntimeError``.
 
-    If the process forks while a thread is in a call on a Model, such as
-    ``sample``, the child process inherits that Model marked unusable:
-    native calls on it in the child raise ``RuntimeError``, ``close`` does
-    nothing, and the child never frees its native model. Build a new Model
-    in the child. A child that forks from inside a callback of a run, such
-    as progress output during ``sample``, cannot return into that run, so
-    it must leave with ``os._exit()`` or replace itself with ``exec()``.
-    The child does not mark a Model that no thread was using at the fork.
-    On Linux such a Model keeps working in the child. Other platforms do
-    not promise that native code works in the child of a fork (macOS
-    system libraries, for example, do not), so there build Models only
-    after ``exec()``, such as with the "spawn" start method of
-    ``multiprocessing``.
-
-    The child resets only this package's own locks: each Model's lock and
-    the module's registry of Models. The native runtime also has locks
-    that the whole process shares, such as the one that lets only one
-    thread at a time compile Stan source and the one around native
-    diagnostic output, and a fork does not reset them. If another thread
-    held one of them at the fork, a call in the child that needs the same
-    lock can wait forever.
+    Handles are bound to the process that created them. After ``os.fork()``,
+    native calls on an inherited ``Model`` in the child process raise
+    ``RuntimeError``, while ``close()`` and garbage collection return without
+    freeing the parent's native handle. Build a fresh ``Model`` in the child
+    (for example from a fork-safe ``stan_to_mir()`` string), or use the
+    ``"spawn"`` start method of ``multiprocessing``. A child that forks from
+    inside a callback of a run, such as progress output during ``sample``,
+    cannot return into that run, so it must leave with ``os._exit()`` or
+    replace itself with ``exec()``.
     """
-
-    # Set in the child of a fork that happened during a call on this Model.
-    _fork_error = None
 
     def __init__(self, stan_file=None, data=None, stan_code=None, mir=None,
                  seed=None, threads_per_chain=1, include_paths=None,
                  allow_interpreter=True,
                  parallel_blas=False, _parallel_write_array="auto"):
-        _register_model(self)
         threads_per_chain = _threads_per_chain(threads_per_chain)
         if _parallel_write_array not in _PARALLEL_WRITE_ARRAY:
             raise ValueError("_parallel_write_array must be one of "
                              + ", ".join(_PARALLEL_WRITE_ARRAY))
-        self._parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
+        parallel_write_array = _PARALLEL_WRITE_ARRAY[_parallel_write_array]
         seed = _resolve_seed(seed)
         if not isinstance(allow_interpreter, bool):
             raise TypeError("allow_interpreter must be True or False")
-        self._allow_interpreter = allow_interpreter
         if not isinstance(parallel_blas, bool):
             raise TypeError("parallel_blas must be True or False")
-        self._parallel_blas = parallel_blas
-        self._label = None
+        label = None
         compiler_messages = []
         if mir is None:
-            self._label = _source_label(stan_file, stan_code)
+            label = _source_label(stan_file, stan_code)
             stan_code, paths = _read_stan_source(stan_file, stan_code, include_paths)
             mir, compiler_messages = _compile_stan(
-                stan_code, paths, self._label, model_only=True,
+                stan_code, paths, label, model_only=True,
                 emit_warnings=False)
-        self._source = (mir, _data_to_json(data))
-        self._has_messages = _mir_has_messages(mir)
-        self._whitening = None
-        self._m = None
-        self._err_buf = ctypes.create_string_buffer(4096)
-        self._lp_buf = ctypes.c_double()
-        self._lp_ptr = _byref(self._lp_buf)
-        self._guard = _NativeCallGuard(self)
-        self._guard_output = _native_output()
-        # Held so that a fork during construction leaves this Model unusable
-        # in the child rather than half built.
+        data_json, data_path, data_empty = _resolve_model_data(data)
+        has_messages = _mir_has_messages(mir)
+        # Register before constructing so a fork during construction marks
+        # this object unusable in the child rather than half built.
+        self._init_shell(
+            allow_interpreter=allow_interpreter,
+            parallel_write_array=parallel_write_array,
+            parallel_blas=parallel_blas,
+            label=label,
+            mir=mir,
+            has_messages=has_messages,
+            data_path=data_path,
+            data_empty=data_empty,
+            whitening=None,
+            seed=seed,
+            threads_per_chain=threads_per_chain,
+        )
         with self._lock:
-            self._adopt(self._construct(seed, threads_per_chain), seed,
-                        threads_per_chain)
-            # Read under the lock, so that no other thread can close the
-            # Model between reading the handle and using it.
-            note = _lib.stanli_warnings(self._handle)
+            m = _construct_handle(
+                mir, data_json, seed, threads_per_chain,
+                allow_interpreter=allow_interpreter,
+                parallel_write_array=parallel_write_array,
+                parallel_blas=parallel_blas,
+                owner=self,
+            )
+            try:
+                self._attach_handle(m, data_json=data_json)
+                # Read under the lock, so that no other thread can close the
+                # Model between reading the handle and using it.
+                note = _lib.stanli_warnings(self._handle)
+            except BaseException:
+                self._m = None
+                if self._pid == _getpid():
+                    _lib.stanli_model_free(m)
+                raise
         # Compiler warnings wait for construction, so that a construction
         # error is not hidden when warnings are turned into errors.
         _warn_compiler_messages(compiler_messages)
         if note:
             warnings.warn(note.decode(), RuntimeWarning, stacklevel=2)
+
+    def _init_shell(self, *, allow_interpreter, parallel_write_array,
+                    parallel_blas, label, mir, has_messages, data_path,
+                    data_empty, whitening, seed, threads_per_chain):
+        self._pid = _getpid()
+        self._lock = threading.RLock()
+        self._in_native_call = False
+        self._allow_interpreter = allow_interpreter
+        self._parallel_write_array = parallel_write_array
+        self._parallel_blas = parallel_blas
+        self._label = label
+        self._mir = mir
+        self._has_messages = has_messages
+        self._data_json = None
+        self._data_path = data_path
+        self._data_empty = data_empty
+        self._has_td_rng = False
+        self._whitening = whitening
+        self._seed = seed
+        self._threads_per_chain = threads_per_chain
+        self._m = None
+        self._output_columns = None
+        self._err_buf = ctypes.create_string_buffer(4096)
+        self._lp_buf = ctypes.c_double()
+        self._lp_ptr = _byref(self._lp_buf)
+        self._guard = _NativeCallGuard(self)
+        self._guard_output = _native_output()
+
+    def _attach_handle(self, m, *, data_json=None, has_td_rng=None):
+        """Attach an immutable native handle and derive all cached metadata."""
+        if self._in_native_call:
+            raise RuntimeError(_REENTERED)
+        _check_owner_pid(self)
+        self._m = m
+        try:
+            self._has_td_rng = (bool(_lib.stanli_transformed_data_rng(m))
+                                if has_td_rng is None else bool(has_td_rng))
+            # Drop serialized data JSON when transformed data does not use an
+            # RNG so large datasets are not pinned for the life of the Model.
+            self._data_json = data_json if self._has_td_rng else None
+            self.n_unconstrained = _lib.stanli_n_unconstrained(m)
+            self.constrained_names = _variable_columns(
+                self._column_shapes(_CONSTRAINED_COLUMNS))
+        except BaseException:
+            self._m = None
+            raise
+
+    @classmethod
+    def _from_handle(cls, m, *, allow_interpreter, parallel_write_array,
+                     parallel_blas, label, mir, has_messages, data_json=None,
+                     data_path=None, data_empty=False, whitening=None, seed,
+                     threads_per_chain, has_td_rng=None):
+        """Construct a Model around an already-built native handle.
+
+        Shared by ``whiten()`` and ephemeral run-scoped handles so every Model
+        attribute is initialized in one place. Caller frees ``m`` if this
+        raises (when still in the owning process).
+        """
+        out = cls.__new__(cls)
+        out._init_shell(
+            allow_interpreter=allow_interpreter,
+            parallel_write_array=parallel_write_array,
+            parallel_blas=parallel_blas,
+            label=label,
+            mir=mir,
+            has_messages=has_messages,
+            data_path=data_path,
+            data_empty=data_empty,
+            whitening=whitening,
+            seed=seed,
+            threads_per_chain=threads_per_chain,
+        )
+        with out._lock:
+            out._attach_handle(m, data_json=data_json, has_td_rng=has_td_rng)
+        return out
 
     def _native_call(self):
         return _NativeCallGuard(self)
@@ -572,9 +604,9 @@ class Model:
     @contextlib.contextmanager
     def _session(self):
         """Hold this Model for a sequence of calls, as a decorated method
-        does: the fork check comes before the lock, because after a fork
-        the old lock may be held by a thread the child does not have."""
-        _check_not_forked(self)
+        does: check the owning process before taking the lock, because after
+        a fork the old lock may be held by a thread the child does not have."""
+        _check_owner_pid(self)
         with self._lock:
             _check_usable(self)
             yield
@@ -639,10 +671,9 @@ class Model:
                     f"unconstrained scale, got {arr.shape}")
         return arr, (_dptr(arr) if n > 0 else None)
 
-    def _prepare_service(self, opts, seed, *, inits=None, chains=None,
-                         name="init", field="init", show_messages=True):
-        """Prepare the handle, bind optional inits, and return schema."""
-        self._prepare_run(seed, show_messages=show_messages)
+    def _prepare_service(self, opts, *, inits=None, chains=None,
+                         name="init", field="init"):
+        """Bind optional inits and return output schema for this Model."""
         init_arr, init_ptr = self._prepare_inits(inits, chains, name=name)
         if init_ptr is not None:
             setattr(opts, field, init_ptr)
@@ -663,70 +694,10 @@ class Model:
             raise RuntimeError(f"{label} failed: {err.value.decode()}")
         return elapsed
 
-    def _adopt(self, m, seed, threads_per_chain):
-        if getattr(self, "_in_native_call", False):
-            raise RuntimeError(_REENTERED)
-        # If the process forked while m was being built, m may be half
-        # built, and the child neither keeps nor frees it.
-        _check_not_forked(self)
-        # Everything this object caches about its model is derived from the
-        # handle, so a rebuild under another seed must refresh all of it:
-        # transformed data can size a parameter (`int k = poisson_rng(3);`
-        # then `vector[k] mu;`), which changes the free vector length and
-        # the column names along with the draws. The output columns are read
-        # from the handle on first use. Clear them before the handle
-        # changes, so that an interrupt while the metadata below is read
-        # cannot leave columns from the old handle cached for the new one.
-        self._output_columns = None
-        if self._m:
-            _lib.stanli_model_free(self._m)
-        self._m, self._seed = m, seed
-        self._threads_per_chain = threads_per_chain
-        self.n_unconstrained = _lib.stanli_n_unconstrained(m)
-        self.constrained_names = _variable_columns(
-            self._column_shapes(_CONSTRAINED_COLUMNS))
-
-    def _construct(self, seed, threads_per_chain, *, show_messages=True):
-        mir, data_json = self._source
-        err = ctypes.create_string_buffer(8192)
-        opts = _ModelOpts()
-        _lib.stanli_model_opts_init(ctypes.byref(opts))
-        opts.seed = seed
-        opts.threads_per_chain = _native_threads_per_chain(threads_per_chain)
-        opts.allow_interpreter = int(self._allow_interpreter)
-        opts.parallel_write_array = self._parallel_write_array
-        opts.parallel_blas = int(self._parallel_blas)
-        m = None
-        try:
-            with self._native_call(), _native_output(show_messages):
-                m = _lib.stanli_model_new_with_opts(
-                    mir.encode(), data_json.encode(), ctypes.byref(opts),
-                    err, len(err))
-        except BaseException:
-            # In the child of a fork made during the build, m may be half
-            # built, so the child leaks it rather than free it.
-            _reset_after_fork()
-            if m and self._fork_error is None:
-                _lib.stanli_model_free(m)
-            raise
-        if not m:
-            raise RuntimeError(err.value.decode())
-        if self._whitening is not None:
-            # A sys.stdout that forks while the build flushes its messages
-            # brings this thread into the child, so check before more
-            # native work. The child leaks m rather than free it.
-            _check_not_forked(self)
-            try:
-                whitened = self._apply_whitening(m)
-            finally:
-                _reset_after_fork()
-                if self._fork_error is None:
-                    _lib.stanli_model_free(m)
-            m = whitened
-        return m
-
-    def _apply_whitening(self, inner):
-        q_hat, perm, col_ptr, row_idx, values, lowrank = self._whitening
+    def _apply_whitening(self, inner, whitening=None):
+        if whitening is None:
+            whitening = self._whitening
+        q_hat, perm, col_ptr, row_idx, values, lowrank = whitening
         err = ctypes.create_string_buffer(4096)
         if lowrank is None:
             c = b = w = None
@@ -749,7 +720,7 @@ class Model:
         return m
 
     @_one_call_at_a_time
-    def bridgestan_data(self, name=None):
+    def bridgestan_data(self, name=None, data=_UNSET):
         """The data argument that makes the runtime serve this model to BridgeStan.
 
         Like the module-level ``bridgestan_data``, for the program and data
@@ -760,22 +731,42 @@ class Model:
         density, gradient and constrain/unconstrain maps as this object.
         Unconstrained parameter names are ``z.1``, ``z.2``, ... for a
         whitened model.
+
+        Models whose transformed data does not use an RNG drop in-memory
+        ``data`` JSON after construction so large datasets are not pinned in
+        Python memory. When ``data`` is omitted on such a model, a stored
+        file path is re-read or empty data (``"{}"``) is used; if the model
+        was constructed from an in-memory dict or JSON string, pass
+        ``data=...`` explicitly.
         """
-        mir, data_json = self._source
+        handle = self._handle
+        if data is not _UNSET:
+            data_json = _data_to_json(data)
+        elif self._data_json is not None:
+            data_json = self._data_json
+        elif self._data_path is not None:
+            data_json = self._data_path.read_text()
+        elif self._data_empty:
+            data_json = "{}"
+        else:
+            raise ValueError(
+                "this Model did not retain its in-memory data JSON; pass "
+                "data=... to bridgestan_data(data=...), construct Model from "
+                "a data file path, or call stanli.bridgestan_data(...)")
         if name is None:
             name = (pathlib.Path(self._label).stem if self._label
                     else "stanli_model")
         return _call_bridgestan_data(
-            self._handle, data_json, mir, name,
+            handle, data_json, self._mir, name,
             is_whitened=self._whitening is not None)
 
-    def bridgestan_model(self, name=None, **kw):
-        """A ``bridgestan.StanModel`` over ``bridgestan_data(name)``."""
+    def bridgestan_model(self, name=None, data=_UNSET, **kw):
+        """A ``bridgestan.StanModel`` over ``bridgestan_data(name, data=data)``."""
         import bridgestan
 
         kw.setdefault("warn", False)
-        return bridgestan.StanModel(runtime_path(), self.bridgestan_data(name),
-                                    **kw)
+        return bridgestan.StanModel(
+            runtime_path(), self.bridgestan_data(name, data=data), **kw)
 
     @_one_call_at_a_time
     def whiten(self, q_hat, perm, L, lowrank=None):
@@ -844,77 +835,49 @@ class Model:
                 raise ValueError(f"lowrank must be (c, B, W) with c of "
                                  f"shape ({n},) and B, W of shape ({n}, k)")
             lowrank = (c.copy(), B.copy(), W.copy())
-        out = Model.__new__(Model)
-        _register_model(out)
-        out._allow_interpreter = self._allow_interpreter
-        out._parallel_write_array = self._parallel_write_array
-        out._parallel_blas = self._parallel_blas
-        out._label = self._label
-        out._source = self._source
-        out._has_messages = self._has_messages
-        out._whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
-                          row_idx.copy(), values.copy(), lowrank)
-        out._m = None
-        out._err_buf = ctypes.create_string_buffer(4096)
-        out._lp_buf = ctypes.c_double()
-        out._lp_ptr = _byref(out._lp_buf)
-        out._guard = _NativeCallGuard(out)
-        out._guard_output = _native_output()
-        # Held, as in __init__, so that a fork during the build leaves the
-        # new Model unusable in the child rather than half built.
-        with out._lock:
-            # The callback records the new handle as soon as it exists, so
-            # that an error raised when the call ends (Ctrl-C, a callback
-            # error, a failed flush) or by _adopt cannot leak it.
-            built = []
+        whitening = (q_hat.copy(), perm.copy(), col_ptr.copy(),
+                     row_idx.copy(), values.copy(), lowrank)
+        # The callback records the new handle as soon as it exists, so
+        # that an error raised when the call ends (Ctrl-C, a callback
+        # error, a failed flush) or by _from_handle cannot leak it.
+        built = []
 
-            def build(m, _run):
-                built.append(out._apply_whitening(m))
-                return built[0]
+        def build(m, _run):
+            built.append(self._apply_whitening(m, whitening))
+            return built[0]
 
-            try:
-                self._run_native(build)
-                out._adopt(built[0], self._seed, self._threads_per_chain)
-            except BaseException:
-                # In the child of a fork made during the build, the handle
-                # may be half built, so the child leaks it rather than free
-                # it.
-                _reset_after_fork()
-                if (built and out._m is not built[0]
-                        and out._fork_error is None
-                        and self._fork_error is None):
-                    _lib.stanli_model_free(built[0])
-                raise
-        return out
-
-    def _after_fork_in_child(self):
-        # Runs once in the child of a fork, where only the forking thread
-        # is alive. A thread that was inside a call on this Model, the
-        # forking thread included, may have left the native model half
-        # changed, so the child marks the Model unusable and never frees
-        # its handle. The child always gets a fresh lock. A call that the
-        # forking thread was making still unwinds, because its with
-        # statement releases the old lock object that it holds.
+        out = None
         try:
-            lock = self._lock
-            in_use = lock.depth > 0 or self._in_native_call
-            if not in_use:
-                # A thread may hold the lock without the count, for
-                # example one that took lock._rlock directly.
-                if lock._rlock.acquire(blocking=False):
-                    lock._rlock.release()
-                else:
-                    in_use = True
-        except Exception:  # noqa: BLE001 - unknown state counts as in use
-            in_use = True
-        self._lock = _ModelLock()
-        if in_use:
-            self._fork_error = _FORK_ERROR
-            self._m = None
+            self._run_native(build)
+            _check_owner_pid(self)
+            out = Model._from_handle(
+                built[0],
+                allow_interpreter=self._allow_interpreter,
+                parallel_write_array=self._parallel_write_array,
+                parallel_blas=self._parallel_blas,
+                label=self._label,
+                mir=self._mir,
+                has_messages=self._has_messages,
+                data_json=self._data_json,
+                data_path=self._data_path,
+                data_empty=self._data_empty,
+                whitening=whitening,
+                seed=self._seed,
+                threads_per_chain=self._threads_per_chain,
+                has_td_rng=self._has_td_rng,
+            )
+        except BaseException:
+            # In the child of a fork made during the build, the handle
+            # may be half built, so the child leaks it rather than free it.
+            if (built and self._pid == _getpid()
+                    and (out is None or out._m is not built[0])):
+                _lib.stanli_model_free(built[0])
+            raise
+        return out
 
     @property
     def _handle(self):
-        _check_not_forked(self)
+        _check_owner_pid(self)
         m = getattr(self, "_m", None)
         if not m:
             raise RuntimeError("stanli model handle is no longer valid")
@@ -950,32 +913,75 @@ class Model:
         return [_lib.stanli_reduce_sum_fallback(m, i).decode()
                 for i in range(_lib.stanli_n_reduce_sum_fallbacks(m))]
 
-    @_one_call_at_a_time
-    def _prepare_run(self, seed, threads_per_chain=None, *,
-                     show_messages=True):
-        # threads_per_chain is given only by sample()'s deprecated argument.
-        if threads_per_chain is None:
-            threads_per_chain = self.threads_per_chain
-        construction_seed = (seed if _lib.stanli_transformed_data_rng(self._handle)
-                             else self._seed)
-        if (construction_seed != self._seed or
-                threads_per_chain != self.threads_per_chain):
-            m = self._construct(construction_seed, threads_per_chain,
-                                show_messages=show_messages)
-            self._adopt(m, construction_seed, threads_per_chain)
+    @contextlib.contextmanager
+    def _for_run(self, seed, *, show_messages=True):
+        """Yield an immutable Model built for ``seed``.
+
+        When transformed data does not draw from the RNG or ``seed`` matches
+        this model's seed, yields ``self``. Otherwise constructs an ephemeral
+        Model for ``seed`` and closes it on exit, leaving ``self`` untouched.
+        Re-seeding a whitened transformed-data-RNG model raises ``ValueError``
+        so the whitening factor is never applied to different transformed data.
+        """
+        handle = self._handle
+        has_td_rng = (self._has_td_rng if hasattr(self, "_has_td_rng")
+                      else bool(_lib.stanli_transformed_data_rng(handle)))
+        if seed == self._seed or not has_td_rng:
+            yield self
+            return
+        if self._whitening is not None:
+            raise ValueError(
+                "cannot run a whitened Model with a different seed when "
+                "transformed data draws from an RNG: the whitening factor "
+                f"was fit to seed={self._seed}, got seed={seed}. Build a new "
+                "Model with the desired seed and whiten it instead.")
+        m = _construct_handle(
+            self._mir, self._data_json, seed, self._threads_per_chain,
+            allow_interpreter=self._allow_interpreter,
+            parallel_write_array=self._parallel_write_array,
+            parallel_blas=self._parallel_blas,
+            show_messages=show_messages,
+            owner=self,
+        )
+        temp = None
+        try:
+            _check_owner_pid(self)
+            temp = Model._from_handle(
+                m,
+                allow_interpreter=self._allow_interpreter,
+                parallel_write_array=self._parallel_write_array,
+                parallel_blas=self._parallel_blas,
+                label=self._label,
+                mir=self._mir,
+                has_messages=self._has_messages,
+                data_json=self._data_json,
+                data_path=self._data_path,
+                data_empty=self._data_empty,
+                whitening=None,
+                seed=seed,
+                threads_per_chain=self._threads_per_chain,
+                has_td_rng=True,
+            )
+        except BaseException:
+            if self._pid == _getpid():
+                _lib.stanli_model_free(m)
+            raise
+        try:
+            with self._native_call():
+                yield temp
+        finally:
+            temp.close()
 
     def close(self):
         """Free the native model now. Later native calls raise.
 
-        Closing again does nothing. On a Model that the child of a fork
-        marked unusable, closing does nothing either: the child never frees
-        that native model.
+        Closing again does nothing. In a child process created by ``fork()``,
+        closing does nothing so the parent's native model is never freed.
         """
-        _reset_after_fork()
-        if self._fork_error is not None:
+        if self._pid != _getpid():
             return
         with self._lock:
-            if self._fork_error is not None:
+            if self._pid != _getpid():
                 return
             if self._in_native_call:
                 raise RuntimeError(
@@ -992,12 +998,9 @@ class Model:
         return False
 
     def __del__(self):
-        # Never takes a lock. In a process that a fork created and that has
-        # not reset its Models yet, a thread that the child does not have
-        # may have been using this Model, so the child leaks the native
-        # model rather than free state that may be torn.
+        # Never takes a lock and never frees a handle owned by another process.
         try:
-            if self._fork_error is not None or os.getpid() != _LAST_PID:
+            if getattr(self, "_pid", None) != _getpid():
                 return
         except Exception:  # noqa: BLE001 - e.g. at interpreter shutdown
             return
@@ -1156,11 +1159,10 @@ class Model:
     def _output_schema(self):
         """(column names, declared variables) of a draw, as new objects.
 
-        The runtime's output shapes cannot change for a handle, so they are
-        read once per handle; _adopt clears them on a rebuild. The cache
-        holds only tuples, and each call builds a fresh list and dict, so a
-        Fit that keeps or changes what it was given cannot change the next
-        call's answer.
+        The runtime's output shapes cannot change for an immutable handle, so
+        they are read once per Model. The cache holds only tuples, and each
+        call builds a fresh list and dict, so a Fit that keeps or changes what
+        it was given cannot change the next call's answer.
         """
         self._handle  # Raises on a closed Model or in a forked child.
         cached = getattr(self, "_output_columns", None)
@@ -1248,18 +1250,18 @@ class Model:
             init_radius=_real_arg("init_radius", init_radius))
         if init is not None:
             _reject_named_start("init", init)
-        init_arr, names, variables = self._prepare_service(
-            opts, opts.seed, inits=init, show_messages=show_messages)
-
-        q = np.empty(self.n_unconstrained)
-        vals = np.empty(len(names))
-        lp = ctypes.c_double()
-        self._run_service(
-            "optimize", err,
-            lambda m, run: _lib.stanli_optimize_with_poll(
-                m, _byref(opts), _dptr(q), _dptr(vals), _byref(lp),
-                run.poll, None, _byref(run.interrupted), err, len(err)),
-            init_arr=init_arr, show_messages=show_messages)
+        with self._for_run(opts.seed, show_messages=show_messages) as target:
+            init_arr, names, variables = target._prepare_service(
+                opts, inits=init)
+            q = np.empty(target.n_unconstrained)
+            vals = np.empty(len(names))
+            lp = ctypes.c_double()
+            target._run_service(
+                "optimize", err,
+                lambda m, run: _lib.stanli_optimize_with_poll(
+                    m, _byref(opts), _dptr(q), _dptr(vals), _byref(lp),
+                    run.poll, None, _byref(run.interrupted), err, len(err)),
+                init_arr=init_arr, show_messages=show_messages)
         out = OptimizeResult({n: vals[i] for i, n in enumerate(names)},
                              variables)
         out.unconstrained = q
@@ -1268,30 +1270,11 @@ class Model:
         out.jacobian = bool(jacobian)
         return out
 
-    def _sample_threads_per_chain(self, threads_per_chain):
-        """sample()'s deprecated threads_per_chain, resolved.
-
-        None means the model's own count. A different count warns; the
-        caller's _prepare_run then rebuilds the model for it.
-        """
-        if threads_per_chain is None:
-            return self.threads_per_chain
-        threads_per_chain = _threads_per_chain(threads_per_chain)
-        if threads_per_chain != self.threads_per_chain:
-            _warn_caller(
-                f"passing threads_per_chain to sample() is deprecated. This "
-                f"call rebuilds the model for {threads_per_chain} threads, "
-                f"and the model keeps that count. Build the model with "
-                f"Model(..., threads_per_chain={threads_per_chain!r}) "
-                f"instead.",
-                DeprecationWarning)
-        return threads_per_chain
-
     def _sample_fixed_param(self, given, *, chains, seed, warmup, samples,
                             delta, max_depth, thin, save_warmup, inits,
                             init_radius, parallel_chains, refresh,
-                            show_messages, threads_per_chain,
-                            pathfinder_init, continue_from, chain_id):
+                            show_messages, pathfinder_init, continue_from,
+                            chain_id):
         """Validate and dispatch sample(fixed_param=True)."""
         _bool_arg("save_warmup", save_warmup)
         if continue_from is not None:
@@ -1316,10 +1299,6 @@ class Model:
                 "adapt_engaged, adapt_metric and save_warmup do not apply "
                 "with fixed_param=True")
         resolved_seed = _resolve_seed(seed)
-        threads_per_chain = self._sample_threads_per_chain(threads_per_chain)
-        if threads_per_chain != self.threads_per_chain:
-            self._prepare_run(resolved_seed, threads_per_chain,
-                              show_messages=show_messages)
         return self.fixed_param(
             chains=chains, seed=resolved_seed, samples=samples, thin=thin,
             inits=inits, init_radius=init_radius, chain_id=chain_id,
@@ -1402,7 +1381,7 @@ class Model:
                delta=0.8, max_depth=10, thin=1, save_warmup=False,
                inits=None, init_radius=2.0, pathfinder_init=None,
                parallel_chains=None, refresh=100, show_messages=True,
-               threads_per_chain=None, metric="diag_e", inv_metric=None, step_size=None,
+               metric="diag_e", inv_metric=None, step_size=None,
                adapt_engaged=None, adapt_metric=True, continue_from=None,
                fixed_param=False, chain_id=1):
         """NUTS draws as a Fit.
@@ -1441,10 +1420,8 @@ class Model:
         Sampling uses the `threads_per_chain` that the model was built with.
         Each active chain can use this many threads, including its sampling
         thread, so a run uses up to `parallel_chains * threads_per_chain`
-        threads. The `threads_per_chain` argument here is deprecated. When it
-        differs from the model's count, sample() warns and rebuilds this model
-        for the new count, and the model keeps that count afterwards. Build
-        the model with `Model(..., threads_per_chain=N)` instead.
+        threads. To use another count, build the model with
+        `Model(..., threads_per_chain=N)`.
 
         `metric` is "diag_e" (the default), "dense_e" or "unit_e", as in
         CmdStan. `inv_metric` is the starting inverse metric: shape (n,) for
@@ -1483,9 +1460,9 @@ class Model:
         the run a single call with the summed `samples` would have made,
         bitwise, generated quantities included, when the model has the same
         `threads_per_chain` as the run that made the fit. Only `samples`,
-        `refresh`, `show_messages`, `parallel_chains` and the deprecated
-        `threads_per_chain` can be given with it; the other settings come
-        from the fit. The model and data must be the ones that made the fit.
+        `refresh`, `show_messages` and `parallel_chains` can be given with
+        it; the other settings come from the fit. The model and data must be
+        the ones that made the fit.
 
         Columns are every column CmdStan's CSV would carry -- constrained
         parameters, transformed parameters, generated quantities, with RNG
@@ -1509,7 +1486,6 @@ class Model:
                 save_warmup=save_warmup, inits=inits, init_radius=init_radius,
                 parallel_chains=parallel_chains, refresh=refresh,
                 show_messages=show_messages,
-                threads_per_chain=threads_per_chain,
                 pathfinder_init=pathfinder_init, continue_from=continue_from,
                 chain_id=chain_id)
         resume_in = None
@@ -1522,7 +1498,7 @@ class Model:
             if metric != "unit_e":
                 inv_metric = continue_from.inv_metric
             adapt_engaged = False
-        threads_per_chain = self._sample_threads_per_chain(threads_per_chain)
+        threads_per_chain = self.threads_per_chain
         seed = _resolve_seed(seed)
         if inits is not None:
             _reject_named_start("inits", inits)
@@ -1550,45 +1526,45 @@ class Model:
             save_warmup=1 if save_warmup else 0,
             init_radius=_real_arg("init_radius", init_radius),
             num_threads=parallel_chains)
-        self._prepare_run(seed, threads_per_chain, show_messages=show_messages)
+        with self._for_run(seed, show_messages=show_messages) as target:
+            # Held until stanli_sample_multi_metric returns: opts borrows them.
+            init_arr = target._prepare_sample_inits(
+                opts, err, inits, pathfinder_init, show_messages)
+            metric_opts, inv_metric_arr, adapted_step, adapted_inv = (
+                target._prepare_metric_opts(
+                    opts.chains, metric, step_size_value,
+                    adapt_engaged, adapt_metric, inv_metric))
+            resume_pinned, record_size, resume_out = target._prepare_resume_buffers(
+                opts, resume_in)
 
-        # Held until stanli_sample_multi_metric returns: opts borrows them.
-        init_arr = self._prepare_sample_inits(
-            opts, err, inits, pathfinder_init, show_messages)
-        metric_opts, inv_metric_arr, adapted_step, adapted_inv = (
-            self._prepare_metric_opts(
-                opts.chains, metric, step_size_value,
-                adapt_engaged, adapt_metric, inv_metric))
-        resume_pinned, record_size, resume_out = self._prepare_resume_buffers(
-            opts, resume_in)
+            n_stored = _lib.stanli_n_stored_draws(_byref(opts))
+            stats = np.empty((opts.chains, n_stored, _N_SAMPLER_COLS))
+            names, variables = target._output_schema()
+            out = np.empty((opts.chains, n_stored, len(names)))
+            reports = (_SampleReport * opts.chains)()
 
-        n_stored = _lib.stanli_n_stored_draws(_byref(opts))
-        stats = np.empty((opts.chains, n_stored, _N_SAMPLER_COLS))
-        names, variables = self._output_schema()
-        out = np.empty((opts.chains, n_stored, len(names)))
-        reports = (_SampleReport * opts.chains)()
+            def progress(chain_id, iteration, total, is_warmup, n_divergent,
+                         n_max_treedepth, _user):
+                _flush_messages(show_messages)
+                _print_sample_progress(chain_id, iteration, total, is_warmup,
+                                       n_divergent, n_max_treedepth,
+                                       opts.max_depth)
 
-        def progress(chain_id, iteration, total, is_warmup, n_divergent,
-                     n_max_treedepth, _user):
-            _flush_messages(show_messages)
-            _print_sample_progress(chain_id, iteration, total, is_warmup,
-                                   n_divergent, n_max_treedepth,
-                                   opts.max_depth)
+            def run_sampler(m, run):
+                # Keep the callback object in this frame until the sampler returns;
+                # ctypes does not accept None for a CFUNCTYPE argtype.
+                progress_cb = (_SampleProgressCallback(run.guarded(progress))
+                               if refresh else _SampleProgressCallback())
+                return _lib.stanli_sample_multi_metric(
+                    m, _byref(opts), _byref(metric_opts), refresh, None,
+                    _dptr(stats), _dptr(out), progress_cb, None, run.poll, None,
+                    _byref(run.interrupted), reports, err, len(err))
 
-        def run_sampler(m, run):
-            # Keep the callback object in this frame until the sampler returns;
-            # ctypes does not accept None for a CFUNCTYPE argtype.
-            progress_cb = (_SampleProgressCallback(run.guarded(progress))
-                           if refresh else _SampleProgressCallback())
-            return _lib.stanli_sample_multi_metric(
-                m, _byref(opts), _byref(metric_opts), refresh, None,
-                _dptr(stats), _dptr(out), progress_cb, None, run.poll, None,
-                _byref(run.interrupted), reports, err, len(err))
-
-        try:
-            failed = self._run_native(run_sampler, show_messages=show_messages)
-        finally:
-            del init_arr, inv_metric_arr, resume_pinned
+            try:
+                failed = target._run_native(run_sampler, show_messages=show_messages)
+            finally:
+                del init_arr, inv_metric_arr, resume_pinned
+            n = target.n_unconstrained
         if failed < 0:
             raise RuntimeError(err.value.decode())
         if failed:
@@ -1597,7 +1573,6 @@ class Model:
                 f"{err.value.decode()}")
 
         first_chain = opts.chain_id if opts.chain_id > 0 else 1
-        n = self.n_unconstrained
         fit_inv_metric = None
         if adapted_inv is not None:
             shape = (n, n) if metric == "dense_e" else (n,)
@@ -1649,20 +1624,20 @@ class Model:
             thin=_int_arg("thin", thin),
             init_radius=_real_arg("init_radius", init_radius),
             refresh=refresh)
-        init_arr, names, variables = self._prepare_service(
-            opts, resolved_seed, inits=inits, chains=opts.chains,
-            name="inits", field="inits", show_messages=show_messages)
-
-        n_draws = int(_lib.stanli_fixed_param_n_draws(_byref(opts)))
-        out = np.empty((opts.chains, n_draws, len(names)), dtype=np.float64)
-        seconds = np.zeros(opts.chains, dtype=np.float64)
-        self._run_service(
-            "fixed_param", err,
-            lambda m, run: _lib.stanli_fixed_param(
-                m, _byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
-                None, run.poll, None, _byref(run.interrupted), err, len(err)),
-            init_arr=init_arr, verbose=opts.refresh > 0,
-            show_messages=show_messages)
+        with self._for_run(resolved_seed, show_messages=show_messages) as target:
+            init_arr, names, variables = target._prepare_service(
+                opts, inits=inits, chains=opts.chains, name="inits",
+                field="inits")
+            n_draws = int(_lib.stanli_fixed_param_n_draws(_byref(opts)))
+            out = np.empty((opts.chains, n_draws, len(names)), dtype=np.float64)
+            seconds = np.zeros(opts.chains, dtype=np.float64)
+            target._run_service(
+                "fixed_param", err,
+                lambda m, run: _lib.stanli_fixed_param(
+                    m, _byref(opts), _dptr(out), _dptr(seconds), run.log_cb,
+                    None, run.poll, None, _byref(run.interrupted), err, len(err)),
+                init_arr=init_arr, verbose=opts.refresh > 0,
+                show_messages=show_messages)
 
         stats = np.zeros((opts.chains, n_draws, 2), dtype=np.float64)
         return self._service_fit(
@@ -1714,40 +1689,38 @@ class Model:
             calculate_lp=1 if calculate_lp else 0,
             refresh=refresh)
 
-        if mode is None:
-            mode = self.optimize(seed=resolved_seed, iter=iter,
-                                 jacobian=jacobian, init=init,
-                                 init_radius=init_radius,
-                                 show_messages=show_messages)
-        else:
-            self._prepare_run(resolved_seed, show_messages=show_messages)
+        with self._for_run(resolved_seed, show_messages=show_messages) as target:
+            if mode is None:
+                mode = target.optimize(seed=resolved_seed, iter=iter,
+                                       jacobian=jacobian, init=init,
+                                       init_radius=init_radius,
+                                       show_messages=show_messages)
+            if isinstance(mode, OptimizeResult):
+                if mode.jacobian is not None and bool(mode.jacobian) != jacobian:
+                    raise ValueError(
+                        f"mode was found with jacobian={mode.jacobian}; pass "
+                        f"the same jacobian to laplace()")
+                raw_mode = mode.unconstrained
+            else:
+                _reject_named_start("mode", mode)
+                raw_mode = mode
+            q_mode = target._unconstrained_vector(
+                raw_mode, "mode", finite=True,
+                msg_prefix=(f"mode must be an OptimizeResult or "
+                            f"({target.n_unconstrained},) finite unconstrained "
+                            f"values"))
 
-        if isinstance(mode, OptimizeResult):
-            if mode.jacobian is not None and bool(mode.jacobian) != jacobian:
-                raise ValueError(
-                    f"mode was found with jacobian={mode.jacobian}; pass "
-                    f"the same jacobian to laplace()")
-            raw_mode = mode.unconstrained
-        else:
-            _reject_named_start("mode", mode)
-            raw_mode = mode
-        q_mode = self._unconstrained_vector(
-            raw_mode, "mode", finite=True,
-            msg_prefix=(f"mode must be an OptimizeResult or "
-                        f"({self.n_unconstrained},) finite unconstrained "
-                        f"values"))
-
-        names, variables = self._output_schema()
-        out = np.empty((1, opts.draws, len(names)), dtype=np.float64)
-        lp = np.empty(opts.draws, dtype=np.float64)
-        lp_approx = np.empty(opts.draws, dtype=np.float64)
-        elapsed = self._run_service(
-            "laplace", err,
-            lambda m, run: _lib.stanli_laplace_sample(
-                m, _byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
-                _dptr(lp_approx), run.log_cb, None, run.poll, None,
-                _byref(run.interrupted), err, len(err)),
-            verbose=opts.refresh > 0, show_messages=show_messages)
+            names, variables = target._output_schema()
+            out = np.empty((1, opts.draws, len(names)), dtype=np.float64)
+            lp = np.empty(opts.draws, dtype=np.float64)
+            lp_approx = np.empty(opts.draws, dtype=np.float64)
+            elapsed = target._run_service(
+                "laplace", err,
+                lambda m, run: _lib.stanli_laplace_sample(
+                    m, _byref(opts), _dptr(q_mode), _dptr(out), _dptr(lp),
+                    _dptr(lp_approx), run.log_cb, None, run.poll, None,
+                    _byref(run.interrupted), err, len(err)),
+                verbose=opts.refresh > 0, show_messages=show_messages)
 
         stats = np.stack([lp, lp_approx], axis=-1)[None, :, :]
         return self._service_fit(
@@ -1812,24 +1785,23 @@ class Model:
                 "Stan 2.40's multi-path service reads past the end of an "
                 "array while resampling. Use num_paths=1 for single-path "
                 "Pathfinder.")
-        init_arr, names, variables = self._prepare_service(
-            opts, resolved_seed, inits=init, field="inits",
-            show_messages=show_messages)
-
-        max_draws = int(_lib.stanli_pathfinder_max_draws(_byref(opts)))
-        vals = np.empty((max_draws, len(names)), dtype=np.float64)
-        lp = np.empty(max_draws, dtype=np.float64)
-        lp_approx = np.empty(max_draws, dtype=np.float64)
-        path = np.empty(max_draws, dtype=np.float64)
-        n_draws = ctypes.c_int64(0)
-        elapsed = self._run_service(
-            "pathfinder", err,
-            lambda m, run: _lib.stanli_pathfinder(
-                m, _byref(opts), _dptr(vals), _dptr(lp), _dptr(lp_approx),
-                _dptr(path), _byref(n_draws), run.log_cb, None, run.poll,
-                None, _byref(run.interrupted), err, len(err)),
-            init_arr=init_arr, verbose=opts.refresh > 0,
-            show_messages=show_messages)
+        with self._for_run(resolved_seed, show_messages=show_messages) as target:
+            init_arr, names, variables = target._prepare_service(
+                opts, inits=init, field="inits")
+            max_draws = int(_lib.stanli_pathfinder_max_draws(_byref(opts)))
+            vals = np.empty((max_draws, len(names)), dtype=np.float64)
+            lp = np.empty(max_draws, dtype=np.float64)
+            lp_approx = np.empty(max_draws, dtype=np.float64)
+            path = np.empty(max_draws, dtype=np.float64)
+            n_draws = ctypes.c_int64(0)
+            elapsed = target._run_service(
+                "pathfinder", err,
+                lambda m, run: _lib.stanli_pathfinder(
+                    m, _byref(opts), _dptr(vals), _dptr(lp), _dptr(lp_approx),
+                    _dptr(path), _byref(n_draws), run.log_cb, None, run.poll,
+                    None, _byref(run.interrupted), err, len(err)),
+                init_arr=init_arr, verbose=opts.refresh > 0,
+                show_messages=show_messages)
 
         k = int(n_draws.value)
         out = np.ascontiguousarray(vals[:k])[None, :, :]
@@ -1882,21 +1854,21 @@ class Model:
             eval_elbo=_int_arg("eval_elbo", eval_elbo),
             output_samples=_int_arg("draws", draws),
             init_radius=_real_arg("init_radius", init_radius))
-        init_arr, names, variables = self._prepare_service(
-            opts, resolved_seed, inits=init, show_messages=show_messages)
-
-        mean_buf = np.empty(len(names), dtype=np.float64)
-        out = np.empty((1, opts.output_samples, len(names)), dtype=np.float64)
-        lp = np.empty(opts.output_samples, dtype=np.float64)
-        lp_approx = np.empty(opts.output_samples, dtype=np.float64)
-        elapsed = self._run_service(
-            "variational", err,
-            lambda m, run: _lib.stanli_variational(
-                m, _byref(opts), _dptr(mean_buf), _dptr(out), _dptr(lp),
-                _dptr(lp_approx), run.log_cb, None, run.poll, None,
-                _byref(run.interrupted), err, len(err)),
-            init_arr=init_arr, verbose=refresh > 0,
-            show_messages=show_messages)
+        with self._for_run(resolved_seed, show_messages=show_messages) as target:
+            init_arr, names, variables = target._prepare_service(
+                opts, inits=init)
+            mean_buf = np.empty(len(names), dtype=np.float64)
+            out = np.empty((1, opts.output_samples, len(names)), dtype=np.float64)
+            lp = np.empty(opts.output_samples, dtype=np.float64)
+            lp_approx = np.empty(opts.output_samples, dtype=np.float64)
+            elapsed = target._run_service(
+                "variational", err,
+                lambda m, run: _lib.stanli_variational(
+                    m, _byref(opts), _dptr(mean_buf), _dptr(out), _dptr(lp),
+                    _dptr(lp_approx), run.log_cb, None, run.poll, None,
+                    _byref(run.interrupted), err, len(err)),
+                init_arr=init_arr, verbose=refresh > 0,
+                show_messages=show_messages)
 
         mean_result = OptimizeResult(
             {n: float(mean_buf[i]) for i, n in enumerate(names)}, variables)
