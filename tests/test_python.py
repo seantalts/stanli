@@ -3223,6 +3223,9 @@ def test_optimize_2d_3d_and_empty_variables():
         {"a": ((), np.int64(0)), "Z": ((0, 3), np.empty((0, 3), dtype=np.int64))},
     )
     assert empty_res["Z"].shape == (0, 3) and empty_res["Z"].dtype == np.float64
+    assert mode.get("A").shape == (2, 3, 2)
+    assert mode.get("missing") is None
+    assert mode.get("missing", -1) == -1
 
 
 def test_laplace_whiten_edge_cases_without_scipy():
@@ -4120,6 +4123,19 @@ def test_unaligned_numpy_inputs():
     assert np.array_equal(s_u.draws(), s_a.draws())
 
 
+def test_flush_messages_handles_cp1252_stdout():
+    raw = io.BytesIO()
+    cp_out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    with contextlib.redirect_stdout(cp_out):
+        with stanli._output._native_output(show=True) as out_ctx:
+            q = out_ctx._queue
+            m = stanli.Model(stan_code='transformed data { print("pi=\u03c0"); } parameters { real x; } model { x ~ normal(0, 1); }')
+            assert m is not None
+    cp_out.flush()
+    decoded = raw.getvalue().decode("cp1252")
+    assert "pi=" in decoded
+
+
 def test_to_arviz_mocked_0x_and_1x():
     import types
 
@@ -4152,8 +4168,20 @@ def test_to_arviz_mocked_0x_and_1x():
                 assert got_tag == tag
                 assert "mu" in posterior
                 assert posterior["mu"].shape == (fit.n_chains, fit.n_draws)
-                expected_stats = {c.rstrip("_") for c in fit.sampler_columns}
+                arviz_map = {
+                    "lp__": "lp",
+                    "accept_stat__": "acceptance_rate",
+                    "stepsize__": "step_size",
+                    "treedepth__": "tree_depth",
+                    "n_leapfrog__": "n_steps",
+                    "divergent__": "diverging",
+                    "energy__": "energy",
+                }
+                expected_stats = {arviz_map.get(c, c.rstrip("_"))
+                                  for c in fit.sampler_columns}
                 assert set(sample_stats) == expected_stats
+                if "diverging" in sample_stats:
+                    assert sample_stats["diverging"].dtype == np.bool_
                 for arr in sample_stats.values():
                     assert arr.shape == (fit.n_chains, fit.n_draws)
     finally:

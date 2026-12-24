@@ -362,9 +362,23 @@ class Fit:
                         out[name] = draws[:, :, leaf]
             return out
 
+        arviz_names = {
+            "lp__": "lp",
+            "accept_stat__": "acceptance_rate",
+            "stepsize__": "step_size",
+            "treedepth__": "tree_depth",
+            "n_leapfrog__": "n_steps",
+            "divergent__": "diverging",
+            "energy__": "energy",
+        }
+
         def sampler(stats):
-            return {n.rstrip("_"): stats[:, :, i]
-                    for i, n in enumerate(self.sampler_columns)}
+            out = {}
+            for i, n in enumerate(self.sampler_columns):
+                name = arviz_names.get(n, n.rstrip("_"))
+                col = stats[:, :, i]
+                out[name] = col.astype(bool) if name == "diverging" else col
+            return out
 
         w = self._warmup_draws
         groups = {"posterior": variables(self._post_warmup(self._draws))}
@@ -452,6 +466,12 @@ class OptimizeResult(dict):
         except ValueError:
             return False
         return True
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
 
 def _continued_fit(old, new):

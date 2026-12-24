@@ -489,10 +489,11 @@ function modelFor(M, req, errPtr, errLen, say) {
 function runModel(M, req, t0, tStanc, say) {
   // Validate sampler options and MIR presence before touching the cached model
   // so malformed requests never evict a healthy compiled model.
-  const samples = req.samples | 0;
-  const warmup = req.warmup | 0;
-  if (samples < 0 || warmup < 0)
-    throw new Error("samples and warmup must be non-negative");
+  if (!Number.isInteger(req.samples) || req.samples < 0 ||
+      !Number.isInteger(req.warmup) || req.warmup < 0)
+    throw new RangeError("samples and warmup must be non-negative integers");
+  const samples = req.samples;
+  const warmup = req.warmup;
   if (!canReuseModel(req) && !req.mir)
     throw new Error("stanli worker: run request requires compiled MIR");
 
@@ -504,8 +505,10 @@ function runModel(M, req, t0, tStanc, say) {
       const tCompile = reused ? tStanc : performance.now();
 
       const n = Number(M._stanli_n_unconstrained(model));
-      const sampler = req.sampler === "pathfinder" || req.sampler === "walnuts"
-          ? req.sampler : "nuts";
+      if (req.sampler != null && req.sampler !== "nuts" &&
+          req.sampler !== "pathfinder" && req.sampler !== "walnuts")
+        throw new RangeError("unknown sampler " + JSON.stringify(req.sampler));
+      const sampler = req.sampler == null ? "nuts" : req.sampler;
       const pathfinder = sampler === "pathfinder";
       say(pathfinder
           ? "Pathfinder: L-BFGS path + " + samples + " draws"

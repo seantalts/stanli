@@ -273,9 +273,9 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         n = target.n_unconstrained
         pathfinder_seconds = 0.0
         if init is None:
-            t = time.time()
+            t = time.perf_counter()
             q_start = _pathfinder_mean(target, seed, n)
-            pathfinder_seconds = time.time() - t
+            pathfinder_seconds = time.perf_counter() - t
         else:
             q_start = _as_aligned_f64(init)
             if q_start.shape != (n,):

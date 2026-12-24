@@ -675,8 +675,16 @@ def record(models, ctx, args):
     done = 0
     known = set(corpus_models())
     models_out = {p: e for p, e in ctx["refs"]["models"].items() if p in known}
-    same_driver = (ctx["refs"].get("toolchain", {}).get("ref_driver_sha256")
-                   == cmdstan_ref.driver_digest(driver))
+    prev_tc = ctx["refs"].get("toolchain", {})
+    cur_commits = {
+        key + "_commit": toolchain.git_head(args.cmdstan / sub)
+        for key, sub in (("cmdstan", ""), ("stan", "stan"),
+                         ("math", "stan/lib/stan_math"))
+    }
+    same_driver = (
+        prev_tc.get("ref_driver_sha256") == cmdstan_ref.driver_digest(driver)
+        and all(prev_tc.get(k) == v for k, v in cur_commits.items())
+    )
     check_record_scope(same_driver, args, ctx["refs"]["models"])
     if same_driver and not args.all:
         models = [m for m in models if stale(m, ctx)]

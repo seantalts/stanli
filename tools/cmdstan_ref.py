@@ -104,6 +104,10 @@ def compare_points(ref_exe, check_bin, stan, data, metric, n=3,
         _, ref_status = run([str(ref_exe), str(data), "--point", str(point)])
         _, got_status = run([str(check_bin), str(stan), str(data), "--point",
                              str(point)])
+        if ref_status.torn or point not in ref_status.points:
+            return worst, n_cmp, ("ref_crashed", f"point {point}")
+        if got_status.torn or point not in got_status.points:
+            return worst, n_cmp, ("stanli_crashed", f"point {point}")
         rf = ref_status.point_lp_grad(point)
         gf = got_status.point_lp_grad(point)
         ref_ok = bool(rf) and not all(v != v for v in (float(x) for x in rf))

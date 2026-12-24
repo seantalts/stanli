@@ -223,6 +223,38 @@ class ComparePointsTest(unittest.TestCase):
         self.assertEqual(self.compare(["nan", "nan"], None),
                          (0, 0, None))
 
+    def test_missing_or_torn_status_is_crash_not_rejection(self):
+        import cmdstan_ref
+
+        def run_crash(cmd):
+            if "ref" in cmd[0]:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, torn=True)
+            else:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, points={})
+            return unittest.mock.Mock(stdout=""), st
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1, run=run_crash),
+            (0, 0, ("ref_crashed", "point 0")),
+        )
+
+        def run_stanli_crash(cmd):
+            if "ref" in cmd[0]:
+                st = check_status.CheckStatus(
+                    compile={"record": "compile", "ok": True},
+                    points={0: {"record": "point", "point": 0, "ok": False, "error": "domain_error"}},
+                )
+            else:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, torn=True)
+            return unittest.mock.Mock(stdout=""), st
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1, run=run_stanli_crash),
+            (0, 0, ("stanli_crashed", "point 0")),
+        )
+
     def test_a_bare_ok_reference_is_a_rejection(self):
         self.assertEqual(self.compare([], None),
                          (0, 0, None))
