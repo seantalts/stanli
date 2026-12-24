@@ -99,6 +99,23 @@ constexpr size_t kRepeatsMin = 3;
 // repeats outcomes heavily enough for scalar CSE to win.
 constexpr size_t kSmallCompoundMax = 64;
 constexpr int kSmallCompoundMinVecOps = 3;
+// Estimated straight-line scalar IR/code-size weight per lane for a compound
+// density when inline_stdlib expands heavy log1p(exp(-|x|)) / select / domain
+// checks that cannot be deduplicated by scalar CSE. Guarding lanes * weight
+// against kSmallCompoundUnrollOpBudget keeps small compound loops rerolled
+// before unrolling blows a 32 KB L1I cache.
+constexpr int64_t kSmallCompoundUnrollOpBudget = 1600;
+
+int64_t compound_lane_code_weight(uint16_t opcode) {
+  switch (opcode) {
+    case OP_BINOMIAL_LPMF:
+    case OP_BINOMIAL_LOGIT_LPMF:
+    case OP_BETA_BINOMIAL_LPMF:
+      return 64;
+    default:
+      return 0;
+  }
+}
 
 bool has_outcome_lgamma(uint16_t opcode) {
   return opcode == OP_NEG_BINOMIAL_LPMF || opcode == OP_NEG_BINOMIAL_2_LPMF ||
@@ -1245,11 +1262,14 @@ class Reroller {
       shape(c.roots[0], skey, sown, &dens, &wide);
       bool multi_elem = false;
       bool outcome_cse = false;
+      int64_t lane_code_weight = 0;
       for (size_t q : sown) {
         const Op op = m_.op(body_ops_[q]);
         int64_t w = 1;
         if (density_node(op, &w)) {
           if (w > 1) multi_elem = true;
+          lane_code_weight +=
+              compound_lane_code_weight(m_.sites[op.aux].opcode);
           if (!outcome_cse && has_outcome_lgamma(m_.sites[op.aux].opcode)) {
             std::unordered_set<int32_t> uniq_y;
             for (ValueId r : c.roots) {
@@ -1271,14 +1291,19 @@ class Reroller {
           }
         }
       }
-      if (!multi_elem &&
+      const int64_t unrolled_code_weight =
+          static_cast<int64_t>(c.roots.size()) * lane_code_weight;
+      const bool over_unroll_budget =
+          unrolled_code_weight > kSmallCompoundUnrollOpBudget;
+      if (!multi_elem && !over_unroll_budget &&
           (vector_ops_ < kSmallCompoundMinVecOps || outcome_cse)) {
         b_.rollback(p.mark);
         if (trace_)
           ::stanli::emit_diagnosticf(
               "reroll: compound term x%zu skipped (vector_ops=%d "
-              "outcome_cse=%d)",
-              c.roots.size(), vector_ops_, (int)outcome_cse);
+              "outcome_cse=%d weight=%lld)",
+              c.roots.size(), vector_ops_, (int)outcome_cse,
+              (long long)unrolled_code_weight);
         return 0;
       }
     }

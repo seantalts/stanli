@@ -708,6 +708,42 @@ void test_small_compound_narrowing() {
                count(zi_nb, OpKind::TargetAdd), n);
 }
 
+void test_small_compound_l1i_guard() {
+  auto build_zi_binom = [](int n) {
+    const uint8_t one = DensityMode{1, false, false}.byte();
+    return build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(n + 1));
+      const ValueId w = b.extract(th, {i32(b, n)});
+      for (int k = 0; k < n; ++k) {
+        const ValueId b1 = b.call_kernel(
+            b.add_site(site_for(OP_BERNOULLI_LPMF, one, {1}, {1})), {w},
+            {Type::scalar()})[0];
+        const int32_t trials = 4 + (k % 5);
+        const int32_t y = k % (trials + 1);
+        const ValueId bn =
+            b.call_kernel(b.add_site(site_for(OP_BINOMIAL_LOGIT_LPMF, one, {1},
+                                              {1, y, 1, trials, 3})),
+                          {b.extract(th, {i32(b, k)})}, {Type::scalar()})[0];
+        b.target_add(b.binary(BinaryOp::Add, b1, bn));
+      }
+    });
+  };
+  // 40 distinct lanes of binomial_logit exceed kSmallCompoundUnrollOpBudget
+  // (40 * 64 = 2560 > 1600), so reroll keeps the compound loop rolled.
+  Prog big = build_zi_binom(40);
+  expect_count("large binomial_logit compound rerolled by L1I guard",
+               pass_reroll_densities(big.m, big.fn), 1);
+  expect_count("large binomial_logit compound target add",
+               count(big, OpKind::TargetAdd), 1);
+  // 24 distinct lanes stay under budget (24 * 64 = 1536 <= 1600), so they stay
+  // unrolled for straight-line execution.
+  Prog small = build_zi_binom(24);
+  expect_count("small binomial_logit compound stays unrolled",
+               pass_reroll_densities(small.m, small.fn), 0);
+  expect_count("small binomial_logit compound target adds",
+               count(small, OpKind::TargetAdd), 24);
+}
+
 void test_compound_without_density_stays() {
   // Terms that are only arithmetic are not density lanes.
   const int n = 40;
@@ -828,6 +864,7 @@ int main() {
       {"compound_repeated_lanes", test_compound_repeated_lanes},
       {"repeated_run_at_3x_stays", test_repeated_run_at_3x_stays},
       {"small_compound_narrowing", test_small_compound_narrowing},
+      {"small_compound_l1i_guard", test_small_compound_l1i_guard},
       {"compound_without_density_stays", test_compound_without_density_stays},
       {"insert_chain_density_reroll", test_insert_chain_density_reroll},
   };
