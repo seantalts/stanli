@@ -5682,6 +5682,46 @@ def test_constructor_failure_after_attach_frees_handle_once():
     assert len(freed) == 1, freed
 
 
+def test_for_run_checks_owner_fork_status_before_adopting_handle():
+    src = ("transformed data { real r = normal_rng(0, 1); }\n"
+           "parameters { real mu; }\nmodel { mu ~ normal(r, 1); }\n")
+    m = stanli.Model(stan_code=src, seed=1)
+    real_construct = stanli._model._construct_handle
+    freed = []
+    real_free = stanli._runtime._lib.stanli_model_free
+    built = []
+
+    def forking_construct(*args, **kwargs):
+        handle = real_construct(*args, **kwargs)
+        built.append(handle)
+        kwargs["owner"]._fork_error = stanli._model._FORK_ERROR
+        return handle
+
+    def spy_free(ptr):
+        freed.append(ptr)
+        return real_free(ptr)
+
+    try:
+        with mock.patch.object(stanli._model, "_construct_handle",
+                               forking_construct), \
+                mock.patch.object(stanli._model.Model, "_from_handle",
+                                  side_effect=AssertionError("must not adopt")), \
+                mock.patch.object(stanli._runtime._lib, "stanli_model_free",
+                                  spy_free):
+            try:
+                m.sample(chains=1, seed=2, warmup=5, samples=5, refresh=0)
+            except RuntimeError as exc:
+                assert "forked" in str(exc), exc
+            else:
+                raise AssertionError("expected RuntimeError on forked owner")
+        assert len(built) == 1 and freed == [], (built, freed)
+    finally:
+        # Clean up the intentionally leaked handle in this test process.
+        m._fork_error = None
+        for ptr in built:
+            real_free(ptr)
+
+
 # The model of test_threads_per_chain_auto in tests/test_capi.cpp: a long
 # outlined log_prob loop, so auto can give a chain spare cores.
 _PARFOR_CODE = """

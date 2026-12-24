@@ -1090,6 +1090,7 @@ class Model:
         )
         temp = None
         try:
+            _check_not_forked(self)
             temp = Model._from_handle(
                 m,
                 allow_interpreter=self._allow_interpreter,
