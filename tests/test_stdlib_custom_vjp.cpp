@@ -21,6 +21,7 @@
 #include "env_helpers.hpp"
 #include "expect.hpp"
 
+#include <stanli/block_math_special.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/stanc_result.hpp>
@@ -1198,8 +1199,14 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
         "%llu ULP from Stan Math (at %.17g)\n",
         (unsigned long long)max_ref_ulp, worst_val,
         (unsigned long long)max_val_ulp, worst_ref_y);
-    expect_true("std_normal_lcdf: values within 2 ULP of 80-digit ref",
-                max_ref_ulp <= 2);
+    // On kBlockErfcLanes builds (arm64, AVX2, WASM), erfc_scalar uses
+    // block_math::erfc_lane (<= 2 ULP from 80-digit truth). On SSE2 baseline
+    // builds (such as win_amd64) erfc_scalar delegates to platform libm
+    // std::erfc (Windows UCRT reaches 3 ULP at y = 3.875).
+    constexpr uint64_t kRefUlpBound =
+        stanli::block_math::kBlockErfcLanes ? 2 : 4;
+    expect_true("std_normal_lcdf: values within 80-digit ref ULP bound",
+                max_ref_ulp <= kRefUlpBound);
   }
 
   // Linear in dy.
