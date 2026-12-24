@@ -94,21 +94,9 @@ int main(int argc, char** argv) {
     fs::create_directories(root / "empty");
     fs::create_directories(root / "on path");
     const fs::path self = fs::absolute(argv[0]);
-#ifdef _WIN32
-    const fs::path compiler =
-        install_fake(self, root / "fake stanc ' compiler.exe");
-#else
-    const fs::path compiler =
-        install_fake(self, root / "fake stanc ' compiler");
-#endif
     const fs::path model = root / "model with ' quote.stan";
     std::ofstream(model)
         << "parameters { real y; } model { y ~ normal(0, 1); }\n";
-
-    expect(stanli::tooling::run_emit_mir(compiler.string(), model.string(),
-                                         "none"),
-           "MIR from " + model.string() + " with none\n",
-           "stanli_check --emit-mir argument shape");
 
     const fs::path beside = install_fake(self, root / kPortableName);
     const stanli::StancResult portable =
@@ -121,12 +109,6 @@ int main(int argc, char** argv) {
 
     const fs::path bad = root / "bad model.stan";
     std::ofstream(bad) << "model { y ~ normal(0, 1); }\n";
-    expect(error_from([&] {
-             stanli::tooling::run_emit_mir(compiler.string(), bad.string(),
-                                           "none");
-           }),
-           "Semantic error in '" + bad.string() + "'",
-           "stanli_check --emit-mir error message");
     expect(error_from([&] {
              stanli::tooling::run_portable_compiler(beside.string(),
                                                     bad.string());

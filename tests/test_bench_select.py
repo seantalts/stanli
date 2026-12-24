@@ -173,14 +173,10 @@ class SelectionTests(unittest.TestCase):
 
 
 class CompilerResolutionTests(unittest.TestCase):
-    def test_prefers_stanli_compile_and_falls_back_to_vectorize_probe(self):
+    def test_resolves_stanli_compile_in_embed_dir(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             embed = pathlib.Path(tmp)
-            probe = embed / "stanli-vectorize-probe"
-            probe.write_text("#!/bin/sh\n")
-            self.assertEqual(select.resolve_compiler(embed),
-                             (probe, ["--vectorize-loops", "on"]))
             cli = embed / "stanli-compile"
             cli.write_text("#!/bin/sh\n")
             self.assertEqual(select.resolve_compiler(embed), (cli, ["--model-only"]))

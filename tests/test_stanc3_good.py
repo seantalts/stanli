@@ -27,7 +27,7 @@ import gen_stanc3_good_data as gd  # noqa: E402
 
 def stanli(points, pre=None, code=0):
     """Build (run_tuple, CheckStatus) from {k: (status line, wa lines)}."""
-    comp = {"record": "compile", "ok": True, "interpreter_fallbacks": [],
+    comp = {"record": "compile", "ok": True,
             "write_array": {"section": "graph", "columns": 2, "truncated": None}}
     if pre and pre.startswith("COMPILE_FAIL "):
         comp = {"record": "compile", "ok": False, "stage": "model",
@@ -82,7 +82,7 @@ def compiled(write_arrays, section="graph"):
             rec["write_array"] = wa
         pts[k] = rec
     return check_status.CheckStatus(
-        {"record": "compile", "ok": True, "interpreter_fallbacks": [],
+        {"record": "compile", "ok": True,
          "write_array": {"section": section, "columns": 2, "truncated": None}},
         pts)
 

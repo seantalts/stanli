@@ -17,7 +17,7 @@ All measurements use Stanli's default compiler mode (`stanli-compile`).
 
 ## Curated Suite
 
-[`tools/bench_interp_wasm.py`](../tools/bench_interp_wasm.py) runs a fixed 13-model `posteriordb` suite spanning three JIT latency tiers so regressions and interpreter optimizations (such as direct IR walker work) can be measured in under two minutes:
+[`harnesses/ab_bench_corpus.py`](../harnesses/ab_bench_corpus.py) (`--arm-env interp:STANLI_DISABLE_JIT=1 --models <file>`) compares native JIT and interpreter latency on a subset of `posteriordb` models, and [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs) (`--json`) times the browser WASM runtime. The recorded baseline below used a 13-model suite spanning three JIT latency tiers:
 
 - **Tiny (`< 5 µs` JIT):** `eight_schools-eight_schools_noncentered`, `eight_schools-eight_schools_centered`, `kidiq-kidscore_momhs`, `arK-arK`, `earnings-logearn_interaction`, `radon_mn-radon_variable_intercept_noncentered`
 - **Medium (`5–50 µs` JIT):** `nes1972-nes`, `wells_data-wells_daae_c_model`, `butterfly-multi_occupancy`, `radon_all-radon_pooled`
@@ -25,35 +25,22 @@ All measurements use Stanli's default compiler mode (`stanli-compile`).
 
 ## How to Run
 
-### Single-build baseline (all 13 models)
+### Native paired ABBA comparison (JIT vs interpreter)
 
 ```sh
-python3 tools/bench_interp_wasm.py \
-  --native-bench build-rel/bench_grad \
-  --wasm-dir build-wasm \
-  --rounds 5 \
-  --warmup-ms 150 \
-  --measure-ms 200 \
-  --json-out /tmp/interp_wasm_baseline.json \
-  --tsv-out /tmp/interp_wasm_baseline.tsv
+python3 harnesses/ab_bench_corpus.py \
+  --arm jit=build-rel/bench_grad \
+  --arm interp=build-rel/bench_grad \
+  --arm-env interp:STANLI_DISABLE_JIT=1 \
+  --models models.txt \
+  --rounds 5
 ```
 
-Omit `--wasm-dir` to measure native JIT + native interpreter + `--prep` only, or omit `--native-bench` to measure WASM only.
-
-### Paired ABBA comparison
+### Browser WASM timing
 
 ```sh
-python3 tools/bench_interp_wasm.py \
-  --base-native /path/to/base/bench_grad \
-  --new-native /path/to/new/bench_grad \
-  --base-wasm /path/to/base/build-wasm \
-  --new-wasm /path/to/new/build-wasm \
-  --rounds 5 \
-  --regression-threshold 5.0 \
-  --fail-on-regression
+node tools/bench_wasm.cjs --target-ms 200 --json
 ```
-
-Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, etc.) in interleaved AB / BA order, reporting per-model medians, `min..max` ranges across rounds, exact `base / new` speedups, WASM binary size deltas, and regression flags.
 
 ## Recorded Baseline (`4ec1b9def`)
 

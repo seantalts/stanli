@@ -1,5 +1,6 @@
 """The pinned Stan toolchain: deps/pins.env and the checks that enforce it."""
 import hashlib
+import os
 import pathlib
 import subprocess
 import sys
@@ -22,19 +23,80 @@ LABELS = {
 }
 
 
-def embed_dir():
-    """Directory holding the embedded-stanc artifacts for this source tree."""
+def embed_dir(root=REPO, *, strict=False):
+    """Directory holding the embedded-stanc artifacts for `root`."""
+    root = pathlib.Path(root)
     script = "source tools/stanc_embed/provenance.sh && stanc_embed_dir"
     try:
-        out = subprocess.check_output(["bash", "-c", script], cwd=REPO, text=True,
-                                      stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(
+            ["bash", "-c", script], cwd=root, text=True,
+            stderr=None if strict else subprocess.DEVNULL)
     except (OSError, subprocess.CalledProcessError):
-        return REPO / "deps" / "stanc3" / "embed" / "unavailable"
+        if strict:
+            raise
+        return root / "deps" / "stanc3" / "embed" / "unavailable"
     return pathlib.Path(out.strip())
 
 
+def resolve_stanli_compile(root=REPO, *, explicit=None, hints=(),
+                           env_var="STANLI_COMPILE", verify_pin=False,
+                           allow_fallback=True, windows=None):
+    """Locate the stanli-compile executable for `root`.
+
+    Checks, in order: `explicit`, `$env_var`, `hints`,
+    `embed_dir(root)/stanli-compile(.exe)`, `deps/stanc3/stanli-compile(.exe)`,
+    and (when `allow_fallback` is true) `deps/stanc3/stanc(.exe)`.
+    When `verify_pin` is true, validates the companion `.stamp` file against
+    `deps/pins.env`'s `STANC3_SRC_SHA`.
+    """
+    root = pathlib.Path(root)
+    if windows is None:
+        windows = os.name == "nt"
+    suffix = ".exe" if windows else ""
+    name = "stanli-compile" + suffix
+    if explicit is not None:
+        chosen = pathlib.Path(explicit)
+    elif env_var and os.environ.get(env_var):
+        chosen = pathlib.Path(os.environ[env_var])
+    else:
+        chosen = None
+        for hint in hints:
+            cand = pathlib.Path(hint)
+            if cand.is_file():
+                chosen = cand
+                break
+        if chosen is None:
+            embed = embed_dir(root) / name
+            deps_cli = root / "deps" / "stanc3" / name
+            if embed.is_file():
+                chosen = embed
+            elif deps_cli.is_file():
+                chosen = deps_cli
+            elif allow_fallback:
+                deps_stanc = root / "deps" / "stanc3" / ("stanc" + suffix)
+                chosen = deps_stanc if deps_stanc.is_file() else embed
+            else:
+                chosen = embed
+    if verify_pin:
+        stamp = chosen.with_name(chosen.name + ".stamp")
+        expected = pins()["STANC3_SRC_SHA"]
+        if not chosen.is_file():
+            raise RuntimeError(f"{chosen} is missing; build it with {EMBED_FIX}")
+        try:
+            fields = _stamp_fields(stamp)
+        except OSError:
+            found = "no record"
+        else:
+            found = fields.get("stanc3_src_sha") or stamp.read_text().strip()
+        if found != expected:
+            raise RuntimeError(
+                f"{chosen} was built from {found}, not STANC3_SRC_SHA={expected} "
+                f"in deps/pins.env; rebuild it with {EMBED_FIX}")
+    return chosen
+
+
 def stanli_compile():
-    return embed_dir() / "stanli-compile"
+    return embed_dir() / ("stanli-compile.exe" if os.name == "nt" else "stanli-compile")
 
 
 def parse_pins(text):
@@ -189,16 +251,14 @@ EMBED_ARTIFACTS = ("stanc_embed.o", "stanli-compile")
 EMBED_FIX = "tools/dev_setup.sh --embed --no-build"
 
 
-def active_embed_dir():
-    """The embedded-compiler directory for this tree's pins and compiler inputs.
+def active_embed_dir(root=REPO):
+    """The embedded-compiler directory for `root`'s pins and compiler inputs.
 
     Unlike embed_dir(), a failure raises instead of naming a directory that
     does not exist, because a checker that cannot find the directory would
     otherwise pass without looking at it.
     """
-    script = "source tools/stanc_embed/provenance.sh && stanc_embed_dir"
-    out = subprocess.check_output(["bash", "-c", script], cwd=REPO, text=True)
-    return pathlib.Path(out.strip())
+    return embed_dir(root, strict=True)
 
 
 def _checkout_head(path):

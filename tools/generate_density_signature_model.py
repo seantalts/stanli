@@ -43,13 +43,7 @@ from function_signature_common import (  # noqa: E402
 
 import toolchain  # noqa: E402
 
-DEFAULT_STANC = (
-    toolchain.stanli_compile()
-    if toolchain.stanli_compile().is_file()
-    else (ROOT / "deps/stanc3/stanli-compile"
-          if (ROOT / "deps/stanc3/stanli-compile").is_file()
-          else ROOT / "deps/stanc3/stanc")
-)
+DEFAULT_STANC = toolchain.resolve_stanli_compile(ROOT, env_var=None)
 DEFAULT_REGISTRY = ROOT / "build/dump_function_specs"
 DEFAULT_OUTPUT_DIR = ROOT / "tests/fixtures"
 DEFAULT_MANIFEST = ROOT / "tests/function_coverage/density_signatures_manifest.json"
