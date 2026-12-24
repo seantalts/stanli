@@ -6,4 +6,4 @@ val scalarize : Middle.Program.Typed.t -> Middle.Program.Typed.t
     tuples printed whole is the tuple of its leaf arrays, typed as the
     original. input_vars and output_vars keep their types. A statement the
     pass cannot rewrite is left as it was, unless it names a tuple already
-    split into leaves; then [Portable_mir.Not_supported] is raised. *)
+    split into leaves; then [Stanli_ir.Not_supported] is raised. *)

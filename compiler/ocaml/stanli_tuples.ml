@@ -18,7 +18,7 @@
    - input_vars and output_vars, which keep their declared types;
    - a statement the pass cannot rewrite that names no split tuple, such as
      one over a tuple of complex values, left as it was for the runtime to
-     refuse. One naming a split tuple raises Portable_mir.Not_supported. *)
+     refuse. One naming a split tuple raises Stanli_ir.Not_supported. *)
 
 open Middle
 
@@ -76,7 +76,7 @@ let rec type_tree ?(depth = 0) (t : UnsizedType.t) =
     | UTuple parts -> Node (List.map (type_tree ~depth) parts)
     | _ -> unsupported "tuple type"
 
-let scalar_ad = Portable_mir.scalar_ad
+let scalar_ad = Stanli_ir.scalar_ad
 
 let rec ad_tree (ad : UnsizedType.autodifftype) (t : UnsizedType.t) =
   if not (is_tuple t) then Leaf (scalar_ad ad)
@@ -99,7 +99,7 @@ let rec path_tree ?(path = []) (t : UnsizedType.t) =
         Node (List.mapi (fun k part -> path_tree ~path:((k + 1) :: path) part) parts)
     | _ -> unsupported "tuple type"
 
-let name_tree base t = map_tree (Portable_mir.tuple_leaf_name base) (path_tree t)
+let name_tree base t = map_tree (Stanli_ir.tuple_leaf_name base) (path_tree t)
 let flat_type t =
   match leaves (type_tree t) with
   | [leaf_t] -> leaf_t
@@ -856,7 +856,7 @@ let rec spell loc (t : UnsizedType.t) adlevel value =
    tuple component nesting, each typed as the component under the array's
    dimensions. *)
 and array_of_tuples loc (t : UnsizedType.t) adlevel value =
-  match (Portable_mir.strip_arrays 0 t, value) with
+  match (Stanli_ir.strip_arrays 0 t, value) with
   | _, Leaf v -> v
   | (depth, UTuple parts), Node values when List.length parts = List.length values ->
       let ads = tuple_component_ads adlevel parts in
@@ -915,7 +915,7 @@ let keep_unsupported state (s : stmt) what =
   | [] -> ()
   | names ->
       raise
-        (Portable_mir.Not_supported
+        (Stanli_ir.Not_supported
            ( "stanli does not support " ^ what ^ " ("
            ^ String.concat ", " names ^ ") yet" )));
   [s]
@@ -1170,7 +1170,7 @@ and rewrite_nr_call state loc pre (kind : expr Fun_kind.t) args =
                 (NRFunApp
                    ( kind
                    , [ leaf; context
-                     ; { pattern= Lit (Str, Portable_mir.tuple_leaf_name key path)
+                     ; { pattern= Lit (Str, Stanli_ir.tuple_leaf_name key path)
                        ; meta= {meta with type_= leaf.meta.type_; adlevel= DataOnly} } ] )))
             tree_leaves path_leaves)
   | CompilerInternal (FnPrint | FnReject | FnFatalError), _ ->
@@ -1289,8 +1289,6 @@ let find_tuple_stmt (s : stmt) =
              rest s.pattern) in
   search [s]
 
-(* reverse_mode_log_prob is stanc3's second copy of log_prob, so it holds a
-   tuple exactly when log_prob does. *)
 let has_tuples (mir : Program.Typed.t) =
   try
     List.iter
@@ -1303,7 +1301,7 @@ let has_tuples (mir : Program.Typed.t) =
       mir.functions_block;
     List.iter (List.iter find_tuple_stmt)
       [ mir.prepare_data; mir.log_prob; mir.generate_quantities
-      ; mir.transform_inits; mir.unconstrain_array ];
+      ; mir.transform_inits ];
     false
   with Found_tuple -> true
 
@@ -1333,15 +1331,11 @@ let scalarize (mir : Program.Typed.t) : Program.Typed.t =
               ~scopes:data_state.scopes () in
           scoped proc_state (fun () -> rewrite_block proc_state proc stmts) in
         let log_prob = section reading mir.log_prob in
-        let reverse_mode_log_prob = section reading mir.reverse_mode_log_prob in
         let generate_quantities = section reading mir.generate_quantities in
         let transform_inits = section plain mir.transform_inits in
-        let unconstrain_array = section plain mir.unconstrain_array in
         { mir with
           functions_block
         ; prepare_data
         ; log_prob
-        ; reverse_mode_log_prob
         ; generate_quantities
-        ; transform_inits
-        ; unconstrain_array })
+        ; transform_inits })

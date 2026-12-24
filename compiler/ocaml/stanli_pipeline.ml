@@ -168,7 +168,7 @@ let lower_mir ?(include_source = Frontend.Include_files.FileSystemPaths [])
 let guard f =
   match
     Common.ICE.with_exn_message (fun () ->
-        try Ok (f ()) with Portable_mir.Not_supported message -> Error message)
+        try Ok (f ()) with Stanli_ir.Not_supported message -> Error message)
   with
   | Error internal -> Error (Internal_error internal)
   | Ok (Error message) -> Error (Unsupported message)
@@ -176,10 +176,7 @@ let guard f =
 
 (* Split tuples and expand @vectorize calls into loop overloads. *)
 let split mir =
-  guard (fun () ->
-      try Stanli_vectorize.expand (Stanli_tuples.scalarize mir)
-      with Stanli_ir.Not_supported message ->
-        raise (Portable_mir.Not_supported message))
+  guard (fun () -> Stanli_vectorize.expand (Stanli_tuples.scalarize mir))
 
 (* Upstream O1 with stability preserved and loop vectorization, but without
    function inlining: the runtime inlines every call itself when it lowers
