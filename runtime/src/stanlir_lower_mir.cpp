@@ -8786,8 +8786,22 @@ Val Lowerer::free_structured(const mir::Expr& e,
   const bool refused = !free_leaf_shape(tr.kind, in_rows, in_cols, in_matrix,
                                         &rows, &cols, &out_matrix, &why) &&
                        batch > 0;
+  // Stan Math's cov_matrix_free and cholesky_factor_free refuse zero-sized
+  // leaves at runtime; free_leaf_shape accepts them for parameter declarations,
+  // and Lowerer::kernel skips zero-length outputs.
+  const bool math_refused =
+      !refused && batch > 0 &&
+      ((tr.kind == CallableTransformKind::CovMatrix && in_rows == 0) ||
+       (tr.kind == CallableTransformKind::CholeskyFactorCov && in_cols == 0));
   if (refused)
     deferred_error(MessageError::InvalidArgument, e.name + ": " + why);
+  else if (math_refused)
+    deferred_error(
+        MessageError::Domain,
+        tr.kind == CallableTransformKind::CovMatrix
+            ? "cov_matrix_free: y rows must be positive, but is 0"
+            : "cholesky_factor_free: columns of Cholesky factor must be "
+              "positive, but is 0");
   Val out;
   out.len = batch * (out_matrix ? rows * cols : rows);
   if (outer_rank) {
@@ -8807,7 +8821,7 @@ Val Lowerer::free_structured(const mir::Expr& e,
   } else {
     out.kind = ViewKind::Vector;
   }
-  if (refused) {
+  if (refused || math_refused) {
     out.known = true;
     return out;
   }
@@ -10011,6 +10025,12 @@ Val Lowerer::call(const mir::Expr& e) {
           : reduction->opcode == OP_MEAN && !autodiff(e.args[0])
               ? (uint8_t)SumGrouping::Compensated
               : (uint8_t)SumGrouping::InOrder;
+      if (opts.fold_reals && reduction->opcode == OP_MEAN && a.known &&
+          a.len > 0 && (int64_t)a.kv.size() == a.len)
+        return known_scalar(
+            reduce_row_value(ReduceOp::Sum, variant, 0, a.kv.data(), a.len) /
+                static_cast<double>(a.len),
+            false);
       return kernel(reduction->opcode, {a}, Val{}, variant,
                     reduction->activity_mask, {}, e.name);
     }
@@ -10552,6 +10572,29 @@ Val Lowerer::call(const mir::Expr& e) {
     refuse("function " + e.name);
   }
 
+  if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
+       e.name == "csr_extract_u") &&
+      e.args.size() == 1) {
+    if (std::optional<CsrTriple> csr = extract_csr_expr(e.args[0], e.name)) {
+      Val out;
+      out.known = true;
+      if (e.name == "csr_extract_w") {
+        out.kind = ViewKind::Vector;
+        out.len = (int64_t)csr->w.size();
+        out.kv = std::move(csr->w);
+      } else {
+        out.kind = ViewKind::Array;
+        out.is_int = true;
+        out.kv =
+            e.name == "csr_extract_v" ? std::move(csr->v) : std::move(csr->u);
+        out.len = (int64_t)out.kv.size();
+        out.dims = {out.len};
+      }
+      return out;
+    }
+    refuse(csr_values_message(e.name));
+  }
+
   if (e.args.size() == 1) {
     const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
     if (e.name == "prod" && !integer)
@@ -10628,30 +10671,6 @@ Val Lowerer::call(const mir::Expr& e) {
         return elementwise_unary(entry.second, 0, a, false);
       }
   }
-  if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
-       e.name == "csr_extract_u") &&
-      e.args.size() == 1) {
-    if (std::optional<CsrTriple> csr = extract_csr_expr(e.args[0], e.name)) {
-      Val out;
-      out.known = true;
-      if (e.name == "csr_extract_w") {
-        out.kind = ViewKind::Vector;
-        out.len = (int64_t)csr->w.size();
-        out.kv = std::move(csr->w);
-      } else {
-        out.kind = ViewKind::Array;
-        out.is_int = true;
-        out.kv =
-            e.name == "csr_extract_v" ? std::move(csr->v) : std::move(csr->u);
-        out.len = (int64_t)out.kv.size();
-        out.dims = {out.len};
-      }
-      return out;
-    }
-  }
-  if (e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
-      e.name == "csr_extract_u")
-    refuse(csr_values_message(e.name));
   refuse("function " + e.name);
 }
 

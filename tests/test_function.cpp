@@ -697,8 +697,8 @@ int main() {
           "    return out;\n"
           "  }\n"
           "  vector rep_local_sum(data vector x) {\n"
-          "    real s = sum(x);\n"
-          "    return rep_vector(3, to_int(s));\n"
+          "    int s = to_int(sum(x));\n"
+          "    return rep_vector(3, s);\n"
           "  }\n"
           "}\n";
       DataMap vec_arg;
