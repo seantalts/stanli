@@ -861,24 +861,19 @@ void squarev_bwd(KernelCtx& ctx) {
     dx_a(ctx, 0) += dout_a(ctx) * 2.0 * in_a(ctx, 0);
   }
 }
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE void throw_log1m_domain_error(
+    double x) {
+  stanli::checks::throw_domain_error(
+      "log1m", "x", x, "is ", ", but must be less than or equal to 1.000000");
+}
 void log1mv_fwd(KernelCtx& ctx) {
-  if (ctx.out.len == 1) {
-    const double x = ctx.in[0].data[0];
-    if (STANLI_CHECKS_UNLIKELY(x > 1.0))
-      stanli::checks::throw_domain_error(
-          "log1m", "x", x, "is ",
-          ", but must be less than or equal to 1.000000");
-    ctx.out.data[0] = std::log1p(-x);
-  } else {
-    const auto x = in_a(ctx, 0);
-    for (int64_t i = 0; i < x.size(); ++i) {
-      const double xi = x.coeff(i);
-      if (STANLI_CHECKS_UNLIKELY(xi > 1.0))
-        stanli::checks::throw_domain_error(
-            "log1m", "x", xi, "is ",
-            ", but must be less than or equal to 1.000000");
-    }
-    out_a(ctx) = (-x).log1p();
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  const int64_t n = ctx.out.len;
+  for (int64_t i = 0; i < n; ++i) {
+    const double xi = in[i];
+    if (STANLI_CHECKS_UNLIKELY(xi > 1.0)) throw_log1m_domain_error(xi);
+    out[i] = std::log1p(-xi);
   }
 }
 void log1mv_bwd(KernelCtx& ctx) {
