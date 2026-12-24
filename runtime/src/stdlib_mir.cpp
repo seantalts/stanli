@@ -944,18 +944,6 @@ std::unique_ptr<mir::FunDef> propto_terms(const mir::FunDef& src,
 
 }  // namespace
 
-const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
-                                               uint32_t active) {
-  static std::mutex lock;
-  static std::map<std::pair<const StdlibDensity*, uint32_t>,
-                  std::unique_ptr<mir::FunDef>>
-      built;
-  const std::lock_guard<std::mutex> guard(lock);
-  auto& slot = built[{&d, active}];
-  if (!slot) slot = propto_terms(d.terms, active, false);
-  return *slot;
-}
-
 std::unique_ptr<mir::FunDef> user_density_propto_terms(const mir::FunDef& f,
                                                        uint32_t active) {
   return propto_terms(f, active, true);

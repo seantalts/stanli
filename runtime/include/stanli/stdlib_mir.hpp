@@ -123,13 +123,6 @@ int stdlib_density_n_int(uint16_t opcode);
 // std::logic_error, naming it.
 const StdlibDensity* stdlib_density(uint16_t opcode);
 const StdlibDensity* stdlib_density(std::string_view name);
-// The terms of `d` for a propto call whose autodiff arguments are `active`
-// (bits over d's arguments), as the MIR interpreter runs them: each
-// additive term of the result that reads none of them becomes 0. These are
-// the terms that pass_inline_stdlib_densities drops (prune_additive_terms
-// with DropIfDisjoint). Built on first use for each mask.
-const mir::FunDef& stdlib_density_propto_terms(const StdlibDensity& d,
-                                               uint32_t active);
 // The same for a @vectorize user density `f` (mir::propto_user_density):
 // the body that both the lowering and the MIR interpreter run for a propto
 // call of it. Only a body whose early returns all return a non-finite

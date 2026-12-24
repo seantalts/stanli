@@ -26,7 +26,7 @@ stanli never generates C++ for a model. Library operations (`normal_lpdf`,
 matrix products, `exp`, ODE solvers) are compiled once into the stanli library
 (or authored in `runtime/stdlib/`). Loading a model lowers it into **StanLIR**,
 stanli's typed, structured intermediate representation (IR), optimizes it,
-differentiates it, and runs it in a flat bytecode interpreter or in code from
+differentiates it, and runs it in a direct IR walker or in code from
 stanli's own JIT: native machine code, or WebAssembly in the browser.
 
 Five terms cover most of the vocabulary in the codebase:
@@ -57,7 +57,7 @@ compact portable MIR
   |  mir_decode.cpp + mir_reader.cpp (decode, resolve, validate)
   v
 compile_model (lower.cpp, lower_direct.cpp, lower_host.cpp)
-  |  bind data, run transformed data once in MIR interpreter, lay out params
+  |  bind data, run transformed data once on StanLIR, lay out params
   v
 ir::lower_mir_model (stanlir_lower_mir.cpp)
   |  one StanLIR program for log_prob, one for write_array
@@ -69,7 +69,7 @@ build_reverse_ad + lower_to_core (stanlir_ad.cpp, stanlir_core.cpp)
   |  forward + backward StanLIR-Core functions; 64-lane SIMD block plan (stanlir_block_plan.cpp)
   v
 Executor (stanlir_model_runner.hpp) -> ir::StanLirRunner
-  |  flat VmFunc bytecode VM (stanlir_interp.cpp),
+  |  direct IR walker (stanlir_interp.cpp),
   |  native JIT (jit_veclift*.cpp over libs/veclift), or
   |  browser WASM SIMD128 JIT (the same code over veclift::compile_wasm)
   v
@@ -129,7 +129,7 @@ backward() -> gradient
      ops to StanLIR-Core.
 6. **SIMD block planning (`stanlir_block_plan.cpp`).** Single-source-of-truth
    64-lane SIMD eligibility and tile planner for forward block loops. The
-   bytecode interpreter and the JIT (native and WebAssembly) read the same
+   direct IR walker and the JIT (native and WebAssembly) read the same
    plan, so every backend produces identical bits.
 7. **Execution backends (`stanlir_model_runner.cpp`, `stanlir_runner.cpp`).**
    An [`Executor`](../runtime/include/stanli/stanlir_model_runner.hpp) owns
@@ -137,8 +137,9 @@ backward() -> gradient
    and a bump-allocated `ScratchArena`
    ([`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp)).
    - **Interpreter** ([`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp)):
-     compiles StanLIR-Core into a flat `VmFunc` bytecode stream and executes it
-     on plain `double`s, with a reusable `malloc`/`realloc` tape arena.
+     walks StanLIR-Core directly on plain `double`s over preallocated slots
+     with cached 64-lane `BlockLoopPlan` executors and a reusable
+     `malloc`/`realloc` tape arena.
    - **Native JIT** ([`jit_veclift.hpp`](../runtime/src/jit_veclift.hpp),
      [`libs/veclift`](../libs/veclift/README.md),
      [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp)):
@@ -160,7 +161,7 @@ backward() -> gradient
      lowers StanLIR-Core to veclift's IR, and `veclift::compile_wasm` turns
      it into a WebAssembly module with `f64x2` SIMD128. An engine without
      SIMD128, or a page whose Content-Security-Policy blocks compiling, runs
-     the bytecode interpreter.
+     the direct IR walker.
 
 ### Dense BLAS, ODEs, and the sampler
 
@@ -200,7 +201,7 @@ backward() -> gradient
 | [`runtime/src/stanlir_lower_mir.cpp`](../runtime/src/stanlir_lower_mir.cpp), [`callback_compile.cpp`](../runtime/src/callback_compile.cpp) | MIR-to-StanLIR lowering for models, solver callbacks, and standalone functions. |
 | [`runtime/src/stanlir_pipeline.cpp`](../runtime/src/stanlir_pipeline.cpp), [`stanlir_passes.cpp`](../runtime/src/stanlir_passes.cpp), [`stanlir_fuse_glm.cpp`](../runtime/src/stanlir_fuse_glm.cpp), [`stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp) | Canonical pass schedule, scalar/loop optimizations, GLM fusion, stdlib density inlining. |
 | [`runtime/src/stanlir_ad.cpp`](../runtime/src/stanlir_ad.cpp), [`stanlir_core.cpp`](../runtime/src/stanlir_core.cpp), [`stanlir_block_plan.cpp`](../runtime/src/stanlir_block_plan.cpp), [`stanlir_verify.cpp`](../runtime/src/stanlir_verify.cpp) | Reverse-mode AD, StanLIR-Core lowering, 64-lane SIMD block planner, IR verifier. |
-| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp) | `Executor`, `StanLirRunner`, flat `VmFunc` bytecode interpreter, JIT bridge (`JitRunner`). |
+| [`runtime/src/stanlir_model_runner.cpp`](../runtime/src/stanlir_model_runner.cpp), [`stanlir_runner.cpp`](../runtime/src/stanlir_runner.cpp), [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp), [`stanlir_jit_runner.cpp`](../runtime/src/stanlir_jit_runner.cpp) | `Executor`, `StanLirRunner`, direct IR walker (`DirectEval`), JIT bridge (`JitRunner`). |
 | [`runtime/src/jit_veclift.hpp`](../runtime/src/jit_veclift.hpp), [`jit_veclift.cpp`](../runtime/src/jit_veclift.cpp), [`jit_veclift_ops.cpp`](../runtime/src/jit_veclift_ops.cpp), [`jit_veclift_vec.cpp`](../runtime/src/jit_veclift_vec.cpp), [`jit_veclift_block.cpp`](../runtime/src/jit_veclift_block.cpp), [`jit_helpers.cpp`](../runtime/src/jit_helpers.cpp) | The JIT: lowers StanLIR-Core to veclift IR (scalar ops, vector loops, 64-lane block loops) and holds the helpers that generated code calls. |
 | [`libs/veclift/`](../libs/veclift/README.md) | SSA IR, optimizer, register allocator, and the ARM64, x86-64 and WebAssembly code generators. |
 | [`runtime/stdlib/`](../runtime/stdlib/README.md) | Stan-authored stdlib functions (`.stanfunctions`), `@vjp` pullbacks, and generated MIR/kernel tables. |

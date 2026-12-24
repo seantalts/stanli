@@ -61,7 +61,7 @@ parallel runs are byte-identical to sequential runs. See the
   full-rank ADVI, single-path Pathfinder, Laplace approximation,
   fixed-parameter sampling, and WALNUTS (R and JavaScript).
 - **Sampling starts at once, then speeds up:** the first gradients run on a
-  bytecode VM with no compile wait. Meanwhile [`veclift`](https://github.com/seantalts/veclift)
+  direct IR walker with no compile wait. Meanwhile [`veclift`](https://github.com/seantalts/veclift)
   compiles the model to machine code (on a spare core when one is free), and
   the chains switch to it mid-run with bit-identical finite results. It emits
   ARM64 NEON, x86-64 (SSE2, SSE4.1, AVX2/FMA, or opt-in AVX-512), and
@@ -185,11 +185,11 @@ correlated random effects (opt-in via `stanli.laplace_whiten` in Python or
   in browsers, Node.js, and webR). Process-once `veclift` Layer 2 micro-kernels
   also accelerate BLAS/LAPACK, block math, fused GLMs, and small-matrix linear
   algebra.
-- **Bytecode VM fallback & oracle:** before native code is ready—and on
-  W^X-restricted or JIT-disabled paths—a flat pre-decoded bytecode VM (`VmFunc`)
+- **Direct IR walker fallback & oracle:** before native code is ready—and on
+  W^X-restricted or JIT-disabled paths—a direct IR walker (`DirectEval`)
   executes immediately over preallocated slots with no compilation wait and
-  serves as the reference oracle verified bit-identical to the JIT on finite
-  values.
+  serves as the reference oracle verified bit-identical to the JIT (which
+  covers 100% of StanLIR-Core ops) on finite values.
 - **Stan-Math-in-Stan (`runtime/stdlib/`):** <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files are
   written in plain Stan (getting staging, automatic `propto` pruning, SIMD, and
   JIT compilation for free) on top of pure-double BLAS/LAPACK primitives (with

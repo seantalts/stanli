@@ -183,7 +183,7 @@ stanli draws a sharp boundary between **distributions (in Stan)** and
   path ([`recorder.hpp`](../runtime/include/stanli/recorder.hpp)), and
   pure-double analytic pullbacks and solvers across every remaining kernel.
 
-## The flat register/slot machine: `IrFrame` and the `VmFunc` bytecode VM
+## The flat register/slot machine: `IrFrame` and the `DirectEval` IR walker
 
 Replacing `clang++` with a blocking JIT still stalls short runs and fails where
 native JIT is disallowed. stanli executes `StanLIR-Core` on a **flat
@@ -201,13 +201,11 @@ preallocated register/slot machine** from millisecond zero:
   rewinds via a `Mark` at each kernel scope. Each leapfrog step copies `q` into
   the frame, runs the fixed sweeps, and copies out the gradient with zero
   hot-path heap or tape reconstruction.
-- **Flat pre-decoded bytecode VM (`VmFunc`):**
-  [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) lazily compiles
-  each StanLIR-Core function on first evaluation into a flat, pre-decoded
-  **`VmFunc`** instruction array
-  with resolved frame offsets, direct kernel descriptors, and cached 64-lane
-  `BlockLoopPlan` executors—never a recursive tree-walker. It serves three
-  roles:
+- **Direct IR walker (`DirectEval`):**
+  [`stanlir_interp.cpp`](../runtime/src/stanlir_interp.cpp) walks each
+  StanLIR-Core function directly over resolved `IrFrame` slots, direct kernel
+  descriptors, and cached 64-lane `BlockLoopPlan` executors with no bytecode
+  compilation overhead. It serves three roles:
   1. **Instant startup with no compile wait** while the JIT compiles in the
      background.
   2. **Universal W^X / no-JIT fallback** where executable mappings are denied.
@@ -241,20 +239,20 @@ AVX2 with FMA, or opt-in AVX-512 via `VECLIFT_AVX512=1`) machine code under
 the AAPCS64, Apple, SysV or Win64 calling convention:
 
 - **Background compilation with seamless handoff:** under
-  `JitMode::Auto`, sampling starts immediately on `VmFunc`. Heavy or
+  `JitMode::Auto`, sampling starts immediately on `DirectEval`. Heavy or
   dynamic-loop programs queue for compilation on the first evaluation (running
   asynchronously on a background worker when cores are free, or inline when
   chains occupy all available cores), while short programs apply a `min_runs`
   threshold (16 evaluations by default); once compiled, each runner swaps to
   native code at the next evaluation
   (`STANLI_JIT_SYNC=1` forces synchronous compile; `STANLI_DISABLE_JIT=1`
-  forces VM-only). Because `VmFunc` and the JIT agree bit-for-bit on finite
+  forces interpreter-only). Because `DirectEval` and the JIT agree bit-for-bit on finite
   values (comparing NaNs by class), draws never depend on which step the
   handoff occurs.
-- **The interpreter's arithmetic, in machine code:** generated code computes
-  each op in the interpreter's order with the interpreter's own functions,
-  and it runs `FOR_BLOCK` loops from the interpreter's block programs. An op
-  that the JIT does not lower yet calls the interpreter for that op alone.
+- **The interpreter's arithmetic, in machine code:** generated code lowers 100%
+  of StanLIR-Core ops, computes each op in the interpreter's order with the
+  interpreter's own functions, and runs `FOR_BLOCK` loops from the
+  interpreter's block programs (with no per-op interpreter fallback).
 - **64-lane SIMD loops + native `BLOCK_*` callouts:** vector loops take their
   width from the target (two lanes with NEON or SSE, four with AVX2). Heavy
   transcendentals (`log`, `exp`, `log1p`, `log1m`, `pow`, `lgamma`,
@@ -266,7 +264,7 @@ the AAPCS64, Apple, SysV or Win64 calling convention:
   arm64, `mmap`/`mprotect` on other POSIX systems, `VirtualAlloc`/`VirtualProtect`
   with registered unwind data on Windows). A child process after `fork()`
   installs its own copy of the code. If the OS denies executable mappings,
-  the runner falls back cleanly to `VmFunc`.
+  the runner falls back cleanly to `DirectEval`.
 
 ### WebAssembly SIMD128 target (`veclift::compile_wasm`)
 
@@ -287,7 +285,7 @@ WebAssembly module per program (export `e<k>` is entry k):
 - **WASM SIMD128 (`f64x2`):** shipped `stanli.wasm` is compiled with
   `-msimd128` (requiring a SIMD128-capable browser or engine). Generated
   modules run vector code as `v128` / `f64x2`. An engine without SIMD128
-  falls back to the `VmFunc` bytecode interpreter, as does a program that
+  falls back to the `DirectEval` IR walker, as does a program that
   the JIT is disabled for or cannot run. The webR runtime, a side module,
   runs the same JIT: generated modules import webR's memory and reach
   stanli's helpers through the shared function table.
@@ -409,11 +407,11 @@ numerical guarantees:
 - **Accurate first, fast always:** `kForBlock` reductions pair **pairwise SIMD
   accumulation inside each 64-element tile** with **Knuth `two_sum` compensated
   accumulation across tiles**, plus a **cold sequential scalar replay** if any
-  tile turns non-finite—replicated identically across `VmFunc` and the native
+  tile turns non-finite—replicated identically across `DirectEval` and the native
   and WASM `veclift` targets.
 - **Bit-identical interpreter and JIT:** fixed reduction order,
   `-ffp-contract=off` in C++, shared `BlockLoopPlan`, and shared math callouts
-  guarantee **`VmFunc == JIT` bit-for-bit** on finite values (and
+  guarantee **`DirectEval == JIT` bit-for-bit** on finite values (and
   matching NaN class, per [`TESTING.md`](../TESTING.md#numerical-policy)) on
   the same prepared program and platform.
 - **Verification is not correctness:** schema codegen and `verify_module`
@@ -425,7 +423,7 @@ numerical guarantees:
 | **Unoptimized vs. optimized IR** | Pass transformation bugs |
 | **Reverse AD vs. finite differences** | Differentiation and pullback bugs |
 | **stanli vs. CmdStan corpus** | Language semantics, log density, gradient, and `write_array` parity ([every model](../TESTING.md#every-model)) |
-| **Interpreter (`VmFunc`) vs. native & WASM JITs** | Backend semantic divergence and bit-exactness regressions |
+| **Interpreter (`DirectEval`) vs. native & WASM JITs** | Backend semantic divergence and bit-exactness regressions |
 | **stanli vs. 80-digit `mpmath`** | Tail accuracy, overflow, and cancellation bugs across extreme edge grids |
 | **Randomized differential fuzzer** | Nested loops, broadcasting, conditional guards, and boundary edge cases |
 
