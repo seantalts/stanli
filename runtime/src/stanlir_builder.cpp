@@ -149,8 +149,15 @@ Type plain(Type t, Elem e, uint8_t flags) {
   t.flags = flags;
   return t;
 }
+Type wider_type(const Type& a, const Type& b) {
+  // An empty vector broadcast against a scalar stays empty instead of
+  // producing a length-1 result that reads element 0 out of bounds.
+  if (a.size() == 0) return a;
+  if (b.size() == 0) return b;
+  return a.size() >= b.size() ? a : b;
+}
 Type wider(const Module& m, ValueId a, ValueId b) {
-  return m.type(a).size() >= m.type(b).size() ? m.type(a) : m.type(b);
+  return wider_type(m.type(a), m.type(b));
 }
 }  // namespace
 
@@ -286,8 +293,7 @@ ValueId Builder::binary(BinaryOp op, ValueId a, ValueId b, uint8_t law) {
 }
 
 ValueId Builder::fma(ValueId a, ValueId b, ValueId c) {
-  const ValueId ab = m_.type(a).size() >= m_.type(b).size() ? a : b;
-  const Type t = wider(m_, ab, c);
+  const Type t = wider_type(wider(m_, a, b), m_.type(c));
   return emit1(OpKind::Ternary, (uint16_t)TernaryOp::Fma, {a, b, c},
                plain(t, Elem::F64, static_var_of({a, b, c})));
 }
