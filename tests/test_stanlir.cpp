@@ -10035,7 +10035,13 @@ void test_interp_flat_vm_parity() {
     m.n_vals = 4;
     AdResult ad;
     ad.fwd_fn = fn;
-    InterpRunner r_vm(m, ad, fn);
+    // Deliberately overlapping Core storage layout to test alias-safe Add.
+    std::unique_ptr<InterpRunner> r_vm_ptr;
+    {
+      ScopedVerifyIrSuppress suppress_verify;
+      r_vm_ptr = std::make_unique<InterpRunner>(m, ad, fn);
+    }
+    InterpRunner& r_vm = *r_vm_ptr;
     const double pt[4] = {1.0, 2.0, 3.0, 5.0};
     const double lp_vm = r_vm.forward_double(pt);
     expect_true("vm_partial_overlap lp exact", same_bits(lp_vm, 39.0));

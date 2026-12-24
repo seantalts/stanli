@@ -3243,6 +3243,36 @@ void test_storage_layout_and_copy_alias_checks() {
     expect_invalid(m, IrStage::Core, "If copy-group aliasing rejected",
                    "copy aliasing");
   }
+  // For back-edge Yield runs as a parallel copy in both interpreter and JIT,
+  // so swapping carried loop args must be accepted at Core stage.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId lo = b.param(Type::scalar(Elem::I32));
+    ValueId hi = b.param(Type::scalar(Elem::I32));
+    ValueId init0 = b.param(Type::scalar());
+    ValueId init1 = b.param(Type::scalar());
+    ValueId out0 = b.new_value(Type::scalar());
+    ValueId out1 = b.new_value(Type::scalar());
+    const RegionId body{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    ValueId iv = b.new_value(Type::scalar(Elem::I32));
+    ValueId a = b.new_value(Type::scalar());
+    ValueId c = b.new_value(Type::scalar());
+    m.regions[body.v].args = {iv, a, c};
+    b.set_region(body);
+    b.emit(OpKind::Yield, 0, {c, a}, {});
+    b.set_region(m.functions[fn].body);
+    b.emit(OpKind::For, 0, {lo, hi, init0, init1}, {out0, out1}, 0, 0, 0, 1,
+           body);
+    m.functions[fn].results = {out0, out1};
+    m.storage_of = {lo.v,   hi.v, init0.v, init1.v, out0.v,
+                    out1.v, iv.v, a.v,     c.v};
+    m.val_offset = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    m.n_vals = 9;
+    expect_valid(m, IrStage::Core, "For back-edge swap accepted");
+  }
   // Bwd-local value sharing storage with a Fwd value must not be treated as
   // cross-function live across Fwd.
   {
