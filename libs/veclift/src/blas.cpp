@@ -59,31 +59,8 @@ class AlignedScratch {
   std::vector<double> heap_;
 };
 
-inline bool safe_reciprocal(double d, double* inv_out) noexcept {
-  const double ad = std::abs(d);
-  if (ad >= 1e-150 && ad <= 1e150) {
-    *inv_out = 1.0 / d;
-    return true;
-  }
-  *inv_out = 0.0;
-  return false;
-}
-
-inline double div_with_reciprocal(double v, double d, double inv_d) noexcept {
-  const double q = v * inv_d;
-  const double aq = std::abs(q);
-  if (v != 0.0 && !(aq >= 1e-300 && aq <= 1e300)) return v / d;
-  return q;
-}
-
 inline void div_col_by_diag(int64_t m, double diag, double* col) noexcept {
-  double inv_d = 0.0;
-  if (safe_reciprocal(diag, &inv_d)) {
-    for (int64_t i = 0; i < m; ++i)
-      col[i] = div_with_reciprocal(col[i], diag, inv_d);
-  } else {
-    for (int64_t i = 0; i < m; ++i) col[i] /= diag;
-  }
+  for (int64_t i = 0; i < m; ++i) col[i] /= diag;
 }
 
 #ifdef VECLIFT_BLAS_BACKEND
@@ -246,13 +223,11 @@ void org2r(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
 
 template <bool Lower, bool Trans, bool Unit, int TileJ>
 void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
-                    int64_t ldb, const double* inv) noexcept {
+                    int64_t ldb) noexcept {
   auto divk = [&](double x, int64_t k) noexcept -> double {
     if constexpr (Unit) {
       return x;
     } else {
-      const double id = inv[k];
-      if (id != 0.0) return div_with_reciprocal(x, a[k + k * lda], id);
       return x / a[k + k * lda];
     }
   };
@@ -313,23 +288,13 @@ void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
 template <bool Lower, bool Trans, bool Unit>
 void trsm_left_dispatch(int64_t m, int64_t n, const double* a, int64_t lda,
                         double* b, int64_t ldb) noexcept {
-  double inv_stack[64];
-  std::vector<double> inv_heap;
-  double* inv = inv_stack;
-  if constexpr (!Unit) {
-    if (m > 64) {
-      inv_heap.resize(static_cast<size_t>(m));
-      inv = inv_heap.data();
-    }
-    for (int64_t k = 0; k < m; ++k) safe_reciprocal(a[k + k * lda], &inv[k]);
-  }
   int64_t j = 0;
   for (; j + 7 < n; j += 8)
-    trsm_left_tile<Lower, Trans, Unit, 8>(m, a, lda, b + j * ldb, ldb, inv);
+    trsm_left_tile<Lower, Trans, Unit, 8>(m, a, lda, b + j * ldb, ldb);
   for (; j + 3 < n; j += 4)
-    trsm_left_tile<Lower, Trans, Unit, 4>(m, a, lda, b + j * ldb, ldb, inv);
+    trsm_left_tile<Lower, Trans, Unit, 4>(m, a, lda, b + j * ldb, ldb);
   for (; j < n; ++j)
-    trsm_left_tile<Lower, Trans, Unit, 1>(m, a, lda, b + j * ldb, ldb, inv);
+    trsm_left_tile<Lower, Trans, Unit, 1>(m, a, lda, b + j * ldb, ldb);
 }
 
 template <int64_t N>
@@ -688,10 +653,7 @@ void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
           int64_t lda, double* x) noexcept {
   if (n <= 0) return;
   auto div_exact = [](double num, double diag) noexcept -> double {
-    double inv_d = 0.0;
-    if (safe_reciprocal(diag, &inv_d))
-      return div_with_reciprocal(num, diag, inv_d);
-    return num / diag;  // preserves exact IEEE 0/0 -> NaN & Inf
+    return num / diag;  // preserves exact IEEE rounding, 0/0 -> NaN & Inf
   };
   if (!trans) {
     if (lower) {

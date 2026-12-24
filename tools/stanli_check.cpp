@@ -122,6 +122,8 @@ static const char* error_kind(const std::exception& e) {
   }
   if (dynamic_cast<const stanli::mir::MirError*>(&e)) return "mir_error";
   if (dynamic_cast<const stanli::CompileError*>(&e)) return "compile_error";
+  if (dynamic_cast<const stanli::tooling::CompileError*>(&e))
+    return "compile_error";
   if (dynamic_cast<const std::domain_error*>(&e)) return "domain_error";
   if (dynamic_cast<const std::out_of_range*>(&e)) return "out_of_range";
   if (dynamic_cast<const std::invalid_argument*>(&e)) return "invalid_argument";
