@@ -150,6 +150,10 @@ def _subst_worktree(repo: pathlib.Path, stanc3_src: pathlib.Path,
              cwd=repo, capture=True)
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def run_pipeline(cfg: Config) -> int:
     pins = toolchain.parse_pins((cfg.repo / "deps" / "pins.env").read_text())
     stanc3_repo = pins["STANC3_SRC_REPO"]
@@ -163,20 +167,22 @@ def run_pipeline(cfg: Config) -> int:
     print(f"ok: {cfg.stanc3_src} is at {stanc3_sha}")
 
     # 2 & 3. Run dune runtest and build or check embedded compiler.
+    def _run_native_tests(worktree: pathlib.Path, targets: str) -> None:
+        _must(["bash", "tools/stanc_embed/install_overlay.sh", "native",
+               str(worktree)],
+              cwd=cfg.repo, label="install native overlay")
+        _must(["bash", "-euo", "pipefail", "-c",
+               _opam_shell(
+                   opam_switch, worktree,
+                   f"dune runtest -j {jobs} --profile release {targets}")],
+              cwd=cfg.repo,
+              label=f"dune runtest {targets}")
+
     if cfg.check:
         with _subst_worktree(cfg.repo, cfg.stanc3_src, stanc3_sha,
                              opam_switch) as worktree:
             _step(2, "Run dune runtest src/stanc_embed test/integration/bad")
-            _must(["bash", "tools/stanc_embed/install_overlay.sh", "native",
-                   str(worktree)],
-                  cwd=cfg.repo, label="install native overlay")
-            _must(["bash", "-euo", "pipefail", "-c",
-                   _opam_shell(
-                       opam_switch, worktree,
-                       f"dune runtest -j {jobs} --profile release "
-                       "src/stanc_embed test/integration/bad")],
-                  cwd=cfg.repo,
-                  label="dune runtest src/stanc_embed test/integration/bad")
+            _run_native_tests(worktree, "src/stanc_embed test/integration/bad")
 
         _step(3, "Check embedded stanc3 artifacts")
         embed_dir = pathlib.Path(
@@ -196,8 +202,14 @@ def run_pipeline(cfg: Config) -> int:
                     f"{opam_switch}")
         print(f"ok: embedded compiler matches in {embed_dir}")
     else:
-        _step(2, "Run dune runtest src/stanc_embed test/integration/bad "
-              "(via build.sh)")
+        if _is_windows():
+            with _subst_worktree(cfg.repo, cfg.stanc3_src, stanc3_sha,
+                                 opam_switch) as worktree:
+                _step(2, "Run dune runtest test/integration/bad")
+                _run_native_tests(worktree, "test/integration/bad")
+        else:
+            _step(2, "Run dune runtest src/stanc_embed test/integration/bad "
+                  "(via build.sh)")
         _step(3, f"Build embedded compiler ({opam_switch})")
         _must(["bash", "tools/stanc_embed/build.sh",
                str(cfg.stanc3_src), opam_switch],

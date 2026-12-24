@@ -125,9 +125,8 @@ if [[ -n "$WORKTREE" ]]; then
     fi
   fi
 else
-  ACTUAL_SRC_SHA=$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)
-  if [[ "$ACTUAL_SRC_SHA" != "$STANC3_SRC_SHA" ]]; then
-    echo "stanc3 source is at ${ACTUAL_SRC_SHA:-an unknown revision}; expected $STANC3_SRC_SHA" >&2
+  if ! git -C "$SRC" cat-file -e "${STANC3_SRC_SHA}^{commit}" 2>/dev/null; then
+    echo "stanc3 source $SRC does not contain commit $STANC3_SRC_SHA" >&2
     exit 1
   fi
   OWN_WORKTREE=1

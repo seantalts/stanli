@@ -75,6 +75,7 @@ class UpdateStanc3Test(unittest.TestCase):
             with mock.patch.object(u, "_run", side_effect=fake_run), \
                     mock.patch.object(u, "_subst_worktree", side_effect=forbid_worktree), \
                     mock.patch.object(u, "_provenance_output", side_effect=fake_provenance), \
+                    mock.patch.object(u, "_is_windows", return_value=False), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = u.run_pipeline(cfg)
 
@@ -108,6 +109,45 @@ class UpdateStanc3Test(unittest.TestCase):
             self.assertTrue(any("tests/test_portable_stancjs.cjs" in s for s in joined))
             # Step 8: check_stanc3_bad.py
             self.assertTrue(any("tools/check_stanc3_bad.py" in s for s in joined))
+
+    def test_windows_write_mode_runs_bad_model_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = make_repo(root, with_build_bins=False)
+            cfg.skip_js = True
+            embed_dir = root / "deps/stanc3/embed/deadbeef01234567"
+            worktree = root / "wt/source"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, cwd, env=None, capture=False):
+                calls.append(list(cmd))
+                if cmd[:3] == ["git", "-C", str(cfg.stanc3_src)] and "rev-parse" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, f"{PIN_SHA}\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            @contextlib.contextmanager
+            def fake_worktree(repo, src, sha, switch):
+                yield worktree
+
+            with mock.patch.object(u, "_run", side_effect=fake_run), \
+                    mock.patch.object(u, "_subst_worktree", side_effect=fake_worktree), \
+                    mock.patch.object(u, "_provenance_output",
+                                      lambda repo, expr: str(embed_dir) + "\n"), \
+                    mock.patch.object(u, "_is_windows", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = u.run_pipeline(cfg)
+
+            self.assertEqual(rc, 0)
+            joined = [" ".join(c) for c in calls]
+            self.assertIn(
+                f"bash tools/stanc_embed/install_overlay.sh native {worktree}",
+                joined)
+            self.assertTrue(any(
+                "dune runtest -j 4 --profile release test/integration/bad" in s
+                for s in joined), joined)
+            self.assertIn(
+                f"bash tools/stanc_embed/build.sh {cfg.stanc3_src} stanc3-test",
+                joined)
 
     def test_check_mode_skips_rebuilds_and_passes_check_flags(self):
         with tempfile.TemporaryDirectory() as tmp:

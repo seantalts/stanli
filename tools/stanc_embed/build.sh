@@ -18,9 +18,8 @@ if [[ ! "$STANC3_SRC_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   echo "could not read an exact STANC3_SRC_SHA from deps/pins.env" >&2
   exit 1
 fi
-ACTUAL_SRC_SHA=$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)
-if [ "$ACTUAL_SRC_SHA" != "$STANC3_SRC_SHA" ]; then
-  echo "stanc3 source is at ${ACTUAL_SRC_SHA:-an unknown revision}; expected $STANC3_SRC_SHA" >&2
+if ! git -C "$SRC" cat-file -e "${STANC3_SRC_SHA}^{commit}" 2>/dev/null; then
+  echo "stanc3 source $SRC does not contain commit $STANC3_SRC_SHA" >&2
   exit 1
 fi
 OUT_DIR=$(stanc_embed_dir)
