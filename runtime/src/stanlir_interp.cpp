@@ -1439,9 +1439,13 @@ struct VmScratch {
   std::vector<double> par_buf;
   BlockScratch block;
   // The lanes of the kForChunkReduce loop that run_chunk_for runs, which
-  // TargetAdd records into while `capture` points at it.
+  // TargetAdd records into while `capture` points at it. `chunk_in_use`
+  // stays true across nested function calls that temporarily clear `capture`,
+  // so a nested chunk loop allocates its own ChunkCapture rather than
+  // overwriting the outer loop's `chunk`.
   ChunkCapture chunk;
   ChunkCapture* capture = nullptr;
+  bool chunk_in_use = false;
 };
 
 int32_t vm_run_block_for(const Module& m, uint32_t fn_idx, IrFrame& f,
@@ -1483,13 +1487,18 @@ struct ColdCtx {
   double* C_opt(ValueId v) const {
     if (v.v >= fn_.val_to_adj_cell.size()) return nullptr;
     const uint32_t cell = fn_.val_to_adj_cell[v.v];
-    return cell == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[cell];
+    if (cell == kNone) return nullptr;
+    const int64_t off = fn_.adj_cell_offset[cell];
+    return off == 0 ? f_.adj : f_.adj + off;
   }
   double* C(ValueId v) const {
-    double* p = C_opt(v);
-    if (!p) [[unlikely]]
+    if (v.v >= fn_.val_to_adj_cell.size()) [[unlikely]]
       throw std::logic_error("StanLIR: adjoint of a value without a cell");
-    return p;
+    const uint32_t cell = fn_.val_to_adj_cell[v.v];
+    if (cell == kNone) [[unlikely]]
+      throw std::logic_error("StanLIR: adjoint of a value without a cell");
+    const int64_t off = fn_.adj_cell_offset[cell];
+    return off == 0 ? f_.adj : f_.adj + off;
   }
   double* comp_of(ValueId v) const {
     if (fn_.comp_cell.empty() || v.v >= fn_.val_to_adj_cell.size())
@@ -3318,19 +3327,21 @@ struct DirectEval : ColdCtx {
           else
             c[0] += sv[0];
         } else if (ld == ls) {
-          if (ow)
-            std::memcpy(c, sv, (size_t)ld * sizeof(double));
-          else
+          if (ow) {
+            if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
+          } else {
             for (int64_t n = 0; n < ld; ++n) c[n] += sv[n];
+          }
         } else if (ld == 1) {
           double acc = ow ? 0.0 : c[0];
           for (int64_t n = 0; n < ls; ++n) acc += sv[n];
           c[0] = acc;
         } else if (ls == 1) {
-          if (ow)
-            std::fill_n(c, ld, sv[0]);
-          else
+          if (ow) {
+            if (ld > 0) std::fill_n(c, ld, sv[0]);
+          } else {
             for (int64_t n = 0; n < ld; ++n) c[n] += sv[0];
+          }
         } else {
           throw std::logic_error("StanLIR: adjoint size mismatch");
         }
@@ -3338,11 +3349,12 @@ struct DirectEval : ColdCtx {
       }
       case AdjMode::Assign: {
         const ValueId dst = in(op, 0), src = in(op, 1);
+        double* const c = C(dst);
         const int64_t ld = L(dst);
         if (ld == 1)
-          C(dst)[0] = V(src)[0];
-        else
-          std::memcpy(C(dst), V(src), (size_t)ld * sizeof(double));
+          c[0] = V(src)[0];
+        else if (ld > 1)
+          std::memcpy(c, V(src), (size_t)ld * sizeof(double));
         return;
       }
       case AdjMode::Slice: {
@@ -3356,7 +3368,7 @@ struct DirectEval : ColdCtx {
           else
             c[0] += sv[0];
         } else if (ow) {
-          std::memcpy(c, sv, (size_t)ld * sizeof(double));
+          if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
         } else {
           for (int64_t n = 0; n < ld; ++n) c[n] += sv[n];
         }
@@ -3372,7 +3384,7 @@ struct DirectEval : ColdCtx {
           else
             c[0] += f_.lp_adj;
         } else if (ow) {
-          std::fill_n(c, ld, f_.lp_adj);
+          if (ld > 0) std::fill_n(c, ld, f_.lp_adj);
         } else {
           for (int64_t n = 0; n < ld; ++n) c[n] += f_.lp_adj;
         }
@@ -3420,6 +3432,7 @@ struct DirectEval : ColdCtx {
           c[0] = acc;
           return;
         }
+        if (len == 0) return;
         const VmUnaryVRule rule{coff(dst),
                                 voff(x),
                                 voff(y),
@@ -3472,6 +3485,7 @@ struct DirectEval : ColdCtx {
             return;
           }
         }
+        if (len == 0) return;
         const VmBinRule rule{act_a ? coff(da) : kNone,
                              act_b ? coff(db) : kNone,
                              voff(a),
@@ -3501,6 +3515,8 @@ struct DirectEval : ColdCtx {
         if (act_a) (void)C(da);
         if (act_b) (void)C(db);
         if (act_c) (void)C(dc);
+        const int64_t len = L(seed);
+        if (len == 0) return;
         const uint8_t fl =
             (uint8_t)((ow ? 1u : 0u) | ((op.aux & kRuleNegProduct) ? 2u : 0u) |
                       ((op.aux & kRuleNegAddend) ? 4u : 0u));
@@ -3510,7 +3526,7 @@ struct DirectEval : ColdCtx {
                              voff(a),
                              voff(b),
                              voff(seed),
-                             (uint32_t)L(seed),
+                             (uint32_t)len,
                              (uint8_t)(L(a) == 1 ? 0 : 1),
                              (uint8_t)(L(b) == 1 ? 0 : 1),
                              (uint8_t)(L(c) == 1 ? 0 : 1),
@@ -3530,14 +3546,21 @@ struct DirectEval : ColdCtx {
                                           int64_t trip, int64_t& done) {
     std::unique_ptr<ChunkCapture> own;
     ChunkCapture* const outer = sc_.capture;
-    if (outer) own = std::make_unique<ChunkCapture>();
-    ChunkCapture& cap = outer ? *own : sc_.chunk;
+    const bool use_own = sc_.chunk_in_use || outer != nullptr;
+    if (use_own) own = std::make_unique<ChunkCapture>();
+    ChunkCapture& cap = use_own ? *own : sc_.chunk;
     double* const iv = V(body.args[0]);
+    const bool prev_in_use = sc_.chunk_in_use;
+    if (!use_own) sc_.chunk_in_use = true;
     struct Guard {
       VmScratch& sc;
       ChunkCapture* outer;
-      ~Guard() { sc.capture = outer; }
-    } guard{sc_, outer};
+      bool prev_in_use;
+      ~Guard() {
+        sc.capture = outer;
+        sc.chunk_in_use = prev_in_use;
+      }
+    } guard{sc_, outer, prev_in_use};
     const auto replay_log = [&]() {
       for (const ChunkTerm& t : cap.log) {
         if (t.compensated)
@@ -4221,6 +4244,12 @@ int32_t vm_replay_for_body(const Module& m, uint32_t fn_idx, const Region& body,
 int32_t run_direct_function(const Module& m, uint32_t fn_idx, IrFrame& frame,
                             Skips skips, VmScratch& sc,
                             BlockPlanCache* block_plans = nullptr) noexcept {
+  struct CaptureGuard {
+    VmScratch& sc;
+    ChunkCapture* saved;
+    ~CaptureGuard() { sc.capture = saved; }
+  } cap_guard{sc, sc.capture};
+  sc.capture = nullptr;
   try {
     const double outer_comp = frame.lp_comp;
     frame.lp_comp = 0.0;
