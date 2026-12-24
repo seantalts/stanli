@@ -523,6 +523,53 @@ exp_tab_f64x2_checked(float64x2_t d, uint64x2_t& all_ok) noexcept {
 }
 #endif
 
+// Vectorized table-driven exp_tab (<= 1 ULP, 99.8% bit-exact vs libm) with
+// exact std::exp fallback for |x| > kExpTabMaxAbs, +-Inf, and NaN.
+inline void exp_tab_vec(const double* __restrict in, double* __restrict out,
+                        size_t n) noexcept {
+  if (n == 0) return;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float64x2_t max_abs = vdupq_n_f64(kExpTabMaxAbs);
+  const float64x2_t zero = vdupq_n_f64(0.0);
+  uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+  size_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const float64x2_t x0 = vld1q_f64(in + i);
+    const float64x2_t x1 = vld1q_f64(in + i + 2);
+    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
+    const uint64x2_t ok1 = vcaleq_f64(x1, max_abs);
+    all_ok = vandq_u64(all_ok, vandq_u64(ok0, ok1));
+    vst1q_f64(out + i, exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+    vst1q_f64(out + i + 2, exp_tab_f64x2(vbslq_f64(ok1, x1, zero)));
+  }
+  for (; i + 2 <= n; i += 2) {
+    const float64x2_t x0 = vld1q_f64(in + i);
+    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
+    all_ok = vandq_u64(all_ok, ok0);
+    vst1q_f64(out + i, exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
+  }
+  if (i < n) out[i] = exp_scalar(in[i]);
+  if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0)
+      [[unlikely]] {
+    for (size_t j = 0; j < n; ++j)
+      if (!(std::fabs(in[j]) <= kExpTabMaxAbs)) out[j] = std::exp(in[j]);
+  }
+#else
+  uint32_t tail = 0;
+  STANLI_LANES
+  for (size_t i = 0; i < n; ++i) {
+    const double x = in[i];
+    const bool ok = std::fabs(x) <= kExpTabMaxAbs;
+    tail |= ok ? 0u : 1u;
+    out[i] = exp_tab(ok ? x : 0.0);
+  }
+  if (tail) [[unlikely]] {
+    for (size_t i = 0; i < n; ++i)
+      if (!(std::fabs(in[i]) <= kExpTabMaxAbs)) out[i] = std::exp(in[i]);
+  }
+#endif
+}
+
 // inv_logit(x) for |x| <= 700 as one lane computes it: exp_normal and one
 // division, <= 4 ULP. Outside that range, and for NaN, the caller uses Stan
 // Math's inv_logit. block_inv_logit and the log1p_exp pullback both use

@@ -5,6 +5,7 @@
 // fixed-location isotropic calls and replay Stan Math's reverse sweeps for
 // ARD and active-location paths.
 #include <stanli/block_math_prim.hpp>
+#include <stanli/gp_dist_table.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
@@ -23,71 +24,8 @@
 #include <stdexcept>
 #include <vector>
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#endif
-
 namespace stanli {
 namespace {
-
-constexpr size_t kGpVecExpMinPairs = 16;
-
-inline void gp_vec_exp(const double* __restrict in, double* __restrict out,
-                       size_t n) {
-  if (n == 0) return;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  // Vectorized table-driven exp_tab (<= 1 ULP, 0 ULP on 99.8% of inputs vs
-  // Apple libm) with exact std::exp fallback for |x| > 700, +-Inf, and NaN so
-  // ill-conditioned GP Cholesky factors (e.g. brms_gp) stay well within gate.
-  const float64x2_t max_abs = vdupq_n_f64(block_math::kExpTabMaxAbs);
-  const float64x2_t zero = vdupq_n_f64(0.0);
-  uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
-  size_t i = 0;
-  for (; i + 4 <= n; i += 4) {
-    const float64x2_t x0 = vld1q_f64(in + i);
-    const float64x2_t x1 = vld1q_f64(in + i + 2);
-    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
-    const uint64x2_t ok1 = vcaleq_f64(x1, max_abs);
-    all_ok = vandq_u64(all_ok, vandq_u64(ok0, ok1));
-    vst1q_f64(out + i, block_math::exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
-    vst1q_f64(out + i + 2, block_math::exp_tab_f64x2(vbslq_f64(ok1, x1, zero)));
-  }
-  for (; i + 2 <= n; i += 2) {
-    const float64x2_t x0 = vld1q_f64(in + i);
-    const uint64x2_t ok0 = vcaleq_f64(x0, max_abs);
-    all_ok = vandq_u64(all_ok, ok0);
-    vst1q_f64(out + i, block_math::exp_tab_f64x2(vbslq_f64(ok0, x0, zero)));
-  }
-  if (i < n) {
-    out[i] = block_math::exp_scalar(in[i]);
-  }
-  if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0)
-      [[unlikely]] {
-    for (size_t j = 0; j < n; ++j)
-      if (!(std::fabs(in[j]) <= block_math::kExpTabMaxAbs))
-        out[j] = std::exp(in[j]);
-  }
-#else
-  // Vectorized table-driven exp_tab (<= 0.501 ULP) rather than block_exp's
-  // 2-ULP SSE2 polynomial so ill-conditioned GP Cholesky factors keep
-  // sub-1e-9 log-density parity on baseline x86-64 builds.
-  uint32_t tail = 0;
-  STANLI_LANES
-  for (size_t i = 0; i < n; ++i) {
-    const double x = in[i];
-    const bool ok = std::fabs(x) <= block_math::kExpTabMaxAbs;
-    tail |= ok ? 0u : 1u;
-    out[i] = block_math::exp_tab(ok ? x : 0.0);
-  }
-  // Preserve exact std::exp rounding in subnormal/underflow/overflow tails
-  // (e.g. exp(-737) scaled by sigma^2 = 1e300).
-  if (tail) [[unlikely]] {
-    for (size_t i = 0; i < n; ++i)
-      if (!(std::fabs(in[i]) <= block_math::kExpTabMaxAbs))
-        out[i] = std::exp(in[i]);
-  }
-#endif
-}
 
 using MatD = Eigen::MatrixXd;
 using VecD = Eigen::VectorXd;
@@ -139,23 +77,6 @@ std::vector<double> gp_length_scales(const Desc& rho) {
 }
 
 template <typename F>
-inline void for_gp_blocks(int64_t n, F&& fn) {
-  constexpr int64_t block = 10;
-  size_t p = 0;
-  for (int64_t jb = 0; jb < n; jb += block) {
-    const int64_t j_end = std::min(n, jb + block);
-    for (int64_t ib = jb; ib < n; ib += block) {
-      const int64_t i_end = std::min(n, ib + block);
-      for (int64_t j = jb; j < j_end; ++j) {
-        for (int64_t i = std::max(ib, j + 1); i < i_end; ++i, ++p) {
-          fn(i, j, p);
-        }
-      }
-    }
-  }
-}
-
-template <typename F>
 inline void for_gp_blocks_rev(int64_t n, bool include_diag, F&& fn) {
   constexpr int64_t block = 10;
   if (n <= 0) return;
@@ -177,18 +98,6 @@ inline void for_gp_blocks_rev(int64_t n, bool include_diag, F&& fn) {
 
 inline double gp_sq_dist(const double* a, const double* b, int64_t d) {
   return (CMapV(a, d) - CMapV(b, d)).squaredNorm();
-}
-
-// Stan Math's squared_distance_vv_vari / _vd_vari read vari* elements
-// indirectly, so Eigen evaluates squaredNorm() as a sequential scalar loop
-// rather than packet-vectorizing.
-inline double gp_sq_dist_scalar(const double* a, const double* b, int64_t d) {
-  double s = 0.0;
-  for (int64_t k = 0; k < d; ++k) {
-    const double diff = a[k] - b[k];
-    s += diff * diff;
-  }
-  return s;
 }
 
 inline void gp_sq_dist_bwd(const double* a, const double* b, int64_t d,
@@ -387,8 +296,6 @@ struct GpCovState : KernelState {
   std::vector<double>
       d2;  // strict lower triangle in Stan Math 10x10 block order
   std::vector<double> dist;  // lazy sqrt(d2)
-  std::vector<double> exp_arg;
-  std::vector<double> exp_val;
   bool has_dist = false;
 
   void ensure_d2(const double* x, int64_t n, int64_t d, bool need_dist,
@@ -404,9 +311,7 @@ struct GpCovState : KernelState {
       cached_n = n;
       cached_d = d;
       cached_x.assign(x, x + x_len);
-      const size_t pairs =
-          static_cast<size_t>(n) * static_cast<size_t>(n > 0 ? n - 1 : 0) / 2;
-      d2.resize(pairs);
+      d2.resize(gp_pair_count(n));
       for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
         d2[p] = gp_sq_dist(x + i * d, x + j * d, d);
       });
@@ -419,6 +324,90 @@ struct GpCovState : KernelState {
     }
   }
 };
+
+// Returns the immutable prep-computed GpDistTable when present and still valid
+// for the active data binding (respecting EvalState::data_rebound).
+inline const GpDistTable* prep_dist_table(const KernelCtx& ctx, int64_t n,
+                                          int64_t d, bool need_dist) {
+  const auto* table = static_cast<const GpDistTable*>(ctx.udata);
+  if (!table || table->n != n || table->d != d) return nullptr;
+  if (need_dist && !table->has_dist) return nullptr;
+  if (table->from_data && ctx.eval_state != nullptr &&
+      ctx.eval_state->data_rebound)
+    return nullptr;
+  return table;
+}
+
+template <GpCov Family>
+inline void write_iso_gp_pairs(int64_t n, double sigma_sq,
+                               const double* __restrict arg,
+                               const double* __restrict ev,
+                               double* __restrict out) {
+  constexpr double kThird = 1.0 / 3.0;
+  for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+    double v = ev[p];
+    if constexpr (Family == kGpMatern32) {
+      const double r = -arg[p];
+      v = sigma_sq * (1.0 + r) * v;
+    } else if constexpr (Family == kGpMatern52) {
+      const double r = -arg[p];
+      v = sigma_sq * (1.0 + r + (r * r) * kThird) * v;
+    } else {
+      v *= sigma_sq;
+    }
+    out[j * n + i] = v;
+    out[i * n + j] = v;
+  });
+}
+
+inline void eval_iso_gp_cov(GpCov family, int64_t n, double sigma_sq,
+                            double diag_val, double rho,
+                            const double* __restrict d2,
+                            const double* __restrict dist, size_t pairs,
+                            double* __restrict out, ScratchArena* scratch) {
+  for (int64_t j = 0; j < n; ++j) out[j * n + j] = diag_val;
+  if (pairs == 0) return;
+  ScratchMark mark(scratch);
+  double* __restrict arg = mark.arena()->alloc<double>(pairs);
+  double* __restrict ev = mark.arena()->alloc<double>(pairs);
+  switch (family) {
+    case kGpExpQuad: {
+      const double s = -0.5 / (rho * rho);
+      for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * s;
+      break;
+    }
+    case kGpExponential: {
+      const double s = -1.0 / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = dist[p] * s;
+      break;
+    }
+    case kGpMatern32: {
+      const double s = std::sqrt(3.0) / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+      break;
+    }
+    default: {
+      const double s = std::sqrt(5.0) / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+      break;
+    }
+  }
+  block_math::exp_tab_vec(arg, ev, pairs);
+  switch (family) {
+    case kGpExpQuad:
+      write_iso_gp_pairs<kGpExpQuad>(n, sigma_sq, arg, ev, out);
+      break;
+    case kGpExponential:
+      write_iso_gp_pairs<kGpExponential>(n, sigma_sq, arg, ev, out);
+      break;
+    case kGpMatern32:
+      write_iso_gp_pairs<kGpMatern32>(n, sigma_sq, arg, ev, out);
+      break;
+    default:
+      write_iso_gp_pairs<kGpMatern52>(n, sigma_sq, arg, ev, out);
+      break;
+  }
+}
 
 KernelState* make_gp_cov_state(const KernelShape&) { return new GpCovState(); }
 
@@ -453,128 +442,22 @@ void gp_cov_fwd(KernelCtx& ctx) {
     stan::math::check_positive_finite(fn, "magnitude", sigma);
     stan::math::check_positive_finite(fn, "length scale", rho);
     if (N == 0) return;
+    const bool need_dist = mode.family != kGpExpQuad;
+    const double sigma_sq = sigma * sigma;
+    const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
+    if (const GpDistTable* table = prep_dist_table(ctx, N, D, need_dist)) {
+      eval_iso_gp_cov(mode.family, N, sigma_sq, diag_val, rho, table->d2.data(),
+                      need_dist ? table->dist.data() : nullptr,
+                      table->d2.size(), ctx.out.data, ctx_scratch(ctx));
+      return;
+    }
     GpCovState local_state;
     GpCovState& st =
         ctx.state ? *static_cast<GpCovState*>(ctx.state) : local_state;
-    const bool need_dist = mode.family != kGpExpQuad;
     st.ensure_d2(ctx.in[0].data, N, D, need_dist, fn);
-    const double sigma_sq = sigma * sigma;
-    const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
-    double* out = ctx.out.data;
-    for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
-    const size_t pairs = st.d2.size();
-    if (mode.family == kGpExpQuad) {
-      const double neg_half_inv_rho_sq = -0.5 / (rho * rho);
-      if (pairs >= kGpVecExpMinPairs) {
-        st.exp_arg.resize(pairs);
-        st.exp_val.resize(pairs);
-        double* __restrict arg = st.exp_arg.data();
-        const double* __restrict d2 = st.d2.data();
-        for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * neg_half_inv_rho_sq;
-        gp_vec_exp(arg, st.exp_val.data(), pairs);
-        const double* __restrict ev = st.exp_val.data();
-        if (sigma_sq == 1.0) {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-            const double v = ev[p];
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        } else {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-            const double v = sigma_sq * ev[p];
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        }
-      } else {
-        if (sigma_sq == 1.0) {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-            const double v = std::exp(st.d2[p] * neg_half_inv_rho_sq);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        } else {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-            const double v =
-                sigma_sq * std::exp(st.d2[p] * neg_half_inv_rho_sq);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        }
-      }
-    } else if (mode.family == kGpExponential) {
-      const double neg_inv_rho = -1.0 / rho;
-      if (pairs >= kGpVecExpMinPairs) {
-        st.exp_arg.resize(pairs);
-        st.exp_val.resize(pairs);
-        double* __restrict arg = st.exp_arg.data();
-        const double* __restrict dist = st.dist.data();
-        for (size_t p = 0; p < pairs; ++p) arg[p] = dist[p] * neg_inv_rho;
-        gp_vec_exp(arg, st.exp_val.data(), pairs);
-        const double* __restrict ev = st.exp_val.data();
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * ev[p];
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double v = sigma_sq * std::exp(st.dist[p] * neg_inv_rho);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      }
-    } else if (mode.family == kGpMatern32) {
-      const double scale = std::sqrt(3.0) / rho;
-      if (pairs >= kGpVecExpMinPairs) {
-        st.exp_arg.resize(pairs);
-        st.exp_val.resize(pairs);
-        double* __restrict arg = st.exp_arg.data();
-        const double* __restrict dist = st.dist.data();
-        for (size_t p = 0; p < pairs; ++p) arg[p] = -(scale * dist[p]);
-        gp_vec_exp(arg, st.exp_val.data(), pairs);
-        const double* __restrict ev = st.exp_val.data();
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double r = -arg[p];
-          const double v = sigma_sq * (1.0 + r) * ev[p];
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double r = scale * st.dist[p];
-          const double v = sigma_sq * (1.0 + r) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      }
-    } else {
-      const double scale = std::sqrt(5.0) / rho;
-      constexpr double kThird = 1.0 / 3.0;
-      if (pairs >= kGpVecExpMinPairs) {
-        st.exp_arg.resize(pairs);
-        st.exp_val.resize(pairs);
-        double* __restrict arg = st.exp_arg.data();
-        const double* __restrict dist = st.dist.data();
-        for (size_t p = 0; p < pairs; ++p) arg[p] = -(scale * dist[p]);
-        gp_vec_exp(arg, st.exp_val.data(), pairs);
-        const double* __restrict ev = st.exp_val.data();
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double r = -arg[p];
-          const double v = sigma_sq * (1.0 + r + (r * r) * kThird) * ev[p];
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      } else {
-        for_gp_blocks(N, [&](int64_t i, int64_t j, size_t p) {
-          const double r = scale * st.dist[p];
-          const double v =
-              sigma_sq * (1.0 + r + (r * r) * kThird) * std::exp(-r);
-          out[j * N + i] = v;
-          out[i * N + j] = v;
-        });
-      }
-    }
+    eval_iso_gp_cov(mode.family, N, sigma_sq, diag_val, rho, st.d2.data(),
+                    need_dist ? st.dist.data() : nullptr, st.d2.size(),
+                    ctx.out.data, ctx_scratch(ctx));
     return;
   }
   // Zero-heap ARD fast path for square non-periodic kernels. If any input
@@ -801,11 +684,20 @@ void gp_cov_bwd(KernelCtx& ctx) {
   }
   const int64_t n = ctx.idata[0], d = ctx.idata[1];
   if (n == 0) return;
-  GpCovState local_state;
-  GpCovState& st =
-      ctx.state ? *static_cast<GpCovState*>(ctx.state) : local_state;
   const bool need_dist = mode.family != kGpExpQuad;
-  st.ensure_d2(ctx.in[0].data, n, d, need_dist, gp_cov_fn_name(mode.family));
+  const double* d2_ptr = nullptr;
+  const double* dist_ptr = nullptr;
+  GpCovState local_state;
+  if (const GpDistTable* table = prep_dist_table(ctx, n, d, need_dist)) {
+    d2_ptr = table->d2.data();
+    dist_ptr = need_dist ? table->dist.data() : nullptr;
+  } else {
+    GpCovState& st =
+        ctx.state ? *static_cast<GpCovState*>(ctx.state) : local_state;
+    st.ensure_d2(ctx.in[0].data, n, d, need_dist, gp_cov_fn_name(mode.family));
+    d2_ptr = st.d2.data();
+    dist_ptr = need_dist ? st.dist.data() : nullptr;
+  }
 
   const double* out = ctx.out.data;
   const double* adj = ctx.out_adj_vec.data;
@@ -815,7 +707,7 @@ void gp_cov_bwd(KernelCtx& ctx) {
     for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
       const double seed = adj[i * n + j] + adj[j * n + i];
       const double weighted = out[j * n + i] * seed;
-      rho_accum += weighted * st.d2[p];
+      rho_accum += weighted * d2_ptr[p];
       covariance_sum += weighted;
     });
     rho_accum /= (rho * rho * rho);
@@ -823,7 +715,7 @@ void gp_cov_bwd(KernelCtx& ctx) {
     for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
       const double seed = adj[i * n + j] + adj[j * n + i];
       const double weighted = out[j * n + i] * seed;
-      rho_accum += weighted * st.dist[p];
+      rho_accum += weighted * dist_ptr[p];
       covariance_sum += weighted;
     });
     rho_accum /= (rho * rho);
@@ -834,7 +726,7 @@ void gp_cov_bwd(KernelCtx& ctx) {
       const double k_ij = out[j * n + i];
       const double weighted = k_ij * seed;
       covariance_sum += weighted;
-      const double r = scale * st.dist[p];
+      const double r = scale * dist_ptr[p];
       if (r > 0.0 && k_ij > 0.0) rho_accum += weighted * (r * r / (1.0 + r));
     });
     rho_accum /= rho;
@@ -845,7 +737,7 @@ void gp_cov_bwd(KernelCtx& ctx) {
       const double k_ij = out[j * n + i];
       const double weighted = k_ij * seed;
       covariance_sum += weighted;
-      const double r = scale * st.dist[p];
+      const double r = scale * dist_ptr[p];
       if (r > 0.0 && k_ij > 0.0) {
         const double r2 = r * r;
         rho_accum += weighted * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));

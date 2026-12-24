@@ -3,6 +3,7 @@
 
 #ifdef STANLI_ACCELERATE
 #include <stanli/dense_blas.hpp>
+#include <stanli/gp_dist_table.hpp>
 #endif
 #include <stanli/jit_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
@@ -252,6 +253,67 @@ static void gp_per_dimension_count(stanli::GpCov family) {
   expect_true("ARD length-scale count message " + message,
               message.find("x dimension (2) and number of length scales (3) "
                            "must match in size") != std::string::npos);
+}
+
+static void gp_dist_table_rebind_test() {
+  using namespace stanli;
+  const int n = 4, d = 2;
+  std::vector<double> x1 = {0.0, 0.1, 0.5, -0.3, 1.2, 0.7, 2.0, 1.5};
+  std::vector<double> x2 = {0.2, 0.9, 1.1, 0.4, -0.5, 2.1, 3.0, -0.2};
+  auto table = build_gp_dist_table(x1.data(), n, d, /*need_dist=*/true,
+                                   /*from_data=*/true);
+  expect_true("GpDistTable built for small finite x", table != nullptr);
+  expect_true("GpDistTable caps pairs > kGpMaxPrepPairs",
+              build_gp_dist_table(x1.data(), 800, 1, false, true) == nullptr);
+  // Check both exp_quad and matern52 with data_rebound = false vs true.
+  for (GpCov family : {kGpExpQuad, kGpMatern52}) {
+    const double sigma = 1.4, rho = 0.85;
+    int dims[] = {n, d};
+    auto eval = [&](const std::vector<double>& x, const GpDistTable* udata,
+                    bool rebound, std::vector<double>* out_k, double* out_ds,
+                    double* out_dr) {
+      EvalState es;
+      es.data_rebound = rebound;
+      out_k->assign(n * n, 0.0);
+      std::vector<double> seed(n * n, 0.25);
+      double ds = 0.0, dr = 0.0;
+      KernelCtx ctx;
+      ctx.eval_state = &es;
+      ctx.udata = udata;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 2;
+      ctx.variant = GpCovMode{family, false}.byte();
+      ctx.in[0] = {const_cast<double*>(x.data()), n * d};
+      ctx.in[1] = {const_cast<double*>(&sigma), 1};
+      ctx.in[2] = {const_cast<double*>(&rho), 1};
+      ctx.out = {out_k->data(), n * n};
+      ctx.out_adj_vec = {seed.data(), n * n};
+      ctx.in_adj[1] = {&ds, 1};
+      ctx.in_adj[2] = {&dr, 1};
+      const Kernel* k = find_kernel(OP_GP_COV);
+      k->forward(ctx);
+      k->backward(ctx);
+      *out_ds = ds;
+      *out_dr = dr;
+    };
+    std::vector<double> k_tbl, k_ref, k_reb, k_x2;
+    double ds_tbl = 0, dr_tbl = 0, ds_ref = 0, dr_ref = 0;
+    double ds_reb = 0, dr_reb = 0, ds_x2 = 0, dr_x2 = 0;
+    eval(x1, table.get(), false, &k_tbl, &ds_tbl, &dr_tbl);
+    eval(x1, nullptr, false, &k_ref, &ds_ref, &dr_ref);
+    for (size_t i = 0; i < k_tbl.size(); ++i)
+      check(k_tbl[i], k_ref[i], "GpDistTable fwd matches uncached");
+    check(ds_tbl, ds_ref, "GpDistTable ds matches uncached");
+    check(dr_tbl, dr_ref, "GpDistTable dr matches uncached");
+    // When data_rebound is set, stale udata (x1) must be bypassed for x2.
+    eval(x2, table.get(), true, &k_reb, &ds_reb, &dr_reb);
+    eval(x2, nullptr, true, &k_x2, &ds_x2, &dr_x2);
+    for (size_t i = 0; i < k_reb.size(); ++i)
+      check(k_reb[i], k_x2[i], "GpDistTable bypassed on data_rebound fwd");
+    check(ds_reb, ds_x2, "GpDistTable bypassed on data_rebound ds");
+    check(dr_reb, dr_x2, "GpDistTable bypassed on data_rebound dr");
+  }
 }
 
 static void chol(int n) {
@@ -2642,6 +2704,7 @@ int main(int argc, char** argv) {
         for (int active = 0; active < 16; ++active)
           gp_per_dimension(n, d, active, family, (active & 8) != 0);
     gp_per_dimension_count(family);
+    gp_dist_table_rebind_test();
   }
   for (auto variant :
        {stanli::kGpMatern32, stanli::kGpMatern52, stanli::kGpExponential})
