@@ -133,6 +133,39 @@ class ReviewSurfaceTest(unittest.TestCase):
             self.assertLess(res.stdout.index("`gov.yml`"), other_idx)
             self.assertGreater(res.stdout.index("`api.py`"), other_idx)
 
+    def test_diff_uses_merge_base_on_diverging_branches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [
+                    {"path": "ref.py", "category": "referees",
+                     "invariant": "inv", "check": "check ref"},
+                    {"path": "api.py", "category": "api_and_boundaries",
+                     "invariant": "inv", "check": "check api"},
+                ],
+                {"ref.py": "v0\n", "api.py": "v0\n"},
+            )
+            env = {
+                "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(root), *args], check=True,
+                               capture_output=True, text=True, env=env)
+            git("init", "-b", "main")
+            git("add", "-A")
+            git("commit", "-m", "base")
+            git("checkout", "-b", "pr")
+            (root / "api.py").write_text("pr change\n", encoding="utf-8")
+            git("commit", "-am", "pr edit")
+            git("checkout", "main")
+            (root / "ref.py").write_text("upstream change\n", encoding="utf-8")
+            git("commit", "-am", "upstream edit")
+            res = self.run_cli("--root", str(root), "--diff", "main...pr")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("`api.py`", res.stdout)
+            self.assertNotIn("`ref.py`", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

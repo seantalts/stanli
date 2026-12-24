@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--check", action="store_true")
-    mode.add_argument("--diff", metavar="BASE..HEAD")
+    mode.add_argument("--diff", metavar="BASE...HEAD")
     mode.add_argument("--diff-files", nargs="*", metavar="PATH")
     args = parser.parse_args(argv)
     root = args.root.resolve()
