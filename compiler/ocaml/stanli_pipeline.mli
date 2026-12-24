@@ -75,6 +75,6 @@ val prune_portable_procedures : Middle.Program.Typed.t -> Middle.Program.Typed.t
     that [@vjp] and [@grad] name. Exposed for tests. *)
 
 val guard : (unit -> 'a) -> ('a, error) result
-(** Run a compiler pass. [Portable_mir.Not_supported] becomes [Unsupported],
+(** Run a compiler pass. [Stanli_ir.Not_supported] becomes [Unsupported],
     and any other exception, [Stack_overflow] included, becomes
     [Internal_error]. Exposed for tests. *)

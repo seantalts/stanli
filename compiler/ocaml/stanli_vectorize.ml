@@ -24,12 +24,8 @@ let elem_suffix (fn : _ Program.fun_def) =
   | Fun_kind.FnDist (kind, _) -> Fun_kind.FnDist (kind, Unnormalized)
   | _ -> Fun_kind.FnPlain
 
-let rec strip_arrays depth = function
-  | UnsizedType.UArray inner -> strip_arrays (depth + 1) inner
-  | leaf -> (depth, leaf)
-
 let int_elements typ =
-  match snd (strip_arrays 0 typ) with
+  match snd (Stanli_ir.strip_arrays 0 typ) with
   | UnsizedType.UInt -> true
   | _ -> false
 
@@ -38,7 +34,7 @@ let real_leaf = function
   | leaf -> leaf
 
 let one_dim_container typ =
-  match strip_arrays 0 typ with
+  match Stanli_ir.strip_arrays 0 typ with
   | 1, (UnsizedType.UInt | UReal) -> true
   | 0, (UVector | URowVector) -> true
   | _ -> false
@@ -48,7 +44,7 @@ let valid_container_leaf = function
   | _ -> false
 
 let promoted_type typ =
-  let depth, leaf = strip_arrays 0 typ in
+  let depth, leaf = Stanli_ir.strip_arrays 0 typ in
   let rec wrap n t = if n = 0 then t else wrap (n - 1) (UnsizedType.UArray t) in
   wrap depth (real_leaf leaf)
 
@@ -139,7 +135,7 @@ let find_first_true l =
 let type_key (types : UnsizedType.t list) =
   Stdlib.String.concat ","
     (List.map types ~f:(fun t ->
-         let d, leaf = strip_arrays 0 t in
+         let d, leaf = Stanli_ir.strip_arrays 0 t in
          let l =
            match leaf with
            | UInt -> "i"
@@ -226,7 +222,7 @@ let rec ensure_wrapper (st : state) (f : Stmt.Located.t Program.fun_def)
     let shape = ref None in
     List.iter types ~f:(fun ty ->
         if not (is_scalar ty) then (
-          let d, leaf = strip_arrays 0 ty in
+          let d, leaf = Stanli_ir.strip_arrays 0 ty in
           if not (valid_container_leaf leaf) then
             raise
               (Stanli_ir.Not_supported
@@ -277,17 +273,10 @@ and element_call (st : state) (f : Stmt.Located.t Program.fun_def)
   let args =
     List.mapi formals ~f:(fun k (formal : Expr.Typed.t) ->
         let elem : Expr.Typed.t =
-          match direct with
-          | Some dirs -> (
-              match nth_exn dirs k with
-              | Some e -> e
-              | None ->
-                  if nth_exn container k then
-                    let ev =
-                      List.fold_left at ~init:formal.meta.type_
-                        ~f:(fun acc _ -> element_type acc) in
-                    mk_indexed formal at ev
-                  else formal)
+          let direct_k =
+            match direct with Some dirs -> nth_exn dirs k | None -> None in
+          match direct_k with
+          | Some e -> e
           | None ->
               if nth_exn container k then
                 let ev =
@@ -401,7 +390,6 @@ let rewrite_target (st : state) (e : Expr.Typed.t) : Stmt.Located.t option =
             let args = ref [] in
             let container = ref [] in
             let exts = ref [] in
-            let direct = ref [] in
             let gathered = ref [] in
             let first = ref None in
             List.iteri raw_args ~f:(fun k (a : Expr.Typed.t) ->
@@ -410,8 +398,7 @@ let rewrite_target (st : state) (e : Expr.Typed.t) : Stmt.Located.t option =
                 if is_c && Option.is_none !first then first := Some k;
                 if peel_inline a then (
                   args := a :: !args;
-                  exts := (if is_c then extents a else []) :: !exts;
-                  direct := None :: !direct)
+                  exts := (if is_c then extents a else []) :: !exts)
                 else
                   match a.pattern with
                   | Indexed
@@ -421,8 +408,7 @@ let rewrite_target (st : state) (e : Expr.Typed.t) : Stmt.Located.t option =
                         [("size", mk_stanlib "size" [idx] UInt DataOnly)]
                         :: !exts;
                       gathered := (k, base, idx) :: !gathered;
-                      args := a :: !args;
-                      direct := None :: !direct
+                      args := a :: !args
                   | _ ->
                       let local = fresh st "vectorize_arg_" in
                       let decl =
@@ -439,8 +425,7 @@ let rewrite_target (st : state) (e : Expr.Typed.t) : Stmt.Located.t option =
                       stmts := assign :: decl :: !stmts;
                       let v = mk_var local a.meta.type_ a.meta.adlevel in
                       args := v :: !args;
-                      exts := (if is_c then extents v else []) :: !exts;
-                      direct := None :: !direct);
+                      exts := (if is_c then extents v else []) :: !exts);
             let args = List.rev !args in
             let container = List.rev !container in
             let exts = List.rev !exts in

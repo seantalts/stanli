@@ -3433,33 +3433,16 @@ jobs:
            opam install . --switch=stancjs --deps-only -y &&
            opam install --switch=stancjs -y grace.0.4.1 \
              js_of_ocaml.6.4.1 js_of_ocaml-compiler.6.4.1 \
-             js_of_ocaml-ppx.6.4.1 &&
-           eval "$(opam env --switch=stancjs)" &&
-           dune subst)
-          mkdir -p deps/stanc3
-          tools/stanc_embed/install_overlay.sh js deps/stanc3-src
-          tools/stanc_embed/install_overlay.sh native deps/stanc3-src
-          (cd deps/stanc3-src &&
-           eval "$(opam env --switch=stancjs)" &&
-           dune build --profile release \
-             src/stanli_stancjs/stanli_stancjs.bc.js \
-             src/stanc_embed/stanli_compiler_cli.exe)
-          cp deps/stanc3-src/_build/default/src/stanli_stancjs/stanli_stancjs.bc.js \
-            deps/stanc3/stanli-compiler.js
-          cp deps/stanc3-src/_build/default/src/stanc_embed/stanli_compiler_cli.exe \
-            deps/stanc3/stanli-compile
-          chmod +x deps/stanc3/stanli-compile
-          source tools/stanc_embed/provenance.sh
-          stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
-            stancjs > deps/stanc3/stanli-compiler.js.stamp
-          stanc_embed_expected_stamp "$STANC3_SRC_SHA" \
-            stancjs > deps/stanc3/stanli-compile.stamp
+             js_of_ocaml-ppx.6.4.1)
+          bash tools/stanc_embed/build_js.sh \
+            --out deps/stanc3/stanli-compiler.js \
+            --stamp deps/stanc3/stanli-compiler.js.stamp \
+            --src deps/stanc3-src \
+            --switch stancjs \
+            --cli-out deps/stanc3/stanli-compile \
+            --cli-stamp deps/stanc3/stanli-compile.stamp
         env:
           OPAMYES: '1'
-
-      - name: Keep static on one line for Safari 17
-        run: |
-          tools/stanc_embed/fix_static_newline.sh deps/stanc3/stanli-compiler.js
 
       - name: Validate browser compiler provenance
         run: |

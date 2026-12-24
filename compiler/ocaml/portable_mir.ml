@@ -7,13 +7,6 @@ open Std
    UTF-8 validation, base64 envelope, and iterative stack-safe else-if chain
    emitter. *)
 
-exception Not_supported = Stanli_ir.Not_supported
-
-let tuple_leaf_name = Stanli_ir.tuple_leaf_name
-let scalar_ad = Stanli_ir.scalar_ad
-let strip_arrays = Stanli_ir.strip_arrays
-let write_array_section = Stanli_ir.write_array_section
-
 module Buffer_writer = struct
   type t =
     { mutable buf: bytes
@@ -88,7 +81,7 @@ module Buffer_writer = struct
     let continuation byte = byte land 0xc0 = 0x80 in
     let require condition =
       if not condition then
-        raise (Not_supported "string literals must be valid UTF-8") in
+        raise (Stanli_ir.Not_supported "string literals must be valid UTF-8") in
     let rec loop i =
       if i < length then
         let byte = Char.code string.[i] in
@@ -117,17 +110,17 @@ module Buffer_writer = struct
              else if byte = 0xf4 then second >= 0x80 && second <= 0x8f
              else continuation second);
           loop (i + 4))
-        else raise (Not_supported "string literals must be valid UTF-8") in
+        else raise (Stanli_ir.Not_supported "string literals must be valid UTF-8") in
     loop 0
 
   let add_string w string =
     validate_utf8 string;
     let n = String.length string in
     if n > Portable_mir_tags.max_string_bytes then
-      raise (Not_supported "portable MIR: model is too large (string limit)");
+      raise (Stanli_ir.Not_supported "portable MIR: model is too large (string limit)");
     if n > Portable_mir_tags.max_total_string_bytes - w.total_string_bytes then
       raise
-        (Not_supported "portable MIR: model is too large (total string limit)");
+        (Stanli_ir.Not_supported "portable MIR: model is too large (total string limit)");
     add_u32 w n;
     if n > 0 then (
       ensure_space w n;
@@ -141,10 +134,10 @@ module Buffer_writer = struct
   let add_list add_item w items =
     let n = List.length items in
     if n > Portable_mir_tags.max_list_items then
-      raise (Not_supported "portable MIR: model is too large (list item limit)");
+      raise (Stanli_ir.Not_supported "portable MIR: model is too large (list item limit)");
     if n > Portable_mir_tags.max_total_list_items - w.total_list_items then
       raise
-        (Not_supported
+        (Stanli_ir.Not_supported
            "portable MIR: model is too large (total list item limit)");
     w.total_list_items <- w.total_list_items + n;
     add_u32 w n;
@@ -198,7 +191,7 @@ let base64_alphabet =
 let encode_envelope (w : Buffer_writer.t) =
   let length = w.len in
   if length > Portable_mir_tags.envelope_max_payload_bytes then
-    raise (Not_supported "portable MIR: model is too large (envelope limit)");
+    raise (Stanli_ir.Not_supported "portable MIR: model is too large (envelope limit)");
   let input = w.buf in
   let magic = Portable_mir_tags.magic_v6 in
   let magic_len = Portable_mir_tags.magic_size in

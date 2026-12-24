@@ -3,16 +3,17 @@
 
 Runs the full stanc3 update pipeline from a pinned deps/stanc3-src checkout:
   1. Verifies deps/stanc3-src HEAD matches STANC3_SRC_SHA in deps/pins.env.
-  2. Runs `dune runtest src/stanc_embed test/integration/bad` in a clean
-     temporary `dune subst` worktree (never mutating deps/stanc3-src).
+  2. Runs `dune runtest src/stanc_embed test/integration/bad` (in --check mode
+     inside a temporary `dune subst` worktree; in write mode, build.sh runs it
+     once while building the embedded compiler).
   3. Builds (or checks) the embedded compiler via tools/stanc_embed/build.sh.
   4. Regenerates (or checks) runtime/stdlib/gen/stdlib_mir.inc.
   5. Regenerates (or checks) both signature manifests when dump_function_specs
      is present in --build-dir, and runs tests/test_signature_manifests.py.
   6. Checks tests/stanc3_good/data.json.gz against test/integration/good.
-  7. Rebuilds (or checks) r/inst/js/stanc.js and r/inst/js/stanc.js.src from
-     the same `dune subst` worktree, runs fix_static_newline.sh,
-     check_bundled_stanc_js.sh, and tests/test_portable_stancjs.cjs.
+  7. Rebuilds (or checks) r/inst/js/stanc.js and r/inst/js/stanc.js.src via
+     tools/stanc_embed/build_js.sh, then runs check_bundled_stanc_js.sh and
+     tests/test_portable_stancjs.cjs.
   8. Runs tools/check_stanc3_bad.py when stanli_check is present in --build-dir.
 
 Usage:
@@ -161,143 +162,119 @@ def run_pipeline(cfg: Config) -> int:
     _verify_stanc3_head(cfg.stanc3_src, stanc3_sha)
     print(f"ok: {cfg.stanc3_src} is at {stanc3_sha}")
 
-    with _subst_worktree(cfg.repo, cfg.stanc3_src, stanc3_sha,
-                         opam_switch) as worktree:
-        # 2. Run dune runtest src/stanc_embed test/integration/bad.
-        _step(2, "Run dune runtest src/stanc_embed test/integration/bad")
-        _must(["bash", "tools/stanc_embed/install_overlay.sh", "native",
-               str(worktree)],
-              cwd=cfg.repo, label="install native overlay")
-        _must(["bash", "-euo", "pipefail", "-c",
-               _opam_shell(
-                   opam_switch, worktree,
-                   f"dune runtest -j {jobs} --profile release "
-                   "src/stanc_embed test/integration/bad")],
-              cwd=cfg.repo,
-              label="dune runtest src/stanc_embed test/integration/bad")
-
-        # 3. Build or check embedded compiler via tools/stanc_embed/build.sh.
-        if cfg.check:
-            _step(3, "Check embedded stanc3 artifacts")
-            embed_dir = pathlib.Path(
-                _provenance_output(cfg.repo, "stanc_embed_dir").strip())
-            for artifact in ("stanc_embed.o", "stanli-compile"):
-                path = embed_dir / artifact
-                proc = _bash_script(
-                    cfg.repo,
-                    "source tools/stanc_embed/provenance.sh && "
-                    f"stanc_embed_artifact_matches {shlex.quote(str(path))} "
-                    f"{shlex.quote(stanc3_sha)} {shlex.quote(opam_switch)}",
-                    capture=True)
-                if proc.returncode != 0:
-                    raise PipelineError(
-                        f"{path} is missing or stale; run "
-                        f"tools/stanc_embed/build.sh {cfg.stanc3_src} "
-                        f"{opam_switch}")
-            print(f"ok: embedded compiler matches in {embed_dir}")
-        else:
-            _step(3, f"Build embedded compiler ({opam_switch})")
-            _must(["bash", "tools/stanc_embed/build.sh",
-                   str(cfg.stanc3_src), opam_switch],
-                  cwd=cfg.repo, label="tools/stanc_embed/build.sh")
-            embed_dir = pathlib.Path(
-                _provenance_output(cfg.repo, "stanc_embed_dir").strip())
-
-        stanli_compile = _find_exe(embed_dir, "stanli-compile")
-        if stanli_compile is None:
-            raise PipelineError(f"stanli-compile not found in {embed_dir}")
-
-        # 4. Regenerate or check runtime/stdlib/gen/stdlib_mir.inc.
-        _step(4, "Check stdlib MIR" if cfg.check else "Regenerate stdlib MIR")
-        stdlib_env = dict(os.environ, STANLI_COMPILE=str(stanli_compile))
-        stdlib_cmd = [sys.executable, "tools/stdlib_emit/gen_stdlib_mir.py"]
-        if cfg.check:
-            stdlib_cmd.append("--check")
-        _must(stdlib_cmd, cwd=cfg.repo, env=stdlib_env,
-              label="gen_stdlib_mir.py")
-
-        # 5. Regenerate or check both signature manifests.
-        _step(5, "Check signature manifests" if cfg.check
-              else "Regenerate signature manifests")
-        registry = _find_exe(cfg.build_dir, "dump_function_specs")
-        if registry is not None:
-            flag = ["--check"] if cfg.check else []
-            for script in ("tools/generate_density_signature_model.py",
-                           "tools/generate_builtin_signature_models.py"):
-                _must([sys.executable, script,
-                       "--stanc", str(stanli_compile),
-                       "--registry", str(registry), *flag],
-                      cwd=cfg.repo, label=script)
-        else:
-            print(f"[skip] dump_function_specs not found in {cfg.build_dir}; "
-                  "pass --build-dir to regenerate/check signature fixtures")
-        _must([sys.executable, "tests/test_signature_manifests.py"],
-              cwd=cfg.repo, label="tests/test_signature_manifests.py")
-
-        # 6. Check tests/stanc3_good/data.json.gz.
-        _step(6, "Check tests/stanc3_good/data.json.gz")
-        good_proc = _run(
-            [sys.executable, "tools/gen_stanc3_good_data.py", "--check"],
-            cwd=cfg.repo, capture=False)
-        if good_proc.returncode != 0:
-            raise PipelineError(
-                "tests/stanc3_good/data.json.gz is out of date with "
-                "test/integration/good/. New or changed .stan files require "
-                "running `python3 tools/gen_stanc3_good_data.py` (and "
-                "`python3 tools/check_stanc3_good.py --record` for new or "
-                "changed CmdStan references).")
-
-        # 7. Rebuild or check r/inst/js/stanc.js and r/inst/js/stanc.js.src.
-        if cfg.skip_js:
-            _step(7, "Skip bundled JavaScript compiler (--skip-js)")
-        elif cfg.check:
-            _step(7, "Check bundled r/inst/js/stanc.js and parity")
-            _must(["bash", "tools/check_bundled_stanc_js.sh"],
-                  cwd=cfg.repo, label="tools/check_bundled_stanc_js.sh")
-            _must(["node", "tests/test_portable_stancjs.cjs",
-                   "r/inst/js/stanc.js", str(stanli_compile)],
-                  cwd=cfg.repo, label="tests/test_portable_stancjs.cjs")
-        else:
-            _step(7, "Rebuild r/inst/js/stanc.js and provenance from worktree")
-            _must(["bash", "tools/stanc_embed/install_overlay.sh", "js",
+    # 2 & 3. Run dune runtest and build or check embedded compiler.
+    if cfg.check:
+        with _subst_worktree(cfg.repo, cfg.stanc3_src, stanc3_sha,
+                             opam_switch) as worktree:
+            _step(2, "Run dune runtest src/stanc_embed test/integration/bad")
+            _must(["bash", "tools/stanc_embed/install_overlay.sh", "native",
                    str(worktree)],
-                  cwd=cfg.repo, label="install js overlay")
+                  cwd=cfg.repo, label="install native overlay")
             _must(["bash", "-euo", "pipefail", "-c",
                    _opam_shell(
                        opam_switch, worktree,
-                       f"dune build -j {jobs} --profile release "
-                       "src/stanli_stancjs/stanli_stancjs.bc.js")],
-                  cwd=cfg.repo, label="dune build stanli_stancjs.bc.js")
-            built_js = (worktree / "_build/default/src/stanli_stancjs/"
-                        "stanli_stancjs.bc.js")
-            if not built_js.is_file():
-                raise PipelineError(f"dune did not produce {built_js}")
-            bundle = cfg.repo / "r" / "inst" / "js" / "stanc.js"
-            bundle.parent.mkdir(parents=True, exist_ok=True)
-            tmp_bundle = bundle.with_name(f"stanc.js.tmp.{os.getpid()}")
-            try:
-                shutil.copyfile(built_js, tmp_bundle)
-                os.chmod(tmp_bundle, 0o644)
-                os.replace(tmp_bundle, bundle)
-            finally:
-                tmp_bundle.unlink(missing_ok=True)
-            _must(["bash", "tools/stanc_embed/fix_static_newline.sh",
-                   str(bundle)],
-                  cwd=cfg.repo, label="fix_static_newline.sh")
-            stamp_body = _provenance_output(
+                       f"dune runtest -j {jobs} --profile release "
+                       "src/stanc_embed test/integration/bad")],
+                  cwd=cfg.repo,
+                  label="dune runtest src/stanc_embed test/integration/bad")
+
+        _step(3, "Check embedded stanc3 artifacts")
+        embed_dir = pathlib.Path(
+            _provenance_output(cfg.repo, "stanc_embed_dir").strip())
+        for artifact in ("stanc_embed.o", "stanli-compile"):
+            path = embed_dir / artifact
+            proc = _bash_script(
                 cfg.repo,
-                f"stanli_stancjs_expected_stamp "
-                f"{shlex.quote(stanc3_repo)} {shlex.quote(stanc3_sha)} "
-                f"{shlex.quote(opam_switch)}")
-            artifact_sha = toolchain.sha256_file(bundle)
-            record = cfg.repo / "r" / "inst" / "js" / "stanc.js.src"
-            record.write_text(
-                stamp_body.rstrip("\n") + f"\nartifact_sha256={artifact_sha}\n")
-            _must(["bash", "tools/check_bundled_stanc_js.sh"],
-                  cwd=cfg.repo, label="tools/check_bundled_stanc_js.sh")
-            _must(["node", "tests/test_portable_stancjs.cjs",
-                   str(bundle), str(stanli_compile)],
-                  cwd=cfg.repo, label="tests/test_portable_stancjs.cjs")
+                "source tools/stanc_embed/provenance.sh && "
+                f"stanc_embed_artifact_matches {shlex.quote(str(path))} "
+                f"{shlex.quote(stanc3_sha)} {shlex.quote(opam_switch)}",
+                capture=True)
+            if proc.returncode != 0:
+                raise PipelineError(
+                    f"{path} is missing or stale; run "
+                    f"tools/stanc_embed/build.sh {cfg.stanc3_src} "
+                    f"{opam_switch}")
+        print(f"ok: embedded compiler matches in {embed_dir}")
+    else:
+        _step(2, "Run dune runtest src/stanc_embed test/integration/bad "
+              "(via build.sh)")
+        _step(3, f"Build embedded compiler ({opam_switch})")
+        _must(["bash", "tools/stanc_embed/build.sh",
+               str(cfg.stanc3_src), opam_switch],
+              cwd=cfg.repo, label="tools/stanc_embed/build.sh")
+        embed_dir = pathlib.Path(
+            _provenance_output(cfg.repo, "stanc_embed_dir").strip())
+
+    stanli_compile = _find_exe(embed_dir, "stanli-compile")
+    if stanli_compile is None:
+        raise PipelineError(f"stanli-compile not found in {embed_dir}")
+
+    # 4. Regenerate or check runtime/stdlib/gen/stdlib_mir.inc.
+    _step(4, "Check stdlib MIR" if cfg.check else "Regenerate stdlib MIR")
+    stdlib_env = dict(os.environ, STANLI_COMPILE=str(stanli_compile))
+    stdlib_cmd = [sys.executable, "tools/stdlib_emit/gen_stdlib_mir.py"]
+    if cfg.check:
+        stdlib_cmd.append("--check")
+    _must(stdlib_cmd, cwd=cfg.repo, env=stdlib_env,
+          label="gen_stdlib_mir.py")
+
+    # 5. Regenerate or check both signature manifests.
+    _step(5, "Check signature manifests" if cfg.check
+          else "Regenerate signature manifests")
+    registry = _find_exe(cfg.build_dir, "dump_function_specs")
+    if registry is not None:
+        flag = ["--check"] if cfg.check else []
+        for script in ("tools/generate_density_signature_model.py",
+                       "tools/generate_builtin_signature_models.py"):
+            _must([sys.executable, script,
+                   "--stanc", str(stanli_compile),
+                   "--registry", str(registry), *flag],
+                  cwd=cfg.repo, label=script)
+    else:
+        print(f"[skip] dump_function_specs not found in {cfg.build_dir}; "
+              "pass --build-dir to regenerate/check signature fixtures")
+    _must([sys.executable, "tests/test_signature_manifests.py"],
+          cwd=cfg.repo, label="tests/test_signature_manifests.py")
+
+    # 6. Check tests/stanc3_good/data.json.gz.
+    _step(6, "Check tests/stanc3_good/data.json.gz")
+    good_proc = _run(
+        [sys.executable, "tools/gen_stanc3_good_data.py", "--check"],
+        cwd=cfg.repo, capture=False)
+    if good_proc.returncode != 0:
+        raise PipelineError(
+            "tests/stanc3_good/data.json.gz is out of date with "
+            "test/integration/good/. New or changed .stan files require "
+            "running `python3 tools/gen_stanc3_good_data.py` (and "
+            "`python3 tools/check_stanc3_good.py --record` for new or "
+            "changed CmdStan references).")
+
+    # 7. Rebuild or check r/inst/js/stanc.js and r/inst/js/stanc.js.src.
+    if cfg.skip_js:
+        _step(7, "Skip bundled JavaScript compiler (--skip-js)")
+    elif cfg.check:
+        _step(7, "Check bundled r/inst/js/stanc.js and parity")
+        _must(["bash", "tools/check_bundled_stanc_js.sh"],
+              cwd=cfg.repo, label="tools/check_bundled_stanc_js.sh")
+        _must(["node", "tests/test_portable_stancjs.cjs",
+               "r/inst/js/stanc.js", str(stanli_compile)],
+              cwd=cfg.repo, label="tests/test_portable_stancjs.cjs")
+    else:
+        _step(7, "Rebuild r/inst/js/stanc.js and provenance via build_js.sh")
+        bundle = cfg.repo / "r" / "inst" / "js" / "stanc.js"
+        record = cfg.repo / "r" / "inst" / "js" / "stanc.js.src"
+        _must(["bash", "tools/stanc_embed/build_js.sh",
+               "--out", str(bundle),
+               "--stamp", str(record),
+               "--src", str(cfg.stanc3_src),
+               "--switch", opam_switch,
+               "--jobs", str(jobs)],
+              cwd=cfg.repo, label="tools/stanc_embed/build_js.sh")
+        _must(["bash", "tools/check_bundled_stanc_js.sh"],
+              cwd=cfg.repo, label="tools/check_bundled_stanc_js.sh")
+        _must(["node", "tests/test_portable_stancjs.cjs",
+               str(bundle), str(stanli_compile)],
+              cwd=cfg.repo, label="tests/test_portable_stancjs.cjs")
 
     # 8. Run test_stanc3_bad if stanli_check exists in --build-dir.
     _step(8, "Run test_stanc3_bad")
