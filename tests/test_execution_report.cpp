@@ -4,7 +4,6 @@
 #include <stanli/compile.hpp>
 #include <stanli/dae.hpp>
 #include <stanli/density_registry.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/optable.hpp>
@@ -331,7 +330,6 @@ void check_site_payload_helpers() {
 
 int main() {
   using namespace stanli;
-  const std::map<std::string, const mir::FunDef*> funs;
   ExecutionTrace outer, inner;
   outer.forbid_mir = true;
   {
@@ -339,7 +337,7 @@ int main() {
     {
       ExecutionTraceScope b(inner);
       try {
-        MirInterp in(funs, "quoted\"context\n");
+        record_interpreter_event("quoted\"context\n", "construct");
       } catch (const std::runtime_error&) {
       }  // speculative refusal must not hide it
     }
@@ -352,11 +350,12 @@ int main() {
       refused = true;
     }
     check(refused, "sticky strict check after a swallowed exception");
-    std::thread worker([&] { MirInterp in(funs, "other_thread"); });
+    std::thread worker(
+        [&] { record_interpreter_event("other_thread", "construct"); });
     worker.join();
     check(outer.events.size() == 1, "thread-local trace isolation");
   }
-  MirInterp unobserved(funs, "outside_scope");
+  record_interpreter_event("outside_scope", "construct");
   check(outer.events.size() == 1 && inner.events.size() == 1,
         "scope restoration");
   auto escaped = parse(execution_trace_report(outer));

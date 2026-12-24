@@ -7,9 +7,11 @@
 #include "env_helpers.hpp"
 #include "portable_mir_writer.hpp"
 
-#include <stanli/mir_decode.hpp>
 #include <stanli/compile.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/container_shape.hpp>
+#include <stanli/mir_decode.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 
@@ -31,7 +33,6 @@ namespace {
 using stanli::CompiledModel;
 using stanli::DataMap;
 using stanli::Executor;
-using stanli::MirInterp;
 using stanli::mir::Expr;
 using stanli::mir::Stmt;
 using stanli::mir::Transform;
@@ -89,9 +90,25 @@ Stmt structured_check(Transform::Kind kind, UnsizedLeaf leaf,
   return s;
 }
 
-MirInterp interp() {
-  static const std::map<std::string, const stanli::mir::FunDef*> no_funs;
-  return MirInterp(no_funs, "structured FnCheck test");
+void run_prepare_stmt(const std::vector<Stmt>& body,
+                      const stanli::ir::OuterValue& x_view,
+                      const std::vector<double>& x_vals) {
+  stanli::ir::PrepareDataOptions opts;
+  opts.bind_data = [&](const std::string& name, stanli::ir::OuterValue* view,
+                       std::vector<double>* vals) {
+    if (name != "x") return false;
+    *view = x_view;
+    *vals = x_vals;
+    return true;
+  };
+  const auto res =
+      stanli::ir::lower_mir_prepare_data(body, 0, body.size(), opts);
+  if (!res.ok) throw std::runtime_error(res.why);
+  if (res.needs_run && res.program) {
+    stanli::ir::StanLirRunner run(res.program);
+    std::vector<double> out((size_t)res.program->n_outputs());
+    run.forward_values(nullptr, out.empty() ? nullptr : out.data());
+  }
 }
 
 struct LeafCase {
@@ -154,15 +171,23 @@ Outcome stan_outcome(const LeafCase& c, const std::vector<double>& x) {
   });
 }
 
-Outcome interp_outcome(const LeafCase& c, const std::vector<double>& x) {
-  auto m = interp();
-  DataMap::Entry e;
-  e.r = x;
-  e.dims = c.leaf == UnsizedLeaf::Matrix ? std::vector<int64_t>{c.rows, c.cols}
-                                         : std::vector<int64_t>{c.rows};
-  m.env()["x"] = std::move(e);
+Outcome stanlir_outcome(const LeafCase& c, const std::vector<double>& x) {
+  stanli::ir::OuterValue view;
+  view.active = false;
+  view.static_var = false;
+  if (c.leaf == UnsizedLeaf::Matrix) {
+    view.kind = stanli::ViewKind::Matrix;
+    view.rows = c.rows;
+    view.cols = c.cols;
+    view.len = c.rows * c.cols;
+    view.dims = {c.rows, c.cols};
+  } else {
+    view.kind = stanli::ViewKind::Vector;
+    view.len = c.rows;
+    view.dims = {c.rows};
+  }
   const Stmt s = structured_check(c.kind, c.leaf);
-  return outcome([&] { (void)m.exec(s); });
+  return outcome([&] { run_prepare_stmt({s}, view, x); });
 }
 
 void test_leaf_oracles() {
@@ -259,26 +284,25 @@ void test_leaf_oracles() {
     const Outcome bad = stan_outcome(c, c.bad);
     check(good == Outcome::Accepted, std::string(c.name) + " oracle good");
     check(bad != Outcome::Accepted, std::string(c.name) + " oracle bad");
-    check(interp_outcome(c, c.good) == good,
-          std::string(c.name) + " interpreter good parity");
-    check(interp_outcome(c, c.bad) == bad,
-          std::string(c.name) + " interpreter bad parity");
+    check(stanlir_outcome(c, c.good) == good,
+          std::string(c.name) + " StanLIR good parity");
+    check(stanlir_outcome(c, c.bad) == bad,
+          std::string(c.name) + " StanLIR bad parity");
 
     std::vector<double> nan = c.good;
     if (!nan.empty()) nan[0] = std::numeric_limits<double>::quiet_NaN();
-    check(interp_outcome(c, nan) == stan_outcome(c, nan),
-          std::string(c.name) + " interpreter NaN parity");
+    check(stanlir_outcome(c, nan) == stan_outcome(c, nan),
+          std::string(c.name) + " StanLIR NaN parity");
   }
 
-  // Tolerance is owned by Stan Math; the interpreter must not substitute a
-  // hand-rolled equality test.
+  // Tolerance is owned by Stan Math; StanLIR must match its exact boundary.
   LeafCase simplex = cases[0];
   simplex.good = {0.2, 0.3, 0.5 + 0.5e-8};
   simplex.bad = {0.2, 0.3, 0.5 + 2e-8};
-  check(interp_outcome(simplex, simplex.good) ==
+  check(stanlir_outcome(simplex, simplex.good) ==
             stan_outcome(simplex, simplex.good),
         "simplex tolerance accepted parity");
-  check(interp_outcome(simplex, simplex.bad) ==
+  check(stanlir_outcome(simplex, simplex.bad) ==
             stan_outcome(simplex, simplex.bad),
         "simplex tolerance rejected parity");
 
@@ -288,7 +312,7 @@ void test_leaf_oracles() {
     c.rows = 0;
     c.cols = c.leaf == UnsizedLeaf::Matrix ? 0 : 1;
     c.good.clear();
-    check(interp_outcome(c, c.good) == stan_outcome(c, c.good),
+    check(stanlir_outcome(c, c.good) == stan_outcome(c, c.good),
           std::string(c.name) + " zero-leaf parity");
   }
 
@@ -296,9 +320,9 @@ void test_leaf_oracles() {
     LeafCase thin{"thin_sum_to_zero", Transform::SumToZero, UnsizedLeaf::Matrix,
                   shape.first,        shape.second,         {1, -1, 0},
                   {1, 0, 0}};
-    check(interp_outcome(thin, thin.good) == stan_outcome(thin, thin.good),
+    check(stanlir_outcome(thin, thin.good) == stan_outcome(thin, thin.good),
           "thin sum-to-zero matrix accepted parity");
-    check(interp_outcome(thin, thin.bad) == stan_outcome(thin, thin.bad),
+    check(stanlir_outcome(thin, thin.bad) == stan_outcome(thin, thin.bad),
           "thin sum-to-zero matrix rejected parity");
   }
 }
@@ -324,28 +348,37 @@ void test_nested_layout_and_malformed() {
   const Stmt nested =
       structured_check(Transform::Simplex, UnsizedLeaf::Vector, 2);
   auto run = [&](std::vector<double> x, std::vector<int64_t> shape) {
-    auto m = interp();
-    DataMap::Entry e;
-    e.r = std::move(x);
-    e.dims = std::move(shape);
-    m.env()["x"] = std::move(e);
-    return outcome([&] { (void)m.exec(nested); });
+    stanli::ir::OuterValue view;
+    view.kind = stanli::ViewKind::Array;
+    view.leaf = stanli::ViewKind::Vector;
+    view.dims = shape;
+    view.len = stanli::checked_container_size(shape, "nested");
+    view.active = false;
+    view.static_var = false;
+    const auto graph_x = x.empty() ? std::vector<double>{}
+                                   : stanli::graph_container_order(x, shape, 2);
+    return outcome([&] { run_prepare_stmt({nested}, view, graph_x); });
   };
   check(run(encoded(-1), dims) == Outcome::Accepted,
-        "nested first-index-fast simplex leaves are gathered in Stan order");
+        "nested simplex leaves are gathered in Stan order");
 
-  auto m = interp();
-  DataMap::Entry bad;
-  bad.r = encoded(1);
-  bad.dims = dims;
-  m.env()["x"] = std::move(bad);
-  bool named_second = false;
-  try {
-    (void)m.exec(nested);
-  } catch (const std::domain_error& e) {
-    named_second = std::string(e.what()).find("x[1][2]") != std::string::npos;
+  {
+    stanli::ir::OuterValue view;
+    view.kind = stanli::ViewKind::Array;
+    view.leaf = stanli::ViewKind::Vector;
+    view.dims = dims;
+    view.len = 18;
+    view.active = false;
+    view.static_var = false;
+    const auto graph_bad = stanli::graph_container_order(encoded(1), dims, 2);
+    bool named_second = false;
+    try {
+      run_prepare_stmt({nested}, view, graph_bad);
+    } catch (const std::domain_error& e) {
+      named_second = std::string(e.what()).find("x[1][2]") != std::string::npos;
+    }
+    check(named_second, "nested structured checks retain leaf order and name");
   }
-  check(named_second, "nested structured checks retain leaf order and name");
   check(run({}, {2, 0, 3}) == Outcome::Accepted,
         "zero middle array extent executes no leaf checks");
 
@@ -388,29 +421,51 @@ void test_nested_layout_and_malformed() {
   check(lowered_named_second,
         "contiguous lowered nested leaves retain failure order and name");
 
-  Stmt wrong_arity = nested;
-  wrong_arity.fn_args.push_back(var("x", UnsizedLeaf::Vector, 2));
-  auto malformed = interp();
-  malformed.env()["x"].r = encoded(-1);
-  malformed.env()["x"].dims = dims;
-  check(outcome([&] { (void)malformed.exec(wrong_arity); }) == Outcome::Other,
-        "structured check rejects malformed arity");
+  {
+    Stmt wrong_arity = nested;
+    wrong_arity.fn_args.push_back(var("x", UnsizedLeaf::Vector, 2));
+    stanli::ir::OuterValue view;
+    view.kind = stanli::ViewKind::Array;
+    view.leaf = stanli::ViewKind::Vector;
+    view.dims = dims;
+    view.len = 18;
+    view.active = false;
+    view.static_var = false;
+    const auto graph_ok = stanli::graph_container_order(encoded(-1), dims, 2);
+    check(outcome([&] { run_prepare_stmt({wrong_arity}, view, graph_ok); }) ==
+              Outcome::Other,
+          "structured check rejects malformed arity");
+  }
 
-  Stmt wrong_leaf =
-      structured_check(Transform::Simplex, UnsizedLeaf::RowVector);
-  auto wrong_type = interp();
-  wrong_type.env()["x"].r = {0.2, 0.3, 0.5};
-  wrong_type.env()["x"].dims = {3};
-  check(outcome([&] { (void)wrong_type.exec(wrong_leaf); }) == Outcome::Other,
-        "simplex check rejects row-vector MIR");
+  {
+    Stmt wrong_leaf =
+        structured_check(Transform::Simplex, UnsizedLeaf::RowVector);
+    stanli::ir::OuterValue view;
+    view.kind = stanli::ViewKind::RowVector;
+    view.len = 3;
+    view.dims = {3};
+    view.active = false;
+    view.static_var = false;
+    check(outcome([&] {
+            run_prepare_stmt({wrong_leaf}, view, {0.2, 0.3, 0.5});
+          }) == Outcome::Other,
+          "simplex check rejects row-vector MIR");
+  }
 
-  auto wrong_width = interp();
-  wrong_width.env()["x"].r = {0.5, 0.5};
-  wrong_width.env()["x"].dims = {3};
-  const Stmt simplex =
-      structured_check(Transform::Simplex, UnsizedLeaf::Vector);
-  check(outcome([&] { (void)wrong_width.exec(simplex); }) == Outcome::Other,
-        "structured check rejects inconsistent stored width");
+  {
+    stanli::StructuredCheckSpec mismatch_spec;
+    mismatch_spec.kind = Transform::Simplex;
+    mismatch_spec.leaf = stanli::StructuredLeaf::Vector;
+    mismatch_spec.storage = stanli::StructuredStorage::ContiguousLeaves;
+    mismatch_spec.name = "x";
+    mismatch_spec.dims = {3};
+    const std::vector<double> short_buf{0.5, 0.5};
+    check(outcome([&] {
+            stanli::check_structured_value(
+                short_buf.data(), (int64_t)short_buf.size(), mismatch_spec);
+          }) == Outcome::Other,
+          "structured check rejects inconsistent stored width");
+  }
 
   LeafCase rectangular_corr{"rectangular_corr",
                             Transform::Correlation,
@@ -419,7 +474,7 @@ void test_nested_layout_and_malformed() {
                             3,
                             {1, 0, 0, 1, 0, 0},
                             {}};
-  check(interp_outcome(rectangular_corr, rectangular_corr.good) ==
+  check(stanlir_outcome(rectangular_corr, rectangular_corr.good) ==
             stan_outcome(rectangular_corr, rectangular_corr.good),
         "rectangular correlation error parity");
   LeafCase short_cholesky{"short_cholesky",
@@ -429,33 +484,84 @@ void test_nested_layout_and_malformed() {
                           3,
                           {1, 0, 0, 1, 0, 0},
                           {}};
-  check(interp_outcome(short_cholesky, short_cholesky.good) ==
+  check(stanlir_outcome(short_cholesky, short_cholesky.good) ==
             stan_outcome(short_cholesky, short_cholesky.good),
         "M below N cholesky-factor error parity");
 }
 
 void test_declaration_geometry_is_evaluated_once() {
-  auto m = interp();
-  DataMap::Entry k;
-  k.is_int = true;
-  k.i = {3};
-  k.r = {3.0};
-  m.env()["K"] = k;
+  auto lit_int = [](long v) {
+    Expr e;
+    e.kind = Expr::LitInt;
+    e.lit_i = v;
+    e.unsized = {0, UnsizedLeaf::Int};
+    e.data_only = true;
+    return e;
+  };
+  auto lit_real = [](double v) {
+    Expr e;
+    e.kind = Expr::LitReal;
+    e.lit = v;
+    e.unsized = {0, UnsizedLeaf::Real};
+    e.data_only = true;
+    return e;
+  };
+  Stmt decl_k;
+  decl_k.kind = Stmt::Decl;
+  decl_k.decl_id = "K";
+  decl_k.decl_type.base = "SInt";
+  Stmt init_k;
+  init_k.kind = Stmt::Assignment;
+  init_k.lhs = "K";
+  init_k.rhs = lit_int(3);
 
-  Stmt decl;
-  decl.kind = Stmt::Decl;
-  decl.decl_id = "x";
-  decl.decl_type.base = "SVector";
-  decl.decl_type.dims = {var("K", UnsizedLeaf::Int)};
-  (void)m.exec(decl);
-  m.env()["x"].r = {0.2, 0.3, 0.5};
-  m.env()["x"].dims = {3};
+  Stmt decl_x;
+  decl_x.kind = Stmt::Decl;
+  decl_x.decl_id = "x";
+  decl_x.decl_type.base = "SVector";
+  decl_x.decl_type.dims = {var("K", UnsizedLeaf::Int)};
 
-  m.env()["K"].i = {4};
-  m.env()["K"].r = {4.0};
+  Expr vec_lit;
+  vec_lit.kind = Expr::FunApp;
+  vec_lit.fn_lib = Expr::Lib::Internal;
+  vec_lit.name = "FnMakeRowVec";
+  vec_lit.unsized = {0, UnsizedLeaf::RowVector};
+  vec_lit.data_only = true;
+  vec_lit.args = {lit_real(0.2), lit_real(0.3), lit_real(0.5)};
+  Expr col_lit;
+  col_lit.kind = Expr::FunApp;
+  col_lit.fn_lib = Expr::Lib::StanLib;
+  col_lit.name = "Transpose__";
+  col_lit.unsized = {0, UnsizedLeaf::Vector};
+  col_lit.data_only = true;
+  col_lit.args = {std::move(vec_lit)};
+
+  Stmt assign_x;
+  assign_x.kind = Stmt::Assignment;
+  assign_x.lhs = "x";
+  assign_x.rhs = std::move(col_lit);
+
+  Stmt mutate_k;
+  mutate_k.kind = Stmt::Assignment;
+  mutate_k.lhs = "K";
+  mutate_k.rhs = lit_int(4);
+
   const Stmt simplex =
       structured_check(Transform::Simplex, UnsizedLeaf::Vector);
-  check(outcome([&] { (void)m.exec(simplex); }) == Outcome::Accepted,
+
+  const std::vector<Stmt> body{decl_k,   init_k,   decl_x,
+                               assign_x, mutate_k, simplex};
+  stanli::ir::PrepareDataOptions opts;
+  check(outcome([&] {
+          const auto res =
+              stanli::ir::lower_mir_prepare_data(body, 0, body.size(), opts);
+          if (!res.ok) throw std::runtime_error(res.why);
+          if (res.needs_run && res.program) {
+            stanli::ir::StanLirRunner run(res.program);
+            std::vector<double> out((size_t)res.program->n_outputs());
+            run.forward_values(nullptr, out.empty() ? nullptr : out.data());
+          }
+        }) == Outcome::Accepted,
         "structured check reuses declaration-time dimensions");
 }
 

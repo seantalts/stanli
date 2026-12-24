@@ -203,13 +203,11 @@ forms and canonicalizing `Copy` and `Reduce` ops) and verifies every invariant.
   WebAssembly module that shares `env.memory` zero-copy with `stanli.wasm`
   and runs vector code as `f64x2` (`v128`) SIMD128.
 
-### Where `MirInterp` runs
+### Where `transformed data` runs
 
-`transformed data` (not present in this small model) runs once at model load on
-the double-only MIR interpreter
-([`runtime/include/stanli/mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)),
-which also answers data-only size/condition probes during lowering. `log_prob`
-and `write_array` always execute as StanLIR-Core.
+`transformed data` (not present in this small model) lowers through the same
+MIR-to-StanLIR compiler once at model load and evaluates on the StanLIR
+interpreter, alongside `log_prob`, `write_array`, and `transform_inits`.
 
 ## Part 2: a branch on a parameter
 

@@ -3451,7 +3451,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
         deferred_error(MessageError::InvalidArgument, message);
         return;
       }
-      if (rhs.len != base.len)
+      if (rhs.len != base.len ||
+          (base.len != 0 && assign_dims(rhs) != assign_dims(base)))
         refuse("assignment to " + s.lhs + " changes its size");
     }
     Val v = rhs;
@@ -5175,8 +5176,8 @@ Lowerer::Selection Lowerer::select(const Val& base,
         sel.shift.valid() ? b_.binary(BinaryOp::IAdd, sel.shift, term) : term;
   };
   // Stan Math's name for a single or multi index into axis k
-  // (stan/model/indexing/rvalue.hpp and assign.hpp; the same labels as
-  // mir_interp.hpp). Empty where its message is not reproduced.
+  // (stan/model/indexing/rvalue.hpp and assign.hpp). Empty where its message
+  // is not reproduced.
   const auto label = [&](size_t k, bool multi) -> std::string {
     if (k < depth) {
       if (multi)
@@ -6810,8 +6811,8 @@ Val Lowerer::make_array(const mir::Expr& e) {
     for (Val& p : parts) p = to_real(p);
   Val out;
   out.is_int = !real;
-  // A matrix literal: row vectors, column-major once built. MirInterp
-  // reads FnMakeArray with a matrix type the same way.
+  // A matrix literal: row vectors, column-major once built. FnMakeArray with
+  // a matrix type follows the same layout.
   if (mir::is_unsized(e, mir::UnsizedLeaf::Matrix)) {
     if (parts.empty()) refuse("matrix literal has no rows");
     for (const Val& q : parts)
@@ -8342,19 +8343,29 @@ Val Lowerer::view_mismatch(const mir::Expr& e, const Val& a, const Val& b) {
     if (v.kind == ViewKind::RowVector) return {1, v.len};
     return {v.len, 1};
   };
-  if (matrix_operator && e.args.size() == 2 && a.kind != ViewKind::Array &&
-      b.kind != ViewKind::Array) {
-    // The rev overloads of add and subtract name their arguments a and b.
-    const std::string op = matrix_operator;
-    const bool rev = (var_operand(e.args[0]) || var_operand(e.args[1])) &&
-                     (op == "add" || op == "subtract");
+  if (e.args.size() == 2 && a.kind != ViewKind::Array &&
+      b.kind != ViewKind::Array && !a.scalar() && !b.scalar()) {
+    // The rev overloads of add and subtract name their arguments a and b;
+    // matrix operators use m1/m2; vectorized binary functions use
+    // "Binary function: x (...) and y (...)".
     const auto [ra, ca] = extents(a);
     const auto [rb, cb] = extents(b);
+    if (matrix_operator) {
+      const std::string op = matrix_operator;
+      const bool rev = (var_operand(e.args[0]) || var_operand(e.args[1])) &&
+                       (op == "add" || op == "subtract");
+      deferred_error(MessageError::InvalidArgument,
+                     op + ": " + (rev ? "a" : "m1") + " (" +
+                         std::to_string(ra) + ", " + std::to_string(ca) +
+                         ") and " + (rev ? "b" : "m2") + " (" +
+                         std::to_string(rb) + ", " + std::to_string(cb) +
+                         ") must match in size");
+      return a;
+    }
     deferred_error(MessageError::InvalidArgument,
-                   op + ": " + (rev ? "a" : "m1") + " (" + std::to_string(ra) +
-                       ", " + std::to_string(ca) + ") and " +
-                       (rev ? "b" : "m2") + " (" + std::to_string(rb) + ", " +
-                       std::to_string(cb) + ") must match in size");
+                   "Binary function: x (" + std::to_string(ra) + ", " +
+                       std::to_string(ca) + ") and y (" + std::to_string(rb) +
+                       ", " + std::to_string(cb) + ") must match in size");
     return a;
   }
   refuse(e.name + " on different logical views");
@@ -10015,12 +10026,36 @@ Val Lowerer::call(const mir::Expr& e) {
   if (e.name == "fma" && e.args.size() == 3) {
     const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1])),
               c = to_real(expr(e.args[2]));
+    const Val* args[3] = {&a, &b, &c};
+    const auto extents = [](const Val& v) -> std::pair<int64_t, int64_t> {
+      if (v.kind == ViewKind::Matrix) return {v.rows, v.cols};
+      if (v.kind == ViewKind::RowVector) return {1, v.len};
+      return {v.len, 1};
+    };
     Val shape = a;
-    for (const Val* x : {&a, &b, &c}) {
+    size_t first = 0;
+    bool have_container = !a.scalar();
+    for (size_t k = 0; k < 3; ++k) {
+      const Val* x = args[k];
       if (x->kind == ViewKind::Array) refuse("array arithmetic in " + e.name);
       if (x->scalar()) continue;
-      if (!shape.scalar() && shape.len != x->len)
-        refuse("fma on different lengths");
+      if (have_container &&
+          (shape.kind != x->kind || shape.len != x->len ||
+           (shape.kind == ViewKind::Matrix &&
+            (shape.rows != x->rows || shape.cols != x->cols)))) {
+        const auto [ra, ca] = extents(shape);
+        const auto [rb, cb] = extents(*x);
+        const char n1 = "xyz"[first];
+        const char n2 = "xyz"[k];
+        deferred_error(MessageError::InvalidArgument,
+                       std::string("fma: ") + n1 + " (" + std::to_string(ra) +
+                           ", " + std::to_string(ca) + ") and " + n2 + " (" +
+                           std::to_string(rb) + ", " + std::to_string(cb) +
+                           ") must match in size");
+        return shape;
+      }
+      if (!have_container) first = k;
+      have_container = true;
       shape = *x;
     }
     shape.known = false;

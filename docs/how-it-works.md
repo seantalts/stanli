@@ -214,11 +214,9 @@ preallocated register/slot machine** from millisecond zero:
   3. **Bit-exact reference oracle** cross-checked against the native and WASM
      `veclift` JIT targets in CI.
 
-Alongside StanLIR, a double-only tree-walking MIR interpreter, **`MirInterp`**
-([`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)), handles
-`transformed data`, constrained initial values, data-only lowering probes and
-standalone tuple-returning functions, and never runs in the sampler's
-`log_prob` gradient hot loop.
+Every execution phase — `transformed data`, `transform_inits`, `log_prob`,
+`write_array`, solver callbacks, and standalone functions — lowers through the
+same MIR-to-StanLIR compiler (`stanlir_lower_mir.cpp`) and runs on StanLIR.
 
 ## One unified `veclift` JIT over the same Core IR, with no C++ compiler
 

@@ -252,9 +252,9 @@ struct Paths {
   uint64_t diagnostics = 0;
   int64_t table_calls = 0;
   int ode = 0;
-  int ode_prog = 0;         // right-hand side compiled
-  int ode_direct_rk = 0;    // eligible and enabled coupled RK45/CKRK path
-  int ode_interp = 0;       // right-hand side falls back to MirInterp under var
+  int ode_prog = 0;       // right-hand side compiled
+  int ode_direct_rk = 0;  // eligible and enabled coupled RK45/CKRK path
+  int ode_interp = 0;     // uncompiled right-hand side (legacy count, always 0)
   std::string wa = "none";  // none | empty | graph
   size_t wa_columns = 0;
 
@@ -689,8 +689,7 @@ class Matrix {
       return std::move(res_);
     }
     res_.paths = base.paths;
-    // An ODE whose right-hand side runs in MirInterp costs about a hundred
-    // ordinary evaluations, so those models are compared at point 0 only.
+    // Uncompiled ODE callbacks (always 0 now) are compared at point 0 only.
     const int points = base.paths.ode_interp > 0 ? 1 : opt_.points;
     if ((int)base.points.size() > points) base.points.resize(points);
     runs.push_back(std::move(base));

@@ -95,9 +95,8 @@ backward() -> gradient
    portable MIR into `mir::Stmt` / `mir::Expr`, resolves names, and rejects
    unrecognized nodes loudly.
 3. **Data preparation (`lower.cpp`, `lower_direct.cpp`, `lower_host.cpp`).**
-   Binds data, evaluates `transformed data` once in the MIR interpreter
-   ([`mir_interp.hpp`](../runtime/include/stanli/mir_interp.hpp)), computes
-   parameter/output layouts, and prepares solver hooks
+   Binds data, lowers and evaluates `transformed data` once on StanLIR,
+   computes parameter/output layouts, and prepares solver hooks
    ([`lower_solver_hooks.cpp`](../runtime/src/lower_solver_hooks.cpp)). In
    threaded builds, `write_array` can lower on a second thread in parallel with
    `log_prob` (`CompileOptions::parallel_write_array` / `STANLI_PARALLEL_WA`).
@@ -286,15 +285,7 @@ First decide which layer owns the function:
    See [`runtime/stdlib/README.md`](../runtime/stdlib/README.md) for the full
    conventions, intrinsics, check ordering, and tests.
 
-2. **Transformed-data-only (MIR interpreter).**
-   A function that appears only in `transformed data` needs no StanLIR form or
-   kernel: add a branch to `eval_fun` in
-   [`runtime/src/mir_interp.cpp`](../runtime/src/mir_interp.cpp), or for `_rng`
-   functions to [`runtime/src/rng_draw.cpp`](../runtime/src/rng_draw.cpp).
-   Generated quantities and solver callbacks lower to StanLIR and have no
-   interpreter fallback.
-
-3. **Native C++ kernel.**
+2. **Native C++ kernel.**
    - For simple scalar densities, CDFs, or unary/binary math functions, add one
      entry to the matching X-macro list in
      [`optable.hpp`](../runtime/include/stanli/optable.hpp) — this generates

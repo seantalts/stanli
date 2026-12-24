@@ -2,7 +2,8 @@
 // objects in this file are test-only deep-comparison values; the wire encoder
 // below mirrors the production OCaml layout for malformed-input coverage.
 #include <stanli/compile.hpp>
-#include <stanli/mir_interp.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 
 #include <stan/math.hpp>
 #include <stanli/mir_decode.hpp>
@@ -748,7 +749,7 @@ void check_full_span_assignment_lowering() {
                          "full-span vector orientation mismatch");
   }
 
-  // A transformed-data scalar array reaches MirInterp during concrete data
+  // A transformed-data scalar array lowers through StanLIR during concrete data
   // specialization, then the program consumes the assigned values.
   {
     std::string fixture = slurp("tests/fixtures/rangeclamp.mir");
@@ -1135,20 +1136,27 @@ void check_multi_results() {
   data.log_prob.back().target.args[1].data_only = false;
   const Density prepared = density(write_portable(data), DataMap{}, 3.0);
   check(prepared.value == 16.0 && prepared.gradient == 4.0,
-        "the MIR interpreter assigns each result in transformed data");
+        "transformed data assigns each tuple result");
 
-  // The interpreter's entry point for a function returning a tuple.
+  // Standalone StanLIR entry point for a function returning a tuple.
   std::map<std::string, const mir::FunDef*> functions;
   for (const mir::FunDef& f : decoded.fun_defs)
     functions[mir::function_key(f)] = &f;
-  MirInterp interpreter(functions, "test");
-  DataMap::Entry x;
-  x.r = {3.0};
-  const std::vector<DataMap::Entry> results =
-      interpreter.call_values(decoded.fun_defs[0], {x});
-  check(results.size() == 2 && results[0].r == std::vector<double>{9.0} &&
-            results[1].r == std::vector<double>{3.0, 3.0},
-        "the interpreter returns each result of a function returning a "
+  ir::CallbackArg x_arg;
+  x_arg.len = 1;
+  const ir::LowerResult standalone = ir::compile_standalone_function(
+      decoded.fun_defs[0], functions, {x_arg}, false);
+  bool tuple_ok = standalone.ok && standalone.out_views.size() == 2 &&
+                  standalone.program->n_outputs() == 3;
+  if (tuple_ok) {
+    ir::StanLirRunner run(standalone.program);
+    const double x_val = 3.0;
+    std::vector<double> out(3);
+    run.forward_values(&x_val, out.data());
+    tuple_ok = out == std::vector<double>{9.0, 3.0, 3.0};
+  }
+  check(tuple_ok,
+        "standalone StanLIR returns each result of a function returning a "
         "tuple");
 
   // Validation.

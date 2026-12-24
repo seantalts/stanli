@@ -1,8 +1,8 @@
 // One graph-kernel call over a flat buffer, and one callable constraint
-// transform over a flat buffer: the adapters that the MIR interpreter
-// (mir_interp.hpp) and constraint kernels use to reach the same kernels
-// and transforms as the graph. Values are laid out in one flat buffer;
-// a call names where each input, its output and its scratch live in it.
+// transform over a flat buffer: the adapters that constraint kernels and
+// tests use to reach the same kernels and transforms as StanLIR. Values are
+// laid out in one flat buffer; a call names where each input, its output and
+// its scratch live in it.
 #ifndef STANLI_KERNEL_CALL_HPP
 #define STANLI_KERNEL_CALL_HPP
 

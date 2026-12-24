@@ -1,14 +1,14 @@
-// Keep graph, MIR double/var, and StanLIR callback unary semantics aligned with
-// Stan Math. Raw finite bits pin the shared pullback expression's ordering;
-// NaNs are compared by category because payload bits are not Stan semantics.
+// Keep graph and StanLIR unary semantics aligned with Stan Math. Raw finite
+// bits pin the shared pullback expression's ordering; NaNs are compared by
+// category because payload bits are not Stan semantics.
 #include "oplist.hpp"
 #include <stanli/mir.hpp>
-#include <stanli/mir_interp.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/callback.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -39,7 +39,6 @@ const UnsizedView kMatrix{0, UnsizedLeaf::Matrix};
 const UnsizedView kRealArray{1, UnsizedLeaf::Real};
 const UnsizedView kIntArray{1, UnsizedLeaf::Int};
 
-using stanli::MirInterp;
 using stanli::mir::Expr;
 using stanli::mir::FunDef;
 using stanli::mir::Stmt;
@@ -166,14 +165,27 @@ void expect_same(const std::string& name, const Observation& got,
               want.gradient);
 }
 
-Observation mir_double(const std::string& name, double x,
-                       std::optional<double> seed = {}) {
+Observation stanlir_double(const std::string& name, double x,
+                           std::optional<double> seed = {}) {
   return capture([&] {
-    FunDef f = unary_rhs(name, seed);
+    FunDef f;
+    f.name = "unary_fn";
+    f.arg_names = {"x"};
+    f.arg_views = {kReal};
+    f.results = {kReal};
+    Expr value = call(name, {variable("x", kReal)}, kReal);
+    if (seed) value = call("Times__", {std::move(value), lit(*seed)}, kReal);
+    f.body = {returning(std::move(value))};
     const std::map<std::string, const FunDef*> defs{{f.name, &f}};
-    MirInterp interp(defs, "unary double");
-    const auto out = interp.call(f, {{0}, {1}, {x}, {1.25}}, {{2}});
-    return std::pair{out.at(0), 0.0};
+    stanli::ir::CallbackArg arg;
+    arg.len = 1;
+    const stanli::ir::LowerResult r =
+        stanli::ir::compile_standalone_function(f, defs, {arg}, false);
+    if (!r.ok) throw std::runtime_error("StanLIR refused: " + r.why);
+    stanli::ir::StanLirRunner run(r.program);
+    double out = 0.0;
+    run.forward_values(&x, &out);
+    return std::pair{out, 0.0};
   });
 }
 
@@ -278,7 +290,24 @@ void check_row(const std::string& name, uint16_t opcode, double x,
                                : stan(x, seed, std::forward<Oracle>(oracle));
   Observation want_double = want;
   want_double.gradient = 0;
-  expect_same(name + " MIR<double>", mir_double(name, x, seed), want_double);
+  // StanLIR evaluates scalar lgamma and erfc via block_math (within 1 ULP of
+  // libm/Stan Math).
+  const Observation got_sl = stanlir_double(name, x, seed);
+  if ((name == "lgamma" || name == "erfc") &&
+      want_double.category == Category::Value &&
+      got_sl.category == Category::Value && !std::isnan(want_double.value)) {
+    const uint64_t g = bits(got_sl.value), w = bits(want_double.value);
+    const uint64_t diff = g > w ? g - w : w - g;
+    if (std::signbit(got_sl.value) != std::signbit(want_double.value) ||
+        diff > 1) {
+      ++failures;
+      std::printf("FAIL %-35s got %.17g want %.17g (%llu ULP)\n",
+                  (name + " StanLIR<double>").c_str(), got_sl.value,
+                  want_double.value, (unsigned long long)diff);
+    }
+  } else {
+    expect_same(name + " StanLIR<double>", got_sl, want_double);
+  }
   expect_same(name + " graph", graph(opcode, x, seed), want);
 }
 
@@ -373,11 +402,8 @@ void test_program_and_topology() {
 // derivative of an algorithm (AS121, differentiated through stan-math's own
 // tape), so it has no closed form to put in the shared list; std_normal_qf
 // is stanc3's alias for inv_Phi; minus and plus are the named spellings of
-// the unary operators. Each is wired by hand in lower.cpp AND in
-// mir_interp.hpp, so each is checked on the graph and on both interpreter
-// routes -- teaching the graph and not the interpreter is what let a
-// two-argument log_sum_exp leave transformed-data elements uninitialized
-// with no error raised anywhere.
+// the unary operators. Each is wired by hand in StanLIR lowering and checked
+// on both the graph and StanLIR lowering routes.
 void test_manual_unaries() {
   for (std::optional<double> seed :
        {std::optional<double>{}, std::optional<double>{0.7}}) {
@@ -388,12 +414,12 @@ void test_manual_unaries() {
     check_row("minus", stanli::OP_NEG, 0.37, seed,
               [](const stan::math::var& x) { return -x; });
     // plus is the identity: the lowering hands back its operand and there
-    // is no opcode to run, so only the interpreter routes have code here.
+    // is no opcode to run.
     const Observation want =
         stan(0.37, seed, [](const stan::math::var& x) { return x; });
     Observation want_double = want;
     want_double.gradient = 0;
-    expect_same("plus MIR<double>", mir_double("plus", 0.37, seed),
+    expect_same("plus StanLIR<double>", stanlir_double("plus", 0.37, seed),
                 want_double);
   }
 }
@@ -443,17 +469,24 @@ void expect_close(const std::string& name, double got, double want,
 void test_vector_sin_values() {
   FunDef f;
   f.name = "vector_rhs";
-  f.arg_names = {"t", "y", "theta", "x_r", "x_i"};
-  f.arg_views = {{0, UnsizedLeaf::Real},
-                 {0, UnsizedLeaf::Vector},
-                 {0, UnsizedLeaf::Vector},
-                 {1, UnsizedLeaf::Real},
-                 {1, UnsizedLeaf::Int}};
+  f.arg_names = {"theta"};
+  f.arg_views = {kVector};
+  f.results = {kVector};
   f.body = {returning(call("sin", {variable("theta", kVector)}, kVector))};
   const std::map<std::string, const FunDef*> defs{{f.name, &f}};
   const std::vector<double> theta{-0.4, 0.2, 0.7};
-  MirInterp interp(defs, "vector unary");
-  auto out = interp.call(f, {{0.0}, {1.0}, theta, {1.25}}, {{2}});
+  stanli::ir::CallbackArg arg;
+  arg.len = (int)theta.size();
+  const stanli::ir::LowerResult r =
+      stanli::ir::compile_standalone_function(f, defs, {arg}, false);
+  if (!r.ok) {
+    ++failures;
+    std::printf("FAIL vector unary sin compile: %s\n", r.why.c_str());
+    return;
+  }
+  stanli::ir::StanLirRunner run(r.program);
+  std::vector<double> out((size_t)r.program->n_outputs());
+  run.forward_values(theta.data(), out.data());
   if (out.size() != theta.size()) {
     ++failures;
     std::printf("FAIL vector unary sin size: got %zu want %zu\n", out.size(),
@@ -643,8 +676,8 @@ void test_own_formula_true_values() {
     const Observation g = graph(r.opcode, r.x);
     Observation g_double = g;
     g_double.gradient = 0;
-    expect_same(tag + " MIR<double> matches graph", mir_double(r.name, r.x),
-                g_double);
+    expect_same(tag + " StanLIR<double> matches graph",
+                stanlir_double(r.name, r.x), g_double);
     if (g.category != Category::Value) {
       ++failures;
       std::printf("FAIL %s threw %s\n", tag.c_str(), g.detail.c_str());

@@ -1,6 +1,5 @@
-// Tests on MIR statements that the MIR interpreter (mir_interp.cpp) and the
-// MIR-to-StanLIR lowering (stanlir_lower_mir.cpp) both make, stated once.
-// Each caller reports a failed test in its own way.
+// Shared predicates on MIR statements used by MIR-to-StanLIR lowering
+// (stanlir_lower_mir.cpp).
 //
 // The helpers live in their own namespace and are called qualified, so an
 // unqualified call with mir:: arguments never finds them by argument-dependent
