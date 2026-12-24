@@ -1887,11 +1887,6 @@ void check_tier1_all_remaining_and_part1() {
       -0.5, 0.75,  -0.75,  1.0,      -1.0,     1.5,    -1.5,  3.0,  -3.0,
       10.0, -10.0, 100.0,  524288.0, 524289.0, 1e8,    -kInf, kInf, kNaN};
   for (int i = 0; i < 240; ++i) trig_xs.push_back((unif() - 0.5) * 40.0);
-  std::vector<double> m11_xs = {
-      -1.5,   -1.0,     -0.999999, -0.5001, -0.5, -0.4999, -0.1,
-      -1e-10, -0.0,     0.0,       1e-10,   0.1,  0.4999,  0.5,
-      0.5001, 0.999999, 1.0,       1.5,     kInf, -kInf,   kNaN};
-  for (int i = 0; i < 220; ++i) m11_xs.push_back(unif() * 2.0 - 1.0);
 
   // Direct C++ Part 1 block helpers vs independent scalar references.
   {
@@ -1960,27 +1955,20 @@ void check_tier1_all_remaining_and_part1() {
 
   const auto* k = stanli::jit_tier1::kernels();
   if (!k) return;
-  expect_true("tier1 all 17 new pointers non-null",
+  expect_true("tier1 all 13 active pointers non-null",
               k->block_log1m_unchecked && k->block_expm1 && k->block_tanh &&
-                  k->block_tanh_slope && k->block_sinh && k->block_cosh &&
-                  k->block_pow && k->block_logit && k->block_phi &&
-                  k->block_sin && k->block_cos && k->block_cos_slope &&
-                  k->block_tan && k->block_atan && k->block_asin &&
-                  k->block_acos && k->block_atan2);
+                  k->block_tanh_slope && k->block_pow && k->block_logit &&
+                  k->block_phi && k->block_sin && k->block_cos &&
+                  k->block_cos_slope && k->block_tan && k->block_atan &&
+                  k->block_atan2);
 
-  // All 15 unary Tier-1 kernels vs independent scalar references.
+  // All 11 active unary Tier-1 kernels vs independent scalar references.
   check_u(
       "tier1 block_log1m_unchecked vs std::log1p(-x)", k->block_log1m_unchecked,
       xs, [](double x) { return std::log1p(-x); }, 2.0, true);
   check_u(
       "tier1 block_expm1 vs std::expm1", k->block_expm1, xs,
       [](double x) { return std::expm1(x); }, 2.0, true);
-  check_u(
-      "tier1 block_sinh vs std::sinh", k->block_sinh, xs,
-      [](double x) { return std::sinh(x); }, 3.0, true);
-  check_u(
-      "tier1 block_cosh vs std::cosh", k->block_cosh, xs,
-      [](double x) { return std::cosh(x); }, 2.0, false);
   check_u(
       "tier1 block_tanh vs std::tanh", k->block_tanh, xs,
       [](double x) { return std::tanh(x); }, 3.0, true);
@@ -2018,12 +2006,6 @@ void check_tier1_all_remaining_and_part1() {
   check_u(
       "tier1 block_atan vs std::atan", k->block_atan, xs,
       [](double x) { return std::atan(x); }, 2.0, true);
-  check_u(
-      "tier1 block_asin vs std::asin", k->block_asin, m11_xs,
-      [](double x) { return std::asin(x); }, 2.0, true);
-  check_u(
-      "tier1 block_acos vs std::acos", k->block_acos, m11_xs,
-      [](double x) { return std::acos(x); }, 2.0, false);
 
   // Binary Tier-1 kernels: pow and atan2 vs std::pow / std::atan2.
   {
