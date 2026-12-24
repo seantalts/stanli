@@ -280,16 +280,16 @@ use `init_radius=0` for CmdStan's `init=0`.
   `num_paths=1`.
 - **Standalone generated quantities:** Not yet available over an earlier
   fit's draws.
-- **fork():** If the process forks while a thread is in a call on a Model,
-  native calls on that Model in the child raise `RuntimeError`; build a new
-  Model there. A child that forks from inside a callback, such as progress
-  output, must leave with `os._exit()` or `exec()`. A Model that no thread
-  was using keeps working in the child on Linux. Other platforms, macOS among
-  them, do not promise that native code works after fork(), so there build
-  Models after `exec()`, for example with the `"spawn"` start method of
-  `multiprocessing`. The child does not reset the native runtime's own
-  locks, so a fork while another thread compiles Stan source or writes a
-  native diagnostic can leave a call in the child waiting forever.
+- **fork():** `Model` and `Function` handles are bound to the process that
+  created them. After `os.fork()`, native calls on an inherited handle in the
+  child process raise `RuntimeError`, while `close()` and garbage collection
+  return without freeing the parent's native handle. Build a fresh `Model` or
+  `Function` in the child (for example from a fork-safe `stan_to_mir()`
+  string), or use the `"spawn"` start method of `multiprocessing`. A child
+  that forks from inside a callback, such as progress output, must leave with
+  `os._exit()` or `exec()`. Other platforms, macOS among them, do not promise
+  that native code works after `fork()`, and the native runtime's own shared
+  locks are not reset across `fork()`.
 - **Jacobian toggle:** The first `optimize(jacobian=False)` call compiles a
   second log-density program without Jacobian terms.
 
