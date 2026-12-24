@@ -37,8 +37,6 @@ int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                             const PassOptions& opt,
                                             int64_t min_k = 1);
 int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx);
-int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
-                                    const PassOptions& opt);
 std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
                                                          ValueId sum,
                                                          ValueId comp,
@@ -693,7 +691,7 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                      OpId hoist_root = {}, OpId hoist_to = {});
 // Whether op may throw wherever it runs: its flags say so, or it checks a
 // domain when it runs, even one that a proof showed to hold at its position.
-bool op_can_ever_throw(const Op& op);
+bool op_can_ever_throw(const Module& m, const Op& op);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 ValueId inline_const_i1(Builder& b, bool v);
 

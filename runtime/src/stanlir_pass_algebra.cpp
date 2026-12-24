@@ -1421,12 +1421,14 @@ class Licm {
   bool invariant_reject_if(OpId li, OpId if_oi, const Op& op) const {
     if (op.kind != OpKind::If || op.n_out != 0 || op.n_regions != 2)
       return false;
-    auto is_empty = [&](int arm) {
-      const Region& r = m_.region(op, arm);
+    auto is_empty_region = [&](RegionId r_id) {
+      const Region& r = m_.region(r_id);
       return r.ops.size() == 1 && m_.op(r.ops[0]).kind == OpKind::Yield;
     };
-    auto is_reject_only = [&](int arm) {
-      const Region& r = m_.region(op, arm);
+    auto is_reject_only_region = [&](auto&& self, RegionId r_id,
+                                     int depth) -> bool {
+      if (depth > 8) return false;
+      const Region& r = m_.region(r_id);
       bool has_reject = false;
       for (OpId oi : r.ops) {
         const Op x = m_.op(oi);
@@ -1435,14 +1437,31 @@ class Licm {
           has_reject = true;
           continue;
         }
+        if (x.kind == OpKind::If && x.n_out == 0 && x.n_regions == 2 &&
+            !(x.law & kIfPushBit)) {
+          const bool e0 = is_empty_region(x.region_id(0));
+          const bool e1 = is_empty_region(x.region_id(1));
+          const bool r0 = !e0 && self(self, x.region_id(0), depth + 1);
+          const bool r1 = !e1 && self(self, x.region_id(1), depth + 1);
+          if ((e0 && r1) || (e1 && r0) || (r0 && r1)) {
+            has_reject = true;
+            continue;
+          }
+          return false;
+        }
         if (!pure_kind(m_, x) || op_is_pinned(x) ||
             op_may_throw_at(li, x, oi, if_oi))
           return false;
       }
       return has_reject;
     };
-    return (is_empty(1) && is_reject_only(0)) ||
-           (is_empty(0) && is_reject_only(1));
+    const bool e0 = is_empty_region(op.region_id(0));
+    const bool e1 = is_empty_region(op.region_id(1));
+    const bool r0 =
+        !e0 && is_reject_only_region(is_reject_only_region, op.region_id(0), 0);
+    const bool r1 =
+        !e1 && is_reject_only_region(is_reject_only_region, op.region_id(1), 0);
+    return (e1 && r0) || (e0 && r1) || (r0 && r1);
   }
 
   // Whether op may throw once hoisted to the front of loop li. An op inside
@@ -2266,7 +2285,6 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx) {
   }
   fold_constants_post_ad(m, fn_idx);
   dead_code(m, fn_idx);
-  pass_remat_tape(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
 }
 

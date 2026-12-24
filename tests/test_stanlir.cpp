@@ -592,10 +592,10 @@ void test_loop_adjoints() {
   const OpId bf = first_for(m, m.functions[M->ad.bwd_fn].body);
   expect_true("loop: both sweeps loop", ff.valid() && bf.valid());
   if (!ff.valid() || !bf.valid()) return;
-  // The trip index, both exps and their sum, as before.
+  // The trip index and both exps; their sum s = e1 + e2 is rematerialized.
   const int64_t pushed = pushed_doubles(m, m.op(ff).region_id(0));
-  expect_true("loop: four doubles per trip, got " + std::to_string(pushed),
-              pushed == 4);
+  expect_true("loop: three doubles per trip, got " + std::to_string(pushed),
+              pushed == 3);
   // The carried sum's cell (read, zeroed, added to) and the two parameters;
   // no temporary has a cell.
   const int adj = adjoint_ops(m, m.op(bf).region_id(0));

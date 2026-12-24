@@ -3441,12 +3441,43 @@ class LoopDataHoistAndSpec {
 
   void walk(RegionId r, Scope& sc) {
     if (sc.T <= 0 || *eval_count_ >= budget_->max_eval_ops) return;
+    bool can_drop_top_check = (r == m_.functions[fn_].body && sc.loops.empty());
     for (OpId oi : m_.region(r).ops) {
       if (*eval_count_ >= budget_->max_eval_ops) return;
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Yield || op.kind == OpKind::Const ||
           op.kind == OpKind::Arg)
         continue;
+      if (can_drop_top_check && op.kind == OpKind::If && op.n_out == 0 &&
+          !(op.law & kIfPushBit) && !(op.flags & kKeepUnread) &&
+          data_check_only_subtree(m_, op)) {
+        const vector<ValueId> reads = all_reads(m_, op);
+        bool all_known_uniform = true;
+        vector<const ValEntry*> rvals;
+        rvals.reserve(reads.size());
+        for (ValueId rv : reads) {
+          const ValEntry* ve = lookup(rv, sc);
+          if (!ve || !ve->uniform || stage_.of(rv).kind == Stage::Gradient) {
+            all_known_uniform = false;
+            break;
+          }
+          rvals.push_back(ve);
+        }
+        if (all_known_uniform) {
+          for (size_t k = 0; k < reads.size(); ++k)
+            ev_->set(reads[k], rvals[k]->data.data());
+          int64_t budget = std::min<int64_t>(
+              std::max<int64_t>(0, budget_->max_eval_ops - *eval_count_),
+              65536);
+          if (ev_->run_counted(oi, &budget)) {
+            dead_checks_.push_back(oi);
+            continue;
+          }
+          // Keep throwing (or over-budget) check intact and stop dropping
+          // subsequent top-level checks past it.
+          can_drop_top_check = false;
+        }
+      }
       walk_op(oi, op, r, sc);
     }
   }

@@ -8210,8 +8210,8 @@ void test_remat_tape() {
     const AdResult ads = build_reverse_ad(ms, p.fn);
     const int split_push = tape_push_slots(ms, ms.functions[ads.fwd_fn].body);
     const int split_pop = tape_pop_slots(ms, ms.functions[ads.bwd_fn].body);
-    expect_count("split stateful loop saves both s and y", split_push, 2);
-    expect_count("split stateful loop pops both s and y", split_pop, 2);
+    expect_count("split stateful loop drops y from TapePushF64", split_push, 1);
+    expect_count("split stateful loop drops y from TapePopF64", split_pop, 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8250,8 +8250,8 @@ void test_remat_tape() {
         {0.5, -1.2, 0.8, 2.1, -0.3});
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split data-index loop pushes i and y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 2);
+    expect_count("split data-index loop keeps only i in TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8284,8 +8284,8 @@ void test_remat_tape() {
     });
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split outer-alu loop pushes y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+    expect_count("split outer-alu loop deletes empty TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 0);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8298,6 +8298,73 @@ void test_remat_tape() {
                  tape_pop_slots(mj, fb_body), 0);
     check_bits_eq("remat_tape full drop", p,
                   {{0.4, -0.7, 0.3}, {1.5, 0.2, -1.1}, {-0.9, 2.3, 0.5}});
+  }
+
+  // Outer container read by a rematerialized ALU closure must be marked
+  // needed_ before plan_versions(), otherwise VersionCoalescer can overwrite
+  // its storage with a post-loop update (v + 10) before the reverse loop
+  // rematerializes y = v + broadcast(s).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::vec(2));
+      ValueId s0 = b.param(Type::scalar());
+      ValueId v = b.unary(UnaryOp::Neg, x);
+      auto out = b.for_loop(i32(b, 0), i32(b, 2), {s0},
+                            [&](ValueId, const std::vector<ValueId>& cur) {
+                              ValueId s = cur[0];
+                              ValueId y =
+                                  add(b, v, b.broadcast(s, Type::vec(2)));
+                              ValueId sq = b.unary(UnaryOp::Square, y);
+                              ValueId sum_sq = b.reduce(ReduceOp::Sum, sq);
+                              return std::vector<ValueId>{
+                                  add(b, b.unary(UnaryOp::Square, s), sum_sq)};
+                            });
+      ValueId w = add(b, v, b.broadcast(b.constant(10.0), Type::vec(2)));
+      b.target_add(add(b, out[0], b.reduce(ReduceOp::Sum, w)));
+    });
+    const std::vector<std::vector<double>> pts = {
+        {0.5, -1.0, 0.5}, {-0.25, 0.75, -0.5}, {1.2, 0.3, -0.2}};
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const auto& x = pts[k];
+      std::vector<double> gs(x.size()), gj(x.size()), fd(x.size());
+      Module ms = p.m;
+      const AdResult ads = build_reverse_ad(ms, p.fn);
+      lower_to_core(ms);
+      InterpRunner rs(ms, ads, p.fn);
+      const double lps = rs.forward(x.data());
+      rs.backward(gs.data());
+
+      Module mj = p.m;
+      AdOptions opt;
+      opt.joint = true;
+      const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+      lower_to_core(mj);
+      InterpRunner rj(mj, adj, p.fn);
+      const double lpj = rj.gradient(x.data(), 1.0, gj.data());
+
+      constexpr double h = 1e-6;
+      for (size_t i = 0; i < x.size(); ++i) {
+        std::vector<double> xp = x, xm = x;
+        xp[i] += h;
+        xm[i] -= h;
+        fd[i] = (rs.forward(xp.data()) - rs.forward(xm.data())) / (2.0 * h);
+      }
+      bool ok =
+          std::memcmp(&lps, &lpj, sizeof(double)) == 0 &&
+          std::memcmp(gs.data(), gj.data(), x.size() * sizeof(double)) == 0;
+      for (size_t i = 0; i < x.size(); ++i) {
+        ok &= std::abs(gs[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+        ok &= std::abs(gj[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+      }
+      if (!ok) {
+        std::printf(
+            "FAIL remat_tape outer leaf pt %zu: split=(%.6g,%.6g,%.6g) "
+            "joint=(%.6g,%.6g,%.6g) fd=(%.6g,%.6g,%.6g)\n",
+            k, gs[0], gs[1], gs[2], gj[0], gj[1], gj[2], fd[0], fd[1], fd[2]);
+      }
+      expect_true("remat_tape outer leaf pt " + std::to_string(k), ok);
+    }
+    check_bits_eq("remat_tape outer leaf", p, pts);
   }
 }
 
@@ -14740,8 +14807,9 @@ void test_m5_fuse_elementwise_into_loops() {
                  {bad_unread}, 1e-12, true);
   }
 
-  // 9. Canonical High-IR lets pass_fuse_elementwise_into_loops fuse a
-  //    len >= 16 Unary (previously turned into CallKernel in Phase 3).
+  // 9. Preserve len >= 16 Unary ops with vector kernels (e.g. Exp -> OP_EXPV)
+  //    instead of fusing scalar calls into loops; cheap unary ops (e.g. Neg)
+  //    at len >= 16 and Exp at len < 16 still fuse.
   {
     constexpr int kN = 20;
     const Prog before = build([&](Builder& b) {
@@ -14763,16 +14831,60 @@ void test_m5_fuse_elementwise_into_loops() {
                  count_kernel(after, OP_EXPV), 0);
     const int fused =
         pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
-    expect_count("m5 len>=16 exp fused after vectorize", fused, 1);
-    expect_count("m5 len>=16 exp 0 vector Unary left",
-                 count_vec_kind(after, OpKind::Unary), 0);
+    expect_count("m5 len>=16 exp not fused after vectorize", fused, 0);
+    expect_count("m5 len>=16 exp keeps 1 vector Unary",
+                 count_vec_kind(after, OpKind::Unary), 1);
     pass_lower_elementwise_kernels(after.m, after.fn);
-    expect_count("m5 len>=16 exp 0 EXPV kernel after lower",
-                 count_kernel(after, OP_EXPV), 0);
+    expect_count("m5 len>=16 exp lowers to EXPV kernel",
+                 count_kernel(after, OP_EXPV), 1);
     std::vector<double> pt(kN);
     for (int k = 0; k < kN; ++k) pt[(size_t)k] = -0.5 + 0.05 * k;
-    check_parity("m5 len>=16 exp fused", before, after, {pt}, 1e-12, false);
-    check_parity("m5 len>=16 exp fused jit", before, after, {pt}, 1e-12, true);
+    check_parity("m5 len>=16 exp kernel", before, after, {pt}, 1e-12, false);
+    check_parity("m5 len>=16 exp kernel jit", before, after, {pt}, 1e-12, true);
+  }
+  {
+    constexpr int kN = 8;
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(kN), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len<16 exp still fused", fused, 1);
+    expect_count("m5 len<16 exp 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+  }
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN), true, true);
+      const ValueId neg_x = b.unary(UnaryOp::Neg, x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId v =
+                       b.emit1(OpKind::Extract, 0, {neg_x, iv}, et, 0u, 0u, 0u);
+                   b.target_add(v);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len>=16 cheap Neg still fused", fused, 1);
+    expect_count("m5 len>=16 cheap Neg 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
   }
 
   // 10. Pairwise-broadcast Binary (len > kPairwiseBlock with a scalar operand)
@@ -18493,7 +18605,7 @@ model {
 }
 
 void test_binomial_propto_drops_lchoose() {
-  const std::string data = R"({"N":[10,10,10,10],"y":[3,5,7,2]})";
+  const std::string data = R"({"N":[10,5,10,5],"y":[9,4,8,5]})";
   const char* const cases[] = {
       R"(
 data { array[4] int N; array[4] int y; }
@@ -18537,6 +18649,82 @@ model { y ~ beta_binomial(N, alpha, beta); }
                     std::to_string(n_lchoose) + ")",
                 n_lchoose == 0);
   }
+  // Guarded user-defined @vectorize densities also drop OP_LCHOOSE via
+  // structural prove_no_throw (no special-case allow_checked_const_math).
+  {
+    const char* const guarded_udf = R"(
+functions {
+  @vectorize real gd_lpdf(real y, real N, real mu) {
+    if (N < 0 || y < 0 || y > N) reject("out of domain");
+    return -square(mu) + lchoose(N, y);
+  }
+}
+data { vector[4] N; vector[4] y; }
+parameters { real mu; }
+model { y ~ gd(N, mu); }
+)";
+    const StancResult sr = embedded_stanc_compile(
+        guarded_udf, "udf_lchoose_guarded.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_guarded: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(
+        *sr.mir, DataMap::from_json(R"({"N":[10,5,10,5],"y":[9,4,8,5]})"), 1);
+    const auto& prog = cm.program.program;
+    const Module& m = *prog->module;
+    int n_lchoose = 0, n_reject = 0;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::CallKernel &&
+            m.sites[op.aux].opcode == OP_LCHOOSE)
+          ++n_lchoose;
+        if (op.kind == OpKind::Reject) ++n_reject;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(m.functions[prog->plain_fn].body);
+    expect_true("udf_lchoose_guarded: zero OP_LCHOOSE calls (got " +
+                    std::to_string(n_lchoose) + ")",
+                n_lchoose == 0);
+    expect_true("udf_lchoose_guarded: valid data-only check hoisted (got " +
+                    std::to_string(n_reject) + ")",
+                n_reject == 0);
+  }
+  // Guarded user-defined @vectorize lchoose with N = y = +inf must NOT drop
+  // OP_LCHOOSE: n - k + 1 is NaN and binomial_coefficient_log throws.
+  {
+    const char* const inf_udf = R"(
+functions {
+  @vectorize real gd_lpdf(real y, real N, real mu) {
+    if (N < 0 || y < 0 || y > N) reject("out of domain");
+    return -square(mu) + lchoose(N, y);
+  }
+}
+transformed data {
+  vector[4] N = rep_vector(positive_infinity(), 4);
+  vector[4] y = N;
+}
+parameters { real mu; }
+model { y ~ gd(N, mu); }
+)";
+    const StancResult sr =
+        embedded_stanc_compile(inf_udf, "udf_lchoose_inf.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_inf: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 0.2;
+    double g = 0.0;
+    bool threw_domain = false;
+    try {
+      (void)ex.gradient(&g);
+    } catch (const std::domain_error& e) {
+      threw_domain = std::string(e.what()).find("binomial_coefficient_log") !=
+                     std::string::npos;
+    }
+    expect_true(
+        "udf_lchoose_inf: preserves binomial_coefficient_log domain check on "
+        "+inf",
+        threw_domain);
+  }
   // Unchecked user-defined @vectorize densities must preserve domain checks
   // on lchoose even under propto=true (y ~ d(mu)).
   {
@@ -18568,6 +18756,140 @@ model { y ~ d(mu); }
     expect_true(
         "udf_lchoose_domain: preserves binomial_coefficient_log domain check",
         threw_domain);
+  }
+  // Unconditional top-level data-only If check: dropped when valid, kept with
+  // exact error order when invalid (parameter error before data error).
+  {
+    const char* const top_chk = R"(
+data { int d; }
+parameters { real sigma; }
+model {
+  if (sigma <= 0) reject("param_err");
+  if (d < 0) reject("data_err");
+  target += -square(sigma);
+}
+)";
+    const StancResult sr =
+        embedded_stanc_compile(top_chk, "top_data_check.stan", nullptr, 0, 0);
+    expect_true("top_data_check: stanc3 ok", sr.mir.has_value());
+    // Valid data: data_err check is dropped from log_prob.
+    {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(R"({"d":3})"), 1);
+      const Module& m = *cm.program.program->module;
+      int n_reject = 0;
+      std::function<void(RegionId)> scan = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::Reject) ++n_reject;
+          for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+        }
+      };
+      scan(m.functions[cm.program.program->plain_fn].body);
+      expect_true("top_data_check valid: only param reject remains (got " +
+                      std::to_string(n_reject) + ")",
+                  n_reject == 1);
+    }
+    // Invalid data: param_err fires first when sigma <= 0, data_err when > 0.
+    {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(R"({"d":-1})"), 1);
+      Executor ex(std::move(cm.program));
+      double g = 0.0;
+      ex.params_data()[0] = -2.0;
+      std::string msg1;
+      try {
+        (void)ex.gradient(&g);
+      } catch (const std::domain_error& e) {
+        msg1 = e.what();
+      }
+      expect_true(
+          "top_data_check invalid: param_err fires first (" + msg1 + ")",
+          msg1.find("param_err") != std::string::npos);
+      ex.params_data()[0] = 2.0;
+      std::string msg2;
+      try {
+        (void)ex.gradient(&g);
+      } catch (const std::domain_error& e) {
+        msg2 = e.what();
+      }
+      expect_true(
+          "top_data_check invalid: data_err fires second (" + msg2 + ")",
+          msg2.find("data_err") != std::string::npos);
+    }
+  }
+  // Nested invariant reject guard hoists out of a runs_once loop, and stays
+  // inside a possible zero-trip loop.
+  for (bool known_nonempty : {true, false}) {
+    Prog p = build([&](Builder& b) {
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId c = b.param(Type::scalar(), true, true);
+      const ValueId hi = known_nonempty ? b.constant_i32(4)
+                                        : b.data(Type::scalar(Elem::I32), 0);
+      b.for_loop(
+          b.constant_i32(1), hi, {}, [&](ValueId, const std::vector<ValueId>&) {
+            const ValueId ca =
+                b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt, {a, b.constant(0.0)},
+                        Type::scalar(Elem::I1));
+            b.if_else(
+                ca,
+                [&]() {
+                  const ValueId cc =
+                      b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt,
+                              {c, b.constant(0.0)}, Type::scalar(Elem::I1));
+                  b.if_else(
+                      cc,
+                      [&]() {
+                        b.emit(OpKind::Reject, 0, {a}, {}, 0, 0,
+                               kEffect | kMayThrow);
+                        return std::vector<ValueId>{};
+                      },
+                      [&]() { return std::vector<ValueId>{}; });
+                  return std::vector<ValueId>{};
+                },
+                [&]() { return std::vector<ValueId>{}; });
+            b.target_add(a);
+            return std::vector<ValueId>{};
+          });
+    });
+    PassStats st;
+    PassOptions opt;
+    opt.licm = true;
+    opt.const_fold = false;
+    pass_const_fold_and_licm(p.m, p.fn, opt, &st);
+    int top_ifs = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops)
+      if (p.m.op(oi).kind == OpKind::If) ++top_ifs;
+    expect_count(known_nonempty ? "nested reject hoisted from runs_once loop"
+                                : "nested reject stays in zero-trip loop",
+                 top_ifs, known_nonempty ? 1 : 0);
+  }
+  // Top-level unconditional valid data-only If check is dropped by
+  // pass_loop_data_hoist_and_spec directly (even without const_fold).
+  {
+    Prog p = build([&](Builder& b) {
+      const ValueId d = b.data(Type::scalar(Elem::I32), 0);
+      const ValueId bad =
+          b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt, {d, b.constant_i32(0)},
+                  Type::scalar(Elem::I1));
+      b.if_else(
+          bad,
+          [&]() {
+            b.emit(OpKind::Reject, 0, {d}, {}, 0, 0, kEffect | kMayThrow);
+            return std::vector<ValueId>{};
+          },
+          [&]() { return std::vector<ValueId>{}; });
+      b.target_add(b.param(Type::scalar(), true, true));
+    });
+    p.m.data_pool = {5.0};
+    const int rw = pass_loop_data_hoist_and_spec(p.m, p.fn, PassOptions{});
+    int top_ifs = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops)
+      if (p.m.op(oi).kind == OpKind::If) ++top_ifs;
+    expect_true("top_data_if valid: dropped by hoist_and_spec (rw=" +
+                    std::to_string(rw) + ", ifs=" + std::to_string(top_ifs) +
+                    ")",
+                top_ifs == 0);
   }
 }
 #endif

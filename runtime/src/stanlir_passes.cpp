@@ -1083,11 +1083,12 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
 // (prove_bound_at), not NaN, finite (prove_prop_at), or one of the two
 // second-half facts (x != bound, x is not Inf) used when two guards combine.
 struct Goal {
-  enum Kind : uint8_t { Bound, NotNan, Finite, Neq, NotInf };
+  enum Kind : uint8_t { Bound, NotNan, Finite, Neq, NotInf, LeVal };
   Kind kind = NotNan;
   bool is_lower = false;
   double bound = 0.0;
   bool strict = false;
+  ValueId rhs_val{};
 
   static Goal of(ValProp p) {
     Goal g;
@@ -1100,6 +1101,12 @@ struct Goal {
     g.is_lower = is_lower;
     g.bound = bound;
     g.strict = strict;
+    return g;
+  }
+  static Goal le_val(ValueId n) {
+    Goal g;
+    g.kind = LeVal;
+    g.rhs_val = n;
     return g;
   }
   static Goal not_nan() { return Goal{NotNan}; }
@@ -1149,11 +1156,36 @@ bool match_is_inf_cmp(const Module& m, const FnInfo& I, const Op& op,
   return false;
 }
 
+// Unwraps Copy and lossless integer-to-double Cast<ToF64> wrappers.
+ValueId unwrap_lossless_f64(const Module& m, const FnInfo& I, ValueId v) {
+  for (int hop = 0; hop < 4 && v.valid(); ++hop) {
+    const OpId d = I.def(v);
+    if (!d.valid()) break;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Copy && op.n_in == 1) {
+      v = m.in(op, 0);
+      continue;
+    }
+    if (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToF64 &&
+        op.n_in == 1) {
+      const Elem src = m.type(m.in(op, 0)).elem;
+      if (src == Elem::I32 || src == Elem::I1) {
+        v = m.in(op, 0);
+        continue;
+      }
+    }
+    break;
+  }
+  return v;
+}
+
 bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
                        bool want_true, ValueId x, const Goal& g,
                        int depth = 0) {
   if (depth > 8) return false;
   if (len(m, cond) != 1 || len(m, x) != 1) return false;
+  if (g.kind == Goal::LeVal && (!g.rhs_val.valid() || len(m, g.rhs_val) != 1))
+    return false;
   if (g.kind == Goal::Neq && std::isnan(g.bound)) return false;
   const OpId d = I.def(cond);
   if (!d.valid()) return false;
@@ -1350,6 +1382,25 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
       }
       case Goal::Finite:
         return false;
+      case Goal::LeVal: {
+        const ValueId ul = unwrap_lossless_f64(m, I, lhs);
+        const ValueId ur = unwrap_lossless_f64(m, I, rhs);
+        const ValueId ux = unwrap_lossless_f64(m, I, x);
+        const ValueId un = unwrap_lossless_f64(m, I, g.rhs_val);
+        if (!ul.valid() || !ur.valid() || !ux.valid() || !un.valid())
+          return false;
+        if (ul == ux && ur == un) {
+          if (want_true)
+            return cmp == CmpOp::Le || cmp == CmpOp::Lt || cmp == CmpOp::Eq;
+          return cmp == CmpOp::Gt || cmp == CmpOp::Ge;
+        }
+        if (ul == un && ur == ux) {
+          if (want_true)
+            return cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Eq;
+          return cmp == CmpOp::Lt || cmp == CmpOp::Le;
+        }
+        return false;
+      }
     }
   }
   return false;
@@ -1361,6 +1412,147 @@ bool region_always_rejects(const Module& m, RegionId r) {
     if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) return true;
   }
   return false;
+}
+
+// Structural equivalence of two pure scalar predicates with respective loop
+// induction variables `iv_a` and `iv_b` mapped to each other.
+bool expr_equiv_with_iv(const Module& m, const FnInfo& I, ValueId a,
+                        ValueId iv_a, ValueId b, ValueId iv_b, int depth = 0) {
+  if (depth > 12) return false;
+  if (a == iv_a && b == iv_b) return true;
+  if (a == iv_a || b == iv_b) return false;
+  if (a == b) return true;
+  const double* ca = const_data(m, I, a);
+  const double* cb = const_data(m, I, b);
+  if (ca && cb) {
+    const int64_t la = len(m, a), lb = len(m, b);
+    if (la != lb || la <= 0 || la > 16) return false;
+    for (int64_t i = 0; i < la; ++i) {
+      uint64_t ba = 0, bb = 0;
+      std::memcpy(&ba, &ca[i], sizeof(ba));
+      std::memcpy(&bb, &cb[i], sizeof(bb));
+      if (ba != bb) return false;
+    }
+    return true;
+  }
+  const OpId da = I.def(a), db = I.def(b);
+  if (!da.valid() || !db.valid()) return false;
+  const Op oa = m.op(da), ob = m.op(db);
+  if (oa.kind == OpKind::Copy && oa.n_in == 1)
+    return expr_equiv_with_iv(m, I, m.in(oa, 0), iv_a, b, iv_b, depth + 1);
+  if (ob.kind == OpKind::Copy && ob.n_in == 1)
+    return expr_equiv_with_iv(m, I, a, iv_a, m.in(ob, 0), iv_b, depth + 1);
+  if (oa.kind != ob.kind || oa.sub != ob.sub || oa.aux != ob.aux ||
+      oa.n_in != ob.n_in || oa.n_regions != 0 || ob.n_regions != 0)
+    return false;
+  if (!pure_kind(m, oa)) return false;
+  for (int k = 0; k < oa.n_in; ++k) {
+    if (!expr_equiv_with_iv(m, I, m.in(oa, k), iv_a, m.in(ob, k), iv_b,
+                            depth + 1))
+      return false;
+  }
+  return true;
+}
+
+// True when `r` contains a For(lo..hi, n_out==0) loop that rejects whenever
+// `bad_i(iv1)` holds (the cold reject loop emitted after a pure-Data
+// Or-reduction by emit_speculative_checked_block_loop).
+bool region_rejects_when_true(const Module& m, const FnInfo& I, RegionId r,
+                              ValueId bad_i, ValueId iv1, ValueId iv2,
+                              int depth = 0) {
+  if (depth > 4) return false;
+  if (region_always_rejects(m, r)) return true;
+  for (OpId inner : m.region(r).ops) {
+    const Op iop = m.op(inner);
+    if (iop.kind != OpKind::If || iop.n_in != 1 || iop.n_regions != 2) continue;
+    if (expr_equiv_with_iv(m, I, bad_i, iv1, m.in(iop, 0), iv2) &&
+        region_rejects_when_true(m, I, iop.region_id(0), bad_i, iv1, iv2,
+                                 depth + 1))
+      return true;
+    const OpId cd = I.def(m.in(iop, 0));
+    if (cd.valid() && m.op(cd).kind == OpKind::Unary &&
+        (UnaryOp)m.op(cd).sub == UnaryOp::Not && m.op(cd).n_in == 1 &&
+        expr_equiv_with_iv(m, I, bad_i, iv1, m.in(m.op(cd), 0), iv2) &&
+        region_rejects_when_true(m, I, iop.region_id(1), bad_i, iv1, iv2,
+                                 depth + 1))
+      return true;
+  }
+  return false;
+}
+
+bool region_rejects_on_or_for(const Module& m, const FnInfo& I, RegionId r,
+                              int64_t lo1, int64_t hi1, ValueId iv1,
+                              ValueId bad_i) {
+  for (OpId oi : m.region(r).ops) {
+    const Op f2 = m.op(oi);
+    if (f2.kind != OpKind::For || f2.n_out != 0 || f2.n_regions != 1) continue;
+    int64_t lo2 = 0, hi2 = -1;
+    if (!for_bounds(m, I, f2, &lo2, &hi2) || lo2 != lo1 || hi2 != hi1) continue;
+    const Region& r2 = m.region(f2.region_id(0));
+    if (r2.args.size() != 1) continue;
+    if (region_rejects_when_true(m, I, f2.region_id(0), bad_i, iv1, r2.args[0]))
+      return true;
+  }
+  return false;
+}
+
+bool region_contains_reject(const Module& m, RegionId r, int depth = 0) {
+  if (depth > 4) return false;
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (region_contains_reject(m, op.region_id(k), depth + 1)) return true;
+  }
+  return false;
+}
+
+bool region_may_reject_via_for(const Module& m, RegionId r) {
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For && op.n_out == 0 && op.n_regions == 1 &&
+        region_contains_reject(m, op.region_id(0)))
+      return true;
+  }
+  return false;
+}
+
+bool or_for_parts(const Module& m, const FnInfo& I, ValueId cond,
+                  int64_t* lo_out, int64_t* hi_out, const Region** r1_out,
+                  ValueId* iv1_out, ValueId* bad_i_out) {
+  const OpId fd = I.def(cond);
+  if (!fd.valid()) return false;
+  const Op fop = m.op(fd);
+  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
+      fop.n_regions != 1)
+    return false;
+  int64_t lo1 = 0, hi1 = -1;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
+  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
+  const Region& r1 = m.region(fop.region_id(0));
+  if (r1.args.size() != 2 || r1.ops.empty()) return false;
+  const ValueId iv1 = r1.args[0], acc = r1.args[1];
+  const Op yop = m.op(r1.ops.back());
+  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+  const OpId ord = I.def(m.in(yop, 0));
+  if (!ord.valid()) return false;
+  const Op orop = m.op(ord);
+  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
+      orop.n_in != 2)
+    return false;
+  ValueId bad_i{};
+  if (m.in(orop, 0) == acc)
+    bad_i = m.in(orop, 1);
+  else if (m.in(orop, 1) == acc)
+    bad_i = m.in(orop, 0);
+  else
+    return false;
+  *lo_out = lo1;
+  *hi_out = hi1;
+  *r1_out = &r1;
+  *iv1_out = iv1;
+  *bad_i_out = bad_i;
+  return true;
 }
 
 bool loop_idx_in_range(const Module& m, const FnInfo& I, ValueId idx,
@@ -1396,39 +1588,65 @@ bool for_extracts_imply_goal(const Module& m, const FnInfo& I, const Region& r1,
   return false;
 }
 
+bool for_extracts_imply_le(const Module& m, const FnInfo& I, const Region& r1,
+                           ValueId iv1, int64_t lo1, int64_t hi1, ValueId cond,
+                           bool want_true, ValueId k, ValueId n) {
+  auto resolve = [&](ValueId v, ValueId* vec, ValueId* idx, bool* is_whole) {
+    *vec = {};
+    *idx = {};
+    *is_whole = false;
+    const ValueId uv = unwrap_lossless_f64(m, I, v);
+    const int64_t lv = len(m, uv);
+    if (lv >= 1 && lo1 == 0 && hi1 == lv - 1) {
+      *vec = uv;
+      *is_whole = true;
+      return;
+    }
+    const OpId d = I.def(uv);
+    if (!d.valid()) return;
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Extract && op.n_in == 2 &&
+        loop_idx_in_range(m, I, m.in(op, 1), lo1, hi1)) {
+      *vec = m.in(op, 0);
+      *idx = m.in(op, 1);
+    }
+  };
+  auto find_ex = [&](ValueId vec) -> ValueId {
+    for (OpId oi : r1.ops) {
+      const Op eop = m.op(oi);
+      if (eop.kind == OpKind::Extract && eop.n_in == 2 && eop.n_out == 1 &&
+          m.in(eop, 0) == vec && m.in(eop, 1) == iv1)
+        return m.out(eop, 0);
+    }
+    return {};
+  };
+  ValueId kvec{}, kidx{}, nvec{}, nidx{};
+  bool kwhole = false, nwhole = false;
+  resolve(k, &kvec, &kidx, &kwhole);
+  resolve(n, &nvec, &nidx, &nwhole);
+  if (kidx.valid() && nidx.valid() && kidx != nidx) return false;
+  if ((kwhole && nidx.valid()) || (nwhole && kidx.valid())) return false;
+  const ValueId gk = kvec.valid() ? find_ex(kvec) : k;
+  const ValueId gn = nvec.valid() ? find_ex(nvec) : n;
+  if (!gk.valid() || !gn.valid()) return false;
+  return cond_implies_goal(m, I, cond, want_true, gk, Goal::le_val(gn));
+}
+
 bool for_or_guard_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
                                ValueId x, const Goal& g) {
-  const OpId fd = I.def(cond);
-  if (!fd.valid()) return false;
-  const Op fop = m.op(fd);
-  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
-      fop.n_regions != 1)
-    return false;
   int64_t lo1 = 0, hi1 = -1;
-  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
-  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
-  const Region& r1 = m.region(fop.region_id(0));
-  if (r1.args.size() != 2 || r1.ops.empty()) return false;
-  const ValueId iv1 = r1.args[0], acc = r1.args[1];
-  const Op yop = m.op(r1.ops.back());
-  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
-  const OpId ord = I.def(m.in(yop, 0));
-  if (!ord.valid()) return false;
-  const Op orop = m.op(ord);
-  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
-      orop.n_in != 2)
-    return false;
-  ValueId bad_i{};
-  if (m.in(orop, 0) == acc)
-    bad_i = m.in(orop, 1);
-  else if (m.in(orop, 1) == acc)
-    bad_i = m.in(orop, 0);
-  else
-    return false;
+  const Region* r1p = nullptr;
+  ValueId iv1{}, bad_i{};
+  if (!or_for_parts(m, I, cond, &lo1, &hi1, &r1p, &iv1, &bad_i)) return false;
+  const Region& r1 = *r1p;
 
   // Scalar value checked directly inside Loop 1 (ran at least 1 trip since
   // lo1 <= hi1).
   if (cond_implies_goal(m, I, bad_i, false, x, g)) return true;
+
+  if (g.kind == Goal::LeVal)
+    return for_extracts_imply_le(m, I, r1, iv1, lo1, hi1, bad_i, false, x,
+                                 g.rhs_val);
 
   // Whole-vector check: For(0..len(x)-1) checking Extract(x, iv1).
   const int64_t lx = len(m, x);
@@ -1489,6 +1707,12 @@ bool for_reject_guard_implies_goal(const Module& m, const FnInfo& I,
     else
       continue;
     if (cond_implies_goal(m, I, cond, want_true, x, g)) return true;
+    if (g.kind == Goal::LeVal) {
+      if (for_extracts_imply_le(m, I, r1, iv1, lo1, hi1, cond, want_true, x,
+                                g.rhs_val))
+        return true;
+      continue;
+    }
     if (whole_vec &&
         for_extracts_imply_goal(m, I, r1, x, iv1, cond, want_true, g))
       return true;
@@ -1582,6 +1806,7 @@ bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
     }
     case Goal::Neq:
     case Goal::NotInf:
+    case Goal::LeVal:
       return false;
   }
   ValueId x_src{};
@@ -1734,6 +1959,24 @@ bool goal_by_value(const Module& m, const FnInfo& I, OpId at, ValueId x,
   if (g.kind == Goal::Bound)
     return value_satisfies_bound(m, I, at, x, g.is_lower, g.bound, g.strict,
                                  depth, hoist_root, hoist_to);
+  if (g.kind == Goal::LeVal) {
+    const ValueId ux = unwrap_lossless_f64(m, I, x);
+    const ValueId un = unwrap_lossless_f64(m, I, g.rhs_val);
+    if (!ux.valid() || !un.valid()) return false;
+    if (ux == un && prove_prop_at(m, I, at, ux, ValProp::NotNan, depth + 1))
+      return true;
+    double lo = 0.0, hi = 0.0;
+    bool all_fin = false, no_nan = false;
+    if (const_min_max(m, I, ux, &lo, &hi, &all_fin, &no_nan) && no_nan &&
+        prove_bound_at(m, I, at, un, true, hi, false, depth + 1, hoist_root,
+                       hoist_to))
+      return true;
+    if (const_min_max(m, I, un, &lo, &hi, &all_fin, &no_nan) && no_nan &&
+        prove_bound_at(m, I, at, ux, false, lo, false, depth + 1, hoist_root,
+                       hoist_to))
+      return true;
+    return false;
+  }
   return value_satisfies_prop(m, I, at, x, g.prop(), depth);
 }
 
@@ -1756,15 +1999,19 @@ bool goal_by_op(const Module& m, const FnInfo& I, const Op& guard, ValueId x,
 // op the last guard at or before it in its region (FnInfo::prev_guard), so
 // that the walk up from a point visits only guards: an If whose arm rejects
 // costs a scan of the arm once, not once per query.
-constexpr uint8_t kGuardArm0Rejects = 1, kGuardArm1Rejects = 2, kGuardOp = 4;
+constexpr uint8_t kGuardArm0Rejects = 1, kGuardArm1Rejects = 2, kGuardOp = 4,
+                  kGuardArm0ForRejects = 8;
 
 uint8_t guard_kind_of(const Module& m, const Op& op) {
-  if (op.kind == OpKind::If && op.n_in == 1 && op.n_regions == 2)
-    return (
-        uint8_t)((region_always_rejects(m, op.region_id(0)) ? kGuardArm0Rejects
-                                                            : 0) |
-                 (region_always_rejects(m, op.region_id(1)) ? kGuardArm1Rejects
-                                                            : 0));
+  if (op.kind == OpKind::If && op.n_in == 1 && op.n_regions == 2) {
+    uint8_t k = 0;
+    if (region_always_rejects(m, op.region_id(0)))
+      k |= kGuardArm0Rejects;
+    else if (region_may_reject_via_for(m, op.region_id(0)))
+      k |= kGuardArm0ForRejects;
+    if (region_always_rejects(m, op.region_id(1))) k |= kGuardArm1Rejects;
+    return k;
+  }
   if ((op.kind == OpKind::For && op.n_out == 0 && op.n_regions == 1) ||
       op.kind == OpKind::CallKernel)
     return kGuardOp;
@@ -1856,6 +2103,16 @@ bool prove_at(const Module& m, const FnInfo& I, OpId at, ValueId x,
       const ValueId cond = m.in(g_op, 0);
       if ((kind & kGuardArm0Rejects) && by_cond(cond, false)) return true;
       if ((kind & kGuardArm1Rejects) && by_cond(cond, true)) return true;
+      if (kind & kGuardArm0ForRejects) {
+        int64_t lo1 = 0, hi1 = -1;
+        const Region* r1p = nullptr;
+        ValueId iv1{}, bad_i{};
+        if (or_for_parts(m, I, cond, &lo1, &hi1, &r1p, &iv1, &bad_i) &&
+            region_rejects_on_or_for(m, I, g_op.region_id(0), lo1, hi1, iv1,
+                                     bad_i) &&
+            by_cond(cond, false))
+          return true;
+      }
     }
     const OpId owner = I.region_owner[cur_r.v];
     if (!owner.valid()) break;
@@ -1939,9 +2196,17 @@ int domain_of(const Op& op, DomainBound out[2]) {
   return 0;
 }
 
+bool is_lchoose_kernel(const Module& m, const Op& op) {
+  return op.kind == OpKind::CallKernel &&
+         (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size() &&
+         !m.sites[op.aux].stateful && m.sites[op.aux].opcode == OP_LCHOOSE &&
+         op.n_in == 2;
+}
+
 // Whether op checks its domain when it runs. A Log1p checks only in its
 // checked form, which prove_no_throw replaces by the unchecked one.
-bool checks_domain(const Op& op) {
+bool checks_domain(const Module& m, const Op& op) {
+  if (is_lchoose_kernel(m, op)) return true;
   DomainBound d[2];
   if (domain_of(op, d) == 0) return false;
   return !(op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log1p &&
@@ -1953,6 +2218,21 @@ bool checks_domain(const Op& op) {
 // would once hoist_root moves there.
 bool domain_proved_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                       OpId hoist_root = {}, OpId hoist_to = {}) {
+  if (is_lchoose_kernel(m, op)) {
+    // Stan Math's binomial_coefficient_log(n, k) is safe whenever n and k are
+    // finite with n >= 0, k >= 0, and k <= n (n = k = +inf yields NaN in
+    // n - k + 1 and throws; NaN inputs return NaN without throwing).
+    const ValueId n = m.in(op, 0), k = m.in(op, 1);
+    return prove_at(m, I, at, n, Goal::of(ValProp::Finite), 0, hoist_root,
+                    hoist_to) &&
+           prove_at(m, I, at, k, Goal::of(ValProp::Finite), 0, hoist_root,
+                    hoist_to) &&
+           prove_bound_at(m, I, at, n, true, 0.0, false, 0, hoist_root,
+                          hoist_to) &&
+           prove_bound_at(m, I, at, k, true, 0.0, false, 0, hoist_root,
+                          hoist_to) &&
+           prove_at(m, I, at, k, Goal::le_val(n), 0, hoist_root, hoist_to);
+  }
   DomainBound d[2];
   const int n = domain_of(op, d);
   for (int k = 0; k < n; ++k)
@@ -1966,11 +2246,11 @@ namespace pass_detail {
 bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                      OpId hoist_root, OpId hoist_to) {
   if (op.flags & (kMayThrow | kKeepUnread)) return true;
-  return checks_domain(op) &&
+  return checks_domain(m, op) &&
          !domain_proved_at(m, I, op, at, hoist_root, hoist_to);
 }
-bool op_can_ever_throw(const Op& op) {
-  return (op.flags & (kMayThrow | kKeepUnread)) != 0 || checks_domain(op);
+bool op_can_ever_throw(const Module& m, const Op& op) {
+  return (op.flags & (kMayThrow | kKeepUnread)) != 0 || checks_domain(m, op);
 }
 
 int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
@@ -1983,7 +2263,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     DomainBound dom[2];
-    if (domain_of(op, dom) > 0) {
+    if (domain_of(op, dom) > 0 || is_lchoose_kernel(m, op)) {
       // The checked Log1p has an unchecked form; the other ops keep checking
       // and lose only kMayThrow, which then holds at this position only.
       const bool keep_unread = (op.flags & kKeepUnread) != 0;
