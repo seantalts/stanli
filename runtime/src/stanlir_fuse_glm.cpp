@@ -186,8 +186,9 @@ using ir::RegionId;
 // The values a matched site reads, and how alpha adds its terms.
 struct IrPeel {
   ValueId base;
-  ValueId a;     // a scalar added to the base first, or none
-  OpId base_op;  // the OP_ADD that `a` was peeled from
+  std::optional<double> base_const;  // scalar const broadcast to length N
+  ValueId a;                         // a scalar added to the base first
+  OpId base_op;                      // the Add that `a` was peeled from
   ValueId r[2], Z[2];
   std::vector<int> J[2];
   int n_gathers = 0;
@@ -843,6 +844,24 @@ class IrGlmFuser {
         return;
       }
     }
+    // Canonical High-IR may keep rep_vector(c, N) + a as a broadcast Add of two
+    // scalars (len 1 + len 1 -> len N). When one operand is a constant scalar,
+    // peel the other as `a` and materialize Const[N] as the fused kernel base.
+    for (int pass = 0; pass < 2; ++pass) {
+      for (int k = 0; k < 2; ++k) {
+        const ValueId x = m_.in(op, k), y = m_.in(op, 1 - k);
+        if (len(x) != 1 || len(y) != 1 || m_.type(x).elem != Elem::F64 ||
+            m_.type(y).elem != Elem::F64)
+          continue;
+        const double* cx = const_values(x);
+        if (!cx) continue;
+        if (pass == 0 && const_values(y) != nullptr) continue;
+        P->base_const = *cx;
+        P->a = y;
+        P->base_op = d;
+        return;
+      }
+    }
   }
 
   // One row's share of the rows call: where its q and thresholds come from.
@@ -1046,7 +1065,6 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   int role_input[kFusedGlmRoles];
   int64_t role_offset[kFusedGlmRoles] = {};
   std::fill(role_input, role_input + kFusedGlmRoles, -1);
-  std::vector<ValueId> ins{X, beta, P.base};
   // A value that only data defines (an Arg or a Const) has no adjoint.
   const auto is_data_value = [&](ValueId v) {
     const OpId d = def(v);
@@ -1057,6 +1075,11 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   m_.regions.emplace_back();
   Builder b(m_);
   b.set_region(tmp);
+  const ValueId base_val =
+      P.base_const
+          ? b.constant_vec(std::vector<double>((size_t)N, *P.base_const))
+          : P.base;
+  std::vector<ValueId> ins{X, beta, base_val};
   if (present.size() <= 3) {
     for (int r : present) {
       role_input[r] = (int)ins.size();
@@ -1125,7 +1148,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   for (int k = 0; k < P.n_gathers; ++k)
     flags |= fused_glm_sorted_flag(P.J[k].data(), (int64_t)P.J[k].size(),
                                    k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1);
-  if (is_data_value(P.base)) flags |= kFusedGlmBaseData;
+  if (P.base_const || is_data_value(P.base)) flags |= kFusedGlmBaseData;
   flags |= fused_glm_outcome_flag(family, layout.outcomes, N);
   for (int k = 0; k < P.n_gathers; ++k)
     if (role[k ? kRoleZ2 : kRoleZ1].v != ir::kNone &&

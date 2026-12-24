@@ -7925,11 +7925,26 @@ ValueId prune_additive_terms(
   const ValueId final_res = prune(result, use_count[result.v] <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
-  // Never remove any pinned op (kEffect, kMayThrow, kKeepUnread) or any op
-  // with kTraitSideEffect or kTraitMayThrow.
+  // Never remove any op with kEffect, kKeepUnread, kTraitSideEffect, or
+  // kTraitMayThrow, or any kMayThrow op except pure normalizing-constant math
+  // (OP_LCHOOSE, BinaryOp::Lbeta) that propto pruning already disconnected.
+  auto is_prunable_const_math = [&](const Op& op) -> bool {
+    if (mode != AdditivePruneMode::DropIfDisjoint || op.n_out != 1 ||
+        !is_drop(m.out(op, 0)))
+      return false;
+    if (op.kind == OpKind::CallKernel &&
+        (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size()) {
+      const KernelSite& s = m.sites[op.aux];
+      return !s.stateful && s.opcode == OP_LCHOOSE;
+    }
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Lbeta)
+      return true;
+    return false;
+  };
   std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
     const Op op = m.op(oi);
-    if (op_is_pinned(op) ||
+    if ((op.flags & (kEffect | kKeepUnread)) != 0 ||
+        ((op.flags & kMayThrow) != 0 && !is_prunable_const_math(op)) ||
         (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
     for (int k = 0; k < op.n_regions; ++k) {

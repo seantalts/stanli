@@ -18491,6 +18491,53 @@ model {
     q[i] = 0.2 * std::sin(0.51 * (double)(i + 1));
   check_model_vm_jit_bitwise("wave2b_mix12", prog, q);
 }
+
+void test_binomial_propto_drops_lchoose() {
+  const std::string data = R"({"N":[10,10,10,10],"y":[3,5,7,2]})";
+  const char* const cases[] = {
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { vector[4] a; }
+model {
+  vector[4] p = inv_logit(a);
+  y ~ binomial(N, p);
+}
+)",
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { vector[4] a; }
+model { y ~ binomial_logit(N, a); }
+)",
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { real<lower=0> alpha; real<lower=0> beta; }
+model { y ~ beta_binomial(N, alpha, beta); }
+)",
+  };
+  for (int i = 0; i < 3; ++i) {
+    const StancResult sr =
+        embedded_stanc_compile(cases[i], "binom_propto.stan", nullptr, 0, 0);
+    expect_true("binom_propto: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+    const auto& prog = cm.program.program;
+    const Module& m = *prog->module;
+    int n_lchoose = 0;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::CallKernel &&
+            m.sites[op.aux].opcode == OP_LCHOOSE)
+          ++n_lchoose;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(m.functions[prog->plain_fn].body);
+    expect_true("binom_propto case " + std::to_string(i) +
+                    ": zero OP_LCHOOSE calls in log_prob (got " +
+                    std::to_string(n_lchoose) + ")",
+                n_lchoose == 0);
+  }
+}
 #endif
 
 // pass_merge_check_loops. logistic_lccdf(y | mu, sigma) over 64 parameters
@@ -19259,6 +19306,7 @@ int main() {
       {"wave2b_row_panel_cat_logit", test_wave2b_row_panel_cat_logit},
       {"wave2b_producer_consumer_fusion", test_wave2b_producer_consumer_fusion},
       {"wave2b_streaming_lse_k12", test_wave2b_streaming_lse_k12},
+      {"binomial_propto_drops_lchoose", test_binomial_propto_drops_lchoose},
 #endif
   };
   for (const auto& c : cases) {
