@@ -1,12 +1,9 @@
-// One graph-kernel call over a flat buffer, and one callable constraint
-// transform over a flat buffer: the adapters that constraint kernels and
-// tests use to reach the same kernels and transforms as StanLIR. Values are
-// laid out in one flat buffer; a call names where each input, its output and
-// its scratch live in it.
+// One graph-kernel call over a flat buffer: the adapter that callers and tests
+// use to reach the same kernels as StanLIR. Values are laid out in one flat
+// buffer; a call names where each input, its output and its scratch live in it.
 #ifndef STANLI_KERNEL_CALL_HPP
 #define STANLI_KERNEL_CALL_HPP
 
-#include <stanli/callable_transform.hpp>
 #include <stanli/kernel_types.hpp>
 
 #include <cstdint>
@@ -34,33 +31,6 @@ struct KernelCall {
   std::vector<int> idata;
   // Optional graph-kernel metadata, owned with the call.
   std::shared_ptr<void> udata_owner;
-};
-
-// A callable constraint transform. Its kind comes from the same descriptor
-// graph lowering uses.
-struct TransformCall {
-  CallableTransformKind kind = CallableTransformKind::Ordered;
-  TransformDirection direction = TransformDirection::Constrain;
-  int8_t n_in = 0;
-  int32_t in[3] = {0, 0, 0};
-  int32_t in_len[3] = {0, 0, 0};
-  int32_t out = 0;
-  int32_t out_len = 0;
-  int32_t jac = 0;
-  int32_t batch = 1;
-  int32_t inner_raw = 0;
-  int32_t out_rows = 0;
-  int32_t out_cols = 0;
-  int32_t in_rows = 0;
-  int32_t in_cols = 0;
-  // Whether a structured transform's constrained leaf is a matrix
-  // (structured::Shape::is_matrix).
-  bool matrix = false;
-  // The Eigen type of a non-structured first input (1 vector, 2 row
-  // vector, 3 matrix, 0 anything else) and its row count, so a check can
-  // name a bad element as Stan Math does.
-  uint8_t eigen = 0;
-  int32_t rows = 0;
 };
 
 // Fill the forward context for `call` over the buffer `reg`.
@@ -98,8 +68,6 @@ void run_call(const KernelCall& call, double* reg, EvalState* state = nullptr);
 // Reuse a caller-owned transient context.
 void run_call(const KernelCall& call, double* reg, KernelCtx& ctx,
               EvalState* state);
-
-void run_transform_call(const TransformCall& tr, double* reg);
 
 }  // namespace stanli
 

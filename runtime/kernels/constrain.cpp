@@ -47,8 +47,7 @@ int64_t matrix_rows(const KernelCtx& ctx) {
   return ctx.n_idata > 0 ? ctx.idata[0] : 0;
 }
 
-// The arithmetic is in bound_transform.hpp, which the register program's
-// callable transforms share.
+// The arithmetic is in bound_transform.hpp, which unconstrain.cpp shares.
 bound::Args bound_args(KernelCtx& ctx) {
   bound::Args c;
   c.n = ctx.in[0].len;
