@@ -7,23 +7,27 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
 // Starting values on the CONSTRAINED scale, turned into the free vector the
 // sampler reads.
 //
-// This runs stanc3's `transform_inits` section through the MIR interpreter,
-// as transformed data runs at load. Interpreting rather than
-// lowering is deliberate: it happens once per chain, and it is the only way
-// to serve a bound that depends on an earlier parameter
-// (`vector<lower=alpha>`), whose value is not known until that parameter has
-// been read.
+// This lazily lowers stanc3's `transform_inits` section to a forward-only
+// StanLIR program (cached by omitted-parameter set) and runs it on a
+// stack-local VM-only StanLirRunner, so model preparation pays zero cost when
+// named inits are unused and concurrent chains share the cached program safely.
 //
 // Inside the section, `FnReadData` names a PARAMETER read from the caller's
 // init context, while data a bound refers to is an ordinary variable resolved
 // from the model environment -- so the two sources never overlap.
 namespace stanli {
+
+namespace ir {
+struct StanLirProgram;
+}  // namespace ir
 
 // One declared parameter, as the section will ask for it.
 struct InitParam {
@@ -69,6 +73,23 @@ class InitInterp {
       const double* fallback_q, size_t fallback_len) const;
 
  private:
+  struct CacheKey {
+    bool partial = false;
+    std::set<std::string> omitted;
+    bool operator<(const CacheKey& o) const {
+      if (partial != o.partial) return partial < o.partial;
+      return omitted < o.omitted;
+    }
+  };
+  struct CachedPlan {
+    std::shared_ptr<const ir::StanLirProgram> program;
+    std::vector<size_t> supplied_indices;
+    int64_t total_supplied = 0;
+    int64_t total_free = 0;
+  };
+  std::shared_ptr<const CachedPlan> plan_for(
+      bool partial, const std::set<std::string>& omitted,
+      int64_t total_free) const;
   std::vector<double> eval_impl(
       const std::map<std::string, DataMap::Entry>& inits,
       const double* fallback_q, size_t fallback_len, bool partial) const;
@@ -76,6 +97,8 @@ class InitInterp {
   std::map<std::string, const mir::FunDef*> funs_;
   std::shared_ptr<const std::map<std::string, DataMap::Entry>> base_env_;
   std::vector<InitParam> params_;
+  mutable std::mutex cache_mu_;
+  mutable std::map<CacheKey, std::shared_ptr<const CachedPlan>> cache_;
 };
 
 }  // namespace stanli

@@ -36,6 +36,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/structured_check.hpp>
+#include <stanli/unconstrain.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_small_matrix.hpp>
@@ -1325,6 +1326,42 @@ class Lowerer {
   std::vector<Val> columns_;
   std::vector<WriteColumn> column_info_;
 
+  // --- transform_inits programs (lower_mir_transform_inits)
+  struct DeferredInitSlice {
+    TransformInitsParam p;
+    const TransformInitsParam* whole = nullptr;
+    const mir::Transform* transform = nullptr;
+    std::vector<int64_t> indices;
+    ValueId fallback_slice;
+    int64_t batches = 0;
+    int64_t inner_con = 0;
+    int64_t inner_free = 0;
+  };
+  struct DeferredInit {
+    size_t scope_level = 0;
+    Val shape;
+    std::vector<DeferredInitSlice> slices;
+    bool materializing = false;
+  };
+  bool in_transform_inits_ = false;
+  bool init_partial_ = false;
+  int64_t init_total_supplied_ = 0;
+  int64_t init_total_free_ = 0;
+  int64_t init_free_cursor_ = 0;
+  ValueId init_supplied_in_;
+  ValueId init_fallback_in_;
+  std::map<std::string, const TransformInitsParam*> init_params_by_name_;
+  std::map<std::string, const TransformInitsParam*> init_params_by_key_;
+  std::map<std::string, DeferredInit> deferred_inits_;
+  std::map<std::pair<RegionId, std::string>, Val> deferred_region_cache_;
+  std::vector<std::pair<ValueId, int64_t>> init_outputs_;
+  std::function<int64_t(mir::Transform::Kind, const std::vector<int64_t>&)>
+      init_free_leaf_size_;
+
+  void init_read_data(const mir::Stmt& s);
+  void init_write_param(const mir::Stmt& s);
+  Val materialize_deferred_init(const std::string& name);
+
   Module& m_;
   Builder b_;
   const FunMap* funs_;
@@ -1436,6 +1473,10 @@ class Lowerer {
     std::string last_deferred;
     bool jacobian_terms = false;
     bool used_rng = false;
+    int64_t init_free_cursor = 0;
+    size_t init_outputs = 0;
+    std::map<std::string, DeferredInit> deferred_inits;
+    std::map<std::pair<RegionId, std::string>, Val> deferred_region_cache;
   };
   LoopSnapshot take_snapshot();
   void restore_snapshot(const LoopSnapshot& at);
@@ -1493,7 +1534,7 @@ Binding* Lowerer::data_binding(const std::string& name) {
   OuterValue ov;
   std::vector<double> values;
   if (!opts.bind_data(name, &ov, &values)) return nullptr;
-  if (prebinding_ && ov.is_int) return nullptr;
+  if (prebinding_ && ov.is_int && opts.extern_ints) return nullptr;
   Val v = val_of(ov);
   if (v.kind == ViewKind::Flat && v.len != 1)
     refuse("data " + name + " has no container view");
@@ -1501,8 +1542,9 @@ Binding* Lowerer::data_binding(const std::string& name) {
     refuse("data " + name + " does not match its view");
   if (values.empty()) {
     v.known = true;
-  } else if (v.scalar() || opts.fold_reals) {
-    // Data never changes: a scalar (or any data when fold_reals is set) folds.
+  } else if (v.scalar() || (v.is_int && !opts.extern_ints) || opts.fold_reals) {
+    // Data never changes: a scalar (or any data when fold_reals is set, or
+    // integer arrays when extern_ints is absent) folds.
     v.known = true;
     v.kv = values;
   } else {
@@ -2436,6 +2478,10 @@ Lowerer::LoopSnapshot Lowerer::take_snapshot() {
   at.last_deferred = last_deferred_;
   at.jacobian_terms = jacobian_terms_;
   at.used_rng = used_rng_;
+  at.init_free_cursor = init_free_cursor_;
+  at.init_outputs = init_outputs_.size();
+  at.deferred_inits = deferred_inits_;
+  at.deferred_region_cache = deferred_region_cache_;
   return at;
 }
 
@@ -2491,6 +2537,10 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   last_deferred_ = at.last_deferred;
   jacobian_terms_ = at.jacobian_terms;
   used_rng_ = at.used_rng;
+  init_free_cursor_ = at.init_free_cursor;
+  init_outputs_.resize(at.init_outputs);
+  deferred_inits_ = at.deferred_inits;
+  deferred_region_cache_ = at.deferred_region_cache;
 }
 
 void Lowerer::unroll(const mir::Stmt& s, long k, long hi) {
@@ -2904,6 +2954,15 @@ void Lowerer::stmt(const mir::Stmt& s) {
       }
       if (mir::internal_name(s) == "FnValidateSizeUnitVector") {
         validate_size_unit_vector(s);
+        return;
+      }
+      if (mir::internal_name(s) == "FnReadData" && in_transform_inits_) {
+        init_read_data(s);
+        return;
+      }
+      if (mir::internal_name(s) == "FnWriteParam" && in_transform_inits_ &&
+          s.write_transform) {
+        init_write_param(s);
         return;
       }
       if (mir::internal_name(s) == "FnWriteParam" && opts.write_columns) {
@@ -3813,6 +3872,349 @@ void Lowerer::write_param(const mir::Stmt& s) {
   column_info_.push_back(std::move(col));
 }
 
+void Lowerer::init_read_data(const mir::Stmt& s) {
+  if (s.fn_args.size() != 3 || s.fn_args[0].kind != mir::Expr::Var ||
+      s.fn_args[2].kind != mir::Expr::LitStr)
+    refuse("malformed FnReadData");
+  const std::string& name = s.fn_args[0].name;
+  const std::string& key = s.fn_args[2].lit_s;
+  const auto found = init_params_by_name_.find(name);
+  const TransformInitsParam* param =
+      found != init_params_by_name_.end() ? found->second : nullptr;
+  if (!param) {
+    const auto by_key = init_params_by_key_.find(key);
+    if (by_key != init_params_by_key_.end()) param = by_key->second;
+  }
+  if (!param) refuse("unknown data variable " + key);
+  size_t level = 0;
+  Binding* b = find_local(name, &level);
+  if (!b) refuse("no constrained variable was declared for " + name);
+  Val& v = b->val;
+  v.is_int = false;
+  zero_decls_.erase(name);
+  if (param->omitted) {
+    // Keep declared shape in scopes_ (for size/rows/cols queries) and defer
+    // constraining until a live read.
+    v.known = true;
+    v.kv.assign((size_t)(v.scalar() ? 1 : v.len), 0.0);
+    v.v = ValueId{};
+    DeferredInit& di = deferred_inits_[name];
+    di.scope_level = level;
+    di.shape = v;
+    di.shape.known = false;
+    di.shape.kv.clear();
+    di.slices.clear();
+    di.materializing = false;
+    return;
+  }
+  const int64_t expected_len = v.scalar() ? 1 : v.len;
+  if (expected_len != param->constrained_len)
+    refuse(name + " declared " + std::to_string(expected_len) +
+           " constrained values, expected " +
+           std::to_string(param->constrained_len));
+  if (param->constrained_len == 0) {
+    v.known = true;
+    v.kv.clear();
+    v.v = ValueId{};
+    return;
+  }
+  if (v.scalar()) {
+    v.v = b_.extract(init_supplied_in_,
+                     {b_.constant_i32((int32_t)param->supplied_offset)});
+  } else if (param->supplied_offset == 0 &&
+             param->constrained_len == init_total_supplied_) {
+    v.v = init_supplied_in_;
+  } else {
+    v.v = b_.gather_run(init_supplied_in_,
+                        b_.constant_i32((int32_t)param->supplied_offset),
+                        (int32_t)param->constrained_len);
+  }
+  v.known = false;
+  v.kv.clear();
+}
+
+void Lowerer::init_write_param(const mir::Stmt& s) {
+  if (b_.current_region() != m_.functions[fn_].body)
+    refuse("a free write under control flow");
+  const mir::Expr* written = s.fn_args.empty() ? nullptr : &s.fn_args[0];
+  while (written && written->kind == mir::Expr::Indexed &&
+         !written->args.empty())
+    written = &written->args[0];
+  if (written == nullptr || written->kind != mir::Expr::Var)
+    refuse("a free write does not name its parameter");
+  const std::string& name = written->name;
+  const auto found = init_params_by_name_.find(name);
+  if (found == init_params_by_name_.end())
+    refuse("the init section writes unknown parameter " + name);
+  const TransformInitsParam& whole = *found->second;
+  const auto dims_product = [](const std::vector<int64_t>& dims) {
+    int64_t n = 1;
+    for (int64_t d : dims) n *= d;
+    return n;
+  };
+
+  if (whole.omitted) {
+    TransformInitsParam p = whole;
+    std::vector<int64_t> indices;
+    if (written != &s.fn_args[0]) {
+      std::vector<const mir::Expr*> chain;
+      for (const mir::Expr* e = &s.fn_args[0]; e != written; e = &e->args[0])
+        chain.push_back(e);
+      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        for (size_t k = 1; k < (*it)->args.size(); ++k) {
+          const mir::Expr& idx = (*it)->args[k];
+          if (idx.kind != mir::Expr::IndexSingle || idx.args.empty())
+            refuse("unexpected index kind in free write for " + name);
+          indices.push_back(int_of(idx.args[0]));
+        }
+      }
+      if (indices.size() > whole.dims.size())
+        refuse("too many indices in free write for " + name);
+      p.dims.assign(whole.dims.begin() + (ptrdiff_t)indices.size(),
+                    whole.dims.end());
+      p.constrained_len = dims_product(p.dims);
+      p.leaf_rank = std::min<int>(whole.leaf_rank, (int)p.dims.size());
+    }
+    const std::vector<int64_t> leaf_dims(p.dims.end() - p.leaf_rank,
+                                         p.dims.end());
+    const int64_t inner_con = dims_product(leaf_dims);
+    const int64_t inner_free =
+        init_free_leaf_size_(s.write_transform->kind, leaf_dims);
+    const int64_t batches = inner_con == 0 ? 0 : p.constrained_len / inner_con;
+    const int64_t base = init_free_cursor_;
+    const int64_t n_free = batches * inner_free;
+    if (base + n_free > init_total_free_)
+      refuse("fallback_q exhausted while initializing " + name);
+    init_free_cursor_ += n_free;
+    ValueId slice;
+    if (n_free > 0) {
+      if (base == 0 && n_free == init_total_free_) {
+        slice = init_fallback_in_;
+      } else {
+        slice = b_.gather_run(init_fallback_in_, b_.constant_i32((int32_t)base),
+                              (int32_t)n_free);
+      }
+      init_outputs_.push_back({slice, n_free});
+    }
+    auto dit = deferred_inits_.find(name);
+    if (dit == deferred_inits_.end()) {
+      size_t level = 0;
+      Binding* b = find_local(name, &level);
+      if (!b) refuse("no constrained variable was declared for " + name);
+      DeferredInit& di = deferred_inits_[name];
+      di.scope_level = level;
+      di.shape = b->val;
+      di.shape.known = false;
+      di.shape.kv.clear();
+      dit = deferred_inits_.find(name);
+    }
+    dit->second.slices.push_back(DeferredInitSlice{
+        std::move(p), &whole, &*s.write_transform, std::move(indices), slice,
+        batches, inner_con, inner_free});
+    return;
+  }
+
+  TransformInitsParam p = whole;
+  Val val;
+  if (written == &s.fn_args[0]) {
+    Binding* b = find_local(name);
+    if (!b) refuse("no constrained value was built for " + name);
+    val = b->val;
+  } else {
+    val = expr(s.fn_args[0]);
+    if (val.kind == ViewKind::Array)
+      p.dims = val.dims;
+    else if (val.kind == ViewKind::Matrix)
+      p.dims = {val.rows, val.cols};
+    else if (val.kind == ViewKind::Vector || val.kind == ViewKind::RowVector)
+      p.dims = {val.len};
+    else
+      p.dims.clear();
+    p.constrained_len = val.scalar() ? 1 : val.len;
+    p.leaf_rank = std::min<int>(whole.leaf_rank, (int)p.dims.size());
+  }
+  const int64_t got_len = val.scalar() ? 1 : val.len;
+  if (got_len != p.constrained_len)
+    refuse(name + " built " + std::to_string(got_len) +
+           " constrained values, expected " +
+           std::to_string(p.constrained_len));
+
+  std::vector<Val> bounds;
+  bounds.reserve(s.write_transform->args.size());
+  for (const mir::Expr& e : s.write_transform->args)
+    bounds.push_back(to_real(expr(e)));
+
+  const std::vector<int64_t> leaf_dims(p.dims.end() - p.leaf_rank,
+                                       p.dims.end());
+  const int64_t inner_con = dims_product(leaf_dims);
+  const int64_t inner_free =
+      init_free_leaf_size_(s.write_transform->kind, leaf_dims);
+  const int64_t batches = inner_con == 0 ? 0 : p.constrained_len / inner_con;
+  const int64_t n_free = batches * inner_free;
+  if (init_free_cursor_ + n_free > init_total_free_)
+    refuse("the init section exceeded expected free values while writing " +
+           name);
+  init_free_cursor_ += n_free;
+  if (batches == 0 || inner_con == 0) return;
+
+  auto spec = std::make_shared<InitTransformSpec>();
+  spec->kind = s.write_transform->kind;
+  spec->leaf_dims = leaf_dims;
+  spec->batches = batches;
+  spec->inner_con = inner_con;
+  spec->inner_free = inner_free;
+  spec->name = name;
+
+  std::vector<ValueId> ins{materialize(val)};
+  std::vector<int64_t> lens{p.constrained_len};
+  for (const Val& bnd : bounds) {
+    if (!bnd.scalar() && bnd.len == 0)
+      refuse("a bound of " + name + " evaluated to nothing");
+    ins.push_back(materialize(bnd));
+    lens.push_back(bnd.scalar() ? 1 : bnd.len);
+  }
+  const int64_t out_len = n_free > 0 ? n_free : 1;
+  KernelSite site;
+  if (!bind_kernel_site(OP_INIT_UNCONSTRAIN, 0, lens, out_len, {},
+                        std::move(spec), &site))
+    refuse("init unconstrain kernel is unavailable");
+  site.adjoint_mask = 0;
+  const uint32_t at = b_.add_site(std::move(site));
+  const Type out_t = n_free > 0 ? Type::vec((int32_t)n_free) : Type::scalar();
+  const ValueId y = b_.call_kernel(at, ins, {out_t})[0];
+  if (n_free > 0) init_outputs_.push_back({y, n_free});
+}
+
+Val Lowerer::materialize_deferred_init(const std::string& name) {
+  const bool at_top = b_.current_region() == m_.functions[fn_].body;
+  if (!at_top) {
+    const auto cached =
+        deferred_region_cache_.find({b_.current_region(), name});
+    if (cached != deferred_region_cache_.end()) return cached->second;
+  }
+  auto dit = deferred_inits_.find(name);
+  if (dit == deferred_inits_.end())
+    refuse("no constrained variable was declared for " + name);
+  if (dit->second.materializing)
+    refuse("cyclic parameter bound dependency involving " + name);
+  const size_t scope_level = dit->second.scope_level;
+  const Val shape = dit->second.shape;
+  std::vector<DeferredInitSlice> slices;
+  if (at_top) {
+    slices = std::move(dit->second.slices);
+    dit->second.slices.clear();
+  } else {
+    slices = dit->second.slices;
+  }
+  struct Guard {
+    std::map<std::string, DeferredInit>& map;
+    const std::string& key;
+    ~Guard() {
+      auto it = map.find(key);
+      if (it != map.end()) it->second.materializing = false;
+    }
+  } guard{deferred_inits_, name};
+  dit->second.materializing = true;
+
+  const auto constrain_slice = [&](const DeferredInitSlice& sl,
+                                   bool want_scalar) -> ValueId {
+    std::vector<Val> bounds;
+    bounds.reserve(sl.transform->args.size());
+    for (const mir::Expr& e : sl.transform->args)
+      bounds.push_back(to_real(expr(e)));
+    std::vector<int64_t> leaf_dims(sl.p.dims.end() - sl.p.leaf_rank,
+                                   sl.p.dims.end());
+    auto spec = std::make_shared<InitTransformSpec>();
+    spec->kind = sl.transform->kind;
+    spec->leaf_dims = std::move(leaf_dims);
+    spec->batches = sl.batches;
+    spec->inner_con = sl.inner_con;
+    spec->inner_free = sl.inner_free;
+    spec->name = name;
+    std::vector<ValueId> ins;
+    std::vector<int64_t> lens;
+    const int64_t n_free = sl.batches * sl.inner_free;
+    if (n_free > 0) {
+      ins.push_back(sl.fallback_slice);
+      lens.push_back(n_free);
+    } else {
+      ins.push_back(b_.constant(0.0));
+      lens.push_back(1);
+    }
+    for (const Val& bnd : bounds) {
+      if (!bnd.scalar() && bnd.len == 0)
+        refuse("a bound of " + name + " evaluated to nothing");
+      ins.push_back(materialize(bnd));
+      lens.push_back(bnd.scalar() ? 1 : bnd.len);
+    }
+    KernelSite site;
+    if (!bind_kernel_site(OP_INIT_CONSTRAIN, 0, lens, sl.p.constrained_len, {},
+                          std::move(spec), &site))
+      refuse("init constrain kernel is unavailable");
+    site.adjoint_mask = 0;
+    const uint32_t at = b_.add_site(std::move(site));
+    const Type out_t =
+        want_scalar ? Type::scalar() : Type::vec((int32_t)sl.p.constrained_len);
+    return b_.call_kernel(at, ins, {out_t})[0];
+  };
+
+  Val result = shape;
+  result.is_int = false;
+  if (!shape.scalar() && shape.len == 0) {
+    result.known = true;
+    result.kv.clear();
+    result.v = ValueId{};
+  } else if (slices.size() == 1 && slices[0].indices.empty()) {
+    const DeferredInitSlice& sl = slices[0];
+    if (sl.p.constrained_len == 0 || sl.batches == 0) {
+      result.known = true;
+      result.kv.clear();
+      result.v = ValueId{};
+    } else {
+      result.v = constrain_slice(sl, shape.scalar());
+      result.known = false;
+      result.kv.clear();
+    }
+  } else {
+    const int64_t total_len = shape.scalar() ? 1 : shape.len;
+    ValueId acc;
+    const Binding& cur_b = scopes_[scope_level][name];
+    if (!cur_b.val.known && cur_b.val.v.valid())
+      acc = cur_b.val.v;
+    else
+      acc = shape.scalar()
+                ? b_.constant(0.0)
+                : b_.broadcast(b_.constant(0.0), Type::vec((int32_t)total_len));
+    for (const DeferredInitSlice& sl : slices) {
+      if (sl.p.constrained_len == 0 || sl.batches == 0) continue;
+      if (sl.indices.empty()) {
+        acc = constrain_slice(sl, shape.scalar());
+        continue;
+      }
+      int64_t outer_idx = 0;
+      for (size_t m = 0; m < sl.indices.size(); ++m) {
+        const int64_t d = sl.whole->dims[m];
+        if (sl.indices[m] < 1 || sl.indices[m] > d)
+          refuse("index out of bounds in free write for " + name);
+        outer_idx = outer_idx * d + (sl.indices[m] - 1);
+      }
+      const int64_t slice_offset = outer_idx * sl.p.constrained_len;
+      const ValueId slice_v = constrain_slice(sl, false);
+      acc = b_.insert_run(acc, b_.constant_i32((int32_t)slice_offset), slice_v);
+    }
+    result.v = acc;
+    result.known = false;
+    result.kv.clear();
+  }
+
+  if (at_top) {
+    scopes_[scope_level][name].val = result;
+  } else {
+    deferred_region_cache_[{b_.current_region(), name}] = result;
+  }
+  return result;
+}
+
 Binding* Lowerer::empty_status(const std::string& name) {
   if (name.empty() || name[0] == '\x01') return nullptr;
   const std::string key = kEmptyStatusPrefix + name;
@@ -4284,7 +4686,15 @@ Val Lowerer::expr(const mir::Expr& e) {
 Val Lowerer::var(const mir::Expr& e) {
   if (e.fn_type) refuse("a function used as a value");
   require_assigned(e.name);
-  if (Binding* b = find_local(e.name)) {
+  size_t level = 0;
+  if (Binding* b = find_local(e.name, &level)) {
+    if (frames_.size() == 1 && !deferred_inits_.empty()) {
+      const auto dit = deferred_inits_.find(e.name);
+      if (dit != deferred_inits_.end() && dit->second.scope_level == level &&
+          !dit->second.slices.empty()) {
+        return materialize_deferred_init(e.name);
+      }
+    }
     // An integer data array that a promoted (real) read has bound as pool
     // data (data_binding) is still known: an integer read takes its values,
     // as it does when nothing has bound the name yet.
@@ -10438,6 +10848,161 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
     throw;
   } catch (const std::exception& error) {
     return refused(error.what());
+  }
+}
+
+namespace {
+
+LowerResult lower_transform_inits_once(
+    const std::vector<mir::Stmt>& body, const TransformInitsOptions& options,
+    int64_t unroll_max, const std::map<std::string, OuterValue>& local_shapes,
+    std::set<const mir::Stmt*>& unroll_loops,
+    std::set<const mir::Stmt*>& version_stmts, const mir::Stmt** refused_loop,
+    const mir::Stmt** version) {
+  auto m = std::make_shared<Module>();
+  Lowerer L(*m, options.funs);
+  L.opts.funs = options.funs;
+  L.opts.in_write_array = true;
+  L.opts.include_jacobian = false;
+  L.opts.bind_data = options.bind_data;
+  L.roll_first_ = true;
+  L.unroll_loops_ = &unroll_loops;
+  L.version_stmts_ = &version_stmts;
+  *version = nullptr;
+  *refused_loop = nullptr;
+  L.unroll_max = unroll_max;
+  L.local_shapes = local_shapes;
+  L.in_transform_inits_ = true;
+  L.init_partial_ = options.partial;
+  L.init_total_supplied_ = options.total_supplied;
+  L.init_total_free_ = options.total_free;
+  L.init_free_leaf_size_ = options.free_leaf_size;
+  if (!L.init_free_leaf_size_)
+    return refused("transform_inits: missing free_leaf_size callback");
+  for (const TransformInitsParam& p : options.params) {
+    L.init_params_by_name_[p.name] = &p;
+    L.init_params_by_key_[p.key] = &p;
+  }
+  for (const mir::Stmt& st : body) {
+    std::vector<std::string> names;
+    std::set<std::string> declared;
+    assigned_in(st, &names, &declared);
+    L.region_assigned_.insert(names.begin(), names.end());
+  }
+  try {
+    L.begin(FunctionRole::Callback);
+    Builder& b = L.builder();
+    std::vector<LiveIn> ins;
+    if (options.total_supplied > 0) {
+      L.init_supplied_in_ =
+          b.param(Type::vec((int32_t)options.total_supplied), false, false);
+      ins.push_back(
+          LiveIn{"\x01"
+                 "supplied",
+                 options.total_supplied, false, false});
+    }
+    if (options.partial && options.total_free > 0) {
+      L.init_fallback_in_ =
+          b.param(Type::vec((int32_t)options.total_free), false, false);
+      ins.push_back(
+          LiveIn{"\x01"
+                 "fallback_q",
+                 options.total_free, false, false});
+    }
+    // Prebind base_env (data + transformed data) at function top so real
+    // containers live in data_pool and scalars/int arrays fold before control
+    // flow.
+    {
+      std::set<std::string> names;
+      for (const mir::Stmt& st : body) mir::collect_names(st, &names);
+      L.prebinding_ = true;
+      for (const std::string& name : names)
+        if (L.init_params_by_name_.count(name) == 0) L.data_binding(name);
+      L.prebinding_ = false;
+    }
+    L.push_scope();
+    L.stmts(body);
+    L.pop_scope();
+    if (L.init_free_cursor_ != options.total_free)
+      L.refuse("the init section produced " +
+               std::to_string(L.init_free_cursor_) + " free values, expected " +
+               std::to_string(options.total_free));
+    std::vector<ValueId> results;
+    std::vector<LiveOut> outs;
+    results.reserve(L.init_outputs_.size());
+    outs.reserve(L.init_outputs_.size());
+    for (size_t k = 0; k < L.init_outputs_.size(); ++k) {
+      results.push_back(L.init_outputs_[k].first);
+      outs.push_back(LiveOut{"free." + std::to_string(k),
+                             L.init_outputs_[k].second, false});
+    }
+    b.set_results(results);
+    auto p = finish_program(m, L.fn_, false, false);
+    p->kind = ProgramKind::Function;
+    p->ins = std::move(ins);
+    p->outs = std::move(outs);
+    LowerResult r;
+    r.ok = true;
+    r.program = std::move(p);
+    return r;
+  } catch (const Refuse& r) {
+    const auto& int_loops = L.int_loops_;
+    if (r.refused_loop)
+      for (size_t k = int_loops.size(); !*refused_loop && k-- > r.refused_mark;)
+        if (!unroll_loops.count(int_loops[k])) *refused_loop = int_loops[k];
+    if (!*refused_loop && r.version_stmt) {
+      *version = r.version_stmt;
+      return refused(r.why);
+    }
+    if (!*refused_loop) *refused_loop = r.refused_loop;
+    for (size_t k = int_loops.size(); !*refused_loop && k-- > 0;)
+      if (!unroll_loops.count(int_loops[k])) *refused_loop = int_loops[k];
+    return refused(r.why);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& error) {
+    return refused(error.what());
+  }
+}
+
+}  // namespace
+
+LowerResult lower_mir_transform_inits(const std::vector<mir::Stmt>& body,
+                                      const TransformInitsOptions& options) {
+  std::map<std::string, OuterValue> local_shapes;
+  std::set<const mir::Stmt*> unroll_loops, version_stmts;
+  int restarts = 0;
+  while (true) {
+    try {
+      const mir::Stmt* refused_loop = nullptr;
+      const mir::Stmt* version = nullptr;
+      LowerResult r = lower_transform_inits_once(
+          body, options, kUnrollMax, local_shapes, unroll_loops, version_stmts,
+          &refused_loop, &version);
+      if (!r.ok && version && version_stmts.insert(version).second) {
+        ++restarts;
+        continue;
+      }
+      if (!r.ok && refused_loop && unroll_loops.insert(refused_loop).second) {
+        ++restarts;
+        continue;
+      }
+      r.restarts = restarts;
+      return r;
+    } catch (const AdoptShape& adopt) {
+      if (!adopt.local) {
+        LowerResult r =
+            refused("internal: outer " + adopt.name + " has no size");
+        r.restarts = restarts;
+        return r;
+      }
+      if (!local_shapes.emplace(adopt.name, adopt.view).second) {
+        LowerResult r = refused("internal: " + adopt.name + " sized twice");
+        r.restarts = restarts;
+        return r;
+      }
+      ++restarts;
+    }
   }
 }
 

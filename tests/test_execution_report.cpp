@@ -424,16 +424,24 @@ int main() {
     auto rng_report = parse(execution_report(rng_model));
     check(rng_report["write_array"].HasMember("program"),
           "the compiled write_array program is reported");
+    check(rng_report["transform_inits"].IsObject() &&
+              std::string(
+                  rng_report["transform_inits"]["value_engine"].GetString()) ==
+                  "stanlir",
+          "transform_inits reports stanlir value engine");
     ExecutionTrace entries;
+    entries.forbid_mir = true;
     DataMap::Entry rate;
     rate.r = {2.0};
     std::map<std::string, DataMap::Entry> params{{"rate", rate}};
     {
       ExecutionTraceScope scope(entries);
       rng_model.transform_inits->interp->eval(params);
+      entries.check();
     }
-    check(entries.events.count({"transform_inits", "construction"}) == 1,
-          "constrained initialization is observable");
+    check(
+        entries.events.empty(),
+        "constrained initialization runs without entering the MIR interpreter");
     Executor wa(std::move(rng_model.write_array->program));
     ExecutionTrace compiled;
     compiled.forbid_mir = true;

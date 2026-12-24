@@ -372,6 +372,44 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const std::vector<CallbackArg>& args,
                                         bool fold_reals = false);
 
+// One parameter leaf as transform_inits reads and writes it.
+struct TransformInitsParam {
+  std::string name;
+  std::string key;
+  std::vector<int64_t> dims;
+  int64_t constrained_len = 1;
+  int64_t free_len = 0;
+  int leaf_rank = 0;
+  // Offset into the supplied_in LiveIn when !omitted && constrained_len > 0.
+  int64_t supplied_offset = 0;
+  bool omitted = false;
+};
+
+struct TransformInitsOptions {
+  const FunMap* funs = nullptr;
+  std::vector<TransformInitsParam> params;
+  int64_t total_supplied = 0;
+  int64_t total_free = 0;
+  bool partial = false;
+  // A base_env (data / transformed data) variable: its view and values in
+  // graph order. False for a name not in base_env.
+  std::function<bool(const std::string&, OuterValue*, std::vector<double>*)>
+      bind_data;
+  // Unconstrained leaf size for a transform kind and leaf dimensions.
+  std::function<int64_t(mir::Transform::Kind, const std::vector<int64_t>&)>
+      free_leaf_size;
+};
+
+// Lowers stanc3's `transform_inits` section into a forward-only StanLIR
+// program. Inputs are a single flat LiveIn of all supplied constrained
+// parameters in graph order (when total_supplied > 0), followed by
+// fallback_q (when partial && total_free > 0). Outputs are the free
+// unconstrained slices in declaration / write order. Omitted parameters copy
+// their fallback_q slice directly to outputs and materialize lazily via
+// OP_INIT_CONSTRAIN only on a live read.
+LowerResult lower_mir_transform_inits(const std::vector<mir::Stmt>& body,
+                                      const TransformInitsOptions& options);
+
 // Whether a callback program may take the solvers' direct RK adjoint path,
 // which replays the double forward against a var evaluation and so needs
 // every op to round exactly as the var overload does: no kernel calls (a

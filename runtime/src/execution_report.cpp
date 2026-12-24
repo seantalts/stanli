@@ -299,7 +299,7 @@ std::string execution_report(const CompiledModel& model,
   else {
     r.w.StartObject();
     r.str("value_engine",
-          model.transform_inits->interp ? "mir_interpreter" : "unavailable");
+          model.transform_inits->interp ? "stanlir" : "unavailable");
     r.str("refusal", model.transform_inits->truncated.value_or(""));
     r.w.EndObject();
   }

@@ -4752,6 +4752,67 @@ void expect_unconstrain_inits_partial() {
     }
   }
 
+  // 5f. Chained omitted parameter dependencies (a -> b -> c) plus
+  // runtime-guarded branch over a supplied parameter so omitted u=(0,0) is
+  // constrained only when the runtime branch is taken.
+  {
+    const char* code =
+        "parameters {\n"
+        "  real<lower=0> a;\n"
+        "  real<lower=a> b;\n"
+        "  real<lower=b> c;\n"
+        "  unit_vector[2] u;\n"
+        "  real<lower=(c > 10 ? u[1] : 0)> d;\n"
+        "}\n"
+        "model {\n"
+        "  a ~ exponential(1); b ~ normal(a, 1); c ~ normal(b, 1);\n"
+        "  u ~ std_normal(); d ~ exponential(1);\n"
+        "}\n";
+    stanli_model* m = from_stan(code);
+    if (m != nullptr) {
+      // a = exp(0.5), b = a + exp(0.25), c supplied = b + exp(0.75) < 10.
+      const double a_val = std::exp(0.5);
+      const double b_val = a_val + std::exp(0.25);
+      const double c_val = b_val + std::exp(0.75);
+      const std::vector<double> fb = {0.5, 0.25, 0.0, 0.0, 0.0, 0.0};
+      char json_buf[256];
+      std::snprintf(json_buf, sizeof json_buf, "{\"c\": %.17g, \"d\": 2.0}",
+                    c_val);
+      std::vector<double> out(6, -99.0);
+      if (stanli_unconstrain_inits_partial(
+              m, json_buf, fb.data(), 6, out.data(), 6, err, sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL chained omitted deps (untaken branch) threw: %s\n",
+                    err);
+      } else if (out[0] != 0.5 || out[1] != 0.25 ||
+                 std::abs(out[2] - 0.75) > 1e-9 || out[3] != 0.0 ||
+                 out[4] != 0.0 || std::abs(out[5] - std::log(2.0)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL chained omitted deps values mismatch\n");
+      }
+      // Now supply c = 20.0 > 10 so the runtime branch IS taken and u=(0,0)
+      // must reject, while u=(0.6,0.8) succeeds with lower bound 0.6.
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb.data(), 6, out.data(), 6, err,
+                                           sizeof err) == 0) {
+        ++failures;
+        std::printf("FAIL runtime branch accepted singular u=(0,0)\n");
+      }
+      const std::vector<double> fb_ok = {0.5, 0.25, 0.0, 0.6, 0.8, 0.0};
+      if (stanli_unconstrain_inits_partial(m, R"({"c": 20.0, "d": 2.0})",
+                                           fb_ok.data(), 6, out.data(), 6, err,
+                                           sizeof err) != 0) {
+        ++failures;
+        std::printf("FAIL runtime branch valid u threw: %s\n", err);
+      } else if (std::abs(out[5] - std::log(2.0 - 0.6)) > 1e-9) {
+        ++failures;
+        std::printf("FAIL runtime branch d got %.17g want %.17g\n", out[5],
+                    std::log(2.0 - 0.6));
+      }
+      stanli_model_free(m);
+    }
+  }
+
   // 6. Coupled whitened model: empty {} preserves fallback_q in whitened
   // coordinates, and partial init merges in base unconstrained coordinates.
   {
