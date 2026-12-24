@@ -14,7 +14,7 @@ install.packages(
 
 No second install step is needed. Prebuilt R-universe binaries (and the CRAN
 source package) compile the StanLIR runtime directly into the package—including
-the native `veclift` JIT on ARM64 and x86-64 (the bytecode interpreter runs on
+the native `veclift` JIT on ARM64 and x86-64 (the direct IR walker runs on
 other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 `V8`—so models compile and sample completely offline out of the box.
 
@@ -45,13 +45,14 @@ stanli::stanli_install()
 
 ## Highlights
 
-- **No compile wait:** sampling starts at once on a bytecode VM, and chains
-  switch mid-run to native machine code once the JIT has compiled it, with
-  bit-identical finite results. In webR, a WebAssembly SIMD128 JIT does the
-  same job.
+- **No compile wait:** sampling starts at once on a direct IR walker, and
+  chains switch mid-run to native machine code once the JIT has compiled it,
+  with bit-identical finite results. In webR, a WebAssembly SIMD128 JIT does
+  the same job.
 - **Parallel loops without `reduce_sum`:** with `threads_per_chain > 1`,
-  heavy independent `for` loops run on several threads per chain, and the
-  draws match a one-thread run bit for bit
+  heavy independent `for` loops run on several threads per chain; draws are
+  bit-identical across `"auto"` and every count above 1 (`threads_per_chain = 1`
+  skips outlining and matches to floating-point tolerance)
   ([within-chain parallelism](#within-chain-parallelism)).
 - **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
   repeated rows, sufficient statistics, and constant terms under `~` are
@@ -178,7 +179,9 @@ Build the model with `stanli_model(..., threads_per_chain = 4)` (or pass
 `threads_per_chain = 4` to `cstan_model(code)$sample()`) to
 parallelize eligible `reduce_sum` calls and heavy independent `for` loops (at
 least 200 us of estimated work), which stanli splits into chunks without a
-`reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
+`reduce_sum` rewrite. Draws are bit-identical across `"auto"` and every
+`threads_per_chain > 1` (pinning `1` skips outlining and matches to
+floating-point tolerance, though chaotic NUTS trajectories can diverge). Check
 `fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` for the
 `reduce_sum` calls; see
 [within-chain parallelism](https://github.com/seantalts/stanli/blob/main/docs/within-chain-parallelism.md).
@@ -339,7 +342,7 @@ Run `?sample_model` (or any function's help page) for full argument details.
 - **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
   x86_64), Windows x86_64, and Linux (x86_64, arm64; see
   [Teaching](https://github.com/seantalts/stanli/blob/main/docs/teaching.md#linux-labs)), plus **webR** in the browser
-  (running the WebAssembly SIMD128 JIT, or the StanLIR bytecode interpreter
+  (running the WebAssembly SIMD128 JIT, or the StanLIR direct IR walker
   when the page's Content-Security-Policy blocks `eval()`). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
   compiler use the bundled `stanc.js` via V8 / QuickJSR.

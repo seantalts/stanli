@@ -1,9 +1,12 @@
 # Loops, recording and memory
 
-For mechanisms, start with the compact [static-storage digest](../archive/plans/2026-09-03-structured-loop-static-storage.md)
+> **Status:** Historical research log, superseded by StanLIR and the shipped
+> `veclift` JIT (the graph engine's `structured_loop` has been retired). See
+> [`docs/hacking.md`](../../hacking.md) for current loop and block-plan ownership.
+
+For historical mechanisms, start with the compact [static-storage digest](../archive/plans/2026-09-03-structured-loop-static-storage.md)
 and [ctsem frame/recorder digest](../archive/plans/2026-09-19-ctsem-memory.md).
-Then inspect current `structured_loop` code and tests; these dates describe
-successive designs, not one interchangeable baseline.
+These dates describe successive designs, not one interchangeable baseline.
 
 The recurring distinction is between shared executable work, live bindings,
 and numerical history required for reverse. Fewer records do not automatically
@@ -34,5 +37,5 @@ establish enough benefit and were removed. September 19 incremental frames had
 different contracts and reduced the recorded 4,000-row peak from about 10.4 to
 1.52 GB; those measurements are not a promise for every loop. September 28
 callback-history prototypes were also removed; see [execution research](execution.md).
-Native generation/stencil JIT remains tabled. First recording, warm gradients,
+First recording, warm gradients,
 preparation and retained/peak storage must be measured separately.

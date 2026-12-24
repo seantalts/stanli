@@ -33,7 +33,7 @@ library):
 
 | Component | Size | Share |
 | --- | ---: | ---: |
-| stanli runtime & StanLIR compiler (IR, AD, passes, bytecode VM, JIT lowering) | 7.03 MB | 39.4% |
+| stanli runtime & StanLIR compiler (IR, AD, passes, direct IR walker, JIT lowering) | 7.03 MB | 39.4% |
 | Embedded `stanc3` (native OCaml compiler) | 3.38 MB | 18.9% |
 | Boost, NUTS/WALNUTS/Pathfinder/inference algorithms, C++ runtime | 2.53 MB | 14.2% |
 | Eigen (out-of-line linear algebra) | 1.82 MB | 10.2% |

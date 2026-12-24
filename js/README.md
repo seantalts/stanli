@@ -22,7 +22,7 @@ npm install @seantalts/stanli@latest
 
 ## Highlights
 
-- **No compile wait:** sampling starts at once on a bytecode interpreter,
+- **No compile wait:** sampling starts at once on a direct IR walker,
   while a WebAssembly SIMD128 JIT compiles the model. The chain then switches
   to the compiled code with bit-identical finite results.
 - **The same model optimizations as native stanli:** sparse and 0/1 design
@@ -164,14 +164,13 @@ stop.abort();
 
 ## Platforms
 
-The compiler loads only when a call passes Stan source. It is about 2.8 MiB raw
-and 391 KiB gzipped. If you call `preload()` while the page is idle, the first
+The compiler loads only when a call passes Stan source. It is about 2.66 MiB raw
+and 380 KiB gzipped. If you call `preload()` while the page is idle, the first
 `sample()` does not wait to fetch and parse it.
 
 An app with a fixed model can save the `mir` that `compile()` returns, or that
 `stanli.stan_to_mir()` returns in Python, and pass it to `sample()`. Then the
-compiler never loads, and the app downloads only the WASM runtime, which is
-about 7.36 MiB raw and 2.54 MiB gzipped (see
+compiler never loads, and the app downloads only the WASM runtime (see sizes in
 [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md)).
 
 ## Limits

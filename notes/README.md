@@ -5,9 +5,9 @@ then read only the relevant topic and evidence. The
 [full catalog](../docs/internal/catalog.md) describes individual records.
 
 - [Execution checklist](execution/2026-09-29-execution-coverage-checklist.md):
-  current ordered gap map and validation/design checkpoints.
+  historical ordered gap map (superseded by StanLIR and the `veclift` JIT).
 - [Remaining MIR uses](execution/2026-09-29-mir-interpreter-remaining-uses.md):
-  current source audit and concrete coverage opportunities. The
+  historical September 2026 source audit (the MIR interpreter has been retired). The
   [execution roadmap](execution/2026-09-28-execution-engines-and-roadmap.md)
   covers shipped improvements, local tapes and removed experiments;
   raw measurements are in `execution/data/`.

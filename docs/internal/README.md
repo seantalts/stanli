@@ -24,9 +24,11 @@ use it for lookup, not as a required reading list. Human readers start at
 - Keep source/build identity, numerical evidence and performance phase together.
   Do not combine medians from different experiments or infer a universal
   no-regression guarantee from finite canaries.
-- Native instruction generation and stencil JIT are tabled. The general-value
-  interpreter replacement is deferred. Prefer measured improvements in the
-  existing engines. Fable reviews are reserved for rare overarching plans.
+- The StanLIR pipeline and shipped `veclift` native / WebAssembly SIMD128 JIT
+  replace the historical graph engine, `structured_loop`, MIR interpreter, and
+  Cranelift prototype (see [how-it-works.md](../how-it-works.md) and
+  [hacking.md](../hacking.md) for current architecture and ownership). Fable
+  reviews are reserved for rare overarching plans.
 - Open raw data only to answer a particular numerical or provenance question.
   [Artifact inventory](artifacts/README.md) identifies its owners; recorded paths
   inside evidence describe the original run and have not been rewritten.

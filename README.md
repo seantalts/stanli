@@ -87,9 +87,9 @@ parallel runs are byte-identical to sequential runs. See the
   statistics, lowers small fixed-size matrix operations inline, turns scalar
   loops into vector operations, and drops constant terms under `~` — with no
   edits to your `.stan` file. On real models, sufficient-statistic and
-  repeated-row collapse speed up `ch12_m12_4` by **4,000×** and
-  `nes_logit_model` by **58×**; inline small-matrix lowering speeds up
-  `ctsem_ctsm_400` by **15×** single-threaded
+  repeated-row collapse speed up `ch12_m12_4` by **4,120×** and
+  `nes_logit_model` by **59.5×**; inline small-matrix lowering speeds up
+  `ctsem_ctsm_400` by **16.2×** single-threaded
   ([docs/optimizations.md](docs/optimizations.md)).
 - **A standard library written in Stan:** <!--gen:stdlib_files-->131<!--/gen--> `.stanfunctions` files in
   [runtime/stdlib/](runtime/stdlib/README.md) implement distributions and
@@ -100,8 +100,8 @@ parallel runs are byte-identical to sequential runs. See the
   hoisting, `propto` constant pruning, static AD, and 64-lane SIMD fusion—for
   example, SIMD block fusion speeds up a 5,000-term Student-t loop by **3×**
   (75.6 → 25.2 µs), `radon_pooled` (inlining `normal_lpdf` from the stdlib)
-  runs **33× faster**, and `brms_com_poisson` (inlining a custom `brms`
-  user-defined density) runs **23× faster** than CmdStan.
+  runs **33.7× faster**, and `brms_com_poisson` (inlining a custom `brms`
+  user-defined density) runs **27.6× faster** than CmdStan.
 - **Generated quantities & Stan functions:** Every CSV column CmdStan writes
   in CmdStan order, plus calling pure Stan functions directly from Python or
   C++.
