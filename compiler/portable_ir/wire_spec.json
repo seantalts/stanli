@@ -104,5 +104,258 @@
       {"name": "TransformedParameters", "tag": 1},
       {"name": "GeneratedQuantities", "tag": 2}
     ]
+  },
+  "schema": {
+    "records": {
+      "UnsizedView": [
+        {"name": "depth", "type": "u8"},
+        {"name": "leaf", "type": "enum:leaf"}
+      ],
+      "FunctionType": [
+        {"name": "args", "type": "list<UnsizedView>"},
+        {"name": "suffix", "type": "enum:suffix"},
+        {"name": "propto", "type": "bool"}
+      ],
+      "Transform": [
+        {"name": "kind", "type": "enum:transform"},
+        {"name": "args", "type": "list<Expr>"},
+        {"name": "raw", "type": "string"}
+      ],
+      "SizedType": [
+        {"name": "base", "type": "string"},
+        {"name": "dims", "type": "list<Expr>"},
+        {"name": "elem_base", "type": "string"},
+        {"name": "raw", "type": "string"}
+      ],
+      "FunAnnotation": [
+        {"name": "name", "type": "string"},
+        {"name": "args", "type": "list<string>"}
+      ],
+      "FunDef": [
+        {"name": "name", "type": "string"},
+        {"name": "arg_names", "type": "list<string>"},
+        {"name": "arg_views", "type": "list<UnsizedView>"},
+        {"name": "arg_data_only", "type": "list<bool>"},
+        {"name": "results", "type": "list<UnsizedView>"},
+        {"name": "body", "type": "list<Stmt>"},
+        {"name": "annotations", "type": "list<FunAnnotation>", "min_version": 6}
+      ],
+      "InputVar": [
+        {"name": "name", "type": "string"},
+        {"name": "type", "type": "InterfaceType"}
+      ],
+      "OutputVar": [
+        {"name": "name", "type": "string"},
+        {"name": "block", "type": "enum:block"},
+        {"name": "constrained_type", "type": "InterfaceType"},
+        {"name": "annotations", "type": "list<string>"}
+      ],
+      "TupleSlot": [
+        {"name": "before", "type": "u32"},
+        {"name": "component", "type": "u32"}
+      ],
+      "TupleLeaf": [
+        {"name": "variable", "type": "string"},
+        {"name": "base", "type": "string"},
+        {"name": "path", "type": "list<TupleSlot>"}
+      ],
+      "Program": [
+        {"name": "input_vars", "type": "list<InputVar>"},
+        {"name": "prepare_data", "type": "list<Stmt>"},
+        {"name": "log_prob", "type": "list<Stmt>"},
+        {"name": "generate_quantities", "type": "list<Stmt>"},
+        {"name": "transformed_parameters_begin", "type": "u32"},
+        {"name": "generated_quantities_begin", "type": "u32"},
+        {"name": "fun_defs", "type": "list<FunDef>"},
+        {"name": "output_vars", "type": "list<OutputVar>"},
+        {"name": "transform_inits", "type": "list<Stmt>"},
+        {"name": "tuple_leaves", "type": "list<TupleLeaf>"}
+      ]
+    },
+    "variants": {
+      "Expr": {
+        "table": "expr",
+        "suffix": [
+          {"name": "unsized", "type": "UnsizedView"},
+          {"name": "data_only", "type": "bool"},
+          {"name": "promoted", "type": "bool"},
+          {"name": "raw", "type": "string"}
+        ],
+        "cases": {
+          "Var": [
+            {"name": "name", "type": "string"},
+            {"name": "fn_type", "type": "optional<FunctionType>"}
+          ],
+          "LitInt": [
+            {"name": "lit_i", "type": "i32"}
+          ],
+          "LitReal": [
+            {"name": "lit", "type": "f64"}
+          ],
+          "LitStr": [
+            {"name": "lit_s", "type": "string"}
+          ],
+          "FunApp": [
+            {"name": "fn_lib", "type": "enum:library"},
+            {"name": "name", "type": "string"},
+            {"name": "fn_suffix", "type": "enum:suffix"},
+            {"name": "fn_propto", "type": "bool"},
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "Promotion": {
+            "reject_on_decode": "expression tag 5 (Promotion) is not written by any compiler",
+            "fields": [
+              {"name": "args", "type": "list<Expr>"}
+            ]
+          },
+          "Indexed": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "TernaryIf": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "EOr": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "EAnd": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "Unsupported": [],
+          "IndexAll": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "IndexSingle": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "IndexUpfrom": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "IndexBetween": [
+            {"name": "args", "type": "list<Expr>"}
+          ],
+          "IndexMulti": [
+            {"name": "args", "type": "list<Expr>"}
+          ]
+        }
+      },
+      "DeclType": {
+        "table": "decl_type",
+        "cases": {
+          "Sized": [
+            {"name": "sized", "type": "SizedType"}
+          ],
+          "Unsized": [
+            {"name": "unsized", "type": "UnsizedView"},
+            {"name": "raw", "type": "string"}
+          ]
+        }
+      },
+      "PrintItem": {
+        "table": "print_item",
+        "cases": {
+          "Arg": [],
+          "Tuple": [
+            {"name": "depth", "type": "u8"},
+            {"name": "components", "type": "list<PrintItem>"}
+          ]
+        }
+      },
+      "StmtPayload": {
+        "table": "stmt_payload",
+        "cases": {
+          "None": [],
+          "Check": [
+            {"name": "check_transform", "type": "Transform"},
+            {"name": "check_var_name", "type": "string"},
+            {"name": "value", "type": "Expr"}
+          ],
+          "WriteParam": [
+            {"name": "write_transform", "type": "optional<Transform>"},
+            {"name": "value", "type": "Expr"}
+          ],
+          "PrintLayout": [
+            {"name": "print_layout", "type": "list<PrintItem>"}
+          ]
+        }
+      },
+      "Stmt": {
+        "table": "stmt",
+        "cases": {
+          "Decl": [
+            {"name": "decl_id", "type": "string"},
+            {"name": "decl_type", "type": "DeclType"},
+            {"name": "decl_data_only", "type": "bool"},
+            {"name": "init", "type": "optional<Expr>"},
+            {"name": "read_transform", "type": "optional<Transform>"},
+            {"name": "read_dims", "type": "list<Expr>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "Assignment": [
+            {"name": "lhs", "type": "string"},
+            {"name": "lhs_indices", "type": "list<Expr>"},
+            {"name": "rhs", "type": "Expr"},
+            {"name": "raw", "type": "string"}
+          ],
+          "TargetPE": [
+            {"name": "target", "type": "Expr"},
+            {"name": "raw", "type": "string"}
+          ],
+          "Block": [
+            {"name": "body", "type": "list<Stmt>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "SList": [
+            {"name": "body", "type": "list<Stmt>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "For": [
+            {"name": "loopvar", "type": "string"},
+            {"name": "lower", "type": "Expr"},
+            {"name": "upper", "type": "Expr"},
+            {"name": "body", "type": "list<Stmt>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "IfElse": [
+            {"name": "cond", "type": "Expr"},
+            {"name": "body", "type": "list<Stmt>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "While": [
+            {"name": "cond", "type": "Expr"},
+            {"name": "body", "type": "list<Stmt>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "NRFunApp": [
+            {"name": "fn_lib", "type": "enum:library"},
+            {"name": "fn_name", "type": "string"},
+            {"name": "fn_suffix", "type": "enum:suffix"},
+            {"name": "args", "type": "list<Expr>"},
+            {"name": "payload", "type": "StmtPayload"},
+            {"name": "raw", "type": "string"}
+          ],
+          "Return": [
+            {"name": "values", "type": "list<Expr>"},
+            {"name": "raw", "type": "string"}
+          ],
+          "Break": [],
+          "Continue": [],
+          "Skip": [
+            {"name": "raw", "type": "string"}
+          ],
+          "Unsupported": [
+            {"name": "raw", "type": "string"}
+          ],
+          "JacobianPE": [
+            {"name": "target", "type": "Expr"},
+            {"name": "raw", "type": "string"}
+          ],
+          "MultiAssign": [
+            {"name": "targets", "type": "list<string>"},
+            {"name": "call", "type": "Expr"},
+            {"name": "raw", "type": "string"}
+          ]
+        }
+      }
+    }
   }
 }

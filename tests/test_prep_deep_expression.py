@@ -6,123 +6,172 @@ a literal condition never takes. Preparation still reads, decodes and probes
 the whole log_prob block, so a per-node walk of every subtree is quadratic in
 the depth: seconds here, tens of milliseconds when linear.
 """
-import base64
 from pathlib import Path
-import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "tools" / "hp"))
+import portable_mir_wire as wire  # noqa: E402
+
 DEPTH = 20000
 TOO_DEEP = 100000
 BOUND_SECONDS = 3.0
 
-# The programs are written straight to portable MIR (the STANLI5 wire format
-# that tests/portable_mir_writer.hpp also writes), because stanc3 takes
-# seconds to compile an expression 100000 levels deep. Each function returns
-# the bytes of one node; an expression is its fields, then its arguments,
-# then its type: depth, leaf, data-only, promoted, and an empty raw string.
-REAL_LEAF, VAR, LIT_REAL, FUN_APP = 2, 0, 2, 4
-DECL, TARGET, BLOCK, IF_ELSE, NR_FUN_APP = 0, 2, 3, 6, 8
-STAN_LIB, INTERNAL = 0, 1
+# The programs are streamed straight to STANLI6 portable MIR via the
+# spec-driven Python writer (tools/hp/portable_mir_wire.py, generated from
+# compiler/portable_ir/wire_spec.json), because stanc3 takes seconds to compile
+# an expression 100000 levels deep and building 100000-deep Python dataclass
+# trees would hit Python's recursion limit.
+_REAL_VIEW = wire.UnsizedView(0, "Real")
+_INT_VIEW = wire.UnsizedView(0, "Int")
 
 
-def u8(value):
-    return struct.pack("<B", value)
+def _encode(fn) -> bytes:
+    w = wire.Writer()
+    fn(w)
+    return w.to_bytes()
 
 
-def u32(value):
-    return struct.pack("<I", value)
+def real_meta(data_only: bool) -> bytes:
+    return _encode(lambda w: wire.write_expr_meta(w, _REAL_VIEW, data_only, False))
 
 
-def string(text):
-    data = text.encode()
-    return u32(len(data)) + data
+def var(name: str, data_only: bool = False) -> bytes:
+    return _encode(
+        lambda w: wire.write_expr(
+            w, wire.Expr(kind="Var", unsized=_REAL_VIEW, data_only=data_only,
+                         promoted=False, raw="", name=name)
+        )
+    )
 
 
-def items(nodes):
-    return u32(len(nodes)) + b"".join(nodes)
+def lit(value: float) -> bytes:
+    return _encode(
+        lambda w: wire.write_expr(
+            w, wire.Expr(kind="LitReal", unsized=_REAL_VIEW, data_only=True,
+                         promoted=False, raw="", lit_f=value)
+        )
+    )
 
 
-def real_type(data_only):
-    return u8(0) + u8(REAL_LEAF) + u8(data_only) + u8(0) + string("")
+def lit_int(value: int) -> bytes:
+    return _encode(
+        lambda w: wire.write_expr(
+            w, wire.Expr(kind="LitInt", unsized=_INT_VIEW, data_only=True,
+                         promoted=False, raw="", lit_i=value)
+        )
+    )
 
 
-def var(name, data_only=False):
-    return u8(VAR) + string(name) + u8(0) + real_type(data_only)
+def call_head(name: str, n_args: int, fn_lib: str = "StanLib",
+              fn_suffix: str = "Plain", fn_propto: bool = False) -> bytes:
+    return _encode(
+        lambda w: wire.write_expr_fun_app_head(
+            w, name, n_args, fn_lib=fn_lib, fn_suffix=fn_suffix,
+            fn_propto=fn_propto
+        )
+    )
 
 
-def lit(value):
-    return u8(LIT_REAL) + struct.pack("<d", value) + real_type(True)
+def call(name: str, args, data_only: bool = False, **kwargs) -> bytes:
+    return (call_head(name, len(args), **kwargs) + b"".join(args) +
+            real_meta(data_only))
 
 
-def call_head(name, n_args, lib=STAN_LIB, suffix=0, propto=False):
-    return (u8(FUN_APP) + u8(lib) + string(name) + u8(suffix) + u8(propto) +
-            u32(n_args))
-
-
-def call(name, args, data_only=False, **kwargs):
-    return call_head(name, len(args), **kwargs) + b"".join(args) + real_type(
-        data_only)
-
-
-def read_param():
+def read_param() -> bytes:
     """real NAME = FnReadParam(), an unconstrained real parameter."""
-    return call("FnReadParam", [], lib=INTERNAL)
+    return call("FnReadParam", [], fn_lib="Internal")
 
 
-def declare(name, init, data_only=False, read=False):
+def declare(name: str, init: bytes, data_only: bool = False,
+            read: bool = False) -> bytes:
     """A real declaration with an initial value; `read` marks a parameter."""
-    return (u8(DECL) + string(name) + u8(0) + string("SReal") + items([]) +
-            string("") + string("") + u8(data_only) + u8(1) + init +
-            (u8(1) + u8(0) + items([]) + string("") if read else u8(0)) +
-            items([]) + string(""))
+    def _emit(w: wire.Writer) -> None:
+        w.u8(wire.STMT_TAGS_BY_NAME["Decl"])
+        w.string(name)
+        wire.write_decl_type(
+            w, wire.DeclType(is_sized=True,
+                             sized=wire.SizedType("SReal", [], "", ""))
+        )
+        w.bool(data_only)
+        w.bool(True)
+        w.raw(init)
+        wire.write_optional_transform(
+            w, wire.Transform("Identity", [], "") if read else None
+        )
+        w.u32(0)  # read_dims
+        w.string("")  # raw
+    return _encode(_emit)
 
 
-def target(value):
-    return u8(TARGET) + value + string("")
+def target(value: bytes) -> bytes:
+    def _emit(w: wire.Writer) -> None:
+        w.u8(wire.STMT_TAGS_BY_NAME["TargetPE"])
+        w.raw(value)
+        w.string("")  # raw
+    return _encode(_emit)
 
 
-def block(statements):
-    return u8(BLOCK) + items(statements) + string("")
+def block(statements) -> bytes:
+    def _emit(w: wire.Writer) -> None:
+        w.u8(wire.STMT_TAGS_BY_NAME["Block"])
+        w.write_list(statements, w.raw)
+        w.string("")  # raw
+    return _encode(_emit)
 
 
-def write(name):
+def write(name: str) -> bytes:
     """FnWriteParam(NAME), one write_array column."""
-    return (u8(NR_FUN_APP) + u8(INTERNAL) + string("FnWriteParam") + u8(0) +
-            items([]) + u8(2) + u8(0) + var(name, True) + string(""))
+    return _encode(
+        lambda w: wire.write_stmt(
+            w,
+            wire.Stmt(
+                kind="NRFunApp",
+                fn_lib="Internal",
+                fn_name="FnWriteParam",
+                fn_suffix="Plain",
+                args=[
+                    wire.Expr(kind="Var", unsized=_REAL_VIEW, data_only=True,
+                              promoted=False, raw="", name=name)
+                ],
+                write_transform=None,
+            ),
+        )
+    )
 
 
-def program(log_prob, outputs, generated=(), first_generated=0):
-    """The STANLI5 document of a program with no data and no functions.
-    `outputs` are (name, block) pairs, 0 for a parameter and 2 for a
-    generated quantity."""
-    payload = (u32(0) + items([]) + items(log_prob) + items(list(generated)) +
-               u32(first_generated) + u32(first_generated) + items([]) +
-               items([string(name) + u8(kind) + string("SReal") + items([]) +
-                      string("") + string("") + items([])
-                      for name, kind in outputs]) +
-               items([]) + items([]))
-    return "STANLI5:" + base64.b64encode(payload).decode()
+def program(log_prob, outputs, generated=(), first_generated: int = 0) -> str:
+    """The STANLI6 document of a program with no data and no functions.
+    `outputs` are (name, block) pairs."""
+    return wire.encode_program_bytes(
+        log_prob_stmts=log_prob,
+        outputs=outputs,
+        generated_stmts=generated,
+        first_generated=first_generated,
+    )
 
 
-def model(depth):
+def model(depth: int) -> str:
     """theta ~ normal(0, 1), and inside if (0) a target increment of a
     left-associated sum of depth + 1 thetas."""
     theta = var("theta")
     chain = (call_head("Plus__", 2) * depth + theta +
-             (theta + real_type(False)) * depth)
-    density = call("normal_lpdf", [theta, lit(0.0), lit(1.0)], suffix=2,
-                   propto=True)
-    # The int literal 0: tag 1, its value, then an int type (leaf 1).
-    condition = (u8(1) + struct.pack("<i", 0) + u8(0) + u8(1) + u8(1) +
-                 u8(0) + string(""))
-    branch = (u8(IF_ELSE) + condition + items([block([target(chain)])]) +
-              string(""))
+             (theta + real_meta(False)) * depth)
+    density = call("normal_lpdf", [theta, lit(0.0), lit(1.0)],
+                   fn_suffix="Lpdf", fn_propto=True)
+    condition = lit_int(0)
+    def _emit_branch(w: wire.Writer) -> None:
+        w.u8(wire.STMT_TAGS_BY_NAME["IfElse"])
+        w.raw(condition)
+        w.write_list([block([target(chain)])], w.raw)
+        w.string("")  # raw
+    branch = _encode(_emit_branch)
     return program([declare("theta", read_param(), read=True),
-                    target(density), branch], [("theta", 0)])
+                    target(density), branch], [("theta", "Parameters")])
 
 
 def default_stack():
@@ -134,33 +183,38 @@ def default_stack():
     resource.setrlimit(resource.RLIMIT_STACK, (want, hard))
 
 
-def deep_expr(kind, depth, data_only):
+def deep_expr(kind: str, depth: int, data_only: bool) -> bytes:
     """A depth-deep sum of sin(mu * k), or sin(sin(...(mu)))."""
     mu = var("mu", data_only)
     if kind == "call":
         return (call_head("sin", 1) * depth + mu +
-                real_type(data_only) * depth)
+                real_meta(data_only) * depth)
 
-    def term(k):
+    def term(k: int) -> bytes:
         return call("sin", [call("Times__", [mu, lit(float(k))], data_only)],
                     data_only)
     parts = [call_head("Plus__", 2) * (depth - 1), term(1)]
-    parts += [term(k) + real_type(data_only) for k in range(2, depth + 1)]
+    parts += [term(k) + real_meta(data_only) for k in range(2, depth + 1)]
     return b"".join(parts)
 
 
-def live_model(kind, depth, gq_depth=0):
+def live_model(kind: str, depth: int, gq_depth: int = 0) -> str:
     """target += a depth-deep expression of mu; with gq_depth, generated
     quantities also computes a gq_depth-deep expression of mu."""
     log_prob = [declare("mu", read_param(), read=True),
                 target(deep_expr(kind, depth, False))]
     if not gq_depth:
-        return program(log_prob, [("mu", 0)])
+        return program(log_prob, [("mu", "Parameters")])
     generated = [declare("mu", read_param(), data_only=True, read=True),
                  write("mu"),
                  declare("g", deep_expr(kind, gq_depth, True), data_only=True),
                  write("g")]
-    return program(log_prob, [("mu", 0), ("g", 2)], generated, 2)
+    return program(
+        log_prob,
+        [("mu", "Parameters"), ("g", "GeneratedQuantities")],
+        generated,
+        2,
+    )
 
 
 def prepare(text, parallel_wa="auto"):
