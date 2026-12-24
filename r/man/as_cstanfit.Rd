@@ -13,53 +13,55 @@ as_cstanfit(x)
 \method{print}{stanli_cstanfit}(x, variables = NULL, n = 10L, ...)
 }
 \arguments{
-\item{x}{A `stanli_fit` or an existing `stanli_cstanfit`.}
+\item{x}{A \code{stanli_fit} or an existing \code{stanli_cstanfit}.}
 
-\item{object}{A `stanli_cstanfit`.}
+\item{object}{A \code{stanli_cstanfit}.}
 
 \item{variables}{Variables to summarize.}
 
-\item{...}{Arguments passed to `posterior::summarise_draws()`.}
+\item{...}{Arguments passed to \code{posterior::summarise_draws()}.}
 
 \item{n}{Maximum number of summary rows to print (default 10).}
 }
 \value{
-A `stanli_cstanfit` with methods described below. This is a native
-  list of functions, not an R6 CmdStanMCMC or RStan S4 object.
+A \code{stanli_cstanfit} with methods described below. This is a native
+list of functions, not an R6 CmdStanMCMC or RStan S4 object.
 }
 \description{
 Wrap stored Stanli draws in a native object with CmdStanR-style methods.
 Neither cmdstanr nor rstan is needed. The original fit is unchanged.
 }
 \details{
-* `$draws(variables = NULL, inc_warmup = FALSE, format = "draws_array")`
-  returns posterior draws, including `lp__` and excluding sampler diagnostics.
-  Base names select all indexed elements. Supported formats are
-  `draws_array`, `draws_matrix`, `draws_df`, `draws_list`, and `draws_rvars`.
-* `$summary(variables = NULL, ...)` delegates to
-  `posterior::summarise_draws()`, including custom functions and formulas.
-  It uses rank-normalized R-hat and bulk/tail ESS by default, as CmdStanR does.
-* `$sampler_diagnostics(inc_warmup = FALSE, format = "draws_array")`
-  returns the six sampler diagnostics in stable alphabetical order;
-  CmdStanR's CSV order may differ.
-* `$metadata()` includes iteration counts **before** thinning, `thin`,
-  `save_warmup`, variable names, chain IDs, and sampler settings, including
-  `metric` (`NA` for a fit from [sample_walnuts()],
-  whose sampler does not adapt a Stan metric), `step_size_adaptation` (the
-  step size each chain holds after warmup, `NA` when unavailable) and
-  `adapt_engaged` (1 or 0).
-* `$inv_metric(matrix = TRUE)` returns the inverse metric each chain holds
-  after warmup, as a list named by chain id. A `diag_e` metric is a diagonal
-  matrix when `matrix = TRUE` and a vector otherwise; a `dense_e` metric is
-  always a matrix; a `unit_e` metric is the identity. Fits made by an older
-  Stanli version or runtime do not carry it and the method errors.
-* `$num_chains()` returns the number of chains.
-* `$time()` returns `total` and a `chains` data frame with `chain_id`,
-  `warmup`, `sampling`, and `total` seconds. Unavailable timings are `NA`;
-  overall wall time is unavailable, rather than inferred from chain timings.
-* `$loo(variables = "log_lik", r_eff = TRUE, moment_match = FALSE, ...)`
-  computes LOO with optional relative efficiency. Moment matching is unsupported.
-* `$stanli_fit()` retrieves the original fit for native Stanli operations.
+\itemize{
+\item \verb{$draws(variables = NULL, inc_warmup = FALSE, format = "draws_array")}
+returns posterior draws, including \code{lp__} and excluding sampler diagnostics.
+Base names select all indexed elements. Supported formats are
+\code{draws_array}, \code{draws_matrix}, \code{draws_df}, \code{draws_list}, and \code{draws_rvars}.
+\item \verb{$summary(variables = NULL, ...)} delegates to
+\code{posterior::summarise_draws()}, including custom functions and formulas.
+It uses rank-normalized R-hat and bulk/tail ESS by default, as CmdStanR does.
+\item \verb{$sampler_diagnostics(inc_warmup = FALSE, format = "draws_array")}
+returns the six sampler diagnostics in stable alphabetical order;
+CmdStanR's CSV order may differ.
+\item \verb{$metadata()} includes iteration counts \strong{before} thinning, \code{thin},
+\code{save_warmup}, variable names, chain IDs, and sampler settings, including
+\code{metric} (\code{NA} for a fit from \code{\link[=sample_walnuts]{sample_walnuts()}},
+whose sampler does not adapt a Stan metric), \code{step_size_adaptation} (the
+step size each chain holds after warmup, \code{NA} when unavailable) and
+\code{adapt_engaged} (1 or 0).
+\item \verb{$inv_metric(matrix = TRUE)} returns the inverse metric each chain holds
+after warmup, as a list named by chain id. A \code{diag_e} metric is a diagonal
+matrix when \code{matrix = TRUE} and a vector otherwise; a \code{dense_e} metric is
+always a matrix; a \code{unit_e} metric is the identity. Fits made by an older
+Stanli version or runtime do not carry it and the method errors.
+\item \verb{$num_chains()} returns the number of chains.
+\item \verb{$time()} returns \code{total} and a \code{chains} data frame with \code{chain_id},
+\code{warmup}, \code{sampling}, and \code{total} seconds. Unavailable timings are \code{NA};
+overall wall time is unavailable, rather than inferred from chain timings.
+\item \verb{$loo(variables = "log_lik", r_eff = TRUE, moment_match = FALSE, ...)}
+computes LOO with optional relative efficiency. Moment matching is unsupported.
+\item \verb{$stanli_fit()} retrieves the original fit for native Stanli operations.
+}
 
 Draws and summaries require posterior; LOO also requires loo. Stored-draw
 methods work after serialization without a runtime or live model. The Stanli

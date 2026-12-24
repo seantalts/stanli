@@ -227,7 +227,7 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
 fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                             init_radius, refresh, chain_id = 1L,
                             keep_cols = NULL, kept_columns = model$columns,
-                            variable_schema = NULL) {
+                            variable_schema = NULL, show_messages = TRUE) {
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
@@ -235,7 +235,7 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                thin = thin, init_radius = as.double(init_radius),
                refresh = as.integer(refresh), chain_id = chain_id)
   res <- .Call("stanli_r_fixed_param", model$ptr, opts,
-               algorithm_inits(model, init, chains), keep_cols)
+               algorithm_inits(model, init, chains), keep_cols, show_messages)
   algorithm_interrupt(res, "sampling")
   algorithm_notes(res)
   # C returns a (draw, chain, variable) array directly so R avoids aperm copies.

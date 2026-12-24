@@ -15,46 +15,46 @@ sample_more(
 )
 }
 \arguments{
-\item{fit}{A `stanli_fit` from [sample_model()].}
+\item{fit}{A \code{stanli_fit} from \code{\link[=sample_model]{sample_model()}}.}
 
 \item{samples}{Further transitions per chain, before thinning.}
 
-\item{refresh}{Print a progress update every `refresh` transitions; the
+\item{refresh}{Print a progress update every \code{refresh} transitions; the
 numbering continues from the fit's transitions. 0 prints no progress.}
 
 \item{parallel_chains}{Chains to run at once. Defaults to all of them.}
 
-\item{threads_per_chain}{Deprecated, as in [sample_model()]: the run uses
+\item{threads_per_chain}{Deprecated, as in \code{\link[=sample_model]{sample_model()}}: the run uses
 the thread count of the fit's model. Because fits do not retain model
-source, requesting a different count gives a `deprecatedWarning` and
-errors; rebuild with `stanli_model(threads_per_chain = ...)` instead.}
+source, requesting a different count gives a \code{deprecatedWarning} and
+errors; rebuild with \code{stanli_model(threads_per_chain = ...)} instead.}
 
-\item{show_messages}{`FALSE` drops the sampler's notices and the model's own
-output, as in [sample_model()].}
+\item{show_messages}{\code{FALSE} drops the sampler's notices and the model's own
+output, as in \code{\link[=sample_model]{sample_model()}}.}
 
 \item{...}{Not used; any other sampler setting is an error.}
 }
 \value{
-A new `stanli_fit` with the new draws, sampler columns and
-  unconstrained draws appended to the old ones in each chain, after any
-  saved warmup. `samples` is the total, the `report` sums sampling times and
-  problem counts, and `seed`, `warmup`, `step_size` and `inv_metric` are
-  those of `fit`, which is left unchanged.
+A new \code{stanli_fit} with the new draws, sampler columns and
+unconstrained draws appended to the old ones in each chain, after any
+saved warmup. \code{samples} is the total, the \code{report} sums sampling times and
+problem counts, and \code{seed}, \code{warmup}, \code{step_size} and \code{inv_metric} are
+those of \code{fit}, which is left unchanged.
 }
 \description{
-Runs `samples` more transitions of each chain of a [sample_model()] fit,
+Runs \code{samples} more transitions of each chain of a \code{\link[=sample_model]{sample_model()}} fit,
 starting where the chains stopped with their own step size, inverse metric
 and random stream, and no warmup or adaptation. The result is the fit one
-call with the summed `samples` would have returned: the same draws, sampler
+call with the summed \code{samples} would have returned: the same draws, sampler
 columns and generated quantities, bit for bit.
 }
 \details{
-The other settings (seed, thinning, `delta`, `max_depth`, the metric) come
-from the fit, and the model is the one the fit carries, `fit$model`. A
+The other settings (seed, thinning, \code{delta}, \code{max_depth}, the metric) come
+from the fit, and the model is the one the fit carries, \code{fit$model}. A
 model with different code or data is refused.
 
 Interrupting R stops every chain after its current transition and
-  raises the usual interrupt; no fit is returned.
-  An R error raised during the run, such as a time limit from
-  setTimeLimit(), stops it the same way and is raised again as that error.
+raises the usual interrupt; no fit is returned.
+An R error raised during the run, such as a time limit from
+setTimeLimit(), stops it the same way and is raised again as that error.
 }

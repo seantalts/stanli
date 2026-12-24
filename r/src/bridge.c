@@ -1516,24 +1516,43 @@ static void fill_sample_opts(stanli_sample_opts* o, SEXP l) {
   UNPROTECT(1);
 }
 
+typedef struct {
+  int32_t chain_id;
+  int64_t iteration;
+  int64_t total;
+  int32_t warmup;
+  int64_t n_divergent;
+  int64_t n_max_treedepth;
+  int max_depth;
+} sample_progress_ctx;
+
+static void sample_progress_cb(void* arg) {
+  const sample_progress_ctx* c = (const sample_progress_ctx*)arg;
+  flush_messages();
+  const int pct = c->total > 0 ? (int)(100 * c->iteration / c->total) : 100;
+  Rprintf("Chain [%d] Iteration: %4lld / %lld [%3d%%]  (%s)", c->chain_id,
+          (long long)c->iteration, (long long)c->total, pct,
+          c->warmup ? "Warmup" : "Sampling");
+  if (c->n_divergent > 0)
+    Rprintf("  %lld divergent", (long long)c->n_divergent);
+  if (c->n_max_treedepth > 0)
+    Rprintf("%s%lld at max treedepth (%d)", c->n_divergent > 0 ? ", " : "  ",
+            (long long)c->n_max_treedepth, c->max_depth);
+  Rprintf("\n");
+}
+
 /* The runtime guarantees this is called on the thread that entered
  * stanli_r_sample, even when chains themselves run on worker threads. R's
  * console API is not thread-safe, so keep this callback deliberately tiny and
- * never call user R code from it. */
+ * never call user R code from it. Rprintf checks for interrupts, so run the
+ * flush and print under R_ToplevelExec so nothing longjmps through C++. */
 static void sample_progress(int32_t chain_id, int64_t iteration, int64_t total,
                             int32_t warmup, int64_t n_divergent,
                             int64_t n_max_treedepth, void* user) {
   const int max_depth = *(const int*)user;
-  flush_messages();
-  const int pct = total > 0 ? (int)(100 * iteration / total) : 100;
-  Rprintf("Chain [%d] Iteration: %4lld / %lld [%3d%%]  (%s)", chain_id,
-          (long long)iteration, (long long)total, pct,
-          warmup ? "Warmup" : "Sampling");
-  if (n_divergent > 0) Rprintf("  %lld divergent", (long long)n_divergent);
-  if (n_max_treedepth > 0)
-    Rprintf("%s%lld at max treedepth (%d)", n_divergent > 0 ? ", " : "  ",
-            (long long)n_max_treedepth, max_depth);
-  Rprintf("\n");
+  sample_progress_ctx ctx = {chain_id,    iteration,       total,    warmup,
+                             n_divergent, n_max_treedepth, max_depth};
+  R_ToplevelExec(sample_progress_cb, &ctx);
 }
 
 static void print_sample_reports(const stanli_sample_opts* o, int64_t nchain,
@@ -1829,17 +1848,34 @@ static SEXP transpose_draws_3d_buf(const double* src, int64_t nchain,
   return arr;
 }
 
-static SEXP transpose_draws_3d_free(double* src, int64_t nchain, int64_t rows,
-                                    int64_t ncol, const int* col_idx,
-                                    int64_t n_keep) {
-  SEXP arr = transpose_draws_3d_buf(src, nchain, rows, ncol, col_idx, n_keep);
-  free(src);
-  return arr;
+static void malloc_buf_finalizer(SEXP ext) {
+  void* p = R_ExternalPtrAddr(ext);
+  if (p != NULL) {
+    free(p);
+    R_ClearExternalPtr(ext);
+  }
 }
 
-static SEXP transpose_draws_3d(double* src, int64_t nchain, int64_t rows,
-                               int64_t ncol) {
-  return transpose_draws_3d_free(src, nchain, rows, ncol, NULL, ncol);
+static SEXP alloc_owned_buf(size_t count, size_t elem_size, void** out_ptr) {
+  SEXP ext = PROTECT(R_MakeExternalPtr(NULL, R_NilValue, R_NilValue));
+  R_RegisterCFinalizerEx(ext, malloc_buf_finalizer, TRUE);
+  void* p = malloc((count > 0 ? count : 1) * elem_size);
+  if (p == NULL) error("stanli: out of memory allocating draw buffers");
+  R_SetExternalPtrAddr(ext, p);
+  *out_ptr = p;
+  UNPROTECT(1);
+  return ext;
+}
+
+static void release_malloc_buf(SEXP ext) { malloc_buf_finalizer(ext); }
+
+static SEXP transpose_draws_3d_owner(SEXP owner, int64_t nchain, int64_t rows,
+                                     int64_t ncol, const int* col_idx,
+                                     int64_t n_keep) {
+  const double* src = (const double*)R_ExternalPtrAddr(owner);
+  SEXP arr = transpose_draws_3d_buf(src, nchain, rows, ncol, col_idx, n_keep);
+  release_malloc_buf(owner);
+  return arr;
 }
 
 static double* try_transpose_3d_to_packed(const double* src, int64_t nchain,
@@ -1968,19 +2004,15 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   const size_t stats_len =
       checked_draw_count(nchain, rows, n_sampler_cols, "sampler stats");
   const size_t vals_len = checked_draw_count(nchain, rows, ncol, "draws");
-  double* raw_buf =
-      (double*)malloc((raw_len > 0 ? raw_len : 1) * sizeof(double));
-  double* stats_buf =
-      (double*)malloc((stats_len > 0 ? stats_len : 1) * sizeof(double));
-  double* vals_buf =
-      (double*)malloc((vals_len > 0 ? vals_len : 1) * sizeof(double));
-  if (raw_buf == NULL || stats_buf == NULL || vals_buf == NULL) {
-    free(raw_buf);
-    free(stats_buf);
-    free(vals_buf);
-    UNPROTECT(3);
-    error("stanli: out of memory allocating draw buffers");
-  }
+  double* raw_buf = NULL;
+  SEXP raw_owner =
+      PROTECT(alloc_owned_buf(raw_len, sizeof(double), (void**)&raw_buf));
+  double* stats_buf = NULL;
+  SEXP stats_owner =
+      PROTECT(alloc_owned_buf(stats_len, sizeof(double), (void**)&stats_buf));
+  double* vals_buf = NULL;
+  SEXP vals_owner =
+      PROTECT(alloc_owned_buf(vals_len, sizeof(double), (void**)&vals_buf));
 
   int interrupted = 0;
   o.refresh = refresh_rate;
@@ -1997,36 +2029,37 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   flush_messages();
   messages_shown = 1;
   if (failed < 0) {
-    free(raw_buf);
-    free(stats_buf);
-    free(vals_buf);
-    UNPROTECT(3);
+    release_malloc_buf(raw_owner);
+    release_malloc_buf(stats_owner);
+    release_malloc_buf(vals_owner);
+    UNPROTECT(6);
     error("%s", err[0] ? err : "stanli: sampling could not start");
   }
   if (failed) {
-    free(raw_buf);
-    free(stats_buf);
-    free(vals_buf);
-    UNPROTECT(3);
+    release_malloc_buf(raw_owner);
+    release_malloc_buf(stats_owner);
+    release_malloc_buf(vals_owner);
+    UNPROTECT(6);
     error("%d of %d chains failed; first: %s", failed, (int)nchain,
           err[0] ? err : "(no message)");
   }
   if (interrupted) {
-    free(raw_buf);
-    free(stats_buf);
-    free(vals_buf);
-    UNPROTECT(3);
+    release_malloc_buf(raw_owner);
+    release_malloc_buf(stats_owner);
+    release_malloc_buf(vals_owner);
+    UNPROTECT(6);
     return interrupted_result();
   }
   if (refresh_rate > 0) print_sample_reports(&o, nchain, reports, stats_buf);
 
   /* Transpose one array at a time and free its C buffer immediately so R
    * never holds both the packed and permuted layouts simultaneously. */
-  SEXP vals = PROTECT(
-      transpose_draws_3d_free(vals_buf, nchain, rows, ncol, col_idx, n_keep));
-  SEXP stats =
-      PROTECT(transpose_draws_3d(stats_buf, nchain, rows, n_sampler_cols));
-  SEXP raw = PROTECT(transpose_draws_3d(raw_buf, nchain, rows, n));
+  SEXP vals = PROTECT(transpose_draws_3d_owner(vals_owner, nchain, rows, ncol,
+                                               col_idx, n_keep));
+  SEXP stats = PROTECT(transpose_draws_3d_owner(
+      stats_owner, nchain, rows, n_sampler_cols, NULL, n_sampler_cols));
+  SEXP raw =
+      PROTECT(transpose_draws_3d_owner(raw_owner, nchain, rows, n, NULL, n));
 
   SEXP warmup_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
   SEXP sampling_seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
@@ -2077,7 +2110,7 @@ SEXP stanli_r_sample(SEXP m, SEXP optlist, SEXP inits, SEXP refresh,
   SET_STRING_ELT(nm, 10, mkChar("inv_metric"));
   SET_STRING_ELT(nm, 11, mkChar("resume"));
   setAttrib(out, R_NamesSymbol, nm);
-  UNPROTECT(13);
+  UNPROTECT(16);
   return out;
 }
 
@@ -2183,10 +2216,13 @@ SEXP stanli_r_optimize(SEXP m, SEXP optlist, SEXP init) {
   o.jacobian = asLogical(VECTOR_ELT(fields, 2));
   o.init_radius = asReal(VECTOR_ELT(fields, 3));
   UNPROTECT(1);
-  if (XLENGTH(init) > 0) o.init = REAL(init);
-
   const int64_t n = p_n_unconstrained(mm);
   const int64_t ncol = p_n_output_columns(mm);
+  if (XLENGTH(init) > 0) {
+    if (!isReal(init) || XLENGTH(init) != (R_xlen_t)n)
+      error("init must be a double vector of length %lld", (long long)n);
+    o.init = REAL(init);
+  }
   SEXP q = PROTECT(allocVector(REALSXP, (R_xlen_t)n));
   SEXP vals = PROTECT(allocVector(REALSXP, (R_xlen_t)ncol));
   double lp = 0;
@@ -2241,13 +2277,22 @@ static void log_keep(run_log* log, const char* text) {
   log->notes[log->used] = '\0';
 }
 
+typedef struct {
+  int print;
+  const char* text;
+} run_logger_ctx;
+
+static void run_logger_cb(void* arg) {
+  const run_logger_ctx* c = (const run_logger_ctx*)arg;
+  flush_messages();
+  if (c->print) Rprintf("%s\n", c->text);
+}
+
 static void run_logger(int32_t level, const char* text, void* user) {
   run_log* log = (run_log*)user;
-  flush_messages();
   if (level >= 1) log_keep(log, text);
-  if (log->verbose && level == 0) {
-    Rprintf("%s\n", text);
-  }
+  run_logger_ctx ctx = {log->verbose && level == 0, text};
+  R_ToplevelExec(run_logger_cb, &ctx);
 }
 
 static void run_log_init(run_log* log, int verbose) {
@@ -2277,7 +2322,8 @@ static void check_opts(int failed, const char* err) {
 }
 
 /* optlist: seed, chains, samples, thin, init_radius, refresh, chain_id. */
-SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
+SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols,
+                          SEXP show_messages) {
   require_loaded();
   poll_reset();
   stanli_model* mm = model_ptr(m);
@@ -2320,9 +2366,11 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   cb.poll = sample_poll;
   cb.interrupted = &interrupted;
   SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)o.chains));
+  messages_shown = asLogical(show_messages) == TRUE;
   const int rc =
       p_fixed_param(mm, &o, vals_buf, REAL(seconds), &cb, err, sizeof err);
   flush_messages();
+  messages_shown = 1;
   if (rc != 0) {
     UNPROTECT(1);
     error("fixed_param failed: %s", err[0] ? err : "(no message)");

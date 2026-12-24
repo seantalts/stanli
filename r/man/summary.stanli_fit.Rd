@@ -7,7 +7,7 @@
 \method{summary}{stanli_fit}(object, ...)
 }
 \arguments{
-\item{object}{A `stanli_fit`.}
+\item{object}{A \code{stanli_fit}.}
 
 \item{...}{Unused.}
 }
@@ -17,7 +17,7 @@ A data frame, one row per column.
 \description{
 Mean, MCSE, sd, quantiles, bulk and tail effective sample size, and
 rank-normalized split R-hat -- stan's own estimators, so the numbers
-agree with `stansummary` rather than approximating it.
+agree with \code{stansummary} rather than approximating it.
 }
 \examples{
 if (stanli_available()) {

@@ -18,47 +18,47 @@ laplace_model(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+\item{seed}{Optional integer seed, or \code{NULL} (default) to draw one from
 R's RNG.}
 
 \item{draws}{Number of draws.}
 
-\item{mode}{The mode to expand around: the result of [optimize_model()],
-or a point on the unconstrained scale (see [unconstrain()]). `NULL` runs
-[optimize_model()] with `seed`, `iter`, `init` and `init_radius`.}
+\item{mode}{The mode to expand around: the result of \code{\link[=optimize_model]{optimize_model()}},
+or a point on the unconstrained scale (see \code{\link[=unconstrain]{unconstrain()}}). \code{NULL} runs
+\code{\link[=optimize_model]{optimize_model()}} with \code{seed}, \code{iter}, \code{init} and \code{init_radius}.}
 
-\item{jacobian}{`TRUE`, the default as in CmdStan's `laplace`, expands
+\item{jacobian}{\code{TRUE}, the default as in CmdStan's \code{laplace}, expands
 the posterior density of the unconstrained parameters, with the
-change-of-variables Jacobian. `FALSE` expands the density without it,
+change-of-variables Jacobian. \code{FALSE} expands the density without it,
 about a penalized maximum likelihood. The mode must come from
-[optimize_model()] with the same `jacobian`.}
+\code{\link[=optimize_model]{optimize_model()}} with the same \code{jacobian}.}
 
-\item{iter, init, init_radius}{Settings for the optimizer when `mode` is
-`NULL`.}
+\item{iter, init, init_radius}{Settings for the optimizer when \code{mode} is
+\code{NULL}.}
 
-\item{calculate_lp}{Evaluate the log density at each draw. `FALSE` leaves
-`lp__` as `NaN`.}
+\item{calculate_lp}{Evaluate the log density at each draw. \code{FALSE} leaves
+\code{lp__} as \code{NaN}.}
 
 \item{refresh}{Any positive value prints Stan's progress every that many
 draws. 0 prints nothing.}
 }
 \value{
-A `stanli_fit` with one chain of `draws` draws. Its `sampler`
-  element holds `lp__`, the log density at each draw, and `lp_approx__`,
-  the approximation's unnormalized log density there. `mode` holds the
-  unconstrained point that was expanded around.
+A \code{stanli_fit} with one chain of \code{draws} draws. Its \code{sampler}
+element holds \code{lp__}, the log density at each draw, and \code{lp_approx__},
+the approximation's unnormalized log density there. \code{mode} holds the
+unconstrained point that was expanded around.
 }
 \description{
 Draws from the normal distribution, on the unconstrained scale, centred at
 the posterior mode with the curvature of the log density there. This is
-Stan's own Laplace sampling, the algorithm behind CmdStan's `laplace`
+Stan's own Laplace sampling, the algorithm behind CmdStan's \code{laplace}
 method.
 }
 \details{
 The curvature is Stan's finite-difference Hessian of the
-  gradient. A point that is not a mode, or a mode with a direction of zero
-  or positive curvature, has no normal approximation; Stan does not check
-  for it and the draws are then meaningless or not finite.
+gradient. A point that is not a mode, or a mode with a direction of zero
+or positive curvature, has no normal approximation; Stan does not check
+for it and the draws are then meaningless or not finite.
 }

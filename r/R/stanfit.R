@@ -319,7 +319,8 @@ as_stanfit.stanli_stanfit <- function(x, model, ..., plain = FALSE) {
   if (missing(model)) return(if (plain) stanfit_plain(x) else x)
   columns <- x@.MISC$stanli_columns
   # a fit converted before the columns were recorded
-  if (is.null(columns)) columns <- x@sim$fnames_oi[x@sim$fnames_oi != "lp__"]
+  if (is.null(columns))
+    columns <- x@sim$fnames_oi[!(x@sim$fnames_oi %in% c("lp__", "lp_approx__"))]
   stanfit_check_model(model, columns, x@.MISC$stanli_n_unconstrained)
   # Clone the environment: attaching a model must not change other copies of
   # the saved fit that still share its original .MISC environment.
@@ -339,7 +340,7 @@ as_stanfit.stanfit <- function(x, model, ..., plain = FALSE) {
   if (!requireNamespace("rstan", quietly = TRUE))
     stop("as_stanfit() needs rstan.", call. = FALSE)
   register_stanfit_class()
-  columns <- x@sim$fnames_oi[x@sim$fnames_oi != "lp__"]
+  columns <- x@sim$fnames_oi[!(x@sim$fnames_oi %in% c("lp__", "lp_approx__"))]
   code <- as.character(x@stanmodel@model_code)
   if (length(code) == 1L && nzchar(code)) {
     if (!inherits(model, "stanli_model") ||

@@ -7,18 +7,18 @@
 parameter_names(model, scalars = FALSE)
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{scalars}{`FALSE` returns one name per declared variable (`"sigma"`).
-`TRUE` returns one name per scalar element in Stan's column order
-(`"sigma[1]"`, `"sigma[2]"`, `"B[2,3]"`), as `model$columns` and draw
+\item{scalars}{\code{FALSE} returns one name per declared variable (\code{"sigma"}).
+\code{TRUE} returns one name per scalar element in Stan's column order
+(\code{"sigma[1]"}, \code{"sigma[2]"}, \code{"B[2,3]"}), as \code{model$columns} and draw
 columns spell them.}
 }
 \value{
 A character vector.
 }
 \description{
-The variables declared in the `parameters` block, in declaration order.
+The variables declared in the \code{parameters} block, in declaration order.
 Transformed parameters and generated quantities are not included, so this is
-the set of names [unconstrain()] accepts.
+the set of names \code{\link[=unconstrain]{unconstrain()}} accepts.
 }

@@ -65,6 +65,30 @@ test_that("optimize_model finds the optimum with and without the Jacobian", {
   expect_equal(unname(map$values[c("sigma", "o[1]", "o[2]")]), c(1.5, -a, a),
                tolerance = 1e-3)
   expect_error(optimize_model(model, jacobian = NA), "jacobian must be")
+
+  # Unconstrained init vector length must match model$n_unconstrained (3).
+  expect_error(optimize_model(model, init = 0), "length-3")
+  expect_error(optimize_model(model, init = c(0, 0)), "length-3")
+  expect_error(optimize_model(model, init = rep(0, 4)), "length-3")
+  expect_error(laplace_model(model, init = 0, draws = 5), "length-3")
+  expect_error(laplace_model(model, init = rep(0, 4), draws = 5), "length-3")
+  expect_error(
+    .Call("stanli_r_optimize", model$ptr,
+          list(seed = 1L, iter = 10L, jacobian = FALSE, init_radius = 2),
+          c(0, 0)),
+    "length 3")
+  expect_error(
+    .Call("stanli_r_optimize", model$ptr,
+          list(seed = 1L, iter = 10L, jacobian = FALSE, init_radius = 2),
+          c(0L, 0L, 0L)),
+    "double vector")
+  valid_opt <- optimize_model(model, seed = 2, init = c(0, 0, 0))
+  expect_equal(unname(valid_opt$values[c("sigma", "o[1]", "o[2]")]),
+               c(1, -1, 1), tolerance = 1e-3)
+  valid_mat <- optimize_model(model, seed = 2, init = matrix(0, 1, 3))
+  expect_identical(valid_mat$unconstrained, valid_opt$unconstrained)
+  valid_lap <- laplace_model(model, seed = 5, draws = 5, init = c(0, 0, 0))
+  expect_identical(dim(valid_lap$draws), c(5L, 1L, 4L))
 })
 
 test_that("laplace_model expands the density with or without the Jacobian", {

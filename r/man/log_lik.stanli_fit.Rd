@@ -7,7 +7,7 @@
 \method{log_lik}{stanli_fit}(object, variable = "log_lik", ...)
 }
 \arguments{
-\item{object}{A `stanli_fit`.}
+\item{object}{A \code{stanli_fit}.}
 
 \item{variable}{Name of the pointwise log-likelihood variable.}
 
@@ -15,10 +15,10 @@
 }
 \value{
 A numeric array (iteration, chain, observation), in Stan column order,
-  excluding saved warmup. A scalar variable retains a singleton third axis.
+excluding saved warmup. A scalar variable retains a singleton third axis.
 }
 \description{
-Registered as an S3 method for `rstantools::log_lik()` without masking it.
+Registered as an S3 method for \code{rstantools::log_lik()} without masking it.
 Declare the pointwise log likelihood in Stan's generated quantities block,
-for example `vector[N] log_lik` with one log density per observation.
+for example \verb{vector[N] log_lik} with one log density per observation.
 }

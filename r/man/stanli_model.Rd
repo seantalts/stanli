@@ -16,62 +16,62 @@ stanli_model(
 )
 }
 \arguments{
-\item{file}{Path to a `.stan` file.}
+\item{file}{Path to a \code{.stan} file.}
 
-\item{code}{Model source, as an alternative to `file`.}
+\item{code}{Model source, as an alternative to \code{file}.}
 
 \item{data}{A named list of data, or a path to a JSON data file. A list
-  is written from the data block's declarations, as cmdstanr 1.0's
-  `write_stan_json()` writes it. An R array of any rank is written with its
-  first index outermost, so a matrix is an array of rows. A list is an
-  array of its elements, whatever its names, so `array[K] vector[N]` can
-  be a list of K vectors, a K x N matrix or `split(x, g)`. A tuple is a
-  list of its parts, named or not. An array of tuples is a list of tuples,
-  with a dim for more than one array dimension, or nested lists with the
-  first index outermost. A factor is written as its integer codes, and is
-  an error for a variable that is not declared `int`. A data frame is
-  written as `data.matrix()` makes it and a logical as 1 or 0. `NA` is an
-  error; `NaN` is Stan's NaN. A non-integer value for an `int` is an
-  error, as in CmdStan, where cmdstanr truncates it. Zero-length extents
-  are kept.
+is written from the data block's declarations, as cmdstanr 1.0's
+\code{write_stan_json()} writes it. An R array of any rank is written with its
+first index outermost, so a matrix is an array of rows. A list is an
+array of its elements, whatever its names, so \verb{array[K] vector[N]} can
+be a list of K vectors, a K x N matrix or \code{split(x, g)}. A tuple is a
+list of its parts, named or not. An array of tuples is a list of tuples,
+with a dim for more than one array dimension, or nested lists with the
+first index outermost. A factor is written as its integer codes, and is
+an error for a variable that is not declared \code{int}. A data frame is
+written as \code{data.matrix()} makes it and a logical as 1 or 0. \code{NA} is an
+error; \code{NaN} is Stan's NaN. A non-integer value for an \code{int} is an
+error, as in CmdStan, where cmdstanr truncates it. Zero-length extents
+are kept.
 
-  The dims of each value must match its declaration, except that extents
-  of 1 may be added or left out, because R drops and adds them: a
-  length-1 vector works for `vector[1]` or `array[1] real`, `scale(x)`
-  for `vector[N]`, `list(1, 2, 3)` for `array[3] vector[1]`, and
-  `array(x, 1)` for a `real`. A transposed matrix or a flat vector for a
-  matrix is an error, as in CmdStan.}
+The dims of each value must match its declaration, except that extents
+of 1 may be added or left out, because R drops and adds them: a
+length-1 vector works for \code{vector[1]} or \verb{array[1] real}, \code{scale(x)}
+for \code{vector[N]}, \code{list(1, 2, 3)} for \verb{array[3] vector[1]}, and
+\code{array(x, 1)} for a \code{real}. A transposed matrix or a flat vector for a
+matrix is an error, as in CmdStan.}
 
 \item{mir}{Portable MIR text from stanli's compiler, for example the
-output of `stanli-compile` or Python's `stan_to_mir()`, for a build
+output of \code{stanli-compile} or Python's \code{stan_to_mir()}, for a build
 without the embedded compiler. Rarely needed. Stock stanc's MIR is
 refused.}
 
 \item{seed}{Optional model-construction seed (a nonnegative integer, or
-`NULL` to draw one from R's RNG when `transformed data` draws random
-numbers). Models whose `transformed data` has no RNG calls never touch
-`.Random.seed` when `seed` is `NULL`, and an explicit `seed` always
-leaves `.Random.seed` untouched. [sample_model()] and [optimize_model()]
-forward their own `seed` here when transformed data drew from it,
+\code{NULL} to draw one from R's RNG when \verb{transformed data} draws random
+numbers). Models whose \verb{transformed data} has no RNG calls never touch
+\code{.Random.seed} when \code{seed} is \code{NULL}, and an explicit \code{seed} always
+leaves \code{.Random.seed} untouched. \code{\link[=sample_model]{sample_model()}} and \code{\link[=optimize_model]{optimize_model()}}
+forward their own \code{seed} here when transformed data drew from it,
 rebuilding the model for that run, so one seed governs a whole run as
 it does in CmdStan. The rebuilt model is the one the fit carries as
-`fit$model`; the object passed in is unchanged. A rebuilt model keeps
-the `threads_per_chain` it was built with.}
+\code{fit$model}; the object passed in is unchanged. A rebuilt model keeps
+the \code{threads_per_chain} it was built with.}
 
-\item{threads_per_chain}{Positive thread count for eligible native `reduce_sum`
+\item{threads_per_chain}{Positive thread count for eligible native \code{reduce_sum}
 calls. Defaults to 1. The model is compiled for this count, and
-[sample_model()], optimization, the approximate methods and direct
+\code{\link[=sample_model]{sample_model()}}, optimization, the approximate methods and direct
 gradients all use it.
-To run with another count, build a new model with `stanli_model()`.
+To run with another count, build a new model with \code{stanli_model()}.
 Requires a thread-safe runtime for values above 1.}
 
 \item{include_paths}{Character vector of directories searched in order for
-Stan `#include` files, followed by the directory containing `file` (or the
-current directory for `code`). Nested includes use the same search path.
+Stan \verb{#include} files, followed by the directory containing \code{file} (or the
+current directory for \code{code}). Nested includes use the same search path.
 Included source is compiled once and retained when sampling rebuilds the
-model, even if the files later change or move. Ignored when `mir` is supplied.}
+model, even if the files later change or move. Ignored when \code{mir} is supplied.}
 
-\item{parallel_blas}{`TRUE` lets this model's large dense operations, which
+\item{parallel_blas}{\code{TRUE} lets this model's large dense operations, which
 the macOS runtime on Apple silicon runs through Apple's Accelerate on
 macOS 15 or later, use Accelerate's own threads while the chains that
 run in parallel leave cores free. With it on, results can differ from
@@ -79,24 +79,24 @@ those with it off by rounding: in our tests the threaded matrix
 products, symmetric products, Cholesky factorization and inverse from a
 Cholesky factor did. Whether a call uses threads depends on how many
 chains run in parallel, so results can also change with that number.
-Defaults to `FALSE`, which runs each such operation on one thread with
+Defaults to \code{FALSE}, which runs each such operation on one thread with
 the same result in every run. Elsewhere it does nothing.}
 }
 \value{
-An object of class `stanli_model` whose `columns` name every
-  output the way the posterior package reads them, `theta[1,2]` for an
-  indexed value.
+An object of class \code{stanli_model} whose \code{columns} name every
+output the way the posterior package reads them, \code{theta[1,2]} for an
+indexed value.
 }
 \description{
 Compile a Stan model
 }
 \section{Numerical stability}{
 
-  The model's log density and gradient are accurate to within the
-  tolerances documented in \link{stanli_testing}, not bit for bit: their
-  last bits can change between stanli versions, compilers and CPUs. Test
-  them with \code{\link{stanli_check_log_prob_close}()} rather than
-  exact equality.
+The model's log density and gradient are accurate to within the
+tolerances documented in \link{stanli_testing}, not bit for bit: their
+last bits can change between stanli versions, compilers and CPUs. Test
+them with \code{\link{stanli_check_log_prob_close}()} rather than
+exact equality.
 }
 
 \examples{
@@ -108,5 +108,5 @@ if (stanli_available()) {
 }
 \seealso{
 \link{stanli_testing} for the numerical stability contract and
-  the helpers that downstream tests must use.
+the helpers that downstream tests must use.
 }

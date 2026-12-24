@@ -7,10 +7,10 @@
 bridgestan_data(model, data = NULL)
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
 \item{data}{Optional data (a list, JSON string, or path to a JSON file).
-Required when `model` has no `transformed data` RNG and was originally
+Required when \code{model} has no \verb{transformed data} RNG and was originally
 built from in-memory data rather than a file path.}
 }
 \value{
@@ -19,10 +19,10 @@ A single JSON string.
 \description{
 Stanli's runtime exposes BridgeStan's C interface, so a BridgeStan client
 can sample a stanli model without a C++ toolchain. The client loads
-the runtime library (`stanli_runtime_info()$path`) as the model library and
+the runtime library (\code{stanli_runtime_info()$path}) as the model library and
 passes the string this
 function returns as the model's data. The string is the model's data
-object with one added key, `"__stanli"`, holding the runtime build id,
+object with one added key, \code{"__stanli"}, holding the runtime build id,
 the compiled model and its name. The runtime refuses a payload whose
 build id is not its own.
 }

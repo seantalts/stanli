@@ -793,14 +793,14 @@ resolve_constrained_inits <- function(
     if (!retry) {
       starts[k, ] <- unconstrain(
         model, values, partial = TRUE, init_radius = init_radius,
-        seed = init_draw_seed(seed, k), ignore_unknown = TRUE)
+        seed = init_draw_seed(seed, ids[k]), ignore_unknown = TRUE)
     } else {
       complete <- all(declared %in% nm)
       attempts <- if (complete || init_radius == 0) 1L else max_attempts
       reason <- NULL
       chosen <- NULL
       for (attempt in seq_len(attempts)) {
-        draw_seed <- init_draw_seed(seed, k, attempt)
+        draw_seed <- init_draw_seed(seed, ids[k], attempt)
         outcome <- tryCatch({
           q <- unconstrain(model, values, partial = TRUE,
                            init_radius = init_radius, seed = draw_seed,
@@ -817,7 +817,7 @@ resolve_constrained_inits <- function(
       }
       if (is.null(chosen))
         stop("No usable starting values in ", attempts, " attempt",
-             if (attempts != 1L) "s", " for chain ", k, ": ", reason,
+             if (attempts != 1L) "s", " for chain ", ids[k], ": ", reason,
              call. = FALSE)
       starts[k, ] <- chosen
     }
@@ -1019,7 +1019,8 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            init_radius, refresh, chain_id,
                            keep_cols = col_sel$indices,
                            kept_columns = col_sel$columns,
-                           variable_schema = col_sel$schema))
+                           variable_schema = col_sel$schema,
+                           show_messages = show_messages))
   if (!is.null(pathfinder_init))
     init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
   init_vec <- algorithm_inits(model, init, chains)
@@ -1483,8 +1484,7 @@ optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
   model <- with_run_seed(model, seed)
   opts <- list(seed = as.integer(seed), iter = iter, jacobian = jacobian,
                init_radius = init_radius)
-  if (!is.null(init)) check_unconstrained_init(init)
-  init_vec <- if (is.null(init)) numeric(0) else as.double(init)
+  init_vec <- algorithm_inits(model, init, 1L)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")
   names(r$values) <- model$columns

@@ -7,17 +7,16 @@
 log_prob_grad(model, q, jacobian = TRUE)
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
 \item{q}{A point on the unconstrained scale.}
 
-\item{jacobian}{`TRUE` (default) for the density with the Jacobian of the
-parameter transforms. `FALSE` is not yet supported by the runtime C API
-for gradients (see [log_prob_batch()] for value-only evaluation without
-the Jacobian).}
+\item{jacobian}{\code{TRUE} (default) for the density with the Jacobian of the
+parameter transforms. \code{FALSE} omits the parameter-transform Jacobian,
+matching CmdStan's \code{jacobian = false}.}
 }
 \value{
-A list with `lp` and `grad`.
+A list with \code{lp} and \code{grad}.
 }
 \description{
 Log density and gradient

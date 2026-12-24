@@ -106,7 +106,7 @@ test_that("option-bearing .Call entry points validate named option lists", {
   )
   check_named_option_validation(
     function(o) .Call("stanli_r_fixed_param", model$ptr, o, numeric(0), NULL,
-                      PACKAGE = "stanli"),
+                      TRUE, PACKAGE = "stanli"),
     fixed_param_opts
   )
   check_named_option_validation(
@@ -176,9 +176,9 @@ test_that("swapped-order named option lists produce identical results", {
     init_radius = 2, refresh = 0L, chain_id = 1L
   )
   f1 <- .Call("stanli_r_fixed_param", model$ptr, fp_opts, numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   f2 <- .Call("stanli_r_fixed_param", model$ptr, rev(fp_opts), numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   expect_identical(f1$values, f2$values)
 
   w_opts <- list(
@@ -285,9 +285,9 @@ test_that("distinct option values reach the right fields in any order", {
     init_radius = 1.5, refresh = 0L, chain_id = 4L
   )
   f1 <- .Call("stanli_r_fixed_param", model$ptr, fp_opts, numeric(0), NULL,
-              PACKAGE = "stanli")
+              TRUE, PACKAGE = "stanli")
   f2 <- .Call("stanli_r_fixed_param", model$ptr, rev(fp_opts), numeric(0),
-              NULL, PACKAGE = "stanli")
+              NULL, TRUE, PACKAGE = "stanli")
   expect_identical(f1$values, f2$values)
   expect_identical(dim(f1$values)[1:2], c(4L, 3L))
 })
