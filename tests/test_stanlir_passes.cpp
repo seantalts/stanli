@@ -8366,6 +8366,125 @@ void test_remat_tape() {
     }
     check_bits_eq("remat_tape outer leaf", p, pts);
   }
+
+  // Inactive * active Mul/Fma on extracts from a loop-carried mutable vector
+  // must not mark the active operands needed_ or push them on TapePushF64.
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId p0 = b.param(Type::vec(3));
+          ValueId d = b.data(Type::vec(3), 0);
+          ValueId c = b.constant(0.5);
+          ValueId d0 = b.extract(d, {i32(b, 0)});
+          ValueId d1 = b.extract(d, {i32(b, 1)});
+          ValueId d2 = b.extract(d, {i32(b, 2)});
+          auto out = b.for_loop(
+              i32(b, 0), i32(b, 3), {p0},
+              [&](ValueId, const std::vector<ValueId>& cur) {
+                ValueId s = cur[0];
+                ValueId s0 = b.extract(s, {i32(b, 0)});
+                ValueId s1 = b.extract(s, {i32(b, 1)});
+                ValueId s2 = b.extract(s, {i32(b, 2)});
+                ValueId t0 = mul(b, d0, s0);
+                ValueId t1 = add(b, mul(b, d1, s1), t0);
+                ValueId y = add(b, mul(b, d2, s2), t1);
+                ValueId sq = b.unary(UnaryOp::Square, y);
+                ValueId next =
+                    b.concat({add(b, s0, mul(b, c, sq)), add(b, s1, sq),
+                              add(b, s2, mul(b, d2, sq))});
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {0.7, -1.3, 0.9});
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    expect_count("inactive*active Mul/Fma split TapePushF64 saves only y",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+    expect_count("inactive*active Mul/Fma joint TapePushF64 saves only y",
+                 tape_push_slots(mj, fb_body), 1);
+    expect_count("inactive*active Mul/Fma joint TapePopF64 pops only y",
+                 tape_pop_slots(mj, fb_body), 1);
+    check_bits_eq("remat_tape inactive*active Mul/Fma", p,
+                  {{0.3, -0.4, 0.6}, {1.1, 0.2, -0.8}});
+  }
+
+  // Vector inactive * active Mul inside a loop must also avoid pushing the
+  // active vector operand and match split/joint/JIT bit-for-bit.
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId v0 = b.param(Type::vec(4));
+          ValueId d = b.data(Type::vec(4), 0);
+          auto out = b.for_loop(i32(b, 0), i32(b, 3), {v0},
+                                [&](ValueId, const std::vector<ValueId>& cur) {
+                                  ValueId v = cur[0];
+                                  ValueId prod = mul(b, d, v);
+                                  ValueId sq = b.unary(UnaryOp::Square, prod);
+                                  return std::vector<ValueId>{add(b, v, sq)};
+                                });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {0.5, -0.8, 1.2, -0.3});
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    // Only prod (1 slot of 4 doubles) is pushed; v is not marked needed_.
+    expect_count("vector inactive*active Mul joint TapePushF64 saves only prod",
+                 tape_push_slots(mj, fb_body), 1);
+    expect_count("vector inactive*active Mul joint TapePopF64 pops only prod",
+                 tape_pop_slots(mj, fb_body), 1);
+    check_bits_eq("remat_tape vector inactive*active Mul", p,
+                  {{0.2, -0.5, 0.7, -0.4}, {0.9, 0.3, -0.6, 0.8}});
+  }
+
+  // plan_remat_alu must count expanded ops of prior ALU rematerializations so
+  // chained closures cannot bypass kMaxRematClosure (= 4).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId a = b.param(Type::scalar());
+      ValueId bb = b.param(Type::scalar());
+      ValueId c = b.param(Type::scalar());
+      ValueId d = b.param(Type::scalar());
+      auto out = b.for_loop(
+          i32(b, 0), i32(b, 3), {a},
+          [&](ValueId, const std::vector<ValueId>& cur) {
+            ValueId s = cur[0];
+            // t1 = (s * b + c) + (s * d) -> 2 FMAs from kept s + outer.
+            ValueId t1 = add(b, add(b, mul(b, s, bb), c), mul(b, s, d));
+            // t2 = (t1 * b + c) + (t1 * d) -> 4 expanded FMAs from kept s.
+            ValueId t2 = add(b, add(b, mul(b, t1, bb), c), mul(b, t1, d));
+            // t3 = (t2 * b + c) + (t2 * d) -> 6 expanded FMAs from kept s
+            // (exceeds kMaxRematClosure = 4, so t3 must stay taped).
+            ValueId t3 = add(b, add(b, mul(b, t2, bb), c), mul(b, t2, d));
+            ValueId next = add(b, b.unary(UnaryOp::Square, s),
+                               add(b, b.unary(UnaryOp::Square, t1),
+                                   add(b, b.unary(UnaryOp::Square, t2),
+                                       b.unary(UnaryOp::Square, t3))));
+            return std::vector<ValueId>{next};
+          });
+      b.target_add(out[0]);
+    });
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    // Expect s and t3 on the tape (2 slots), with t1 and t2 rematerialized.
+    expect_count("chained ALU remat caps closure and keeps t3 taped",
+                 tape_push_slots(mj, fb_body), 2);
+    expect_count("chained ALU remat caps closure TapePopF64",
+                 tape_pop_slots(mj, fb_body), 2);
+    check_bits_eq("remat_tape bounded closure", p,
+                  {{0.3, 0.4, -0.2, 0.5}, {-0.2, 0.6, 0.1, -0.3}});
+  }
 }
 
 void test_inline_int_error_messages() {

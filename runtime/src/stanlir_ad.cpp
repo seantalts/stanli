@@ -2382,12 +2382,21 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::Unary:
     case OpKind::Binary:
     case OpKind::Ternary:
-    case OpKind::Reduce:
-      for (int k = 0; k < op.n_in; ++k)
-        if (reads(op, k == 0 ? kReadsA : k == 1 ? kReadsB : kReadsC))
-          need(m_.in(op, k));
+    case OpKind::Reduce: {
+      const bool mul_like =
+          (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul) ||
+          (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma);
+      if (mul_like) {
+        if (active(m_, m_.in(op, 1))) need(m_.in(op, 0));
+        if (active(m_, m_.in(op, 0))) need(m_.in(op, 1));
+      } else {
+        for (int k = 0; k < op.n_in; ++k)
+          if (reads(op, k == 0 ? kReadsA : k == 1 ? kReadsB : kReadsC))
+            need(m_.in(op, k));
+      }
       if (reads(op, kReadsY)) need(m_.out(op));
       break;
+    }
     case OpKind::Select:
       need(m_.in(op, 0));
       break;
@@ -2648,6 +2657,10 @@ void ReverseAd::plan_remat_alu() {
   auto is_overwritten = [&](ValueId v) {
     return v.v < overwriter_.size() && overwriter_[v.v].valid();
   };
+  // Values rematerialized by this pass (distinct from plan_remat() leaves so
+  // chained closures count their full expanded ALU cost against
+  // kMaxRematClosure instead of treating prior ALU remats as 0-cost leaves).
+  std::vector<uint8_t> alu_remat(m_.types.size(), 0);
   bool changed = true;
   while (changed) {
     changed = false;
@@ -2669,14 +2682,14 @@ void ReverseAd::plan_remat_alu() {
                                                        bool is_root) -> bool {
         if (visited.count(v.v)) return true;
         if (!is_root) {
-          if (remat_[v.v]) return true;
+          if (remat_[v.v] && !alu_remat[v.v]) return true;
           const RegionId dr = info_.def_region[v.v];
           if (!dr.valid() || !tape_repeated_[dr.v]) {
             if (is_overwritten(v)) return false;
             outer_leaves.push_back(v);
             return true;
           }
-          if (needed_[v.v] && !is_overwritten(v)) return true;
+          if (needed_[v.v] && !remat_[v.v] && !is_overwritten(v)) return true;
         }
         if (is_overwritten(v)) return false;
         const OpId doi = info_.def_op[v.v];
@@ -2702,6 +2715,7 @@ void ReverseAd::plan_remat_alu() {
         const ValueId cy = m_.out(m_.op(coi));
         remat_[cy.v] = 1;
         needed_[cy.v] = 1;
+        alu_remat[cy.v] = 1;
       }
       changed = true;
     }
@@ -4095,10 +4109,14 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       uint32_t active = (!inplace_lhs && act(in(0)) && !va(in(0)) ? 1u : 0u) |
                         (act(in(1)) && !va(in(1)) ? 2u : 0u);
       if (active == 0) return;
+      const BinaryOp bop = (BinaryOp)op.sub;
+      const bool mul = bop == BinaryOp::Mul;
+      const bool need_a = reads(op, kReadsA) && (!mul || (active & 2u) != 0);
+      const bool need_b = reads(op, kReadsB) && (!mul || (active & 1u) != 0);
       const std::vector<ValueId> ins{in(0),
                                      in(1),
-                                     val(in(0), reads(op, kReadsA)),
-                                     val(in(1), reads(op, kReadsB)),
+                                     val(in(0), need_a),
+                                     val(in(1), need_b),
                                      val(y, reads(op, kReadsY)),
                                      seed};
       // The rules that run through binary_pullback (log_sum_exp,
@@ -4106,7 +4124,6 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       // cells before writing either) would drop the first partial when both
       // operands are one value. Each side then gets its own rule, a's first,
       // as Stan Math's chain() adds a's partial and then b's to one adjoint.
-      const BinaryOp bop = (BinaryOp)op.sub;
       if (active == 3u && in(0) == in(1) &&
           (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
            bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
@@ -4138,11 +4155,13 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       const uint32_t active =
           (cell(0) ? 1u : 0u) | (cell(1) ? 2u : 0u) | (cell(2) ? 4u : 0u);
       if (active == 0) return;
+      const bool need_a = reads(op, kReadsA) && (!fma || (active & 2u) != 0);
+      const bool need_b = reads(op, kReadsB) && (!fma || (active & 1u) != 0);
       const std::vector<ValueId> ins{in(0),
                                      in(1),
                                      in(2),
-                                     val(in(0), reads(op, kReadsA)),
-                                     val(in(1), reads(op, kReadsB)),
+                                     val(in(0), need_a),
+                                     val(in(1), need_b),
                                      val(in(2), reads(op, kReadsC)),
                                      val(y, reads(op, kReadsY)),
                                      seed};
