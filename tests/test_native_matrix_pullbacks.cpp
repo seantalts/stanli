@@ -3,8 +3,8 @@
 
 #ifdef STANLI_ACCELERATE
 #include <stanli/dense_blas.hpp>
-#include <stanli/gp_dist_table.hpp>
 #endif
+#include <stanli/gp_dist_table.hpp>
 #include <stanli/jit_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
