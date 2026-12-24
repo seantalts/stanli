@@ -10,6 +10,7 @@
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "stanlir_passes_internal.hpp"
+#include <stanli/gp_dist_table.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -512,26 +513,72 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
     }
     ++fused;
   }
-  if (!fused) return;
-  if (!replace.empty()) {
-    vector<RegionId> regions;
-    walk_regions(m, m.functions[fn_idx].body,
-                 [&](RegionId r) { regions.push_back(r); });
-    for (RegionId r : regions) {
-      vector<OpId> ops;
-      for (OpId oi : m.region(r).ops) {
-        const auto it = replace.find(oi.v);
-        if (it == replace.end())
-          ops.push_back(oi);
-        else
-          ops.insert(ops.end(), it->second.begin(), it->second.end());
+  if (fused) {
+    if (!replace.empty()) {
+      vector<RegionId> regions;
+      walk_regions(m, m.functions[fn_idx].body,
+                   [&](RegionId r) { regions.push_back(r); });
+      for (RegionId r : regions) {
+        vector<OpId> ops;
+        for (OpId oi : m.region(r).ops) {
+          const auto it = replace.find(oi.v);
+          if (it == replace.end())
+            ops.push_back(oi);
+          else
+            ops.insert(ops.end(), it->second.begin(), it->second.end());
+        }
+        m.region(r).ops = std::move(ops);
       }
-      m.region(r).ops = std::move(ops);
+    }
+    drop_ops(m, fn_idx, drop);
+    apply_remap(m, fn_idx, rm);
+    if (stats) stats->gp_diag_fused += fused;
+  }
+  // Hoist immutable pairwise distances (d2 / dist) onto square isotropic
+  // OP_GP_COV sites whose location input is a finite data/const constant.
+  {
+    const FnInfo I2 = fused ? analyze(m, fn_idx) : I;
+    for (OpId ki : I2.ops) {
+      const Op kop = m.op(ki);
+      if (kop.kind != OpKind::CallKernel || kop.n_out != 1 ||
+          (KernelCall)kop.sub != KernelCall::Forward ||
+          kop.aux >= m.sites.size())
+        continue;
+      const KernelSite& site = m.sites[kop.aux];
+      if (site.opcode != OP_GP_COV || site.udata != nullptr ||
+          site.idata.size() != 2)
+        continue;
+      const GpCovMode mode = GpCovMode::of(site.variant);
+      if (mode.cross || mode.per_dimension || mode.family == kGpPeriodic)
+        continue;
+      const int64_t n = site.idata[0], d = site.idata[1];
+      if (n <= 0 || d <= 0 || site.in_len[0] != n * d) continue;
+      const ValueId xv = m.in(kop, 0);
+      if (m.type(xv).elem != Elem::F64) continue;
+      const double* xp = nullptr;
+      bool from_data = false;
+      if (const double* cp = const_data(m, I2, xv)) {
+        xp = cp;
+      } else {
+        const OpId di = I2.def(xv);
+        if (!di.valid()) continue;
+        const Op dop = m.op(di);
+        if (dop.kind == OpKind::Arg &&
+            (int64_t)dop.aux + n * d <= (int64_t)m.data_pool.size()) {
+          xp = m.data_pool.data() + dop.aux;
+          from_data = true;
+        }
+      }
+      if (!xp) continue;
+      auto table =
+          build_gp_dist_table(xp, n, d, mode.family != kGpExpQuad, from_data);
+      if (!table) continue;
+      KernelSite hoisted = site;
+      hoisted.udata = std::move(table);
+      m.sites.push_back(std::move(hoisted));
+      m.set_op_aux(ki, (uint32_t)(m.sites.size() - 1));
     }
   }
-  drop_ops(m, fn_idx, drop);
-  apply_remap(m, fn_idx, rm);
-  if (stats) stats->gp_diag_fused += fused;
 }
 namespace {
 // Each trip's value of a data-only scalar op of a loop body, from the trip
