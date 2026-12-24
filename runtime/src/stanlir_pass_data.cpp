@@ -3806,6 +3806,25 @@ bool is_cheap_algebraic_producer(const Op& op) {
       return false;
   }
 }
+
+bool has_unary_vector_kernel(const Op& op) {
+  if (op.kind != OpKind::Unary || op.n_in != 1) return false;
+  if ((UnaryOp)op.sub == UnaryOp::Table) return is_table_unary(op.aux);
+  if (op.aux != 0) return false;
+  switch ((UnaryOp)op.sub) {
+    case UnaryOp::Exp:
+    case UnaryOp::Tanh:
+    case UnaryOp::Sqrt:
+    case UnaryOp::Square:
+    case UnaryOp::Log1m:
+    case UnaryOp::InvLogit:
+    case UnaryOp::Logit:
+    case UnaryOp::Log:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
@@ -3847,6 +3866,14 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
       if (vt.rank != 1 || vt.elem != Elem::F64) continue;
       const int64_t vec_len = vt.size();
       if (vec_len <= 1) continue;
+
+      // Preserve long Unary ops (len >= kUnaryKernelMinLen = 16) that lower to
+      // SIMD vector kernels (e.g. Exp -> OP_EXPV) instead of fusing scalar
+      // calls into loops. Cheap algebraic unary ops (Neg, Square, Fabs) still
+      // fuse for free.
+      if (prod.kind == OpKind::Unary && vec_len >= 16 &&
+          !is_cheap_algebraic_producer(prod) && has_unary_vector_kernel(prod))
+        continue;
 
       // Never un-hoist Stage::Data or Stage::Build vectors into runtime loops.
       if (stage.of(vec).kind != Stage::Gradient) continue;

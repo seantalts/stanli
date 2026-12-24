@@ -1512,8 +1512,7 @@ class Lowerer {
   // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
   // std::invalid_argument, and the stdlib intrinsics are defined.
   void prune_propto_scalar(size_t start_op, const std::vector<Val>& args,
-                           const std::vector<bool>& vars, Val* val,
-                           bool allow_checked_const_math = false) {
+                           const std::vector<bool>& vars, Val* val) {
     if (!val || !val->scalar() || val->is_int) return;
     if (val->known) {
       if (!val->kv.empty() && std::isfinite(val->kv[0]))
@@ -1525,9 +1524,9 @@ class Lowerer {
         if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
         if (vars[k]) active_mask |= 1u << k;
       }
-      const ValueId pruned = prune_additive_terms(
-          m_, b_, start_op, val->v, seed_deps, active_mask,
-          AdditivePruneMode::DropIfDisjoint, allow_checked_const_math);
+      const ValueId pruned =
+          prune_additive_terms(m_, b_, start_op, val->v, seed_deps, active_mask,
+                               AdditivePruneMode::DropIfDisjoint);
       if (!pruned.valid())
         *val = known_scalar(0.0, false);
       else
@@ -7491,7 +7490,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
 ValueId prune_additive_terms(
     Module& m, Builder& b, size_t start_op, ValueId result,
     const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
-    AdditivePruneMode mode, bool allow_checked_const_math) {
+    AdditivePruneMode mode) {
   if (!result.valid()) return result;
   const RegionId root_r = b.current_region();
 
@@ -7926,27 +7925,13 @@ ValueId prune_additive_terms(
   const ValueId final_res = prune(result, use_count[result.v] <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
-  // Never remove any op with kEffect, kKeepUnread, kTraitSideEffect, or
-  // kTraitMayThrow, or any kMayThrow op except pure normalizing-constant math
-  // (OP_LCHOOSE, BinaryOp::Lbeta) that propto pruning already disconnected.
-  auto is_prunable_const_math = [&](const Op& op) -> bool {
-    if (!allow_checked_const_math ||
-        mode != AdditivePruneMode::DropIfDisjoint || op.n_out != 1 ||
-        !is_drop(m.out(op, 0)))
-      return false;
-    if (op.kind == OpKind::CallKernel &&
-        (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size()) {
-      const KernelSite& s = m.sites[op.aux];
-      return !s.stateful && s.opcode == OP_LCHOOSE;
-    }
-    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Lbeta)
-      return true;
-    return false;
-  };
+  // Never remove any op with kEffect, kKeepUnread, kMayThrow,
+  // kTraitSideEffect, or kTraitMayThrow; proven-safe normalizing-constant math
+  // (e.g. OP_LCHOOSE, BinaryOp::Lbeta under dominating domain guards) is
+  // cleared by prove_no_throw and removed by DCE.
   std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
     const Op op = m.op(oi);
-    if ((op.flags & (kEffect | kKeepUnread)) != 0 ||
-        ((op.flags & kMayThrow) != 0 && !is_prunable_const_math(op)) ||
+    if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0 ||
         (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
     for (int k = 0; k < op.n_regions; ++k) {
@@ -8066,9 +8051,7 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     out = function_body(target_f, args, vars, propto);
   }
   if (!out) refuse(f.name + " returned no value");
-  if (propto && !shape)
-    prune_propto_scalar(start_op, args, vars, &*out,
-                        /*allow_checked_const_math=*/true);
+  if (propto && !shape) prune_propto_scalar(start_op, args, vars, &*out);
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -8124,8 +8107,7 @@ ValueId Lowerer::stdlib_part(const mir::FunDef& f, const StdlibPartCall& call) {
       if (call.args[k].valid()) seed_deps.push_back({call.args[k], 1u << k});
     }
     res = prune_additive_terms(m_, b_, start_op, res, seed_deps, call.autodiff,
-                               AdditivePruneMode::DropIfDisjoint,
-                               /*allow_checked_const_math=*/true);
+                               AdditivePruneMode::DropIfDisjoint);
     if (!res.valid()) return b_.constant(0.0);
   }
   return res;

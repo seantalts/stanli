@@ -113,8 +113,16 @@ class ModelPipeline {
                .target_fold_rewrites > 0;
   }
 
+  void prove_no_throw_pass() {
+    pass_detail::AnalysisCache C(m_, fn_);
+    pass_detail::prove_no_throw(m_, fn_, C, nullptr);
+  }
+
   // 2. Prep-Data.
   void prep_data() {
+    // Prove domain safety (e.g. OP_LCHOOSE / BinaryOp::Lbeta under dominating
+    // guards) before hoist_and_spec removes passing data-only checks.
+    prove_no_throw_pass();
     pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
                                               &prep_budget_);
     stage("loop_data_tables");
@@ -183,6 +191,9 @@ class ModelPipeline {
     const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
     stage("inline_stdlib_densities");
     if (n_inlined == 0) return 0;
+    // Run prove_no_throw before hoist_and_spec drops passing data-only checks
+    // so dominating check_* guards clear kMayThrow on OP_LCHOOSE/Lbeta.
+    prove_no_throw_pass();
     if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
     pass_const_fold_and_licm(m_, fn_, opt_);
     // The inlined loops select on conditions that LICM has just moved out

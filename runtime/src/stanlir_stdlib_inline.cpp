@@ -1054,7 +1054,7 @@ TripKind trip_kind(const Module& m, const pass_detail::FnInfo& I,
 bool body_can_ever_throw(const Module& m, OpId loop_oi) {
   const Region& body = m.region(m.op(loop_oi), 0);
   for (size_t k = 0; k + 1 < body.ops.size(); ++k)
-    if (pass_detail::op_can_ever_throw(m.op(body.ops[k]))) return true;
+    if (pass_detail::op_can_ever_throw(m, m.op(body.ops[k]))) return true;
   return false;
 }
 
@@ -1216,7 +1216,7 @@ int pass_merge_check_loops(Module& m, uint32_t fn_idx) {
           // The merge moves these ops above the first loop, out from under
           // its checks, which a proof that cleared kMayThrow may rest on.
           bool movable = x.n_regions == 0 && pass_detail::pure_kind(m, x) &&
-                         !pass_detail::op_can_ever_throw(x);
+                         !pass_detail::op_can_ever_throw(m, x);
           for (int k = 0; k < x.n_in && movable; ++k)
             movable = a_outs.count(m.in(x, k).v) == 0;
           if (!movable) {

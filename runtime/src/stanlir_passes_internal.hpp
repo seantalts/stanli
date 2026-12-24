@@ -688,7 +688,7 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                      OpId hoist_root = {}, OpId hoist_to = {});
 // Whether op may throw wherever it runs: its flags say so, or it checks a
 // domain when it runs, even one that a proof showed to hold at its position.
-bool op_can_ever_throw(const Op& op);
+bool op_can_ever_throw(const Module& m, const Op& op);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
 ValueId inline_const_i1(Builder& b, bool v);
 
