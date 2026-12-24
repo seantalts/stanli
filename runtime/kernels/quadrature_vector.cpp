@@ -1,19 +1,18 @@
 // The vector quadrature rules of quadrature_vector.hpp, compiled once for
-// every integrand, and the Boost node tables that they read.
+// every integrand, and the double-exponential node tables that they read.
 #include "quadrature_vector.hpp"
 
-#include <boost/math/quadrature/exp_sinh.hpp>
 #include <boost/math/quadrature/gauss.hpp>
 #include <boost/math/quadrature/gauss_kronrod.hpp>
-#include <boost/math/quadrature/sinh_sinh.hpp>
-#include <boost/math/quadrature/tanh_sinh.hpp>
 #include <boost/math/special_functions/next.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -22,77 +21,261 @@ namespace quad {
 namespace vec {
 namespace {
 
-using Policy = boost::math::policies::policy<>;
 using Rule = boost::math::quadrature::gauss_kronrod<double, 21>;
 using Gauss = boost::math::quadrature::gauss<double, 10>;
-using TanhSinhDetail =
-    boost::math::quadrature::detail::tanh_sinh_detail<double, Policy>;
-using ExpSinhDetail =
-    boost::math::quadrature::detail::exp_sinh_detail<double, Policy>;
-using SinhSinhDetail =
-    boost::math::quadrature::detail::sinh_sinh_detail<double, Policy>;
 
-// Boost's detail classes keep get_abscissa_row and get_weight_row private.
-// An explicit instantiation may name a private member, so Expose<Tag,
-// &Class::member> hands the member pointer to a friend function that the
-// tag finds by argument-dependent lookup. Only this translation unit
-// instantiates Expose. A Boost release that renames the members breaks the
-// build here, not the results.
-template <class Tag, typename Tag::type Member>
-struct Expose {
-  friend typename Tag::type member(Tag) { return Member; }
+// Parameters matching Boost.Math's double double-exponential quadrature grids.
+// exp_sinh's initial rows 0..7 span up to kEsLiteralTMax while rows >= 8 stop
+// at kEsTMin + kEsRow0Len - 1.
+constexpr size_t kTsInitialLen = 6;
+constexpr double kTsTMax = 6.0;
+constexpr double kEsTMin = -6.1640625;
+constexpr size_t kEsRow0Len = 13;
+constexpr double kEsExtendTMax = kEsTMin + static_cast<double>(kEsRow0Len - 1);
+constexpr double kSsTMax = 6.114056619798597593;
+
+// Minimal double-double arithmetic (~106 bits) so exp(pi/2 * sinh(t)) stays
+// accurate to <1 ULP in double even near t = 6 (where u2 ~ 350 amplifies a
+// 1-ULP error in sinh(t) by ~350x).
+struct DD {
+  double hi;
+  double lo;
 };
 
-#define STANLI_BOOST_ROW(Tag, Detail, function)                             \
-  struct Tag {                                                              \
-    using type = const std::vector<double>& (Detail::*)(std::size_t) const; \
-    friend type member(Tag);                                                \
-  };                                                                        \
-  template struct Expose<Tag, &Detail::function>;
-STANLI_BOOST_ROW(TanhSinhX, TanhSinhDetail, get_abscissa_row)
-STANLI_BOOST_ROW(TanhSinhW, TanhSinhDetail, get_weight_row)
-STANLI_BOOST_ROW(ExpSinhX, ExpSinhDetail, get_abscissa_row)
-STANLI_BOOST_ROW(ExpSinhW, ExpSinhDetail, get_weight_row)
-STANLI_BOOST_ROW(SinhSinhX, SinhSinhDetail, get_abscissa_row)
-STANLI_BOOST_ROW(SinhSinhW, SinhSinhDetail, get_weight_row)
-#undef STANLI_BOOST_ROW
+constexpr DD kHalfPiDD{1.57079632679489656e+00, 6.12323399573676604e-17};
+constexpr DD kLn2DD{6.93147180559945286e-01, 2.31904681384629956e-17};
+
+inline DD quick_two_sum(double a, double b) {
+  const double s = a + b;
+  return {s, b - (s - a)};
+}
+
+inline DD two_sum(double a, double b) {
+  const double s = a + b;
+  const double v = s - a;
+  return {s, (a - (s - v)) + (b - v)};
+}
+
+inline DD dd_add(DD a, DD b) {
+  const DD s = two_sum(a.hi, b.hi);
+  const DD t = two_sum(a.lo, b.lo);
+  const DD c = quick_two_sum(s.hi, s.lo + t.hi);
+  return quick_two_sum(c.hi, c.lo + t.lo);
+}
+
+inline DD dd_sub(DD a, DD b) { return dd_add(a, {-b.hi, -b.lo}); }
+
+inline DD dd_mul(DD a, DD b) {
+  const double p = a.hi * b.hi;
+  const double err = std::fma(a.hi, b.hi, -p);
+  return quick_two_sum(p, err + (a.hi * b.lo + a.lo * b.hi));
+}
+
+inline DD dd_div(DD a, DD b) {
+  const double q1 = a.hi / b.hi;
+  const DD r = dd_sub(a, dd_mul(b, {q1, 0.0}));
+  const double q2 = r.hi / b.hi;
+  const DD r2 = dd_sub(r, dd_mul(b, {q2, 0.0}));
+  const double q3 = r2.hi / b.hi;
+  const DD s = quick_two_sum(q1, q2);
+  return dd_add(s, {q3, 0.0});
+}
+
+inline DD dd_ldexp(DD a, int k) {
+  return {std::ldexp(a.hi, k), std::ldexp(a.lo, k)};
+}
+
+inline DD dd_exp(DD x) {
+  if (x.hi <= -746.0) return {0.0, 0.0};
+  const double kd = std::rint(x.hi / kLn2DD.hi);
+  const int k = static_cast<int>(kd);
+  DD r = dd_sub(x, dd_mul(kLn2DD, {kd, 0.0}));
+  // Halve 4x so |r| <= ln(2)/32; degree-14 Taylor gives < 2^-113 error.
+  r = dd_ldexp(r, -4);
+  DD term{1.0, 0.0};
+  DD sum{1.0, 0.0};
+  for (int i = 1; i <= 14; ++i) {
+    term = dd_div(dd_mul(term, r), {static_cast<double>(i), 0.0});
+    sum = dd_add(sum, term);
+  }
+  for (int i = 0; i < 4; ++i) sum = dd_mul(sum, sum);
+  return dd_ldexp(sum, k);
+}
+
+inline DD dd_sinh(double t) {
+  const DD ep = dd_exp({t, 0.0});
+  const DD em = dd_exp({-t, 0.0});
+  return dd_ldexp(dd_sub(ep, em), -1);
+}
+
+inline DD dd_cosh(double t) {
+  const DD ep = dd_exp({t, 0.0});
+  const DD em = dd_exp({-t, 0.0});
+  return dd_ldexp(dd_add(ep, em), -1);
+}
+
+double ts_crossover() {
+  const double pi = boost::math::constants::pi<double>();
+  const double l = std::log(1.5) - std::log(0.5);
+  return std::log((std::sqrt(l * l + pi * pi) + l) / pi);
+}
+
+// Compute both tanh_sinh abscissa (negated complement for t >= crossover) and
+// weight using exp(-2*u2) to avoid overflow while matching Boost's double grid.
+void ts_node(double t, double crossover, double& x_out, double& w_out) {
+  const DD ct = dd_cosh(t);
+  const DD u2 = dd_mul(kHalfPiDD, dd_sinh(t));
+  const DD e2 = dd_exp(dd_ldexp({-u2.hi, -u2.lo}, 1));
+  const DD one_plus = dd_add({1.0, 0.0}, e2);
+  if (t < crossover) {
+    const DD one_minus = dd_sub({1.0, 0.0}, e2);
+    x_out = dd_div(one_minus, one_plus).hi;
+  } else {
+    x_out = -dd_div(dd_ldexp(e2, 1), one_plus).hi;
+  }
+  const DD num = dd_mul(dd_ldexp(dd_mul(kHalfPiDD, ct), 2), e2);
+  w_out = dd_div(num, dd_mul(one_plus, one_plus)).hi;
+}
+
+void fill_tanh_sinh(size_t row, std::vector<double>& xs,
+                    std::vector<double>& ws) {
+  const double crossover = ts_crossover();
+  if (row == 0) {
+    xs.reserve(kTsInitialLen + 1);
+    ws.reserve(kTsInitialLen + 1);
+    for (size_t i = 0; i <= kTsInitialLen; ++i) {
+      double x = 0.0;
+      double w = 0.0;
+      ts_node(static_cast<double>(i), crossover, x, w);
+      xs.push_back(x);
+      ws.push_back(w);
+    }
+    return;
+  }
+  const double h = std::ldexp(1.0, -static_cast<int>(row));
+  const size_t n = static_cast<size_t>(std::ceil((kTsTMax - h) / (2.0 * h)));
+  xs.reserve(n);
+  ws.reserve(n);
+  for (double pos = h; pos < kTsTMax; pos += 2.0 * h) {
+    double x = 0.0;
+    double w = 0.0;
+    ts_node(pos, crossover, x, w);
+    xs.push_back(x);
+    ws.push_back(w);
+  }
+}
+
+void fill_exp_sinh(size_t row, std::vector<double>& xs,
+                   std::vector<double>& ws) {
+  auto push = [&](double arg) {
+    const DD x = dd_exp(dd_mul(kHalfPiDD, dd_sinh(arg)));
+    const DD w = dd_mul(dd_mul(dd_cosh(arg), kHalfPiDD), x);
+    xs.push_back(x.hi);
+    ws.push_back(w.hi);
+  };
+  if (row == 0) {
+    xs.reserve(kEsRow0Len);
+    ws.reserve(kEsRow0Len);
+    for (size_t j = 0; j < kEsRow0Len; ++j)
+      push(kEsTMin + static_cast<double>(j));
+    return;
+  }
+  const double t_max = row < kLiteralRows ? kSsTMax : kEsExtendTMax;
+  const double h = std::ldexp(1.0, -static_cast<int>(row));
+  const size_t n =
+      static_cast<size_t>(std::ceil((t_max - kEsTMin) / (2.0 * h)));
+  xs.reserve(n);
+  ws.reserve(n);
+  double arg = kEsTMin;
+  size_t j = 0;
+  while (arg + 2.0 * h < t_max) {
+    arg = kEsTMin + static_cast<double>(2 * j + 1) * h;
+    push(arg);
+    ++j;
+  }
+}
+
+void fill_sinh_sinh(size_t row, std::vector<double>& xs,
+                    std::vector<double>& ws) {
+  const double h = std::ldexp(1.0, -static_cast<int>(row));
+  const double step = row == 0 ? h : 2.0 * h;
+  const size_t n = static_cast<size_t>(std::ceil(kSsTMax / step));
+  xs.reserve(n);
+  ws.reserve(n);
+  for (double arg = h; arg < kSsTMax; arg += step) {
+    const DD tmp = dd_mul(kHalfPiDD, dd_sinh(arg));
+    const DD ep = dd_exp(tmp);
+    const DD em = dd_exp({-tmp.hi, -tmp.lo});
+    const DD x = dd_ldexp(dd_sub(ep, em), -1);
+    const DD ct_inner = dd_ldexp(dd_add(ep, em), -1);
+    const DD w = dd_mul(dd_mul(dd_cosh(arg), kHalfPiDD), ct_inner);
+    xs.push_back(x.hi);
+    ws.push_back(w.hi);
+  }
+}
 
 }  // namespace
 
-// The details are built as the public classes build them for
-// max_refinements = rows: tanh_sinh with its default min_complement of
-// 4 * DBL_MIN, which prunes the tables. A row depends only on its index,
-// so a larger `rows` gives the same rows. Each detail computes a row
-// beyond its literal ones on first use, under its own lock.
-class BoostRows {
+// Pre-sized outer row vectors ensure a returned row reference stays valid even
+// as other rows are populated lazily on demand.
+class DeRows {
  public:
-  explicit BoostRows(size_t rows)
-      : tanh_sinh(rows, boost::math::tools::min_value<double>() * 4),
-        exp_sinh(rows),
-        sinh_sinh(rows) {}
-  TanhSinhDetail tanh_sinh;
-  ExpSinhDetail exp_sinh;
-  SinhSinhDetail sinh_sinh;
+  explicit DeRows(size_t rows)
+      : tanh_sinh(rows, fill_tanh_sinh),
+        exp_sinh(rows, fill_exp_sinh),
+        sinh_sinh(rows, fill_sinh_sinh) {}
+
+  struct Table {
+    mutable std::vector<std::vector<double>> abscissas;
+    mutable std::vector<std::vector<double>> weights;
+    mutable std::vector<std::atomic<uint8_t>> ready;
+    mutable std::mutex mutex;
+    void (*fill)(size_t, std::vector<double>&, std::vector<double>&);
+
+    Table(size_t rows,
+          void (*fn)(size_t, std::vector<double>&, std::vector<double>&))
+        : abscissas(rows), weights(rows), ready(rows), fill(fn) {
+      for (auto& flag : ready) flag.store(0, std::memory_order_relaxed);
+    }
+
+    const std::vector<double>& get(size_t k, bool is_weight) const {
+      if (k >= abscissas.size())
+        throw std::out_of_range("quadrature: DE row index out of range");
+      if (!ready[k].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (!ready[k].load(std::memory_order_relaxed)) {
+          std::vector<double> xs;
+          std::vector<double> ws;
+          fill(k, xs, ws);
+          abscissas[k] = std::move(xs);
+          weights[k] = std::move(ws);
+          ready[k].store(1, std::memory_order_release);
+        }
+      }
+      return is_weight ? weights[k] : abscissas[k];
+    }
+  };
+
+  Table tanh_sinh;
+  Table exp_sinh;
+  Table sinh_sinh;
 };
 
-std::shared_ptr<BoostRows> make_boost_rows(size_t rows) {
-  return std::make_shared<BoostRows>(rows);
+std::shared_ptr<DeRows> make_de_rows(size_t rows) {
+  return std::make_shared<DeRows>(rows);
 }
 
-const std::vector<double>& boost_row(const BoostRows& rows, DeRule rule,
-                                     size_t k, bool weights) {
+const std::vector<double>& de_row(const DeRows& rows, DeRule rule, size_t k,
+                                  bool weights) {
   switch (rule) {
     case DeRule::TanhSinh:
-      return (rows.tanh_sinh.*
-              (weights ? member(TanhSinhW{}) : member(TanhSinhX{})))(k);
+      return rows.tanh_sinh.get(k, weights);
     case DeRule::ExpSinh:
-      return (rows.exp_sinh.*
-              (weights ? member(ExpSinhW{}) : member(ExpSinhX{})))(k);
+      return rows.exp_sinh.get(k, weights);
     case DeRule::SinhSinh:
       break;
   }
-  return (rows.sinh_sinh.*
-          (weights ? member(SinhSinhW{}) : member(SinhSinhX{})))(k);
+  return rows.sinh_sinh.get(k, weights);
 }
 
 // boost::math::quadrature::detail::tanh_sinh_detail::integrate, for n
