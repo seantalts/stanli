@@ -687,15 +687,7 @@ bool active() noexcept {
 Info info() noexcept {
 #ifdef STANLI_JIT_SMALL_LINALG_BACKEND
   if (jit_disabled_by_env()) return Info{};
-  const auto src = veclift::blas::small::info();
-  Info out{};
-  out.available = src.available;
-  out.lanes = src.lanes;
-  out.has_fma = src.has_fma;
-  out.max_spills = src.max_spills;
-  out.total_code_bytes = src.total_code_bytes;
-  out.num_kernels = src.num_kernels;
-  out.target_name = src.target_name;
+  Info out = veclift::blas::small::info();
 #ifdef STANLI_JIT_SMALL_AD_BACKEND
   const StanSmallKernels* sk = get_stan_kernels();
   if (sk) {
@@ -811,19 +803,6 @@ int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
   (void)n, (void)k, (void)a, (void)lda, (void)x, (void)ldx, (void)g, (void)ldg;
   (void)divisor_var, (void)dividend_var, (void)adj_a, (void)ld_aa, (void)adj_b;
   (void)ld_ab;
-  return -1;
-#endif
-}
-
-int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
-         const double* a, int64_t lda, double* b, int64_t ldb) noexcept {
-#ifdef STANLI_JIT_SMALL_LINALG_BACKEND
-  if (jit_disabled_by_env()) return -1;
-  return veclift::blas::small::trsm(left, lower, trans, unit, n, k, a, lda, b,
-                                    ldb);
-#else
-  (void)left, (void)lower, (void)trans, (void)unit, (void)n, (void)k;
-  (void)a, (void)lda, (void)b, (void)ldb;
   return -1;
 #endif
 }

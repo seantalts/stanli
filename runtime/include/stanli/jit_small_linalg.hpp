@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include <stanli/stanli_jit.h>
+#include <veclift/blas.hpp>
 
 #if !defined(STANLI_NO_JIT) && !defined(__wasm__) && \
     !defined(__EMSCRIPTEN__) && !defined(STANLI_HAS_JIT_SMALL_LINALG)
@@ -31,17 +32,8 @@
 namespace stanli {
 namespace jit_small_linalg {
 
-inline constexpr int64_t kMaxDim = 16;
-
-struct Info {
-  bool available = false;
-  int lanes = 0;
-  bool has_fma = false;
-  int max_spills = -1;
-  size_t total_code_bytes = 0;
-  int num_kernels = 0;
-  const char* target_name = "none";
-};
+using veclift::blas::small::Info;
+using veclift::blas::small::kMaxDim;
 
 // Returns true when the small-matrix JIT kernels are compiled/available and
 // not disabled by environment variable.
@@ -101,13 +93,6 @@ int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                         int64_t ldg, bool divisor_var, bool dividend_var,
                         double* adj_a, int64_t ld_aa, double* adj_b,
                         int64_t ld_ab) noexcept;
-
-// Triangular solve in place on B:
-//   left=true:  op(A) * X = B  (A is n x n, B is n x k)
-//   left=false: X * op(A) = B  (A is n x n, B is k x n)
-// Returns 1 (fallback) if any pivot is zero or non-finite.
-int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
-         const double* a, int64_t lda, double* b, int64_t ldb) noexcept;
 
 // Householder QR factorization in place on m x n A (m >= n, 1 <= n <= kMaxDim).
 // Standard Eigen/LAPACK compact representation: R in upper triangle, unit-
