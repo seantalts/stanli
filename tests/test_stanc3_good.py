@@ -507,9 +507,12 @@ class RecordWriteTest(unittest.TestCase):
     MODELS = ["good.stan", "bad.stan"]
     NEW = "new" * 8
 
-    def refs(self, driver, source="old"):
+    def refs(self, driver, source="old", commit="pin1"):
         """A references file that `driver` recorded for every model."""
-        return {"toolchain": {"ref_driver_sha256": driver},
+        return {"toolchain": {"ref_driver_sha256": driver,
+                              "cmdstan_commit": commit,
+                              "stan_commit": commit,
+                              "math_commit": commit},
                 "models": {m: {"outcome": "ok", "source_sha256": source}
                            for m in self.MODELS}}
 
@@ -538,8 +541,10 @@ class RecordWriteTest(unittest.TestCase):
                              ref_objs=work / "objs", work=work, jobs=1,
                              all=False, build_objects=False, filter="",
                              shard="")
+            tc = mock.MagicMock()
+            tc.git_head.return_value = "pin1"
             with mock.patch.dict(sys.modules, cmdstan_ref=cmdstan_ref), \
-                    mock.patch.object(g, "toolchain"), \
+                    mock.patch.object(g, "toolchain", tc), \
                     mock.patch.object(g, "corpus_models",
                                       lambda: list(self.MODELS)), \
                     mock.patch.object(g, "stale", stale), \
@@ -603,6 +608,13 @@ class RecordWriteTest(unittest.TestCase):
         # The failed model keeps its old row; its stale source_sha256
         # makes the next recording try it again.
         self.assertEqual(models["bad.stan"]["source_sha256"], "old")
+
+    def test_a_pin_bump_invalidates_the_old_recording(self):
+        refs = self.refs(self.NEW, source="new", commit="old-pin")
+        written, _, errors, out = self.record(refs, fail=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("untouched", out)
+        self.assertEqual(written, [])
 
 
 class GoodDataCheckTest(unittest.TestCase):

@@ -2112,6 +2112,19 @@ def main():
     if args.corpus:
         if args.pdb or args.models:
             ap.error("--corpus takes models with --model")
+        unsupported = [
+            flag for flag, val in (
+                ("--max-rel", args.max_rel is not None),
+                ("--skip", bool(args.skip)),
+                ("--no-wa", args.no_wa),
+                ("--wa-report", args.wa_report),
+                ("--wa-headers", args.wa_headers is not None),
+                ("--per-model", args.per_model),
+                ("--filter", bool(args.filter)),
+            ) if val
+        ]
+        if unsupported:
+            ap.error("--corpus does not support: " + ", ".join(unsupported))
         return replay_corpus(args.corpus, args.model, args.check.resolve(),
                              "o1" if args.fixture_passes
                              else None, args.jobs, args.timeout)

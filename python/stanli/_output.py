@@ -42,7 +42,12 @@ def _flush_messages(show=True, queue=None):
         return
     out = sys.stdout
     if out is not None:
-        out.write(text)
+        try:
+            out.write(text)
+        except UnicodeEncodeError:
+            enc = getattr(out, "encoding", None) or "ascii"
+            safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+            out.write(safe)
         out.flush()
 
 

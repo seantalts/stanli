@@ -280,6 +280,19 @@ function nonNegIntOption(name, value, fallback) {
   return value;
 }
 
+function seedOption(value, fallback) {
+  if (value == null) return fallback;
+  if (!Number.isInteger(value) || value < 0 || value > 4294967295)
+    throw new RangeError("seed must be an integer from 0 to 4294967295");
+  return value;
+}
+
+function samplerOption(value) {
+  if (value == null || value === "nuts") return "nuts";
+  if (value === "walnuts" || value === "pathfinder") return value;
+  throw new RangeError(`unknown sampler ${JSON.stringify(value)}`);
+}
+
 function pathfinderInitOptions(value) {
   if (value == null) return null;
   if (typeof value !== "object" || Array.isArray(value))
@@ -582,8 +595,12 @@ export function createRuntime(opts) {
         if (modelState.disposed)
           throw new Error("stanli: the model was disposed");
         const s = sampleOpts || {};
-        const runSeed = s.seed == null ? seed : s.seed;
-        ownedSeeds.add(runSeed >>> 0);
+        const runSeed = seedOption(s.seed, seed);
+        samplerOption(s.sampler);
+        nonNegIntOption("warmup", s.warmup, 1000);
+        nonNegIntOption("samples", s.samples, 1000);
+        chainIdOption(s.chainId);
+        ownedSeeds.add(runSeed);
         return runOnPool(mir, dataJson, runSeed, { ...s, modelState }, 0);
       },
       dispose() {
@@ -599,7 +616,7 @@ export function createRuntime(opts) {
   function prepare(prepOpts) {
     const o = prepOpts || {};
     const dataJson = serializeData(o.data);
-    const seed = o.seed == null ? 1 : o.seed;
+    const seed = seedOption(o.seed, 1);
     const signal = privateSignal(o.signal);
     if (signal && signal.aborted) return Promise.reject(signal.reason);
     if (o.mir) return Promise.resolve(makeModel(o.mir, dataJson, seed));
@@ -614,8 +631,7 @@ export function createRuntime(opts) {
   }
 
   function sample(sampleOpts) {
-    const sampler = sampleOpts.sampler === "walnuts" ||
-        sampleOpts.sampler === "pathfinder" ? sampleOpts.sampler : "nuts";
+    const sampler = samplerOption(sampleOpts.sampler);
     const pathfinderInit = pathfinderInitOptions(sampleOpts.pathfinderInit);
     chainIdOption(sampleOpts.chainId);
     nonNegIntOption("warmup", sampleOpts.warmup, 1000);
@@ -623,7 +639,7 @@ export function createRuntime(opts) {
     if (pathfinderInit && sampler !== "nuts")
       throw new RangeError("pathfinderInit is available only with NUTS");
     const dataJson = serializeData(sampleOpts.data);
-    const seed = sampleOpts.seed == null ? 1 : sampleOpts.seed;
+    const seed = seedOption(sampleOpts.seed, 1);
     if (sampleOpts.mir)
       return runOnPool(sampleOpts.mir, dataJson, seed, sampleOpts, 0);
     const signal = privateSignal(sampleOpts.signal);
