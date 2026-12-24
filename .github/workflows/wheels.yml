@@ -220,6 +220,18 @@ jobs:
           node-version: '24'
       - run: python3 -m pip install --disable-pip-version-check 'readme_renderer[md]' PyYAML mpmath==1.3.0
       - run: python3 tools/gen_docs.py --check
+      - name: Check the Human Review Surface manifest and generated files
+        run: |
+          python3 tools/check_review_surface.py --check
+          python3 tests/test_review_surface.py
+      - name: Summarize touched Human Review Surface
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
+          python3 tools/check_review_surface.py --diff "$BASE_SHA..$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
       - name: Check the stdlib density reference table is current
         run: python3 tools/stdlib_emit/density_points.py --check --jobs "$(nproc)"
       - name: Check PR validation routing

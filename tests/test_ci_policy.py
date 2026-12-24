@@ -2559,6 +2559,18 @@ class SilentFailureGuardTest(unittest.TestCase):
         self.assertLess(script.index("mkdir -p deps/stanc3"),
                         script.index("install -m 755 browser-compilers/stanli-compile"))
 
+    def test_static_checks_verify_and_summarize_review_surface(self):
+        steps = workflow("wheels.yml")["jobs"]["static_checks"]["steps"]
+        check_step = next(s for s in steps
+                          if s.get("name") == "Check the Human Review Surface manifest and generated files")
+        self.assertIn("check_review_surface.py --check", check_step["run"])
+        self.assertIn("test_review_surface.py", check_step["run"])
+        diff_step = next(s for s in steps
+                         if s.get("name") == "Summarize touched Human Review Surface")
+        self.assertEqual(diff_step.get("if"), "github.event_name == 'pull_request'")
+        self.assertIn("check_review_surface.py --diff", diff_step["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", diff_step["run"])
+
     def test_pages_deploy_serialized_and_guarded_on_main_head(self):
         pages = workflow("wheels.yml")["jobs"]["pages"]
         self.assertEqual(pages["concurrency"]["group"], "pages")

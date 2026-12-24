@@ -1,0 +1,138 @@
+"""Unit tests for the declarative Human Review Surface checker and generator."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "tools/check_review_surface.py"
+
+
+class ReviewSurfaceTest(unittest.TestCase):
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            capture_output=True, text=True,
+        )
+
+    def make_fixture(self, tmp: Path, entries: list[dict], files: dict[str, str],
+                     max_loc: int = 500) -> Path:
+        (tmp / "tools").mkdir(parents=True, exist_ok=True)
+        for rel, body in files.items():
+            target = tmp / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        manifest = {
+            "owner": "@example",
+            "max_full_read_loc": max_loc,
+            "categories": [
+                {"id": "referees", "title": "Referees", "elevated": True},
+                {"id": "release_and_governance", "title": "Governance", "elevated": True},
+                {"id": "api_and_boundaries", "title": "API", "elevated": False},
+            ],
+            "entries": entries,
+        }
+        (tmp / "tools/review_surface.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        return tmp
+
+    def test_repo_manifest_and_generated_files_are_in_sync(self):
+        res = self.run_cli("--check")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("review surface OK", res.stdout)
+
+    def test_write_check_and_drift_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [{"path": "a.py", "category": "api_and_boundaries",
+                  "invariant": "inv", "check": "chk"}],
+                {"a.py": "x = 1\n"},
+            )
+            self.assertEqual(self.run_cli("--root", str(root), "--write").returncode, 0)
+            self.assertEqual(self.run_cli("--root", str(root), "--check").returncode, 0)
+            (root / ".github/CODEOWNERS").write_text("drifted\n", encoding="utf-8")
+            res = self.run_cli("--root", str(root), "--check")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(".github/CODEOWNERS", res.stderr)
+
+    def test_missing_and_duplicate_paths_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [{"path": "missing.py", "category": "api_and_boundaries",
+                  "invariant": "inv", "check": "chk"}],
+                {},
+            )
+            res = self.run_cli("--root", str(root), "--check")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("does not exist", res.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            entry = {"path": "dup.py", "category": "api_and_boundaries",
+                     "invariant": "inv", "check": "chk"}
+            root = self.make_fixture(Path(td), [entry, entry], {"dup.py": "x = 1\n"})
+            res = self.run_cli("--root", str(root), "--check")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("duplicate path", res.stderr)
+
+    def test_large_file_requires_read_focus(self):
+        with tempfile.TemporaryDirectory() as td:
+            big = "line\n" * 10
+            root = self.make_fixture(
+                Path(td),
+                [{"path": "big.py", "category": "api_and_boundaries",
+                  "invariant": "inv", "check": "chk"}],
+                {"big.py": big},
+                max_loc=5,
+            )
+            res = self.run_cli("--root", str(root), "--check")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("read_focus", res.stderr)
+
+            manifest_path = root / "tools/review_surface.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["entries"][0]["read_focus"] = "main()"
+            manifest_path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(self.run_cli("--root", str(root), "--write").returncode, 0)
+            self.assertEqual(self.run_cli("--root", str(root), "--check").returncode, 0)
+            doc = (root / "docs/review-surface.md").read_text(encoding="utf-8")
+            self.assertIn(">5 *", doc)
+            self.assertIn("main()", doc)
+
+    def test_diff_elevates_referees_and_governance_and_handles_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [
+                    {"path": "api.py", "category": "api_and_boundaries",
+                     "invariant": "inv", "check": "check api"},
+                    {"path": "ref.py", "category": "referees",
+                     "invariant": "inv", "check": "check ref"},
+                    {"path": "gov.yml", "category": "release_and_governance",
+                     "invariant": "inv", "check": "check gov"},
+                ],
+                {"api.py": "x\n", "ref.py": "y\n", "gov.yml": "z\n"},
+            )
+            empty = self.run_cli("--root", str(root), "--diff-files", "unrelated.txt")
+            self.assertEqual(empty.returncode, 0, empty.stderr)
+            self.assertIn("No review-surface files touched.", empty.stdout)
+
+            res = self.run_cli("--root", str(root), "--diff-files",
+                               "api.py", "gov.yml", "ref.py")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            elev_idx = res.stdout.index("Elevated Review")
+            other_idx = res.stdout.index("Other Review-Surface Files")
+            self.assertLess(elev_idx, other_idx)
+            self.assertLess(res.stdout.index("`ref.py`"), other_idx)
+            self.assertLess(res.stdout.index("`gov.yml`"), other_idx)
+            self.assertGreater(res.stdout.index("`api.py`"), other_idx)
+
+
+if __name__ == "__main__":
+    unittest.main()
