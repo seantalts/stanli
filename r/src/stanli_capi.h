@@ -993,7 +993,10 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
  * quantities do not run and `draw_cb` receives `wa_values = null, n_wa = 0`.
  * When `log_messages` is nonzero, `"Chain [id]"` notices are emitted to the
  * message sink as in `stanli_sample_multi_metric`; pass 0 to keep stdout pure
- * CSV. */
+ * CSV. When `setup_seconds` is non-null, it receives the seconds spent inside
+ * this call before sampling transitions begin (validation, executor cloning,
+ * worker-team construction, and write_array pool allocation), preserving the
+ * CLI `prep_s` / `sample_s` timing boundary. */
 int stanli_sample_multi_stream(
     stanli_model* m, const stanli_sample_opts* opts,
     const stanli_metric_opts* metric, const stanli_adapt_opts* adapt,
@@ -1001,8 +1004,8 @@ int stanli_sample_multi_stream(
     double* stats, double* values, stanli_sample_draw_cb draw_cb,
     void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
     stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
-    stanli_sample_report* reports, int64_t* n_grad_evals, char* err,
-    size_t err_len);
+    stanli_sample_report* reports, int64_t* n_grad_evals, double* setup_seconds,
+    char* err, size_t err_len);
 
 /* Bytes in one chain's resume record for this model.
  *

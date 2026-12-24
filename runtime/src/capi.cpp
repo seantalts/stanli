@@ -2800,9 +2800,13 @@ static int sample_multi_impl(
     double* stats, double* values, stanli_sample_draw_cb draw_cb,
     void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
     stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
-    stanli_sample_report* reports, int64_t* n_grad_evals,
+    stanli_sample_report* reports, int64_t* n_grad_evals, double* setup_seconds,
     bool allow_small_delta, char* err, size_t err_len) {
   try {
+    const auto impl_start = setup_seconds != nullptr
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+    if (setup_seconds != nullptr) *setup_seconds = 0.0;
     if (interrupted != nullptr) *interrupted = 0;
     if (m == nullptr) {
       put_err(err, err_len, "null model");
@@ -3131,6 +3135,10 @@ static int sample_multi_impl(
                   wa_error, draw_user);
       };
 
+    if (setup_seconds != nullptr)
+      *setup_seconds = std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - impl_start)
+                           .count();
     const int64_t chain0_grad0 = m->ex->n_grad_evals();
     std::vector<stanli::ChainResult> res = stanli::run_nuts_chains(
         execs, cfg, req_threads, progress_observer, refresh, poll_fn, writer,
@@ -3183,10 +3191,10 @@ int stanli_sample_multi_metric(stanli_model* m, const stanli_sample_opts* opts,
                                void* poll_user, int* interrupted,
                                stanli_sample_report* reports, char* err,
                                size_t err_len) {
-  return sample_multi_impl(m, opts, metric, nullptr, refresh, values != nullptr,
-                           true, draws, stats, values, nullptr, nullptr,
-                           progress, progress_user, poll, poll_user,
-                           interrupted, reports, nullptr, false, err, err_len);
+  return sample_multi_impl(
+      m, opts, metric, nullptr, refresh, values != nullptr, true, draws, stats,
+      values, nullptr, nullptr, progress, progress_user, poll, poll_user,
+      interrupted, reports, nullptr, nullptr, false, err, err_len);
 }
 
 int stanli_sample_multi_stream(
@@ -3196,12 +3204,13 @@ int stanli_sample_multi_stream(
     double* stats, double* values, stanli_sample_draw_cb draw_cb,
     void* draw_user, stanli_sample_progress_cb progress, void* progress_user,
     stanli_sample_poll_cb poll, void* poll_user, int* interrupted,
-    stanli_sample_report* reports, int64_t* n_grad_evals, char* err,
-    size_t err_len) {
-  return sample_multi_impl(
-      m, opts, metric, adapt, refresh, compute_values != 0, log_messages != 0,
-      draws, stats, values, draw_cb, draw_user, progress, progress_user, poll,
-      poll_user, interrupted, reports, n_grad_evals, true, err, err_len);
+    stanli_sample_report* reports, int64_t* n_grad_evals, double* setup_seconds,
+    char* err, size_t err_len) {
+  return sample_multi_impl(m, opts, metric, adapt, refresh, compute_values != 0,
+                           log_messages != 0, draws, stats, values, draw_cb,
+                           draw_user, progress, progress_user, poll, poll_user,
+                           interrupted, reports, n_grad_evals, setup_seconds,
+                           true, err, err_len);
 }
 
 int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,

@@ -2476,11 +2476,14 @@ void expect_sample_options_validated() {
   stream_metric.adapted_step_size = st_eps.data();
   stream_metric.adapted_inv_metric = st_inv.data();
   int64_t grads1[2] = {0, 0}, grads2[2] = {0, 0};
-  expect_true("streaming multi_stream succeeds",
-              stanli_sample_multi_stream(
-                  model, &stream_opts, &stream_metric, &adapt, 0, 1, 0, nullptr,
-                  nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr,
-                  nullptr, nullptr, nullptr, grads1, err, sizeof err) == 0);
+  double setup_s = -1.0;
+  expect_true(
+      "streaming multi_stream succeeds",
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 1, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads1, &setup_s, err, sizeof err) == 0 &&
+          setup_s >= 0.0);
   expect_true("streaming matches multi_metric draws/stats/values/adaptation",
               cap.counts[0] == stored && cap.counts[1] == stored &&
                   !cap.saw_null_wa && cap.draws == ref_draws &&
@@ -2490,20 +2493,20 @@ void expect_sample_options_validated() {
   // Repeating the same call must report per-run grad evals, not cumulative.
   expect_true(
       "second streaming call reports per-run grad_evals",
-      stanli_sample_multi_stream(model, &stream_opts, &stream_metric, &adapt, 0,
-                                 0, 0, nullptr, nullptr, nullptr, draw_cb, &cap,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, grads2, err, sizeof err) == 0 &&
+      stanli_sample_multi_stream(
+          model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
+          nullptr, nullptr, draw_cb, &cap, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, grads2, nullptr, err, sizeof err) == 0 &&
           cap.saw_null_wa && grads2[0] == grads1[0] && grads2[1] == grads1[1]);
   // Small delta (< 0.1) is allowed by stanli_sample_multi_stream.
   stream_opts.delta = 0.05;
-  expect_true(
-      "streaming accepts delta 0.05 while sample_opts_check rejects it",
-      stanli_sample_opts_check(&stream_opts, err, sizeof err) != 0 &&
-          stanli_sample_multi_stream(
-              model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
-              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-              nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0);
+  expect_true("streaming accepts delta 0.05 while sample_opts_check rejects it",
+              stanli_sample_opts_check(&stream_opts, err, sizeof err) != 0 &&
+                  stanli_sample_multi_stream(
+                      model, &stream_opts, &stream_metric, &adapt, 0, 0, 0,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr, err, sizeof err) == 0);
   // Zero warmup with default adapt_engaged == 1 matches the CLI on the
   // streaming path while stanli_sample_check still enforces warmup >= 1.
   stream_opts.delta = 0.8;
@@ -2514,10 +2517,11 @@ void expect_sample_options_validated() {
       "streaming accepts warmup 0 with adapt_engaged while sample_check "
       "rejects it",
       stanli_sample_check(&stream_opts, &stream_metric, err, sizeof err) != 0 &&
-          stanli_sample_multi_stream(
-              model, &stream_opts, &stream_metric, &adapt, 0, 0, 0, nullptr,
-              nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-              nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0);
+          stanli_sample_multi_stream(model, &stream_opts, &stream_metric,
+                                     &adapt, 0, 0, 0, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, err, sizeof err) == 0);
   stanli_model_free(model);
 
   // Domain error in generated quantities reports wa_error and NaNs.
@@ -2549,10 +2553,10 @@ void expect_sample_options_validated() {
     rej_opts.samples = 5;
     expect_true(
         "streaming gq reject surfaces wa_error and NaNs",
-        stanli_sample_multi_stream(rej_m, &rej_opts, nullptr, nullptr, 0, 1, 0,
-                                   nullptr, nullptr, nullptr, rej_cb, &rej_cap,
-                                   nullptr, nullptr, nullptr, nullptr, nullptr,
-                                   nullptr, nullptr, err, sizeof err) == 0 &&
+        stanli_sample_multi_stream(
+            rej_m, &rej_opts, nullptr, nullptr, 0, 1, 0, nullptr, nullptr,
+            nullptr, rej_cb, &rej_cap, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, err, sizeof err) == 0 &&
             rej_cap.n_err == 5 && rej_cap.all_nan && !rej_cap.msg.empty());
     stanli_model_free(rej_m);
   }

@@ -618,7 +618,7 @@ PROTOTYPES = {
         ctypes.c_void_p, stanli_sample_progress_cb, ctypes.c_void_p,
         stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
         ctypes.POINTER(stanli_sample_report), ctypes.POINTER(ctypes.c_int64),
-        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_resume_size": (ctypes.c_size_t, [ctypes.c_void_p]),
     "stanli_sampler_column_name": (ctypes.c_char_p, [ctypes.c_int]),

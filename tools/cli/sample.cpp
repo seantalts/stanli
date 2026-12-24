@@ -403,13 +403,14 @@ int run_nuts(const Invocation& inv) {
   std::vector<int64_t> grad_evals_per_chain((size_t)n_chains);
   const int refresh = to_file ? int_arg(a, "output/refresh", 0) : 0;
 
+  double setup_s = 0.0;
   const auto prepared = inv.timings ? Clock::now() : Clock::time_point{};
   const int rc = stanli_sample_multi_stream(
       model.m, &opts, &metric, &adapt, refresh, /*compute_values=*/1,
       /*log_messages=*/0, nullptr, nullptr, nullptr, &StreamState::on_draw,
       &stream, refresh > 0 ? &print_progress : nullptr, nullptr, nullptr,
-      nullptr, nullptr, reports.data(), grad_evals_per_chain.data(), err,
-      sizeof err);
+      nullptr, nullptr, reports.data(), grad_evals_per_chain.data(),
+      inv.timings ? &setup_s : nullptr, err, sizeof err);
   const auto sampled = inv.timings ? Clock::now() : Clock::time_point{};
 
   for (size_t c = 0; c < stream.output.size(); ++c) {
@@ -465,8 +466,9 @@ int run_nuts(const Invocation& inv) {
     const auto seconds = [](auto duration) {
       return std::chrono::duration<double>(duration).count();
     };
-    const double prep_s = seconds(prepared - timing_start),
-                 sample_s = seconds(sampled - prepared),
+    const double prep_s = seconds(prepared - timing_start) + setup_s,
+                 sample_s =
+                     std::max(0.0, seconds(sampled - prepared) - setup_s),
                  output_s = seconds(written - sampled);
     if (inv.timings_json.empty()) {
       std::fprintf(stderr,
