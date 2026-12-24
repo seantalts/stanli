@@ -138,53 +138,7 @@ void chol_fwd(KernelCtx& ctx) {
                                    " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
-// Stan Math's unblocked_cholesky_lambda step for step, with its working
-// matrices in the scratch arena instead of on the heap, and with the lower
-// triangle of L_A transposed once into row-major L_rm so the inner k loop
-// reads and writes four contiguous unit-stride rows.
-void chol_bwd_unblocked(KernelCtx& ctx, int64_t n) {
-  const double* __restrict L_A = ctx.out.data;  // column-major factor
-  const double* L_adj = ctx.out_adj_vec.data;
-  ScratchMark mark(ctx_scratch(ctx));
-  // adjL and L_rm are row-major and adjA column-major.
-  double* __restrict adjL = mark.alloc<double>(static_cast<size_t>(n * n));
-  double* __restrict L_rm = mark.alloc<double>(static_cast<size_t>(n * n));
-  double* __restrict adjA = mark.alloc_zero<double>(static_cast<size_t>(n * n));
-  for (int64_t j = 0; j < n; ++j) {
-    for (int64_t i = j; i < n; ++i) {
-      adjL[i * n + j] = L_adj[j * n + i];
-      L_rm[i * n + j] = L_A[j * n + i];
-    }
-  }
-  for (int64_t i = n - 1; i >= 0; --i) {
-    double* __restrict adjL_i = adjL + i * n;
-    const double* __restrict L_i = L_rm + i * n;
-    // Diagonal step (j == i) separated so the j < i inner loop has disjoint
-    // adjL_i / adjL_j rows and auto-vectorizes cleanly.
-    const double a_ii = 0.5 * adjL_i[i] / L_i[i];
-    adjA[i * n + i] = a_ii;
-    for (int64_t k = 0; k < i; ++k) {
-      adjL_i[k] -= a_ii * L_i[k];
-      adjL_i[k] -= a_ii * L_i[k];
-    }
-    for (int64_t j = i - 1; j >= 0; --j) {
-      double* __restrict adjL_j = adjL + j * n;
-      const double* __restrict L_j = L_rm + j * n;
-      const double L_jj = L_j[j];
-      const double a_ij = adjL_i[j] / L_jj;
-      adjL_j[j] -= adjL_i[j] * L_i[j] / L_jj;
-      adjA[j * n + i] = a_ij;
-      // Independent across k; ascending unit-stride loops vectorize cleanly.
-      for (int64_t k = 0; k < j; ++k) {
-        adjL_i[k] -= a_ij * L_j[k];
-        adjL_j[k] -= a_ij * L_i[k];
-      }
-    }
-  }
-  double* adj = ctx.in_adj[0].data;
-  for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
-}
-// Unrolled / stack-backed exact mirror of chol_bwd_unblocked for n <= 4.
+// Fast scalar reverse pass for Cholesky (L = chol(A)) when n <= 2.
 void chol_bwd_small(KernelCtx& ctx, int64_t n) {
   const double* L_A = ctx.out.data;
   const double* L_adj = ctx.out_adj_vec.data;
@@ -194,53 +148,16 @@ void chol_bwd_small(KernelCtx& ctx, int64_t n) {
     adj[0] += 0.5 * L_adj[0] / L_A[0];
     return;
   }
-  if (n == 2) {
-    const double l00 = L_A[0], l10 = L_A[1], l11 = L_A[3];
-    double g00 = L_adj[0], g10 = L_adj[1], g11 = L_adj[3];
-    const double a11 = 0.5 * g11 / l11;
-    g10 -= a11 * l10;
-    g10 -= a11 * l10;
-    const double a10 = g10 / l00;
-    g00 -= g10 * l10 / l00;
-    const double a00 = 0.5 * g00 / l00;
-    adj[0] += a00;
-    adj[1] += a10;
-    adj[2] += 0.0;
-    adj[3] += a11;
-    return;
-  }
-  double adjL[16];
-  double L_rm[16];
-  double adjA[16] = {};
-  for (int64_t j = 0; j < n; ++j) {
-    for (int64_t i = j; i < n; ++i) {
-      adjL[i * n + j] = L_adj[j * n + i];
-      L_rm[i * n + j] = L_A[j * n + i];
-    }
-  }
-  for (int64_t i = n - 1; i >= 0; --i) {
-    double* adjL_i = adjL + i * n;
-    const double* L_i = L_rm + i * n;
-    const double a_ii = 0.5 * adjL_i[i] / L_i[i];
-    adjA[i * n + i] = a_ii;
-    for (int64_t k = 0; k < i; ++k) {
-      adjL_i[k] -= a_ii * L_i[k];
-      adjL_i[k] -= a_ii * L_i[k];
-    }
-    for (int64_t j = i - 1; j >= 0; --j) {
-      double* adjL_j = adjL + j * n;
-      const double* L_j = L_rm + j * n;
-      const double L_jj = L_j[j];
-      const double a_ij = adjL_i[j] / L_jj;
-      adjL_j[j] -= adjL_i[j] * L_i[j] / L_jj;
-      adjA[j * n + i] = a_ij;
-      for (int64_t k = 0; k < j; ++k) {
-        adjL_i[k] -= a_ij * L_j[k];
-        adjL_j[k] -= a_ij * L_i[k];
-      }
-    }
-  }
-  for (int64_t k = 0; k < n * n; ++k) adj[k] += adjA[k];
+  const double l00 = L_A[0], l10 = L_A[1], l11 = L_A[3];
+  double g00 = L_adj[0], g10 = L_adj[1], g11 = L_adj[3];
+  const double a11 = 0.5 * g11 / l11;
+  g10 -= 2.0 * a11 * l10;
+  const double a10 = g10 / l00;
+  g00 -= g10 * l10 / l00;
+  const double a00 = 0.5 * g00 / l00;
+  adj[0] += a00;
+  adj[1] += a10;
+  adj[3] += a11;
 }
 // Stan Math's blocked cholesky_lambda (Iain Murray, "Differentiation of
 // the Cholesky decomposition", 2016) expression for expression, on the
@@ -309,7 +226,10 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
   for (int64_t c = 0; c < n; ++c) {
     const double d = L[c + c * n];
     const double inv = 1.0 / d;
-    if (!(d > 0.0) || !std::isfinite(d) || !std::isfinite(inv) || inv == 0.0) {
+    // Allow d == +inf (where 1/d == 0 cleanly zeroes that pivot's adjoints
+    // without triggering chol_bwd_blocked's NaN in solveInPlace).
+    if (!(d > 0.0) ||
+        (std::isfinite(d) && (!std::isfinite(inv) || inv == 0.0))) {
       chol_bwd_blocked(ctx, n);
       return;
     }
@@ -319,7 +239,7 @@ void chol_bwd_murray_col(KernelCtx& ctx, int64_t n) {
     double* __restrict wc = W + c * n;
     for (int64_t r = c; r < n; ++r) {
       const double gr = gc[r];
-      nonfinite |= !std::isfinite(gr) | !std::isfinite(lc[r]);
+      nonfinite |= !std::isfinite(gr) | (r != c && !std::isfinite(lc[r]));
       wc[r] = gr;
     }
   }
@@ -398,11 +318,7 @@ void chol_bwd(KernelCtx& ctx) {
     chol_dense_bwd(ctx);
     return;
   }
-  if (n <= 4) return chol_bwd_small(ctx, n);
-  // Keep chol_bwd_unblocked for n <= 35 to preserve memcmp bitwise parity
-  // with Stan Math's unblocked_cholesky_lambda.
-  if (n <= 35) return chol_bwd_unblocked(ctx, n);
-  // Close the n = 36..63 Eigen cliff with zero-Eigen column-major Murray bwd.
+  if (n <= 2) return chol_bwd_small(ctx, n);
   chol_bwd_murray_col(ctx, n);
 }
 

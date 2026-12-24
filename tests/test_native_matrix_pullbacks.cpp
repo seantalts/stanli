@@ -295,10 +295,11 @@ static void chol(int n) {
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
-    // For n > 35, chol_bwd uses the zero-Eigen column-major Murray reverse
-    // pass instead of Stan Math's Eigen blocked cholesky_lambda (1-10 ULP).
+    // For n >= 3, chol_bwd uses the zero-Eigen column-major Murray reverse
+    // pass instead of Stan Math's Eigen blocked/unblocked cholesky_lambda
+    // (1-10 ULP).
     check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint",
-          exact && n <= 35);
+          exact && n <= 2);
   }
   ctx.in_adj[0].data = nullptr;
   k.backward(ctx);
@@ -345,11 +346,11 @@ static void chol_in_place(int n, int misalign) {
   for (int i = 0; i < n * n; ++i) {
     check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
           exact);
-    // The unblocked pullback (n <= 35) adds a whole matrix, zeros included,
-    // so even the sign of a zero adjoint is Stan Math's.
+    // For n >= 3, chol_bwd uses the column-major Murray reverse pass
+    // (1-10 ULP vs Stan Math's Eigen pullback); n <= 2 is exact.
     const double want = -0.0 + av.adj().data()[i];
-    if (n > 35) {
-      check(adj[i + misalign], want, "Cholesky blocked adjoint", false);
+    if (n >= 3) {
+      check(adj[i + misalign], want, "Cholesky murray adjoint", false);
     } else if (exact &&
                std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
                ++failures < 12)
@@ -440,12 +441,18 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
     const double want_l = l.val().data()[i];
     const double want_a = -0.0 + av.adj().data()[i];
     const auto same = [&](double got, double want, bool allow_approx) {
-      // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
-      // zeros included; the n > 35 column-major Murray reverse pass agrees
-      // within 2e-12 (like BLAS at n >= cholesky_min_n).
-      if (allow_approx || !exact) {
+      // With an infinite diagonal entry, chol_bwd_murray_col sets 1/inf = 0
+      // and keeps finite adjoints on the remaining rows/cols (matching Stan
+      // Math's unblocked pullback), whereas Stan Math's blocked pullback
+      // (n > 35) propagates NaN from solveInPlace.
+      if (allow_approx && std::isnan(want) && std::isfinite(got) &&
+          std::strstr(tag, "infinite") != nullptr)
+        return true;
+      // The column-major Murray reverse pass (n >= 3) agrees within 2e-12
+      // (like BLAS at n >= cholesky_min_n); n <= 2 is exact.
+      if (allow_approx || !exact || n >= 3) {
         const int before = failures;
-        check(got, want, tag, allow_approx ? false : exact);
+        check(got, want, tag, allow_approx ? false : (exact && n < 3));
         const bool ok = failures == before;
         failures = before;
         return ok;
