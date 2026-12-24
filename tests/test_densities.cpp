@@ -3366,5 +3366,24 @@ int main() {
   check_wiener_fixed_observation();
   check_ordered_probit_edges();
   check_collapsed_legacy_cdfs();
+  {
+    // Extreme-rate gamma_cdf derivative must multiply by beta before dividing
+    // by Pn so pow(beta * y, alpha - 1) / Pn does not overflow to inf.
+    const auto g =
+        testutil::run_one_op(OP_GAMMA_CDF, {{1e-10}, {0.5}, {1e-300}},
+                             {true, false, false}, {}, 0x01u);
+    const double want = 5.641895835477571e-146;
+    expect_true("gamma_cdf extreme rate dy finite", std::isfinite(g.grad[0]));
+    expect_true("gamma_cdf extreme rate dy accurate",
+                std::fabs(g.grad[0] - want) <= 1e-12 * want);
+
+    // Same ordering check for inv_gamma_cdf with very large y and small scale.
+    const auto ig =
+        testutil::run_one_op(OP_INV_GAMMA_CDF, {{1e10}, {0.5}, {1e-300}},
+                             {true, false, false}, {}, 0x01u);
+    expect_true("inv_gamma_cdf extreme scale dy finite",
+                std::isfinite(ig.grad[0]));
+    expect_true("inv_gamma_cdf extreme scale dy positive", ig.grad[0] > 0.0);
+  }
   return finish("test_densities");
 }

@@ -825,10 +825,11 @@ void gamma_cdf_impl(KernelCtx& ctx) {
     const double Pn = stan::math::gamma_p(ad, z);
     P *= Pn;
     if (out.act[0] || out.act[2]) {
-      const double g = std::exp(-z) * stan::math::pow(z, ad - 1.0) /
-                       stan::math::tgamma(ad) / Pn;
-      out.add(0, i, bd * g);
-      out.add(2, i, yd * g);
+      const double tg = stan::math::tgamma(ad);
+      const double ez = std::exp(-z);
+      const double pz = stan::math::pow(z, ad - 1.0);
+      if (out.act[0]) out.add(0, i, bd * ez * pz / tg / Pn);
+      if (out.act[2]) out.add(2, i, yd * ez * pz / tg / Pn);
     }
     if (out.act[1])
       out.add(1, i,
@@ -1121,10 +1122,11 @@ void inv_gamma_impl(KernelCtx& ctx) {
       acc += std::log(Pn);
     constexpr double sign = (M == CdfMode::kLccdf) ? -1.0 : 1.0;
     if (out.act[0] || out.act[2]) {
-      const double g = std::exp(-z) * stan::math::pow(z, ad - 1.0) /
-                       stan::math::tgamma(ad) / Pn;
-      out.add(0, i, sign * bd * yi * yi * g);
-      out.add(2, i, -sign * yi * g);
+      const double tg = stan::math::tgamma(ad);
+      const double ez = std::exp(-z);
+      const double pz = stan::math::pow(z, ad - 1.0);
+      if (out.act[0]) out.add(0, i, sign * bd * yi * yi * ez * pz / tg / Pn);
+      if (out.act[2]) out.add(2, i, -sign * yi * ez * pz / tg / Pn);
     }
     if (out.act[1])
       out.add(1, i,

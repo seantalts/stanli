@@ -1374,7 +1374,8 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
                                       y_vec, N_instances);
   const CMapM x_val(ctx.in[0].data, rows, cols);
   const CMapV alpha_val(ctx.in[1].data, ctx.in[1].len);
-  const int64_t beta_rows = cols > 0 ? ctx.in[2].len / classes : 0;
+  const int64_t beta_rows =
+      classes > 0 ? (ctx.in[2].len / classes) : (ctx.in[2].len == 0 ? cols : 0);
   const CMapM beta_val(ctx.in[2].data, beta_rows, classes);
   stan::math::check_consistent_size(fn, "Intercept vector", alpha_val, classes);
   stan::math::check_size_match(fn, "x.cols()", cols, "beta.rows()",
