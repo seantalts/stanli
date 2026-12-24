@@ -1914,6 +1914,13 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
       plain_shape && (op.law & kForBlock) &&
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
   if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
+  if (block_ok && (op.law & kForChunkReduce)) {
+    // Preserve 64-lane chunk-reduce semantics: fall back to the interpreter
+    // rather than lowering sequentially when block lowering is disabled or
+    // declined.
+    err_ = "kForChunkReduce requires block lowering";
+    return true;
+  }
   // lo, hi -> trip = max(0, hi - lo + 1), as the VM's ForFwdInit computes them.
   const Value lo = b().f64_to_i64(get(in(op, 0)));
   const Value hi = b().f64_to_i64(get(in(op, 1)));

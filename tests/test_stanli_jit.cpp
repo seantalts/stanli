@@ -10,6 +10,7 @@
 
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 
@@ -856,7 +857,9 @@ void test_compensated_ad_variants() {
 }
 
 // Block-eligible kForChunkReduce loop: tests 64-lane chunking + tail and
-// mid-chunk Reject prefix replay on both interpreter and JIT.
+// mid-chunk Reject prefix replay on both interpreter and JIT (plus verifying
+// that STANLI_CPP_JIT_NO_BLOCK does not silently fall back to sequential
+// accumulation).
 void test_block_chunk_reduce() {
   auto make_chunk_model = [&](bool reject_mid_chunk) {
     auto M = std::make_unique<Model>();
@@ -882,11 +885,11 @@ void test_block_chunk_reduce() {
                });
     const OpId for_oi = M->m.region(M->m.functions[M->lp].body).ops.back();
     M->m.or_op_law(for_oi, kForBlock | kForChunkReduce);
-    M->ad = build_reverse_ad(M->m, M->lp);
-    lower_to_core(M->m);
-    for (OpId oi : M->m.region(M->m.functions[M->ad.fwd_fn].body).ops)
-      if (M->m.op(oi).kind == OpKind::For)
-        M->m.or_op_law(oi, kForBlock | kForChunkReduce);
+    layout_values(M->m);
+    expect_true("block chunk_reduce is block-planner eligible",
+                plan_block_loop(M->m, M->m.functions[M->lp],
+                                M->m.op(for_oi).first_region, nullptr));
+    M->ad.fwd_fn = M->lp;
     return M;
   };
 
@@ -901,11 +904,72 @@ void test_block_chunk_reduce() {
   x[66] = -1e16;
   for (int i = 128; i < 150; ++i) x[(size_t)i] = 0.25;
 
+  auto run_lp = [&](const Model& M, const std::shared_ptr<const JitRunner>& jit,
+                    std::string* err, double* out_lp) {
+    SiteStorage storage(M.m);
+    EvalState eval;
+    IrFrame f;
+    std::vector<double> vals((size_t)M.m.n_vals, 0.0);
+    prefill_frame(M.m, vals);
+    f.vals = vals.data();
+    f.n_vals = M.m.n_vals;
+    storage.bind(M.m, f, eval);
+    JitRunner::bind_sites(M.m, f);
+    const ValueId p = M.m.functions[M.lp].params[0];
+    const int64_t off = M.m.val_offset[p.v];
+    for (size_t k = 0; k < x.size(); ++k) vals[(size_t)off + k] = x[k];
+    const int rc = jit ? jit->run(M.m, M.lp, f) : interpret(M.m, M.lp, f);
+    *out_lp = f.lp;
+    if (rc != 0) {
+      if (f.exception) {
+        try {
+          std::rethrow_exception(f.exception);
+        } catch (const std::exception& e) {
+          *err = e.what();
+        }
+      } else {
+        *err = "non-zero rc without exception";
+      }
+    }
+    return rc;
+  };
+
   auto M_ok = make_chunk_model(false);
-  same_on_jit("block chunk_reduce normal", *M_ok, x);
+  const auto code_ok = compile(*M_ok, "block chunk_reduce normal");
+  expect_true("block chunk_reduce normal compiles: " + code_ok->fallback(),
+              code_ok->compiled());
+  if (code_ok->compiled()) {
+    expect_true("block chunk_reduce normal runs native",
+                code_ok->runs_native(M_ok->lp));
+    std::string ierr, jerr;
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_lp(*M_ok, nullptr, &ierr, &ilp);
+    const int jrc = run_lp(*M_ok, code_ok, &jerr, &jlp);
+    expect_true("block chunk_reduce normal rc == 0", irc == 0 && jrc == 0);
+    expect_true("block chunk_reduce normal lp == 12.75",
+                same_value(ilp, 12.75));
+    expect_true("block chunk_reduce normal interp == jit",
+                same_value(ilp, jlp));
+  }
 
   auto M_err = make_chunk_model(true);
-  same_throw_on_jit("block chunk_reduce mid-chunk reject", *M_err, x, true);
+  const auto code_err = compile(*M_err, "block chunk_reduce mid-chunk reject");
+  expect_true(
+      "block chunk_reduce mid-chunk reject compiles: " + code_err->fallback(),
+      code_err->compiled());
+  if (code_err->compiled()) {
+    expect_true("block chunk_reduce mid-chunk reject runs native",
+                code_err->runs_native(M_err->lp));
+    std::string ierr, jerr;
+    double ilp = 0.0, jlp = 0.0;
+    const int irc = run_lp(*M_err, nullptr, &ierr, &ilp);
+    const int jrc = run_lp(*M_err, code_err, &jerr, &jlp);
+    expect_true("block chunk_reduce mid-chunk reject both throw",
+                irc != 0 && jrc != 0);
+    expect_true("block chunk_reduce mid-chunk reject same error", ierr == jerr);
+    expect_true("block chunk_reduce mid-chunk reject same lp",
+                same_value(ilp, jlp));
+  }
 }
 
 // While loop carrying two wide (L = 40 > 16) vectors swapped each trip,

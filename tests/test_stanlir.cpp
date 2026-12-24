@@ -11260,10 +11260,9 @@ void test_vm_frame_and_chunk_edges() {
     expect_eq(tag + " lp", f.lp, cond_v != 0.0 ? 3.0 : 1.5);
   }
 
-  // 3. A chunk-reduce loop whose kernel runs the same function again on the
-  // same runner, so a chunk loop starts while another one's capture is
-  // active. The nested run succeeds; then its kernel throws, which fails
-  // the outer run; then the runner runs (nested and not) as before.
+  // 3. A loop whose kernel runs the same function again on the same runner.
+  // The nested run succeeds; then its kernel throws, which fails the outer
+  // run; then the runner runs (nested and not) as before.
   {
     constexpr int N = 64;
     Module cm;
@@ -11271,8 +11270,6 @@ void test_vm_frame_and_chunk_edges() {
     const uint32_t site = b.add_site(site_of(nested_chunk_forward, nullptr, 1));
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     const ValueId a = b.param(Type::vec(N));
-    // A top-level target_add outside the chunk loop ensures a nested
-    // evaluation on the same runner does not inherit the outer chunk's capture.
     b.target_add(b.constant(10.0));
     b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
                [&](ValueId iv, const std::vector<ValueId>&) {
@@ -11280,8 +11277,6 @@ void test_vm_frame_and_chunk_edges() {
                  b.target_add(b.call_kernel(site, {xi}, {Type::scalar()})[0]);
                  return std::vector<ValueId>{};
                });
-    const OpId fi = cm.region(cm.functions[fn].body).ops.back();
-    cm.set_op_law(fi, cm.op(fi).law | kForBlock | kForChunkReduce);
     layout_values(cm);
     AdResult cad;
     cad.fwd_fn = fn;

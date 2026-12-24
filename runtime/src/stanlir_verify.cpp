@@ -3,6 +3,7 @@
 
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanlir_block_plan.hpp>
 
 #include <cctype>
 #include <cstdlib>
@@ -754,14 +755,21 @@ struct Verifier {
             return fail("For body region must end with Yield", fn_id, r0, oi);
           }
           const Op y = m.op(body.ops.back());
-          if ((op.law & kForChunkReduce) != 0 &&
-              ((op.law & kForBlock) == 0 || (op.law & kForReverse) != 0 ||
-               (op.law & kLoopPushTrip) != 0 || op.n_out != 0)) {
-            pop_scope();
-            return fail(
-                "kForChunkReduce requires forward kForBlock For without "
-                "kLoopPushTrip or carried outputs",
-                fn_id, r, oi);
+          if ((op.law & kForChunkReduce) != 0) {
+            if ((op.law & kForBlock) == 0 || (op.law & kForReverse) != 0 ||
+                (op.law & kLoopPushTrip) != 0 || op.n_out != 0) {
+              pop_scope();
+              return fail(
+                  "kForChunkReduce requires forward kForBlock For without "
+                  "kLoopPushTrip or carried outputs",
+                  fn_id, r, oi);
+            }
+            if (!plan_block_loop(m, f, r0.v, nullptr)) {
+              pop_scope();
+              return fail(
+                  "kForChunkReduce requires a block-planner-eligible For body",
+                  fn_id, r, oi);
+            }
           }
           if ((op.law & kForRowPanel) != 0 &&
               ((op.law & (kForReverse | kLoopPushTrip | kForBlock |
