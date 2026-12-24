@@ -119,6 +119,11 @@ double wiener_run_fallback(KernelCtx& ctx, unsigned active, WienerPass pass) {
     if (std::isnan(g[4]) && std::isfinite(arg[0]) && std::isfinite(arg[1]) &&
         std::isfinite(arg[2]) && std::isfinite(arg[3]) && std::isfinite(arg[4]))
       g[4] = arg[1] * (1.0 - arg[3]) - arg[4] * (arg[0] - arg[2]);
+    // At beta = 1 the log-density diverges as log(1 - beta), so d/d(beta) is
+    // -inf (matching Stan Math's var tape) rather than NaN.
+    if (std::isnan(g[3]) && arg[3] == 1.0 && std::isfinite(arg[0]) &&
+        std::isfinite(arg[1]) && std::isfinite(arg[2]) && std::isfinite(arg[4]))
+      g[3] = -std::numeric_limits<double>::infinity();
     for (int k = 0; k < 5; ++k)
       base[k][ctx.in[k].len == 1 ? 0 : i] += seed * g[k];
   }

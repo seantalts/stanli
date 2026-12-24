@@ -284,6 +284,19 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
   const int64_t lx = ctx.in[0].len, lm = ctx.in[1].len, lk = ctx.in[2].len;
   if (lx == 0 || lm == 0 || lk == 0) return adj;
   const int64_t N = std::max(lx, std::max(lm, lk));
+  if (!std::isfinite(seed)) {
+    // Match Stan Math's seeded var tape, where dead/zero terms inside
+    // von_mises_cdf_centered turn 0 * inf into NaN for non-boundary lanes.
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    for (int64_t n = 0; n < N; ++n) {
+      const double x_n = tcdf_val(ctx, 0, n);
+      if (x_n == -pi || x_n == pi) continue;
+      tcdf_at(adj.data[0], adj.len[0], n) = qnan;
+      tcdf_at(adj.data[1], adj.len[1], n) = qnan;
+      tcdf_at(adj.data[2], adj.len[2], n) = qnan;
+    }
+    return adj;
+  }
   if constexpr (Kind == VmKind::Cdf) {
     VmElementGrad* el = arena->alloc<VmElementGrad>(static_cast<size_t>(N));
     double* prefix = arena->alloc<double>(static_cast<size_t>(N));
