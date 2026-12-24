@@ -7095,10 +7095,9 @@ Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
     out.kind = ViewKind::Vector;
     out.len = a.rows;
     if (a.known) {
-      const Eigen::VectorXd d = stdlib_ldlt_d(
-          Eigen::Map<const Eigen::MatrixXd>(a.kv.data(), a.rows, a.cols));
+      out.kv.resize(static_cast<size_t>(a.rows));
+      stdlib_ldlt_d(a.kv.data(), a.rows, out.kv.data());
       out.known = true;
-      out.kv.assign(d.data(), d.data() + d.size());
       return out;
     }
     // A check reads it: no derivative.

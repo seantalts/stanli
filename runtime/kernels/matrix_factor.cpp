@@ -472,8 +472,7 @@ void log_det_bwd(KernelCtx& ctx) {
 // in = {a}, idata = {rows}. A runtime/stdlib check reads it: values only.
 void ldlt_d_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  Eigen::Map<VecD>(ctx.out.data, n) =
-      stdlib_ldlt_d(CMapM(ctx.in[0].data, n, n));
+  stdlib_ldlt_d(ctx.in[0].data, n, ctx.out.data);
 }
 
 }  // namespace

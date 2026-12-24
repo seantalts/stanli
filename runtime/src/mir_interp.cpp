@@ -1247,11 +1247,11 @@ MirInterp::Value MirInterp::stdlib_intrinsic_eval(const mir::Expr& e) {
     if (a.dims.size() != 2 || a.dims[0] != a.dims[1])
       fail("ldlt_d of a matrix that is not square", e.raw);
     const int64_t n = a.dims[0];
-    Eigen::MatrixXd m(n, n);
-    for (int64_t k = 0; k < n * n; ++k) m.data()[k] = val(a.r.at(k));
-    const Eigen::VectorXd d = stdlib_ldlt_d(m);
+    std::vector<double> m(static_cast<size_t>(n * n));
+    for (int64_t k = 0; k < n * n; ++k) m[static_cast<size_t>(k)] = val(a.r.at(k));
     r.dims = {n};
-    for (int64_t k = 0; k < n; ++k) r.r.push_back(double(d[k]));
+    r.r.resize(static_cast<size_t>(n));
+    stdlib_ldlt_d(m.data(), n, r.r.data());
     return r;
   }
   fail("stdlib intrinsic " + e.name, e.raw);
