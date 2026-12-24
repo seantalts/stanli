@@ -239,6 +239,7 @@ struct FuzzConfig {
   bool enable_jit = true;
   bool jit_only = false;
   std::string corpus_dir;
+  std::string corpus_manifest;
   int mutations = 2;
   int corpus_limit = 0;
 };
@@ -1473,10 +1474,30 @@ std::string format_vec(const std::vector<double>& v) {
   return s;
 }
 
+bool is_allowed_exception(ThrowKind k, const std::string& err,
+                          bool allow_invalid_arg, bool allow_eval_error) {
+  if (k == ThrowKind::InvalidArg) return allow_invalid_arg;
+  if (k == ThrowKind::Internal) {
+    return allow_eval_error &&
+           err.find("evaluation_error") != std::string::npos;
+  }
+  return false;
+}
+
 bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
-                         const std::string& label, std::string& reason) {
-  if (interp.throw_kind == ThrowKind::Internal ||
-      jit.throw_kind == ThrowKind::Internal) {
+                         const std::string& label, std::string& reason,
+                         bool allow_invalid_arg = false,
+                         bool allow_eval_error = false) {
+  if ((interp.throw_kind != ThrowKind::None &&
+       interp.throw_kind != ThrowKind::Domain &&
+       interp.throw_kind != ThrowKind::OutOfRange &&
+       !is_allowed_exception(interp.throw_kind, interp.error, allow_invalid_arg,
+                             allow_eval_error)) ||
+      (jit.throw_kind != ThrowKind::None &&
+       jit.throw_kind != ThrowKind::Domain &&
+       jit.throw_kind != ThrowKind::OutOfRange &&
+       !is_allowed_exception(jit.throw_kind, jit.error, allow_invalid_arg,
+                             allow_eval_error))) {
     reason = label + ": unexpected internal exception (interp=" +
              (interp.threw ? interp.error : "ok") +
              ", jit=" + (jit.threw ? jit.error : "ok") + ")";
@@ -1520,14 +1541,8 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
                         std::string& reason, bool allow_invalid_arg = false,
                         bool allow_eval_error = false) {
   auto is_unexpected = [&](ThrowKind k, const std::string& err) {
-    if (k == ThrowKind::InvalidArg) return !allow_invalid_arg;
-    if (k == ThrowKind::Internal) {
-      if (allow_eval_error &&
-          err.find("evaluation_error") != std::string::npos) {
-        return false;
-      }
-      return true;
-    }
+    if (k == ThrowKind::InvalidArg || k == ThrowKind::Internal)
+      return !is_allowed_exception(k, err, allow_invalid_arg, allow_eval_error);
     return false;
   };
   if (is_unexpected(unopt.throw_kind, unopt.error) ||
@@ -2085,36 +2100,136 @@ std::string read_text_file(const std::filesystem::path& path) {
 
 int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
   namespace fs = std::filesystem;
-  const fs::path root(cfg.corpus_dir);
-  if (!fs::exists(root) || !fs::is_directory(root)) {
-    std::fprintf(stderr, "corpus dir does not exist: %s\n",
-                 cfg.corpus_dir.c_str());
+  const auto t0 = std::chrono::steady_clock::now();
+  struct CorpusEntry {
+    std::string name;
+    fs::path mir_path;
+    fs::path data_path;
+    double opt_rtol = 1e-8;
+  };
+  std::vector<CorpusEntry> entries;
+  const std::string corpus_label =
+      !cfg.corpus_manifest.empty() ? cfg.corpus_manifest : cfg.corpus_dir;
+
+  if (!cfg.corpus_manifest.empty()) {
+    std::ifstream in(cfg.corpus_manifest);
+    if (!in) {
+      std::fprintf(stderr, "corpus manifest cannot be opened: %s\n",
+                   cfg.corpus_manifest.c_str());
+      return 2;
+    }
+    std::string line;
+    size_t line_no = 0;
+    while (std::getline(in, line)) {
+      ++line_no;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#') continue;
+      const size_t t1 = line.find('\t');
+      const size_t t2 = (t1 == std::string::npos) ? std::string::npos
+                                                  : line.find('\t', t1 + 1);
+      const size_t t3 = (t2 == std::string::npos) ? std::string::npos
+                                                  : line.find('\t', t2 + 1);
+      if (t1 == std::string::npos || t2 == std::string::npos ||
+          (t3 != std::string::npos &&
+           line.find('\t', t3 + 1) != std::string::npos)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest line %zu (expected "
+                     "name\\tmir_path\\tdata_path[\\topt_rel_tol]): %s\n",
+                     line_no, cfg.corpus_manifest.c_str());
+        return 2;
+      }
+      CorpusEntry ce;
+      ce.name = line.substr(0, t1);
+      ce.mir_path = line.substr(t1 + 1, t2 - t1 - 1);
+      const std::string dp = (t3 == std::string::npos)
+                                 ? line.substr(t2 + 1)
+                                 : line.substr(t2 + 1, t3 - t2 - 1);
+      if (!dp.empty()) ce.data_path = dp;
+      if (t3 != std::string::npos) {
+        const std::string tol_s = line.substr(t3 + 1);
+        if (!tol_s.empty()) {
+          errno = 0;
+          char* end = nullptr;
+          const double tol = std::strtod(tol_s.c_str(), &end);
+          if (errno != 0 || end == tol_s.c_str() || *end != '\0' ||
+              !std::isfinite(tol) || tol <= 0.0 || tol >= 1.0) {
+            std::fprintf(
+                stderr,
+                "invalid corpus manifest opt_rel_tol at line %zu: '%s'\n",
+                line_no, tol_s.c_str());
+            return 2;
+          }
+          ce.opt_rtol = tol;
+        }
+      }
+      if (ce.name.empty() || ce.mir_path.empty() ||
+          !fs::is_regular_file(ce.mir_path)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest entry at line %zu "
+                     "(missing mir file '%s')\n",
+                     line_no, ce.mir_path.string().c_str());
+        return 2;
+      }
+      if (!ce.data_path.empty() && !fs::is_regular_file(ce.data_path)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest entry at line %zu "
+                     "(missing data file '%s')\n",
+                     line_no, ce.data_path.string().c_str());
+        return 2;
+      }
+      entries.push_back(std::move(ce));
+    }
+  } else {
+    const fs::path root(cfg.corpus_dir);
+    if (!fs::exists(root) || !fs::is_directory(root)) {
+      std::fprintf(stderr, "corpus dir does not exist: %s\n",
+                   cfg.corpus_dir.c_str());
+      return 2;
+    }
+    std::vector<fs::path> mir_files;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".mir")
+        mir_files.push_back(entry.path());
+    }
+    std::sort(mir_files.begin(), mir_files.end());
+    entries.reserve(mir_files.size());
+    for (auto& p : mir_files) {
+      std::string name = p.stem().string();
+      fs::path dp = p.parent_path() / (name + ".json");
+      entries.push_back({std::move(name), std::move(p), std::move(dp)});
+    }
+  }
+  if (cfg.corpus_limit > 0 &&
+      static_cast<int>(entries.size()) > cfg.corpus_limit) {
+    entries.resize(static_cast<size_t>(cfg.corpus_limit));
+  }
+
+  const bool use_jit = cfg.enable_jit && jit_available();
+  if (cfg.jit_only && !use_jit) {
+    std::fprintf(stderr, "--jit-only requires active JIT\n");
     return 2;
   }
-  std::vector<fs::path> mir_files;
-  for (const auto& entry : fs::recursive_directory_iterator(root)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".mir")
-      mir_files.push_back(entry.path());
-  }
-  std::sort(mir_files.begin(), mir_files.end());
-  if (cfg.corpus_limit > 0 &&
-      static_cast<int>(mir_files.size()) > cfg.corpus_limit) {
-    mir_files.resize(static_cast<size_t>(cfg.corpus_limit));
-  }
+  const bool run_interp = !cfg.jit_only;
+  const char* mode_name =
+      cfg.jit_only ? "jit-only" : (use_jit ? "4way" : "interp-only");
 
   int models_tested = 0;
   int models_skipped = 0;
   int mutations_run = 0;
-  for (size_t mi = 0; mi < mir_files.size(); ++mi) {
-    const fs::path& mir_path = mir_files[mi];
-    const std::string model_name = mir_path.stem().string();
-    const fs::path data_path = mir_path.parent_path() / (model_name + ".json");
+  int64_t interp_runs = 0;
+  for (size_t mi = 0; mi < entries.size(); ++mi) {
+    const fs::path& mir_path = entries[mi].mir_path;
+    const std::string& model_name = entries[mi].name;
+    const fs::path& data_path = entries[mi].data_path;
+    const double opt_rtol = entries[mi].opt_rtol;
     const std::string mir_text = read_text_file(mir_path);
     DataMap dm;
-    if (fs::exists(data_path)) {
+    if (!data_path.empty() && fs::exists(data_path)) {
       try {
         dm = DataMap::from_json_file(data_path.string());
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        std::printf("EXCLUDED [model=%s reason=bad_data_json] %s\n",
+                    model_name.c_str(), e.what());
         ++models_skipped;
         continue;
       }
@@ -2193,7 +2308,8 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
             "wapar_both_error",         "wapar_lp_error",
         };
         const bool is_missing_data =
-            !fs::exists(data_path) && u_err.find("missing data for ") == 0;
+            (data_path.empty() || !fs::exists(data_path)) &&
+            u_err.find("missing data for ") == 0;
         bool is_known_excl = false;
         for (const char* name : kKnownCorpusExclusions) {
           if (model_name == name) {
@@ -2226,6 +2342,8 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
                              o_cm.program.program->ad.fwd_fn != kNone);
       if (!u_has_ad || !o_has_ad) {
         if (ki == 0 && !u_has_ad && !o_has_ad) {
+          std::printf("EXCLUDED [model=%s reason=no_ad_program]\n",
+                      model_name.c_str());
           break;
         }
         ++failures;
@@ -2237,21 +2355,29 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
         if (ki == 0) break;
         continue;
       }
-      if (!jit_available()) {
-        std::fprintf(stderr, "--corpus-dir --jit-only requires active JIT\n");
-        return 2;
-      }
 
       any_ok = true;
       ++mutations_run;
       ++stats.cases_run;
 
-      auto attach_jit =
-          [&](const std::shared_ptr<const StanLirProgram>& prog,
-              const char* tag, std::unique_ptr<InterpRunner>& runner,
-              std::shared_ptr<const JitRunner>& code, bool& joint) -> bool {
+      const auto& u_prog = u_cm.program.program;
+      const auto& o_prog = o_cm.program.program;
+      const bool u_joint = (u_prog->ad.fwdbwd_fn != kNone);
+      const bool o_joint = (o_prog->ad.fwdbwd_fn != kNone);
+
+      std::unique_ptr<InterpRunner> u_interp, o_interp;
+      if (run_interp) {
+        u_interp = std::make_unique<InterpRunner>(*u_prog->module, u_prog->ad,
+                                                  u_prog->plain_fn);
+        o_interp = std::make_unique<InterpRunner>(*o_prog->module, o_prog->ad,
+                                                  o_prog->plain_fn);
+      }
+
+      auto attach_jit = [&](const std::shared_ptr<const StanLirProgram>& prog,
+                            const char* tag, bool joint,
+                            std::unique_ptr<InterpRunner>& runner,
+                            std::shared_ptr<const JitRunner>& code) -> bool {
         if (!prog || !prog->module) return false;
-        joint = (prog->ad.fwdbwd_fn != kNone);
         runner = std::make_unique<InterpRunner>(*prog->module, prog->ad,
                                                 prog->plain_fn);
         JitPolicy pol;
@@ -2273,19 +2399,18 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
         return true;
       };
 
-      std::unique_ptr<InterpRunner> u_run, o_run;
+      std::unique_ptr<InterpRunner> u_jit, o_jit;
       std::shared_ptr<const JitRunner> u_code, o_code;
-      bool u_joint = false, o_joint = false;
-      if (!attach_jit(u_cm.program.program, "corpus_unopt", u_run, u_code,
-                      u_joint) ||
-          !attach_jit(o_cm.program.program, "corpus_opt", o_run, o_code,
-                      o_joint)) {
-        ++failures;
-        ++stats.cases_failed;
-        std::printf("FAIL [model=%s seed=%" PRIu64
-                    " mutation=%s] JIT compile failed\n",
-                    model_name.c_str(), mut_seed, mutation_name(mut));
-        continue;
+      if (use_jit) {
+        if (!attach_jit(u_prog, "corpus_unopt", u_joint, u_jit, u_code) ||
+            !attach_jit(o_prog, "corpus_opt", o_joint, o_jit, o_code)) {
+          ++failures;
+          ++stats.cases_failed;
+          std::printf("FAIL [model=%s seed=%" PRIu64
+                      " mutation=%s] JIT compile failed\n",
+                      model_name.c_str(), mut_seed, mutation_name(mut));
+          continue;
+        }
       }
 
       const size_t P =
@@ -2311,34 +2436,75 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
 
       for (const EvalPoint& pt : pts) {
         ++stats.total_evals;
-        const int64_t uj0 = u_code->jit_runs(), ui0 = u_code->interp_runs();
-        const int64_t oj0 = o_code->jit_runs(), oi0 = o_code->interp_runs();
-        const EvalOutcome u_out = run_eval(*u_run, u_joint, pt.x, false);
-        const EvalOutcome o_out = run_eval(*o_run, o_joint, pt.x, false);
-        stats.jit_native_runs +=
-            (u_code->jit_runs() - uj0) + (o_code->jit_runs() - oj0);
-        if (u_code->jit_runs() == uj0 || u_code->interp_runs() > ui0 ||
-            o_code->jit_runs() == oj0 || o_code->interp_runs() > oi0) {
-          ++failures;
-          ++stats.cases_failed;
-          std::printf("FAIL [model=%s seed=%" PRIu64
-                      " mutation=%s point=%s] non-native JIT execution\n",
-                      model_name.c_str(), mut_seed, mutation_name(mut),
-                      pt.label.c_str());
-          break;
-        }
+        const bool is_nan_pt = (pt.label == "inject_nan");
         std::string reason;
-        if (!check_unopt_vs_opt(
-                u_out, o_out, 1e-8, pt.label + " (corpus-jit)", reason,
-                /*allow_invalid_arg=*/true,
-                /*allow_eval_error=*/pt.label == "inject_nan")) {
-          ++failures;
-          ++stats.cases_failed;
-          std::printf("FAIL [model=%s seed=%" PRIu64
-                      " mutation=%s point=%s] %s\n",
-                      model_name.c_str(), mut_seed, mutation_name(mut),
-                      pt.label.c_str(), reason.c_str());
-          break;
+
+        EvalOutcome u_interp_out, o_interp_out;
+        if (run_interp) {
+          u_interp_out = run_eval(*u_interp, u_joint, pt.x, true);
+          o_interp_out = run_eval(*o_interp, o_joint, pt.x, true);
+          interp_runs += 2;
+          if (!check_unopt_vs_opt(u_interp_out, o_interp_out, opt_rtol,
+                                  pt.label + " (corpus-interp)", reason,
+                                  /*allow_invalid_arg=*/true,
+                                  /*allow_eval_error=*/is_nan_pt)) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] %s\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str(), reason.c_str());
+            break;
+          }
+        }
+
+        if (use_jit) {
+          const int64_t uj0 = u_code->jit_runs(), ui0 = u_code->interp_runs();
+          const int64_t oj0 = o_code->jit_runs(), oi0 = o_code->interp_runs();
+          const EvalOutcome u_jit_out = run_eval(*u_jit, u_joint, pt.x, false);
+          const EvalOutcome o_jit_out = run_eval(*o_jit, o_joint, pt.x, false);
+          stats.jit_native_runs +=
+              (u_code->jit_runs() - uj0) + (o_code->jit_runs() - oj0);
+          if (u_code->jit_runs() == uj0 || u_code->interp_runs() > ui0 ||
+              o_code->jit_runs() == oj0 || o_code->interp_runs() > oi0) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] non-native JIT execution\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str());
+            break;
+          }
+          if (run_interp) {
+            if (!check_interp_vs_jit(o_interp_out, o_jit_out,
+                                     pt.label + " (corpus-opt)", reason,
+                                     /*allow_invalid_arg=*/true,
+                                     /*allow_eval_error=*/is_nan_pt) ||
+                !check_interp_vs_jit(u_interp_out, u_jit_out,
+                                     pt.label + " (corpus-unopt)", reason,
+                                     /*allow_invalid_arg=*/true,
+                                     /*allow_eval_error=*/is_nan_pt)) {
+              ++failures;
+              ++stats.cases_failed;
+              std::printf("FAIL [model=%s seed=%" PRIu64
+                          " mutation=%s point=%s] %s\n",
+                          model_name.c_str(), mut_seed, mutation_name(mut),
+                          pt.label.c_str(), reason.c_str());
+              break;
+            }
+          }
+          if (!check_unopt_vs_opt(u_jit_out, o_jit_out, opt_rtol,
+                                  pt.label + " (corpus-jit)", reason,
+                                  /*allow_invalid_arg=*/true,
+                                  /*allow_eval_error=*/is_nan_pt)) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] %s\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str(), reason.c_str());
+            break;
+          }
         }
       }
     }
@@ -2348,17 +2514,20 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
       ++models_skipped;
   }
 
-  std::printf("test_stanlir_fuzzer (corpus): dir=%s seed=%" PRIu64
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+  std::printf("test_stanlir_fuzzer (corpus): src=%s mode=%s seed=%" PRIu64
               " models=%d skipped=%d runs=%d failed=%d evals=%" PRId64
-              " jit_runs=%" PRId64 "\n",
-              cfg.corpus_dir.c_str(), cfg.seed, models_tested, models_skipped,
-              mutations_run, stats.cases_failed, stats.total_evals,
-              stats.jit_native_runs);
+              " jit_runs=%" PRId64 " interp_runs=%" PRId64 " elapsed=%.2fs\n",
+              corpus_label.c_str(), mode_name, cfg.seed, models_tested,
+              models_skipped, mutations_run, stats.cases_failed,
+              stats.total_evals, stats.jit_native_runs, interp_runs, elapsed);
   if (models_tested == 0) {
     ++failures;
     ++stats.cases_failed;
-    std::printf("FAIL corpus-dir=%s executed 0 models (skipped=%d)\n",
-                cfg.corpus_dir.c_str(), models_skipped);
+    std::printf("FAIL corpus=%s executed 0 models (skipped=%d)\n",
+                corpus_label.c_str(), models_skipped);
   }
   return finish("test_stanlir_fuzzer");
 }
@@ -2372,6 +2541,8 @@ void print_usage() {
       "  --max-ops N   max body ops for DAG cases (default: 24)\n"
       "  --jit-only    compare unopt-JIT vs opt-JIT directly (no interp)\n"
       "  --corpus-dir D  fuzz real .mir/.json models in directory D\n"
+      "  --corpus-manifest P fuzz TSV manifest "
+      "(name\\tmir_path\\tdata_path[\\topt_rel_tol])\n"
       "  --mutations N   IR perturbations per corpus model (default: 2)\n"
       "  --corpus-limit N max corpus models to run (0 = all)\n"
       "  --no-jit      skip JIT comparisons\n"
@@ -2442,6 +2613,8 @@ int main(int argc, char** argv) {
       cfg.enable_jit = true;
     } else if (arg == "--corpus-dir") {
       cfg.corpus_dir = next_arg("--corpus-dir");
+    } else if (arg == "--corpus-manifest") {
+      cfg.corpus_manifest = next_arg("--corpus-manifest");
     } else if (arg == "--mutations") {
       cfg.mutations =
           parse_int_arg("--mutations", next_arg("--mutations"), 0, 64);
@@ -2466,7 +2639,12 @@ int main(int argc, char** argv) {
   const auto t0 = std::chrono::steady_clock::now();
   FuzzStats stats;
 
-  if (!cfg.corpus_dir.empty()) {
+  if (!cfg.corpus_dir.empty() && !cfg.corpus_manifest.empty()) {
+    std::fprintf(stderr,
+                 "--corpus-dir and --corpus-manifest are mutually exclusive\n");
+    return 2;
+  }
+  if (!cfg.corpus_dir.empty() || !cfg.corpus_manifest.empty()) {
     return run_corpus_fuzz(cfg, stats);
   }
 

@@ -243,14 +243,14 @@ jobs:
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
 
-      - name: Build test_stanlir_fuzzer and MIR fixtures
+      - name: Build test_stanlir_fuzzer, stanli_check, and MIR fixtures
         run: |
           cmake -S . -B build-diff-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_DEBUG_SWITCHES=ON -DSTANLI_ENABLE_JIT=ON
           cmake --build build-diff-fuzz -j4 \
-            --target test_stanlir_fuzzer stanli_mir_fixtures
+            --target test_stanlir_fuzzer stanli_check stanli_mir_fixtures
 
-      - name: Run differential JIT fuzzer (synthetic + corpus mutations)
+      - name: Run differential JIT fuzzer (synthetic + 4-way corpus mutations)
         env:
           STANLI_VERIFY_IR: "1"
           STANLI_CPP_JIT_VERIFY: "1"
@@ -262,8 +262,13 @@ jobs:
           build-diff-fuzz/test_stanlir_fuzzer --jit-only \
             --seed "$seed" --cases 500 --max-ops 32 \
             > fuzz-out/stanlir-diff/log.txt 2>&1
-          build-diff-fuzz/test_stanlir_fuzzer --jit-only \
+          build-diff-fuzz/test_stanlir_fuzzer \
             --corpus-dir tests/fixtures --mutations 2 --seed "$seed" \
+            >> fuzz-out/stanlir-diff/log.txt 2>&1
+          python3 tools/run_four_way_corpus.py \
+            --stanli-check build-diff-fuzz/stanli_check \
+            --fuzzer build-diff-fuzz/test_stanlir_fuzzer \
+            --mutations 0 --seed "$seed" --jobs 4 \
             >> fuzz-out/stanlir-diff/log.txt 2>&1
           tail -n 60 fuzz-out/stanlir-diff/log.txt
 
