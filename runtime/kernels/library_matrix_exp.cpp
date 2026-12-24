@@ -169,9 +169,10 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
   const int64_t n = d[0], cols = d[3];
   if (n > 0 && d[0] == d[1] && d[2] == n && cols > 0) {
     const CMapM A(ctx.in[1].data, n, n);
-    // Keep infinite scalar t delegating to Stan Math (t = +/-inf is valid),
-    // while guarding non-finite A where set_approx_order triggers SIGFPE.
-    if (!A.allFinite()) {
+    // Keep t == 0 and infinite scalar t delegating to Stan Math (both bypass
+    // set_approx_order()'s INT_MIN / 0 SIGFPE), while guarding non-zero finite
+    // t with non-finite A.
+    if (t != 0.0 && !A.allFinite()) {
       std::fill_n(ctx.out.data, n * cols,
                   std::numeric_limits<double>::quiet_NaN());
       return;

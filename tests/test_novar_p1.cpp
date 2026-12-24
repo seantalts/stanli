@@ -675,6 +675,18 @@ void test_matrix_exp() {
       expect_true("scale_matrix_exp_multiply +/-inf A out is NaN",
                   std::isnan(rs_bad.out[0]));
     }
+    // t == 0 bypasses set_approx_order() in Stan Math, returning B even with
+    // non-finite off-diagonal entries in A.
+    for (double off : {inf, -inf, qnan}) {
+      Call sc_zero_off{OP_SCALE_MATRIX_EXP_MULTIPLY,
+                       {{0.0}, {0.0, 0.0, off, 0.0}, {2.0, 3.0}},
+                       {2, 2, 2, 1},
+                       2};
+      const Run r0 =
+          run_kernel(sc_zero_off, {1.0, 1.0}, {false, false, false}, false);
+      expect_close_vec("scale_matrix_exp_multiply t=0 non-finite off-diag",
+                       r0.out, {2.0, 3.0}, 0.0);
+    }
   }
 }
 
