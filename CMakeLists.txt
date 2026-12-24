@@ -641,9 +641,8 @@ elseif(UNIX)
   target_link_options(stanli_shared PRIVATE
     -static-libstdc++ -static-libgcc)
 endif()
-if(STANLI_ENABLE_JIT)
-  target_link_libraries(stanli_shared PRIVATE veclift_blas)
-else()
+target_link_libraries(stanli_shared PRIVATE veclift_blas)
+if(NOT STANLI_ENABLE_JIT)
   target_compile_definitions(stanli_shared PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 
@@ -751,13 +750,8 @@ if(NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC BRIDGESTAN_EXPORT=1)
 endif()
 target_link_libraries(stanli PUBLIC stanmath sundials)
-if(STANLI_ENABLE_JIT)
-  # PRIVATE: consumers get the archive on their link line (CMake carries a
-  # static library's private links as link-only), but not its include path.
-  target_link_libraries(stanli PRIVATE veclift_blas)
-elseif(EMSCRIPTEN)
-  target_link_libraries(stanli PRIVATE veclift)
-else()
+target_link_libraries(stanli PRIVATE veclift_blas)
+if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 if(NOT EMSCRIPTEN)
@@ -802,9 +796,8 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
     target_link_options(stanli_test_runtime PRIVATE
                         -Wl,-undefined,dynamic_lookup)
   endif()
-  if(STANLI_ENABLE_JIT)
-    target_link_libraries(stanli_test_runtime PRIVATE veclift_blas)
-  else()
+  target_link_libraries(stanli_test_runtime PRIVATE veclift_blas)
+  if(NOT STANLI_ENABLE_JIT)
     target_compile_definitions(stanli_test_runtime PUBLIC
                                STANLI_NO_JIT_TIER1_BUILD=1)
   endif()
@@ -818,13 +811,14 @@ if(EMSCRIPTEN)
   # veclift, library only (its default under add_subdirectory): the JIT's
   # frontend emits WebAssembly modules with it (veclift::compile_wasm). Its
   # tests run in the native build.
+  set(VECLIFT_BUILD_BLAS ON CACHE BOOL "" FORCE)
   add_subdirectory(libs/veclift)
   # -Oz, as the JIT's frontend above: it runs once per program, not in the
   # gradient loop (the helpers in jit_helpers.cpp do).
   target_compile_options(veclift PRIVATE -fwasm-exceptions -Oz)
   # Relocatable only in the webR side module, like the rest of the tree.
   if(NOT STANLI_WASM_SIDE)
-    set_target_properties(veclift PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+    set_target_properties(veclift veclift_blas PROPERTIES POSITION_INDEPENDENT_CODE OFF)
   endif()
   # The C API surface the wasm artifacts export: without an explicit list
   # wasm-ld garbage-collects the capi functions, which nothing inside the

@@ -2,7 +2,7 @@
 // pure small-matrix linear algebra micro-kernels.
 //
 // Zero external dependencies, zero heap scratch, zero std::call_once / mutexes
-// / thread_local destructors. All 22 kernels are compiled once per fork epoch
+// / thread_local destructors. All 21 kernels are compiled once per fork epoch
 // and packed into a single OwnedExecSlab.
 #include "veclift/blas.hpp"
 
@@ -47,16 +47,6 @@ struct GenSpdFwdArgs {
 };
 using SpdFwdGenFn = int (*)(const GenSpdFwdArgs*);
 
-struct GenTrsmArgs {
-  int64_t n, k;
-  int32_t flags;  // bit0=left, bit1=lower, bit2=trans, bit3=unit
-  const double* a;
-  int64_t lda;
-  double* b;
-  int64_t ldb;
-};
-using TrsmGenFn = int (*)(const GenTrsmArgs*);
-
 struct GenQrPartArgs {
   int64_t m, n;
   double* a;
@@ -99,7 +89,6 @@ struct SmallKernels {
 
   SpdFwdGenFn spd_l_fwd_gen = nullptr;
   SpdFwdGenFn spd_r_fwd_gen = nullptr;
-  TrsmGenFn trsm_gen = nullptr;
   GeqrfGenFn geqrf_gen = nullptr;
   OrgqrGenFn orgqr_gen = nullptr;
   QrFwdGenFn qr_fwd_gen = nullptr;
@@ -305,82 +294,6 @@ bool build_spd_fwd_gen(const mj::Target& target, bool left, mj::Code& code,
   return compile_fn(fn, target, code, err);
 }
 
-bool build_trsm_gen(const mj::Target& target, mj::Code& code,
-                    std::string* err) {
-  mj::Function fn;
-  mj::Builder b(fn, target.f64_lanes(), {mj::Type::I32, {mj::Type::I64}, 0b1});
-  const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value k = b.load(mj::Type::I64, p, 8);
-  const mj::Value flags = b.load(mj::Type::I32, p, 16);
-  const mj::Value a_ptr = b.load(mj::Type::I64, p, 24);
-  const mj::Value lda = b.load(mj::Type::I64, p, 32);
-  const mj::Value b_ptr = b.load(mj::Type::I64, p, 40);
-  const mj::Value ldb = b.load(mj::Type::I64, p, 48);
-
-  const mj::Value left = b.band(flags, b.ci32(1));
-  const mj::Value lower = b.band(flags, b.ci32(2));
-  const mj::Value trans = b.band(flags, b.ci32(4));
-  const mj::Value unit = b.band(flags, b.ci32(8));
-
-  ir_if(b, b.bxor(unit, b.ci32(8)), [&]() {
-    ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-      const mj::Value d = ir_load_d(b, a_ptr, ir_idx2d(b, i, i, lda));
-      b.trap_if(ir_is_not_finite(b, d), 1);
-      b.trap_if(b.cmp(mj::Cond::Lt, b.abs(d), b.cf64(1e-300)), 1);
-    });
-  });
-
-  const mj::MemTag tag_s = scratch_tag();
-  const mj::Value v_buf = b.alloca_(kMaxDim * 8, 16);
-  const mj::Value eff_lower_left =
-      b.cmp(mj::Cond::Ne, b.cmp(mj::Cond::Ne, lower, b.ci32(0)),
-            b.cmp(mj::Cond::Ne, trans, b.ci32(0)));
-
-  auto read_a = [&](mj::Value r, mj::Value c) -> mj::Value {
-    return ir_load_d(
-        b, a_ptr,
-        ir_idx2d(b, b.select(trans, c, r), b.select(trans, r, c), lda));
-  };
-  auto emit_sub_loop = [&](bool forward, bool trans_a_read) {
-    auto body = [&](mj::Value i) {
-      const mj::Value start = forward ? b.ci64(0) : b.add(i, b.ci64(1));
-      const mj::Value end = forward ? i : n;
-      const mj::Value s = ir_fold(
-          b, start, end, ir_load_d(b, v_buf, i, tag_s),
-          [&](mj::Value q, mj::Value acc) {
-            const mj::Value a = trans_a_read ? read_a(q, i) : read_a(i, q);
-            return b.sub(acc, b.mul(a, ir_load_d(b, v_buf, q, tag_s)));
-          });
-      ir_store_d(b, b.div(s, b.select(unit, b.cf64(1.0), read_a(i, i))), v_buf,
-                 i, tag_s);
-    };
-    if (forward)
-      ir_for(b, b.ci64(0), n, body);
-    else
-      ir_for_rev(b, b.ci64(0), n, body);
-  };
-  auto emit_side = [&](bool is_left) {
-    auto idx_b = [&](mj::Value i, mj::Value ki) {
-      return is_left ? ir_idx2d(b, i, ki, ldb) : ir_idx2d(b, ki, i, ldb);
-    };
-    ir_for(b, b.ci64(0), k, [&](mj::Value ki) {
-      ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-        ir_store_d(b, ir_load_d(b, b_ptr, idx_b(i, ki)), v_buf, i, tag_s);
-      });
-      ir_if_else(
-          b, eff_lower_left, [&]() { emit_sub_loop(is_left, !is_left); },
-          [&]() { emit_sub_loop(!is_left, !is_left); });
-      ir_for(b, b.ci64(0), n, [&](mj::Value i) {
-        ir_store_d(b, ir_load_d(b, v_buf, i, tag_s), b_ptr, idx_b(i, ki));
-      });
-    });
-  };
-  ir_if_else(b, left, [&]() { emit_side(true); }, [&]() { emit_side(false); });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 bool build_geqrf_gen(const mj::Target& target, mj::Code& code,
                      std::string* err) {
   mj::Function fn;
@@ -526,8 +439,8 @@ inline const SmallKernels* get_kernels() noexcept {
     sk.info.target_name = target.name();
 
     SmallKernelBatch<SmallKernels> batch;
-    batch.codes.reserve(22);
-    batch.bindings.reserve(22);
+    batch.codes.reserve(21);
+    batch.bindings.reserve(21);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
@@ -546,8 +459,6 @@ inline const SmallKernels* get_kernels() noexcept {
         !batch.add(std::move(c), &sk, sk.spd_l_fwd_gen) ||
         !build_spd_fwd_gen(target, false, c, &err) ||
         !batch.add(std::move(c), &sk, sk.spd_r_fwd_gen) ||
-        !build_trsm_gen(target, c, &err) ||
-        !batch.add(std::move(c), &sk, sk.trsm_gen) ||
         !build_geqrf_gen(target, c, &err) ||
         !batch.add(std::move(c), &sk, sk.geqrf_gen) ||
         !build_orgqr_gen(target, c, &err) ||
@@ -632,26 +543,6 @@ int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
 #else
   (void)n, (void)k, (void)a, (void)lda, (void)b, (void)ldb, (void)x, (void)ldx;
   (void)sym_tol;
-  return -1;
-#endif
-}
-
-int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
-         const double* a, int64_t lda, double* b, int64_t ldb) noexcept {
-#ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || k < 0 || !a || !b || lda < n ||
-      ldb < (left ? n : k))
-    return -1;
-  if (k == 0) return 0;
-  const SmallKernels* sk = get_kernels();
-  if (!sk) return -1;
-  const int32_t flags =
-      (left ? 1 : 0) | (lower ? 2 : 0) | (trans ? 4 : 0) | (unit ? 8 : 0);
-  const GenTrsmArgs args{n, k, flags, a, lda, b, ldb};
-  return mj::call_entry(sk->trsm_gen, &args);
-#else
-  (void)left, (void)lower, (void)trans, (void)unit, (void)n, (void)k;
-  (void)a, (void)lda, (void)b, (void)ldb;
   return -1;
 #endif
 }

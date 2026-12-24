@@ -362,11 +362,16 @@ bool Opt::simplify(uint32_t id) {
       if (in.aux2 & kMemIndexed) return false;
       const Inst& base = fn_.insts[in.a];
       if (base.op != Op::Add || base.type != Type::I64) return false;
+      const auto same_block = [&](uint32_t x, uint32_t y) {
+        return x < def_blk_.size() && y < def_blk_.size() &&
+               def_blk_[x] != kNone && def_blk_[x] == def_blk_[y];
+      };
       if (is_c(base.b)) {
         // Wrapping sum (the IR's add wraps), then a range check.
         const int64_t d = (int64_t)((uint64_t)(int64_t)(int32_t)in.b +
                                     fn_.const_bits(base.b));
         if (d >= INT32_MIN && d <= INT32_MAX) {
+          if (!same_block(base.a, in.a)) in.aux2 &= (uint8_t)~kMemMovable;
           in.b = (uint32_t)(int32_t)d;
           in.a = base.a;
         }
@@ -380,7 +385,9 @@ bool Opt::simplify(uint32_t id) {
         idx = q.a;
         s = (int)(cb(q.b) & 63);
       }
-      in.aux2 |= kMemIndexed;  // the tag stays
+      if (!same_block(base.a, in.a) || !same_block(idx, in.a))
+        in.aux2 &= (uint8_t)~kMemMovable;
+      in.aux2 |= kMemIndexed;
       in.aux = (uint8_t)s;
       in.b = idx;
       in.a = base.a;
@@ -683,8 +690,6 @@ bool Opt::in_loop(uint32_t b, uint32_t loop) const {
 }
 
 // Finds the natural loops (inner ones first) and runs loop_licm on each.
-// Only loops whose header has a single entry edge, an unconditional branch
-// from a preheader, are changed; the frontend's and the fuzzer's are.
 // Returns whether any loop changed.
 bool Opt::loops() {
   std::vector<Loop> ls;
@@ -934,7 +939,8 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
   return false;
 }
 
-// One loop L with preheader P (its header's only entry, a Br):
+// One loop L with preheader P (reused if L has a single outside Br entry,
+// or lazily synthesized only when hoisting or promotion emits code into P):
 // 1. Loop-invariant code moves to P, in one pass over L's blocks in an
 //    order where each block follows those that reach it without a back
 //    edge, so that a chain of invariant values moves together:
@@ -969,15 +975,83 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
 bool Opt::loop_licm(uint32_t li) {
   std::vector<Loop>& ls = *loops_;
   const uint32_t h = ls[li].head;
-  uint32_t P = kNone;
-  int n_out = 0;
+  std::vector<std::pair<uint32_t, int>> out_edges;
   for (const auto& pe : in_edges_[h])
-    if (!in_loop(pe.first, li)) {
-      ++n_out;
-      P = pe.first;
+    if (!in_loop(pe.first, li)) out_edges.push_back(pe);
+  if (out_edges.empty()) return false;
+  uint32_t P = kNone;
+  if (out_edges.size() == 1 &&
+      fn_.insts[fn_.blocks[out_edges[0].first].insts.back()].op == Op::Br)
+    P = out_edges[0].first;
+  // Synthesize a preheader only when hoisting or promotion emits code into it.
+  const auto ensure_preheader = [&]() -> uint32_t {
+    if (P != kNone) return P;
+    if (out_edges.size() == 1) {
+      P = split_edge(out_edges[0].first, out_edges[0].second);
+    } else {
+      P = (uint32_t)fn_.blocks.size();
+      fn_.blocks.emplace_back();
+      fn_.blocks[P].cold = fn_.blocks[h].cold;
+      std::vector<uint32_t> p_args;
+      p_args.reserve(fn_.blocks[h].params.size());
+      for (size_t i = 0; i < fn_.blocks[h].params.size(); ++i) {
+        Inst pi;
+        pi.op = Op::Param;
+        pi.type = fn_.insts[fn_.blocks[h].params[i]].type;
+        pi.a = P;
+        pi.b = (uint32_t)i;
+        const uint32_t id = new_inst(pi, P);
+        fn_.blocks[P].params.push_back(id);
+        p_args.push_back(id);
+      }
+      Inst br;
+      br.op = Op::Br;
+      br.a = h;
+      br.b = (uint32_t)fn_.extra.size();
+      br.c = (uint32_t)p_args.size();
+      fn_.extra.insert(fn_.extra.end(), p_args.begin(), p_args.end());
+      fn_.blocks[P].insts.push_back(new_inst(br, P));
+      for (const auto& pe : out_edges) {
+        Inst& ti = fn_.insts[fn_.blocks[pe.first].insts.back()];
+        if (ti.op == Op::Br) {
+          if (ti.a == h) ti.a = P;
+        } else if (ti.op == Op::BrCond) {
+          const uint32_t off = ti.b;
+          const uint32_t tn = fn_.extra[off + 1];
+          const uint32_t fn_n = fn_.extra[off + 3 + tn];
+          if (fn_.extra[off] == h || fn_.extra[off + 2 + tn] == h) {
+            const uint32_t len = 4 + tn + fn_n;
+            const uint32_t copy = (uint32_t)fn_.extra.size();
+            fn_.extra.reserve(copy + len);
+            for (uint32_t k = 0; k < len; ++k)
+              fn_.extra.push_back(fn_.extra[off + k]);
+            if (fn_.extra[copy] == h) fn_.extra[copy] = P;
+            if (fn_.extra[copy + 2 + tn] == h) fn_.extra[copy + 2 + tn] = P;
+            ti.b = copy;
+          }
+        }
+      }
+      auto& hin = in_edges_[h];
+      size_t w = 0;
+      for (const auto& pe : hin)
+        if (in_loop(pe.first, li)) hin[w++] = pe;
+      hin.resize(w);
+      hin.push_back({P, 0});
+      in_edges_.push_back(out_edges);
     }
-  if (n_out != 1 || fn_.insts[fn_.blocks[P].insts.back()].op != Op::Br)
-    return false;
+    // P belongs to every enclosing loop that contains all outside entries.
+    uint32_t l = ls[li].parent;
+    while (l != kNone) {
+      bool all_in = true;
+      for (const auto& pe : out_edges) all_in &= in_loop(pe.first, l);
+      if (all_in) break;
+      l = ls[l].parent;
+    }
+    loop_of_.push_back(l);
+    for (; l != kNone; l = ls[l].parent) ls[l].blocks.push_back(P);
+    mark_.resize(fn_.insts.size(), 0);
+    return P;
+  };
   bool any_call = false, hot_call = false, inner_call = false;
   std::vector<uint32_t> stores, mems;
   for (uint32_t b : ls[li].blocks)
@@ -1104,6 +1178,7 @@ bool Opt::loop_licm(uint32_t li) {
       mark_[cand[i]] = 1;  // until removed from its block below
     }
     if (!moved.empty()) {
+      ensure_preheader();
       changed = true;
       preheaders_.push_back(P);
       for (uint32_t b : ls[li].blocks) {
@@ -1259,6 +1334,7 @@ bool Opt::loop_licm(uint32_t li) {
       for (const auto& pe : in_edges_[b])
         if (!in_loop(pe.first, li)) return changed;
   // The header parameters and the preheader's loads.
+  ensure_preheader();
   std::vector<uint32_t> hp(nx), init(nx);
   for (size_t x = 0; x < nx; ++x) {
     Inst pi;
@@ -1644,6 +1720,11 @@ void Opt::resolve() {
 // every block or in those of fwd_only.
 void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
   const std::vector<uint32_t> order = rpo(fn_);
+  def_blk_.assign(fn_.insts.size(), kNone);
+  for (uint32_t b : order) {
+    for (uint32_t p : fn_.blocks[b].params) def_blk_[p] = b;
+    for (uint32_t id : fn_.blocks[b].insts) def_blk_[id] = b;
+  }
   const std::vector<uint32_t> idom = dominators(fn_, order);
   std::vector<std::vector<uint32_t>> kids(fn_.blocks.size());
   for (uint32_t b : order)

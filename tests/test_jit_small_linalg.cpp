@@ -84,7 +84,7 @@ void test_info() {
       info.target_name, info.lanes, info.has_fma ? 1 : 0, info.num_kernels,
       info.max_spills, info.total_code_bytes);
   CHECK(info.available, "jit_small_linalg must be available");
-  CHECK(info.num_kernels == 41, "expected 41 kernels, got %d",
+  CHECK(info.num_kernels == 40, "expected 40 kernels, got %d",
         info.num_kernels);
 }
 
@@ -414,49 +414,6 @@ void test_spd_solves(std::mt19937_64& rng) {
   }
 }
 
-void test_trsm(std::mt19937_64& rng) {
-  for (int64_t n = 1; n <= sl::kMaxDim; ++n) {
-    MatD a = rand_mat(rng, n, n);
-    for (int64_t i = 0; i < n; ++i)
-      a(i, i) = (a(i, i) >= 0.0 ? 1.0 : -1.0) * (1.0 + std::abs(a(i, i)));
-    const int64_t k = (n % 5) + 1;
-    for (int left = 0; left <= 1; ++left) {
-      for (int lower = 0; lower <= 1; ++lower) {
-        for (int trans = 0; trans <= 1; ++trans) {
-          for (int unit = 0; unit <= 1; ++unit) {
-            MatD b = rand_mat(rng, left ? n : k, left ? k : n);
-            MatD got = b;
-            const int rc = sl::trsm(left, lower, trans, unit, n, k, a.data(), n,
-                                    got.data(), got.rows());
-            CHECK(rc == 0, "trsm failed n=%lld", static_cast<long long>(n));
-            MatD ref_a = MatD::Zero(n, n);
-            if (lower)
-              ref_a.triangularView<Eigen::Lower>() =
-                  a.triangularView<Eigen::Lower>();
-            else
-              ref_a.triangularView<Eigen::Upper>() =
-                  a.triangularView<Eigen::Upper>();
-            if (unit) ref_a.diagonal().setOnes();
-            if (trans) ref_a.transposeInPlace();
-            const MatD ref =
-                left ? MatD(ref_a.inverse() * b) : MatD(b * ref_a.inverse());
-            const double err = max_rel_err(got, ref);
-            CHECK(err < 1e-10, "trsm err=%.3e n=%lld l=%d lo=%d t=%d u=%d", err,
-                  static_cast<long long>(n), left, lower, trans, unit);
-          }
-        }
-      }
-    }
-    // Zero diagonal must return 1.
-    MatD a_zero = a;
-    a_zero(n / 2, n / 2) = 0.0;
-    MatD b = rand_mat(rng, n, 1);
-    CHECK(sl::trsm(true, true, false, false, n, 1, a_zero.data(), n, b.data(),
-                   n) == 1,
-          "trsm zero diag must return 1");
-  }
-}
-
 void test_qr_and_solves(std::mt19937_64& rng) {
   // geqrf + orgqr parity across tall and square matrices
   for (int64_t n = 1; n <= sl::kMaxDim; ++n) {
@@ -745,7 +702,6 @@ int main() {
   test_potrf(rng);
   test_potrf_errors();
   test_spd_solves(rng);
-  test_trsm(rng);
   test_qr_and_solves(rng);
   test_mnc_fwd(rng);
   test_fork_safety();

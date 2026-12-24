@@ -385,12 +385,26 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       if (passes.promote_budget[cls] < 0)
         passes.promote_budget[cls] = ri.norder[cls] / 2;
     optimize(fn, passes);
+    if (opt.verify_each && !verify(fn, err)) {
+      if (err) *err = "post-optimize: " + *err;
+      return false;
+    }
   }
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;
   }
-  if (opt.passes.exits) close_loops(fn);
+  if (opt.verify_each && !verify(fn, err)) {
+    if (err) *err = "post-legalize: " + *err;
+    return false;
+  }
+  if (opt.passes.exits) {
+    close_loops(fn);
+    if (opt.verify_each && !verify(fn, err)) {
+      if (err) *err = "post-close_loops: " + *err;
+      return false;
+    }
+  }
   double t2 = times ? now_us() : 0;
 
   // Hot loop headers start at a multiple of loop_align bytes.
@@ -407,6 +421,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
                             abi_args(ri, fn.sigs[fn.insts[id].c].args, args));
   Allocation al;
   if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
+  if (opt.verify_each && !verify_allocation(fn, ri, outgoing, al, err))
+    return false;
   double t3 = times ? now_us() : 0;
 
   // Code that a conditional branch cannot span (over 1 MB on a64) is

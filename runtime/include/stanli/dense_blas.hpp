@@ -424,7 +424,6 @@ inline constexpr bool kSpdInverseNeedsWork = true;
 using jit_blas::gemm;
 using jit_blas::gemv;
 using jit_blas::geqrf;
-using jit_blas::ger;
 using jit_blas::orgqr;
 using jit_blas::ormqr;
 using jit_blas::potrf_lower;
@@ -432,20 +431,18 @@ using jit_blas::symm_lower_left;
 using jit_blas::syrk;
 using jit_blas::trmm;
 using jit_blas::trmm_lower_left;
-using jit_blas::trmv;
-using jit_blas::trmv_lower;
 using jit_blas::trsm;
 using jit_blas::trsm_lower;
-using jit_blas::trsv;
 using jit_blas::use_cholesky;
 using jit_blas::use_gemm;
-using jit_blas::use_ger;
 using jit_blas::use_ormqr;
 using jit_blas::use_qr;
 using jit_blas::use_tri_solve;
 using jit_blas::use_trmm;
-using jit_blas::use_trmv;
-using jit_blas::use_trsv;
+
+inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
 
 // Match jit_veclift_linalg.hpp::matvec_takes() so inline model-JIT keeps
 // ownership of (rows <= 128 && cols < 128) for bit-exact VM/JIT parity.
@@ -487,13 +484,10 @@ inline constexpr bool kSpdInverseNeedsWork = false;
 
 inline bool use_gemm(int64_t, int64_t, int64_t) noexcept { return false; }
 inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
-inline bool use_ger(int64_t, int64_t) noexcept { return false; }
 inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
 inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
 inline bool use_cholesky(int64_t) noexcept { return false; }
 inline bool use_tri_solve(int64_t, int64_t) noexcept { return false; }
-inline bool use_trmv(int64_t) noexcept { return false; }
-inline bool use_trsv(int64_t) noexcept { return false; }
 inline bool use_trmm(int64_t, int64_t) noexcept { return false; }
 inline bool use_mn_cov(int64_t) noexcept { return false; }
 inline bool use_tri_inverse(int64_t) noexcept { return false; }
@@ -507,10 +501,6 @@ inline bool gemm(bool, bool, int64_t, int64_t, int64_t, double, const double*,
 }
 inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
                  const double*, double, double*) {
-  return false;
-}
-inline bool ger(int64_t, int64_t, double, const double*, const double*, double*,
-                int64_t) {
   return false;
 }
 inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
@@ -533,13 +523,7 @@ inline bool trmm_lower_left(bool, int64_t, int64_t, double, const double*,
                             int64_t, double*, int64_t) {
   return false;
 }
-inline bool trmv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
-  return false;
-}
 inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
-  return false;
-}
-inline bool trsv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
   return false;
 }
 inline bool symm_lower_left(int64_t, int64_t, double, const double*, int64_t,
@@ -589,12 +573,6 @@ inline void gemv_or_portable(bool trans, int64_t m, int64_t n, double alpha,
     portable::gemv(trans, m, n, alpha, a, lda, x, beta, y);
   }
 }
-inline void ger_or_portable(int64_t m, int64_t n, double alpha, const double* x,
-                            const double* y, double* a, int64_t lda) {
-  if (!use_ger(m, n) || !ger(m, n, alpha, x, y, a, lda)) {
-    portable::ger(m, n, alpha, x, y, a, lda);
-  }
-}
 inline void syrk_or_portable(bool lower, bool trans, int64_t n, int64_t k,
                              double alpha, const double* a, int64_t lda,
                              double beta, double* c, int64_t ldc) {
@@ -620,18 +598,6 @@ inline void trmm_or_portable(bool left, bool lower, bool trans, bool unit,
   if (unit || !use_trmm(left ? m : n, left ? n : m) ||
       !trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb)) {
     portable::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
-  }
-}
-inline void trmv_or_portable(bool lower, bool trans, bool unit, int64_t n,
-                             const double* a, int64_t lda, double* x) {
-  if (unit || !use_trmv(n) || !trmv(lower, trans, unit, n, a, lda, x)) {
-    portable::trmv(lower, trans, unit, n, a, lda, x);
-  }
-}
-inline void trsv_or_portable(bool lower, bool trans, bool unit, int64_t n,
-                             const double* a, int64_t lda, double* x) {
-  if (unit || !use_trsv(n) || !trsv(lower, trans, unit, n, a, lda, x)) {
-    portable::trsv(lower, trans, unit, n, a, lda, x);
   }
 }
 inline int potrf_lower_or_portable(int64_t n, double* a, int64_t lda) {
