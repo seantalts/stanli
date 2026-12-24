@@ -426,8 +426,12 @@ MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
     const double root_3 = std::sqrt(3.0);
     const double root_5 = std::sqrt(5.0);
     for (int64_t j = 0; j < N; ++j) {
-      cov(j, j) = sigma_sq;
-      for (int64_t i = j + 1; i < N; ++i) {
+      if (family != kGpMatern32) cov(j, j) = sigma_sq;
+      // Stan Math's ARD gp_matern32_cov evaluates the diagonal through
+      // distance(x_scaled[j], x_scaled[j]) (producing NaN when x/rho
+      // overflows to Inf), so include i == j for kGpMatern32.
+      const int64_t i_start = (family == kGpMatern32) ? j : j + 1;
+      for (int64_t i = i_start; i < N; ++i) {
         const double d2 =
             gp_sq_dist(scaled.data() + i * D, scaled.data() + j * D, D);
         double v = sigma_sq;
