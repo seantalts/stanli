@@ -8,13 +8,14 @@
 #include "test_helpers.hpp"
 #include "portable_mir_writer.hpp"
 
+#include <stan/math.hpp>
+
 #include <stanli/compile.hpp>
 #include <stanli/container_shape.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
-
-#include <stan/math.hpp>
 
 #include <cmath>
 #include <cstdio>
@@ -1057,6 +1058,18 @@ int main() {
   test_declaration_geometry_is_evaluated_once();
   test_data_arrays();
   test_runtime_phases();
+  // Matrix bound checks must report 2D coordinates (y[1, 2]), not flat y[3].
+  {
+    Eigen::MatrixXd y(2, 2);
+    y << 0.0, 2.0, 0.0, 0.0;
+    const Captured got = capture(
+        [&] { stanli::checks::check_less("check_less_test", "y", y, 1.0); });
+    const Captured want = capture(
+        [&] { stan::math::check_less("check_less_test", "y", y, 1.0); });
+    check(got.kind == want.kind && got.message == want.message &&
+              got.message.find("y[1, 2]") != std::string::npos,
+          "check_less matrix preserves row/col coordinates");
+  }
   if (failures == 0) std::printf("test_structured_checks OK\n");
   return failures == 0 ? 0 : 1;
 }

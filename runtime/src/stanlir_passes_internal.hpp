@@ -406,6 +406,9 @@ class FoldEvaluator {
   bool has_value(ValueId v) const {
     return v.v < used_.size() && used_[v.v] != 0;
   }
+  bool has_prefilled(ValueId v) const {
+    return v.v < prefilled_.size() && prefilled_[v.v] != 0;
+  }
   void set(ValueId v, const double* x);
   const double* value(ValueId v) const;
   std::vector<double> copy(ValueId v) const;
@@ -424,6 +427,7 @@ class FoldEvaluator {
   Module& m_;
   int64_t* evals_ = nullptr;
   std::vector<uint8_t> used_;
+  std::vector<uint8_t> prefilled_;
   uint32_t fn_ = kNone;
   RegionId region_{};
   std::vector<uint32_t> saved_storage_;
@@ -620,6 +624,7 @@ bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
 // Passes that one pass file runs and another schedules. Each returns the
 // number of changes it made.
 int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
+int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx);
 int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx, PassStats* st);
 int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
                          const PassOptions& opt, PassStats* st);

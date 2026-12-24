@@ -410,9 +410,11 @@ Compiled compile(const Module& m,
     const bool dump = debug_env("STANLI_CPP_JIT_DUMP_IR") != nullptr;
     // The IR after veclift's optimizer, as the register allocator gets it.
     const bool dump_opt = debug_env("STANLI_CPP_JIT_DUMP_OPT") != nullptr;
-    // Developer switches that turn veclift's loop passes off.
+    // Developer switches that turn veclift's loop passes off or enable IR
+    // verification after each pass and register allocation.
     mj::CompileOptions copts;
     copts.passes.hoist = debug_env("STANLI_CPP_JIT_NO_HOIST") == nullptr;
+    copts.verify_each = debug_env("STANLI_CPP_JIT_VERIFY") != nullptr;
     // Promotion keeps words in registers around loops. veclift promotes
     // the most accessed words of each register class, up to half of the
     // target's registers of that class, so it runs on x86-64 too.

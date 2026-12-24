@@ -3185,7 +3185,7 @@ class LoopDataHoistAndSpec {
         const Op op = m_.op(oi);
         if (op.kind == OpKind::Const && op.n_out == 1) {
           const ValueId y = m_.out(op, 0);
-          if (ev_->run_one(oi)) {
+          if (ev_->has_prefilled(y) || ev_->run_one(oi)) {
             ValEntry ve;
             ve.uniform = true;
             ve.elem_len = len(m_, y);
@@ -3197,7 +3197,7 @@ class LoopDataHoistAndSpec {
         } else if (op.kind == OpKind::Arg && op.n_out == 1) {
           const ValueId y = m_.out(op, 0);
           if (data_ && (int64_t)op.aux + len(m_, y) <= data_size_ &&
-              ev_->run_one(oi)) {
+              (ev_->has_prefilled(y) || ev_->run_one(oi))) {
             ValEntry ve;
             ve.uniform = true;
             ve.elem_len = len(m_, y);

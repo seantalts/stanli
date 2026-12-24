@@ -12,6 +12,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -728,20 +729,102 @@ void test_small_compound_l1i_guard() {
       }
     });
   };
-  // 40 distinct lanes of binomial_logit exceed kSmallCompoundUnrollOpBudget
-  // (40 * 64 = 2560 > 1600), so reroll keeps the compound loop rolled.
+  // 40 distinct lanes of binomial_logit exceed small_compound_unroll_bytes
+  // (40 * (40 + 480 + 8) = 21120 > 16384), so reroll keeps the loop rolled.
   Prog big = build_zi_binom(40);
   expect_count("large binomial_logit compound rerolled by L1I guard",
                pass_reroll_densities(big.m, big.fn), 1);
   expect_count("large binomial_logit compound target add",
                count(big, OpKind::TargetAdd), 1);
-  // 24 distinct lanes stay under budget (24 * 64 = 1536 <= 1600), so they stay
-  // unrolled for straight-line execution.
+  // 24 distinct lanes stay under budget (24 * (40 + 480 + 8) = 12672 <= 16384),
+  // so they stay unrolled for straight-line execution.
   Prog small = build_zi_binom(24);
   expect_count("small binomial_logit compound stays unrolled",
                pass_reroll_densities(small.m, small.fn), 0);
   expect_count("small binomial_logit compound target adds",
                count(small, OpKind::TargetAdd), 24);
+}
+
+void test_target_cost_model_and_code_bytes() {
+  constexpr TargetCostModel cm = default_cost_model();
+  expect_true("cost model unroll budget <= l1i_bytes",
+              cm.small_compound_unroll_bytes > 0 &&
+                  cm.small_compound_unroll_bytes <= cm.l1i_bytes);
+  expect_true("cost model strip mine tile covers fold threshold",
+              cm.strip_mine_tile >= 2 * kFoldMinTerms);
+  expect_true("cost model min_block_trips >= min_tile_trips",
+              cm.min_block_trips >= cm.min_tile_trips);
+  expect_true("cost model simd width >= 2", cm.simd_f64_lanes >= 2);
+  expect_true("grouped int density predicate matches binomial ops",
+              is_grouped_int_density(OP_BINOMIAL_LPMF) &&
+                  is_grouped_int_density(OP_BINOMIAL_LOGIT_LPMF) &&
+                  is_grouped_int_density(OP_BETA_BINOMIAL_LPMF) &&
+                  !is_grouped_int_density(OP_POISSON_LOG_LPMF) &&
+                  !is_grouped_int_density(OP_NEG_BINOMIAL_2_LOG_LPMF));
+
+  Prog p = build([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId c = b.constant(1.0);
+    const ValueId a = b.binary(BinaryOp::Add, x, c);
+    const ValueId pw = b.binary(BinaryOp::Pow, a, c);
+    KernelSite s_direct;
+    s_direct.opcode = OP_POISSON_LOG_LPMF;
+    s_direct.noexcept_call = true;
+    s_direct.may_throw = false;
+    const ValueId k0 = b.call_kernel(b.add_site(std::move(s_direct)), {a},
+                                     {Type::scalar()})[0];
+    KernelSite s_throw;
+    s_throw.opcode = OP_POISSON_LOG_LPMF;
+    s_throw.may_throw = true;
+    const ValueId k1 =
+        b.call_kernel(b.add_site(std::move(s_throw)), {a}, {Type::scalar()})[0];
+    KernelSite s_group;
+    s_group.opcode = OP_BINOMIAL_LOGIT_LPMF;
+    s_group.may_throw = true;
+    const ValueId k2 =
+        b.call_kernel(b.add_site(std::move(s_group)), {a}, {Type::scalar()})[0];
+    (void)pw;
+    const auto nested = b.for_loop(
+        i32(b, 0), i32(b, 4), {k0},
+        [&](ValueId, const std::vector<ValueId>& cur) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, cur[0], k1)};
+        });
+    b.target_add(b.binary(BinaryOp::Add, nested[0], k2));
+  });
+
+  int64_t b_const = 0, b_add = 0, b_pow = 0, b_direct = 0, b_throw = 0,
+          b_group = 0, b_for = 0;
+  const RegionId body = p.m.functions[p.fn].body;
+  for (OpId oi : p.m.region(body).ops) {
+    const Op op = p.m.op(oi);
+    const int64_t eb = estimated_op_bytes(p.m, op);
+    if (op.kind == OpKind::Const && b_const == 0) b_const = eb;
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+        b_add == 0)
+      b_add = eb;
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Pow)
+      b_pow = eb;
+    if (op.kind == OpKind::CallKernel) {
+      const KernelSite& s = p.m.sites[op.aux];
+      if (s.opcode == OP_BINOMIAL_LOGIT_LPMF)
+        b_group = eb;
+      else if (s.noexcept_call && !s.may_throw)
+        b_direct = eb;
+      else
+        b_throw = eb;
+    }
+    if (op.kind == OpKind::For) {
+      b_for = eb + estimated_code_bytes(p.m, op.region_id(0));
+    }
+  }
+  expect_true(
+      "op byte ordering Const < Add < Pow < grouped density",
+      b_const > 0 && b_const < b_add && b_add < b_pow && b_pow < b_group);
+  expect_true("kernel byte ordering direct < may_throw < grouped density",
+              b_direct > 0 && b_direct < b_throw && b_throw < b_group);
+  const int64_t total_bytes = estimated_code_bytes(p.m, body);
+  expect_true("region estimated_code_bytes includes nested loop body",
+              total_bytes > b_for && b_for >= 16 + b_add + 4);
 }
 
 void test_compound_without_density_stays() {
@@ -865,6 +948,8 @@ int main() {
       {"repeated_run_at_3x_stays", test_repeated_run_at_3x_stays},
       {"small_compound_narrowing", test_small_compound_narrowing},
       {"small_compound_l1i_guard", test_small_compound_l1i_guard},
+      {"target_cost_model_and_code_bytes",
+       test_target_cost_model_and_code_bytes},
       {"compound_without_density_stays", test_compound_without_density_stays},
       {"insert_chain_density_reroll", test_insert_chain_density_reroll},
   };

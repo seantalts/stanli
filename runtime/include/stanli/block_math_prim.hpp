@@ -44,6 +44,7 @@
 #include <limits>
 
 #include <stanli/block_math_formulas.hpp>
+#include <veclift/math_formulas.hpp>
 #include <veclift/math_tables.hpp>
 
 // Portable auto-vectorization hint for independent 64-lane block loops: the
@@ -383,33 +384,6 @@ using veclift::math_tables::kExpNormalP7;
 using veclift::math_tables::kExpNormalP8;
 using veclift::math_tables::kExpNormalP9;
 
-// exp(x) for |x| <= 700: range reduction by ln(2) + degree-13 Taylor
-// polynomial (truncation r^14 / 14! < 5e-18; <= 2 ULP total error with
-// Estrin evaluation on WASM SIMD128 and <= 1 ULP with Horner + FMA).
-STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
-  const double shifted = x * kExpNormalInvLn2 + kRoundShift;
-  const double k = shifted - kRoundShift;
-  const double r = (x - k * kExpNormalLn2Hi) - k * kExpNormalLn2Lo;
-  // Estrin evaluation with madd reduces serial dependency depth from 13 to 4
-  // (<= 2 ULP for exp, <= 3 ULP composed with log1p_unit; within k=20).
-  const double r2 = r * r;
-  const double r4 = r2 * r2;
-  const double r8 = r4 * r4;
-  const double p01 = 1.0 + r;
-  const double p23 = madd(kExpNormalP3, r, kExpNormalP2);
-  const double p45 = madd(kExpNormalP5, r, kExpNormalP4);
-  const double p67 = madd(kExpNormalP7, r, kExpNormalP6);
-  const double p89 = madd(kExpNormalP9, r, kExpNormalP8);
-  const double p1011 = madd(kExpNormalP11, r, kExpNormalP10);
-  const double p1213 = madd(kExpNormalP13, r, kExpNormalP12);
-  const double q03 = madd(r2, p23, p01);
-  const double q47 = madd(r2, p67, p45);
-  const double q811 = madd(r2, p1011, p89);
-  const double p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
-  const uint64_t ki = double_bits(shifted) - double_bits(kRoundShift);
-  return p * bits_double((ki + 1023) << 52);
-}
-
 using veclift::math_tables::ExpTabEntry;
 using veclift::math_tables::kExpC2;
 using veclift::math_tables::kExpC3;
@@ -420,36 +394,151 @@ using veclift::math_tables::kExpTab;
 using veclift::math_tables::kExpTabHi;
 using veclift::math_tables::kExpTabLo;
 using veclift::math_tables::kExpTabMaxAbs;
+using veclift::math_tables::kLogTab;
+using veclift::math_tables::LogTabEntry;
+
+// Minimal C++ Ops policy for veclift::math_formulas (single source of truth
+// with veclift::math::MathEmitter).
+namespace formulas {
+struct CoreScalarOps {
+  using F = double;
+  using I = uint64_t;
+  using M = bool;
+  static constexpr bool kUseFma = kBlockMathUseFma;
+  static constexpr bool kScalarShortCircuit = true;
+
+  STANLI_BLOCK_ALWAYS_INLINE static uint32_t high_word(double x) noexcept {
+    return static_cast<uint32_t>(double_bits(x) >> 32);
+  }
+
+  STANLI_BLOCK_ALWAYS_INLINE static double f(double v) noexcept { return v; }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t i(int64_t v) noexcept {
+    return static_cast<uint64_t>(v);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double add(double a, double b) noexcept {
+    return a + b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double sub(double a, double b) noexcept {
+    return a - b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double mul(double a, double b) noexcept {
+    return a * b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double div(double a, double b) noexcept {
+    return a / b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double neg(double a) noexcept { return -a; }
+  STANLI_BLOCK_ALWAYS_INLINE static double abs(double a) noexcept {
+    return std::fabs(a);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double sqrt(double a) noexcept {
+    return std::sqrt(a);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double madd(double a, double b,
+                                                double c) noexcept {
+    return ::stanli::block_math::madd(a, b, c);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double unfused_madd(double a, double b,
+                                                        double c) noexcept {
+    return a * b + c;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t add_i(uint64_t a,
+                                                   uint64_t b) noexcept {
+    return a + b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t sub_i(uint64_t a,
+                                                   uint64_t b) noexcept {
+    return a - b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t band(uint64_t a,
+                                                  uint64_t b) noexcept {
+    return a & b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t bor(uint64_t a,
+                                                 uint64_t b) noexcept {
+    return a | b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t shl(uint64_t a, int s) noexcept {
+    return a << s;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t lshr(uint64_t a, int s) noexcept {
+    return a >> s;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool band_m(bool a, bool b) noexcept {
+    return a & b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool lnot(bool m) noexcept { return !m; }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_lt(double a, double b) noexcept {
+    return a < b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_le(double a, double b) noexcept {
+    return a <= b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_gt(double a, double b) noexcept {
+    return a > b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_ge(double a, double b) noexcept {
+    return a >= b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_eq(double a, double b) noexcept {
+    return a == b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_ne_i(uint64_t a,
+                                                  uint64_t b) noexcept {
+    return a != b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double sel(bool m, double a,
+                                               double b) noexcept {
+    return m ? a : b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool sel_m(bool m, bool a,
+                                               bool b) noexcept {
+    return m ? a : b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double copysign(double mag,
+                                                    double sgn) noexcept {
+    return std::copysign(mag, sgn);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static uint64_t f_to_i(double x) noexcept {
+    return double_bits(x);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double i_to_f(uint64_t x) noexcept {
+    return bits_double(x);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static double i64_to_f64(uint64_t x) noexcept {
+    return static_cast<double>(static_cast<int64_t>(x));
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static void exp_tab_lookup(
+      uint64_t idx, double& tail, uint64_t& sbits) noexcept {
+    const ExpTabEntry& e = kExpTab[idx];
+    tail = e.tail;
+    sbits = e.sbits;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static void log_tab_lookup(
+      uint64_t idx, double& inv_c, double& log_hi, double& log_lo) noexcept {
+    const LogTabEntry& e = kLogTab[idx];
+    inv_c = e.inv_c;
+    log_hi = e.log_hi;
+    log_lo = e.log_lo;
+  }
+};
+}  // namespace formulas
+
+// exp(x) for |x| <= 700: delegates to veclift::math_formulas::exp_normal.
+STANLI_BLOCK_ALWAYS_INLINE double exp_normal(double x) noexcept {
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::exp_normal(ops, x);
+}
 
 // Shared kExpTab[128] reduction + degree-5 polynomial for exp(hi + lo) *
-// 2^bias. When AddLoToZ is true, folds lo into the index rounding and pairs (hi
-// - kd * kExpTabHi) + (lo - kd * kExpTabLo) (matching exp_tab_dd<bias>);
-// otherwise adds lo after reducing hi (matching exp_tab / exp_dd_pow_lane).
+// 2^bias. Delegates to veclift::math_formulas.
 template <int Bias = 0, bool AddLoToZ = false>
 STANLI_BLOCK_ALWAYS_INLINE void exp_tab_parts_dd(double hi, double lo,
                                                  double& out_s,
                                                  double& out_p) noexcept {
-  double z, r;
-  double kd;
-  uint64_t ki;
-  if constexpr (AddLoToZ) {
-    z = (hi + lo) * kExpInvLn2N + kRoundShift;
-    kd = z - kRoundShift;
-    ki = double_bits(z) - double_bits(kRoundShift);
-    r = (hi - kd * kExpTabHi) + (lo - kd * kExpTabLo);
-  } else {
-    z = hi * kExpInvLn2N + kRoundShift;
-    kd = z - kRoundShift;
-    ki = double_bits(z) - double_bits(kRoundShift);
-    r = ((hi - kd * kExpTabHi) - kd * kExpTabLo) + lo;
-  }
-  const ExpTabEntry& e = kExpTab[ki & 127];
-  uint64_t sbits = e.sbits + (ki << 45);
-  if constexpr (Bias != 0) sbits += static_cast<uint64_t>(Bias) << 52;
-  out_s = bits_double(sbits);
-  const double r2 = r * r;
-  out_p = e.tail + r + r2 * madd(r, kExpC3, kExpC2) +
-          (r2 * r2) * madd(r, kExpC5, kExpC4);
+  formulas::CoreScalarOps ops;
+  veclift::math_formulas::exp_tab_parts_dd<AddLoToZ>(ops, hi, lo, Bias, out_s,
+                                                     out_p);
 }
 
 // exp(x) for |x| <= 700, within 1 ULP: x = (128 q + i) ln2/128 + r with
@@ -576,9 +665,8 @@ inline void exp_tab_vec(const double* __restrict in, double* __restrict out,
 // this function, so the interpreter's scalar rule, the JIT's callout and
 // its block path give the same bits.
 STANLI_BLOCK_ALWAYS_INLINE double inv_logit_lane(double x) noexcept {
-  const double a = std::fabs(x);
-  const double u = exp_normal(a <= 700.0 ? -a : 0.0);
-  return (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::inv_logit_lane(ops, x);
 }
 
 using veclift::math_tables::kLn2Hi;
@@ -604,8 +692,6 @@ using veclift::math_tables::kLog1pT8;
 using veclift::math_tables::kLog1pT9;
 using veclift::math_tables::kLog1pTinyMax;
 using veclift::math_tables::kLogMagic;
-using veclift::math_tables::kLogTab;
-using veclift::math_tables::LogTabEntry;
 
 // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
 STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept;
@@ -613,94 +699,22 @@ STANLI_BLOCK_ALWAYS_INLINE double log_normal(double x) noexcept;
 using veclift::math_tables::kLog1pUnitCorrScale;
 using veclift::math_tables::kLog1pUnitSqrt2;
 
-// log1p(u) for u in [0, 1]. fdlibm's s_log1p.c minimax polynomial (<= 1 ULP):
-// 1 + u is reduced to m * 2^k with m in [sqrt(2)/2, sqrt(2)), k in {0, 1}.
+// log1p(u) for u in [0, 1]. Delegates to veclift::math_formulas::log1p_unit.
 STANLI_BLOCK_ALWAYS_INLINE double log1p_unit(double u) noexcept {
-  const double u1 = 1.0 + u;
-  const bool big = u1 >= kLog1pUnitSqrt2;
-  const double k = big ? 1.0 : 0.0;
-  // u1 - 1 is exact (Sterbenz), and so is u - (u1 - 1): it is the rounding
-  // error of 1 + u (<= 0.5 * 2^-52). Since u1 is in [sqrt(2), 2], scaling by
-  // 0.6 matches / u1 within 0.22 ULP while avoiding a second vector fdiv.
-  const double c = big ? (u - (u1 - 1.0)) * kLog1pUnitCorrScale : 0.0;
-  const double f = big ? 0.5 * u1 - 1.0 : u;
-  const double hfsq = 0.5 * f * f;
-  const double s = f / (2.0 + f);
-  const double z = s * s;
-  const double w = z * z;
-  const double t1 = w * madd(w, madd(w, kLog1pLp6, kLog1pLp4), kLog1pLp2);
-  const double t2 =
-      z * madd(w, madd(w, madd(w, kLog1pLp7, kLog1pLp5), kLog1pLp3), kLog1pLp1);
-  const double R = t2 + t1;
-  // With k = 0 and c = 0 this is fdlibm's f - (hfsq - s * (hfsq + R)).
-  return k * kLn2Hi - ((hfsq - (s * (hfsq + R) + (k * kLn2Lo + c))) - f);
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::log1p_unit(ops, u);
 }
 
 // Shared log1p_scalar / log_scalar tiny-argument degree-13 Estrin Taylor
-// polynomial for |x| < kLog1pTinyMax (|x^14|/14 < 1e-18; preserves signed zero
-// and subnormals with or without FMA).
+// polynomial for |x| < kLog1pTinyMax.
 STANLI_BLOCK_ALWAYS_INLINE double log1p_tiny(double x) noexcept {
-  const double x2 = x * x;
-  const double x4 = x2 * x2;
-  const double p23 = madd(x, kLog1pT3, kLog1pT2);
-  const double p45 = madd(x, kLog1pT5, kLog1pT4);
-  const double p67 = madd(x, kLog1pT7, kLog1pT6);
-  const double p89 = madd(x, kLog1pT9, kLog1pT8);
-  const double p1011 = madd(x, kLog1pT11, kLog1pT10);
-  const double p1213 = madd(x, kLog1pT13, kLog1pT12);
-  const double q25 = madd(x2, p45, p23);
-  const double q69 = madd(x2, p89, p67);
-  const double q1013 = madd(x2, p1213, p1011);
-  const double p = madd(x4, madd(x4, q1013, q69), q25);
-  return madd(x2, p, x);
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::log1p_tiny(ops, x);
 }
 
 // ScalarOps policy for C++ block_math* helpers (shares formulas with Tier-1).
 namespace formulas {
-struct ScalarOpsBase {
-  using F = double;
-  using I = uint64_t;
-  using M = bool;
-  static constexpr bool kUseFma = kBlockMathUseFma;
-
-  static double f(double v) noexcept { return v; }
-  static uint64_t i(int64_t v) noexcept { return static_cast<uint64_t>(v); }
-  static double add(double a, double b) noexcept { return a + b; }
-  static double sub(double a, double b) noexcept { return a - b; }
-  static double mul(double a, double b) noexcept { return a * b; }
-  static double div(double a, double b) noexcept { return a / b; }
-  static double neg(double a) noexcept { return -a; }
-  static double abs(double a) noexcept { return std::fabs(a); }
-  static double sqrt(double a) noexcept { return std::sqrt(a); }
-  static double madd(double a, double b, double c) noexcept {
-    return ::stanli::block_math::madd(a, b, c);
-  }
-  static double unfused_madd(double a, double b, double c) noexcept {
-    return a * b + c;
-  }
-  static uint64_t add_i(uint64_t a, uint64_t b) noexcept { return a + b; }
-  static uint64_t sub_i(uint64_t a, uint64_t b) noexcept { return a - b; }
-  static uint64_t band(uint64_t a, uint64_t b) noexcept { return a & b; }
-  static uint64_t bor(uint64_t a, uint64_t b) noexcept { return a | b; }
-  static uint64_t shl(uint64_t a, int s) noexcept { return a << s; }
-  static uint64_t lshr(uint64_t a, int s) noexcept { return a >> s; }
-  static bool band_m(bool a, bool b) noexcept { return a & b; }
-  static bool lnot(bool m) noexcept { return !m; }
-  static bool cmp_lt(double a, double b) noexcept { return a < b; }
-  static bool cmp_le(double a, double b) noexcept { return a <= b; }
-  static bool cmp_gt(double a, double b) noexcept { return a > b; }
-  static bool cmp_ge(double a, double b) noexcept { return a >= b; }
-  static bool cmp_eq(double a, double b) noexcept { return a == b; }
-  static bool cmp_ne_i(uint64_t a, uint64_t b) noexcept { return a != b; }
-  static double sel(bool m, double a, double b) noexcept { return m ? a : b; }
-  static double copysign(double mag, double sgn) noexcept {
-    return std::copysign(mag, sgn);
-  }
-  static uint64_t f_to_i(double x) noexcept { return double_bits(x); }
-  static double i_to_f(uint64_t x) noexcept { return bits_double(x); }
-  static double i64_to_f64(uint64_t x) noexcept {
-    return static_cast<double>(static_cast<int64_t>(x));
-  }
+struct ScalarOpsBase : CoreScalarOps {
   static double log_normal(double x) noexcept {
     return ::stanli::block_math::log_normal(x);
   }
@@ -715,13 +729,6 @@ struct ScalarOpsBase {
   }
   static void exp_tab_parts(double x, double& out_s, double& out_p) noexcept {
     exp_tab_parts_dd(x, 0.0, out_s, out_p);
-  }
-  static void log_tab_lookup(uint64_t idx, double& inv_c, double& log_hi,
-                             double& log_lo) noexcept {
-    const LogTabEntry& e = kLogTab[idx];
-    inv_c = e.inv_c;
-    log_hi = e.log_hi;
-    log_lo = e.log_lo;
   }
 };
 struct DekkerScalarOps : ScalarOpsBase {
@@ -781,29 +788,8 @@ STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(double x, double& hi,
 // normal finite u (when HasCorr is true, folds scaled rounding error c).
 template <bool HasCorr>
 STANLI_BLOCK_ALWAYS_INLINE double log_tab_core(double u, double c) noexcept {
-  const uint64_t ix = double_bits(u);
-  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ff) - 1023;
-  const uint64_t mant = ix & 0x000fffffffffffffULL;
-  const uint64_t idx = (mant >> 45) & 127;
-  const double m = bits_double(mant | 0x3ff0000000000000ULL);
-  const double ci =
-      bits_double(0x3ff0000000000000ULL | (idx << 45) | (1ULL << 44));
-  const LogTabEntry& e = kLogTab[idx];
-  const double r = (m - ci) * e.inv_c;
-  const double r2 = r * r;
-  const double p = r2 * (madd(r, kLog1pT3, kLog1pT2) +
-                         r2 * (madd(r, kLog1pT5, kLog1pT4) + r2 * kLog1pT6));
-  const double dk = static_cast<double>(k);
-  const double hi = dk * kLn2Hi + e.log_hi;
-  if constexpr (HasCorr) {
-    const double cu =
-        (c * bits_double(static_cast<uint64_t>(1023 - k) << 52)) * e.inv_c;
-    const double lo = dk * kLn2Lo + e.log_lo + cu + r + p;
-    return hi + lo;
-  } else {
-    const double lo = dk * kLn2Lo + e.log_lo + r + p;
-    return hi + lo;
-  }
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::log_tab_core<HasCorr>(ops, u, c);
 }
 
 // Division-free log1p(x) for finite x > -1 (<= 1 ULP):

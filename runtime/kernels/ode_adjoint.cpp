@@ -19,18 +19,11 @@
 #include "solver_common.hpp"
 
 #include <stanli/fixed_nvector.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/ode_adjoint.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
-
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_less.hpp>
-#include <stan/math/prim/err/check_nonzero_size.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
-#include <stan/math/prim/err/check_positive_finite.hpp>
-#include <stan/math/prim/err/check_size_match.hpp>
-#include <stan/math/prim/err/check_sorted.hpp>
 #include <stan/math/prim/err/check_flag_sundials.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 
@@ -164,14 +157,14 @@ class DirectAdjoint {
     // Stan Math checks the parameters and data once its solver exists, and
     // the right-hand side's length at its first call; neither can fail in
     // between.
-    stan::math::check_finite(
+    stanli::checks::check_finite(
         kAdjointFunction, "ode parameters and data",
         Eigen::Map<const Eigen::VectorXd>(theta, (Eigen::Index)P));
-    stan::math::check_finite(kAdjointFunction, "ode parameters and data",
-                             spec.x_r);
-    stan::math::check_size_match(kAdjointFunction, "dy_dt",
-                                 (size_t)spec.prog->n_outputs(), "states",
-                                 (size_t)S);
+    stanli::checks::check_finite(kAdjointFunction, "ode parameters and data",
+                                 spec.x_r);
+    stanli::checks::check_size_match(kAdjointFunction, "dy_dt",
+                                     (size_t)spec.prog->n_outputs(), "states",
+                                     (size_t)S);
     try {
       start(controls);
       double t_init = t0;

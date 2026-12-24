@@ -11,6 +11,7 @@
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stdlib_mir.hpp>
@@ -41,8 +42,9 @@ using namespace pass_detail;
 namespace {
 using std::vector;
 
-// A Unary op on at least this many elements runs as its vector kernel.
-constexpr int64_t kUnaryKernelMinLen = 16;
+// Shared declarative cost model for loop/vectorization budgets.
+constexpr TargetCostModel kLoopCost = default_cost_model();
+constexpr int64_t kUnaryKernelMinLen = kLoopCost.unary_kernel_min_len;
 // A loop of up to this many trips may evaluate its index values for every
 // trip while it is vectorized.
 constexpr int64_t kKnownLanesMax = int64_t{1} << 16;
@@ -1900,9 +1902,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               break;
             }
             const size_t header = (size_t)outcome_idata_header(opcode);
-            const bool grouped = opcode == OP_BINOMIAL_LPMF ||
-                                 opcode == OP_BINOMIAL_LOGIT_LPMF ||
-                                 opcode == OP_BETA_BINOMIAL_LPMF;
+            const bool grouped = is_grouped_int_density(opcode);
             // The scalar call's idata on trip t of the tile.
             vector<int32_t> lane_idata(site->idata.begin(), site->idata.end());
             // Each integer argument's values on every trip.
@@ -2365,7 +2365,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and
     // adjoints tile-sized so they fit in L2 cache and bound peak RSS.
-    constexpr int64_t kStripMineTile = 4096;
+    constexpr int64_t kStripMineTile = kLoopCost.strip_mine_tile;
     static_assert(kStripMineTile >= 2 * kFoldMinTerms);
     static_assert(kStripMineTile / 2 >= 2 * kFoldMinTerms);
     bool done = false;
@@ -2551,8 +2551,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       return OpId{};
     const KernelSite& s = m.sites[c.aux];
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
-        s.opcode == OP_BINOMIAL_LPMF || s.opcode == OP_BINOMIAL_LOGIT_LPMF ||
-        s.opcode == OP_BETA_BINOMIAL_LPMF || s.udata || s.stateful ||
+        is_grouped_int_density(s.opcode) || s.udata || s.stateful ||
         DensityMode::of(s.variant).elementwise)
       return OpId{};
     const bool outcomes =
@@ -3191,9 +3190,8 @@ void peel_trips(Module& m, const FnInfo& J, OpId oi, int64_t lo, int64_t hi) {
 }
 
 // A loop of at most this many trips, inside another loop, is unrolled for
-// vectorize_loops, when its copies hold at most kInnerUnrollOps ops.
-constexpr int64_t kInnerUnrollTrips = 16;
-constexpr int64_t kInnerUnrollOps = 256;
+// vectorize_loops, when its copies stay within kLoopCost.inner_unroll_bytes.
+constexpr int64_t kInnerUnrollTrips = kLoopCost.inner_unroll_max_trips;
 
 // The loops that unroll_inner_loops may unroll, with the outer loop of each.
 vector<std::pair<OpId, OpId>> inner_unroll_loops(const Module& m,
@@ -3219,7 +3217,8 @@ vector<std::pair<OpId, OpId>> inner_unroll_loops(const Module& m,
       if (e.n_regions || stateful_kernel(m, e) || e.kind == OpKind::Rng)
         ok = false;
     }
-    if (ok && (int64_t)body.ops.size() * (hi - lo + 1) <= kInnerUnrollOps)
+    if (ok && estimated_code_bytes(m, op.region_id(0)) * (hi - lo + 1) <=
+                  kLoopCost.inner_unroll_bytes)
       loops.emplace_back(oi, owner);
   }
   return loops;
@@ -3452,17 +3451,8 @@ namespace {
 // ---------------------------------------------------------------------------
 // Loop unswitching
 
-// A loop body larger than this is not copied.
-constexpr int64_t kUnswitchMaxLoopOps = 512;
-// The ops that one function's unswitching may copy in all.
-constexpr int64_t kUnswitchBudgetOps = 4096;
+// A loop body larger than kLoopCost.unswitch_max_loop_bytes is not copied.
 constexpr int kUnswitchMaxRounds = 16;
-
-int64_t subtree_size(const Module& m, RegionId r) {
-  int64_t n = 0;
-  walk_region(m, r, [&](OpId, RegionId) { ++n; });
-  return n;
-}
 
 // One round: every For whose body holds, at its top level, an If or a
 // Select on a condition that the loop does not define becomes If(c) { the
@@ -3508,9 +3498,12 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
       }
     }
     if (cond.v == kNone) return OpId{};
-    const int64_t size = subtree_size(m, body) + 1;
-    if (size > kUnswitchMaxLoopOps || 2 * size > *budget) return OpId{};
-    *budget -= 2 * size;
+    const int64_t body_bytes =
+        estimated_code_bytes(m, body) + estimated_op_bytes(m, loop);
+    if (body_bytes > kLoopCost.unswitch_max_loop_bytes ||
+        2 * body_bytes > *budget)
+      return OpId{};
+    *budget -= 2 * body_bytes;
     const RegionId arms{(uint32_t)m.regions.size()};
     m.regions.resize(m.regions.size() + 2);
     vector<ValueId> loop_outs = outs_of(m, loop);
@@ -3555,7 +3548,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
 
 int pass_unswitch_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
                         PassStats* stats) {
-  int64_t budget = kUnswitchBudgetOps;
+  int64_t budget = kLoopCost.unswitch_budget_bytes;
   int total = 0;
   for (int round = 0; round < kUnswitchMaxRounds; ++round) {
     const int n = unswitch_round(m, fn_idx, &budget);
@@ -4044,7 +4037,8 @@ bool fuse_reads_any(const Module& m, RegionId r,
   return hit;
 }
 
-constexpr int64_t kFuseMinCheckMergeTrips = 48;
+constexpr int64_t kFuseMinCheckMergeTrips =
+    kLoopCost.fuse_min_check_merge_trips;
 
 bool fuse_try_merge_check_pair(Module& m, const FnInfo& I, RegionId r, size_t i,
                                size_t j) {

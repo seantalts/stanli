@@ -155,9 +155,13 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
             break;
           case BinaryOp::Pow:
             // pow(x, 1) is x for every x, NaN and the infinities included,
-            // and its derivative is exactly 1 (pow's pullback t * y * b / x
-            // rounds, and gives NaN at x = 0).
-            if (const_all(m, I, b, 1.0)) forward_to(y, a);
+            // and for scalar/matrix non-var exponents its derivative is
+            // exactly 1 (pow's pullback t * y * b / x rounds, and gives NaN at
+            // x = 0). Under kPowZeroBaseGuarded (var or Eigen-leaf exponent),
+            // Stan Math yields partial 0 at x = 0, so folding would change
+            // the derivative there.
+            if (op.law != kPowZeroBaseGuarded && const_all(m, I, b, 1.0))
+              forward_to(y, a);
             break;
           case BinaryOp::Fmax:
           case BinaryOp::Fmin: {
@@ -767,6 +771,7 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   // The values of Consts, and of Args when the module's own data is
   // bound, are there before any op runs, as InterpRunner's prefill made
   // them: a caller may run an op without running its Const operand.
+  prefilled_.assign(m.types.size(), 0);
   const bool own_data = frame_.data && frame_.data == m.data_pool.data();
   for (uint32_t oi = 0; oi < (uint32_t)m.num_ops(); ++oi) {
     const Op op = m.op(OpId{oi});
@@ -780,6 +785,7 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
     if (end > (arg ? m.data_pool.size() : m.pool.size())) continue;
     std::memcpy(vals_.data() + m.val_offset[y.v], src + op.aux,
                 (size_t)n * sizeof(double));
+    prefilled_[y.v] = 1;
   }
 }
 FoldEvaluator::~FoldEvaluator() {

@@ -3423,5 +3423,18 @@ int main() {
     expect_eq("skew_normal_cdf tiny scale dy matches subnormal exp", sn.grad[0],
               want_sn_subnormal);
   }
+  // Large-population hypergeometric_lpmf must avoid 3-lgamma cancellation.
+  {
+    const std::vector<IntegerDensityArgument> args{
+        {{1}, true}, {{1}, true}, {{1000000000}, true}, {{1000000000}, true}};
+    const std::vector<int> packed = pack_all_integer_density_arguments(args);
+    const double got = evaluate_packed_all_integer_density(
+        AllIntegerDensity::HypergeometricLpmf, packed.data(),
+        static_cast<int64_t>(packed.size()), false);
+    const double want =
+        stan::math::hypergeometric_lpmf<false>(1, 1, 1000000000, 1000000000);
+    expect_true("hypergeometric_lpmf large population matches Stan Math",
+                std::fabs(got - want) <= 1e-12 * std::fabs(want));
+  }
   return finish("test_densities");
 }

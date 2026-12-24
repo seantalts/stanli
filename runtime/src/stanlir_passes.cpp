@@ -3392,6 +3392,8 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
   return changed;
 }
 
+}  // namespace
+namespace pass_detail {
 // Rewrites binomial_lpmf(n, N, inv_logit(eta)) to a finite-guarded
 // binomial_logit_lpmf(n, N, eta) so finite inputs skip inv_logit + log + log1m
 // while eta = +-Inf / NaN preserve exact binomial_lpmf(n, N, inv_logit(eta))
@@ -3405,8 +3407,38 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
     new_ops.reserve(orig_ops.size());
     std::unordered_set<uint32_t> moved_ops;
 
+    auto is_binomial_logit_guard = [&](const Op& if_op) -> bool {
+      if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 1)
+        return false;
+      const auto& t_ops = m.region(if_op.region_id(0)).ops;
+      const auto& e_ops = m.region(if_op.region_id(1)).ops;
+      if (t_ops.size() < 2 || e_ops.size() < 2) return false;
+      if (m.op(t_ops.back()).kind != OpKind::Yield ||
+          m.op(e_ops.back()).kind != OpKind::Yield)
+        return false;
+      const Op t_call = m.op(t_ops[t_ops.size() - 2]);
+      const Op e_call = m.op(e_ops[e_ops.size() - 2]);
+      if (t_call.kind != OpKind::CallKernel ||
+          (KernelCall)t_call.sub != KernelCall::Forward || t_call.n_in != 1 ||
+          t_call.aux >= m.sites.size() ||
+          m.sites[t_call.aux].opcode != OP_BINOMIAL_LOGIT_LPMF)
+        return false;
+      if (e_call.kind != OpKind::CallKernel ||
+          (KernelCall)e_call.sub != KernelCall::Forward || e_call.n_in != 1 ||
+          e_call.aux >= m.sites.size() ||
+          m.sites[e_call.aux].opcode != OP_BINOMIAL_LPMF)
+        return false;
+      const OpId inv_id = I.def(m.in(e_call, 0));
+      if (!inv_id.valid()) return false;
+      const Op inv_op = m.op(inv_id);
+      return inv_op.kind == OpKind::Unary &&
+             (UnaryOp)inv_op.sub == UnaryOp::InvLogit && inv_op.n_in == 1 &&
+             m.in(inv_op, 0) == m.in(t_call, 0);
+    };
+
     for (OpId oi : orig_ops) {
       const Op op = m.op(oi);
+      if (is_binomial_logit_guard(op)) continue;
       for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
     }
 
@@ -3508,8 +3540,7 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
   walk(m.functions[fn_idx].body);
   return changed;
 }
-
-}  // namespace
+}  // namespace pass_detail
 
 PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
@@ -3935,7 +3966,8 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     vectorize_for_interp(m, fn_idx, &st, opt.block_loops);
     check("vectorize_for_interp");
   }
-  if (opt.const_fold && rewrite_binomial_inv_logit(m, fn_idx) > 0) {
+  if (opt.const_fold &&
+      pass_detail::rewrite_binomial_inv_logit(m, fn_idx) > 0) {
     check("rewrite_binomial_inv_logit");
   }
   if (opt.dce) {

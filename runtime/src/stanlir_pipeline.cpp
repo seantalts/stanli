@@ -161,6 +161,11 @@ class ModelPipeline {
     if (passes_.vectorize_for_interp) {
       pass_vectorize_for_interp(m_, fn_, nullptr, opt_.block_loops);
       stage("vectorize_for_interp");
+      // Vectorization can expose binomial_lpmf(n, N, inv_logit(eta)) patterns
+      // that were still loops when run_stanlir_passes ran.
+      if (opt_.const_fold &&
+          pass_detail::rewrite_binomial_inv_logit(m_, fn_) > 0)
+        stage("rewrite_binomial_inv_logit");
     }
     // Before the GLM fusion, which would take the GLM calls that this
     // collapses, and before stdlib inlining, which turns the densities into

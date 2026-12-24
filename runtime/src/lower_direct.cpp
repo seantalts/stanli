@@ -466,10 +466,12 @@ class DirectHost {
     ir::ModelPasses mp;
     // Generated code runs a vectorized loop's whole-container ops faster
     // than it runs the scalar loop, so every build vectorizes.
+    mp.enabled = lo_.compile_options.optimize_ir;
     mp.vectorize_for_interp = true;
     mp.unique_rows = lo_.compile_options.unique_rows;
     mp.outline_parfor = lo_.compile_options.outline_parfor;
     mp.unique_row_stats = lo_.compile_options.unique_row_stats;
+    mp.pre_opt_hook = lo_.compile_options.pre_opt_hook;
     return mp;
   }
 

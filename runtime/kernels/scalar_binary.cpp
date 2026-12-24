@@ -25,63 +25,53 @@
 // propagates to it. Each rule therefore takes the activity of both sides as
 // template arguments and follows the vv, vd or dv overload.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/optable.hpp>
-
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/atan2.hpp>
-#include <stan/math/prim/fun/bessel_first_kind.hpp>
-#include <stan/math/prim/fun/bessel_second_kind.hpp>
 #include <stan/math/prim/fun/beta.hpp>
-#include <stan/math/prim/fun/binary_log_loss.hpp>
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
+#include <stan/math/prim/fun/boost_policy.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/erf.hpp>
 #include <stan/math/prim/fun/exp.hpp>
 #include <stan/math/prim/fun/expm1.hpp>
-#include <stan/math/prim/fun/falling_factorial.hpp>
-#include <stan/math/prim/fun/fdim.hpp>
 #include <stan/math/prim/fun/fmax.hpp>
 #include <stan/math/prim/fun/fmin.hpp>
-#include <stan/math/prim/fun/fmod.hpp>
 #include <stan/math/prim/fun/gamma_p.hpp>
 #include <stan/math/prim/fun/gamma_q.hpp>
 #include <stan/math/prim/fun/grad_reg_inc_gamma.hpp>
 #include <stan/math/prim/fun/grad_reg_lower_inc_gamma.hpp>
-#include <stan/math/prim/fun/hypergeometric_1F0.hpp>
 #include <stan/math/prim/fun/hypot.hpp>
 #include <stan/math/prim/fun/inv.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
 #include <stan/math/prim/fun/is_any_nan.hpp>
 #include <stan/math/prim/fun/is_inf.hpp>
 #include <stan/math/prim/fun/lbeta.hpp>
-#include <stan/math/prim/fun/ldexp.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
-#include <stan/math/prim/fun/lmgamma.hpp>
-#include <stan/math/prim/fun/lmultiply.hpp>
 #include <stan/math/prim/fun/log.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
 #include <stan/math/prim/fun/log1p.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
-#include <stan/math/prim/fun/log_falling_factorial.hpp>
 #include <stan/math/prim/fun/log_inv_logit_diff.hpp>
 #include <stan/math/prim/fun/log_modified_bessel_first_kind.hpp>
-#include <stan/math/prim/fun/log_rising_factorial.hpp>
 #include <stan/math/prim/fun/log_sum_exp.hpp>
 #include <stan/math/prim/fun/modified_bessel_first_kind.hpp>
-#include <stan/math/prim/fun/modified_bessel_second_kind.hpp>
 #include <stan/math/prim/fun/multiply_log.hpp>
 #include <stan/math/prim/fun/owens_t.hpp>
-#include <stan/math/prim/fun/rising_factorial.hpp>
 #include <stan/math/prim/fun/square.hpp>
 #include <stan/math/prim/fun/tgamma.hpp>
-#include <stan/math/prim/fun/to_int.hpp>
+#include <boost/math/special_functions/bessel.hpp>
+#include <boost/math/special_functions/factorials.hpp>
 #include <boost/math/special_functions/gamma.hpp>
+#include <boost/math/special_functions/hypergeometric_1F0.hpp>
 #include <boost/math/tools/rational.hpp>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace stanli {
@@ -241,7 +231,10 @@ struct HypotRule {
 
 struct Hypergeometric1F0Rule {
   static double value(double a, double z) {
-    return stan::math::hypergeometric_1F0(a, z);
+    stanli::checks::check_less("hypergeometric_1F0", "abs(z)", std::fabs(z),
+                               1.0);
+    return boost::math::hypergeometric_1F0(a, z,
+                                           stan::math::boost_policy_t<>());
   }
   template <bool A0, bool A1>
   static void chain(double a, double z, double rtn, double g, double& la,
@@ -318,7 +311,8 @@ struct LchooseRule {
 
 struct LmultiplyRule {
   static double value(double a, double b) {
-    return stan::math::lmultiply(a, b);
+    if (a == 0.0 && b == 0.0) return 0.0;
+    return a * std::log(b);
   }
   template <bool A0, bool A1>
   static void chain(double a, double b, double, double g, double& la,
@@ -330,7 +324,10 @@ struct LmultiplyRule {
 
 struct LogFallingFactorialRule {
   static double value(double a, double b) {
-    return stan::math::log_falling_factorial(a, b);
+    if (stan::math::is_any_nan(a, b)) return stan::math::NOT_A_NUMBER;
+    stanli::checks::check_positive("log_falling_factorial", "first argument",
+                                   a);
+    return stan::math::lgamma(a + 1.0) - stan::math::lgamma(a - b + 1.0);
   }
   template <bool A0, bool A1>
   static void chain(double a, double b, double, double g, double& la,
@@ -363,7 +360,9 @@ struct LogInvLogitDiffRule {
 
 struct LogRisingFactorialRule {
   static double value(double a, double b) {
-    return stan::math::log_rising_factorial(a, b);
+    if (stan::math::is_any_nan(a, b)) return stan::math::NOT_A_NUMBER;
+    stanli::checks::check_positive("log_rising_factorial", "first argument", a);
+    return stan::math::lgamma(a + b) - stan::math::lgamma(a);
   }
   template <bool A0, bool A1>
   static void chain(double a, double b, double, double g, double& la,
@@ -677,6 +676,14 @@ STANLI_BINARY_RULE(OP_LOG_MODIFIED_BESSEL_1, LogModifiedBessel1Rule)
 STANLI_BINARY_RULE(OP_LOG_RISING_FACTORIAL, LogRisingFactorialRule)
 STANLI_BINARY_RULE(OP_OWENS_T, OwensTRule)
 #undef STANLI_BINARY_RULE
+template <>
+struct BinaryRule<OP_FMAX> {
+  static double value(double a, double b) { return stan::math::fmax(a, b); }
+};
+template <>
+struct BinaryRule<OP_FMIN> {
+  static double value(double a, double b) { return stan::math::fmin(a, b); }
+};
 
 template <typename Rule, bool A0, bool A1>
 void binary_rule_bwd_typed(KernelCtx& ctx) {
@@ -828,10 +835,10 @@ void binary_bwd_for(KernelCtx& ctx) {
     binary_rule_bwd<BinaryRule<Code>>(ctx);
 }
 
-#define STANLI_DEFINE_BINARY(code, name, fn)                                  \
-  void name##_2fwd(KernelCtx& ctx) {                                          \
-    binary_fwd(ctx, [](double x, double z) { return stan::math::fn(x, z); }); \
-  }                                                                           \
+#define STANLI_DEFINE_BINARY(code, name, fn)  \
+  void name##_2fwd(KernelCtx& ctx) {          \
+    binary_fwd(ctx, BinaryRule<code>::value); \
+  }                                           \
   void name##_2bwd(KernelCtx& ctx) { binary_bwd_for<code>(ctx); }
 STANLI_SCALAR_BINARY_LIST(STANLI_DEFINE_BINARY)
 #undef STANLI_DEFINE_BINARY
@@ -853,8 +860,13 @@ void binary_integer_fwd(KernelCtx& ctx, uint16_t opcode) {
 void binary_integer_bwd(KernelCtx&) {}
 
 void to_int_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] = stan::math::to_int(ctx.in[0].data[i]);
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const double x = ctx.in[0].data[i];
+    stanli::checks::check_bounded("to_int", "x", x,
+                                  std::numeric_limits<int>::min(),
+                                  std::numeric_limits<int>::max());
+    ctx.out.data[i] = static_cast<int>(x);
+  }
 }
 
 #define STANLI_DEFINE_BINARY_INTEGER(code, name, fn) \
@@ -898,24 +910,37 @@ struct IntLane {
 // take the real side first whatever the function's own argument order; the
 // int side never has an adjoint.
 
+inline double eval_bessel_first_kind(int v, double a) {
+  stanli::checks::check_not_nan("bessel_first_kind", "z", a);
+  return boost::math::cyl_bessel_j(v, a);
+}
+inline double eval_falling_factorial(double a, int b) {
+  stanli::checks::check_not_nan("falling_factorial", "first argument", a);
+  stanli::checks::check_nonnegative("falling_factorial", "second argument", b);
+  return boost::math::falling_factorial(a, b, stan::math::boost_policy_t<>());
+}
+inline double eval_rising_factorial(double a, int b) {
+  stanli::checks::check_not_nan("rising_factorial", "first argument", a);
+  stanli::checks::check_nonnegative("rising_factorial", "second argument", b);
+  return boost::math::rising_factorial(a, b, stan::math::boost_policy_t<>());
+}
+
 struct BesselFirstKindRule {
-  static double value(double a, int v) {
-    return stan::math::bessel_first_kind(v, a);
-  }
+  static double value(double a, int v) { return eval_bessel_first_kind(v, a); }
   static void chain(double a, int v, double ret_val, double g, double& la) {
     const double precomp_bessel =
-        v * ret_val / a - stan::math::bessel_first_kind(v + 1, a);
+        v * ret_val / a - eval_bessel_first_kind(v + 1, a);
     la += g * precomp_bessel;
   }
 };
 
 struct BesselSecondKindRule {
   static double value(double a, int v) {
-    return stan::math::bessel_second_kind(v, a);
+    return boost::math::cyl_neumann(v, a);
   }
   static void chain(double a, int v, double ret_val, double g, double& la) {
     const double precomp_bessel =
-        v * ret_val / a - stan::math::bessel_second_kind(v + 1, a);
+        v * ret_val / a - boost::math::cyl_neumann(v + 1, a);
     la += g * precomp_bessel;
   }
 };
@@ -934,12 +959,12 @@ struct ModifiedBesselFirstKindRule {
 
 struct ModifiedBesselSecondKindRule {
   static double value(double b, int v) {
-    return stan::math::modified_bessel_second_kind(v, b);
+    return boost::math::cyl_bessel_k(v, b);
   }
   static void chain(double b, int v, double, double g, double& lb) {
     const double ad = v;
-    lb -= g * (ad * stan::math::modified_bessel_second_kind(v, b) / b +
-               stan::math::modified_bessel_second_kind(v - 1, b));
+    lb -= g * (ad * boost::math::cyl_bessel_k(v, b) / b +
+               boost::math::cyl_bessel_k(v - 1, b));
   }
 };
 
@@ -956,7 +981,15 @@ struct BinaryLogLossRule {
 };
 
 struct LmgammaRule {
-  static double value(double b, int k) { return stan::math::lmgamma(k, b); }
+  static double value(double b, int k) {
+    const double result = k * (k - 1) * stan::math::LOG_PI_OVER_FOUR;
+    if (k <= 0) return result;
+    const Eigen::ArrayXd seq = Eigen::ArrayXd::LinSpaced(k, 1, k);
+    Eigen::ArrayXd terms(k);
+    for (int i = 0; i < k; ++i)
+      terms[i] = stan::math::lgamma(b + (1.0 - seq[i]) / 2.0);
+    return result + terms.sum();
+  }
   static void chain(double b, int k, double, double g, double& lb) {
     const double ad = k;
     double deriv = 0;
@@ -967,9 +1000,7 @@ struct LmgammaRule {
 };
 
 struct FallingFactorialRule {
-  static double value(double a, int b) {
-    return stan::math::falling_factorial(a, b);
-  }
+  static double value(double a, int b) { return eval_falling_factorial(a, b); }
   static void chain(double a, int b, double val, double g, double& la) {
     const double digamma_ab =
         stan::math::digamma(a + 1) - stan::math::digamma(a - b + 1);
@@ -978,20 +1009,18 @@ struct FallingFactorialRule {
 };
 
 struct RisingFactorialRule {
-  static double value(double a, int b) {
-    return stan::math::rising_factorial(a, b);
-  }
+  static double value(double a, int b) { return eval_rising_factorial(a, b); }
   static void chain(double a, int b, double, double g, double& la) {
     const double bd = b;
-    la += g * stan::math::rising_factorial(a, b) *
+    la += g * eval_rising_factorial(a, b) *
           (stan::math::digamma(a + bd) - stan::math::digamma(a));
   }
 };
 
 struct LdexpRule {
-  static double value(double a, int b) { return stan::math::ldexp(a, b); }
+  static double value(double a, int b) { return std::ldexp(a, b); }
   static void chain(double, int b, double, double g, double& la) {
-    la += stan::math::ldexp(g, b);
+    la += std::ldexp(g, b);
   }
 };
 
@@ -1050,22 +1079,20 @@ void binary_int_fwd(KernelCtx& ctx, F&& f) {
 
 // Both macros hand their lambda (real, int) and put the two back in the
 // function's own order, so the kernel templates stay ignorant of it.
-#define STANLI_DEFINE_BINARY_INT_FIRST(code, name, fn)              \
-  void name##_2fwd(KernelCtx& ctx) {                                \
-    binary_int_fwd<true>(                                           \
-        ctx, [](double x, int k) { return stan::math::fn(k, x); }); \
-  }                                                                 \
+#define STANLI_DEFINE_BINARY_INT_FIRST(code, name, fn) \
+  void name##_2fwd(KernelCtx& ctx) {                   \
+    binary_int_fwd<true>(ctx, IntRule<code>::value);   \
+  }                                                    \
   void name##_2bwd(KernelCtx& ctx) { binary_int_bwd<true, IntRule<code>>(ctx); }
 STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_DEFINE_BINARY_INT_FIRST)
 #undef STANLI_DEFINE_BINARY_INT_FIRST
 
-#define STANLI_DEFINE_BINARY_INT_SECOND(code, name, fn)             \
-  void name##_2fwd(KernelCtx& ctx) {                                \
-    binary_int_fwd<false>(                                          \
-        ctx, [](double x, int k) { return stan::math::fn(x, k); }); \
-  }                                                                 \
-  void name##_2bwd(KernelCtx& ctx) {                                \
-    binary_int_bwd<false, IntRule<code>>(ctx);                      \
+#define STANLI_DEFINE_BINARY_INT_SECOND(code, name, fn) \
+  void name##_2fwd(KernelCtx& ctx) {                    \
+    binary_int_fwd<false>(ctx, IntRule<code>::value);   \
+  }                                                     \
+  void name##_2bwd(KernelCtx& ctx) {                    \
+    binary_int_bwd<false, IntRule<code>>(ctx);          \
   }
 STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEFINE_BINARY_INT_SECOND)
 #undef STANLI_DEFINE_BINARY_INT_SECOND

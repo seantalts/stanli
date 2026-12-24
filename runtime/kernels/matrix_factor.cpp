@@ -3,6 +3,7 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/jit_small_linalg.hpp>
+#include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/cholesky_decompose.hpp>
 #include <stan/math/prim/fun/inverse.hpp>
@@ -80,8 +81,8 @@ void check_cholesky_input(const KernelCtx& ctx, const char* function,
     for (int64_t i = 0; i < total; ++i) nonfinite |= !std::isfinite(p[i]);
     if (!nonfinite) return;
   }
-  stan::math::check_symmetric(function, "m", a);
-  stan::math::check_not_nan(function, "m", a);
+  stanli::checks::check_symmetric(function, "m", a);
+  stanli::checks::check_not_nan(function, "m", a);
 }
 
 void chol_fwd(KernelCtx& ctx) {
@@ -100,8 +101,8 @@ void chol_fwd(KernelCtx& ctx) {
         for (int64_t i = 0; i < j; ++i) l[i + j * n] = 0.0;
       }
       if (!positive)
-        stan::math::throw_domain_error(function, "Matrix",
-                                       " is not positive definite", "m");
+        stanli::checks::throw_domain_error(function, "Matrix",
+                                           " is not positive definite", "m");
       return;
     }
   }
@@ -112,7 +113,8 @@ void chol_fwd(KernelCtx& ctx) {
   if (n >= 1 && n <= 4) {
     double* l = ctx.out.data;
     if (jit_small_linalg::potrf_lower(n, ctx.in[0].data, n, l, n,
-                                      stan::math::CONSTRAINT_TOLERANCE) == 0)
+                                      stanli::checks::kConstraintTolerance) ==
+        0)
       return;
   }
 #endif
@@ -134,8 +136,8 @@ void chol_fwd(KernelCtx& ctx) {
           : (Eigen::LLT<Eigen::Ref<MatD>>(l).info() == Eigen::Success &&
              (l.diagonal().array() > 0.0).all());
   if (!ok)
-    stan::math::throw_domain_error(function, "Matrix",
-                                   " is not positive definite", "m");
+    stanli::checks::throw_domain_error(function, "Matrix",
+                                       " is not positive definite", "m");
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
 // Fast scalar reverse pass for Cholesky (L = chol(A)) when n <= 2.

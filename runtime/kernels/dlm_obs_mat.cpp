@@ -3,6 +3,7 @@
 // dlm_obs_impl.hpp.
 #include "dlm_obs_impl.hpp"
 
+#include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 
 namespace stanli {
@@ -11,15 +12,15 @@ namespace {
 
 [[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
   if (q < 0.0) {
-    stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
-                                   "", "");
+    stanli::checks::throw_domain_error("invese_spd",
+                                       "matrix not positive definite", "", "");
   }
   const Eigen::Matrix<double, 1, 1> diag =
       Eigen::Matrix<double, 1, 1>::Constant(q);
-  stan::math::check_positive("inverse_spd", "matrix not positive definite",
-                             diag);
-  stan::math::throw_domain_error("invese_spd", "matrix not positive definite",
-                                 "", "");
+  stanli::checks::check_positive("inverse_spd", "matrix not positive definite",
+                                 diag);
+  stanli::checks::throw_domain_error("invese_spd",
+                                     "matrix not positive definite", "", "");
   // Stan Math does not declare throw_domain_error [[noreturn]].
   throw std::logic_error("throw_domain_error returned");
 }
@@ -45,8 +46,9 @@ double forward_mat_1x1(int64_t T, bool include_const, bool need_stash,
     const double Q = (F * R) * F + V;
     if (!(Q > 0.0)) throw_inverse_spd_not_pd_1x1(Q);
     if (Q <= 1e-16) {
-      stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
-                                     0.0, "matrix is negative definite");
+      stanli::checks::throw_domain_error("log_determinant_spd",
+                                         "matrix argument", 0.0,
+                                         "matrix is negative definite");
     }
     const double Q_inv = 1.0 / Q;
     const double e = y[t] - f;
@@ -213,8 +215,9 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
       const double q = Q(0, 0);
       if (!(q > 0.0)) throw_inverse_spd_not_pd_1x1(q);
       if (q <= 1e-16) {
-        stan::math::throw_domain_error("log_determinant_spd", "matrix argument",
-                                       0.0, "matrix is negative definite");
+        stanli::checks::throw_domain_error("log_determinant_spd",
+                                           "matrix argument", 0.0,
+                                           "matrix is negative definite");
       }
       Q_inv(0, 0) = 1.0 / q;
       log_det = std::log(q);
@@ -223,24 +226,24 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
       symmetrize_inplace(Q_sym);
       ldlt.compute(Q_sym);
       if (ldlt.info() != Eigen::Success) {
-        stan::math::throw_domain_error("invese_spd", "LDLT factor failed", "",
-                                       "");
+        stanli::checks::throw_domain_error("invese_spd", "LDLT factor failed",
+                                           "", "");
       }
       if (!ldlt.isPositive()) {
-        stan::math::throw_domain_error("invese_spd",
-                                       "matrix not positive definite", "", "");
+        stanli::checks::throw_domain_error(
+            "invese_spd", "matrix not positive definite", "", "");
       }
       const auto diag = ldlt.vectorD();
       for (Eigen::Index k = 0; k < r; ++k) {
         const double dk = diag[k];
         if (!(dk > 0.0)) {
-          stan::math::check_positive("inverse_spd",
-                                     "matrix not positive definite", diag);
+          stanli::checks::check_positive("inverse_spd",
+                                         "matrix not positive definite", diag);
         }
         if (dk <= 1e-16) {
-          stan::math::throw_domain_error("log_determinant_spd",
-                                         "matrix argument", 0.0,
-                                         "matrix is negative definite");
+          stanli::checks::throw_domain_error("log_determinant_spd",
+                                             "matrix argument", 0.0,
+                                             "matrix is negative definite");
         }
         log_det += std::log(dk);
       }

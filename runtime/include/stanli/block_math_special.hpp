@@ -94,86 +94,16 @@ using veclift::math_tables::kErfcNearN1;
 using veclift::math_tables::kErfcR0Thresh;
 using veclift::math_tables::kErfcR2Thresh;
 
-STANLI_BLOCK_ALWAYS_INLINE double erfc_sel(bool c, double a, double b) {
-  return c ? a : b;
-}
-
-// erfc(x) for |x| < kErfcNearMax.
+// erfc(x) for |x| < kErfcNearMax (delegates to veclift::math_formulas).
 STANLI_BLOCK_ALWAYS_INLINE double erfc_near(double x) noexcept {
-  const double a = std::fabs(x);
-  const bool r0 = a < kErfcR0Thresh;
-  const double v = r0 ? x * x : a - 1.0;
-  // pp0..pp4 / 1 + qq1..qq5 for r0, pa0..pa6 / 1 + qa1..qa6 otherwise.
-  const double n6 = erfc_sel(r0, kErfcNearN0[6], kErfcNearN1[6]);
-  const double n5 = erfc_sel(r0, kErfcNearN0[5], kErfcNearN1[5]);
-  const double n4 = erfc_sel(r0, kErfcNearN0[4], kErfcNearN1[4]);
-  const double n3 = erfc_sel(r0, kErfcNearN0[3], kErfcNearN1[3]);
-  const double n2 = erfc_sel(r0, kErfcNearN0[2], kErfcNearN1[2]);
-  const double n1 = erfc_sel(r0, kErfcNearN0[1], kErfcNearN1[1]);
-  const double n0 = erfc_sel(r0, kErfcNearN0[0], kErfcNearN1[0]);
-  const double d6 = erfc_sel(r0, kErfcNearD0[5], kErfcNearD1[5]);
-  const double d5 = erfc_sel(r0, kErfcNearD0[4], kErfcNearD1[4]);
-  const double d4 = erfc_sel(r0, kErfcNearD0[3], kErfcNearD1[3]);
-  const double d3 = erfc_sel(r0, kErfcNearD0[2], kErfcNearD1[2]);
-  const double d2 = erfc_sel(r0, kErfcNearD0[1], kErfcNearD1[1]);
-  const double d1 = erfc_sel(r0, kErfcNearD0[0], kErfcNearD1[0]);
-  const double p = madd(
-      v, madd(v, madd(v, madd(v, madd(v, madd(v, n6, n5), n4), n3), n2), n1),
-      n0);
-  const double q = madd(
-      v, madd(v, madd(v, madd(v, madd(v, madd(v, d6, d5), d4), d3), d2), d1),
-      1.0);
-  const double y = p / q;
-  const double xy = x * y;
-  const double e0 = x < 0.25 ? 1.0 - (x + xy) : 0.5 - ((x - 0.5) + xy);
-  const double e1 = x > 0.0 ? (1.0 - kErfcErx) - y : 1.0 + (kErfcErx + y);
-  return r0 ? e0 : e1;
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::erfc_near(ops, x);
 }
 
 // erfc(x) for |x| >= kErfcNearMax, infinities and NaN included.
 STANLI_BLOCK_ALWAYS_INLINE double erfc_far(double x) noexcept {
-  const double a0 = std::fabs(x);
-  const double a = a0 < kErfcClamp ? a0 : kErfcClamp;  // NaN takes 27.5 too
-  const bool r2 = a < kErfcR2Thresh;  // 1/0.35 (fdlibm: 0x4006db6d)
-  const double s = 1.0 / (a * a);
-  // ra0..ra7 / 1 + sa1..sa8 for r2, rb0..rb6 / 1 + sb1..sb7 otherwise.
-  const double n7 = erfc_sel(r2, kErfcFarN2[7], kErfcFarN3[7]);
-  const double n6 = erfc_sel(r2, kErfcFarN2[6], kErfcFarN3[6]);
-  const double n5 = erfc_sel(r2, kErfcFarN2[5], kErfcFarN3[5]);
-  const double n4 = erfc_sel(r2, kErfcFarN2[4], kErfcFarN3[4]);
-  const double n3 = erfc_sel(r2, kErfcFarN2[3], kErfcFarN3[3]);
-  const double n2 = erfc_sel(r2, kErfcFarN2[2], kErfcFarN3[2]);
-  const double n1 = erfc_sel(r2, kErfcFarN2[1], kErfcFarN3[1]);
-  const double n0 = erfc_sel(r2, kErfcFarN2[0], kErfcFarN3[0]);
-  const double d8 = erfc_sel(r2, kErfcFarD2[7], kErfcFarD3[7]);
-  const double d7 = erfc_sel(r2, kErfcFarD2[6], kErfcFarD3[6]);
-  const double d6 = erfc_sel(r2, kErfcFarD2[5], kErfcFarD3[5]);
-  const double d5 = erfc_sel(r2, kErfcFarD2[4], kErfcFarD3[4]);
-  const double d4 = erfc_sel(r2, kErfcFarD2[3], kErfcFarD3[3]);
-  const double d3 = erfc_sel(r2, kErfcFarD2[2], kErfcFarD3[2]);
-  const double d2 = erfc_sel(r2, kErfcFarD2[1], kErfcFarD3[1]);
-  const double d1 = erfc_sel(r2, kErfcFarD2[0], kErfcFarD3[0]);
-  const double r = madd(
-      s,
-      madd(s,
-           madd(s, madd(s, madd(s, madd(s, madd(s, n7, n6), n5), n4), n3), n2),
-           n1),
-      n0);
-  const double q = madd(
-      s,
-      madd(s,
-           madd(s,
-                madd(s, madd(s, madd(s, madd(s, madd(s, d8, d7), d6), d5), d4),
-                     d3),
-                d2),
-           d1),
-      1.0);
-  const double z = bits_double(double_bits(a) & 0xFFFFFFFF00000000ULL);
-  const double hi = -(z * z) - kErfcHiOff;
-  const double lo = (z - a) * (z + a) + r / q;
-  const double e = (exp_tab_dd<kErfcExpBias>(hi, lo) / a) * kErfcExpUnscale;
-  const double y = x > 0.0 ? e : 2.0 - e;
-  return x == x ? y : x;
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::erfc_far(ops, x);
 }
 
 // Whether erfc_scalar / erfc_slope_scalar / block_erfc / block_erfc_slope run
@@ -270,105 +200,22 @@ using veclift::math_tables::kLgammaU;
 using veclift::math_tables::kLgammaV;
 using veclift::math_tables::kLgammaW;
 
-STANLI_BLOCK_ALWAYS_INLINE uint32_t high_word(double x) noexcept {
-  return static_cast<uint32_t>(double_bits(x) >> 32);
-}
-
-// lgamma(x) for kLgammaLaneMin <= x < 2: lgamma(x) = -log(x) + lgamma(x + 1)
-// below 0.9, then one of three expansions, around 1, around the minimum at
-// 1.4616 and around 2, chosen by the high word of x as in fdlibm.
+// lgamma(x) for kLgammaLaneMin <= x < 2 (delegates to veclift::math_formulas).
 STANLI_BLOCK_ALWAYS_INLINE double lgamma_lane_small(double x) noexcept {
-  const uint32_t ix = high_word(x);
-  const bool lo = ix <= kLgammaLoMaxHi;  // x < 0.9
-  const bool i0 = lo ? ix >= kLgammaLoI0Hi : ix >= kLgammaHiI0Hi;
-  const bool i1 = !i0 && (lo ? ix >= kLgammaLoI1Hi : ix >= kLgammaHiI1Hi);
-  const double y = lo ? (i0   ? 1.0 - x
-                         : i1 ? x - (kLgammaTC - 1.0)
-                              : x)
-                      : (i0   ? 2.0 - x
-                         : i1 ? x - kLgammaTC
-                              : x - 1.0);
-  const double r0 = lo ? -log_normal(x) : 0.0;
-  const double z = y * y;
-  const double pa1 =
-      kLgammaA[0] +
-      z * (kLgammaA[2] +
-           z * (kLgammaA[4] +
-                z * (kLgammaA[6] + z * (kLgammaA[8] + z * kLgammaA[10]))));
-  const double pa2 =
-      z *
-      (kLgammaA[1] +
-       z * (kLgammaA[3] +
-            z * (kLgammaA[5] +
-                 z * (kLgammaA[7] + z * (kLgammaA[9] + z * kLgammaA[11])))));
-  const double ra = (y * pa1 + pa2) - 0.5 * y;
-  const double w = z * y;
-  const double pt1 =
-      kLgammaT[0] +
-      w * (kLgammaT[3] +
-           w * (kLgammaT[6] + w * (kLgammaT[9] + w * kLgammaT[12])));
-  const double pt2 =
-      kLgammaT[1] +
-      w * (kLgammaT[4] +
-           w * (kLgammaT[7] + w * (kLgammaT[10] + w * kLgammaT[13])));
-  const double pt3 =
-      kLgammaT[2] +
-      w * (kLgammaT[5] +
-           w * (kLgammaT[8] + w * (kLgammaT[11] + w * kLgammaT[14])));
-  const double rt = kLgammaTF + (z * pt1 - (kLgammaTT - w * (pt2 + y * pt3)));
-  const double pu =
-      y * (kLgammaU[0] +
-           y * (kLgammaU[1] +
-                y * (kLgammaU[2] +
-                     y * (kLgammaU[3] + y * (kLgammaU[4] + y * kLgammaU[5])))));
-  const double pv =
-      1.0 + y * (kLgammaV[0] +
-                 y * (kLgammaV[1] +
-                      y * (kLgammaV[2] + y * (kLgammaV[3] + y * kLgammaV[4]))));
-  const double ru = -0.5 * y + pu / pv;
-  return r0 + (i0 ? ra : i1 ? rt : ru);
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::lgamma_small(ops, x);
 }
 
-// lgamma(x) for 2 <= x < 8: a rational function of the fraction of x plus
-// the log of the product (x - 1)(x - 2)...(x - floor(x) + 1).
+// lgamma(x) for 2 <= x < 8 (delegates to veclift::math_formulas).
 STANLI_BLOCK_ALWAYS_INLINE double lgamma_lane_mid(double x) noexcept {
-  const double t = (x + kRoundShift) - kRoundShift;  // nearest integer
-  const double k = t > x ? t - 1.0 : t;              // floor(x)
-  const double y = x - k;
-  const double p =
-      y * (kLgammaS[0] +
-           y * (kLgammaS[1] +
-                y * (kLgammaS[2] +
-                     y * (kLgammaS[3] +
-                          y * (kLgammaS[4] +
-                               y * (kLgammaS[5] + y * kLgammaS[6]))))));
-  const double q =
-      1.0 +
-      y * (kLgammaR[0] +
-           y * (kLgammaR[1] +
-                y * (kLgammaR[2] +
-                     y * (kLgammaR[3] + y * (kLgammaR[4] + y * kLgammaR[5])))));
-  const double r = 0.5 * y + p / q;
-  double z = k >= 7.0 ? y + 6.0 : 1.0;
-  z *= k >= 6.0 ? y + 5.0 : 1.0;
-  z *= k >= 5.0 ? y + 4.0 : 1.0;
-  z *= k >= 4.0 ? y + 3.0 : 1.0;
-  z *= k >= 3.0 ? y + 2.0 : 1.0;
-  return r + log_normal(z);
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::lgamma_mid(ops, x);
 }
 
-// lgamma(x) for 8 <= x < kLgammaLaneMax: Stirling's series.
+// lgamma(x) for 8 <= x < kLgammaLaneMax (delegates to veclift::math_formulas).
 STANLI_BLOCK_ALWAYS_INLINE double lgamma_lane_big(double x) noexcept {
-  const double t = log_normal(x);
-  const double z = 1.0 / x;
-  const double y = z * z;
-  const double w =
-      kLgammaW[0] +
-      z * (kLgammaW[1] +
-           y * (kLgammaW[2] +
-                y * (kLgammaW[3] +
-                     y * (kLgammaW[4] + y * (kLgammaW[5] + y * kLgammaW[6])))));
-  return (x - 0.5) * (t - 1.0) + w;
+  formulas::CoreScalarOps ops;
+  return veclift::math_formulas::lgamma_big(ops, x);
 }
 
 // lgamma(x) for kLgammaLaneMin <= x < kLgammaLaneMax.

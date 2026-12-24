@@ -171,3 +171,107 @@ jobs:
             fuzz-out/*/oom-*
           if-no-files-found: ignore
           retention-days: 30
+
+  # Differential StanLIR fuzzer comparing unoptimized JIT vs full-pipeline
+  # optimized JIT directly (with StanLIR and veclift verification enabled on
+  # both arms) using a rotating nightly seed.
+  stanlir-diff-fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Install build tools
+        run: |
+          tools/with_retry.sh sh -c \
+            'sudo apt-get update && sudo apt-get install -y ninja-build ccache'
+
+      - name: Restore the vendored dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Fetch pinned dependencies
+        run: ./deps/fetch.sh
+
+      - name: Find the last wheels run on main
+        id: wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow wheels.yml \
+            --branch main --event push --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId')
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Install the pinned stanc from that run
+        uses: actions/download-artifact@v4
+        with:
+          name: stanc-linux-x86_64
+          path: deps/stanc3
+          run-id: ${{ steps.wheels.outputs.id }}
+          github-token: ${{ github.token }}
+
+      - name: Check compiler provenance
+        run: |
+          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
+          chmod +x deps/stanc3/stanc
+          ./deps/stanc3/stanc --version
+
+      # This build does not embed stanc3, so stanli_check compiles through
+      # stanli-compile, downloaded from the same main wheels run.
+      - name: Install the portable compiler from that run
+        uses: actions/download-artifact@v4
+        with:
+          name: browser-compilers
+          path: browser-compilers
+          run-id: ${{ steps.wheels.outputs.id }}
+          github-token: ${{ github.token }}
+
+      - name: Stage stanli-compile
+        run: |
+          source tools/stanc_embed/provenance.sh
+          stanc_embed_artifact_matches browser-compilers/stanli-compile \
+            "$STANC3_SRC_SHA" stancjs
+          install -m 755 browser-compilers/stanli-compile \
+            deps/stanc3/stanli-compile
+          deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
+          head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
+
+      - name: Build test_stanlir_fuzzer and MIR fixtures
+        run: |
+          cmake -S . -B build-diff-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DSTANLI_DEBUG_SWITCHES=ON -DSTANLI_ENABLE_JIT=ON
+          cmake --build build-diff-fuzz -j4 \
+            --target test_stanlir_fuzzer stanli_mir_fixtures
+
+      - name: Run differential JIT fuzzer (synthetic + corpus mutations)
+        env:
+          STANLI_VERIFY_IR: "1"
+          STANLI_CPP_JIT_VERIFY: "1"
+        run: |
+          mkdir -p fuzz-out/stanlir-diff
+          seed=$(( ( $(date -u +%Y%m%d) * 100 + ${GITHUB_RUN_NUMBER:-0} % 100 ) & 0x7fffffff ))
+          [ "$seed" -gt 0 ] || seed=1
+          echo "test_stanlir_fuzzer rotating seed: $seed"
+          build-diff-fuzz/test_stanlir_fuzzer --jit-only \
+            --seed "$seed" --cases 500 --max-ops 32 \
+            > fuzz-out/stanlir-diff/log.txt 2>&1
+          build-diff-fuzz/test_stanlir_fuzzer --jit-only \
+            --corpus-dir tests/fixtures --mutations 2 --seed "$seed" \
+            >> fuzz-out/stanlir-diff/log.txt 2>&1
+          tail -n 60 fuzz-out/stanlir-diff/log.txt
+
+      - name: Upload differential fuzzer log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stanlir-diff-fuzz-log
+          path: fuzz-out/stanlir-diff/log.txt
+          if-no-files-found: ignore
+          retention-days: 30

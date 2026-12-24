@@ -1732,5 +1732,37 @@ int main() {
 
   test_kernel_adj_overwrite_contracts();
 
+  // log1m must propagate NaN on both scalar and vector paths while rejecting
+  // finite values > 1.0 and +inf, matching stan::math::log1m.
+  {
+    const Kernel* k = find_kernel(OP_LOG1M);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    auto run_log1m = [&](std::vector<double> in) {
+      std::vector<double> out(in.size(), 0.0);
+      KernelCtx ctx{};
+      ctx.in[0] = {in.data(), static_cast<int64_t>(in.size())};
+      ctx.n_in = 1;
+      ctx.out = {out.data(), static_cast<int64_t>(out.size())};
+      k->forward(ctx);
+      return out;
+    };
+    expect_true("log1m scalar NaN propagates", std::isnan(run_log1m({nan})[0]));
+    expect_true("log1m scalar -inf is +inf", run_log1m({-inf})[0] == inf);
+    const auto vout = run_log1m({0.2, nan, -0.5, 0.0});
+    expect_true("log1m vector NaN propagates",
+                std::isnan(vout[1]) && std::isfinite(vout[0]) &&
+                    std::isfinite(vout[2]) && vout[3] == 0.0);
+    for (double bad : {1.5, inf}) {
+      bool threw = false;
+      try {
+        (void)run_log1m({bad});
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_true("log1m rejects > 1 and +inf", threw);
+    }
+  }
+
   return finish("test_eltwise");
 }

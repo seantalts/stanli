@@ -8,14 +8,10 @@
 #include "solver_common.hpp"
 
 #include <stanli/optable.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/quadrature.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-
-#include <stan/math/prim/err/check_less_or_equal.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/throw_domain_error.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -54,11 +50,11 @@ void de_check_one(double e, double L, double relative_tolerance,
                : relative_tolerance * L;
   if (e > threshold) {
     if constexpr (MixedTol) {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral", e, "",
           " exceeds max(relative_tolerance * L1, absolute_tolerance)");
     } else {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral", e, "",
           " exceeds the given relative tolerance times norm of integral");
     }
@@ -78,12 +74,12 @@ void de_check_two(double e1, double e2, double La, double Lb,
                         : relative_tolerance * Lb;
   if (e1 > ta) {
     if constexpr (MixedTol) {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral below zero", e1, "",
           " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
           "the lower piece of the split");
     } else {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral below zero", e1, "",
           " exceeds the given relative tolerance times norm of "
           "integral below zero");
@@ -91,12 +87,12 @@ void de_check_two(double e1, double e2, double La, double Lb,
   }
   if (e2 > tb) {
     if constexpr (MixedTol) {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral above zero", e2, "",
           " exceeds max(relative_tolerance * L1, absolute_tolerance) for "
           "the upper piece of the split");
     } else {
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           function, "error estimate of integral above zero", e2, "",
           " exceeds the given relative tolerance times norm of "
           "integral above zero");
@@ -210,7 +206,7 @@ double checked_component(const QuadratureWorkspace& ws,
     // stan::math::integrate_gk's test.
     const double e = r0.err[j];
     if (e > std::max(relative * r0.l1[j], absolute))
-      stan::math::throw_domain_error(
+      stanli::checks::throw_domain_error(
           "integrate_1d_gauss_kronrod", "error estimate of integral", e, "",
           " exceeds max(relative_tolerance * L1, absolute_tolerance)");
     return r0.q[j];
@@ -267,26 +263,28 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
   switch (spec.method) {
     case mir::QuadratureMethod::Integrate1D:
       function = "integrate_1d";
-      stan::math::check_less_or_equal(function, "lower limit", a, b);
+      stanli::checks::check_less_or_equal(function, "lower limit", a, b);
       break;
     case mir::QuadratureMethod::DoubleExponential:
       function = "integrate_1d_double_exponential";
-      stan::math::check_less_or_equal(function, "lower limit", a, b);
-      stan::math::check_nonnegative(function, "max_refinements", steps);
-      stan::math::check_nonnegative(function, "absolute_tolerance", absolute);
+      stanli::checks::check_less_or_equal(function, "lower limit", a, b);
+      stanli::checks::check_nonnegative(function, "max_refinements", steps);
+      stanli::checks::check_nonnegative(function, "absolute_tolerance",
+                                        absolute);
       break;
     case mir::QuadratureMethod::GaussKronrod:
       function = "integrate_1d_gauss_kronrod";
-      stan::math::check_less_or_equal(function, "lower limit", a, b);
-      stan::math::check_nonnegative(function, "max_depth", steps);
-      stan::math::check_nonnegative(function, "absolute_tolerance", absolute);
+      stanli::checks::check_less_or_equal(function, "lower limit", a, b);
+      stanli::checks::check_nonnegative(function, "max_depth", steps);
+      stanli::checks::check_nonnegative(function, "absolute_tolerance",
+                                        absolute);
       break;
   }
 
   if (a == b) {
     if (std::isinf(a)) {
-      stan::math::throw_domain_error(function, "Integration endpoints are both",
-                                     a, "", "");
+      stanli::checks::throw_domain_error(
+          function, "Integration endpoints are both", a, "", "");
     }
     ctx.out.data[0] = 0.0;
     if constexpr (ActiveA || ActiveB || ActiveTheta) {
@@ -345,8 +343,8 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
       const double v =
           checked_component(ws, spec.method, two, j, relative, absolute);
       if (std::isnan(v))
-        stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                       j - 1, "is nan for parameter ", "");
+        stanli::checks::throw_domain_error("gradient_of_f", "The gradient of f",
+                                           j - 1, "is nan for parameter ", "");
       ctx.scratch[1 + j] = v;
     }
   };
@@ -420,8 +418,9 @@ void quadrature_eval(KernelCtx& ctx, const QuadratureSpec& spec) {
           continue;
         }
         if (std::isnan(v))
-          stan::math::throw_domain_error("gradient_of_f", "The gradient of f",
-                                         j - 1, "is nan for parameter ", "");
+          stanli::checks::throw_domain_error("gradient_of_f",
+                                             "The gradient of f", j - 1,
+                                             "is nan for parameter ", "");
         ctx.scratch[1 + j] = v;
       }
       return;

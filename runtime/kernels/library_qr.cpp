@@ -15,14 +15,9 @@
 #include "library_double.hpp"
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/jit_small_linalg.hpp>
-#include <stan/math/prim/fun/matrix_power.hpp>
-#include <stan/math/prim/fun/qr.hpp>
-#include <stan/math/prim/fun/qr_Q.hpp>
-#include <stan/math/prim/fun/qr_R.hpp>
-#include <stan/math/prim/fun/qr_thin.hpp>
-#include <stan/math/prim/fun/qr_thin_Q.hpp>
-#include <stan/math/prim/fun/qr_thin_R.hpp>
+#include <Eigen/QR>
 
 #include <algorithm>
 #include <cmath>
@@ -216,6 +211,55 @@ void qr_reverse(const libdbl::CMat& a, const libdbl::CMat* q_adj,
 
 // idata = {m, n} throughout.
 template <bool Full>
+MatD qr_compute_q(const libdbl::CMat& m) {
+  if (m.size() == 0) return MatD(0, 0);
+  Eigen::HouseholderQR<MatD> qr(m.rows(), m.cols());
+  qr.compute(m);
+  const Eigen::Index min_size = std::min(m.rows(), m.cols());
+  MatD Q = Full ? MatD(qr.householderQ())
+                : MatD(qr.householderQ() * MatD::Identity(m.rows(), min_size));
+  for (Eigen::Index i = 0; i < min_size; ++i)
+    if (qr.matrixQR().coeff(i, i) < 0.0) Q.col(i) *= -1.0;
+  return Q;
+}
+
+template <bool Full>
+MatD qr_compute_r(const libdbl::CMat& m) {
+  if (m.size() == 0) return MatD(0, 0);
+  Eigen::HouseholderQR<MatD> qr(m.rows(), m.cols());
+  qr.compute(m);
+  const Eigen::Index min_size = std::min(m.rows(), m.cols());
+  MatD R;
+  if constexpr (Full) {
+    R = qr.matrixQR();
+    if (m.rows() > m.cols()) R.bottomRows(m.rows() - m.cols()).setZero();
+  } else {
+    R = qr.matrixQR().topLeftCorner(min_size, m.cols());
+  }
+  R.template triangularView<Eigen::StrictlyLower>().setZero();
+  for (Eigen::Index i = 0; i < min_size; ++i)
+    if (R(i, i) < 0.0) R.row(i) *= -1.0;
+  return R;
+}
+
+MatD matrix_power_double(const libdbl::CMat& M, int n) {
+  stanli::checks::check_square("matrix_power", "M", M);
+  stanli::checks::check_nonnegative("matrix_power", "n", n);
+  MatD MM = M;
+  stanli::checks::check_finite("matrix_power", "M", MM);
+  if (n == 0) return MatD::Identity(M.rows(), M.cols());
+  MatD result = MM;
+  for (int nn = n - 1; nn > 0; nn /= 2) {
+    if (nn % 2 == 1) {
+      result = result * MM;
+      --nn;
+    }
+    if (nn > 0) MM = MM * MM;
+  }
+  return result;
+}
+
+template <bool Full>
 void qr_q_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
   const auto a = libdbl::in_mat(ctx, 0, m, n);
@@ -264,8 +308,7 @@ void qr_q_fwd(KernelCtx& ctx) {
       }
     }
   }
-  libdbl::store_out(ctx, 0,
-                    Full ? stan::math::qr_Q(a) : stan::math::qr_thin_Q(a));
+  libdbl::store_out(ctx, 0, qr_compute_q<Full>(a));
 }
 template <bool Full>
 void qr_r_fwd(KernelCtx& ctx) {
@@ -311,16 +354,32 @@ void qr_r_fwd(KernelCtx& ctx) {
       }
     }
   }
-  libdbl::store_out(ctx, 0,
-                    Full ? stan::math::qr_R(a) : stan::math::qr_thin_R(a));
+  libdbl::store_out(ctx, 0, qr_compute_r<Full>(a));
 }
 // Output: Q, then R.
 template <bool Full>
 void qr_fwd(KernelCtx& ctx) {
   const auto a = libdbl::in_mat(ctx, 0, ctx.idata[0], ctx.idata[1]);
-  const auto parts = Full ? stan::math::qr(a) : stan::math::qr_thin(a);
-  libdbl::store_out(ctx, 0, std::get<0>(parts));
-  libdbl::store_out(ctx, std::get<0>(parts).size(), std::get<1>(parts));
+  if (a.size() == 0) return;
+  Eigen::HouseholderQR<MatD> qr(a.rows(), a.cols());
+  qr.compute(a);
+  const Eigen::Index min_size = std::min(a.rows(), a.cols());
+  MatD Q = Full ? MatD(qr.householderQ())
+                : MatD(qr.householderQ() * MatD::Identity(a.rows(), min_size));
+  MatD R;
+  if constexpr (Full) {
+    R = qr.matrixQR();
+    if (a.rows() > a.cols()) R.bottomRows(a.rows() - a.cols()).setZero();
+  } else {
+    R = qr.matrixQR().topLeftCorner(min_size, a.cols());
+  }
+  R.template triangularView<Eigen::StrictlyLower>().setZero();
+  for (Eigen::Index i = 0; i < min_size; ++i) {
+    if (qr.matrixQR().coeff(i, i) < 0.0) Q.col(i) *= -1.0;
+    if (R(i, i) < 0.0) R.row(i) *= -1.0;
+  }
+  libdbl::store_out(ctx, 0, Q);
+  libdbl::store_out(ctx, Q.size(), R);
 }
 
 // The seeds' shapes: the full Q is m x m and the full R m x n; the thin ones
@@ -344,8 +403,7 @@ void matrix_power_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0];
   const int power = static_cast<int>(ctx.in[1].data[0]);
   libdbl::store_out(
-      ctx, 0,
-      stan::math::matrix_power(libdbl::in_mat(ctx, 0, rows, rows), power));
+      ctx, 0, matrix_power_double(libdbl::in_mat(ctx, 0, rows, rows), power));
 }
 void matrix_power_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
