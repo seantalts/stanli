@@ -276,7 +276,7 @@ struct LbetaRule {
 // own that runs after the inner call's callbacks.
 struct LchooseRule {
   static double value(double n, double k) {
-    return stan::math::binomial_coefficient_log(n, k);
+    return stanli::cold_binomial_coefficient_log(n, k);
   }
   // Partials of the non-recursive branch, as the prim template sets them.
   static double partial_n(double n, double k) {

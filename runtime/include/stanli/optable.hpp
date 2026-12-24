@@ -22,6 +22,7 @@ double cold_lambert_w0(double x);
 double cold_lambert_wm1(double x);
 double cold_log_modified_bessel_first_kind(double v, double z);
 int cold_choose(int n, int k);
+double cold_binomial_coefficient_log(double n, double k);
 
 // The enum and the name table are generated from STANLI_ALL_OPCODES below.
 #define STANLI_OPCODE_LIST(X)         \
