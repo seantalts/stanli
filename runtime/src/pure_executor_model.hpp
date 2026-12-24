@@ -38,7 +38,7 @@ class PureExecutorModel {
     try {
       return ex_->forward();
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       return -std::numeric_limits<double>::infinity();
     }
   }
@@ -51,7 +51,7 @@ class PureExecutorModel {
     try {
       f = ex_->gradient(grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();
     }
@@ -60,7 +60,7 @@ class PureExecutorModel {
   void log_prob_grad(const Eigen::VectorXd& x, double& f,
                      Eigen::VectorXd& grad_f,
                      stan::callbacks::logger& logger) const {
-    const Executor::FastGrad& fg = ex_->fast_grad();
+    const ir::FastGradFn& fg = ex_->fast_grad();
     if (fg) [[likely]] {
       const int64_t n = ex_->n_params();
       if (grad_f.size() != n) grad_f.resize(n);
@@ -84,7 +84,7 @@ class PureExecutorModel {
   void neg_log_prob_grad(const Eigen::VectorXd& x, double& neg_f,
                          Eigen::VectorXd& neg_grad_f,
                          stan::callbacks::logger& logger) const {
-    const Executor::FastGrad& fg = ex_->fast_grad();
+    const ir::FastGradFn& fg = ex_->fast_grad();
     if (fg) [[likely]] {
       const int64_t n = ex_->n_params();
       if (neg_grad_f.size() != n) neg_grad_f.resize(n);
@@ -137,7 +137,7 @@ class PureExecutorModel {
     try {
       f = ex_->handle_fast_grad_error(rc, x.data(), grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       report_rejection_(e, logger);
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();
@@ -153,7 +153,7 @@ class PureExecutorModel {
     try {
       f = ex_->gradient(grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       report_rejection_(e, logger);
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();

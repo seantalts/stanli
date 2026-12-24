@@ -9,6 +9,7 @@
 // The test compares concurrent results against a sequential baseline BITWISE,
 // with enough threads and iterations to lose a race if there is one.
 #include <stanli/compile.hpp>
+#include "test_helpers.hpp"
 #include <stanli/executor_pool.hpp>
 
 #include <atomic>
@@ -24,12 +25,7 @@ namespace {
 
 int failures = 0;
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // A point that depends on the index, so a mixed-up executor shows up as a
 // wrong number rather than as the same number everywhere.

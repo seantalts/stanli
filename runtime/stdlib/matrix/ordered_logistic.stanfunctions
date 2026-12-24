@@ -22,19 +22,15 @@ real ordered_logistic_lpmf(array[] int y, vector lambda, array[] vector c) {
   int C = size(c);
   check_consistent_sizes_mvt("ordered_logistic", "Integers", size(y),
                              "Locations", N);
-  if (C > 1 && N != C)
-    fatal_error("ordered_logistic: Length of location variables  (", N,
-                ") and Number of cutpoint vectors  (", C,
-                ") must match in size");
+  if (C > 1)
+    check_size_match("ordered_logistic", "Length of location variables ", N,
+                     "Number of cutpoint vectors ", C);
   check_finite_vector("ordered_logistic", "Location parameter", lambda);
   if (C == 0 || N == 0) return 0;
   int K = rows(c[1]) + 1;
   check_bounded_int_array("ordered_logistic", "Random variable", y, 1, K);
   for (i in 1:C) {
-    if (rows(c[i]) != K - 1)
-      fatal_error("ordered_logistic: One cutpoint set (", rows(c[i]),
-                  ") and First cutpoint set (", K - 1,
-                  ") must match in size");
+    check_size_match("ordered_logistic", "One cutpoint set", rows(c[i]), "First cutpoint set", K - 1);
     check_ordered_vector("ordered_logistic", "Cut-points", c[i]);
     if (K > 2)
       check_finite("ordered_logistic", "Final cut-point", c[i][K - 1]);

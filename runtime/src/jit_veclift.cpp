@@ -1037,30 +1037,10 @@ Value Emitter::call_pure(const void* fn, const Sig& sig,
 
 void Emitter::check_rc(Value rc) { fail_if(rc); }
 
-// A TrapIf: no failure block with an edge from every check, except inside a
-// non-block kForChunkReduce loop where active stack chunk captures must be
-// unwound before leaving the frame.
-void Emitter::fail_if(Value cond) {
-  if (chunk_cap_.buf.valid()) {
-    const mj::Block cold = branch_cold(cond);
-    const mj::Block cont = b().current();
-    b().set_block(cold);
-    store_cold_lp();
-    b().call((const void*)&h_chunk_unwind, mj::sig_of(&h_chunk_unwind), {F_});
-    b().ret(ci32(1));
-    b().set_block(cont);
-    return;
-  }
-  b().trap_if(cond, 1);
-}
+// A TrapIf: no failure block with an edge from every check.
+void Emitter::fail_if(Value cond) { b().trap_if(cond, 1); }
 
-void Emitter::fail_now() {
-  if (chunk_cap_.buf.valid()) {
-    store_cold_lp();
-    b().call((const void*)&h_chunk_unwind, mj::sig_of(&h_chunk_unwind), {F_});
-  }
-  b().ret(ci32(1));
-}
+void Emitter::fail_now() { b().ret(ci32(1)); }
 
 void Emitter::store_cold_lp() {
   for (int64_t k : {kKeyLp, kKeyLpComp}) {
@@ -1376,16 +1356,6 @@ bool Emitter::cold_if_shape(const Op& op) const {
     return false;
   const RegionId r0 = op.region_id(0), r1 = op.region_id(1);
   return (arm_fails(r0) && arm_empty(r1)) || (arm_fails(r1) && arm_empty(r0));
-}
-
-bool Emitter::region_has_loop(RegionId r) const {
-  for (OpId oi : m_.region(r).ops) {
-    const Op op = m_.op(oi);
-    if (op.kind == OpKind::For || op.kind == OpKind::While) return true;
-    for (int k = 0; k < op.n_regions; ++k)
-      if (region_has_loop(op.region_id(k))) return true;
-  }
-  return false;
 }
 
 Value Emitter::truth(ValueId v) {
@@ -1902,109 +1872,6 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   return true;
 }
 
-// Non-block kForChunkReduce loop: runs full 64-trip chunks natively with
-// TargetAdd capture into a flat POD buffer, commits each chunk with
-// chunk_reduce_64_plain (replaying on combine overflow), and runs any
-// remaining < 64 trips with plain_loop. Bit-identical to vm_run_chunk_for.
-bool Emitter::lower_chunk_for(const Op& op, int depth, Value lo, Value trip,
-                              Value end) {
-  const RegionId r = op.region_id(0);
-  const Region& body = m_.region(r);
-  if (body.args.size() != 1) return false;
-  std::unordered_map<uint32_t, int32_t> site_idx;
-  int64_t max_terms_per_trip = 0;
-  std::function<void(RegionId)> scan_ta = [&](RegionId reg) {
-    for (OpId k : m_.region(reg).ops) {
-      const Op o = m_.op(k);
-      if (o.kind == OpKind::TargetAdd) {
-        if (site_idx.emplace(k.v, (int32_t)site_idx.size()).second)
-          max_terms_per_trip += L(in(o, 0));
-      }
-      for (int q = 0; q < o.n_regions; ++q) scan_ta(o.region_id(q));
-    }
-  };
-  scan_ta(r);
-  if (site_idx.empty() || max_terms_per_trip == 0) {
-    plain_loop(op, depth, lo, end);
-    return true;
-  }
-  const int64_t max_sites = (int64_t)site_idx.size();
-  const int64_t max_log = 64 * max_terms_per_trip;
-  const int64_t buf_bytes = chunk_buf_bytes(max_sites, max_log);
-
-  spill_all();
-  last_adj_ = LastAdj{};
-
-  const mj::Block chunk_setup = block();
-  const mj::Block tail_blk = block({Type::I64});
-  b().br_cond(b().cmp(mj::Cond::Ge, trip, ci(64)), chunk_setup, {}, tail_blk,
-              {ci(0)});
-
-  b().set_block(chunk_setup);
-  Value buf;
-  if (buf_bytes <= 16384) {
-    buf = b().alloca_((uint32_t)buf_bytes, 16);
-  } else {
-    buf = b().call((const void*)&h_block_bank, mj::sig_of(&h_block_bank),
-                   {F_, ci(buf_bytes)});
-    fail_if(b().cmp(mj::Cond::Eq, buf, ci(0)));
-  }
-
-  const mj::Block chunk_head = block({Type::I64});
-  const mj::Block chunk_body = block();
-  b().br(chunk_head, {ci(0)});
-  b().set_block(chunk_head);
-  const Value done = b().param(chunk_head, 0);
-  b().br_cond(b().cmp(mj::Cond::Le, b().add(done, ci(64)), trip), chunk_body,
-              {}, tail_blk, {done});
-
-  b().set_block(chunk_body);
-  b().call((const void*)&h_chunk_reset, mj::sig_of(&h_chunk_reset),
-           {F_, buf, ci(max_sites), ci(max_log)});
-
-  const mj::Block lane_head = block({Type::I64});
-  const mj::Block lane_body = block();
-  const mj::Block chunk_done = block();
-  b().br(lane_head, {ci(0)});
-  b().set_block(lane_head);
-  const Value l = b().param(lane_head, 0);
-  b().br_cond(b().cmp(mj::Cond::Lt, l, ci(64)), lane_body, {}, chunk_done, {});
-
-  b().set_block(lane_body);
-  b().store(l, buf, (int32_t)offsetof(ChunkHeader, lane));
-  const Value ctr = b().add(b().add(lo, done), l);
-  env_.clear();
-  put(body.args[0], 0, b().i64_to_f64(ctr));
-  loop_ivs_.push_back(LoopIv{body.args[0].v, ctr, false, 0, 0});
-  const ChunkCap saved_cap = chunk_cap_;
-  chunk_cap_ = ChunkCap{buf, &site_idx};
-  const std::vector<uint32_t> rem_save = remaining_;
-  OpId y;
-  emit_region(r, &y, depth + 1);
-  chunk_cap_ = saved_cap;
-  loop_ivs_.pop_back();
-  if (!err_.empty()) return true;
-  spill_all();
-  last_adj_ = LastAdj{};
-  b().br(lane_head, {b().add(l, ci(1))});
-
-  b().set_block(chunk_done);
-  b().call((const void*)&h_chunk_commit, mj::sig_of(&h_chunk_commit),
-           {F_, buf});
-  b().br(chunk_head, {b().add(done, ci(64))});
-
-  b().set_block(tail_blk);
-  const Value tail_done = b().param(tail_blk, 0);
-  remaining_ = rem_save;
-  env_.clear();
-  last_adj_ = LastAdj{};
-  plain_loop(op, depth, b().add(lo, tail_done), end);
-  if (!err_.empty()) return true;
-  spill_all();
-  last_adj_ = LastAdj{};
-  return true;
-}
-
 bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   if (op.n_regions != 1) return false;
   const Region& body = m_.region(op.region_id(0));
@@ -2046,16 +1913,20 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
   const bool block_ok =
       plain_shape && (op.law & kForBlock) &&
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
-  const bool capture = plain_shape && (op.law & kForChunkReduce) &&
-                       !region_has_loop(op.region_id(0));
   if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
+  if (block_ok && (op.law & kForChunkReduce)) {
+    // Preserve 64-lane chunk-reduce semantics: fall back to the interpreter
+    // rather than lowering sequentially when block lowering is disabled or
+    // declined.
+    err_ = "kForChunkReduce requires block lowering";
+    return true;
+  }
   // lo, hi -> trip = max(0, hi - lo + 1), as the VM's ForFwdInit computes them.
   const Value lo = b().f64_to_i64(get(in(op, 0)));
   const Value hi = b().f64_to_i64(get(in(op, 1)));
   const Value t0 = b().add(b().sub(hi, lo), ci(1));
   const Value trip = b().select(b().cmp(mj::Cond::Gt, t0, ci(0)), t0, ci(0));
   const Value end = b().add(lo, trip);
-  if (capture && lower_chunk_for(op, depth, lo, trip, end)) return true;
   const size_t n_carried = body.args.size() - 1;
   const ValueId* carried = body.args.data() + 1;
   const ValueId* init = &m_.operands[op.first_in + 2u];

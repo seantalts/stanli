@@ -199,6 +199,12 @@ void check_ordered_vector(string fn, string arg, vector y) {
   }
 }
 
+void check_size_match(string fn, string n1, int s1, string n2, int s2) {
+  if (s1 != s2)
+    fatal_error(fn, ": ", n1, " (", s1, ") and ", n2, " (", s2,
+                ") must match in size");
+}
+
 void check_nonnegative_int_array(string fn, string arg, array[] int ns) {
   for (i in 1:size(ns)) {
     if (!(ns[i] >= 0))

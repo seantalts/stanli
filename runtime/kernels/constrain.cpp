@@ -41,6 +41,8 @@
 #include <vector>
 
 namespace stanli {
+void chol_bwd_lower(const double* L, const double* G, int64_t n,
+                    double* dst_adj, ScratchArena* arena);
 namespace {
 
 int64_t matrix_rows(const KernelCtx& ctx) {
@@ -922,37 +924,51 @@ void cov_matrix_free_bwd(const double* y, const double* seed, int64_t K,
   if (K <= 0) return;
   ScratchMark scratch(arena);
   double* L = scratch.arena()->alloc<double>(static_cast<size_t>(K * K));
+  bool all_finite = true;
   for (int64_t j = 0; j < K; ++j) {
     for (int64_t i = 0; i < j; ++i) L[i + j * K] = 0.0;
-    for (int64_t i = j; i < K; ++i) L[i + j * K] = y[i + j * K];
+    for (int64_t i = j; i < K; ++i) {
+      L[i + j * K] = y[i + j * K];
+      all_finite = all_finite && std::isfinite(L[i + j * K]);
+    }
   }
   dense_blas::potrf_lower_or_portable(K, L, K);
-  const auto l_at = [L, K](int64_t i, int64_t j) { return L[i + j * K]; };
-  // Row-major working adjoint matching unblocked_cholesky_lambda.
-  double* adjL =
-      scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
+  double* G = scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   int64_t pos = 0;
   for (int64_t m = 0; m < K; ++m) {
-    for (int64_t j = 0; j < m; ++j) adjL[m * K + j] = 0.0 + seed[pos++];
-    adjL[m * K + m] = (0.0 + seed[pos++]) / l_at(m, m);
+    for (int64_t j = 0; j < m; ++j) {
+      const double g = 0.0 + seed[pos++];
+      G[m + j * K] = g;
+      all_finite = all_finite && std::isfinite(g);
+    }
+    const double d = L[m + m * K];
+    const double g = (0.0 + seed[pos++]) / d;
+    G[m + m * K] = g;
+    all_finite = all_finite && std::isfinite(d) && d > 0.0 && std::isfinite(g);
   }
+  if (all_finite) {
+    chol_bwd_lower(L, G, K, y_adj, scratch.arena());
+    return;
+  }
+  // Preserve exact non-finite / bad-diagonal seed handling without blocked
+  // matrix products turning 0 * inf into NaN.
   double* adjY =
       scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
   for (int64_t i = K - 1; i >= 0; --i) {
     for (int64_t j = i; j >= 0; --j) {
-      const double g = adjL[i * K + j];
+      const double g = G[i + j * K];
       if (g == 0.0) continue;
       double a_ij;
       if (i == j) {
-        a_ij = 0.5 * g / l_at(i, j);
+        a_ij = 0.5 * g / L[i + j * K];
       } else {
-        a_ij = g / l_at(j, j);
-        adjL[j * K + j] -= g * l_at(i, j) / l_at(j, j);
+        a_ij = g / L[j + j * K];
+        G[j + j * K] -= g * L[i + j * K] / L[j + j * K];
       }
-      adjY[j * K + i] = a_ij;
+      adjY[i + j * K] = a_ij;
       for (int64_t k = j - 1; k >= 0; --k) {
-        adjL[i * K + k] -= a_ij * l_at(j, k);
-        adjL[j * K + k] -= a_ij * l_at(i, k);
+        G[i + k * K] -= a_ij * L[j + k * K];
+        G[j + k * K] -= a_ij * L[i + k * K];
       }
     }
   }

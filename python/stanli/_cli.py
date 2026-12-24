@@ -7,7 +7,6 @@ See docs/cli.md for the arguments.
 """
 import ctypes
 import os
-import pathlib
 import signal
 import sys
 
@@ -23,24 +22,11 @@ def _encode(arg):
 
 def run(args):
     """Runs ``stanli ARGS...`` in this process and returns its exit code."""
-    from ._runtime import _lib as lib, runtime_path
+    from ._runtime import _lib as lib
 
-    try:
-        entry = lib.stanli_cli_run
-    except AttributeError:
-        sys.stderr.write(
-            f"stanli: the runtime at {runtime_path()} has no command "
-            "line (stanli_cli_run); reinstall stanli\n")
-        return 1
     argv = ["stanli", *args]
     c_argv = (ctypes.c_char_p * (len(argv) + 1))(
         *[_encode(a) for a in argv], None)
-    # Without the embedded compiler, the runtime looks for stanli-compile
-    # beside the executable (here, Python) and then on PATH. The package
-    # ships it beside the library, so put that directory on PATH.
-    if not lib.stanli_has_embedded_stanc():
-        bin_dir = str(pathlib.Path(runtime_path()).parent)
-        os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
     # Anything Python printed first must come out before the C output.
     sys.stdout.flush()
     sys.stderr.flush()
@@ -54,7 +40,7 @@ def run(args):
         except ValueError:  # not the main thread
             restore = None
     try:
-        return int(entry(len(argv), c_argv))
+        return int(lib.stanli_cli_run(len(argv), c_argv))
     finally:
         if restore is not None:
             signal.signal(signal.SIGINT, restore)

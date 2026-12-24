@@ -36,9 +36,20 @@ struct VerifyError {
 };
 
 // Returns true when inter-pass verification is enabled: by default in debug
-// builds (!NDEBUG) or when STANLI_VERIFY_IR_DEFAULT is defined, or when the
+// builds (!NDEBUG) or when the
 // STANLI_VERIFY_IR environment variable is set to a truthy value. Cached once.
 bool verify_ir_enabled();
+
+// Temporarily suppresses assert_module_valid / assert_function_valid on the
+// calling thread (for tests that intentionally construct malformed IR to
+// verify runtime or compiler rejection).
+struct ScopedVerifyIrSuppress {
+  bool prev;
+  ScopedVerifyIrSuppress();
+  ~ScopedVerifyIrSuppress();
+  ScopedVerifyIrSuppress(const ScopedVerifyIrSuppress&) = delete;
+  ScopedVerifyIrSuppress& operator=(const ScopedVerifyIrSuppress&) = delete;
+};
 
 // Verifies every function in `m` against `stage` (and cross-function PostAD
 // contracts such as kRequiresCompensatedAdjoint). Returns true when valid.

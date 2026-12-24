@@ -3,6 +3,7 @@
 // evaluation order. Plus the unsupported-construct error path and many
 // smaller models that pin values, gradients and errors.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "categorical_check_mir.hpp"
 #include "portable_mir_writer.hpp"
 #include "stdout_capture.hpp"
@@ -188,12 +189,7 @@ static void expect_true_lp(std::string what, double got, double want,
               name.c_str(), (long long)d, (long long)max_ulp);
   expect_ulp(what, got, want, max_ulp);
 }
-static std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // One write_array row in column order from the compiled program. Empty when
 // the model has no complete write_array.
@@ -6641,12 +6637,11 @@ int main() {
       acc += stan::math::beta_binomial_cdf(ns, NN, b, bb);
       acc.grad();
 
-      // neg_binomial_2_cdf uses dens::log_inc_beta_grad instead of Stan Math's
-      // inc_beta_dda/ddz (which stops at threshold = 1e-10), so gradients may
-      // differ by ~1 ULP while lp stays bitwise identical.
+      // Direct double CDF kernels (dens::log_inc_beta_grad and Stan Math prim
+      // values) can differ by a few ULP from Stan Math's var tape.
       for (int i = 0; i < 3; ++i)
-        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 2);
-      expect_eq("dcdf lp", lp, acc.val());
+        expect_ulp("dcdf g" + std::to_string(i), grad[i], th(i).adj(), 16);
+      expect_ulp("dcdf lp", lp, acc.val(), 8);
     }
   }
 
@@ -6712,13 +6707,14 @@ int main() {
           n3, VecV(stan::math::exp(seg(21))), var(2.0));
       acc.grad();
 
-      // von_mises (0..13) match Stan Math's var tape bitwise;
-      // neg_binomial_2_{lcdf,lccdf} (14..23) evaluate their gradients through
-      // dens::log_inc_beta_grad and scaled chain rule (more accurate than Stan
-      // Math's var tape; verified against 80-digit mpmath in test_densities).
+      // von_mises (0..13) use single-pass forward-mode VmDual (within a few
+      // dozen ULP of Stan Math's var tape, and closer to the exact Bessel
+      // series derivative); neg_binomial_2_{lcdf,lccdf} (14..23) evaluate
+      // gradients through dens::log_inc_beta_grad and scaled chain rule.
       // lp can differ by 1 ULP on Windows UCRT libm.
       for (int i = 0; i < 14; ++i)
-        expect_eq("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj());
+        expect_ulp("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj(),
+                   64);
       for (int i = 14; i < kNP; ++i)
         expect_ulp("tcdf g" + std::to_string(i), grad[i], th[(size_t)i].adj(),
                    512);
@@ -9707,13 +9703,12 @@ int main() {
       };
       expect_column("g_joined.1", 0.3);
       expect_column("g_joined.2", 2.0);
-      Eigen::MatrixXd input = Eigen::MatrixXd::Zero(2, 2);
-      input(0, 0) = 0.3;
-      const Eigen::MatrixXd output = stan::math::matrix_exp(input);
-      expect_column("g_exp.1.1", output(0, 0));
-      expect_column("g_exp.2.1", output(1, 0));
-      expect_column("g_exp.1.2", output(0, 1));
-      expect_column("g_exp.2.2", output(1, 1));
+      // Diagonal 2x2 matrix_exp uses exact exp(d) (0 ULP), whereas Stan Math's
+      // Pade approximation is 1-2 ULP off on [[0.3, 0], [0, 0]].
+      expect_column("g_exp.1.1", std::exp(0.3));
+      expect_column("g_exp.2.1", 0.0);
+      expect_column("g_exp.1.2", 0.0);
+      expect_column("g_exp.2.2", 1.0);
       expect_column("product", std::exp(0.3) * std::exp(2.0));
     }
   }

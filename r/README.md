@@ -14,7 +14,7 @@ install.packages(
 
 No second install step is needed. Prebuilt R-universe binaries (and the CRAN
 source package) compile the StanLIR runtime directly into the package—including
-the native `veclift` JIT on ARM64 and x86-64 (the bytecode interpreter runs on
+the native `veclift` JIT on ARM64 and x86-64 (the direct IR walker runs on
 other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 `V8`—so models compile and sample completely offline out of the box.
 
@@ -22,48 +22,45 @@ other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 
 Re-run the same `install.packages(...)` command above.
 
-### Optional standalone runtime and development builds
+### Optional standalone runtime
 
 `stanli::stanli_install()` is optional for R-universe and CRAN installs. It
 downloads the standalone prebuilt runtime (7.2–8.8 MB compressed, ~17.1–22.4 MB
 unpacked; see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
 into `tools::R_user_dir("stanli", "cache")`, which embeds the native `stanc3`
-compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides the
-shared library used by `nutpieR` (`as_bridgestan()`). `stanli_runtime_info()`
-reports which runtime a session is using, and `STANLI_RUNTIME` points at a
-locally built library.
+compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides a
+shared library for BridgeStan clients (`bridgestan_data()`).
+`stanli_runtime_info()` reports which runtime a session is using, and
+`STANLI_RUNTIME` points at a locally built library.
 
-To install directly from GitHub without compiling C++, or to try unreleased
-changes from `main`, install the lightweight R bridge and fetch the matching
-prebuilt runtime:
+To track unreleased changes from `main`, install the prebuilt binary from
+R-universe (`https://seantalts.r-universe.dev`) using the `install.packages(...)`
+command above. To install a release from GitHub without compiling C++:
 
 ```r
 # Latest release from GitHub
 remotes::install_github("seantalts/stanli@*release", subdir = "r")
 stanli::stanli_install()
-
-# Unreleased changes from main
-remotes::install_github("seantalts/stanli", subdir = "r")
-stanli::stanli_install("dev")
 ```
 
 ## Highlights
 
-- **No compile wait:** sampling starts at once on a bytecode VM, and chains
-  switch mid-run to native machine code once the JIT has compiled it, with
-  bit-identical finite results. In webR, a WebAssembly SIMD128 JIT does the
-  same job.
+- **No compile wait:** sampling starts at once on a direct IR walker, and
+  chains switch mid-run to native machine code once the JIT has compiled it,
+  with bit-identical finite results. In webR, a WebAssembly SIMD128 JIT does
+  the same job.
 - **Parallel loops without `reduce_sum`:** with `threads_per_chain > 1`,
-  heavy independent `for` loops run on several threads per chain, and the
-  draws match a one-thread run bit for bit
+  heavy independent `for` loops run on several threads per chain; draws are
+  bit-identical across `"auto"` and every count above 1 (`threads_per_chain = 1`
+  skips outlining and matches to floating-point tolerance)
   ([within-chain parallelism](#within-chain-parallelism)).
 - **Optimizations that adapt to your data:** sparse and 0/1 design matrices,
   repeated rows, sufficient statistics, and constant terms under `~` are
   handled automatically, with no edits to your `.stan` file
   ([optimization passes](https://github.com/seantalts/stanli/blob/main/docs/optimizations.md)).
 - **More than NUTS:** WALNUTS, L-BFGS, ADVI, Pathfinder, Laplace, chain
-  continuation with `sample_more()`, `nutpie`, and experimental
-  [Laplace whitening](#bridgestan-nutpie-and-laplace-whitening).
+  continuation with `sample_more()`, BridgeStan export via `bridgestan_data()`,
+  and experimental [Laplace whitening](#bridgestan-and-laplace-whitening).
 - **Works with the R Stan ecosystem:** `posterior`, `bayesplot`, `loo`,
   `tidybayes`, and adapters for `rstan`, `brms`, `rmsb`, and `cmdstanr` code
   ([adapters](#fit-adapters)).
@@ -182,7 +179,9 @@ Build the model with `stanli_model(..., threads_per_chain = 4)` (or pass
 `threads_per_chain = 4` to `cstan_model(code)$sample()`) to
 parallelize eligible `reduce_sum` calls and heavy independent `for` loops (at
 least 200 us of estimated work), which stanli splits into chunks without a
-`reduce_sum` rewrite. Draws are bit-identical for every thread count. Check
+`reduce_sum` rewrite. Draws are bit-identical across `"auto"` and every
+`threads_per_chain > 1` (pinning `1` skips outlining and matches to
+floating-point tolerance, though chaotic NUTS trajectories can diverge). Check
 `fit$model$reduce_sum_count` and `fit$model$reduce_sum_fallbacks` for the
 `reduce_sum` calls; see
 [within-chain parallelism](https://github.com/seantalts/stanli/blob/main/docs/within-chain-parallelism.md).
@@ -231,14 +230,16 @@ fit <- sample_model(m, pathfinder_init = list())     # NUTS started from Pathfin
   ([arXiv:2506.18746](https://arxiv.org/abs/2506.18746)), built into the
   runtime.
 
-## BridgeStan, nutpie, and Laplace whitening
+## BridgeStan and Laplace whitening
 
-`stanli` implements the BridgeStan C interface, so external samplers can drive
-any `stanli_model` via `stanli_runtime_info()$path` and `bridgestan_data(m)`.
+`stanli` implements the BridgeStan C interface, so external samplers (such as
+`nutpieR`) can drive any `stanli_model` via `stanli_runtime_info()$path` and
+`bridgestan_data(m)`.
 
 ```r
-# Sample with nutpie (requires nutpieR >= 1.9.0)
-fit <- sample_nutpie(m, chains = 4, adaptation = "low_rank")
+# Use the standalone runtime with any BridgeStan client
+lib <- stanli_runtime_info()$path
+data_json <- bridgestan_data(m)
 ```
 
 For hierarchical models with correlated random effects, the experimental
@@ -246,7 +247,7 @@ internal helpers `stanli:::laplace_whiten(m, latent = "a")` (requires `Matrix`)
 and `stanli:::whiten(...)` reparameterize random effects around a Laplace mode
 ([Laplace whitening](https://github.com/seantalts/stanli/blob/main/docs/laplace-whitening.md)).
 `bridgestan_data(stanli:::whiten(...))` preserves the whitening transform, so
-`sample_nutpie()` and other BridgeStan clients see the whitened parameter space.
+BridgeStan clients see the whitened parameter space.
 
 <a id="fit-adapters"></a>
 
@@ -290,7 +291,7 @@ stanli_install(); stanli_available(); stanli_runtime_info()
 
 m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL,
                   seed = NULL, threads_per_chain = 1, include_paths = NULL,
-                  allow_interpreter = TRUE, parallel_blas = FALSE)
+                  parallel_blas = FALSE)
 stanli_check_syntax(code, include_paths = NULL)
 log_prob_grad(m, q); log_prob_hessian(m, q); log_prob_batch(m, q)
 parameter_names(m)
@@ -313,8 +314,6 @@ variational_model(m, algorithm = "meanfield", seed = NULL, iter = 10000,
                   draws = 1000, ...)
 pathfinder_model(m, seed = NULL, num_paths = 1, draws = 1000, ...)
 laplace_model(m, seed = NULL, draws = 1000, mode = NULL, jacobian = TRUE, ...)
-sample_nutpie(m, chains = 4, seed = NULL, warmup = NULL, samples = 1000,
-              adaptation = "diag", ...)
 sample_walnuts(m, chains = 4, seed = NULL, warmup = 1000, samples = 1000,
                max_error = 0.5, ...)
 
@@ -343,7 +342,7 @@ Run `?sample_model` (or any function's help page) for full argument details.
 - **Platforms:** Prebuilt R-universe binaries and runtimes for macOS (arm64,
   x86_64), Windows x86_64, and Linux (x86_64, arm64; see
   [Teaching](https://github.com/seantalts/stanli/blob/main/docs/teaching.md#linux-labs)), plus **webR** in the browser
-  (running the WebAssembly SIMD128 JIT, or the StanLIR bytecode interpreter
+  (running the WebAssembly SIMD128 JIT, or the StanLIR direct IR walker
   when the page's Content-Security-Policy blocks `eval()`). Native
   runtimes embed `stanc3` in-process; source builds without an embedded
   compiler use the bundled `stanc.js` via V8 / QuickJSR.

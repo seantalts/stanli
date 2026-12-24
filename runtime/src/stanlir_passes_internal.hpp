@@ -37,8 +37,6 @@ int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                             const PassOptions& opt,
                                             int64_t min_k = 1);
 int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx);
-int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
-                                    const PassOptions& opt);
 std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
                                                          ValueId sum,
                                                          ValueId comp,
@@ -396,7 +394,8 @@ struct Affine {
 class FoldEvaluator {
  public:
   FoldEvaluator(Module& m, const double* data, const std::vector<OpId>& ops,
-                int64_t* evals = nullptr);
+                int64_t* evals = nullptr,
+                const std::vector<ValueId>* extra_vals = nullptr);
   FoldEvaluator(const FoldEvaluator&) = delete;
   FoldEvaluator& operator=(const FoldEvaluator&) = delete;
   ~FoldEvaluator();
@@ -404,6 +403,9 @@ class FoldEvaluator {
   bool run(const std::vector<OpId>& ops);
   bool run_one(OpId oi);
   bool run_counted(OpId oi, int64_t* budget);
+  bool has_value(ValueId v) const {
+    return v.v < used_.size() && used_[v.v] != 0;
+  }
   void set(ValueId v, const double* x);
   const double* value(ValueId v) const;
   std::vector<double> copy(ValueId v) const;
@@ -416,7 +418,8 @@ class FoldEvaluator {
   bool run_high_region(RegionId r, OpId& yield_oi);
   bool run_high_op(OpId oi);
   bool run_high_ops(const std::vector<OpId>& ops);
-  void layout(const std::vector<OpId>& ops);
+  void layout(const std::vector<OpId>& ops,
+              const std::vector<ValueId>* extra_vals);
 
   Module& m_;
   int64_t* evals_ = nullptr;
@@ -688,9 +691,8 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
                      OpId hoist_root = {}, OpId hoist_to = {});
 // Whether op may throw wherever it runs: its flags say so, or it checks a
 // domain when it runs, even one that a proof showed to hold at its position.
-bool op_can_ever_throw(const Op& op);
+bool op_can_ever_throw(const Module& m, const Op& op);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
-bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
 ValueId inline_const_i1(Builder& b, bool v);
 
 // Cumulative preparation-time budget shared across loop-data partial

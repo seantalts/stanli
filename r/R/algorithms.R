@@ -45,9 +45,10 @@ nuts_spec <- list(engine = "nuts", stan_metric = TRUE, resumable = TRUE,
                   sampler_t = "NUTS")
 fit_specs <- list(
   sampling = nuts_spec,
+  # Retained for saved fits produced by earlier versions of sample_nutpie().
   nutpie = utils::modifyList(nuts_spec, list(
     stan_metric = FALSE, resumable = FALSE,
-    no_metric = paste("a fit from sample_nutpie() has no Stan inverse metric:",
+    no_metric = paste("a fit from nutpie has no Stan inverse metric:",
                       "nutpie's mass matrix is not one another run can start",
                       "from"))),
   walnuts = list(engine = "walnuts", stan_metric = FALSE,
@@ -83,6 +84,14 @@ fit_metric <- function(fit) {
     if (fit_spec(fit)$stan_metric) "diag_e"
 }
 
+strip_model_source <- function(model) {
+  if (inherits(model, "stanli_model")) {
+    model$source <- NULL
+    model$cache <- NULL
+  }
+  model
+}
+
 # Every producer builds its fit here, so that every fit records the fields
 # that the adapters read, including which algorithm and sampler made it.
 # The rest of `...` are fields of that algorithm, such as `delta` for NUTS.
@@ -93,7 +102,8 @@ new_stanli_fit <- function(draws, sampler, unconstrained, columns, model,
                            warmup_draws = 0L, ...) {
   fit <- structure(list(
     draws = draws, sampler = sampler, unconstrained = unconstrained,
-    columns = columns, model = model, seed = seed, report = report,
+    columns = columns, model = strip_model_source(model), seed = seed,
+    report = report,
     warmup = as.integer(warmup), samples = as.integer(samples),
     thin = as.integer(thin), chains = as.integer(chains),
     save_warmup = save_warmup, warmup_draws = as.integer(warmup_draws),
@@ -105,7 +115,7 @@ new_stanli_fit <- function(draws, sampler, unconstrained, columns, model,
 
 # Check that a fit's arrays agree with its metadata before an adapter reads
 # them, and return the fit's spec. With `metadata = "warmup"` only the arrays
-# and the warmup draw count are needed, which is all that as_rfit() reads.
+# and the warmup draw count are needed, which is all that as_stanfit() reads.
 # `require` names further fields that the adapter reads. Fits from older
 # versions, and hand-made ones, may lack `algorithm`; they are NUTS fits.
 validate_stanli_fit <- function(x, metadata = c("sampling", "warmup"),
@@ -217,7 +227,7 @@ approximation_fit <- function(model, algorithm, seed, values, diagnostics,
 fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                             init_radius, refresh, chain_id = 1L,
                             keep_cols = NULL, kept_columns = model$columns,
-                            variable_schema = NULL) {
+                            variable_schema = NULL, show_messages = TRUE) {
   chains <- as.integer(chains)
   samples <- as.integer(samples)
   thin <- as.integer(thin)
@@ -225,7 +235,7 @@ fixed_param_fit <- function(model, chains, seed, samples, thin, init,
                thin = thin, init_radius = as.double(init_radius),
                refresh = as.integer(refresh), chain_id = chain_id)
   res <- .Call("stanli_r_fixed_param", model$ptr, opts,
-               algorithm_inits(model, init, chains), keep_cols)
+               algorithm_inits(model, init, chains), keep_cols, show_messages)
   algorithm_interrupt(res, "sampling")
   algorithm_notes(res)
   # C returns a (draw, chain, variable) array directly so R avoids aperm copies.

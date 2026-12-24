@@ -1,7 +1,7 @@
 // ordered_logistic and ordered_probit with one cutpoint vector, and
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
-#include <stanli/block_spans.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/short_lse.hpp>
 
 #include "matrix_fns_impl.hpp"
@@ -837,7 +837,7 @@ template <int K, bool ScalarY>
       float64x2_t dk[K], ek[K];
       for (int k = 0; k < K; ++k) {
         dk[k] = vsubq_f64(lk[k], mx);
-        ek[k] = ir::lse_exp_f64x2_checked(dk[k], all_ok);
+        ek[k] = block_math::exp_tab_f64x2_checked(dk[k], all_ok);
       }
       float64x2_t sum = ek[0];
       for (int k = 1; k < K; ++k) sum = vaddq_f64(sum, ek[k]);
@@ -980,198 +980,53 @@ template <int K, bool ScalarY>
   return true;
 }
 
-[[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, sink& s,
+[[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, TailSink& s,
                                           const int* y_data, bool scalar_y,
-                                          int64_t rows, int64_t cols,
-                                          int64_t classes,
+                                          int64_t rows, int64_t classes,
                                           unsigned active_mask) {
   if (classes < 2 || classes > 8) return false;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   const double* __restrict x = ctx.in[0].data;
   const double* __restrict alpha = ctx.in[1].data;
   const double* __restrict beta = ctx.in[2].data;
-  if (cols == 1) {
-    double logp = 0.0;
-    bool ok = false;
-    auto run = [&](auto k_tag) {
-      constexpr int K = decltype(k_tag)::value;
-      return scalar_y ? clglm_rows_small_k_c1<K, true>(
-                            x, alpha, beta, y_data, rows, active_mask,
-                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp)
-                      : clglm_rows_small_k_c1<K, false>(
-                            x, alpha, beta, y_data, rows, active_mask,
-                            need_grad, s.buf[0], s.buf[1], s.buf[2], logp);
-    };
-    switch (classes) {
-      case 2:
-        ok = run(std::integral_constant<int, 2>{});
-        break;
-      case 3:
-        ok = run(std::integral_constant<int, 3>{});
-        break;
-      case 4:
-        ok = run(std::integral_constant<int, 4>{});
-        break;
-      case 5:
-        ok = run(std::integral_constant<int, 5>{});
-        break;
-      case 6:
-        ok = run(std::integral_constant<int, 6>{});
-        break;
-      case 7:
-        ok = run(std::integral_constant<int, 7>{});
-        break;
-      case 8:
-        ok = run(std::integral_constant<int, 8>{});
-        break;
-      default:
-        return false;
-    }
-    if (!ok) return false;
-    if (need_grad) {
-      s.deposited = true;
-      *s.connected = 1.0;
-    }
-    s.value = logp;
-    return true;
+  double logp = 0.0;
+  bool ok = false;
+  auto run = [&](auto k_tag) {
+    constexpr int K = decltype(k_tag)::value;
+    return scalar_y ? clglm_rows_small_k_c1<K, true>(
+                          x, alpha, beta, y_data, rows, active_mask, need_grad,
+                          s.buf[0], s.buf[1], s.buf[2], logp)
+                    : clglm_rows_small_k_c1<K, false>(
+                          x, alpha, beta, y_data, rows, active_mask, need_grad,
+                          s.buf[0], s.buf[1], s.buf[2], logp);
+  };
+  switch (classes) {
+    case 2:
+      ok = run(std::integral_constant<int, 2>{});
+      break;
+    case 3:
+      ok = run(std::integral_constant<int, 3>{});
+      break;
+    case 4:
+      ok = run(std::integral_constant<int, 4>{});
+      break;
+    case 5:
+      ok = run(std::integral_constant<int, 5>{});
+      break;
+    case 6:
+      ok = run(std::integral_constant<int, 6>{});
+      break;
+    case 7:
+      ok = run(std::integral_constant<int, 7>{});
+      break;
+    case 8:
+      ok = run(std::integral_constant<int, 8>{});
+      break;
+    default:
+      return false;
   }
-  bool ab_ok = true;
-  for (int64_t k = 0; k < classes; ++k)
-    ab_ok = ab_ok && std::isfinite(alpha[k]);
-  for (int64_t c = 0; c < cols; ++c) {
-    double b_min = beta[c], b_max = beta[c];
-    for (int64_t k = 0; k < classes; ++k) {
-      const double bck = beta[c + k * cols];
-      ab_ok = ab_ok && std::isfinite(bck);
-      if (bck < b_min) b_min = bck;
-      if (bck > b_max) b_max = bck;
-    }
-    if ((active_mask & 1u) && !std::isfinite(b_max - b_min)) ab_ok = false;
-  }
-  if (__builtin_expect(!ab_ok, 0)) return false;
-  constexpr int64_t kTile = 64;
-  alignas(64) double diff[kTile * 8];
-  alignas(64) double exps[kTile * 8];
-  alignas(64) double lin_max[kTile];
-  alignas(64) double inv_sum[kTile];
-  alignas(64) double row_lp[kTile];
-  double da[8]{};
-  if (need_grad && (active_mask & 4u))
-    std::fill_n(s.buf[2], static_cast<size_t>(cols * classes), 0.0);
-  double logp_sum = 0.0;
-  double logp_err = 0.0;
-  const int c0 = scalar_y ? (y_data[0] - 1) : 0;
-  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
-    const int64_t m = std::min<int64_t>(rows - r0, kTile);
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict lk = diff + k * m;
-      const double ak = alpha[k];
-      std::fill_n(lk, static_cast<size_t>(m), 0.0);
-      for (int64_t c = 0; c < cols; ++c) {
-        const double* __restrict xc = x + c * rows + r0;
-        const double bck = beta[c + k * cols];
-        STANLI_LANES
-        for (int64_t j = 0; j < m; ++j) lk[j] = std::fma(xc[j], bck, lk[j]);
-      }
-      STANLI_LANES
-      for (int64_t j = 0; j < m; ++j) lk[j] += ak;
-    }
-    int bad = 0;
-    for (int64_t j = 0; j < m; ++j) {
-      double mx = diff[j];
-      bad |= !std::isfinite(mx);
-      for (int64_t k = 1; k < classes; ++k) {
-        const double v = diff[k * m + j];
-        bad |= !std::isfinite(v);
-        if (v > mx) mx = v;
-      }
-      lin_max[j] = mx;
-    }
-    if (__builtin_expect(bad != 0, 0)) return false;
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict lk = diff + k * m;
-      STANLI_LANES
-      for (int64_t j = 0; j < m; ++j) lk[j] -= lin_max[j];
-    }
-    ir::lse_exp_lanes(diff, exps, m * classes);
-    for (int64_t j = 0; j < m; ++j) {
-      double sum = exps[j];
-      for (int64_t k = 1; k < classes; ++k) sum += exps[k * m + j];
-      inv_sum[j] = 1.0 / sum;
-    }
-    for (int64_t j = 0; j < m; ++j) {
-      const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-      const double lpj = block_math::log_normal(inv_sum[j]) + diff[yi * m + j];
-      bad |= !std::isfinite(lpj);
-      row_lp[j] = lpj;
-    }
-    if (__builtin_expect(bad != 0, 0)) return false;
-    const double tile_lp = pairwise_sum(row_lp, m);
-    if (rows <= kTile)
-      logp_sum = tile_lp;
-    else
-      two_sum_finite_into(logp_sum, tile_lp, logp_err);
-    if (need_grad) {
-      for (int64_t k = 0; k < classes; ++k) {
-        double* __restrict ek = exps + k * m;
-        STANLI_LANES
-        for (int64_t j = 0; j < m; ++j) ek[j] *= inv_sum[j];
-      }
-      if (active_mask & 1u) {
-        for (int64_t c = 0; c < cols; ++c) {
-          double* __restrict dxc = s.buf[0] + c * rows + r0;
-          for (int64_t j = 0; j < m; ++j) {
-            const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-            const double by = beta[c + yi * cols];
-            double acc = 0.0;
-            for (int64_t k = 0; k < classes; ++k)
-              acc += exps[k * m + j] * (beta[c + k * cols] - by);
-            dxc[j] = 0.0 - acc;
-          }
-        }
-      }
-      if (active_mask & 2u) {
-        for (int64_t k = 0; k < classes; ++k) {
-          const double* __restrict pk = exps + k * m;
-          double sum = 0.0;
-          for (int64_t j = 0; j < m; ++j) sum += pk[j];
-          da[k] -= sum;
-        }
-        if (scalar_y)
-          da[c0] += static_cast<double>(m);
-        else
-          for (int64_t j = 0; j < m; ++j) da[y_data[r0 + j] - 1] += 1.0;
-      }
-      if (active_mask & 4u) {
-        for (int64_t k = 0; k < classes; ++k) {
-          const double* __restrict pk = exps + k * m;
-          double* __restrict dbk = s.buf[2] + k * cols;
-          for (int64_t c = 0; c < cols; ++c) {
-            const double* __restrict xc = x + c * rows + r0;
-            double sum = 0.0;
-            for (int64_t j = 0; j < m; ++j) sum += xc[j] * pk[j];
-            dbk[c] -= sum;
-          }
-        }
-        for (int64_t j = 0; j < m; ++j) {
-          const int yi = scalar_y ? c0 : (y_data[r0 + j] - 1);
-          double* __restrict dby = s.buf[2] + yi * cols;
-          for (int64_t c = 0; c < cols; ++c) dby[c] += x[c * rows + r0 + j];
-        }
-      }
-    }
-  }
-  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
-                          ? logp_sum
-                          : (logp_sum + logp_err);
-  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
+  if (!ok) return false;
   if (need_grad) {
-    if (active_mask & 4u) {
-      for (int64_t i = 0; i < cols * classes; ++i)
-        if (__builtin_expect(!std::isfinite(s.buf[2][i]), 0)) return false;
-    }
-    if (active_mask & 2u)
-      for (int64_t k = 0; k < classes; ++k) s.buf[1][k] = da[k];
     s.deposited = true;
     *s.connected = 1.0;
   }
@@ -1188,14 +1043,13 @@ template <int K, bool ScalarY>
 // intercept and the weights are Stan Math's expressions. Those for the design
 // matrix come from clglm_design_partials, which keeps a shift of every class
 // alike out of them.
-void clglm_rows_compensated(KernelCtx& ctx, sink& s, const int* y_data,
+void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
                             bool scalar_y, int64_t rows, int64_t cols,
                             unsigned active_mask) {
   const int64_t classes = ctx.in[1].len;
   clglm_check_outcomes(y_data, scalar_y, rows, classes);
-  if (classes >= 2 && classes <= 8 && cols >= 1 &&
-      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, cols, classes,
-                         active_mask))
+  if (cols == 1 && classes >= 2 && classes <= 8 &&
+      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, classes, active_mask))
     return;
   ScratchMark scratch(ctx_scratch(ctx));
   double* row_lp = scratch.alloc<double>(static_cast<size_t>(rows));
@@ -1355,6 +1209,125 @@ void clglm_bwd(KernelCtx& ctx) {
     recorded_tail_bwd<3>(ctx);
 }
 
+void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
+                      int64_t classes, bool propto, unsigned active_mask) {
+  static constexpr const char* fn = "categorical_logit_glm_lpmf";
+  const bool row_vec = (layout.flags & kGlmRowVectorDesign) != 0;
+  const bool scalar_y = layout.scalar_outcome(0);
+  const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t n_y = scalar_y ? 1 : layout.n_outcomes;
+  const int64_t N_instances = row_vec ? n_y : rows;
+  const int* y_data = ctx.idata;
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  std::vector<int> y_vec(y_data, y_data + layout.n_outcomes);
+  if (scalar_y)
+    stan::math::check_consistent_size(fn, "Vector of dependent variables",
+                                      y_data[0], N_instances);
+  else
+    stan::math::check_consistent_size(fn, "Vector of dependent variables",
+                                      y_vec, N_instances);
+  const CMapM x_val(ctx.in[0].data, rows, cols);
+  const CMapV alpha_val(ctx.in[1].data, ctx.in[1].len);
+  const int64_t beta_rows =
+      classes > 0 ? (ctx.in[2].len / classes) : (ctx.in[2].len == 0 ? cols : 0);
+  const CMapM beta_val(ctx.in[2].data, beta_rows, classes);
+  stan::math::check_consistent_size(fn, "Intercept vector", alpha_val, classes);
+  stan::math::check_size_match(fn, "x.cols()", cols, "beta.rows()",
+                               beta_val.rows());
+  if (N_instances == 0 || classes == 1) {
+    s.value = 0.0;
+    if (need_grad) *s.connected = 0.0;
+    return;
+  }
+  with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
+    stan::math::check_bounded(fn, "categorical outcome out of support", outcome,
+                              1, classes);
+  });
+  if (propto && active_mask == 0) {
+    s.value = 0.0;
+    if (need_grad) *s.connected = 0.0;
+    return;
+  }
+  const Eigen::MatrixXd x_mat = x_val;
+  const Eigen::MatrixXd beta_mat = beta_val;
+  const auto alpha_row = alpha_val.transpose();
+  const int64_t x_rows = row_vec ? 1 : rows;
+  Eigen::ArrayXXd lin =
+      cols > 0 ? Eigen::ArrayXXd((x_mat * beta_mat).rowwise() + alpha_row)
+               : Eigen::ArrayXXd(alpha_row.array().replicate(x_rows, 1));
+  Eigen::ArrayXd lin_max = lin.rowwise().maxCoeff();
+  using std::exp;
+  Eigen::ArrayXXd exp_lin = exp(lin.colwise() - lin_max);
+  Eigen::ArrayXd inv_sum_exp_lin = 1 / exp_lin.rowwise().sum();
+  double logp = inv_sum_exp_lin.log().sum() - lin_max.sum();
+  if (row_vec) logp *= static_cast<double>(N_instances);
+  for (int64_t i = 0; i < N_instances; ++i) {
+    const int yi = (scalar_y ? y_data[0] : y_data[i]) - 1;
+    logp += row_vec ? lin(0, yi) : lin(i, yi);
+  }
+  if (!std::isfinite(logp)) {
+    stan::math::check_finite(fn, "Weight vector", beta_val);
+    stan::math::check_finite(fn, "Intercept", alpha_val);
+    stan::math::check_finite(fn, "Matrix of independent variables", x_val);
+  }
+  if (need_grad) {
+    const double scale = row_vec ? static_cast<double>(N_instances) : 1.0;
+    if (cols > 0 && (active_mask & 1u)) {
+      Eigen::Map<Eigen::ArrayXXd> dx(s.buf[0], x_rows, cols);
+      if (row_vec) {
+        Eigen::Array<double, 1, Eigen::Dynamic> beta_y =
+            beta_mat.col((scalar_y ? y_data[0] : y_data[0]) - 1)
+                .transpose()
+                .array();
+        for (int64_t i = 1; i < N_instances; ++i)
+          beta_y += beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1)
+                        .transpose()
+                        .array();
+        dx = beta_y -
+             (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
+                 inv_sum_exp_lin * scale;
+      } else {
+        Eigen::ArrayXXd beta_y(N_instances, cols);
+        for (int64_t i = 0; i < N_instances; ++i)
+          beta_y.row(i) = beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1)
+                              .transpose()
+                              .array();
+        dx = beta_y -
+             (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
+                 inv_sum_exp_lin;
+      }
+    }
+    if (active_mask & 6u) {
+      Eigen::ArrayXXd neg_softmax = exp_lin.colwise() * -inv_sum_exp_lin;
+      if (active_mask & 2u) {
+        Eigen::Map<VecD> da(s.buf[1], classes);
+        if (row_vec)
+          da = neg_softmax.colwise().sum().transpose() * scale;
+        else
+          da = neg_softmax.colwise().sum().transpose();
+        for (int64_t i = 0; i < N_instances; ++i)
+          da[(scalar_y ? y_data[0] : y_data[i]) - 1] += 1.0;
+      }
+      if (active_mask & 4u) {
+        Eigen::Map<MatD> db(s.buf[2], cols, classes);
+        if (cols > 0) {
+          MatD beta_deriv = x_mat.transpose() * neg_softmax.matrix();
+          if (row_vec) beta_deriv *= scale;
+          for (int64_t i = 0; i < N_instances; ++i) {
+            const int yi = (scalar_y ? y_data[0] : y_data[i]) - 1;
+            beta_deriv.col(yi) +=
+                row_vec ? x_mat.row(0).transpose() : x_mat.row(i).transpose();
+          }
+          db = std::move(beta_deriv);
+        }
+      }
+    }
+    s.deposited = true;
+    *s.connected = 1.0;
+  }
+  s.value = logp;
+}
+
 void clglm_fwd(KernelCtx& ctx) {
   const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
   if (density_mode(ctx).elementwise) {
@@ -1370,19 +1343,18 @@ void clglm_fwd(KernelCtx& ctx) {
   const unsigned raw_active = density_mode(ctx).active & 0x7u;
   const bool propto = density_mode(ctx).propto;
   const unsigned active_mask = (!propto && raw_active == 0) ? 0x7u : raw_active;
-  sink s = recorded_tail_sink<3>(ctx);
-  sink_scope active(s);
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  TailSink s = tail_sink<3>(ctx);
   if (propto && raw_active == 0) {
     std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
     const CMapM Xd(ctx.in[0].data, rows, cols);
     const CMapV alpha_d(ctx.in[1].data, ctx.in[1].len);
     const CMapM beta_d(ctx.in[2].data, cols, classes);
-    with_glm_integer(y, scalar_y, [&](const auto& outcome) {
-      record_probability_call([&] {
-        return stan::math::categorical_logit_glm_lpmf<true>(outcome, Xd,
-                                                            alpha_d, beta_d);
-      });
+    s.value = with_glm_integer(y, scalar_y, [&](const auto& outcome) {
+      return stan::math::categorical_logit_glm_lpmf<true>(outcome, Xd, alpha_d,
+                                                          beta_d);
     });
+    if (need_grad) *s.connected = 0.0;
     ctx.out.data[0] = s.value;
     return;
   }
@@ -1393,54 +1365,120 @@ void clglm_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = s.value;
     return;
   }
-  std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
-  const auto X = as_rvar_matrix(ctx.in[0], rows, cols);
-  const auto alpha = as_rvar(ctx.in[1]);
-  const auto beta = as_rvar_matrix(ctx.in[2], cols, classes);
-  // Preserve the established all-active instantiation, including design
-  // matrices supplied as data. Stan Math computes these partials directly;
-  // the recorder deposits them without allocating or walking a var tape.
-  with_glm_integer(y, scalar_y, [&](const auto& outcome) {
-    record_probability_call([&] {
-      return propto ? stan::math::categorical_logit_glm_lpmf<true>(outcome, X,
-                                                                   alpha, beta)
-                    : stan::math::categorical_logit_glm_lpmf<false>(
-                          outcome, X, alpha, beta);
-    });
-  });
+  clglm_direct_fwd(ctx, s, layout, classes, propto, active_mask);
   ctx.out.data[0] = s.value;
 }
 [[gnu::noinline]] void olglm_slow(KernelCtx& ctx, const GlmLayout& layout) {
+  static constexpr const char* fn = "ordered_logistic_glm_lpmf";
+  const bool row_vec = (layout.flags & kGlmRowVectorDesign) != 0;
   const int64_t rows = layout.rows, cols = layout.cols;
+  const int64_t n_cuts = ctx.in[2].len;
+  const int64_t N_classes = n_cuts + 1;
   const bool scalar_y = layout.scalar_outcome(0);
+  const int64_t N_instances =
+      row_vec ? (scalar_y ? 1 : layout.n_outcomes) : rows;
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const unsigned active_mask = density_mode(ctx).active & 0x7u;
+  const bool propto = density_mode(ctx).propto;
   std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
-  sink s = recorded_tail_sink<3>(ctx);
-  sink_scope active(s);
-  if (density_mode(ctx).propto && (density_mode(ctx).active & 0x7u) == 0) {
-    const CMapM Xd(ctx.in[0].data, rows, cols);
-    const CMapV beta_d(ctx.in[1].data, ctx.in[1].len);
-    const CMapV cuts_d(ctx.in[2].data, ctx.in[2].len);
-    with_glm_integer(y, scalar_y, [&](const auto& outcome) {
-      record_probability_call([&] {
-        return stan::math::ordered_logistic_glm_lpmf<true>(outcome, Xd, beta_d,
-                                                           cuts_d);
-      });
-    });
-    ctx.out.data[0] = s.value;
+  TailSink s = tail_sink<3>(ctx);
+  if (scalar_y)
+    stan::math::check_consistent_size(fn, "Vector of dependent variables",
+                                      ctx.idata[0], N_instances);
+  else
+    stan::math::check_consistent_size(fn, "Vector of dependent variables", y,
+                                      N_instances);
+  const CMapM Xd(ctx.in[0].data, rows, cols);
+  const CMapV beta_d(ctx.in[1].data, ctx.in[1].len);
+  const CMapV cuts_d(ctx.in[2].data, n_cuts);
+  stan::math::check_consistent_size(fn, "Weight vector", beta_d, cols);
+  with_glm_integer(y, scalar_y, [&](const auto& outcome) {
+    stan::math::check_bounded(fn, "Vector of dependent variables", outcome, 1,
+                              N_classes);
+  });
+  stan::math::check_ordered(fn, "Cut-points", cuts_d);
+  if (N_classes > 1) {
+    if (N_classes > 2)
+      stan::math::check_finite(fn, "Final cut-point", cuts_d[N_classes - 2]);
+    stan::math::check_finite(fn, "First cut-point", cuts_d[0]);
+  }
+  if (N_instances == 0 || n_cuts == 0 || (propto && active_mask == 0)) {
+    if (need_grad) *s.connected = 0.0;
+    ctx.out.data[0] = 0.0;
     return;
   }
-  const auto X = as_rvar_matrix(ctx.in[0], rows, cols);
-  const auto beta = as_rvar(ctx.in[1]), cuts = as_rvar(ctx.in[2]);
-  with_glm_integer(y, scalar_y, [&](const auto& outcome) {
-    record_probability_call([&] {
-      return density_mode(ctx).propto
-                 ? stan::math::ordered_logistic_glm_lpmf<true>(outcome, X, beta,
-                                                               cuts)
-                 : stan::math::ordered_logistic_glm_lpmf<false>(outcome, X,
-                                                                beta, cuts);
-    });
-  });
-  ctx.out.data[0] = s.value;
+  Eigen::ArrayXd cuts_y1(N_instances), cuts_y2(N_instances);
+  for (int64_t i = 0; i < N_instances; ++i) {
+    const int c = scalar_y ? ctx.idata[0] : ctx.idata[i];
+    cuts_y1[i] = (c != N_classes) ? cuts_d[c - 1]
+                                  : std::numeric_limits<double>::infinity();
+    cuts_y2[i] =
+        (c != 1) ? cuts_d[c - 2] : -std::numeric_limits<double>::infinity();
+  }
+  Eigen::ArrayXd location(N_instances);
+  if (row_vec) {
+    const double l0 = cols > 0 ? Xd.row(0).dot(beta_d) : 0.0;
+    location.setConstant(l0);
+  } else if (cols > 0) {
+    location = (Xd * beta_d).array();
+  } else {
+    location.setZero();
+  }
+  if (!std::isfinite(row_vec ? location[0] : location.sum())) {
+    stan::math::check_finite(fn, "Weight vector", beta_d);
+    stan::math::check_finite(fn, "Matrix of independent variables", Xd);
+  }
+  Eigen::ArrayXd cut2 = location - cuts_y2;
+  Eigen::ArrayXd cut1 = location - cuts_y1;
+  Eigen::ArrayXd m_log_1p_exp_cut1 =
+      (cut1 > 0.0).select(-cut1, 0.0) - (-cut1.abs()).exp().log1p();
+  Eigen::ArrayXd m_log_1p_exp_m_cut2 =
+      (cut2 <= 0.0).select(cut2, 0.0) - (-cut2.abs()).exp().log1p();
+  double logp = 0.0;
+  for (int64_t i = 0; i < N_instances; ++i) {
+    const int c = scalar_y ? ctx.idata[0] : ctx.idata[i];
+    if (c == 1)
+      logp += m_log_1p_exp_cut1[i];
+    else if (c == N_classes)
+      logp += m_log_1p_exp_m_cut2[i];
+    else
+      logp += m_log_1p_exp_m_cut2[i] +
+              stan::math::log1m_exp(cut1[i] - cut2[i]) + m_log_1p_exp_cut1[i];
+  }
+  if (need_grad) {
+    Eigen::ArrayXd e1 = (-cut1.abs()).exp();
+    Eigen::ArrayXd e2 = (-cut2.abs()).exp();
+    Eigen::ArrayXd exp_cuts_diff = (cuts_y2 - cuts_y1).exp();
+    Eigen::ArrayXd inv_neg2 =
+        (cut2 > 0.0).select(e2 / (1.0 + e2), 1.0 / (1.0 + e2));
+    Eigen::ArrayXd inv_neg1 =
+        (cut1 > 0.0).select(e1 / (1.0 + e1), 1.0 / (1.0 + e1));
+    Eigen::ArrayXd d1 = inv_neg2 - exp_cuts_diff / (exp_cuts_diff - 1.0);
+    Eigen::ArrayXd d2 = 1.0 / (1.0 - exp_cuts_diff) - inv_neg1;
+    Eigen::RowVectorXd dloc = (d1 - d2).matrix().transpose();
+    if (ctx.in[0].len > 0) {
+      Eigen::Map<MatD> dX(s.buf[0], row_vec ? 1 : rows, cols);
+      if (row_vec)
+        dX = (beta_d * dloc.sum()).transpose();
+      else
+        dX = (beta_d * dloc).transpose();
+    }
+    if (ctx.in[1].len > 0) {
+      Eigen::Map<VecD> db(s.buf[1], cols);
+      if (row_vec)
+        db = Xd.row(0).transpose() * dloc.sum();
+      else
+        db = (dloc * Xd).transpose();
+    }
+    std::fill_n(s.buf[2], n_cuts, 0.0);
+    for (int64_t i = 0; i < N_instances; ++i) {
+      const int c = scalar_y ? ctx.idata[0] : ctx.idata[i];
+      if (c != N_classes) s.buf[2][c - 1] += d2[i];
+      if (c != 1) s.buf[2][c - 2] -= d1[i];
+    }
+    *s.connected = 1.0;
+  }
+  ctx.out.data[0] = logp;
 }
 // The fast path's scratch: the flag below in the connection slot, one
 // derivative of the log density per row's location in the first `rows`

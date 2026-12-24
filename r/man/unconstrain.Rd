@@ -14,46 +14,46 @@ unconstrain(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
 \item{values}{A named list of constrained starting values, or a JSON
 string in CmdStan's data format.}
 
-\item{partial}{`TRUE` allows `values` to leave parameters out. Each one
+\item{partial}{\code{TRUE} allows \code{values} to leave parameters out. Each one
 left out starts where Stan would start it: at the constrained image of a
-point drawn uniformly in `(-init_radius, init_radius)` on the
+point drawn uniformly in \verb{(-init_radius, init_radius)} on the
 unconstrained scale. Only for a list, not a JSON string. A tuple parameter
 is either omitted as a whole or supplied with all of its elements.}
 
 \item{init_radius}{Radius of that draw.}
 
-\item{seed}{Seed for that draw. `NULL` uses, and advances, R's random
+\item{seed}{Seed for that draw. \code{NULL} uses, and advances, R's random
 stream; a number leaves the stream untouched.}
 
-\item{ignore_unknown}{`TRUE` drops the entries of a `values` list whose names
+\item{ignore_unknown}{\code{TRUE} drops the entries of a \code{values} list whose names
 are not declared parameters, as RStan does with transformed parameters,
 generated quantities and other extra entries, instead of refusing them.
-See [parameter_names()]. Only for a list, not a JSON string.}
+See \code{\link[=parameter_names]{parameter_names()}}. Only for a list, not a JSON string.}
 }
 \value{
-A numeric vector of length `model$n_unconstrained`.
+A numeric vector of length \code{model$n_unconstrained}.
 }
 \description{
-Unless `partial = TRUE`, every declared parameter must appear, at its
+Unless \code{partial = TRUE}, every declared parameter must appear, at its
 declared size. A missing,
 unknown, wrong-length, or out-of-support value is an error naming the
 parameter. Each value has its declared shape: a matrix as an R matrix.
 As for data, extents of 1 may
-be added or left out, so a length-1 R vector works for `vector[1]` and a
-1 x 1 matrix for a `real`. A flat vector for a matrix is an error. A
+be added or left out, so a length-1 R vector works for \code{vector[1]} and a
+1 x 1 matrix for a \code{real}. A flat vector for a matrix is an error. A
 zero-size parameter may be left out or given any empty value, such as
-`matrix(0, 0, 3)` or `list()`. A list is written from the parameter
-declarations, as data is (see [stanli_model()]): a tuple is a list of its
+\code{matrix(0, 0, 3)} or \code{list()}. A list is written from the parameter
+declarations, as data is (see \code{\link[=stanli_model]{stanli_model()}}): a tuple is a list of its
 parts, named or not, and an array of tuples a list of tuples, with a dim
 for more than one array dimension, or nested lists.
 }
 \details{
-The result is what `sample_model(init = )` and `optimize_model(init = )`
+The result is what \code{sample_model(init = )} and \code{optimize_model(init = )}
 take, so unconstraining is a step per starting point rather than a second
 kind of argument.
 }

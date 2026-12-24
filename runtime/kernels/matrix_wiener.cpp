@@ -1,12 +1,10 @@
 // The wiener densities and CDFs in double, split from matrix_fns.cpp.
 //
 // OP_WIENER_LPDF is the classic four-parameter density, wiener_lpdf(y |
-// alpha, tau, beta, delta). It runs in double (wiener_math.hpp) wherever its
-// value and partials are finite. Elsewhere (Stan Math throws, an argument is
-// empty, or the arguments sit on the edge of the domain) the value and the
-// messages come from Stan Math's prim function on doubles, and the partials
-// from wiener4_tape_reverse: the reverse sweep of Stan Math's taped loop
-// written out in double, so its infinities and NaNs are the tape's.
+// alpha, tau, beta, delta). It runs analytically in double (wiener_math.hpp).
+// When Stan Math would throw, an argument is empty, or the arguments sit on
+// the edge of the domain, the value and error messages come from Stan Math's
+// prim function and any partials come from wiener4_lpdf<true>.
 //
 // OP_WIENER_PACKED_LPDF holds the five- and seven-parameter densities and the
 // CDFs, lane by lane in double.
@@ -92,200 +90,42 @@ double wiener_prim_value(const KernelCtx& ctx) {
   return stan::math::wiener_lpdf<false>(v[0], v[1], v[2], v[3], v[4]);
 }
 
-// One observation's part of the reverse sweep of Stan Math's wiener_lpdf on
-// var (stan/math/prim/prob/wiener_lpdf.hpp), for checked arguments. `seed`
-// is the adjoint of the density, and adj[k] accumulates the adjoint of
-// argument k. Each operation in the loop body is one node on the tape; this
-// visits them in reverse, applies each node's partial as Stan Math's reverse
-// mode does, and adds to each input in the sweep's order. That includes the
-// nodes behind the term counts (kl and ks), whose adjoint is zero: their
-// products with an infinite partial are NaN on the tape as well.
-void wiener4_tape_reverse(double y, double alpha, double tau, double beta,
-                          double delta, double seed, double* adj[5]) {
-  using stan::math::LOG_PI;
-  using stan::math::LOG_SQRT_PI;
-  using stan::math::LOG_TEN;
-  using stan::math::LOG_TWO;
-  using stan::math::pi;
-  using stan::math::SQRT_PI;
-  using stan::math::SQRT_TWO_PI;
-  static constexpr double WIENER_ERR = 0.000001;
-  static constexpr double PI_TIMES_WIENER_ERR = pi() * WIENER_ERR;
-  static constexpr double LOG_PI_LOG_WIENER_ERR = LOG_PI - 6 * LOG_TEN;
-  static constexpr double TWO_TIMES_SQRT_TWO_PI_TIMES_WIENER_ERR =
-      2.0 * SQRT_TWO_PI * WIENER_ERR;
-  static constexpr double SQUARE_PI_OVER_TWO = (pi() * pi()) / 2;
-
-  // The forward values, node by node.
-  const double one_minus_beta = 1.0 - beta;
-  const double alpha2 = alpha * alpha;
-  const double y_minus_tau = y - tau;
-  const double x = y_minus_tau / alpha2;
-  const double sqrt_x = std::sqrt(x);
-  const double log_x = std::log(x);
-  const double one_over_pi = 1.0 / pi();
-  const double one_over_pi_times_sqrt_x = sqrt_x * one_over_pi;
-  // kl = sqrt(c2) / sqrt_x with c2 = -2 sqrt(pi) (LOG_PI_LOG_WIENER_ERR +
-  // log_x), when PI_TIMES_WIENER_ERR * x < 1.
-  const bool kl_series = PI_TIMES_WIENER_ERR * x < 1;
-  double kl = one_over_pi_times_sqrt_x, c2 = 0, c3 = 0;
-  if (kl_series) {
-    c2 = (-2.0 * SQRT_PI) * (LOG_PI_LOG_WIENER_ERR + log_x);
-    c3 = std::sqrt(c2);
-    const double k = c3 / sqrt_x;
-    kl = (k > one_over_pi_times_sqrt_x) ? k : one_over_pi_times_sqrt_x;
-  }
-  // ks = 2 + sqrt_x * sqrt(-2 log(e0)) with e0 = C sqrt_x, when e0 < 1.
-  const double e0 = TWO_TIMES_SQRT_TWO_PI_TIMES_WIENER_ERR * sqrt_x;
-  const bool ks_series = e0 < 1;
-  double ks = 2.0, e1 = 0, e2 = 0, e3 = 0;
-  if (ks_series) {
-    e1 = std::log(e0);
-    e2 = e1 * -2;
-    e3 = std::sqrt(e2);
-    const double k = 2.0 + sqrt_x * e3;
-    const double sqrt_x_plus_one = sqrt_x + 1.0;
-    ks = (k > sqrt_x_plus_one) ? k : sqrt_x_plus_one;
-  }
-
-  // The density: lp += delta alpha (1 - beta) - delta^2 x alpha2 / 2
-  //                     - log(alpha2) + tmp.
-  const double p1 = delta * alpha;
-  const double sq_delta = delta * delta;
-  const double q1 = sq_delta * x;
-  double alpha2_adj = -seed / alpha2;     // log(alpha2)
-  const double q2_adj = -seed / 2.0;      // q2 / 2.0
-  const double q1_adj = alpha2 * q2_adj;  // q2 = q1 * alpha2
-  alpha2_adj += q1 * q2_adj;
-  double x_adj = sq_delta * q1_adj;             // q1 = sq_delta * x
-  *adj[4] += q1_adj * x * 2.0 * delta;          // sq_delta = square(delta)
-  const double p1_adj = one_minus_beta * seed;  // p2 = p1 * (1 - beta)
-  double omb_adj = p1 * seed;
-  *adj[4] += alpha * p1_adj;  // p1 = delta * alpha
-  *adj[1] += delta * p1_adj;
-
-  // The series, then tmp from its sum; the adjoint of tmp is the seed.
-  double log_x_adj = 0;
-  if (ks < kl) {
-    // Small t: S = sum_k z_k exp(-z_k^2 0.5 / x), z_k = (1 - beta) + 2k,
-    // and tmp = (log(S) - C) - 1.5 log_x.
-    const double K = std::ceil(ks);
-    const double tmp_expr1 = (K - 1.0) / 2.0;
-    const double tmp_expr2 = std::ceil(tmp_expr1);
-    const double k_start = -std::floor(tmp_expr1);
-    int64_t n_terms = 0;
-    double k_last = k_start;
-    double sum = 0;
-    for (double k = k_start; k <= tmp_expr2; k++) {
-      k_last = k;
-      ++n_terms;
-      const double z = one_minus_beta + 2.0 * k;
-      sum += z * std::exp(-(z * z) * 0.5 / x);
-    }
-    log_x_adj += -seed * 1.5;
-    const double sum_adj = seed / sum;
-    double k = k_last;
-    for (int64_t j = n_terms; j-- > 0; --k) {
-      const double z = one_minus_beta + 2.0 * k;
-      const double h = -(z * z) * 0.5;
-      const double ex = std::exp(h / x);
-      const double z_adj = ex * sum_adj;
-      const double ex_adj = z * sum_adj;
-      const double hq_adj = ex_adj * ex;
-      const double h_adj = hq_adj / x;
-      x_adj -= hq_adj * h / (x * x);
-      const double sq_adj = -(h_adj * 0.5);
-      omb_adj += sq_adj * 2.0 * z;
-      omb_adj += z_adj;
-    }
-  } else {
-    // Large t: S = sum_k k exp(-k^2 (pi^2 / 2) x) sin(k pi (1 - beta)), and
-    // tmp = log(S) + C.
-    const double K = std::ceil(kl);
-    double sum = 0;
-    for (double k = 1; k <= K; ++k)
-      sum += k * std::exp(-(k * k) * (SQUARE_PI_OVER_TWO * x)) *
-             std::sin(k * pi() * one_minus_beta);
-    const double sum_adj = seed / sum;
-    for (double k = K; k >= 1; --k) {
-      const double ex = std::exp(-(k * k) * (SQUARE_PI_OVER_TWO * x));
-      const double kx = k * ex;
-      const double kp = k * pi();
-      const double kpo = kp * one_minus_beta;
-      const double sn = std::sin(kpo);
-      const double kx_adj = sn * sum_adj;
-      const double sn_adj = kx * sum_adj;
-      const double kpo_adj = sn_adj * std::cos(kpo);
-      omb_adj += kp * kpo_adj;
-      const double ex_adj = k * kx_adj;
-      const double ee_adj = ex_adj * ex;
-      const double px_adj = -(k * k) * ee_adj;
-      x_adj += px_adj * SQUARE_PI_OVER_TWO;
-    }
-  }
-
-  // The term-count nodes, whose adjoint is zero.
-  double sqrt_x_adj = 0;
-  const double zero = 0.0;
-  if (ks_series) {
-    sqrt_x_adj += zero;       // sqrt_x + 1.0
-    sqrt_x_adj += e3 * zero;  // sqrt_x * e3
-    const double e3_adj = sqrt_x * zero;
-    double e2_adj = 0;
-    if (e3 != 0.0) e2_adj += e3_adj / (2.0 * e3);  // sqrt(e2)
-    const double e1_adj = e2_adj * -2;             // -2 * e1
-    const double e0_adj = e1_adj / e0;             // log(e0)
-    sqrt_x_adj += e0_adj * TWO_TIMES_SQRT_TWO_PI_TIMES_WIENER_ERR;
-  }
-  if (kl_series) {
-    const double c3_adj = zero / sqrt_x;  // c3 / sqrt_x
-    sqrt_x_adj -= zero * c3 / (sqrt_x * sqrt_x);
-    double c2_adj = 0;
-    if (c3 != 0.0) c2_adj += c3_adj / (2.0 * c3);  // sqrt(c2)
-    log_x_adj += c2_adj * (-2.0 * SQRT_PI);        // C * (C' + log_x)
-  }
-  x_adj += zero * PI_TIMES_WIENER_ERR;  // PI_TIMES_... * x
-  sqrt_x_adj += zero * one_over_pi;     // 1/pi * sqrt_x
-
-  x_adj += log_x_adj / x;                                   // log(x)
-  if (sqrt_x != 0.0) x_adj += sqrt_x_adj / (2.0 * sqrt_x);  // sqrt(x)
-  const double y_minus_tau_adj = x_adj / alpha2;  // x = (y - tau) / alpha2
-  alpha2_adj -= x_adj * y_minus_tau / (alpha2 * alpha2);
-  *adj[0] += y_minus_tau_adj;
-  *adj[2] -= y_minus_tau_adj;
-  *adj[1] += alpha2_adj * 2.0 * alpha;  // square(alpha)
-  *adj[3] -= omb_adj;                   // 1.0 - beta
-}
-
-// The fallback of wiener_run: Stan Math's value and messages from its prim
-// function, and the tape's partials from wiener4_tape_reverse.
+// Fallback of wiener_run when wiener_run_double declines (domain error, empty
+// input, boundary beta = 0/1 or y = inf, or non-finite value/partial/seed).
+// Stan Math's prim overload supplies the exact value and error messages;
+// analytic partials come directly from wiener::wiener4_lpdf<true> without any
+// hand-transcribed var-tape replay.
 double wiener_run_fallback(KernelCtx& ctx, unsigned active, WienerPass pass) {
   const double value = wiener_prim_value(ctx);
   if (pass == WienerPass::Value) return value;
   const int64_t n = wiener_extent(ctx);
   int64_t total = 0;
   for (int k = 0; k < 5; ++k) total += ctx.in[k].len;
-  // One accumulator per element of each argument, argument-major. A
-  // length-1 argument is one shared var on the tape, so one accumulator.
   ScratchMark scratch(ctx_scratch(ctx));
   double* sums =
       scratch.arena()->alloc_zero<double>(static_cast<size_t>(total));
   double* base[5];
   for (int k = 0, off = 0; k < 5; off += (int)ctx.in[k].len, ++k)
     base[k] = sums + off;
-  // The density was checked above, so with n > 0 every argument has length
-  // 1 or n. lp sums the observations in order; the sweep visits them last
-  // to first.
   const double seed = pass == WienerPass::Seeded ? ctx.out_adj : 1.0;
-  for (int64_t i = n - 1; i >= 0 && n > 0; --i) {
+  for (int64_t i = 0; i < n; ++i) {
     double arg[5];
-    double* acc[5];
-    for (int k = 0; k < 5; ++k) {
-      const int64_t j = ctx.in[k].len == 1 ? 0 : i;
-      arg[k] = ctx.in[k].data[j];
-      acc[k] = base[k] + j;
-    }
-    wiener4_tape_reverse(arg[0], arg[1], arg[2], arg[3], arg[4], seed, acc);
+    for (int k = 0; k < 5; ++k)
+      arg[k] = ctx.in[k].data[ctx.in[k].len == 1 ? 0 : i];
+    double g[5] = {};
+    wiener::wiener4_lpdf<true>(arg[0], arg[1], arg[2], arg[3], arg[4], g);
+    // wiener_math.hpp poisons all 5 partials when the series is zero or
+    // subnormal, but d/d(delta) does not depend on the series.
+    if (std::isnan(g[4]) && std::isfinite(arg[0]) && std::isfinite(arg[1]) &&
+        std::isfinite(arg[2]) && std::isfinite(arg[3]) && std::isfinite(arg[4]))
+      g[4] = arg[1] * (1.0 - arg[3]) - arg[4] * (arg[0] - arg[2]);
+    // At beta = 1 the log-density diverges as log(1 - beta), so d/d(beta) is
+    // -inf (matching Stan Math's var tape) rather than NaN.
+    if (std::isnan(g[3]) && arg[3] == 1.0 && std::isfinite(arg[0]) &&
+        std::isfinite(arg[1]) && std::isfinite(arg[2]) && std::isfinite(arg[4]))
+      g[3] = -std::numeric_limits<double>::infinity();
+    for (int k = 0; k < 5; ++k)
+      base[k][ctx.in[k].len == 1 ? 0 : i] += seed * g[k];
   }
   double* stash = ctx.scratch;
   for (int k = 0; k < 5; ++k) {
@@ -303,13 +143,10 @@ double wiener_run_fallback(KernelCtx& ctx, unsigned active, WienerPass pass) {
 
 // The classic density and its partials in double (wiener_math.hpp), without
 // a tape. False when Stan Math would throw, when an argument is empty or on
-// the edge of its domain (beta = 0 or 1, y = inf), when the seed or the
-// value or a partial is not finite: wiener_run_fallback then gives Stan
-// Math's own message, value or NaN.
+// the edge of its domain (beta = 0 or 1, y = inf), or when the seed, value,
+// or a partial is not finite.
 bool wiener_run_double(KernelCtx& ctx, unsigned active, WienerPass pass,
                        double* value) {
-  // A non-finite seed: the tape's products (0 * inf) decide which entries
-  // are NaN.
   if (pass == WienerPass::Seeded && !std::isfinite(ctx.out_adj)) return false;
   const int64_t n = wiener_extent(ctx);
   for (int k = 0; k < 5; ++k)

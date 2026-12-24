@@ -500,12 +500,6 @@ class Emitter {
   };
   std::vector<LoopIv> loop_ivs_;
   int depth_ = 0;
-  // Non-block kForChunkReduce capture state (active only while emitting the
-  // 64-trip chunk body).
-  struct ChunkCap {
-    mj::Value buf;
-    const std::unordered_map<uint32_t, int32_t>* site_idx = nullptr;
-  } chunk_cap_;
 
   // --- the walker -----------------------------------------------------------
   void emit_region(RegionId r, OpId* yield, int depth);
@@ -553,8 +547,6 @@ class Emitter {
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);
-  bool lower_chunk_for(const Op& op, int depth, mj::Value lo, mj::Value trip,
-                       mj::Value end);
   void plain_loop(const Op& op, int depth, mj::Value from, mj::Value end);
   // A For with constant bounds and few trips (kUnrollOps), emitted as
   // copies of its body; false, with nothing emitted, for any other loop.
@@ -647,7 +639,6 @@ class Emitter {
   bool arm_fails(RegionId r) const;
   bool arm_empty(RegionId r) const;
   bool cold_if_shape(const Op& op) const;
-  bool region_has_loop(RegionId r) const;
   // The i32 truth of scalar v: a Cmp's own result when known, else v != 0.
   mj::Value truth(ValueId v);
   // v != 0 as an i32 that is 0 or 1 (NaN is true).

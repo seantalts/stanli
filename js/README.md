@@ -22,7 +22,7 @@ npm install @seantalts/stanli@latest
 
 ## Highlights
 
-- **No compile wait:** sampling starts at once on a bytecode interpreter,
+- **No compile wait:** sampling starts at once on a direct IR walker,
   while a WebAssembly SIMD128 JIT compiles the model. The chain then switches
   to the compiled code with bit-identical finite results.
 - **The same model optimizations as native stanli:** sparse and 0/1 design
@@ -135,6 +135,8 @@ mode does no PSIS resampling.
 
 | Function | Does |
 | --- | --- |
+| `prepare({code \| mir, data, seed, modelOnly, signal})` | Compile (unless `mir` is given) and serialize `data` once, returning a `Model` handle with `{mir, dataJson, seed, disposed, sample(opts), dispose()}`. |
+| `createRuntime({maxWorkers})` | Create an isolated runtime with its own compiler worker, sampling pool, and compile cache, returning `{compile, prepare, sample, diagnose, diagnoseReport, preload, configure, dispose}`. |
 | `sample({code \| mir, data, seed, warmup, samples, delta, sampler, maxError, pathfinderInit, onProgress, onLive, signal})` | Compile (unless `mir` is given) and draw. Defaults: `seed` 1, `warmup` 1000, `samples` 1000, `delta` 0.8, `sampler` `"nuts"`. |
 | `compile({code, signal})` | Compile Stan source to portable MIR once, for reuse across `sample()` calls. Returns `{mir, warnings}`. |
 | `diagnose(fit \| fits)` | Text diagnostic report for NUTS fits. |
@@ -148,12 +150,9 @@ as Stan expects. For live plots, `onLive` receives draws while NUTS runs, or
 each path iterate while Pathfinder runs.
 
 To stop a call early, pass an `AbortSignal` as `signal`. Aborting it rejects
-the promise with an `AbortError`. When `SharedArrayBuffer` is available (on
-cross-origin isolated pages), stanli signals the worker cooperatively through a
-4-byte `SharedArrayBuffer` cancel flag during NUTS, WALNUTS, or Pathfinder so
-the worker stops cleanly and keeps its cached model; if `SharedArrayBuffer` is unavailable or the worker does not
-respond in time, stanli falls back to `worker.terminate()` and replaces the
-worker on the next call. One controller can stop every chain of a run:
+the promise with an `AbortError`, terminates the worker (unless the call is
+still queued), and starts a fresh worker on the next call. One controller can
+stop every chain of a run:
 
 ```js
 const stop = new AbortController();
@@ -165,14 +164,13 @@ stop.abort();
 
 ## Platforms
 
-The compiler loads only when a call passes Stan source. It is about 2.8 MiB raw
-and 391 KiB gzipped. If you call `preload()` while the page is idle, the first
+The compiler loads only when a call passes Stan source. It is about 2.66 MiB raw
+and 380 KiB gzipped. If you call `preload()` while the page is idle, the first
 `sample()` does not wait to fetch and parse it.
 
 An app with a fixed model can save the `mir` that `compile()` returns, or that
 `stanli.stan_to_mir()` returns in Python, and pass it to `sample()`. Then the
-compiler never loads, and the app downloads only the WASM runtime, which is
-about 7.36 MiB raw and 2.54 MiB gzipped (see
+compiler never loads, and the app downloads only the WASM runtime (see sizes in
 [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md)).
 
 ## Limits

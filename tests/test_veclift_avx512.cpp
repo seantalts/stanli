@@ -916,7 +916,7 @@ void check_jit_blas_spills() {
   check_tile("x64-avx512", 0, 0, 16, 6, 8);
   check_tile("x64-avx512-win64", 0, 0, 16, 6, 8);
   check_tile("x64-avx512", 16, 4, 16, 4, 8);
-  check_tile("x64-avx2", 0, 0, 8, 4, 4);
+  check_tile("x64-avx2", 0, 0, 8, 6, 4);
   check_tile("x64-sse2", 0, 0, 4, 4, 2);
   check_tile("a64-neon", 0, 0, 8, 4, 2);
 }

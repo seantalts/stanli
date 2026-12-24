@@ -166,20 +166,6 @@ if(NOT EMSCRIPTEN AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     APPEND PROPERTY COMPILE_OPTIONS -fmath-errno)
 endif()
 
-# normal, cauchy, student_t, lognormal, beta, gamma and ordered_logistic
-# (shared cutpoints) have fused kernels (runtime/kernels/density_fused.cpp).
-# With this option ON the Stan Math instantiations they replace stay compiled,
-# which is what STANLI_NO_FUSED_DENSITY=1 and the differential tests compare
-# against. OFF drops them: 3.7 MB smaller. Release and packaging builds pass
-# OFF. It defaults ON so that a plain developer build runs the whole ctest
-# suite.
-option(STANLI_STAN_DENSITY_ORACLE
-  "Keep Stan Math's own kernels for the fused densities (oracle and differential tests)"
-  ON)
-if(NOT STANLI_STAN_DENSITY_ORACLE)
-  target_compile_definitions(stanmath INTERFACE STANLI_FUSED_ONLY=1)
-endif()
-
 # The STANLI_* environment variables that turn passes off, force paths, set
 # tuning limits or print diagnostics (runtime/include/stanli/debug_switch.hpp).
 # Tests and investigations use them. OFF, the default and what packaging
@@ -188,8 +174,7 @@ endif()
 # label (STANLI_DEBUG_SWITCH_TESTS below). In an OFF build a case that needs a
 # switch skips itself (tests/env_helpers.hpp), and a test whose every case
 # needs one is built but not registered with CTest; tools/dev_setup.sh
-# configures ON. STANLI_NO_INTERPRETER and STANLI_NO_FUSED_DENSITY are not
-# developer switches.
+# configures ON. STANLI_NO_INTERPRETER is not a developer switch.
 option(STANLI_DEBUG_SWITCHES
   "Read the developer STANLI_* environment switches" OFF)
 if(NOT STANLI_DEBUG_SWITCHES)
@@ -498,13 +483,14 @@ endif()
 add_library(stanli_ir_objects OBJECT ${STANLI_IR_SOURCES})
 target_include_directories(stanli_ir_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_ir_objects PRIVATE stanmath)
-# Let GCC evaluate both arms of floating-point selects in block_math.hpp
+# Let GCC evaluate both arms of floating-point selects in block_math.cpp
 # (block_inv_logit, block_log1p_exp) so the shipped SSE2 build auto-vectorizes
-# instead of leaving them scalar under -ftrapping-math. Scoped PRIVATE to the
-# stanli IR and runtime object libraries (not stanmath INTERFACE) so external
-# Stan Math/Services callers keep their default flags. Assumes the standard
-# masked-FP-exception environment; clang already defaults to -fno-trapping-math.
-target_compile_options(stanli_ir_objects PRIVATE -fno-trapping-math)
+# instead of leaving them scalar under -ftrapping-math. Scoped to
+# block_math.cpp (not stanmath INTERFACE) so external Stan Math/Services
+# callers keep their default flags. Assumes the standard masked-FP-exception
+# environment; clang already defaults to -fno-trapping-math.
+set_source_files_properties(runtime/src/block_math.cpp PROPERTIES
+                            COMPILE_OPTIONS -fno-trapping-math)
 if(STANLI_ENABLE_JIT)
   # veclift and veclift_blas are defined further down (libs/veclift); every
   # library built from these objects links them as well.
@@ -547,7 +533,6 @@ endif()
 add_library(stanli_runtime_objects OBJECT ${STANLI_RUNTIME_SOURCES})
 target_include_directories(stanli_runtime_objects PRIVATE runtime/include libs/veclift/include)
 target_link_libraries(stanli_runtime_objects PRIVATE stanmath)
-target_compile_options(stanli_runtime_objects PRIVATE -fno-trapping-math)
 if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
   target_compile_definitions(stanli_runtime_objects PRIVATE
                              STANLI_NO_JIT_TIER1_BUILD=1)
@@ -570,7 +555,7 @@ endif()
 # This tiny compatibility definition used to be compiled into every test and
 # tool separately (more than sixty times). An object library retains the
 # required per-executable symbol while compiling its source only once.
-add_library(stanli_tbb_stub OBJECT tests/tbb_stub.cpp)
+add_library(stanli_tbb_stub OBJECT runtime/src/tbb_stub.cpp)
 if(NOT EMSCRIPTEN)
   set_target_properties(stanli_tbb_stub PROPERTIES
                         POSITION_INDEPENDENT_CODE ON)
@@ -641,9 +626,8 @@ elseif(UNIX)
   target_link_options(stanli_shared PRIVATE
     -static-libstdc++ -static-libgcc)
 endif()
-if(STANLI_ENABLE_JIT)
-  target_link_libraries(stanli_shared PRIVATE veclift_blas)
-else()
+target_link_libraries(stanli_shared PRIVATE veclift_blas)
+if(NOT STANLI_ENABLE_JIT)
   target_compile_definitions(stanli_shared PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 
@@ -730,7 +714,7 @@ if(STANLI_SANITIZE)
   # find the C ABI it links.
   set_target_properties(stanli PROPERTIES OUTPUT_NAME stanli_core)
   # The archive let every binary satisfy the TBB symbols with its own
-  # tests/tbb_stub.cpp; a shared library must either resolve them at
+  # runtime/src/tbb_stub.cpp; a shared library must either resolve them at
   # link time or defer them to the executable. Defer, so the stub
   # arrangement is unchanged: macOS needs it said out loud, Linux
   # already allows undefined symbols in a shared object.
@@ -751,13 +735,8 @@ if(NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC BRIDGESTAN_EXPORT=1)
 endif()
 target_link_libraries(stanli PUBLIC stanmath sundials)
-if(STANLI_ENABLE_JIT)
-  # PRIVATE: consumers get the archive on their link line (CMake carries a
-  # static library's private links as link-only), but not its include path.
-  target_link_libraries(stanli PRIVATE veclift_blas)
-elseif(EMSCRIPTEN)
-  target_link_libraries(stanli PRIVATE veclift)
-else()
+target_link_libraries(stanli PRIVATE veclift_blas)
+if(NOT STANLI_ENABLE_JIT AND NOT EMSCRIPTEN)
   target_compile_definitions(stanli PUBLIC STANLI_NO_JIT_TIER1_BUILD=1)
 endif()
 if(NOT EMSCRIPTEN)
@@ -802,9 +781,8 @@ if(STANLI_SHARED_TEST_RUNTIME AND NOT STANLI_SANITIZE AND
     target_link_options(stanli_test_runtime PRIVATE
                         -Wl,-undefined,dynamic_lookup)
   endif()
-  if(STANLI_ENABLE_JIT)
-    target_link_libraries(stanli_test_runtime PRIVATE veclift_blas)
-  else()
+  target_link_libraries(stanli_test_runtime PRIVATE veclift_blas)
+  if(NOT STANLI_ENABLE_JIT)
     target_compile_definitions(stanli_test_runtime PUBLIC
                                STANLI_NO_JIT_TIER1_BUILD=1)
   endif()
@@ -818,13 +796,14 @@ if(EMSCRIPTEN)
   # veclift, library only (its default under add_subdirectory): the JIT's
   # frontend emits WebAssembly modules with it (veclift::compile_wasm). Its
   # tests run in the native build.
+  set(VECLIFT_BUILD_BLAS ON CACHE BOOL "" FORCE)
   add_subdirectory(libs/veclift)
   # -Oz, as the JIT's frontend above: it runs once per program, not in the
   # gradient loop (the helpers in jit_helpers.cpp do).
   target_compile_options(veclift PRIVATE -fwasm-exceptions -Oz)
   # Relocatable only in the webR side module, like the rest of the tree.
   if(NOT STANLI_WASM_SIDE)
-    set_target_properties(veclift PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+    set_target_properties(veclift veclift_blas PROPERTIES POSITION_INDEPENDENT_CODE OFF)
   endif()
   # The C API surface the wasm artifacts export: without an explicit list
   # wasm-ld garbage-collects the capi functions, which nothing inside the
@@ -855,43 +834,32 @@ if(EMSCRIPTEN)
     _stanli_constrain
     _stanli_constrained_name
     _stanli_diagnose_report
-    _stanli_exact_lp
     _stanli_field_layouts
     _stanli_grad
-    _stanli_grad_err
-    _stanli_interpreter_fallback
     _stanli_metric_opts_init
     _stanli_model_free
-    _stanli_model_new_from_stan_with_opts
     _stanli_model_new_with_opts
     _stanli_model_opts_init
     _stanli_n_constrained
     _stanli_n_field_layouts
-    _stanli_n_interpreter_fallbacks
     _stanli_n_output_columns
     _stanli_n_unconstrained
     _stanli_output_column_name
     _stanli_pathfinder_init_opts_check
     _stanli_pathfinder_init_opts_init
     _stanli_pathfinder_inits
-    _stanli_pathfinder_inits_with_poll
+    _stanli_run_callbacks_init
     _stanli_run_pathfinder
-    _stanli_run_pathfinder_values_with_poll
-    _stanli_sample_multi_metric
+    _stanli_sample
     _stanli_sample_opts_init
-    _stanli_sample_stream_stats_init
-    _stanli_sample_walnuts_stats_init
-    _stanli_sample_walnuts_stream
-    _stanli_sample_walnuts_values_with_poll
-    _stanli_stan_to_mir_with_opts
+    _stanli_sample_walnuts
     _stanli_transformed_data_rng
     _stanli_wa_column_name
     _stanli_wa_n_columns
     _stanli_wa_n_generated_start
     _stanli_wa_row
     _stanli_wa_seed
-    _stanli_wa_seed_chain
-    _stanli_warnings)
+    _stanli_walnuts_opts_init)
   list(JOIN _stanli_wasm_exports "," STANLI_WASM_EXPORTS)
   add_executable(stanli_wasm runtime/src/capi.cpp
     $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -1052,10 +1020,8 @@ if(STANLI_FAST_TEST_TUS)
 # REUSE_FROM is essential here.
 #
 # It holds Stan Math and no stanli header, so editing a stanli header never
-# rebuilds the PCH. A test that includes stanli/recorder.hpp cannot use it:
-# stan-math's prim value_of calls value_of unqualified from inside a
-# template, so stanli's rvar overload must be declared before that template
-# is defined.
+# Rebuild the PCH. A test that replaces a Stan Math overload before including
+# <stan/math.hpp> cannot use it.
 set(STANLI_TEST_PCH <stan/math.hpp>)
 
 # Clang records the modification time of every header in a PCH. A fresh
@@ -1075,7 +1041,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_e2e test_grad_annotation test_vectorize_annotation test_execution_report test_executor test_fixed_nvector
   test_function_shape test_init_interp test_json_writer test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
-  test_rapidjson_ns test_recorder test_reduce_sum test_rejectprint
+  test_rapidjson_ns test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
   test_stanlir_fuse_glm test_stanlir_fuzzer
   test_stanlir_reroll test_stanlir_verify test_stdlib_programs
@@ -1394,9 +1360,12 @@ if(STANLI_ENABLE_JIT)
   stanli_add_test(test_stanli_jit OPTIMIZED)
 endif()
 stanli_add_test(test_jit_tier1 OPTIMIZED)
-add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
-set_tests_properties(test_jit_tier1_disabled PROPERTIES
-  ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+if(STANLI_DEBUG_SWITCHES)
+  add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
+  set_tests_properties(test_jit_tier1_disabled PROPERTIES
+    ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+  list(APPEND STANLI_DEBUG_SWITCH_TESTS test_jit_tier1_disabled)
+endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_test(NAME test_prep_only
@@ -1430,11 +1399,11 @@ set_tests_properties(test_prep_profile PROPERTIES
     "stanli_prep graph=driver stage=total ns=[0-9]+")
 # Crossover sweep behind the thresholds of the accelerated dense kernels.
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
-  tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
+  tools/bench_dense_blas.cpp runtime/src/tbb_stub.cpp)
 target_link_libraries(bench_dense_blas PRIVATE stanli)
 # Crossover sweep behind the limits of the sparse data-matrix products.
 add_executable(bench_sparse_product EXCLUDE_FROM_ALL
-  tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
+  tools/bench_sparse_product.cpp runtime/src/tbb_stub.cpp)
 target_link_libraries(bench_sparse_product PRIVATE stanli)
 add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -1764,7 +1733,7 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS test_stanlir_fuse_glm)
 
 set(STANLI_TESTS
   test_execution_report test_json_writer test_rng
-  test_executor test_recorder test_densities test_wiener test_tile_calls
+  test_executor test_densities test_wiener test_tile_calls
   test_matvec test_eigen
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
@@ -1863,104 +1832,49 @@ endforeach()
 # the interpreter and once with every program on the JIT, both verifying the
 # IR after each pass.
 if(STANLI_EMBED_OBJECT)
-  stanli_add_test(test_custom_vjp)
-  stanli_embed_stanc(test_custom_vjp)
-  set_tests_properties(test_custom_vjp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_custom_vjp_jit COMMAND test_custom_vjp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  # Register an embedded-stanc C++ test on the interpreter and (when enabled)
+  # on the JIT; pass VERIFY to set STANLI_VERIFY_IR=1 for both runs.
+  function(stanli_add_engine_test name)
+    cmake_parse_arguments(_et "VERIFY" "" "" ${ARGN})
+    stanli_add_test(${name})
+    stanli_embed_stanc(${name})
+    set(_prefix "")
+    if(_et_VERIFY)
+      set(_prefix "STANLI_VERIFY_IR=1;")
+    endif()
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT
+                         "${_prefix}STANLI_DISABLE_JIT=1")
+    if(STANLI_ENABLE_JIT)
+      add_test(NAME ${name}_jit COMMAND ${name}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
+                           "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+    endif()
+  endfunction()
+  stanli_add_engine_test(test_custom_vjp VERIFY)
   # The quadrature kernel: values, gradients and errors of integrate_1d and
   # its variants, against Stan Math and closed forms, on the interpreter and
   # the JIT.
-  stanli_add_test(test_quadrature)
-  stanli_embed_stanc(test_quadrature)
-  set_tests_properties(test_quadrature PROPERTIES ENVIRONMENT
-                       "STANLI_DISABLE_JIT=1")
+  stanli_add_engine_test(test_quadrature)
   # The ODE, adjoint ODE, algebra and DAE kernels, which run on doubles
   # only, against Stan Math's var solvers: values, adjoints and errors.
   stanli_add_test(test_novar_p3)
   stanli_embed_stanc(test_novar_p3)
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_quadrature_jit COMMAND test_quadrature
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_quadrature_jit PROPERTIES ENVIRONMENT
-                         "STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
-  stanli_add_test(test_stateful_loops)
-  stanli_embed_stanc(test_stateful_loops)
-  set_tests_properties(test_stateful_loops PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stateful_loops_jit COMMAND test_stateful_loops
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stateful_loops_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stateful_loops VERIFY)
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
-  stanli_add_test(test_grad_annotation)
-  stanli_embed_stanc(test_grad_annotation)
-  set_tests_properties(test_grad_annotation PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_grad_annotation_jit COMMAND test_grad_annotation
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_grad_annotation_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_grad_annotation VERIFY)
   # @vectorize functions and densities: the same two engines.
-  stanli_add_test(test_vectorize_annotation)
-  stanli_embed_stanc(test_vectorize_annotation)
-  set_tests_properties(test_vectorize_annotation PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_vectorize_annotation_jit COMMAND test_vectorize_annotation
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_vectorize_annotation_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_vectorize_annotation VERIFY)
   # Lower-upper parameter bounds checked once at preparation, against the
   # same bounds checked on every gradient, on the interpreter and the JIT.
-  stanli_add_test(test_constrain_constant_bounds)
-  stanli_embed_stanc(test_constrain_constant_bounds)
-  set_tests_properties(test_constrain_constant_bounds PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_constrain_constant_bounds_jit
-             COMMAND test_constrain_constant_bounds
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_constrain_constant_bounds_jit PROPERTIES
-                         ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_constrain_constant_bounds VERIFY)
   # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
   # against Stan Math and finite differences, on the interpreter and on
   # the JIT.
-  stanli_add_test(test_stdlib_custom_vjp)
-  stanli_embed_stanc(test_stdlib_custom_vjp)
-  set_tests_properties(test_stdlib_custom_vjp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stdlib_custom_vjp_jit COMMAND test_stdlib_custom_vjp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stdlib_custom_vjp VERIFY)
   # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
-  stanli_add_test(test_stdlib_gp)
-  stanli_embed_stanc(test_stdlib_gp)
-  set_tests_properties(test_stdlib_gp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stdlib_gp_jit COMMAND test_stdlib_gp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_gp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stdlib_gp VERIFY)
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).
@@ -2086,7 +2000,7 @@ endif()
 # under CTest in every build, so the harnesses cannot rot, and a crash input
 # added to tests/fuzz/corpus/ becomes a regression test. STANLI_FUZZ links
 # the same harnesses against libFuzzer.
-foreach(_fuzz manifest lowrank data)
+foreach(_fuzz manifest lowrank data mir)
   add_executable(fuzz_${_fuzz}_replay tests/fuzz/fuzz_${_fuzz}.cpp
     tests/fuzz/replay_main.cpp $<TARGET_OBJECTS:stanli_tbb_stub>)
   target_link_libraries(fuzz_${_fuzz}_replay PRIVATE
@@ -2208,9 +2122,6 @@ if(Python3_Interpreter_FOUND)
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_bench_select
            COMMAND ${Python3_EXECUTABLE} tests/test_bench_select.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_bench_interp_wasm
-           COMMAND ${Python3_EXECUTABLE} tests/test_bench_interp_wasm.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_corpus_bench_cache
            COMMAND ${Python3_EXECUTABLE} tests/test_corpus_bench_cache.py
@@ -2535,7 +2446,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
                      --check $<TARGET_FILE:stanli_check> --jobs 4
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600)
+    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600
+                         ENVIRONMENT "STANLI_VERIFY_IR=1")
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})
@@ -2702,6 +2614,8 @@ foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
                  LABELS san_pr)
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
                  ENVIRONMENT "STANLI_VERIFY_IR=1")
+  else()
+    message(STATUS "STANLI_SAN_PR_TESTS: skipping ${_stanli_san_pr_test} (not configured in this build)")
   endif()
 endforeach()
 

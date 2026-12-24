@@ -307,7 +307,7 @@ class MergeTests(unittest.TestCase):
             def __getattr__(self, name):
                 return lambda *args: 1 if name.startswith("stanli_n") or name == "stanli_wa_n_columns" else 0
 
-            def stanli_sample_multi_metric(self, handle, opts, *rest):
+            def stanli_sample(self, handle, opts, *rest):
                 received.append(opts._obj.init_radius)
                 return 0
 

@@ -30,7 +30,9 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
   CmdStan and (where available) 80-digit reference math.
 - **Deterministic multi-chain and multi-thread draws:** On one machine and
   build with the same seed and data, draws are bit-identical whether you run
-  chains sequentially or in parallel and regardless of `threads_per_chain`.
+  chains sequentially or in parallel, and across `threads_per_chain="auto"`
+  and every count above 1 (`threads_per_chain = 1` skips loop outlining and
+  matches to floating-point tolerance).
 - **Why single-point ULPs can differ across CPUs or releases:** Fused
   multiply-add, SIMD summation order, and platform `libm`/BLAS updates can
   shift individual evaluations by a few ULPs — and change individual NUTS draws
@@ -119,8 +121,8 @@ calibration over the corpus is in
 **Provenance of the calibration numbers.** Every number that this page and
 [`tools/hp/README.md`](tools/hp/README.md) quote from that calibration was
 measured against CmdStan, on MIR that `deps/stanc3/stanc` compiled from stanc3
-`1083383`. `deps/pins.env` pins `6909f36`. No stanli arm was built or scored
-for that calibration: that needs a build against the pinned `6909f36`. The
+`1083383`. `deps/pins.env` holds the current stanc3 pin. No stanli arm was built or scored
+for that calibration: that needs a build against the current pin. The
 replay checks the shipped build against the default gate only on the values
 that the ledger stores true values for, and with `A = 0` (see
 [CI](#default-tier-platforms)).
@@ -159,7 +161,7 @@ change a verdict: over 123 models where CmdStan failed some value, two nudges
 per point turned 3 of 149 failing log densities into passes. The terms
 themselves pass 981 log densities over the corpus, against 975 with `A = 0`.
 These counts are CmdStan's values scored on MIR from stanc3 `1083383`, not
-from the pinned `6909f36` (see the provenance paragraph above).
+from the current stanc3 pin (see the provenance paragraph above).
 
 The limits of these estimates:
 
@@ -269,8 +271,8 @@ check must hold on whichever CPU a runner has.
 different instruction sets, operating systems or CPU models. It promises the
 default gate on each of them. On one machine, one build with one seed and the
 same data must give the same draws: a kernel may choose its order of
-summation by instruction set, but not by thread timing. No kernel of
-stanli's own is chosen by instruction set at run time. The libraries that
+summation by instruction set, but not by thread timing. The `veclift` JIT and `veclift::blas` select an x86-64 tier (AVX-512, AVX2,
+SSE4.1, or SSE2) and FMA path from the CPU at run time. The libraries that
 stanli calls can choose, though. glibc on x86-64 selects FMA builds of `exp`, `log`, `log2`, `pow`,
 `atan`, `atan2`, `asin`, `atanh`, `sinh`, `expm1` and `log1p` at load time
 when the CPU has FMA and AVX2 (`sysdeps/x86_64/fpu/multiarch/ifunc-fma.h`),
@@ -1076,9 +1078,8 @@ To run the post-merge jobs on a branch, use
 | [stanc3 bad models](#stan-language-coverage) | compile errors of the 1,200 models in stanc3's `bad` integration tests | stanc3's expected output, with a ledger of known differences | PR (CTest) | |
 | [generated conformance sweep](#stan-language-coverage) | 24,322 generated signature and construct cases, and each case's status | BridgeStan built from the same pins, and the checked-in baseline | nightly | behavior that only operators use, and cases that the generator cannot build |
 | [kernel unit tests](#unit-tests) | one operation's value and every gradient component | the stan-math `var` call CmdStan's generated C++ would make, with the limit stated at each assertion | PR (CTest) | whether lowering selects that kernel |
-| [lowering and pass tests](#unit-tests) | log density, gradient, `write_array` rows and op counts of small compiled models | stan-math `var` references, hand-derived constants or the MIR interpreter | PR (CTest) | models outside the fixtures |
-| [lit](#unit-tests) | each marked `.stan` file's compile or evaluation result, and optionally one pass dump | the expectation written in the file | PR (CTest) | values the file does not state |
-| [fused-density differential](#unit-tests) | the seven fused densities over activity masks, shapes and edge values | Stan Math's kernels, in every bit, or 2 ULP for normal and cauchy | Linux x86-64 on PRs and post-merge, and the AddressSanitizer and Windows ARM64 jobs | macOS |
+| [lowering and pass tests](#unit-tests) | log density, gradient, `write_array` rows and op counts of small compiled models | stan-math `var` references, hand-derived constants, or direct IR walker vs JIT | PR (CTest) | models outside the fixtures |
+| [lit](#unit-tests) | each marked `.stan` file's compile or evaluation result | the expectation written in the file | PR (CTest) | values the file does not state |
 | BridgeStan C ABI | 4 fixture models: values, names, counts, shapes | reference BridgeStan | post-merge | other models |
 | WebAssembly replay | log density and gradient of the corpus through the wasm build | the same references and limits | by hand | outputs, and `nn_rbm1bJ100`, whose compile does not fit in 4 GB |
 
@@ -1113,9 +1114,9 @@ To run the post-merge jobs on a branch, use
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
 | no-stdio build | undefined symbols of every runtime object, including the C API's (via [`tools/check_no_stdio.sh`](tools/check_no_stdio.sh)) | the stdout/stderr, `printf`, `sprintf`, `abort`, `exit`, `assert` and `rand` symbols `R CMD check` rejects | post-merge | |
 | Windows dev setup | [`tools/dev_setup.sh`](tools/dev_setup.sh) on Windows, then CTest | the full suite on ARM64 (through `stanli-compile`), and six tests on x64 with the embedded compiler | pushes to `main`, on demand | the rest of the suite with the embedded compiler on x64 |
-| AddressSanitizer | the CTest suite, compiling through `stanli-compile`, with UBSan's signed-integer-overflow check as well | no diagnostics | post-merge except release tags | a stale `vari` that points into reused arena memory, and undefined behavior other than signed overflow |
+| AddressSanitizer | the `san_pr` suite on relevant PRs and the full CTest suite post-merge (`STANLI_ENABLE_JIT=OFF`), compiling through `stanli-compile`, with UBSan's signed-integer-overflow check as well | no diagnostics | PR (`san_pr`) and post-merge (full suite) | a stale `vari` that points into reused arena memory, and undefined behavior other than signed overflow |
 | input fuzzers ([`tests/fuzz`](tests/fuzz/)) | libFuzzer on the `whiten` member of the BridgeStan manifest, the sizes and arrays given to the low-rank whitening and sparse-factor functions, and data JSON, under ASan and the signed-overflow check | no crash or diagnostic | nightly, Linux x86-64, 5 minutes per target. Every CTest run replays the seed corpora | inputs that take longer than 5 minutes to reach |
-| ThreadSanitizer | `test_capi`, `test_pool`, `test_multichain`, `test_wa_parallel`, `test_wa_parallel_abi` and `test_wa_parallel_switches` | no diagnostics | post-merge except release tags | the other tests |
+| ThreadSanitizer | all tests carrying the `tsan_threaded` CTest label (`STANLI_TSAN_THREADED_TESTS` in `CMakeLists.txt`, excluding `no_tsan`) | no diagnostics | PR (`san_pr`) and post-merge | the other tests |
 | bundled compiler | `r/inst/js/stanc.js`, and the compiler loaded in a browser worker, in webR and through V8 in R | a fresh build, byte for byte, and expected compile results | PR | |
 | Windows compiler | `stanli-compile.exe`, the Linux cross-build of the compiler for Windows (the release links the embedded compiler instead and does not ship it) | no integer folded past int32 | PR | |
 | R ABI | the ABI constants in the runtime and in the R bridge | each other | PR and pushes that touch the R paths | |
@@ -1180,14 +1181,9 @@ GCC. A CmdStan gradient can differ by hundreds of ULP between platforms and
 compilers. The replay chooses the recording from the platform and compiler of
 the binary that it tests. It chooses before it evaluates anything.
 
-`tools/verify_refs.py` has three lists that can excuse a failure:
-
-- `KNOWN_GAPS`, for a model that stanli refuses
-- `QUARANTINED`, for a point with an open bug
-- `CORPUS_INTERPRETED`, for a model that runs through the interpreter
-
-All three are empty today. If a listed model starts to pass, the run fails
-until someone deletes the entry.
+Every model and every point in `POINTS` must have a recorded CmdStan
+reference and execute on StanLIR; missing references fail loudly with
+`REFERENCE_INCOMPLETE`.
 
 ### Unit tests
 
@@ -1206,12 +1202,6 @@ Stan Math adds in order. [`tests/test_sum_accuracy.cpp`](tests/test_sum_accuracy
 compares stanli's sums with the exact sum of the same doubles. When we last
 measured, these sums were why stanli was closer to the true value in most
 ledger entries.
-
-Seven common densities have fused kernels. A default CMake build also keeps
-the Stan Math code that they replace.
-[`tests/test_density_fused.cpp`](tests/test_density_fused.cpp) compares the
-two over every activity mask, shape, edge value and rejection message. Normal
-and cauchy may differ by 2 ULP. The other five must match in every bit.
 
 When a data matrix has many repeated rows, stanli computes `X * beta` once
 for each distinct row. It can also add up a normal, bernoulli, binomial or
@@ -1329,7 +1319,7 @@ The native, JavaScript and Windows (`stanli-compile.exe`) compilers must emit th
 
 ### Developer switches
 
-Fourteen `STANLI_*` environment variables turn a pass off, force a path or
+The `STANLI_*` developer switches (registered via `debug_env()` under `runtime/`) turn a pass off, force a path or
 print a diagnostic. We call them developer switches. Shipped builds compile them out
 (`STANLI_DEBUG_SWITCHES=OFF`).
 
@@ -1446,7 +1436,6 @@ values in it. The big table shows 0 in their outputs column.
   [Comparing stanli's execution paths](#comparing-stanlis-execution-paths).
 - CI builds the WebAssembly runtime and runs Eight Schools through it. We run
   the corpus through it by hand, and that run does not check outputs.
-- CI replays fast mode on Linux x86-64 only.
 - The `cmdstan_replay` references do not record a CmdStan revision. A change
   of pin does not fail that corpus.
 - Nothing tests the R interrupt path.

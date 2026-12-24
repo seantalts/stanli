@@ -94,8 +94,8 @@ int main(int argc, char** argv) {
   char err[4096] = "";
   stanli_model_opts opts;
   stanli_model_opts_init(&opts);
-  stanli_model* m = stanli_model_new_from_stan_with_opts(
-      code.c_str(), data.c_str(), &opts, err, sizeof err);
+  stanli_model* m = stanli_model_new_from_stan(
+      code.c_str(), nullptr, data.c_str(), &opts, err, sizeof err);
   if (m == nullptr) {
     std::fprintf(stderr, "%s\n", err);
     return 1;
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
   auto t0 = std::chrono::steady_clock::now();
   int grads = 0;
   do {
-    stanli_grad(m, q.data(), &lp, g.data());
+    stanli_grad(m, q.data(), 1, &lp, g.data(), nullptr, 0);
     ++grads;
   } while (seconds_since(t0) < 0.2);
   const double grad_us = seconds_since(t0) / grads * 1e6;
@@ -116,7 +116,8 @@ int main(int argc, char** argv) {
   int rc = 0;
   for (int r = 0; r < reps; ++r) {
     t0 = std::chrono::steady_clock::now();
-    rc |= stanli_hessian(m, q.data(), &lp, g.data(), h.data(), err, sizeof err);
+    rc |= stanli_hessian(m, q.data(), &lp, g.data(), h.data(), nullptr, err,
+                         sizeof err);
     times.push_back(seconds_since(t0) * 1e6);
   }
   const Footprint after = footprint();

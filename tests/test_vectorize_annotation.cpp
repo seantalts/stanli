@@ -725,9 +725,8 @@ model {
   double lp = 0.25;  // the Jacobian
   lp += -mu + (2 * std::log(mu) - mu) + (std::log(mu) - mu);
   for (double x : {0.5, -0.25, 1.0}) lp += std::expm1(x * mu);
-  // A body with an early finite return is kept whole under propto, so
-  // lgamma(k + 1) stays: lgamma(3) = log(2) for k = 2.
-  lp -= std::log(2.0);
+  // Under propto, SSA prune_additive_terms drops the data-only normalizing
+  // constant -lgamma(k + 1) even after an early return on data `k`.
   near("control flow", run("cf", src, data, {0.25}).lp, lp, 1e-12);
 }
 
@@ -753,6 +752,171 @@ parameters { real mu; }
     same("parameter branch" + at, run("tilde", tilde, data, {mu}).lp,
          run("full", full, data, {mu}).lp);
   }
+}
+
+// A shared conditional result (used both additively and nonlinearly) must not
+// mutate an inner loop's accumulator in place when pruning under propto.
+void propto_shared_conditional() {
+  const std::string fns = R"(
+functions {
+  @vectorize
+  real d_lpdf(real y, real mu) {
+    real z = 0;
+    if (y > 0) {
+      for (i in 1:5) z += mu + y;
+    } else {
+      z = mu;
+    }
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+)";
+  const std::string full = fns + "model { target += d_lpdf(y | mu); }\n";
+  const std::string tilde = fns + "model { y ~ d(mu); }\n";
+  const char* data = R"({"N": 2, "y": [2, -2]})";
+  const Run rf = run("shared_full", full, data, {0.5});
+  const Run rt = run("shared_tilde", tilde, data, {0.5});
+  same("shared cond: lp", rt.lp, rf.lp);
+  same("shared cond: lp value", rt.lp, 169.5);
+  same("shared cond: grad", rt.grad[0], 132.0);
+  // Also cover a conditional value that is returned and read by a pinned op.
+  const std::string pinned = R"(
+functions {
+  @vectorize
+  real p_lpdf(real y, real mu) {
+    real z = 0;
+    if (y > 0) {
+      for (i in 1:5) z += mu + y;
+    } else {
+      z = mu;
+    }
+    if (z < 0) reject("negative z");
+    return z;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ p(mu); }
+)";
+  const Run rp = run("shared_pinned", pinned, data, {0.5});
+  same("shared cond pinned: lp", rp.lp, 13.0);
+  same("shared cond pinned: grad", rp.grad[0], 6.0);
+  // A loop output consumed by a shared Add (or Sub) that feeds a nonlinear use
+  // must not be mutated in place either.
+  const std::string shared_add = R"(
+functions {
+  @vectorize
+  real a_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    z += mu;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ a(mu); }
+)";
+  const Run ra = run("shared_add", shared_add, R"({"N": 1, "y": [2]})", {0.1});
+  near("shared add: lp", ra.lp, 122.96, 1e-12);
+  near("shared add: grad", ra.grad[0], 133.2, 1e-12);
+  const std::string shared_sub = R"(
+functions {
+  @vectorize
+  real s_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    z -= 0.1;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ s(mu); }
+)";
+  // Pure constant -0.1 is dropped from the additive copy only, leaving the
+  // loop and square(z) untouched (so lp shifts by +0.1 and grad is exact).
+  const Run rs = run("shared_sub", shared_sub, R"({"N": 1, "y": [2]})", {0.5});
+  near("shared sub: lp", rs.lp, 166.26, 1e-12);
+  near("shared sub: grad", rs.grad[0], 129.0, 1e-12);
+  const std::string shared_if = R"(
+functions {
+  @vectorize
+  real si_lpdf(real y, real mu) {
+    real z = 0;
+    for (i in 1:5) z += mu + y;
+    if (y > 0) z += mu;
+    return z + square(z);
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ si(mu); }
+)";
+  const Run rsi = run("shared_if", shared_if, R"({"N": 1, "y": [2]})", {0.1});
+  near("shared if: lp", rsi.lp, 122.96, 1e-12);
+  near("shared if: grad", rsi.grad[0], 133.2, 1e-12);
+  // A loop accumulator update `next = a + delta` whose result `next` is also
+  // consumed by square(next) (or a pinned op) must not mutate an inner loop.
+  const std::string shared_for = R"(
+functions {
+  @vectorize
+  real nf_lpdf(real y, real mu) {
+    real a = 0;
+    real b = 0;
+    for (i in 1:2) {
+      real d = 0;
+      for (k in 1:2) d += mu + y;
+      a += d;
+      b += square(a);
+    }
+    return a + b;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+model { y ~ nf(mu); }
+)";
+  const Run rnf = run("shared_for", shared_for, R"({"N": 1, "y": [2]})", {1.0});
+  same("shared for: lp", rnf.lp, 192.0);
+  same("shared for: grad", rnf.grad[0], 124.0);
+  // Same nested loop where `next` is shared with a pinned check instead.
+  const std::string shared_for_pinned = R"(
+functions {
+  @vectorize
+  real nfp_lpdf(real y, real mu) {
+    real a = 0;
+    for (i in 1:2) {
+      real d = 0;
+      for (k in 1:2) d += mu + y;
+      a += d;
+      if (a < 0) reject("negative a");
+    }
+    return a;
+  }
+}
+data { int N; vector[N] y; }
+parameters { real mu; }
+)";
+  const std::string nfp_full =
+      shared_for_pinned + "model { target += nfp_lpdf(y | mu); }\n";
+  const std::string nfp_tilde = shared_for_pinned + "model { y ~ nfp(mu); }\n";
+  const Run rnfp_f =
+      run("shared_for_pinned_full", nfp_full, R"({"N": 1, "y": [2]})", {1.0});
+  const Run rnfp_t =
+      run("shared_for_pinned_tilde", nfp_tilde, R"({"N": 1, "y": [2]})", {1.0});
+  same("shared for pinned: lp", rnfp_t.lp, rnfp_f.lp);
+  same("shared for pinned: grad", rnfp_t.grad[0], rnfp_f.grad[0]);
+  bool rejected = false;
+  try {
+    (void)run("shared_for_pinned_reject", nfp_tilde, R"({"N": 1, "y": [-5]})",
+              {1.0});
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  expect_true("shared for pinned: rejects negative a", rejected);
 }
 
 // @vectorize composes with @grad and @vjp: the gradient comes from their
@@ -892,6 +1056,7 @@ int main() {
                                          propto_keeps_checked_terms,
                                          propto_support_return,
                                          propto_parameter_branch,
+                                         propto_shared_conditional,
                                          propto_review_cases,
                                          size_mismatch,
                                          gathered_argument,

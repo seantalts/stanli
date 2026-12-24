@@ -1383,7 +1383,6 @@ void test_target_sums_split_and_scale() {
   // Keeps the sum, and scales the repeated term: t, 2 * s.
   expect_count("target adds", count(p, OpKind::TargetAdd), 2);
   expect_count("scaled", st.target_terms_scaled, 1);
-  expect_count("not split", st.target_terms_split, 0);
   check_parity("target default", before, p, pts, 1e-15);
 }
 
@@ -2730,6 +2729,15 @@ void test_vectorize_scalar_kernels() {
     pass_dce_and_cleanup(p.m, p.fn);
     expect_count(tag + "loops vectorized", st.loops_vectorized, 1);
     const bool long_loop = trip > (int)kPairwiseBlock;
+    // Before late kernel lowering, Binary ops remain canonical (no Gathers).
+    expect_count(tag + "no early mul kernels", count_kernel(p, OP_MUL, nullptr),
+                 0);
+    expect_count(tag + "no early add kernels", count_kernel(p, OP_ADD, nullptr),
+                 0);
+    expect_count(tag + "no early sub kernels", count_kernel(p, OP_SUB, nullptr),
+                 0);
+    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     expect_count(tag + "mul kernels", count_kernel(p, OP_MUL, nullptr),
                  long_loop ? 2 : 0);
     expect_count(tag + "add kernels", count_kernel(p, OP_ADD, nullptr),
@@ -2737,7 +2745,8 @@ void test_vectorize_scalar_kernels() {
     expect_count(tag + "sub kernels", count_kernel(p, OP_SUB, nullptr),
                  long_loop ? 1 : 0);
     // b[2] is one Extract before the loop, not a Gather of it per trip.
-    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    expect_count(tag + "gathers after lower", count(p, OpKind::Gather),
+                 long_loop ? 0 : 3);
     check_parity(tag + "scalar kernels", before, p, pts,
                  long_loop ? 1e-14 : 0.0);
     check_parity(tag + "scalar kernels native", before, p, pts,
@@ -3015,6 +3024,10 @@ void test_vectorize_unary_kernels() {
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
     run_stanlir_passes(p.m, p.fn, o);
+    // High-IR passes keep Unary ops canonical until late kernel lowering.
+    expect_count(tag + "no early exp kernel", count_kernel(p, OP_EXPV), 0);
+    expect_count(tag + "no early log kernel", count_kernel(p, OP_LOGV), 0);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     for (uint16_t code : {OP_EXPV, OP_TANHV, OP_SQRT, OP_SQUARE, OP_LOG1M})
       expect_count(tag + "kernel " + std::to_string(code),
                    count_kernel(p, code), 1);
@@ -3044,6 +3057,7 @@ void test_vectorize_unary_kernels() {
   // A callback keeps its Unary ops.
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
+  pass_lower_elementwise_kernels(cb.m, cb.fn);
   expect_count("callback keeps unary ops", count(cb, OpKind::Unary),
                9 + (int)std::size(kTableRows));
   expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
@@ -3099,6 +3113,9 @@ void test_vectorize_special_kernels() {
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
     run_stanlir_passes(p.m, p.fn, o);
+    expect_count(tag + "no early special kernels",
+                 count_kernel(p, OP_SPECIAL_ELEMENTWISE), 0);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     expect_count(tag + "special kernels",
                  count_kernel(p, OP_SPECIAL_ELEMENTWISE), 6);
     expect_count(tag + "only the shared-operand special stays",
@@ -3112,6 +3129,7 @@ void test_vectorize_special_kernels() {
   }
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
+  pass_lower_elementwise_kernels(cb.m, cb.fn);
   expect_count("callback keeps specials",
                count_kernel(cb, OP_SPECIAL_ELEMENTWISE), 0);
 }
@@ -5257,6 +5275,9 @@ void test_codex_adversarial_and_edge_cases() {
   //    checks interpreter runtime rejection and JIT compile refusal ("copy
   //    size mismatch"), not generated-code exception throwing.
   {
+    // Deliberately mismatched Reshape(vec(2) -> vec(3)) to test runtime/JIT
+    // rejection rather than verifier abort.
+    ScopedVerifyIrSuppress suppress_verify;
     for (int outer_idx : {2, 0}) {
       const std::string tag =
           std::string("reshape mismatch ") + std::to_string(outer_idx);
@@ -6216,13 +6237,6 @@ void test_codex_adversarial_and_edge_cases() {
           [&](Builder& b) {
             const ValueId x = b.param(Type::vec(2));
             const ValueId cntv = b.data(Type::vec(20), 0);
-            KernelSite mul_site;
-            if (!bind_kernel_site(OP_MUL, 0, {1, 10}, 10, {}, nullptr,
-                                  &mul_site))
-              throw std::logic_error("OP_MUL not registered");
-            mul_site.may_throw = false;
-            mul_site.adjoint_mask = 0x3;
-            const uint32_t mul_idx = b.add_site(std::move(mul_site));
             const ValueId x0_out =
                 extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
             const auto out = b.for_loop(
@@ -6233,8 +6247,7 @@ void test_codex_adversarial_and_edge_cases() {
                   const ValueId cnt = b.gather_run(cntv, at, 10);
                   const ValueId x0 =
                       extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
-                  const ValueId v =
-                      b.call_kernel(mul_idx, {x0, cnt}, {Type::vec(10)})[0];
+                  const ValueId v = b.binary(BinaryOp::Mul, x0, cnt);
                   ValueId p = c[0];
                   for (int j = 0; j < 10; ++j) {
                     const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
@@ -6257,7 +6270,9 @@ void test_codex_adversarial_and_edge_cases() {
       }
       expect_count(tag + ": flags", seen_flags, extract_inside ? 3 : 2);
       check_finite_grad(tag, pd, {0.0, 0.0}, 0.0, 0.0);
-      check_bits(tag, before, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
+      Prog ref = before;
+      pass_lower_elementwise_kernels(ref.m, ref.fn);
+      check_bits(tag, ref, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
     }
   }
 
@@ -8195,8 +8210,8 @@ void test_remat_tape() {
     const AdResult ads = build_reverse_ad(ms, p.fn);
     const int split_push = tape_push_slots(ms, ms.functions[ads.fwd_fn].body);
     const int split_pop = tape_pop_slots(ms, ms.functions[ads.bwd_fn].body);
-    expect_count("split stateful loop saves both s and y", split_push, 2);
-    expect_count("split stateful loop pops both s and y", split_pop, 2);
+    expect_count("split stateful loop drops y from TapePushF64", split_push, 1);
+    expect_count("split stateful loop drops y from TapePopF64", split_pop, 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8235,8 +8250,8 @@ void test_remat_tape() {
         {0.5, -1.2, 0.8, 2.1, -0.3});
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split data-index loop pushes i and y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 2);
+    expect_count("split data-index loop keeps only i in TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8269,8 +8284,8 @@ void test_remat_tape() {
     });
     Module ms = p.m;
     const AdResult ads = build_reverse_ad(ms, p.fn);
-    expect_count("split outer-alu loop pushes y",
-                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+    expect_count("split outer-alu loop deletes empty TapePushF64",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 0);
 
     Module mj = p.m;
     AdOptions opt;
@@ -8283,6 +8298,192 @@ void test_remat_tape() {
                  tape_pop_slots(mj, fb_body), 0);
     check_bits_eq("remat_tape full drop", p,
                   {{0.4, -0.7, 0.3}, {1.5, 0.2, -1.1}, {-0.9, 2.3, 0.5}});
+  }
+
+  // Outer container read by a rematerialized ALU closure must be marked
+  // needed_ before plan_versions(), otherwise VersionCoalescer can overwrite
+  // its storage with a post-loop update (v + 10) before the reverse loop
+  // rematerializes y = v + broadcast(s).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId x = b.param(Type::vec(2));
+      ValueId s0 = b.param(Type::scalar());
+      ValueId v = b.unary(UnaryOp::Neg, x);
+      auto out = b.for_loop(i32(b, 0), i32(b, 2), {s0},
+                            [&](ValueId, const std::vector<ValueId>& cur) {
+                              ValueId s = cur[0];
+                              ValueId y =
+                                  add(b, v, b.broadcast(s, Type::vec(2)));
+                              ValueId sq = b.unary(UnaryOp::Square, y);
+                              ValueId sum_sq = b.reduce(ReduceOp::Sum, sq);
+                              return std::vector<ValueId>{
+                                  add(b, b.unary(UnaryOp::Square, s), sum_sq)};
+                            });
+      ValueId w = add(b, v, b.broadcast(b.constant(10.0), Type::vec(2)));
+      b.target_add(add(b, out[0], b.reduce(ReduceOp::Sum, w)));
+    });
+    const std::vector<std::vector<double>> pts = {
+        {0.5, -1.0, 0.5}, {-0.25, 0.75, -0.5}, {1.2, 0.3, -0.2}};
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const auto& x = pts[k];
+      std::vector<double> gs(x.size()), gj(x.size()), fd(x.size());
+      Module ms = p.m;
+      const AdResult ads = build_reverse_ad(ms, p.fn);
+      lower_to_core(ms);
+      InterpRunner rs(ms, ads, p.fn);
+      const double lps = rs.forward(x.data());
+      rs.backward(gs.data());
+
+      Module mj = p.m;
+      AdOptions opt;
+      opt.joint = true;
+      const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+      lower_to_core(mj);
+      InterpRunner rj(mj, adj, p.fn);
+      const double lpj = rj.gradient(x.data(), 1.0, gj.data());
+
+      constexpr double h = 1e-6;
+      for (size_t i = 0; i < x.size(); ++i) {
+        std::vector<double> xp = x, xm = x;
+        xp[i] += h;
+        xm[i] -= h;
+        fd[i] = (rs.forward(xp.data()) - rs.forward(xm.data())) / (2.0 * h);
+      }
+      bool ok =
+          std::memcmp(&lps, &lpj, sizeof(double)) == 0 &&
+          std::memcmp(gs.data(), gj.data(), x.size() * sizeof(double)) == 0;
+      for (size_t i = 0; i < x.size(); ++i) {
+        ok &= std::abs(gs[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+        ok &= std::abs(gj[i] - fd[i]) < 1e-5 * (1.0 + std::abs(fd[i]));
+      }
+      if (!ok) {
+        std::printf(
+            "FAIL remat_tape outer leaf pt %zu: split=(%.6g,%.6g,%.6g) "
+            "joint=(%.6g,%.6g,%.6g) fd=(%.6g,%.6g,%.6g)\n",
+            k, gs[0], gs[1], gs[2], gj[0], gj[1], gj[2], fd[0], fd[1], fd[2]);
+      }
+      expect_true("remat_tape outer leaf pt " + std::to_string(k), ok);
+    }
+    check_bits_eq("remat_tape outer leaf", p, pts);
+  }
+
+  // Inactive * active Mul/Fma on extracts from a loop-carried mutable vector
+  // must not mark the active operands needed_ or push them on TapePushF64.
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId p0 = b.param(Type::vec(3));
+          ValueId d = b.data(Type::vec(3), 0);
+          ValueId c = b.constant(0.5);
+          ValueId d0 = b.extract(d, {i32(b, 0)});
+          ValueId d1 = b.extract(d, {i32(b, 1)});
+          ValueId d2 = b.extract(d, {i32(b, 2)});
+          auto out = b.for_loop(
+              i32(b, 0), i32(b, 3), {p0},
+              [&](ValueId, const std::vector<ValueId>& cur) {
+                ValueId s = cur[0];
+                ValueId s0 = b.extract(s, {i32(b, 0)});
+                ValueId s1 = b.extract(s, {i32(b, 1)});
+                ValueId s2 = b.extract(s, {i32(b, 2)});
+                ValueId t0 = mul(b, d0, s0);
+                ValueId t1 = add(b, mul(b, d1, s1), t0);
+                ValueId y = add(b, mul(b, d2, s2), t1);
+                ValueId sq = b.unary(UnaryOp::Square, y);
+                ValueId next =
+                    b.concat({add(b, s0, mul(b, c, sq)), add(b, s1, sq),
+                              add(b, s2, mul(b, d2, sq))});
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {0.7, -1.3, 0.9});
+    Module ms = p.m;
+    const AdResult ads = build_reverse_ad(ms, p.fn);
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    expect_count("inactive*active Mul/Fma split TapePushF64 saves only y",
+                 tape_push_slots(ms, ms.functions[ads.fwd_fn].body), 1);
+    expect_count("inactive*active Mul/Fma joint TapePushF64 saves only y",
+                 tape_push_slots(mj, fb_body), 1);
+    expect_count("inactive*active Mul/Fma joint TapePopF64 pops only y",
+                 tape_pop_slots(mj, fb_body), 1);
+    check_bits_eq("remat_tape inactive*active Mul/Fma", p,
+                  {{0.3, -0.4, 0.6}, {1.1, 0.2, -0.8}});
+  }
+
+  // Vector inactive * active Mul inside a loop must also avoid pushing the
+  // active vector operand and match split/joint/JIT bit-for-bit.
+  {
+    Prog p = build(
+        [](Builder& b) {
+          ValueId v0 = b.param(Type::vec(4));
+          ValueId d = b.data(Type::vec(4), 0);
+          auto out = b.for_loop(i32(b, 0), i32(b, 3), {v0},
+                                [&](ValueId, const std::vector<ValueId>& cur) {
+                                  ValueId v = cur[0];
+                                  ValueId prod = mul(b, d, v);
+                                  ValueId sq = b.unary(UnaryOp::Square, prod);
+                                  return std::vector<ValueId>{add(b, v, sq)};
+                                });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        {0.5, -0.8, 1.2, -0.3});
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    // Only prod (1 slot of 4 doubles) is pushed; v is not marked needed_.
+    expect_count("vector inactive*active Mul joint TapePushF64 saves only prod",
+                 tape_push_slots(mj, fb_body), 1);
+    expect_count("vector inactive*active Mul joint TapePopF64 pops only prod",
+                 tape_pop_slots(mj, fb_body), 1);
+    check_bits_eq("remat_tape vector inactive*active Mul", p,
+                  {{0.2, -0.5, 0.7, -0.4}, {0.9, 0.3, -0.6, 0.8}});
+  }
+
+  // plan_remat_alu must count expanded ops of prior ALU rematerializations so
+  // chained closures cannot bypass kMaxRematClosure (= 4).
+  {
+    Prog p = build([](Builder& b) {
+      ValueId a = b.param(Type::scalar());
+      ValueId bb = b.param(Type::scalar());
+      ValueId c = b.param(Type::scalar());
+      ValueId d = b.param(Type::scalar());
+      auto out = b.for_loop(
+          i32(b, 0), i32(b, 3), {a},
+          [&](ValueId, const std::vector<ValueId>& cur) {
+            ValueId s = cur[0];
+            // t1 = (s * b + c) + (s * d) -> 2 FMAs from kept s + outer.
+            ValueId t1 = add(b, add(b, mul(b, s, bb), c), mul(b, s, d));
+            // t2 = (t1 * b + c) + (t1 * d) -> 4 expanded FMAs from kept s.
+            ValueId t2 = add(b, add(b, mul(b, t1, bb), c), mul(b, t1, d));
+            // t3 = (t2 * b + c) + (t2 * d) -> 6 expanded FMAs from kept s
+            // (exceeds kMaxRematClosure = 4, so t3 must stay taped).
+            ValueId t3 = add(b, add(b, mul(b, t2, bb), c), mul(b, t2, d));
+            ValueId next = add(b, b.unary(UnaryOp::Square, s),
+                               add(b, b.unary(UnaryOp::Square, t1),
+                                   add(b, b.unary(UnaryOp::Square, t2),
+                                       b.unary(UnaryOp::Square, t3))));
+            return std::vector<ValueId>{next};
+          });
+      b.target_add(out[0]);
+    });
+    Module mj = p.m;
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult adj = build_reverse_ad(mj, p.fn, opt);
+    const RegionId fb_body = mj.functions[adj.fwdbwd_fn].body;
+    // Expect s and t3 on the tape (2 slots), with t1 and t2 rematerialized.
+    expect_count("chained ALU remat caps closure and keeps t3 taped",
+                 tape_push_slots(mj, fb_body), 2);
+    expect_count("chained ALU remat caps closure TapePopF64",
+                 tape_pop_slots(mj, fb_body), 2);
+    check_bits_eq("remat_tape bounded closure", p,
+                  {{0.3, 0.4, -0.2, 0.5}, {-0.2, 0.6, 0.1, -0.3}});
   }
 }
 
@@ -10640,8 +10841,16 @@ void test_vectorize_affine_gather_run() {
 }
 
 void test_vectorize_sliding_sum() {
-  expect_true("OP_SLIDING_SUM is kBackwardValueFree",
-              has_op_trait(OP_SLIDING_SUM, op_trait::kBackwardValueFree));
+  {
+    KernelSite s;
+    expect_true(
+        "OP_SLIDING_SUM binds",
+        bind_kernel_site(OP_SLIDING_SUM, 0, {16}, 16, {4}, nullptr, &s));
+    expect_true("OP_SLIDING_SUM primal_reads is none",
+                s.primal_reads != nullptr &&
+                    s.primal_reads(0, 1, 1).input_mask == 0 &&
+                    s.primal_reads(0, 1, 1).output_mask == 0);
+  }
   // Test both Reduce(Sum) (W=11 <= kPlainSumMax) and OP_SUM_VEC (W=40 > 32),
   // in both Default (exact) and Fast (O(N) sliding window) modes.
   for (int W : {11, 40}) {
@@ -11125,6 +11334,9 @@ void test_unified_goal_guards() {
   // 2b. Scalar Select with a vector selector only reads lane 0 and must NOT
   //     establish a whole-vector fact on v (so v[1] != v[1] must stay intact).
   {
+    // Deliberately passes a vec(2) selector to scalar Select to test guard
+    // soundness without tripping the verifier.
+    ScopedVerifyIrSuppress suppress_verify;
     const Prog before = build([&](Builder& b) {
       const ValueId v = b.param(Type::vec(2));
       const ValueId z = b.param(Type::scalar());
@@ -11440,13 +11652,7 @@ void test_hoist_unary_past_gather() {
       for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
       const ValueId idx = b.constant_ivec(idx_v);
       const ValueId g = b.gather(x, idx);
-      KernelSite ls;
-      expect_true("bind OP_LOGV",
-                  bind_kernel_site(OP_LOGV, 0, {20}, 20, {}, nullptr, &ls));
-      ls.adjoint_mask = 1u;
-      ls.may_throw = false;
-      const ValueId y =
-          b.call_kernel(b.add_site(std::move(ls)), {g}, {Type::vec(20)})[0];
+      const ValueId y = b.unary(UnaryOp::Log, g);
       b.target_add(b.reduce(ReduceOp::Sum, y));
     });
     Prog after = before;
@@ -11455,12 +11661,11 @@ void test_hoist_unary_past_gather() {
     int64_t logv_len = -1;
     for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
       const ir::Op& op = after.m.op(oi);
-      if (op.kind == OpKind::CallKernel &&
-          after.m.site(op.site_id()).opcode == OP_LOGV) {
-        logv_len = after.m.site(op.site_id()).out_len;
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
+        logv_len = after.m.type(after.m.out(op, 0)).size();
       }
     }
-    expect_true("hoisted OP_LOGV shrinks to len 4", logv_len == 4);
+    expect_true("hoisted Log shrinks to len 4", logv_len == 4);
     check_parity("hoist_unary_full", before, after,
                  {{0.5, 1.2, 2.7, 0.3}, {1.5, 0.8, 3.1, 4.2}}, 1e-13, true);
   }
@@ -13095,6 +13300,8 @@ void test_adj_read_alias_snapshot() {
   ad_only.fwdbwd_fn = fn_idx;
   for (bool native : {false, true}) {
     if (native && !jit_available()) continue;
+    // Deliberately aliases adjoint cells d1 and v to verify snapshot safety.
+    ScopedVerifyIrSuppress suppress_verify;
     InterpRunner r(m, ad_only);
     if (native) {
       JitPolicy policy;
@@ -13721,8 +13928,7 @@ void test_transform_bound_check_elim() {
                         {eta, b.constant(0.0), b.constant(1.0)}, {N, 1, 1},
                         {Type::scalar()}, 1)[0];
       b.target_add(lp);
-      ValueId prob =
-          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      ValueId prob = b.unary(UnaryOp::InvLogit, eta);
       emit_unit_interval_check_loop(b, prob, N);
       b.target_add(b.reduce(ReduceOp::Sum, prob));
     });
@@ -13755,8 +13961,7 @@ void test_transform_bound_check_elim() {
       std::vector<double> y_vals((size_t)N, 2.5);
       y_vals[0] = 2.0;
       ValueId Y = b.constant_vec(y_vals);
-      ValueId diff =
-          bind_and_call(b, OP_SUB, 0, {Y, ndt}, {N, 1}, {Type::vec(N)}, N)[0];
+      ValueId diff = b.binary(BinaryOp::Sub, Y, ndt);
       emit_nonneg_check_loop(b, diff, N);
       b.target_add(b.reduce(ReduceOp::Sum, diff));
     });
@@ -13787,21 +13992,14 @@ void test_transform_bound_check_elim() {
       ValueId bS = b.param(Type::scalar());
       std::vector<double> s_vals((size_t)N, 1.5);
       ValueId S = b.constant_vec(s_vals);
-      ValueId prod =
-          bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
-      ValueId eta =
-          bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N}, {Type::vec(N)}, N)[0];
-      ValueId prob =
-          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      ValueId prod = b.binary(BinaryOp::Mul, bS, S);
+      ValueId eta = b.binary(BinaryOp::Add, a, prod);
+      ValueId prob = b.unary(UnaryOp::InvLogit, eta);
       // Convex combination: p * 0.75 + (1 - p) * 0.0005.
-      ValueId t1 = bind_and_call(b, OP_MUL, 0, {prob, b.constant(0.75)}, {N, 1},
-                                 {Type::vec(N)}, N)[0];
-      ValueId omp = bind_and_call(b, OP_SUB, 0, {b.constant(1.0), prob}, {1, N},
-                                  {Type::vec(N)}, N)[0];
-      ValueId t2 = bind_and_call(b, OP_MUL, 0, {omp, b.constant(0.0005)},
-                                 {N, 1}, {Type::vec(N)}, N)[0];
-      ValueId ps =
-          bind_and_call(b, OP_ADD, 0, {t1, t2}, {N, N}, {Type::vec(N)}, N)[0];
+      ValueId t1 = b.binary(BinaryOp::Mul, prob, b.constant(0.75));
+      ValueId omp = b.binary(BinaryOp::Sub, b.constant(1.0), prob);
+      ValueId t2 = b.binary(BinaryOp::Mul, omp, b.constant(0.0005));
+      ValueId ps = b.binary(BinaryOp::Add, t1, t2);
       emit_unit_interval_check_loop(b, ps, N);
       b.target_add(b.reduce(ReduceOp::Sum, ps));
     });
@@ -14058,12 +14256,9 @@ void test_transform_bound_check_elim() {
         std::vector<double> s_vals((size_t)N, 1.0);
         s_vals[5] = -1.0;
         ValueId S = b.constant_vec(s_vals);
-        ValueId prod =
-            bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
-        ValueId eta = bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N},
-                                    {Type::vec(N)}, N)[0];
-        ValueId prob =
-            bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+        ValueId prod = b.binary(BinaryOp::Mul, bS, S);
+        ValueId eta = b.binary(BinaryOp::Add, a, prod);
+        ValueId prob = b.unary(UnaryOp::InvLogit, eta);
         b.for_loop(
             b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
             [&](ValueId iv,
@@ -14729,6 +14924,131 @@ void test_m5_fuse_elementwise_into_loops() {
                  {bad_unread}, 1e-12, false);
     check_parity("m5 checked Table partial-loop reject jit", before, after,
                  {bad_unread}, 1e-12, true);
+  }
+
+  // 9. Preserve len >= 16 Unary ops with vector kernels (e.g. Exp -> OP_EXPV)
+  //    instead of fusing scalar calls into loops; cheap unary ops (e.g. Neg)
+  //    at len >= 16 and Exp at len < 16 still fuse.
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(kN), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn);
+    expect_count("m5 len>=16 exp stays canonical after vectorize",
+                 count_kernel(after, OP_EXPV), 0);
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len>=16 exp not fused after vectorize", fused, 0);
+    expect_count("m5 len>=16 exp keeps 1 vector Unary",
+                 count_vec_kind(after, OpKind::Unary), 1);
+    pass_lower_elementwise_kernels(after.m, after.fn);
+    expect_count("m5 len>=16 exp lowers to EXPV kernel",
+                 count_kernel(after, OP_EXPV), 1);
+    std::vector<double> pt(kN);
+    for (int k = 0; k < kN; ++k) pt[(size_t)k] = -0.5 + 0.05 * k;
+    check_parity("m5 len>=16 exp kernel", before, after, {pt}, 1e-12, false);
+    check_parity("m5 len>=16 exp kernel jit", before, after, {pt}, 1e-12, true);
+  }
+  {
+    constexpr int kN = 8;
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(kN), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len<16 exp still fused", fused, 1);
+    expect_count("m5 len<16 exp 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+  }
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN), true, true);
+      const ValueId neg_x = b.unary(UnaryOp::Neg, x);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId v =
+                       b.emit1(OpKind::Extract, 0, {neg_x, iv}, et, 0u, 0u, 0u);
+                   b.target_add(v);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len>=16 cheap Neg still fused", fused, 1);
+    expect_count("m5 len>=16 cheap Neg 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+  }
+
+  // 10. Pairwise-broadcast Binary (len > kPairwiseBlock with a scalar operand)
+  //     stays out of loops with value-producing If branches and lowers cleanly
+  //     to OP_ADD with may_throw == false in pass_lower_elementwise_kernels.
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, x, a);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId mi =
+                       b.emit1(OpKind::Extract, 0, {mu, iv}, et, 0u, 0u, 0u);
+                   const ValueId cond = b.cmp(CmpOp::Gt, mi, b.constant(0.0));
+                   const ValueId t = b.if_else(
+                       cond, [&]() { return std::vector<ValueId>{mi}; },
+                       [&]() {
+                         return std::vector<ValueId>{b.unary(UnaryOp::Neg, mi)};
+                       })[0];
+                   b.target_add(t);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 pairwise bcast kept out of value-If loop", fused, 0);
+    const int lowered = pass_lower_elementwise_kernels(after.m, after.fn);
+    expect_count("m5 pairwise bcast lowered to OP_ADD", lowered, 1);
+    expect_count("m5 pairwise bcast has OP_ADD", count_kernel(after, OP_ADD),
+                 1);
+    bool add_may_throw = true;
+    for (const OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.sites[op.aux].opcode == OP_ADD) {
+        add_may_throw =
+            after.m.sites[op.aux].may_throw || (op.flags & kMayThrow) != 0;
+      }
+    }
+    expect_true("m5 lowered OP_ADD has may_throw == false", !add_may_throw);
   }
 }
 
@@ -18067,13 +18387,9 @@ void test_wave2b_row_panel_codex_r2() {
                                    nullptr, &ms));
       const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
                                       {Type::vec(N)})[0];
-      KernelSite ls;
-      expect_true("r2_throw: bind OP_LOG1M",
-                  bind_kernel_site(OP_LOG1M, 0, {N}, N, {}, nullptr, &ls));
-      ls.may_throw = true;
-      ls.adjoint_mask = 1u;
-      const ValueId mu =
-          b.call_kernel(b.add_site(std::move(ls)), {v}, {Type::vec(N)})[0];
+      const ValueId mu = b.unary(UnaryOp::Log1m, v);
+      p.m.set_op_flags(OpId{static_cast<uint32_t>(p.m.num_ops() - 1)},
+                       kMayThrow);
       KernelSite ds;
       expect_true(
           "r2_throw: bind OP_NORMAL_LPDF",
@@ -18405,6 +18721,295 @@ model {
   for (size_t i = 0; i < n_params; ++i)
     q[i] = 0.2 * std::sin(0.51 * (double)(i + 1));
   check_model_vm_jit_bitwise("wave2b_mix12", prog, q);
+}
+
+void test_binomial_propto_drops_lchoose() {
+  const std::string data = R"({"N":[10,5,10,5],"y":[9,4,8,5]})";
+  const char* const cases[] = {
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { vector[4] a; }
+model {
+  vector[4] p = inv_logit(a);
+  y ~ binomial(N, p);
+}
+)",
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { vector[4] a; }
+model { y ~ binomial_logit(N, a); }
+)",
+      R"(
+data { array[4] int N; array[4] int y; }
+parameters { real<lower=0> alpha; real<lower=0> beta; }
+model { y ~ beta_binomial(N, alpha, beta); }
+)",
+  };
+  for (int i = 0; i < 3; ++i) {
+    const StancResult sr =
+        embedded_stanc_compile(cases[i], "binom_propto.stan", nullptr, 0, 0);
+    expect_true("binom_propto: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json(data), 1);
+    const auto& prog = cm.program.program;
+    const Module& m = *prog->module;
+    int n_lchoose = 0;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::CallKernel &&
+            m.sites[op.aux].opcode == OP_LCHOOSE)
+          ++n_lchoose;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(m.functions[prog->plain_fn].body);
+    expect_true("binom_propto case " + std::to_string(i) +
+                    ": zero OP_LCHOOSE calls in log_prob (got " +
+                    std::to_string(n_lchoose) + ")",
+                n_lchoose == 0);
+  }
+  // Guarded user-defined @vectorize densities also drop OP_LCHOOSE via
+  // structural prove_no_throw (no special-case allow_checked_const_math).
+  {
+    const char* const guarded_udf = R"(
+functions {
+  @vectorize real gd_lpdf(real y, real N, real mu) {
+    if (N < 0 || y < 0 || y > N) reject("out of domain");
+    return -square(mu) + lchoose(N, y);
+  }
+}
+data { vector[4] N; vector[4] y; }
+parameters { real mu; }
+model { y ~ gd(N, mu); }
+)";
+    const StancResult sr = embedded_stanc_compile(
+        guarded_udf, "udf_lchoose_guarded.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_guarded: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(
+        *sr.mir, DataMap::from_json(R"({"N":[10,5,10,5],"y":[9,4,8,5]})"), 1);
+    const auto& prog = cm.program.program;
+    const Module& m = *prog->module;
+    int n_lchoose = 0, n_reject = 0;
+    std::function<void(RegionId)> scan = [&](RegionId r) {
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::CallKernel &&
+            m.sites[op.aux].opcode == OP_LCHOOSE)
+          ++n_lchoose;
+        if (op.kind == OpKind::Reject) ++n_reject;
+        for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+      }
+    };
+    scan(m.functions[prog->plain_fn].body);
+    expect_true("udf_lchoose_guarded: zero OP_LCHOOSE calls (got " +
+                    std::to_string(n_lchoose) + ")",
+                n_lchoose == 0);
+    expect_true("udf_lchoose_guarded: valid data-only check hoisted (got " +
+                    std::to_string(n_reject) + ")",
+                n_reject == 0);
+  }
+  // Guarded user-defined @vectorize lchoose with N = y = +inf must NOT drop
+  // OP_LCHOOSE: n - k + 1 is NaN and binomial_coefficient_log throws.
+  {
+    const char* const inf_udf = R"(
+functions {
+  @vectorize real gd_lpdf(real y, real N, real mu) {
+    if (N < 0 || y < 0 || y > N) reject("out of domain");
+    return -square(mu) + lchoose(N, y);
+  }
+}
+transformed data {
+  vector[4] N = rep_vector(positive_infinity(), 4);
+  vector[4] y = N;
+}
+parameters { real mu; }
+model { y ~ gd(N, mu); }
+)";
+    const StancResult sr =
+        embedded_stanc_compile(inf_udf, "udf_lchoose_inf.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_inf: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm = compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 0.2;
+    double g = 0.0;
+    bool threw_domain = false;
+    try {
+      (void)ex.gradient(&g);
+    } catch (const std::domain_error& e) {
+      threw_domain = std::string(e.what()).find("binomial_coefficient_log") !=
+                     std::string::npos;
+    }
+    expect_true(
+        "udf_lchoose_inf: preserves binomial_coefficient_log domain check on "
+        "+inf",
+        threw_domain);
+  }
+  // Unchecked user-defined @vectorize densities must preserve domain checks
+  // on lchoose even under propto=true (y ~ d(mu)).
+  {
+    const char* const udf = R"(
+functions {
+  @vectorize real d_lpdf(real y, real mu) {
+    return -square(mu) + lchoose(y, 2.0);
+  }
+}
+data { vector[2] y; }
+parameters { real mu; }
+model { y ~ d(mu); }
+)";
+    const StancResult sr =
+        embedded_stanc_compile(udf, "udf_lchoose_domain.stan", nullptr, 0, 0);
+    expect_true("udf_lchoose_domain: stanc3 ok", sr.mir.has_value());
+    CompiledModel cm =
+        compile_model(*sr.mir, DataMap::from_json(R"({"y":[-5,-5]})"), 1);
+    Executor ex(std::move(cm.program));
+    ex.params_data()[0] = 0.04;
+    double g = 0.0;
+    bool threw_domain = false;
+    try {
+      (void)ex.gradient(&g);
+    } catch (const std::domain_error& e) {
+      threw_domain = std::string(e.what()).find("binomial_coefficient_log") !=
+                     std::string::npos;
+    }
+    expect_true(
+        "udf_lchoose_domain: preserves binomial_coefficient_log domain check",
+        threw_domain);
+  }
+  // Unconditional top-level data-only If check: dropped when valid, kept with
+  // exact error order when invalid (parameter error before data error).
+  {
+    const char* const top_chk = R"(
+data { int d; }
+parameters { real sigma; }
+model {
+  if (sigma <= 0) reject("param_err");
+  if (d < 0) reject("data_err");
+  target += -square(sigma);
+}
+)";
+    const StancResult sr =
+        embedded_stanc_compile(top_chk, "top_data_check.stan", nullptr, 0, 0);
+    expect_true("top_data_check: stanc3 ok", sr.mir.has_value());
+    // Valid data: data_err check is dropped from log_prob.
+    {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(R"({"d":3})"), 1);
+      const Module& m = *cm.program.program->module;
+      int n_reject = 0;
+      std::function<void(RegionId)> scan = [&](RegionId r) {
+        for (OpId oi : m.region(r).ops) {
+          const Op op = m.op(oi);
+          if (op.kind == OpKind::Reject) ++n_reject;
+          for (int k = 0; k < op.n_regions; ++k) scan(op.region_id(k));
+        }
+      };
+      scan(m.functions[cm.program.program->plain_fn].body);
+      expect_true("top_data_check valid: only param reject remains (got " +
+                      std::to_string(n_reject) + ")",
+                  n_reject == 1);
+    }
+    // Invalid data: param_err fires first when sigma <= 0, data_err when > 0.
+    {
+      CompiledModel cm =
+          compile_model(*sr.mir, DataMap::from_json(R"({"d":-1})"), 1);
+      Executor ex(std::move(cm.program));
+      double g = 0.0;
+      ex.params_data()[0] = -2.0;
+      std::string msg1;
+      try {
+        (void)ex.gradient(&g);
+      } catch (const std::domain_error& e) {
+        msg1 = e.what();
+      }
+      expect_true(
+          "top_data_check invalid: param_err fires first (" + msg1 + ")",
+          msg1.find("param_err") != std::string::npos);
+      ex.params_data()[0] = 2.0;
+      std::string msg2;
+      try {
+        (void)ex.gradient(&g);
+      } catch (const std::domain_error& e) {
+        msg2 = e.what();
+      }
+      expect_true(
+          "top_data_check invalid: data_err fires second (" + msg2 + ")",
+          msg2.find("data_err") != std::string::npos);
+    }
+  }
+  // Nested invariant reject guard hoists out of a runs_once loop, and stays
+  // inside a possible zero-trip loop.
+  for (bool known_nonempty : {true, false}) {
+    Prog p = build([&](Builder& b) {
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId c = b.param(Type::scalar(), true, true);
+      const ValueId hi = known_nonempty ? b.constant_i32(4)
+                                        : b.data(Type::scalar(Elem::I32), 0);
+      b.for_loop(
+          b.constant_i32(1), hi, {}, [&](ValueId, const std::vector<ValueId>&) {
+            const ValueId ca =
+                b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt, {a, b.constant(0.0)},
+                        Type::scalar(Elem::I1));
+            b.if_else(
+                ca,
+                [&]() {
+                  const ValueId cc =
+                      b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt,
+                              {c, b.constant(0.0)}, Type::scalar(Elem::I1));
+                  b.if_else(
+                      cc,
+                      [&]() {
+                        b.emit(OpKind::Reject, 0, {a}, {}, 0, 0,
+                               kEffect | kMayThrow);
+                        return std::vector<ValueId>{};
+                      },
+                      [&]() { return std::vector<ValueId>{}; });
+                  return std::vector<ValueId>{};
+                },
+                [&]() { return std::vector<ValueId>{}; });
+            b.target_add(a);
+            return std::vector<ValueId>{};
+          });
+    });
+    PassStats st;
+    PassOptions opt;
+    opt.licm = true;
+    opt.const_fold = false;
+    pass_const_fold_and_licm(p.m, p.fn, opt, &st);
+    int top_ifs = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops)
+      if (p.m.op(oi).kind == OpKind::If) ++top_ifs;
+    expect_count(known_nonempty ? "nested reject hoisted from runs_once loop"
+                                : "nested reject stays in zero-trip loop",
+                 top_ifs, known_nonempty ? 1 : 0);
+  }
+  // Top-level unconditional valid data-only If check is dropped by
+  // pass_loop_data_hoist_and_spec directly (even without const_fold).
+  {
+    Prog p = build([&](Builder& b) {
+      const ValueId d = b.data(Type::scalar(Elem::I32), 0);
+      const ValueId bad =
+          b.emit1(OpKind::Cmp, (uint16_t)CmpOp::Lt, {d, b.constant_i32(0)},
+                  Type::scalar(Elem::I1));
+      b.if_else(
+          bad,
+          [&]() {
+            b.emit(OpKind::Reject, 0, {d}, {}, 0, 0, kEffect | kMayThrow);
+            return std::vector<ValueId>{};
+          },
+          [&]() { return std::vector<ValueId>{}; });
+      b.target_add(b.param(Type::scalar(), true, true));
+    });
+    p.m.data_pool = {5.0};
+    const int rw = pass_loop_data_hoist_and_spec(p.m, p.fn, PassOptions{});
+    int top_ifs = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops)
+      if (p.m.op(oi).kind == OpKind::If) ++top_ifs;
+    expect_true("top_data_if valid: dropped by hoist_and_spec (rw=" +
+                    std::to_string(rw) + ", ifs=" + std::to_string(top_ifs) +
+                    ")",
+                top_ifs == 0);
+  }
 }
 #endif
 
@@ -18827,14 +19432,8 @@ void test_wave4b_linalg_rewrites() {
       Type lt = Type::mat(n, n);
       lt.flags = kData;
       ValueId L_data = b.emit1(OpKind::Const, 0, {}, lt, l_at);
-      KernelSite mul_ks;
-      expect_true("wave4b bind OP_MUL",
-                  bind_kernel_site(OP_MUL, 0, {1, (int64_t)n * n},
-                                   (int64_t)n * n, {}, nullptr, &mul_ks));
-      const uint32_t mul_idx = static_cast<uint32_t>(p.m.sites.size());
-      p.m.sites.push_back(std::move(mul_ks));
-      ValueId L_mul = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                              {s, L_data}, Type::mat(n, n), mul_idx);
+      ValueId L_mul = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                              {s, L_data}, Type::mat(n, n));
       std::vector<int32_t> idata;
       append_vectorized_layout(idata, n, {1, 1}, 0);
       const DensityMode dm{7u, false, propto};
@@ -18937,14 +19536,8 @@ void test_wave4b_linalg_rewrites() {
       Builder b(p.m);
       p.fn = b.begin_function(FunctionRole::LogProb);
       ValueId eta = b.param(Type::vec(n), 0);
-      KernelSite inv_ks;
-      expect_true("wave4b bind OP_INV_LOGIT",
-                  bind_kernel_site(OP_INV_LOGIT, kUnaryScalarExact, {n}, n, {},
-                                   nullptr, &inv_ks));
-      const uint32_t inv_idx = static_cast<uint32_t>(p.m.sites.size());
-      p.m.sites.push_back(std::move(inv_ks));
-      ValueId prob = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                             {eta}, Type::vec(n), inv_idx);
+      ValueId prob = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {eta},
+                             Type::vec(n));
       std::vector<int32_t> idata;
       append_int_group(idata, y_vals.data(), (int64_t)y_vals.size());
       append_int_group(idata, N_vals.data(), (int64_t)N_vals.size());
@@ -19186,6 +19779,7 @@ int main() {
       {"wave2b_row_panel_cat_logit", test_wave2b_row_panel_cat_logit},
       {"wave2b_producer_consumer_fusion", test_wave2b_producer_consumer_fusion},
       {"wave2b_streaming_lse_k12", test_wave2b_streaming_lse_k12},
+      {"binomial_propto_drops_lchoose", test_binomial_propto_drops_lchoose},
 #endif
   };
   for (const auto& c : cases) {

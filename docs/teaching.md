@@ -163,5 +163,5 @@ Stan models directly in the browser using stanli's WASM SIMD128 JIT, with
 built-in model presets, plots, and diagnostics. stanli also runs in
 [webR](https://docs.r-wasm.org/webr/latest/) for browser-based R sessions,
 using the bundled JavaScript compiler alongside the WebAssembly runtime,
-running the WASM SIMD128 JIT (falling back to the StanLIR bytecode
+running the WASM SIMD128 JIT (falling back to the StanLIR direct IR
 interpreter only if the page's Content-Security-Policy blocks `eval()`).

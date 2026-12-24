@@ -48,8 +48,4 @@ as for the other imported collections (see
 `bayesdfa_dfa` matches within the 1e-9 gate at every point, in default and fast
 mode; the largest distance is 2,949 ULP (2.1e-14 relative).
 
-`bayesdfa_dfa_gp` is a gap in stanli: it refuses the model with
-`unsupported function gp_exp_quad_cov`, at all three points, while CmdStan
-evaluates it. The model is in `KNOWN_GAPS` in `tools/verify_refs.py`, and the
-references hold CmdStan's 14 values at each point, so the replay starts
-enforcing them when stanli supports the function and the entry is deleted.
+`bayesdfa_dfa_gp` replays in full.

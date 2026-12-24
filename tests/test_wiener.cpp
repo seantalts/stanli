@@ -744,7 +744,9 @@ static void test_classic_kernel() {
             expect_eq_or_both_nan(what, r.grad[k], tape[k]);
         }
       }
-  // beta on the boundary takes the taped path: Stan Math's value and NaNs.
+  // beta on the boundary takes the fallback path: Stan Math's value and
+  // wiener4_lpdf<true> analytic partials (within a few ULP on finite beta=0
+  // partials; exact NaN/-inf on beta=1).
   for (double beta : {0.0, 1.0}) {
     const auto r =
         run_one_op(OP_WIENER_LPDF, {{1.45}, {1.15}, {0.15}, {beta}, {0.05}},
@@ -753,9 +755,14 @@ static void test_classic_kernel() {
     double tape[5];
     const double want = classic_tape({1.45, 1.15, 0.15, beta, 0.05}, tape);
     expect_eq_or_both_nan("classic kernel beta edge value", r.value, want);
-    for (int k = 0; k < 5; ++k)
-      expect_eq_or_both_nan("classic kernel beta edge partial", r.grad[k],
-                            tape[k]);
+    for (int k = 0; k < 5; ++k) {
+      if (std::isfinite(tape[k]))
+        expect_ulp_of("classic kernel beta edge partial", r.grad[k], tape[k],
+                      std::fabs(tape[k]), 4);
+      else
+        expect_eq_or_both_nan("classic kernel beta edge partial", r.grad[k],
+                              tape[k]);
+    }
   }
 }
 

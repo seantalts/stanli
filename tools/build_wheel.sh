@@ -9,10 +9,6 @@ cd "$(dirname "$0")/.."
 source tools/build_jobs.sh
 BUILD_JOBS=$(stanli_detect_build_jobs)
 
-if ! grep -q '^STANLI_STAN_DENSITY_ORACLE:BOOL=OFF' build-rel/CMakeCache.txt 2>/dev/null; then
-  echo "warning: build-rel keeps Stan Math's kernels for the fused densities;" \
-       "configure it with -DSTANLI_STAN_DENSITY_ORACLE=OFF for a release wheel" >&2
-fi
 if grep -q '^STANLI_DEBUG_SWITCHES:BOOL=ON' build-rel/CMakeCache.txt 2>/dev/null; then
   echo "build-rel reads the developer STANLI_* switches, which a wheel must" \
        "not ship; configure it with -DSTANLI_DEBUG_SWITCHES=OFF:" >&2
@@ -20,9 +16,6 @@ if grep -q '^STANLI_DEBUG_SWITCHES:BOOL=ON' build-rel/CMakeCache.txt 2>/dev/null
   exit 1
 fi
 cmake --build build-rel --parallel "$BUILD_JOBS" --target stanli_shared
-# Configure has already refused a stale embed object, so the cache entry
-# alone says whether this library carries the compiler.
-EMBED_SETTING=$(sed -n 's/^STANLI_EMBED_STANC:BOOL=//p' build-rel/CMakeCache.txt)
 
 mkdir -p python/stanli/_bin
 rm -f python/stanli/_bin/*
@@ -48,21 +41,6 @@ fi
 rm -f /tmp/binary-size.$$
 strip -x "python/stanli/_bin/$(basename "$LIB")" 2>/dev/null || true
 cp THIRD_PARTY_LICENSES.md LICENSE python/stanli/
-
-# Without the embedded compiler the package compiles through the stanli-compile
-# binary that dev_setup.sh --no-embed builds.
-if [ "$EMBED_SETTING" != ON ]; then
-  EXE_SUFFIX=""
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) EXE_SUFFIX=.exe ;;
-  esac
-  PORTABLE_COMPILER="deps/stanc3/stanli-compile$EXE_SUFFIX"
-  if [ ! -f "$PORTABLE_COMPILER" ]; then
-    echo "wheel needs $PORTABLE_COMPILER; run ./tools/dev_setup.sh --no-embed --no-build first" >&2
-    exit 1
-  fi
-  install -m 755 "$PORTABLE_COMPILER" "python/stanli/_bin/stanli-compile$EXE_SUFFIX"
-fi
 
 OS_NAME=$(uname -s)
 ARCH_NAME=$(uname -m | tr '[:upper:]' '[:lower:]')

@@ -63,8 +63,8 @@ jobs:
           key: conformance-deps-linux-x86_64-${{ hashFiles('deps/pins.env', 'deps/fetch.sh', 'harnesses/conformance/fetch_cmdstan.sh', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh') }}
 
       # fetch_cmdstan.sh builds the pinned stanc from source when the cache
-      # misses, and stanli-compile is always built from source below. Same
-      # pinned opam release the wheels use.
+      # misses, and the embedded stanc3 archive is built below. Same pinned
+      # opam release the wheels use.
       - name: opam
         run: |
           url=https://github.com/ocaml/opam/releases/download
@@ -81,10 +81,7 @@ jobs:
           ./deps/fetch.sh
           ./harnesses/conformance/fetch_cmdstan.sh --bridgestan
 
-      # The runtime does not embed a compiler here, so the package compiles
-      # through stanli-compile, built from the fork as tools/dev_setup.sh
-      # --no-embed builds it.
-      - name: Build stanli-compile
+      - name: Build embedded stanc3 archive
         run: |
           source deps/pins.env
           if [ "$(git -C deps/stanc3-src rev-parse HEAD 2>/dev/null || true)" != \
@@ -93,24 +90,19 @@ jobs:
             rm -f deps/stanc3/stanc deps/stanc3/stanc.src
           fi
           ./harnesses/conformance/build_stanc.sh --stanli "$OPAM_SWITCH"
-          tools/stanc_embed/install_overlay.sh native deps/stanc3-src
-          (cd deps/stanc3-src &&
-           opam exec --switch="$OPAM_SWITCH" -- dune build -j 2 \
-             --profile release src/stanc_embed/stanli_compiler_cli.exe)
+          tools/stanc_embed/build.sh --switch "$OPAM_SWITCH" --out deps/stanc3/embed
 
       - name: Build the public stanli Python runtime
         run: |
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=OFF \
-            -DSTANLI_ENABLE_JIT=ON \
+            -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_ENABLE_JIT=ON -DSTANLI_EMBED_STANC=ON \
+            -DSTANLI_EMBED_STANC_DIR="$PWD/deps/stanc3/embed" \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DSTANLI_STANC_EXECUTABLE="$PWD/deps/stanc3/stanc-pinned"
           cmake --build build-rel --target stanli_shared -j2
           mkdir -p python/stanli/_bin
           cp build-rel/libstanli.so python/stanli/_bin/
-          install -m 755 \
-            deps/stanc3-src/_build/default/src/stanc_embed/stanli_compiler_cli.exe \
-            python/stanli/_bin/stanli-compile
 
       - name: Emit the deterministic partition manifest
         run: |
@@ -192,9 +184,6 @@ jobs:
         with:
           name: conformance-runtime-linux-x86_64
           path: python/stanli/_bin
-
-      - name: Restore executable mode stripped by artifact transport
-        run: chmod +x python/stanli/_bin/stanli-compile
 
       - name: Install the conformance runtime
         run: |

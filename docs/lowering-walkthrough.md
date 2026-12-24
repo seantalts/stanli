@@ -19,8 +19,9 @@ the final section gives commands to inspect all three models yourself.
 If you have not read [how-it-works.md](how-it-works.md), the short version is:
 stanli does not generate or compile C++ for a model. It lowers the model's
 Portable MIR into **StanLIR-High**, runs data-aware optimization passes,
-differentiates the IR statically with `ReverseAd` into paired forward and
-backward programs, lowers to **StanLIR-Core**, and runs immediately on a
+differentiates the IR statically with `ReverseAd` into a joint `FwdBwd`
+program by default (split forward/backward for callbacks), lowers to
+**StanLIR-Core**, and runs immediately on a
 direct IR walker (`DirectEval`) while handing off to the native JIT (or the
 WASM SIMD128 JIT in browsers/Node/webR).
 
@@ -31,7 +32,7 @@ WASM SIMD128 JIT in browsers/Node/webR).
 | `Value` | One SSA-like result in StanLIR: a scalar, vector, or matrix with a fixed type and shape. |
 | `Stage` | When a value is first known (`Build`, `Data`, or `Gradient`, plus loop nesting depth in [`stanlir_stage.hpp`](../runtime/include/stanli/stanlir_stage.hpp)). |
 | `Op` | One step of a StanLIR program; `For`, `While`, and `If` hold nested regions of ops. |
-| Kernel | Precompiled C++ invoked by a `CallKernel` op (pure-double analytic, stdlib-generated, recorder, or nested Stan Math). |
+| Kernel | Precompiled C++ invoked by a `CallKernel` op (pure-double analytic or recorder). |
 | Adjoint | The running derivative of the log density with respect to a value; accumulated by the backward program. |
 | Tape | Forward values saved for the reverse pass in a reusable buffer kept across evaluations. |
 | `ScratchArena` | Per-runner 64-byte-aligned bump allocator inside `EvalState` ([`kernel_types.hpp`](../runtime/include/stanli/kernel_types.hpp)) for temporary kernel workspace. |
@@ -121,7 +122,7 @@ across passes:
   [`runtime/stdlib/scalar/normal_lpdf.stanfunctions`](../runtime/stdlib/scalar/normal_lpdf.stanfunctions)
   with no manual `include_summand` guards. When `pass_inline_stdlib_densities`
   ([`runtime/src/stanlir_stdlib_inline.cpp`](../runtime/src/stanlir_stdlib_inline.cpp))
-  inlines the density (on JIT-enabled builds), StanLIR inspects each value's
+  inlines the density (on every engine), StanLIR inspects each value's
   `Stage` (`Build` / `Data` / `Gradient`) and automatically drops top-level
   additive `Stage::Data` terms for `propto = true` calls—so `-0.5 * log(2 * pi())`
   disappears automatically while `propto = false` keeps it exact. Inlining also
@@ -159,16 +160,16 @@ Several layers cooperate on this loop:
 ### Layer 4: static reverse-mode AD and StanLIR-Core
 
 [`ReverseAd`](../runtime/src/stanlir_ad.cpp) differentiates the optimized
-StanLIR-High function once at load time into two fixed functions:
+StanLIR-High function once at load time into a joint `FwdBwd` function by
+default (keeping split forward/backward functions for callbacks):
 
-- **Forward function:** computes the log density and pushes onto the tape only
+- **Forward phase:** computes the log density and pushes onto the tape only
   the intermediate values (or kernel scratch) the reverse sweep needs. If a
-  density stayed as a kernel call, its precompiled kernel under
-  [`runtime/kernels/`](../runtime/kernels/) or recording-scalar kernel
-  ([`runtime/include/stanli/recorder.hpp`](../runtime/include/stanli/recorder.hpp))
+  density stayed as a kernel call, its precompiled pure-double kernel under
+  [`runtime/kernels/`](../runtime/kernels/)
   computes both the value and partials in plain doubles using `EvalState`'s
   `ScratchArena`.
-- **Backward function:** seeds the log density adjoint with `1.0` and walks the
+- **Backward phase:** seeds the log density adjoint with `1.0` and walks the
   operations in reverse:
   - target additions pass the adjoint unchanged to each term;
   - each density pullback (inlined loop body or kernel backward) accumulates

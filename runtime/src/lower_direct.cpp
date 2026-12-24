@@ -227,13 +227,12 @@ class DirectHost {
                      ? ParallelWriteArray::Force
                      : ParallelWriteArray::Off;
     }
-    // The pass dumper, the preparation trace and an execution trace record
-    // on this thread only. A program this deep lowers on the large stack,
-    // which the second thread does not have.
+    // The pass dumper and preparation trace record on this thread only. A
+    // program this deep lowers on the large stack, which the second thread does
+    // not have.
     if (policy == ParallelWriteArray::Off || !thread_safe_build() ||
         std::thread::hardware_concurrency() == 1 || lo_.dumper.enabled() ||
-        lo_.prep.enabled() || execution_trace_active() ||
-        p_.nesting > kInlineNesting)
+        lo_.prep.enabled() || p_.nesting > kInlineNesting)
       return false;
     if (policy == ParallelWriteArray::Force) return true;
     constexpr uint64_t kMinWork = 1000;

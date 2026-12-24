@@ -85,6 +85,7 @@ set(STANLI_RUNTIME_SOURCES
 # live in their own object library so pure IR unit tests and StanLIR-only
 # rebuilds do not compile heavy Stan Math kernel translation units.
 set(STANLI_IR_SOURCES
+  runtime/src/block_math.cpp
   runtime/src/unity_stanlir_build.cpp
   runtime/src/unity_stanlir_core.cpp
   runtime/src/unity_stanlir_run.cpp

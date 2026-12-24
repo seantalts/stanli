@@ -52,7 +52,7 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/fuzz/**', 'tests/tbb_stub.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+            ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/fuzz/**', 'deps/fetch.sh', 'deps/pins.env') }}
           restore-keys: ccache-libfuzzer-v1-${{ steps.toolchain.outputs.id }}-
 
       - name: Restore the vendored dependencies
@@ -117,7 +117,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-fuzz -j2 \
-            --target fuzz_manifest fuzz_lowrank fuzz_data
+            --target fuzz_manifest fuzz_lowrank fuzz_data fuzz_mir
           ccache -s
 
       - name: Save the compiler cache
@@ -141,12 +141,17 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1
         run: |
           status=0
-          for t in manifest lowrank data; do
+          # Derive a reproducible non-zero 32-bit seed from the UTC date and run number.
+          base_seed=$(( ( $(date -u +%Y%m%d) * 100 + ${GITHUB_RUN_NUMBER:-0} % 100 ) & 0x7fffffff ))
+          [ "$base_seed" -gt 0 ] || base_seed=1
+          echo "libFuzzer base seed: $base_seed"
+          for t in manifest lowrank data mir; do
             mkdir -p "fuzz-out/$t/corpus"
             dict=
             [ -f "tests/fuzz/$t.dict" ] && dict="-dict=tests/fuzz/$t.dict"
+            echo "Running fuzz_$t with -seed=$base_seed"
             # New inputs go to the first directory, not the checked-in seeds.
-            "build-fuzz/fuzz_$t" -max_total_time=300 -timeout=30 $dict \
+            "build-fuzz/fuzz_$t" -seed="$base_seed" -max_total_time=300 -timeout=30 $dict \
               -artifact_prefix="fuzz-out/$t/" \
               "fuzz-out/$t/corpus" "tests/fuzz/corpus/$t" \
               > "fuzz-out/$t/log.txt" 2>&1 || status=1

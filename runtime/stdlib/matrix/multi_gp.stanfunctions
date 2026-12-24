@@ -3,14 +3,9 @@
 // Cholesky factor of its symmetric part gives the same values and
 // derivatives.
 real multi_gp_lpdf(matrix y, matrix Sigma, vector w) {
-  if (rows(y) != rows(w))
-    fatal_error("multi_gp_lpdf: Size of random variable (rows y) (", rows(y),
-                ") and Size of kernel scales (w) (", rows(w),
-                ") must match in size");
-  if (cols(y) != rows(Sigma))
-    fatal_error("multi_gp_lpdf: Size of random variable (", cols(y),
-                ") and rows of covariance parameter (", rows(Sigma),
-                ") must match in size");
+  check_size_match("multi_gp_lpdf", "Size of random variable (rows y)",
+                   rows(y), "Size of kernel scales (w)", rows(w));
+  check_size_match("multi_gp_lpdf", "Size of random variable", cols(y), "rows of covariance parameter", rows(Sigma));
   if (rows(Sigma) == 0)
     reject("multi_gp_lpdf: Kernel rows is 0, but must be positive!");
   check_finite_rows("multi_gp_lpdf", "Kernel", Sigma);

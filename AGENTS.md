@@ -242,7 +242,7 @@ Python tests skips the native builds too; the static checks run those tests.
 
 Except for the compiler-pipeline benchmark requirement above, broad
 optimization-on/off sweeps, timing comparisons, extra platform and
-R-version matrices, sanitizer builds, live upstream compatibility comparisons,
+R-version matrices, full post-merge sanitizer builds, live upstream compatibility comparisons,
 and corpus regeneration belong after merge or on demand. They provide useful
 diagnosis and portability coverage without duplicating the PR numerical
 oracle. Run the relevant focused or post-submit check before landing when a

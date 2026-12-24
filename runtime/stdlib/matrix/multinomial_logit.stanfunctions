@@ -1,10 +1,7 @@
 // multinomial_logit_lpmf(ns | beta), after Stan Math's
 // prim/prob/multinomial_logit_lpmf.hpp.
 real multinomial_logit_lpmf(array[] int ns, vector beta) {
-  if (size(ns) != rows(beta))
-    fatal_error("multinomial_logit_lpmf: Size of number of trials variable (",
-                size(ns), ") and rows of log-probabilities parameter (",
-                rows(beta), ") must match in size");
+  check_size_match("multinomial_logit_lpmf", "Size of number of trials variable", size(ns), "rows of log-probabilities parameter", rows(beta));
   check_nonnegative_int_array("multinomial_logit_lpmf",
                               "Number of trials variable", ns);
   check_finite_vector("multinomial_logit_lpmf", "log-probabilities parameter",

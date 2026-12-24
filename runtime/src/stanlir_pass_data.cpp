@@ -10,6 +10,7 @@
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "stanlir_passes_internal.hpp"
+#include <stanli/gp_dist_table.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -512,26 +513,72 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
     }
     ++fused;
   }
-  if (!fused) return;
-  if (!replace.empty()) {
-    vector<RegionId> regions;
-    walk_regions(m, m.functions[fn_idx].body,
-                 [&](RegionId r) { regions.push_back(r); });
-    for (RegionId r : regions) {
-      vector<OpId> ops;
-      for (OpId oi : m.region(r).ops) {
-        const auto it = replace.find(oi.v);
-        if (it == replace.end())
-          ops.push_back(oi);
-        else
-          ops.insert(ops.end(), it->second.begin(), it->second.end());
+  if (fused) {
+    if (!replace.empty()) {
+      vector<RegionId> regions;
+      walk_regions(m, m.functions[fn_idx].body,
+                   [&](RegionId r) { regions.push_back(r); });
+      for (RegionId r : regions) {
+        vector<OpId> ops;
+        for (OpId oi : m.region(r).ops) {
+          const auto it = replace.find(oi.v);
+          if (it == replace.end())
+            ops.push_back(oi);
+          else
+            ops.insert(ops.end(), it->second.begin(), it->second.end());
+        }
+        m.region(r).ops = std::move(ops);
       }
-      m.region(r).ops = std::move(ops);
+    }
+    drop_ops(m, fn_idx, drop);
+    apply_remap(m, fn_idx, rm);
+    if (stats) stats->gp_diag_fused += fused;
+  }
+  // Hoist immutable pairwise distances (d2 / dist) onto square isotropic
+  // OP_GP_COV sites whose location input is a finite data/const constant.
+  {
+    const FnInfo I2 = fused ? analyze(m, fn_idx) : I;
+    for (OpId ki : I2.ops) {
+      const Op kop = m.op(ki);
+      if (kop.kind != OpKind::CallKernel || kop.n_out != 1 ||
+          (KernelCall)kop.sub != KernelCall::Forward ||
+          kop.aux >= m.sites.size())
+        continue;
+      const KernelSite& site = m.sites[kop.aux];
+      if (site.opcode != OP_GP_COV || site.udata != nullptr ||
+          site.idata.size() != 2)
+        continue;
+      const GpCovMode mode = GpCovMode::of(site.variant);
+      if (mode.cross || mode.per_dimension || mode.family == kGpPeriodic)
+        continue;
+      const int64_t n = site.idata[0], d = site.idata[1];
+      if (n <= 0 || d <= 0 || site.in_len[0] != n * d) continue;
+      const ValueId xv = m.in(kop, 0);
+      if (m.type(xv).elem != Elem::F64) continue;
+      const double* xp = nullptr;
+      bool from_data = false;
+      if (const double* cp = const_data(m, I2, xv)) {
+        xp = cp;
+      } else {
+        const OpId di = I2.def(xv);
+        if (!di.valid()) continue;
+        const Op dop = m.op(di);
+        if (dop.kind == OpKind::Arg &&
+            (int64_t)dop.aux + n * d <= (int64_t)m.data_pool.size()) {
+          xp = m.data_pool.data() + dop.aux;
+          from_data = true;
+        }
+      }
+      if (!xp) continue;
+      auto table =
+          build_gp_dist_table(xp, n, d, mode.family != kGpExpQuad, from_data);
+      if (!table) continue;
+      KernelSite hoisted = site;
+      hoisted.udata = std::move(table);
+      m.sites.push_back(std::move(hoisted));
+      m.set_op_aux(ki, (uint32_t)(m.sites.size() - 1));
     }
   }
-  drop_ops(m, fn_idx, drop);
-  apply_remap(m, fn_idx, rm);
-  if (stats) stats->gp_diag_fused += fused;
 }
 namespace {
 // Each trip's value of a data-only scalar op of a loop body, from the trip
@@ -2857,28 +2904,6 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
   }
   return sunk;
 }
-namespace pass_detail {
-bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
-  if (s.stateful || s.make_state != nullptr || s.may_throw ||
-      !s.idata.empty() || s.udata != nullptr || s.n_in != 1 ||
-      s.in_len[0] != s.out_len)
-    return false;
-  switch (s.opcode) {
-    case OP_EXPV:
-    case OP_LOGV:
-    case OP_TANHV:
-    case OP_SQRT:
-    case OP_SQUARE:
-    case OP_NEG:
-      return s.variant == 0;
-    case OP_INV_LOGIT:
-    case OP_LOGIT:
-      return s.variant == kUnaryScalarExact || (s.variant == 0 && u_len > 1);
-    default:
-      return s.variant == 0 && is_table_unary(s.opcode);
-  }
-}
-}  // namespace pass_detail
 namespace {
 // Upper bound on max_i |adj(v)[i]| proven structurally from forward uses of v,
 // or +inf when unknown/unbounded. Used to ensure hoisting a
@@ -3110,24 +3135,14 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case OP_SUM_VEC:
             case OP_MEAN:
             case OP_LOG_SUM_EXP:
-            case OP_NEG:
               contrib = bound_of(out, depth + 1);
               break;
             case OP_REDUCE_ROWS:
               if (s.variant < (uint8_t)ReduceOp::Count_)
                 contrib = bound_of(out, depth + 1);
               break;
-            case OP_ADD:
-            case OP_SUB:
             case OP_LSE2:
               contrib = bcast * bound_of(out, depth + 1);
-              break;
-            case OP_MUL:
-              if (uop.n_in == 2) {
-                const double scale = const_max_abs(m.in(uop, 1 - k));
-                if (std::isfinite(scale))
-                  contrib = bcast * scale * bound_of(out, depth + 1);
-              }
               break;
             case OP_GATHER:
               if (k == 0)
@@ -3202,9 +3217,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     const bool is_unary_op =
         op.kind == OpKind::Unary && (UnaryOp)op.sub != UnaryOp::Not &&
         (UnaryOp)op.sub != UnaryOp::INeg && (UnaryOp)op.sub != UnaryOp::IAbs;
-    const bool is_unary_kernel = op.kind == OpKind::CallKernel &&
-                                 (KernelCall)op.sub == KernelCall::Forward;
-    if (!is_unary_op && !is_unary_kernel) continue;
+    if (!is_unary_op) continue;
 
     const ValueId g_val = m.in(op, 0);
     const ValueId y = m.out(op, 0);
@@ -3356,18 +3369,6 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     if (u_len <= 0 || u_len >= visited_terms) continue;
     if (u_len < nx && u_len * 2 > visited_terms) continue;
 
-    KernelSite new_site;
-    if (is_unary_kernel) {
-      const KernelSite& s = m.site(op.site_id());
-      if (!is_hoistable_unary_kernel(s, u_len)) continue;
-      if (!bind_kernel_site(s.opcode, s.variant, {u_len}, u_len, {}, nullptr,
-                            &new_site))
-        continue;
-      new_site.adjoint_mask = s.adjoint_mask;
-      new_site.may_throw = s.may_throw;
-      new_site.primal_read_mask = s.primal_read_mask;
-    }
-
     auto& ins_pre = before[hoist_before.v];
     ValueId unary_in = x;
     Type z_type = m.type(x);
@@ -3443,17 +3444,8 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     }
 
     const ValueId z_val = add_value(m, z_type);
-    if (is_unary_op) {
-      ins_pre.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
-                               op.aux, op.law,
-                               (uint8_t)(op.flags & ~kMayThrow)));
-    } else {
-      m.sites.push_back(std::move(new_site));
-      const uint32_t site_id = (uint32_t)m.sites.size() - 1;
-      ins_pre.push_back(add_op(m, OpKind::CallKernel,
-                               (uint16_t)KernelCall::Forward, {unary_in},
-                               {z_val}, site_id, 0, 0));
-    }
+    ins_pre.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
+                             op.aux, op.law, (uint8_t)(op.flags & ~kMayThrow)));
 
     set_ins(m, oi, {z_val, gather_idx});
     Op g = m.op(oi);
@@ -3811,379 +3803,6 @@ std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
                                                          ValueId comp,
                                                          ValueId term) {
   return emit_twosum_step(b, sum, comp, term);
-}
-namespace {
-bool try_elementwise_kernel_op(const Module& m, const FnInfo& I, const Op& op,
-                               OpKind* out_kind, uint16_t* out_sub) {
-  if (op.kind != OpKind::CallKernel ||
-      (KernelCall)op.sub != KernelCall::Forward || op_is_pinned(op) ||
-      op.n_out != 1 || op.n_regions != 0)
-    return false;
-  const KernelSite& s = m.site(op.site_id());
-  if (s.stateful || s.make_state != nullptr) return false;
-  for (int k = 0; k < op.n_in; ++k) {
-    if (I.act(m.in(op, k)) && ((s.adjoint_mask >> k) & 1u) == 0) return false;
-  }
-  if (op.n_in == 2) {
-    if (s.opcode == OP_ADD) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Add;
-      return true;
-    }
-    if (s.opcode == OP_SUB) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Sub;
-      return true;
-    }
-    if (s.opcode == OP_MUL) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Mul;
-      return true;
-    }
-  } else if (op.n_in == 1 && s.opcode == OP_NEG) {
-    *out_kind = OpKind::Unary;
-    *out_sub = (uint16_t)UnaryOp::Neg;
-    return true;
-  }
-  return false;
-}
-
-bool is_pure_elementwise_producer(const Module& m, const FnInfo& I,
-                                  const Op& op) {
-  OpKind ek;
-  uint16_t es;
-  if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
-  if (op_is_pinned(op) || op.n_regions != 0 || op.n_out != 1 ||
-      calls_checked_math(op))
-    return false;
-  switch (op.kind) {
-    case OpKind::Unary:
-      if (op.n_in != 1) return false;
-      if ((UnaryOp)op.sub == UnaryOp::Log1p && op.aux == kLog1pChecked)
-        return false;
-      return true;
-    case OpKind::Binary: {
-      if (op.n_in != 2) return false;
-      const auto b = (BinaryOp)op.sub;
-      return b != BinaryOp::IDiv && b != BinaryOp::IMod &&
-             b != BinaryOp::TripCount;
-    }
-    case OpKind::Ternary:
-      return op.n_in == 3;
-    case OpKind::Broadcast:
-      return op.n_in == 1;
-    case OpKind::Select:
-      return op.n_in == 3;
-    case OpKind::Cast:
-      return op.n_in == 1 && (CastOp)op.sub == CastOp::ToF64;
-    default:
-      return false;
-  }
-}
-
-bool is_cheap_algebraic_producer(const Module& m, const FnInfo& I,
-                                 const Op& op) {
-  OpKind ek;
-  uint16_t es;
-  if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
-  switch (op.kind) {
-    case OpKind::Binary: {
-      const auto b = (BinaryOp)op.sub;
-      return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul ||
-             b == BinaryOp::Div;
-    }
-    case OpKind::Unary: {
-      const auto u = (UnaryOp)op.sub;
-      return u == UnaryOp::Neg || u == UnaryOp::Square || u == UnaryOp::Fabs;
-    }
-    case OpKind::Broadcast:
-      return true;
-    case OpKind::Ternary:
-      return (TernaryOp)op.sub == TernaryOp::Fma;
-    default:
-      return false;
-  }
-}
-}  // namespace
-
-int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
-                                     const PassOptions& /*opt*/,
-                                     PassStats* stats) {
-  if (fn_idx >= m.functions.size()) return 0;
-  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
-
-  constexpr int kMaxRounds = 6;
-  constexpr int kMaxFusedOps = 16;
-  // Covers 2-phase speculative checked loops (check-scan + up to 2 cold-reject
-  // Extracts + 1-2 body loops after data-partitioning).
-  constexpr uint32_t kMaxCheapUses = 5;
-
-  int total_substituted = 0;
-  std::unordered_map<uint32_t, uint32_t> extract_root;
-  std::unordered_map<uint32_t, int> root_fused_ops;
-
-  auto root_of = [&](uint32_t v) -> uint32_t {
-    auto it = extract_root.find(v);
-    return it != extract_root.end() ? it->second : v;
-  };
-
-  for (int round = 0; round < kMaxRounds; ++round) {
-    const FnInfo I = analyze(m, fn_idx);
-    const StageMap stage(m, fn_idx);
-
-    // Map each eligible Extract OpId -> its producer OpId.
-    std::unordered_map<uint32_t, OpId> subst_ext;
-    std::unordered_set<uint32_t> affected_regions;
-    int round_producers = 0;
-
-    for (OpId prod_oi : I.ops) {
-      const Op prod = m.op(prod_oi);
-      if (!is_pure_elementwise_producer(m, I, prod)) continue;
-
-      const ValueId vec = m.out(prod, 0);
-      const Type vt = m.type(vec);
-      if (vt.rank != 1 || vt.elem != Elem::F64) continue;
-      const int64_t vec_len = vt.size();
-      if (vec_len <= 1) continue;
-
-      // Never un-hoist Stage::Data or Stage::Build vectors into runtime loops.
-      if (stage.of(vec).kind != Stage::Gradient) continue;
-
-      const uint32_t n_uses = I.n_uses(vec);
-      if (n_uses == 0) continue;
-      const bool is_div =
-          prod.kind == OpKind::Binary && (BinaryOp)prod.sub == BinaryOp::Div;
-      if (is_div) {
-        // Never duplicate Div widely (cap at 2 uses, e.g. check + body loop).
-        // When active, require a statically proven strictly non-zero
-        // denominator so fusing into partial-lane loops cannot drop 0/0 = NaN
-        // singular pullbacks on unextracted lanes.
-        if (n_uses > 2) continue;
-        if (I.act(vec)) {
-          const ValueId den = m.in(prod, 1);
-          const bool nonzero =
-              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/true, 0.0,
-                             /*strict=*/true) ||
-              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/false, 0.0,
-                             /*strict=*/true);
-          if (!nonzero) continue;
-        }
-      } else if (n_uses > 1) {
-        if (n_uses > kMaxCheapUses || !is_cheap_algebraic_producer(m, I, prod))
-          continue;
-      }
-
-      // Verify every operand of `prod` is scalar (len == 1) or a matching
-      // static rank-1 vector of length `vec_len`.
-      bool ins_ok = true;
-      bool has_vec_in = false;
-      for (int k = 0; k < prod.n_in; ++k) {
-        const ValueId in_k = m.in(prod, k);
-        const Type it = m.type(in_k);
-        const int64_t in_len = it.size();
-        if (in_len == 1) continue;
-        if (it.rank == 1 && in_len == vec_len) {
-          has_vec_in = true;
-          continue;
-        }
-        ins_ok = false;
-        break;
-      }
-      if (!ins_ok) continue;
-      if (prod.kind == OpKind::Broadcast &&
-          (m.type(m.in(prod, 0)).elem != Elem::F64 ||
-           len(m, m.in(prod, 0)) != 1))
-        continue;
-
-      const RegionId def_r = I.op_region[prod_oi.v];
-      const auto uses = I.users[vec.v];
-      if (uses.size() != n_uses) continue;
-
-      // Zero-buffer guarantee: ALL uses of `vec` must be Extract(vec, {idx})
-      // inside a single non-nested For loop (trip_count <= vec_len) nested
-      // under `def_r` via at most `If` regions (never an enclosing second
-      // loop or While).
-      bool all_uses_ok = true;
-      for (const auto& [use_oi, op_idx] : uses) {
-        if (op_idx != 0) {
-          all_uses_ok = false;
-          break;
-        }
-        const Op ext = m.op(use_oi);
-        if (ext.kind != OpKind::Extract || ext.n_in != 2 || ext.n_out != 1) {
-          all_uses_ok = false;
-          break;
-        }
-        const ValueId ext_out = m.out(ext, 0);
-        if (m.type(ext_out).elem != Elem::F64 || len(m, ext_out) != 1 ||
-            len(m, m.in(ext, 1)) != 1) {
-          all_uses_ok = false;
-          break;
-        }
-        // If Extract may throw, refuse unless at least one child Extract will
-        // carry the exact same bounds check (e.g. never drop check on
-        // Broadcast).
-        if ((ext.flags & kMayThrow) != 0 && !has_vec_in) {
-          all_uses_ok = false;
-          break;
-        }
-        if (root_fused_ops[root_of(ext_out.v)] >= kMaxFusedOps) {
-          all_uses_ok = false;
-          break;
-        }
-
-        // Walk from `use_r` up to `def_r`: require exactly ONE enclosing For
-        // loop and no other loops (For/While).
-        RegionId r = I.op_region[use_oi.v];
-        OpId loop_oi{};
-        bool path_ok = true;
-        while (r.valid() && r != def_r) {
-          const OpId owner = I.region_owner[r.v];
-          if (!owner.valid()) {
-            path_ok = false;
-            break;
-          }
-          const Op oop = m.op(owner);
-          if (oop.kind == OpKind::For) {
-            if (loop_oi.valid()) {
-              path_ok = false;
-              break;
-            }
-            loop_oi = owner;
-          } else if (oop.kind != OpKind::If) {
-            path_ok = false;
-            break;
-          }
-          r = I.region_parent[r.v];
-        }
-        if (!path_ok || r != def_r || !loop_oi.valid()) {
-          all_uses_ok = false;
-          break;
-        }
-        // Keep CallKernel elementwise fusion out of loops with value-producing
-        // If branches so scalar adjoints stay on the loop's compensated path
-        // rather than splitting across uncompensated branch accumulations.
-        if (prod.kind == OpKind::CallKernel) {
-          const RegionId lbody = m.op(loop_oi).region_id(0);
-          bool has_val_if = I.op_region[use_oi.v] != lbody;
-          if (!has_val_if) {
-            for (OpId boi : m.region(lbody).ops) {
-              const Op bop = m.op(boi);
-              if (bop.kind == OpKind::If && bop.n_out > 0) {
-                has_val_if = true;
-                break;
-              }
-            }
-          }
-          if (has_val_if) {
-            all_uses_ok = false;
-            break;
-          }
-        }
-        int64_t lo = 0, hi = -1;
-        if (!for_bounds(m, I, m.op(loop_oi), &lo, &hi)) {
-          all_uses_ok = false;
-          break;
-        }
-        const int64_t trips = (hi >= lo) ? (hi - lo + 1) : 0;
-        if (trips > vec_len) {
-          all_uses_ok = false;
-          break;
-        }
-      }
-      if (!all_uses_ok) continue;
-
-      for (const auto& [use_oi, _] : uses) {
-        subst_ext[use_oi.v] = prod_oi;
-        affected_regions.insert(I.op_region[use_oi.v].v);
-      }
-      ++round_producers;
-    }
-
-    if (round_producers == 0) break;
-
-    for (uint32_t rv : affected_regions) {
-      const RegionId r{rv};
-      const vector<OpId> old_ops = std::move(m.region(r).ops);
-      m.region(r).ops.clear();
-      m.region(r).ops.reserve(old_ops.size() + 8);
-      Builder b(m);
-      b.set_region(r);
-
-      for (OpId oi : old_ops) {
-        auto it = subst_ext.find(oi.v);
-        if (it == subst_ext.end()) {
-          m.region(r).ops.push_back(oi);
-          continue;
-        }
-        const Op ext = m.op(oi);
-        const Op prod = m.op(it->second);
-        const ValueId idx = m.in(ext, 1);
-        const ValueId ext_out = m.out(ext, 0);
-        const uint8_t ext_flags = (uint8_t)(ext.flags & kMayThrow);
-        const uint32_t root = root_of(ext_out.v);
-        ++root_fused_ops[root];
-
-        if (prod.kind == OpKind::Broadcast) {
-          b.emit(OpKind::Copy, 0, {m.in(prod, 0)}, {ext_out}, 0u, 0u, 0u);
-          continue;
-        }
-
-        vector<ValueId> new_ins;
-        new_ins.reserve((size_t)prod.n_in);
-        for (int k = 0; k < prod.n_in; ++k) {
-          const ValueId in_k = m.in(prod, k);
-          if (len(m, in_k) == 1) {
-            new_ins.push_back(in_k);
-            continue;
-          }
-          // Deduplicate identical vector operand within the same producer op
-          // (e.g. x * x).
-          ValueId reused{};
-          for (int j = 0; j < k; ++j) {
-            if (m.in(prod, j) == in_k) {
-              reused = new_ins[(size_t)j];
-              break;
-            }
-          }
-          if (reused.valid()) {
-            new_ins.push_back(reused);
-            continue;
-          }
-          Type et = Type::scalar(m.type(in_k).elem);
-          et.flags = (uint8_t)(m.type(in_k).flags & (kStaticVar | kData));
-          const ValueId e =
-              b.emit1(OpKind::Extract, 0, {in_k, idx}, et, 0u, 0u, ext_flags);
-          extract_root[e.v] = root;
-          new_ins.push_back(e);
-        }
-        OpKind emit_kind = prod.kind;
-        uint16_t emit_sub = prod.sub;
-        uint32_t emit_aux = prod.aux;
-        uint8_t emit_law = prod.law;
-        uint8_t emit_flags = prod.flags;
-        if (try_elementwise_kernel_op(m, I, prod, &emit_kind, &emit_sub)) {
-          emit_aux = 0u;
-          emit_law = 0u;
-          emit_flags = 0u;
-        }
-        b.emit(emit_kind, emit_sub, new_ins, {ext_out}, emit_aux, emit_law,
-               emit_flags);
-      }
-    }
-
-    total_substituted += round_producers;
-    // Eliminate the now-dead producer vectors (and fold Broadcast Copies) so
-    // the next round sees exact updated use counts for upstream producers.
-    pass_dce_and_cleanup(m, fn_idx, stats);
-  }
-
-  if (total_substituted > 0) {
-    mark_block_loops(m, fn_idx);
-    assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
-                          "fuse_elementwise_into_loops");
-  }
-  return total_substituted;
 }
 
 int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {

@@ -136,10 +136,10 @@ stanc_embed_artifact_matches() {
 }
 
 # What the portable JavaScript compiler is built from: the overlay sources
-# and the scripts build_web.sh runs. The native embed's build scripts live
+# and the scripts build_js.sh runs. The native embed's build scripts live
 # in the same directory but never feed this artifact, so they are listed
 # out explicitly: editing the native build must not invalidate a JS artifact
-# it never touched. A new script build_web.sh starts running belongs in this
+# it never touched. A new script build_js.sh starts running belongs in this
 # list.
 stanli_stancjs_inputs() {
   (
@@ -147,6 +147,7 @@ stanli_stancjs_inputs() {
     {
       find compiler/js compiler/ocaml -maxdepth 1 -type f -print
       printf '%s\n' \
+        tools/stanc_embed/build_js.sh \
         tools/stanc_embed/fix_static_newline.sh \
         tools/stanc_embed/install_overlay.sh \
         tools/stanc_embed/provenance.sh
@@ -167,6 +168,7 @@ stanli_stancjs_expected_stamp() {
   local src_repo=${1:?stanc3 source repository}
   local src_sha=${2:?stanc3 source revision}
   local opam_switch=${3:?opam switch}
+  local artifact_sha=${4:-}
   local jsoo_version
   jsoo_version=$(_stanc_embed_package_version "$opam_switch" js_of_ocaml)
   printf '%s\n' \
@@ -181,6 +183,9 @@ stanli_stancjs_expected_stamp() {
     "producer_inputs_sha256=$(stanli_stancjs_inputs_sha256)" \
     'dune_profile=release' \
     'dune_subst=1'
+  if [[ -n "$artifact_sha" ]]; then
+    printf 'artifact_sha256=%s\n' "$artifact_sha"
+  fi
 }
 
 stanli_stancjs_artifact_matches() {
@@ -190,10 +195,12 @@ stanli_stancjs_artifact_matches() {
   local opam_switch=${4:?opam switch}
   local stamp="${artifact}.stamp"
   [[ -f "$artifact" && -f "$stamp" ]] || return 1
+  local actual_sha
+  actual_sha=$(_stanc_embed_sha256_file "$artifact")
   if _stanc_embed_switch_exists "$opam_switch"; then
     [[ "$(cat "$stamp")" == \
        "$(stanli_stancjs_expected_stamp \
-          "$src_repo" "$src_sha" "$opam_switch")" ]]
+          "$src_repo" "$src_sha" "$opam_switch" "$actual_sha")" ]]
     return
   fi
 
@@ -213,5 +220,6 @@ stanli_stancjs_artifact_matches() {
     [[ "$(_stanc_embed_stamp_value "$stamp" producer_inputs_sha256)" == \
        "$(stanli_stancjs_inputs_sha256)" ]] &&
     [[ "$(_stanc_embed_stamp_value "$stamp" dune_profile)" == release ]] &&
-    [[ "$(_stanc_embed_stamp_value "$stamp" dune_subst)" == 1 ]]
+    [[ "$(_stanc_embed_stamp_value "$stamp" dune_subst)" == 1 ]] &&
+    [[ "$(_stanc_embed_stamp_value "$stamp" artifact_sha256)" == "$actual_sha" ]]
 }

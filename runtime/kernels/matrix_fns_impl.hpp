@@ -13,7 +13,6 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
-#include <stanli/recorder.hpp>
 #include <stanli/sparse_data_product.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stdlib_mir.hpp>
@@ -40,6 +39,10 @@ void register_matrix_mvn_kernels();
 void register_matrix_ordered_kernels();
 void register_matrix_wiener_kernels();
 void register_matrix_tail_cdf_kernels();
+// Shared Murray (2016) lower-triangular Cholesky reverse pass (with cold
+// non-finite / bad-diagonal fallback to blocked Cholesky). Adds to `dst_adj`.
+void chol_bwd_lower(const double* L, const double* G, int64_t n,
+                    double* dst_adj, ScratchArena* arena);
 
 namespace {
 
@@ -49,7 +52,7 @@ using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 using CMapV = Eigen::Map<const VecD>;
 
-// Mirror of recorded_tail_sink's layout: one partial per element of the first
+// Mirror of tail_sink's layout: one partial per element of the first
 // NArgs inputs, in slot order.
 template <int NArgs>
 void tail_density_bwd(KernelCtx& ctx) {
@@ -78,9 +81,20 @@ int64_t tail_density_scratch(const KernelShape& shape) {
   return t;
 }
 
+// Pure-double scratch sink for tail density forward/backward kernels.
+// Layout matches tail_density_bwd<NArgs>: one partial per element of the
+// first NArgs inputs in slot order, followed by a single connected flag.
+struct TailSink {
+  double* buf[3] = {nullptr, nullptr, nullptr};
+  int64_t len[3] = {0, 0, 0};
+  double* connected = nullptr;
+  double value = 0.0;
+  bool deposited = false;
+};
+
 template <int NArgs>
-sink recorded_tail_sink(KernelCtx& ctx) {
-  sink s;
+TailSink tail_sink(KernelCtx& ctx) {
+  TailSink s;
   int64_t offset = 0;
   for (int k = 0; k < NArgs; ++k) {
     s.buf[k] = ctx.scratch + offset;

@@ -114,6 +114,21 @@ class ScanLinesTest(unittest.TestCase):
         self.assertEqual(hits[0][0], 0x40100F)
         self.assertIn("popcntq", hits[0][1])
 
+    def test_zero_decoded_rows_fails_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_objdump = pathlib.Path(tmp, "objdump")
+            fake_objdump.write_text("#!/bin/sh\nexit 0\n")
+            fake_objdump.chmod(0o755)
+            dummy = pathlib.Path(tmp, "empty.so")
+            dummy.write_bytes(b"")
+            res = subprocess.run(
+                ["python3", str(ROOT / "tools/check_isa_baseline.py"),
+                 "--objdump", str(fake_objdump), str(dummy)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("no instructions decoded", res.stdout)
+
 
 class ControlBinaryTest(unittest.TestCase):
     def build(self, flags):

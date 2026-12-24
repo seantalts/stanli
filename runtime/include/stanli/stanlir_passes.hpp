@@ -36,9 +36,6 @@ struct PassOptions {
   bool target_sums = true;
   bool gp_cov_fusion = true;
   bool store_forward = true;
-  // Counts the Inserts that build_reverse_ad's coalesce_versions can update
-  // in place; the IR is not changed (see pass_forward_stores_and_inplace).
-  bool inplace_coalesce = true;
   bool vectorize_for_interp = false;
   // With vectorize_for_interp: leave a log density's loop for the block
   // engines when they run it faster than its whole-container form
@@ -60,12 +57,10 @@ struct PassStats {
   int licm_hoisted = 0;
   int cse_eliminated = 0;
   int eigen_shared = 0;
-  int target_terms_split = 0;
   int target_terms_scaled = 0;
   int gp_diag_fused = 0;
   int stores_forwarded = 0;
   int dead_stores_elided = 0;
-  int inplace_coalesced = 0;
   int loops_vectorized = 0;
   int branches_folded = 0;
   int loops_unswitched = 0;
@@ -127,14 +122,9 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
 
 // Post-AD optimization on a joint FunctionRole::FwdBwd function:
 // dominator-scoped CSE across Fwd -> Bwd, LICM out of For loops,
-// CSE of newly hoisted ops, DCE, and dead-tape pruning + ALU rematerialization.
+// CSE of newly hoisted ops, constant folding, and DCE.
 // Call before layout_values.
 void run_post_ad_passes(Module& m, uint32_t fn_idx);
-
-// Post-CSE dead-tape pruning and cost-based ALU rematerialization for paired
-// forward/reverse For loops in a joint FunctionRole::FwdBwd function.
-// Returns the number of tape slots eliminated.
-int pass_remat_tape(Module& m, uint32_t fn_idx);
 
 // Scoped common-subexpression elimination: an op reuses an identical op
 // that dominates it (an outer region, an earlier op of its own region, or
@@ -431,6 +421,29 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 // loop's checks, which no longer run before it. Loops of fewer than 48 trips
 // are left alone, as reverse mode gives a reduction its block form only
 // from 48. Returns the number of merges; the caller runs CSE and DCE.
+// Unified loop fusion and consumer-sinking pass over StanLIR For loops
+// (stanlir_pass_loops.cpp). Combines:
+//   - kFuseCheckLoops: merges adjacent same-bound For(>=48 trips) check +
+//     reduction loops when at most one rejects and the pure loop cannot throw
+//     anywhere (op_can_ever_throw).
+//   - kFuseProducerLoops: clones single-use fresh-assignment producer For
+//     loops directly into a matching-trip consuming For loop.
+//   - kFuseElementwise: sinks pure elementwise Stage::Gradient vectors whose
+//     uses are all Extracts inside non-nested For loops (preserving len >= 16
+//     SIMD unary vector kernels and pairwise-broadcast loop guards).
+// Runs post-fusion const_fold/licm, cse, dce, and mark_block_loops once when
+// any mode changes the IR.
+enum : uint32_t {
+  kFuseCheckLoops = 1u << 0,
+  kFuseProducerLoops = 1u << 1,
+  kFuseElementwise = 1u << 2,
+  kFuseAll = kFuseCheckLoops | kFuseProducerLoops | kFuseElementwise,
+};
+int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt = {},
+                    uint32_t modes = kFuseAll, PassStats* stats = nullptr);
+
+// Compatibility entry point: pass_fuse_loops(..., kFuseCheckLoops) without
+// post-fusion CSE/DCE (caller runs CSE and DCE).
 int pass_merge_check_loops(Module& m, uint32_t fn_idx);
 
 // Hoists pure elementwise unary ops (OpKind::Unary or pure 1-in/1-out unary
@@ -556,6 +569,7 @@ int pass_partition_data_select_loops(Module& m, uint32_t fn_idx,
 // Never un-hoists Stage::Data/Build vectors, never duplicates heavy ops, never
 // sinks kMayThrow/kLog1pChecked ops, and caps depth <= 6 and fused ops <= 16
 // per Extract. Returns the number of producer vectors substituted.
+// Compatibility entry point: pass_fuse_loops(..., kFuseElementwise).
 int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt = {},
                                      PassStats* stats = nullptr);
@@ -578,6 +592,13 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
 // A long Gather of an active real container at constant in-range indices
 // becomes a call of OP_GATHER.
 int pass_gather_kernels(Module& m, uint32_t fn_idx);
+
+// Lowers canonical elementwise High-IR ops to their vector CallKernel forms
+// (Unary ops on >= 16 elements, Binary/Ternary specials on >= 16 elements,
+// and real Binary Add/Sub/Mul on > kPairwiseBlock elements with matching or
+// scalar-broadcast operands). Skips post-AD and Callback functions so exact
+// callbacks keep native ops. Returns the number of ops lowered.
+int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx);
 
 // An OP_MATVEC (X * beta) or OP_GEMM (X * B) call whose X copies a matrix
 // of the module's data (Module::data_pool) or constant pool with few

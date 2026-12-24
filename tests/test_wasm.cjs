@@ -144,7 +144,8 @@ createStanli().then((M) => {
   const lpPtr = M._malloc(8);
   const gradPtr = M._malloc(8 * n);
   M.HEAPF64.fill(0, qPtr / 8, qPtr / 8 + n);
-  if (M._stanli_grad(model, qPtr, lpPtr, gradPtr) !== 0) fail("grad rc");
+  if (M._stanli_grad(model, qPtr, 1, lpPtr, gradPtr, errPtr, errLen) !== 0)
+    fail("grad rc: " + M.UTF8ToString(errPtr));
   const lp = M.HEAPF64[lpPtr / 8];
   if (!Number.isFinite(lp)) fail("nonfinite lp " + lp);
   for (let i = 0; i < n; ++i) {
@@ -152,11 +153,52 @@ createStanli().then((M) => {
     if (!Number.isFinite(g)) fail("nonfinite grad[" + i + "] " + g);
   }
 
+  const initSampleOpts = (seed, chainId, wu, nSamp, delta, initsPtr) => {
+    const p = M._malloc(256);
+    M._stanli_sample_opts_init(p);
+    // Use field layouts so test stays portable across wasm32/wasm64.
+    const layout = (type) => {
+      const entries = M._stanli_field_layouts();
+      const count = Number(M._stanli_n_field_layouts());
+      const fields = {};
+      for (let i = 0; i < count; ++i) {
+        const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+        if (M.UTF8ToString(e[0]) === type) fields[M.UTF8ToString(e[1])] = e[2];
+      }
+      return fields;
+    };
+    const so = layout("stanli_sample_opts");
+    new Uint32Array(M.HEAPF64.buffer, p + so.seed, 1)[0] = seed;
+    new Int32Array(M.HEAPF64.buffer, p + so.chains, 1)[0] = 1;
+    new Int32Array(M.HEAPF64.buffer, p + so.chain_id, 1)[0] = chainId;
+    new Int32Array(M.HEAPF64.buffer, p + so.warmup, 1)[0] = wu;
+    new Int32Array(M.HEAPF64.buffer, p + so.samples, 1)[0] = nSamp;
+    new Float64Array(M.HEAPF64.buffer, p + so.delta, 1)[0] = delta;
+    new Uint32Array(M.HEAPF64.buffer, p + so.inits, 1)[0] = initsPtr;
+    return p;
+  };
+  const layoutOf = (type) => {
+    const entries = M._stanli_field_layouts();
+    const count = Number(M._stanli_n_field_layouts());
+    const fields = {};
+    let size = 0;
+    for (let i = 0; i < count; ++i) {
+      const e = new Uint32Array(M.HEAPF64.buffer, entries + 20 * i, 5);
+      if (M.UTF8ToString(e[0]) === type) {
+        fields[M.UTF8ToString(e[1])] = e[2];
+        size = e[4];
+      }
+    }
+    return { fields, size };
+  };
+
   // Sample and check the posterior mean of mu, like the wheel smoke test.
   const warmup = 1000, samples = 1000;
   const drawsPtr = M._malloc(8 * samples * n);
-  const rc = M._stanli_sample_stream_stats_init(
-      model, 1, warmup, samples, 0.8, 0, drawsPtr, 0, 0, 0, errPtr, errLen);
+  const sOptsPtr = initSampleOpts(1, 1, warmup, samples, 0.8, 0);
+  const rc = M._stanli_sample(
+      model, sOptsPtr, 0, 0, drawsPtr, 0, 0, 0, 0, errPtr, errLen);
+  M._free(sOptsPtr);
   if (rc !== 0) fail("sample: " + M.UTF8ToString(errPtr));
 
   const nCon = Number(M._stanli_n_constrained(model));
@@ -176,10 +218,20 @@ createStanli().then((M) => {
   const mu = muSum / samples;
   if (!(mu > 3.0 && mu < 6.0)) fail("mu " + mu + " outside (3, 6)");
 
-  // WALNUTS through the same streaming C entry the worker uses: same
+  // WALNUTS through the unified C entry the worker uses: same
   // posterior, so the same window on mean(mu).
-  const rcW = M._stanli_sample_walnuts_stream(model, 1, warmup, samples, 0,
-                                              drawsPtr, 0, 0, errPtr, errLen);
+  const woLayout = layoutOf("stanli_walnuts_opts");
+  const coLayout = layoutOf("stanli_run_callbacks");
+  const wOptsPtr = M._malloc(woLayout.size);
+  M._stanli_walnuts_opts_init(wOptsPtr);
+  new Uint32Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.seed, 1)[0] = 1;
+  new Int32Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.chain_id, 1)[0] = 1;
+  new Int32Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.warmup, 1)[0] = warmup;
+  new Int32Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.samples, 1)[0] = samples;
+  new Float64Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.max_error, 1)[0] = 0;
+  new Float64Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.init_radius, 1)[0] = 2;
+  const rcW = M._stanli_sample_walnuts(model, wOptsPtr, drawsPtr, 0, 0, 0,
+                                       errPtr, errLen);
   if (rcW !== 0) fail("walnuts: " + M.UTF8ToString(errPtr));
   let muSumW = 0;
   for (let s = 0; s < samples; ++s) {
@@ -189,10 +241,12 @@ createStanli().then((M) => {
   const muW = muSumW / samples;
   if (!(muW > 3.0 && muW < 6.0)) fail("walnuts mu " + muW + " outside (3, 6)");
 
-  // WALNUTS values_with_poll: writes output rows before the draw callback
-  // fires (no re-entrant stanli_constrain) and supports cooperative poll.
+  // WALNUTS writes output rows before the step callback fires (no re-entrant
+  // stanli_constrain) and supports cooperative poll.
   const nOut = Number(M._stanli_n_output_columns(model));
   const valuesPtr = M._malloc(8 * samples * nOut);
+  const runCbPtr = M._malloc(coLayout.size);
+  M._stanli_run_callbacks_init(runCbPtr);
   let seenCb = 0;
   let allWritten = true;
   const wCb = M.addFunction((i, wu) => {
@@ -204,25 +258,30 @@ createStanli().then((M) => {
   }, "viii");
   const intrPtr = M._malloc(4);
   new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] = -1;
-  const rcWV = M._stanli_sample_walnuts_values_with_poll(
-      model, 1, 1, warmup, samples, 0, 2, 0, 0, 0, valuesPtr, wCb, 0, 0, 0,
-      intrPtr, errPtr, errLen);
+  new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.step, 1)[0] = wCb;
+  new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.interrupted, 1)[0] = intrPtr;
+  const rcWV = M._stanli_sample_walnuts(
+      model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
   M.removeFunction(wCb);
-  if (rcWV !== 0) fail("walnuts_values_with_poll: " + M.UTF8ToString(errPtr));
+  if (rcWV !== 0) fail("sample_walnuts values: " + M.UTF8ToString(errPtr));
   if (new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 0)
-    fail("walnuts_values_with_poll unexpectedly interrupted");
+    fail("sample_walnuts unexpectedly interrupted");
   if (seenCb !== samples || !allWritten)
-    fail("walnuts_values_with_poll did not write rows before callback");
+    fail("sample_walnuts did not write rows before callback");
   let pollCalls = 0;
   const stopPoll = M.addFunction(() => { ++pollCalls; return 1; }, "ii");
   new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] = 0;
-  const rcWP = M._stanli_sample_walnuts_values_with_poll(
-      model, 1, 1, warmup, samples, 0, 2, 0, 0, 0, valuesPtr, 0, 0, stopPoll,
-      0, intrPtr, errPtr, errLen);
+  M._stanli_run_callbacks_init(runCbPtr);
+  new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.poll, 1)[0] = stopPoll;
+  new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.interrupted, 1)[0] = intrPtr;
+  const rcWP = M._stanli_sample_walnuts(
+      model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
   M.removeFunction(stopPoll);
   if (rcWP !== 0 || new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 1 ||
       pollCalls < 1)
-    fail("walnuts_values_with_poll cooperative poll failed");
+    fail("sample_walnuts cooperative poll failed");
+  M._free(runCbPtr);
+  M._free(wOptsPtr);
   M._free(intrPtr);
   M._free(valuesPtr);
 
@@ -231,10 +290,13 @@ createStanli().then((M) => {
   // service, so a silent no-op callback would be an empty plot with no
   // other symptom.
   const sumPtr = M._malloc(8 * 4);
+  const pfRunCbPtr = M._malloc(coLayout.size);
+  M._stanli_run_callbacks_init(pfRunCbPtr);
   const climb = [];
   const cbPtr = M.addFunction((iter, plp) => climb.push([iter, plp]), "vidi");
-  const rcP = M._stanli_run_pathfinder(model, 1, 1, samples, drawsPtr, 0, 0,
-                                       sumPtr, cbPtr, 0, errPtr, errLen);
+  new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.path, 1)[0] = cbPtr;
+  const rcP = M._stanli_run_pathfinder(model, 1, 1, samples, drawsPtr, 0, 0, 0,
+                                       sumPtr, pfRunCbPtr, errPtr, errLen);
   M.removeFunction(cbPtr);
   if (rcP !== 0) fail("pathfinder: " + M.UTF8ToString(errPtr));
   if (climb.length < 2) fail("pathfinder path has " + climb.length + " iterates");
@@ -254,28 +316,30 @@ createStanli().then((M) => {
   const muP = muSumP / samples;
   const pfMs = M.HEAPF64[sumPtr / 8 + 3];
 
-  // Pathfinder values_with_poll: writes output rows in C++ and supports
-  // cooperative poll interruption.
+  // Pathfinder values with cooperative poll interruption.
   const pfValsPtr = M._malloc(8 * samples * nOut);
   const pfIntrPtr = M._malloc(4);
   new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = -1;
   const pfSum2Ptr = M._malloc(8 * 4);
   const climb2 = [];
   const cbPtr2 = M.addFunction((iter, plp) => climb2.push([iter, plp]), "vidi");
-  const rcPV = M._stanli_run_pathfinder_values_with_poll(
-      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, cbPtr2, 0, 0, 0,
-      pfIntrPtr, errPtr, errLen);
+  M._stanli_run_callbacks_init(pfRunCbPtr);
+  new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.path, 1)[0] = cbPtr2;
+  new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.interrupted, 1)[0] = pfIntrPtr;
+  const rcPV = M._stanli_run_pathfinder(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, pfRunCbPtr, errPtr,
+      errLen);
   M.removeFunction(cbPtr2);
-  if (rcPV !== 0) fail("pathfinder_values_with_poll: " + M.UTF8ToString(errPtr));
+  if (rcPV !== 0) fail("run_pathfinder values: " + M.UTF8ToString(errPtr));
   if (new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 0)
-    fail("pathfinder_values_with_poll unexpectedly interrupted");
+    fail("run_pathfinder unexpectedly interrupted");
   if (climb2.length !== climb.length ||
       M.HEAPF64[pfSum2Ptr / 8] !== khat ||
       M.HEAPF64[pfSum2Ptr / 8 + 1] !== selected)
-    fail("pathfinder_values_with_poll summary/path mismatch");
+    fail("run_pathfinder summary/path mismatch");
   const useWaP = Number(M._stanli_wa_n_columns(model)) > 0;
   const waRowPtr = M._malloc(8 * nOut);
-  if (useWaP) M._stanli_wa_seed_chain(model, 1, 1);
+  if (useWaP) M._stanli_wa_seed(model, 1, 1);
   for (let s = 0; s < samples; ++s) {
     const rcRow = useWaP
         ? M._stanli_wa_row(model, drawsPtr + 8 * s * n, waRowPtr)
@@ -283,36 +347,50 @@ createStanli().then((M) => {
     if (rcRow !== 0) fail("pathfinder expected row " + s + " rc " + rcRow);
     for (let j = 0; j < nOut; ++j) {
       if (M.HEAPF64[pfValsPtr / 8 + s * nOut + j] !== M.HEAPF64[waRowPtr / 8 + j])
-        fail("pathfinder_values_with_poll row " + s + " col " + j + " mismatch");
+        fail("run_pathfinder row " + s + " col " + j + " mismatch");
     }
   }
   M._free(waRowPtr);
   let pfPollCalls = 0;
   const pfStopPoll = M.addFunction(() => { ++pfPollCalls; return 1; }, "ii");
   new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = 0;
-  const rcPP = M._stanli_run_pathfinder_values_with_poll(
-      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, 0, 0, pfStopPoll, 0,
-      pfIntrPtr, errPtr, errLen);
+  M._stanli_run_callbacks_init(pfRunCbPtr);
+  new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.poll, 1)[0] = pfStopPoll;
+  new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.interrupted, 1)[0] = pfIntrPtr;
+  const rcPP = M._stanli_run_pathfinder(
+      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, pfRunCbPtr, errPtr,
+      errLen);
   M.removeFunction(pfStopPoll);
   if (rcPP !== 0 || new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 1 ||
       pfPollCalls < 1)
-    fail("pathfinder_values_with_poll cooperative poll failed");
+    fail("run_pathfinder cooperative poll failed");
+  M._free(pfRunCbPtr);
   M._free(pfSum2Ptr);
   M._free(pfIntrPtr);
   M._free(pfValsPtr);
   M._free(sumPtr);
 
   // The web initialization handoff: Pathfinder writes one unconstrained
-  // point, then the additive stream entry starts NUTS from exactly that
-  // buffer while retaining sampler statistics and live-draw compatibility.
+  // point, then stanli_sample starts NUTS from that buffer.
   const pfInitPtr = M._malloc(8 * n);
+  const pfInitOptsLayout = layoutOf("stanli_pathfinder_init_opts");
+  const pfInitOptsPtr = M._malloc(pfInitOptsLayout.size);
+  M._stanli_pathfinder_init_opts_init(pfInitOptsPtr);
+  new Int32Array(M.HEAPF64.buffer, pfInitOptsPtr + pfInitOptsLayout.fields.num_iterations, 1)[0] = 100;
+  new Int32Array(M.HEAPF64.buffer, pfInitOptsPtr + pfInitOptsLayout.fields.num_elbo_draws, 1)[0] = 10;
+  new Int32Array(M.HEAPF64.buffer, pfInitOptsPtr + pfInitOptsLayout.fields.history_size, 1)[0] = 5;
+  new Float64Array(M.HEAPF64.buffer, pfInitOptsPtr + pfInitOptsLayout.fields.init_radius, 1)[0] = 2;
+  const pfInitCbPtr = M._malloc(coLayout.size);
+  M._stanli_run_callbacks_init(pfInitCbPtr);
   const pfInitPath = [];
   const pfInitCb = M.addFunction(
       (iter, plp) => pfInitPath.push([iter, plp]), "vidi");
+  new Uint32Array(M.HEAPF64.buffer, pfInitCbPtr + coLayout.fields.path, 1)[0] = pfInitCb;
   const rcPI = M._stanli_pathfinder_inits(
-      model, 303, 1, 1, 100, 10, 5, 2, pfInitPtr, pfInitCb, 0, errPtr,
-      errLen);
+      model, 303, 1, 1, pfInitOptsPtr, pfInitPtr, pfInitCbPtr, errPtr, errLen);
   M.removeFunction(pfInitCb);
+  M._free(pfInitCbPtr);
+  M._free(pfInitOptsPtr);
   if (rcPI !== 0)
     fail("pathfinder initialization: " + M.UTF8ToString(errPtr));
   if (!pfInitPath.length ||
@@ -321,9 +399,11 @@ createStanli().then((M) => {
     fail("pathfinder initialization produced no finite start");
   const initSamples = 20;
   const initStatsPtr = M._malloc(8 * initSamples * 7);
-  const rcPISample = M._stanli_sample_stream_stats_init(
-      model, 303, 30, initSamples, 0.8, pfInitPtr, drawsPtr, initStatsPtr, 0,
-      0, errPtr, errLen);
+  const piSampleOptsPtr = initSampleOpts(303, 1, 30, initSamples, 0.8, pfInitPtr);
+  const rcPISample = M._stanli_sample(
+      model, piSampleOptsPtr, 0, 0, drawsPtr, initStatsPtr, 0, 0, 0, errPtr,
+      errLen);
+  M._free(piSampleOptsPtr);
   if (rcPISample !== 0)
     fail("sampling from Pathfinder initialization: " +
          M.UTF8ToString(errPtr));
@@ -368,7 +448,7 @@ createStanli().then((M) => {
     const gqQPtr = M._malloc(8 * gqN);
     const gqRowPtr = M._malloc(8 * gqColumns);
     M.HEAPF64[gqQPtr / 8] = 0.53;
-    M._stanli_wa_seed_chain(gqModel, 11, 1);
+    M._stanli_wa_seed(gqModel, 11, 1);
     if (M._stanli_wa_row(gqModel, gqQPtr, gqRowPtr) !== 0)
       fail("gqrng write_array failed");
     const gqRow = Array.from(
@@ -383,9 +463,7 @@ createStanli().then((M) => {
   }
 
   if (portableCompile) {
-    for (const name of ["_stanli_model_opts_init", "_stanli_model_new_with_opts",
-                        "_stanli_model_new_from_stan_with_opts",
-                        "_stanli_stan_to_mir_with_opts"])
+    for (const name of ["_stanli_model_opts_init", "_stanli_model_new_with_opts"])
       if (typeof M[name] !== "function") fail("wasm does not export " + name);
 
     const code = [
@@ -398,10 +476,11 @@ createStanli().then((M) => {
     const buildWithOpts = (mirText) => {
       const mirP = M.stringToNewUTF8(mirText);
       const dataP = M.stringToNewUTF8(regData);
-      const optsP = M._malloc(24);
+      const mo = layoutOf("stanli_model_opts");
+      const optsP = M._malloc(mo.size);
       M._stanli_model_opts_init(optsP);
-      const fields = new Int32Array(M.HEAPF64.buffer, optsP, 6);
-      if (fields[0] !== 1 || fields[1] !== 0 || fields[2] !== 1 ||
+      const fields = new Int32Array(M.HEAPF64.buffer, optsP, mo.size / 4);
+      if (fields[0] !== mo.size || fields[1] !== 1 || fields[2] !== 0 ||
           fields[3] !== 0 || fields[4] !== 0 || fields[5] !== 0)
         fail("model_opts_init wrote " + Array.from(fields));
       const m = M._stanli_model_new_with_opts(mirP, dataP, optsP, errPtr,
@@ -417,7 +496,8 @@ createStanli().then((M) => {
       const l = M._malloc(8);
       const g = M._malloc(8 * 3);
       M.HEAPF64.set([0.3, 0.7, -0.2], q / 8);
-      if (M._stanli_grad(m, q, l, g) !== 0) fail("regression grad rc");
+      if (M._stanli_grad(m, q, 1, l, g, errPtr, errLen) !== 0)
+        fail("regression grad rc: " + M.UTF8ToString(errPtr));
       const out = {lp: M.HEAPF64[l / 8],
                    grad: Array.from(M.HEAPF64.subarray(g / 8, g / 8 + 3))};
       M._free(q);

@@ -201,10 +201,11 @@ void compare(Kind kind, Mat a, Mat b, int fixture) {
         // Householder QR implementations with ~0.5-1 ULP rounding differences
         // can differ by a small constant factor in forward error while both
         // remain backward stable (be <= 10 n U) and well within cond(A) * U.
-        ok =
-            got_error <= allowed ||
-            (got_error <= 10.0 * want_error + 20.0 * std::max(n, 1) * 0x1p-53 &&
-             be <= be_allowed);
+        const double wilkinson_allowed =
+            std::max(10.0 * want_error, kappa * 0x1p-53) +
+            20.0 * std::max(n, 1) * 0x1p-53;
+        ok = got_error <= allowed ||
+             (got_error <= wilkinson_allowed && be <= be_allowed);
         if (ok) {
           ++ill_conditioned_passes;
           worst_ill_ratio = std::max(

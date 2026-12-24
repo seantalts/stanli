@@ -20,6 +20,8 @@ on:
       - 'compiler/ocaml/**'
       - 'runtime/include/stanli/capi.h'
       - 'tools/check_r_capi_copy.sh'
+      - 'tools/build_cran_tarball.py'
+      - 'tools/cran/**'
       - 'tools/dev_setup.sh'
       - 'deps/pins.env'
       - 'tools/stanc_embed/**'
@@ -74,7 +76,6 @@ jobs:
           use-public-rspm: always
           extra-repositories: |
             https://stan-dev.r-universe.dev
-            https://andytimm.r-universe.dev
 
       - uses: r-lib/actions/setup-tinytex@v2
         if: matrix.tex
@@ -82,9 +83,7 @@ jobs:
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r
-          # nutpieR is only on r-universe. pak resolves it on macOS and
-          # Windows even when told to skip it, so the repository is listed.
-          extra-packages: any::rcmdcheck, nutpieR=?ignore
+          extra-packages: any::rcmdcheck
           needs: check
 
       - uses: r-lib/actions/check-r-package@v2
@@ -143,7 +142,6 @@ jobs:
       MAKEFLAGS: -j3
       # The tests must reach the built-in runtime rather than skip.
       STANLI_REQUIRE_RUNTIME: 1
-      # nutpieR is ignored above when unavailable from Additional_repositories.
       _R_CHECK_FORCE_SUGGESTS_: false
     steps:
       # --as-cran runs checkbashisms on configure and cleanup, and warns
@@ -165,11 +163,10 @@ jobs:
           use-public-rspm: always
           extra-repositories: |
             https://stan-dev.r-universe.dev
-            https://andytimm.r-universe.dev
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: stanli
-          extra-packages: any::rcmdcheck, nutpieR=?ignore
+          extra-packages: any::rcmdcheck
           needs: check
       - name: R CMD check --as-cran on the tarball
         run: |

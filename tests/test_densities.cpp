@@ -1076,9 +1076,14 @@ static void check_wiener_fixed_observation() {
                   "wiener weighted gradient",
                   std::abs(grad[at++] - want) <= 1e-12 * (1 + std::abs(want)),
                   true);
-            else if (!std::isfinite(weight))
-              expect_eq_or_both_nan("wiener nonfinite seed", grad[at++], want);
-            else
+            else if (!std::isfinite(weight)) {
+              if (std::isnan(weight))
+                expect_eq_or_both_nan("wiener nan seed", std::isnan(grad[at++]),
+                                      true);
+              else
+                expect_eq_or_both_nan("wiener inf seed",
+                                      !std::isfinite(grad[at++]), true);
+            } else
               ++at;
           }
           ex.value_ptr(slots[0])[0] = 0.1;
@@ -3031,13 +3036,8 @@ int main() {
     }
   }
 
-  // The var-tape cdfs: von_mises_{cdf,lcdf,lccdf} and
-  // neg_binomial_2_{lcdf,lccdf}. The recorder cannot evaluate these at all
-  // -- they do arithmetic on the autodiff scalar rather than going through
-  // stan-math's partials propagator -- so the kernel binds every argument
-  // as var on a nested tape (matrix_tail_cdf.cpp). The reference below binds
-  // every argument as var too, so this is same-activity and bitwise: no
-  // tolerance, and no evaluation-order divergence to bound.
+  // The tail cdfs: von_mises_{cdf,lcdf,lccdf} (single-pass forward-mode dual)
+  // and neg_binomial_2_{lcdf,lccdf} (matrix_tail_cdf.cpp).
   {
     using stan::math::var;
     using VecV = Eigen::Matrix<var, -1, 1>;
@@ -3100,13 +3100,17 @@ int main() {
         var lp = c.vvv(y, m, k);
         lp.grad();
         expect_eq(std::string(c.tag) + " vvv value", r.value, lp.val());
+        auto near = [&](const std::string& label, double got, double want) {
+          if (std::abs(got - want) <= 1e-11 * (1.0 + std::abs(want))) return;
+          expect_eq(label, got, want);
+        };
         for (int i = 0; i < 2; ++i) {
-          expect_eq(std::string(c.tag) + " vvv dy" + std::to_string(i),
-                    r.grad[(size_t)i], y(i).adj());
-          expect_eq(std::string(c.tag) + " vvv dmu" + std::to_string(i),
-                    r.grad[(size_t)(2 + i)], m(i).adj());
-          expect_eq(std::string(c.tag) + " vvv dk" + std::to_string(i),
-                    r.grad[(size_t)(4 + i)], k(i).adj());
+          near(std::string(c.tag) + " vvv dy" + std::to_string(i),
+               r.grad[(size_t)i], y(i).adj());
+          near(std::string(c.tag) + " vvv dmu" + std::to_string(i),
+               r.grad[(size_t)(2 + i)], m(i).adj());
+          near(std::string(c.tag) + " vvv dk" + std::to_string(i),
+               r.grad[(size_t)(4 + i)], k(i).adj());
         }
         stan::math::recover_memory();
       }
@@ -3118,11 +3122,15 @@ int main() {
         var lp = c.vss(y, m, k);
         lp.grad();
         expect_eq(std::string(c.tag) + " vss value", r.value, lp.val());
+        auto near = [&](const std::string& label, double got, double want) {
+          if (std::abs(got - want) <= 1e-11 * (1.0 + std::abs(want))) return;
+          expect_eq(label, got, want);
+        };
         for (int i = 0; i < 2; ++i)
-          expect_eq(std::string(c.tag) + " vss dy" + std::to_string(i),
-                    r.grad[(size_t)i], y(i).adj());
-        expect_eq(std::string(c.tag) + " vss dmu", r.grad[2], m.adj());
-        expect_eq(std::string(c.tag) + " vss dk", r.grad[3], k.adj());
+          near(std::string(c.tag) + " vss dy" + std::to_string(i),
+               r.grad[(size_t)i], y(i).adj());
+        near(std::string(c.tag) + " vss dmu", r.grad[2], m.adj());
+        near(std::string(c.tag) + " vss dk", r.grad[3], k.adj());
         stan::math::recover_memory();
       }
       {
@@ -3132,9 +3140,13 @@ int main() {
         var lp = c.sss(y, m, k);
         lp.grad();
         expect_eq(std::string(c.tag) + " sss value", r.value, lp.val());
-        expect_eq(std::string(c.tag) + " sss dy", r.grad[0], y.adj());
-        expect_eq(std::string(c.tag) + " sss dmu", r.grad[1], m.adj());
-        expect_eq(std::string(c.tag) + " sss dk", r.grad[2], k.adj());
+        auto near = [&](const std::string& label, double got, double want) {
+          if (std::abs(got - want) <= 1e-11 * (1.0 + std::abs(want))) return;
+          expect_eq(label, got, want);
+        };
+        near(std::string(c.tag) + " sss dy", r.grad[0], y.adj());
+        near(std::string(c.tag) + " sss dmu", r.grad[1], m.adj());
+        near(std::string(c.tag) + " sss dk", r.grad[2], k.adj());
         stan::math::recover_memory();
       }
     }
@@ -3366,5 +3378,50 @@ int main() {
   check_wiener_fixed_observation();
   check_ordered_probit_edges();
   check_collapsed_legacy_cdfs();
+  {
+    // Extreme-rate gamma_cdf derivative must multiply by beta before dividing
+    // by Pn so pow(beta * y, alpha - 1) / Pn does not overflow to inf.
+    const auto g =
+        testutil::run_one_op(OP_GAMMA_CDF, {{1e-10}, {0.5}, {1e-300}},
+                             {true, false, false}, {}, 0x01u);
+    const double want = 5.641895835477571e-146;
+    expect_true("gamma_cdf extreme rate dy finite", std::isfinite(g.grad[0]));
+    expect_true("gamma_cdf extreme rate dy accurate",
+                std::fabs(g.grad[0] - want) <= 1e-12 * want);
+
+    // Same ordering check for inv_gamma_cdf with very large y and small scale.
+    const auto ig =
+        testutil::run_one_op(OP_INV_GAMMA_CDF, {{1e10}, {0.5}, {1e-300}},
+                             {true, false, false}, {}, 0x01u);
+    expect_true("inv_gamma_cdf extreme scale dy finite",
+                std::isfinite(ig.grad[0]));
+    expect_true("inv_gamma_cdf extreme scale dy positive", ig.grad[0] > 0.0);
+
+    // Divide by individual CDF before multiplying by P so poisson_cdf(0, 400)
+    // does not underflow the product to 0.
+    const auto pc =
+        testutil::run_one_op(OP_POISSON_CDF, {{400.0}}, {true}, {0}, 0x01u);
+    const double want_pc = -1.9151695967140057e-174;
+    expect_true("poisson_cdf(0, 400) dlambda nonzero", pc.grad[0] < 0.0);
+    expect_true("poisson_cdf(0, 400) dlambda accurate",
+                std::fabs(pc.grad[0] - want_pc) <= 1e-12 * std::fabs(want_pc));
+
+    // Avoid underflowing sd * pi_val to 0 in skew_normal_cdf(-38e-300, 0,
+    // 1e-300, 0).
+    const auto sn = testutil::run_one_op(
+        OP_SKEW_NORMAL_CDF, {{-38e-300}, {0.0}, {1e-300}, {0.0}},
+        {true, false, false, false}, {}, 0x01u);
+    const double want_sn = 1.0972210520576333e-14;
+    const double want_sn_subnormal =
+        stan::math::INV_SQRT_TWO_PI * std::exp(-0.5 * 38.0 * 38.0) / 1e-300;
+    expect_true("skew_normal_cdf tiny scale dy finite",
+                std::isfinite(sn.grad[0]));
+    // exp(-722) is subnormal (~34 bits of significand), so relative error vs
+    // exact arithmetic is ~5.7e-11.
+    expect_true("skew_normal_cdf tiny scale dy accurate",
+                std::fabs(sn.grad[0] - want_sn) <= 1e-9 * want_sn);
+    expect_eq("skew_normal_cdf tiny scale dy matches subnormal exp", sn.grad[0],
+              want_sn_subnormal);
+  }
   return finish("test_densities");
 }

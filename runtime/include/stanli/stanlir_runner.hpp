@@ -108,6 +108,8 @@ struct StanLirProgram {
 
 enum class Engine : uint8_t { Interp, Native };
 
+struct JitSlot;
+
 class StanLirRunner {
  public:
   explicit StanLirRunner(std::shared_ptr<const StanLirProgram> program,
@@ -115,8 +117,8 @@ class StanLirRunner {
   ~StanLirRunner();
   StanLirRunner(const StanLirRunner&) = delete;
   StanLirRunner& operator=(const StanLirRunner&) = delete;
-  StanLirRunner(StanLirRunner&&) noexcept;
-  StanLirRunner& operator=(StanLirRunner&&) noexcept;
+  StanLirRunner(StanLirRunner&&) = delete;
+  StanLirRunner& operator=(StanLirRunner&&) = delete;
 
   // Native once this runner runs generated code.
   Engine engine() const;
@@ -179,8 +181,17 @@ class StanLirRunner {
   void callback_jacobian(const JacobianIo& io);
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> impl_;
+  void on_run(uint8_t g = 0) {
+    if (slot_ && !attached_[g]) attach(g);
+  }
+  [[gnu::noinline]] void attach(uint8_t g);
+  void release_slot() noexcept;
+
+  std::shared_ptr<const StanLirProgram> program_;
+  InterpRunner interp_;
+  std::shared_ptr<JitSlot> slot_;
+  uint8_t values_group_ = 0;
+  bool attached_[2] = {false, false};
 };
 
 // Whether this build and process compile in the background

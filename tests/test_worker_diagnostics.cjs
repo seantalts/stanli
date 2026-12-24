@@ -95,14 +95,22 @@ function nativeDraws(M, mir, dataJson, sampler, seed, chainId, warmup,
       i32("chain_id", chainId);
       i32("warmup", warmup);
       i32("samples", samples);
-      assert.equal(M._stanli_sample_multi_metric(
-          model, opts, metric, 0, 0, 0, rows, 0, 0, 0, 0, 0, 0, err, 4096), 0,
+      assert.equal(M._stanli_sample(
+          model, opts, metric, 0, 0, 0, rows, 0, 0, err, 4096), 0,
           M.UTF8ToString(err));
     } else {
+      const wo = structLayout(M, "stanli_walnuts_opts");
+      const wOpts = malloc(wo.size);
+      M._stanli_walnuts_opts_init(wOpts);
+      new Uint32Array(M.HEAPF64.buffer, wOpts + wo.fields.seed, 1)[0] = seed;
+      new Int32Array(M.HEAPF64.buffer, wOpts + wo.fields.chain_id, 1)[0] = chainId;
+      new Int32Array(M.HEAPF64.buffer, wOpts + wo.fields.warmup, 1)[0] = warmup;
+      new Int32Array(M.HEAPF64.buffer, wOpts + wo.fields.samples, 1)[0] = samples;
+      new Float64Array(M.HEAPF64.buffer, wOpts + wo.fields.max_error, 1)[0] = 0;
+      new Float64Array(M.HEAPF64.buffer, wOpts + wo.fields.init_radius, 1)[0] = 2;
       const draws = malloc(8 * samples * n);
-      assert.equal(M._stanli_sample_walnuts_stats_init(
-          model, seed, chainId, warmup, samples, 0, 2, 0, draws, 0, 0, 0, err,
-          4096), 0, M.UTF8ToString(err));
+      assert.equal(M._stanli_sample_walnuts(
+          model, wOpts, draws, 0, 0, 0, err, 4096), 0, M.UTF8ToString(err));
       for (let s = 0; s < samples; ++s)
         assert.equal(M._stanli_constrain(model, draws + 8 * s * n,
                                          rows + 8 * s * width), 0);

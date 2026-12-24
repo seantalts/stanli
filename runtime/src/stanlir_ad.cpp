@@ -85,9 +85,6 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
   s.backward = k->backward;
   s.primal_reads = k->primal_reads;
   s.adj_overwrite = k->adj_overwrite;
-  if (s.primal_reads == nullptr &&
-      has_op_trait(opcode, op_trait::kBackwardValueFree))
-    s.primal_read_mask = 0;
   s.idata = std::move(idata);
   s.udata = std::move(udata);
   for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
@@ -1118,7 +1115,9 @@ class ReverseAd {
   void mark_reads(OpId oi);
   bool immutable_table(ValueId x) const;
   bool remat_op(OpId oi) const;
+  bool remat_alu_op(OpId oi) const;
   bool plan_remat();
+  void plan_remat_alu();
   bool has_reverse(OpId oi) const;
   void plan_fused_loops();
   // Whether a loop's forward may add to the cell of v, an active value
@@ -2383,12 +2382,21 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::Unary:
     case OpKind::Binary:
     case OpKind::Ternary:
-    case OpKind::Reduce:
-      for (int k = 0; k < op.n_in; ++k)
-        if (reads(op, k == 0 ? kReadsA : k == 1 ? kReadsB : kReadsC))
-          need(m_.in(op, k));
+    case OpKind::Reduce: {
+      const bool mul_like =
+          (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul) ||
+          (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma);
+      if (mul_like) {
+        if (active(m_, m_.in(op, 1))) need(m_.in(op, 0));
+        if (active(m_, m_.in(op, 0))) need(m_.in(op, 1));
+      } else {
+        for (int k = 0; k < op.n_in; ++k)
+          if (reads(op, k == 0 ? kReadsA : k == 1 ? kReadsB : kReadsC))
+            need(m_.in(op, k));
+      }
       if (reads(op, kReadsY)) need(m_.out(op));
       break;
+    }
     case OpKind::Select:
       need(m_.in(op, 0));
       break;
@@ -2587,6 +2595,131 @@ bool ReverseAd::plan_remat() {
     }
   }
   return any;
+}
+
+// Pure, non-throwing ALU op eligible for cost-bounded tape rematerialization
+// when all closure operands are already saved, rematerialized, or outer.
+bool ReverseAd::remat_alu_op(OpId oi) const {
+  const Op op = m_.op(oi);
+  if (op.n_out != 1 || op.n_regions != 0 || (op.flags & (kEffect | kMayThrow)))
+    return false;
+  switch (op.kind) {
+    case OpKind::Const:
+      return true;
+    case OpKind::Unary:
+      switch ((UnaryOp)op.sub) {
+        case UnaryOp::Neg:
+        case UnaryOp::Fabs:
+        case UnaryOp::Square:
+        case UnaryOp::Not:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Binary:
+      switch ((BinaryOp)op.sub) {
+        case BinaryOp::Add:
+        case BinaryOp::Sub:
+        case BinaryOp::Mul:
+        case BinaryOp::IAdd:
+        case BinaryOp::ISub:
+        case BinaryOp::IMul:
+        case BinaryOp::Fmax:
+        case BinaryOp::Fmin:
+          return true;
+        default:
+          return false;
+      }
+    case OpKind::Ternary:
+      return (TernaryOp)op.sub == TernaryOp::Fma;
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+      return true;
+    case OpKind::Cast:
+      return (CastOp)op.sub == CastOp::ToF64 || (CastOp)op.sub == CastOp::ToI1;
+    default:
+      return false;
+  }
+}
+
+// Recomputes needed values inside tape-repeated regions via a small closure
+// (<= 4 pure ALU ops, each output <= saved word count) whose leaves are
+// already saved, already rematerialized, or defined outside every repeated
+// loop. Never adds a new TapePushF64 word. Runs after plan_remat()/save_old_
+// so needed_ is maximal, and applies identically to joint FwdBwd, split
+// Fwd/Bwd, and While-bearing regions.
+void ReverseAd::plan_remat_alu() {
+  constexpr size_t kMaxRematClosure = 4;
+  // Also skip if a needed value is overwritten in place (save_old_ owns it).
+  auto is_overwritten = [&](ValueId v) {
+    return v.v < overwriter_.size() && overwriter_[v.v].valid();
+  };
+  // Values rematerialized by this pass (distinct from plan_remat() leaves so
+  // chained closures count their full expanded ALU cost against
+  // kMaxRematClosure instead of treating prior ALU remats as 0-cost leaves).
+  std::vector<uint8_t> alu_remat(m_.types.size(), 0);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (OpId oi : info_.ops) {
+      const Op op = m_.op(oi);
+      if (op.n_out != 1) continue;
+      const ValueId y = m_.out(op);
+      const RegionId r = info_.op_region[oi.v];
+      if (!needed_[y.v] || remat_[y.v] || !tape_repeated_[r.v] ||
+          is_overwritten(y) || !remat_alu_op(oi))
+        continue;
+      const int64_t saved_words = m_.type(y).size();
+      if (saved_words <= 0) continue;
+
+      std::vector<OpId> closure;
+      std::vector<ValueId> outer_leaves;
+      std::unordered_set<uint32_t> visited;
+      std::function<bool(ValueId, bool)> collect = [&](ValueId v,
+                                                       bool is_root) -> bool {
+        if (visited.count(v.v)) return true;
+        if (!is_root) {
+          if (remat_[v.v] && !alu_remat[v.v]) return true;
+          const RegionId dr = info_.def_region[v.v];
+          if (!dr.valid() || !tape_repeated_[dr.v]) {
+            if (is_overwritten(v)) return false;
+            outer_leaves.push_back(v);
+            return true;
+          }
+          if (needed_[v.v] && !remat_[v.v] && !is_overwritten(v)) return true;
+        }
+        if (is_overwritten(v)) return false;
+        const OpId doi = info_.def_op[v.v];
+        if (!doi.valid() || info_.def_region[v.v] != r) return false;
+        if (closure.size() >= kMaxRematClosure) return false;
+        const Op dop = m_.op(doi);
+        if (!remat_alu_op(doi) && !remat_op(doi)) return false;
+        if (m_.type(v).size() > saved_words) return false;
+        for (int k = 0; k < dop.n_in; ++k) {
+          const ValueId inp = m_.in(dop, k);
+          if (is_overwritten(inp)) return false;
+          if (!collect(inp, false)) return false;
+        }
+        if (closure.size() >= kMaxRematClosure) return false;
+        visited.insert(v.v);
+        closure.push_back(doi);
+        return true;
+      };
+
+      if (!collect(y, true) || closure.empty()) continue;
+      for (ValueId leaf : outer_leaves) needed_[leaf.v] = 1;
+      for (OpId coi : closure) {
+        const ValueId cy = m_.out(m_.op(coi));
+        remat_[cy.v] = 1;
+        needed_[cy.v] = 1;
+        alu_remat[cy.v] = 1;
+      }
+      changed = true;
+    }
+  }
 }
 
 // Whether control op `oi` takes part in the reverse sweep for a reason that
@@ -2806,6 +2939,7 @@ void ReverseAd::plan_saves() {
       changed = true;
     }
   }
+  plan_remat_alu();
   saves_.assign(m_.regions.size(), {});
   for (RegionId r : info_.regions) {
     if (!tape_repeated_[r.v]) continue;
@@ -3975,10 +4109,14 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       uint32_t active = (!inplace_lhs && act(in(0)) && !va(in(0)) ? 1u : 0u) |
                         (act(in(1)) && !va(in(1)) ? 2u : 0u);
       if (active == 0) return;
+      const BinaryOp bop = (BinaryOp)op.sub;
+      const bool mul = bop == BinaryOp::Mul;
+      const bool need_a = reads(op, kReadsA) && (!mul || (active & 2u) != 0);
+      const bool need_b = reads(op, kReadsB) && (!mul || (active & 1u) != 0);
       const std::vector<ValueId> ins{in(0),
                                      in(1),
-                                     val(in(0), reads(op, kReadsA)),
-                                     val(in(1), reads(op, kReadsB)),
+                                     val(in(0), need_a),
+                                     val(in(1), need_b),
                                      val(y, reads(op, kReadsY)),
                                      seed};
       // The rules that run through binary_pullback (log_sum_exp,
@@ -3986,7 +4124,6 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       // cells before writing either) would drop the first partial when both
       // operands are one value. Each side then gets its own rule, a's first,
       // as Stan Math's chain() adds a's partial and then b's to one adjoint.
-      const BinaryOp bop = (BinaryOp)op.sub;
       if (active == 3u && in(0) == in(1) &&
           (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
            bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
@@ -4018,11 +4155,13 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
       const uint32_t active =
           (cell(0) ? 1u : 0u) | (cell(1) ? 2u : 0u) | (cell(2) ? 4u : 0u);
       if (active == 0) return;
+      const bool need_a = reads(op, kReadsA) && (!fma || (active & 2u) != 0);
+      const bool need_b = reads(op, kReadsB) && (!fma || (active & 1u) != 0);
       const std::vector<ValueId> ins{in(0),
                                      in(1),
                                      in(2),
-                                     val(in(0), reads(op, kReadsA)),
-                                     val(in(1), reads(op, kReadsB)),
+                                     val(in(0), need_a),
+                                     val(in(1), need_b),
                                      val(in(2), reads(op, kReadsC)),
                                      val(y, reads(op, kReadsY)),
                                      seed};
@@ -5565,6 +5704,28 @@ AdResult ReverseAd::run() {
   for (OpId oi : m_.region(src.body).ops) plan_rev(oi);
 
   // Joint FwdBwd: one function containing both forward and reverse sweeps.
+  auto mark_chunk_reduce = [&](uint32_t ad_fn, uint32_t bwd_fn) {
+    for (const auto& [src_oi, ad_oi] : for_pairs_) {
+      const Op sop = m_.op(src_oi);
+      const Op aop = m_.op(ad_oi);
+      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
+          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
+          sop.n_out == 0 && (aop.law & kForBlock) &&
+          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
+          block_simd_eligible(m_, m_.functions[ad_fn], aop.first_region)) {
+        m_.or_op_law(src_oi, kForChunkReduce);
+        m_.or_op_law(ad_oi, kForChunkReduce);
+      }
+    }
+    for (OpId oi : bwd_chunk_candidates_) {
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock) &&
+          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+          block_simd_eligible(m_, m_.functions[bwd_fn], op.first_region))
+        m_.or_op_law(oi, kForChunkReduce);
+    }
+  };
   AdResult res;
   if (opt_.joint) {
     if (opt_.multi_sweep)
@@ -5600,30 +5761,7 @@ AdResult ReverseAd::run() {
     optimize_seq_insert_lse(m_, fn_idx_);
     optimize_seq_insert_lse(m_, res.fwdbwd_fn);
     layout_values(m_);
-    for (const auto& [src_oi, ad_oi] : for_pairs_) {
-      const Op sop = m_.op(src_oi);
-      const Op aop = m_.op(ad_oi);
-      if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-          (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-          sop.n_out == 0 && (aop.law & kForBlock) &&
-          !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-          block_simd_eligible(m_, m_.functions[res.fwdbwd_fn],
-                              aop.first_region)) {
-        m_.or_op_law(src_oi, kForChunkReduce);
-        m_.or_op_law(ad_oi, kForChunkReduce);
-      }
-    }
-    auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
-      for (OpId oi : cands) {
-        const Op op = m_.op(oi);
-        if (op.kind == OpKind::For && (op.law & kForBlock) &&
-            !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-            block_simd_eligible(m_, m_.functions[fn], op.first_region))
-          m_.or_op_law(oi, kForChunkReduce);
-      }
-    };
-    mark_one(res.fwdbwd_fn, bwd_chunk_candidates_);
+    mark_chunk_reduce(res.fwdbwd_fn, res.fwdbwd_fn);
     return res;
   }
 
@@ -5670,29 +5808,7 @@ AdResult ReverseAd::run() {
     fwd_fn.comp_cell = bwd.comp_cell;
   }
   layout_values(m_);
-  for (const auto& [src_oi, ad_oi] : for_pairs_) {
-    const Op sop = m_.op(src_oi);
-    const Op aop = m_.op(ad_oi);
-    if (sop.kind == OpKind::For && aop.kind == OpKind::For &&
-        (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
-        sop.n_out == 0 && (aop.law & kForBlock) &&
-        !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-        block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-        block_simd_eligible(m_, m_.functions[res.fwd_fn], aop.first_region)) {
-      m_.or_op_law(src_oi, kForChunkReduce);
-      m_.or_op_law(ad_oi, kForChunkReduce);
-    }
-  }
-  auto mark_one = [&](uint32_t fn, const std::vector<OpId>& cands) {
-    for (OpId oi : cands) {
-      const Op op = m_.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForBlock) &&
-          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn], op.first_region))
-        m_.or_op_law(oi, kForChunkReduce);
-    }
-  };
-  mark_one(res.bwd_fn, bwd_chunk_candidates_);
+  mark_chunk_reduce(res.fwd_fn, res.bwd_fn);
   return res;
 }
 

@@ -108,7 +108,23 @@ void add_bwd_vector(KernelCtx& ctx) {
     } else if (ow) {
       dx_a(ctx, k) = dout_a(ctx);
     } else {
-      dx_a(ctx, k) += dout_a(ctx);
+      double* dst = ctx.in_adj[k].data;
+      const double* src = ctx.out_adj_vec.data;
+      const int64_t len = ctx.out.len;
+      if (len > 32 && (dst + len <= src || src + len <= dst)) {
+        dx_a(ctx, k) += dout_a(ctx);
+      } else {
+        int64_t i = 0;
+        for (; i + 3 < len; i += 4) {
+          const double s0 = src[i], s1 = src[i + 1], s2 = src[i + 2],
+                       s3 = src[i + 3];
+          dst[i] += s0;
+          dst[i + 1] += s1;
+          dst[i + 2] += s2;
+          dst[i + 3] += s3;
+        }
+        for (; i < len; ++i) dst[i] += src[i];
+      }
     }
   }
 }
@@ -1062,8 +1078,9 @@ STANLI_ALIGN_FUNCTION_64 double dot_value(const double* __restrict a,
                                           const double* __restrict b, int64_t n,
                                           uint32_t variant) noexcept {
   if (n >= jit_tier1::kMinDotN) {
-    if (const auto* k = jit_tier1::dispatch()) {
-      return call_jit(k->dot_value, a, b, n);
+    if (const auto fp = jit_tier1::dispatch_op<jit_tier1::DotValueFn>(
+            jit_tier1::Op::dot_value)) {
+      return call_jit(fp, a, b, n);
     }
   }
   if (variant == kDotEigen)

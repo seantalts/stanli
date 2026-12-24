@@ -67,6 +67,8 @@ class ModelPipeline {
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
       sparse_data_products();
+      if (pass_lower_elementwise_kernels(m_, fn_) > 0)
+        stage("lower_elementwise_kernels");
       return;
     }
     scalar_and_loop();
@@ -74,6 +76,8 @@ class ModelPipeline {
     small_matrix();
     sroa();
     loop_cleanup(n_inlined);
+    if (pass_lower_elementwise_kernels(m_, fn_) > 0)
+      stage("lower_elementwise_kernels");
     if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
   }
 
@@ -109,8 +113,16 @@ class ModelPipeline {
                .target_fold_rewrites > 0;
   }
 
+  void prove_no_throw_pass() {
+    pass_detail::AnalysisCache C(m_, fn_);
+    pass_detail::prove_no_throw(m_, fn_, C, nullptr);
+  }
+
   // 2. Prep-Data.
   void prep_data() {
+    // Prove domain safety (e.g. OP_LCHOOSE / BinaryOp::Lbeta under dominating
+    // guards) before hoist_and_spec removes passing data-only checks.
+    prove_no_throw_pass();
     pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
                                               &prep_budget_);
     stage("loop_data_tables");
@@ -179,6 +191,9 @@ class ModelPipeline {
     const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
     stage("inline_stdlib_densities");
     if (n_inlined == 0) return 0;
+    // Run prove_no_throw before hoist_and_spec drops passing data-only checks
+    // so dominating check_* guards clear kMayThrow on OP_LCHOOSE/Lbeta.
+    prove_no_throw_pass();
     if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
     pass_const_fold_and_licm(m_, fn_, opt_);
     // The inlined loops select on conditions that LICM has just moved out
@@ -204,13 +219,6 @@ class ModelPipeline {
       pass_dce_and_cleanup(m_, fn_);
       stage("cse_post_partition");
     }
-    // A density's argument check and its support test loop over the same
-    // trips and compute the same values: one loop computes them once.
-    if (pass_merge_check_loops(m_, fn_) > 0) {
-      if (opt_.cse) pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
-      stage("merge_check_loops");
-    }
     return n_inlined;
   }
 
@@ -231,18 +239,9 @@ class ModelPipeline {
 
   // 5. Loop cleanup.
   void loop_cleanup(int n_inlined) {
-    const int n_prod_fused = pass_detail_fuse_producer_loops(m_, fn_, opt_);
-    if (n_prod_fused > 0) stage("fuse_producer_loops");
-    const int n_fused = pass_fuse_elementwise_into_loops(m_, fn_, opt_);
-    if (n_fused > 0) {
-      stage("fuse_elementwise_into_loops");
-      if (opt_.const_fold || opt_.licm) pass_const_fold_and_licm(m_, fn_, opt_);
-      if (opt_.cse) pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
-      stage("cleanup_post_fuse_elementwise");
-    }
-    if ((n_inlined > 0 || n_fused > 0 || n_prod_fused > 0) &&
-        fold_loop_target_terms()) {
+    const int n_fused = pass_fuse_loops(m_, fn_, opt_, kFuseAll);
+    if (n_fused > 0) stage("fuse_elementwise_into_loops");
+    if ((n_inlined > 0 || n_fused > 0) && fold_loop_target_terms()) {
       stage("fold_loop_target_terms_post_stdlib");
       pass_dce_and_cleanup(m_, fn_);
     }

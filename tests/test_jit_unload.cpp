@@ -84,7 +84,7 @@ void set_env_var(const char* name, const char* val) {
 #endif
 
 struct Api {
-  decltype(&stanli_model_new_from_stan_with_opts) model_new = nullptr;
+  decltype(&stanli_model_new_from_stan) model_new = nullptr;
   decltype(&stanli_grad) grad = nullptr;
   decltype(&stanli_model_free) model_free = nullptr;
 };
@@ -126,7 +126,7 @@ bool one_round(const char* path, bool free_model, int pre_unload_ms,
   }
   Api api;
   api.model_new = reinterpret_cast<decltype(api.model_new)>(
-      lib_symbol(lib, "stanli_model_new_from_stan_with_opts"));
+      lib_symbol(lib, "stanli_model_new_from_stan"));
   api.grad =
       reinterpret_cast<decltype(api.grad)>(lib_symbol(lib, "stanli_grad"));
   api.model_free = reinterpret_cast<decltype(api.model_free)>(
@@ -137,14 +137,15 @@ bool one_round(const char* path, bool free_model, int pre_unload_ms,
   }
   char err[4096] = {0};
   const std::string code = model_code();
-  stanli_model* m = api.model_new(code.c_str(), "{}", nullptr, err, sizeof err);
+  stanli_model* m =
+      api.model_new(code.c_str(), nullptr, "{}", nullptr, err, sizeof err);
   if (!m) {
     std::printf("FAIL model: %s\n", err);
     return false;
   }
   const double q = 0.5;
   double lp = 0, g = 0;
-  if (api.grad(m, &q, &lp, &g) != 0) {
+  if (api.grad(m, &q, 1, &lp, &g, err, sizeof err) != 0) {
     std::printf("FAIL gradient\n");
     return false;
   }
@@ -153,7 +154,7 @@ bool one_round(const char* path, bool free_model, int pre_unload_ms,
     std::this_thread::sleep_for(std::chrono::milliseconds(pre_unload_ms));
   for (int i = 0; i < extra_grads; ++i) {
     const double qi = q + 0.01 * (double)(i + 1);
-    if (api.grad(m, &qi, &lp, &g) != 0) {
+    if (api.grad(m, &qi, 1, &lp, &g, err, sizeof err) != 0) {
       std::printf("FAIL post-compile gradient\n");
       return false;
     }

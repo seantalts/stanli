@@ -2527,10 +2527,15 @@ void test_loop_align() {
           nops = p[j] == 0x1F && p[j + 1] == 0x20 && p[j + 2] == 0x03 &&
                  p[j + 3] == 0xD5;
       } else {
-        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix.
+        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix; 66 90
+        // is the 2-byte NOP.
         for (size_t j = i; nops && j < i + pad;) {
           if (p[j] == 0x90) {
             ++j;
+            continue;
+          }
+          if (j + 1 < i + pad && p[j] == 0x66 && p[j + 1] == 0x90) {
+            j += 2;
             continue;
           }
           const size_t q = p[j] == 0x66 ? j + 1 : j;
@@ -4181,6 +4186,261 @@ void test_loop_licm() {
   }
 }
 
+// Opt::loop_licm synthesizes a preheader lazily only when hoisting or scalar
+// promotion emits code into it:
+//   - 1 outside BrCond edge (split_edge): hoists Vsplat/load & promotes out[0]
+//   - 2 distinct outside entry edges: shared preheader with matching params
+//   - BrCond whose both arms target the header with distinct args
+//   - BrCond-guarded loop with nothing invariant/promotable: 0 blocks added
+//   - Nested loop with BrCond-guarded inner header
+void test_licm_lazy_preheader() {
+  const MemTag kRo{kIn, true, true}, kRw{kOutF, false, true};
+  const int W = 2;
+  Target native_target = Target::host();
+  if (native_target.lanes != W && native_target.isa == Isa::X64)
+    native_target = Target::x64_sse41(native_target.abi);
+  const auto check_run = [native_target](
+                             const std::string& name, const Function& fn,
+                             const std::vector<double>& in_v, int64_t n,
+                             int64_t flag, double want_ret, double want_out0) {
+    {
+      WasmModule wm;
+      std::string werr;
+      expect(compile_wasm({{&fn, "f"}}, WasmOptions(), wm, &werr),
+             name + ": compile_wasm: " + werr);
+    }
+    if (!install_supported() || native_target.lanes != W ||
+        !host_can_run(native_target))
+      return;
+    for (int opt_pass = 0; opt_pass < 2; ++opt_pass) {
+      Function cur = fn;
+      if (opt_pass) optimize(cur);
+      Code code;
+      std::string err;
+      if (!compile(cur, native_target, code, &err)) {
+        expect(false, name + ": compile: " + err);
+        return;
+      }
+      ExecMem m;
+      if (!install(code, m, &err)) {
+        expect(false, name + ": install: " + err);
+        return;
+      }
+      std::vector<double> out(4, 1.5);
+      using F = double (*)(int64_t, int64_t, const void*, void*);
+      const double got = entry_as<F>(m)(n, flag, in_v.data(), out.data());
+      ++g_runs;
+      expect(got == want_ret && out[0] == want_out0,
+             name + (opt_pass ? " (pre-opt)" : "") + ": got=" +
+                 std::to_string(got) + " out[0]=" + std::to_string(out[0]) +
+                 " want=(" + std::to_string(want_ret) + ", " +
+                 std::to_string(want_out0) + ")");
+    }
+  };
+
+  // Case 1: single outside BrCond edge (also hosts Vsplat + readonly load +
+  // promoted RMW word out[0]).
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block h = b.block({Type::I64, Type::F64}),
+                  done = b.block({Type::F64});
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), h, {b.ci64(0), b.cf64(0.0)},
+                done, {b.cf64(0.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.extract(sv, 0));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, upd}, done, {upd});
+      b.set_block(done);
+      b.ret(b.param(done, 0));
+      (void)flag;
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (1 BrCond): verify: " + err);
+    // 1 synthesized preheader (entry->h) + 1 split exit edge (h->done).
+    expect(opt.blocks.size() == nb_before + 2,
+           "licm lazy (1 BrCond): expected preheader + split exit");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0,
+           "licm lazy (1 BrCond): Vsplat hoisted out of loop");
+    expect(count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (1 BrCond): load/store promoted out of header");
+    const std::string d = dump(opt);
+    expect(d.find("Vsplat") != std::string::npos, "licm lazy (1 BrCond) dump");
+    check_run("licm lazy (1 BrCond, n=4)", fn, {2.5, 0.0}, 4, 0, 1.5 + 10.0,
+              1.5 + 10.0);
+    check_run("licm lazy (1 BrCond, n=0)", fn, {2.5, 0.0}, 0, 0, 0.0, 1.5);
+  }
+
+  // Case 2: two distinct outside entry edges to h with different params.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block e1 = b.block(), e2 = b.block(),
+                  h = b.block({Type::I64, Type::F64}), done = b.block();
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Ne, flag, b.ci64(0)), e1, {}, e2, {});
+      b.set_block(e1);
+      b.br(h, {b.ci64(0), b.cf64(1.0)});
+      b.set_block(e2);
+      b.br(h, {b.ci64(1), b.cf64(2.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.add(acc, b.extract(sv, 0)));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, acc}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (2 entries): verify: " + err);
+    expect(opt.blocks.size() == nb_before + 1,
+           "licm lazy (2 entries): expected 1 shared preheader");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0 &&
+               count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (2 entries): Vsplat & RMW moved out of header");
+    check_run("licm lazy (2 entries, flag=1)", fn, {3.0, 0.0}, 3, 1,
+              1.5 + 3.0 * (1.0 + 3.0), 1.5 + 3.0 * (1.0 + 3.0));
+    check_run("licm lazy (2 entries, flag=0)", fn, {3.0, 0.0}, 3, 0,
+              1.5 + 2.0 * (2.0 + 3.0), 1.5 + 2.0 * (2.0 + 3.0));
+  }
+
+  // Case 3: BrCond whose BOTH arms target header h with distinct args.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t h_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block h = b.block({Type::I64, Type::F64}), done = b.block();
+      h_id = h.id;
+      b.br_cond(b.cmp(Cond::Ne, flag, b.ci64(0)), h, {b.ci64(0), b.cf64(1.0)},
+                h, {b.ci64(1), b.cf64(4.0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.add(acc, b.extract(sv, 0)));
+      b.store(upd, outp, 0, kRw);
+      Value next_i = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, next_i, n), h, {next_i, acc}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (both arms): verify: " + err);
+    expect(opt.blocks.size() == nb_before + 1,
+           "licm lazy (both arms): expected 1 shared preheader");
+    expect(count_op(opt, Op::Vsplat, {h_id}) == 0 &&
+               count_op(opt, Op::Load, {h_id}) == 0 &&
+               count_op(opt, Op::Store, {h_id}) == 0,
+           "licm lazy (both arms): Vsplat & RMW moved out of header");
+    check_run("licm lazy (both arms, flag=1)", fn, {2.0, 0.0}, 3, 1,
+              1.5 + 3.0 * (1.0 + 2.0), 1.5 + 3.0 * (1.0 + 2.0));
+    check_run("licm lazy (both arms, flag=0)", fn, {2.0, 0.0}, 3, 0,
+              1.5 + 2.0 * (4.0 + 2.0), 1.5 + 2.0 * (4.0 + 2.0));
+  }
+
+  // Case 4: nothing to hoist or promote -> 0 preheader blocks created.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0);
+      const Block h = b.block({Type::I64, Type::I64}), done = b.block();
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), h, {b.ci64(0), b.ci64(0)}, done,
+                {});
+      b.set_block(h);
+      Value i = b.param(h, 0), s = b.param(h, 1);
+      Value i2 = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, i2, n), h, {i2, b.add(s, i2)}, done, {});
+      b.set_block(done);
+      b.ret(b.i64_to_f64(n));
+    }
+    const size_t nb_before = fn.blocks.size();
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (no move): verify: " + err);
+    expect(opt.blocks.size() == nb_before,
+           "licm lazy (no move): expected 0 new blocks, got " +
+               std::to_string(opt.blocks.size() - nb_before));
+  }
+
+  // Case 5: nested loop whose inner header is entered via BrCond.
+  {
+    Function fn;
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64, Type::I64}};
+    uint32_t inner_id = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), flag = b.arg(1), inp = b.arg(2), outp = b.arg(3);
+      const Block outer = b.block({Type::I64}), inner = b.block({Type::I64}),
+                  latch = b.block(), done = b.block();
+      inner_id = inner.id;
+      b.br(outer, {b.ci64(0)});
+      b.set_block(outer);
+      Value i = b.param(outer, 0);
+      b.br_cond(b.cmp(Cond::Gt, n, b.ci64(0)), inner, {b.ci64(0)}, latch, {});
+      b.set_block(inner);
+      Value j = b.param(inner, 0);
+      Value s = b.load(Type::F64, inp, 0, kRo);
+      Value sv = b.splat(s);
+      Value old = b.load(Type::F64, outp, 0, kRw);
+      Value upd = b.add(old, b.extract(sv, 0));
+      b.store(upd, outp, 0, kRw);
+      Value j2 = b.add(j, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, j2, n), inner, {j2}, latch, {});
+      b.set_block(latch);
+      Value i2 = b.add(i, b.ci64(1));
+      b.br_cond(b.cmp(Cond::Lt, i2, flag), outer, {i2}, done, {});
+      b.set_block(done);
+      b.ret(b.load(Type::F64, outp, 0, kRw));
+    }
+    Function opt = fn;
+    optimize(opt);
+    std::string err;
+    expect(verify(opt, &err), "licm lazy (nested): verify: " + err);
+    expect(count_op(opt, Op::Vsplat, {inner_id}) == 0 &&
+               count_op(opt, Op::Load, {inner_id}) == 0 &&
+               count_op(opt, Op::Store, {inner_id}) == 0,
+           "licm lazy (nested): inner Vsplat & RMW moved out");
+    check_run("licm lazy (nested 3x2)", fn, {2.0, 0.0}, 2, 3, 1.5 + 12.0,
+              1.5 + 12.0);
+  }
+}
+
 // OptOptions' fields from before promote_budget keep their positions, so
 // that positional initializers written for them mean the same.
 static_assert(offsetof(OptOptions, hoist) < offsetof(OptOptions, promote) &&
@@ -4779,6 +5039,301 @@ void test_vmovemask() {
   }
 }
 
+void test_addr_fold_clears_movable() {
+  const MemTag kRo{1, /*readonly=*/true, /*movable=*/true};
+  const int W = Target::host().lanes;
+  for (int kind = 0; kind < 2; ++kind) {
+    const std::string what =
+        std::string("addr fold clears movable ") + (kind ? "indexed" : "const");
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64}};
+    Function fn;
+    uint32_t pre = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), p = b.arg(1), k = b.arg(2);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block();
+      pre = b.current().id;
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value q = kind == 0 ? b.add(p, b.ci64(8)) : b.add(p, b.shl(k, b.ci64(3)));
+      Value v = b.add(b.load(Type::F64, q, 0, kRo), b.i64_to_f64(q));
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+      b.set_block(done);
+      b.ret(acc);
+    }
+    Function once = fn;
+    optimize(once);
+    std::string err;
+    expect(verify(once, &err), what + ": verifies: " + err);
+    expect(count_op(once, Op::Load, {pre}) == 0,
+           what + ": load must not hoist into preheader");
+    bool any_movable = false;
+    for (const BlockData& bd : once.blocks)
+      for (uint32_t id : bd.insts)
+        if (once.insts[id].op == Op::Load &&
+            (once.insts[id].aux2 & kMemMovable))
+          any_movable = true;
+    expect(!any_movable, what + ": folded load must drop kMemMovable");
+    // Run a second optimize() and verify it still does not hoist.
+    Function twice = once;
+    optimize(twice);
+    expect(count_op(twice, Op::Load, {pre}) == 0,
+           what + ": load must not hoist on second optimize()");
+    if (install_supported() && host_can_run(Target::host())) {
+      Code code;
+      CompileOptions co;
+      co.verify_each = true;
+      expect(compile(fn, Target::host(), code, &err, co),
+             what + ": compile: " + err);
+      ExecMem m;
+      if (install(code, m, &err)) {
+        using F = double (*)(int64_t, int64_t, int64_t);
+        const double got = entry_as<F>(m)(0, 0, 1);
+        ++g_runs;
+        expect(got == 0.0, what + ": expected 0.0 for zero-trip null ptr");
+      } else {
+        expect(false, what + ": install: " + err);
+      }
+    }
+  }
+}
+
+void test_verify_each_compile() {
+  const Target t = Target::x64_sse2(Target::host_abi());
+  Function fn;
+  {
+    Builder b(fn, t.lanes, {Type::F64, {Type::F64, Type::F64, Type::F64}});
+    Value x = b.arg(0), y = b.arg(1), z = b.arg(2);
+    Value f = b.fma(x, y, z, FmaKind::MulAdd);
+    b.ret(b.floor(f));
+  }
+  Code code;
+  std::string err;
+  CompileOptions co;
+  co.optimize = true;
+  co.verify_each = true;
+  expect(compile(fn, t, code, &err, co),
+         "verify_each compile (x64-sse2 legalize): " + err);
+}
+
+static double dummy_callee(double x) { return x + 1.0; }
+
+void test_verify_allocation() {
+  const Target t = Target::host();
+  if (t.isa == Isa::Wasm) return;
+  const RegInfo ri = reg_info(t);
+  Function fn;
+  uint32_t v_a = 0, v_b = 0, v_mul = 0, v_call = 0;
+  {
+    Builder b(fn, t.lanes, {Type::F64, {Type::F64, Type::F64}});
+    Value x = b.arg(0), y = b.arg(1);
+    Value m = b.mul(x, y);
+    Value s = b.add(x, y);
+    Sig csig{Type::F64, {Type::F64}};
+    Value c = b.call((const void*)&dummy_callee, csig, {m});
+    v_a = m.id;
+    v_b = s.id;
+    v_mul = m.id;
+    v_call = c.id;
+    b.ret(b.add(c, s));
+  }
+  Allocation good;
+  std::string err;
+  expect(allocate(fn, ri, 0, good, &err),
+         "verify_alloc baseline allocate: " + err);
+  expect(verify_allocation(fn, ri, 0, good, &err),
+         "verify_alloc baseline check: " + err);
+
+  // 1) Missing block in layout order (use a 2-block fn).
+  {
+    Function f2;
+    {
+      Builder b(f2, t.lanes, {Type::I64, {Type::I64}});
+      Block done = b.block({Type::I64});
+      b.br(done, {b.arg(0)});
+      b.set_block(done);
+      b.ret(b.param(done, 0));
+    }
+    Allocation al;
+    expect(allocate(f2, ri, 0, al, &err), "verify_alloc 2-block allocate");
+    al.order.pop_back();
+    expect(!verify_allocation(f2, ri, 0, al, &err),
+           "verify_alloc must reject missing block");
+  }
+
+  // 2) Register conflict between simultaneously live values (v_a and v_b).
+  if (good.loc[v_a].kind == Loc::Reg && good.loc[v_b].kind == Loc::Reg) {
+    Allocation bad = good;
+    bad.loc[v_b] = bad.loc[v_a];
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject live register conflict");
+  }
+
+  // 3) Spill slot overlap between simultaneously live values (v_a and v_b).
+  {
+    Allocation bad = good;
+    bad.frame_bytes = std::max(bad.frame_bytes, 64);
+    bad.loc[v_a] = Loc::sp(0);
+    bad.save_slot[v_a] = -1;
+    bad.loc[v_b] = Loc::sp(0);
+    bad.save_slot[v_b] = -1;
+    bad.call_saves[v_call].clear();
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject overlapping spill slots");
+  }
+
+  // 4) Caller-saved live across call without call_saves.
+  {
+    int caller_saved_fp = -1;
+    for (int i = 0; i < ri.norder[1]; ++i) {
+      const int r = ri.order[1][i];
+      if (!((ri.callee_saved[1] >> r) & 1u) ||
+          ri.callee_saved_bytes[1] < value_bytes(Type::F64, ri)) {
+        caller_saved_fp = r;
+        break;
+      }
+    }
+    if (caller_saved_fp >= 0) {
+      Allocation bad = good;
+      bad.loc[v_b] = Loc::r(caller_saved_fp);
+      bad.save_slot[v_b] = -1;
+      bad.call_saves[v_call].clear();
+      expect(!verify_allocation(fn, ri, 0, bad, &err),
+             "verify_alloc must reject unsaved caller-saved reg across call");
+    }
+  }
+
+  // 5) Non-rematerializable op marked Loc::Imm.
+  {
+    Allocation bad = good;
+    bad.loc[v_mul] = Loc::imm(v_mul);
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject non-remat Loc::Imm");
+  }
+
+  // 6) Loc::Imm referencing a different instruction.
+  {
+    Function f2;
+    uint32_t c1 = 0, c2 = 0;
+    {
+      Builder b(f2, t.lanes, {Type::F64, {}});
+      Value k1 = b.cf64(1.0);
+      Value k2 = b.cf64(2.0);
+      c1 = k1.id;
+      c2 = k2.id;
+      b.ret(k1);
+    }
+    Allocation al;
+    expect(allocate(f2, ri, 0, al, &err), "verify_alloc imm-ref allocate");
+    al.loc[c1] = Loc::imm(c2);
+    expect(!verify_allocation(f2, ri, 0, al, &err),
+           "verify_alloc must reject Loc::Imm referencing wrong instruction");
+  }
+
+  // 7) Invalid alloca_off (out-of-bounds, overlapping allocas, overlapping
+  //    spill slot).
+  {
+    Function fa;
+    uint32_t a1 = 0, a2 = 0, spv = 0;
+    {
+      Builder b(fa, t.lanes, {Type::I64, {Type::I64}});
+      Value p1 = b.alloca_(16, 16);
+      Value p2 = b.alloca_(16, 16);
+      Value s = b.add(b.arg(0), b.ci64(1));
+      b.store(s, p1, 0);
+      b.store(s, p2, 0);
+      a1 = p1.id;
+      a2 = p2.id;
+      spv = s.id;
+      b.ret(b.add(b.load(Type::I64, p1, 0), b.load(Type::I64, p2, 0)));
+    }
+    Allocation al;
+    expect(allocate(fa, ri, 0, al, &err), "verify_alloc alloca allocate");
+    expect(verify_allocation(fa, ri, 0, al, &err),
+           "verify_alloc alloca baseline: " + err);
+    {
+      Allocation bad = al;
+      bad.alloca_off[a1] = bad.frame_bytes + 64;
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject out-of-bounds alloca_off");
+    }
+    {
+      Allocation bad = al;
+      bad.alloca_off[a2] = bad.alloca_off[a1];
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject overlapping allocas");
+    }
+    {
+      Allocation bad = al;
+      bad.loc[spv] = Loc::sp(bad.alloca_off[a1]);
+      bad.save_slot[spv] = -1;
+      expect(!verify_allocation(fa, ri, 0, bad, &err),
+             "verify_alloc must reject spill slot overlapping alloca");
+    }
+  }
+}
+
+void test_interp_mem_tags() {
+  const int W = 2;
+  const Sig sig{Type::F64, {Type::I64, Type::I64}};
+  double in_buf[2] = {3.0, 4.0};
+  double out_buf[2] = {0.0, 0.0};
+  uint64_t args[2] = {(uint64_t)(uintptr_t)in_buf,
+                      (uint64_t)(uintptr_t)out_buf};
+  InterpOptions io;
+  io.check_mem_tags = true;
+  uint64_t ret = 0;
+  std::string err;
+
+  // Clean run: distinct alias classes + readonly load + writable store.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(0), 0, MemTag{1, true, true});
+    b.store(x, b.arg(1), 0, MemTag{2, false, true});
+    b.ret(x);
+    expect(interp(fn, W, args, &ret, &err, io), "mem tags clean: " + err);
+  }
+  // Conflicting alias classes on the same byte.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(0), 0, MemTag{1, false, false});
+    Value y = b.load(Type::F64, b.arg(0), 0, MemTag{2, false, false});
+    b.ret(b.add(x, y));
+    expect(!interp(fn, W, args, &ret, &err, io) &&
+               err.find("conflicting alias classes") != std::string::npos,
+           "mem tags alias conflict must fail, got: " + err);
+  }
+  // Store to a byte previously loaded as readonly.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(1), 0, MemTag{1, true, false});
+    b.store(x, b.arg(1), 0, MemTag{1, false, false});
+    b.ret(x);
+    expect(!interp(fn, W, args, &ret, &err, io) &&
+               err.find("store to readonly") != std::string::npos,
+           "mem tags write-to-readonly must fail, got: " + err);
+  }
+  // Readonly load of a byte previously written.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    b.store(b.cf64(1.0), b.arg(1), 0, MemTag{1, false, false});
+    Value x = b.load(Type::F64, b.arg(1), 0, MemTag{1, true, false});
+    b.ret(x);
+    expect(
+        !interp(fn, W, args, &ret, &err, io) &&
+            err.find("readonly load of previously stored") != std::string::npos,
+        "mem tags readonly-after-store must fail, got: " + err);
+  }
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -4822,6 +5377,7 @@ int main() {
   test_select_on_compare();
   test_select_on_any_compare();
   test_loop_licm();
+  test_licm_lazy_preheader();
   test_licm_address_in_loop();
   test_opt_options_order();
   test_wide_args();
@@ -4834,6 +5390,10 @@ int main() {
   test_x64_mem_encodings();
   test_narrow_memory();
   test_vmovemask();
+  test_addr_fold_clears_movable();
+  test_verify_each_compile();
+  test_verify_allocation();
+  test_interp_mem_tags();
   g_fail += wasm_report("veclift unit");
   g_fail += native_report("veclift unit", g_runs);
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);

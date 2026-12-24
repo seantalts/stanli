@@ -678,9 +678,12 @@ class FuzzGen {
         const Helper& h = helpers().back();
         const Value w = b_.add(out_, b_.ci64(d));
         push(b_.call(ms_ ? h.ms : h.sysv, h.sig, {w, x}));
-        if (r_.coin(60))
-          push(ld(Type::F64, r_.coin(70) ? out_ : out2_, r_.coin(70) ? d : 0,
-                  kOutF));
+        if (r_.coin(60)) {
+          const bool use_out = r_.coin(70);
+          const bool use_d = r_.coin(70);
+          push(ld(Type::F64, use_out ? out_ : out2_,
+                  use_d ? (use_out ? d : d - 8 * out2_off_) : 0, kOutF));
+        }
         return;
       }
       case 16:

@@ -16,86 +16,85 @@ as_stanfit(x, ..., plain = FALSE)
 \method{as_stanfit}{stanfit}(x, model, ..., plain = FALSE)
 }
 \arguments{
-\item{x}{A fitted object. A `stanli_fit` must contain the sampling metadata
-recorded by the current [sample_model()]. A `stanli_stanfit` is returned
-unchanged unless a replacement `model` is supplied. A plain `stanfit`,
-such as `rstan::sflist2stanfit()` returns from fits of the same model,
-needs a `model` and becomes a `stanli_stanfit` with it.}
+\item{x}{A fitted object. A \code{stanli_fit} must contain the sampling metadata
+recorded by the current \code{\link[=sample_model]{sample_model()}}. A \code{stanli_stanfit} is returned
+unchanged unless a replacement \code{model} is supplied. A plain \code{stanfit},
+such as \code{rstan::sflist2stanfit()} returns from fits of the same model,
+needs a \code{model} and becomes a \code{stanli_stanfit} with it.}
 
 \item{...}{Reserved for methods.}
 
-\item{plain}{`TRUE` returns an object whose class is exactly `stanfit`, with
-the stored draws and no stanli model. Every `rstan` function that only
-reads draws works on it, and code that checks `class(x) == "stanfit"` or
-`identical(class(x), "stanfit")` accepts it. `log_prob()` and the other
+\item{plain}{\code{TRUE} returns an object whose class is exactly \code{stanfit}, with
+the stored draws and no stanli model. Every \code{rstan} function that only
+reads draws works on it, and code that checks \code{class(x) == "stanfit"} or
+\code{identical(class(x), "stanfit")} accepts it. \code{log_prob()} and the other
 model methods do not. Attach a model again with
-`as_stanfit(plain_fit, model = model)`.}
+\code{as_stanfit(plain_fit, model = model)}.}
 
-\item{model}{A `stanli_model` made with the original code and data. Defaults
-to the model retained by a `stanli_fit`. Use `NULL` for a draws-only result.
+\item{model}{A \code{stanli_model} made with the original code and data. Defaults
+to the model retained by a \code{stanli_fit}. Use \code{NULL} for a draws-only result.
 A replacement must match the fit's output columns and parameter count.}
 
 \item{exclude}{Names of variables to leave out of the stored draws, as
-`pars` with `include = FALSE` does in `rstan::sampling()`. Every element
+\code{pars} with \code{include = FALSE} does in \code{rstan::sampling()}. Every element
 of a named container is dropped. The live model is unaffected.}
 }
 \value{
-An S4 object inheriting from `stanfit`, with samples, sampler
-  statistics, timings, and parameter dimensions. Initial values are empty:
-  the first saved draw is not the initial state. Each chain's
-  `adaptation_info` holds the step size and inverse metric after warmup,
-  as RStan prints them, and is empty without adaptation.
+An S4 object inheriting from \code{stanfit}, with samples, sampler
+statistics, timings, and parameter dimensions. Initial values are empty:
+the first saved draw is not the initial state. Each chain's
+\code{adaptation_info} holds the step size and inverse metric after warmup,
+as RStan prints them, and is empty without adaptation.
 
-  A fit from [variational_model()], [pathfinder_model()] or
-  [laplace_model()] becomes a one-chain fit without warmup or sampler
-  statistics, whose draws end with `lp__` and `lp_approx__`, and whose
-  `stan_args[[1]]$method` is `"variational"`, `"pathfinder"` or
-  `"laplace"`. This is the layout brms builds from CmdStan's output for
-  the same algorithms; unlike [rstan::vb()], no row of means precedes the
-  draws. A fixed-parameter fit keeps its chains and has `accept_stat__`
-  as its only sampler statistic.
+A fit from \code{\link[=variational_model]{variational_model()}}, \code{\link[=pathfinder_model]{pathfinder_model()}} or
+\code{\link[=laplace_model]{laplace_model()}} becomes a one-chain fit without warmup or sampler
+statistics, whose draws end with \code{lp__} and \code{lp_approx__}, and whose
+\code{stan_args[[1]]$method} is \code{"variational"}, \code{"pathfinder"} or
+\code{"laplace"}. This is the layout brms builds from CmdStan's output for
+the same algorithms; unlike \code{\link[rstan:vb]{rstan::vb()}}, no row of means precedes the
+draws. A fixed-parameter fit keeps its chains and has \code{accept_stat__}
+as its only sampler statistic.
 }
 \description{
-Build a `stanli_stanfit`, an S4 subclass of `rstan::stanfit`, directly from
+Build a \code{stanli_stanfit}, an S4 subclass of \code{rstan::stanfit}, directly from
 stored arrays. Requires optional rstan but never compiles a C++ model.
 }
 \details{
 Extraction, summaries, plots, and ordinary LOO inherit RStan's
-  methods. With a live model, `rstan::log_prob`, `grad_log_prob`,
-  `constrain_pars`, and `unconstrain_pars` call stanli directly.
-  `get_num_upars` uses retained metadata and also works without a live model.
-  LOO moment matching works with `cores = 1` and a live model.
+methods. With a live model, \code{rstan::log_prob}, \code{grad_log_prob},
+\code{constrain_pars}, and \code{unconstrain_pars} call stanli directly.
+\code{get_num_upars} uses retained metadata and also works without a live model.
+LOO moment matching works with \code{cores = 1} and a live model.
 
-  If using rethinking, load rstan before rethinking in a fresh R session.
-  Its placeholder `stanfit` class can otherwise conflict with RStan's class.
-  Native [as_cstanfit()] does not need this load order.
+If using rethinking, load rstan before rethinking in a fresh R session.
+Its placeholder \code{stanfit} class can otherwise conflict with RStan's class.
+Native \code{\link[=as_cstanfit]{as_cstanfit()}} does not need this load order.
 
-  Density calls support `adjust_transform = TRUE` (the default).
-  `adjust_transform = FALSE` is rejected because the
-  graph includes the parameter-transform Jacobian. Native RStan resampling
-  and operations requiring its C++ model instance remain unsupported.
-  `constrain_pars` includes transformed parameters and generated quantities;
-  RNG-based quantities advance the retained model's RNG stream.
+Density calls support both \code{adjust_transform = TRUE} (the default) and
+\code{adjust_transform = FALSE}. Native RStan resampling
+and operations requiring its C++ model instance remain unsupported.
+\code{constrain_pars} includes transformed parameters and generated quantities;
+RNG-based quantities advance the retained model's RNG stream.
 
-  `saveRDS()` preserves draws, but external pointers do not survive loading.
-  Recreate the model with the same code and data and call
-  `as_stanfit(saved_fit, model = model)` to restore model-dependent methods.
-  Serialized workers likewise cannot use live handles. No model recompiles
-  automatically on loading or conversion.
+\code{saveRDS()} preserves draws, but external pointers do not survive loading.
+Recreate the model with the same code and data and call
+\code{as_stanfit(saved_fit, model = model)} to restore model-dependent methods.
+Serialized workers likewise cannot use live handles. No model recompiles
+automatically on loading or conversion.
 
-  Per-chain permutations are fixed by the fit's `seed` and do not read or
-  change R's random stream, so permuted extraction gives the same draws in
-  every session. Stored draw order is unchanged. Empty variables cannot be
-  inferred from column names and are omitted, as in CSV import. Packages that
-  insist on exact class equality instead of checking inheritance may need
-  adaptation.
+Per-chain permutations are fixed by the fit's \code{seed} and do not read or
+change R's random stream, so permuted extraction gives the same draws in
+every session. Stored draw order is unchanged. Empty variables cannot be
+inferred from column names and are omitted, as in CSV import. Packages that
+insist on exact class equality instead of checking inheritance may need
+adaptation.
 
-  The converted model reports a model name to `brms`, so `brms` treats the
-  fit as holding a compiled model and does not recompile it with RStan.
-  RStan itself still cannot sample from it.
+The converted model reports a model name to \code{brms}, so \code{brms} treats the
+fit as holding a compiled model and does not recompile it with RStan.
+RStan itself still cannot sample from it.
 
-  Install rstan from a CRAN binary on supported macOS/Windows R versions to
-  avoid a toolchain. On Linux, provision a compatible binary installation.
+Install rstan from a CRAN binary on supported macOS/Windows R versions to
+avoid a toolchain. On Linux, provision a compatible binary installation.
 }
 \examples{
 \donttest{

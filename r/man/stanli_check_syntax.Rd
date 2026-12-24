@@ -9,12 +9,12 @@ stanli_check_syntax(code, include_paths = NULL)
 \arguments{
 \item{code}{Stan model source.}
 
-\item{include_paths}{Directories searched for `#include` files, as in
-[stanli_model()].}
+\item{include_paths}{Directories searched for \verb{#include} files, as in
+\code{\link[=stanli_model]{stanli_model()}}.}
 }
 \value{
-`TRUE`, invisibly. An invalid program is an error carrying the
-  compiler's message.
+\code{TRUE}, invisibly. An invalid program is an error carrying the
+compiler's message.
 }
 \description{
 Runs the Stan compiler front end on the code and nothing else: no data is

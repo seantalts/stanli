@@ -474,6 +474,220 @@ void test_matrix_exp() {
     expect_eq("scale_matrix_exp_multiply mixed-mag B adj[1]", rs.adj[2][1],
               tiny);
   }
+  // n > 16 (previously above the 2n <= 32 scratch cap): exercise the shared
+  // direct Pade pullback path for both ops against Stan Math and FD.
+  {
+    const int n = 20, cols = 3;
+    const auto a = random_vec(n * n, 311, 0.35);
+    const auto b = random_vec(n * cols, 317);
+    Call c{OP_MATRIX_EXP_MULTIPLY, {a, b}, {n, n, n, cols}, (int64_t)n * cols};
+    check_oracle(
+        "matrix_exp_multiply 20x3", c,
+        [&](std::vector<VarVec>& xs) {
+          std::vector<var> out;
+          append(out, stan::math::matrix_exp_multiply(as_mat(xs[0], n, n),
+                                                      as_mat(xs[1], n, cols)));
+          return out;
+        },
+        1e-11, 19, 1e-11);
+    check_fd("matrix_exp_multiply 20x3", c, {0, 1}, 1e-6);
+
+    Call sc{OP_SCALE_MATRIX_EXP_MULTIPLY,
+            {{0.7}, a, b},
+            {n, n, n, cols},
+            (int64_t)n * cols};
+    check_oracle(
+        "scale_matrix_exp_multiply 20x3", sc,
+        [&](std::vector<VarVec>& xs) {
+          std::vector<var> out;
+          append(out,
+                 stan::math::scale_matrix_exp_multiply(
+                     xs[0](0), as_mat(xs[1], n, n), as_mat(xs[2], n, cols)));
+          return out;
+        },
+        1e-11, 23, 1e-8);
+    check_fd("scale_matrix_exp_multiply 20x3", sc, {0, 1, 2}, 1e-6);
+  }
+  // 2x2 near-repeated and complex-eigenvalue branches through the shared
+  // closed-form matrix_exp_eval / matrix_exp_pullback. For near-repeated
+  // eigenvalues (delta = 2e-12), Stan Math's matrix_exp_2x2 tape cancels and
+  // loses ~4 digits, so verify against finite differences and the analytic
+  // e^2 * Y_adj * B^T limit (matching test_native_matrix_pullbacks).
+  {
+    const auto b = random_vec(6, 331);
+    {
+      const std::vector<double> a_nr = {2.0, 1e-12, 1e-12, 2.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_nr, b}, {2, 2, 2, 3}, 6};
+      check_fd("matrix_exp_multiply 2x2 near-repeated", c, {0, 1}, 1e-6);
+      const std::vector<double> seed = random_vec(6, 41);
+      const Run r = run_kernel(c, seed, {true, true}, true, 0.0);
+      const Eigen::Map<const MatD> bm(b.data(), 2, 3);
+      const Eigen::Map<const MatD> ym(seed.data(), 2, 3);
+      const MatD want_a = std::exp(2.0) * (ym * bm.transpose());
+      const MatD want_b = std::exp(2.0) * ym;
+      expect_close_vec("matrix_exp_multiply 2x2 near-repeated A adj", r.adj[0],
+                       flat(want_a), 1e-10);
+      expect_close_vec("matrix_exp_multiply 2x2 near-repeated B adj", r.adj[1],
+                       flat(want_b), 1e-10);
+    }
+    {
+      const std::vector<double> a_cx = {0.1, 1.5, -1.5, 0.1};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_cx, b}, {2, 2, 2, 3}, 6};
+      check_oracle(
+          "matrix_exp_multiply 2x2 complex", c,
+          [&](std::vector<VarVec>& xs) {
+            std::vector<var> out;
+            append(out, stan::math::matrix_exp_multiply(as_mat(xs[0], 2, 2),
+                                                        as_mat(xs[1], 2, 3)));
+            return out;
+          },
+          1e-11, 42, 1e-11);
+      check_fd("matrix_exp_multiply 2x2 complex", c, {0, 1}, 1e-6);
+    }
+  }
+  // 2x2 well-separated real eigenvalues: diagonal diag(100, 0) / diag(0, 100)
+  // / diag(-100, 0) and skewed non-diagonal matrices must not cancel in the
+  // stabilized 2x2 closed form (forward, Bbar, and Abar).
+  {
+    const std::vector<double> b01 = {0.0, 1.0};
+    const std::vector<double> y01 = {0.0, 1.0};
+    for (const auto& [name, a, want_out0] :
+         std::vector<std::tuple<const char*, std::vector<double>, double>>{
+             {"diag(100,0)", {100.0, 0.0, 0.0, 0.0}, 0.0},
+             {"diag(-100,0)", {-100.0, 0.0, 0.0, 0.0}, 0.0},
+             {"upper(-100,1,0)",
+              {-100.0, 0.0, 1.0, 0.0},
+              -std::expm1(-100.0) / 100.0},
+         }) {
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a, b01}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, y01, {true, true}, true, 0.0);
+      expect_close_vec(std::string(name) + " out", r.out, {want_out0, 1.0},
+                       1e-12);
+      expect_close_vec(std::string(name) + " B adj", r.adj[1], {0.0, 1.0},
+                       1e-12);
+      expect_eq(std::string(name) + " A adj[3]", r.adj[0][3], 1.0);
+    }
+    {
+      const std::vector<double> a_d01 = {0.0, 0.0, 0.0, 100.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_d01, {1.0, 0.0}}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, {1.0, 0.0}, {true, true}, true, 0.0);
+      expect_close_vec("diag(0,100) out", r.out, {1.0, 0.0}, 1e-12);
+      expect_close_vec("diag(0,100) B adj", r.adj[1], {1.0, 0.0}, 1e-12);
+      expect_eq("diag(0,100) A adj[0]", r.adj[0][0], 1.0);
+    }
+    {
+      const std::vector<double> a_sk = {100.0, 1.0, 1.0, 0.0};
+      const std::vector<double> b_sk = {0.25, 1.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_sk, b_sk}, {2, 2, 2, 1}, 2};
+      const double d = std::sqrt(2501.0);
+      const double l1 = 50.0 + d;
+      const double l2 = -1.0 / l1;
+      const double e1 = std::exp(l1), e2 = std::exp(l2);
+      const double dd = e1 * (-std::expm1(-2.0 * d)) / (2.0 * d);
+      const double p1_11 = 1.0 / (2.0 * d * (d + 50.0));
+      const double p1_00 = 0.5 + 50.0 / (2.0 * d);
+      const double want_11 = e1 * p1_11 + e2 * p1_00;
+      const double want_01 = dd;
+      const Run r = run_kernel(c, {0.0, 1.0}, {true, true}, true, 0.0);
+      expect_close_vec("skewed 2x2 out", r.out,
+                       {0.25 * (e1 * p1_00 + e2 * p1_11) + want_01,
+                        0.25 * want_01 + want_11},
+                       1e-12);
+      expect_close_vec("skewed 2x2 B adj", r.adj[1], {want_01, want_11}, 1e-12);
+      expect_true("skewed 2x2 A adj finite",
+                  std::isfinite(r.adj[0][0]) && std::isfinite(r.adj[0][1]) &&
+                      std::isfinite(r.adj[0][2]) && std::isfinite(r.adj[0][3]));
+    }
+    // Extreme diagonal scale diag(700, 0) with seed [0, 1]: exact 1.0 in the
+    // backward without subnormal loss from scaling e2 down by exp(700). The
+    // forward delegates to Stan Math (l1norm = 700 > exp_norm_safe's 350).
+    {
+      const std::vector<double> a_700 = {700.0, 0.0, 0.0, 0.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_700, {0.0, 1.0}}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, {0.0, 1.0}, {true, true}, true, 0.0);
+      expect_close_vec("diag(700,0) out", r.out, {0.0, 1.0}, 1e-6);
+      expect_eq("diag(700,0) B adj[1]", r.adj[1][1], 1.0);
+      expect_eq("diag(700,0) A adj[3]", r.adj[0][3], 1.0);
+    }
+    // Overflowing/underflowing diagonal exponentials fall back to scaled Pade
+    // so representable gradients stay finite (not inf/nan or erased to 0).
+    {
+      Call c_710{stanli::OP_MATRIX_EXP, {{710.0, 0.0, 0.0, 0.0}}, {2, 2}, 4};
+      const Run r_710 =
+          run_kernel(c_710, {1e-200, 0.0, 0.0, 0.0}, {true}, true, 0.0);
+      const double want_710 = std::exp(710.0 + std::log(1e-200));
+      expect_close_vec("diag(710,0) scaled pullback", r_710.adj[0],
+                       {want_710, 0.0, 0.0, 0.0}, 1e-10);
+
+      Call c_m750{stanli::OP_MATRIX_EXP, {{-750.0, 0.0, 0.0, 0.0}}, {2, 2}, 4};
+      const Run r_m750 =
+          run_kernel(c_m750, {1e300, 0.0, 0.0, 0.0}, {true}, true, 0.0);
+      const double want_m750 = std::exp(-750.0 + std::log(1e300));
+      expect_close_vec("diag(-750,0) scaled pullback", r_m750.adj[0],
+                       {want_m750, 0.0, 0.0, 0.0}, 1e-10);
+    }
+  }
+  // Extreme diagonal scale A = diag(700, -700, 0) with unit seeds (every entry
+  // of both A_adj and B_adj is mathematically finite), plus non-finite A with
+  // zero seed (must not silently drop NaN).
+  {
+    const std::vector<double> a_diag = {700.0, 0.0, 0.0, 0.0, -700.0,
+                                        0.0,   0.0, 0.0, 0.0};
+    const std::vector<double> b_diag = {1.0, 1.0, 1.0};
+    Call c{OP_MATRIX_EXP_MULTIPLY, {a_diag, b_diag}, {3, 3, 3, 1}, 3};
+    const Run r = run_kernel(c, {1.0, 1.0, 1.0}, {true, true}, true, 0.0);
+    for (double v : r.adj[0])
+      expect_true("matrix_exp_multiply diag(700,-700,0) A adj finite",
+                  std::isfinite(v));
+    expect_close_vec("matrix_exp_multiply diag(700,-700,0) A adj diag",
+                     {r.adj[0][0], r.adj[0][4], r.adj[0][8]},
+                     {std::exp(700.0), std::exp(-700.0), 1.0}, 1e-10);
+    expect_close_vec("matrix_exp_multiply diag(700,-700,0) B adj", r.adj[1],
+                     {std::exp(700.0), std::exp(-700.0), 1.0}, 1e-10);
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    Call c_nan{OP_MATRIX_EXP_MULTIPLY, {{qnan}, {1.0}}, {1, 1, 1, 1}, 1};
+    const Run rn = run_kernel(c_nan, {0.0}, {true, true}, true, 0.0);
+    expect_true("matrix_exp_multiply NaN A zero seed propagates NaN",
+                std::isnan(rn.adj[0][0]));
+
+    // Infinite scaling factors t = +/-inf remain valid in Stan Math, while
+    // non-finite A = +/-inf must return NaN without triggering SIGFPE.
+    Call sc_pinf{
+        OP_SCALE_MATRIX_EXP_MULTIPLY, {{inf}, {1.0}, {2.0}}, {1, 1, 1, 1}, 1};
+    const Run r_pinf = run_kernel(sc_pinf, {1.0}, {false, false, false}, false);
+    expect_eq("scale_matrix_exp_multiply t=+inf out", r_pinf.out[0], inf);
+    Call sc_ninf{
+        OP_SCALE_MATRIX_EXP_MULTIPLY, {{-inf}, {1.0}, {2.0}}, {1, 1, 1, 1}, 1};
+    const Run r_ninf = run_kernel(sc_ninf, {1.0}, {false, false, false}, false);
+    expect_eq("scale_matrix_exp_multiply t=-inf out", r_ninf.out[0], 0.0);
+    for (double bad_a : {inf, -inf}) {
+      Call c_bad{OP_MATRIX_EXP_MULTIPLY, {{bad_a}, {2.0}}, {1, 1, 1, 1}, 1};
+      const Run r_bad = run_kernel(c_bad, {1.0}, {false, false}, false);
+      expect_true("matrix_exp_multiply +/-inf A out is NaN",
+                  std::isnan(r_bad.out[0]));
+      Call sc_bad{OP_SCALE_MATRIX_EXP_MULTIPLY,
+                  {{1.0}, {bad_a}, {2.0}},
+                  {1, 1, 1, 1},
+                  1};
+      const Run rs_bad =
+          run_kernel(sc_bad, {1.0}, {false, false, false}, false);
+      expect_true("scale_matrix_exp_multiply +/-inf A out is NaN",
+                  std::isnan(rs_bad.out[0]));
+    }
+    // t == 0 bypasses set_approx_order() in Stan Math, returning B even with
+    // non-finite off-diagonal entries in A.
+    for (double off : {inf, -inf, qnan}) {
+      Call sc_zero_off{OP_SCALE_MATRIX_EXP_MULTIPLY,
+                       {{0.0}, {0.0, 0.0, off, 0.0}, {2.0, 3.0}},
+                       {2, 2, 2, 1},
+                       2};
+      const Run r0 =
+          run_kernel(sc_zero_off, {1.0, 1.0}, {false, false, false}, false);
+      expect_close_vec("scale_matrix_exp_multiply t=0 non-finite off-diag",
+                       r0.out, {2.0, 3.0}, 0.0);
+    }
+  }
 }
 
 // ---- eigendecompose_sym, svd ----------------------------------------------
@@ -926,14 +1140,34 @@ void test_wiener_fallback() {
     stan::math::grad(seeded.vi_);
     const std::string tag = std::string("wiener fallback ") + cs.name;
     expect_eq_or_both_nan(tag + " value", got.out[0], lp.val());
+    const bool boundary_beta =
+        std::any_of(cs.args[3].begin(), cs.args[3].end(),
+                    [](double b) { return b == 0.0 || b == 1.0; });
     for (int k = 0; k < 5; ++k)
       for (size_t i = 0; i < cs.args[k].size(); ++i) {
+        const double g = got.adj[k][i];
         const double a = n == 1                   ? scal[k].adj()
                          : cs.args[k].size() == 1 ? vecs[k](0).adj()
                                                   : vecs[k](i).adj();
-        expect_adj_match(
-            tag + " adj " + std::to_string(k) + "." + std::to_string(i),
-            got.adj[k][i], kBase + a);
+        const double want = kBase + a;
+        const std::string what =
+            tag + " adj " + std::to_string(k) + "." + std::to_string(i);
+        // Non-finite seed: analytic partials return +-inf instead of the
+        // dead term-count node's 0 * inf = NaN tape artifact.
+        if (std::isinf(cs.seed)) {
+          if (!std::isfinite(g)) continue;
+        }
+        // Boundary beta == 0 or 1 has zero true density (lp = -inf); the
+        // series sum is pure floating-point noise or 0 (d/d(delta) stays
+        // exact within rounding).
+        if (boundary_beta) {
+          const double tol = k < 4 ? 1e-5 : 1e-12;
+          if ((k < 4 && (std::isnan(g) || std::isinf(want))) ||
+              (std::isfinite(g) && std::isfinite(want) &&
+               std::abs(g - want) <= tol * (1.0 + std::abs(want))))
+            continue;
+        }
+        expect_adj_match(what, g, want);
       }
   }
 }

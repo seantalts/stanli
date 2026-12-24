@@ -2,8 +2,8 @@
 
 This document tracks repeatable performance benchmarks for:
 
-1. **Native StanLIR bytecode interpreter** (`STANLI_DISABLE_JIT=1`), which also determines first-gradient latency before the JIT finishes compiling in the background.
-2. **Browser WebAssembly runtime** (`build-wasm/stanli.js` + `build-wasm/stanli.wasm`, executed under Node via [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs)), using the default WebAssembly SIMD128 JIT with bytecode-interpreter fallback.
+1. **Native StanLIR direct IR walker** (`STANLI_DISABLE_JIT=1`), which also determines first-gradient latency before the JIT finishes compiling in the background.
+2. **Browser WebAssembly runtime** (`build-wasm/stanli.js` + `build-wasm/stanli.wasm`, executed under Node via [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs)), using the default WebAssembly SIMD128 JIT with direct-IR-walker fallback.
 3. **WASM artifact size** (`stanli.wasm` and `stanli.js`, raw and level-9 gzip bytes).
 
 All measurements use Stanli's default compiler mode (`stanli-compile`).
@@ -17,7 +17,7 @@ All measurements use Stanli's default compiler mode (`stanli-compile`).
 
 ## Curated Suite
 
-[`tools/bench_interp_wasm.py`](../tools/bench_interp_wasm.py) runs a fixed 13-model `posteriordb` suite spanning three JIT latency tiers so regressions and interpreter optimizations (such as bytecode VM work) can be measured in under two minutes:
+[`harnesses/ab_bench_corpus.py`](../harnesses/ab_bench_corpus.py) (`--arm-env interp:STANLI_DISABLE_JIT=1 --models <file>`) compares native JIT and interpreter latency on a subset of `posteriordb` models, and [`tools/bench_wasm.cjs`](../tools/bench_wasm.cjs) (`--json`) times the browser WASM runtime. The recorded baseline below used a 13-model suite spanning three JIT latency tiers:
 
 - **Tiny (`< 5 µs` JIT):** `eight_schools-eight_schools_noncentered`, `eight_schools-eight_schools_centered`, `kidiq-kidscore_momhs`, `arK-arK`, `earnings-logearn_interaction`, `radon_mn-radon_variable_intercept_noncentered`
 - **Medium (`5–50 µs` JIT):** `nes1972-nes`, `wells_data-wells_daae_c_model`, `butterfly-multi_occupancy`, `radon_all-radon_pooled`
@@ -25,35 +25,22 @@ All measurements use Stanli's default compiler mode (`stanli-compile`).
 
 ## How to Run
 
-### Single-build baseline (all 13 models)
+### Native paired ABBA comparison (JIT vs interpreter)
 
 ```sh
-python3 tools/bench_interp_wasm.py \
-  --native-bench build-rel/bench_grad \
-  --wasm-dir build-wasm \
-  --rounds 5 \
-  --warmup-ms 150 \
-  --measure-ms 200 \
-  --json-out /tmp/interp_wasm_baseline.json \
-  --tsv-out /tmp/interp_wasm_baseline.tsv
+python3 harnesses/ab_bench_corpus.py \
+  --arm jit=build-rel/bench_grad \
+  --arm interp=build-rel/bench_grad \
+  --arm-env interp:STANLI_DISABLE_JIT=1 \
+  --models models.txt \
+  --rounds 5
 ```
 
-Omit `--wasm-dir` to measure native JIT + native interpreter + `--prep` only, or omit `--native-bench` to measure WASM only.
-
-### Paired ABBA comparison
+### Browser WASM timing
 
 ```sh
-python3 tools/bench_interp_wasm.py \
-  --base-native /path/to/base/bench_grad \
-  --new-native /path/to/new/bench_grad \
-  --base-wasm /path/to/base/build-wasm \
-  --new-wasm /path/to/new/build-wasm \
-  --rounds 5 \
-  --regression-threshold 5.0 \
-  --fail-on-regression
+node tools/bench_wasm.cjs --target-ms 200 --json
 ```
-
-Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, etc.) in interleaved AB / BA order, reporting per-model medians, `min..max` ranges across rounds, exact `base / new` speedups, WASM binary size deltas, and regression flags.
 
 ## Recorded Baseline (`4ec1b9def`)
 
@@ -94,8 +81,8 @@ Each round runs fresh single-threaded processes (`STAN_NUM_THREADS=1`, `OMP_NUM_
 
 These numbers come from a separate run from earlier releases in Git history; the builds were not timed in pairs, so treat changes of a few percent as noise. Both native JIT and browser WASM run on stanli's pure-C++17 `veclift` JIT, with inline table-driven scalar `exp`/`log`/`log1p`/`expm1`, persistent `IrFrame` arenas, zero-`var` pure-double kernels, and within-chain loop parallelization (`OP_PAR_FOR`, single-threaded here).
 
-- **Browser WASM gradients are 1.08x faster than in `0.38.0`** (suite geomean `7.556 → 6.982 µs/grad`, **1.34x** faster than `0.37.0`, and **1.72x** faster than `0.36.0`'s `12.03 µs/grad`). Browser WASM is within **1.81x** of the native `veclift` JIT and **35% faster than the native C++ bytecode interpreter** (`WASM/Interp = 0.65x`). Notable WASM gains vs `0.38.0`: `arK-arK` **1.34x** (`0.925 → 0.692 µs`), `eight_schools_noncentered` **1.32x** (`0.237 → 0.180 µs`), `eight_schools_centered` **1.18x** (`0.259 → 0.220 µs`), and `science_irt-grsm_latent_reg_irt` **1.16x** faster than `0.40.0` (`117.9 → 101.8 µs`).
+- **Browser WASM gradients are 1.08x faster than in `0.38.0`** (suite geomean `7.556 → 6.982 µs/grad`, **1.34x** faster than `0.37.0`, and **1.72x** faster than `0.36.0`'s `12.03 µs/grad`). Browser WASM is within **1.81x** of the native `veclift` JIT and **35% faster than the native C++ direct IR walker** (`WASM/Interp = 0.65x`). Notable WASM gains vs `0.38.0`: `arK-arK` **1.34x** (`0.925 → 0.692 µs`), `eight_schools_noncentered` **1.32x** (`0.237 → 0.180 µs`), `eight_schools_centered` **1.18x** (`0.259 → 0.220 µs`), and `science_irt-grsm_latent_reg_irt` **1.16x** faster than `0.40.0` (`117.9 → 101.8 µs`).
 - **Native `veclift` JIT** matches `0.40.0` (`3.853 → 3.863 µs/grad` geomean, **1.19x** faster than `0.37.0`'s Cranelift JIT), with `election88-election88_full` improving to `168.5 µs` (`1.06x` vs `0.40.0`).
-- **Native bytecode interpreter (`STANLI_DISABLE_JIT=1`)** improved slightly (`10.82 → 10.70 µs/grad` geomean; `Interp/JIT = 2.77x`).
+- **Native direct IR walker (`STANLI_DISABLE_JIT=1`)** improved slightly (`10.82 → 10.70 µs/grad` geomean; `Interp/JIT = 2.77x`).
 - **`stanli.wasm` is 8.41 MiB raw / 2.76 MiB gzipped** (16.8% smaller than `0.38.0` and 56.8% smaller than pre-StanLIR), reflecting the new `0.41.0` runtime features (WALNUTS, Pathfinder, within-chain `OP_PAR_FOR`, `@grad`, and `veclift` small-matrix kernels) while keeping all kernels free of `stan::math::var`.
 - The webR side module (`build-wasm-side`), which shares the `veclift` WASM SIMD128 JIT, is not part of this suite.

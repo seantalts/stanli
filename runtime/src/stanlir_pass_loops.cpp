@@ -133,13 +133,21 @@ int special_id(const Op& op) {
   }
 }
 
-// Rewrites each Unary op on kUnaryKernelMinLen or more real elements that
-// unary_kernel maps into a call of the vector kernel, and each such Binary or
-// Ternary special (special_id) into one OP_SPECIAL_ELEMENTWISE call, which
-// keeps the op's operands and results. A Callback function keeps its ops:
-// the exact callback runner takes no kernel calls (exact_direct_callback).
-int vectorize_unary(Module& m, uint32_t fn_idx) {
-  if (m.functions[fn_idx].role == FunctionRole::Callback) return 0;
+// Rewrites canonical elementwise High-IR ops into vector kernel calls once
+// all High-IR optimizations have finished:
+// - Unary ops on >= kUnaryKernelMinLen real elements (via unary_kernel).
+// - Binary/Ternary specials on >= kUnaryKernelMinLen real elements (via
+//   OP_SPECIAL_ELEMENTWISE), keeping distinct operands.
+// - Real Binary Add/Sub/Mul on > kPairwiseBlock elements with matching or
+//   scalar-broadcast operands (OP_ADD/OP_SUB/OP_MUL), preserving pairwise
+//   summation for scalar-vs-vector adjoints and clearing kMayThrow because
+//   operand lengths are statically compatible.
+// Post-AD and Callback functions keep native ops: the exact callback runner
+// takes no kernel calls (exact_direct_callback).
+int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size()) return 0;
+  const FunctionRole role = m.functions[fn_idx].role;
+  if (is_post_ad_role(role) || role == FunctionRole::Callback) return 0;
   vector<OpId> ops;
   walk_region(m, m.functions[fn_idx].body,
               [&](OpId oi, RegionId) { ops.push_back(oi); });
@@ -148,37 +156,56 @@ int vectorize_unary(Module& m, uint32_t fn_idx) {
     const Op op = m.op(oi);
     if (op.n_out != 1) continue;
     const ValueId y = m.out(op, 0);
-    if (!f64(m, y) || len(m, y) < kUnaryKernelMinLen) continue;
+    if (!f64(m, y)) continue;
+    const int64_t y_len = len(m, y);
     KernelSite s;
     const int id = special_id(op);
-    if (op.kind == OpKind::Unary && op.n_in == 1) {
+    if (op.kind == OpKind::Unary && op.n_in == 1 &&
+        y_len >= kUnaryKernelMinLen) {
       const ValueId x = m.in(op, 0);
       UnaryKernel k;
-      if (!f64(m, x) || len(m, x) != len(m, y) || !unary_kernel(op, &k))
-        continue;
-      if (!bind_kernel_site(k.opcode, k.variant, {len(m, x)}, len(m, y), {},
+      if (!f64(m, x) || len(m, x) != y_len || !unary_kernel(op, &k)) continue;
+      if (!bind_kernel_site(k.opcode, k.variant, {len(m, x)}, y_len, {},
                             nullptr, &s))
         continue;
       s.may_throw = k.may_throw || (op.flags & kMayThrow);
       s.primal_read_mask = k.reads;
       s.adjoint_mask = 0x01;
-    } else if (id >= 0 && op.n_in == (op.kind == OpKind::Ternary ? 3 : 2)) {
+    } else if (id >= 0 && y_len >= kUnaryKernelMinLen &&
+               op.n_in == (op.kind == OpKind::Ternary ? 3 : 2)) {
       vector<int64_t> lens;
       bool ok = true;
       for (int k = 0; k < op.n_in; ++k) {
         const ValueId x = m.in(op, k);
-        ok = ok && f64(m, x) && (len(m, x) == 1 || len(m, x) == len(m, y));
+        ok = ok && f64(m, x) && (len(m, x) == 1 || len(m, x) == y_len);
         // The kernel would add both partials of a value that two operands
         // share to one cell in its own order; the op adds them otherwise.
         for (int j = 0; j < k; ++j) ok = ok && m.in(op, j) != x;
         lens.push_back(len(m, x));
       }
-      if (!ok || !bind_kernel_site(OP_SPECIAL_ELEMENTWISE, 0, lens, len(m, y),
-                                   {id}, nullptr, &s))
+      if (!ok || !bind_kernel_site(OP_SPECIAL_ELEMENTWISE, 0, lens, y_len, {id},
+                                   nullptr, &s))
         continue;
       s.may_throw = (op.flags & kMayThrow) != 0;
       s.primal_read_mask = (uint8_t)(((1u << op.n_in) - 1u) | 0x40u);
       s.adjoint_mask = (uint8_t)((1u << op.n_in) - 1u);
+    } else if (op.kind == OpKind::Binary && op.n_in == 2 && op.law == 0 &&
+               y_len > kPairwiseBlock &&
+               ((BinaryOp)op.sub == BinaryOp::Add ||
+                (BinaryOp)op.sub == BinaryOp::Sub ||
+                (BinaryOp)op.sub == BinaryOp::Mul)) {
+      const ValueId x0 = m.in(op, 0), x1 = m.in(op, 1);
+      const int64_t l0 = len(m, x0), l1 = len(m, x1);
+      if (!f64(m, x0) || !f64(m, x1) || (l0 != y_len && l0 != 1) ||
+          (l1 != y_len && l1 != 1) || (l0 == 1 && l1 == 1))
+        continue;
+      const uint16_t opcode = (BinaryOp)op.sub == BinaryOp::Add   ? OP_ADD
+                              : (BinaryOp)op.sub == BinaryOp::Sub ? OP_SUB
+                                                                  : OP_MUL;
+      if (!bind_kernel_site(opcode, 0, {l0, l1}, y_len, {}, nullptr, &s))
+        continue;
+      s.adjoint_mask = 0x3;
+      s.may_throw = false;
     } else {
       continue;
     }
@@ -188,7 +215,10 @@ int vectorize_unary(Module& m, uint32_t fn_idx) {
     w.sub = (uint16_t)KernelCall::Forward;
     w.aux = (uint32_t)m.sites.size() - 1;
     w.law = 0;
-    if (m.sites.back().may_throw) w.flags |= kMayThrow;
+    if (m.sites.back().may_throw)
+      w.flags |= kMayThrow;
+    else
+      w.flags &= (uint8_t)~kMayThrow;
     m.replace_op(oi, w);
     ++n;
   }
@@ -409,11 +439,10 @@ namespace pass_detail {
 // - Active loop-invariant scalars. An elementwise op reads such a scalar
 //   through a Gather of it per trip, whose pullback adds the trips'
 //   contributions in the loop's descending order (Default mode).
-// - A real add, subtract or multiply of more than kPairwiseBlock lanes
-//   becomes a call of the OP_ADD, OP_SUB or OP_MUL kernel, as lowering
-//   writes such an op of whole containers. A loop-invariant scalar operand
-//   then needs no Gather: its adjoint is the pairwise sum of the lanes'
-//   contributions (pairwise_sum.hpp).
+// - A real add, subtract or multiply of more than kPairwiseBlock lanes keeps
+//   a loop-invariant scalar operand unspread (no Gather); late lowering
+//   (pass_lower_elementwise_kernels) turns it into the OP_ADD, OP_SUB or
+//   OP_MUL kernel, whose scalar adjoint uses pairwise_sum (pairwise_sum.hpp).
 // - An Extract of a loop-invariant container at an index that is the same
 //   on every trip reads that element once, before the loop; the ops that
 //   use it take it as a loop-invariant scalar.
@@ -1502,38 +1531,26 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               break;
             }
             // A real add, subtract or multiply of more than kPairwiseBlock
-            // lanes takes the elementwise kernel, as the lowering gives such
-            // an op of whole containers (elementwise_binary): each lane gets
-            // the bits of the native op, and a loop-invariant scalar operand
-            // gets its adjoint as pairwise_sum adds the lanes, which bounds
-            // the error of that sum by a multiple of log2(trip) rather than
-            // trip.
-            if (op.kind == OpKind::Binary && kernels &&
+            // lanes keeps any loop-invariant scalar operand unspread as a
+            // canonical Binary op; pass_lower_elementwise_kernels later lowers
+            // it to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints.
+            if (op.kind == OpKind::Binary && kernels && op.law == 0 &&
                 tile_len > kPairwiseBlock && f64(m, out0) &&
                 ((BinaryOp)op.sub == BinaryOp::Add ||
                  (BinaryOp)op.sub == BinaryOp::Sub ||
                  (BinaryOp)op.sub == BinaryOp::Mul)) {
               ValueId x, y;
-              KernelSite s;
               if (operand(m.in(op, 0), &x, false) &&
                   operand(m.in(op, 1), &y, false) && f64(m, x) && f64(m, y) &&
                   (len(m, x) == tile_len || len(m, x) == 1) &&
                   (len(m, y) == tile_len || len(m, y) == 1) &&
-                  (len(m, x) != 1 || len(m, y) != 1) &&
-                  bind_kernel_site((BinaryOp)op.sub == BinaryOp::Add   ? OP_ADD
-                                   : (BinaryOp)op.sub == BinaryOp::Sub ? OP_SUB
-                                                                       : OP_MUL,
-                                   0, {len(m, x), len(m, y)}, tile_len, {},
-                                   nullptr, &s)) {
-                s.adjoint_mask = 0x3;
-                s.may_throw = false;
-                m.sites.push_back(std::move(s));
+                  (len(m, x) != 1 || len(m, y) != 1)) {
                 const ValueId w = add_value(
                     m, lane_type(Elem::F64,
                                  (uint8_t)(m.type(out0).flags & kStaticVar)));
-                emitted.push_back(
-                    add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                           {x, y}, {w}, (uint32_t)m.sites.size() - 1, 0, 0));
+                emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y}, {w},
+                                         0, 0,
+                                         (uint8_t)(op.flags & ~kMayThrow)));
                 vec[out0.v] = w;
                 break;
               }
@@ -2974,7 +2991,6 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     // seen the passes that ran before: fold what depends only on data,
     // merge repeated reads and forward stores into the new containers.
     PassOptions o;
-    o.inplace_coalesce = false;
     pass_const_fold_and_licm(m, fn_idx, o, stats);
     if (vectorized) {
       pass_cse(m, fn_idx, o, stats);
@@ -2983,7 +2999,6 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     pass_dce_and_cleanup(m, fn_idx, stats);
   }
   distinct_data_operands(m, fn_idx);
-  vectorize_unary(m, fn_idx);
   mark_block_loops(m, fn_idx);
 }
 }  // namespace pass_detail
@@ -3071,6 +3086,10 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
                                bool block_loops) {
   vectorize_for_interp(m, fn_idx, stats, block_loops);
+}
+
+int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
+  return lower_elementwise_kernels(m, fn_idx);
 }
 namespace {
 // ---------------------------------------------------------------------------
@@ -3941,13 +3960,209 @@ int pass_detail_mark_block_loops(Module& m, uint32_t fn_idx) {
   return mark_block_loops(m, fn_idx);
 }
 
-// Fuses single-use fresh-assignment producer For(lo_p, hi_p) loops writing
-// `mu[i] = expr` directly into a consuming For(lo_c, hi_c) loop of the same
-// trip count, eliminating O(N) intermediate buffers and enabling 64-lane
-// kForBlock SIMD execution of the fused producer+consumer body.
-int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
-                                    const PassOptions& opt) {
-  if (fn_idx >= m.functions.size()) return 0;
+namespace {
+// ---------------------------------------------------------------------------
+// Unified loop fusion and consumer-sinking pass (pass_fuse_loops).
+//
+// Consolidates three formerly separate passes onto shared loop predicates and
+// a single post-fusion cleanup cycle:
+//   1. Check-loop merging (kFuseCheckLoops): adjacent same-bound For(>=48
+//      trips) check + reduction loops where at most one rejects and the pure
+//      loop cannot throw anywhere.
+//   2. Producer-loop fusion (kFuseProducerLoops): single-use fresh-assignment
+//      producer For loops cloned directly into a matching-trip consuming For.
+//   3. Elementwise sinking (kFuseElementwise): pure elementwise Stage::Gradient
+//      vectors whose uses are all Extracts inside non-nested For loops
+//      (preserving len >= kUnaryKernelMinLen SIMD unary vector kernels and
+//      pairwise-broadcast branch guards).
+
+bool fuse_reject_only_if(const Module& m, const Op& op) {
+  if (op.kind != OpKind::If || op.n_out != 0) return false;
+  bool rejects = false;
+  for (int r = 0; r < op.n_regions; ++r)
+    for (OpId oi : m.region(op.region_id(r)).ops) {
+      const OpKind k = m.op(oi).kind;
+      if (k == OpKind::Reject)
+        rejects = true;
+      else if (k != OpKind::Const && k != OpKind::Yield)
+        return false;
+    }
+  return rejects;
+}
+
+enum class FuseTripKind { Pure, Rejects, Other };
+
+FuseTripKind fuse_trip_kind(const Module& m, const FnInfo& I, OpId loop_oi) {
+  const Region& body = m.region(m.op(loop_oi), 0);
+  bool rejects = false;
+  for (size_t k = 0; k + 1 < body.ops.size(); ++k) {
+    const Op x = m.op(body.ops[k]);
+    if (fuse_reject_only_if(m, x)) {
+      rejects = true;
+      continue;
+    }
+    if (x.n_regions != 0 || !pure_kind(m, x) || op_is_pinned(x) ||
+        op_may_throw_at(m, I, x, loop_oi))
+      return FuseTripKind::Other;
+    for (int j = 0; j < x.n_out; ++j)
+      if (len(m, m.out(x, j)) != 1) return FuseTripKind::Other;
+  }
+  return rejects ? FuseTripKind::Rejects : FuseTripKind::Pure;
+}
+
+bool fuse_body_can_ever_throw(const Module& m, OpId loop_oi) {
+  const Region& body = m.region(m.op(loop_oi), 0);
+  for (size_t k = 0; k + 1 < body.ops.size(); ++k)
+    if (op_can_ever_throw(m, m.op(body.ops[k]))) return true;
+  return false;
+}
+
+bool fuse_plain_for(const Module& m, const Op& op) {
+  if (op.kind != OpKind::For || op.n_regions != 1 ||
+      (op.law & (kForReverse | kLoopPushTrip)) != 0 || op.n_in != 2 + op.n_out)
+    return false;
+  const Region& body = m.region(op, 0);
+  if (body.args.size() != (size_t)op.n_out + 1 || body.ops.empty())
+    return false;
+  const Op y = m.op(body.ops.back());
+  return y.kind == OpKind::Yield && y.n_in == op.n_out;
+}
+
+bool fuse_same_bound(const Module& m, const FnInfo& I, ValueId a, ValueId b) {
+  if (a == b) return true;
+  double x = 0.0, y = 0.0;
+  return const_scalar(m, I, a, &x) && const_scalar(m, I, b, &y) && x == y;
+}
+
+bool fuse_reads_any(const Module& m, RegionId r,
+                    const std::unordered_set<uint32_t>& vs) {
+  bool hit = false;
+  walk_region(m, r, [&](OpId oi, RegionId) {
+    const Op x = m.op(oi);
+    for (int k = 0; k < x.n_in && !hit; ++k) hit = vs.count(m.in(x, k).v) > 0;
+  });
+  return hit;
+}
+
+constexpr int64_t kFuseMinCheckMergeTrips = 48;
+
+bool fuse_try_merge_check_pair(Module& m, const FnInfo& I, RegionId r, size_t i,
+                               size_t j) {
+  const vector<OpId>& ops = m.region(r).ops;
+  const OpId a_oi = ops[i], b_oi = ops[j];
+  const Op a = m.op(a_oi), b = m.op(b_oi);
+  if (!fuse_plain_for(m, a) || !fuse_plain_for(m, b)) return false;
+  if (!fuse_same_bound(m, I, m.in(a, 0), m.in(b, 0)) ||
+      !fuse_same_bound(m, I, m.in(a, 1), m.in(b, 1)))
+    return false;
+  int64_t lo = 0, hi = -1;
+  if (for_bounds(m, I, a, &lo, &hi) && hi - lo + 1 < kFuseMinCheckMergeTrips)
+    return false;
+  const FuseTripKind ka = fuse_trip_kind(m, I, a_oi);
+  const FuseTripKind kb = fuse_trip_kind(m, I, b_oi);
+  if (ka == FuseTripKind::Other || kb == FuseTripKind::Other ||
+      (ka == FuseTripKind::Rejects && kb == FuseTripKind::Rejects))
+    return false;
+  if ((ka == FuseTripKind::Pure && fuse_body_can_ever_throw(m, a_oi)) ||
+      (kb == FuseTripKind::Pure && fuse_body_can_ever_throw(m, b_oi)))
+    return false;
+  if (2 + (size_t)a.n_out + (size_t)b.n_out > UINT16_MAX) return false;
+  if (a.n_out == 0 && ka != FuseTripKind::Rejects) return false;
+  if (b.n_out == 0 && kb != FuseTripKind::Rejects) return false;
+  if (a.n_out == 0 && b.n_out == 0) return false;
+  for (const Op* x : {&a, &b})
+    if (x->n_out > 0 &&
+        !match_reduce_loop(m, x == &a ? a_oi : b_oi, nullptr, &I.def_op))
+      return false;
+  std::unordered_set<uint32_t> a_outs;
+  for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
+  for (int k = 0; k < b.n_in; ++k)
+    if (a_outs.count(m.in(b, k).v)) return false;
+  if (fuse_reads_any(m, b.region_id(0), a_outs)) return false;
+
+  const Region ra = m.region(a, 0), rb = m.region(b, 0);
+  const ValueId iv = ra.args[0], iv_b = rb.args[0];
+  walk_region(m, b.region_id(0), [&](OpId oi, RegionId) {
+    const Op x = m.op(oi);
+    for (int k = 0; k < x.n_in; ++k)
+      if (m.operands[x.first_in + (uint32_t)k] == iv_b)
+        m.operands[x.first_in + (uint32_t)k] = iv;
+  });
+  const Op ya = m.op(ra.ops.back()), yb = m.op(rb.ops.back());
+  vector<ValueId> yields = ins_of(m, ya), ins = {m.in(a, 0), m.in(a, 1)}, outs,
+                  args = {iv};
+  for (ValueId v : ins_of(m, yb)) yields.push_back(v);
+  for (int k = 0; k < a.n_out; ++k) {
+    ins.push_back(m.in(a, 2 + k));
+    outs.push_back(m.out(a, k));
+    args.push_back(ra.args[1 + (size_t)k]);
+  }
+  for (int k = 0; k < b.n_out; ++k) {
+    ins.push_back(m.in(b, 2 + k));
+    outs.push_back(m.out(b, k));
+    args.push_back(rb.args[1 + (size_t)k]);
+  }
+  vector<OpId> body(ra.ops.begin(), ra.ops.end() - 1);
+  body.insert(body.end(), rb.ops.begin(), rb.ops.end() - 1);
+  body.push_back(add_op(m, OpKind::Yield, 0, yields, {}));
+  const RegionId nr{(uint32_t)m.regions.size()};
+  m.regions.push_back(Region{std::move(args), std::move(body)});
+  const OpId merged =
+      add_op(m, OpKind::For, 0, ins, outs, 0, (uint8_t)(a.law & b.law),
+             (uint8_t)(a.flags | b.flags));
+  m.set_op_region(merged, nr, 1);
+  for (RegionId old : {a.region_id(0), b.region_id(0)}) {
+    m.region(old).args.clear();
+    m.region(old).ops.clear();
+  }
+  vector<OpId>& rops = m.region(r).ops;
+  rops[j] = merged;
+  rops.erase(rops.begin() + (ptrdiff_t)i);
+  return true;
+}
+
+int fuse_check_loops_impl(Module& m, uint32_t fn_idx) {
+  int merged = 0;
+  for (bool again = true; again;) {
+    again = false;
+    const FnInfo I = analyze(m, fn_idx, false);
+    vector<RegionId> changed;
+    for (RegionId r : I.regions) {
+      bool stale = false;
+      for (RegionId c : changed) stale = stale || I.within(r, c);
+      if (stale) continue;
+      const vector<OpId> ops = m.region(r).ops;
+      bool done = false;
+      for (size_t i = 0; i < ops.size() && !done; ++i) {
+        const Op a = m.op(ops[i]);
+        if (a.kind != OpKind::For) continue;
+        std::unordered_set<uint32_t> a_outs;
+        for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
+        size_t j = i + 1;
+        for (; j < ops.size(); ++j) {
+          const Op x = m.op(ops[j]);
+          if (x.kind == OpKind::For) break;
+          bool movable =
+              x.n_regions == 0 && pure_kind(m, x) && !op_can_ever_throw(m, x);
+          for (int k = 0; k < x.n_in && movable; ++k)
+            movable = a_outs.count(m.in(x, k).v) == 0;
+          if (!movable) {
+            j = ops.size();
+            break;
+          }
+        }
+        if (j < ops.size() && fuse_try_merge_check_pair(m, I, r, i, j)) {
+          again = done = true;
+          changed.push_back(r);
+          ++merged;
+        }
+      }
+    }
+  }
+  return merged;
+}
+
+int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
   if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
   int fused = 0;
   for (int round = 0; round < 16; ++round) {
@@ -3997,13 +4212,8 @@ int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
         if (is_control(bop.kind) || bop.kind == OpKind::CallKernel ||
             bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
             bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
-            bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert) {
-          body_ok = false;
-          break;
-        }
-        // Reject producer bodies with potentially-throwing ops if any
-        // error-order difference could arise against the consumer.
-        if (bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
+            bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
+            bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
           body_ok = false;
           break;
         }
@@ -4016,7 +4226,7 @@ int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
       OpId c_oi{};
       int64_t c_lo = 0, c_hi = -1;
       bool users_ok = true;
-      std::vector<OpId> ext_ops;
+      vector<OpId> ext_ops;
       for (const auto& [uoi, uarg] : pusers) {
         if (uarg != 0) {
           users_ok = false;
@@ -4058,14 +4268,11 @@ int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
       }
       if (!users_ok || !c_oi.valid()) continue;
 
-      // Ensure producer sits before consumer in parent_r and nothing between
-      // them could observe a missing side effect (producer is pure anyway).
       const auto& pops = m.region(parent_r).ops;
       const auto p_it = std::find(pops.begin(), pops.end(), p_oi);
       const auto c_it = std::find(pops.begin(), pops.end(), c_oi);
       if (p_it == pops.end() || c_it == pops.end() || p_it >= c_it) continue;
 
-      // Clone producer body right before the earliest Extract in c_body.
       const RegionId c_body = m.op(c_oi).region_id(0);
       const ValueId c_iv = m.region(c_body).args[0];
       std::unordered_set<uint32_t> ext_set;
@@ -4115,7 +4322,6 @@ int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
       for (OpId eoi : ext_ops) rm.set(m.out(m.op(eoi), 0), new_val);
       apply_remap(m, fn_idx, rm);
 
-      // Remove producer loop from parent_r.
       vector<OpId>& mut_pops = m.region(parent_r).ops;
       mut_pops.erase(std::find(mut_pops.begin(), mut_pops.end(), p_oi));
 
@@ -4125,13 +4331,337 @@ int pass_detail_fuse_producer_loops(Module& m, uint32_t fn_idx,
     }
     if (!did) break;
   }
-  if (fused > 0) {
+  return fused;
+}
+
+bool fuse_is_pure_elementwise_producer(const Op& op) {
+  if (op_is_pinned(op) || op.n_regions != 0 || op.n_out != 1 ||
+      calls_checked_math(op))
+    return false;
+  switch (op.kind) {
+    case OpKind::Unary:
+      if (op.n_in != 1) return false;
+      if ((UnaryOp)op.sub == UnaryOp::Log1p && op.aux == kLog1pChecked)
+        return false;
+      return true;
+    case OpKind::Binary: {
+      if (op.n_in != 2) return false;
+      const auto b = (BinaryOp)op.sub;
+      return b != BinaryOp::IDiv && b != BinaryOp::IMod &&
+             b != BinaryOp::TripCount;
+    }
+    case OpKind::Ternary:
+      return op.n_in == 3;
+    case OpKind::Broadcast:
+      return op.n_in == 1;
+    case OpKind::Select:
+      return op.n_in == 3;
+    case OpKind::Cast:
+      return op.n_in == 1 && (CastOp)op.sub == CastOp::ToF64;
+    default:
+      return false;
+  }
+}
+
+bool fuse_is_cheap_algebraic_producer(const Op& op) {
+  switch (op.kind) {
+    case OpKind::Binary: {
+      const auto b = (BinaryOp)op.sub;
+      return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul ||
+             b == BinaryOp::Div;
+    }
+    case OpKind::Unary: {
+      const auto u = (UnaryOp)op.sub;
+      return u == UnaryOp::Neg || u == UnaryOp::Square || u == UnaryOp::Fabs;
+    }
+    case OpKind::Broadcast:
+      return true;
+    case OpKind::Ternary:
+      return (TernaryOp)op.sub == TernaryOp::Fma;
+    default:
+      return false;
+  }
+}
+
+int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
+                                     PassStats* stats) {
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
+
+  constexpr int kMaxRounds = 6;
+  constexpr int kMaxFusedOps = 16;
+  constexpr uint32_t kMaxCheapUses = 5;
+
+  int total_substituted = 0;
+  std::unordered_map<uint32_t, uint32_t> extract_root;
+  std::unordered_map<uint32_t, int> root_fused_ops;
+
+  auto root_of = [&](uint32_t v) -> uint32_t {
+    auto it = extract_root.find(v);
+    return it != extract_root.end() ? it->second : v;
+  };
+
+  for (int round = 0; round < kMaxRounds; ++round) {
+    const FnInfo I = analyze(m, fn_idx);
+    const StageMap stage(m, fn_idx);
+    std::unordered_map<uint32_t, OpId> subst_ext;
+    std::unordered_set<uint32_t> affected_regions;
+    int round_producers = 0;
+
+    for (OpId prod_oi : I.ops) {
+      const Op prod = m.op(prod_oi);
+      if (!fuse_is_pure_elementwise_producer(prod)) continue;
+
+      const ValueId vec = m.out(prod, 0);
+      const Type vt = m.type(vec);
+      if (vt.rank != 1 || vt.elem != Elem::F64) continue;
+      const int64_t vec_len = vt.size();
+      if (vec_len <= 1) continue;
+
+      // Preserve long Unary ops (len >= kUnaryKernelMinLen) that lower to SIMD
+      // vector kernels (e.g. Exp -> OP_EXPV) instead of fusing scalar calls
+      // into loops. Cheap algebraic unary ops (Neg, Square, Fabs) still fuse.
+      UnaryKernel uk;
+      if (prod.kind == OpKind::Unary && vec_len >= kUnaryKernelMinLen &&
+          !fuse_is_cheap_algebraic_producer(prod) && unary_kernel(prod, &uk))
+        continue;
+
+      if (stage.of(vec).kind != Stage::Gradient) continue;
+
+      const uint32_t n_uses = I.n_uses(vec);
+      if (n_uses == 0) continue;
+      const bool is_div =
+          prod.kind == OpKind::Binary && (BinaryOp)prod.sub == BinaryOp::Div;
+      if (is_div) {
+        if (n_uses > 2) continue;
+        if (I.act(vec)) {
+          const ValueId den = m.in(prod, 1);
+          const bool nonzero =
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/true, 0.0,
+                             /*strict=*/true) ||
+              prove_bound_at(m, I, prod_oi, den, /*is_lower=*/false, 0.0,
+                             /*strict=*/true);
+          if (!nonzero) continue;
+        }
+      } else if (n_uses > 1) {
+        if (n_uses > kMaxCheapUses || !fuse_is_cheap_algebraic_producer(prod))
+          continue;
+      }
+
+      bool ins_ok = true;
+      bool has_vec_in = false;
+      for (int k = 0; k < prod.n_in; ++k) {
+        const ValueId in_k = m.in(prod, k);
+        const Type it = m.type(in_k);
+        const int64_t in_len = it.size();
+        if (in_len == 1) continue;
+        if (it.rank == 1 && in_len == vec_len) {
+          has_vec_in = true;
+          continue;
+        }
+        ins_ok = false;
+        break;
+      }
+      if (!ins_ok) continue;
+      if (prod.kind == OpKind::Broadcast &&
+          (m.type(m.in(prod, 0)).elem != Elem::F64 ||
+           len(m, m.in(prod, 0)) != 1))
+        continue;
+
+      const RegionId def_r = I.op_region[prod_oi.v];
+      const auto uses = I.users[vec.v];
+      if (uses.size() != n_uses) continue;
+
+      bool all_uses_ok = true;
+      for (const auto& [use_oi, op_idx] : uses) {
+        if (op_idx != 0) {
+          all_uses_ok = false;
+          break;
+        }
+        const Op ext = m.op(use_oi);
+        if (ext.kind != OpKind::Extract || ext.n_in != 2 || ext.n_out != 1) {
+          all_uses_ok = false;
+          break;
+        }
+        const ValueId ext_out = m.out(ext, 0);
+        if (m.type(ext_out).elem != Elem::F64 || len(m, ext_out) != 1 ||
+            len(m, m.in(ext, 1)) != 1) {
+          all_uses_ok = false;
+          break;
+        }
+        if ((ext.flags & kMayThrow) != 0 && !has_vec_in) {
+          all_uses_ok = false;
+          break;
+        }
+        if (root_fused_ops[root_of(ext_out.v)] >= kMaxFusedOps) {
+          all_uses_ok = false;
+          break;
+        }
+
+        RegionId r = I.op_region[use_oi.v];
+        OpId loop_oi{};
+        bool path_ok = true;
+        while (r.valid() && r != def_r) {
+          const OpId owner = I.region_owner[r.v];
+          if (!owner.valid()) {
+            path_ok = false;
+            break;
+          }
+          const Op oop = m.op(owner);
+          if (oop.kind == OpKind::For) {
+            if (loop_oi.valid()) {
+              path_ok = false;
+              break;
+            }
+            loop_oi = owner;
+          } else if (oop.kind != OpKind::If) {
+            path_ok = false;
+            break;
+          }
+          r = I.region_parent[r.v];
+        }
+        if (!path_ok || r != def_r || !loop_oi.valid()) {
+          all_uses_ok = false;
+          break;
+        }
+        const bool is_pairwise_bcast =
+            prod.kind == OpKind::Binary && prod.law == 0 &&
+            ((BinaryOp)prod.sub == BinaryOp::Add ||
+             (BinaryOp)prod.sub == BinaryOp::Sub ||
+             (BinaryOp)prod.sub == BinaryOp::Mul) &&
+            vec_len > kPairwiseBlock &&
+            (len(m, m.in(prod, 0)) == 1 || len(m, m.in(prod, 1)) == 1);
+        if (is_pairwise_bcast) {
+          const RegionId lbody = m.op(loop_oi).region_id(0);
+          bool has_val_if = I.op_region[use_oi.v] != lbody;
+          if (!has_val_if) {
+            for (OpId boi : m.region(lbody).ops) {
+              const Op bop = m.op(boi);
+              if (bop.kind == OpKind::If && bop.n_out > 0) {
+                has_val_if = true;
+                break;
+              }
+            }
+          }
+          if (has_val_if) {
+            all_uses_ok = false;
+            break;
+          }
+        }
+        int64_t lo = 0, hi = -1;
+        if (!for_bounds(m, I, m.op(loop_oi), &lo, &hi)) {
+          all_uses_ok = false;
+          break;
+        }
+        const int64_t trips = (hi >= lo) ? (hi - lo + 1) : 0;
+        if (trips > vec_len) {
+          all_uses_ok = false;
+          break;
+        }
+      }
+      if (!all_uses_ok) continue;
+
+      for (const auto& [use_oi, _] : uses) {
+        subst_ext[use_oi.v] = prod_oi;
+        affected_regions.insert(I.op_region[use_oi.v].v);
+      }
+      ++round_producers;
+    }
+
+    if (round_producers == 0) break;
+
+    for (uint32_t rv : affected_regions) {
+      const RegionId r{rv};
+      const vector<OpId> old_ops = std::move(m.region(r).ops);
+      m.region(r).ops.clear();
+      m.region(r).ops.reserve(old_ops.size() + 8);
+      Builder b(m);
+      b.set_region(r);
+
+      for (OpId oi : old_ops) {
+        auto it = subst_ext.find(oi.v);
+        if (it == subst_ext.end()) {
+          m.region(r).ops.push_back(oi);
+          continue;
+        }
+        const Op ext = m.op(oi);
+        const Op prod = m.op(it->second);
+        const ValueId idx = m.in(ext, 1);
+        const ValueId ext_out = m.out(ext, 0);
+        const uint8_t ext_flags = (uint8_t)(ext.flags & kMayThrow);
+        const uint32_t root = root_of(ext_out.v);
+        ++root_fused_ops[root];
+
+        if (prod.kind == OpKind::Broadcast) {
+          b.emit(OpKind::Copy, 0, {m.in(prod, 0)}, {ext_out}, 0u, 0u, 0u);
+          continue;
+        }
+
+        vector<ValueId> new_ins;
+        new_ins.reserve((size_t)prod.n_in);
+        for (int k = 0; k < prod.n_in; ++k) {
+          const ValueId in_k = m.in(prod, k);
+          if (len(m, in_k) == 1) {
+            new_ins.push_back(in_k);
+            continue;
+          }
+          ValueId reused{};
+          for (int j = 0; j < k; ++j) {
+            if (m.in(prod, j) == in_k) {
+              reused = new_ins[(size_t)j];
+              break;
+            }
+          }
+          if (reused.valid()) {
+            new_ins.push_back(reused);
+            continue;
+          }
+          Type et = Type::scalar(m.type(in_k).elem);
+          et.flags = (uint8_t)(m.type(in_k).flags & (kStaticVar | kData));
+          const ValueId e =
+              b.emit1(OpKind::Extract, 0, {in_k, idx}, et, 0u, 0u, ext_flags);
+          extract_root[e.v] = root;
+          new_ins.push_back(e);
+        }
+        b.emit(prod.kind, prod.sub, new_ins, {ext_out}, prod.aux, prod.law,
+               prod.flags);
+      }
+    }
+
+    total_substituted += round_producers;
+    pass_dce_and_cleanup(m, fn_idx, stats);
+  }
+  return total_substituted;
+}
+
+}  // namespace
+
+int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                    uint32_t modes, PassStats* stats) {
+  if (fn_idx >= m.functions.size()) return 0;
+  int total = 0;
+  if (modes & kFuseCheckLoops) total += fuse_check_loops_impl(m, fn_idx);
+  if (modes & kFuseProducerLoops) total += fuse_producer_loops_impl(m, fn_idx);
+  if (modes & kFuseElementwise)
+    total += fuse_elementwise_into_loops_impl(m, fn_idx, stats);
+  if (total > 0) {
     if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn_idx, opt);
     if (opt.cse) pass_cse(m, fn_idx, opt);
-    pass_dce_and_cleanup(m, fn_idx);
+    pass_dce_and_cleanup(m, fn_idx, stats);
     mark_block_loops(m, fn_idx);
+    assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
+                          "fuse_elementwise_into_loops");
   }
-  return fused;
+  return total;
+}
+
+int pass_merge_check_loops(Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size()) return 0;
+  return fuse_check_loops_impl(m, fn_idx);
+}
+
+int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt, PassStats* stats) {
+  return pass_fuse_loops(m, fn_idx, opt, kFuseElementwise, stats);
 }
 
 }  // namespace ir

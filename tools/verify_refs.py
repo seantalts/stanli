@@ -99,65 +99,8 @@ SCHEMA = 2
 # conditional whose other side only some point reaches. Evaluating the
 # other two points closed the crash gap; recording them closes the rest,
 # since a wrong-but-finite gradient at an unreferenced point has nothing
-# to be wrong against. What a point with no reference is still held to,
-# for the cases where recording is impossible, is in probe_point.
+# to be wrong against. Every point in POINTS must have a reference.
 POINTS = (0, 1, 2)
-
-# (model, point) pairs whose recorded reference is not enforced, because
-# stanli is known to disagree with it and the bug is open. The reference
-# itself is recorded from CmdStan regardless -- references describe
-# CmdStan, not stanli -- so deleting an entry here is all it takes for the
-# full three-point parity to bite once the fix lands.
-#
-# Nothing may be added here on an argument. Every entry names the live
-# CmdStan run that settled it: tools/ref_driver.cpp compiled for that
-# model and run at that point. Empty since the pow-at-zero derivative that
-# held brms_ar_cov's two points was fixed.
-QUARANTINED = {}
-
-WRITE_ARRAY = "write_array"
-WHOLE_MODEL = "the whole model"
-
-
-@dataclasses.dataclass(frozen=True)
-class Gap:
-    """What a KNOWN_GAPS entry excuses, and why.
-
-    WRITE_ARRAY excuses a write_array section that runs through the
-    interpreter or fails; lp and the gradient are still compared at every
-    point. WHOLE_MODEL excuses any failure short of a crash.
-    """
-    excuses: str
-    reason: str
-
-    def __post_init__(self):
-        if self.excuses not in (WRITE_ARRAY, WHOLE_MODEL):
-            raise ValueError(f"a gap excuses {WRITE_ARRAY!r} or "
-                             f"{WHOLE_MODEL!r}, not {self.excuses!r}")
-
-
-# Models stanli cannot run in full, mapped to what is excused. The
-# references are recorded from CmdStan the same way every other model's
-# are, so the only thing an entry suppresses is the failure; when the gap
-# closes, the model matches its references, the replay reports GAP_CLOSED,
-# and the run stays red until the entry is deleted. A crash is never
-# excused: a segfault and a refusal are different bugs.
-KNOWN_GAPS = {}
-
-# Corpus models that run through the MIR interpreter, mapped to why. Any
-# other model that reports an interpreted log density or write_array
-# fails with INTERPRETER, and so does a listed model that no longer
-# does, as INTERPRETED does for the local corpora.
-CORPUS_INTERPRETED = {}
-
-# (model, point) pairs excused from probe_point's finite-gradient rule,
-# for points that carry no reference at all. Empty while every point is
-# referenced -- pair_dev already counts NaN against NaN as agreement, so
-# kronecker_gp at point 2 (435 of its 438 gradients nonfinite on BOTH
-# engines, at the identical lp -187.85795069042379, because the all-zeros
-# point makes its covariance degenerate outright) needs no entry: its
-# reference records those nonfinite values and stanli reproduces them.
-NONFINITE_GRAD_OK = {}
 
 # Model-specific ill-conditioning and MISMATCH exceptions are declared once in
 # tools/numerical_gates.py and re-exported here for callers and tests.
@@ -935,79 +878,6 @@ def crash_detail(proc, status, record):
     return detail + (" | " + err[-1][:120] if err else "")
 
 
-def probe_point(model, stan, dj, check_bin, point, timeout, opts=None):
-    """Evaluate a point with no recorded reference. (status, detail).
-
-    No CmdStan values means no parity check, so the bar here is only what
-    the run can be held to on its own evidence:
-
-      * It must not crash. A signal, a torn status file, or a nonzero
-        exit with no point record (crash_detail, as in check_point) is a
-        hard failure, whatever stdout printed before it. This is the whole reason the extra points are run: a
-        SIGSEGV is not a numerical disagreement anyone needs a reference
-        to adjudicate.
-      * A clean rejection passes. stanli_check prints EVAL_FAIL only when
-        evaluation THREW, which is how a model outside its declared
-        support at this point reports itself (an ODE solution dipping
-        below a lower bound, say). CmdStan's ref_driver throws in the
-        same place, and the recorder counts both engines refusing a point
-        as agreement rather than a stanli failure -- REJECTED_BOTH in
-        verify_sample.py. Only one engine is present here, so the
-        rejection is accepted, not confirmed.
-      * An lp of -inf passes for the same reason: a zero density is a
-        value both engines produce and agree on (bernoulli_lccdf(1|theta)
-        is log(0) by definition, and stanli_check deliberately prints
-        nonfinite values rather than refusing them so the two drivers
-        stay comparable). +inf or NaN does not pass -- no reference in
-        the corpus was recorded that way, and a NaN lp is exactly what an
-        unwritten register reads as.
-      * A finite lp must come with finite gradients. lp finite next to a
-        nonfinite gradient is the shape a dropped tape link takes, and
-        spotting it needs no reference. NONFINITE_GRAD_OK and QUARANTINED
-        carry the (model, point) pairs excused from this, each with the
-        CmdStan run that settled it.
-
-    Every point of every model is referenced today, so this runs only for
-    a quarantined point or a reference file with a gap in it.
-
-    COMPILE_FAIL is a failure here rather than a rejection: compiling does
-    not depend on the evaluation point, so a model that compiled at its
-    recorded point must compile at every other one.
-    """
-    try:
-        proc, status = run_check(
-            [str(check_bin), str(stan), str(dj), "--point", str(point)]
-            + (list(opts.args) if opts else []), timeout)
-    except subprocess.TimeoutExpired:
-        return ("POINT_TIMEOUT", "")
-    record = status.points.get(point)
-    crash = crash_detail(proc, status, record)
-    if crash:
-        return ("CRASH", crash)
-    if record is not None and record.get("ok") is False:
-        return ("OK", "")
-    if record is None or record.get("ok") is not True:
-        comp_failed = (status.compile is not None
-                       and status.compile.get("ok") is False)
-        return ("POINT_COMPILE_FAIL" if comp_failed else "CRASH",
-                _record_detail(proc, status, record))
-    lp_grad = record.get("lp_grad") or []
-    if not lp_grad:
-        return ("CRASH", _record_detail(proc, status, record))
-    lp = float(lp_grad[0])
-    if math.isnan(lp) or lp == math.inf:
-        return ("POINT_NONFINITE_LP", f"lp {lp_grad[0]}")
-    if lp == -math.inf:
-        return ("OK", "")
-    bad = sum(1 for x in lp_grad[1:] if not math.isfinite(float(x)))
-    excused = ((model, point) in NONFINITE_GRAD_OK
-               or (model, point) in QUARANTINED)
-    if bad and not excused:
-        return ("POINT_NONFINITE_GRAD",
-                f"lp {lp_grad[0]} but {bad}/{len(lp_grad) - 1} gradients nonfinite")
-    return ("OK", "")
-
-
 def worst_pair(rv, gv, floor=1.0):
     """(worst relative deviation, worst ULP distance) over paired values."""
     worst, worst_ulp = 0.0, 0
@@ -1019,15 +889,6 @@ def worst_pair(rv, gv, floor=1.0):
 
 
 WA_MAX_REL = 1e-9
-
-
-def density_interpreted(status):
-    """Does anything but the write_array section run through the
-    interpreter? A fallback that the section names as its own truncation
-    belongs to it; any other one counts against the log density."""
-    own = status.write_array().get("truncated")
-    return any(note != own
-               for note in (status.compile or {}).get("interpreter_fallbacks", []))
 
 
 def score_density_values(model, point, rv, gv, floor, opts, floored, notes,
@@ -1110,10 +971,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     nonfinite lp, gradient or write_array value a failure even when CmdStan
     agrees.
 
-    wa_gap (a WRITE_ARRAY gap, replayed with no_wa) lets the write_array
-    section run through the interpreter, and nothing else
-    (density_interpreted).
-
     floored (a Floored) holds some lp/gradient values to their own
     scaled-error gate, and keeps them out of the worst deviation that the
     caller gates; a nonzero deviation there is added to notes.
@@ -1174,15 +1031,6 @@ def check_point(model, stan, dj, check_bin, point, pt, timeout, no_wa,
     if not lp_grad:
         return ("CRASH", 0.0, 0, 0,
                 f"point {point}: status record missing lp_grad")
-    expected = opts.interpreted if opts else model in CORPUS_INTERPRETED
-    interpreted = density_interpreted(status) if wa_gap else status.interpreted
-    if interpreted != expected:
-        parts = status.compile["interpreter_fallbacks"]
-        return ("INTERPRETER", 0.0, 0, 0,
-                f"point {point}: " + (f"runs through the MIR interpreter: "
-                                      f"{', '.join(parts)[:200]}"
-                                      if not expected
-                                      else "expected the MIR interpreter"))
     rv = [float(x) for x in pt["values"]]
     gv = [float(x) for x in lp_grad]
     if len(rv) != len(gv):
@@ -1318,44 +1166,17 @@ def worst_values(rv, gv, floor, label):
 def check_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                 no_wa=False, opts=None, truth=None,
                 truth_measured=None, truth_platform=None):
-    """Replay one model, under whatever KNOWN_GAPS says about it.
-
-    A WRITE_ARRAY gap replays lp and the gradient first, without the
-    write_array, and any failure there is the model's result.
-    """
-    args = (model, ref, pdb, check_bin, tmp, timeout, max_rel)
-    rest = (opts,)
-    held = {"truth": truth, "truth_measured": truth_measured,
-            "truth_platform": truth_platform}
-    gap = KNOWN_GAPS.get(model)
-    density = None
-    if gap is not None and gap.excuses == WRITE_ARRAY:
-        density = replay_model(*args, True, *rest, wa_gap=True, **held)
-        if density[1] != "OK":
-            return density
-    result = replay_model(*args, no_wa, *rest, **held)
-    if gap is None:
-        return result
-    _, status, rel, ulp, total, _, notes = result
-    notes.append(f"KNOWN GAP {model}: {gap.reason}")
-    if status == "CRASH":
-        return result
-    if status == "OK":
-        return (model, "GAP_CLOSED", rel, ulp, total,
-                f"{model} matches its references now "
-                f"({gap.reason}); delete it from KNOWN_GAPS", notes)
-    if density is not None:
-        return density[:6] + (density[6] + notes,)
-    return (model, "OK", 0.0, 0, total, "", notes)
+    """Replay every point of one model against its CmdStan references."""
+    return replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
+                        no_wa, opts, truth=truth,
+                        truth_measured=truth_measured,
+                        truth_platform=truth_platform)
 
 
 def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
-                 no_wa=False, opts=None, wa_gap=False,
+                 no_wa=False, opts=None,
                  truth=None, truth_measured=None, truth_platform=None):
     """Replay every point of one model.
-
-    wa_gap, truth, truth_measured and truth_platform are as in check_point,
-    over all points.
 
     A value that fails the true-value gate or an INDEPENDENT_VALUES check
     does not stop the replay: the model fails with TRUTH_GATE if any value
@@ -1424,8 +1245,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
     # compiles the model once (batch_points). A point that run cannot
     # settle runs alone below, exactly as it did before batching.
     referenced = {point: ref["points"][str(point)] for point in POINTS
-                  if str(point) in ref["points"]
-                  and (model, point) not in QUARANTINED}
+                  if str(point) in ref["points"]}
     batched = {}
     if referenced and not os.environ.get(SINGLE_POINT_ENV, "").strip("0"):
         batched = batch_points(stan, dj, check_bin, referenced, timeout,
@@ -1439,7 +1259,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                         check_point, model, stan, dj, check_bin, point,
                         pt, timeout, no_wa, strict,
                         opts, floored=floored[point], notes=notes,
-                        wa_gap=wa_gap, truth=truth,
+                        truth=truth,
                         truth_measured=point_truth[point],
                         failed=point_failed[point],
                         truth_platform=truth_platform, max_rel=max_rel,
@@ -1447,27 +1267,9 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
                     for point, pt in referenced.items()}
     for point in POINTS:
         pt = ref["points"].get(str(point))
-        if (model, point) in QUARANTINED:
-            # The reference is recorded and is not enforced: stanli is
-            # known to disagree here. Say so on every run -- a quarantine
-            # nobody sees is an exception that outlives its bug -- and
-            # hold the point to what a point with no reference is held to,
-            # so a crash here still fails.
-            notes.append(f"QUARANTINE {model} point {point}: "
-                         f"{QUARANTINED[(model, point)]}")
-            status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, opts)
-            if status != "OK":
-                return stop(status, f"point {point}: {detail}")
-            continue
         if pt is None:
-            status, detail = probe_point(model, stan, dj, check_bin, point,
-                                         timeout, opts)
-            if status != "OK":
-                return stop(status, f"point {point}: {detail}")
-            notes.append(f"UNREFERENCED {model} point {point}: ran clean, "
-                         f"but nothing compared it against CmdStan")
-            continue
+            return stop("REFERENCE_INCOMPLETE",
+                        f"point {point}: missing recorded reference")
         if point in done:
             status, rel, ulp, n, detail = done[point].result()
             for label, got in point_truth[point].items():
@@ -1476,7 +1278,7 @@ def replay_model(model, ref, pdb, check_bin, tmp, timeout, max_rel,
             status, rel, ulp, n, detail = check_point(
                 model, stan, dj, check_bin, point, pt, timeout, no_wa, strict,
                 opts, floored=floored[point], notes=notes,
-                wa_gap=wa_gap, truth=truth, truth_measured=truth_measured,
+                truth=truth, truth_measured=truth_measured,
                 failed=point_failed[point], truth_platform=truth_platform,
                 max_rel=max_rel, lp_info=point_lp[point],
                 ran=batched.get(point))
@@ -1658,8 +1460,7 @@ def gate_for(model, pt, default):
     clean gate and therefore fails. There is no threshold above infinity,
     and deriving one from the recording would turn "stanli was wrong here
     when this was recorded" into "stanli may be wrong here forever". Such
-    a point passes only by being fixed, or by an entry in QUARANTINED that
-    someone has to write down and delete.
+    a point passes only by being fixed so it matches its reference.
 
     4x, not 2x: an ill-conditioned eigendecomposition amplifies ISA-level
     differences, and the deviation itself moves across platforms. Measured
@@ -1692,13 +1493,6 @@ SIGNATURE_MANIFESTS = (FUNCTIONS / "builtin_signatures_manifest.json",
 # reads parameter k and writes generated_quantities_result.k.
 SIGNATURE_CASE = re.compile(r"// (\S+\(\S*=>\S+)$", re.MULTILINE)
 
-# Fixtures whose replay must run through the MIR interpreter. None do: the
-# *_fallback twins once held the interpreter path to CmdStan, and their
-# callbacks, with locals sized at run time, now lower to StanLIR, which
-# every fixture must use.
-INTERPRETED = frozenset()
-
-
 def nested_rate_gradient(outputs):
     gate, rate = outputs[:2]
     return 3.96 * (2 if gate > 0 else 1) - rate
@@ -1720,7 +1514,6 @@ class Replay:
     source: pathlib.Path
     data: pathlib.Path
     args: tuple = ()
-    interpreted: bool = False
     scale_floor: float = 1.0
     strict: bool = False
     grad_labels: tuple = ()
@@ -1947,7 +1740,7 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
                 labels = tuple(SIGNATURE_CASE.findall(source.read_text()))
                 columns = {f"generated_quantities_result.{k}": case
                            for k, case in enumerate(labels, 1)}
-            opts = Replay(source, data, args, model in INTERPRETED,
+            opts = Replay(source, data, args,
                           corpus.scale_floor, corpus.strict, labels, columns,
                           INDEPENDENT_VALUES.get(model, {}))
             return check_model(model, ref, None, check_bin, work, timeout,
@@ -2112,6 +1905,19 @@ def main():
     if args.corpus:
         if args.pdb or args.models:
             ap.error("--corpus takes models with --model")
+        unsupported = [
+            flag for flag, val in (
+                ("--max-rel", args.max_rel is not None),
+                ("--skip", bool(args.skip)),
+                ("--no-wa", args.no_wa),
+                ("--wa-report", args.wa_report),
+                ("--wa-headers", args.wa_headers is not None),
+                ("--per-model", args.per_model),
+                ("--filter", bool(args.filter)),
+            ) if val
+        ]
+        if unsupported:
+            ap.error("--corpus does not support: " + ", ".join(unsupported))
         return replay_corpus(args.corpus, args.model, args.check.resolve(),
                              "o1" if args.fixture_passes
                              else None, args.jobs, args.timeout)

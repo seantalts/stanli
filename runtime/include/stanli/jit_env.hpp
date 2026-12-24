@@ -5,29 +5,44 @@
 #ifndef STANLI_JIT_ENV_HPP
 #define STANLI_JIT_ENV_HPP
 
+#include <stanli/debug_switch.hpp>
+
 #include <atomic>
 #include <cctype>
 #include <cstdint>
-#include <cstdlib>
 
 namespace stanli {
 namespace jit_env {
 
-inline bool env_truthy(const char* name) noexcept {
-  const char* v = std::getenv(name);
-  if (!v || *v == '\0') return false;
-  if (v[0] == '0' && v[1] == '\0') return false;
-  auto eq_ci = [](const char* s, const char* lit) noexcept {
-    while (*s && *lit) {
-      if (std::tolower(static_cast<unsigned char>(*s)) !=
-          std::tolower(static_cast<unsigned char>(*lit)))
+// Canonical boolean env parser: 1, true, yes or on (ASCII whitespace trimmed,
+// case-insensitive); unset, empty, and anything else are false.
+inline bool env_truthy_value(const char* v) noexcept {
+  if (!v) return false;
+  auto is_space = [](unsigned char c) noexcept { return std::isspace(c) != 0; };
+  while (*v && is_space(static_cast<unsigned char>(*v))) ++v;
+  if (*v == '\0') return false;
+  const char* end = v;
+  while (*end) ++end;
+  while (end > v && is_space(static_cast<unsigned char>(end[-1]))) --end;
+  auto eq_ci = [v, end](const char* lit) noexcept {
+    const char* p = v;
+    while (p < end && *lit) {
+      if (std::tolower(static_cast<unsigned char>(*p)) !=
+          static_cast<unsigned char>(*lit))
         return false;
-      ++s;
+      ++p;
       ++lit;
     }
-    return *s == '\0' && *lit == '\0';
+    return p == end && *lit == '\0';
   };
-  return !eq_ci(v, "false") && !eq_ci(v, "off") && !eq_ci(v, "no");
+  return eq_ci("1") || eq_ci("true") || eq_ci("yes") || eq_ci("on");
+}
+
+// Developer-switch read routed through debug_env() so shipped builds
+// (STANLI_DEBUG_SWITCHES=OFF) ignore STANLI_DISABLE_JIT_* / STANLI_NO_JIT_* /
+// STANLI_NO_JIT.
+inline bool env_truthy(const char* name) noexcept {
+  return env_truthy_value(debug_env(name));
 }
 
 // Cache the subsystem disable check per process epoch (1 relaxed load on the

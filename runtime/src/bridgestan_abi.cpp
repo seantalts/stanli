@@ -740,7 +740,7 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       double lp = 0;
       try {
         lp = m->density(theta_unc, nullptr);
-      } catch (const std::exception& e) {
+      } catch (const std::domain_error& e) {
         return refuse(error_msg, std::string("the supplied starting point is "
                                              "outside the model's support: ") +
                                      e.what());
@@ -757,6 +757,7 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       return refuse(error_msg, "init_radius must be non-negative");
 
     const int64_t n = m->cm.n_unconstrained;
+    std::vector<double> grad((size_t)n);
     for (int t = 0; t < max_tries; ++t) {
       if (init_radius == 0.0) {
         for (int64_t i = 0; i < n; ++i) theta_unc[(size_t)i] = 0.0;
@@ -769,16 +770,29 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       double lp = 0;
       try {
         lp = m->density(theta_unc, nullptr);
-      } catch (const std::exception&) {
+      } catch (const std::domain_error&) {
         // A point out of the model's support is a rejected draw, not an
-        // error: that is exactly what the retries are for.
+        // error: that is exactly what the retries are for. Any other error
+        // (fatal_error, out_of_range, internal invariants) ends the run.
         continue;
       }
-      if (std::isfinite(lp)) return 0;
+      if (!std::isfinite(lp)) continue;
+      // Match initialize_point: check the gradient too, and treat any
+      // exception during gradient evaluation as fatal.
+      lp = m->density(theta_unc, grad.data());
+      if (!std::isfinite(lp)) continue;
+      bool grad_finite = true;
+      for (int64_t i = 0; i < n; ++i) {
+        if (!std::isfinite(grad[(size_t)i])) {
+          grad_finite = false;
+          break;
+        }
+      }
+      if (grad_finite) return 0;
     }
     return refuse(error_msg,
                   "initialization failed to find a point with finite log "
-                  "density in " +
+                  "density and gradient in " +
                       std::to_string(max_tries) + " attempts within [-" +
                       std::to_string(init_radius) + ", " +
                       std::to_string(init_radius) + ")");

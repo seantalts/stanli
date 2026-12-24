@@ -27,7 +27,8 @@ int main(int argc, char** argv) {
       only_lanes = std::atoi(argv[i + 1]);
   }
   wasm_enable("fuzz");
-  const InterpOptions io = helper_thunks();
+  InterpOptions io = helper_thunks();
+  io.check_mem_tags = true;
   int fails = 0, runs = 0;
   std::map<int, int> programs;
   std::vector<std::string> names;
@@ -67,7 +68,7 @@ int main(int argc, char** argv) {
     }
   }
   // W = 2 programs run natively on every native host and as WebAssembly
-  // (W = 4 needs AVX2, and no target runs W = 8).
+  // (W = 4 needs AVX2, and W = 8 runs when the host supports AVX-512).
   const bool w2 = programs.count(2) != 0;
   fails += wasm_report("veclift fuzz", w2);
   fails += native_report("veclift fuzz", runs, w2);

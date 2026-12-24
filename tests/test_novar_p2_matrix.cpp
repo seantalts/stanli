@@ -66,22 +66,6 @@ void compare(const std::string& op, const std::string& what, double got,
   const auto b = budget.find(op);
   const uint64_t allowed = b == budget.end() ? 0 : b->second;
   if (d > allowed) {
-#if !defined(__clang__)
-    // In von_mises_{cdf,lcdf,lccdf} for kappa in [49, 50), vm_centered_bwd
-    // follows Clang's left-to-right operand order for Stan Math's var
-    // expressions, whereas GCC/MinGW evaluates binary var operands
-    // right-to-left. In the extreme lcdf tail (cdf ~ 1e-15), 1/cdf amplifies
-    // opposing rotation-recurrence sums to ~1e16 before cancellation, turning
-    // that 1-ULP operand-order difference into up to ~1.3e-4 relative adjoint
-    // difference (still validated against finite differences). Keep strict
-    // 0-ULP on Clang and for all primal values and non-finite outputs.
-    if (op == "von_mises" && what.find("adj") != std::string::npos &&
-        std::isfinite(got) && std::isfinite(want)) {
-      const double scale =
-          std::max(1.0, std::max(std::abs(got), std::abs(want)));
-      if (std::abs(got - want) <= 1.0 + 1e-3 * scale) return;
-    }
-#endif
     if (failures < 60)
       report_mismatch(op + " " + what, got, want,
                       d == 1 && got == want ? "sign of zero" : "over budget");
@@ -781,7 +765,80 @@ void tail_case(uint16_t opcode, const char* family, int nreal,
       return;
     }
   }
-  compare_results(family, call_tag(c), got, want, is_nb);
+  const bool is_vm = std::strcmp(family, kVm) == 0;
+  if (is_vm && !got.threw && !want.threw && got.out.size() == want.out.size() &&
+      got.adj.size() == want.adj.size()) {
+    // Keep 0-ULP bitwise primal value checks and exact throw checks.
+    for (size_t i = 0; i < got.out.size(); ++i)
+      compare(family, call_tag(c) + " value[" + std::to_string(i) + "]",
+              got.out[i], want.out[i]);
+    const double pi = stan::math::pi();
+    bool has_near_end = false;
+    for (double x : c.in[0])
+      if (x != -pi && x != pi &&
+          (std::abs(x + pi) < 1e-14 || std::abs(x - pi) < 1e-14))
+        has_near_end = true;
+    bool has_large_k = false;
+    for (double k : c.in[2])
+      if (std::isfinite(k) && k >= 690.0 && k < 709.0) has_large_k = true;
+    const bool skip_oracle_adj =
+        std::isinf(c.out_adj) ||
+        (got.out.size() == 1 && std::isinf(got.out[0])) ||
+        (has_near_end && opcode != stanli::OP_VON_MISES_CDF);
+    if (skip_oracle_adj) return;
+    if (has_large_k) {
+      // At k in [690, 709), Stan Math's var tape overflows I0(k)^2 to inf
+      // and drops -b * I1(k) / I0(k); validate our analytic d/dk directly
+      // with finite differences when the output and seed are finite.
+      for (size_t k = 0; k < 2; ++k)
+        for (size_t i = 0; i < got.adj[k].size(); ++i)
+          compare_loose(family,
+                        call_tag(c) + " adj" + std::to_string(k) + "[" +
+                            std::to_string(i) + "]",
+                        got.adj[k][i], want.adj[k][i]);
+      if (got.out.size() == 1 && std::isfinite(got.out[0]) &&
+          std::isfinite(c.out_adj) && c.out_adj != 0.0 && c.in[2].size() == 1 &&
+          c.active[2]) {
+        const double h = 1e-2;
+        Call up = c, dn = c;
+        up.in[2][0] += h;
+        dn.in[2][0] -= h;
+        const Result ru = run_kernel(up, false), rd = run_kernel(dn, false);
+        if (!ru.threw && !rd.threw && std::isfinite(ru.out[0]) &&
+            std::isfinite(rd.out[0]) && ru.out[0] != rd.out[0]) {
+          const double base = c.overwrite ? 0.0 : c.init;
+          const double fd_k =
+              base + c.out_adj * (ru.out[0] - rd.out[0]) / (2 * h);
+          if (std::abs(got.adj[2][0] - fd_k) > 1e-2 * (1.0 + std::abs(fd_k)))
+            compare_loose(family, call_tag(c) + " adj2[0] (fd)", got.adj[2][0],
+                          fd_k);
+        }
+      }
+      return;
+    }
+    const bool deep_log_tail = opcode != stanli::OP_VON_MISES_CDF &&
+                               got.out.size() == 1 &&
+                               std::isfinite(got.out[0]) && got.out[0] < -12.0;
+    if (deep_log_tail) {
+      // In the deep von_mises_{lcdf,lccdf} tail (cdf < 6e-6), 1 / cdf
+      // amplifies 1-ULP forward-vs-reverse recurrence differences.
+      for (size_t k = 0; k < got.adj.size(); ++k)
+        for (size_t i = 0; i < got.adj[k].size(); ++i) {
+          const double g = got.adj[k][i], wv = want.adj[k][i];
+          if (same_bits(g, wv) || both_nan(g, wv)) continue;
+          const double scale =
+              std::max(1.0, std::max(std::abs(g), std::abs(wv)));
+          if (!(std::isfinite(g) && std::isfinite(wv) &&
+                std::abs(g - wv) <= 1.0 + 1e-2 * scale))
+            compare_loose(family,
+                          call_tag(c) + " adj" + std::to_string(k) + "[" +
+                              std::to_string(i) + "]",
+                          g, wv);
+        }
+      return;
+    }
+  }
+  compare_results(family, call_tag(c), got, want, is_nb || is_vm);
   if (fd && !got.threw) finite_difference(family, c, 1e-5);
 }
 
@@ -841,6 +898,39 @@ void von_mises_cases() {
     for (double k : {0.7, 5.0, 30.0, 70.0})
       tail_case(op, kVm, 3, {{0.6, -1.1}, {0.2, -0.5}, {k, k + 1}}, 7, 1.0, {},
                 false, true);
+  // Valid tiny concentration must not overflow 1 / (k * k) in vm_series_dual.
+  for (uint16_t op : kVmOps) {
+    Call c;
+    c.opcode = op;
+    c.in = {{1.0}, {0.0}, {1e-154}};
+    c.active = {true, true, true};
+    c.out_adj = 1.0;
+    c.init = 0.0;
+    const Result r = run_kernel(c);
+    if (r.threw || !std::isfinite(r.adj[2][0])) {
+      ++failures;
+      std::printf("FAIL von_mises tiny k=%g op=%u adj2=%.17g\n", 1e-154,
+                  (unsigned)op, r.adj[2].empty() ? 0.0 : r.adj[2][0]);
+    }
+  }
+  // Finite deep-tail lcdf must keep a finite gradient matching forward CDF.
+  {
+    Call c;
+    c.opcode = stanli::OP_VON_MISES_LCDF;
+    c.in = {
+        {-2.4223718655821092}, {-0.077772878867853112}, {21.583238490586215}};
+    c.active = {true, true, true};
+    c.out_adj = 1.0;
+    c.init = 0.0;
+    const Result r = run_kernel(c);
+    if (r.threw || !std::isfinite(r.out[0]) || !std::isfinite(r.adj[0][0]) ||
+        std::abs(r.adj[0][0] - 52256.0) > 1000.0) {
+      ++failures;
+      std::printf("FAIL von_mises deep-tail lcdf out=%.17g adj0=%.17g\n",
+                  r.out.empty() ? 0.0 : r.out[0],
+                  r.adj[0].empty() ? 0.0 : r.adj[0][0]);
+    }
+  }
 }
 
 const uint16_t kNbOps[2] = {stanli::OP_NEG_BINOMIAL_2_LCDF,

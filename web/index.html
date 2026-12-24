@@ -1281,15 +1281,23 @@ $("run").onclick = async () => {
   pfView = null;
   resetResults();
   const mode = samplerMode();
-  const nChains = Math.max(1, parseInt($("chains").value, 10) || 4);
-  const seed = parseInt($("seed").value, 10) || 1;
+  const parseIntOr = (raw, fallback) => {
+    const v = parseInt(raw, 10);
+    return Number.isNaN(v) ? fallback : v;
+  };
+  const parseFloatOr = (raw, fallback) => {
+    const v = parseFloat(raw);
+    return Number.isNaN(v) ? fallback : v;
+  };
+  const nChains = Math.max(1, parseIntOr($("chains").value, 4));
+  const seed = parseIntOr($("seed").value, 1);
   const opts = {
     code: $("code").value,
     data: $("data").value,
-    warmup: parseInt($("warmup").value, 10) || 1000,
-    samples: parseInt($("samples").value, 10) || 1000,
-    delta: parseFloat($("delta").value) || 0.8,
-    maxError: parseFloat($("maxerr").value) || 0,
+    warmup: parseIntOr($("warmup").value, 1000),
+    samples: parseIntOr($("samples").value, 1000),
+    delta: parseFloatOr($("delta").value, 0.8),
+    maxError: parseFloatOr($("maxerr").value, 0),
     pathfinderInit: $("initmethod").value === "pathfinder" && mode === "nuts"
         ? {
             numIterations: parseInt($("pfiterations").value, 10),

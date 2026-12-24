@@ -198,9 +198,8 @@ Run sample(stanli_model* m, int chains, int chain_id, int threads) {
   char err[4096]{};
   const double cpu0 = cpu_seconds();
   const auto t0 = std::chrono::steady_clock::now();
-  run.rc = stanli_sample_multi_metric(
-      m, &o, nullptr, 0, run.draws.data(), nullptr, nullptr, nullptr, nullptr,
-      nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+  run.rc = stanli_sample(m, &o, nullptr, nullptr, run.draws.data(), nullptr,
+                         nullptr, nullptr, nullptr, err, sizeof err);
   run.wall =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();
@@ -231,8 +230,8 @@ void check_model(const char* name, const char* code, const std::string& data,
   stanli_model_opts opts;
   stanli_model_opts_init(&opts);
   opts.parallel_blas = mode == Mode::Default ? 0 : 1;
-  stanli_model* m = stanli_model_new_from_stan_with_opts(
-      code, data.c_str(), &opts, err, sizeof err);
+  stanli_model* m = stanli_model_new_from_stan(code, nullptr, data.c_str(),
+                                               &opts, err, sizeof err);
   if (m == nullptr) {
     expect(std::string(name) + " compiles: " + err, false);
     return;

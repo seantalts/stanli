@@ -7,13 +7,13 @@
 stanli_diagnose(fit)
 }
 \arguments{
-\item{fit}{A `stanli_fit` from NUTS. The other algorithms have no chains
+\item{fit}{A \code{stanli_fit} from NUTS. The other algorithms have no chains
 to diagnose.}
 }
 \value{
-A character string of class `"stanli_diagnose"` containing the
-  report. Printing it displays the report; it can also be inspected or
-  searched directly as text.
+A character string of class \code{"stanli_diagnose"} containing the
+report. Printing it displays the report; it can also be inspected or
+searched directly as text.
 }
 \description{
 Divergent transitions, treedepth saturation, E-BFMI, R-hat and

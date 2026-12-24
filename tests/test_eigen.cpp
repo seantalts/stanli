@@ -6,6 +6,7 @@
 // both halves of the decomposition and a reader (kEigFromPair) that copies
 // them must give the bytes of two separate solves.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
@@ -436,12 +437,7 @@ void check_shared_pair() {
 
 // ---- the same, through lowering of a Stan model ---------------------------
 
-std::string slurp(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // The calls that read a shared decomposition in a compiled model's log
 // density program, before autodiff.
@@ -540,12 +536,12 @@ void check_matprop_lattice() {
     const ValueId P0 = emit_k(
         m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {L, B}, mat_t);
     const ValueId sL_c =
-        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_c, L}, mat_t);
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul, {sigma_c, L}, mat_t);
     const ValueId P1 =
         emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
                {sL_c, B}, mat_t);
     const ValueId sL_p =
-        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_p, L}, mat_t);
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul, {sigma_p, L}, mat_t);
     const ValueId P2 =
         emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
                {sL_p, B}, mat_t);
@@ -563,7 +559,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -617,7 +612,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -664,7 +658,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;
@@ -709,7 +702,6 @@ void check_matprop_lattice() {
     opt.const_fold = false;
     opt.licm = false;
     opt.store_forward = false;
-    opt.inplace_coalesce = false;
     opt.unswitch = false;
     opt.vectorize_for_interp = false;
     opt.eigen_share = false;

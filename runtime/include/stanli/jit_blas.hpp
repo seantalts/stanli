@@ -20,6 +20,7 @@
 #include <cstdint>
 
 #include <stanli/stanli_jit.h>
+#include <veclift/blas.hpp>
 
 #if defined(STANLI_HAS_JIT) && !defined(__wasm__) && \
     !defined(STANLI_HAS_JIT_BLAS)
@@ -29,18 +30,10 @@
 namespace stanli {
 namespace jit_blas {
 
-struct Info {
-  bool available = false;
-  int mr = 0;
-  int nr = 0;
-  int lanes = 0;
-  bool has_fma = false;
-  int spills_beta0 = -1;
-  int spills_betagen = -1;
-  size_t code_bytes_beta0 = 0;
-  size_t code_bytes_betagen = 0;
-  const char* target_name = "none";
-};
+using veclift::blas::buffers_overlap;
+using veclift::blas::Info;
+using veclift::blas::Thresholds;
+using veclift::blas::thresholds;
 
 // Returns true when the JIT micro-kernel is compiled/available and not disabled
 // by STANLI_DISABLE_JIT_BLAS, STANLI_NO_JIT_BLAS, or STANLI_NO_JIT.
@@ -56,33 +49,9 @@ Info info() noexcept;
 // verify codegen and register-allocator spill counts on cross targets.
 Info compile_info(const char* target_name, int mr = 0, int nr = 0) noexcept;
 
-inline bool buffers_overlap(const double* a, int64_t na, const double* b,
-                            int64_t nb) noexcept {
-  if (na <= 0 || nb <= 0 || a == nullptr || b == nullptr) return false;
-  const auto a0 = reinterpret_cast<std::uintptr_t>(a);
-  const auto a1 = a0 + static_cast<std::uintptr_t>(na) * sizeof(double);
-  const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-  const auto b1 = b0 + static_cast<std::uintptr_t>(nb) * sizeof(double);
-  return a0 < b1 && b0 < a1;
-}
-
-struct Thresholds {
-  int64_t gemm_min_dim = 8;
-  int64_t gemm_min_ops = 32768;  // m * n * k
-  int64_t gemv_min_rows = 16;
-  int64_t gemv_min_cols = 4;
-  int64_t cholesky_min_n = 48;
-  int64_t qr_min_dim = 48;
-};
-
-const Thresholds& thresholds() noexcept;
-
 // Kernel dispatch predicates. Always return false when active() is false.
 bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
 bool use_gemv(int64_t m, int64_t n) noexcept;
-bool use_ger(int64_t m, int64_t n) noexcept;
-bool use_trmv(int64_t n) noexcept;
-bool use_trsv(int64_t n) noexcept;
 bool use_trmm(int64_t m, int64_t n) noexcept;
 bool use_cholesky(int64_t n) noexcept;
 bool use_tri_solve(int64_t n, int64_t k) noexcept;
@@ -97,24 +66,13 @@ bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
 bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y);
 
-// A += alpha * x * y^T (A is m x n, x is m, y is n).
-bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
-         double* a, int64_t lda);
-
-// x = op(A) * x in place (A is n x n triangular).
-bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
-          int64_t lda, double* x);
-
-// Convenience alias matching dense_blas.hpp for lower non-unit TRMV.
-inline bool trmv_lower(bool trans, int64_t n, const double* l, int64_t ldl,
-                       double* x) {
-  return trmv(true, trans, false, n, l, ldl, x);
-}
-
-// Solve op(A) * x = b in place on x (A is n x n triangular).
-// Preserves exact IEEE 0/0 -> NaN.
-bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
-          int64_t lda, double* x);
+// Canonical small-GEMV primitives matching veclift::blas::emit_small_gemv_*.
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept;
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept;
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept;
 
 // C = alpha * op(A) * op(B) + beta * C
 // When beta == 0.0, C is not read before overwriting (NaN in C never leaks).

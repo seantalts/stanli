@@ -199,6 +199,13 @@ void close_loops(Function& fn);
 bool allocate(const Function& fn, const RegInfo& ri, int32_t base,
               Allocation& out, std::string* err, uint64_t stress = 0);
 
+// Independently verifies an Allocation against fn's exact block liveness:
+// block layout coverage, valid locations, no overlapping simultaneously live
+// physical registers or stack slots, valid Loc::Imm rematerializations, and
+// preservation of values live across calls.
+bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
+                       const Allocation& al, std::string* err);
+
 }  // namespace veclift
 
 #endif

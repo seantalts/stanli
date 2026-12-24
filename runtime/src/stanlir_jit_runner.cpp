@@ -5,6 +5,7 @@
 #include "jit_veclift.hpp"
 #endif
 
+#include <stanli/jit_env.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/stanli_jit.h>
 
@@ -289,14 +290,7 @@ namespace ir {
 namespace {
 
 // 1, true, yes or on, in any case; anything else (and unset) is false.
-bool env_true(const char* v) {
-  if (!v) return false;
-  std::string s;
-  for (const char* p = v; *p; ++p)
-    if (!std::isspace((unsigned char)*p))
-      s.push_back((char)std::tolower((unsigned char)*p));
-  return s == "1" || s == "true" || s == "yes" || s == "on";
-}
+bool env_true(const char* v) { return jit_env::env_truthy_value(v); }
 
 // Process totals for STANLI_JIT_STATS, printed once at exit.
 struct Totals {
@@ -884,10 +878,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       if (rc < 0) {
         // A trap may have partly written vals, adj, the tape or lp, so the
         // interpreter cannot run this frame again. Fail this run and stop
-        // running the module. Also drop any active_chunk pointer without
-        // dereferencing the unwound WebAssembly stack.
-        if (auto* cache = static_cast<FrameOpCache*>(frame.op_cache))
-          cache->active_chunk = nullptr;
+        // running the module.
         if (!I.wasm_broken.exchange(true, std::memory_order_acq_rel) && I.stats)
           emit_diagnostic("stanli_jit: " + I.label + " wasm trap, failing run");
         if (!frame.exception)

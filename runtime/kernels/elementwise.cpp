@@ -1,5 +1,6 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include <stanli/dense_blas.hpp>
+#include <stanli/jit_blas.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -27,6 +28,15 @@ void matvec_fwd(KernelCtx& ctx) {
                        ctx.in[1].data, 0.0, ctx.out.data)) {
     return;
   }
+  if (rows >= 1 && rows <= 128 && cols >= 1 && cols < 128 &&
+      !dense_blas::use_gemv(rows, cols) &&
+      !dense_blas::buffers_overlap(ctx.out.data, rows, ctx.in[0].data,
+                                   rows * cols) &&
+      !dense_blas::buffers_overlap(ctx.out.data, rows, ctx.in[1].data, cols) &&
+      jit_blas::small_gemv_fwd(rows, cols, ctx.in[0].data, ctx.in[1].data,
+                               ctx.out.data)) {
+    return;
+  }
   Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
   Eigen::Map<const Eigen::VectorXd> bm(ctx.in[1].data, cols);
   Eigen::Map<Eigen::VectorXd> outm(ctx.out.data, rows);
@@ -40,6 +50,16 @@ void matvec_bwd(KernelCtx& ctx) {
     if (dense_blas::use_gemv(rows, cols) &&
         dense_blas::gemv(true, rows, cols, 1.0, ctx.in[0].data, rows,
                          ctx.out_adj_vec.data, 1.0, ctx.in_adj[1].data)) {
+      return;
+    }
+    if (rows >= 1 && rows <= 128 && cols >= 1 && cols < 128 &&
+        !dense_blas::use_gemv(rows, cols) &&
+        !dense_blas::buffers_overlap(ctx.in_adj[1].data, cols,
+                                     ctx.out_adj_vec.data, rows) &&
+        !dense_blas::buffers_overlap(ctx.in_adj[1].data, cols, ctx.in[0].data,
+                                     rows * cols) &&
+        jit_blas::small_gemv_bwd(rows, cols, ctx.in[0].data,
+                                 ctx.out_adj_vec.data, ctx.in_adj[1].data)) {
       return;
     }
     Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
@@ -397,11 +417,14 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
 void register_elementwise_kernels() {
   register_kernel(OP_MATVEC, Kernel{matvec_fwd, matvec_bwd, nullptr, nullptr,
                                     backward_reads_bilinear});
-  register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr});
+  register_kernel(OP_SUM_VEC, Kernel{sum_vec_fwd, sum_vec_bwd, nullptr, nullptr,
+                                     backward_reads_none});
   register_kernel(OP_SEGMENT_SUM,
-                  Kernel{segment_sum_fwd, segment_sum_bwd, nullptr});
+                  Kernel{segment_sum_fwd, segment_sum_bwd, nullptr, nullptr,
+                         backward_reads_none});
   register_kernel(OP_SLIDING_SUM,
-                  Kernel{sliding_sum_fwd, sliding_sum_bwd, nullptr});
+                  Kernel{sliding_sum_fwd, sliding_sum_bwd, nullptr, nullptr,
+                         backward_reads_none});
   register_kernel(OP_PROD_VEC, Kernel{prod_vec_fwd, prod_vec_bwd, nullptr,
                                       nullptr, backward_reads_in0_only});
   register_kernel(OP_GATHER, Kernel{gather_fwd, gather_bwd, nullptr, nullptr,

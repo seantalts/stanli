@@ -116,7 +116,7 @@ out <- stanli:::laplace_whiten(m, seed = 1)
 fit <- sample_model(out$model, chains = 4, warmup = 200, samples = 1000,
                     metric = "unit_e", adapt_metric = FALSE, seed = 1)
 
-# BridgeStan payload (and sample_nutpie()) preserve whitening too
+# BridgeStan payload preserves whitening too
 bs_json <- bridgestan_data(out$model)
 ```
 
@@ -132,7 +132,7 @@ sample with `metric = "diag_e"` and `adapt_metric = TRUE` (the default).
 
 The returned whitened model works with `log_prob`, `unconstrain`,
 `laplace()` / `laplace_model()`, and BridgeStan (`bridgestan_data()` /
-`bridgestan_model()` / `sample_nutpie()`, all backed by the unified C++
+`bridgestan_model()`, all backed by the unified C++
 `stanli_model_bridgestan_data` API). In R, the model also keeps its whitening
 when `sample_model()` rebuilds it for a new seed.
 

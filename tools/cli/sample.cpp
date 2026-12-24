@@ -281,7 +281,8 @@ int run_nuts(const Invocation& inv) {
     // Constrained values, unconstrained once and shared by every chain.
     std::vector<double> q((size_t)n_params);
     if (stanli_unconstrain_inits(model.m, read_text_file(init_file).c_str(),
-                                 q.data(), err, sizeof err) != 0)
+                                 nullptr, 0, q.data(), (size_t)n_params, err,
+                                 sizeof err) != 0)
       throw std::runtime_error(err);
     for (int c = 0; c < n_chains; ++c)
       inits.insert(inits.end(), q.begin(), q.end());
@@ -294,6 +295,7 @@ int run_nuts(const Invocation& inv) {
       files.push_back(std::make_unique<OutputFile>(out_paths[(size_t)c]));
 
   stanli_model_threading_info tinfo;
+  stanli_model_threading_info_init(&tinfo);
   stanli_model_get_threading_info(model.m, &tinfo);
   if (tinfo.threads_per_chain == 1 && tinfo.reduce_sum_notice != nullptr &&
       *tinfo.reduce_sum_notice)
@@ -400,17 +402,23 @@ int run_nuts(const Invocation& inv) {
       metric_size > 0 ? adapted_inv_metric.data() : nullptr;
 
   std::vector<stanli_sample_report> reports((size_t)n_chains);
-  std::vector<int64_t> grad_evals_per_chain((size_t)n_chains);
+  for (auto& r : reports) stanli_sample_report_init(&r);
   const int refresh = to_file ? int_arg(a, "output/refresh", 0) : 0;
 
-  double setup_s = 0.0;
+  opts.refresh = refresh;
+  opts.compute_values = 1;
+  opts.log_messages = 0;
+  opts.allow_relaxed = 1;
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.draw = &StreamState::on_draw;
+  cb.draw_user = &stream;
+  cb.progress = refresh > 0 ? &print_progress : nullptr;
+
   const auto prepared = inv.timings ? Clock::now() : Clock::time_point{};
-  const int rc = stanli_sample_multi_stream(
-      model.m, &opts, &metric, &adapt, refresh, /*compute_values=*/1,
-      /*log_messages=*/0, nullptr, nullptr, nullptr, &StreamState::on_draw,
-      &stream, refresh > 0 ? &print_progress : nullptr, nullptr, nullptr,
-      nullptr, nullptr, reports.data(), grad_evals_per_chain.data(),
-      inv.timings ? &setup_s : nullptr, err, sizeof err);
+  const int rc =
+      stanli_sample(model.m, &opts, &metric, &adapt, nullptr, nullptr, nullptr,
+                    &cb, reports.data(), err, sizeof err);
   const auto sampled = inv.timings ? Clock::now() : Clock::time_point{};
 
   for (size_t c = 0; c < stream.output.size(); ++c) {
@@ -458,7 +466,11 @@ int run_nuts(const Invocation& inv) {
     std::fprintf(stderr, "%s", stanli::format_diagnostics(fd).c_str());
   }
   long long grad_evals = 0;
-  for (int64_t g : grad_evals_per_chain) grad_evals += (long long)g;
+  double setup_s = 0.0;
+  for (const auto& r : reports) {
+    grad_evals += (long long)r.n_grad_evals;
+    setup_s = std::max(setup_s, r.setup_seconds);
+  }
   std::fprintf(stderr, "%s: %lld gradient evaluations\n", program, grad_evals);
   if (inv.timings) {
     std::fflush(stdout);

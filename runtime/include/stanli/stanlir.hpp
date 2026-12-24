@@ -651,13 +651,24 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
         return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
       }
       case AdjMode::BinaryRule: {
-        const uint8_t r = binary_reads(static_cast<BinaryOp>(op.aux & 0xFFFFu));
+        const auto bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
+        if (bop == BinaryOp::Mul) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 2 && !act_b) || (k == 3 && !act_a) || k == 4;
+        }
+        const uint8_t r = binary_reads(bop);
         return (k == 2 && !(r & kReadsA)) || (k == 3 && !(r & kReadsB)) ||
                (k == 4 && !(r & kReadsY));
       }
       case AdjMode::TernaryRule: {
-        const uint8_t r =
-            ternary_reads(static_cast<TernaryOp>(op.aux & 0xFFFFu));
+        const auto top = static_cast<TernaryOp>(op.aux & 0xFFFFu);
+        if (top == TernaryOp::Fma) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 3 && !act_b) || (k == 4 && !act_a) || k == 5 || k == 6;
+        }
+        const uint8_t r = ternary_reads(top);
         return (k == 3 && !(r & kReadsA)) || (k == 4 && !(r & kReadsB)) ||
                (k == 5 && !(r & kReadsC)) || (k == 6 && !(r & kReadsY));
       }
@@ -1058,35 +1069,26 @@ struct CellAt {
   int64_t len;
 };
 
-// Direct function-pointer fast path for steady-state native solver callback
-// evaluation, hoisted once per solve. Every pointer is valid for a single
-// solve on the owning runner; callers must re-query once per solve so fork
-// epochs, JIT attachment, and data bindings stay current.
+// Opaque handle for steady-state native solver callback evaluation, hoisted
+// once per solve. Every call checks the owning runner's data binding and JIT
+// fork epoch, returning false when stale so the caller falls back safely.
 struct FastCallbackFn {
-  IrFrame* frame = nullptr;
-  EvalState* eval = nullptr;
-  const void* base = nullptr;
-  JitDirect::EntryFn fwd = nullptr;
-  JitDirect::EntryFn bwd = nullptr;
-  JitDirect::EntryFn plain = nullptr;
-  JitDirect::JacobianFn jac = nullptr;
-  double* vals = nullptr;
-  double* adj = nullptr;
-  size_t adj_zero = 0;
-  const CellAt* param_vals = nullptr;
-  size_t n_param_vals = 0;
-  const CellAt* param_cells = nullptr;
-  size_t n_param_cells = 0;
-  const CellAt* result_cells = nullptr;
-  size_t n_result_cells = 0;
-  const CellAt* plain_param_vals = nullptr;
-  size_t n_plain_param_vals = 0;
-  const CellAt* plain_result_vals = nullptr;
-  size_t n_plain_result_vals = 0;
+  using ValuesFn = bool (*)(void* ctx, const double* const* inputs,
+                            size_t n_inputs, double* out);
+  using JacFn = bool (*)(void* ctx, const JacobianIo& io);
+  using VjpFn = bool (*)(void* ctx, const double* const* inputs,
+                         const double* seeds, double* grad, bool reuse_fwd);
+  ValuesFn values_fn = nullptr;
+  JacFn jac_fn = nullptr;
+  VjpFn vjp_fn = nullptr;
+  void* ctx = nullptr;
 
-  bool has_jac() const noexcept { return jac != nullptr; }
-  bool has_values() const noexcept { return plain != nullptr; }
-  bool has_vjp() const noexcept { return fwd != nullptr && bwd != nullptr; }
+  bool has_values() const noexcept { return values_fn != nullptr; }
+  bool has_jac() const noexcept { return jac_fn != nullptr; }
+  bool has_vjp() const noexcept { return vjp_fn != nullptr; }
+  explicit operator bool() const noexcept {
+    return values_fn != nullptr || jac_fn != nullptr || vjp_fn != nullptr;
+  }
 };
 
 // Direct function-pointer fast path for steady-state native gradient
@@ -1123,8 +1125,6 @@ struct FrameOpCache {
   std::unique_ptr<double[]> block_bank_raw;
   double* block_bank = nullptr;
   int64_t block_bank_cap = 0;
-  // Active non-block kForChunkReduce capture buffer (for replay on error).
-  void* active_chunk = nullptr;
 };
 
 // Per-site LIFO pool of KernelState instances for stateful kernels called
@@ -1312,6 +1312,7 @@ class InterpRunner {
   void run_backward(const double* seeds, double lp_adj, double* grad,
                     bool continue_params = false);
   void update_fast_grad();
+  void update_fast_callback();
   [[noreturn]] void throw_failure();
 
   const Module& m_;
@@ -1361,6 +1362,11 @@ class InterpRunner {
   // dangle across set_jit() or fork recovery.
   struct FastGradState;
   std::shared_ptr<FastGradState> fast_grad_;
+  // Pre-validated state for fast_callback() (stanlir_interp.cpp). Allocated
+  // at most once and updated in place so hoisted FastCallbackFn::ctx pointers
+  // never dangle across set_jit() or fork recovery.
+  struct FastCallbackState;
+  std::shared_ptr<FastCallbackState> fast_cb_;
 };
 
 }  // namespace ir

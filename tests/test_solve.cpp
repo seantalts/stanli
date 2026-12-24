@@ -20,6 +20,7 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/dense_blas.hpp>
 #include "oplist.hpp"
 #include "stanlir_census.hpp"
 #include <stanli/optable.hpp>
@@ -143,16 +144,27 @@ int main() {
     output_ex.run_forward_only();
     expect_eq("forward-only solve uses double arithmetic",
               output_ex.value_ptr(total_out)[0], double_ref);
-    // Active solve uses Householder QR (matching active_ref, distinct from
-    // LU's double_ref). Independent portable QR differs by ~1.2e-12 relative
-    // on the cond~4.8e5 5x5 Hilbert matrix while staying distinct from the LU
-    // path and closer to active_ref than to double_ref.
+    // Active solve uses Householder QR (matching active_ref within 1e-10,
+    // distinct from LU's double_ref). On the cond~4.8e5 5x5 Hilbert matrix,
+    // |active_ref - double_ref| is only ~1.4e-13 relative — smaller than the
+    // ~1e-12..3e-12 rounding difference between independent QR implementations
+    // — so compare directly against portable Householder QR instead of
+    // depending on the sign of that rounding residual.
+    Eigen::MatrixXd qr_a = a;
+    Eigen::VectorXd qr_b = b;
+    Eigen::VectorXd qr_tau = Eigen::VectorXd::Zero(n);
+    dense_blas::portable::geqrf(n, n, qr_a.data(), n, qr_tau.data());
+    dense_blas::portable::ormqr(true, true, n, 1, n, qr_a.data(), n,
+                                qr_tau.data(), qr_b.data(), n);
+    dense_blas::portable::trsv(false, false, false, n, qr_a.data(), n,
+                               qr_b.data());
+    double qr_path_ref = 0.0;
+    for (int i = 0; i < n; ++i) qr_path_ref += qr_b(i);
     const double active_got = sex.forward();
     const double active_rel =
         std::abs(active_got - active_ref) / std::max(1.0, std::abs(active_ref));
     check(active_rel <= 1e-10 && active_got != double_ref &&
-              std::abs(active_got - active_ref) <
-                  std::abs(active_got - double_ref),
+              active_got == qr_path_ref,
           "active solve forward uses QR arithmetic");
     expect_eq("active solve value-only", sex.forward_value_only(), double_ref);
   }

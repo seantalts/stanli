@@ -9,13 +9,15 @@
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
-#include "jit_veclift_linalg.hpp"
 
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
+#include <stanli/dense_blas.hpp>
+#include <stanli/jit_blas.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
+#include <veclift/blas.hpp>
 #include <veclift/math.hpp>
 
 #include <algorithm>
@@ -361,14 +363,6 @@ bool Emitter::lower_target_add(OpId oi, const Op& op) {
   if (len != 1) return false;  // vector TargetAdd handled in lower_vec
   const Value v = get(x);
   const bool comp = (op.flags & kCompensated) != 0;
-  if (chunk_cap_.buf.valid()) {
-    const auto it = chunk_cap_.site_idx->find(oi.v);
-    if (it != chunk_cap_.site_idx->end()) {
-      b().call((const void*)&h_chunk_record, mj::sig_of(&h_chunk_record),
-               {chunk_cap_.buf, ci32(it->second), ci32(comp ? 1 : 0), v});
-      return true;
-    }
-  }
   if (comp) {
     Value c = getk(kKeyLp), e = getk(kKeyLpComp);
     fold_add(c, e, v);
@@ -1269,9 +1263,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
           const Value t = get(s, k);
           Value pa = t, pb = t;
           if (bop == BinaryOp::Mul) {
-            const Value ra = get(va, k * sa), rb = get(vb, k * sb);
-            pa = b().mul(t, rb);
-            pb = b().mul(t, ra);
+            if (ca >= 0) pa = b().mul(t, get(vb, k * sb));
+            if (cb >= 0) pb = b().mul(t, get(va, k * sa));
           }
           if (ca >= 0) acc_adj(ca + 8 * k * sa, pa, ow, false);
           if (cb >= 0) acc_adj(cb + 8 * k * sb, pb, ow, bop == BinaryOp::Sub);
@@ -1284,9 +1277,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
         const Value t = get(s);
         Value pa = t, pb = t;
         if (bop == BinaryOp::Mul) {
-          const Value ra = get(va), rb = get(vb);
-          pa = b().mul(t, rb);
-          pb = b().mul(t, ra);
+          if (ca >= 0) pa = b().mul(t, get(vb));
+          if (cb >= 0) pb = b().mul(t, get(va));
         }
         if (ca >= 0) acc_adj(ca, pa, ow, false);
         if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
@@ -1365,11 +1357,9 @@ bool Emitter::lower_adj_accum(const Op& op) {
         return false;
       const bool neg_p = (op.aux & kRuleNegProduct) != 0;
       const bool neg_c = (op.aux & kRuleNegAddend) != 0;
-      const Value t = get(s), ra = get(va), rb = get(vb);
-      const Value p_a = b().mul(t, rb);  // product for a
-      const Value p_b = b().mul(t, ra);  // product for b
-      if (act[0]) acc_adj(coff(cells[0]) * 8, p_a, ow, neg_p);
-      if (act[1]) acc_adj(coff(cells[1]) * 8, p_b, ow, neg_p);
+      const Value t = get(s);
+      if (act[0]) acc_adj(coff(cells[0]) * 8, b().mul(t, get(vb)), ow, neg_p);
+      if (act[1]) acc_adj(coff(cells[1]) * 8, b().mul(t, get(va)), ow, neg_p);
       if (act[2]) acc_adj(coff(cells[2]) * 8, t, ow, neg_c);
       return true;
     }
@@ -1726,44 +1716,89 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   if (!listed) fill_->ops.push_back(ks.get());
   const Value ctxs = load_ptr(F_, fo::ctxs, kFramePtrTag);
   const Value ctx = b().add(ctxs, ci((int64_t)(k.ctx * sizeof(KernelCtx))));
-  // A kernel that jit_veclift_linalg.hpp emits inline, with the
-  // kernel's arithmetic; its operands are where the context's views are.
-  const auto inline_linalg = [&]() -> bool {
-    linalg::Gemv g(b(), linalg::eigen_gemv_arith());
-    const bool gemm = site.opcode == OP_GEMM;
-    int64_t rows, cols;
-    if (!g.ok() ||
-        !(gemm ? linalg::gemm_takes(site, k, backward, &rows, &cols)
-               : linalg::matvec_takes(site, k, backward, &rows, &cols)))
+  // Emit OP_MATVEC and 1-column OP_GEMM inline using the exact same
+  // veclift::blas::emit_small_gemv_* IR that the interpreter runs through
+  // jit_blas::small_gemv_*. Disabled when target width/FMA differs (e.g.
+  // STANLI_CPP_JIT_TARGET override) or jit_blas is inactive so both engines
+  // always execute identical arithmetic.
+  const auto inline_small_gemv = [&]() -> bool {
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(__EMSCRIPTEN__) &&          \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
+    if (site.udata || site.scratch_len != 0 || site.variant != 0 || k.n != 2)
       return false;
-    const auto in_arr = [&](int q) {
-      if (k.in_src[q])  // the pool or the data, read in place
-        return linalg::Arr{
+    const bool gemm = site.opcode == OP_GEMM;
+    if (gemm) {
+      if (site.idata.size() != 3 || site.idata[2] != 1) return false;
+    } else if (site.idata.size() != 2) {
+      return false;
+    }
+    const int64_t rows = site.idata[0], cols = site.idata[1];
+    if (rows < 1 || rows > 128 || cols < 1 || cols >= 128 ||
+        k.in_len[0] != rows * cols || k.in_len[1] != cols)
+      return false;
+    if (!gemm && dense_blas::use_gemv(rows, cols)) return false;
+    const jit_blas::Info bi = jit_blas::info();
+    if (!bi.available || bi.lanes != b().lanes() ||
+        bi.has_fma != target_.has_fma)
+      return false;
+    const auto overlap = [](int64_t a, int64_t na, int64_t c, int64_t nc) {
+      return a < c + nc && c < a + na;
+    };
+    if (!backward) {
+      if (k.out_len != rows) return false;
+      for (int q = 0; q < 2; ++q)
+        if (!k.in_src[q] && overlap(k.out_off, rows, k.in_off[q], k.in_len[q]))
+          return false;
+    } else {
+      if (k.out_adj < 0 || k.out_adj_len != rows) return false;
+      const int64_t a0 = gemm ? k.in_adj[0] : -1;
+      const int64_t a1 = k.in_adj[1];
+      if (a0 >= 0 && overlap(a0, rows * cols, k.out_adj, rows)) return false;
+      if (a1 >= 0 && overlap(a1, cols, k.out_adj, rows)) return false;
+      if (a0 >= 0 && a1 >= 0 && overlap(a0, rows * cols, a1, cols))
+        return false;
+    }
+    const auto in_arr = [&](int q) -> std::pair<Value, mj::MemTag> {
+      if (k.in_src[q])
+        return {
             load_ptr(ctx, (int32_t)(offsetof(KernelCtx, in) + q * sizeof(Desc)),
                      kCtxTag),
             mj::MemTag{}};
-      return linalg::Arr{b().add(V_, ci(k.in_off[q] * 8)),
-                         vrun(k.in_off[q], k.in_len[q])};
+      return {b().add(V_, ci(k.in_off[q] * 8)), vrun(k.in_off[q], k.in_len[q])};
     };
-    const auto adj_arr = [&](int64_t at, int64_t n) {
-      return linalg::Arr{b().add(A_, ci(at * 8)), arun(at, n)};
+    const auto adj_arr = [&](int64_t at,
+                             int64_t n) -> std::pair<Value, mj::MemTag> {
+      return {b().add(A_, ci(at * 8)), arun(at, n)};
     };
+    const auto [x_ptr, x_tag] = in_arr(0);
+    const auto [b_ptr, b_tag] = in_arr(1);
     if (!backward) {
-      g.forward(in_arr(0), in_arr(1),
-                {b().add(V_, ci(k.out_off * 8)), vrun(k.out_off, rows)}, rows,
-                cols);
+      veclift::blas::emit_small_gemv_fwd(
+          b(), target_.has_fma, x_ptr, x_tag, b_ptr, b_tag,
+          b().add(V_, ci(k.out_off * 8)), vrun(k.out_off, rows), rows, cols);
       return true;
     }
-    // gemm_bwd_dynamic: the left operand's adjoint first. OP_MATVEC's
-    // left operand (data) takes none.
-    const linalg::Arr dout = adj_arr(k.out_adj, rows);
-    if (gemm && k.in_adj[0] >= 0)
-      g.outer(dout, in_arr(1), adj_arr(k.in_adj[0], rows * cols), rows, cols);
-    if (k.in_adj[1] >= 0)
-      g.backward(in_arr(0), dout, adj_arr(k.in_adj[1], cols), rows, cols);
+    const auto [d_ptr, d_tag] = adj_arr(k.out_adj, rows);
+    if (gemm && k.in_adj[0] >= 0) {
+      const auto [da_ptr, da_tag] = adj_arr(k.in_adj[0], rows * cols);
+      veclift::blas::emit_small_gemv_outer(b(), target_.has_fma, d_ptr, d_tag,
+                                           b_ptr, b_tag, da_ptr, da_tag, rows,
+                                           cols);
+    }
+    if (k.in_adj[1] >= 0) {
+      const auto [db_ptr, db_tag] = adj_arr(k.in_adj[1], cols);
+      veclift::blas::emit_small_gemv_bwd(b(), target_.has_fma, x_ptr, x_tag,
+                                         d_ptr, d_tag, db_ptr, db_tag, rows,
+                                         cols);
+    }
     return true;
+#else
+    return false;
+#endif
   };
-  if ((site.opcode == OP_MATVEC || site.opcode == OP_GEMM) && inline_linalg()) {
+  if ((site.opcode == OP_MATVEC || site.opcode == OP_GEMM) &&
+      inline_small_gemv()) {
     code_.kernels.push_back(std::move(ks));
     if (!backward) forget_value(out(op, 0));
     return true;

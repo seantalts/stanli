@@ -176,6 +176,19 @@ read_utf8_file <- function(path) {
   value
 }
 
+resolve_model_data_json <- function(data, mir) {
+  if (is.null(data)) {
+    "{}"
+  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
+    read_utf8_file(data)
+  } else if (is.character(data) && length(data) == 1) {
+    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
+    data
+  } else {
+    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
+  }
+}
+
 #' Compile a Stan model
 #'
 #' @param file Path to a `.stan` file.
@@ -226,9 +239,6 @@ read_utf8_file <- function(path) {
 #'   current directory for `code`). Nested includes use the same search path.
 #'   Included source is compiled once and retained when sampling rebuilds the
 #'   model, even if the files later change or move. Ignored when `mir` is supplied.
-#' @param allow_interpreter `FALSE` makes it an error, naming the parts, when
-#'   part of the model has no compiled path and would run through the much
-#'   slower MIR interpreter. Defaults to `TRUE`.
 #' @param parallel_blas `TRUE` lets this model's large dense operations, which
 #'   the macOS runtime on Apple silicon runs through Apple's Accelerate on
 #'   macOS 15 or later, use Accelerate's own threads while the chains that
@@ -241,11 +251,7 @@ read_utf8_file <- function(path) {
 #'   the same result in every run. Elsewhere it does nothing.
 #' @return An object of class `stanli_model` whose `columns` name every
 #'   output the way the posterior package reads them, `theta[1,2]` for an
-#'   indexed value. Warns, naming the part and the
-#'   reason, when part of the model has no compiled path and runs through
-#'   the much slower MIR interpreter; with `allow_interpreter = FALSE` (or the
-#'   environment variable `STANLI_NO_INTERPRETER` set) that is an error
-#'   instead. Either message is what to include in a bug report.
+#'   indexed value.
 #' @section Numerical stability:
 #'   The model's log density and gradient are accurate to within the
 #'   tolerances documented in \link{stanli_testing}, not bit for bit: their
@@ -263,12 +269,10 @@ read_utf8_file <- function(path) {
 #' @export
 stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
                          seed = NULL, threads_per_chain = 1, include_paths = NULL,
-                         allow_interpreter = TRUE,
                          parallel_blas = FALSE) {
   seed_omitted <- is.null(seed)
   if (!seed_omitted) check_integer(seed, "seed", min = 0L)
   check_integer(threads_per_chain, "threads_per_chain", min = 1L)
-  check_flag(allow_interpreter, "allow_interpreter")
   check_flag(parallel_blas, "parallel_blas")
   load_runtime()
   source_file <- NULL
@@ -284,15 +288,17 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
     mir <- compile_stan_mir(code, include_paths, file = source_file,
                             model_only = TRUE)
   }
-  data_json <- if (is.null(data)) {
-    "{}"
-  } else if (is.character(data) && length(data) == 1 && file.exists(data)) {
-    read_utf8_file(data)
-  } else if (is.character(data) && length(data) == 1) {
-    if (looks_like_path(data)) stop("data file not found: ", data, call. = FALSE)
-    data
+  data_file <- if (is.character(data) && length(data) == 1 && file.exists(data))
+    normalizePath(data) else NULL
+  data_file_md5 <- NULL
+  if (!is.null(data_file)) {
+    data_file_md5 <- unname(tools::md5sum(data_file))
+    data_json <- read_utf8_file(data_file)
+    if (is.na(data_file_md5) ||
+        !identical(unname(tools::md5sum(data_file)), data_file_md5))
+      stop("data file changed while reading: ", data_file, call. = FALSE)
   } else {
-    data_to_json(as.list(data), .Call("stanli_r_data_declarations", mir))
+    data_json <- resolve_model_data_json(data, mir)
   }
   initial_seed <- if (!seed_omitted) {
     seed
@@ -301,17 +307,15 @@ stanli_model <- function(file = NULL, code = NULL, data = NULL, mir = NULL,
   } else {
     0L
   }
-  model <- with_commit_note(build_model(
+  build_model(
     mir, data_json, initial_seed,
     model_name = if (is.null(file)) "stanli_model" else
       tools::file_path_sans_ext(basename(file)),
     model_code = if (is.null(code)) character(0) else code,
     threads_per_chain = threads_per_chain,
-    allow_interpreter = allow_interpreter,
-    parallel_blas = parallel_blas))
-  note <- .Call("stanli_r_warnings", model$ptr)
-  if (nzchar(note)) warning(note, call. = FALSE)
-  model
+    parallel_blas = parallel_blas,
+    data_file = data_file,
+    data_file_md5 = data_file_md5)
 }
 
 #' Check Stan code for syntax and type errors
@@ -345,10 +349,10 @@ compile_stan_mir <- function(code, include_paths = NULL, file = NULL,
                                                            file)) {
   force(paths)
   load_runtime()
-  with_commit_note(if (has_embedded_stanc())
+  if (has_embedded_stanc())
     embedded_mir(code, paths, file, model_only = model_only) else
     stanc_mir(code, include_paths = paths, file = file,
-              model_only = model_only))
+              model_only = model_only)
 }
 
 has_embedded_stanc <- function() .Call("stanli_r_has_embedded_stanc")
@@ -373,25 +377,41 @@ looks_like_path <- function(x) {
 build_model <- function(mir, data_json, seed,
                         model_name = "stanli_model", model_code = character(0),
                         threads_per_chain = 1,
-                        allow_interpreter = TRUE,
-                        whitening = NULL, parallel_blas = FALSE) {
+                        whitening = NULL, parallel_blas = FALSE,
+                        data_file = NULL, data_file_md5 = NULL) {
   ptr <- .Call("stanli_r_model_new", mir, data_json,
                as.numeric(seed), as.integer(threads_per_chain),
-               allow_interpreter, parallel_blas)
+               parallel_blas)
   if (!is.null(whitening)) ptr <- apply_whitening(ptr, whitening)
   variables <- runtime_variables(ptr, parameters = FALSE)
   schema <- build_variable_schema(variables)
+  td_rng <- isTRUE(.Call("stanli_r_transformed_data_rng", ptr))
+  # Retain data_json only when transformed data draws random numbers (needed
+  # to rebuild under another run seed). Keep only the file path and its md5
+  # digest (if any) on non-TD-RNG models so large in-memory datasets are not
+  # pinned in R and post-build file edits are caught on reread.
+  source <- list(code = mir)
+  if (td_rng) {
+    source$data_json <- data_json
+  } else if (!is.null(data_file)) {
+    source$data_file <- data_file
+    source$data_file_md5 <- if (is.null(data_file_md5)) {
+      unname(tools::md5sum(data_file))
+    } else {
+      data_file_md5
+    }
+  }
+  param_decls <- .Call("stanli_r_parameter_declarations", mir)
   structure(list(ptr = ptr,
                  n_unconstrained = .Call("stanli_r_n_unconstrained", ptr),
                  columns = schema$columns,
                  variables = schema$variables,
                  variable_schema = schema,
+                 parameter_declarations = param_decls,
                  model_name = model_name,
                  model_code = model_code,
-                 source = list(code = mir, data_json = data_json,
-                               is_mir = TRUE),
+                 source = source,
                  seed = seed, threads_per_chain = threads_per_chain,
-                 allow_interpreter = allow_interpreter,
                  parallel_blas = parallel_blas,
                  reduce_sum_count = .Call("stanli_r_reduce_sum_count", ptr),
                  reduce_sum_fallbacks =
@@ -430,15 +450,48 @@ resolve_run_seed <- function(seed) {
 # happened and the seed differs, or when a deprecated thread count differs.
 # The rebuilt model is what the run uses and what the fit carries as
 # `fit$model`; the caller's own object is a value and keeps its seed.
+read_verified_data_file <- function(source, msg_suffix = "") {
+  path <- source$data_file
+  if (!file.exists(path))
+    stop("data file no longer exists: ", path, msg_suffix, call. = FALSE)
+  expected <- source$data_file_md5
+  actual <- unname(tools::md5sum(path))
+  if (is.na(actual) || (!is.null(expected) && !identical(actual, expected)))
+    stop("data file changed after the model was built: ", path, msg_suffix,
+         call. = FALSE)
+  text <- read_utf8_file(path)
+  if (!is.null(expected) && !identical(unname(tools::md5sum(path)), expected))
+    stop("data file changed while reading: ", path, msg_suffix, call. = FALSE)
+  text
+}
+
 with_run_seed <- function(model, seed, threads_per_chain = model$threads_per_chain) {
   if (!.Call("stanli_r_transformed_data_rng", model$ptr)) seed <- model$seed
   if (seed == model$seed && threads_per_chain == model$threads_per_chain)
     return(model)
-  build_model(model$source$code, model$source$data_json,
+  if (is.null(model$source$code))
+    stop("this model no longer retains its source; rebuild it with ",
+         "stanli_model(threads_per_chain = ", threads_per_chain, ")",
+         call. = FALSE)
+  data_json <- if (!is.null(model$source$data_json)) {
+    model$source$data_json
+  } else if (!is.null(model$source$data_file)) {
+    read_verified_data_file(
+      model$source,
+      paste0("; rebuild it with stanli_model(threads_per_chain = ",
+             threads_per_chain, ")"))
+  } else {
+    stop("this model did not retain its in-memory data; rebuild it with ",
+         "stanli_model(threads_per_chain = ", threads_per_chain, ")",
+         call. = FALSE)
+  }
+  build_model(model$source$code, data_json,
               seed, model$model_name, model$model_code,
               threads_per_chain,
-              !isFALSE(model$allow_interpreter), whitening = model$whitening,
-              parallel_blas = isTRUE(model$parallel_blas))
+              whitening = model$whitening,
+              parallel_blas = isTRUE(model$parallel_blas),
+              data_file = model$source$data_file,
+              data_file_md5 = model$source$data_file_md5)
 }
 
 # The declared variables behind a model's columns, from the runtime: a named
@@ -459,6 +512,9 @@ print.stanli_model <- function(x, ...) {
 #'
 #' @param model A `stanli_model`.
 #' @param q A point on the unconstrained scale.
+#' @param jacobian `TRUE` (default) for the density with the Jacobian of the
+#'   parameter transforms. `FALSE` omits the parameter-transform Jacobian,
+#'   matching CmdStan's `jacobian = false`.
 #' @return A list with `lp` and `grad`.
 #' @examples
 #' if (stanli_available()) {
@@ -467,8 +523,9 @@ print.stanli_model <- function(x, ...) {
 #'   log_prob_grad(m, 0)
 #' }
 #' @export
-log_prob_grad <- function(model, q) {
-  .Call("stanli_r_grad", model$ptr, as.double(q))
+log_prob_grad <- function(model, q, jacobian = TRUE) {
+  use_jacobian <- check_flag(jacobian, "jacobian")
+  .Call("stanli_r_grad", model$ptr, as.double(q), use_jacobian)
 }
 
 #' Log density at many points
@@ -640,14 +697,16 @@ unconstrain <- function(model, values, partial = FALSE, init_radius = 2,
   .Call("stanli_r_unconstrain_inits", model$ptr, json)
 }
 
-# The parameters block's declarations, read from the model's MIR once and
-# kept with the model, or NULL for a model or runtime without them.
+# The parameters block's declarations, read from the model's MIR once at
+# build time, or NULL for a model or runtime without them.
 parameter_declarations <- function(model) {
+  if (!is.null(model$parameter_declarations))
+    return(model$parameter_declarations)
   cache <- model$cache
   if (is.environment(cache) && exists("parameters", envir = cache,
                                       inherits = FALSE))
     return(get("parameters", envir = cache))
-  found <- if (isTRUE(model$source$is_mir))
+  found <- if (!is.null(model$source$code))
     .Call("stanli_r_parameter_declarations", model$source$code)
   if (is.environment(cache)) assign("parameters", found, envir = cache)
   found
@@ -734,14 +793,14 @@ resolve_constrained_inits <- function(
     if (!retry) {
       starts[k, ] <- unconstrain(
         model, values, partial = TRUE, init_radius = init_radius,
-        seed = init_draw_seed(seed, k), ignore_unknown = TRUE)
+        seed = init_draw_seed(seed, ids[k]), ignore_unknown = TRUE)
     } else {
       complete <- all(declared %in% nm)
       attempts <- if (complete || init_radius == 0) 1L else max_attempts
       reason <- NULL
       chosen <- NULL
       for (attempt in seq_len(attempts)) {
-        draw_seed <- init_draw_seed(seed, k, attempt)
+        draw_seed <- init_draw_seed(seed, ids[k], attempt)
         outcome <- tryCatch({
           q <- unconstrain(model, values, partial = TRUE,
                            init_radius = init_radius, seed = draw_seed,
@@ -758,7 +817,7 @@ resolve_constrained_inits <- function(
       }
       if (is.null(chosen))
         stop("No usable starting values in ", attempts, " attempt",
-             if (attempts != 1L) "s", " for chain ", k, ": ", reason,
+             if (attempts != 1L) "s", " for chain ", ids[k], ": ", reason,
              call. = FALSE)
       starts[k, ] <- chosen
     }
@@ -960,7 +1019,8 @@ sample_model <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            init_radius, refresh, chain_id,
                            keep_cols = col_sel$indices,
                            kept_columns = col_sel$columns,
-                           variable_schema = col_sel$schema))
+                           variable_schema = col_sel$schema,
+                           show_messages = show_messages))
   if (!is.null(pathfinder_init))
     init <- pathfinder_inits(model, seed, chains, pathfinder_init, chain_id)
   init_vec <- algorithm_inits(model, init, chains)
@@ -1074,8 +1134,9 @@ append_draws <- function(a, b) {
 #'   output, as in [sample_model()].
 #' @param parallel_chains Chains to run at once. Defaults to all of them.
 #' @param threads_per_chain Deprecated, as in [sample_model()]: the run uses
-#'   the thread count of the fit's model. Another count gives a warning of
-#'   class `deprecatedWarning` and rebuilds the model with that count.
+#'   the thread count of the fit's model. Because fits do not retain model
+#'   source, requesting a different count gives a `deprecatedWarning` and
+#'   errors; rebuild with `stanli_model(threads_per_chain = ...)` instead.
 #' @param ... Not used; any other sampler setting is an error.
 #' @details Interrupting R stops every chain after its current transition and
 #'   raises the usual interrupt; no fit is returned.
@@ -1099,8 +1160,7 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
          "threads_per_chain can be given; got ", paste(extra, collapse = ", "), call. = FALSE)
   require_nuts_fit(fit, "sample_more()")
   if (!fit_spec(fit)$resumable)
-    stop("this fit has no resume record: sample_nutpie() fits cannot be ",
-         "continued", call. = FALSE)
+    stop("this fit has no resume record and cannot be continued", call. = FALSE)
   if (!is.list(fit$resume) || length(fit$resume) != fit$chains)
     stop("this fit has no resume record to continue from; fits made by ",
          "earlier stanli versions carry none", call. = FALSE)
@@ -1152,13 +1212,8 @@ sample_more <- function(fit, samples = 1000, refresh = 100,
   out$report$n_max_treedepth <- fit$report$n_max_treedepth +
     run$report$n_max_treedepth
   out$samples <- as.integer(fit$samples + samples)
-  out$model <- model
+  out$model <- strip_model_source(model)
   out$resume <- res$resume
-  # A fit from as_rfit() carries permutations of its old draw count; make
-  # them those of one run with all the draws.
-  if (!is.null(out$rfit_permutation))
-    out$rfit_permutation <- fit_permutations(out$seed, dim(out$draws)[2L],
-                                             length(post_warmup_rows(out)))
   out
 }
 
@@ -1429,8 +1484,7 @@ optimize_model <- function(model, seed = NULL, iter = 2000, init = NULL,
   model <- with_run_seed(model, seed)
   opts <- list(seed = as.integer(seed), iter = iter, jacobian = jacobian,
                init_radius = init_radius)
-  if (!is.null(init)) check_unconstrained_init(init)
-  init_vec <- if (is.null(init)) numeric(0) else as.double(init)
+  init_vec <- algorithm_inits(model, init, 1L)
   r <- .Call("stanli_r_optimize", model$ptr, opts, init_vec)
   algorithm_interrupt(r, "optimization")
   names(r$values) <- model$columns

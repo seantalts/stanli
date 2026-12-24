@@ -66,14 +66,12 @@ stanfit_upars <- function(model, upars) {
 }
 
 # RStan's public density contract is propto=true with a Jacobian by default.
-# The runtime's BridgeStan adapter makes the same restriction (see
-# runtime/src/bridgestan_abi.cpp). Never ignore an unsupported density flag.
+# Value-only log_prob(..., adjust_transform = FALSE, gradient = FALSE) uses
+# stanli_log_prob_batch(..., jacobian = 0), and gradients use stanli_grad with
+# the requested jacobian flag.
 stanfit_density_model <- function(object, adjust_transform) {
-  if (!check_flag(adjust_transform, "adjust_transform"))
-    stop("adjust_transform = FALSE is unsupported: stanli's compiled graph ",
-         "includes the parameter-transform Jacobian", call. = FALSE)
-  model <- stanfit_live_model(object)
-  model
+  check_flag(adjust_transform, "adjust_transform")
+  stanfit_live_model(object)
 }
 
 # Independently implemented from the public method contract. RStan returns a
@@ -83,15 +81,21 @@ stanfit_density_model <- function(object, adjust_transform) {
 stanfit_log_prob <- function(object, upars, adjust_transform = TRUE, gradient = FALSE) {
   model <- stanfit_density_model(object, adjust_transform)
   q <- stanfit_upars(model, upars)
-  if (!check_flag(gradient, "gradient"))
-    return(.Call("stanli_r_log_prob", model$ptr, q))
-  evaluated <- log_prob_grad(model, q)
+  want_grad <- check_flag(gradient, "gradient")
+  if (!want_grad) {
+    if (adjust_transform) return(.Call("stanli_r_log_prob", model$ptr, q))
+    res <- log_prob_batch_raw(model, q, jacobian = FALSE, cores = 1L)
+    if (res$status[[1L]] != 0L) stop(res$message, call. = FALSE)
+    return(res$lp[[1L]])
+  }
+  evaluated <- log_prob_grad(model, q, jacobian = adjust_transform)
   structure(evaluated$lp, gradient = evaluated$grad)
 }
 
 stanfit_grad_log_prob <- function(object, upars, adjust_transform = TRUE) {
   model <- stanfit_density_model(object, adjust_transform)
-  evaluated <- log_prob_grad(model, stanfit_upars(model, upars))
+  evaluated <- log_prob_grad(model, stanfit_upars(model, upars),
+                             jacobian = adjust_transform)
   structure(evaluated$grad, log_prob = evaluated$lp)
 }
 

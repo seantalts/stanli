@@ -740,6 +740,54 @@ void test_gp_dot_prod_cov() {
              "{}", {0.0},
              "dot_product: size of v1 (2) and size of v2 (3) must match in "
              "size");
+  expect_err("err_eq_cross_vec_dim_2v3",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[3] x2 = {[0.0, 1.0, 2.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_exp_quad_cov(x1, "
+             "x2, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_exp_quad_cov: x1's row (2) and x2's other row (3) must match "
+             "in size");
+  expect_err("err_eq_cross_vec_dim_3v2",
+             "transformed data { array[1] vector[3] x1 = {[0.0, 1.0, 2.0]'}; "
+             "array[1] vector[2] x2 = {[0.0, 1.0]'}; } "
+             "parameters { real a; } model { target += sum(gp_exp_quad_cov(x1, "
+             "x2, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_exp_quad_cov: x1's row (3) and x2's other row (2) must match "
+             "in size");
+  expect_err("err_m52_cross_vec_dim_2v3",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[3] x2 = {[0.0, 1.0, 2.0]'}; } "
+             "parameters { real a; } model { target += "
+             "sum(gp_matern52_cov(x1, x2, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_matern52_cov: x1's row (2) and x2's other row (3) must match "
+             "in size");
+  expect_err("err_m52_cross_vec_dim_3v2",
+             "transformed data { array[1] vector[3] x1 = {[0.0, 1.0, 2.0]'}; "
+             "array[1] vector[2] x2 = {[0.0, 1.0]'}; } "
+             "parameters { real a; } model { target += "
+             "sum(gp_matern52_cov(x1, x2, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_matern52_cov: x1's row (3) and x2's other row (2) must match "
+             "in size");
+  expect_err("err_per_cross_vec_dim_2v3",
+             "transformed data { array[1] vector[2] x1 = {[0.0, 1.0]'}; "
+             "array[1] vector[3] x2 = {[0.0, 1.0, 2.0]'}; } "
+             "parameters { real a; } model { target += "
+             "sum(gp_periodic_cov(x1, x2, 1.0, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_periodic_cov: x1's row (2) and x2's other row (3) must match "
+             "in size");
+  expect_err("err_per_cross_vec_dim_3v2",
+             "transformed data { array[1] vector[3] x1 = {[0.0, 1.0, 2.0]'}; "
+             "array[1] vector[2] x2 = {[0.0, 1.0]'}; } "
+             "parameters { real a; } model { target += "
+             "sum(gp_periodic_cov(x1, x2, 1.0, 1.0, 1.0)); a ~ std_normal(); }",
+             "{}", {0.0},
+             "gp_periodic_cov: x1's row (3) and x2's other row (2) must match "
+             "in size");
 }
 
 void test_ard_and_location_activity() {

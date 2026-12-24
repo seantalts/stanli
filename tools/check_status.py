@@ -7,7 +7,6 @@ the records it finished:
   {"record": "compile", "ok": false, "stage": "stanc" | "data" | "model",
    "error": KIND, "message": str}
   {"record": "compile", "ok": true, "has_propto": bool,
-   "interpreter_fallbacks": [str, ...],
    "write_array": {"section": "none"}
                 | {"section": "graph", "columns": int,
                    "truncated": null | str}}
@@ -45,11 +44,6 @@ class CheckStatus:
     # A line of the file did not decode as a record: the run died while it
     # wrote one. The records before it are kept.
     torn: bool = False
-
-    @property
-    def interpreted(self):
-        """Does any part of the model run through the MIR interpreter?"""
-        return bool((self.compile or {}).get("interpreter_fallbacks"))
 
     @property
     def has_propto(self):

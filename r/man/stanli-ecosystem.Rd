@@ -13,15 +13,15 @@
 \alias{launch_shinystan.stanli_fit}
 \title{R workflow integrations}
 \usage{
-nuts_params.stanli_fit(object, pars = NULL, inc_warmup = FALSE, ...)
+\method{nuts_params}{stanli_fit}(object, pars = NULL, inc_warmup = FALSE, ...)
 
-log_posterior.stanli_fit(object, inc_warmup = FALSE, ...)
+\method{log_posterior}{stanli_fit}(object, inc_warmup = FALSE, ...)
 
-rhat.stanli_fit(object, pars = NULL, ...)
+\method{rhat}{stanli_fit}(object, pars = NULL, ...)
 
-neff_ratio.stanli_fit(object, pars = NULL, ...)
+\method{neff_ratio}{stanli_fit}(object, pars = NULL, ...)
 
-loo.stanli_fit(
+\method{loo}{stanli_fit}(
   x,
   ...,
   variable = "log_lik",
@@ -29,11 +29,11 @@ loo.stanli_fit(
   cores = getOption("mc.cores", 1)
 )
 
-loo_compare.stanli_fit(x, ...)
+\method{loo_compare}{stanli_fit}(x, ...)
 
-tidy_draws.stanli_fit(model, ...)
+\method{tidy_draws}{stanli_fit}(model, ...)
 
-bridge_sampler.stanli_fit(
+\method{bridge_sampler}{stanli_fit}(
   samples,
   repetitions = 1,
   method = "normal",
@@ -45,13 +45,13 @@ bridge_sampler.stanli_fit(
   ...
 )
 
-launch_shinystan.stanli_fit(object, ...)
+\method{launch_shinystan}{stanli_fit}(object, ...)
 }
 \arguments{
-\item{object, x, model}{A `stanli_fit`.}
+\item{object, x, model}{A \code{stanli_fit}.}
 
 \item{pars}{Optional variable names (base names select all indexed elements).
-For `nuts_params`, exact sampler names such as `divergent__`.}
+For \code{nuts_params}, exact sampler names such as \code{divergent__}.}
 
 \item{inc_warmup}{Include saved warmup in sampler tables.}
 
@@ -60,22 +60,22 @@ For `nuts_params`, exact sampler names such as `divergent__`.}
 \item{variable}{Pointwise log-likelihood variable name in generated quantities.}
 
 \item{r_eff}{Optional relative effective sample sizes. By default computed
-from the likelihood with `loo::relative_eff()` using the chain axis.}
+from the likelihood with \code{loo::relative_eff()} using the chain axis.}
 
-\item{cores}{Number of cores used by `loo::loo()` and `bridgesampling::bridge_sampler()`.}
+\item{cores}{Number of cores used by \code{loo::loo()} and \code{bridgesampling::bridge_sampler()}.}
 
-\item{samples}{A `stanli_fit` for `bridge_sampler`.}
+\item{samples}{A \code{stanli_fit} for \code{bridge_sampler}.}
 
 \item{repetitions, method, use_neff, maxiter, silent, verbose}{Passed to
-`bridgesampling::bridge_sampler()`.}
+\code{bridgesampling::bridge_sampler()}.}
 }
 \value{
-`nuts_params` returns a data frame with `Chain`, `Iteration`,
-  `Parameter` (a factor), and `Value`; `log_posterior` omits `Parameter`.
-  `rhat` and `neff_ratio` return named numeric vectors. `tidy_draws` returns
-  a tibble with draw indices. `loo` returns a `psis_loo` object and
-  `loo_compare` compares fits via their LOO results. `bridge_sampler`
-  returns a `bridge` object.
+\code{nuts_params} returns a data frame with \code{Chain}, \code{Iteration},
+\code{Parameter} (a factor), and \code{Value}; \code{log_posterior} omits \code{Parameter}.
+\code{rhat} and \code{neff_ratio} return named numeric vectors. \code{tidy_draws} returns
+a tibble with draw indices. \code{loo} returns a \code{psis_loo} object and
+\code{loo_compare} compares fits via their LOO results. \code{bridge_sampler}
+returns a \code{bridge} object.
 }
 \description{
 Optional methods for bayesplot, loo, tidybayes, bridgesampling, and
@@ -84,24 +84,24 @@ package is needed to load stanli.
 Saved warmup is excluded by default.
 }
 \details{
-R-hat and effective sample size use [summary.stanli_fit()].
-  The ESS ratio is bulk ESS divided by the number of retained post-warmup
-  draws. Bayesplot's CmdStanMCMC method instead uses basic ESS.
+R-hat and effective sample size use \code{\link[=summary.stanli_fit]{summary.stanli_fit()}}.
+The ESS ratio is bulk ESS divided by the number of retained post-warmup
+draws. Bayesplot's CmdStanMCMC method instead uses basic ESS.
 
-  `launch_shinystan` and `shinystan::as.shinystan()` convert the fit with
-  [as_stanfit()] first, so they need rstan as well as shinystan.
+\code{launch_shinystan} and \code{shinystan::as.shinystan()} convert the fit with
+\code{\link[=as_stanfit]{as_stanfit()}} first, so they need rstan as well as shinystan.
 
-  `bridge_sampler` estimates the log marginal likelihood from the
-  unconstrained post-warmup draws. Write the model with `target +=`
-  statements: `~` drops normalizing constants, as in rstan, and the
-  estimate is then wrong. It needs the fit's live model, so a fit restored
-  with `readRDS()` must be sampled again from a new [stanli_model()].
-  With `cores > 1`, bridgesampling forks this R session with
-  `parallel::mclapply()`. A forked process cannot use threads that the
-  model runs (`threads_per_chain > 1`, `reduce_sum` or
-  `parallel_blas = TRUE`). For such a model, and on Windows, stanli passes
-  `cores = 1` to bridgesampling instead (with a warning on Unix) and
-  evaluates the posterior draws ahead of time with [log_prob_batch()] on
-  `cores` native threads. The estimate is the same as with `cores = 1`,
-  except that with `parallel_blas = TRUE` it can differ by rounding.
+\code{bridge_sampler} estimates the log marginal likelihood from the
+unconstrained post-warmup draws. Write the model with \verb{target +=}
+statements: \code{~} drops normalizing constants, as in rstan, and the
+estimate is then wrong. It needs the fit's live model, so a fit restored
+with \code{readRDS()} must be sampled again from a new \code{\link[=stanli_model]{stanli_model()}}.
+With \code{cores > 1}, bridgesampling forks this R session with
+\code{parallel::mclapply()}. A forked process cannot use threads that the
+model runs (\code{threads_per_chain > 1}, \code{reduce_sum} or
+\code{parallel_blas = TRUE}). For such a model, and on Windows, stanli passes
+\code{cores = 1} to bridgesampling instead (with a warning on Unix) and
+evaluates the posterior draws ahead of time with \code{\link[=log_prob_batch]{log_prob_batch()}} on
+\code{cores} native threads. The estimate is the same as with \code{cores = 1},
+except that with \code{parallel_blas = TRUE} it can differ by rounding.
 }

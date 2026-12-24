@@ -39,7 +39,7 @@ matrix gp_dot_prod_cov(array[] vector x, real sigma) {
   if (d == 0) return rep_matrix(sigma_sq, n, n);
   matrix[d, n] X;
   for (j in 1:n) {
-    check_size_match_gp("gp_dot_prod_cov", "x's row", d, "x's other row",
+    check_size_match("gp_dot_prod_cov", "x's row", d, "x's other row",
                         rows(x[j]));
     X[, j] = x[j];
   }
@@ -60,7 +60,7 @@ matrix gp_dot_prod_cov(array[] vector x1, array[] vector x2, real sigma) {
   if (n1 == 0 || n2 == 0) return rep_matrix(0.0, n1, n2);
   for (j in 1:n2) {
     for (i in 1:n1) {
-      check_size_match_gp("dot_product", "size of v1", rows(x1[i]),
+      check_size_match("dot_product", "size of v1", rows(x1[i]),
                           "size of v2", rows(x2[j]));
     }
   }

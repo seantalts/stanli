@@ -3248,6 +3248,47 @@ void check_segmented_soundness_regressions() {
                 expect_321 ? a.safe : !a.safe);
   }
 
+  // #4c: Outer data-For capturing a non-Const/Arg expression (1 + 1) must
+  // evaluate the capture before folding (yielding 6, never 0).
+  for (bool expect_6 : {true, false}) {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId p = b.param(Type::vec(1), true, true);
+    const ValueId p0 = b.extract(p, {b.constant_i32(0)});
+    const ValueId cap =
+        b.binary(BinaryOp::Add, b.constant(1.0), b.constant(1.0));
+    const auto init_arr = b.for_loop(
+        b.constant_i32(1), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], cap)};
+        });
+    const ValueId init_val = init_arr[0];
+    b.for_loop(
+        b.constant_i32(0), b.constant_i32(7), {init_val},
+        [&](ValueId, const std::vector<ValueId>& st) {
+          const ValueId cond =
+              b.cmp(CmpOp::Eq, st[0], b.constant(expect_6 ? 6.0 : 0.0));
+          const ValueId next = b.if_else(
+              cond, [&]() { return std::vector<ValueId>{st[0]}; },
+              [&]() {
+                return std::vector<ValueId>{b.binary(BinaryOp::Add, st[0], p0)};
+              })[0];
+          b.target_add(b.binary(BinaryOp::Mul, next, p0));
+          return std::vector<ValueId>{next};
+        });
+    b.set_results({});
+    int seen = 0;
+    OpId second{};
+    for (OpId oi : m->region(m->functions[fn].body).ops)
+      if (m->op(oi).kind == OpKind::For && ++seen == 2) second = oi;
+    const auto a = analyze_segmented_parfor_loop(*m, fn, second);
+    expect_true(expect_6
+                    ? "#4c outer data-For captured (1+1) folds to 6"
+                    : "#4c outer data-For captured (1+1) does not fold to 0",
+                expect_6 ? a.safe : !a.safe);
+  }
+
   // #5a: isnan(sqrt(p)) non-hole-fill counterexample must be refused.
   {
     auto m = std::make_shared<Module>();
@@ -3318,6 +3359,21 @@ void check_segmented_soundness_regressions() {
     ChunkScope force(ChunkLayer::Loop, 4);
     expect_true("#5b speculative hole-fill outlined",
                 pass_outline_parfor_loops(*m, fn) == 1);
+    {
+      bool saw_bail = false;
+      bool saw_msg = false;
+      for (const auto& site : m->sites) {
+        if (site.opcode == OP_PAR_FOR && site.udata) {
+          const auto& spec = *static_cast<const ParForSpec*>(site.udata.get());
+          saw_msg = !spec.program->module->messages.empty();
+          for (const auto& cs : spec.program->module->sites) {
+            if (cs.opcode == OP_PAR_FOR_BAIL) saw_bail = true;
+          }
+        }
+      }
+      expect_true("#5b uses typed OP_PAR_FOR_BAIL with no message sentinel",
+                  saw_bail && !saw_msg);
+    }
     auto prog = compile_high_module(m, fn, {LiveIn{"p", 2, true, true}});
     const std::vector<double> x_fast = {0.5, 4.0};
     std::vector<double> og_fast(2, 0.0);
@@ -4178,6 +4234,27 @@ void check_segmented_soundness_regressions() {
     const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
     expect_true("R2 #5 nested 128x128 4096-elem carry stays bounded",
                 a.reason.find("memory budget") == std::string::npos);
+  }
+
+  // R2 P2: Carrying an unchanged 10M-element symbolic parameter vector must not
+  // allocate a 10M-double folding frame inside FoldEvaluator.
+  {
+    auto m = std::make_shared<Module>();
+    Builder b(*m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId big_p = b.param(Type::vec(10'000'000), true, true);
+    const ValueId ci0 = b.constant_i32(0);
+    b.for_loop(ci0, b.constant_i32(7), {big_p},
+               [&](ValueId, const std::vector<ValueId>& st) {
+                 b.target_add(b.extract(st[0], {ci0}));
+                 return std::vector<ValueId>{st[0]};
+               });
+    b.set_results({});
+    const int64_t before_bytes = m->n_vals;
+    const auto a = analyze_segmented_parfor_loop(*m, fn, first_top_for(*m, fn));
+    expect_true("R2 P2 10M symbolic carry analyzes safely without huge alloc",
+                a.safe && m->n_vals == before_bytes &&
+                    a.n_readonly_slots == 1 && a.n_data_carried_slots == 0);
   }
 }
 

@@ -9,7 +9,7 @@ import ctypes
 
 # Constants: #define values and enum members.
 # runtime/include/stanli/capi.h
-STANLI_ABI_VERSION = 8
+STANLI_ABI_VERSION = 9
 STANLI_THREADS_PER_CHAIN_AUTO = 0
 STANLI_N_SAMPLER_COLS = 7
 STANLI_PATHFINDER_KHAT = 0
@@ -68,6 +68,10 @@ class stanli_model_opts(ctypes.Structure):
     """Mirrors stanli_model_opts in stanli/capi.h."""
 
 
+class stanli_run_callbacks(ctypes.Structure):
+    """Mirrors stanli_run_callbacks in stanli/capi.h."""
+
+
 class stanli_laplace_whiten_opts(ctypes.Structure):
     """Mirrors stanli_laplace_whiten_opts in stanli/capi.h."""
 
@@ -98,6 +102,10 @@ class stanli_model_threading_info(ctypes.Structure):
 
 class stanli_optimize_opts(ctypes.Structure):
     """Mirrors stanli_optimize_opts in stanli/capi.h."""
+
+
+class stanli_walnuts_opts(ctypes.Structure):
+    """Mirrors stanli_walnuts_opts in stanli/capi.h."""
 
 
 class stanli_pathfinder_init_opts(ctypes.Structure):
@@ -134,6 +142,9 @@ stanli_sample_progress_cb = ctypes.CFUNCTYPE(
     None, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
     ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
 )
+stanli_log_cb = ctypes.CFUNCTYPE(
+    None, ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p,
+)
 stanli_sample_draw_cb = ctypes.CFUNCTYPE(
     None, ctypes.c_int32, ctypes.c_int64, ctypes.POINTER(ctypes.c_double),
     ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
@@ -144,9 +155,6 @@ stanli_draw_cb = ctypes.CFUNCTYPE(
 )
 stanli_path_cb = ctypes.CFUNCTYPE(
     None, ctypes.c_int32, ctypes.c_double, ctypes.c_void_p,
-)
-stanli_log_cb = ctypes.CFUNCTYPE(
-    None, ctypes.c_int32, ctypes.c_char_p, ctypes.c_void_p,
 )
 stanli_function_result_writer = ctypes.CFUNCTYPE(
     ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
@@ -159,15 +167,33 @@ stanli_function_result_writer = ctypes.CFUNCTYPE(
 # Struct fields.
 
 stanli_model_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("threads_per_chain", ctypes.c_int),
-    ("allow_interpreter", ctypes.c_int),
     ("execution_report", ctypes.c_int),
     ("parallel_write_array", ctypes.c_int),
     ("parallel_blas", ctypes.c_int),
 ]
 
+stanli_run_callbacks._fields_ = [
+    ("struct_size", ctypes.c_size_t),
+    ("poll", stanli_sample_poll_cb),
+    ("poll_user", ctypes.c_void_p),
+    ("progress", stanli_sample_progress_cb),
+    ("progress_user", ctypes.c_void_p),
+    ("log", stanli_log_cb),
+    ("log_user", ctypes.c_void_p),
+    ("draw", stanli_sample_draw_cb),
+    ("draw_user", ctypes.c_void_p),
+    ("step", stanli_draw_cb),
+    ("step_user", ctypes.c_void_p),
+    ("path", stanli_path_cb),
+    ("path_user", ctypes.c_void_p),
+    ("interrupted", ctypes.POINTER(ctypes.c_int)),
+]
+
 stanli_laplace_whiten_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("max_outer", ctypes.c_int),
     ("inner_iter", ctypes.c_int),
@@ -181,6 +207,7 @@ stanli_laplace_whiten_opts._fields_ = [
 ]
 
 stanli_whitening_report._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("n", ctypes.c_int64),
     ("n_latent", ctypes.c_int64),
     ("n_theta", ctypes.c_int64),
@@ -201,6 +228,7 @@ stanli_whitening_report._fields_ = [
 ]
 
 stanli_sample_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("chains", ctypes.c_int),
     ("chain_id", ctypes.c_int),
@@ -216,16 +244,24 @@ stanli_sample_opts._fields_ = [
     ("resume_in", ctypes.POINTER(ctypes.c_void_p)),
     ("resume_in_len", ctypes.POINTER(ctypes.c_size_t)),
     ("resume_out", ctypes.c_void_p),
+    ("refresh", ctypes.c_int),
+    ("compute_values", ctypes.c_int),
+    ("log_messages", ctypes.c_int),
+    ("allow_relaxed", ctypes.c_int),
 ]
 
 stanli_sample_report._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("warmup_seconds", ctypes.c_double),
     ("sampling_seconds", ctypes.c_double),
     ("n_divergent", ctypes.c_int64),
     ("n_max_treedepth", ctypes.c_int64),
+    ("n_grad_evals", ctypes.c_int64),
+    ("setup_seconds", ctypes.c_double),
 ]
 
 stanli_metric_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("metric", ctypes.c_int),
     ("inv_metric", ctypes.POINTER(ctypes.c_double)),
     ("step_size", ctypes.c_double),
@@ -236,6 +272,7 @@ stanli_metric_opts._fields_ = [
 ]
 
 stanli_adapt_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("gamma", ctypes.c_double),
     ("kappa", ctypes.c_double),
     ("t0", ctypes.c_double),
@@ -246,6 +283,7 @@ stanli_adapt_opts._fields_ = [
 ]
 
 stanli_model_threading_info._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("threads_per_chain", ctypes.c_int32),
     ("threads_auto", ctypes.c_int32),
     ("reduce_sum_count", ctypes.c_int64),
@@ -256,6 +294,7 @@ stanli_model_threading_info._fields_ = [
 ]
 
 stanli_optimize_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("chain_id", ctypes.c_int),
     ("iter", ctypes.c_int),
@@ -271,7 +310,19 @@ stanli_optimize_opts._fields_ = [
     ("init", ctypes.POINTER(ctypes.c_double)),
 ]
 
+stanli_walnuts_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
+    ("seed", ctypes.c_uint32),
+    ("chain_id", ctypes.c_int),
+    ("warmup", ctypes.c_int),
+    ("samples", ctypes.c_int),
+    ("max_error", ctypes.c_double),
+    ("init_radius", ctypes.c_double),
+    ("init", ctypes.POINTER(ctypes.c_double)),
+]
+
 stanli_pathfinder_init_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("num_iterations", ctypes.c_int),
     ("num_elbo_draws", ctypes.c_int),
     ("history_size", ctypes.c_int),
@@ -279,6 +330,7 @@ stanli_pathfinder_init_opts._fields_ = [
 ]
 
 stanli_fixed_param_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("chains", ctypes.c_int),
     ("chain_id", ctypes.c_int),
@@ -290,6 +342,7 @@ stanli_fixed_param_opts._fields_ = [
 ]
 
 stanli_laplace_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("draws", ctypes.c_int),
     ("jacobian", ctypes.c_int),
@@ -298,6 +351,7 @@ stanli_laplace_opts._fields_ = [
 ]
 
 stanli_pathfinder_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("chain_id", ctypes.c_int),
     ("num_paths", ctypes.c_int),
@@ -320,6 +374,7 @@ stanli_pathfinder_opts._fields_ = [
 ]
 
 stanli_variational_opts._fields_ = [
+    ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
     ("chain_id", ctypes.c_int),
     ("algorithm", ctypes.c_int),
@@ -358,6 +413,7 @@ stanli_function_argument._fields_ = [
 # Every struct above, by its C name.
 STRUCTS = {
     "stanli_model_opts": stanli_model_opts,
+    "stanli_run_callbacks": stanli_run_callbacks,
     "stanli_laplace_whiten_opts": stanli_laplace_whiten_opts,
     "stanli_whitening_report": stanli_whitening_report,
     "stanli_sample_opts": stanli_sample_opts,
@@ -366,6 +422,7 @@ STRUCTS = {
     "stanli_adapt_opts": stanli_adapt_opts,
     "stanli_model_threading_info": stanli_model_threading_info,
     "stanli_optimize_opts": stanli_optimize_opts,
+    "stanli_walnuts_opts": stanli_walnuts_opts,
     "stanli_pathfinder_init_opts": stanli_pathfinder_init_opts,
     "stanli_fixed_param_opts": stanli_fixed_param_opts,
     "stanli_laplace_opts": stanli_laplace_opts,
@@ -382,25 +439,20 @@ PROTOTYPES = {
     "stanli_abi_version": (ctypes.c_int, []),
     "stanli_has_embedded_stanc": (ctypes.c_int, []),
     "stanli_model_opts_init": (None, [ctypes.POINTER(stanli_model_opts)]),
+    "stanli_run_callbacks_init": (None, [
+        ctypes.POINTER(stanli_run_callbacks),
+    ]),
     "stanli_model_new_with_opts": (ctypes.c_void_p, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(stanli_model_opts),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_model_new_from_stan_with_opts": (ctypes.c_void_p, [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(stanli_model_opts),
-        ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_model_new_from_stan_named": (ctypes.c_void_p, [
+    "stanli_model_new_from_stan": (ctypes.c_void_p, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.POINTER(stanli_model_opts), ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_stan_to_mir_with_opts": (ctypes.c_void_p, [
-        ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.c_size_t,
-        ctypes.c_char_p, ctypes.c_size_t,
-    ]),
     "stanli_compile_stan": (ctypes.c_void_p, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.c_size_t,
+        ctypes.c_size_t, ctypes.c_int,
     ]),
     "stanli_compilation_mir": (ctypes.c_char_p, [ctypes.c_void_p]),
     "stanli_compilation_error": (ctypes.c_char_p, [ctypes.c_void_p]),
@@ -412,10 +464,6 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.c_int64,
     ]),
     "stanli_compilation_free": (None, [ctypes.c_void_p]),
-    "stanli_compile_stan_for_model": (ctypes.c_void_p, [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.c_size_t,
-    ]),
     "stanli_data_declarations_new": (ctypes.c_void_p, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
     ]),
@@ -450,15 +498,11 @@ PROTOTYPES = {
     "stanli_message_queue_take": (ctypes.c_void_p, [ctypes.c_void_p]),
     "stanli_set_thread_message_queue": (ctypes.c_void_p, [ctypes.c_void_p]),
     "stanli_build_id": (ctypes.c_char_p, []),
-    "stanli_bridgestan_data": (ctypes.c_void_p, [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-        ctypes.c_size_t,
-    ]),
     "stanli_model_bridgestan_data": (ctypes.c_void_p, [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_exact_lp": (ctypes.c_int, []),
+    "stanli_model_has_print": (ctypes.c_int, [ctypes.c_void_p]),
     "stanli_reduce_sum_count": (ctypes.c_int, [ctypes.c_void_p]),
     "stanli_n_reduce_sum_fallbacks": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_reduce_sum_fallback": (ctypes.c_char_p, [
@@ -473,19 +517,11 @@ PROTOTYPES = {
     "stanli_n_unconstrained": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_unconstrain_inits": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_double),
-        ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_unconstrain_inits_partial": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_double),
         ctypes.c_size_t, ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_grad": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-    ]),
-    "stanli_grad_err": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
@@ -497,22 +533,10 @@ PROTOTYPES = {
     "stanli_hessian": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_hessian_with_poll": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_sample_poll_cb,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
-        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
+        ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_model_whiten": (ctypes.c_void_p, [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
-        ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_model_whiten_lowrank": (ctypes.c_void_p, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
         ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64),
         ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
@@ -552,9 +576,11 @@ PROTOTYPES = {
     "stanli_laplace_whiten": (ctypes.c_void_p, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int64,
         ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(stanli_laplace_whiten_opts), stanli_sample_poll_cb,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
-        ctypes.c_size_t,
+        ctypes.POINTER(stanli_laplace_whiten_opts),
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_whitening_report_init": (None, [
+        ctypes.POINTER(stanli_whitening_report),
     ]),
     "stanli_whitening_get_report": (None, [
         ctypes.c_void_p, ctypes.POINTER(stanli_whitening_report),
@@ -588,10 +614,16 @@ PROTOTYPES = {
     ]),
     "stanli_thread_safe": (ctypes.c_int, []),
     "stanli_accelerated_kernels": (ctypes.c_int, []),
+    "stanli_sample_report_init": (None, [
+        ctypes.POINTER(stanli_sample_report),
+    ]),
     "stanli_metric_opts_init": (None, [ctypes.POINTER(stanli_metric_opts)]),
     "stanli_adapt_opts_init": (None, [ctypes.POINTER(stanli_adapt_opts)]),
     "stanli_adapt_opts_check": (ctypes.c_int, [
         ctypes.POINTER(stanli_adapt_opts), ctypes.c_char_p, ctypes.c_size_t,
+    ]),
+    "stanli_model_threading_info_init": (None, [
+        ctypes.POINTER(stanli_model_threading_info),
     ]),
     "stanli_model_get_threading_info": (None, [
         ctypes.c_void_p, ctypes.POINTER(stanli_model_threading_info),
@@ -600,25 +632,12 @@ PROTOTYPES = {
         ctypes.POINTER(stanli_sample_opts), ctypes.POINTER(stanli_metric_opts),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_sample_multi_metric": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.POINTER(stanli_sample_opts),
-        ctypes.POINTER(stanli_metric_opts), ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_sample_progress_cb,
-        ctypes.c_void_p, stanli_sample_poll_cb, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(stanli_sample_report),
-        ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_sample_multi_stream": (ctypes.c_int, [
+    "stanli_sample": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_sample_opts),
         ctypes.POINTER(stanli_metric_opts), ctypes.POINTER(stanli_adapt_opts),
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_sample_draw_cb,
-        ctypes.c_void_p, stanli_sample_progress_cb, ctypes.c_void_p,
-        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-        ctypes.POINTER(stanli_sample_report), ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
+        ctypes.POINTER(stanli_sample_report), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_resume_size": (ctypes.c_size_t, [ctypes.c_void_p]),
     "stanli_sampler_column_name": (ctypes.c_char_p, [ctypes.c_int]),
@@ -636,21 +655,10 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_diagnose_text": (ctypes.c_int64, [
-        ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64,
-        ctypes.c_int64, ctypes.POINTER(ctypes.c_char_p),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_char_p,
-        ctypes.c_size_t,
-    ]),
     "stanli_sampling_warnings": (ctypes.c_int64, [
         ctypes.POINTER(stanli_sample_opts),
         ctypes.POINTER(stanli_sample_report), ctypes.POINTER(ctypes.c_double),
         ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_diagnose_counts": (ctypes.c_int, [
-        ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64,
-        ctypes.c_int64, ctypes.POINTER(ctypes.c_double), ctypes.c_int,
-        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
     ]),
     "stanli_optimize_opts_init": (None, [
         ctypes.POINTER(stanli_optimize_opts),
@@ -661,14 +669,8 @@ PROTOTYPES = {
     "stanli_optimize": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_optimize_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_optimize_with_poll": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.POINTER(stanli_optimize_opts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_sample_poll_cb,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
-        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
+        ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_n_constrained": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_constrained_name": (ctypes.c_char_p, [
@@ -685,45 +687,18 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double),
     ]),
-    "stanli_sample_stream_stats_init": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_double, ctypes.POINTER(ctypes.c_double),
+    "stanli_walnuts_opts_init": (None, [ctypes.POINTER(stanli_walnuts_opts)]),
+    "stanli_sample_walnuts": (ctypes.c_int, [
+        ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_draw_cb, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_sample_walnuts_stream": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_double, ctypes.POINTER(ctypes.c_double), stanli_draw_cb,
-        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_sample_walnuts_stats_init": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_double, ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_draw_cb, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_sample_walnuts_values_with_poll": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_double, ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_draw_cb, ctypes.c_void_p, stanli_sample_poll_cb,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
-        ctypes.c_size_t,
     ]),
     "stanli_run_pathfinder": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_path_cb, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_run_pathfinder_values_with_poll": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), stanli_path_cb, ctypes.c_void_p,
-        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_pathfinder_init_opts_init": (None, [
@@ -735,22 +710,14 @@ PROTOTYPES = {
     ]),
     "stanli_pathfinder_inits": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double), stanli_path_cb, ctypes.c_void_p,
+        ctypes.POINTER(stanli_pathfinder_init_opts),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_pathfinder_inits_with_poll": (ctypes.c_int, [
+    "stanli_pathfinder_mean": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
-        ctypes.POINTER(ctypes.c_double), stanli_path_cb, ctypes.c_void_p,
-        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_pathfinder_mean_with_poll": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), stanli_sample_poll_cb,
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_char_p,
-        ctypes.c_size_t,
     ]),
     "stanli_pathfinder_start_draws": (ctypes.c_int, [ctypes.c_int64]),
     "stanli_fixed_param_opts_init": (None, [
@@ -766,8 +733,7 @@ PROTOTYPES = {
     "stanli_fixed_param": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_fixed_param_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_log_cb, ctypes.c_void_p, stanli_sample_poll_cb, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_laplace_opts_init": (None, [ctypes.POINTER(stanli_laplace_opts)]),
     "stanli_laplace_opts_check": (ctypes.c_int, [
@@ -777,8 +743,7 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(stanli_laplace_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_log_cb, ctypes.c_void_p, stanli_sample_poll_cb, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_pathfinder_opts_init": (None, [
         ctypes.POINTER(stanli_pathfinder_opts),
@@ -794,8 +759,7 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(stanli_pathfinder_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_int64), stanli_log_cb, ctypes.c_void_p,
-        stanli_sample_poll_cb, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_variational_opts_init": (None, [
@@ -809,8 +773,7 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(stanli_variational_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        stanli_log_cb, ctypes.c_void_p, stanli_sample_poll_cb, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_wa_n_columns": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_n_output_columns": (ctypes.c_int64, [ctypes.c_void_p]),
@@ -821,15 +784,13 @@ PROTOTYPES = {
     "stanli_wa_column_name": (ctypes.c_char_p, [
         ctypes.c_void_p, ctypes.c_int64,
     ]),
-    "stanli_wa_seed": (None, [ctypes.c_void_p, ctypes.c_uint32]),
-    "stanli_wa_seed_chain": (None, [
+    "stanli_wa_seed": (None, [
         ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
     ]),
     "stanli_wa_row": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double),
     ]),
-    "stanli_warnings": (ctypes.c_char_p, [ctypes.c_void_p]),
     "stanli_model_n_compiler_messages": (ctypes.c_int64, [ctypes.c_void_p]),
     "stanli_model_compiler_message_kind": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_int64,
@@ -859,10 +820,6 @@ PROTOTYPES = {
     "stanli_mir_has_transformed_data_rng": (ctypes.c_int, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
     ]),
-    "stanli_n_interpreter_fallbacks": (ctypes.c_int64, [ctypes.c_void_p]),
-    "stanli_interpreter_fallback": (ctypes.c_char_p, [
-        ctypes.c_void_p, ctypes.c_int64,
-    ]),
     # runtime/include/stanli/function.hpp
     "stanli_function_new_from_stan": (ctypes.c_void_p, [
         ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t,
@@ -874,6 +831,7 @@ PROTOTYPES = {
     "stanli_function_set_execution_report": (None, [
         ctypes.c_void_p, ctypes.c_int,
     ]),
+    "stanli_function_has_print": (ctypes.c_int, [ctypes.c_void_p]),
     "stanli_function_call": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.c_void_p, stanli_function_result_writer,
         ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
@@ -924,10 +882,6 @@ def check_layouts(lib, mirrors=None):
         runtime.setdefault(e.type.decode(), (e.type_size, {}))[1][
             e.field.decode()] = (e.offset, e.size)
     for name, mirror in mirrors.items():
-        if (name == "stanli_pathfinder_init_opts"
-                and not hasattr(
-                    lib, "stanli_pathfinder_init_opts_init")):
-            continue
         type_size, fields = runtime.get(name, (None, {}))
         ours = {f: (getattr(mirror, f).offset,
                     getattr(mirror, f).size)

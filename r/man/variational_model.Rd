@@ -23,21 +23,21 @@ variational_model(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{algorithm}{`"meanfield"` for independent normals, `"fullrank"` for a
+\item{algorithm}{\code{"meanfield"} for independent normals, \code{"fullrank"} for a
 normal with a full covariance matrix.}
 
-\item{seed}{Optional integer seed, or `NULL` (default) to draw one from
+\item{seed}{Optional integer seed, or \code{NULL} (default) to draw one from
 R's RNG. Also the model-construction seed for this run when transformed
-data draws from it; see [stanli_model()].}
+data draws from it; see \code{\link[=stanli_model]{stanli_model()}}.}
 
 \item{iter}{Maximum number of iterations.}
 
 \item{grad_samples, elbo_samples}{Monte Carlo draws for each gradient and
 for each evaluation of the lower bound.}
 
-\item{eta}{Step size. Used as given when `adapt_engaged` is `FALSE`.}
+\item{eta}{Step size. Used as given when \code{adapt_engaged} is \code{FALSE}.}
 
 \item{adapt_engaged}{Choose the step size by a short search first.}
 
@@ -51,7 +51,7 @@ is taken as converged.}
 \item{draws}{Number of draws to take from the approximation.}
 
 \item{init}{Optional starting point on the unconstrained scale; see
-[unconstrain()].}
+\code{\link[=unconstrain]{unconstrain()}}.}
 
 \item{init_radius}{Random starts are drawn uniform(-r, r); 0 starts at the
 origin.}
@@ -60,31 +60,31 @@ origin.}
 table of lower-bound values. 0 prints nothing.}
 }
 \value{
-A `stanli_fit` with one chain of `draws` draws. Its `sampler`
-  element holds `lp__`, the log density at each draw, and `lp_approx__`,
-  the approximation's unnormalized log density there. `mean` holds every
-  column at the mean of the approximation, and `report$sampling_seconds`
-  the wall time of the run.
+A \code{stanli_fit} with one chain of \code{draws} draws. Its \code{sampler}
+element holds \code{lp__}, the log density at each draw, and \code{lp_approx__},
+the approximation's unnormalized log density there. \code{mean} holds every
+column at the mean of the approximation, and \code{report$sampling_seconds}
+the wall time of the run.
 }
 \description{
 Fits a normal approximation on the unconstrained scale by stochastic
 gradient ascent on the evidence lower bound, then draws from it. This is
-Stan's own ADVI, the algorithm behind CmdStan's `variational` method and
-`rstan::vb()`, with their defaults.
+Stan's own ADVI, the algorithm behind CmdStan's \code{variational} method and
+\code{rstan::vb()}, with their defaults.
 }
 \details{
 The approximation is not checked against the posterior. ADVI can
-  stop early at a poor optimum, and a mean-field fit ignores correlation
-  by construction, so compare with [sample_model()] before relying on the
-  spread of the draws. Reaching `iter` without converging is reported as a
-  warning and the fit reached so far is returned.
+stop early at a poor optimum, and a mean-field fit ignores correlation
+by construction, so compare with \code{\link[=sample_model]{sample_model()}} before relying on the
+spread of the draws. Reaching \code{iter} without converging is reported as a
+warning and the fit reached so far is returned.
 
-  Stan measures the lower bound with every constant of the log density
-  included. stanli evaluates the density `lp__` reports, which leaves out
-  the constants of `~` statements, so for a model written with them the
-  lower bound printed here differs from CmdStan's by a constant. The
-  gradients and the random stream are the same, but the stopping rule is
-  a relative change of the bound, so the fit can stop on a different
-  iteration than CmdStan's with the same seed. A model that uses
-  `target +=` throughout, as brms models do, is unaffected.
+Stan measures the lower bound with every constant of the log density
+included. stanli evaluates the density \code{lp__} reports, which leaves out
+the constants of \code{~} statements, so for a model written with them the
+lower bound printed here differs from CmdStan's by a constant. The
+gradients and the random stream are the same, but the stopping rule is
+a relative change of the bound, so the fit can stop on a different
+iteration than CmdStan's with the same seed. A model that uses
+\verb{target +=} throughout, as brms models do, is unaffected.
 }

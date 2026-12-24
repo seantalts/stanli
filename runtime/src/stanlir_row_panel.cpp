@@ -100,31 +100,6 @@ bool is_pure_panel_elemwise(const Op& op) {
   }
 }
 
-bool is_elemwise_panel_kernel(const Module& m, const Op& op) {
-  if (op.kind != OpKind::CallKernel || op.n_out != 1 ||
-      static_cast<KernelCall>(op.sub) != KernelCall::Forward ||
-      op.n_regions != 0 || (op.flags & kEffect) != 0)
-    return false;
-  const KernelSite& s = m.sites[op.aux];
-  if (s.stateful || s.make_state || s.udata != nullptr || !s.idata.empty())
-    return false;
-  if (op.n_in == 1) {
-    if (s.opcode == OP_TANHV || s.opcode == OP_INV_LOGIT ||
-        s.opcode == OP_NEG || s.opcode == OP_LOGV || s.opcode == OP_EXPV ||
-        s.opcode == OP_LOG1M || s.opcode == OP_LOG1P_EXP ||
-        s.opcode == OP_SQRT || s.opcode == OP_SQUARE || s.opcode == OP_ABS ||
-        is_table_unary(s.opcode)) {
-      return true;
-    }
-    return false;
-  }
-  if (op.n_in == 2) {
-    return s.opcode == OP_ADD || s.opcode == OP_SUB || s.opcode == OP_MUL ||
-           s.opcode == OP_DIV;
-  }
-  return false;
-}
-
 // Matches a literal `For(lo, hi)` consumer loop whose body extracts y[r],
 // gathers row v[r, :] = Gather(v, {0, N, ..., (K-1)*N} + r), runs
 // OP_CATEGORICAL(kCategoricalScalarOutcome | kCategoricalLogit), and adds the
@@ -542,31 +517,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         continue;
       }
 
-      // 1b. Vectorized elementwise CallKernel (OP_TANHV, OP_INV_LOGIT,
-      //     OP_ADD/SUB/MUL/DIV/NEG, table unary kernels).
-      if (is_elemwise_panel_kernel(m, uop)) {
-        const ValueId uo = m.out(uop, 0);
-        const Type& ut = m.type(uo);
-        int64_t u_cols = 0;
-        if (ut.elem == Elem::F64 && ut.rank == 1 && ut.dims[0] % N == 0 &&
-            ut.dims[0] > 0)
-          u_cols = ut.dims[0] / N;
-        else if (ut.elem == Elem::F64 && ut.rank == 2 && ut.dims[0] == N &&
-                 ut.dims[1] > 0)
-          u_cols = ut.dims[1];
-        else
-          return false;
-        for (int k = 0; k < uop.n_in; ++k) {
-          const int64_t sz = m.type(m.in(uop, k)).size();
-          if (sz != 1 && sz != N * u_cols) return false;
-        }
-        plan.sunk_ops.push_back(uoi);
-        plan.sunk_op_set.insert(uoi.v);
-        plan.sunk_cols[uo.v] = u_cols;
-        total_cols += u_cols;
-        work.push_back(uo);
-        continue;
-      }
+      // 1b. Vectorized elementwise CallKernel (OP_TANHV, etc.)? Removed:
+      // canonical High-IR elementwise ops are handled in branch 1 above.
 
       // 2. Column-major Concat (append_col) of N-row inputs.
       if (uop.kind == OpKind::Concat && uop.n_out == 1 && uop.n_in >= 2) {

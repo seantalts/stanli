@@ -2,8 +2,8 @@
 // - Compiler worker: loads only stanli-compiler.js (stanc3 -> portable MIR)
 //   and handles {cmd: "compile"} or {cmd: "preload", stanc: true, wasm: false}.
 // - Sampling worker: loads only stanli.js / stanli.wasm and handles
-//   {cmd: "run", mir, ...}, {cmd: "diagnose", ...}, or
-//   {cmd: "preload", stanc: false, wasm: true}.
+//   {cmd: "run", ...}, {cmd: "releaseModel", modelId}, {cmd: "diagnose", ...},
+//   or {cmd: "preload", stanc: false, wasm: true}.
 // Each heavy artifact is loaded lazily on first use so neither role pays for
 // the other.
 "use strict";
@@ -13,11 +13,15 @@
 // load is forgotten once it has rejected, and the next request that needs the
 // runtime tries again.
 let ready = null;
+let moduleInstance = null;
 function runtime() {
   if (!ready) {
     if (typeof globalThis.createStanli !== "function")
       importScripts("stanli.js");
-    const p = createStanli();
+    const p = createStanli().then((M) => {
+      moduleInstance = M;
+      return M;
+    });
     ready = p;
     p.catch(() => { if (ready === p) ready = null; });
   }
@@ -129,41 +133,6 @@ function compileMir(code, modelOnly = true) {
   return { mir: String(sc.result), warnings };
 }
 
-// Cooperative abort flag backed by an optional 4-byte SharedArrayBuffer.
-// Read via Atomics.load inside C poll callbacks and between phases so Stop
-// leaves warmed workers, WASM memory, JIT code, and stanc3 intact.
-function cancelProbe(req) {
-  const view = req.cancel ? new Int32Array(req.cancel) : null;
-  return {
-    active: view !== null,
-    isCancelled: () => view !== null && Atomics.load(view, 0) !== 0,
-  };
-}
-
-function withCancelReady(cancel, fn) {
-  if (!cancel.active) return fn();
-  postMessage({ cancelReady: true });
-  try {
-    return fn();
-  } finally {
-    postMessage({ cancelReady: false });
-  }
-}
-
-// Allocate cooperative-abort poll plumbing in `scope` when `cancel.active` is
-// true, invoke `fn(pollPtr, interruptedPtr)`, and return `{ rc, interrupted }`.
-function withPoll(M, scope, cancel, invoke) {
-  const interruptedPtr = cancel.active ? scope.alloc(4) : 0;
-  if (interruptedPtr)
-    new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] = 0;
-  const pollPtr = cancel.active
-      ? scope.addFn(() => cancel.isCancelled() ? 1 : 0, "ii") : 0;
-  const rc = invoke(pollPtr, interruptedPtr);
-  const interrupted = interruptedPtr !== 0 &&
-      new Int32Array(M.HEAPF64.buffer, interruptedPtr, 1)[0] !== 0;
-  return { rc, interrupted };
-}
-
 // Transpose row-major `samples x width` doubles straight out of WASM memory
 // into column-major JS storage, avoiding an extra draw-major copy.
 function transposeCols(M, valuesPtr, samples, width) {
@@ -225,28 +194,25 @@ function diagnose(M, req) {
 //
 // The NUTS and WALNUTS chains take the same (seed, chain id), so Pathfinder
 // and a chain given the same pair start from the exact same point.
-function samplePathfinder(M, model, req, samples, width, cancel, errPtr,
-                          errLen) {
+function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
   return withWasmScope(M, (scope) => {
     const valuesPtr = scope.alloc(8 * samples * width);
     const sumPtr = scope.alloc(8 * 4);
     const path = [];
+    const co = structLayout(M, "stanli_run_callbacks");
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_run_callbacks_init(runCbPtr);
     const cbPtr = scope.addFn((iter, lp) => {
-      if (cancel.isCancelled()) return;
       path.push({ iter, lp });
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
-    const { rc, interrupted } = withPoll(
-        M, scope, cancel, (pollPtr, interruptedPtr) =>
-            M._stanli_run_pathfinder_values_with_poll(
-                model, req.seed >>> 0, chainIdOf(req), samples, 0, 0, 0,
-                valuesPtr, sumPtr, cbPtr, 0, pollPtr, 0, interruptedPtr,
-                errPtr, errLen));
+    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    const rc = M._stanli_run_pathfinder(
+        model, req.seed >>> 0, chainIdOf(req), samples, 0, 0, 0,
+        valuesPtr, sumPtr, runCbPtr, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    if (interrupted) return { cancelled: true, cols: null, pf: null };
     const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
     return {
-      cancelled: false,
       cols: transposeCols(M, valuesPtr, samples, width),
       pf: { path, khat: sum[0], selectedIter: sum[1], selectedElbo: sum[2],
             elapsedMs: sum[3] },
@@ -258,7 +224,7 @@ function samplePathfinder(M, model, req, samples, width, cancel, errPtr,
 // this worker's NUTS chain. A page runs chains in separate workers, each
 // with its own (seed, chain id), so the starts and subsequent chains
 // reproduce together without sharing mutable WASM state.
-function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
+function runPathfinderInit(M, model, req, initPtr, errPtr, errLen) {
   const opts = req.pathfinderInit;
   return withWasmScope(M, (scope) => {
     const po = structLayout(M, "stanli_pathfinder_init_opts");
@@ -276,25 +242,20 @@ function runPathfinderInit(M, model, req, initPtr, cancel, errPtr, errLen) {
                        optsPtr + po.fields.init_radius, 1)[0] = opts.initRadius;
     if (M._stanli_pathfinder_init_opts_check(optsPtr, errPtr, errLen) !== 0)
       throw new RangeError("pathfinderInit: " + M.UTF8ToString(errPtr));
-    const numIterations = getI32("num_iterations");
-    const numElboDraws = getI32("num_elbo_draws");
-    const historySize = getI32("history_size");
-    const initRadius = new Float64Array(
-        M.HEAPF64.buffer, optsPtr + po.fields.init_radius, 1)[0];
+    const co = structLayout(M, "stanli_run_callbacks");
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_run_callbacks_init(runCbPtr);
     const cbPtr = scope.addFn((iter, lp) => {
-      if (req.live && !cancel.isCancelled())
+      if (req.live)
         postMessage({ live: { phase: "pathfinder-init", iter, lp } });
     }, "vidi");
-    const { rc, interrupted } = withPoll(
-        M, scope, cancel, (pollPtr, interruptedPtr) =>
-            M._stanli_pathfinder_inits_with_poll(
-                model, req.seed >>> 0, chainIdOf(req), 1, numIterations,
-                numElboDraws, historySize, initRadius, initPtr,
-                cbPtr, 0, pollPtr, 0, interruptedPtr, errPtr, errLen));
+    new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
+    const rc = M._stanli_pathfinder_inits(
+        model, req.seed >>> 0, chainIdOf(req), 1, optsPtr, initPtr,
+        runCbPtr, errPtr, errLen);
     if (rc !== 0)
       throw new Error("Pathfinder initialization failed: " +
                       M.UTF8ToString(errPtr));
-    return interrupted;
   });
 }
 
@@ -334,14 +295,17 @@ function readLayout(M, type) {
 // columns (column-major, one column of `samples` draws after another), the
 // sampler columns (draw-major), and the run's maximum treedepth.
 function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
-                    cancel, errPtr, errLen) {
+                    errPtr, errLen) {
   return withWasmScope(M, (scope) => {
     const so = structLayout(M, "stanli_sample_opts");
     const mo = structLayout(M, "stanli_metric_opts");
+    const co = structLayout(M, "stanli_run_callbacks");
     const optsPtr = scope.alloc(so.size);
     const metricPtr = scope.alloc(mo.size);
+    const runCbPtr = scope.alloc(co.size);
     M._stanli_sample_opts_init(optsPtr);
     M._stanli_metric_opts_init(metricPtr);
+    M._stanli_run_callbacks_init(runCbPtr);
     const u32 = (field, v) =>
       new Uint32Array(M.HEAPF64.buffer, optsPtr + so.fields[field], 1)[0] = v;
     const i32 = (field, v) =>
@@ -351,6 +315,7 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
     i32("chain_id", chainIdOf(req));
     i32("warmup", warmup);
     i32("samples", samples);
+    i32("refresh", live ? 1 : 0);
     new Float64Array(M.HEAPF64.buffer, optsPtr + so.fields.delta, 1)[0] =
         +req.delta;
     if (initPtr) u32("inits", initPtr);
@@ -363,20 +328,18 @@ function sampleNuts(M, model, req, warmup, samples, initPtr, width, live,
     // refresh 1 calls back after every transition; the row of a sampling
     // transition is already in `values` then.
     const cbPtr = !live ? 0 : scope.addFn((chain, iteration, total, isWarmup) => {
-      if (cancel.isCancelled()) return;
       const i = Number(iteration) - 1;
       if (isWarmup) live.onWarmup(i);
       else live.onRow(i - warmup, valuesPtr + 8 * (i - warmup) * width);
     }, "vijjijji");
-    const { rc, interrupted } = withPoll(
-        M, scope, cancel, (pollPtr, interruptedPtr) =>
-            M._stanli_sample_multi_metric(
-                model, optsPtr, metricPtr, live ? 1 : 0, 0, statsPtr, valuesPtr,
-                cbPtr, 0, pollPtr, 0, interruptedPtr, 0, errPtr, errLen));
+    if (cbPtr)
+      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.progress, 1)[0] =
+          cbPtr;
+    const rc = M._stanli_sample(
+        model, optsPtr, metricPtr, 0, 0, statsPtr, valuesPtr,
+        runCbPtr, 0, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    if (interrupted) return { cancelled: true };
     return {
-      cancelled: false,
       cols: transposeCols(M, valuesPtr, samples, width),
       stats: M.HEAPF64.slice(statsPtr / 8, statsPtr / 8 + samples * 7),
       maxDepth: new Int32Array(M.HEAPF64.buffer,
@@ -432,44 +395,52 @@ function liveStream(M, names, nLive, warmup, samples) {
 // the draw callback, matching NUTS and avoiding callback re-entrancy on the
 // model handle. WALNUTS's tunable is the max Hamiltonian error per macro step,
 // and 0 asks the runtime for its default.
-function sampleWalnuts(M, model, req, warmup, samples, width, live, cancel,
+function sampleWalnuts(M, model, req, warmup, samples, width, live,
                        errPtr, errLen) {
   return withWasmScope(M, (scope) => {
+    const wo = structLayout(M, "stanli_walnuts_opts");
+    const co = structLayout(M, "stanli_run_callbacks");
+    const wOptsPtr = scope.alloc(wo.size);
+    const runCbPtr = scope.alloc(co.size);
+    M._stanli_walnuts_opts_init(wOptsPtr);
+    M._stanli_run_callbacks_init(runCbPtr);
+    new Uint32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.seed, 1)[0] =
+        req.seed >>> 0;
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.chain_id, 1)[0] =
+        chainIdOf(req);
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.warmup, 1)[0] =
+        warmup;
+    new Int32Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.samples, 1)[0] =
+        samples;
+    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.max_error, 1)[0] =
+        +req.maxError || 0;
+    new Float64Array(M.HEAPF64.buffer, wOptsPtr + wo.fields.init_radius, 1)[0] =
+        2;
     const valuesPtr = scope.alloc(8 * samples * width);
     const cbPtr = !live ? 0 : scope.addFn((i, wu) => {
-      if (cancel.isCancelled()) return;
       if (wu) live.onWarmup(i);
       else live.onRow(i, valuesPtr + 8 * i * width);
     }, "viii");
+    if (cbPtr)
+      new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.step, 1)[0] =
+          cbPtr;
     // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
     // counterpart for most NUTS sampler columns, so it returns no stats.
-    const { rc, interrupted } = withPoll(
-        M, scope, cancel, (pollPtr, interruptedPtr) =>
-            M._stanli_sample_walnuts_values_with_poll(
-                model, req.seed >>> 0, chainIdOf(req), warmup, samples,
-                +req.maxError || 0, 2, 0, 0, 0, valuesPtr, cbPtr, 0, pollPtr,
-                0, interruptedPtr, errPtr, errLen));
+    const rc = M._stanli_sample_walnuts(
+        model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
-    if (interrupted) return { cancelled: true, cols: null };
     return {
-      cancelled: false,
       cols: transposeCols(M, valuesPtr, samples, width),
     };
   });
 }
 
-// The model of the last run on this worker, kept for the next run with the
-// same MIR and data. Building a model decodes the MIR, parses the data,
-// runs transformed data, lowers and optimizes the program and, where the
-// JIT is on, compiles it to WebAssembly, so a second chain or a second
-// sampler on the same worker starts at once. A model whose transformed data draws from an RNG depends
-// on the seed too (stanli_transformed_data_rng); any other model can run
-// with any seed. Sampling leaves no state in the model that the next run
-// would see: each run seeds its own streams. Only one model is kept, it is
-// freed before another is built, and a failed run frees it, since the run
-// may have stopped partway. Terminating the worker frees it with the rest
-// of WASM memory.
-let cached = null;  // {mir, dataJson, seed, tdRng, model}
+// Authoritative cache residency lives on the main thread (js/index.mjs), which
+// assigns a monotonic `modelId` on every build miss and omits `mir`/`dataJson`
+// on cache hits. The worker keeps only `{id, tdRng, model}` — zero retained
+// MIR or JSON strings in the worker JS heap. Only one model is kept, it is
+// freed before another is built, and a failed build/run frees it.
+let cached = null;  // {id, tdRng, model}
 
 function releaseModel(M) {
   if (!cached) return;
@@ -478,19 +449,27 @@ function releaseModel(M) {
   M._stanli_model_free(model);
 }
 
-// The model for (mir, dataJson, seed): the cached one when it fits, or a
-// new one, which then takes its place in the cache.
-function modelFor(M, mir, dataJson, seed, errPtr, errLen, say) {
-  if (cached && cached.mir === mir && cached.dataJson === dataJson &&
-      (!cached.tdRng || cached.seed === seed))
+// Whether `req` matches the cached model handle by authoritative `modelId`.
+function canReuseModel(req) {
+  return req.modelId != null && cached && cached.id === req.modelId;
+}
+
+// The model for `req`: the cached one when its `modelId` matches, or a new
+// one built from `req.mir` and `req.dataJson`, which then replaces the cache.
+function modelFor(M, req, errPtr, errLen, say) {
+  if (canReuseModel(req))
     return { model: cached.model, reused: true, tdRng: cached.tdRng };
+  if (!req.mir)
+    throw new Error("stanli worker: run request requires compiled MIR");
   releaseModel(M);
   say("lowering MIR -> op graph");
+  const dataJson = req.dataJson || "{}";
+  const seed = (req.seed ?? 1) >>> 0;
   // The MIR, the data and the options are freed as soon as the model is
   // built, before the draw buffers are allocated.
   const model = withWasmScope(M, ({ alloc, cstr }) => {
     const mo = structLayout(M, "stanli_model_opts");
-    const mirPtr = cstr(mir);
+    const mirPtr = cstr(req.mir);
     const dataPtr = cstr(dataJson);
     // The construction seed CmdStan would use: transformed data draws from
     // it once, at build time, so every chain of this run shares them.
@@ -502,38 +481,34 @@ function modelFor(M, mir, dataJson, seed, errPtr, errLen, say) {
   });
   if (!model) throw new Error(M.UTF8ToString(errPtr));
   const tdRng = M._stanli_transformed_data_rng(model) !== 0;
-  cached = { mir, dataJson, seed, tdRng, model };
-  const note = M.UTF8ToString(M._stanli_warnings(model));
-  if (note) console.warn(note);
+  cached = { id: req.modelId ?? null, tdRng, model };
   return { model, reused: false, tdRng };
 }
 
-// Runs the requested sampler on the model for `mir` and the request's data,
-// then posts the {done} (or {cancelled}) message.
-function runModel(M, req, mir, t0, tStanc, say, cancel) {
+// Runs the requested sampler on the model for `req`, then posts `{done}`.
+function runModel(M, req, t0, tStanc, say) {
+  // Validate sampler options and MIR presence before touching the cached model
+  // so malformed requests never evict a healthy compiled model.
+  if (!Number.isInteger(req.samples) || req.samples < 0 ||
+      !Number.isInteger(req.warmup) || req.warmup < 0)
+    throw new RangeError("samples and warmup must be non-negative integers");
+  const samples = req.samples;
+  const warmup = req.warmup;
+  if (!canReuseModel(req) && !req.mir)
+    throw new Error("stanli worker: run request requires compiled MIR");
+
   const errLen = 8192;
   try {
     withWasmScope(M, ({ alloc }) => {
       const errPtr = alloc(errLen);
-      const { model, reused, tdRng } = modelFor(
-          M, mir, req.dataJson || "{}", (req.seed ?? 1) >>> 0, errPtr, errLen,
-          say);
+      const { model, reused, tdRng } = modelFor(M, req, errPtr, errLen, say);
       const tCompile = reused ? tStanc : performance.now();
-      const postCancelled = () => {
-        postMessage({ cancelled: true, tdRng });
-      };
-      if (cancel.isCancelled()) {
-        postCancelled();
-        return;
-      }
 
       const n = Number(M._stanli_n_unconstrained(model));
-      const samples = req.samples | 0;
-      const warmup = req.warmup | 0;
-      if (samples < 0 || warmup < 0)
-        throw new Error("samples and warmup must be non-negative");
-      const sampler = req.sampler === "pathfinder" || req.sampler === "walnuts"
-          ? req.sampler : "nuts";
+      if (req.sampler != null && req.sampler !== "nuts" &&
+          req.sampler !== "pathfinder" && req.sampler !== "walnuts")
+        throw new RangeError("unknown sampler " + JSON.stringify(req.sampler));
+      const sampler = req.sampler == null ? "nuts" : req.sampler;
       const pathfinder = sampler === "pathfinder";
       say(pathfinder
           ? "Pathfinder: L-BFGS path + " + samples + " draws"
@@ -560,41 +535,27 @@ function runModel(M, req, mir, t0, tStanc, say, cancel) {
       let samplerStats = null;
       let maxDepth = null;  // NUTS only
       let cols = null;  // output columns, column-major
-      const cancelled = withCancelReady(cancel, () => {
-        if (sampler === "pathfinder") {
-          const run = samplePathfinder(M, model, req, samples, nCon, cancel,
-                                       errPtr, errLen);
-          if (run.cancelled || cancel.isCancelled()) return true;
-          cols = run.cols;
-          pf = run.pf;
-          return false;
-        }
-        if (sampler === "walnuts") {
-          const run = sampleWalnuts(M, model, req, warmup, samples, nCon, live,
-                                    cancel, errPtr, errLen);
-          if (run.cancelled || cancel.isCancelled()) return true;
-          cols = run.cols;
-          return false;
-        }
+      if (sampler === "pathfinder") {
+        const run = samplePathfinder(M, model, req, samples, nCon, errPtr,
+                                     errLen);
+        cols = run.cols;
+        pf = run.pf;
+      } else if (sampler === "walnuts") {
+        const run = sampleWalnuts(M, model, req, warmup, samples, nCon, live,
+                                  errPtr, errLen);
+        cols = run.cols;
+      } else {
         const initPtr = req.pathfinderInit ? alloc(8 * n) : 0;
         if (req.pathfinderInit) {
           say("Pathfinder initialization: fitting approximation");
-          if (runPathfinderInit(M, model, req, initPtr, cancel, errPtr,
-                                errLen) || cancel.isCancelled())
-            return true;
+          runPathfinderInit(M, model, req, initPtr, errPtr, errLen);
           say("Pathfinder initialization complete; starting NUTS");
         }
         const run = sampleNuts(M, model, req, warmup, samples, initPtr, nCon,
-                               live, cancel, errPtr, errLen);
-        if (run.cancelled || cancel.isCancelled()) return true;
+                               live, errPtr, errLen);
         cols = run.cols;
         samplerStats = run.stats;
         maxDepth = run.maxDepth;
-        return false;
-      });
-      if (cancelled) {
-        postCancelled();
-        return;
       }
       const tSample = performance.now();
 
@@ -603,9 +564,8 @@ function runModel(M, req, mir, t0, tStanc, say, cancel) {
           names, samples, generatedStart, pathfinder: pf, sampler,
           maxDepth,
           samplerStats: samplerStats ? samplerStats.buffer : null,
-          exactLp: M._stanli_exact_lp() !== 0,
           columns: cols.buffer,
-          // Tells the page which later runs can reuse this worker's model.
+          // Tells the page whether this model depends on its build seed.
           tdRng,
           ms: {
             stanc: tStanc - t0,
@@ -626,10 +586,11 @@ onmessage = async (e) => {
   const req = e.data;
   const t0 = performance.now();
   const say = (status) => postMessage({ status });
-  const cancel = cancelProbe(req);
   try {
-    if (cancel.isCancelled()) {
-      postMessage({ cancelled: true });
+    if (req.cmd === "releaseModel") {
+      if (moduleInstance && cached &&
+          (req.modelId == null || cached.id === req.modelId))
+        releaseModel(moduleInstance);
       return;
     }
     if (req.cmd === "preload") {
@@ -659,13 +620,7 @@ onmessage = async (e) => {
       postMessage({ done: diagnose(M, req) });
       return;
     }
-    if (cancel.isCancelled()) {
-      postMessage({ cancelled: true });
-      return;
-    }
-    if (!req.mir)
-      throw new Error("stanli worker: run request requires compiled MIR");
-    runModel(M, req, req.mir, t0, performance.now(), say, cancel);
+    runModel(M, req, t0, performance.now(), say);
   } catch (err) {
     // `stanc` tells the page whether this worker has the compiler, so a
     // compiler that failed to load is loaded again by the next request.

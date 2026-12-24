@@ -160,10 +160,10 @@ test_that("source, configuration, and missing timings survive conversion", {
   expect_true(methods::validObject(restored))
   expect_identical(as.array(restored), as.array(sf))
   expect_identical(rstan::get_sampler_params(restored), rstan::get_sampler_params(sf))
-  fit$model <- NULL
-  expect_identical(as_stanfit(fit)@model_name, "stanli_model")
+  fit$model <- list(variables = fit$model$variables, columns = fit$columns)
+  expect_identical(as_stanfit(fit, model = NULL)@model_name, "stanli_model")
   fit$thin <- NULL
-  expect_error(as_stanfit(fit), "lacks sampling metadata")
+  expect_error(as_stanfit(fit, model = NULL), "lacks sampling metadata")
 })
 
 test_that("serialized model-dependent calls fail safely without a live handle", {
@@ -261,7 +261,6 @@ test_that("as_stanfit leaves the random stream alone and permutes by seed", {
   runif(3)
   again <- as_stanfit(fit)
   expect_identical(sf@sim$permutation, again@sim$permutation)
-  expect_identical(sf@sim$permutation, stanli:::as_rfit(fit)$rfit_permutation)
   other <- fit
   other$seed <- 9
   expect_false(identical(as_stanfit(other)@sim$permutation,

@@ -3,10 +3,7 @@
 // one's symmetric part gives the same values and derivatives.
 real wishart_lpdf(matrix W, real nu, matrix S) {
   int k = rows(W);
-  if (rows(W) != rows(S))
-    fatal_error("wishart_lpdf: Rows of random variable (", rows(W),
-                ") and columns of scale parameter (", rows(S),
-                ") must match in size");
+  check_size_match("wishart_lpdf", "Rows of random variable", rows(W), "columns of scale parameter", rows(S));
   check_greater("wishart_lpdf", "Degrees of freedom parameter", nu, k - 1);
   check_square("wishart_lpdf", "random variable", W);
   check_square("wishart_lpdf", "scale parameter", S);

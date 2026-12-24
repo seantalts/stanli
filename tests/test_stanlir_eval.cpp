@@ -3,6 +3,7 @@
 // stdlib densities, rows/cols, and diagonal).
 #include "portable_mir_writer.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/container_shape.hpp>
 #include <stanli/mir.hpp>
 #include <stanli/mir_decode.hpp>
@@ -348,12 +349,7 @@ void run() {
 
 }  // namespace mir_checks
 
-static std::string slurp(const char* path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 int main(int argc, char** argv) {
   using namespace stanli;

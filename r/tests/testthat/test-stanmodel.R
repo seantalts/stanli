@@ -716,6 +716,92 @@ test_that("a plain stanfit can have its model attached again", {
   restored <- as_stanfit(as_stanfit(fit, plain = TRUE), model = model)
   expect_s4_class(restored, "stanli_stanfit")
   expect_equal(rstan::log_prob(restored, c(0, 0)), rstan::log_prob(fit, c(0, 0)))
+
+  # Approximations carry lp_approx__ alongside lp__; re-attaching a plain
+  # stanfit must strip both special columns.
+  approx_model <- stanli_model(code = "
+    parameters { real mu; real<lower=0> sigma; }
+    model {
+      mu ~ normal(0, 1);
+      sigma ~ lognormal(0, 0.5);
+      target += -100;
+    }")
+  for (fit_a in list(
+    variational_model(approx_model, seed = 3, draws = 20, iter = 200, refresh = 0),
+    pathfinder_model(approx_model, seed = 3, draws = 20, refresh = 0),
+    laplace_model(approx_model, seed = 3, draws = 20)
+  )) {
+    plain_a <- as_stanfit(fit_a, plain = TRUE)
+    restored_a <- as_stanfit(plain_a, model = approx_model)
+    expect_s4_class(restored_a, "stanli_stanfit")
+    expect_equal(rstan::log_prob(restored_a, c(0.25, -0.1)),
+                 log_prob_grad(approx_model, c(0.25, -0.1))$lp,
+                 tolerance = 1e-10)
+  }
+})
+
+test_that("partial inits honor chain_id across separate single-chain runs", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  model <- stanli_model(code = normal_code, data = normal_data())
+  multi <- stanli:::rstan_init(model, list(mu = 0.25), chains = 4L, seed = 7,
+                               init_r = 1, chain_id = 1L)$init
+  singles <- do.call(rbind, lapply(1:4, function(cid) {
+    stanli:::rstan_init(model, list(mu = 0.25), chains = 1L, seed = 7,
+                        init_r = 1, chain_id = cid)$init
+  }))
+  expect_identical(singles, multi)
+  expect_identical(length(unique(singles[, 2L])), 4L)
+
+  m <- stanmodel_fixture()
+  fit4 <- rstan::sampling(m, data = normal_data(), chains = 4, iter = 40,
+                          warmup = 20, seed = 7, init = list(mu = 0.25),
+                          init_r = 1, chain_id = 1L, refresh = 0)
+  fits1 <- lapply(1:4, function(cid) {
+    rstan::sampling(m, data = normal_data(), chains = 1, iter = 40,
+                    warmup = 20, seed = 7, init = list(mu = 0.25),
+                    init_r = 1, chain_id = cid, refresh = 0)
+  })
+  for (cid in 1:4) {
+    expect_identical(draws_of(fits1[[cid]])[, 1L, ],
+                     draws_of(fit4)[, cid, ])
+  }
+})
+
+test_that("rstan::sampling() forwards show_messages for NUTS and Fixed_param", {
+  skip_without_runtime()
+  skip_if_not_installed("rstan")
+  m <- as_stanmodel("
+    parameters { real mu; }
+    model {
+      print(\"hello-from-model\");
+      mu ~ normal(0, 1);
+    }")
+  shown <- utils::capture.output(
+    rstan::sampling(m, chains = 1, iter = 10, warmup = 5, seed = 1,
+                    refresh = 0, show_messages = TRUE))
+  hidden <- utils::capture.output(
+    rstan::sampling(m, chains = 1, iter = 10, warmup = 5, seed = 1,
+                    refresh = 0, show_messages = FALSE))
+  expect_true(any(grepl("hello-from-model", shown, fixed = TRUE)))
+  expect_false(any(grepl("hello-from-model", hidden, fixed = TRUE)))
+
+  fp <- as_stanmodel("
+    generated quantities {
+      print(\"hello-from-gq\");
+      real z = normal_rng(0, 1);
+    }")
+  fp_shown <- utils::capture.output(
+    rstan::sampling(fp, algorithm = "Fixed_param", chains = 1, iter = 5,
+                    warmup = 0, seed = 1, refresh = 0, show_messages = TRUE))
+  fp_hidden <- utils::capture.output(
+    rstan::sampling(fp, algorithm = "Fixed_param", chains = 1, iter = 5,
+                    warmup = 0, seed = 1, refresh = 0, show_messages = FALSE))
+  expect_true(any(grepl("hello-from-gq", fp_shown, fixed = TRUE)))
+  expect_false(any(grepl("hello-from-gq", fp_hidden, fixed = TRUE)))
+
+  expect_error(rstan::sampling(m, chains = 1, iter = 5, warmup = 2,
+                               show_messages = NA), "show_messages")
 })
 
 test_that("sampling() runs warmup = 0 without adaptation, as RStan does", {

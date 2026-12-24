@@ -12,6 +12,7 @@
 
 #include <stanli/kernel_types.hpp>
 #include <stanli/message.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stanli/structured_check.hpp>
 
 #include <cstdint>
@@ -21,10 +22,6 @@
 
 namespace stanli {
 
-namespace ir {
-struct StanLirProgram;
-class StanLirRunner;
-}  // namespace ir
 struct WhitenSpec;
 
 // Payload for generated runtime bound and dimension checks.
@@ -109,15 +106,7 @@ class Executor {
   // Direct function-pointer fast path for steady-state native gradient
   // evaluation. Empty when unavailable (interpreter, no-JIT/WASM builds,
   // parallel_blas, whitened model, or stateful kernel stacks).
-  struct FastGrad {
-    using Fn = int32_t (*)(void* ctx, const double* q, double* lp_out,
-                           double* grad_out) noexcept;
-    Fn fn = nullptr;
-    Fn fn_neg = nullptr;
-    void* ctx = nullptr;
-    explicit operator bool() const noexcept { return fn != nullptr; }
-  };
-  const FastGrad& fast_grad() const noexcept { return fast_grad_; }
+  const ir::FastGradFn& fast_grad() const noexcept { return fast_grad_; }
   void record_fast_grad() const noexcept {
     ++n_grad_evals_;
     reverse_ready_ = false;
@@ -131,7 +120,7 @@ class Executor {
   void set_reduce_context(ReduceExecutionContext* context) {
     if (reduce_context_ != context) {
       reduce_context_ = context;
-      fast_grad_ = FastGrad{};
+      fast_grad_ = ir::FastGradFn{};
     }
   }
   int64_t n_grad_evals() const { return n_grad_evals_; }
@@ -163,7 +152,7 @@ class Executor {
   mutable bool reverse_ready_ = false;
   mutable int64_t n_grad_evals_ = 0;
   int64_t n_params_ = 0;
-  mutable FastGrad fast_grad_;
+  mutable ir::FastGradFn fast_grad_;
 };
 
 // Whether `chains` chains should take turns with one forward-only executor

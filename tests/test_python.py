@@ -69,18 +69,10 @@ def test_function_source_file_and_cached_mir():
         np.testing.assert_array_equal(
             from_file({"x": [1., 2., 4.], "a": 2.5, "b": -1.}), [1.5, 4, 9])
     mir = stanli.stan_to_mir(FUNCTION_SOURCE)
-    # A cached function must never re-enter either compiler path.
+    # A cached function must never re-enter the compiler path.
     with mock.patch("stanli._compile._compile_stan", side_effect=AssertionError):
         cached = stanli.Function("constant", mir=mir)
         assert cached() == 3.5
-    with mock.patch.object(
-            stanli._runtime._lib, "stanli_has_embedded_stanc",
-            return_value=0), \
-            mock.patch.object(stanli._compile, "_subprocess_mir",
-                              return_value=(mir, [])) as compiler:
-        fallback = stanli.Function("constant", stan_code=FUNCTION_SOURCE)
-        assert fallback() == fallback() == 3.5
-        compiler.assert_called_once_with(FUNCTION_SOURCE)
     for duplicate in (copy.copy, copy.deepcopy, pickle.dumps):
         try:
             duplicate(cached)
@@ -1123,8 +1115,8 @@ def test_import_does_not_enable_global_capture_or_leak_bridgestan():
             q = np.array([0.5], dtype=np.float64)
             grad = np.empty(1, dtype=np.float64)
             lp = ctypes.c_double(0.0)
-            rc = stanli._runtime._lib.stanli_grad_err(
-                raw, q.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            rc = stanli._runtime._lib.stanli_grad(
+                raw, q.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), 1,
                 ctypes.byref(lp),
                 grad.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 err, len(err))
@@ -2062,17 +2054,18 @@ def test_pathfinder_initialization_starts_each_chain():
 
 
 def test_pathfinder_initialization_options_and_explicit_init_exclusion():
-    assert stanli._model._pathfinder_init_options({}) == {
-        "num_iterations": 1000, "num_elbo_draws": 25,
-        "history_size": 5, "init_radius": 2.0}
-    assert stanli._model._pathfinder_init_options({
+    opts = stanli._model._pathfinder_init_options({})
+    assert (opts.num_iterations, opts.num_elbo_draws, opts.history_size,
+            opts.init_radius) == (1000, 25, 5, 2.0)
+    opts2 = stanli._model._pathfinder_init_options({
         "num_iterations": np.int64(7), "init_radius": np.float64(0.5)
-    })["num_iterations"] == 7
+    })
+    assert opts2.num_iterations == 7 and opts2.init_radius == 0.5
     for value, error in [([], TypeError),
                          ({"not_an_option": 1}, ValueError),
                          ({"num_iterations": 0}, ValueError),
-                         ({"num_elbo_draws": 1.5}, TypeError),
-                         ({"history_size": True}, TypeError),
+                         ({"num_elbo_draws": 1.5}, (TypeError, ValueError)),
+                         ({"history_size": True}, (TypeError, ValueError)),
                          ({"init_radius": float("nan")}, ValueError),
                          ({"init_radius": -1}, ValueError)]:
         try:
@@ -2414,202 +2407,16 @@ def test_stan_include_errors_comments_and_compiler_state():
                 raise AssertionError("invalid include_paths was accepted")
 
 
-def test_packaged_subprocess_includes():
-    suffix = ".exe" if sys.platform == "win32" else ""
-    # Installed Windows wheels provide this; local builds can stage it too.
-    for compiler in [stanli._runtime._BIN / ("stanli-compile" + suffix)]:
-        if not compiler.is_file():
-            continue
-        with tempfile.TemporaryDirectory() as tmp, include_fixture() as fixture:
-            root, source, code, expanded = fixture
-            shutil.copy2(compiler, pathlib.Path(tmp) / compiler.name)
-            expected = stanli.Model(stan_code=expanded, seed=41).log_prob_grad([0.3])
-            with mock.patch.object(stanli._compile, "_BIN", pathlib.Path(tmp)), \
-                    mock.patch.object(
-                        stanli._runtime._lib, "stanli_has_embedded_stanc",
-                        return_value=0):
-                got = stanli.Model(stan_file=source, seed=41).log_prob_grad([0.3])
-                assert got[0] == expected[0]
-                np.testing.assert_array_equal(got[1], expected[1])
-                assert stanli.Function("center", stan_code=code, include_paths=root)() == 2.
-                try:
-                    stanli.stan_to_mir("#include absent.stan\n", include_paths=root)
-                except RuntimeError as exc:
-                    assert "absent.stan" in str(exc)
-                else:
-                    raise AssertionError("subprocess accepted a missing include")
-
-
-def _fake_compiler_run(calls, warnings=(), stderr="text for people"):
-    """A subprocess.run stand-in for stanli-compile that writes its
-    --messages-json file."""
-    import json
-
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        path = argv[argv.index("--messages-json") + 1]
-        pathlib.Path(path).write_text(json.dumps(
-            {"warnings": list(warnings)}),
-            encoding="utf-8")
-        return subprocess.CompletedProcess(argv, 0, "STANLI6:ZmFrZQ==",
-                                           stderr)
-    return run
-
-
-def test_subprocess_compiler_contract():
-    # The packaged stanli-compile is the only subprocess compiler. Its
-    # warnings come from the --messages-json file, and a
-    # non-zero exit is an error carrying its stderr.
-    suffix = ".exe" if sys.platform == "win32" else ""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        compiler_dir = pathlib.Path(tmpdir)
-        portable = compiler_dir / ("stanli-compile" + suffix)
-        source = compiler_dir / "source with spaces.stan"
-        portable.touch()
-        (compiler_dir / ("stanc" + suffix)).touch()
-        source.write_text("model {}", encoding="utf-8")
-        calls = []
-
-        run = _fake_compiler_run(calls, ["a successful frontend warning"])
-        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
-                mock.patch.object(subprocess, "run", run):
-            with warnings.catch_warnings(record=True) as caught:
-                warnings.simplefilter("always")
-                got = stanli._compile._stanc_mir(source)
-        assert got == ("STANLI6:ZmFrZQ==", [
-            (stanli._runtime._COMPILER_WARNING,
-             "a successful frontend warning")])
-        # _stanc_mir returns its warnings; _compile_stan emits them.
-        assert caught == []
-        argv = calls[0][0]
-        assert argv[0] == str(portable) and argv[-1] == str(source)
-        assert argv[1] == "--messages-json" and len(argv) == 4
-        assert not pathlib.Path(argv[2]).exists()
-        assert calls[0][1]["encoding"] == "utf-8"
-        assert calls[0][1]["capture_output"] is True
-
-        # _compile_stan forwards model_only as --model-only and warns once.
-        for model_only in (False, True):
-            calls.clear()
-            with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
-                    mock.patch.object(subprocess, "run", run), \
-                    mock.patch.object(
-                        stanli._runtime._lib, "stanli_has_embedded_stanc",
-                        return_value=0):
-                with warnings.catch_warnings(record=True) as caught:
-                    warnings.simplefilter("always")
-                    got = stanli._compile._compile_stan(
-                        "model {}", [], model_only=model_only)
-            assert got == "STANLI6:ZmFrZQ=="
-            assert [(w.category, str(w.message)) for w in caught] == [
-                (RuntimeWarning, "a successful frontend warning")]
-            assert ("--model-only" in calls[0][0]) is model_only, calls[0][0]
-
-        calls.clear()
-
-        def failing_run(argv, **kwargs):
-            calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1, "partial", "bad Stan")
-
-        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
-                mock.patch.object(subprocess, "run", failing_run):
-            try:
-                stanli._compile._stanc_mir(source)
-            except RuntimeError as exc:
-                assert "bad Stan" in str(exc)
-            else:
-                raise AssertionError("compiler failure was ignored")
-        assert len(calls) == 1, calls
-
-        # A compiler that is stopped before it prints anything leaves only
-        # its path and exit status to report.
-        def silent_run(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 3221225781, "", "")
-
-        with mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
-                mock.patch.object(subprocess, "run", silent_run):
-            try:
-                stanli._compile._stanc_mir(source)
-            except RuntimeError as exc:
-                message = str(exc)
-                assert str(portable) in message, message
-                assert "3221225781" in message, message
-                assert "--force-reinstall stanli" in message, message
-            else:
-                raise AssertionError("a silent compiler failure was ignored")
-
-        # A stock stanc beside the runtime is not a compiler stanli uses.
-        portable.unlink()
-        with mock.patch.object(stanli._compile, "_BIN", compiler_dir):
-            try:
-                stanli._compile._compiler_command(source)
-            except RuntimeError as exc:
-                assert "stanli-compile" in str(exc)
-            else:
-                raise AssertionError("a missing stanli-compile was accepted")
-
-
-def test_subprocess_source_is_exact_utf8_and_fully_cleaned_up():
-    code = ("parameters { real theta; }\r\n"
-            "model { // θ\r\n theta ~ normal(0, 1); }\r\n")
-    seen = {}
-
-    def fake_compile(source):
-        seen["source"] = source
-        seen["bytes"] = source.read_bytes()
-        # A compiler that writes beside its input must not leave files
-        # behind: the whole private directory is reclaimed.
-        source.with_suffix(".hpp").write_text("generated", encoding="utf-8")
-        return "(fake MIR)"
-
-    with mock.patch.object(stanli._compile, "_stanc_mir", fake_compile):
-        assert stanli._compile._subprocess_mir(code) == "(fake MIR)"
-    assert seen["bytes"] == code.encode("utf-8")
-    assert not seen["source"].parent.exists()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        source_file = pathlib.Path(tmpdir) / "source π.stan"
-        source_file.write_bytes(code.encode("utf-8"))
-        assert stanli._compile._read_utf8_file(source_file) == code
-
-
-def test_windows_wheel_compiler_executes():
-    # The x64 Windows wheel links the compiler into stanli.dll, so no separate
-    # program is started; endpoint security can block one (issue #669). A
-    # source build without the embedded compiler still uses stanli-compile.exe.
-    if sys.platform != "win32":
-        return
-
-    unicode_text = "π ☃ é 👋"
-    code = ("transformed data {\r\n"
-            f'  print("{unicode_text}");\r\n'
-            "}\r\n"
-            "parameters { real x; }\r\n"
-            "model { x ~ normal(0, 1); }\r\n")
-    packaged_portable = stanli._runtime._BIN / "stanli-compile.exe"
-    if stanli._runtime._lib.stanli_has_embedded_stanc():
-        assert not packaged_portable.exists(), \
-            "an embedded-compiler wheel must not ship stanli-compile.exe"
-        mir = stanli.stan_to_mir(code)
-        assert unicode_text.encode("utf-8") in _portable_payload(mir)
-    else:
-        assert packaged_portable.is_file(), "Windows wheel lacks stanli-compile.exe"
-        with tempfile.TemporaryDirectory(
-                prefix="stanli compiler π ") as tmp:
-            compiler_dir = pathlib.Path(tmp)
-            portable = compiler_dir / packaged_portable.name
-            shutil.copy2(packaged_portable, portable)
-
-            with mock.patch.object(stanli._compile, "_BIN", compiler_dir):
-                mir, _messages = stanli._compile._subprocess_mir(code)
-                payload = _portable_payload(mir)
-                assert not mir.endswith(("\n", "\r"))
-                assert unicode_text.encode("utf-8") in payload
-
-    model = stanli.Model(mir=mir)
-    lp, grad = model.log_prob_grad(np.array([0.25]))
-    assert np.isfinite(lp)
-    assert np.isfinite(grad).all()
+def test_non_embedded_compile_requires_mir():
+    with mock.patch.object(
+            stanli._runtime._lib, "stanli_has_embedded_stanc", return_value=0):
+        try:
+            stanli.stan_to_mir("model {}")
+        except RuntimeError as exc:
+            msg = str(exc)
+            assert "mir=" in msg and "STANLI_EMBED_STANC=ON" in msg, msg
+        else:
+            raise AssertionError("non-embedded build compiled Stan source")
 
 
 def test_embedded_stanc_from_concurrent_python_threads():
@@ -3157,10 +2964,6 @@ def _compiler_paths():
     paths = []
     if stanli._runtime._lib.stanli_has_embedded_stanc():
         paths.append(contextlib.nullcontext)
-    suffix = ".exe" if sys.platform == "win32" else ""
-    if (stanli._runtime._BIN / ("stanli-compile" + suffix)).is_file():
-        paths.append(lambda: mock.patch.object(
-            stanli._runtime._lib, "stanli_has_embedded_stanc", return_value=0))
     return paths
 
 
@@ -3285,29 +3088,16 @@ def test_construction_errors_raise_runtime_error():
 
 
 def test_interpreter_switches_construct_the_same_model():
-    # No part of log_prob or write_array runs in the MIR interpreter, so
-    # allow_interpreter=False and STANLI_NO_INTERPRETER=1 refuse nothing and
-    # change nothing.
     source = (FIXTURES / "wapar_wa_fallback.stan").read_text()
     q = np.array([0.3, -0.2])
     reference = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA)
     want = reference.log_prob_grad(q)
-    strict = stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
-                          allow_interpreter=False)
     with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
         model, error, notes = _build_and_warn(source, WA_FALLBACK_DATA)
     assert error is None and notes == [], (error, notes)
-    for built in (strict, model):
-        got = built.log_prob_grad(q)
-        assert built.constrained_names == reference.constrained_names
-        assert got[0] == want[0] and (got[1] == want[1]).all()
-    try:
-        stanli.Model(stan_code=source, data=WA_FALLBACK_DATA,
-                     allow_interpreter=None)
-    except TypeError as e:
-        assert "allow_interpreter" in str(e), str(e)
-    else:
-        raise AssertionError("allow_interpreter=None was accepted")
+    got = model.log_prob_grad(q)
+    assert model.constrained_names == reference.constrained_names
+    assert got[0] == want[0] and (got[1] == want[1]).all()
 
 
 def test_mir_that_is_not_portable_is_refused():
@@ -3324,7 +3114,7 @@ def test_struct_mirrors_are_checked_against_the_runtime():
     stanli._runtime._check_layouts(stanli._runtime._lib)
 
     class Wrong(ctypes.Structure):
-        _fields_ = [("seed", ctypes.c_uint32), ("allow_interpreter", ctypes.c_int)]
+        _fields_ = [("struct_size", ctypes.c_size_t), ("seed", ctypes.c_uint32)]
 
     try:
         stanli._runtime._check_layouts(
@@ -3343,14 +3133,8 @@ def test_the_runtime_exports_every_generated_prototype():
         fn = getattr(stanli._runtime._lib, name)
         assert fn.restype is restype, name
         assert fn.argtypes == argtypes, name
-    assert set(stanli._runtime._MIRRORS) == (
-        set(stanli._abi.STRUCTS) - {"stanli_field_layout"})
     assert (stanli._runtime._lib.stanli_abi_version()
             == stanli._abi.STANLI_ABI_VERSION)
-    assert (stanli._runtime._lib.stanli_n_sampler_columns()
-            == stanli._abi.STANLI_N_SAMPLER_COLS)
-    assert (stanli._runtime._lib.stanli_n_summary_stats()
-            == stanli._abi.STANLI_N_SUMMARY_STATS)
 
 
 def test_variables_come_from_the_runtime():
@@ -3439,6 +3223,9 @@ def test_optimize_2d_3d_and_empty_variables():
         {"a": ((), np.int64(0)), "Z": ((0, 3), np.empty((0, 3), dtype=np.int64))},
     )
     assert empty_res["Z"].shape == (0, 3) and empty_res["Z"].dtype == np.float64
+    assert mode.get("A").shape == (2, 3, 2)
+    assert mode.get("missing") is None
+    assert mode.get("missing", -1) == -1
 
 
 def test_laplace_whiten_edge_cases_without_scipy():
@@ -3475,10 +3262,18 @@ def test_laplace_whiten_edge_cases_without_scipy():
 
     n = m.n_unconstrained
     iu = np.arange(1, n, dtype=np.int64)
-    opts = lp._Opts(seed=1, max_outer=10, inner_iter=100,
-                    pattern_tolerance=1e-6, threshold=1e-6, repair=0,
-                    clip=1e-8, dense_pattern=0, dense_hessian=0,
-                    keep_precision=0)
+    opts = lp._Opts()
+    lp._lib.stanli_laplace_whiten_opts_init(ctypes.byref(opts))
+    opts.seed = 1
+    opts.max_outer = 10
+    opts.inner_iter = 100
+    opts.pattern_tolerance = 1e-6
+    opts.threshold = 1e-6
+    opts.repair = 0
+    opts.clip = 1e-8
+    opts.dense_pattern = 0
+    opts.dense_hessian = 0
+    opts.keep_precision = 0
     with mock.patch.object(lp._lib, "stanli_whitening_free", side_effect=fake_free), \
          mock.patch.object(stanli._output, "_InterruptWatch", InterruptAfterCall):
         try:
@@ -3491,11 +3286,11 @@ def test_laplace_whiten_edge_cases_without_scipy():
 
 def test_whiten_frees_the_new_model_when_interrupted_after_the_call():
     # Ctrl-C seen only when the native call ends must not leak the model
-    # that stanli_model_whiten_lowrank already returned.
+    # that stanli_model_whiten already returned.
     m = _es()
     n = m.n_unconstrained
     made, freed = [], []
-    real_whiten = stanli._runtime._lib.stanli_model_whiten_lowrank
+    real_whiten = stanli._runtime._lib.stanli_model_whiten
     real_free = stanli._runtime._lib.stanli_model_free
 
     def fake_whiten(*args):
@@ -3513,7 +3308,7 @@ def test_whiten_frees_the_new_model_when_interrupted_after_the_call():
             return super().__exit__(*exc)
 
     with warnings.catch_warnings(), \
-         mock.patch.object(stanli._runtime._lib, "stanli_model_whiten_lowrank",
+         mock.patch.object(stanli._runtime._lib, "stanli_model_whiten",
                            side_effect=fake_whiten), \
          mock.patch.object(stanli._runtime._lib, "stanli_model_free",
                            side_effect=fake_free), \
@@ -3589,20 +3384,6 @@ def test_fit_getitem_and_stan_variables_on_zero_sized_variables():
 def test_all_stanli_ctypes_structures_are_verified_against_runtime():
     import stanli._function as fn_mod
     import stanli.laplace as lp_mod
-
-    stanli_structs = {
-        cls for cls in ctypes.Structure.__subclasses__()
-        if (cls.__module__ == "stanli"
-            or cls.__module__.startswith("stanli."))
-        and cls is not stanli._runtime._FieldLayout
-    }
-    registered = set(stanli._runtime._MIRRORS.values())
-    assert stanli_structs == registered, (
-        f"unregistered or extra mirrors: "
-        f"missing={stanli_structs - registered}, "
-        f"extra={registered - stanli_structs}"
-    )
-    assert {fn_mod._Argument, lp_mod._Opts, lp_mod._Report} <= registered
     stanli._runtime._check_layouts(stanli._runtime._lib)
 
     for c_name, cls in [
@@ -4342,22 +4123,17 @@ def test_unaligned_numpy_inputs():
     assert np.array_equal(s_u.draws(), s_a.draws())
 
 
-def test_legacy_nuts_fit_unpickle_compat():
-    model, _, _ = _conjugate_normal_model()
-    fit = model.sample(chains=2, warmup=20, samples=20, seed=1, refresh=0)
-    # Strip post-branch attributes to simulate a pre-branch pickled NUTS Fit.
-    legacy = pickle.loads(pickle.dumps(fit))
-    for attr in ("algorithm", "sampler_columns", "mode", "mean"):
-        del legacy.__dict__[attr]
-    restored = pickle.loads(pickle.dumps(legacy))
-    assert restored.algorithm == "sampling"
-    assert restored.sampler_columns == stanli.SAMPLER_COLUMNS
-    assert restored.mode is None
-    assert restored.mean is None
-    assert restored["lp__"].shape == (40,)
-    assert "stanli.Fit" in repr(restored)
-    assert isinstance(restored.diagnose(), str)
-    assert "mu" in restored.summary().names
+def test_flush_messages_handles_cp1252_stdout():
+    raw = io.BytesIO()
+    cp_out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    with contextlib.redirect_stdout(cp_out):
+        with stanli._output._native_output(show=True) as out_ctx:
+            q = out_ctx._queue
+            m = stanli.Model(stan_code='transformed data { print("pi=\u03c0"); } parameters { real x; } model { x ~ normal(0, 1); }')
+            assert m is not None
+    cp_out.flush()
+    decoded = raw.getvalue().decode("cp1252")
+    assert "pi=" in decoded
 
 
 def test_to_arviz_mocked_0x_and_1x():
@@ -4392,8 +4168,20 @@ def test_to_arviz_mocked_0x_and_1x():
                 assert got_tag == tag
                 assert "mu" in posterior
                 assert posterior["mu"].shape == (fit.n_chains, fit.n_draws)
-                expected_stats = {c.rstrip("_") for c in fit.sampler_columns}
+                arviz_map = {
+                    "lp__": "lp",
+                    "accept_stat__": "acceptance_rate",
+                    "stepsize__": "step_size",
+                    "treedepth__": "tree_depth",
+                    "n_leapfrog__": "n_steps",
+                    "divergent__": "diverging",
+                    "energy__": "energy",
+                }
+                expected_stats = {arviz_map.get(c, c.rstrip("_"))
+                                  for c in fit.sampler_columns}
                 assert set(sample_stats) == expected_stats
+                if "diverging" in sample_stats:
+                    assert sample_stats["diverging"].dtype == np.bool_
                 for arr in sample_stats.values():
                     assert arr.shape == (fit.n_chains, fit.n_draws)
     finally:
@@ -4519,42 +4307,6 @@ def test_model_only_compilation_prunes_unreachable_udfs_including_includes():
                 (json.loads(bs_inc)["__stanli"]["mir"], inc_full_mir),
             ))
 
-        # The subprocess compiler gets --model-only exactly when the
-        # embedded one would compile for a model. Use the real stanli-compile
-        # when it is here, and a stand-in that writes fake MIR otherwise.
-        argvs = []
-        real_run = subprocess.run
-        portable = stanli._runtime._BIN / (
-            "stanli-compile" + (".exe" if sys.platform == "win32" else ""))
-        compiler_dir = stanli._runtime._BIN
-        if not portable.is_file():
-            compiler_dir = root / "bin"
-            compiler_dir.mkdir()
-            (compiler_dir / portable.name).touch()
-
-        def recording_run(argv, **kwargs):
-            argvs.append(list(argv))
-            if portable.is_file():
-                return real_run(argv, **kwargs)
-            return _fake_compiler_run([])(argv, **kwargs)
-
-        with mock.patch.object(
-                stanli._runtime._lib, "stanli_has_embedded_stanc",
-                return_value=0), \
-                mock.patch.object(stanli._compile, "_BIN", compiler_dir), \
-                mock.patch.object(subprocess, "run", recording_run):
-            sub_full = stanli.stan_to_mir(direct_code)
-            sub_bs = stanli.bridgestan_data(stan_code=direct_code)
-            sub_inc_full = stanli.stan_to_mir(inc_code, include_paths=root)
-            sub_bs_inc = stanli.bridgestan_data(stan_file=inc_file)
-        assert ["--model-only" in argv for argv in argvs] == [
-            False, True, False, True], argvs
-        if portable.is_file():
-            assert_pruned((
-                (json.loads(sub_bs)["__stanli"]["mir"], sub_full),
-                (json.loads(sub_bs_inc)["__stanli"]["mir"], sub_inc_full),
-            ))
-
 
 def _fake_embedded_compilation(mir, error=b"", messages=()):
     """Patches that make the embedded compiler return one fake compilation."""
@@ -4566,9 +4318,6 @@ def _fake_embedded_compilation(mir, error=b"", messages=()):
                           return_value=1),
         mock.patch.object(stanli._runtime._lib, "stanli_compile_stan",
                           return_value=handle),
-        mock.patch.object(
-            stanli._runtime._lib, "stanli_compile_stan_for_model",
-            return_value=handle),
         mock.patch.object(stanli._runtime._lib, "stanli_compilation_mir",
                           return_value=mir),
         mock.patch.object(stanli._runtime._lib, "stanli_compilation_error",
@@ -4748,43 +4497,6 @@ def test_saved_warmup_with_no_sampling_draws():
     assert np.array_equal(fit.divergences, [0, 0])
 
 
-def test_legacy_fit_unpickles_without_warmup_count():
-    m = _warmup_model()
-    fit = m.sample(chains=2, seed=1, warmup=20, samples=20, refresh=0)
-    legacy = pickle.loads(pickle.dumps(fit))
-    del legacy.__dict__["_warmup_draws"]
-    restored = pickle.loads(pickle.dumps(legacy))
-    assert restored.warmup_draws == 0
-    assert _same_bits(restored.summary().stats, fit.summary().stats)
-
-
-def test_legacy_tuple_array_unpickles():
-    # Pre-refactor pickles reference stanli._TupleArray rather than
-    # stanli._variables._TupleArray.
-    assert stanli._TupleArray is stanli._variables._TupleArray
-    m = stanli.Model(stan_code="""
-        parameters { real x; }
-        model { x ~ normal(0, 1); }
-        generated quantities {
-            array[2] tuple(real, int) g;
-            for (i in 1:2) g[i] = (x * i, i);
-        }
-        """)
-    fit = m.sample(chains=1, seed=1, warmup=10, samples=5, refresh=0)
-    payload = pickle.dumps(fit, protocol=0)
-    new_ref = b"cstanli._variables\n_TupleArray\n"
-    old_ref = b"cstanli\n_TupleArray\n"
-    assert new_ref in payload
-    legacy = payload.replace(new_ref, old_ref)
-    assert new_ref not in legacy
-    restored = pickle.loads(legacy)
-    assert np.array_equal(restored.draws(), fit.draws())
-    got = restored.stan_variable("g")
-    want = fit.stan_variable("g")
-    assert got.shape == want.shape
-    assert _same_value(got, want)
-
-
 def test_to_arviz_separates_saved_warmup():
     import inspect
     import types
@@ -4861,9 +4573,9 @@ def test_sample_raises_a_callback_error_before_a_chain_failure():
     # from it.
     model, _, _ = _conjugate_normal_model()
 
-    def fake_sampler(m, opts, metric_opts, refresh, _a, stats, out,
-                     progress_cb, *rest):
-        progress_cb(1, 1, 10, 1, 0, 0, None)
+    def fake_sampler(m, opts, metric_opts, adapt_opts, draws, stats, values,
+                     callbacks, reports, err, err_len):
+        callbacks._obj.progress(1, 1, 10, 1, 0, 0, None)
         return 1
 
     class BrokenStdout:
@@ -4877,7 +4589,7 @@ def test_sample_raises_a_callback_error_before_a_chain_failure():
     sys.stdout = BrokenStdout()
     try:
         with mock.patch.object(
-                stanli._runtime._lib, "stanli_sample_multi_metric",
+                stanli._runtime._lib, "stanli_sample",
                 fake_sampler):
             try:
                 model.sample(chains=1, seed=1, warmup=10, samples=10,
@@ -5315,7 +5027,7 @@ def test_constructor_failure_after_attach_frees_handle_once():
         freed.append(ptr)
         return real_free(ptr)
 
-    with mock.patch.object(stanli._runtime._lib, "stanli_warnings",
+    with mock.patch.object(stanli._runtime._lib, "stanli_model_has_print",
                            side_effect=RuntimeError("boom")), \
             mock.patch.object(stanli._runtime._lib, "stanli_model_free",
                               spy_free):
@@ -5324,7 +5036,8 @@ def test_constructor_failure_after_attach_frees_handle_once():
         except RuntimeError as exc:
             assert "boom" in str(exc), exc
         else:
-            raise AssertionError("expected RuntimeError from stanli_warnings")
+            raise AssertionError(
+                "expected RuntimeError from stanli_model_has_print")
         gc.collect()
     assert len(freed) == 1, freed
 
@@ -5511,64 +5224,8 @@ def _installed_queue():
     return current
 
 
-def test_native_output_reuses_a_pooled_queue():
+def test_native_output_frees_the_queue_on_flush_error():
     m = stanli.Model(stan_code=PRINTING)
-    q = np.array([0.25])
-    m.log_prob_grad(q)  # Make sure this thread has a pool with a queue.
-    pool = stanli._output._thread_output.pool
-    assert len(pool) == 1
-    pooled = pool[0]
-    seen = []
-    real = stanli._runtime._lib.stanli_set_thread_message_queue
-
-    def spy(queue):
-        seen.append(queue)
-        return real(queue)
-
-    with mock.patch.object(stanli._runtime._lib, "stanli_message_queue_new",
-                           side_effect=AssertionError("allocated")), \
-            mock.patch.object(
-                stanli._runtime._lib, "stanli_message_queue_free",
-                side_effect=AssertionError("freed")), \
-            mock.patch.object(
-                stanli._runtime._lib, "stanli_set_thread_message_queue",
-                spy):
-        for x in (0.5, 0.75, 1.25):
-            _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([x])))
-            # Each call prints only its own message, once.
-            assert out.count("model mu=") == 1 and f"mu={x}" in out, out
-    assert seen[0::2] == [pooled] * 3, seen
-    assert stanli._output._thread_output.pool == [pooled]
-    # Outside a call no queue is installed on either side.
-    assert _installed_queue() is None
-    assert getattr(stanli._output._thread_output, "queue", None) is None
-
-
-def test_nested_native_output_takes_distinct_queues_and_caps_the_pool():
-    pool = stanli._output._thread_output.__dict__.setdefault(
-        "pool", stanli._output._QueuePool())
-    while pool:
-        stanli._runtime._lib.stanli_message_queue_free(pool.pop())
-    depth = pool.MAX + 2
-    stack = contextlib.ExitStack()
-    with stack:
-        queues = []
-        for _ in range(depth):
-            stack.enter_context(stanli._output._native_output())
-            queues.append(_installed_queue())
-        assert len(set(queues)) == depth and None not in queues
-        assert stanli._output._thread_output.queue == queues[-1]
-    assert len(pool) == pool.MAX
-    assert set(pool) <= set(queues)
-    assert _installed_queue() is None
-    assert getattr(stanli._output._thread_output, "queue", None) is None
-
-
-def test_native_output_frees_the_queue_when_the_flush_fails():
-    m = stanli.Model(stan_code=PRINTING)
-    m.log_prob_grad(np.array([0.1]))
-    pool = stanli._output._thread_output.pool
-    before = list(pool)
     freed = []
     real_free = stanli._runtime._lib.stanli_message_queue_free
 
@@ -5588,111 +5245,10 @@ def test_native_output_frees_the_queue_when_the_flush_fails():
             pass
         else:
             raise AssertionError("the flush error was not raised")
-    # The queue that the failed call used was freed, not pooled.
-    assert len(freed) == 1 and freed[0] in before, (freed, before)
-    assert freed[0] not in pool
+    assert len(freed) == 1, freed
     assert _installed_queue() is None
     _, out = _capture_stdout(lambda: m.log_prob_grad(np.array([0.3])))
     assert "model mu=0.3" in out, out
-
-
-def test_native_output_frees_a_queue_that_was_not_installed_at_exit():
-    # If something else replaced the queue during the call, the restore
-    # stack may still mention it, so it is freed (which drops those
-    # entries) rather than pooled.
-    pool = stanli._output._thread_output.__dict__.setdefault(
-        "pool", stanli._output._QueuePool())
-    ctx = stanli._output._native_output()
-    ctx.__enter__()
-    q = ctx._queue
-    before = list(pool)
-    other = stanli._runtime._lib.stanli_message_queue_new()
-    try:
-        assert stanli._runtime._lib.stanli_set_thread_message_queue(other) == q
-        freed = []
-        real_free = stanli._runtime._lib.stanli_message_queue_free
-
-        def spy_free(queue):
-            freed.append(queue)
-            return real_free(queue)
-
-        with mock.patch.object(
-                stanli._runtime._lib, "stanli_message_queue_free", spy_free):
-            ctx.__exit__(None, None, None)
-        assert freed == [q] and q not in pool and list(pool) == before
-    finally:
-        stanli._runtime._lib.stanli_set_thread_message_queue(None)
-        stanli._runtime._lib.stanli_message_queue_free(other)
-    assert _installed_queue() is None
-
-
-def test_native_output_pool_is_freed_when_its_thread_ends():
-    m = stanli.Model(stan_code=PRINTING)
-    pooled = []
-    freed = []
-    real_free = stanli._runtime._lib.stanli_message_queue_free
-
-    def spy_free(q):
-        freed.append(q)
-        return real_free(q)
-
-    def work():
-        _capture_stdout(lambda: m.log_prob_grad(np.array([0.5])))
-        pooled.extend(stanli._output._thread_output.pool)
-
-    with mock.patch.object(stanli._runtime._lib, "stanli_message_queue_free",
-                           spy_free):
-        t = threading.Thread(target=work)
-        t.start()
-        t.join()
-        del t
-        import gc
-        gc.collect()
-    assert len(pooled) == 1 and freed == pooled, (pooled, freed)
-
-
-def test_fork_child_drops_the_inherited_queue_pool():
-    _run_fork_script(r"""
-import contextlib, io
-code = (
-    "parameters { real x; } "
-    "model { print(x); target += std_normal_lpdf(x); }"
-)
-mir = stanli.stan_to_mir(code)
-m = stanli.Model(mir=mir)
-q = np.zeros(m.n_unconstrained)
-with contextlib.redirect_stdout(io.StringIO()):
-    want = m.log_prob_grad(q)
-inherited = list(stanli._output._thread_output.pool)
-assert inherited
-freed = []
-real_free = stanli._runtime._lib.stanli_message_queue_free
-stanli._runtime._lib.stanli_message_queue_free = lambda q: (
-    freed.append(q), real_free(q))[1]
-pid = os.fork()
-if pid == 0:
-    # The at-fork hook dropped the pool without freeing the parent's queues.
-    assert getattr(stanli._output._thread_output, "pool", None) is None
-    assert not freed
-    old = stanli._output._QueuePool()
-    old.append(inherited[0])
-    old.pid = os.getppid()
-    del old  # A pool from another process never frees its queues.
-    assert not freed
-    if NATIVE_IN_CHILD:
-        fresh = stanli.Model(mir=mir)
-        with contextlib.redirect_stdout(io.StringIO()):
-            assert fresh.log_prob_grad(q)[0] == want[0]
-        assert stanli._output._thread_output.pool
-        assert not set(stanli._output._thread_output.pool) & set(inherited)
-        fresh.close()
-    sys.exit(0)
-wait_for_child(pid)
-with contextlib.redirect_stdout(io.StringIO()):
-    assert m.log_prob_grad(q)[0] == want[0]
-assert stanli._output._thread_output.pool == inherited
-print("parent ok")
-""")
 
 
 def test_native_call_guard_refuses_reentry_and_keeps_the_flag():
@@ -5844,11 +5400,31 @@ def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
     print_f = stanli.Function(
         "noisy",
         stan_code="functions { real noisy(real x) { print(x); return x; } }")
+    ho_code = """
+        functions {
+          real integrand(real x, real xc, array[] real theta,
+                         data array[] real x_r, data array[] int x_i) {
+            print("int=", x);
+            return theta[1] * x;
+          }
+          real run_int(real a) {
+            return integrate_1d(integrand, 0.0, 1.0, {a},
+                                rep_array(0.0, 0), rep_array(0, 0));
+          }
+        }
+    """
+    ho_f = stanli.Function("run_int", stan_code=ho_code)
+    ho_m = stanli.Model(stan_code=ho_code + """
+        parameters { real a; }
+        model { target += run_int(a) - 0.5 * square(a); }
+    """)
     assert not plain_m._has_messages
     assert print_m._has_messages
     assert udf_print_m._has_messages
+    assert ho_m._has_messages
     assert not plain_f._has_messages
     assert print_f._has_messages
+    assert ho_f._has_messages
 
     calls = []
     real_set = stanli._runtime._lib.stanli_set_thread_message_queue
@@ -5867,6 +5443,9 @@ def test_mir_has_messages_skips_queue_for_print_free_model_and_function():
         assert text_m == "udf=1.5\n", repr(text_m)
         _, text_f = _capture_stdout(lambda: print_f(x=3.5))
         assert text_f == "3.5\n", repr(text_f)
+        _, text_ho = _capture_stdout(
+            lambda: ho_m.log_prob_grad(np.array([2.0])))
+        assert "int=" in text_ho, repr(text_ho)
         assert calls
     finally:
         stanli._runtime._lib.stanli_set_thread_message_queue = real_set

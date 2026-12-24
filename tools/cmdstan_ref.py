@@ -13,6 +13,7 @@ it); without it the reference binary forms FMAs and drifts a few ULP from
 what CmdStan actually computes, which is the whole point of the binary.
 """
 import hashlib
+import os
 import pathlib
 import subprocess
 
@@ -23,6 +24,10 @@ from check_status import accepted  # noqa: F401
 PROTOCOL = pathlib.Path(__file__).resolve().parent / "check_protocol.hpp"
 
 
+def _plain(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
 def driver_digest(driver):
     """sha256 of a driver's source together with tools/check_protocol.hpp,
     independent of Git's Windows newline conversion. A cache of compiled
@@ -31,6 +36,39 @@ def driver_digest(driver):
     for path in (pathlib.Path(driver), PROTOCOL):
         h.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return h.hexdigest()
+
+
+def compile_driver_object(driver, compile_flags, cache_dir, *, name=None,
+                          run=None):
+    """Compile `driver` once atomically into `cache_dir`, keyed on driver_digest."""
+    cache_dir = pathlib.Path(cache_dir)
+    digest = driver_digest(driver)[:16]
+    out = cache_dir / f"{name or pathlib.Path(driver).stem}-{digest}.o"
+    if out.exists():
+        return out
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    part = out.with_suffix(f".{os.getpid()}.tmp")
+    cmd = [*compile_flags, "-c", str(driver), "-o", str(part)]
+    if run is None:
+        subprocess.run(cmd, check=True)
+    else:
+        run(cmd)
+    os.replace(part, out)
+    return out
+
+
+def link_prebuilt_exe(model_o, driver_o, link_tail, exe, *, run=_plain):
+    """Link prebuilt `model_o` and `driver_o` into `exe` atomically."""
+    exe = pathlib.Path(exe)
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    part = exe.with_suffix(exe.suffix + ".part")
+    res = run(["clang++", str(model_o), str(driver_o), *link_tail,
+               "-o", str(part)])
+    if res is not None and res.returncode == 0:
+        os.replace(part, exe)
+    else:
+        part.unlink(missing_ok=True)
+    return res
 
 
 SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
@@ -64,10 +102,6 @@ def compile_cmd(cs, hpp, driver, exe, opt="-O1", sundials=True):
         cmd += [str(sun / f"libsundials_{n}.a") for n in SUNDIALS_LIBS]
     cmd += ["-o", str(exe)]
     return cmd
-
-
-def _plain(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True)
 
 
 def _run_checked(cmd):
@@ -104,6 +138,18 @@ def compare_points(ref_exe, check_bin, stan, data, metric, n=3,
         _, ref_status = run([str(ref_exe), str(data), "--point", str(point)])
         _, got_status = run([str(check_bin), str(stan), str(data), "--point",
                              str(point)])
+        ref_compile_failed = (
+            ref_status.compile is not None
+            and ref_status.compile.get("ok") is False
+        )
+        got_compile_failed = (
+            got_status.compile is not None
+            and got_status.compile.get("ok") is False
+        )
+        if ref_status.torn or (not ref_compile_failed and point not in ref_status.points):
+            return worst, n_cmp, ("ref_crashed", f"point {point}")
+        if got_status.torn or (not got_compile_failed and point not in got_status.points):
+            return worst, n_cmp, ("stanli_crashed", f"point {point}")
         rf = ref_status.point_lp_grad(point)
         gf = got_status.point_lp_grad(point)
         ref_ok = bool(rf) and not all(v != v for v in (float(x) for x in rf))

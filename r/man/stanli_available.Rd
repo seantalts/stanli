@@ -7,8 +7,8 @@
 stanli_available()
 }
 \value{
-`TRUE` when the runtime library is present, or when this build of
-  the package has a built-in runtime.
+\code{TRUE} when the runtime library is present, or when this build of
+the package has a built-in runtime.
 }
 \description{
 Is the stanli runtime available?

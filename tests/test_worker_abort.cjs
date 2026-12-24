@@ -54,6 +54,7 @@ globalThis.Worker = class {
     this.broken = false;
     this.onmessage = null;
     this.posted = [];
+    this.cachedModel = null;
     created.push(this);
   }
   postMessage(msg) {
@@ -76,12 +77,39 @@ globalThis.Worker = class {
       reply = { done: { mir: msg.code, warnings: [], ms: { stanc: 12 } } };
     else if (msg.cmd === "compile" && /^parameters/.test(msg.code || ""))
       reply = { done: { mir: "m", warnings: [], ms: { stanc: 12 } } };
-    else if (msg.seed === 99) reply = done();
+    else if (msg.cmd === "releaseModel") {
+      if (this.cachedModel &&
+          (msg.modelId == null || this.cachedModel.id === msg.modelId))
+        this.cachedModel = null;
+      return;
+    } else if (msg.cmd === "diagnose") {
+      reply = { done: { text: "ok", failed: 0, unavailable: 0 } };
+    } else if (msg.seed === 99) {
+      if (msg.modelId != null && (msg.mir != null || !this.cachedModel ||
+                                  this.cachedModel.id !== msg.modelId)) {
+        this.cachedModel = { id: msg.modelId, tdRng: msg.mir === "keep-td",
+                             autoReply: /^keep/.test(msg.mir || "") };
+      }
+      reply = done();
+    }
     // A run of MIR "keep..." answers too. "keep-td" stands for a model with
     // transformed data RNG, and "keep-fail" for a run that fails.
-    else if (/^keep/.test(msg.mir || "")) {
-      reply = msg.mir === "keep-fail" ? { error: "run failed", stanc: false }
-          : { done: { ...done().done, tdRng: msg.mir === "keep-td" } };
+    else if (msg.cmd === "run" &&
+             (msg.modelId != null && !msg.mir && this.cachedModel &&
+              this.cachedModel.id === msg.modelId &&
+              this.cachedModel.autoReply)) {
+      reply = { done: { ...done().done, tdRng: this.cachedModel.tdRng,
+                        ms: { stanc: 0, lower: 0, sample: 0, total: 0 } } };
+    } else if (/^keep/.test(msg.mir || "")) {
+      if (msg.mir === "keep-fail") {
+        this.cachedModel = null;
+        reply = { error: "run failed", stanc: false };
+      } else {
+        const tdRng = msg.mir === "keep-td";
+        if (msg.modelId != null)
+          this.cachedModel = { id: msg.modelId, tdRng, autoReply: true };
+        reply = { done: { ...done().done, tdRng } };
+      }
     }
     if (!reply) return;
     setTimeout(() => this.onmessage && this.onmessage({ data: reply }), 0);
@@ -145,7 +173,8 @@ function counted(signal, n = { added: 0, removed: 0 }) {
 
 (async () => {
   const wrapper = path.resolve(process.argv[2] || "js/index.mjs");
-  const { sample, compile, preload, dispose, configure } =
+  const { sample, compile, prepare, diagnoseReport, preload, dispose, configure,
+          createRuntime } =
       await import(pathToFileURL(wrapper));
 
   // An aborted signal rejects before any worker exists.
@@ -755,119 +784,214 @@ function counted(signal, n = { added: 0, removed: 0 }) {
   assert.equal(posted(), postsBeforeBad, "an invalid chainId reached a worker");
   dispose();
 
-  // Cooperative SharedArrayBuffer abort: when the worker announces
-  // cancelReady: true and SharedArrayBuffer is available, AbortSignal sets
-  // the Int32 flag via Atomics.store instead of terminating the worker, so
-  // the warmed worker stays alive and is reused by the next sample() call.
+  // Repeat runs hitting keepsModel omit mir and dataJson and send modelId.
   {
+    const before = postLog.length;
+    await sample({ mir: "keep-id", data: { N: 1 }, seed: 1 });
+    const first = postLog.slice(before).find((e) => e.msg.cmd === "run");
+    assert.equal(first.msg.mir, "keep-id");
+    assert.equal(first.msg.dataJson, "{\"N\":1}");
+    assert.ok(Number.isInteger(first.msg.modelId));
+    const beforeHit = postLog.length;
+    await sample({ mir: "keep-id", data: { N: 1 }, seed: 2, chainId: 2 });
+    const hit = postLog.slice(beforeHit).find((e) => e.msg.cmd === "run");
+    assert.equal(hit.worker, first.worker);
+    assert.equal(hit.msg.modelId, first.msg.modelId);
+    assert.equal(hit.msg.mir, undefined, "cache hit must omit mir");
+    assert.equal(hit.msg.dataJson, undefined, "cache hit must omit dataJson");
+    dispose();
+  }
+
+  // diagnoseReport() prefers an idle worker without a cached model.
+  {
+    const before = postLog.length;
+    await Promise.all([sample({ mir: "keep-diag", seed: 1 }),
+                       preload({ chains: 2 })]);
+    const modelWorker = postLog.slice(before)
+        .find((e) => e.msg.cmd === "run").worker;
+    const bareWorker = live().find((w) => !loadedStanc(w) && w !== modelWorker);
+    assert.ok(modelWorker && bareWorker);
+    const fit = await sample({ mir: "keep-diag", seed: 1 });
+    fit.samplerStats = new Float64Array(7);
+    const beforeDiag = postLog.length;
+    await diagnoseReport(fit);
+    const diagCall = postLog.slice(beforeDiag)
+        .find((e) => e.msg.cmd === "diagnose");
+    assert.equal(diagCall.worker, bareWorker,
+                 "diagnoseReport must prefer an idle worker without a model");
+    dispose();
+  }
+
+  // Invalid samples / warmup throw RangeError synchronously before posting.
+  {
+    const postsBeforeBadCounts = posted();
+    for (const bad of [-1, 1.5, NaN, "10", Infinity]) {
+      assert.throws(() => sample({ mir: "m", seed: 99, samples: bad }),
+                    RangeError);
+      assert.throws(() => sample({ mir: "m", seed: 99, warmup: bad }),
+                    RangeError);
+    }
+    assert.equal(posted(), postsBeforeBadCounts);
+    dispose();
+  }
+
+  // Uniform abort via worker.terminate() across NUTS, WALNUTS, and Pathfinder,
+  // with zero SharedArrayBuffer cancel buffer attached.
+  for (const sampler of ["nuts", "walnuts", "pathfinder"]) {
     const beforeTerms = terminations;
-    const beforeCreated = created.length;
     const ac = new AbortController();
     const n = counted(ac.signal);
-    const p = sample({ mir: "keep-coop", seed: 40, signal: ac.signal });
+    const p = sample({ mir: "m", sampler, seed: 40, signal: ac.signal });
     await tick();
     const w = holder(40);
     const runMsg = w.posted[w.posted.length - 1];
-    assert.ok(runMsg.cancel instanceof SharedArrayBuffer,
-              "expected SharedArrayBuffer cancel flag on run message");
-    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 0);
-    w.onmessage({ data: { cancelReady: true } });
-    ac.abort();
-    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 1,
-                 "abort must set the SharedArrayBuffer flag");
-    assert.equal(w.terminated, false,
-                 "cooperative abort must not terminate the worker");
-    assert.equal(terminations, beforeTerms);
-    // Worker answers cancelled after exiting its poll callback.
-    w.onmessage({ data: { cancelReady: false } });
-    w.onmessage({ data: { cancelled: true, stanc: false, tdRng: false } });
-    await assert.rejects(p, isAbort);
-    assert.equal(w.terminated, false);
-    assert.equal(terminations, beforeTerms);
-    assert.equal(n.added, n.removed, "listener leaked on cooperative abort");
-    // Next call reuses the exact same warmed worker (no second spawn).
-    const next = await sample({ mir: "keep-coop", seed: 99 });
-    assert.deepEqual(Array.from(next.columns.x), [1.5]);
-    assert.equal(created.length, beforeCreated + 1, "worker should be reused");
-    assert.equal(w.posted[w.posted.length - 1].mir, "keep-coop");
-    dispose();
-  }
-
-  // Fallback when SharedArrayBuffer is unavailable (e.g. non-isolated host):
-  // no cancel buffer is sent and AbortSignal terminates the worker.
-  {
-    const savedSAB = globalThis.SharedArrayBuffer;
-    globalThis.SharedArrayBuffer = undefined;
-    try {
-      const beforeTerms = terminations;
-      const ac = new AbortController();
-      const p = sample({ mir: "m", seed: 41, signal: ac.signal });
-      await tick();
-      const w = holder(41);
-      const runMsg = w.posted[w.posted.length - 1];
-      assert.equal(runMsg.cancel, undefined,
-                   "must not attach cancel flag without SharedArrayBuffer");
-      w.onmessage({ data: { cancelReady: true } });
-      ac.abort();
-      await assert.rejects(p, isAbort);
-      assert.equal(w.terminated, true,
-                   "without SharedArrayBuffer abort must terminate worker");
-      assert.equal(terminations, beforeTerms + 1);
-    } finally {
-      globalThis.SharedArrayBuffer = savedSAB;
-    }
-    dispose();
-  }
-
-  // Race: abort before cancelReady: true (e.g. during compile/lowering)
-  // falls back immediately to terminate().
-  {
-    const ac = new AbortController();
-    const p = sample({ mir: "m", seed: 42, signal: ac.signal });
-    await tick();
-    const w = holder(42);
-    assert.ok(w.posted[w.posted.length - 1].cancel instanceof SharedArrayBuffer);
+    assert.equal(runMsg.cancel, undefined,
+                 sampler + " must not attach a cancel SharedArrayBuffer");
     ac.abort();
     await assert.rejects(p, isAbort);
-    assert.equal(w.terminated, true,
-                 "abort before cancelReady must terminate immediately");
-    dispose();
-  }
-
-  // Race: {done} arriving after cooperative abort still rejects with the
-  // abort reason and keeps the worker alive.
-  {
-    const beforeTerms = terminations;
-    const ac = new AbortController();
-    const p = sample({ mir: "m", seed: 43, signal: ac.signal });
-    await tick();
-    const w = holder(43);
-    w.onmessage({ data: { cancelReady: true } });
-    ac.abort();
-    assert.equal(w.terminated, false);
-    w.reply();
-    await assert.rejects(p, isAbort);
-    assert.equal(w.terminated, false);
-    assert.equal(terminations, beforeTerms);
-    dispose();
-  }
-
-  // Race: dispose() while cooperative abort is waiting terminates the worker
-  // immediately and cleans up signal listeners.
-  {
-    const ac = new AbortController();
-    const n = counted(ac.signal);
-    const p = sample({ mir: "m", seed: 44, signal: ac.signal });
-    await tick();
-    const w = holder(44);
-    w.onmessage({ data: { cancelReady: true } });
-    ac.abort();
-    assert.equal(w.terminated, false);
-    const err = new Error("pool disposed");
-    dispose(err);
-    await assert.rejects(p, (e) => e === err);
-    assert.equal(w.terminated, true);
+    assert.equal(w.terminated, true, sampler + " abort must terminate worker");
+    assert.equal(terminations, beforeTerms + 1);
     assert.equal(n.added, n.removed);
+    dispose();
+  }
+
+  // Isolated createRuntime() instances do not interfere on configure/dispose.
+  {
+    const rtA = createRuntime({ maxWorkers: 1 });
+    const rtB = createRuntime({ maxWorkers: 2 });
+    const aRun = rtA.sample({ mir: "m", seed: 101 });
+    const bRun = rtB.sample({ mir: "keep-b", seed: 1 });
+    await tick();
+    const aWorker = holder(101);
+    assert.ok(aWorker);
+    const err = new Error("rtA disposed");
+    rtA.dispose(err);
+    await assert.rejects(aRun, (e) => e === err);
+    assert.equal(aWorker.terminated, true);
+    const bFit = await bRun;
+    assert.deepEqual(Array.from(bFit.columns.x), [1.5]);
+    assert.deepEqual(rtB.configure({ maxWorkers: 3 }), { maxWorkers: 3 });
+    rtB.dispose();
+  }
+
+  // prepare() serializes data once across multi-chain model.sample(), and
+  // model.dispose() sends releaseModel without terminating workers or killing
+  // the compiler worker.
+  {
+    let serializations = 0;
+    const data = {
+      toJSON() {
+        ++serializations;
+        return { N: 1 };
+      },
+    };
+    await preload({ chains: 1 });
+    const compWorker = live().find(loadedStanc);
+    const model = await prepare({ code: "keep-prep", data, seed: 1 });
+    assert.equal(serializations, 1, "prepare must serialize data once");
+    assert.equal(model.disposed, false);
+    const fits = await Promise.all([1, 2].map((chainId) =>
+        model.sample({ chainId })));
+    assert.equal(fits.length, 2);
+    assert.equal(serializations, 1, "model.sample must not re-serialize data");
+    const samplingLive = live().filter((w) => w !== compWorker);
+    assert.ok(samplingLive.length >= 1);
+    const beforeTerms = terminations;
+    const beforeRelease = postLog.length;
+    model.dispose();
+    assert.equal(model.disposed, true);
+    model.dispose();  // idempotent
+    assert.equal(terminations, beforeTerms,
+                 "model.dispose must not terminate workers");
+    assert.equal(compWorker.terminated, false,
+                 "model.dispose must keep compiler worker alive");
+    const releases = postLog.slice(beforeRelease)
+        .filter((e) => e.msg.cmd === "releaseModel");
+    assert.ok(releases.length >= 1,
+              "model.dispose must post releaseModel to holding workers");
+    assert.throws(() => model.sample({ chainId: 1 }), /disposed/);
+    // Unrelated model stays cached on its worker.
+    await sample({ mir: "keep-other", data: { N: 2 }, seed: 1 });
+    const beforeHit = postLog.length;
+    await sample({ mir: "keep-other", data: { N: 2 }, seed: 1 });
+    const hit = postLog.slice(beforeHit).find((e) => e.msg.cmd === "run");
+    assert.equal(hit.msg.mir, undefined);
+    dispose();
+  }
+
+  // model.dispose() while a matching run is busy defers releaseModel until
+  // the run finishes and does not keep the model cached.
+  {
+    const model = await prepare({ mir: "keep-busy", data: { N: 1 }, seed: 1 });
+    const p = model.sample({ seed: 98 });
+    await tick();
+    const w = holder(98);
+    assert.ok(w);
+    const beforeRelease = postLog.length;
+    model.dispose();
+    assert.equal(postLog.slice(beforeRelease)
+        .filter((e) => e.msg.cmd === "releaseModel").length, 0,
+        "busy worker must defer releaseModel");
+    w.reply();
+    await p;
+    const afterRelease = postLog.slice(beforeRelease)
+        .filter((e) => e.msg.cmd === "releaseModel");
+    assert.equal(afterRelease.length, 1,
+                 "busy worker must emit releaseModel on completion");
+    assert.equal(w.terminated, false);
+    dispose();
+  }
+
+  // model.dispose() called immediately after model.sample() (same tick, before
+  // prepareMsg runs) or while queued behind another run still releases the
+  // model on completion and prevents reuse.
+  {
+    const beforeLog = postLog.length;
+    const model = await prepare({ mir: "keep-pending", data: { N: 1 },
+                                  seed: 1 });
+    const p = model.sample({ samples: 0 });
+    model.dispose();
+    await p;
+    const msgs = postLog.slice(beforeLog);
+    const run = msgs.find((e) => e.msg.cmd === "run");
+    const rel = msgs.find((e) => e.msg.cmd === "releaseModel");
+    assert.ok(run && rel, "pending disposed sample must emit releaseModel");
+    assert.equal(rel.msg.modelId, run.msg.modelId);
+    const beforeNext = postLog.length;
+    await sample({ mir: "keep-pending", data: { N: 1 }, seed: 1 });
+    const nextRun = postLog.slice(beforeNext).find((e) => e.msg.cmd === "run");
+    assert.equal(nextRun.msg.mir, "keep-pending",
+                 "subsequent request must not reuse disposed model");
+    assert.notEqual(nextRun.msg.modelId, run.msg.modelId);
+    dispose();
+  }
+  {
+    configure({ maxWorkers: 1 });
+    const blocker = sample({ mir: "m", seed: 98 });
+    await tick();
+    const w = holder(98);
+    assert.ok(w);
+    const model = await prepare({ mir: "keep-queued", data: { N: 1 },
+                                  seed: 1 });
+    const beforeLog = postLog.length;
+    const queued = model.sample({ samples: 0 });
+    model.dispose();
+    w.reply();
+    await blocker;
+    await queued;
+    const msgs = postLog.slice(beforeLog);
+    const run = msgs.find((e) => e.msg.cmd === "run");
+    const rel = msgs.find((e) => e.msg.cmd === "releaseModel");
+    assert.ok(run && rel, "queued disposed sample must emit releaseModel");
+    assert.equal(rel.msg.modelId, run.msg.modelId);
+    const beforeNext = postLog.length;
+    await sample({ mir: "keep-queued", data: { N: 1 }, seed: 1 });
+    const nextRun = postLog.slice(beforeNext).find((e) => e.msg.cmd === "run");
+    assert.equal(nextRun.msg.mir, "keep-queued",
+                 "subsequent request must not reuse disposed queued model");
+    assert.notEqual(nextRun.msg.modelId, run.msg.modelId);
+    configure({ maxWorkers: null });
+    dispose();
   }
 
   // modelOnly defaults to true and propagates explicit false on compile;
@@ -935,55 +1059,25 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     dispose();
   }
 
-  // (e) Aborting a sampling chain without SharedArrayBuffer terminates only
-  //     the sampling worker and keeps the compiler worker alive.
+  // Aborting a sampling chain terminates only the sampling worker and keeps
+  // the compiler worker alive.
   {
-    const savedSAB = globalThis.SharedArrayBuffer;
-    globalThis.SharedArrayBuffer = undefined;
-    try {
-      await preload({ chains: 1 });
-      const compWorker = live().find(loadedStanc);
-      assert.ok(compWorker);
-      const ac = new AbortController();
-      const p = sample({ mir: "m", seed: 77, signal: ac.signal });
-      await tick();
-      const sampWorker = holder(77);
-      assert.ok(sampWorker && sampWorker !== compWorker);
-      ac.abort();
-      await assert.rejects(p, isAbort);
-      assert.equal(sampWorker.terminated, true);
-      assert.equal(compWorker.terminated, false,
-                   "non-SAB sampling abort must keep compiler worker alive");
-      // Compiler worker still serves requests without respawning.
-      assert.equal((await compile({ code: "ok" })).mir, "m");
-      assert.equal(compWorker.terminated, false);
-    } finally {
-      globalThis.SharedArrayBuffer = savedSAB;
-    }
-    dispose();
-  }
-
-  // Pathfinder attaches SharedArrayBuffer cancel flag and cancels
-  // cooperatively without terminating the worker.
-  {
-    const beforeTerms = terminations;
+    await preload({ chains: 1 });
+    const compWorker = live().find(loadedStanc);
+    assert.ok(compWorker);
     const ac = new AbortController();
-    const p = sample({ mir: "m", sampler: "pathfinder", seed: 88,
-                       signal: ac.signal });
+    const p = sample({ mir: "m", seed: 77, signal: ac.signal });
     await tick();
-    const w = holder(88);
-    const runMsg = w.posted[w.posted.length - 1];
-    assert.ok(runMsg.cancel instanceof SharedArrayBuffer,
-              "Pathfinder must attach SharedArrayBuffer cancel flag");
-    w.onmessage({ data: { cancelReady: true } });
+    const sampWorker = holder(77);
+    assert.ok(sampWorker && sampWorker !== compWorker);
     ac.abort();
-    assert.equal(Atomics.load(new Int32Array(runMsg.cancel), 0), 1);
-    assert.equal(w.terminated, false);
-    w.onmessage({ data: { cancelReady: false } });
-    w.onmessage({ data: { cancelled: true, stanc: false, tdRng: false } });
     await assert.rejects(p, isAbort);
-    assert.equal(w.terminated, false);
-    assert.equal(terminations, beforeTerms);
+    assert.equal(sampWorker.terminated, true);
+    assert.equal(compWorker.terminated, false,
+                 "sampling abort must keep compiler worker alive");
+    // Compiler worker still serves requests without respawning.
+    assert.equal((await compile({ code: "ok" })).mir, "m");
+    assert.equal(compWorker.terminated, false);
     dispose();
   }
 

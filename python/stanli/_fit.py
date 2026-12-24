@@ -151,19 +151,6 @@ class Fit:
             self._max_treedepth_counts = np.array(
                 [r.n_max_treedepth for r in reports], dtype=np.int64)
 
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        if "algorithm" not in self.__dict__:
-            self.algorithm = "sampling"
-        if "sampler_columns" not in self.__dict__:
-            self.sampler_columns = SAMPLER_COLUMNS
-        if "mode" not in self.__dict__:
-            self.mode = None
-        if "mean" not in self.__dict__:
-            self.mean = None
-        if "_warmup_draws" not in self.__dict__:
-            self._warmup_draws = 0
-
     @property
     def n_chains(self):
         return self._draws.shape[0]
@@ -344,13 +331,14 @@ class Fit:
         # in a single pass; retry only if the formatted text exceeds it.
         init_cap = 65536
         buf = ctypes.create_string_buffer(init_cap)
-        need = _lib.stanli_diagnose_text(_dptr(d), n_chains, n_draws, n_cols,
-                                         arr, _dptr(st), self.max_depth,
-                                         buf, init_cap)
+        need = _lib.stanli_diagnose_report(_dptr(d), n_chains, n_draws, n_cols,
+                                           arr, _dptr(st), self.max_depth,
+                                           None, None, buf, init_cap)
         if need > init_cap:
             buf = ctypes.create_string_buffer(int(need))
-            _lib.stanli_diagnose_text(_dptr(d), n_chains, n_draws, n_cols, arr,
-                                      _dptr(st), self.max_depth, buf, len(buf))
+            _lib.stanli_diagnose_report(_dptr(d), n_chains, n_draws, n_cols,
+                                        arr, _dptr(st), self.max_depth,
+                                        None, None, buf, len(buf))
         return buf.value.decode()
 
     def to_arviz(self):
@@ -374,9 +362,23 @@ class Fit:
                         out[name] = draws[:, :, leaf]
             return out
 
+        arviz_names = {
+            "lp__": "lp",
+            "accept_stat__": "acceptance_rate",
+            "stepsize__": "step_size",
+            "treedepth__": "tree_depth",
+            "n_leapfrog__": "n_steps",
+            "divergent__": "diverging",
+            "energy__": "energy",
+        }
+
         def sampler(stats):
-            return {n.rstrip("_"): stats[:, :, i]
-                    for i, n in enumerate(self.sampler_columns)}
+            out = {}
+            for i, n in enumerate(self.sampler_columns):
+                name = arviz_names.get(n, n.rstrip("_"))
+                col = stats[:, :, i]
+                out[name] = col.astype(bool) if name == "diverging" else col
+            return out
 
         w = self._warmup_draws
         groups = {"posterior": variables(self._post_warmup(self._draws))}
@@ -464,6 +466,12 @@ class OptimizeResult(dict):
         except ValueError:
             return False
         return True
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
 
 
 def _continued_fit(old, new):

@@ -9,7 +9,12 @@ legacy_fit <- function(sampler_names = c("lp__", "accept_stat__", "stepsize__",
   sampler <- array(rnorm(30 * 2 * length(sampler_names)),
                    c(30, 2, length(sampler_names)),
                    dimnames = list(NULL, NULL, sampler_names))
-  structure(list(draws = draws, sampler = sampler, columns = columns, model = NULL,
+  model <- list(
+    variables = list(mu = integer(0), theta = 2L),
+    columns = columns,
+    model_name = "stanli_model"
+  )
+  structure(list(draws = draws, sampler = sampler, columns = columns, model = model,
     unconstrained = array(0, c(30, 2, 3)), warmup = 10L, samples = 20L,
     thin = 1L, chains = 2L, save_warmup = TRUE, warmup_draws = 10L, seed = 1L,
     delta = 0.8, max_depth = 10L,
@@ -27,7 +32,6 @@ test_that("fits that older versions saved still convert to every fit class", {
   expect_identical(meta$sampler_diagnostics,
                    c("accept_stat__", "divergent__", "energy__", "n_leapfrog__",
                      "stepsize__", "treedepth__"))
-  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   skip_if_not_installed("rstan")
   sf <- as_stanfit(fit, model = NULL)
   expect_identical(sf@stan_args[[1L]]$sampler_t, "NUTS(diag_e)")
@@ -38,28 +42,20 @@ test_that("the adapters share one check of a fit's arrays and metadata", {
   fit <- legacy_fit()
   fit$thin <- NULL
   expect_error(as_cstanfit(fit), "lacks sampling metadata")
-  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   # Each adapter needs only the fields that it reads: as_stanfit() reads
-  # NUTS's delta, and as_cstanfit() and stanli:::as_rfit() the warmup draw count.
+  # NUTS's delta, and as_cstanfit() the warmup draw count.
   fit <- legacy_fit()
   fit$delta <- NULL
   expect_s3_class(as_cstanfit(fit), "stanli_cstanfit")
-  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   fit <- legacy_fit()
   fit$warmup_draws <- NULL
   expect_error(as_cstanfit(fit), "lacks sampling metadata")
-  expect_error(stanli:::as_rfit(fit), "lacks warmup metadata")
   fit <- legacy_fit()
   fit$samples <- 21L
   expect_error(as_cstanfit(fit), "sampling metadata do not agree")
-  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
-  fit <- legacy_fit()
-  fit$warmup_draws <- 30L
-  expect_error(stanli:::as_rfit(fit), "warmup metadata do not agree")
-  # A NUTS fit needs its diagnostics for the sampling views, not for stanli:::as_rfit().
+  # A NUTS fit needs its diagnostics for the sampling views.
   fit <- legacy_fit("lp__")
   expect_error(as_cstanfit(fit), "sampling metadata do not agree")
-  expect_s3_class(stanli:::as_rfit(fit), "stanli_rfit")
   skip_if_not_installed("rstan")
   fit <- legacy_fit()
   fit$thin <- NULL
@@ -72,7 +68,7 @@ test_that("the adapters share one check of a fit's arrays and metadata", {
   expect_s4_class(as_stanfit(fit, model = NULL), "stanfit")
 })
 
-test_that("nutpie and WALNUTS fits do not report a Stan metric", {
+test_that("saved nutpie and WALNUTS fits do not report a Stan metric", {
   nutpie <- legacy_fit()
   nutpie$algorithm <- "sampling"
   nutpie$sampler_backend <- "nutpie"
@@ -82,8 +78,8 @@ test_that("nutpie and WALNUTS fits do not report a Stan metric", {
   cmd <- as_cstanfit(nutpie)
   expect_identical(cmd$metadata()$metric, NA_character_)
   expect_identical(cmd$metadata()$engine, "nuts")
-  expect_error(cmd$inv_metric(), "sample_nutpie\\(\\) has no Stan inverse metric")
-  expect_error(sample_more(nutpie), "sample_nutpie\\(\\) fits cannot be continued")
+  expect_error(cmd$inv_metric(), "nutpie has no Stan inverse metric")
+  expect_error(sample_more(nutpie), "no resume record")
   # A fit that records its metric reports it, whatever made it.
   nutpie$metric <- "dense_e"
   expect_identical(as_cstanfit(nutpie)$metadata()$metric, "dense_e")

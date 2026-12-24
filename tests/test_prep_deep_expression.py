@@ -15,7 +15,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools" / "hp"))
-import portable_mir_wire as wire  # noqa: E402
+import portable_mir as wire  # noqa: E402
 
 DEPTH = 20000
 TOO_DEEP = 100000

@@ -386,6 +386,12 @@ void test_blas() {
     CHECK(info.spills_beta0 == 0);
     CHECK(info.spills_betagen == 0);
   }
+  for (const char* name : {"x64-avx2", "x64-avx2-win64"}) {
+    const auto info = veclift::blas::compile_info(name);
+    CHECK(info.mr == 8 && info.nr == 6);
+    CHECK(info.spills_beta0 == 0);
+    CHECK(info.spills_betagen == 0);
+  }
 
 #if defined(VECLIFT_TEST_NATIVE)
   CHECK(veclift::blas::active());
@@ -411,7 +417,7 @@ void test_blas() {
 
   // small_linalg potrf_lower: n = 1..4 supported, n = 5..16 and strided return
   // -1.
-  CHECK(veclift::blas::small::info().num_kernels == 22);
+  CHECK(veclift::blas::small::info().num_kernels == 21);
   for (int64_t n = 1; n <= 16; ++n) {
     std::vector<double> a(n * n, 0.0), l(n * n, 0.0);
     for (int64_t j = 0; j < n; ++j) {
@@ -527,7 +533,7 @@ void test_blas() {
     for (int64_t i = 0; i < m; ++i) x[static_cast<size_t>(i)] = 0.1 * (i + 1);
     for (int64_t j = 0; j < n; ++j) y[static_cast<size_t>(j)] = -0.2 * (j + 2);
     std::vector<double> a = a0;
-    CHECK(veclift::blas::ger(m, n, 1.5, x.data(), y.data(), a.data(), lda));
+    veclift::blas::unblocked::ger(m, n, 1.5, x.data(), y.data(), a.data(), lda);
     for (int64_t j = 0; j < n; ++j)
       for (int64_t i = 0; i < m; ++i)
         CHECK_NEAR(
@@ -544,7 +550,7 @@ void test_blas() {
       a[0] = 0.0;
       a[3] = 2.0;
       double x[2] = {0.0, 4.0};
-      CHECK(veclift::blas::trsv(lower, trans, false, 2, a, 2, x));
+      veclift::blas::unblocked::trsv(lower, trans, false, 2, a, 2, x);
       CHECK(std::isnan(x[0]));
     }
   }
@@ -570,10 +576,10 @@ void test_blas() {
         for (int64_t i = 0; i < n; ++i)
           x0[static_cast<size_t>(i)] = std::cos(0.3 * i);
         std::vector<double> x = x0;
-        CHECK(
-            veclift::blas::trmv(lower, trans, unit, n, a.data(), n, x.data()));
-        CHECK(
-            veclift::blas::trsv(lower, trans, unit, n, a.data(), n, x.data()));
+        veclift::blas::unblocked::trmv(lower, trans, unit, n, a.data(), n,
+                                       x.data());
+        veclift::blas::unblocked::trsv(lower, trans, unit, n, a.data(), n,
+                                       x.data());
         for (int64_t i = 0; i < n; ++i)
           CHECK_NEAR(x[static_cast<size_t>(i)], x0[static_cast<size_t>(i)],
                      1e-11);
@@ -620,7 +626,7 @@ void test_blas() {
   // kBase)
   for (int64_t m : {8, 15, 32, 101}) {
     for (int64_t n : {2, 3}) {
-      CHECK(veclift::blas::use_trmm(m, n));
+      CHECK(!veclift::blas::use_trmm(m, n));
       for (bool lower : {false, true}) {
         for (bool trans : {false, true}) {
           for (bool unit : {false, true}) {

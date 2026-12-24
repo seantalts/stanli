@@ -746,9 +746,9 @@ let find_function (program : Wire.program) name =
   List.find (fun fn -> fn.Wire.fname = name) program.functions
 
 let tuple_wire_tests () =
-  require (Portable_mir.tuple_leaf_name "x" [2; 1] = "x.2.1")
+  require (Stanli_ir.tuple_leaf_name "x" [2; 1] = "x.2.1")
     "tuple_leaf_name did not join the components with dots";
-  require (Portable_mir.tuple_leaf_name "x" [] = "x")
+  require (Stanli_ir.tuple_leaf_name "x" [] = "x")
     "tuple_leaf_name changed a name without components";
   (* Every ordinary model reads back exactly under the documented layout,
      with no tuple tag and an empty leaf list. *)
@@ -993,7 +993,7 @@ let split_overload_test () =
     | _ -> failwith "expected two overloads" in
   match encode {mir with functions_block= same} with
   | _ -> failwith "colliding overloads were encoded"
-  | exception Portable_mir.Not_supported message ->
+  | exception Stanli_ir.Not_supported message ->
       require
         (String.starts_with ~prefix:"user function f has overloads" message)
         ("unexpected overload message: " ^ message)
@@ -1070,7 +1070,7 @@ let tuple_phase_a_tests () =
     {mir with log_prob= List.map add mir.log_prob} in
   (match Stanli_tuples.scalarize (with_check (tuple_expr (Var "t"))) with
   | _ -> failwith "a check of a split tuple was left unrewritten"
-  | exception Portable_mir.Not_supported message ->
+  | exception Stanli_ir.Not_supported message ->
       require
         (String.equal message
            "stanli does not support checking a whole tuple (t) yet")
@@ -1966,7 +1966,21 @@ let streaming_encoder_edge_tests () =
   require (dt <= 0.25)
     (Printf.sprintf "depth-4096 nested then-chain took %.3fs (> 0.25s)" dt);
   require (String.length encoded_then > 0)
-    "depth-4096 nested then-chain encoded output empty"
+    "depth-4096 nested then-chain encoded output empty";
+
+  (* 7. Imaginary literals raise Not_supported instead of becoming LitStr. *)
+  let imag_lit = mk_e (Lit (Imaginary, "2")) UComplex in
+  (match encode (mk_prog [print_stmt imag_lit]) with
+  | _ -> failwith "imaginary literal print: expected Not_supported"
+  | exception Stanli_ir.Not_supported msg ->
+      require (String.length msg > 0) "imaginary literal error message empty");
+
+  (* 8. Non-UTF-8 string literals raise Not_supported instead of Invalid_argument. *)
+  let latin1_str = mk_e (Lit (Str, "caf\xe9")) UReal in
+  match encode (mk_prog [print_stmt latin1_str]) with
+  | _ -> failwith "non-UTF-8 string literal: expected Not_supported"
+  | exception Stanli_ir.Not_supported msg ->
+      require (String.length msg > 0) "non-UTF-8 error message empty"
 
 
 (* The encoder names a tuple temporary's leaves after the temporary, with no
@@ -2271,7 +2285,7 @@ let stack_safety_tests () =
   | _ -> failwith "guard let Stack_overflow escape");
   (match
      Stanli_pipeline.guard (fun () ->
-         raise (Portable_mir.Not_supported "a construct"))
+         raise (Stanli_ir.Not_supported "a construct"))
    with
   | Error (Unsupported "a construct") -> ()
   | _ -> failwith "guard did not report Not_supported as Unsupported");

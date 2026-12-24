@@ -173,6 +173,9 @@ struct TrigRed {
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> quick_two_sum(Ops& o, typename Ops::F a,
                                                  typename Ops::F b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
   const auto s = o.add(a, b);
   return {s, o.sub(b, o.sub(s, a))};
 }
@@ -180,6 +183,9 @@ STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> quick_two_sum(Ops& o, typename Ops::F a,
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_sum(Ops& o, typename Ops::F a,
                                            typename Ops::F b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
   const auto s = o.add(a, b);
   const auto v = o.sub(s, a);
   return {s, o.add(o.sub(a, o.sub(s, v)), o.sub(b, v))};
@@ -188,6 +194,9 @@ STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_sum(Ops& o, typename Ops::F a,
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F two_prod_err(
     Ops& o, typename Ops::F a, typename Ops::F b, typename Ops::F p) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
   if constexpr (Ops::kUseFma) {
     return o.madd(a, b, o.neg(p));
   } else {

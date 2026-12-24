@@ -8,22 +8,10 @@ real multi_student_t_cholesky_lpdf(vector y, real nu, vector mu, matrix L) {
   check_cholesky_factor("multi_student_t_cholesky", "scale parameter", L);
   int K = rows(L);
   if (K == 0) return 0;
-  if (rows(mu) != K)
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(mu),
-                ") and rows of scale parameter (", K,
-                ") must match in size");
-  if (rows(y) != rows(mu))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (rows(y) != K)
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and rows of scale parameter (", K,
-                ") must match in size");
-  if (rows(y) != cols(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and columns of scale parameter (", cols(L),
-                ") must match in size");
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(mu), "rows of scale parameter", K);
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "size of location parameter", rows(mu));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "rows of scale parameter", K);
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "columns of scale parameter", cols(L));
   check_finite_vector("multi_student_t_cholesky", "Location parameter", mu);
   check_not_nan_vector("multi_student_t_cholesky", "Random variable", y);
   real lp = 0;
@@ -48,22 +36,10 @@ real multi_student_t_cholesky_lpdf(array[] vector y, real nu, vector mu,
   check_cholesky_factor("multi_student_t_cholesky", "scale parameter", L);
   int K = rows(L);
   if (K == 0) return 0;
-  if (rows(mu) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(mu),
-                ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y[1]) != rows(mu))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (rows(y[1]) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y[1]) != cols(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and columns of scale parameter (", cols(L),
-                ") must match in size");
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(mu), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "size of location parameter", rows(mu));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "columns of scale parameter", cols(L));
   check_finite_vector("multi_student_t_cholesky", "Location parameter", mu);
   for (i in 1:N)
     check_not_nan_vector("multi_student_t_cholesky", "Random variable", y[i]);
@@ -91,22 +67,10 @@ real multi_student_t_cholesky_lpdf(vector y, real nu, array[] vector mu,
   check_cholesky_factor("multi_student_t_cholesky", "scale parameter", L);
   int K = rows(L);
   if (K == 0) return 0;
-  if (rows(mu[1]) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(mu[1]), ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y) != rows(mu[1]))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (rows(y) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y) != cols(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (", rows(y),
-                ") and columns of scale parameter (", cols(L),
-                ") must match in size");
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(mu[1]), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "size of location parameter", rows(mu[1]));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y), "columns of scale parameter", cols(L));
   for (i in 1:N) {
     check_finite_vector("multi_student_t_cholesky", "Location parameter",
                         mu[i]);
@@ -139,22 +103,10 @@ real multi_student_t_cholesky_lpdf(array[] vector y, real nu, array[] vector mu,
   check_cholesky_factor("multi_student_t_cholesky", "scale parameter", L);
   int K = rows(L);
   if (K == 0) return 0;
-  if (rows(mu[1]) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(mu[1]), ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y[1]) != rows(mu[1]))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (rows(y[1]) != rows(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and rows of scale parameter (", rows(L),
-                ") must match in size");
-  if (rows(y[1]) != cols(L))
-    fatal_error("multi_student_t_cholesky: Size of random variable (",
-                rows(y[1]), ") and columns of scale parameter (", cols(L),
-                ") must match in size");
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(mu[1]), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "size of location parameter", rows(mu[1]));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "rows of scale parameter", rows(L));
+  check_size_match("multi_student_t_cholesky", "Size of random variable", rows(y[1]), "columns of scale parameter", cols(L));
   for (i in 1:N) {
     check_finite_vector("multi_student_t_cholesky", "Location parameter",
                         mu[i]);

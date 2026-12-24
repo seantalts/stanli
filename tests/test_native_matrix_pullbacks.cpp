@@ -4,6 +4,7 @@
 #ifdef STANLI_ACCELERATE
 #include <stanli/dense_blas.hpp>
 #endif
+#include <stanli/gp_dist_table.hpp>
 #include <stanli/jit_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
@@ -254,6 +255,67 @@ static void gp_per_dimension_count(stanli::GpCov family) {
                            "must match in size") != std::string::npos);
 }
 
+static void gp_dist_table_rebind_test() {
+  using namespace stanli;
+  const int n = 4, d = 2;
+  std::vector<double> x1 = {0.0, 0.1, 0.5, -0.3, 1.2, 0.7, 2.0, 1.5};
+  std::vector<double> x2 = {0.2, 0.9, 1.1, 0.4, -0.5, 2.1, 3.0, -0.2};
+  auto table = build_gp_dist_table(x1.data(), n, d, /*need_dist=*/true,
+                                   /*from_data=*/true);
+  expect_true("GpDistTable built for small finite x", table != nullptr);
+  expect_true("GpDistTable caps pairs > kGpMaxPrepPairs",
+              build_gp_dist_table(x1.data(), 800, 1, false, true) == nullptr);
+  // Check both exp_quad and matern52 with data_rebound = false vs true.
+  for (GpCov family : {kGpExpQuad, kGpMatern52}) {
+    const double sigma = 1.4, rho = 0.85;
+    int dims[] = {n, d};
+    auto eval = [&](const std::vector<double>& x, const GpDistTable* udata,
+                    bool rebound, std::vector<double>* out_k, double* out_ds,
+                    double* out_dr) {
+      EvalState es;
+      es.data_rebound = rebound;
+      out_k->assign(n * n, 0.0);
+      std::vector<double> seed(n * n, 0.25);
+      double ds = 0.0, dr = 0.0;
+      KernelCtx ctx;
+      ctx.eval_state = &es;
+      ctx.udata = udata;
+      ctx.n_in = 3;
+      ctx.idata = dims;
+      ctx.n_idata = 2;
+      ctx.variant = GpCovMode{family, false}.byte();
+      ctx.in[0] = {const_cast<double*>(x.data()), n * d};
+      ctx.in[1] = {const_cast<double*>(&sigma), 1};
+      ctx.in[2] = {const_cast<double*>(&rho), 1};
+      ctx.out = {out_k->data(), n * n};
+      ctx.out_adj_vec = {seed.data(), n * n};
+      ctx.in_adj[1] = {&ds, 1};
+      ctx.in_adj[2] = {&dr, 1};
+      const Kernel* k = find_kernel(OP_GP_COV);
+      k->forward(ctx);
+      k->backward(ctx);
+      *out_ds = ds;
+      *out_dr = dr;
+    };
+    std::vector<double> k_tbl, k_ref, k_reb, k_x2;
+    double ds_tbl = 0, dr_tbl = 0, ds_ref = 0, dr_ref = 0;
+    double ds_reb = 0, dr_reb = 0, ds_x2 = 0, dr_x2 = 0;
+    eval(x1, table.get(), false, &k_tbl, &ds_tbl, &dr_tbl);
+    eval(x1, nullptr, false, &k_ref, &ds_ref, &dr_ref);
+    for (size_t i = 0; i < k_tbl.size(); ++i)
+      check(k_tbl[i], k_ref[i], "GpDistTable fwd matches uncached");
+    check(ds_tbl, ds_ref, "GpDistTable ds matches uncached");
+    check(dr_tbl, dr_ref, "GpDistTable dr matches uncached");
+    // When data_rebound is set, stale udata (x1) must be bypassed for x2.
+    eval(x2, table.get(), true, &k_reb, &ds_reb, &dr_reb);
+    eval(x2, nullptr, true, &k_x2, &ds_x2, &dr_x2);
+    for (size_t i = 0; i < k_reb.size(); ++i)
+      check(k_reb[i], k_x2[i], "GpDistTable bypassed on data_rebound fwd");
+    check(ds_reb, ds_x2, "GpDistTable bypassed on data_rebound ds");
+    check(dr_reb, dr_x2, "GpDistTable bypassed on data_rebound dr");
+  }
+}
+
 static void chol(int n) {
   using namespace stanli;
   Mat m(n, n), seed(n, n), out(n, n), adj = Mat::Constant(n, n, 0.125);
@@ -295,10 +357,11 @@ static void chol(int n) {
 #endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
-    // For n > 35, chol_bwd uses the zero-Eigen column-major Murray reverse
-    // pass instead of Stan Math's Eigen blocked cholesky_lambda (1-10 ULP).
+    // For n >= 3, chol_bwd uses the zero-Eigen column-major Murray reverse
+    // pass instead of Stan Math's Eigen blocked/unblocked cholesky_lambda
+    // (1-10 ULP).
     check(adj.data()[i], 0.125 + av.adj().data()[i], "Cholesky adjoint",
-          exact && n <= 35);
+          exact && n <= 2);
   }
   ctx.in_adj[0].data = nullptr;
   k.backward(ctx);
@@ -345,11 +408,11 @@ static void chol_in_place(int n, int misalign) {
   for (int i = 0; i < n * n; ++i) {
     check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
           exact);
-    // The unblocked pullback (n <= 35) adds a whole matrix, zeros included,
-    // so even the sign of a zero adjoint is Stan Math's.
+    // For n >= 3, chol_bwd uses the column-major Murray reverse pass
+    // (1-10 ULP vs Stan Math's Eigen pullback); n <= 2 is exact.
     const double want = -0.0 + av.adj().data()[i];
-    if (n > 35) {
-      check(adj[i + misalign], want, "Cholesky blocked adjoint", false);
+    if (n >= 3) {
+      check(adj[i + misalign], want, "Cholesky murray adjoint", false);
     } else if (exact &&
                std::memcmp(&adj[i + misalign], &want, sizeof want) != 0 &&
                ++failures < 12)
@@ -440,12 +503,18 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
     const double want_l = l.val().data()[i];
     const double want_a = -0.0 + av.adj().data()[i];
     const auto same = [&](double got, double want, bool allow_approx) {
-      // The unblocked pullback (n <= 35) gives Stan Math's bits, signed
-      // zeros included; the n > 35 column-major Murray reverse pass agrees
-      // within 2e-12 (like BLAS at n >= cholesky_min_n).
-      if (allow_approx || !exact) {
+      // With an infinite diagonal entry, chol_bwd_murray_col sets 1/inf = 0
+      // and keeps finite adjoints on the remaining rows/cols (matching Stan
+      // Math's unblocked pullback), whereas Stan Math's blocked pullback
+      // (n > 35) propagates NaN from solveInPlace.
+      if (allow_approx && std::isnan(want) && std::isfinite(got) &&
+          std::strstr(tag, "infinite") != nullptr)
+        return true;
+      // The column-major Murray reverse pass (n >= 3) agrees within 2e-12
+      // (like BLAS at n >= cholesky_min_n); n <= 2 is exact.
+      if (allow_approx || !exact || n >= 3) {
         const int before = failures;
-        check(got, want, tag, allow_approx ? false : exact);
+        check(got, want, tag, allow_approx ? false : (exact && n < 3));
         const bool ok = failures == before;
         failures = before;
         return ok;
@@ -554,6 +623,44 @@ static void chol_warmed_arena(bool unblocked_only) {
       std::snprintf(tag, sizeof tag, "n=%d rank one + %g", n, ridge);
       chol_vs_stan(ctx, b, seed_of(n), tag);
     }
+  }
+  // Large finite seed must not overflow 2.0 * a11 before multiplying by l10.
+  {
+    int dims[] = {2};
+    double L[4] = {1.0, 0.1, 0.0, 0.5};
+    double G[4] = {0.0, 0.0, 0.0, 1e308};
+    double adj[4] = {0.0, 0.0, 0.0, 0.0};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 4};
+    ctx.in_adj[0] = {adj, 4};
+    ctx.out = {L, 4};
+    ctx.out_adj_vec = {G, 4};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    const double want_a10 = -(1e308 * 0.1) - (1e308 * 0.1);
+    check(adj[1], want_a10, "Cholesky n=2 large finite seed a10", true);
+    check(adj[3], 1e308, "Cholesky n=2 large finite seed a11", true);
+  }
+  // Same large-finite-seed check for chol_bwd_murray_col (n = 3, A = 0.25*I).
+  {
+    int dims[] = {3};
+    double L[9] = {0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5};
+    double G[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1e308};
+    double adj[9] = {};
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 9};
+    ctx.in_adj[0] = {adj, 9};
+    ctx.out = {L, 9};
+    ctx.out_adj_vec = {G, 9};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    for (int i = 0; i < 8; ++i)
+      check(adj[i], 0.0, "Cholesky n=3 large finite seed off-diag", true);
+    check(adj[8], 1e308, "Cholesky n=3 large finite seed a22", true);
   }
 }
 
@@ -2597,6 +2704,7 @@ int main(int argc, char** argv) {
         for (int active = 0; active < 16; ++active)
           gp_per_dimension(n, d, active, family, (active & 8) != 0);
     gp_per_dimension_count(family);
+    gp_dist_table_rebind_test();
   }
   for (auto variant :
        {stanli::kGpMatern32, stanli::kGpMatern52, stanli::kGpExponential})

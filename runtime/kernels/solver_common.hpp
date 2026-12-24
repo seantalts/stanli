@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <type_traits>
 #include <utility>
 
@@ -33,6 +34,33 @@ decltype(auto) dispatch_bool_mask_impl(uint8_t mask, F&& fn) {
 }
 
 }  // namespace solver_detail
+
+// Captures an exception raised inside a C SUNDIALS callback (which must return
+// -1 rather than unwind C frames) and rethrows it after the solver returns.
+struct CallbackError {
+  std::exception_ptr err;
+
+  void clear() noexcept { err = nullptr; }
+
+  template <typename Fn>
+  int guard(Fn&& fn) noexcept {
+    try {
+      fn();
+      return 0;
+    } catch (...) {
+      err = std::current_exception();
+      return -1;
+    }
+  }
+
+  void rethrow() {
+    if (err) {
+      std::exception_ptr e = std::move(err);
+      err = nullptr;
+      std::rethrow_exception(e);
+    }
+  }
+};
 
 // Runtime-to-compile-time dispatch over an N-bit boolean activity mask.
 // Invokes fn(std::bool_constant<B0>{}, ..., std::bool_constant<B_{N-1}>{}).

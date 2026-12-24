@@ -215,16 +215,10 @@ class UniqueRows {
            values(m_.in(op, 0)) != nullptr;
   }
 
-  // A Binary Add, or the elementwise OP_ADD kernel (variant 0) that
-  // lowering emits for a container sum.
+  // A canonical Binary Add.
   bool is_add(const Op& op) const {
-    if (op.n_in != 2 || op.n_out != 1) return false;
-    if (op.kind == OpKind::Binary) return (BinaryOp)op.sub == BinaryOp::Add;
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward || op.n_regions != 0)
-      return false;
-    const KernelSite& s = m_.site(op.site_id());
-    return s.opcode == OP_ADD && s.variant == 0;
+    return op.n_in == 2 && op.n_out == 1 && op.kind == OpKind::Binary &&
+           (BinaryOp)op.sub == BinaryOp::Add;
   }
 
   // Whether a, an operand of the location's chain, is a scalar or a finite

@@ -197,16 +197,6 @@ enum class BuiltinSlice : uint8_t {
   RowsDot,
 };
 
-// How the caller's flat storage arranges a container's logical cells.
-// Matrices are column-major in every backend; only arrays differ.
-enum class SliceStorageOrder : uint8_t {
-  // Each outer array element is one contiguous chunk (graph slots).
-  OuterMajor,
-  // One flat first-index-fast layout over array extents followed by leaf
-  // extents (DataMap, interpreter values, and register-machine ranges).
-  FirstIndexFast,
-};
-
 enum class BuiltinConstructor : uint8_t {
   None,
   Zeros,
@@ -437,8 +427,7 @@ inline bool builtin_slice_is_append(BuiltinSlice slice) {
 // std::invalid_argument marks an argument no overload accepts.
 BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
                                   const BuiltinArgumentShape& input,
-                                  const std::vector<int64_t>& indexes,
-                                  SliceStorageOrder order);
+                                  const std::vector<int64_t>& indexes);
 
 // One GroupedReduction descriptor resolved to per-group storage geometry:
 // result cell g folds `width` source cells starting at g*group_stride,
@@ -532,59 +521,12 @@ int evaluate_predicate_builtin(const BuiltinSpec& spec, double lhs,
                                double rhs = 0.0);
 
 // Classify a sequence of flat storage offsets, already enumerated in
-// destination order, as one affine run or an irregular gather: Contiguous
-// when consecutive offsets advance by exactly 1, Strided for any other
-// constant non-negative step, Gather when no single step accounts for
-// every consecutive pair (including a descending or repeating sequence).
-// An empty or single-offset sequence is always Contiguous. This is the one
-// place that decides what an affine window is; callers outside this file
-// build their own offset list (a lane's flat read or write positions) and
-// classify it here rather than re-deriving contiguous/strided/gather.
-struct FlatOffsetRun {
-  BuiltinSliceMap::Kind kind = BuiltinSliceMap::Kind::Contiguous;
-  int64_t offset = 0;
-  int64_t stride = 1;
-};
-FlatOffsetRun classify_flat_offsets(const std::vector<int64_t>& offsets);
-
-// One rvalue Cartesian index selection resolved to flat source cells: the
-// single statement of Stan's indexing geometry over both storage orders,
-// shared by every backend's generic Indexed path. `positions[k]` lists the
-// 0-based selections along logical axis k (already validated -- each
-// backend keeps its own bounds checks and messages); `collapse[k]` marks a
-// Single index whose axis leaves the result; axes past positions.size()
-// keep their full extent. `dimensions` lists the surviving extents in
-// logical order, and output cells are enumerated in the same storage-order
-// convention as the input, so a backend copies map cells straight into its
-// own layout. Contiguous and constant-stride selections are detected so a
-// backend with slice opcodes need not emit a gather.
-struct BuiltinIndexMap {
-  BuiltinSliceMap::Kind kind = BuiltinSliceMap::Kind::Contiguous;
-  int64_t offset = 0;
-  int64_t stride = 1;
-  int64_t count = 0;
-  std::vector<int64_t> gather;
-  std::vector<int64_t> dimensions;
-};
-BuiltinIndexMap builtin_index_map(
-    const BuiltinArgumentShape& input,
-    const std::vector<std::vector<int64_t>>& positions,
-    const std::vector<bool>& collapse, SliceStorageOrder order);
-// Extents form for callers holding logical dimensions directly. `leaf_rank`
-// counts the trailing Eigen axes (it shapes OuterMajor storage only;
-// FirstIndexFast is Fortran over every axis regardless).
-BuiltinIndexMap builtin_index_map(
-    const std::vector<int64_t>& extents, size_t leaf_rank,
-    const std::vector<std::vector<int64_t>>& positions,
-    const std::vector<bool>& collapse, SliceStorageOrder order);
-
 // Resolve one append descriptor over both operands' geometry. Source cells
 // live in the operands' concatenated storage (left first); validation
 // reproduces Stan Math's own size checks (std::invalid_argument).
 BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
                                    const BuiltinArgumentShape& lhs,
-                                   const BuiltinArgumentShape& rhs,
-                                   SliceStorageOrder order);
+                                   const BuiltinArgumentShape& rhs);
 
 int evaluate_integer_binary_builtin(const BuiltinSpec& spec, int lhs, int rhs);
 // Opcode-keyed form for callers that already hold the kernel opcode (the

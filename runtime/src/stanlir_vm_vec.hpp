@@ -13,10 +13,184 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace stanli {
 namespace ir {
 namespace vmvec {
+
+// Must stay above jit_veclift's kMaxUnroll (16) so JIT and interpreter match
+// bit for bit on small unrolled Pow ops.
+inline constexpr int64_t kBlockPowMinLen = 16;
+
+// Checked integer index into `size` elements.
+inline int64_t checked_index_value(double raw, int64_t size) {
+  if (!(raw >= -9.0e15 && raw <= 9.0e15) || raw != std::trunc(raw))
+    throw std::domain_error("StanLIR: index is not an integer");
+  const int64_t i = (int64_t)raw;
+  if (i < 0 || i >= size)
+    throw std::out_of_range(
+        "index " + std::to_string(i + 1) +
+        " out of range; expecting index to be between 1 and " +
+        std::to_string(size));
+  return i;
+}
+
+inline void fold_cell(double* c, double* e, double x) noexcept {
+  if (e)
+    fold_add(*c, x, *e);
+  else
+    *c += x;
+}
+
+inline void binary_pb_eval(BinaryOp bop, uint8_t law, double a, double b,
+                           double y, double t, double& ta, double& tb) {
+  switch (bop) {
+    case BinaryOp::Add:
+      ta += t;
+      tb += t;
+      break;
+    case BinaryOp::Sub:
+      ta += t;
+      tb -= t;
+      break;
+    case BinaryOp::Mul:
+      ta += t * b;
+      tb += t * a;
+      break;
+    default:
+      binary_pullback(bop, law, a, b, y, t, ta, tb);
+      break;
+  }
+}
+
+inline void log_mix_val_loop(double* y, const double* a, const double* b,
+                             const double* c, int64_t len, int64_t sa,
+                             int64_t sb, int64_t sc) {
+  for (int64_t n = 0; n < len; ++n)
+    y[n] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[n * sa], b[n * sb],
+                         c[n * sc]);
+}
+
+inline void log_mix_pb_loop(const double* a, const double* b, const double* c,
+                            const double* y, const double* seed, double* ca,
+                            double* cb, double* cc, int64_t len, int64_t sa,
+                            int64_t sb, int64_t sc, bool ow) {
+  const double z = ow ? 0.0 : -0.0;
+  for (int64_t n = 0; n < len; ++n) {
+    const int64_t ia = n * sa, ib = n * sb, ic = n * sc;
+    double d[3] = {z, z, z};
+    special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, a[ia], b[ib], c[ic], y[n],
+                     seed[n], d);
+    if (ow) {
+      if (ca) ca[ia] = d[0];
+      if (cb) cb[ib] = d[1];
+      if (cc) cc[ic] = d[2];
+    } else {
+      if (ca) ca[ia] += d[0];
+      if (cb) cb[ib] += d[1];
+      if (cc) cc[ic] += d[2];
+    }
+  }
+}
+
+inline void log_mix_fold_loop(const double* a, const double* b, const double* c,
+                              const double* seed, double* adj,
+                              const int64_t cell[3], const int64_t comp[3],
+                              int64_t len, int64_t sa, int64_t sb, int64_t sc) {
+  for (int64_t n = 0; n < len; ++n) {
+    const int64_t i[3] = {n * sa, n * sb, n * sc};
+    double d[3] = {-0.0, -0.0, -0.0};
+    log_mix_rule(seed[n], a[i[0]], b[i[1]], c[i[2]], d[0], d[1], d[2]);
+    for (int k = 0; k < 3; ++k)
+      if (cell[k] >= 0)
+        fold_cell(adj + cell[k] + i[k],
+                  comp[k] >= 0 ? adj + comp[k] + i[k] : nullptr, d[k]);
+  }
+}
+
+inline void adj_unary_fold_loop(UnaryOp uop, uint32_t uaux, const double* xv,
+                                const double* yv, const double* sv, double* c,
+                                double* e, int64_t len, int64_t sa) {
+  for (int64_t n = 0; n < len; ++n) {
+    double t = -0.0;
+    unary_pullback(uop, uaux, xv[n], yv[n], sv[n], t);
+    const int64_t i = sa ? n : 0;
+    fold_cell(c + i, e ? e + i : nullptr, t);
+  }
+}
+
+inline void adj_binary_fold_loop(BinaryOp bop, uint8_t law, const double* av,
+                                 const double* bv, const double* yv,
+                                 const double* sv, double* ca, double* cb,
+                                 double* ea, double* eb, int64_t len,
+                                 int64_t sa, int64_t sb) {
+  if (bop == BinaryOp::Mul) {
+    for (int64_t n = 0; n < len; ++n) {
+      const int64_t ia = n * sa, ib = n * sb;
+      if (ca) fold_cell(ca + ia, ea ? ea + ia : nullptr, sv[n] * bv[ib]);
+      if (cb) fold_cell(cb + ib, eb ? eb + ib : nullptr, sv[n] * av[ia]);
+    }
+    return;
+  }
+  for (int64_t n = 0; n < len; ++n) {
+    const int64_t ia = n * sa, ib = n * sb;
+    double ta = -0.0, tb = -0.0;
+    binary_pb_eval(bop, law, av[ia], bv[ib], yv[n], sv[n], ta, tb);
+    if (ca) fold_cell(ca + ia, ea ? ea + ia : nullptr, ta);
+    if (cb) fold_cell(cb + ib, eb ? eb + ib : nullptr, tb);
+  }
+}
+
+inline void insert_vec_apply(double* vals, int64_t x_off, int64_t y_off,
+                             int64_t v_off, int64_t idx_off, int64_t size,
+                             int64_t lv, int64_t n_idx, bool save_old,
+                             TapeArena& tape) {
+  if (lv != n_idx && lv != 1)
+    throw std::invalid_argument("StanLIR: assignment size mismatch");
+  const double* const idx = vals + idx_off;
+  int64_t small[64];
+  std::unique_ptr<int64_t[]> big;
+  int64_t* at = small;
+  if (n_idx > 64) {
+    big = std::make_unique<int64_t[]>((size_t)n_idx);
+    at = big.get();
+  }
+  for (int64_t k = 0; k < n_idx; ++k) at[k] = checked_index_value(idx[k], size);
+  if (save_old) {
+    tape.reserve_f64(tape.f64_top + n_idx);
+    for (int64_t k = 0; k < n_idx; ++k)
+      tape.f64[tape.f64_top + k] = vals[x_off + at[k]];
+    tape.f64_top += n_idx;
+  }
+  if (y_off != x_off)
+    std::memmove(vals + y_off, vals + x_off, (size_t)size * sizeof(double));
+  const double* const vv = vals + v_off;
+  double* const yv = vals + y_off;
+  for (int64_t k = 0; k < n_idx; ++k) yv[at[k]] = vv[lv == 1 ? 0 : k];
+}
+
+template <class Pair>
+inline void copy_parallel_pairs(double* vals, const Pair* pairs, size_t n,
+                                double* buf) {
+  size_t at = 0;
+  for (size_t k = 0; k < n; ++k) {
+    const size_t len = (size_t)pairs[k].len;
+    std::memcpy(buf + at, vals + pairs[k].src, len * sizeof(double));
+    at += len;
+  }
+  at = 0;
+  for (size_t k = 0; k < n; ++k) {
+    const size_t len = (size_t)pairs[k].len;
+    std::memcpy(vals + pairs[k].dst, buf + at, len * sizeof(double));
+    at += len;
+  }
+}
 
 struct VmBinRule {
   uint32_t ca;  // adj offset or kNone
@@ -173,6 +347,45 @@ template <BinaryOp OP>
   const uint32_t sa = (strides >> 1) & 1u, sb = strides & 1u;
   for (uint32_t n = 0; n < len; ++n)
     yv[n] = vbin_apply<OP>(av[n * sa], bv[n * sb]);
+}
+
+// Elementwise binary vector dispatch shared by the interpreter and JIT helper.
+[[gnu::always_inline]] inline void velem_bin_dispatch(
+    double* yv, const double* av, const double* bv, uint32_t len, BinaryOp bop,
+    uint8_t strides, bool alias) {
+  auto call = [&](auto op) __attribute__((always_inline)) {
+    constexpr BinaryOp OP = decltype(op)::value;
+    if (alias)
+      vm_vbin_alias<OP>(yv, av, bv, len, strides);
+    else
+      vm_vbin_disjoint<OP>(yv, av, bv, len, strides);
+  };
+  switch (bop) {
+    case BinaryOp::Add:
+      call(std::integral_constant<BinaryOp, BinaryOp::Add>{});
+      return;
+    case BinaryOp::Sub:
+      call(std::integral_constant<BinaryOp, BinaryOp::Sub>{});
+      return;
+    case BinaryOp::Mul:
+      call(std::integral_constant<BinaryOp, BinaryOp::Mul>{});
+      return;
+    case BinaryOp::Div:
+      call(std::integral_constant<BinaryOp, BinaryOp::Div>{});
+      return;
+    default: {
+      const uint32_t sa = (strides >> 1) & 1u, sb = strides & 1u;
+      if (bop == BinaryOp::Pow && sa == 1 && sb == 1 &&
+          len > (uint32_t)kBlockPowMinLen &&
+          len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        block_math::block_pow(av, bv, yv, static_cast<int>(len));
+        return;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+      return;
+    }
+  }
 }
 
 [[gnu::noinline]] inline void vm_vfma_disjoint(double* __restrict yv,

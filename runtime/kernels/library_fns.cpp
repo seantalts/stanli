@@ -366,7 +366,8 @@ void register_library_kernels() {
       OP_HMM_HIDDEN_STATE_PROB,
       Kernel{hmm_hidden_state_prob_fwd, hmm_hidden_state_prob_bwd, nullptr});
   register_kernel(OP_TRACE_DOT, Kernel{trace_dot_fwd, trace_dot_bwd, nullptr});
-  register_kernel(OP_TRACE, Kernel{trace_fwd, trace_bwd, nullptr});
+  register_kernel(OP_TRACE, Kernel{trace_fwd, trace_bwd, nullptr, nullptr,
+                                   backward_reads_none});
   register_kernel(OP_NORM1, Kernel{norm1_fwd, norm1_bwd, nullptr});
   register_kernel(OP_NORM2, Kernel{norm2_fwd, norm2_bwd, nullptr});
   register_kernel(OP_DISTANCE, Kernel{distance_fwd, distance_bwd, nullptr});

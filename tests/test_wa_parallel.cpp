@@ -6,6 +6,7 @@
 // constructing many models at once, from several threads, gives each caller
 // what it would have got alone.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "lowering_digest.hpp"
 #include "../runtime/src/lower_work.hpp"
 #include "../runtime/src/lower_worker.hpp"
@@ -95,12 +96,7 @@ void expect_same(const std::string& what, const std::string& got,
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 struct EnvGuard {
   std::string name;
@@ -398,15 +394,6 @@ void test_gates(const std::vector<Fixture>& fixtures) {
   if (!model) return;
   const Run alone = construct_parallel(*model);
   expect(alone.parallel == kThreaded, "conj parallel when forced");
-  {
-    // An active execution trace is thread_local; the second thread would
-    // record into nothing.
-    stanli::ExecutionTrace trace;
-    stanli::ExecutionTraceScope scope(trace);
-    const Run traced = construct_parallel(*model);
-    expect(!traced.parallel, "an active execution trace stays sequential");
-    expect_same("traced construction", traced.text, alone.text);
-  }
   {
     // Dump file numbers advance across both lowerings in order.
     const fs::path dir = fs::temp_directory_path() / "stanli_wa_parallel_dump";

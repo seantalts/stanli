@@ -2035,6 +2035,34 @@ void test_for_chunk_reduce_flag_legality() {
                    "chunk_reduce: illegal with carried outputs",
                    "kForChunkReduce requires forward kForBlock");
   }
+
+  // 6. Invalid: kForChunkReduce whose body is refused by plan_block_loop.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    KernelSite ks;
+    ks.n_in = 1;
+    ks.in_len[0] = 1;
+    ks.out_len = 1;
+    ks.forward =
+        +[](stanli::KernelCtx& ctx) { ctx.out.data[0] = ctx.in[0].data[0]; };
+    const uint32_t sid = b.add_site(std::move(ks));
+    b.for_loop(b.constant_i32(0), b.constant_i32(63), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId v = b.call_kernel(sid, {b.extract(x, {iv})},
+                                                 {Type::scalar()})[0];
+                 b.target_add(v);
+                 return std::vector<ValueId>{};
+               });
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For)
+        m.or_op_law(oi, kForBlock | kForChunkReduce);
+    expect_invalid(
+        m, IrStage::PostAD, "chunk_reduce: body refused by plan_block_loop",
+        "kForChunkReduce requires a block-planner-eligible For body");
+  }
 }
 
 void test_for_block_and_keep_unread_invariants() {
@@ -2595,10 +2623,12 @@ void test_adj_zero_range_verify() {
       lse_s.adjoint_mask = 1u;
       const uint32_t lse_id = b.add_site(std::move(lse_s));
       ValueId primal_v = b.constant_vec(std::vector<double>(8, 1.0));
-      ValueId out_v = b.constant(0.0);
+      ValueId out_v = b.new_value(Type::scalar());
       ValueId out_adj = b.constant(1.0);
       ValueId lo2 = match_bounds ? lo : b.constant(2.0);
       m.functions[fn].val_to_adj_cell.resize(m.types.size(), kNone);
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::ForwardSaveScratch,
+             {primal_v, lo2, hi}, {out_v}, lse_id, 0, kEffect);
       b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
              {cell, lo, hi, primal_v, lo2, hi, out_adj, out_v}, {}, lse_id, 3,
              kEffect);
@@ -2641,8 +2671,10 @@ void test_adj_zero_range_verify() {
       lse_s.adjoint_mask = 1u;
       const uint32_t lse_id = b.add_site(std::move(lse_s));
       ValueId primal_v = b.constant_vec(std::vector<double>(8, 1.0));
-      ValueId out_v = b.constant(0.0);
+      ValueId out_v = b.new_value(Type::scalar());
       ValueId out_adj = b.constant(1.0);
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::ForwardSaveScratch,
+             {primal_v, lo, hi}, {out_v}, lse_id, 0, kEffect);
       b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
              {cell, lo, hi, primal_v, lo, hi, out_adj, out_v}, {}, lse_id, 3,
              kEffect);
@@ -2679,6 +2711,596 @@ void test_adj_zero_range_verify() {
   }
 }
 
+void test_op_type_and_length_rules() {
+  // Unary length mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(3));
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Unary length mismatch rejected",
+                   "Unary input length");
+  }
+  // Binary bad broadcast & scalar output with vector input.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(2));
+    ValueId c = b.param(Type::vec(3));
+    ValueId y = b.new_value(Type::vec(3));
+    b.emit(OpKind::Binary, static_cast<uint16_t>(BinaryOp::Add), {a, c}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Binary bad broadcast rejected",
+                   "incompatible with output length");
+  }
+  // Select bad broadcast.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId cond = b.param(Type::vec(2, Elem::I1));
+    ValueId a = b.param(Type::vec(4));
+    ValueId c = b.param(Type::vec(4));
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::Select, 0, {cond, a, c}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Select bad broadcast rejected",
+                   "Select operand 0");
+  }
+  // Cast output element type mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.new_value(Type::scalar(Elem::F64));
+    b.emit(OpKind::Cast, static_cast<uint16_t>(CastOp::ToI32), {x}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Cast output elem mismatch rejected",
+                   "Cast output elem");
+  }
+  // Reduce non-scalar output.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(4));
+    ValueId y = b.new_value(Type::vec(2));
+    b.emit(OpKind::Reduce, static_cast<uint16_t>(ReduceOp::Sum), {x}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Reduce non-scalar output rejected",
+                   "Reduce output must be scalar");
+  }
+  // Arg out of data_pool bounds.
+  {
+    Module m;
+    m.data_pool = {1.0, 2.0};
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId y = b.new_value(Type::vec(3));
+    b.emit(OpKind::Arg, 0, {}, {y}, /*aux=*/1);
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Arg data_pool OOB rejected",
+                   "Arg data_pool range");
+  }
+  // Extract non-scalar index & rank mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(4));
+    ValueId i0 = b.constant(0.0);
+    ValueId i1 = b.constant(0.0);
+    ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::Extract, 0, {x, i0, i1}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Extract rank mismatch rejected",
+                   "Extract index count");
+  }
+  // ScatterAdd base/out mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId base = b.param(Type::vec(3));
+    ValueId idx = b.constant_vec({0.0});
+    ValueId val = b.constant_vec({1.0});
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::ScatterAdd, 0, {base, idx, val}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "ScatterAdd base/out mismatch rejected",
+                   "ScatterAdd base length");
+  }
+  // Broadcast non-scalar input.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(2));
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::Broadcast, 0, {x}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Broadcast non-scalar input rejected",
+                   "Broadcast input must be scalar");
+  }
+  // Reshape / Copy length mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(2));
+    ValueId y = b.new_value(Type::vec(3));
+    b.emit(OpKind::Reshape, 0, {x}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Reshape length mismatch rejected",
+                   "Reshape input length");
+  }
+  // Concat length sum mismatch.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(2));
+    ValueId c = b.param(Type::vec(2));
+    ValueId y = b.new_value(Type::vec(5));
+    b.emit(OpKind::Concat, 0, {a, c}, {y});
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "Concat sum mismatch rejected",
+                   "Concat input length sum");
+  }
+  // DotRun length exceeding operand.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(2));
+    ValueId c = b.param(Type::vec(4));
+    ValueId zero = b.constant(0.0);
+    ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::DotRun, 0, {a, zero, c, zero}, {y}, /*aux=*/3);
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "DotRun length overflow rejected",
+                   "DotRun length");
+  }
+}
+
+void test_adj_layout_and_comp_contract() {
+  // Cell range exceeding n_adj.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId x = b.param(Type::vec(4));
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[x.v] = 0;
+    f.adj_cell_offset = {2};
+    f.n_adj_cells = 1;
+    f.n_adj = 4;
+    expect_invalid(m, IrStage::Core, "adj cell range > n_adj rejected",
+                   "exceeds n_adj");
+  }
+  // Overlapping adjoint cells.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId x = b.param(Type::vec(3));
+    ValueId y = b.param(Type::vec(3));
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[x.v] = 0;
+    f.val_to_adj_cell[y.v] = 1;
+    f.adj_cell_offset = {0, 2};
+    f.n_adj_cells = 2;
+    f.n_adj = 6;
+    expect_invalid(m, IrStage::Core, "overlapping adj cells rejected",
+                   "overlap");
+  }
+  // comp_cell self-reference.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId x = b.param(Type::scalar());
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[x.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 1;
+    f.comp_cell = {0};
+    expect_invalid(m, IrStage::Core, "comp_cell self-ref rejected",
+                   "cannot reference itself");
+  }
+  // Partial AdjZero must not reset kRequiresCompensatedAdjoint, and one
+  // compensated update must not mask an uncompensated update on the same cell.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId x = b.param(Type::vec(4));
+    ValueId y = b.new_value(Type::vec(4));
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Exp), {x}, {y}, 0, 0,
+           kRequiresCompensatedAdjoint);
+    m.functions[fwd].results = {y};
+
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId seed = b.constant(1.0);
+    ValueId lo = b.constant(0.0);
+    ValueId hi = b.constant(2.0);
+    ValueId idx = b.constant(0.0);
+    b.emit(OpKind::AdjZero, 0, {y}, {}, 0, 0, kEffect);
+    const RegionId body{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    b.set_region(body);
+    ValueId iv = b.new_value(Type::scalar(Elem::I32));
+    m.regions[body.v].args = {iv};
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Index),
+           {y, seed, idx}, {}, 0, 0, kCompensated | kEffect);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Index),
+           {y, seed, idx}, {}, 0, 0, kEffect);
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(m.functions[bwd].body);
+    b.emit(OpKind::For, 0, {lo, hi}, {}, 0, 0, 0, 1, body);
+    Function& bf = m.functions[bwd];
+    bf.val_to_adj_cell.assign(m.types.size(), kNone);
+    bf.val_to_adj_cell[y.v] = 0;
+    bf.adj_cell_offset = {0};
+    bf.n_adj_cells = 2;
+    bf.n_adj = 8;
+    bf.n_adj_entry = 8;
+    bf.comp_cell = {1, kNone};
+    bf.adj_cell_offset = {0, 4};
+    expect_invalid(
+        m, IrStage::Core,
+        "compensated update does not hide uncompensated update in loop",
+        "kRequiresCompensatedAdjoint violation");
+  }
+}
+
+void test_call_kernel_and_adj_mode_checks() {
+  // CallKernel n_in != site.n_in.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.new_value(Type::scalar());
+    KernelSite s;
+    s.n_in = 2;
+    const uint32_t sid = b.add_site(std::move(s));
+    b.emit(OpKind::CallKernel, static_cast<uint16_t>(KernelCall::Forward), {x},
+           {y}, sid);
+    m.functions[fn].results = {y};
+    expect_invalid(m, IrStage::High, "CallKernel n_in mismatch rejected",
+                   "!= site.n_in");
+  }
+  // Backward CallKernel with n_fwd_in > 8 rejected without shift UB.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    std::vector<ValueId> ops;
+    for (int i = 0; i < 18; ++i) ops.push_back(b.param(Type::scalar()));
+    KernelSite s;
+    const uint32_t sid = b.add_site(std::move(s));
+    b.emit(OpKind::CallKernel, static_cast<uint16_t>(KernelCall::BackwardPop),
+           ops, {}, sid, /*law=*/9, kEffect);
+    expect_invalid(m, IrStage::Core, "backward CallKernel law > 8 rejected",
+                   "exceeds adjoint_mask width");
+  }
+  // Empty Broadcast and Reshape pullbacks emit AdjAccum::Whole with a
+  // zero-length seed (scalar dst / vec(0) seed, and vec(0) / vec(0)).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId s_dst = b.param(Type::scalar());
+    ValueId empty_seed = b.param(Type::vec(0));
+    ValueId v_dst = b.param(Type::vec(0));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {s_dst, empty_seed}, {}, 0, 0, kEffect);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {v_dst, empty_seed}, {}, 0, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[s_dst.v] = 0;
+    f.val_to_adj_cell[v_dst.v] = 1;
+    f.adj_cell_offset = {0, 1};
+    f.n_adj_cells = 2;
+    f.n_adj = 1;
+    f.n_adj_entry = 1;
+    expect_valid(m, IrStage::Core, "zero-length AdjAccum::Whole accepted");
+  }
+  // AdjAccum::Slice out of source bounds & DotRule wrong arity.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::vec(3));
+    ValueId src = b.param(Type::vec(4));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Slice), {dst, src},
+           {}, /*aux=*/2, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 3;
+    expect_invalid(m, IrStage::Core, "AdjAccum::Slice OOB rejected",
+                   "AdjAccum::Slice range out of source bounds");
+  }
+  // Zero-length AdjAccum::Slice (empty Concat operand) accepted when aux <= ls.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::vec(0));
+    ValueId src = b.param(Type::vec(4));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Slice), {dst, src},
+           {}, /*aux=*/2, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 0;
+    expect_valid(m, IrStage::Core, "zero-length AdjAccum::Slice accepted");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::vec(0));
+    ValueId src = b.param(Type::vec(4));
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Slice), {dst, src},
+           {}, /*aux=*/5, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 0;
+    expect_invalid(m, IrStage::Core,
+                   "zero-length AdjAccum::Slice with aux > ls rejected",
+                   "AdjAccum::Slice range out of source bounds");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId dst = b.param(Type::scalar());
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::DotRule), {dst}, {},
+           0, 0, kEffect);
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.val_to_adj_cell[dst.v] = 0;
+    f.adj_cell_offset = {0};
+    f.n_adj_cells = 1;
+    f.n_adj = 1;
+    expect_invalid(m, IrStage::Core, "AdjAccum::DotRule bad arity rejected",
+                   "AdjAccum::DotRule n_in=1, expected 7");
+  }
+}
+
+void test_tape_pairing_checks() {
+  // Fwd pushes 3 f64s, Bwd pops 2 f64s.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId v3 = b.param(Type::vec(3));
+    b.emit(OpKind::TapePushF64, 0, {v3}, {}, 0, 0, kEffect);
+    m.functions[fwd].results = {v3};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId v2 = b.new_value(Type::vec(2));
+    b.emit(OpKind::TapePopF64, 0, {}, {v2}, 0, 0, kEffect);
+    expect_invalid(m, IrStage::Core, "tape f64 push/pop mismatch rejected",
+                   "tape f64 length mismatch");
+  }
+  // Fwd pushes Bit, Bwd pops Trip.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId cond = b.param(Type::scalar(Elem::I1));
+    ValueId x = b.param(Type::scalar());
+    const RegionId rt{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    const RegionId re{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    b.set_region(rt);
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(re);
+    b.emit(OpKind::Yield, 0, {}, {});
+    b.set_region(m.functions[fwd].body);
+    b.emit(OpKind::If, 0, {cond}, {}, 0, kIfPushBit, 0, 2, rt);
+    m.functions[fwd].results = {x};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId t = b.new_value(Type::scalar(Elem::I32));
+    b.emit(OpKind::TapePopTrip, 0, {}, {t}, 0, 0, kEffect);
+    expect_invalid(m, IrStage::Core, "tape bit vs trip mismatch rejected",
+                   "tape event count mismatch");
+  }
+  // Independent tape stacks: pushing F64 then Bit and popping F64 then Bit
+  // must pass in both Fwd/Bwd and FwdBwd.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId v2 = b.param(Type::vec(2));
+    ValueId bit = b.param(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePushF64, 0, {v2}, {}, 0, 0, kEffect);
+    b.emit(OpKind::TapePushBit, 0, {bit}, {}, 0, 0, kEffect);
+    m.functions[fwd].results = {v2};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId p2 = b.new_value(Type::vec(2));
+    ValueId pbit = b.new_value(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePopF64, 0, {}, {p2}, 0, 0, kEffect);
+    b.emit(OpKind::TapePopBit, 0, {}, {pbit}, 0, 0, kEffect);
+    expect_valid(m, IrStage::Core,
+                 "Fwd/Bwd independent F64 and Bit tape stacks accepted");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+    ValueId v2 = b.param(Type::vec(2));
+    ValueId bit = b.param(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePushF64, 0, {v2}, {}, 0, 0, kEffect);
+    b.emit(OpKind::TapePushBit, 0, {bit}, {}, 0, 0, kEffect);
+    ValueId p2 = b.new_value(Type::vec(2));
+    ValueId pbit = b.new_value(Type::scalar(Elem::I1));
+    b.emit(OpKind::TapePopF64, 0, {}, {p2}, 0, 0, kEffect);
+    b.emit(OpKind::TapePopBit, 0, {}, {pbit}, 0, 0, kEffect);
+    m.functions[fn].results = {v2};
+    expect_valid(m, IrStage::Core,
+                 "FwdBwd independent F64 and Bit tape stacks accepted");
+  }
+}
+
+void test_storage_layout_and_copy_alias_checks() {
+  // storage_of cycle.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {y});
+    m.functions[fn].results = {y};
+    m.storage_of = {y.v, x.v};
+    m.val_offset = {0, 0};
+    m.n_vals = 1;
+    expect_invalid(m, IrStage::Core, "storage_of cycle rejected",
+                   "storage_of cycle");
+  }
+  // Distinct storage roots with overlapping slots.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::vec(3));
+    ValueId y = b.new_value(Type::vec(3));
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {y});
+    m.functions[fn].results = {y};
+    m.storage_of = {x.v, y.v};
+    m.val_offset = {0, 2};
+    m.n_vals = 5;
+    expect_invalid(m, IrStage::Core, "overlapping storage roots rejected",
+                   "overlapping slots");
+  }
+  // Live value sharing storage with later def.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId x = b.param(Type::scalar());
+    ValueId a = b.new_value(Type::scalar());
+    ValueId c = b.new_value(Type::scalar());
+    ValueId out = b.new_value(Type::scalar());
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {a});
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Exp), {x}, {c});
+    b.emit(OpKind::Binary, static_cast<uint16_t>(BinaryOp::Add), {a, c}, {out});
+    m.functions[fn].results = {out};
+    m.storage_of = {x.v, a.v, a.v, out.v};
+    m.val_offset = {0, 1, 1, 2};
+    m.n_vals = 3;
+    expect_invalid(m, IrStage::Core, "storage liveness conflict rejected",
+                   "storage liveness conflict");
+  }
+  // If join copy-group aliasing: dst[0] overlaps later src[1].
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId cond = b.param(Type::scalar(Elem::I1));
+    ValueId s0 = b.param(Type::scalar());
+    ValueId s1 = b.param(Type::scalar());
+    ValueId d0 = b.new_value(Type::scalar());
+    ValueId d1 = b.new_value(Type::scalar());
+    const RegionId rt{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    const RegionId re{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    b.set_region(rt);
+    b.emit(OpKind::Yield, 0, {s0, s1}, {});
+    b.set_region(re);
+    b.emit(OpKind::Yield, 0, {s0, s1}, {});
+    b.set_region(m.functions[fn].body);
+    b.emit(OpKind::If, 0, {cond}, {d0, d1}, 0, 0, 0, 2, rt);
+    m.functions[fn].results = {d0, d1};
+    // d0 aliases s1 (slot 2), while s0 is slot 1, so copying d0 = s0
+    // overwrites s1 before d1 = s1 reads it!
+    m.storage_of = {cond.v, s0.v, s1.v, s1.v, d1.v};
+    m.val_offset = {0, 1, 2, 2, 3};
+    m.n_vals = 4;
+    expect_invalid(m, IrStage::Core, "If copy-group aliasing rejected",
+                   "copy aliasing");
+  }
+  // For back-edge Yield runs as a parallel copy in both interpreter and JIT,
+  // so swapping carried loop args must be accepted at Core stage.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId lo = b.param(Type::scalar(Elem::I32));
+    ValueId hi = b.param(Type::scalar(Elem::I32));
+    ValueId init0 = b.param(Type::scalar());
+    ValueId init1 = b.param(Type::scalar());
+    ValueId out0 = b.new_value(Type::scalar());
+    ValueId out1 = b.new_value(Type::scalar());
+    const RegionId body{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    ValueId iv = b.new_value(Type::scalar(Elem::I32));
+    ValueId a = b.new_value(Type::scalar());
+    ValueId c = b.new_value(Type::scalar());
+    m.regions[body.v].args = {iv, a, c};
+    b.set_region(body);
+    b.emit(OpKind::Yield, 0, {c, a}, {});
+    b.set_region(m.functions[fn].body);
+    b.emit(OpKind::For, 0, {lo, hi, init0, init1}, {out0, out1}, 0, 0, 0, 1,
+           body);
+    m.functions[fn].results = {out0, out1};
+    m.storage_of = {lo.v,   hi.v, init0.v, init1.v, out0.v,
+                    out1.v, iv.v, a.v,     c.v};
+    m.val_offset = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+    m.n_vals = 9;
+    expect_valid(m, IrStage::Core, "For back-edge swap accepted");
+  }
+  // Bwd-local value sharing storage with a Fwd value must not be treated as
+  // cross-function live across Fwd.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fwd = b.begin_function(FunctionRole::Fwd);
+    ValueId x = b.param(Type::scalar());
+    ValueId y = b.new_value(Type::scalar());
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {x}, {y});
+    m.functions[fwd].results = {y};
+    const uint32_t bwd = b.begin_function(FunctionRole::Bwd);
+    ValueId blocal = b.new_value(Type::scalar());
+    ValueId bcopy = b.new_value(Type::scalar());
+    b.emit(OpKind::Const, 0, {}, {blocal}, 0);
+    b.emit(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {blocal},
+           {bcopy});
+    m.pool = {1.0};
+    m.functions[bwd].results = {bcopy};
+    // Fwd's y and Bwd's blocal share slot 1 (different functions, not live
+    // across Fwd); Bwd does not read any non-Bwd value at runtime.
+    m.storage_of = {x.v, y.v, y.v, bcopy.v};
+    m.val_offset = {0, 1, 1, 2};
+    m.n_vals = 3;
+    expect_valid(m, IrStage::Core,
+                 "Bwd-local value excluded from Fwd cross_fn_live");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -2701,6 +3323,11 @@ int main() {
   test_custom_vjp_rules();
   test_noexcept_call_sites();
   test_adj_zero_range_verify();
+  test_op_type_and_length_rules();
+  test_adj_layout_and_comp_contract();
+  test_call_kernel_and_adj_mode_checks();
+  test_tape_pairing_checks();
+  test_storage_layout_and_copy_alias_checks();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

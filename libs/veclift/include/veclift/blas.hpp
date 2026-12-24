@@ -12,6 +12,13 @@
 #include <cstdint>
 
 namespace veclift {
+#if !defined(__EMSCRIPTEN__) && !defined(__wasm__) &&                    \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
+class Builder;
+struct MemTag;
+struct Value;
+#endif
 namespace blas {
 
 struct Info {
@@ -32,8 +39,10 @@ struct Thresholds {
   int64_t gemm_min_ops = 32768;  // m * n * k
   int64_t gemv_min_rows = 16;
   int64_t gemv_min_cols = 4;
-  int64_t cholesky_min_n = 48;
+  int64_t trmm_min_dim = 25;    // d > 24 (matches trmm_rec base case)
+  int64_t cholesky_min_n = 65;  // n > 64 (matches potrf_lower base case)
   int64_t qr_min_dim = 48;
+  int64_t ormqr_min_dim = 1;
 };
 
 inline bool buffers_overlap(const double* a, int64_t na, const double* b,
@@ -46,16 +55,57 @@ inline bool buffers_overlap(const double* a, int64_t na, const double* b,
   return a0 < b1 && b0 < a1;
 }
 
+inline const Thresholds& thresholds() noexcept {
+  static const Thresholds t{};
+  return t;
+}
+
+// Pure-C++ unblocked column-major BLAS/LAPACK primitives compiled
+// unconditionally with zero JIT, thread, or executable-memory dependency.
+// Safe with beta == 0 (never reads destination), exact IEEE 0/0 -> NaN in
+// trsm/trsv, and overflow/subnormal-safe Householder reflectors in geqrf.
+namespace unblocked {
+
+void scale_col_major(int64_t m, int64_t n, double beta, double* c,
+                     int64_t ldc) noexcept;
+void scale_tri(bool lower, int64_t n, double beta, double* c,
+               int64_t ldc) noexcept;
+int64_t mat_span(bool trans, int64_t rows, int64_t cols, int64_t ld) noexcept;
+
+void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
+          double alpha, const double* a, int64_t lda, const double* b,
+          int64_t ldb, double beta, double* c, int64_t ldc);
+void gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
+          int64_t lda, const double* x, double beta, double* y);
+void ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
+         double* a, int64_t lda);
+void syrk(bool lower, bool trans, int64_t n, int64_t k, double alpha,
+          const double* a, int64_t lda, double beta, double* c,
+          int64_t ldc) noexcept;
+void trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept;
+void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
+          double alpha, const double* a, int64_t lda, double* b,
+          int64_t ldb) noexcept;
+void trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept;
+void trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
+          int64_t lda, double* x) noexcept;
+int potrf_lower(int64_t n, double* a, int64_t lda) noexcept;
+int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept;
+int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
+          const double* a, int64_t lda, const double* tau, double* c,
+          int64_t ldc) noexcept;
+
+}  // namespace unblocked
+
 bool active() noexcept;
 Info info() noexcept;
 Info compile_info(const char* target_name, int mr = 0, int nr = 0) noexcept;
-const Thresholds& thresholds() noexcept;
 
 bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept;
 bool use_gemv(int64_t m, int64_t n) noexcept;
-bool use_ger(int64_t m, int64_t n) noexcept;
-bool use_trmv(int64_t n) noexcept;
-bool use_trsv(int64_t n) noexcept;
 bool use_trmm(int64_t m, int64_t n) noexcept;
 bool use_cholesky(int64_t n) noexcept;
 bool use_qr(int64_t m, int64_t n) noexcept;
@@ -66,18 +116,33 @@ bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
 bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y);
 
-// A += alpha * x * y^T (A is m x n, x is m, y is n).
-bool ger(int64_t m, int64_t n, double alpha, const double* x, const double* y,
-         double* a, int64_t lda);
+// Canonical small-GEMV primitives for contiguous column-major X (rows x cols):
+//   small_gemv_fwd:   out[0..rows)     = X * x[0..cols)
+//   small_gemv_bwd:   adj[0..cols)    += X^T * d[0..rows)
+//   small_gemv_outer: adj[0..rows*cols) += u[0..rows) * v[0..cols)^T
+// Buffers must not overlap. Both these runtime entries and emit_small_gemv_*
+// below emit the exact same veclift IR at full host SIMD width and FMA, so
+// interpreter and model-JIT callers remain bit-identical by construction.
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept;
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept;
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept;
 
-// x = op(A) * x in place (A is n x n triangular).
-bool trmv(bool lower, bool trans, bool unit, int64_t n, const double* a,
-          int64_t lda, double* x);
-
-// Solve op(A) * x = b in place on x (A is n x n triangular).
-// Preserves exact IEEE 0/0 -> NaN and Inf propagation.
-bool trsv(bool lower, bool trans, bool unit, int64_t n, const double* a,
-          int64_t lda, double* x);
+#if !defined(__EMSCRIPTEN__) && !defined(__wasm__) &&                    \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
+void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value x_vec, MemTag tx_vec, Value out, MemTag tout,
+                         int64_t rows, int64_t cols);
+void emit_small_gemv_bwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value d, MemTag td, Value adj, MemTag tadj,
+                         int64_t rows, int64_t cols);
+void emit_small_gemv_outer(Builder& b, bool has_fma, Value u, MemTag tu,
+                           Value v, MemTag tv, Value adj, MemTag tadj,
+                           int64_t rows, int64_t cols);
+#endif
 
 // Level 3 BLAS / LAPACK (column-major double).
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
@@ -95,12 +160,6 @@ bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
 //   left=false: B = alpha * B * op(A)   (A is n x n)
 bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
           double alpha, const double* a, int64_t lda, double* b, int64_t ldb);
-
-inline bool trmm_lower_left(bool trans, int64_t m, int64_t n, double alpha,
-                            const double* l, int64_t ldl, double* b,
-                            int64_t ldb) {
-  return trmm(true, true, trans, false, m, n, alpha, l, ldl, b, ldb);
-}
 
 bool symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
@@ -158,9 +217,6 @@ int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
 int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                         const double* b, int64_t ldb, double* x, int64_t ldx,
                         double sym_tol = 1e-8) noexcept;
-
-int trsm(bool left, bool lower, bool trans, bool unit, int64_t n, int64_t k,
-         const double* a, int64_t lda, double* b, int64_t ldb) noexcept;
 
 int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept;
 

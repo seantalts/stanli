@@ -19,8 +19,8 @@
 #'   CmdStanR's CSV order may differ.
 #' * `$metadata()` includes iteration counts **before** thinning, `thin`,
 #'   `save_warmup`, variable names, chain IDs, and sampler settings, including
-#'   `metric` (`NA` for a fit from [sample_nutpie()] or [sample_walnuts()],
-#'   whose samplers do not adapt a Stan metric), `step_size_adaptation` (the
+#'   `metric` (`NA` for a fit from [sample_walnuts()],
+#'   whose sampler does not adapt a Stan metric), `step_size_adaptation` (the
 #'   step size each chain holds after warmup, `NA` when unavailable) and
 #'   `adapt_engaged` (1 or 0).
 #' * `$inv_metric(matrix = TRUE)` returns the inverse metric each chain holds
@@ -144,6 +144,13 @@ cstan_inv_metric <- function(x, matrix = TRUE) {
     m
   })
   names(out) <- as.character(fit_chain_ids(x))
+  out
+}
+
+get_elapsed_time <- function(object) {
+  out <- cbind(warmup = object$report$warmup_seconds,
+               sample = object$report$sampling_seconds)
+  rownames(out) <- paste0("chain:", fit_chain_ids(object, nrow(out)))
   out
 }
 

@@ -123,17 +123,8 @@ differences in ULP are `ms` (50,581 ULP, 1.4e-12 relative), `ode_one_comp_mm`
 (41,984 ULP, 1.0e-13), `probit_multi_good` (4,096) and `mr_ss` (1,457). The
 others are 76 ULP or less.
 
-Two models are in `KNOWN_GAPS` in `tools/verify_refs.py` because their
-generated quantities use a function that `write_array` lacks: the generated
-quantities fall back to the MIR interpreter, which throws. The entries excuse
-only the `write_array`, so the replay still compares the log density and
-gradient of these two models at every point:
-
-- `cjs_mnl_ran`: `unsupported function multinomial_rng`
-- `hmm_marginal`: `unsupported function hmm_latent_rng`
-
-Neither has a recorded `write_array` row, because the recorder keeps a row only
-where stanli reproduces it. At `ode_one_comp_mm`'s third point the
+All 23 models replay in full.
+At `ode_one_comp_mm`'s third point the
 `write_array` rows differ by 1.8e-9 relative (the ODE output of the two
 engines), above the replay gate, so that point has no recorded row either.
 

@@ -20,7 +20,7 @@ fi
 
 source deps/emsdk/emsdk_env.sh >/dev/null 2>&1
 emcmake cmake -B build-wasm -DCMAKE_BUILD_TYPE=Release \
-  -DSTANLI_STAN_DENSITY_ORACLE=OFF -DSTANLI_DEBUG_SWITCHES=OFF >/dev/null
+  -DSTANLI_DEBUG_SWITCHES=OFF >/dev/null
 cmake --build build-wasm --parallel "$BUILD_JOBS" --target stanli_wasm
 
 # Keep the browser compiler in a separately stamped artifact. Build it in a
@@ -49,66 +49,24 @@ git -C "$STANC3_SRC" cat-file -e "${STANC3_SRC_SHA}^{commit}"
 PORTABLE_STANCJS=deps/stanc3/stanli-compiler.js
 PORTABLE_CLI=$(stanc_embed_dir)/stanli-compile
 if [ ! -x "$PORTABLE_CLI" ] ||
-   ! stanc_embed_artifact_matches "$PORTABLE_CLI"        "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
-  PORTABLE_CLI=deps/stanc3/stanli-compile
+   ! stanc_embed_artifact_matches "$PORTABLE_CLI" \
+       "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
+  echo "building native stanli-compile from $STANC3_SRC_SHA"
+  bash tools/stanc_embed/build.sh "$STANC3_SRC" "$OPAM_SWITCH"
+  PORTABLE_CLI=$(stanc_embed_dir)/stanli-compile
 fi
 if stanli_stancjs_artifact_matches "$PORTABLE_STANCJS" \
-     "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" "$OPAM_SWITCH" &&
-   stanc_embed_artifact_matches "$PORTABLE_CLI" \
-     "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
-  echo "browser compiler artifacts match the configured sources"
+     "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" "$OPAM_SWITCH"; then
+  echo "browser compiler artifact matches the configured sources"
 else
   echo "building the browser compiler from $STANC3_SRC_SHA"
-  STANCJS_TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/stanli-stancjs.XXXXXX")
-  STANCJS_WORKTREE="$STANCJS_TMP_ROOT/source"
-  PORTABLE_STANCJS_TMP="${PORTABLE_STANCJS}.tmp.$$"
-  PORTABLE_STANCJS_STAMP_TMP="${PORTABLE_STANCJS}.stamp.tmp.$$"
-  PORTABLE_CLI=deps/stanc3/stanli-compile
-  PORTABLE_CLI_TMP="${PORTABLE_CLI}.tmp.$$"
-  PORTABLE_CLI_STAMP_TMP="${PORTABLE_CLI}.stamp.tmp.$$"
-  cleanup_stancjs() {
-    git -C "$STANC3_SRC" worktree remove --force "$STANCJS_WORKTREE" \
-      >/dev/null 2>&1 || true
-    rm -rf "$STANCJS_TMP_ROOT"
-    rm -f "$PORTABLE_STANCJS_TMP" "$PORTABLE_STANCJS_STAMP_TMP"
-    rm -f "$PORTABLE_CLI_TMP" "$PORTABLE_CLI_STAMP_TMP"
-  }
-  trap cleanup_stancjs EXIT
-  git -C "$STANC3_SRC" worktree add -q --detach "$STANCJS_WORKTREE" \
-    "$STANC3_SRC_SHA"
-  [ "$(git -C "$STANCJS_WORKTREE" rev-parse HEAD)" = "$STANC3_SRC_SHA" ]
-  (
-    cd "$STANCJS_WORKTREE"
-    eval "$(opam env --switch="$OPAM_SWITCH")"
-    dune subst
-  )
-  mkdir -p deps/stanc3
-  tools/stanc_embed/install_overlay.sh js "$STANCJS_WORKTREE"
-  tools/stanc_embed/install_overlay.sh native "$STANCJS_WORKTREE"
-  (
-    cd "$STANCJS_WORKTREE"
-    eval "$(opam env --switch="$OPAM_SWITCH")"
-    dune build -j "$BUILD_JOBS" --profile release \
-      src/stanli_stancjs/stanli_stancjs.bc.js \
-      src/stanc_embed/stanli_compiler_cli.exe
-  )
-  cp "$STANCJS_WORKTREE/_build/default/src/stanli_stancjs/stanli_stancjs.bc.js" \
-    "$PORTABLE_STANCJS_TMP"
-  cp "$STANCJS_WORKTREE/_build/default/src/stanc_embed/stanli_compiler_cli.exe" \
-    "$PORTABLE_CLI_TMP"
-  chmod +x "$PORTABLE_CLI_TMP"
-  stanli_stancjs_expected_stamp "$STANC3_SRC_REPO" "$STANC3_SRC_SHA" \
-    "$OPAM_SWITCH" > "$PORTABLE_STANCJS_STAMP_TMP"
-  stanc_embed_expected_stamp "$STANC3_SRC_SHA" \
-    "$OPAM_SWITCH" > "$PORTABLE_CLI_STAMP_TMP"
-  mv -f "$PORTABLE_STANCJS_TMP" "$PORTABLE_STANCJS"
-  mv -f "$PORTABLE_STANCJS_STAMP_TMP" "${PORTABLE_STANCJS}.stamp"
-  mv -f "$PORTABLE_CLI_TMP" "$PORTABLE_CLI"
-  mv -f "$PORTABLE_CLI_STAMP_TMP" "${PORTABLE_CLI}.stamp"
-  cleanup_stancjs
-  trap - EXIT
+  bash tools/stanc_embed/build_js.sh \
+    --out "$PORTABLE_STANCJS" \
+    --stamp "${PORTABLE_STANCJS}.stamp" \
+    --src "$STANC3_SRC" \
+    --switch "$OPAM_SWITCH" \
+    --jobs "$BUILD_JOBS"
 fi
-tools/stanc_embed/fix_static_newline.sh "$PORTABLE_STANCJS"
 
 # js/ is the npm package: wrapper + worker + three artifacts.
 cp build-wasm/stanli.js build-wasm/stanli.wasm js/

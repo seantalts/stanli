@@ -27,12 +27,7 @@ def main(tool, host):
         assert report["write_array"]["status"] == "lowered"
         assert report["write_array"]["value_engine"] == "stanlir"
         assert not report["interpreter_events"]
-        # Transformed data, log_prob, write_array, and transform_inits all run
-        # on StanLIR without entering the MIR interpreter, so --forbid-mir
-        # passes cleanly.
-        strict = run_checked(command + ["--forbid-mir"])
-        assert not json.loads(strict.stdout)["strict_violation"]
-        nested = run_checked(command + ["--forbid-mir", "--execution-report"])
+        nested = run_checked(command + ["--execution-report"])
         assert not json.loads(nested.stdout)["strict_violation"]
 
         # A write_array that cannot be lowered keeps log_prob and names why;

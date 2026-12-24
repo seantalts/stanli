@@ -61,6 +61,9 @@ struct WasmOptions {
   void* user = nullptr;
   // Testing aid: every function through the dispatch loop.
   bool force_dispatch = false;
+  // Testing/verification aid: verify each function after optimize() and
+  // legalize().
+  bool verify_each = false;
 };
 
 struct WasmModule {

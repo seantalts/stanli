@@ -316,6 +316,7 @@ class DescriptionTest(unittest.TestCase):
             root = pathlib.Path(tmp) / "repo"
             for rel in ("tools/check_bundled_stanc_js.sh",
                         "tools/stanc_embed/provenance.sh",
+                        "tools/stanc_embed/build_js.sh",
                         "tools/stanc_embed/fix_static_newline.sh",
                         "tools/stanc_embed/install_overlay.sh",
                         "deps/pins.env",

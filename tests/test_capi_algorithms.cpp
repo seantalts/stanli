@@ -13,6 +13,7 @@
 // each is stated where it is used.
 #include "build_expectations.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/capi.h>
 
 #include <chrono>
@@ -28,6 +29,198 @@
 #include <vector>
 
 namespace {
+
+static stanli_run_callbacks make_cb(
+    stanli_log_cb log = nullptr, void* log_user = nullptr,
+    stanli_sample_poll_cb poll = nullptr, void* poll_user = nullptr,
+    int* interrupted = nullptr, stanli_path_cb path = nullptr,
+    void* path_user = nullptr, stanli_draw_cb step = nullptr,
+    void* step_user = nullptr) {
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = log;
+  cb.log_user = log_user;
+  cb.poll = poll;
+  cb.poll_user = poll_user;
+  cb.interrupted = interrupted;
+  cb.path = path;
+  cb.path_user = path_user;
+  cb.step = step;
+  cb.step_user = step_user;
+  return cb;
+}
+
+static int call_fixed_param(stanli_model* m, const stanli_fixed_param_opts* o,
+                            double* values, double* seconds, stanli_log_cb log,
+                            void* log_user, stanli_sample_poll_cb poll,
+                            void* poll_user, int* interrupted, char* err,
+                            size_t err_len) {
+  auto cb = make_cb(log, log_user, poll, poll_user, interrupted);
+  return stanli_fixed_param(m, o, values, seconds, &cb, err, err_len);
+}
+static int call_laplace_sample(stanli_model* m, const stanli_laplace_opts* o,
+                               const double* mode, double* values, double* lp,
+                               double* lq, stanli_log_cb log, void* log_user,
+                               stanli_sample_poll_cb poll, void* poll_user,
+                               int* interrupted, char* err, size_t err_len) {
+  auto cb = make_cb(log, log_user, poll, poll_user, interrupted);
+  return stanli_laplace_sample(m, o, mode, values, lp, lq, &cb, err, err_len);
+}
+static int call_pathfinder(stanli_model* m, const stanli_pathfinder_opts* o,
+                           double* values, double* lp, double* lq, double* path,
+                           int64_t* n_draws, stanli_log_cb log, void* log_user,
+                           stanli_sample_poll_cb poll, void* poll_user,
+                           int* interrupted, char* err, size_t err_len) {
+  auto cb = make_cb(log, log_user, poll, poll_user, interrupted);
+  return stanli_pathfinder(m, o, values, lp, lq, path, n_draws, &cb, err,
+                           err_len);
+}
+static int call_variational(stanli_model* m, const stanli_variational_opts* o,
+                            double* mean, double* values, double* lp,
+                            double* lq, stanli_log_cb log, void* log_user,
+                            stanli_sample_poll_cb poll, void* poll_user,
+                            int* interrupted, char* err, size_t err_len) {
+  auto cb = make_cb(log, log_user, poll, poll_user, interrupted);
+  return stanli_variational(m, o, mean, values, lp, lq, &cb, err, err_len);
+}
+static int call_optimize(stanli_model* m, const stanli_optimize_opts* o,
+                         double* q, double* values, double* lp, char* err,
+                         size_t err_len) {
+  return stanli_optimize(m, o, q, values, lp, nullptr, err, err_len);
+}
+static int call_optimize_with_poll(stanli_model* m,
+                                   const stanli_optimize_opts* o, double* q,
+                                   double* values, double* lp,
+                                   stanli_sample_poll_cb poll, void* poll_user,
+                                   int* interrupted, char* err,
+                                   size_t err_len) {
+  auto cb = make_cb(nullptr, nullptr, poll, poll_user, interrupted);
+  return stanli_optimize(m, o, q, values, lp, &cb, err, err_len);
+}
+static int call_hessian(stanli_model* m, const double* q, double* lp,
+                        double* grad, double* hess, char* err, size_t err_len) {
+  return stanli_hessian(m, q, lp, grad, hess, nullptr, err, err_len);
+}
+static int call_hessian_with_poll(stanli_model* m, const double* q, double* lp,
+                                  double* grad, double* hess,
+                                  stanli_sample_poll_cb poll, void* poll_user,
+                                  int* interrupted, char* err, size_t err_len) {
+  auto cb = make_cb(nullptr, nullptr, poll, poll_user, interrupted);
+  return stanli_hessian(m, q, lp, grad, hess, &cb, err, err_len);
+}
+static int call_grad(stanli_model* m, const double* q, double* lp, double* g) {
+  return stanli_grad(m, q, 1, lp, g, nullptr, 0);
+}
+static int call_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
+                                 int chains, int num_iter, int num_elbo,
+                                 int hist, double init_r, double* inits,
+                                 stanli_path_cb path, void* path_user,
+                                 char* err, size_t err_len) {
+  stanli_pathfinder_init_opts po;
+  stanli_pathfinder_init_opts_init(&po);
+  po.num_iterations = num_iter;
+  po.num_elbo_draws = num_elbo;
+  po.history_size = hist;
+  po.init_radius = init_r;
+  auto cb =
+      make_cb(nullptr, nullptr, nullptr, nullptr, nullptr, path, path_user);
+  return stanli_pathfinder_inits(m, seed, chain_id, chains, &po, inits, &cb,
+                                 err, err_len);
+}
+static int call_pathfinder_inits_with_poll(
+    stanli_model* m, uint32_t seed, int chain_id, int chains, int num_iter,
+    int num_elbo, int hist, double init_r, double* inits, stanli_path_cb path,
+    void* path_user, stanli_sample_poll_cb poll, void* poll_user,
+    int* interrupted, char* err, size_t err_len) {
+  stanli_pathfinder_init_opts po;
+  stanli_pathfinder_init_opts_init(&po);
+  po.num_iterations = num_iter;
+  po.num_elbo_draws = num_elbo;
+  po.history_size = hist;
+  po.init_radius = init_r;
+  auto cb =
+      make_cb(nullptr, nullptr, poll, poll_user, interrupted, path, path_user);
+  return stanli_pathfinder_inits(m, seed, chain_id, chains, &po, inits, &cb,
+                                 err, err_len);
+}
+static stanli_model* call_model_new_from_stan(const char* code,
+                                              const char* data,
+                                              const stanli_model_opts* o,
+                                              char* err, size_t err_len) {
+  return stanli_model_new_from_stan(code, nullptr, data, o, err, err_len);
+}
+static int call_sample_multi_metric(
+    stanli_model* m, const stanli_sample_opts* o, const stanli_metric_opts* mo,
+    int refresh, double* draws, double* stats, double* values,
+    stanli_sample_progress_cb prog, void* prog_user, stanli_sample_poll_cb poll,
+    void* poll_user, int* interrupted, stanli_sample_report* rep, char* err,
+    size_t err_len) {
+  stanli_sample_opts copy;
+  if (o) {
+    copy = *o;
+    copy.refresh = refresh;
+  }
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.progress = prog;
+  cb.progress_user = prog_user;
+  cb.poll = poll;
+  cb.poll_user = poll_user;
+  cb.interrupted = interrupted;
+  return stanli_sample(m, o ? &copy : nullptr, mo, nullptr, draws, stats,
+                       values, &cb, rep, err, err_len);
+}
+static int call_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
+                                          int chain_id, int warmup, int samples,
+                                          double max_err, double init_r,
+                                          const double* init, double* draws,
+                                          double* stats, stanli_draw_cb step,
+                                          void* step_user, char* err,
+                                          size_t err_len) {
+  stanli_walnuts_opts wo;
+  stanli_walnuts_opts_init(&wo);
+  wo.seed = seed;
+  wo.chain_id = chain_id;
+  wo.warmup = warmup;
+  wo.samples = samples;
+  wo.max_error = max_err;
+  wo.init_radius = init_r;
+  wo.init = init;
+  auto cb = make_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                    nullptr, step, step_user);
+  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, &cb, err,
+                               err_len);
+}
+static int call_sample_stream_stats_init(stanli_model* m, uint32_t seed,
+                                         int warmup, int samples, double delta,
+                                         const double* init, double* draws,
+                                         double* stats,
+                                         stanli_sample_progress_cb prog,
+                                         void* prog_user, char* err,
+                                         size_t err_len) {
+  stanli_sample_opts so;
+  stanli_sample_opts_init(&so);
+  so.seed = seed;
+  so.chains = 1;
+  so.chain_id = 1;
+  so.warmup = warmup;
+  so.samples = samples;
+  so.delta = delta;
+  so.inits = init;
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.progress = prog;
+  cb.progress_user = prog_user;
+  return stanli_sample(m, &so, nullptr, nullptr, draws, stats, nullptr, &cb,
+                       nullptr, err, err_len);
+}
+static stanli_model* call_model_whiten(
+    const stanli_model* inner, const double* q_hat, int64_t n,
+    const int64_t* perm, const int64_t* col_ptr, const int64_t* row_idx,
+    const double* values, int64_t nnz, char* err, size_t err_len) {
+  return stanli_model_whiten(inner, q_hat, n, perm, col_ptr, row_idx, values,
+                             nnz, 0, nullptr, nullptr, nullptr, err, err_len);
+}
 
 int failures = 0;
 
@@ -46,12 +239,7 @@ void expect_near(const std::string& what, double got, double want, double tol) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 stanli_model* load(const std::string& stem) {
   const std::string mir = slurp("tests/fixtures/" + stem + ".mir");
@@ -177,8 +365,8 @@ void test_fixed_param(stanli_model* m) {
   std::vector<double> values((size_t)(2 * rows * kWidth));
   int interrupted = -1;
   double seconds[2] = {-1, -1};
-  int rc = stanli_fixed_param(m, &o, values.data(), seconds, nullptr, nullptr,
-                              nullptr, nullptr, &interrupted, err, sizeof err);
+  int rc = call_fixed_param(m, &o, values.data(), seconds, nullptr, nullptr,
+                            nullptr, nullptr, &interrupted, err, sizeof err);
   expect(std::string("fixed_param runs: ") + err, rc == 0 && interrupted == 0);
   expect("fixed_param times each chain", seconds[0] >= 0 && seconds[1] >= 0);
   bool fixed = true;
@@ -197,12 +385,12 @@ void test_fixed_param(stanli_model* m) {
 
   // The same seed is the same run; another seed is another.
   std::vector<double> again(values.size());
-  rc = stanli_fixed_param(m, &o, again.data(), nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, err, sizeof err);
+  rc = call_fixed_param(m, &o, again.data(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, err, sizeof err);
   expect("fixed_param is reproducible", rc == 0 && again == values);
   o.seed = 4712;
-  rc = stanli_fixed_param(m, &o, again.data(), nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, err, sizeof err);
+  rc = call_fixed_param(m, &o, again.data(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, err, sizeof err);
   expect("fixed_param follows the seed", rc == 0 && again != values);
 
   // Random starting points: fixed within a chain, different across chains,
@@ -212,8 +400,8 @@ void test_fixed_param(stanli_model* m) {
   o.thin = 3;
   expect("fixed_param thinned row count", stanli_fixed_param_n_draws(&o) == 4);
   std::vector<double> thin((size_t)(2 * 4 * kWidth));
-  rc = stanli_fixed_param(m, &o, thin.data(), nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, err, sizeof err);
+  rc = call_fixed_param(m, &o, thin.data(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, err, sizeof err);
   expect(std::string("fixed_param random init: ") + err, rc == 0);
   bool constant = true;
   for (int c = 0; c < 2; ++c)
@@ -229,12 +417,12 @@ void test_fixed_param(stanli_model* m) {
              thin[2] >= std::exp(-2.0) && thin[2] <= std::exp(2.0));
 
   // Errors.
-  rc = stanli_fixed_param(m, nullptr, thin.data(), nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, err, sizeof err);
+  rc = call_fixed_param(m, nullptr, thin.data(), nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, err, sizeof err);
   expect("fixed_param refuses null options", rc != 0 && err[0] != '\0');
   o.thin = 0;
-  rc = stanli_fixed_param(m, &o, thin.data(), nullptr, nullptr, nullptr,
-                          nullptr, nullptr, nullptr, err, sizeof err);
+  rc = call_fixed_param(m, &o, thin.data(), nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, err, sizeof err);
   expect("fixed_param refuses thin 0",
          rc != 0 && std::strstr(err, "thin") != nullptr);
 }
@@ -253,8 +441,8 @@ void test_noparam() {
   o.seed = 99;
   std::vector<double> values((size_t)(4000 * width));
   const int rc =
-      stanli_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr,
-                         nullptr, nullptr, nullptr, err, sizeof err);
+      call_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr, nullptr,
+                       nullptr, nullptr, err, sizeof err);
   expect(std::string("noparam runs: ") + err, rc == 0);
   if (rc == 0 && width == 2) {
     // y = normal_rng(5, 2), k = poisson_rng(3); five standard errors.
@@ -279,7 +467,7 @@ std::vector<double> find_mode(stanli_model* m) {
   std::vector<double> q(3), values((size_t)kWidth);
   double lp = 0;
   const int rc =
-      stanli_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
+      call_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
   expect(std::string("mode found: ") + err, rc == 0);
   expect_near("mode theta[1]", q[0], kMean1, 1e-4);
   expect_near("mode theta[2]", q[1], kMean2, 1e-4);
@@ -287,7 +475,7 @@ std::vector<double> find_mode(stanli_model* m) {
   double model_lp = 0;
   std::vector<double> grad(3);
   expect("model lp at the mode",
-         stanli_grad(m, q.data(), &model_lp, grad.data()) == 0);
+         call_grad(m, q.data(), &model_lp, grad.data()) == 0);
   expect_near("reported lp is the model's lp", lp, model_lp, 1e-9);
 
   // One iteration cannot reach the mode from a random start, so these see
@@ -295,15 +483,15 @@ std::vector<double> find_mode(stanli_model* m) {
   o.iter = 1;
   std::vector<double> again(3), zero(3, 0.0), from_zero(3);
   o.init = q.data();
-  stanli_optimize(m, &o, again.data(), values.data(), &lp, err, sizeof err);
+  call_optimize(m, &o, again.data(), values.data(), &lp, err, sizeof err);
   for (int i = 0; i < 3; ++i)
     expect_near("optimize is stable at the mode", again[(size_t)i],
                 q[(size_t)i], 1e-6);
   o.init = zero.data();
-  stanli_optimize(m, &o, from_zero.data(), values.data(), &lp, err, sizeof err);
+  call_optimize(m, &o, from_zero.data(), values.data(), &lp, err, sizeof err);
   o.init = nullptr;
   o.init_radius = 0.0;
-  stanli_optimize(m, &o, again.data(), values.data(), &lp, err, sizeof err);
+  call_optimize(m, &o, again.data(), values.data(), &lp, err, sizeof err);
   expect("init_radius = 0 starts at the origin", again == from_zero);
   return q;
 }
@@ -318,7 +506,7 @@ void test_optimize_options(stanli_model* m) {
     o.iter = bad_iter;
     err[0] = '\0';
     const int rc =
-        stanli_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
+        call_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
     expect("optimize rejects iter < 1",
            rc != 0 && std::string(err) == "iter must be an integer >= 1");
   }
@@ -327,7 +515,7 @@ void test_optimize_options(stanli_model* m) {
   o.init_radius = -1.0;
   err[0] = '\0';
   const int rc =
-      stanli_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
+      call_optimize(m, &o, q.data(), values.data(), &lp, err, sizeof err);
   expect("optimize rejects a negative init_radius",
          rc != 0 &&
              std::string(err) == "init_radius must be a finite number >= 0");
@@ -336,8 +524,8 @@ void test_optimize_options(stanli_model* m) {
 stanli_model* from_stan(const char* code) {
   if (!stanli_has_embedded_stanc()) return nullptr;
   char err[4096]{};
-  stanli_model* m = stanli_model_new_from_stan_with_opts(code, "{}", nullptr,
-                                                         err, sizeof err);
+  stanli_model* m =
+      call_model_new_from_stan(code, "{}", nullptr, err, sizeof err);
   if (m == nullptr) {
     ++failures;
     std::printf("FAIL compiling a test model: %s\n", err);
@@ -359,7 +547,7 @@ void test_optimize_generated_quantities_stream() {
     o.chain_id = chain_id;
     double q = 0, lp = 0, values[2] = {0, 0};
     char err[4096]{};
-    const int rc = stanli_optimize(m, &o, &q, values, &lp, err, sizeof err);
+    const int rc = call_optimize(m, &o, &q, values, &lp, err, sizeof err);
     expect(std::string("optimize runs: ") + err, rc == 0);
     return values[1];
   };
@@ -372,9 +560,8 @@ void test_optimize_generated_quantities_stream() {
     o.samples = 1;
     double values[2] = {0, 0};
     char err[4096]{};
-    const int rc =
-        stanli_fixed_param(m, &o, values, nullptr, nullptr, nullptr, nullptr,
-                           nullptr, nullptr, err, sizeof err);
+    const int rc = call_fixed_param(m, &o, values, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, nullptr, err, sizeof err);
     expect(std::string("fixed_param runs: ") + err, rc == 0);
     return values[1];
   };
@@ -398,7 +585,7 @@ void test_optimize_generated_quantities_stream() {
     o.init = &start;
     double q = 0, lp = 0, values[2] = {0, 0};
     char err[4096]{};
-    stanli_optimize(m, &o, &q, values, &lp, err, sizeof err);
+    call_optimize(m, &o, &q, values, &lp, err, sizeof err);
     stanli_fixed_param_opts f;
     stanli_fixed_param_opts_init(&f);
     f.seed = 5;
@@ -406,8 +593,8 @@ void test_optimize_generated_quantities_stream() {
     f.samples = 1;
     f.inits = &start;
     double row[2] = {0, 0};
-    stanli_fixed_param(m, &f, row, nullptr, nullptr, nullptr, nullptr, nullptr,
-                       nullptr, err, sizeof err);
+    call_fixed_param(m, &f, row, nullptr, nullptr, nullptr, nullptr, nullptr,
+                     nullptr, err, sizeof err);
     expect("a supplied start leaves optimize on fixed_param's stream",
            values[1] == row[1] && row[0] == start);
   }
@@ -447,7 +634,7 @@ void test_option_checks(stanli_model* m) {
   double one_lp = 0;
   const auto optimize = [&](const stanli_optimize_opts& o, char* err,
                             size_t len) {
-    return stanli_optimize(m, &o, q.data(), values.data(), &one_lp, err, len);
+    return call_optimize(m, &o, q.data(), values.data(), &one_lp, err, len);
   };
   using O = stanli_optimize_opts;
   const auto opt = [&](const char* what, void (*mutate)(O&),
@@ -488,8 +675,8 @@ void test_option_checks(stanli_model* m) {
 
   using F = stanli_fixed_param_opts;
   const auto fixed = [&](const F& o, char* err, size_t len) {
-    return stanli_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr,
-                              nullptr, nullptr, nullptr, err, len);
+    return call_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, err, len);
   };
   const auto fp = [&](const char* what, void (*mutate)(F&),
                       const std::string& message) {
@@ -517,9 +704,9 @@ void test_option_checks(stanli_model* m) {
 
   using L = stanli_laplace_opts;
   const auto laplace = [&](const L& o, char* err, size_t len) {
-    return stanli_laplace_sample(m, &o, q.data(), values.data(), nullptr,
-                                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, err, len);
+    return call_laplace_sample(m, &o, q.data(), values.data(), nullptr, nullptr,
+                               nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                               len);
   };
   expect_refused<L>(
       "laplace draws", stanli_laplace_opts_check, stanli_laplace_opts_init,
@@ -531,9 +718,9 @@ void test_option_checks(stanli_model* m) {
   using P = stanli_pathfinder_opts;
   const auto path = [&](const P& o, char* err, size_t len) {
     int64_t rows = 0;
-    return stanli_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr,
-                             &rows, nullptr, nullptr, nullptr, nullptr, nullptr,
-                             err, len);
+    return call_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr,
+                           &rows, nullptr, nullptr, nullptr, nullptr, nullptr,
+                           err, len);
   };
   const auto pf = [&](const char* what, void (*mutate)(P&),
                       const std::string& message) {
@@ -573,9 +760,9 @@ void test_option_checks(stanli_model* m) {
 
   using V = stanli_variational_opts;
   const auto advi = [&](const V& o, char* err, size_t len) {
-    return stanli_variational(m, &o, nullptr, values.data(), nullptr, nullptr,
-                              nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                              len);
+    return call_variational(m, &o, nullptr, values.data(), nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                            len);
   };
   const auto va = [&](const char* what, void (*mutate)(V&),
                       const std::string& message) {
@@ -619,8 +806,8 @@ void test_option_checks(stanli_model* m) {
   std::vector<double> inits((size_t)(4 * n));
   char err[4096]{};
   expect("pathfinder inits refuse chain_id -1",
-         stanli_pathfinder_inits(m, 1, -1, 4, 1000, 25, 5, 2.0, inits.data(),
-                                 nullptr, nullptr, err, sizeof err) != 0 &&
+         call_pathfinder_inits(m, 1, -1, 4, 1000, 25, 5, 2.0, inits.data(),
+                               nullptr, nullptr, err, sizeof err) != 0 &&
              std::string(err) == "chain_id must be an integer >= 0");
 }
 
@@ -639,7 +826,7 @@ void test_optimize_chain_ids() {
     o.chain_id = chain_id;
     double q = 0, lp = 0, values[2] = {0, 0};
     char err[4096]{};
-    const int rc = stanli_optimize(m, &o, &q, values, &lp, err, sizeof err);
+    const int rc = call_optimize(m, &o, &q, values, &lp, err, sizeof err);
     expect(std::string("optimize runs: ") + err, rc == 0);
     return values[1];
   };
@@ -662,7 +849,7 @@ void test_optimize_validates_init() {
   o.init = &init;
   double q = 0, lp = 0, value = 0;
   char err[4096]{};
-  const int rc = stanli_optimize(m, &o, &q, &value, &lp, err, sizeof err);
+  const int rc = call_optimize(m, &o, &q, &value, &lp, err, sizeof err);
   expect(std::string("optimize refuses a start outside the support: ") + err,
          rc != 0 && std::string(err).find("initialization failed: the "
                                           "supplied unconstrained init") == 0);
@@ -710,14 +897,14 @@ void test_interruptible_estimates() {
   for (int k : {0, 2}) {
     StopAfter stop{k};
     int interrupted = 0;
-    const int rc = stanli_optimize_with_poll(m, &o, q.data(), values.data(),
-                                             &lp, stop_after, &stop,
-                                             &interrupted, err, sizeof err);
+    const int rc =
+        call_optimize_with_poll(m, &o, q.data(), values.data(), &lp, stop_after,
+                                &stop, &interrupted, err, sizeof err);
     expect("optimize stops on request after " + std::to_string(k) + " polls",
            rc == 0 && interrupted == 1 && stop.calls == k + 1);
     stop = StopAfter{k};
     interrupted = 0;
-    const int prc = stanli_pathfinder_inits_with_poll(
+    const int prc = call_pathfinder_inits_with_poll(
         m, 1, 1, 4, 1000, 25, 5, 2.0, inits.data(), nullptr, nullptr,
         stop_after, &stop, &interrupted, err, sizeof err);
     expect("pathfinder inits stop on request after " + std::to_string(k) +
@@ -725,9 +912,9 @@ void test_interruptible_estimates() {
            prc == 0 && interrupted == 1 && stop.calls == k + 1);
     stop = StopAfter{k};
     interrupted = 0;
-    const int hrc = stanli_hessian_with_poll(m, q.data(), &lp, nullptr,
-                                             hess.data(), stop_after, &stop,
-                                             &interrupted, err, sizeof err);
+    const int hrc = call_hessian_with_poll(m, q.data(), &lp, nullptr,
+                                           hess.data(), stop_after, &stop,
+                                           &interrupted, err, sizeof err);
     expect("hessian stops on request after " + std::to_string(k) + " polls",
            hrc == 0 && interrupted == 1 && stop.calls == k + 1);
   }
@@ -737,10 +924,9 @@ void test_interruptible_estimates() {
   double lp_plain = 0, lp_polled = 0;
   StopAfter count;
   int interrupted = 1;
-  stanli_optimize(m, &o, plain.data(), values.data(), &lp_plain, err,
-                  sizeof err);
-  stanli_optimize_with_poll(m, &o, polled.data(), values.data(), &lp_polled,
-                            never_stop, &count, &interrupted, err, sizeof err);
+  call_optimize(m, &o, plain.data(), values.data(), &lp_plain, err, sizeof err);
+  call_optimize_with_poll(m, &o, polled.data(), values.data(), &lp_polled,
+                          never_stop, &count, &interrupted, err, sizeof err);
   expect("a poll that never stops leaves optimize alone",
          plain == polled && lp_plain == lp_polled && interrupted == 0 &&
              count.calls >= 1);
@@ -758,9 +944,9 @@ void test_laplace(stanli_model* m) {
   o.seed = 20261009;
   std::vector<double> values((size_t)(o.draws * kWidth));
   std::vector<double> lp((size_t)o.draws), lq((size_t)o.draws);
-  int rc = stanli_laplace_sample(m, &o, mode.data(), values.data(), lp.data(),
-                                 lq.data(), nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, err, sizeof err);
+  int rc = call_laplace_sample(m, &o, mode.data(), values.data(), lp.data(),
+                               lq.data(), nullptr, nullptr, nullptr, nullptr,
+                               nullptr, err, sizeof err);
   expect(std::string("laplace runs: ") + err, rc == 0);
   if (rc == 0) {
     expect("laplace output is finite",
@@ -778,32 +964,52 @@ void test_laplace(stanli_model* m) {
   }
 
   std::vector<double> again(values.size());
-  rc = stanli_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                             sizeof err);
+  rc = call_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                           sizeof err);
   expect("laplace is reproducible", rc == 0 && again == values);
   o.seed += 1;
-  rc = stanli_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                             sizeof err);
+  rc = call_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                           sizeof err);
   expect("laplace follows the seed", rc == 0 && again != values);
 
   o.calculate_lp = 0;
-  rc = stanli_laplace_sample(m, &o, mode.data(), again.data(), lp.data(),
-                             nullptr, nullptr, nullptr, nullptr, nullptr,
-                             nullptr, err, sizeof err);
+  rc = call_laplace_sample(m, &o, mode.data(), again.data(), lp.data(), nullptr,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                           sizeof err);
   expect("laplace without lp leaves it NaN", rc == 0 && std::isnan(lp[0]));
   o.calculate_lp = 1;
 
-  rc = stanli_laplace_sample(m, &o, nullptr, again.data(), nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                             sizeof err);
+  rc = call_laplace_sample(m, &o, nullptr, again.data(), nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                           sizeof err);
   expect("laplace refuses a missing mode", rc != 0);
   o.draws = 0;
-  rc = stanli_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
-                             nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                             sizeof err);
+  rc = call_laplace_sample(m, &o, mode.data(), again.data(), nullptr, nullptr,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                           sizeof err);
   expect("laplace refuses zero draws", rc != 0);
+
+  // A saddle point has an indefinite negative Hessian: Laplace sampling must
+  // refuse it instead of returning draws from an invalid Cholesky factor.
+  {
+    stanli_model* sm = from_stan(
+        "parameters { real mu; }\nmodel { target += 0.5 * mu * mu; }\n");
+    if (sm != nullptr) {
+      stanli_laplace_opts lo;
+      stanli_laplace_opts_init(&lo);
+      lo.draws = 10;
+      const double saddle_mode = 0.0;
+      std::vector<double> srows((size_t)(10 * stanli_n_output_columns(sm)));
+      err[0] = '\0';
+      rc = stanli_laplace_sample(sm, &lo, &saddle_mode, srows.data(), nullptr,
+                                 nullptr, nullptr, err, sizeof err);
+      expect(std::string("laplace refuses saddle point: ") + err,
+             rc != 0 && std::strstr(err, "not positive definite") != nullptr);
+      stanli_model_free(sm);
+    }
+  }
 }
 
 void test_pathfinder(stanli_model* m) {
@@ -826,9 +1032,9 @@ void test_pathfinder(stanli_model* m) {
   std::vector<double> lp((size_t)cap), lq((size_t)cap), path((size_t)cap);
   int64_t n = -1;
   Log log;
-  int rc = stanli_pathfinder(m, &o, values.data(), lp.data(), lq.data(),
-                             path.data(), &n, on_log, &log, nullptr, nullptr,
-                             nullptr, err, sizeof err);
+  int rc = call_pathfinder(m, &o, values.data(), lp.data(), lq.data(),
+                           path.data(), &n, on_log, &log, nullptr, nullptr,
+                           nullptr, err, sizeof err);
   expect(std::string("pathfinder runs: ") + err, rc == 0);
   expect("pathfinder returns num_draws rows", n == 4000);
   expect("pathfinder logs no errors", log.errors == 0);
@@ -843,21 +1049,21 @@ void test_pathfinder(stanli_model* m) {
 
   std::vector<double> again(values.size());
   int64_t n2 = -1;
-  rc = stanli_pathfinder(m, &o, again.data(), nullptr, nullptr, nullptr, &n2,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, again.data(), nullptr, nullptr, nullptr, &n2,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder is reproducible", rc == 0 && n2 == n && again == values);
   o.seed += 1;
-  rc = stanli_pathfinder(m, &o, again.data(), nullptr, nullptr, nullptr, &n2,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, again.data(), nullptr, nullptr, nullptr, &n2,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder follows the seed", rc == 0 && again != values);
   o.seed -= 1;
   // The chain id names the stream and the path.
   o.chain_id = 3;
-  rc = stanli_pathfinder(m, &o, again.data(), nullptr, nullptr, path.data(),
-                         &n2, nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, again.data(), nullptr, nullptr, path.data(), &n2,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder follows the chain id",
          rc == 0 && again != values && path[0] == 3.0);
   o.chain_id = 1;
@@ -866,9 +1072,9 @@ void test_pathfinder(stanli_model* m) {
   // carry their log density; only the draws beyond those go without.
   o.calculate_lp = 0;
   o.num_draws = 50;
-  rc = stanli_pathfinder(m, &o, again.data(), lp.data(), nullptr, nullptr, &n2,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, again.data(), lp.data(), nullptr, nullptr, &n2,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect(std::string("pathfinder without lp: ") + err,
          rc == 0 && n2 == 50 && std::isfinite(lp[0]) && std::isnan(lp[49]));
   o.calculate_lp = 1;
@@ -880,22 +1086,22 @@ void test_pathfinder(stanli_model* m) {
   const std::vector<double> start_b = {2, -1, -1};
   std::vector<double> from_a((size_t)(200 * kWidth)), from_b(from_a.size());
   o.inits = start_a.data();
-  rc = stanli_pathfinder(m, &o, from_a.data(), nullptr, nullptr, nullptr, &n,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, from_a.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect(std::string("pathfinder with an init: ") + err, rc == 0 && n == 200);
   o.inits = start_b.data();
-  rc = stanli_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder depends on its init",
          rc == 0 && n == 200 && from_a != from_b);
   const std::vector<double> at_mode = {1, -2, 0};
   o.inits = at_mode.data();
   Log stuck;
-  rc = stanli_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
-                         on_log, &stuck, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
+                       on_log, &stuck, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder reports a path that cannot move",
          rc != 0 && stuck.errors > 0 && std::strstr(err, "LBFGS") != nullptr);
   o.inits = nullptr;
@@ -907,9 +1113,9 @@ void test_pathfinder(stanli_model* m) {
     expect("multi-path has no capacity", stanli_pathfinder_max_draws(&o) == 0);
     Log refused;
     n = -1;
-    rc = stanli_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
-                           on_log, &refused, nullptr, nullptr, nullptr, err,
-                           sizeof err);
+    rc = call_pathfinder(m, &o, from_b.data(), nullptr, nullptr, nullptr, &n,
+                         on_log, &refused, nullptr, nullptr, nullptr, err,
+                         sizeof err);
     expect("multi-path pathfinder is refused",
            rc != 0 && n == 0 && refused.info == 0 &&
                std::strstr(err, "multi-path Pathfinder is not available") !=
@@ -919,23 +1125,23 @@ void test_pathfinder(stanli_model* m) {
 
   // Errors and interrupts.
   o.num_paths = 0;
-  rc = stanli_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder refuses zero paths",
          rc != 0 && std::strstr(err, "num_paths") != nullptr && n == 0);
   o.num_paths = 1;
   o.num_draws = 0;
-  rc = stanli_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
-                         nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                       sizeof err);
   expect("pathfinder refuses zero draws",
          rc != 0 && std::strstr(err, "num_draws") != nullptr);
   o.num_draws = 200;
   int asked = 0, interrupted = 0;
-  rc = stanli_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
-                         nullptr, nullptr, stop_now, &asked, &interrupted, err,
-                         sizeof err);
+  rc = call_pathfinder(m, &o, values.data(), nullptr, nullptr, nullptr, &n,
+                       nullptr, nullptr, stop_now, &asked, &interrupted, err,
+                       sizeof err);
   expect("pathfinder stops when asked",
          rc == 0 && interrupted == 1 && asked == 1 && n == 0);
 }
@@ -965,9 +1171,9 @@ void test_variational(stanli_model* m) {
   // Full rank: the family contains the target.
   o.algorithm = STANLI_ADVI_FULLRANK;
   Log log;
-  int rc = stanli_variational(m, &o, mean.data(), values.data(), lp.data(),
-                              lg.data(), on_log, &log, nullptr, nullptr,
-                              nullptr, err, sizeof err);
+  int rc = call_variational(m, &o, mean.data(), values.data(), lp.data(),
+                            lg.data(), on_log, &log, nullptr, nullptr, nullptr,
+                            err, sizeof err);
   expect(std::string("fullrank runs: ") + err, rc == 0);
   expect("fullrank logs its ELBO table",
          log.text.find("ELBO") != std::string::npos && log.errors == 0);
@@ -1004,9 +1210,9 @@ void test_variational(stanli_model* m) {
   // matches the conditional, not the marginal, standard deviation:
   // sqrt(1 - rho^2) = 0.6 instead of 1, with no correlation.
   o.algorithm = STANLI_ADVI_MEANFIELD;
-  rc = stanli_variational(m, &o, mean.data(), values.data(), lp.data(),
-                          lg.data(), nullptr, nullptr, nullptr, nullptr,
-                          nullptr, err, sizeof err);
+  rc = call_variational(m, &o, mean.data(), values.data(), lp.data(), lg.data(),
+                        nullptr, nullptr, nullptr, nullptr, nullptr, err,
+                        sizeof err);
   expect(std::string("meanfield runs: ") + err, rc == 0);
   if (rc == 0) {
     const Moments t1 = moments(values, rows, kWidth, 0);
@@ -1024,14 +1230,12 @@ void test_variational(stanli_model* m) {
   }
 
   std::vector<double> again(values.size());
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect("variational is reproducible", rc == 0 && again == values);
   o.seed += 1;
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect("variational follows the seed", rc == 0 && again != values);
 
   // A fixed step size, and running out of iterations, are both ordinary
@@ -1041,9 +1245,8 @@ void test_variational(stanli_model* m) {
   o.iter = 200;
   o.output_samples = 100;
   Log short_log;
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          on_log, &short_log, nullptr, nullptr, nullptr, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, on_log,
+                        &short_log, nullptr, nullptr, nullptr, err, sizeof err);
   expect(std::string("variational with fixed eta: ") + err, rc == 0);
   expect(
       "variational reports the iteration limit",
@@ -1053,23 +1256,21 @@ void test_variational(stanli_model* m) {
 
   // Errors and interrupts.
   o.algorithm = 7;
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect("variational refuses an unknown family", rc != 0);
   o.algorithm = STANLI_ADVI_MEANFIELD;
   o.elbo_samples = 0;
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          nullptr, nullptr, nullptr, nullptr, nullptr, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, err, sizeof err);
   expect("variational checks elbo_samples before Stan does",
          rc != 0 && std::string(err) == "elbo_samples must be an integer >= 1");
   o.elbo_samples = 100;
   o.iter = 10000;
   int asked = 0, interrupted = 0;
-  rc = stanli_variational(m, &o, nullptr, again.data(), nullptr, nullptr,
-                          nullptr, nullptr, stop_now, &asked, &interrupted, err,
-                          sizeof err);
+  rc = call_variational(m, &o, nullptr, again.data(), nullptr, nullptr, nullptr,
+                        nullptr, stop_now, &asked, &interrupted, err,
+                        sizeof err);
   expect("variational stops when asked",
          rc == 0 && interrupted == 1 && asked == 1);
 }
@@ -1092,13 +1293,13 @@ std::vector<double> dense_reference_hessian(stanli_model* m, const double* q,
     eps[(size_t)i] = stepsize(q[i]);
     x[(size_t)i] = q[i] + eps[(size_t)i];
     expect("reference + gradient",
-           stanli_grad(m, x.data(), &lp, gp.data() + i * n) == 0);
+           call_grad(m, x.data(), &lp, gp.data() + i * n) == 0);
     x[(size_t)i] = q[i];
   }
   for (int64_t i = 0; i < n; ++i) {
     x[(size_t)i] = q[i] - eps[(size_t)i];
     expect("reference - gradient",
-           stanli_grad(m, x.data(), &lp, gm.data() + i * n) == 0);
+           call_grad(m, x.data(), &lp, gm.data() + i * n) == 0);
     x[(size_t)i] = q[i];
   }
   std::vector<double> h((size_t)(n * n));
@@ -1124,20 +1325,19 @@ void check_hessian_bits(stanli_model* m, const std::string& name,
   double lp = 0;
   std::vector<double> got((size_t)(n * n), -1.0);
   expect(name + " hessian evaluates",
-         stanli_hessian(m, q, &lp, nullptr, got.data(), err, sizeof err) == 0);
+         call_hessian(m, q, &lp, nullptr, got.data(), err, sizeof err) == 0);
   expect(name + " hessian has the bits of the dense form",
          std::memcmp(got.data(), want.data(), bytes) == 0);
   std::vector<double> nan_filled((size_t)(n * n),
                                  std::numeric_limits<double>::quiet_NaN());
   expect(name + " hessian ignores the old contents of its buffer",
-         stanli_hessian(m, q, &lp, nullptr, nan_filled.data(), err,
-                        sizeof err) == 0 &&
+         call_hessian(m, q, &lp, nullptr, nan_filled.data(), err, sizeof err) ==
+                 0 &&
              std::memcmp(nan_filled.data(), want.data(), bytes) == 0);
   std::vector<double> again((size_t)(n * n), 7.0);
-  expect(
-      name + " hessian repeats bit for bit",
-      stanli_hessian(m, q, &lp, nullptr, again.data(), err, sizeof err) == 0 &&
-          std::memcmp(again.data(), got.data(), bytes) == 0);
+  expect(name + " hessian repeats bit for bit",
+         call_hessian(m, q, &lp, nullptr, again.data(), err, sizeof err) == 0 &&
+             std::memcmp(again.data(), got.data(), bytes) == 0);
 }
 
 void test_hessian(stanli_model* gauss) {
@@ -1153,12 +1353,11 @@ void test_hessian(stanli_model* gauss) {
     double lp = 0, ref_lp = 0;
     std::vector<double> grad(n, -1.0), ref_grad(n), hess(n * n, -1.0);
     err[0] = '\0';
-    const int rc = stanli_hessian(gauss, pt, &lp, grad.data(), hess.data(), err,
-                                  sizeof err);
+    const int rc =
+        call_hessian(gauss, pt, &lp, grad.data(), hess.data(), err, sizeof err);
     expect(std::string("hessian succeeds: ") + err, rc == 0);
-    expect(
-        "hessian log density matches stanli_grad",
-        stanli_grad(gauss, pt, &ref_lp, ref_grad.data()) == 0 && lp == ref_lp);
+    expect("hessian log density matches stanli_grad",
+           call_grad(gauss, pt, &ref_lp, ref_grad.data()) == 0 && lp == ref_lp);
     for (int64_t i = 0; i < n; ++i) {
       expect_near("hessian gradient matches stanli_grad", grad[(size_t)i],
                   ref_grad[(size_t)i], 0);
@@ -1171,8 +1370,8 @@ void test_hessian(stanli_model* gauss) {
     }
     std::vector<double> no_grad(n * n, -1.0);
     expect("hessian accepts a null gradient",
-           stanli_hessian(gauss, pt, &lp, nullptr, no_grad.data(), err,
-                          sizeof err) == 0 &&
+           call_hessian(gauss, pt, &lp, nullptr, no_grad.data(), err,
+                        sizeof err) == 0 &&
                no_grad == hess);
   }
   for (const auto& pt : points) check_hessian_bits(gauss, "gauss", pt, n);
@@ -1181,14 +1380,13 @@ void test_hessian(stanli_model* gauss) {
   std::vector<double> hess(n * n);
   err[0] = '\0';
   expect("hessian rejects a null point",
-         stanli_hessian(gauss, nullptr, &lp, nullptr, hess.data(), err,
-                        sizeof err) != 0 &&
+         call_hessian(gauss, nullptr, &lp, nullptr, hess.data(), err,
+                      sizeof err) != 0 &&
              err[0] != '\0');
   err[0] = '\0';
-  expect(
-      "hessian rejects a null output",
-      stanli_hessian(gauss, q, &lp, nullptr, nullptr, err, sizeof err) != 0 &&
-          err[0] != '\0');
+  expect("hessian rejects a null output",
+         call_hessian(gauss, q, &lp, nullptr, nullptr, err, sizeof err) != 0 &&
+             err[0] != '\0');
 
   const std::string mir = slurp("tests/fixtures/trunc_param.mir");
   stanli_model* tp =
@@ -1201,17 +1399,16 @@ void test_hessian(stanli_model* gauss) {
   std::vector<double> tgrad(2), thess(4, -1.0);
   err[0] = '\0';
   expect(std::string("trunc_param hessian: ") + err,
-         stanli_hessian(tp, tq, &tlp, tgrad.data(), thess.data(), err,
-                        sizeof err) == 0);
+         call_hessian(tp, tq, &tlp, tgrad.data(), thess.data(), err,
+                      sizeof err) == 0);
   const double h = 1e-4;
   for (int j = 0; j < 2; ++j) {
     double up[2] = {tq[0], tq[1]}, dn[2] = {tq[0], tq[1]};
     up[j] += h;
     dn[j] -= h;
     double l = 0, gu[2], gd[2];
-    expect(
-        "central difference points evaluate",
-        stanli_grad(tp, up, &l, gu) == 0 && stanli_grad(tp, dn, &l, gd) == 0);
+    expect("central difference points evaluate",
+           call_grad(tp, up, &l, gu) == 0 && call_grad(tp, dn, &l, gd) == 0);
     for (int i = 0; i < 2; ++i)
       expect_near("hessian matches central differences of stanli_grad",
                   thess[(size_t)(i * 2 + j)], (gu[i] - gd[i]) / (2 * h), 1e-6);
@@ -1224,10 +1421,10 @@ void test_hessian(stanli_model* gauss) {
   const double bad[2] = {0.0, -800.0};
   err[0] = '\0';
   const int rc =
-      stanli_hessian(tp, bad, &tlp, nullptr, thess.data(), err, sizeof err);
+      call_hessian(tp, bad, &tlp, nullptr, thess.data(), err, sizeof err);
   expect("hessian reports a rejected evaluation", rc != 0 && err[0] != '\0');
   expect("the model still evaluates after a rejection",
-         stanli_grad(tp, tq, &tlp, tgrad.data()) == 0);
+         call_grad(tp, tq, &tlp, tgrad.data()) == 0);
   stanli_model_free(tp);
 }
 
@@ -1242,7 +1439,7 @@ void test_optimize_rejected_mode() {
   o.seed = 5;
   o.jacobian = 1;
   double q = 0, value[2] = {0, 0}, lp = 0;
-  const int rc = stanli_optimize(m, &o, &q, value, &lp, err, sizeof err);
+  const int rc = call_optimize(m, &o, &q, value, &lp, err, sizeof err);
   expect("optimize reports a mode row that write_array rejects", rc != 0);
   expect("optimize names the rejection",
          std::strstr(err, "negative") != nullptr);
@@ -1264,22 +1461,22 @@ void test_algorithms_on_a_new_thread(stanli_model* m) {
     stanli_optimize_opts o;
     stanli_optimize_opts_init(&o);
     double mode_lp = 0;
-    return stanli_optimize(m, &o, q.data(), values.data(), &mode_lp, err, 4096);
+    return call_optimize(m, &o, q.data(), values.data(), &mode_lp, err, 4096);
   });
   expect("optimize on a new thread " + optimize, optimize.empty());
   const std::string inits = on_new_thread([&](char* err) {
     std::vector<double> starts(3 * 2);
-    return stanli_pathfinder_inits(m, 1, 1, 2, 1000, 25, 5, 2.0, starts.data(),
-                                   nullptr, nullptr, err, 4096);
+    return call_pathfinder_inits(m, 1, 1, 2, 1000, 25, 5, 2.0, starts.data(),
+                                 nullptr, nullptr, err, 4096);
   });
   expect("pathfinder_inits on a new thread " + inits, inits.empty());
   const std::string laplace = on_new_thread([&](char* err) {
     stanli_laplace_opts o;
     stanli_laplace_opts_init(&o);
     o.draws = 400;
-    return stanli_laplace_sample(m, &o, q.data(), values.data(), lp.data(),
-                                 lq.data(), nullptr, nullptr, nullptr, nullptr,
-                                 nullptr, err, 4096);
+    return call_laplace_sample(m, &o, q.data(), values.data(), lp.data(),
+                               lq.data(), nullptr, nullptr, nullptr, nullptr,
+                               nullptr, err, 4096);
   });
   expect("laplace on a new thread " + laplace, laplace.empty());
   const std::string pathfinder = on_new_thread([&](char* err) {
@@ -1287,9 +1484,9 @@ void test_algorithms_on_a_new_thread(stanli_model* m) {
     stanli_pathfinder_opts_init(&o);
     o.num_draws = 400;
     int64_t rows = 0;
-    return stanli_pathfinder(m, &o, values.data(), lp.data(), lq.data(),
-                             path.data(), &rows, nullptr, nullptr, nullptr,
-                             nullptr, nullptr, err, 4096);
+    return call_pathfinder(m, &o, values.data(), lp.data(), lq.data(),
+                           path.data(), &rows, nullptr, nullptr, nullptr,
+                           nullptr, nullptr, err, 4096);
   });
   expect("pathfinder on a new thread " + pathfinder, pathfinder.empty());
   const std::string advi = on_new_thread([&](char* err) {
@@ -1297,9 +1494,9 @@ void test_algorithms_on_a_new_thread(stanli_model* m) {
     stanli_variational_opts_init(&o);
     o.output_samples = 400;
     std::vector<double> mean((size_t)kWidth);
-    return stanli_variational(m, &o, mean.data(), values.data(), lp.data(),
-                              lq.data(), nullptr, nullptr, nullptr, nullptr,
-                              nullptr, err, 4096);
+    return call_variational(m, &o, mean.data(), values.data(), lp.data(),
+                            lq.data(), nullptr, nullptr, nullptr, nullptr,
+                            nullptr, err, 4096);
   });
   expect("variational on a new thread " + advi, advi.empty());
   const std::string fixed = on_new_thread([&](char* err) {
@@ -1307,8 +1504,8 @@ void test_algorithms_on_a_new_thread(stanli_model* m) {
     stanli_fixed_param_opts_init(&o);
     o.chains = 1;
     o.samples = 400;
-    return stanli_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr,
-                              nullptr, nullptr, nullptr, err, 4096);
+    return call_fixed_param(m, &o, values.data(), nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, err, 4096);
   });
   expect("fixed_param on a new thread " + fixed, fixed.empty());
 }
@@ -1324,12 +1521,18 @@ void test_fatal_errors_end_algorithms() {
       "  mu ~ normal(-3, 1);\n  target += sum(v);\n}\n",
       "parameters { real mu; }\n"
       "model {\n  if (mu < -0.5) fatal_error(\"mu is below -0.5\");\n"
+      "  mu ~ normal(-3, 1);\n}\n",
+      "parameters { real mu; }\n"
+      "model {\n  array[2] real a = {0.0, 0.0};\n"
+      "  if (mu < -0.5) target += a[5];\n"
       "  mu ~ normal(-3, 1);\n}\n"};
-  const char* names[] = {"v was not assigned", "mu is below -0.5"};
-  for (int k = 0; k < 2; ++k) {
+  const char* names[] = {"v was not assigned", "mu is below -0.5", "index"};
+  for (int k = 0; k < 3; ++k) {
     stanli_model* m = from_stan(sources[k]);
     if (m == nullptr) return;
-    const std::string what = k == 0 ? "unassigned local" : "fatal_error";
+    const std::string what = k == 0   ? "unassigned local"
+                             : k == 1 ? "fatal_error"
+                                      : "out_of_range";
     const auto names_it = [&](const char* err) {
       return std::strstr(err, names[k]) != nullptr;
     };
@@ -1343,14 +1546,14 @@ void test_fatal_errors_end_algorithms() {
     so.samples = 200;
     so.inits = &start;
     std::vector<double> draws(200);
-    const int failed = stanli_sample_multi_metric(
+    const int failed = call_sample_multi_metric(
         m, &so, nullptr, 0, draws.data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect(what + ": NUTS stops with the message: " + err,
            failed != 0 && names_it(err));
 
     err[0] = '\0';
-    const int walnuts = stanli_sample_walnuts_stats_init(
+    const int walnuts = call_sample_walnuts_stats_init(
         m, 1, 1, 200, 200, 0, 2, &start, draws.data(), nullptr, nullptr,
         nullptr, err, sizeof err);
     expect(what + ": WALNUTS stops with the message: " + err,
@@ -1363,7 +1566,7 @@ void test_fatal_errors_end_algorithms() {
     double q = 0, lp = 0;
     std::vector<double> row((size_t)stanli_n_output_columns(m));
     const int optimized =
-        stanli_optimize(m, &oo, &q, row.data(), &lp, err, sizeof err);
+        call_optimize(m, &oo, &q, row.data(), &lp, err, sizeof err);
     expect(what + ": optimize stops with the message: " + err,
            optimized != 0 && names_it(err));
 
@@ -1374,7 +1577,7 @@ void test_fatal_errors_end_algorithms() {
     std::vector<double> rows((size_t)stanli_pathfinder_max_draws(&po) *
                              (size_t)stanli_n_output_columns(m));
     int64_t n_draws = 0;
-    const int pathfinder = stanli_pathfinder(
+    const int pathfinder = call_pathfinder(
         m, &po, rows.data(), nullptr, nullptr, nullptr, &n_draws, nullptr,
         nullptr, nullptr, nullptr, nullptr, err, sizeof err);
     expect(what + ": Pathfinder stops with the message: " + err,
@@ -1387,7 +1590,7 @@ void test_fatal_errors_end_algorithms() {
     vo.output_samples = 10;
     std::vector<double> mean((size_t)stanli_n_output_columns(m));
     std::vector<double> vrows(10 * mean.size());
-    const int advi = stanli_variational(
+    const int advi = call_variational(
         m, &vo, mean.data(), vrows.data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, err, sizeof err);
     expect(what + ": ADVI stops with the message: " + err,
@@ -1399,7 +1602,7 @@ void test_fatal_errors_end_algorithms() {
     lo.draws = 10;
     const double mode = -3.0;
     std::vector<double> lrows(10 * mean.size());
-    const int laplace = stanli_laplace_sample(
+    const int laplace = call_laplace_sample(
         m, &lo, &mode, lrows.data(), nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, err, sizeof err);
     expect(what + ": Laplace stops with the message: " + err,
@@ -1425,11 +1628,10 @@ void test_fatal_errors_end_algorithms() {
     so.samples = 200;
     runs[k].assign(200, 0.0);
     char err[4096]{};
-    expect(
-        std::string("a model that keeps v assigned samples: ") + err,
-        stanli_sample_multi_metric(m, &so, nullptr, 0, runs[k].data(), nullptr,
-                                   nullptr, nullptr, nullptr, nullptr, nullptr,
-                                   nullptr, nullptr, err, sizeof err) == 0);
+    expect(std::string("a model that keeps v assigned samples: ") + err,
+           call_sample_multi_metric(m, &so, nullptr, 0, runs[k].data(), nullptr,
+                                    nullptr, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, err, sizeof err) == 0);
     stanli_model_free(m);
   }
   expect("a model that keeps v assigned has the same draws",
@@ -1455,8 +1657,8 @@ OptimizeOut optimize_with(stanli_model* m, int jacobian) {
   o.seed = 3;
   o.jacobian = jacobian;
   char err[4096]{};
-  out.rc = stanli_optimize(m, &o, out.q.data(), out.values.data(), &out.lp, err,
-                           sizeof err);
+  out.rc = call_optimize(m, &o, out.q.data(), out.values.data(), &out.lp, err,
+                         sizeof err);
   out.err = err;
   return out;
 }
@@ -1480,7 +1682,7 @@ void test_optimize_without_jacobian() {
       double lp = 0;
       std::vector<double> grad(mle.q.size());
       expect("jac_lower lp at the mle",
-             stanli_grad(m, mle.q.data(), &lp, grad.data()) == 0);
+             call_grad(m, mle.q.data(), &lp, grad.data()) == 0);
       expect_near(
           "jac_lower log Jacobian at the mle", lp - mle.lp,
           std::log(mle.values[0]) + std::log(mle.values[2] - mle.values[1]),
@@ -1505,7 +1707,7 @@ void test_optimize_without_jacobian() {
       const int64_t width = stanli_n_output_columns(m);
       std::vector<double> values((size_t)(o.draws * width));
       char err[4096]{};
-      const int rc = stanli_laplace_sample(
+      const int rc = call_laplace_sample(
           m, &o, mode.q.data(), values.data(), nullptr, nullptr, nullptr,
           nullptr, nullptr, nullptr, nullptr, err, sizeof err);
       expect(std::string("jac_lower laplace runs: ") + err, rc == 0);
@@ -1530,9 +1732,9 @@ void test_optimize_without_jacobian() {
       if (inner == nullptr) continue;
       const std::string which = inner == m ? "compiled" : "fresh";
       char err[4096]{};
-      stanli_model* w = stanli_model_whiten(inner, q_hat.data(), 3, perm.data(),
-                                            col_ptr.data(), row_idx.data(),
-                                            values.data(), 3, err, sizeof err);
+      stanli_model* w =
+          call_model_whiten(inner, q_hat.data(), 3, perm.data(), col_ptr.data(),
+                            row_idx.data(), values.data(), 3, err, sizeof err);
       expect("jac_lower (" + which + ") whitens: " + err, w != nullptr);
       if (w == nullptr) continue;
       const OptimizeOut mle = optimize_with(w, 0);
@@ -1637,9 +1839,9 @@ int main() {
     std::vector<double> draws(200 * 3);
     char err[4096]{};
     expect("the model still samples afterwards",
-           stanli_sample_stream_stats_init(m, 1, 200, 200, 0.8, nullptr,
-                                           draws.data(), nullptr, nullptr,
-                                           nullptr, err, sizeof err) == 0);
+           call_sample_stream_stats_init(m, 1, 200, 200, 0.8, nullptr,
+                                         draws.data(), nullptr, nullptr,
+                                         nullptr, err, sizeof err) == 0);
     stanli_model_free(m);
   }
   test_noparam();

@@ -3,6 +3,7 @@
 #include "stanlir_passes_internal.hpp"
 
 #include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
 
@@ -2029,23 +2030,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
           s0};
       continue;
     }
-    bool kernel = false;
-    bool kernel_binary = false;
-    if (op.kind == OpKind::CallKernel) {
-      const KernelSite& s = m.sites[op.aux];
-      if ((KernelCall)op.sub != KernelCall::Forward || s.udata || s.stateful ||
-          s.may_throw || !s.idata.empty())
-        continue;
-      if (op.n_in == 2 && s.variant == 0 &&
-          (s.opcode == OP_ADD || s.opcode == OP_SUB || s.opcode == OP_MUL)) {
-        kernel = true;
-        kernel_binary = true;
-      } else if (op.n_in == 1 && is_hoistable_unary_kernel(s, L)) {
-        kernel = true;
-      } else {
-        continue;
-      }
-    } else if (op.kind == OpKind::Binary) {
+    if (op.kind == OpKind::Binary) {
       const BinaryOp b = (BinaryOp)op.sub;
       if (b >= BinaryOp::IAdd && b <= BinaryOp::TripCount) continue;
     } else if (op.kind == OpKind::Unary) {
@@ -2059,8 +2044,8 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
         calls_checked_math(op) &&
         !(op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::InvLogit);
     if (op_is_pinned(op) || checked) continue;
-    const bool scalars_ok = kernel_binary || op.kind == OpKind::Binary ||
-                            op.kind == OpKind::Ternary;
+    const bool scalars_ok =
+        op.kind == OpKind::Binary || op.kind == OpKind::Ternary;
     const Slice* first = nullptr;
     bool ok = true;
     for (int k = 0; ok && k < op.n_in; ++k) {
@@ -2096,7 +2081,11 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
             ok = false;
             break;
           }
-          const bool pairwise = kernel_binary;
+          const bool pairwise = op.kind == OpKind::Binary && op.law == 0 &&
+                                L > kPairwiseBlock &&
+                                ((BinaryOp)op.sub == BinaryOp::Add ||
+                                 (BinaryOp)op.sub == BinaryOp::Sub ||
+                                 (BinaryOp)op.sub == BinaryOp::Mul);
           const int32_t spread_flags =
               (as.grouped ? 1 : 0) | (pairwise ? 2 : 0);
           const int64_t base_len = len(m, as.base);
@@ -2127,12 +2116,6 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       else
         lens.push_back(1);
     }
-    KernelSite ns;
-    if (kernel) {
-      const KernelSite& old_s = m.sites[op.aux];
-      if (!rebind(old_s, old_s.opcode, old_s.variant, lens, total_len, &ns))
-        continue;
-    }
     // Phase 2: commit — guaranteed to succeed.
     vector<ValueId> scalar((size_t)op.n_in);
     for (int k = 0; k < op.n_in; ++k) {
@@ -2161,24 +2144,13 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     }
     Type ht = Type::vec((int32_t)(T * L));
     ht.flags = (uint8_t)(m.type(y).flags & kStaticVar);
-    if (kernel) {
-      const ValueId h = add_value(m, ht);
-      m.sites.push_back(std::move(ns));
-      before.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {h},
-                              (uint32_t)m.sites.size() - 1, op.law, op.flags));
-      const ValueId start = get_trip_start(L, *first);
-      replace[oi.v] =
-          add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true, {}, 0, 0};
-    } else {
-      const ValueId h = add_value(m, ht);
-      before.push_back(
-          add_op(m, op.kind, op.sub, ins, {h}, op.aux, op.law, op.flags));
-      const ValueId start = get_trip_start(L, *first);
-      replace[oi.v] =
-          add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
-      slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true, {}, 0, 0};
-    }
+    const ValueId h = add_value(m, ht);
+    before.push_back(
+        add_op(m, op.kind, op.sub, ins, {h}, op.aux, op.law, op.flags));
+    const ValueId start = get_trip_start(L, *first);
+    replace[oi.v] =
+        add_op(m, OpKind::Gather, 0, {h, start}, {y}, 0, kGatherRun);
+    slices[y.v] = Slice{h, 0, start, true, /*hoisted=*/true, {}, 0, 0};
     ++n;
   }
   if (!n) return 0;
@@ -3469,12 +3441,43 @@ class LoopDataHoistAndSpec {
 
   void walk(RegionId r, Scope& sc) {
     if (sc.T <= 0 || *eval_count_ >= budget_->max_eval_ops) return;
+    bool can_drop_top_check = (r == m_.functions[fn_].body && sc.loops.empty());
     for (OpId oi : m_.region(r).ops) {
       if (*eval_count_ >= budget_->max_eval_ops) return;
       const Op op = m_.op(oi);
       if (op.kind == OpKind::Yield || op.kind == OpKind::Const ||
           op.kind == OpKind::Arg)
         continue;
+      if (can_drop_top_check && op.kind == OpKind::If && op.n_out == 0 &&
+          !(op.law & kIfPushBit) && !(op.flags & kKeepUnread) &&
+          data_check_only_subtree(m_, op)) {
+        const vector<ValueId> reads = all_reads(m_, op);
+        bool all_known_uniform = true;
+        vector<const ValEntry*> rvals;
+        rvals.reserve(reads.size());
+        for (ValueId rv : reads) {
+          const ValEntry* ve = lookup(rv, sc);
+          if (!ve || !ve->uniform || stage_.of(rv).kind == Stage::Gradient) {
+            all_known_uniform = false;
+            break;
+          }
+          rvals.push_back(ve);
+        }
+        if (all_known_uniform) {
+          for (size_t k = 0; k < reads.size(); ++k)
+            ev_->set(reads[k], rvals[k]->data.data());
+          int64_t budget = std::min<int64_t>(
+              std::max<int64_t>(0, budget_->max_eval_ops - *eval_count_),
+              65536);
+          if (ev_->run_counted(oi, &budget)) {
+            dead_checks_.push_back(oi);
+            continue;
+          }
+          // Keep throwing (or over-budget) check intact and stop dropping
+          // subsequent top-level checks past it.
+          can_drop_top_check = false;
+        }
+      }
       walk_op(oi, op, r, sc);
     }
   }

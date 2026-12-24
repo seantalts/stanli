@@ -568,10 +568,8 @@ def record(models, ctx, args):
     work.mkdir(parents=True, exist_ok=True)
     driver = REPO / "tools" / "ref_driver.cpp"
     driver_sha = cmdstan_ref.driver_digest(driver)[:16]
-    driver_o = work / f"ref_driver-{driver_sha}.o"
-    if not driver_o.exists():
-        must([*compile_flags, "-c", driver, "-o", str(driver_o) + ".part"])
-        os.replace(str(driver_o) + ".part", driver_o)
+    driver_o = cmdstan_ref.compile_driver_object(
+        driver, compile_flags, work, name="ref_driver", run=must)
 
     def model_object(path, source):
         sha = sha256(source.read_bytes())
@@ -623,10 +621,10 @@ def record(models, ctx, args):
             raise RuntimeError(f"{path}: CmdStan build failed: {status}")
         exe = work / "bin" / f"{obj.name[:24]}-{driver_sha}"
         if not exe.exists():
-            exe.parent.mkdir(exist_ok=True)
-            must(["clang++", obj / "model.o", driver_o, *link_tail,
-                  "-o", str(exe) + ".part"])
-            os.replace(str(exe) + ".part", exe)
+            cmdstan_ref.link_prebuilt_exe(
+                obj / "model.o", driver_o, link_tail, exe,
+                run=lambda cmd: subprocess.CompletedProcess(
+                    cmd, 0 if must(cmd) is None else 0))
         with tempfile.TemporaryDirectory(prefix="stanc3_good_ref_") as tmp:
             data_file = pathlib.Path(tmp) / "data.json"
             data_file.write_bytes(blob)
@@ -675,8 +673,16 @@ def record(models, ctx, args):
     done = 0
     known = set(corpus_models())
     models_out = {p: e for p, e in ctx["refs"]["models"].items() if p in known}
-    same_driver = (ctx["refs"].get("toolchain", {}).get("ref_driver_sha256")
-                   == cmdstan_ref.driver_digest(driver))
+    prev_tc = ctx["refs"].get("toolchain", {})
+    cur_commits = {
+        key + "_commit": toolchain.git_head(args.cmdstan / sub)
+        for key, sub in (("cmdstan", ""), ("stan", "stan"),
+                         ("math", "stan/lib/stan_math"))
+    }
+    same_driver = (
+        prev_tc.get("ref_driver_sha256") == cmdstan_ref.driver_digest(driver)
+        and all(prev_tc.get(k) == v for k, v in cur_commits.items())
+    )
     check_record_scope(same_driver, args, ctx["refs"]["models"])
     if same_driver and not args.all:
         models = [m for m in models if stale(m, ctx)]

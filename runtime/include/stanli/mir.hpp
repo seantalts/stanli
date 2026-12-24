@@ -688,7 +688,7 @@ struct FunDef {
 // @grad. A call of one with propto (`~`, `_lupdf`, `_lupmf`) runs its body
 // without the top-level additive terms of its result that read no autodiff
 // argument, as Stan's own densities drop them; its checks still run
-// (user_density_propto_terms in Lowerer::user_call).
+// (prune_additive_terms in Lowerer::user_call).
 inline bool propto_user_density(const FunDef& f) {
   const auto ends_with = [&](std::string_view suffix) {
     return f.name.size() >= suffix.size() &&

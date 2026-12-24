@@ -42,6 +42,7 @@ import math
 import pathlib
 import platform
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -205,13 +206,27 @@ def build_ref(cs, work, model, stan, cxx="clang++"):
     return exe, None
 
 
+def _check_driver_crash(label, proc, status, point):
+    if status.torn:
+        raise RuntimeError(f"{label} wrote torn status output at point {point}")
+    if status.compile and status.compile.get("ok") is False:
+        return
+    if point not in status.points and getattr(proc, "returncode", 0) != 0:
+        raise RuntimeError(
+            f"{label} exited with code {proc.returncode} at point {point} "
+            "without writing a point status record"
+        )
+
+
 def evaluate(exe, check_bin, stan, dj, point, timeout=600):
     """Both engines at one point. (ref lp_grad, ref wa, got lp_grad, got wa)."""
-    _, ref_status = check_status.run_check(
+    ref_proc, ref_status = check_status.run_check(
         [str(exe), str(dj), "--point", str(point)], timeout=timeout)
-    _, got_status = check_status.run_check(
+    _check_driver_crash("CmdStan reference", ref_proc, ref_status, point)
+    got_proc, got_status = check_status.run_check(
         [str(check_bin), str(stan), str(dj), "--point", str(point),
          "--wa-values"], timeout=timeout, cwd=REPO)
+    _check_driver_crash("stanli_check", got_proc, got_status, point)
     return (ref_status.point_lp_grad(point), ref_status.point_wa(point),
             got_status.point_lp_grad(point), got_status.point_wa(point))
 
@@ -231,7 +246,7 @@ def compare(ref, got):
         # One side nonfinite where the other is not. There is no gate
         # above infinity, so the point is recorded with no deviation at
         # all and verify_refs holds it to the clean threshold, where it
-        # fails until it is fixed or written into QUARANTINED by hand.
+        # fails until it is fixed.
         finite_ulp = worst_ulp if math.isfinite(worst_ulp) else None
         return ("MISMATCH", None, finite_ulp, len(rv))
     return ("VERIFIED" if worst < 1e-10 else "MISMATCH", worst, worst_ulp,
@@ -507,14 +522,18 @@ def main():
         ap.error("unknown corpus models: " + " ".join(missing))
 
     n_pass = 0
+    incomplete = []
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
         futs = [pool.submit(one, m, cs, pdb, work, cases, check_bin, args.cxx)
                 for m in models]
         for fut in concurrent.futures.as_completed(futs):
             model, entry, result, lines = fut.result()
             if entry is None:
+                incomplete.append(model)
                 print(lines[0])
                 continue
+            if len(entry["points"]) < len(POINTS):
+                incomplete.append(model)
             statuses = {p.get("status") for p in entry["points"].values()}
             print(f"{model}: " + " ".join(sorted(s for s in statuses if s)))
             print("\n".join(lines))
@@ -527,6 +546,10 @@ def main():
                 if args.output.resolve() == REFS_PATH.resolve():
                     write_results({model: result})
 
+    if incomplete:
+        print(f"\n{n_pass}/{len(models)} models verified against CmdStan; "
+              f"incomplete recordings: {', '.join(incomplete)}")
+        sys.exit(1)
     print(f"\n{n_pass}/{len(models)} models verified against CmdStan at "
           f"their primary point, all {len(POINTS)} points recorded")
 

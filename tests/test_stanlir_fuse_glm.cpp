@@ -14,6 +14,7 @@
 // largest gradient entry. Rejections must carry the same message as the
 // unfused op.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "expect.hpp"
 
 #include <stanli/block_math_prim.hpp>
@@ -1008,6 +1009,9 @@ struct IrCase {
   bool bad_y = false;     // a negative count
   bool inf_beta = false;  // beta[1] = inf
   bool vector_form = false;
+  // rep_vector(0.0, N) + Intercept written as a broadcast Binary Add of two
+  // scalars producing length N (canonical High-IR form from brms models).
+  bool scalar_const_base = false;
   // alpha from a loop that stores base[n] + terms into a new vector, which
   // the loop vectorizer can lift.
   bool lane_loop = false;
@@ -1077,8 +1081,15 @@ GlmFn build_glm_fn(const IrCase& c) {
                 c.aux_vec ? Type::vec((int32_t)N) : Type::scalar(), true,
                 values(c.aux_vec ? N : 1, 0.8, 2.5));
 
-  const ValueId base = b.binary(
-      BinaryOp::Add, b.constant_vec(std::vector<double>((size_t)N, 0.0)), ic);
+  Type bcast_type = Type::vec((int32_t)N);
+  bcast_type.elem = ir::Elem::F64;
+  bcast_type.flags = ir::kStaticVar;
+  const ValueId base =
+      c.scalar_const_base
+          ? b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Add,
+                    {b.constant(0.0), ic}, bcast_type)
+          : b.binary(BinaryOp::Add,
+                     b.constant_vec(std::vector<double>((size_t)N, 0.0)), ic);
   ValueId alpha = base;
   if (c.gathers >= 1 && c.vector_form) {
     std::vector<int32_t> J[2] = {std::vector<int32_t>((size_t)N),
@@ -1346,7 +1357,8 @@ void check_vectorize_then_fuse() {
       ir::pass_vectorize_for_interp(f.m, f.fn, &st);
       expect_true(c.name + ": loop vectorized", st.loops_vectorized == 1);
       expect_true(c.name + ": no loop", count_kind(f, OpKind::For) == 0);
-      expect_true(c.name + ": add kernels", count_sites(f, OP_ADD) > 0);
+      expect_true(c.name + ": canonical binary adds",
+                  count_sites(f, OP_ADD) == 0);
       expect_true(c.name + ": one site",
                   pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
       int n_gathers = -1;
@@ -1411,6 +1423,35 @@ void check_stanlir_pass() {
       c.name = "stanlir " + f + " negative outcome";
       check_ir(c, 1);
     }
+  }
+  // Canonical High-IR broadcast Add of a constant scalar and scalar Intercept
+  // (brms rep_vector(0.0, N) + Intercept) must peel Intercept into kRoleA and
+  // mark the materialized Const[N] base as data.
+  for (GlmFamily fam : {GlmFamily::NormalId, GlmFamily::PoissonLog}) {
+    IrCase c;
+    c.fam = fam;
+    c.gathers = 1;
+    c.vector_form = true;
+    c.scalar_const_base = true;
+    c.name = std::string("stanlir ") + glm_family_name(fam) +
+             " broadcast scalar-const base";
+    const GlmFn plain = build_glm_fn(c);
+    const IrRun ref = run_ir(program_of(plain), plain.x, false);
+    GlmFn f = plain;
+    expect_true(c.name + ": one site",
+                pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
+    bool peeled_a = false, base_data = false;
+    for (const ir::KernelSite& s : f.m.sites) {
+      if (s.opcode == OP_FUSED_GLM_GATHER) {
+        const FusedGlmLayout lay =
+            fused_glm_layout(s.idata.data(), (int64_t)s.idata.size());
+        peeled_a = lay.role[kRoleA].len == 1 && lay.role[kRoleA].present();
+        base_data = (lay.flags & kFusedGlmBaseData) != 0;
+      }
+    }
+    expect_true(c.name + ": peels Intercept into kRoleA", peeled_a);
+    expect_true(c.name + ": marks base as data", base_data);
+    expect_close(c.name, run_ir(program_of(f), f.x, false), ref, (double)c.N);
   }
   // The vector form of alpha that lowering gives a lifted loop: the
   // gathers fuse, and the kernel form also takes the Intercept as `a`.
@@ -1491,12 +1532,7 @@ int count_opcode(const ir::Module& m, uint16_t opcode) {
   return n;
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 void check_rating_scale_models() {
   for (const char* name :

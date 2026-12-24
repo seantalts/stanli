@@ -149,9 +149,8 @@ stanfit_empty_unbuilt <- function(object) {
 #'   Its placeholder `stanfit` class can otherwise conflict with RStan's class.
 #'   Native [as_cstanfit()] does not need this load order.
 #'
-#'   Density calls support `adjust_transform = TRUE` (the default).
-#'   `adjust_transform = FALSE` is rejected because the
-#'   graph includes the parameter-transform Jacobian. Native RStan resampling
+#'   Density calls support both `adjust_transform = TRUE` (the default) and
+#'   `adjust_transform = FALSE`. Native RStan resampling
 #'   and operations requiring its C++ model instance remain unsupported.
 #'   `constrain_pars` includes transformed parameters and generated quantities;
 #'   RNG-based quantities advance the retained model's RNG stream.
@@ -320,7 +319,8 @@ as_stanfit.stanli_stanfit <- function(x, model, ..., plain = FALSE) {
   if (missing(model)) return(if (plain) stanfit_plain(x) else x)
   columns <- x@.MISC$stanli_columns
   # a fit converted before the columns were recorded
-  if (is.null(columns)) columns <- x@sim$fnames_oi[x@sim$fnames_oi != "lp__"]
+  if (is.null(columns))
+    columns <- x@sim$fnames_oi[!(x@sim$fnames_oi %in% c("lp__", "lp_approx__"))]
   stanfit_check_model(model, columns, x@.MISC$stanli_n_unconstrained)
   # Clone the environment: attaching a model must not change other copies of
   # the saved fit that still share its original .MISC environment.
@@ -340,7 +340,7 @@ as_stanfit.stanfit <- function(x, model, ..., plain = FALSE) {
   if (!requireNamespace("rstan", quietly = TRUE))
     stop("as_stanfit() needs rstan.", call. = FALSE)
   register_stanfit_class()
-  columns <- x@sim$fnames_oi[x@sim$fnames_oi != "lp__"]
+  columns <- x@sim$fnames_oi[!(x@sim$fnames_oi %in% c("lp__", "lp_approx__"))]
   code <- as.character(x@stanmodel@model_code)
   if (length(code) == 1L && nzchar(code)) {
     if (!inherits(model, "stanli_model") ||

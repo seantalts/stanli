@@ -30,8 +30,8 @@ contains 24,291 Stan Math signatures and 31 language-construct cases (24,322
 items total). Every applicable item is verified against CmdStan: **19,035
 verified**, **0 `unexpected_unsupported`**, **0 `mismatch`**, **0 `crashed`**,
 and **0 `harness_error`** (with 3,665 `inapplicable`, 923 `generator_gap`, and
-699 `expected_unsupported`). A separate generated replay covers 7,407 builtin
-and 12,131 density signatures in 66,698 cases across 73 models, including mixed
+699 `expected_unsupported`). A separate generated replay covers 7,487 builtin
+and 12,155 density signatures in 66,891 cases across 74 models, including mixed
 data/parameter argument splits.
 
 | family | name metric | verified | unexpected unsupported | generator gaps | inapplicable |

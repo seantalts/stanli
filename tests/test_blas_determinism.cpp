@@ -86,15 +86,15 @@ std::string data(int n = 151) {
 
 int child() {
   char err[4096] = {};
-  stanli_model* m = stanli_model_new_from_stan_with_opts(
-      kModel, data().c_str(), nullptr, err, sizeof err);
+  stanli_model* m = stanli_model_new_from_stan(kModel, nullptr, data().c_str(),
+                                               nullptr, err, sizeof err);
   if (m == nullptr) {
     std::printf("compile failed: %s\n", err);
     return 1;
   }
   const double q[3] = {0.1, 0.2, 0.3};
   double lp = 0, g[3] = {};
-  if (stanli_grad(m, q, &lp, g) != 0) {
+  if (stanli_grad(m, q, 1, &lp, g, nullptr, 0) != 0) {
     std::printf("gradient failed\n");
     return 1;
   }
@@ -108,8 +108,8 @@ stanli_model* model(int n, bool parallel_blas) {
   stanli_model_opts_init(&opts);
   opts.parallel_blas = parallel_blas ? 1 : 0;
   char err[4096] = {};
-  stanli_model* m = stanli_model_new_from_stan_with_opts(
-      kModel, data(n).c_str(), &opts, err, sizeof err);
+  stanli_model* m = stanli_model_new_from_stan(kModel, nullptr, data(n).c_str(),
+                                               &opts, err, sizeof err);
   if (m == nullptr) std::printf("compile failed: %s\n", err);
   return m;
 }
@@ -138,7 +138,7 @@ struct Gradient {
 Gradient gradient_values(stanli_model* m) {
   const double q[3] = {0.1, 0.2, 0.3};
   Gradient r;
-  r.ok = stanli_grad(m, q, &r.lp, r.g) == 0;
+  r.ok = stanli_grad(m, q, 1, &r.lp, r.g, nullptr, 0) == 0;
   return r;
 }
 

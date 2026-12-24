@@ -112,6 +112,422 @@ int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
   return n;
 }
 
+// --- demand-driven x86-64 scratch masks
+// ----------------------------------------------------------------------
+
+// Appends any unmasked scratch registers of `ri_base` to `ri.order[cls]`.
+// Bit k of `mask[cls]` keeps `ri_base.scratch[cls][k]` withheld.
+RegInfo x64_reg_info_for_mask(const RegInfo& ri_base, const uint8_t mask[2]) {
+  RegInfo ri = ri_base;
+  for (int cls = 0; cls < 2; ++cls) {
+    for (int k = 0; k < 3; ++k) {
+      if ((mask[cls] >> k) & 1u) continue;
+      const int8_t r = ri_base.scratch[cls][k];
+      bool present = false;
+      for (int i = 0; i < ri.norder[cls]; ++i)
+        if (ri.order[cls][i] == r) present = true;
+      if (!present && ri.norder[cls] < 32) ri.order[cls][ri.norder[cls]++] = r;
+    }
+  }
+  return ri;
+}
+
+// Computes the 3-bit scratch masks required unconditionally by emit_x64.cpp
+// instructions regardless of register allocation.
+void x64_emit_scratch_mask(const Function& fn, const Target& t,
+                           const RegInfo& ri_base, uint8_t mask[2]) {
+  mask[0] = 0;
+  mask[1] = 0;
+  for (uint32_t b : rpo(fn)) {
+    const auto& bi = fn.blocks[b].insts;
+    for (size_t i = 0; i < bi.size(); ++i) {
+      const uint32_t id = bi[i];
+      const Inst& in = fn.insts[id];
+      const Type ty = in.type;
+      const bool is_int = ty == Type::I32 || ty == Type::I64;
+      switch (in.op) {
+        case Op::Div:
+          if (is_int)
+            mask[0] |= 0b111;
+          else if (!t.vex)
+            mask[1] |= 0b100;
+          break;
+        case Op::Shl:
+        case Op::Lshr:
+        case Op::Ashr:
+          if (is_int && !imm_b(fn, in, ri_base)) mask[0] |= 0b010;
+          break;
+        case Op::Sub:
+          if (is_int) {
+            if (!imm_b(fn, in, ri_base)) mask[0] |= 0b001;
+          } else if (!t.vex) {
+            mask[1] |= 0b100;
+          }
+          break;
+        case Op::Cmp: {
+          const Type st = fn.insts[in.a].type;
+          const Cond c = (Cond)in.aux;
+          if (st == Type::F64) {
+            if (c == Cond::Eq || c == Cond::Ne) {
+              const bool fused =
+                  i + 1 < bi.size() &&
+                  can_fuse_cmp(fn, fn.insts[bi[i + 1]], id, ri_base);
+              if (!fused) mask[0] |= 0b010;
+            }
+          } else if (is_vector(st) && !t.vex) {
+            if (c == Cond::Lt || c == Cond::Le || c == Cond::Gt ||
+                c == Cond::Ge)
+              mask[1] |= 0b100;
+          }
+          break;
+        }
+        case Op::Round:
+          mask[1] |= 0b110;
+          break;
+        case Op::Vextract:
+          if (in.aux >= 2) mask[1] |= 0b010;
+          if (ty != Type::F64) mask[1] |= 0b100;
+          break;
+        case Op::Vinsert:
+          mask[1] |= 0b100;
+          if (t.avx512) mask[0] |= 0b001;
+          break;
+        case Op::Vhadd:
+          mask[1] |= 0b100;
+          if (t.lanes >= 4 || t.avx512) mask[1] |= 0b010;
+          break;
+        case Op::Vselect:
+          if (!t.vex) mask[1] |= 0b111;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
+// Dry-runs pmove() to record which scratch bits are needed for mem-to-mem
+// copies and cycle breaking.
+void pmove_scratch_mask(std::vector<Mv> mv, bool at_call, uint8_t mask[2]) {
+  size_t w = 0;
+  for (const Mv& m : mv)
+    if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
+  mv.resize(w);
+  for (const Mv& m : mv) {
+    if (m.d.kind != Loc::Reg && m.s.kind != Loc::Reg)
+      mask[m.cls] |= at_call ? 0b001 : 0b010;
+  }
+  while (!mv.empty()) {
+    bool progress = false;
+    for (size_t i = 0; i < mv.size();) {
+      bool blocked = false;
+      for (size_t j = 0; j < mv.size() && !blocked; ++j)
+        blocked = j != i && same(mv[j].s, mv[j].cls, mv[i].d, mv[i].cls);
+      if (blocked) {
+        ++i;
+        continue;
+      }
+      mv.erase(mv.begin() + (long)i);
+      progress = true;
+    }
+    if (progress) continue;
+    const Mv m = mv[0];
+    int cls = m.cls;
+    for (const Mv& o : mv)
+      if (same(o.s, o.cls, m.d, m.cls)) cls = o.cls;
+    mask[cls] |= 0b001;
+    const Loc t = Loc::r(100 + cls);
+    for (Mv& o : mv)
+      if (same(o.s, o.cls, m.d, m.cls)) o.s = t;
+  }
+}
+
+// Computes exact scratch bits needed for an allocated function on x86-64
+// (reloads, spilled destinations, folded addresses, and parallel moves).
+void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
+                                 const RegInfo& ri, const Allocation& al,
+                                 uint8_t mask[2]) {
+  mask[0] = 0;
+  mask[1] = 0;
+  auto need_op = [&](uint32_t u, int cls, int k) {
+    if (u != kNone && al.loc[u].kind != Loc::Reg)
+      mask[cls] |= (uint8_t)(1u << k);
+  };
+  auto need_dst = [&](uint32_t id, int cls) {
+    if (al.loc[id].kind != Loc::Reg) mask[cls] |= 0b001;
+  };
+  auto fold_addr = [&](uint32_t v,
+                       bool allow_sp) -> std::pair<uint32_t, int64_t> {
+    int64_t disp = 0;
+    for (int n = 0; n < 64 && al.loc[v].kind == Loc::Imm; ++n) {
+      const Inst& in = fn.insts[v];
+      const Remat r = remat_inst(fn, in, ri);
+      if (r == Remat::Add && in.type == Type::I64) {
+        int64_t k = 0;
+        imm_b(fn, in, ri, &k);
+        disp += k;
+        v = in.a;
+      } else if (r == Remat::Alloca && allow_sp) {
+        return {kNone, disp + al.alloca_off[v]};
+      } else {
+        break;
+      }
+    }
+    return {v, disp};
+  };
+  auto need_addr = [&](const Inst& in) {
+    const bool idx = (in.aux2 & kMemIndexed) != 0;
+    const auto b = fold_addr(in.a, true);
+    const auto x =
+        idx ? fold_addr(in.b, false) : std::pair<uint32_t, int64_t>{kNone, 0};
+    const int64_t disp = (idx ? 0 : (int64_t)(int32_t)in.b) + b.second +
+                         x.second * ((int64_t)1 << in.aux);
+    if (disp >= INT32_MIN && disp <= INT32_MAX) {
+      if (b.first != kNone) need_op(b.first, 0, 0);
+      if (idx) need_op(x.first, 0, 1);
+    } else {
+      need_op(in.a, 0, 0);
+      if (idx) need_op(in.b, 0, 1);
+    }
+  };
+  auto need_cmp = [&](const Inst& ci) {
+    if (fn.insts[ci.a].type == Type::F64) {
+      need_op(ci.a, 1, 0);
+      need_op(ci.b, 1, 1);
+    } else {
+      need_op(ci.a, 0, 0);
+      if (!imm_b(fn, ci, ri)) need_op(ci.b, 0, 1);
+    }
+  };
+  auto bytes_of = [&](uint32_t v) { return value_bytes(fn.insts[v].type, ri); };
+  auto edge_moves = [&](const Function::Edge& e) {
+    std::vector<Mv> mv;
+    const BlockData& tb = fn.blocks[e.block];
+    for (uint32_t i = 0; i < e.n; ++i) {
+      const uint32_t p = tb.params[i];
+      mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
+                    bytes_of(p)});
+    }
+    return mv;
+  };
+
+  // Entry argument parallel move.
+  std::vector<ArgLoc> args;
+  {
+    abi_args(ri, fn.sig.args, args);
+    std::vector<Mv> mv;
+    const auto& ps = fn.blocks[0].params;
+    for (size_t i = 0; i < ps.size(); ++i) {
+      const int cls = reg_class(fn.sig.args[i]);
+      const Loc src =
+          args[i].in_reg ? Loc::r(args[i].reg) : Loc::fp(16 + args[i].off);
+      const int bytes =
+          args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
+      mv.push_back({al.loc[ps[i]], src, cls, bytes});
+    }
+    pmove_scratch_mask(mv, true, mask);
+  }
+
+  for (uint32_t b : al.order) {
+    for (uint32_t id : fn.blocks[b].insts) {
+      const Inst& in = fn.insts[id];
+      const Type ty = in.type;
+      if (al.fused[id]) continue;
+      if (al.loc[id].kind == Loc::Imm ||
+          (fn.is_const(id) && al.loc[id].kind == Loc::None))
+        continue;
+      if (ty != Type::Void && !is_terminator(in.op))
+        need_dst(id, reg_class(ty));
+      switch (in.op) {
+        case Op::Call: {
+          const Sig& sig = fn.sigs[in.c];
+          abi_args(ri, sig.args, args);
+          std::vector<Mv> mv;
+          const uint32_t* ca = fn.call_args(in);
+          for (uint32_t i = 0; i < in.b; ++i) {
+            const int cls = reg_class(sig.args[i]);
+            const Loc d =
+                args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
+            mv.push_back(
+                {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
+          }
+          pmove_scratch_mask(mv, true, mask);
+          break;
+        }
+        case Op::Br: {
+          Function::Edge e[2];
+          fn.succs(in, e);
+          pmove_scratch_mask(edge_moves(e[0]), false, mask);
+          break;
+        }
+        case Op::BrCond: {
+          if (al.fused[in.a])
+            need_cmp(fn.insts[in.a]);
+          else
+            need_op(in.a, 0, 0);
+          Function::Edge e[2];
+          fn.succs(in, e);
+          pmove_scratch_mask(edge_moves(e[0]), false, mask);
+          pmove_scratch_mask(edge_moves(e[1]), false, mask);
+          break;
+        }
+        case Op::TrapIf:
+          if (al.fused[in.a])
+            need_cmp(fn.insts[in.a]);
+          else
+            need_op(in.a, 0, 0);
+          break;
+        case Op::Ret:
+          break;
+        case Op::Div:
+          if (ty == Type::I32 || ty == Type::I64)
+            mask[0] |= 0b111;
+          else {
+            need_op(in.a, 1, 0);
+            need_op(in.b, 1, 1);
+            if (!t.vex) mask[1] |= 0b100;
+          }
+          break;
+        case Op::Shl:
+        case Op::Lshr:
+        case Op::Ashr:
+          if (ty == Type::I32 || ty == Type::I64) {
+            if (!imm_b(fn, in, ri)) mask[0] |= 0b010;
+          } else {
+            need_op(in.a, 1, 0);
+          }
+          break;
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+        case Op::And:
+        case Op::Or:
+        case Op::Xor:
+          if (ty == Type::I32 || ty == Type::I64) {
+            if ((in.op == Op::Add || in.op == Op::Sub) && imm_b(fn, in, ri)) {
+              // gload(d, in.a) covered by need_dst
+            } else {
+              need_op(in.b, 0, 1);
+              if (in.op == Op::Sub)
+                mask[0] |= 0b001;
+              else if (al.loc[id].kind == Loc::Reg &&
+                       al.loc[in.b].kind == Loc::Reg &&
+                       al.loc[id].reg == al.loc[in.b].reg)
+                need_op(in.a, 0, 0);
+            }
+          } else {
+            need_op(in.a, 1, 0);
+            need_op(in.b, 1, 1);
+            if (in.op == Op::Sub && !t.vex) mask[1] |= 0b100;
+          }
+          break;
+        case Op::Neg:
+          if (ty != Type::I32 && ty != Type::I64) need_op(in.a, 1, 0);
+          break;
+        case Op::Abs:
+        case Op::Sqrt:
+        case Op::Floor:
+        case Op::Ceil:
+        case Op::Trunc:
+        case Op::RoundEven:
+        case Op::Round:
+        case Op::F64ToI32:
+        case Op::F64ToI64:
+        case Op::Vmovemask:
+        case Op::Vany:
+        case Op::Vall:
+          need_op(in.a, 1, 0);
+          if (in.op == Op::Round) mask[1] |= 0b110;
+          break;
+        case Op::Fma:
+          need_op(in.a, 1, 0);
+          need_op(in.b, 1, 1);
+          need_op(in.c, 1, 2);
+          break;
+        case Op::Cmp: {
+          const Type st = fn.insts[in.a].type;
+          const Cond c = (Cond)in.aux;
+          if (st == Type::I32 || st == Type::I64) {
+            need_cmp(in);
+          } else if (st == Type::F64) {
+            need_op(in.a, 1, 0);
+            need_op(in.b, 1, 1);
+            if (c == Cond::Eq || c == Cond::Ne) mask[0] |= 0b010;
+          } else {
+            need_op(in.a, 1, 0);
+            need_op(in.b, 1, 1);
+            if (!t.vex && (c == Cond::Lt || c == Cond::Le || c == Cond::Gt ||
+                           c == Cond::Ge))
+              mask[1] |= 0b100;
+          }
+          break;
+        }
+        case Op::Select: {
+          if (al.fused[in.a])
+            need_cmp(fn.insts[in.a]);
+          else
+            need_op(in.a, 0, 0);
+          const int cls = (ty == Type::I32 || ty == Type::I64) ? 0 : 1;
+          need_op(in.b, cls, 1);
+          need_op(in.c, cls, 2);
+          break;
+        }
+        case Op::Vselect:
+          need_op(in.a, 1, 0);
+          need_op(in.b, 1, 1);
+          need_op(in.c, 1, 2);
+          if (!t.vex) mask[1] |= 0b111;
+          break;
+        case Op::Bitcast:
+          need_op(in.a, reg_class(fn.insts[in.a].type), 0);
+          break;
+        case Op::Sext:
+        case Op::Zext:
+        case Op::Narrow:
+        case Op::I32ToF64:
+        case Op::I64ToF64:
+          need_op(in.a, 0, 0);
+          break;
+        case Op::Load:
+        case Op::Load8Z:
+        case Op::Load16Z:
+          need_addr(in);
+          break;
+        case Op::Store:
+        case Op::Store8:
+        case Op::Store16:
+          need_addr(in);
+          need_op(in.c, reg_class(ty), 2);
+          break;
+        case Op::Vsplat:
+          need_op(in.a, ty == Type::F64V ? 1 : 0, 0);
+          break;
+        case Op::Vextract:
+          need_op(in.a, 1, 0);
+          if (in.aux >= 2) mask[1] |= 0b010;
+          if (ty != Type::F64) mask[1] |= 0b100;
+          break;
+        case Op::Vinsert:
+          need_op(in.a, 1, 0);
+          if (ty == Type::F64V)
+            need_op(in.b, 1, 1);
+          else
+            need_op(in.b, 0, 0);
+          mask[1] |= 0b100;
+          if (t.avx512) mask[0] |= 0b001;
+          break;
+        case Op::Vhadd:
+          need_op(in.a, 1, 0);
+          mask[1] |= 0b100;
+          if (t.lanes >= 4 || t.avx512) mask[1] |= 0b010;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
 // --- legalization
 // -------------------------------------------------------------
 
@@ -376,21 +792,40 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   if (!verify(fn_in, err)) return false;
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
-  const RegInfo ri = reg_info(t);
+  const RegInfo ri_base = reg_info(t);
   if (opt.optimize) {
     // Promoted words hold registers around their loops: half of each
     // class at most, so that the loop body keeps the other half.
+    uint8_t promote_mask[2] = {0b111, 0b111};
+    if (t.isa == Isa::X64) x64_emit_scratch_mask(fn, t, ri_base, promote_mask);
+    const RegInfo ri_opt = t.isa == Isa::X64
+                               ? x64_reg_info_for_mask(ri_base, promote_mask)
+                               : ri_base;
     OptOptions passes = opt.passes;
     for (int cls = 0; cls < 2; ++cls)
       if (passes.promote_budget[cls] < 0)
-        passes.promote_budget[cls] = ri.norder[cls] / 2;
+        passes.promote_budget[cls] = ri_opt.norder[cls] / 2;
     optimize(fn, passes);
+    if (opt.verify_each && !verify(fn, err)) {
+      if (err) *err = "post-optimize: " + *err;
+      return false;
+    }
   }
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;
   }
-  if (opt.passes.exits) close_loops(fn);
+  if (opt.verify_each && !verify(fn, err)) {
+    if (err) *err = "post-legalize: " + *err;
+    return false;
+  }
+  if (opt.passes.exits) {
+    close_loops(fn);
+    if (opt.verify_each && !verify(fn, err)) {
+      if (err) *err = "post-close_loops: " + *err;
+      return false;
+    }
+  }
   double t2 = times ? now_us() : 0;
 
   // Hot loop headers start at a multiple of loop_align bytes.
@@ -403,10 +838,28 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   for (uint32_t b : rpo(fn))  // the calls that can run
     for (uint32_t id : fn.blocks[b].insts)
       if (fn.insts[id].op == Op::Call)
-        outgoing = std::max(outgoing,
-                            abi_args(ri, fn.sigs[fn.insts[id].c].args, args));
+        outgoing = std::max(
+            outgoing, abi_args(ri_base, fn.sigs[fn.insts[id].c].args, args));
+  RegInfo ri = ri_base;
   Allocation al;
-  if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
+  if (t.isa == Isa::X64) {
+    uint8_t mask[2] = {0, 0};
+    x64_emit_scratch_mask(fn, t, ri_base, mask);
+    for (;;) {
+      ri = x64_reg_info_for_mask(ri_base, mask);
+      if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress))
+        return false;
+      uint8_t need[2] = {0, 0};
+      x64_post_alloc_scratch_mask(fn, t, ri, al, need);
+      if (((need[0] & ~mask[0]) == 0) && ((need[1] & ~mask[1]) == 0)) break;
+      mask[0] |= need[0];
+      mask[1] |= need[1];
+    }
+  } else {
+    if (!allocate(fn, ri, outgoing, al, err, opt.regalloc_stress)) return false;
+  }
+  if (opt.verify_each && !verify_allocation(fn, ri, outgoing, al, err))
+    return false;
   double t3 = times ? now_us() : 0;
 
   // Code that a conditional branch cannot span (over 1 MB on a64) is

@@ -33,14 +33,14 @@ sample_model(
 )
 }
 \arguments{
-\item{model}{A `stanli_model`.}
+\item{model}{A \code{stanli_model}.}
 
-\item{chains, seed, warmup, samples, thin}{Sampler configuration. When `seed`
-is `NULL` (default), a seed is drawn from R's RNG (advancing
-`.Random.seed` by one draw so `set.seed()` makes runs reproducible); an
-explicit `seed` leaves `.Random.seed` untouched. `seed` is also the
+\item{chains, seed, warmup, samples, thin}{Sampler configuration. When \code{seed}
+is \code{NULL} (default), a seed is drawn from R's RNG (advancing
+\code{.Random.seed} by one draw so \code{set.seed()} makes runs reproducible); an
+explicit \code{seed} leaves \code{.Random.seed} untouched. \code{seed} is also the
 model-construction seed for this run when transformed data draws from
-it; see [stanli_model()].}
+it; see \code{\link[=stanli_model]{stanli_model()}}.}
 
 \item{delta}{Target acceptance statistic.}
 
@@ -51,7 +51,7 @@ it; see [stanli_model()].}
 \item{init}{Optional starting point on the UNCONSTRAINED scale: one
 vector shared by every chain, or a matrix with one row per chain.
 Start from constrained values by passing them through
-[unconstrain()] first -- one scale here means one contract for what
+\code{\link[=unconstrain]{unconstrain()}} first -- one scale here means one contract for what
 a start is.}
 
 \item{init_radius}{Random inits are drawn uniform(-r, r); 0 starts at
@@ -59,125 +59,124 @@ the origin.}
 
 \item{pathfinder_init}{Optional named list enabling Pathfinder-generated
 starts. An empty list uses defaults; supported entries are
-`num_iterations` (1000), `num_elbo_draws` (25), `history_size` (5), and
-Pathfinder's own `init_radius` (2). Uses `seed`, returns one start per
-chain, and cannot be combined with `init`. Single-path Pathfinder does
+\code{num_iterations} (1000), \code{num_elbo_draws} (25), \code{history_size} (5), and
+Pathfinder's own \code{init_radius} (2). Uses \code{seed}, returns one start per
+chain, and cannot be combined with \code{init}. Single-path Pathfinder does
 not perform PSIS resampling.}
 
 \item{parallel_chains}{Chains to run at once. Defaults to all of them.}
 
-\item{refresh}{Print a progress update every `refresh` transitions within
+\item{refresh}{Print a progress update every \code{refresh} transitions within
 each phase, plus the first and last transition of the phase. Set to 0 to
 suppress the progress lines and the timing and sampler-problem summaries.
 The sampler's own notices (a rejected proposal, too few warmup iterations
-to adapt) print whatever `refresh` is, as in CmdStan.}
+to adapt) print whatever \code{refresh} is, as in CmdStan.}
 
 \item{threads_per_chain}{Deprecated. Set the thread count when building
-the model, with `stanli_model(threads_per_chain = )`; sampling uses the
-count the model was built with. `NULL` (the default) or the model's own
+the model, with \code{stanli_model(threads_per_chain = )}; sampling uses the
+count the model was built with. \code{NULL} (the default) or the model's own
 count changes nothing. Any other count still works but gives a warning of
-class `deprecatedWarning`, and the model is rebuilt with that count for
+class \code{deprecatedWarning}, and the model is rebuilt with that count for
 this run. Reduction rounding and NUTS draws can differ across thread
 counts. Active chains may each use the model's count of threads.
-`fit$model$reduce_sum_count` and `reduce_sum_fallbacks` report retained
+\code{fit$model$reduce_sum_count} and \code{reduce_sum_fallbacks} report retained
 reductions and graph-lowering refusals (not opaque regions).}
 
-\item{fixed_param}{`TRUE` runs Stan's fixed-parameter sampler instead of
+\item{fixed_param}{\code{TRUE} runs Stan's fixed-parameter sampler instead of
 NUTS: every chain keeps its parameters at its starting point and only
 generated quantities are drawn, which is how a model with no parameters,
 or one that simulates data at given values, is run. There is no warmup:
-`warmup`, `delta`, `max_depth`, `save_warmup` and `parallel_chains` are
-not used, and the chains run one after another. The fit's `sampler`
-element then holds only `lp__` and `accept_stat__`, both zero, and its
-`report` only the time each chain took.}
+\code{warmup}, \code{delta}, \code{max_depth}, \code{save_warmup} and \code{parallel_chains} are
+not used, and the chains run one after another. The fit's \code{sampler}
+element then holds only \code{lp__} and \code{accept_stat__}, both zero, and its
+\code{report} only the time each chain took.}
 
-\item{metric}{The metric: `"diag_e"` (the default), `"dense_e"` or
-`"unit_e"`, as in CmdStan.}
+\item{metric}{The metric: \code{"diag_e"} (the default), \code{"dense_e"} or
+\code{"unit_e"}, as in CmdStan.}
 
-\item{inv_metric}{Optional starting inverse metric. For `"diag_e"`, a
+\item{inv_metric}{Optional starting inverse metric. For \code{"diag_e"}, a
 numeric vector with one value per unconstrained parameter. For
-`"dense_e"`, a symmetric positive definite matrix with one row and column
+\code{"dense_e"}, a symmetric positive definite matrix with one row and column
 per unconstrained parameter. A list with one such element per chain gives
 each chain its own; a single vector or matrix is used for every chain.
-`NULL` starts from the identity. A `"unit_e"` metric takes none. Stan
+\code{NULL} starts from the identity. A \code{"unit_e"} metric takes none. Stan
 checks the values and its message is reported when they are not valid.
 With adaptation on, the metric is adapted during warmup from this start.}
 
 \item{step_size}{Optional initial step size, a single positive number used
-by every chain. `NULL` uses 1, as CmdStan does. With adaptation on it is
+by every chain. \code{NULL} uses 1, as CmdStan does. With adaptation on it is
 the starting point of the step size search and of dual averaging.}
 
-\item{adapt_engaged}{`TRUE` adapts the step size and, unless
-`metric = "unit_e"`, the metric during warmup. `FALSE` runs no adaptation:
-`warmup` iterations are ordinary transitions and `inv_metric` and
-`step_size` are used as given. The default, `NULL`, means `TRUE`, so
-`warmup = 0` is an error, as in CmdStan and cmdstanr, unless
-`adapt_engaged = FALSE`, which then runs at exactly `step_size`.}
+\item{adapt_engaged}{\code{TRUE} adapts the step size and, unless
+\code{metric = "unit_e"}, the metric during warmup. \code{FALSE} runs no adaptation:
+\code{warmup} iterations are ordinary transitions and \code{inv_metric} and
+\code{step_size} are used as given. The default, \code{NULL}, means \code{TRUE}, so
+\code{warmup = 0} is an error, as in CmdStan and cmdstanr, unless
+\code{adapt_engaged = FALSE}, which then runs at exactly \code{step_size}.}
 
-\item{adapt_metric}{`TRUE` (the default) adapts the metric during warmup
-when `adapt_engaged` is `TRUE`. `FALSE` adapts only the step size and
-keeps `inv_metric` (the identity when `NULL`) as given. It has no effect
-with `metric = "unit_e"` or `adapt_engaged = FALSE`.}
+\item{adapt_metric}{\code{TRUE} (the default) adapts the metric during warmup
+when \code{adapt_engaged} is \code{TRUE}. \code{FALSE} adapts only the step size and
+keeps \code{inv_metric} (the identity when \code{NULL}) as given. It has no effect
+with \code{metric = "unit_e"} or \code{adapt_engaged = FALSE}.}
 
 \item{chain_id}{Id of the first chain, a positive integer, default 1.
-Chain `c` of the run is labelled `chain_id + c - 1` and uses that id's
+Chain \code{c} of the run is labelled \code{chain_id + c - 1} and uses that id's
 random stream, as in CmdStan. A run of chains 1 to 4 gives the same
-draws, chain for chain, as four one-chain runs with `chain_id = 1:4` and
-the same `seed`. With `pathfinder_init` the starts of all chains come from
+draws, chain for chain, as four one-chain runs with \code{chain_id = 1:4} and
+the same \code{seed}. With \code{pathfinder_init} the starts of all chains come from
 one Pathfinder run seeded by the first chain's id, so that equality does
 not hold.}
 
-\item{show_messages}{`FALSE` drops those notices, and with them anything
-the model itself prints, during sampling. `TRUE` (the default) shows them.
-It does not apply with `fixed_param = TRUE`, which has no sampler notices.}
+\item{show_messages}{\code{FALSE} drops those notices, and with them anything
+the model itself prints, during sampling. \code{TRUE} (the default) shows them.
+It does not apply with \code{fixed_param = TRUE}, which has no sampler notices.}
 
 \item{pars}{Optional character vector of declared variable names (such as
-`"beta"`, selecting all indexed elements of that variable) to keep when
-`include = TRUE`, or to drop when
-`include = FALSE`. `NULL` (the default) keeps all output columns. Dropped
+\code{"beta"}, selecting all indexed elements of that variable) to keep when
+\code{include = TRUE}, or to drop when
+\code{include = FALSE}. \code{NULL} (the default) keeps all output columns. Dropped
 columns are never allocated in the returned R draws array.}
 
-\item{include}{Logical scalar. When `TRUE` (the default), keep only the
-columns matched by `pars`; when `FALSE`, exclude them.}
+\item{include}{Logical scalar. When \code{TRUE} (the default), keep only the
+columns matched by \code{pars}; when \code{FALSE}, exclude them.}
 }
 \value{
-An object of class `stanli_fit`. Its `report` element contains
-  per-chain warmup and sampling times plus exact divergence and
-  maximum-treedepth counts. Sampling metadata (`warmup`, `samples`, `thin`, `save_warmup`,
-  `chains`, and `delta`) records the configuration for downstream conversion;
-  iteration counts are before thinning.
+An object of class \code{stanli_fit}. Its \code{report} element contains
+per-chain warmup and sampling times plus exact divergence and
+maximum-treedepth counts. Sampling metadata (\code{warmup}, \code{samples}, \code{thin}, \code{save_warmup},
+\code{chains}, and \code{delta}) records the configuration for downstream conversion;
+iteration counts are before thinning.
 
-  `metric` is the metric used. `step_size` is a numeric vector with the
-  step size each chain holds after warmup (the value CmdStan writes as
-  "Step size"). `inv_metric` is a list with one element per chain holding
-  the inverse metric after warmup: a numeric vector for `"diag_e"`, an
-  n x n matrix for `"dense_e"` and `NULL` for `"unit_e"`. Passing `inv_metric = fit$inv_metric`, `step_size =
-  mean(fit$step_size)` and `adapt_engaged = FALSE` to a later call reuses
-  an adapted metric and step size. `initial_step_size` is the step size the
-  chains started from: `step_size` as passed, or 1.
+\code{metric} is the metric used. \code{step_size} is a numeric vector with the
+step size each chain holds after warmup (the value CmdStan writes as
+"Step size"). \code{inv_metric} is a list with one element per chain holding
+the inverse metric after warmup: a numeric vector for \code{"diag_e"}, an
+n x n matrix for \code{"dense_e"} and \code{NULL} for \code{"unit_e"}. Passing \code{inv_metric = fit$inv_metric}, \code{step_size = mean(fit$step_size)} and \code{adapt_engaged = FALSE} to a later call reuses
+an adapted metric and step size. \code{initial_step_size} is the step size the
+chains started from: \code{step_size} as passed, or 1.
 }
 \description{
 Four chains by default, run in parallel: R-hat needs more than one
 chain, and a single-chain run cannot be checked for convergence at
-all. Chain `c` of the run uses CmdStan's stream for
-`(seed, chain_id + c - 1)`.
+all. Chain \code{c} of the run uses CmdStan's stream for
+\verb{(seed, chain_id + c - 1)}.
 }
 \details{
 Interrupting R (Ctrl-C, or the stop button in RStudio) stops
-  every chain after its current transition and raises the usual
-  interrupt; no fit is returned.
-  An R error raised during the run, such as a time limit from
-  setTimeLimit(), stops it the same way and is raised again as that error.
+every chain after its current transition and raises the usual
+interrupt; no fit is returned.
+An R error raised during the run, such as a time limit from
+setTimeLimit(), stops it the same way and is raised again as that error.
 }
 \section{Numerical stability}{
 
-  stanli guarantees that the draws have the right distribution, not
-  that they are the same bit for bit across stanli versions, compilers
-  or CPUs. Reproducibility with a fixed seed, as described here, holds
-  within one installation; an upgrade can change every draw. Test fits with \code{\link{stanli_check_fit_ok}()} and compare
-  posterior means with \code{\link{stanli_check_draws_close}()}, which
-  allows for Monte Carlo error; tests that compare draws with a stored
-  snapshot are not supported.
+stanli guarantees that the draws have the right distribution, not
+that they are the same bit for bit across stanli versions, compilers
+or CPUs. Reproducibility with a fixed seed, as described here, holds
+within one installation; an upgrade can change every draw. Test fits with \code{\link{stanli_check_fit_ok}()} and compare
+posterior means with \code{\link{stanli_check_draws_close}()}, which
+allows for Monte Carlo error; tests that compare draws with a stored
+snapshot are not supported.
 }
 
 \examples{
@@ -191,5 +190,5 @@ if (stanli_available()) {
 }
 \seealso{
 \link{stanli_testing} for the numerical stability contract and
-  the helpers that downstream tests must use.
+the helpers that downstream tests must use.
 }

@@ -1511,13 +1511,29 @@ class Lowerer {
   std::vector<const mir::FunDef*> active_udfs_;
   // Inside a runtime/stdlib function: fatal_error() there is Stan Math's
   // std::invalid_argument, and the stdlib intrinsics are defined.
+  void prune_propto_scalar(size_t start_op, const std::vector<Val>& args,
+                           const std::vector<bool>& vars, Val* val) {
+    if (!val || !val->scalar() || val->is_int) return;
+    if (val->known) {
+      if (!val->kv.empty() && std::isfinite(val->kv[0]))
+        *val = known_scalar(0.0, false);
+    } else if (val->v.valid()) {
+      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
+      uint32_t active_mask = 0u;
+      for (size_t k = 0; k < args.size() && k < 32; ++k) {
+        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
+        if (vars[k]) active_mask |= 1u << k;
+      }
+      const ValueId pruned =
+          prune_additive_terms(m_, b_, start_op, val->v, seed_deps, active_mask,
+                               AdditivePruneMode::DropIfDisjoint);
+      if (!pruned.valid())
+        *val = known_scalar(0.0, false);
+      else
+        val->v = pruned;
+    }
+  }
   int stdlib_depth_ = 0;
-  // The propto bodies of @vectorize densities, by function and active
-  // arguments (user_density_propto_terms). Lowering keys loops on statement
-  // addresses, so each body lives as long as the Lowerer.
-  std::map<std::pair<const mir::FunDef*, uint32_t>,
-           std::unique_ptr<mir::FunDef>>
-      propto_user_bodies_;
   // Whether one more inlined call would recurse past kInlineDepthMax or
   // need more stack than this thread has (nesting_limit: each level holds
   // tens of kilobytes until its body is lowered).
@@ -6943,39 +6959,6 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                     right ? 0x1 : 0x2, {(int32_t)a.rows}, "add");
     }
   }
-  // A run-time scalar against a container of more than kPairwiseBlock
-  // elements takes the graph's elementwise kernel. Its pullback adds the
-  // scalar's adjoint as add_sum does (pairwise_sum.hpp), where the native
-  // op adds one term at a time.
-  // Two containers of more than kPairwiseBlock elements take it too: each
-  // element gets the native op's bits, and the kernel runs a long vector
-  // faster than generated code runs the elementwise op.
-  const Val& scalar_operand = a.scalar() ? a : b;
-  if ((op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul) &&
-      r.len > kPairwiseBlock &&
-      ((a.scalar() != b.scalar() && !scalar_operand.known) ||
-       (!a.scalar() && !b.scalar()))) {
-    const uint16_t opcode = op == BinaryOp::Add   ? OP_ADD
-                            : op == BinaryOp::Sub ? OP_SUB
-                                                  : OP_MUL;
-    Val out = r;
-    out.is_int = false;
-    out = kernel(opcode, {to_real(a), to_real(b)}, out, 0, 0x3, {},
-                 "elementwise");
-    // The operands' lengths are fixed and agree, so the call cannot throw:
-    // dead code removal may drop it once nothing reads it (as when the GLM
-    // fusion takes the terms of mu).
-    if (!out.known && m_.num_ops() > 0) {
-      const OpId call_id{(uint32_t)m_.num_ops() - 1};
-      const Op call = m_.op(call_id);
-      if (call.kind == OpKind::CallKernel && call.n_out == 1 &&
-          m_.out(call, 0) == out.v) {
-        m_.clear_op_flags(call_id, kMayThrow);
-        m_.sites[call.aux].may_throw = false;
-      }
-    }
-    return out;
-  }
   const ValueId x = as_real(a), y = as_real(b);
   Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
   t.elem = Elem::F64;
@@ -7560,6 +7543,10 @@ ValueId prune_additive_terms(
     }
   };
   index_region(root_r, start_op);
+  // Count the returned value itself as one use so a value that is both
+  // returned and read by another op (e.g. square(z)) is never treated as
+  // single-use.
+  ++use_count[result.v];
 
   // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
   std::function<void(RegionId, size_t, bool&)> analyze_region =
@@ -7738,15 +7725,26 @@ ValueId prune_additive_terms(
 
   // Each rebuilt op is placed directly after the op that defined the original
   // value in its own region, preserving SSA dominance across all uses.
-  std::unordered_map<uint32_t, ValueId> memo;
+  // Memo key pairs (value id, can_mutate) so a read-only visit through a
+  // shared ancestor never interferes with a single-use visit.
+  std::unordered_map<uint64_t, ValueId> memo;
 
-  std::function<ValueId(ValueId)> prune = [&](ValueId v) -> ValueId {
+  // Propagate `can_mutate` down the recursion: pure ops (Add/Sub/Neg/Select)
+  // emit fresh SSA values and may still simplify through shared ancestors
+  // (e.g. hoisting shared subexpressions), while in-place region rewrites
+  // (If/For) require `cur_mutate` (every ancestor from `result`, plus `v`
+  // itself, has use_count <= 1) so no nonlinear/shared consumer is corrupted.
+  std::function<ValueId(ValueId, bool)> prune =
+      [&](ValueId v, bool can_mutate) -> ValueId {
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
     const auto dit = def_op.find(v.v);
     if (dit == def_op.end()) return is_drop(v) ? ValueId{} : v;
-    const auto mit = memo.find(v.v);
+    const bool cur_mutate = can_mutate && use_count[v.v] <= 1;
+    const uint64_t memo_key =
+        (static_cast<uint64_t>(v.v) << 1) | (cur_mutate ? 1u : 0u);
+    const auto mit = memo.find(memo_key);
     if (mit != memo.end()) return mit->second;
 
     const OpId oi = dit->second;
@@ -7762,8 +7760,8 @@ ValueId prune_additive_terms(
       handled = true;
       const ValueId lhs = m.in(op, 0);
       const ValueId rhs = m.in(op, 1);
-      const ValueId pl = prune(lhs);
-      const ValueId pr = prune(rhs);
+      const ValueId pl = prune(lhs, cur_mutate);
+      const ValueId pr = prune(rhs, cur_mutate);
       if ((BinaryOp)op.sub == BinaryOp::Add) {
         if (!pl.valid() && !pr.valid())
           res = ValueId{};
@@ -7794,7 +7792,7 @@ ValueId prune_additive_terms(
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       handled = true;
       const ValueId arg = m.in(op, 0);
-      const ValueId pa = prune(arg);
+      const ValueId pa = prune(arg, cur_mutate);
       if (!pa.valid())
         res = ValueId{};
       else if (pa == arg)
@@ -7809,8 +7807,8 @@ ValueId prune_additive_terms(
         handled = true;
         const ValueId tv = m.in(op, 1);
         const ValueId fv = m.in(op, 2);
-        const ValueId pt = prune(tv);
-        const ValueId pf = prune(fv);
+        const ValueId pt = prune(tv, cur_mutate);
+        const ValueId pf = prune(fv, cur_mutate);
         if (!pt.valid() && !pf.valid())
           res = ValueId{};
         else if (pt == tv && pf == fv)
@@ -7822,7 +7820,8 @@ ValueId prune_additive_terms(
           });
       }
     } else if (op.kind == OpKind::If && op.n_regions == 2 &&
-               m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
+               m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
+               cur_mutate) {
       const ValueId cond = m.in(op, 0);
       if (cond_allows(cond)) {
         const int j = def_out[v.v];
@@ -7832,19 +7831,16 @@ ValueId prune_additive_terms(
         const OpId y1_oi = m.region(r1).ops.back();
         const ValueId yt = m.in(m.op(y0_oi), j);
         const ValueId yf = m.in(m.op(y1_oi), j);
-        const ValueId pt = prune(yt);
-        const ValueId pf = prune(yf);
+        const ValueId pt = prune(yt, cur_mutate);
+        const ValueId pf = prune(yf, cur_mutate);
+        handled = true;
         if (!pt.valid() && !pf.valid()) {
-          handled = true;
           res = ValueId{};
         } else if (pt == pf) {
-          handled = true;
           res = pt;
         } else if (pt == yt && pf == yf) {
-          handled = true;
           res = v;
-        } else if (use_count[v.v] <= 1) {
-          handled = true;
+        } else {
           const ValueId nt =
               pt.valid() ? pt : insert_op_at(r0, y0_oi, /*after=*/false, [&] {
                 return b.constant(0.0);
@@ -7860,7 +7856,8 @@ ValueId prune_additive_terms(
       }
     } else if (op.kind == OpKind::For && op.n_regions == 1 &&
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
-               use_count[v.v] <= 1) {
+               cur_mutate && cond_allows(m.in(op, 0)) &&
+               cond_allows(m.in(op, 1))) {
       const int j = def_out[v.v];
       const RegionId r_body = op.region_id(0);
       const ValueId init = m.in(op, 2 + j);
@@ -7883,8 +7880,12 @@ ValueId prune_additive_terms(
             delta = n0;
           if (delta.valid()) {
             handled = true;
-            const ValueId p_init = prune(init);
-            const ValueId p_delta = prune(delta);
+            // `next` must also be single-use: otherwise mutating `delta` in
+            // place would corrupt other consumers of `next` (e.g. square(next)
+            // or a pinned check inside the loop body).
+            const ValueId p_init = prune(init, cur_mutate);
+            const ValueId p_delta =
+                prune(delta, cur_mutate && use_count[next.v] <= 1);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
@@ -7917,18 +7918,21 @@ ValueId prune_additive_terms(
       res = ValueId{};
     }
 
-    memo[v.v] = res;
+    memo[memo_key] = res;
     return res;
   };
 
-  const ValueId final_res = prune(result);
+  const ValueId final_res = prune(result, use_count[result.v] <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
-  // Never remove any op with kTraitSideEffect or kTraitMayThrow (Reject,
-  // FatalError, CheckIndex, Print, TargetAdd, Rng).
+  // Never remove any op with kEffect, kKeepUnread, kMayThrow,
+  // kTraitSideEffect, or kTraitMayThrow; proven-safe normalizing-constant math
+  // (e.g. OP_LCHOOSE, BinaryOp::Lbeta under dominating domain guards) is
+  // cleared by prove_no_throw and removed by DCE.
   std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
     const Op op = m.op(oi);
-    if ((op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
+    if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0 ||
+        (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) {
@@ -8047,28 +8051,7 @@ std::optional<Val> Lowerer::stdlib_call(const mir::Expr& e,
     out = function_body(target_f, args, vars, propto);
   }
   if (!out) refuse(f.name + " returned no value");
-  if (propto && !shape && out->scalar() && !out->is_int) {
-    if (out->known) {
-      if (!out->kv.empty() && std::isfinite(out->kv[0])) {
-        *out = known_scalar(0.0, false);
-      }
-    } else if (out->v.valid()) {
-      std::vector<std::pair<ValueId, uint32_t>> seed_deps;
-      uint32_t active_mask = 0u;
-      for (size_t k = 0; k < args.size() && k < 32; ++k) {
-        if (args[k].v.valid()) seed_deps.push_back({args[k].v, 1u << k});
-        if (vars[k]) active_mask |= 1u << k;
-      }
-      const ValueId pruned =
-          prune_additive_terms(m_, b_, start_op, out->v, seed_deps, active_mask,
-                               AdditivePruneMode::DropIfDisjoint);
-      if (!pruned.valid()) {
-        *out = known_scalar(0.0, false);
-      } else {
-        out->v = pruned;
-      }
-    }
-  }
+  if (propto && !shape) prune_propto_scalar(start_op, args, vars, &*out);
   if (!shape) return *out;
   Val r = *shape;
   r.v = out->v;
@@ -8188,20 +8171,14 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
   std::optional<mir::FunDef> check_only;
   if (stdlib_depth_ > 0 && propto && !any_var && !void_call && !f.grad_fn())
     check_only = mir::density_check_only_prefix(f);
-  // A @vectorize density with propto runs its body without the terms that
-  // read no autodiff argument, the same MIR rewrite that the interpreter
-  // runs (user_density_propto_terms); its checks still run.
-  const mir::FunDef* body_f = &f;
-  if (!check_only && propto && e.fn_propto && stdlib_depth_ == 0 &&
-      mir::propto_user_density(f) && vars.size() <= 32) {
-    uint32_t active = 0;
-    for (size_t k = 0; k < vars.size(); ++k)
-      if (vars[k]) active |= 1u << k;
-    auto& slot = propto_user_bodies_[{&f, active}];
-    if (!slot) slot = user_density_propto_terms(f, active);
-    body_f = slot.get();
-  }
-  const mir::FunDef& target_f = check_only ? *check_only : *body_f;
+  // A @vectorize density with propto runs its lowered SSA body through
+  // prune_additive_terms to drop additive terms that read no autodiff argument
+  // while preserving non-finite support guards and throwing/side-effect checks.
+  const bool prune_user = !check_only && propto && e.fn_propto &&
+                          stdlib_depth_ == 0 && mir::propto_user_density(f) &&
+                          vars.size() <= 32;
+  const mir::FunDef& target_f = check_only ? *check_only : f;
+  const size_t start_op = m_.region(b_.current_region()).ops.size();
   std::optional<Val> out =
       check_only ? std::nullopt : custom_vjp_call(f, args, vars, propto);
   if (!out) {
@@ -8216,6 +8193,8 @@ Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
       }
     } temp_guard(temp_mir_depth_, check_only.has_value());
     out = function_body(target_f, args, vars, propto);
+    if (prune_user && !void_call && out)
+      prune_propto_scalar(start_op, args, vars, &*out);
   }
   if (void_call) return known_scalar(0, true);
   if (!out) refuse(f.name + " returned no value");
@@ -9823,8 +9802,7 @@ Val Lowerer::call(const mir::Expr& e) {
       if (append) {
         b = expr(e.args[1]);
         map = builtin_append_map(*slice, shape_of(a, integer),
-                                 shape_of(b, integer),
-                                 SliceStorageOrder::OuterMajor);
+                                 shape_of(b, integer));
       } else {
         std::vector<int64_t> indexes;
         std::vector<Val> runtime(e.args.size() - 1);
@@ -9849,8 +9827,7 @@ Val Lowerer::call(const mir::Expr& e) {
           all_known = false;
         }
         if (all_known) {
-          map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
-                                  SliceStorageOrder::OuterMajor);
+          map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
         } else {
           // The known positions join the runtime ones, so that Stan Math's
           // checks of all of them run in its order and the static map at
@@ -9862,8 +9839,7 @@ Val Lowerer::call(const mir::Expr& e) {
             indexes[k] = 1;
           }
           try {
-            map = builtin_slice_map(*slice, shape_of(a, integer), indexes,
-                                    SliceStorageOrder::OuterMajor);
+            map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
           } catch (const std::exception&) {
             // An extent fails a check that a position check might
             // precede.
@@ -10110,8 +10086,7 @@ Val Lowerer::call(const mir::Expr& e) {
         case OP_LOG1M:
           return elementwise_unary(UnaryOp::Log1m, 0, a, false);
         case OP_TANHV:
-          if (a.scalar()) return elementwise_unary(UnaryOp::Tanh, 0, a, false);
-          break;
+          return elementwise_unary(UnaryOp::Tanh, 0, a, false);
         default:
           break;
       }

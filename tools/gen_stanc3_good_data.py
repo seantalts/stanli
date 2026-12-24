@@ -38,7 +38,8 @@ import time
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 import check_status  # noqa: E402
-from cmdstan_ref import compile_cmd, driver_digest  # noqa: E402
+from cmdstan_ref import (compile_cmd, compile_driver_object,  # noqa: E402
+                         driver_digest, link_prebuilt_exe)
 from corpus_inventory import stanc3_good_models  # noqa: E402
 import toolchain  # noqa: E402
 
@@ -153,22 +154,15 @@ def build(model, model_sha, want, objs):
 def driver_object(objs):
     """ref_driver.cpp compiled once with the prebuilt objects' flags."""
     flags = json.loads((objs / "FLAGS").read_text())
-    out = CACHE / f"driver-{driver_digest(DRIVER)[:16]}.o"
-    if not out.exists():
-        CACHE.mkdir(exist_ok=True)
-        tmp = out.with_suffix(f".{os.getpid()}.tmp")
-        subprocess.run([*flags["compile"], "-c", str(DRIVER), "-o", str(tmp)],
-                       check=True)
-        tmp.rename(out)
-    return out
+    return compile_driver_object(DRIVER, flags["compile"], CACHE, name="driver")
 
 
 def link_prebuilt(objs, model_sha, exe):
     flags = json.loads((objs / "FLAGS").read_text())
     tail = flags["link_tail"]
     tail = tail[:tail.index("-o")]
-    return run(["clang++", objs / model_sha / "model.o", driver_object(objs),
-                *tail, "-o", exe], BUILD_TIMEOUT)
+    return link_prebuilt_exe(objs / model_sha / "model.o", driver_object(objs),
+                             tail, exe, run=lambda cmd: run(cmd, BUILD_TIMEOUT))
 
 
 def evaluate(exe, data_text, work):

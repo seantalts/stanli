@@ -3,18 +3,14 @@
 
 real trace_quad_form(matrix A, vector B) {
   check_square("trace_quad_form", "A", A);
-  if (cols(A) != rows(B))
-    fatal_error("trace_quad_form: Columns of A (", cols(A),
-                ") and Rows of B (", rows(B), ") must match in size");
+  check_size_match("trace_quad_form", "Columns of A", cols(A), "Rows of B", rows(B));
   if (rows(A) == 0 || rows(B) == 0) return 0.0;
   return dot_product(B, A * B);
 }
 
 real trace_quad_form(matrix A, matrix B) {
   check_square("trace_quad_form", "A", A);
-  if (cols(A) != rows(B))
-    fatal_error("trace_quad_form: Columns of A (", cols(A),
-                ") and Rows of B (", rows(B), ") must match in size");
+  check_size_match("trace_quad_form", "Columns of A", cols(A), "Rows of B", rows(B));
   if (rows(A) == 0 || rows(B) == 0 || cols(B) == 0) return 0.0;
   return dot_product(to_vector(B), to_vector(A * B));
 }

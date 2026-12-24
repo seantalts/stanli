@@ -29,9 +29,9 @@ import unittest.mock
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 
-from verify_refs import (ILL_CONDITIONED, KNOWN_GAPS,  # noqa: E402
-                         POINTS, QUARANTINED, SCHEMA,
-                         check_model, load_refs, model_files, probe_point)
+from verify_refs import (ILL_CONDITIONED,  # noqa: E402
+                         POINTS, SCHEMA,
+                         check_model, load_refs, model_files)
 import verify_sample  # noqa: E402
 import toolchain  # noqa: E402
 import verify_refs  # noqa: E402
@@ -49,10 +49,9 @@ VALUES = {"values": ["-3.5", "1", "-2"], "status": "VERIFIED",
 REF = {"primary": 0, "points": {str(p): VALUES for p in POINTS}}
 
 
-def compiled(fallbacks=(), section="graph", truncated=None):
+def compiled(section="graph", truncated=None):
     """Shell that writes stanli_check's compile record to $status."""
     record = {"record": "compile", "ok": True,
-              "interpreter_fallbacks": list(fallbacks),
               "write_array": {"section": section, "columns": 1,
                               "truncated": truncated}}
     return f"echo '{json.dumps(record)}' > \"$status\"\n"
@@ -223,80 +222,115 @@ class ComparePointsTest(unittest.TestCase):
         self.assertEqual(self.compare(["nan", "nan"], None),
                          (0, 0, None))
 
+    def test_missing_or_torn_status_is_crash_not_rejection(self):
+        import cmdstan_ref
+
+        def run_crash(cmd):
+            if "ref" in cmd[0]:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, torn=True)
+            else:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, points={})
+            return unittest.mock.Mock(stdout=""), st
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1, run=run_crash),
+            (0, 0, ("ref_crashed", "point 0")),
+        )
+
+        def run_stanli_crash(cmd):
+            if "ref" in cmd[0]:
+                st = check_status.CheckStatus(
+                    compile={"record": "compile", "ok": True},
+                    points={0: {"record": "point", "point": 0, "ok": False, "error": "domain_error"}},
+                )
+            else:
+                st = check_status.CheckStatus(compile={"record": "compile", "ok": True}, torn=True)
+            return unittest.mock.Mock(stdout=""), st
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1, run=run_stanli_crash),
+            (0, 0, ("stanli_crashed", "point 0")),
+        )
+
+    def test_compile_failure_is_not_treated_as_crash(self):
+        ref_ok = (
+            unittest.mock.Mock(returncode=0),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": True},
+                points={0: {"record": "point", "point": 0, "ok": True,
+                            "lp_grad": ["-1.0", "0.5"]}},
+            ),
+        )
+        stanli_compile_fail = (
+            unittest.mock.Mock(returncode=1),
+            check_status.CheckStatus(
+                compile={"record": "compile", "ok": False,
+                         "error": "compile_error", "message": "unsupported"},
+                points={},
+            ),
+        )
+        with unittest.mock.patch("verify_sample.check_status.run_check",
+                                 side_effect=[ref_ok, stanli_compile_fail]):
+            ref, _, got, _ = evaluate("ref", "check", "m.stan", "d.json", 0)
+        self.assertEqual(ref, ["-1.0", "0.5"])
+        self.assertIsNone(got)
+
+        ref_crash = (
+            unittest.mock.Mock(returncode=-11),
+            check_status.CheckStatus(compile=None, points={}),
+        )
+        with unittest.mock.patch("verify_sample.check_status.run_check",
+                                 return_value=ref_crash):
+            with self.assertRaises(RuntimeError):
+                evaluate("ref", "check", "m.stan", "d.json", 0)
+
+    def test_compare_points_preserves_explicit_compile_rejection(self):
+        import cmdstan_ref
+
+        def compile_fail():
+            return (
+                unittest.mock.Mock(returncode=1),
+                check_status.CheckStatus(
+                    compile={"record": "compile", "ok": False,
+                             "error": "data_error", "message": "invalid data"},
+                    points={},
+                ),
+            )
+
+        def run_both_reject(cmd):
+            return compile_fail()
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1,
+                                       run=run_both_reject),
+            (0, 0, None),
+        )
+
+        def run_ref_only_reject(cmd):
+            if "ref" in cmd[0]:
+                return compile_fail()
+            return (
+                unittest.mock.Mock(returncode=0),
+                check_status.CheckStatus(
+                    compile={"record": "compile", "ok": True},
+                    points={0: {"record": "point", "point": 0, "ok": True,
+                                "lp_grad": ["-1.0", "0.5"]}},
+                ),
+            )
+
+        self.assertEqual(
+            cmdstan_ref.compare_points("ref", "check", "m.stan", "d.json",
+                                       lambda a, b: abs(a - b), n=1,
+                                       run=run_ref_only_reject),
+            (0, 0, ("one_side_threw", "point 0")),
+        )
+
     def test_a_bare_ok_reference_is_a_rejection(self):
         self.assertEqual(self.compare([], None),
                          (0, 0, None))
-
-
-class ProbePointTest(unittest.TestCase):
-    """One run, one verdict. probe_point returns ("OK", "") or a failure."""
-
-    def verdict(self, body, point=1):
-        with tempfile.TemporaryDirectory() as tmp:
-            return probe_point(MODEL, REPO / "tests" / "regressions" / f"{MODEL}.stan",
-                               REPO / "tests" / "regressions" / f"{MODEL}.json",
-                               stub(tmp, body), point, 60)
-
-    def test_finite_lp_and_gradients_pass(self):
-        self.assertEqual(self.verdict('echo "OK -3.5 1 -2"')[0], "OK")
-
-    def test_printed_output_before_result_is_ignored(self):
-        self.assertEqual(self.verdict(
-            'echo "mother = 1"\necho "OK -3.5 1 -2"')[0], "OK")
-
-    def test_signal_is_a_crash(self):
-        status, detail = self.verdict("kill -SEGV $$")
-        self.assertEqual(status, "CRASH")
-        self.assertIn("signal 11", detail)
-
-    def test_a_printed_ok_does_not_hide_a_signal(self):
-        status, detail = self.verdict('echo "OK -3.5 1 -2"\nkill -SEGV $$')
-        self.assertEqual(status, "CRASH")
-        self.assertEqual(detail, "killed by signal 11")
-
-    def test_silent_nonzero_exit_is_a_crash(self):
-        status, detail = self.verdict("exit 3")
-        self.assertEqual(status, "CRASH")
-        self.assertEqual(detail, "exit 3 with no point record")
-
-    def test_a_printed_ok_does_not_hide_a_nonzero_exit(self):
-        # stanli_check exits 0 after every OK it prints, so an OK line
-        # followed by exit 3 and no point record is a crash.
-        status, detail = self.verdict('echo "OK -3.5 1 -2"\nexit 3')
-        self.assertEqual(status, "CRASH")
-        self.assertEqual(detail, "exit 3 with no point record")
-
-    def test_a_partial_utf8_character_before_a_signal_is_a_crash(self):
-        # The run dies in the middle of a two-byte UTF-8 character on
-        # stdout. Decoding stdout must not raise before the signal is read.
-        status, detail = self.verdict("printf '\\303'\nkill -SEGV $$")
-        self.assertEqual(status, "CRASH")
-        self.assertEqual(detail, "killed by signal 11")
-
-    def test_clean_rejection_passes(self):
-        # The model is outside its declared support at this point and says
-        # so; CmdStan throws in the same place. Not a failure.
-        self.assertEqual(self.verdict(
-            'ok=false\necho "EVAL_FAIL out of range"')[0], "OK")
-
-    def test_zero_density_passes(self):
-        # log(0) is a value both engines produce and agree on.
-        self.assertEqual(self.verdict('echo "OK -inf 0 0"')[0], "OK")
-
-    def test_nan_lp_fails(self):
-        self.assertEqual(self.verdict('echo "OK nan 0 0"')[0],
-                         "POINT_NONFINITE_LP")
-
-    def test_nonfinite_gradient_under_finite_lp_fails(self):
-        status, detail = self.verdict('echo "OK -3.5 1 nan"')
-        self.assertEqual(status, "POINT_NONFINITE_GRAD")
-        self.assertIn("1/2", detail)
-
-    def test_compile_fail_is_not_a_rejection(self):
-        # Compiling does not depend on the point, so a model that
-        # compiled at its recorded point must compile at every other one.
-        self.assertEqual(self.verdict('echo "COMPILE_FAIL no MIR"')[0],
-                         "POINT_COMPILE_FAIL")
 
 
 class CheckModelPointsTest(unittest.TestCase):
@@ -312,15 +346,6 @@ class CheckModelPointsTest(unittest.TestCase):
 
     def test_agreeing_at_every_point_passes(self):
         self.assertEqual(self.run_check('echo "OK -3.5 1 -2"')[1], "OK")
-
-    def test_interpreter_use_must_be_listed(self):
-        interp = compiled(["generated quantities"]) + 'echo "OK -3.5 1 -2"'
-        self.assertEqual(self.run_check(interp)[1], "INTERPRETER")
-        with unittest.mock.patch.dict(verify_refs.CORPUS_INTERPRETED,
-                                      {MODEL: "a test"}):
-            self.assertEqual(self.run_check(interp)[1], "OK")
-            self.assertEqual(self.run_check('echo "OK -3.5 1 -2"')[1],
-                             "INTERPRETER")
 
     def test_rounding_within_1e9_passes_the_scaled_error_gate(self):
         ref = {**REF, "recorded": {"platform": "another platform"}}
@@ -437,42 +462,12 @@ class CheckModelPointsTest(unittest.TestCase):
         self.assertEqual(status, "WA_FAIL")
         self.assertIn("point 2", detail)
 
-    def test_a_quarantined_point_is_announced_and_not_compared(self):
-        # The reference is recorded and deliberately not enforced. The
-        # point still has to run without crashing, and every run has to
-        # say out loud that it was skipped. Quarantining this test's own
-        # model rather than reading whoever is in QUARANTINED today keeps
-        # the test alive after the last real entry is deleted.
-        with unittest.mock.patch.dict(QUARANTINED, {(MODEL, 1): "test"}):
-            _, status, _, _, _, _, notes = self.run_check(
-                'if [ "$point" = 1 ]; then echo "OK -3.5 1 nan"; '
-                'else echo "OK -3.5 1 -2"; fi')
-        self.assertEqual(status, "OK")
-        self.assertIn(f"QUARANTINE {MODEL} point 1: test", notes)
-
-    # Crashes that the replay of a quarantined or unreferenced point
-    # (probe_point) must report: a SIGSEGV after half a UTF-8 character on
-    # stdout, and exit 3 after a printed OK.
-    PROBE_CRASHES = (
-        ("printf '\\303'; kill -SEGV $$", "killed by signal 11"),
-        ('echo "OK -3.5 1 -2"; exit 3', "exit 3 with no point record"))
-
-    def assert_probe_crashes(self, ref=None):
-        for crash, detail in self.PROBE_CRASHES:
-            with self.subTest(crash=crash):
-                _, status, _, _, _, got, _ = self.run_check(
-                    f'if [ "$point" = 1 ]; then {crash}; fi\n'
-                    'echo "OK -3.5 1 -2"', ref)
-                self.assertEqual(status, "CRASH")
-                self.assertEqual(got, f"point 1: {detail}")
-
-    def test_a_quarantined_point_may_not_crash(self):
-        with unittest.mock.patch.dict(QUARANTINED, {(MODEL, 1): "test"}):
-            self.assert_probe_crashes()
-
-    def test_an_unreferenced_point_may_not_crash(self):
+    def test_an_unreferenced_point_fails_loudly(self):
         points = {k: v for k, v in REF["points"].items() if k != "1"}
-        self.assert_probe_crashes({"primary": 0, "points": points})
+        _, status, _, _, _, detail, _ = self.run_check(
+            'echo "OK -3.5 1 -2"', {"primary": 0, "points": points})
+        self.assertEqual(status, "REFERENCE_INCOMPLETE")
+        self.assertIn("point 1", detail)
 
     def test_a_mismatch_point_floors_only_its_named_values(self):
         # The named value is held to 4x the deviation recorded at the
@@ -545,75 +540,6 @@ class CheckModelPointsTest(unittest.TestCase):
                     self.run_check('echo "OK -3.5 1 -2.000001"')[1], "OK")
                 self.assertEqual(
                     self.run_check('echo "OK -3.5 1 -2.00001"')[1], "GATE")
-
-    def test_a_known_gap_may_refuse_the_model(self):
-        gap = verify_refs.Gap(verify_refs.WHOLE_MODEL, "test gap")
-        with unittest.mock.patch.dict(KNOWN_GAPS, {MODEL: gap}):
-            _, status, _, _, _, _, notes = self.run_check(
-                'echo "COMPILE_FAIL unsupported function"')
-        self.assertEqual(status, "OK")
-        self.assertIn(f"KNOWN GAP {MODEL}: test gap", notes)
-
-    def test_a_known_gap_that_passes_is_reported(self):
-        for excuses in (verify_refs.WHOLE_MODEL, verify_refs.WRITE_ARRAY):
-            gap = verify_refs.Gap(excuses, "test gap")
-            with self.subTest(excuses=excuses), \
-                    unittest.mock.patch.dict(KNOWN_GAPS, {MODEL: gap}):
-                _, status, _, _, _, detail, _ = self.run_check(
-                    'echo "OK -3.5 1 -2"')
-                self.assertEqual(status, "GAP_CLOSED")
-                self.assertIn(MODEL, detail)
-
-    def test_a_known_gap_still_may_not_crash(self):
-        for excuses in (verify_refs.WHOLE_MODEL, verify_refs.WRITE_ARRAY):
-            gap = verify_refs.Gap(excuses, "test gap")
-            with self.subTest(excuses=excuses), \
-                    unittest.mock.patch.dict(KNOWN_GAPS, {MODEL: gap}):
-                _, status, _, _, _, detail, _ = self.run_check('kill -SEGV $$')
-                self.assertEqual(status, "CRASH")
-                self.assertIn("signal 11", detail)
-
-    # What stanli_check reports for a model whose generated quantities
-    # call a function that only the interpreter knows, and it throws.
-    WA_GAP = (compiled(["generated quantities (unsupported f)"], "graph",
-                       "generated quantities (unsupported f)")
-              + 'if [ -n "$wa" ]; then echo "WANAMES FAIL unsupported f"; '
-                'echo "WAVALS FAIL"; fi\n')
-
-    def test_a_write_array_gap_excuses_only_the_write_array(self):
-        gap = verify_refs.Gap(verify_refs.WRITE_ARRAY, "test gap")
-        with unittest.mock.patch.dict(KNOWN_GAPS, {MODEL: gap}):
-            _, status, _, _, _, _, notes = self.run_check(
-                self.WA_GAP + 'echo "OK -3.5 1 -2"', wa=False)
-            self.assertEqual(status, "OK")
-            self.assertIn(f"KNOWN GAP {MODEL}: test gap", notes)
-            # lp and the gradient are still compared, at every point.
-            for body in ('echo "OK -3.6 1 -2"',
-                         'if [ "$point" = 2 ]; then echo "OK -3.5 1 -2.1"; '
-                         'else echo "OK -3.5 1 -2"; fi'):
-                with self.subTest(body=body):
-                    self.assertEqual(self.run_check(self.WA_GAP + body,
-                                                    wa=False)[1], "GATE")
-            # A log density that runs through the interpreter is not part
-            # of the gap.
-            other = compiled(["generated quantities (unsupported f)",
-                              "the ODE right-hand side g (unsupported h)"],
-                             "graph", "generated quantities (unsupported f)")
-            body = (other + 'if [ -n "$wa" ]; then echo "WANAMES FAIL x"; '
-                    'echo "WAVALS FAIL"; fi\necho "OK -3.5 1 -2"')
-            self.assertEqual(self.run_check(body, wa=False)[1], "INTERPRETER")
-            # Neither is a model that stanli refuses.
-            self.assertEqual(
-                self.run_check('echo "COMPILE_FAIL unsupported function"')[1],
-                "RUN_FAIL")
-
-    def test_a_gap_says_what_it_excuses(self):
-        with self.assertRaises(ValueError):
-            verify_refs.Gap("generated quantities", "test gap")
-        for gap in KNOWN_GAPS.values():
-            self.assertIn(gap.excuses, (verify_refs.WRITE_ARRAY,
-                                        verify_refs.WHOLE_MODEL))
-
 
 class CmDdmGateTest(unittest.TestCase):
     """cm_ddm against its real recording and gates (numerical_gates.py).
@@ -987,18 +913,9 @@ class BatchedPointsTest(unittest.TestCase):
         for body in ('if [ "$point" = 1 ]; then echo "OK -3.5 1 -2.5"; '
                      'else echo "OK -3.5 1 -2"; fi',
                      'echo "mother = $point"\necho "OK -3.5 1 -2"',
-                     'echo "OK -3.5 1"',
-                     compiled(["generated quantities"])
-                     + 'echo "OK -3.5 1 -2"'):
+                     'echo "OK -3.5 1"'):
             with self.subTest(body=body):
                 self.assert_lossless(body)
-
-    def test_a_quarantined_point_still_runs_alone(self):
-        with unittest.mock.patch.dict(verify_refs.QUARANTINED,
-                                      {(MODEL, 1): "a test"}):
-            result, runs = self.replay('echo "OK -3.5 1 -2"')
-        self.assertEqual(result[1], "OK")
-        self.assertEqual(self.kinds(runs), ["batch 0,2", "point 1"])
 
 
 class PairDevTest(unittest.TestCase):
@@ -1774,24 +1691,6 @@ class CorpusOptionsTest(unittest.TestCase):
         self.assertEqual(result[1], "GATE")
         self.assertIn("grad[2] g(real)=>real", result[5])
 
-    def test_interpreter_use_must_match_the_expectation(self):
-        interp = compiled(["transformed parameters"])
-        self.assertEqual(self.run_check(self.row("1 2", interp), wa=False)[1],
-                         "INTERPRETER")
-        self.assertEqual(self.run_check(self.row("1 2"), wa=False,
-                                        interpreted=True)[1], "INTERPRETER")
-        self.assertEqual(self.run_check(self.row("1 2", interp), wa=False,
-                                        interpreted=True)[1], "OK")
-        # A write_array fallback counts too, unless a write_array gap
-        # excuses it.
-        wa_fallback = compiled(["generated quantities (unsupported f)"],
-                               truncated="generated quantities (unsupported f)")
-        self.assertEqual(self.run_check(self.row("1 2", wa_fallback),
-                                        wa=False)[1], "INTERPRETER")
-        note = 'echo "write_array interpreted" >&2\n'
-        self.assertEqual(self.run_check(self.row("1 2", note), wa=False)[1],
-                         "OK")
-
     def test_a_run_that_writes_no_compile_record_is_a_crash(self):
         result = self.run_check(self.row("1 2", 'rm -f "$status"\n'),
                                 wa=False)
@@ -1859,7 +1758,7 @@ class WriteArrayHeaderTest(unittest.TestCase):
         def run(argv, **_):
             status = pathlib.Path(argv[argv.index("--status-json") + 1])
             status.write_text(json.dumps(
-                {"record": "compile", "ok": True, "interpreter_fallbacks": [],
+                {"record": "compile", "ok": True,
                  "write_array": {"section": "graph", "columns": 1,
                                  "truncated": truncated}}) + "\n")
             return unittest.mock.Mock(returncode=0, stdout="theta", stderr="")
@@ -1888,7 +1787,6 @@ class WriteArrayCoverageTest(unittest.TestCase):
 
     def coverage(self, section, truncated=None, wa=None):
         compile_ = {"record": "compile", "ok": True,
-                    "interpreter_fallbacks": [],
                     "write_array": {"section": section, "columns": 2,
                                     "truncated": truncated}}
         point = {"record": "point", "point": 0, "ok": True}

@@ -11,6 +11,7 @@ Run against an installed wheel (CI does) or a local build:
 """
 import ctypes
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -129,6 +130,9 @@ def test_bridgestan_model_sugar():
     try:
         import bridgestan  # noqa: F401
     except ImportError:
+        if os.environ.get("STANLI_REQUIRE_BRIDGESTAN") == "1":
+            raise AssertionError(
+                "STANLI_REQUIRE_BRIDGESTAN=1 but bridgestan is not installed")
         print("skip: bridgestan not installed, sugar not exercised")
         return
     model = stanli.bridgestan_model(stan_code=DATED, name="d",

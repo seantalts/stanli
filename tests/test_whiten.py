@@ -404,7 +404,6 @@ def test_whiten_preserves_construct_opts_and_log_prob_grad_scratch():
     perm = np.array([0])
     chol = scipy.sparse.csc_matrix(np.array([[1.0]]))
     whitened = inner.whiten(q_hat, perm, chol)
-    assert whitened._allow_interpreter == inner._allow_interpreter
     assert whitened._parallel_blas == inner._parallel_blas
     assert whitened._parallel_write_array == inner._parallel_write_array
     assert whitened._threads_per_chain == inner._threads_per_chain
