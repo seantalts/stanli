@@ -1030,4 +1030,308 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   return true;
 }
 
+bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
+                       const Allocation& al, std::string* err) {
+  auto fail = [&](const std::string& msg) {
+    if (err) *err = "regalloc verify: " + msg;
+    return false;
+  };
+  const uint32_t nv = (uint32_t)fn.insts.size();
+  const uint32_t nb = (uint32_t)fn.blocks.size();
+  if (nb == 0) return fail("no blocks");
+  if (al.loc.size() != nv || al.save_slot.size() != nv ||
+      al.alloca_off.size() != nv || al.save_at_def.size() != nv ||
+      al.fused.size() != nv || al.call_saves.size() != nv)
+    return fail("per-value array size mismatch");
+  if (al.loop_head.size() != nb || al.freq.size() != nb)
+    return fail("per-block array size mismatch");
+
+  const std::vector<uint32_t> reach = rpo(fn);
+  std::vector<uint8_t> is_reach(nb, 0);
+  for (uint32_t b : reach) is_reach[b] = 1;
+  if (al.order.empty() || al.order[0] != 0)
+    return fail("layout order must start with entry block 0");
+  std::vector<uint8_t> seen_ord(nb, 0);
+  for (uint32_t b : al.order) {
+    if (b >= nb) return fail("layout order contains out-of-range block");
+    if (seen_ord[b])
+      return fail("layout order duplicates block " + std::to_string(b));
+    seen_ord[b] = 1;
+  }
+  for (uint32_t b : reach) {
+    if (!seen_ord[b])
+      return fail("reachable block " + std::to_string(b) +
+                  " missing from layout order");
+  }
+
+  auto allocatable = [&](int cls, int r) {
+    if (cls < 0 || cls > 1 || r < 0 || r >= 32) return false;
+    for (int i = 0; i < ri.norder[cls]; ++i)
+      if (ri.order[cls][i] == r) return true;
+    return false;
+  };
+  auto preserves = [&](int cls, int r, uint32_t v) {
+    return ((ri.callee_saved[cls] >> r) & 1u) &&
+           ri.callee_saved_bytes[cls] >= value_bytes(fn.insts[v].type, ri);
+  };
+  const int64_t frame_end = (int64_t)base + al.frame_bytes;
+  auto valid_slot = [&](int32_t off, uint32_t v) {
+    const int bytes = value_bytes(fn.insts[v].type, ri);
+    return off >= base && (off % bytes) == 0 &&
+           (int64_t)off + bytes <= frame_end;
+  };
+  auto slots_overlap = [&](int32_t o1, int b1, int32_t o2, int b2) {
+    return o1 < o2 + b2 && o2 < o1 + b1;
+  };
+  auto resolve_imm_base = [&](uint32_t u, std::function<void(uint32_t)> fn_cb) {
+    uint32_t steps = 0;
+    while (u < nv && al.loc[u].kind == Loc::Imm && fn.insts[u].op == Op::Add) {
+      if (++steps > nv) return false;
+      u = fn.insts[u].a;
+    }
+    if (u < nv) fn_cb(u);
+    return true;
+  };
+
+  // Validate per-value locations and fused-compare adjacency.
+  std::vector<uint32_t> def_blk(nv, kNone);
+  for (uint32_t b : al.order) {
+    for (uint32_t p : fn.blocks[b].params) def_blk[p] = b;
+    const auto& bi = fn.blocks[b].insts;
+    for (size_t i = 0; i < bi.size(); ++i) {
+      const uint32_t v = bi[i];
+      def_blk[v] = b;
+      if (al.fused[v]) {
+        if (i + 1 >= bi.size() || !can_fuse_cmp(fn, fn.insts[bi[i + 1]], v, ri))
+          return fail("fused cmp v" + std::to_string(v) +
+                      " not followed by fusable user");
+      }
+    }
+  }
+  for (uint32_t v = 0; v < nv; ++v) {
+    if (def_blk[v] == kNone) continue;
+    const Inst& in = fn.insts[v];
+    if (in.type == Type::Void) continue;
+    const Loc& loc = al.loc[v];
+    const int cls = reg_class(in.type);
+    if (loc.kind == Loc::Reg) {
+      if (!allocatable(cls, loc.reg))
+        return fail("v" + std::to_string(v) + " assigned non-allocatable reg " +
+                    std::to_string(loc.reg));
+    } else if (loc.kind == Loc::Sp) {
+      if (!valid_slot(loc.off, v))
+        return fail("v" + std::to_string(v) + " has invalid spill slot " +
+                    std::to_string(loc.off));
+    } else if (loc.kind == Loc::Imm) {
+      if (remat_inst(fn, in, ri) == Remat::None)
+        return fail("v" + std::to_string(v) +
+                    " marked Loc::Imm but is not rematerializable");
+      uint32_t root = kNone;
+      if (!resolve_imm_base(v, [&](uint32_t r) { root = r; }))
+        return fail("cyclic Loc::Imm Add chain at v" + std::to_string(v));
+      if (in.op == Op::Add) {
+        if (root == kNone)
+          return fail("invalid Loc::Imm base for v" + std::to_string(v));
+        const Loc::Kind rk = al.loc[root].kind;
+        if (rk != Loc::Reg && rk != Loc::Imm &&
+            !(rk == Loc::Sp && addr_fold(fn, in, ri)))
+          return fail("Loc::Imm Add v" + std::to_string(v) + " base v" +
+                      std::to_string(root) + " has invalid loc");
+      }
+    } else if (loc.kind == Loc::Fp) {
+      return fail("unexpected Loc::Fp for v" + std::to_string(v));
+    }
+    if (al.save_slot[v] >= 0) {
+      if (loc.kind != Loc::Reg)
+        return fail("non-register v" + std::to_string(v) + " has save_slot");
+      if (!valid_slot(al.save_slot[v], v))
+        return fail("v" + std::to_string(v) + " has invalid save_slot " +
+                    std::to_string(al.save_slot[v]));
+    }
+  }
+
+  // Independent exact backward liveness over reachable blocks.
+  auto collect_uses = [&](uint32_t b, uint32_t id,
+                          const std::function<void(uint32_t)>& cb) {
+    (void)b;
+    const Inst& in = fn.insts[id];
+    if (in.op == Op::Br || in.op == Op::BrCond) {
+      if (in.op == Op::BrCond && in.a != kNone) cb(in.a);
+      Function::Edge e[2];
+      const int ns = fn.succs(in, e);
+      for (int k = 0; k < ns; ++k)
+        for (uint32_t i = 0; i < e[k].n; ++i) cb(e[k].args[i]);
+      return;
+    }
+    for_each_reg_operand(fn, in, ri, cb);
+  };
+  auto is_tracked_use = [&](uint32_t u) {
+    return u < nv && !al.fused[u] && fn.insts[u].type != Type::Void;
+  };
+
+  std::vector<std::vector<uint32_t>> live_in(nb), live_out(nb);
+  auto add_unique = [](std::vector<uint32_t>& s, uint32_t v) {
+    for (uint32_t x : s)
+      if (x == v) return false;
+    s.push_back(v);
+    return true;
+  };
+  auto remove_val = [](std::vector<uint32_t>& s, uint32_t v) {
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == v) {
+        s[i] = s.back();
+        s.pop_back();
+        return;
+      }
+    }
+  };
+  bool changed = true;
+  std::vector<uint32_t> cur;
+  while (changed) {
+    changed = false;
+    for (size_t idx = al.order.size(); idx-- > 0;) {
+      const uint32_t b = al.order[idx];
+      if (!is_reach[b]) continue;
+      Function::Edge e[2];
+      const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
+      std::vector<uint32_t> out_b;
+      for (int k = 0; k < ns; ++k) {
+        const uint32_t t = e[k].block;
+        const auto& tp = fn.blocks[t].params;
+        for (uint32_t v : live_in[t]) {
+          bool is_p = false;
+          for (uint32_t p : tp) is_p |= (p == v);
+          if (!is_p) add_unique(out_b, v);
+        }
+      }
+      if (out_b.size() != live_out[b].size()) {
+        live_out[b] = out_b;
+        changed = true;
+      }
+      cur = live_out[b];
+      const auto& bi = fn.blocks[b].insts;
+      for (size_t ii = bi.size(); ii-- > 0;) {
+        const uint32_t id = bi[ii];
+        if (!al.fused[id]) remove_val(cur, id);
+        bool cyc = false;
+        collect_uses(b, id, [&](uint32_t u) {
+          if (is_tracked_use(u)) {
+            if (!resolve_imm_base(u, [&](uint32_t r) {
+                  if (is_tracked_use(r) && al.loc[r].kind != Loc::Imm)
+                    add_unique(cur, r);
+                }))
+              cyc = true;
+          }
+        });
+        if (cyc) return fail("cyclic Loc::Imm chain");
+      }
+      if (cur.size() != live_in[b].size()) {
+        live_in[b] = std::move(cur);
+        changed = true;
+      }
+    }
+  }
+
+  // Verify no live physical register or stack-slot conflicts and valid
+  // preservation across calls.
+  auto check_no_conflict = [&](uint32_t v, const std::vector<uint32_t>& live) {
+    const Loc& lv = al.loc[v];
+    if (lv.kind == Loc::None || lv.kind == Loc::Imm) return true;
+    const int cv = reg_class(fn.insts[v].type);
+    const int bv = value_bytes(fn.insts[v].type, ri);
+    const int32_t sv = al.save_slot[v];
+    for (uint32_t u : live) {
+      if (u == v) continue;
+      const Loc& lu = al.loc[u];
+      if (lv.kind == Loc::Reg && lu.kind == Loc::Reg &&
+          cv == reg_class(fn.insts[u].type) && lv.reg == lu.reg) {
+        return fail("register conflict between v" + std::to_string(v) +
+                    " and v" + std::to_string(u) + " on reg " +
+                    std::to_string(lv.reg));
+      }
+      const int bu = value_bytes(fn.insts[u].type, ri);
+      const int32_t su = al.save_slot[u];
+      if (lv.kind == Loc::Sp && lu.kind == Loc::Sp &&
+          slots_overlap(lv.off, bv, lu.off, bu)) {
+        return fail("spill slot overlap between v" + std::to_string(v) +
+                    " and v" + std::to_string(u));
+      }
+      if (lv.kind == Loc::Sp && su >= 0 && slots_overlap(lv.off, bv, su, bu)) {
+        return fail("spill/save slot overlap between v" + std::to_string(v) +
+                    " and v" + std::to_string(u));
+      }
+      if (sv >= 0 && lu.kind == Loc::Sp && slots_overlap(sv, bv, lu.off, bu)) {
+        return fail("save/spill slot overlap between v" + std::to_string(v) +
+                    " and v" + std::to_string(u));
+      }
+      if (sv >= 0 && su >= 0 && slots_overlap(sv, bv, su, bu)) {
+        return fail("save slot overlap between v" + std::to_string(v) +
+                    " and v" + std::to_string(u));
+      }
+    }
+    return true;
+  };
+
+  for (uint32_t b : al.order) {
+    if (!is_reach[b]) continue;
+    cur = live_out[b];
+    const auto& bi = fn.blocks[b].insts;
+    for (size_t ii = bi.size(); ii-- > 0;) {
+      const uint32_t id = bi[ii];
+      const Inst& in = fn.insts[id];
+      if (in.op == Op::Call) {
+        if (in.type != Type::Void && !check_no_conflict(id, cur)) return false;
+        remove_val(cur, id);
+        for (uint32_t sv : al.call_saves[id]) {
+          if (sv >= nv || al.loc[sv].kind != Loc::Reg ||
+              al.save_slot[sv] < base)
+            return fail("invalid call_saves entry v" + std::to_string(sv) +
+                        " at call v" + std::to_string(id));
+        }
+        for (uint32_t v : cur) {
+          const Loc& lv = al.loc[v];
+          if (lv.kind != Loc::Reg) continue;
+          const int cls = reg_class(fn.insts[v].type);
+          if (preserves(cls, lv.reg, v)) continue;
+          bool saved = false;
+          for (uint32_t sv : al.call_saves[id]) saved |= (sv == v);
+          if (!saved || al.save_slot[v] < base)
+            return fail("v" + std::to_string(v) + " live across call v" +
+                        std::to_string(id) +
+                        " in caller-saved reg without call_save");
+        }
+      } else if (!al.fused[id]) {
+        if (in.type != Type::Void && !check_no_conflict(id, cur)) return false;
+        remove_val(cur, id);
+      }
+      bool ok = true;
+      collect_uses(b, id, [&](uint32_t u) {
+        if (!ok || !is_tracked_use(u)) return;
+        if (al.loc[u].kind == Loc::None) {
+          ok = fail("used operand v" + std::to_string(u) + " at v" +
+                    std::to_string(id) + " has Loc::None");
+          return;
+        }
+        if (!resolve_imm_base(u, [&](uint32_t r) {
+              if (!is_tracked_use(r) || al.loc[r].kind == Loc::Imm) return;
+              if (al.loc[r].kind == Loc::None) {
+                ok = fail("Loc::Imm base v" + std::to_string(r) +
+                          " has Loc::None");
+                return;
+              }
+              add_unique(cur, r);
+            }))
+          ok = fail("cyclic Loc::Imm chain");
+      });
+      if (!ok) return false;
+    }
+    const auto& bp = fn.blocks[b].params;
+    for (uint32_t p : bp) {
+      if (!check_no_conflict(p, cur)) return false;
+      remove_val(cur, p);
+    }
+  }
+  return true;
+}
+
 }  // namespace veclift

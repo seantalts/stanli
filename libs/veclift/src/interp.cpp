@@ -2,12 +2,18 @@
 #include "veclift/interp.hpp"
 
 #include <cstring>
+#include <unordered_map>
 
 namespace veclift {
 
 namespace {
 struct Lanes {
   uint64_t l[8];
+};
+struct ByteTag {
+  uint8_t alias = 0;
+  bool written = false;
+  bool readonly_seen = false;
 };
 }  // namespace
 
@@ -46,6 +52,42 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
   uint32_t b = 0;
   uint64_t steps = 0;
   std::vector<Lanes> tmp;
+  std::unordered_map<uintptr_t, ByteTag> byte_tags;
+  auto check_mem_access = [&](uint8_t* ptr, int nbytes, bool is_st,
+                              uint32_t inst_id, const Inst& in) -> bool {
+    if (!opt.check_mem_tags) return true;
+    const uint8_t cls = alias_class(in);
+    const bool ro = !is_st && (in.aux2 & kMemReadonly) != 0;
+    const uintptr_t base_addr = (uintptr_t)ptr;
+    for (int i = 0; i < nbytes; ++i) {
+      ByteTag& t = byte_tags[base_addr + (uintptr_t)i];
+      if (cls != 0 && t.alias != 0 && t.alias != cls) {
+        if (err)
+          *err = "memory tag violation: conflicting alias classes (" +
+                 std::to_string(t.alias) + " vs " + std::to_string(cls) +
+                 " at v" + std::to_string(inst_id) + ")";
+        return false;
+      }
+      if (is_st && t.readonly_seen) {
+        if (err)
+          *err = "memory tag violation: store to readonly byte (v" +
+                 std::to_string(inst_id) + ")";
+        return false;
+      }
+      if (ro && t.written) {
+        if (err)
+          *err =
+              "memory tag violation: readonly load of previously stored byte "
+              "(v" +
+              std::to_string(inst_id) + ")";
+        return false;
+      }
+      if (cls != 0) t.alias = cls;
+      if (is_st) t.written = true;
+      if (ro) t.readonly_seen = true;
+    }
+    return true;
+  };
   while (true) {
     const BlockData& bd = fn.blocks[b];
     for (uint32_t id : bd.insts) {
@@ -137,23 +179,27 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
                             : (int64_t)(int32_t)in.b;
           uint8_t* p = const_cast<uint8_t*>(base) + off;
           if (in.op == Op::Load8Z) {
+            if (!check_mem_access(p, 1, false, id, in)) return false;
             uint8_t x;
             std::memcpy(&x, p, 1);
             r.l[0] = (uint64_t)x;
             break;
           }
           if (in.op == Op::Load16Z) {
+            if (!check_mem_access(p, 2, false, id, in)) return false;
             uint16_t x;
             std::memcpy(&x, p, 2);
             r.l[0] = (uint64_t)x;
             break;
           }
           if (in.op == Op::Store8) {
+            if (!check_mem_access(p, 1, true, id, in)) return false;
             const uint8_t x = (uint8_t)v[in.c].l[0];
             std::memcpy(p, &x, 1);
             break;
           }
           if (in.op == Op::Store16) {
+            if (!check_mem_access(p, 2, true, id, in)) return false;
             const uint16_t x = (uint16_t)v[in.c].l[0];
             std::memcpy(p, &x, 2);
             break;
@@ -161,6 +207,8 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
           const Type lane = sem::lane_type(in.type);
           const int sz = lane == Type::I32 ? 4 : 8;
           const int cnt = is_vector(in.type) ? W : 1;
+          if (!check_mem_access(p, sz * cnt, in.op != Op::Load, id, in))
+            return false;
           if (in.op == Op::Load) {
             for (int k = 0; k < cnt; ++k) {
               if (sz == 4) {

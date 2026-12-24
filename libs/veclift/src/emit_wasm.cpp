@@ -1220,9 +1220,17 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
       for (int& b : passes.promote_budget)
         if (b < 0) b = 64;
       optimize(fn, passes);
+      if (opt.verify_each && !verify(fn, err)) {
+        if (err) *err = wf.name + ": post-optimize: " + *err;
+        return false;
+      }
     }
     if (!legalize(fn, target)) {
       if (err) *err = "no helper functions for WebAssembly";
+      return false;
+    }
+    if (opt.verify_each && !verify(fn, err)) {
+      if (err) *err = wf.name + ": post-legalize: " + *err;
       return false;
     }
     // The calls that can run: FnEmitter emits the reachable blocks only.

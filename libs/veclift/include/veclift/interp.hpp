@@ -22,6 +22,10 @@ struct InterpOptions {
   // Maps each called function pointer to a thunk (see thunk_for).
   std::vector<std::pair<const void*, Thunk>> thunks;
   uint64_t max_steps = 0;  // 0: unlimited
+  // Testing/verification aid: record per-byte alias classes and readonly /
+  // written state, failing on alias-class conflicts, writes to readonly bytes,
+  // or readonly loads of previously written bytes.
+  bool check_mem_tags = false;
 };
 
 // Runs fn with W lanes (which must equal fn.lanes) on scalar arguments

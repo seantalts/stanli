@@ -70,6 +70,7 @@ inline std::vector<Target> runnable_targets(int lanes) {
     all.push_back(Target::x64_sse2(abi));
     all.push_back(Target::x64_sse41(abi));
     all.push_back(Target::x64_avx2(abi));
+    all.push_back(Target::x64_avx512(abi));
   }
 #endif
   std::vector<Target> out;
@@ -240,6 +241,7 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
             mix64((uint64_t)o * 0x51ED + std::hash<std::string>()(what));
       co.far_branches = o == 3;
       co.loop_align = o == 2 ? 64 : -1;
+      co.verify_each = true;
       Code code;
       if (!compile(f, t, code, &err, co)) {
         std::printf("%s [%s opt=%d]: compile failed: %s\n", what.c_str(),

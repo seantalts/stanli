@@ -72,6 +72,9 @@ struct CompileOptions {
   // Each hot loop header starts at a multiple of this many bytes (a power
   // of two; 0 or 1: no padding; -1: the target's default).
   int loop_align = -1;
+  // Testing/verification aid: verify the IR after optimize(), legalize() and
+  // close_loops(), and verify the register allocation after allocate().
+  bool verify_each = false;
 };
 
 struct CompileTimes {  // microseconds per phase (filled when non-null)

@@ -5028,6 +5028,240 @@ void test_vmovemask() {
   }
 }
 
+void test_addr_fold_clears_movable() {
+  const MemTag kRo{1, /*readonly=*/true, /*movable=*/true};
+  const int W = Target::host().lanes;
+  for (int kind = 0; kind < 2; ++kind) {
+    const std::string what =
+        std::string("addr fold clears movable ") + (kind ? "indexed" : "const");
+    const Sig sig{Type::F64, {Type::I64, Type::I64, Type::I64}};
+    Function fn;
+    uint32_t pre = 0;
+    {
+      Builder b(fn, W, sig);
+      Value n = b.arg(0), p = b.arg(1), k = b.arg(2);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block();
+      pre = b.current().id;
+      b.br(h, {b.ci64(0), b.cf64(0)});
+      b.set_block(h);
+      Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      Value q = kind == 0 ? b.add(p, b.ci64(8)) : b.add(p, b.shl(k, b.ci64(3)));
+      Value v = b.add(b.load(Type::F64, q, 0, kRo), b.i64_to_f64(q));
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+      b.set_block(done);
+      b.ret(acc);
+    }
+    Function once = fn;
+    optimize(once);
+    std::string err;
+    expect(verify(once, &err), what + ": verifies: " + err);
+    expect(count_op(once, Op::Load, {pre}) == 0,
+           what + ": load must not hoist into preheader");
+    bool any_movable = false;
+    for (const BlockData& bd : once.blocks)
+      for (uint32_t id : bd.insts)
+        if (once.insts[id].op == Op::Load &&
+            (once.insts[id].aux2 & kMemMovable))
+          any_movable = true;
+    expect(!any_movable, what + ": folded load must drop kMemMovable");
+    // Run a second optimize() and verify it still does not hoist.
+    Function twice = once;
+    optimize(twice);
+    expect(count_op(twice, Op::Load, {pre}) == 0,
+           what + ": load must not hoist on second optimize()");
+    if (install_supported() && host_can_run(Target::host())) {
+      Code code;
+      CompileOptions co;
+      co.verify_each = true;
+      expect(compile(fn, Target::host(), code, &err, co),
+             what + ": compile: " + err);
+      ExecMem m;
+      if (install(code, m, &err)) {
+        using F = double (*)(int64_t, int64_t, int64_t);
+        const double got = entry_as<F>(m)(0, 0, 1);
+        ++g_runs;
+        expect(got == 0.0, what + ": expected 0.0 for zero-trip null ptr");
+      } else {
+        expect(false, what + ": install: " + err);
+      }
+    }
+  }
+}
+
+void test_verify_each_compile() {
+  const Target t = Target::x64_sse2(Target::host_abi());
+  Function fn;
+  {
+    Builder b(fn, t.lanes, {Type::F64, {Type::F64, Type::F64, Type::F64}});
+    Value x = b.arg(0), y = b.arg(1), z = b.arg(2);
+    Value f = b.fma(x, y, z, FmaKind::MulAdd);
+    b.ret(b.floor(f));
+  }
+  Code code;
+  std::string err;
+  CompileOptions co;
+  co.optimize = true;
+  co.verify_each = true;
+  expect(compile(fn, t, code, &err, co),
+         "verify_each compile (x64-sse2 legalize): " + err);
+}
+
+static double dummy_callee(double x) { return x + 1.0; }
+
+void test_verify_allocation() {
+  const Target t = Target::host();
+  if (t.isa == Isa::Wasm) return;
+  const RegInfo ri = reg_info(t);
+  Function fn;
+  uint32_t v_a = 0, v_b = 0, v_mul = 0, v_call = 0;
+  {
+    Builder b(fn, t.lanes, {Type::F64, {Type::F64, Type::F64}});
+    Value x = b.arg(0), y = b.arg(1);
+    Value m = b.mul(x, y);
+    Value s = b.add(x, y);
+    Sig csig{Type::F64, {Type::F64}};
+    Value c = b.call((const void*)&dummy_callee, csig, {m});
+    v_a = m.id;
+    v_b = s.id;
+    v_mul = m.id;
+    v_call = c.id;
+    b.ret(b.add(c, s));
+  }
+  Allocation good;
+  std::string err;
+  expect(allocate(fn, ri, 0, good, &err),
+         "verify_alloc baseline allocate: " + err);
+  expect(verify_allocation(fn, ri, 0, good, &err),
+         "verify_alloc baseline check: " + err);
+
+  // 1) Missing block in layout order (use a 2-block fn).
+  {
+    Function f2;
+    {
+      Builder b(f2, t.lanes, {Type::I64, {Type::I64}});
+      Block done = b.block({Type::I64});
+      b.br(done, {b.arg(0)});
+      b.set_block(done);
+      b.ret(b.param(done, 0));
+    }
+    Allocation al;
+    expect(allocate(f2, ri, 0, al, &err), "verify_alloc 2-block allocate");
+    al.order.pop_back();
+    expect(!verify_allocation(f2, ri, 0, al, &err),
+           "verify_alloc must reject missing block");
+  }
+
+  // 2) Register conflict between simultaneously live values (v_a and v_b).
+  if (good.loc[v_a].kind == Loc::Reg && good.loc[v_b].kind == Loc::Reg) {
+    Allocation bad = good;
+    bad.loc[v_b] = bad.loc[v_a];
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject live register conflict");
+  }
+
+  // 3) Spill slot overlap between simultaneously live values (v_a and v_b).
+  {
+    Allocation bad = good;
+    bad.frame_bytes = std::max(bad.frame_bytes, 64);
+    bad.loc[v_a] = Loc::sp(0);
+    bad.save_slot[v_a] = -1;
+    bad.loc[v_b] = Loc::sp(0);
+    bad.save_slot[v_b] = -1;
+    bad.call_saves[v_call].clear();
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject overlapping spill slots");
+  }
+
+  // 4) Caller-saved live across call without call_saves.
+  {
+    int caller_saved_fp = -1;
+    for (int i = 0; i < ri.norder[1]; ++i) {
+      const int r = ri.order[1][i];
+      if (!((ri.callee_saved[1] >> r) & 1u) ||
+          ri.callee_saved_bytes[1] < value_bytes(Type::F64, ri)) {
+        caller_saved_fp = r;
+        break;
+      }
+    }
+    if (caller_saved_fp >= 0) {
+      Allocation bad = good;
+      bad.loc[v_b] = Loc::r(caller_saved_fp);
+      bad.save_slot[v_b] = -1;
+      bad.call_saves[v_call].clear();
+      expect(!verify_allocation(fn, ri, 0, bad, &err),
+             "verify_alloc must reject unsaved caller-saved reg across call");
+    }
+  }
+
+  // 5) Non-rematerializable op marked Loc::Imm.
+  {
+    Allocation bad = good;
+    bad.loc[v_mul] = Loc::imm(v_mul);
+    expect(!verify_allocation(fn, ri, 0, bad, &err),
+           "verify_alloc must reject non-remat Loc::Imm");
+  }
+}
+
+void test_interp_mem_tags() {
+  const int W = 2;
+  const Sig sig{Type::F64, {Type::I64, Type::I64}};
+  double in_buf[2] = {3.0, 4.0};
+  double out_buf[2] = {0.0, 0.0};
+  uint64_t args[2] = {(uint64_t)(uintptr_t)in_buf,
+                      (uint64_t)(uintptr_t)out_buf};
+  InterpOptions io;
+  io.check_mem_tags = true;
+  uint64_t ret = 0;
+  std::string err;
+
+  // Clean run: distinct alias classes + readonly load + writable store.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(0), 0, MemTag{1, true, true});
+    b.store(x, b.arg(1), 0, MemTag{2, false, true});
+    b.ret(x);
+    expect(interp(fn, W, args, &ret, &err, io), "mem tags clean: " + err);
+  }
+  // Conflicting alias classes on the same byte.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(0), 0, MemTag{1, false, false});
+    Value y = b.load(Type::F64, b.arg(0), 0, MemTag{2, false, false});
+    b.ret(b.add(x, y));
+    expect(!interp(fn, W, args, &ret, &err, io) &&
+               err.find("conflicting alias classes") != std::string::npos,
+           "mem tags alias conflict must fail, got: " + err);
+  }
+  // Store to a byte previously loaded as readonly.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    Value x = b.load(Type::F64, b.arg(1), 0, MemTag{1, true, false});
+    b.store(x, b.arg(1), 0, MemTag{1, false, false});
+    b.ret(x);
+    expect(!interp(fn, W, args, &ret, &err, io) &&
+               err.find("store to readonly") != std::string::npos,
+           "mem tags write-to-readonly must fail, got: " + err);
+  }
+  // Readonly load of a byte previously written.
+  {
+    Function fn;
+    Builder b(fn, W, sig);
+    b.store(b.cf64(1.0), b.arg(1), 0, MemTag{1, false, false});
+    Value x = b.load(Type::F64, b.arg(1), 0, MemTag{1, true, false});
+    b.ret(x);
+    expect(
+        !interp(fn, W, args, &ret, &err, io) &&
+            err.find("readonly load of previously stored") != std::string::npos,
+        "mem tags readonly-after-store must fail, got: " + err);
+  }
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -5084,6 +5318,10 @@ int main() {
   test_x64_mem_encodings();
   test_narrow_memory();
   test_vmovemask();
+  test_addr_fold_clears_movable();
+  test_verify_each_compile();
+  test_verify_allocation();
+  test_interp_mem_tags();
   g_fail += wasm_report("veclift unit");
   g_fail += native_report("veclift unit", g_runs);
   std::printf("veclift unit: %d cases, %d native runs on", g_cases, g_runs);

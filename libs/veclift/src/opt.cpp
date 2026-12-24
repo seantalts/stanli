@@ -362,11 +362,16 @@ bool Opt::simplify(uint32_t id) {
       if (in.aux2 & kMemIndexed) return false;
       const Inst& base = fn_.insts[in.a];
       if (base.op != Op::Add || base.type != Type::I64) return false;
+      const auto same_block = [&](uint32_t x, uint32_t y) {
+        return x < def_blk_.size() && y < def_blk_.size() &&
+               def_blk_[x] != kNone && def_blk_[x] == def_blk_[y];
+      };
       if (is_c(base.b)) {
         // Wrapping sum (the IR's add wraps), then a range check.
         const int64_t d = (int64_t)((uint64_t)(int64_t)(int32_t)in.b +
                                     fn_.const_bits(base.b));
         if (d >= INT32_MIN && d <= INT32_MAX) {
+          if (!same_block(base.a, in.a)) in.aux2 &= (uint8_t)~kMemMovable;
           in.b = (uint32_t)(int32_t)d;
           in.a = base.a;
         }
@@ -380,7 +385,9 @@ bool Opt::simplify(uint32_t id) {
         idx = q.a;
         s = (int)(cb(q.b) & 63);
       }
-      in.aux2 |= kMemIndexed;  // the tag stays
+      if (!same_block(base.a, in.a) || !same_block(idx, in.a))
+        in.aux2 &= (uint8_t)~kMemMovable;
+      in.aux2 |= kMemIndexed;
       in.aux = (uint8_t)s;
       in.b = idx;
       in.a = base.a;
@@ -1713,6 +1720,11 @@ void Opt::resolve() {
 // every block or in those of fwd_only.
 void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
   const std::vector<uint32_t> order = rpo(fn_);
+  def_blk_.assign(fn_.insts.size(), kNone);
+  for (uint32_t b : order) {
+    for (uint32_t p : fn_.blocks[b].params) def_blk_[p] = b;
+    for (uint32_t id : fn_.blocks[b].insts) def_blk_[id] = b;
+  }
   const std::vector<uint32_t> idom = dominators(fn_, order);
   std::vector<std::vector<uint32_t>> kids(fn_.blocks.size());
   for (uint32_t b : order)
