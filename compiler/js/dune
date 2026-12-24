@@ -11,6 +11,7 @@
  (modules
   portable_mir
   portable_mir_tags
+  stanli_ir
   stanli_pipeline
   stanli_transform_mir
   stanli_tuples))

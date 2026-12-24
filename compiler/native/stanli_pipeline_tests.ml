@@ -25,7 +25,7 @@ let lower code =
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile"
 
-let encode mir = Portable_mir.encode mir
+let encode mir = Portable_mir.encode (Stanli_ir.of_mir mir)
 
 let compile_result ~passes code =
   Stanli_pipeline.compile_mir ~passes
