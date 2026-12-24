@@ -195,7 +195,7 @@ class KinsolSolve {
     CHECK_KINSOL_CALL(KINSetJacFn(mem_, &jacobian));
     for (int i = 0; i < N_; i++) NV_Ith_S(nv_x_, i) = x(i);
     const int flag = KINSol(mem_, nv_x_, KIN_LINESEARCH, scaling_, scaling_);
-    if (error_) std::rethrow_exception(error_);
+    cb_err_.rethrow();
     kinsol_check(flag, "KINSol", max_num_steps);
     Eigen::VectorXd solution(N_);
     for (int i = 0; i < N_; i++) solution(i) = NV_Ith_S(nv_x_, i);
@@ -214,13 +214,7 @@ class KinsolSolve {
   template <typename Fn>
   static int guarded(void* user, Fn&& fn) {
     auto* self = static_cast<KinsolSolve*>(user);
-    try {
-      fn(*self);
-      return 0;
-    } catch (...) {
-      self->error_ = std::current_exception();
-      return -1;
-    }
+    return self->cb_err_.guard([&] { fn(*self); });
   }
   static int f_system(N_Vector x, N_Vector f_eval, void* user) {
     return guarded(user, [&](KinsolSolve& k) {
@@ -257,7 +251,7 @@ class KinsolSolve {
   N_Vector nv_x_ = nullptr;
   Eigen::VectorXd f_;
   Eigen::MatrixXd Jf_x_;
-  std::exception_ptr error_;
+  CallbackError cb_err_;
 };
 
 // solve_newton_tol's checks and kinsol_solve.

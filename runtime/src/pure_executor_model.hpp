@@ -38,7 +38,7 @@ class PureExecutorModel {
     try {
       return ex_->forward();
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       return -std::numeric_limits<double>::infinity();
     }
   }
@@ -51,7 +51,7 @@ class PureExecutorModel {
     try {
       f = ex_->gradient(grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();
     }
@@ -137,7 +137,7 @@ class PureExecutorModel {
     try {
       f = ex_->handle_fast_grad_error(rc, x.data(), grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       report_rejection_(e, logger);
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();
@@ -153,7 +153,7 @@ class PureExecutorModel {
     try {
       f = ex_->gradient(grad_f.data());
     } catch (const std::exception& e) {
-      if (ends_run(e)) throw;
+      if (!rejects_point(e)) throw;
       report_rejection_(e, logger);
       f = -std::numeric_limits<double>::infinity();
       grad_f.setZero();

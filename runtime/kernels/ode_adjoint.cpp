@@ -160,7 +160,7 @@ class DirectAdjoint {
     seed_.resize((size_t)S);
     vjp_y_.resize((size_t)S);
     vjp_yB_.resize((size_t)S);
-    error_ = nullptr;
+    cb_err_.clear();
     // Stan Math checks the parameters and data once its solver exists, and
     // the right-hand side's length at its first call; neither can fail in
     // between.
@@ -361,11 +361,7 @@ class DirectAdjoint {
   // the exception that a callback raised inside it: Stan Math's callbacks
   // throw through CVODES, ours return -1 and keep the exception.
   void check(int flag, const char* call) {
-    if (error_) {
-      std::exception_ptr e = error_;
-      error_ = nullptr;
-      std::rethrow_exception(e);
-    }
+    cb_err_.rethrow();
     stan::math::cvodes_check(flag, call);
   }
 
@@ -575,13 +571,7 @@ class DirectAdjoint {
   template <typename Fn>
   static int guarded(void* user, Fn&& fn) {
     auto* self = static_cast<DirectAdjoint*>(user);
-    try {
-      fn(*self);
-      return 0;
-    } catch (...) {
-      self->error_ = std::current_exception();
-      return -1;
-    }
+    return self->cb_err_.guard([&] { fn(*self); });
   }
   static int cv_rhs(realtype t, N_Vector y, N_Vector ydot, void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
@@ -662,7 +652,7 @@ class DirectAdjoint {
   int index_backward_ = 0;
   bool backward_initialized_ = false;
   bool valid_ = false;
-  std::exception_ptr error_;
+  CallbackError cb_err_;
   OdeAdjointMemoryCounts counts_;
 };
 

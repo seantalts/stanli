@@ -11,6 +11,7 @@
 //   * the whole pipeline on tests/fixtures/wanames.stan, whose expected
 //     header was taken verbatim from a CmdStan run of the same model.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "portable_mir_writer.hpp"
 #include "stanlir_census.hpp"
 #include "stdout_capture.hpp"
@@ -61,12 +62,7 @@ void expect_idx(const std::string& what, size_t got, size_t want) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 stanli::DataMap bound_check_data(int N = 1, int M = 1, int R = 1, int C = 1,
                                  int BR = 1, int BC = 1) {

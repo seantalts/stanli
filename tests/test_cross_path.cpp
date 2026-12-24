@@ -17,6 +17,7 @@
 // each configuration changes.
 #include "cross_path.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/mir.hpp>
 #include <stanli/mir_decode.hpp>
 
@@ -41,12 +42,7 @@ void expect(bool ok, const std::string& what) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // Data for a fixture that checks in none: every integer 1, every real 0.5,
 // every size a literal or an integer set earlier. Empty when an input has

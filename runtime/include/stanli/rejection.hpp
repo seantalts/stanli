@@ -6,11 +6,9 @@
 
 namespace stanli {
 
-// Stan Math reports that a model cannot be evaluated at a point with
-// std::domain_error, std::invalid_argument, std::out_of_range or
-// std::length_error, or a std::runtime_error, and Stan's algorithms reject
-// the point. Any other std::logic_error, chiefly a bare one, is stanli's own
-// invariant failing: a bug, which must not pass as a rejected point.
+// Any std::logic_error other than Stan Math's argument/size exceptions is
+// stanli's own invariant failing: a bug, which must be reported as an
+// internal error rather than a model domain error.
 inline bool is_internal_error(const std::exception& e) {
   return dynamic_cast<const std::logic_error*>(&e) != nullptr &&
          dynamic_cast<const std::domain_error*>(&e) == nullptr &&
@@ -21,17 +19,23 @@ inline bool is_internal_error(const std::exception& e) {
 
 // What a model's fatal_error() throws, and what stanli throws for a
 // construct that it cannot evaluate at run time. Stan's algorithms reject a
-// point only on a domain error, so these end the run with their message
-// instead of rejecting the point.
+// point only on std::domain_error (matching base_hamiltonian.hpp and bfgs.hpp),
+// so these end the run with their message instead of rejecting the point.
 class FatalError : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
 
-// Whether an algorithm must pass `e` up rather than reject the point.
-inline bool ends_run(const std::exception& e) {
-  return is_internal_error(e) || dynamic_cast<const FatalError*>(&e) != nullptr;
+// Single policy for whether an algorithm may reject a proposed point on `e`.
+// Only std::domain_error is a recoverable rejection; every other exception
+// (FatalError, std::out_of_range, std::invalid_argument, std::length_error,
+// std::bad_alloc, internal std::logic_error invariants, ...) ends the run.
+inline bool rejects_point(const std::exception& e) {
+  return dynamic_cast<const std::domain_error*>(&e) != nullptr;
 }
+
+// Whether an algorithm must pass `e` up rather than reject the point.
+inline bool ends_run(const std::exception& e) { return !rejects_point(e); }
 
 }  // namespace stanli
 

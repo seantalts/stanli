@@ -6,18 +6,9 @@ real multi_student_t_lpdf(vector y, real nu, vector mu, matrix Sigma) {
   check_finite("multi_student_t", "Degrees of freedom parameter", nu);
   int K = rows(y);
   if (K == 0) return 0;
-  if (K != rows(mu))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and rows of scale parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and columns of scale parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_student_t", "Size of random variable", K, "size of location parameter", rows(mu));
+  check_size_match("multi_student_t", "Size of random variable", K, "rows of scale parameter", rows(Sigma));
+  check_size_match("multi_student_t", "Size of random variable", K, "columns of scale parameter", cols(Sigma));
   check_finite_vector("multi_student_t", "Location parameter", mu);
   check_not_nan_vector("multi_student_t", "Random variable", y);
   check_symmetric("multi_student_t", "Scale parameter", Sigma);
@@ -42,18 +33,9 @@ real multi_student_t_lpdf(array[] vector y, real nu, vector mu, matrix Sigma) {
   if (N == 0) return 0;
   int K = rows(y[1]);
   if (K == 0) return 0;
-  if (K != rows(mu))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and rows of scale parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and columns of scale parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_student_t", "Size of random variable", K, "size of location parameter", rows(mu));
+  check_size_match("multi_student_t", "Size of random variable", K, "rows of scale parameter", rows(Sigma));
+  check_size_match("multi_student_t", "Size of random variable", K, "columns of scale parameter", cols(Sigma));
   check_finite_vector("multi_student_t", "Location parameter", mu);
   for (i in 1:N)
     check_not_nan_vector("multi_student_t", "Random variable", y[i]);
@@ -81,18 +63,9 @@ real multi_student_t_lpdf(vector y, real nu, array[] vector mu, matrix Sigma) {
   if (N == 0) return 0;
   int K = rows(y);
   if (K == 0) return 0;
-  if (K != rows(mu[1]))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and rows of scale parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and columns of scale parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_student_t", "Size of random variable", K, "size of location parameter", rows(mu[1]));
+  check_size_match("multi_student_t", "Size of random variable", K, "rows of scale parameter", rows(Sigma));
+  check_size_match("multi_student_t", "Size of random variable", K, "columns of scale parameter", cols(Sigma));
   for (i in 1:N) {
     check_finite_vector("multi_student_t", "Location parameter", mu[i]);
     if (i == 1) check_not_nan_vector("multi_student_t", "Random variable", y);
@@ -123,18 +96,9 @@ real multi_student_t_lpdf(array[] vector y, real nu, array[] vector mu,
   if (N == 0) return 0;
   int K = rows(y[1]);
   if (K == 0) return 0;
-  if (K != rows(mu[1]))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and size of location parameter (", rows(mu[1]),
-                ") must match in size");
-  if (K != rows(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and rows of scale parameter (", rows(Sigma),
-                ") must match in size");
-  if (K != cols(Sigma))
-    fatal_error("multi_student_t: Size of random variable (", K,
-                ") and columns of scale parameter (", cols(Sigma),
-                ") must match in size");
+  check_size_match("multi_student_t", "Size of random variable", K, "size of location parameter", rows(mu[1]));
+  check_size_match("multi_student_t", "Size of random variable", K, "rows of scale parameter", rows(Sigma));
+  check_size_match("multi_student_t", "Size of random variable", K, "columns of scale parameter", cols(Sigma));
   for (i in 1:N) {
     check_finite_vector("multi_student_t", "Location parameter", mu[i]);
     check_not_nan_vector("multi_student_t", "Random variable", y[i]);

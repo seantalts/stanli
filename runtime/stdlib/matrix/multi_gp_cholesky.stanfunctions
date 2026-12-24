@@ -1,14 +1,10 @@
 // multi_gp_cholesky_lpdf(y | L, w), after Stan Math's
 // prim/prob/multi_gp_cholesky_lpdf.hpp.
 real multi_gp_cholesky_lpdf(matrix y, matrix L, vector w) {
-  if (rows(y) != rows(w))
-    fatal_error("multi_gp_cholesky_lpdf: Size of random variable (rows y) (",
-                rows(y), ") and Size of kernel scales (w) (", rows(w),
-                ") must match in size");
-  if (cols(y) != rows(L))
-    fatal_error("multi_gp_cholesky_lpdf: Size of random variable (",
-                cols(y), ") and rows of covariance parameter (", rows(L),
-                ") must match in size");
+  check_size_match("multi_gp_cholesky_lpdf",
+                   "Size of random variable (rows y)", rows(y),
+                   "Size of kernel scales (w)", rows(w));
+  check_size_match("multi_gp_cholesky_lpdf", "Size of random variable", cols(y), "rows of covariance parameter", rows(L));
   check_finite_rows("multi_gp_cholesky_lpdf", "Random variable", y);
   check_cholesky_factor("multi_gp_cholesky_lpdf",
                         "Cholesky decomposition of kernel matrix", L);

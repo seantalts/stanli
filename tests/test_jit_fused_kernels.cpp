@@ -545,7 +545,19 @@ void test_fork_safety() {
 }
 
 void test_disabled_mode() {
-#if !defined(_WIN32)
+  expect_true("env_truthy_value canonical",
+              !stanli::jit_env::env_truthy_value(nullptr) &&
+                  !stanli::jit_env::env_truthy_value("") &&
+                  !stanli::jit_env::env_truthy_value("0") &&
+                  !stanli::jit_env::env_truthy_value("2") &&
+                  !stanli::jit_env::env_truthy_value("false") &&
+                  !stanli::jit_env::env_truthy_value("no") &&
+                  !stanli::jit_env::env_truthy_value("off") &&
+                  stanli::jit_env::env_truthy_value("1") &&
+                  stanli::jit_env::env_truthy_value(" true ") &&
+                  stanli::jit_env::env_truthy_value("YES") &&
+                  stanli::jit_env::env_truthy_value("On"));
+#if !defined(_WIN32) && !defined(STANLI_NO_DEBUG_SWITCHES)
   for (const char* env_name : {"STANLI_DISABLE_JIT_FUSED", "STANLI_NO_JIT"}) {
     const pid_t pid = ::fork();
     expect_true("disabled fork succeeded", pid >= 0);

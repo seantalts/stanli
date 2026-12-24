@@ -5,6 +5,7 @@
 // an array, whose JSON/interpreter storage interleaves leaves even though the
 // lowered program keeps each leaf contiguous.
 #include "env_helpers.hpp"
+#include "test_helpers.hpp"
 #include "portable_mir_writer.hpp"
 
 #include <stanli/compile.hpp>
@@ -46,12 +47,7 @@ void check(bool ok, const std::string& what) {
   std::printf("FAIL %s\n", what.c_str());
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 enum class Outcome { Accepted, Domain, Invalid, Other };
 

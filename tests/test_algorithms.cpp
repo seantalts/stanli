@@ -9,6 +9,7 @@
 // out of order or a generator copied instead of advanced all show up as
 // different numbers rather than as a slightly different distribution.
 #include "density_ops.hpp"
+#include "test_helpers.hpp"
 #include <stanli/algorithms.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/estimate.hpp>
@@ -36,12 +37,7 @@ static void expect(const std::string& what, bool ok) {
   }
 }
 
-static std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 // fixed_param on a model with no parameters. Initialization then draws
 // nothing, so the service's stream is spent on generated quantities alone:

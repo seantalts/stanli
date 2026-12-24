@@ -267,7 +267,7 @@ struct DirectCvodesUserData {
   size_t theta_source = 0;
   const double* theta = nullptr;
   const double* x_r = nullptr;
-  std::exception_ptr saved_exception;
+  CallbackError cb_err;
 };
 
 struct DirectCvodesCache {
@@ -921,7 +921,7 @@ template <bool YAutodiff, bool ThetaAutodiff>
 struct DirectCvodesCallbacks {
   static int cv_rhs(realtype t, N_Vector y, N_Vector ydot, void* user_data) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
-    try {
+    return self->cb_err.guard([&] {
       DirectRkWorkspace& ws = *self->workspace;
       if (!ws.callback) ws.callback.reset(self->spec->prog);
       if (!CallbackRunner::call_values_flat(
@@ -930,17 +930,13 @@ struct DirectCvodesCallbacks {
         run_callback(ws.callback, t, NV_DATA_S(y), nullptr, self->theta,
                      self->x_r, NV_DATA_S(ydot));
       }
-      return 0;
-    } catch (...) {
-      self->saved_exception = std::current_exception();
-      return -1;
-    }
+    });
   }
 
   static int cv_jacobian_states(realtype t, N_Vector y, N_Vector, SUNMatrix J,
                                 void* user_data, N_Vector, N_Vector, N_Vector) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
-    try {
+    return self->cb_err.guard([&] {
       DirectRkDerivative derivative(*self->spec, self->theta_source,
                                     *self->workspace, self->fast_cb);
       derivative.template evaluate<false>(t, NV_DATA_S(y), self->theta,
@@ -950,17 +946,13 @@ struct DirectCvodesCallbacks {
       for (size_t col = 0; col < n; ++col)
         for (size_t row = 0; row < n; ++row)
           SM_ELEMENT_D(J, row, col) = jy[row * n + col];
-      return 0;
-    } catch (...) {
-      self->saved_exception = std::current_exception();
-      return -1;
-    }
+    });
   }
 
   static int cv_rhs_sens(int, realtype t, N_Vector y, N_Vector, N_Vector* yS,
                          N_Vector* ySdot, void* user_data, N_Vector, N_Vector) {
     auto* self = static_cast<DirectCvodesUserData*>(user_data);
-    try {
+    return self->cb_err.guard([&] {
       DirectRkDerivative derivative(*self->spec, self->theta_source,
                                     *self->workspace, self->fast_cb);
       derivative.template evaluate<ThetaAutodiff>(t, NV_DATA_S(y), self->theta,
@@ -987,11 +979,7 @@ struct DirectCvodesCallbacks {
                              jth[output * self->theta_source + lane]);
         }
       }
-      return 0;
-    } catch (...) {
-      self->saved_exception = std::current_exception();
-      return -1;
-    }
+    });
   }
 };
 
@@ -1086,7 +1074,7 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
   cache.user_data.theta_source = theta_source;
   cache.user_data.theta = ctx.in[1].data;
   cache.user_data.x_r = spec.x_r.data();
-  cache.user_data.saved_exception = nullptr;
+  cache.user_data.cb_err.clear();
 
   try {
     void* mem = cache.cvodes_mem;
@@ -1126,11 +1114,9 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
       if (t_final != t_init) {
         const int flag =
             CVode(mem, t_final, cache.nv_state, &t_init, CV_NORMAL);
-        if (cache.user_data.saved_exception) {
-          std::exception_ptr ex = cache.user_data.saved_exception;
-          cache.user_data.saved_exception = nullptr;
+        if (cache.user_data.cb_err.err) {
           cache.reset();
-          std::rethrow_exception(ex);
+          cache.user_data.cb_err.rethrow();
         }
         stan::math::cvodes_check(
             flag, "CVode(cvodes_mem, t_final, nv_state_, &t_init, CV_NORMAL)");

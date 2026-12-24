@@ -555,7 +555,7 @@ endif()
 # This tiny compatibility definition used to be compiled into every test and
 # tool separately (more than sixty times). An object library retains the
 # required per-executable symbol while compiling its source only once.
-add_library(stanli_tbb_stub OBJECT tests/tbb_stub.cpp)
+add_library(stanli_tbb_stub OBJECT runtime/src/tbb_stub.cpp)
 if(NOT EMSCRIPTEN)
   set_target_properties(stanli_tbb_stub PROPERTIES
                         POSITION_INDEPENDENT_CODE ON)
@@ -714,7 +714,7 @@ if(STANLI_SANITIZE)
   # find the C ABI it links.
   set_target_properties(stanli PROPERTIES OUTPUT_NAME stanli_core)
   # The archive let every binary satisfy the TBB symbols with its own
-  # tests/tbb_stub.cpp; a shared library must either resolve them at
+  # runtime/src/tbb_stub.cpp; a shared library must either resolve them at
   # link time or defer them to the executable. Defer, so the stub
   # arrangement is unchanged: macOS needs it said out loud, Linux
   # already allows undefined symbols in a shared object.
@@ -1360,9 +1360,12 @@ if(STANLI_ENABLE_JIT)
   stanli_add_test(test_stanli_jit OPTIMIZED)
 endif()
 stanli_add_test(test_jit_tier1 OPTIMIZED)
-add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
-set_tests_properties(test_jit_tier1_disabled PROPERTIES
-  ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+if(STANLI_DEBUG_SWITCHES)
+  add_test(NAME test_jit_tier1_disabled COMMAND test_jit_tier1)
+  set_tests_properties(test_jit_tier1_disabled PROPERTIES
+    ENVIRONMENT "STANLI_DISABLE_JIT_TIER1=1")
+  list(APPEND STANLI_DEBUG_SWITCH_TESTS test_jit_tier1_disabled)
+endif()
 target_link_libraries(bench_grad PRIVATE stanli)
 add_dependencies(bench_grad stanli_mir_fixtures)
 add_test(NAME test_prep_only
@@ -1396,11 +1399,11 @@ set_tests_properties(test_prep_profile PROPERTIES
     "stanli_prep graph=driver stage=total ns=[0-9]+")
 # Crossover sweep behind the thresholds of the accelerated dense kernels.
 add_executable(bench_dense_blas EXCLUDE_FROM_ALL
-  tools/bench_dense_blas.cpp tests/tbb_stub.cpp)
+  tools/bench_dense_blas.cpp runtime/src/tbb_stub.cpp)
 target_link_libraries(bench_dense_blas PRIVATE stanli)
 # Crossover sweep behind the limits of the sparse data-matrix products.
 add_executable(bench_sparse_product EXCLUDE_FROM_ALL
-  tools/bench_sparse_product.cpp tests/tbb_stub.cpp)
+  tools/bench_sparse_product.cpp runtime/src/tbb_stub.cpp)
 target_link_libraries(bench_sparse_product PRIVATE stanli)
 add_executable(execution_manifest tools/execution_manifest.cpp
   $<TARGET_OBJECTS:stanli_tbb_stub>)
@@ -1829,104 +1832,49 @@ endforeach()
 # the interpreter and once with every program on the JIT, both verifying the
 # IR after each pass.
 if(STANLI_EMBED_OBJECT)
-  stanli_add_test(test_custom_vjp)
-  stanli_embed_stanc(test_custom_vjp)
-  set_tests_properties(test_custom_vjp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_custom_vjp_jit COMMAND test_custom_vjp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_custom_vjp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  # Register an embedded-stanc C++ test on the interpreter and (when enabled)
+  # on the JIT; pass VERIFY to set STANLI_VERIFY_IR=1 for both runs.
+  function(stanli_add_engine_test name)
+    cmake_parse_arguments(_et "VERIFY" "" "" ${ARGN})
+    stanli_add_test(${name})
+    stanli_embed_stanc(${name})
+    set(_prefix "")
+    if(_et_VERIFY)
+      set(_prefix "STANLI_VERIFY_IR=1;")
+    endif()
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT
+                         "${_prefix}STANLI_DISABLE_JIT=1")
+    if(STANLI_ENABLE_JIT)
+      add_test(NAME ${name}_jit COMMAND ${name}
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(${name}_jit PROPERTIES ENVIRONMENT
+                           "${_prefix}STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
+    endif()
+  endfunction()
+  stanli_add_engine_test(test_custom_vjp VERIFY)
   # The quadrature kernel: values, gradients and errors of integrate_1d and
   # its variants, against Stan Math and closed forms, on the interpreter and
   # the JIT.
-  stanli_add_test(test_quadrature)
-  stanli_embed_stanc(test_quadrature)
-  set_tests_properties(test_quadrature PROPERTIES ENVIRONMENT
-                       "STANLI_DISABLE_JIT=1")
+  stanli_add_engine_test(test_quadrature)
   # The ODE, adjoint ODE, algebra and DAE kernels, which run on doubles
   # only, against Stan Math's var solvers: values, adjoints and errors.
   stanli_add_test(test_novar_p3)
   stanli_embed_stanc(test_novar_p3)
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_quadrature_jit COMMAND test_quadrature
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_quadrature_jit PROPERTIES ENVIRONMENT
-                         "STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
-  stanli_add_test(test_stateful_loops)
-  stanli_embed_stanc(test_stateful_loops)
-  set_tests_properties(test_stateful_loops PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stateful_loops_jit COMMAND test_stateful_loops
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stateful_loops_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stateful_loops VERIFY)
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
-  stanli_add_test(test_grad_annotation)
-  stanli_embed_stanc(test_grad_annotation)
-  set_tests_properties(test_grad_annotation PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_grad_annotation_jit COMMAND test_grad_annotation
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_grad_annotation_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_grad_annotation VERIFY)
   # @vectorize functions and densities: the same two engines.
-  stanli_add_test(test_vectorize_annotation)
-  stanli_embed_stanc(test_vectorize_annotation)
-  set_tests_properties(test_vectorize_annotation PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_vectorize_annotation_jit COMMAND test_vectorize_annotation
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_vectorize_annotation_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_vectorize_annotation VERIFY)
   # Lower-upper parameter bounds checked once at preparation, against the
   # same bounds checked on every gradient, on the interpreter and the JIT.
-  stanli_add_test(test_constrain_constant_bounds)
-  stanli_embed_stanc(test_constrain_constant_bounds)
-  set_tests_properties(test_constrain_constant_bounds PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_constrain_constant_bounds_jit
-             COMMAND test_constrain_constant_bounds
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_constrain_constant_bounds_jit PROPERTIES
-                         ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_constrain_constant_bounds VERIFY)
   # runtime/stdlib's @vjp functions (std_normal_lcdf, log_inv_logit_diff)
   # against Stan Math and finite differences, on the interpreter and on
   # the JIT.
-  stanli_add_test(test_stdlib_custom_vjp)
-  stanli_embed_stanc(test_stdlib_custom_vjp)
-  set_tests_properties(test_stdlib_custom_vjp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stdlib_custom_vjp_jit COMMAND test_stdlib_custom_vjp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_custom_vjp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stdlib_custom_vjp VERIFY)
   # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
-  stanli_add_test(test_stdlib_gp)
-  stanli_embed_stanc(test_stdlib_gp)
-  set_tests_properties(test_stdlib_gp PROPERTIES ENVIRONMENT
-                       "STANLI_VERIFY_IR=1;STANLI_DISABLE_JIT=1")
-  if(STANLI_ENABLE_JIT)
-    add_test(NAME test_stdlib_gp_jit COMMAND test_stdlib_gp
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_stdlib_gp_jit PROPERTIES ENVIRONMENT
-                         "STANLI_VERIFY_IR=1;STANLI_JIT_FORCE=1;STANLI_JIT_SYNC=1")
-  endif()
+  stanli_add_engine_test(test_stdlib_gp VERIFY)
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).

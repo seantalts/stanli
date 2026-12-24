@@ -2,6 +2,7 @@
 // matrix slices, and lexical UDF shadowing must not depend on a slot's length
 // or on global name tables.
 #include <stanli/compile.hpp>
+#include "test_helpers.hpp"
 #include "env_helpers.hpp"
 #include "oplist.hpp"
 #include <stanli/mir.hpp>
@@ -28,12 +29,7 @@ namespace {
 
 int failures = 0;
 
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  std::ostringstream out;
-  out << f.rdbuf();
-  return out.str();
-}
+using stanli_test::slurp;
 
 void check(bool ok, const std::string& what) {
   if (!ok) {

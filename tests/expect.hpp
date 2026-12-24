@@ -3,6 +3,8 @@
 #ifndef STANLI_TESTS_EXPECT_HPP
 #define STANLI_TESTS_EXPECT_HPP
 
+#include "test_helpers.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -134,13 +136,7 @@ inline void expect_true(const std::string& what, bool ok) {
   std::printf("FAIL %s\n", what.c_str());
 }
 
-inline std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  if (!f) throw std::runtime_error("cannot open " + path);
-  std::ostringstream out;
-  out << f.rdbuf();
-  return out.str();
-}
+using stanli_test::slurp;
 
 inline int finish(const char* name) {
   if (failures == 0) {

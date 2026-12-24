@@ -6,10 +6,7 @@ real inv_wishart_cholesky_lpdf(matrix L_W, real nu, matrix L_S) {
                 nu, k - 1);
   check_square("inv_wishart_cholesky_lpdf", "Cholesky random variable", L_W);
   check_square("inv_wishart_cholesky_lpdf", "Cholesky Scale parameter", L_S);
-  if (rows(L_W) != rows(L_S))
-    fatal_error("inv_wishart_cholesky_lpdf: side length of random variable (",
-                rows(L_W), ") and side length of scale parameter (",
-                rows(L_S), ") must match in size");
+  check_size_match("inv_wishart_cholesky_lpdf", "side length of random variable", rows(L_W), "side length of scale parameter", rows(L_S));
   check_cholesky_factor("inv_wishart_cholesky_lpdf",
                         "Cholesky random variable", L_W);
   check_cholesky_factor("inv_wishart_cholesky_lpdf", "Cholesky Scale matrix",

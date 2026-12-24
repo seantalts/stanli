@@ -13,6 +13,7 @@
 // each is stated where it is used.
 #include "build_expectations.hpp"
 
+#include "test_helpers.hpp"
 #include <stanli/capi.h>
 
 #include <chrono>
@@ -238,12 +239,7 @@ void expect_near(const std::string& what, double got, double want, double tol) {
   }
 }
 
-std::string slurp(const std::string& path) {
-  std::ifstream in(path);
-  std::stringstream ss;
-  ss << in.rdbuf();
-  return ss.str();
-}
+using stanli_test::slurp;
 
 stanli_model* load(const std::string& stem) {
   const std::string mir = slurp("tests/fixtures/" + stem + ".mir");
@@ -994,6 +990,27 @@ void test_laplace(stanli_model* m) {
                            nullptr, nullptr, nullptr, nullptr, nullptr, err,
                            sizeof err);
   expect("laplace refuses zero draws", rc != 0);
+
+  // A saddle point has an indefinite negative Hessian: Laplace sampling must
+  // refuse it instead of returning draws from an invalid Cholesky factor.
+  {
+    stanli_model* sm = from_stan(
+        "parameters { real mu; }\nmodel { target += 0.5 * mu * mu; }\n");
+    if (sm != nullptr) {
+      stanli_laplace_opts lo;
+      stanli_laplace_opts_init(&lo);
+      lo.draws = 10;
+      const double saddle_mode = 0.0;
+      std::vector<double> srows((size_t)(10 * stanli_n_output_columns(sm)));
+      err[0] = '\0';
+      rc = stanli_laplace_sample(sm, &lo, &saddle_mode, srows.data(), nullptr,
+                                 nullptr, nullptr, nullptr, nullptr, nullptr,
+                                 nullptr, err, sizeof err);
+      expect(std::string("laplace refuses saddle point: ") + err,
+             rc != 0 && std::strstr(err, "not positive definite") != nullptr);
+      stanli_model_free(sm);
+    }
+  }
 }
 
 void test_pathfinder(stanli_model* m) {
@@ -1505,12 +1522,18 @@ void test_fatal_errors_end_algorithms() {
       "  mu ~ normal(-3, 1);\n  target += sum(v);\n}\n",
       "parameters { real mu; }\n"
       "model {\n  if (mu < -0.5) fatal_error(\"mu is below -0.5\");\n"
+      "  mu ~ normal(-3, 1);\n}\n",
+      "parameters { real mu; }\n"
+      "model {\n  array[2] real a = {0.0, 0.0};\n"
+      "  if (mu < -0.5) target += a[5];\n"
       "  mu ~ normal(-3, 1);\n}\n"};
-  const char* names[] = {"v was not assigned", "mu is below -0.5"};
-  for (int k = 0; k < 2; ++k) {
+  const char* names[] = {"v was not assigned", "mu is below -0.5", "index"};
+  for (int k = 0; k < 3; ++k) {
     stanli_model* m = from_stan(sources[k]);
     if (m == nullptr) return;
-    const std::string what = k == 0 ? "unassigned local" : "fatal_error";
+    const std::string what = k == 0   ? "unassigned local"
+                             : k == 1 ? "fatal_error"
+                                      : "out_of_range";
     const auto names_it = [&](const char* err) {
       return std::strstr(err, names[k]) != nullptr;
     };

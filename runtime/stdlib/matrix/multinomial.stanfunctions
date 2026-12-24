@@ -1,10 +1,7 @@
 // multinomial_lpmf(ns | theta), after Stan Math's
 // prim/prob/multinomial_lpmf.hpp.
 real multinomial_lpmf(array[] int ns, vector theta) {
-  if (size(ns) != rows(theta))
-    fatal_error("multinomial_lpmf: Size of number of trials variable (",
-                size(ns), ") and rows of probabilities parameter (",
-                rows(theta), ") must match in size");
+  check_size_match("multinomial_lpmf", "Size of number of trials variable", size(ns), "rows of probabilities parameter", rows(theta));
   check_nonnegative_int_array("multinomial_lpmf",
                               "Number of trials variable", ns);
   check_simplex("multinomial_lpmf", "Probabilities parameter", theta);

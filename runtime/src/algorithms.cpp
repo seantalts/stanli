@@ -198,7 +198,19 @@ AlgorithmResult run_laplace(Executor& ex, const AlgorithmHost& host,
       model.check_interrupt();
       if (cfg.refresh > 0)
         logger.info("Calculating inverse of Cholesky factor");
-      Eigen::MatrixXd L_neg_hessian = (-hessian).llt().matrixL();
+      // Deliberate departure from CmdStan's laplace_sample.hpp, which uses
+      // llt().matrixL() without checking info() (matching laplace.cpp).
+      if (!hessian.allFinite()) {
+        throw std::domain_error(
+            "laplace_sample: Hessian is not finite at the specified mode");
+      }
+      Eigen::LLT<Eigen::MatrixXd> llt_neg_hessian(-hessian);
+      if (llt_neg_hessian.info() != Eigen::Success) {
+        throw std::domain_error(
+            "laplace_sample: negative Hessian is not positive definite at the "
+            "specified mode (Cholesky factorization failed)");
+      }
+      Eigen::MatrixXd L_neg_hessian = llt_neg_hessian.matrixL();
       model.check_interrupt();
       Eigen::MatrixXd inv_sqrt_neg_hessian =
           L_neg_hessian.inverse().transpose();
