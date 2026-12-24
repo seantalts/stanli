@@ -148,21 +148,68 @@ inline void normalize_pow2(M& m, int* shift) {
 inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  const double delta = std::sqrt((a - d) * (a - d) + 4 * b * c);
-  const double h = 0.5 * delta;
-  const double ch = std::cosh(h), sh = std::sinh(h);
-  const double e = std::exp(0.5 * (a + d));
-  const double tes = 2 * e * sh, dc = delta * ch, ads = (a - d) * sh;
-  const double b00 = e * (dc + ads);
-  const double b10 = c * tes;
-  const double b01 = b * tes;
-  const double b11 = e * (dc - ads);
-  if (std::isnan(b00) || std::isnan(b10) || std::isnan(b01) || std::isnan(b11))
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
+      !std::isfinite(d))
     return false;
-  out[0] = b00 / delta;
-  out[1] = b10 / delta;
-  out[2] = b01 / delta;
-  out[3] = b11 / delta;
+  if (b == 0.0 && c == 0.0) {
+    out[0] = std::exp(a);
+    out[1] = 0.0;
+    out[2] = 0.0;
+    out[3] = std::exp(d);
+    return true;
+  }
+  const double half_diff = 0.5 * (a - d);
+  const double bc = b * c;
+  const double z = half_diff * half_diff + bc;
+  if (!std::isfinite(z) || !(z > 0.0)) return false;
+  double r00, r10, r01, r11;
+  if (z >= 1.0) {
+    // Spectral form exp(A) = e1 P1 + e2 P2 with Vieta-stabilized eigenvalues
+    // to avoid catastrophic cancellation in delta*cosh - (a-d)*sinh when
+    // eigenvalues are far apart (e.g. diag(100, 0) or skewed 2x2 matrices).
+    const double delta = std::sqrt(z);
+    const double mu = 0.5 * (a + d);
+    const double bc_err = std::fma(-b, c, bc);
+    const double det = std::fma(a, d, -bc) + bc_err;
+    double lam1 = mu + delta, lam2 = mu - delta;
+    if (std::isfinite(det)) {
+      if (mu >= 0.0 && lam1 != 0.0)
+        lam2 = det / lam1;
+      else if (mu < 0.0 && lam2 != 0.0)
+        lam1 = det / lam2;
+    }
+    const double e1 = std::exp(lam1), e2 = std::exp(lam2);
+    const double dd = e1 * (-std::expm1(-2.0 * delta)) / (2.0 * delta);
+    const double inv = 1.0 / (2.0 * delta);
+    double p1_00, p1_11;
+    if (half_diff >= 0.0) {
+      p1_00 = 0.5 + half_diff * inv;
+      p1_11 = bc / (2.0 * delta * (delta + half_diff));
+    } else {
+      p1_00 = bc / (2.0 * delta * (delta - half_diff));
+      p1_11 = 0.5 - half_diff * inv;
+    }
+    r00 = e1 * p1_00 + e2 * p1_11;
+    r11 = e1 * p1_11 + e2 * p1_00;
+    r10 = c * dd;
+    r01 = b * dd;
+  } else {
+    double f0, f1, f1p;
+    exp_2x2_coefs(z, &f0, &f1, &f1p);
+    const double mu = 0.5 * (a + d);
+    const double e = std::exp(mu);
+    const double ef1 = e * f1;
+    r00 = e * (f0 + f1 * half_diff);
+    r10 = ef1 * c;
+    r01 = ef1 * b;
+    r11 = e * (f0 - f1 * half_diff);
+  }
+  if (std::isnan(r00) || std::isnan(r10) || std::isnan(r01) || std::isnan(r11))
+    return false;
+  out[0] = r00;
+  out[1] = r10;
+  out[2] = r01;
+  out[3] = r11;
   return true;
 }
 
@@ -205,26 +252,31 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
                                double* adj) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  {
-    // The forward's NaN test (stan/math/prim/fun/matrix_exp_2x2.hpp).
-    const double delta = std::sqrt((a - d) * (a - d) + 4 * b * c);
-    const double h = 0.5 * delta;
-    const double ch = std::cosh(h), sh = std::sinh(h);
-    const double e = std::exp(0.5 * (a + d));
-    const double tes = 2 * e * sh, dc = delta * ch, ads = (a - d) * sh;
-    if (std::isnan(e * (dc + ads)) || std::isnan(b * tes) ||
-        std::isnan(c * tes) || std::isnan(e * (dc - ads)))
-      return false;
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
+      !std::isfinite(d))
+    return false;
+  if (b == 0.0 && c == 0.0) {
+    const double e0 = std::exp(a), e1 = std::exp(d);
+    const double dd = (a == d)  ? e0
+                      : (a > d) ? e0 * (-std::expm1(d - a)) / (a - d)
+                                : e1 * (-std::expm1(a - d)) / (d - a);
+    if (std::isnan(e0) || std::isnan(e1) || std::isnan(dd)) return false;
+    adj[0] += g_in[0] * e0;
+    adj[1] += g_in[1] * dd;
+    adj[2] += g_in[2] * dd;
+    adj[3] += g_in[3] * e1;
+    return true;
   }
   // The pullback is linear in G, so a G near the double range limits runs
   // scaled by a power of 2 (1e308 I overflowed g00 + g11).
+  const double half_diff = 0.5 * (a - d);
+  const double bc = b * c;
+  const double z = half_diff * half_diff + bc;
+  if (!std::isfinite(z) || !(z > 0.0)) return false;
   Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
   int shift = 0;
   normalize_pow2(gs, &shift);
   const double* g = gs.data();
-  const double half_diff = 0.5 * (a - d);
-  const double bc = b * c;
-  const double z = half_diff * half_diff + bc;
   const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
   Eigen::Matrix2d r;
   if (z >= 1) {
@@ -290,6 +342,9 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
     r << 0.5 * mu_b + 0.5 * hd_b, z_b * c + ef1 * g01, z_b * b + ef1 * g10,
         0.5 * mu_b - 0.5 * hd_b;
   }
+  if (std::isnan(r.data()[0]) || std::isnan(r.data()[1]) ||
+      std::isnan(r.data()[2]) || std::isnan(r.data()[3]))
+    return false;
   for (int i = 0; i < 4; ++i) adj[i] += std::ldexp(r.data()[i], shift);
   return true;
 }

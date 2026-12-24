@@ -545,6 +545,71 @@ void test_matrix_exp() {
       check_fd("matrix_exp_multiply 2x2 complex", c, {0, 1}, 1e-6);
     }
   }
+  // 2x2 well-separated real eigenvalues: diagonal diag(100, 0) / diag(0, 100)
+  // / diag(-100, 0) and skewed non-diagonal matrices must not cancel in the
+  // stabilized 2x2 closed form (forward, Bbar, and Abar).
+  {
+    const std::vector<double> b01 = {0.0, 1.0};
+    const std::vector<double> y01 = {0.0, 1.0};
+    for (const auto& [name, a, want_out0] :
+         std::vector<std::tuple<const char*, std::vector<double>, double>>{
+             {"diag(100,0)", {100.0, 0.0, 0.0, 0.0}, 0.0},
+             {"diag(-100,0)", {-100.0, 0.0, 0.0, 0.0}, 0.0},
+             {"upper(-100,1,0)",
+              {-100.0, 0.0, 1.0, 0.0},
+              -std::expm1(-100.0) / 100.0},
+         }) {
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a, b01}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, y01, {true, true}, true, 0.0);
+      expect_close_vec(std::string(name) + " out", r.out, {want_out0, 1.0},
+                       1e-12);
+      expect_close_vec(std::string(name) + " B adj", r.adj[1], {0.0, 1.0},
+                       1e-12);
+      expect_eq(std::string(name) + " A adj[3]", r.adj[0][3], 1.0);
+    }
+    {
+      const std::vector<double> a_d01 = {0.0, 0.0, 0.0, 100.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_d01, {1.0, 0.0}}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, {1.0, 0.0}, {true, true}, true, 0.0);
+      expect_close_vec("diag(0,100) out", r.out, {1.0, 0.0}, 1e-12);
+      expect_close_vec("diag(0,100) B adj", r.adj[1], {1.0, 0.0}, 1e-12);
+      expect_eq("diag(0,100) A adj[0]", r.adj[0][0], 1.0);
+    }
+    {
+      const std::vector<double> a_sk = {100.0, 1.0, 1.0, 0.0};
+      const std::vector<double> b_sk = {0.25, 1.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_sk, b_sk}, {2, 2, 2, 1}, 2};
+      const double d = std::sqrt(2501.0);
+      const double l1 = 50.0 + d;
+      const double l2 = -1.0 / l1;
+      const double e1 = std::exp(l1), e2 = std::exp(l2);
+      const double dd = e1 * (-std::expm1(-2.0 * d)) / (2.0 * d);
+      const double p1_11 = 1.0 / (2.0 * d * (d + 50.0));
+      const double p1_00 = 0.5 + 50.0 / (2.0 * d);
+      const double want_11 = e1 * p1_11 + e2 * p1_00;
+      const double want_01 = dd;
+      const Run r = run_kernel(c, {0.0, 1.0}, {true, true}, true, 0.0);
+      expect_close_vec("skewed 2x2 out", r.out,
+                       {0.25 * (e1 * p1_00 + e2 * p1_11) + want_01,
+                        0.25 * want_01 + want_11},
+                       1e-12);
+      expect_close_vec("skewed 2x2 B adj", r.adj[1], {want_01, want_11}, 1e-12);
+      expect_true("skewed 2x2 A adj finite",
+                  std::isfinite(r.adj[0][0]) && std::isfinite(r.adj[0][1]) &&
+                      std::isfinite(r.adj[0][2]) && std::isfinite(r.adj[0][3]));
+    }
+    // Extreme diagonal scale diag(700, 0) with seed [0, 1]: exact 1.0 in the
+    // backward without subnormal loss from scaling e2 down by exp(700). The
+    // forward delegates to Stan Math (l1norm = 700 > exp_norm_safe's 350).
+    {
+      const std::vector<double> a_700 = {700.0, 0.0, 0.0, 0.0};
+      Call c{OP_MATRIX_EXP_MULTIPLY, {a_700, {0.0, 1.0}}, {2, 2, 2, 1}, 2};
+      const Run r = run_kernel(c, {0.0, 1.0}, {true, true}, true, 0.0);
+      expect_close_vec("diag(700,0) out", r.out, {0.0, 1.0}, 1e-6);
+      expect_eq("diag(700,0) B adj[1]", r.adj[1][1], 1.0);
+      expect_eq("diag(700,0) A adj[3]", r.adj[0][3], 1.0);
+    }
+  }
   // Extreme diagonal scale A = diag(700, -700, 0) with unit seeds (every entry
   // of both A_adj and B_adj is mathematically finite), plus non-finite A with
   // zero seed (must not silently drop NaN).
