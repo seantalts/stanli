@@ -5657,6 +5657,31 @@ def test_reseeding_whitened_td_rng_model_raises():
     assert whitened._m == handle and whitened._seed == 1
 
 
+def test_constructor_failure_after_attach_frees_handle_once():
+    import gc
+
+    code = "parameters { real mu; } model { mu ~ normal(0, 1); }"
+    freed = []
+    real_free = stanli._runtime._lib.stanli_model_free
+
+    def spy_free(ptr):
+        freed.append(ptr)
+        return real_free(ptr)
+
+    with mock.patch.object(stanli._runtime._lib, "stanli_warnings",
+                           side_effect=RuntimeError("boom")), \
+            mock.patch.object(stanli._runtime._lib, "stanli_model_free",
+                              spy_free):
+        try:
+            stanli.Model(stan_code=code)
+        except RuntimeError as exc:
+            assert "boom" in str(exc), exc
+        else:
+            raise AssertionError("expected RuntimeError from stanli_warnings")
+        gc.collect()
+    assert len(freed) == 1, freed
+
+
 # The model of test_threads_per_chain_auto in tests/test_capi.cpp: a long
 # outlined log_prob loop, so auto can give a chain spare cores.
 _PARFOR_CODE = """

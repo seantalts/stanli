@@ -631,6 +631,7 @@ class Model:
                 note = _lib.stanli_warnings(self._handle)
             except BaseException:
                 _reset_after_fork()
+                self._m = None
                 if self._fork_error is None:
                     _lib.stanli_model_free(m)
                 raise
