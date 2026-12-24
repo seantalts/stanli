@@ -166,6 +166,42 @@ class ReviewSurfaceTest(unittest.TestCase):
             self.assertIn("`api.py`", res.stdout)
             self.assertNotIn("`ref.py`", res.stdout)
 
+    def test_diff_includes_removed_manifest_entry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [
+                    {"path": "ref.py", "category": "referees",
+                     "invariant": "inv", "check": "check ref"},
+                    {"path": "api.py", "category": "api_and_boundaries",
+                     "invariant": "inv", "check": "check api"},
+                ],
+                {"ref.py": "v0\n", "api.py": "v0\n"},
+            )
+            env = {
+                "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com",
+            }
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(root), *args], check=True,
+                               capture_output=True, text=True, env=env)
+            git("init", "-b", "main")
+            git("add", "-A")
+            git("commit", "-m", "base")
+            git("checkout", "-b", "pr")
+            (root / "ref.py").unlink()
+            manifest_path = root / "tools/review_surface.json"
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            data["entries"] = [e for e in data["entries"] if e["path"] != "ref.py"]
+            manifest_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-m", "remove ref")
+            res = self.run_cli("--root", str(root), "--diff", "main...pr")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("`ref.py`", res.stdout)
+            self.assertIn("removed from manifest", res.stdout)
+            self.assertIn("Elevated Review", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

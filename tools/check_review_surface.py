@@ -120,10 +120,45 @@ def render_codeowners(data: dict) -> str:
     return "\n".join(lines)
 
 
-def format_diff_table(data: dict, changed_files: list[str]) -> str:
+def load_base_manifest(root: Path, rev_range: str) -> dict | None:
+    if "..." in rev_range:
+        left, right = rev_range.split("...", 1)
+        mb = subprocess.run(
+            ["git", "-C", str(root), "merge-base", left, right],
+            capture_output=True, text=True,
+        )
+        ref = mb.stdout.strip() if mb.returncode == 0 else left
+    elif ".." in rev_range:
+        ref = rev_range.split("..", 1)[0]
+    else:
+        return None
+    if not ref:
+        return None
+    show = subprocess.run(
+        ["git", "-C", str(root), "show", f"{ref}:{MANIFEST_REL}"],
+        capture_output=True, text=True,
+    )
+    if show.returncode != 0:
+        return None
+    return json.loads(show.stdout)
+
+
+def format_diff_table(
+    data: dict, changed_files: list[str], base_data: dict | None = None
+) -> str:
     cat_meta = {c["id"]: c for c in data["categories"]}
     cat_order = {c["id"]: i for i, c in enumerate(data["categories"])}
-    by_path = {e["path"]: e for e in data["entries"]}
+    by_path = {e["path"]: dict(e) for e in data["entries"]}
+    if base_data is not None:
+        for cat in base_data.get("categories", []):
+            if cat["id"] not in cat_meta:
+                cat_meta[cat["id"]] = cat
+                cat_order[cat["id"]] = len(cat_order)
+        for entry in base_data.get("entries", []):
+            if entry["path"] not in by_path:
+                removed = dict(entry)
+                removed["check"] = f"(removed from manifest) {entry['check']}"
+                by_path[entry["path"]] = removed
     meta_paths = {MANIFEST_REL, SCRIPT_REL}
     unique = sorted(set(changed_files))
     touched = [by_path[p] for p in unique if p in by_path]
@@ -175,7 +210,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
     if args.diff is not None:
-        print(format_diff_table(data, git_changed_files(root, args.diff)), end="")
+        base_data = load_base_manifest(root, args.diff)
+        print(format_diff_table(data, git_changed_files(root, args.diff), base_data), end="")
         return 0
     if args.diff_files is not None:
         print(format_diff_table(data, args.diff_files), end="")
