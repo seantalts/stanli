@@ -864,15 +864,19 @@ void squarev_bwd(KernelCtx& ctx) {
 void log1mv_fwd(KernelCtx& ctx) {
   if (ctx.out.len == 1) {
     const double x = ctx.in[0].data[0];
-    if (!std::isnan(x))
-      stanli::checks::check_less_or_equal("log1m", "x", x, 1.0);
+    if (STANLI_CHECKS_UNLIKELY(x > 1.0))
+      stanli::checks::throw_domain_error(
+          "log1m", "x", x, "is ",
+          ", but must be less than or equal to 1.000000");
     ctx.out.data[0] = std::log1p(-x);
   } else {
     const auto x = in_a(ctx, 0);
     for (int64_t i = 0; i < x.size(); ++i) {
       const double xi = x.coeff(i);
-      if (!std::isnan(xi))
-        stanli::checks::check_less_or_equal("log1m", "x", xi, 1.0);
+      if (STANLI_CHECKS_UNLIKELY(xi > 1.0))
+        stanli::checks::throw_domain_error(
+            "log1m", "x", xi, "is ",
+            ", but must be less than or equal to 1.000000");
     }
     out_a(ctx) = (-x).log1p();
   }
