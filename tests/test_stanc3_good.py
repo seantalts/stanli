@@ -7,7 +7,9 @@ here needs a build, CmdStan or the stanc3 checkout.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
+import json
 import pathlib
 import subprocess
 import sys
@@ -20,6 +22,7 @@ sys.path.insert(0, str(REPO / "tools"))
 
 import check_stanc3_good as g  # noqa: E402
 import check_status  # noqa: E402
+import gen_stanc3_good_data as gd  # noqa: E402
 
 
 def stanli(points, pre=None, code=0):
@@ -561,6 +564,146 @@ class RecordWriteTest(unittest.TestCase):
         # The failed model keeps its old row; its stale source_sha256
         # makes the next recording try it again.
         self.assertEqual(models["bad.stan"]["source_sha256"], "old")
+
+
+class GoodDataCheckTest(unittest.TestCase):
+    """Tests for tools/gen_stanc3_good_data.py's corpus_sha256 and static checks."""
+
+    def _write_fixture(self, root, *, stanc3_sha="a" * 40,
+                       corpus_sha=None, models=None, ledger=None,
+                       overrides=None, canonical=True):
+        corpus = root / "good"
+        corpus.mkdir(exist_ok=True)
+        suite = root / "suite"
+        suite.mkdir(exist_ok=True)
+        sources = {"a.stan": b"parameters { real x; }\n",
+                   "sub/b.stan": b"data { int N; }\n"}
+        hashes = {}
+        for rel, body in sources.items():
+            p = corpus / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(body)
+            hashes[rel] = gd.sha256(body)
+        if models is None:
+            models = {
+                "a.stan": {
+                    "source_sha256": hashes["a.stan"],
+                    "data": {},
+                    "origin": "none_needed",
+                    "attempts": 1,
+                    "accepted": True,
+                    "note": "",
+                },
+                "sub/b.stan": {
+                    "source_sha256": hashes["sub/b.stan"],
+                    "data": {"N": 1},
+                    "origin": "generated",
+                    "attempts": 1,
+                    "accepted": True,
+                    "note": "",
+                },
+            }
+        doc = {
+            "schema": 1,
+            "corpus_sha256": (gd.corpus_digest(hashes)
+                              if corpus_sha is None else corpus_sha),
+            "stanc3_sha": stanc3_sha,
+            "models": models,
+        }
+        out = suite / "data.json.gz"
+        if canonical:
+            out.write_bytes(gd.serialize(doc))
+        else:
+            out.write_bytes(gzip.compress(
+                (json.dumps(doc, indent=2) + "\n").encode(), mtime=0))
+        ledger_path = suite / "ledger.json"
+        ledger_path.write_text(json.dumps(ledger or {}, indent=1) + "\n")
+        overrides_path = suite / "overrides.json"
+        overrides_path.write_text(json.dumps(overrides or {}, indent=1) + "\n")
+        return corpus, suite, out, ledger_path, overrides_path, hashes
+
+    def test_check_accepts_different_stanc3_sha_when_corpus_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, _ = self._write_fixture(
+                pathlib.Path(tmp), stanc3_sha="b" * 40)
+            buf = io.StringIO()
+            with mock.patch.object(gd, "pinned_sha", lambda: "c" * 40), \
+                    contextlib.redirect_stdout(buf):
+                rc = gd.check(out, corpus, ledger, overrides, suite)
+            self.assertEqual(rc, 0)
+            self.assertIn("ok: 2 models", buf.getvalue())
+
+    def test_check_fails_when_corpus_model_changes_or_is_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, _ = self._write_fixture(
+                pathlib.Path(tmp))
+            (corpus / "a.stan").write_bytes(b"parameters { real y; }\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check(out, corpus, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            self.assertIn("corpus_sha256", err.getvalue())
+            self.assertIn("source changed: a.stan", err.getvalue())
+
+    def test_check_static_validates_structure_canonical_and_cross_refs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    gd.check_static(out, ledger, overrides, suite), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(
+                root, canonical=False)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check_static(out, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            self.assertIn("canonical form", err.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            _, suite, out, ledger, overrides, _ = self._write_fixture(
+                root,
+                ledger={"ghost.stan": {"status": "unsupported", "cause": "x"},
+                        "a.stan": {"status": "unsupported", "cause": "UNTRIAGED: y"}},
+                overrides={"sub/b.stan": {"note": "test", "data": "missing.json"}})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.check_static(out, ledger, overrides, suite)
+            self.assertEqual(rc, 1)
+            text = err.getvalue()
+            self.assertIn("ledger entry for unknown model: ghost.stan", text)
+            self.assertIn("UNTRIAGED", text)
+            self.assertIn("missing data file: missing.json", text)
+
+    def test_refresh_metadata_preserves_model_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, suite, out, ledger, overrides, hashes = self._write_fixture(
+                pathlib.Path(tmp), stanc3_sha="1" * 40, corpus_sha="0" * 64)
+            before_models = gd.load(out)["models"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = gd.refresh_metadata(out, corpus, stanc3_sha="2" * 40)
+            self.assertEqual(rc, 0)
+            after = gd.load(out)
+            self.assertEqual(after["models"], before_models)
+            self.assertEqual(after["corpus_sha256"], gd.corpus_digest(hashes))
+            self.assertEqual(after["stanc3_sha"], "2" * 40)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    gd.check(out, corpus, ledger, overrides, suite), 0)
+
+    def test_refresh_metadata_refuses_drifted_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus, _, out, _, _, _ = self._write_fixture(pathlib.Path(tmp))
+            (corpus / "new.stan").write_bytes(b"model {}\n")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = gd.refresh_metadata(out, corpus, stanc3_sha="2" * 40)
+            self.assertEqual(rc, 1)
+            self.assertIn("missing: new.stan", err.getvalue())
 
 
 if __name__ == "__main__":

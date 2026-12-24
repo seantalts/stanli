@@ -311,8 +311,7 @@ class DescriptionTest(unittest.TestCase):
         self.assertIn(
             "Developed at SunSoft, a Sun Microsystems, Inc. business.", prim)
 
-    def test_check_bundled_stanc_js_rejects_bogus_stanli_sha(self):
-        import shutil
+    def test_check_bundled_stanc_js_validates_v4_provenance_without_git(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp) / "repo"
             for rel in ("tools/check_bundled_stanc_js.sh",
@@ -327,19 +326,42 @@ class DescriptionTest(unittest.TestCase):
                 shutil.copy2(REPO / rel, dest)
             for rel in ("compiler/js", "compiler/ocaml"):
                 shutil.copytree(REPO / rel, root / rel)
-            bogus_sha = "0" * 40
+            # Passes without any .git directory or network access.
+            ok = subprocess.run(
+                ["bash", "tools/check_bundled_stanc_js.sh"],
+                cwd=root, capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
             src_file = root / "r/inst/js/stanc.js.src"
-            src_file.write_text(
-                "\n".join(
-                    f"stanli_src_sha={bogus_sha}"
-                    if line.startswith("stanli_src_sha=") else line
-                    for line in src_file.read_text().splitlines()) + "\n")
-            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            original = src_file.read_text()
+            self.assertNotIn("stanli_src_sha=", original)
+            self.assertNotIn("stanli_src_repo=", original)
+
+            for field, bad_val in (
+                ("format", "stanli-portable-stancjs-v3"),
+                ("producer_inputs_sha256", "0" * 64),
+                ("stanc3_src_sha", "0" * 40),
+                ("artifact_sha256", "f" * 64),
+            ):
+                with self.subTest(field=field):
+                    src_file.write_text(
+                        "\n".join(
+                            f"{field}={bad_val}"
+                            if line.startswith(f"{field}=") else line
+                            for line in original.splitlines()) + "\n")
+                    proc = subprocess.run(
+                        ["bash", "tools/check_bundled_stanc_js.sh"],
+                        cwd=root, capture_output=True, text=True)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(field, proc.stderr)
+
+            # Rejects legacy stanli_src_sha field if re-introduced.
+            src_file.write_text(original + "stanli_src_sha=" + "0" * 40 + "\n")
             proc = subprocess.run(
                 ["bash", "tools/check_bundled_stanc_js.sh"],
                 cwd=root, capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn(bogus_sha, proc.stderr)
+            self.assertIn("stanli_src_sha", proc.stderr)
 
 
 def filled_templates() -> dict[str, str]:

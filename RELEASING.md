@@ -45,6 +45,24 @@ No sdist is published. Building from source needs a 30-minute OCaml
 toolchain step, so an sdist would only turn "no wheel for your platform"
 into a confusing build failure.
 
+## Updating the pinned stanc3
+
+When advancing `STANC3_SRC_SHA` in `deps/pins.env`, check out the new commit in
+`deps/stanc3-src` and run the unified update script:
+
+```
+python3 tools/update_stanc3.py
+```
+
+It verifies the `deps/stanc3-src` checkout, runs `stanc3`'s `src/stanc_embed`
+and `test/integration/bad` tests in a clean temporary `dune subst` worktree,
+rebuilds the embedded compiler, regenerates `runtime/stdlib/gen/stdlib_mir.inc`
+and the signature manifests (when `--build-dir` contains
+`dump_function_specs`), checks `tests/stanc3_good/data.json.gz`, rebuilds and
+verifies `r/inst/js/stanc.js` and `r/inst/js/stanc.js.src`, and runs
+`test_stanc3_bad`. Pass `--check` to verify without modifying tracked files,
+or `--skip-js` to skip the JavaScript compiler rebuild.
+
 ## R
 
 The `runtime-release` job attaches six runtime tarballs
