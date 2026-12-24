@@ -859,44 +859,6 @@ bool is_lse_reduce(const Module& m, const Op& op) {
   return false;
 }
 
-bool lse_elemwise_kernel(const Module& m, const Op& op, OpKind* out_kind,
-                         uint16_t* out_sub) {
-  if (op.kind != OpKind::CallKernel ||
-      (KernelCall)op.sub != KernelCall::Forward || op.n_out != 1 ||
-      op.n_regions != 0 || (op.flags & kEffect))
-    return false;
-  const KernelSite& s = m.site(op.site_id());
-  if (s.variant != 0 || s.stateful || s.make_state || s.udata != nullptr)
-    return false;
-  if (op.n_in == 2) {
-    if (s.opcode == OP_ADD) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Add;
-      return true;
-    }
-    if (s.opcode == OP_SUB) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Sub;
-      return true;
-    }
-    if (s.opcode == OP_MUL) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Mul;
-      return true;
-    }
-    if (s.opcode == OP_DIV) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Div;
-      return true;
-    }
-  } else if (op.n_in == 1 && s.opcode == OP_NEG) {
-    *out_kind = OpKind::Unary;
-    *out_sub = (uint16_t)UnaryOp::Neg;
-    return true;
-  }
-  return false;
-}
-
 // Inline scalar log_sum_exp(elems[0..K-1]) matching short_lse_row order with
 // exact non-finite / all-(-Inf) safety: when m is non-finite (all -Inf, any
 // +Inf, or NaN in elem[0]), routes 0 adjoint through Select to a Select of
@@ -1184,11 +1146,8 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
             }
             continue;
           }
-          OpKind ek{};
-          uint16_t es = 0;
-          if ((elementwise_kind(u.kind) ||
-               lse_elemwise_kernel(m, u, &ek, &es)) &&
-              u.n_out == 1 && len(m, m.out(u, 0)) == K) {
+          if (elementwise_kind(u.kind) && u.n_out == 1 &&
+              len(m, m.out(u, 0)) == K) {
             bool all_ok = true;
             for (int j = 0; j < u.n_in; ++j) {
               const int64_t l = len(m, m.in(u, j));
@@ -1310,16 +1269,8 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         sc[m.out(op, 0).v] = extract_elems(new_ops, m.in(op, 0));
         continue;
       }
-      OpKind ek{};
-      uint16_t es = 0;
-      const bool is_ew_k = lse_elemwise_kernel(m, op, &ek, &es);
-      if ((elementwise_kind(op.kind) || is_ew_k) && op.n_out == 1 &&
+      if (elementwise_kind(op.kind) && op.n_out == 1 &&
           web_set.count(m.out(op, 0).v)) {
-        const OpKind emit_kind = is_ew_k ? ek : op.kind;
-        const uint16_t emit_sub = is_ew_k ? es : op.sub;
-        const uint32_t emit_aux = is_ew_k ? 0u : op.aux;
-        const uint8_t emit_law = is_ew_k ? 0u : op.law;
-        const uint8_t emit_flags = is_ew_k ? 0u : op.flags;
         const ValueId y = m.out(op, 0);
         Type st = Type::scalar(m.type(y).elem);
         st.flags = m.type(y).flags & kStaticVar;
@@ -1341,8 +1292,8 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           for (int j = 0; j < op.n_in; ++j)
             ins.push_back(opnd[(size_t)j][(size_t)k]);
           const ValueId yk = add_value(m, st);
-          new_ops.push_back(add_op(m, emit_kind, emit_sub, ins, {yk}, emit_aux,
-                                   emit_law, emit_flags));
+          new_ops.push_back(
+              add_op(m, op.kind, op.sub, ins, {yk}, op.aux, op.law, op.flags));
           e.push_back(yk);
         }
         sc[y.v] = std::move(e);

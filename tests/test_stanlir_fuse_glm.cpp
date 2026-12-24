@@ -1346,7 +1346,8 @@ void check_vectorize_then_fuse() {
       ir::pass_vectorize_for_interp(f.m, f.fn, &st);
       expect_true(c.name + ": loop vectorized", st.loops_vectorized == 1);
       expect_true(c.name + ": no loop", count_kind(f, OpKind::For) == 0);
-      expect_true(c.name + ": add kernels", count_sites(f, OP_ADD) > 0);
+      expect_true(c.name + ": canonical binary adds",
+                  count_sites(f, OP_ADD) == 0);
       expect_true(c.name + ": one site",
                   pass_fuse_glm_gather(f.m, f.fn, FuseGlmOptions{}) == 1);
       int n_gathers = -1;

@@ -597,8 +597,6 @@ DerivedFacts derive_facts_unmasked(const Module& m, const FnInfo& I, ValueId v,
   }
   if (op.kind == OpKind::CallKernel && op.aux < m.sites.size()) {
     switch (m.sites[op.aux].opcode) {
-      case OP_INV_LOGIT:
-      case OP_TANHV:
       case OP_PHI_APPROX:
       case OP_PHI:
         r.not_inf = true;
@@ -718,85 +716,7 @@ bool const_min_max(const Module& m, const FnInfo& I, ValueId v, double* lo_out,
   return true;
 }
 
-// Helpers that unify scalar Binary/Unary ops with their vectorized CallKernel
-// counterparts (OP_ADD, OP_SUB, OP_MUL, OP_NEG) so bound/prop/leaf analyses
-// work identically on scalar and vectorized StanLIR IR.
-bool is_kernel_fwd(const Module& m, const Op& op, ValueId v,
-                   uint16_t* opc_out) {
-  if (op.kind != OpKind::CallKernel ||
-      (KernelCall)op.sub != KernelCall::Forward || op.aux >= m.sites.size() ||
-      op.n_out < 1 || m.out(op, 0) != v)
-    return false;
-  if (opc_out) *opc_out = m.sites[op.aux].opcode;
-  return true;
-}
-
-bool match_neg_op(const Module& m, const Op& op, ValueId v, ValueId* a_out) {
-  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg &&
-      op.n_in == 1) {
-    *a_out = m.in(op, 0);
-    return true;
-  }
-  uint16_t opc = 0;
-  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_NEG && op.n_in == 1) {
-    *a_out = m.in(op, 0);
-    return true;
-  }
-  return false;
-}
-
-bool match_add_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
-                  ValueId* b_out) {
-  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
-      op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  uint16_t opc = 0;
-  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_ADD && op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  return false;
-}
-
-bool match_sub_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
-                  ValueId* b_out) {
-  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
-      op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  uint16_t opc = 0;
-  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_SUB && op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  return false;
-}
-
-bool match_mul_op(const Module& m, const Op& op, ValueId v, ValueId* a_out,
-                  ValueId* b_out) {
-  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul &&
-      op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  uint16_t opc = 0;
-  if (is_kernel_fwd(m, op, v, &opc) && opc == OP_MUL && op.n_in == 2) {
-    *a_out = m.in(op, 0);
-    *b_out = m.in(op, 1);
-    return true;
-  }
-  return false;
-}
-
-// Matches `1.0 - p` (either Sub/OP_SUB(1.0, p) or Add/OP_ADD(1.0, Neg(p))).
+// Matches `1.0 - p` (either Sub(1.0, p) or Add(1.0, Neg(p))).
 ValueId match_one_minus(const Module& m, const FnInfo& I, ValueId v) {
   const OpId d = I.def(v);
   if (!d.valid()) return ValueId{};
@@ -807,16 +727,20 @@ ValueId match_one_minus(const Module& m, const FnInfo& I, ValueId v) {
     return const_min_max(m, I, c, &lo, &hi, &fin, &nn) && fin && lo == 1.0 &&
            hi == 1.0;
   };
-  ValueId a{}, b{};
-  if (match_sub_op(m, op, v, &a, &b) && is_one(a)) return b;
-  if (match_add_op(m, op, v, &a, &b)) {
+  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
+      op.n_in == 2 && is_one(m.in(op, 0)))
+    return m.in(op, 1);
+  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
+      op.n_in == 2) {
     for (int side = 0; side < 2; ++side) {
-      if (!is_one(side == 0 ? a : b)) continue;
-      const ValueId other = side == 0 ? b : a;
+      if (!is_one(m.in(op, side))) continue;
+      const ValueId other = m.in(op, 1 - side);
       const OpId od = I.def(other);
       if (!od.valid()) continue;
-      ValueId inner{};
-      if (match_neg_op(m, m.op(od), other, &inner)) return inner;
+      const Op oop = m.op(od);
+      if (oop.kind == OpKind::Unary && (UnaryOp)oop.sub == UnaryOp::Neg &&
+          oop.n_in == 1)
+        return m.in(oop, 0);
     }
   }
   return ValueId{};
@@ -828,9 +752,10 @@ bool match_mul_unit_const(const Module& m, const FnInfo& I, ValueId v,
   const OpId d = I.def(v);
   if (!d.valid()) return false;
   const Op op = m.op(d);
-  ValueId a{}, b{};
-  if (!match_mul_op(m, op, v, &a, &b)) return false;
-  ValueId ops[2] = {a, b};
+  if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Mul ||
+      op.n_in != 2)
+    return false;
+  ValueId ops[2] = {m.in(op, 0), m.in(op, 1)};
   for (int side = 0; side < 2; ++side) {
     double lo = 0.0, hi = 0.0;
     bool all_fin = false, no_nan = false;
@@ -971,10 +896,14 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return false;
     }
   }
-  {
-    ValueId a{}, b{};
-    if (match_neg_op(m, op, v, &a)) return rec(a, !is_lower, -bound, strict);
-    if (match_add_op(m, op, v, &a, &b)) {
+  if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Neg &&
+      op.n_in == 1) {
+    return rec(m.in(op, 0), !is_lower, -bound, strict);
+  }
+  if (op.kind == OpKind::Binary && op.n_in == 2) {
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    const BinaryOp bop = (BinaryOp)op.sub;
+    if (bop == BinaryOp::Add) {
       // Do not propagate strict=true for nonzero bound (e.g. 1e308 + 2 rounds
       // back to 1e308). For bound == 0.0, a > 0 && b >= 0 => a + b >= a > 0.0.
       if ((!strict || bound == 0.0) &&
@@ -1000,7 +929,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       }
       return false;
     }
-    if (match_sub_op(m, op, v, &a, &b)) {
+    if (bop == BinaryOp::Sub) {
       // Do not propagate strict=true for nonzero bound (e.g. 1e308 - (-2)
       // rounds back to 1e308). For bound == 0.0, x > y => fl(x - y) > 0.0.
       if (strict && bound != 0.0) return false;
@@ -1024,7 +953,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       }
       return false;
     }
-    if (match_mul_op(m, op, v, &a, &b)) {
+    if (bop == BinaryOp::Mul) {
       // Never strict > 0.0 due to underflow/zero.
       if (is_lower && (strict ? bound < 0.0 : bound <= 0.0) &&
           value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
@@ -1094,7 +1023,6 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     switch (m.sites[op.aux].opcode) {
       case OP_GATHER:
         return op.n_in >= 1 && rec(m.in(op, 0), is_lower, bound, strict);
-      case OP_INV_LOGIT:
       case OP_PHI:
       case OP_PHI_APPROX:
       case OP_CONSTRAIN_SIMPLEX:
@@ -1102,12 +1030,8 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       case OP_CONSTRAIN_STOCHASTIC_ROW:
         return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
-      case OP_EXPV:
-      case OP_SQUARE:
-      case OP_SQRT:
       case OP_CONSTRAIN_POS_ORDERED:
         return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
-      case OP_TANHV:
       case OP_CONSTRAIN_CHOL_CORR:
         return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
@@ -1764,34 +1688,12 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
       op.n_out >= 1 && m.out(op, 0) == v) {
     switch (m.sites[op.aux].opcode) {
       case OP_GATHER:
-      case OP_NEG:
         return op.n_in >= 1 &&
                prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
-      case OP_ADD:
-      case OP_SUB:
-        if (prop == ValProp::NotNan && op.n_in == 2) {
-          const ValueId a = m.in(op, 0), b = m.in(op, 1);
-          return (prove_prop_at(m, I, at_oi, a, ValProp::Finite, depth + 1) &&
-                  prove_prop_at(m, I, at_oi, b, ValProp::NotNan, depth + 1)) ||
-                 (prove_prop_at(m, I, at_oi, a, ValProp::NotNan, depth + 1) &&
-                  prove_prop_at(m, I, at_oi, b, ValProp::Finite, depth + 1));
-        }
-        break;
-      case OP_MUL:
-        if (prop == ValProp::NotNan && op.n_in == 2)
-          return prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::Finite,
-                               depth + 1) &&
-                 prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
-                               depth + 1);
-        break;
-      case OP_INV_LOGIT:
-      case OP_TANHV:
       case OP_PHI:
       case OP_PHI_APPROX:
         return op.n_in >= 1 && prove_prop_at(m, I, at_oi, m.in(op, 0),
                                              ValProp::NotNan, depth + 1);
-      case OP_EXPV:
-      case OP_SQUARE:
       case OP_CONSTRAIN_POS_ORDERED:
         return prop == ValProp::NotNan && op.n_in >= 1 &&
                prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
@@ -2565,52 +2467,11 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
                op.aux < m.sites.size() && op.n_out >= 1 && m.out(op, 0) == v) {
       switch (m.sites[op.aux].opcode) {
         case OP_GATHER:
-        case OP_NEG:
           if (op.n_in >= 1 &&
               expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop,
                                     leaves, depth + 1))
             return true;
           break;
-        case OP_ADD:
-        case OP_SUB:
-          if (prop == ValProp::NotNan && op.n_in == 2) {
-            const ValueId a = m.in(op, 0), b = m.in(op, 1);
-            {
-              vector<LeafGuard> tmp = *leaves;
-              if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a,
-                                        ValProp::Finite, &tmp, depth + 1) &&
-                  expand_to_leaf_guards(m, fn_idx, I, loop_oi, b,
-                                        ValProp::NotNan, &tmp, depth + 1)) {
-                *leaves = std::move(tmp);
-                return true;
-              }
-            }
-            {
-              vector<LeafGuard> tmp = *leaves;
-              if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, a,
-                                        ValProp::NotNan, &tmp, depth + 1) &&
-                  expand_to_leaf_guards(m, fn_idx, I, loop_oi, b,
-                                        ValProp::Finite, &tmp, depth + 1)) {
-                *leaves = std::move(tmp);
-                return true;
-              }
-            }
-          }
-          break;
-        case OP_MUL:
-          if (prop == ValProp::NotNan && op.n_in == 2) {
-            vector<LeafGuard> tmp = *leaves;
-            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                      ValProp::Finite, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
-                                      ValProp::Finite, &tmp, depth + 1)) {
-              *leaves = std::move(tmp);
-              return true;
-            }
-          }
-          break;
-        case OP_INV_LOGIT:
-        case OP_TANHV:
         case OP_PHI:
         case OP_PHI_APPROX:
           if (op.n_in >= 1 &&
@@ -2618,8 +2479,6 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
                                     ValProp::NotNan, leaves, depth + 1))
             return true;
           break;
-        case OP_EXPV:
-        case OP_SQUARE:
         case OP_CONSTRAIN_POS_ORDERED:
           if (prop == ValProp::NotNan && op.n_in >= 1 &&
               expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
@@ -2978,20 +2837,15 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
     }
 
-    // Track single-use OP_MUL / Binary::Mul ops in this region so we can move
+    // Track single-use Binary::Mul ops in this region so we can move
     // them into the cold fallback branch when rewritten.
     std::unordered_map<uint32_t, OpId> local_mul_def;
     for (OpId oi : orig_ops) {
       const Op op = m.op(oi);
       if (op.n_out != 1 || (op.flags & kEffect)) continue;
-      const bool is_kern_mul =
-          op.kind == OpKind::CallKernel &&
-          (KernelCall)op.sub == KernelCall::Forward && op.n_in == 2 &&
-          op.aux < m.sites.size() && m.sites[op.aux].opcode == OP_MUL &&
-          m.sites[op.aux].variant == 0 && m.sites[op.aux].udata == nullptr;
-      const bool is_bin_mul = op.kind == OpKind::Binary &&
-                              (BinaryOp)op.sub == BinaryOp::Mul && op.n_in == 2;
-      if (is_kern_mul || is_bin_mul) local_mul_def[m.out(op, 0).v] = oi;
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul &&
+          op.n_in == 2)
+        local_mul_def[m.out(op, 0).v] = oi;
     }
 
     for (OpId oi : orig_ops) {
@@ -3043,15 +2897,8 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
         new_ops.push_back(oi);
         continue;
       }
-      const bool is_kern_mul = mul_op.kind == OpKind::CallKernel &&
-                               (KernelCall)mul_op.sub == KernelCall::Forward &&
-                               mul_op.aux < m.sites.size() &&
-                               m.sites[mul_op.aux].opcode == OP_MUL &&
-                               m.sites[mul_op.aux].variant == 0 &&
-                               m.sites[mul_op.aux].udata == nullptr;
-      const bool is_bin_mul = mul_op.kind == OpKind::Binary &&
-                              (BinaryOp)mul_op.sub == BinaryOp::Mul;
-      if (!is_kern_mul && !is_bin_mul) {
+      if (mul_op.kind != OpKind::Binary ||
+          (BinaryOp)mul_op.sub != BinaryOp::Mul) {
         new_ops.push_back(oi);
         continue;
       }
@@ -3124,17 +2971,15 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
         continue;
       }
 
-      // Bind all replacement kernel sites before mutating IR so a missing
+      // Bind replacement kernel sites before mutating IR so a missing
       // kernel leaves the region untouched.
-      KernelSite sub_ks, mul_ks, mnc_fast_ks, mnc_else_ks;
+      KernelSite mnc_fast_ks, mnc_else_ks;
       // Only the centered/scaled residual is active; zero mu and L_data are
       // constant data so mnc_direct_fwd skips both inv_L and d_mu.
       const DensityMode new_dm{/*active=*/1u,
                                /*elementwise=*/false,
                                /*propto=*/dm.propto};
-      if (!bind_kernel_site(OP_SUB, 0, {n, n}, n, {}, nullptr, &sub_ks) ||
-          !bind_kernel_site(OP_MUL, 0, {n, 1}, n, {}, nullptr, &mul_ks) ||
-          !bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, new_dm.byte(),
+      if (!bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, new_dm.byte(),
                             {n, n, n * n}, 1, old_site.idata, nullptr,
                             &mnc_fast_ks) ||
           !bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, old_site.variant,
@@ -3204,18 +3049,12 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       const ValueId inv_s = add_value(m, Type::scalar());
       tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Div,
                             {c_one, s}, {inv_s}));
-      const uint32_t sub_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(sub_ks));
-      const uint32_t mul_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(mul_ks));
       const ValueId diff = add_value(m, vec_t);
       const ValueId scaled = add_value(m, vec_t);
-      tops.push_back(add_op(m, OpKind::CallKernel,
-                            (uint16_t)KernelCall::Forward, {y, mu}, {diff},
-                            sub_site));
-      tops.push_back(add_op(m, OpKind::CallKernel,
-                            (uint16_t)KernelCall::Forward, {diff, inv_s},
-                            {scaled}, mul_site));
+      tops.push_back(
+          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Sub, {y, mu}, {diff}));
+      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                            {diff, inv_s}, {scaled}));
       const uint32_t mnc_fast_site = static_cast<uint32_t>(m.sites.size());
       m.sites.push_back(std::move(mnc_fast_ks));
       const ValueId lp_base = add_value(m, Type::scalar());
@@ -3319,18 +3158,9 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
         continue;
       }
       const Op inv_op = m.op(inv_id);
-      const bool is_kern_inv =
-          inv_op.kind == OpKind::CallKernel &&
-          (KernelCall)inv_op.sub == KernelCall::Forward && inv_op.n_in == 1 &&
-          inv_op.n_out == 1 && inv_op.aux < m.sites.size() &&
-          m.sites[inv_op.aux].opcode == OP_INV_LOGIT &&
-          (m.sites[inv_op.aux].variant == 0 ||
-           m.sites[inv_op.aux].variant == kUnaryScalarExact) &&
-          m.sites[inv_op.aux].udata == nullptr;
-      const bool is_unary_inv = inv_op.kind == OpKind::Unary &&
-                                (UnaryOp)inv_op.sub == UnaryOp::InvLogit &&
-                                inv_op.n_in == 1 && inv_op.n_out == 1;
-      if ((!is_kern_inv && !is_unary_inv) || (inv_op.flags & kEffect)) {
+      if (inv_op.kind != OpKind::Unary ||
+          (UnaryOp)inv_op.sub != UnaryOp::InvLogit || inv_op.n_in != 1 ||
+          inv_op.n_out != 1 || (inv_op.flags & kEffect)) {
         new_ops.push_back(oi);
         continue;
       }
@@ -3784,36 +3614,6 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
             const int64_t n = site.idata[0];
             mprop[out0.v] = prop_of(m.in(op, 0), n) & ~kMatDeadZeroTriAdj;
             mat_dim[out0.v] = n;
-          }
-          break;
-        case OP_MUL:
-          if (op.n_in == 2) {
-            const ValueId a = m.in(op, 0), b = m.in(op, 1);
-            const int64_t na = square_dim(a), nb = square_dim(b);
-            if (na > 0 && out_len == na * na && len(m, b) == 1) {
-              mprop[out0.v] = mat_prop_scale(mprop[a.v], const_all_finite(b));
-              mat_dim[out0.v] = na;
-            } else if (nb > 0 && out_len == nb * nb && len(m, a) == 1) {
-              mprop[out0.v] = mat_prop_scale(mprop[b.v], const_all_finite(a));
-              mat_dim[out0.v] = nb;
-            }
-          }
-          break;
-        case OP_ADD:
-        case OP_SUB:
-          if (op.n_in == 2) {
-            const ValueId a = m.in(op, 0), b = m.in(op, 1);
-            const int64_t na = square_dim(a), nb = square_dim(b);
-            if (na > 0 && nb == na && out_len == na * na) {
-              mprop[out0.v] = mat_prop_meet(mprop[a.v], mprop[b.v]);
-              mat_dim[out0.v] = na;
-            } else if (na > 0 && out_len == na * na && len(m, b) == 1) {
-              mprop[out0.v] = mprop[a.v] & (kMatSymmetric | kMatExactSym);
-              mat_dim[out0.v] = na;
-            } else if (nb > 0 && out_len == nb * nb && len(m, a) == 1) {
-              mprop[out0.v] = mprop[b.v] & (kMatSymmetric | kMatExactSym);
-              mat_dim[out0.v] = nb;
-            }
           }
           break;
         case OP_DIAG_MULTIPLY:

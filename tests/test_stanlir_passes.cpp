@@ -2729,6 +2729,15 @@ void test_vectorize_scalar_kernels() {
     pass_dce_and_cleanup(p.m, p.fn);
     expect_count(tag + "loops vectorized", st.loops_vectorized, 1);
     const bool long_loop = trip > (int)kPairwiseBlock;
+    // Before late kernel lowering, Binary ops remain canonical (no Gathers).
+    expect_count(tag + "no early mul kernels", count_kernel(p, OP_MUL, nullptr),
+                 0);
+    expect_count(tag + "no early add kernels", count_kernel(p, OP_ADD, nullptr),
+                 0);
+    expect_count(tag + "no early sub kernels", count_kernel(p, OP_SUB, nullptr),
+                 0);
+    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     expect_count(tag + "mul kernels", count_kernel(p, OP_MUL, nullptr),
                  long_loop ? 2 : 0);
     expect_count(tag + "add kernels", count_kernel(p, OP_ADD, nullptr),
@@ -2736,7 +2745,8 @@ void test_vectorize_scalar_kernels() {
     expect_count(tag + "sub kernels", count_kernel(p, OP_SUB, nullptr),
                  long_loop ? 1 : 0);
     // b[2] is one Extract before the loop, not a Gather of it per trip.
-    expect_count(tag + "gathers", count(p, OpKind::Gather), long_loop ? 0 : 3);
+    expect_count(tag + "gathers after lower", count(p, OpKind::Gather),
+                 long_loop ? 0 : 3);
     check_parity(tag + "scalar kernels", before, p, pts,
                  long_loop ? 1e-14 : 0.0);
     check_parity(tag + "scalar kernels native", before, p, pts,
@@ -3014,6 +3024,10 @@ void test_vectorize_unary_kernels() {
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
     run_stanlir_passes(p.m, p.fn, o);
+    // High-IR passes keep Unary ops canonical until late kernel lowering.
+    expect_count(tag + "no early exp kernel", count_kernel(p, OP_EXPV), 0);
+    expect_count(tag + "no early log kernel", count_kernel(p, OP_LOGV), 0);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     for (uint16_t code : {OP_EXPV, OP_TANHV, OP_SQRT, OP_SQUARE, OP_LOG1M})
       expect_count(tag + "kernel " + std::to_string(code),
                    count_kernel(p, code), 1);
@@ -3043,6 +3057,7 @@ void test_vectorize_unary_kernels() {
   // A callback keeps its Unary ops.
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
+  pass_lower_elementwise_kernels(cb.m, cb.fn);
   expect_count("callback keeps unary ops", count(cb, OpKind::Unary),
                9 + (int)std::size(kTableRows));
   expect_count("callback has no tanh kernel", count_kernel(cb, OP_TANHV), 0);
@@ -3098,6 +3113,9 @@ void test_vectorize_special_kernels() {
     PassOptions o = PassOptions{};
     o.vectorize_for_interp = true;
     run_stanlir_passes(p.m, p.fn, o);
+    expect_count(tag + "no early special kernels",
+                 count_kernel(p, OP_SPECIAL_ELEMENTWISE), 0);
+    pass_lower_elementwise_kernels(p.m, p.fn);
     expect_count(tag + "special kernels",
                  count_kernel(p, OP_SPECIAL_ELEMENTWISE), 6);
     expect_count(tag + "only the shared-operand special stays",
@@ -3111,6 +3129,7 @@ void test_vectorize_special_kernels() {
   }
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
+  pass_lower_elementwise_kernels(cb.m, cb.fn);
   expect_count("callback keeps specials",
                count_kernel(cb, OP_SPECIAL_ELEMENTWISE), 0);
 }
@@ -6215,13 +6234,6 @@ void test_codex_adversarial_and_edge_cases() {
           [&](Builder& b) {
             const ValueId x = b.param(Type::vec(2));
             const ValueId cntv = b.data(Type::vec(20), 0);
-            KernelSite mul_site;
-            if (!bind_kernel_site(OP_MUL, 0, {1, 10}, 10, {}, nullptr,
-                                  &mul_site))
-              throw std::logic_error("OP_MUL not registered");
-            mul_site.may_throw = false;
-            mul_site.adjoint_mask = 0x3;
-            const uint32_t mul_idx = b.add_site(std::move(mul_site));
             const ValueId x0_out =
                 extract_inside ? ValueId{} : b.extract(x, {i32(b, 0)});
             const auto out = b.for_loop(
@@ -6232,8 +6244,7 @@ void test_codex_adversarial_and_edge_cases() {
                   const ValueId cnt = b.gather_run(cntv, at, 10);
                   const ValueId x0 =
                       extract_inside ? b.extract(x, {i32(b, 0)}) : x0_out;
-                  const ValueId v =
-                      b.call_kernel(mul_idx, {x0, cnt}, {Type::vec(10)})[0];
+                  const ValueId v = b.binary(BinaryOp::Mul, x0, cnt);
                   ValueId p = c[0];
                   for (int j = 0; j < 10; ++j) {
                     const ValueId pos = b.binary(BinaryOp::IAdd, at, i32(b, j));
@@ -6256,7 +6267,9 @@ void test_codex_adversarial_and_edge_cases() {
       }
       expect_count(tag + ": flags", seen_flags, extract_inside ? 3 : 2);
       check_finite_grad(tag, pd, {0.0, 0.0}, 0.0, 0.0);
-      check_bits(tag, before, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
+      Prog ref = before;
+      pass_lower_elementwise_kernels(ref.m, ref.fn);
+      check_bits(tag, ref, pd, {{0.0, 0.0}, {-0.0, 0.0}, {0.25, -0.5}});
     }
   }
 
@@ -11439,13 +11452,7 @@ void test_hoist_unary_past_gather() {
       for (int k = 0; k < 20; ++k) idx_v.push_back(k % 4);
       const ValueId idx = b.constant_ivec(idx_v);
       const ValueId g = b.gather(x, idx);
-      KernelSite ls;
-      expect_true("bind OP_LOGV",
-                  bind_kernel_site(OP_LOGV, 0, {20}, 20, {}, nullptr, &ls));
-      ls.adjoint_mask = 1u;
-      ls.may_throw = false;
-      const ValueId y =
-          b.call_kernel(b.add_site(std::move(ls)), {g}, {Type::vec(20)})[0];
+      const ValueId y = b.unary(UnaryOp::Log, g);
       b.target_add(b.reduce(ReduceOp::Sum, y));
     });
     Prog after = before;
@@ -11454,12 +11461,11 @@ void test_hoist_unary_past_gather() {
     int64_t logv_len = -1;
     for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
       const ir::Op& op = after.m.op(oi);
-      if (op.kind == OpKind::CallKernel &&
-          after.m.site(op.site_id()).opcode == OP_LOGV) {
-        logv_len = after.m.site(op.site_id()).out_len;
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log) {
+        logv_len = after.m.type(after.m.out(op, 0)).size();
       }
     }
-    expect_true("hoisted OP_LOGV shrinks to len 4", logv_len == 4);
+    expect_true("hoisted Log shrinks to len 4", logv_len == 4);
     check_parity("hoist_unary_full", before, after,
                  {{0.5, 1.2, 2.7, 0.3}, {1.5, 0.8, 3.1, 4.2}}, 1e-13, true);
   }
@@ -13720,8 +13726,7 @@ void test_transform_bound_check_elim() {
                         {eta, b.constant(0.0), b.constant(1.0)}, {N, 1, 1},
                         {Type::scalar()}, 1)[0];
       b.target_add(lp);
-      ValueId prob =
-          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      ValueId prob = b.unary(UnaryOp::InvLogit, eta);
       emit_unit_interval_check_loop(b, prob, N);
       b.target_add(b.reduce(ReduceOp::Sum, prob));
     });
@@ -13754,8 +13759,7 @@ void test_transform_bound_check_elim() {
       std::vector<double> y_vals((size_t)N, 2.5);
       y_vals[0] = 2.0;
       ValueId Y = b.constant_vec(y_vals);
-      ValueId diff =
-          bind_and_call(b, OP_SUB, 0, {Y, ndt}, {N, 1}, {Type::vec(N)}, N)[0];
+      ValueId diff = b.binary(BinaryOp::Sub, Y, ndt);
       emit_nonneg_check_loop(b, diff, N);
       b.target_add(b.reduce(ReduceOp::Sum, diff));
     });
@@ -13786,21 +13790,14 @@ void test_transform_bound_check_elim() {
       ValueId bS = b.param(Type::scalar());
       std::vector<double> s_vals((size_t)N, 1.5);
       ValueId S = b.constant_vec(s_vals);
-      ValueId prod =
-          bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
-      ValueId eta =
-          bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N}, {Type::vec(N)}, N)[0];
-      ValueId prob =
-          bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+      ValueId prod = b.binary(BinaryOp::Mul, bS, S);
+      ValueId eta = b.binary(BinaryOp::Add, a, prod);
+      ValueId prob = b.unary(UnaryOp::InvLogit, eta);
       // Convex combination: p * 0.75 + (1 - p) * 0.0005.
-      ValueId t1 = bind_and_call(b, OP_MUL, 0, {prob, b.constant(0.75)}, {N, 1},
-                                 {Type::vec(N)}, N)[0];
-      ValueId omp = bind_and_call(b, OP_SUB, 0, {b.constant(1.0), prob}, {1, N},
-                                  {Type::vec(N)}, N)[0];
-      ValueId t2 = bind_and_call(b, OP_MUL, 0, {omp, b.constant(0.0005)},
-                                 {N, 1}, {Type::vec(N)}, N)[0];
-      ValueId ps =
-          bind_and_call(b, OP_ADD, 0, {t1, t2}, {N, N}, {Type::vec(N)}, N)[0];
+      ValueId t1 = b.binary(BinaryOp::Mul, prob, b.constant(0.75));
+      ValueId omp = b.binary(BinaryOp::Sub, b.constant(1.0), prob);
+      ValueId t2 = b.binary(BinaryOp::Mul, omp, b.constant(0.0005));
+      ValueId ps = b.binary(BinaryOp::Add, t1, t2);
       emit_unit_interval_check_loop(b, ps, N);
       b.target_add(b.reduce(ReduceOp::Sum, ps));
     });
@@ -14057,12 +14054,9 @@ void test_transform_bound_check_elim() {
         std::vector<double> s_vals((size_t)N, 1.0);
         s_vals[5] = -1.0;
         ValueId S = b.constant_vec(s_vals);
-        ValueId prod =
-            bind_and_call(b, OP_MUL, 0, {bS, S}, {1, N}, {Type::vec(N)}, N)[0];
-        ValueId eta = bind_and_call(b, OP_ADD, 0, {a, prod}, {1, N},
-                                    {Type::vec(N)}, N)[0];
-        ValueId prob =
-            bind_and_call(b, OP_INV_LOGIT, 0, {eta}, {N}, {Type::vec(N)}, N)[0];
+        ValueId prod = b.binary(BinaryOp::Mul, bS, S);
+        ValueId eta = b.binary(BinaryOp::Add, a, prod);
+        ValueId prob = b.unary(UnaryOp::InvLogit, eta);
         b.for_loop(
             b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
             [&](ValueId iv,
@@ -14728,6 +14722,86 @@ void test_m5_fuse_elementwise_into_loops() {
                  {bad_unread}, 1e-12, false);
     check_parity("m5 checked Table partial-loop reject jit", before, after,
                  {bad_unread}, 1e-12, true);
+  }
+
+  // 9. Canonical High-IR lets pass_fuse_elementwise_into_loops fuse a
+  //    len >= 16 Unary (previously turned into CallKernel in Phase 3).
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId log_s = b.param(Type::vec(kN), true, true);
+      const ValueId sigma = b.unary(UnaryOp::Exp, log_s);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId s =
+                       b.emit1(OpKind::Extract, 0, {sigma, iv}, et, 0u, 0u, 0u);
+                   b.target_add(b.unary(UnaryOp::Neg, s));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn);
+    expect_count("m5 len>=16 exp stays canonical after vectorize",
+                 count_kernel(after, OP_EXPV), 0);
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 len>=16 exp fused after vectorize", fused, 1);
+    expect_count("m5 len>=16 exp 0 vector Unary left",
+                 count_vec_kind(after, OpKind::Unary), 0);
+    pass_lower_elementwise_kernels(after.m, after.fn);
+    expect_count("m5 len>=16 exp 0 EXPV kernel after lower",
+                 count_kernel(after, OP_EXPV), 0);
+    std::vector<double> pt(kN);
+    for (int k = 0; k < kN; ++k) pt[(size_t)k] = -0.5 + 0.05 * k;
+    check_parity("m5 len>=16 exp fused", before, after, {pt}, 1e-12, false);
+    check_parity("m5 len>=16 exp fused jit", before, after, {pt}, 1e-12, true);
+  }
+
+  // 10. Pairwise-broadcast Binary (len > kPairwiseBlock with a scalar operand)
+  //     stays out of loops with value-producing If branches and lowers cleanly
+  //     to OP_ADD with may_throw == false in pass_lower_elementwise_kernels.
+  {
+    constexpr int kN = 20;
+    const Prog before = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN), true, true);
+      const ValueId a = b.param(Type::scalar(), true, true);
+      const ValueId mu = b.binary(BinaryOp::Add, x, a);
+      b.for_loop(b.constant_i32(0), b.constant_i32(kN - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   Type et = Type::scalar(Elem::F64);
+                   et.flags = kStaticVar;
+                   const ValueId mi =
+                       b.emit1(OpKind::Extract, 0, {mu, iv}, et, 0u, 0u, 0u);
+                   const ValueId cond = b.cmp(CmpOp::Gt, mi, b.constant(0.0));
+                   const ValueId t = b.if_else(
+                       cond, [&]() { return std::vector<ValueId>{mi}; },
+                       [&]() {
+                         return std::vector<ValueId>{b.unary(UnaryOp::Neg, mi)};
+                       })[0];
+                   b.target_add(t);
+                   return std::vector<ValueId>{};
+                 });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_elementwise_into_loops(after.m, after.fn, PassOptions{});
+    expect_count("m5 pairwise bcast kept out of value-If loop", fused, 0);
+    const int lowered = pass_lower_elementwise_kernels(after.m, after.fn);
+    expect_count("m5 pairwise bcast lowered to OP_ADD", lowered, 1);
+    expect_count("m5 pairwise bcast has OP_ADD", count_kernel(after, OP_ADD),
+                 1);
+    bool add_may_throw = true;
+    for (const OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op op = after.m.op(oi);
+      if (op.kind == OpKind::CallKernel &&
+          after.m.sites[op.aux].opcode == OP_ADD) {
+        add_may_throw =
+            after.m.sites[op.aux].may_throw || (op.flags & kMayThrow) != 0;
+      }
+    }
+    expect_true("m5 lowered OP_ADD has may_throw == false", !add_may_throw);
   }
 }
 
@@ -18066,13 +18140,8 @@ void test_wave2b_row_panel_codex_r2() {
                                    nullptr, &ms));
       const ValueId v = b.call_kernel(b.add_site(std::move(ms)), {x, beta},
                                       {Type::vec(N)})[0];
-      KernelSite ls;
-      expect_true("r2_throw: bind OP_LOG1M",
-                  bind_kernel_site(OP_LOG1M, 0, {N}, N, {}, nullptr, &ls));
-      ls.may_throw = true;
-      ls.adjoint_mask = 1u;
-      const ValueId mu =
-          b.call_kernel(b.add_site(std::move(ls)), {v}, {Type::vec(N)})[0];
+      const ValueId mu = b.unary(UnaryOp::Log1m, v);
+      p.m.set_op_flags(OpId{p.m.num_ops() - 1}, kMayThrow);
       KernelSite ds;
       expect_true(
           "r2_throw: bind OP_NORMAL_LPDF",
@@ -18826,14 +18895,8 @@ void test_wave4b_linalg_rewrites() {
       Type lt = Type::mat(n, n);
       lt.flags = kData;
       ValueId L_data = b.emit1(OpKind::Const, 0, {}, lt, l_at);
-      KernelSite mul_ks;
-      expect_true("wave4b bind OP_MUL",
-                  bind_kernel_site(OP_MUL, 0, {1, (int64_t)n * n},
-                                   (int64_t)n * n, {}, nullptr, &mul_ks));
-      const uint32_t mul_idx = static_cast<uint32_t>(p.m.sites.size());
-      p.m.sites.push_back(std::move(mul_ks));
-      ValueId L_mul = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                              {s, L_data}, Type::mat(n, n), mul_idx);
+      ValueId L_mul = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                              {s, L_data}, Type::mat(n, n));
       std::vector<int32_t> idata;
       append_vectorized_layout(idata, n, {1, 1}, 0);
       const DensityMode dm{7u, false, propto};
@@ -18936,14 +18999,8 @@ void test_wave4b_linalg_rewrites() {
       Builder b(p.m);
       p.fn = b.begin_function(FunctionRole::LogProb);
       ValueId eta = b.param(Type::vec(n), 0);
-      KernelSite inv_ks;
-      expect_true("wave4b bind OP_INV_LOGIT",
-                  bind_kernel_site(OP_INV_LOGIT, kUnaryScalarExact, {n}, n, {},
-                                   nullptr, &inv_ks));
-      const uint32_t inv_idx = static_cast<uint32_t>(p.m.sites.size());
-      p.m.sites.push_back(std::move(inv_ks));
-      ValueId prob = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                             {eta}, Type::vec(n), inv_idx);
+      ValueId prob = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {eta},
+                             Type::vec(n));
       std::vector<int32_t> idata;
       append_int_group(idata, y_vals.data(), (int64_t)y_vals.size());
       append_int_group(idata, N_vals.data(), (int64_t)N_vals.size());

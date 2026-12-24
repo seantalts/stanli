@@ -574,6 +574,13 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
 // becomes a call of OP_GATHER.
 int pass_gather_kernels(Module& m, uint32_t fn_idx);
 
+// Lowers canonical elementwise High-IR ops to their vector CallKernel forms
+// (Unary ops on >= 16 elements, Binary/Ternary specials on >= 16 elements,
+// and real Binary Add/Sub/Mul on > kPairwiseBlock elements with matching or
+// scalar-broadcast operands). Skips post-AD and Callback functions so exact
+// callbacks keep native ops. Returns the number of ops lowered.
+int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx);
+
 // An OP_MATVEC (X * beta) or OP_GEMM (X * B) call whose X copies a matrix
 // of the module's data (Module::data_pool) or constant pool with few
 // nonzeros gets X in compressed form as its site's udata, so its kernels

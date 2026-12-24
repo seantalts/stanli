@@ -666,25 +666,15 @@ class IrGlmFuser {
     return true;
   }
 
-  // Add or Mul for a Binary of two operands, or for a plain call of the
-  // elementwise OP_ADD or OP_MUL kernel, which lowering and the loop
-  // vectorizer give an op of more than kPairwiseBlock elements: each
-  // element has the native op's bits either way. Pow otherwise.
+  // Add or Mul for a canonical Binary of two operands. Pow otherwise.
   BinaryOp binary_of(const ir::Op& op) const {
-    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0)
+    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0 ||
+        op.kind != OpKind::Binary)
       return BinaryOp::Pow;
-    if (op.kind == OpKind::Binary && ((BinaryOp)op.sub == BinaryOp::Add ||
-                                      (BinaryOp)op.sub == BinaryOp::Mul))
-      return (BinaryOp)op.sub;
-    if (op.kind != OpKind::CallKernel ||
-        (ir::KernelCall)op.sub != ir::KernelCall::Forward)
-      return BinaryOp::Pow;
-    const ir::KernelSite& s = m_.sites[op.aux];
-    if (s.variant != 0 || s.udata != nullptr || s.stateful)
-      return BinaryOp::Pow;
-    return s.opcode == OP_ADD   ? BinaryOp::Add
-           : s.opcode == OP_MUL ? BinaryOp::Mul
-                                : BinaryOp::Pow;
+    return ((BinaryOp)op.sub == BinaryOp::Add ||
+            (BinaryOp)op.sub == BinaryOp::Mul)
+               ? (BinaryOp)op.sub
+               : BinaryOp::Pow;
   }
 
   // The vector form of the same alpha, as lowering writes brms's loop when
@@ -830,8 +820,8 @@ class IrGlmFuser {
     return false;
   }
 
-  // A base of length N that is one OP_ADD or Add of a vector and a scalar,
-  // read nowhere else: the fused kernel adds the scalar as its `a` role,
+  // A base of length N that is one Add of a vector and a scalar, read
+  // nowhere else: the fused kernel adds the scalar as its `a` role,
   // (base[n] + a) + terms, the same additions as before. brms writes this
   // base as rep_vector(0.0, N) + Intercept.
   void peel_scalar_add(int64_t N, IrPeel* P) const {
@@ -839,17 +829,10 @@ class IrGlmFuser {
     const OpId d = def(v);
     if (!d.valid() || len(v) != N || uses_[v.v] != 1) return;
     const ir::Op op = m_.op(d);
-    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0) return;
-    if (op.kind == OpKind::CallKernel) {
-      if ((KernelCall)op.sub != KernelCall::Forward) return;
-      const KernelSite& s = m_.sites[op.aux];
-      if (s.opcode != OP_ADD || s.variant != 0 || s.udata != nullptr ||
-          s.stateful)
-        return;
-    } else if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
-               op.law != 0) {
+    if (op.n_in != 2 || op.n_out != 1 || op.n_regions != 0 ||
+        op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
+        op.law != 0)
       return;
-    }
     for (int k = 0; k < 2; ++k) {
       const ValueId x = m_.in(op, k), y = m_.in(op, 1 - k);
       if (len(x) == N && len(y) == 1 && m_.type(x).elem == Elem::F64 &&
@@ -1300,11 +1283,8 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
     return false;
   };
   const ir::Op q_def = op_of(Q).value_or(ir::Op{});
-  const bool product =
-      q_def.n_in == 2 &&
-      ((q_def.kind == OpKind::Binary && (BinaryOp)q_def.sub == BinaryOp::Mul) ||
-       (q_def.kind == OpKind::CallKernel &&
-        m_.sites[q_def.aux].opcode == OP_MUL));
+  const bool product = q_def.n_in == 2 && q_def.kind == OpKind::Binary &&
+                       (BinaryOp)q_def.sub == BinaryOp::Mul;
   std::vector<double> steps((size_t)w);
   for (int64_t j = 0; j < w; ++j) steps[(size_t)j] = (double)j;
   b.set_region(at_cat);

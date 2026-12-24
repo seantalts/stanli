@@ -540,12 +540,12 @@ void check_matprop_lattice() {
     const ValueId P0 = emit_k(
         m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}), {L, B}, mat_t);
     const ValueId sL_c =
-        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_c, L}, mat_t);
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul, {sigma_c, L}, mat_t);
     const ValueId P1 =
         emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
                {sL_c, B}, mat_t);
     const ValueId sL_p =
-        emit_k(m, b, make_site(OP_MUL, 0, {}, {1, n * n}), {sigma_p, L}, mat_t);
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Mul, {sigma_p, L}, mat_t);
     const ValueId P2 =
         emit_k(m, b, make_site(OP_GEMM, 0, {n, n, n}, {n * n, n * n}),
                {sL_p, B}, mat_t);

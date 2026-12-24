@@ -133,13 +133,21 @@ int special_id(const Op& op) {
   }
 }
 
-// Rewrites each Unary op on kUnaryKernelMinLen or more real elements that
-// unary_kernel maps into a call of the vector kernel, and each such Binary or
-// Ternary special (special_id) into one OP_SPECIAL_ELEMENTWISE call, which
-// keeps the op's operands and results. A Callback function keeps its ops:
-// the exact callback runner takes no kernel calls (exact_direct_callback).
-int vectorize_unary(Module& m, uint32_t fn_idx) {
-  if (m.functions[fn_idx].role == FunctionRole::Callback) return 0;
+// Rewrites canonical elementwise High-IR ops into vector kernel calls once
+// all High-IR optimizations have finished:
+// - Unary ops on >= kUnaryKernelMinLen real elements (via unary_kernel).
+// - Binary/Ternary specials on >= kUnaryKernelMinLen real elements (via
+//   OP_SPECIAL_ELEMENTWISE), keeping distinct operands.
+// - Real Binary Add/Sub/Mul on > kPairwiseBlock elements with matching or
+//   scalar-broadcast operands (OP_ADD/OP_SUB/OP_MUL), preserving pairwise
+//   summation for scalar-vs-vector adjoints and clearing kMayThrow because
+//   operand lengths are statically compatible.
+// Post-AD and Callback functions keep native ops: the exact callback runner
+// takes no kernel calls (exact_direct_callback).
+int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
+  if (fn_idx >= m.functions.size()) return 0;
+  const FunctionRole role = m.functions[fn_idx].role;
+  if (is_post_ad_role(role) || role == FunctionRole::Callback) return 0;
   vector<OpId> ops;
   walk_region(m, m.functions[fn_idx].body,
               [&](OpId oi, RegionId) { ops.push_back(oi); });
@@ -148,37 +156,56 @@ int vectorize_unary(Module& m, uint32_t fn_idx) {
     const Op op = m.op(oi);
     if (op.n_out != 1) continue;
     const ValueId y = m.out(op, 0);
-    if (!f64(m, y) || len(m, y) < kUnaryKernelMinLen) continue;
+    if (!f64(m, y)) continue;
+    const int64_t y_len = len(m, y);
     KernelSite s;
     const int id = special_id(op);
-    if (op.kind == OpKind::Unary && op.n_in == 1) {
+    if (op.kind == OpKind::Unary && op.n_in == 1 &&
+        y_len >= kUnaryKernelMinLen) {
       const ValueId x = m.in(op, 0);
       UnaryKernel k;
-      if (!f64(m, x) || len(m, x) != len(m, y) || !unary_kernel(op, &k))
-        continue;
-      if (!bind_kernel_site(k.opcode, k.variant, {len(m, x)}, len(m, y), {},
+      if (!f64(m, x) || len(m, x) != y_len || !unary_kernel(op, &k)) continue;
+      if (!bind_kernel_site(k.opcode, k.variant, {len(m, x)}, y_len, {},
                             nullptr, &s))
         continue;
       s.may_throw = k.may_throw || (op.flags & kMayThrow);
       s.primal_read_mask = k.reads;
       s.adjoint_mask = 0x01;
-    } else if (id >= 0 && op.n_in == (op.kind == OpKind::Ternary ? 3 : 2)) {
+    } else if (id >= 0 && y_len >= kUnaryKernelMinLen &&
+               op.n_in == (op.kind == OpKind::Ternary ? 3 : 2)) {
       vector<int64_t> lens;
       bool ok = true;
       for (int k = 0; k < op.n_in; ++k) {
         const ValueId x = m.in(op, k);
-        ok = ok && f64(m, x) && (len(m, x) == 1 || len(m, x) == len(m, y));
+        ok = ok && f64(m, x) && (len(m, x) == 1 || len(m, x) == y_len);
         // The kernel would add both partials of a value that two operands
         // share to one cell in its own order; the op adds them otherwise.
         for (int j = 0; j < k; ++j) ok = ok && m.in(op, j) != x;
         lens.push_back(len(m, x));
       }
-      if (!ok || !bind_kernel_site(OP_SPECIAL_ELEMENTWISE, 0, lens, len(m, y),
-                                   {id}, nullptr, &s))
+      if (!ok || !bind_kernel_site(OP_SPECIAL_ELEMENTWISE, 0, lens, y_len, {id},
+                                   nullptr, &s))
         continue;
       s.may_throw = (op.flags & kMayThrow) != 0;
       s.primal_read_mask = (uint8_t)(((1u << op.n_in) - 1u) | 0x40u);
       s.adjoint_mask = (uint8_t)((1u << op.n_in) - 1u);
+    } else if (op.kind == OpKind::Binary && op.n_in == 2 && op.law == 0 &&
+               y_len > kPairwiseBlock &&
+               ((BinaryOp)op.sub == BinaryOp::Add ||
+                (BinaryOp)op.sub == BinaryOp::Sub ||
+                (BinaryOp)op.sub == BinaryOp::Mul)) {
+      const ValueId x0 = m.in(op, 0), x1 = m.in(op, 1);
+      const int64_t l0 = len(m, x0), l1 = len(m, x1);
+      if (!f64(m, x0) || !f64(m, x1) || (l0 != y_len && l0 != 1) ||
+          (l1 != y_len && l1 != 1) || (l0 == 1 && l1 == 1))
+        continue;
+      const uint16_t opcode = (BinaryOp)op.sub == BinaryOp::Add   ? OP_ADD
+                              : (BinaryOp)op.sub == BinaryOp::Sub ? OP_SUB
+                                                                  : OP_MUL;
+      if (!bind_kernel_site(opcode, 0, {l0, l1}, y_len, {}, nullptr, &s))
+        continue;
+      s.adjoint_mask = 0x3;
+      s.may_throw = false;
     } else {
       continue;
     }
@@ -188,7 +215,10 @@ int vectorize_unary(Module& m, uint32_t fn_idx) {
     w.sub = (uint16_t)KernelCall::Forward;
     w.aux = (uint32_t)m.sites.size() - 1;
     w.law = 0;
-    if (m.sites.back().may_throw) w.flags |= kMayThrow;
+    if (m.sites.back().may_throw)
+      w.flags |= kMayThrow;
+    else
+      w.flags &= (uint8_t)~kMayThrow;
     m.replace_op(oi, w);
     ++n;
   }
@@ -409,11 +439,10 @@ namespace pass_detail {
 // - Active loop-invariant scalars. An elementwise op reads such a scalar
 //   through a Gather of it per trip, whose pullback adds the trips'
 //   contributions in the loop's descending order (Default mode).
-// - A real add, subtract or multiply of more than kPairwiseBlock lanes
-//   becomes a call of the OP_ADD, OP_SUB or OP_MUL kernel, as lowering
-//   writes such an op of whole containers. A loop-invariant scalar operand
-//   then needs no Gather: its adjoint is the pairwise sum of the lanes'
-//   contributions (pairwise_sum.hpp).
+// - A real add, subtract or multiply of more than kPairwiseBlock lanes keeps
+//   a loop-invariant scalar operand unspread (no Gather); late lowering
+//   (pass_lower_elementwise_kernels) turns it into the OP_ADD, OP_SUB or
+//   OP_MUL kernel, whose scalar adjoint uses pairwise_sum (pairwise_sum.hpp).
 // - An Extract of a loop-invariant container at an index that is the same
 //   on every trip reads that element once, before the loop; the ops that
 //   use it take it as a loop-invariant scalar.
@@ -1502,38 +1531,26 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               break;
             }
             // A real add, subtract or multiply of more than kPairwiseBlock
-            // lanes takes the elementwise kernel, as the lowering gives such
-            // an op of whole containers (elementwise_binary): each lane gets
-            // the bits of the native op, and a loop-invariant scalar operand
-            // gets its adjoint as pairwise_sum adds the lanes, which bounds
-            // the error of that sum by a multiple of log2(trip) rather than
-            // trip.
-            if (op.kind == OpKind::Binary && kernels &&
+            // lanes keeps any loop-invariant scalar operand unspread as a
+            // canonical Binary op; pass_lower_elementwise_kernels later lowers
+            // it to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints.
+            if (op.kind == OpKind::Binary && kernels && op.law == 0 &&
                 tile_len > kPairwiseBlock && f64(m, out0) &&
                 ((BinaryOp)op.sub == BinaryOp::Add ||
                  (BinaryOp)op.sub == BinaryOp::Sub ||
                  (BinaryOp)op.sub == BinaryOp::Mul)) {
               ValueId x, y;
-              KernelSite s;
               if (operand(m.in(op, 0), &x, false) &&
                   operand(m.in(op, 1), &y, false) && f64(m, x) && f64(m, y) &&
                   (len(m, x) == tile_len || len(m, x) == 1) &&
                   (len(m, y) == tile_len || len(m, y) == 1) &&
-                  (len(m, x) != 1 || len(m, y) != 1) &&
-                  bind_kernel_site((BinaryOp)op.sub == BinaryOp::Add   ? OP_ADD
-                                   : (BinaryOp)op.sub == BinaryOp::Sub ? OP_SUB
-                                                                       : OP_MUL,
-                                   0, {len(m, x), len(m, y)}, tile_len, {},
-                                   nullptr, &s)) {
-                s.adjoint_mask = 0x3;
-                s.may_throw = false;
-                m.sites.push_back(std::move(s));
+                  (len(m, x) != 1 || len(m, y) != 1)) {
                 const ValueId w = add_value(
                     m, lane_type(Elem::F64,
                                  (uint8_t)(m.type(out0).flags & kStaticVar)));
-                emitted.push_back(
-                    add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                           {x, y}, {w}, (uint32_t)m.sites.size() - 1, 0, 0));
+                emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y}, {w},
+                                         0, 0,
+                                         (uint8_t)(op.flags & ~kMayThrow)));
                 vec[out0.v] = w;
                 break;
               }
@@ -2982,7 +2999,6 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     pass_dce_and_cleanup(m, fn_idx, stats);
   }
   distinct_data_operands(m, fn_idx);
-  vectorize_unary(m, fn_idx);
   mark_block_loops(m, fn_idx);
 }
 }  // namespace pass_detail
@@ -3070,6 +3086,10 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
                                bool block_loops) {
   vectorize_for_interp(m, fn_idx, stats, block_loops);
+}
+
+int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
+  return lower_elementwise_kernels(m, fn_idx);
 }
 namespace {
 // ---------------------------------------------------------------------------

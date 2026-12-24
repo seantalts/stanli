@@ -6959,39 +6959,6 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
                     right ? 0x1 : 0x2, {(int32_t)a.rows}, "add");
     }
   }
-  // A run-time scalar against a container of more than kPairwiseBlock
-  // elements takes the graph's elementwise kernel. Its pullback adds the
-  // scalar's adjoint as add_sum does (pairwise_sum.hpp), where the native
-  // op adds one term at a time.
-  // Two containers of more than kPairwiseBlock elements take it too: each
-  // element gets the native op's bits, and the kernel runs a long vector
-  // faster than generated code runs the elementwise op.
-  const Val& scalar_operand = a.scalar() ? a : b;
-  if ((op == BinaryOp::Add || op == BinaryOp::Sub || op == BinaryOp::Mul) &&
-      r.len > kPairwiseBlock &&
-      ((a.scalar() != b.scalar() && !scalar_operand.known) ||
-       (!a.scalar() && !b.scalar()))) {
-    const uint16_t opcode = op == BinaryOp::Add   ? OP_ADD
-                            : op == BinaryOp::Sub ? OP_SUB
-                                                  : OP_MUL;
-    Val out = r;
-    out.is_int = false;
-    out = kernel(opcode, {to_real(a), to_real(b)}, out, 0, 0x3, {},
-                 "elementwise");
-    // The operands' lengths are fixed and agree, so the call cannot throw:
-    // dead code removal may drop it once nothing reads it (as when the GLM
-    // fusion takes the terms of mu).
-    if (!out.known && m_.num_ops() > 0) {
-      const OpId call_id{(uint32_t)m_.num_ops() - 1};
-      const Op call = m_.op(call_id);
-      if (call.kind == OpKind::CallKernel && call.n_out == 1 &&
-          m_.out(call, 0) == out.v) {
-        m_.clear_op_flags(call_id, kMayThrow);
-        m_.sites[call.aux].may_throw = false;
-      }
-    }
-    return out;
-  }
   const ValueId x = as_real(a), y = as_real(b);
   Type t = m_.type(x).size() >= m_.type(y).size() ? m_.type(x) : m_.type(y);
   t.elem = Elem::F64;
@@ -10117,8 +10084,7 @@ Val Lowerer::call(const mir::Expr& e) {
         case OP_LOG1M:
           return elementwise_unary(UnaryOp::Log1m, 0, a, false);
         case OP_TANHV:
-          if (a.scalar()) return elementwise_unary(UnaryOp::Tanh, 0, a, false);
-          break;
+          return elementwise_unary(UnaryOp::Tanh, 0, a, false);
         default:
           break;
       }

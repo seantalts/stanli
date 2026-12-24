@@ -690,7 +690,6 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
 // domain when it runs, even one that a proof showed to hold at its position.
 bool op_can_ever_throw(const Op& op);
 OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
-bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len);
 ValueId inline_const_i1(Builder& b, bool v);
 
 // Cumulative preparation-time budget shared across loop-data partial

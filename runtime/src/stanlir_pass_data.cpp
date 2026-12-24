@@ -2857,28 +2857,6 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
   }
   return sunk;
 }
-namespace pass_detail {
-bool is_hoistable_unary_kernel(const KernelSite& s, int64_t u_len) {
-  if (s.stateful || s.make_state != nullptr || s.may_throw ||
-      !s.idata.empty() || s.udata != nullptr || s.n_in != 1 ||
-      s.in_len[0] != s.out_len)
-    return false;
-  switch (s.opcode) {
-    case OP_EXPV:
-    case OP_LOGV:
-    case OP_TANHV:
-    case OP_SQRT:
-    case OP_SQUARE:
-    case OP_NEG:
-      return s.variant == 0;
-    case OP_INV_LOGIT:
-    case OP_LOGIT:
-      return s.variant == kUnaryScalarExact || (s.variant == 0 && u_len > 1);
-    default:
-      return s.variant == 0 && is_table_unary(s.opcode);
-  }
-}
-}  // namespace pass_detail
 namespace {
 // Upper bound on max_i |adj(v)[i]| proven structurally from forward uses of v,
 // or +inf when unknown/unbounded. Used to ensure hoisting a
@@ -3110,24 +3088,14 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case OP_SUM_VEC:
             case OP_MEAN:
             case OP_LOG_SUM_EXP:
-            case OP_NEG:
               contrib = bound_of(out, depth + 1);
               break;
             case OP_REDUCE_ROWS:
               if (s.variant < (uint8_t)ReduceOp::Count_)
                 contrib = bound_of(out, depth + 1);
               break;
-            case OP_ADD:
-            case OP_SUB:
             case OP_LSE2:
               contrib = bcast * bound_of(out, depth + 1);
-              break;
-            case OP_MUL:
-              if (uop.n_in == 2) {
-                const double scale = const_max_abs(m.in(uop, 1 - k));
-                if (std::isfinite(scale))
-                  contrib = bcast * scale * bound_of(out, depth + 1);
-              }
               break;
             case OP_GATHER:
               if (k == 0)
@@ -3202,9 +3170,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     const bool is_unary_op =
         op.kind == OpKind::Unary && (UnaryOp)op.sub != UnaryOp::Not &&
         (UnaryOp)op.sub != UnaryOp::INeg && (UnaryOp)op.sub != UnaryOp::IAbs;
-    const bool is_unary_kernel = op.kind == OpKind::CallKernel &&
-                                 (KernelCall)op.sub == KernelCall::Forward;
-    if (!is_unary_op && !is_unary_kernel) continue;
+    if (!is_unary_op) continue;
 
     const ValueId g_val = m.in(op, 0);
     const ValueId y = m.out(op, 0);
@@ -3356,18 +3322,6 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     if (u_len <= 0 || u_len >= visited_terms) continue;
     if (u_len < nx && u_len * 2 > visited_terms) continue;
 
-    KernelSite new_site;
-    if (is_unary_kernel) {
-      const KernelSite& s = m.site(op.site_id());
-      if (!is_hoistable_unary_kernel(s, u_len)) continue;
-      if (!bind_kernel_site(s.opcode, s.variant, {u_len}, u_len, {}, nullptr,
-                            &new_site))
-        continue;
-      new_site.adjoint_mask = s.adjoint_mask;
-      new_site.may_throw = s.may_throw;
-      new_site.primal_read_mask = s.primal_read_mask;
-    }
-
     auto& ins_pre = before[hoist_before.v];
     ValueId unary_in = x;
     Type z_type = m.type(x);
@@ -3443,17 +3397,8 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     }
 
     const ValueId z_val = add_value(m, z_type);
-    if (is_unary_op) {
-      ins_pre.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
-                               op.aux, op.law,
-                               (uint8_t)(op.flags & ~kMayThrow)));
-    } else {
-      m.sites.push_back(std::move(new_site));
-      const uint32_t site_id = (uint32_t)m.sites.size() - 1;
-      ins_pre.push_back(add_op(m, OpKind::CallKernel,
-                               (uint16_t)KernelCall::Forward, {unary_in},
-                               {z_val}, site_id, 0, 0));
-    }
+    ins_pre.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
+                             op.aux, op.law, (uint8_t)(op.flags & ~kMayThrow)));
 
     set_ins(m, oi, {z_val, gather_idx});
     Op g = m.op(oi);
@@ -3813,46 +3758,7 @@ std::pair<ValueId, ValueId> pass_detail_emit_twosum_step(Builder& b,
   return emit_twosum_step(b, sum, comp, term);
 }
 namespace {
-bool try_elementwise_kernel_op(const Module& m, const FnInfo& I, const Op& op,
-                               OpKind* out_kind, uint16_t* out_sub) {
-  if (op.kind != OpKind::CallKernel ||
-      (KernelCall)op.sub != KernelCall::Forward || op_is_pinned(op) ||
-      op.n_out != 1 || op.n_regions != 0)
-    return false;
-  const KernelSite& s = m.site(op.site_id());
-  if (s.stateful || s.make_state != nullptr) return false;
-  for (int k = 0; k < op.n_in; ++k) {
-    if (I.act(m.in(op, k)) && ((s.adjoint_mask >> k) & 1u) == 0) return false;
-  }
-  if (op.n_in == 2) {
-    if (s.opcode == OP_ADD) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Add;
-      return true;
-    }
-    if (s.opcode == OP_SUB) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Sub;
-      return true;
-    }
-    if (s.opcode == OP_MUL) {
-      *out_kind = OpKind::Binary;
-      *out_sub = (uint16_t)BinaryOp::Mul;
-      return true;
-    }
-  } else if (op.n_in == 1 && s.opcode == OP_NEG) {
-    *out_kind = OpKind::Unary;
-    *out_sub = (uint16_t)UnaryOp::Neg;
-    return true;
-  }
-  return false;
-}
-
-bool is_pure_elementwise_producer(const Module& m, const FnInfo& I,
-                                  const Op& op) {
-  OpKind ek;
-  uint16_t es;
-  if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
+bool is_pure_elementwise_producer(const Op& op) {
   if (op_is_pinned(op) || op.n_regions != 0 || op.n_out != 1 ||
       calls_checked_math(op))
     return false;
@@ -3881,11 +3787,7 @@ bool is_pure_elementwise_producer(const Module& m, const FnInfo& I,
   }
 }
 
-bool is_cheap_algebraic_producer(const Module& m, const FnInfo& I,
-                                 const Op& op) {
-  OpKind ek;
-  uint16_t es;
-  if (try_elementwise_kernel_op(m, I, op, &ek, &es)) return true;
+bool is_cheap_algebraic_producer(const Op& op) {
   switch (op.kind) {
     case OpKind::Binary: {
       const auto b = (BinaryOp)op.sub;
@@ -3938,7 +3840,7 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
 
     for (OpId prod_oi : I.ops) {
       const Op prod = m.op(prod_oi);
-      if (!is_pure_elementwise_producer(m, I, prod)) continue;
+      if (!is_pure_elementwise_producer(prod)) continue;
 
       const ValueId vec = m.out(prod, 0);
       const Type vt = m.type(vec);
@@ -3969,7 +3871,7 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
           if (!nonzero) continue;
         }
       } else if (n_uses > 1) {
-        if (n_uses > kMaxCheapUses || !is_cheap_algebraic_producer(m, I, prod))
+        if (n_uses > kMaxCheapUses || !is_cheap_algebraic_producer(prod))
           continue;
       }
 
@@ -4060,10 +3962,18 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
           all_uses_ok = false;
           break;
         }
-        // Keep CallKernel elementwise fusion out of loops with value-producing
-        // If branches so scalar adjoints stay on the loop's compensated path
-        // rather than splitting across uncompensated branch accumulations.
-        if (prod.kind == OpKind::CallKernel) {
+        // Keep pairwise-broadcast binary ops (len > kPairwiseBlock with a
+        // scalar operand) out of loops with value-producing If branches so
+        // scalar adjoints stay on the loop's compensated path rather than
+        // splitting across uncompensated branch accumulations.
+        const bool is_pairwise_bcast =
+            prod.kind == OpKind::Binary && prod.law == 0 &&
+            ((BinaryOp)prod.sub == BinaryOp::Add ||
+             (BinaryOp)prod.sub == BinaryOp::Sub ||
+             (BinaryOp)prod.sub == BinaryOp::Mul) &&
+            vec_len > kPairwiseBlock &&
+            (len(m, m.in(prod, 0)) == 1 || len(m, m.in(prod, 1)) == 1);
+        if (is_pairwise_bcast) {
           const RegionId lbody = m.op(loop_oi).region_id(0);
           bool has_val_if = I.op_region[use_oi.v] != lbody;
           if (!has_val_if) {
@@ -4157,18 +4067,8 @@ int pass_fuse_elementwise_into_loops(Module& m, uint32_t fn_idx,
           extract_root[e.v] = root;
           new_ins.push_back(e);
         }
-        OpKind emit_kind = prod.kind;
-        uint16_t emit_sub = prod.sub;
-        uint32_t emit_aux = prod.aux;
-        uint8_t emit_law = prod.law;
-        uint8_t emit_flags = prod.flags;
-        if (try_elementwise_kernel_op(m, I, prod, &emit_kind, &emit_sub)) {
-          emit_aux = 0u;
-          emit_law = 0u;
-          emit_flags = 0u;
-        }
-        b.emit(emit_kind, emit_sub, new_ins, {ext_out}, emit_aux, emit_law,
-               emit_flags);
+        b.emit(prod.kind, prod.sub, new_ins, {ext_out}, prod.aux, prod.law,
+               prod.flags);
       }
     }
 

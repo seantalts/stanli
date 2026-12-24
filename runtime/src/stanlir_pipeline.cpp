@@ -67,6 +67,8 @@ class ModelPipeline {
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
       sparse_data_products();
+      if (pass_lower_elementwise_kernels(m_, fn_) > 0)
+        stage("lower_elementwise_kernels");
       return;
     }
     scalar_and_loop();
@@ -74,6 +76,8 @@ class ModelPipeline {
     small_matrix();
     sroa();
     loop_cleanup(n_inlined);
+    if (pass_lower_elementwise_kernels(m_, fn_) > 0)
+      stage("lower_elementwise_kernels");
     if (outline_parfor) pass_outline_parfor_loops(m_, fn_);
   }
 
