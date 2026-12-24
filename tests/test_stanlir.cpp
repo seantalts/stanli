@@ -12232,6 +12232,9 @@ void test_local_short_lse_block() {
         {"posinf", {0.0, inf, -1.0, 2.0, -inf}},
         {"nan_first", {nan, 0.0, 1.0, 2.0, 3.0}},
         {"nan_mid", {0.0, 1.0, nan, 2.0, 3.0}},
+        {"nan_first_posinf", {nan, inf, -1.0, 2.0, -inf}},
+        {"nan_first_all_neginf", {nan, -inf, -inf, -inf, -inf}},
+        {"nan_mid_posinf", {0.0, inf, nan, 2.0, -inf}},
     };
     for (const auto& [name, x] : cases) {
       const SroaOutcome got_vm = sroa_eval(*vm, x);
@@ -12273,8 +12276,63 @@ void test_local_short_lse_block() {
         }
       } else {
         expect_true(tag + " vm lp nan", std::isnan(got_vm.lp));
-        if (jit->native)
+        for (size_t i = 0; i < K; ++i)
+          expect_true(tag + " vm grad[" + std::to_string(i) + "] nan",
+                      std::isnan(got_vm.grad[i]));
+        if (jit->native) {
           expect_true(tag + " jit lp nan", std::isnan(got_jit.lp));
+          for (size_t i = 0; i < K; ++i)
+            expect_true(tag + " jit grad[" + std::to_string(i) + "] nan",
+                        std::isnan(got_jit.grad[i]));
+        }
+      }
+    }
+  }
+
+  // K=2 non-finite NaN gradient propagation (BinaryOp::LogSumExp path).
+  {
+    constexpr int64_t K = 2;
+    constexpr int64_t N = 6;
+    SroaProg p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    p.n_params = (size_t)K;
+    const ValueId th = b.param(Type::vec(K));
+    const ValueId zvec = b.constant_vec(std::vector<double>((size_t)K, 0.0));
+    b.for_loop(b.constant_i32(0), b.constant_i32((int32_t)(N - 1)), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const std::vector<ValueId> gamma = b.for_loop(
+                     b.constant_i32(0), b.constant_i32((int32_t)(K - 1)),
+                     {zvec}, [&](ValueId k, const std::vector<ValueId>& cur) {
+                       return std::vector<ValueId>{
+                           b.insert(cur[0], {k}, b.extract(th, {k}))};
+                     });
+                 b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+                 return std::vector<ValueId>{};
+               });
+    SroaProg after = p;
+    expect_eq("local_short_lse k2 nf: rewritten",
+              pass_sroa_small_vectors(after.m, after.fn), 1);
+    auto vm = sroa_run(after, false);
+    auto jit = sroa_run(after, true);
+    const std::vector<std::pair<const char*, std::vector<double>>> cases = {
+        {"nan_first", {nan, 1.0}},   {"nan_second", {1.0, nan}},
+        {"nan_posinf", {nan, inf}},  {"posinf_nan", {inf, nan}},
+        {"nan_neginf", {nan, -inf}},
+    };
+    for (const auto& [name, x] : cases) {
+      const SroaOutcome got_vm = sroa_eval(*vm, x);
+      const SroaOutcome got_jit = sroa_eval(*jit, x);
+      const std::string tag = std::string("local_short_lse k2 nf ") + name;
+      expect_true(tag + " vm lp nan", std::isnan(got_vm.lp));
+      for (size_t i = 0; i < K; ++i)
+        expect_true(tag + " vm grad[" + std::to_string(i) + "] nan",
+                    std::isnan(got_vm.grad[i]));
+      if (jit->native) {
+        expect_true(tag + " jit lp nan", std::isnan(got_jit.lp));
+        for (size_t i = 0; i < K; ++i)
+          expect_true(tag + " jit grad[" + std::to_string(i) + "] nan",
+                      std::isnan(got_jit.grad[i]));
       }
     }
   }
