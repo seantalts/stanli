@@ -742,7 +742,8 @@ namespace pass_detail {
 // `ops`: every op that run() may be given. `evals`, when given, counts
 // the ops that run() evaluates.
 FoldEvaluator::FoldEvaluator(Module& m, const double* data,
-                             const vector<OpId>& ops, int64_t* evals)
+                             const vector<OpId>& ops, int64_t* evals,
+                             const vector<ValueId>* extra_vals)
     : m_(m), evals_(evals), sites_(m) {
   saved_storage_ = m.storage_of;
   saved_offset_ = m.val_offset;
@@ -754,7 +755,7 @@ FoldEvaluator::FoldEvaluator(Module& m, const double* data,
   f.role = FunctionRole::LogProb;
   f.body = region_;
   m.functions.push_back(f);
-  layout(ops);
+  layout(ops, extra_vals);
   vals_.assign((size_t)m.n_vals, 0.0);
   frame_.vals = vals_.data();
   frame_.n_vals = (int64_t)vals_.size();
@@ -843,7 +844,9 @@ bool FoldEvaluator::run_counted(OpId oi, int64_t* budget) {
       return false;
   } else if (o.kind == OpKind::For) {
     const double lo = *value(m_.in(o, 0)), hi = *value(m_.in(o, 1));
-    for (double t = lo; t <= hi; t += 1.0) {
+    const bool rev = (o.law & kForReverse) != 0;
+    for (double t = rev ? hi : lo; rev ? (t >= lo) : (t <= hi);
+         t += rev ? -1.0 : 1.0) {
       if (--*budget < 0) return false;
       if (evals_) ++*evals_;
       cur.insert(cur.begin(), vector<double>{t});
@@ -955,13 +958,14 @@ bool FoldEvaluator::run_high_op(OpId oi) {
     const int64_t lo = (int64_t)f.vals[m_.val_offset[m_.in(o, 0).v]];
     const int64_t hi = (int64_t)f.vals[m_.val_offset[m_.in(o, 1).v]];
     const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
+    const bool rev = (o.law & kForReverse) != 0;
     const Region& body = m_.region(o, 0);
     const size_t n_carried = body.args.size() - 1;
     for (size_t k = 0; k < n_carried; ++k)
       copy_val(body.args[1 + k], m_.in(o, (int)(2 + k)));
     vector<vector<double>> scratch(n_carried);
     for (int64_t t = 0; t < trip; ++t) {
-      f.vals[m_.val_offset[body.args[0].v]] = (double)(lo + t);
+      f.vals[m_.val_offset[body.args[0].v]] = (double)(rev ? hi - t : lo + t);
       OpId yid;
       if (!run_high_region(o.region_id(0), yid)) return false;
       if (n_carried > 0) {
@@ -1028,7 +1032,8 @@ bool FoldEvaluator::run_high_ops(const vector<OpId>& ops) {
 // never run and share offset 0. A module's other values may be many and
 // large, and a frame for all of them would cost far more than the
 // folding.
-void FoldEvaluator::layout(const vector<OpId>& ops) {
+void FoldEvaluator::layout(const vector<OpId>& ops,
+                           const vector<ValueId>* extra_vals) {
   const size_t nv = m_.types.size();
   vector<uint8_t>& used = used_;
   used.assign(nv, 0);
@@ -1043,6 +1048,10 @@ void FoldEvaluator::layout(const vector<OpId>& ops) {
     }
   };
   for (OpId oi : ops) mark(oi);
+  if (extra_vals) {
+    for (ValueId v : *extra_vals)
+      if (v.valid() && v.v < nv) used[v.v] = 1;
+  }
   m_.storage_of.resize(nv);
   for (size_t v = 0; v < nv; ++v) m_.storage_of[v] = (uint32_t)v;
   // Containers start on a 16-byte boundary, as in layout_values.

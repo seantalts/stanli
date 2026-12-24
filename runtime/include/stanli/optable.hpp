@@ -719,7 +719,8 @@ double log1p_exp_slope(double x) noexcept;
   X(OP_SPECIAL_ELEMENTWISE)        \
   X(OP_SLIDING_SUM)                \
   X(OP_POW_INT)                    \
-  X(OP_PAR_FOR)
+  X(OP_PAR_FOR)                    \
+  X(OP_PAR_FOR_BAIL)
 
 // Kernels that only a runtime/stdlib function's intrinsic emits
 // (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.

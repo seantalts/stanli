@@ -396,7 +396,8 @@ struct Affine {
 class FoldEvaluator {
  public:
   FoldEvaluator(Module& m, const double* data, const std::vector<OpId>& ops,
-                int64_t* evals = nullptr);
+                int64_t* evals = nullptr,
+                const std::vector<ValueId>* extra_vals = nullptr);
   FoldEvaluator(const FoldEvaluator&) = delete;
   FoldEvaluator& operator=(const FoldEvaluator&) = delete;
   ~FoldEvaluator();
@@ -404,6 +405,9 @@ class FoldEvaluator {
   bool run(const std::vector<OpId>& ops);
   bool run_one(OpId oi);
   bool run_counted(OpId oi, int64_t* budget);
+  bool has_value(ValueId v) const {
+    return v.v < used_.size() && used_[v.v] != 0;
+  }
   void set(ValueId v, const double* x);
   const double* value(ValueId v) const;
   std::vector<double> copy(ValueId v) const;
@@ -416,7 +420,8 @@ class FoldEvaluator {
   bool run_high_region(RegionId r, OpId& yield_oi);
   bool run_high_op(OpId oi);
   bool run_high_ops(const std::vector<OpId>& ops);
-  void layout(const std::vector<OpId>& ops);
+  void layout(const std::vector<OpId>& ops,
+              const std::vector<ValueId>* extra_vals);
 
   Module& m_;
   int64_t* evals_ = nullptr;
