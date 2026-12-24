@@ -527,7 +527,7 @@ enum class AdditivePruneMode : uint8_t {
 ValueId prune_additive_terms(
     Module& m, Builder& b, size_t start_op, ValueId result,
     const std::vector<std::pair<ValueId, uint32_t>>& seed_deps, uint32_t mask,
-    AdditivePruneMode mode, bool allow_checked_const_math = false);
+    AdditivePruneMode mode);
 
 }  // namespace ir
 }  // namespace stanli
