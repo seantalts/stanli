@@ -246,12 +246,6 @@
       "check": "Thresholds and fallback semantics preserve exact parity across engine handoff."
     },
     {
-      "path": "runtime/src/jit_veclift_linalg.hpp",
-      "category": "numerics_and_determinism",
-      "invariant": "Inline JIT linear-algebra lowering matching Eigen rounding/FMA semantics on each ISA/version.",
-      "check": "FMA fusion selection agrees with the compiled Eigen/target ABI on x86-64 and ARM64."
-    },
-    {
       "path": "runtime/src/stanlir_block_prog.hpp",
       "category": "numerics_and_determinism",
       "invariant": "Defines block-loop lowering and chunk-reduction metadata shared by planner, interpreter, and JIT.",

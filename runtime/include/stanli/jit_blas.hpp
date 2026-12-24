@@ -66,6 +66,14 @@ bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
 bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y);
 
+// Canonical small-GEMV primitives matching veclift::blas::emit_small_gemv_*.
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept;
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept;
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept;
+
 // C = alpha * op(A) * op(B) + beta * C
 // When beta == 0.0, C is not read before overwriting (NaN in C never leaks).
 // Safe when C aliases A or B.

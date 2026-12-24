@@ -99,6 +99,24 @@ bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
       false, veclift::blas::gemv(trans, m, n, alpha, a, lda, x, beta, y));
 }
 
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept {
+  STANLI_JIT_BLAS_CALL(
+      false, veclift::blas::small_gemv_fwd(rows, cols, x_mat, x_vec, out));
+}
+
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept {
+  STANLI_JIT_BLAS_CALL(
+      false, veclift::blas::small_gemv_bwd(rows, cols, x_mat, d, adj));
+}
+
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept {
+  STANLI_JIT_BLAS_CALL(false,
+                       veclift::blas::small_gemv_outer(rows, cols, u, v, adj));
+}
+
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,
           int64_t ldb, double beta, double* c, int64_t ldc) {

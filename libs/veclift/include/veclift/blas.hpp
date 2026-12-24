@@ -12,6 +12,9 @@
 #include <cstdint>
 
 namespace veclift {
+class Builder;
+struct MemTag;
+struct Value;
 namespace blas {
 
 struct Info {
@@ -108,6 +111,30 @@ bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept;
 // y = alpha * op(A) * x + beta * y (A is m x n; beta == 0 never reads y).
 bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y);
+
+// Canonical small-GEMV primitives for contiguous column-major X (rows x cols):
+//   small_gemv_fwd:   out[0..rows)     = X * x[0..cols)
+//   small_gemv_bwd:   adj[0..cols)    += X^T * d[0..rows)
+//   small_gemv_outer: adj[0..rows*cols) += u[0..rows) * v[0..cols)^T
+// Buffers must not overlap. Both these runtime entries and emit_small_gemv_*
+// below emit the exact same veclift IR at full host SIMD width and FMA, so
+// interpreter and model-JIT callers remain bit-identical by construction.
+bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* x_vec, double* out) noexcept;
+bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
+                    const double* d, double* adj) noexcept;
+bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
+                      const double* v, double* adj) noexcept;
+
+void emit_small_gemv_fwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value x_vec, MemTag tx_vec, Value out, MemTag tout,
+                         int64_t rows, int64_t cols);
+void emit_small_gemv_bwd(Builder& b, bool has_fma, Value x_mat, MemTag tx_mat,
+                         Value d, MemTag td, Value adj, MemTag tadj,
+                         int64_t rows, int64_t cols);
+void emit_small_gemv_outer(Builder& b, bool has_fma, Value u, MemTag tu,
+                           Value v, MemTag tv, Value adj, MemTag tadj,
+                           int64_t rows, int64_t cols);
 
 // Level 3 BLAS / LAPACK (column-major double).
 bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,

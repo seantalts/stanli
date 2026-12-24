@@ -33,7 +33,6 @@
 /js/index.mjs @seantalts
 /runtime/include/stanli/rejection.hpp @seantalts
 /runtime/include/stanli/jit_blas.hpp @seantalts
-/runtime/src/jit_veclift_linalg.hpp @seantalts
 /runtime/src/stanlir_block_prog.hpp @seantalts
 /runtime/src/initialize.hpp @seantalts
 /runtime/include/stanli/threading.hpp @seantalts
