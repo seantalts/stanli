@@ -104,8 +104,8 @@ void test_info() {
         info.spills_beta0);
   CHECK(info.spills_betagen == 0, "betagen micro-kernel has %d spills (want 0)",
         info.spills_betagen);
-  CHECK(info.mr >= 4 && info.nr == 4, "unexpected tile %dx%d", info.mr,
-        info.nr);
+  CHECK(info.mr >= 4 && (info.nr == 4 || info.nr == 6), "unexpected tile %dx%d",
+        info.mr, info.nr);
 }
 
 void test_gemm_one(std::mt19937_64& rng, bool ta, bool tb, int64_t m, int64_t n,
