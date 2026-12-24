@@ -2388,7 +2388,12 @@ class SilentFailureGuardTest(unittest.TestCase):
         diff_step = next(s for s in steps
                          if s.get("name") == "Summarize touched Human Review Surface")
         self.assertEqual(diff_step.get("if"), "github.event_name == 'pull_request'")
+        self.assertEqual(
+            diff_step.get("env", {}).get("PR_URL"),
+            "${{ github.event.pull_request.html_url }}",
+        )
         self.assertIn('check_review_surface.py --diff "$BASE_SHA...$HEAD_SHA"', diff_step["run"])
+        self.assertIn('--pr-url "$PR_URL"', diff_step["run"])
         self.assertIn("--unshallow", diff_step["run"])
         self.assertIn("GITHUB_STEP_SUMMARY", diff_step["run"])
 

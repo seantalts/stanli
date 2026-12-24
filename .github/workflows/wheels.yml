@@ -229,12 +229,13 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
             tools/with_retry.sh git fetch --no-tags --unshallow origin
           fi
           tools/with_retry.sh git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
-          python3 tools/check_review_surface.py --diff "$BASE_SHA...$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"
+          python3 tools/check_review_surface.py --diff "$BASE_SHA...$HEAD_SHA" --pr-url "$PR_URL" >> "$GITHUB_STEP_SUMMARY"
       - name: Check the stdlib density reference table is current
         run: python3 tools/stdlib_emit/density_points.py --check --jobs "$(nproc)"
       - name: Check PR validation routing
