@@ -2527,10 +2527,15 @@ void test_loop_align() {
           nops = p[j] == 0x1F && p[j + 1] == 0x20 && p[j + 2] == 0x03 &&
                  p[j + 3] == 0xD5;
       } else {
-        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix.
+        // Every multi-byte NOP is 0F 1F, after at most one 66 prefix; 66 90
+        // is the 2-byte NOP.
         for (size_t j = i; nops && j < i + pad;) {
           if (p[j] == 0x90) {
             ++j;
+            continue;
+          }
+          if (j + 1 < i + pad && p[j] == 0x66 && p[j + 1] == 0x90) {
+            j += 2;
             continue;
           }
           const size_t q = p[j] == 0x66 ? j + 1 : j;

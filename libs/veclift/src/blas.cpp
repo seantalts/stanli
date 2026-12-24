@@ -1078,6 +1078,9 @@ void default_tile(const mj::Target& target, int* mr, int* nr) noexcept {
   if (target.avx512) {
     *mr = 16;
     *nr = 6;
+  } else if (target.isa == mj::Isa::X64 && target.f64_lanes() == 4) {
+    *mr = 8;
+    *nr = 6;
   } else if (target.isa == mj::Isa::A64 || target.f64_lanes() == 4) {
     *mr = 8;
     *nr = static_cast<int>(kNr);

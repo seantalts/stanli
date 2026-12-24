@@ -386,6 +386,12 @@ void test_blas() {
     CHECK(info.spills_beta0 == 0);
     CHECK(info.spills_betagen == 0);
   }
+  for (const char* name : {"x64-avx2", "x64-avx2-win64"}) {
+    const auto info = veclift::blas::compile_info(name);
+    CHECK(info.mr == 8 && info.nr == 6);
+    CHECK(info.spills_beta0 == 0);
+    CHECK(info.spills_betagen == 0);
+  }
 
 #if defined(VECLIFT_TEST_NATIVE)
   CHECK(veclift::blas::active());
