@@ -62,13 +62,14 @@ def run(check, stan, dj, pt, env_extra):
     env = dict(os.environ)
     env.update(env_extra)
     cmd = [check, str(stan), str(dj), "--point", str(pt), "--wa-values"]
-    p = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
-    got = v.parse_status(p.stdout)
-    if not got or got[0] != "OK":
+    _, status = v.check_status.run_check(cmd, timeout=1800, env=env)
+    pt_i = int(pt)
+    lp_grad = status.point_lp_grad(pt_i)
+    if lp_grad is None:
         return None
-    row = v.parse_wa(p.stdout)
-    wa = dict(zip(row[0].split(","), [float(x) for x in row[1]])) if row else None
-    return [float(x) for x in got[1:]] + [wa]
+    row = status.point_wa(pt_i)
+    wa = dict(zip(row[0], [float(x) for x in row[1]])) if row else None
+    return [float(x) for x in lp_grad] + [wa]
 
 
 def wa_ref(rp):

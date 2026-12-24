@@ -52,6 +52,27 @@ bool has_recursive_functions(const mir::Program& p) {
   return false;
 }
 
+bool mir_has_propto(const mir::Program& p) {
+  bool found = false;
+  std::function<void(const mir::Expr&)> expr = [&](const mir::Expr& e) {
+    if (found) return;
+    if (e.fn_propto) {
+      found = true;
+      return;
+    }
+    for (const mir::Expr& arg : e.args) expr(arg);
+  };
+  std::function<void(const mir::Stmt&)> stmt = [&](const mir::Stmt& s) {
+    if (found) return;
+    mir::for_each_expr(s, expr);
+    for (const mir::Stmt& child : s.body) stmt(child);
+  };
+  for (const mir::Stmt& s : p.log_prob) stmt(s);
+  for (const mir::FunDef& f : p.fun_defs)
+    for (const mir::Stmt& s : f.body) stmt(s);
+  return found;
+}
+
 // The inverse parameter transforms. Nothing is interpreted here: the
 // section runs only when a caller actually supplies constrained starting
 // values, so a model nobody inits by name never pays for a bound expression
@@ -147,6 +168,7 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   // Every section lowers directly from MIR to StanLIR (transformed data,
   // log_prob, write_array, and transform_inits).
   CompiledModel cm = lower_direct(lo, *prog, lo.compile_options);
+  cm.has_propto = mir_has_propto(*prog);
   for (const mir::OutputVar& out : prog->output_vars)
     if (!out.annotations.empty())
       cm.annotations.emplace_back(out.name, out.annotations);

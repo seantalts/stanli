@@ -324,6 +324,9 @@ struct CompiledModel {
   // seed the way CmdStan does rebuilds under the run seed when this is set,
   // and leaves every other model alone.
   bool transformed_data_draws = false;
+  // True if any expression in log_prob or user functions carries fn_propto
+  // (a ~ statement, _lupdf/_lupmf call, or propto callback reference).
+  bool has_propto = false;
 };
 
 // `seed` is the model-construction seed: transformed data's RNG calls draw
