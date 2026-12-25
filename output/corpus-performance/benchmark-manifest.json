@@ -1,23 +1,23 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/build-rel/bench_grad",
-      "build_timeout": 900,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/cmdstan",
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/build-rel/bench_grad",
+      "build_timeout": 900.0,
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/cmdstan",
       "corpus": "all",
       "filter": "",
-      "gradient_timeout": 60,
+      "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/posteriordb",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/stanc3/embed/0111046c0650df66/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/stanc3/embed/0111046c0650df66/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "8de1281a9f3e76ffdf9b4d82afafd6593cbfa174e8b3f6f536ab961222917f36",
+      "bench": "62834d24a61efd7436b7c236c18aa2cbd6ac68528ef8d37beb9562473876317e",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
       "stanli_compile": "e7a47237a66561d7579d33602907d7994e56e7313dd1931c11908add11d19493"
     },
@@ -3687,7 +3687,7 @@
       "tools/verify_refs.py": "5613b3e379955c68a5346b8439fd5fe684607a8843f7f4f07551b03f7cf655af"
     },
     "stanli_source": {
-      "head": "f9de70f3ffa47c8b42065be3e1be24653a9d278a",
+      "head": "6e1368a1054ae867691c5029e842c7132f1f334f",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3743,6 +3743,6 @@
       }
     }
   },
-  "run_id": "29bac5f80046ebd0",
-  "started_utc": "2026-12-25T01:11:38Z"
+  "run_id": "2b3a6090717b1da5",
+  "started_utc": "2026-12-25T04:15:40Z"
 }

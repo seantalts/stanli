@@ -16,7 +16,7 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
   deviation <!--gen:corpus_worst-->7.1e-13<!--/gen-->).
 - **Benchmarked corpus:** <!--gen:benchmark_models-->404<!--/gen--> application
   models are timed and numerically gated against CmdStan (median
-  gradient <!--gen:corpus_median-->3.88x<!--/gen--> faster; see
+  gradient <!--gen:corpus_median-->3.90x<!--/gen--> faster; see
   [benchmarks](docs/benchmarks.md)).
 - **Language & distributions:** stanc3's language suites (1,382 `good` and 1,200
   `bad` models), **73/73 densities**, and **108/108 CDF/LCDF/LCCDF functions**
