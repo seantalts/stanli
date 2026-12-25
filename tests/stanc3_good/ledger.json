@@ -87,30 +87,6 @@
   "cause": "complex numbers are not supported yet (in variable z2)",
   "status": "unsupported"
  },
- "compiler-optimizations/autovectorizer/trip_count_outer_bounds_written_inner_widens.stan": {
-  "cause": "log_prob cannot be compiled: a range index with runtime bounds: #14(i, N)",
-  "status": "unsupported"
- },
- "compiler-optimizations/dce-fail.stan": {
-  "cause": "stanc --O1 vectorizes the source loop, so the single index the program writes reaches stanli as a multi-index; stanli reports 'vector[multi] indexing' where CmdStan, running the unvectorized program, reports 'vector[uni] indexing'.",
-  "points": {
-   "0": "message_mismatch",
-   "1": "message_mismatch",
-   "2": "message_mismatch",
-   "3": "message_mismatch",
-   "4": "message_mismatch"
-  }
- },
- "compiler-optimizations/expr-prop-fail3.stan": {
-  "cause": "stanc --O1 vectorizes the source loop, so the single index the program writes reaches stanli as a multi-index; stanli reports 'vector[multi] indexing' where CmdStan, running the unvectorized program, reports 'vector[uni] indexing'.",
-  "points": {
-   "0": "message_mismatch",
-   "1": "message_mismatch",
-   "2": "message_mismatch",
-   "3": "message_mismatch",
-   "4": "message_mismatch"
-  }
- },
  "compiler-optimizations/mem_patterns/complex-fails.stan": {
   "cause": "complex numbers are not supported yet (in variable A_complex_tp) | in: (SComplexMatrix ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
