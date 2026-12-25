@@ -2067,22 +2067,16 @@ bool build_block_tanh_slope(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
-  auto fast_v = [](VecKit& vk, Value out, Value i, Value av, Value bv) {
-    Value ok;
-    const Value y = vk.pow_fast_v(av, bv, ok);
-    vk.b.store_idx(y, out, i, 3, kOutTag);
-    return ok;
-  };
-  return build_block_binary_ok(
-      target, mem, /*fma=*/bm::kBlockMathUseFma, fast_v,
+  // pow's fast-domain check depends on log_dd_pow (and |x - 1| < 2^-7 occurs
+  // routinely in real models), so keep a per-vector cold check instead of a
+  // loop-level recover_loop that would double-evaluate pow_fast_v on the whole
+  // array.
+  return build_block_binary(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
       [](VecKit& vk, Value out, Value i, Value av, Value bv) {
         Value ok;
-        (void)vk.pow_fast_v(av, bv, ok);
+        vk.b.store_idx(vk.pow_fast_v(av, bv, ok), out, i, 3, kOutTag);
         emit_cold_lanes_libm2(vk, out, i, av, bv, ok,
-                              reinterpret_cast<const void*>(&cold_pow));
-      },
-      [=](VecKit& vk, Value out, Value i, Value av, Value bv) {
-        emit_cold_lanes_libm2(vk, out, i, av, bv, fast_v(vk, out, i, av, bv),
                               reinterpret_cast<const void*>(&cold_pow));
       },
       [](VecKit& vk, Value out, Value it, Value as, Value bs) {
