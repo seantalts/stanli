@@ -2464,7 +2464,9 @@ struct Verifier {
       int64_t hi;
       uint32_t v;
     };
+    std::vector<int64_t> root_hi(nv, 0);
     std::vector<SlotSpan> roots;
+    std::vector<SlotSpan> all_root_spans;
     roots.reserve(nv);
     for (size_t v = 0; v < nv; ++v) {
       const int64_t off = m.val_offset[v];
@@ -2479,8 +2481,11 @@ struct Verifier {
                     "] != val_offset[storage_root=" + std::to_string(root[v]) +
                     "]");
       }
-      if (root[v] == v && sz > 0)
-        roots.push_back({off, off + sz, static_cast<uint32_t>(v)});
+      if (sz > 0) {
+        const int64_t hi = off + sz;
+        if (hi > root_hi[root[v]]) root_hi[root[v]] = hi;
+        if (root[v] == v) roots.push_back({off, hi, static_cast<uint32_t>(v)});
+      }
     }
     std::sort(roots.begin(), roots.end(),
               [](const SlotSpan& a, const SlotSpan& b) {
@@ -2491,6 +2496,40 @@ struct Verifier {
         return fail("distinct storage roots " + std::to_string(roots[i - 1].v) +
                     " and " + std::to_string(roots[i].v) +
                     " have overlapping slots");
+      }
+    }
+    all_root_spans.reserve(nv);
+    for (size_t r = 0; r < nv; ++r) {
+      if (root_hi[r] > m.val_offset[r])
+        all_root_spans.push_back(
+            {m.val_offset[r], root_hi[r], static_cast<uint32_t>(r)});
+    }
+    std::sort(all_root_spans.begin(), all_root_spans.end(),
+              [](const SlotSpan& a, const SlotSpan& b) {
+                return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+              });
+    bool all_root_spans_disjoint = true;
+    for (size_t i = 1; i < all_root_spans.size(); ++i) {
+      if (all_root_spans[i - 1].hi > all_root_spans[i].lo) {
+        all_root_spans_disjoint = false;
+        break;
+      }
+    }
+    // CSR index of positive-size values sharing each storage root, sorted by
+    // ValueId so conflict checks only inspect same-root candidates when all
+    // root spans are disjoint (O(alias group size) instead of O(nv)).
+    std::vector<uint32_t> root_head(nv + 1, 0);
+    std::vector<uint32_t> root_members;
+    if (all_root_spans_disjoint) {
+      for (size_t v = 0; v < nv; ++v) {
+        if (m.types[v].size() > 0) ++root_head[root[v] + 1];
+      }
+      for (size_t r = 0; r < nv; ++r) root_head[r + 1] += root_head[r];
+      root_members.resize(root_head[nv]);
+      std::vector<uint32_t> cur = root_head;
+      for (size_t v = 0; v < nv; ++v) {
+        if (m.types[v].size() > 0)
+          root_members[cur[root[v]]++] = static_cast<uint32_t>(v);
       }
     }
 
@@ -2526,6 +2565,9 @@ struct Verifier {
     };
     auto bit_clr = [](Bits& b, uint32_t v) {
       b[v >> 6] &= ~(uint64_t{1} << (v & 63));
+    };
+    auto bit_test = [](const Bits& b, uint32_t v) -> bool {
+      return (b[v >> 6] & (uint64_t{1} << (v & 63))) != 0;
     };
     auto bit_or = [&](Bits& dst, const Bits& src) {
       bool changed = false;
@@ -2585,7 +2627,7 @@ struct Verifier {
           op && op->kind == OpKind::CheckIndex && op->n_in == 1 &&
           op->n_out == 1 && m.val_offset[m.in(*op, 0).v] == def_off &&
           m.types[m.in(*op, 0).v].size() == m.types[def.v].size();
-      return for_each_bit(live, [&](uint32_t lv) -> bool {
+      auto check_live_candidate = [&](uint32_t lv) -> bool {
         if (lv == def.v) return true;
         if (is_check_alias && m.val_offset[lv] == def_off &&
             m.types[lv].size() == m.types[def.v].size()) {
@@ -2598,14 +2640,120 @@ struct Verifier {
                       fn_id, r, oi);
         }
         return true;
-      });
+      };
+      if (all_root_spans_disjoint) {
+        const uint32_t rt = root[def.v];
+        for (uint32_t idx = root_head[rt]; idx < root_head[rt + 1]; ++idx) {
+          const uint32_t lv = root_members[idx];
+          if (bit_test(live, lv) && !check_live_candidate(lv)) return false;
+        }
+        return true;
+      }
+      return for_each_bit(live, check_live_candidate);
+    };
+
+    // Single live bitset updated in place with a word-level undo trail so
+    // If/For/While regions do O(dirty words) work without per-branch nw-word
+    // heap allocations or memmoves (which hit ASan's large mmap allocator on
+    // large models).
+    struct WordSave {
+      uint32_t w;
+      uint64_t val;
+    };
+    Bits live(nw, 0);
+    std::vector<WordSave> wtrail;
+    std::vector<uint32_t> seen_wgen(nw, 0);
+    std::vector<uint32_t> wpos(nw, UINT32_MAX);
+    uint32_t cur_wgen = 0;
+
+    auto set_bit = [&](uint32_t v) {
+      const uint32_t w = v >> 6;
+      const uint64_t mask = uint64_t{1} << (v & 63);
+      if ((live[w] & mask) == 0) {
+        wtrail.push_back({w, live[w]});
+        live[w] |= mask;
+      }
+    };
+    auto clr_bit = [&](uint32_t v) {
+      const uint32_t w = v >> 6;
+      const uint64_t mask = uint64_t{1} << (v & 63);
+      if ((live[w] & mask) != 0) {
+        wtrail.push_back({w, live[w]});
+        live[w] &= ~mask;
+      }
+    };
+    auto set_word = [&](uint32_t w, uint64_t val) {
+      if (live[w] != val) {
+        wtrail.push_back({w, live[w]});
+        live[w] = val;
+      }
+    };
+    auto rollback_w = [&](size_t mark) {
+      while (wtrail.size() > mark) {
+        const auto [w, old_v] = wtrail.back();
+        wtrail.pop_back();
+        live[w] = old_v;
+      }
+    };
+    auto snap_and_rollback_w = [&](size_t mark) -> std::vector<WordSave> {
+      std::vector<WordSave> out;
+      if (wtrail.size() == mark) return out;
+      if (++cur_wgen == 0) {
+        std::fill(seen_wgen.begin(), seen_wgen.end(), 0);
+        cur_wgen = 1;
+      }
+      out.reserve(wtrail.size() - mark);
+      for (size_t i = mark; i < wtrail.size(); ++i) {
+        const uint32_t w = wtrail[i].w;
+        if (seen_wgen[w] != cur_wgen) {
+          seen_wgen[w] = cur_wgen;
+          out.push_back({w, live[w]});
+        }
+      }
+      rollback_w(mark);
+      return out;
+    };
+    auto apply_or_w = [&](const std::vector<WordSave>& delta) -> bool {
+      bool changed = false;
+      for (const auto [w, val] : delta) {
+        const uint64_t next = live[w] | val;
+        if (next != live[w]) {
+          wtrail.push_back({w, live[w]});
+          live[w] = next;
+          changed = true;
+        }
+      }
+      return changed;
+    };
+    auto merge_or_delta = [&](std::vector<WordSave>& dst,
+                              const std::vector<WordSave>& src) -> bool {
+      if (src.empty()) return false;
+      for (uint32_t i = 0; i < static_cast<uint32_t>(dst.size()); ++i)
+        wpos[dst[i].w] = i;
+      bool changed = false;
+      for (const auto [w, val] : src) {
+        const uint32_t di = wpos[w];
+        if (di != UINT32_MAX) {
+          const uint64_t next = dst[di].val | val;
+          if (next != dst[di].val) {
+            dst[di].val = next;
+            changed = true;
+          }
+        } else {
+          const uint64_t next = live[w] | val;
+          if (next != live[w]) {
+            dst.push_back({w, next});
+            changed = true;
+          }
+        }
+      }
+      for (const auto [w, val] : dst) wpos[w] = UINT32_MAX;
+      return changed;
     };
 
     // Backward liveness pass checking interference & copy-group aliasing.
     auto walk_region = [&](auto&& self, FuncId fn_id, RegionId r,
-                           const Bits& live_out, Bits& live_in,
                            bool check) -> bool {
-      Bits live = live_out;
       const Region& reg = m.regions[r.v];
       for (size_t pos = reg.ops.size(); pos-- > 0;) {
         const OpId oi = reg.ops[pos];
@@ -2617,11 +2765,9 @@ struct Verifier {
           }
         }
         if (op.kind == OpKind::If) {
-          Bits branch_out = live;
-          for (int k = 0; k < op.n_out; ++k)
-            bit_clr(branch_out, m.out(op, k).v);
-          Bits next_live = {};
-          next_live.assign(nw, 0);
+          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
+          const size_t mark = wtrail.size();
+          std::vector<WordSave> br_delta[2];
           for (int br = 0; br < 2; ++br) {
             const RegionId br_id = op.region_id(br);
             const Region& br_reg = m.regions[br_id.v];
@@ -2635,30 +2781,45 @@ struct Verifier {
                   return false;
               }
             }
-            Bits br_in;
-            if (!self(self, fn_id, br_id, branch_out, br_in, check))
-              return false;
-            bit_or(next_live, br_in);
+            if (!self(self, fn_id, br_id, check)) return false;
+            br_delta[br] = snap_and_rollback_w(mark);
           }
-          bit_set(next_live, m.in(op, 0).v);
-          live = std::move(next_live);
+          // Merge br_delta[0] | br_delta[1] against live (branch_out).
+          for (uint32_t i = 0; i < static_cast<uint32_t>(br_delta[0].size());
+               ++i)
+            wpos[br_delta[0][i].w] = i;
+          for (const auto [w, e_val] : br_delta[1]) {
+            const uint32_t ti = wpos[w];
+            const uint64_t joined =
+                (ti != UINT32_MAX ? br_delta[0][ti].val : live[w]) | e_val;
+            if (ti != UINT32_MAX) wpos[w] = UINT32_MAX;
+            set_word(w, joined);
+          }
+          for (const auto [w, t_val] : br_delta[0]) {
+            if (wpos[w] != UINT32_MAX) {
+              set_word(w, t_val | live[w]);
+              wpos[w] = UINT32_MAX;
+            }
+          }
+          set_bit(m.in(op, 0).v);
           continue;
         }
         if (op.kind == OpKind::For) {
           const RegionId body_id = op.region_id(0);
           const Region& body = m.regions[body_id.v];
           if ((op.law & kForReverse) != 0) {
-            Bits body_out = live;
-            Bits body_in(nw, 0);
             for (int iter = 0; iter < 8; ++iter) {
-              if (!self(self, fn_id, body_id, body_out, body_in, false))
-                return false;
-              if (!bit_or(body_out, body_in)) break;
+              const size_t mark = wtrail.size();
+              if (!self(self, fn_id, body_id, false)) return false;
+              std::vector<WordSave> delta = snap_and_rollback_w(mark);
+              if (!apply_or_w(delta)) break;
             }
-            if (check && !self(self, fn_id, body_id, body_out, body_in, true))
-              return false;
-            bit_set(body_out, m.in(op, 0).v);
-            live = std::move(body_out);
+            if (check) {
+              const size_t mark = wtrail.size();
+              if (!self(self, fn_id, body_id, true)) return false;
+              rollback_w(mark);
+            }
+            set_bit(m.in(op, 0).v);
             continue;
           }
           const size_t n_carry = static_cast<size_t>(op.n_out);
@@ -2675,21 +2836,20 @@ struct Verifier {
                                   &m.operands[op.first_out], n_carry))
               return false;
           }
-          Bits base_out = live;
-          for (int k = 0; k < op.n_out; ++k) bit_clr(base_out, m.out(op, k).v);
-          Bits body_out = base_out;
-          Bits body_in(nw, 0);
+          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
           for (int iter = 0; iter < 8; ++iter) {
-            if (!self(self, fn_id, body_id, body_out, body_in, false))
-              return false;
-            Bits back = body_in;
-            for (ValueId a : body.args) bit_clr(back, a.v);
-            if (!bit_or(body_out, back)) break;
+            const size_t mark = wtrail.size();
+            if (!self(self, fn_id, body_id, false)) return false;
+            for (ValueId a : body.args) clr_bit(a.v);
+            std::vector<WordSave> delta = snap_and_rollback_w(mark);
+            if (!apply_or_w(delta)) break;
           }
-          if (check && !self(self, fn_id, body_id, body_out, body_in, true))
-            return false;
-          live = std::move(body_out);
-          for (int k = 0; k < op.n_in; ++k) bit_set(live, m.in(op, k).v);
+          if (check) {
+            const size_t mark = wtrail.size();
+            if (!self(self, fn_id, body_id, true)) return false;
+            rollback_w(mark);
+          }
+          for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
           continue;
         }
         if (op.kind == OpKind::While) {
@@ -2723,32 +2883,44 @@ struct Verifier {
             // (copy_values_parallel), so only sequential init/exit/after-arg
             // copies are checked for aliasing here.
           }
-          Bits base_out = live;
-          for (int k = 0; k < op.n_out; ++k) bit_clr(base_out, m.out(op, k).v);
-          Bits rb_out = base_out, ra_out = base_out;
-          Bits rb_in(nw, 0), ra_in(nw, 0);
+          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
+          std::vector<WordSave> rb_delta, ra_delta;
           for (int iter = 0; iter < 8; ++iter) {
-            if (!self(self, fn_id, ra_id, ra_out, ra_in, false) ||
-                !self(self, fn_id, rb_id, rb_out, rb_in, false))
-              return false;
-            Bits to_rb = ra_in, to_ra = rb_in;
-            for (ValueId a : ra.args) bit_clr(to_rb, a.v);
-            for (ValueId a : rb.args) bit_clr(to_ra, a.v);
-            const bool c1 = bit_or(rb_out, to_rb);
-            const bool c2 = bit_or(ra_out, to_ra);
+            const size_t ra_mark = wtrail.size();
+            apply_or_w(ra_delta);
+            if (!self(self, fn_id, ra_id, false)) return false;
+            for (ValueId a : ra.args) clr_bit(a.v);
+            std::vector<WordSave> to_rb = snap_and_rollback_w(ra_mark);
+
+            const size_t rb_mark = wtrail.size();
+            apply_or_w(rb_delta);
+            if (!self(self, fn_id, rb_id, false)) return false;
+            for (ValueId a : rb.args) clr_bit(a.v);
+            std::vector<WordSave> to_ra = snap_and_rollback_w(rb_mark);
+
+            const bool c1 = merge_or_delta(rb_delta, to_rb);
+            const bool c2 = merge_or_delta(ra_delta, to_ra);
             if (!c1 && !c2) break;
           }
-          if (check && (!self(self, fn_id, ra_id, ra_out, ra_in, true) ||
-                        !self(self, fn_id, rb_id, rb_out, rb_in, true)))
-            return false;
-          live = std::move(rb_out);
-          for (int k = 0; k < op.n_in; ++k) bit_set(live, m.in(op, k).v);
+          if (check) {
+            const size_t ra_mark = wtrail.size();
+            apply_or_w(ra_delta);
+            if (!self(self, fn_id, ra_id, true)) return false;
+            rollback_w(ra_mark);
+
+            const size_t rb_mark = wtrail.size();
+            apply_or_w(rb_delta);
+            if (!self(self, fn_id, rb_id, true)) return false;
+            rollback_w(rb_mark);
+          }
+          apply_or_w(rb_delta);
+          for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
           continue;
         }
-        for (int k = 0; k < op.n_out; ++k) bit_clr(live, m.out(op, k).v);
+        for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
         for (int k = 0; k < op.n_in; ++k) {
           if (!is_cell_operand(op, k) && !is_unused_primal_operand(m, op, k))
-            bit_set(live, m.in(op, k).v);
+            set_bit(m.in(op, k).v);
         }
       }
       if (check) {
@@ -2756,21 +2928,18 @@ struct Verifier {
           if (!check_def_vs_live(fn_id, r, {}, nullptr, a, live)) return false;
         }
       }
-      for (ValueId a : reg.args) bit_clr(live, a.v);
-      live_in = std::move(live);
+      for (ValueId a : reg.args) clr_bit(a.v);
       return true;
     };
 
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
          ++fi) {
       const Function& f = m.functions[fi];
-      Bits live_out(nw, 0);
-      for (ValueId res : f.results) bit_set(live_out, res.v);
-      if (f.role != FunctionRole::Bwd) bit_or(live_out, cross_fn_live);
-      Bits live_in(nw, 0);
-      if (!walk_region(walk_region, FuncId{fi}, f.body, live_out, live_in,
-                       true))
-        return false;
+      std::fill(live.begin(), live.end(), 0);
+      wtrail.clear();
+      for (ValueId res : f.results) bit_set(live, res.v);
+      if (f.role != FunctionRole::Bwd) bit_or(live, cross_fn_live);
+      if (!walk_region(walk_region, FuncId{fi}, f.body, true)) return false;
     }
     return true;
   }
@@ -3057,9 +3226,127 @@ struct Verifier {
              one == 1.0;
     };
 
-    auto check_region = [&](auto&& self, RegionId r, std::vector<uint8_t>& cur,
-                            std::vector<RangeInit>& rinit,
-                            bool& reachable) -> bool {
+    auto range_eq = [](const RangeInit& a, const RangeInit& b) -> bool {
+      return a.valid == b.valid && a.lse_popped == b.lse_popped &&
+             a.lo.v == b.lo.v && a.hi.v == b.hi.v && a.lse_vec.v == b.lse_vec.v;
+    };
+    struct SavedCell {
+      uint32_t c;
+      uint8_t init;
+      RangeInit range;
+    };
+    // Sorted cell indices for O(log nc + |hits|) prefix and range AdjZero
+    // updates instead of scanning all nc cells per op.
+    std::vector<uint32_t> cells_by_lo(nc);
+    std::vector<uint32_t> cells_by_hi(nc);
+    for (uint32_t c = 0; c < nc; ++c) {
+      cells_by_lo[c] = c;
+      cells_by_hi[c] = c;
+    }
+    std::sort(cells_by_lo.begin(), cells_by_lo.end(),
+              [&](uint32_t a, uint32_t b) {
+                return f.adj_cell_offset[a] < f.adj_cell_offset[b];
+              });
+    std::sort(cells_by_hi.begin(), cells_by_hi.end(),
+              [&](uint32_t a, uint32_t b) {
+                return f.adj_cell_offset[a] + cell_len[a] <
+                       f.adj_cell_offset[b] + cell_len[b];
+              });
+
+    // Undo trails avoid O(nc) copies and merges on every If/For/While region.
+    std::vector<uint8_t>& cur = init;
+    std::vector<RangeInit>& rinit = range_init_root;
+    std::vector<std::pair<uint32_t, uint8_t>> init_trail;
+    std::vector<std::pair<uint32_t, RangeInit>> range_trail;
+    std::vector<uint32_t> seen_gen(nc, 0);
+    std::vector<uint32_t> t_pos(nc, UINT32_MAX);
+    uint32_t cur_gen = 0;
+
+    auto set_init = [&](uint32_t c, uint8_t val) {
+      if (cur[c] != val) {
+        init_trail.push_back({c, cur[c]});
+        cur[c] = val;
+      }
+    };
+    auto set_range = [&](uint32_t c, const RangeInit& val) {
+      if (!range_eq(rinit[c], val)) {
+        range_trail.push_back({c, rinit[c]});
+        rinit[c] = val;
+      }
+    };
+    auto rollback = [&](size_t im, size_t rm) {
+      while (init_trail.size() > im) {
+        const auto [c, old_v] = init_trail.back();
+        init_trail.pop_back();
+        cur[c] = old_v;
+      }
+      while (range_trail.size() > rm) {
+        const auto [c, old_r] = range_trail.back();
+        range_trail.pop_back();
+        rinit[c] = old_r;
+      }
+    };
+    auto snapshot_and_rollback = [&](size_t im,
+                                     size_t rm) -> std::vector<SavedCell> {
+      std::vector<SavedCell> saved;
+      if (init_trail.size() == im && range_trail.size() == rm) return saved;
+      if (++cur_gen == 0) {
+        std::fill(seen_gen.begin(), seen_gen.end(), 0);
+        cur_gen = 1;
+      }
+      saved.reserve((init_trail.size() - im) + (range_trail.size() - rm));
+      for (size_t i = im; i < init_trail.size(); ++i) {
+        const uint32_t c = init_trail[i].first;
+        if (seen_gen[c] != cur_gen) {
+          seen_gen[c] = cur_gen;
+          saved.push_back({c, cur[c], rinit[c]});
+        }
+      }
+      for (size_t i = rm; i < range_trail.size(); ++i) {
+        const uint32_t c = range_trail[i].first;
+        if (seen_gen[c] != cur_gen) {
+          seen_gen[c] = cur_gen;
+          saved.push_back({c, cur[c], rinit[c]});
+        }
+      }
+      rollback(im, rm);
+      return saved;
+    };
+    auto merge_cell = [&](uint32_t c, uint8_t t_i, const RangeInit& t_r,
+                          uint8_t e_i, const RangeInit& e_r) {
+      const uint8_t joined = t_i & e_i;
+      set_init(c, joined);
+      if (joined) {
+        set_range(c, {});
+      } else if (t_r.valid && e_r.valid && t_r.lo.v == e_r.lo.v &&
+                 t_r.hi.v == e_r.hi.v) {
+        set_range(c,
+                  {t_r.lo, t_r.hi,
+                   (t_r.lse_vec.v == e_r.lse_vec.v) ? t_r.lse_vec : ValueId{},
+                   true, t_r.lse_popped && e_r.lse_popped});
+      } else if (t_i && e_r.valid) {
+        set_range(c, e_r);
+      } else if (e_i && t_r.valid) {
+        set_range(c, t_r);
+      } else {
+        set_range(c, {});
+      }
+    };
+    auto mark_range_init = [&](int64_t lo, int64_t hi) {
+      auto it = std::lower_bound(cells_by_lo.begin(), cells_by_lo.end(), lo,
+                                 [&](uint32_t c, int64_t target) {
+                                   return f.adj_cell_offset[c] < target;
+                                 });
+      for (; it != cells_by_lo.end() && f.adj_cell_offset[*it] <= hi; ++it) {
+        const uint32_t c = *it;
+        if (f.adj_cell_offset[c] + cell_len[c] <= hi) {
+          set_init(c, 1);
+          set_range(c, {});
+        }
+      }
+    };
+
+    auto check_region = [&](auto&& self, RegionId r, bool& reachable) -> bool {
       for (OpId oi : m.regions[r.v].ops) {
         if (!reachable) break;
         const Op op = m.op(oi);
@@ -3068,41 +3355,42 @@ struct Verifier {
           break;
         }
         if (op.kind == OpKind::If) {
-          std::vector<uint8_t> t_init = cur, e_init = cur;
-          std::vector<RangeInit> t_range = rinit, e_range = rinit;
+          const size_t im = init_trail.size();
+          const size_t rm = range_trail.size();
           bool t_reach = true, e_reach = true;
-          if (!self(self, op.region_id(0), t_init, t_range, t_reach))
-            return false;
-          if (!self(self, op.region_id(1), e_init, e_range, e_reach))
-            return false;
+          if (!self(self, op.region_id(0), t_reach)) return false;
+          std::vector<SavedCell> t_saved = snapshot_and_rollback(im, rm);
+          if (!self(self, op.region_id(1), e_reach)) return false;
+          std::vector<SavedCell> e_saved = snapshot_and_rollback(im, rm);
           if (t_reach && e_reach) {
-            for (uint32_t c = 0; c < nc; ++c) {
-              cur[c] = t_init[c] & e_init[c];
-              if (cur[c]) {
-                rinit[c] = {};
-              } else if (t_range[c].valid && e_range[c].valid &&
-                         t_range[c].lo.v == e_range[c].lo.v &&
-                         t_range[c].hi.v == e_range[c].hi.v) {
-                rinit[c] = {t_range[c].lo, t_range[c].hi,
-                            (t_range[c].lse_vec.v == e_range[c].lse_vec.v)
-                                ? t_range[c].lse_vec
-                                : ValueId{},
-                            true,
-                            t_range[c].lse_popped && e_range[c].lse_popped};
-              } else if (t_init[c] && e_range[c].valid) {
-                rinit[c] = e_range[c];
-              } else if (e_init[c] && t_range[c].valid) {
-                rinit[c] = t_range[c];
+            for (uint32_t i = 0; i < static_cast<uint32_t>(t_saved.size()); ++i)
+              t_pos[t_saved[i].c] = i;
+            for (const SavedCell& e : e_saved) {
+              const uint32_t ti = t_pos[e.c];
+              if (ti != UINT32_MAX) {
+                merge_cell(e.c, t_saved[ti].init, t_saved[ti].range, e.init,
+                           e.range);
+                t_pos[e.c] = UINT32_MAX;
               } else {
-                rinit[c] = {};
+                merge_cell(e.c, cur[e.c], rinit[e.c], e.init, e.range);
+              }
+            }
+            for (const SavedCell& t : t_saved) {
+              if (t_pos[t.c] != UINT32_MAX) {
+                merge_cell(t.c, t.init, t.range, cur[t.c], rinit[t.c]);
+                t_pos[t.c] = UINT32_MAX;
               }
             }
           } else if (t_reach) {
-            cur = std::move(t_init);
-            rinit = std::move(t_range);
+            for (const SavedCell& t : t_saved) {
+              set_init(t.c, t.init);
+              set_range(t.c, t.range);
+            }
           } else if (e_reach) {
-            cur = std::move(e_init);
-            rinit = std::move(e_range);
+            for (const SavedCell& e : e_saved) {
+              set_init(e.c, e.init);
+              set_range(e.c, e.range);
+            }
           } else {
             reachable = false;
           }
@@ -3110,11 +3398,11 @@ struct Verifier {
         }
         if (op.kind == OpKind::For || op.kind == OpKind::While) {
           for (int k = 0; k < op.n_regions; ++k) {
-            std::vector<uint8_t> loop_init = cur;
-            std::vector<RangeInit> loop_range = rinit;
+            const size_t im = init_trail.size();
+            const size_t rm = range_trail.size();
             bool loop_reach = true;
-            if (!self(self, op.region_id(k), loop_init, loop_range, loop_reach))
-              return false;
+            if (!self(self, op.region_id(k), loop_reach)) return false;
+            rollback(im, rm);
           }
           continue;
         }
@@ -3171,11 +3459,11 @@ struct Verifier {
 
         if (op.kind == OpKind::AdjZero) {
           if (eff.prefix_zero_len >= 0) {
-            for (uint32_t c = 0; c < nc; ++c) {
-              if (f.adj_cell_offset[c] + cell_len[c] <= eff.prefix_zero_len) {
-                cur[c] = 1;
-                rinit[c] = {};
-              }
+            for (uint32_t c : cells_by_hi) {
+              if (f.adj_cell_offset[c] + cell_len[c] > eff.prefix_zero_len)
+                break;
+              set_init(c, 1);
+              set_range(c, {});
             }
           } else if ((op.law & kAdjZeroRange) != 0) {
             // Partial range zero does not establish whole-cell initialization;
@@ -3183,20 +3471,13 @@ struct Verifier {
             // pops (and subsequent InsertPull reads) may touch this cell.
             for (const AdjOpEffects::Write& w : eff.writes) {
               if (!cur[w.cell])
-                rinit[w.cell] = {m.in(op, 1), m.in(op, 2), ValueId{}, true,
-                                 false};
+                set_range(w.cell,
+                          {m.in(op, 1), m.in(op, 2), ValueId{}, true, false});
             }
           } else if (eff.unconditional_overwrite && eff.can_overwrite) {
             for (const AdjOpEffects::Write& w : eff.writes) {
               const int64_t lo = f.adj_cell_offset[w.cell];
-              const int64_t hi = lo + cell_len[w.cell];
-              for (uint32_t c = 0; c < nc; ++c) {
-                if (f.adj_cell_offset[c] >= lo &&
-                    f.adj_cell_offset[c] + cell_len[c] <= hi) {
-                  cur[c] = 1;
-                  rinit[c] = {};
-                }
-              }
+              mark_range_init(lo, lo + cell_len[w.cell]);
             }
           }
           continue;
@@ -3213,21 +3494,16 @@ struct Verifier {
             }
             for (const AdjOpEffects::Write& w : eff.writes) {
               const int64_t lo = f.adj_cell_offset[w.cell];
-              const int64_t hi = lo + cell_len[w.cell];
-              for (uint32_t c = 0; c < nc; ++c) {
-                if (f.adj_cell_offset[c] >= lo &&
-                    f.adj_cell_offset[c] + cell_len[c] <= hi) {
-                  cur[c] = 1;
-                  rinit[c] = {};
-                }
-              }
+              mark_range_init(lo, lo + cell_len[w.cell]);
             }
           } else {
             for (const AdjOpEffects::Write& w : eff.writes) {
               if (!cur[w.cell]) {
                 if (is_matching_ranged_lse(op, w.cell, rinit[w.cell])) {
-                  rinit[w.cell].lse_popped = true;
-                  rinit[w.cell].lse_vec = m.in(op, 0);
+                  RangeInit next = rinit[w.cell];
+                  next.lse_popped = true;
+                  next.lse_vec = m.in(op, 0);
+                  set_range(w.cell, next);
                   continue;
                 }
                 return fail("op accumulates into uninitialized adjoint cell " +
@@ -3242,8 +3518,7 @@ struct Verifier {
     };
 
     bool reachable = true;
-    if (!check_region(check_region, f.body, init, range_init_root, reachable))
-      return false;
+    if (!check_region(check_region, f.body, reachable)) return false;
     if (reachable) {
       for (ValueId p : f.params) {
         const uint32_t c = cell_of(p);
