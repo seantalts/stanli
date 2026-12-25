@@ -1901,6 +1901,11 @@ if(STANLI_EMBED_OBJECT)
   stanli_embed_stanc(test_stanlir_unique_row)
   set_tests_properties(test_stanlir_unique_row PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1")
+  # Control-flow x feature interaction matrix across interpreter and JIT.
+  stanli_add_test(test_cf_matrix)
+  stanli_embed_stanc(test_cf_matrix)
+  set_tests_properties(test_cf_matrix PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
 endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
@@ -2627,7 +2632,8 @@ set(STANLI_SAN_PR_TESTS
   test_grad_annotation test_grad_annotation_jit
   test_vectorize_annotation test_vectorize_annotation_jit
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
-  test_stdlib_gp test_stdlib_gp_jit)
+  test_stdlib_gp test_stdlib_gp_jit
+  test_cf_matrix)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY
