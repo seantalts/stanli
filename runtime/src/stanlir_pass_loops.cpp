@@ -4263,6 +4263,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
       if (len(m, val_p) != 1 || m.type(val_p).elem != Elem::F64) continue;
 
       bool body_ok = true;
+      bool body_has_heavy = false;
       for (OpId boi : pbr.ops) {
         if (boi == ins_oi || boi == pbr.ops.back()) continue;
         const Op bop = m.op(boi);
@@ -4273,6 +4274,12 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
             bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
           body_ok = false;
           break;
+        }
+        if ((bop.kind == OpKind::Unary &&
+             unary_is_heavy(static_cast<UnaryOp>(bop.sub))) ||
+            (bop.kind == OpKind::Binary &&
+             binary_is_heavy(static_cast<BinaryOp>(bop.sub)))) {
+          body_has_heavy = true;
         }
       }
       if (!body_ok) continue;
@@ -4363,6 +4370,11 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
         }
       }
       if (!users_ok || consumers.empty()) continue;
+      // Avoid duplicating heavy transcendental ops (e.g. pow/exp/log) across
+      // multiple consumer loops (such as a density's finite-check loop and its
+      // evaluation loop); keep the materialized producer buffer instead so each
+      // expensive element is computed once.
+      if (body_has_heavy && consumers.size() > 1) continue;
 
       const vector<OpId> p_body_ops = m.region(p_body).ops;
       Remap rm;

@@ -3707,6 +3707,62 @@ void test_o1_gap_loop_passes() {
     check_parity("in-place carried lane read-modify-write", before, after,
                  {pt1, pt2});
   }
+
+  // 5) Multi-consumer producer loop containing a heavy transcendental op
+  // (e.g. pow) must NOT be duplicated across check + density consumer loops.
+  {
+    const int32_t N = 16;
+    std::vector<double> data((size_t)N);
+    for (int32_t k = 0; k < N; ++k) data[(size_t)k] = 0.2 * (k + 1);
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId lam =
+              b.unary(UnaryOp::InvLogit, b.extract(th, {i32(b, 1)}));
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId z = b.constant_vec(std::vector<double>((size_t)N, 0.0));
+          const ValueId mu = b.for_loop(
+              i32(b, 1), i32(b, N), {z},
+              [&](ValueId i, const std::vector<ValueId>& st) {
+                const ValueId j = b.binary(BinaryOp::ISub, i, i32(b, 1));
+                const ValueId xi = b.emit1(OpKind::Extract, 0, {x, j},
+                                           Type::scalar(), 0, 0, 0);
+                const ValueId p =
+                    b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {lam, xi},
+                            Type::scalar(), 0, 0, 0);
+                const ValueId v = b.binary(BinaryOp::Sub, a, p);
+                return std::vector<ValueId>{b.emit1(
+                    OpKind::Insert, 0, {st[0], j, v}, Type::vec(N), 0, 0, 0)};
+              })[0];
+          // Check loop (0..N-1) reading mu[k].
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId mk = b.extract(mu, {k});
+                       b.if_else(
+                           b.cmp(CmpOp::Ne, mk, mk),
+                           [&] {
+                             b.reject("nonfinite", {mk});
+                             return std::vector<ValueId>{};
+                           },
+                           [&] { return std::vector<ValueId>{}; });
+                       return std::vector<ValueId>{};
+                     });
+          // Density loop (0..N-1) reading mu[k].
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId mk = b.extract(mu, {k});
+                       b.target_add(b.binary(BinaryOp::Mul, mk, mk));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        data);
+    Prog after = before;
+    const int fused =
+        pass_fuse_loops(after.m, after.fn, opt, kFuseProducerLoops);
+    expect_true("heavy multi-consumer producer loop is not duplicated",
+                fused == 0);
+  }
 }
 
 }  // namespace
