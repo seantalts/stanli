@@ -737,8 +737,10 @@ class Rewrite {
           vector<vector<ValueId>> opnd;
           for (int j = 0; j < op.n_in; ++j) {
             const ValueId v = m_.in(op, j);
-            opnd.push_back(len(m_, v) == 1 ? vector<ValueId>((size_t)w_.n, v)
-                                           : elems(v));
+            opnd.push_back(member(v) ||
+                                   (len(m_, v) == w_.n && m_.type(v).rank > 0)
+                               ? elems(v)
+                               : vector<ValueId>((size_t)w_.n, v));
           }
           vector<ValueId> e;
           for (int64_t k = 0; k < w_.n; ++k) {

@@ -1512,6 +1512,51 @@ void test_sroa_const_index_concat_free() {
                  pass_sroa_small_vectors(after.m, after.fn, opt), 0);
     expect_count("sroa dynamic whole=0 1 carry", loop_n_out(after), 1);
   }
+
+  // 6. Singleton vector[1] carry with elementwise Exp + Binary::Add against a
+  //    non-member vector[1] and scalar: member/rank-1 operands must go through
+  //    elems() rather than the length-1 scalar broadcast shortcut.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(1));
+          const auto out =
+              b.for_loop(i32(b, 0), i32(b, 3), {x0},
+                         [&](ValueId, const std::vector<ValueId>& c) {
+                           const ValueId e = b.unary(UnaryOp::Exp, c[0]);
+                           return std::vector<ValueId>{e};
+                         });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    expect_count("sroa vector[1] exp fired",
+                 pass_sroa_small_vectors(after.m, after.fn, opt), 1);
+    expect_count("sroa vector[1] exp 1 carry", loop_n_out(after), 1);
+    check_bits("sroa vector[1] exp", before, after, {{0.2}, {-0.5}});
+  }
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(1));
+          const ValueId shift = b.constant_vec({0.25});
+          const auto out =
+              b.for_loop(i32(b, 0), i32(b, 3), {x0},
+                         [&](ValueId, const std::vector<ValueId>& c) {
+                           const ValueId s = add(b, c[0], shift);
+                           const ValueId t = add(b, s, b.constant(0.5));
+                           return std::vector<ValueId>{t};
+                         });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    expect_count("sroa vector[1] add fired",
+                 pass_sroa_small_vectors(after.m, after.fn, opt), 1);
+    check_bits("sroa vector[1] add", before, after, {{0.5}, {-1.25}});
+  }
 }
 
 }  // namespace
