@@ -1052,7 +1052,6 @@ DensityCallPlan density_call_plan(
   }
 
   if (spec.glm_layout) {
-    plan.integer_slots.clear();
     const auto [rows, cols] = matrix_dimensions(spec.glm_matrix_arg, true);
     int64_t instances = rows;
     const bool row_design = (spec.opcode == OP_POISSON_LOG_GLM_LPMF ||
@@ -1084,17 +1083,26 @@ DensityCallPlan density_call_plan(
     }
     if (spec.integer_args == 2) {
       plan.idata.clear();
+      plan.integer_slots.clear();
+      int32_t src_base = 0;
       for (size_t k = 0; k < integer_groups.size(); ++k) {
         std::vector<int>& group = integer_groups[k];
-        if ((glm_flags &
-             (k == 0 ? kGlmScalarFirstOutcome : kGlmScalarSecondOutcome)) &&
-            instances > 1) {
+        const bool bcast = (glm_flags & (k == 0 ? kGlmScalarFirstOutcome
+                                                : kGlmScalarSecondOutcome)) &&
+                           instances > 1;
+        const int32_t src_count = (int32_t)group.size();
+        if (bcast) {
           const int value = group[0];
           group.assign(static_cast<size_t>(instances), value);
         }
         if (static_cast<int64_t>(group.size()) != instances)
           throw std::invalid_argument(
               "integer density argument does not match matrix rows");
+        const size_t at = plan.idata.size();
+        for (size_t e = 0; e < group.size(); ++e)
+          plan.integer_slots.emplace_back((int32_t)(at + e),
+                                          src_base + (bcast ? 0 : (int32_t)e));
+        src_base += src_count;
         plan.idata.insert(plan.idata.end(), group.begin(), group.end());
       }
     } else if (spec.integer_args == 1 &&

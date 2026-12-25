@@ -2017,7 +2017,13 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                           table[(int64_t)(*start)[(size_t)t] + j];
                 }
               }
-              if (tiled || (int)outcomes.size() != rcall->spec->integer_args) {
+              const bool all_scalar_ints =
+                  !rcall ||
+                  std::all_of(
+                      rcall->arguments.begin(), rcall->arguments.end(),
+                      [](const auto& a) { return !a.integer || a.len == 1; });
+              if (tiled || !all_scalar_ints ||
+                  (int)outcomes.size() != rcall->spec->integer_args) {
                 ok = false;
                 break;
               }

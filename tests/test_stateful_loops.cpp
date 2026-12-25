@@ -1463,6 +1463,426 @@ model {
                               effect_arg_binom_ref, "{}", {-0.2, 0.1, 0.5});
 }
 
+void test_u1_runtime_int_and_data_fixes() {
+  // Helper for multi-parameter models (InterpRunner + JitRunner guarded on
+  // ir::jit_available()).
+  auto check_multi = [](const std::string& label, const std::string& src,
+                        const std::string& ref_src,
+                        const std::string& data_json,
+                        const std::vector<std::vector<double>>& pts,
+                        double tol = 1e-10) {
+    CompiledModel cm = compile_source(label, src, data_json);
+    CompiledModel ref_cm = compile_source(label + "_ref", ref_src, data_json);
+    Executor ref_ex(std::move(ref_cm.program));
+    const auto& prog = *cm.program.program;
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    policy.count_runs = true;
+    ir::JitEntries e;
+    e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+    e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+    e.write_array = prog.plain_fn;
+    auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
+    const bool expect_native = ir::jit_available();
+    if (expect_native)
+      expect_true(label + " JIT compiled", jit && jit->compiled());
+    for (size_t pi = 0; pi < pts.size(); ++pi) {
+      const auto& pt = pts[pi];
+      const std::string tag = label + " pt=" + std::to_string(pi);
+      const Eval want = eval_grad(ref_ex, pt);
+      ir::InterpRunner r_i(*prog.module, prog.ad, prog.plain_fn);
+      Eval gi;
+      gi.grad.assign(pt.size(), 0.0);
+      gi.lp = r_i.gradient(pt.data(), 1.0, gi.grad.data());
+      ir::InterpRunner r_j(*prog.module, prog.ad, prog.plain_fn);
+      r_j.set_jit(jit);
+      Eval gj;
+      gj.grad.assign(pt.size(), 0.0);
+      gj.lp = r_j.gradient(pt.data(), 1.0, gj.grad.data());
+      if (expect_native) expect_true(tag + " JIT ran", jit->jit_runs() > 0);
+      check_close_scalar(tag + " interp lp", gi.lp, want.lp, tol);
+      check_close_vec(tag + " interp grad", gi.grad, want.grad, tol);
+      check_close_scalar(tag + " jit lp", gj.lp, want.lp, tol);
+      check_close_vec(tag + " jit grad", gj.grad, want.grad, tol);
+      check_close_scalar(tag + " jit==interp lp", gj.lp, gi.lp, 1e-12);
+      check_close_vec(tag + " jit==interp grad", gj.grad, gi.grad, 1e-12);
+    }
+  };
+
+  // 1. A1.1: rolled for-loop with exits exceeding kUnrollMax (no refusal).
+  {
+    const std::string src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int y = start;
+  for (i in 1:40) {
+    if (i > 10 && eta > 100.0) continue;
+    if (i == 1) y += 1;
+    target += poisson_lpmf(y | exp(eta));
+  }
+}
+)";
+    const std::string ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  target += 40 * poisson_lpmf(start + 1 | exp(eta));
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a1_1_unroll_cap_poisson", src, ref,
+                                R"({"start": 2})", {-0.3, 0.4});
+  }
+
+  // 2. A1.2: 1D array[] int runtime outcomes (poisson_lpmf + binomial_lpmf)
+  // plus negative outcome domain error.
+  {
+    const std::string src = R"(
+parameters { real eta; }
+model {
+  array[3] int ys = {0, 1, 2};
+  array[3] int ns = {3, 4, 5};
+  if (eta > 0) {
+    ys[2] = 3;
+    ns[1] = 4;
+  }
+  target += poisson_lpmf(ys | exp(eta));
+  target += binomial_lpmf(ys | ns, inv_logit(eta));
+}
+)";
+    const std::string ref = R"(
+parameters { real eta; }
+model {
+  if (eta > 0) {
+    target += poisson_lpmf({0, 3, 2} | exp(eta));
+    target += binomial_lpmf({0, 3, 2} | {4, 4, 5}, inv_logit(eta));
+  } else {
+    target += poisson_lpmf({0, 1, 2} | exp(eta));
+    target += binomial_lpmf({0, 1, 2} | {3, 4, 5}, inv_logit(eta));
+  }
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a1_2_array_int_outcomes", src, ref, "{}",
+                                {-0.4, 0.4});
+    const std::string bad_src = R"(
+parameters { real eta; }
+model {
+  array[3] int ys = {0, 1, 2};
+  if (eta > 0) ys[1] = -1;
+  target += poisson_lpmf(ys | exp(eta));
+}
+)";
+    CompiledModel bad_cm = compile_source("u1_a1_2_neg", bad_src, "{}");
+    const Eval ok = eval_grad_jit(*bad_cm.program.program, -0.3, "u1_a1_2_ok");
+    expect_true("u1_a1_2_ok finite", std::isfinite(ok.lp));
+    bool threw_i = false, threw_j = false;
+    try {
+      (void)eval_grad_interp(*bad_cm.program.program, 0.3);
+    } catch (const std::domain_error&) {
+      threw_i = true;
+    }
+    try {
+      (void)eval_grad_jit(*bad_cm.program.program, 0.3, "u1_a1_2_neg",
+                          /*expect_domain_error=*/true);
+    } catch (const std::domain_error&) {
+      threw_j = true;
+    }
+    expect_true("u1_a1_2_neg interp throws", threw_i);
+    expect_true("u1_a1_2_neg jit throws", threw_j);
+  }
+
+  // 3. A1.3: All 5 GLM densities with runtime integer outcomes (both array[]
+  // int and scalar int broadcast).
+  {
+    const std::string glm_data = R"({
+      "X": [[1.0, -0.5], [0.2, 0.8], [-0.4, 0.3], [0.7, -0.2]]
+    })";
+    const std::string bern_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  array[4] int y = {0, 1, 0, 1};
+  int ys = 0;
+  if (alpha > 0) {
+    y[1] = 1;
+    ys = 1;
+  }
+  target += bernoulli_logit_glm_lpmf(y | X, alpha, beta);
+  target += bernoulli_logit_glm_lpmf(ys | X, alpha, beta);
+}
+)";
+    const std::string bern_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  if (alpha > 0) {
+    target += bernoulli_logit_glm_lpmf({1, 1, 0, 1} | X, alpha, beta);
+    target += bernoulli_logit_glm_lpmf(1 | X, alpha, beta);
+  } else {
+    target += bernoulli_logit_glm_lpmf({0, 1, 0, 1} | X, alpha, beta);
+    target += bernoulli_logit_glm_lpmf(0 | X, alpha, beta);
+  }
+}
+)";
+    check_multi("u1_a1_3_bern_glm", bern_src, bern_ref, glm_data,
+                {{-0.2, 0.3, -0.1}, {0.3, -0.2, 0.4}});
+
+    const std::string pois_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  array[4] int y = {1, 2, 0, 3};
+  int ys = 1;
+  if (alpha > 0) {
+    y[3] = 2;
+    ys = 2;
+  }
+  target += poisson_log_glm_lpmf(y | X, alpha, beta);
+  target += poisson_log_glm_lpmf(ys | X, alpha, beta);
+}
+)";
+    const std::string pois_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  if (alpha > 0) {
+    target += poisson_log_glm_lpmf({1, 2, 2, 3} | X, alpha, beta);
+    target += poisson_log_glm_lpmf(2 | X, alpha, beta);
+  } else {
+    target += poisson_log_glm_lpmf({1, 2, 0, 3} | X, alpha, beta);
+    target += poisson_log_glm_lpmf(1 | X, alpha, beta);
+  }
+}
+)";
+    check_multi("u1_a1_3_pois_glm", pois_src, pois_ref, glm_data,
+                {{-0.2, 0.3, -0.1}, {0.3, -0.2, 0.4}});
+
+    const std::string nb_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; real<lower=0> phi; }
+model {
+  array[4] int y = {1, 0, 2, 3};
+  int ys = 1;
+  if (alpha > 0) {
+    y[2] = 4;
+    ys = 0;
+  }
+  target += neg_binomial_2_log_glm_lpmf(y | X, alpha, beta, phi);
+  target += neg_binomial_2_log_glm_lpmf(ys | X, alpha, beta, phi);
+}
+)";
+    const std::string nb_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; real<lower=0> phi; }
+model {
+  if (alpha > 0) {
+    target += neg_binomial_2_log_glm_lpmf({1, 4, 2, 3} | X, alpha, beta, phi);
+    target += neg_binomial_2_log_glm_lpmf(0 | X, alpha, beta, phi);
+  } else {
+    target += neg_binomial_2_log_glm_lpmf({1, 0, 2, 3} | X, alpha, beta, phi);
+    target += neg_binomial_2_log_glm_lpmf(1 | X, alpha, beta, phi);
+  }
+}
+)";
+    check_multi("u1_a1_3_nb2_glm", nb_src, nb_ref, glm_data,
+                {{-0.2, 0.3, -0.1, 0.5}, {0.3, -0.2, 0.4, 0.8}});
+
+    const std::string cat_src = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[3] alpha; matrix[2, 3] beta; }
+model {
+  array[4] int y = {1, 2, 3, 1};
+  int ys = 2;
+  if (s > 0) {
+    y[1] = 3;
+    ys = 1;
+  }
+  target += categorical_logit_glm_lpmf(y | X, alpha, beta);
+  target += categorical_logit_glm_lpmf(ys | X, alpha, beta);
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string cat_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[3] alpha; matrix[2, 3] beta; }
+model {
+  if (s > 0) {
+    target += categorical_logit_glm_lpmf({3, 2, 3, 1} | X, alpha, beta);
+    target += categorical_logit_glm_lpmf(1 | X, alpha, beta);
+  } else {
+    target += categorical_logit_glm_lpmf({1, 2, 3, 1} | X, alpha, beta);
+    target += categorical_logit_glm_lpmf(2 | X, alpha, beta);
+  }
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_multi("u1_a1_3_cat_glm", cat_src, cat_ref, glm_data,
+                {{-0.2, 0.1, -0.1, 0.2, 0.3, -0.2, 0.1, -0.3, 0.2, 0.05},
+                 {0.3, -0.1, 0.2, -0.2, 0.1, 0.3, -0.2, 0.1, -0.1, 0.2}});
+
+    const std::string ord_src = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[2] beta; ordered[2] c; }
+model {
+  array[4] int y = {1, 2, 3, 2};
+  int ys = 1;
+  if (s > 0) {
+    y[4] = 3;
+    ys = 3;
+  }
+  target += ordered_logistic_glm_lpmf(y | X, beta, c);
+  target += ordered_logistic_glm_lpmf(ys | X, beta, c);
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string ord_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[2] beta; ordered[2] c; }
+model {
+  if (s > 0) {
+    target += ordered_logistic_glm_lpmf({1, 2, 3, 3} | X, beta, c);
+    target += ordered_logistic_glm_lpmf(3 | X, beta, c);
+  } else {
+    target += ordered_logistic_glm_lpmf({1, 2, 3, 2} | X, beta, c);
+    target += ordered_logistic_glm_lpmf(1 | X, beta, c);
+  }
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_multi("u1_a1_3_ord_glm", ord_src, ord_ref, glm_data,
+                {{-0.2, 0.3, -0.1, -0.5, 0.2}, {0.3, -0.2, 0.4, -0.3, 0.5}});
+  }
+
+  // 4. A3: 7-param wiener_lpdf and wiener_lcdf_unnorm / wiener_lccdf_unnorm
+  // with mixed length-1 and length-N vector arguments (plus scalar refs).
+  {
+    const std::string src = R"(
+data { vector[3] y; }
+parameters {
+  real<lower=0.1> alpha;
+  real<lower=0.01, upper=0.2> tau;
+  real<lower=0.1, upper=0.9> beta;
+  real delta;
+  real<lower=0.0, upper=0.5> sv;
+  real<lower=0.0, upper=0.2> sz;
+  real<lower=0.0, upper=0.2> st0;
+}
+model {
+  vector[1] a1 = rep_vector(alpha, 1);
+  vector[1] t1 = rep_vector(tau, 1);
+  vector[1] b1 = rep_vector(beta, 1);
+  vector[1] d1 = rep_vector(delta, 1);
+  vector[1] sv1 = rep_vector(sv, 1);
+  vector[1] sz1 = rep_vector(sz, 1);
+  vector[1] st1 = rep_vector(st0, 1);
+  target += wiener_lpdf(y | a1, t1, b1, d1, sv1, sz1, st1);
+  target += wiener_lcdf_unnorm(y, a1, t1, b1, d1, sv1, sz1, st1);
+  target += wiener_lccdf_unnorm(y, a1, t1, b1, d1, sv1, sz1, st1);
+}
+)";
+    const std::string ref = R"(
+data { vector[3] y; }
+parameters {
+  real<lower=0.1> alpha;
+  real<lower=0.01, upper=0.2> tau;
+  real<lower=0.1, upper=0.9> beta;
+  real delta;
+  real<lower=0.0, upper=0.5> sv;
+  real<lower=0.0, upper=0.2> sz;
+  real<lower=0.0, upper=0.2> st0;
+}
+model {
+  for (i in 1:3) {
+    target += wiener_lpdf(y[i] | alpha, tau, beta, delta, sv, sz, st0);
+    target += wiener_lcdf_unnorm(y[i], alpha, tau, beta, delta, sv, sz, st0);
+    target += wiener_lccdf_unnorm(y[i], alpha, tau, beta, delta, sv, sz, st0);
+  }
+}
+)";
+    check_multi("u1_a3_wiener7_bcast", src, ref, R"({"y": [0.6, 0.85, 1.1]})",
+                {{0.2, 0.0, 0.0, 0.3, -1.0, -1.2, -1.2}}, 1e-8);
+  }
+
+  // 5. A4: integer data array first read in promoted real context under control
+  // flow (with extern_ints enabled via write_array / lower_model).
+  {
+    const std::string src = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real acc = 0.0;
+  if (s > 0) {
+    acc = dot_product(to_vector(y), rep_vector(s, 4));
+  }
+  target += acc + normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string ref = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real total = y[1] + y[2] + y[3] + y[4];
+  if (s > 0) target += total * s;
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a4_int_data_under_cf", src, ref,
+                                R"({"y": [1, 2, 3, 4]})", {-0.3, 0.5});
+  }
+
+  // 6. B10: poisson_binomial_{lpmf,cdf,lcdf,lccdf} with runtime scalar int and
+  // runtime array[] int outcomes.
+  {
+    const std::string src = R"(
+parameters { real eta; }
+model {
+  vector[4] theta = inv_logit([eta - 0.5, eta, eta + 0.3, eta - 0.2]');
+  int y = 1;
+  array[2] int ys = {1, 2};
+  if (eta > 0) {
+    y = 3;
+    ys[2] = 3;
+  }
+  target += poisson_binomial_lpmf(y | theta);
+  target += poisson_binomial_cdf(y | theta);
+  target += poisson_binomial_lcdf(y | theta);
+  target += poisson_binomial_lccdf(y | theta);
+  target += poisson_binomial_lpmf(ys | theta);
+  target += poisson_binomial_cdf(ys | theta);
+  target += poisson_binomial_lcdf(ys | theta);
+  target += poisson_binomial_lccdf(ys | theta);
+}
+)";
+    const std::string ref = R"(
+parameters { real eta; }
+model {
+  vector[4] theta = inv_logit([eta - 0.5, eta, eta + 0.3, eta - 0.2]');
+  if (eta > 0) {
+    target += poisson_binomial_lpmf(3 | theta);
+    target += poisson_binomial_cdf(3 | theta);
+    target += poisson_binomial_lcdf(3 | theta);
+    target += poisson_binomial_lccdf(3 | theta);
+    target += poisson_binomial_lpmf({1, 3} | theta);
+    target += poisson_binomial_cdf({1, 3} | theta);
+    target += poisson_binomial_lcdf({1, 3} | theta);
+    target += poisson_binomial_lccdf({1, 3} | theta);
+  } else {
+    target += poisson_binomial_lpmf(1 | theta);
+    target += poisson_binomial_cdf(1 | theta);
+    target += poisson_binomial_lcdf(1 | theta);
+    target += poisson_binomial_lccdf(1 | theta);
+    target += poisson_binomial_lpmf({1, 2} | theta);
+    target += poisson_binomial_cdf({1, 2} | theta);
+    target += poisson_binomial_lcdf({1, 2} | theta);
+    target += poisson_binomial_lccdf({1, 2} | theta);
+  }
+}
+)";
+    check_interp_and_jit_vs_ref("u1_b10_poisson_binomial_rt", src, ref, "{}",
+                                {-0.4, 0.4}, 1e-10);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1502,5 +1922,6 @@ int main() {
   test_instrumented_multi_sweep_jacobian();
   test_instrumented_reject_discards_pending();
   test_runtime_int_density_in_adaptive_while();
+  test_u1_runtime_int_and_data_fixes();
   return finish("test_stateful_loops");
 }

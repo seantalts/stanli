@@ -1680,11 +1680,23 @@ Binding* Lowerer::data_binding(const std::string& name) {
     v.known = true;
     v.kv = values;
   } else {
-    if (b_.current_region() != m_.functions[fn_].body)
-      refuse("data " + name + " first read under control flow");
+    const RegionId root = m_.functions[fn_].body;
+    const RegionId here = b_.current_region();
     const int64_t at = (int64_t)m_.data_pool.size();
     m_.data_pool.insert(m_.data_pool.end(), values.begin(), values.end());
-    v.v = b_.data(Type::vec((int32_t)v.len), at);
+    if (here != root) {
+      if (!v.is_int || !opts.extern_ints)
+        refuse("data " + name + " first read under control flow");
+      b_.set_region(root);
+      v.v = b_.data(Type::vec((int32_t)v.len), at);
+      auto& rops = m_.region(root).ops;
+      const OpId dop = rops.back();
+      rops.pop_back();
+      rops.insert(rops.begin(), dop);
+      b_.set_region(here);
+    } else {
+      v.v = b_.data(Type::vec((int32_t)v.len), at);
+    }
     data_names_[v.v.v] = name;
     data_at_[v.v.v] = at;
   }
@@ -2488,9 +2500,12 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
     std::set<std::string> seen_branch;
     const bool straight =
         outermost && !exits && !branches(body, funs_, &seen_branch);
+    const bool can_unroll_self =
+        open.at.has_value() ||
+        (unroll_loops_ && unroll_loops_->count(self) != 0);
     outcomes_for_self =
         !opts.in_write_array &&
-        (straight || body_while ||
+        (!can_unroll_self || straight || body_while ||
          (carries_state(s) && trips * mir_nodes(s) >= kRolledOutcomeMin));
   }
   while (true) {
@@ -7465,8 +7480,7 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec,
 Val Lowerer::runtime_outcome_density(const mir::Expr& e,
                                      const DensitySpec& spec,
                                      const std::vector<Val>& evaluated) {
-  if (spec.evaluation != DensityEvaluationPolicy::GraphKernel ||
-      spec.glm_layout)
+  if (spec.evaluation != DensityEvaluationPolicy::GraphKernel)
     refuse(e.name + ": integer outcomes must be known");
   // The call is planned once with each integer as 0; the plan's
   // integer_slots say where each evaluation writes the integers that it
@@ -7477,6 +7491,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   call->propto = propto_active(e);
   std::vector<Val> args;
   std::vector<ValueId> integers;
+  int64_t int_offset = 0;
   std::vector<DensityCallArgument> plan_arguments;
   for (size_t k = 0; k < e.args.size(); ++k) {
     const mir::Expr& source = e.args[k];
@@ -7485,14 +7500,16 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
     argument.data_only = source.data_only;
     const Val v = k < evaluated.size() ? evaluated[k] : expr(source);
     if (k < (size_t)spec.integer_args) {
-      if (!v.is_int || !v.scalar() || !argument.scalar)
+      if (!v.is_int || v.array_depth() > 1)
         refuse(e.name + ": integer outcomes must be known");
+      const int64_t n = v.scalar() ? 1 : v.len;
       argument.integer = true;
-      argument.offset = (int64_t)integers.size();
-      argument.len = 1;
-      integers.push_back(materialize(to_real(v)));
-      plan_arguments.push_back(
-          integer_density_argument({0}, true, source.data_only));
+      argument.offset = int_offset;
+      argument.len = n;
+      int_offset += n;
+      if (n > 0) integers.push_back(materialize(to_real(v)));
+      plan_arguments.push_back(integer_density_argument(
+          std::vector<int>((size_t)n, 0), argument.scalar, source.data_only));
     } else {
       DensityCallArgument& plan = argument.plan;
       plan.scalar = argument.scalar;
@@ -7505,7 +7522,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
     }
     call->arguments.push_back(std::move(argument));
   }
-  const int count = (int)integers.size();
+  const int count = (int)int_offset;
   const DensityCallPlan plan =
       density_call_plan(spec, plan_arguments, call->propto);
   if (plan.empty_result) return known_scalar(0.0, false);
@@ -7557,7 +7574,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
   Val packed;
   packed.kind = ViewKind::Vector;
   packed.len = count;
-  packed.v = count == 1 ? integers[0] : b_.concat(integers);
+  packed.v = integers.size() == 1 ? integers[0] : b_.concat(integers);
   ins.push_back(packed.v);
   for (const Val& x : args) ins.push_back(materialize(x));
   const uint32_t at = b_.add_site(std::move(site));
@@ -10324,10 +10341,14 @@ Val Lowerer::call(const mir::Expr& e) {
     int active = 0;
     std::vector<ValueId> parts;
     for (int k = 0; k < nargs; ++k) {
-      if ((args[k].scalar() ? 1 : args[k].len) != lanes)
+      const int64_t ak = args[k].scalar() ? 1 : args[k].len;
+      if (ak != lanes && ak != 1)
         refuse(e.name + ": arguments differ in length");
       if (autodiff(e.args[k])) active |= 1 << k;
-      parts.push_back(materialize(args[k]));
+      const ValueId mv = materialize(args[k]);
+      parts.push_back(ak == 1 && lanes > 1
+                          ? b_.broadcast(mv, Type::vec((int32_t)lanes))
+                          : mv);
     }
     Val packed;
     packed.kind = ViewKind::Vector;
