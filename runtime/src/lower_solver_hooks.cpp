@@ -50,13 +50,24 @@ struct CallbackDepthGuard {
   ~CallbackDepthGuard() { --depth; }
 };
 
+struct BoolGuard {
+  bool& flag;
+  bool prev;
+  BoolGuard(bool& f, bool v) : flag(f), prev(f) { flag = v; }
+  ~BoolGuard() { flag = prev; }
+};
+
 constexpr int kMaxCallbackDepth = 8;
 
 }  // namespace
 
 ir::HigherOrderFn Lowering::higher_order_hook() {
+  // Nested solvers run inside a differentiated solver callback (whose own
+  // Jacobian the outer solver needs even when the outer call is in generated
+  // quantities or a standalone function), so never inherit in_write_array.
   return [this](const mir::Expr& x, ir::RegionCalls& rc,
                 ir::RegionValue* out_val) {
+    const BoolGuard guard(in_write_array, false);
     return region_higher_order(x, rc, out_val);
   };
 }

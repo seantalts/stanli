@@ -443,6 +443,60 @@ model {
 })",
               "{}", {std::log(k)}, y + jac_lp, {gy + jac_g}, 1e-5);
 
+  // Nested solver inside generated quantities: solve_newton still needs the
+  // inner ode_rk45 Jacobian to solve exp(-x) - 0.5 = 0 -> x = log(2).
+  {
+    CompiledModel cm = compile_source("gq_nested_solve_newton_ode", R"(
+functions {
+  vector rhs(real t, vector y, real x) { return -x * y; }
+  vector sys(vector x, real target_y) {
+    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, x[1]);
+    return [ys[1][1] - target_y]';
+  }
+}
+parameters { real theta; }
+model { target += -0.5 * square(theta); }
+generated quantities {
+  real root = solve_newton(sys, [0.5]', 0.5)[1];
+})");
+    expect_true("gq_nested_solve_newton_ode write_array present",
+                cm.write_array && !cm.write_array->truncated);
+    if (cm.write_array && cm.write_array->program.program) {
+      const ir::StanLirProgram& wa = *cm.write_array->program.program;
+      const double p[1] = {0.0};
+      const auto run_wa = [&](bool with_jit) {
+        ir::InterpRunner runner(*wa.module, wa.ad, ir::kNone, wa.plain_fn);
+        std::shared_ptr<const ir::JitRunner> jit;
+        if (with_jit) {
+          ir::JitPolicy policy;
+          policy.mode = ir::JitMode::Force;
+          policy.count_runs = true;
+          ir::JitEntries e;
+          e.write_array = wa.plain_fn;
+          jit = ir::JitRunner::compile(*wa.module, e, policy,
+                                       "gq_nested_solve_newton_ode");
+          expect_true("gq_nested_solve_newton_ode JIT compiled",
+                      jit && jit->compiled());
+          runner.set_jit(jit);
+        }
+        std::vector<double> out((size_t)wa.n_outputs(), 0.0);
+        runner.write_array(p, out.data());
+        if (with_jit)
+          expect_true("gq_nested_solve_newton_ode JIT ran",
+                      jit && jit->jit_runs() > 0);
+        return out.back();
+      };
+      const double got_i = run_wa(false);
+      check_close("gq_nested_solve_newton_ode interp root", got_i,
+                  std::log(2.0), 1e-5);
+      if (ir::jit_available()) {
+        const double got_j = run_wa(true);
+        check_close("gq_nested_solve_newton_ode jit==interp root", got_j, got_i,
+                    1e-12);
+      }
+    }
+  }
+
   CompileOptions opts;
   opts.reduce_sum_threads = 4;
   opts.reduce_sum_min_chunk_ns = 0;
