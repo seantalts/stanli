@@ -2143,16 +2143,38 @@ void fused_glm_bwd(KernelCtx& ctx) {
             }
             for (int l = 0; p < hi; ++p, ++l)
               two_sum_into(s_lane[l], d[row_idx[p]], e_lane[l]);
-            const double tot = combine_lanes(s_lane, e_lane);
-            if (std::isfinite(tot)) [[likely]] {
-              adj[j] += w * tot;
-            } else {
-              // Cold replay in original ascending row order.
-              double sv = 0.0, er = 0.0;
-              for (int32_t q = lo; q < hi; ++q)
-                two_sum_finite_into(sv, d[row_idx[q]], er);
-              adj[j] += w * (std::isfinite(sv) ? sv + er : sv);
+            double total = adj[j], err = 0.0;
+            bool ok = true;
+            for (int l = 0; l < 4; ++l) {
+              const double ws = w * s_lane[l];
+              const double wp_err = std::fma(w, s_lane[l], -ws);
+              const double we = w * e_lane[l] + wp_err;
+              if (!std::isfinite(s_lane[l]) || !std::isfinite(e_lane[l]) ||
+                  !std::isfinite(ws) || !std::isfinite(we)) {
+                ok = false;
+                break;
+              }
+              two_sum_finite_into(total, ws, err);
+              err += we;
+              if (!std::isfinite(total) || !std::isfinite(err)) {
+                ok = false;
+                break;
+              }
             }
+            if (ok) [[likely]] {
+              const double r = total + err;
+              if (std::isfinite(r)) [[likely]] {
+                adj[j] = r;
+                continue;
+              }
+            }
+            // Cold replay of scaled w * d[n] seeded with existing adj[j] in
+            // original ascending row order. Handles cancelling adj[j], lane
+            // overflow, and small-w scaling of large d[n].
+            double sv = adj[j], er = 0.0;
+            for (int32_t q = lo; q < hi; ++q)
+              two_sum_finite_into(sv, w * d[row_idx[q]], er);
+            adj[j] = std::isfinite(sv) ? sv + er : sv;
           }
         } else {
           scatter_add(

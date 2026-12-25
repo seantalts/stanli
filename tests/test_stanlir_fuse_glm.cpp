@@ -2182,6 +2182,81 @@ void check_bernoulli_bounded_scatter() {
                   std::fabs(got - want) <= 1e-3 * std::fabs(want));
     }
   }
+  // Direct CSR fused_glm_bwd checks for (1) existing adj[j] cancellation with
+  // accumulated residual and (2) cold replay scaling large d[n] by small w.
+  {
+    const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
+    expect_true("bern_scatter kernel present", k != nullptr);
+    const int64_t N = 100, G = 2, K = 1;
+    std::vector<int32_t> J((size_t)N);
+    for (int64_t n = 0; n < N; ++n) J[(size_t)n] = static_cast<int32_t>(n % G);
+    std::vector<int32_t> idata(J.begin(), J.end());
+    for (int64_t n = 0; n < N; ++n) idata.push_back(1);
+    idata.push_back((int32_t)N);
+    idata.push_back((int32_t)K);
+    idata.push_back(0);
+    const int32_t n_glm_idata = static_cast<int32_t>(N + 3);
+    const int32_t glm_variant = DensityMode{0x02u, false, false}.byte();
+    idata.push_back(static_cast<int32_t>(GlmFamily::BernoulliLogit));
+    idata.push_back(1);  // n_gathers
+    idata.push_back(kFusedGlmBaseData | kFusedGlmOutcomesValid);
+    idata.push_back(n_glm_idata);
+    idata.push_back(glm_variant);
+    for (int r = 0; r < kFusedGlmRoles; ++r) {
+      if (r == kRoleR1) {
+        idata.push_back(3);
+        idata.push_back(0);
+        idata.push_back((int32_t)G);
+      } else {
+        idata.push_back(-1);
+        idata.push_back(0);
+        idata.push_back(0);
+      }
+    }
+    FusedGlmOutcomeData od;
+    od.groups[0] = build_fused_glm_group_index(J.data(), N, G);
+    std::vector<double> X((size_t)N, 0.0), beta((size_t)K, 0.0),
+        base = {0.0}, r1((size_t)G, 0.0);
+    const KernelShape shape{
+        OP_FUSED_GLM_GATHER,   0,  0, 4, {N, K, 1, G}, 1, idata.data(),
+        (int64_t)idata.size(), &od};
+    std::vector<double> scratch((size_t)k->scratch_size(shape), 0.0);
+    double out_val = 0.0;
+    KernelCtx ctx{};
+    ctx.scratch = scratch.data();
+    ctx.idata = idata.data();
+    ctx.n_idata = (int64_t)idata.size();
+    ctx.udata = &od;
+    ctx.n_in = 4;
+    ctx.in[0] = {X.data(), N};
+    ctx.in[1] = {beta.data(), K};
+    ctx.in[2] = {base.data(), 1};
+    ctx.in[3] = {r1.data(), G};
+    ctx.out = {&out_val, 1};
+    // Valid bit: 1 | 8 (keep_d = true).
+    scratch[(size_t)(N + K + 1)] = 9.0;
+    // Case 1: existing adj[0] = -1 cancels +1.0 leaving 0x1p-54.
+    std::fill_n(scratch.data(), N, 0.0);
+    scratch[0] = 1.0;
+    scratch[2] = 0x1p-54;
+    double adj_r1[2] = {-1.0, 0.0};
+    ctx.in_adj[3] = {adj_r1, G};
+    ctx.out_adj = 1.0;
+    k->backward(ctx);
+    expect_true("bern_scatter carries existing adj[0] cancellation",
+                adj_r1[0] == 0x1p-54 && adj_r1[1] == 0.0);
+    // Case 2: unscaled d[n] = 1e307 overflows, scaled w = 0.01 is finite.
+    std::fill_n(scratch.data(), N, 1e307);
+    adj_r1[0] = 0.0;
+    adj_r1[1] = 0.0;
+    ctx.out_adj = 0.01;
+    k->backward(ctx);
+    const double want_scaled = (double)(N / G) * (0.01 * 1e307);
+    expect_true("bern_scatter cold replay scales w * d[n]",
+                std::isfinite(adj_r1[0]) && std::isfinite(adj_r1[1]) &&
+                    std::fabs(adj_r1[0] - want_scaled) <= 1e-12 * want_scaled &&
+                    std::fabs(adj_r1[1] - want_scaled) <= 1e-12 * want_scaled);
+  }
 }
 
 }  // namespace
