@@ -9,11 +9,13 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/mir_decode.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <algorithm>
@@ -1753,10 +1755,10 @@ model {
                 {{-0.2, 0.3, -0.1, -0.5, 0.2}, {0.3, -0.2, 0.4, -0.3, 0.5}});
   }
 
-  // 4. A3: 7-param wiener_lpdf and wiener_lcdf_unnorm / wiener_lccdf_unnorm
-  // with mixed length-1 and length-N vector arguments (plus scalar refs).
+  // 4. A3: 7-param wiener_lpdf and wiener_{lcdf,lccdf}_unnorm reject length-1
+  // containers alongside length-N vectors, and broadcast actual scalars.
   {
-    const std::string src = R"(
+    const std::string bad_src = R"(
 data { vector[3] y; }
 parameters {
   real<lower=0.1> alpha;
@@ -1780,7 +1782,19 @@ model {
   target += wiener_lccdf_unnorm(y, a1, t1, b1, d1, sv1, sz1, st1);
 }
 )";
-    const std::string ref = R"(
+    bool threw_vec1 = false;
+    try {
+      (void)compile_source("u1_a3_wiener7_vec1_reject", bad_src,
+                           R"({"y": [0.6, 0.85, 1.1]})");
+    } catch (const CompileError& err) {
+      threw_vec1 = std::string(err.what()).find("arguments differ in length") !=
+                   std::string::npos;
+    }
+    expect_true("u1_a3_wiener7 rejects vector[1] with vector[3]", threw_vec1);
+
+    // Rewrite the decoded MIR so the 7 parameter args are actual scalars
+    // (alpha..st0) beside vector[3] y, matching Stan Math's scalar broadcast.
+    const std::string ref_src = R"(
 data { vector[3] y; }
 parameters {
   real<lower=0.1> alpha;
@@ -1799,8 +1813,119 @@ model {
   }
 }
 )";
-    check_multi("u1_a3_wiener7_bcast", src, ref, R"({"y": [0.6, 0.85, 1.1]})",
-                {{0.2, 0.0, 0.0, 0.3, -1.0, -1.2, -1.2}}, 1e-8);
+    const std::string data_json = R"({"y": [0.6, 0.85, 1.1]})";
+    mir::Program prog = decode_program(stanc("u1_a3_wiener7_bcast", bad_src));
+    const std::vector<std::pair<std::string, std::string>> scalar_map = {
+        {"a1", "alpha"}, {"t1", "tau"}, {"b1", "beta"}, {"d1", "delta"},
+        {"sv1", "sv"},   {"sz1", "sz"}, {"st1", "st0"},
+    };
+    auto rewrite_expr = [&](auto&& self, mir::Expr& ex) -> void {
+      if (ex.kind == mir::Expr::FunApp &&
+          (ex.name == "wiener_lpdf" || ex.name == "wiener_lcdf_unnorm" ||
+           ex.name == "wiener_lccdf_unnorm")) {
+        for (size_t k = 1; k < ex.args.size(); ++k) {
+          for (const auto& [from, to] : scalar_map) {
+            if (ex.args[k].kind == mir::Expr::Var && ex.args[k].name == from) {
+              ex.args[k].name = to;
+              ex.args[k].unsized.depth = 0;
+              ex.args[k].unsized.leaf = mir::UnsizedLeaf::Real;
+            }
+          }
+        }
+      }
+      for (mir::Expr& a : ex.args) self(self, a);
+    };
+    auto rewrite_stmt = [&](auto&& self, mir::Stmt& st) -> void {
+      if (st.kind == mir::Stmt::TargetPE) rewrite_expr(rewrite_expr, st.target);
+      if (st.kind == mir::Stmt::Assignment) rewrite_expr(rewrite_expr, st.rhs);
+      if (st.kind == mir::Stmt::Decl && st.has_init)
+        rewrite_expr(rewrite_expr, st.init);
+      for (mir::Expr& ex : st.fn_args) rewrite_expr(rewrite_expr, ex);
+      for (mir::Stmt& sub : st.body) self(self, sub);
+    };
+    for (mir::Stmt& st : prog.log_prob) rewrite_stmt(rewrite_stmt, st);
+
+    ir::ModelLowerOptions mlo;
+    mlo.params_len = 7;
+    std::map<std::string, int64_t> pidx = {
+        {"alpha", 0}, {"tau", 1}, {"beta", 2}, {"delta", 3},
+        {"sv", 4},    {"sz", 5},  {"st0", 6},
+    };
+    mlo.read_param = [&](const mir::Stmt& st, ir::ParamRead* out) -> bool {
+      if (st.decl_id.empty() || !pidx.count(st.decl_id)) return false;
+      *out = ir::ParamRead{};
+      out->offset = pidx[st.decl_id];
+      out->raw_len = 1;
+      out->con.len = 1;
+      out->con.active = true;
+      out->con.static_var = true;
+      return true;
+    };
+    mlo.bind_data = [&](const std::string& name, ir::OuterValue* ov,
+                        std::vector<double>* vals) -> bool {
+      if (name != "y") return false;
+      *ov = ir::OuterValue{};
+      ov->kind = ViewKind::Vector;
+      ov->len = 3;
+      ov->dims = {3};
+      ov->active = false;
+      ov->static_var = false;
+      *vals = {0.6, 0.85, 1.1};
+      return true;
+    };
+    ir::ModelPasses mp;
+    mp.vectorize_for_interp = true;
+    ir::LowerResult lr = ir::lower_mir_model(prog.log_prob, mlo, mp);
+    expect_true("u1_a3_wiener7_bcast scalar lowers: " + lr.why, lr.ok);
+    const std::vector<double> pt = {0.2, 0.0, 0.0, 0.3, -1.0, -1.2, -1.2};
+    const std::vector<double> c_pt = {
+        std::exp(pt[0]),
+        0.01 + 0.19 / (1.0 + std::exp(-pt[1])),
+        0.1 + 0.8 / (1.0 + std::exp(-pt[2])),
+        pt[3],
+        0.5 / (1.0 + std::exp(-pt[4])),
+        0.2 / (1.0 + std::exp(-pt[5])),
+        0.2 / (1.0 + std::exp(-pt[6])),
+    };
+    mir::Program sref = decode_program(stanc("u1_a3_wiener7_sref", ref_src));
+    ir::LowerResult sr = ir::lower_mir_model(sref.log_prob, mlo, mp);
+    expect_true("u1_a3_wiener7_sref lowers: " + sr.why, sr.ok);
+    ir::InterpRunner r_ref(*sr.program->module, sr.program->ad,
+                           sr.program->plain_fn);
+    Eval want_s;
+    want_s.grad.assign(7, 0.0);
+    want_s.lp = r_ref.gradient(c_pt.data(), 1.0, want_s.grad.data());
+    ir::InterpRunner r_i(*lr.program->module, lr.program->ad,
+                         lr.program->plain_fn);
+    Eval gi;
+    gi.grad.assign(7, 0.0);
+    gi.lp = r_i.gradient(c_pt.data(), 1.0, gi.grad.data());
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    policy.count_runs = true;
+    ir::JitEntries je;
+    je.fwd = lr.program->ad.fwdbwd_fn != ir::kNone ? lr.program->ad.fwdbwd_fn
+                                                   : lr.program->ad.fwd_fn;
+    je.bwd = lr.program->ad.fwdbwd_fn != ir::kNone ? ir::kNone
+                                                   : lr.program->ad.bwd_fn;
+    je.write_array = lr.program->plain_fn;
+    auto jit = ir::JitRunner::compile(*lr.program->module, je, policy,
+                                      "u1_a3_wiener7_bcast");
+    if (ir::jit_available())
+      expect_true("u1_a3_wiener7_bcast JIT compiled", jit && jit->compiled());
+    ir::InterpRunner r_j(*lr.program->module, lr.program->ad,
+                         lr.program->plain_fn);
+    r_j.set_jit(jit);
+    Eval gj;
+    gj.grad.assign(7, 0.0);
+    gj.lp = r_j.gradient(c_pt.data(), 1.0, gj.grad.data());
+    if (ir::jit_available())
+      expect_true("u1_a3_wiener7_bcast JIT ran", jit->jit_runs() > 0);
+    check_close_scalar("u1_a3_wiener7_bcast interp lp", gi.lp, want_s.lp, 1e-8);
+    check_close_vec("u1_a3_wiener7_bcast interp grad", gi.grad, want_s.grad,
+                    1e-8);
+    check_close_scalar("u1_a3_wiener7_bcast jit lp", gj.lp, want_s.lp, 1e-8);
+    check_close_vec("u1_a3_wiener7_bcast jit grad", gj.grad, want_s.grad, 1e-8);
   }
 
   // 5. A4: integer data array first read in promoted real context under control

@@ -10331,22 +10331,34 @@ Val Lowerer::call(const mir::Expr& e) {
   }
 
   if (const auto wiener = wiener_form(e.name, e.args.size())) {
-    // As lower_funapp.cpp packs it: the real arguments, all scalars or all
-    // vectors of one length, one after another, then the precision.
+    // As lower_funapp.cpp packs it: the real arguments, each either an actual
+    // scalar or a container of one shared length (rejecting mismatched
+    // non-scalar containers, including length-1 containers beside length N > 1,
+    // matching Stan Math's check_consistent_sizes), then the precision.
     const int nargs = wiener->reals;
     std::vector<Val> args;
     for (int k = 0; k < nargs; ++k) args.push_back(to_real(expr(e.args[k])));
     int64_t lanes = 1;
-    for (const Val& a : args) lanes = std::max(lanes, a.scalar() ? 1 : a.len);
+    bool has_container = false;
+    for (const Val& a : args) {
+      if (!a.scalar()) {
+        if (!has_container) {
+          lanes = a.len;
+          has_container = true;
+        } else if (a.len != lanes) {
+          refuse(e.name + ": arguments differ in length");
+        }
+      }
+    }
+    if (has_container && lanes == 0)
+      for (const Val& a : args)
+        if (a.scalar()) refuse(e.name + ": arguments differ in length");
     int active = 0;
     std::vector<ValueId> parts;
     for (int k = 0; k < nargs; ++k) {
-      const int64_t ak = args[k].scalar() ? 1 : args[k].len;
-      if (ak != lanes && ak != 1)
-        refuse(e.name + ": arguments differ in length");
       if (autodiff(e.args[k])) active |= 1 << k;
       const ValueId mv = materialize(args[k]);
-      parts.push_back(ak == 1 && lanes > 1
+      parts.push_back(args[k].scalar() && lanes > 1
                           ? b_.broadcast(mv, Type::vec((int32_t)lanes))
                           : mv);
     }
