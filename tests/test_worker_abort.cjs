@@ -41,7 +41,7 @@ let terminations = 0;
 const done = () => ({ done: {
   names: ["x"], samples: 1, generatedStart: 1,
   columns: new Float64Array([1.5]).buffer,
-  ms: { stanc: 0, lower: 0, sample: 0, total: 0 }, exactLp: true,
+  ms: { stanc: 0, lower: 0, sample: 0, total: 0 },
   sampler: "nuts", maxDepth: 10, samplerStats: null,
 } });
 globalThis.Worker = class {

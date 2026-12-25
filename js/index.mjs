@@ -567,7 +567,7 @@ export function createRuntime(opts) {
       const { names, samples: nSamples, generatedStart, pathfinder,
               sampler: usedSampler, maxDepth } = done;
       const ms = stancMs > 0
-          ? { ...done.ms, stanc: done.ms.stanc + stancMs,
+          ? { ...done.ms, stanc: stancMs,
               total: done.ms.total + stancMs }
           : done.ms;
       const flat = new Float64Array(done.columns);

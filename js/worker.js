@@ -486,7 +486,7 @@ function modelFor(M, req, errPtr, errLen, say) {
 }
 
 // Runs the requested sampler on the model for `req`, then posts `{done}`.
-function runModel(M, req, t0, tStanc, say) {
+function runModel(M, req, t0, say) {
   // Validate sampler options and MIR presence before touching the cached model
   // so malformed requests never evict a healthy compiled model.
   if (!Number.isInteger(req.samples) || req.samples < 0 ||
@@ -497,12 +497,13 @@ function runModel(M, req, t0, tStanc, say) {
   if (!canReuseModel(req) && !req.mir)
     throw new Error("stanli worker: run request requires compiled MIR");
 
+  const tReady = performance.now();
   const errLen = 8192;
   try {
     withWasmScope(M, ({ alloc }) => {
       const errPtr = alloc(errLen);
       const { model, reused, tdRng } = modelFor(M, req, errPtr, errLen, say);
-      const tCompile = reused ? tStanc : performance.now();
+      const tCompile = reused ? tReady : performance.now();
 
       const n = Number(M._stanli_n_unconstrained(model));
       if (req.sampler != null && req.sampler !== "nuts" &&
@@ -568,8 +569,8 @@ function runModel(M, req, t0, tStanc, say) {
           // Tells the page whether this model depends on its build seed.
           tdRng,
           ms: {
-            stanc: tStanc - t0,
-            lower: tCompile - tStanc,
+            stanc: 0,
+            lower: tCompile - tReady,
             sample: tSample - tCompile,
             total: performance.now() - t0,
           },
@@ -620,7 +621,7 @@ onmessage = async (e) => {
       postMessage({ done: diagnose(M, req) });
       return;
     }
-    runModel(M, req, t0, performance.now(), say);
+    runModel(M, req, t0, say);
   } catch (err) {
     // `stanc` tells the page whether this worker has the compiler, so a
     // compiler that failed to load is loaded again by the next request.

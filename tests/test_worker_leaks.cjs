@@ -961,6 +961,70 @@ function openWorker(overrides) {
     w.mock.assertClean("kept model reused", 1);
   }
 
+  // 15. Cold runtime() load latency is NOT billed to ms.stanc: sampling
+  // workers always report ms.stanc === 0, lower excludes runtime() load time,
+  // and total still covers the full request.
+  {
+    let clock = 100;
+    const mock = makeMockWasm({});
+    const origNew = mock.M._stanli_model_new_with_opts;
+    mock.M._stanli_model_new_with_opts = (...args) => {
+      clock += 40;
+      return origNew(...args);
+    };
+    const origSample = mock.M._stanli_sample;
+    mock.M._stanli_sample = (...args) => {
+      clock += 60;
+      return origSample(...args);
+    };
+    const messages = [];
+    const context = vm.createContext({
+      performance: { now: () => clock },
+      console,
+      onmessage: null,
+      importScripts: (asset) => {
+        if (asset === "stanli.js") {
+          context.createStanli = () => {
+            clock += 250;
+            return Promise.resolve(mock.M);
+          };
+        } else {
+          throw new Error("unexpected asset: " + asset);
+        }
+      },
+      postMessage: (msg) => {
+        if (msg.done) clock += 5;
+        messages.push(msg);
+      },
+    });
+    vm.runInContext(fs.readFileSync(workerPath, "utf8"), context);
+    const send = async (req) => {
+      const before = messages.length;
+      await context.onmessage({ data: req });
+      const finals = messages.slice(before).filter((m) => m.done || m.error);
+      assert.equal(finals.length, 1);
+      return finals[0];
+    };
+    const cold = await send({
+      modelId: 77, mir: "STANLI6:dummy", dataJson: "{}", seed: 1,
+      warmup: 1, samples: 2, sampler: "nuts",
+    });
+    assert.ok(cold.done, JSON.stringify(cold));
+    assert.deepEqual({ ...cold.done.ms }, {
+      stanc: 0, lower: 40, sample: 60, total: 350,
+    });
+    const warmStart = clock;
+    const warm = await send({
+      modelId: 77, seed: 1, warmup: 1, samples: 2, sampler: "nuts",
+    });
+    assert.ok(warm.done, JSON.stringify(warm));
+    assert.deepEqual({ ...warm.done.ms }, {
+      stanc: 0, lower: 0, sample: 60, total: 60,
+    });
+    assert.equal(clock - warmStart, 65);
+    mock.assertClean("cold/warm timing", 1);
+  }
+
   console.log("test_worker_leaks OK");
 })().catch((err) => {
   console.error("FAIL", err);
