@@ -3,6 +3,7 @@
 /tools/check_review_surface.py @seantalts
 /tests/ulp_ledger.json @seantalts
 /tools/hp/contract.py @seantalts
+/tools/numerical_gates.py @seantalts
 /tools/verify_refs.py @seantalts
 /tools/check_jit_bits.py @seantalts
 /runtime/src/stanlir_verify.cpp @seantalts
@@ -22,12 +23,10 @@
 /runtime/include/stanli/stanlir_stage.hpp @seantalts
 /libs/veclift/include/veclift/ir.hpp @seantalts
 /runtime/include/stanli/capi.h @seantalts
-/tools/exported_symbols.def @seantalts
 /r/src/bridge.c @seantalts
 /runtime/src/data.cpp @seantalts
 /runtime/src/portable_mir_reader.cpp @seantalts
 /runtime/src/mir_reader.cpp @seantalts
-/python/stanli/_abi.py @seantalts
 /r/NAMESPACE @seantalts
 /js/index.mjs @seantalts
 /runtime/include/stanli/rejection.hpp @seantalts
