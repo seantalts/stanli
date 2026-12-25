@@ -1,25 +1,25 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/build-rel/bench_grad",
+      "bench": "/Users/xitrium/claud/stanli-rel/wt-rel-int/build-rel/bench_grad",
       "build_timeout": 900.0,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/cmdstan",
+      "cmdstan": "/Users/xitrium/claud/stanli-rel/wt-rel-int/deps/cmdstan",
       "corpus": "all",
       "filter": "",
       "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/posteriordb",
+      "pdb": "/Users/xitrium/claud/stanli-rel/wt-rel-int/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-rel/wt-rel-int/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-wave4-int/deps/stanc3/embed/0111046c0650df66/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-rel/wt-rel-int/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "62834d24a61efd7436b7c236c18aa2cbd6ac68528ef8d37beb9562473876317e",
+      "bench": "df38ada8c5daf9b4c5f60a8e977dd277fdad49c43f61549c81f8aa93fbe4b956",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "stanli_compile": "e7a47237a66561d7579d33602907d7994e56e7313dd1931c11908add11d19493"
+      "stanli_compile": "50bfd72b95411ef267f90afd56fc43d477ca43a74f2afc53c0f155587a28727a"
     },
     "inputs": {
       "2pl_latent_reg_irt": {
@@ -3687,7 +3687,7 @@
       "tools/verify_refs.py": "5613b3e379955c68a5346b8439fd5fe684607a8843f7f4f07551b03f7cf655af"
     },
     "stanli_source": {
-      "head": "6e1368a1054ae867691c5029e842c7132f1f334f",
+      "head": "e21e589bd75452851c65b39a34c0319570752e34",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3743,6 +3743,6 @@
       }
     }
   },
-  "run_id": "2b3a6090717b1da5",
-  "started_utc": "2026-12-25T04:15:40Z"
+  "run_id": "17e08ea0a5ec2a4d",
+  "started_utc": "2026-12-25T18:52:37Z"
 }

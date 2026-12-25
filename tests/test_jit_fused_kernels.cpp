@@ -50,7 +50,8 @@ double ref_poisson_exp(double th) {
 
 void ref_bernoulli_lp_d(double y, double sg, double& lp, double& d) {
   const double a = std::fabs(y);
-  const double u = stanli::block_math::exp_tab(-a);
+  // Matches emit_bern_exp_pass, which evaluates pure-ALU exp_normal.
+  const double u = stanli::block_math::exp_normal(-a);
   const double l = stanli::block_math::log1p_unit(u);
   const bool neg = y < 0.0;
   lp = neg ? y - l : -l;
@@ -167,7 +168,7 @@ void test_bernoulli_logit_block() {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
 
-  for (int64_t nc = 0; nc <= 4; ++nc) {
+  for (int64_t nc = 0; nc <= 8; ++nc) {
     for (int64_t off : {int64_t{0}, int64_t{1}}) {
       for (int64_t m : kSizes) {
         std::vector<double> yt_buf(static_cast<size_t>(m + off + 4), 0.0);
@@ -175,7 +176,7 @@ void test_bernoulli_logit_block() {
         std::vector<double> lp_buf(static_cast<size_t>(m + off + 4), -55.0);
         std::vector<double> d_buf(static_cast<size_t>(m + off + 4), -66.0);
         std::vector<std::vector<double>> x_bufs(static_cast<size_t>(nc));
-        const double* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+        const double* x_ptrs[8] = {};
         for (int64_t c = 0; c < nc; ++c) {
           x_bufs[static_cast<size_t>(c)].resize(
               static_cast<size_t>(m + off + 4), 0.0);
@@ -193,7 +194,7 @@ void test_bernoulli_logit_block() {
                 rng.range(-2.0, 2.0);
         }
 
-        double lps[4] = {}, ds[4] = {}, cols[8] = {};
+        double lps[4] = {}, ds[4] = {}, cols[16] = {};
         int did_sums = -1;
         expect_true(
             "bernoulli_logit_block ok",
@@ -201,7 +202,7 @@ void test_bernoulli_logit_block() {
                 yt, sg, lp, d, m, x_ptrs, nc, 1, lps, ds, cols, &did_sums));
         expect_true("bernoulli_logit_block did_sums==1", did_sums == 1);
 
-        double ref_lps[4] = {}, ref_ds[4] = {}, ref_cols[8] = {};
+        double ref_lps[4] = {}, ref_ds[4] = {}, ref_cols[16] = {};
         for (int64_t i = 0; i < m; ++i) {
           double rl = 0.0, rd = 0.0;
           ref_bernoulli_lp_d(yt[i], sg[i], rl, rd);
@@ -260,10 +261,11 @@ void test_bernoulli_logit_block() {
       x_col[static_cast<size_t>(i + 2)] = -DBL_MAX;
       x_col[static_cast<size_t>(i + 3)] = 0.0;
     }
-    const double* x_ptrs[4] = {x_col.data(), x_col.data(), x_col.data(),
-                               x_col.data()};
-    for (int64_t nc = 1; nc <= 4; ++nc) {
-      double lps[4] = {}, ds[4] = {}, cols[8] = {};
+    const double* x_ptrs[8] = {x_col.data(), x_col.data(), x_col.data(),
+                               x_col.data(), x_col.data(), x_col.data(),
+                               x_col.data(), x_col.data()};
+    for (int64_t nc = 1; nc <= 8; ++nc) {
+      double lps[4] = {}, ds[4] = {}, cols[16] = {};
       int did_sums = -1;
       expect_true("bern pair2 assoc ok",
                   stanli::jit_fused::bernoulli_logit_block(
@@ -278,6 +280,134 @@ void test_bernoulli_logit_block() {
         expect_eq(tag + " sum", cols[c * 2] + cols[c * 2 + 1], 0.0);
       }
     }
+    // Mixed columns: finite non-zero col 0 must not be corrupted before the
+    // cold sequential recompute triggered by cancelling +-DBL_MAX in col 1.
+    {
+      std::vector<double> x_fin(N, 1.0);
+      const double* x_mix[2] = {x_fin.data(), x_col.data()};
+      double lps[4] = {}, ds[4] = {}, cols[4] = {1.5, -2.5, 3.0, -4.0};
+      int did_sums = -1;
+      expect_true("bern pair2 mixed ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt.data(), sg.data(), lp.data(), d.data(), N, x_mix, 2, 1,
+                      lps, ds, cols, &did_sums));
+      expect_true("bern pair2 mixed did_sums==1", did_sums == 1);
+      // Each row has yt=0, sg=1 => d=0.5, x_fin=1.0 => 8 even + 8 odd = 4.0
+      // each. Col 1 starts at 3.0; 3.0 + 0.5*DBL_MAX rounds to 0.5*DBL_MAX, so
+      // sequential cancellation leaves 0.0 (not 3.0, and not NaN).
+      expect_eq("bern pair2 mixed c0 a0", cols[0], 5.5);
+      expect_eq("bern pair2 mixed c0 a1", cols[1], 1.5);
+      expect_eq("bern pair2 mixed c1 a0", cols[2], 0.0);
+      expect_eq("bern pair2 mixed c1 a1", cols[3], -4.0);
+    }
+    // Finite catastrophic cancellation (cross-lane and same-lane) must preserve
+    // exact nonzero sums via TwoSum error accumulation.
+    {
+      constexpr double kBig = 0x1.0p55;
+      std::vector<double> x_cross = {kBig, 0.0, -kBig, 0.0, 2.0, 0.0, 2.0, 0.0};
+      std::vector<double> yt8(8, 0.0), sg8(8, 1.0), lp8(8, 0.0), d8(8, 0.0);
+      const double* xc[1] = {x_cross.data()};
+      double lps[4] = {}, ds[4] = {}, cols[2] = {};
+      int did_sums = -1;
+      expect_true("bern pair2 cancel cross ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xc, 1,
+                      1, lps, ds, cols, &did_sums));
+      expect_true("bern pair2 cancel cross did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel cross a0", cols[0], 2.0);
+      expect_eq("bern pair2 cancel cross a1", cols[1], 0.0);
+
+      // Same-lane cancellation matches sequential Pair2 (0.0).
+      std::vector<double> x_same = {kBig, 0.0, 0.0,   0.0, 2.0, 0.0,
+                                    0.0,  0.0, -kBig, 0.0, 0.0, 0.0};
+      std::vector<double> yt12(12, 0.0), sg12(12, 1.0), lp12(12, 0.0),
+          d12(12, 0.0);
+      const double* xs[1] = {x_same.data()};
+      double cols_s[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel same ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt12.data(), sg12.data(), lp12.data(), d12.data(), 12, xs,
+                      1, 1, lps, ds, cols_s, &did_sums));
+      expect_true("bern pair2 cancel same did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel same a0", cols_s[0], 0.0);
+      expect_eq("bern pair2 cancel same a1", cols_s[1], 0.0);
+
+      std::vector<double> x_part = {kBig, 0.0, -kBig + 0x1.0p50, 0.0, 2.0, 0.0,
+                                    0.0,  0.0};
+      const double* xp[1] = {x_part.data()};
+      double cols_p[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel partial ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xp, 1,
+                      1, lps, ds, cols_p, &did_sums));
+      expect_true("bern pair2 cancel partial did_sums==1", did_sums == 1);
+      // Relative error vs sequential Pair2 is 1/2^49 (~1.8e-15 << 1e-9).
+      expect_ulp("bern pair2 cancel partial a0", cols_p[0], 0x1.0p49 + 1.0, 16);
+      expect_eq("bern pair2 cancel partial a1", cols_p[1], 0.0);
+      // Within-lane cancellation bypassing cross-lane ratio check (R2 P1):
+      // [B, 0, B, 0, -B, 0, 2, 0, 6, 0, -B, 0] => exact 4.0 (not 3.0).
+      std::vector<double> x_inlane = {kBig, 0.0, kBig, 0.0, -kBig, 0.0,
+                                      2.0,  0.0, 6.0,  0.0, -kBig, 0.0};
+      const double* xi[1] = {x_inlane.data()};
+      double cols_in[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel inlane ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt12.data(), sg12.data(), lp12.data(), d12.data(), 12, xi,
+                      1, 1, lps, ds, cols_in, &did_sums));
+      expect_true("bern pair2 cancel inlane did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel inlane a0", cols_in[0], 4.0);
+      expect_eq("bern pair2 cancel inlane a1", cols_in[1], 0.0);
+
+      // Nonzero initial accumulator with cancellation.
+      std::vector<double> x_init = {kBig, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0};
+      const double* xinit[1] = {x_init.data()};
+      double cols_init[2] = {-0.5 * kBig, 0.0};
+      did_sums = -1;
+      expect_true("bern pair2 cancel init ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xinit,
+                      1, 1, lps, ds, cols_init, &did_sums));
+      expect_true("bern pair2 cancel init did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel init a0", cols_init[0], 2.0);
+      expect_eq("bern pair2 cancel init a1", cols_init[1], 0.0);
+
+      // Cancelling even/odd partials across two identical columns (R3 P1):
+      // sequential Pair2 gives even+odd == 1.0 (not 0.0).
+      std::vector<double> x_eo = {
+          kBig, -0x1.0p50, -kBig + 0x1.0p50, 0.0, 2.0, 0.0, 0.0, 0.0};
+      const double* xeo[2] = {x_eo.data(), x_eo.data()};
+      double cols_eo[4] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel eo ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xeo, 2,
+                      1, lps, ds, cols_eo, &did_sums));
+      expect_true("bern pair2 cancel eo did_sums==1", did_sums == 1);
+      for (int c = 0; c < 2; ++c)
+        expect_eq("bern pair2 cancel eo sum c=" + std::to_string(c),
+                  cols_eo[c * 2] + cols_eo[c * 2 + 1], 1.0);
+
+      // Tiny nonzero sum must not be masked by a `1 +` floor in the error
+      // bound check.
+      std::vector<double> x_tiny = {2e-12, 0.0, -2e-12, 0.0,
+                                    2e-12, 0.0, 2e-12,  0.0};
+      const double* xt[1] = {x_tiny.data()};
+      double cols_t[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel tiny ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xt, 1,
+                      1, lps, ds, cols_t, &did_sums));
+      expect_true("bern pair2 cancel tiny did_sums==1", did_sums == 1);
+      expect_ulp("bern pair2 cancel tiny sum", cols_t[0] + cols_t[1], 2e-12, 2);
+    }
+    expect_true("bern n_cols==9 rejected",
+                !stanli::jit_fused::bernoulli_logit_block(
+                    yt.data(), sg.data(), lp.data(), d.data(), N, x_ptrs, 9, 1,
+                    nullptr, nullptr, nullptr, nullptr));
   }
 
   // K == 1 Inner8 specialized kernel.

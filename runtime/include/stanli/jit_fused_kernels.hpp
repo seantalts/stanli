@@ -63,7 +63,7 @@ bool glm_block_eta(const double* X_col, int64_t ldX, int64_t K, int64_t m,
                    const double* beta, double* eta) noexcept;
 
 // Bernoulli-logit GLM element pass (two-loop exp_pass + lp_d) with optional
-// fused Redux4 + Pair2 sums (for n_cols in [0, 4]).
+// fused Redux4 + Pair2 sums (for n_cols in [0, 8]).
 // Sets *did_sums = 1 iff do_sums != 0 and all m rows had |yt[i]| <= 20.
 // Lanes with |yt[i]| > 20 or NaN are left as placeholders when *did_sums == 0;
 // callers run stan_element on those lanes (exact match with fused_glm_math).

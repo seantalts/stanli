@@ -1635,13 +1635,14 @@ void fused_glm_fwd(KernelCtx& ctx) {
                           "Pair2 must be contiguous for JIT dispatch");
             int did_sums = 0;
             bool jit_ok = false;
-            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 4) : 0;
+            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 8) : 0;
             if (beta_sums && K == 1) {
               jit_ok = jit_fused::bernoulli_logit_block_k1(
                   eta, sign, lp, d, m, s.X + b, std::min(m, N / 8 * 8 - b), 1,
                   total.a, dsum.a, &col1.p[0][0], &did_sums);
             } else {
-              const double* x_j[4] = {nullptr, nullptr, nullptr, nullptr};
+              const double* x_j[8] = {nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr};
               for (int64_t c = 0; c < bern_cols_j; ++c)
                 x_j[c] = s.X + c * N + b;
               jit_ok = jit_fused::bernoulli_logit_block(
@@ -2097,7 +2098,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
   if (double* adj = ctx.in_adj[2].data)
     if (!s.base_vec && !base_data) scalar_bwd(adj);
   if (double* adj = role_adj(ctx, R[kRoleA])) scalar_bwd(adj);
-  const auto gather_bwd = [&](const FusedGlmRoleRef& rr,
+  const auto gather_bwd = [&](int gather_idx, const FusedGlmRoleRef& rr,
                               const FusedGlmRoleRef& zr, const double* r,
                               const double* Z, bool z_vec, const int* J,
                               int64_t G, const double* part, bool zdata) {
@@ -2111,8 +2112,75 @@ void fused_glm_bwd(KernelCtx& ctx) {
         return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
       };
       if (N > kPlainSumMax * G) {
-        scatter_add(
-            adj, G, N, [J](int64_t n) { return J[n]; }, g, ctx_scratch(ctx));
+        const FusedGlmGroupIndex* gi =
+            (s.outcome && !Z && std::isfinite(w) &&
+             s.outcome->groups[gather_idx].offsets.size() ==
+                 static_cast<size_t>(G) + 1 &&
+             s.outcome->groups[gather_idx].rows.size() ==
+                 static_cast<size_t>(N))
+                ? &s.outcome->groups[gather_idx]
+                : nullptr;
+        if (gi != nullptr) {
+          // Pre-grouped CSR compensated reduction: keeps 4 independent Knuth
+          // TwoSum accumulators in registers with zero random stores, while
+          // preserving full compensated accuracy under cancellation (for
+          // example, +0.5/-0.5 around 2^-55).
+          const int32_t* offsets = gi->offsets.data();
+          const int32_t* row_idx = gi->rows.data();
+          for (int64_t j = 0; j < G; ++j) {
+            const int32_t lo = offsets[j], hi = offsets[j + 1];
+            double s_lane[4] = {}, e_lane[4] = {};
+            int32_t p = lo;
+            while (p + 4 <= hi) {
+              const double x0 = d[row_idx[p]];
+              const double x1 = d[row_idx[p + 1]];
+              const double x2 = d[row_idx[p + 2]];
+              const double x3 = d[row_idx[p + 3]];
+              two_sum_into(s_lane[0], x0, e_lane[0]);
+              two_sum_into(s_lane[1], x1, e_lane[1]);
+              two_sum_into(s_lane[2], x2, e_lane[2]);
+              two_sum_into(s_lane[3], x3, e_lane[3]);
+              p += 4;
+            }
+            for (int l = 0; p < hi; ++p, ++l)
+              two_sum_into(s_lane[l], d[row_idx[p]], e_lane[l]);
+            double total = adj[j], err = 0.0;
+            bool ok = true;
+            for (int l = 0; l < 4; ++l) {
+              const double ws = w * s_lane[l];
+              const double wp_err = std::fma(w, s_lane[l], -ws);
+              const double we = w * e_lane[l] + wp_err;
+              if (!std::isfinite(s_lane[l]) || !std::isfinite(e_lane[l]) ||
+                  !std::isfinite(ws) || !std::isfinite(we)) {
+                ok = false;
+                break;
+              }
+              two_sum_finite_into(total, ws, err);
+              err += we;
+              if (!std::isfinite(total) || !std::isfinite(err)) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) [[likely]] {
+              const double r = total + err;
+              if (std::isfinite(r)) [[likely]] {
+                adj[j] = r;
+                continue;
+              }
+            }
+            // Cold replay of scaled w * d[n] seeded with existing adj[j] in
+            // original ascending row order. Handles cancelling adj[j], lane
+            // overflow, and small-w scaling of large d[n].
+            double sv = adj[j], er = 0.0;
+            for (int32_t q = lo; q < hi; ++q)
+              two_sum_finite_into(sv, w * d[row_idx[q]], er);
+            adj[j] = std::isfinite(sv) ? sv + er : sv;
+          }
+        } else {
+          scatter_add(
+              adj, G, N, [J](int64_t n) { return J[n]; }, g, ctx_scratch(ctx));
+        }
       } else {
         int64_t n = 0;
         while (n < N) {
@@ -2132,10 +2200,10 @@ void fused_glm_bwd(KernelCtx& ctx) {
     }
   };
   if (s.n_gathers >= 1)
-    gather_bwd(R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
+    gather_bwd(0, R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
                valid_bits & 2 ? sc.part1 : nullptr, z_data[0]);
   if (s.n_gathers >= 2)
-    gather_bwd(R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.L.J2, s.G2,
+    gather_bwd(1, R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.L.J2, s.G2,
                valid_bits & 4 ? sc.part2 : nullptr, z_data[1]);
 }
 

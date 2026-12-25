@@ -187,14 +187,14 @@ DESCRIPTION_PROVENANCE = "inst/js/stanc.js.src"
 # runtime, and what the CRAN package, whose runtime is built in, says instead.
 # Whitespace is compared after collapsing runs to one space.
 DESCRIPTION_REWRITES = [
-    ("Sampling starts at once on a bytecode virtual machine; a just-in-time "
+    ("Sampling starts at once on a direct IR walker; a just-in-time "
      "compiler turns the model into native machine code in the background, "
      "and chains switch to it mid-run with identical finite results.",
-     "Sampling starts at once on a bytecode virtual machine, and both it and "
+     "Sampling starts at once on a direct IR walker, and both it and "
      "a just-in-time compiler are compiled into the package. On ARM64 and "
      "x86-64 the compiler turns the model into native machine code in the "
      "background, and chains switch to it mid-run with identical finite "
-     "results; on other CPUs the virtual machine runs every model."),
+     "results; on other CPUs the IR walker runs every model."),
     ("The runtime library is downloaded on first use rather than bundled; see "
      "stanli_install().",
      "Nothing is downloaded unless the user asks; see stanli_runtime_info()."),

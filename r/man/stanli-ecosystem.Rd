@@ -96,12 +96,14 @@ unconstrained post-warmup draws. Write the model with \verb{target +=}
 statements: \code{~} drops normalizing constants, as in rstan, and the
 estimate is then wrong. It needs the fit's live model, so a fit restored
 with \code{readRDS()} must be sampled again from a new \code{\link[=stanli_model]{stanli_model()}}.
-With \code{cores > 1}, bridgesampling forks this R session with
-\code{parallel::mclapply()}. A forked process cannot use threads that the
-model runs (\code{threads_per_chain > 1}, \code{reduce_sum} or
-\code{parallel_blas = TRUE}). For such a model, and on Windows, stanli passes
-\code{cores = 1} to bridgesampling instead (with a warning on Unix) and
-evaluates the posterior draws ahead of time with \code{\link[=log_prob_batch]{log_prob_batch()}} on
-\code{cores} native threads. The estimate is the same as with \code{cores = 1},
-except that with \code{parallel_blas = TRUE} it can differ by rounding.
+\code{bridge_sampler} never forks this R session with \code{parallel::mclapply()},
+because a forked process cannot safely share the live native runtime,
+JIT code, or model thread pools. It always passes \code{cores = 1} to
+\code{bridgesampling::bridge_sampler()} across macOS, Linux, and Windows.
+With \code{cores > 1} and \code{method = "normal"}, stanli evaluates the
+posterior draws ahead of time with \code{\link[=log_prob_batch]{log_prob_batch()}} on \code{cores}
+native threads, falling back cleanly to scalar evaluation for proposal
+draws, \code{method = "warp3"}, or if bridgesampling changes its draw order.
+The estimate is the same as with \code{cores = 1}, except that with
+\code{parallel_blas = TRUE} it can differ by rounding.
 }

@@ -126,8 +126,16 @@ struct FusedGlmLayout {
 // Throws std::logic_error on a malformed layout.
 FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata);
 
-// The op's udata for the count families: what depends only on the integer
-// outcomes, worked out once when the op is built.
+// Pre-grouped row indices (CSR) for an unsorted gather term, built once when
+// the op is prepared so reverse-mode accumulation keeps compensated 4-lane
+// TwoSum accumulators in registers with zero random stores.
+struct FusedGlmGroupIndex {
+  std::vector<int32_t> offsets;  // length G + 1 when present, empty otherwise
+  std::vector<int32_t> rows;     // length N, ascending row index within each g
+};
+
+// The op's udata: metadata that depends only on constant outcomes and group
+// indices, worked out once when the op is built.
 struct FusedGlmOutcomeData {
   // sum(lgamma(y + 1)), added in Stan Math's order (row by row). Used
   // without propto.
@@ -139,11 +147,17 @@ struct FusedGlmOutcomeData {
   // same arguments and so the same values. Empty otherwise.
   std::vector<int> distinct;
   std::vector<int32_t> rank;
+  // Pre-grouped CSR row indices for unsorted gather terms (empty when unused).
+  FusedGlmGroupIndex groups[2];
 };
 
 // Builds FusedGlmOutcomeData for N outcomes y.
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N);
+
+// Builds CSR row indices for group vector J[0, N) with values in [0, G).
+FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,
+                                               int64_t G);
 
 // ---- options --------------------------------------------------------------
 struct FuseGlmOptions {

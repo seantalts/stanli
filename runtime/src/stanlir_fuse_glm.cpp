@@ -6,6 +6,7 @@
 #include <stanli/density_registry.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
 
@@ -48,6 +49,28 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
     }
   }
   return out;
+}
+
+FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,
+                                               int64_t G) {
+  FusedGlmGroupIndex gi;
+  if (J == nullptr || N <= 0 || G <= 0) return gi;
+  gi.offsets.assign(static_cast<size_t>(G) + 1, 0);
+  for (int64_t n = 0; n < N; ++n) {
+    const int g = J[n];
+    if (g < 0 || g >= G) return FusedGlmGroupIndex{};
+    ++gi.offsets[static_cast<size_t>(g) + 1];
+  }
+  for (int64_t g = 0; g < G; ++g)
+    gi.offsets[static_cast<size_t>(g) + 1] +=
+        gi.offsets[static_cast<size_t>(g)];
+  std::vector<int32_t> cursor = gi.offsets;
+  gi.rows.resize(static_cast<size_t>(N));
+  for (int64_t n = 0; n < N; ++n) {
+    const size_t g = static_cast<size_t>(J[n]);
+    gi.rows[static_cast<size_t>(cursor[g]++)] = static_cast<int32_t>(n);
+  }
+  return gi;
 }
 
 const char* glm_family_name(GlmFamily f) {
@@ -785,8 +808,18 @@ class IrGlmFuser {
     std::vector<Node> nodes;
     const int root = parse_vec(alpha, N, &nodes);
     const Node& rt = nodes[(size_t)root];
-    if (rt.kind != Node::Sum) return false;
     IrPeel Q;
+    if (rt.kind != Node::Sum) {
+      // Bare Gather(r, J): fuse with a constant 0.0 scalar base while keeping
+      // r (for example, mu + sigma * z) hoisted outside the fused kernel.
+      if (vterm(rt, N, &Q, 0) && !Q.Z[0].valid()) {
+        Q.base_const = 0.0;
+        Q.n_gathers = 1;
+        *P = std::move(Q);
+        return true;
+      }
+      return false;
+    }
     for (int s = 0; s < 2; ++s) {
       const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
       const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
@@ -826,6 +859,7 @@ class IrGlmFuser {
   // (base[n] + a) + terms, the same additions as before. brms writes this
   // base as rep_vector(0.0, N) + Intercept.
   void peel_scalar_add(int64_t N, IrPeel* P) const {
+    if (P->base.v == ir::kNone) return;
     const ValueId v = P->base;
     const OpId d = def(v);
     if (!d.valid() || len(v) != N || uses_[v.v] != 1) return;
@@ -1077,7 +1111,9 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   b.set_region(tmp);
   const ValueId base_val =
       P.base_const
-          ? b.constant_vec(std::vector<double>((size_t)N, *P.base_const))
+          ? (P.base.v == ir::kNone ? b.constant(*P.base_const)
+                                   : b.constant_vec(std::vector<double>(
+                                         (size_t)N, *P.base_const)))
           : P.base;
   std::vector<ValueId> ins{X, beta, base_val};
   if (present.size() <= 3) {
@@ -1174,10 +1210,23 @@ bool IrGlmFuser::fuse_one(OpId oi) {
       idata[flags_at] = flags;
     }
   }
-  std::shared_ptr<const void> udata;
+  std::shared_ptr<FusedGlmOutcomeData> outcome_data;
   if (family == GlmFamily::PoissonLog || family == GlmFamily::NegBinomial2Log)
-    udata = std::make_shared<FusedGlmOutcomeData>(
+    outcome_data = std::make_shared<FusedGlmOutcomeData>(
         fused_glm_outcome_data(family, layout.outcomes, N));
+  for (int k = 0; k < P.n_gathers && k < 2; ++k) {
+    const int sorted_bit = k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1;
+    const int64_t G = len(P.r[k]);
+    if ((flags & sorted_bit) != 0 || P.Z[k].v != ir::kNone ||
+        N <= kPlainSumMax * G || G <= 0 || G > kScatterLaneSlotsMax)
+      continue;
+    FusedGlmGroupIndex gi = build_fused_glm_group_index(P.J[k].data(), N, G);
+    if (!gi.offsets.empty()) {
+      if (!outcome_data) outcome_data = std::make_shared<FusedGlmOutcomeData>();
+      outcome_data->groups[k] = std::move(gi);
+    }
+  }
+  std::shared_ptr<const void> udata = outcome_data;
   std::vector<int64_t> in_len;
   for (ValueId v : ins) in_len.push_back(len(v));
   KernelSite fused;

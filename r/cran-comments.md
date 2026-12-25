@@ -42,9 +42,9 @@ macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
 
 ## Notes on the package
 
-* Source package size. The staged tarball is 2.73 MiB (2,858,864 bytes, 1,127
-  files, longest path 76 characters), including the 25-file native `veclift`
-  JIT library and bundled `inst/js/stanc.js` (2.77 MB).
+* Source package size. The staged tarball is ~2.68 MiB (~951 files,
+  longest path 75 characters), including the native `veclift` JIT library
+  and bundled `inst/js/stanc.js` (2.69 MB).
 * Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
   directly to CRAN's `RcppEigen` (`>= 0.3.4.0.0`) with 0 bundled Eigen
   headers (only Stan Math's single wrapper header
@@ -55,20 +55,20 @@ macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
   — faster than rstanarm 2.32.2 (721 s) on the same machine with the same
   flags. Peak compiler/linker RSS across the entire install was **1.87 GiB**
   (`1,956,156 kB`, below `2.0 GiB` and nearly half of rstanarm's `3.38 GiB`).
-  The staged package compiles 68 C++ (unity-bundled) and 4 C sources (72
+  The staged package compiles 72 C++ (unity-bundled) and 4 C sources (76
   total).
 * Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, staged C/C++ sources
   compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC.
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
-  ships, so `src/include/` holds the pinned Stan Math (608 files, down 35.7%
-  from 946), Stan (36 files), and RapidJSON (24 files) headers that its
+  ships, so `src/include/` holds the pinned Stan Math (435 files, trimmed from
+  946), Stan (36 files), and RapidJSON (24 files) headers that its
   sources include.
 * Licenses of bundled code. The package's own code is BSD 3-Clause, and
   `License: BSD_3_clause + file LICENSE` covers it. A `Copyright` field points
   to `inst/COPYRIGHTS`, which lists the copyright holders, licenses, and
   license texts in `inst/licenses/` for the bundled Stan Math, Stan,
   RapidJSON, SUNDIALS, FDLIBM, and walnutpie code.
-* `inst/js/stanc.js` (2.77 MB) is JavaScript that js_of_ocaml generated from
+* `inst/js/stanc.js` (2.69 MB) is JavaScript that js_of_ocaml generated from
   the OCaml source of stanc3, the Stan compiler, as StanHeaders' `stanc.js`
   is. `inst/js/stanc.js.src` records the stanc3 repository and revision, the
   OCaml, dune and js_of_ocaml versions, and the file's SHA-256. The README

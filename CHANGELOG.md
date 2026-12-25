@@ -2,25 +2,34 @@
 
 ## 0.45.0
 
-`0.45.0` delivers four waves of SIMD, tiling, and linear-algebra architecture
-work — lifting the 404-model benchmark to **3.69x median** (**4.51x geomean**,
-**1.57x floor**, every model faster than CmdStan) and slashing C++ compile times
-and peak RSS by retiring `<Eigen/*>` from hot matrix-solve, Cholesky, and
-product kernels — alongside a rebase onto upstream `stanc3`, R `stanc.js`
-compile-time caching, and self-contained shareable browser demo links.
+`0.45.0` completes the transition to a unified `StanLIR` + `veclift` JIT
+architecture, retires `stanc3`'s `Analysis_and_optimization` O1 optimizer
+(`-670 KB` embedded object, `-102 KB` raw / `-28 KB` gzipped `stanc.js`),
+cuts to **C ABI 10**, trims CRAN staged Stan Math headers from `522` to `435`,
+and delivers multiple waves of SIMD, tiling, loop-pass, and linear-algebra
+improvements — along with a rebase onto upstream `stanc3`, R `stanc.js`
+compile-time caching, hardened R `bridgesampling` integration, and
+self-contained shareable browser demo links.
 
 ### Performance
 
-- **Predicated Block SIMD, unified block-loop JIT, row-panel tiling & zero-heap kernels (#938, #939):**
+- **Predicated Block SIMD, unified block-loop JIT, row-panel tiling & zero-heap kernels (#938, #939, #943, #945, #946, #948):**
   - Unified `FOR_BLOCK` SIMD codegen with masked/predicated execution, single-source
-    Tier-1 block math formulas across scalar and block lanes, short-`K` streaming
-    log-sum-exp / GLM fusion, and zero-heap scratch paths across runtime kernels.
+    Tier-1 `veclift` block math formulas and `ok`-masks across scalar and block
+    lanes, short-`K` streaming log-sum-exp / GLM fusion, and zero-heap scratch paths
+    across runtime kernels.
   - Added general row-panel tiling, `MatProp` triangular/symmetric structure tracking,
-    and mid-size linear-algebra fast paths.
-- **Portable `veclift` BLAS-2/3 & hot-kernel Eigen retirement (#941, #942):**
+    `TargetCostModel`, `ParFor` `kForBlock`, SROA, ODE Jacobian caching, x86-64
+    function alignment, and `OwnedExecSlab` batch JIT installation per model (#952).
+  - Absorbed the final `stanc3` O1 loop-vectorization gaps directly into `StanLIR`
+    loop passes (`0/400` confirmed `>+5%` regressions vs O1 on quiet Linux x86-64,
+    median `-0.001%`, geomean `-0.169%`, #951).
+  - Split `veclift` BLAS JIT caches by family (`GebpKernels`, `GemvKernels`,
+    `SmallGemvKernels`) and skipped eager JIT init on empty/zero-alpha/tiny paths (#952).
+- **Portable `veclift` BLAS-2/3 & hot-kernel Eigen retirement (#941, #942, #950):**
   - Added register-tiled `veclift` `gemm`, `gemv`, `trmm`, `syrk`, `trsm`, `potrf`,
     and zero-heap portable `getrf`/`getrs`/`geqrf` with Accelerate/BLAS dispatch
-    gated on per-platform size thresholds.
+    gated on per-platform size thresholds, plus the `dense_blas` facade (#950).
   - Retired `<Eigen/*>` and `<stan/math/*>` from `runtime/kernels/matrix_solve_impl.hpp`
     and hot Cholesky/product paths, cutting AppleClang `-O3` compile time and peak RSS
     on `unity_matrix_solve*.cpp` by **7.6x–7.8x** (`6.8–7.3s` → `0.89–0.94s`) and
@@ -39,11 +48,36 @@ compile-time caching, and self-contained shareable browser demo links.
 - **Faster R `stanc.js` compilation (#931):**
   - Skipped the large JSON round-trip and added a bounded in-session MIR LRU cache in
     R's `stanc.js` bridge.
-- **Refreshed 404-model corpus benchmarks (#940, #942):**
-  - Updated `output/corpus-performance`, `output/corpus-performance-vectorized`,
-    `docs/benchmarks.md`, SVG charts, `README.md`, `python/README.md`, `TESTING.md`,
-    and `web/index.html` to **3.69x median** / **4.51x geomean** / **1.57x floor**
-    faster gradients than CmdStan (**36x median** / **33x geomean** total sampling).
+- **Refreshed 404-model corpus benchmarks (#940, #942, #943, #947, #948):**
+  - Wave 4 lifted the M3 Ultra 404-model suite to **3.90x median** faster gradients
+    than CmdStan (up from **3.69x** in #942 and **3.88x** in #947).
+  - Final `0.45.0` M3 Ultra 404-model refresh (run `17e08ea0a5ec2a4d`, after
+    retiring `stanc3` O1 and landing the Bernoulli GLM gather/AVX2 and
+    allocation-free `pure_nuts` optimizations): **3.87x median** / **4.70x
+    geomean** faster gradients than CmdStan (**41x median** / **34x geomean**
+    total sampling proxy; top gains include `examplemodels_radon_group`
+    **-28.4%**, `arma11` **-18.8%**, `ch09_m9_3` **-17.7%**, `brms_vonmises`
+    **-14.1%**, `brms_pois_re2` **-13.7%**, and `garch11` **-12.0%**).
+  - On Bob Carpenter's Discourse #42259 hierarchical varying-intercepts
+    logistic regression (8 chains, 10,000 draws, `DEBUG_SWITCHES=OFF`),
+    64-bit Stanli samples in **1.85 s** (**14,944 bulk ESS/s**, **0.03 s** cold
+    compile) on M3 Ultra (**2.32x** faster than CmdStan, **2.09x** NumPyro x64,
+    **2.03x** BlackJAX x64) and **2.65 s** (**10,394 bulk ESS/s**, **0.02 s**
+    cold compile) on Intel i9-13900K.
+
+### Breaking Changes
+
+- **C ABI 10 (#945, #952):**
+  - Cut ABI 9 (#945) and bumped to **ABI 10** (#952): removed `stanli_run_pathfinder`,
+    extended `stanli_pathfinder` with nullable summary metadata (`khat`, `selected_iter`,
+    `selected_elbo`, `elapsed_ms`), path callbacks, cooperative interruption, and
+    NaN-filled rejected `write_array` rows, and exposed `stanli_ebfmi` and
+    `stanli_format_summary` in `capi.h`.
+- **`stanc3` O1 optimizer retired (#951):**
+  - Removed `Analysis_and_optimization` from `compiler/`, `stanc_embed.o`,
+    `stanli-compile`, and `r/inst/js/stanc.js`. `--passes none` and `--passes o1`
+    remain accepted as compatibility aliases (both emit split MIR); individual
+    retired pass names now return an error.
 
 ### Features
 
@@ -57,10 +91,11 @@ compile-time caching, and self-contained shareable browser demo links.
     `stdlib_mir.inc`, refreshed `tests/stanc3_good/` (1,466 models) and signature
     manifests, and rebuilt the bundled `r/inst/js/stanc.js` with verified
     byte-identical native == JS parity.
+- **Browser JS worker timing (#950):** Added JS worker timing reporting.
 
 ### Fixes
 
-- **Numerical & platform parity (#940, #941, #942):**
+- **Numerical, compiler & platform parity (#940, #941, #942, #944, #946, #949, #950):**
   - Fixed no-JIT triangular-solve `0/0` parity (#940).
   - Normalized `trig_reduce` `(r_hi, r_lo)` via `quick_two_sum` and added the
     `two_prod_err` correction in `cos_estrin`, cutting worst `block_cos` error from
@@ -68,16 +103,32 @@ compile-time caching, and self-contained shareable browser demo links.
   - Restored bit-exact ARM64 `data matrix * vector` conformance with Eigen NEON FMA
     in `gemm_fwd_dynamic`, and added `sw_gp`'s ill-conditioned Cholesky benchmark gate
     matching `verify_refs.py` (#942).
+  - Updated `std_normal_lcdf` value ULP bound for `block_math::erfc_lane` (#944).
+  - Fixed `SComplex*` typed dims, `@vectorize` edge cases (#950), and
+    `stanc_embed/build.sh` positional CLI invocation in conformance CI (#949).
   - Added `neg_binomial_lcdf` and `neg_binomial_lccdf` to the high-precision `mpmath`
     conformance arbitrator (#929).
+- **Hardened R `bridgesampling` integration:**
+  - Removed fragile Unix `fork()` behavior in `bridge_sampler.stanli_fit()` in favor
+    of a safe, CRAN-reliable path across macOS, Linux, and Windows.
 
 ### Docs and Internal
 
-- **Adaptive light/dark architecture diagram (#932):** Replaced the ASCII diagram in
-  `README.md` and `docs/how-it-works.md` with adaptive light/dark SVG diagrams.
-- **CmdStan/rstan comparison & accuracy notes (#933):** Documented `propto` constant
-  differences and tail accuracy examples where Stanli is strictly closer to high-precision
-  truth than CmdStan/rstan.
+- **Architecture & runtime cleanup (#943, #945, #946, #947, #950, #951, #952):**
+  - Retired `MirInterp`/`VmFunc` in favor of 100% `veclift` JIT + direct IR walker
+    and OCaml MIR normalization (#943).
+  - Trimmed CRAN staged Stan Math headers from `522` to `435`, added JIT differential
+    fuzzing, split pass test suites, and enabled ASan `JIT=ON` and scratch poisoning
+    (#946, #947).
+  - Unified `UnaryOp` `Phi`/`InvPhi`, inlined table pullbacks, retired 88 stdlib stub
+    opcodes, and migrated `toolchain.py` / `update_stanc3.py` onto pure-Python
+    `tools/stanc_provenance.py` (#952).
+  - Removed ~3.2k lines of dead tooling (#950), obsolete `O0_FIXTURES` exclusions from
+    `tools/gen_fixtures.py`, and updated `r/DESCRIPTION`, `r/man/stanli-package.Rd`,
+    and `r/cran-comments.md` to reflect the direct IR walker, retired `stanc3` O1
+    bundle size, and current CRAN header/source counts.
+  - Added Human Review Surface tooling (#945), adaptive light/dark SVG architecture
+    diagrams (#932), and CmdStan/`rstan` comparison & accuracy notes (#933).
 
 ## 0.44.1
 
