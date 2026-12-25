@@ -1,6 +1,6 @@
 {
   "owner": "@seantalts",
-  "max_full_read_loc": 500,
+  "max_full_read_loc": 300,
   "categories": [
     {
       "id": "referees",
@@ -45,7 +45,8 @@
       "path": "tools/hp/contract.py",
       "category": "referees",
       "invariant": "Defines the authoritative numerical accuracy contract shared by replay tools.",
-      "check": "Gate limits and refusal rules match TESTING.md and AGENTS.md."
+      "check": "Gate limits and refusal rules match TESTING.md and AGENTS.md.",
+      "read_focus": "scale(), check(), worst(), summarize(), and nudge()/fd_gradient()/directional()."
     },
     {
       "path": "tools/verify_refs.py",
@@ -111,7 +112,8 @@
       "path": "AGENTS.md",
       "category": "release_and_governance",
       "invariant": "Repository-wide engineering rules, numerical contract, and review workflow.",
-      "check": "Stays general-purpose (no machine-specific policies) and matches actual repo tooling."
+      "check": "Stays general-purpose (no machine-specific policies) and matches actual repo tooling.",
+      "read_focus": "Sections 'How to work here', 'Project priorities', and 'Validation and CI'."
     },
     {
       "path": "TESTING.md",
@@ -124,7 +126,8 @@
       "path": "compiler/portable_ir/wire_spec.json",
       "category": "ir_spine",
       "invariant": "Canonical schema for portable MIR wire tags, fields, and code generation.",
-      "check": "Tag/field changes preserve version gating and regenerate all derived codec files."
+      "check": "Tag/field changes preserve version gating and regenerate all derived codec files.",
+      "read_focus": "version, envelope_max_payload_bytes, limits, tables, and schema.records/variants."
     },
     {
       "path": "compiler/portable_ir/SCHEMA.md",
@@ -175,13 +178,6 @@
       "read_focus": "STANLI_ABI_VERSION, opts/report structs, error-handling comments, and changed declarations."
     },
     {
-      "path": "r/src/stanli_capi.h",
-      "category": "api_and_boundaries",
-      "invariant": "Byte-identical vendored copy of runtime/include/stanli/capi.h for the R package.",
-      "check": "Matches runtime/include/stanli/capi.h exactly (tools/check_r_capi_copy.sh).",
-      "read_focus": "Diff only against runtime/include/stanli/capi.h; never edit independently."
-    },
-    {
       "path": "tools/exported_symbols.def",
       "category": "api_and_boundaries",
       "invariant": "Exact export list for the Windows DLL matching capi.h.",
@@ -198,13 +194,15 @@
       "path": "runtime/src/data.cpp",
       "category": "api_and_boundaries",
       "invariant": "Parses caller-supplied JSON data with depth, duplicate-key, and shape limits.",
-      "check": "Untrusted JSON cannot cause unbounded recursion, UB, or unchecked allocations."
+      "check": "Untrusted JSON cannot cause unbounded recursion, UB, or unchecked allocations.",
+      "read_focus": "JsonFilter/Frame handler (StartObject/Key/StartArray/record_element), read_json(), read_json_stream(), and parse_data_document()."
     },
     {
       "path": "runtime/src/portable_mir_reader.cpp",
       "category": "api_and_boundaries",
       "invariant": "Decodes untrusted portable MIR payloads within strict size and version limits.",
-      "check": "All reads are bounds-checked and malformed/oversized inputs fail with MirError."
+      "check": "All reads are bounds-checked and malformed/oversized inputs fail with MirError.",
+      "read_focus": "decode_payload(), Reader, Depth, finalize_fun_def(), and read_portable_program*()."
     },
     {
       "path": "runtime/src/mir_reader.cpp",
