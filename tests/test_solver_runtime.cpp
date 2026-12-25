@@ -237,6 +237,43 @@ model {
   target += q;
 })",
               "{}", {std::log(k)}, 2.0 * k + jac_lp, {2.0 * k + jac_g}, 1e-6);
+
+  // Effectful integer-returning _lp argument passed directly into ode_rk45
+  // must execute exactly once (not once in get_ints and again in get_active).
+  check_model("ode_effectful_int_lp_arg_once",
+              R"(
+functions {
+  int pick_rate_lp(real x) {
+    target += x;
+    return x > 0.0 ? 2 : 1;
+  }
+  vector rhs(real t, vector y, int m) {
+    return -m * y;
+  }
+}
+parameters { real x; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, pick_rate_lp(x));
+  target += ys[1][1];
+})",
+              "{}", {0.25}, 0.25 + std::exp(-2.0), {1.0}, 1e-6);
+  check_model("ode_effectful_int_array_lp_arg_once",
+              R"(
+functions {
+  array[] int pick_rates_lp(real x) {
+    target += 3.0 * x;
+    return x > 0.0 ? {1, 2} : {1, 1};
+  }
+  vector rhs(real t, vector y, array[] int ws) {
+    return -(ws[1] + ws[2]) * y;
+  }
+}
+parameters { real x; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, pick_rates_lp(x));
+  target += ys[1][1];
+})",
+              "{}", {0.25}, 0.75 + std::exp(-3.0), {3.0}, 1e-6);
 }
 
 // Runtime data-only solver tolerances and max_steps inside model rolled loops

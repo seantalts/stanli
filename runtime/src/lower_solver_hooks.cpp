@@ -95,6 +95,9 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
   // through an inlined function's formal and that the host cannot evaluate
   // still travels in theta.
   std::map<size_t, DataMap::Entry> constants;
+  // Reuse any RegionValue lowered by get_ints when falling back to get_active
+  // so effectful integer callback arguments (e.g. _lp functions) execute once.
+  std::map<size_t, ir::RegionValue> lowered_values;
   const auto is_data = [&](size_t i) {
     const mir::Expr& arg = e.args[i];
     if (arg.unsized.leaf == mir::UnsizedLeaf::Int) return true;
@@ -109,7 +112,14 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
       pack_callback_arguments<ir::RegionValue>(
           spec, e.args, begin, end, is_data,
           [&](size_t i, RhsArg& binding) {
-            ir::RegionValue value = c.value(e.args[i]);
+            auto cached = lowered_values.find(i);
+            ir::RegionValue value;
+            if (cached != lowered_values.end()) {
+              value = std::move(cached->second);
+              lowered_values.erase(cached);
+            } else {
+              value = c.value(e.args[i]);
+            }
             if (e.args[i].unsized.depth) binding.dims = value.view.dims;
             if (value.view.kind == ViewKind::Matrix) {
               binding.rows = value.view.rows;
@@ -153,8 +163,11 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
             return graph_order(value, matrix, nested_matrix);
           },
           [&](size_t i, RhsArg& binding) -> std::optional<std::vector<int>> {
-            const ir::RegionValue value = c.value(e.args[i]);
-            if (!value.known || !value.view.is_int) return std::nullopt;
+            ir::RegionValue value = c.value(e.args[i]);
+            if (!value.known || !value.view.is_int) {
+              lowered_values.emplace(i, std::move(value));
+              return std::nullopt;
+            }
             std::vector<int> ints(value.kv.begin(), value.kv.end());
             if (e.args[i].unsized.depth == 0) return ints;
             binding.dims = value.view.dims.empty()
