@@ -723,6 +723,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             m.in(m.op(y_def), 0) == cur_vec && I.users[cur_vec.v].size() == 1 &&
             flat_index_affine(m, I, m.op(y_def), 1, 1, pt, &prod_a) &&
             prod_a.iv == iv_p.v && prod_a.coef == 1 && prod_a.off == -lo;
+        bool prod_has_heavy = false;
         if (is_fresh_prod) {
           for (OpId boi : body_ops) {
             if (boi == y_def || boi == yield_op) continue;
@@ -732,9 +733,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
                 bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
                 bop.kind == OpKind::CheckIndex ||
-                (bop.flags & kMayThrow) != 0) {
+                (bop.flags & kMayThrow) != 0 || op_can_ever_throw(m, bop) ||
+                calls_checked_math(bop)) {
               is_fresh_prod = false;
               break;
+            }
+            if ((bop.kind == OpKind::Unary &&
+                 unary_is_heavy(static_cast<UnaryOp>(bop.sub))) ||
+                (bop.kind == OpKind::Binary &&
+                 binary_is_heavy(static_cast<BinaryOp>(bop.sub)))) {
+              prod_has_heavy = true;
             }
           }
         }
@@ -761,7 +769,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                   opc == OP_BINOMIAL_LPMF && val_def.valid() &&
                   m.op(val_def).kind == OpKind::Unary &&
                   static_cast<UnaryOp>(m.op(val_def).sub) == UnaryOp::InvLogit;
-              if (!is_glm && !feeds_binomial_inv_logit &&
+              // Do not defer heavy producers feeding a stdlib density: it
+              // inlines into separate check + eval loops, where
+              // fuse_producer_loops_impl refuses to duplicate heavy ops.
+              if (!is_glm && !feeds_binomial_inv_logit && !prod_has_heavy &&
                   (stdlib_density_n_int(opc) >= 0 ||
                    opc == OP_RUNTIME_INT_DENSITY) &&
                   I.op_region[pusers[0].first.v] == I.op_region[li.v]) {
@@ -799,7 +810,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 break;
               }
             }
-            if (all_same_for && cons_loop.valid()) keep_prod = true;
+            if (!prod_has_heavy && all_same_for && cons_loop.valid()) keep_prod = true;
           }
           if (keep_prod) continue;
         }
@@ -1533,7 +1544,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             Affine a;
             if (m.type(out0).elem == Elem::I32 && affine_of(m, I, out0, &a))
               break;  // index arithmetic
-            if (op_is_pinned(op) || len(m, out0) != 1 ||
+            const bool vectorizable_checked_unary =
+                op.kind == OpKind::Unary &&
+                (UnaryOp)op.sub == UnaryOp::InvLogit &&
+                (op.flags & kEffect) == 0;
+            if ((op_is_pinned(op) && !vectorizable_checked_unary) ||
+                len(m, out0) != 1 ||
                 (op.kind == OpKind::Binary &&
                  (BinaryOp)op.sub == BinaryOp::TripCount) ||
                 (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToI32)) {
@@ -1585,6 +1601,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             const ValueId w = add_value(
                 m, lane_type(m.type(out0).elem,
                              (uint8_t)(m.type(out0).flags & kStaticVar)));
+            if (op.flags & kMayThrow) throwers.push_back(0);
             emitted.push_back(
                 add_op(m, op.kind, op.sub, ins, {w}, op.aux, op.law, op.flags));
             vec[out0.v] = w;
@@ -2410,8 +2427,18 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             only_density = false;
             break;
           }
-        } else if (bop.kind == OpKind::Binary) {
-          if (bop.n_out != 1 || m.type(m.out(bop, 0)).elem != Elem::I32) {
+        } else if (bop.kind == OpKind::Binary || bop.kind == OpKind::Unary ||
+                   bop.kind == OpKind::Ternary || bop.kind == OpKind::Cmp ||
+                   bop.kind == OpKind::Select) {
+          const bool pure_elem =
+              bop.n_out == 1 &&
+              (bop.flags & (kEffect | kMayThrow | kKeepUnread)) == 0 &&
+              !op_can_ever_throw(m, bop) && !calls_checked_math(bop) &&
+              !(bop.kind == OpKind::Unary &&
+                unary_is_heavy(static_cast<UnaryOp>(bop.sub))) &&
+              !(bop.kind == OpKind::Binary &&
+                binary_is_heavy(static_cast<BinaryOp>(bop.sub)));
+          if (!pure_elem) {
             only_density = false;
             break;
           }
