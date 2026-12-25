@@ -5643,7 +5643,28 @@ Lowerer::Selection Lowerer::select(const Val& base,
           const int64_t count = diff > 0 ? diff : 0;
           const Val lo_v = expr(ix.args[0]);
           const Val hi_v = expr(ix.args[1]);
-          if (count == 0) break;
+          if (count == 0) {
+            if (!lo_v.scalar() || !hi_v.scalar())
+              refuse("internal: a range bound must be scalar");
+            const ValueId lo_id = materialize(lo_v);
+            const ValueId hi_id = materialize(hi_v);
+            // Guard against int32 wraparound making hi >= lo at runtime
+            // (e.g. i = INT_MIN + 1 in v[i : i - 3]).
+            b_.if_else(
+                b_.cmp(CmpOp::Ge, hi_id, lo_id),
+                [&] {
+                  const ValueId lo_c = b_.check_index(
+                      lo_id, ext[k],
+                      range_selector_label(site, false, false, assign));
+                  (void)b_.check_index(
+                      hi_id, ext[k],
+                      range_selector_label(
+                          site, false, site != SelectorSite::Array, assign));
+                  return std::vector<ValueId>{lo_c};
+                },
+                [&] { return std::vector<ValueId>{lo_id}; });
+            break;
+          }
           if (lo_v.known || hi_v.known || !lo_v.scalar() || !hi_v.scalar())
             refuse("internal: a range with one known bound");
           ValueId checked_lo = lo_v.v;

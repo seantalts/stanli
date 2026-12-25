@@ -1495,6 +1495,54 @@ void test_u3_int_prod_and_empty_slices() {
                   {1, 2, 3, 4});
   check_u3_throws("u3_affine_oob_high", bad_affine_src, R"({"i": 4})",
                   {1, 2, 3, 4});
+  // int32 wraparound in symbolically empty affine slice must still throw
+  // (i = INT_MIN + 1 => i - 3 wraps to INT_MAX - 1 >= i).
+  const std::string wrap_affine_assign_src = R"(
+    data { int i; }
+    parameters { vector[2] theta; }
+    model {
+      vector[2] v = theta;
+      v[i : i - 3] = rep_vector(0, 0);
+      target += sum(v);
+    }
+  )";
+  check_u3_throws("u3_affine_wrap_assign", wrap_affine_assign_src,
+                  R"({"i": -2147483647})", {1.0, 2.0});
+  const std::string wrap_affine_m1_src = R"(
+    data { int i; }
+    parameters { vector[2] theta; }
+    model {
+      vector[2] v = theta;
+      v[i : i - 1] = rep_vector(0, 0);
+      target += sum(v);
+    }
+  )";
+  check_u3_throws("u3_affine_wrap_m1_assign", wrap_affine_m1_src,
+                  R"({"i": -2147483648})", {1.0, 2.0});
+  // Non-wrapped i = 0 on the same v[i : i - 3] stays empty and succeeds.
+  check_u3_eval("u3_affine_nowrap_empty", wrap_affine_assign_src, R"({"i": 0})",
+                {1.0, 2.0}, [](const Eval& e) {
+                  expect_true("u3_affine_nowrap_empty lp",
+                              std::fabs(e.lp - 3.0) <= 1e-12);
+                });
+  // Also test wraparound with a truly runtime (parameter-selected) i so
+  // constant-folding cannot bypass the runtime hi >= lo guard.
+  const std::string wrap_rt_src = R"(
+    parameters { vector[2] theta; real flag; }
+    model {
+      int i = (flag > 0) ? -2147483647 : 0;
+      vector[2] v = theta;
+      v[i : i - 3] = rep_vector(0, 0);
+      target += sum(v);
+    }
+  )";
+  check_u3_throws("u3_affine_wrap_rt_throw", wrap_rt_src, "{}",
+                  {1.0, 2.0, 1.0});
+  check_u3_eval("u3_affine_wrap_rt_ok", wrap_rt_src, "{}", {1.0, 2.0, -1.0},
+                [](const Eval& e) {
+                  expect_true("u3_affine_wrap_rt_ok lp",
+                              std::fabs(e.lp - 3.0) <= 1e-12);
+                });
 }
 
 void test_u3_true_runtime_paths() {
