@@ -979,11 +979,57 @@ void test_exec_slab() {
     CHECK(slab.entry_as<RetI64>(i)() == want);
   }
 
-  // Move semantics.
+  // Single-function batch (n == 1) and move-assignment.
+  veclift::OwnedExecSlab single;
+  CHECK(single.install(&codes[1], 1, &err));
+  CHECK(single.valid() && single.count() == 1 && single.offset(0) == 0);
+  CHECK(single.entry_as<RetI64>(0)() == 210);
+
+  // Move semantics (move construction and move assignment).
   veclift::OwnedExecSlab moved(std::move(slab));
   CHECK(!slab.valid() && slab.count() == 0);
   CHECK(moved.valid() && moved.count() == 4);
   CHECK(moved.entry_as<RetI64>(2)() == 328);
+
+  single = std::move(moved);
+  CHECK(!moved.valid() && moved.count() == 0);
+  CHECK(single.valid() && single.count() == 4);
+  CHECK(single.entry_as<RetI64>(2)() == 328);
+  moved = std::move(single);
+  CHECK(!single.valid() && moved.valid());
+
+  // Failed re-install leaves the slab cleanly reset.
+  {
+    veclift::OwnedExecSlab temp;
+    CHECK(temp.install(&codes[0], 1, &err));
+    CHECK(temp.valid());
+    CHECK(!temp.install(&bad_align, 1, &err));
+    CHECK(!temp.valid() && temp.count() == 0);
+    temp.reset();  // idempotent
+  }
+
+  // Multi-page slab spanning at least two OS pages.
+#if defined(__APPLE__) || defined(__linux__)
+  {
+    const long ps_mp = ::sysconf(_SC_PAGESIZE);
+    const size_t page_mp = ps_mp > 0 ? static_cast<size_t>(ps_mp) : 16384;
+    std::vector<veclift::Code> mp_codes(2);
+    for (int i = 0; i < 2; ++i) {
+      mp_codes[i] = codes[i];
+      // Trailing bytes after ret keep entry 0 valid while forcing entry 1
+      // past the first OS page boundary.
+      mp_codes[i].bytes.resize(page_mp + 64, 0x00);
+    }
+    veclift::OwnedExecSlab mp_slab;
+    CHECK(mp_slab.install(mp_codes, &err));
+    CHECK(mp_slab.valid() && mp_slab.count() == 2);
+    CHECK(mp_slab.get().len >= 2 * page_mp);
+    CHECK(mp_slab.offset(1) >= page_mp + 64);
+    CHECK((mp_slab.offset(1) % 64) == 0);
+    CHECK(mp_slab.entry_as<RetI64>(0)() == 101);
+    CHECK(mp_slab.entry_as<RetI64>(1)() == 210);
+  }
+#endif
 
 #if defined(__APPLE__) || defined(__linux__)
   // Fork safety: child sees stale epoch on parent's slab and installs its own.

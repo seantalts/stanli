@@ -296,10 +296,6 @@ Code::~Code() {
                  (unsigned long long)c->n[1], (unsigned long long)c->n[2],
                  (unsigned long long)c->n[3]);
 #endif
-  for (auto& e : installs) {
-    for (auto& f : e->fn) mj::release(f);
-    mj::release(e->jac);
-  }
 }
 
 const ExecMem* Code::current() const noexcept {
@@ -313,26 +309,46 @@ const ExecMem* Code::current() const noexcept {
   try {
     auto fresh = std::make_unique<ExecMem>();
     std::string err;
+    int first = -1;
+    int last = -1;
+    size_t count = 0;
     for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
       if (!has[k]) continue;
-      if (!mj::install(fn[k], fresh->fn[k], &err)) {
-        for (auto& f : fresh->fn) mj::release(f);
-        return nullptr;
+      if (first < 0) first = k;
+      last = k;
+      ++count;
+    }
+    if (count > 0) {
+      // Pack all present entries into a single W^X slab (one OS mapping,
+      // mprotect / RtlAddFunctionTable, and icache flush). Avoid copying
+      // Code buffers when the present entries occupy a contiguous range.
+      if (last - first + 1 == static_cast<int>(count)) {
+        if (!fresh->slab.install(&fn[first], count, &err)) return nullptr;
+      } else {
+        std::vector<mj::Code> batch;
+        batch.reserve(count);
+        for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
+          if (has[k]) batch.push_back(fn[k]);
+        if (!fresh->slab.install(batch, &err)) return nullptr;
       }
-      fresh->epoch = fresh->fn[k].epoch;
+      fresh->epoch = fresh->slab.get().epoch;
+      size_t idx = 0;
+      for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
+        if (!has[k]) continue;
+        fresh->fn[k] = fresh->slab.entry(idx++);
 #ifndef STANLI_NO_STDIO
-      // Where the code of STANLI_CPP_JIT_DUMP_CODE runs (for perf samples).
-      if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
-        std::fprintf(stderr, "cpp_jit entry %d at %p, %zu bytes\n", k,
-                     fresh->fn[k].mem, fn[k].bytes.size());
+        // Where the code of STANLI_CPP_JIT_DUMP_CODE runs (for perf samples).
+        if (debug_env("STANLI_CPP_JIT_DUMP_CODE"))
+          std::fprintf(stderr, "cpp_jit entry %d at %p, %zu bytes\n", k,
+                       fresh->fn[k], fn[k].bytes.size());
 #endif
+      }
     }
     // Without a Jacobian entry the runner computes Jacobians itself.
     mj::Code jc;
-    if (jac && fresh->fn[0].mem && fresh->fn[1].mem &&
-        build_jacobian(*jac, target, fresh->fn[0].mem, fresh->fn[1].mem, jc,
-                       &err))
-      mj::install(jc, fresh->jac, &err);
+    if (jac && fresh->fn[0] && fresh->fn[1] &&
+        build_jacobian(*jac, target, fresh->fn[0], fresh->fn[1], jc, &err))
+      fresh->jac.install(jc, &err);
     installs.push_back(std::move(fresh));
     exec.store(installs.back().get(), std::memory_order_release);
     return installs.back().get();
@@ -521,13 +537,13 @@ Compiled compile(const Module& m,
 
 EntryFn entry_fn(const Code& code, const ExecMem& e, int entry) noexcept {
   if (entry < 0 || entry >= STANLI_JIT_FUNCTION_ENTRY_COUNT ||
-      !code.has[entry] || !e.fn[entry].mem)
+      !code.has[entry] || !e.fn[entry])
     return nullptr;
-  return mj::entry_as<EntryFn>(e.fn[entry]);
+  return reinterpret_cast<EntryFn>(e.fn[entry]);
 }
 
 JacobianFn jacobian_fn(const ExecMem& e) noexcept {
-  return e.jac.mem ? mj::entry_as<JacobianFn>(e.jac) : nullptr;
+  return e.jac.valid() ? e.jac.entry_as<JacobianFn>() : nullptr;
 }
 
 EntryFn entry_fn(const Code& code, int entry) noexcept {
