@@ -187,6 +187,16 @@ class DepfileTest(unittest.TestCase):
         self.assertEqual(cran.parse_depfile("a.o: a.c b.h\nb.h:\n"),
                          ["a.c", "b.h"])
 
+    def test_apple_clang_sdk_settings_metadata_filter(self):
+        self.assertTrue(cran.is_sdk_metadata(pathlib.Path(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/"
+            "MacOSX.platform/Developer/SDKs/MacOSX.sdk/SDKSettings.json")))
+        self.assertFalse(cran.is_sdk_metadata(
+            pathlib.Path("/repo/runtime/include/SDKSettings.json")))
+        self.assertFalse(cran.is_sdk_metadata(pathlib.Path(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/"
+            "MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/math.h")))
+
 
 class StagedPathTest(unittest.TestCase):
     def test_mapping(self):
