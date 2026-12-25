@@ -223,8 +223,12 @@ inline int fixed_dense_solve_2(SUNLinearSolver S, SUNMatrix A, N_Vector x,
 
 }  // namespace solver_detail
 
-// Replace SUNLinSol_Dense setup/solve with fixed-size bit-identical routines
-// for 1x1 and 2x2 dense systems (avoiding generic GETRF/GETRS loop overhead).
+// Replace SUNLinSol_Dense setup/solve with fixed-size IEEE-754 routines for
+// 1x1 and 2x2 dense systems (avoiding generic GETRF/GETRS loop overhead).
+// 1x1 is bit-identical everywhere; 2x2 uses the exact same pivot rule and
+// operation order under -ffp-contract=off (bit-identical where sundials has no
+// FMA contraction, and within a few ULPs on targets where sundials_dense.c is
+// compiled with implicit FP contraction).
 inline void use_fixed_dense_linsol(SUNLinearSolver ls, sunindextype n) {
   if (!ls || !ls->ops || SUNLinSolGetID(ls) != SUNLINEARSOLVER_DENSE) return;
   if (n == 1) {
