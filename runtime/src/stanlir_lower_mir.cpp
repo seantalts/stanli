@@ -6492,6 +6492,10 @@ Val Lowerer::rng(const mir::Expr& e) {
     if (args.size() != spec->arity)
       refuse(e.name + ": expected " + std::to_string(spec->arity) +
              " arguments");
+    // Pinned upstream stanc3 only exposes vector intercepts for
+    // bernoulli_logit_glm_rng from Stan source (and omits
+    // multi_normal_prec_rng / matrix_normal_prec_rng); the runtime and MIR
+    // lowerer support these signatures directly once exposed.
     if (spec->family == LibraryRng::BernoulliLogitGlm &&
         e.args[1].unsized.depth == 0 &&
         (e.args[1].unsized.leaf == mir::UnsizedLeaf::Real ||

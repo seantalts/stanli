@@ -725,7 +725,8 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
       // Stan Math's VectorBuilder<true, int, double>::type collapses to int
       // instead of std::vector<int>, so expand the scalar intercept to a
       // length-M vector before calling upstream (and check finiteness even
-      // when M == 0).
+      // when M == 0). Pinned upstream stanc3 currently exposes only the
+      // vector-intercept signature from Stan source.
       const Eigen::VectorXd alpha_vec =
           Eigen::VectorXd::Constant(x.rows(), alpha);
       const std::vector<int> draw =
