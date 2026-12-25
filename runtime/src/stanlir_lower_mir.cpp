@@ -6516,6 +6516,27 @@ Val Lowerer::rng(const mir::Expr& e) {
                            (args[1].leaf == ViewKind::Vector ||
                             args[1].leaf == ViewKind::RowVector) &&
                            !args[1].dims.empty() && args[1].dims[0] > 0;
+    if (spec->family == LibraryRng::MultiNormalPrec && args.size() == 2 &&
+        args[0].kind == ViewKind::Array && args[0].array_depth() == 1 &&
+        (args[0].leaf == ViewKind::Vector ||
+         args[0].leaf == ViewKind::RowVector) &&
+        args[0].len == 0 && args[1].kind == ViewKind::Matrix) {
+      if (args[1].rows <= 0)
+        deferred_error(MessageError::Domain,
+                       "multi_normal_prec_rng: Precision matrix rows is " +
+                           std::to_string(args[1].rows) +
+                           ", but must be positive!");
+      else
+        deferred_error(MessageError::Domain,
+                       "multi_normal_prec_rng: number of location parameter "
+                       "vectors is 0, but must be positive!");
+      Val empty = args[0];
+      empty.leaf = ViewKind::Vector;
+      empty.known = true;
+      empty.kv.clear();
+      empty.v = ValueId{};
+      return empty;
+    }
     const bool prec_locations =
         spec->family == LibraryRng::MultiNormalPrec && !args.empty() &&
         args[0].kind == ViewKind::Array && args[0].array_depth() == 1 &&

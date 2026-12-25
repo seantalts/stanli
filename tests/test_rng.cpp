@@ -1277,6 +1277,44 @@ static void test_prec_mvn_and_matrix_normal_rng() {
     require(same(out, want_flat) && same_stream(got_rng, ref_rng),
             "MIR multi_normal_prec_rng(array[] vector, matrix) parity");
   }
+  // Empty array[0] vector[2] must defer its domain error to execution,
+  // preserving control dependence under a runtime guard.
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "mvn_prec_empty_guard";
+    f.arg_names = {"take", "mu", "S"};
+    f.arg_views = {{0, L::Real}, {1, L::Vector}, {0, L::Matrix}};
+    f.results = {{1, L::Vector}};
+    mir::Stmt if_s;
+    if_s.kind = mir::Stmt::IfElse;
+    if_s.cond = make_var("take", f.arg_views[0]);
+    if_s.body.push_back(make_ret(make_call(
+        "multi_normal_prec_rng",
+        {make_var("mu", f.arg_views[1]), make_var("S", f.arg_views[2])},
+        f.results[0])));
+    if_s.body.push_back(make_ret(make_var("mu", f.arg_views[1])));
+    f.body = {std::move(if_s)};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_real(), cb_vec_array(0, 2), cb_mat(2, 2)}, false, true);
+    require(
+        lr.ok,
+        "MIR multi_normal_prec_rng empty array guard must compile: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in{0.0};
+    in.insert(in.end(), S.data(), S.data() + S.size());
+    WaRng skip_rng(5012), untouched_rng(5012);
+    run.forward_values(in.data(), nullptr, &skip_rng);
+    require(same_stream(skip_rng, untouched_rng),
+            "untaken multi_normal_prec_rng empty array must not throw or "
+            "advance RNG");
+    in[0] = 1.0;
+    expect_rng_reject(
+        "executed multi_normal_prec_rng empty array",
+        "number of location parameter vectors is 0",
+        [&](WaRng& rng) { run.forward_values(in.data(), nullptr, &rng); });
+  }
 
   // matrix_normal_prec_rng (2 x 3).
   Eigen::MatrixXd Mu(2, 3);
