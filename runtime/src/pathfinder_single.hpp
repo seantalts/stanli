@@ -494,6 +494,8 @@ inline int run_pathfinder_single(
                  "successfully");
     return stan::services::error_codes::SOFTWARE;
   }
+  if (save_iterations && hooks.on_iter && ret != -1)
+    hooks.on_iter((int)lbfgs.iter_num() + 1, prev_params);
   if (hooks.on_selection)
     hooks.on_selection((int)best_iteration, elbo_best.elbo);
   if (refresh > 0) {

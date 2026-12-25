@@ -941,6 +941,49 @@ void expect_pathfinder() {
                     summary_v[STANLI_PATHFINDER_SELECTED_ELBO] ==
                         summary[STANLI_PATHFINDER_SELECTED_ELBO]);
 
+    double summary_np[STANLI_N_PATHFINDER_SUMMARY]{};
+    const int rc_np = abi9_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_np,
+        nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+    expect_true("pathfinder without path cb matches selected_iter/elbo",
+                rc_np == 0 &&
+                    summary_np[STANLI_PATHFINDER_SELECTED_ITER] == selected &&
+                    summary_np[STANLI_PATHFINDER_SELECTED_ELBO] ==
+                        summary[STANLI_PATHFINDER_SELECTED_ELBO]);
+
+    if (stanli_has_embedded_stanc()) {
+      char* mir1 = abi9_stan_to_mir_with_opts(
+          "parameters { real x; } model { x ~ normal(0, 1); }", nullptr, 0, err,
+          sizeof err);
+      expect_true("pathfinder 1d compile", mir1 != nullptr);
+      if (mir1 != nullptr) {
+        stanli_model* m1 =
+            stanli_model_new_with_opts(mir1, "{}", nullptr, err, sizeof err);
+        stanli_string_free(mir1);
+        expect_true("pathfinder 1d model", m1 != nullptr);
+        if (m1 != nullptr) {
+          std::vector<double> vals1(30);
+          double s_with[STANLI_N_PATHFINDER_SUMMARY]{};
+          double s_without[STANLI_N_PATHFINDER_SUMMARY]{};
+          std::vector<std::pair<int32_t, double>> p1;
+          const int r1 = abi9_run_pathfinder_values_with_poll(
+              m1, 1, 1, 30, vals1.data(), nullptr, nullptr, s_with, on_iter,
+              &p1, nullptr, nullptr, nullptr, err, sizeof err);
+          const int r2 = abi9_run_pathfinder_values_with_poll(
+              m1, 1, 1, 30, vals1.data(), nullptr, nullptr, s_without, nullptr,
+              nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+          const double sel1 = s_with[STANLI_PATHFINDER_SELECTED_ITER];
+          expect_true("pathfinder 1d selected_iter invariant with/without path",
+                      r1 == 0 && r2 == 0 &&
+                          sel1 == s_without[STANLI_PATHFINDER_SELECTED_ITER] &&
+                          sel1 >= 0 && sel1 < (double)p1.size() &&
+                          s_with[STANLI_PATHFINDER_SELECTED_ELBO] ==
+                              s_without[STANLI_PATHFINDER_SELECTED_ELBO]);
+          stanli_model_free(m1);
+        }
+      }
+    }
+
     int poll_calls = 0;
     const auto stop_now = [](void* user) -> int {
       ++(*static_cast<int*>(user));

@@ -126,10 +126,7 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   }
   out.khat = pareto_khat(std::move(ratios));
   out.selected_elbo = best_elbo;
-  out.selected_iter =
-      path_count > 0 && best_iter >= 0
-          ? std::min((int32_t)best_iter, (int32_t)(path_count - 1))
-          : (int32_t)best_iter;
+  out.selected_iter = (int32_t)best_iter;
   out.values = std::move(rows.values());
   return out;
 }
