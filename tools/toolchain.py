@@ -5,7 +5,12 @@ import pathlib
 import subprocess
 import sys
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
+_TOOLS_DIR = pathlib.Path(__file__).resolve().parent
+if str(_TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_DIR))
+import stanc_provenance  # noqa: E402
+
+REPO = _TOOLS_DIR.parent
 PINS_FILE = REPO / "deps" / "pins.env"
 # CmdStan's compiler, built from STANC3_UPSTREAM_SHA rather than stanli's fork.
 PINNED_STANC = REPO / "deps" / "stanc3" / "stanc-pinned"
@@ -26,16 +31,12 @@ LABELS = {
 def embed_dir(root=REPO, *, strict=False):
     """Directory holding the embedded-stanc artifacts for `root`."""
     root = pathlib.Path(root)
-    script = "source tools/stanc_embed/provenance.sh && stanc_embed_dir"
     try:
-        out = subprocess.check_output(
-            ["bash", "-c", script], cwd=root, text=True,
-            stderr=None if strict else subprocess.DEVNULL)
-    except (OSError, subprocess.CalledProcessError):
+        return stanc_provenance.stanc_embed_dir(root)
+    except OSError:
         if strict:
             raise
         return root / "deps" / "stanc3" / "embed" / "unavailable"
-    return pathlib.Path(out.strip())
 
 
 def resolve_stanli_compile(root=REPO, *, explicit=None, hints=(),

@@ -22,19 +22,18 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import contextlib
-import dataclasses
 import os
 import pathlib
-import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
+import stanc_provenance  # noqa: E402
 import toolchain  # noqa: E402
+
+
+import dataclasses
 
 
 class PipelineError(RuntimeError):
@@ -96,22 +95,6 @@ def _detect_jobs(repo: pathlib.Path, explicit: int | None) -> int:
     return max(1, os.cpu_count() or 4)
 
 
-def _provenance_output(repo: pathlib.Path, expr: str) -> str:
-    proc = _bash_script(
-        repo, f"source tools/stanc_embed/provenance.sh && {expr}")
-    if proc.returncode != 0:
-        raise PipelineError(
-            f"provenance helper `{expr}` failed:\n{proc.stderr.strip()}")
-    return proc.stdout
-
-
-def _opam_shell(switch: str, worktree: pathlib.Path, command: str) -> str:
-    return (
-        f"eval \"$(opam env --switch={shlex.quote(switch)})\" && "
-        f"cd {shlex.quote(str(worktree))} && {command}"
-    )
-
-
 def _verify_stanc3_head(stanc3_src: pathlib.Path, expected_sha: str) -> None:
     if not stanc3_src.is_dir():
         raise PipelineError(
@@ -127,27 +110,17 @@ def _verify_stanc3_head(stanc3_src: pathlib.Path, expected_sha: str) -> None:
             f"git -C {stanc3_src} checkout --detach {expected_sha}")
 
 
-@contextlib.contextmanager
 def _subst_worktree(repo: pathlib.Path, stanc3_src: pathlib.Path,
                     stanc3_sha: str, opam_switch: str):
     """Detached git worktree of stanc3_src with `dune subst` applied."""
-    tmp_root = pathlib.Path(
-        tempfile.mkdtemp(prefix="stanli-update-stanc3-"))
-    worktree = tmp_root / "source"
-    try:
-        _must(["git", "-C", str(stanc3_src), "worktree", "add", "-q",
-               "--detach", str(worktree), stanc3_sha],
-              cwd=repo, label="git worktree add")
-        _must(["bash", "-euo", "pipefail", "-c",
-               _opam_shell(opam_switch, worktree, "dune subst")],
-              cwd=repo, label="dune subst")
-        yield worktree
-    finally:
-        _run(["git", "-C", str(stanc3_src), "worktree", "remove", "--force",
-              str(worktree)], cwd=repo, capture=True)
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        _run(["git", "-C", str(stanc3_src), "worktree", "prune"],
-             cwd=repo, capture=True)
+    return stanc_provenance.subst_worktree(
+        repo,
+        stanc3_src,
+        stanc3_sha,
+        opam_switch,
+        prefix="stanli-update-stanc3-",
+        runner=_run,
+    )
 
 
 def _is_windows() -> bool:
@@ -172,7 +145,7 @@ def run_pipeline(cfg: Config) -> int:
                str(worktree)],
               cwd=cfg.repo, label="install native overlay")
         _must(["bash", "-euo", "pipefail", "-c",
-               _opam_shell(
+               stanc_provenance.opam_shell_command(
                    opam_switch, worktree,
                    f"dune runtest -j {jobs} --profile release {targets}")],
               cwd=cfg.repo,
@@ -185,17 +158,11 @@ def run_pipeline(cfg: Config) -> int:
             _run_native_tests(worktree, "src/stanc_embed test/integration/bad")
 
         _step(3, "Check embedded stanc3 artifacts")
-        embed_dir = pathlib.Path(
-            _provenance_output(cfg.repo, "stanc_embed_dir").strip())
+        embed_dir = stanc_provenance.stanc_embed_dir(cfg.repo)
         for artifact in ("stanc_embed.o", "stanli-compile"):
             path = embed_dir / artifact
-            proc = _bash_script(
-                cfg.repo,
-                "source tools/stanc_embed/provenance.sh && "
-                f"stanc_embed_artifact_matches {shlex.quote(str(path))} "
-                f"{shlex.quote(stanc3_sha)} {shlex.quote(opam_switch)}",
-                capture=True)
-            if proc.returncode != 0:
+            if not stanc_provenance.stanc_embed_artifact_matches(
+                    cfg.repo, path, stanc3_sha, opam_switch):
                 raise PipelineError(
                     f"{path} is missing or stale; run "
                     f"tools/stanc_embed/build.sh {cfg.stanc3_src} "
@@ -214,8 +181,7 @@ def run_pipeline(cfg: Config) -> int:
         _must(["bash", "tools/stanc_embed/build.sh",
                str(cfg.stanc3_src), opam_switch],
               cwd=cfg.repo, label="tools/stanc_embed/build.sh")
-        embed_dir = pathlib.Path(
-            _provenance_output(cfg.repo, "stanc_embed_dir").strip())
+        embed_dir = stanc_provenance.stanc_embed_dir(cfg.repo)
 
     stanli_compile = _find_exe(embed_dir, "stanli-compile")
     if stanli_compile is None:

@@ -67,14 +67,9 @@ class UpdateStanc3Test(unittest.TestCase):
                 raise AssertionError("write mode should not create a separate worktree")
                 yield  # pragma: no cover
 
-            def fake_provenance(repo, expr):
-                if expr == "stanc_embed_dir":
-                    return str(embed_dir) + "\n"
-                raise AssertionError(f"unexpected provenance expr: {expr}")
-
             with mock.patch.object(u, "_run", side_effect=fake_run), \
                     mock.patch.object(u, "_subst_worktree", side_effect=forbid_worktree), \
-                    mock.patch.object(u, "_provenance_output", side_effect=fake_provenance), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_dir", return_value=embed_dir), \
                     mock.patch.object(u, "_is_windows", return_value=False), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = u.run_pipeline(cfg)
@@ -131,8 +126,7 @@ class UpdateStanc3Test(unittest.TestCase):
 
             with mock.patch.object(u, "_run", side_effect=fake_run), \
                     mock.patch.object(u, "_subst_worktree", side_effect=fake_worktree), \
-                    mock.patch.object(u, "_provenance_output",
-                                      lambda repo, expr: str(embed_dir) + "\n"), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_dir", return_value=embed_dir), \
                     mock.patch.object(u, "_is_windows", return_value=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 rc = u.run_pipeline(cfg)
@@ -172,8 +166,8 @@ class UpdateStanc3Test(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(u, "_run", side_effect=fake_run), \
                     mock.patch.object(u, "_subst_worktree", side_effect=fake_worktree), \
-                    mock.patch.object(u, "_provenance_output",
-                                      lambda repo, expr: str(embed_dir) + "\n"), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_dir", return_value=embed_dir), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_artifact_matches", return_value=True), \
                     contextlib.redirect_stdout(out):
                 rc = u.run_pipeline(cfg)
 
@@ -223,8 +217,8 @@ class UpdateStanc3Test(unittest.TestCase):
 
             with mock.patch.object(u, "_run", side_effect=fake_run), \
                     mock.patch.object(u, "_subst_worktree", side_effect=fake_worktree), \
-                    mock.patch.object(u, "_provenance_output",
-                                      lambda repo, expr: str(embed_dir) + "\n"), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_dir", return_value=embed_dir), \
+                    mock.patch.object(u.stanc_provenance, "stanc_embed_artifact_matches", return_value=True), \
                     contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(u.PipelineError) as ctx:
                     u.run_pipeline(cfg)
