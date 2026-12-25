@@ -9,7 +9,7 @@ import ctypes
 
 # Constants: #define values and enum members.
 # runtime/include/stanli/capi.h
-STANLI_ABI_VERSION = 9
+STANLI_ABI_VERSION = 10
 STANLI_THREADS_PER_CHAIN_AUTO = 0
 STANLI_N_SAMPLER_COLS = 7
 STANLI_PATHFINDER_KHAT = 0
@@ -648,6 +648,14 @@ PROTOTYPES = {
         ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64, ctypes.POINTER(ctypes.c_double),
     ]),
+    "stanli_ebfmi": (ctypes.c_int, [
+        ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_double),
+    ]),
+    "stanli_format_summary": (ctypes.c_int64, [
+        ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t,
+    ]),
     "stanli_diagnose_report": (ctypes.c_int64, [
         ctypes.POINTER(ctypes.c_double), ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64, ctypes.POINTER(ctypes.c_char_p),
@@ -690,13 +698,6 @@ PROTOTYPES = {
     "stanli_walnuts_opts_init": (None, [ctypes.POINTER(stanli_walnuts_opts)]),
     "stanli_sample_walnuts": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
-        ctypes.c_char_p, ctypes.c_size_t,
-    ]),
-    "stanli_run_pathfinder": (ctypes.c_int, [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
         ctypes.c_char_p, ctypes.c_size_t,
@@ -759,8 +760,8 @@ PROTOTYPES = {
         ctypes.c_void_p, ctypes.POINTER(stanli_pathfinder_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(stanli_run_callbacks),
-        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_variational_opts_init": (None, [
         ctypes.POINTER(stanli_variational_opts),

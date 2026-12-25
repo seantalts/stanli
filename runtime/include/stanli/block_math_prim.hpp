@@ -570,37 +570,69 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_scalar(double x) noexcept {
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64)
-// Canonical 2-lane NEON exp_tab matching block_math::exp_tab bit-for-bit for
-// |x| <= kExpTabMaxAbs (shared by matrix_gp and matrix_ordered).
+namespace formulas {
+// 2-lane NEON adapter for veclift::math_formulas::exp_tab (matching
+// block_math::exp_tab bit-for-bit for |x| <= kExpTabMaxAbs).
+struct NeonF64x2Ops {
+  using F = float64x2_t;
+  using I = uint64x2_t;
+
+  STANLI_BLOCK_ALWAYS_INLINE static F f(double v) noexcept {
+    return vdupq_n_f64(v);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I i(int64_t v) noexcept {
+    return vdupq_n_u64(static_cast<uint64_t>(v));
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F add(F a, F b) noexcept {
+    return vaddq_f64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F sub(F a, F b) noexcept {
+    return vsubq_f64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F mul(F a, F b) noexcept {
+    return vmulq_f64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F unfused_madd(F a, F b, F c) noexcept {
+    return vaddq_f64(vmulq_f64(a, b), c);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F madd(F a, F b, F c) noexcept {
+    return vfmaq_f64(c, a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I sub_i(I a, I b) noexcept {
+    return vsubq_u64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I add_i(I a, I b) noexcept {
+    return vaddq_u64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I band(I a, I b) noexcept {
+    return vandq_u64(a, b);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I shl(I a, int k) noexcept {
+    return vshlq_u64(a, vdupq_n_s64(k));
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static I f_to_i(F x) noexcept {
+    return vreinterpretq_u64_f64(x);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static F i_to_f(I x) noexcept {
+    return vreinterpretq_f64_u64(x);
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static void exp_tab_lookup(I idx, F& tail,
+                                                        I& sbits) noexcept {
+    const auto* e0 = &kExpTab[vgetq_lane_u64(idx, 0)];
+    const auto* e1 = &kExpTab[vgetq_lane_u64(idx, 1)];
+    const float64x2_t row0 = vld1q_f64(reinterpret_cast<const double*>(e0));
+    const float64x2_t row1 = vld1q_f64(reinterpret_cast<const double*>(e1));
+    tail = vtrn1q_f64(row0, row1);
+    sbits = vreinterpretq_u64_f64(vtrn2q_f64(row0, row1));
+  }
+};
+}  // namespace formulas
+
+// Canonical 2-lane NEON exp_tab delegating to veclift::math_formulas::exp_tab
+// (shared by matrix_gp, matrix_ordered, and short_lse).
 STANLI_BLOCK_ALWAYS_INLINE float64x2_t exp_tab_f64x2(float64x2_t x) noexcept {
-  const float64x2_t shift = vdupq_n_f64(kRoundShift);
-  const float64x2_t z =
-      vaddq_f64(vmulq_f64(x, vdupq_n_f64(kExpInvLn2N)), shift);
-  const float64x2_t kd = vsubq_f64(z, shift);
-  const uint64x2_t ki =
-      vsubq_u64(vreinterpretq_u64_f64(z),
-                vdupq_n_u64(veclift::math_tables::kRoundShiftBits));
-  const float64x2_t r =
-      vsubq_f64(vsubq_f64(x, vmulq_f64(kd, vdupq_n_f64(kExpTabHi))),
-                vmulq_f64(kd, vdupq_n_f64(kExpTabLo)));
-  const uint64x2_t idx = vandq_u64(ki, vdupq_n_u64(127));
-  const auto* e0 = &kExpTab[vgetq_lane_u64(idx, 0)];
-  const auto* e1 = &kExpTab[vgetq_lane_u64(idx, 1)];
-  const float64x2_t row0 = vld1q_f64(reinterpret_cast<const double*>(e0));
-  const float64x2_t row1 = vld1q_f64(reinterpret_cast<const double*>(e1));
-  const float64x2_t tail = vtrn1q_f64(row0, row1);
-  const uint64x2_t sbits = vreinterpretq_u64_f64(vtrn2q_f64(row0, row1));
-  const float64x2_t s =
-      vreinterpretq_f64_u64(vaddq_u64(sbits, vshlq_n_u64(ki, 45)));
-  const float64x2_t r2 = vmulq_f64(r, r);
-  const float64x2_t r4 = vmulq_f64(r2, r2);
-  const float64x2_t c23 =
-      vfmaq_f64(vdupq_n_f64(kExpC2), r, vdupq_n_f64(kExpC3));
-  const float64x2_t c45 =
-      vfmaq_f64(vdupq_n_f64(kExpC4), r, vdupq_n_f64(kExpC5));
-  const float64x2_t p = vaddq_f64(
-      vaddq_f64(vaddq_f64(tail, r), vmulq_f64(r2, c23)), vmulq_f64(r4, c45));
-  return vfmaq_f64(s, s, p);
+  formulas::NeonF64x2Ops ops;
+  return veclift::math_formulas::exp_tab(ops, x);
 }
 
 // Evaluate exp(d) on 2 lanes: exp_tab for |d| <= 700, 0.0 for d < -746, and

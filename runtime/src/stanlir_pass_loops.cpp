@@ -112,6 +112,12 @@ bool unary_kernel(const Op& op, UnaryKernel* k) {
     case UnaryOp::Log:
       *k = {OP_LOGV, kIn, false};
       return true;
+    case UnaryOp::Phi:
+      *k = {OP_PHI, kIn | kOut, false};
+      return true;
+    case UnaryOp::InvPhi:
+      *k = {OP_INV_PHI, kIn | kOut, false};
+      return true;
     default:
       return false;
   }

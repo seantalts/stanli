@@ -1,0 +1,396 @@
+// StanLIR Module, Function, KernelSite, and adjoint-effect / primal-read
+// contract helpers.
+#ifndef STANLI_STANLIR_MODULE_HPP
+#define STANLI_STANLIR_MODULE_HPP
+
+#include <stanli/kernel_types.hpp>
+#include <stanli/message.hpp>
+#include <stanli/stanlir_ops.hpp>
+#include <stanli/stanlir_types.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace stanli {
+namespace ir {
+
+// Decoded adjoint-cell effects of one IR op (reads, writes, implicit
+// compensation-cell reads, and full-cell overwrite coverage). Shared by
+// pass_optimize_adj_zeroing (stanlir_ad.cpp) and the verifier
+// (stanlir_verify.cpp) so write-coverage rules cannot diverge.
+struct AdjOpEffects {
+  struct Write {
+    uint32_t cell = kNone;
+    int64_t written_len = 0;  // actual element count written by this op
+  };
+  std::vector<uint32_t> reads;
+  std::vector<Write> writes;
+  // True when the op can validly overwrite every written cell in full:
+  // !kCompensated, non-empty distinct full-cell writes, supported opcode/mode,
+  // and full operand/seed/broadcast/density-primal write coverage.
+  bool can_overwrite = false;
+  // True when the op overwrites unconditionally without kAdjOverwrite
+  // (whole-cell AdjZero, AdjZero kAdjZeroPrefix, or AdjAccum.Assign).
+  bool unconditional_overwrite = false;
+  // For AdjZero(kAdjZeroPrefix): prefix element count [0, prefix_zero_len).
+  int64_t prefix_zero_len = -1;
+};
+
+struct Module;
+struct Function;
+
+std::vector<int64_t> compute_adj_cell_lengths(const Module& m,
+                                              const Function& f);
+
+AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
+                                   const std::vector<int64_t>& cell_len,
+                                   const Op& op);
+
+// Whether operand k of `op` names a value only to identify its adjoint cell
+// (never as a runtime value, and never to be remapped by CSE/copy-prop).
+inline bool is_cell_operand(const Op& op, int k) {
+  if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead) return k == 0;
+  if (op.kind == OpKind::AdjAccum) {
+    switch (static_cast<AdjMode>(op.sub)) {
+      case AdjMode::InsertPull:
+        return k == 0 || k == 1;
+      case AdjMode::BinaryRule:
+      case AdjMode::DotRule:
+        return k < 2;
+      case AdjMode::TernaryRule:
+        return k < 3;
+      case AdjMode::Whole:
+      case AdjMode::Assign:
+      case AdjMode::Index:
+      case AdjMode::Slice:
+      case AdjMode::Scatter:
+      case AdjMode::GatherFrom:
+      case AdjMode::Lp:
+      case AdjMode::SelectRoute:
+      case AdjMode::UnaryRule:
+      case AdjMode::ReduceRule:
+      case AdjMode::Count_:
+        return k == 0;
+    }
+    return k == 0;
+  }
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub)) {
+    const int n = static_cast<int>(op.law);
+    if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return false;
+    const int m_out = (static_cast<int>(op.n_in) - 2 * n) / 2;
+    return k < n || (k >= 2 * n && k < 2 * n + m_out);
+  }
+  return false;
+}
+
+// Whether the reverse AD folds compensated (kCompensated) the adjoints that
+// a value of `size` elements, defined in a function of `role`, receives
+// from `terms` trips of the For loops that it is outside of (-1: a count
+// that preparation does not know); `in_loop`: it is defined inside a loop.
+// A cell of several elements spreads the terms over its elements, and its
+// compensation is zeroed and flushed once per trip of the loops that it is
+// defined in. LICM moves an active value out of a loop only when this holds.
+inline bool folds_compensated(FunctionRole role, int64_t terms, int64_t size,
+                              bool in_loop) {
+  // A callback (an ODE right-hand side, an algebraic system) runs its
+  // loops over a few state elements, many times per gradient: its sums
+  // stay sequential, the rule's cost without its accuracy.
+  if (role == FunctionRole::Callback) return false;
+  size = std::max<int64_t>(1, size);
+  return terms >= 0 ? terms >= kFoldMinTerms * size : size == 1 || !in_loop;
+}
+
+struct Function {
+  RegionId body;
+  std::vector<ValueId> params;
+  std::vector<ValueId> results;
+  FunctionRole role = FunctionRole::LogProb;
+  bool multi_sweep = false;
+  // Per parameter: 0 when the caller holds it as data (an island live-in
+  // that no parameter reaches yet). Such a parameter keeps its kStaticVar
+  // (overloads and laws stay those of its MIR type) but gets no adjoint.
+  // Empty means every parameter is active.
+  std::vector<uint8_t> param_active;
+  // Adjoint cells (Fwd and Bwd of one AD pair carry the same map). Values in
+  // one class share a cell; kNone has none.
+  uint32_t n_adj_cells = 0;
+  std::vector<uint32_t> val_to_adj_cell;
+  std::vector<int64_t> adj_cell_offset;
+  int64_t n_adj = 0;
+  // Prefix [0, n_adj_entry) of the adjoint array zeroed before a reverse
+  // sweep; cells at [n_adj_entry, n_adj) are initialized before use either by
+  // a deferred AdjZero(kAdjZeroPrefix), by full-cell overwriting writes
+  // (AdjAccum.Assign / kAdjOverwrite / whole-cell AdjZero), or lazily when
+  // their owning nested region (If, For, While) runs. For joint FwdBwd
+  // functions with deferred prefix zeroing, n_adj_entry == 0 so entry zeroes
+  // nothing and an in-body AdjZero(kAdjZeroPrefix) zeroes the prefix right
+  // before the backward phase. -1 means all n_adj elements are zeroed at entry.
+  int64_t n_adj_entry = -1;
+  // Per adjoint cell: the cell that holds the compensation of the additions
+  // that kCompensated ops make to it, or kNone (empty: none has one).
+  std::vector<uint32_t> comp_cell;
+};
+
+using MakeStateFn = KernelState* (*)(const KernelShape&);
+
+// One CallKernel's kernel and its fixed contract.
+struct KernelSite {
+  uint16_t opcode = 0;
+  uint8_t variant = 0;
+  bool unit_seed = false;
+  uint8_t n_in = 0;
+  KernelFn forward = nullptr;
+  KernelFn backward = nullptr;
+  BackwardPrimalReadFn primal_reads = nullptr;
+  AdjOverwriteFn adj_overwrite = nullptr;
+  int64_t scratch_len = 0;
+  std::vector<int32_t> idata;
+  std::shared_ptr<const void> udata;
+  bool stateful = false;
+  bool may_throw = true;
+  // Used when primal_reads is null: bits 0..5 inputs, bits 6..7 outputs.
+  uint8_t primal_read_mask = 0xFF;
+  // The inputs that may receive an adjoint (the graph op's
+  // input_adjoint_mask). Activity does not flow through the others, and the
+  // Bwd passes them no adjoint buffer, so an integer or data slot of an
+  // active kernel stays without a derivative.
+  uint8_t adjoint_mask = 0x3F;
+  // Kernel::make_state for a stateful kernel, and the bound lengths it is
+  // sized from. Every runner creates its own state per site.
+  MakeStateFn make_state = nullptr;
+  std::array<int64_t, 6> in_len{};
+  int64_t out_len = 0;
+  // A cheap, deterministic forward without a pullback (a read of an
+  // immutable table). The Bwd may run it again from the same operands
+  // instead of saving its result on the tape.
+  bool rematerializable = false;
+  // True when a stateful site appears inside a repeated region with a reverse
+  // sweep: ForwardSaveScratch pushes a pooled per-trip KernelState and
+  // BackwardPop / BackwardRead pops or reads it in LIFO order. Non-loop
+  // stateful sites stay false and use the single slot in SiteStorage::states_.
+  bool state_stack = false;
+  // The engines may call forward and backward directly, without the
+  // stanli_ir_call trampoline that catches exceptions: both are noexcept
+  // and allocate nothing, and they read only the context's inputs, output,
+  // idata and input adjoints. C++ exceptions must never unwind through
+  // generated code, so a site sets this only when its kernels are proved
+  // never to throw, not merely when may_throw is false (which a kernel
+  // that can raise std::bad_alloc also has). See calls_directly.
+  bool noexcept_call = false;
+};
+
+// Whether the engines call `s`'s kernels directly (KernelSite::noexcept_call
+// and none of the context fields that a direct call leaves unset).
+inline bool calls_directly(const KernelSite& s) {
+  return s.noexcept_call && !s.may_throw && !s.stateful && !s.make_state &&
+         s.scratch_len == 0 && !s.udata;
+}
+
+// The shape that Kernel::scratch_size and make_state size a site's call
+// from, with `unit_seed` in place of KernelSite::unit_seed: a pass may size
+// the scratch for the mark before it sets the mark on the site. Throws
+// std::invalid_argument when n_in is above KernelShape::kMaxInputs.
+inline KernelShape kernel_shape(const KernelSite& s, bool unit_seed) {
+  if (s.n_in > KernelShape::kMaxInputs)
+    throw std::invalid_argument("kernel_shape: too many kernel inputs (" +
+                                std::to_string(s.n_in) + " > " +
+                                std::to_string(KernelShape::kMaxInputs) + ")");
+  KernelShape shape;
+  shape.opcode = s.opcode;
+  shape.variant = s.variant;
+  shape.unit_seed = unit_seed ? 1 : 0;
+  shape.n_in = s.n_in;
+  for (int j = 0; j < s.n_in; ++j) shape.in_len[j] = s.in_len[(size_t)j];
+  shape.out_len = s.out_len;
+  shape.idata = s.idata.empty() ? nullptr : s.idata.data();
+  shape.n_idata = (int64_t)s.idata.size();
+  shape.udata = s.udata.get();
+  return shape;
+}
+
+// The shape of a site's call as the site is marked, with
+// KernelSite::unit_seed.
+inline KernelShape kernel_shape(const KernelSite& s) {
+  return kernel_shape(s, s.unit_seed);
+}
+
+struct Module {
+  std::vector<Type> types;  // one per value
+  std::vector<ValueId> operands;
+  std::vector<Region> regions;
+  std::vector<Function> functions;
+  std::vector<double> pool;  // constants
+  std::vector<KernelSite> sites;
+  std::vector<std::string> messages;
+  // Optional templates, by message index: when present (non-empty chunks),
+  // the message renders its operands the way Stan prints them and Reject
+  // throws the template's error class. `messages` then holds the plain text
+  // with the values left out.
+  std::vector<MessageSpec> message_specs;
+  std::vector<int32_t> idata;
+  std::vector<double> data_pool;  // default IrFrame::data
+  // Filled by layout_values. Values that share storage (an in-place Insert)
+  // have one offset.
+  std::vector<uint32_t> storage_of;
+  std::vector<int64_t> val_offset;
+  int64_t n_vals = 0;
+
+  // Ops are encapsulated and returned by value so callers can never hold a
+  // dangling `const Op&` across `add_op(...)` reallocations.
+  Op op(OpId id) const { return ops_[id.v]; }
+  size_t num_ops() const { return ops_.size(); }
+  OpId add_op(const Op& o) {
+    const OpId id{static_cast<uint32_t>(ops_.size())};
+    ops_.push_back(o);
+    return id;
+  }
+  void replace_op(OpId id, const Op& o) { ops_[id.v] = o; }
+  void truncate_ops(size_t n) { ops_.resize(n); }
+  void reserve_ops(size_t n) { ops_.reserve(n); }
+  void shrink_ops_to_fit() { ops_.shrink_to_fit(); }
+  void set_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags = flags; }
+  void or_op_flags(OpId id, uint8_t flags) { ops_[id.v].flags |= flags; }
+  void clear_op_flags(OpId id, uint8_t mask) { ops_[id.v].flags &= ~mask; }
+  void set_op_law(OpId id, uint8_t law) { ops_[id.v].law = law; }
+  void or_op_law(OpId id, uint8_t law) { ops_[id.v].law |= law; }
+  void set_op_aux(OpId id, uint32_t aux) { ops_[id.v].aux = aux; }
+  void set_op_inputs(OpId id, uint32_t first_in, uint16_t n_in) {
+    ops_[id.v].first_in = first_in;
+    ops_[id.v].n_in = n_in;
+  }
+  void set_op_outputs(OpId id, uint32_t first_out, uint16_t n_out) {
+    ops_[id.v].first_out = first_out;
+    ops_[id.v].n_out = n_out;
+  }
+  void set_op_region(OpId id, RegionId first_region, uint16_t n_regions) {
+    ops_[id.v].first_region = first_region.v;
+    ops_[id.v].n_regions = n_regions;
+  }
+
+  const Type& type(ValueId v) const { return types[v.v]; }
+  ValueId in(const Op& op, int k) const {
+    return operands[op.first_in + (uint32_t)k];
+  }
+  ValueId out(const Op& op, int k = 0) const {
+    return operands[op.first_out + (uint32_t)k];
+  }
+  RegionId region_id(const Op& op, int k) const { return op.region_id(k); }
+  const Region& region(RegionId r) const { return regions[r.v]; }
+  Region& region(RegionId r) { return regions[r.v]; }
+  const Region& region(const Op& op, int k) const {
+    return regions[op.first_region + (uint32_t)k];
+  }
+  const Function& func(FuncId f) const { return functions[f.v]; }
+  Function& func(FuncId f) { return functions[f.v]; }
+  const KernelSite& site(SiteId s) const { return sites[s.v]; }
+  KernelSite& site(SiteId s) { return sites[s.v]; }
+
+ private:
+  std::vector<Op> ops_;
+};
+
+// Primal inputs and outputs that a CallKernel's backward may read, given the
+// op's actual input activity (`kNeedsAdjoint` and `s.adjoint_mask`). Works on
+// both Forward CallKernel ops (inputs at 0..op.n_in-1) and Backward CallKernel
+// ops (original inputs at 0..op.law-1), so ReverseAd::plan_values,
+// ReverseAd::gen_kernel, and stanlir_verify share one contract.
+inline BackwardPrimalReads eval_site_primal_reads(const KernelSite& s,
+                                                  uint8_t in_active,
+                                                  int n_fwd_in) {
+  if (!s.primal_reads) {
+    return BackwardPrimalReads{static_cast<uint8_t>(s.primal_read_mask & 0x3Fu),
+                               static_cast<uint8_t>(s.primal_read_mask >> 6)};
+  }
+  return s.primal_reads(s.variant, in_active, n_fwd_in);
+}
+
+inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
+                                               const KernelSite& s) {
+  const int n_fwd_in = is_backward_kernel_call(op.sub)
+                           ? static_cast<int>(op.law)
+                           : static_cast<int>(op.n_in);
+  uint8_t in_active = 0;
+  for (int k = 0; k < n_fwd_in && k < op.n_in && k < 6; ++k) {
+    const ValueId orig = m.in(op, k);
+    if (orig.valid() && orig.v < m.types.size() &&
+        m.type(orig).has(kNeedsAdjoint) && ((s.adjoint_mask >> k) & 1u) != 0) {
+      in_active |= static_cast<uint8_t>(1u << k);
+    }
+  }
+  return eval_site_primal_reads(s, in_active, n_fwd_in);
+}
+
+// Whether operand k of a post-AD op is an unread primal placeholder (emitted
+// only to keep fixed operand positions, never read at runtime).
+inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
+  if (op.kind == OpKind::AdjAccum) {
+    switch (static_cast<AdjMode>(op.sub)) {
+      case AdjMode::UnaryRule: {
+        const uint8_t r = unary_reads(static_cast<UnaryOp>(op.aux & 0xFFFFu));
+        return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
+      }
+      case AdjMode::BinaryRule: {
+        const auto bop = static_cast<BinaryOp>(op.aux & 0xFFFFu);
+        if (bop == BinaryOp::Mul) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 2 && !act_b) || (k == 3 && !act_a) || k == 4;
+        }
+        const uint8_t r = binary_reads(bop);
+        return (k == 2 && !(r & kReadsA)) || (k == 3 && !(r & kReadsB)) ||
+               (k == 4 && !(r & kReadsY));
+      }
+      case AdjMode::TernaryRule: {
+        const auto top = static_cast<TernaryOp>(op.aux & 0xFFFFu);
+        if (top == TernaryOp::Fma) {
+          const bool act_a = ((op.aux >> 16) & 1u) != 0;
+          const bool act_b = ((op.aux >> 17) & 1u) != 0;
+          return (k == 3 && !act_b) || (k == 4 && !act_a) || k == 5 || k == 6;
+        }
+        const uint8_t r = ternary_reads(top);
+        return (k == 3 && !(r & kReadsA)) || (k == 4 && !(r & kReadsB)) ||
+               (k == 5 && !(r & kReadsC)) || (k == 6 && !(r & kReadsY));
+      }
+      case AdjMode::ReduceRule: {
+        const uint8_t r = reduce_reads(static_cast<ReduceOp>(op.aux));
+        return (k == 1 && !(r & kReadsA)) || (k == 2 && !(r & kReadsY));
+      }
+      case AdjMode::DotRule:
+        return (k == 2 && !(op.law & 2u)) || (k == 4 && !(op.law & 1u));
+      case AdjMode::Whole:
+      case AdjMode::Assign:
+      case AdjMode::Index:
+      case AdjMode::Slice:
+      case AdjMode::Scatter:
+      case AdjMode::GatherFrom:
+      case AdjMode::InsertPull:
+      case AdjMode::Lp:
+      case AdjMode::SelectRoute:
+      case AdjMode::Count_:
+        return false;
+    }
+    return false;
+  }
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub) &&
+      op.aux < m.sites.size()) {
+    const int n = static_cast<int>(op.law);
+    if (op.n_in < 2 * n || (op.n_in - 2 * n) % 2 != 0) return false;
+    const int m_out = (static_cast<int>(op.n_in) - 2 * n) / 2;
+    const KernelSite& s = m.sites[op.aux];
+    const BackwardPrimalReads r = kernel_primal_reads(m, op, s);
+    if (k >= n && k < 2 * n) return ((r.input_mask >> (k - n)) & 1u) == 0;
+    if (k >= 2 * n + m_out && k < 2 * n + 2 * m_out)
+      return ((r.output_mask >> (k - 2 * n - m_out)) & 1u) == 0;
+  }
+  return false;
+}
+
+}  // namespace ir
+}  // namespace stanli
+
+#endif

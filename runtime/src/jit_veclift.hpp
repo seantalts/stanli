@@ -45,6 +45,7 @@
 #endif
 
 #ifdef STANLI_CPPJIT_FRONTEND
+#include <veclift/cache.hpp>
 #include <veclift/codegen.hpp>
 #include <veclift/exec.hpp>
 #endif
@@ -177,14 +178,19 @@ struct DeferInfo {
   std::vector<uint32_t> readers;
 };
 
-// One installation of a module's entries, all from one fork epoch.
+// One installation of a module's entries, packed into one W^X slab per fork
+// epoch.
 struct ExecMem {
-  veclift::ExecMem fn[STANLI_JIT_FUNCTION_ENTRY_COUNT];
-  // That epoch, or 0 when no entry is installed (is_current compares it).
-  uint64_t epoch = 0;
+#ifdef STANLI_CPPJIT_FRONTEND
+  veclift::OwnedExecSlab slab;
   // The Jacobian entry (STANLI_JIT_ENTRY_JACOBIAN) of entries 0 and 1, when
   // compiled: it calls them by address, so each installation builds its own.
-  veclift::ExecMem jac;
+  veclift::OwnedExecMem jac;
+#endif
+  void* fn[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {nullptr, nullptr, nullptr,
+                                               nullptr};
+  // That epoch, or 0 when no entry is installed (is_current compares it).
+  uint64_t epoch = 0;
 };
 
 // What the Jacobian entry needs to know of the module: per parameter and

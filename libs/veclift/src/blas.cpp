@@ -1765,50 +1765,48 @@ bool build_small_gemv_outer_kernel(const mj::Target& target, mj::Code& code,
   return mj::compile(fn, target, code, err, opt);
 }
 
-struct MicroKernels {
+struct GebpKernels {
   mj::OwnedExecSlab slab;
   GebpFn beta0 = nullptr;
   GebpFn betagen = nullptr;
-  GemvN4Fn gemv_n4_b0 = nullptr;
-  GemvN4Fn gemv_n4_bgen = nullptr;
-  GemvT4Fn gemv_t_dot4 = nullptr;
-  SmallGemvFn small_gemv_fwd = nullptr;
-  SmallGemvFn small_gemv_bwd = nullptr;
-  SmallGemvFn small_gemv_outer = nullptr;
   Info info{};
 };
 
-mj::OnceCache<MicroKernels> g_cache;
+struct GemvKernels {
+  mj::OwnedExecSlab slab;
+  GemvN4Fn gemv_n4_b0 = nullptr;
+  GemvN4Fn gemv_n4_bgen = nullptr;
+  GemvT4Fn gemv_t_dot4 = nullptr;
+};
 
-const MicroKernels* get_kernels() noexcept {
-  return g_cache.get_or_init([](uint64_t, MicroKernels& mk) -> bool {
+struct SmallGemvKernels {
+  mj::OwnedExecSlab slab;
+  SmallGemvFn small_gemv_fwd = nullptr;
+  SmallGemvFn small_gemv_bwd = nullptr;
+  SmallGemvFn small_gemv_outer = nullptr;
+};
+
+mj::OnceCache<GebpKernels> g_gebp_cache;
+mj::OnceCache<GemvKernels> g_gemv_cache;
+mj::OnceCache<SmallGemvKernels> g_small_gemv_cache;
+
+const GebpKernels* get_gebp_kernels() noexcept {
+  return g_gebp_cache.get_or_init([](uint64_t, GebpKernels& mk) -> bool {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
     const int lanes = target.f64_lanes();
     int mr = 0, nr = 0;
     default_tile(target, &mr, &nr);
 
-    mj::Code codes[8];
+    mj::Code codes[2];
     std::string err;
     if (!build_gebp_kernel(target, mr, nr, true, codes[0], &err) ||
-        !build_gebp_kernel(target, mr, nr, false, codes[1], &err) ||
-        !build_gemv_n4_kernel(target, true, codes[2], &err) ||
-        !build_gemv_n4_kernel(target, false, codes[3], &err) ||
-        !build_gemv_t_dot4_kernel(target, codes[4], &err) ||
-        !build_small_gemv_fwd_kernel(target, codes[5], &err) ||
-        !build_small_gemv_bwd_kernel(target, codes[6], &err) ||
-        !build_small_gemv_outer_kernel(target, codes[7], &err)) {
+        !build_gebp_kernel(target, mr, nr, false, codes[1], &err)) {
       return false;
     }
-    if (!mk.slab.install(codes, 8, &err)) return false;
+    if (!mk.slab.install(codes, 2, &err)) return false;
     mk.beta0 = mk.slab.entry_as<GebpFn>(0);
     mk.betagen = mk.slab.entry_as<GebpFn>(1);
-    mk.gemv_n4_b0 = mk.slab.entry_as<GemvN4Fn>(2);
-    mk.gemv_n4_bgen = mk.slab.entry_as<GemvN4Fn>(3);
-    mk.gemv_t_dot4 = mk.slab.entry_as<GemvT4Fn>(4);
-    mk.small_gemv_fwd = mk.slab.entry_as<SmallGemvFn>(5);
-    mk.small_gemv_bwd = mk.slab.entry_as<SmallGemvFn>(6);
-    mk.small_gemv_outer = mk.slab.entry_as<SmallGemvFn>(7);
     mk.info.available = true;
     mk.info.mr = mr;
     mk.info.nr = nr;
@@ -1821,6 +1819,47 @@ const MicroKernels* get_kernels() noexcept {
     mk.info.target_name = target.name();
     return true;
   });
+}
+
+const GemvKernels* get_gemv_kernels() noexcept {
+  return g_gemv_cache.get_or_init([](uint64_t, GemvKernels& mk) -> bool {
+    const mj::Target target = mj::Target::host();
+    if (!mj::host_can_run(target) || !mj::install_supported()) return false;
+
+    mj::Code codes[3];
+    std::string err;
+    if (!build_gemv_n4_kernel(target, true, codes[0], &err) ||
+        !build_gemv_n4_kernel(target, false, codes[1], &err) ||
+        !build_gemv_t_dot4_kernel(target, codes[2], &err)) {
+      return false;
+    }
+    if (!mk.slab.install(codes, 3, &err)) return false;
+    mk.gemv_n4_b0 = mk.slab.entry_as<GemvN4Fn>(0);
+    mk.gemv_n4_bgen = mk.slab.entry_as<GemvN4Fn>(1);
+    mk.gemv_t_dot4 = mk.slab.entry_as<GemvT4Fn>(2);
+    return true;
+  });
+}
+
+const SmallGemvKernels* get_small_gemv_kernels() noexcept {
+  return g_small_gemv_cache.get_or_init(
+      [](uint64_t, SmallGemvKernels& mk) -> bool {
+        const mj::Target target = mj::Target::host();
+        if (!mj::host_can_run(target) || !mj::install_supported()) return false;
+
+        mj::Code codes[3];
+        std::string err;
+        if (!build_small_gemv_fwd_kernel(target, codes[0], &err) ||
+            !build_small_gemv_bwd_kernel(target, codes[1], &err) ||
+            !build_small_gemv_outer_kernel(target, codes[2], &err)) {
+          return false;
+        }
+        if (!mk.slab.install(codes, 3, &err)) return false;
+        mk.small_gemv_fwd = mk.slab.entry_as<SmallGemvFn>(0);
+        mk.small_gemv_bwd = mk.slab.entry_as<SmallGemvFn>(1);
+        mk.small_gemv_outer = mk.slab.entry_as<SmallGemvFn>(2);
+        return true;
+      });
 }
 
 void pack_panel(bool col_contiguous, int64_t dim, int64_t k, const double* src,
@@ -1867,7 +1906,7 @@ bool has_any_zero_tau(const double* tau, int64_t count) noexcept {
   return false;
 }
 
-void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
+void gemm_impl(const GebpKernels* mk, bool trans_a, bool trans_b, int64_t m,
                int64_t n, int64_t k, double alpha, const double* a, int64_t lda,
                const double* b, int64_t ldb, double beta, double* c,
                int64_t ldc, GemmWorkspace* ws) {
@@ -1934,7 +1973,7 @@ void gemm_impl(const MicroKernels* mk, bool trans_a, bool trans_b, int64_t m,
   }
 }
 
-void trsm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
+void trsm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
               bool unit, int64_t m, int64_t n, double alpha, const double* a,
               int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
   constexpr int64_t kBase = 16;
@@ -2016,7 +2055,7 @@ void trsm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
   }
 }
 
-void gemv_impl(const MicroKernels* mk, bool trans, int64_t m, int64_t n,
+void gemv_impl(const GemvKernels* mk, bool trans, int64_t m, int64_t n,
                double alpha, const double* a, int64_t lda, const double* x,
                double beta, double* y) {
   if (m <= 0 || n <= 0) {
@@ -2056,12 +2095,13 @@ void gemv_impl(const MicroKernels* mk, bool trans, int64_t m, int64_t n,
     const double ab_zero[2] = {1.0, 0.0};
     const double ab_init[2] = {1.0, beta};
     const double ab_acc[2] = {1.0, 1.0};
-    alignas(64) double acc_buf[kRowStrip];
     const bool scale_post = (post_alpha != 1.0);
+    AlignedScratch<128> acc_buf(
+        scale_post ? static_cast<size_t>(std::min<int64_t>(kRowStrip, m)) : 0);
     for (int64_t i0 = 0; i0 < m; i0 += kRowStrip) {
       const int64_t ib = std::min(kRowStrip, m - i0);
       double* yi = y + i0;
-      double* dst = scale_post ? acc_buf : yi;
+      double* dst = scale_post ? acc_buf.get() : yi;
       int64_t j = 0;
       if (j + 3 < n) {
         if (scale_post || beta == 0.0) {
@@ -2085,11 +2125,12 @@ void gemv_impl(const MicroKernels* mk, bool trans, int64_t m, int64_t n,
         for (int64_t i = 0; i < ib; ++i) dst[i] += xj * col[i];
       }
       if (scale_post) {
+        const double* acc = acc_buf.get();
         if (beta == 0.0) {
-          for (int64_t i = 0; i < ib; ++i) yi[i] = post_alpha * acc_buf[i];
+          for (int64_t i = 0; i < ib; ++i) yi[i] = post_alpha * acc[i];
         } else {
           for (int64_t i = 0; i < ib; ++i)
-            yi[i] = post_alpha * acc_buf[i] + beta * yi[i];
+            yi[i] = post_alpha * acc[i] + beta * yi[i];
         }
       }
     }
@@ -2122,7 +2163,7 @@ void gemv_impl(const MicroKernels* mk, bool trans, int64_t m, int64_t n,
   }
 }
 
-void trmm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
+void trmm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
               bool unit, int64_t m, int64_t n, double alpha, const double* a,
               int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
   if (m <= 0 || n <= 0) return;
@@ -2208,7 +2249,7 @@ void trmm_rec(const MicroKernels* mk, bool left, bool lower, bool trans,
   }
 }
 
-void syrk_impl(const MicroKernels* mk, bool lower, bool trans, int64_t n,
+void syrk_impl(const GebpKernels* mk, bool lower, bool trans, int64_t n,
                int64_t k, double alpha, const double* a, int64_t lda,
                double beta, double* c, int64_t ldc, GemmWorkspace* ws) {
   if (n <= 0) return;
@@ -2309,9 +2350,9 @@ void larft_forward(int64_t m, int64_t jb, const double* v, int64_t ldv,
 //   left=false: C * op(H)  (work is rm x jb)
 // Delegates Steps 2 (W <- W * V1), 4 (W <- W * op(T)), and 6 (W <- W * V1^T)
 // to unblocked::trmm.
-void larfb(const MicroKernels* mk, bool left, bool trans, int64_t rm,
-           int64_t rn, int64_t jb, const double* v, int64_t ldv,
-           const double* t, int64_t ldt, double* c, int64_t ldc, double* work,
+void larfb(const GebpKernels* mk, bool left, bool trans, int64_t rm, int64_t rn,
+           int64_t jb, const double* v, int64_t ldv, const double* t,
+           int64_t ldt, double* c, int64_t ldc, double* work,
            GemmWorkspace* ws) {
   if (rm <= 0 || rn <= 0 || jb <= 0) return;
   if (!has_nonzero_tau(t, jb, ldt + 1)) return;
@@ -2380,7 +2421,7 @@ void larfb(const MicroKernels* mk, bool left, bool trans, int64_t rm,
 
 bool active() noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  return get_kernels() != nullptr;
+  return get_gebp_kernels() != nullptr;
 #else
   return false;
 #endif
@@ -2388,7 +2429,7 @@ bool active() noexcept {
 
 Info info() noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return Info{};
   return mk->info;
 #else
@@ -2453,7 +2494,8 @@ bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
 bool use_gemv(int64_t m, int64_t n) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
   const Thresholds& t = thresholds();
-  return m >= t.gemv_min_rows && n >= t.gemv_min_cols && active();
+  return m >= t.gemv_min_rows && n >= t.gemv_min_cols &&
+         get_gemv_kernels() != nullptr;
 #else
   (void)m, (void)n;
   return false;
@@ -2500,15 +2542,19 @@ bool use_ormqr(int64_t m, int64_t n, int64_t k) noexcept {
 bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
           int64_t lda, const double* x, double beta, double* y) {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk) return false;
   if (m <= 0 || n <= 0) {
     const int64_t y_len = trans ? n : m;
     if (y_len > 0) unblocked::scale_col_major(y_len, 1, beta, y, 1);
     return true;
   }
-  const int64_t x_len = trans ? m : n;
   const int64_t y_len = trans ? n : m;
+  if (alpha == 0.0) {
+    unblocked::scale_col_major(y_len, 1, beta, y, 1);
+    return true;
+  }
+  const GemvKernels* mk = get_gemv_kernels();
+  if (!mk) return false;
+  const int64_t x_len = trans ? m : n;
   const int64_t a_span = (n - 1) * lda + m;
   if (buffers_overlap(y, y_len, x, x_len) ||
       buffers_overlap(y, y_len, a, a_span)) {
@@ -2532,13 +2578,13 @@ bool gemv(bool trans, int64_t m, int64_t n, double alpha, const double* a,
 bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
                     const double* x_vec, double* out) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk || !mk->small_gemv_fwd) return false;
   if (rows <= 0) return true;
   if (cols <= 0) {
     std::fill_n(out, rows, 0.0);
     return true;
   }
+  const SmallGemvKernels* mk = get_small_gemv_kernels();
+  if (!mk || !mk->small_gemv_fwd) return false;
   call_entry(mk->small_gemv_fwd, rows, cols, x_mat, x_vec, out);
   return true;
 #else
@@ -2550,9 +2596,9 @@ bool small_gemv_fwd(int64_t rows, int64_t cols, const double* x_mat,
 bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
                     const double* d, double* adj) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk || !mk->small_gemv_bwd) return false;
   if (rows <= 0 || cols <= 0) return true;
+  const SmallGemvKernels* mk = get_small_gemv_kernels();
+  if (!mk || !mk->small_gemv_bwd) return false;
   call_entry(mk->small_gemv_bwd, rows, cols, x_mat, d, adj);
   return true;
 #else
@@ -2564,9 +2610,9 @@ bool small_gemv_bwd(int64_t rows, int64_t cols, const double* x_mat,
 bool small_gemv_outer(int64_t rows, int64_t cols, const double* u,
                       const double* v, double* adj) noexcept {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk || !mk->small_gemv_outer) return false;
   if (rows <= 0 || cols <= 0) return true;
+  const SmallGemvKernels* mk = get_small_gemv_kernels();
+  if (!mk || !mk->small_gemv_outer) return false;
   call_entry(mk->small_gemv_outer, rows, cols, u, v, adj);
   return true;
 #else
@@ -2669,13 +2715,13 @@ bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,
           int64_t ldb, double beta, double* c, int64_t ldc) {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk) return false;
   if (m <= 0 || n <= 0) return true;
   if (k <= 0 || alpha == 0.0) {
     unblocked::scale_col_major(m, n, beta, c, ldc);
     return true;
   }
+  const GebpKernels* mk = get_gebp_kernels();
+  if (!mk) return false;
   GemmWorkspace ws;
   const int64_t c_span = (n - 1) * ldc + m;
   const int64_t a_span = unblocked::mat_span(trans_a, m, k, lda);
@@ -2708,9 +2754,13 @@ bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
 bool syrk(bool lower, bool trans, int64_t n, int64_t k, double alpha,
           const double* a, int64_t lda, double beta, double* c, int64_t ldc) {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk) return false;
   if (n <= 0) return true;
+  if (k <= 0 || alpha == 0.0) {
+    unblocked::scale_tri(lower, n, beta, c, ldc);
+    return true;
+  }
+  const GebpKernels* mk = get_gebp_kernels();
+  if (!mk) return false;
   GemmWorkspace ws;
   syrk_impl(mk, lower, trans, n, k, alpha, a, lda, beta, c, ldc, &ws);
   return true;
@@ -2730,7 +2780,7 @@ bool trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
     unblocked::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return true;
   }
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return false;
   GemmWorkspace ws;
   trsm_rec(mk, left, lower, trans, unit, m, n, alpha, a, lda, b, ldb, &ws);
@@ -2751,7 +2801,7 @@ bool trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
     unblocked::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return true;
   }
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return false;
   GemmWorkspace ws;
   trmm_rec(mk, left, lower, trans, unit, m, n, alpha, a, lda, b, ldb, &ws);
@@ -2767,13 +2817,13 @@ bool symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
                      double* c, int64_t ldc) {
 #ifdef VECLIFT_BLAS_BACKEND
-  const MicroKernels* mk = get_kernels();
-  if (!mk) return false;
   if (m <= 0 || n <= 0) return true;
   if (alpha == 0.0) {
     unblocked::scale_col_major(m, n, beta, c, ldc);
     return true;
   }
+  const GebpKernels* mk = get_gebp_kernels();
+  if (!mk) return false;
   AlignedScratch<kStackSymmDoubles> full_buf(static_cast<size_t>(m * m));
   double* sf = full_buf.get();
   for (int64_t j = 0; j < m; ++j) {
@@ -2798,7 +2848,7 @@ int potrf_lower(int64_t n, double* a, int64_t lda) {
 #ifdef VECLIFT_BLAS_BACKEND
   if (n <= 0) return 0;
   if (n < thresholds().cholesky_min_n) return unblocked::potrf_lower(n, a, lda);
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return -1;
   constexpr int64_t kNb = 32;
   GemmWorkspace ws;
@@ -2832,7 +2882,7 @@ int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) {
     geqr2(m, n, a, lda, tau);
     return 0;
   }
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return -1;
   AlignedScratch<kNb * kNb> t_buf(static_cast<size_t>(kNb * kNb));
   AlignedScratch<kStackQrWorkDoubles> w_buf(static_cast<size_t>(n * kNb));
@@ -2872,7 +2922,7 @@ int orgqr(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
     org2r(m, n, k, a, lda, tau);
     return 0;
   }
-  const MicroKernels* mk = get_kernels();
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return -1;
   for (int64_t j = k; j < n; ++j) {
     for (int64_t i = 0; i < m; ++i) a[i + j * lda] = 0.0;
@@ -2912,7 +2962,9 @@ int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
   if (m <= 0 || n <= 0 || k <= 0) return 0;
   const int64_t nq = left ? m : n;
   if (k > nq) return -1;
-  const MicroKernels* mk = get_kernels();
+  if (k <= 8 && std::min(m, n) <= 16)
+    return unblocked::ormqr(left, trans, m, n, k, a, lda, tau, c, ldc);
+  const GebpKernels* mk = get_gebp_kernels();
   if (!mk) return -1;
   constexpr int64_t kNb = 32;
   const int64_t work_rows = left ? n : m;

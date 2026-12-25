@@ -760,11 +760,11 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.aux = x.aux;
         I.lane = reinterpret_cast<void (*)()>(blk::kUnaryLoops[(size_t)u]);
         if (!pure) {
-          if (u == UnaryOp::Table && (x.aux == OP_PHI || x.aux == OP_INV_PHI)) {
+          if (u == UnaryOp::Phi || u == UnaryOp::InvPhi) {
             Instr chk{};
             chk.k = K::RejectNonFinite;
             chk.a = I.a;
-            chk.flag = x.aux == OP_PHI ? 0 : 2;
+            chk.flag = u == UnaryOp::Phi ? 0 : 2;
             p.code.push_back(chk);
           }
           if (const auto* info =
@@ -1647,6 +1647,10 @@ struct ColdCtx {
     const KernelCall call = (KernelCall)op.sub;
     const bool backward =
         call == KernelCall::BackwardPop || call == KernelCall::BackwardRead;
+    if (!backward && site.forward == nullptr)
+      throw std::logic_error(
+          std::string("un-inlined stdlib density call reached interpreter: ") +
+          opcode_name(site.opcode));
     if (calls_directly(site) && !site.state_stack) {
       KernelCtx& ctx = f_.ctxs[op.aux];
       init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,

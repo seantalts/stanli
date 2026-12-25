@@ -153,9 +153,27 @@
     {
       "path": "runtime/include/stanli/stanlir.hpp",
       "category": "ir_spine",
-      "invariant": "Core StanLIR data structures, function roles, and value/storage layout fields.",
-      "check": "Invariants on Op, Region, Function, and Module remain explicit and verified.",
-      "read_focus": "Elem, Op, Region, FunctionRole, Function, and Module structs."
+      "invariant": "Umbrella header re-exporting the decomposed StanLIR core headers in dependency order.",
+      "check": "Keeps re-exports complete with no logic added directly to the umbrella."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir_types.hpp",
+      "category": "ir_spine",
+      "invariant": "Core StanLIR scalar/container types, ID handles, Op, Region, and FunctionRole definitions.",
+      "check": "Type compactness, Op trivial copyability, and adj_writes/role predicates stay explicit."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir_module.hpp",
+      "category": "ir_spine",
+      "invariant": "StanLIR Module, Function, KernelSite, and adjoint-effect/primal-read contracts.",
+      "check": "Invariants on Function, KernelSite, Module, and adjoint/primal helpers remain explicit and verified.",
+      "read_focus": "AdjOpEffects, Function, KernelSite, Module, and kernel_primal_reads()/is_unused_primal_operand()."
+    },
+    {
+      "path": "runtime/include/stanli/stanlir_frame.hpp",
+      "category": "ir_spine",
+      "invariant": "Runtime IrFrame and TapeArena layouts read by offset from JIT-generated code.",
+      "check": "Standard-layout static_asserts remain intact and field-offset changes stay synchronized with JIT lowering."
     },
     {
       "path": "runtime/include/stanli/stanlir_ops.hpp",

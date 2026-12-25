@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,8 @@ struct AlgorithmHost {
   std::function<void(const double* q, double* out, WaRng& rng)> row;
   // What the service logs: level 0 info, 1 warning, 2 error.
   std::function<void(int level, const std::string& text)> log;
+  // Pathfinder only: called for each recorded L-BFGS iterate (iter, lp).
+  std::function<void(int32_t iter, double lp)> path;
   // Asked on the calling thread about every 100 ms; true stops the run.
   std::function<bool()> poll;
 };
@@ -52,6 +55,11 @@ struct AlgorithmResult {
   std::vector<double> path;
   // ADVI only: the columns at the mean of the approximation.
   std::vector<double> mean;
+  // Pathfinder only: selection and Pareto-k summary metadata.
+  double khat = std::numeric_limits<double>::quiet_NaN();
+  int32_t selected_iter = -1;
+  double selected_elbo = std::numeric_limits<double>::quiet_NaN();
+  double elapsed_ms = 0.0;
   int return_code = 0;  // 0 = success
   bool interrupted = false;
   std::string message;

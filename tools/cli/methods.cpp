@@ -483,7 +483,7 @@ int run_pathfinder(const Invocation& inv) {
   cb.log_user = &log;
   const auto start = std::chrono::steady_clock::now();
   check(stanli_pathfinder(model.get(), &o, values.data(), lp.data(),
-                          lp_approx.data(), path.data(), &n, &cb, err,
+                          lp_approx.data(), path.data(), &n, nullptr, &cb, err,
                           sizeof err),
         err);
   const double elapsed = seconds_since(start);

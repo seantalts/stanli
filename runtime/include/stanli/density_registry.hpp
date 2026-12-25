@@ -233,10 +233,11 @@ struct RuntimeIntDensity {
   // vector argument that a scalar outcome broadcasts over, or none when
   // that vector is empty.
   const Kernel* kernel = nullptr;
+  bool is_planned = false;
   uint8_t variant = 0;
   std::vector<int> idata;
   std::vector<std::pair<int32_t, int32_t>> slots;
-  bool planned() const { return kernel != nullptr; }
+  bool planned() const { return is_planned || kernel != nullptr; }
   uint16_t opcode() const { return spec ? spec->opcode : 0; }
 };
 

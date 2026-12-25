@@ -445,7 +445,8 @@ bool pure_kind(const Module& m, const Op& op) {
   if (op_has_trait(op.kind, kTraitPure)) return true;
   if (op.kind == OpKind::CallKernel) {
     const KernelSite& s = m.sites[op.aux];
-    return (KernelCall)op.sub == KernelCall::Forward && s.forward != nullptr &&
+    return (KernelCall)op.sub == KernelCall::Forward &&
+           (s.forward != nullptr || is_stdlib_density_id(s.opcode)) &&
            !stateful_kernel(m, op);
   }
   return false;
@@ -567,6 +568,9 @@ DerivedFacts derive_facts_unmasked(const Module& m, const FnInfo& I, ValueId v,
       case UnaryOp::Log1m:
       case UnaryOp::Logit:
         r.max_abs = 750.0;
+        return r;
+      case UnaryOp::Phi:
+        r.not_inf = true;
         return r;
       case UnaryOp::Table:
         r.not_inf = op.aux == OP_PHI_APPROX || op.aux == OP_PHI;
@@ -886,6 +890,9 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return is_lower && (strict ? bound < 1.0 : bound <= 1.0);
       case UnaryOp::Neg:
         return rec(a, !is_lower, -bound, strict);
+      case UnaryOp::Phi:
+        return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
+               (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
       case UnaryOp::Table:
         if (op.aux == OP_PHI_APPROX || op.aux == OP_PHI) {
           return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||

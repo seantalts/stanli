@@ -545,10 +545,9 @@ bool Emitter::lower_unary(const Op& op) {
         put(out(op), 0, y);
         return true;
       }
-      if (n == 1 && u == UnaryOp::Table &&
-          (op.aux == OP_PHI || op.aux == OP_INV_PHI)) {
+      if (n == 1 && (u == UnaryOp::Phi || u == UnaryOp::InvPhi)) {
         const Value x = el(in(op, 0), 0);
-        const bool is_phi = op.aux == OP_PHI;
+        const bool is_phi = u == UnaryOp::Phi;
         const Value bad = is_phi
                               ? b().cmp(Cond::Ne, x, x)
                               : b().cmp(Cond::Ne,
@@ -1208,9 +1207,9 @@ bool Emitter::lower_adj_accum(const Op& op) {
       const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
       const uint32_t uaux = op.aux >> 16;
       const Value rs = get(s);
-      if (u == UnaryOp::Table && (uaux == OP_PHI || uaux == OP_INV_PHI)) {
+      if (u == UnaryOp::Phi || u == UnaryOp::InvPhi) {
         const Value a = ow ? cf(0.0) : load_adj(c);
-        if (uaux == OP_PHI) {
+        if (u == UnaryOp::Phi) {
           const Value rx = get(x);
           const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
           const Value delta =

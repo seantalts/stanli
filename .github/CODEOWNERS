@@ -19,6 +19,9 @@
 /compiler/portable_ir/SCHEMA.md @seantalts
 /compiler/ocaml/stanli_ir.ml @seantalts
 /runtime/include/stanli/stanlir.hpp @seantalts
+/runtime/include/stanli/stanlir_types.hpp @seantalts
+/runtime/include/stanli/stanlir_module.hpp @seantalts
+/runtime/include/stanli/stanlir_frame.hpp @seantalts
 /runtime/include/stanli/stanlir_ops.hpp @seantalts
 /runtime/include/stanli/stanlir_stage.hpp @seantalts
 /libs/veclift/include/veclift/ir.hpp @seantalts

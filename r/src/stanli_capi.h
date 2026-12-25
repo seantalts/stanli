@@ -49,7 +49,7 @@ typedef struct stanli_model stanli_model;
  * from the wrong seed with the wrong step size. A binding must compare
  * this against the value it was compiled against before calling
  * anything, and refuse on a mismatch. */
-#define STANLI_ABI_VERSION 9
+#define STANLI_ABI_VERSION 10
 int stanli_abi_version(void);
 
 /* 1 if this build embeds stanc3, else 0. */
@@ -945,6 +945,19 @@ int stanli_n_summary_stats(void);
 int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
                          int64_t n_cols, double* out);
 
+/* Writes n_chains E-BFMI values (Betancourt's energy Bayesian fraction of
+ * missing information) into out. `stats` is chain-major (n_chains, n_draws,
+ * STANLI_N_SAMPLER_COLS). Undefined chains yield NaN. Returns 0 on success. */
+int stanli_ebfmi(const double* stats, int64_t n_chains, int64_t n_draws,
+                 double* out);
+
+/* Formats a summary table matching stanli::format_summary(). `names` holds
+ * n_cols C strings and `stats` is row-major (n_cols, STANLI_N_SUMMARY_STATS).
+ * Writes at most out_len bytes including the NUL terminator and returns the
+ * byte count needed (including NUL), or 0 on bad arguments. */
+int64_t stanli_format_summary(const char* const* names, const double* stats,
+                              int64_t n_cols, char* out, size_t out_len);
+
 /* Convergence diagnostics as prose: divergences, treedepth saturation,
  * E-BFMI, R-hat, and bulk/tail ESS, each either confirmed or reported
  * with the number that failed and what to do about it. `stats` is the
@@ -1054,20 +1067,6 @@ typedef struct {
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* draws, double* stats, double* values,
-                          const stanli_run_callbacks* callbacks, char* err,
-                          size_t err_len);
-
-/* Single-path Pathfinder: unconstrained draws plus optional constrained output
- * rows (`values`), log densities, summary, `callbacks->path`, and
- * `callbacks->poll`. */
-#define STANLI_PATHFINDER_KHAT 0
-#define STANLI_PATHFINDER_SELECTED_ITER 1
-#define STANLI_PATHFINDER_SELECTED_ELBO 2
-#define STANLI_PATHFINDER_ELAPSED_MS 3
-#define STANLI_N_PATHFINDER_SUMMARY 4
-int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
-                          int num_draws, double* draws, double* lp,
-                          double* lp_approx, double* values, double* summary,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
 
@@ -1205,9 +1204,17 @@ void stanli_pathfinder_opts_init(stanli_pathfinder_opts* o);
 int stanli_pathfinder_opts_check(const stanli_pathfinder_opts* o, char* err,
                                  size_t err_len);
 int64_t stanli_pathfinder_max_draws(const stanli_pathfinder_opts* o);
+/* Optional `summary` receives STANLI_N_PATHFINDER_SUMMARY doubles indexed by
+ * the STANLI_PATHFINDER_* constants below. `callbacks->path` receives each
+ * recorded L-BFGS iterate (iter, lp) when non-null. */
+#define STANLI_PATHFINDER_KHAT 0
+#define STANLI_PATHFINDER_SELECTED_ITER 1
+#define STANLI_PATHFINDER_SELECTED_ELBO 2
+#define STANLI_PATHFINDER_ELAPSED_MS 3
+#define STANLI_N_PATHFINDER_SUMMARY 4
 int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
                       double* values, double* lp, double* lp_approx,
-                      double* path, int64_t* n_draws,
+                      double* path, int64_t* n_draws, double* summary,
                       const stanli_run_callbacks* callbacks, char* err,
                       size_t err_len);
 

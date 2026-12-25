@@ -393,7 +393,17 @@ void test_iteration_limit_warnings() {
 }
 
 void test_pathfinder_mean() {
-  stanli_model* m = from_stan(centred_code, centred_data(12, 10));
+  const char* unconstrained_code = R"(
+parameters {
+  real mu;
+  vector[14] a;
+}
+model {
+  mu ~ std_normal();
+  a ~ std_normal();
+}
+)";
+  stanli_model* m = from_stan(unconstrained_code, "{}");
   if (!m) return;
   const int64_t n = stanli_n_unconstrained(m);
   const int num_draws = 1000;
@@ -408,11 +418,20 @@ void test_pathfinder_mean() {
   expect_true(std::string("stanli_pathfinder_mean: ") + err,
               rc == 0 && interrupted == 0);
 
+  // Verify stanli_pathfinder_mean matches the mean of finite draws from
+  // stanli_pathfinder on an unconstrained model (where constrained output
+  // columns match unconstrained parameters).
+  stanli_pathfinder_opts po;
+  stanli_pathfinder_opts_init(&po);
+  po.seed = 1u;
+  po.chain_id = 1;
+  po.num_draws = num_draws;
   std::vector<double> draws((size_t)num_draws * (size_t)n, 0.0);
-  rc =
-      stanli_run_pathfinder(m, 1u, 1, num_draws, draws.data(), nullptr, nullptr,
-                            nullptr, nullptr, nullptr, err, sizeof err);
-  expect_true(std::string("stanli_run_pathfinder: ") + err, rc == 0);
+  int64_t n_draws = 0;
+  rc = stanli_pathfinder(m, &po, draws.data(), nullptr, nullptr, nullptr,
+                         &n_draws, nullptr, nullptr, err, sizeof err);
+  expect_true(std::string("stanli_pathfinder: ") + err,
+              rc == 0 && n_draws == num_draws);
   std::vector<double> ref(n, 0.0);
   int64_t n_finite = 0;
   for (int s = 0; s < num_draws; ++s) {

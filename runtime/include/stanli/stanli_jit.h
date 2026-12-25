@@ -160,9 +160,9 @@ typedef struct stanli_jit_jacobian_io {
     stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
   X(BLOCK_HYPOT, jit_block_hypot, block_hypot, Binary, Hypot, 2,               \
     stanli_jit_block_binary_fn, 0, 0, -1, 0)                                   \
-  X(BLOCK_PHI, jit_block_phi, block_phi, Unary, Table, 1,                      \
+  X(BLOCK_PHI, jit_block_phi, block_phi, Unary, Phi, 1,                        \
     stanli_jit_block_unary_fn, 0, 1, -1, 0)                                    \
-  X(BLOCK_INV_PHI, jit_block_inv_phi, block_inv_phi, Unary, Table, 1,          \
+  X(BLOCK_INV_PHI, jit_block_inv_phi, block_inv_phi, Unary, InvPhi, 1,         \
     stanli_jit_block_unary_fn, 0, 1, -1, 0)
 
 typedef enum stanli_jit_fn_id {

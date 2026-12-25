@@ -196,6 +196,15 @@ function diagnose(M, req) {
 // and a chain given the same pair start from the exact same point.
 function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
   return withWasmScope(M, (scope) => {
+    const po = structLayout(M, "stanli_pathfinder_opts");
+    const optsPtr = scope.alloc(po.size);
+    M._stanli_pathfinder_opts_init(optsPtr);
+    new Uint32Array(M.HEAPF64.buffer, optsPtr + po.fields.seed, 1)[0] =
+        req.seed >>> 0;
+    new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields.chain_id, 1)[0] =
+        chainIdOf(req);
+    new Int32Array(M.HEAPF64.buffer, optsPtr + po.fields.num_draws, 1)[0] =
+        samples;
     const valuesPtr = scope.alloc(8 * samples * width);
     const sumPtr = scope.alloc(8 * 4);
     const path = [];
@@ -207,9 +216,9 @@ function samplePathfinder(M, model, req, samples, width, errPtr, errLen) {
       if (req.live) postMessage({ live: { phase: "path", iter, lp } });
     }, "vidi");
     new Uint32Array(M.HEAPF64.buffer, runCbPtr + co.fields.path, 1)[0] = cbPtr;
-    const rc = M._stanli_run_pathfinder(
-        model, req.seed >>> 0, chainIdOf(req), samples, 0, 0, 0,
-        valuesPtr, sumPtr, runCbPtr, errPtr, errLen);
+    const rc = M._stanli_pathfinder(
+        model, optsPtr, valuesPtr, 0, 0, 0, 0, sumPtr, runCbPtr, errPtr,
+        errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     const sum = Array.from(M.HEAPF64.subarray(sumPtr / 8, sumPtr / 8 + 4));
     return {

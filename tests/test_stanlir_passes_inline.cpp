@@ -716,6 +716,7 @@ void test_inline_int_error_messages() {
             lambda.scalar = true;
             payload->arguments = {y, lambda};
             payload->kernel = find_kernel(OP_POISSON_LPMF);
+            payload->is_planned = true;
             payload->variant = mode;
             payload->idata = {0};
             payload->slots = {{0, 0}};

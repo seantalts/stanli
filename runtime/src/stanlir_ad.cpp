@@ -75,6 +75,51 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
                       std::vector<int32_t> idata,
                       std::shared_ptr<const void> udata, KernelSite* site) {
   if (in_len.size() > 6) return false;
+  if (is_stdlib_density_id(opcode)) {
+    const int n_real = stdlib_density_real_arity(opcode);
+    using BwdFn = void (*)(KernelCtx&);
+    using ScratchFn = int64_t (*)(const KernelShape&);
+    BwdFn bwd = nullptr;
+    ScratchFn scratch_fn = nullptr;
+    switch (n_real) {
+      case 1:
+        bwd = &dens::density_bwd<1>;
+        scratch_fn = &dens::density_scratch<1>;
+        break;
+      case 2:
+        bwd = &dens::density_bwd<2>;
+        scratch_fn = &dens::density_scratch<2>;
+        break;
+      case 3:
+        bwd = &dens::density_bwd<3>;
+        scratch_fn = &dens::density_scratch<3>;
+        break;
+      case 4:
+        bwd = &dens::density_bwd<4>;
+        scratch_fn = &dens::density_scratch<4>;
+        break;
+      default:
+        return false;
+    }
+    KernelSite s;
+    s.opcode = opcode;
+    s.variant = variant;
+    s.n_in = (uint8_t)in_len.size();
+    s.forward = nullptr;
+    s.backward = bwd;
+    s.primal_reads = backward_reads_none;
+    s.adj_overwrite = nullptr;
+    s.idata = std::move(idata);
+    s.udata = std::move(udata);
+    for (size_t j = 0; j < in_len.size(); ++j) s.in_len[j] = in_len[j];
+    s.out_len = out_len;
+    s.make_state = nullptr;
+    s.stateful = false;
+    s.scratch_len = scratch_fn(kernel_shape(s, false));
+    if (s.scratch_len < 0) return false;
+    *site = std::move(s);
+    return true;
+  }
   const Kernel* k = find_kernel(opcode);
   if (k == nullptr || k->forward == nullptr) return false;
   KernelSite s;

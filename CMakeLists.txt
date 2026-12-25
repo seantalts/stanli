@@ -599,7 +599,12 @@ add_library(stanli_shared SHARED
   $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>
   $<TARGET_OBJECTS:stanli_tbb_stub>)
-target_include_directories(stanli_shared PUBLIC runtime/include libs/veclift/include)
+include(GNUInstallDirs)
+target_include_directories(stanli_shared
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/runtime/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/libs/veclift/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 # ${CMAKE_DL_LIBS}: the embedded OCaml runtime uses dlopen.
 target_link_libraries(stanli_shared
                       PUBLIC stanmath sundials Threads::Threads ${CMAKE_DL_LIBS})
@@ -857,11 +862,12 @@ if(EMSCRIPTEN)
     _stanli_n_output_columns
     _stanli_n_unconstrained
     _stanli_output_column_name
+    _stanli_pathfinder
     _stanli_pathfinder_init_opts_check
     _stanli_pathfinder_init_opts_init
     _stanli_pathfinder_inits
+    _stanli_pathfinder_opts_init
     _stanli_run_callbacks_init
-    _stanli_run_pathfinder
     _stanli_sample
     _stanli_sample_opts_init
     _stanli_sample_walnuts
@@ -1635,10 +1641,9 @@ if(STANLI_STANC_EXECUTABLE AND EXISTS "${STANLI_STANC_EXECUTABLE}")
 endif()
 
 # Installable: the native sampler, the parity checker, the shared
-# library the language bindings load, and the headers a C++ caller
-# needs. `cmake --install build-rel --prefix ...` is the whole story;
+# library the language bindings load, and the public C API header.
+# `cmake --install build-rel --prefix ...` is the whole story;
 # the Python wheel does its own copying (tools/build_wheel.sh).
-include(GNUInstallDirs)
 install(TARGETS stanli_cli stanli_run stanli_check
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT NativeTools)
 # Sanitizer builds share the instrumented core to keep test links small.
@@ -1668,10 +1673,8 @@ install(TARGETS stanli_shared
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(DIRECTORY runtime/include/stanli
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(DIRECTORY libs/veclift/include/veclift
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES runtime/include/stanli/capi.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/stanli)
 
 if(STANLI_EMBED_OBJECT OR STANLI_PORTABLE_COMPILER)
   set(_stanli_deploy_stanc "${_stanli_stanc_legacy}")

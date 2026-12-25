@@ -560,6 +560,8 @@ bool calls_checked_math(const Op& op) {
         case UnaryOp::Log1pExp:
         case UnaryOp::InvLogit:
         case UnaryOp::Logit:
+        case UnaryOp::Phi:
+        case UnaryOp::InvPhi:
         case UnaryOp::Table:
           return true;
         default:

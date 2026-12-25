@@ -99,6 +99,11 @@ function makeMockWasm(overrides = {}) {
     ["stanli_pathfinder_init_opts", "num_elbo_draws", 8, 4, 24],
     ["stanli_pathfinder_init_opts", "history_size", 12, 4, 24],
     ["stanli_pathfinder_init_opts", "init_radius", 16, 8, 24],
+    ["stanli_pathfinder_opts", "struct_size", 0, 4, 128],
+    ["stanli_pathfinder_opts", "seed", 4, 4, 128],
+    ["stanli_pathfinder_opts", "chain_id", 8, 4, 128],
+    ["stanli_pathfinder_opts", "num_paths", 12, 4, 128],
+    ["stanli_pathfinder_opts", "num_draws", 16, 4, 128],
     ["stanli_walnuts_opts", "struct_size", 0, 4, 40],
     ["stanli_walnuts_opts", "seed", 4, 4, 40],
     ["stanli_walnuts_opts", "chain_id", 8, 4, 40],
@@ -271,16 +276,24 @@ function makeMockWasm(overrides = {}) {
       }
       return 0;
     },
-    // As in capi.cpp: null draws, lp, lp_approx, values, summary are optional,
-    // and C++ writes constrained/write_array rows with cooperative polling.
-    _stanli_run_pathfinder: (
-        _m, _s, chainId, numDraws, drawsPtr, _lp, _lpa, valuesPtr, sumPtr,
+    _stanli_pathfinder_opts_init: (ptr) => {
+      new Uint8Array(buf, ptr, 128).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 128;
+      new Int32Array(buf, ptr + 12, 1)[0] = 1;
+      new Int32Array(buf, ptr + 16, 1)[0] = 1000;
+    },
+    // As in capi.cpp: null values, lp, lp_approx, path, n_draws, summary are
+    // optional, and C++ writes constrained/write_array rows with cooperative
+    // polling.
+    _stanli_pathfinder: (
+        _m, optsPtr, valuesPtr, _lp, _lpa, _path, _nDraws, sumPtr,
         runCbPtr, errPtr, errLen) => {
+      const chainId = new Int32Array(buf, optsPtr + 8, 1)[0];
+      const numDraws = new Int32Array(buf, optsPtr + 16, 1)[0];
       const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 24, 1)[0] : 0;
       const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;
       const interruptedPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 28, 1)[0] : 0;
       sawChain("pathfinder", chainId);
-      assert.equal(drawsPtr, 0);
       if (overrides.failPathfinder) {
         writeCString(errPtr, "pathfinder failed", errLen);
         return -1;

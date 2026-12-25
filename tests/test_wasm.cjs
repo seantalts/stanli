@@ -285,18 +285,26 @@ createStanli().then((M) => {
   M._free(intrPtr);
   M._free(valuesPtr);
 
-  // Pathfinder through the entry the worker calls, including the
-  // per-iterate callback: the path is the only way that data leaves the
-  // service, so a silent no-op callback would be an empty plot with no
-  // other symptom.
+  // Pathfinder through the canonical entry the worker calls, including the
+  // per-iterate callback, summary metadata, and cooperative poll interruption.
+  const pfOptsLayout = layoutOf("stanli_pathfinder_opts");
+  const pfOptsPtr = M._malloc(pfOptsLayout.size);
+  M._stanli_pathfinder_opts_init(pfOptsPtr);
+  new Uint32Array(M.HEAPF64.buffer, pfOptsPtr + pfOptsLayout.fields.seed, 1)[0] = 1;
+  new Int32Array(M.HEAPF64.buffer, pfOptsPtr + pfOptsLayout.fields.chain_id, 1)[0] = 1;
+  new Int32Array(M.HEAPF64.buffer, pfOptsPtr + pfOptsLayout.fields.num_draws, 1)[0] = samples;
   const sumPtr = M._malloc(8 * 4);
+  const pfValsPtr = M._malloc(8 * samples * nOut);
+  const pfNDrawsPtr = M._malloc(8);
+  const pfIntrPtr = M._malloc(4);
   const pfRunCbPtr = M._malloc(coLayout.size);
   M._stanli_run_callbacks_init(pfRunCbPtr);
   const climb = [];
   const cbPtr = M.addFunction((iter, plp) => climb.push([iter, plp]), "vidi");
   new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.path, 1)[0] = cbPtr;
-  const rcP = M._stanli_run_pathfinder(model, 1, 1, samples, drawsPtr, 0, 0, 0,
-                                       sumPtr, pfRunCbPtr, errPtr, errLen);
+  const rcP = M._stanli_pathfinder(model, pfOptsPtr, pfValsPtr, 0, 0, 0,
+                                   pfNDrawsPtr, sumPtr, pfRunCbPtr, errPtr,
+                                   errLen);
   M.removeFunction(cbPtr);
   if (rcP !== 0) fail("pathfinder: " + M.UTF8ToString(errPtr));
   if (climb.length < 2) fail("pathfinder path has " + climb.length + " iterates");
@@ -308,17 +316,14 @@ createStanli().then((M) => {
     fail("pathfinder selected iterate " + selected);
   let muSumP = 0;
   for (let s = 0; s < samples; ++s) {
-    M._stanli_constrain(model, drawsPtr + 8 * s * n, rowPtr);
-    const v = M.HEAPF64[rowPtr / 8 + muIdx];
+    const v = M.HEAPF64[pfValsPtr / 8 + s * nOut + muIdx];
     if (!Number.isFinite(v)) fail("pathfinder nonfinite draw " + s);
     muSumP += v;
   }
   const muP = muSumP / samples;
   const pfMs = M.HEAPF64[sumPtr / 8 + 3];
 
-  // Pathfinder values with cooperative poll interruption.
-  const pfValsPtr = M._malloc(8 * samples * nOut);
-  const pfIntrPtr = M._malloc(4);
+  // Repeat with cooperative poll interruption check.
   new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = -1;
   const pfSum2Ptr = M._malloc(8 * 4);
   const climb2 = [];
@@ -326,49 +331,37 @@ createStanli().then((M) => {
   M._stanli_run_callbacks_init(pfRunCbPtr);
   new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.path, 1)[0] = cbPtr2;
   new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.interrupted, 1)[0] = pfIntrPtr;
-  const rcPV = M._stanli_run_pathfinder(
-      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, pfRunCbPtr, errPtr,
-      errLen);
+  const rcPV = M._stanli_pathfinder(
+      model, pfOptsPtr, pfValsPtr, 0, 0, 0, pfNDrawsPtr, pfSum2Ptr, pfRunCbPtr,
+      errPtr, errLen);
   M.removeFunction(cbPtr2);
-  if (rcPV !== 0) fail("run_pathfinder values: " + M.UTF8ToString(errPtr));
+  if (rcPV !== 0) fail("pathfinder repeat: " + M.UTF8ToString(errPtr));
   if (new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 0)
-    fail("run_pathfinder unexpectedly interrupted");
+    fail("pathfinder unexpectedly interrupted");
   if (climb2.length !== climb.length ||
       M.HEAPF64[pfSum2Ptr / 8] !== khat ||
       M.HEAPF64[pfSum2Ptr / 8 + 1] !== selected)
-    fail("run_pathfinder summary/path mismatch");
-  const useWaP = Number(M._stanli_wa_n_columns(model)) > 0;
-  const waRowPtr = M._malloc(8 * nOut);
-  if (useWaP) M._stanli_wa_seed(model, 1, 1);
-  for (let s = 0; s < samples; ++s) {
-    const rcRow = useWaP
-        ? M._stanli_wa_row(model, drawsPtr + 8 * s * n, waRowPtr)
-        : M._stanli_constrain(model, drawsPtr + 8 * s * n, waRowPtr);
-    if (rcRow !== 0) fail("pathfinder expected row " + s + " rc " + rcRow);
-    for (let j = 0; j < nOut; ++j) {
-      if (M.HEAPF64[pfValsPtr / 8 + s * nOut + j] !== M.HEAPF64[waRowPtr / 8 + j])
-        fail("run_pathfinder row " + s + " col " + j + " mismatch");
-    }
-  }
-  M._free(waRowPtr);
+    fail("pathfinder summary/path mismatch");
   let pfPollCalls = 0;
   const pfStopPoll = M.addFunction(() => { ++pfPollCalls; return 1; }, "ii");
   new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] = 0;
   M._stanli_run_callbacks_init(pfRunCbPtr);
   new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.poll, 1)[0] = pfStopPoll;
   new Uint32Array(M.HEAPF64.buffer, pfRunCbPtr + coLayout.fields.interrupted, 1)[0] = pfIntrPtr;
-  const rcPP = M._stanli_run_pathfinder(
-      model, 1, 1, samples, 0, 0, 0, pfValsPtr, pfSum2Ptr, pfRunCbPtr, errPtr,
-      errLen);
+  const rcPP = M._stanli_pathfinder(
+      model, pfOptsPtr, pfValsPtr, 0, 0, 0, pfNDrawsPtr, pfSum2Ptr, pfRunCbPtr,
+      errPtr, errLen);
   M.removeFunction(pfStopPoll);
   if (rcPP !== 0 || new Int32Array(M.HEAPF64.buffer, pfIntrPtr, 1)[0] !== 1 ||
       pfPollCalls < 1)
-    fail("run_pathfinder cooperative poll failed");
+    fail("pathfinder cooperative poll failed");
   M._free(pfRunCbPtr);
   M._free(pfSum2Ptr);
   M._free(pfIntrPtr);
+  M._free(pfNDrawsPtr);
   M._free(pfValsPtr);
   M._free(sumPtr);
+  M._free(pfOptsPtr);
 
   // The web initialization handoff: Pathfinder writes one unconstrained
   // point, then stanli_sample starts NUTS from that buffer.

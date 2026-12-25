@@ -6471,10 +6471,8 @@ void test_block_logit_hypot_phi_inv_phi() {
         const ValueId hy =
             b.binary(BinaryOp::Hypot, b.binary(BinaryOp::Add, a, xi),
                      b.binary(BinaryOp::Add, bp, xi));
-        const ValueId ph = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                   {xi}, Type::scalar(), OP_PHI);
-        const ValueId ip = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                   {pi}, Type::scalar(), OP_INV_PHI);
+        const ValueId ph = b.unary(UnaryOp::Phi, xi);
+        const ValueId ip = b.unary(UnaryOp::InvPhi, pi);
         b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, lg, hy),
                               b.binary(BinaryOp::Add, ph, ip)));
         return std::vector<ValueId>{};
@@ -12858,9 +12856,7 @@ void test_wave2a_active_if_inv_phi_invar() {
                      b.if_else(
                          cond,
                          [&]() {
-                           const ValueId v =
-                               b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                       {p}, Type::scalar(), OP_INV_PHI);
+                           const ValueId v = b.unary(UnaryOp::InvPhi, p);
                            b.target_add(v);
                            return std::vector<ValueId>{};
                          },
@@ -12952,9 +12948,7 @@ void test_wave2a_active_if_inv_phi_mixed_tail() {
                      b.if_else(
                          cond,
                          [&]() {
-                           const ValueId v =
-                               b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                       {xi}, Type::scalar(), OP_INV_PHI);
+                           const ValueId v = b.unary(UnaryOp::InvPhi, xi);
                            b.target_add(v);
                            return std::vector<ValueId>{};
                          },

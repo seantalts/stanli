@@ -2694,8 +2694,8 @@ SEXP stanli_r_pathfinder(SEXP m, SEXP optlist, SEXP inits) {
   cb.log_user = &log;
   cb.poll = sample_poll;
   cb.interrupted = &interrupted;
-  const int rc = p_pathfinder(mm, &o, raw, lp, lp_approx, path, &rows, &cb, err,
-                              sizeof err);
+  const int rc = p_pathfinder(mm, &o, raw, lp, lp_approx, path, &rows, NULL,
+                              &cb, err, sizeof err);
   flush_messages();
   if (rc != 0) error("pathfinder failed: %s", err[0] ? err : "(no message)");
   if (interrupted || poll_aborted) return interrupted_result();

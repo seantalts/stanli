@@ -210,23 +210,35 @@ static int abi9_diagnose_counts(const double* draws, int64_t nc, int64_t nd,
              : 1;
 }
 static int abi9_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
-                               int num_draws, double* draws, double* lp,
+                               int num_draws, double* values, double* lp,
                                double* lpa, double* sum, stanli_path_cb path,
                                void* path_user, char* err, size_t err_len) {
+  stanli_pathfinder_opts po;
+  stanli_pathfinder_opts_init(&po);
+  po.seed = seed;
+  po.chain_id = chain_id;
+  po.num_draws = num_draws;
+  int64_t got = 0;
   auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     nullptr, nullptr, path, path_user);
-  return stanli_run_pathfinder(m, seed, chain_id, num_draws, draws, lp, lpa,
-                               nullptr, sum, &cb, err, err_len);
+  return stanli_pathfinder(m, &po, values, lp, lpa, nullptr, &got, sum, &cb,
+                           err, err_len);
 }
 static int abi9_run_pathfinder_values_with_poll(
-    stanli_model* m, uint32_t seed, int chain_id, int num_draws, double* draws,
-    double* lp, double* lpa, double* values, double* sum, stanli_path_cb path,
-    void* path_user, stanli_sample_poll_cb poll, void* poll_user,
-    int* interrupted, char* err, size_t err_len) {
+    stanli_model* m, uint32_t seed, int chain_id, int num_draws, double* values,
+    double* lp, double* lpa, double* sum, stanli_path_cb path, void* path_user,
+    stanli_sample_poll_cb poll, void* poll_user, int* interrupted, char* err,
+    size_t err_len) {
+  stanli_pathfinder_opts po;
+  stanli_pathfinder_opts_init(&po);
+  po.seed = seed;
+  po.chain_id = chain_id;
+  po.num_draws = num_draws;
+  int64_t got = 0;
   auto cb = abi9_cb(poll, poll_user, nullptr, nullptr, nullptr, nullptr,
                     nullptr, nullptr, path, path_user, interrupted);
-  return stanli_run_pathfinder(m, seed, chain_id, num_draws, draws, lp, lpa,
-                               values, sum, &cb, err, err_len);
+  return stanli_pathfinder(m, &po, values, lp, lpa, nullptr, &got, sum, &cb,
+                           err, err_len);
 }
 static int abi9_pathfinder_inits(stanli_model* m, uint32_t seed, int chain_id,
                                  int chains, int ni, int ne, int hs, double ir,
@@ -864,8 +876,9 @@ void expect_pathfinder() {
     return;
   }
   const int64_t n = stanli_n_unconstrained(model);
+  const int64_t width = stanli_n_output_columns(model);
   const int num_draws = 200;
-  std::vector<double> draws((size_t)(num_draws * n));
+  std::vector<double> draws((size_t)(num_draws * width));
   std::vector<double> lp(num_draws), lp_approx(num_draws);
   double summary[STANLI_N_PATHFINDER_SUMMARY]{};
   std::vector<std::pair<int32_t, double>> path;
@@ -908,38 +921,68 @@ void expect_pathfinder() {
                 selected);
   }
 
-  // stanli_run_pathfinder_values_with_poll: writes constrained output rows
-  // matching stanli_run_pathfinder + stanli_constrain, matches path and
-  // summary, and supports cooperative poll interruption.
+  // Repeat with cooperative poll interruption and check determinism of values,
+  // path, and summary metadata.
   {
-    const int64_t width = stanli_n_output_columns(model);
-    const bool use_wa = stanli_wa_n_columns(model) > 0;
     std::vector<double> values((size_t)(num_draws * width), 0.0);
-    std::vector<double> expected((size_t)(num_draws * width), 0.0);
-    if (use_wa) abi9_wa_seed_chain(model, 4242, 1);
-    for (int s = 0; s < num_draws; ++s) {
-      const int rrc = use_wa ? stanli_wa_row(model, draws.data() + s * n,
-                                             expected.data() + s * width)
-                             : stanli_constrain(model, draws.data() + s * n,
-                                                expected.data() + s * width);
-      expect_true("pathfinder expected row", rrc == 0);
-    }
     double summary_v[STANLI_N_PATHFINDER_SUMMARY]{};
     std::vector<std::pair<int32_t, double>> path_v;
     int interrupted = -1;
     const int rc_v = abi9_run_pathfinder_values_with_poll(
-        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
-        summary_v, on_iter, &path_v, nullptr, nullptr, &interrupted, err,
-        sizeof err);
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_v,
+        on_iter, &path_v, nullptr, nullptr, &interrupted, err, sizeof err);
     expect_true(std::string("pathfinder_values_with_poll: ") + err,
                 rc_v == 0 && interrupted == 0);
-    expect_true("pathfinder_values_with_poll values match", values == expected);
+    expect_true("pathfinder_values_with_poll values match", values == draws);
     expect_true("pathfinder_values_with_poll path matches", path_v == path);
     expect_true("pathfinder_values_with_poll summary matches",
                 summary_v[STANLI_PATHFINDER_KHAT] == khat &&
                     summary_v[STANLI_PATHFINDER_SELECTED_ITER] == selected &&
                     summary_v[STANLI_PATHFINDER_SELECTED_ELBO] ==
                         summary[STANLI_PATHFINDER_SELECTED_ELBO]);
+
+    double summary_np[STANLI_N_PATHFINDER_SUMMARY]{};
+    const int rc_np = abi9_run_pathfinder_values_with_poll(
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_np,
+        nullptr, nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+    expect_true("pathfinder without path cb matches selected_iter/elbo",
+                rc_np == 0 &&
+                    summary_np[STANLI_PATHFINDER_SELECTED_ITER] == selected &&
+                    summary_np[STANLI_PATHFINDER_SELECTED_ELBO] ==
+                        summary[STANLI_PATHFINDER_SELECTED_ELBO]);
+
+    if (stanli_has_embedded_stanc()) {
+      char* mir1 = abi9_stan_to_mir_with_opts(
+          "parameters { real x; } model { x ~ normal(0, 1); }", nullptr, 0, err,
+          sizeof err);
+      expect_true("pathfinder 1d compile", mir1 != nullptr);
+      if (mir1 != nullptr) {
+        stanli_model* m1 =
+            stanli_model_new_with_opts(mir1, "{}", nullptr, err, sizeof err);
+        stanli_string_free(mir1);
+        expect_true("pathfinder 1d model", m1 != nullptr);
+        if (m1 != nullptr) {
+          std::vector<double> vals1(30);
+          double s_with[STANLI_N_PATHFINDER_SUMMARY]{};
+          double s_without[STANLI_N_PATHFINDER_SUMMARY]{};
+          std::vector<std::pair<int32_t, double>> p1;
+          const int r1 = abi9_run_pathfinder_values_with_poll(
+              m1, 1, 1, 30, vals1.data(), nullptr, nullptr, s_with, on_iter,
+              &p1, nullptr, nullptr, nullptr, err, sizeof err);
+          const int r2 = abi9_run_pathfinder_values_with_poll(
+              m1, 1, 1, 30, vals1.data(), nullptr, nullptr, s_without, nullptr,
+              nullptr, nullptr, nullptr, nullptr, err, sizeof err);
+          const double sel1 = s_with[STANLI_PATHFINDER_SELECTED_ITER];
+          expect_true("pathfinder 1d selected_iter invariant with/without path",
+                      r1 == 0 && r2 == 0 &&
+                          sel1 == s_without[STANLI_PATHFINDER_SELECTED_ITER] &&
+                          sel1 >= 0 && sel1 < (double)p1.size() &&
+                          s_with[STANLI_PATHFINDER_SELECTED_ELBO] ==
+                              s_without[STANLI_PATHFINDER_SELECTED_ELBO]);
+          stanli_model_free(m1);
+        }
+      }
+    }
 
     int poll_calls = 0;
     const auto stop_now = [](void* user) -> int {
@@ -948,14 +991,13 @@ void expect_pathfinder() {
     };
     interrupted = 0;
     const int rc_i = abi9_run_pathfinder_values_with_poll(
-        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
-        summary_v, nullptr, nullptr, stop_now, &poll_calls, &interrupted, err,
-        sizeof err);
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_v,
+        nullptr, nullptr, stop_now, &poll_calls, &interrupted, err, sizeof err);
     expect_true("pathfinder_values_with_poll interrupts cleanly",
                 rc_i == 0 && interrupted == 1 && poll_calls >= 1);
 
     // Cooperative poll is also checked between output rows during
-    // constrained / generated-quantity materialization.
+    // materialization.
     struct RowPollState {
       int calls = 0;
       int interrupt_after = std::numeric_limits<int>::max();
@@ -967,18 +1009,16 @@ void expect_pathfinder() {
     };
     interrupted = -1;
     const int rc_cnt = abi9_run_pathfinder_values_with_poll(
-        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
-        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
-        sizeof err);
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_v,
+        nullptr, nullptr, count_poll, &rps, &interrupted, err, sizeof err);
     expect_true("pathfinder_values_with_poll polls per output row",
                 rc_cnt == 0 && interrupted == 0 && rps.calls > num_draws);
     rps = {0, std::max(1, rps.calls - num_draws / 2)};
     interrupted = 0;
     std::fill(values.begin(), values.end(), -999.0);
     const int rc_mid = abi9_run_pathfinder_values_with_poll(
-        model, 4242, 1, num_draws, nullptr, nullptr, nullptr, values.data(),
-        summary_v, nullptr, nullptr, count_poll, &rps, &interrupted, err,
-        sizeof err);
+        model, 4242, 1, num_draws, values.data(), nullptr, nullptr, summary_v,
+        nullptr, nullptr, count_poll, &rps, &interrupted, err, sizeof err);
     expect_true("pathfinder_values_with_poll interrupts during row loop",
                 rc_mid == 0 && interrupted == 1 && values.back() == -999.0);
   }
@@ -994,26 +1034,22 @@ void expect_pathfinder() {
     expect_true(std::string("pathfinder gq model compiled: ") + cerr,
                 gq_model != nullptr);
     if (gq_model != nullptr) {
-      const int64_t gn = stanli_n_unconstrained(gq_model);
       const int64_t gwidth = stanli_n_output_columns(gq_model);
-      std::vector<double> gdraws((size_t)(20 * gn));
-      std::vector<double> gexp((size_t)(20 * gwidth));
       std::vector<double> gvals((size_t)(20 * gwidth), 0.0);
+      std::vector<double> gvals2((size_t)(20 * gwidth), 0.0);
       expect_true("pathfinder gq baseline",
-                  abi9_run_pathfinder(gq_model, 17, 2, 20, gdraws.data(),
+                  abi9_run_pathfinder(gq_model, 17, 2, 20, gvals.data(),
                                       nullptr, nullptr, nullptr, nullptr,
                                       nullptr, cerr, sizeof cerr) == 0);
-      abi9_wa_seed_chain(gq_model, 17, 2);
-      for (int s = 0; s < 20; ++s)
-        expect_true("pathfinder gq wa_row",
-                    stanli_wa_row(gq_model, gdraws.data() + s * gn,
-                                  gexp.data() + s * gwidth) == 0);
-      expect_true("pathfinder gq values_with_poll",
+      expect_true("pathfinder gq repeat",
                   abi9_run_pathfinder_values_with_poll(
-                      gq_model, 17, 2, 20, nullptr, nullptr, nullptr,
-                      gvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
-                      nullptr, cerr, sizeof cerr) == 0);
-      expect_true("pathfinder gq values match write_array", gvals == gexp);
+                      gq_model, 17, 2, 20, gvals2.data(), nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      cerr, sizeof cerr) == 0);
+      expect_true("pathfinder gq values reproduce", gvals == gvals2);
+      bool gq_finite = true;
+      for (double v : gvals) gq_finite &= std::isfinite(v);
+      expect_true("pathfinder gq values finite", gq_finite);
       stanli_model_free(gq_model);
     }
 
@@ -1031,9 +1067,9 @@ void expect_pathfinder() {
       std::vector<double> rvals((size_t)(10 * rwidth), 0.0);
       expect_true("pathfinder rejected write_array succeeds with NaN rows",
                   abi9_run_pathfinder_values_with_poll(
-                      rej_model, 17, 1, 10, nullptr, nullptr, nullptr,
-                      rvals.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
-                      nullptr, cerr, sizeof cerr) == 0);
+                      rej_model, 17, 1, 10, rvals.data(), nullptr, nullptr,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      cerr, sizeof cerr) == 0);
       bool all_nan = true;
       for (double v : rvals) all_nan &= std::isnan(v);
       expect_true("pathfinder rejected write_array filled NaN", all_nan);
@@ -8588,8 +8624,50 @@ void test_cran_limit_cores_parser() {
 }
 
 void test_abi9_struct_size_has_print_and_grad() {
-  expect_true("ABI version is 9",
-              STANLI_ABI_VERSION == 9 && stanli_abi_version() == 9);
+  expect_true("ABI version is 10",
+              STANLI_ABI_VERSION == 10 && stanli_abi_version() == 10);
+  {
+    // stanli_ebfmi: chain-major (n_chains, n_draws, STANLI_N_SAMPLER_COLS).
+    const double e0[4] = {1.0, 2.0, 1.0, 0.0};
+    const double e1[4] = {5.0, 5.0, 5.0, 5.0};
+    std::vector<double> stats((size_t)(2 * 4 * STANLI_N_SAMPLER_COLS), 0.0);
+    for (int i = 0; i < 4; ++i) {
+      stats[(size_t)(i * STANLI_N_SAMPLER_COLS + 6)] = e0[i];
+      stats[(size_t)((4 + i) * STANLI_N_SAMPLER_COLS + 6)] = e1[i];
+    }
+    double out[2] = {-1.0, -1.0};
+    expect_true("stanli_ebfmi ok", stanli_ebfmi(stats.data(), 2, 4, out) == 0);
+    expect_true("stanli_ebfmi hand value", std::fabs(out[0] - 1.5) < 1e-15);
+    expect_true("stanli_ebfmi flat chain is NaN", std::isnan(out[1]));
+    expect_true("stanli_ebfmi bad args",
+                stanli_ebfmi(nullptr, -1, 4, out) != 0);
+    double empty_out[2] = {0.0, 0.0};
+    expect_true("stanli_ebfmi zero draws ok",
+                stanli_ebfmi(nullptr, 2, 0, empty_out) == 0 &&
+                    std::isnan(empty_out[0]) && std::isnan(empty_out[1]));
+    // stanli_format_summary: two-call sizing matches output.
+    const char* names[1] = {"mu"};
+    double row[STANLI_N_SUMMARY_STATS]{};
+    row[STANLI_STAT_MEAN] = 1.0;
+    row[STANLI_STAT_MCSE_MEAN] = 0.1;
+    row[STANLI_STAT_SD] = 0.5;
+    row[STANLI_STAT_MCSE_SD] = 0.02;
+    row[STANLI_STAT_Q5] = 0.2;
+    row[STANLI_STAT_Q50] = 1.0;
+    row[STANLI_STAT_Q95] = 1.8;
+    row[STANLI_STAT_ESS_BULK] = 100.0;
+    row[STANLI_STAT_ESS_TAIL] = 200.0;
+    row[STANLI_STAT_RHAT] = 1.001;
+    const int64_t need = stanli_format_summary(names, row, 1, nullptr, 0);
+    expect_true("stanli_format_summary need > 1", need > 1);
+    std::string buf((size_t)need, '\0');
+    const int64_t got =
+        stanli_format_summary(names, row, 1, buf.data(), buf.size());
+    expect_true("stanli_format_summary size matches", got == need);
+    expect_true("stanli_format_summary contains header and param",
+                buf.find("ESS_bulk") != std::string::npos &&
+                    buf.find("mu") != std::string::npos);
+  }
   if (!stanli_has_embedded_stanc()) return;
 
   // stanli_model_has_print across plain, TD, model, TP, GQ, and UDF print.
@@ -8988,14 +9066,13 @@ void test_capi_null_handle_matrix() {
                               sizeof err) != 0 &&
                 stanli_sample_walnuts(nullptr, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, err, sizeof err) != 0 &&
-                stanli_run_pathfinder(nullptr, 1, 1, 1, nullptr, nullptr,
-                                      nullptr, nullptr, nullptr, nullptr, err,
-                                      sizeof err) != 0 &&
                 stanli_pathfinder_inits(nullptr, 1, 1, 1, nullptr, nullptr,
                                         nullptr, err, sizeof err) != 0 &&
                 stanli_pathfinder_mean(nullptr, 1, 1, 1, nullptr, nullptr, err,
                                        sizeof err) != 0 &&
                 stanli_summary_stats(nullptr, 1, 1, 1, nullptr) != 0 &&
+                stanli_ebfmi(nullptr, 1, 1, nullptr) != 0 &&
+                stanli_format_summary(nullptr, nullptr, 1, nullptr, 0) == 0 &&
                 stanli_sampling_warnings(nullptr, nullptr, nullptr, nullptr,
                                          0) == 0 &&
                 stanli_diagnose_report(nullptr, 1, 1, 1, nullptr, nullptr, 10,
@@ -9008,7 +9085,7 @@ void test_capi_null_handle_matrix() {
                                       nullptr, nullptr, nullptr, err,
                                       sizeof err) != 0 &&
                 stanli_pathfinder(nullptr, nullptr, nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, nullptr, err,
+                                  nullptr, nullptr, nullptr, nullptr, err,
                                   sizeof err) != 0 &&
                 stanli_variational(nullptr, nullptr, nullptr, nullptr, nullptr,
                                    nullptr, nullptr, err, sizeof err) != 0 &&
