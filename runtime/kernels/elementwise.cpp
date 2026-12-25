@@ -1,6 +1,5 @@
 // Native elementwise / structural ops with hand-written vjps.
 #include <stanli/dense_blas.hpp>
-#include <stanli/jit_blas.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -33,8 +32,8 @@ void matvec_fwd(KernelCtx& ctx) {
       !dense_blas::buffers_overlap(ctx.out.data, rows, ctx.in[0].data,
                                    rows * cols) &&
       !dense_blas::buffers_overlap(ctx.out.data, rows, ctx.in[1].data, cols) &&
-      jit_blas::small_gemv_fwd(rows, cols, ctx.in[0].data, ctx.in[1].data,
-                               ctx.out.data)) {
+      dense_blas::small_gemv_fwd(rows, cols, ctx.in[0].data, ctx.in[1].data,
+                                 ctx.out.data)) {
     return;
   }
   Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);
@@ -58,8 +57,8 @@ void matvec_bwd(KernelCtx& ctx) {
                                      ctx.out_adj_vec.data, rows) &&
         !dense_blas::buffers_overlap(ctx.in_adj[1].data, cols, ctx.in[0].data,
                                      rows * cols) &&
-        jit_blas::small_gemv_bwd(rows, cols, ctx.in[0].data,
-                                 ctx.out_adj_vec.data, ctx.in_adj[1].data)) {
+        dense_blas::small_gemv_bwd(rows, cols, ctx.in[0].data,
+                                   ctx.out_adj_vec.data, ctx.in_adj[1].data)) {
       return;
     }
     Eigen::Map<const Eigen::MatrixXd> Xm(ctx.in[0].data, rows, cols);

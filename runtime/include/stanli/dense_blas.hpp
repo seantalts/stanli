@@ -212,17 +212,23 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
 }  // namespace blas
 
 // Unified zero-overhead inline facade over the active dense BLAS/LAPACK backend
-// (Apple Accelerate when STANLI_ACCELERATE is defined, veclift JIT BLAS when
-// STANLI_HAS_JIT_BLAS is defined, or compile-time-disabled stubs otherwise).
-// Preserves each backend's tuned size thresholds and thread-control behavior
-// while giving runtime/kernels a single bool/int failure-returning contract.
-// Callers outside stanli_runtime_objects (where STANLI_HAS_JIT_BLAS is set
-// privately in CMake) should query stanli::jit_blas::* directly on
-// non-Accelerate builds.
+// (Apple Accelerate when STANLI_ACCELERATE is defined, or stanli::jit_blas —
+// which delegates to veclift::blas when compiled with JIT support and returns
+// false/-1 stubs otherwise). Preserves each backend's tuned size thresholds and
+// thread-control behavior while avoiding private-macro ODR mismatches across
+// runtime libraries and tests.
 namespace dense_blas {
 
+using blas::prefers_direct_normal_glm;
 using blas::thresholds;
 using jit_blas::buffers_overlap;
+
+// Shared veclift small-GEMV primitives used below the dense GEMV threshold
+// (also used on Accelerate builds so small matvecs share one SIMD kernel).
+using jit_blas::small_gemv_bwd;
+using jit_blas::small_gemv_fwd;
+using jit_blas::small_gemv_outer;
+inline bool small_gemv_active() noexcept { return jit_blas::active(); }
 
 // Zero-heap portable pure-C++ fallback implementations (column-major double).
 // Safe with beta == 0 (never reads destination, no NaN leak) and exact IEEE
@@ -264,6 +270,11 @@ int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
 inline namespace accelerate_backend {
 
 inline constexpr bool kSpdInverseNeedsWork = false;
+// Accelerate's dtrmm_ falls off its 4-column fast path for 2 <= cb < 4.
+inline constexpr int64_t kTrmmPadCols = 4;
+inline bool needs_trmm_pad(int64_t n, int64_t cb) noexcept {
+  return cb >= 2 && cb < kTrmmPadCols && n >= 16;
+}
 
 inline bool use_gemm(int64_t m, int64_t n, int64_t k) noexcept {
   return std::min({m, n, k}) >= blas::thresholds().gemm_min_dim &&
@@ -416,10 +427,12 @@ inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
 
 }  // namespace accelerate_backend
 
-#elif defined(STANLI_HAS_JIT_BLAS)
+#else
 inline namespace jit_blas_backend {
 
 inline constexpr bool kSpdInverseNeedsWork = true;
+inline constexpr int64_t kTrmmPadCols = 0;
+inline bool needs_trmm_pad(int64_t, int64_t) noexcept { return false; }
 
 using jit_blas::gemm;
 using jit_blas::gemv;
@@ -440,7 +453,20 @@ using jit_blas::use_qr;
 using jit_blas::use_tri_solve;
 using jit_blas::use_trmm;
 
+inline bool use_ger(int64_t, int64_t) noexcept { return false; }
+inline bool ger(int64_t, int64_t, double, const double*, const double*, double*,
+                int64_t) {
+  return false;
+}
+inline bool use_trmv(int64_t) noexcept { return false; }
+inline bool use_trsv(int64_t) noexcept { return false; }
+inline bool trmv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
 inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
+  return false;
+}
+inline bool trsv(bool, bool, bool, int64_t, const double*, int64_t, double*) {
   return false;
 }
 
@@ -476,81 +502,6 @@ inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
 }
 
 }  // namespace jit_blas_backend
-
-#else
-inline namespace disabled_backend {
-
-inline constexpr bool kSpdInverseNeedsWork = false;
-
-inline bool use_gemm(int64_t, int64_t, int64_t) noexcept { return false; }
-inline bool use_gemv(int64_t, int64_t) noexcept { return false; }
-inline bool use_glm_gemv(int64_t, int64_t) noexcept { return false; }
-inline bool use_syrk(int64_t, int64_t) noexcept { return false; }
-inline bool use_cholesky(int64_t) noexcept { return false; }
-inline bool use_tri_solve(int64_t, int64_t) noexcept { return false; }
-inline bool use_trmm(int64_t, int64_t) noexcept { return false; }
-inline bool use_mn_cov(int64_t) noexcept { return false; }
-inline bool use_tri_inverse(int64_t) noexcept { return false; }
-inline bool use_solve(int64_t) noexcept { return false; }
-inline bool use_qr(int64_t, int64_t) noexcept { return false; }
-inline bool use_ormqr(int64_t, int64_t, int64_t) noexcept { return false; }
-
-inline bool gemm(bool, bool, int64_t, int64_t, int64_t, double, const double*,
-                 int64_t, const double*, int64_t, double, double*, int64_t) {
-  return false;
-}
-inline bool gemv(bool, int64_t, int64_t, double, const double*, int64_t,
-                 const double*, double, double*) {
-  return false;
-}
-inline bool syrk(bool, bool, int64_t, int64_t, double, const double*, int64_t,
-                 double, double*, int64_t) {
-  return false;
-}
-inline bool trsm(bool, bool, bool, bool, int64_t, int64_t, double,
-                 const double*, int64_t, double*, int64_t) {
-  return false;
-}
-inline bool trsm_lower(bool, bool, int64_t, int64_t, double, const double*,
-                       int64_t, double*, int64_t) {
-  return false;
-}
-inline bool trmm(bool, bool, bool, bool, int64_t, int64_t, double,
-                 const double*, int64_t, double*, int64_t) {
-  return false;
-}
-inline bool trmm_lower_left(bool, int64_t, int64_t, double, const double*,
-                            int64_t, double*, int64_t) {
-  return false;
-}
-inline bool trmv_lower(bool, int64_t, const double*, int64_t, double*) {
-  return false;
-}
-inline bool symm_lower_left(int64_t, int64_t, double, const double*, int64_t,
-                            const double*, int64_t, double, double*, int64_t) {
-  return false;
-}
-inline int potrf_lower(int64_t, double*, int64_t) { return -1; }
-inline int trtri_lower(int64_t, double*, int64_t) { return -1; }
-inline int getrf(int64_t, int64_t, double*, int64_t, int64_t*) { return -1; }
-inline bool getrs(bool, int64_t, int64_t, const double*, int64_t,
-                  const int64_t*, double*, int64_t) {
-  return false;
-}
-inline int geqrf(int64_t, int64_t, double*, int64_t, double*) { return -1; }
-inline int orgqr(int64_t, int64_t, int64_t, double*, int64_t, const double*) {
-  return -1;
-}
-inline int ormqr(bool, bool, int64_t, int64_t, int64_t, const double*, int64_t,
-                 const double*, double*, int64_t) {
-  return -1;
-}
-inline int spd_inverse_from_chol(int64_t, const double*, int64_t, double*,
-                                 int64_t, double*) {
-  return -1;
-}
-
-}  // namespace disabled_backend
 
 #endif
 

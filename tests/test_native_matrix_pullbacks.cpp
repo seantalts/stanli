@@ -1,11 +1,8 @@
 // Differential checks against the previously used nested Stan Math tape.
 #include "expect.hpp"
 
-#ifdef STANLI_ACCELERATE
 #include <stanli/dense_blas.hpp>
-#endif
 #include <stanli/gp_dist_table.hpp>
-#include <stanli/jit_blas.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -344,17 +341,10 @@ static void chol(int n) {
   auto factor = stan::math::cholesky_decompose(av);
   Var objective = stan::math::sum(stan::math::elt_multiply(factor, seed));
   stan::math::grad(objective.vi_);
-  // Canonical OP_CHOLESKY dispatches Apple Accelerate dpotrf_/dtrsm_ (or
-  // jit_blas::potrf_lower/trsm_lower when Accelerate is off) at or above
-  // cholesky_min_n (1-2 ULP vs Eigen).
-#ifdef STANLI_ACCELERATE
-  const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+  // Canonical OP_CHOLESKY dispatches dense_blas::potrf_lower/trsm_lower at or
+  // above cholesky_min_n (1-2 ULP vs Eigen).
+  const bool exact = !stanli::dense_blas::use_cholesky(n) &&
                      !stanli::jit_small_linalg::can_handle(n);
-#else
-  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
-                     !stanli::jit_small_linalg::can_handle(n);
-#endif
   for (int i = 0; i < n * n; ++i) {
     check(out.data()[i], factor.val().data()[i], "Cholesky value", exact);
     // For n >= 3, chol_bwd uses the zero-Eigen column-major Murray reverse
@@ -397,14 +387,8 @@ static void chol_in_place(int n, int misalign) {
   Var objective = stan::math::sum(stan::math::elt_multiply(
       factor, Eigen::Map<const Mat>(seed.data() + misalign, n, n)));
   stan::math::grad(objective.vi_);
-#ifdef STANLI_ACCELERATE
-  const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+  const bool exact = !stanli::dense_blas::use_cholesky(n) &&
                      !stanli::jit_small_linalg::can_handle(n);
-#else
-  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
-                     !stanli::jit_small_linalg::can_handle(n);
-#endif
   for (int i = 0; i < n * n; ++i) {
     check(out[i + misalign], factor.val().data()[i], "Cholesky in place value",
           exact);
@@ -490,14 +474,8 @@ static void chol_vs_stan(stanli::KernelCtx& ctx, const Mat& a,
   Var objective = stan::math::sum(
       stan::math::elt_multiply(l, Eigen::Map<const Mat>(seed.data(), n, n)));
   stan::math::grad(objective.vi_);
-#ifdef STANLI_ACCELERATE
-  const bool exact = !(stanli::blas::active() &&
-                       n >= stanli::blas::thresholds().cholesky_min_n) &&
+  const bool exact = !stanli::dense_blas::use_cholesky(n) &&
                      !stanli::jit_small_linalg::can_handle(n);
-#else
-  const bool exact = !stanli::jit_blas::use_cholesky(n) &&
-                     !stanli::jit_small_linalg::can_handle(n);
-#endif
   int mismatches = 0, first = -1;
   for (int i = 0; i < n * n; ++i) {
     const double want_l = l.val().data()[i];

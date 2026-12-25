@@ -3,7 +3,6 @@
 // matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
-#include <stanli/jit_blas.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/stanlir_matprop.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
@@ -295,19 +294,18 @@ void gemm_fwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb) {
   if (!overlap_a && !overlap_b) {
     if constexpr (Tri == Eigen::Lower) {
       if (dense_blas::use_cholesky(n)) {
-#ifdef STANLI_ACCELERATE
-        // Accelerate's dtrmm_ falls off its 4-column fast path for cb < 4.
-        if (cb >= 2 && cb < 4 && n >= 16) {
+        if (dense_blas::needs_trmm_pad(n, cb)) {
+          constexpr int64_t kPad = dense_blas::kTrmmPadCols;
           ScratchMark mark(ctx_scratch(ctx));
-          double* pad = mark.alloc<double>(static_cast<size_t>(n) * 4);
+          double* pad = mark.alloc<double>(static_cast<size_t>(n) * kPad);
           std::copy_n(B_ptr, n * cb, pad);
-          std::fill_n(pad + n * cb, n * (4 - cb), 0.0);
-          if (dense_blas::trmm_lower_left(false, n, 4, 1.0, A_ptr, n, pad, n)) {
+          std::fill_n(pad + n * cb, n * (kPad - cb), 0.0);
+          if (dense_blas::trmm_lower_left(false, n, kPad, 1.0, A_ptr, n, pad,
+                                          n)) {
             std::copy_n(pad, n * cb, O_ptr);
             return;
           }
         }
-#endif
         std::copy_n(B_ptr, n * cb, O_ptr);
         if (dense_blas::trmm_lower_left(false, n, cb, 1.0, A_ptr, n, O_ptr, n))
           return;
@@ -499,18 +497,18 @@ void gemm_bwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb, bool full_adj) {
         dense_blas::buffers_overlap(dB_ptr, n * cb, dO_ptr, n * cb);
     if constexpr (Tri == Eigen::Lower) {
       if (dense_blas::use_cholesky(n)) {
-#ifdef STANLI_ACCELERATE
-        if (cb >= 2 && cb < 4 && n >= 16) {
+        if (dense_blas::needs_trmm_pad(n, cb)) {
+          constexpr int64_t kPad = dense_blas::kTrmmPadCols;
           ScratchMark mark(ctx_scratch(ctx));
-          double* pad = mark.alloc<double>(static_cast<size_t>(n) * 4);
+          double* pad = mark.alloc<double>(static_cast<size_t>(n) * kPad);
           std::copy_n(dO_ptr, n * cb, pad);
-          std::fill_n(pad + n * cb, n * (4 - cb), 0.0);
-          if (dense_blas::trmm_lower_left(true, n, 4, 1.0, A_ptr, n, pad, n)) {
+          std::fill_n(pad + n * cb, n * (kPad - cb), 0.0);
+          if (dense_blas::trmm_lower_left(true, n, kPad, 1.0, A_ptr, n, pad,
+                                          n)) {
             MapM(dB_ptr, n, cb) += MapM(pad, n, cb);
             return;
           }
         }
-#endif
         ScratchMark mark(ctx_scratch(ctx));
         double* tmp_ptr = mark.alloc<double>(static_cast<size_t>(n) *
                                              static_cast<size_t>(cb));
@@ -664,7 +662,7 @@ void gemm_fwd_dynamic(KernelCtx& ctx) {
       dense_blas::buffers_overlap(O_ptr, ra * cb, B_ptr, ca * cb);
   if (v == 0 && cb == 1 && ra >= 1 && ra <= 128 && ca >= 1 && ca < 128 &&
       !overlap_a && !overlap_b &&
-      jit_blas::small_gemv_fwd(ra, ca, A_ptr, B_ptr, O_ptr)) {
+      dense_blas::small_gemv_fwd(ra, ca, A_ptr, B_ptr, O_ptr)) {
     return;
   }
   CMapM A(A_ptr, ra, ca);
@@ -743,9 +741,9 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
     const bool ok_ab =
         !dA_ptr || !dB_ptr ||
         !dense_blas::buffers_overlap(dA_ptr, ra * ca, dB_ptr, ca);
-    if (ok_a && ok_b && ok_ab && jit_blas::active()) {
-      if (dA_ptr) jit_blas::small_gemv_outer(ra, ca, dO_ptr, B_ptr, dA_ptr);
-      if (dB_ptr) jit_blas::small_gemv_bwd(ra, ca, A_ptr, dO_ptr, dB_ptr);
+    if (ok_a && ok_b && ok_ab && dense_blas::small_gemv_active()) {
+      if (dA_ptr) dense_blas::small_gemv_outer(ra, ca, dO_ptr, B_ptr, dA_ptr);
+      if (dB_ptr) dense_blas::small_gemv_bwd(ra, ca, A_ptr, dO_ptr, dB_ptr);
       return;
     }
   }

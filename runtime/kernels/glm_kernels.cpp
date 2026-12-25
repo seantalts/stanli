@@ -610,7 +610,7 @@ using GlmCArr = Eigen::Map<const GlmArr>;
 
 // Accelerate's dgemv for X * beta and X' * d: a large dense data design with
 // data y and an active beta. fuse_glm_gather leaves exactly these calls to
-// this kernel (blas::prefers_direct_normal_glm).
+// this kernel (dense_blas::prefers_direct_normal_glm).
 bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
                       int64_t rows, int64_t cols, bool row_x) {
   return !row_x && !mode.is_active(0) && !mode.is_active(1) &&

@@ -1039,8 +1039,8 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   // A large normal_id_glm dispatches to BLAS inside the direct kernel; keep it
   // there rather than fusing.
   if (family == GlmFamily::NormalId &&
-      blas::prefers_direct_normal_glm(N, K, mode.is_active(0),
-                                      mode.is_active(1), mode.is_active(3)))
+      dense_blas::prefers_direct_normal_glm(
+          N, K, mode.is_active(0), mode.is_active(1), mode.is_active(3)))
     return false;
 
   IrPeel P;
