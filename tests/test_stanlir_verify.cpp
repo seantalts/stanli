@@ -3440,6 +3440,48 @@ void test_poison_scratch_catches_uninit_and_passes_clean() {
            "poison_scratch: write_array sizes poisoning from wa_fn_ only");
   }
 
+  // Partially overlapping seeds/grad in reverse() must still read intact
+  // seeds before poisoning grad (both interpreter and JIT).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::Callback);
+    const ValueId x = b.param(Type::vec(2));
+    const ValueId y = b.unary(UnaryOp::Exp, x);
+    m.functions[fn].results = {y};
+    AdOptions ad_opt;
+    ad_opt.joint = false;
+    const AdResult ad = build_reverse_ad(m, fn, ad_opt);
+    lower_to_core(m);
+    InterpRunner interp(m, ad, fn);
+    const double xval[2] = {0.0, 0.0};
+    (void)interp.forward(xval);
+    double buf[3] = {2.0, 3.0, 0.0};
+    interp.reverse(buf, 0.0, buf + 1);
+    expect(
+        buf[1] == 2.0 && buf[2] == 3.0,
+        "poison_scratch: reverse handles partial seed/grad overlap (interp)");
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.count_runs = true;
+      JitEntries ent;
+      ent.fwd = ad.fwd_fn;
+      ent.bwd = ad.bwd_fn;
+      auto jit = JitRunner::compile(m, ent, pol, "poison_overlap");
+      expect(jit && jit->compiled(),
+             "poison_scratch: overlap test jit compiles");
+      interp.set_jit(jit);
+      (void)interp.forward(xval);
+      buf[0] = 2.0;
+      buf[1] = 3.0;
+      buf[2] = 0.0;
+      interp.reverse(buf, 0.0, buf + 1);
+      expect(buf[1] == 2.0 && buf[2] == 3.0,
+             "poison_scratch: reverse handles partial seed/grad overlap (jit)");
+    }
+  }
+
   // Clean model with a branch-local vector passes identically under
   // interpreter and JIT when poisoned, and untaken cells beyond n_adj_entry
   // hold kPoisonU64 instead of stale values.

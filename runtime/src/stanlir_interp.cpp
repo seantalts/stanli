@@ -5062,7 +5062,6 @@ struct InterpRunner::FastCallbackState {
     double* adj = s.adj;
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_adj_if_on(s);
-    if (grad && grad != seeds) poison_doubles(grad, s.n_total_params);
 #endif
     zero_values(adj, s.adj_zero);
     frame->tape.rewind_cursors();
@@ -5077,6 +5076,9 @@ struct InterpRunner::FastCallbackState {
       }
       seed += rc.len;
     }
+#ifdef STANLI_HAVE_POISON_SCRATCH
+    if (grad) poison_doubles(grad, s.n_total_params);
+#endif
     if (stanli::call_jit(s.bwd, frame, s.base) != 0) [[unlikely]]
       s.owner->rethrow_failure();
     for (size_t p = 0; p < s.n_param_cells; ++p) {
@@ -5394,8 +5396,6 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
         "StanLIR: a reverse sweep needs a successful forward first");
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_all_adj();
-  if (!continue_params && grad && grad != seeds)
-    poison_doubles(grad, static_cast<size_t>(n_total_params_));
 #endif
   zero_values(adj_.data(), (size_t)adj_zero_);
   if (frame_.multi_sweep) {
@@ -5429,6 +5429,10 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
       seeds += r.len;
     }
   }
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  if (!continue_params && grad)
+    poison_doubles(grad, static_cast<size_t>(n_total_params_));
+#endif
   STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
   for (const CellAt& p : param_cells_) {
     if (p.off >= 0)
