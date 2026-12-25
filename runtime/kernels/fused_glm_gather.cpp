@@ -2111,8 +2111,32 @@ void fused_glm_bwd(KernelCtx& ctx) {
         return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
       };
       if (N > kPlainSumMax * G) {
-        scatter_add(
-            adj, G, N, [J](int64_t n) { return J[n]; }, g, ctx_scratch(ctx));
+        if (s.family == GlmFamily::BernoulliLogit && !Z && G > 0 &&
+            G <= kScatterLaneSlotsMax && std::isfinite(w)) {
+          // Bernoulli d[n] = y[n] - p[n] satisfies |d[n]| <= 1, so a 4-lane
+          // uncompensated scatter keeps rounding error bounded (~N/(4*G)*eps)
+          // while eliminating Knuth TwoSum and error-array traffic.
+          constexpr int L = 4;
+          ScratchMark mark(ctx_scratch(ctx));
+          double* sum = mark.alloc_zero<double>(static_cast<size_t>(L * G));
+          int64_t n = 0;
+          while (n + L <= N) {
+            sum[J[n]] += d[n];
+            sum[G + J[n + 1]] += d[n + 1];
+            sum[2 * G + J[n + 2]] += d[n + 2];
+            sum[3 * G + J[n + 3]] += d[n + 3];
+            n += L;
+          }
+          for (int l = 0; n < N; ++n, ++l) sum[l * G + J[n]] += d[n];
+          for (int64_t j = 0; j < G; ++j) {
+            const double s01 = sum[j] + sum[G + j];
+            const double s23 = sum[2 * G + j] + sum[3 * G + j];
+            adj[j] += w * (s01 + s23);
+          }
+        } else {
+          scatter_add(
+              adj, G, N, [J](int64_t n) { return J[n]; }, g, ctx_scratch(ctx));
+        }
       } else {
         int64_t n = 0;
         while (n < N) {

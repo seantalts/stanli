@@ -785,8 +785,18 @@ class IrGlmFuser {
     std::vector<Node> nodes;
     const int root = parse_vec(alpha, N, &nodes);
     const Node& rt = nodes[(size_t)root];
-    if (rt.kind != Node::Sum) return false;
     IrPeel Q;
+    if (rt.kind != Node::Sum) {
+      // Bare Gather(r, J): fuse with a constant 0.0 scalar base while keeping
+      // r (for example, mu + sigma * z) hoisted outside the fused kernel.
+      if (vterm(rt, N, &Q, 0) && !Q.Z[0].valid()) {
+        Q.base_const = 0.0;
+        Q.n_gathers = 1;
+        *P = std::move(Q);
+        return true;
+      }
+      return false;
+    }
     for (int s = 0; s < 2; ++s) {
       const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
       const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
@@ -826,6 +836,7 @@ class IrGlmFuser {
   // (base[n] + a) + terms, the same additions as before. brms writes this
   // base as rep_vector(0.0, N) + Intercept.
   void peel_scalar_add(int64_t N, IrPeel* P) const {
+    if (P->base.v == ir::kNone) return;
     const ValueId v = P->base;
     const OpId d = def(v);
     if (!d.valid() || len(v) != N || uses_[v.v] != 1) return;
@@ -1077,7 +1088,9 @@ bool IrGlmFuser::fuse_one(OpId oi) {
   b.set_region(tmp);
   const ValueId base_val =
       P.base_const
-          ? b.constant_vec(std::vector<double>((size_t)N, *P.base_const))
+          ? (P.base.v == ir::kNone ? b.constant(*P.base_const)
+                                   : b.constant_vec(std::vector<double>(
+                                         (size_t)N, *P.base_const)))
           : P.base;
   std::vector<ValueId> ins{X, beta, base_val};
   if (present.size() <= 3) {

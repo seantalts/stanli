@@ -21,6 +21,7 @@
 #include <stanli/compile.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/reduce_sum.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/threading.hpp>
@@ -1503,6 +1504,100 @@ void check_stanlir_pass() {
     expect_true("stanlir Fwd: nothing",
                 pass_fuse_glm_gather(I.m, ad.fwd_fn, FuseGlmOptions{}) == 0);
   }
+  // Bare Gather(r, J) with hoisted r = mu + sigma * z fuses into
+  // OP_FUSED_GLM_GATHER with a scalar constant 0.0 base, no Z1, and r's
+  // defining Mul/Add left outside the fused kernel.
+  for (GlmFamily fam : {GlmFamily::BernoulliLogit, GlmFamily::NormalId,
+                        GlmFamily::PoissonLog, GlmFamily::NegBinomial2Log}) {
+    const std::string tag =
+        std::string("stanlir bare gather ") + glm_family_name(fam);
+    GlmFn I;
+    const int64_t N = 29, K = 3, G = 5;
+    const bool normal = fam == GlmFamily::NormalId;
+    uint64_t seed = 54321 + (uint64_t)fam * 13;
+    const auto vals = [&](int64_t n, double lo, double hi) {
+      std::vector<double> v((size_t)n);
+      for (double& e : v) e = lo + (hi - lo) * unit(&seed);
+      return v;
+    };
+    Builder b(I.m);
+    I.fn = b.begin_function(ir::FunctionRole::LogProb);
+    const auto param = [&](const char* name, Type t, bool active,
+                           const std::vector<double>& v) {
+      I.ins.push_back({name, t.size(), active, active});
+      I.x.insert(I.x.end(), v.begin(), v.end());
+      return b.param(t, active, active);
+    };
+    const ValueId mu = param("mu", Type::scalar(), true, {0.2});
+    const ValueId sigma = param("sigma", Type::scalar(), true, {0.7});
+    const ValueId beta =
+        param("beta", Type::vec((int32_t)K), true, vals(K, -0.4, 0.4));
+    const ValueId z =
+        param("z", Type::vec((int32_t)G), true, vals(G, -0.9, 0.9));
+    ValueId yr;
+    if (normal) yr = param("y", Type::vec((int32_t)N), false, vals(N, -2, 2));
+    const ValueId X = param("X", Type::mat((int32_t)N, (int32_t)K), false,
+                            vals(N * K, -1, 1));
+    ValueId aux;
+    if (has_aux_arg(fam))
+      aux = param(normal ? "obs_sigma" : "phi", Type::scalar(), true, {1.4});
+    const ValueId r =
+        b.binary(BinaryOp::Add, mu, b.binary(BinaryOp::Mul, sigma, z));
+    std::vector<int32_t> J((size_t)N);
+    for (int64_t n = 0; n < N; ++n) J[(size_t)n] = (int32_t)((n * 3 + 1) % G);
+    const ValueId alpha = b.gather(r, b.constant_ivec(J));
+    std::vector<int32_t> idata;
+    if (!normal)
+      for (int64_t n = 0; n < N; ++n)
+        idata.push_back(fam == GlmFamily::BernoulliLogit ? (int)((n * 7) % 2)
+                                                         : (int)((n * 7) % 5));
+    idata.push_back((int32_t)N);
+    idata.push_back((int32_t)K);
+    idata.push_back(0);
+    std::vector<ValueId> ins;
+    if (normal) ins.push_back(yr);
+    ins.push_back(X);
+    ins.push_back(alpha);
+    ins.push_back(beta);
+    if (has_aux_arg(fam)) ins.push_back(aux);
+    DensityMode mode;
+    for (size_t k = 0; k < ins.size(); ++k)
+      if (ins[k] != X && !(normal && k == 0)) mode.active |= (uint8_t)(1u << k);
+    std::vector<int64_t> in_len;
+    for (ValueId v : ins) in_len.push_back(I.m.type(v).size());
+    ir::KernelSite site;
+    expect_true(tag + ": bind",
+                ir::bind_kernel_site(opcode_of(fam), mode.byte(), in_len, 1,
+                                     idata, nullptr, &site));
+    const uint32_t s = b.add_site(std::move(site));
+    b.target_add(b.call_kernel(s, ins, {Type::scalar()})[0]);
+    const IrRun ref = run_ir(program_of(I), I.x, false);
+    expect_true(tag + ": one site",
+                pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{}) == 1);
+    bool fused_ok = false, scalar_base = false, has_mul = false,
+         has_add = false;
+    for (ir::OpId oi : I.m.region(I.m.functions[I.fn].body).ops) {
+      const ir::Op op = I.m.op(oi);
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul)
+        has_mul = true;
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add)
+        has_add = true;
+      if (op.kind == OpKind::CallKernel &&
+          I.m.sites[op.aux].opcode == OP_FUSED_GLM_GATHER) {
+        const auto& sk = I.m.sites[op.aux];
+        const FusedGlmLayout lay =
+            fused_glm_layout(sk.idata.data(), (int64_t)sk.idata.size());
+        fused_ok = lay.n_gathers == 1 && (lay.flags & kFusedGlmBaseData) != 0 &&
+                   lay.role[kRoleR1].present() && lay.role[kRoleR1].len == G &&
+                   !lay.role[kRoleZ1].present();
+        scalar_base = I.m.type(I.m.in(op, 2)).size() == 1;
+      }
+    }
+    expect_true(tag + ": layout", fused_ok);
+    expect_true(tag + ": scalar zero base", scalar_base);
+    expect_true(tag + ": keeps mu + sigma * z hoisted", has_mul && has_add);
+    expect_close(tag, run_ir(program_of(I), I.x, false), ref, (double)N);
+  }
 }
 
 // The rating scale and partial credit models of tests/fixtures, in the three
@@ -2006,6 +2101,35 @@ void check_bernoulli_fused_tightening() {
   }
 }
 
+void check_bernoulli_bounded_scatter() {
+  // Exercises the 4-lane uncompensated scatter for BernoulliLogit (!Z,
+  // unsorted J, N > kPlainSumMax * G) including odd tail (N % 4 != 0),
+  // boundary G == kScatterLaneSlotsMax, and fallback G == kScatterLaneSlotsMax
+  // + 1.
+  struct Shape {
+    int64_t G;
+    int64_t N;
+  };
+  for (const Shape sh :
+       {Shape{50, 2000}, Shape{50, 2003},
+        Shape{kScatterLaneSlotsMax, kScatterLaneSlotsMax * 33},
+        Shape{kScatterLaneSlotsMax + 1, (kScatterLaneSlotsMax + 1) * 33}}) {
+    Case c = base_case(
+        "bern_scatter G" + std::to_string(sh.G) + " N" + std::to_string(sh.N),
+        GlmFamily::BernoulliLogit);
+    c.gathers = 1;
+    c.has_a = false;
+    c.base_vec = false;
+    c.base_param = false;
+    c.z1 = kNoZ;
+    c.sorted_j = false;
+    c.G1 = sh.G;
+    c.N = sh.N;
+    c.K = 5;
+    check(c);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2018,6 +2142,7 @@ int main() {
     sorted_cases(fam);
   check_chunked();
   check_bernoulli_fused_tightening();
+  check_bernoulli_bounded_scatter();
   check_team_bits();
   check_concurrent_lgamma_factorial();
   check_env();
