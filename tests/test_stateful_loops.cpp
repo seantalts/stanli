@@ -1100,19 +1100,28 @@ Eval eval_grad_interp(const ir::StanLirProgram& prog, double eta) {
 }
 
 Eval eval_grad_jit(const ir::StanLirProgram& prog, double eta,
-                   const std::string& label) {
+                   const std::string& label, bool expect_domain_error = false) {
   ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
   ir::JitPolicy policy;
   policy.mode = ir::JitMode::Force;
+  policy.count_runs = true;
   ir::JitEntries e;
-  e.fwd = prog.ad.fwd_fn;
-  e.bwd = prog.ad.bwd_fn;
+  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+  e.write_array = prog.plain_fn;
   auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
-  expect_true(label + " JIT compiled", jit != nullptr);
+  expect_true(label + " JIT compiled", jit && jit->compiled());
   runner.set_jit(jit);
   Eval out;
   out.grad.assign(1, 0.0);
-  out.lp = runner.gradient(&eta, 1.0, out.grad.data());
+  try {
+    out.lp = runner.gradient(&eta, 1.0, out.grad.data());
+  } catch (const std::domain_error&) {
+    if (!expect_domain_error) throw;
+    expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
+    throw;
+  }
+  expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
   return out;
 }
 
@@ -1387,7 +1396,8 @@ model {
     }
     bool threw_jit = false;
     try {
-      (void)eval_grad_jit(*cm.program.program, 0.5, "runtime_neg_n_bad");
+      (void)eval_grad_jit(*cm.program.program, 0.5, "runtime_neg_n_bad",
+                          /*expect_domain_error=*/true);
     } catch (const std::domain_error&) {
       threw_jit = true;
     }
