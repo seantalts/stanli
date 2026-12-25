@@ -3763,6 +3763,48 @@ void test_o1_gap_loop_passes() {
     expect_true("heavy multi-consumer producer loop is not duplicated",
                 fused == 0);
   }
+
+  // 6) Producer loop containing checked math without kMayThrow (e.g.
+  // TernaryOp::LogMix) must NOT be sunk into an untaken If arm; domain errors
+  // must still fire even when the consumer loop is not executed.
+  {
+    const int32_t N = 4;
+    Prog before = build([&](Builder& b) {
+      const ValueId th = b.param(Type::vec(2));
+      const ValueId p = b.extract(th, {i32(b, 0)});
+      const ValueId cond =
+          b.cmp(CmpOp::Gt, b.extract(th, {i32(b, 1)}), b.constant(100.0));
+      const ValueId z = b.constant_vec(std::vector<double>((size_t)N, 0.0));
+      const ValueId mu = b.for_loop(
+          i32(b, 0), i32(b, N - 1), {z},
+          [&](ValueId i, const std::vector<ValueId>& st) {
+            const ValueId lm = b.emit1(
+                OpKind::Ternary, (uint16_t)TernaryOp::LogMix,
+                {p, b.constant(1.0), b.constant(2.0)}, Type::scalar(), 0, 0, 0);
+            return std::vector<ValueId>{b.emit1(
+                OpKind::Insert, 0, {st[0], i, lm}, Type::vec(N), 0, 0, 0)};
+          })[0];
+      b.if_else(
+          cond,
+          [&] {
+            b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                       [&](ValueId k, const std::vector<ValueId>&) {
+                         b.target_add(b.extract(mu, {k}));
+                         return std::vector<ValueId>{};
+                       });
+            return std::vector<ValueId>{};
+          },
+          [&] { return std::vector<ValueId>{}; });
+    });
+    Prog after = before;
+    const int fused =
+        pass_fuse_loops(after.m, after.fn, opt, kFuseProducerLoops);
+    expect_true("checked-math LogMix producer loop is not sunk into If arm",
+                fused == 0);
+    // Verify log_mix(-1, 1, 2) still throws even when cond is false.
+    check_parity("LogMix producer inside untaken If preserves domain_error",
+                 before, after, {{-1.0, 0.0}, {0.3, 200.0}});
+  }
 }
 
 }  // namespace

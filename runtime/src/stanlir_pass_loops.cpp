@@ -4271,7 +4271,8 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
             bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
             bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
             bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
-            bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
+            bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0 ||
+            op_can_ever_throw(m, bop) || calls_checked_math(bop)) {
           body_ok = false;
           break;
         }
