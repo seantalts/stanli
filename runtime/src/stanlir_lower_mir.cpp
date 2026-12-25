@@ -956,7 +956,9 @@ class Lowerer {
   Val expr(const mir::Expr& e);
 
   // --- statements
-  void stmts(const std::vector<mir::Stmt>& list, size_t from = 0);
+  void stmts(const std::vector<mir::Stmt>& list, size_t from = 0,
+             const std::function<void()>* after_clear = nullptr,
+             bool* continued = nullptr);
   // Whether the ops that `region` gained from position `from` on include a
   // Reject, which always throws, in a function body whose results all have
   // values. The rest of the statement list never runs, and lowering it
@@ -2872,6 +2874,7 @@ void Lowerer::while_stmt(const mir::Stmt& s) {
 
 void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
                                  int64_t nested) {
+  const bool has_continue = contains(s.body, mir::Stmt::Continue, false);
   // Each trip after a flag that is only known at run time nests in an If,
   // so they unroll only as far as an exiting for loop does.
   for (; trip < kWhileFoldMax && nested < kUnrollFlagsMax; ++trip) {
@@ -2879,8 +2882,16 @@ void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
     if (!c.scalar() || !c.known) break;
     if (c.kv[0] == 0.0) return;
     push_scope();
-    stmts(s.body);
+    bool continued = false;
+    const std::function<void()> next_trip = [&] {
+      Scope body_scope = std::move(scopes_.back());
+      scopes_.pop_back();
+      fold_exiting_while(s, trip + 1, nested + 1);
+      scopes_.push_back(std::move(body_scope));
+    };
+    stmts(s.body, 0, has_continue ? nullptr : &next_trip, &continued);
     pop_scope();
+    if (continued) return;
     set_flag(kContinue, 0);
     const FlagState state = flags();
     if (state == FlagState::Set) return;
@@ -3004,7 +3015,8 @@ bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k,
   return false;
 }
 
-void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
+void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from,
+                    const std::function<void()>* after_clear, bool* continued) {
   for (size_t k = from; k < list.size(); ++k) {
     if (version_extent(list, k)) return;
     const RegionId region = b_.current_region();
@@ -3014,17 +3026,22 @@ void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from) {
     const FlagState state = flags();
     if (state == FlagState::Set) return;
     if (state == FlagState::Runtime) {
-      if (k + 1 == list.size()) return;
+      if (k + 1 == list.size() && !after_clear) return;
+      if (after_clear && continued) *continued = true;
       runtime_if(
           flags_clear(),
           [&] {
             clear_flags();
-            stmts(list, k + 1);
+            if (k + 1 < list.size())
+              stmts(list, k + 1, after_clear, nullptr);
+            else
+              (*after_clear)();
           },
           [&] { set_only_flag(); });
       return;
     }
   }
+  if (after_clear && from > 0) (*after_clear)();
 }
 
 void Lowerer::stmt(const mir::Stmt& s) {
@@ -7290,8 +7307,11 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
           return runtime_int_density(e, spec);
-        if (!v.known && v.is_int && !opts.in_write_array && rolled_outcomes_)
-          return runtime_outcome_density(e, spec);
+        if (!v.known && v.is_int && !opts.in_write_array &&
+            (rolled_outcomes_ || !rolled_loop_))
+          return spec.evaluation == DensityEvaluationPolicy::AllInteger
+                     ? runtime_int_density(e, spec)
+                     : runtime_outcome_density(e, spec);
         if (!v.known || !v.is_int)
           refuse(e.name + ": integer outcomes must be known");
         std::vector<int> values;
