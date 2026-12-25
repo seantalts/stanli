@@ -740,13 +740,16 @@ struct TapeArena {
   void reset() noexcept {
 #ifdef STANLI_HAVE_POISON_SCRATCH
     if (poison_scratch_enabled()) {
-      if (f64 && f64_top > 0)
-        poison_doubles_unchecked(f64, static_cast<size_t>(f64_top));
-      if (bits && bit_top > 0)
+      // Poison the full allocated capacity rather than [0, top): after a
+      // single-sweep backward, pops may have already reduced top to 0 while
+      // leaving stale bytes in the reused storage.
+      if (f64 && f64_cap > 0)
+        poison_doubles_unchecked(f64, static_cast<size_t>(f64_cap));
+      if (bits && bit_cap > 0)
         poison_bytes_unchecked(
-            bits, static_cast<size_t>((bit_top + 63) / 64) * sizeof(uint64_t));
-      if (trips && trip_top > 0)
-        poison_i64_unchecked(trips, static_cast<size_t>(trip_top));
+            bits, static_cast<size_t>(bit_cap / 64) * sizeof(uint64_t));
+      if (trips && trip_cap > 0)
+        poison_i64_unchecked(trips, static_cast<size_t>(trip_cap));
     }
 #endif
     f64_top = f64_cursor = bit_top = bit_cursor = trip_top = trip_cursor = 0;

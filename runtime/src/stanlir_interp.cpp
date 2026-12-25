@@ -5598,14 +5598,21 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
   if (wa_fn_ == kNone)
     throw std::logic_error("StanLIR: no write_array function");
   prepare(2, true);
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  poison_working_vals();
-  if (out && !poison_ranges_overlap(out, static_cast<size_t>(n_results()),
-                                    params, static_cast<size_t>(n_params())))
-    poison_doubles(out, static_cast<size_t>(n_results()));
-#endif
   eval_.wa_rng = rng;
   const Function& fn = m_.functions[wa_fn_];
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  poison_working_vals();
+  if (out) {
+    size_t wa_n_results = 0;
+    for (ValueId r : fn.results)
+      wa_n_results += static_cast<size_t>(m_.type(r).size());
+    size_t wa_n_params = 0;
+    for (ValueId p : fn.params)
+      wa_n_params += static_cast<size_t>(m_.type(p).size());
+    if (!poison_ranges_overlap(out, wa_n_results, params, wa_n_params))
+      poison_doubles(out, wa_n_results);
+  }
+#endif
   load_params(fn, params);
   run_or_throw(wa_fn_);
   frame_.tape.reset();

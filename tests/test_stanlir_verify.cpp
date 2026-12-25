@@ -2,6 +2,7 @@
 // explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
 #include <stanli/poison_scratch.hpp>
 #include <stanli/stanlir.hpp>
+#include "../runtime/src/stanlir_kernel_exec.hpp"
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_passes.hpp>
@@ -3365,28 +3366,78 @@ void test_poison_scratch_catches_uninit_and_passes_clean() {
     }
   }
 
-  // TapeArena: grow and reset poison f64, bits, and trips.
+  // TapeArena: grow, reset after pops bring top back to 0, and
+  // tape_alloc_scratch reuse all poison f64, bits, and trips.
   {
     TapeArena tape;
     const double d = 1.25;
     tape.push_f64(&d, 1);
     tape.push_bit(true);
     tape.push_trip(7);
+    // Simulate a normal single-sweep backward popping every stack back to 0.
+    tape.f64_top = 0;
+    tape.bit_top = 0;
+    tape.trip_top = 0;
     tape.reset();
     if (enabled) {
       uint64_t bits_f64 = 0;
       std::memcpy(&bits_f64, tape.f64, sizeof(uint64_t));
       expect(bits_f64 == stanli::kPoisonU64,
-             "poison_scratch: TapeArena::reset poisons f64");
+             "poison_scratch: TapeArena::reset poisons f64 after pop to 0");
       const unsigned char* bptr =
           reinterpret_cast<const unsigned char*>(tape.bits);
       expect(bptr[0] == stanli::kPoisonByte,
-             "poison_scratch: TapeArena::reset poisons bits");
+             "poison_scratch: TapeArena::reset poisons bits after pop to 0");
       uint64_t bits_trip = 0;
       std::memcpy(&bits_trip, tape.trips, sizeof(uint64_t));
       expect(bits_trip == stanli::kPoisonU64,
-             "poison_scratch: TapeArena::reset poisons trips");
+             "poison_scratch: TapeArena::reset poisons trips after pop to 0");
     }
+    int64_t pad = 0;
+    double* s1 = tape_alloc_scratch(tape, 4, pad);
+    for (int i = 0; i < 4; ++i) s1[i] = 42.0 + i;
+    tape_commit_scratch(tape, 0, 4, pad, false);
+    double* s2 = tape_alloc_scratch(tape, 4, pad);
+    if (enabled) {
+      bool all_poison = true;
+      for (int i = 0; i < 4; ++i) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, s2 + i, sizeof(uint64_t));
+        all_poison = all_poison && (bits == stanli::kPoisonU64);
+      }
+      expect(all_poison,
+             "poison_scratch: tape_alloc_scratch poisons reused storage");
+    }
+  }
+
+  // write_array output poisoning must be sized from wa_fn_, not n_results()
+  // (which selects the AD / log_prob function when present).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t lp_fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x_lp = b.param(Type::scalar());
+    const ValueId v8 = b.constant_vec(std::vector<double>(8, 1.0));
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                          b.binary(BinaryOp::Mul, x_lp, x_lp)));
+    m.functions[lp_fn].results = {v8};
+    const uint32_t wa_fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x_wa = b.param(Type::scalar());
+    const ValueId r0 = b.binary(BinaryOp::Mul, x_wa, b.constant(2.0));
+    const ValueId r1 = b.binary(BinaryOp::Add, x_wa, b.constant(3.0));
+    m.functions[wa_fn].results = {r0, r1};
+    AdOptions ad_opt;
+    ad_opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, lp_fn, ad_opt);
+    lower_to_core(m);
+    InterpRunner interp(m, ad, lp_fn, wa_fn);
+    expect(interp.n_results() == 8,
+           "poison_scratch: AD/lp function reports 8 results");
+    double param = 5.0;
+    double out[3] = {111.0, 222.0, 777.0};
+    interp.write_array(&param, out);
+    expect(out[0] == 10.0 && out[1] == 8.0 && out[2] == 777.0,
+           "poison_scratch: write_array sizes poisoning from wa_fn_ only");
   }
 
   // Clean model with a branch-local vector passes identically under
