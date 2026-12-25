@@ -254,10 +254,15 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn(text, written)
 
     def test_a_failure_to_find_the_embed_directory_is_an_error(self):
-        with mock.patch.object(toolchain.subprocess, "check_output",
-                               side_effect=subprocess.CalledProcessError(1, "bash")):
-            with self.assertRaises(subprocess.CalledProcessError):
+        with mock.patch.object(toolchain.stanc_provenance, "stanc_embed_dir",
+                               side_effect=OSError("missing setup.env")):
+            with self.assertRaises(OSError):
                 toolchain.active_embed_dir()
+        with mock.patch.object(toolchain.stanc_provenance, "stanc_embed_dir",
+                               side_effect=OSError("missing setup.env")):
+            self.assertEqual(
+                toolchain.embed_dir().parts[-2:], ("embed", "unavailable")
+            )
 
 
 if __name__ == "__main__":
