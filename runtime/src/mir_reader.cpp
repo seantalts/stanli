@@ -331,8 +331,13 @@ void validate_statement_shape(const Stmt& statement) {
   if (statement.kind == Stmt::MultiAssign) {
     if (statement.rhs.kind != Expr::FunApp || statement.fn_args.size() < 2)
       malformed("MultiAssign statement");
-    for (const Expr& target : statement.fn_args)
-      if (target.kind != Expr::Var) malformed("MultiAssign target");
+    for (const Expr& target : statement.fn_args) {
+      const Expr* base = &target;
+      while (base->kind == Expr::Indexed && !base->args.empty())
+        base = &base->args[0];
+      if (base->kind != Expr::Var || base->name.empty())
+        malformed("MultiAssign target");
+    }
   }
   if (statement.kind == Stmt::Return &&
       (statement.fn_args.size() == 1 ||
@@ -591,21 +596,42 @@ void validate_multi_assign(const Stmt& s, const Bindings& bindings,
     throw mir::MirError("mir: " + call.name + " returns " +
                         std::to_string(results.size()) + " values, not " +
                         std::to_string(s.fn_args.size()));
-  std::set<std::string> targets;
+  std::set<std::string> whole_targets;
   for (size_t k = 0; k < s.fn_args.size(); ++k) {
     const Expr& target = s.fn_args[k];
-    if (!targets.insert(target.name).second)
-      throw mir::MirError("mir: MultiAssign assigns " + target.name + " twice");
-    const auto binding = bindings.find(target.name);
+    const bool indexed = target.kind == Expr::Indexed;
+    std::vector<const Expr*> levels;
+    const Expr* base = &target;
+    while (base->kind == Expr::Indexed) {
+      if (base->args.empty())
+        throw mir::MirError("mir: malformed indexed MultiAssign target");
+      levels.push_back(base);
+      base = &base->args[0];
+    }
+    if (base->kind != Expr::Var || base->name.empty())
+      throw mir::MirError("mir: malformed MultiAssign target");
+    const std::string& name = base->name;
+    if (!indexed && !whole_targets.insert(name).second)
+      throw mir::MirError("mir: MultiAssign assigns " + name + " twice");
+    const auto binding = bindings.find(name);
     if (binding == bindings.end())
-      throw mir::MirError("mir: MultiAssign target " + target.name +
+      throw mir::MirError("mir: MultiAssign target " + name +
                           " is not declared");
     const UnsizedView declared = binding->second.view;
-    if (k < results.size() && declared.leaf != UnsizedLeaf::Unknown &&
-        (declared.depth != results[k].depth ||
-         declared.leaf != results[k].leaf))
-      throw mir::MirError("mir: MultiAssign target type disagrees for " +
-                          target.name);
+    if (indexed) {
+      if (declared.depth == 0 && (declared.leaf == UnsizedLeaf::Int ||
+                                  declared.leaf == UnsizedLeaf::Real ||
+                                  declared.leaf == UnsizedLeaf::Complex))
+        throw mir::MirError("mir: MultiAssign indexes scalar target " + name);
+      for (const Expr* lvl : levels)
+        for (size_t j = 1; j < lvl->args.size(); ++j)
+          for (const Expr& arg : lvl->args[j].args)
+            validate_expression(arg, bindings, functions);
+    } else if (k < results.size() && declared.leaf != UnsizedLeaf::Unknown &&
+               (declared.depth != results[k].depth ||
+                declared.leaf != results[k].leaf)) {
+      throw mir::MirError("mir: MultiAssign target type disagrees for " + name);
+    }
   }
   validate_expression(call, bindings, functions, true);
 }

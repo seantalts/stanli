@@ -192,9 +192,13 @@ void finish_multi_assigns(Stmt& s, Declared& declared) {
   for (Stmt& child : s.body) finish_multi_assigns(child, declared);
   if (s.kind != Stmt::MultiAssign) return;
   for (Expr& target : s.fn_args) {
-    const auto found = declared.find(target.name);
+    Expr* base = &target;
+    while (base->kind == Expr::Indexed && !base->args.empty())
+      base = &base->args[0];
+    const auto found = declared.find(base->name);
     if (found == declared.end()) continue;  // the validator reports it
-    target.unsized = found->second.first;
+    base->unsized = found->second.first;
+    base->data_only = found->second.second;
     target.data_only = found->second.second;
   }
 }

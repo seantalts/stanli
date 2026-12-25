@@ -198,6 +198,15 @@ struct Val {
   }
 };
 
+// A Return reached inside a while or runtime-bound for loop before the
+// enclosing function knew the shape of at least one container result slot.
+// function_body catches it, rewinds to its entry snapshot, seeds those slots
+// with the discovered shapes, and lowers the body again.
+struct SeedResult {
+  size_t scope_base = 0;
+  std::vector<std::pair<size_t, Val>> seeds;
+};
+
 Val val_of(const OuterValue& ov) {
   Val v;
   v.kind = ov.kind;
@@ -811,6 +820,9 @@ struct Frame {
   // replaces the stand-in, whatever its shape: the caller (a solver)
   // checks the size at run time, as Stan Math does.
   RegionId seeded_region;
+  // True while lowering a loop body whose enclosing function has not yet
+  // learned the shape of at least one container result slot.
+  bool probing_results = false;
 };
 
 class Lowerer {
@@ -2785,15 +2797,17 @@ void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
     bind(counter, *lo, false);
     names.push_back(counter);
   }
+  bool missing_result = false;
   if (contains(body, mir::Stmt::Return, true)) {
     if (!find_local(kReturn)) refuse("return outside a function");
     names.push_back(kReturn);
     // A void function's return carries only the flag.
     const size_t n_results = frame().result_views.size();
     for (size_t k = 0; k < n_results; ++k) {
-      if (!find_local(result_key(k)))
-        refuse("a loop returns a value whose type is not known before it");
-      names.push_back(result_key(k));
+      if (find_local(result_key(k)))
+        names.push_back(result_key(k));
+      else
+        missing_result = true;
     }
   }
   std::vector<Val> shapes;
@@ -2837,6 +2851,15 @@ void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
           iv.v = lookup(counter)->val.v;
           bind(loop->loopvar, iv, false);
         }
+        struct ProbeGuard {
+          std::vector<Frame>& frames;
+          size_t idx;
+          bool saved;
+          ~ProbeGuard() {
+            if (idx < frames.size()) frames[idx].probing_results = saved;
+          }
+        } probe{frames_, frames_.size() - 1, frame().probing_results};
+        if (missing_result) frame().probing_results = true;
         stmts(source_body);
         pop_scope();
         if (loop) {
@@ -3172,6 +3195,17 @@ void Lowerer::stmt(const mir::Stmt& s) {
           refuse("a return of the wrong number of values");
         std::vector<Val> values;
         for (const mir::Expr& value : s.fn_args) values.push_back(expr(value));
+        if (frame().probing_results) {
+          std::vector<std::pair<size_t, Val>> missing;
+          for (size_t k = 0; k < values.size(); ++k) {
+            Val v = values[k];
+            if (frame().result_views[k].leaf != mir::UnsizedLeaf::Int)
+              v = to_real(v);
+            if (!find_local(result_key(k))) missing.emplace_back(k, v);
+          }
+          if (!missing.empty())
+            throw SeedResult{frame().scope_base, std::move(missing)};
+        }
         for (size_t k = 0; k < values.size(); ++k) {
           Val v = values[k];
           if (frame().result_views[k].leaf != mir::UnsizedLeaf::Int)
@@ -3213,6 +3247,8 @@ void Lowerer::stmt(const mir::Stmt& s) {
         if (frame().result_view &&
             frame().result_view->leaf != mir::UnsizedLeaf::Int)
           v = to_real(v);
+        if (!prior && frame().probing_results)
+          throw SeedResult{frame().scope_base, {{0, v}}};
         const bool replaces_seed = frame().seeded_region == b_.current_region();
         if (prior && !replaces_seed &&
             (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
@@ -3551,15 +3587,31 @@ void Lowerer::multi_assign(const mir::Stmt& s) {
   }
   if (values.size() != s.fn_args.size())
     refuse(call.name + " returned the wrong number of values");
-  // Stan evaluates the call, then assigns each result whole.
+  // Stan evaluates the call, then assigns each result left to right.
   for (size_t k = 0; k < values.size(); ++k) {
     const mir::Expr& target = s.fn_args[k];
-    if (target.kind != mir::Expr::Var)
-      refuse("assignment of several results to an indexed target");
     mir::Stmt one;
     one.kind = mir::Stmt::Assignment;
-    one.lhs = target.name;
     one.raw = s.raw;
+    if (target.kind == mir::Expr::Var) {
+      one.lhs = target.name;
+    } else if (target.kind == mir::Expr::Indexed) {
+      std::vector<const mir::Expr*> levels;
+      const mir::Expr* base = &target;
+      while (base->kind == mir::Expr::Indexed) {
+        if (base->args.empty()) refuse("malformed indexed MultiAssign target");
+        levels.push_back(base);
+        base = &base->args[0];
+      }
+      if (base->kind != mir::Expr::Var || base->name.empty())
+        refuse("assignment of several results to a non-variable target");
+      one.lhs = base->name;
+      for (auto it = levels.rbegin(); it != levels.rend(); ++it)
+        for (size_t j = 1; j < (*it)->args.size(); ++j)
+          one.lhs_idx.push_back((*it)->args[j]);
+    } else {
+      refuse("assignment of several results to a non-variable target");
+    }
     assign_value(one, values[k]);
   }
 }
@@ -8634,7 +8686,42 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
       frames_.back().seeded_region = b_.current_region();
     }
   }
-  stmts(f.body);
+  bool need_seed_snap = false;
+  for (size_t k = 0; k < f.results.size(); ++k)
+    if (!find_local(result_key(k))) need_seed_snap = true;
+  struct OpenSnap {
+    Lowerer& L;
+    std::optional<LoopSnapshot> at;
+    ~OpenSnap() {
+      if (!at) return;
+      L.release_scopes();
+      if (--L.open_snapshots_ == 0) L.value_set_log_.clear();
+    }
+  } snap{*this, std::nullopt};
+  if (need_seed_snap) {
+    snap.at.emplace(take_snapshot());
+    ++open_snapshots_;
+  }
+  std::vector<std::optional<Val>> seeded(f.results.size());
+  while (true) {
+    for (size_t k = 0; k < seeded.size(); ++k)
+      if (seeded[k]) bind(result_key(k), filler(*seeded[k]), false);
+    try {
+      stmts(f.body);
+      break;
+    } catch (const SeedResult& sr) {
+      if (!snap.at || sr.scope_base != fr.scope_base) throw;
+      bool progressed = false;
+      for (const auto& [slot, shape] : sr.seeds) {
+        if (slot >= seeded.size() || seeded[slot].has_value())
+          refuse("could not determine return shape of " + f.name);
+        seeded[slot] = shape;
+        progressed = true;
+      }
+      if (!progressed) refuse("could not determine return shape of " + f.name);
+      restore_snapshot(*snap.at);
+    }
+  }
   std::optional<Val> out;
   if (const Binding* r = find_local(kResult)) out = r->val;
   results_.clear();
@@ -8762,15 +8849,39 @@ Val Lowerer::view_mismatch(const mir::Expr& e, const Val& a, const Val& b) {
 Val Lowerer::free_bound(const mir::Expr& e, const CallableTransformSpec& tr) {
   std::vector<Val> a;
   for (const mir::Expr& x : e.args) a.push_back(to_real(expr(x)));
-  const int64_t n = a[0].scalar() ? 1 : a[0].len;
+  size_t shape_src = 0;
+  if (a[0].scalar())
+    for (size_t k = 1; k < a.size(); ++k)
+      if (!a[k].scalar()) {
+        shape_src = k;
+        break;
+      }
+  const int64_t n = a[shape_src].scalar() ? 1 : a[shape_src].len;
   for (const Val& x : a)
     if ((x.scalar() ? 1 : x.len) != 1 && (x.scalar() ? 1 : x.len) != n)
       refuse(e.name + ": bound is neither one value nor one per element");
+  if (a[0].scalar() && !a[shape_src].scalar()) {
+    Val y = a[shape_src];
+    y.is_int = false;
+    y.known = a[0].known;
+    if (n == 0) {
+      y.kv.clear();
+      y.v = ValueId{};
+      y.known = true;
+    } else if (y.known) {
+      y.kv.assign((size_t)n, a[0].kv[0]);
+      y.v = ValueId{};
+    } else {
+      y.kv.clear();
+      y.v = b_.broadcast(materialize(a[0]), Type::vec((int32_t)n));
+    }
+    a[0] = std::move(y);
+  }
   constexpr double inf = std::numeric_limits<double>::infinity();
   // True or false when the bound is known to be infinite everywhere or
-  // nowhere; nullopt when only some elements are.
+  // nowhere; nullopt when only some elements are or the bound is unknown.
   const auto infinite = [&](size_t k, double value) -> std::optional<bool> {
-    if (!a[k].known) return false;
+    if (!a[k].known) return std::nullopt;
     const auto hits = std::count(a[k].kv.begin(), a[k].kv.end(), value);
     if (hits == 0) return false;
     if (hits == (long)a[k].kv.size()) return true;
@@ -8784,9 +8895,104 @@ Val Lowerer::free_bound(const mir::Expr& e, const CallableTransformSpec& tr) {
     lb_inf = infinite(1, -inf);
     ub_inf = infinite(2, inf);
   }
-  if (!lb_inf || !ub_inf)
-    refuse(e.name +
-           ": a bound that is infinite for some elements only is unsupported");
+  const auto sub = [&](const Val& x, const Val& y) {
+    return elementwise_binary(BinaryOp::Sub, x, y, 0, false);
+  };
+  const auto check_val = [&](uint16_t op, const char* name, const Val& val,
+                             const Val& bound) {
+    auto spec = std::make_shared<BoundCheckSpec>();
+    spec->name = name;
+    spec->bound_is_scalar = bound.scalar() || bound.len == 1;
+    spec->shapes_match = true;
+    // Stan Math checks an Eigen value against a scalar bound as a whole,
+    // which names the failing element, and an array leaf by leaf. A
+    // container bound and a scalar value go element by element through the
+    // scalar overload, which names none.
+    const ViewKind leaf = val.kind == ViewKind::Array ? val.leaf : val.kind;
+    if (bound.scalar() && leaf_rank(leaf) > 0) {
+      spec->geometry = check_geometry_of(val);
+      spec->geometry.name_outer = false;
+    }
+    (void)kernel(op, {val, bound}, Val{}, 0, 0, {}, e.name, std::move(spec));
+  };
+  const auto check = [&](uint16_t op, const char* name) {
+    check_val(op, name, a[0], a[1]);
+  };
+  if (!lb_inf || !ub_inf) {
+    if (!a[0].scalar() && a[0].len == 0) return a[0];
+    const bool is_scalar = a[0].scalar();
+    const Type vt = is_scalar ? Type::scalar() : Type::vec((int32_t)n);
+    const auto make_val = [&](ValueId v) {
+      Val out = a[0];
+      out.known = false;
+      out.kv.clear();
+      out.is_int = false;
+      out.v = v;
+      return out;
+    };
+    const auto const_v = [&](double c) {
+      return is_scalar ? b_.constant(c) : b_.broadcast(b_.constant(c), vt);
+    };
+    const ValueId yv = materialize(a[0]);
+    const ValueId zero_v = const_v(0.0);
+    const ValueId neg_one_v = const_v(-1.0);
+    const ValueId pos_one_v = const_v(1.0);
+    switch (opcode) {
+      case OP_CONSTRAIN_LOWER: {
+        const ValueId lbv = materialize(a[1]);
+        const ValueId li = b_.cmp(CmpOp::Eq, lbv, b_.constant(-inf));
+        const ValueId safe_y = b_.select(li, zero_v, yv);
+        check_val(OP_CHECK_LOWER, "lb_free: Lower bounded variable",
+                  make_val(safe_y), a[1]);
+        const ValueId safe_lb = b_.select(li, neg_one_v, lbv);
+        const Val fin = elementwise_unary(
+            UnaryOp::Log, 0, sub(make_val(safe_y), make_val(safe_lb)), false);
+        return make_val(b_.select(li, yv, materialize(fin)));
+      }
+      case OP_CONSTRAIN_UPPER: {
+        const ValueId ubv = materialize(a[1]);
+        const ValueId ui = b_.cmp(CmpOp::Eq, ubv, b_.constant(inf));
+        const ValueId safe_y = b_.select(ui, zero_v, yv);
+        check_val(OP_CHECK_UPPER, "ub_free: Upper bounded variable",
+                  make_val(safe_y), a[1]);
+        const ValueId safe_ub = b_.select(ui, pos_one_v, ubv);
+        const Val fin = elementwise_unary(
+            UnaryOp::Log, 0, sub(make_val(safe_ub), make_val(safe_y)), false);
+        return make_val(b_.select(ui, yv, materialize(fin)));
+      }
+      default: {  // OP_CONSTRAIN_LU
+        const ValueId lbv = materialize(a[1]);
+        const ValueId ubv = materialize(a[2]);
+        const ValueId li = b_.cmp(CmpOp::Eq, lbv, b_.constant(-inf));
+        const ValueId ui = b_.cmp(CmpOp::Eq, ubv, b_.constant(inf));
+        const ValueId safe_y_chk = b_.select(li, b_.select(ui, zero_v, yv), yv);
+        (void)kernel(OP_CHECK_LUB_FREE, {make_val(safe_y_chk), a[1], a[2]},
+                     Val{}, 0, 0, {}, e.name);
+        const ValueId y_lo = b_.select(li, zero_v, yv);
+        const ValueId lb_lo = b_.select(li, neg_one_v, lbv);
+        const Val lo_term = elementwise_unary(
+            UnaryOp::Log, 0, sub(make_val(y_lo), make_val(lb_lo)), false);
+        const ValueId y_hi = b_.select(ui, zero_v, yv);
+        const ValueId ub_hi = b_.select(ui, pos_one_v, ubv);
+        const Val hi_term = elementwise_unary(
+            UnaryOp::Log, 0, sub(make_val(ub_hi), make_val(y_hi)), false);
+        const ValueId y_lu = b_.select(li, zero_v, b_.select(ui, zero_v, yv));
+        const ValueId lb_lu =
+            b_.select(li, neg_one_v, b_.select(ui, neg_one_v, lbv));
+        const ValueId ub_lu =
+            b_.select(li, pos_one_v, b_.select(ui, pos_one_v, ubv));
+        const Val lu_term = elementwise_unary(
+            UnaryOp::Logit, 0,
+            elementwise_binary(BinaryOp::Div,
+                               sub(make_val(y_lu), make_val(lb_lu)),
+                               sub(make_val(ub_lu), make_val(lb_lu)), 0, false),
+            false);
+        return make_val(b_.select(
+            li, b_.select(ui, yv, materialize(hi_term)),
+            b_.select(ui, materialize(lo_term), materialize(lu_term))));
+      }
+    }
+  }
   if (opcode == OP_CONSTRAIN_LU && *lb_inf != *ub_inf) {
     if (*lb_inf)
       a.erase(a.begin() + 1);
@@ -8796,25 +9002,6 @@ Val Lowerer::free_bound(const mir::Expr& e, const CallableTransformSpec& tr) {
   } else if (*lb_inf || *ub_inf) {
     return a[0];
   }
-  const auto sub = [&](const Val& x, const Val& y) {
-    return elementwise_binary(BinaryOp::Sub, x, y, 0, false);
-  };
-  const auto check = [&](uint16_t op, const char* name) {
-    auto spec = std::make_shared<BoundCheckSpec>();
-    spec->name = name;
-    spec->bound_is_scalar = a[1].scalar() || a[1].len == 1;
-    spec->shapes_match = true;
-    // Stan Math checks an Eigen value against a scalar bound as a whole,
-    // which names the failing element, and an array leaf by leaf. A
-    // container bound and a scalar value go element by element through the
-    // scalar overload, which names none.
-    const ViewKind leaf = a[0].kind == ViewKind::Array ? a[0].leaf : a[0].kind;
-    if (a[1].scalar() && leaf_rank(leaf) > 0) {
-      spec->geometry = check_geometry_of(a[0]);
-      spec->geometry.name_outer = false;
-    }
-    (void)kernel(op, {a[0], a[1]}, Val{}, 0, 0, {}, e.name, std::move(spec));
-  };
   switch (opcode) {
     case OP_CONSTRAIN_LOWER:  // lb_free: log(y - lb)
       check(OP_CHECK_LOWER, "lb_free: Lower bounded variable");
@@ -8930,10 +9117,34 @@ Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {
   uint8_t variant = 0;
   if (!tr.structured) {
     for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
-    const int64_t n = args[0].scalar() ? 1 : args[0].len;
+    size_t shape_src = 0;
+    if (args[0].scalar())
+      for (size_t k = 1; k < args.size(); ++k)
+        if (!args[k].scalar()) {
+          shape_src = k;
+          break;
+        }
+    const int64_t n = args[shape_src].scalar() ? 1 : args[shape_src].len;
     for (const Val& a : args)
       if ((a.scalar() ? 1 : a.len) != 1 && (a.scalar() ? 1 : a.len) != n)
         refuse(e.name + ": bound is neither one value nor one per element");
+    if (args[0].scalar() && !args[shape_src].scalar()) {
+      Val x = args[shape_src];
+      x.is_int = false;
+      x.known = args[0].known;
+      if (n == 0) {
+        x.kv.clear();
+        x.v = ValueId{};
+        x.known = true;
+      } else if (x.known) {
+        x.kv.assign((size_t)n, args[0].kv[0]);
+        x.v = ValueId{};
+      } else {
+        x.kv.clear();
+        x.v = b_.broadcast(materialize(args[0]), Type::vec((int32_t)n));
+      }
+      args[0] = std::move(x);
+    }
     out = args[0];
     if (tr.kind == CallableTransformKind::OffsetMultiplier &&
         out.kind == ViewKind::Matrix)

@@ -520,7 +520,12 @@ template <class F>
 void for_each_assigned(const Stmt& s, F visit) {
   if (s.kind == Stmt::Assignment) visit(s.lhs);
   if (s.kind == Stmt::MultiAssign)
-    for (const Expr& target : s.fn_args) visit(target.name);
+    for (const Expr& target : s.fn_args) {
+      const Expr* base = &target;
+      while (base->kind == Expr::Indexed && !base->args.empty())
+        base = &base->args[0];
+      if (base->kind == Expr::Var) visit(base->name);
+    }
 }
 
 // A user function called as a statement, as the call expression the

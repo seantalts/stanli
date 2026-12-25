@@ -133,6 +133,8 @@ class LoweringWork {
           n = add(n, expression(value, depth));
         return s.has_init ? add(n, expression(s.rhs, depth)) : n;
       case mir::Stmt::MultiAssign:
+        for (const auto& t : s.fn_args)
+          if (t.kind == mir::Expr::Indexed) n = add(n, expression(t, depth));
         return add(n, expression(s.rhs, depth));
       case mir::Stmt::For: {
         const auto lo = value(s.lower);
