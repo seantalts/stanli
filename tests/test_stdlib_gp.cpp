@@ -6,6 +6,7 @@
 #include "expect.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/optable.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
@@ -454,6 +455,49 @@ void test_error_messages() {
              "{}", {0.0},
              "gp_exp_quad_cov: x dimension (2) and number of length scales (1) "
              "must match in size");
+  // Exercise OP_GP_COV directly with N=0 (empty ARD matrix) because StanLIR
+  // may fold sum() over a 0x0 matrix before invoking the kernel.
+  {
+    const Kernel* k = find_kernel(OP_GP_COV);
+    if (!k || !k->forward) {
+      std::printf("FAIL err_eq_ard_empty: OP_GP_COV missing\n");
+      ++failures;
+    } else {
+      const auto check_empty_ard = [&](const char* name, double sigma,
+                                       std::vector<double> ls,
+                                       const std::string& want) {
+        const int32_t idata[2] = {0, 2};
+        KernelCtx ctx{};
+        ctx.variant = GpCovMode{kGpExpQuad, /*per_dimension=*/true,
+                                /*cross=*/false}
+                          .byte();
+        ctx.n_in = 3;
+        ctx.idata = idata;
+        ctx.n_idata = 2;
+        ctx.in[0] = {nullptr, 0};
+        ctx.in[1] = {&sigma, 1};
+        ctx.in[2] = {ls.data(), static_cast<int64_t>(ls.size())};
+        std::string got;
+        try {
+          k->forward(ctx);
+        } catch (const std::exception& e) {
+          got = e.what();
+        }
+        if (got != want) {
+          std::printf("FAIL %s:\n  got : '%s'\n  want: '%s'\n", name,
+                      got.c_str(), want.c_str());
+          ++failures;
+        }
+      };
+      check_empty_ard(
+          "err_eq_ard_empty_sigma", 0.0, {1.0, 1.0},
+          "gp_exp_quad_cov: magnitude is 0, but must be positive finite!");
+      check_empty_ard(
+          "err_eq_ard_empty_ls", 1.0, {1.0, -1.0},
+          "gp_exp_quad_cov: length scale[2] is -1, but must be positive "
+          "finite!");
+    }
+  }
 }
 
 void test_gp_dot_prod_cov() {

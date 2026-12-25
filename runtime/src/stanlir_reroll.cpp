@@ -69,6 +69,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
@@ -93,38 +94,16 @@ constexpr int kMaxDepth = 48;
 // (Reroller::repeats).
 constexpr size_t kRepeatedLanesMax = 512;
 constexpr size_t kRepeatsMin = 3;
-// Small single-element compound terms (above kPlainSumMax) stay scalar when
-// vectorizing them adds few elementwise ops to amortize gather/reduce overhead,
-// or when an integer-outcome density with expensive lgamma(y + phi) terms
-// repeats outcomes heavily enough for scalar CSE to win.
-constexpr size_t kSmallCompoundMax = 64;
-constexpr int kSmallCompoundMinVecOps = 3;
-// Estimated straight-line scalar IR/code-size weight per lane for a compound
-// density when inline_stdlib expands heavy log1p(exp(-|x|)) / select / domain
-// checks that cannot be deduplicated by scalar CSE. Guarding lanes * weight
-// against kSmallCompoundUnrollOpBudget keeps small compound loops rerolled
-// before unrolling blows a 32 KB L1I cache.
-constexpr int64_t kSmallCompoundUnrollOpBudget = 1600;
-
-int64_t compound_lane_code_weight(uint16_t opcode) {
-  switch (opcode) {
-    case OP_BINOMIAL_LPMF:
-    case OP_BINOMIAL_LOGIT_LPMF:
-    case OP_BETA_BINOMIAL_LPMF:
-      return 64;
-    default:
-      return 0;
-  }
-}
+// Small single-element compound runs stay scalar when vectorizing them adds
+// few elementwise ops to amortize gather/reduce overhead, or when an
+// integer-outcome density with expensive lgamma(y + phi) terms repeats outcomes
+// heavily enough for scalar CSE to win, unless unrolling would exceed the
+// target cost model's L1I budget.
+constexpr TargetCostModel kRerollCost = default_cost_model();
 
 bool has_outcome_lgamma(uint16_t opcode) {
   return opcode == OP_NEG_BINOMIAL_LPMF || opcode == OP_NEG_BINOMIAL_2_LPMF ||
          opcode == OP_NEG_BINOMIAL_2_LOG_LPMF;
-}
-
-bool has_int_groups(uint16_t opcode) {
-  return opcode == OP_BINOMIAL_LPMF || opcode == OP_BINOMIAL_LOGIT_LPMF ||
-         opcode == OP_BETA_BINOMIAL_LPMF;
 }
 
 void walk(const Module& m, RegionId r, const std::function<void(OpId)>& f) {
@@ -546,7 +525,7 @@ class Reroller {
     *rows = !(call.flags & kEffect) && rows_site(s, 1, &r) && r.out_len == 1;
     if (*rows) return true;
     if (!has_op_trait(s.opcode, op_trait::kMergeableAnyDensity) ||
-        has_int_groups(s.opcode) || s.udata || s.stateful ||
+        is_grouped_int_density(s.opcode) || s.udata || s.stateful ||
         DensityMode::of(s.variant).elementwise)
       return false;
     const bool outcomes =
@@ -1052,7 +1031,7 @@ class Reroller {
     const std::vector<int32_t>& d = s.idata;
     if (!has_op_trait(s.opcode, op_trait::kMergeableIdataDensity))
       return d.empty();
-    if (!has_int_groups(s.opcode)) {
+    if (!is_grouped_int_density(s.opcode)) {
       if (d.empty()) return false;
       out->push_back(d);
       return true;
@@ -1122,14 +1101,14 @@ class Reroller {
     if (density_node(op, &w)) {
       const KernelSite& s = m_.sites[op.aux];
       ++*densities;
-      *wide = *wide || w != 1 || has_int_groups(s.opcode);
+      *wide = *wide || w != 1 || is_grouped_int_density(s.opcode);
       key.insert(key.end(),
                  {-2, s.opcode, s.variant, s.adjoint_mask, op.n_in, w});
       std::vector<std::vector<int32_t>> groups;
       outcome_groups(s, &groups);
       key.push_back((int64_t)groups.size());
       for (const auto& g : groups) key.push_back((int64_t)g.size());
-      if (has_int_groups(s.opcode)) key.push_back(s.idata.back());
+      if (is_grouped_int_density(s.opcode)) key.push_back(s.idata.back());
       for (int k = 0; k < op.n_in; ++k)
         key.push_back(m_.type(m_.in(op, k)).size());
       return;
@@ -1254,7 +1233,7 @@ class Reroller {
     // Small w==1 compound runs: skip when there are too few vector elementwise
     // ops to amortize gather/reduce overhead, or when an outcome-dependent
     // lgamma density repeats outcomes enough for scalar CSE to collapse them.
-    if (c.roots.size() <= kSmallCompoundMax) {
+    if (c.roots.size() <= kRerollCost.small_compound_max_lanes) {
       std::vector<int64_t> skey;
       std::vector<size_t> sown;
       int dens = 0;
@@ -1262,14 +1241,13 @@ class Reroller {
       shape(c.roots[0], skey, sown, &dens, &wide);
       bool multi_elem = false;
       bool outcome_cse = false;
-      int64_t lane_code_weight = 0;
+      int64_t lane_bytes = 0;
       for (size_t q : sown) {
         const Op op = m_.op(body_ops_[q]);
+        lane_bytes += estimated_op_bytes(m_, op);
         int64_t w = 1;
         if (density_node(op, &w)) {
           if (w > 1) multi_elem = true;
-          lane_code_weight +=
-              compound_lane_code_weight(m_.sites[op.aux].opcode);
           if (!outcome_cse && has_outcome_lgamma(m_.sites[op.aux].opcode)) {
             std::unordered_set<int32_t> uniq_y;
             for (ValueId r : c.roots) {
@@ -1291,19 +1269,20 @@ class Reroller {
           }
         }
       }
-      const int64_t unrolled_code_weight =
-          static_cast<int64_t>(c.roots.size()) * lane_code_weight;
+      const int64_t unrolled_bytes =
+          static_cast<int64_t>(c.roots.size()) * lane_bytes;
       const bool over_unroll_budget =
-          unrolled_code_weight > kSmallCompoundUnrollOpBudget;
+          unrolled_bytes > kRerollCost.small_compound_unroll_bytes;
       if (!multi_elem && !over_unroll_budget &&
-          (vector_ops_ < kSmallCompoundMinVecOps || outcome_cse)) {
+          (vector_ops_ < kRerollCost.small_compound_min_vec_ops ||
+           outcome_cse)) {
         b_.rollback(p.mark);
         if (trace_)
           ::stanli::emit_diagnosticf(
               "reroll: compound term x%zu skipped (vector_ops=%d "
-              "outcome_cse=%d weight=%lld)",
+              "outcome_cse=%d est_bytes=%lld)",
               c.roots.size(), vector_ops_, (int)outcome_cse,
-              (long long)unrolled_code_weight);
+              (long long)unrolled_bytes);
         return 0;
       }
     }
@@ -1610,7 +1589,7 @@ class Reroller {
     for (size_t l = 0; l < n; ++l)
       if (!outcome_groups(m_.sites[calls[l].aux], &outcomes[l])) return Lanes{};
     const size_t n_groups = outcomes[0].size();
-    const bool grouped = has_int_groups(site0.opcode);
+    const bool grouped = is_grouped_int_density(site0.opcode);
     for (size_t g = 0; g < n_groups; ++g) {
       if (grouped) idata.push_back((int32_t)total);
       for (size_t l = 0; l < n; ++l) {

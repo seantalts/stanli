@@ -152,7 +152,7 @@ struct Options {
 struct Result {
   int64_t n = 0;
   Eigen::VectorXd q_hat, theta_start, theta_hat;
-  // The arguments of stanli_model_whiten_lowrank: L in CSC form, each
+  // The arguments of stanli_model_whiten: L in CSC form, each
   // column's diagonal first, and the low-rank correction when rank > 0.
   std::vector<int64_t> perm, col_ptr, row_idx;
   std::vector<double> values;

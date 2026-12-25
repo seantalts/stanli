@@ -3,6 +3,7 @@
 // dlm_obs.cpp; see dlm_obs_impl.hpp.
 #include "dlm_obs_impl.hpp"
 
+#include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 
 namespace stanli {
@@ -36,7 +37,7 @@ double forward_vec_n1(int64_t r, int64_t T, bool include_const, bool need_stash,
       const double f = Fj * m;
       const double p = C * Fj;
       const double Q = Fj * p + V[j];
-      if (i == 0) stan::math::check_positive(kDlmFn, "Q0", Q);
+      if (i == 0) stanli::checks::check_positive(kDlmFn, "Q0", Q);
       const double Q_inv = 1.0 / Q;
       const double e = y_col[j] - f;
       const double A = p * Q_inv;
@@ -223,7 +224,7 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
       const double f = Fj.dot(m);
       p.noalias() = C * Fj;
       const double Q = Fj.dot(p) + V(j);
-      if (i == 0) stan::math::check_positive(kDlmFn, "Q0", Q);
+      if (i == 0) stanli::checks::check_positive(kDlmFn, "Q0", Q);
       const double Q_inv = 1.0 / Q;
       const double e = y(j, i) - f;
       A.noalias() = p * Q_inv;

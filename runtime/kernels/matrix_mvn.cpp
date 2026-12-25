@@ -3,19 +3,15 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/jit_small_linalg.hpp>
-#include <stan/math/prim/err/throw_domain_error.hpp>
+#include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/dot_product.hpp>
 #include <stan/math/prim/fun/dot_self.hpp>
 #include <stan/math/prim/fun/log.hpp>
-#include <stan/math/prim/fun/log_determinant_ldlt.hpp>
-#include <stan/math/prim/fun/mdivide_left_ldlt.hpp>
 #include <stan/math/prim/fun/mdivide_left_tri.hpp>
 #include <stan/math/prim/fun/mdivide_right_tri.hpp>
 #include <stan/math/prim/fun/sum.hpp>
-#include <stan/math/prim/prob/multi_normal_cholesky_lpdf.hpp>
-#include <stan/math/prim/prob/multi_normal_lpdf.hpp>
 
 namespace stanli {
 namespace {
@@ -39,12 +35,18 @@ template <MnKind Kind>
 [[noreturn]] void mn_shape_error(const KernelCtx& ctx) {
   const int64_t n = vectorized_layout(ctx.idata, ctx.n_idata, 2).width;
   const int64_t cols = n > 0 ? ctx.in[2].len / n : 0;
-  CMapV y(ctx.in[0].data, ctx.in[0].len), mu(ctx.in[1].data, ctx.in[1].len);
-  CMapM sigma(ctx.in[2].data, n, cols);
-  if constexpr (Kind == kMnChol)
-    stan::math::multi_normal_cholesky_lpdf<false>(y, mu, sigma);
-  else
-    stan::math::multi_normal_lpdf<false>(y, mu, sigma);
+  const int64_t size_y = ctx.in[0].len;
+  const int64_t size_mu = ctx.in[1].len;
+  const char* function =
+      Kind == kMnChol ? "multi_normal_cholesky_lpdf" : "multi_normal_lpdf";
+  if constexpr (Kind == kMnCov)
+    stanli::checks::check_positive(function, "Covariance matrix rows", n);
+  stanli::checks::check_size_match(function, "Size of random variable", size_y,
+                                   "size of location parameter", size_mu);
+  stanli::checks::check_size_match(function, "Size of random variable", size_y,
+                                   "rows of covariance parameter", n);
+  stanli::checks::check_size_match(function, "Size of random variable", size_y,
+                                   "columns of covariance parameter", cols);
   throw std::logic_error("multi_normal kernel: a shape that Stan Math accepts");
 }
 
@@ -79,7 +81,7 @@ inline void mn_deposit_vec_partials(double* scratch, int64_t n, unsigned mask,
 }
 
 inline void mn_throw_not_pd(double last_d) {
-  stan::math::throw_domain_error(
+  stanli::checks::throw_domain_error(
       "multi_normal_lpdf", "LDLT_Factor of covariance parameter", last_d,
       "is not positive definite.  last conditional variance is ", ".");
 }
@@ -203,10 +205,11 @@ double mn_single_fwd(KernelCtx& ctx) {
   const bool record = !values_only(ctx);
   CMapV y(ctx.in[0].data, n), mu(ctx.in[1].data, n);
   CMapM sigma(ctx.in[2].data, n, n);
-  stan::math::check_positive(function, "Covariance matrix rows", sigma.rows());
-  stan::math::check_finite(function, "Location parameter", mu);
-  stan::math::check_not_nan(function, "Random variable", y);
-  stan::math::check_symmetric(function, "Covariance matrix", sigma);
+  stanli::checks::check_positive(function, "Covariance matrix rows",
+                                 sigma.rows());
+  stanli::checks::check_finite(function, "Location parameter", mu);
+  stanli::checks::check_not_nan(function, "Random variable", y);
+  stanli::checks::check_symmetric(function, "Covariance matrix", sigma);
   if (n <= 4) return mn_single_fwd_stack<4>(ctx, n, propto, mask, record);
   if (n <= 8) return mn_single_fwd_stack<8>(ctx, n, propto, mask, record);
   if (n <= 12) {
@@ -329,14 +332,17 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
 // domain here would make the native and fallback paths disagree.
 void mnc_checks(const CMapV& y, const CMapV& mu, const CMapM& L) {
   static constexpr const char* function = "multi_normal_cholesky_lpdf";
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "size of location parameter", mu.size());
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "rows of covariance parameter", L.rows());
-  stan::math::check_size_match(function, "Size of random variable", y.size(),
-                               "columns of covariance parameter", L.cols());
-  stan::math::check_finite(function, "Location parameter", mu);
-  stan::math::check_not_nan(function, "Random variable", y);
+  stanli::checks::check_size_match(function, "Size of random variable",
+                                   y.size(), "size of location parameter",
+                                   mu.size());
+  stanli::checks::check_size_match(function, "Size of random variable",
+                                   y.size(), "rows of covariance parameter",
+                                   L.rows());
+  stanli::checks::check_size_match(function, "Size of random variable",
+                                   y.size(), "columns of covariance parameter",
+                                   L.cols());
+  stanli::checks::check_finite(function, "Location parameter", mu);
+  stanli::checks::check_not_nan(function, "Random variable", y);
 }
 
 // Stan Math's arithmetic for an active L, through the explicit inverse of L.

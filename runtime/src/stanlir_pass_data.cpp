@@ -6,6 +6,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -3565,7 +3566,7 @@ int pass_lower_pow_int(Module& m, uint32_t fn_idx) {
 // copies a few elements faster than it calls a kernel.
 int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
-  constexpr int64_t kMinLen = 16;
+  constexpr int64_t kMinLen = default_cost_model().gather_kernel_min_len;
   // Each call counts toward the generated code's limit on kernel calls
   // outside loops; a few hundred long gathers are far below it.
   constexpr int kMaxCalls = 256;
@@ -3582,6 +3583,8 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   std::unordered_set<uint32_t> comp_sources;
   int n = 0;
   bool any_tiled = false;
+  Remap id_rm;
+  vector<uint8_t> id_drop(m.num_ops(), 0);
   auto try_lower_gather = [&](OpId oi, bool force_comp_tail) -> void {
     if (n >= kMaxCalls) return;
     const Op op = m.op(oi);
@@ -3646,11 +3649,18 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     }
     if (!ok) return;
     // A contiguous ascending run stays a Gather with kGatherRun (memcpy in
-    // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER.
+    // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER. A
+    // full-length identity run forwards directly to its source.
     if (!dyn_start.valid()) {
       bool run = true;
       for (int64_t k = 1; run && k < ny; ++k) run = at[(size_t)k] == at[0] + k;
       if (run) {
+        if (at[0] == 0 && ny == size && !(op.flags & kKeepUnread) &&
+            same_shape(m.type(x), m.type(y))) {
+          id_rm.set(y, x);
+          id_drop[oi.v] = 1;
+          return;
+        }
         const double start_val = (double)at[0];
         const auto c = new_const(m, Type::scalar(Elem::I32), &start_val);
         before[oi.v].push_back(c.first);
@@ -3794,7 +3804,11 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       m.region(r).ops = std::move(out);
     }
   }
-  if (any_tiled) pass_dce_and_cleanup(m, fn_idx);
+  if (!id_rm.empty()) {
+    apply_remap(m, fn_idx, id_rm);
+    drop_ops(m, fn_idx, id_drop);
+  }
+  if (any_tiled || !id_rm.empty()) pass_dce_and_cleanup(m, fn_idx);
   return n;
 }
 

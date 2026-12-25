@@ -29,6 +29,7 @@
 #include "solver_common.hpp"
 
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/fixed_nvector.hpp>
 #include <stanli/ode.hpp>
 #include <stanli/callback_runner.hpp>
@@ -39,8 +40,6 @@
 #include <stan/math/prim/fun/eval.hpp>
 
 #include <stan/math/prim/err/check_flag_sundials.hpp>
-#include <stan/math/prim/err/check_size_match.hpp>
-#include <stan/math/prim/err/throw_domain_error.hpp>
 #include <stan/math/prim/fun/value_of_rec.hpp>
 
 // Include only the Boost.Odeint steppers, algebras, and integrators used by
@@ -112,14 +111,15 @@ long checked_max_steps(const char* function_name, const double* controls,
                        int64_t fallback) {
   if (!controls) return static_cast<long>(fallback);
   const double raw = controls[2];
-  stan::math::check_finite(function_name, "max_num_steps", raw);
+  stanli::checks::check_finite(function_name, "max_num_steps", raw);
   const double min_val =
       static_cast<double>(std::numeric_limits<int32_t>::min());
   const double max_val =
       static_cast<double>(std::numeric_limits<int32_t>::max());
   if (raw < min_val || raw > max_val)
-    stan::math::throw_domain_error(function_name, "max_num_steps", raw,
-                                   "is outside the supported step count range");
+    stanli::checks::throw_domain_error(
+        function_name, "max_num_steps", raw,
+        "is outside the supported step count range");
   return static_cast<long>(raw);
 }
 
@@ -503,19 +503,24 @@ void validate_direct_rk(const char* function_name, const OdeSpec& spec,
   const Eigen::Map<const Eigen::VectorXd> theta_map(theta,
                                                     (Eigen::Index)theta_source);
   const Eigen::Map<const Eigen::VectorXd> ts_map(ts_values, (Eigen::Index)n_ts);
-  stan::math::check_finite(function_name, "initial state", y0_map);
-  stan::math::check_finite(function_name, "initial time", t0);
-  stan::math::check_finite(function_name, "times", ts_map);
-  stan::math::check_finite(function_name, "ode parameters and data", theta_map);
-  stan::math::check_finite(function_name, "ode parameters and data", spec.x_r);
-  stan::math::check_finite(function_name, "ode parameters and data", spec.x_i);
-  stan::math::check_nonzero_size(function_name, "initial state", y0_map);
-  stan::math::check_nonzero_size(function_name, "times", ts_map);
-  stan::math::check_sorted(function_name, "times", ts_map);
-  stan::math::check_less(function_name, "initial time", t0, ts_values[0]);
-  stan::math::check_positive_finite(function_name, "relative_tolerance", rtol);
-  stan::math::check_positive_finite(function_name, "absolute_tolerance", atol);
-  stan::math::check_positive(function_name, "max_num_steps", max_steps);
+  stanli::checks::check_finite(function_name, "initial state", y0_map);
+  stanli::checks::check_finite(function_name, "initial time", t0);
+  stanli::checks::check_finite(function_name, "times", ts_map);
+  stanli::checks::check_finite(function_name, "ode parameters and data",
+                               theta_map);
+  stanli::checks::check_finite(function_name, "ode parameters and data",
+                               spec.x_r);
+  stanli::checks::check_finite(function_name, "ode parameters and data",
+                               spec.x_i);
+  stanli::checks::check_nonzero_size(function_name, "initial state", y0_map);
+  stanli::checks::check_nonzero_size(function_name, "times", ts_map);
+  stanli::checks::check_sorted(function_name, "times", ts_map);
+  stanli::checks::check_less(function_name, "initial time", t0, ts_values[0]);
+  stanli::checks::check_positive_finite(function_name, "relative_tolerance",
+                                        rtol);
+  stanli::checks::check_positive_finite(function_name, "absolute_tolerance",
+                                        atol);
+  stanli::checks::check_positive(function_name, "max_num_steps", max_steps);
 }
 
 // The call's sizes against the program's layout, after Stan Math's own
@@ -530,7 +535,7 @@ void check_direct_layout(const KernelCtx& ctx, const OdeSpec& spec, size_t n_ts,
   const size_t theta_source = (size_t)ctx.in[1].len;
   const bool cvodes =
       spec.solver == OdeSpec::BDF || spec.solver == OdeSpec::ADAMS;
-  stan::math::check_size_match(
+  stanli::checks::check_size_match(
       cvodes ? "cvodes_integrator" : "coupled_ode_system", "dy_dt",
       (size_t)spec.prog->n_outputs(), "states", states);
   if ((size_t)layout.n_y != states || (size_t)layout.n_theta > theta_source ||
@@ -903,10 +908,10 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
     }
   } catch (const no_progress_error&) {
     workspace.reset_steppers();
-    stan::math::throw_domain_error(function_name, "",
-                                   workspace.times[time_index + 1],
-                                   "Failed to integrate to next output time (",
-                                   ") in less than max_num_steps steps");
+    stanli::checks::throw_domain_error(
+        function_name, "", workspace.times[time_index + 1],
+        "Failed to integrate to next output time (",
+        ") in less than max_num_steps steps");
   } catch (...) {
     workspace.reset_steppers();
     throw;

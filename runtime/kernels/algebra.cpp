@@ -22,16 +22,10 @@
 #include "solver_common.hpp"
 
 #include <stanli/algebra.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_matching_sizes.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_nonzero_size.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
-#include <stan/math/prim/err/throw_domain_error.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 
 #include <unsupported/Eigen/NonLinearOptimization>
@@ -114,7 +108,7 @@ struct HybrjFunctor {
 Eigen::VectorXd solve_powell(AlgebraSystem& system, Eigen::VectorXd x,
                              double relative_tolerance,
                              double function_tolerance, int64_t max_num_steps) {
-  using namespace stan::math;
+  using namespace stanli::checks;
   check_nonzero_size("solve_powell", "initial guess", x);
   check_finite("solve_powell", "initial guess", x);
   // Stan Math's name for this check, misspelling included.
@@ -222,9 +216,9 @@ class KinsolSolve {
           Eigen::Map<const Eigen::VectorXd>(NV_DATA_S(x), k.N_);
       Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N_);
       const Eigen::VectorXd result = k.system_.values(x_eigen);
-      stan::math::check_matching_sizes("", "the algebraic system's output",
-                                       result, "the vector of unknowns, x,",
-                                       f_eval_map);
+      stanli::checks::check_matching_sizes("", "the algebraic system's output",
+                                           result, "the vector of unknowns, x,",
+                                           f_eval_map);
       f_eval_map = result;
     });
   }
@@ -258,7 +252,7 @@ class KinsolSolve {
 Eigen::VectorXd solve_newton(AlgebraSystem& system, const Eigen::VectorXd& x,
                              double scaling_step_size,
                              double function_tolerance, int64_t max_num_steps) {
-  using namespace stan::math;
+  using namespace stanli::checks;
   check_nonzero_size("solve_newton", "initial guess", x);
   check_finite("solve_newton", "initial guess", x);
   check_nonnegative("solve_newton", "scaling_step_size", scaling_step_size);

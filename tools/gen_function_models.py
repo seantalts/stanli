@@ -152,10 +152,13 @@ def render():
     # when a new function is wired up. A mention is not proof of support,
     # hence the explicit, reviewed refusals below.
     inventory_names = {s.name for s in signatures}
+    # constraint_double.hpp only contains Stan Math error-message literals
+    # ("cov_matrix_constrain", "unit_vector_constrain", "norm"), not dispatch.
     runtime = "\n".join(p.read_text() for base in
                         (REPO / "runtime/src", REPO / "runtime/include/stanli")
                         for p in sorted(base.iterdir())
-                        if p.suffix in (".cpp", ".hpp"))
+                        if p.suffix in (".cpp", ".hpp")
+                        and p.name != "constraint_double.hpp")
     literals = set(re.findall(r'"([A-Za-z][A-Za-z0-9_]+)"', runtime))
     macros = set(re.findall(r"X\(OP_[A-Z_0-9]+,\s*([A-Za-z_0-9]+),", runtime))
     candidates = inventory_names & (literals | macros)

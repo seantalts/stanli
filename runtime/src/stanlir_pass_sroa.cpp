@@ -860,11 +860,12 @@ bool is_lse_reduce(const Module& m, const Op& op) {
 }
 
 // Inline scalar log_sum_exp(elems[0..K-1]) matching short_lse_row order with
-// exact non-finite / all-(-Inf) safety: when m is non-finite (all -Inf, any
-// +Inf, or NaN in elem[0]), routes 0 adjoint through Select to a Select of
-// non-differentiable constants (-Inf, +Inf, or NaN) while keeping the dead
-// finite branch finite (exp(0) = 1, s = K) so neither forward nor reverse
-// ever produces NaN from (-Inf) - (-Inf) or 1/0.
+// exact non-finite / all-(-Inf) safety: when m is +/-Inf with no NaN, routes
+// 0 adjoint through Select to a constant +/-Inf so neither forward nor reverse
+// ever produces NaN from (-Inf) - (-Inf) or 1/0. When any element is NaN
+// (including elem[0], which poisons mx), keeps the differentiable main path
+// active (with finite m_safe = 0 when mx is non-finite) so NaN propagates to
+// every element's gradient, matching short_lse and stan::math::log_sum_exp.
 ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
                               const vector<ValueId>& elems, Type out_type) {
   const int64_t K = (int64_t)elems.size();
@@ -899,30 +900,6 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
       emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx}, Type::scalar());
   const ValueId m_fin = emit(OpKind::Cmp, (uint16_t)CmpOp::Eq, {m_diff, zero},
                              Type::scalar(Elem::I1));
-  const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
-  ValueId val_fin;
-  if (K == 2) {
-    // Route through BinaryOp::LogSumExp (stan::math::log_sum_exp + lse2_rule)
-    // for exact 2-way accuracy without cancellation from 1 - e/(1+e). Guard
-    // operands with m_fin so non-finite / all-(-Inf) lanes stay NaN-free.
-    const ValueId a_safe = emit(OpKind::Select, 0, {m_fin, elems[0], zero}, st);
-    const ValueId b_safe = emit(OpKind::Select, 0, {m_fin, elems[1], zero}, st);
-    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp,
-                   {a_safe, b_safe}, st);
-  } else {
-    ValueId sum;
-    for (int64_t k = 0; k < K; ++k) {
-      const ValueId d_raw = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
-                                 {elems[(size_t)k], m_safe}, st);
-      const ValueId d = emit(OpKind::Select, 0, {m_fin, d_raw, zero}, st);
-      const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
-      sum = k == 0
-                ? e
-                : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e}, st);
-    }
-    const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, st);
-    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
-  }
   ValueId any_nan = cbool(false);
   for (int64_t k = 0; k < K; ++k) {
     const ValueId is_n =
@@ -931,16 +908,42 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
     any_nan = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {any_nan, is_n},
                    Type::scalar(Elem::I1));
   }
+  const ValueId use_main = emit(OpKind::Binary, (uint16_t)BinaryOp::Or,
+                                {m_fin, any_nan}, Type::scalar(Elem::I1));
+  const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
+  ValueId val_fin;
+  if (K == 2) {
+    // Route through BinaryOp::LogSumExp (stan::math::log_sum_exp + lse2_rule)
+    // for exact 2-way accuracy without cancellation from 1 - e/(1+e). Guard
+    // operands with use_main so all-(-Inf) / +/-Inf (no NaN) lanes stay
+    // NaN-free while any NaN propagates through both forward and reverse.
+    const ValueId a_safe =
+        emit(OpKind::Select, 0, {use_main, elems[0], zero}, st);
+    const ValueId b_safe =
+        emit(OpKind::Select, 0, {use_main, elems[1], zero}, st);
+    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp,
+                   {a_safe, b_safe}, st);
+  } else {
+    ValueId sum;
+    for (int64_t k = 0; k < K; ++k) {
+      const ValueId d_raw = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
+                                 {elems[(size_t)k], m_safe}, st);
+      const ValueId d = emit(OpKind::Select, 0, {use_main, d_raw, zero}, st);
+      const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
+      sum = k == 0
+                ? e
+                : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e}, st);
+    }
+    const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, st);
+    val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
+  }
   const ValueId pos_inf = cf64(std::numeric_limits<double>::infinity());
   const ValueId neg_inf = cf64(-std::numeric_limits<double>::infinity());
-  const ValueId qnan = cf64(std::numeric_limits<double>::quiet_NaN());
   const ValueId m_pos = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt, {mx, zero},
                              Type::scalar(Elem::I1));
   const ValueId inf_sel =
       emit(OpKind::Select, 0, {m_pos, pos_inf, neg_inf}, Type::scalar());
-  const ValueId nf =
-      emit(OpKind::Select, 0, {any_nan, qnan, inf_sel}, Type::scalar());
-  return emit(OpKind::Select, 0, {m_fin, val_fin, nf}, st);
+  return emit(OpKind::Select, 0, {use_main, val_fin, inf_sel}, st);
 }
 
 // Checks whether `idx` equals `k_iv` (0-based) or `k_iv - 1` (1-based).

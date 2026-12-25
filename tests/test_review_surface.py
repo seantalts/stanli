@@ -1,6 +1,7 @@
 """Unit tests for the declarative Human Review Surface checker and generator."""
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -201,6 +202,35 @@ class ReviewSurfaceTest(unittest.TestCase):
             self.assertIn("`ref.py`", res.stdout)
             self.assertIn("removed from manifest", res.stdout)
             self.assertIn("Elevated Review", res.stdout)
+
+    def test_diff_formats_clickable_github_pr_links(self):
+        pr_url = "https://github.com/example/repo/pull/123"
+        with tempfile.TemporaryDirectory() as td:
+            root = self.make_fixture(
+                Path(td),
+                [
+                    {"path": "ref.py", "category": "referees",
+                     "invariant": "inv", "check": "check ref"},
+                    {"path": "api.py", "category": "api_and_boundaries",
+                     "invariant": "inv", "check": "check api"},
+                ],
+                {"ref.py": "v0\n", "api.py": "v0\n"},
+            )
+            res = self.run_cli(
+                "--root", str(root),
+                "--pr-url", pr_url + "/",
+                "--diff-files", "tools/review_surface.json", "ref.py", "api.py",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for path in ("tools/review_surface.json", "ref.py", "api.py"):
+                digest = hashlib.sha256(path.encode("utf-8")).hexdigest()
+                with self.subTest(path=path):
+                    self.assertIn(f"[`{path}`]({pr_url}/files#diff-{digest})", res.stdout)
+            empty_url = self.run_cli(
+                "--root", str(root), "--pr-url", "", "--diff-files", "ref.py",
+            )
+            self.assertEqual(empty_url.returncode, 0, empty_url.stderr)
+            self.assertIn("| `ref.py` |", empty_url.stdout)
 
 
 if __name__ == "__main__":

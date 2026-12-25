@@ -11,17 +11,14 @@
 #include "library_fns_impl.hpp"
 
 #include <stanli/dense_blas.hpp>
-
-#include <stan/math/prim/fun/chol2inv.hpp>
-#include <stan/math/prim/fun/determinant.hpp>
+#include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/distance.hpp>
 #include <stan/math/prim/fun/log_mix.hpp>
 #include <stan/math/prim/fun/log_sum_exp.hpp>
-#include <stan/math/prim/fun/norm1.hpp>
-#include <stan/math/prim/fun/norm2.hpp>
 #include <stan/math/prim/fun/quantile.hpp>
-#include <stan/math/prim/fun/trace_dot.hpp>
-#include <stan/math/prim/prob/hmm_hidden_state_prob.hpp>
+
+#include <sstream>
+#include <string>
 
 namespace stanli {
 namespace {
@@ -30,7 +27,9 @@ namespace {
 
 void determinant_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  ctx.out.data[0] = stan::math::determinant(CMapMat(ctx.in[0].data, n, n));
+  const CMapMat m(ctx.in[0].data, n, n);
+  stanli::checks::check_square("determinant", "m", m);
+  ctx.out.data[0] = m.determinant();
 }
 void determinant_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
@@ -77,17 +76,17 @@ void log_det_spd_fwd(KernelCtx& ctx) {
     return;
   }
   const CMapMat a(ctx.in[0].data, n, n);
-  stan::math::check_symmetric("log_determinant", "M", a);
+  stanli::checks::check_symmetric("log_determinant", "M", a);
   const auto ldlt = a.ldlt();
   if (ldlt.info() != Eigen::Success) {
     constexpr double y = 0;
-    stan::math::throw_domain_error("log_determinant_spd", "matrix argument", y,
-                                   "failed LDLT factorization");
+    stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
+                                       y, "failed LDLT factorization");
   }
   if (ldlt.isNegative() || (ldlt.vectorD().array() <= 1e-16).any()) {
     constexpr double y = 0;
-    stan::math::throw_domain_error("log_determinant_spd", "matrix argument", y,
-                                   "matrix is negative definite");
+    stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
+                                       y, "matrix is negative definite");
   }
   ctx.out.data[0] = ldlt.vectorD().array().log().sum();
 }
@@ -120,8 +119,27 @@ void product_without_zero_terms(int64_t n, const double* a, const double* b,
 
 void chol2inv_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
-  const Mat<double> res = stan::math::chol2inv(CMapMat(ctx.in[0].data, n, n));
-  MapMat<double>(ctx.out.data, n, n) = res;
+  const CMapMat L(ctx.in[0].data, n, n);
+  stanli::checks::check_square("chol2inv", "L", L);
+  for (int64_t col = 1; col < L.cols(); ++col) {
+    for (int64_t row = 0; row < col && row < L.rows(); ++row) {
+      if (L(row, col) != 0) {
+        std::stringstream msg;
+        msg << "is not lower triangular; L[" << (row + 1) << "," << (col + 1)
+            << "]=";
+        stanli::checks::throw_domain_error("chol2inv", "L", L(row, col),
+                                           msg.str().c_str());
+      }
+    }
+  }
+  if (n == 0) return;
+  if (n == 1) {
+    ctx.out.data[0] = 1.0 / (L(0, 0) * L(0, 0));
+    return;
+  }
+  const Mat<double> M =
+      L.triangularView<Eigen::Lower>().solve(Mat<double>::Identity(n, n));
+  MapMat<double>(ctx.out.data, n, n) = M.transpose() * M;
 }
 void chol2inv_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
@@ -197,8 +215,13 @@ void chol2inv_bwd(KernelCtx& ctx) {
 void trace_dot_fwd(KernelCtx& ctx) {
   const int64_t r0 = ctx.idata[0], c0 = ctx.idata[1];
   const int64_t r1 = ctx.idata[2], c1 = ctx.idata[3];
-  ctx.out.data[0] = stan::math::trace_dot(CMapMat(ctx.in[0].data, r0, c0),
-                                          CMapMat(ctx.in[1].data, r1, c1));
+  const CMapMat A(ctx.in[0].data, r0, c0);
+  const CMapMat B(ctx.in[1].data, r1, c1);
+  stanli::checks::check_size_match("trace_dot", "A.cols()", A.cols(),
+                                   "B.rows()", B.rows());
+  stanli::checks::check_size_match("trace_dot", "A.rows()", A.rows(),
+                                   "B.cols()", B.cols());
+  ctx.out.data[0] = A.cwiseProduct(B.transpose()).sum();
 }
 // trace_dot(A, B) = tr(A B) = sum_ij A_ij B_ji, so dA = B^T and dB = A^T.
 void trace_dot_bwd(KernelCtx& ctx) {
@@ -227,7 +250,7 @@ void trace_bwd(KernelCtx& ctx) {
 }
 
 void norm1_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] = stan::math::norm1(CMapVec(ctx.in[0].data, ctx.in[0].len));
+  ctx.out.data[0] = CMapVec(ctx.in[0].data, ctx.in[0].len).template lpNorm<1>();
 }
 void norm1_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
@@ -243,7 +266,7 @@ void norm1_bwd(KernelCtx& ctx) {
 }
 
 void norm2_fwd(KernelCtx& ctx) {
-  ctx.out.data[0] = stan::math::norm2(CMapVec(ctx.in[0].data, ctx.in[0].len));
+  ctx.out.data[0] = CMapVec(ctx.in[0].data, ctx.in[0].len).template lpNorm<2>();
 }
 void norm2_bwd(KernelCtx& ctx) {
   if (ctx.in_adj[0].data == nullptr) return;
@@ -331,11 +354,29 @@ void log_mix_vec_bwd(KernelCtx& ctx) {
 
 void hmm_hidden_state_prob_fwd(KernelCtx& ctx) {
   const int64_t states = ctx.idata[0], steps = ctx.idata[1];
-  const Eigen::MatrixXd res =
-      stan::math::hmm_hidden_state_prob(CMapMat(ctx.in[0].data, states, steps),
-                                        CMapMat(ctx.in[1].data, states, states),
-                                        CMapVec(ctx.in[2].data, ctx.in[2].len));
-  MapMat<double>(ctx.out.data, res.rows(), res.cols()) = res;
+  const CMapMat log_omegas(ctx.in[0].data, states, steps);
+  const CMapMat Gamma_dbl(ctx.in[1].data, states, states);
+  const CMapVec rho_dbl(ctx.in[2].data, ctx.in[2].len);
+  const int n_states = static_cast<int>(states);
+  const int n_transitions = static_cast<int>(steps) - 1;
+  Eigen::MatrixXd omegas = log_omegas.array().exp();
+  stanli::checks::hmm_check(log_omegas, Gamma_dbl, rho_dbl,
+                            "hmm_hidden_state_prob");
+  Eigen::MatrixXd alphas(n_states, n_transitions + 1);
+  alphas.col(0) = omegas.col(0).cwiseProduct(rho_dbl);
+  alphas.col(0) /= alphas.col(0).maxCoeff();
+  for (int n = 0; n < n_transitions; ++n)
+    alphas.col(n + 1) =
+        omegas.col(n + 1).cwiseProduct(Gamma_dbl.transpose() * alphas.col(n));
+  Eigen::VectorXd beta = Eigen::VectorXd::Ones(n_states);
+  alphas.col(n_transitions) /= alphas.col(n_transitions).sum();
+  for (int n = n_transitions; n-- > 0;) {
+    beta = Gamma_dbl * omegas.col(n + 1).cwiseProduct(beta);
+    beta /= beta.maxCoeff();
+    alphas.col(n) = alphas.col(n).cwiseProduct(beta);
+    alphas.col(n) /= alphas.col(n).sum();
+  }
+  MapMat<double>(ctx.out.data, alphas.rows(), alphas.cols()) = alphas;
 }
 void hmm_hidden_state_prob_bwd(KernelCtx&) {}
 

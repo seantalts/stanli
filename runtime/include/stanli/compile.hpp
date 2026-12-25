@@ -380,6 +380,12 @@ struct CompileOptions {
   // When set, counts the terms that the pass collapsed and the products
   // that it deduplicated, for tests.
   ir::UniqueRowStats* unique_row_stats = nullptr;
+  // Test/fuzzing hook: override ModelPasses::enabled for unoptimized vs
+  // optimized differential checks on real lowered models.
+  bool optimize_ir = true;
+  // Optional test/fuzzing hook: mutate lowered log_prob High-IR before
+  // optimization passes run.
+  std::function<void(ir::Module&, uint32_t)> pre_opt_hook;
 };
 CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
                             unsigned seed = 1);

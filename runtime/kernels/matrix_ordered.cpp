@@ -2,14 +2,13 @@
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
 #include <stanli/block_math.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/short_lse.hpp>
 
 #include "matrix_fns_impl.hpp"
 
 // Some Stan Math headers below call these without including them.
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-
-#include <stan/math/prim/err/check_ordered.hpp>
 #include <stan/math/prim/fun/log_diff_exp.hpp>
 #include <stan/math/prim/fun/size_mvt.hpp>
 #include <stan/math/prim/fun/value_of_rec.hpp>
@@ -48,14 +47,14 @@ VectorizedLayout ordered_layout(const KernelCtx& ctx) {
 void validate_oprobit_empty_y(const KernelCtx& ctx) {
   static constexpr const char* fn = "ordered_probit";
   const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
-  stan::math::check_nonzero_size(fn, "Cut-points", cutpoints);
-  stan::math::check_nonzero_size(fn, "First cutpoint set", cutpoints);
-  stan::math::check_ordered(fn, "Cut-points", cutpoints);
+  stanli::checks::check_nonzero_size(fn, "Cut-points", cutpoints);
+  stanli::checks::check_nonzero_size(fn, "First cutpoint set", cutpoints);
+  stanli::checks::check_ordered(fn, "Cut-points", cutpoints);
   if (cutpoints.size() > 1)
-    stan::math::check_finite(fn, "Final cut point",
-                             cutpoints(cutpoints.size() - 1));
-  stan::math::check_finite(fn, "First cut point", cutpoints(0));
-  stan::math::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
+    stanli::checks::check_finite(fn, "Final cut point",
+                                 cutpoints(cutpoints.size() - 1));
+  stanli::checks::check_finite(fn, "First cut point", cutpoints(0));
+  stanli::checks::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
 }
 
 // Stan Math on doubles, for the calls that the closed forms below leave to
@@ -71,8 +70,8 @@ double ordered_prim(const KernelCtx& ctx) {
       // Stan has no ordered_logistic(array[] int | real, ...) signature, so
       // len == 1 here is vector[1] lambda; match CmdStan's size check before
       // any cutpoint check or indexing of empty y.
-      stan::math::check_size_match("ordered_logistic", "Integers", 0,
-                                   "Locations", 1);
+      stanli::checks::check_size_match("ordered_logistic", "Integers", 0,
+                                       "Locations", 1);
     } else {
       validate_oprobit_empty_y(ctx);
     }
@@ -374,7 +373,7 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
                ctx.scratch + L + C, ctx.out.data};
   const bool scalar_lambda = L == 1;
   if (n == 0 && scalar_lambda)
-    stan::math::check_size_match(function, "Integers", 0, "Locations", 1);
+    stanli::checks::check_size_match(function, "Integers", 0, "Locations", 1);
   const Eigen::Map<const Eigen::ArrayXd> lambda_vec(lambda, L);
   const auto yvec = [&] { return std::vector<int>(y, y + n); };
   const auto cut_vec = [&] {
@@ -382,13 +381,13 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
   };
   const auto check_lambda = [&] {
     if (scalar_lambda)
-      stan::math::check_finite(function, "Location parameter", lambda[0]);
+      stanli::checks::check_finite(function, "Location parameter", lambda[0]);
     else
-      stan::math::check_finite(function, "Location parameter", lambda_vec);
+      stanli::checks::check_finite(function, "Location parameter", lambda_vec);
   };
   if (!scalar_lambda && n != L)
-    stan::math::check_consistent_sizes(function, "Integers", yvec(),
-                                       "Locations", lambda_vec);
+    stanli::checks::check_consistent_sizes(function, "Integers", yvec(),
+                                           "Locations", lambda_vec);
   const bool lambda_ok =
       scalar_lambda ? std::isfinite(lambda[0]) : lambda_vec.isFinite().all();
   if (!lambda_ok) check_lambda();
@@ -400,21 +399,21 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
   bool y_ok = true;
   for (int64_t i = 0; i < n; ++i) y_ok = y_ok && y[i] >= 1 && y[i] <= K;
   if (!y_ok)
-    stan::math::check_bounded(function, "Random variable", yvec(), 1, K);
+    stanli::checks::check_bounded(function, "Random variable", yvec(), 1, K);
   bool cuts_ok = true;
   for (int64_t i = 1; i < C; ++i) cuts_ok = cuts_ok && cut[i] > cut[i - 1];
   if (C >= 1) cuts_ok = cuts_ok && std::isfinite(cut[0]);
   if (C >= 2) cuts_ok = cuts_ok && std::isfinite(cut[C - 1]);
   if (!cuts_ok) {
-    stan::math::check_ordered(function, "Cut-points", cut_vec());
+    stanli::checks::check_ordered(function, "Cut-points", cut_vec());
     if (K > 1) {
       if (K > 2)
-        stan::math::check_finite(function, "Final cut-point", cut[K - 2]);
-      stan::math::check_finite(function, "First cut-point", cut[0]);
+        stanli::checks::check_finite(function, "Final cut-point", cut[K - 2]);
+      stanli::checks::check_finite(function, "First cut-point", cut[0]);
     }
   }
   if (n != (scalar_lambda ? 1 : L))
-    stan::math::check_size_match(function, "Integers", n, "Locations", L);
+    stanli::checks::check_size_match(function, "Integers", n, "Locations", L);
   const int64_t N = scalar_lambda ? 1 : L;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   *o.value =
@@ -444,23 +443,23 @@ void ologistic_bwd(KernelCtx& ctx) { recorded_tail_bwd<2>(ctx); }
                                   layout.outcomes + layout.n_outcomes);
   const CMapV cuts(ctx.in[1].data, width), locations(ctx.in[0].data, n);
   constexpr const char* fn = "ordered_probit";
-  stan::math::check_nonzero_size(fn, "Cut-points", cuts);
+  stanli::checks::check_nonzero_size(fn, "Cut-points", cuts);
   if (n == 1)
-    stan::math::check_consistent_sizes(fn, "Integers", outcomes, "Locations",
-                                       locations(0));
+    stanli::checks::check_consistent_sizes(fn, "Integers", outcomes,
+                                           "Locations", locations(0));
   else
-    stan::math::check_consistent_sizes(fn, "Integers", outcomes, "Locations",
-                                       locations);
-  stan::math::check_bounded(fn, "Random variable", outcomes, 1, width + 1);
-  stan::math::check_nonzero_size(fn, "First cutpoint set", cuts);
-  stan::math::check_ordered(fn, "Cut-points", cuts);
+    stanli::checks::check_consistent_sizes(fn, "Integers", outcomes,
+                                           "Locations", locations);
+  stanli::checks::check_bounded(fn, "Random variable", outcomes, 1, width + 1);
+  stanli::checks::check_nonzero_size(fn, "First cutpoint set", cuts);
+  stanli::checks::check_ordered(fn, "Cut-points", cuts);
   if (width > 1)
-    stan::math::check_finite(fn, "Final cut point", cuts(width - 1));
-  stan::math::check_finite(fn, "First cut point", cuts(0));
+    stanli::checks::check_finite(fn, "Final cut point", cuts(width - 1));
+  stanli::checks::check_finite(fn, "First cut point", cuts(0));
   if (n == 1)
-    stan::math::check_finite(fn, "Location parameter", locations(0));
+    stanli::checks::check_finite(fn, "Location parameter", locations(0));
   else
-    stan::math::check_finite(fn, "Location parameter", locations);
+    stanli::checks::check_finite(fn, "Location parameter", locations);
 }
 // For shared cutpoints retain the primitive CDF partials and log-difference
 // denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
@@ -646,9 +645,9 @@ void clglm_check_outcomes(const int* y, bool scalar_y, int64_t rows,
   if (__builtin_expect(bad != 0, 0)) {
     Eigen::ArrayXi outcome(n_y);
     for (int64_t i = 0; i < n_y; ++i) outcome(i) = y[i];
-    stan::math::check_bounded("categorical_logit_glm_lpmf",
-                              "categorical outcome out of support", outcome, 1,
-                              static_cast<int>(classes));
+    stanli::checks::check_bounded("categorical_logit_glm_lpmf",
+                                  "categorical outcome out of support", outcome,
+                                  1, static_cast<int>(classes));
   }
 }
 
@@ -657,12 +656,12 @@ void clglm_check_outcomes(const int* y, bool scalar_y, int64_t rows,
 void clglm_check_finite(const KernelCtx& ctx, int64_t rows, int64_t cols) {
   static constexpr const char* function = "categorical_logit_glm_lpmf";
   const int64_t classes = ctx.in[1].len;
-  stan::math::check_finite(function, "Weight vector",
-                           CMapM(ctx.in[2].data, cols, classes));
-  stan::math::check_finite(function, "Intercept",
-                           CMapV(ctx.in[1].data, classes));
-  stan::math::check_finite(function, "Matrix of independent variables",
-                           CMapM(ctx.in[0].data, rows, cols));
+  stanli::checks::check_finite(function, "Weight vector",
+                               CMapM(ctx.in[2].data, cols, classes));
+  stanli::checks::check_finite(function, "Intercept",
+                               CMapV(ctx.in[1].data, classes));
+  stanli::checks::check_finite(function, "Matrix of independent variables",
+                               CMapM(ctx.in[0].data, rows, cols));
 }
 
 // The exps of the logits after each row's max is taken off (rows x classes,
@@ -1221,27 +1220,28 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   std::vector<int> y_vec(y_data, y_data + layout.n_outcomes);
   if (scalar_y)
-    stan::math::check_consistent_size(fn, "Vector of dependent variables",
-                                      y_data[0], N_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
+                                          y_data[0], N_instances);
   else
-    stan::math::check_consistent_size(fn, "Vector of dependent variables",
-                                      y_vec, N_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
+                                          y_vec, N_instances);
   const CMapM x_val(ctx.in[0].data, rows, cols);
   const CMapV alpha_val(ctx.in[1].data, ctx.in[1].len);
   const int64_t beta_rows =
       classes > 0 ? (ctx.in[2].len / classes) : (ctx.in[2].len == 0 ? cols : 0);
   const CMapM beta_val(ctx.in[2].data, beta_rows, classes);
-  stan::math::check_consistent_size(fn, "Intercept vector", alpha_val, classes);
-  stan::math::check_size_match(fn, "x.cols()", cols, "beta.rows()",
-                               beta_val.rows());
+  stanli::checks::check_consistent_size(fn, "Intercept vector", alpha_val,
+                                        classes);
+  stanli::checks::check_size_match(fn, "x.cols()", cols, "beta.rows()",
+                                   beta_val.rows());
   if (N_instances == 0 || classes == 1) {
     s.value = 0.0;
     if (need_grad) *s.connected = 0.0;
     return;
   }
   with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
-    stan::math::check_bounded(fn, "categorical outcome out of support", outcome,
-                              1, classes);
+    stanli::checks::check_bounded(fn, "categorical outcome out of support",
+                                  outcome, 1, classes);
   });
   if (propto && active_mask == 0) {
     s.value = 0.0;
@@ -1266,9 +1266,9 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
     logp += row_vec ? lin(0, yi) : lin(i, yi);
   }
   if (!std::isfinite(logp)) {
-    stan::math::check_finite(fn, "Weight vector", beta_val);
-    stan::math::check_finite(fn, "Intercept", alpha_val);
-    stan::math::check_finite(fn, "Matrix of independent variables", x_val);
+    stanli::checks::check_finite(fn, "Weight vector", beta_val);
+    stanli::checks::check_finite(fn, "Intercept", alpha_val);
+    stanli::checks::check_finite(fn, "Matrix of independent variables", x_val);
   }
   if (need_grad) {
     const double scale = row_vec ? static_cast<double>(N_instances) : 1.0;
@@ -1383,24 +1383,25 @@ void clglm_fwd(KernelCtx& ctx) {
   std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
   TailSink s = tail_sink<3>(ctx);
   if (scalar_y)
-    stan::math::check_consistent_size(fn, "Vector of dependent variables",
-                                      ctx.idata[0], N_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
+                                          ctx.idata[0], N_instances);
   else
-    stan::math::check_consistent_size(fn, "Vector of dependent variables", y,
-                                      N_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
+                                          y, N_instances);
   const CMapM Xd(ctx.in[0].data, rows, cols);
   const CMapV beta_d(ctx.in[1].data, ctx.in[1].len);
   const CMapV cuts_d(ctx.in[2].data, n_cuts);
-  stan::math::check_consistent_size(fn, "Weight vector", beta_d, cols);
+  stanli::checks::check_consistent_size(fn, "Weight vector", beta_d, cols);
   with_glm_integer(y, scalar_y, [&](const auto& outcome) {
-    stan::math::check_bounded(fn, "Vector of dependent variables", outcome, 1,
-                              N_classes);
+    stanli::checks::check_bounded(fn, "Vector of dependent variables", outcome,
+                                  1, N_classes);
   });
-  stan::math::check_ordered(fn, "Cut-points", cuts_d);
+  stanli::checks::check_ordered(fn, "Cut-points", cuts_d);
   if (N_classes > 1) {
     if (N_classes > 2)
-      stan::math::check_finite(fn, "Final cut-point", cuts_d[N_classes - 2]);
-    stan::math::check_finite(fn, "First cut-point", cuts_d[0]);
+      stanli::checks::check_finite(fn, "Final cut-point",
+                                   cuts_d[N_classes - 2]);
+    stanli::checks::check_finite(fn, "First cut-point", cuts_d[0]);
   }
   if (N_instances == 0 || n_cuts == 0 || (propto && active_mask == 0)) {
     if (need_grad) *s.connected = 0.0;
@@ -1425,8 +1426,8 @@ void clglm_fwd(KernelCtx& ctx) {
     location.setZero();
   }
   if (!std::isfinite(row_vec ? location[0] : location.sum())) {
-    stan::math::check_finite(fn, "Weight vector", beta_d);
-    stan::math::check_finite(fn, "Matrix of independent variables", Xd);
+    stanli::checks::check_finite(fn, "Weight vector", beta_d);
+    stanli::checks::check_finite(fn, "Matrix of independent variables", Xd);
   }
   Eigen::ArrayXd cut2 = location - cuts_y2;
   Eigen::ArrayXd cut1 = location - cuts_y1;

@@ -7,6 +7,7 @@
 #ifndef STANLI_BLOCK_MATH_FORMULAS_HPP
 #define STANLI_BLOCK_MATH_FORMULAS_HPP
 
+#include <veclift/math_formulas.hpp>
 #include <veclift/math_tables.hpp>
 
 #include <cstdint>
@@ -244,34 +245,7 @@ template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE void log_normal_dd(
     Ops& o, typename Ops::F x, typename Ops::F& out_hi,
     typename Ops::F& out_lo) noexcept {
-  const auto shift = o.f(mt::kRoundShift);
-  const auto shift_bits = o.i(static_cast<int64_t>(mt::kRoundShiftBits));
-  const auto ix = o.f_to_i(x);
-  const auto k =
-      o.sub_i(o.lshr(o.add_i(ix, o.i(static_cast<int64_t>(mt::kLogMagic))), 52),
-              o.i(1023));
-  const auto m = o.i_to_f(o.sub_i(ix, o.shl(k, 52)));
-  const auto f = o.sub(m, o.f(1.0));
-  const auto s = o.div(f, o.add(o.f(2.0), f));
-  const auto z = o.mul(s, s);
-  const auto w = o.mul(z, z);
-  const auto t1 =
-      o.mul(w, o.unfused_madd(
-                   w, o.unfused_madd(w, o.f(mt::kLog1pLp6), o.f(mt::kLog1pLp4)),
-                   o.f(mt::kLog1pLp2)));
-  const auto t2 = o.mul(
-      z, o.unfused_madd(
-             w,
-             o.unfused_madd(
-                 w, o.unfused_madd(w, o.f(mt::kLog1pLp7), o.f(mt::kLog1pLp5)),
-                 o.f(mt::kLog1pLp3)),
-             o.f(mt::kLog1pLp1)));
-  const auto R = o.add(t2, t1);
-  const auto hfsq = o.mul(o.mul(o.f(0.5), f), f);
-  const auto dk = o.sub(o.i_to_f(o.add_i(shift_bits, k)), shift);
-  out_hi = o.mul(dk, o.f(mt::kLn2Hi));
-  out_lo = o.sub(f, o.sub(hfsq, o.add(o.mul(s, o.add(hfsq, R)),
-                                      o.mul(dk, o.f(mt::kLn2Lo)))));
+  ::veclift::math_formulas::log_normal_dd(o, x, out_hi, out_lo);
 }
 
 // Accurate log1p(u) for u in [-0.5, 0] (zero cancellation near 0).
@@ -539,17 +513,7 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_mixed(
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F expm1_tiny(
     Ops& o, typename Ops::F x) noexcept {
-  const auto x2 = o.mul(x, x);
-  const auto x4 = o.mul(x2, x2);
-  const auto p23 = o.madd(x, o.f(mt::kExpC3), o.f(mt::kExpC2));
-  const auto p45 = o.madd(x, o.f(mt::kExpC5), o.f(mt::kExpC4));
-  const auto p67 = o.madd(x, o.f(mt::kExpm1E7), o.f(mt::kExpm1E6));
-  const auto p89 = o.madd(x, o.f(mt::kExpm1E9), o.f(mt::kExpm1E8));
-  const auto p1011 = o.madd(x, o.f(mt::kExpm1E11), o.f(mt::kExpm1E10));
-  const auto q25 = o.madd(x2, p45, p23);
-  const auto q69 = o.madd(x2, p89, p67);
-  const auto p = o.madd(x4, o.madd(x4, p1011, q69), q25);
-  return o.sel(o.cmp_lt(o.abs(x), o.f(mt::kExpm1ZeroMax)), x, o.madd(x2, p, x));
+  return ::veclift::math_formulas::expm1_tiny(o, x);
 }
 
 template <typename Ops>

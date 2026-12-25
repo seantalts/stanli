@@ -1,17 +1,7 @@
 #include <stanli/builtin_registry.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
-
-#include <stan/math/prim/err/check_bounded.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_greater.hpp>
-#include <stan/math/prim/err/check_greater_or_equal.hpp>
-#include <stan/math/prim/err/check_less_or_equal.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
-#include <stan/math/prim/err/check_size_match.hpp>
-#include <stan/math/prim/err/out_of_range.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -121,16 +111,16 @@ AppendBlock append_block(const BuiltinArgumentShape& shape) {
 void check_slice_index(const char* function, int64_t index, int64_t size,
                        const char* message) {
   if (index >= 1 && index <= size) return;
-  stan::math::out_of_range(function, static_cast<int>(size),
-                           static_cast<int>(index), message);
+  stanli::checks::out_of_range(function, static_cast<int>(size),
+                               static_cast<int>(index), message);
 }
 
 // Stan Math's segment checks: check_greater / check_less_or_equal, throwing
 // std::domain_error. The Eigen overload names both checked values "n"; the
 // std::vector overload names them "i" and "i+n-1".
 void check_segment_bound(const char* name, int64_t value, int64_t size) {
-  stan::math::check_greater("segment", name, value, 0);
-  stan::math::check_less_or_equal("segment", name, value, size);
+  stanli::checks::check_greater("segment", name, value, 0);
+  stanli::checks::check_less_or_equal("segment", name, value, size);
 }
 
 int64_t slice_suffix_width(const BuiltinArgumentShape& input) {
@@ -300,8 +290,8 @@ std::string index_out_of_range_message(const char* function, int64_t size,
   const std::string suffix =
       split == std::string::npos ? std::string() : label.substr(split + 1);
   try {
-    stan::math::out_of_range(name.c_str(), static_cast<int>(size),
-                             static_cast<int>(index), suffix.c_str());
+    stanli::checks::out_of_range(name.c_str(), static_cast<int>(size),
+                                 static_cast<int>(index), suffix.c_str());
   } catch (const std::out_of_range& error) {
     return error.what();
   }
@@ -540,7 +530,7 @@ ConstructorValue evaluate_constructor_builtin(
                                       "ones_row_vector", "ones_vector")
                             : fn_name("zeros_int_array", "zeros_array",
                                       "zeros_row_vector", "zeros_vector");
-      stan::math::check_nonnegative(fn, "size", n);
+      stanli::checks::check_nonnegative(fn, "size", n);
       const size_t sz = static_cast<size_t>(n);
       if (integer_result) result.integers.assign(sz, ones ? 1 : 0);
       result.values.assign(sz, ones ? 1.0 : 0.0);
@@ -550,11 +540,11 @@ ConstructorValue evaluate_constructor_builtin(
     case BuiltinConstructor::LinSpaced: {
       const char* fn = fn_name("linspaced_int_array", "linspaced_array",
                                "linspaced_row_vector", "linspaced_vector");
-      stan::math::check_nonnegative(fn, "size", n);
+      stanli::checks::check_nonnegative(fn, "size", n);
       if (integer_result) {
         const int low = as_int(1);
         const int high = as_int(2);
-        stan::math::check_greater_or_equal(fn, "high", high, low);
+        stanli::checks::check_greater_or_equal(fn, "high", high, low);
         result.dimensions = {n};
         if (n == 0) return result;
         // Exact match with Eigen::VectorXi::LinSpaced(n, low, high).
@@ -577,9 +567,9 @@ ConstructorValue evaluate_constructor_builtin(
       }
       const double low = arguments[1];
       const double high = arguments[2];
-      stan::math::check_finite(fn, "low", low);
-      stan::math::check_finite(fn, "high", high);
-      stan::math::check_greater_or_equal(fn, "high", high, low);
+      stanli::checks::check_finite(fn, "low", low);
+      stanli::checks::check_finite(fn, "high", high);
+      stanli::checks::check_greater_or_equal(fn, "high", high, low);
       result.dimensions = {n};
       if (n == 0) return result;
       // Exact match with Eigen::VectorXd::LinSpaced(n, low, high).
@@ -599,7 +589,7 @@ ConstructorValue evaluate_constructor_builtin(
       return result;
     }
     case BuiltinConstructor::Identity: {
-      stan::math::check_nonnegative("identity_matrix", "size", n);
+      stanli::checks::check_nonnegative("identity_matrix", "size", n);
       const int64_t nn = static_cast<int64_t>(n);
       result.values.assign(static_cast<size_t>(nn * nn), 0.0);
       for (int64_t k = 0; k < nn; ++k)
@@ -611,8 +601,8 @@ ConstructorValue evaluate_constructor_builtin(
       const char* fn = fn_name("one_hot_int_array", "one_hot_array",
                                "one_hot_row_vector", "one_hot_vector");
       const int k = as_int(1);
-      stan::math::check_positive(fn, "size", n);
-      stan::math::check_bounded(fn, "k", k, 1, n);
+      stanli::checks::check_positive(fn, "size", n);
+      stanli::checks::check_bounded(fn, "k", k, 1, n);
       const size_t sz = static_cast<size_t>(n);
       if (integer_result) {
         result.integers.assign(sz, 0);
@@ -624,7 +614,7 @@ ConstructorValue evaluate_constructor_builtin(
       return result;
     }
     case BuiltinConstructor::UniformSimplex: {
-      stan::math::check_positive("uniform_simplex", "size", n);
+      stanli::checks::check_positive("uniform_simplex", "size", n);
       result.values.assign(static_cast<size_t>(n),
                            1.0 / static_cast<double>(n));
       result.dimensions = {n};
@@ -772,14 +762,14 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     const bool column_major = spec.arity == 3 || indexes[2] != 0;
     // Stan Math leaves negative extents whose product still matches to
     // Eigen's undefined behavior; reject them as a size domain error.
-    stan::math::check_nonnegative(function, "rows", rows);
-    stan::math::check_nonnegative(function, "columns", columns);
+    stanli::checks::check_nonnegative(function, "rows", rows);
+    stanli::checks::check_nonnegative(function, "columns", columns);
     if (!column_major && array)
-      stan::math::check_size_match("to_matrix", "rows * columns",
-                                   rows * columns, "matrix size",
-                                   input.storage_size);
+      stanli::checks::check_size_match("to_matrix", "rows * columns",
+                                       rows * columns, "matrix size",
+                                       input.storage_size);
     else
-      stan::math::check_size_match(
+      stanli::checks::check_size_match(
           array ? "to_matrix(array)" : "to_matrix(matrix)", "rows * columns",
           rows * columns, "vector size", input.storage_size);
     if (column_major)
@@ -813,7 +803,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       throw std::invalid_argument("needs a scalar fill value");
     const int64_t count = indexes[0];
     // Stan Math's rep_row_vector reuses rep_vector's own check name.
-    stan::math::check_nonnegative("rep_vector", "n", count);
+    stanli::checks::check_nonnegative("rep_vector", "n", count);
     BuiltinSliceMap map;
     map.kind = BuiltinSliceMap::Kind::Strided;
     map.offset = 0;
@@ -832,8 +822,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       if (input.container != FunctionContainerKind::Scalar)
         throw std::invalid_argument("needs a scalar fill value");
       const int64_t rows = indexes[0], columns = indexes[1];
-      stan::math::check_nonnegative(function, "rows", rows);
-      stan::math::check_nonnegative(function, "cols", columns);
+      stanli::checks::check_nonnegative(function, "rows", rows);
+      stanli::checks::check_nonnegative(function, "cols", columns);
       map.kind = BuiltinSliceMap::Kind::Strided;
       map.offset = 0;
       map.stride = 0;
@@ -847,7 +837,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     const bool by_rows = input.container == FunctionContainerKind::RowVector;
     if (!by_rows && input.container != FunctionContainerKind::Vector)
       throw std::invalid_argument("needs a vector or row vector");
-    stan::math::check_nonnegative(function, by_rows ? "rows" : "cols", count);
+    stanli::checks::check_nonnegative(function, by_rows ? "rows" : "cols",
+                                      count);
     const int64_t length = input.storage_size;
     const int64_t rows = by_rows ? count : length;
     const int64_t columns = by_rows ? length : count;
@@ -875,8 +866,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     std::vector<int64_t> dimensions;
     dimensions.reserve(extents + input.dimensions.size());
     for (size_t k = 0; k < extents; ++k) {
-      stan::math::check_nonnegative(function, kExtentNames[extents - 1][k],
-                                    indexes[k]);
+      stanli::checks::check_nonnegative(function, kExtentNames[extents - 1][k],
+                                        indexes[k]);
       copies = checked_slice_product(copies, indexes[k]);
       dimensions.push_back(indexes[k]);
     }
@@ -930,7 +921,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       check_slice_index(function, i, rows, " for rows of i");
       // Stan Math leaves a negative count to Eigen's undefined behavior;
       // reject it through the same domain_error a size check raises.
-      stan::math::check_nonnegative(function, "nrows", count);
+      stanli::checks::check_nonnegative(function, "nrows", count);
       if (count > 0)
         check_slice_index(function, i + count - 1, rows,
                           " for rows of i+nrows-1");
@@ -945,8 +936,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     case BuiltinSlice::Block: {
       const int64_t i = indexes[0], j = indexes[1];
       const int64_t height = indexes[2], columns = indexes[3];
-      stan::math::check_nonnegative(function, "nrows", height);
-      stan::math::check_nonnegative(function, "ncols", columns);
+      stanli::checks::check_nonnegative(function, "nrows", height);
+      stanli::checks::check_nonnegative(function, "ncols", columns);
       check_slice_index(function, i, rows, " for rows of i");
       check_slice_index(function, i + height - 1, rows,
                         " for rows of i+nrows-1");
@@ -1002,8 +993,9 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
     // disagree, and the nonempty side supplies the result's suffix.
     if (left_outer != 0 && right_outer != 0)
       for (size_t d = 1; d < lhs.dimensions.size(); ++d)
-        stan::math::check_size_match(function, "shape of x", lhs.dimensions[d],
-                                     "shape of y", rhs.dimensions[d]);
+        stanli::checks::check_size_match(function, "shape of x",
+                                         lhs.dimensions[d], "shape of y",
+                                         rhs.dimensions[d]);
     std::vector<int64_t> dimensions =
         left_outer == 0 && right_outer != 0 ? rhs.dimensions : lhs.dimensions;
     dimensions[0] = left_outer + right_outer;
@@ -1031,8 +1023,8 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
   BuiltinSliceMap map;
   map.count = total;
   if (spec.slice == BuiltinSlice::AppendCol) {
-    stan::math::check_size_match(function, "rows of A", a.rows, "rows of B",
-                                 b.rows);
+    stanli::checks::check_size_match(function, "rows of A", a.rows, "rows of B",
+                                     b.rows);
     // Column-major storage makes adding columns a plain concatenation.
     map.kind = BuiltinSliceMap::Kind::Contiguous;
     map.offset = 0;
@@ -1051,8 +1043,8 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
                                   {a.rows, a.columns + b.columns}, total);
     return map;
   }
-  stan::math::check_size_match(function, "columns of A", a.columns,
-                               "columns of B", b.columns);
+  stanli::checks::check_size_match(function, "columns of A", a.columns,
+                                   "columns of B", b.columns);
   const bool vector_result = (lhs.container == FunctionContainerKind::Scalar ||
                               lhs.container == FunctionContainerKind::Vector) &&
                              (rhs.container == FunctionContainerKind::Scalar ||
@@ -1690,9 +1682,9 @@ int evaluate_integer_unary_builtin(const BuiltinSpec& spec, int value) {
 int evaluate_real_to_integer_builtin(const BuiltinSpec& spec, double value) {
   if (spec.opcode != OP_TO_INT || builtin_argument_is_integer(spec, 0))
     throw std::logic_error("builtin is not a real-to-integer function");
-  stan::math::check_bounded("to_int", "x", value,
-                            std::numeric_limits<int>::min(),
-                            std::numeric_limits<int>::max());
+  stanli::checks::check_bounded("to_int", "x", value,
+                                std::numeric_limits<int>::min(),
+                                std::numeric_limits<int>::max());
   return static_cast<int>(value);
 }
 

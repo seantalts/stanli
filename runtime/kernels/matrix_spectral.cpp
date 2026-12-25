@@ -1,6 +1,7 @@
 // The symmetric eigendecomposition and matrix_exp, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
 #include "matrix_exp_impl.hpp"
+#include <stanli/math_checks.hpp>
 #include "matrix_fns_impl.hpp"
 
 #include <algorithm>
@@ -43,7 +44,7 @@ void eigvals_fwd(KernelCtx& ctx) {
   // retaining the vectors makes the pullback the same two GEMMs with no
   // second eigensolve or tape.  Use stan-math's exact check spelling before
   // dropping to the Eigen solver its prim implementation wraps.
-  stan::math::check_symmetric("eigenvalues_sym", "m", a);
+  stanli::checks::check_symmetric("eigenvalues_sym", "m", a);
   Eigen::SelfAdjointEigenSolver<MatD> solver(a);
   Eigen::Map<VecD>(ctx.out.data, n) = solver.eigenvalues();
   MapM(ctx.scratch, n, n) = solver.eigenvectors();
@@ -70,7 +71,7 @@ void eigvecs_fwd(KernelCtx& ctx) {
   MatD a = CMapM(ctx.in[0].data, n, n);
   // eigenvectors_sym's prim check deliberately names eigenvalues_sym; retain
   // that observable spelling together with its underlying full solver.
-  stan::math::check_symmetric("eigenvalues_sym", "m", a);
+  stanli::checks::check_symmetric("eigenvalues_sym", "m", a);
   Eigen::SelfAdjointEigenSolver<MatD> solver(a);
   MapM(ctx.out.data, n, n) = solver.eigenvectors();
   if (!values_only(ctx)) {

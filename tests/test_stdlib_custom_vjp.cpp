@@ -1201,10 +1201,11 @@ model { for (k in 1:K) target += c[k] * std_normal_lcdf(x[k]); }
         (unsigned long long)max_val_ulp, worst_ref_y);
     // On kBlockErfcLanes builds (arm64, AVX2, WASM), erfc_scalar uses
     // block_math::erfc_lane (<= 2 ULP from 80-digit truth). On SSE2 baseline
-    // builds (such as win_amd64) erfc_scalar delegates to platform libm
-    // std::erfc (Windows UCRT reaches 3 ULP at y = 3.875).
+    // builds (win_amd64, macosx_10_15_x86_64) erfc_scalar delegates to
+    // platform libm std::erfc (Windows UCRT reaches 3 ULP at y = 3.875;
+    // Apple x86-64 libm reaches 5 ULP at y = 2.5625, 1 ULP from Stan Math).
     constexpr uint64_t kRefUlpBound =
-        stanli::block_math::kBlockErfcLanes ? 2 : 4;
+        stanli::block_math::kBlockErfcLanes ? 2 : 6;
     expect_true("std_normal_lcdf: values within 80-digit ref ULP bound",
                 max_ref_ulp <= kRefUlpBound);
   }

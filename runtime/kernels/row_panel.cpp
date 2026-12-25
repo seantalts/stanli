@@ -3,10 +3,8 @@
 // Eigen and Stan Math headers.
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/row_panel.hpp>
-
-#include <stan/math/prim/err/check_bounded.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/log_sum_exp.hpp>
 
@@ -175,9 +173,9 @@ void rp_cat_logit_fwd(KernelCtx& ctx) {
   for (int64_t r = 0; r < rows; ++r) {
     const int outcome = static_cast<int>(y[r]);
     for (int64_t k = 0; k < K; ++k) row_buf[k] = V[r + k * rows];
-    stan::math::check_bounded(kFn, "categorical outcome out of support",
-                              outcome, 1, K);
-    stan::math::check_finite(kFn, "log odds parameter", row_buf);
+    stanli::checks::check_bounded(kFn, "categorical outcome out of support",
+                                  outcome, 1, K);
+    stanli::checks::check_finite(kFn, "log odds parameter", row_buf);
     const double normalizer = stan::math::log_sum_exp(row_buf);
     if (!vo) ctx.scratch[r] = normalizer;
     const double term = row_buf.coeff(outcome - 1) - normalizer;

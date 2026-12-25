@@ -12,16 +12,8 @@
 #include "densities_impl.hpp"
 
 #include <stanli/density_layout.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/gamma_inc_double.hpp>
-
-#include <stan/math/prim/err/check_bounded.hpp>
-#include <stan/math/prim/err/check_consistent_sizes.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_less.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_not_nan.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
-#include <stan/math/prim/err/check_positive_finite.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/beta.hpp>
 #include <stan/math/prim/fun/constants.hpp>
@@ -140,64 +132,65 @@ STANLI_CDF_ALWAYS_INLINE void with_real_check(const RealSpan& s,
 STANLI_CDF_ALWAYS_INLINE void chk_pos_finite(const char* fn, const char* name,
                                              const RealSpan& s) {
   with_real_check(s, [&](const auto& v) {
-    stan::math::check_positive_finite(fn, name, v);
+    stanli::checks::check_positive_finite(fn, name, v);
   });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_nonneg(const char* fn, const char* name,
                                          const RealSpan& s) {
-  with_real_check(
-      s, [&](const auto& v) { stan::math::check_nonnegative(fn, name, v); });
+  with_real_check(s, [&](const auto& v) {
+    stanli::checks::check_nonnegative(fn, name, v);
+  });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_nonneg_int(const char* fn, const char* name,
                                              const IntSpan& s) {
   if (s.is_scalar())
-    stan::math::check_nonnegative(fn, name, s.data[0]);
+    stanli::checks::check_nonnegative(fn, name, s.data[0]);
   else
-    stan::math::check_nonnegative(
+    stanli::checks::check_nonnegative(
         fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_pos(const char* fn, const char* name,
                                       const RealSpan& s) {
   with_real_check(
-      s, [&](const auto& v) { stan::math::check_positive(fn, name, v); });
+      s, [&](const auto& v) { stanli::checks::check_positive(fn, name, v); });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_less(const char* fn, const char* name,
                                        const RealSpan& s, double hi) {
   with_real_check(
-      s, [&](const auto& v) { stan::math::check_less(fn, name, v, hi); });
+      s, [&](const auto& v) { stanli::checks::check_less(fn, name, v, hi); });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_bounded(const char* fn, const char* name,
                                           const RealSpan& s, double lo,
                                           double hi) {
   with_real_check(s, [&](const auto& v) {
-    stan::math::check_bounded(fn, name, v, lo, hi);
+    stanli::checks::check_bounded(fn, name, v, lo, hi);
   });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_finite(const char* fn, const char* name,
                                          const RealSpan& s) {
   with_real_check(
-      s, [&](const auto& v) { stan::math::check_finite(fn, name, v); });
+      s, [&](const auto& v) { stanli::checks::check_finite(fn, name, v); });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_not_nan(const char* fn, const char* name,
                                           const RealSpan& s) {
   with_real_check(
-      s, [&](const auto& v) { stan::math::check_not_nan(fn, name, v); });
+      s, [&](const auto& v) { stanli::checks::check_not_nan(fn, name, v); });
 }
 
 STANLI_CDF_ALWAYS_INLINE void chk_not_nan_int(const char* fn, const char* name,
                                               const IntSpan& s) {
   if (s.is_scalar())
-    stan::math::check_not_nan(fn, name, s.data[0]);
+    stanli::checks::check_not_nan(fn, name, s.data[0]);
   else
-    stan::math::check_not_nan(fn, name,
-                              Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
+    stanli::checks::check_not_nan(
+        fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
 template <typename F>
@@ -219,7 +212,7 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
                                         const A2& a2) {
   with_size_arg(a1, [&](const auto& v1) {
     with_size_arg(a2, [&](const auto& v2) {
-      stan::math::check_consistent_sizes(fn, n1, v1, n2, v2);
+      stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2);
     });
   });
 }
@@ -232,7 +225,7 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
   with_size_arg(a1, [&](const auto& v1) {
     with_size_arg(a2, [&](const auto& v2) {
       with_size_arg(a3, [&](const auto& v3) {
-        stan::math::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3);
+        stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3);
       });
     });
   });
@@ -248,8 +241,8 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
     with_size_arg(a2, [&](const auto& v2) {
       with_size_arg(a3, [&](const auto& v3) {
         with_size_arg(a4, [&](const auto& v4) {
-          stan::math::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3, n4,
-                                             v4);
+          stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3, n4,
+                                                 v4);
         });
       });
     });

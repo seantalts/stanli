@@ -1,22 +1,18 @@
 #include <stanli/unconstrain.hpp>
 
+#include <stanli/math_checks.hpp>
 #include <stanli/bound_transform.hpp>
 #include <stanli/compile.hpp>
 
 #include "checked_size.hpp"
 
 // prim only: no direction here needs a derivative.
-#include <stan/math/prim/fun/Eigen.hpp>
-// Some Stan Math headers below call these without including them.
-#include <stan/math/prim/fun/eval.hpp>
-
-#include <stan/math/prim/constraint/lb_free.hpp>
-#include <stan/math/prim/constraint/lub_free.hpp>
-#include <stan/math/prim/constraint/offset_multiplier_free.hpp>
-#include <stan/math/prim/constraint/ub_free.hpp>
+#include <Eigen/Dense>
 
 #include <Eigen/Dense>
 
+#include <cmath>
+#include <limits>
 #include <string>
 
 namespace stanli {
@@ -113,6 +109,38 @@ CallableTransformKind callable_kind(mir::Transform::Kind kind) {
   return c;
 }
 
+double scalar_lb_free(double y, double lb) {
+  if (lb == -std::numeric_limits<double>::infinity()) return y;
+  stanli::checks::check_greater_or_equal("lb_free", "Lower bounded variable", y,
+                                         lb);
+  return std::log(y - lb);
+}
+
+double scalar_ub_free(double y, double ub) {
+  if (ub == std::numeric_limits<double>::infinity()) return y;
+  stanli::checks::check_less_or_equal("ub_free", "Upper bounded variable", y,
+                                      ub);
+  return std::log(ub - y);
+}
+
+double scalar_lub_free(double y, double lb, double ub) {
+  const bool is_lb_inf = lb == -std::numeric_limits<double>::infinity();
+  const bool is_ub_inf = ub == std::numeric_limits<double>::infinity();
+  if (is_lb_inf && is_ub_inf) return y;
+  if (is_ub_inf) return scalar_lb_free(y, lb);
+  if (is_lb_inf) return scalar_ub_free(y, ub);
+  stanli::checks::check_bounded("lub_free", "Bounded variable", y, lb, ub);
+  const double p = (y - lb) / (ub - lb);
+  return std::log(p / (1.0 - p));
+}
+
+double scalar_offset_multiplier_free(double y, double mu, double sigma) {
+  stanli::checks::check_finite("offset_multiplier_constrain", "offset", mu);
+  stanli::checks::check_positive_finite("offset_multiplier_constrain",
+                                        "multiplier", sigma);
+  return (y - mu) / sigma;
+}
+
 }  // namespace
 
 int transform_leaf_rank(mir::Transform::Kind kind) {
@@ -197,34 +225,34 @@ void unconstrain_leaf(mir::Transform::Kind kind,
           break;
         case mir::Transform::Lower:
           need_args(args, 1, "lower bound");
-          out[i] = stan::math::lb_free(x, arg_at(args[0], i, "lower"));
+          out[i] = scalar_lb_free(x, arg_at(args[0], i, "lower"));
           break;
         case mir::Transform::Upper:
           need_args(args, 1, "upper bound");
-          out[i] = stan::math::ub_free(x, arg_at(args[0], i, "upper"));
+          out[i] = scalar_ub_free(x, arg_at(args[0], i, "upper"));
           break;
         case mir::Transform::LowerUpper:
           need_args(args, 2, "lower and upper bounds");
-          out[i] = stan::math::lub_free(x, arg_at(args[0], i, "lower"),
-                                        arg_at(args[1], i, "upper"));
+          out[i] = scalar_lub_free(x, arg_at(args[0], i, "lower"),
+                                   arg_at(args[1], i, "upper"));
           break;
         // stanc3 spells a lone offset or multiplier as the pair with the
         // other side at its identity, so one path serves all three.
         case mir::Transform::Offset:
           need_args(args, 1, "offset");
-          out[i] = stan::math::offset_multiplier_free(
+          out[i] = scalar_offset_multiplier_free(
               x, arg_at(args[0], i, "offset"), 1.0);
           break;
         case mir::Transform::Multiplier:
           need_args(args, 1, "multiplier");
-          out[i] = stan::math::offset_multiplier_free(
+          out[i] = scalar_offset_multiplier_free(
               x, 0.0, arg_at(args[0], i, "multiplier"));
           break;
         default:
           need_args(args, 2, "offset and multiplier");
-          out[i] = stan::math::offset_multiplier_free(
-              x, arg_at(args[0], i, "offset"),
-              arg_at(args[1], i, "multiplier"));
+          out[i] =
+              scalar_offset_multiplier_free(x, arg_at(args[0], i, "offset"),
+                                            arg_at(args[1], i, "multiplier"));
           break;
       }
     }

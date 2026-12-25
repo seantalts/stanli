@@ -10,16 +10,10 @@
 #include "dlm_obs.hpp"
 
 #include <stanli/builtin_registry.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_not_nan.hpp>
-#include <stan/math/prim/err/check_pos_semidefinite.hpp>
-#include <stan/math/prim/err/check_symmetric.hpp>
-#include <stan/math/prim/err/throw_domain_error.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -141,39 +135,39 @@ inline void check_psd_fast(const char* name, const double* data, int64_t k) {
   if (k == 1) {
     const double v = data[0];
     if (std::isnan(v)) {
-      stan::math::throw_domain_error(kDlmFn, name, v, "is nan");
+      stanli::checks::throw_domain_error(kDlmFn, name, v, "is nan");
     }
     if (!(v >= 0.0)) {
-      stan::math::throw_domain_error(kDlmFn, name,
-                                     "is not positive semi-definite.", "");
+      stanli::checks::throw_domain_error(kDlmFn, name,
+                                         "is not positive semi-definite.", "");
     }
     return;
   }
   double dummy = 0.0;
   const Eigen::Map<const Eigen::MatrixXd> m(k > 0 ? data : &dummy, k, k);
   if (k == 2) {
-    stan::math::check_symmetric(kDlmFn, name, m);
-    stan::math::check_not_nan(kDlmFn, name, m);
+    stanli::checks::check_symmetric(kDlmFn, name, m);
+    stanli::checks::check_not_nan(kDlmFn, name, m);
     const Eigen::Matrix2d mat = m;
     const Eigen::LDLT<Eigen::Matrix2d> ldlt(mat);
     if (ldlt.info() != Eigen::Success || (ldlt.vectorD().array() < 0.0).any()) {
-      stan::math::throw_domain_error(kDlmFn, name,
-                                     "is not positive semi-definite.", "");
+      stanli::checks::throw_domain_error(kDlmFn, name,
+                                         "is not positive semi-definite.", "");
     }
     return;
   }
   if (k == 3) {
-    stan::math::check_symmetric(kDlmFn, name, m);
-    stan::math::check_not_nan(kDlmFn, name, m);
+    stanli::checks::check_symmetric(kDlmFn, name, m);
+    stanli::checks::check_not_nan(kDlmFn, name, m);
     const Eigen::Matrix3d mat = m;
     const Eigen::LDLT<Eigen::Matrix3d> ldlt(mat);
     if (ldlt.info() != Eigen::Success || (ldlt.vectorD().array() < 0.0).any()) {
-      stan::math::throw_domain_error(kDlmFn, name,
-                                     "is not positive semi-definite.", "");
+      stanli::checks::throw_domain_error(kDlmFn, name,
+                                         "is not positive semi-definite.", "");
     }
     return;
   }
-  stan::math::check_pos_semidefinite(kDlmFn, name, m);
+  stanli::checks::check_pos_semidefinite(kDlmFn, name, m);
 }
 
 inline void validate_inputs(const DlmDims& d, const double* y_ptr,
@@ -193,28 +187,28 @@ inline void validate_inputs(const DlmDims& d, const double* y_ptr,
   const Eigen::Map<const Eigen::MatrixXd> C0(d.n * d.n > 0 ? C0_ptr : &dummy,
                                              d.n, d.n);
 
-  stan::math::check_finite(kDlmFn, "y", y);
-  stan::math::check_finite(kDlmFn, "F", F);
-  stan::math::check_finite(kDlmFn, "G", G);
+  stanli::checks::check_finite(kDlmFn, "y", y);
+  stanli::checks::check_finite(kDlmFn, "F", F);
+  stanli::checks::check_finite(kDlmFn, "G", G);
   if (d.v_matrix) {
     const Eigen::Map<const Eigen::MatrixXd> V(d.r * d.r > 0 ? V_ptr : &dummy,
                                               d.r, d.r);
-    stan::math::check_finite(kDlmFn, "V", V);
+    stanli::checks::check_finite(kDlmFn, "V", V);
     check_psd_fast("V", V_ptr, d.r);
-    stan::math::check_finite(kDlmFn, "W", W);
+    stanli::checks::check_finite(kDlmFn, "W", W);
     check_psd_fast("W", W_ptr, d.n);
-    stan::math::check_finite(kDlmFn, "m0", m0);
+    stanli::checks::check_finite(kDlmFn, "m0", m0);
     check_psd_fast("C0", C0_ptr, d.n);
-    stan::math::check_finite(kDlmFn, "C0", C0);
+    stanli::checks::check_finite(kDlmFn, "C0", C0);
   } else {
     const Eigen::Map<const Eigen::VectorXd> V(d.r > 0 ? V_ptr : &dummy, d.r);
-    stan::math::check_nonnegative(kDlmFn, "V", V);
-    stan::math::check_finite(kDlmFn, "V", V);
+    stanli::checks::check_nonnegative(kDlmFn, "V", V);
+    stanli::checks::check_finite(kDlmFn, "V", V);
     check_psd_fast("W", W_ptr, d.n);
-    stan::math::check_finite(kDlmFn, "W", W);
-    stan::math::check_finite(kDlmFn, "m0", m0);
+    stanli::checks::check_finite(kDlmFn, "W", W);
+    stanli::checks::check_finite(kDlmFn, "m0", m0);
     check_psd_fast("C0", C0_ptr, d.n);
-    stan::math::check_finite(kDlmFn, "C0", C0);
+    stanli::checks::check_finite(kDlmFn, "C0", C0);
   }
 }
 

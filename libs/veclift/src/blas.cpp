@@ -120,8 +120,8 @@ void orm2r_block(bool left, bool trans, int64_t nq, int64_t m, int64_t n,
   }
 }
 
-void larfg(int64_t n, double* alpha, double* x, int64_t incx,
-           double* tau) noexcept {
+void larfg(int64_t n, double* alpha, double* x, int64_t incx, double* tau,
+           bool allow_unscaled = false) noexcept {
   if (n <= 1) {
     *tau = 0.0;
     return;
@@ -139,6 +139,29 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx,
   }
   const double a0 = *alpha;
   const double scale = std::max(std::abs(a0), x_max);
+  if (allow_unscaled && !nonfinite && scale >= 1e-120 && scale <= 1e120) {
+    // Unscaled Householder reflector for <=4x4 matrices in the safe normal
+    // range matches small-linalg JIT QR and Eigen HouseholderQR bit-for-bit
+    // when the JIT is disabled.
+    double tail_sq = 0.0;
+    for (int64_t i = 0; i < n - 1; ++i) {
+      const double xi = x[i * incx];
+      tail_sq += xi * xi;
+    }
+    if (tail_sq <= std::numeric_limits<double>::min()) {
+      *tau = 0.0;
+      *alpha = a0;
+      for (int64_t i = 0; i < n - 1; ++i) x[i * incx] = 0.0;
+      return;
+    }
+    double beta = std::sqrt(a0 * a0 + tail_sq);
+    if (a0 >= 0.0) beta = -beta;
+    const double denom = a0 - beta;
+    for (int64_t i = 0; i < n - 1; ++i) x[i * incx] /= denom;
+    *tau = (beta - a0) / beta;
+    *alpha = beta;
+    return;
+  }
   if (nonfinite || !std::isfinite(scale) || scale == 0.0) {
     double xnorm_sq = 0.0;
     for (int64_t i = 0; i < n - 1; ++i) {
@@ -190,10 +213,14 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx,
 
 void geqr2(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {
   const int64_t k = std::min(m, n);
+  // Match small-linalg JIT QR (kMaxDim = 4) unscaled rounding on <=4x4
+  // matrices when JIT is disabled, while keeping scaled larfg for larger
+  // matrices.
+  const bool allow_unscaled = (m <= 4 && n <= 4);
   for (int64_t i = 0; i < k; ++i) {
     double* aii = a + i + i * lda;
     double* v = (i + 1 < m) ? (aii + 1) : aii;
-    larfg(m - i, aii, v, 1, &tau[i]);
+    larfg(m - i, aii, v, 1, &tau[i], allow_unscaled);
     if (i + 1 < n && tau[i] != 0.0) {
       apply_reflector_left(m - i, n - i - 1, tau[i], v, aii + lda, lda);
     }

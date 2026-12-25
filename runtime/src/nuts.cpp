@@ -1,6 +1,7 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
 #include <stanli/nuts.hpp>
 
+#include <stanli/math_checks.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/message_sink.hpp>
 #include <stanli/rng_draw.hpp>
@@ -11,9 +12,6 @@
 #include "x87_control.hpp"
 
 #include <stan/callbacks/logger.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_pos_definite.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
 #include <stan/mcmc/stepsize_adapter.hpp>
 #include <stan/services/util/create_rng.hpp>
 
@@ -39,8 +37,8 @@ namespace {
 void validate_diag_inv_metric(const Eigen::VectorXd& inv_metric,
                               stan::callbacks::logger& logger) {
   try {
-    stan::math::check_finite("check_finite", "inv_metric", inv_metric);
-    stan::math::check_positive("check_positive", "inv_metric", inv_metric);
+    stanli::checks::check_finite("check_finite", "inv_metric", inv_metric);
+    stanli::checks::check_positive("check_positive", "inv_metric", inv_metric);
   } catch (const std::domain_error&) {
     logger.error("Inverse Euclidean metric not positive definite.");
     throw std::domain_error("Initialization failure");
@@ -51,8 +49,8 @@ void validate_dense_inv_metric(const Eigen::MatrixXd& inv_metric,
                                stan::callbacks::logger& logger) {
   try {
     if (inv_metric.size() > 0)
-      stan::math::check_pos_definite("check_pos_definite", "inv_metric",
-                                     inv_metric);
+      stanli::checks::check_pos_definite("check_pos_definite", "inv_metric",
+                                         inv_metric);
   } catch (const std::domain_error&) {
     logger.error("Inverse Euclidean metric not positive definite.");
     throw std::domain_error("Initialization failure");

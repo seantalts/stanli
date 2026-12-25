@@ -37,6 +37,8 @@
 
 #include "expect.hpp"
 
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
@@ -58,7 +60,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -170,12 +175,18 @@ struct GeneratedCase {
 enum class ThrowKind : uint8_t {
   None,
   Domain,
+  OutOfRange,
+  InvalidArg,
   Internal,
 };
 
 ThrowKind classify_exception(const std::exception& e) {
   if (dynamic_cast<const std::domain_error*>(&e) != nullptr)
     return ThrowKind::Domain;
+  if (dynamic_cast<const std::out_of_range*>(&e) != nullptr)
+    return ThrowKind::OutOfRange;
+  if (dynamic_cast<const std::invalid_argument*>(&e) != nullptr)
+    return ThrowKind::InvalidArg;
   return ThrowKind::Internal;
 }
 
@@ -185,6 +196,10 @@ const char* throw_kind_name(ThrowKind k) {
       return "none";
     case ThrowKind::Domain:
       return "domain_error";
+    case ThrowKind::OutOfRange:
+      return "out_of_range";
+    case ThrowKind::InvalidArg:
+      return "invalid_argument";
     case ThrowKind::Internal:
       return "internal_error";
   }
@@ -197,6 +212,7 @@ struct EvalOutcome {
   std::string error;
   double lp = 0.0;
   std::vector<double> grad;
+  bool has_double = false;
   bool threw_double = false;
   ThrowKind throw_kind_double = ThrowKind::None;
   std::string error_double;
@@ -221,6 +237,11 @@ struct FuzzConfig {
   int max_ops = 24;
   bool verbose = false;
   bool enable_jit = true;
+  bool jit_only = false;
+  std::string corpus_dir;
+  std::string corpus_manifest;
+  int mutations = 2;
+  int corpus_limit = 0;
 };
 
 struct FuzzStats {
@@ -329,7 +350,7 @@ bool verify_or_report(const Module& m, IrStage stage, const char* context,
 
 std::unique_ptr<CompiledProgram> compile_module(const Module& src, uint32_t fn,
                                                 bool joint_ad, bool enable_jit,
-                                                const char* tag,
+                                                bool jit_only, const char* tag,
                                                 std::string& err_out,
                                                 FuzzStats& stats) {
   auto cp = std::make_unique<CompiledProgram>();
@@ -352,7 +373,8 @@ std::unique_ptr<CompiledProgram> compile_module(const Module& src, uint32_t fn,
   if (!verify_or_report(*cp->m, IrStage::Core, core_tag.c_str(), err_out))
     return nullptr;
 
-  cp->interp = std::make_unique<InterpRunner>(*cp->m, cp->ad, fn);
+  if (!jit_only)
+    cp->interp = std::make_unique<InterpRunner>(*cp->m, cp->ad, fn);
 
   if (enable_jit && jit_available()) {
     cp->jit_runner = std::make_unique<InterpRunner>(*cp->m, cp->ad, fn);
@@ -381,17 +403,20 @@ std::unique_ptr<CompiledProgram> compile_module(const Module& src, uint32_t fn,
                 cp->jit_fallback + ")";
       return nullptr;
     }
+  } else if (jit_only) {
+    err_out = std::string(tag) + ": --jit-only requires an active JIT backend";
+    return nullptr;
   }
   return cp;
 }
 
 EvalOutcome run_eval(InterpRunner& r, bool joint, const std::vector<double>& x,
-                     bool run_double) {
+                     bool run_double, double seed = 1.0) {
   EvalOutcome o;
   o.grad.assign(x.size(), 0.0);
   try {
     if (joint) {
-      o.lp = r.gradient(x.data(), 1.0, o.grad.data());
+      o.lp = r.gradient(x.data(), seed, o.grad.data());
     } else {
       o.lp = r.forward(x.data());
       r.backward(o.grad.data());
@@ -401,6 +426,7 @@ EvalOutcome run_eval(InterpRunner& r, bool joint, const std::vector<double>& x,
     o.throw_kind = classify_exception(e);
     o.error = std::string(typeid(e).name()) + ": " + e.what();
   }
+  o.has_double = run_double;
   if (run_double) {
     try {
       o.lp_double = r.forward_double(x.data());
@@ -551,11 +577,11 @@ GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
     vecs.push_back(pw);
     b.target_add(b.reduce(ReduceOp::Sum, pw));
   } else {
-    std::vector<int32_t> idx(static_cast<size_t>(vec_len));
-    for (int32_t k = 0; k < vec_len; ++k) idx[static_cast<size_t>(k)] = k % 2;
+    std::vector<int32_t> idx(static_cast<size_t>(16));
+    for (int32_t k = 0; k < 16; ++k) idx[static_cast<size_t>(k)] = k % 2;
     ValueId g = b.gather(vecs[0], b.constant_ivec(idx));
     ValueId ug = b.unary(UnaryOp::Tanh, g);
-    vecs.push_back(ug);
+    if (static_cast<int32_t>(idx.size()) == vec_len) vecs.push_back(ug);
     b.target_add(b.reduce(ReduceOp::Sum, ug));
   }
 
@@ -665,6 +691,22 @@ GeneratedCase gen_nested_loops(Rng& rng, int max_ops) {
   // Loop 1: n_out == 0 TargetAdd loop with loop-invariant term + d(iv)*inv +
   // Select(data_cond, inv_t, inv_f) + per-trip term (targets
   // pass_fold_loop_target_terms and kForBlock/kForChunkReduce).
+  // Reject non-finite p_a / p_b before evaluating Sin/Cos fed into Select,
+  // matching gen_conditionals_and_partition: pass_fold_loop_target_terms Rule C
+  // intentionally drops untaken Select arms (where an eager unopt Select would
+  // otherwise leak 0 * NaN from cos(+-inf)/sin(+-inf) into grad).
+  for (ValueId p : {p_a, p_b}) {
+    ValueId fin = b.cmp(CmpOp::Lt, b.unary(UnaryOp::Fabs, p),
+                        b.constant(std::numeric_limits<double>::infinity()));
+    ValueId nonfin = b.unary(UnaryOp::Not, fin);
+    b.if_else(
+        nonfin,
+        [&]() {
+          b.reject("fuzzer non-finite guard before Select loop");
+          return std::vector<ValueId>{};
+        },
+        [&]() { return std::vector<ValueId>{}; });
+  }
   ValueId inv1 = b.unary(UnaryOp::Sin, p_a);
   ValueId inv2 = b.unary(UnaryOp::Cos, p_b);
   b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
@@ -1125,10 +1167,197 @@ GeneratedCase gen_while_scatter_dot(Rng& rng, int /*max_ops*/) {
   return gc;
 }
 
+// Archetype 5: Offset loops (non-zero start), empty vectors (len == 0),
+// Reshape, IDiv/IMod, CheckIndex (including expected out-of-range throws on
+// boundary points), nested If, and a non-zero-start bounded While loop.
+GeneratedCase gen_edge_constructs(Rng& rng, int /*max_ops*/) {
+  GeneratedCase gc;
+  gc.archetype = "edge_constructs";
+  const int32_t N = static_cast<int32_t>(rng.pick<int>({6, 8, 12}));
+  const int32_t lo = static_cast<int32_t>(rng.uniform_int(1, 5));
+  const int32_t hi = lo + N - 1;
+
+  Builder b(gc.m);
+  gc.fn = b.begin_function(FunctionRole::LogProb);
+
+  ValueId p_vec = b.param(Type::vec(N));
+  add_param_bounds(gc, N, -1.0, 1.0);
+  ValueId p_mat_src = b.param(Type::vec(6));
+  add_param_bounds(gc, 6, -1.0, 1.0);
+  ValueId p_s = b.param(Type::scalar());
+  add_param_bounds(gc, 1, -0.6, 0.6);
+
+  // Empty vector (len == 0): Sum, Concat with a non-empty vector, and 0-trip
+  // For loop must all verify and preserve exact zero contributions.
+  ValueId empty = b.broadcast(b.constant(0.0), Type::vec(0));
+  ValueId empty_sum = b.reduce(ReduceOp::Sum, empty);
+  ValueId empty_cat = b.concat({empty, p_vec});
+  auto zero_trip = b.for_loop(
+      b.constant_i32(3), b.constant_i32(2), {empty_sum},
+      [&](ValueId, const std::vector<ValueId>& c) {
+        return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], p_s)};
+      });
+  b.target_add(zero_trip[0]);
+
+  // Reshape vec(6) -> matrix(2, 3) -> vec(6).
+  ValueId m23 = b.reshape(p_mat_src, Type::mat(2, 3));
+  ValueId v6_rt = b.reshape(m23, Type::vec(6));
+  b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Square, v6_rt)));
+
+  // Offset For loop (lo..hi with lo >= 1) using IDiv, IMod, CheckIndex, and
+  // nested If.
+  const ValueId two = b.constant_i32(2);
+  const ValueId three = b.constant_i32(3);
+  auto off_out = b.for_loop(
+      b.constant_i32(lo), b.constant_i32(hi), {b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& c) {
+        ValueId zero_based = b.binary(BinaryOp::ISub, iv, b.constant_i32(lo));
+        ValueId one_based =
+            b.binary(BinaryOp::IAdd, zero_based, b.constant_i32(1));
+        ValueId checked = b.check_index(one_based, N, "vector[uni] indexing");
+        ValueId elem = b.extract(
+            empty_cat, {b.binary(BinaryOp::ISub, checked, b.constant_i32(1))});
+        ValueId q = b.binary(BinaryOp::IDiv, iv, two);
+        ValueId rem = b.binary(BinaryOp::IMod, iv, three);
+        ValueId is_even = b.cmp(CmpOp::Eq, b.binary(BinaryOp::IMod, iv, two),
+                                b.constant_i32(0));
+        ValueId scale = b.cast(CastOp::ToF64, b.binary(BinaryOp::IAdd, q, rem));
+        auto branch = b.if_else(
+            is_even,
+            [&]() {
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::Mul, elem, b.unary(UnaryOp::Tanh, p_s))};
+            },
+            [&]() {
+              ValueId prod = b.binary(BinaryOp::Mul, elem, scale);
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::Mul, prod, b.constant(0.1))};
+            });
+        return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], branch[0])};
+      });
+  b.target_add(off_out[0]);
+
+  // Conditional runtime CheckIndex that succeeds on smooth interior points
+  // (p_s in [-0.6, 0.6] -> idx in [1, 6]) and throws out_of_range on extreme
+  // boundary inputs (e.g., ±40 or ±Inf).
+  if (rng.coin(0.75)) {
+    ValueId raw_idx =
+        b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, p_s, b.constant(2.0)),
+                 b.constant(3.5));
+    ValueId i_idx = b.cast(CastOp::ToI32, raw_idx);
+    ValueId chk = b.check_index(i_idx, 6, "vector[uni] indexing");
+    ValueId picked =
+        b.extract(v6_rt, {b.binary(BinaryOp::ISub, chk, b.constant_i32(1))});
+    b.target_add(b.binary(BinaryOp::Mul, picked, b.constant(0.25)));
+  }
+
+  // Bounded While loop starting at a non-zero counter.
+  const int32_t w_start = 2;
+  const int32_t w_end = w_start + static_cast<int32_t>(rng.uniform_int(2, 4));
+  auto w_out = b.while_loop(
+      {p_s, b.constant_i32(w_start)},
+      [&](const std::vector<ValueId>& cur) {
+        ValueId keep = b.cmp(CmpOp::Lt, cur[1], b.constant_i32(w_end));
+        return std::make_pair(keep, cur);
+      },
+      [&](const std::vector<ValueId>& fwd) {
+        ValueId next_x = b.binary(BinaryOp::Add, fwd[0],
+                                  b.binary(BinaryOp::Mul, b.constant(0.2),
+                                           b.unary(UnaryOp::Square, fwd[0])));
+        ValueId next_k = b.binary(BinaryOp::IAdd, fwd[1], b.constant_i32(1));
+        return std::vector<ValueId>{next_x, next_k};
+      });
+  b.target_add(w_out[0]);
+  return gc;
+}
+
+// Archetype 6: TernaryOp::LogMix (scalar & vector), CustomVjp with analytic
+// pullback, and an offset loop combining both.
+GeneratedCase gen_logmix_and_custom_vjp(Rng& rng, int /*max_ops*/) {
+  GeneratedCase gc;
+  gc.archetype = "logmix_and_custom_vjp";
+  const int32_t N = static_cast<int32_t>(rng.pick<int>({4, 8, 12}));
+
+  Builder b(gc.m);
+  gc.fn = b.begin_function(FunctionRole::LogProb);
+
+  ValueId p_mix = b.param(Type::scalar());
+  add_param_bounds(gc, 1, -1.0, 1.0);
+  ValueId p_x = b.param(Type::scalar());
+  add_param_bounds(gc, 1, -1.2, 1.2);
+  ValueId p_v1 = b.param(Type::vec(N));
+  add_param_bounds(gc, N, -1.0, 1.0);
+  ValueId p_v2 = b.param(Type::vec(N));
+  add_param_bounds(gc, N, -1.0, 1.0);
+
+  // Scalar LogMix: theta = inv_logit(p_mix) in (0, 1).
+  ValueId theta = b.unary(UnaryOp::InvLogit, p_mix);
+  ValueId lp1 = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, p_x));
+  ValueId lp2 = b.unary(
+      UnaryOp::Neg,
+      b.unary(UnaryOp::Square, b.binary(BinaryOp::Sub, p_x, b.constant(0.5))));
+  ValueId lm_s =
+      b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+              {theta, lp1, lp2}, Type::scalar());
+  b.target_add(lm_s);
+
+  // Vector LogMix with broadcast theta.
+  ValueId lp_v1 = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, p_v1));
+  ValueId lp_v2 = b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, p_v2));
+  ValueId lm_v =
+      b.emit1(OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+              {b.broadcast(theta, Type::vec(N)), lp_v1, lp_v2}, Type::vec(N));
+  b.target_add(b.reduce(ReduceOp::Sum, lm_v));
+
+  // CustomVjp: z = x^2 + sin(x), pullback yields dy * (2*x + cos(x)).
+  {
+    const ValueId z = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, p_x),
+                               b.unary(UnaryOp::Sin, p_x));
+    const RegionId parent = b.current_region();
+    const RegionId pr{static_cast<uint32_t>(gc.m.regions.size())};
+    gc.m.regions.emplace_back();
+    Type adj_t = Type::scalar();
+    adj_t.flags = 0;
+    const ValueId dy = b.new_value(adj_t);
+    gc.m.region(pr).args.push_back(dy);
+    b.set_region(pr);
+    const ValueId deriv =
+        b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, b.constant(2.0), p_x),
+                 b.unary(UnaryOp::Cos, p_x));
+    const ValueId dx = b.binary(BinaryOp::Mul, deriv, dy);
+    b.emit(OpKind::Yield, 0, {dx}, {});
+    b.set_region(parent);
+    Type yt = Type::scalar();
+    yt.flags = kStaticVar;
+    const ValueId y = b.new_value(yt);
+    b.emit(OpKind::CustomVjp, 0, {p_x, z}, {y}, 1, 0, 0, 1, pr);
+    b.target_add(y);
+  }
+
+  // Offset For loop (lo = 2) accumulating scalar LogMix per element.
+  const int32_t lo = 2;
+  const int32_t hi = lo + std::min<int32_t>(N, 5) - 1;
+  auto acc = b.for_loop(
+      b.constant_i32(lo), b.constant_i32(hi), {b.constant(0.0)},
+      [&](ValueId iv, const std::vector<ValueId>& c) {
+        ValueId idx = b.binary(BinaryOp::ISub, iv, b.constant_i32(lo));
+        ValueId a_i = b.extract(p_v1, {idx});
+        ValueId b_i = b.extract(p_v2, {idx});
+        ValueId term = b.emit1(
+            OpKind::Ternary, static_cast<uint16_t>(TernaryOp::LogMix),
+            {theta, b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, a_i)),
+             b.unary(UnaryOp::Neg, b.unary(UnaryOp::Square, b_i))},
+            Type::scalar());
+        return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], term)};
+      });
+  b.target_add(acc[0]);
+  return gc;
+}
+
 GeneratedCase generate_case(uint64_t seed, int case_idx, int max_ops) {
   const uint64_t uid = static_cast<uint64_t>(case_idx) + 1ULL;
   Rng rng(seed ^ (uid * 0x9e3779b97f4a7c15ULL));
-  const int arch = case_idx % 5;
+  const int arch = case_idx % 7;
   GeneratedCase gc;
   switch (arch) {
     case 0:
@@ -1143,8 +1372,14 @@ GeneratedCase generate_case(uint64_t seed, int case_idx, int max_ops) {
     case 3:
       gc = gen_stdlib_densities(rng, max_ops);
       break;
-    default:
+    case 4:
       gc = gen_while_scatter_dot(rng, max_ops);
+      break;
+    case 5:
+      gc = gen_edge_constructs(rng, max_ops);
+      break;
+    default:
+      gc = gen_logmix_and_custom_vjp(rng, max_ops);
       break;
   }
   gc.use_joint_ad = (case_idx % 2 == 1);
@@ -1239,10 +1474,30 @@ std::string format_vec(const std::vector<double>& v) {
   return s;
 }
 
+bool is_allowed_exception(ThrowKind k, const std::string& err,
+                          bool allow_invalid_arg, bool allow_eval_error) {
+  if (k == ThrowKind::InvalidArg) return allow_invalid_arg;
+  if (k == ThrowKind::Internal) {
+    return allow_eval_error &&
+           err.find("evaluation_error") != std::string::npos;
+  }
+  return false;
+}
+
 bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
-                         const std::string& label, std::string& reason) {
-  if (interp.throw_kind == ThrowKind::Internal ||
-      jit.throw_kind == ThrowKind::Internal) {
+                         const std::string& label, std::string& reason,
+                         bool allow_invalid_arg = false,
+                         bool allow_eval_error = false) {
+  if ((interp.throw_kind != ThrowKind::None &&
+       interp.throw_kind != ThrowKind::Domain &&
+       interp.throw_kind != ThrowKind::OutOfRange &&
+       !is_allowed_exception(interp.throw_kind, interp.error, allow_invalid_arg,
+                             allow_eval_error)) ||
+      (jit.throw_kind != ThrowKind::None &&
+       jit.throw_kind != ThrowKind::Domain &&
+       jit.throw_kind != ThrowKind::OutOfRange &&
+       !is_allowed_exception(jit.throw_kind, jit.error, allow_invalid_arg,
+                             allow_eval_error))) {
     reason = label + ": unexpected internal exception (interp=" +
              (interp.threw ? interp.error : "ok") +
              ", jit=" + (jit.threw ? jit.error : "ok") + ")";
@@ -1283,20 +1538,33 @@ bool check_interp_vs_jit(const EvalOutcome& interp, const EvalOutcome& jit,
 
 bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
                         double rtol, const std::string& label,
-                        std::string& reason) {
-  if (unopt.throw_kind == ThrowKind::Internal ||
-      opt.throw_kind == ThrowKind::Internal) {
+                        std::string& reason, bool allow_invalid_arg = false,
+                        bool allow_eval_error = false) {
+  auto is_unexpected = [&](ThrowKind k, const std::string& err) {
+    if (k == ThrowKind::InvalidArg || k == ThrowKind::Internal)
+      return !is_allowed_exception(k, err, allow_invalid_arg, allow_eval_error);
+    return false;
+  };
+  if (is_unexpected(unopt.throw_kind, unopt.error) ||
+      is_unexpected(opt.throw_kind, opt.error)) {
     reason = label + ": unexpected internal AD exception (unopt=" +
              (unopt.threw ? unopt.error : "ok") +
              ", opt=" + (opt.threw ? opt.error : "ok") + ")";
     return false;
   }
-  if (unopt.throw_kind_double == ThrowKind::Internal ||
-      opt.throw_kind_double == ThrowKind::Internal) {
-    reason = label + ": unexpected internal forward_double exception (unopt=" +
-             (unopt.threw_double ? unopt.error_double : "ok") +
-             ", opt=" + (opt.threw_double ? opt.error_double : "ok") + ")";
-    return false;
+  if (unopt.has_double || opt.has_double) {
+    if (unopt.has_double != opt.has_double) {
+      reason = label + ": internal error (mismatched has_double)";
+      return false;
+    }
+    if (is_unexpected(unopt.throw_kind_double, unopt.error_double) ||
+        is_unexpected(opt.throw_kind_double, opt.error_double)) {
+      reason = label +
+               ": unexpected internal forward_double exception (unopt=" +
+               (unopt.threw_double ? unopt.error_double : "ok") +
+               ", opt=" + (opt.threw_double ? opt.error_double : "ok") + ")";
+      return false;
+    }
   }
   if (unopt.threw != opt.threw || unopt.throw_kind != opt.throw_kind) {
     reason = label + ": unopt vs opt throw mismatch (unopt=[" +
@@ -1306,8 +1574,8 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
              (opt.threw ? opt.error : "ok") + ")";
     return false;
   }
-  if (unopt.threw_double != opt.threw_double ||
-      unopt.throw_kind_double != opt.throw_kind_double) {
+  if (unopt.has_double && (unopt.threw_double != opt.threw_double ||
+                           unopt.throw_kind_double != opt.throw_kind_double)) {
     reason = label + ": unopt vs opt forward_double throw mismatch (unopt=" +
              (unopt.threw_double ? unopt.error_double : "ok") +
              ", opt=" + (opt.threw_double ? opt.error_double : "ok") + ")";
@@ -1316,7 +1584,7 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
 
   const double atol = 1e-10;
   // Always compare forward_double outcomes independently even if AD threw.
-  if (!unopt.threw_double &&
+  if (unopt.has_double && !unopt.threw_double &&
       !approx_equal(unopt.lp_double, opt.lp_double, rtol, atol)) {
     char buf[256];
     std::snprintf(
@@ -1368,13 +1636,31 @@ bool check_reverse_ad_vs_fd(InterpRunner& r, const EvalOutcome& ad_out,
                             const std::vector<double>& x,
                             const std::vector<uint8_t>& param_active,
                             const std::string& label, std::string& reason,
-                            FuzzStats& stats) {
+                            FuzzStats& stats, bool jit_only = false,
+                            bool joint = false,
+                            const JitRunner* jit_code = nullptr) {
   if (ad_out.threw || !std::isfinite(ad_out.lp)) return true;
   ++stats.fd_checks;
 
+  std::vector<double> dummy_grad(x.size(), 0.0);
+  bool non_native = false;
   auto eval_f = [&](const std::vector<double>& p, double& out) -> bool {
     try {
-      out = r.forward_double(p.data());
+      if (jit_only) {
+        const int64_t bi = jit_code ? jit_code->interp_runs() : 0;
+        const int64_t bj = jit_code ? jit_code->jit_runs() : 0;
+        out = joint ? r.gradient(p.data(), 1.0, dummy_grad.data())
+                    : r.forward(p.data());
+        if (jit_code) {
+          stats.jit_native_runs += jit_code->jit_runs() - bj;
+          if (jit_code->interp_runs() > bi || jit_code->jit_runs() == bj) {
+            non_native = true;
+            return false;
+          }
+        }
+      } else {
+        out = r.forward_double(p.data());
+      }
       return std::isfinite(out);
     } catch (...) {
       return false;
@@ -1405,6 +1691,10 @@ bool check_reverse_ad_vs_fd(InterpRunner& r, const EvalOutcome& ad_out,
     double f_hi1 = 0.0, f_lo1 = 0.0, f_hi2 = 0.0, f_lo2 = 0.0;
     if (!eval_f(hi1, f_hi1) || !eval_f(lo1, f_lo1) || !eval_f(hi2, f_hi2) ||
         !eval_f(lo2, f_lo2)) {
+      if (non_native) {
+        reason = label + ": FD evaluation fell back to interpreter";
+        return false;
+      }
       continue;
     }
     const double fd1 = (f_hi1 - f_lo1) / (2.0 * h1);
@@ -1505,13 +1795,13 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     return fail_case(err, nullptr, &opt_mod);
   }
 
-  // Compile unoptimized and optimized modules (AD + Core + Interp + JIT).
+  // Compile unoptimized and optimized modules (AD + Core + Interp/JIT).
   auto unopt_cp = compile_module(gc.m, gc.fn, gc.use_joint_ad, cfg.enable_jit,
-                                 "unopt", err, stats);
+                                 cfg.jit_only, "unopt", err, stats);
   if (!unopt_cp) return fail_case(err, nullptr, &opt_mod);
 
   auto opt_cp = compile_module(opt_mod, gc.fn, gc.use_joint_ad, cfg.enable_jit,
-                               "opt", err, stats);
+                               cfg.jit_only, "opt", err, stats);
   if (!opt_cp) return fail_case(err, nullptr, &opt_mod);
 
   const uint64_t pt_uid = static_cast<uint64_t>(case_idx) + 1ULL;
@@ -1519,10 +1809,11 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
   const std::vector<EvalPoint> pts = make_eval_points(gc, pt_rng);
 
   auto run_jit_checked = [&](CompiledProgram& cp, const std::vector<double>& x,
-                             const std::string& label, EvalOutcome& out) {
+                             const std::string& label, EvalOutcome& out,
+                             bool run_double = false, double seed = 1.0) {
     const int64_t before_jit = cp.jit_code->jit_runs();
     const int64_t before_interp = cp.jit_code->interp_runs();
-    out = run_eval(*cp.jit_runner, cp.joint, x, false);
+    out = run_eval(*cp.jit_runner, cp.joint, x, run_double, seed);
     const int64_t delta_jit = cp.jit_code->jit_runs() - before_jit;
     const int64_t delta_interp = cp.jit_code->interp_runs() - before_interp;
     stats.jit_native_runs += delta_jit;
@@ -1542,6 +1833,55 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     else
       ++stats.boundary_evals;
 
+    if (cfg.jit_only) {
+      EvalOutcome unopt_jit, opt_jit;
+      if (!run_jit_checked(*unopt_cp, pt.x, pt.label + " (unopt)", unopt_jit,
+                           false)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
+      if (!run_jit_checked(*opt_cp, pt.x, pt.label + " (opt)", opt_jit,
+                           false)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
+      if (unopt_jit.threw) ++stats.unopt_throws;
+      if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
+                              pt.label + " (jit-only)", err)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
+      if (pt.is_smooth) {
+        if (!check_reverse_ad_vs_fd(*unopt_cp->jit_runner, unopt_jit, pt.x,
+                                    gc.param_active, pt.label + " (unopt-jit)",
+                                    err, stats, true, unopt_cp->joint,
+                                    unopt_cp->jit_code.get())) {
+          return fail_case(err, &pt, &opt_mod);
+        }
+        if (!check_reverse_ad_vs_fd(*opt_cp->jit_runner, opt_jit, pt.x,
+                                    gc.param_active, pt.label + " (opt-jit)",
+                                    err, stats, true, opt_cp->joint,
+                                    opt_cp->jit_code.get())) {
+          return fail_case(err, &pt, &opt_mod);
+        }
+        // Exercise extreme/edge adjoint seeds on smooth joint-AD points.
+        if (gc.use_joint_ad && pt.label == "smooth_0") {
+          static const double kEdgeSeeds[] = {-0.0, 2.5, kInf, -kInf, kNaN};
+          for (double s : kEdgeSeeds) {
+            EvalOutcome us, os;
+            if (!run_jit_checked(*unopt_cp, pt.x, pt.label + " (unopt-seed)",
+                                 us, false, s) ||
+                !run_jit_checked(*opt_cp, pt.x, pt.label + " (opt-seed)", os,
+                                 false, s)) {
+              return fail_case(err, &pt, &opt_mod);
+            }
+            if (!check_unopt_vs_opt(us, os, gc.opt_rtol,
+                                    pt.label + " (edge-seed)", err)) {
+              return fail_case(err, &pt, &opt_mod);
+            }
+          }
+        }
+      }
+      continue;
+    }
+
     const EvalOutcome unopt_interp =
         run_eval(*unopt_cp->interp, unopt_cp->joint, pt.x, true);
     const EvalOutcome opt_interp =
@@ -1556,8 +1896,8 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
     }
 
     // 2. Interpreter vs JIT bit-identity on Unoptimized.
+    EvalOutcome unopt_jit, opt_jit;
     if (unopt_cp->jit_compiled) {
-      EvalOutcome unopt_jit;
       if (!run_jit_checked(*unopt_cp, pt.x, pt.label + " (unopt)", unopt_jit)) {
         return fail_case(err, &pt, &opt_mod);
       }
@@ -1569,7 +1909,6 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
 
     // 3. Interpreter vs JIT bit-identity on Optimized.
     if (opt_cp->jit_compiled) {
-      EvalOutcome opt_jit;
       if (!run_jit_checked(*opt_cp, pt.x, pt.label + " (opt)", opt_jit)) {
         return fail_case(err, &pt, &opt_mod);
       }
@@ -1578,7 +1917,15 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
       }
     }
 
-    // 4. Reverse AD vs Central Finite Differences on smooth interior points.
+    // 4. Direct Unoptimized-JIT vs Optimized-JIT differential check.
+    if (unopt_cp->jit_compiled && opt_cp->jit_compiled) {
+      if (!check_unopt_vs_opt(unopt_jit, opt_jit, gc.opt_rtol,
+                              pt.label + " (jit)", err)) {
+        return fail_case(err, &pt, &opt_mod);
+      }
+    }
+
+    // 5. Reverse AD vs Central Finite Differences on smooth interior points.
     if (pt.is_smooth) {
       if (!check_reverse_ad_vs_fd(*unopt_cp->interp, unopt_interp, pt.x,
                                   gc.param_active, pt.label + " (unopt)", err,
@@ -1595,6 +1942,596 @@ bool run_one_case(const FuzzConfig& cfg, int case_idx, FuzzStats& stats) {
   return true;
 }
 
+// ---------------------------------------------------------------------------
+// Corpus-seeded real-model + High-IR structural perturbation fuzzing.
+
+enum class MutationKind : int {
+  None = 0,
+  WrapParamIf = 1,
+  OffsetLoopAppend = 2,
+  AliasAndBroadcast = 3,
+  EmptyVecAndConcat = 4,
+  DomainCheckIndex = 5,
+  DuplicateTargetAdd = 6,
+  Count_ = 7,
+};
+
+const char* mutation_name(MutationKind k) {
+  switch (k) {
+    case MutationKind::None:
+      return "none";
+    case MutationKind::WrapParamIf:
+      return "wrap_param_if";
+    case MutationKind::OffsetLoopAppend:
+      return "offset_loop_append";
+    case MutationKind::AliasAndBroadcast:
+      return "alias_and_broadcast";
+    case MutationKind::EmptyVecAndConcat:
+      return "empty_vec_and_concat";
+    case MutationKind::DomainCheckIndex:
+      return "domain_check_index";
+    case MutationKind::DuplicateTargetAdd:
+      return "duplicate_target_add";
+    case MutationKind::Count_:
+      break;
+  }
+  return "?";
+}
+
+// Applies a semantically valid structural perturbation to a lowered High-IR
+// log_prob function before optimization passes run. Both the unoptimized and
+// optimized arms invoke the exact same mutation.
+void apply_high_ir_mutation(Module& m, uint32_t fn, MutationKind kind,
+                            uint64_t seed) {
+  if (kind == MutationKind::None || fn >= m.functions.size()) return;
+  const Function& f = m.functions[fn];
+  if (f.params.empty()) return;
+  const ValueId p_raw = f.params[0];
+  const Type pt = m.type(p_raw);
+  if (pt.elem != Elem::F64 || pt.rank != 1 || pt.size() <= 0) return;
+
+  Rng rng(seed);
+  Builder b(m);
+  const RegionId body = f.body;
+  b.set_region(body);
+
+  // Extract a live parameter element in scope at the end of `body`.
+  const int32_t p_len = static_cast<int32_t>(pt.size());
+  const int32_t pick_idx = static_cast<int32_t>(rng.uniform_int(0, p_len - 1));
+  const ValueId p0 = b.extract(p_raw, {b.constant_i32(pick_idx)});
+
+  switch (kind) {
+    case MutationKind::WrapParamIf: {
+      const double thresh = rng.uniform_real(-0.25, 0.25);
+      const ValueId cond = b.cmp(CmpOp::Gt, p0, b.constant(thresh));
+      const auto res = b.if_else(
+          cond,
+          [&]() {
+            return std::vector<ValueId>{b.binary(BinaryOp::Mul, b.constant(0.1),
+                                                 b.unary(UnaryOp::Tanh, p0))};
+          },
+          [&]() {
+            return std::vector<ValueId>{
+                b.binary(BinaryOp::Mul, b.constant(-0.05),
+                         b.unary(UnaryOp::Square, b.unary(UnaryOp::Tanh, p0)))};
+          });
+      b.target_add(res[0]);
+      break;
+    }
+    case MutationKind::OffsetLoopAppend: {
+      const int32_t lo = static_cast<int32_t>(rng.uniform_int(2, 5));
+      const int32_t hi = lo + static_cast<int32_t>(rng.uniform_int(2, 5));
+      const ValueId two = b.constant_i32(2);
+      const ValueId three = b.constant_i32(3);
+      const auto acc = b.for_loop(
+          b.constant_i32(lo), b.constant_i32(hi), {b.constant(0.0)},
+          [&](ValueId iv, const std::vector<ValueId>& cur) {
+            const ValueId q = b.binary(BinaryOp::IDiv, iv, two);
+            const ValueId rem = b.binary(BinaryOp::IMod, iv, three);
+            const ValueId s =
+                b.cast(CastOp::ToF64, b.binary(BinaryOp::IAdd, q, rem));
+            const ValueId term =
+                b.binary(BinaryOp::Mul, b.unary(UnaryOp::Tanh, p0),
+                         b.binary(BinaryOp::Mul, s, b.constant(0.01)));
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, cur[0], term)};
+          });
+      b.target_add(acc[0]);
+      break;
+    }
+    case MutationKind::AliasAndBroadcast: {
+      const ValueId cpy = b.emit1(OpKind::Copy, 0, {p0}, m.type(p0));
+      const ValueId bc = b.broadcast(cpy, Type::vec(6));
+      const ValueId mat = b.reshape(bc, Type::mat(2, 3));
+      const ValueId flat = b.reshape(mat, Type::vec(6));
+      const ValueId shifted =
+          b.fma(flat, b.broadcast(b.constant(0.05), Type::vec(6)),
+                b.broadcast(b.constant(0.1), Type::vec(6)));
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Tanh, shifted)));
+      break;
+    }
+    case MutationKind::EmptyVecAndConcat: {
+      const ValueId empty = b.broadcast(b.constant(0.0), Type::vec(0));
+      const ValueId empty_sum = b.reduce(ReduceOp::Sum, empty);
+      const ValueId single =
+          b.broadcast(b.unary(UnaryOp::Tanh, p0), Type::vec(1));
+      const ValueId cat = b.concat({empty, single});
+      const auto zt = b.for_loop(
+          b.constant_i32(4), b.constant_i32(3), {empty_sum},
+          [&](ValueId, const std::vector<ValueId>& cur) {
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, cur[0], p0)};
+          });
+      b.target_add(
+          b.binary(BinaryOp::Add, zt[0], b.reduce(ReduceOp::Sum, cat)));
+      break;
+    }
+    case MutationKind::DomainCheckIndex: {
+      const ValueId bounded =
+          b.binary(BinaryOp::Add,
+                   b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, p0),
+                            b.constant(2.0)),
+                   b.constant(1.5));
+      const ValueId idx = b.cast(CastOp::ToI32, bounded);
+      const ValueId chk = b.check_index(idx, 4, "vector[uni] indexing");
+      const ValueId table = b.constant_vec({0.01, 0.02, 0.03, 0.04});
+      const ValueId picked =
+          b.extract(table, {b.binary(BinaryOp::ISub, chk, b.constant_i32(1))});
+      b.target_add(b.binary(BinaryOp::Mul, picked, b.unary(UnaryOp::Tanh, p0)));
+      break;
+    }
+    case MutationKind::DuplicateTargetAdd: {
+      const ValueId t = b.unary(UnaryOp::Tanh, p0);
+      const ValueId sq = b.unary(UnaryOp::Square, t);
+      b.target_add(b.binary(BinaryOp::Mul, sq, b.constant(0.02)));
+      b.target_add(b.binary(BinaryOp::Mul, sq, b.constant(-0.01)));
+      break;
+    }
+    case MutationKind::None:
+    case MutationKind::Count_:
+      break;
+  }
+}
+
+std::string read_text_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
+  namespace fs = std::filesystem;
+  const auto t0 = std::chrono::steady_clock::now();
+  struct CorpusEntry {
+    std::string name;
+    fs::path mir_path;
+    fs::path data_path;
+    double opt_rtol = 1e-8;
+  };
+  std::vector<CorpusEntry> entries;
+  const std::string corpus_label =
+      !cfg.corpus_manifest.empty() ? cfg.corpus_manifest : cfg.corpus_dir;
+
+  if (!cfg.corpus_manifest.empty()) {
+    std::ifstream in(cfg.corpus_manifest);
+    if (!in) {
+      std::fprintf(stderr, "corpus manifest cannot be opened: %s\n",
+                   cfg.corpus_manifest.c_str());
+      return 2;
+    }
+    std::string line;
+    size_t line_no = 0;
+    while (std::getline(in, line)) {
+      ++line_no;
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.empty() || line[0] == '#') continue;
+      const size_t t1 = line.find('\t');
+      const size_t t2 = (t1 == std::string::npos) ? std::string::npos
+                                                  : line.find('\t', t1 + 1);
+      const size_t t3 = (t2 == std::string::npos) ? std::string::npos
+                                                  : line.find('\t', t2 + 1);
+      if (t1 == std::string::npos || t2 == std::string::npos ||
+          (t3 != std::string::npos &&
+           line.find('\t', t3 + 1) != std::string::npos)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest line %zu (expected "
+                     "name\\tmir_path\\tdata_path[\\topt_rel_tol]): %s\n",
+                     line_no, cfg.corpus_manifest.c_str());
+        return 2;
+      }
+      CorpusEntry ce;
+      ce.name = line.substr(0, t1);
+      ce.mir_path = line.substr(t1 + 1, t2 - t1 - 1);
+      const std::string dp = (t3 == std::string::npos)
+                                 ? line.substr(t2 + 1)
+                                 : line.substr(t2 + 1, t3 - t2 - 1);
+      if (!dp.empty()) ce.data_path = dp;
+      if (t3 != std::string::npos) {
+        const std::string tol_s = line.substr(t3 + 1);
+        if (!tol_s.empty()) {
+          errno = 0;
+          char* end = nullptr;
+          const double tol = std::strtod(tol_s.c_str(), &end);
+          if (errno != 0 || end == tol_s.c_str() || *end != '\0' ||
+              !std::isfinite(tol) || tol <= 0.0 || tol >= 1.0) {
+            std::fprintf(
+                stderr,
+                "invalid corpus manifest opt_rel_tol at line %zu: '%s'\n",
+                line_no, tol_s.c_str());
+            return 2;
+          }
+          ce.opt_rtol = tol;
+        }
+      }
+      if (ce.name.empty() || ce.mir_path.empty() ||
+          !fs::is_regular_file(ce.mir_path)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest entry at line %zu "
+                     "(missing mir file '%s')\n",
+                     line_no, ce.mir_path.string().c_str());
+        return 2;
+      }
+      if (!ce.data_path.empty() && !fs::is_regular_file(ce.data_path)) {
+        std::fprintf(stderr,
+                     "invalid corpus manifest entry at line %zu "
+                     "(missing data file '%s')\n",
+                     line_no, ce.data_path.string().c_str());
+        return 2;
+      }
+      entries.push_back(std::move(ce));
+    }
+  } else {
+    const fs::path root(cfg.corpus_dir);
+    if (!fs::exists(root) || !fs::is_directory(root)) {
+      std::fprintf(stderr, "corpus dir does not exist: %s\n",
+                   cfg.corpus_dir.c_str());
+      return 2;
+    }
+    std::vector<fs::path> mir_files;
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+      if (entry.is_regular_file() && entry.path().extension() == ".mir")
+        mir_files.push_back(entry.path());
+    }
+    std::sort(mir_files.begin(), mir_files.end());
+    entries.reserve(mir_files.size());
+    for (auto& p : mir_files) {
+      std::string name = p.stem().string();
+      fs::path dp = p.parent_path() / (name + ".json");
+      entries.push_back({std::move(name), std::move(p), std::move(dp)});
+    }
+  }
+  if (cfg.corpus_limit > 0 &&
+      static_cast<int>(entries.size()) > cfg.corpus_limit) {
+    entries.resize(static_cast<size_t>(cfg.corpus_limit));
+  }
+
+  const bool use_jit = cfg.enable_jit && jit_available();
+  if (cfg.jit_only && !use_jit) {
+    std::fprintf(stderr, "--jit-only requires active JIT\n");
+    return 2;
+  }
+  const bool run_interp = !cfg.jit_only;
+  const char* mode_name =
+      cfg.jit_only ? "jit-only" : (use_jit ? "4way" : "interp-only");
+
+  int models_tested = 0;
+  int models_skipped = 0;
+  int mutations_run = 0;
+  int64_t interp_runs = 0;
+  for (size_t mi = 0; mi < entries.size(); ++mi) {
+    const fs::path& mir_path = entries[mi].mir_path;
+    const std::string& model_name = entries[mi].name;
+    const fs::path& data_path = entries[mi].data_path;
+    const double opt_rtol = entries[mi].opt_rtol;
+    const std::string mir_text = read_text_file(mir_path);
+    DataMap dm;
+    if (!data_path.empty() && fs::exists(data_path)) {
+      try {
+        dm = DataMap::from_json_file(data_path.string());
+      } catch (const std::exception& e) {
+        std::printf("EXCLUDED [model=%s reason=bad_data_json] %s\n",
+                    model_name.c_str(), e.what());
+        ++models_skipped;
+        continue;
+      }
+    }
+
+    // Build mutation list: unmutated model first, then `cfg.mutations`
+    // deterministic structural perturbations.
+    std::vector<MutationKind> muts{MutationKind::None};
+    Rng mut_rng(cfg.seed ^
+                (static_cast<uint64_t>(mi + 1) * 0x9e3779b97f4a7c15ULL));
+    for (int k = 0; k < cfg.mutations; ++k) {
+      const int id = static_cast<int>(
+          mut_rng.uniform_int(1, static_cast<int>(MutationKind::Count_) - 1));
+      muts.push_back(static_cast<MutationKind>(id));
+    }
+
+    bool any_ok = false;
+    for (size_t ki = 0; ki < muts.size(); ++ki) {
+      const MutationKind mut = muts[ki];
+      const uint64_t mut_seed =
+          cfg.seed ^ ((static_cast<uint64_t>(mi + 1) << 16) + ki);
+      CompileOptions u_opt;
+      u_opt.optimize_ir = false;
+      u_opt.unique_rows = false;
+      u_opt.outline_parfor = false;
+      u_opt.pre_opt_hook = [mut, mut_seed, &model_name](Module& m,
+                                                        uint32_t fn) {
+        apply_high_ir_mutation(m, fn, mut, mut_seed);
+        std::string verr;
+        if (!verify_or_report(m, IrStage::High, model_name.c_str(), verr))
+          throw std::runtime_error("invalid mutation: " + verr);
+        PassOptions none;
+        none.const_fold = none.licm = none.cse = none.dce = false;
+        pass_inline_stdlib_densities(m, fn, none);
+      };
+      CompileOptions o_opt;
+      o_opt.optimize_ir = true;
+      o_opt.pre_opt_hook = [mut, mut_seed](Module& m, uint32_t fn) {
+        apply_high_ir_mutation(m, fn, mut, mut_seed);
+      };
+
+      CompiledModel u_cm, o_cm;
+      bool u_ok = false, o_ok = false;
+      bool u_expected_excl = false, o_expected_excl = false;
+      std::string u_err, o_err;
+      try {
+        u_cm = compile_model(mir_text, dm, /*seed=*/1, u_opt);
+        u_ok = true;
+      } catch (const CompileError& e) {
+        u_expected_excl = true;
+        u_err = e.what();
+      } catch (const std::domain_error& e) {
+        u_expected_excl = true;
+        u_err = std::string("domain_error: ") + e.what();
+      } catch (const std::exception& e) {
+        u_err = std::string(typeid(e).name()) + ": " + e.what();
+      }
+      try {
+        o_cm = compile_model(mir_text, dm, /*seed=*/1, o_opt);
+        o_ok = true;
+      } catch (const CompileError& e) {
+        o_expected_excl = true;
+        o_err = e.what();
+      } catch (const std::domain_error& e) {
+        o_expected_excl = true;
+        o_err = std::string("domain_error: ") + e.what();
+      } catch (const std::exception& e) {
+        o_err = std::string(typeid(e).name()) + ": " + e.what();
+      }
+      if (!u_ok || !o_ok) {
+        static const char* const kKnownCorpusExclusions[] = {
+            "block_negative_extent",    "gqconst",
+            "interp_fallback_ode",      "structured_ragged_matvec_mismatch",
+            "view_island_flat_array",   "view_matrix_ternary_mismatch",
+            "viewc_cholesky_zero_rect", "viewc_eigen_zero_rect",
+            "wapar_both_error",         "wapar_lp_error",
+        };
+        const bool is_missing_data =
+            (data_path.empty() || !fs::exists(data_path)) &&
+            u_err.find("missing data for ") == 0;
+        bool is_known_excl = false;
+        for (const char* name : kKnownCorpusExclusions) {
+          if (model_name == name) {
+            is_known_excl = true;
+            break;
+          }
+        }
+        if (ki == 0 && u_expected_excl && o_expected_excl && u_err == o_err &&
+            (is_missing_data || is_known_excl)) {
+          std::printf("EXCLUDED [model=%s reason=%s] %s\n", model_name.c_str(),
+                      is_missing_data ? "missing_data_json" : "known_fixture",
+                      u_err.c_str());
+          break;
+        }
+        ++failures;
+        ++stats.cases_failed;
+        std::printf("FAIL [model=%s seed=%" PRIu64
+                    " mutation=%s] %s compile failed (unopt=%s, opt=%s)\n",
+                    model_name.c_str(), mut_seed, mutation_name(mut),
+                    (u_ok != o_ok) ? "asymmetric" : "unexpected",
+                    u_ok ? "ok" : u_err.c_str(), o_ok ? "ok" : o_err.c_str());
+        if (ki == 0) break;
+        continue;
+      }
+      const bool u_has_ad = u_cm.program.program &&
+                            (u_cm.program.program->ad.fwdbwd_fn != kNone ||
+                             u_cm.program.program->ad.fwd_fn != kNone);
+      const bool o_has_ad = o_cm.program.program &&
+                            (o_cm.program.program->ad.fwdbwd_fn != kNone ||
+                             o_cm.program.program->ad.fwd_fn != kNone);
+      if (!u_has_ad || !o_has_ad) {
+        if (ki == 0 && !u_has_ad && !o_has_ad) {
+          std::printf("EXCLUDED [model=%s reason=no_ad_program]\n",
+                      model_name.c_str());
+          break;
+        }
+        ++failures;
+        ++stats.cases_failed;
+        std::printf("FAIL [model=%s seed=%" PRIu64
+                    " mutation=%s] missing AD program (unopt=%d, opt=%d)\n",
+                    model_name.c_str(), mut_seed, mutation_name(mut),
+                    u_has_ad ? 1 : 0, o_has_ad ? 1 : 0);
+        if (ki == 0) break;
+        continue;
+      }
+
+      any_ok = true;
+      ++mutations_run;
+      ++stats.cases_run;
+
+      const auto& u_prog = u_cm.program.program;
+      const auto& o_prog = o_cm.program.program;
+      const bool u_joint = (u_prog->ad.fwdbwd_fn != kNone);
+      const bool o_joint = (o_prog->ad.fwdbwd_fn != kNone);
+
+      std::unique_ptr<InterpRunner> u_interp, o_interp;
+      if (run_interp) {
+        u_interp = std::make_unique<InterpRunner>(*u_prog->module, u_prog->ad,
+                                                  u_prog->plain_fn);
+        o_interp = std::make_unique<InterpRunner>(*o_prog->module, o_prog->ad,
+                                                  o_prog->plain_fn);
+      }
+
+      auto attach_jit = [&](const std::shared_ptr<const StanLirProgram>& prog,
+                            const char* tag, bool joint,
+                            std::unique_ptr<InterpRunner>& runner,
+                            std::shared_ptr<const JitRunner>& code) -> bool {
+        if (!prog || !prog->module) return false;
+        runner = std::make_unique<InterpRunner>(*prog->module, prog->ad,
+                                                prog->plain_fn);
+        JitPolicy pol;
+        pol.mode = JitMode::Force;
+        pol.compile = JitCompile::Inline;
+        pol.count_runs = true;
+        JitEntries ent;
+        if (joint) {
+          ent.fwd = prog->ad.fwdbwd_fn;
+          ent.bwd = kNone;
+        } else {
+          ent.fwd = prog->ad.fwd_fn;
+          ent.bwd = prog->ad.bwd_fn;
+        }
+        code = JitRunner::compile(*prog->module, ent, pol, tag);
+        if (!code || !code->compiled()) return false;
+        runner->set_jit(code);
+        ++stats.jit_compiles;
+        return true;
+      };
+
+      std::unique_ptr<InterpRunner> u_jit, o_jit;
+      std::shared_ptr<const JitRunner> u_code, o_code;
+      if (use_jit) {
+        if (!attach_jit(u_prog, "corpus_unopt", u_joint, u_jit, u_code) ||
+            !attach_jit(o_prog, "corpus_opt", o_joint, o_jit, o_code)) {
+          ++failures;
+          ++stats.cases_failed;
+          std::printf("FAIL [model=%s seed=%" PRIu64
+                      " mutation=%s] JIT compile failed\n",
+                      model_name.c_str(), mut_seed, mutation_name(mut));
+          continue;
+        }
+      }
+
+      const size_t P =
+          static_cast<size_t>(std::max<int64_t>(0, u_cm.n_unconstrained));
+      Rng pt_rng(mut_seed ^ 0x517cc1b727220a95ULL);
+      std::vector<EvalPoint> pts;
+      pts.push_back({"origin", std::vector<double>(P, 0.0), false});
+      for (int p = 0; p < 2; ++p) {
+        EvalPoint ep;
+        ep.label = "interior_" + std::to_string(p);
+        ep.is_smooth = true;
+        ep.x.resize(P);
+        for (size_t i = 0; i < P; ++i) ep.x[i] = pt_rng.uniform_real(-0.5, 0.5);
+        pts.push_back(std::move(ep));
+      }
+      if (P > 0) {
+        std::vector<double> nz(P, -0.0);
+        pts.push_back({"neg_zero", std::move(nz), false});
+        std::vector<double> nan_x(P, 0.1);
+        nan_x[0] = kNaN;
+        pts.push_back({"inject_nan", std::move(nan_x), false});
+      }
+
+      for (const EvalPoint& pt : pts) {
+        ++stats.total_evals;
+        const bool is_nan_pt = (pt.label == "inject_nan");
+        std::string reason;
+
+        EvalOutcome u_interp_out, o_interp_out;
+        if (run_interp) {
+          u_interp_out = run_eval(*u_interp, u_joint, pt.x, true);
+          o_interp_out = run_eval(*o_interp, o_joint, pt.x, true);
+          interp_runs += 2;
+          if (!check_unopt_vs_opt(u_interp_out, o_interp_out, opt_rtol,
+                                  pt.label + " (corpus-interp)", reason,
+                                  /*allow_invalid_arg=*/true,
+                                  /*allow_eval_error=*/is_nan_pt)) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] %s\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str(), reason.c_str());
+            break;
+          }
+        }
+
+        if (use_jit) {
+          const int64_t uj0 = u_code->jit_runs(), ui0 = u_code->interp_runs();
+          const int64_t oj0 = o_code->jit_runs(), oi0 = o_code->interp_runs();
+          const EvalOutcome u_jit_out = run_eval(*u_jit, u_joint, pt.x, false);
+          const EvalOutcome o_jit_out = run_eval(*o_jit, o_joint, pt.x, false);
+          stats.jit_native_runs +=
+              (u_code->jit_runs() - uj0) + (o_code->jit_runs() - oj0);
+          if (u_code->jit_runs() == uj0 || u_code->interp_runs() > ui0 ||
+              o_code->jit_runs() == oj0 || o_code->interp_runs() > oi0) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] non-native JIT execution\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str());
+            break;
+          }
+          if (run_interp) {
+            if (!check_interp_vs_jit(o_interp_out, o_jit_out,
+                                     pt.label + " (corpus-opt)", reason,
+                                     /*allow_invalid_arg=*/true,
+                                     /*allow_eval_error=*/is_nan_pt) ||
+                !check_interp_vs_jit(u_interp_out, u_jit_out,
+                                     pt.label + " (corpus-unopt)", reason,
+                                     /*allow_invalid_arg=*/true,
+                                     /*allow_eval_error=*/is_nan_pt)) {
+              ++failures;
+              ++stats.cases_failed;
+              std::printf("FAIL [model=%s seed=%" PRIu64
+                          " mutation=%s point=%s] %s\n",
+                          model_name.c_str(), mut_seed, mutation_name(mut),
+                          pt.label.c_str(), reason.c_str());
+              break;
+            }
+          }
+          if (!check_unopt_vs_opt(u_jit_out, o_jit_out, opt_rtol,
+                                  pt.label + " (corpus-jit)", reason,
+                                  /*allow_invalid_arg=*/true,
+                                  /*allow_eval_error=*/is_nan_pt)) {
+            ++failures;
+            ++stats.cases_failed;
+            std::printf("FAIL [model=%s seed=%" PRIu64
+                        " mutation=%s point=%s] %s\n",
+                        model_name.c_str(), mut_seed, mutation_name(mut),
+                        pt.label.c_str(), reason.c_str());
+            break;
+          }
+        }
+      }
+    }
+    if (any_ok)
+      ++models_tested;
+    else
+      ++models_skipped;
+  }
+
+  const double elapsed =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+  std::printf("test_stanlir_fuzzer (corpus): src=%s mode=%s seed=%" PRIu64
+              " models=%d skipped=%d runs=%d failed=%d evals=%" PRId64
+              " jit_runs=%" PRId64 " interp_runs=%" PRId64 " elapsed=%.2fs\n",
+              corpus_label.c_str(), mode_name, cfg.seed, models_tested,
+              models_skipped, mutations_run, stats.cases_failed,
+              stats.total_evals, stats.jit_native_runs, interp_runs, elapsed);
+  if (models_tested == 0) {
+    ++failures;
+    ++stats.cases_failed;
+    std::printf("FAIL corpus=%s executed 0 models (skipped=%d)\n",
+                corpus_label.c_str(), models_skipped);
+  }
+  return finish("test_stanlir_fuzzer");
+}
+
 void print_usage() {
   std::printf(
       "Usage: test_stanlir_fuzzer [options]\n"
@@ -1602,6 +2539,12 @@ void print_usage() {
       "  --cases N     number of random programs to test (default: 80)\n"
       "  --case K      run only single case index K (reproducer replay)\n"
       "  --max-ops N   max body ops for DAG cases (default: 24)\n"
+      "  --jit-only    compare unopt-JIT vs opt-JIT directly (no interp)\n"
+      "  --corpus-dir D  fuzz real .mir/.json models in directory D\n"
+      "  --corpus-manifest P fuzz TSV manifest "
+      "(name\\tmir_path\\tdata_path[\\topt_rel_tol])\n"
+      "  --mutations N   IR perturbations per corpus model (default: 2)\n"
+      "  --corpus-limit N max corpus models to run (0 = all)\n"
       "  --no-jit      skip JIT comparisons\n"
       "  --verbose     print per-case details and IR dumps on failure\n");
 }
@@ -1665,8 +2608,22 @@ int main(int argc, char** argv) {
       cfg.single_case = parse_int_arg("--case", next_arg("--case"), 0, INT_MAX);
     } else if (arg == "--max-ops") {
       cfg.max_ops = parse_int_arg("--max-ops", next_arg("--max-ops"), 4, 512);
+    } else if (arg == "--jit-only") {
+      cfg.jit_only = true;
+      cfg.enable_jit = true;
+    } else if (arg == "--corpus-dir") {
+      cfg.corpus_dir = next_arg("--corpus-dir");
+    } else if (arg == "--corpus-manifest") {
+      cfg.corpus_manifest = next_arg("--corpus-manifest");
+    } else if (arg == "--mutations") {
+      cfg.mutations =
+          parse_int_arg("--mutations", next_arg("--mutations"), 0, 64);
+    } else if (arg == "--corpus-limit") {
+      cfg.corpus_limit = parse_int_arg("--corpus-limit",
+                                       next_arg("--corpus-limit"), 0, INT_MAX);
     } else if (arg == "--no-jit") {
       cfg.enable_jit = false;
+      cfg.jit_only = false;
     } else if (arg == "--verbose") {
       cfg.verbose = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -1681,6 +2638,15 @@ int main(int argc, char** argv) {
 
   const auto t0 = std::chrono::steady_clock::now();
   FuzzStats stats;
+
+  if (!cfg.corpus_dir.empty() && !cfg.corpus_manifest.empty()) {
+    std::fprintf(stderr,
+                 "--corpus-dir and --corpus-manifest are mutually exclusive\n");
+    return 2;
+  }
+  if (!cfg.corpus_dir.empty() || !cfg.corpus_manifest.empty()) {
+    return run_corpus_fuzz(cfg, stats);
+  }
 
   if (cfg.single_case >= 0) {
     run_one_case(cfg, cfg.single_case, stats);
@@ -1716,9 +2682,11 @@ int main(int argc, char** argv) {
   const double elapsed =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();
-  const char* jit_status = !cfg.enable_jit
-                               ? "disabled"
-                               : (jit_available() ? "active" : "unavailable");
+  const char* jit_status =
+      !cfg.enable_jit
+          ? "disabled"
+          : (jit_available() ? (cfg.jit_only ? "jit-only" : "active")
+                             : "unavailable");
   std::printf("test_stanlir_fuzzer: seed=%" PRIu64
               " cases=%d failed=%d evals=%" PRId64 " (smooth=%" PRId64
               " boundary=%" PRId64 " throws=%" PRId64 ") fd_components=%" PRId64

@@ -9,11 +9,11 @@
 // checks the gradient on ordinary inputs, independently of the oracle.
 #include "expect.hpp"
 
+#include <stan/math.hpp>
+
 #include <stanli/bound_transform.hpp>
 #include <stanli/callable_transform.hpp>
 #include <stanli/optable.hpp>
-
-#include <stan/math.hpp>
 
 #include <algorithm>
 #include <cmath>

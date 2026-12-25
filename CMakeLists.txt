@@ -815,6 +815,10 @@ if(EMSCRIPTEN)
   # Configure again when capi.h changes, so the export list follows it.
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                runtime/include/stanli/capi.h)
+  # Strip C block and line comments before scanning declarations so prose
+  # mentions like "stanli_foo (args)" never leak into STANLI_CAPI_EXPORTS.
+  string(REGEX REPLACE "/\\*([^*]|\\*+[^*/])*\\*+/" "" _capi_h "${_capi_h}")
+  string(REGEX REPLACE "//[^\n]*" "" _capi_h "${_capi_h}")
   string(REGEX MATCHALL "(stanli|bs)_[a-zA-Z0-9_]+[ \t]*\\(" _capi_decls
          "${_capi_h}")
   set(_capi_names "")
@@ -2330,9 +2334,9 @@ if(Python3_Interpreter_FOUND)
   # moves.
   set(STANLI_SIGNATURE_TIMEOUT_ARGS "")
   if(STANLI_SANITIZE)
-    # Match the sanitizer job's ctest --timeout 600 ceiling with headroom for
+    # Match the sanitizer job's ctest --timeout 900 ceiling with headroom for
     # large stdlib-inlined density signature models under ASan -O1 -g1.
-    set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 580)
+    set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 860)
   endif()
   # A fixed subset of the signature models also carries the label
   # signature_refs_smoke. The win_amd64 job runs only this subset on pull

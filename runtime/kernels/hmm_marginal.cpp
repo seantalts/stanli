@@ -1,16 +1,10 @@
 #include "hmm_marginal.hpp"
 
 #include <stanli/optable.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
-#include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/err/check_consistent_size.hpp>
-#include <stan/math/prim/err/check_nonzero_size.hpp>
-#include <stan/math/prim/err/hmm_check.hpp>
-#include <stan/math/prim/functor/operands_and_partials.hpp>
-#include <stan/math/prim/functor/partials_propagator.hpp>
-#include <stan/math/prim/prob/hmm_marginal.hpp>
-
+#include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -37,11 +31,43 @@ int64_t hmm_marginal_scratch(const KernelShape& shape) {
   return two_steps * states + steps + 1;
 }
 
+// Expression-for-expression double copy of Stan Math's hmm_marginal_val.
+double hmm_marginal_val_double(const Eigen::MatrixXd& omegas,
+                               const Eigen::MatrixXd& Gamma_val,
+                               const Eigen::VectorXd& rho_val,
+                               Eigen::MatrixXd& alphas,
+                               Eigen::VectorXd& alpha_log_norms,
+                               double& norm_norm) {
+  const int n_transitions = static_cast<int>(omegas.cols()) - 1;
+  alphas.col(0) = omegas.col(0).cwiseProduct(rho_val);
+  const double norm = alphas.col(0).maxCoeff();
+  alphas.col(0) /= norm;
+  alpha_log_norms(0) = std::log(norm);
+  Eigen::MatrixXd Gamma_val_transpose = Gamma_val.transpose().eval();
+  for (int n = 1; n <= n_transitions; ++n) {
+    alphas.col(n) =
+        omegas.col(n).cwiseProduct(Gamma_val_transpose * alphas.col(n - 1));
+    const double col_norm = alphas.col(n).maxCoeff();
+    alphas.col(n) /= col_norm;
+    alpha_log_norms(n) = std::log(col_norm) + alpha_log_norms(n - 1);
+  }
+  norm_norm = alpha_log_norms(n_transitions);
+  return std::log(alphas.col(n_transitions).sum()) + norm_norm;
+}
+
 void hmm_marginal_fwd_fallback(KernelCtx& ctx, int64_t states, int64_t steps) {
+  const Eigen::MatrixXd Gamma_val = CMapMat(ctx.in[1].data, states, states);
+  const Eigen::VectorXd rho_val = CMapVec(ctx.in[2].data, states);
   const CMapMat log_omega(ctx.in[0].data, states, steps);
-  const CMapMat Gamma(ctx.in[1].data, states, states);
-  const CMapVec rho(ctx.in[2].data, states);
-  ctx.out.data[0] = stan::math::hmm_marginal(log_omega, Gamma, rho);
+  stanli::checks::hmm_check(log_omega, Gamma_val, rho_val, "hmm_marginal");
+  Eigen::MatrixXd omegas(states, steps);
+  for (int64_t i = 0; i < states * steps; ++i)
+    omegas.data()[i] = std::exp(ctx.in[0].data[i]);
+  Eigen::MatrixXd alphas(states, steps);
+  Eigen::VectorXd alpha_log_norms(steps);
+  double norm_norm = 0.0;
+  ctx.out.data[0] = hmm_marginal_val_double(omegas, Gamma_val, rho_val, alphas,
+                                            alpha_log_norms, norm_norm);
 }
 
 // Stan Math's partials for hmm_marginal (prim/prob/hmm_marginal.hpp) in
@@ -68,7 +94,7 @@ void hmm_marginal_bwd_fallback(KernelCtx& ctx) {
   Mat alphas(states, n_transitions + 1);
   Vec alpha_log_norms(n_transitions + 1);
   double norm_norm = 0.0;
-  const double log_marginal_density = stan::math::hmm_marginal_val(
+  const double log_marginal_density = hmm_marginal_val_double(
       omegas, Gamma_val, rho_val, alphas, alpha_log_norms, norm_norm);
   const double unnormed_marginal = alphas.col(n_transitions).sum();
 
@@ -144,8 +170,8 @@ void hmm_marginal_fwd(KernelCtx& ctx) {
   const int64_t K = ctx.idata[0];
   const int64_t T = ctx.idata[1];
   if (K <= 0) {
-    stan::math::check_nonzero_size("hmm_marginal", "Gamma",
-                                   Eigen::MatrixXd(0, 0));
+    stanli::checks::check_nonzero_size("hmm_marginal", "Gamma",
+                                       Eigen::MatrixXd(0, 0));
     throw std::invalid_argument("hmm_marginal: states must be positive");
   }
   if (T <= 0)
@@ -156,7 +182,7 @@ void hmm_marginal_fwd(KernelCtx& ctx) {
   if (cache) ctx.scratch[2 * K * T + T] = 0.0;
 
   if (ctx.in[2].len != K) {
-    stan::math::check_consistent_size(
+    stanli::checks::check_consistent_size(
         "hmm_marginal", "rho", CMapVec(ctx.in[2].data, ctx.in[2].len), K);
   }
   if (ctx.in[0].len != K * T || ctx.in[1].len != K * K) {
@@ -170,7 +196,7 @@ void hmm_marginal_fwd(KernelCtx& ctx) {
   const CMapMat log_omega_map(log_omega_ptr, K, T);
   const CMapMat gamma_map(gamma_ptr, K, K);
   const CMapVec rho_map(rho_ptr, K);
-  stan::math::hmm_check(log_omega_map, gamma_map, rho_map, "hmm_marginal");
+  stanli::checks::hmm_check(log_omega_map, gamma_map, rho_map, "hmm_marginal");
 
   ScratchMark scratch(ctx_scratch(ctx));
   double* alpha_buf = nullptr;

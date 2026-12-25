@@ -22,7 +22,6 @@
 /runtime/include/stanli/stanlir_stage.hpp @seantalts
 /libs/veclift/include/veclift/ir.hpp @seantalts
 /runtime/include/stanli/capi.h @seantalts
-/r/src/stanli_capi.h @seantalts
 /tools/exported_symbols.def @seantalts
 /r/src/bridge.c @seantalts
 /runtime/src/data.cpp @seantalts

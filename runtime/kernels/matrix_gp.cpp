@@ -5,17 +5,11 @@
 // fixed-location isotropic calls and replay Stan Math's reverse sweeps for
 // ARD and active-location paths.
 #include <stanli/block_math_prim.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/gp_dist_table.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_positive_finite.hpp>
-#include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/gp_exp_quad_cov.hpp>
-#include <stan/math/prim/fun/gp_exponential_cov.hpp>
-#include <stan/math/prim/fun/gp_matern32_cov.hpp>
-#include <stan/math/prim/fun/gp_matern52_cov.hpp>
+#include <Eigen/Dense>
 
 #include <algorithm>
 #include <cmath>
@@ -42,39 +36,6 @@ using CMapV = Eigen::Map<const VecD>;
 // order.
 //
 // Cross forms and gp_periodic_cov are implemented in runtime/stdlib/matrix/.
-std::vector<VecD> gp_points(const KernelCtx& ctx) {
-  const int64_t D = ctx.idata[1];
-  const int64_t N = ctx.idata[0];
-  std::vector<VecD> pts;
-  pts.reserve(static_cast<size_t>(N));
-  const double* base = ctx.in[0].data;
-  for (int64_t n = 0; n < N; ++n) {
-    pts.emplace_back(D);
-    auto& v = pts.back();
-    const double* row = base + n * D;
-    for (int64_t d = 0; d < D; ++d) v(d) = row[d];
-  }
-  return pts;
-}
-
-template <typename L, typename... P>
-MatD gp_cov_call(GpCov family, double sigma, const L& length_scale,
-                 const P&... pts) {
-  switch (family) {
-    case kGpMatern32:
-      return stan::math::gp_matern32_cov(pts..., sigma, length_scale);
-    case kGpMatern52:
-      return stan::math::gp_matern52_cov(pts..., sigma, length_scale);
-    case kGpExponential:
-      return stan::math::gp_exponential_cov(pts..., sigma, length_scale);
-    default:
-      return stan::math::gp_exp_quad_cov(pts..., sigma, length_scale);
-  }
-}
-
-std::vector<double> gp_length_scales(const Desc& rho) {
-  return std::vector<double>(rho.data, rho.data + rho.len);
-}
 
 template <typename F>
 inline void for_gp_blocks_rev(int64_t n, bool include_diag, F&& fn) {
@@ -307,7 +268,7 @@ struct GpCovState : KernelState {
          std::memcmp(cached_x.data(), x, x_len * sizeof(double)) == 0);
     if (!same) {
       for (size_t k = 0; k < x_len; ++k)
-        stan::math::check_finite(fn_name, "x", x[k]);
+        stanli::checks::check_finite(fn_name, "x", x[k]);
       cached_n = n;
       cached_d = d;
       cached_x.assign(x, x + x_len);
@@ -424,6 +385,100 @@ const char* gp_cov_fn_name(GpCov family) {
   }
 }
 
+MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
+                        const double* rho_ptr, int64_t rho_len,
+                        const double* x_raw, int64_t N, int64_t D) {
+  const char* fn = gp_cov_fn_name(family);
+  const Eigen::Map<const VecD> x_flat(x_raw, N * D);
+  if (per_dimension) {
+    if (family == kGpExpQuad) {
+      stanli::checks::check_positive_finite(fn, "magnitude", sigma);
+      const Eigen::Map<const VecD> l_vec(rho_ptr, rho_len);
+      stanli::checks::check_positive_finite(fn, "length scale", l_vec);
+      if (N == 0) return MatD(0, 0);
+    } else {
+      if (N == 0) return MatD(0, 0);
+      stanli::checks::check_not_nan(fn, "x", x_flat);
+      stanli::checks::check_positive_finite(fn, "magnitude", sigma);
+      const Eigen::Map<const VecD> l_vec(rho_ptr, rho_len);
+      stanli::checks::check_positive_finite(fn, "length scale", l_vec);
+    }
+    stanli::checks::check_size_match(fn, "x dimension", D,
+                                     "number of length scales", rho_len);
+  } else {
+    if (family == kGpExpQuad) {
+      stanli::checks::check_positive(fn, "magnitude", sigma);
+      stanli::checks::check_positive(fn, "length scale", rho_ptr[0]);
+      if (N == 0) return MatD(0, 0);
+      stanli::checks::check_not_nan(fn, "x", x_flat);
+    } else {
+      if (N == 0) return MatD(0, 0);
+      stanli::checks::check_not_nan(fn, "x", x_flat);
+      stanli::checks::check_positive_finite(fn, "magnitude", sigma);
+      stanli::checks::check_positive_finite(fn, "length scale", rho_ptr[0]);
+    }
+  }
+  const double sigma_sq = sigma * sigma;
+  MatD cov(N, N);
+  if (per_dimension) {
+    std::vector<double> scaled(static_cast<size_t>(N * D));
+    gp_scale_points(x_raw, N, D, rho_ptr, scaled.data());
+    const double root_3 = std::sqrt(3.0);
+    const double root_5 = std::sqrt(5.0);
+    for (int64_t j = 0; j < N; ++j) {
+      if (family != kGpMatern32) cov(j, j) = sigma_sq;
+      // Stan Math's ARD gp_matern32_cov evaluates the diagonal through
+      // distance(x_scaled[j], x_scaled[j]) (producing NaN when x/rho
+      // overflows to Inf), so include i == j for kGpMatern32.
+      const int64_t i_start = (family == kGpMatern32) ? j : j + 1;
+      for (int64_t i = i_start; i < N; ++i) {
+        const double d2 =
+            gp_sq_dist(scaled.data() + i * D, scaled.data() + j * D, D);
+        double v = sigma_sq;
+        if (family == kGpExpQuad) {
+          v = sigma_sq * std::exp(-0.5 * d2);
+        } else if (family == kGpExponential) {
+          v = sigma_sq * std::exp(-std::sqrt(d2));
+        } else if (family == kGpMatern32) {
+          const double r = root_3 * std::sqrt(d2);
+          v = sigma_sq * (1.0 + r) * std::exp(-r);
+        } else {
+          const double r = root_5 * std::sqrt(d2);
+          v = sigma_sq * (1.0 + r + (5.0 / 3.0) * d2) * std::exp(-r);
+        }
+        cov.coeffRef(j, i) = cov.coeffRef(i, j) = v;
+      }
+    }
+  } else {
+    const double l = rho_ptr[0];
+    const double neg_half_inv_l_sq = -0.5 / (l * l);
+    const double neg_inv_l = -1.0 / l;
+    const double root_3_inv_l = std::sqrt(3.0) / l;
+    const double root_5_inv_l = std::sqrt(5.0) / l;
+    const double five_thirds_inv_l_sq = (5.0 / 3.0) / (l * l);
+    for (int64_t j = 0; j < N; ++j) {
+      cov(j, j) = sigma_sq;
+      for (int64_t i = j + 1; i < N; ++i) {
+        const double d2 = gp_sq_dist(x_raw + i * D, x_raw + j * D, D);
+        double v = sigma_sq;
+        if (family == kGpExpQuad) {
+          v = sigma_sq * std::exp(d2 * neg_half_inv_l_sq);
+        } else if (family == kGpExponential) {
+          v = sigma_sq * std::exp(neg_inv_l * std::sqrt(d2));
+        } else if (family == kGpMatern32) {
+          const double r = root_3_inv_l * std::sqrt(d2);
+          v = sigma_sq * (1.0 + r) * std::exp(-r);
+        } else {
+          const double r = root_5_inv_l * std::sqrt(d2);
+          v = sigma_sq * (1.0 + r + five_thirds_inv_l_sq * d2) * std::exp(-r);
+        }
+        cov.coeffRef(j, i) = cov.coeffRef(i, j) = v;
+      }
+    }
+  }
+  return cov;
+}
+
 void gp_cov_fwd(KernelCtx& ctx) {
   const int64_t N = ctx.idata[0], D = ctx.idata[1];
   const GpCovMode mode = GpCovMode::of(ctx.variant);
@@ -439,8 +494,8 @@ void gp_cov_fwd(KernelCtx& ctx) {
        mode.family == kGpMatern32 || mode.family == kGpMatern52)) {
     const double rho = ctx.in[2].data[0];
     const char* fn = gp_cov_fn_name(mode.family);
-    stan::math::check_positive_finite(fn, "magnitude", sigma);
-    stan::math::check_positive_finite(fn, "length scale", rho);
+    stanli::checks::check_positive_finite(fn, "magnitude", sigma);
+    stanli::checks::check_positive_finite(fn, "length scale", rho);
     if (N == 0) return;
     const bool need_dist = mode.family != kGpExpQuad;
     const double sigma_sq = sigma * sigma;
@@ -531,11 +586,9 @@ void gp_cov_fwd(KernelCtx& ctx) {
       }
     }
   }
-  auto pts = gp_points(ctx);
   MatD c =
-      mode.per_dimension
-          ? gp_cov_call(mode.family, sigma, gp_length_scales(ctx.in[2]), pts)
-          : gp_cov_call(mode.family, sigma, ctx.in[2].data[0], pts);
+      gp_cov_eval_double(mode.family, mode.per_dimension, sigma, ctx.in[2].data,
+                         ctx.in[2].len, ctx.in[0].data, N, D);
   if (has_jitter) {
     for (int64_t i = 0; i < N; ++i) c(i, i) += jitter;
   }

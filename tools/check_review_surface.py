@@ -9,6 +9,7 @@ summaries highlighting touched referee and governance files.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -144,7 +145,10 @@ def load_base_manifest(root: Path, rev_range: str) -> dict | None:
 
 
 def format_diff_table(
-    data: dict, changed_files: list[str], base_data: dict | None = None
+    data: dict,
+    changed_files: list[str],
+    base_data: dict | None = None,
+    pr_url: str | None = None,
 ) -> str:
     cat_meta = {c["id"]: c for c in data["categories"]}
     cat_order = {c["id"]: i for i, c in enumerate(data["categories"])}
@@ -170,10 +174,18 @@ def format_diff_table(
     other = [e for e in touched if not cat_meta[e["category"]].get("elevated")]
     out = ["## Human Review Surface Touched", ""]
 
+    pr_base = pr_url.rstrip("/") if pr_url else None
+
+    def format_path(path: str) -> str:
+        if pr_base:
+            digest = hashlib.sha256(path.encode("utf-8")).hexdigest()
+            return f"[`{path}`]({pr_base}/files#diff-{digest})"
+        return f"`{path}`"
+
     def add_section(title: str, rows: list[tuple[str, str, str]]) -> None:
         out.extend([f"### {title}", "", "| Category | Path | What to check |", "| --- | --- | --- |"])
         for cat, path, note in rows:
-            out.append(f"| `{cat}` | `{path}` | {note} |")
+            out.append(f"| `{cat}` | {format_path(path)} | {note} |")
         out.append("")
 
     elev_rows = [("review_surface", p, "Review-surface definition or checker changed.") for p in meta_touched]
@@ -196,6 +208,8 @@ def git_changed_files(root: Path, rev_range: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--pr-url", metavar="URL",
+                        help="GitHub PR URL for clickable /files#diff-<sha256> links")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--write", action="store_true")
     mode.add_argument("--check", action="store_true")
@@ -211,10 +225,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.diff is not None:
         base_data = load_base_manifest(root, args.diff)
-        print(format_diff_table(data, git_changed_files(root, args.diff), base_data), end="")
+        print(
+            format_diff_table(
+                data, git_changed_files(root, args.diff), base_data, pr_url=args.pr_url
+            ),
+            end="",
+        )
         return 0
     if args.diff_files is not None:
-        print(format_diff_table(data, args.diff_files), end="")
+        print(format_diff_table(data, args.diff_files, pr_url=args.pr_url), end="")
         return 0
     outputs = {
         DOC_REL: render_doc(data, line_counts),

@@ -15,17 +15,11 @@
 #include "solver_common.hpp"
 
 #include <stanli/dae.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/callback_runner.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_model_runner.hpp>
-
-#include <stan/math/prim/err/check_finite.hpp>
 #include <stan/math/prim/err/check_flag_sundials.hpp>
-#include <stan/math/prim/err/check_less.hpp>
-#include <stan/math/prim/err/check_nonzero_size.hpp>
-#include <stan/math/prim/err/check_positive.hpp>
-#include <stan/math/prim/err/check_positive_finite.hpp>
-#include <stan/math/prim/err/check_sorted.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 
 #include <idas/idas.h>

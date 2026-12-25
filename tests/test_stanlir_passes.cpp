@@ -19,6 +19,7 @@
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
@@ -401,7 +402,9 @@ Prog const_fold_program() {
 void test_pow_one_forwards_active() {
   const Prog before = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    const ValueId p1 =
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {th, b.constant(1.0)},
+                Type::scalar(), 0, kPowZeroBaseScalar, 0);
     b.target_add(b.binary(BinaryOp::Add, p1, b.unary(UnaryOp::Square, th)));
   });
   Prog p = before;
@@ -410,6 +413,22 @@ void test_pow_one_forwards_active() {
   expect_count("pow(th, 1) forwarded", count(p, OpKind::Binary, BinaryOp::Pow),
                0);
   check_parity("pow(th, 1)", before, p, {{0.7}, {-2.0}, {kNaN}});
+
+  // Under kPowZeroBaseGuarded (var exponent), pow(th, 1) has partial 0 at
+  // th = 0 in Stan Math, so it must not be forwarded to th.
+  const Prog guarded = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId p1 =
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {th, b.constant(1.0)},
+                Type::scalar(), 0, kPowZeroBaseGuarded, 0);
+    b.target_add(p1);
+  });
+  Prog gp = guarded;
+  pass_const_fold_and_licm(gp.m, gp.fn, PassOptions{});
+  pass_dce_and_cleanup(gp.m, gp.fn);
+  expect_count("pow(th, 1) guarded not forwarded",
+               count(gp, OpKind::Binary, BinaryOp::Pow), 1);
+  check_parity("pow(th, 1) guarded at 0", guarded, gp, {{0.0}, {0.7}});
 }
 
 // pow(th, 1) at the points that check_parity leaves out (+-0 and +-inf),
@@ -419,12 +438,16 @@ void test_pow_one_forwards_active() {
 void test_pow_one_signed_zero_and_inf_oracle() {
   const Prog before = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    const ValueId p1 =
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {th, b.constant(1.0)},
+                Type::scalar(), 0, kPowZeroBaseScalar, 0);
     b.target_add(p1);
   });
   const Prog inv_before = build([](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const ValueId p1 = b.binary(BinaryOp::Pow, th, b.constant(1.0));
+    const ValueId p1 =
+        b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Pow, {th, b.constant(1.0)},
+                Type::scalar(), 0, kPowZeroBaseScalar, 0);
     b.target_add(b.binary(BinaryOp::Div, b.constant(1.0), p1));
   });
   Prog p = before, inv = inv_before;
@@ -2015,6 +2038,24 @@ void test_gather_kernels() {
     expect_count(tag + " Gathers left", count(p, OpKind::Gather), bad ? 6 : 5);
     check_parity(tag, before, p, pts, 1e-14);
     check_parity(tag + " native", before, p, pts, 1e-14, true);
+  }
+  // Full-length identity static Gather forwards directly to its source.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId th = b.param(Type::vec(20));
+      std::vector<int32_t> id(20);
+      for (int k = 0; k < 20; ++k) id[(size_t)k] = k;
+      const ValueId g = b.gather(th, b.constant_ivec(id));
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Sin, g)));
+    });
+    Prog p = before;
+    const int made = pass_gather_kernels(p.m, p.fn);
+    expect_count("identity gather made", made, 0);
+    expect_count("identity gather removed", count(p, OpKind::Gather), 0);
+    std::vector<double> t(20);
+    for (int k = 0; k < 20; ++k) t[(size_t)k] = 0.25 * (k - 10);
+    check_parity("identity gather", before, p, {t}, 1e-14);
+    check_parity("identity gather native", before, p, {t}, 1e-14, true);
   }
 }
 
@@ -19631,6 +19672,131 @@ void test_wave4b_linalg_rewrites() {
   }
 }
 
+// Loop-form `for (i in 1:48) p[i] = inv_logit(a[tank[i]]); S ~ binomial(N, p);`
+// (what stanc3 emits when vectorize_loops is off) must still rewrite to
+// OP_BINOMIAL_LOGIT_LPMF and drop the identity Gather under run_model_pipeline.
+void test_binomial_inv_logit_post_vectorize() {
+  constexpr int kN = 48;
+  std::vector<int32_t> y_vals(kN), N_vals(kN, 10), tank(kN);
+  for (int i = 0; i < kN; ++i) {
+    y_vals[(size_t)i] = (i * 3) % 11;
+    tank[(size_t)i] = i;
+  }
+  auto build_loop = [&](bool run_pipe) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    ValueId a = b.param(Type::vec(kN), 0);
+    ValueId tv = b.constant_ivec(tank);
+    ValueId p0 = b.constant_vec(std::vector<double>(kN, 0.0));
+    ValueId pv =
+        b.for_loop(i32(b, 0), i32(b, kN - 1), {p0},
+                   [&](ValueId iv, const std::vector<ValueId>& c) {
+                     ValueId idx = b.emit1(OpKind::Extract, 0, {tv, iv},
+                                           Type::scalar(Elem::I32), 0, 0, 0);
+                     ValueId ai = b.emit1(OpKind::Extract, 0, {a, idx},
+                                          Type::scalar(), 0, 0, kMayThrow);
+                     ValueId pr = b.unary(UnaryOp::InvLogit, ai);
+                     ValueId nxt = b.emit1(OpKind::Insert, 0, {c[0], iv, pr},
+                                           Type::vec(kN), 0, 0, kMayThrow);
+                     return std::vector<ValueId>{nxt};
+                   })[0];
+    std::vector<int32_t> idata;
+    append_int_group(idata, y_vals.data(), (int64_t)y_vals.size());
+    append_int_group(idata, N_vals.data(), (int64_t)N_vals.size());
+    idata.push_back(0);
+    KernelSite bin_ks;
+    expect_true("post_vec bind OP_BINOMIAL_LPMF",
+                bind_kernel_site(OP_BINOMIAL_LPMF, 1u, {kN}, 1, idata, nullptr,
+                                 &bin_ks));
+    const uint32_t bin_idx = static_cast<uint32_t>(p.m.sites.size());
+    p.m.sites.push_back(std::move(bin_ks));
+    ValueId lp = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                         {pv}, Type::scalar(), bin_idx, 0, kMayThrow);
+    b.target_add(lp);
+    if (run_pipe) {
+      ModelPasses mp;
+      mp.vectorize_for_interp = true;
+      run_model_pipeline(p.m, p.fn, mp, /*forward_only=*/false,
+                         /*outline_parfor=*/false);
+    }
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                          "post_vec binomial_inv_logit");
+    return p;
+  };
+  const Prog p0 = build_loop(false);
+  const Prog p1 = build_loop(true);
+  bool has_logit = false;
+  for (const KernelSite& s : p1.m.sites)
+    if (s.opcode == OP_BINOMIAL_LOGIT_LPMF) has_logit = true;
+  expect_true("post_vec binomial rewritten to logit", has_logit);
+  expect_count("post_vec identity gather removed", count(p1, OpKind::Gather),
+               0);
+  std::vector<double> a_vals(kN);
+  for (int i = 0; i < kN; ++i) a_vals[(size_t)i] = -2.0 + 0.08 * i;
+  check_parity("post_vec binomial_inv_logit", p0, p1, {a_vals}, 1e-12,
+               /*native=*/true);
+
+  // Idempotence: an already-vectorized binomial_lpmf(y, N, inv_logit(eta))
+  // rewritten by run_stanlir_passes must not be wrapped a second time by
+  // either a repeat rewrite_binomial_inv_logit call or run_model_pipeline.
+  {
+    auto build_vec = [&]() {
+      Prog p;
+      Builder b(p.m);
+      p.fn = b.begin_function(FunctionRole::LogProb);
+      ValueId eta = b.param(Type::vec(kN), 0);
+      ValueId prob = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {eta},
+                             Type::vec(kN));
+      std::vector<int32_t> idata;
+      append_int_group(idata, y_vals.data(), (int64_t)y_vals.size());
+      append_int_group(idata, N_vals.data(), (int64_t)N_vals.size());
+      idata.push_back(0);
+      KernelSite bin_ks;
+      expect_true("idempotent bind OP_BINOMIAL_LPMF",
+                  bind_kernel_site(OP_BINOMIAL_LPMF, 1u, {kN}, 1, idata,
+                                   nullptr, &bin_ks));
+      const uint32_t bin_idx = static_cast<uint32_t>(p.m.sites.size());
+      p.m.sites.push_back(std::move(bin_ks));
+      ValueId lp = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                           {prob}, Type::scalar(), bin_idx, 0, kMayThrow);
+      b.target_add(lp);
+      return p;
+    };
+    Prog p_direct = build_vec();
+    PassOptions opt;
+    run_stanlir_passes(p_direct.m, p_direct.fn, opt);
+    expect_count("idempotent first rewrite logit count",
+                 count_kernel(p_direct, OP_BINOMIAL_LOGIT_LPMF, nullptr), 1);
+    expect_count("idempotent first rewrite If count",
+                 count(p_direct, OpKind::If), 1);
+    expect_count(
+        "idempotent second rewrite is noop",
+        pass_detail::rewrite_binomial_inv_logit(p_direct.m, p_direct.fn), 0);
+    expect_count("idempotent logit count unchanged",
+                 count_kernel(p_direct, OP_BINOMIAL_LOGIT_LPMF, nullptr), 1);
+    expect_count("idempotent If count unchanged", count(p_direct, OpKind::If),
+                 1);
+
+    Prog p_pipe = build_vec();
+    int post_vec_rewrites = 0;
+    ModelPasses mp;
+    mp.vectorize_for_interp = true;
+    mp.after_stage = [&](const char* name, const Module&, uint32_t) {
+      if (std::strcmp(name, "rewrite_binomial_inv_logit") == 0)
+        ++post_vec_rewrites;
+    };
+    run_model_pipeline(p_pipe.m, p_pipe.fn, mp, /*forward_only=*/false,
+                       /*outline_parfor=*/false);
+    expect_count("idempotent pipeline post-vec rewrite skipped",
+                 post_vec_rewrites, 0);
+    assert_function_valid(p_pipe.m, FuncId{p_pipe.fn}, IrStage::High,
+                          "idempotent binomial_inv_logit pipeline");
+    check_parity("idempotent binomial_inv_logit", p_direct, p_pipe, {a_vals},
+                 1e-12, /*native=*/true);
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"const_fold_scalar_and_vector", test_const_fold_scalar_and_vector},
@@ -19767,6 +19933,8 @@ int main() {
       {"adj_read_alias_snapshot", test_adj_read_alias_snapshot},
       {"adj_zero_range_jit_parity", test_adj_zero_range_jit_parity},
       {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
+      {"binomial_inv_logit_post_vectorize",
+       test_binomial_inv_logit_post_vectorize},
 #ifdef STANLI_EMBED_STANC
       {"sink_target_add_twosum_keeps_nonfinite_class",
        test_sink_target_add_twosum_keeps_nonfinite_class},

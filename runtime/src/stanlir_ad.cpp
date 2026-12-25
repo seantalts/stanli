@@ -3381,7 +3381,7 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
   b_.set_region(dst);
   for (size_t k = 0; k < cs.size(); ++k) {
     const ValueId a = rl.acc[k];
-    if (cs[k].kind != ReduceCarry::kMap) {
+    if (cs[k].kind != ReduceCarry::kMap || m_.type(a).size() == 0) {
       b_.emit(OpKind::AdjZero, 0, {a}, {}, 0, 0, kEffect);
       continue;
     }
@@ -4534,6 +4534,13 @@ void ReverseAd::gen_for(OpId oi, ValueMap& map) {
   for (int k = 0; k < n; ++k) {
     const ValueId a = args[(size_t)k], o = m_.out(op, k);
     if (!active(m_, a)) continue;
+    if (m_.type(a).size() == 0) {
+      // AdjAccum::Assign requires positive length; mark cell initialized with
+      // AdjZero instead of copying zero elements.
+      b_.emit(OpKind::AdjZero, 0, {a}, {}, 0, 0, kEffect);
+      if (active(m_, o) && !same_cell(a, o)) release(o);
+      continue;
+    }
     if (active(m_, o)) {
       if (!same_cell(a, o)) {
         accum(AdjMode::Assign, {a, adj_read(o)});
@@ -5186,7 +5193,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
   };
   std::vector<CellState> state(nc, kRegionOwned);
   for (uint32_t c = 0; c < nc; ++c) {
-    if (fn.adj_cell_offset[c] < old_entry) {
+    if (fn.adj_cell_offset[c] + cell_len[c] <= old_entry) {
       state[c] = (cell_len[c] > 0) ? kUntouched : kNeedsZero;
     }
   }

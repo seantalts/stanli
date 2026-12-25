@@ -4,9 +4,8 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/jit_blas.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/stanlir_matprop.hpp>
-#include <stan/math/prim/err/check_multiplicable.hpp>
-#include <stan/math/prim/err/check_symmetric.hpp>
 #include <stan/math/prim/fun/quad_form.hpp>
 #include <stan/math/prim/fun/quad_form_sym.hpp>
 
@@ -27,10 +26,10 @@ void qf_fwd_impl(KernelCtx& ctx, bool sym) {
   if (vec) {
     const CMapV b(ctx.in[1].data, n);
     if (sym) {
-      stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
-      stan::math::check_symmetric("quad_form_sym", "A", a);
+      stanli::checks::check_multiplicable("quad_form_sym", "A", a, "B", b);
+      stanli::checks::check_symmetric("quad_form_sym", "A", a);
     } else {
-      stan::math::check_multiplicable("quad_form", "A", a, "B", b);
+      stanli::checks::check_multiplicable("quad_form", "A", a, "B", b);
     }
     if (n == 0) {
       ctx.out.data[0] = 0.0;
@@ -74,10 +73,10 @@ void qf_fwd_impl(KernelCtx& ctx, bool sym) {
   }
   const CMapM b(ctx.in[1].data, n, m);
   if (sym) {
-    stan::math::check_multiplicable("quad_form_sym", "A", a, "B", b);
-    stan::math::check_symmetric("quad_form_sym", "A", a);
+    stanli::checks::check_multiplicable("quad_form_sym", "A", a, "B", b);
+    stanli::checks::check_symmetric("quad_form_sym", "A", a);
   } else {
-    stan::math::check_multiplicable("quad_form", "A", a, "B", b);
+    stanli::checks::check_multiplicable("quad_form", "A", a, "B", b);
   }
   if (m == 0) return;
   if (n == 0) {

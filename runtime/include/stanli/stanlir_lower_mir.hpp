@@ -296,6 +296,9 @@ struct ModelPasses {
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).
   std::function<void(const char*, const Module&, uint32_t)> after_stage;
+  // Optional test/fuzzing hook: called on the lowered High-IR module before
+  // optimization passes run (ignored for write_array).
+  std::function<void(Module&, uint32_t)> pre_opt_hook;
 };
 
 // A whole model block as one program: log_prob (parameter reads with their

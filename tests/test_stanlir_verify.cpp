@@ -3301,6 +3301,37 @@ void test_storage_layout_and_copy_alias_checks() {
   }
 }
 
+void test_zero_length_for_carry_and_entry_cell() {
+  // Zero-length vector carried through a 0-trip loop without pre-AD passes
+  // (as in rbioacc_odetk with optimize_ir=false) must emit AdjZero rather than
+  // an illegal 0-length AdjAccum::Assign, and pass_optimize_adj_zeroing must
+  // keep zero-length entry cells at offset == old_entry initialized.
+  for (bool joint : {true, false}) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    ValueId p = b.param(Type::scalar());
+    ValueId z = b.param(Type::vec(0));
+    b.target_add(b.unary(UnaryOp::Square, p));
+    auto outs = b.for_loop(b.constant_i32(0), b.constant_i32(-1), {z},
+                           [&](ValueId i, const std::vector<ValueId>& carries) {
+                             ValueId elem = b.extract(z, {i});
+                             ValueId next = b.insert(carries[0], {i}, elem);
+                             return std::vector<ValueId>{next};
+                           });
+    b.target_add(b.reduce(ReduceOp::Sum, outs[0]));
+    expect_valid(m, IrStage::High,
+                 joint ? "zero_len_carry: initial IR valid (joint)"
+                       : "zero_len_carry: initial IR valid (split)");
+    AdOptions ad_opt;
+    ad_opt.joint = joint;
+    (void)build_reverse_ad(m, fn, ad_opt);
+    expect_valid(m, IrStage::PostAD,
+                 joint ? "zero_len_carry: PostAD valid (joint)"
+                       : "zero_len_carry: PostAD valid (split)");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -3328,6 +3359,7 @@ int main() {
   test_call_kernel_and_adj_mode_checks();
   test_tape_pairing_checks();
   test_storage_layout_and_copy_alias_checks();
+  test_zero_length_for_carry_and_entry_cell();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;

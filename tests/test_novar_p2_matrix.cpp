@@ -923,12 +923,19 @@ void von_mises_cases() {
     c.out_adj = 1.0;
     c.init = 0.0;
     const Result r = run_kernel(c);
+    // Forward CDF sits ~1..31 * 2^-55 above zero depending on platform libm
+    // sin/cos rounding, so check the libm-invariant product adj0 * exp(out)
+    // (= dC/dx ~ 1.45e-12) alongside finiteness and positivity.
+    const double d_cdf = (r.out.empty() || r.adj[0].empty())
+                             ? 0.0
+                             : r.adj[0][0] * std::exp(r.out[0]);
     if (r.threw || !std::isfinite(r.out[0]) || !std::isfinite(r.adj[0][0]) ||
-        std::abs(r.adj[0][0] - 52256.0) > 1000.0) {
+        !(r.adj[0][0] > 0.0) || std::abs(d_cdf - 1.45e-12) > 5e-14) {
       ++failures;
-      std::printf("FAIL von_mises deep-tail lcdf out=%.17g adj0=%.17g\n",
-                  r.out.empty() ? 0.0 : r.out[0],
-                  r.adj[0].empty() ? 0.0 : r.adj[0][0]);
+      std::printf(
+          "FAIL von_mises deep-tail lcdf out=%.17g adj0=%.17g d_cdf=%.17g\n",
+          r.out.empty() ? 0.0 : r.out[0], r.adj[0].empty() ? 0.0 : r.adj[0][0],
+          d_cdf);
     }
   }
 }

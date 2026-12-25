@@ -8,6 +8,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
+#include <stanli/stanlir_cost_model.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -221,11 +222,11 @@ const CachedBlockPlan& find_or_plan_block_loop(const Module& m,
 
 // Minimum trip count for SIMD block execution with constant bounds: loops
 // of 8 or fewer trips run as copies of the body instead.
-constexpr int64_t kMinBlockTrips = 9;
+constexpr int64_t kMinBlockTrips = default_cost_model().min_block_trips;
 
 // Minimum trip count for running a loop as tiles at all (a partial block
 // has the scalar loop's semantics, so this is only a cost threshold).
-constexpr int64_t kMinTileTrips = 4;
+constexpr int64_t kMinTileTrips = default_cost_model().min_tile_trips;
 
 // The Const and Arg ops whose outputs a runner may fill once (see
 // InterpRunner::Prefill in stanlir_interp.cpp): 1 for a Const and 2 for an

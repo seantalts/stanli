@@ -3,6 +3,7 @@
 // accumulation shapes (see constrain.cpp for why: packet math vs libm).
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/jit_blas.hpp>
 #include <stanli/jit_tier1.hpp>
@@ -12,18 +13,11 @@
 #include <stanli/optable.hpp>
 #include <stanli/packet_unary.hpp>
 #include <stanli/pairwise_sum.hpp>
-
-#include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/inv_logit.hpp>
-#include <stan/math/prim/fun/log1m.hpp>
-#include <stan/math/prim/fun/logit.hpp>
-#include <stan/math/prim/fun/rank.hpp>
-#include <stan/math/prim/fun/sort_asc.hpp>
-#include <stan/math/prim/fun/sort_desc.hpp>
-#include <stan/math/prim/fun/sort_indices.hpp>
+#include <Eigen/Dense>
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -627,7 +621,7 @@ template <bool Ascending>
 void sort_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.in[0].len;
   const double* x = ctx.in[0].data;
-  stan::math::check_not_nan(
+  stanli::checks::check_not_nan(
       "sort_asc", "container argument",
       Eigen::Map<const Eigen::Matrix<double, -1, 1>>(x, n));
   double* order = ctx.scratch;
@@ -673,16 +667,35 @@ std::vector<int> evaluate_ordering(BuiltinOrdering kind,
       std::vector<int> integers(values.size());
       for (size_t k = 0; k < values.size(); ++k)
         integers[k] = static_cast<int>(std::llround(values[k]));
-      return kind == BuiltinOrdering::SortAsc
-                 ? stan::math::sort_asc(std::move(integers))
-                 : stan::math::sort_desc(std::move(integers));
+      stanli::checks::check_not_nan("sort_asc", "container argument", integers);
+      if (kind == BuiltinOrdering::SortAsc)
+        std::sort(integers.begin(), integers.end());
+      else
+        std::sort(integers.begin(), integers.end(), std::greater<int>());
+      return integers;
     }
     case BuiltinOrdering::IndicesAsc:
-      return stan::math::sort_indices<true>(values);
-    case BuiltinOrdering::IndicesDesc:
-      return stan::math::sort_indices<false>(values);
-    case BuiltinOrdering::Rank:
-      return {stan::math::rank(values, position)};
+    case BuiltinOrdering::IndicesDesc: {
+      std::vector<int> idxs(values.size());
+      for (size_t i = 0; i < values.size(); ++i)
+        idxs[i] = static_cast<int>(i + 1);
+      const bool ascending = kind == BuiltinOrdering::IndicesAsc;
+      std::sort(idxs.begin(), idxs.end(), [&values, ascending](int i, int j) {
+        return ascending ? values[static_cast<size_t>(i - 1)] <
+                               values[static_cast<size_t>(j - 1)]
+                         : values[static_cast<size_t>(i - 1)] >
+                               values[static_cast<size_t>(j - 1)];
+      });
+      return idxs;
+    }
+    case BuiltinOrdering::Rank: {
+      stanli::checks::check_range("rank", "v", values.size(), position);
+      const double target = values[static_cast<size_t>(position - 1)];
+      int count = 0;
+      for (double v : values)
+        if (v < target) ++count;
+      return {count};
+    }
     case BuiltinOrdering::None:
       break;
   }
@@ -753,8 +766,15 @@ void logv_bwd(KernelCtx& ctx) {
 void invlogit_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   if (n == 1 || (ctx.variant & kUnaryScalarExact)) {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.out.data[i] = stan::math::inv_logit(ctx.in[0].data[i]);
+    for (int64_t i = 0; i < n; ++i) {
+      const double x = ctx.in[0].data[i];
+      if (x < 0.0) {
+        const double ex = std::exp(x);
+        ctx.out.data[i] = ex / (1.0 + ex);
+      } else {
+        ctx.out.data[i] = 1.0 / (1.0 + std::exp(-x));
+      }
+    }
   } else {
     const double* x = ctx.in[0].data;
     for (int64_t i = 0; i < n; ++i) {
@@ -841,11 +861,19 @@ void squarev_bwd(KernelCtx& ctx) {
     dx_a(ctx, 0) += dout_a(ctx) * 2.0 * in_a(ctx, 0);
   }
 }
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE void throw_log1m_domain_error(
+    double x) {
+  stanli::checks::throw_domain_error(
+      "log1m", "x", x, "is ", ", but must be less than or equal to 1.000000");
+}
 void log1mv_fwd(KernelCtx& ctx) {
-  if (ctx.out.len == 1) {
-    ctx.out.data[0] = stan::math::log1m(ctx.in[0].data[0]);
-  } else {
-    out_a(ctx) = stan::math::log1m(in_a(ctx, 0).matrix().eval().array());
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  const int64_t n = ctx.out.len;
+  for (int64_t i = 0; i < n; ++i) {
+    const double xi = in[i];
+    if (STANLI_CHECKS_UNLIKELY(xi > 1.0)) throw_log1m_domain_error(xi);
+    out[i] = std::log1p(-xi);
   }
 }
 void log1mv_bwd(KernelCtx& ctx) {
@@ -858,8 +886,10 @@ void log1mv_bwd(KernelCtx& ctx) {
 
 // logit(x) = log(x/(1-x)); rev scalar: adj / (x*(1-x)) per element.
 void logitv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] = stan::math::logit(ctx.in[0].data[i]);
+  for (int64_t i = 0; i < ctx.out.len; ++i) {
+    const double u = ctx.in[0].data[i];
+    ctx.out.data[i] = std::log(u / (1.0 - u));
+  }
 }
 void logitv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
@@ -876,7 +906,7 @@ void logitv_bwd(KernelCtx& ctx) {
 // mean = sum / n, the sum grouped like OP_SUM_VEC's (the variant).
 void mean_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.in[0].len;
-  stan::math::check_nonzero_size("mean", "m", in_a(ctx, 0));
+  stanli::checks::check_nonzero_size("mean", "m", in_a(ctx, 0));
   ctx.out.data[0] = sum_grouped(ctx.in[0].data, n, (SumGrouping)ctx.variant) /
                     static_cast<double>(n);
 }
@@ -892,11 +922,11 @@ void mean_bwd(KernelCtx& ctx) {
 template <bool StdDev>
 void dispersion_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.in[0].len;
-  stan::math::check_nonzero_size(StdDev ? "sd" : "variance",
-                                 StdDev                              ? "x"
-                                 : ctx.variant & kVarianceOfVarArray ? "v"
-                                                                     : "m",
-                                 in_a(ctx, 0));
+  stanli::checks::check_nonzero_size(StdDev ? "sd" : "variance",
+                                     StdDev                              ? "x"
+                                     : ctx.variant & kVarianceOfVarArray ? "v"
+                                                                         : "m",
+                                     in_a(ctx, 0));
   if (n == 1) {
     ctx.out.data[0] = 0.0;
     ctx.scratch[0] = 0.0;

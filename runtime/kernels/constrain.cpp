@@ -9,6 +9,7 @@
 //
 // out = constrained values, out2 = summed log-jacobian term.
 #include <stanli/bound_transform.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/optable.hpp>
@@ -17,7 +18,6 @@
 #include <stanli/unconstrain.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/constraint/corr_constrain.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/atanh.hpp>
 #include <stan/math/prim/fun/constants.hpp>
@@ -133,8 +133,8 @@ int64_t structured_output_width(const KernelCtx& ctx) {
 void cholesky_corr_rev_values(const Eigen::Map<const Eigen::VectorXd>& y, int K,
                               double& lp, double* retained, bool& eligible,
                               double* out, ScratchArena* arena) {
-  stan::math::check_size_match("cholesky_corr_constrain", "y.size()", y.size(),
-                               "k_choose_2", (K * (K - 1)) / 2);
+  stanli::checks::check_size_match("cholesky_corr_constrain", "y.size()",
+                                   y.size(), "k_choose_2", (K * (K - 1)) / 2);
   ScratchMark scratch(arena);
   double* z = scratch.arena()->alloc<double>(static_cast<size_t>(y.size()));
   double* prefixes = retained + y.size();
@@ -178,8 +178,8 @@ void cholesky_corr_rev_values(const Eigen::Map<const Eigen::VectorXd>& y, int K,
 void cov_matrix_rev_values(const Eigen::Map<const Eigen::VectorXd>& y,
                            Eigen::Index K, double& lp, double* out,
                            ScratchArena* arena) {
-  stan::math::check_size_match("cov_matrix_constrain", "x.size()", y.size(),
-                               "K + (K choose 2)", (K * (K + 1)) / 2);
+  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", y.size(),
+                                   "K + (K choose 2)", (K * (K + 1)) / 2);
   ScratchMark scratch(arena);
   double* l_buf =
       scratch.arena()->alloc_zero<double>(static_cast<size_t>(K * K));
@@ -740,9 +740,9 @@ void check_lub_free_fwd(KernelCtx& ctx) {
   const Desc& lb = ctx.in[1];
   const Desc& ub = ctx.in[2];
   for (int64_t i = 0; i < y.len; ++i)
-    stan::math::check_bounded("lub_free", "Bounded variable", y.data[i],
-                              lb.data[lb.len == 1 ? 0 : i],
-                              ub.data[ub.len == 1 ? 0 : i]);
+    stanli::checks::check_bounded("lub_free", "Bounded variable", y.data[i],
+                                  lb.data[lb.len == 1 ? 0 : i],
+                                  ub.data[ub.len == 1 ? 0 : i]);
   ctx.out.data[0] = 0.0;
 }
 

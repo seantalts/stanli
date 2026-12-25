@@ -4,11 +4,13 @@
 #include "expect.hpp"
 
 #include "oplist.hpp"
+
+#include <stan/math.hpp>
+
 #include <stanli/optable.hpp>
 #include <stanli/bound_transform.hpp>
 #include <stanli/pairwise_sum.hpp>
 
-#include <stan/math.hpp>
 #include <cfloat>
 #include <cstdio>
 #include <cstring>

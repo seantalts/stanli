@@ -16,6 +16,7 @@
 // because that is the only time the values exist. CmdStan formats a
 // vector as `[1,2,3]` and a scalar bare, and so does this.
 #include <stanli/stanlir_model_runner.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/density_registry.hpp>
 #include <stanli/message.hpp>
 #include <stanli/message_sink.hpp>
@@ -23,21 +24,9 @@
 #include <stanli/rejection.hpp>
 #include <stanli/kernel_call.hpp>
 #include <stanli/structured_check.hpp>
-
-#include <stan/math/prim/err/check_cholesky_factor.hpp>
-#include <stan/math/prim/err/check_cholesky_factor_corr.hpp>
-#include <stan/math/prim/err/check_corr_matrix.hpp>
-#include <stan/math/prim/err/check_cov_matrix.hpp>
-#include <stan/math/prim/err/check_greater_or_equal.hpp>
-#include <stan/math/prim/err/check_less_or_equal.hpp>
-#include <stan/math/prim/err/check_ordered.hpp>
-#include <stan/math/prim/err/check_positive_ordered.hpp>
-#include <stan/math/prim/err/check_simplex.hpp>
-#include <stan/math/prim/err/check_sum_to_zero.hpp>
-#include <stan/math/prim/err/check_unit_vector.hpp>
-#include <stan/math/prim/prob/categorical_logit_lpmf.hpp>
-#include <stan/math/prim/prob/categorical_lpmf.hpp>
-#include <stan/math/prim/fun/log_sum_exp.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 #include <cmath>
 #include <limits>
@@ -90,40 +79,41 @@ void check_leaf(const double* values, int64_t rows, int64_t cols,
   constexpr const char* function = "";
   switch (spec.kind) {
     case mir::Transform::Simplex:
-      stan::math::check_simplex(function, name.c_str(), vector);
+      stanli::checks::check_simplex(function, name.c_str(), vector);
       return;
     case mir::Transform::Ordered:
-      stan::math::check_ordered(function, name.c_str(), vector);
+      stanli::checks::check_ordered(function, name.c_str(), vector);
       return;
     case mir::Transform::PositiveOrdered:
-      stan::math::check_positive_ordered(function, name.c_str(), vector);
+      stanli::checks::check_positive_ordered(function, name.c_str(), vector);
       return;
     case mir::Transform::UnitVector:
-      stan::math::check_unit_vector(function, name.c_str(), vector);
+      stanli::checks::check_unit_vector(function, name.c_str(), vector);
       return;
     case mir::Transform::SumToZero:
       if (spec.leaf == StructuredLeaf::Matrix)
-        stan::math::check_sum_to_zero(function, name.c_str(), matrix);
+        stanli::checks::check_sum_to_zero(function, name.c_str(), matrix);
       else
-        stan::math::check_sum_to_zero(function, name.c_str(), vector);
+        stanli::checks::check_sum_to_zero(function, name.c_str(), vector);
       return;
     case mir::Transform::CholeskyCorr:
-      stan::math::check_cholesky_factor_corr(function, name.c_str(), matrix);
+      stanli::checks::check_cholesky_factor_corr(function, name.c_str(),
+                                                 matrix);
       return;
     case mir::Transform::Correlation:
-      stan::math::check_corr_matrix(function, name.c_str(), matrix);
+      stanli::checks::check_corr_matrix(function, name.c_str(), matrix);
       return;
     case mir::Transform::Covariance:
-      stan::math::check_cov_matrix(function, name.c_str(), matrix);
+      stanli::checks::check_cov_matrix(function, name.c_str(), matrix);
       return;
     case mir::Transform::CholeskyCov:
-      stan::math::check_cholesky_factor(function, name.c_str(), matrix);
+      stanli::checks::check_cholesky_factor(function, name.c_str(), matrix);
       return;
     case mir::Transform::StochasticColumn:
-      stan::math::check_stochastic_column(function, name.c_str(), matrix);
+      stanli::checks::check_stochastic_column(function, name.c_str(), matrix);
       return;
     case mir::Transform::StochasticRow:
-      stan::math::check_stochastic_row(function, name.c_str(), matrix);
+      stanli::checks::check_stochastic_row(function, name.c_str(), matrix);
       return;
     default:
       throw std::logic_error("unsupported structured-check kind");
@@ -131,7 +121,7 @@ void check_leaf(const double* values, int64_t rows, int64_t cols,
 }
 
 bool pos_definite_valid_fast(const double* one, int64_t rows) {
-  const double tol = stan::math::CONSTRAINT_TOLERANCE;
+  const double tol = stanli::checks::kConstraintTolerance;
   for (int64_t m = 0; m < rows; ++m) {
     if (std::isnan(one[m + m * rows])) return false;
     for (int64_t n = m + 1; n < rows; ++n) {
@@ -168,7 +158,7 @@ bool pos_definite_valid_fast(const double* one, int64_t rows) {
 
 bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
                      const StructuredCheckSpec& spec) {
-  const double tol = stan::math::CONSTRAINT_TOLERANCE;
+  const double tol = stanli::checks::kConstraintTolerance;
   switch (spec.kind) {
     case mir::Transform::Simplex: {
       if (rows <= 0) return false;
@@ -385,9 +375,9 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
                          const auto& b) {
     without_check_prefix([&] {
       if (lower)
-        stan::math::check_greater_or_equal("", element_name.c_str(), y, b);
+        stanli::checks::check_greater_or_equal("", element_name.c_str(), y, b);
       else
-        stan::math::check_less_or_equal("", element_name.c_str(), y, b);
+        stanli::checks::check_less_or_equal("", element_name.c_str(), y, b);
     });
   };
   if (geometry.dims.empty() || geometry.leaf_rank == 0) {
@@ -502,14 +492,28 @@ int categorical_outcome(double value) {
 }
 
 // The value of one outcome on doubles, with Stan Math's checks.
+inline double log_sum_exp_vec(const Eigen::Map<const Eigen::VectorXd>& x) {
+  if (x.size() == 0) return -std::numeric_limits<double>::infinity();
+  const double max_val = x.maxCoeff();
+  if (!std::isfinite(max_val)) return max_val;
+  return max_val + std::log((x.array() - max_val).exp().sum());
+}
+
 double categorical_eval(uint8_t variant, int outcome,
                         const Eigen::Map<const Eigen::VectorXd>& arg) {
   const bool propto = (variant & kCategoricalPropto) != 0;
-  if (variant & kCategoricalLogit)
-    return propto ? stan::math::categorical_logit_lpmf<true>(outcome, arg)
-                  : stan::math::categorical_logit_lpmf<false>(outcome, arg);
-  return propto ? stan::math::categorical_lpmf<true>(outcome, arg)
-                : stan::math::categorical_lpmf<false>(outcome, arg);
+  if (variant & kCategoricalLogit) {
+    static constexpr const char* function = "categorical_logit_lpmf";
+    stanli::checks::check_bounded(
+        function, "categorical outcome out of support", outcome, 1, arg.size());
+    stanli::checks::check_finite(function, "log odds parameter", arg);
+    return propto ? 0.0 : arg.coeff(outcome - 1) - log_sum_exp_vec(arg);
+  }
+  static constexpr const char* function = "categorical_lpmf";
+  stanli::checks::check_bounded(function, "Number of categories", outcome, 1,
+                                arg.size());
+  stanli::checks::check_simplex(function, "Probabilities parameter", arg);
+  return propto ? 0.0 : std::log(arg.coeff(outcome - 1));
 }
 
 // OP_CATEGORICAL takes one outcome. The probability form is just
@@ -552,13 +556,18 @@ double categorical_row_value(const KernelCtx& ctx, int64_t r, int outcome,
   // including in forward_value_only() so initialization rejects zero-prob
   // points.
   if (ctx.variant & kCategoricalArgAutodiff) {
-    if (!(ctx.variant & kCategoricalLogit))
-      return stan::math::categorical_lpmf<false>(outcome, arg);
+    if (!(ctx.variant & kCategoricalLogit)) {
+      static constexpr const char* function = "categorical_lpmf";
+      stanli::checks::check_bounded(function, "Number of categories", outcome,
+                                    1, arg.size());
+      stanli::checks::check_simplex(function, "Probabilities parameter", arg);
+      return std::log(arg.coeff(outcome - 1));
+    }
     static constexpr const char* function = "categorical_logit_lpmf";
-    stan::math::check_bounded(function, "categorical outcome out of support",
-                              outcome, 1, arg.size());
-    stan::math::check_finite(function, "log odds parameter", arg);
-    const double normalizer = stan::math::log_sum_exp(arg);
+    stanli::checks::check_bounded(
+        function, "categorical outcome out of support", outcome, 1, arg.size());
+    stanli::checks::check_finite(function, "log odds parameter", arg);
+    const double normalizer = log_sum_exp_vec(arg);
     if (!values_only(ctx)) ctx.scratch[r] = normalizer;
     return arg.coeff(outcome - 1) - normalizer;
   }

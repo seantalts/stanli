@@ -880,6 +880,13 @@ constexpr int64_t outcome_idata_header(uint16_t opcode) {
              : 0;
 }
 
+// Whether an integer-outcome density carries per-call integer group counts
+// (e.g. binomial trials) rather than a single outcome scalar.
+constexpr bool is_grouped_int_density(uint16_t opcode) {
+  return opcode == OP_BINOMIAL_LPMF || opcode == OP_BINOMIAL_LOGIT_LPMF ||
+         opcode == OP_BETA_BINOMIAL_LPMF;
+}
+
 constexpr uint8_t op_traits(uint16_t opcode) {
   switch (opcode) {
     // Every real-argument lpdf in the scalar list has the same summed and

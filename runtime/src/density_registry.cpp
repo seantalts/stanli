@@ -1,23 +1,194 @@
+#include <stanli/block_math_special.hpp>
 #include <stanli/density_registry.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/function_registry.hpp>
 
-#include <stan/math/prim/prob/discrete_range_cdf.hpp>
-#include <stan/math/prim/prob/discrete_range_lccdf.hpp>
-#include <stan/math/prim/prob/discrete_range_lcdf.hpp>
-#include <stan/math/prim/err/check_consistent_size.hpp>
-#include <stan/math/prim/err/check_consistent_sizes.hpp>
-#include <stan/math/prim/err/check_size_match.hpp>
-#include <stan/math/prim/prob/discrete_range_lpmf.hpp>
-#include <stan/math/prim/prob/hypergeometric_lpmf.hpp>
-#include <stan/math/prim/fun/lgamma.hpp>
-
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace stanli {
 namespace {
+
+inline constexpr double kLogZero = -std::numeric_limits<double>::infinity();
+
+template <typename T>
+inline size_t int_arg_size(const T& x) {
+  if constexpr (std::is_same_v<std::decay_t<T>, int>)
+    return 1;
+  else
+    return x.size();
+}
+
+template <typename T>
+inline int int_arg_at(const T& x, size_t i) {
+  if constexpr (std::is_same_v<std::decay_t<T>, int>) {
+    (void)i;
+    return x;
+  } else {
+    return x[x.size() == 1 ? 0 : i];
+  }
+}
+
+template <typename... Ts>
+inline bool any_int_arg_empty(const Ts&... xs) {
+  return ((int_arg_size(xs) == 0) || ...);
+}
+
+template <typename... Ts>
+inline size_t max_int_arg_size(const Ts&... xs) {
+  return std::max({int_arg_size(xs)...});
+}
+
+inline double binom_coeff_log_d(double n, double k) {
+  if (n > -1.0 && k > n / 2.0 + 1e-8) return binom_coeff_log_d(n, n - k);
+  const double n_plus_1 = n + 1.0;
+  const double n_plus_1_mk = n_plus_1 - k;
+  static constexpr const char* fn = "binomial_coefficient_log";
+  checks::check_greater_or_equal(fn, "first argument", n, -1.0);
+  checks::check_greater_or_equal(fn, "second argument", k, -1.0);
+  checks::check_greater_or_equal(fn, "(first argument - second argument + 1)",
+                                 n_plus_1_mk, 0.0);
+  if (k == 0.0) return 0.0;
+  if (n_plus_1 < 10.0) {
+    return std::lgamma(n_plus_1) - std::lgamma(k + 1.0) -
+           std::lgamma(n_plus_1_mk);
+  }
+  return -block_math::lbeta_unchecked_scalar(n_plus_1_mk, k + 1.0) -
+         std::log1p(n);
+}
+
+template <typename T_n, typename T_N, typename T_a, typename T_b>
+double eval_hypergeometric_lpmf(const T_n& n, const T_N& N, const T_a& a,
+                                const T_b& b, bool propto) {
+  static constexpr const char* fn = "hypergeometric_lpmf";
+  checks::check_bounded(fn, "Successes variable", n, 0, a);
+  checks::check_consistent_sizes(fn, "Successes variable", n, "Draws parameter",
+                                 N, "Successes in population parameter", a,
+                                 "Failures in population parameter", b);
+  checks::check_greater_or_equal(fn, "Draws parameter", N, n);
+  if (any_int_arg_empty(n, N, a, b)) return 0.0;
+  const size_t len = max_int_arg_size(n, N, a, b);
+  for (size_t i = 0; i < len; ++i) {
+    const int ni = int_arg_at(n, i);
+    const int Ni = int_arg_at(N, i);
+    const int ai = int_arg_at(a, i);
+    const int bi = int_arg_at(b, i);
+    checks::check_bounded(fn, "Draws parameter minus successes variable",
+                          Ni - ni, 0, bi);
+    checks::check_bounded(fn, "Draws parameter", Ni, 0, ai + bi);
+  }
+  if (propto) return 0.0;
+  double logp = 0.0;
+  for (size_t i = 0; i < len; ++i) {
+    const int ni = int_arg_at(n, i);
+    const int Ni = int_arg_at(N, i);
+    const int ai = int_arg_at(a, i);
+    const int bi = int_arg_at(b, i);
+    logp += binom_coeff_log_d(ai, ni) + binom_coeff_log_d(bi, Ni - ni) -
+            binom_coeff_log_d(ai + bi, Ni);
+  }
+  return logp;
+}
+
+template <typename T_y, typename T_lo, typename T_hi>
+double eval_discrete_range_lpmf(const T_y& y, const T_lo& lo, const T_hi& hi,
+                                bool propto) {
+  static constexpr const char* fn = "discrete_range_lpmf";
+  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
+                                 "Upper bound parameter", hi);
+  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  if (any_int_arg_empty(y, lo, hi) || propto) return 0.0;
+  const size_t n_lu = max_int_arg_size(lo, hi);
+  const size_t len = max_int_arg_size(y, lo, hi);
+  for (size_t i = 0; i < len; ++i) {
+    const double yd = static_cast<double>(int_arg_at(y, i));
+    if (yd < static_cast<double>(int_arg_at(lo, i)) ||
+        yd > static_cast<double>(int_arg_at(hi, i)))
+      return kLogZero;
+  }
+  std::vector<double> log_span(n_lu);
+  for (size_t i = 0; i < n_lu; ++i) {
+    log_span[i] = std::log(static_cast<double>(int_arg_at(hi, i)) -
+                           static_cast<double>(int_arg_at(lo, i)) + 1.0);
+  }
+  double logp = 0.0;
+  for (size_t i = 0; i < len; ++i) logp -= log_span[n_lu == 1 ? 0 : i];
+  return logp;
+}
+
+template <typename T_y, typename T_lo, typename T_hi>
+double eval_discrete_range_cdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
+  static constexpr const char* fn = "discrete_range_cdf";
+  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
+                                 "Upper bound parameter", hi);
+  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  if (any_int_arg_empty(y, lo, hi)) return 1.0;
+  const size_t len = max_int_arg_size(y, lo, hi);
+  for (size_t i = 0; i < len; ++i) {
+    if (int_arg_at(y, i) < int_arg_at(lo, i)) return 0.0;
+  }
+  double cdf = 1.0;
+  for (size_t i = 0; i < len; ++i) {
+    const double yd = static_cast<double>(int_arg_at(y, i));
+    const double hd = static_cast<double>(int_arg_at(hi, i));
+    if (yd <= hd) {
+      const double ld = static_cast<double>(int_arg_at(lo, i));
+      cdf *= (yd - ld + 1.0) / (hd - ld + 1.0);
+    }
+  }
+  return cdf;
+}
+
+template <typename T_y, typename T_lo, typename T_hi>
+double eval_discrete_range_lcdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
+  static constexpr const char* fn = "discrete_range_lcdf";
+  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
+                                 "Upper bound parameter", hi);
+  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  if (any_int_arg_empty(y, lo, hi)) return 0.0;
+  const size_t len = max_int_arg_size(y, lo, hi);
+  for (size_t i = 0; i < len; ++i) {
+    if (int_arg_at(y, i) < int_arg_at(lo, i)) return kLogZero;
+  }
+  double cdf = 0.0;
+  for (size_t i = 0; i < len; ++i) {
+    const int yi = int_arg_at(y, i);
+    const int hi_i = int_arg_at(hi, i);
+    if (yi < hi_i) {
+      const int li = int_arg_at(lo, i);
+      cdf += std::log(static_cast<double>(yi - li + 1)) -
+             std::log(static_cast<double>(hi_i - li + 1));
+    }
+  }
+  return cdf;
+}
+
+template <typename T_y, typename T_lo, typename T_hi>
+double eval_discrete_range_lccdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
+  static constexpr const char* fn = "discrete_range_lccdf";
+  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
+                                 "Upper bound parameter", hi);
+  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  if (any_int_arg_empty(y, lo, hi)) return 0.0;
+  const size_t len = max_int_arg_size(y, lo, hi);
+  for (size_t i = 0; i < len; ++i) {
+    if (int_arg_at(y, i) >= int_arg_at(hi, i)) return kLogZero;
+  }
+  double ccdf = 0.0;
+  for (size_t i = 0; i < len; ++i) {
+    const int yi = int_arg_at(y, i);
+    const int li = int_arg_at(lo, i);
+    if (yi >= li) {
+      const int hi_i = int_arg_at(hi, i);
+      ccdf += std::log(static_cast<double>(hi_i - yi)) -
+              std::log(static_cast<double>(hi_i - li + 1));
+    }
+  }
+  return ccdf;
+}
 
 template <typename F>
 double with_integer_argument(const IntegerDensityArgument& argument, F&& f) {
@@ -38,9 +209,7 @@ double evaluate_all_integer(
         return with_integer_argument(arguments[1], [&](const auto& N) {
           return with_integer_argument(arguments[2], [&](const auto& a) {
             return with_integer_argument(arguments[3], [&](const auto& b) {
-              return propto
-                         ? stan::math::hypergeometric_lpmf<true>(n, N, a, b)
-                         : stan::math::hypergeometric_lpmf<false>(n, N, a, b);
+              return eval_hypergeometric_lpmf(n, N, a, b, propto);
             });
           });
         });
@@ -49,10 +218,7 @@ double evaluate_all_integer(
       return with_integer_argument(arguments[0], [&](const auto& y) {
         return with_integer_argument(arguments[1], [&](const auto& lower) {
           return with_integer_argument(arguments[2], [&](const auto& upper) {
-            return propto
-                       ? stan::math::discrete_range_lpmf<true>(y, lower, upper)
-                       : stan::math::discrete_range_lpmf<false>(y, lower,
-                                                                upper);
+            return eval_discrete_range_lpmf(y, lower, upper, propto);
           });
         });
       });
@@ -64,11 +230,11 @@ double evaluate_all_integer(
           return with_integer_argument(arguments[2], [&](const auto& upper) {
             switch (density) {
               case AllIntegerDensity::DiscreteRangeCdf:
-                return stan::math::discrete_range_cdf(y, lower, upper);
+                return eval_discrete_range_cdf(y, lower, upper);
               case AllIntegerDensity::DiscreteRangeLcdf:
-                return stan::math::discrete_range_lcdf(y, lower, upper);
+                return eval_discrete_range_lcdf(y, lower, upper);
               default:
-                return stan::math::discrete_range_lccdf(y, lower, upper);
+                return eval_discrete_range_lccdf(y, lower, upper);
             }
           });
         });
@@ -616,9 +782,9 @@ void check_consistent_density_sizes(
     }
     if (size == first_size) continue;
     try {
-      stan::math::check_consistent_sizes(check.function, first->name,
-                                         std::vector<double>(first_size),
-                                         named.name, std::vector<double>(size));
+      stanli::checks::check_consistent_sizes(
+          check.function, first->name, std::vector<double>(first_size),
+          named.name, std::vector<double>(size));
     } catch (const std::invalid_argument& error) {
       const std::string prefix = std::string(check.function) + ": ";
       std::string message = error.what();
@@ -638,9 +804,9 @@ void check_glm_argument_size(const char* function, const char* name,
       shape.storage_size == instances)
     return;
   try {
-    stan::math::check_consistent_size(function, name,
-                                      Eigen::VectorXd(shape.storage_size),
-                                      static_cast<size_t>(instances));
+    stanli::checks::check_consistent_size(function, name,
+                                          Eigen::VectorXd(shape.storage_size),
+                                          static_cast<size_t>(instances));
   } catch (const std::invalid_argument& error) {
     const std::string prefix = std::string(function) + ": ";
     std::string message = error.what();
@@ -906,12 +1072,12 @@ DensityCallPlan density_call_plan(
       const int64_t beta_rows = matrix_dimensions(2).first;
       const int64_t beta_cols = matrix_dimensions(2).second;
       try {
-        stan::math::check_consistent_size(
+        stanli::checks::check_consistent_size(
             function, "Intercept vector",
             Eigen::VectorXd(real_shapes[1].storage_size),
             static_cast<size_t>(beta_cols));
-        stan::math::check_size_match(function, "x.cols()", cols, "beta.rows()",
-                                     beta_rows);
+        stanli::checks::check_size_match(function, "x.cols()", cols,
+                                         "beta.rows()", beta_rows);
       } catch (const std::invalid_argument& error) {
         throw StanMathError(error.what());
       }

@@ -38,24 +38,24 @@
 #include <vector>
 
 #include "veclift/ir.hpp"
+#include "veclift/math_formulas.hpp"
 #include "veclift/math_tables.hpp"
 
 namespace veclift {
 namespace math {
 
 namespace mt = ::veclift::math_tables;
+namespace mf = ::veclift::math_formulas;
 
-inline double bits_double(uint64_t u) noexcept {
-  double x = 0.0;
-  std::memcpy(&x, &u, sizeof x);
-  return x;
-}
+inline double bits_double(uint64_t u) noexcept { return mf::bits_double(u); }
 
 inline constexpr MemTag kDefaultConstTag{0, /*readonly=*/true,
                                          /*movable=*/false};
 
 // Polymorphic emitter for Type::F64 (`is_vec == false`) and Type::F64V
-// (`is_vec == true`, vector width `lanes`).
+// (`is_vec == true`, vector width `lanes`). Delegates every transcendental
+// formula to veclift::math_formulas so IR emission and C++ lanes share a
+// single source of truth.
 struct MathEmitter {
   Builder& b;
   int lanes;
@@ -98,108 +98,129 @@ struct MathEmitter {
   Value f_to_i(Value v) const { return b.bitcast(v, ity()); }
   Value i_to_f(Value v) const { return b.bitcast(v, fty()); }
 
+  struct Ops {
+    using F = Value;
+    using I = Value;
+    using M = Value;
+    static constexpr bool kScalarShortCircuit = false;
+    const MathEmitter& me;
+    Value exp_tab_ptr{};
+    MemTag tab_tag{kDefaultConstTag};
+
+    Value f(double v) const { return me.fconst(v); }
+    Value i(int64_t v) const { return me.iconst(v); }
+    Value add(Value a, Value c) const { return me.b.add(a, c); }
+    Value sub(Value a, Value c) const { return me.b.sub(a, c); }
+    Value mul(Value a, Value c) const { return me.b.mul(a, c); }
+    Value div(Value a, Value c) const { return me.b.div(a, c); }
+    Value neg(Value a) const { return me.b.neg(a); }
+    Value abs(Value a) const { return me.b.abs(a); }
+    Value madd(Value a, Value c, Value d) const { return me.madd(a, c, d); }
+    Value unfused_madd(Value a, Value c, Value d) const {
+      return me.unfused_madd(a, c, d);
+    }
+    Value add_i(Value a, Value c) const { return me.b.add(a, c); }
+    Value sub_i(Value a, Value c) const { return me.b.sub(a, c); }
+    Value band(Value a, Value c) const { return me.b.band(a, c); }
+    Value bor(Value a, Value c) const { return me.b.bor(a, c); }
+    Value shl(Value a, int s) const { return me.b.shl(a, me.b.ci64(s)); }
+    Value lshr(Value a, int s) const { return me.b.lshr(a, me.b.ci64(s)); }
+    Value band_m(Value a, Value c) const { return me.b.band(a, c); }
+    Value lnot(Value m) const {
+      return me.is_vec ? me.b.bxor(m, me.b.bitcast(me.iconst(-1), Type::MV))
+                       : me.b.bxor(m, me.b.ci32(1));
+    }
+    Value cmp_lt(Value a, Value c) const { return me.b.cmp(Cond::Lt, a, c); }
+    Value cmp_le(Value a, Value c) const { return me.b.cmp(Cond::Le, a, c); }
+    Value cmp_gt(Value a, Value c) const { return me.b.cmp(Cond::Gt, a, c); }
+    Value cmp_ge(Value a, Value c) const { return me.b.cmp(Cond::Ge, a, c); }
+    Value cmp_eq(Value a, Value c) const { return me.b.cmp(Cond::Eq, a, c); }
+    Value sel(Value cond, Value t, Value f) const { return me.sel(cond, t, f); }
+    Value sel_m(Value cond, Value t, Value f) const {
+      return me.sel(cond, t, f);
+    }
+    Value f_to_i(Value v) const { return me.f_to_i(v); }
+    Value i_to_f(Value v) const { return me.i_to_f(v); }
+    Value i64_to_f64(Value v) const { return me.b.i64_to_f64(v); }
+
+    void exp_tab_lookup(Value idx, Value& tail, Value& sbits) const {
+      const Value off = me.b.shl(idx, me.b.ci64(4));
+      const Value tptr =
+          exp_tab_ptr.valid() ? exp_tab_ptr : me.ptr(mt::kExpTab);
+      if (!me.is_vec) {
+        const Value entry = me.b.add(tptr, off);
+        tail = me.b.load(Type::F64, entry, 0, tab_tag);
+        sbits = me.b.load(Type::I64, entry, 8, tab_tag);
+      } else {
+        tail = me.fconst(0.0);
+        sbits = me.iconst(0);
+        for (int l = 0; l < me.lanes; ++l) {
+          const Value off_l = me.b.extract(off, l);
+          const Value p_l = me.b.add(tptr, off_l);
+          const Value t_l = me.b.load(Type::F64, p_l, 0, tab_tag);
+          const Value sb_l = me.b.load(Type::I64, p_l, 8, tab_tag);
+          if (l == 0) {
+            tail = me.b.splat(t_l);
+            sbits = me.b.splat(sb_l);
+          } else {
+            tail = me.b.insert(tail, t_l, l);
+            sbits = me.b.insert(sbits, sb_l, l);
+          }
+        }
+      }
+    }
+
+    void log_tab_lookup(Value idx, Value& inv_c, Value& log_hi,
+                        Value& log_lo) const {
+      const Value off =
+          me.b.shl(me.b.add(idx, me.b.shl(idx, me.b.ci64(1))), me.b.ci64(3));
+      const Value entry = me.b.add(me.ptr(mt::kLogTab), off);
+      inv_c = me.b.load(Type::F64, entry, 0, tab_tag);
+      log_hi = me.b.load(Type::F64, entry, 8, tab_tag);
+      log_lo = me.b.load(Type::F64, entry, 16, tab_tag);
+    }
+  };
+
+  Ops make_ops(Value tab_ptr = Value{},
+               MemTag tab_tag = kDefaultConstTag) const noexcept {
+    return Ops{*this, tab_ptr, tab_tag};
+  }
+
   // -------------------------------------------------------------------------
   // Exponential family
   // -------------------------------------------------------------------------
 
   // Pure-ALU exp(x) for |x| <= 700 using Estrin degree-13 Taylor polynomial.
   Value exp_normal(Value x) const {
-    const Value shift = fconst(mt::kRoundShift);
-    const Value shift_bits = iconst(static_cast<int64_t>(mt::kRoundShiftBits));
-    const Value shifted = unfused_madd(x, fconst(mt::kExpNormalInvLn2), shift);
-    const Value k = b.sub(shifted, shift);
-    const Value r = b.sub(b.sub(x, b.mul(k, fconst(mt::kExpNormalLn2Hi))),
-                          b.mul(k, fconst(mt::kExpNormalLn2Lo)));
-    const Value r2 = b.mul(r, r);
-    const Value r4 = b.mul(r2, r2);
-    const Value r8 = b.mul(r4, r4);
-    const Value p01 = b.add(fconst(1.0), r);
-    const Value p23 =
-        madd(fconst(mt::kExpNormalP3), r, fconst(mt::kExpNormalP2));
-    const Value p45 =
-        madd(fconst(mt::kExpNormalP5), r, fconst(mt::kExpNormalP4));
-    const Value p67 =
-        madd(fconst(mt::kExpNormalP7), r, fconst(mt::kExpNormalP6));
-    const Value p89 =
-        madd(fconst(mt::kExpNormalP9), r, fconst(mt::kExpNormalP8));
-    const Value p1011 =
-        madd(fconst(mt::kExpNormalP11), r, fconst(mt::kExpNormalP10));
-    const Value p1213 =
-        madd(fconst(mt::kExpNormalP13), r, fconst(mt::kExpNormalP12));
-    const Value q03 = madd(r2, p23, p01);
-    const Value q47 = madd(r2, p67, p45);
-    const Value q811 = madd(r2, p1011, p89);
-    const Value p = madd(r8, madd(r4, p1213, q811), madd(r4, q47, q03));
-    const Value ki = b.sub(f_to_i(shifted), shift_bits);
-    const Value scale = i_to_f(b.shl(b.add(ki, iconst(1023)), b.ci64(52)));
-    return b.mul(p, scale);
+    const Ops o = make_ops();
+    return mf::exp_normal(o, x);
   }
 
   // Table-assisted exp(hi + lo) * 2^bias via kExpTab. When `lo` is invalid,
   // emits single-input range reduction; when `bias == 0`, skips exponent bias.
   void exp_tab_core(Value hi, Value lo, int bias, Value tab_ptr, MemTag tab_tag,
                     Value& out_s, Value& out_p) const {
-    const Value shift = fconst(mt::kRoundShift);
-    const Value shift_bits = iconst(static_cast<int64_t>(mt::kRoundShiftBits));
-    const Value sum = lo.valid() ? b.add(hi, lo) : hi;
-    const Value z = unfused_madd(sum, fconst(mt::kExpInvLn2N), shift);
-    const Value kd = b.sub(z, shift);
-    const Value ki = b.sub(f_to_i(z), shift_bits);
-    const Value r = lo.valid()
-                        ? b.add(b.sub(hi, b.mul(kd, fconst(mt::kExpTabHi))),
-                                b.sub(lo, b.mul(kd, fconst(mt::kExpTabLo))))
-                        : b.sub(b.sub(hi, b.mul(kd, fconst(mt::kExpTabHi))),
-                                b.mul(kd, fconst(mt::kExpTabLo)));
-    const Value idx = b.band(ki, iconst(127));
-    const Value off = b.shl(idx, b.ci64(4));
-
-    Value tail, sbits;
-    if (!is_vec) {
-      const Value entry = b.add(tab_ptr, off);
-      tail = b.load(Type::F64, entry, 0, tab_tag);
-      sbits = b.load(Type::I64, entry, 8, tab_tag);
+    const Ops o = make_ops(tab_ptr, tab_tag);
+    if (lo.valid()) {
+      mf::exp_tab_parts_dd<true>(o, hi, lo, bias, out_s, out_p);
+    } else if (bias == 0) {
+      mf::exp_tab_parts(o, hi, out_s, out_p);
     } else {
-      tail = fconst(0.0);
-      sbits = iconst(0);
-      for (int l = 0; l < lanes; ++l) {
-        const Value off_l = b.extract(off, l);
-        const Value p_l = b.add(tab_ptr, off_l);
-        const Value t_l = b.load(Type::F64, p_l, 0, tab_tag);
-        const Value sb_l = b.load(Type::I64, p_l, 8, tab_tag);
-        if (l == 0) {
-          tail = b.splat(t_l);
-          sbits = b.splat(sb_l);
-        } else {
-          tail = b.insert(tail, t_l, l);
-          sbits = b.insert(sbits, sb_l, l);
-        }
-      }
+      mf::exp_tab_parts_dd<false>(o, hi, fconst(0.0), bias, out_s, out_p);
     }
-
-    Value sb = b.add(sbits, b.shl(ki, b.ci64(45)));
-    if (bias != 0) sb = b.add(sb, iconst(static_cast<int64_t>(bias) << 52));
-    out_s = i_to_f(sb);
-    const Value r2 = b.mul(r, r);
-    const Value c23 = madd(r, fconst(mt::kExpC3), fconst(mt::kExpC2));
-    const Value c45 = madd(r, fconst(mt::kExpC5), fconst(mt::kExpC4));
-    out_p =
-        b.add(b.add(b.add(tail, r), b.mul(r2, c23)), b.mul(b.mul(r2, r2), c45));
   }
 
   // Table-assisted exp(x) for |x| <= 700 (<= 1 ULP).
-  // `tab_ptr` points to mt::kExpTab (passed as an IR arg or materialized ptr).
-  // Stores scale factor s = 2^q * 2^(i/128) in `out_s` and p = exp(r) - 1 +
-  // tail in `out_p` (used by expm1).
   Value exp_tab_parts(Value x, Value tab_ptr, MemTag tab_tag, Value& out_s,
                       Value& out_p) const {
-    exp_tab_core(x, Value{}, 0, tab_ptr, tab_tag, out_s, out_p);
+    const Ops o = make_ops(tab_ptr, tab_tag);
+    mf::exp_tab_parts(o, x, out_s, out_p);
     return out_s;
   }
 
   Value exp_tab(Value x, Value tab_ptr, MemTag tab_tag) const {
-    Value s, p;
-    exp_tab_parts(x, tab_ptr, tab_tag, s, p);
-    return madd(s, p, s);
+    const Ops o = make_ops(tab_ptr, tab_tag);
+    return mf::exp_tab(o, x);
   }
 
   Value exp_tab(Value x, MemTag tab_tag = kDefaultConstTag) const {
@@ -209,9 +230,8 @@ struct MathEmitter {
   // exp(hi + lo) * 2^bias via kExpTab (used by erfc_far).
   Value exp_tab_dd(Value hi, Value lo, int bias, Value tab_ptr,
                    MemTag tab_tag) const {
-    Value s, p;
-    exp_tab_core(hi, lo, bias, tab_ptr, tab_tag, s, p);
-    return madd(s, p, s);
+    const Ops o = make_ops(tab_ptr, tab_tag);
+    return mf::exp_tab_dd<true>(o, hi, lo, bias);
   }
 
   Value exp_tab_dd(Value hi, Value lo, int bias,
@@ -248,106 +268,35 @@ struct MathEmitter {
 
   // Shared fdlibm s_log1p.c minimax polynomial body.
   Value log1p_fdlibm_poly(Value f, Value s, Value k, Value kl_lo) const {
-    const Value z = b.mul(s, s);
-    const Value w = b.mul(z, z);
-    const Value t1 =
-        b.mul(w, madd(w, madd(w, fconst(mt::kLog1pLp6), fconst(mt::kLog1pLp4)),
-                      fconst(mt::kLog1pLp2)));
-    const Value t2 = b.mul(
-        z, madd(w,
-                madd(w, madd(w, fconst(mt::kLog1pLp7), fconst(mt::kLog1pLp5)),
-                     fconst(mt::kLog1pLp3)),
-                fconst(mt::kLog1pLp1)));
-    const Value R = b.add(t2, t1);
-    const Value hfsq = b.mul(b.mul(fconst(0.5), f), f);
-    return b.sub(b.mul(k, fconst(mt::kLn2Hi)),
-                 b.sub(b.sub(hfsq, b.add(b.mul(s, b.add(hfsq, R)), kl_lo)), f));
+    const Ops o = make_ops();
+    return mf::log1p_fdlibm_poly_core<false>(o, f, s, k, kl_lo);
   }
 
   // fdlibm e_log.c minimax polynomial for positive normal x (<= 1 ULP).
   Value log_normal(Value x) const {
-    const Value shift = fconst(mt::kRoundShift);
-    const Value shift_bits = iconst(static_cast<int64_t>(mt::kRoundShiftBits));
-    const Value ix = f_to_i(x);
-    const Value k =
-        b.sub(b.lshr(b.add(ix, iconst(static_cast<int64_t>(mt::kLogMagic))),
-                     b.ci64(52)),
-              iconst(1023));
-    const Value m = i_to_f(b.sub(ix, b.shl(k, b.ci64(52))));
-    const Value f = b.sub(m, fconst(1.0));
-    const Value s = b.div(f, b.add(fconst(2.0), f));
-    const Value dk = b.sub(i_to_f(b.add(shift_bits, k)), shift);
-    return log1p_fdlibm_poly(f, s, dk, b.mul(dk, fconst(mt::kLn2Lo)));
+    const Ops o = make_ops();
+    return mf::log_normal(o, x);
   }
 
   // log1p(u) for u in [0, 1] (fdlibm s_log1p.c, <= 1 ULP).
   Value log1p_unit(Value u) const {
-    const Value one = fconst(1.0);
-    const Value zero = fconst(0.0);
-    const Value u1 = b.add(one, u);
-    const Value big = b.cmp(Cond::Ge, u1, fconst(mt::kLog1pUnitSqrt2));
-    const Value k = sel(big, one, zero);
-    const Value c = sel(
-        big, b.mul(b.sub(u, b.sub(u1, one)), fconst(mt::kLog1pUnitCorrScale)),
-        zero);
-    const Value f = sel(big, b.sub(b.mul(fconst(0.5), u1), one), u);
-    const Value s = b.div(f, b.add(fconst(2.0), f));
-    return log1p_fdlibm_poly(f, s, k, b.add(b.mul(k, fconst(mt::kLn2Lo)), c));
+    const Ops o = make_ops();
+    return mf::log1p_unit(o, u);
   }
 
   // Degree-13 Estrin Taylor polynomial for log1p(x), |x| < 1/16.
   Value log1p_tiny(Value x) const {
-    const Value x2 = b.mul(x, x);
-    const Value x4 = b.mul(x2, x2);
-    const Value p23 = madd(x, fconst(mt::kLog1pT3), fconst(mt::kLog1pT2));
-    const Value p45 = madd(x, fconst(mt::kLog1pT5), fconst(mt::kLog1pT4));
-    const Value p67 = madd(x, fconst(mt::kLog1pT7), fconst(mt::kLog1pT6));
-    const Value p89 = madd(x, fconst(mt::kLog1pT9), fconst(mt::kLog1pT8));
-    const Value p1011 = madd(x, fconst(mt::kLog1pT11), fconst(mt::kLog1pT10));
-    const Value p1213 = madd(x, fconst(mt::kLog1pT13), fconst(mt::kLog1pT12));
-    const Value q25 = madd(x2, p45, p23);
-    const Value q69 = madd(x2, p89, p67);
-    const Value q1013 = madd(x2, p1213, p1011);
-    const Value pt = madd(x4, madd(x4, q1013, q69), q25);
-    return madd(x2, pt, x);
+    const Ops o = make_ops();
+    return mf::log1p_tiny(o, x);
   }
 
   // Shared kLogTab[128] scalar log(u) evaluation with optional rounding tail c.
   Value log_tab_eval(Value u, Value c_opt, MemTag tab_tag) const {
-    const Value ix = b.bitcast(u, Type::I64);
-    const Value k =
-        b.sub(b.band(b.lshr(ix, b.ci64(52)), b.ci64(0x7ff)), b.ci64(1023));
-    const Value mant = b.band(ix, b.ci64(0x000fffffffffffffLL));
-    const Value idx = b.band(b.lshr(mant, b.ci64(45)), b.ci64(127));
-    const Value one_bits = b.ci64(0x3ff0000000000000LL);
-    const Value m = b.bitcast(b.bor(mant, one_bits), Type::F64);
-    const Value ci_val = b.bitcast(
-        b.bor(b.bor(one_bits, b.shl(idx, b.ci64(45))), b.ci64(1LL << 44)),
-        Type::F64);
-    const Value off = b.shl(b.add(idx, b.shl(idx, b.ci64(1))), b.ci64(3));
-    const Value entry = b.add(ptr(mt::kLogTab), off);
-    const Value inv_c = b.load(Type::F64, entry, 0, tab_tag);
-    const Value log_hi = b.load(Type::F64, entry, 8, tab_tag);
-    const Value log_lo = b.load(Type::F64, entry, 16, tab_tag);
-    const Value r = b.mul(b.sub(m, ci_val), inv_c);
-    Value cu;
+    const Ops o = make_ops(Value{}, tab_tag);
     if (c_opt.valid()) {
-      const Value inv2k =
-          b.bitcast(b.shl(b.sub(b.ci64(1023), k), b.ci64(52)), Type::F64);
-      cu = b.mul(b.mul(c_opt, inv2k), inv_c);
+      return mf::log_tab_core<true>(o, u, c_opt);
     }
-    const Value r2 = b.mul(r, r);
-    const Value p =
-        b.mul(r2, b.add(madd(r, b.cf64(mt::kLog1pT3), b.cf64(mt::kLog1pT2)),
-                        b.mul(r2, b.add(madd(r, b.cf64(mt::kLog1pT5),
-                                             b.cf64(mt::kLog1pT4)),
-                                        b.mul(r2, b.cf64(mt::kLog1pT6))))));
-    const Value dk = b.i64_to_f64(k);
-    const Value hi = b.add(b.mul(dk, b.cf64(mt::kLn2Hi)), log_hi);
-    Value lo = b.add(b.mul(dk, b.cf64(mt::kLn2Lo)), log_lo);
-    if (cu.valid()) lo = b.add(lo, cu);
-    lo = b.add(b.add(lo, r), p);
-    return b.add(hi, lo);
+    return mf::log_tab_core<false>(o, u, fconst(0.0));
   }
 
   // Division-free scalar log1p(x) using kLogTab[128] with cold fallback.
@@ -443,20 +392,8 @@ struct MathEmitter {
     b.br_cond(is_tiny, tiny, {}, tab, {});
 
     b.set_block(tiny);
-    const Value x2 = b.mul(x, x);
-    const Value x4 = b.mul(x2, x2);
-    const Value p23 = madd(x, b.cf64(mt::kExpC3), b.cf64(mt::kExpC2));
-    const Value p45 = madd(x, b.cf64(mt::kExpC5), b.cf64(mt::kExpC4));
-    const Value p67 = madd(x, b.cf64(mt::kExpm1E7), b.cf64(mt::kExpm1E6));
-    const Value p89 = madd(x, b.cf64(mt::kExpm1E9), b.cf64(mt::kExpm1E8));
-    const Value p1011 = madd(x, b.cf64(mt::kExpm1E11), b.cf64(mt::kExpm1E10));
-    const Value q25 = madd(x2, p45, p23);
-    const Value q69 = madd(x2, p89, p67);
-    const Value pt = madd(x4, madd(x4, p1011, q69), q25);
-    const Value r_poly = madd(x2, pt, x);
-    const Value r_tiny =
-        b.select(b.cmp(Cond::Lt, ax, b.cf64(mt::kExpm1ZeroMax)), x, r_poly);
-    b.br(done, {r_tiny});
+    const Ops o_tiny = make_ops();
+    b.br(done, {mf::expm1_tiny(o_tiny, x)});
 
     b.set_block(tab);
     Value s, p;
@@ -473,174 +410,51 @@ struct MathEmitter {
 
   // inv_logit(x) for |x| <= 700 (via exp_normal).
   Value inv_logit_lane(Value x) const {
-    const Value a = b.abs(x);
-    const Value zero = fconst(0.0);
-    const Value one = fconst(1.0);
-    const Value clamped =
-        sel(b.cmp(Cond::Le, a, fconst(mt::kExpNormalMaxAbs)), b.neg(a), zero);
-    const Value u = exp_normal(clamped);
-    const Value num = sel(b.cmp(Cond::Ge, x, zero), one, u);
-    return b.div(num, b.add(one, u));
+    const Ops o = make_ops();
+    return mf::inv_logit_lane(o, x);
   }
 
   // log1p_exp(x) for |x| <= 700 (via exp_normal + log1p_unit).
   Value log1p_exp_lane(Value x) const {
-    const Value a = b.abs(x);
-    const Value zero = fconst(0.0);
-    const Value u = exp_normal(b.neg(a));
-    const Value l = log1p_unit(u);
-    return b.add(sel(b.cmp(Cond::Gt, x, zero), x, zero), l);
+    const Ops o = make_ops();
+    return mf::log1p_exp_lane(o, x);
   }
 
   // -------------------------------------------------------------------------
   // Special functions: erfc and lgamma (fdlibm rational/Stirling)
   // -------------------------------------------------------------------------
 
-  // Non-FMA Horner evaluation (preserves lgamma's exact rounding).
-  Value horner_plain(Value x, const double* c, int start, int step,
-                     int count) const {
-    Value acc = fconst(c[start + (count - 1) * step]);
-    for (int i = count - 2; i >= 0; --i) {
-      acc = b.add(fconst(c[start + i * step]), b.mul(x, acc));
-    }
-    return acc;
-  }
-
-  template <typename Fn>
-  Value horner_madd(Value x, Fn&& coeff, int count) const {
-    Value acc = coeff(count - 1);
-    for (int i = count - 2; i >= 0; --i) {
-      acc = madd(x, acc, coeff(i));
-    }
-    return acc;
-  }
-
   Value erfc_near(Value x) const {
-    const Value a = b.abs(x);
-    const Value r0 = b.cmp(Cond::Lt, a, fconst(mt::kErfcR0Thresh));
-    const Value v = sel(r0, b.mul(x, x), b.sub(a, fconst(1.0)));
-    auto sel_n = [&](int k) {
-      return sel(r0, fconst(mt::kErfcNearN0[k]), fconst(mt::kErfcNearN1[k]));
-    };
-    auto sel_d = [&](int k) {
-      return sel(r0, fconst(mt::kErfcNearD0[k]), fconst(mt::kErfcNearD1[k]));
-    };
-    const Value p = horner_madd(v, sel_n, 7);
-    const Value q = madd(v, horner_madd(v, sel_d, 6), fconst(1.0));
-    const Value y = b.div(p, q);
-    const Value xy = b.mul(x, y);
-    const Value e0 =
-        sel(b.cmp(Cond::Lt, x, fconst(0.25)), b.sub(fconst(1.0), b.add(x, xy)),
-            b.sub(fconst(0.5), b.add(b.sub(x, fconst(0.5)), xy)));
-    const Value e1 = sel(b.cmp(Cond::Gt, x, fconst(0.0)),
-                         b.sub(fconst(1.0 - mt::kErfcErx), y),
-                         b.add(fconst(1.0), b.add(fconst(mt::kErfcErx), y)));
-    return sel(r0, e0, e1);
+    const Ops o = make_ops();
+    return mf::erfc_near(o, x);
   }
 
   Value erfc_far(Value x, MemTag tab_tag = kDefaultConstTag) const {
-    const Value a0 = b.abs(x);
-    const Value clamp = fconst(mt::kErfcClamp);
-    const Value a = sel(b.cmp(Cond::Lt, a0, clamp), a0, clamp);
-    const Value r2 = b.cmp(Cond::Lt, a, fconst(mt::kErfcR2Thresh));
-    const Value s = b.div(fconst(1.0), b.mul(a, a));
-    auto sel_n = [&](int k) {
-      return sel(r2, fconst(mt::kErfcFarN2[k]), fconst(mt::kErfcFarN3[k]));
-    };
-    auto sel_d = [&](int k) {
-      return sel(r2, fconst(mt::kErfcFarD2[k]), fconst(mt::kErfcFarD3[k]));
-    };
-    const Value r = horner_madd(s, sel_n, 8);
-    const Value q = madd(s, horner_madd(s, sel_d, 8), fconst(1.0));
-    const Value z = i_to_f(
-        b.band(f_to_i(a), iconst(static_cast<int64_t>(0xFFFFFFFF00000000ULL))));
-    const Value hi = b.sub(b.neg(b.mul(z, z)), fconst(mt::kErfcHiOff));
-    const Value lo = b.add(b.mul(b.sub(z, a), b.add(z, a)), b.div(r, q));
-    const Value e =
-        b.mul(b.div(exp_tab_dd(hi, lo, mt::kErfcExpBias, tab_tag), a),
-              fconst(mt::kErfcExpUnscale));
-    const Value y =
-        sel(b.cmp(Cond::Gt, x, fconst(0.0)), e, b.sub(fconst(2.0), e));
-    return sel(b.cmp(Cond::Eq, x, x), y, x);
+    const Ops o = make_ops(Value{}, tab_tag);
+    return mf::erfc_far(o, x);
   }
 
   Value erfc(Value x, MemTag tab_tag = kDefaultConstTag) const {
-    return sel(b.cmp(Cond::Lt, b.abs(x), fconst(mt::kErfcNearMax)),
-               erfc_near(x), erfc_far(x, tab_tag));
-  }
-
-  Value hi_ge(Value x, uint32_t hw) const {
-    return b.cmp(Cond::Ge, x, fconst(bits_double(uint64_t{hw} << 32)));
-  }
-  Value hi_le(Value x, uint32_t hw) const {
-    return b.cmp(Cond::Lt, x, fconst(bits_double(uint64_t{hw + 1} << 32)));
+    const Ops o = make_ops(Value{}, tab_tag);
+    return mf::erfc(o, x);
   }
 
   // lgamma(x) for [min_norm, 2) using plain ops (matches C++ bit-for-bit).
   Value lgamma_small(Value x) const {
-    const Value lo = hi_le(x, mt::kLgammaLoMaxHi);
-    const Value i0 =
-        sel(lo, hi_ge(x, mt::kLgammaLoI0Hi), hi_ge(x, mt::kLgammaHiI0Hi));
-    const Value not_i0 = is_vec ? b.bxor(i0, b.bitcast(iconst(-1), Type::MV))
-                                : b.bxor(i0, b.ci32(1));
-    const Value i1_raw =
-        sel(lo, hi_ge(x, mt::kLgammaLoI1Hi), hi_ge(x, mt::kLgammaHiI1Hi));
-    const Value i1 = b.band(not_i0, i1_raw);
-    const Value y_lo = sel(i0, b.sub(fconst(1.0), x),
-                           sel(i1, b.sub(x, fconst(mt::kLgammaTC - 1.0)), x));
-    const Value y_hi =
-        sel(i0, b.sub(fconst(2.0), x),
-            sel(i1, b.sub(x, fconst(mt::kLgammaTC)), b.sub(x, fconst(1.0))));
-    const Value y = sel(lo, y_lo, y_hi);
-    const Value x_safe = sel(lo, x, fconst(1.0));
-    const Value r0 = sel(lo, b.neg(log_normal(x_safe)), fconst(0.0));
-    const Value z = b.mul(y, y);
-    const Value pa1 = horner_plain(z, mt::kLgammaA, 0, 2, 6);
-    const Value pa2 = b.mul(z, horner_plain(z, mt::kLgammaA, 1, 2, 6));
-    const Value ra = b.sub(b.add(b.mul(y, pa1), pa2), b.mul(fconst(0.5), y));
-    const Value w = b.mul(z, y);
-    const Value pt1 = horner_plain(w, mt::kLgammaT, 0, 3, 5);
-    const Value pt2 = horner_plain(w, mt::kLgammaT, 1, 3, 5);
-    const Value pt3 = horner_plain(w, mt::kLgammaT, 2, 3, 5);
-    const Value rt =
-        b.add(fconst(mt::kLgammaTF),
-              b.sub(b.mul(z, pt1), b.sub(fconst(mt::kLgammaTT),
-                                         b.mul(w, b.add(pt2, b.mul(y, pt3))))));
-    const Value pu = b.mul(y, horner_plain(y, mt::kLgammaU, 0, 1, 6));
-    const Value pv =
-        b.add(fconst(1.0), b.mul(y, horner_plain(y, mt::kLgammaV, 0, 1, 5)));
-    const Value ru = b.add(b.mul(fconst(-0.5), y), b.div(pu, pv));
-    return b.add(r0, sel(i0, ra, sel(i1, rt, ru)));
+    const Ops o = make_ops();
+    return mf::lgamma_small(o, x);
   }
 
   // lgamma(x) for [2, 8).
   Value lgamma_mid(Value x) const {
-    const Value shift = fconst(mt::kRoundShift);
-    const Value t = b.sub(b.add(x, shift), shift);
-    const Value k = sel(b.cmp(Cond::Gt, t, x), b.sub(t, fconst(1.0)), t);
-    const Value y = b.sub(x, k);
-    const Value p = b.mul(y, horner_plain(y, mt::kLgammaS, 0, 1, 7));
-    const Value q =
-        b.add(fconst(1.0), b.mul(y, horner_plain(y, mt::kLgammaR, 0, 1, 6)));
-    const Value r = b.add(b.mul(fconst(0.5), y), b.div(p, q));
-    Value z = sel(b.cmp(Cond::Ge, k, fconst(7.0)), b.add(y, fconst(6.0)),
-                  fconst(1.0));
-    for (int step = 6; step >= 3; --step) {
-      z = b.mul(
-          z, sel(b.cmp(Cond::Ge, k, fconst(static_cast<double>(step))),
-                 b.add(y, fconst(static_cast<double>(step - 1))), fconst(1.0)));
-    }
-    return b.add(r, log_normal(z));
+    const Ops o = make_ops();
+    return mf::lgamma_mid(o, x);
   }
 
   // lgamma(x) for [8, 2^58).
   Value lgamma_big(Value x) const {
-    const Value t = log_normal(x);
-    const Value z = b.div(fconst(1.0), x);
-    const Value y = b.mul(z, z);
-    const Value w = b.add(fconst(mt::kLgammaW[0]),
-                          b.mul(z, horner_plain(y, mt::kLgammaW, 1, 1, 6)));
-    return b.add(b.mul(b.sub(x, fconst(0.5)), b.sub(t, fconst(1.0))), w);
+    const Ops o = make_ops();
+    return mf::lgamma_big(o, x);
   }
 };
 

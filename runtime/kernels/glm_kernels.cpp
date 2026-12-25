@@ -7,19 +7,12 @@
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
 #include <stanli/block_math_prim.hpp>
+#include <stanli/math_checks.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
-
-#include <stan/math/prim/err/check_bounded.hpp>
-#include <stan/math/prim/err/check_consistent_size.hpp>
-#include <stan/math/prim/err/check_consistent_sizes.hpp>
-#include <stan/math/prim/err/check_finite.hpp>
-#include <stan/math/prim/err/check_nonnegative.hpp>
-#include <stan/math/prim/err/check_positive_finite.hpp>
-#include <stan/math/prim/err/check_size_match.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
@@ -89,23 +82,23 @@ inline void check_glm_sizes(const char* fn, const GlmShape& s,
                             const KernelCtx& ctx, bool has_phi) {
   if (!s.scalar_y && s.y_len != s.n_instances) {
     Eigen::Map<const Eigen::VectorXi> y_vec(ctx.idata, s.y_len);
-    stan::math::check_consistent_size(fn, "Vector of dependent variables",
-                                      y_vec, (size_t)s.n_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
+                                          y_vec, (size_t)s.n_instances);
   }
   if (ctx.in[2].len != s.cols) {
     Eigen::Map<const Eigen::VectorXd> beta(ctx.in[2].data, ctx.in[2].len);
-    stan::math::check_consistent_size(fn, "Weight vector", beta,
-                                      (size_t)s.cols);
+    stanli::checks::check_consistent_size(fn, "Weight vector", beta,
+                                          (size_t)s.cols);
   }
   if (has_phi && ctx.in[3].len != 1 && ctx.in[3].len != s.n_instances) {
     Eigen::Map<const Eigen::VectorXd> phi(ctx.in[3].data, ctx.in[3].len);
-    stan::math::check_consistent_size(fn, "Vector of precision parameters", phi,
-                                      (size_t)s.n_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of precision parameters",
+                                          phi, (size_t)s.n_instances);
   }
   if (ctx.in[1].len != 1 && ctx.in[1].len != s.n_instances) {
     Eigen::Map<const Eigen::VectorXd> alpha(ctx.in[1].data, ctx.in[1].len);
-    stan::math::check_consistent_size(fn, "Vector of intercepts", alpha,
-                                      (size_t)s.n_instances);
+    stanli::checks::check_consistent_size(fn, "Vector of intercepts", alpha,
+                                          (size_t)s.n_instances);
   }
 }
 
@@ -192,9 +185,9 @@ inline void set_glm_disconnected(KernelCtx& ctx, int nargs) {
 
 inline void check_finite_intercept(const char* fn, const Desc& alpha) {
   if (alpha.len == 1)
-    stan::math::check_finite(fn, "Intercept", alpha.data[0]);
+    stanli::checks::check_finite(fn, "Intercept", alpha.data[0]);
   else
-    stan::math::check_finite(
+    stanli::checks::check_finite(
         fn, "Intercept",
         Eigen::Map<const Eigen::VectorXd>(alpha.data, alpha.len));
 }
@@ -220,10 +213,10 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
 
   if (!all_binary_int(ctx.idata, s.y_len)) {
     if (s.scalar_y)
-      stan::math::check_bounded(kFn, "Vector of dependent variables",
-                                ctx.idata[0], 0, 1);
+      stanli::checks::check_bounded(kFn, "Vector of dependent variables",
+                                    ctx.idata[0], 0, 1);
     else
-      stan::math::check_bounded(
+      stanli::checks::check_bounded(
           kFn, "Vector of dependent variables",
           Eigen::Map<const Eigen::VectorXi>(ctx.idata, s.y_len), 0, 1);
   }
@@ -284,7 +277,7 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
 
   const double logp = lp_sum.value();
   if (!std::isfinite(logp)) {
-    stan::math::check_finite(
+    stanli::checks::check_finite(
         kFn, "Weight vector",
         Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
     check_finite_intercept(kFn, ctx.in[1]);
@@ -292,8 +285,8 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
       const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
       eta_buf[i] *= (yi ? 1.0 : -1.0);
     }
-    stan::math::check_finite(kFn, "Matrix of independent variables",
-                             Eigen::Map<const Eigen::VectorXd>(eta_buf, N));
+    stanli::checks::check_finite(kFn, "Matrix of independent variables",
+                                 Eigen::Map<const Eigen::VectorXd>(eta_buf, N));
   }
 
   ctx.out.data[0] = logp;
@@ -318,10 +311,10 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
 
   if (!all_nonnegative_int(ctx.idata, s.y_len)) {
     if (s.scalar_y)
-      stan::math::check_nonnegative(kFn, "Vector of dependent variables",
-                                    ctx.idata[0]);
+      stanli::checks::check_nonnegative(kFn, "Vector of dependent variables",
+                                        ctx.idata[0]);
     else
-      stan::math::check_nonnegative(
+      stanli::checks::check_nonnegative(
           kFn, "Vector of dependent variables",
           Eigen::Map<const Eigen::VectorXi>(ctx.idata, s.y_len));
   }
@@ -377,12 +370,13 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
 
   const double d_total = d_sum.value();
   if (!std::isfinite(d_total)) {
-    stan::math::check_finite(
+    stanli::checks::check_finite(
         kFn, "Weight vector",
         Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
     check_finite_intercept(kFn, ctx.in[1]);
-    stan::math::check_finite(kFn, "Matrix of independent variables",
-                             Eigen::Map<const Eigen::VectorXd>(theta_buf, N));
+    stanli::checks::check_finite(
+        kFn, "Matrix of independent variables",
+        Eigen::Map<const Eigen::VectorXd>(theta_buf, N));
   }
 
   // Match Stan Math's poisson_log_glm_lpmf exact normalization: scalar y
@@ -414,7 +408,7 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
   check_glm_sizes(kFn, s, ctx, true);
 
   if (!all_finite(ctx.in[2].data, ctx.in[2].len))
-    stan::math::check_finite(
+    stanli::checks::check_finite(
         kFn, "Weight vector",
         Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
   if (!all_finite(ctx.in[1].data, ctx.in[1].len))
@@ -428,18 +422,19 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
 
   if (!all_nonnegative_int(ctx.idata, s.y_len)) {
     if (s.scalar_y)
-      stan::math::check_nonnegative(kFn, "Failures variables", ctx.idata[0]);
+      stanli::checks::check_nonnegative(kFn, "Failures variables",
+                                        ctx.idata[0]);
     else
-      stan::math::check_nonnegative(
+      stanli::checks::check_nonnegative(
           kFn, "Failures variables",
           Eigen::Map<const Eigen::VectorXi>(ctx.idata, s.y_len));
   }
   if (!all_positive_finite(ctx.in[3].data, ctx.in[3].len)) {
     if (ctx.in[3].len == 1)
-      stan::math::check_positive_finite(kFn, "Precision parameter",
-                                        ctx.in[3].data[0]);
+      stanli::checks::check_positive_finite(kFn, "Precision parameter",
+                                            ctx.in[3].data[0]);
     else
-      stan::math::check_positive_finite(
+      stanli::checks::check_positive_finite(
           kFn, "Precision parameter",
           Eigen::Map<const Eigen::VectorXd>(ctx.in[3].data, ctx.in[3].len));
   }
@@ -473,8 +468,9 @@ void neg_binomial_2_log_glm_fwd(KernelCtx& ctx) {
   compute_linear_predictor(s, ctx.in[0].data, ctx.in[1].data, ctx.in[1].len,
                            ctx.in[2].data, theta_buf);
   if (!all_finite(theta_buf, N))
-    stan::math::check_finite(kFn, "Matrix of independent variables",
-                             Eigen::Map<const Eigen::VectorXd>(theta_buf, N));
+    stanli::checks::check_finite(
+        kFn, "Matrix of independent variables",
+        Eigen::Map<const Eigen::VectorXd>(theta_buf, N));
 
   const bool include_y_const = !mode.propto;
   const bool include_phi_const = !mode.propto || active_phi;
@@ -649,23 +645,23 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   const unsigned mask = mode.active & 0x1fu;
 
   if (y.len != 1 && y.len != N)
-    stan::math::check_consistent_size(kFn, "Vector of dependent variables",
-                                      GlmCVec(y.data, y.len), (size_t)N);
+    stanli::checks::check_consistent_size(kFn, "Vector of dependent variables",
+                                          GlmCVec(y.data, y.len), (size_t)N);
   if (beta.len != cols)
-    stan::math::check_consistent_size(
+    stanli::checks::check_consistent_size(
         kFn, "Weight vector", GlmCVec(beta.data, beta.len), (size_t)cols);
   if (sigma.len != 1 && sigma.len != N)
-    stan::math::check_consistent_size(kFn, "Vector of scale parameters",
-                                      GlmCVec(sigma.data, sigma.len),
-                                      (size_t)N);
+    stanli::checks::check_consistent_size(kFn, "Vector of scale parameters",
+                                          GlmCVec(sigma.data, sigma.len),
+                                          (size_t)N);
   if (alpha.len != 1 && alpha.len != N)
-    stan::math::check_consistent_size(
+    stanli::checks::check_consistent_size(
         kFn, "Vector of intercepts", GlmCVec(alpha.data, alpha.len), (size_t)N);
   if (sigma.len == 1)
-    stan::math::check_positive_finite(kFn, "Scale vector", sigma.data[0]);
+    stanli::checks::check_positive_finite(kFn, "Scale vector", sigma.data[0]);
   else
-    stan::math::check_positive_finite(kFn, "Scale vector",
-                                      GlmCVec(sigma.data, sigma.len));
+    stanli::checks::check_positive_finite(kFn, "Scale vector",
+                                          GlmCVec(sigma.data, sigma.len));
 
   // The partials' slots, in normal_id_glm_scratch's layout.
   const bool record = !values_only(ctx) && ctx.scratch != nullptr;
@@ -776,14 +772,15 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
 
   if (!std::isfinite(y_scaled_sq_sum)) {
     if (y.len == 1)
-      stan::math::check_finite(kFn, "Vector of dependent variables", y.data[0]);
+      stanli::checks::check_finite(kFn, "Vector of dependent variables",
+                                   y.data[0]);
     else
-      stan::math::check_finite(kFn, "Vector of dependent variables",
-                               GlmCVec(y.data, y.len));
-    stan::math::check_finite(kFn, "Weight vector", beta_v);
+      stanli::checks::check_finite(kFn, "Vector of dependent variables",
+                                   GlmCVec(y.data, y.len));
+    stanli::checks::check_finite(kFn, "Weight vector", beta_v);
     check_finite_intercept(kFn, alpha);
-    stan::math::check_finite(kFn, "Matrix of independent variables",
-                             y_scaled_sq_sum);
+    stanli::checks::check_finite(kFn, "Matrix of independent variables",
+                                 y_scaled_sq_sum);
   }
 
   double logp = 0.0;
