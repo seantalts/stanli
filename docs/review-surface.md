@@ -27,7 +27,7 @@ python3 tools/check_review_surface.py --write
 
 | Path | Scope | Invariant | What to check (60s) |
 | --- | ---: | --- | --- |
-| [`.github/workflows/wheels.yml`](../.github/workflows/wheels.yml) | >300 * | Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow. | PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks. **Read focus:** changes, static_checks, asan-jit, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release. |
+| [`.github/workflows/wheels.yml`](../.github/workflows/wheels.yml) | >300 * | Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow. | PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks. **Read focus:** changes, static_checks, asan, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release. |
 | [`tools/check_versions.sh`](../tools/check_versions.sh) | full | Python, runtime header, JS package, R package, and R runtime pin move in lockstep. | Every shipped package manifest is read and verified before release. |
 | [`tools/build_cran_tarball.py`](../tools/build_cran_tarball.py) | >300 * | Builds and checks the self-contained CRAN source tarball with exact CMake flags/sources. | DEPENDENCY_VERSIONS, DEFINES, and traced source lists stay aligned with CMakeLists.txt. **Read focus:** runtime_sources(), veclift_sources(), bundled_sources(), and DEFINES/DEPENDENCY_VERSIONS. |
 | [`deps/pins.env`](../deps/pins.env) | full | Single source of truth for pinned Stan, Stan Math, stanc3, BridgeStan, OCaml, and Dune versions. | Bumps update exact SHAs and match upstream release tags/checksums. |

@@ -94,7 +94,7 @@
       "category": "release_and_governance",
       "invariant": "Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow.",
       "check": "PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks.",
-      "read_focus": "changes, static_checks, asan-jit, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
+      "read_focus": "changes, static_checks, asan, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
     },
     {
       "path": "tools/check_versions.sh",

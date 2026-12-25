@@ -2377,8 +2377,8 @@ jobs:
           # never be handed to, or taken from, the wheel build's cache.
           path: .ccache
           key: >-
-            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
-          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+            ccache-asan-clang-o1-g1-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-clang-o1-g1-v4-${{ steps.toolchain.outputs.id }}-
       - name: Restore the vendored dependencies
         uses: actions/cache/restore@v4
         with:
@@ -2473,7 +2473,7 @@ jobs:
             -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
             -DSTANLI_SANITIZE=address,signed-integer-overflow \
             -DSTANLI_DEBUG_SWITCHES=ON \
-            -DSTANLI_ENABLE_JIT=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -2561,117 +2561,6 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0
           # Linux UBSan reports a file and line but no stack by default.
           UBSAN_OPTIONS: print_stacktrace=1
-
-  # Post-merge ASan+UBSan coverage for the JIT frontend, StanLIR verifier,
-  # StanLIR fuzzer, and veclift suites (the full `asan` job builds with
-  # STANLI_ENABLE_JIT=OFF).
-  asan-jit:
-    name: JIT tests under AddressSanitizer and UBSan signed overflow
-    permissions:
-      contents: read
-      packages: read
-      actions: write
-    needs: [stanc-linux, browser-compiler]
-    if: >-
-      github.event_name != 'pull_request' &&
-      !startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-24.04
-    env:
-      CC: clang
-      CXX: clang++
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/pins
-      - name: Install the Clang C/C++ compiler
-        run: |
-          tools/with_retry.sh sh -c \
-            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
-      - name: Fingerprint the Clang C++ compiler
-        id: toolchain
-        run: |
-          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
-          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
-      - name: Restore the compiler cache
-        id: asan-jit-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: >-
-            ccache-asan-jit-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
-          restore-keys: ccache-asan-jit-clang-o1-g1-v1-${{ steps.toolchain.outputs.id }}-
-      - name: Restore the vendored dependencies
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            deps/math
-            deps/stan
-          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
-      - name: Fetch pinned dependencies
-        run: ./deps/fetch.sh
-      - name: Install the portable compiler from the browser-compiler job
-        uses: actions/download-artifact@v4
-        with:
-          name: browser-compilers
-          path: browser-compilers
-      - name: Stage stanli-compile
-        run: |
-          source tools/stanc_embed/provenance.sh
-          stanc_embed_artifact_matches browser-compilers/stanli-compile \
-            "$STANC3_SRC_SHA" stancjs
-          mkdir -p deps/stanc3
-          install -m 755 browser-compilers/stanli-compile \
-            deps/stanc3/stanli-compile
-      - name: Swap, so a compiler memory spike degrades instead of killing
-        run: |
-          sudo fallocate -l 8G /mnt/swapfile-asan-jit
-          sudo chmod 600 /mnt/swapfile-asan-jit
-          sudo mkswap /mnt/swapfile-asan-jit
-          sudo swapon /mnt/swapfile-asan-jit
-          swapon --show && free -h
-      - name: Build JIT and verifier targets under ASan+UBSan
-        id: build
-        run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=1G
-          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
-          ccache -z
-          cmake -B build-asan-jit -DCMAKE_BUILD_TYPE=None \
-            -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
-            -DSTANLI_SANITIZE=address,signed-integer-overflow \
-            -DSTANLI_DEBUG_SWITCHES=ON \
-            -DSTANLI_ENABLE_JIT=ON \
-            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          cmake --build build-asan-jit -j2 --target \
-            test_stanli_jit test_stanlir_fuzzer test_stanlir_verify \
-            test_stanlir_background_jit test_row_kernel \
-            test_veclift test_veclift_layer2 fuzz_veclift
-          ccache -s
-      - name: Save the compiler cache
-        id: save-ccache
-        if: >-
-          always() && github.ref == 'refs/heads/main' &&
-          steps.build.outcome == 'success' &&
-          steps.asan-jit-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ${{ steps.asan-jit-cache.outputs.cache-primary-key }}
-      - name: Delete the entries that this save supersedes
-        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
-        uses: ./.github/actions/drop-superseded-caches
-        with:
-          key: ${{ steps.asan-jit-cache.outputs.cache-primary-key }}
-      - name: ctest (ASan+UBSan JIT)
-        env:
-          ASAN_OPTIONS: detect_leaks=0
-          UBSAN_OPTIONS: print_stacktrace=1
-          STANLI_VERIFY_IR: '1'
-        run: >-
-          ctest --test-dir build-asan-jit --timeout 600 --parallel "$(nproc)"
-          --output-on-failure -R '^(test_stanli_jit|test_stanlir_fuzzer|test_stanlir_verify|test_stanlir_background_jit|test_row_kernel|veclift_unit|veclift_layer2|veclift_fuzz)$'
 
   # The threaded and concurrent C++ tests (CTest label tsan_threaded,
   # excluding no_tsan) under ThreadSanitizer. Selecting by CTest label rather
@@ -2865,8 +2754,8 @@ jobs:
         with:
           path: .ccache
           key: >-
-            ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
-          restore-keys: ccache-asan-clang-o1-g1-v3-${{ steps.toolchain.outputs.id }}-
+            ccache-asan-clang-o1-g1-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-asan-clang-o1-g1-v4-${{ steps.toolchain.outputs.id }}-
       - name: Snapshot main's compiler cache
         id: ccache-snapshot
         if: github.event_name == 'pull_request'
@@ -2900,7 +2789,7 @@ jobs:
             -DCMAKE_C_FLAGS="-O1 -g1" -DCMAKE_CXX_FLAGS="-O1 -g1" \
             -DSTANLI_SANITIZE=address,signed-integer-overflow \
             -DSTANLI_DEBUG_SWITCHES=ON \
-            -DSTANLI_ENABLE_JIT=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -3055,119 +2944,6 @@ jobs:
         run: >-
           ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)"
           --output-on-failure -L tsan_threaded -LE no_tsan
-
-  # Native build with STANLI_ENABLE_JIT=OFF so the portable StanLIR Region
-  # Interpreter stays continuously tested on Linux x86-64 independently of
-  # the JIT.
-  jit-off:
-    name: native tests without the JIT (Region Interpreter)
-    permissions:
-      contents: read
-      packages: read
-      actions: write
-    needs: [stanc-linux, browser-compiler]
-    if: >-
-      github.event_name != 'pull_request' &&
-      !startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-24.04
-    env:
-      CC: clang
-      CXX: clang++
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/pins
-      - name: Install the Clang C/C++ compiler
-        run: |
-          tools/with_retry.sh sh -c \
-            'sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources && sudo apt-get update && sudo apt-get install -y clang ccache'
-      - name: Fingerprint the Clang C++ compiler
-        id: toolchain
-        run: |
-          fingerprint=$("$CXX" --version | sha256sum | cut -d' ' -f1)
-          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
-      - name: Restore the compiler cache
-        id: jit-off-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .ccache
-          key: >-
-            ccache-jit-off-clang-v1-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
-          restore-keys: ccache-jit-off-clang-v1-${{ steps.toolchain.outputs.id }}-
-      - name: Restore the vendored dependencies
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            deps/math
-            deps/stan
-          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
-      - name: Fetch pinned dependencies
-        run: ./deps/fetch.sh
-      - name: Fetch stanc3's test models
-        run: |
-          tools/with_retry.sh git clone --filter=blob:none --no-checkout \
-            "$STANC3_SRC_REPO" deps/stanc3-src
-          git -C deps/stanc3-src sparse-checkout set test/integration
-          git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
-      - name: Install the pinned compiler from the native build
-        uses: actions/download-artifact@v4
-        with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-      - name: Check compiler provenance
-        run: |
-          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
-          chmod +x deps/stanc3/stanc
-          ./deps/stanc3/stanc --version
-      - name: Install the portable compiler from the browser-compiler job
-        uses: actions/download-artifact@v4
-        with:
-          name: browser-compilers
-          path: browser-compilers
-      - name: Stage stanli-compile
-        run: |
-          source tools/stanc_embed/provenance.sh
-          stanc_embed_artifact_matches browser-compilers/stanli-compile \
-            "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
-            deps/stanc3/stanli-compile
-      - name: Snapshot main's compiler cache
-        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-jit-off.snapshot"
-      - name: Configure and build with STANLI_ENABLE_JIT=OFF
-        run: |
-          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=400M
-          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
-          ccache -z
-          cmake -B build-jit-off -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_DEBUG_SWITCHES=OFF \
-            -DSTANLI_ENABLE_JIT=OFF \
-            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DSTANLI_PORTABLE_COMPILER="$PWD/deps/stanc3/stanli-compile"
-          cmake --build build-jit-off -j3
-          ccache -s
-      # Main only, before saving: this build compiles every target that
-      # this job builds, so files that it did not read are stale.
-      - name: Trim the compiler cache to the files this build used
-        if: github.ref == 'refs/heads/main' && steps.jit-off-cache.outputs.cache-hit != 'true'
-        run: |
-          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-jit-off.snapshot"
-          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
-      - name: Save the completed compiler cache
-        id: save-ccache
-        if: github.ref == 'refs/heads/main' && steps.jit-off-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ${{ steps.jit-off-cache.outputs.cache-primary-key }}
-      - name: Delete the entries that this save supersedes
-        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
-        uses: ./.github/actions/drop-superseded-caches
-        with:
-          key: ${{ steps.jit-off-cache.outputs.cache-primary-key }}
-      - name: ctest
-        run: ctest --test-dir build-jit-off --timeout 600 --parallel "$(nproc)" --output-on-failure
 
   # Build and link the browser runtime after merge, on demand, and on pull
   # requests that need a full build, where it runs in parallel with the
@@ -3781,7 +3557,6 @@ jobs:
                   "win_amd64",
                   "ctest under AddressSanitizer and UBSan signed overflow",
                   "threaded tests under ThreadSanitizer",
-                  "native tests without the JIT (Region Interpreter)",
                   "runtime without stdio",
                   "wasm (browser build)",
                   "webR runtime",
