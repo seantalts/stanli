@@ -134,13 +134,16 @@ void check_cell(const std::string& label, const std::string& src,
                 const RefFn& ref_fn, bool check_fd = true, double tol = 1e-10) {
   ++g_cells_run;
   CompiledModel cm = compile_source(label, src, data_json);
+  const bool with_jit = ir::jit_available();
   for (size_t pi = 0; pi < points.size(); ++pi) {
     const std::string tag = label + " pt" + std::to_string(pi);
     const std::vector<double>& p = points[pi];
     const Eval interp = eval_interp(*cm.program.program, p);
-    const Eval jit = eval_jit(*cm.program.program, p, tag);
-    check_close(tag + " jit==interp lp", jit.lp, interp.lp, 1e-12);
-    check_vec_close(tag + " jit==interp grad", jit.grad, interp.grad, 1e-12);
+    if (with_jit) {
+      const Eval jit = eval_jit(*cm.program.program, p, tag);
+      check_close(tag + " jit==interp lp", jit.lp, interp.lp, 1e-12);
+      check_vec_close(tag + " jit==interp grad", jit.grad, interp.grad, 1e-12);
+    }
     if (ref_fn) {
       const Eval want = ref_fn(p);
       check_close(tag + " interp lp vs ref", interp.lp, want.lp, tol);
@@ -148,7 +151,7 @@ void check_cell(const std::string& label, const std::string& src,
     }
     if (check_fd) {
       const std::vector<double> fd = central_fd(*cm.program.program, p);
-      check_vec_close(tag + " grad vs fd", jit.grad, fd, 1e-5);
+      check_vec_close(tag + " grad vs fd", interp.grad, fd, 1e-5);
     }
   }
 }
@@ -160,32 +163,43 @@ void check_throw_pair(const std::string& label, const std::string& src,
                       const std::string& msg_substr = "") {
   ++g_cells_run;
   CompiledModel cm = compile_source(label, src, data_json);
+  const bool with_jit = ir::jit_available();
   // Untaken branch must succeed on both engines and match.
   const Eval gi = eval_interp(*cm.program.program, good_p);
-  const Eval gj = eval_jit(*cm.program.program, good_p, label + " good");
   expect_true(label + " good finite", std::isfinite(gi.lp));
-  check_close(label + " good jit==interp lp", gj.lp, gi.lp, 1e-12);
-  check_vec_close(label + " good jit==interp grad", gj.grad, gi.grad, 1e-12);
+  if (with_jit) {
+    const Eval gj = eval_jit(*cm.program.program, good_p, label + " good");
+    check_close(label + " good jit==interp lp", gj.lp, gi.lp, 1e-12);
+    check_vec_close(label + " good jit==interp grad", gj.grad, gi.grad, 1e-12);
+  }
   // Taken branch must throw on both engines.
-  bool ithrew = false, jthrew = false;
-  std::string imsg, jmsg;
+  bool ithrew = false;
+  std::string imsg;
   try {
     (void)eval_interp(*cm.program.program, bad_p);
   } catch (const std::exception& e) {
     ithrew = true;
     imsg = e.what();
   }
-  try {
-    (void)eval_jit(*cm.program.program, bad_p, label + " bad", true);
-  } catch (const std::exception& e) {
-    jthrew = true;
-    jmsg = e.what();
-  }
   expect_true(label + " interp threw", ithrew);
-  expect_true(label + " jit threw", jthrew);
   if (!msg_substr.empty()) {
-    expect_true(label + " interp msg", imsg.find(msg_substr) != std::string::npos);
-    expect_true(label + " jit msg", jmsg.find(msg_substr) != std::string::npos);
+    expect_true(label + " interp msg",
+                imsg.find(msg_substr) != std::string::npos);
+  }
+  if (with_jit) {
+    bool jthrew = false;
+    std::string jmsg;
+    try {
+      (void)eval_jit(*cm.program.program, bad_p, label + " bad", true);
+    } catch (const std::exception& e) {
+      jthrew = true;
+      jmsg = e.what();
+    }
+    expect_true(label + " jit threw", jthrew);
+    if (!msg_substr.empty()) {
+      expect_true(label + " jit msg",
+                  jmsg.find(msg_substr) != std::string::npos);
+    }
   }
 }
 
@@ -207,8 +221,7 @@ double poisson_lp(int y, double lam, double* d_lam) {
 double binomial_lp(int y, int n, double p, double* d_p) {
   *d_p += y / p - (n - y) / (1.0 - p);
   return std::lgamma(n + 1.0) - std::lgamma(y + 1.0) -
-         std::lgamma(n - y + 1.0) + y * std::log(p) +
-         (n - y) * std::log1p(-p);
+         std::lgamma(n - y + 1.0) + y * std::log(p) + (n - y) * std::log1p(-p);
 }
 
 double bernoulli_lp(int y, double p, double* d_p) {
@@ -251,9 +264,8 @@ double log_mix_eval(double lambda, double l1, double l2, double* dl1,
 void test_integer_cf_matrix() {
   // 1. Adaptive while + break + post-break mutation with NB2 / poisson /
   //    binomial / bernoulli / hypergeometric.
-  check_cell(
-      "int_while_break_nb2_all",
-      R"(
+  check_cell("int_while_break_nb2_all",
+             R"(
 data { int<lower=0> start; }
 parameters { real eta; }
 model {
@@ -266,23 +278,23 @@ model {
     t += 1;
   }
 })",
-      R"({"start": 2})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double lp = 0.0, g = 0.0;
-        int n = 2, t = 0;
-        while (t < 5) {
-          lp += nb2_log_lp(n, eta, 2.0, &g);
-          if (eta > 0) break;
-          n += 1;
-          t += 1;
-        }
-        return Eval{lp, {g}};
-      });
+             R"({"start": 2})", {{-0.3}, {0.4}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double lp = 0.0, g = 0.0;
+               int n = 2, t = 0;
+               while (t < 5) {
+                 lp += nb2_log_lp(n, eta, 2.0, &g);
+                 if (eta > 0) break;
+                 n += 1;
+                 t += 1;
+               }
+               return Eval{lp, {g}};
+             });
 
   // 2. Adaptive while + continue + mutation across discrete densities.
-  check_cell(
-      "int_while_continue_discrete",
-      R"(
+  check_cell("int_while_continue_discrete",
+             R"(
 data { int<lower=0> start; }
 parameters { real eta; }
 model {
@@ -302,31 +314,31 @@ model {
     n += 1;
   }
 })",
-      R"({"start": 1})", {{-0.25}, {0.35}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        const double lam = std::exp(eta);
-        const double pr = sigmoid(eta);
-        double lp = 0.0, dlam = 0.0, dpr = 0.0;
-        int n = 1, t = 0;
-        while (t < 6) {
-          t += 1;
-          if (eta > 0 && t == 2) {
-            n += 2;
-            continue;
-          }
-          lp += poisson_lp(n, lam, &dlam);
-          lp += binomial_lp(1, n + 2, pr, &dpr);
-          lp += bernoulli_lp(t % 2, pr, &dpr);
-          lp += hypergeo_lp(1, 3, n + 2, 4);
-          n += 1;
-        }
-        return Eval{lp, {dlam * lam + dpr * pr * (1.0 - pr)}};
-      });
+             R"({"start": 1})", {{-0.25}, {0.35}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               const double lam = std::exp(eta);
+               const double pr = sigmoid(eta);
+               double lp = 0.0, dlam = 0.0, dpr = 0.0;
+               int n = 1, t = 0;
+               while (t < 6) {
+                 t += 1;
+                 if (eta > 0 && t == 2) {
+                   n += 2;
+                   continue;
+                 }
+                 lp += poisson_lp(n, lam, &dlam);
+                 lp += binomial_lp(1, n + 2, pr, &dpr);
+                 lp += bernoulli_lp(t % 2, pr, &dpr);
+                 lp += hypergeo_lp(1, 3, n + 2, 4);
+                 n += 1;
+               }
+               return Eval{lp, {dlam * lam + dpr * pr * (1.0 - pr)}};
+             });
 
   // 3. Rolled while (> kUnrollFlagsMax = 32 trips) with discrete densities.
-  check_cell(
-      "int_while_rolled_36",
-      R"(
+  check_cell("int_while_rolled_36",
+             R"(
 data { int<lower=0> start; }
 parameters { real eta; }
 model {
@@ -344,28 +356,28 @@ model {
     t += 1;
   }
 })",
-      R"({"start": 2})", {{-0.2}, {0.3}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        const double lam = std::exp(eta);
-        const double pr = sigmoid(eta);
-        double lp = 0.0, dlam = 0.0, dpr = 0.0;
-        int n = 2, t = 0;
-        while (t < 36) {
-          lp += poisson_lp(n % 4, lam, &dlam);
-          lp += binomial_lp(n % 2, 3, pr, &dpr);
-          lp += bernoulli_lp(t % 2, pr, &dpr);
-          lp += hypergeo_lp(n % 2, 2, 3, 3);
-          if (eta > 0 && t == 17) break;
-          n += 1;
-          t += 1;
-        }
-        return Eval{lp, {dlam * lam + dpr * pr * (1.0 - pr)}};
-      });
+             R"({"start": 2})", {{-0.2}, {0.3}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               const double lam = std::exp(eta);
+               const double pr = sigmoid(eta);
+               double lp = 0.0, dlam = 0.0, dpr = 0.0;
+               int n = 2, t = 0;
+               while (t < 36) {
+                 lp += poisson_lp(n % 4, lam, &dlam);
+                 lp += binomial_lp(n % 2, 3, pr, &dpr);
+                 lp += bernoulli_lp(t % 2, pr, &dpr);
+                 lp += hypergeo_lp(n % 2, 2, 3, 3);
+                 if (eta > 0 && t == 17) break;
+                 n += 1;
+                 t += 1;
+               }
+               return Eval{lp, {dlam * lam + dpr * pr * (1.0 - pr)}};
+             });
 
   // 4. Parameter-conditioned while (no static trip bound).
-  check_cell(
-      "int_while_param_cond",
-      R"(
+  check_cell("int_while_param_cond",
+             R"(
 data { int<lower=0> start; }
 parameters { real eta; }
 model {
@@ -379,24 +391,24 @@ model {
     t += 1;
   }
 })",
-      R"({"start": 1})", {{-0.5}, {0.4}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double lp = 0.0, g = 0.0;
-        int n = 1, t = 0;
-        double cur = 0.0;
-        while (cur < eta + 3.0 && t < 10) {
-          lp += nb2_log_lp(n, eta, 2.0, &g);
-          cur += 0.9;
-          n += 1;
-          t += 1;
-        }
-        return Eval{lp, {g}};
-      });
+             R"({"start": 1})", {{-0.5}, {0.4}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double lp = 0.0, g = 0.0;
+               int n = 1, t = 0;
+               double cur = 0.0;
+               while (cur < eta + 3.0 && t < 10) {
+                 lp += nb2_log_lp(n, eta, 2.0, &g);
+                 cur += 0.9;
+                 n += 1;
+                 t += 1;
+               }
+               return Eval{lp, {g}};
+             });
 
   // 5. for with runtime early break and for with runtime upper bound.
-  check_cell(
-      "int_for_break_and_runtime_bound",
-      R"(
+  check_cell("int_for_break_and_runtime_bound",
+             R"(
 data { int<lower=1> K; }
 parameters { real eta; }
 model {
@@ -411,27 +423,26 @@ model {
     if (eta < 0 && j == 2) break;
   }
 })",
-      R"({"K": 5})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        const double lam = std::exp(eta);
-        double lp = 0.0, dlam = 0.0, deta = 0.0;
-        int n = 0;
-        for (int i = 1; i <= 6; ++i) {
-          lp += poisson_lp(n, lam, &dlam);
-          if (eta > 0 && i == 2) break;
-          n += 1;
-        }
-        for (int j = 1; j <= 5; ++j) {
-          lp += nb2_log_lp(j, eta, 3.0, &deta);
-          if (eta < 0 && j == 2) break;
-        }
-        return Eval{lp, {dlam * lam + deta}};
-      });
+             R"({"K": 5})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               const double lam = std::exp(eta);
+               double lp = 0.0, dlam = 0.0, deta = 0.0;
+               int n = 0;
+               for (int i = 1; i <= 6; ++i) {
+                 lp += poisson_lp(n, lam, &dlam);
+                 if (eta > 0 && i == 2) break;
+                 n += 1;
+               }
+               for (int j = 1; j <= 5; ++j) {
+                 lp += nb2_log_lp(j, eta, 3.0, &deta);
+                 if (eta < 0 && j == 2) break;
+               }
+               return Eval{lp, {dlam * lam + deta}};
+             });
 
   // 6. Plain runtime if and ternary with discrete densities & dynamic index.
-  check_cell(
-      "int_runtime_if_ternary_index",
-      R"(
+  check_cell("int_runtime_if_ternary_index",
+             R"(
 data { int<lower=1> start; }
 parameters { real eta; vector[6] v; }
 model {
@@ -444,30 +455,30 @@ model {
   target += normal_lpdf(v[n] | eta, 1.0);
   target += normal_lpdf(v[m] | 0.5 * eta, 1.5);
 })",
-      R"({"start": 1})",
-      {{-0.4, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6},
-       {0.5, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6}},
-      [](const std::vector<double>& p) {
-        const double eta = p[0];
-        const int n = eta > 0 ? 3 : 1;
-        const int m = eta > 0 ? 4 : 2;
-        const double lam = std::exp(eta);
-        double lp = 0.0, deta = 0.0, dlam = 0.0;
-        std::vector<double> g(p.size(), 0.0);
-        lp += nb2_log_lp(n, eta, 2.5, &deta);
-        lp += poisson_lp(m, lam, &dlam);
-        lp += hypergeo_lp(eta > 0 ? 2 : 1, 3, m + 2, 4);
-        lp += normal_lp(p[(size_t)n], eta, 1.0, &g[(size_t)n], &deta);
-        double dhalf = 0.0;
-        lp += normal_lp(p[(size_t)m], 0.5 * eta, 1.5, &g[(size_t)m], &dhalf);
-        g[0] = deta + dlam * lam + 0.5 * dhalf;
-        return Eval{lp, g};
-      });
+             R"({"start": 1})",
+             {{-0.4, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6},
+              {0.5, 0.1, -0.2, 0.3, -0.4, 0.5, -0.6}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               const int n = eta > 0 ? 3 : 1;
+               const int m = eta > 0 ? 4 : 2;
+               const double lam = std::exp(eta);
+               double lp = 0.0, deta = 0.0, dlam = 0.0;
+               std::vector<double> g(p.size(), 0.0);
+               lp += nb2_log_lp(n, eta, 2.5, &deta);
+               lp += poisson_lp(m, lam, &dlam);
+               lp += hypergeo_lp(eta > 0 ? 2 : 1, 3, m + 2, 4);
+               lp += normal_lp(p[(size_t)n], eta, 1.0, &g[(size_t)n], &deta);
+               double dhalf = 0.0;
+               lp += normal_lp(p[(size_t)m], 0.5 * eta, 1.5, &g[(size_t)m],
+                               &dhalf);
+               g[0] = deta + dlam * lam + 0.5 * dhalf;
+               return Eval{lp, g};
+             });
 
   // 7. Dynamic indexing v[n] across break, continue, rolled while, param while.
-  check_cell(
-      "int_dyn_index_loops",
-      R"(
+  check_cell("int_dyn_index_loops",
+             R"(
 parameters { real eta; vector[6] v; }
 model {
   int n = 1;
@@ -490,39 +501,38 @@ model {
     k = (k % 6) + 1;
   }
 })",
-      "{}",
-      {{-0.3, 0.2, -0.5, 0.7, -0.1, 0.4, -0.3},
-       {0.4, 0.2, -0.5, 0.7, -0.1, 0.4, -0.3}},
-      [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double lp = 0.0, deta = 0.0, dquarter = 0.0;
-        std::vector<double> g(p.size(), 0.0);
-        int n = 1, t = 0;
-        while (t < 5) {
-          lp += normal_lp(p[(size_t)n], eta, 1.0, &g[(size_t)n], &deta);
-          if (eta > 0 && t == 1) break;
-          n = (n % 5) + 1;
-          t += 1;
-        }
-        int k = 1, s = 0;
-        while (s < 35) {
-          s += 1;
-          if (eta < 0 && s % 3 == 0) {
-            k = (k % 6) + 1;
-            continue;
-          }
-          lp += normal_lp(p[(size_t)k], 0.25 * eta, 2.0, &g[(size_t)k],
-                          &dquarter);
-          k = (k % 6) + 1;
-        }
-        g[0] = deta + 0.25 * dquarter;
-        return Eval{lp, g};
-      });
+             "{}",
+             {{-0.3, 0.2, -0.5, 0.7, -0.1, 0.4, -0.3},
+              {0.4, 0.2, -0.5, 0.7, -0.1, 0.4, -0.3}},
+             [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double lp = 0.0, deta = 0.0, dquarter = 0.0;
+               std::vector<double> g(p.size(), 0.0);
+               int n = 1, t = 0;
+               while (t < 5) {
+                 lp += normal_lp(p[(size_t)n], eta, 1.0, &g[(size_t)n], &deta);
+                 if (eta > 0 && t == 1) break;
+                 n = (n % 5) + 1;
+                 t += 1;
+               }
+               int k = 1, s = 0;
+               while (s < 35) {
+                 s += 1;
+                 if (eta < 0 && s % 3 == 0) {
+                   k = (k % 6) + 1;
+                   continue;
+                 }
+                 lp += normal_lp(p[(size_t)k], 0.25 * eta, 2.0, &g[(size_t)k],
+                                 &dquarter);
+                 k = (k % 6) + 1;
+               }
+               g[0] = deta + 0.25 * dquarter;
+               return Eval{lp, g};
+             });
 
   // 8. Invalid negative integer domain error on taken vs untaken branches.
-  check_throw_pair(
-      "int_neg_outcome_while_break",
-      R"(
+  check_throw_pair("int_neg_outcome_while_break",
+                   R"(
 parameters { real eta; }
 model {
   int n = 1;
@@ -534,22 +544,20 @@ model {
     t += 1;
   }
 })",
-      "{}", {0.3}, {-0.3});
+                   "{}", {0.3}, {-0.3});
 
-  check_throw_pair(
-      "int_neg_outcome_runtime_if",
-      R"(
+  check_throw_pair("int_neg_outcome_runtime_if",
+                   R"(
 parameters { real eta; }
 model {
   int n = 2;
   if (eta > 0) n = -1;
   target += poisson_lpmf(n | exp(eta));
 })",
-      "{}", {-0.3}, {0.3});
+                   "{}", {-0.3}, {0.3});
 
-  check_throw_pair(
-      "int_neg_outcome_rolled_while",
-      R"(
+  check_throw_pair("int_neg_outcome_rolled_while",
+                   R"(
 parameters { real eta; }
 model {
   int n = 1;
@@ -560,18 +568,17 @@ model {
     t += 1;
   }
 })",
-      "{}", {-0.3}, {0.3});
+                   "{}", {-0.3}, {0.3});
 
-  check_throw_pair(
-      "int_neg_outcome_hypergeo",
-      R"(
+  check_throw_pair("int_neg_outcome_hypergeo",
+                   R"(
 parameters { real eta; }
 model {
   int k = eta > 0 ? -1 : 1;
   target += hypergeometric_lpmf(k | 2, 3, 3);
   target += normal_lpdf(eta | 0, 1);
 })",
-      "{}", {-0.3}, {0.3});
+                   "{}", {-0.3}, {0.3});
 }
 
 // ============================================================================
@@ -580,9 +587,8 @@ model {
 void test_non_int_cf_matrix() {
   // 1. Loop-carried real scalar & vector accumulators + indexed writes across
   //    break, continue, rolled while, param-conditioned while, for, and if.
-  check_cell(
-      "real_vec_carried_while_break_continue",
-      R"(
+  check_cell("real_vec_carried_while_break_continue",
+             R"(
 parameters { real eta; }
 model {
   real acc = 0.0;
@@ -602,40 +608,39 @@ model {
   }
   target += normal_lpdf(v | acc * 0.1, 1.5);
 })",
-      "{}", {{-0.4}, {0.5}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double acc = 0.0, dacc = 0.0;
-        double v[5] = {}, dv[5] = {};
-        int t = 0;
-        while (t < 5) {
-          t += 1;
-          if (eta > 0 && t == 2) {
-            v[t - 1] = 2.0 * eta;
-            dv[t - 1] = 2.0;
-            acc += eta;
-            dacc += 1.0;
-            continue;
-          }
-          v[t - 1] = eta * t;
-          dv[t - 1] = t;
-          acc += v[t - 1];
-          dacc += dv[t - 1];
-          if (eta < 0 && t == 3) break;
-          acc += 0.5 * eta;
-          dacc += 0.5;
-        }
-        double lp = 0.0, g = 0.0;
-        for (int i = 0; i < 5; ++i) {
-          double dy = 0.0, dm = 0.0;
-          lp += normal_lp(v[i], acc * 0.1, 1.5, &dy, &dm);
-          g += dy * dv[i] + dm * 0.1 * dacc;
-        }
-        return Eval{lp, {g}};
-      });
+             "{}", {{-0.4}, {0.5}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double acc = 0.0, dacc = 0.0;
+               double v[5] = {}, dv[5] = {};
+               int t = 0;
+               while (t < 5) {
+                 t += 1;
+                 if (eta > 0 && t == 2) {
+                   v[t - 1] = 2.0 * eta;
+                   dv[t - 1] = 2.0;
+                   acc += eta;
+                   dacc += 1.0;
+                   continue;
+                 }
+                 v[t - 1] = eta * t;
+                 dv[t - 1] = t;
+                 acc += v[t - 1];
+                 dacc += dv[t - 1];
+                 if (eta < 0 && t == 3) break;
+                 acc += 0.5 * eta;
+                 dacc += 0.5;
+               }
+               double lp = 0.0, g = 0.0;
+               for (int i = 0; i < 5; ++i) {
+                 double dy = 0.0, dm = 0.0;
+                 lp += normal_lp(v[i], acc * 0.1, 1.5, &dy, &dm);
+                 g += dy * dv[i] + dm * 0.1 * dacc;
+               }
+               return Eval{lp, {g}};
+             });
 
-  check_cell(
-      "real_vec_carried_rolled_and_param_while",
-      R"(
+  check_cell("real_vec_carried_rolled_and_param_while",
+             R"(
 parameters { real eta; }
 model {
   vector[5] v = rep_vector(0.2, 5);
@@ -658,40 +663,39 @@ model {
   }
   target += normal_lpdf(v | 0.0, 1.0) + acc;
 })",
-      "{}", {{-0.25}, {0.5}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double v[5] = {0.2, 0.2, 0.2, 0.2, 0.2}, dv[5] = {};
-        double acc = 0.0, dacc = 0.0;
-        for (int t = 0; t < 36; ++t) {
-          int i = t % 5;
-          v[i] += 0.1 * eta;
-          dv[i] += 0.1;
-          acc += v[i];
-          dacc += dv[i];
-        }
-        double cur = 0.0;
-        int s = 0;
-        while (cur < eta + 2.0 && s < 8) {
-          int i = s % 5;
-          v[i] += 0.25 * eta;
-          dv[i] += 0.25;
-          acc += 0.5 * eta;
-          dacc += 0.5;
-          cur += 0.8;
-          s += 1;
-        }
-        double lp = acc, g = dacc;
-        for (int i = 0; i < 5; ++i) {
-          double dy = 0.0;
-          lp += normal_lp(v[i], 0.0, 1.0, &dy, nullptr);
-          g += dy * dv[i];
-        }
-        return Eval{lp, {g}};
-      });
+             "{}", {{-0.25}, {0.5}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double v[5] = {0.2, 0.2, 0.2, 0.2, 0.2}, dv[5] = {};
+               double acc = 0.0, dacc = 0.0;
+               for (int t = 0; t < 36; ++t) {
+                 int i = t % 5;
+                 v[i] += 0.1 * eta;
+                 dv[i] += 0.1;
+                 acc += v[i];
+                 dacc += dv[i];
+               }
+               double cur = 0.0;
+               int s = 0;
+               while (cur < eta + 2.0 && s < 8) {
+                 int i = s % 5;
+                 v[i] += 0.25 * eta;
+                 dv[i] += 0.25;
+                 acc += 0.5 * eta;
+                 dacc += 0.5;
+                 cur += 0.8;
+                 s += 1;
+               }
+               double lp = acc, g = dacc;
+               for (int i = 0; i < 5; ++i) {
+                 double dy = 0.0;
+                 lp += normal_lp(v[i], 0.0, 1.0, &dy, nullptr);
+                 g += dy * dv[i];
+               }
+               return Eval{lp, {g}};
+             });
 
-  check_cell(
-      "real_vec_for_break_runtime_if_ternary",
-      R"(
+  check_cell("real_vec_for_break_runtime_if_ternary",
+             R"(
 data { int<lower=1> K; }
 parameters { real eta; }
 model {
@@ -708,37 +712,36 @@ model {
   real bonus = eta > 0 ? 1.5 * eta : -0.5 * eta;
   target += normal_lpdf(v | bonus, 1.0);
 })",
-      R"({"K": 4})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double v[4] = {}, dv[4] = {};
-        for (int i = 1; i <= 4; ++i) {
-          v[i - 1] = eta * i;
-          dv[i - 1] = i;
-          if (eta > 0 && i == 2) break;
-        }
-        if (eta > 0) {
-          v[3] = 3.0 * eta;
-          dv[3] = 3.0;
-        } else {
-          v[3] = -2.0 * eta;
-          dv[3] = -2.0;
-        }
-        const double bonus = eta > 0 ? 1.5 * eta : -0.5 * eta;
-        const double dbonus = eta > 0 ? 1.5 : -0.5;
-        double lp = 0.0, g = 0.0;
-        for (int i = 0; i < 4; ++i) {
-          double dy = 0.0, dm = 0.0;
-          lp += normal_lp(v[i], bonus, 1.0, &dy, &dm);
-          g += dy * dv[i] + dm * dbonus;
-        }
-        return Eval{lp, {g}};
-      });
+             R"({"K": 4})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double v[4] = {}, dv[4] = {};
+               for (int i = 1; i <= 4; ++i) {
+                 v[i - 1] = eta * i;
+                 dv[i - 1] = i;
+                 if (eta > 0 && i == 2) break;
+               }
+               if (eta > 0) {
+                 v[3] = 3.0 * eta;
+                 dv[3] = 3.0;
+               } else {
+                 v[3] = -2.0 * eta;
+                 dv[3] = -2.0;
+               }
+               const double bonus = eta > 0 ? 1.5 * eta : -0.5 * eta;
+               const double dbonus = eta > 0 ? 1.5 : -0.5;
+               double lp = 0.0, g = 0.0;
+               for (int i = 0; i < 4; ++i) {
+                 double dy = 0.0, dm = 0.0;
+                 lp += normal_lp(v[i], bonus, 1.0, &dy, &dm);
+                 g += dy * dv[i] + dm * dbonus;
+               }
+               return Eval{lp, {g}};
+             });
 
   // 2. Effectful user-defined _lp functions (int, real, vector) in density
   //    args, ternary, and short-circuit && / || — evaluated at most once.
-  check_cell(
-      "lp_funcs_int_real_vector_ternary_short_circuit",
-      R"(
+  check_cell("lp_funcs_int_real_vector_ternary_short_circuit",
+             R"(
 functions {
   int int_arg_lp(real x) {
     target += 0.5 * x;
@@ -780,65 +783,64 @@ model {
   if ((eta > 0) && (cond_lp(eta) == 1)) target += 0.1 * eta;
   if ((eta > 0) || (cond_lp(eta) == 1)) target += 0.2 * eta;
 })",
-      "{}", {{-0.2}, {0.3}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double lp = 0.0, g = 0.0;
-        const auto int_arg = [&]() {
-          lp += 0.5 * eta;
-          g += 0.5;
-          return eta > 0 ? 1 : 2;
-        };
-        const auto real_arg = [&]() {
-          lp += 0.25 * eta * eta;
-          g += 0.5 * eta;
-          return 1.5 * eta;
-        };
-        const auto cond = [&]() {
-          lp += 0.7 * eta;
-          g += 0.7;
-          return eta > -0.5 ? 1 : 0;
-        };
-        int t = 0;
-        while (t < 3) {
-          lp += nb2_log_lp(int_arg(), eta, 2.0, &g);
-          double dlam = 0.0;
-          const double lam = std::exp(eta);
-          lp += poisson_lp(int_arg(), lam, &dlam);
-          g += dlam * lam;
-          double dy = 0.0;
-          lp += normal_lp(real_arg(), 0.0, 1.0, &dy, nullptr);
-          g += 1.5 * dy;
-          if (eta > 0) break;
-          t += 1;
-        }
-        if (eta > 0) {
-          lp += -0.3 * eta;
-          g += -0.3;
-          double dy0 = 0.0, dy1 = 0.0;
-          lp += normal_lp(eta, 0.0, 1.0, &dy0, nullptr);
-          lp += normal_lp(2.0 * eta, 0.0, 1.0, &dy1, nullptr);
-          g += dy0 + 2.0 * dy1;
-        }
-        const double tv = eta > 0 ? (lp += 0.25 * eta * eta, g += 0.5 * eta,
-                                       1.5 * eta)
-                                    : (lp += 0.9 * eta, g += 0.9, -0.75 * eta);
-        lp += tv;
-        g += eta > 0 ? 1.5 : -0.75;
-        if (eta > 0 && cond() == 1) {
-          lp += 0.1 * eta;
-          g += 0.1;
-        }
-        if (eta > 0 || cond() == 1) {
-          lp += 0.2 * eta;
-          g += 0.2;
-        }
-        return Eval{lp, {g}};
-      });
+             "{}", {{-0.2}, {0.3}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double lp = 0.0, g = 0.0;
+               const auto int_arg = [&]() {
+                 lp += 0.5 * eta;
+                 g += 0.5;
+                 return eta > 0 ? 1 : 2;
+               };
+               const auto real_arg = [&]() {
+                 lp += 0.25 * eta * eta;
+                 g += 0.5 * eta;
+                 return 1.5 * eta;
+               };
+               const auto cond = [&]() {
+                 lp += 0.7 * eta;
+                 g += 0.7;
+                 return eta > -0.5 ? 1 : 0;
+               };
+               int t = 0;
+               while (t < 3) {
+                 lp += nb2_log_lp(int_arg(), eta, 2.0, &g);
+                 double dlam = 0.0;
+                 const double lam = std::exp(eta);
+                 lp += poisson_lp(int_arg(), lam, &dlam);
+                 g += dlam * lam;
+                 double dy = 0.0;
+                 lp += normal_lp(real_arg(), 0.0, 1.0, &dy, nullptr);
+                 g += 1.5 * dy;
+                 if (eta > 0) break;
+                 t += 1;
+               }
+               if (eta > 0) {
+                 lp += -0.3 * eta;
+                 g += -0.3;
+                 double dy0 = 0.0, dy1 = 0.0;
+                 lp += normal_lp(eta, 0.0, 1.0, &dy0, nullptr);
+                 lp += normal_lp(2.0 * eta, 0.0, 1.0, &dy1, nullptr);
+                 g += dy0 + 2.0 * dy1;
+               }
+               const double tv =
+                   eta > 0 ? (lp += 0.25 * eta * eta, g += 0.5 * eta, 1.5 * eta)
+                           : (lp += 0.9 * eta, g += 0.9, -0.75 * eta);
+               lp += tv;
+               g += eta > 0 ? 1.5 : -0.75;
+               if (eta > 0 && cond() == 1) {
+                 lp += 0.1 * eta;
+                 g += 0.1;
+               }
+               if (eta > 0 || cond() == 1) {
+                 lp += 0.2 * eta;
+                 g += 0.2;
+               }
+               return Eval{lp, {g}};
+             });
 
   // 3. reject() and log(x) domain guards on taken vs untaken branches.
-  check_throw_pair(
-      "reject_while_break",
-      R"(
+  check_throw_pair("reject_while_break",
+                   R"(
 parameters { real eta; }
 model {
   int t = 0;
@@ -849,11 +851,10 @@ model {
     t += 1;
   }
 })",
-      "{}", {0.4}, {-0.4}, "bad path");
+                   "{}", {0.4}, {-0.4}, "bad path");
 
-  check_throw_pair(
-      "reject_rolled_while",
-      R"(
+  check_throw_pair("reject_rolled_while",
+                   R"(
 parameters { real eta; }
 model {
   int t = 0;
@@ -863,22 +864,20 @@ model {
     t += 1;
   }
 })",
-      "{}", {0.3}, {-0.3}, "rolled reject");
+                   "{}", {0.3}, {-0.3}, "rolled reject");
 
-  check_throw_pair(
-      "log_guard_runtime_if_ternary",
-      R"(
+  check_throw_pair("log_guard_runtime_if_ternary",
+                   R"(
 parameters { real eta; }
 model {
   real s = eta > 0 ? log(eta) : -eta;
   if (eta < -0.5) s += log(eta);
   target += normal_lpdf(s | 0.0, 1.0);
 })",
-      "{}", {-0.2}, {-0.8});
+                   "{}", {-0.2}, {-0.8});
 
-  check_throw_pair(
-      "log_guard_while_continue",
-      R"(
+  check_throw_pair("log_guard_while_continue",
+                   R"(
 parameters { real eta; }
 model {
   int t = 0;
@@ -891,12 +890,11 @@ model {
     if (t == 2) target += normal_lpdf(log(eta - 0.5) | 0.0, 1.0);
   }
 })",
-      "{}", {-0.3}, {0.3});
+                   "{}", {-0.3}, {0.3});
 
   // 4. Continuous densities (normal_lpdf, log_mix, pow) across all CF contexts.
-  check_cell(
-      "cont_densities_all_cf",
-      R"(
+  check_cell("cont_densities_all_cf",
+             R"(
 data { int<lower=1> K; }
 parameters { real eta; }
 model {
@@ -925,50 +923,50 @@ model {
   real z = eta > 0 ? pow(eta + 1.0, 2.0) : pow(1.0 - eta, 1.5);
   target += acc + z;
 })",
-      R"({"K": 4})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
-        const double eta = p[0];
-        double lp = 0.0, g = 0.0;
-        int t = 0;
-        while (t < 4) {
-          double d1 = 0.0, d2 = 0.0, w1 = 0.0, w2 = 0.0;
-          const double l1 = normal_lp(eta, 0.0, 1.0, &d1, nullptr);
-          const double l2 = normal_lp(eta, 1.5, 0.8, &d2, nullptr);
-          lp += log_mix_eval(0.35, l1, l2, &w1, &w2);
-          g += w1 * d1 + w2 * d2;
-          const double base = 1.2 + 0.1 * t;
-          const double pv = std::pow(base, eta);
-          lp += pv;
-          g += pv * std::log(base);
-          if (eta > 0 && t == 1) break;
-          t += 1;
-        }
-        int s = 0;
-        while (s < 35) {
-          s += 1;
-          if (eta < 0 && s == 5) {
-            lp += 0.2 * eta;
-            g += 0.2;
-            continue;
-          }
-          const double pv = std::pow(1.05, eta);
-          lp += pv * 0.01;
-          g += pv * std::log(1.05) * 0.01;
-        }
-        for (int i = 1; i <= 4; ++i) {
-          double d = 0.0;
-          lp += normal_lp(eta, i * 0.2, 1.0, &d, nullptr);
-          g += d;
-          if (eta < 0 && i == 2) break;
-        }
-        if (eta > 0) {
-          lp += std::pow(eta + 1.0, 2.0);
-          g += 2.0 * (eta + 1.0);
-        } else {
-          lp += std::pow(1.0 - eta, 1.5);
-          g += -1.5 * std::sqrt(1.0 - eta);
-        }
-        return Eval{lp, {g}};
-      });
+             R"({"K": 4})", {{-0.3}, {0.4}}, [](const std::vector<double>& p) {
+               const double eta = p[0];
+               double lp = 0.0, g = 0.0;
+               int t = 0;
+               while (t < 4) {
+                 double d1 = 0.0, d2 = 0.0, w1 = 0.0, w2 = 0.0;
+                 const double l1 = normal_lp(eta, 0.0, 1.0, &d1, nullptr);
+                 const double l2 = normal_lp(eta, 1.5, 0.8, &d2, nullptr);
+                 lp += log_mix_eval(0.35, l1, l2, &w1, &w2);
+                 g += w1 * d1 + w2 * d2;
+                 const double base = 1.2 + 0.1 * t;
+                 const double pv = std::pow(base, eta);
+                 lp += pv;
+                 g += pv * std::log(base);
+                 if (eta > 0 && t == 1) break;
+                 t += 1;
+               }
+               int s = 0;
+               while (s < 35) {
+                 s += 1;
+                 if (eta < 0 && s == 5) {
+                   lp += 0.2 * eta;
+                   g += 0.2;
+                   continue;
+                 }
+                 const double pv = std::pow(1.05, eta);
+                 lp += pv * 0.01;
+                 g += pv * std::log(1.05) * 0.01;
+               }
+               for (int i = 1; i <= 4; ++i) {
+                 double d = 0.0;
+                 lp += normal_lp(eta, i * 0.2, 1.0, &d, nullptr);
+                 g += d;
+                 if (eta < 0 && i == 2) break;
+               }
+               if (eta > 0) {
+                 lp += std::pow(eta + 1.0, 2.0);
+                 g += 2.0 * (eta + 1.0);
+               } else {
+                 lp += std::pow(1.0 - eta, 1.5);
+                 g += -1.5 * std::sqrt(1.0 - eta);
+               }
+               return Eval{lp, {g}};
+             });
 }
 
 }  // namespace
