@@ -116,6 +116,8 @@ class NumericalGatesRegistryTest(unittest.TestCase):
                 "nn_rbm1bJ100": (1e-8, False),
                 "epinow2_estimate_secondary": (2e-7, False),
                 "brms_gp": (1.5e-6, False),
+                "brms_gp_by_gr": (1.5e-6, False),
+                "brms_gp_expquad": (1.5e-6, False),
             },
         )
         self.assertEqual(

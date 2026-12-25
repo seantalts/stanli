@@ -7,6 +7,7 @@
 
 #include <stanli/jit_env.hpp>
 #include <stanli/message_sink.hpp>
+#include <stanli/poison_scratch.hpp>
 #include <stanli/stanli_jit.h>
 
 #include <algorithm>
@@ -868,6 +869,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
       std::vector<double>& area = areas[at];
       const size_t need = code.wasm_frame[entry] / 8 + 2;
       if (area.size() < need) area.resize(need);
+      poison_doubles(area.data(), need);
       void* scratch = reinterpret_cast<void*>(
           (reinterpret_cast<uintptr_t>(area.data()) + 15) & ~uintptr_t{15});
       // Every call into the module goes through JavaScript, whose

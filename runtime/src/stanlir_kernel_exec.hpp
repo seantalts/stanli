@@ -72,7 +72,9 @@ inline double* tape_alloc_scratch(TapeArena& tape, int64_t len, int64_t& pad) {
   const int64_t start = tape.f64_top;
   pad = (kScratchAlignment - start % kScratchAlignment) % kScratchAlignment;
   tape.reserve_f64(start + pad + len + 1);
-  return tape.f64 + start + pad;
+  double* const ptr = tape.f64 + start + pad;
+  poison_doubles(ptr, static_cast<size_t>(len));
+  return ptr;
 }
 
 // After the forward call: keeps the scratch on the tape with its padding as

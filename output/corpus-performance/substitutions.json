@@ -1,16 +1,25 @@
 {
-  "primary_run_id": "c497a762ae0b18ca",
-  "max_load": 6.0,
+  "primary_run_id": "29bac5f80046ebd0",
+  "max_load": 8.0,
   "reruns": [
-    "ddd33f9eddbc6faa",
-    "4e46dcb4a0e5476d"
+    "a0fdf6541e9d61af",
+    "7a67971e251f8e9e",
+    "44ef88c3b62ea7dd"
   ],
   "models": {
-    "arma11": "4e46dcb4a0e5476d",
-    "kidscore_momiq": "ddd33f9eddbc6faa",
-    "one_comp_mm_elim_abs": "ddd33f9eddbc6faa",
-    "sesame_one_pred_a": "ddd33f9eddbc6faa"
+    "aalto_grp_aov": "a0fdf6541e9d61af",
+    "aalto_grp_prior_mean": "a0fdf6541e9d61af",
+    "aalto_grp_prior_mean_var": "a0fdf6541e9d61af",
+    "aalto_lin": "a0fdf6541e9d61af",
+    "aalto_lin_std": "a0fdf6541e9d61af",
+    "aalto_lin_std_t": "a0fdf6541e9d61af",
+    "arma11": "44ef88c3b62ea7dd",
+    "ch09_m9_3": "44ef88c3b62ea7dd",
+    "logearn_height": "a0fdf6541e9d61af"
   },
-  "still_loaded": [],
+  "still_loaded": [
+    "arma11",
+    "ch09_m9_3"
+  ],
   "max_spread": 0.25
 }

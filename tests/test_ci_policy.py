@@ -655,7 +655,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         asan_ctest = self.step("san-pr-asan", "ctest (ASan+UBSan san_pr)")["run"]
         tsan_build = self.step("san-pr-tsan", "Build tsan_threaded targets under TSan (JIT on)")["run"]
         tsan_ctest = self.step("san-pr-tsan", "ctest (TSan tsan_threaded)")["run"]
-        self.assertIn("-DSTANLI_ENABLE_JIT=OFF", asan_build)
+        self.assertIn("-DSTANLI_ENABLE_JIT=ON", asan_build)
         self.assertIn("--target stanli_san_pr_tests", asan_build)
         self.assertIn("-L san_pr", asan_ctest)
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", tsan_build)
@@ -769,15 +769,14 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         ("wheels.yml", "build"): {("wheels.yml", "mac-replay")},
         ("wheels.yml", "windows"): set(),
         ("wheels.yml", "tsan"): {("wheels.yml", "san-pr-tsan")},
-        ("wheels.yml", "jit-off"): set(),
         ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan"),
                                  ("clang-ccache-seed.yml", "seed-asan")},
         ("clang-ccache-seed.yml", "seed-asan"): {("wheels.yml", "asan"),
                                                  ("wheels.yml", "san-pr-asan")},
     }
     FAMILY = {"build": "release-v4", "windows": "release-v2",
-              "tsan": "tsan-clang-o1-g1-v1", "jit-off": "jit-off-clang-v1",
-              "asan": "asan-clang-o1-g1-v3", "seed-asan": "asan-clang-o1-g1-v3"}
+              "tsan": "tsan-clang-o1-g1-v1",
+              "asan": "asan-clang-o1-g1-v4", "seed-asan": "asan-clang-o1-g1-v4"}
 
     def test_main_trims_only_caches_whose_saver_builds_everything(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -1387,7 +1386,7 @@ class CacheBudgetTest(unittest.TestCase):
                                   step.get("if", "") + job.get("if", ""))
                     following = steps[index + 1] if index + 1 < len(steps) else {}
                     self.assertEqual(following.get("uses"), self.DROP)
-        self.assertEqual(covered, 15)
+        self.assertEqual(covered, 13)
 
     def drop_script(self):
         action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")
@@ -1646,7 +1645,6 @@ class ReleasePromotionTest(unittest.TestCase):
         "win_amd64",
         "ctest under AddressSanitizer and UBSan signed overflow",
         "threaded tests under ThreadSanitizer",
-        "native tests without the JIT (Region Interpreter)",
         "runtime without stdio",
         "wasm (browser build)",
         "webR runtime",
@@ -2371,13 +2369,25 @@ class SilentFailureGuardTest(unittest.TestCase):
         self.assertIn("refs/heads/main", group)
         self.assertNotIn("dev-runtime-release", doc["jobs"])
 
-    def test_asan_jit_creates_stanc_dir_before_install(self):
-        step = next(s for s in workflow("wheels.yml")["jobs"]["asan-jit"]["steps"]
-                    if s.get("name") == "Stage stanli-compile")
-        script = step["run"]
-        self.assertIn("mkdir -p deps/stanc3", script)
-        self.assertLess(script.index("mkdir -p deps/stanc3"),
-                        script.index("install -m 755 browser-compilers/stanli-compile"))
+    def test_asan_jobs_enable_jit_and_retired_jobs_absent(self):
+        jobs = workflow("wheels.yml")["jobs"]
+        self.assertNotIn("asan-jit", jobs)
+        self.assertNotIn("jit-off", jobs)
+        asan_build = next(
+            s for s in jobs["asan"]["steps"]
+            if s.get("name") == "Build with -fsanitize=address,signed-integer-overflow"
+        )["run"]
+        san_pr_build = next(
+            s for s in jobs["san-pr-asan"]["steps"]
+            if s.get("name") == "Build san_pr targets under ASan+UBSan"
+        )["run"]
+        seed_build = next(
+            s for s in workflow("clang-ccache-seed.yml")["jobs"]["seed-asan"]["steps"]
+            if s.get("name") == "Compile the san_pr object graph under ASan+UBSan"
+        )["run"]
+        self.assertIn("-DSTANLI_ENABLE_JIT=ON", asan_build)
+        self.assertIn("-DSTANLI_ENABLE_JIT=ON", san_pr_build)
+        self.assertIn("-DSTANLI_ENABLE_JIT=ON", seed_build)
 
     def test_static_checks_verify_and_summarize_review_surface(self):
         steps = workflow("wheels.yml")["jobs"]["static_checks"]["steps"]

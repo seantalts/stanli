@@ -1763,7 +1763,11 @@ set(STANLI_TESTS
   test_jit_fused_kernels
   test_block_math_ulp
   test_gamma_inc_ulp
-  test_stanlir test_stanlir_passes test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
+  test_stanlir
+  test_stanlir_passes_algebra test_stanlir_passes_inline
+  test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
+  test_stanlir_passes_loops test_stanlir_passes_stanc
+  test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer
   test_stanlir_background_jit
@@ -1797,7 +1801,7 @@ foreach(_shard RANGE ${_stdlib_matrix_last})
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 # The end-to-end cases of pass_sink_target_add_twosum compile Stan source.
-stanli_embed_stanc(test_stanlir_passes)
+stanli_embed_stanc(test_stanlir_passes_stanc)
 # test_compiled_model compiles a Stan model with a sparse design matrix.
 stanli_embed_stanc(test_sparse_indicator_mv)
 # runtime_range_dot_source compiles Stan source.
@@ -2599,7 +2603,11 @@ endforeach()
 # (ctest -L san_pr): catches UAFs, signed overflow, and races before review
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
-  test_stanlir test_stanlir_passes test_stanlir_stage test_stanlir_verify
+  test_stanlir
+  test_stanlir_passes_algebra test_stanlir_passes_inline
+  test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
+  test_stanlir_passes_loops test_stanlir_passes_stanc
+  test_stanlir_stage test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum

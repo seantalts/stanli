@@ -49,6 +49,13 @@
       "read_focus": "scale(), check(), worst(), summarize(), and nudge()/fd_gradient()/directional()."
     },
     {
+      "path": "tools/numerical_gates.py",
+      "category": "referees",
+      "invariant": "Single source of truth for per-model replay gates, ill-conditioned floors, and documented exceptions.",
+      "check": "New or widened gates cite concrete conditioning/reference evidence and never mask real regressions.",
+      "read_focus": "DEFAULT, ILL_CONDITIONED_GATE, EXCEPTIONS entries, gate(), and floored_models()."
+    },
+    {
       "path": "tools/verify_refs.py",
       "category": "referees",
       "invariant": "Replays fixtures and posteriordb against CmdStan references without silently skipping models.",
@@ -87,7 +94,7 @@
       "category": "release_and_governance",
       "invariant": "Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow.",
       "check": "PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks.",
-      "read_focus": "changes, static_checks, asan-jit, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
+      "read_focus": "changes, static_checks, asan, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
     },
     {
       "path": "tools/check_versions.sh",
@@ -178,12 +185,6 @@
       "read_focus": "STANLI_ABI_VERSION, opts/report structs, error-handling comments, and changed declarations."
     },
     {
-      "path": "tools/exported_symbols.def",
-      "category": "api_and_boundaries",
-      "invariant": "Exact export list for the Windows DLL matching capi.h.",
-      "check": "Every public C ABI symbol is exported once with zero internal symbol leaks."
-    },
-    {
       "path": "r/src/bridge.c",
       "category": "api_and_boundaries",
       "invariant": "R-to-C-ABI bridge enforcing length checks, safe dynamic loading, and no longjmp across C++.",
@@ -210,13 +211,6 @@
       "invariant": "Validates decoded MIR arity, shape, types, and binding discipline before lowering.",
       "check": "Invalid arities, unexpanded annotations, or malformed bindings are rejected clearly.",
       "read_focus": "validate_funapp_arity(), validate_statement_shape(), validate_program_shape(), and BindingScope."
-    },
-    {
-      "path": "python/stanli/_abi.py",
-      "category": "api_and_boundaries",
-      "invariant": "Generated ctypes mirror of runtime/include/stanli/capi.h structs and signatures.",
-      "check": "Generated cleanly by tools/gen_python_abi.py; field order and types match capi.h.",
-      "read_focus": "ctypes.Structure definitions and changed argtypes/restype entries (verified by gen_python_abi.py --check)."
     },
     {
       "path": "r/NAMESPACE",

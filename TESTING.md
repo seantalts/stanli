@@ -16,7 +16,7 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
   deviation <!--gen:corpus_worst-->7.1e-13<!--/gen-->).
 - **Benchmarked corpus:** <!--gen:benchmark_models-->404<!--/gen--> application
   models are timed and numerically gated against CmdStan (median
-  gradient <!--gen:corpus_median-->3.73x<!--/gen--> faster; see
+  gradient <!--gen:corpus_median-->3.88x<!--/gen--> faster; see
   [benchmarks](docs/benchmarks.md)).
 - **Language & distributions:** stanc3's language suites (1,382 `good` and 1,200
   `bad` models), **73/73 densities**, and **108/108 CDF/LCDF/LCCDF functions**
@@ -1114,7 +1114,7 @@ To run the post-merge jobs on a branch, use
 | webR load | the WebAssembly side module | webR's loader and the C API symbols | post-merge | the R package flow |
 | no-stdio build | undefined symbols of every runtime object, including the C API's (via [`tools/check_no_stdio.sh`](tools/check_no_stdio.sh)) | the stdout/stderr, `printf`, `sprintf`, `abort`, `exit`, `assert` and `rand` symbols `R CMD check` rejects | post-merge | |
 | Windows dev setup | [`tools/dev_setup.sh`](tools/dev_setup.sh) on Windows, then CTest | the full suite on ARM64 (through `stanli-compile`), and six tests on x64 with the embedded compiler | pushes to `main`, on demand | the rest of the suite with the embedded compiler on x64 |
-| AddressSanitizer | the `san_pr` suite on relevant PRs and the full CTest suite post-merge (`STANLI_ENABLE_JIT=OFF`), compiling through `stanli-compile`, with UBSan's signed-integer-overflow check as well | no diagnostics | PR (`san_pr`) and post-merge (full suite) | a stale `vari` that points into reused arena memory, and undefined behavior other than signed overflow |
+| AddressSanitizer | the `san_pr` suite on relevant PRs and the full CTest suite post-merge (`STANLI_ENABLE_JIT=ON`), compiling through `stanli-compile`, with UBSan's signed-integer-overflow check as well | no diagnostics | PR (`san_pr`) and post-merge (full suite) | a stale `vari` that points into reused arena memory, and undefined behavior other than signed overflow |
 | input fuzzers ([`tests/fuzz`](tests/fuzz/)) | libFuzzer on the `whiten` member of the BridgeStan manifest, the sizes and arrays given to the low-rank whitening and sparse-factor functions, and data JSON, under ASan and the signed-overflow check | no crash or diagnostic | nightly, Linux x86-64, 5 minutes per target. Every CTest run replays the seed corpora | inputs that take longer than 5 minutes to reach |
 | ThreadSanitizer | all tests carrying the `tsan_threaded` CTest label (`STANLI_TSAN_THREADED_TESTS` in `CMakeLists.txt`, excluding `no_tsan`) | no diagnostics | PR (`san_pr`) and post-merge | the other tests |
 | bundled compiler | `r/inst/js/stanc.js`, and the compiler loaded in a browser worker, in webR and through V8 in R | a fresh build, byte for byte, and expected compile results | PR | |

@@ -13,6 +13,7 @@
 
 #include <stanli/kernel_call.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/poison_scratch.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
 #include <cmath>
@@ -662,6 +663,19 @@ void h_zero(double* dst, int64_t n) noexcept {
   std::memset(dst, 0, (size_t)n * sizeof(double));
 }
 
+#ifdef STANLI_HAVE_POISON_SCRATCH
+static inline void poison_block_bank(double* ptr, int64_t bytes) noexcept {
+  if (!ptr || bytes <= 0 || !poison_scratch_enabled()) return;
+  const size_t ub = static_cast<size_t>(bytes);
+  poison_doubles_unchecked(ptr, ub / sizeof(double));
+  if (const size_t rem = ub % sizeof(double); rem != 0)
+    poison_bytes_unchecked(reinterpret_cast<unsigned char*>(ptr) + (ub - rem),
+                           rem);
+}
+#else
+static inline void poison_block_bank(double*, int64_t) noexcept {}
+#endif
+
 double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
   auto* cache = f ? static_cast<FrameOpCache*>(f->op_cache) : nullptr;
   if (!cache) {
@@ -672,7 +686,10 @@ double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
       return nullptr;
     }
   }
-  if (cache->block_bank_cap >= bytes) return cache->block_bank;
+  if (cache->block_bank_cap >= bytes) {
+    poison_block_bank(cache->block_bank, bytes);
+    return cache->block_bank;
+  }
   try {
     const int64_t n = bytes / 8 + 16;
     cache->block_bank_raw.reset(new double[(size_t)n]());
@@ -680,6 +697,7 @@ double* h_block_bank(IrFrame* f, int64_t bytes) noexcept {
         (reinterpret_cast<uintptr_t>(cache->block_bank_raw.get()) + 63) &
         ~uintptr_t{63});
     cache->block_bank_cap = bytes;
+    poison_block_bank(cache->block_bank, bytes);
     return cache->block_bank;
   } catch (...) {
     cache->block_bank_cap = 0;

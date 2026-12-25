@@ -256,7 +256,7 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
     `keep_precision` stores the repaired Q' on the report as a dense array.
     """
     _experimental("Laplace whitening", _LAPLACE_WHITENING_ADVICE)
-    t0 = time.time()
+    t0 = time.perf_counter()
     if repair not in _REPAIRS:
         raise ValueError('repair must be "abs", "abs_dense" or "clip"')
     if hessian not in ("coloured", "dense"):
@@ -323,6 +323,6 @@ def laplace_whiten(model, latent=None, *, init=None, seed=None, max_outer=60,
         nnz_L=rep.nnz, ordering="amd", perm=out["perm"],
         L=_report_factor(out, n),
         gradients=gradients, pathfinder_seconds=pathfinder_seconds,
-        wall_seconds=time.time() - t0, outer=outer,
+        wall_seconds=time.perf_counter() - t0, outer=outer,
         precision=out["precision"], rank=rep.rank, n_colors=rep.n_colors,
         hessian=hessian, repair=repair, seed=seed)

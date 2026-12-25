@@ -225,12 +225,20 @@ EXCEPTIONS: dict[str, ModelException] = {
             "(stanli is strictly closer at both points; lp agrees to 4.1e-14 and grad[0..2] to 5.4e-13)")),
     ),
     "brms_gp_expquad": ModelException(
+        bench_gate=Gate(ILL_CONDITIONED_GATE, lp_only=False, reason=(
+            "cholesky_decompose of a jittered exp-quad covariance whose smallest pivot is 3.7e-12: "
+            "a 1-2 ULP shift in exp_tab_vec moves the latent-GP gradient by up to 1.14e-8 across "
+            "the 10 benchmark points, over 130x below ILL_CONDITIONED_GATE")),
         ill_conditioned=(
             "cholesky_decompose of a jittered exp-quad covariance whose "
             "smallest pivot is 3.7e-12"),
         hp_diagnosis="Cholesky pivot 3.7e-12; reference converged (80 against 160 digits)",
     ),
     "brms_gp_by_gr": ModelException(
+        bench_gate=Gate(ILL_CONDITIONED_GATE, lp_only=False, reason=(
+            "cholesky_decompose of five jittered exp-quad covariances whose smallest pivot is 1.8e-12: "
+            "a 1-2 ULP shift in exp_tab_vec moves the latent-GP gradient by up to 7.45e-9 across "
+            "the 10 benchmark points, over 200x below ILL_CONDITIONED_GATE")),
         ill_conditioned=(
             "cholesky_decompose of five jittered exp-quad covariances whose "
             "smallest pivot is 1.8e-12"),
