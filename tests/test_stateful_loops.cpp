@@ -1110,7 +1110,9 @@ Eval eval_grad_jit(const ir::StanLirProgram& prog, double eta,
   e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
   e.write_array = prog.plain_fn;
   auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
-  expect_true(label + " JIT compiled", jit && jit->compiled());
+  const bool expect_native = ir::jit_available();
+  if (expect_native)
+    expect_true(label + " JIT compiled", jit && jit->compiled());
   runner.set_jit(jit);
   Eval out;
   out.grad.assign(1, 0.0);
@@ -1118,10 +1120,12 @@ Eval eval_grad_jit(const ir::StanLirProgram& prog, double eta,
     out.lp = runner.gradient(&eta, 1.0, out.grad.data());
   } catch (const std::domain_error&) {
     if (!expect_domain_error) throw;
-    expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
+    if (expect_native)
+      expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
     throw;
   }
-  expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
+  if (expect_native)
+    expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
   return out;
 }
 
