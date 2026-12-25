@@ -10,7 +10,6 @@ and delivers multiple waves of SIMD, tiling, loop-pass, and linear-algebra
 improvements — along with a rebase onto upstream `stanc3`, R `stanc.js`
 compile-time caching, hardened R `bridgesampling` integration, and
 self-contained shareable browser demo links.
-<!-- Final refreshed M3 Ultra 404-model benchmark numbers inserted at release integration. -->
 
 ### Performance
 
@@ -52,8 +51,19 @@ self-contained shareable browser demo links.
 - **Refreshed 404-model corpus benchmarks (#940, #942, #943, #947, #948):**
   - Wave 4 lifted the M3 Ultra 404-model suite to **3.90x median** faster gradients
     than CmdStan (up from **3.69x** in #942 and **3.88x** in #947).
-  - *(Final `0.45.0` M3 Ultra refresh numbers on the post-Wave-6 release tree to be
-    inserted here.)*
+  - Final `0.45.0` M3 Ultra 404-model refresh (run `17e08ea0a5ec2a4d`, after
+    retiring `stanc3` O1 and landing the Bernoulli GLM gather/AVX2 and
+    allocation-free `pure_nuts` optimizations): **3.87x median** / **4.70x
+    geomean** faster gradients than CmdStan (**41x median** / **34x geomean**
+    total sampling proxy; top gains include `examplemodels_radon_group`
+    **-28.4%**, `arma11` **-18.8%**, `ch09_m9_3` **-17.7%**, `brms_vonmises`
+    **-14.1%**, `brms_pois_re2` **-13.7%**, and `garch11` **-12.0%**).
+  - On Bob Carpenter's Discourse #42259 hierarchical varying-intercepts
+    logistic regression (8 chains, 10,000 draws, `DEBUG_SWITCHES=OFF`),
+    64-bit Stanli samples in **1.85 s** (**14,944 bulk ESS/s**, **0.03 s** cold
+    compile) on M3 Ultra (**2.32x** faster than CmdStan, **2.09x** NumPyro x64,
+    **2.03x** BlackJAX x64) and **2.65 s** (**10,394 bulk ESS/s**, **0.02 s**
+    cold compile) on Intel i9-13900K.
 
 ### Breaking Changes
 
