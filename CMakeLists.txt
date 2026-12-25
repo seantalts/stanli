@@ -487,10 +487,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
   endif()
   if(_stanli_align_flags)
     # The matrix_solve files were not part of matrix_fns.cpp and keep the
-    # default.
+    # default; unity_probability.cpp is excluded because aligning it regressed
+    # brms_mm and brms_mm_weights in x86-64 ABBA sweeps.
     set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES}
       runtime/kernels/densities_cdf_a.cpp
-      runtime/kernels/unity_probability.cpp
       runtime/kernels/unity_kernels_misc.cpp
       runtime/kernels/fused_glm_gather.cpp
       runtime/src/block_math.cpp)
