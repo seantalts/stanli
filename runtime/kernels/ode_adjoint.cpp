@@ -153,6 +153,14 @@ class DirectAdjoint {
     seed_.resize((size_t)S);
     vjp_y_.resize((size_t)S);
     vjp_yB_.resize((size_t)S);
+    use_jac_cache_ = !spec.prog->has_effect && S <= kMaxCachedJacStates;
+    jac_cache_valid_ = false;
+    if (use_jac_cache_) {
+      jac_y_.resize((size_t)S);
+      jac_Jy_.resize((size_t)(S * S));
+      jac_Jth_.resize((size_t)(S * std::max<int64_t>(1, L.n_theta)));
+      jac_f_.resize((size_t)S);
+    }
     cb_err_.clear();
     // Stan Math checks the parameters and data once its solver exists, and
     // the right-hand side's length at its first call; neither can fail in
@@ -406,8 +414,10 @@ class DirectAdjoint {
     if (!a_backward_) throw std::bad_alloc();
     ls_forward_ = SUNLinSol_Dense(nv_forward_, a_forward_, context_);
     if (!ls_forward_) throw std::bad_alloc();
+    use_fixed_dense_linsol(ls_forward_, S_);
     ls_backward_ = SUNLinSol_Dense(nv_backward_, a_backward_, context_);
     if (!ls_backward_) throw std::bad_alloc();
+    use_fixed_dense_linsol(ls_backward_, S_);
     mem_ = CVodeCreate(c.solver_forward, context_);
     if (!mem_)
       throw std::runtime_error("CVodeCreate failed to allocate memory");
@@ -511,6 +521,27 @@ class DirectAdjoint {
       std::memcpy(dst, src, static_cast<size_t>(n) * sizeof(double));
     }
   }
+  static constexpr int64_t kMaxCachedJacStates = 8;
+  // Populate (jac_Jy_, jac_Jth_) at (t, y) via direct Jacobian (or
+  // interpreter callback_jacobian), reusing cached entries on bitwise (t, y).
+  void ensure_jac(double t, const double* y) {
+    if (jac_cache_valid_ && bits_equal(t, jac_t_) &&
+        doubles_bits_equal(y, jac_y_.data(), S_))
+      return;
+    const ir::CallbackLayout& L = spec_->prog->callback;
+    const double* inputs[4] = {&t, y, nullptr, nullptr};
+    size_t n_in = 2;
+    if (L.n_theta) inputs[n_in++] = theta_.data();
+    if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+    double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
+    const int64_t stride[4] = {0, S_, L.n_theta, 0};
+    if (L.n_theta) cols[2] = jac_Jth_.data();
+    const ir::JacobianIo io{inputs, jac_f_.data(), cols, stride};
+    CallbackRunner::call_jac_flat(fast_cb_, io, cb_);
+    jac_t_ = t;
+    doubles_copy(jac_y_.data(), y, S_);
+    jac_cache_valid_ = true;
+  }
   // f(t, y) at theta, on doubles.
   void rhs(double t, const double* y, double* f) {
     vjp_fwd_valid_ = false;
@@ -571,10 +602,37 @@ class DirectAdjoint {
       a.rhs(t, NV_DATA_S(y), NV_DATA_S(ydot));
     });
   }
-  // J = d f / d y: one reverse sweep per row with a unit seed.
+  // J = d f / d y: cached direct Jacobian for small pure callbacks, otherwise
+  // direct Jacobian when available or one reverse sweep per row.
   void jacobian(double t, const double* y, SUNMatrix J) {
+    if (use_jac_cache_) {
+      ensure_jac(t, y);
+      const double* jy = jac_Jy_.data();
+      for (int64_t c = 0; c < S_; ++c)
+        for (int64_t r = 0; r < S_; ++r)
+          SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + jy[r * S_ + c];
+      return;
+    }
     vjp_cache_valid_ = false;
     vjp_fwd_valid_ = false;
+    if (fast_cb_.has_jac()) {
+      jac_Jy_.resize((size_t)(S_ * S_));
+      jac_f_.resize((size_t)S_);
+      const ir::CallbackLayout& L = spec_->prog->callback;
+      const double* inputs[4] = {&t, y, nullptr, nullptr};
+      size_t n_in = 2;
+      if (L.n_theta) inputs[n_in++] = theta_.data();
+      if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+      double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
+      const int64_t stride[4] = {0, S_, 0, 0};
+      const ir::JacobianIo io{inputs, jac_f_.data(), cols, stride};
+      CallbackRunner::call_jac_flat(fast_cb_, io, cb_);
+      const double* jy = jac_Jy_.data();
+      for (int64_t c = 0; c < S_; ++c)
+        for (int64_t r = 0; r < S_; ++r)
+          SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + jy[r * S_ + c];
+      return;
+    }
     cb_.in[0] = t;
     std::copy(y, y + S_, cb_.in.begin() + 1);
     cb_.jacobian_rows(cb_.out.data(), [&](size_t r, const double* g) {
@@ -591,8 +649,28 @@ class DirectAdjoint {
   static int cv_rhs_adj(realtype t, N_Vector y, N_Vector yB, N_Vector yBdot,
                         void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
-      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       double* out = NV_DATA_S(yBdot);
+      if (a.use_jac_cache_) {
+        a.ensure_jac(t, NV_DATA_S(y));
+        const double* yb = NV_DATA_S(yB);
+        const double* jy = a.jac_Jy_.data();
+        const int64_t S = a.S_;
+        if (S == 1) {
+          out[0] = 0.0 + (-yb[0]) * jy[0];
+        } else if (S == 2) {
+          const double s0 = -yb[0], s1 = -yb[1];
+          out[0] = 0.0 + (s0 * jy[0] + s1 * jy[2]);
+          out[1] = 0.0 + (s0 * jy[1] + s1 * jy[3]);
+        } else {
+          for (int64_t c = 0; c < S; ++c) {
+            double acc = 0.0;
+            for (int64_t r = 0; r < S; ++r) acc += (-yb[r]) * jy[r * S + c];
+            out[c] = 0.0 + acc;
+          }
+        }
+        return;
+      }
+      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       for (int64_t i = 0; i < a.S_; ++i)
         out[i] = 0.0 + a.cb_.grad[(size_t)(1 + i)];
     });
@@ -601,9 +679,30 @@ class DirectAdjoint {
   static int cv_quad_rhs_adj(realtype t, N_Vector y, N_Vector yB,
                              N_Vector qBdot, void* user) {
     return guarded(user, [&](DirectAdjoint& a) {
-      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       double* out = NV_DATA_S(qBdot);
       const int64_t n_theta = a.spec_->prog->callback.n_theta;
+      if (a.use_jac_cache_) {
+        if (n_theta == 0) {
+          for (int64_t s = 0; s < a.P_; ++s) out[s] = 0.0;
+          return;
+        }
+        a.ensure_jac(t, NV_DATA_S(y));
+        const double* yb = NV_DATA_S(yB);
+        const double* jth = a.jac_Jth_.data();
+        const int64_t S = a.S_;
+        for (int64_t s = 0; s < a.P_; ++s) {
+          if (s < n_theta) {
+            double acc = 0.0;
+            for (int64_t r = 0; r < S; ++r)
+              acc += (-yb[r]) * jth[r * n_theta + s];
+            out[s] = 0.0 + acc;
+          } else {
+            out[s] = 0.0;
+          }
+        }
+        return;
+      }
+      a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
       for (int64_t s = 0; s < a.P_; ++s)
         out[s] = s < n_theta ? 0.0 + a.cb_.grad[(size_t)(1 + a.S_ + s)] : 0.0;
     });
@@ -613,6 +712,15 @@ class DirectAdjoint {
                              SUNMatrix J, void* user, N_Vector, N_Vector,
                              N_Vector) {
     return guarded(user, [&](DirectAdjoint& a) {
+      if (a.use_jac_cache_) {
+        a.ensure_jac(t, NV_DATA_S(y));
+        const double* jy = a.jac_Jy_.data();
+        const int64_t S = a.S_;
+        for (int64_t c = 0; c < S; ++c)
+          for (int64_t r = 0; r < S; ++r)
+            SM_ELEMENT_D(J, (sunindextype)c, r) = -(0.0 + jy[r * S + c]);
+        return;
+      }
       a.jacobian(t, NV_DATA_S(y), J);
       Eigen::Map<Eigen::MatrixXd> m(SM_DATA_D(J), a.S_, a.S_);
       m.transposeInPlace();
@@ -627,10 +735,13 @@ class DirectAdjoint {
   int64_t S_ = 0, N_ = 0, P_ = 0, n_in_ = 0;
   double t0_ = 0;
   double vjp_t_ = 0;
+  double jac_t_ = 0;
   bool vjp_cache_valid_ = false;
   bool vjp_fwd_valid_ = false;
+  bool use_jac_cache_ = false;
+  bool jac_cache_valid_ = false;
   std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_, seed_,
-      vjp_y_, vjp_yB_;
+      vjp_y_, vjp_yB_, jac_y_, jac_Jy_, jac_Jth_, jac_f_;
   std::vector<double> state_forward_, state_backward_, quad_, atol_forward_,
       atol_backward_;
   SUNContext context_ = nullptr;

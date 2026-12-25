@@ -121,25 +121,16 @@ inline constexpr double kErfC11 = -0x1.4918b05277817p-30;
 inline constexpr double kErfC12 = 0x1.657be5274e4e8p-34;
 inline constexpr double kErfC13 = -0x1.e610df07917fbp-39;
 
-// Digamma rational constants.
-inline constexpr double kDigammaPi = 3.1415926535897932384626433832795;
-inline constexpr double kDigammaRootHi = 0x1.762d86356be3fp+0;
-inline constexpr double kDigammaRootLo = 0x1.b86a722197829p-54;
-inline constexpr double kDigammaSmallC0Hi = 0x1.ef72bc8ee38acp-1;
-inline constexpr double kDigammaSmallC0Lo = -0x1.3879eb97bf58dp-55;
-inline constexpr double kDigammaSmallN[6] = {
-    -0x1.c563b54aa1a35p-2, -0x1.d0eb8aa2829bfp-2,  -0x1.40664d4f9cf48p-3,
-    -0x1.56d72d91a8516p-6, -0x1.ca1a182330137p-11, -0x1.f8fc6b23a1fb2p-23};
-inline constexpr double kDigammaSmallD[5] = {
-    0x1.9bf8caddbbf75p+0, 0x1.d86022aecc276p-1, 0x1.de59eec9704d4p-3,
-    0x1.a2aebc3a46dddp-6, 0x1.e4c15516af2f9p-11};
-inline constexpr double kDigammaBigN[7] = {
-    0x1.5555555555555p-4, 0x1.a5f30a5e162fcp+0, 0x1.4e5b279711ee1p+3,
-    0x1.9ea933536435bp+4, 0x1.8822007acf3a3p+4, 0x1.c7d5159cfd883p+2,
-    0x1.27b16d53117fap-2};
-inline constexpr double kDigammaBigD[6] = {
-    0x1.3e0fe1602a3b7p+4, 0x1.fd4b912c058bfp+6, 0x1.42d4db47ed9b8p+8,
-    0x1.413906c26ae8ep+8, 0x1.ac1ebd618fa9ep+6, 0x1.de288aee4a22bp+2};
+// Digamma rational constants (re-exported from veclift/math_tables.hpp).
+using veclift::math_tables::kDigammaBigD;
+using veclift::math_tables::kDigammaBigN;
+using veclift::math_tables::kDigammaPi;
+using veclift::math_tables::kDigammaRootHi;
+using veclift::math_tables::kDigammaRootLo;
+using veclift::math_tables::kDigammaSmallC0Hi;
+using veclift::math_tables::kDigammaSmallC0Lo;
+using veclift::math_tables::kDigammaSmallD;
+using veclift::math_tables::kDigammaSmallN;
 
 // Stirling difference constants (DLMF 5.11.1, matches Stan Math).
 inline constexpr double kLbetaStirlingUseful = 10.0;
@@ -168,72 +159,41 @@ struct TrigRed {
 };
 
 // ---------------------------------------------------------------------------
-// Double-double arithmetic
+// Double-double arithmetic (delegated to veclift/math_formulas.hpp)
 // ---------------------------------------------------------------------------
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> quick_two_sum(Ops& o, typename Ops::F a,
                                                  typename Ops::F b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const auto s = o.add(a, b);
-  return {s, o.sub(b, o.sub(s, a))};
+  const auto r = ::veclift::math_formulas::quick_two_sum(o, a, b);
+  return {r.hi, r.lo};
 }
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_sum(Ops& o, typename Ops::F a,
                                            typename Ops::F b) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  const auto s = o.add(a, b);
-  const auto v = o.sub(s, a);
-  return {s, o.add(o.sub(a, o.sub(s, v)), o.sub(b, v))};
+  const auto r = ::veclift::math_formulas::two_sum(o, a, b);
+  return {r.hi, r.lo};
 }
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F two_prod_err(
     Ops& o, typename Ops::F a, typename Ops::F b, typename Ops::F p) noexcept {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-  if constexpr (Ops::kUseFma) {
-    return o.madd(a, b, o.neg(p));
-  } else {
-    const auto ks = o.f(134217729.0);
-    const auto ca = o.mul(ks, a);
-    const auto ah = o.sub(ca, o.sub(ca, a));
-    const auto al = o.sub(a, ah);
-    const auto cb = o.mul(ks, b);
-    const auto bh = o.sub(cb, o.sub(cb, b));
-    const auto bl = o.sub(b, bh);
-    return o.add(
-        o.add(o.add(o.sub(o.mul(ah, bh), p), o.mul(ah, bl)), o.mul(al, bh)),
-        o.mul(al, bl));
-  }
+  return ::veclift::math_formulas::two_prod_err(o, a, b, p);
 }
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_prod(Ops& o, typename Ops::F a,
                                             typename Ops::F b) noexcept {
-  const auto p = o.mul(a, b);
-  return {p, two_prod_err(o, a, b, p)};
+  const auto r = ::veclift::math_formulas::two_prod(o, a, b);
+  return {r.hi, r.lo};
 }
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> two_prod_ci(Ops& o, typename Ops::F r,
                                                typename Ops::F ci) noexcept {
-  const auto p = o.mul(r, ci);
-  if constexpr (Ops::kUseFma) {
-    return {p, o.madd(r, ci, o.neg(p))};
-  } else {
-    const auto ks = o.f(134217729.0);
-    const auto cr = o.mul(ks, r);
-    const auto rh = o.sub(cr, o.sub(cr, r));
-    const auto rl = o.sub(r, rh);
-    return {p, o.add(o.sub(o.mul(rh, ci), p), o.mul(rl, ci))};
-  }
+  const auto res = ::veclift::math_formulas::two_prod_ci(o, r, ci);
+  return {res.hi, res.lo};
 }
 
 // ---------------------------------------------------------------------------
@@ -278,54 +238,8 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F log1m_fast(
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE Dd<Ops> log_dd_pow(Ops& o,
                                               typename Ops::F x) noexcept {
-  const auto ix = o.f_to_i(x);
-  const auto k = o.sub_i(o.band(o.lshr(ix, 52), o.i(0x7ff)), o.i(1023));
-  const auto mant = o.band(ix, o.i(0x000fffffffffffffLL));
-  const auto idx = o.band(o.lshr(mant, 45), o.i(127));
-  const auto one_bits = o.i(0x3ff0000000000000LL);
-  const auto m = o.i_to_f(o.bor(mant, one_bits));
-  const auto ci =
-      o.i_to_f(o.bor(o.bor(one_bits, o.shl(idx, 45)), o.i(1LL << 44)));
-  typename Ops::F inv_c, log_hi, log_lo;
-  o.log_tab_lookup(idx, inv_c, log_hi, log_lo);
-  const auto f = o.sub(m, ci);
-  const auto r_hi = o.mul(f, inv_c);
-  const auto rc = two_prod_ci(o, r_hi, ci);
-  const auto r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
-  const auto r2 = o.mul(r_hi, r_hi);
-  const auto h2 = two_prod(o, o.mul(o.f(-0.5), r_hi), r_hi);
-  const auto p_tail = o.mul(
-      o.mul(r2, r_hi),
-      o.add(
-          o.f(mt::kLog1pT3),
-          o.mul(
-              r_hi,
-              o.add(
-                  o.f(mt::kLog1pT4),
-                  o.mul(
-                      r_hi,
-                      o.add(
-                          o.f(mt::kLog1pT5),
-                          o.mul(
-                              r_hi,
-                              o.add(
-                                  o.f(mt::kLog1pT6),
-                                  o.mul(
-                                      r_hi,
-                                      o.add(o.f(mt::kLog1pT7),
-                                            o.mul(r_hi,
-                                                  o.f(mt::kLog1pT8))))))))))));
-  const auto dk = o.i64_to_f64(k);
-  const auto l0 = two_sum(o, o.mul(dk, o.f(mt::kLn2Hi)), log_hi);
-  const auto l1 = two_sum(o, l0.hi, r_hi);
-  const auto l2 = two_sum(o, l1.hi, h2.hi);
-  const auto lo =
-      o.add(o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
-                              o.mul(dk, o.f(mt::kLn2Lo))),
-                        log_lo),
-                  r_lo),
-            p_tail);
-  return quick_two_sum(o, l2.hi, lo);
+  const auto r = ::veclift::math_formulas::log_dd_pow(o, x);
+  return {r.hi, r.lo};
 }
 
 // ---------------------------------------------------------------------------
@@ -385,71 +299,13 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F erf_near(
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F digamma_small(
     Ops& o, typename Ops::F x) noexcept {
-  const auto one = o.f(1.0);
-  const auto lt1 = o.cmp_lt(x, one);
-  const auto y = o.sel(lt1, o.add(x, one), x);
-  const auto shift = o.sel(lt1, o.div(o.f(-1.0), x), o.f(0.0));
-  const auto t = o.sub(o.sub(y, o.f(kDigammaRootHi)), o.f(kDigammaRootLo));
-  const auto p = o.madd(t,
-                        o.madd(t,
-                               o.madd(t,
-                                      o.madd(t,
-                                             o.madd(t, o.f(kDigammaSmallN[5]),
-                                                    o.f(kDigammaSmallN[4])),
-                                             o.f(kDigammaSmallN[3])),
-                                      o.f(kDigammaSmallN[2])),
-                               o.f(kDigammaSmallN[1])),
-                        o.f(kDigammaSmallN[0]));
-  const auto q = o.madd(t,
-                        o.madd(t,
-                               o.madd(t,
-                                      o.madd(t,
-                                             o.madd(t, o.f(kDigammaSmallD[4]),
-                                                    o.f(kDigammaSmallD[3])),
-                                             o.f(kDigammaSmallD[2])),
-                                      o.f(kDigammaSmallD[1])),
-                               o.f(kDigammaSmallD[0])),
-                        one);
-  const auto val = o.add(o.f(kDigammaSmallC0Hi),
-                         o.add(o.f(kDigammaSmallC0Lo), o.mul(t, o.div(p, q))));
-  return o.add(shift, o.mul(t, val));
+  return ::veclift::math_formulas::digamma_small(o, x);
 }
 
 template <typename Ops>
 STANLI_BLOCK_ALWAYS_INLINE typename Ops::F digamma_big(
     Ops& o, typename Ops::F x) noexcept {
-  typename Ops::F hi, lo;
-  log_normal_dd(o, x, hi, lo);
-  const auto inv_x = o.div(o.f(1.0), x);
-  const auto z = o.mul(inv_x, inv_x);
-  const auto p =
-      o.madd(z,
-             o.madd(z,
-                    o.madd(z,
-                           o.madd(z,
-                                  o.madd(z,
-                                         o.madd(z, o.f(kDigammaBigN[6]),
-                                                o.f(kDigammaBigN[5])),
-                                         o.f(kDigammaBigN[4])),
-                                  o.f(kDigammaBigN[3])),
-                           o.f(kDigammaBigN[2])),
-                    o.f(kDigammaBigN[1])),
-             o.f(kDigammaBigN[0]));
-  const auto q =
-      o.madd(z,
-             o.madd(z,
-                    o.madd(z,
-                           o.madd(z,
-                                  o.madd(z,
-                                         o.madd(z, o.f(kDigammaBigD[5]),
-                                                o.f(kDigammaBigD[4])),
-                                         o.f(kDigammaBigD[3])),
-                                  o.f(kDigammaBigD[2])),
-                           o.f(kDigammaBigD[1])),
-                    o.f(kDigammaBigD[0])),
-             o.f(1.0));
-  const auto corr = o.sub(o.neg(o.mul(o.f(0.5), inv_x)), o.mul(z, o.div(p, q)));
-  return o.add(hi, o.add(lo, corr));
+  return ::veclift::math_formulas::digamma_big(o, x);
 }
 
 template <typename Ops>

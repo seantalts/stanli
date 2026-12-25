@@ -280,6 +280,7 @@ struct Web {
   std::unordered_set<uint32_t> member;
   int dynamic = 0;  // Extracts and Inserts at an index that is no constant
   int whole = 0;    // ops in the loop that read every element
+  int concats = 0;  // ops in the loop that would require materializing a Concat
 };
 
 // Whether v is defined by an op that can join the web from its definition:
@@ -309,6 +310,34 @@ bool joins_from_def(const Module& m, const FnInfo& I, ValueId v, int64_t n,
       }
       return true;
   }
+}
+
+// Helper: true when op is Gather(member, const_i32_vec) with all indices
+// statically in [0, n) and matching output length.
+std::optional<vector<int64_t>> const_gather_picks(const Module& m,
+                                                  const FnInfo& I, const Op& op,
+                                                  int64_t n) {
+  if (op.kind != OpKind::Gather || (op.law & kGatherRun) || op.sub != 0 ||
+      op.n_in != 2 || op.n_out != 1)
+    return std::nullopt;
+  const ValueId idx = m.in(op, 1);
+  const OpId id_op = I.def(idx);
+  if (!id_op.valid() || m.op(id_op).kind != OpKind::Const ||
+      m.type(idx).elem != Elem::I32)
+    return std::nullopt;
+  const Op cop = m.op(id_op);
+  const int64_t gn = len(m, idx);
+  if (gn <= 0 || len(m, m.out(op, 0)) != gn) return std::nullopt;
+  vector<int64_t> picks;
+  picks.reserve((size_t)gn);
+  for (int64_t j = 0; j < gn; ++j) {
+    const double dv = m.pool[cop.aux + (size_t)j];
+    if (!std::isfinite(dv) || dv != std::trunc(dv) || dv < 0.0 ||
+        dv >= (double)n)
+      return std::nullopt;
+    picks.push_back((int64_t)dv);
+  }
+  return picks;
 }
 
 // The web of slot `slot` of For loop `li`, or nothing when a member escapes.
@@ -397,6 +426,30 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
         case OpKind::While:
         case OpKind::If:
           return std::nullopt;
+        case OpKind::Gather:
+          if (k == 0) {
+            if (const auto picks = const_gather_picks(m, I, u, w.n)) {
+              // Length-1 scalar Gather extracts one element directly with no
+              // Concat; multi-element Gather materializes a Concat.
+              if (!(picks->size() == 1 && m.type(m.out(u, 0)).rank == 0))
+                ++w.concats;
+              ++w.whole;
+              break;
+            }
+          }
+          if (u.n_regions != 0) return std::nullopt;
+          ++w.whole;
+          ++w.concats;
+          break;
+        case OpKind::CallKernel:
+          if (k == 1 && inline_categorical(m, u)) {
+            ++w.whole;
+            break;
+          }
+          if (u.n_regions != 0) return std::nullopt;
+          ++w.whole;
+          ++w.concats;
+          break;
         default:
           if (elementwise_kind(u.kind) &&
               joins_from_def(m, I, m.out(u, 0), w.n, inside) &&
@@ -408,20 +461,21 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
           if (u.n_regions != 0) return std::nullopt;
           // Any other reader gets a Concat of the elements.
           ++w.whole;
+          ++w.concats;
           break;
       }
     }
   }
-  // Scalars pay where the loop reads the whole vector on every trip (a
-  // product, a categorical_logit): as a container it is then copied and
-  // saved for the reverse sweep each time. A loop that only reads and
-  // writes single elements (a scatter over the edges of a graph) costs one
-  // access per element as a vector and a chain of K Selects as scalars.
-  // A vector whose elements are only read and written at constant indexes
-  // (a small matrix stored as a vector) is already as cheap as its scalars,
-  // so it stays a vector too.
-  if (w.dynamic == 0 || w.whole == 0) return std::nullopt;
-  return w;
+  // Scalars pay where the loop reads the whole vector (elementwise ops or
+  // categorical_logit) and either indexes dynamically or needs zero in-loop
+  // Concat materializations (constant-index element accesses, elementwise ops,
+  // and length-1 constant-index Gathers). Loops with whole == 0 (pure element
+  // reads/writes, e.g. phit_W[edge] or scalar-in-vector state) or constant-
+  // index loops that still need Concat for CallKernel/multi-element Gather
+  // stay as vectors to avoid Select/Concat churn.
+  if (w.whole == 0) return std::nullopt;
+  if (w.dynamic > 0 || w.concats == 0) return w;
+  return std::nullopt;
 }
 
 class Rewrite {
@@ -652,6 +706,23 @@ class Rewrite {
       case OpKind::Yield:
         rewrite_yield(oi, r);
         return;
+      case OpKind::Gather:
+        if (member(m_.in(op, 0))) {
+          if (const auto picks = const_gather_picks(m_, I_, op, w_.n)) {
+            const vector<ValueId> x = elems(m_.in(op, 0));
+            const ValueId out_v = m_.out(op, 0);
+            if (picks->size() == 1 && m_.type(out_v).rank == 0) {
+              rm_.set(out_v, x[(size_t)(*picks)[0]]);
+              return;
+            }
+            vector<ValueId> parts;
+            parts.reserve(picks->size());
+            for (int64_t p : *picks) parts.push_back(x[(size_t)p]);
+            rm_.set(out_v, concat(parts, m_.type(out_v)));
+            return;
+          }
+        }
+        break;
       case OpKind::CallKernel:
         if (member(m_.in(op, 1)) && inline_categorical(m_, op)) {
           rm_.set(m_.out(op, 0), categorical(oi));
@@ -666,8 +737,10 @@ class Rewrite {
           vector<vector<ValueId>> opnd;
           for (int j = 0; j < op.n_in; ++j) {
             const ValueId v = m_.in(op, j);
-            opnd.push_back(len(m_, v) == 1 ? vector<ValueId>((size_t)w_.n, v)
-                                           : elems(v));
+            opnd.push_back(member(v) ||
+                                   (len(m_, v) == w_.n && m_.type(v).rank > 0)
+                               ? elems(v)
+                               : vector<ValueId>((size_t)w_.n, v));
           }
           vector<ValueId> e;
           for (int64_t k = 0; k < w_.n; ++k) {

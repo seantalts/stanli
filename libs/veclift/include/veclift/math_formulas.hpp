@@ -547,6 +547,248 @@ VECLIFT_MATH_INLINE typename Ops::F lgamma_big(Ops& o,
   return o.add(o.mul(o.sub(x, o.f(0.5)), o.sub(t, o.f(1.0))), w);
 }
 
+// ---------------------------------------------------------------------------
+// Double-double arithmetic, extended-precision log/pow, and digamma
+// ---------------------------------------------------------------------------
+
+template <typename Ops>
+struct Dd {
+  typename Ops::F hi;
+  typename Ops::F lo;
+};
+
+template <typename Ops>
+VECLIFT_MATH_INLINE Dd<Ops> quick_two_sum(Ops& o, typename Ops::F a,
+                                          typename Ops::F b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const auto s = o.add(a, b);
+  return {s, o.sub(b, o.sub(s, a))};
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE Dd<Ops> two_sum(Ops& o, typename Ops::F a,
+                                    typename Ops::F b) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const auto s = o.add(a, b);
+  const auto v = o.sub(s, a);
+  return {s, o.add(o.sub(a, o.sub(s, v)), o.sub(b, v))};
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F two_prod_err(Ops& o, typename Ops::F a,
+                                                 typename Ops::F b,
+                                                 typename Ops::F p) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  if (o.has_fma()) {
+    return o.madd(a, b, o.neg(p));
+  }
+  const auto ks = o.f(134217729.0);
+  const auto ca = o.mul(ks, a);
+  const auto ah = o.sub(ca, o.sub(ca, a));
+  const auto al = o.sub(a, ah);
+  const auto cb = o.mul(ks, b);
+  const auto bh = o.sub(cb, o.sub(cb, b));
+  const auto bl = o.sub(b, bh);
+  return o.add(
+      o.add(o.add(o.sub(o.mul(ah, bh), p), o.mul(ah, bl)), o.mul(al, bh)),
+      o.mul(al, bl));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE Dd<Ops> two_prod(Ops& o, typename Ops::F a,
+                                     typename Ops::F b) noexcept {
+  const auto p = o.mul(a, b);
+  return {p, math_formulas::two_prod_err(o, a, b, p)};
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE Dd<Ops> two_prod_ci(Ops& o, typename Ops::F r,
+                                        typename Ops::F ci) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const auto p = o.mul(r, ci);
+  if (o.has_fma()) {
+    return {p, o.madd(r, ci, o.neg(p))};
+  }
+  const auto ks = o.f(134217729.0);
+  const auto cr = o.mul(ks, r);
+  const auto rh = o.sub(cr, o.sub(cr, r));
+  const auto rl = o.sub(r, rh);
+  return {p, o.add(o.sub(o.mul(rh, ci), p), o.mul(rl, ci))};
+}
+
+// Extended-precision log(x) (~85+ bits) for positive normal finite x with
+// |x - 1| >= 1/128 using kLogTab[128]. Feeds pow_fast(x, y).
+template <typename Ops>
+VECLIFT_MATH_INLINE Dd<Ops> log_dd_pow(Ops& o, typename Ops::F x) noexcept {
+  const auto ix = o.f_to_i(x);
+  const auto k = o.sub_i(o.band(o.lshr(ix, 52), o.i(0x7ff)), o.i(1023));
+  const auto mant = o.band(ix, o.i(0x000fffffffffffffLL));
+  const auto idx = o.band(o.lshr(mant, 45), o.i(127));
+  const auto one_bits = o.i(0x3ff0000000000000LL);
+  const auto m = o.i_to_f(o.bor(mant, one_bits));
+  const auto ci =
+      o.i_to_f(o.bor(o.bor(one_bits, o.shl(idx, 45)), o.i(1LL << 44)));
+  typename Ops::F inv_c, log_hi, log_lo;
+  o.log_tab_lookup(idx, inv_c, log_hi, log_lo);
+  const auto f = o.sub(m, ci);
+  const auto r_hi = o.mul(f, inv_c);
+  const auto rc = math_formulas::two_prod_ci(o, r_hi, ci);
+  const auto r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
+  const auto r2 = o.mul(r_hi, r_hi);
+  const auto h2 = math_formulas::two_prod(o, o.mul(o.f(-0.5), r_hi), r_hi);
+  const auto p_tail = o.mul(
+      o.mul(r2, r_hi),
+      o.add(
+          o.f(mt::kLog1pT3),
+          o.mul(
+              r_hi,
+              o.add(
+                  o.f(mt::kLog1pT4),
+                  o.mul(
+                      r_hi,
+                      o.add(
+                          o.f(mt::kLog1pT5),
+                          o.mul(
+                              r_hi,
+                              o.add(
+                                  o.f(mt::kLog1pT6),
+                                  o.mul(
+                                      r_hi,
+                                      o.add(o.f(mt::kLog1pT7),
+                                            o.mul(r_hi,
+                                                  o.f(mt::kLog1pT8))))))))))));
+  const auto dk = o.i64_to_f64(k);
+  const auto l0 = math_formulas::two_sum(o, o.mul(dk, o.f(mt::kLn2Hi)), log_hi);
+  const auto l1 = math_formulas::two_sum(o, l0.hi, r_hi);
+  const auto l2 = math_formulas::two_sum(o, l1.hi, h2.hi);
+  const auto lo =
+      o.add(o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
+                              o.mul(dk, o.f(mt::kLn2Lo))),
+                        log_lo),
+                  r_lo),
+            p_tail);
+  return math_formulas::quick_two_sum(o, l2.hi, lo);
+}
+
+// pow(x, y) via exp_tab_dd(y * log_dd_pow(x)); sets out_ok for lanes inside
+// the fast domain (exact x == 1, or normal positive x with |x - 1| >= 2^-7 and
+// |y log x| <= 700).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F pow_fast(Ops& o, typename Ops::F x,
+                                             typename Ops::F y,
+                                             typename Ops::M& out_ok) noexcept {
+  const auto is_one = o.cmp_eq(x, o.f(1.0));
+  const auto x_ok = o.band_m(
+      o.band_m(o.cmp_ge(x, o.f(mt::kMinNorm)), o.cmp_le(x, o.f(mt::kMaxNorm))),
+      o.cmp_ge(o.abs(o.sub(x, o.f(1.0))), o.f(mt::kPowOneDelta)));
+  const auto ax = o.sel(x_ok, x, o.f(2.0));
+  const auto la = math_formulas::log_dd_pow(o, ax);
+  auto prod = math_formulas::two_prod(o, y, la.hi);
+  prod.lo = o.add(prod.lo, o.mul(y, la.lo));
+  prod = math_formulas::quick_two_sum(o, prod.hi, prod.lo);
+  const auto fast_ok =
+      o.band_m(x_ok, o.cmp_le(o.abs(prod.hi), o.f(mt::kPowMaxAbsLog)));
+  out_ok = o.bor_m(fast_ok, is_one);
+  const auto ph = o.sel(fast_ok, prod.hi, o.f(0.0));
+  const auto pl = o.sel(fast_ok, prod.lo, o.f(0.0));
+  return o.sel(is_one, o.f(1.0), math_formulas::exp_tab_dd<true>(o, ph, pl, 0));
+}
+
+// digamma(x) for finite 0 < x < 2 (<= 1 ULP).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F digamma_small(Ops& o,
+                                                  typename Ops::F x) noexcept {
+  const auto one = o.f(1.0);
+  const auto lt1 = o.cmp_lt(x, one);
+  const auto y = o.sel(lt1, o.add(x, one), x);
+  const auto shift = o.sel(lt1, o.div(o.f(-1.0), x), o.f(0.0));
+  const auto t =
+      o.sub(o.sub(y, o.f(mt::kDigammaRootHi)), o.f(mt::kDigammaRootLo));
+  const auto p =
+      o.madd(t,
+             o.madd(t,
+                    o.madd(t,
+                           o.madd(t,
+                                  o.madd(t, o.f(mt::kDigammaSmallN[5]),
+                                         o.f(mt::kDigammaSmallN[4])),
+                                  o.f(mt::kDigammaSmallN[3])),
+                           o.f(mt::kDigammaSmallN[2])),
+                    o.f(mt::kDigammaSmallN[1])),
+             o.f(mt::kDigammaSmallN[0]));
+  const auto q =
+      o.madd(t,
+             o.madd(t,
+                    o.madd(t,
+                           o.madd(t,
+                                  o.madd(t, o.f(mt::kDigammaSmallD[4]),
+                                         o.f(mt::kDigammaSmallD[3])),
+                                  o.f(mt::kDigammaSmallD[2])),
+                           o.f(mt::kDigammaSmallD[1])),
+                    o.f(mt::kDigammaSmallD[0])),
+             one);
+  const auto val =
+      o.add(o.f(mt::kDigammaSmallC0Hi),
+            o.add(o.f(mt::kDigammaSmallC0Lo), o.mul(t, o.div(p, q))));
+  return o.add(shift, o.mul(t, val));
+}
+
+// digamma(x) for finite x >= 2 (<= 1 ULP).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F digamma_big(Ops& o,
+                                                typename Ops::F x) noexcept {
+  typename Ops::F hi, lo;
+  math_formulas::log_normal_dd(o, x, hi, lo);
+  const auto inv_x = o.div(o.f(1.0), x);
+  const auto z = o.mul(inv_x, inv_x);
+  const auto p =
+      o.madd(z,
+             o.madd(z,
+                    o.madd(z,
+                           o.madd(z,
+                                  o.madd(z,
+                                         o.madd(z, o.f(mt::kDigammaBigN[6]),
+                                                o.f(mt::kDigammaBigN[5])),
+                                         o.f(mt::kDigammaBigN[4])),
+                                  o.f(mt::kDigammaBigN[3])),
+                           o.f(mt::kDigammaBigN[2])),
+                    o.f(mt::kDigammaBigN[1])),
+             o.f(mt::kDigammaBigN[0]));
+  const auto q =
+      o.madd(z,
+             o.madd(z,
+                    o.madd(z,
+                           o.madd(z,
+                                  o.madd(z,
+                                         o.madd(z, o.f(mt::kDigammaBigD[5]),
+                                                o.f(mt::kDigammaBigD[4])),
+                                         o.f(mt::kDigammaBigD[3])),
+                                  o.f(mt::kDigammaBigD[2])),
+                           o.f(mt::kDigammaBigD[1])),
+                    o.f(mt::kDigammaBigD[0])),
+             o.f(1.0));
+  const auto corr = o.sub(o.neg(o.mul(o.f(0.5), inv_x)), o.mul(z, o.div(p, q)));
+  return o.add(hi, o.add(lo, corr));
+}
+
+// Branch-free digamma(x) for positive finite x (selects small vs big lane).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F digamma_pos(Ops& o,
+                                                typename Ops::F x) noexcept {
+  const auto is_small = o.cmp_lt(x, o.f(2.0));
+  const auto xs = o.sel(is_small, x, o.f(1.5));
+  const auto xb = o.sel(is_small, o.f(4.0), x);
+  return o.sel(is_small, math_formulas::digamma_small(o, xs),
+               math_formulas::digamma_big(o, xb));
+}
+
 }  // namespace math_formulas
 }  // namespace veclift
 

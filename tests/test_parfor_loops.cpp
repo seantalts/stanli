@@ -157,6 +157,112 @@ void check_analysis() {
     }
   }
 
+  // (a3) Heavy kForBlock pure TargetAdd loop (scaled work_ns >= 500 us) IS
+  // auto-outlined, preserves kForBlock in the outlined child program, matches
+  // the un-outlined oracle, and is bit-identical across tpc = 1, 2, 4, 8.
+  {
+    constexpr int64_t N = 20000;
+    auto build_heavy_block = [&]() {
+      auto mod = std::make_shared<Module>();
+      Builder b(*mod);
+      const uint32_t f = b.begin_function(FunctionRole::LogProb);
+      const ValueId x = b.param(Type::vec(N), true, true);
+      const ValueId s = b.param(Type::scalar(), true, true);
+      const ValueId lo = b.constant_i32(0);
+      const ValueId hi = b.constant_i32((int32_t)(N - 1));
+      const ValueId k0 = b.constant(0.5);
+      const ValueId k1 = b.constant(1.5);
+      b.for_loop(lo, hi, {}, [&](ValueId iv, const std::vector<ValueId>&) {
+        const ValueId xi = b.extract(x, {iv});
+        ValueId acc = b.unary(UnaryOp::Exp, b.unary(UnaryOp::Neg, xi));
+        for (int j = 0; j < 4; ++j) {
+          const ValueId t = b.binary(BinaryOp::Add, xi, j % 2 ? k1 : k0);
+          acc = b.binary(
+              BinaryOp::Add, acc,
+              b.unary(UnaryOp::Log,
+                      b.binary(BinaryOp::Add, b.unary(UnaryOp::Exp, t), s)));
+        }
+        b.target_add(b.unary(UnaryOp::Neg, acc));
+        return std::vector<ValueId>{};
+      });
+      b.set_results({});
+      mod->or_op_law(first_for(*mod), kForBlock);
+      return std::pair{mod, f};
+    };
+
+    std::vector<double> x((size_t)(N + 1));
+    for (int64_t i = 0; i < N; ++i) x[(size_t)i] = 0.05 + 0.00002 * (double)i;
+    x[(size_t)N] = 1.25;
+
+    auto [oracle_m, oracle_fn] = build_heavy_block();
+    auto oracle_prog = compile_high_module(
+        oracle_m, oracle_fn,
+        {LiveIn{"x", N, true, true}, LiveIn{"s", 1, true, true}});
+    StanLirRunner oracle_runner(oracle_prog);
+    std::vector<double> oracle_grad((size_t)(N + 1), 0.0);
+    const double oracle_lp =
+        oracle_runner.gradient(nullptr, x.data(), nullptr, oracle_grad.data());
+
+    auto [m, fn] = build_heavy_block();
+    std::vector<int64_t> chunks;
+    {
+      ChunkScope off_override(ChunkLayer::Loop, 0);
+      expect_true("heavy kForBlock loop auto-outlined",
+                  pass_outline_parfor_loops(*m, fn, &chunks) == 1 &&
+                      !chunks.empty() && chunks[0] >= 2);
+    }
+    bool child_has_block = false;
+    for (const auto& site : m->sites) {
+      if (site.opcode != OP_PAR_FOR || !site.udata) continue;
+      const auto* spec = static_cast<const ParForSpec*>(site.udata.get());
+      const Module& cm = *spec->program->module;
+      for (OpId oi :
+           cm.region(cm.functions[spec->program->plain_fn].body).ops) {
+        const Op op = cm.op(oi);
+        if (op.kind == OpKind::For && (op.law & kForBlock) != 0)
+          child_has_block = true;
+      }
+    }
+    expect_true("outlined heavy kForBlock child preserves kForBlock",
+                child_has_block);
+
+    auto prog = compile_high_module(
+        m, fn, {LiveIn{"x", N, true, true}, LiveIn{"s", 1, true, true}});
+    const std::vector<int> tpcs = thread_safe_build()
+                                      ? std::vector<int>{1, 2, 4, 8}
+                                      : std::vector<int>{1};
+    double ref_lp = 0.0;
+    std::vector<double> ref_grad;
+    for (int tpc : tpcs) {
+      std::unique_ptr<ReduceExecutionContext> team;
+      if (tpc > 1) team = std::make_unique<ReduceExecutionContext>(tpc);
+      StanLirRunner runner(prog);
+      std::vector<double> grad((size_t)(N + 1), 0.0);
+      const double lp =
+          runner.gradient(team.get(), x.data(), nullptr, grad.data());
+      const std::string tag = "heavy kForBlock tpc=" + std::to_string(tpc);
+      expect_true(
+          tag + " lp matches oracle",
+          std::fabs(lp - oracle_lp) <= 1e-11 * (1.0 + std::fabs(oracle_lp)));
+      int bad = 0;
+      for (size_t i = 0; i < grad.size(); ++i)
+        if (std::fabs(grad[i] - oracle_grad[i]) >
+            1e-11 * (1.0 + std::fabs(oracle_grad[i])))
+          ++bad;
+      expect_true(tag + " grad matches oracle", bad == 0);
+      if (ref_grad.empty()) {
+        ref_lp = lp;
+        ref_grad = grad;
+      } else {
+        int bdiff = 0;
+        for (size_t i = 0; i < grad.size(); ++i)
+          if (!bits_equal(grad[i], ref_grad[i])) ++bdiff;
+        expect_true(tag + " lp and grad bit-identical across tpc",
+                    bits_equal(lp, ref_lp) && bdiff == 0);
+      }
+    }
+  }
+
   // (b) Carried scalar (also covers target() reads, which lower as carried
   // scalar): refused.
   {

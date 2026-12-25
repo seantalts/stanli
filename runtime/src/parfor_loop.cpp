@@ -1232,7 +1232,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   Op child_for;
   child_for.kind = OpKind::For;
   child_for.sub = 0;
-  child_for.law = 0;
+  child_for.law = orig_for.law & kForBlock;
   child_for.flags = orig_for.flags;
   child_for.first_in = (uint32_t)cm->operands.size();
   child_for.n_in = 2;
@@ -4832,10 +4832,20 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
         continue;
       }
       if (op.kind != OpKind::For) continue;
-      if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)) != 0)
-        continue;
-      const ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
+      if (override_chunks == 0 && (op.law & kForRowPanel) != 0) continue;
+      const bool is_block = (op.law & kForBlock) != 0;
+      ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
       if (!info.safe) continue;
+      // kForBlock loops run 64-lane SIMD blocks (~4x+ faster than BodyCheck's
+      // scalar cost estimate). Scale work_ns and require a higher threshold so
+      // small/medium SIMD loops (radon_pooled, election88_full) stay inline
+      // while genuinely heavy loops (ldaK5) outline with kForBlock preserved.
+      constexpr double kBlockSimdCostFactor = 0.25;
+      constexpr double kBlockParForMinNs = 500'000.0;
+      if (override_chunks == 0 && is_block) {
+        info.work_ns *= kBlockSimdCostFactor;
+        if (info.work_ns < kBlockParForMinNs) continue;
+      }
       int64_t chunks = 1;
       if (override_chunks > 0) {
         chunks = std::min<int64_t>(override_chunks, info.trip_count);
@@ -4858,8 +4868,8 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
             400.0 + 1.5 * (double)active_cap_len;
         const double cap_d =
             (double)std::min<int64_t>(kParallelMaxChunks, info.trip_count);
-        const double raw_overhead =
-            std::floor((0.025 * info.work_ns) / per_chunk_overhead_ns);
+        const double raw_overhead = std::floor(
+            ((is_block ? 0.05 : 0.025) * info.work_ns) / per_chunk_overhead_ns);
         if (std::isfinite(raw_overhead)) {
           const int64_t max_by_overhead =
               (int64_t)std::clamp(raw_overhead, 0.0, cap_d);

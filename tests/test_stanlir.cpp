@@ -11931,8 +11931,9 @@ void test_sroa_shapes() {
 // does one that the pass would make slower: a vector whose elements a loop
 // sweeps (K - 1 Selects for each), and one that the trial loop reads and
 // writes only element by element (a Select chain for each access, where the
-// vector costs one), and one read and written only at constant indexes.
-// So does a vector longer than 8.
+// vector costs one). A vector whose elements are read and written only at
+// constant indexes now scalarizes when all in-loop uses avoid Concat (e.g.
+// inline categorical_logit). So does a vector longer than 8 stay a vector.
 void test_sroa_escapes() {
   SroaCase c;
   c.sweep_read = true;
@@ -11948,7 +11949,7 @@ void test_sroa_escapes() {
   sroa_check("sroa escape by swap", c, {sroa_point(c, 0.3, 1.7)}, 0);
   c = SroaCase{};
   c.const_index = true;
-  sroa_check("sroa constant indexes", c, {sroa_point(c, 0.3, 1.7)}, 0);
+  sroa_check("sroa constant indexes", c, {sroa_point(c, 0.3, 1.7)}, 1);
   c = SroaCase{};
   c.K = 9;
   c.choice = {1, 9, 4, 6};

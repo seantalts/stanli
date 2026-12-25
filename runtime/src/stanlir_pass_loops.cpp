@@ -756,7 +756,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                                   opc == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF ||
                                   opc == OP_CATEGORICAL_LOGIT_GLM_LPMF ||
                                   opc == OP_ORDERED_LOGISTIC_LPMF;
-              if (!is_glm &&
+              const OpId val_def = I.def(m.in(m.op(y_def), 2));
+              const bool feeds_binomial_inv_logit =
+                  opc == OP_BINOMIAL_LPMF && val_def.valid() &&
+                  m.op(val_def).kind == OpKind::Unary &&
+                  static_cast<UnaryOp>(m.op(val_def).sub) == UnaryOp::InvLogit;
+              if (!is_glm && !feeds_binomial_inv_logit &&
                   (stdlib_density_n_int(opc) >= 0 ||
                    opc == OP_RUNTIME_INT_DENSITY) &&
                   I.op_region[pusers[0].first.v] == I.op_region[li.v]) {
@@ -1017,6 +1022,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       vector<uint8_t> throwers;
       // Lanes whose elements are all finite constants or finite data.
       std::unordered_set<uint32_t> finite_lanes;
+      // Number of lane-indexed reads of each carried vector slot
+      // (body_args[k+1]).
+      vector<uint32_t> carried_reads((size_t)loop.n_out, 0);
       bool ok = true;
       // An active loop-invariant scalar that an elementwise op reads, as one
       // Gather of it per trip (Default mode). Gather's pullback adds its
@@ -1584,6 +1592,28 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           }
           case OpKind::Extract: {
             const ValueId x = m.in(op, 0), out0 = m.out(op, 0);
+            if (full && lane_index(op, 1, op.n_in - 1, m.type(x))) {
+              int rslot = -1;
+              for (int k = 0; k < loop.n_out; ++k)
+                if (x == body_args[(size_t)k + 1]) rslot = k;
+              if (rslot >= 0 && !slot_value[(size_t)rslot].valid()) {
+                const ValueId init_v = m.in(loop, rslot + 2);
+                if (same_shape(m.type(init_v), lane) ||
+                    m.type(init_v).rank <= 1) {
+                  vec[out0.v] = init_v;
+                } else {
+                  const ValueId w = add_value(
+                      m,
+                      lane_type(m.type(init_v).elem,
+                                (uint8_t)(m.type(init_v).flags & kStaticVar)));
+                  emitted.push_back(
+                      add_op(m, OpKind::Reshape, 0, {init_v}, {w}));
+                  vec[out0.v] = w;
+                }
+                ++carried_reads[(size_t)rslot];
+                break;
+              }
+            }
             if (outside(x) && lane_index(op, 1, op.n_in - 1, m.type(x))) {
               evaluate(op);  // an element of constant data may be an index
               const double* p = I.act(x) ? nullptr : data_values(m, I, x);
@@ -2350,17 +2380,49 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       for (size_t k = 0; ok && k + 1 < throwers.size(); ++k) ok = throwers[k];
       if (!ok) return false;
       // Every carried value is one container written whole; each carried
-      // argument is read only by its Insert.
+      // argument is read only by its Insert (and any in-place lane reads).
       for (int k = 0; ok && k < loop.n_out; ++k) {
         const ValueId a = body_args[(size_t)k + 1];
         int64_t width = 1;
         for (const Interleave& il : interleaves)
           if (il.slot == k) width = il.c;
-        ok = slot_value[(size_t)k].valid() && I.n_uses(a) == 1 &&
+        ok = slot_value[(size_t)k].valid() &&
+             I.n_uses(a) == 1 + carried_reads[(size_t)k] &&
              len(m, a) == width * trip;
       }
       return ok;
     };
+    // Skip strip-mining when the loop body is only a single TargetAdd of a
+    // vectorized stdlib density CallKernel: pass_inline_stdlib_densities will
+    // immediately lower it to a single kForBlock loop with O(1) stack chunks,
+    // avoiding 4096-lane Gather temporaries so fuse_elementwise_into_loops can
+    // fuse upstream elementwise producers straight into the density loop.
+    bool is_single_stdlib_density = false;
+    if (loop.n_out == 0 && body_target_adds == 1) {
+      int n_calls = 0;
+      bool only_density = true;
+      for (OpId boi : body_ops) {
+        const Op bop = m.op(boi);
+        if (bop.kind == OpKind::CallKernel) {
+          if (++n_calls > 1 || (KernelCall)bop.sub != KernelCall::Forward ||
+              bop.n_out != 1 || bop.aux >= m.sites.size() ||
+              stdlib_density_n_int(m.sites[bop.aux].opcode) < 0) {
+            only_density = false;
+            break;
+          }
+        } else if (bop.kind == OpKind::Binary) {
+          if (bop.n_out != 1 || m.type(m.out(bop, 0)).elem != Elem::I32) {
+            only_density = false;
+            break;
+          }
+        } else if (bop.kind != OpKind::Extract && bop.kind != OpKind::Cast &&
+                   bop.kind != OpKind::TargetAdd && bop.kind != OpKind::Yield) {
+          only_density = false;
+          break;
+        }
+      }
+      is_single_stdlib_density = only_density && n_calls == 1;
+    }
     // Strip-mine large TargetAdd-only vectorized loops into tiles of
     // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and
@@ -2369,7 +2431,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     static_assert(kStripMineTile >= 2 * kFoldMinTerms);
     static_assert(kStripMineTile / 2 >= 2 * kFoldMinTerms);
     bool done = false;
-    if (loop.n_out == 0 && trip >= 2 * kStripMineTile) {
+    if (!is_single_stdlib_density && loop.n_out == 0 &&
+        trip >= 2 * kStripMineTile) {
       // On large single-TargetAdd loops where 4096-lane tiles leave fewer
       // than 16 full tiles (e.g. ldaK5 at N=32877 -> 7 tiles), halve the
       // tile size to 2048 so OP_PAR_FOR gets >= 15 chunks and halves the
@@ -4200,6 +4263,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
       if (len(m, val_p) != 1 || m.type(val_p).elem != Elem::F64) continue;
 
       bool body_ok = true;
+      bool body_has_heavy = false;
       for (OpId boi : pbr.ops) {
         if (boi == ins_oi || boi == pbr.ops.back()) continue;
         const Op bop = m.op(boi);
@@ -4207,9 +4271,16 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
             bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
             bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
             bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
-            bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0) {
+            bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0 ||
+            op_can_ever_throw(m, bop) || calls_checked_math(bop)) {
           body_ok = false;
           break;
+        }
+        if ((bop.kind == OpKind::Unary &&
+             unary_is_heavy(static_cast<UnaryOp>(bop.sub))) ||
+            (bop.kind == OpKind::Binary &&
+             binary_is_heavy(static_cast<BinaryOp>(bop.sub)))) {
+          body_has_heavy = true;
         }
       }
       if (!body_ok) continue;
@@ -4217,10 +4288,18 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
       const auto pusers = I.users[p_out.v];
       if (pusers.empty()) continue;
       const RegionId parent_r = I.op_region[p_oi.v];
-      OpId c_oi{};
-      int64_t c_lo = 0, c_hi = -1;
+      const auto& pops = m.region(parent_r).ops;
+      const auto p_it = std::find(pops.begin(), pops.end(), p_oi);
+      if (p_it == pops.end()) continue;
+
+      struct ConsumerLoop {
+        OpId loop_oi;
+        int64_t lo = 0;
+        vector<OpId> ext_ops;
+      };
+      vector<ConsumerLoop> consumers;
+      std::unordered_map<uint32_t, size_t> consumer_idx;
       bool users_ok = true;
-      vector<OpId> ext_ops;
       for (const auto& [uoi, uarg] : pusers) {
         if (uarg != 0) {
           users_ok = false;
@@ -4232,88 +4311,159 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           users_ok = false;
           break;
         }
-        const RegionId ur = I.op_region[uoi.v];
-        const OpId owner = I.region_owner[ur.v];
-        if (!owner.valid() || m.op(owner).kind != OpKind::For ||
-            (m.op(owner).law & kForReverse) ||
-            I.op_region[owner.v] != parent_r) {
-          users_ok = false;
-          break;
-        }
-        if (!c_oi.valid()) {
-          c_oi = owner;
-          if (!for_bounds(m, I, m.op(c_oi), &c_lo, &c_hi) ||
-              c_hi - c_lo + 1 != trip) {
-            users_ok = false;
+        // Walk up through enclosing If arms to find the owning For loop in
+        // parent_r (matching fuse_elementwise_into_loops_impl so densities
+        // inlined into check + If-guarded fast/slow loops all fuse).
+        RegionId r = I.op_region[uoi.v];
+        OpId owner{};
+        OpId top_in_parent{};
+        bool path_ok = true;
+        while (r.valid() && r != parent_r) {
+          const OpId ro = I.region_owner[r.v];
+          if (!ro.valid()) {
+            path_ok = false;
             break;
           }
-        } else if (c_oi != owner) {
+          const Op rop = m.op(ro);
+          if (rop.kind == OpKind::For) {
+            if (owner.valid()) {
+              path_ok = false;
+              break;
+            }
+            owner = ro;
+          } else if (rop.kind != OpKind::If) {
+            path_ok = false;
+            break;
+          }
+          top_in_parent = ro;
+          r = I.region_parent[r.v];
+        }
+        if (!path_ok || r != parent_r || !owner.valid() ||
+            !top_in_parent.valid() || (m.op(owner).law & kForReverse) ||
+            I.op_region[uoi.v] != m.op(owner).region_id(0)) {
           users_ok = false;
           break;
         }
-        const ValueId c_iv = m.region(m.op(c_oi), 0).args[0];
+        const auto c_it = std::find(pops.begin(), pops.end(), top_in_parent);
+        if (c_it == pops.end() || p_it >= c_it) {
+          users_ok = false;
+          break;
+        }
+        int64_t c_lo = 0, c_hi = -1;
+        if (!for_bounds(m, I, m.op(owner), &c_lo, &c_hi) ||
+            c_hi - c_lo + 1 != trip) {
+          users_ok = false;
+          break;
+        }
+        const ValueId c_iv = m.region(m.op(owner), 0).args[0];
         Affine ca;
         if (!flat_index_affine(m, I, u, 1, 1, pt, &ca) || ca.iv != c_iv.v ||
             ca.coef != 1 || ca.off != -c_lo) {
           users_ok = false;
           break;
         }
-        ext_ops.push_back(uoi);
-      }
-      if (!users_ok || !c_oi.valid()) continue;
-
-      const auto& pops = m.region(parent_r).ops;
-      const auto p_it = std::find(pops.begin(), pops.end(), p_oi);
-      const auto c_it = std::find(pops.begin(), pops.end(), c_oi);
-      if (p_it == pops.end() || c_it == pops.end() || p_it >= c_it) continue;
-
-      const RegionId c_body = m.op(c_oi).region_id(0);
-      const ValueId c_iv = m.region(c_body).args[0];
-      std::unordered_set<uint32_t> ext_set;
-      for (OpId eoi : ext_ops) ext_set.insert(eoi.v);
-      const vector<OpId> old_cops = m.region(c_body).ops;
-      size_t first_ext = old_cops.size();
-      for (size_t i = 0; i < old_cops.size(); ++i) {
-        if (ext_set.count(old_cops[i].v)) {
-          first_ext = i;
-          break;
+        auto cit = consumer_idx.find(owner.v);
+        if (cit == consumer_idx.end()) {
+          consumer_idx[owner.v] = consumers.size();
+          consumers.push_back(ConsumerLoop{owner, c_lo, {uoi}});
+        } else {
+          consumers[cit->second].ext_ops.push_back(uoi);
         }
       }
-      if (first_ext == old_cops.size()) continue;
+      if (!users_ok || consumers.empty()) continue;
+      // Avoid duplicating heavy transcendental ops (e.g. pow/exp/log) across
+      // multiple consumer loops (such as a density's finite-check loop and its
+      // evaluation loop); keep the materialized producer buffer instead so each
+      // expensive element is computed once.
+      if (body_has_heavy && consumers.size() > 1) continue;
 
-      std::unordered_map<uint32_t, ValueId> vmap;
-      vector<OpId> cloned;
-      if (p_lo == c_lo) {
-        vmap[p_iv.v] = c_iv;
-      } else {
-        const double d_shift = static_cast<double>(p_lo - c_lo);
-        const auto [sci, scv] = new_const(m, Type::scalar(Elem::I32), &d_shift);
-        cloned.push_back(sci);
-        const ValueId shifted = add_value(m, Type::scalar(Elem::I32));
-        cloned.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                                {c_iv, scv}, {shifted}));
-        vmap[p_iv.v] = shifted;
-      }
       const vector<OpId> p_body_ops = m.region(p_body).ops;
-      for (size_t j = 0; j + 1 < p_body_ops.size(); ++j) {
-        if (p_body_ops[j] == ins_oi) continue;
-        cloned.push_back(clone_op(m, p_body_ops[j], vmap));
-      }
-      const auto vit = vmap.find(val_p.v);
-      const ValueId new_val = vit != vmap.end() ? vit->second : val_p;
-
-      vector<OpId> new_cops;
-      new_cops.reserve(old_cops.size() + cloned.size());
-      for (size_t i = 0; i < old_cops.size(); ++i) {
-        if (i == first_ext)
-          new_cops.insert(new_cops.end(), cloned.begin(), cloned.end());
-        if (ext_set.count(old_cops[i].v)) continue;
-        new_cops.push_back(old_cops[i]);
-      }
-      m.region(c_body).ops = std::move(new_cops);
-
       Remap rm;
-      for (OpId eoi : ext_ops) rm.set(m.out(m.op(eoi), 0), new_val);
+      bool all_cloned = true;
+      for (const ConsumerLoop& cl : consumers) {
+        const RegionId c_body = m.op(cl.loop_oi).region_id(0);
+        const ValueId c_iv = m.region(c_body).args[0];
+        std::unordered_set<uint32_t> ext_set;
+        for (OpId eoi : cl.ext_ops) ext_set.insert(eoi.v);
+        const vector<OpId> old_cops = m.region(c_body).ops;
+        size_t first_ext = old_cops.size();
+        for (size_t i = 0; i < old_cops.size(); ++i) {
+          if (ext_set.count(old_cops[i].v)) {
+            first_ext = i;
+            break;
+          }
+        }
+        if (first_ext == old_cops.size()) {
+          all_cloned = false;
+          break;
+        }
+
+        std::unordered_map<uint32_t, ValueId> vmap;
+        vector<OpId> cloned;
+        const int64_t shift = p_lo - cl.lo;
+        bool need_shifted = false;
+        ValueId shifted_v{};
+        if (shift == 0) {
+          vmap[p_iv.v] = c_iv;
+        } else {
+          // Fold affine index expressions (p_iv + k) / (p_iv - k) directly
+          // against `c_iv + (p_lo - c_lo)` so unit-stride Extracts keep the
+          // bare consumer induction variable `c_iv` instead of `(c_iv+1)-1`.
+          shifted_v = add_value(m, Type::scalar(Elem::I32));
+          vmap[p_iv.v] = shifted_v;
+        }
+        for (size_t j = 0; j + 1 < p_body_ops.size(); ++j) {
+          const OpId boi = p_body_ops[j];
+          if (boi == ins_oi) continue;
+          const Op bop = m.op(boi);
+          if (shift != 0 && bop.kind == OpKind::Binary && bop.n_in == 2 &&
+              bop.n_out == 1 && m.type(m.out(bop, 0)).elem == Elem::I32 &&
+              m.in(bop, 0) == p_iv &&
+              ((BinaryOp)bop.sub == BinaryOp::IAdd ||
+               (BinaryOp)bop.sub == BinaryOp::ISub)) {
+            double k_val = 0.0;
+            if (const_scalar(m, I, m.in(bop, 1), &k_val) &&
+                std::trunc(k_val) == k_val && std::abs(k_val) <= 1e9) {
+              const int64_t net = shift + ((BinaryOp)bop.sub == BinaryOp::IAdd
+                                               ? static_cast<int64_t>(k_val)
+                                               : -static_cast<int64_t>(k_val));
+              if (net == 0) {
+                vmap[m.out(bop, 0).v] = c_iv;
+                continue;
+              }
+            }
+          }
+          for (int k = 0; k < bop.n_in; ++k) {
+            if (m.in(bop, k) == p_iv) need_shifted = true;
+          }
+          cloned.push_back(clone_op(m, boi, vmap));
+        }
+        if (shift != 0 && need_shifted) {
+          const double d_shift = static_cast<double>(shift);
+          const auto [sci, scv] =
+              new_const(m, Type::scalar(Elem::I32), &d_shift);
+          const OpId sh_op = add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                                    {c_iv, scv}, {shifted_v});
+          cloned.insert(cloned.begin(), sh_op);
+          cloned.insert(cloned.begin(), sci);
+        }
+        const auto vit = vmap.find(val_p.v);
+        const ValueId new_val = vit != vmap.end() ? vit->second : val_p;
+
+        vector<OpId> new_cops;
+        new_cops.reserve(old_cops.size() + cloned.size());
+        for (size_t i = 0; i < old_cops.size(); ++i) {
+          if (i == first_ext)
+            new_cops.insert(new_cops.end(), cloned.begin(), cloned.end());
+          if (ext_set.count(old_cops[i].v)) continue;
+          new_cops.push_back(old_cops[i]);
+        }
+        m.region(c_body).ops = std::move(new_cops);
+
+        for (OpId eoi : cl.ext_ops) rm.set(m.out(m.op(eoi), 0), new_val);
+      }
+      if (!all_cloned) continue;
+
       apply_remap(m, fn_idx, rm);
 
       vector<OpId>& mut_pops = m.region(parent_r).ops;

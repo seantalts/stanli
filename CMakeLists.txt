@@ -415,30 +415,6 @@ set_source_files_properties(runtime/src/build_id.cpp PROPERTIES
   COMPILE_DEFINITIONS STANLI_BUILD_SOURCE="${STANLI_BUILD_SOURCE}")
 
 
-# On Linux x86-64 GCC, align the loops of the elementwise and matrix kernels to
-# 32 bytes. Their hot loops are short (a copy, scale or add of 20 to 30 bytes in
-# add_diag and mul), and how fast they run depended on where the linker put
-# them. After a commit that changed none of them (#847), brms_sar ran the same
-# instructions per gradient 15% slower on an i9-13900K: the cycles that it
-# lost were in add_diag_fwd, add_diag_bwd and mul_fwd, and most of them were
-# cycles in which the front end delivered no uops. The flag brought it back.
-# Aligning to 64 bytes fixed brms_sar too, but slowed some of the smallest
-# models by 5% to 17%. Aligning every kernel file to 32 bytes left brms_sar
-# 4% slow.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
-   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
-   CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  include(CheckCXXCompilerFlag)
-  check_cxx_compiler_flag(-falign-loops=32 STANLI_HAVE_ALIGN_LOOPS)
-  if(STANLI_HAVE_ALIGN_LOOPS)
-    # The matrix_solve files were not part of matrix_fns.cpp and keep the
-    # default.
-    set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES})
-    list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
-    set_property(SOURCE ${_aligned}
-                 APPEND PROPERTY COMPILE_OPTIONS -falign-loops=32)
-  endif()
-endif()
 # The JIT needs libs/veclift, which native builds have with
 # STANLI_ENABLE_JIT and the Emscripten builds always have.
 if(STANLI_ENABLE_JIT OR EMSCRIPTEN)
@@ -491,6 +467,38 @@ target_link_libraries(stanli_ir_objects PRIVATE stanmath)
 # environment; clang already defaults to -fno-trapping-math.
 set_source_files_properties(runtime/src/block_math.cpp PROPERTIES
                             COMPILE_OPTIONS -fno-trapping-math)
+# On Linux x86-64 (GCC/Clang), align functions to 64 bytes and loops to 32
+# bytes across the hot matrix, elementwise, density, GLM, and block_math
+# kernels to reduce front-end fetch/decode stalls from linker placement.
+# Placed after the COMPILE_OPTIONS overrides above (STANLI_IR_SOURCES and
+# block_math.cpp) so appending keeps those flags intact.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND
+   CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-falign-functions=64 STANLI_HAVE_ALIGN_FUNCTIONS)
+  check_cxx_compiler_flag(-falign-loops=32 STANLI_HAVE_ALIGN_LOOPS)
+  set(_stanli_align_flags)
+  if(STANLI_HAVE_ALIGN_FUNCTIONS)
+    list(APPEND _stanli_align_flags -falign-functions=64)
+  endif()
+  if(STANLI_HAVE_ALIGN_LOOPS)
+    list(APPEND _stanli_align_flags -falign-loops=32)
+  endif()
+  if(_stanli_align_flags)
+    # The matrix_solve files were not part of matrix_fns.cpp and keep the
+    # default; unity_probability.cpp is excluded because aligning it regressed
+    # brms_mm and brms_mm_weights in x86-64 ABBA sweeps.
+    set(_aligned ${STANLI_MATRIX_KERNEL_SOURCES}
+      runtime/kernels/densities_cdf_a.cpp
+      runtime/kernels/unity_kernels_misc.cpp
+      runtime/kernels/fused_glm_gather.cpp
+      runtime/src/block_math.cpp)
+    list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
+    set_property(SOURCE ${_aligned}
+                 APPEND PROPERTY COMPILE_OPTIONS ${_stanli_align_flags})
+  endif()
+endif()
 if(STANLI_ENABLE_JIT)
   # veclift and veclift_blas are defined further down (libs/veclift); every
   # library built from these objects links them as well.
