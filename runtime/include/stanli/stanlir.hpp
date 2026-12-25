@@ -16,6 +16,7 @@
 #define STANLI_STANLIR_HPP
 
 #include <stanli/kernel_types.hpp>
+#include <stanli/poison_scratch.hpp>
 #include <stanli/message.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanli_jit.h>
@@ -737,6 +738,17 @@ struct TapeArena {
   void release() noexcept;
   // Empties every stack and keeps the storage.
   void reset() noexcept {
+#ifdef STANLI_HAVE_POISON_SCRATCH
+    if (poison_scratch_enabled()) {
+      if (f64 && f64_top > 0)
+        poison_doubles_unchecked(f64, static_cast<size_t>(f64_top));
+      if (bits && bit_top > 0)
+        poison_bytes_unchecked(
+            bits, static_cast<size_t>((bit_top + 63) / 64) * sizeof(uint64_t));
+      if (trips && trip_top > 0)
+        poison_i64_unchecked(trips, static_cast<size_t>(trip_top));
+    }
+#endif
     f64_top = f64_cursor = bit_top = bit_cursor = trip_top = trip_cursor = 0;
   }
   // Bwd entry in multi-sweep mode.
@@ -1314,6 +1326,10 @@ class InterpRunner {
   void update_fast_grad();
   void update_fast_callback();
   [[noreturn]] void throw_failure();
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  void poison_working_vals() noexcept;
+  void poison_all_adj() noexcept;
+#endif
 
   const Module& m_;
   AdResult ad_;
@@ -1321,6 +1337,12 @@ class InterpRunner {
   uint32_t wa_fn_;
   std::vector<double> vals_;
   std::vector<double> adj_;
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  // Non-prefilled [begin, end) double ranges of vals_ poisoned before every
+  // forward/joint/values/write_array eval. Empty when poisoning is disabled.
+  std::vector<std::pair<int64_t, int64_t>> poison_vals_ranges_;
+  int64_t n_total_params_ = 0;
+#endif
   // The adjoint cells that a reverse sweep zeroes before it starts: the
   // sweep function's n_adj_entry, or all of adj_.
   int64_t adj_zero_ = 0;

@@ -2951,12 +2951,27 @@ void test_lazy_branch_adjoint_zeroing() {
   expect_close("untaken g[flag]", g[64], -3.0, 1e-13);
   for (int k = 0; k < 64; ++k) expect_close("untaken g[x]", g[k], 0.0, 1e-13);
   bool untouched = true;
-  for (uint32_t c : {cv, cw}) {
-    const int64_t off = bwd.adj_cell_offset[c];
-    for (int64_t k = 0; k < 64; ++k)
-      untouched &= r->frame().adj[off + k] == poison;
+  if (stanli::poison_scratch_enabled()) {
+    // When scratch poisoning is enabled, InterpRunner overwrites all of adj
+    // with kPoisonU64 before each evaluation, so untaken branch cells hold
+    // kPoisonU64 instead of the caller's sentinel.
+    for (uint32_t c : {cv, cw}) {
+      const int64_t off = bwd.adj_cell_offset[c];
+      for (int64_t k = 0; k < 64; ++k) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, r->frame().adj + off + k, sizeof(uint64_t));
+        untouched &= bits == stanli::kPoisonU64;
+      }
+    }
+    expect_true("untaken branch cells remain poisoned", untouched);
+  } else {
+    for (uint32_t c : {cv, cw}) {
+      const int64_t off = bwd.adj_cell_offset[c];
+      for (int64_t k = 0; k < 64; ++k)
+        untouched &= r->frame().adj[off + k] == poison;
+    }
+    expect_true("untaken branch did not memset lazy cells", untouched);
   }
-  expect_true("untaken branch did not memset lazy cells", untouched);
   // Now take the branch with poison still in [n_adj_entry, n_adj); AdjZero
   // inside the taken branch must clear it before accumulating.
   g = gradient(*r, x_taken, &lp);

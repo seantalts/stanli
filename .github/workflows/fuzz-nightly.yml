@@ -254,6 +254,7 @@ jobs:
         env:
           STANLI_VERIFY_IR: "1"
           STANLI_CPP_JIT_VERIFY: "1"
+          STANLI_POISON_SCRATCH: "1"
         run: |
           mkdir -p fuzz-out/stanlir-diff
           seed=$(( ( $(date -u +%Y%m%d) * 100 + ${GITHUB_RUN_NUMBER:-0} % 100 ) & 0x7fffffff ))

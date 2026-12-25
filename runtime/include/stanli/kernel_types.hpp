@@ -5,6 +5,8 @@
 #ifndef STANLI_KERNEL_TYPES_HPP
 #define STANLI_KERNEL_TYPES_HPP
 
+#include <stanli/poison_scratch.hpp>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -114,6 +116,7 @@ class ScratchArena {
       if (aligned <= b.cap - cur_off_) {
         void* p = b.ptr + cur_off_;
         cur_off_ += aligned;
+        poison_bytes(p, aligned);
         return p;
       }
     }
@@ -192,6 +195,7 @@ class ScratchArena {
         if (aligned <= blocks_[cur_block_].cap) {
           void* p = blocks_[cur_block_].ptr;
           cur_off_ = aligned;
+          poison_bytes(p, aligned);
           return p;
         }
         ++cur_block_;
@@ -213,6 +217,7 @@ class ScratchArena {
     blocks_.push_back(std::move(owned));
     cur_block_ = blocks_.size() - 1;
     cur_off_ = aligned;
+    poison_bytes(raw, cap);
     return raw;
   }
 

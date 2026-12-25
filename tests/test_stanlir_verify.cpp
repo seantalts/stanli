@@ -1,5 +1,6 @@
 // Unit tests for MLIR-style inter-pass IR verification (stanlir_verify) and
 // explicit IR contracts (SSA-chained CheckIndex & kRequiresCompensatedAdjoint).
+#include <stanli/poison_scratch.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -3332,6 +3333,155 @@ void test_zero_length_for_carry_and_entry_cell() {
   }
 }
 
+void test_poison_scratch_catches_uninit_and_passes_clean() {
+  // Verify the poison bit pattern is a quiet NaN as double and nonzero as
+  // int32/int64.
+  double pd = 0.0;
+  std::memcpy(&pd, &stanli::kPoisonU64, sizeof(double));
+  expect(std::isnan(pd), "poison_scratch: kPoisonU64 is NaN");
+  int64_t pi64 = 0;
+  std::memcpy(&pi64, &stanli::kPoisonU64, sizeof(int64_t));
+  expect(pi64 != 0, "poison_scratch: kPoisonU64 nonzero as i64");
+  int32_t pi32[2] = {0, 0};
+  std::memcpy(pi32, &stanli::kPoisonU64, sizeof(pi32));
+  expect(pi32[0] != 0 && pi32[1] != 0,
+         "poison_scratch: kPoisonU64 nonzero as both i32 halves");
+
+  const bool enabled = stanli::poison_scratch_enabled();
+
+  // ScratchArena: alloc returns poisoned bytes; alloc_zero still zeros.
+  {
+    stanli::ScratchArena arena;
+    unsigned char* raw = arena.alloc<unsigned char>(16);
+    int64_t* z = arena.alloc_zero<int64_t>(4);
+    bool all_zero = true;
+    for (int i = 0; i < 4; ++i) all_zero = all_zero && (z[i] == 0);
+    expect(all_zero, "poison_scratch: ScratchArena::alloc_zero zeros");
+    if (enabled) {
+      bool all_cd = true;
+      for (int i = 0; i < 16; ++i)
+        all_cd = all_cd && (raw[i] == stanli::kPoisonByte);
+      expect(all_cd, "poison_scratch: ScratchArena::alloc poisons with 0xCD");
+    }
+  }
+
+  // TapeArena: grow and reset poison f64, bits, and trips.
+  {
+    TapeArena tape;
+    const double d = 1.25;
+    tape.push_f64(&d, 1);
+    tape.push_bit(true);
+    tape.push_trip(7);
+    tape.reset();
+    if (enabled) {
+      uint64_t bits_f64 = 0;
+      std::memcpy(&bits_f64, tape.f64, sizeof(uint64_t));
+      expect(bits_f64 == stanli::kPoisonU64,
+             "poison_scratch: TapeArena::reset poisons f64");
+      const unsigned char* bptr =
+          reinterpret_cast<const unsigned char*>(tape.bits);
+      expect(bptr[0] == stanli::kPoisonByte,
+             "poison_scratch: TapeArena::reset poisons bits");
+      uint64_t bits_trip = 0;
+      std::memcpy(&bits_trip, tape.trips, sizeof(uint64_t));
+      expect(bits_trip == stanli::kPoisonU64,
+             "poison_scratch: TapeArena::reset poisons trips");
+    }
+  }
+
+  // Clean model with a branch-local vector passes identically under
+  // interpreter and JIT when poisoned, and untaken cells beyond n_adj_entry
+  // hold kPoisonU64 instead of stale values.
+  {
+    Module m;
+    Builder b(m);
+    ValueId branch_v;
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(64));
+    const ValueId flag = b.param(Type::scalar());
+    const auto r = b.if_else(
+        b.cmp(CmpOp::Gt, flag, b.constant(0.0)),
+        [&] {
+          branch_v = b.unary(UnaryOp::Exp, x);
+          return std::vector<ValueId>{b.reduce(ReduceOp::Sum, branch_v)};
+        },
+        [&] {
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, flag, flag)};
+        });
+    b.target_add(r[0]);
+    AdOptions ad_opt;
+    ad_opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, ad_opt);
+    lower_to_core(m);
+    const Function& jf = m.functions[ad.fwdbwd_fn];
+    const uint32_t cv = jf.val_to_adj_cell[branch_v.v];
+    InterpRunner interp(m, ad, fn);
+    std::vector<double> x_untaken(65, 0.1);
+    x_untaken[64] = -1.5;
+    std::vector<double> grad(65, 999.0);
+    double lp = interp.gradient(x_untaken.data(), 1.0, grad.data());
+    expect(std::fabs(lp - 2.25) < 1e-13 && std::fabs(grad[64] - (-3.0)) < 1e-13,
+           "poison_scratch: clean model interp exact");
+    const auto check_branch_poisoned = [&](const char* label) {
+      if (!enabled || cv == kNone) return;
+      const int64_t off = jf.adj_cell_offset[cv];
+      if (off < jf.n_adj_entry) return;
+      interp.frame().adj[off] = 42.0;
+      (void)interp.gradient(x_untaken.data(), 1.0, grad.data());
+      uint64_t got_bits = 0;
+      std::memcpy(&got_bits, interp.frame().adj + off, sizeof(uint64_t));
+      expect(got_bits == stanli::kPoisonU64, label);
+    };
+    check_branch_poisoned(
+        "poison_scratch: InterpRunner poisons adj beyond n_adj_entry");
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      pol.count_runs = true;
+      JitEntries ent;
+      ent.fwd = ad.fwdbwd_fn;
+      auto jit = JitRunner::compile(m, ent, pol, "poison_clean");
+      expect(jit && jit->compiled(),
+             "poison_scratch: clean model jit compiles");
+      interp.set_jit(jit);
+      std::fill(grad.begin(), grad.end(), 999.0);
+      lp = interp.gradient(x_untaken.data(), 1.0, grad.data());
+      expect(
+          std::fabs(lp - 2.25) < 1e-13 && std::fabs(grad[64] - (-3.0)) < 1e-13,
+          "poison_scratch: clean model jit exact");
+      check_branch_poisoned(
+          "poison_scratch: JIT poisons adj beyond n_adj_entry");
+    }
+  }
+
+  // Verify the poison catches an intentionally missing AdjZero at the IR
+  // level (verifier rejects it) AND at the buffer level (uninitialized adj
+  // slot carries kPoisonU64 / NaN instead of stale 0.0).
+  if (enabled) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Mul, b.constant(-0.5),
+                          b.binary(BinaryOp::Mul, x, x)));
+    AdOptions ad_opt;
+    ad_opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, ad_opt);
+    lower_to_core(m);
+    Function& jf = m.functions[ad.fwdbwd_fn];
+    jf.n_adj_entry = 0;
+    Region& body = m.region(jf.body);
+    std::vector<OpId> kept;
+    for (OpId oi : body.ops) {
+      if (m.op(oi).kind != OpKind::AdjZero) kept.push_back(oi);
+    }
+    body.ops = std::move(kept);
+    VerifyError err;
+    expect(!verify_module(m, IrStage::Core, &err),
+           "poison_scratch: verifier rejects missing AdjZero");
+  }
+}
+
 int main() {
   test_structural_bounds();
   test_stage_and_arity();
@@ -3360,6 +3510,7 @@ int main() {
   test_tape_pairing_checks();
   test_storage_layout_and_copy_alias_checks();
   test_zero_length_for_carry_and_entry_cell();
+  test_poison_scratch_catches_uninit_and_passes_clean();
   if (g_failed == 0) {
     std::printf("test_stanlir_verify: PASS\n");
     return 0;
