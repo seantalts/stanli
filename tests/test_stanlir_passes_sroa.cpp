@@ -1366,6 +1366,154 @@ void test_merge_check_loops_keeps_proved_domains() {
   }
 }
 
+void test_sroa_const_index_concat_free() {
+  const auto loop_n_out = [](const Prog& p) -> int {
+    const auto lp = find_op(p, OpKind::For);
+    return lp ? (int)lp->n_out : -1;
+  };
+  const std::vector<double> data_k{1.0, 2.0, 3.0, 4.0,  5.0,  6.0,
+                                   7.0, 8.0, 9.0, 10.0, 11.0, 12.0};
+  const std::vector<std::vector<double>> pts{{0.5, -0.25, 1.0},
+                                             {-1.0, 0.75, -0.5}};
+
+  // 1. Constant-index + elementwise vector update (zero in-loop Concat):
+  //    scalarizes vector[3] carry into 3 scalar carries.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(3));
+          const ValueId k = b.data(Type::vec(12), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {x0},
+              [&](ValueId t, const std::vector<ValueId>& c) {
+                const ValueId off = b.binary(BinaryOp::IMul, t, i32(b, 3));
+                const ValueId kt = b.gather_run(k, off, 3);
+                const ValueId next = add(b, c[0], kt);
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+          b.target_add(b.extract(out[0], {i32(b, 1)}));
+          b.target_add(b.extract(out[0], {i32(b, 2)}));
+        },
+        data_k);
+    Prog after = before;
+    const PassOptions opt;
+    const int n = pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("sroa const-index elementwise fired", n, 1);
+    expect_count("sroa const-index elementwise 3 carries", loop_n_out(after),
+                 3);
+    check_bits("sroa const-index elementwise", before, after, pts);
+  }
+
+  // 2. Constant-index + in-bounds scalar Gather (rank 0, len 1): scalarizes
+  //    with zero Concat or Gather left inside the loop.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(3));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {x0},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const ValueId idx = b.constant_ivec({1});
+                const ValueId g =
+                    b.emit1(OpKind::Gather, 0, {c[0], idx}, Type::scalar());
+                const ValueId next =
+                    b.insert(c[0], {i32(b, 0)}, add(b, g, b.constant(0.5)));
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    const int n = pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("sroa const-index scalar gather fired", n, 1);
+    expect_count("sroa const-index scalar gather 3 carries", loop_n_out(after),
+                 3);
+    expect_count("sroa const-index scalar gather removed",
+                 count(after, OpKind::Gather), 0);
+    check_bits("sroa const-index scalar gather", before, after, pts);
+  }
+
+  // 3. Constant-index + multi-element Gather (needs Concat): stays a vector.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(3));
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {x0},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const ValueId idx = b.constant_ivec({0, 2});
+                const ValueId g =
+                    b.emit1(OpKind::Gather, 0, {c[0], idx}, Type::vec(2));
+                const ValueId s = b.reduce(ReduceOp::Sum, g);
+                const ValueId next =
+                    b.insert(c[0], {i32(b, 0)}, add(b, s, b.constant(0.25)));
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    expect_count("sroa const-index multi-gather skipped",
+                 pass_sroa_small_vectors(after.m, after.fn, opt), 0);
+    expect_count("sroa const-index multi-gather 1 carry", loop_n_out(after), 1);
+  }
+
+  // 4. Constant-index + Gather with kGatherRun flag: must NOT treat run
+  //    start offset as a constant index vector.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(3));
+          const auto out =
+              b.for_loop(i32(b, 0), i32(b, 4), {x0},
+                         [&](ValueId, const std::vector<ValueId>& c) {
+                           const ValueId g = b.gather_run(c[0], i32(b, 0), 1);
+                           const ValueId s = b.reduce(ReduceOp::Sum, g);
+                           const ValueId next = b.insert(
+                               c[0], {i32(b, 0)}, add(b, s, b.constant(0.25)));
+                           return std::vector<ValueId>{next};
+                         });
+          b.target_add(b.extract(out[0], {i32(b, 0)}));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    expect_count("sroa kGatherRun skipped",
+                 pass_sroa_small_vectors(after.m, after.fn, opt), 0);
+    expect_count("sroa kGatherRun 1 carry", loop_n_out(after), 1);
+  }
+
+  // 5. Dynamic-index + no whole-vector reads (e.g. graph scatter): stays a
+  //    vector to avoid K-way Select chains.
+  {
+    const std::vector<double> edges{0.0, 2.0, 1.0, 0.0};
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId x0 = b.param(Type::vec(4));
+          const ValueId e = b.data(Type::vec(4), 0);
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {x0},
+              [&](ValueId t, const std::vector<ValueId>& c) {
+                const ValueId idx = b.cast(CastOp::ToI32, b.extract(e, {t}));
+                const ValueId old = b.extract(c[0], {idx});
+                const ValueId next =
+                    b.insert(c[0], {idx}, add(b, old, b.constant(1.0)));
+                return std::vector<ValueId>{next};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, out[0]));
+        },
+        edges);
+    Prog after = before;
+    const PassOptions opt;
+    expect_count("sroa dynamic whole=0 skipped",
+                 pass_sroa_small_vectors(after.m, after.fn, opt), 0);
+    expect_count("sroa dynamic whole=0 1 carry", loop_n_out(after), 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1390,5 +1538,6 @@ int main() {
           {"merge_check_loops_keeps_proved_domains",
            test_merge_check_loops_keeps_proved_domains},
           {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
+          {"sroa_const_index_concat_free", test_sroa_const_index_concat_free},
       });
 }
