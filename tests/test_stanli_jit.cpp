@@ -465,11 +465,10 @@ void test_special_fn_parity_and_rejections() {
     same_on_jit(std::string(name) + " vec", *M_vec, vals);
   }
 
-  // Scalar OP_PHI: values, pullbacks, and NaN rejection
+  // Scalar UnaryOp::Phi: values, pullbacks, and NaN rejection
   auto M_phi = make([&](Builder& b) {
     const ValueId p = b.param(Type::scalar());
-    b.target_add(b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {p},
-                         Type::scalar(), OP_PHI));
+    b.target_add(b.unary(UnaryOp::Phi, p));
   });
   for (double v : {-40.0, -37.5, -5.0, -4.9817816031746318, -1.0, 0.0, 1.5,
                    8.25, 10.0, -kInf, kInf}) {
@@ -477,11 +476,10 @@ void test_special_fn_parity_and_rejections() {
   }
   check_throw("Phi NaN", *M_phi, {kNaN});
 
-  // Scalar OP_INV_PHI: values, pullbacks, and out-of-domain rejections
+  // Scalar UnaryOp::InvPhi: values, pullbacks, and out-of-domain rejections
   auto M_inv_phi = make([&](Builder& b) {
     const ValueId p = b.param(Type::scalar());
-    b.target_add(b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {p},
-                         Type::scalar(), OP_INV_PHI));
+    b.target_add(b.unary(UnaryOp::InvPhi, p));
   });
   for (double v : {1e-12, 0.01, 0.075, 0.5, 0.925, 0.9999, 0.99999999986}) {
     same_on_jit("inv_Phi scalar " + std::to_string(v), *M_inv_phi, {v});

@@ -180,11 +180,14 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::IAbs) {
     return (double)int_abs(to_int(x));
   } else if constexpr (op == UnaryOp::Table) {
-    if (aux == OP_PHI && !std::isnan(x))
-      return stanli::block_math::Phi_unchecked_scalar(x);
-    if (aux == OP_INV_PHI && x >= 0.0 && x <= 1.0)
-      return stanli::block_math::inv_Phi_unchecked_scalar(x);
     return table_value(aux, x);
+  } else if constexpr (op == UnaryOp::Phi) {
+    if (!std::isnan(x)) return stanli::block_math::Phi_unchecked_scalar(x);
+    return table_value_of<OP_PHI>(x);
+  } else if constexpr (op == UnaryOp::InvPhi) {
+    if (x >= 0.0 && x <= 1.0)
+      return stanli::block_math::inv_Phi_unchecked_scalar(x);
+    return table_value_of<OP_INV_PHI>(x);
   } else if constexpr (op == UnaryOp::Digamma) {
     return stanli::block_math::digamma_scalar(x);
   } else if constexpr (op == UnaryOp::Log1pExp) {
@@ -232,7 +235,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Log1p) {
     table_pullback_of<OP_LOG1P>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Expm1) {
-    table_pullback(OP_EXPM1, x, y, t, acc);
+    table_pullback_of<OP_EXPM1>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Sin) {
     table_pullback_of<OP_SIN>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Cos) {
@@ -253,37 +256,35 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::Cosh) {
     table_pullback_of<OP_COSH>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Atan) {
-    table_pullback(OP_ATAN, x, y, t, acc);
+    table_pullback_of<OP_ATAN>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Asin) {
-    table_pullback(OP_ASIN, x, y, t, acc);
+    table_pullback_of<OP_ASIN>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Acos) {
-    table_pullback(OP_ACOS, x, y, t, acc);
+    table_pullback_of<OP_ACOS>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Lgamma) {
     acc += t * stanli::block_math::digamma_scalar(x);
   } else if constexpr (op == UnaryOp::Erf) {
-    table_pullback(OP_ERF, x, y, t, acc);
+    table_pullback_of<OP_ERF>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Erfc) {
     acc += t * stanli::block_math::erfc_slope_scalar(x);
   } else if constexpr (op == UnaryOp::Inv) {
-    table_pullback(OP_INV, x, y, t, acc);
+    table_pullback_of<OP_INV>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1m) {
     acc += t / (x - 1.0);
   } else if constexpr (op == UnaryOp::Table) {
-    if (aux == OP_PHI) {
-      acc += (t * stanli::block_math::kPhiInvSqrtTwoPi) *
-             stanli::block_math::exp_scalar(-0.5 * x * x);
-    } else if (aux == OP_INV_PHI) {
-      acc += t * (stanli::block_math::kSqrtTwoPi *
-                  stanli::block_math::exp_scalar(0.5 * y * y));
-    } else {
-      table_pullback(aux, x, y, t, acc);
-    }
+    table_pullback(aux, x, y, t, acc);
+  } else if constexpr (op == UnaryOp::Phi) {
+    acc += (t * stanli::block_math::kPhiInvSqrtTwoPi) *
+           stanli::block_math::exp_scalar(-0.5 * x * x);
+  } else if constexpr (op == UnaryOp::InvPhi) {
+    acc += t * (stanli::block_math::kSqrtTwoPi *
+                stanli::block_math::exp_scalar(0.5 * y * y));
   } else if constexpr (op == UnaryOp::InvLogit) {
     acc += t * logistic_slope(x, y);
   } else if constexpr (op == UnaryOp::Logit) {
     acc += t / (x - x * x);
   } else if constexpr (op == UnaryOp::Digamma) {
-    table_pullback(OP_DIGAMMA, x, y, t, acc);
+    table_pullback_of<OP_DIGAMMA>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1pExp) {
     table_pullback_of<OP_LOG1P_EXP>(x, y, t, acc);
   }

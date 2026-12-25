@@ -7446,6 +7446,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
       (plan.activity_mask != 0 && inner.backward == nullptr))
     refuse(e.name + ": integer outcomes must be known");
   call->kernel = find_kernel(spec.opcode);
+  call->is_planned = true;
   BackwardPrimalReads reads{(uint8_t)(inner.primal_read_mask & 0x3Fu),
                             (uint8_t)(inner.primal_read_mask >> 6)};
   if (inner.primal_reads)
@@ -10125,6 +10126,10 @@ Val Lowerer::call(const mir::Expr& e) {
           return elementwise_unary(UnaryOp::Digamma, 0, a, false);
         case OP_LOG1P_EXP:
           return elementwise_unary(UnaryOp::Log1pExp, 0, a, false);
+        case OP_PHI:
+          return elementwise_unary(UnaryOp::Phi, 0, a, false);
+        case OP_INV_PHI:
+          return elementwise_unary(UnaryOp::InvPhi, 0, a, false);
         default:
           break;
       }

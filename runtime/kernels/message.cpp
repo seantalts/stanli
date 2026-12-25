@@ -647,6 +647,9 @@ void all_integer_density_bwd(KernelCtx&) {}
 // that share the site do not share it.
 void run_planned_int_density(KernelCtx& ctx, bool backward) {
   const auto& call = *static_cast<const RuntimeIntDensity*>(ctx.udata);
+  if (call.kernel == nullptr)
+    throw std::logic_error(
+        "un-inlined planned stdlib density call reached runtime: " + call.name);
   constexpr size_t kStack = 64;
   int stack[kStack];
   std::vector<int> heap;

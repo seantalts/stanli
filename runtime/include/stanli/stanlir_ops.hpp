@@ -186,7 +186,9 @@ struct OpTraits {
   X(IAbs,     30, 0,                 false, false, kBlockNoFlags)                                        \
   X(Table,    31, kReadsA | kReadsY, true,  true,  kBlockMayThrowLane)                                   \
   X(Digamma,  32, kReadsA,           true,  true,  kBlockHeavy)                                          \
-  X(Log1pExp, 33, kReadsA,           true,  true,  kBlockHeavy)
+  X(Log1pExp, 33, kReadsA,           true,  true,  kBlockHeavy)                                          \
+  X(Phi,      34, kReadsA,           true,  true,  kBlockMayThrowLane | kBlockHeavy)                     \
+  X(InvPhi,   35, kReadsA | kReadsY, true,  true,  kBlockMayThrowLane | kBlockHeavy)
 
 // X(name, id, reads, has_pullback, overwrites, block_flags)
 #define STANLI_IR_BINARY_OPS(X)                                                                          \
@@ -607,11 +609,7 @@ inline constexpr BlockCalloutInfo kBlockCallouts[kBlockCalloutCount] = {
 inline constexpr const BlockCalloutInfo* find_block_callout(OpKind kind,
                                                             uint16_t sub,
                                                             uint32_t aux = 0) {
-  if (kind == OpKind::Unary && sub == static_cast<uint16_t>(UnaryOp::Table)) {
-    if (aux == OP_PHI) return &kBlockCallouts[STANLI_JIT_FN_BLOCK_PHI];
-    if (aux == OP_INV_PHI) return &kBlockCallouts[STANLI_JIT_FN_BLOCK_INV_PHI];
-    return nullptr;
-  }
+  (void)aux;
   for (size_t i = 0; i < kBlockCalloutCount; ++i) {
     const BlockCalloutInfo& info = kBlockCallouts[i];
     if (info.op_kind == kind && info.sub == sub && !info.slope_only)

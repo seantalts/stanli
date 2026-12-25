@@ -39,7 +39,17 @@ const char* opcode_name(uint16_t opcode) {
 #undef STANLI_DENSITY_OPCODE_NAME
 #undef STANLI_UNARY_OPCODE_NAME
   };
-  return opcode < OP_COUNT_ ? names[opcode] : "OP_?";
+  if (opcode < OP_COUNT_) return names[opcode];
+  static const char* const stdlib_names[] = {
+#define STANLI_STDLIB_OPCODE_NAME(code, fn, ...) #code,
+      STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_OPCODE_NAME)
+          STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_OPCODE_NAME)
+              STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_OPCODE_NAME)
+#undef STANLI_STDLIB_OPCODE_NAME
+  };
+  if (is_stdlib_density_id(opcode))
+    return stdlib_names[opcode - kStdlibDensityBase];
+  return "OP_?";
 }
 
 void register_kernel(uint16_t opcode, Kernel k) {

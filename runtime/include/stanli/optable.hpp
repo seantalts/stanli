@@ -171,9 +171,8 @@ double cold_binomial_coefficient_log(double n, double k);
 // needs idata plumbing that differs per distribution.
 //
 // All entries below are implemented by runtime/stdlib/. They have no
-// kernel: pass_inline_stdlib_densities lowers every call of one to StanLIR
-// (kernels/densities.cpp registers a placeholder). They keep every other
-// property of the list.
+// kernel in g_table[OP_COUNT_]: pass_inline_stdlib_densities lowers every call
+// of one to StanLIR. They use disjoint StdlibDensityId tags above OP_COUNT_.
 #define STANLI_STDLIB_DENSITY_LIST_A(X)                               \
   X(OP_VON_MISES_LPDF, von_mises_lpdf, 3)                             \
   X(OP_NORMAL_LPDF, normal_lpdf, 3)                                   \
@@ -732,9 +731,7 @@ double log1p_exp_slope(double x) noexcept;
 // (code, fn, value, delta, topology).
 #define STANLI_ALL_OPCODES(PLAIN, ENTRY, UNARY) \
   STANLI_OPCODE_LIST(PLAIN)                     \
-  STANLI_STDLIB_DENSITY_LIST(ENTRY)             \
-  STANLI_STDLIB_LPMF_LIST(ENTRY)                \
-  STANLI_SCALAR_CDF_LIST(ENTRY)                 \
+  STANLI_GRID_CDF_LIST(ENTRY)                   \
   STANLI_INT_CDF_LIST(ENTRY)                    \
   STANLI_TWO_INT_CDF_LIST(ENTRY)                \
   STANLI_TAIL_CDF_LIST(ENTRY)                   \
@@ -758,6 +755,47 @@ enum Opcode : uint16_t {
 #undef STANLI_UNARY_ENUM
       OP_COUNT_
 };
+
+// Pure-stdlib densities, LPMFs, and CDFs have no runtime kernel in
+// g_table[OP_COUNT_]: pass_inline_stdlib_densities replaces every call with
+// its StanLIR body from runtime/stdlib/. These identifiers live in a disjoint
+// tag range above OP_COUNT_ (and below test-only OPLIST_ADD = 0xF000).
+inline constexpr uint16_t kStdlibDensityBase = 0x8000u;
+enum StdlibDensityId : uint16_t {
+  kStdlibDensityStart_ = kStdlibDensityBase - 1,
+#define STANLI_STDLIB_ID_ENUM(code, fn, ...) code,
+  STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_ID_ENUM)
+      STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_ID_ENUM)
+          STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_ID_ENUM)
+#undef STANLI_STDLIB_ID_ENUM
+              kStdlibDensityEnd_
+};
+static_assert((uint16_t)OP_COUNT_ < kStdlibDensityBase,
+              "Opcode enum collided with StdlibDensityId range");
+static_assert(kStdlibDensityEnd_ - kStdlibDensityBase == 88,
+              "unexpected stdlib density identifier count");
+
+inline constexpr bool is_stdlib_density_id(uint16_t opcode) {
+  return opcode >= kStdlibDensityBase && opcode < kStdlibDensityEnd_;
+}
+
+inline constexpr int stdlib_density_real_arity(uint16_t opcode) {
+  switch (opcode) {
+#define STANLI_STDLIB_REAL_ARITY(code, fn, n) \
+  case code:                                  \
+    return n;
+#define STANLI_STDLIB_LPMF_REAL_ARITY(code, fn, n_int, n_real) \
+  case code:                                                   \
+    return n_real;
+    STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_REAL_ARITY)
+    STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_REAL_ARITY)
+    STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_REAL_ARITY)
+#undef STANLI_STDLIB_LPMF_REAL_ARITY
+#undef STANLI_STDLIB_REAL_ARITY
+    default:
+      return -1;
+  }
+}
 
 // Value buffers a registered kernel's backward may read.  This is separate
 // from adjoint activity: a backward can route an adjoint through an input

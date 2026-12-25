@@ -173,6 +173,8 @@ bool is_heavy_unary(UnaryOp u) {
     case UnaryOp::Log1m:
     case UnaryOp::Digamma:
     case UnaryOp::Log1pExp:
+    case UnaryOp::Phi:
+    case UnaryOp::InvPhi:
     case UnaryOp::Table:
       return true;
     default:
