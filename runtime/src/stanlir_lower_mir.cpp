@@ -1313,13 +1313,16 @@ class Lowerer {
   };
   std::vector<StdlibContext> stdlib_context_;
   // A density whose integer arguments write_array computes as it runs
-  // (OP_RUNTIME_INT_DENSITY, density_registry.hpp).
-  Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec);
+  // (OP_RUNTIME_INT_DENSITY, density_registry.hpp). `evaluated` holds the
+  // leading arguments already lowered by density() so effects are not repeated.
+  Val runtime_int_density(const mir::Expr& e, const DensitySpec& spec,
+                          const std::vector<Val>& evaluated);
   // A density in log_prob whose scalar integer arguments are only known as
   // the program runs (a planned RuntimeIntDensity). It keeps a loop over
   // observed outcomes rolled; the refusal it answers otherwise unrolls the
-  // loop.
-  Val runtime_outcome_density(const mir::Expr& e, const DensitySpec& spec);
+  // loop. `evaluated` holds the leading arguments already lowered by density().
+  Val runtime_outcome_density(const mir::Expr& e, const DensitySpec& spec,
+                              const std::vector<Val>& evaluated);
   // `lowered`, when given, holds the arguments that the caller has
   // already lowered: lowering one again would repeat its ops and its
   // effects, and double the work for each level of a recursive call.
@@ -7296,6 +7299,8 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
 Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
   std::vector<Val> args;
+  std::vector<Val> evaluated;
+  evaluated.reserve(e.args.size());
   std::vector<DensityCallArgument> plan_arguments;
   try {
     for (size_t k = 0; k < e.args.size(); ++k) {
@@ -7304,14 +7309,15 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
       if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
           k < (size_t)spec.integer_args) {
         const Val v = expr(source);
+        evaluated.push_back(v);
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
-          return runtime_int_density(e, spec);
+          return runtime_int_density(e, spec, evaluated);
         if (!v.known && v.is_int && !opts.in_write_array &&
             (rolled_outcomes_ || !rolled_loop_))
           return spec.evaluation == DensityEvaluationPolicy::AllInteger
-                     ? runtime_int_density(e, spec)
-                     : runtime_outcome_density(e, spec);
+                     ? runtime_int_density(e, spec, evaluated)
+                     : runtime_outcome_density(e, spec, evaluated);
         if (!v.known || !v.is_int)
           refuse(e.name + ": integer outcomes must be known");
         std::vector<int> values;
@@ -7327,7 +7333,9 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
         argument.active = autodiff(source);
         // An integer outcome (categorical) reaches the kernel as reals but
         // keeps its integer type for validation.
-        args.push_back(to_real(expr(source)));
+        const Val raw = expr(source);
+        evaluated.push_back(raw);
+        args.push_back(to_real(raw));
         // The plan binds a data-only argument without an adjoint, so a
         // parameter's value marked data-only would lose its gradient.
         if (source.data_only && !opts.in_write_array && !args.back().known &&
@@ -7357,7 +7365,8 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
   }
 }
 
-Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
+Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec,
+                                 const std::vector<Val>& evaluated) {
   auto call = std::make_shared<RuntimeIntDensity>();
   call->spec = &spec;
   call->name = e.name;
@@ -7370,9 +7379,9 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
     RuntimeIntDensity::Argument argument;
     argument.scalar = source.unsized.depth == 0;
     argument.data_only = source.data_only;
+    const Val v = k < evaluated.size() ? evaluated[k] : expr(source);
     if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
         k < (size_t)spec.integer_args) {
-      const Val v = expr(source);
       if (!v.is_int || v.array_depth() > 1)
         refuse(e.name + ": expected an int or array[] int argument");
       argument.integer = true;
@@ -7381,7 +7390,7 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
       offset += argument.len;
       integers.push_back(materialize(to_real(v)));
     } else {
-      args.push_back(to_real(expr(source)));
+      args.push_back(to_real(v));
       argument.plan.scalar = argument.scalar;
       argument.plan.data_only = source.data_only;
       argument.plan.shape =
@@ -7399,7 +7408,8 @@ Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec) {
 }
 
 Val Lowerer::runtime_outcome_density(const mir::Expr& e,
-                                     const DensitySpec& spec) {
+                                     const DensitySpec& spec,
+                                     const std::vector<Val>& evaluated) {
   if (spec.evaluation != DensityEvaluationPolicy::GraphKernel ||
       spec.glm_layout)
     refuse(e.name + ": integer outcomes must be known");
@@ -7418,8 +7428,8 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
     RuntimeIntDensity::Argument argument;
     argument.scalar = source.unsized.depth == 0;
     argument.data_only = source.data_only;
+    const Val v = k < evaluated.size() ? evaluated[k] : expr(source);
     if (k < (size_t)spec.integer_args) {
-      const Val v = expr(source);
       if (!v.is_int || !v.scalar() || !argument.scalar)
         refuse(e.name + ": integer outcomes must be known");
       argument.integer = true;
@@ -7433,7 +7443,7 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
       plan.scalar = argument.scalar;
       plan.data_only = source.data_only;
       plan.active = autodiff(source);
-      args.push_back(to_real(expr(source)));
+      args.push_back(to_real(v));
       plan.shape =
           shape_of(args.back(), source.unsized.leaf == mir::UnsizedLeaf::Int);
       plan_arguments.push_back(plan);

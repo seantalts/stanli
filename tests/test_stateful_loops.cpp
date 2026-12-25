@@ -1394,6 +1394,59 @@ model {
     expect_true("runtime_neg_n taken interp throws domain_error", threw_interp);
     expect_true("runtime_neg_n taken jit throws domain_error", threw_jit);
   }
+
+  // 8. Effectful integer arguments must not be double-evaluated when density()
+  // dispatches to runtime_outcome_density / runtime_int_density.
+  const std::string effect_arg_src = R"(
+functions {
+  int outcome_lp(real x) {
+    target += x;
+    return x > 0 ? 1 : 2;
+  }
+}
+parameters { real eta; }
+model {
+  target += poisson_lpmf(outcome_lp(eta) | exp(eta));
+}
+)";
+  const std::string effect_arg_ref = R"(
+parameters { real eta; }
+model {
+  target += eta;
+  target += poisson_lpmf((eta > 0 ? 1 : 2) | exp(eta));
+}
+)";
+  check_interp_and_jit_vs_ref("effect_arg_single", effect_arg_src,
+                              effect_arg_ref, "{}", {-0.2, 0.1, 0.5});
+
+  const std::string effect_arg_binom_src = R"(
+functions {
+  int y_lp(real x) {
+    target += 0.5 * x;
+    return 1;
+  }
+  int n_lp(real x) {
+    target += 0.25 * x;
+    return x > 0 ? 4 : 5;
+  }
+}
+parameters { real eta; }
+model {
+  target += binomial_lpmf(y_lp(eta) | n_lp(eta), inv_logit(eta));
+}
+)";
+  const std::string effect_arg_binom_ref = R"(
+parameters { real eta; }
+model {
+  target += 0.75 * eta;
+  if (eta > 0)
+    target += binomial_lpmf(1 | 4, inv_logit(eta));
+  else
+    target += binomial_lpmf(1 | 5, inv_logit(eta));
+}
+)";
+  check_interp_and_jit_vs_ref("effect_arg_binom_second", effect_arg_binom_src,
+                              effect_arg_binom_ref, "{}", {-0.2, 0.1, 0.5});
 }
 
 }  // namespace
