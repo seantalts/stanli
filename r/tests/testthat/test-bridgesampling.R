@@ -367,7 +367,7 @@ test_that("bridge_sampler() rejects fits with no post-warmup draws", {
     parameters { real mu; }
     model { target += normal_lpdf(mu | 0, 1); }")
   fit <- sample_model(model, chains = 1, warmup = 20, samples = 20,
-                      inc_warmup = TRUE, refresh = 0)
+                      save_warmup = TRUE, refresh = 0)
   fit$warmup_draws <- dim(fit$draws)[1L]
   expect_error(bridgesampling::bridge_sampler(fit, silent = TRUE),
                "at least one post-warmup draw")
@@ -411,10 +411,14 @@ test_that("bridge_log_posterior() falls back safely when draw order changes", {
     .Call("stanli_r_log_prob", model$ptr, pts[, i]), numeric(1))
   ahead <- list(points = pts, lp = c(-999, -888))
   log_posterior <- stanli:::bridge_log_posterior(ahead)
-  # Shuffled order bypasses mismatched cache entries and uses exact scalar eval.
+  # Per-call fallback: an unexpected point uses exact scalar eval without
+  # advancing next_point, so a subsequent matching pending entry still hits.
   expect_identical(log_posterior(c(x1 = -0.75), model), exact[[2L]])
-  expect_identical(log_posterior(c(x1 = 0.25), model), exact[[1L]])
   expect_identical(environment(log_posterior)$next_point, 1L)
+  expect_identical(log_posterior(c(x1 = 0.25), model), -999)
+  expect_identical(environment(log_posterior)$next_point, 2L)
+  expect_identical(log_posterior(c(x1 = 0.25), model), exact[[1L]])
+  expect_identical(environment(log_posterior)$next_point, 2L)
   # Subsequent matching NA/NaN precomputed entry coerces cleanly to -Inf.
   na_lp <- stanli:::bridge_log_posterior(list(points = pts, lp = c(NA_real_, NaN)))
   expect_identical(na_lp(c(x1 = 0.25), model), -Inf)
