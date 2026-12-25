@@ -201,16 +201,19 @@ let compile_with_settings ?include_source ?stdlib_mode ?(model_only = false)
     ~settings ~model_name code =
   let compiled = lower_mir ?include_source ?stdlib_mode ~model_name code in
   let result =
-    match (compiled.result, settings) with
-    | Error error, _ -> Error error
-    | Ok mir, None -> split mir
-    | Ok mir, Some settings -> (
-        let pruned =
-          if model_only then guard (fun () -> prune_portable_procedures mir)
-          else Ok mir in
-        match Result.bind pruned split with
-        | Error error -> Error error
-        | Ok candidate -> (
+    match compiled.result with
+    | Error error -> Error error
+    | Ok mir -> (
+        let split_mir = split mir in
+        let candidate =
+          if model_only then
+            Result.bind split_mir (fun m ->
+                guard (fun () -> prune_portable_procedures m))
+          else split_mir in
+        match (candidate, settings) with
+        | Error error, _ -> Error error
+        | Ok candidate, None -> Ok candidate
+        | Ok candidate, Some settings -> (
             match
               Common.ICE.with_exn_message (fun () ->
                   Analysis_and_optimization.Optimize.optimization_suite
