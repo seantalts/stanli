@@ -32,6 +32,8 @@ const char* slice_function_name(BuiltinSlice slice) {
       return "row";
     case BuiltinSlice::SubCol:
       return "sub_col";
+    case BuiltinSlice::SubRow:
+      return "sub_row";
     case BuiltinSlice::Block:
       return "block";
     case BuiltinSlice::Diagonal:
@@ -931,6 +933,22 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       map.count = count;
       map.result =
           slice_vector_shape(input.value, FunctionContainerKind::Vector, count);
+      return map;
+    }
+    case BuiltinSlice::SubRow: {
+      const int64_t i = indexes[0], j = indexes[1], count = indexes[2];
+      check_slice_index(function, i, rows, " for rows of i");
+      check_slice_index(function, j, cols, " for columns of j");
+      stanli::checks::check_nonnegative(function, "ncols", count);
+      if (count > 0)
+        check_slice_index(function, j + count - 1, cols,
+                          " for columns of j+ncols-1");
+      map.kind = BuiltinSliceMap::Kind::Strided;
+      map.offset = (j - 1) * rows + i - 1;
+      map.stride = rows;
+      map.count = count;
+      map.result = slice_vector_shape(input.value,
+                                      FunctionContainerKind::RowVector, count);
       return map;
     }
     case BuiltinSlice::Block: {

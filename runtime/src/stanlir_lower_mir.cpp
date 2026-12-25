@@ -101,11 +101,14 @@ struct AdoptShape {
 // these positions may be known at run time alone (Lowerer::slice_shift).
 int slice_position_axis(BuiltinSlice slice, size_t k) {
   switch (slice) {
+    case BuiltinSlice::Segment:
+      return k == 0 ? 1 : 0;
     case BuiltinSlice::Col:
       return k == 0 ? 2 : 0;
     case BuiltinSlice::Row:
       return k == 0 ? 1 : 0;
     case BuiltinSlice::SubCol:
+    case BuiltinSlice::SubRow:
     case BuiltinSlice::Block:
       return k == 0 ? 1 : k == 1 ? 2 : 0;
     default:
@@ -1101,12 +1104,10 @@ class Lowerer {
                                  const mir::Expr& arg);
   std::deque<mir::Expr> rewritten_exprs_;
   // A kernel call with 1 or 2 runtime ranges (OP_LOG_SUM_EXP, OP_PROD_VEC,
-  // OP_DOT), for at most two ranges.
+  // OP_SUM_VEC, OP_MEAN, OP_SD, OP_VARIANCE, OP_DOT), for at most two ranges.
   Val ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
                     Val out, uint8_t variant, uint8_t adjoint_mask,
                     const std::string& name);
-  // prod of a var vector's range with runtime bounds.
-  std::optional<Val> prod_of_runtime_range(const mir::Expr& e);
   // dot_product with an argument that is a range with runtime bounds.
   std::optional<Val> dot_product_of_runtime_ranges(const mir::Expr& e);
   // A paired reduction (dot_product, dot_self, squared_distance) of its
@@ -1297,9 +1298,9 @@ class Lowerer {
   Val chunk_view(const Val& v) const;
   // `len` values of `base` from storage offset `at`, viewed as `shape`.
   Val sub_range(const Val& base, int64_t at, int64_t len, Val shape);
-  // log_sum_exp(v[lo:hi]) of a vector whose slice bounds are runtime
-  // integers, as a ranged OP_LOG_SUM_EXP; nothing for any other call.
-  std::optional<Val> log_sum_exp_range(const mir::Expr& e);
+  // Reductions (sum, mean, sd, variance, min, max, prod, log_sum_exp) over a
+  // vector's runtime slice bounds (v[lo:hi], head(v, n), tail(v, n)).
+  std::optional<Val> ranged_reduction(const mir::Expr& e);
   Val elementwise_unary(UnaryOp op, uint32_t aux, const Val& a, bool integer);
   Val elementwise_binary(BinaryOp op, const Val& a, const Val& b, uint8_t law,
                          bool integer);
@@ -5636,11 +5637,13 @@ Lowerer::Selection Lowerer::select(const Val& base,
           Affine a, z;
           if (upfrom || !affine_int(ix.args[0], &a) ||
               !affine_int(ix.args[1], &z) || a.terms != z.terms ||
-              z.c - a.c + 1 < 1 || z.c - a.c + 1 > ext[k])
+              z.c - a.c + 1 > ext[k])
             refuse_unknown_int("a range index with runtime bounds" + brief(ix));
-          const int64_t count = z.c - a.c + 1;
+          const int64_t diff = z.c - a.c + 1;
+          const int64_t count = diff > 0 ? diff : 0;
           const Val lo_v = expr(ix.args[0]);
           const Val hi_v = expr(ix.args[1]);
+          if (count == 0) break;
           if (lo_v.known || hi_v.known || !lo_v.scalar() || !hi_v.scalar())
             refuse("internal: a range with one known bound");
           ValueId checked_lo = lo_v.v;
@@ -5876,6 +5879,52 @@ ValueId Lowerer::slice_position_shift(const std::string& name,
                        index_check_label(name.c_str(), suffix));
     if (extra == 0) checked[k] = res;
   };
+  if (slice == BuiltinSlice::Segment) {
+    const bool array = matrix.kind == ViewKind::Array;
+    const int64_t outer = array ? matrix.dims.front() : matrix.len;
+    const int64_t width =
+        (array && matrix.len > 0 && outer > 0) ? matrix.len / outer : 1;
+    const auto check_seg = [&](ValueId val, const char* arg_name) {
+      val = b_.if_else(
+          b_.cmp(CmpOp::Le, val, b_.constant_i32(0)),
+          [&] {
+            MessageSpec spec;
+            spec.error = MessageError::Domain;
+            spec.chunks = {"segment: " + std::string(arg_name) + " is ",
+                           ", but must be greater than 0"};
+            MessageShape sh;
+            sh.integer = true;
+            spec.shapes = {sh};
+            b_.message(OpKind::Reject, spec, {val});
+            return std::vector<ValueId>{val};
+          },
+          [&] { return std::vector<ValueId>{val}; })[0];
+      return b_.if_else(
+          b_.cmp(CmpOp::Gt, val, b_.constant_i32((int32_t)outer)),
+          [&] {
+            MessageSpec spec;
+            spec.error = MessageError::Domain;
+            spec.chunks = {
+                "segment: " + std::string(arg_name) + " is ",
+                ", but must be less than or equal to " + std::to_string(outer)};
+            MessageShape sh;
+            sh.integer = true;
+            spec.shapes = {sh};
+            b_.message(OpKind::Reject, spec, {val});
+            return std::vector<ValueId>{val};
+          },
+          [&] { return std::vector<ValueId>{val}; })[0];
+    };
+    const ValueId from = check_seg(runtime[0].v, array ? "i" : "n");
+    if (indexes[1] != 0)
+      (void)check_seg(b_.binary(BinaryOp::IAdd, from,
+                                b_.constant_i32((int32_t)(indexes[1] - 1))),
+                      array ? "i+n-1" : "n");
+    ValueId shift = b_.binary(BinaryOp::ISub, from, b_.constant_i32(1));
+    if (width != 1)
+      shift = b_.binary(BinaryOp::IMul, shift, b_.constant_i32((int32_t)width));
+    return shift;
+  }
   switch (slice) {
     case BuiltinSlice::Col:
       check(0, 0, " for columns of j");
@@ -5887,6 +5936,11 @@ ValueId Lowerer::slice_position_shift(const std::string& name,
       check(0, 0, " for rows of i");
       if (indexes[2] > 0) check(0, indexes[2] - 1, " for rows of i+nrows-1");
       check(1, 0, " for columns of j");
+      break;
+    case BuiltinSlice::SubRow:
+      check(0, 0, " for rows of i");
+      check(1, 0, " for columns of j");
+      if (indexes[2] > 0) check(1, indexes[2] - 1, " for columns of j+ncols-1");
       break;
     case BuiltinSlice::Block:
       check(0, 0, " for rows of i");
@@ -6450,19 +6504,150 @@ Val Lowerer::map_rect(const mir::Expr& e) {
   return r;
 }
 
-std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
-  if (e.fn_lib != mir::Expr::Lib::StanLib || e.name != "log_sum_exp" ||
-      e.args.size() != 1)
+std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
+  if (e.fn_lib != mir::Expr::Lib::StanLib || e.args.size() != 1)
     return std::nullopt;
-  const std::optional<RangeArgument> r = runtime_range(e.args[0]);
-  if (!r) return std::nullopt;
-  // Known bounds: the ordinary log_sum_exp of the static slice.
-  if (r->literal) return call(with_argument(e, 0, *r->literal));
-  // The checks passed, so a range of an empty vector is empty.
-  if (r->range.base.len == 0)
-    return known_scalar(-std::numeric_limits<double>::infinity(), false);
-  return ranged_kernel(OP_LOG_SUM_EXP, {r->range}, Val{}, 0,
-                       autodiff(e.args[0].args[0]) ? 0x1 : 0x0, e.name);
+  const std::string& name = e.name;
+  const bool is_sum = name == "sum";
+  const bool is_mean = name == "mean";
+  const bool is_sd = name == "sd";
+  const bool is_var = name == "variance";
+  const bool is_prod = name == "prod";
+  const bool is_lse = name == "log_sum_exp";
+  const bool is_min = name == "min";
+  const bool is_max = name == "max";
+  if (!is_sum && !is_mean && !is_sd && !is_var && !is_prod && !is_lse &&
+      !is_min && !is_max)
+    return std::nullopt;
+  const mir::Expr& arg = e.args[0];
+  if (mir::is_unsized(e, mir::UnsizedLeaf::Int)) return std::nullopt;
+
+  RuntimeRange range;
+  bool ad = false;
+  if (const std::optional<RangeArgument> r = runtime_range(arg)) {
+    if (r->literal) return call(with_argument(e, 0, *r->literal));
+    range = r->range;
+    ad = autodiff(arg.args[0]);
+  } else if (arg.kind == mir::Expr::FunApp &&
+             arg.fn_lib == mir::Expr::Lib::StanLib &&
+             (arg.name == "head" || arg.name == "tail") &&
+             arg.args.size() == 2 && arg.args[0].unsized.depth == 0 &&
+             (mir::is_unsized(arg.args[0], mir::UnsizedLeaf::Vector) ||
+              mir::is_unsized(arg.args[0], mir::UnsizedLeaf::RowVector)) &&
+             arg.args[1].kind != mir::Expr::LitInt) {
+    const bool is_head = arg.name == "head";
+    const Val base = expr(arg.args[0]);
+    const Val nv = expr(arg.args[1]);
+    if (!nv.scalar() || !nv.is_int)
+      refuse(arg.name + ": size must be an integer");
+    if (nv.known && arg.args[0].kind == mir::Expr::Var) {
+      mir::Expr literal = arg;
+      const long v = (long)nv.kv[0];
+      literal.args[1].kind = mir::Expr::LitInt;
+      literal.args[1].lit_i = v;
+      literal.args[1].raw = std::to_string(v);
+      literal.args[1].args.clear();
+      return call(with_argument(
+          e, 0, rewritten_exprs_.emplace_back(std::move(literal))));
+    }
+    range.base = to_real(base);
+    const ValueId n_raw = materialize(nv);
+    const ValueId n_checked = b_.if_else(
+        b_.cmp(CmpOp::Ne, n_raw, b_.constant_i32(0)),
+        [&] {
+          return std::vector<ValueId>{b_.check_index(
+              n_raw, range.base.len,
+              is_head ? "head for size of n" : "tail for size of n")};
+        },
+        [&] { return std::vector<ValueId>{n_raw}; })[0];
+    if (is_head) {
+      range.lo = b_.constant_i32(1);
+      range.hi = n_checked;
+    } else {
+      range.hi = b_.constant_i32((int32_t)range.base.len);
+      range.lo = b_.binary(BinaryOp::IAdd,
+                           b_.binary(BinaryOp::ISub, range.hi, n_checked),
+                           b_.constant_i32(1));
+    }
+    ad = autodiff(arg.args[0]);
+  } else {
+    return std::nullopt;
+  }
+
+  const uint8_t ad_mask = ad ? 0x1 : 0x0;
+  if (is_sum) {
+    if (range.base.len == 0) return known_scalar(0.0, false);
+    const uint8_t grouping =
+        (uint8_t)(ad ? SumGrouping::InOrder : SumGrouping::Compensated);
+    return ranged_kernel(OP_SUM_VEC, {range}, Val{}, grouping, ad_mask, name);
+  }
+  if (is_prod) {
+    if (range.base.len == 0) return known_scalar(1.0, false);
+    return ranged_kernel(OP_PROD_VEC, {range}, Val{}, 0, ad_mask, name);
+  }
+  if (is_lse) {
+    if (range.base.len == 0)
+      return known_scalar(-std::numeric_limits<double>::infinity(), false);
+    return ranged_kernel(OP_LOG_SUM_EXP, {range}, Val{}, 0, ad_mask, name);
+  }
+  if (is_mean) {
+    if (range.base.len == 0) {
+      deferred_error(MessageError::InvalidArgument,
+                     "mean: m has size 0, but must have a non-zero size");
+      return known_scalar(0.0, false);
+    }
+    const uint8_t grouping =
+        (uint8_t)(ad ? SumGrouping::InOrder : SumGrouping::Compensated);
+    return ranged_kernel(OP_MEAN, {range}, Val{}, grouping, ad_mask, name);
+  }
+  if (is_sd) {
+    if (range.base.len == 0) {
+      deferred_error(MessageError::InvalidArgument,
+                     "sd: x has size 0, but must have a non-zero size");
+      return known_scalar(0.0, false);
+    }
+    return ranged_kernel(OP_SD, {range}, Val{}, 0, ad_mask, name);
+  }
+  if (is_var) {
+    if (range.base.len == 0) {
+      deferred_error(MessageError::InvalidArgument,
+                     "variance: m has size 0, but must have a non-zero size");
+      return known_scalar(0.0, false);
+    }
+    return ranged_kernel(OP_VARIANCE, {range}, Val{}, 0, ad_mask, name);
+  }
+  // min / max on a runtime range: Stan returns +/-inf for an empty range,
+  // first wins on ties, and non-AD propagates NaN.
+  const double empty_val = is_max ? -std::numeric_limits<double>::infinity()
+                                  : std::numeric_limits<double>::infinity();
+  if (range.base.len == 0) return known_scalar(empty_val, false);
+  const ValueId bv = materialize(range.base);
+  const bool prop_nan = !ad;
+  Val out;
+  out.v = b_.if_else(
+      b_.cmp(CmpOp::Le, range.lo, range.hi),
+      [&] {
+        const ValueId lo0 =
+            b_.binary(BinaryOp::ISub, range.lo, b_.constant_i32(1));
+        const ValueId hi0 =
+            b_.binary(BinaryOp::ISub, range.hi, b_.constant_i32(1));
+        const ValueId first = b_.extract(bv, {lo0});
+        const ValueId res = b_.for_loop(
+            range.lo, hi0, {first},
+            [&](ValueId i, const std::vector<ValueId>& carried) {
+              const ValueId xi = b_.extract(bv, {i});
+              const ValueId better =
+                  b_.cmp(is_max ? CmpOp::Gt : CmpOp::Lt, xi, carried[0]);
+              const ValueId take =
+                  prop_nan ? b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, xi, xi),
+                                       better)
+                           : better;
+              return std::vector<ValueId>{b_.select(take, xi, carried[0])};
+            })[0];
+        return std::vector<ValueId>{res};
+      },
+      [&] { return std::vector<ValueId>{b_.constant(empty_val)}; })[0];
+  return out;
 }
 
 Val Lowerer::rng(const mir::Expr& e) {
@@ -9440,22 +9625,6 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
   return out;
 }
 
-std::optional<Val> Lowerer::prod_of_runtime_range(const mir::Expr& e) {
-  // prod(v[lo:hi]) of a var vector whose bounds are runtime integers: the
-  // in-order product of the slice, as Stan Math takes it of a Matrix<var>.
-  const mir::Expr& arg = e.args[0];
-  if (!autodiff(arg) || arg.kind != mir::Expr::Indexed ||
-      arg.args.size() != 2 || arg.args[0].unsized.depth != 0)
-    return std::nullopt;
-  const std::optional<RangeArgument> r = runtime_range(arg);
-  if (!r) return std::nullopt;
-  // Known bounds: the ordinary prod of the static slice.
-  if (r->literal) return call(with_argument(e, 0, *r->literal));
-  // The checks passed, so a range of an empty vector is empty.
-  if (r->range.base.len == 0) return known_scalar(1.0, false);
-  return ranged_kernel(OP_PROD_VEC, {r->range}, Val{}, 0, 0x1, "prod");
-}
-
 std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
   // dot_product(x[a:b], y[c:d]) where a bound is a runtime integer (a
   // convolution's window): one dot over the two ranges in place, so a loop
@@ -9997,7 +10166,7 @@ Val Lowerer::call(const mir::Expr& e) {
     refuse("internal function " + e.name);
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
-  if (std::optional<Val> lse = log_sum_exp_range(e)) return *lse;
+  if (std::optional<Val> red = ranged_reduction(e)) return *red;
   if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
@@ -10027,18 +10196,29 @@ Val Lowerer::call(const mir::Expr& e) {
 
   if (const BuiltinSpec* ctor = shaped_builtin_spec(
           e.name, e.args.size(), BuiltinShapePolicy::Constructor)) {
-    std::vector<double> values;
-    for (size_t k = 0; k < e.args.size(); ++k) {
-      if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
-          e.args[k].unsized.depth == 0) {
-        values.push_back((double)int_of(e.args[k]));
-        continue;
+    const auto make_ctor_shape = [&](int64_t len, bool is_int) -> Val {
+      Val out;
+      out.len = len;
+      out.is_int = is_int;
+      switch (ctor->constructor_container) {
+        case FunctionContainerKind::Vector:
+          out.kind = ViewKind::Vector;
+          break;
+        case FunctionContainerKind::RowVector:
+          out.kind = ViewKind::RowVector;
+          break;
+        case FunctionContainerKind::Matrix:
+          out.kind = ViewKind::Matrix;
+          out.rows = len;
+          out.cols = len;
+          break;
+        default:
+          out.kind = ViewKind::Array;
+          out.dims = {len};
+          break;
       }
-      const Val v = expr(e.args[k]);
-      if (!v.known || !v.scalar()) refuse(e.name + ": arguments must be known");
-      values.push_back(v.kv[0]);
-    }
-    ConstructorValue built;
+      return out;
+    };
     const auto defer_ctor_error = [&](const std::exception& error) -> Val {
       std::string msg = error.what();
       if (msg.rfind(e.name + ":", 0) != 0) msg = e.name + ": " + msg;
@@ -10073,6 +10253,222 @@ Val Lowerer::call(const mir::Expr& e) {
       }
       return empty;
     };
+    const bool integer_result = e.unsized.leaf == mir::UnsizedLeaf::Int;
+    const bool runtime_value_ctor =
+        ctor->constructor == BuiltinConstructor::LinSpaced ||
+        ctor->constructor == BuiltinConstructor::OneHot;
+    std::vector<double> values;
+    std::vector<Val> arg_vals;
+    bool all_known = true;
+    for (size_t k = 0; k < e.args.size(); ++k) {
+      if (k == 0 || !runtime_value_ctor) {
+        if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
+            e.args[k].unsized.depth == 0) {
+          const int64_t iv = int_of(e.args[k]);
+          values.push_back((double)iv);
+          arg_vals.push_back(known_scalar((double)iv, true));
+          continue;
+        }
+        const Val v = expr(e.args[k]);
+        if (!v.known || !v.scalar())
+          refuse(e.name + ": arguments must be known");
+        values.push_back(v.kv[0]);
+        arg_vals.push_back(v);
+        continue;
+      }
+      const Val v = expr(e.args[k]);
+      if (!v.scalar()) refuse(e.name + ": arguments must be scalar");
+      arg_vals.push_back(v);
+      if (v.known) {
+        values.push_back(v.kv[0]);
+      } else {
+        all_known = false;
+        values.push_back(0.0);
+      }
+    }
+    if (!all_known && ctor->constructor == BuiltinConstructor::OneHot) {
+      const int64_t n = (int64_t)values[0];
+      if (n <= 0) {
+        try {
+          (void)evaluate_constructor_builtin(*ctor, {values[0], 1.0});
+        } catch (const std::domain_error& error) {
+          return defer_ctor_error(error);
+        }
+      }
+      if (!arg_vals[1].is_int) refuse(e.name + ": k must be an integer");
+      const ValueId kv = materialize(arg_vals[1]);
+      const ValueId checked_k = b_.if_else(
+          b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, kv, b_.constant_i32(1)),
+                    b_.cmp(CmpOp::Gt, kv, b_.constant_i32((int32_t)n))),
+          [&] {
+            MessageSpec spec;
+            spec.error = MessageError::Domain;
+            spec.chunks = {
+                e.name + ": k is ",
+                ", but must be in the interval [1, " + std::to_string(n) + "]"};
+            MessageShape sh;
+            sh.integer = true;
+            spec.shapes = {sh};
+            b_.message(OpKind::Reject, spec, {kv});
+            return std::vector<ValueId>{kv};
+          },
+          [&] { return std::vector<ValueId>{kv}; })[0];
+      Val out = make_ctor_shape(n, integer_result);
+      const ValueId zeros =
+          b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+      const ValueId idx0 =
+          b_.binary(BinaryOp::ISub, checked_k, b_.constant_i32(1));
+      out.v = b_.insert(zeros, {idx0}, b_.constant(1.0));
+      return out;
+    }
+    if (!all_known && ctor->constructor == BuiltinConstructor::LinSpaced) {
+      const int64_t n = (int64_t)values[0];
+      if (n < 0) {
+        try {
+          (void)evaluate_constructor_builtin(*ctor, {values[0], 0.0, 0.0});
+        } catch (const std::domain_error& error) {
+          return defer_ctor_error(error);
+        }
+      }
+      if (integer_result) {
+        if (!arg_vals[1].is_int || !arg_vals[2].is_int)
+          refuse(e.name + ": bounds must be integers");
+        const ValueId low_v = materialize(arg_vals[1]);
+        const ValueId high_v = materialize(arg_vals[2]);
+        const ValueId checked_hi = b_.if_else(
+            b_.cmp(CmpOp::Lt, high_v, low_v),
+            [&] {
+              MessageSpec spec;
+              spec.error = MessageError::Domain;
+              spec.chunks = {e.name + ": high is ",
+                             ", but must be greater than or equal to ", ""};
+              MessageShape sh;
+              sh.integer = true;
+              spec.shapes = {sh, sh};
+              b_.message(OpKind::Reject, spec, {high_v, low_v});
+              return std::vector<ValueId>{high_v};
+            },
+            [&] { return std::vector<ValueId>{high_v}; })[0];
+        if (n == 0) {
+          Val out = make_ctor_shape(0, true);
+          out.known = true;
+          return out;
+        }
+        Val out = make_ctor_shape(n, true);
+        if (n == 1) {
+          out.v =
+              b_.broadcast(b_.cast(CastOp::ToF64, checked_hi), Type::vec(1));
+          return out;
+        }
+        // Exact match with Eigen::VectorXi::LinSpaced(n, low, high).
+        const ValueId nv = b_.constant_i32((int32_t)n);
+        const ValueId nm1 = b_.constant_i32((int32_t)(n - 1));
+        const ValueId diff = b_.binary(BinaryOp::ISub, checked_hi, low_v);
+        const ValueId abs_diff = b_.unary(UnaryOp::IAbs, diff);
+        const ValueId multiplier = b_.binary(BinaryOp::IDiv, diff, nm1);
+        const ValueId abs_p1 =
+            b_.binary(BinaryOp::IAdd, abs_diff, b_.constant_i32(1));
+        const ValueId denom =
+            b_.select(b_.cmp(CmpOp::Eq, abs_p1, b_.constant_i32(0)),
+                      b_.constant_i32(1), abs_p1);
+        const ValueId signed_n = b_.select(b_.cmp(CmpOp::Ge, checked_hi, low_v),
+                                           nv, b_.unary(UnaryOp::INeg, nv));
+        const ValueId raw_divisor = b_.binary(
+            BinaryOp::IDiv, b_.binary(BinaryOp::IAdd, signed_n, diff), denom);
+        const ValueId use_divisor = b_.cmp(CmpOp::Lt, abs_p1, nv);
+        const ValueId safe_divisor =
+            b_.select(b_.cmp(CmpOp::Eq, raw_divisor, b_.constant_i32(0)),
+                      b_.constant_i32(1), raw_divisor);
+        const ValueId zeros =
+            b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+        out.v = b_.for_loop(
+            b_.constant_i32(0), nm1, {zeros},
+            [&](ValueId k, const std::vector<ValueId>& carried) {
+              const ValueId v_div =
+                  b_.binary(BinaryOp::IAdd, low_v,
+                            b_.binary(BinaryOp::IDiv, k, safe_divisor));
+              const ValueId v_mul =
+                  b_.binary(BinaryOp::IAdd, low_v,
+                            b_.binary(BinaryOp::IMul, k, multiplier));
+              const ValueId vi = b_.select(use_divisor, v_div, v_mul);
+              return std::vector<ValueId>{
+                  b_.insert(carried[0], {k}, b_.cast(CastOp::ToF64, vi))};
+            })[0];
+        return out;
+      }
+      // Real linspaced_{vector,row_vector,array}.
+      const double inf = std::numeric_limits<double>::infinity();
+      const auto check_fin = [&](ValueId v, const char* label) {
+        const ValueId nonfin = b_.binary(
+            BinaryOp::Or, b_.cmp(CmpOp::Ne, v, v),
+            b_.cmp(CmpOp::Eq, b_.unary(UnaryOp::Fabs, v), b_.constant(inf)));
+        return b_.if_else(
+            nonfin,
+            [&] {
+              MessageSpec spec;
+              spec.error = MessageError::Domain;
+              spec.chunks = {e.name + ": " + std::string(label) + " is ",
+                             ", but must be finite"};
+              spec.shapes = {MessageShape{}};
+              b_.message(OpKind::Reject, spec, {v});
+              return std::vector<ValueId>{v};
+            },
+            [&] { return std::vector<ValueId>{v}; })[0];
+      };
+      const ValueId low_v = check_fin(materialize(to_real(arg_vals[1])), "low");
+      const ValueId high_raw =
+          check_fin(materialize(to_real(arg_vals[2])), "high");
+      const ValueId high_v = b_.if_else(
+          b_.cmp(CmpOp::Lt, high_raw, low_v),
+          [&] {
+            MessageSpec spec;
+            spec.error = MessageError::Domain;
+            spec.chunks = {e.name + ": high is ",
+                           ", but must be greater than or equal to ", ""};
+            spec.shapes = {MessageShape{}, MessageShape{}};
+            b_.message(OpKind::Reject, spec, {high_raw, low_v});
+            return std::vector<ValueId>{high_raw};
+          },
+          [&] { return std::vector<ValueId>{high_raw}; })[0];
+      if (n == 0) {
+        Val out = make_ctor_shape(0, false);
+        out.known = true;
+        return out;
+      }
+      Val out = make_ctor_shape(n, false);
+      if (n == 1) {
+        out.v = b_.broadcast(high_v, Type::vec(1));
+        return out;
+      }
+      // Exact match with Eigen::VectorXd::LinSpaced(n, low, high) + full AD.
+      const ValueId nm1_i = b_.constant_i32((int32_t)(n - 1));
+      const ValueId step =
+          b_.binary(BinaryOp::Div, b_.binary(BinaryOp::Sub, high_v, low_v),
+                    b_.constant((double)(n - 1)));
+      const ValueId flip = b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, high_v),
+                                  b_.unary(UnaryOp::Fabs, low_v));
+      const ValueId zeros =
+          b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+      out.v = b_.for_loop(
+          b_.constant_i32(0), nm1_i, {zeros},
+          [&](ValueId k, const std::vector<ValueId>& carried) {
+            const ValueId kf = b_.cast(CastOp::ToF64, k);
+            const ValueId rem =
+                b_.cast(CastOp::ToF64, b_.binary(BinaryOp::ISub, nm1_i, k));
+            const ValueId v_flip =
+                b_.select(b_.cmp(CmpOp::Eq, k, b_.constant_i32(0)), low_v,
+                          b_.binary(BinaryOp::Sub, high_v,
+                                    b_.binary(BinaryOp::Mul, rem, step)));
+            const ValueId v_norm =
+                b_.select(b_.cmp(CmpOp::Eq, k, nm1_i), high_v,
+                          b_.binary(BinaryOp::Add, low_v,
+                                    b_.binary(BinaryOp::Mul, kf, step)));
+            return std::vector<ValueId>{
+                b_.insert(carried[0], {k}, b_.select(flip, v_flip, v_norm))};
+          })[0];
+      return out;
+    }
+    ConstructorValue built;
     try {
       built = evaluate_constructor_builtin(*ctor, values);
     } catch (const std::domain_error& error) {
@@ -10084,7 +10480,7 @@ Val Lowerer::call(const mir::Expr& e) {
     out.known = true;
     out.kv = built.values;
     out.len = (int64_t)built.values.size();
-    out.is_int = e.unsized.leaf == mir::UnsizedLeaf::Int;
+    out.is_int = integer_result;
     if (out.is_int && out.kv.empty())
       for (int x : built.integers) out.kv.push_back(x);
     out.len = (int64_t)out.kv.size();
@@ -10913,13 +11309,36 @@ Val Lowerer::call(const mir::Expr& e) {
 
   if (e.args.size() == 1) {
     const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
-    if (e.name == "prod" && !integer)
-      if (std::optional<Val> r = prod_of_runtime_range(e)) return *r;
     const Val a = expr(e.args[0]);
     if (e.name == "sum")
       return sum(integer ? a : to_real(a), integer,
                  autodiff(e.args[0]) ? SumGrouping::InOrder
                                      : SumGrouping::Compensated);
+    if (e.name == "prod" && integer) {
+      if (a.scalar()) return a;
+      if (a.len == 0) return known_scalar(1, true);
+      if (a.known && (int64_t)a.kv.size() == a.len) {
+        int acc = 1;
+        for (double x : a.kv) acc = int_arith(IntOp::Mul, acc, (int)x);
+        return known_scalar(acc, true);
+      }
+      Val r;
+      r.is_int = true;
+      const ValueId av = materialize(a);
+      if (a.len == 1) {
+        r.v = b_.cast(CastOp::ToI32, b_.extract(av, {b_.constant_i32(0)}));
+        return r;
+      }
+      r.v = b_.for_loop(
+          b_.constant_i32(0), b_.constant_i32((int32_t)(a.len - 1)),
+          {b_.constant_i32(1)},
+          [&](ValueId i, const std::vector<ValueId>& carried) {
+            const ValueId xi = b_.cast(CastOp::ToI32, b_.extract(av, {i}));
+            return std::vector<ValueId>{
+                b_.binary(BinaryOp::IMul, carried[0], xi)};
+          })[0];
+      return r;
+    }
     // OP_PROD_VEC multiplies a vector, row vector or real array in
     // ascending order.
     if (e.name == "prod" && !integer && !a.scalar() &&

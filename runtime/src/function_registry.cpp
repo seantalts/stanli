@@ -783,6 +783,7 @@ const std::vector<FunctionSpec>& function_specs() {
     builtin("col", slice_builtin(BuiltinSlice::Col, 2));
     builtin("row", slice_builtin(BuiltinSlice::Row, 2));
     builtin("sub_col", slice_builtin(BuiltinSlice::SubCol, 4));
+    builtin("sub_row", slice_builtin(BuiltinSlice::SubRow, 4));
     builtin("block", slice_builtin(BuiltinSlice::Block, 5));
     builtin("diagonal", slice_builtin(BuiltinSlice::Diagonal, 1));
     // Reshapes on the same policy: identity or transpose cell maps. Integer

@@ -17,6 +17,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/rng_draw.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
@@ -969,11 +970,723 @@ model {
              });
 }
 
+void check_u3_eval(const std::string& label, const std::string& src,
+                   const std::string& data_json,
+                   const std::vector<double>& params,
+                   const std::function<void(const Eval&)>& verify_eval,
+                   bool check_fd = true) {
+  const CompiledModel cm = compile_source(label, src, data_json);
+  const Eval interp = eval_interp(*cm.program.program, params);
+  verify_eval(interp);
+  ++g_cells_run;
+  if (check_fd && !params.empty()) {
+    const std::vector<double> fd = central_fd(*cm.program.program, params);
+    for (size_t i = 0; i < params.size(); ++i) {
+      const double scale = 1.0 + std::fabs(fd[i]);
+      if (!(std::fabs(interp.grad[i] - fd[i]) <= 1e-5 * scale)) {
+        std::fprintf(stderr, "  %s interp grad[%zu]=%.17g vs fd=%.17g\n",
+                     label.c_str(), i, interp.grad[i], fd[i]);
+        expect_true(label + " interp grad matches FD", false);
+        break;
+      }
+    }
+  }
+  if (ir::jit_available()) {
+    const Eval jit = eval_jit(*cm.program.program, params, label);
+    verify_eval(jit);
+    const double lp_scale = 1.0 + std::fabs(interp.lp);
+    expect_true(label + " jit lp matches interp",
+                std::fabs(jit.lp - interp.lp) <= 1e-12 * lp_scale);
+    for (size_t i = 0; i < params.size(); ++i) {
+      const double g_scale = 1.0 + std::fabs(interp.grad[i]);
+      if (!(std::fabs(jit.grad[i] - interp.grad[i]) <= 1e-12 * g_scale)) {
+        std::fprintf(stderr, "  %s jit grad[%zu]=%.17g vs interp=%.17g\n",
+                     label.c_str(), i, jit.grad[i], interp.grad[i]);
+        expect_true(label + " jit grad matches interp", false);
+        break;
+      }
+    }
+    ++g_cells_run;
+  }
+}
+
+void check_u3_throws(const std::string& label, const std::string& src,
+                     const std::string& data_json,
+                     const std::vector<double>& params) {
+  const CompiledModel cm = compile_source(label, src, data_json);
+  bool interp_threw = false;
+  try {
+    (void)eval_interp(*cm.program.program, params);
+  } catch (const std::exception&) {
+    interp_threw = true;
+  }
+  expect_true(label + " interp throws", interp_threw);
+  ++g_cells_run;
+  if (ir::jit_available()) {
+    bool jit_threw = false;
+    try {
+      (void)eval_jit(*cm.program.program, params, label, /*expect_throw=*/true);
+    } catch (const std::exception&) {
+      jit_threw = true;
+    }
+    expect_true(label + " jit throws", jit_threw);
+    ++g_cells_run;
+  }
+}
+
+void test_u3_segment_and_sub_row() {
+  // segment() with runtime i on vector, row_vector, and array (incl. empty).
+  const std::string seg_src = R"(
+    data { int i; int j; }
+    parameters { vector[5] v; row_vector[5] rv; }
+    model {
+      array[5] real a = {1.0, 2.0, 3.0, 4.0, 5.0};
+      vector[2] sv = segment(v, i, 2);
+      row_vector[2] srv = segment(rv, j, 2);
+      array[2] real sa = segment(a, i, 2);
+      vector[0] empty_v = segment(v, i, 0);
+      target += 1.5 * sv[1] + 2.5 * sv[2] + 0.5 * srv[1] - srv[2]
+              + sum(sa) + sum(empty_v);
+    }
+  )";
+  const std::vector<double> seg_p{0.2, -0.4, 0.7,  1.1, -0.3,
+                                  0.5, 0.9,  -0.2, 0.4, 1.3};
+  check_u3_eval(
+      "u3_segment_runtime", seg_src, R"({"i": 2, "j": 4})", seg_p,
+      [](const Eval& e) {
+        const double want =
+            1.5 * (-0.4) + 2.5 * 0.7 + 0.5 * 0.4 - 1.3 + (2.0 + 3.0);
+        expect_true("u3_segment_runtime lp", std::fabs(e.lp - want) <= 1e-12);
+        const std::vector<double> wg{0, 1.5, 2.5, 0, 0, 0, 0, 0, 0.5, -1.0};
+        for (size_t k = 0; k < wg.size(); ++k)
+          expect_true("u3_segment_runtime grad",
+                      std::fabs(e.grad[k] - wg[k]) <= 1e-12);
+      });
+  check_u3_throws("u3_segment_oob_low", seg_src, R"({"i": 0, "j": 2})", seg_p);
+  check_u3_throws("u3_segment_oob_high", seg_src, R"({"i": 5, "j": 2})", seg_p);
+  // segment with empty count still checks i in 1..len.
+  const std::string seg_empty_src = R"(
+    data { int i; }
+    parameters { vector[4] v; }
+    model {
+      vector[0] e = segment(v, i, 0);
+      target += sum(v) + sum(e);
+    }
+  )";
+  check_u3_throws("u3_segment_empty_oob", seg_empty_src, R"({"i": 5})",
+                  {1, 2, 3, 4});
+
+  // sub_row() with static and runtime (i, j) + AD + OOB checks.
+  const std::string subrow_src = R"(
+    data { int r; int c; }
+    parameters { matrix[3, 4] M; }
+    model {
+      row_vector[2] s_rt = sub_row(M, r, c, 2);
+      row_vector[2] s_st = sub_row(M, 1, 2, 2);
+      row_vector[0] s_empty = sub_row(M, r, c, 0);
+      target += 2.0 * s_rt[1] + 3.0 * s_rt[2] - s_st[1] + 0.5 * s_st[2]
+              + sum(s_empty);
+    }
+  )";
+  // Column-major 3x4: M(i, j) = params[(j - 1) * 3 + (i - 1)]
+  std::vector<double> mat_p;
+  for (int k = 1; k <= 12; ++k) mat_p.push_back(0.25 * k);
+  check_u3_eval(
+      "u3_sub_row_runtime", subrow_src, R"({"r": 2, "c": 3})", mat_p,
+      [&](const Eval& e) {
+        auto M = [&](int r, int c) { return mat_p[(c - 1) * 3 + (r - 1)]; };
+        const double want =
+            2.0 * M(2, 3) + 3.0 * M(2, 4) - M(1, 2) + 0.5 * M(1, 3);
+        expect_true("u3_sub_row_runtime lp", std::fabs(e.lp - want) <= 1e-12);
+        std::vector<double> wg(12, 0.0);
+        wg[(3 - 1) * 3 + (2 - 1)] += 2.0;
+        wg[(4 - 1) * 3 + (2 - 1)] += 3.0;
+        wg[(2 - 1) * 3 + (1 - 1)] += -1.0;
+        wg[(3 - 1) * 3 + (1 - 1)] += 0.5;
+        for (size_t k = 0; k < 12; ++k)
+          expect_true("u3_sub_row_runtime grad",
+                      std::fabs(e.grad[k] - wg[k]) <= 1e-12);
+      });
+  check_u3_throws("u3_sub_row_oob_r", subrow_src, R"({"r": 4, "c": 1})", mat_p);
+  check_u3_throws("u3_sub_row_oob_c", subrow_src, R"({"r": 1, "c": 4})", mat_p);
+  check_u3_throws("u3_sub_row_oob_low", subrow_src, R"({"r": 0, "c": 1})",
+                  mat_p);
+  const std::string subrow_neg_src = R"(
+    parameters { matrix[3, 4] M; }
+    model {
+      row_vector[0] s = sub_row(M, 1, 1, -1);
+      target += sum(M) + sum(s);
+    }
+  )";
+  check_u3_throws("u3_sub_row_neg_ncols", subrow_neg_src, "{}", mat_p);
+}
+
+void test_u3_ranged_reductions() {
+  // All 8 reductions over runtime v[lo:hi] on AD vector + non-AD data vector.
+  const std::string red_src = R"(
+    data { int lo; int hi; vector[5] d; }
+    parameters { vector[5] v; }
+    model {
+      target += sum(v[lo:hi]) + mean(v[lo:hi]) + sd(v[lo:hi])
+              + variance(v[lo:hi]) + min(v[lo:hi]) + max(v[lo:hi])
+              + prod(v[lo:hi]) + log_sum_exp(v[lo:hi]);
+      target += prod(d[lo:hi]) + sum(d[lo:hi]) + mean(d[lo:hi])
+              + sd(d[lo:hi]) + variance(d[lo:hi]) + min(d[lo:hi])
+              + max(d[lo:hi]) + log_sum_exp(d[lo:hi]);
+    }
+  )";
+  const std::string data_mid =
+      R"({"lo": 2, "hi": 4, "d": [1.1, 1.5, 2.0, 2.5, 0.7]})";
+  const std::vector<double> p{0.6, 1.2, 1.8, 2.7, -0.5};
+  auto expected_all = [](const std::vector<double>& x, int lo, int hi) {
+    double s = 0, pr = 1, mn = std::numeric_limits<double>::infinity(),
+           mx = -std::numeric_limits<double>::infinity();
+    const int n = hi - lo + 1;
+    for (int i = lo - 1; i < hi; ++i) {
+      s += x[i];
+      pr *= x[i];
+      if (x[i] < mn) mn = x[i];
+      if (x[i] > mx) mx = x[i];
+    }
+    const double mu = s / n;
+    double ss = 0;
+    for (int i = lo - 1; i < hi; ++i) ss += (x[i] - mu) * (x[i] - mu);
+    const double vr = n == 1 ? 0.0 : ss / (n - 1);
+    const double sd = std::sqrt(vr);
+    double se = 0;
+    for (int i = lo - 1; i < hi; ++i) se += std::exp(x[i] - mx);
+    const double lse = mx + std::log(se);
+    return s + mu + sd + vr + mn + mx + pr + lse;
+  };
+  const std::vector<double> d{1.1, 1.5, 2.0, 2.5, 0.7};
+  check_u3_eval("u3_ranged_all_mid", red_src, data_mid, p, [&](const Eval& e) {
+    const double want = expected_all(p, 2, 4) + expected_all(d, 2, 4);
+    expect_true("u3_ranged_all_mid lp", std::fabs(e.lp - want) <= 1e-11);
+  });
+  // Single-element range: sd == 0, variance == 0, zero NaN gradients.
+  const std::string data_one =
+      R"({"lo": 3, "hi": 3, "d": [1.1, 1.5, 2.0, 2.5, 0.7]})";
+  check_u3_eval("u3_ranged_all_one", red_src, data_one, p, [&](const Eval& e) {
+    const double want = expected_all(p, 3, 3) + expected_all(d, 3, 3);
+    expect_true("u3_ranged_all_one lp", std::fabs(e.lp - want) <= 1e-11);
+    // For single element: sum(1) + mean(1) + sd(0) + var(0) + min(1) + max(1) +
+    // prod(1) + lse(1) = 6.
+    expect_true("u3_ranged_all_one grad[2]",
+                std::fabs(e.grad[2] - 6.0) <= 1e-11);
+    expect_true("u3_ranged_all_one grad[0]", std::fabs(e.grad[0]) <= 1e-12);
+  });
+  // OOB non-empty range still rejects.
+  check_u3_throws("u3_ranged_oob_low", red_src,
+                  R"({"lo": 0, "hi": 2, "d": [1.1, 1.5, 2.0, 2.5, 0.7]})", p);
+  check_u3_throws("u3_ranged_oob_high", red_src,
+                  R"({"lo": 2, "hi": 6, "d": [1.1, 1.5, 2.0, 2.5, 0.7]})", p);
+
+  // Empty range semantics: sum=0, prod=1, lse=-inf, min=+inf, max=-inf.
+  const std::string empty_ok_src = R"(
+    data { int lo; int hi; }
+    parameters { vector[4] v; }
+    model {
+      real s = sum(v[lo:hi]);
+      real pr = prod(v[lo:hi]);
+      real lse = log_sum_exp(v[lo:hi]);
+      real mn = min(v[lo:hi]);
+      real mx = max(v[lo:hi]);
+      target += s + pr + (is_inf(lse) && lse < 0 ? 1.0 : 0.0)
+              + (is_inf(mn) && mn > 0 ? 2.0 : 0.0)
+              + (is_inf(mx) && mx < 0 ? 4.0 : 0.0)
+              + 0.5 * sum(v);
+    }
+  )";
+  check_u3_eval("u3_ranged_empty_identities", empty_ok_src,
+                R"({"lo": 3, "hi": 1})", {1, 2, 3, 4}, [](const Eval& e) {
+                  // 0 + 1 + 1 + 2 + 4 + 0.5 * 10 = 13.0
+                  expect_true("u3_ranged_empty_identities lp",
+                              std::fabs(e.lp - 13.0) <= 1e-12);
+                });
+  // Empty mean / sd / variance must throw.
+  for (const char* fn : {"mean", "sd", "variance"}) {
+    const std::string s = std::string(R"(
+      data { int lo; int hi; }
+      parameters { vector[4] v; }
+      model { target += )") +
+                          fn + "(v[lo:hi]); }";
+    check_u3_throws(std::string("u3_ranged_empty_") + fn, s,
+                    R"({"lo": 3, "hi": 1})", {1, 2, 3, 4});
+  }
+
+  // head()/tail() runtime length reductions + OOB checks.
+  const std::string ht_src = R"(
+    data { int n; }
+    parameters { vector[5] v; }
+    model {
+      target += sum(head(v, n)) + 2.0 * prod(tail(v, n));
+    }
+  )";
+  check_u3_eval(
+      "u3_head_tail_runtime", ht_src, R"({"n": 2})", p, [&](const Eval& e) {
+        const double want = (p[0] + p[1]) + 2.0 * (p[3] * p[4]);
+        expect_true("u3_head_tail_runtime lp", std::fabs(e.lp - want) <= 1e-12);
+      });
+  check_u3_eval(
+      "u3_head_tail_zero", ht_src, R"({"n": 0})", p, [](const Eval& e) {
+        expect_true("u3_head_tail_zero lp", std::fabs(e.lp - 2.0) <= 1e-12);
+      });
+  check_u3_throws("u3_head_tail_oob_neg", ht_src, R"({"n": -1})", p);
+  check_u3_throws("u3_head_tail_oob_hi", ht_src, R"({"n": 6})", p);
+
+  // Non-AD ranged prod in generated quantities.
+  const std::string gq_src = R"(
+    data { int lo; int hi; vector[4] d; }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); }
+    generated quantities {
+      real p_gq = prod(d[lo:hi]);
+      real s_gq = sum(d[lo:hi]);
+    }
+  )";
+  const CompiledModel gq_cm =
+      compile_source("u3_gq_ranged_prod", gq_src,
+                     R"({"lo": 2, "hi": 3, "d": [2.0, 3.0, 5.0, 7.0]})");
+  expect_true("u3_gq_ranged_prod has write_array",
+              gq_cm.write_array.has_value());
+  if (gq_cm.write_array) {
+    Executor wex(gq_cm.write_array->program);
+    const std::vector<double> q{0.0};
+    wex.set_values(0, q.data(), q.size());
+    wex.forward_value_only();
+    bool saw_p = false, saw_s = false;
+    for (const auto& col : gq_cm.write_array->columns) {
+      if (col.name == "p_gq") {
+        saw_p = true;
+        check_close("u3_gq_ranged_prod p_gq", wex.value_ptr(col.slot)[0], 15.0,
+                    1e-12);
+      } else if (col.name == "s_gq") {
+        saw_s = true;
+        check_close("u3_gq_ranged_prod s_gq", wex.value_ptr(col.slot)[0], 8.0,
+                    1e-12);
+      }
+    }
+    expect_true("u3_gq_ranged_prod saw p_gq and s_gq", saw_p && saw_s);
+    ++g_cells_run;
+  }
+}
+
+void test_u3_linspaced_and_one_hot_runtime() {
+  // Real linspaced_{vector,row_vector,array} and linspaced_int_array with
+  // runtime data lo/hi (indexed from data arrays inside a while loop so
+  // stanc3 sees data-typed arguments while lowering sees runtime values).
+  const std::string ls_src = R"(
+    data {
+      array[2] real los;
+      array[2] real his;
+      array[2] int ilos;
+      array[2] int ihis;
+      int n_steps;
+    }
+    parameters { real scale; }
+    model {
+      real acc = 0.0;
+      vector[5] w = [1.0, 2.0, 3.0, 4.0, 5.0]';
+      int t = 1;
+      while (t <= n_steps) {
+        vector[5] lv = linspaced_vector(5, los[t], his[t]);
+        row_vector[5] lrv = linspaced_row_vector(5, los[t], his[t]);
+        array[5] real la = linspaced_array(5, los[t], his[t]);
+        array[5] int li = linspaced_int_array(5, ilos[t], ihis[t]);
+        vector[1] l1 = linspaced_vector(1, los[t], his[t]);
+        vector[0] l0 = linspaced_vector(0, los[t], his[t]);
+        acc += dot_product(lv, w) + 0.5 * sum(lrv) + sum(la)
+             + sum(li) + 3.0 * l1[1] + sum(l0);
+        t += 1;
+      }
+      target += acc * scale;
+    }
+  )";
+  // Test flip case (|hi| < |lo|) and divisor branch (ihi - ilo + 1 < 5).
+  check_u3_eval(
+      "u3_linspaced_flip_and_int", ls_src,
+      R"({"los": [-3.0, -3.0], "his": [1.0, 1.0], "ilos": [10, 10], "ihis": [12, 12], "n_steps": 1})",
+      {1.5}, [](const Eval& e) {
+        // lv = [-3, -2, -1, 0, 1], dot = -5, 0.5*sum = -2.5, sum = -5
+        // li = [10, 10, 11, 11, 12] -> sum = 54, 3*l1[1] = 3
+        const double want = (-5.0 - 2.5 - 5.0 + 54.0 + 3.0) * 1.5;
+        expect_true("u3_linspaced_flip_and_int lp",
+                    std::fabs(e.lp - want) <= 1e-12);
+      });
+  // Multiplier branch (ihi - ilo + 1 >= 5) and normal |hi| >= |lo|.
+  check_u3_eval(
+      "u3_linspaced_normal_and_int", ls_src,
+      R"({"los": [1.0, 1.0], "his": [5.0, 5.0], "ilos": [0, 0], "ihis": [8, 8], "n_steps": 1})",
+      {2.0}, [](const Eval& e) {
+        // lv = [1, 2, 3, 4, 5], dot = 55, 0.5*15 = 7.5, sum=15,
+        // li=[0,2,4,6,8]=20, 3*5=15
+        const double want = (55.0 + 7.5 + 15.0 + 20.0 + 15.0) * 2.0;
+        expect_true("u3_linspaced_normal_and_int lp",
+                    std::fabs(e.lp - want) <= 1e-12);
+      });
+  // Runtime loop over varying bounds (hit !all_known branch directly).
+  const std::string ls_rt_src = R"(
+    data {
+      array[2] real los;
+      array[2] real his;
+      array[2] int ilos;
+      array[2] int ihis;
+      int n_steps;
+    }
+    parameters { real scale; }
+    model {
+      real acc = 0.0;
+      for (t in 1:n_steps) {
+        if (scale > 0) {
+          vector[5] lv = linspaced_vector(5, los[t], his[t]);
+          array[5] int li = linspaced_int_array(5, ilos[t], ihis[t]);
+          acc += sum(lv) + sum(li);
+        }
+      }
+      target += acc * scale;
+    }
+  )";
+  check_u3_eval(
+      "u3_linspaced_runtime_branch", ls_rt_src,
+      R"({"los": [-3.0, 1.0], "his": [1.0, 5.0], "ilos": [10, 0], "ihis": [12, 8], "n_steps": 2})",
+      {1.0}, [](const Eval& e) {
+        // t=1: sum(lv)=-5, sum(li)=54; t=2: sum(lv)=15, sum(li)=20; total = 84
+        expect_true("u3_linspaced_runtime_branch lp",
+                    std::fabs(e.lp - 84.0) <= 1e-12);
+      });
+  check_u3_throws(
+      "u3_linspaced_hi_lt_lo", ls_src,
+      R"({"los": [3.0, 3.0], "his": [1.0, 1.0], "ilos": [0, 0], "ihis": [4, 4], "n_steps": 1})",
+      {1.0});
+  check_u3_throws(
+      "u3_linspaced_int_hi_lt_lo", ls_src,
+      R"({"los": [1.0, 1.0], "his": [3.0, 3.0], "ilos": [5, 5], "ihis": [2, 2], "n_steps": 1})",
+      {1.0});
+  // Runtime non-finite lo/hi rejected (via 1.0 / 0.0 inside data expression).
+  const std::string ls_inf_src = R"(
+    data { real lo; real hi; int make_inf; }
+    parameters { real scale; }
+    model {
+      vector[3] lv = linspaced_vector(3, lo, make_inf ? 1.0 / 0.0 : hi);
+      target += sum(lv) * scale;
+    }
+  )";
+  check_u3_throws("u3_linspaced_inf", ls_inf_src,
+                  R"({"lo": 1.0, "hi": 2.0, "make_inf": 1})", {1.0});
+  const std::string ls_neg_src = R"(
+    data { real lo; real hi; }
+    parameters { real x; }
+    model {
+      vector[0] z = linspaced_vector(-1, lo, hi);
+      target += x + sum(z);
+    }
+  )";
+  check_u3_throws("u3_linspaced_neg_n", ls_neg_src, R"({"lo": 0.0, "hi": 1.0})",
+                  {0.0});
+
+  // one_hot_{vector,row_vector,array,int_array} with runtime k.
+  const std::string oh_src = R"(
+    data { int k; }
+    parameters { vector[4] v; }
+    model {
+      vector[4] ohv = one_hot_vector(4, k);
+      row_vector[4] ohrv = one_hot_row_vector(4, k);
+      array[4] real oha = one_hot_array(4, k);
+      array[4] int ohi = one_hot_int_array(4, k);
+      target += dot_product(ohv, v) + 2.0 * (ohrv * v)
+              + 3.0 * oha[k] + 4.0 * ohi[k];
+    }
+  )";
+  check_u3_eval("u3_one_hot_runtime", oh_src, R"({"k": 3})",
+                {0.1, 0.2, 0.9, 0.4}, [](const Eval& e) {
+                  const double want = 0.9 + 2.0 * 0.9 + 3.0 + 4.0;
+                  expect_true("u3_one_hot_runtime lp",
+                              std::fabs(e.lp - want) <= 1e-12);
+                  expect_true("u3_one_hot_runtime grad[2]",
+                              std::fabs(e.grad[2] - 3.0) <= 1e-12);
+                  expect_true("u3_one_hot_runtime grad[0]",
+                              std::fabs(e.grad[0]) <= 1e-12);
+                });
+  check_u3_throws("u3_one_hot_k_zero", oh_src, R"({"k": 0})", {1, 2, 3, 4});
+  check_u3_throws("u3_one_hot_k_high", oh_src, R"({"k": 5})", {1, 2, 3, 4});
+  const std::string oh_zero_n_src = R"(
+    data { int k; }
+    parameters { real x; }
+    model {
+      vector[0] z = one_hot_vector(0, k);
+      target += x + sum(z);
+    }
+  )";
+  check_u3_throws("u3_one_hot_n_zero", oh_zero_n_src, R"({"k": 1})", {0.0});
+}
+
+void test_u3_int_prod_and_empty_slices() {
+  // prod(array[] int): empty, singleton, data, and parameter-controlled loop.
+  const std::string int_prod_src = R"(
+    data { array[4] int d; int k; }
+    parameters { real x; }
+    model {
+      array[0] int empty_a;
+      array[1] int one_a = {7};
+      array[4] int rt;
+      for (i in 1:4) {
+        if (x > 0)
+          rt[i] = i + k;
+        else
+          rt[i] = i;
+      }
+      target += (prod(empty_a) + prod(one_a) + prod(d) + prod(rt)) * x;
+    }
+  )";
+  // empty=1, one=7, d=[2,3,4,5]->120, rt(x>0,k=1)=[2,3,4,5]->120
+  check_u3_eval("u3_int_prod_pos", int_prod_src,
+                R"({"d": [2, 3, 4, 5], "k": 1})", {0.5}, [](const Eval& e) {
+                  const double want = (1 + 7 + 120 + 120) * 0.5;
+                  expect_true("u3_int_prod_pos lp",
+                              std::fabs(e.lp - want) <= 1e-12);
+                });
+  // rt(x<0)=[1,2,3,4]->24
+  check_u3_eval("u3_int_prod_neg", int_prod_src,
+                R"({"d": [2, 3, 4, 5], "k": 1})", {-0.5}, [](const Eval& e) {
+                  const double want = (1 + 7 + 120 + 24) * (-0.5);
+                  expect_true("u3_int_prod_neg lp",
+                              std::fabs(e.lp - want) <= 1e-12);
+                });
+
+  // Empty affine runtime slice v[i : i - 1] (read & assign) + inverted v[3:1] =
+  // rep_vector(0, 0).
+  const std::string empty_slice_src = R"(
+    data { int i; }
+    parameters { vector[4] theta; }
+    model {
+      vector[4] v = theta;
+      v[3:1] = rep_vector(0, 0);
+      v[i : i - 1] = rep_vector(0, 0);
+      row_vector[4] rv = theta';
+      rv[3:1] = rep_row_vector(0, 0);
+      target += sum(v) + sum(v[i : i - 1]) + sum(v[i : i - 2]) + sum(rv);
+    }
+  )";
+  // Must succeed even when i is 0 or 10 because hi < lo is empty!
+  check_u3_eval("u3_empty_slices_i2", empty_slice_src, R"({"i": 2})",
+                {1, 2, 3, 4}, [](const Eval& e) {
+                  expect_true("u3_empty_slices_i2 lp",
+                              std::fabs(e.lp - 20.0) <= 1e-12);
+                });
+  check_u3_eval("u3_empty_slices_i0", empty_slice_src, R"({"i": 0})",
+                {1, 2, 3, 4}, [](const Eval& e) {
+                  expect_true("u3_empty_slices_i0 lp",
+                              std::fabs(e.lp - 20.0) <= 1e-12);
+                });
+  check_u3_eval("u3_empty_slices_i10", empty_slice_src, R"({"i": 10})",
+                {1, 2, 3, 4}, [](const Eval& e) {
+                  expect_true("u3_empty_slices_i10 lp",
+                              std::fabs(e.lp - 20.0) <= 1e-12);
+                });
+  // Non-empty affine runtime slice out of bounds MUST still throw.
+  const std::string bad_affine_src = R"(
+    data { int i; }
+    parameters { vector[4] v; }
+    model {
+      target += sum(v[i : i + 1]);
+    }
+  )";
+  check_u3_throws("u3_affine_oob_low", bad_affine_src, R"({"i": 0})",
+                  {1, 2, 3, 4});
+  check_u3_throws("u3_affine_oob_high", bad_affine_src, R"({"i": 4})",
+                  {1, 2, 3, 4});
+}
+
+void test_u3_true_runtime_paths() {
+  // Parameter-controlled runtime indices so lowering cannot constant-fold.
+  const std::string rt_slice_red_src = R"(
+    parameters { vector[5] v; matrix[3, 4] M; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 3;
+      int seg_i = (flag > 0) ? 2 : 4;
+      int r = (flag > 0) ? 2 : 1;
+      int c = (flag > 0) ? 3 : 2;
+      int n_ht = (flag > 0) ? 2 : 0;
+      int aff_i = (flag > 0) ? 2 : 10;
+      vector[2] sv = segment(v, seg_i, 2);
+      row_vector[2] sr = sub_row(M, r, c, 2);
+      vector[5] vc = v;
+      vc[aff_i : aff_i - 1] = rep_vector(0, 0);
+      target += sum(sv) + sum(sr)
+              + sum(vc[lo:hi]) + mean(vc[lo:hi]) + sd(vc[lo:hi])
+              + variance(vc[lo:hi]) + min(vc[lo:hi]) + max(vc[lo:hi])
+              + prod(vc[lo:hi]) + log_sum_exp(vc[lo:hi])
+              + sum(head(vc, n_ht)) + prod(tail(vc, n_ht))
+              + sum(vc[aff_i : aff_i - 1]);
+    }
+  )";
+  // 5 (v) + 12 (M) + 1 (flag) = 18 params
+  std::vector<double> p18;
+  for (int k = 1; k <= 5; ++k) p18.push_back(0.5 * k);
+  for (int k = 1; k <= 12; ++k) p18.push_back(0.2 * k);
+  p18.push_back(1.0);  // flag > 0
+  check_u3_eval("u3_true_rt_pos", rt_slice_red_src, "{}", p18,
+                [](const Eval& e) {
+                  expect_true("u3_true_rt_pos finite", std::isfinite(e.lp));
+                });
+  p18.back() = -1.0;  // flag < 0 (lo==hi==3, n_ht==0, aff_i==10)
+  check_u3_eval("u3_true_rt_neg", rt_slice_red_src, "{}", p18,
+                [](const Eval& e) {
+                  expect_true("u3_true_rt_neg finite", std::isfinite(e.lp));
+                });
+
+  // Truly runtime parameter-controlled empty vs non-empty range on mean/sd/var
+  // + min/max.
+  const std::string rt_empty_src = R"(
+    parameters { vector[4] v; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 1;
+      target += sum(v[lo:hi]) + prod(v[lo:hi])
+              + (is_inf(min(v[lo:hi])) ? 1.0 : min(v[lo:hi]))
+              + (is_inf(max(v[lo:hi])) ? 2.0 : max(v[lo:hi]))
+              + (is_inf(log_sum_exp(v[lo:hi])) ? 4.0 : log_sum_exp(v[lo:hi]));
+    }
+  )";
+  check_u3_eval("u3_true_rt_empty", rt_empty_src, "{}", {1, 2, 3, 4, -1.0},
+                [](const Eval& e) {
+                  // 0 + 1 + 1 + 2 + 4 = 8
+                  expect_true("u3_true_rt_empty lp",
+                              std::fabs(e.lp - 8.0) <= 1e-12);
+                });
+  check_u3_eval("u3_true_rt_nonempty", rt_empty_src, "{}", {1, 2, 3, 4, 1.0},
+                [](const Eval& e) {
+                  const double lse =
+                      4.0 + std::log(std::exp(-2.0) + std::exp(-1.0) + 1.0);
+                  const double want = 9.0 + 24.0 + 2.0 + 4.0 + lse;
+                  expect_true("u3_true_rt_nonempty lp",
+                              std::fabs(e.lp - want) <= 1e-11);
+                });
+
+  // Truly runtime !all_known linspaced_* and one_hot_* via RNG values in GQ
+  // (guaranteed non-constant at compile time, data-typed in stanc3).
+  const std::string rt_ctor_gq_src = R"(
+    data { int mode; }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); }
+    generated quantities {
+      real r0 = uniform_rng(0.0, 1.0);
+      real lo = (mode == 0) ? (-3.0 + 0.0 * r0) : (1.0 + 0.0 * r0);
+      real hi = (mode == 0) ? (1.0 + 0.0 * r0) : (5.0 + 0.0 * r0);
+      int b = bernoulli_rng(1.0);
+      int ilo = (mode == 0) ? (10 * b) : (0 * b);
+      int ihi = (mode == 0) ? (12 * b) : (8 * b);
+      int k = (mode == 0) ? (3 * b) : (1 * b);
+      vector[5] lv = linspaced_vector(5, lo, hi);
+      row_vector[5] lrv = linspaced_row_vector(5, lo, hi);
+      array[5] real la = linspaced_array(5, lo, hi);
+      array[5] int li = linspaced_int_array(5, ilo, ihi);
+      vector[1] l1 = linspaced_vector(1, lo, hi);
+      vector[0] l0 = linspaced_vector(0, lo, hi);
+      vector[4] ohv = one_hot_vector(4, k);
+      row_vector[4] ohrv = one_hot_row_vector(4, k);
+      array[4] real oha = one_hot_array(4, k);
+      array[4] int ohi = one_hot_int_array(4, k);
+      real s_lv = sum(lv);
+      real s_lrv = sum(lrv);
+      real s_la = sum(la);
+      int s_li = sum(li);
+      real s_l1 = l1[1];
+      real s_l0 = sum(l0);
+      real s_oh = sum(ohv) + sum(ohrv) + sum(oha) + sum(ohi);
+      real oh_at_k = ohv[k] + ohrv[k] + oha[k] + ohi[k];
+    }
+  )";
+  for (int mode = 0; mode < 2; ++mode) {
+    const CompiledModel cm =
+        compile_source("u3_rt_ctor_gq_" + std::to_string(mode), rt_ctor_gq_src,
+                       "{\"mode\": " + std::to_string(mode) + "}");
+    expect_true("u3_rt_ctor_gq has write_array", cm.write_array.has_value());
+    if (!cm.write_array) continue;
+    Executor wex(cm.write_array->program);
+    const std::vector<double> q{0.0};
+    wex.set_values(0, q.data(), q.size());
+    WaRng rng(12345);
+    wex.run_forward_only(EvalState{&rng});
+    auto get = [&](const std::string& nm) -> double {
+      for (const auto& col : cm.write_array->columns)
+        if (col.name == nm) return wex.value_ptr(col.slot)[0];
+      expect_true("u3_rt_ctor_gq found " + nm, false);
+      return 0.0;
+    };
+    const double want_s = mode == 0 ? -5.0 : 15.0;
+    const double want_li = mode == 0 ? 54.0 : 20.0;
+    const double want_l1 = mode == 0 ? 1.0 : 5.0;
+    check_close("u3_rt_ctor s_lv", get("s_lv"), want_s, 1e-12);
+    check_close("u3_rt_ctor s_lrv", get("s_lrv"), want_s, 1e-12);
+    check_close("u3_rt_ctor s_la", get("s_la"), want_s, 1e-12);
+    check_close("u3_rt_ctor s_li", get("s_li"), want_li, 1e-12);
+    check_close("u3_rt_ctor s_l1", get("s_l1"), want_l1, 1e-12);
+    check_close("u3_rt_ctor s_l0", get("s_l0"), 0.0, 1e-12);
+    check_close("u3_rt_ctor s_oh", get("s_oh"), 4.0, 1e-12);
+    check_close("u3_rt_ctor oh_at_k", get("oh_at_k"), 4.0, 1e-12);
+    ++g_cells_run;
+  }
+
+  // Runtime error paths for !all_known linspaced_* and one_hot_*.
+  const std::string rt_ctor_err_src = R"(
+    data { int err_kind; }
+    parameters { real mu; }
+    model { mu ~ normal(0, 1); }
+    generated quantities {
+      int b = bernoulli_rng(1.0);
+      real r0 = uniform_rng(0.0, 1.0);
+      real out = 0.0;
+      if (err_kind == 0) {
+        vector[4] x = one_hot_vector(4, 0 * b);
+        out = sum(x);
+      } else if (err_kind == 1) {
+        vector[4] x = one_hot_vector(4, 5 * b);
+        out = sum(x);
+      } else if (err_kind == 2) {
+        vector[4] x = linspaced_vector(4, 3.0 + 0.0 * r0, 1.0 + 0.0 * r0);
+        out = sum(x);
+      } else if (err_kind == 3) {
+        array[4] int x = linspaced_int_array(4, 5 * b, 2 * b);
+        out = sum(x);
+      } else {
+        vector[4] x = linspaced_vector(4, 1.0 + 0.0 * r0, (1.0 / 0.0) * (1.0 + 0.0 * r0));
+        out = sum(x);
+      }
+    }
+  )";
+  for (int err_kind = 0; err_kind < 5; ++err_kind) {
+    const CompiledModel cm = compile_source(
+        "u3_rt_ctor_err_" + std::to_string(err_kind), rt_ctor_err_src,
+        "{\"err_kind\": " + std::to_string(err_kind) + "}");
+    expect_true("u3_rt_ctor_err has write_array", cm.write_array.has_value());
+    if (!cm.write_array) continue;
+    Executor wex(cm.write_array->program);
+    const std::vector<double> q{0.0};
+    wex.set_values(0, q.data(), q.size());
+    WaRng rng(12345);
+    bool threw = false;
+    try {
+      wex.run_forward_only(EvalState{&rng});
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("u3_rt_ctor_err_" + std::to_string(err_kind) + " threw", threw);
+    ++g_cells_run;
+  }
+}
+
 }  // namespace
 
 int main() {
   test_integer_cf_matrix();
   test_non_int_cf_matrix();
+  test_u3_segment_and_sub_row();
+  test_u3_ranged_reductions();
+  test_u3_linspaced_and_one_hot_runtime();
+  test_u3_int_prod_and_empty_slices();
+  test_u3_true_runtime_paths();
   std::printf("test_cf_matrix: %d cells\n", g_cells_run);
   return finish("test_cf_matrix");
 }

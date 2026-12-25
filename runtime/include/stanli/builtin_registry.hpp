@@ -171,6 +171,7 @@ enum class BuiltinSlice : uint8_t {
   Col,
   Row,
   SubCol,
+  SubRow,
   Block,
   Diagonal,
   Reverse,

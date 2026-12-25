@@ -905,15 +905,27 @@ void logitv_bwd(KernelCtx& ctx) {
 
 // mean = sum / n, the sum grouped like OP_SUM_VEC's (the variant).
 void mean_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
-  stanli::checks::check_nonzero_size("mean", "m", in_a(ctx, 0));
-  ctx.out.data[0] = sum_grouped(ctx.in[0].data, n, (SumGrouping)ctx.variant) /
-                    static_cast<double>(n);
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  const int64_t n = r.len;
+  const Eigen::Map<const Eigen::ArrayXd> slice(ctx.in[0].data + r.begin, n);
+  stanli::checks::check_nonzero_size("mean", "m", slice);
+  ctx.out.data[0] =
+      sum_grouped(ctx.in[0].data + r.begin, n, (SumGrouping)ctx.variant) /
+      static_cast<double>(n);
 }
 void mean_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  const double d = ctx.out_adj / static_cast<double>(ctx.in[0].len);
-  for (int64_t i = 0; i < ctx.in[0].len; ++i) ctx.in_adj[0].data[i] += d;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  if (r.len <= 0) return;
+  const double d = ctx.out_adj / static_cast<double>(r.len);
+  for (int64_t i = r.begin; i < r.begin + r.len; ++i)
+    ctx.in_adj[0].data[i] += d;
 }
 
 // Sample variance and standard deviation mirror the Stan Math rev overloads:
@@ -921,19 +933,24 @@ void mean_bwd(KernelCtx& ctx) {
 // derivative fallback instead of dividing by a nearly zero result.
 template <bool StdDev>
 void dispersion_fwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  const int64_t n = r.len;
+  const Eigen::Map<const Eigen::ArrayXd> slice(ctx.in[0].data + r.begin, n);
   stanli::checks::check_nonzero_size(StdDev ? "sd" : "variance",
                                      StdDev                              ? "x"
                                      : ctx.variant & kVarianceOfVarArray ? "v"
                                                                          : "m",
-                                     in_a(ctx, 0));
+                                     slice);
   if (n == 1) {
     ctx.out.data[0] = 0.0;
     ctx.scratch[0] = 0.0;
     return;
   }
   using Vec = Eigen::Matrix<double, Eigen::Dynamic, 1>;
-  const Eigen::Map<const Vec> input(ctx.in[0].data, n);
+  const Eigen::Map<const Vec> input(ctx.in[0].data + r.begin, n);
   // The AoS rev overload first materializes values into an owning vector,
   // then lets Eigen reduce both the mean and squared norm. Preserve those
   // packet groupings rather than folding the squared differences by hand.
@@ -960,9 +977,14 @@ void dispersion_fwd(KernelCtx& ctx) {
 void dispersion_bwd(KernelCtx& ctx) {
   // Stan Math returns a disconnected constant for a singleton, so even an
   // infinite upstream adjoint must not form inf * 0 and poison the input.
-  if (!ctx.in_adj[0].data || ctx.in[0].len == 1) return;
-  for (int64_t i = 0; i < ctx.in[0].len; ++i)
-    ctx.in_adj[0].data[i] += ctx.out_adj * ctx.scratch[i];
+  if (!ctx.in_adj[0].data) return;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  if (r.len <= 1) return;
+  for (int64_t i = 0; i < r.len; ++i)
+    ctx.in_adj[0].data[r.begin + i] += ctx.out_adj * ctx.scratch[i];
 }
 
 int64_t dispersion_scratch(const KernelShape& shape) { return shape.in_len[0]; }
