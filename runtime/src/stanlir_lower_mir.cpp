@@ -10351,7 +10351,8 @@ Val Lowerer::call(const mir::Expr& e) {
           return defer_ctor_error(error);
         }
       }
-      if (integer_result) {
+      const bool int_ctor = ctor->result == FunctionArgumentKind::Integer;
+      if (int_ctor) {
         if (!arg_vals[1].is_int || !arg_vals[2].is_int)
           refuse(e.name + ": bounds must be integers");
         const ValueId low_v = materialize(arg_vals[1]);
@@ -10371,11 +10372,11 @@ Val Lowerer::call(const mir::Expr& e) {
             },
             [&] { return std::vector<ValueId>{high_v}; })[0];
         if (n == 0) {
-          Val out = make_ctor_shape(0, true);
+          Val out = make_ctor_shape(0, integer_result);
           out.known = true;
           return out;
         }
-        Val out = make_ctor_shape(n, true);
+        Val out = make_ctor_shape(n, integer_result);
         if (n == 1) {
           out.v =
               b_.broadcast(b_.cast(CastOp::ToF64, checked_hi), Type::vec(1));

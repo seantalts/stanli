@@ -1630,6 +1630,7 @@ void test_u3_true_runtime_paths() {
       row_vector[5] lrv = linspaced_row_vector(5, lo, hi);
       array[5] real la = linspaced_array(5, lo, hi);
       array[5] int li = linspaced_int_array(5, ilo, ihi);
+      array[5] real li_prom = linspaced_int_array(5, ilo, ihi);
       vector[1] l1 = linspaced_vector(1, lo, hi);
       vector[0] l0 = linspaced_vector(0, lo, hi);
       vector[4] ohv = one_hot_vector(4, k);
@@ -1640,6 +1641,8 @@ void test_u3_true_runtime_paths() {
       real s_lrv = sum(lrv);
       real s_la = sum(la);
       int s_li = sum(li);
+      real s_li_prom = sum(li_prom);
+      real li_prom_2 = li_prom[2];
       real s_l1 = l1[1];
       real s_l0 = sum(l0);
       real s_oh = sum(ohv) + sum(ohrv) + sum(oha) + sum(ohi);
@@ -1670,6 +1673,9 @@ void test_u3_true_runtime_paths() {
     check_close("u3_rt_ctor s_lrv", get("s_lrv"), want_s, 1e-12);
     check_close("u3_rt_ctor s_la", get("s_la"), want_s, 1e-12);
     check_close("u3_rt_ctor s_li", get("s_li"), want_li, 1e-12);
+    check_close("u3_rt_ctor s_li_prom", get("s_li_prom"), want_li, 1e-12);
+    check_close("u3_rt_ctor li_prom_2", get("li_prom_2"),
+                mode == 0 ? 10.0 : 2.0, 1e-12);
     check_close("u3_rt_ctor s_l1", get("s_l1"), want_l1, 1e-12);
     check_close("u3_rt_ctor s_l0", get("s_l0"), 0.0, 1e-12);
     check_close("u3_rt_ctor s_oh", get("s_oh"), 4.0, 1e-12);
