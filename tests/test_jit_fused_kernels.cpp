@@ -300,6 +300,52 @@ void test_bernoulli_logit_block() {
       expect_eq("bern pair2 mixed c1 a0", cols[2], 0.0);
       expect_eq("bern pair2 mixed c1 a1", cols[3], -4.0);
     }
+    // Finite catastrophic cancellation (cross-lane and same-lane) must preserve
+    // exact nonzero sums via TwoSum error accumulation.
+    {
+      constexpr double kBig = 0x1.0p55;
+      std::vector<double> x_cross = {kBig, 0.0, -kBig, 0.0, 2.0, 0.0, 2.0, 0.0};
+      std::vector<double> yt8(8, 0.0), sg8(8, 1.0), lp8(8, 0.0), d8(8, 0.0);
+      const double* xc[1] = {x_cross.data()};
+      double lps[4] = {}, ds[4] = {}, cols[2] = {};
+      int did_sums = -1;
+      expect_true("bern pair2 cancel cross ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xc, 1,
+                      1, lps, ds, cols, &did_sums));
+      expect_true("bern pair2 cancel cross did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel cross a0", cols[0], 2.0);
+      expect_eq("bern pair2 cancel cross a1", cols[1], 0.0);
+
+      // Same-lane cancellation matches sequential Pair2 (0.0).
+      std::vector<double> x_same = {kBig, 0.0, 0.0,   0.0, 2.0, 0.0,
+                                    0.0,  0.0, -kBig, 0.0, 0.0, 0.0};
+      std::vector<double> yt12(12, 0.0), sg12(12, 1.0), lp12(12, 0.0),
+          d12(12, 0.0);
+      const double* xs[1] = {x_same.data()};
+      double cols_s[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel same ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt12.data(), sg12.data(), lp12.data(), d12.data(), 12, xs,
+                      1, 1, lps, ds, cols_s, &did_sums));
+      expect_true("bern pair2 cancel same did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel same a0", cols_s[0], 0.0);
+      expect_eq("bern pair2 cancel same a1", cols_s[1], 0.0);
+
+      std::vector<double> x_part = {kBig, 0.0, -kBig + 0x1.0p50, 0.0, 2.0, 0.0,
+                                    0.0,  0.0};
+      const double* xp[1] = {x_part.data()};
+      double cols_p[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel partial ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xp, 1,
+                      1, lps, ds, cols_p, &did_sums));
+      expect_true("bern pair2 cancel partial did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel partial a0", cols_p[0], 0x1.0p49 + 1.0);
+      expect_eq("bern pair2 cancel partial a1", cols_p[1], 0.0);
+    }
     expect_true("bern n_cols==9 rejected",
                 !stanli::jit_fused::bernoulli_logit_block(
                     yt.data(), sg.data(), lp.data(), d.data(), N, x_ptrs, 9, 1,

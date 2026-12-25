@@ -908,10 +908,10 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   for (int r = 0; r < n_redux_vecs; ++r) sum_params.push_back(mj::Type::F64V);
   // Hold one F64V accumulator per column (4 lanes on AVX2, 2 lanes on NEON)
   // so Pair2 runs a single vector load + FMA per column inside sum_body.
-  // On AVX2, lanes (l0+l2, l1+l3) are folded at sum_store; if any folded
-  // accumulator is non-finite (e.g. cancelling +-DBL_MAX lanes), a cold path
-  // recomputes the column sums in sequential Pair2 order from the already-
-  // written d[0..m) and the untouched cols_p.
+  // On AVX2, lanes (l0+l2, l1+l3) are folded at sum_store; if any folded sum
+  // is non-finite (e.g. cancelling +-DBL_MAX lanes) or cancels by more than 4
+  // bits against |l0|+|l2| (or |l1|+|l3|), a cold path recomputes the column
+  // sums in sequential Pair2 order from finalized d[0..m) and untouched cols_p.
   for (int c = 0; c < n_cols; ++c) sum_params.push_back(mj::Type::F64V);
 
   const mj::Block sum_hdr = b.block(sum_params);
@@ -1070,19 +1070,25 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const mj::Block sum_recompute = b.block();
       b.set_cold(sum_recompute);
       const mj::Value fmax = b.cf64(1.7976931348623157e+308);
-      mj::Value all_fin = b.ci32(1);
+      const mj::Value cancel_frac = b.cf64(0.0625);
+      mj::Value all_ok = b.ci32(1);
+      auto fold_checked = [&](mj::Value a, mj::Value c) {
+        const mj::Value s = b.add(a, c);
+        const mj::Value as = b.abs(s);
+        const mj::Value mag = b.add(b.abs(a), b.abs(c));
+        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, as, fmax));
+        all_ok =
+            b.band(all_ok, b.cmp(mj::Cond::Ge, as, b.mul(mag, cancel_frac)));
+        return s;
+      };
       mj::Value evens[8];
       mj::Value odds[8];
       for (int c = 0; c < n_cols; ++c) {
         const mj::Value acc = b.param(sum_store, 3 + c);
-        const mj::Value e = b.add(b.extract(acc, 0), b.extract(acc, 2));
-        const mj::Value o = b.add(b.extract(acc, 1), b.extract(acc, 3));
-        evens[c] = e;
-        odds[c] = o;
-        all_fin = b.band(all_fin, b.cmp(mj::Cond::Le, b.abs(e), fmax));
-        all_fin = b.band(all_fin, b.cmp(mj::Cond::Le, b.abs(o), fmax));
+        evens[c] = fold_checked(b.extract(acc, 0), b.extract(acc, 2));
+        odds[c] = fold_checked(b.extract(acc, 1), b.extract(acc, 3));
       }
-      b.br_cond(all_fin, sum_store_ok, {}, sum_recompute, {});
+      b.br_cond(all_ok, sum_store_ok, {}, sum_recompute, {});
 
       b.set_block(sum_store_ok);
       for (int c = 0; c < n_cols; ++c) {
