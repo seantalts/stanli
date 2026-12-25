@@ -3424,6 +3424,291 @@ void test_unified_loop_data_eval() {
   }
 }
 
+void test_o1_gap_loop_passes() {
+  PassOptions opt;
+  // 1) Multi-consumer / If-nested producer fusion with 1-based -> 0-based
+  // index folding: for (i in 1:N) mu[i] = a + b * x[i-1]; followed by a
+  // check loop and an If-guarded pair of density loops on 0..N-1.
+  {
+    const int32_t N = 16;
+    std::vector<double> data((size_t)N);
+    for (int32_t k = 0; k < N; ++k) data[(size_t)k] = 0.2 * (k - 5);
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId c = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId z = b.constant_vec(std::vector<double>((size_t)N, 0.0));
+          const ValueId mu = b.for_loop(
+              i32(b, 1), i32(b, N), {z},
+              [&](ValueId i, const std::vector<ValueId>& st) {
+                const ValueId j = b.binary(BinaryOp::ISub, i, i32(b, 1));
+                const ValueId xi = b.emit1(OpKind::Extract, 0, {x, j},
+                                           Type::scalar(), 0, 0, 0);
+                const ValueId v =
+                    b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, c, xi));
+                return std::vector<ValueId>{b.emit1(
+                    OpKind::Insert, 0, {st[0], j, v}, Type::vec(N), 0, 0, 0)};
+              })[0];
+          // Check loop (0..N-1) reading mu[k].
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId mk = b.extract(mu, {k});
+                       b.if_else(
+                           b.cmp(CmpOp::Ne, mk, mk),
+                           [&] {
+                             b.reject("nonfinite", {mk});
+                             return std::vector<ValueId>{};
+                           },
+                           [&] { return std::vector<ValueId>{}; });
+                       return std::vector<ValueId>{};
+                     });
+          // If-guarded pair of density loops (0..N-1) reading mu[k].
+          const ValueId flag = b.cmp(CmpOp::Gt, c, b.constant(0.0));
+          b.if_else(
+              flag,
+              [&] {
+                b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                           [&](ValueId k, const std::vector<ValueId>&) {
+                             const ValueId mk = b.extract(mu, {k});
+                             b.target_add(b.binary(BinaryOp::Mul, mk, mk));
+                             return std::vector<ValueId>{};
+                           });
+                return std::vector<ValueId>{};
+              },
+              [&] {
+                b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                           [&](ValueId k, const std::vector<ValueId>&) {
+                             const ValueId mk = b.extract(mu, {k});
+                             b.target_add(mk);
+                             return std::vector<ValueId>{};
+                           });
+                return std::vector<ValueId>{};
+              });
+        },
+        data);
+    Prog after = before;
+    const int fused =
+        pass_fuse_loops(after.m, after.fn, opt, kFuseProducerLoops);
+    expect_true("multi-consumer If-nested producer loop fused", fused == 1);
+    int n_isub = 0;
+    pass_detail::walk_region(
+        after.m, after.m.functions[after.fn].body, [&](OpId oi, RegionId) {
+          const Op op = after.m.op(oi);
+          if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::ISub)
+            ++n_isub;
+        });
+    expect_true("1-based producer index folded to bare 0-based consumer iv",
+                n_isub == 0);
+    check_parity("multi-consumer If-nested producer fusion", before, after,
+                 {{0.3, 0.7}, {-0.5, -0.4}});
+  }
+
+  // 2) Fresh producer loop with Unary::InvLogit feeding OP_BINOMIAL_LPMF
+  // vectorizes so rewrite_binomial_inv_logit can lower to binomial_logit.
+  {
+    const int32_t N = 64;
+    std::vector<double> data((size_t)N);
+    for (int32_t k = 0; k < N; ++k) data[(size_t)k] = 0.05 * (k - 32);
+    std::vector<int32_t> idata;
+    idata.push_back(N);
+    for (int32_t k = 0; k < N; ++k) idata.push_back(k % 11);
+    idata.push_back(N);
+    for (int32_t k = 0; k < N; ++k) idata.push_back(10);
+    idata.push_back(0);
+    KernelSite site;
+    expect_true(
+        "bind OP_BINOMIAL_LPMF",
+        bind_kernel_site(OP_BINOMIAL_LPMF, 1u, {N}, 1, idata, nullptr, &site));
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId c = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId z = b.constant_vec(std::vector<double>((size_t)N, 0.0));
+          const ValueId p = b.for_loop(
+              i32(b, 1), i32(b, N), {z},
+              [&](ValueId i, const std::vector<ValueId>& st) {
+                const ValueId j = b.binary(BinaryOp::ISub, i, i32(b, 1));
+                const ValueId xi = b.extract(x, {j});
+                const ValueId eta =
+                    b.binary(BinaryOp::Add, a, b.binary(BinaryOp::Mul, c, xi));
+                const ValueId pr = b.unary(UnaryOp::InvLogit, eta);
+                return std::vector<ValueId>{b.insert(st[0], {j}, pr)};
+              })[0];
+          const uint32_t s = b.add_site(site);
+          b.target_add(b.call_kernel(s, {p}, {Type::scalar()})[0]);
+        },
+        data);
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr, /*block_loops=*/true);
+    int n_for = 0;
+    pass_detail::walk_region(after.m, after.m.functions[after.fn].body,
+                             [&](OpId oi, RegionId) {
+                               if (after.m.op(oi).kind == OpKind::For) ++n_for;
+                             });
+    expect_true("binomial(inv_logit) producer loop vectorized", n_for == 0);
+    check_parity("binomial(inv_logit) producer vectorization", before, after,
+                 {{0.2, 0.5}, {-0.3, 0.1}}, 1e-13);
+  }
+
+  // 3) Large single-TargetAdd stdlib density loop is not 4096-lane strip-mined.
+  {
+    const int32_t N = 8192;
+    std::vector<double> data(2 * (size_t)N);
+    for (int32_t k = 0; k < N; ++k) {
+      data[(size_t)k] = 0.001 * (k - N / 2);
+      data[(size_t)N + (size_t)k] = 0.0005 * k;
+    }
+    KernelSite nsite;
+    expect_true(
+        "bind scalar OP_NORMAL_LPDF",
+        bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                         {1, 1, 1}, 1, {}, nullptr, &nsite));
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId alpha = b.extract(th, {i32(b, 0)});
+          const ValueId sigma =
+              b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+          const ValueId y = b.data(Type::vec(N), 0);
+          const ValueId x = b.data(Type::vec(N), N);
+          const uint32_t s = b.add_site(nsite);
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId yk = b.extract(y, {k});
+                       const ValueId mk =
+                           b.binary(BinaryOp::Add, alpha, b.extract(x, {k}));
+                       b.target_add(b.call_kernel(s, {yk, mk, sigma},
+                                                  {Type::scalar()})[0]);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        data);
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr,
+                              /*block_loops=*/false);
+    int n_for = 0;
+    int n_gather_run = 0;
+    pass_detail::walk_region(
+        after.m, after.m.functions[after.fn].body, [&](OpId oi, RegionId) {
+          const Op op = after.m.op(oi);
+          if (op.kind == OpKind::For) ++n_for;
+          if (op.kind == OpKind::Gather && (op.law & kGatherRun))
+            ++n_gather_run;
+        });
+    // Loop contains F64 Binary inside it, so strip-mining guard is stricter
+    // and only skips pure Extract/Cast/I32-Binary density loops: test both.
+    expect_true("inline F64-Binary density loop still strip-mines", n_for >= 1);
+    (void)n_gather_run;
+
+    Prog pure_before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId alpha = b.extract(th, {i32(b, 0)});
+          const ValueId sigma =
+              b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+          const ValueId y = b.data(Type::vec(N), 0);
+          const ValueId x = b.data(Type::vec(N), N);
+          const ValueId mu = b.binary(BinaryOp::Add, alpha, x);
+          const uint32_t s = b.add_site(nsite);
+          b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                     [&](ValueId k, const std::vector<ValueId>&) {
+                       const ValueId yk = b.extract(y, {k});
+                       const ValueId mk = b.extract(mu, {k});
+                       b.target_add(b.call_kernel(s, {yk, mk, sigma},
+                                                  {Type::scalar()})[0]);
+                       return std::vector<ValueId>{};
+                     });
+        },
+        data);
+    Prog pure_after = pure_before;
+    pass_vectorize_for_interp(pure_after.m, pure_after.fn, nullptr,
+                              /*block_loops=*/false);
+    int pn_for = 0;
+    int pn_gather_run = 0;
+    pass_detail::walk_region(
+        pure_after.m, pure_after.m.functions[pure_after.fn].body,
+        [&](OpId oi, RegionId) {
+          const Op op = pure_after.m.op(oi);
+          if (op.kind == OpKind::For) ++pn_for;
+          if (op.kind == OpKind::Gather && (op.law & kGatherRun))
+            ++pn_gather_run;
+        });
+    expect_true("pure single-TargetAdd stdlib density skips strip-mining",
+                pn_for == 0 && pn_gather_run == 0);
+    KernelSite vnsite;
+    expect_true(
+        "bind vector OP_NORMAL_LPDF",
+        bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                         {N, N, 1}, 1, {}, nullptr, &vnsite));
+    Prog pure_ref = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId alpha = b.extract(th, {i32(b, 0)});
+          const ValueId sigma =
+              b.unary(UnaryOp::Exp, b.extract(th, {i32(b, 1)}));
+          const ValueId y = b.data(Type::vec(N), 0);
+          const ValueId x = b.data(Type::vec(N), N);
+          const ValueId mu = b.binary(BinaryOp::Add, alpha, x);
+          const uint32_t s = b.add_site(vnsite);
+          b.target_add(b.call_kernel(s, {y, mu, sigma}, {Type::scalar()})[0]);
+        },
+        data);
+    check_parity("pure single-TargetAdd stdlib density", pure_ref, pure_after,
+                 {{0.1, -0.2}, {-0.3, 0.3}});
+  }
+
+  // 4) In-place lane read-modify-write loop (mu[n] += r[J[n]]) vectorizes to
+  // Gather + Add with no remaining For loop.
+  {
+    const int32_t N = 12, M = 4;
+    std::vector<double> data((size_t)N);
+    for (int32_t k = 0; k < N; ++k) data[(size_t)k] = (double)(k % M);
+    Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(N + M));
+          const ValueId mu0 = b.gather_run(th, i32(b, 0), N);
+          const ValueId r = b.gather_run(th, i32(b, N), M);
+          const uint32_t at = (uint32_t)b.module().pool.size();
+          b.module().pool.insert(b.module().pool.end(), data.begin(),
+                                 data.end());
+          Type it = Type::vec(N, Elem::I32);
+          it.flags = kData;
+          const ValueId idx = b.emit1(OpKind::Const, 0, {}, it, at);
+          const ValueId mu =
+              b.for_loop(i32(b, 0), i32(b, N - 1), {mu0},
+                         [&](ValueId k, const std::vector<ValueId>& st) {
+                           const ValueId old_v = b.extract(st[0], {k});
+                           const ValueId j = b.extract(idx, {k});
+                           const ValueId rk = b.extract(r, {j});
+                           return std::vector<ValueId>{b.insert(
+                               st[0], {k}, b.binary(BinaryOp::Add, old_v, rk))};
+                         })[0];
+          b.target_add(b.reduce(ReduceOp::Sum, mu));
+        },
+        data);
+    Prog after = before;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr, /*block_loops=*/true);
+    int n_for = 0;
+    pass_detail::walk_region(after.m, after.m.functions[after.fn].body,
+                             [&](OpId oi, RegionId) {
+                               if (after.m.op(oi).kind == OpKind::For) ++n_for;
+                             });
+    expect_true("in-place carried lane read-modify-write loop vectorized",
+                n_for == 0);
+    std::vector<double> pt1(N + M, 0.2), pt2(N + M, -0.3);
+    for (int k = 0; k < N + M; ++k) {
+      pt1[(size_t)k] += 0.1 * k;
+      pt2[(size_t)k] -= 0.05 * k;
+    }
+    check_parity("in-place carried lane read-modify-write", before, after,
+                 {pt1, pt2});
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3444,5 +3729,6 @@ int main() {
           {"m4_partition_data_select_loops",
            test_m4_partition_data_select_loops},
           {"unified_loop_data_eval", test_unified_loop_data_eval},
+          {"o1_gap_loop_passes", test_o1_gap_loop_passes},
       });
 }
