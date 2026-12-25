@@ -90,14 +90,13 @@ jobs:
             rm -f deps/stanc3/stanc deps/stanc3/stanc.src
           fi
           ./harnesses/conformance/build_stanc.sh --stanli "$OPAM_SWITCH"
-          tools/stanc_embed/build.sh --switch "$OPAM_SWITCH" --out deps/stanc3/embed
+          tools/stanc_embed/build.sh deps/stanc3-src "$OPAM_SWITCH"
 
       - name: Build the public stanli Python runtime
         run: |
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON -DSTANLI_EMBED_STANC=ON \
-            -DSTANLI_EMBED_STANC_DIR="$PWD/deps/stanc3/embed" \
             -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
             -DSTANLI_STANC_EXECUTABLE="$PWD/deps/stanc3/stanc-pinned"
           cmake --build build-rel --target stanli_shared -j2
