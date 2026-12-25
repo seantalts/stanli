@@ -1371,7 +1371,7 @@ async function runSingle(mode, opts, nChains, seed, compiled, tWall) {
   singleMode = mode;
   if (pathfinder) drawPath($("path"), live.path, r.selected, $("pathcap"));
   else liveTrace($("trace"), live, nChains, true, label);
-  const ms = { stanc: compiled.ms.stanc, ...r.ms,
+  const ms = { ...r.ms, stanc: compiled.ms.stanc,
                wall: performance.now() - tWall };
   render(ms, nChains, mode);
 }

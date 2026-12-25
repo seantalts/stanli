@@ -202,8 +202,8 @@ let size_checks (f : _ Program.fun_def)
                 checks := mk_check_equal ea eb parts :: !checks))) ;
   List.rev !checks
 
-let rec ensure_wrapper (st : state) (f : Stmt.Located.t Program.fun_def)
-    (types : UnsizedType.t list) =
+let validate_call_types (f : Stmt.Located.t Program.fun_def)
+    (types : UnsizedType.t list) : bool =
   if List.length types <> List.length f.fdargs then
     raise
       (Stanli_ir.Not_supported
@@ -240,7 +240,13 @@ let rec ensure_wrapper (st : state) (f : Stmt.Located.t Program.fun_def)
                 raise
                   (Stanli_ir.Not_supported
                      ("mir: a call of @vectorize function " ^ f.fdname
-                    ^ " with containers that it does not take")))));
+                    ^ " with containers that it does not take")))))) ;
+  !any_container
+
+let rec ensure_wrapper (st : state) (f : Stmt.Located.t Program.fun_def)
+    (types : UnsizedType.t list) =
+  if validate_call_types f types then (
+    let is_sum = sums f in
     let key = f.fdname ^ "(" ^ type_key types ^ ")" in
     if not (Stdlib.Hashtbl.mem st.made key) then (
       Stdlib.Hashtbl.add st.made key ();
@@ -385,7 +391,7 @@ let rewrite_target (st : state) (e : Expr.Typed.t) : Stmt.Located.t option =
             List.map raw_args ~f:(fun (a : Expr.Typed.t) -> a.meta.type_) in
           if List.for_all types ~f:is_scalar then None
           else (
-            ensure_wrapper st f types;
+            ignore (validate_call_types f types);
             let stmts = ref [] in
             let args = ref [] in
             let container = ref [] in
@@ -474,11 +480,21 @@ let rec rewrite_stmt (st : state) (s : Stmt.Located.t) : Stmt.Located.t =
   | pattern ->
       {s with pattern= Stmt.Pattern.map Fun.id (rewrite_stmt st) pattern}
 
-let rec visit_stmt (st : state) (s : Stmt.Located.t) =
-  Stmt.Pattern.fold
-    (fun () e -> visit_expr st e)
-    (fun () child -> visit_stmt st child)
-    () s.pattern
+(* Walk statements with an explicit worklist so deep else-if chains stay
+   O(1) call-stack depth (matching [Stanli_pipeline.referenced_stmt]). *)
+let visit_stmt (st : state) (stmt : Stmt.Located.t) =
+  let rec walk = function
+    | [] -> ()
+    | (s : Stmt.Located.t) :: rest ->
+        let children =
+          Stmt.Pattern.fold
+            (fun children e ->
+              visit_expr st e;
+              children)
+            (fun children child -> child :: children)
+            [] s.pattern in
+        walk (List.rev_append children rest) in
+  walk [stmt]
 
 let expand (prog : Program.Typed.t) : Program.Typed.t =
   let scalars = Stdlib.Hashtbl.create 8 in

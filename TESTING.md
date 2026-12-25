@@ -223,8 +223,7 @@ slow. The default tier is checked with three kinds of evidence instead:
    sampled coordinates catch such an error with probability about `K / n`
    for each coordinate that has it.
 2. **Smaller data, every coordinate.** The same program on smaller data
-   (`tools/gen_size_sweep.py` writes four models at 10^3, 10^4 and 10^5
-   rows) gets the full finite-difference gradient. This checks every
+   gets the full finite-difference gradient. This checks every
    coordinate's code, but not how the error grows with `N`.
 3. **Full data, every coordinate, against CmdStan.** CmdStan's gradient at
    the full `N` costs one evaluation, and the replay and the corpus

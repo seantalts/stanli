@@ -2493,9 +2493,6 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME test_std_normal_lcdf_gen
            COMMAND ${Python3_EXECUTABLE} tests/test_std_normal_lcdf_gen.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  add_test(NAME test_scale_data
-           COMMAND ${Python3_EXECUTABLE} tests/test_scale_data.py
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_stan_source
            COMMAND ${Python3_EXECUTABLE} tests/test_stan_source.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})

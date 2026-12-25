@@ -43,7 +43,7 @@ processes forked from the one that prepared the data.
 
 A model given as a path to a `.stan` file is read with the `.json` file
 beside it (or no data). It has no CmdStan values; use it for the fixtures
-corpus and for scaled data, such as the files of `tools/gen_size_sweep.py`.
+corpus.
 
 Transformed parameters and generated quantities:
 
@@ -269,14 +269,11 @@ the command that rebuilds the compiler when it does not match.
 
 `portable_mir.py` decodes `STANLI6:` envelopes directly using
 `compiler/portable_ir/wire_spec.json` into typed Python dataclasses consumed by
-`mpinterp.py` and `census.py`. `tests/test_hp_reference.py` and
+`mpinterp.py`. `tests/test_hp_reference.py` and
 `tests/test_hp_oracle.py` compile small models through this path end to end.
 
 ## Other files
 
-`census.py` (with the same pinned stanc3, or the one that `--stanc` names)
-and `census_report.py` record why multiprecision stanli (Stan Math with a
-wider scalar type) was not used.
 `mpinterp.py` is the interpreter; `mpdens.py`, `mpextra.py`, `mpfun.py`,
 `mptrans.py` and `mpvals.py` hold densities, transforms, functions and value
 types. `contract.py` holds the default gate, the condition scale, the points

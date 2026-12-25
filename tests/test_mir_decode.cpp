@@ -2210,6 +2210,36 @@ void check_structural_rejections() {
   bad_sized.input_vars.emplace_back("M", std::move(matrix_type));
   expect_error(write_portable(bad_sized), "SMatrix sized type dimensions",
                "sized matrix dimensions");
+  for (const char* base : {"SComplexVector", "SComplexRowVector"}) {
+    mir::Program bad_cvec;
+    mir::SizedType cvec_type;
+    cvec_type.base = base;
+    bad_cvec.input_vars.emplace_back("cv", std::move(cvec_type));
+    expect_error(write_portable(bad_cvec),
+                 std::string(base) + " sized type dimensions",
+                 std::string("sized ") + base + " dimensions");
+  }
+  {
+    mir::Program bad_cmat;
+    mir::SizedType cmat_type;
+    cmat_type.base = "SComplexMatrix";
+    cmat_type.dims.push_back(literal());
+    bad_cmat.input_vars.emplace_back("cm", std::move(cmat_type));
+    expect_error(write_portable(bad_cmat),
+                 "SComplexMatrix sized type dimensions",
+                 "sized complex matrix dimensions");
+  }
+  {
+    mir::Program bad_acmat;
+    mir::SizedType acmat_type;
+    acmat_type.base = "SArray";
+    acmat_type.elem_base = "SComplexMatrix";
+    acmat_type.dims.push_back(literal());
+    acmat_type.dims.push_back(literal());
+    bad_acmat.input_vars.emplace_back("acm", std::move(acmat_type));
+    expect_error(write_portable(bad_acmat), "SArray sized type dimensions",
+                 "sized array of complex matrix dimensions");
+  }
   mir::Program incomplete_function;
   mir::FunDef incomplete_definition;
   incomplete_definition.name = "bad";

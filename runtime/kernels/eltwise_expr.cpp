@@ -5,7 +5,7 @@
 #include <stanli/adjoint_rules.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/builtin_registry.hpp>
-#include <stanli/jit_blas.hpp>
+#include <stanli/dense_blas.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir.hpp>
@@ -710,7 +710,7 @@ namespace {
 static void packet_log(const double* in, double* out, int64_t n,
                        ScratchArena* arena) {
   if (n <= 0) return;
-  if (in != out && jit_blas::buffers_overlap(in, n, out, n)) [[unlikely]] {
+  if (in != out && dense_blas::buffers_overlap(in, n, out, n)) [[unlikely]] {
     ScratchMark mark(arena);
     double* tmp = mark.arena()->alloc<double>(static_cast<size_t>(n));
     std::copy_n(in, n, tmp);

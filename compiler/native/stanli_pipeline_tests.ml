@@ -2511,6 +2511,221 @@ let model_only_annotation_tests () =
        | Ok encoded -> encoded
        | Error _ -> failwith "the @grad model did not compile model-only"))
 
+let vectorize_bug_tests () =
+  (* 1. target += f_lpdf(y, mu) with @vectorize inlines into a loop without
+        synthesizing any dead container wrapper overload under default or
+        model-only compilation, while still rejecting malformed calls. *)
+  let target_model = {|
+    functions {
+      @vectorize
+      real my_dist_lpdf(real y, real mu) {
+        return -0.5 * square(y - mu);
+      }
+    }
+    data { int<lower=0> N; vector[N] y; }
+    parameters { vector[N] mu; }
+    model { target += my_dist_lpdf(y | mu); }
+  |} in
+  List.iter
+    (fun (label, passes, model_only) ->
+      let mir = compile ~passes ~model_only target_model in
+      let defs =
+        List.filter
+          (fun (fn : _ Program.fun_def) -> String.equal fn.fdname "my_dist_lpdf")
+          mir.functions_block in
+      require (List.length defs = 1)
+        (Printf.sprintf "%s: expected 1 my_dist_lpdf def, got %d" label
+           (List.length defs)))
+    [ ("O1 full", Stanli_pipeline.Shipping, false)
+    ; ("O1 model-only", Stanli_pipeline.Shipping, true)
+    ; ("O0 full", Stanli_pipeline.No_passes, false)
+    ; ("O0 model-only", Stanli_pipeline.No_passes, true) ];
+  let expr_call_model = {|
+    functions {
+      @vectorize
+      real my_dist_lpdf(real y, real mu) {
+        return -0.5 * square(y - mu);
+      }
+    }
+    data { int<lower=0> N; vector[N] y; }
+    parameters { vector[N] mu; }
+    model {
+      real lp = my_dist_lpdf(y | mu);
+      target += lp;
+    }
+  |} in
+  let expr_mir = compile ~model_only:true expr_call_model in
+  let expr_defs =
+    List.filter
+      (fun (fn : _ Program.fun_def) -> String.equal fn.fdname "my_dist_lpdf")
+      expr_mir.functions_block in
+  require (List.length expr_defs = 2)
+    (Printf.sprintf
+       "expression call should keep scalar + vector wrapper, got %d"
+       (List.length expr_defs));
+  (* Confirm rewrite_target still validates argument types via
+     validate_call_types (throwing Not_supported instead of skipping checks). *)
+  let loc = Location_span.empty in
+  let mk_e pattern type_ adlevel : Expr.Typed.t =
+    {pattern; meta= Expr.Typed.Meta.create ~type_ ~adlevel ~loc ()} in
+  let mk_target_prog (fn : Stmt.Located.t Program.fun_def) args =
+    let call =
+      mk_e
+        (FunApp
+           (UserDefined (fn.fdname, fn.fdsuffix), args))
+        UReal AutoDiffable in
+    { Program.functions_block= [fn]
+    ; input_vars= []
+    ; prepare_data= []
+    ; log_prob= [{pattern= TargetPE call; meta= loc}]
+    ; generate_quantities= []
+    ; transform_inits= []
+    ; output_vars= []
+    ; prog_name= "bad_vec_target"
+    ; prog_path= ""
+    ; reverse_mode_log_prob= []
+    ; unconstrain_array= [] } in
+  let expect_not_supported label prog =
+    try
+      ignore (Stanli_vectorize.expand prog);
+      failwith (label ^ ": expected Stanli_ir.Not_supported")
+    with Stanli_ir.Not_supported msg ->
+      require (String.length msg > 0) (label ^ ": empty Not_supported message")
+  in
+  let dist_fn : Stmt.Located.t Program.fun_def =
+    { fdrt= ReturnType UReal
+    ; fdname= "bad_dist_lpdf"
+    ; fdsuffix= Fun_kind.FnDist (Fun_kind.Density, Fun_kind.Normalized)
+    ; fdargs= [(DataOnly, "y", UReal); (AutoDiffable, "mu", UReal)]
+    ; fdannotations= [{name= "vectorize"; args= []; loc}]
+    ; fdbody= Some {pattern= Return (Some (mk_e (Var "mu") UReal AutoDiffable)); meta= loc}
+    ; fdloc= loc } in
+  expect_not_supported "matrix target += @vectorize"
+    (mk_target_prog dist_fn
+       [ mk_e (Var "y") UMatrix DataOnly
+       ; mk_e (Var "mu") UMatrix AutoDiffable ]);
+  expect_not_supported "wrong arity target += @vectorize"
+    (mk_target_prog dist_fn [mk_e (Var "y") UVector DataOnly]);
+  let pmf_fn : Stmt.Located.t Program.fun_def =
+    { fdrt= ReturnType UReal
+    ; fdname= "bad_pmf_lpmf"
+    ; fdsuffix= Fun_kind.FnDist (Fun_kind.Mass, Fun_kind.Normalized)
+    ; fdargs= [(DataOnly, "y", UInt); (AutoDiffable, "p", UReal)]
+    ; fdannotations= [{name= "vectorize"; args= []; loc}]
+    ; fdbody= Some {pattern= Return (Some (mk_e (Var "p") UReal AutoDiffable)); meta= loc}
+    ; fdloc= loc } in
+  expect_not_supported "real vector for int arg target += @vectorize"
+    (mk_target_prog pmf_fn
+       [ mk_e (Var "y") UVector DataOnly
+       ; mk_e (Var "p") UVector AutoDiffable ]);
+  (* 2. --passes none --model-only prunes unreachable functions identically to
+        --passes o1 --model-only, while retaining @vjp targets and transitive
+        multi-dimensional @vectorize broadcast overloads. *)
+  let prune_model = {|
+    functions {
+      real never_used(real x) { return x + 1.0; }
+      @vectorize
+      real never_used_vec(real x) { return exp(x); }
+      @vectorize
+      real scale_vec(real x) { return 2.0 * x; }
+      real helper(real x) { return 3.0 * x; }
+      real my_vjp(real x, real y, real dy) { return dy * helper(x); }
+      @vjp(my_vjp)
+      real my_fn(real x) { return x * x; }
+    }
+    data { array[2] vector[3] a; }
+    parameters { real x; }
+    model {
+      array[2] vector[3] b = scale_vec(a);
+      target += my_fn(x) + sum(b[1]);
+    }
+  |} in
+  let o0_pruned =
+    compile ~passes:Stanli_pipeline.No_passes ~model_only:true prune_model in
+  let o1_pruned =
+    compile ~passes:Stanli_pipeline.Shipping ~model_only:true prune_model in
+  let o0_names = fn_names o0_pruned in
+  let o1_names = fn_names o1_pruned in
+  require
+    (not (List.mem "never_used" o0_names)
+    && not (List.mem "never_used_vec" o0_names))
+    ("--passes none --model-only kept unreachable functions: "
+    ^ String.concat ", " o0_names);
+  require (o0_names = o1_names)
+    (Printf.sprintf
+       "--passes none --model-only [%s] != --passes o1 --model-only [%s]"
+       (String.concat ", " o0_names)
+       (String.concat ", " o1_names));
+  List.iter
+    (fun name ->
+      require (List.mem name o0_names)
+        ("--passes none --model-only lost " ^ name))
+    ["my_fn"; "my_vjp"; "helper"; "scale_vec"];
+  let scale_defs =
+    List.filter
+      (fun (fn : _ Program.fun_def) -> String.equal fn.fdname "scale_vec")
+      o0_pruned.functions_block in
+  require (List.length scale_defs = 3)
+    (Printf.sprintf
+       "expected scalar + vector + array[vector] scale_vec overloads, got %d"
+       (List.length scale_defs));
+  (* 3. @vectorize + 5,000-branch else-if chain succeeds under with_small_stack
+        and visits the deepest branch to synthesize the wrapper overload. *)
+  let loc = Location_span.empty in
+  let mk_e pattern type_ adlevel : Expr.Typed.t =
+    {pattern; meta= Expr.Typed.Meta.create ~type_ ~adlevel ~loc ()} in
+  let vec_fn : Stmt.Located.t Program.fun_def =
+    { fdrt= ReturnType UReal
+    ; fdname= "deep_vec"
+    ; fdsuffix= Fun_kind.FnPlain
+    ; fdargs= [(DataOnly, "x", UReal)]
+    ; fdannotations= [{name= "vectorize"; args= []; loc}]
+    ; fdbody= Some {pattern= Return (Some (mk_e (Var "x") UReal DataOnly)); meta= loc}
+    ; fdloc= loc } in
+  let cond_e =
+    mk_e
+      (FunApp
+         ( Operator Operator.Equals
+         , [mk_e (Var "k") UInt DataOnly; mk_e (Lit (Int, "1")) UInt DataOnly] ))
+      UInt DataOnly in
+  let skip : Stmt.Located.t = {pattern= Skip; meta= loc} in
+  let deep_call : Stmt.Located.t =
+    let call =
+      mk_e
+        (FunApp
+           ( UserDefined ("deep_vec", Fun_kind.FnPlain)
+           , [mk_e (Var "v") UVector DataOnly] ))
+        UVector DataOnly in
+    { pattern=
+        Assignment ((LVariable "out", []), UVector, call)
+    ; meta= loc } in
+  let chain = ref deep_call in
+  for _ = 1 to 5_000 do
+    chain := {pattern= IfElse (cond_e, skip, Some !chain); meta= loc}
+  done;
+  let deep_prog : Program.Typed.t =
+    { Program.functions_block= [vec_fn]
+    ; input_vars= []
+    ; prepare_data= []
+    ; log_prob= [!chain]
+    ; generate_quantities= []
+    ; transform_inits= []
+    ; output_vars= []
+    ; prog_name= "deep_vectorize_chain"
+    ; prog_path= ""
+    ; reverse_mode_log_prob= []
+    ; unconstrain_array= [] } in
+  let expanded =
+    with_small_stack (fun () -> Stanli_vectorize.expand deep_prog) in
+  let deep_defs =
+    List.filter
+      (fun (fn : _ Program.fun_def) -> String.equal fn.fdname "deep_vec")
+      expanded.functions_block in
+  require (List.length deep_defs = 2)
+    (Printf.sprintf
+       "5,000-branch @vectorize chain should emit scalar + vector wrapper, got %d"
+       (List.length deep_defs))
+
 let compiler_internal_eval_order_test () =
   let loc = Location_span.empty in
   let mk_e pattern type_ adlevel : Expr.Typed.t =
@@ -2577,4 +2792,5 @@ let () =
   repeat_compile_test ();
   stack_safety_tests ();
   bound_check_tests ();
-  model_only_annotation_tests ()
+  model_only_annotation_tests ();
+  vectorize_bug_tests ()

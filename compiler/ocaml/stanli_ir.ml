@@ -532,9 +532,10 @@ let sized_leaf_parts = function
   | SRowVector (_, dim) -> ("SRowVector", [dim], None, "")
   | SMatrix (_, rows, cols) -> ("SMatrix", [rows; cols], None, "")
   | STuple components -> ("STuple", [], Some components, "")
-  | SComplexVector _ as t -> ("SComplexVector", [], None, raw_sized t)
-  | SComplexRowVector _ as t -> ("SComplexRowVector", [], None, raw_sized t)
-  | SComplexMatrix _ as t -> ("SComplexMatrix", [], None, raw_sized t)
+  | SComplexVector dim as t -> ("SComplexVector", [dim], None, raw_sized t)
+  | SComplexRowVector dim as t -> ("SComplexRowVector", [dim], None, raw_sized t)
+  | SComplexMatrix (rows, cols) as t ->
+      ("SComplexMatrix", [rows; cols], None, raw_sized t)
   | SArray _ -> assert false
 
 let rec lower_sized env sized =

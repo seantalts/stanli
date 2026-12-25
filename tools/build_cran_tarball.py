@@ -454,6 +454,16 @@ class RToolchain:
                 ["-I" + str(self.linking_to[p]) for p in LINKING_TO])
 
 
+def is_sdk_metadata(path: pathlib.Path) -> bool:
+    """True for Apple Clang 21+ implicit macOS SDK metadata files emitted by -MM.
+
+    Apple Clang 21 records <...>/<MacOSX>.sdk/SDKSettings.json in -MM depfiles
+    even though -MM excludes system headers; it is toolchain metadata, not a
+    source or header dependency.
+    """
+    return path.name == "SDKSettings.json" and path.parent.suffix == ".sdk"
+
+
 def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
           toolchain: RToolchain, jobs: int) -> dict[str, list[str]]:
     """Runs -MM on each source and returns its dependencies (absolute)."""
@@ -464,7 +474,11 @@ def trace(sources: list[str], cwd: pathlib.Path, include_flags: list[str],
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise PackagingError(f"-MM failed for {source}:\n{proc.stderr}")
-        deps = [str((cwd / d).resolve()) for d in parse_depfile(proc.stdout)]
+        deps = []
+        for d in parse_depfile(proc.stdout):
+            resolved = (cwd / d).resolve()
+            if not is_sdk_metadata(resolved):
+                deps.append(str(resolved))
         return source, deps
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:

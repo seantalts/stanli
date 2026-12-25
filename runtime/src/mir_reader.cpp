@@ -275,15 +275,19 @@ void validate_sized_type_shape(const SizedType& type) {
   bool exact = true;
   if (type.base == "STuple") {
     arity = 0;
-  } else if (type.base == "SVector" || type.base == "SRowVector") {
+  } else if (type.base == "SVector" || type.base == "SRowVector" ||
+             type.base == "SComplexVector" ||
+             type.base == "SComplexRowVector") {
     arity = 1;
-  } else if (type.base == "SMatrix") {
+  } else if (type.base == "SMatrix" || type.base == "SComplexMatrix") {
     arity = 2;
   } else if (type.base == "SArray") {
     size_t leaf_rank = 0;
-    if (type.elem_base == "SVector" || type.elem_base == "SRowVector")
+    if (type.elem_base == "SVector" || type.elem_base == "SRowVector" ||
+        type.elem_base == "SComplexVector" ||
+        type.elem_base == "SComplexRowVector")
       leaf_rank = 1;
-    else if (type.elem_base == "SMatrix")
+    else if (type.elem_base == "SMatrix" || type.elem_base == "SComplexMatrix")
       leaf_rank = 2;
     if (type.dims.size() <= leaf_rank)
       malformed("SArray sized type dimensions");
