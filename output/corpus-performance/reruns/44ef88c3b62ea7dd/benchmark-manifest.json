@@ -1,26 +1,26 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/build-rel/bench_grad",
-      "build_timeout": 900.0,
-      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/cmdstan",
+      "bench": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/build-rel/bench_grad",
+      "build_timeout": 900,
+      "cmdstan": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/cmdstan",
       "corpus": "all",
       "filter": "",
-      "gradient_timeout": 60.0,
+      "gradient_timeout": 60,
       "measure_ms": 40,
-      "models": "arma11,kidscore_momiq,one_comp_mm_elim_abs,sesame_one_pred_a",
-      "pdb": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/posteriordb",
+      "models": "arma11,ch09_m9_3",
+      "pdb": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-pre-cran-all/deps/stanc3/embed/6e2b6418e56d7745/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-lir/wt-followup-pr/deps/stanc3/embed/0111046c0650df66/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "acd8d3271bc9cb492b454d7120d57975cb2c679538e937c69e8b45c14b15c9fd",
+      "bench": "8de1281a9f3e76ffdf9b4d82afafd6593cbfa174e8b3f6f536ab961222917f36",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
-      "stanli_compile": "453cada844e65cb9fbc635dbd6a0573b4990ecf6a655dbdbacada5037754b7cd"
+      "stanli_compile": "e7a47237a66561d7579d33602907d7994e56e7313dd1931c11908add11d19493"
     },
     "inputs": {
       "arma11": {
@@ -32,32 +32,14 @@
         "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
         "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
       },
-      "kidscore_momiq": {
-        "collection": "posteriordb",
-        "data": "8f6026d1d51013be5956cdeec880e4fd522c1a98a8d1c3600f12dd438924f21b",
-        "gradient_count": 60118,
+      "ch09_m9_3": {
+        "collection": "rethinking",
+        "data": "37bbcebbd4b6fce32ec82aacc707bab838ce294a276f148ea51318e8661355e6",
+        "gradient_count": 10804,
         "point_source": "reference_run",
-        "points_sha256": "fdb21f89331ea36770a55d923e4c9183feb02d191115ab0f3e191c886047447c",
-        "reference_sha256": "c08c3651a9c00997e522cc82d73301160880214d24de7c96808bc16096e08845",
-        "stan": "4a09d0baf54d23c5a9f2aebaaf212c4017b839ba5b9f04910ec98cb698593a2f"
-      },
-      "one_comp_mm_elim_abs": {
-        "collection": "posteriordb",
-        "data": "8df0f4206783394f97241d81f8ba53680dd559f1bc9ad3a721ee438c9151093e",
-        "gradient_count": 18922,
-        "point_source": "reference_run",
-        "points_sha256": "55519bed18e81ab9d34d7959ad7ff7d985ad51c901be9f2fb40647bc2a0c153a",
-        "reference_sha256": "40e6a7bd151c42907b9cc845d1194ae8202f333402880f6dc238519b2a5c1c35",
-        "stan": "dbb2bdf39dd21bdf83f062b59a2d5f210b5ccd372d93631302d723a5b5f57d9c"
-      },
-      "sesame_one_pred_a": {
-        "collection": "posteriordb",
-        "data": "66f163f15d329a745161bc12b50c0c92964436de01f87a786e6e7a6bb6366262",
-        "gradient_count": 15535,
-        "point_source": "reference_run",
-        "points_sha256": "718aaf17494278164932475a9c31a2ef450bca4a47547bb2360e2c670afce319",
-        "reference_sha256": "94c4b36db795d7935df167eaa1bc05c6df6254122f30d325a1a29ba12219bf27",
-        "stan": "8fa82cd7e6c4d1f23db8de2cd0f8a5eb6efedc8369ddccc5e4f3476a61d6fc73"
+        "points_sha256": "ca93506bada54cefb6e2b5ce0a9a34e45e3214b8187e14b4f55677ecd767486c",
+        "reference_sha256": "847ea5248fab323058c954fe0c711218ae4277cb139fff093fa0992a7bceadf3",
+        "stan": "6c5493b2e698f14efb65d1aff1a9d68b84f66791e3afc65b91634d08983693c3"
       }
     },
     "machine": {
@@ -83,13 +65,13 @@
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
       "tools/bench_grad.cpp": "df640511dfb1c58985ba6736362e86eff63658f994c6e3706c1e3f0f19b4b286",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
-      "tools/cmdstan_ref.py": "80386c13a50d2945b4612f5e0386f3d8451a55f7dcf4564e4cc231392ed0be8c",
+      "tools/cmdstan_ref.py": "6b7688625b3aeac2261b77f97c39f6264cc474068e045655acf367cb8fedd65b",
       "tools/corpus_inventory.py": "5e100d7fb0310a19ec3cc686ae691d9834cf30b259124522e47a509dfec41205",
-      "tools/numerical_gates.py": "61c62a6e4d91a72f027d325dcc39895e33f2096d6919a3412f82dec81ab90048",
-      "tools/verify_refs.py": "b159adb6eac62ed182f4d43aa279483b968f0be1ee84643310e4b15bf9ebc664"
+      "tools/numerical_gates.py": "21b20c6e9bc301aee20b67929e9d7d5b72eeb8648b657bc8b90eab84ce5b03b9",
+      "tools/verify_refs.py": "5613b3e379955c68a5346b8439fd5fe684607a8843f7f4f07551b03f7cf655af"
     },
     "stanli_source": {
-      "head": "953542e03a31dfbb3682b8d2223b082dedad43ae",
+      "head": "f9de70f3ffa47c8b42065be3e1be24653a9d278a",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -145,6 +127,6 @@
       }
     }
   },
-  "run_id": "ddd33f9eddbc6faa",
-  "started_utc": "2026-12-24T04:17:10Z"
+  "run_id": "44ef88c3b62ea7dd",
+  "started_utc": "2026-12-25T02:06:30Z"
 }
