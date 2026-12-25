@@ -8,7 +8,7 @@ Description: Compile and sample 'Stan' models without a C++ toolchain.
     The 'stanc3' compiler parses a model, and once data are bound the
     model is lowered to 'StanLIR', a typed intermediate language of loops
     and calls into precompiled 'Stan Math' functions. Sampling starts at
-    once on a bytecode virtual machine; a just-in-time compiler turns the
+    once on a direct IR walker; a just-in-time compiler turns the
     model into native machine code in the background, and chains switch
     to it mid-run with identical finite results. Preparing a model takes
     milliseconds instead of waiting for a C++ build. Provides the

@@ -19,96 +19,8 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 SOURCE_ONLY_PATTERN = re.compile(
     r"(?:builtin|density)_signatures_[0-9]+\.stan\Z")
 
-# Fixtures run the shipping compiler policy (o1) unless listed in O0_FIXTURES.
-
-# These models exercise structured control that O1 rewrites away, so they
-# get no passes. Keep the policy centralized here so CMake and the manual
-# wrapper cannot generate different corpora.
-O0_FIXTURES = {
-    "call_argument_cache",
-    "dims_param_udf_o0",
-    "gq_udf_return_layout",
-    "island_guard_chain_refusals",
-    "kernel_udf_activity",
-    "kernel_udf_activity_data",
-    "stdlib_matrix_fatal_error",
-    # O1 would inline cols_of/rows_of into each of their calls (1.4 MB
-    # when the five were one file with 648 calls).
-    "stdlib_matrix_overloads_multi_normal",
-    "stdlib_matrix_overloads_multi_normal_cholesky",
-    "stdlib_matrix_overloads_multi_normal_prec",
-    "stdlib_matrix_overloads_multi_student_t",
-    "stdlib_matrix_overloads_multi_student_t_cholesky",
-    "stdlib_matrix_ported",
-    "gq_rng_udf_effect",
-    "gq_runtime_int_index",
-    "gq_udf_branch_rng",
-    "gq_udf_loop_return_o0",
-    "gq_function_exits",
-    "jac_reject",
-    "jac_statements",
-    "paramcond_effect_ternary",
-    "paramcond_intarray",
-    "paramcond_local_only",
-    # O1's vectorize_loops hoists target += normal_lpdf(...) out of the loop,
-    # defeating the outlined rejecting-loop check in test_parfor_loops.
-    "parfor_reject",
-    "region_map_cf_nested",
-    "region_map_cf_variant_o0",
-    "region_map_kept_call_inline_o0",
-    "region_map_kept_call_o0",
-    "reduce_sum_arguments",
-    "region_constant_shadow",
-    "region_local_shadow",
-    "runtime_int_array_udf",
-    "slice_between_o0",
-    "slice_upfrom_o0",
-    "solver_udf_activity",
-    "solver_udf_activity_data",
-    "solver_udf_activity_mixed",
-    "structured_dead_after_break",
-    "structured_matrix_ops",
-    "structured_refused_branch",
-    "structured_sequence_local",
-    "structured_udf_local_capacity_o0",
-    "structured_zero_matrix_udf",
-    "trunc_param",
-    "udf_branch_kernels",
-    "udf_call_int_index",
-    "udf_call_int_size",
-    "udf_call_while_inline_o0",
-    "udf_call_while_o0",
-    "udf_conditional_return",
-    "udf_constant_branch",
-    "udf_data_actual_branch_inline_o0",
-    "udf_data_actual_branch_o0",
-    "udf_data_actual_index_inline_o0",
-    "udf_data_actual_index_o0",
-    "udf_guard_returns",
-    "udf_lp_bound",
-    "udf_lp_branch_propto",
-    "udf_lp_condition",
-    "udf_local_shape",
-    "udf_lp_propto",
-    "udf_lpdf_folded_normalized",
-    "udf_truncate_forms",
-    "udf_truncate_shapes",
-    "udf_void_early_return",
-    "udf_void_names",
-    "udf_void_return_in_branch",
-    "udf_void_statements",
-    "viewc_effectful_int_local_o0",
-    "viewc_effectful_int_udf_nested_o0",
-    "viewc_effectful_int_udf_o0",
-    "wa_call_branch_inline_o0",
-    "wa_call_branch_o0",
-    "wa_call_loop_inline_o0",
-    "wa_call_loop_o0",
-    "wa_target_lp",
-    "wa_tp_lp_refused",
-    "wapar_heavy",
-    "whileloop",
-}
+# Fixtures all compile with the single shipping pipeline (stanc3's O1 optimizer
+# has been retired, so --passes none and --passes o1 emit identical split MIR).
 
 
 def fixture_sources(source_dir: pathlib.Path) -> list[pathlib.Path]:
@@ -118,10 +30,8 @@ def fixture_sources(source_dir: pathlib.Path) -> list[pathlib.Path]:
 
 def generate(compiler: pathlib.Path, stan: pathlib.Path,
              output: pathlib.Path) -> None:
-    passes = "none" if stan.stem in O0_FIXTURES else "o1"
     completed = subprocess.run(
-        [str(compiler), "--emit-mir", stan.relative_to(REPO).as_posix(),
-         "--passes", passes],
+        [str(compiler), "--emit-mir", stan.relative_to(REPO).as_posix()],
         cwd=REPO,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

@@ -55,8 +55,8 @@ Title: The Stan Language Interpreter
 Version: 0.37.0
 Authors@R: person("Sean", "Talts", email = "someone@example.com",
                   role = c("aut", "cre"))
-Description: Compile and sample. Sampling starts at once on a bytecode
-    virtual machine; a just-in-time compiler turns the model into native
+Description: Compile and sample. Sampling starts at once on a direct IR
+    walker; a just-in-time compiler turns the model into native
     machine code in the background, and chains switch to it mid-run with
     identical finite results. The runtime library is downloaded
     on first use rather than bundled; see stanli_install(). The bundled
