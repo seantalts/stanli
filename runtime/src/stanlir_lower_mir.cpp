@@ -8968,12 +8968,14 @@ Val Lowerer::free_bound(const mir::Expr& e, const CallableTransformSpec& tr) {
         const ValueId safe_y_chk = b_.select(li, b_.select(ui, zero_v, yv), yv);
         (void)kernel(OP_CHECK_LUB_FREE, {make_val(safe_y_chk), a[1], a[2]},
                      Val{}, 0, 0, {}, e.name);
-        const ValueId y_lo = b_.select(li, zero_v, yv);
-        const ValueId lb_lo = b_.select(li, neg_one_v, lbv);
+        const ValueId y_lo = b_.select(li, zero_v, b_.select(ui, yv, zero_v));
+        const ValueId lb_lo =
+            b_.select(li, neg_one_v, b_.select(ui, lbv, neg_one_v));
         const Val lo_term = elementwise_unary(
             UnaryOp::Log, 0, sub(make_val(y_lo), make_val(lb_lo)), false);
-        const ValueId y_hi = b_.select(ui, zero_v, yv);
-        const ValueId ub_hi = b_.select(ui, pos_one_v, ubv);
+        const ValueId y_hi = b_.select(li, b_.select(ui, zero_v, yv), zero_v);
+        const ValueId ub_hi =
+            b_.select(li, b_.select(ui, pos_one_v, ubv), pos_one_v);
         const Val hi_term = elementwise_unary(
             UnaryOp::Log, 0, sub(make_val(ub_hi), make_val(y_hi)), false);
         const ValueId y_lu = b_.select(li, zero_v, b_.select(ui, zero_v, yv));

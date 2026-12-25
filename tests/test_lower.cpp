@@ -11305,6 +11305,41 @@ int main() {
       const double want_lp = std::log(2.0) + std::log(4.0) + 0.0 + (-50.0);
       const std::vector<double> want_g = {-0.5, 0.25, 3.0 / (1.5 * 1.5), 1.0};
       run_lp_grad(prog, d, yv, want_lp, want_g, "lub_free partial inf all 4");
+
+      // Finite endpoints (y == lb and y == ub) must yield +inf gradient, not
+      // NaN from unselected one-sided log(0) terms.
+      for (const double endpoint : {-1.0, 2.0}) {
+        for (int jit = 0; jit < 2; ++jit) {
+          if (jit && !ir::jit_available()) continue;
+          if (jit) {
+            test_unsetenv("STANLI_DISABLE_JIT");
+            test_setenv("STANLI_JIT_FORCE", "1");
+            test_setenv("STANLI_JIT_SYNC", "1");
+          } else {
+            test_setenv("STANLI_DISABLE_JIT", "1");
+            test_unsetenv("STANLI_JIT_FORCE");
+            test_unsetenv("STANLI_JIT_SYNC");
+          }
+          const CompiledModel cm = compile_model(pw::write_portable(prog), d);
+          Executor ex(cm.program);
+          ex.params_data()[0] = -1.0;
+          ex.params_data()[1] = 4.0;
+          ex.params_data()[2] = endpoint;
+          ex.params_data()[3] = -50.0;
+          std::vector<double> g(4, 0.0);
+          (void)ex.gradient(g.data());
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_unsetenv("STANLI_JIT_FORCE");
+          test_unsetenv("STANLI_JIT_SYNC");
+          const std::string tag =
+              "lub_free finite endpoint=" + std::to_string(endpoint) +
+              (jit ? " jit" : " interp");
+          check(std::isinf(g[2]) && g[2] > 0.0, tag + " grad[2] == +inf");
+          expect_eq(tag + " grad[0]", g[0], -0.5);
+          expect_eq(tag + " grad[1]", g[1], 0.25);
+          expect_eq(tag + " grad[3]", g[3], 1.0);
+        }
+      }
     }
     {
       // Runtime-unknown bound with -inf lane (passed as parameter, so lowerer
