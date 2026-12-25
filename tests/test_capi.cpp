@@ -5637,9 +5637,8 @@ void expect_complex_data_declarations() {
       {STANLI_TYPE_COMPLEX_VECTOR, 0, {2}},
       {STANLI_TYPE_COMPLEX_ROW_VECTOR, 0, {-1}},
       {STANLI_TYPE_COMPLEX_MATRIX, 0, {2, 3}},
-      // The MIR keeps no extents for a complex container in an array.
-      {STANLI_TYPE_COMPLEX_ROW_VECTOR, 1, {2, -1}},
-      {STANLI_TYPE_COMPLEX_MATRIX, 2, {2, -1, -1, -1}}};
+      {STANLI_TYPE_COMPLEX_ROW_VECTOR, 1, {2, 3}},
+      {STANLI_TYPE_COMPLEX_MATRIX, 2, {2, -1, 4, 5}}};
   expect_true("complex declaration count",
               stanli_data_declarations_n(d) == (int64_t)want.size());
   for (size_t i = 0; i < want.size(); ++i) {
