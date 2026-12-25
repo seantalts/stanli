@@ -110,8 +110,7 @@ for (const [name, relative, includes] of models) {
       !payload.includes(Buffer.from("06000000" + Buffer.from("latent").toString("hex"), "hex")))
     fail(name + ": the @latent annotation was not preserved");
   if (name === "int32-overflow" &&
-      (!payload.includes(Buffer.from([0x80, 0x38, 0x01, 0x00])) ||
-       !payload.includes(Buffer.from("Times__", "utf8")) ||
+      (!payload.includes(Buffer.from("Times__", "utf8")) ||
        !payload.includes(Buffer.from("IntDivide__", "utf8"))))
     fail(name + ": checked integer folding policy changed");
   const jsBytes = Buffer.from(encoded, "utf8");

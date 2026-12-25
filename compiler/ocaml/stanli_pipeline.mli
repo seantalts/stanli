@@ -8,27 +8,16 @@ type 'a compilation =
   { result: ('a, error) result
   ; warnings: Frontend.Warnings.t list }
 
-val production_settings :
-  Analysis_and_optimization.Optimize.optimization_settings
-(** The upstream optimizer settings that the shipping selection runs: upstream
-    O1 with stability preservation, without partial evaluation or function
-    inlining, plus loop vectorization. *)
-
-(** An explicit pass set that replaces the shipping policy, for testing the
-    optimizer against unoptimized output. *)
+(** An explicit pass selection accepted for CLI compatibility. The upstream
+    stanc3 O1 optimizer has been retired; both selections emit the split MIR
+    before runtime optimization. *)
 type pass_override =
   | No_passes  (** The split MIR, unoptimized. *)
-  | Shipping  (** The shipping selection, as if no override were given. *)
-  | Only of Analysis_and_optimization.Optimize.optimization_settings
-      (** These upstream settings with stability preserved. *)
-
-val pass_names : string list
-(** The [optimization_settings] field names that {!parse_pass_override}
-    accepts, in the order [optimization_suite] first applies each one. *)
+  | Shipping  (** Compatibility alias for the retired O1 selection. *)
 
 val parse_pass_override : string -> (pass_override, string) result
-(** [none], [o1], or a comma-separated list of {!pass_names} (optionally
-    starting with [o1] and using [-<pass>] to disable individual passes). *)
+(** Accepts [none] or [o1] (compatibility alias for the retired stanc3 O1
+    passes). *)
 
 val lower_mir :
      ?include_source:Frontend.Include_files.t

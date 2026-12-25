@@ -9,9 +9,6 @@ let compile ?(passes = Stanli_pipeline.Shipping) ?(model_only = false)
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile"
 
-let passes vectorize_loops =
-  Stanli_pipeline.Only {Stanli_pipeline.production_settings with vectorize_loops}
-
 let compile_portable code =
   match
     Stanli_pipeline.compile_portable ~model_name:"pass_selection_test" code
@@ -38,11 +35,6 @@ let compile_o0 code =
   with
   | {result= Ok mir; _} -> mir
   | {result= Error _; _} -> failwith "Stan source did not compile at O0"
-
-(* stanc3's optimizer run in one piece over the split, unoptimized MIR. *)
-let optimize_o0 ~settings code =
-  Analysis_and_optimization.Optimize.optimization_suite ~settings
-    (compile_o0 code)
 
 let rec count_for_stmt (stmt : Stmt.Located.t) =
   let current = match stmt.pattern with Stmt.Pattern.For _ -> 1 | _ -> 0 in
@@ -425,58 +417,41 @@ let () =
 
   List.iter
     (fun (name, code) ->
-      let pass_off_bytes = encode (compile ~passes:(passes false) code) in
-      let upstream_bytes =
-        encode
-          (optimize_o0
-             ~settings:
-               {Stanli_pipeline.production_settings with vectorize_loops= false}
-             code) in
+      let shipping_bytes = encode (compile code) in
       require
-        (String.equal pass_off_bytes upstream_bytes)
-        ("pass-off output differs from upstream's optimizer over the O0 MIR \
-          with the same settings for " ^ name);
-      let pass_on_bytes =
-        encode (compile ~passes:(passes true) code) in
-      require
-        (String.equal pass_on_bytes
-           (encode (compile ~cache_signatures:false ~passes:(passes true) code)))
+        (String.equal shipping_bytes
+           (encode (compile ~cache_signatures:false code)))
         ("signature cache changes portable MIR for " ^ name);
+      require
+        (String.equal shipping_bytes (encode (compile_o0 code)))
+        ("shipping output differs from split unoptimized MIR for " ^ name);
       let production_bytes = compile_portable code in
       require
-        (String.equal production_bytes pass_on_bytes)
-        ("production output differs from O1 plus vectorize_loops for " ^ name))
+        (String.equal production_bytes shipping_bytes)
+        ("compile_portable differs from compile_mir for " ^ name))
     o1_equivalence_models;
 
-  let off = compile ~passes:(passes false) matching_loop in
-  let on = compile ~passes:(passes true) matching_loop in
-  let production = compile matching_loop in
-  require (count_log_prob_fors off > 0) "pass-off removed the matching loop";
-  require (count_log_prob_fors on = 0) "pass-on did not vectorize the loop";
+  let matching_off = compile_o0 matching_loop in
+  let matching_on = compile matching_loop in
   require
-    (count_log_prob_fors production = 0)
-    "production selection did not vectorize the loop";
+    (count_log_prob_fors matching_off = 1 && count_log_prob_fors matching_on = 1)
+    "matching loop should remain unvectorized in portable MIR";
   require
-    (log_prob_has_vector_density on)
-    "pass-on did not produce a vector density statement";
-  require
-    (log_prob_has_vector_density production)
-    "production selection did not produce a vector density statement";
+    (not (log_prob_has_vector_density matching_on))
+    "matching loop acquired a stanc3-vectorized density statement";
 
-  let side_effect_off =
-    compile ~passes:(passes false) side_effect_loop in
-  let side_effect_on =
-    compile ~passes:(passes true) side_effect_loop in
+  let side_effect_off = compile_o0 side_effect_loop in
+  let side_effect_on = compile side_effect_loop in
   require
-    (count_log_prob_fors side_effect_on > 0)
-    "pass-on removed a side-effecting loop";
+    (count_log_prob_fors side_effect_off > 0
+    && count_log_prob_fors side_effect_on > 0)
+    "side-effecting loop was dropped";
   require
     (not (log_prob_has_vector_density side_effect_off))
     "pass-off vectorized the density beside a side effect";
-  (* bump_lp stays a call, and an _lp call can read target. *)
   require
     (not (log_prob_has_vector_density side_effect_on))
-    "pass-on moved a density whose argument calls an _lp function"
+    "shipping moved a density whose argument calls an _lp function"
 
 (* A reader for the portable MIR payload written from SCHEMA.md, independent
    of the encoder, so the tests check the documented layout. It rejects any
@@ -1144,54 +1119,35 @@ let pass_override_tests () =
   require
     (String.equal (portable ~passes:(parse_passes "o1") ()) (portable ()))
     "--passes o1 differs from the production output";
-  let production_list =
-    "constant_propagation,copy_propagation,dead_code_elimination,\
-     vectorize_loops,list_collapsing" in
   require
-    (String.equal
-       (portable ~passes:(parse_passes production_list) ())
-       (portable ()))
-    "the production pass list differs from the production output";
+    (String.equal (portable ~passes:(parse_passes "none") ()) (portable ()))
+    "--passes none differs from the production output";
   require
     (has_user_call "sq" (mir (parse_passes "none")))
     "the O0 model lost its user function call";
-  let inlined = mir (parse_passes "function_inlining") in
-  require (not (has_user_call "sq" inlined))
-    "function_inlining alone left the user function call";
   require
-    (count_log_prob_fors inlined = 1)
-    "function_inlining alone vectorized or unrolled the loop";
-  let no_vec = mir (parse_passes "o1,-vectorize_loops") in
-  require
-    (count_log_prob_fors no_vec = 1)
-    "o1,-vectorize_loops still vectorized the loop";
-  require
-    (String.equal (encode no_vec) (encode (compile ~passes:(passes false) code)))
-    "o1,-vectorize_loops differs from production_settings with vectorize_loops=false";
-  let o1_with_inline = mir (parse_passes "o1,function_inlining") in
-  require
-    (not (has_user_call "sq" o1_with_inline))
-    "o1,function_inlining did not inline the user function";
-  (match Stanli_pipeline.parse_pass_override "o1,-bogus" with
-   | Ok _ -> failwith "an unknown negated pass name was accepted"
-   | Error _ -> ());
-  (match Stanli_pipeline.parse_pass_override "o1,-preserve_stability" with
-   | Ok _ -> failwith "o1,-preserve_stability was accepted"
-   | Error _ -> ());
-  match Stanli_pipeline.parse_pass_override "function_inlining,bogus" with
-  | Ok _ -> failwith "an unknown pass name was accepted"
-  | Error message ->
-      let mentions word =
-        let n = String.length word in
-        let rec at i =
-          i + n <= String.length message
-          && (String.equal (String.sub message i n) word || at (i + 1)) in
-        at 0 in
-      require
-        (mentions "bogus" && mentions "lazy_code_motion"
-       && mentions "optimize_soa")
-        ("the unknown-pass error does not name the pass and the valid names: "
-       ^ message)
+    (has_user_call "sq" (mir (parse_passes "o1")))
+    "the O1 alias unexpectedly dropped its user function call";
+  let mentions message word =
+    let n = String.length word in
+    let rec at i =
+      i + n <= String.length message
+      && (String.equal (String.sub message i n) word || at (i + 1)) in
+    at 0 in
+  List.iter
+    (fun spec ->
+      match Stanli_pipeline.parse_pass_override spec with
+      | Ok _ -> failwith ("retired/unknown pass spec was accepted: " ^ spec)
+      | Error message ->
+          require
+            (mentions message spec && mentions message "none or o1")
+            ("unexpected error for " ^ spec ^ ": " ^ message))
+    [ "function_inlining"
+    ; "o1,-vectorize_loops"
+    ; "o1,function_inlining"
+    ; "o1,-bogus"
+    ; "o1,-preserve_stability"
+    ; "function_inlining,bogus" ]
 
 (* @vjp(g) on f: g, which no body calls, survives --model-only pruning along
    with what g calls; the annotation reaches the wire with its argument; it
@@ -2037,11 +1993,7 @@ let tuple_leaf_scope_tests () =
           List.iter (fun fn -> check_scope label fn.Wire.body) program.functions
       | Error _ -> failwith (label ^ ": the model did not compile"))
     [ ("O0", Stanli_pipeline.No_passes)
-    ; ("O1", Stanli_pipeline.Shipping)
-    ; ( "O1 with inlining"
-      , Stanli_pipeline.Only
-          {Stanli_pipeline.production_settings with function_inlining= true} )
-    ]
+    ; ("O1", Stanli_pipeline.Shipping) ]
 
 (* The embedded and browser compilers compile many models in one process, so
    each compile resets the frontend's state: fresh names, includes, and the

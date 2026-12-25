@@ -810,7 +810,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 break;
               }
             }
-            if (!prod_has_heavy && all_same_for && cons_loop.valid()) keep_prod = true;
+            if (!prod_has_heavy && all_same_for && cons_loop.valid())
+              keep_prod = true;
           }
           if (keep_prod) continue;
         }

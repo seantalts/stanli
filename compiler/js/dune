@@ -6,8 +6,7 @@
   fmt
   common
   frontend
-  middle
-  analysis_and_optimization)
+  middle)
  (modules
   portable_mir
   portable_mir_gen

@@ -29,10 +29,7 @@ let () =
       , "compile stanli's Stan standard library (stanc3's --stdlib)" )
     ; ( "--passes"
       , Arg.String set_passes
-      , "none, o1 (the shipping passes), or a comma-separated list of \
-         optimization_settings field names (optionally starting with o1 and \
-         using -<pass> to disable passes; preserve_stability cannot be \
-         disabled)" )
+      , "none or o1 (compatibility alias; stanc3 O1 passes have been retired)" )
     ; ( "--include-path"
       , Arg.String (fun path -> include_paths := path :: !include_paths)
       , "directory to search for Stan includes (repeatable)" )

@@ -151,15 +151,94 @@ let zero = Expr.Helpers.int 0
 let rec exists_expr p (e : expr) =
   p e || Expr.Pattern.fold (fun found e -> found || exists_expr p e) false e.pattern
 
+let can_side_effect_top_expr (e : expr) =
+  match e.pattern with
+  | FunApp
+      ((UserDefined (_, (FnTarget | FnJacobian)) | StanLib (_, FnJacobian)), _)
+    ->
+      true
+  | FunApp (CompilerInternal internal_fn, _) ->
+      Internal_fun.can_side_effect internal_fn
+  | _ -> false
+
+(* The --stdlib intrinsics [stanli_idx()], [any_empty()] and
+   [include_summand(...)] mean something different at each call site, and stanli
+   finds them by where they are. *)
+let is_position_dependent_intrinsic = function
+  | "stanli_idx" | "any_empty" | "include_summand" -> true
+  | _ -> false
+
+let cannot_duplicate_top_expr (e : expr) =
+  match e.pattern with
+  | FunApp ((UserDefined (_, FnRng) | StanLib (_, (FnRng | FnTarget))), _) ->
+      true
+  | FunApp (StanLib (name, _), _) -> is_position_dependent_intrinsic name
+  | _ -> false
+
+(* Stan Math library functions with no argument checks: they return NaN or an
+   infinity rather than throw. *)
+let is_total_stanlib_name = function
+  | "square" | "abs" | "fabs" | "exp" | "exp2" | "expm1" | "sin" | "cos"
+   |"sinh" | "cosh" | "tanh" | "atan" | "atan2" | "erf" | "erfc" | "inv_logit"
+   |"log_inv_logit" | "log1p_exp" | "Phi_approx" | "cbrt" | "floor" | "ceil"
+   |"round" | "trunc" | "fmin" | "fmax" | "fdim" | "hypot" | "step" | "is_nan"
+   |"is_inf" ->
+      true
+  | _ -> false
+
+let rec is_real_valued = function
+  | UnsizedType.UInt | UReal | UVector | URowVector | UMatrix -> true
+  | UArray t -> is_real_valued t
+  | _ -> false
+
+let is_total_stanlib_call name suffix (args : expr list) =
+  match suffix with
+  | Fun_kind.FnPlain when is_total_stanlib_name name -> (
+      match args with
+      (* One container argument is mapped elementwise; two could differ in
+         size. *)
+      | [arg] -> is_real_valued arg.meta.type_
+      | args ->
+          List.for_all
+            (fun (a : expr) ->
+              match a.meta.type_ with UInt | UReal -> true | _ -> false)
+            args)
+  | _ -> false
+
+(* Library and user functions can throw, apart from the total ones above.
+   Indexing checks its bounds. Operators throw only on integer division by zero
+   or on containers whose sizes differ. *)
+let can_throw_top_expr (e : expr) =
+  match e.pattern with
+  | Indexed _ -> true
+  | FunApp (StanLib (name, suffix), args)
+    when is_total_stanlib_call name suffix args ->
+      false
+  | FunApp ((StanLib _ | UserDefined _), _) -> true
+  | FunApp (Operator (IntDivide | Modulo), _) -> true
+  | FunApp (Operator Divide, args)
+    when List.for_all
+           (fun (a : expr) -> UnsizedType.is_int_type a.meta.type_)
+           args ->
+      true
+  | FunApp (Operator _, args) ->
+      List.exists (fun (a : expr) -> UnsizedType.is_container a.meta.type_) args
+  | _ -> false
+
 (* True when evaluating [e] can have an observable effect: RNG draws, target or
-   jacobian updates, user-defined calls, bounds-checked indexing, or library
-   and operator calls that may reject or throw. This is the effect analysis
-   that stanc3's optimizer uses, so O1 dead-code elimination keeps exactly
-   what this keeps. It recurses into TernaryIf/EAnd/EOr, so callers hoist the
-   whole conditional rather than pulling work out of a branch. *)
+   jacobian updates, position-dependent stdlib intrinsics, user-defined calls,
+   bounds-checked indexing, or library and operator calls that may reject or
+   throw. Matches stanc3's Mir_utils.{cannot_remove_expr,cannot_duplicate_expr}
+   (with preserve_stability=false). It recurses into TernaryIf/EAnd/EOr and
+   Indexed, so callers hoist the whole conditional rather than pulling work out
+   of a branch. *)
 let has_observable_effect e =
-  Analysis_and_optimization.Mir_utils.cannot_remove_expr e
-  || Analysis_and_optimization.Mir_utils.cannot_duplicate_expr e
+  exists_expr
+    (fun e ->
+      can_side_effect_top_expr e
+      || cannot_duplicate_top_expr e
+      || can_throw_top_expr e)
+    e
 
 let mentions_pred pred =
   exists_expr (fun e ->
@@ -256,8 +335,8 @@ let hoist_observable state pre tree =
   map_tree (hoist_observable_expr state pre) tree
 
 (* Evaluate a discarded leaf for its observable effects (bounds checks, domain
-   checks, RNG/target updates). O1 dead-code elimination keeps the assignment
-   to the unread temporary because its right-hand side can throw. *)
+   checks, RNG/target updates). Downstream dead-code elimination keeps the
+   assignment to the unread temporary because its right-hand side can throw. *)
 let discard_observable_expr state pre (e : expr) =
   if has_observable_effect e then copy state pre e else e
 
@@ -478,7 +557,7 @@ and rewrite_call state pre (e : expr) kind args =
   | (CompilerInternal FnLength | StanLib ("size", _)) when has_tuple_arg -> (
       (* An array of tuples is as long as each of its leaves; preserve
          observable leaves in the discarded tail so side effects and errors
-         survive O1 dead-code elimination. *)
+         survive downstream dead-code elimination. *)
       match args with
       | [a] -> (
           let tree = value_of state pre a in
