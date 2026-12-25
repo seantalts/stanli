@@ -2272,17 +2272,24 @@ def test_full_span_assignment_from_source():
     assert gradient.tolist() == [6.0]
 
 
-def test_stan_to_mir_is_optimized():
-    # The shared policy keeps O1 dataflow optimizations and preserves source
-    # arithmetic. Dead-branch removal is observable in both the embedded
-    # compiler and subprocess output.
+def test_stan_to_mir_preserves_source_and_runtime_drops_dead_branch():
+    # stanc emits unoptimized portable MIR (optimization runs in StanLIR),
+    # so MIR preserves both branches while Model evaluates only the live one.
     code = ("parameters { real x; } model { "
             "if (1) target += normal_lpdf(x | 0, 1); "
             "else target += student_t_lpdf(x | 3, 0, 1); }")
     mir = stanli.stan_to_mir(code)
-    optimized = _portable_payload(mir)
-    assert b"normal_lpdf" in optimized, "MIR lost the live branch"
-    assert b"student_t_lpdf" not in optimized, "MIR retained the dead branch"
+    payload = _portable_payload(mir)
+    assert b"normal_lpdf" in payload, "MIR lost the live branch"
+    assert b"student_t_lpdf" in payload, "MIR unexpectedly stripped source branch"
+
+    ref = stanli.Model(stan_code="parameters { real x; } model { target += normal_lpdf(x | 0, 1); }")
+    model = stanli.Model(mir=mir)
+    q = np.array([0.5])
+    lp, g = model.log_prob_grad(q)
+    ref_lp, ref_g = ref.log_prob_grad(q)
+    assert lp == ref_lp, f"log density differs: {lp} vs {ref_lp}"
+    assert (g == ref_g).all(), f"gradient differs: {g} vs {ref_g}"
 
 
 def test_stan_to_mir_reports_syntax_errors():

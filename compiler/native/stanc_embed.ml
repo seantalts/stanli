@@ -1,5 +1,5 @@
-(* stanli embedding entry point: Stan code -> compact portable MIR (upstream O1
-   plus loop vectorization). Registered for C via Callback; built with
+(* stanli embedding entry point: Stan code -> compact portable MIR. Registered
+   for C via Callback; built with
    -output-complete-obj so the OCaml runtime rides inside one object file linked
    into libstanli. runtime/src/stanc_embed_c.cpp reads [embed_result] field by
    field, so the field order and types here are part of that contract. *)

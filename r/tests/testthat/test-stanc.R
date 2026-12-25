@@ -35,7 +35,7 @@ test_that("the bundled JavaScript compiler produces MIR", {
   expect_true(raw_contains(payload, "normal"))
 })
 
-test_that("the bundled JavaScript compiler applies O1", {
+test_that("the bundled JavaScript compiler preserves source branches in MIR", {
   skip_without_js_compiler()
 
   mir <- stanli:::mir_from_js("
@@ -45,10 +45,11 @@ test_that("the bundled JavaScript compiler applies O1", {
       else theta ~ student_t(3, 0, 1);
     }")
 
-  # O1 removes the dead branch while preserving the live source arithmetic.
+  # stanc emits unoptimized portable MIR (optimization runs in StanLIR), so
+  # both branches remain in the serialized payload.
   payload <- portable_payload(mir)
   expect_true(raw_contains(payload, "normal_lpdf"))
-  expect_false(raw_contains(payload, "student_t_lpdf"))
+  expect_true(raw_contains(payload, "student_t_lpdf"))
 })
 
 test_that("the bundled JavaScript compiler names the model file and reports warnings", {

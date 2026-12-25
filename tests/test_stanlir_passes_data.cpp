@@ -3599,10 +3599,11 @@ void test_o1_gap_loop_passes() {
           if (op.kind == OpKind::Gather && (op.law & kGatherRun))
             ++n_gather_run;
         });
-    // Loop contains F64 Binary inside it, so strip-mining guard is stricter
-    // and only skips pure Extract/Cast/I32-Binary density loops: test both.
-    expect_true("inline F64-Binary density loop still strip-mines", n_for >= 1);
-    (void)n_gather_run;
+    // Pure non-heavy, non-throwing F64 elementwise ops inside a
+    // single-TargetAdd stdlib density loop also skip 4096-lane strip-mining
+    // so linear-predictor loops (e.g. radon_*) avoid tile Gather copies.
+    expect_true("inline pure F64-Binary density loop skips strip-mining",
+                n_for == 0 && n_gather_run == 0);
 
     Prog pure_before = build(
         [&](Builder& b) {

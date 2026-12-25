@@ -178,124 +178,35 @@ let guard f =
 let split mir =
   guard (fun () -> Stanli_vectorize.expand (Stanli_tuples.scalarize mir))
 
-(* Upstream O1 with stability preserved and loop vectorization, but without
-   function inlining: the runtime inlines every call itself when it lowers
-   the model, with the data in hand.
-
-   Two O1 passes are off. Turning them off changed no byte of portable MIR
-   for any of the 2,873 corpus and test models, in the default
-   and model-only modes. optimize_soa rewrites only reverse_mode_log_prob,
-   which stanli's transform never writes. For block_fixing the evidence is
-   only that sweep. *)
-let production_settings =
-  { (Analysis_and_optimization.Optimize.level_optimizations O1) with
-    function_inlining= false
-  ; vectorize_loops= true
-  ; preserve_stability= true
-  ; partial_evaluation= false
-  ; optimize_soa= false
-  ; block_fixing= false }
-
-(* [settings = None] returns the split, unoptimized MIR. *)
-let compile_with_settings ?include_source ?stdlib_mode ?(model_only = false)
-    ~settings ~model_name code =
-  let compiled = lower_mir ?include_source ?stdlib_mode ~model_name code in
-  let result =
-    match compiled.result with
-    | Error error -> Error error
-    | Ok mir -> (
-        let split_mir = split mir in
-        let candidate =
-          if model_only then
-            Result.bind split_mir (fun m ->
-                guard (fun () -> prune_portable_procedures m))
-          else split_mir in
-        match (candidate, settings) with
-        | Error error, _ -> Error error
-        | Ok candidate, None -> Ok candidate
-        | Ok candidate, Some settings -> (
-            match
-              Common.ICE.with_exn_message (fun () ->
-                  Analysis_and_optimization.Optimize.optimization_suite
-                    ~settings candidate)
-            with
-            | Error internal -> Error (Internal_error internal)
-            | Ok optimized -> Ok optimized ) ) in
-  {result; warnings= compiled.warnings}
-
 type pass_override =
   | No_passes
   | Shipping
-  | Only of Analysis_and_optimization.Optimize.optimization_settings
-
-let pass_setters :
-    (string
-    * (   bool
-       -> Analysis_and_optimization.Optimize.optimization_settings
-       -> Analysis_and_optimization.Optimize.optimization_settings))
-    list =
-  [ ("function_inlining", fun v s -> {s with function_inlining= v})
-  ; ("constant_propagation", fun v s -> {s with constant_propagation= v})
-  ; ("copy_propagation", fun v s -> {s with copy_propagation= v})
-  ; ("dead_code_elimination", fun v s -> {s with dead_code_elimination= v})
-  ; ("vectorize_loops", fun v s -> {s with vectorize_loops= v})
-  ; ("one_step_loop_unrolling", fun v s -> {s with one_step_loop_unrolling= v})
-  ; ("expression_propagation", fun v s -> {s with expression_propagation= v})
-  ; ("partial_evaluation", fun v s -> {s with partial_evaluation= v})
-  ; ("lazy_code_motion", fun v s -> {s with lazy_code_motion= v})
-  ; ("static_loop_unrolling", fun v s -> {s with static_loop_unrolling= v})
-  ; ("list_collapsing", fun v s -> {s with list_collapsing= v})
-  ; ("optimize_ad_levels", fun v s -> {s with optimize_ad_levels= v})
-  ; ("optimize_soa", fun v s -> {s with optimize_soa= v})
-  ; ("block_fixing", fun v s -> {s with block_fixing= v})
-  ; ("preserve_stability", fun v s -> {s with preserve_stability= v}) ]
-
-let pass_names = List.map fst pass_setters
 
 let parse_pass_override = function
   | "none" -> Ok No_passes
   | "o1" -> Ok Shipping
   | spec ->
-      let start, items =
-        match String.split_on_char ',' spec with
-        | "o1" :: rest -> (production_settings, rest)
-        | items ->
-            ( { Analysis_and_optimization.Optimize.no_optimizations with
-                preserve_stability= true }
-            , items ) in
-      List.fold_left
-        (fun settings item ->
-          Result.bind settings (fun settings ->
-              let value, name =
-                if String.starts_with ~prefix:"-" item then
-                  (false, String.sub item 1 (String.length item - 1))
-                else (true, item) in
-              match (value, name) with
-              | false, "preserve_stability" ->
-                  Error "preserve_stability cannot be disabled"
-              | _ -> (
-                  match List.assoc_opt name pass_setters with
-                  | Some set -> Ok (set value settings)
-                  | None ->
-                      Error
-                        (Fmt.str
-                           "unknown pass '%s'; expected none, o1, or a \
-                            comma-separated list of (optionally negated with -): %s"
-                           item
-                           (String.concat ", " pass_names)))))
-        (Ok start) items
-      |> Result.map (fun settings -> Only settings)
+      Error
+        (Fmt.str
+           "unknown pass '%s'; stanc3 O1 passes have been retired; expected \
+            none or o1"
+           spec)
 
 let compile_mir ?include_source ?stdlib_mode ?(cache_signatures = true)
-    ?model_only ?passes ~model_name code =
-  let settings =
-    match passes with
-    | None | Some Shipping -> Some production_settings
-    | Some No_passes -> None
-    | Some (Only settings) -> Some {settings with preserve_stability= true} in
+    ?(model_only = false) ?passes ~model_name code =
+  ignore passes;
   let compile () =
-    compile_with_settings ?include_source ?stdlib_mode ?model_only ~settings
-      ~model_name code in
+    let compiled = lower_mir ?include_source ?stdlib_mode ~model_name code in
+    let result =
+      match compiled.result with
+      | Error error -> Error error
+      | Ok mir ->
+          let split_mir = split mir in
+          if model_only then
+            Result.bind split_mir (fun m ->
+                guard (fun () -> prune_portable_procedures m))
+          else split_mir in
+    {result; warnings= compiled.warnings} in
   if cache_signatures then
     Frontend.SignatureMismatch.with_stanlib_cache compile
   else compile ()
