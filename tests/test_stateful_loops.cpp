@@ -1953,6 +1953,39 @@ model {
 )";
     check_interp_and_jit_vs_ref("u1_a4_int_data_under_cf", src, ref,
                                 R"({"y": [1, 2, 3, 4]})", {-0.3, 0.5});
+
+    // Speculative rolled loop that refuses and retries unrolled after a
+    // promoted int-data array read under control flow (must not corrupt
+    // root ops across LoopSnapshot / Builder::rollback()).
+    const std::string retry_src = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real acc = 0.0;
+  for (i in 1:4) {
+    if (s > 0 && i == 2) {
+      acc += dot_product(to_vector(y), rep_vector(s, 4));
+    }
+    if (i == 3) {
+      vector[i] tmp = rep_vector(s, i);
+      acc += sum(tmp);
+    }
+  }
+  target += acc + normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string retry_ref = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real total = y[1] + y[2] + y[3] + y[4];
+  if (s > 0) target += total * s;
+  target += 3.0 * s + normal_lpdf(s | 0, 1);
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a4_int_data_speculative_retry", retry_src,
+                                retry_ref, R"({"y": [1, 2, 3, 4]})",
+                                {-0.3, 0.5});
   }
 
   // 6. B10: poisson_binomial_{lpmf,cdf,lcdf,lccdf} with runtime scalar int and

@@ -1666,8 +1666,16 @@ Binding* Lowerer::data_binding(const std::string& name) {
   OuterValue ov;
   std::vector<double> values;
   if (!opts.bind_data(name, &ov, &values)) return nullptr;
-  if (prebinding_ && ov.is_int && opts.extern_ints) return nullptr;
   Val v = val_of(ov);
+  // During prebinding with extern_ints, skip integer data arrays that have no
+  // container view or mismatched shape so extern_ints-only reads stay clean;
+  // valid container int arrays prebind at the top of the entry region before
+  // any speculative LoopSnapshot (and line 4982 still forwards integer reads
+  // to extern_ints).
+  if (prebinding_ && ov.is_int && opts.extern_ints &&
+      ((v.kind == ViewKind::Flat && v.len != 1) ||
+       (int64_t)values.size() != (v.scalar() ? 1 : v.len)))
+    return nullptr;
   if (v.kind == ViewKind::Flat && v.len != 1)
     refuse("data " + name + " has no container view");
   if ((int64_t)values.size() != (v.scalar() ? 1 : v.len))
@@ -1680,23 +1688,11 @@ Binding* Lowerer::data_binding(const std::string& name) {
     v.known = true;
     v.kv = values;
   } else {
-    const RegionId root = m_.functions[fn_].body;
-    const RegionId here = b_.current_region();
+    if (b_.current_region() != m_.functions[fn_].body)
+      refuse("data " + name + " first read under control flow");
     const int64_t at = (int64_t)m_.data_pool.size();
     m_.data_pool.insert(m_.data_pool.end(), values.begin(), values.end());
-    if (here != root) {
-      if (!v.is_int || !opts.extern_ints)
-        refuse("data " + name + " first read under control flow");
-      b_.set_region(root);
-      v.v = b_.data(Type::vec((int32_t)v.len), at);
-      auto& rops = m_.region(root).ops;
-      const OpId dop = rops.back();
-      rops.pop_back();
-      rops.insert(rops.begin(), dop);
-      b_.set_region(here);
-    } else {
-      v.v = b_.data(Type::vec((int32_t)v.len), at);
-    }
+    v.v = b_.data(Type::vec((int32_t)v.len), at);
     data_names_[v.v.v] = name;
     data_at_[v.v.v] = at;
   }
