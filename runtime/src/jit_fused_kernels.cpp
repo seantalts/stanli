@@ -908,11 +908,16 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   for (int r = 0; r < n_redux_vecs; ++r) sum_params.push_back(mj::Type::F64V);
   // Hold one F64V accumulator per column (4 lanes on AVX2, 2 lanes on NEON)
   // so Pair2 runs a single vector load + FMA per column inside sum_body.
-  // On AVX2, lanes (l0+l2, l1+l3) are folded at sum_store; if any folded sum
-  // is non-finite (e.g. cancelling +-DBL_MAX lanes) or cancels by more than 4
-  // bits against |l0|+|l2| (or |l1|+|l3|), a cold path recomputes the column
-  // sums in sequential Pair2 order from finalized d[0..m) and untouched cols_p.
+  // On AVX2, also maintain ONE shared F64V sum of |x| across all columns
+  // (since |d[i]| <= 1, sum_i |x_{c,i}*d_i| <= sum_{c,i} |x_{c,i}|). At
+  // sum_store, check both finiteness and the sound Higham worst-case error
+  // bound: 4*m*u * (sum|x| + sum|init|) <= 1e-9 * (1 + |s|), u = 2^-53. If
+  // any column fails (overflow, NaN, or within-/cross-lane cancellation), a
+  // cold path recomputes all columns in sequential Pair2 order from finalized
+  // d[0..m) and the untouched cols_p.
+  if (lanes == 4 && n_cols > 0) sum_params.push_back(mj::Type::F64V);  // abs_x
   for (int c = 0; c < n_cols; ++c) sum_params.push_back(mj::Type::F64V);
+  const int col_base = (lanes == 4) ? (n_cols > 0 ? 4 : 3) : 5;
 
   const mj::Block sum_hdr = b.block(sum_params);
   const mj::Block sum_body = b.block();
@@ -929,6 +934,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     init_args.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
     if (n_cols > 0) {
       const mj::Value z0 = b.splat(b.cf64(0.0));
+      init_args.push_back(z0);  // shared |x| sum
       for (int c = 0; c < n_cols; ++c) {
         mj::Value acc =
             b.insert(z0, b.load(mj::Type::F64, cols_p, c * 16, tag_sum), 0);
@@ -969,10 +975,16 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     b.store(dv, b.add(d, soff), 0, tag_d);
     s_next[1] = b.add(s_cur[1], lv);
     s_next[2] = b.add(s_cur[2], dv);
-    for (int c = 0; c < n_cols; ++c) {
-      const mj::Value xv =
-          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tag_x);
-      s_next[3 + c] = emit_madd(b, use_fma, xv, dv, s_cur[3 + c]);
+    if (n_cols > 0) {
+      mj::Value x_abs = s_cur[3];
+      for (int c = 0; c < n_cols; ++c) {
+        const mj::Value xv =
+            b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tag_x);
+        s_next[col_base + c] =
+            emit_madd(b, use_fma, xv, dv, s_cur[col_base + c]);
+        x_abs = b.add(x_abs, b.abs(xv));
+      }
+      s_next[3] = x_abs;
     }
   } else {
     mj::Value l0, d0, l1, d1;
@@ -1031,18 +1043,24 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       b.store(ls, b.add(lp, spoff), disp, tag_lp);
       b.store(ds_pair[j], b.add(d, spoff), disp, tag_d);
     }
-    for (int c = 0; c < n_cols; ++c) {
-      const mj::Value xp = b.add(x_ptr[c], spoff);
-      mj::Value acc = sp_cur[3 + c];
-      const mj::Value a0 =
-          emit_madd(b, use_fma, b.load(mj::Type::F64, xp, 0, tag_x), ds_pair[0],
-                    b.extract(acc, 0));
-      const mj::Value a1 =
-          emit_madd(b, use_fma, b.load(mj::Type::F64, xp, 8, tag_x), ds_pair[1],
-                    b.extract(acc, 1));
-      acc = b.insert(acc, a0, 0);
-      acc = b.insert(acc, a1, 1);
-      sp_next[3 + c] = acc;
+    if (n_cols > 0) {
+      mj::Value x_abs = sp_cur[3];
+      for (int c = 0; c < n_cols; ++c) {
+        const mj::Value xp = b.add(x_ptr[c], spoff);
+        const mj::Value x0 = b.load(mj::Type::F64, xp, 0, tag_x);
+        const mj::Value x1 = b.load(mj::Type::F64, xp, 8, tag_x);
+        mj::Value acc = sp_cur[col_base + c];
+        const mj::Value a0 =
+            emit_madd(b, use_fma, x0, ds_pair[0], b.extract(acc, 0));
+        const mj::Value a1 =
+            emit_madd(b, use_fma, x1, ds_pair[1], b.extract(acc, 1));
+        acc = b.insert(acc, a0, 0);
+        acc = b.insert(acc, a1, 1);
+        sp_next[col_base + c] = acc;
+        x_abs = b.insert(x_abs, b.add(b.extract(x_abs, 0), b.abs(x0)), 0);
+        x_abs = b.insert(x_abs, b.add(b.extract(x_abs, 1), b.abs(x1)), 1);
+      }
+      sp_next[3] = x_abs;
     }
   } else {
     mj::Value lv, dv;
@@ -1070,21 +1088,31 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const mj::Block sum_recompute = b.block();
       b.set_cold(sum_recompute);
       const mj::Value fmax = b.cf64(1.7976931348623157e+308);
-      const mj::Value cancel_frac = b.cf64(0.0625);
-      mj::Value all_ok = b.ci32(1);
+      const mj::Value four_u = b.cf64(0x1.0p-51);
+      const mj::Value tol_rel = b.cf64(1e-9);
+      const mj::Value one = b.cf64(1.0);
+      mj::Value s_abs = b.hadd(b.param(sum_store, 3));
+      for (int c = 0; c < n_cols; ++c) {
+        s_abs =
+            b.add(s_abs, b.abs(b.load(mj::Type::F64, cols_p, c * 16, tag_sum)));
+        s_abs = b.add(
+            s_abs, b.abs(b.load(mj::Type::F64, cols_p, c * 16 + 8, tag_sum)));
+      }
+      const mj::Value err_bound = b.mul(b.mul(b.i64_to_f64(m), four_u), s_abs);
+      mj::Value all_ok = b.cmp(mj::Cond::Le, b.abs(s_abs), fmax);
+      all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, b.abs(err_bound), fmax));
       auto fold_checked = [&](mj::Value a, mj::Value c) {
         const mj::Value s = b.add(a, c);
         const mj::Value as = b.abs(s);
-        const mj::Value mag = b.add(b.abs(a), b.abs(c));
         all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, as, fmax));
-        all_ok =
-            b.band(all_ok, b.cmp(mj::Cond::Ge, as, b.mul(mag, cancel_frac)));
+        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, err_bound,
+                                      b.mul(tol_rel, b.add(one, as))));
         return s;
       };
       mj::Value evens[8];
       mj::Value odds[8];
       for (int c = 0; c < n_cols; ++c) {
-        const mj::Value acc = b.param(sum_store, 3 + c);
+        const mj::Value acc = b.param(sum_store, col_base + c);
         evens[c] = fold_checked(b.extract(acc, 0), b.extract(acc, 2));
         odds[c] = fold_checked(b.extract(acc, 1), b.extract(acc, 3));
       }

@@ -345,6 +345,33 @@ void test_bernoulli_logit_block() {
       expect_true("bern pair2 cancel partial did_sums==1", did_sums == 1);
       expect_eq("bern pair2 cancel partial a0", cols_p[0], 0x1.0p49 + 1.0);
       expect_eq("bern pair2 cancel partial a1", cols_p[1], 0.0);
+      // Within-lane cancellation bypassing cross-lane ratio check (R2 P1):
+      // [B, 0, B, 0, -B, 0, 2, 0, 6, 0, -B, 0] => exact 4.0 (not 3.0).
+      std::vector<double> x_inlane = {kBig, 0.0, kBig, 0.0, -kBig, 0.0,
+                                      2.0,  0.0, 6.0,  0.0, -kBig, 0.0};
+      const double* xi[1] = {x_inlane.data()};
+      double cols_in[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel inlane ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt12.data(), sg12.data(), lp12.data(), d12.data(), 12, xi,
+                      1, 1, lps, ds, cols_in, &did_sums));
+      expect_true("bern pair2 cancel inlane did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel inlane a0", cols_in[0], 4.0);
+      expect_eq("bern pair2 cancel inlane a1", cols_in[1], 0.0);
+
+      // Nonzero initial accumulator with cancellation.
+      std::vector<double> x_init = {kBig, 0.0, 0.0, 0.0, 2.0, 0.0, 2.0, 0.0};
+      const double* xinit[1] = {x_init.data()};
+      double cols_init[2] = {-0.5 * kBig, 0.0};
+      did_sums = -1;
+      expect_true("bern pair2 cancel init ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xinit,
+                      1, 1, lps, ds, cols_init, &did_sums));
+      expect_true("bern pair2 cancel init did_sums==1", did_sums == 1);
+      expect_eq("bern pair2 cancel init a0", cols_init[0], 2.0);
+      expect_eq("bern pair2 cancel init a1", cols_init[1], 0.0);
     }
     expect_true("bern n_cols==9 rejected",
                 !stanli::jit_fused::bernoulli_logit_block(
