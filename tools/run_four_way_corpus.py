@@ -9,6 +9,7 @@ unopt-stanlir_interp) are compared on every model and mutation.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import math
 import os
 from pathlib import Path
 import shutil
@@ -19,37 +20,37 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import corpus_inventory as ci
+import numerical_gates as ng
 
 REPO = Path(__file__).resolve().parents[1]
 
-# Documented unopt-vs-opt relative tolerances for the four ill_conditioned GP
-# Cholesky models in tools/numerical_gates.py plus kronecker_gp (near-degenerate
-# eigenvectors in tests/ulp_ledger.json), where 1-ULP rounding order changes
-# between unoptimized and optimized IR are amplified by condition numbers
-# ~1e10..1e17. JIT-vs-stanlir_interp parity remains strictly bitwise on every
-# model.
-OPT_REL_TOL_OVERRIDES = {
-    "brms_gp": (
-        "1e-4",
-        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 1.1e-12; tools/numerical_gates.py)",
-    ),
-    "brms_gp_by_gr": (
-        "1e-4",
-        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 1.8e-12; tools/numerical_gates.py)",
-    ),
-    "brms_gp_expquad": (
-        "1e-4",
-        "ill_conditioned GP Cholesky (1e-12 jitter, pivot 3.7e-12; tools/numerical_gates.py)",
-    ),
-    "examplemodels_gp_fit_multi_output": (
-        "1e-4",
-        "ill_conditioned exp-quad GP (1e-9 jitter, cond 5.6e10; tools/numerical_gates.py)",
-    ),
-    "kronecker_gp": (
-        "1e-2",
-        "eigenvectors_sym with eigenvalue gaps down to 6.5e-17 (tests/ulp_ledger.json)",
-    ),
-}
+# Scale factor applied to numerical_gates.ILL_CONDITIONED_GATE for unopt-vs-opt
+# checks at random interior points in [-0.5, 0.5], where ill-conditioned GP
+# Cholesky pivots amplify rounding-order diffs beyond the 3 fixed evaluation
+# points. JIT-vs-stanlir_interp parity remains strictly bitwise on every model.
+ILL_CONDITIONED_OPT_TOL_FACTOR = 100.0
+
+
+def opt_rel_tol_for(name):
+    """Derive optional unopt-vs-opt relative tolerance from numerical_gates.
+
+    Returns None when the model should use the fuzzer's default (1e-8).
+    """
+    exc = ng.EXCEPTIONS.get(name)
+    if exc is None:
+        return None
+    tol = None
+    if exc.ill_conditioned is not None:
+        tol = ILL_CONDITIONED_OPT_TOL_FACTOR * ng.ILL_CONDITIONED_GATE
+    if exc.mismatch is not None and exc.mismatch.floor > 0.0:
+        tol = exc.mismatch.floor if tol is None else max(tol, exc.mismatch.floor)
+    if tol is None:
+        return None
+    if not (math.isfinite(tol) and 0.0 < tol < 1.0):
+        raise ValueError(
+            f"derived opt_rel_tol for {name} out of range (0, 1): {tol!r}"
+        )
+    return tol
 
 
 def emit_one_mir(stanli_check, name, stan_path, out_dir, passes):
@@ -66,7 +67,7 @@ def emit_one_mir(stanli_check, name, stan_path, out_dir, passes):
     return name, mir_path, None
 
 
-def main(argv=None):
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--stanli-check", required=True, help="Path to stanli_check")
     ap.add_argument("--fuzzer", required=True, help="Path to test_stanlir_fuzzer")
@@ -90,8 +91,114 @@ def main(argv=None):
                     help="Preserve temporary manifest/MIR directory for inspection")
     ap.add_argument("--manifest-out", default="",
                     help="Optional path to write the generated TSV manifest")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def select_corpus_cases(pdb, collection):
+    if pdb:
+        pdb_path = Path(pdb)
+        if not pdb_path.exists():
+            sys.exit(f"missing posteriordb path: {pdb_path}")
+        return ci.corpus_cases(
+            pdb_path, collection=collection, include_language=True)
+    if collection == "posteriordb":
+        sys.exit("--collection posteriordb requires --pdb")
+    local = ci.local_cases(include_language=True)
+    if collection == "all":
+        return local
+    wanted = ci.GROUPS.get(collection, {collection})
+    return {
+        name: case for name, case in local.items()
+        if case.collection in wanted
+    }
+
+
+def materialize_and_emit_cases(cases, stanli_check, data_dir, mir_dir, passes, jobs):
+    data_dir.mkdir(parents=True, exist_ok=True)
+    mir_dir.mkdir(parents=True, exist_ok=True)
+    compile_jobs = []
+    data_map = {}
+    emit_failures = []
+    seen = set()
+    for name, case in sorted(cases.items()):
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            data_path = ci.materialize_data(case, data_dir)
+            if not data_path.is_file():
+                emit_failures.append((name, f"missing dataset: {data_path}"))
+                continue
+            data_map[name] = str(data_path.resolve())
+        except Exception as exc:
+            emit_failures.append((name, f"data materialize failed: {exc}"))
+            continue
+        compile_jobs.append((name, case.source))
+
+    emitted = {}
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futs = [
+            pool.submit(emit_one_mir, stanli_check, name, src, mir_dir, passes)
+            for name, src in compile_jobs
+        ]
+        for fut in as_completed(futs):
+            name, mir_path, err = fut.result()
+            if err is not None:
+                emit_failures.append((name, err))
+            else:
+                emitted[name] = mir_path
+
+    entries = [
+        (name, str(emitted[name].resolve()), data_map[name])
+        for name in sorted(emitted)
+    ]
+    return entries, seen, emit_failures
+
+
+def collect_fixture_entries(fixtures_dir, seen):
+    entries = []
+    fx_dir = Path(fixtures_dir).resolve()
+    for mir_path in sorted(fx_dir.glob("*.mir")):
+        name = mir_path.stem
+        if name in seen:
+            continue
+        seen.add(name)
+        dp = mir_path.with_suffix(".json")
+        entries.append((name, str(mir_path), str(dp) if dp.is_file() else ""))
+    return entries
+
+
+def write_manifest(entries, manifest_path):
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with manifest_path.open("w", encoding="utf-8") as fh:
+        for name, mir_p, data_p in entries:
+            tol = opt_rel_tol_for(name)
+            if tol is not None:
+                fh.write(f"{name}\t{mir_p}\t{data_p}\t{tol:.17g}\n")
+            else:
+                fh.write(f"{name}\t{mir_p}\t{data_p}\n")
+
+
+def run_fuzzer_on_manifest(fuzzer, manifest_path, mutations, seed, corpus_limit,
+                           jit_only):
+    env = os.environ.copy()
+    env.setdefault("STANLI_VERIFY_IR", "1")
+    env.setdefault("STANLI_CPP_JIT_VERIFY", "1")
+    cmd = [
+        str(fuzzer),
+        "--corpus-manifest", str(manifest_path),
+        "--mutations", str(mutations),
+        "--seed", str(seed),
+    ]
+    if corpus_limit > 0:
+        cmd.extend(["--corpus-limit", str(corpus_limit)])
+    if jit_only:
+        cmd.append("--jit-only")
+    return subprocess.call(cmd, env=env)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     t0 = time.monotonic()
     stanli_check = Path(args.stanli_check).resolve()
     fuzzer = Path(args.fuzzer).resolve()
@@ -101,126 +208,43 @@ def main(argv=None):
         sys.exit(f"missing test_stanlir_fuzzer: {fuzzer}")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="stanli-4way-"))
-    mir_dir = tmp_dir / "mir"
-    data_dir = tmp_dir / "data"
-    mir_dir.mkdir(parents=True, exist_ok=True)
-    data_dir.mkdir(parents=True, exist_ok=True)
-
     try:
-        entries = []
-        seen = set()
-
-        cases = {}
-        if args.pdb:
-            pdb_path = Path(args.pdb)
-            if not pdb_path.exists():
-                sys.exit(f"missing posteriordb path: {pdb_path}")
-            cases = ci.corpus_cases(
-                pdb_path, collection=args.collection, include_language=True)
-        else:
-            if args.collection == "posteriordb":
-                sys.exit("--collection posteriordb requires --pdb")
-            local = ci.local_cases(include_language=True)
-            if args.collection == "all":
-                cases = local
-            else:
-                wanted = ci.GROUPS.get(args.collection, {args.collection})
-                cases = {
-                    name: case for name, case in local.items()
-                    if case.collection in wanted
-                }
-
-        compile_jobs = []
-        data_map = {}
-        emit_failures = []
-        for name, case in sorted(cases.items()):
-            if name in seen:
-                continue
-            seen.add(name)
-            try:
-                data_path = ci.materialize_data(case, data_dir)
-                if not data_path.is_file():
-                    emit_failures.append((name, f"missing dataset: {data_path}"))
-                    continue
-                data_map[name] = str(data_path.resolve())
-            except Exception as exc:
-                emit_failures.append((name, f"data materialize failed: {exc}"))
-                continue
-            compile_jobs.append((name, case.source))
-
-        emitted = {}
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = [
-                pool.submit(emit_one_mir, stanli_check, name, src, mir_dir, args.passes)
-                for name, src in compile_jobs
-            ]
-            for fut in as_completed(futs):
-                name, mir_path, err = fut.result()
-                if err is not None:
-                    emit_failures.append((name, err))
-                else:
-                    emitted[name] = mir_path
-
-        for name in sorted(emitted):
-            entries.append((name, str(emitted[name].resolve()), data_map[name]))
-
-        fixture_count = 0
-        if args.include_fixtures:
-            fx_dir = Path(args.fixtures_dir).resolve()
-            for mir_path in sorted(fx_dir.glob("*.mir")):
-                name = mir_path.stem
-                if name in seen:
-                    continue
-                seen.add(name)
-                dp = mir_path.with_suffix(".json")
-                entries.append((name, str(mir_path), str(dp) if dp.is_file() else ""))
-                fixture_count += 1
-
-        if emit_failures:
-            for name, msg in sorted(emit_failures):
-                print(f"EMIT_FAIL [model={name}] {msg}", flush=True)
-
-        manifest_path = Path(args.manifest_out).resolve() if args.manifest_out else (tmp_dir / "manifest.tsv")
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        with manifest_path.open("w", encoding="utf-8") as fh:
-            for name, mir_p, data_p in entries:
-                tol_entry = OPT_REL_TOL_OVERRIDES.get(name)
-                if tol_entry is not None:
-                    fh.write(f"{name}\t{mir_p}\t{data_p}\t{tol_entry[0]}\n")
-                else:
-                    fh.write(f"{name}\t{mir_p}\t{data_p}\n")
-
+        cases = select_corpus_cases(args.pdb, args.collection)
+        corpus_entries, seen, emit_failures = materialize_and_emit_cases(
+            cases, stanli_check, tmp_dir / "data", tmp_dir / "mir",
+            args.passes, args.jobs,
+        )
+        fixture_entries = (
+            collect_fixture_entries(args.fixtures_dir, seen)
+            if args.include_fixtures else []
+        )
+        entries = corpus_entries + fixture_entries
+        for name, msg in sorted(emit_failures):
+            print(f"EMIT_FAIL [model={name}] {msg}", flush=True)
+        manifest_path = (
+            Path(args.manifest_out).resolve()
+            if args.manifest_out else (tmp_dir / "manifest.tsv")
+        )
+        write_manifest(entries, manifest_path)
         prep_s = time.monotonic() - t0
         print(
             f"run_four_way_corpus: manifest={len(entries)} "
-            f"(corpus={len(emitted)} fixtures={fixture_count} "
+            f"(corpus={len(corpus_entries)} fixtures={len(fixture_entries)} "
             f"emit_failures={len(emit_failures)}) prep={prep_s:.2f}s",
             flush=True,
         )
         if not entries:
             print("FAIL: empty corpus manifest", file=sys.stderr)
             return 1
-
-        env = os.environ.copy()
-        env.setdefault("STANLI_VERIFY_IR", "1")
-        env.setdefault("STANLI_CPP_JIT_VERIFY", "1")
-        cmd = [
-            str(fuzzer),
-            "--corpus-manifest", str(manifest_path),
-            "--mutations", str(args.mutations),
-            "--seed", str(args.seed),
-        ]
-        if args.corpus_limit > 0:
-            cmd.extend(["--corpus-limit", str(args.corpus_limit)])
-        if args.jit_only:
-            cmd.append("--jit-only")
-        rc = subprocess.call(cmd, env=env)
+        rc = run_fuzzer_on_manifest(
+            fuzzer, manifest_path, args.mutations, args.seed,
+            args.corpus_limit, args.jit_only,
+        )
         if emit_failures and rc == 0:
             rc = 1
-        total_s = time.monotonic() - t0
         print(
             f"run_four_way_corpus: rc={rc} emit_failures={len(emit_failures)} "
-            f"total_elapsed={total_s:.2f}s",
+            f"total_elapsed={time.monotonic() - t0:.2f}s",
             flush=True,
         )
         return rc
