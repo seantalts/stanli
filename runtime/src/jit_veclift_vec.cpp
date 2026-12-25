@@ -990,8 +990,9 @@ struct VecGen {
     return true;
   }
 
-  // h_adj_bin_of<Pow> inline (pow_rule per element, in order): with m =
-  // t y, a += m b / a and b += m log(a), each into its active cell, or
+  // h_adj_bin_of<Pow> inline (pow_rule per element, in descending order when a
+  // scalar side is active so scalar adjoints match a loop's reverse order):
+  // with m = t y, a += m b / a and b += m log(a), each into its active cell, or
   // into 0.0 when overwriting. An element with a zero base, or whose rule
   // takes pow_rule's subnormal branch, calls h_pow_pb1 in a cold block.
   // The cells of a and b must not overlap, and an overwritten cell must
@@ -1021,48 +1022,52 @@ struct VecGen {
     const PureUnary log_fn = &std_log_pure;
     const Value dbl_min = e.cf(std::numeric_limits<double>::min());
     const Value zero = e.cf(0.0);
-    loop(n, [&](Value k) {
-      const Value a = elem(va, ra, k, Type::F64),
-                  bx = elem(vb, rb, k, Type::F64);
-      const Value yk = b().load_idx(Type::F64, ya, k, 3, vt(y));
-      const Value t = b().load_idx(Type::F64, sv, k, 3, vt(s));
-      const Value m = b().mul(t, yk);
-      // pow_rule's other branches: a == 0, or (|y| or a nonzero t's |m|
-      // below DBL_MIN) with 0 < a < 1 and a finite b.
-      const Value tiny =
-          b().bor(b().cmp(Cond::Lt, b().abs(yk), dbl_min),
-                  b().band(b().cmp(Cond::Ne, t, zero),
-                           b().cmp(Cond::Lt, b().abs(m), dbl_min)));
-      const Value sub =
-          b().band(b().band(tiny, b().cmp(Cond::Gt, a, zero)),
-                   b().band(b().cmp(Cond::Lt, a, e.cf(1.0)),
-                            b().cmp(Cond::Lt, b().abs(bx), e.cf(kInf))));
-      const Value cold_c = b().bor(b().cmp(Cond::Eq, a, zero), sub);
-      const mj::Block hot = e.block(), cold = e.block({}, true),
-                      next = e.block();
-      b().br_cond(cold_c, cold, {}, hot, {});
-      b().set_block(hot);
-      const auto into = [&](Value base, int st, mj::MemTag tag, Value x) {
-        const Value p = st ? at(base, k) : base;
-        b().store(b().add(ow ? zero : b().load(Type::F64, p, 0, tag), x), p, 0,
-                  tag);
-      };
-      if (act_a) into(ca, sa, ta, b().div(b().mul(m, bx), a));
-      if (act_b)
-        into(cb, sb, tb,
-             b().mul(
-                 m, e.call_pure((const void*)log_fn, mj::sig_of(log_fn), {a})));
-      b().br(next);
-      b().set_block(cold);
-      const auto cell = [&](Value base, int st) {
-        return !base.valid() ? ci(0) : st ? at(base, k) : base;
-      };
-      b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
-               {cell(ca, sa), cell(cb, sb), a, bx, yk, t,
-                e.ci32((int32_t)op.law), e.ci32(ow ? 1 : 0)});
-      b().br(next);
-      b().set_block(next);
-    });
+    const bool desc = (act_a && !sa) || (act_b && !sb);
+    loop(
+        n,
+        [&](Value k) {
+          const Value a = elem(va, ra, k, Type::F64),
+                      bx = elem(vb, rb, k, Type::F64);
+          const Value yk = b().load_idx(Type::F64, ya, k, 3, vt(y));
+          const Value t = b().load_idx(Type::F64, sv, k, 3, vt(s));
+          const Value m = b().mul(t, yk);
+          // pow_rule's other branches: a == 0, or (|y| or a nonzero t's |m|
+          // below DBL_MIN) with 0 < a < 1 and a finite b.
+          const Value tiny =
+              b().bor(b().cmp(Cond::Lt, b().abs(yk), dbl_min),
+                      b().band(b().cmp(Cond::Ne, t, zero),
+                               b().cmp(Cond::Lt, b().abs(m), dbl_min)));
+          const Value sub =
+              b().band(b().band(tiny, b().cmp(Cond::Gt, a, zero)),
+                       b().band(b().cmp(Cond::Lt, a, e.cf(1.0)),
+                                b().cmp(Cond::Lt, b().abs(bx), e.cf(kInf))));
+          const Value cold_c = b().bor(b().cmp(Cond::Eq, a, zero), sub);
+          const mj::Block hot = e.block(), cold = e.block({}, true),
+                          next = e.block();
+          b().br_cond(cold_c, cold, {}, hot, {});
+          b().set_block(hot);
+          const auto into = [&](Value base, int st, mj::MemTag tag, Value x) {
+            const Value p = st ? at(base, k) : base;
+            b().store(b().add(ow ? zero : b().load(Type::F64, p, 0, tag), x), p,
+                      0, tag);
+          };
+          if (act_a) into(ca, sa, ta, b().div(b().mul(m, bx), a));
+          if (act_b)
+            into(cb, sb, tb,
+                 b().mul(m, e.call_pure((const void*)log_fn, mj::sig_of(log_fn),
+                                        {a})));
+          b().br(next);
+          b().set_block(cold);
+          const auto cell = [&](Value base, int st) {
+            return !base.valid() ? ci(0) : st ? at(base, k) : base;
+          };
+          b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+                   {cell(ca, sa), cell(cb, sb), a, bx, yk, t,
+                    e.ci32((int32_t)op.law), e.ci32(ow ? 1 : 0)});
+          b().br(next);
+          b().set_block(next);
+        },
+        desc);
     wrote_adj();
     return true;
   }

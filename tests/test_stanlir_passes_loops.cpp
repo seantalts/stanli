@@ -4037,6 +4037,51 @@ void test_vectorize_pow_unspread() {
     check_parity("pow scalar^vec native", before, after, {{1.5}, {2.7}}, 1e-12,
                  true);
   }
+  // 3) pow(scalar, vec) with cancelling extreme exponents preserves descending
+  // accumulation order (finite 1e308, not inf) in both interp and native JIT.
+  {
+    std::vector<double> extreme(N, 0.0);
+    extreme[0] = 1e308;
+    extreme[1] = 1e308;
+    extreme[2] = -1e308;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId base = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId y =
+                    b.binary(BinaryOp::Pow, base, b.extract(x, {i}));
+                return std::vector<ValueId>{b.insert(slot[0], {i}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        extreme);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("pow scalar^vec extreme: loop vectorized", st.loops_vectorized,
+                 1);
+    expect_count("pow scalar^vec extreme: zero Gather",
+                 count(after, OpKind::Gather), 0);
+    for (bool native : {false, true}) {
+      auto c = compile(after, native);
+      const Outcome r = evaluate(*c, {1.0});
+      const std::string tag = native ? "pow scalar^vec extreme native"
+                                     : "pow scalar^vec extreme interp";
+      expect_true(tag + " ok", !r.threw);
+      expect_true(tag + " lp", r.lp == (double)N);
+      expect_true(tag + " grad finite 1e308",
+                  r.grad.size() == 1 && r.grad[0] == 1e308);
+    }
+    check_parity("pow scalar^vec extreme interp", before, after, {{1.0}}, 0.0);
+    check_parity("pow scalar^vec extreme native", before, after, {{1.0}}, 0.0,
+                 true);
+  }
 }
 
 }  // namespace

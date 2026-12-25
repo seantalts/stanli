@@ -1567,8 +1567,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             // lanes keeps any loop-invariant scalar operand unspread as a
             // canonical Binary op; pass_lower_elementwise_kernels later lowers
             // Add/Sub/Mul to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints
-            // and Pow stays inline with its scalar operand without a Gather
-            // broadcast and reverse reduction.
+            // and Pow stays inline with its scalar operand (accumulating active
+            // scalar adjoints in descending order) without a Gather broadcast
+            // and reverse reduction.
             if (op.kind == OpKind::Binary && kernels &&
                 tile_len > kPairwiseBlock && f64(m, out0)) {
               const BinaryOp bo = (BinaryOp)op.sub;
