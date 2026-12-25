@@ -498,6 +498,32 @@ inline constexpr double kLgammaW[7] = {
     -5.95187557450339963135e-04, 8.36339918996282139126e-04,
     -1.63092934096575273989e-03};
 
+// IEEE-754 double normal range and pow fast-path bounds.
+inline constexpr double kMinNorm = 0x1.0p-1022;
+inline constexpr double kMaxNorm = 0x1.fffffffffffffp+1023;
+inline constexpr double kPowOneDelta = 0x1.0p-7;
+inline constexpr double kPowMaxAbsLog = 700.0;
+
+// Digamma (psi) rational constants.
+inline constexpr double kDigammaPi = 3.1415926535897932384626433832795;
+inline constexpr double kDigammaRootHi = 0x1.762d86356be3fp+0;
+inline constexpr double kDigammaRootLo = 0x1.b86a722197829p-54;
+inline constexpr double kDigammaSmallC0Hi = 0x1.ef72bc8ee38acp-1;
+inline constexpr double kDigammaSmallC0Lo = -0x1.3879eb97bf58dp-55;
+inline constexpr double kDigammaSmallN[6] = {
+    -0x1.c563b54aa1a35p-2, -0x1.d0eb8aa2829bfp-2,  -0x1.40664d4f9cf48p-3,
+    -0x1.56d72d91a8516p-6, -0x1.ca1a182330137p-11, -0x1.f8fc6b23a1fb2p-23};
+inline constexpr double kDigammaSmallD[5] = {
+    0x1.9bf8caddbbf75p+0, 0x1.d86022aecc276p-1, 0x1.de59eec9704d4p-3,
+    0x1.a2aebc3a46dddp-6, 0x1.e4c15516af2f9p-11};
+inline constexpr double kDigammaBigN[7] = {
+    0x1.5555555555555p-4, 0x1.a5f30a5e162fcp+0, 0x1.4e5b279711ee1p+3,
+    0x1.9ea933536435bp+4, 0x1.8822007acf3a3p+4, 0x1.c7d5159cfd883p+2,
+    0x1.27b16d53117fap-2};
+inline constexpr double kDigammaBigD[6] = {
+    0x1.3e0fe1602a3b7p+4, 0x1.fd4b912c058bfp+6, 0x1.42d4db47ed9b8p+8,
+    0x1.413906c26ae8ep+8, 0x1.ac1ebd618fa9ep+6, 0x1.de288aee4a22bp+2};
+
 }  // namespace math_tables
 }  // namespace veclift
 

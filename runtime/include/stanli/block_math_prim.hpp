@@ -406,6 +406,9 @@ struct CoreScalarOps {
   using M = bool;
   static constexpr bool kUseFma = kBlockMathUseFma;
   static constexpr bool kScalarShortCircuit = true;
+  STANLI_BLOCK_ALWAYS_INLINE static constexpr bool has_fma() noexcept {
+    return kUseFma;
+  }
 
   STANLI_BLOCK_ALWAYS_INLINE static uint32_t high_word(double x) noexcept {
     return static_cast<uint32_t>(double_bits(x) >> 32);
@@ -466,6 +469,9 @@ struct CoreScalarOps {
   }
   STANLI_BLOCK_ALWAYS_INLINE static bool band_m(bool a, bool b) noexcept {
     return a & b;
+  }
+  STANLI_BLOCK_ALWAYS_INLINE static bool bor_m(bool a, bool b) noexcept {
+    return a | b;
   }
   STANLI_BLOCK_ALWAYS_INLINE static bool lnot(bool m) noexcept { return !m; }
   STANLI_BLOCK_ALWAYS_INLINE static bool cmp_lt(double a, double b) noexcept {
@@ -733,6 +739,9 @@ struct ScalarOpsBase : CoreScalarOps {
 };
 struct DekkerScalarOps : ScalarOpsBase {
   static constexpr bool kUseFma = false;
+  STANLI_BLOCK_ALWAYS_INLINE static constexpr bool has_fma() noexcept {
+    return false;
+  }
 };
 }  // namespace formulas
 

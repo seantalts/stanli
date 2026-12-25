@@ -109,6 +109,7 @@ struct MathEmitter {
 
     Value f(double v) const { return me.fconst(v); }
     Value i(int64_t v) const { return me.iconst(v); }
+    bool has_fma() const noexcept { return me.use_fma; }
     Value add(Value a, Value c) const { return me.b.add(a, c); }
     Value sub(Value a, Value c) const { return me.b.sub(a, c); }
     Value mul(Value a, Value c) const { return me.b.mul(a, c); }
@@ -126,6 +127,7 @@ struct MathEmitter {
     Value shl(Value a, int s) const { return me.b.shl(a, me.b.ci64(s)); }
     Value lshr(Value a, int s) const { return me.b.lshr(a, me.b.ci64(s)); }
     Value band_m(Value a, Value c) const { return me.b.band(a, c); }
+    Value bor_m(Value a, Value c) const { return me.b.bor(a, c); }
     Value lnot(Value m) const {
       return me.is_vec ? me.b.bxor(m, me.b.bitcast(me.iconst(-1), Type::MV))
                        : me.b.bxor(m, me.b.ci32(1));
@@ -141,7 +143,15 @@ struct MathEmitter {
     }
     Value f_to_i(Value v) const { return me.f_to_i(v); }
     Value i_to_f(Value v) const { return me.i_to_f(v); }
-    Value i64_to_f64(Value v) const { return me.b.i64_to_f64(v); }
+    Value i64_to_f64(Value v) const {
+      if (!me.is_vec) return me.b.i64_to_f64(v);
+      Value out = me.fconst(0.0);
+      for (int l = 0; l < me.lanes; ++l) {
+        const Value lane = me.b.i64_to_f64(me.b.extract(v, l));
+        out = (l == 0) ? me.b.splat(lane) : me.b.insert(out, lane, l);
+      }
+      return out;
+    }
 
     void exp_tab_lookup(Value idx, Value& tail, Value& sbits) const {
       const Value off = me.b.shl(idx, me.b.ci64(4));
@@ -174,10 +184,32 @@ struct MathEmitter {
                         Value& log_lo) const {
       const Value off =
           me.b.shl(me.b.add(idx, me.b.shl(idx, me.b.ci64(1))), me.b.ci64(3));
-      const Value entry = me.b.add(me.ptr(mt::kLogTab), off);
-      inv_c = me.b.load(Type::F64, entry, 0, tab_tag);
-      log_hi = me.b.load(Type::F64, entry, 8, tab_tag);
-      log_lo = me.b.load(Type::F64, entry, 16, tab_tag);
+      const Value tptr = me.ptr(mt::kLogTab);
+      if (!me.is_vec) {
+        const Value entry = me.b.add(tptr, off);
+        inv_c = me.b.load(Type::F64, entry, 0, tab_tag);
+        log_hi = me.b.load(Type::F64, entry, 8, tab_tag);
+        log_lo = me.b.load(Type::F64, entry, 16, tab_tag);
+      } else {
+        inv_c = me.fconst(0.0);
+        log_hi = me.fconst(0.0);
+        log_lo = me.fconst(0.0);
+        for (int l = 0; l < me.lanes; ++l) {
+          const Value entry = me.b.add(tptr, me.b.extract(off, l));
+          const Value ic_l = me.b.load(Type::F64, entry, 0, tab_tag);
+          const Value lh_l = me.b.load(Type::F64, entry, 8, tab_tag);
+          const Value ll_l = me.b.load(Type::F64, entry, 16, tab_tag);
+          if (l == 0) {
+            inv_c = me.b.splat(ic_l);
+            log_hi = me.b.splat(lh_l);
+            log_lo = me.b.splat(ll_l);
+          } else {
+            inv_c = me.b.insert(inv_c, ic_l, l);
+            log_hi = me.b.insert(log_hi, lh_l, l);
+            log_lo = me.b.insert(log_lo, ll_l, l);
+          }
+        }
+      }
     }
   };
 
@@ -455,6 +487,80 @@ struct MathEmitter {
   Value lgamma_big(Value x) const {
     const Ops o = make_ops();
     return mf::lgamma_big(o, x);
+  }
+
+  // lgamma(x) for [min_norm, 2^58), skipping empty regions on vector paths.
+  Value lgamma_pos(Value x) const {
+    if (!is_vec) {
+      const Block sm = b.block(), mb = b.block(), md = b.block(),
+                  bg = b.block(), done = b.block({Type::F64});
+      b.br_cond(b.cmp(Cond::Lt, x, b.cf64(2.0)), sm, {}, mb, {});
+      b.set_block(sm);
+      b.br(done, {lgamma_small(x)});
+      b.set_block(mb);
+      b.br_cond(b.cmp(Cond::Lt, x, b.cf64(8.0)), md, {}, bg, {});
+      b.set_block(md);
+      b.br(done, {lgamma_mid(x)});
+      b.set_block(bg);
+      b.br(done, {lgamma_big(x)});
+      b.set_block(done);
+      return b.param(done, 0);
+    }
+    const Value is_small = b.cmp(Cond::Lt, x, fconst(2.0));
+    const Value is_mid = b.band(b.cmp(Cond::Ge, x, fconst(2.0)),
+                                b.cmp(Cond::Lt, x, fconst(8.0)));
+    const Value is_big = b.cmp(Cond::Ge, x, fconst(8.0));
+    const Block do_s = b.block(), after_s = b.block({Type::F64V});
+    const Block do_m = b.block(), after_m = b.block({Type::F64V});
+    const Block do_b = b.block(), after_b = b.block({Type::F64V});
+    b.br_cond(b.any(is_small), do_s, {}, after_s, {fconst(0.0)});
+    b.set_block(do_s);
+    b.br(after_s, {lgamma_small(b.vselect(is_small, x, fconst(1.5)))});
+    b.set_block(after_s);
+    const Value y0 = b.param(after_s, 0);
+    b.br_cond(b.any(is_mid), do_m, {}, after_m, {y0});
+    b.set_block(do_m);
+    const Value ym = lgamma_mid(b.vselect(is_mid, x, fconst(4.5)));
+    b.br(after_m, {b.vselect(is_mid, ym, y0)});
+    b.set_block(after_m);
+    const Value y1 = b.param(after_m, 0);
+    b.br_cond(b.any(is_big), do_b, {}, after_b, {y1});
+    b.set_block(do_b);
+    const Value yb = lgamma_big(b.vselect(is_big, x, fconst(16.0)));
+    b.br(after_b, {b.vselect(is_big, yb, y1)});
+    b.set_block(after_b);
+    return b.param(after_b, 0);
+  }
+
+  // Extended-precision log(x) (~85+ bits) using kLogTab[128] for pow_fast.
+  mf::Dd<Ops> log_dd_pow(Value x, MemTag tab_tag = kDefaultConstTag) const {
+    Ops o = make_ops(Value{}, tab_tag);
+    return mf::log_dd_pow(o, x);
+  }
+
+  // pow(x, y) via exp_tab_dd(y * log_dd_pow(x)); sets out_ok for fast lanes.
+  Value pow_fast(Value x, Value y, Value& out_ok,
+                 MemTag tab_tag = kDefaultConstTag) const {
+    const Ops o = make_ops(Value{}, tab_tag);
+    return mf::pow_fast(o, x, y, out_ok);
+  }
+
+  // digamma(x) for positive finite x in (0, 2).
+  Value digamma_small(Value x) const {
+    const Ops o = make_ops();
+    return mf::digamma_small(o, x);
+  }
+
+  // digamma(x) for positive finite x >= 2.
+  Value digamma_big(Value x) const {
+    const Ops o = make_ops();
+    return mf::digamma_big(o, x);
+  }
+
+  // Branch-free digamma(x) for positive finite x.
+  Value digamma_pos(Value x) const {
+    const Ops o = make_ops();
+    return mf::digamma_pos(o, x);
   }
 };
 

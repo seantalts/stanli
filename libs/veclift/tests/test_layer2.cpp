@@ -345,6 +345,96 @@ void test_math() {
   CHECK_NEAR(
       run_scalar([](auto& me, auto v) { return me.lgamma_big(v); }, 12.5),
       std::lgamma(12.5), 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.lgamma_pos(v); }, 1.25),
+      std::lgamma(1.25), 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.lgamma_pos(v); }, 4.75),
+      std::lgamma(4.75), 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.lgamma_pos(v); }, 12.5),
+      std::lgamma(12.5), 1e-12);
+  // digamma (small, big, and branch-free pos selector).
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.digamma_small(v); }, 0.5),
+      -1.9635100260214235, 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.digamma_small(v); }, 1.0),
+      -0.5772156649015329, 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.digamma_big(v); }, 10.0),
+      2.2517525890667211, 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.digamma_pos(v); }, 0.5),
+      -1.9635100260214235, 1e-12);
+  CHECK_NEAR(
+      run_scalar([](auto& me, auto v) { return me.digamma_pos(v); }, 10.0),
+      2.2517525890667211, 1e-12);
+
+  // Scalar pow_fast: verifies value and ok flag for valid and out-of-domain.
+  for (const auto& tc : {std::pair<double, double>{2.0, 3.5},
+                         {0.25, -2.5},
+                         {10.0, 0.3},
+                         {1.0, 5.0},
+                         {1.0, std::numeric_limits<double>::infinity()},
+                         {1.0, std::numeric_limits<double>::quiet_NaN()}}) {
+    veclift::Function fn;
+    veclift::Builder b(fn, 1,
+                       veclift::Sig{veclift::Type::F64,
+                                    {veclift::Type::F64, veclift::Type::F64,
+                                     veclift::Type::I64},
+                                    0b100});
+    auto me = veclift::math::MathEmitter::scalar(b, /*fma=*/false);
+    veclift::Value ok;
+    const auto y = me.pow_fast(b.arg(0), b.arg(1), ok);
+    b.store(b.zext(ok), b.arg(2), 0);
+    b.ret(y);
+    std::string err;
+    CHECK(veclift::verify(fn, &err));
+    int64_t ok_val = -1;
+    uint64_t a_bits = 0, b_bits = 0;
+    std::memcpy(&a_bits, &tc.first, 8);
+    std::memcpy(&b_bits, &tc.second, 8);
+    uint64_t args[3] = {
+        a_bits, b_bits,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ok_val))};
+    uint64_t res_bits = 0;
+    CHECK(veclift::interp(fn, 1, args, &res_bits, &err));
+    double res = 0.0;
+    std::memcpy(&res, &res_bits, 8);
+    CHECK(ok_val == 1);
+    const double want = std::pow(tc.first, tc.second);
+    CHECK_NEAR(res, want, 1e-12 * (1.0 + std::fabs(want)));
+  }
+  {
+    // Negative base and near-1 base (excluding exact 1.0) must clear ok.
+    for (const auto& tc :
+         {std::pair<double, double>{-2.0, 3.0}, {1.001, 5.0}, {2.0, 2000.0}}) {
+      veclift::Function fn;
+      veclift::Builder b(fn, 1,
+                         veclift::Sig{veclift::Type::F64,
+                                      {veclift::Type::F64, veclift::Type::F64,
+                                       veclift::Type::I64},
+                                      0b100});
+      auto me = veclift::math::MathEmitter::scalar(b, /*fma=*/false);
+      veclift::Value ok;
+      const auto y = me.pow_fast(b.arg(0), b.arg(1), ok);
+      b.store(b.zext(ok), b.arg(2), 0);
+      b.ret(y);
+      std::string err;
+      CHECK(veclift::verify(fn, &err));
+      int64_t ok_val = -1;
+      uint64_t a_bits = 0, b_bits = 0;
+      std::memcpy(&a_bits, &tc.first, 8);
+      std::memcpy(&b_bits, &tc.second, 8);
+      uint64_t args[3] = {
+          a_bits, b_bits,
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ok_val))};
+      uint64_t res_bits = 0;
+      CHECK(veclift::interp(fn, 1, args, &res_bits, &err));
+      CHECK(ok_val == 0);
+    }
+  }
 
   // Vector math across W = 2, 4, 8 via interpreter.
   for (int W : {2, 4, 8}) {
@@ -367,6 +457,44 @@ void test_math() {
     CHECK(veclift::interp(fn, W, args, nullptr, &err));
     for (int i = 0; i < W; ++i) {
       CHECK_NEAR(out[i], std::erfc(std::exp(in[i])), 1e-12);
+    }
+
+    // Vector digamma_pos, lgamma_pos, and pow_fast.
+    veclift::Function fn2;
+    veclift::Builder b2(fn2, W,
+                        veclift::Sig{veclift::Type::Void,
+                                     {veclift::Type::I64, veclift::Type::I64,
+                                      veclift::Type::I64, veclift::Type::I64,
+                                      veclift::Type::I64},
+                                     0b11111});
+    const auto av = b2.load(veclift::Type::F64V, b2.arg(0), 0);
+    const auto bv = b2.load(veclift::Type::F64V, b2.arg(1), 0);
+    auto me2 = veclift::math::MathEmitter::vec(b2, W, /*fma=*/false);
+    veclift::Value ok_v;
+    const auto pv = me2.pow_fast(av, bv, ok_v);
+    b2.store(me2.digamma_pos(av), b2.arg(2), 0);
+    b2.store(pv, b2.arg(3), 0);
+    b2.store(b2.zext(b2.all(ok_v)), b2.arg(4), 0);
+    b2.ret();
+    CHECK(veclift::verify(fn2, &err));
+    std::vector<double> ain(W), bin(W), dg_out(W), pw_out(W);
+    for (int i = 0; i < W; ++i) {
+      ain[i] = 1.5 + 0.7 * i;
+      bin[i] = 0.5 + 0.25 * i;
+    }
+    int64_t all_ok = 0;
+    uint64_t args2[5] = {
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ain.data())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bin.data())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dg_out.data())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pw_out.data())),
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&all_ok))};
+    CHECK(veclift::interp(fn2, W, args2, nullptr, &err));
+    CHECK(all_ok == 1);
+    for (int i = 0; i < W; ++i) {
+      CHECK(std::isfinite(dg_out[i]));
+      const double want_pw = std::pow(ain[i], bin[i]);
+      CHECK_NEAR(pw_out[i], want_pw, 1e-12 * (1.0 + std::fabs(want_pw)));
     }
   }
 }
