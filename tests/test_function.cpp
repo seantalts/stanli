@@ -727,6 +727,28 @@ int main() {
                 local_res.dims == std::vector<int64_t>{5},
             "standalone UDF local sum(x) folds into extent");
     }
+
+    // Standalone functions may invoke ODE and algebraic solvers directly.
+    {
+      Function solver_fn(
+          "functions {\n"
+          "  vector rhs(real t, vector y, real k) { return -k * y; }\n"
+          "  vector sys(vector x, real k) { return [x[1] * x[1] - k]'; }\n"
+          "  real both(real k) {\n"
+          "    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k);\n"
+          "    vector[1] x = solve_newton(sys, [1.0]', k);\n"
+          "    return ys[1][1] + x[1];\n"
+          "  }\n"
+          "}\n",
+          "both");
+      DataMap arg;
+      arg.set_real("k", 0.4);
+      const DataMap::Entry out = solver_fn(arg);
+      const double want = std::exp(-0.4) + std::sqrt(0.4);
+      check(
+          !out.is_int && out.r.size() == 1 && std::fabs(out.r[0] - want) < 1e-6,
+          "standalone function calls ode_rk45 and solve_newton");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

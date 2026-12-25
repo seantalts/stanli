@@ -269,9 +269,6 @@ void algebra_fwd(KernelCtx& ctx) {
   const double* controls = ctx.n_in == 3 ? ctx.in[2].data : nullptr;
   if (controls && ctx.in[2].len != 3)
     throw std::invalid_argument("algebra solver control count mismatch");
-  if (controls && gradient)
-    throw std::invalid_argument(
-        "runtime algebra controls require a value-only solve");
   const double relative = controls ? controls[0] : spec.relative_tolerance;
   const double function = controls ? controls[1] : spec.function_tolerance;
   const int64_t steps =

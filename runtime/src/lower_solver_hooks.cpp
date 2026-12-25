@@ -34,7 +34,45 @@ ir::RegionValue region_solver_controls(ir::RegionCalls& c, const mir::Expr& e,
   }
   return region_vector(c.builder().concat(parts), (int64_t)count);
 }
+// True when every solver control in [begin, begin + count) is compile-time
+// known on the host.
+bool all_controls_known(Lowering& host, ir::RegionCalls& c, const mir::Expr& e,
+                        size_t begin, size_t count) {
+  for (size_t k = 0; k < count; ++k) {
+    if (!host.region_eval(c, e.args[begin + k])) return false;
+  }
+  return true;
+}
+
+struct CallbackDepthGuard {
+  int& depth;
+  explicit CallbackDepthGuard(int& d) : depth(d) { ++depth; }
+  ~CallbackDepthGuard() { --depth; }
+};
+
+constexpr int kMaxCallbackDepth = 8;
+
 }  // namespace
+
+ir::HigherOrderFn Lowering::higher_order_hook() {
+  return [this](const mir::Expr& x, ir::RegionCalls& rc,
+                ir::RegionValue* out_val) {
+    return region_higher_order(x, rc, out_val);
+  };
+}
+
+ir::HigherOrderFn standalone_higher_order_hook(const ir::FunMap& funs) {
+  return [&funs](const mir::Expr& x, ir::RegionCalls& rc,
+                 ir::RegionValue* out_val) {
+    DataMap empty_data;
+    PrepTrace trace(false);
+    PassDumper dumper(nullptr, nullptr);
+    Lowering host(empty_data, trace, dumper, "standalone", WaRng(0));
+    host.fun_defs = funs;
+    host.in_write_array = true;
+    return host.region_higher_order(x, rc, out_val);
+  };
+}
 
 ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
                                                 const mir::Expr& e,
@@ -48,9 +86,9 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
   std::map<size_t, DataMap::Entry> constants;
   const auto is_data = [&](size_t i) {
     const mir::Expr& arg = e.args[i];
-    if (arg.data_only || arg.unsized.leaf == mir::UnsizedLeaf::Int) return true;
-    if (c.autodiff(arg)) return false;
+    if (arg.unsized.leaf == mir::UnsizedLeaf::Int) return true;
     if (constants.count(i)) return true;
+    if (c.autodiff(arg)) return false;
     auto evaluated = region_eval(c, arg);
     if (!evaluated) return false;
     constants.emplace(i, std::move(*evaluated));
@@ -162,7 +200,9 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   spec->system_name = mir::function_key(*system);
   spec->select(*call);
   ir::RegionValue controls;
-  const bool runtime_controls = in_write_array && call->with_tolerance;
+  const bool runtime_controls =
+      call->with_tolerance &&
+      (in_write_array || !all_controls_known(*this, c, e, 2, 3));
   if (runtime_controls) {
     controls = region_solver_controls(c, e, 2);
   } else if (call->with_tolerance) {
@@ -183,7 +223,7 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   const uint8_t active = in_write_array || parameter_count == 0 ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, spec->args,
-                           active == 0 || c.values_only());
+                           active == 0 || c.values_only(), higher_order_hook());
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);
@@ -225,12 +265,16 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   spec->callback_name = mir::function_key(*integrand);
   spec->method = call->method;
   ir::RegionValue controls;
+  const bool has_controls =
+      call->legacy ? e.args.size() == 7 : call->with_tolerance;
+  const size_t ctrl_begin = call->legacy ? 6 : 3;
+  const size_t ctrl_count = call->legacy ? 1 : 3;
   const bool runtime_controls =
-      in_write_array &&
-      (call->legacy ? e.args.size() == 7 : call->with_tolerance);
+      has_controls &&
+      (in_write_array ||
+       !all_controls_known(*this, c, e, ctrl_begin, ctrl_count));
   if (runtime_controls) {
-    controls = region_solver_controls(c, e, call->legacy ? 6 : 3,
-                                      call->legacy ? 1 : 3);
+    controls = region_solver_controls(c, e, ctrl_begin, ctrl_count);
   } else if (call->legacy && e.args.size() == 7) {
     spec->relative_tolerance =
         region_scalar_real(c, e.args[6], "quadrature tolerance");
@@ -252,9 +296,9 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
           : static_cast<uint8_t>((c.autodiff(e.args[1]) ? 0x1u : 0u) |
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (spec->parameter_count != 0 ? 0x4u : 0u));
-  compile_callback_program(*spec, CallbackFamily::Quadrature, *integrand,
-                           fun_defs, 1, spec->args,
-                           variant == 0 || c.values_only());
+  compile_callback_program(
+      *spec, CallbackFamily::Quadrature, *integrand, fun_defs, 1, spec->args,
+      variant == 0 || c.values_only(), higher_order_hook());
   if (!spec->prog) {
     refuse_callback("the quadrature integrand " + spec->callback_name,
                     spec->prog_why);
@@ -346,9 +390,12 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   }
 
   ir::RegionValue theta, controls;
+  const bool has_controls =
+      call->legacy ? e.args.size() == 10 : call->with_tolerance;
+  const size_t ctrl_begin = call->legacy ? 7 : 4;
   const bool runtime_controls =
-      in_write_array &&
-      (call->legacy ? e.args.size() == 10 : call->with_tolerance);
+      has_controls &&
+      (in_write_array || !all_controls_known(*this, c, e, ctrl_begin, 3));
   bool theta_active = false;
   if (call->legacy) {
     if (e.args.size() != 7 && e.args.size() != 10)
@@ -399,7 +446,8 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                 (!call->legacy && c.autodiff(e.args[2]) ? 0x4u : 0u) |
                 (!call->legacy && c.autodiff(e.args[3]) ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                           spec->args, activity == 0 || c.values_only());
+                           spec->args, activity == 0 || c.values_only(),
+                           higher_order_hook());
   if (!spec->prog)
     refuse_callback("the ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -452,7 +500,9 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   const auto integer = [&](size_t i, const char* role) {
     return region_scalar_int(c, e.args[i], std::string("adjoint ODE ") + role);
   };
-  if (!in_write_array) {
+  const bool runtime_controls =
+      in_write_array || !all_controls_known(*this, c, e, 4, 11);
+  if (!runtime_controls) {
     spec->relative_tolerance_forward = real(4, "forward relative tolerance");
     spec->absolute_tolerance_forward = reals(5, "forward absolute tolerance");
     spec->relative_tolerance_backward = real(6, "backward relative tolerance");
@@ -479,7 +529,7 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": output times must be an array");
   const int64_t S = y0.view.len;
   const int64_t N = ts.view.len;
-  if (!in_write_array &&
+  if (!runtime_controls &&
       ((int64_t)spec->absolute_tolerance_forward.size() != S ||
        (int64_t)spec->absolute_tolerance_backward.size() != S))
     c.refuse(e.name + ": absolute tolerance vectors must match state size");
@@ -487,7 +537,7 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": result is too large");
 
   ir::RegionValue controls;
-  if (in_write_array) {
+  if (runtime_controls) {
     std::vector<ir::ValueId> parts;
     for (size_t k = 4; k < 15; ++k) {
       const ir::RegionValue value = c.value(e.args[k]);
@@ -514,7 +564,8 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[3]) ? 0x4u : 0u) |
                                  (parameter_count != 0 ? 0x8u : 0u));
   compile_callback_program(*spec, CallbackFamily::Ode, *rhs, fun_defs, (int)S,
-                           spec->args, activity == 0 || c.values_only());
+                           spec->args, activity == 0 || c.values_only(),
+                           higher_order_hook());
   if (!spec->prog)
     refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
@@ -525,7 +576,7 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
   std::vector<ir::RegionValue> inputs{y0, t0, ts, theta};
-  if (in_write_array) inputs.push_back(controls);
+  if (runtime_controls) inputs.push_back(controls);
   *out =
       c.kernel(OP_ODE_ADJOINT, inputs, result, SolverActivity{activity}.byte(),
                activity, {(int32_t)N, (int32_t)S}, spec, e.name);
@@ -547,10 +598,18 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   auto spec = std::make_shared<DaeSpec>();
   spec->residual_name = mir::function_key(*residual);
   spec->callback_name = spec->residual_name;
-  spec->t0 = region_scalar_real(c, e.args[3], "DAE initial time");
-  spec->ts = region_vector_real(c, e.args[4], "DAE output times");
+  const ir::RegionValue t0 = c.value(e.args[3]);
+  const ir::RegionValue ts = c.value(e.args[4]);
+  if (!region_scalar(t0)) c.refuse("DAE initial time must be scalar");
+  if (ts.view.kind != ViewKind::Array)
+    c.refuse("DAE output times must be an array");
+  if (c.autodiff(e.args[3]) || c.autodiff(e.args[4]))
+    c.refuse(e.name + ": initial time and output times must be data");
+  spec->ts.resize((size_t)ts.view.len);
   ir::RegionValue controls;
-  const bool runtime_controls = in_write_array && call->with_tolerance;
+  const bool runtime_controls =
+      call->with_tolerance &&
+      (in_write_array || !all_controls_known(*this, c, e, 5, 3));
   if (runtime_controls) {
     controls = region_solver_controls(c, e, 5);
   } else if (call->with_tolerance) {
@@ -566,7 +625,7 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   if (y0.view.len != yp0.view.len)
     c.refuse(e.name + ": initial state and derivative sizes differ");
   const int64_t S = y0.view.len;
-  const int64_t N = (int64_t)spec->ts.size();
+  const int64_t N = ts.view.len;
   if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
     c.refuse(e.name + ": result is too large");
 
@@ -580,8 +639,8 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
                                  (c.autodiff(e.args[2]) ? 0x2u : 0u) |
                                  (parameter_count != 0 ? 0x4u : 0u));
   compile_callback_program(*spec, CallbackFamily::Dae, *residual, fun_defs,
-                           (int)S, spec->args,
-                           activity == 0 || c.values_only());
+                           (int)S, spec->args, activity == 0 || c.values_only(),
+                           higher_order_hook());
   if (!spec->prog)
     refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
 
@@ -590,7 +649,7 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   result.len = N * S;
   result.dims = {N, S};
   result.leaf = ViewKind::Vector;
-  std::vector<ir::RegionValue> inputs{y0, yp0, theta};
+  std::vector<ir::RegionValue> inputs{y0, yp0, theta, t0, ts};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
                   activity, {(int32_t)N, (int32_t)S}, spec, e.name);
@@ -601,6 +660,9 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
                                    ir::RegionValue* out) {
   const auto higher_order = mir::higher_order_call(e);
   if (!higher_order) return false;
+  if (callback_depth_ >= kMaxCallbackDepth)
+    c.refuse(e.name + ": solver callback nesting exceeds limit");
+  const CallbackDepthGuard depth_guard(callback_depth_);
   if (higher_order->family == mir::HigherOrderFamily::Integrate1D)
     return region_quadrature(e, c, out);
   if (higher_order->family == mir::HigherOrderFamily::Ode)
@@ -632,7 +694,9 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse("algebra_solver: malformed integer data argument");
   spec->x_i.assign(xi->i.begin(), xi->i.end());
   ir::RegionValue controls;
-  const bool runtime_controls = in_write_array && e.args.size() == 8;
+  const bool runtime_controls =
+      e.args.size() == 8 &&
+      (in_write_array || !all_controls_known(*this, c, e, 5, 3));
   if (runtime_controls) {
     controls = region_solver_controls(c, e, 5);
   } else if (e.args.size() == 8) {
@@ -660,7 +724,7 @@ bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
   const uint8_t active = in_write_array || !c.autodiff(e.args[2]) ? 0u : 0x1u;
   compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, args,
-                           active == 0 || c.values_only());
+                           active == 0 || c.values_only(), higher_order_hook());
   if (!spec->prog)
     refuse_callback("the algebraic system " + spec->system_name,
                     spec->prog_why);

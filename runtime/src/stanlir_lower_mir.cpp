@@ -581,7 +581,8 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               bool values_only, const ModelPasses& passes);
+                               bool values_only, const ModelPasses& passes,
+                               const HigherOrderFn& higher_order = {});
 
 // Does the expression print or draw random numbers, itself or in a function
 // it calls? A for loop's upper bound runs again before every iteration, as
@@ -6209,8 +6210,9 @@ std::optional<Val> Lowerer::parallel_reduce_sum(const mir::Expr& e,
           {operand_of[k], k == 0 ? first * elem : 0, len, at, (bool)vars[k]});
       at += len;
     }
-    out.r = lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
-                               pullback_depth_ > 0, *passes_);
+    out.r =
+        lower_reduce_chunk(funs_, f, chunk_args, live, vars, propto,
+                           pullback_depth_ > 0, *passes_, opts.higher_order);
     if (!out.r.ok) {
       why = out.r.why;
       return std::nullopt;
@@ -6334,18 +6336,19 @@ Val Lowerer::map_rect(const mir::Expr& e) {
   if (real_data.kind != ViewKind::Array || real_data.leaf != ViewKind::Flat ||
       real_dims.size() != 2)
     refuse("map_rect: real data are not a two-dimensional array");
-  if (!ints.known || !ints.is_int || ints.kind != ViewKind::Array ||
+  if (!ints.is_int || ints.kind != ViewKind::Array ||
       e.args[4].unsized.depth != 2)
-    refuse("map_rect: integer data are not known at compile time");
+    refuse("map_rect: integer data are not a two-dimensional array");
   const std::vector<int64_t> int_dims = array_dims(ints);
   const int64_t n = job_dims[0];
   // A stored integer array may omit a trailing singleton dimension; the
   // value count recovers it.
-  const int64_t int_width = int_dims.size() == 2
-                                ? int_dims[1]
-                                : (n == 0 ? 0 : (int64_t)ints.kv.size() / n);
+  const int64_t int_width =
+      int_dims.size() == 2
+          ? int_dims[1]
+          : (ints.known && n != 0 ? (int64_t)ints.kv.size() / n : 0);
   if (n != real_dims[0] || (int_dims.size() == 2 && n != int_dims[0]) ||
-      (int64_t)ints.kv.size() != n * int_width)
+      (ints.known && (int64_t)ints.kv.size() != n * int_width))
     refuse("map_rect: job parameters and job data sizes do not match");
   const int64_t job_width = job_dims[1];
   const int64_t real_width = real_dims[1];
@@ -6364,9 +6367,17 @@ Val Lowerer::map_rect(const mir::Expr& e) {
         shared, sub_range(jobs, job * job_width, job_width, job_shape),
         sub_range(real_data, job * real_width, real_width, real_shape)};
     // Arrays are stored outer-major, so one job's integers are contiguous.
-    std::vector<long> row(ints.kv.begin() + job * int_width,
-                          ints.kv.begin() + (job + 1) * int_width);
-    args.push_back(known_int_array(row, {int_width}));
+    if (ints.known) {
+      std::vector<long> row(ints.kv.begin() + job * int_width,
+                            ints.kv.begin() + (job + 1) * int_width);
+      args.push_back(known_int_array(row, {int_width}));
+    } else {
+      Val int_shape;
+      int_shape.kind = ViewKind::Array;
+      int_shape.dims = {int_width};
+      int_shape.is_int = true;
+      args.push_back(sub_range(ints, job * int_width, int_width, int_shape));
+    }
     check_inline_depth();
     const std::optional<Val> out = callee_body(
         f, args, {shared_var, jobs_var, false, false}, frame().propto);
@@ -8461,11 +8472,9 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   // reaches @vjp (normal_lcdf, std_normal_lcdf) is inlined there like any
   // other call, and the callback's reverse sweeps run its pullback, so it
   // keeps Stan Math's derivative (test_stdlib_custom_vjp's ODE case).
-  if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0) {
-    if (callback_values_only_) return std::nullopt;
-    refuse("@vjp function '" + f.name +
-           "' is not supported inside solver callbacks");
-  }
+  if (m_.functions[fn_].role == FunctionRole::Callback && stdlib_depth_ == 0 &&
+      callback_values_only_)
+    return std::nullopt;
   std::vector<mir::UnsizedView> g_views = f.arg_views;
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
   g_views.insert(g_views.end(), f.results.begin(), f.results.end());
@@ -10890,7 +10899,8 @@ enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 // for a pullback. Nothing else changes: stdlib pullbacks stay either way.
 LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
                            const std::vector<CallbackArg>& args,
-                           CallbackFamily family, bool values_only) {
+                           CallbackFamily family, bool values_only,
+                           const HigherOrderFn& higher_order = {}) {
   const bool dae = family == CallbackFamily::Dae;
   const bool quadrature = family == CallbackFamily::Quadrature;
   const char* what = dae                                 ? "DAE residual"
@@ -10913,6 +10923,8 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
   while (true) {
     auto m = std::make_shared<Module>();
     Lowerer L(*m, &funs);
+    L.opts.funs = &funs;
+    L.opts.higher_order = higher_order;
     L.callback_values_only_ = values_only;
     L.local_shapes = local_shapes;
     try {
@@ -10999,12 +11011,18 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           v.v = x;
         } else if (a.len == 0) {
           v.known = true;
-        } else if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
-          v.v = src;
         } else {
-          std::vector<int32_t> idx;
-          for (int64_t i = 0; i < a.len; ++i) idx.push_back((int32_t)(at + i));
-          v.v = b.gather(src, b.constant_ivec(idx));
+          ValueId x;
+          if (at == 0 && a.len == (a.is_param ? n_th : n_xr)) {
+            x = src;
+          } else {
+            std::vector<int32_t> idx;
+            for (int64_t i = 0; i < a.len; ++i)
+              idx.push_back((int32_t)(at + i));
+            x = b.gather(src, b.constant_ivec(idx));
+          }
+          if (a.is_int) x = b.cast(CastOp::ToI32, x);
+          v.v = x;
         }
         at += a.len;
         vals.push_back(v);
@@ -11019,8 +11037,24 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
            (f.results[0].depth == 1 &&
             f.results[0].leaf == mir::UnsizedLeaf::Real)))
         shape = callback_view(f.results[0], n_y, nullptr);
-      const std::optional<Val> out =
-          L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
+      std::optional<Val> out;
+      if (family == CallbackFamily::Algebra && !f.arg_names.empty() &&
+          f.arg_names[0] == "__stanli_unused_time") {
+        // Strip the synthetic leading time formal before lowering so @vjp /
+        // @grad lookup sees the original algebraic system signature.
+        mir::FunDef orig = f;
+        orig.arg_names.erase(orig.arg_names.begin());
+        if (!orig.arg_views.empty())
+          orig.arg_views.erase(orig.arg_views.begin());
+        if (!orig.arg_data_only.empty())
+          orig.arg_data_only.erase(orig.arg_data_only.begin());
+        std::vector<Val> orig_vals(vals.begin() + 1, vals.end());
+        std::vector<bool> orig_vars(vars.begin() + 1, vars.end());
+        out = L.callee_body(orig, orig_vals, orig_vars, false,
+                            shape ? &*shape : nullptr);
+      } else {
+        out = L.callee_body(f, vals, vars, false, shape ? &*shape : nullptr);
+      }
       if (!out) refuse(std::string(what) + " returns no value");
       const int64_t n_out = out->scalar() ? 1 : out->len;
       const int64_t want = quadrature ? 1 : n_y;
@@ -11097,7 +11131,8 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
                                const std::vector<Val>& args,
                                const std::vector<bool>& live,
                                const std::vector<bool>& vars, bool propto,
-                               bool values_only, const ModelPasses& passes) {
+                               bool values_only, const ModelPasses& passes,
+                               const HigherOrderFn& higher_order) {
   ModelPasses chunk_passes = passes;
   chunk_passes.after_stage = nullptr;
   // As lower_model: loops stay rolled, and a loop whose rolled body refuses
@@ -11108,6 +11143,7 @@ LowerResult lower_reduce_chunk(const FunMap* funs, const mir::FunDef& f,
     auto m = std::make_shared<Module>();
     Lowerer L(*m, funs);
     L.opts.funs = funs;
+    L.opts.higher_order = higher_order;
     // ModelLowerOptions::include_jacobian does not matter here: a partial sum
     // function is an _lpdf or _lpmf function, and Stan allows `jacobian +=`
     // and calls of `_jacobian` functions only in transformed parameters and
@@ -11364,30 +11400,36 @@ LowerResult lower_mir_model(const std::vector<mir::Stmt>& body,
 
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only);
+                                 bool values_only,
+                                 const HigherOrderFn& higher_order) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Ode, values_only,
+                        higher_order);
 }
 
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only) {
-  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only);
+                                 bool values_only,
+                                 const HigherOrderFn& higher_order) {
+  return lower_callback(f, funs, n_y, args, CallbackFamily::Dae, values_only,
+                        higher_order);
 }
 
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
                                      const std::vector<CallbackArg>& args,
-                                     bool values_only) {
+                                     bool values_only,
+                                     const HigherOrderFn& higher_order) {
   return lower_callback(f_with_time, funs, n_x, args, CallbackFamily::Algebra,
-                        values_only);
+                        values_only, higher_order);
 }
 
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool values_only) {
+                                        bool values_only,
+                                        const HigherOrderFn& higher_order) {
   return lower_callback(f, funs, 1, args, CallbackFamily::Quadrature,
-                        values_only);
+                        values_only, higher_order);
 }
 
 std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
@@ -11399,7 +11441,8 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool fold_reals, bool allow_rng) {
+                                        bool fold_reals, bool allow_rng,
+                                        const HigherOrderFn& higher_order) {
   if (f.arg_names.size() != args.size() ||
       f.arg_views.size() != f.arg_names.size())
     return refused("standalone function arguments do not match its formals");
@@ -11415,6 +11458,7 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
     L.opts.funs = &funs;
     L.opts.fold_reals = fold_reals;
     L.opts.allow_rng = allow_rng;
+    L.opts.higher_order = higher_order;
     L.roll_first_ = true;
     L.unroll_loops_ = &unroll_loops;
     L.version_stmts_ = &version_stmts;

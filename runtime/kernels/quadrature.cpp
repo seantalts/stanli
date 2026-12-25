@@ -446,11 +446,9 @@ void quadrature_fwd(KernelCtx& ctx) {
     throw std::runtime_error("quadrature: malformed kernel arguments");
   const auto& spec = *static_cast<const QuadratureSpec*>(ctx.udata);
   if (ctx.n_in == 4 &&
-      (ctx.in[3].len !=
-           (spec.method == mir::QuadratureMethod::Integrate1D ? 1 : 3) ||
-       solver_activity(ctx).any()))
-    throw std::invalid_argument(
-        "runtime quadrature controls require a value-only solve");
+      ctx.in[3].len !=
+          (spec.method == mir::QuadratureMethod::Integrate1D ? 1 : 3))
+    throw std::invalid_argument("quadrature control count mismatch");
   const uint8_t mask =
       values_only(ctx) ? 0
                        : static_cast<uint8_t>(solver_activity(ctx).byte() & 7u);
