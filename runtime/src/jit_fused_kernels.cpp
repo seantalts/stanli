@@ -110,7 +110,7 @@ using NormalBlockFn = void (*)(const double* y, const double* eta,
 struct CacheEntry {
   mj::OwnedExecSlab slab{};
   GlmEtaFn glm_eta = nullptr;
-  BernoulliBlockFn bern[5]{};
+  BernoulliBlockFn bern[9]{};
   BernoulliK1Fn bern_k1 = nullptr;
   PoissonBlockFn pois = nullptr;
   NormalBlockFn norm = nullptr;
@@ -883,7 +883,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   const mj::MemTag tag_sum{7, false, false};
 
   // Load x column pointers once.
-  mj::Value x_ptr[4];
+  mj::Value x_ptr[8];
   for (int c = 0; c < n_cols; ++c)
     x_ptr[c] = b.load(mj::Type::I64, x_cols, c * 8, tag_x);
 
@@ -906,11 +906,13 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   std::vector<mj::Type> sum_params;
   sum_params.push_back(mj::Type::I64);  // i
   for (int r = 0; r < n_redux_vecs; ++r) sum_params.push_back(mj::Type::F64V);
-  // For lanes == 4 (AVX2), keep Pair2 accumulators as two scalar F64 params
-  // per column so we preserve the reference's sequential even/odd association.
-  const int n_col_params = (lanes == 4) ? 2 * n_cols : n_cols;
-  for (int r = 0; r < n_col_params; ++r)
-    sum_params.push_back((lanes == 4) ? mj::Type::F64 : mj::Type::F64V);
+  // Hold one F64V accumulator per column (4 lanes on AVX2, 2 lanes on NEON)
+  // so Pair2 runs a single vector load + FMA per column inside sum_body.
+  // On AVX2, lanes (l0+l2, l1+l3) are folded at sum_store; if any folded
+  // accumulator is non-finite (e.g. cancelling +-DBL_MAX lanes), a cold path
+  // recomputes the column sums in sequential Pair2 order from the already-
+  // written d[0..m) and the untouched cols_p.
+  for (int c = 0; c < n_cols; ++c) sum_params.push_back(mj::Type::F64V);
 
   const mj::Block sum_hdr = b.block(sum_params);
   const mj::Block sum_body = b.block();
@@ -925,9 +927,15 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   if (lanes == 4) {
     init_args.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
     init_args.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
-    for (int c = 0; c < n_cols; ++c) {
-      init_args.push_back(b.load(mj::Type::F64, cols_p, c * 16, tag_sum));
-      init_args.push_back(b.load(mj::Type::F64, cols_p, c * 16 + 8, tag_sum));
+    if (n_cols > 0) {
+      const mj::Value z0 = b.splat(b.cf64(0.0));
+      for (int c = 0; c < n_cols; ++c) {
+        mj::Value acc =
+            b.insert(z0, b.load(mj::Type::F64, cols_p, c * 16, tag_sum), 0);
+        acc = b.insert(acc, b.load(mj::Type::F64, cols_p, c * 16 + 8, tag_sum),
+                       1);
+        init_args.push_back(acc);
+      }
     }
   } else {
     init_args.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
@@ -961,26 +969,10 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     b.store(dv, b.add(d, soff), 0, tag_d);
     s_next[1] = b.add(s_cur[1], lv);
     s_next[2] = b.add(s_cur[2], dv);
-    if (n_cols > 0) {
-      const mj::Value dv0 = b.extract(dv, 0);
-      const mj::Value dv1 = b.extract(dv, 1);
-      const mj::Value dv2 = b.extract(dv, 2);
-      const mj::Value dv3 = b.extract(dv, 3);
-      for (int c = 0; c < n_cols; ++c) {
-        const mj::Value xp = b.add(x_ptr[c], soff);
-        const mj::Value x0 = b.load(mj::Type::F64, xp, 0, tag_x);
-        const mj::Value x1 = b.load(mj::Type::F64, xp, 8, tag_x);
-        const mj::Value x2 = b.load(mj::Type::F64, xp, 16, tag_x);
-        const mj::Value x3 = b.load(mj::Type::F64, xp, 24, tag_x);
-        mj::Value a0 = s_cur[3 + 2 * c];
-        mj::Value a1 = s_cur[3 + 2 * c + 1];
-        a0 = emit_madd(b, use_fma, x0, dv0, a0);
-        a1 = emit_madd(b, use_fma, x1, dv1, a1);
-        a0 = emit_madd(b, use_fma, x2, dv2, a0);
-        a1 = emit_madd(b, use_fma, x3, dv3, a1);
-        s_next[3 + 2 * c] = a0;
-        s_next[3 + 2 * c + 1] = a1;
-      }
+    for (int c = 0; c < n_cols; ++c) {
+      const mj::Value xv =
+          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tag_x);
+      s_next[3 + c] = emit_madd(b, use_fma, xv, dv, s_cur[3 + c]);
     }
   } else {
     mj::Value l0, d0, l1, d1;
@@ -1025,6 +1017,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   sp_next[0] = b.add(sp_cur[0], b.ci64(2));
   const mj::Value spoff = b.shl(sp_cur[0], b.ci64(3));
   if (lanes == 4) {
+    mj::Value ds_pair[2];
     for (int j = 0; j < 2; ++j) {
       const int32_t disp = j * 8;
       mj::Value lv, dv;
@@ -1034,15 +1027,22 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
           b.splat(b.load(mj::Type::F64, b.add(sign, spoff), disp, tag_sg)),
           use_fma, lv, dv);
       const mj::Value ls = b.extract(lv, 0);
-      const mj::Value ds = b.extract(dv, 0);
+      ds_pair[j] = b.extract(dv, 0);
       b.store(ls, b.add(lp, spoff), disp, tag_lp);
-      b.store(ds, b.add(d, spoff), disp, tag_d);
-      for (int c = 0; c < n_cols; ++c) {
-        const mj::Value xs =
-            b.load(mj::Type::F64, b.add(x_ptr[c], spoff), disp, tag_x);
-        sp_next[3 + 2 * c + j] =
-            emit_madd(b, use_fma, xs, ds, sp_next[3 + 2 * c + j]);
-      }
+      b.store(ds_pair[j], b.add(d, spoff), disp, tag_d);
+    }
+    for (int c = 0; c < n_cols; ++c) {
+      const mj::Value xp = b.add(x_ptr[c], spoff);
+      mj::Value acc = sp_cur[3 + c];
+      const mj::Value a0 =
+          emit_madd(b, use_fma, b.load(mj::Type::F64, xp, 0, tag_x), ds_pair[0],
+                    b.extract(acc, 0));
+      const mj::Value a1 =
+          emit_madd(b, use_fma, b.load(mj::Type::F64, xp, 8, tag_x), ds_pair[1],
+                    b.extract(acc, 1));
+      acc = b.insert(acc, a0, 0);
+      acc = b.insert(acc, a1, 1);
+      sp_next[3 + c] = acc;
     }
   } else {
     mj::Value lv, dv;
@@ -1065,9 +1065,79 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   if (lanes == 4) {
     b.store(b.param(sum_store, 1), lps4, 0, tag_sum);
     b.store(b.param(sum_store, 2), ds4, 0, tag_sum);
-    for (int c = 0; c < n_cols; ++c) {
-      b.store(b.param(sum_store, 3 + 2 * c), cols_p, c * 16, tag_sum);
-      b.store(b.param(sum_store, 3 + 2 * c + 1), cols_p, c * 16 + 8, tag_sum);
+    if (n_cols > 0) {
+      const mj::Block sum_store_ok = b.block();
+      const mj::Block sum_recompute = b.block();
+      b.set_cold(sum_recompute);
+      const mj::Value fmax = b.cf64(1.7976931348623157e+308);
+      mj::Value all_fin = b.ci32(1);
+      mj::Value evens[8];
+      mj::Value odds[8];
+      for (int c = 0; c < n_cols; ++c) {
+        const mj::Value acc = b.param(sum_store, 3 + c);
+        const mj::Value e = b.add(b.extract(acc, 0), b.extract(acc, 2));
+        const mj::Value o = b.add(b.extract(acc, 1), b.extract(acc, 3));
+        evens[c] = e;
+        odds[c] = o;
+        all_fin = b.band(all_fin, b.cmp(mj::Cond::Le, b.abs(e), fmax));
+        all_fin = b.band(all_fin, b.cmp(mj::Cond::Le, b.abs(o), fmax));
+      }
+      b.br_cond(all_fin, sum_store_ok, {}, sum_recompute, {});
+
+      b.set_block(sum_store_ok);
+      for (int c = 0; c < n_cols; ++c) {
+        b.store(evens[c], cols_p, c * 16, tag_sum);
+        b.store(odds[c], cols_p, c * 16 + 8, tag_sum);
+      }
+      b.br(sum_tail, {sti});
+
+      b.set_block(sum_recompute);
+      const mj::Value pair_end = b.band(m, b.ci64(-2));
+      const mj::Block rc_chdr = b.block({mj::Type::I64});
+      const mj::Block rc_cbody = b.block();
+      const mj::Block rc_ihdr =
+          b.block({mj::Type::I64, mj::Type::F64, mj::Type::F64});
+      const mj::Block rc_ibody = b.block();
+      const mj::Block rc_cstore = b.block({mj::Type::F64, mj::Type::F64});
+      b.br(rc_chdr, {b.ci64(0)});
+
+      b.set_block(rc_chdr);
+      const mj::Value rc_c = b.param(rc_chdr, 0);
+      b.br_cond(b.cmp(mj::Cond::Lt, rc_c, b.ci64(n_cols)), rc_cbody, {},
+                sum_tail, {sti});
+
+      b.set_block(rc_cbody);
+      const mj::Value rc_coff = b.shl(rc_c, b.ci64(4));
+      const mj::Value rc_xp = b.load_idx(mj::Type::I64, x_cols, rc_c, 3, tag_x);
+      const mj::Value rc_a0 =
+          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 0, tag_sum);
+      const mj::Value rc_a1 =
+          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 8, tag_sum);
+      b.br(rc_ihdr, {b.ci64(0), rc_a0, rc_a1});
+
+      b.set_block(rc_ihdr);
+      const mj::Value rc_i = b.param(rc_ihdr, 0);
+      const mj::Value cur0 = b.param(rc_ihdr, 1);
+      const mj::Value cur1 = b.param(rc_ihdr, 2);
+      b.br_cond(b.cmp(mj::Cond::Lt, rc_i, pair_end), rc_ibody, {}, rc_cstore,
+                {cur0, cur1});
+
+      b.set_block(rc_ibody);
+      const mj::Value roff = b.shl(rc_i, b.ci64(3));
+      const mj::Value nx0 = emit_madd(
+          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 0, tag_x),
+          b.load(mj::Type::F64, b.add(d, roff), 0, tag_d), cur0);
+      const mj::Value nx1 = emit_madd(
+          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 8, tag_x),
+          b.load(mj::Type::F64, b.add(d, roff), 8, tag_d), cur1);
+      b.br(rc_ihdr, {b.add(rc_i, b.ci64(2)), nx0, nx1});
+
+      b.set_block(rc_cstore);
+      b.store(b.param(rc_cstore, 0), b.add(cols_p, rc_coff), 0, tag_sum);
+      b.store(b.param(rc_cstore, 1), b.add(cols_p, rc_coff), 8, tag_sum);
+      b.br(rc_chdr, {b.add(rc_c, b.ci64(1))});
+    } else {
+      b.br(sum_tail, {sti});
     }
   } else {
     b.store(b.param(sum_store, 1), lps4, 0, tag_sum);
@@ -1076,8 +1146,8 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     b.store(b.param(sum_store, 4), ds4, 16, tag_sum);
     for (int c = 0; c < n_cols; ++c)
       b.store(b.param(sum_store, 5 + c), cols_p, c * 16, tag_sum);
+    b.br(sum_tail, {sti});
   }
-  b.br(sum_tail, {sti});
 
   emit_bern_tail_loop(b, use_fma, sum_tail, yt, sign, lp, d, m, tag_yt, tag_sg,
                       tag_lp, tag_d);
@@ -1465,7 +1535,7 @@ const CacheEntry* get_cache() noexcept {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
-    mj::Code codes[9];
+    mj::Code codes[13];
     std::string err;
     if (!build_glm_eta(target, codes[0], &err) ||
         !build_bernoulli_k1(target, codes[1], &err) ||
@@ -1473,16 +1543,16 @@ const CacheEntry* get_cache() noexcept {
         !build_normal_block(target, codes[3], &err)) {
       return false;
     }
-    for (int nc = 0; nc <= 4; ++nc) {
+    for (int nc = 0; nc <= 8; ++nc) {
       if (!build_bernoulli_block(target, nc, codes[4 + nc], &err)) return false;
     }
-    if (!entry.slab.install(codes, 9, &err)) return false;
+    if (!entry.slab.install(codes, 13, &err)) return false;
 
     entry.glm_eta = entry.slab.entry_as<GlmEtaFn>(0);
     entry.bern_k1 = entry.slab.entry_as<BernoulliK1Fn>(1);
     entry.pois = entry.slab.entry_as<PoissonBlockFn>(2);
     entry.norm = entry.slab.entry_as<NormalBlockFn>(3);
-    for (int nc = 0; nc <= 4; ++nc)
+    for (int nc = 0; nc <= 8; ++nc)
       entry.bern[nc] = entry.slab.entry_as<BernoulliBlockFn>(4 + nc);
     entry.info.available = true;
     entry.info.lanes = target.f64_lanes();
@@ -1607,7 +1677,7 @@ bool bernoulli_logit_block(const double* yt, const double* sign, double* lp,
                            double* ds4, double* cols_pair2,
                            int* did_sums) noexcept {
 #ifdef STANLI_JIT_FUSED_BACKEND
-  if (n_cols < 0 || n_cols > 4) return false;
+  if (n_cols < 0 || n_cols > 8) return false;
   if (m <= 0) {
     if (did_sums) *did_sums = do_sums ? 1 : 0;
     return true;

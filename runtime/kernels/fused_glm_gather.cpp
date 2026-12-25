@@ -1635,13 +1635,14 @@ void fused_glm_fwd(KernelCtx& ctx) {
                           "Pair2 must be contiguous for JIT dispatch");
             int did_sums = 0;
             bool jit_ok = false;
-            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 4) : 0;
+            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 8) : 0;
             if (beta_sums && K == 1) {
               jit_ok = jit_fused::bernoulli_logit_block_k1(
                   eta, sign, lp, d, m, s.X + b, std::min(m, N / 8 * 8 - b), 1,
                   total.a, dsum.a, &col1.p[0][0], &did_sums);
             } else {
-              const double* x_j[4] = {nullptr, nullptr, nullptr, nullptr};
+              const double* x_j[8] = {nullptr, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr};
               for (int64_t c = 0; c < bern_cols_j; ++c)
                 x_j[c] = s.X + c * N + b;
               jit_ok = jit_fused::bernoulli_logit_block(

@@ -50,7 +50,8 @@ double ref_poisson_exp(double th) {
 
 void ref_bernoulli_lp_d(double y, double sg, double& lp, double& d) {
   const double a = std::fabs(y);
-  const double u = stanli::block_math::exp_tab(-a);
+  // Matches emit_bern_exp_pass, which evaluates pure-ALU exp_normal.
+  const double u = stanli::block_math::exp_normal(-a);
   const double l = stanli::block_math::log1p_unit(u);
   const bool neg = y < 0.0;
   lp = neg ? y - l : -l;
@@ -167,7 +168,7 @@ void test_bernoulli_logit_block() {
   const double nan = std::numeric_limits<double>::quiet_NaN();
   const double inf = std::numeric_limits<double>::infinity();
 
-  for (int64_t nc = 0; nc <= 4; ++nc) {
+  for (int64_t nc = 0; nc <= 8; ++nc) {
     for (int64_t off : {int64_t{0}, int64_t{1}}) {
       for (int64_t m : kSizes) {
         std::vector<double> yt_buf(static_cast<size_t>(m + off + 4), 0.0);
@@ -175,7 +176,7 @@ void test_bernoulli_logit_block() {
         std::vector<double> lp_buf(static_cast<size_t>(m + off + 4), -55.0);
         std::vector<double> d_buf(static_cast<size_t>(m + off + 4), -66.0);
         std::vector<std::vector<double>> x_bufs(static_cast<size_t>(nc));
-        const double* x_ptrs[4] = {nullptr, nullptr, nullptr, nullptr};
+        const double* x_ptrs[8] = {};
         for (int64_t c = 0; c < nc; ++c) {
           x_bufs[static_cast<size_t>(c)].resize(
               static_cast<size_t>(m + off + 4), 0.0);
@@ -193,7 +194,7 @@ void test_bernoulli_logit_block() {
                 rng.range(-2.0, 2.0);
         }
 
-        double lps[4] = {}, ds[4] = {}, cols[8] = {};
+        double lps[4] = {}, ds[4] = {}, cols[16] = {};
         int did_sums = -1;
         expect_true(
             "bernoulli_logit_block ok",
@@ -201,7 +202,7 @@ void test_bernoulli_logit_block() {
                 yt, sg, lp, d, m, x_ptrs, nc, 1, lps, ds, cols, &did_sums));
         expect_true("bernoulli_logit_block did_sums==1", did_sums == 1);
 
-        double ref_lps[4] = {}, ref_ds[4] = {}, ref_cols[8] = {};
+        double ref_lps[4] = {}, ref_ds[4] = {}, ref_cols[16] = {};
         for (int64_t i = 0; i < m; ++i) {
           double rl = 0.0, rd = 0.0;
           ref_bernoulli_lp_d(yt[i], sg[i], rl, rd);
@@ -260,10 +261,11 @@ void test_bernoulli_logit_block() {
       x_col[static_cast<size_t>(i + 2)] = -DBL_MAX;
       x_col[static_cast<size_t>(i + 3)] = 0.0;
     }
-    const double* x_ptrs[4] = {x_col.data(), x_col.data(), x_col.data(),
-                               x_col.data()};
-    for (int64_t nc = 1; nc <= 4; ++nc) {
-      double lps[4] = {}, ds[4] = {}, cols[8] = {};
+    const double* x_ptrs[8] = {x_col.data(), x_col.data(), x_col.data(),
+                               x_col.data(), x_col.data(), x_col.data(),
+                               x_col.data(), x_col.data()};
+    for (int64_t nc = 1; nc <= 8; ++nc) {
+      double lps[4] = {}, ds[4] = {}, cols[16] = {};
       int did_sums = -1;
       expect_true("bern pair2 assoc ok",
                   stanli::jit_fused::bernoulli_logit_block(
@@ -278,6 +280,30 @@ void test_bernoulli_logit_block() {
         expect_eq(tag + " sum", cols[c * 2] + cols[c * 2 + 1], 0.0);
       }
     }
+    // Mixed columns: finite non-zero col 0 must not be corrupted before the
+    // cold sequential recompute triggered by cancelling +-DBL_MAX in col 1.
+    {
+      std::vector<double> x_fin(N, 1.0);
+      const double* x_mix[2] = {x_fin.data(), x_col.data()};
+      double lps[4] = {}, ds[4] = {}, cols[4] = {1.5, -2.5, 3.0, -4.0};
+      int did_sums = -1;
+      expect_true("bern pair2 mixed ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt.data(), sg.data(), lp.data(), d.data(), N, x_mix, 2, 1,
+                      lps, ds, cols, &did_sums));
+      expect_true("bern pair2 mixed did_sums==1", did_sums == 1);
+      // Each row has yt=0, sg=1 => d=0.5, x_fin=1.0 => 8 even + 8 odd = 4.0
+      // each. Col 1 starts at 3.0; 3.0 + 0.5*DBL_MAX rounds to 0.5*DBL_MAX, so
+      // sequential cancellation leaves 0.0 (not 3.0, and not NaN).
+      expect_eq("bern pair2 mixed c0 a0", cols[0], 5.5);
+      expect_eq("bern pair2 mixed c0 a1", cols[1], 1.5);
+      expect_eq("bern pair2 mixed c1 a0", cols[2], 0.0);
+      expect_eq("bern pair2 mixed c1 a1", cols[3], -4.0);
+    }
+    expect_true("bern n_cols==9 rejected",
+                !stanli::jit_fused::bernoulli_logit_block(
+                    yt.data(), sg.data(), lp.data(), d.data(), N, x_ptrs, 9, 1,
+                    nullptr, nullptr, nullptr, nullptr));
   }
 
   // K == 1 Inner8 specialized kernel.
