@@ -1568,8 +1568,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             // canonical Binary op; pass_lower_elementwise_kernels later lowers
             // Add/Sub/Mul to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints
             // and Pow stays inline with its scalar operand (accumulating active
-            // scalar adjoints in descending order) without a Gather broadcast
-            // and reverse reduction.
+            // scalar adjoints in descending order) when no active scalar is
+            // shared with another op in the loop, preserving per-lane
+            // cancellation while avoiding a Gather broadcast and reduction.
             if (op.kind == OpKind::Binary && kernels &&
                 tile_len > kPairwiseBlock && f64(m, out0)) {
               const BinaryOp bo = (BinaryOp)op.sub;
@@ -1584,18 +1585,31 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                     (len(m, y) == tile_len || len(m, y) == 1) &&
                     ((len(m, x) != 1 && !spread_value(x)) ||
                      (len(m, y) != 1 && !spread_value(y)))) {
-                  const ValueId w = add_value(
-                      m, lane_type(Elem::F64,
-                                   (uint8_t)(m.type(out0).flags & kStaticVar)));
-                  const uint8_t flags = unspread_pow
-                                            ? op.flags
-                                            : (uint8_t)(op.flags & ~kMayThrow);
-                  if (flags & kMayThrow) throwers.push_back(0);
-                  emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y},
-                                           {w}, 0, unspread_pow ? op.law : 0,
-                                           flags));
-                  vec[out0.v] = w;
-                  break;
+                  auto unique_active_scalar = [&](ValueId orig, ValueId val) {
+                    if (len(m, val) != 1 || !I.act(val)) return true;
+                    if (uniform.count(orig.v) || spread.count(val.v))
+                      return false;
+                    int uses = 0;
+                    for (const auto& u : I.users[orig.v])
+                      if (I.within(I.op_region[u.first.v], loop.region_id(0)))
+                        ++uses;
+                    return uses == 1;
+                  };
+                  if (!unspread_pow || (unique_active_scalar(m.in(op, 0), x) &&
+                                        unique_active_scalar(m.in(op, 1), y))) {
+                    const ValueId w = add_value(
+                        m, lane_type(Elem::F64, (uint8_t)(m.type(out0).flags &
+                                                          kStaticVar)));
+                    const uint8_t flags =
+                        unspread_pow ? op.flags
+                                     : (uint8_t)(op.flags & ~kMayThrow);
+                    if (flags & kMayThrow) throwers.push_back(0);
+                    emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y},
+                                             {w}, 0, unspread_pow ? op.law : 0,
+                                             flags));
+                    vec[out0.v] = w;
+                    break;
+                  }
                 }
               }
             }

@@ -4082,6 +4082,53 @@ void test_vectorize_pow_unspread() {
     check_parity("pow scalar^vec extreme native", before, after, {{1.0}}, 0.0,
                  true);
   }
+  // 4) Shared active scalar across multiple Pow ops keeps a shared Gather so
+  // per-lane cancellation matches the loop (grad == 0, not -inf).
+  {
+    std::vector<double> data(2 * N);
+    for (int i = 0; i < N; ++i) {
+      data[(size_t)i] = 1e308;
+      data[(size_t)(N + i)] = -1e308;
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId base = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId z = b.data(Type::vec(N), N);
+          const auto acc =
+              b.for_loop(i32(b, 0), i32(b, N - 1),
+                         {b.constant_vec(std::vector<double>(N, 0.0))},
+                         [&](ValueId i, const std::vector<ValueId>& slot) {
+                           const ValueId p1 =
+                               b.binary(BinaryOp::Pow, base, b.extract(x, {i}));
+                           const ValueId p2 =
+                               b.binary(BinaryOp::Pow, base, b.extract(z, {i}));
+                           return std::vector<ValueId>{
+                               b.insert(slot[0], {i}, add(b, p1, p2))};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("pow shared scalar: loop vectorized", st.loops_vectorized, 1);
+    expect_count("pow shared scalar: retains shared Gather",
+                 count(after, OpKind::Gather), 1);
+    for (bool native : {false, true}) {
+      auto c = compile(after, native);
+      const Outcome r = evaluate(*c, {1.0});
+      const std::string tag =
+          native ? "pow shared scalar native" : "pow shared scalar interp";
+      expect_true(tag + " ok", !r.threw);
+      expect_true(tag + " lp", r.lp == (double)(2 * N));
+      expect_true(tag + " grad == 0", r.grad.size() == 1 && r.grad[0] == 0.0);
+    }
+    check_parity("pow shared scalar interp", before, after, {{1.0}}, 0.0);
+    check_parity("pow shared scalar native", before, after, {{1.0}}, 0.0, true);
+  }
 }
 
 }  // namespace
