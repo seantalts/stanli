@@ -12,6 +12,7 @@
 
 #include "../runtime/src/mir_reader_internal.hpp"
 #include "../runtime/src/mir_tuples.hpp"
+#include "env_helpers.hpp"
 #include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
 #include "../tools/json_value.hpp"
@@ -1346,20 +1347,20 @@ void check_multi_assign_indexed() {
     for (int jit = 0; jit < 2; ++jit) {
       if (jit && !ir::jit_available()) continue;
       if (jit) {
-        ::unsetenv("STANLI_DISABLE_JIT");
-        ::setenv("STANLI_JIT_FORCE", "1", 1);
-        ::setenv("STANLI_JIT_SYNC", "1", 1);
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
       } else {
-        ::setenv("STANLI_DISABLE_JIT", "1", 1);
-        ::unsetenv("STANLI_JIT_FORCE");
-        ::unsetenv("STANLI_JIT_SYNC");
+        test_setenv("STANLI_DISABLE_JIT", "1");
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_unsetenv("STANLI_JIT_SYNC");
       }
       ir::StanLirRunner runner(lr.program);
       double g = 0.0;
       const double lp = runner.gradient(nullptr, &theta, nullptr, &g);
-      ::unsetenv("STANLI_DISABLE_JIT");
-      ::unsetenv("STANLI_JIT_FORCE");
-      ::unsetenv("STANLI_JIT_SYNC");
+      test_unsetenv("STANLI_DISABLE_JIT");
+      test_unsetenv("STANLI_JIT_FORCE");
+      test_unsetenv("STANLI_JIT_SYNC");
       const std::string tag = label + (jit ? " jit" : " interp");
       check(std::abs(lp - want_lp) <= 1e-12 * std::max(1.0, std::abs(want_lp)),
             tag + " lp");
