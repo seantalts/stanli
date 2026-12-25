@@ -1744,7 +1744,7 @@ class Model:
                 "pathfinder", err,
                 lambda m, run: _lib.stanli_pathfinder(
                     m, _byref(opts), _dptr(vals), _dptr(lp), _dptr(lp_approx),
-                    _dptr(path), _byref(n_draws),
+                    _dptr(path), _byref(n_draws), None,
                     _byref(run.callbacks(log=True)), err, len(err)),
                 init_arr=init_arr, verbose=opts.refresh > 0,
                 show_messages=show_messages)

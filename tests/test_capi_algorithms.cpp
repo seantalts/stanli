@@ -72,8 +72,8 @@ static int call_pathfinder(stanli_model* m, const stanli_pathfinder_opts* o,
                            stanli_sample_poll_cb poll, void* poll_user,
                            int* interrupted, char* err, size_t err_len) {
   auto cb = make_cb(log, log_user, poll, poll_user, interrupted);
-  return stanli_pathfinder(m, o, values, lp, lq, path, n_draws, &cb, err,
-                           err_len);
+  return stanli_pathfinder(m, o, values, lp, lq, path, n_draws, nullptr, &cb,
+                           err, err_len);
 }
 static int call_variational(stanli_model* m, const stanli_variational_opts* o,
                             double* mean, double* values, double* lp,

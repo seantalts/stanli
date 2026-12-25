@@ -5,7 +5,6 @@ import inspect
 import numpy as np
 
 from . import _abi
-from ._output import _fmt
 from ._runtime import (
     SAMPLER_COLUMNS,
     _N_SUMMARY_STATS,
@@ -21,19 +20,6 @@ from ._variables import (
     _tuple_leaves,
     _tuple_values,
     _variable_indices,
-)
-
-
-_SUMMARY_COLUMNS = (
-    ("Mean", _abi.STANLI_STAT_MEAN, 4),
-    ("MCSE", _abi.STANLI_STAT_MCSE_MEAN, 4),
-    ("StdDev", _abi.STANLI_STAT_SD, 4),
-    ("5%", _abi.STANLI_STAT_Q5, 4),
-    ("50%", _abi.STANLI_STAT_Q50, 4),
-    ("95%", _abi.STANLI_STAT_Q95, 4),
-    ("ESS_bulk", _abi.STANLI_STAT_ESS_BULK, 0),
-    ("ESS_tail", _abi.STANLI_STAT_ESS_TAIL, 0),
-    ("R_hat", _abi.STANLI_STAT_RHAT, 3),
 )
 
 
@@ -72,14 +58,18 @@ class Summary:
                             columns=list(_SUMMARY_STATS))
 
     def __str__(self):
-        w = max([len("name")] + [len(n) for n in self.names])
-        out = ["name".ljust(w)
-               + "".join(h.rjust(11) for h, _, _ in _SUMMARY_COLUMNS)]
-        for i, n in enumerate(self.names):
-            r = self.stats[i]
-            cells = [_fmt(r[idx], prec) for _, idx, prec in _SUMMARY_COLUMNS]
-            out.append(n.ljust(w) + "".join(c.rjust(11) for c in cells))
-        return "\n".join(out)
+        n_cols = len(self.names)
+        arr = (ctypes.c_char_p * n_cols)(*[n.encode() for n in self.names])
+        stats = _as_aligned_f64(self.stats)
+        init_cap = 4096
+        buf = ctypes.create_string_buffer(init_cap)
+        need = _lib.stanli_format_summary(arr, _dptr(stats), n_cols, buf,
+                                          init_cap)
+        if need > init_cap:
+            buf = ctypes.create_string_buffer(int(need))
+            _lib.stanli_format_summary(arr, _dptr(stats), n_cols, buf,
+                                       len(buf))
+        return buf.value.decode().rstrip("\n")
 
     __repr__ = __str__
 
@@ -285,14 +275,13 @@ class Fit:
         tails go unexplored -- a failure R-hat and ESS are both blind to.
         """
         self._require_nuts("ebfmi()")
-        col = SAMPLER_COLUMNS.index("energy__")
-        e = self._post_warmup(self.sampler_stats)[:, :, col]
-        if e.shape[1] == 0:
-            return np.full(e.shape[0], np.nan)
-        num = np.square(np.diff(e, axis=1)).sum(axis=1)
-        den = np.square(e - e.mean(axis=1, keepdims=True)).sum(axis=1)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return np.where(den > 0, num / den, np.nan)
+        st = _as_aligned_f64(self._post_warmup(self.sampler_stats))
+        n_chains, n_draws = st.shape[0], st.shape[1]
+        out = np.full(n_chains, np.nan, dtype=np.float64)
+        if n_chains > 0 and _lib.stanli_ebfmi(
+                _dptr(st), n_chains, n_draws, _dptr(out)) != 0:
+            raise RuntimeError("ebfmi failed")
+        return out
 
     def summary(self, params=None):
         """Per-parameter summary. `params` selects columns by name.

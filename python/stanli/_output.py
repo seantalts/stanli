@@ -2,7 +2,6 @@
 from collections.abc import Mapping
 import ctypes
 import json
-import math
 import pathlib
 import signal
 import sys
@@ -295,14 +294,6 @@ def _stan_json_value(value):
     if isinstance(value, np.ndarray) and value.dtype == object:
         return _stan_json_value(value.tolist())
     return value
-
-
-def _fmt(v, prec=4):
-    if v is None or (isinstance(v, float) and math.isnan(v)):
-        return "nan"
-    if abs(v) >= 1e5 or (v != 0 and abs(v) < 1e-3):
-        return f"{v:.{prec}g}"
-    return f"{v:.{prec}f}"
 
 
 def _print_sample_progress(chain_id, iteration, total, warmup,

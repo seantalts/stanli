@@ -91,6 +91,8 @@ EXPORTS
   stanli_summary_stat_name
   stanli_n_summary_stats
   stanli_summary_stats
+  stanli_ebfmi
+  stanli_format_summary
   stanli_diagnose_report
   stanli_sampling_warnings
   stanli_optimize_opts_init
@@ -104,7 +106,6 @@ EXPORTS
   stanli_constrain
   stanli_walnuts_opts_init
   stanli_sample_walnuts
-  stanli_run_pathfinder
   stanli_pathfinder_init_opts_init
   stanli_pathfinder_init_opts_check
   stanli_pathfinder_inits

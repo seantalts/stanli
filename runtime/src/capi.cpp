@@ -2317,81 +2317,6 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                              cb.poll_user, cb.interrupted, err, err_len);
 }
 
-namespace {
-
-int run_pathfinder_impl(stanli_model* m, uint32_t seed, int chain_id,
-                        int num_draws, double* draws, double* lp,
-                        double* lp_approx, double* values, double* summary,
-                        stanli_path_cb cb, void* user,
-                        stanli_sample_poll_cb poll, void* poll_user,
-                        int* interrupted, char* err, size_t err_len) {
-  if (interrupted != nullptr) *interrupted = 0;
-  return guarded_interruptible(err, err_len, 1, interrupted, [&] {
-    if (m == nullptr) throw std::invalid_argument("null model");
-    Rules rules;
-    rules.chain_ids(chain_id, 1);
-    rules.at_least("num_draws", num_draws, 1);
-    if (!rules.ok()) throw std::invalid_argument(rules.problem());
-    stanli::PathfinderConfig cfg;
-    cfg.seed = seed;
-    cfg.chain_id = chain_id;
-    cfg.num_draws = num_draws;
-    if (poll != nullptr)
-      cfg.poll = [poll, poll_user] { return poll(poll_user) != 0; };
-    stanli::PathObserver observe;
-    if (cb) {
-      observe = [&](const stanli::PathIterate& it) {
-        cb((int32_t)it.iter, it.lp, user);
-      };
-    }
-    stanli::PathfinderResult r = stanli::run_pathfinder(*m->ex, cfg, observe);
-    if (r.interrupted) {
-      if (interrupted != nullptr) *interrupted = 1;
-      return 0;
-    }
-    if (r.return_code != 0) {
-      put_err(err, err_len,
-              r.message.empty() ? "pathfinder failed" : r.message.c_str());
-      return r.return_code;
-    }
-    const int64_t n = m->ex->n_params();
-    const int64_t width = row_width(*m);
-    stanli::WaRng wa_rng(seed, static_cast<unsigned>(chain_id));
-    for (size_t s = 0; s < r.draws.size(); ++s) {
-      if (poll != nullptr && poll(poll_user) != 0) {
-        if (interrupted != nullptr) *interrupted = 1;
-        return 0;
-      }
-      if (draws) copy_doubles(draws + s * n, r.draws[s].data(), n);
-      if (values)
-        write_output_row(*m, r.draws[s].data(), values + s * width, wa_rng, s);
-      if (lp) lp[s] = r.lp[s];
-      if (lp_approx) lp_approx[s] = r.lp_approx[s];
-    }
-    if (summary) {
-      summary[STANLI_PATHFINDER_KHAT] = r.khat;
-      summary[STANLI_PATHFINDER_SELECTED_ITER] = r.selected_iter;
-      summary[STANLI_PATHFINDER_SELECTED_ELBO] = r.selected_elbo;
-      summary[STANLI_PATHFINDER_ELAPSED_MS] = r.elapsed_ms;
-    }
-    return 0;
-  });
-}
-
-}  // namespace
-
-int stanli_run_pathfinder(stanli_model* m, uint32_t seed, int chain_id,
-                          int num_draws, double* draws, double* lp,
-                          double* lp_approx, double* values, double* summary,
-                          const stanli_run_callbacks* callbacks, char* err,
-                          size_t err_len) {
-  stanli_run_callbacks cb;
-  if (!read_callbacks(callbacks, &cb, err, err_len)) return 1;
-  return run_pathfinder_impl(m, seed, chain_id, num_draws, draws, lp, lp_approx,
-                             values, summary, cb.path, cb.path_user, cb.poll,
-                             cb.poll_user, cb.interrupted, err, err_len);
-}
-
 void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o) {
   if (o == nullptr) return;
   *o = stanli_pathfinder_init_opts{};
@@ -3252,6 +3177,56 @@ int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
   });
 }
 
+int stanli_ebfmi(const double* stats, int64_t n_chains, int64_t n_draws,
+                 double* out) {
+  if (n_chains < 0 || n_draws < 0) return 1;
+  if (n_chains > 0 && out == nullptr) return 1;
+  if (n_chains > 0 && n_draws > 0 && stats == nullptr) return 1;
+  return guarded(nullptr, 0, 1, [&] {
+    for (int64_t c = 0; c < n_chains; ++c) {
+      if (n_draws == 0) {
+        out[c] = std::numeric_limits<double>::quiet_NaN();
+        continue;
+      }
+      out[c] = stanli::ebfmi(
+          stats + c * n_draws * STANLI_N_SAMPLER_COLS + stanli::COL_ENERGY,
+          n_draws, STANLI_N_SAMPLER_COLS);
+    }
+    return 0;
+  });
+}
+
+int64_t stanli_format_summary(const char* const* names, const double* stats,
+                              int64_t n_cols, char* out, size_t out_len) {
+  if (n_cols < 0) return 0;
+  if (n_cols > 0 && (names == nullptr || stats == nullptr)) return 0;
+  return guarded(nullptr, 0, int64_t{0}, [&]() -> int64_t {
+    std::vector<stanli::ParamSummary> rows((size_t)n_cols);
+    for (int64_t j = 0; j < n_cols; ++j) {
+      const double* r = stats + j * STANLI_N_SUMMARY_STATS;
+      auto& p = rows[(size_t)j];
+      p.name = names[j] != nullptr ? names[j] : "";
+      p.mean = r[STANLI_STAT_MEAN];
+      p.mcse_mean = r[STANLI_STAT_MCSE_MEAN];
+      p.sd = r[STANLI_STAT_SD];
+      p.mcse_sd = r[STANLI_STAT_MCSE_SD];
+      p.q5 = r[STANLI_STAT_Q5];
+      p.q50 = r[STANLI_STAT_Q50];
+      p.q95 = r[STANLI_STAT_Q95];
+      p.ess_bulk = r[STANLI_STAT_ESS_BULK];
+      p.ess_tail = r[STANLI_STAT_ESS_TAIL];
+      p.rhat = r[STANLI_STAT_RHAT];
+    }
+    const std::string text = stanli::format_summary(rows);
+    if (out != nullptr && out_len > 0) {
+      const size_t k = std::min(text.size(), out_len - 1);
+      std::memcpy(out, text.data(), k);
+      out[k] = '\0';
+    }
+    return (int64_t)text.size() + 1;
+  });
+}
+
 int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
                                  const stanli_sample_report* reports,
                                  const double* stats, char* out,
@@ -3650,7 +3625,7 @@ int64_t stanli_pathfinder_max_draws(const stanli_pathfinder_opts* o) {
 
 int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
                       double* values, double* lp, double* lp_approx,
-                      double* path, int64_t* n_draws,
+                      double* path, int64_t* n_draws, double* summary,
                       const stanli_run_callbacks* callbacks, char* err,
                       size_t err_len) {
   if (opts == nullptr) {
@@ -3667,8 +3642,15 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
     if (n_draws != nullptr) *n_draws = 0;
     if (m == nullptr) throw std::invalid_argument("null model");
     if (stanli_pathfinder_opts_check(&o, err, err_len) != 0) return 1;
-    const stanli::AlgorithmHost host =
+    stanli::AlgorithmHost host =
         algorithm_host(m, cb.log, cb.log_user, cb.poll, cb.poll_user);
+    if (cb.path != nullptr) {
+      stanli_path_cb path_cb = cb.path;
+      void* path_user = cb.path_user;
+      host.path = [path_cb, path_user](int32_t iter, double lp_val) {
+        path_cb(iter, lp_val, path_user);
+      };
+    }
     const stanli::PathfinderRunConfig cfg = pathfinder_config(o);
     const stanli::AlgorithmResult r =
         stanli::run_pathfinder_paths(*m->ex, host, cfg);
@@ -3682,6 +3664,12 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
     copy_out(lp_approx, r.lp_approx);
     copy_out(path, r.path);
     if (n_draws != nullptr) *n_draws = r.rows();
+    if (summary != nullptr) {
+      summary[STANLI_PATHFINDER_KHAT] = r.khat;
+      summary[STANLI_PATHFINDER_SELECTED_ITER] = r.selected_iter;
+      summary[STANLI_PATHFINDER_SELECTED_ELBO] = r.selected_elbo;
+      summary[STANLI_PATHFINDER_ELAPSED_MS] = r.elapsed_ms;
+    }
     return 0;
   });
 }

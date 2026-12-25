@@ -48,6 +48,7 @@ struct PathfinderHooks {
   std::function<void()> check_interrupt;
   std::function<void(int iter, const Eigen::VectorXd& q)> on_iter;
   std::function<void(int record)> on_record;
+  std::function<void(int best_iter, double best_elbo)> on_selection;
   std::function<void(double lp_approx, double lp, double path,
                      const double* row)>
       on_draw;
@@ -493,6 +494,8 @@ inline int run_pathfinder_single(
                  "successfully");
     return stan::services::error_codes::SOFTWARE;
   }
+  if (hooks.on_selection)
+    hooks.on_selection((int)best_iteration, elbo_best.elbo);
   if (refresh > 0) {
     logger.info(path_num + "Best Iter: [" + std::to_string(best_iteration) +
                 "] ELBO (" + std::to_string(elbo_best.elbo) +

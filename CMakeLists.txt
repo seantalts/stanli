@@ -857,11 +857,12 @@ if(EMSCRIPTEN)
     _stanli_n_output_columns
     _stanli_n_unconstrained
     _stanli_output_column_name
+    _stanli_pathfinder
     _stanli_pathfinder_init_opts_check
     _stanli_pathfinder_init_opts_init
     _stanli_pathfinder_inits
+    _stanli_pathfinder_opts_init
     _stanli_run_callbacks_init
-    _stanli_run_pathfinder
     _stanli_sample
     _stanli_sample_opts_init
     _stanli_sample_walnuts
