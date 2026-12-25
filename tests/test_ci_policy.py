@@ -2481,5 +2481,52 @@ class SilentFailureGuardTest(unittest.TestCase):
             )
             self.assertEqual(extract(fake_h), ["_stanli_real_fn"])
 
+    def test_stanc_embed_build_sh_callers_use_positional_cli(self):
+        build_sh = (ROOT / "tools/stanc_embed/build.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "# Usage: tools/stanc_embed/build.sh /path/to/stanc3-src [opam-switch]",
+            build_sh,
+        )
+        self.assertIn("SRC=${1:?stanc3 source dir}", build_sh)
+        self.assertIn("SWITCH=${2:-stanc3-552}", build_sh)
+        self.assertIn("OUT_DIR=$(stanc_embed_dir)", build_sh)
+
+        nightly_steps = workflow("stan-conformance-nightly.yml")["jobs"]["inventory"]["steps"]
+        embed_step = next(
+            s for s in nightly_steps if s.get("name") == "Build embedded stanc3 archive"
+        )["run"]
+        self.assertIn(
+            'tools/stanc_embed/build.sh deps/stanc3-src "$OPAM_SWITCH"',
+            embed_step,
+        )
+        self.assertNotIn("--switch", embed_step)
+        self.assertNotIn("--out", embed_step)
+
+        runtime_step = next(
+            s for s in nightly_steps
+            if s.get("name") == "Build the public stanli Python runtime"
+        )["run"]
+        self.assertIn("-DSTANLI_EMBED_STANC=ON", runtime_step)
+        self.assertNotIn("STANLI_EMBED_STANC_DIR", runtime_step)
+
+        # Ensure no workflow or helper script passes stale flags to build.sh.
+        callers = sorted((ROOT / ".github/workflows").glob("*.yml")) + [
+            ROOT / "tools/build_web.sh",
+            ROOT / "tools/dev_setup.sh",
+            ROOT / "tools/update_stanc3.py",
+        ]
+        for path in callers:
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if "tools/stanc_embed/build.sh" in line:
+                    with self.subTest(file=str(path.relative_to(ROOT)), line=lineno):
+                        self.assertNotIn("--switch", line)
+                        self.assertNotIn("--out", line)
+
+        # Also verify STANLI_EMBED_STANC_DIR is not referenced anywhere in workflows.
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                self.assertNotIn("STANLI_EMBED_STANC_DIR", path.read_text(encoding="utf-8"))
+
 if __name__ == "__main__":
     unittest.main()
