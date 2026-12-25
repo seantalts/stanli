@@ -911,7 +911,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   // On AVX2, also maintain ONE shared F64V sum of |x| across all columns
   // (since |d[i]| <= 1, sum_i |x_{c,i}*d_i| <= sum_{c,i} |x_{c,i}|). At
   // sum_store, check both finiteness and the sound Higham worst-case error
-  // bound: 4*m*u * (sum|x| + sum|init|) <= 1e-9 * (1 + |s|), u = 2^-53. If
+  // bound: 4*m*u * (sum|x| + sum|init|) <= 1e-9 * |even + odd|, u = 2^-53. If
   // any column fails (overflow, NaN, or within-/cross-lane cancellation), a
   // cold path recomputes all columns in sequential Pair2 order from finalized
   // d[0..m) and the untouched cols_p.
@@ -1090,7 +1090,6 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const mj::Value fmax = b.cf64(1.7976931348623157e+308);
       const mj::Value four_u = b.cf64(0x1.0p-51);
       const mj::Value tol_rel = b.cf64(1e-9);
-      const mj::Value one = b.cf64(1.0);
       mj::Value s_abs = b.hadd(b.param(sum_store, 3));
       for (int c = 0; c < n_cols; ++c) {
         s_abs =
@@ -1101,20 +1100,20 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const mj::Value err_bound = b.mul(b.mul(b.i64_to_f64(m), four_u), s_abs);
       mj::Value all_ok = b.cmp(mj::Cond::Le, b.abs(s_abs), fmax);
       all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, b.abs(err_bound), fmax));
-      auto fold_checked = [&](mj::Value a, mj::Value c) {
-        const mj::Value s = b.add(a, c);
-        const mj::Value as = b.abs(s);
-        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, as, fmax));
-        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, err_bound,
-                                      b.mul(tol_rel, b.add(one, as))));
-        return s;
-      };
       mj::Value evens[8];
       mj::Value odds[8];
       for (int c = 0; c < n_cols; ++c) {
         const mj::Value acc = b.param(sum_store, col_base + c);
-        evens[c] = fold_checked(b.extract(acc, 0), b.extract(acc, 2));
-        odds[c] = fold_checked(b.extract(acc, 1), b.extract(acc, 3));
+        const mj::Value e = b.add(b.extract(acc, 0), b.extract(acc, 2));
+        const mj::Value o = b.add(b.extract(acc, 1), b.extract(acc, 3));
+        const mj::Value acomb = b.abs(b.add(e, o));
+        evens[c] = e;
+        odds[c] = o;
+        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, b.abs(e), fmax));
+        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, b.abs(o), fmax));
+        all_ok = b.band(all_ok, b.cmp(mj::Cond::Le, acomb, fmax));
+        all_ok = b.band(all_ok,
+                        b.cmp(mj::Cond::Le, err_bound, b.mul(tol_rel, acomb)));
       }
       b.br_cond(all_ok, sum_store_ok, {}, sum_recompute, {});
 

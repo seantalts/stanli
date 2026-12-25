@@ -343,7 +343,8 @@ void test_bernoulli_logit_block() {
                       yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xp, 1,
                       1, lps, ds, cols_p, &did_sums));
       expect_true("bern pair2 cancel partial did_sums==1", did_sums == 1);
-      expect_eq("bern pair2 cancel partial a0", cols_p[0], 0x1.0p49 + 1.0);
+      // Relative error vs sequential Pair2 is 1/2^49 (~1.8e-15 << 1e-9).
+      expect_ulp("bern pair2 cancel partial a0", cols_p[0], 0x1.0p49 + 1.0, 16);
       expect_eq("bern pair2 cancel partial a1", cols_p[1], 0.0);
       // Within-lane cancellation bypassing cross-lane ratio check (R2 P1):
       // [B, 0, B, 0, -B, 0, 2, 0, 6, 0, -B, 0] => exact 4.0 (not 3.0).
@@ -372,6 +373,36 @@ void test_bernoulli_logit_block() {
       expect_true("bern pair2 cancel init did_sums==1", did_sums == 1);
       expect_eq("bern pair2 cancel init a0", cols_init[0], 2.0);
       expect_eq("bern pair2 cancel init a1", cols_init[1], 0.0);
+
+      // Cancelling even/odd partials across two identical columns (R3 P1):
+      // sequential Pair2 gives even+odd == 1.0 (not 0.0).
+      std::vector<double> x_eo = {
+          kBig, -0x1.0p50, -kBig + 0x1.0p50, 0.0, 2.0, 0.0, 0.0, 0.0};
+      const double* xeo[2] = {x_eo.data(), x_eo.data()};
+      double cols_eo[4] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel eo ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xeo, 2,
+                      1, lps, ds, cols_eo, &did_sums));
+      expect_true("bern pair2 cancel eo did_sums==1", did_sums == 1);
+      for (int c = 0; c < 2; ++c)
+        expect_eq("bern pair2 cancel eo sum c=" + std::to_string(c),
+                  cols_eo[c * 2] + cols_eo[c * 2 + 1], 1.0);
+
+      // Tiny nonzero sum must not be masked by a `1 +` floor in the error
+      // bound check.
+      std::vector<double> x_tiny = {2e-12, 0.0, -2e-12, 0.0,
+                                    2e-12, 0.0, 2e-12,  0.0};
+      const double* xt[1] = {x_tiny.data()};
+      double cols_t[2] = {};
+      did_sums = -1;
+      expect_true("bern pair2 cancel tiny ok",
+                  stanli::jit_fused::bernoulli_logit_block(
+                      yt8.data(), sg8.data(), lp8.data(), d8.data(), 8, xt, 1,
+                      1, lps, ds, cols_t, &did_sums));
+      expect_true("bern pair2 cancel tiny did_sums==1", did_sums == 1);
+      expect_ulp("bern pair2 cancel tiny sum", cols_t[0] + cols_t[1], 2e-12, 2);
     }
     expect_true("bern n_cols==9 rejected",
                 !stanli::jit_fused::bernoulli_logit_block(
