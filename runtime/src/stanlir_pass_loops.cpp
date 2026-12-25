@@ -1563,29 +1563,39 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               ok = false;
               break;
             }
-            // A real add, subtract or multiply of more than kPairwiseBlock
+            // A real add, subtract, multiply or pow of more than kPairwiseBlock
             // lanes keeps any loop-invariant scalar operand unspread as a
             // canonical Binary op; pass_lower_elementwise_kernels later lowers
-            // it to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints.
-            if (op.kind == OpKind::Binary && kernels && op.law == 0 &&
-                tile_len > kPairwiseBlock && f64(m, out0) &&
-                ((BinaryOp)op.sub == BinaryOp::Add ||
-                 (BinaryOp)op.sub == BinaryOp::Sub ||
-                 (BinaryOp)op.sub == BinaryOp::Mul)) {
-              ValueId x, y;
-              if (operand(m.in(op, 0), &x, false) &&
-                  operand(m.in(op, 1), &y, false) && f64(m, x) && f64(m, y) &&
-                  (len(m, x) == tile_len || len(m, x) == 1) &&
-                  (len(m, y) == tile_len || len(m, y) == 1) &&
-                  (len(m, x) != 1 || len(m, y) != 1)) {
-                const ValueId w = add_value(
-                    m, lane_type(Elem::F64,
-                                 (uint8_t)(m.type(out0).flags & kStaticVar)));
-                emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y}, {w},
-                                         0, 0,
-                                         (uint8_t)(op.flags & ~kMayThrow)));
-                vec[out0.v] = w;
-                break;
+            // Add/Sub/Mul to OP_ADD/OP_SUB/OP_MUL with pairwise scalar adjoints
+            // and Pow stays inline with its scalar operand without a Gather
+            // broadcast and reverse reduction.
+            if (op.kind == OpKind::Binary && kernels &&
+                tile_len > kPairwiseBlock && f64(m, out0)) {
+              const BinaryOp bo = (BinaryOp)op.sub;
+              const bool unspread_pow = bo == BinaryOp::Pow;
+              if (unspread_pow ||
+                  (op.law == 0 && (bo == BinaryOp::Add || bo == BinaryOp::Sub ||
+                                   bo == BinaryOp::Mul))) {
+                ValueId x, y;
+                if (operand(m.in(op, 0), &x, false) &&
+                    operand(m.in(op, 1), &y, false) && f64(m, x) && f64(m, y) &&
+                    (len(m, x) == tile_len || len(m, x) == 1) &&
+                    (len(m, y) == tile_len || len(m, y) == 1) &&
+                    ((len(m, x) != 1 && !spread_value(x)) ||
+                     (len(m, y) != 1 && !spread_value(y)))) {
+                  const ValueId w = add_value(
+                      m, lane_type(Elem::F64,
+                                   (uint8_t)(m.type(out0).flags & kStaticVar)));
+                  const uint8_t flags = unspread_pow
+                                            ? op.flags
+                                            : (uint8_t)(op.flags & ~kMayThrow);
+                  if (flags & kMayThrow) throwers.push_back(0);
+                  emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y},
+                                           {w}, 0, unspread_pow ? op.law : 0,
+                                           flags));
+                  vec[out0.v] = w;
+                  break;
+                }
               }
             }
             vector<ValueId> ins;
@@ -2159,7 +2169,6 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             for (int k = 0; k < loop.n_out; ++k)
               if (m.in(op, 0) == body_args[(size_t)k + 1]) slot = k;
             if (slot < 0 || !single_element_insert(m, op) ||
-                !lane_index(op, 1, op.n_in - 2, m.type(m.in(op, 0))) ||
                 m.in(m.op(yield_op), slot) != m.out(op, 0) ||
                 slot_value[(size_t)slot].valid()) {
               ok = false;
@@ -2167,11 +2176,86 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             }
             const ValueId v = m.in(op, op.n_in - 1);
             const auto it = vec.find(v.v);
-            if (it == vec.end() || m.type(v).elem != m.type(m.in(op, 0)).elem) {
+            const Type slot_t = m.type(m.in(op, 0));
+            if (it == vec.end() || m.type(v).elem != slot_t.elem) {
               ok = false;
               break;
             }
-            slot_value[(size_t)slot] = it->second;
+            if (lane_index(op, 1, op.n_in - 2, slot_t)) {
+              slot_value[(size_t)slot] = it->second;
+              break;
+            }
+            // A flat single-index Insert at a known-data bijection
+            // perm[0..trip-1] writes each trip's lane to a unique element.
+            // Invert the permutation and Gather once instead of keeping the
+            // scalar loop: each source lane receives exactly one pullback
+            // contribution.
+            if (op.n_in != 3 || slot_t.size() != trip ||
+                carried_reads[(size_t)slot] != 0 ||
+                m.type(m.in(op, 1)).elem != Elem::I32) {
+              ok = false;
+              break;
+            }
+            const vector<double>* at = known_of(m.in(op, 1));
+            if (!at || at->size() != (size_t)trip) {
+              ok = false;
+              break;
+            }
+            vector<uint8_t> seen((size_t)trip, 0);
+            vector<double> inv_perm((size_t)trip);
+            bool identity = true;
+            bool bij = true;
+            for (int64_t k = 0; k < trip; ++k) {
+              const double raw = (*at)[(size_t)k];
+              if (!std::isfinite(raw) || std::floor(raw) != raw || raw < 0.0 ||
+                  raw >= (double)trip) {
+                bij = false;
+                break;
+              }
+              const int64_t dst = (int64_t)raw;
+              if (seen[(size_t)dst]) {
+                bij = false;
+                break;
+              }
+              seen[(size_t)dst] = 1;
+              inv_perm[(size_t)dst] = (double)k;
+              if (dst != k) identity = false;
+            }
+            if (!bij) {
+              ok = false;
+              break;
+            }
+            if (identity) {
+              slot_value[(size_t)slot] = it->second;
+              break;
+            }
+            ValueId src = it->second;
+            const uint8_t sflags = (uint8_t)(m.type(src).flags & kStaticVar);
+            const Type vt = Type::vec((int32_t)trip, slot_t.elem);
+            if (m.type(src).rank != 1) {
+              Type flat_t = vt;
+              flat_t.flags = sflags;
+              const ValueId flat = add_value(m, flat_t);
+              emitted.push_back(add_op(m, OpKind::Reshape, 0, {src}, {flat}));
+              src = flat;
+            }
+            const auto ic = new_const(m, Type::vec((int32_t)trip, Elem::I32),
+                                      inv_perm.data());
+            emitted.push_back(ic.first);
+            Type gt = vt;
+            gt.flags = sflags;
+            const ValueId g = add_value(m, gt);
+            emitted.push_back(
+                add_op(m, OpKind::Gather, 0, {src, ic.second}, {g}));
+            if (same_shape(gt, slot_t)) {
+              slot_value[(size_t)slot] = g;
+            } else {
+              Type out_t = slot_t;
+              out_t.flags = sflags;
+              const ValueId w = add_value(m, out_t);
+              emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+              slot_value[(size_t)slot] = w;
+            }
             break;
           }
           case OpKind::TargetAdd: {
