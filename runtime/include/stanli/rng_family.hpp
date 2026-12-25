@@ -106,6 +106,9 @@ enum class LibraryRng : uint8_t {
   InvWishart,
   InvWishartCholesky,
   BernoulliLogitGlm,
+  BernoulliLogitGlmScalar,
+  MultiNormalPrec,
+  MatrixNormalPrec,
 };
 static_assert(static_cast<uint8_t>(ScalarRng::VonMises) <
                   static_cast<uint8_t>(LibraryRng::Multinomial),

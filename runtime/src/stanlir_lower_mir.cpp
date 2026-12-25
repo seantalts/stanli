@@ -6393,7 +6393,8 @@ std::optional<Val> Lowerer::log_sum_exp_range(const mir::Expr& e) {
 
 Val Lowerer::rng(const mir::Expr& e) {
   // Only generated quantities (or blocks with allow_rng, such as transformed
-  // data) draw. A callback or a standalone function has no generator bound.
+  // data or opt-in standalone compilations) draw. A callback has no generator
+  // bound.
   if (!opts.in_write_array && !opts.allow_rng)
     refuse("random number generator " + e.name +
            " outside generated "
@@ -6491,9 +6492,18 @@ Val Lowerer::rng(const mir::Expr& e) {
     if (args.size() != spec->arity)
       refuse(e.name + ": expected " + std::to_string(spec->arity) +
              " arguments");
-    // multi_student_t_rng also takes an array of locations, which Stan Math
-    // draws in one call: one mixing variable for all of them. idata gives
-    // the location argument the number of locations and their length.
+    if (spec->family == LibraryRng::BernoulliLogitGlm &&
+        e.args[1].unsized.depth == 0 &&
+        (e.args[1].unsized.leaf == mir::UnsizedLeaf::Real ||
+         e.args[1].unsized.leaf == mir::UnsizedLeaf::Int) &&
+        args[1].scalar()) {
+      spec = library_rng_spec(
+          static_cast<uint8_t>(LibraryRng::BernoulliLogitGlmScalar));
+      if (!spec) refuse(e.name + ": scalar intercept kernel is unavailable");
+    }
+    // multi_student_t_rng and multi_normal_prec_rng also take an array of
+    // locations, which Stan Math draws in one call. idata gives the location
+    // argument the number of locations and their length.
     const bool student_t = spec->family == LibraryRng::MultiStudentT ||
                            spec->family == LibraryRng::MultiStudentTCholesky;
     const bool locations = student_t && args.size() > 1 &&
@@ -6502,12 +6512,20 @@ Val Lowerer::rng(const mir::Expr& e) {
                            (args[1].leaf == ViewKind::Vector ||
                             args[1].leaf == ViewKind::RowVector) &&
                            !args[1].dims.empty() && args[1].dims[0] > 0;
-    const bool row_design = spec->family == LibraryRng::BernoulliLogitGlm;
+    const bool prec_locations =
+        spec->family == LibraryRng::MultiNormalPrec && !args.empty() &&
+        args[0].kind == ViewKind::Array && args[0].array_depth() == 1 &&
+        (args[0].leaf == ViewKind::Vector ||
+         args[0].leaf == ViewKind::RowVector) &&
+        !args[0].dims.empty() && args[0].dims[0] > 0;
+    const bool row_design = spec->family == LibraryRng::BernoulliLogitGlm ||
+                            spec->family == LibraryRng::BernoulliLogitGlmScalar;
     for (size_t k = 0; k < spec->arity; ++k) {
       const mir::UnsizedView& type = e.args[k].unsized;
       const bool scalar_type = type.leaf == mir::UnsizedLeaf::Real ||
                                type.leaf == mir::UnsizedLeaf::Int;
-      const bool location_array = locations && k == 1;
+      const bool location_array =
+          (locations && k == 1) || (prec_locations && k == 0);
       bool matches = type.depth == (location_array ? 1u : 0u);
       switch (spec->args[k]) {
         case RngArgumentKind::Real:
@@ -6577,7 +6595,15 @@ Val Lowerer::rng(const mir::Expr& e) {
         cols = idata[3];
         break;
       case LibraryRng::BernoulliLogitGlm:
+      case LibraryRng::BernoulliLogitGlmScalar:
         rows = idata[0];
+        break;
+      case LibraryRng::MultiNormalPrec:
+        rows = args[0].len;
+        break;
+      case LibraryRng::MatrixNormalPrec:
+        rows = idata[0];
+        cols = idata[1];
         break;
     }
     switch (spec->result) {
@@ -6600,6 +6626,10 @@ Val Lowerer::rng(const mir::Expr& e) {
           out.kind = ViewKind::Array;
           out.leaf = ViewKind::Vector;
           out.dims = {idata[2], idata[3]};
+        } else if (prec_locations) {
+          out.kind = ViewKind::Array;
+          out.leaf = ViewKind::Vector;
+          out.dims = {idata[0], idata[1]};
         }
         break;
       case RngResultKind::Matrix:
@@ -11315,7 +11345,7 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool fold_reals) {
+                                        bool fold_reals, bool allow_rng) {
   if (f.arg_names.size() != args.size() ||
       f.arg_views.size() != f.arg_names.size())
     return refused("standalone function arguments do not match its formals");
@@ -11330,6 +11360,7 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
     Lowerer L(*m, &funs);
     L.opts.funs = &funs;
     L.opts.fold_reals = fold_reals;
+    L.opts.allow_rng = allow_rng;
     L.roll_first_ = true;
     L.unroll_loops_ = &unroll_loops;
     L.version_stmts_ = &version_stmts;

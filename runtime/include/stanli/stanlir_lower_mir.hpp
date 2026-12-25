@@ -367,7 +367,8 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool fold_reals = false);
+                                        bool fold_reals = false,
+                                        bool allow_rng = false);
 
 // One parameter leaf as transform_inits reads and writes it.
 struct TransformInitsParam {
