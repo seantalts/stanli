@@ -7,8 +7,11 @@
 #include <stan/math/prim/err/check_flag_sundials.hpp>
 
 #include <cvodes/cvodes.h>
+#include <nvector/nvector_serial.h>
+#include <sunlinsol/sunlinsol_dense.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -126,6 +129,111 @@ inline void set_cvodes_options(void* cvodes_mem, long max_num_steps) {
   CHECK_CVODES_CALL(CVodeSetMaxErrTestFails(cvodes_mem, max_err_test_fails));
   long max_conv_fails = 50;  // NOLINT(runtime/int)
   CHECK_CVODES_CALL(CVodeSetMaxConvFails(cvodes_mem, max_conv_fails));
+}
+
+namespace solver_detail {
+
+inline int fixed_dense_setup_1(SUNLinearSolver S, SUNMatrix A) {
+  if (!A || !S) return SUNLS_MEM_NULL;
+  auto* c = static_cast<SUNLinearSolverContent_Dense>(S->content);
+  if (SUNMatGetID(A) != SUNMATRIX_DENSE) {
+    c->last_flag = SUNLS_ILL_INPUT;
+    return SUNLS_ILL_INPUT;
+  }
+  double* d = SM_DATA_D(A);
+  if (!d) {
+    c->last_flag = SUNLS_MEM_FAIL;
+    return SUNLS_MEM_FAIL;
+  }
+  if (d[0] == 0.0) {
+    c->last_flag = 1;
+    return SUNLS_LUFACT_FAIL;
+  }
+  c->last_flag = 0;
+  return SUNLS_SUCCESS;
+}
+
+inline int fixed_dense_solve_1(SUNLinearSolver S, SUNMatrix A, N_Vector x,
+                               N_Vector b, realtype) {
+  if (!A || !S || !x || !b) return SUNLS_MEM_NULL;
+  auto* c = static_cast<SUNLinearSolverContent_Dense>(S->content);
+  NV_DATA_S(x)[0] = NV_DATA_S(b)[0] / SM_DATA_D(A)[0];
+  c->last_flag = SUNLS_SUCCESS;
+  return SUNLS_SUCCESS;
+}
+
+inline int fixed_dense_setup_2(SUNLinearSolver S, SUNMatrix A) {
+  if (!A || !S) return SUNLS_MEM_NULL;
+  auto* c = static_cast<SUNLinearSolverContent_Dense>(S->content);
+  if (SUNMatGetID(A) != SUNMATRIX_DENSE) {
+    c->last_flag = SUNLS_ILL_INPUT;
+    return SUNLS_ILL_INPUT;
+  }
+  double* d = SM_DATA_D(A);
+  sunindextype* p = c->pivots;
+  if (!d || !p) {
+    c->last_flag = SUNLS_MEM_FAIL;
+    return SUNLS_MEM_FAIL;
+  }
+  double a00 = d[0], a10 = d[1], a01 = d[2], a11 = d[3];
+  const sunindextype l = (std::fabs(a10) > std::fabs(a00)) ? 1 : 0;
+  p[0] = l;
+  if ((l ? a10 : a00) == 0.0) {
+    c->last_flag = 1;
+    return SUNLS_LUFACT_FAIL;
+  }
+  if (l != 0) {
+    std::swap(a00, a10);
+    std::swap(a01, a11);
+  }
+  a10 *= (1.0 / a00);
+  if (a01 != 0.0) a11 -= a01 * a10;
+  p[1] = 1;
+  d[0] = a00;
+  d[1] = a10;
+  d[2] = a01;
+  d[3] = a11;
+  if (a11 == 0.0) {
+    c->last_flag = 2;
+    return SUNLS_LUFACT_FAIL;
+  }
+  c->last_flag = 0;
+  return SUNLS_SUCCESS;
+}
+
+inline int fixed_dense_solve_2(SUNLinearSolver S, SUNMatrix A, N_Vector x,
+                               N_Vector b, realtype) {
+  if (!A || !S || !x || !b) return SUNLS_MEM_NULL;
+  auto* c = static_cast<SUNLinearSolverContent_Dense>(S->content);
+  const double* d = SM_DATA_D(A);
+  const sunindextype* p = c->pivots;
+  const double* bv = NV_DATA_S(b);
+  double b0 = bv[0], b1 = bv[1];
+  if (p[0] != 0) std::swap(b0, b1);
+  b1 -= d[1] * b0;
+  b1 /= d[3];
+  b0 -= d[2] * b1;
+  b0 /= d[0];
+  double* xv = NV_DATA_S(x);
+  xv[0] = b0;
+  xv[1] = b1;
+  c->last_flag = SUNLS_SUCCESS;
+  return SUNLS_SUCCESS;
+}
+
+}  // namespace solver_detail
+
+// Replace SUNLinSol_Dense setup/solve with fixed-size bit-identical routines
+// for 1x1 and 2x2 dense systems (avoiding generic GETRF/GETRS loop overhead).
+inline void use_fixed_dense_linsol(SUNLinearSolver ls, sunindextype n) {
+  if (!ls || !ls->ops || SUNLinSolGetID(ls) != SUNLINEARSOLVER_DENSE) return;
+  if (n == 1) {
+    ls->ops->setup = &solver_detail::fixed_dense_setup_1;
+    ls->ops->solve = &solver_detail::fixed_dense_solve_1;
+  } else if (n == 2) {
+    ls->ops->setup = &solver_detail::fixed_dense_setup_2;
+    ls->ops->solve = &solver_detail::fixed_dense_solve_2;
+  }
 }
 
 }  // namespace stanli

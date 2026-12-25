@@ -1040,6 +1040,7 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
       cache.reset();
       throw std::runtime_error("SUNLinSol_Dense failed to allocate memory");
     }
+    use_fixed_dense_linsol(cache.LS, n_states);
     if (n_sens > 0) {
       cache.nv_state_sens = N_VCloneEmptyVectorArray(n_sens, cache.nv_state);
       if (cache.nv_state_sens == nullptr) {
