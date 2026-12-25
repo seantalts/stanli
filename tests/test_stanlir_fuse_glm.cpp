@@ -396,9 +396,21 @@ Built build_fused(const Case& c, const Values& v) {
   g.idata_pool.push_back(std::move(idata));
   fused.idata = g.idata_pool.back().data();
   fused.n_idata = (int64_t)g.idata_pool.back().size();
-  if (c.fam == GlmFamily::PoissonLog || c.fam == GlmFamily::NegBinomial2Log) {
-    auto od = std::make_shared<FusedGlmOutcomeData>(
+  std::shared_ptr<FusedGlmOutcomeData> od;
+  if (c.fam == GlmFamily::PoissonLog || c.fam == GlmFamily::NegBinomial2Log)
+    od = std::make_shared<FusedGlmOutcomeData>(
         fused_glm_outcome_data(c.fam, v.y_int.data(), c.N));
+  for (int k = 0; k < c.gathers && k < 2; ++k) {
+    const std::vector<int>& Jk = k ? v.J2 : v.J1;
+    const ZKind zk = k ? c.z2 : c.z1;
+    const int64_t G = k ? c.G2 : c.G1;
+    if (!c.sorted_j && zk == kNoZ && c.N > kPlainSumMax * G && G > 0 &&
+        G <= kScatterLaneSlotsMax) {
+      if (!od) od = std::make_shared<FusedGlmOutcomeData>();
+      od->groups[k] = build_fused_glm_group_index(Jk.data(), c.N, G);
+    }
+  }
+  if (od) {
     fused.udata = od.get();
     g.udata_pool.push_back(std::move(od));
   }
@@ -2127,6 +2139,48 @@ void check_bernoulli_bounded_scatter() {
     c.N = sh.N;
     c.K = 5;
     check(c);
+  }
+  // Cancelling Bernoulli residuals on valid interior logits: each group gets
+  // +0.5 and -0.5 cancelling around 98 residuals near 2^-55. Uncompensated
+  // summation loses the entire gradient (returns 0).
+  {
+    const int64_t N = 400, G = 2, K = 1;
+    Case c = base_case("bern_scatter cancelling residuals",
+                       GlmFamily::BernoulliLogit);
+    c.gathers = 1;
+    c.has_a = false;
+    c.base_vec = false;
+    c.base_param = false;
+    c.z1 = kNoZ;
+    c.sorted_j = false;
+    c.G1 = G;
+    c.N = N;
+    c.K = K;
+    Values v = values_of(c);
+    v.base = {0.0};
+    v.beta = {1.0};
+    v.r1 = {0.0, 0.0};
+    const double logit_hi = 55.0 * std::log(2.0);
+    for (int64_t n = 0; n < N; ++n) {
+      v.J1[(size_t)n] = static_cast<int>(n % G);
+      v.X[(size_t)n] = (n < 4 || n >= 396) ? 0.0 : logit_hi;
+      v.y_int[(size_t)n] = n >= 396 ? 0 : 1;
+    }
+    const Built u = build(c, v);
+    const Built f = build_fused(c, v);
+    const Run ru = run(u.g, u, v);
+    const Run rf = run(f.g, f, v);
+    const int64_t ur = param_offset(u.g, u.r1);
+    const int64_t fr = param_offset(f.g, f.r1);
+    expect_true("bern_scatter cancelling: non-zero ref",
+                std::fabs(ru.grad[(size_t)ur]) > 1e-15 &&
+                    std::fabs(ru.grad[(size_t)(ur + 1)]) > 1e-15);
+    for (int64_t j = 0; j < G; ++j) {
+      const double got = rf.grad[(size_t)(fr + j)];
+      const double want = ru.grad[(size_t)(ur + j)];
+      expect_true("bern_scatter cancelling g" + std::to_string(j),
+                  std::fabs(got - want) <= 1e-3 * std::fabs(want));
+    }
   }
 }
 

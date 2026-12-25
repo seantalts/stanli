@@ -2097,7 +2097,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
   if (double* adj = ctx.in_adj[2].data)
     if (!s.base_vec && !base_data) scalar_bwd(adj);
   if (double* adj = role_adj(ctx, R[kRoleA])) scalar_bwd(adj);
-  const auto gather_bwd = [&](const FusedGlmRoleRef& rr,
+  const auto gather_bwd = [&](int gather_idx, const FusedGlmRoleRef& rr,
                               const FusedGlmRoleRef& zr, const double* r,
                               const double* Z, bool z_vec, const int* J,
                               int64_t G, const double* part, bool zdata) {
@@ -2111,27 +2111,48 @@ void fused_glm_bwd(KernelCtx& ctx) {
         return Z ? v(n) * Z[z_vec ? n : 0] : v(n);
       };
       if (N > kPlainSumMax * G) {
-        if (s.family == GlmFamily::BernoulliLogit && !Z && G > 0 &&
-            G <= kScatterLaneSlotsMax && std::isfinite(w)) {
-          // Bernoulli d[n] = y[n] - p[n] satisfies |d[n]| <= 1, so a 4-lane
-          // uncompensated scatter keeps rounding error bounded (~N/(4*G)*eps)
-          // while eliminating Knuth TwoSum and error-array traffic.
-          constexpr int L = 4;
-          ScratchMark mark(ctx_scratch(ctx));
-          double* sum = mark.alloc_zero<double>(static_cast<size_t>(L * G));
-          int64_t n = 0;
-          while (n + L <= N) {
-            sum[J[n]] += d[n];
-            sum[G + J[n + 1]] += d[n + 1];
-            sum[2 * G + J[n + 2]] += d[n + 2];
-            sum[3 * G + J[n + 3]] += d[n + 3];
-            n += L;
-          }
-          for (int l = 0; n < N; ++n, ++l) sum[l * G + J[n]] += d[n];
+        const FusedGlmGroupIndex* gi =
+            (s.outcome && !Z && std::isfinite(w) &&
+             s.outcome->groups[gather_idx].offsets.size() ==
+                 static_cast<size_t>(G) + 1 &&
+             s.outcome->groups[gather_idx].rows.size() ==
+                 static_cast<size_t>(N))
+                ? &s.outcome->groups[gather_idx]
+                : nullptr;
+        if (gi != nullptr) {
+          // Pre-grouped CSR compensated reduction: keeps 4 independent Knuth
+          // TwoSum accumulators in registers with zero random stores, while
+          // preserving full compensated accuracy under cancellation (for
+          // example, +0.5/-0.5 around 2^-55).
+          const int32_t* offsets = gi->offsets.data();
+          const int32_t* row_idx = gi->rows.data();
           for (int64_t j = 0; j < G; ++j) {
-            const double s01 = sum[j] + sum[G + j];
-            const double s23 = sum[2 * G + j] + sum[3 * G + j];
-            adj[j] += w * (s01 + s23);
+            const int32_t lo = offsets[j], hi = offsets[j + 1];
+            double s_lane[4] = {}, e_lane[4] = {};
+            int32_t p = lo;
+            while (p + 4 <= hi) {
+              const double x0 = d[row_idx[p]];
+              const double x1 = d[row_idx[p + 1]];
+              const double x2 = d[row_idx[p + 2]];
+              const double x3 = d[row_idx[p + 3]];
+              two_sum_into(s_lane[0], x0, e_lane[0]);
+              two_sum_into(s_lane[1], x1, e_lane[1]);
+              two_sum_into(s_lane[2], x2, e_lane[2]);
+              two_sum_into(s_lane[3], x3, e_lane[3]);
+              p += 4;
+            }
+            for (int l = 0; p < hi; ++p, ++l)
+              two_sum_into(s_lane[l], d[row_idx[p]], e_lane[l]);
+            const double tot = combine_lanes(s_lane, e_lane);
+            if (std::isfinite(tot)) [[likely]] {
+              adj[j] += w * tot;
+            } else {
+              // Cold replay in original ascending row order.
+              double sv = 0.0, er = 0.0;
+              for (int32_t q = lo; q < hi; ++q)
+                two_sum_finite_into(sv, d[row_idx[q]], er);
+              adj[j] += w * (std::isfinite(sv) ? sv + er : sv);
+            }
           }
         } else {
           scatter_add(
@@ -2156,10 +2177,10 @@ void fused_glm_bwd(KernelCtx& ctx) {
     }
   };
   if (s.n_gathers >= 1)
-    gather_bwd(R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
+    gather_bwd(0, R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
                valid_bits & 2 ? sc.part1 : nullptr, z_data[0]);
   if (s.n_gathers >= 2)
-    gather_bwd(R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.L.J2, s.G2,
+    gather_bwd(1, R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.L.J2, s.G2,
                valid_bits & 4 ? sc.part2 : nullptr, z_data[1]);
 }
 
