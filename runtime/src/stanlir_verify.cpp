@@ -4,6 +4,7 @@
 #include <stanli/message_sink.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_block_plan.hpp>
+#include "stanlir_seq_lse_match.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -2982,118 +2983,18 @@ struct Verifier {
       };
       index_defs(index_defs, f.body);
     }
-    auto const_scalar = [&](ValueId v, double* out) -> bool {
-      if (!v.valid() || v.v >= m.types.size() || m.types[v.v].size() != 1)
-        return false;
-      const OpId oi = def_op[v.v];
-      if (!oi.valid()) return false;
-      const Op op = m.op(oi);
-      if (op.kind != OpKind::Const || op.n_out != 1 || op.aux >= m.pool.size())
-        return false;
-      *out = m.pool[op.aux];
-      return true;
-    };
     auto is_matching_ranged_lse = [&](const Op& op, uint32_t c,
                                       const RangeInit& ri) -> bool {
       if (!ri.valid || op.kind != OpKind::CallKernel ||
           (op.sub != static_cast<uint16_t>(KernelCall::BackwardPop) &&
            op.sub != static_cast<uint16_t>(KernelCall::BackwardRead)) ||
           (op.flags & kCompensated) != 0 || op.law != 3 || op.n_in < 6 ||
-          op.aux >= m.sites.size() ||
-          m.sites[op.aux].opcode != OP_LOG_SUM_EXP) {
+          !seq_lse::is_lse_site(m, op.aux)) {
         return false;
       }
       return cell_of(m.in(op, 0)) == c && cell_of(m.in(op, 1)) != c &&
              cell_of(m.in(op, 2)) != c && m.in(op, 4).v == ri.lo.v &&
              m.in(op, 5).v == ri.hi.v;
-    };
-    auto strip_check = [&](ValueId v) -> ValueId {
-      for (int step = 0; step < 4 && v.valid() && v.v < def_op.size(); ++step) {
-        const OpId oi = def_op[v.v];
-        if (!oi.valid()) break;
-        const Op d = m.op(oi);
-        if (d.kind == OpKind::CheckIndex && d.n_in == 1)
-          v = m.in(d, 0);
-        else
-          break;
-      }
-      return v;
-    };
-    auto is_int_offset = [&](ValueId v, ValueId base, double delta) -> bool {
-      v = strip_check(v);
-      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
-        return false;
-      const Op d = m.op(def_op[v.v]);
-      if (d.kind != OpKind::Binary || d.n_in != 2) return false;
-      double cval = 0.0;
-      if (static_cast<BinaryOp>(d.sub) == BinaryOp::IAdd) {
-        return (strip_check(m.in(d, 0)).v == base.v &&
-                const_scalar(m.in(d, 1), &cval) && cval == delta) ||
-               (strip_check(m.in(d, 1)).v == base.v &&
-                const_scalar(m.in(d, 0), &cval) && cval == delta);
-      }
-      if (static_cast<BinaryOp>(d.sub) == BinaryOp::ISub) {
-        return strip_check(m.in(d, 0)).v == base.v &&
-               const_scalar(m.in(d, 1), &cval) && cval == -delta;
-      }
-      return false;
-    };
-    auto is_bound_from_const = [&](ValueId v, double want) -> bool {
-      double x = 0.0;
-      if (const_scalar(v, &x) && x == want) return true;
-      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
-        return false;
-      const Op d = m.op(def_op[v.v]);
-      if (d.kind == OpKind::Cast &&
-          static_cast<CastOp>(d.sub) == CastOp::ToF64 && d.n_in == 1) {
-        v = m.in(d, 0);
-        if (const_scalar(v, &x) && x == want) return true;
-        if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
-          return false;
-      }
-      const Op d2 = m.op(def_op[v.v]);
-      if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
-      int slot = -1;
-      for (int k = 0; k < d2.n_out; ++k)
-        if (m.out(d2, k).v == v.v) slot = k;
-      if (slot < 0) return false;
-      for (int arm = 0; arm < 2; ++arm) {
-        const auto& ops = m.regions[d2.region_id(arm).v].ops;
-        if (ops.empty()) return false;
-        const Op yop = m.op(ops.back());
-        if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
-            !const_scalar(m.in(yop, slot), &x) || x != want)
-          return false;
-      }
-      return true;
-    };
-    auto is_bound_from_k = [&](ValueId v, ValueId k_out) -> bool {
-      if (strip_check(v).v == k_out.v) return true;
-      if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
-        return false;
-      const Op d = m.op(def_op[v.v]);
-      if (d.kind == OpKind::Cast &&
-          static_cast<CastOp>(d.sub) == CastOp::ToF64 && d.n_in == 1) {
-        v = m.in(d, 0);
-        if (strip_check(v).v == k_out.v) return true;
-        if (!v.valid() || v.v >= def_op.size() || !def_op[v.v].valid())
-          return false;
-      }
-      const Op d2 = m.op(def_op[v.v]);
-      if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
-      int slot = -1;
-      for (int k = 0; k < d2.n_out; ++k)
-        if (m.out(d2, k).v == v.v) slot = k;
-      if (slot < 0) return false;
-      for (int arm = 0; arm < 2; ++arm) {
-        const auto& ops = m.regions[d2.region_id(arm).v].ops;
-        if (ops.empty()) return false;
-        const Op yop = m.op(ops.back());
-        if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
-            strip_check(m.in(yop, slot)).v != k_out.v)
-          return false;
-      }
-      return true;
     };
     // Dynamic InsertPull on a RangeInit cell is only allowed when it matches
     // the proven sequential-Insert + While -> OP_LOG_SUM_EXP(1, k_out) pattern:
@@ -3126,8 +3027,8 @@ struct Verifier {
           wop.n_regions != 2 || m.out(wop, 1).v != ri.lse_vec.v)
         return false;
       double k_init_v = 0.0;
-      if (!const_scalar(m.in(wop, 0), &k_init_v) || k_init_v < 2.0 ||
-          k_init_v > 16.0 || k_init_v != std::floor(k_init_v))
+      if (!seq_lse::const_exact(m, def_op, m.in(wop, 0), &k_init_v) ||
+          k_init_v < 2.0 || k_init_v > 16.0 || k_init_v != std::floor(k_init_v))
         return false;
       const int64_t k_init = static_cast<int64_t>(k_init_v);
       const ValueId k_out = m.out(wop, 0);
@@ -3138,15 +3039,8 @@ struct Verifier {
         if (saw_fwd_lse) return;
         for (OpId oi : m.regions[cr.v].ops) {
           const Op q = m.op(oi);
-          if (q.kind == OpKind::CallKernel &&
-              (q.sub == static_cast<uint16_t>(KernelCall::Forward) ||
-               q.sub ==
-                   static_cast<uint16_t>(KernelCall::ForwardSaveScratch)) &&
-              q.n_in == 3 && q.aux < m.sites.size() &&
-              m.sites[q.aux].opcode == OP_LOG_SUM_EXP &&
-              m.in(q, 0).v == ri.lse_vec.v &&
-              is_bound_from_const(m.in(q, 1), 1.0) &&
-              is_bound_from_k(m.in(q, 2), k_out)) {
+          if (seq_lse::is_ranged_lse_call(m, def_op, q, ri.lse_vec, k_out,
+                                          /*allow_bwd=*/false)) {
             saw_fwd_lse = true;
             return;
           }
@@ -3163,67 +3057,43 @@ struct Verifier {
         if (!cur.valid() || cur.v >= def_op.size() || !def_op[cur.v].valid())
           return false;
         const Op ins = m.op(def_op[cur.v]);
-        if (ins.kind != OpKind::Insert || ins.n_in != 3 || ins.n_out != 1 ||
-            (ins.law & (kInsertRun | kInsertSaveOld)) != 0 || cell_of(cur) != c)
+        if (!seq_lse::is_plain_insert(ins) || ins.n_out != 1 ||
+            cell_of(cur) != c)
           return false;
         double ins_idx = 0.0;
-        if (!const_scalar(m.in(ins, 1), &ins_idx) ||
+        if (!seq_lse::const_exact(m, def_op, m.in(ins, 1), &ins_idx) ||
             ins_idx != static_cast<double>(t))
           return false;
         if (cur.v == src.v) {
-          double pull_idx = 0.0;
-          return const_scalar(idx, &pull_idx) && pull_idx == ins_idx;
+          return seq_lse::is_const_eq(m, def_op, idx, ins_idx);
         }
         cur = m.in(ins, 0);
       }
       // Otherwise src must be the While body's conditional Insert at k_next-1.
-      const RegionId body_r = wop.region_id(1);
-      if (m.regions[body_r.v].args.size() != 3 ||
-          m.regions[body_r.v].ops.empty())
-        return false;
-      const Op by = m.op(m.regions[body_r.v].ops.back());
-      if (by.kind != OpKind::Yield || by.n_in != 3) return false;
-      const ValueId k_b = m.regions[body_r.v].args[0];
-      const ValueId k_next = m.in(by, 0), vec_next = m.in(by, 1);
-      if (!is_int_offset(k_next, k_b, 1.0) || !vec_next.valid() ||
-          vec_next.v >= def_op.size() || !def_op[vec_next.v].valid())
-        return false;
-      const Op if_op = m.op(def_op[vec_next.v]);
-      if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 2)
-        return false;
-      const auto& then_ops = m.regions[if_op.region_id(0).v].ops;
-      if (then_ops.empty()) return false;
-      const Op ty = m.op(then_ops.back());
-      if (ty.kind != OpKind::Yield || ty.n_in != 2) return false;
-      const ValueId ins_v = m.in(ty, 0);
-      if (src.v != ins_v.v || !ins_v.valid() || ins_v.v >= def_op.size() ||
-          !def_op[ins_v.v].valid())
-        return false;
-      const Op ins = m.op(def_op[ins_v.v]);
-      if (ins.kind != OpKind::Insert || ins.n_in != 3 ||
-          (ins.law & (kInsertRun | kInsertSaveOld)) != 0 ||
-          !is_int_offset(m.in(ins, 1), k_next, -1.0))
+      ValueId ins_v{};
+      if (!seq_lse::match_while_body_insert(m, def_op, wop.region_id(1),
+                                            /*strict=*/false, &ins_v) ||
+          src.v != ins_v.v)
         return false;
       // Match pull index: ISub(IAdd(k_prev, 1), 1) where k_prev is a While
       // backward-loop counter arg or non-const scalar derived from the pop.
-      const ValueId sidx = strip_check(idx);
+      const ValueId sidx = seq_lse::strip_check(m, def_op, idx);
       if (!sidx.valid() || sidx.v >= def_op.size() || !def_op[sidx.v].valid())
         return false;
       const Op sd = m.op(def_op[sidx.v]);
-      double one = 0.0;
       if (sd.kind != OpKind::Binary ||
           static_cast<BinaryOp>(sd.sub) != BinaryOp::ISub || sd.n_in != 2 ||
-          !const_scalar(m.in(sd, 1), &one) || one != 1.0)
+          !seq_lse::is_const_eq(m, def_op, m.in(sd, 1), 1.0))
         return false;
-      const ValueId inner = strip_check(m.in(sd, 0));
+      const ValueId inner = seq_lse::strip_check(m, def_op, m.in(sd, 0));
       if (!inner.valid() || inner.v >= def_op.size() ||
           !def_op[inner.v].valid())
         return false;
       const Op id_op = m.op(def_op[inner.v]);
       return id_op.kind == OpKind::Binary &&
              static_cast<BinaryOp>(id_op.sub) == BinaryOp::IAdd &&
-             id_op.n_in == 2 && const_scalar(m.in(id_op, 1), &one) &&
-             one == 1.0;
+             id_op.n_in == 2 &&
+             seq_lse::is_const_eq(m, def_op, m.in(id_op, 1), 1.0);
     };
 
     auto range_eq = [](const RangeInit& a, const RangeInit& b) -> bool {
@@ -3428,9 +3298,9 @@ struct Verifier {
                   m.types[idx_v_id.v].size() == 1 && len >= 1 &&
                   (is_run || len == 1)) {
                 double lo_v = 0.0, hi_v = 0.0, idx_v = 0.0;
-                if (const_scalar(rinit[c].lo, &lo_v) &&
-                    const_scalar(rinit[c].hi, &hi_v) &&
-                    const_scalar(idx_v_id, &idx_v)) {
+                if (seq_lse::const_exact(m, def_op, rinit[c].lo, &lo_v) &&
+                    seq_lse::const_exact(m, def_op, rinit[c].hi, &hi_v) &&
+                    seq_lse::const_exact(m, def_op, idx_v_id, &idx_v)) {
                   allowed = std::isfinite(lo_v) && std::isfinite(hi_v) &&
                             std::isfinite(idx_v) && lo_v <= hi_v &&
                             idx_v >= lo_v - 1.0 &&

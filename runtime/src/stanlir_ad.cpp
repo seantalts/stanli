@@ -45,6 +45,7 @@
 // dens::density_bwd, whose summed pullback gen_kernel can emit inline.
 #include "../kernels/densities_impl.hpp"
 #include "stanlir_passes_internal.hpp"
+#include "stanlir_seq_lse_match.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -4740,113 +4741,6 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
   };
   collect_def_use(collect_def_use, fn.body);
 
-  auto const_exact = [&](ValueId v, double* out) -> bool {
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d = m.op(def_op[v.v]);
-    if (d.kind != OpKind::Const || m.type(v).size() != 1 ||
-        d.aux >= m.pool.size())
-      return false;
-    *out = m.pool[d.aux];
-    return true;
-  };
-  auto is_const_eq = [&](ValueId v, double want) -> bool {
-    double x = 0.0;
-    return const_exact(v, &x) && x == want;
-  };
-  auto strip_check = [&](ValueId v) -> ValueId {
-    for (int step = 0; step < 4 && v.v < nv && def_op[v.v].valid(); ++step) {
-      const Op d = m.op(def_op[v.v]);
-      if (d.kind == OpKind::CheckIndex && d.n_in == 1)
-        v = m.in(d, 0);
-      else
-        break;
-    }
-    return v;
-  };
-  auto is_int_offset = [&](ValueId v, ValueId base, double delta) -> bool {
-    v = strip_check(v);
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d = m.op(def_op[v.v]);
-    if (d.kind != OpKind::Binary || d.n_in != 2) return false;
-    if ((BinaryOp)d.sub == BinaryOp::IAdd) {
-      return (strip_check(m.in(d, 0)).v == base.v &&
-              is_const_eq(m.in(d, 1), delta)) ||
-             (strip_check(m.in(d, 1)).v == base.v &&
-              is_const_eq(m.in(d, 0), delta));
-    }
-    if ((BinaryOp)d.sub == BinaryOp::ISub) {
-      return strip_check(m.in(d, 0)).v == base.v &&
-             is_const_eq(m.in(d, 1), -delta);
-    }
-    return false;
-  };
-  auto is_lse_site = [&](uint32_t site_idx) -> bool {
-    return site_idx < m.sites.size() &&
-           m.sites[site_idx].opcode == OP_LOG_SUM_EXP;
-  };
-  auto is_bound_from_const = [&](ValueId v, double want) -> bool {
-    if (is_const_eq(v, want)) return true;
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d = m.op(def_op[v.v]);
-    if (d.kind == OpKind::Cast && (CastOp)d.sub == CastOp::ToF64 && d.n_in == 1)
-      v = m.in(d, 0);
-    if (is_const_eq(v, want)) return true;
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d2 = m.op(def_op[v.v]);
-    if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
-    int slot = -1;
-    for (int k = 0; k < d2.n_out; ++k)
-      if (m.out(d2, k).v == v.v) slot = k;
-    if (slot < 0) return false;
-    for (int arm = 0; arm < 2; ++arm) {
-      const auto& ops = m.region(d2.region_id(arm)).ops;
-      if (ops.empty()) return false;
-      const Op yop = m.op(ops.back());
-      if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
-          !is_const_eq(m.in(yop, slot), want))
-        return false;
-    }
-    return true;
-  };
-  auto is_bound_from_k = [&](ValueId v, ValueId k_out) -> bool {
-    if (strip_check(v).v == k_out.v) return true;
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d = m.op(def_op[v.v]);
-    if (d.kind == OpKind::Cast && (CastOp)d.sub == CastOp::ToF64 && d.n_in == 1)
-      v = m.in(d, 0);
-    if (strip_check(v).v == k_out.v) return true;
-    if (v.v >= nv || !def_op[v.v].valid()) return false;
-    const Op d2 = m.op(def_op[v.v]);
-    if (d2.kind != OpKind::If || d2.n_regions != 2) return false;
-    int slot = -1;
-    for (int k = 0; k < d2.n_out; ++k)
-      if (m.out(d2, k).v == v.v) slot = k;
-    if (slot < 0) return false;
-    for (int arm = 0; arm < 2; ++arm) {
-      const auto& ops = m.region(d2.region_id(arm)).ops;
-      if (ops.empty()) return false;
-      const Op yop = m.op(ops.back());
-      if (yop.kind != OpKind::Yield || slot >= yop.n_in ||
-          strip_check(m.in(yop, slot)).v != k_out.v)
-        return false;
-    }
-    return true;
-  };
-  std::function<bool(ValueId, ValueId, int)> requires_stop_zero =
-      [&](ValueId b, ValueId stop_v, int d) -> bool {
-    if (d <= 0 || b.v >= nv || !def_op[b.v].valid()) return false;
-    const Op op = m.op(def_op[b.v]);
-    if (op.kind == OpKind::Cmp && (CmpOp)op.sub == CmpOp::Eq && op.n_in == 2) {
-      return (m.in(op, 0).v == stop_v.v && is_const_eq(m.in(op, 1), 0.0)) ||
-             (m.in(op, 1).v == stop_v.v && is_const_eq(m.in(op, 0), 0.0));
-    }
-    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::And &&
-        op.n_in == 2) {
-      return requires_stop_zero(m.in(op, 0), stop_v, d - 1) ||
-             requires_stop_zero(m.in(op, 1), stop_v, d - 1);
-    }
-    return false;
-  };
   auto check_cond = [&](RegionId r, ValueId k_c, ValueId vec_c,
                         ValueId stop_c) -> bool {
     bool yielded_ok = false;
@@ -4863,16 +4757,17 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
             return;
           }
           const ValueId idx = m.in(op, 1);
-          const bool k_m1 = is_int_offset(idx, k_c, -1.0);
+          const bool k_m1 = seq_lse::is_int_offset(m, def_op, idx, k_c, -1.0);
           bool k_m2 = false;
           if (!k_m1) {
-            const ValueId sidx = strip_check(idx);
+            const ValueId sidx = seq_lse::strip_check(m, def_op, idx);
             if (sidx.v < nv && def_op[sidx.v].valid()) {
               const Op sd = m.op(def_op[sidx.v]);
               if (sd.kind == OpKind::Binary &&
                   (BinaryOp)sd.sub == BinaryOp::ISub && sd.n_in == 2 &&
-                  is_const_eq(m.in(sd, 1), 1.0)) {
-                k_m2 = is_int_offset(m.in(sd, 0), k_c, -1.0);
+                  seq_lse::is_const_eq(m, def_op, m.in(sd, 1), 1.0)) {
+                k_m2 =
+                    seq_lse::is_int_offset(m, def_op, m.in(sd, 0), k_c, -1.0);
               }
             }
           }
@@ -4882,7 +4777,8 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
           }
         }
         if (op.kind == OpKind::Yield && cr == r) {
-          if (op.n_in != 4 || !requires_stop_zero(m.in(op, 0), stop_c, 4) ||
+          if (op.n_in != 4 ||
+              !seq_lse::requires_stop_zero(m, def_op, m.in(op, 0), stop_c, 4) ||
               m.in(op, 1).v != k_c.v || m.in(op, 2).v != vec_c.v ||
               m.in(op, 3).v != stop_c.v) {
             ok = false;
@@ -4895,72 +4791,6 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
     };
     walk(walk, r);
     return ok && yielded_ok;
-  };
-  auto check_body = [&](RegionId r, ValueId k_b, ValueId vec_b,
-                        ValueId stop_b) -> bool {
-    const auto& ops = m.region(r).ops;
-    if (ops.empty()) return false;
-    const Op yop = m.op(ops.back());
-    if (yop.kind != OpKind::Yield || yop.n_in != 3) return false;
-    const ValueId k_next = m.in(yop, 0), vec_next = m.in(yop, 1),
-                  stop_next = m.in(yop, 2);
-    if (!is_int_offset(k_next, k_b, 1.0)) return false;
-    if (vec_next.v >= nv || !def_op[vec_next.v].valid()) return false;
-    const Op if_op = m.op(def_op[vec_next.v]);
-    if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 2)
-      return false;
-    if (m.out(if_op, 0).v != vec_next.v || m.out(if_op, 1).v != stop_next.v)
-      return false;
-    if (!requires_stop_zero(m.in(if_op, 0), stop_b, 1)) return false;
-    const auto& then_ops = m.region(if_op.region_id(0)).ops;
-    if (then_ops.empty()) return false;
-    const Op ty = m.op(then_ops.back());
-    if (ty.kind != OpKind::Yield || ty.n_in != 2 ||
-        !is_const_eq(m.in(ty, 1), 0.0))
-      return false;
-    const ValueId ins_v = m.in(ty, 0);
-    if (ins_v.v >= nv || !def_op[ins_v.v].valid()) return false;
-    const Op ins_op = m.op(def_op[ins_v.v]);
-    if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
-        (ins_op.law & (kInsertRun | kInsertSaveOld)) != 0 ||
-        m.in(ins_op, 0).v != vec_b.v ||
-        !is_int_offset(m.in(ins_op, 1), k_next, -1.0))
-      return false;
-    const auto& else_ops = m.region(if_op.region_id(1)).ops;
-    if (else_ops.empty()) return false;
-    const Op ey = m.op(else_ops.back());
-    if (ey.kind != OpKind::Yield || ey.n_in != 2 || m.in(ey, 0).v != vec_b.v ||
-        !is_const_eq(m.in(ey, 1), 1.0))
-      return false;
-    bool ok = true;
-    auto check_refs = [&](auto&& self, RegionId cr) -> void {
-      for (OpId oi : m.region(cr).ops) {
-        if (!ok) return;
-        const Op op = m.op(oi);
-        for (int k = 0; k < op.n_in; ++k) {
-          const ValueId x = m.in(op, k);
-          if (x.v == vec_b.v) {
-            if (!((oi == def_op[ins_v.v] || oi == else_ops.back()) && k == 0)) {
-              ok = false;
-              return;
-            }
-          } else if (x.v == ins_v.v) {
-            if (!(oi == then_ops.back() && k == 0)) {
-              ok = false;
-              return;
-            }
-          } else if (x.v == vec_next.v) {
-            if (!(oi == ops.back() && k == 1)) {
-              ok = false;
-              return;
-            }
-          }
-        }
-        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
-      }
-    };
-    check_refs(check_refs, r);
-    return ok;
   };
 
   const uint32_t nc = fn.n_adj_cells;
@@ -4978,13 +4808,11 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
       const OpId oi0 = ops[i];
       const Op op0 = m.op(oi0);
       for (int k = 0; k < op0.n_regions; ++k) self(self, op0.region_id(k));
-      if (op0.kind != OpKind::Insert || op0.n_in != 3 || op0.n_out != 1 ||
-          (op0.law & (kInsertRun | kInsertSaveOld)) != 0)
-        continue;
+      if (!seq_lse::is_plain_insert(op0) || op0.n_out != 1) continue;
       const ValueId base = m.in(op0, 0), y0 = m.out(op0, 0);
       if (m.type(y0).size() <= 16 || base.v >= nv || !def_op[base.v].valid() ||
           m.op(def_op[base.v]).kind != OpKind::Const ||
-          !is_const_eq(m.in(op0, 1), 0.0))
+          !seq_lse::is_const_eq(m, def_op, m.in(op0, 1), 0.0))
         continue;
       std::vector<ValueId> chain{y0};
       ValueId cur = y0;
@@ -4997,9 +4825,9 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
               (uop.kind == OpKind::AdjAccum &&
                (AdjMode)uop.sub == AdjMode::InsertPull))
             continue;
-          if (uop.kind == OpKind::Insert && uop.n_in == 3 && uop.n_out == 1 &&
-              (uop.law & (kInsertRun | kInsertSaveOld)) == 0 &&
-              m.in(uop, 0).v == cur.v && is_const_eq(m.in(uop, 1), (double)t)) {
+          if (seq_lse::is_plain_insert(uop) && uop.n_out == 1 &&
+              m.in(uop, 0).v == cur.v &&
+              seq_lse::is_const_eq(m, def_op, m.in(uop, 1), (double)t)) {
             if (next_ins.valid()) {
               ok_uses = false;
               break;
@@ -5025,8 +4853,9 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
           continue;
         if (uop.kind == OpKind::While && uop.n_in == 3 && uop.n_out == 3 &&
             uop.n_regions == 2 && m.in(uop, 1).v == cur.v &&
-            is_const_eq(m.in(uop, 0), (double)chain.size()) &&
-            is_const_eq(m.in(uop, 2), 0.0)) {
+            seq_lse::is_const_eq(m, def_op, m.in(uop, 0),
+                                 (double)chain.size()) &&
+            seq_lse::is_const_eq(m, def_op, m.in(uop, 2), 0.0)) {
           if (while_oi.valid()) {
             tip_ok = false;
             break;
@@ -5046,8 +4875,9 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
       if (!check_cond(cond_r, m.region(cond_r).args[0],
                       m.region(cond_r).args[1], m.region(cond_r).args[2]))
         continue;
-      if (!check_body(body_r, m.region(body_r).args[0],
-                      m.region(body_r).args[1], m.region(body_r).args[2]))
+      ValueId ins_b{};
+      if (!seq_lse::match_while_body_insert(m, def_op, body_r, /*strict=*/true,
+                                            &ins_b))
         continue;
       const ValueId k_out = m.out(wop, 0), vec_out = m.out(wop, 1);
       bool escapes = in_results[vec_out.v] != 0;
@@ -5056,25 +4886,11 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
       if (escapes || uses[vec_out.v].empty()) continue;
       bool out_ok = true;
       for (OpId u : uses[vec_out.v]) {
-        const Op uop = m.op(u);
-        if (uop.kind != OpKind::CallKernel || !is_lse_site(uop.aux)) {
+        if (!seq_lse::is_ranged_lse_call(m, def_op, m.op(u), vec_out, k_out,
+                                         /*allow_bwd=*/true)) {
           out_ok = false;
           break;
         }
-        if ((uop.sub == (uint16_t)KernelCall::Forward ||
-             uop.sub == (uint16_t)KernelCall::ForwardSaveScratch) &&
-            uop.n_in == 3 && m.in(uop, 0).v == vec_out.v &&
-            is_bound_from_const(m.in(uop, 1), 1.0) &&
-            is_bound_from_k(m.in(uop, 2), k_out))
-          continue;
-        if ((uop.sub == (uint16_t)KernelCall::BackwardPop ||
-             uop.sub == (uint16_t)KernelCall::BackwardRead) &&
-            uop.n_in >= 6 && m.in(uop, 0).v == vec_out.v &&
-            is_bound_from_const(m.in(uop, 1), 1.0) &&
-            is_bound_from_k(m.in(uop, 2), k_out))
-          continue;
-        out_ok = false;
-        break;
       }
       if (!out_ok) continue;
 
@@ -5095,7 +4911,8 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
           const Op q = m.op(cops[j]);
           if (q.kind == OpKind::CallKernel &&
               q.sub == (uint16_t)KernelCall::BackwardPop &&
-              is_lse_site(q.aux) && q.n_in >= 6 && m.in(q, 0).v == vec_out.v) {
+              seq_lse::is_lse_site(m, q.aux) && q.n_in >= 6 &&
+              m.in(q, 0).v == vec_out.v) {
             br = cr;
             bwd_idx = j;
             pop_lo = m.in(q, 4);
@@ -5131,10 +4948,6 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
       std::unordered_set<uint32_t> chain_set;
       for (ValueId cv : chain) chain_set.insert(cv.v);
       chain_set.insert(vec_out.v);
-      const Op if_op_b =
-          m.op(def_op[m.in(m.op(m.region(body_r).ops.back()), 1).v]);
-      const ValueId ins_b =
-          m.in(m.op(m.region(if_op_b.region_id(0)).ops.back()), 0);
       chain_set.insert(ins_b.v);
       bool cell_ok = true;
       std::function<void(RegionId)> check_cell = [&](RegionId cr) {

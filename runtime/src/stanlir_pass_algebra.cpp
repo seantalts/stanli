@@ -1074,21 +1074,47 @@ void FoldEvaluator::layout(const vector<OpId>& ops,
   m_.n_vals = n;
 }
 
-int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
-                   const PassOptions& opt, PassStats* st) {
-  const double* data = opt.data_ptr;
-  int64_t data_size = opt.data_size;
+int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
+                        PassStats* st, bool post_ad) {
+  const RegionId fn_body = m.functions[fn_idx].body;
+  const double* data = post_ad ? nullptr : opt.data_ptr;
+  int64_t data_size = post_ad ? 0 : opt.data_size;
   if (!data && !m.data_pool.empty()) {
     data = m.data_pool.data();
     data_size = (int64_t)m.data_pool.size();
   }
+
+  // Post-AD folding skips aliased values, cell operands, and adjoint-cell
+  // outputs, and hoists new Const ops to fn.body entry while leaving existing
+  // 0-input Const/Arg ops untouched so Cranelift fixed_values stays intact.
+  vector<uint8_t> aliased;
+  vector<uint8_t> cell_ref;
+  if (post_ad) {
+    aliased = aliased_storage_values(m);
+    cell_ref.assign(m.types.size(), 0);
+    walk_region(m, fn_body, [&](OpId oi, RegionId) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k)
+        if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
+    });
+  }
+  auto is_blocked = [&](ValueId v) {
+    return post_ad && (aliased[v.v] || cell_ref[v.v]);
+  };
+
   // 1: constants only; 2: also data.
   vector<uint8_t> kind(m.types.size(), 0);
   vector<OpId> sources;     // Const and Arg ops to run first
   vector<OpId> candidates;  // outermost foldable ops, pre-order
-  std::unordered_map<uint32_t, uint8_t> cand_kind;
+  vector<uint8_t> cand_kind;
 
   auto foldable_op = [&](const Op& op) {
+    if (op.kind == OpKind::Yield) return false;
+    if (post_ad) {
+      return op.kind != OpKind::CallKernel && op.n_out > 0 &&
+             pure_kind(m, op) &&
+             (op.flags & (kEffect | kKeepUnread | kCompensated)) == 0;
+    }
     if (op.kind == OpKind::CheckIndex) return true;
     if (op.kind == OpKind::For && (op.law & kForReverse)) return false;
     if (is_control(op.kind)) return pure_subtree(m, op, true);
@@ -1097,27 +1123,35 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
   std::function<void(RegionId)> visit = [&](RegionId r) {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
-      if (op.kind == OpKind::Const) {
-        kind[m.out(op, 0).v] = 1;
-        sources.push_back(oi);
+      if (op.kind == OpKind::Const && op.n_out == 1) {
+        const ValueId y = m.out(op, 0);
+        if (!is_blocked(y)) {
+          kind[y.v] = 1;
+          sources.push_back(oi);
+        }
         continue;
       }
-      if (op.kind == OpKind::Arg) {
+      if (op.kind == OpKind::Arg && op.n_out == 1) {
         const ValueId y = m.out(op, 0);
-        if (data && (int64_t)op.aux + len(m, y) <= data_size) {
+        if (data && (int64_t)op.aux + len(m, y) <= data_size &&
+            !is_blocked(y)) {
           kind[y.v] = 2;
           sources.push_back(oi);
         }
         continue;
       }
+      if (post_ad && op.n_regions > 0) {
+        for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
+        continue;
+      }
       uint8_t k = 0;
-      if (op.kind != OpKind::Yield && foldable_op(op)) {
+      if (foldable_op(op)) {
         k = 1;
         const auto read = [&](ValueId v) {
-          k = kind[v.v] == 0 ? 0 : std::max(k, kind[v.v]);
+          k = (is_blocked(v) || kind[v.v] == 0) ? 0 : std::max(k, kind[v.v]);
           return k != 0;
         };
-        if (is_control(op.kind)) {
+        if (!post_ad && is_control(op.kind)) {
           for (ValueId v : all_reads(m, op))
             if (!read(v)) break;
         } else {
@@ -1125,16 +1159,28 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
             if (!read(m.in(op, j))) break;
         }
       }
+      if (k && post_ad) {
+        const auto& val_to_cell = m.functions[fn_idx].val_to_adj_cell;
+        for (int j = 0; j < op.n_out; ++j) {
+          const ValueId y = m.out(op, j);
+          if (is_blocked(y) ||
+              (y.v < val_to_cell.size() && val_to_cell[y.v] != kNone) ||
+              len(m, y) <= 0) {
+            k = 0;
+            break;
+          }
+        }
+      }
       if (k) {
         for (int j = 0; j < op.n_out; ++j) kind[m.out(op, j).v] = k;
         candidates.push_back(oi);
-        cand_kind[oi.v] = k;
+        cand_kind.push_back(k);
         continue;
       }
       for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
     }
   };
-  visit(m.functions[fn_idx].body);
+  visit(fn_body);
   if (candidates.empty()) return 0;
 
   // ok: the candidates that folded, by op.
@@ -1156,8 +1202,13 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
       for (OpId oi : candidates) {
         const Op op = m.op(oi);
         bool deps = true;
-        for (ValueId v : all_reads(m, op))
-          if (failed.count(v.v)) deps = false;
+        if (!post_ad && is_control(op.kind)) {
+          for (ValueId v : all_reads(m, op))
+            if (failed.count(v.v)) deps = false;
+        } else {
+          for (int j = 0; j < op.n_in; ++j)
+            if (failed.count(m.in(op, j).v)) deps = false;
+        }
         if (deps && ev.run({oi})) {
           ok[oi.v] = 1;
           ++n_ok;
@@ -1170,16 +1221,27 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
       const OpId oi = candidates[c];
       if (!ok[oi.v]) continue;
       const Op op = m.op(oi);
+      bool valid = true;
       for (int j = 0; j < op.n_out; ++j) {
         const ValueId y = m.out(op, j);
+        const int64_t n = len(m, y);
         const double* p = ev.value(y);
-        values[c].insert(values[c].end(), p, p + len(m, y));
+        if (!valid_const_elements(m.type(y).elem, p, n)) {
+          valid = false;
+          break;
+        }
+        values[c].insert(values[c].end(), p, p + n);
+      }
+      if (!valid) {
+        ok[oi.v] = 0;
+        --n_ok;
+        values[c].clear();
       }
     }
   }
   if (n_ok == 0) return 0;
 
-  // A folded value needs a constant when an op that stays reads it.
+  // A folded value needs a constant when an op that stays or a result reads it.
   vector<uint8_t> needed(m.types.size(), 0);
   std::function<void(RegionId)> mark = [&](RegionId r) {
     for (OpId oi : m.region(r).ops) {
@@ -1189,8 +1251,40 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
       for (int j = 0; j < op.n_regions; ++j) mark(op.region_id(j));
     }
   };
-  mark(m.functions[fn_idx].body);
+  mark(fn_body);
+  // Re-index m.functions[fn_idx] because FoldEvaluator may reallocate it.
   for (ValueId r : m.functions[fn_idx].results) needed[r.v] = 1;
+
+  vector<RegionId> regions;
+  walk_regions(m, fn_body, [&](RegionId r) { regions.push_back(r); });
+
+  if (post_ad) {
+    vector<OpId> entry_consts;
+    for (size_t c = 0; c < candidates.size(); ++c) {
+      const OpId oi = candidates[c];
+      if (!ok[oi.v]) continue;
+      const Op op = m.op(oi);
+      size_t at = 0;
+      for (int j = 0; j < op.n_out; ++j) {
+        const ValueId y = m.out(op, j);
+        const size_t n = (size_t)len(m, y);
+        if (needed[y.v])
+          entry_consts.push_back(const_op_for(m, y, values[c].data() + at));
+        at += n;
+      }
+    }
+    for (RegionId r : regions) {
+      vector<OpId>& ops = m.region(r).ops;
+      ops.erase(std::remove_if(ops.begin(), ops.end(),
+                               [&](OpId oi) { return ok[oi.v] != 0; }),
+                ops.end());
+    }
+    if (!entry_consts.empty()) {
+      vector<OpId>& eops = m.region(fn_body).ops;
+      eops.insert(eops.begin(), entry_consts.begin(), entry_consts.end());
+    }
+    return (int)n_ok;
+  }
 
   std::unordered_map<uint32_t, vector<OpId>> replace;
   int folded = 0;
@@ -1210,7 +1304,7 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
     if (!consts.empty()) {
       ++folded;
       if (st) {
-        if (cand_kind[oi.v] == 2)
+        if (cand_kind[c] == 2)
           ++st->data_folded;
         else
           ++st->const_folded;
@@ -1220,9 +1314,6 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
     }
     replace[oi.v] = std::move(consts);
   }
-  vector<RegionId> regions;
-  walk_regions(m, m.functions[fn_idx].body,
-               [&](RegionId r) { regions.push_back(r); });
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
@@ -1236,6 +1327,11 @@ int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
     m.region(r).ops = std::move(ops);
   }
   return folded + (int)n_ok;
+}
+
+int fold_constants(Module& m, uint32_t fn_idx, AnalysisCache& /*C*/,
+                   const PassOptions& opt, PassStats* st) {
+  return fold_constants_impl(m, fn_idx, opt, st, /*post_ad=*/false);
 }
 }  // namespace pass_detail
 namespace {
@@ -2099,178 +2195,6 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
     if (!changed) break;
   }
 }
-namespace {
-// Post-AD-safe constant folding on FunctionRole::FwdBwd.
-// Only folds pure, non-control, non-kernel leaf ops whose inputs and outputs
-// are unaliased, not referenced as adjoint cell operands, and carry no adjoint
-// cell. Leaves all existing 0-input Const/Arg ops in fn.body untouched so
-// Cranelift fixed_values stays intact, and hoists newly folded Const ops
-// (reusing the folded op's ValueId) to fn.body entry.
-int fold_constants_post_ad(Module& m, uint32_t fn_idx) {
-  const Function& fn = m.functions[fn_idx];
-  const RegionId fn_body = fn.body;
-  const double* data = m.data_pool.empty() ? nullptr : m.data_pool.data();
-  const int64_t data_size = (int64_t)m.data_pool.size();
-
-  const vector<uint8_t> aliased = aliased_storage_values(m);
-  vector<uint8_t> cell_ref(m.types.size(), 0);
-  walk_region(m, fn_body, [&](OpId oi, RegionId) {
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_in; ++k)
-      if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
-  });
-
-  // 1: constants only; 2: also data.
-  vector<uint8_t> kind(m.types.size(), 0);
-  vector<OpId> sources;
-  vector<OpId> candidates;
-
-  std::function<void(RegionId)> visit = [&](RegionId r) {
-    for (OpId oi : m.region(r).ops) {
-      const Op op = m.op(oi);
-      if (op.kind == OpKind::Const && op.n_out == 1) {
-        const ValueId y = m.out(op, 0);
-        if (!aliased[y.v] && !cell_ref[y.v]) {
-          kind[y.v] = 1;
-          sources.push_back(oi);
-        }
-        continue;
-      }
-      if (op.kind == OpKind::Arg && op.n_out == 1) {
-        const ValueId y = m.out(op, 0);
-        if (data && (int64_t)op.aux + len(m, y) <= data_size && !aliased[y.v] &&
-            !cell_ref[y.v]) {
-          kind[y.v] = 2;
-          sources.push_back(oi);
-        }
-        continue;
-      }
-      if (op.n_regions > 0) {
-        for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
-        continue;
-      }
-      if (op.kind == OpKind::Yield || op.kind == OpKind::CallKernel ||
-          op.n_out == 0 || !pure_kind(m, op) ||
-          (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
-        continue;
-      uint8_t k = 1;
-      for (int j = 0; j < op.n_in; ++j) {
-        const ValueId v = m.in(op, j);
-        if (aliased[v.v] || cell_ref[v.v] || kind[v.v] == 0) {
-          k = 0;
-          break;
-        }
-        k = std::max(k, kind[v.v]);
-      }
-      if (!k) continue;
-      bool out_ok = true;
-      for (int j = 0; j < op.n_out; ++j) {
-        const ValueId y = m.out(op, j);
-        if (aliased[y.v] || cell_ref[y.v] ||
-            (y.v < fn.val_to_adj_cell.size() &&
-             fn.val_to_adj_cell[y.v] != kNone) ||
-            len(m, y) <= 0) {
-          out_ok = false;
-          break;
-        }
-      }
-      if (!out_ok) continue;
-      for (int j = 0; j < op.n_out; ++j) kind[m.out(op, j).v] = k;
-      candidates.push_back(oi);
-    }
-  };
-  visit(fn_body);
-  if (candidates.empty()) return 0;
-
-  std::unordered_set<uint32_t> ok;
-  vector<vector<double>> values(candidates.size());
-  {
-    vector<OpId> all = sources;
-    all.insert(all.end(), candidates.begin(), candidates.end());
-    FoldEvaluator ev(m, data, all);
-    if (ev.run(all)) {
-      for (OpId oi : candidates) ok.insert(oi.v);
-    } else {
-      ev.run(sources);
-      std::unordered_set<uint32_t> failed;
-      for (OpId oi : candidates) {
-        const Op op = m.op(oi);
-        bool deps = true;
-        for (int j = 0; j < op.n_in; ++j)
-          if (failed.count(m.in(op, j).v)) deps = false;
-        if (deps && ev.run({oi})) {
-          ok.insert(oi.v);
-          continue;
-        }
-        for (int j = 0; j < op.n_out; ++j) failed.insert(m.out(op, j).v);
-      }
-    }
-    for (size_t c = 0; c < candidates.size(); ++c) {
-      const OpId oi = candidates[c];
-      if (!ok.count(oi.v)) continue;
-      const Op op = m.op(oi);
-      bool valid = true;
-      for (int j = 0; j < op.n_out; ++j) {
-        const ValueId y = m.out(op, j);
-        const int64_t n = len(m, y);
-        const double* p = ev.value(y);
-        if (!valid_const_elements(m.type(y).elem, p, n)) {
-          valid = false;
-          break;
-        }
-        values[c].insert(values[c].end(), p, p + n);
-      }
-      if (!valid) {
-        ok.erase(oi.v);
-        values[c].clear();
-      }
-    }
-  }
-  if (ok.empty()) return 0;
-
-  // Keep a folded value as a Const when any surviving op or result reads it.
-  std::unordered_set<uint32_t> needed;
-  std::function<void(RegionId)> mark = [&](RegionId r) {
-    for (OpId oi : m.region(r).ops) {
-      if (ok.count(oi.v)) continue;
-      const Op op = m.op(oi);
-      for (int k = 0; k < op.n_in; ++k) needed.insert(m.in(op, k).v);
-      for (int j = 0; j < op.n_regions; ++j) mark(op.region_id(j));
-    }
-  };
-  mark(fn_body);
-  for (ValueId r : m.functions[fn_idx].results) needed.insert(r.v);
-
-  vector<OpId> entry_consts;
-  for (size_t c = 0; c < candidates.size(); ++c) {
-    const OpId oi = candidates[c];
-    if (!ok.count(oi.v)) continue;
-    const Op op = m.op(oi);
-    size_t at = 0;
-    for (int j = 0; j < op.n_out; ++j) {
-      const ValueId y = m.out(op, j);
-      const size_t n = (size_t)len(m, y);
-      if (needed.count(y.v))
-        entry_consts.push_back(const_op_for(m, y, values[c].data() + at));
-      at += n;
-    }
-  }
-
-  vector<RegionId> regions;
-  walk_regions(m, fn_body, [&](RegionId r) { regions.push_back(r); });
-  for (RegionId r : regions) {
-    vector<OpId>& ops = m.region(r).ops;
-    ops.erase(std::remove_if(ops.begin(), ops.end(),
-                             [&](OpId oi) { return ok.count(oi.v) != 0; }),
-              ops.end());
-  }
-  if (!entry_consts.empty()) {
-    vector<OpId>& eops = m.region(fn_body).ops;
-    eops.insert(eops.begin(), entry_consts.begin(), entry_consts.end());
-  }
-  return (int)ok.size();
-}
-}  // namespace
 
 void run_post_ad_passes(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size() ||
@@ -2289,7 +2213,7 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx) {
     Cse cse(m, fn_idx);
     cse.run();
   }
-  fold_constants_post_ad(m, fn_idx);
+  fold_constants_impl(m, fn_idx, PassOptions{}, nullptr, /*post_ad=*/true);
   dead_code(m, fn_idx);
   assert_function_valid(m, FuncId{fn_idx}, IrStage::PostAD, "post_ad_passes");
 }
