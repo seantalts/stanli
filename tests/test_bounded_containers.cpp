@@ -961,6 +961,97 @@ void test_bounded_r3_regressions() {
       /*check_fd=*/false);
 }
 
+void test_bounded_rep_and_fill_constructors() {
+  // (1) rep_vector, rep_row_vector, rep_matrix (scalar & vector/row_vector),
+  //     rep_array (real & int), zeros_vector, ones_vector, zeros_row_vector,
+  //     ones_row_vector, zeros_array, ones_array with active scalar x and
+  //     runtime bounded extents including k = 0, mid, and max.
+  const std::string rep_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = 4;
+      if (fk < -0.5) k = 0;
+      else if (fk > 0.5) k = 2;
+      int c = 3;
+      if (fk < -0.5) c = 0;
+      else if (fk > 0.5) c = 3;
+
+      vector[k] v = rep_vector(x, k);
+      row_vector[k] rv = rep_row_vector(x + 1.0, k);
+      matrix[k, c] m = rep_matrix(2.0 * x, k, c);
+      matrix[k, c] mv = rep_matrix(v, c);
+      matrix[k, c] mrv = rep_matrix(rep_row_vector(x, c), k);
+      array[k] real ar = rep_array(x - 0.5, k);
+      array[k] int ai = rep_array(3, k);
+      vector[k] zv = zeros_vector(k);
+      vector[k] ov = ones_vector(k);
+      row_vector[k] zrv = zeros_row_vector(k);
+      row_vector[k] orv = ones_row_vector(k);
+      array[k] real za = zeros_array(k);
+      array[k] real oa = ones_array(k);
+
+      target += sum(v) + sum(rv) + sum(m) + sum(mv) + sum(mrv)
+              + sum(ar) + sum(ai) + sum(zv) + sum(ov)
+              + sum(zrv) + sum(orv) + sum(za) + sum(oa);
+    }
+  )";
+  auto check_rep = [&](const char* label, double x, double fk, int k, int c) {
+    const double want = k * x + k * (x + 1.0) + (k * c) * (2.0 * x) +
+                        (k * c) * x + (k * c) * x + k * (x - 0.5) + k * 3.0 +
+                        0.0 + k + 0.0 + k + 0.0 + k;
+    const double want_dx = k + k + 2.0 * k * c + k * c + k * c + k;
+    check_eval(
+        label, rep_src, "{}", {x, fk},
+        [&](const Eval& e) {
+          check_close(std::string(label) + " lp", e.lp, want, 1e-12);
+          check_close(std::string(label) + " dx", e.grad[0], want_dx, 1e-12);
+        },
+        /*check_fd=*/true);
+  };
+  check_rep("bounded_rep_k0_c0", 1.25, -1.0, 0, 0);
+  check_rep("bounded_rep_k2_c3", 1.25, 1.0, 2, 3);
+  check_rep("bounded_rep_k4_c3", -0.75, 0.0, 4, 3);
+
+  // (2) rep_vector(0.0, k) inside a runtime while loop (matching mutation
+  //     fuzzer pattern).
+  const std::string while_src = R"(
+    parameters { real x; real p; }
+    model {
+      int k = 4;
+      int step = 0;
+      while (step < 1) {
+        if (p > 0.0) k = 3;
+        vector[k] v = rep_vector(x, k);
+        target += dot_self(v);
+        step += 1;
+      }
+    }
+  )";
+  check_eval("bounded_rep_while_k3", while_src, "{}", {1.5, 1.0},
+             [](const Eval& e) {
+               check_close("bounded_rep_while_k3 lp", e.lp, 3.0 * 2.25, 1e-12);
+               check_close("bounded_rep_while_k3 dx", e.grad[0], 9.0, 1e-12);
+             });
+  check_eval("bounded_rep_while_k4", while_src, "{}", {1.5, -1.0},
+             [](const Eval& e) {
+               check_close("bounded_rep_while_k4 lp", e.lp, 4.0 * 2.25, 1e-12);
+               check_close("bounded_rep_while_k4 dx", e.grad[0], 12.0, 1e-12);
+             });
+
+  // (3) Negative runtime extent rejects with a domain error in both Interp and
+  //     JIT.
+  const std::string neg_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = 3;
+      if (fk > 0.0) k = -1;
+      vector[3] tmp = rep_vector(0.0, 3);
+      target += sum(rep_vector(x, k)) + sum(tmp);
+    }
+  )";
+  check_throws("bounded_rep_negative_n", neg_src, "{}", {1.0, 1.0});
+}
+
 }  // namespace
 
 int main() {
@@ -971,6 +1062,7 @@ int main() {
   test_bounded_r1_regressions();
   test_bounded_r2_regressions();
   test_bounded_r3_regressions();
+  test_bounded_rep_and_fill_constructors();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }

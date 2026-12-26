@@ -1400,6 +1400,9 @@ class Lowerer {
                       ViewKind kind, bool is_int);
   Val make_bounded_matrix(const Val& base, ValueId r0, ValueId c0, ValueId rt_r,
                           ValueId rt_c, int64_t max_r, int64_t max_c);
+  Val bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
+                          ValueId rt_r, ValueId rt_c, bool is_int,
+                          const Val& fill_val);
 #if defined(_MSC_VER)
 #define STANLI_LOWER_NOINLINE __declspec(noinline)
 #else
@@ -10694,6 +10697,61 @@ Val Lowerer::make_bounded_matrix(const Val& base, ValueId r0, ValueId c0,
   return out;
 }
 
+Val Lowerer::bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
+                                 ValueId rt_r, ValueId rt_c, bool is_int,
+                                 const Val& fill_val) {
+  const bool is_mat = kind == ViewKind::Matrix;
+  const int64_t max_len = is_mat ? max_r * max_c : max_r;
+  std::vector<int64_t> dims;
+  if (kind == ViewKind::Array) dims = {max_len};
+  Val out = bounded_zero_container(kind, ViewKind::Flat, is_mat ? max_r : 0,
+                                   is_mat ? max_c : 0, max_len, std::move(dims),
+                                   is_int, rt_r, is_mat ? rt_c : ValueId{});
+  if (max_len == 0) return out;
+  if (fill_val.known && fill_val.kv[0] == 0.0) return out;
+  const ValueId fv = materialize(to_real(fill_val));
+  const ValueId zero_i = b_.constant_i32(0);
+  if (!is_mat) {
+    out.v = b_.if_else(
+        b_.cmp(CmpOp::Gt, rt_r, zero_i),
+        [&] {
+          const ValueId nm1 =
+              b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+          return std::vector<ValueId>{b_.for_loop(
+              zero_i, nm1, {out.v},
+              [&](ValueId k, const std::vector<ValueId>& carried) {
+                return std::vector<ValueId>{b_.insert(carried[0], {k}, fv)};
+              })[0]};
+        },
+        [&] { return std::vector<ValueId>{out.v}; })[0];
+    return out;
+  }
+  const ValueId ld = b_.constant_i32((int32_t)max_r);
+  const ValueId nonempty =
+      b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
+                b_.cmp(CmpOp::Gt, rt_c, zero_i));
+  out.v = b_.if_else(
+      nonempty,
+      [&] {
+        const ValueId rm1 = b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+        const ValueId cm1 = b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
+        return std::vector<ValueId>{b_.for_loop(
+            zero_i, cm1, {out.v},
+            [&](ValueId j, const std::vector<ValueId>& outer_c) {
+              const ValueId col_off = b_.binary(BinaryOp::IMul, j, ld);
+              return std::vector<ValueId>{b_.for_loop(
+                  zero_i, rm1, {outer_c[0]},
+                  [&](ValueId i, const std::vector<ValueId>& inner_c) {
+                    const ValueId didx = b_.binary(BinaryOp::IAdd, col_off, i);
+                    return std::vector<ValueId>{
+                        b_.insert(inner_c[0], {didx}, fv)};
+                  })[0]};
+            })[0]};
+      },
+      [&] { return std::vector<ValueId>{out.v}; })[0];
+  return out;
+}
+
 bool Lowerer::try_bounded_declare(const mir::Stmt& s) {
   // Transformed data (including user functions called from it) must keep
   // exact sizes for DataMap export and static-offset reads; never widen
@@ -13594,10 +13652,46 @@ Val Lowerer::call(const mir::Expr& e) {
     const bool runtime_value_ctor =
         ctor->constructor == BuiltinConstructor::LinSpaced ||
         ctor->constructor == BuiltinConstructor::OneHot;
+    const bool bounded_fill_ctor =
+        (ctor->constructor == BuiltinConstructor::Zeros ||
+         ctor->constructor == BuiltinConstructor::Ones) &&
+        e.args.size() == 1 &&
+        (ctor->constructor_container == FunctionContainerKind::Vector ||
+         ctor->constructor_container == FunctionContainerKind::RowVector ||
+         ctor->constructor_container == FunctionContainerKind::Array);
     std::vector<double> values;
     std::vector<Val> arg_vals;
     bool all_known = true;
     for (size_t k = 0; k < e.args.size(); ++k) {
+      if (bounded_fill_ctor && !in_prepare_data_ &&
+          !should_prefer_unroll(UnrollSite::BoundedDeclare)) {
+        const Val nv = expr(e.args[k]);
+        if (!nv.scalar() || !nv.is_int)
+          refuse(e.name + ": extent must be an integer");
+        if (!nv.known) {
+          const std::optional<int64_t> hi = int_hi_of(nv);
+          if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
+            refuse_unknown_int(
+                "an extent or index is not an integer known at compile time" +
+                brief(e.args[k]));
+          const ValueId n_checked =
+              check_bounded_dim(materialize(nv), *hi, (e.name + ": n").c_str());
+          const ViewKind kind =
+              ctor->constructor_container == FunctionContainerKind::Vector
+                  ? ViewKind::Vector
+              : ctor->constructor_container == FunctionContainerKind::RowVector
+                  ? ViewKind::RowVector
+                  : ViewKind::Array;
+          const double fv =
+              ctor->constructor == BuiltinConstructor::Ones ? 1.0 : 0.0;
+          return bounded_fill_scalar(kind, *hi, 0, n_checked, ValueId{},
+                                     integer_result,
+                                     known_scalar(fv, integer_result));
+        }
+        values.push_back(nv.kv[0]);
+        arg_vals.push_back(nv);
+        continue;
+      }
       if (k == 0 || !runtime_value_ctor) {
         if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
             e.args[k].unsized.depth == 0) {
@@ -13859,27 +13953,161 @@ Val Lowerer::call(const mir::Expr& e) {
         map = builtin_append_map(*slice, shape_of(a, integer),
                                  shape_of(b, integer));
       } else {
+        const bool is_rep_ctor = slice->slice == BuiltinSlice::RepVector ||
+                                 slice->slice == BuiltinSlice::RepRowVector ||
+                                 slice->slice == BuiltinSlice::RepMatrix ||
+                                 slice->slice == BuiltinSlice::RepArray;
+        const bool try_bounded_rep =
+            is_rep_ctor && !in_prepare_data_ &&
+            !should_prefer_unroll(UnrollSite::BoundedDeclare);
         std::vector<int64_t> indexes;
         std::vector<Val> runtime(e.args.size() - 1);
         bool all_known = true;
-        for (size_t k = 1; k < e.args.size(); ++k) {
-          if (!slice_position_axis(slice->slice, k - 1)) {
-            indexes.push_back(int_of(e.args[k]));
-            continue;
+        if (try_bounded_rep) {
+          std::vector<Val> ext_vals;
+          bool any_dyn = false;
+          for (size_t k = 1; k < e.args.size(); ++k) {
+            const Val v = expr(e.args[k]);
+            if (!v.scalar() || !v.is_int)
+              refuse_unknown_int(
+                  "an extent or index is not an integer known at compile "
+                  "time" +
+                  brief(e.args[k]));
+            ext_vals.push_back(v);
+            if (!v.known) any_dyn = true;
           }
-          const Val v = expr(e.args[k]);
-          if (v.known && v.is_int && v.scalar()) {
-            indexes.push_back((long)v.kv[0]);
-            continue;
-          }
-          if (!v.scalar() || !v.is_int)
+          if (!any_dyn) {
+            for (const Val& v : ext_vals) indexes.push_back((long)v.kv[0]);
+          } else {
+            const auto checked_ext = [&](const Val& v, const mir::Expr& ex,
+                                         const char* lbl,
+                                         int64_t* cap_out) -> ValueId {
+              if (v.known) {
+                const int64_t kv = (int64_t)v.kv[0];
+                if (kv < 0 || kv > kMaxBoundedCap)
+                  refuse_unknown_int(
+                      "an extent or index is not an integer known at compile "
+                      "time" +
+                      brief(ex));
+                *cap_out = kv;
+                return b_.constant_i32((int32_t)kv);
+              }
+              const std::optional<int64_t> hi = int_hi_of(v);
+              if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
+                refuse_unknown_int(
+                    "an extent or index is not an integer known at compile "
+                    "time" +
+                    brief(ex));
+              *cap_out = *hi;
+              return check_bounded_dim(materialize(v), *hi, lbl);
+            };
+            if ((slice->slice == BuiltinSlice::RepVector ||
+                 slice->slice == BuiltinSlice::RepRowVector) &&
+                e.args.size() == 2 && a.scalar()) {
+              int64_t cap = 0;
+              const ValueId n_c =
+                  checked_ext(ext_vals[0], e.args[1], "rep_vector: n", &cap);
+              const ViewKind kind = slice->slice == BuiltinSlice::RepVector
+                                        ? ViewKind::Vector
+                                        : ViewKind::RowVector;
+              return bounded_fill_scalar(kind, cap, 0, n_c, ValueId{}, false,
+                                         a);
+            }
+            if (slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 3 &&
+                a.scalar()) {
+              int64_t cap_r = 0, cap_c = 0;
+              const ValueId r_c = checked_ext(ext_vals[0], e.args[1],
+                                              "rep_matrix: rows", &cap_r);
+              const ValueId c_c = checked_ext(ext_vals[1], e.args[2],
+                                              "rep_matrix: cols", &cap_c);
+              if (cap_r > 0 && cap_c > kMaxBoundedCap / cap_r)
+                refuse_unknown_int("bounded matrix capacity exceeds limit");
+              return bounded_fill_scalar(ViewKind::Matrix, cap_r, cap_c, r_c,
+                                         c_c, false, a);
+            }
+            if (slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
+                (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector)) {
+              const bool by_rows = a.kind == ViewKind::RowVector;
+              int64_t cap_cnt = 0;
+              const ValueId cnt_c = checked_ext(
+                  ext_vals[0], e.args[1],
+                  by_rows ? "rep_matrix: rows" : "rep_matrix: cols", &cap_cnt);
+              const int64_t max_r = by_rows ? cap_cnt : a.len;
+              const int64_t max_c = by_rows ? a.len : cap_cnt;
+              if (max_r > 0 && max_c > kMaxBoundedCap / max_r)
+                refuse_unknown_int("bounded matrix capacity exceeds limit");
+              const ValueId rt_r = by_rows ? cnt_c : active_len(a);
+              const ValueId rt_c = by_rows ? active_len(a) : cnt_c;
+              Val out = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
+                                               max_r, max_c, max_r * max_c, {},
+                                               false, rt_r, rt_c);
+              if (max_r * max_c == 0) return out;
+              const ValueId av = materialize(to_real(a));
+              const ValueId zero_i = b_.constant_i32(0);
+              const ValueId ld = b_.constant_i32((int32_t)max_r);
+              const ValueId nonempty =
+                  b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
+                            b_.cmp(CmpOp::Gt, rt_c, zero_i));
+              out.v = b_.if_else(
+                  nonempty,
+                  [&] {
+                    const ValueId rm1 =
+                        b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+                    const ValueId cm1 =
+                        b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
+                    return std::vector<ValueId>{b_.for_loop(
+                        zero_i, cm1, {out.v},
+                        [&](ValueId j, const std::vector<ValueId>& outer_c) {
+                          const ValueId col_off =
+                              b_.binary(BinaryOp::IMul, j, ld);
+                          return std::vector<ValueId>{b_.for_loop(
+                              zero_i, rm1, {outer_c[0]},
+                              [&](ValueId i,
+                                  const std::vector<ValueId>& inner_c) {
+                                const ValueId didx =
+                                    b_.binary(BinaryOp::IAdd, col_off, i);
+                                const ValueId elem =
+                                    b_.extract(av, {by_rows ? j : i});
+                                return std::vector<ValueId>{
+                                    b_.insert(inner_c[0], {didx}, elem)};
+                              })[0]};
+                        })[0]};
+                  },
+                  [&] { return std::vector<ValueId>{out.v}; })[0];
+              return out;
+            }
+            if (slice->slice == BuiltinSlice::RepArray && e.args.size() == 2 &&
+                a.scalar()) {
+              int64_t cap = 0;
+              const ValueId n_c =
+                  checked_ext(ext_vals[0], e.args[1], "rep_array: n", &cap);
+              return bounded_fill_scalar(ViewKind::Array, cap, 0, n_c,
+                                         ValueId{}, integer, a);
+            }
             refuse_unknown_int(
-                "an extent or index is not an integer known at compile "
-                "time" +
-                brief(e.args[k]));
-          runtime[k - 1] = v;
-          indexes.push_back(1);
-          all_known = false;
+                "an extent or index is not an integer known at compile time" +
+                brief(e));
+          }
+        } else {
+          for (size_t k = 1; k < e.args.size(); ++k) {
+            if (!slice_position_axis(slice->slice, k - 1)) {
+              indexes.push_back(int_of(e.args[k]));
+              continue;
+            }
+            const Val v = expr(e.args[k]);
+            if (v.known && v.is_int && v.scalar()) {
+              indexes.push_back((long)v.kv[0]);
+              continue;
+            }
+            if (!v.scalar() || !v.is_int)
+              refuse_unknown_int(
+                  "an extent or index is not an integer known at compile "
+                  "time" +
+                  brief(e.args[k]));
+            runtime[k - 1] = v;
+            indexes.push_back(1);
+            all_known = false;
+          }
         }
         if (all_known) {
           map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
