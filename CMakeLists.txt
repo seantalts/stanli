@@ -1759,7 +1759,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_novar_p2_matrix
+  test_native_matrix_pullbacks test_novar_p2_matrix test_bounded_linalg
   test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling
@@ -2639,7 +2639,7 @@ set(STANLI_SAN_PR_TESTS
   test_vectorize_annotation test_vectorize_annotation_jit
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
   test_stdlib_gp test_stdlib_gp_jit
-  test_cf_matrix test_solver_runtime)
+  test_cf_matrix test_solver_runtime test_bounded_linalg)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY

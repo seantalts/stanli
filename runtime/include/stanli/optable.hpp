@@ -160,7 +160,18 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_DIAG_MULTIPLY)                 \
   X(OP_FREE_STRUCTURED)               \
   X(OP_INIT_UNCONSTRAIN)              \
-  X(OP_INIT_CONSTRAIN)
+  X(OP_INIT_CONSTRAIN)                \
+  X(OP_BOUNDED_CHOLESKY)              \
+  X(OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW)  \
+  X(OP_BOUNDED_MDIVIDE_LEFT_SPD)      \
+  X(OP_BOUNDED_INVERSE_SPD)           \
+  X(OP_BOUNDED_LOG_DET_SPD)           \
+  X(OP_BOUNDED_DETERMINANT)           \
+  X(OP_BOUNDED_MULTI_NORMAL_CHOLESKY) \
+  X(OP_BOUNDED_MULTI_NORMAL)          \
+  X(OP_BOUNDED_QUAD_FORM)             \
+  X(OP_BOUNDED_QUAD_FORM_DIAG)        \
+  X(OP_BOUNDED_MATMUL)
 
 // Scalar densities, one line each: this list generates the opcode, the
 // name, the kernel, its registration, and the lowering table entry

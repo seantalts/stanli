@@ -9,5 +9,6 @@
 
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
-#include "matrix_factor.cpp"  // NOLINT(bugprone-suspicious-include)
-#include "matrix_fns.cpp"     // NOLINT(bugprone-suspicious-include)
+#include "matrix_bounded.cpp"  // NOLINT(bugprone-suspicious-include)
+#include "matrix_factor.cpp"   // NOLINT(bugprone-suspicious-include)
+#include "matrix_fns.cpp"      // NOLINT(bugprone-suspicious-include)

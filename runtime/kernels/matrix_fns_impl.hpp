@@ -39,6 +39,7 @@ void register_matrix_mvn_kernels();
 void register_matrix_ordered_kernels();
 void register_matrix_wiener_kernels();
 void register_matrix_tail_cdf_kernels();
+void register_matrix_bounded_kernels();
 // Shared Murray (2016) lower-triangular Cholesky reverse pass (with cold
 // non-finite / bad-diagonal fallback to blocked Cholesky). Adds to `dst_adj`.
 void chol_bwd_lower(const double* L, const double* G, int64_t n,

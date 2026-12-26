@@ -313,6 +313,7 @@ void register_matrix_kernels() {
   register_matrix_ordered_kernels();
   register_matrix_wiener_kernels();
   register_matrix_tail_cdf_kernels();
+  register_matrix_bounded_kernels();
 }
 
 }  // namespace stanli
