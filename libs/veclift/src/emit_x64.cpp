@@ -883,7 +883,7 @@ void X64Emitter::inst(uint32_t id) {
         as_.kmovw_kr(1, RAX);
         const Mem m = mem_idx(base, idx, in.aux, disp);
         as_.evexop(P_66, M_0F38, true, 2, t == Type::F64V ? 0x93 : 0x91, dst, 0,
-                   0, &m, 0, 1, false, 8);
+                   0, &m, 0, 1, false, 8, /*vsib=*/true);
         return W(id, dst);
       }
       if (t_.avx2) {

@@ -155,35 +155,6 @@ mj::Value emit_exp_normal(mj::Builder& b, mj::Value x, bool use_fma) {
   return mj::math::MathEmitter::vec(b, 0, use_fma).exp_normal(x);
 }
 
-// Single-gather vector exp(x) for |x| <= 700 via kExpTab::sbits (<= 1 ULP).
-// On x86-64 AVX2, one vpgatherqq + degree-5 polynomial beats both 2-gather
-// exp_tab and pure-ALU degree-13 exp_normal.
-mj::Value emit_exp_tab_1gather(mj::Builder& b, mj::Value x, mj::Value tab_ptr,
-                               mj::MemTag tag_tab, bool use_fma) {
-  namespace mt = mj::math_tables;
-  const mj::Value shift = b.splat(b.cf64(mt::kRoundShift));
-  const mj::Value shift_bits = b.splat(b.ci64(mt::kRoundShiftBits));
-  const mj::Value z = b.add(b.mul(x, b.splat(b.cf64(mt::kExpInvLn2N))), shift);
-  const mj::Value kd = b.sub(z, shift);
-  const mj::Value ki = b.sub(b.bitcast(z, mj::Type::I64V), shift_bits);
-  const mj::Value r = b.sub(b.sub(x, b.mul(kd, b.splat(b.cf64(mt::kExpTabHi)))),
-                            b.mul(kd, b.splat(b.cf64(mt::kExpTabLo))));
-  const mj::Value idx = b.band(ki, b.splat(b.ci64(127)));
-  const mj::Value off = b.shl(idx, b.ci64(1));  // scale=3 -> 16*idx
-  const mj::Value sbits =
-      b.vgather(mj::Type::I64V, tab_ptr, off, 3, 8, tag_tab);
-  const mj::Value s =
-      b.bitcast(b.add(sbits, b.shl(ki, b.ci64(45))), mj::Type::F64V);
-  const mj::Value r2 = b.mul(r, r);
-  const mj::Value c23 = emit_madd(b, use_fma, r, b.splat(b.cf64(mt::kExpC3)),
-                                  b.splat(b.cf64(mt::kExpC2)));
-  const mj::Value c45 = emit_madd(b, use_fma, r, b.splat(b.cf64(mt::kExpC5)),
-                                  b.splat(b.cf64(mt::kExpC4)));
-  const mj::Value p =
-      b.add(r, emit_madd(b, use_fma, r2, c23, b.mul(b.mul(r2, r2), c45)));
-  return emit_madd(b, use_fma, s, p, s);
-}
-
 // Vector lse_exp: returns 0 where d < -746, exp_tab where |d| <= 700,
 // placeholder elsewhere, and sets `special_mask` where !(|d| <= 700) &&
 // !(d < -746).
@@ -743,7 +714,8 @@ mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
                   : mj::Value{};
   const mj::MemTag tag_tab{15, true, true};
   auto emit_exp = [&](mj::Value x) {
-    return use_exp_tab ? emit_exp_tab_1gather(b, x, tab_ptr, tag_tab, use_fma)
+    return use_exp_tab ? mj::math::MathEmitter::vec(b, lanes, use_fma)
+                             .exp_tab_no_tail(x, tab_ptr, tag_tab)
                        : emit_exp_normal(b, x, use_fma);
   };
 

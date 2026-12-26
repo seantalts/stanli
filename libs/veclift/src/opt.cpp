@@ -521,6 +521,19 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
     } else if (in.op == Op::TrapIf) {
       // The exit may hand memory to the caller: every store so far counts.
       keep_private(pending, [](const auto& pe) { return pe.first.base; });
+    } else if (in.op == Op::Vgather) {
+      // A non-readonly gather may read any offset within its alias class:
+      // pending stores that could alias it cannot be dead-store eliminated.
+      const MemTag tag = mem_tag(in);
+      if (!tag.readonly) {
+        size_t k = 0;
+        for (auto& pe : pending) {
+          const bool may_alias = tag.alias == 0 || pe.first.alias == 0 ||
+                                 tag.alias == pe.first.alias;
+          if (!may_alias) pending[k++] = pe;
+        }
+        pending.resize(k);
+      }
     } else if (is_mem_op(in.op)) {
       const MemTag tag = mem_tag(in);
       Entry probe{in.a,
@@ -1054,6 +1067,7 @@ bool Opt::loop_licm(uint32_t li) {
   };
   bool any_call = false, hot_call = false, inner_call = false;
   std::vector<uint32_t> stores, mems;
+  std::vector<uint8_t> gather_aliases;
   for (uint32_t b : ls[li].blocks)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
@@ -1066,6 +1080,8 @@ bool Opt::loop_licm(uint32_t li) {
       }
       if ((is_load(in.op) && !(in.aux2 & kMemReadonly)) || is_store(in.op))
         mems.push_back(id);
+      if (in.op == Op::Vgather && !(in.aux2 & kMemReadonly))
+        gather_aliases.push_back(alias_class(in));
     }
   // Operands as an inner loop's promotion left them.
   for (uint32_t b : ls[li].blocks)
@@ -1280,8 +1296,17 @@ bool Opt::loop_licm(uint32_t li) {
     probe.a = c.base;
     probe.b = c.disp;
     probe.aux2 = c.bits;
-    if (!aliases_any(mem_ix, probe,
-                     [&](uint32_t m) { return exact(fn_.insts[m], c); }))
+    const uint8_t c_alias = (uint8_t)(c.bits >> kAliasShift);
+    bool gather_may_alias = false;
+    for (uint8_t ga : gather_aliases) {
+      if (ga == 0 || c_alias == 0 || ga == c_alias) {
+        gather_may_alias = true;
+        break;
+      }
+    }
+    if (!gather_may_alias && !aliases_any(mem_ix, probe, [&](uint32_t m) {
+          return exact(fn_.insts[m], c);
+        }))
       ok.push_back(k);
   }
   // The most used words of each class, within its budget, in the order

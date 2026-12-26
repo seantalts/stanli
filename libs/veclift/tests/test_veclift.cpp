@@ -5458,6 +5458,125 @@ void test_vgather() {
     expect(found_evex, "vgather avx512 emits EVEX gather opcode");
   }
 
+  // Verify EVEX.V' encodes bit 4 of VSIB index registers (zmm16..zmm31).
+  {
+    Function fn_hi;
+    Sig sig{Type::Void, {Type::I64, Type::I64}, 0b11};
+    Builder b(fn_hi, 8, sig);
+    // Create > 29 live I64V values so early indices spill and reload into
+    // scratch(1,1) = zmm30 (bit 4 = 1, bit 3 = 1, bits 2:0 = 6) or alloc in
+    // zmm16..zmm28 (bit 4 = 1).
+    std::vector<Value> live;
+    for (int k = 0; k < 34; ++k) {
+      live.push_back(
+          b.load(Type::I64V, b.arg(0), k * 64, MemTag{1, true, false}));
+    }
+    Value acc = b.splat(b.ci64(0));
+    for (int k = 0; k < 34; ++k) {
+      Value g = b.vgather(Type::I64V, b.arg(0), live[k], 3, 0,
+                          MemTag{2, true, false});
+      acc = b.add(acc, g);
+    }
+    // Keep all early live indices alive past the loop.
+    for (int k = 0; k < 34; ++k) acc = b.add(acc, live[k]);
+    b.store(acc, b.arg(1), 0, MemTag{3, false, false});
+    b.ret();
+    Code c_hi;
+    std::string err;
+    expect(compile(fn_hi, Target::x64_avx512(Abi::SysV), c_hi, &err),
+           "vgather avx512 high-reg compile: " + err);
+    bool saw_high_idx = false;
+    bool saw_zmm30_vprime_zero = false;
+    for (size_t i = 0; i + 6 < c_hi.bytes.size(); ++i) {
+      if (c_hi.bytes[i] == 0x62 && (c_hi.bytes[i + 1] & 7) == 2 &&
+          c_hi.bytes[i + 4] == 0x91) {
+        const uint8_t p0 = c_hi.bytes[i + 1];
+        const uint8_t p2 = c_hi.bytes[i + 3];
+        const uint8_t modrm = c_hi.bytes[i + 5];
+        const uint8_t sib = c_hi.bytes[i + 6];
+        const int idx_lo = (sib >> 3) & 7;
+        const int idx_b3 = (p0 & 0x40) ? 0 : 1;
+        const int idx_b4 = (p2 & 0x08) ? 0 : 1;
+        const int idx_reg = (idx_b4 << 4) | (idx_b3 << 3) | idx_lo;
+        if ((modrm & 7) == 4 && idx_reg >= 16) saw_high_idx = true;
+        if ((modrm & 7) == 4 && idx_reg == 30) saw_zmm30_vprime_zero = true;
+      }
+    }
+    expect(saw_high_idx, "vgather avx512 encodes zmm16..zmm31 via EVEX.V'");
+    expect(saw_zmm30_vprime_zero,
+           "vgather avx512 spilled index encodes zmm30 (V'=0, X=0, idx=6)");
+  }
+
+  // Memory optimization regression 1: non-readonly vgather must prevent DSE of
+  // an earlier potentially aliasing store.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value p = b.arg(0);
+    MemTag rw{1, false, false};
+    b.store(b.ci64(42), p, 0, rw);
+    Value zeros = b.splat(b.ci64(0));
+    Value got = b.vgather(Type::I64V, p, zeros, 3, 0, rw);
+    b.store(b.ci64(99), p, 0, rw);
+    b.ret(b.extract(got, 0));
+    std::string err;
+    expect(verify(fn, &err), "vgather DSE test verify: " + err);
+    uint64_t buf[4] = {7, 7, 7, 7};
+    uint64_t args1[1] = {(uint64_t)(uintptr_t)buf};
+    uint64_t ret1 = 0;
+    expect(interp(fn, 2, args1, &ret1, &err) && ret1 == 42,
+           "vgather DSE pre-opt reads 42: " + err);
+    optimize(fn);
+    expect(verify(fn, &err), "vgather DSE post-opt verify: " + err);
+    uint64_t buf2[4] = {7, 7, 7, 7};
+    uint64_t args2[1] = {(uint64_t)(uintptr_t)buf2};
+    uint64_t ret2 = 0;
+    expect(interp(fn, 2, args2, &ret2, &err) && ret2 == 42 && buf2[0] == 99,
+           "vgather DSE post-opt preserves store(42) before gather: " + err);
+  }
+
+  // Memory optimization regression 2: non-readonly vgather inside a loop must
+  // block scalar promotion of an aliasing store/load word.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64, Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value p = b.arg(0);
+    Value n = b.arg(1);
+    MemTag rw_mv{1, false, true};
+    Block hdr = b.block({Type::I64, Type::I64});
+    Block body = b.block();
+    Block done = b.block({Type::I64});
+    b.br(hdr, {b.ci64(0), b.ci64(0)});
+    b.set_block(hdr);
+    Value i = b.param(hdr, 0);
+    Value sum = b.param(hdr, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {sum});
+    b.set_block(body);
+    Value cur = b.load(Type::I64, p, 0, rw_mv);
+    Value next = b.add(cur, b.ci64(1));
+    b.store(next, p, 0, rw_mv);
+    Value got = b.vgather(Type::I64V, p, b.splat(b.ci64(0)), 3, 0, rw_mv);
+    b.br(hdr, {b.add(i, b.ci64(1)), b.add(sum, b.extract(got, 0))});
+    b.set_block(done);
+    b.ret(b.param(done, 0));
+    std::string err;
+    expect(verify(fn, &err), "vgather loop-promote test verify: " + err);
+    uint64_t slot1[2] = {0, 0};
+    uint64_t args1[2] = {(uint64_t)(uintptr_t)slot1, 5};
+    uint64_t ret1 = 0;
+    expect(interp(fn, 2, args1, &ret1, &err) && ret1 == 15,
+           "vgather loop-promote pre-opt == 15: " + err);
+    optimize(fn);
+    expect(verify(fn, &err), "vgather loop-promote post-opt verify: " + err);
+    uint64_t slot2[2] = {0, 0};
+    uint64_t args2[2] = {(uint64_t)(uintptr_t)slot2, 5};
+    uint64_t ret2 = 0;
+    expect(interp(fn, 2, args2, &ret2, &err) && ret2 == 15 && slot2[0] == 5,
+           "vgather loop-promote post-opt == 15 and writes back 5: " + err);
+  }
+
   // Negative verifier checks.
   auto bad_verify = [](const char* name, auto build) {
     Function fn;

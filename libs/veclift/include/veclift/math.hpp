@@ -167,6 +167,18 @@ struct MathEmitter {
       }
     }
 
+    void exp_tab_lookup_sbits(Value idx, Value& sbits) const {
+      const Value tptr =
+          exp_tab_ptr.valid() ? exp_tab_ptr : me.ptr(mt::kExpTab);
+      if (!me.is_vec) {
+        const Value entry = me.b.add(tptr, me.b.shl(idx, me.b.ci64(4)));
+        sbits = me.b.load(Type::I64, entry, 8, tab_tag);
+      } else {
+        const Value off = me.b.shl(idx, me.b.ci64(1));  // scale=3 -> 16*idx
+        sbits = me.b.vgather(Type::I64V, tptr, off, 3, 8, tab_tag);
+      }
+    }
+
     void log_tab_lookup(Value idx, Value& inv_c, Value& log_hi,
                         Value& log_lo) const {
       const Value tptr = me.ptr(mt::kLogTab);
@@ -230,6 +242,12 @@ struct MathEmitter {
 
   Value exp_tab(Value x, MemTag tab_tag = kDefaultConstTag) const {
     return exp_tab(x, ptr(mt::kExpTab), tab_tag);
+  }
+
+  // Single-lookup exp(x) for |x| <= 700 (reads kExpTab::sbits only, <= 1 ULP).
+  Value exp_tab_no_tail(Value x, Value tab_ptr, MemTag tab_tag) const {
+    const Ops o = make_ops(tab_ptr, tab_tag);
+    return mf::exp_tab_no_tail(o, x);
   }
 
   // exp(hi + lo) * 2^bias via kExpTab (used by erfc_far).
