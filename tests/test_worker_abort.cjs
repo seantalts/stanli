@@ -173,8 +173,8 @@ function counted(signal, n = { added: 0, removed: 0 }) {
 
 (async () => {
   const wrapper = path.resolve(process.argv[2] || "js/index.mjs");
-  const { sample, compile, prepare, diagnoseReport, preload, dispose, configure,
-          createRuntime } =
+  const { sample, compile, prepare, diagnoseReport, preload, clearModels,
+          dispose, configure, createRuntime } =
       await import(pathToFileURL(wrapper));
 
   // An aborted signal rejects before any worker exists.
@@ -1097,6 +1097,64 @@ function counted(signal, n = { added: 0, removed: 0 }) {
     assert.equal(live().length, 0,
                  "warm sample must not restart a sampling worker after dispose");
     assert.ok(beforeTerms >= 1);
+  }
+
+  // Explicit Model lifecycle: free(), [Symbol.dispose](), clearModels(),
+  // and hashed cache keys (repeat hits omit mir/dataJson; different data
+  // misses and rebuilds; clearModels frees cached models without terminating
+  // warmed workers).
+  {
+    configure({ maxWorkers: 1 });
+    const m = await prepare({ mir: "keep-hash", data: { N: 1 }, seed: 99 });
+    const s0 = postLog.length;
+    await m.sample({ chainId: 1 });
+    const first = postLog.slice(s0).find((e) => e.msg.cmd === "run");
+    assert.equal(first.msg.mir, "keep-hash");
+    assert.equal(first.msg.dataJson, "{\"N\":1}");
+    const s1 = postLog.length;
+    await m.sample({ chainId: 2 });
+    const hit = postLog.slice(s1).find((e) => e.msg.cmd === "run");
+    assert.equal(hit.msg.mir, undefined, "hashed cache hit must omit mir");
+    assert.equal(hit.msg.dataJson, undefined,
+                 "hashed cache hit must omit dataJson");
+    const s2 = postLog.length;
+    await sample({ mir: "keep-hash", data: { N: 2 }, seed: 99 });
+    const miss = postLog.slice(s2).find((e) => e.msg.cmd === "run");
+    assert.equal(miss.msg.mir, "keep-hash");
+    assert.equal(miss.msg.dataJson, "{\"N\":2}");
+    const workersBefore = live();
+    assert.equal(workersBefore.length, 1);
+    const s3 = postLog.length;
+    clearModels();
+    const rel = postLog.slice(s3).find((e) => e.msg.cmd === "releaseModel");
+    assert.ok(rel, "clearModels must release cached worker model");
+    assert.equal(workersBefore[0].terminated, false,
+                 "clearModels must keep warmed worker alive");
+    const s4 = postLog.length;
+    await m.sample({ chainId: 3 });
+    const afterClear = postLog.slice(s4).find((e) => e.msg.cmd === "run");
+    assert.equal(afterClear.msg.mir, "keep-hash",
+                 "run after clearModels must rebuild model");
+    assert.equal(afterClear.worker, workersBefore[0],
+                 "run after clearModels must reuse warmed worker");
+    const s5 = postLog.length;
+    m.free();
+    m.free();
+    assert.equal(m.disposed, true);
+    assert.throws(() => m.sample({ chainId: 4 }), /disposed/);
+    assert.equal(postLog.slice(s5).filter((e) => e.msg.cmd === "releaseModel")
+                     .length, 1, "free() must be idempotent");
+    if (typeof Symbol.dispose === "symbol") {
+      const m2 = await prepare({ mir: "keep-sym", data: { N: 1 }, seed: 99 });
+      await m2.sample();
+      const s6 = postLog.length;
+      m2[Symbol.dispose]();
+      assert.equal(m2.disposed, true);
+      assert.equal(postLog.slice(s6).filter((e) => e.msg.cmd === "releaseModel")
+                       .length, 1, "[Symbol.dispose]() must release model");
+    }
+    dispose();
+    configure({ maxWorkers: null });
   }
 
   completed = true;

@@ -1,13 +1,13 @@
 {
-  "runtime_base": "d8914953b69a5c6673922eb401af38e680a1d994",
+  "runtime_base": "e6ad372d4b2a31613f26be38dc869e5bb1a09b40",
   "files": {
-    "build-rel/CMakeCache.txt": "cd09472c4837fd46d46f77b4454dfd39a69c790f991afe52373f85754678516e",
-    "build-rel/bench_grad": "eb62f798225094466a0d6b2546187cd3957668032310cbfc428f9c5de9a5c1da",
-    "build-rel/stanli_check": "458b0fd53194fd73b654f77a641a342495b1d503517fa2d898762444e1b4b0d8",
-    "deps/stanc3/embed/0bde2a99b068f2ad/stanc_embed.o": "c15997ad189f59e07294f0d5b41a92e0125cbf08f6f71d9ac516c77f6c1e6df7",
-    "deps/stanc3/embed/0bde2a99b068f2ad/stanc_embed.o.stamp": "35b099fde5aed5feba612a05d325a1373bd642cf520bb4bdba51f28763af6c3a",
-    "deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile": "50bfd72b95411ef267f90afd56fc43d477ca43a74f2afc53c0f155587a28727a",
-    "deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile.stamp": "35b099fde5aed5feba612a05d325a1373bd642cf520bb4bdba51f28763af6c3a",
+    "build/CMakeCache.txt": "07949ad1e4a9b3df38339be8ddb13777a2e22652372a809fb4f001d3ca7bbf0e",
+    "build/bench_grad": "3eedc1e0089dcc52702964068f5e8af3b8b0fe2fa1831067e71a3acc54ee1e6b",
+    "build/stanli_check": "7f54b5fd409d04e98dc827ada866dfeadf1ada2b072fe0338cfd5e5427e833ad",
+    "deps/stanc3/embed/4989229d084258d0/stanc_embed.o": "2b5d0e6cce3c3d79434bb29466307a1a398b6ec3da46b3617b95752dd0c5a857",
+    "deps/stanc3/embed/4989229d084258d0/stanc_embed.o.stamp": "d719c09f64cca301d4a4df1ba957bc4e9c57cf4954a3a5fe3b2ce0223910c934",
+    "deps/stanc3/embed/4989229d084258d0/stanli-compile": "2c90ca8dac8baa6e1fcf5f074398791702155c112c52185f6925cd95f22613b9",
+    "deps/stanc3/embed/4989229d084258d0/stanli-compile.stamp": "d719c09f64cca301d4a4df1ba957bc4e9c57cf4954a3a5fe3b2ce0223910c934",
     "deps/stanc3/stanc-pinned": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d"
   },
   "configuration": [
@@ -28,7 +28,7 @@
     "STANLI_PORTABLE_COMPILER:FILEPATH=",
     "STANLI_SANITIZE:STRING=",
     "STANLI_SHARED_TEST_RUNTIME:BOOL=ON",
-    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-b/wt-int-b/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
+    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-d/int/deps/stanc3/embed/4989229d084258d0/stanli-compile",
     "STANLI_THREADS:BOOL=ON",
     "STANLI_WASM_SIDE:BOOL=OFF",
     "CMAKE_CXX_FLAGS-ADVANCED:INTERNAL=1",

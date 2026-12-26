@@ -257,11 +257,38 @@ function createWorkerPool({ limit, selectSlot, beforePost, prepareMsg,
   return { slots, request, refill, trimIdle, dispose };
 }
 
+// Synchronous 128-bit content digest (plus exact length) so main-thread
+// worker slot caches can match compiled MIR and serialized data without
+// retaining multi-MB raw strings after a request is posted.
+function digestString(s) {
+  const str = String(s);
+  const len = str.length;
+  let h0 = 0x811c9dc5 ^ len;
+  let h1 = 0x9e3779b9 ^ len;
+  let h2 = 0x85ebca6b ^ len;
+  let h3 = 0xc2b2ae35 ^ len;
+  for (let i = 0; i < len; ++i) {
+    const c = str.charCodeAt(i);
+    h0 = Math.imul(h0 ^ c, 0x01000193);
+    h1 = Math.imul(h1 ^ (c + i), 0x85ebca6b);
+    h2 = Math.imul(h2 ^ ((c << 7) | (c >>> 9)), 0xc2b2ae35);
+    h3 = Math.imul(h3 ^ (c + 0x9e3779b9), 0x27d4eb2f);
+    h1 = (h1 << 13) | (h1 >>> 19);
+    h2 = (h2 << 15) | (h2 >>> 17);
+  }
+  h0 = Math.imul(h0 ^ (h0 >>> 16), 0x85ebca6b);
+  h1 = Math.imul(h1 ^ (h1 >>> 13), 0xc2b2ae35);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 0x27d4eb2f);
+  h3 = Math.imul(h3 ^ (h3 >>> 15), 0x01000193);
+  return len + ":" + (h0 >>> 0).toString(16) + ":" + (h1 >>> 0).toString(16) +
+      ":" + (h2 >>> 0).toString(16) + ":" + (h3 >>> 0).toString(16);
+}
+
 // Whether the sampling worker in `slot` keeps the model that a run with `key`
 // needs. The kept seed is null when the model does not depend on it.
 function keepsModel(slot, key) {
   const m = slot.model;
-  return !!m && m.mir === key.mir && m.dataJson === key.dataJson &&
+  return !!m && m.mirHash === key.mirHash && m.dataHash === key.dataHash &&
       (m.seed === null || m.seed === key.seed);
 }
 
@@ -394,16 +421,16 @@ export function createRuntime(opts) {
       if (!key) return msg;
       if (keepsModel(slot, key)) {
         const modelId = slot.model.id;
-        slot.inFlightModel = { id: modelId, mir: key.mir,
-                               dataJson: key.dataJson, seed: key.seed };
+        slot.inFlightModel = { id: modelId, mirHash: key.mirHash,
+                               dataHash: key.dataHash, seed: key.seed };
         if (o.modelState && o.modelState.disposed)
           slot.pendingReleaseId = modelId;
         // Cache hit: omit mir and dataJson to avoid cross-thread cloning.
         return { ...msg, modelId };
       }
       const modelId = nextModelId++;
-      slot.inFlightModel = { id: modelId, mir: key.mir,
-                             dataJson: key.dataJson, seed: key.seed };
+      slot.inFlightModel = { id: modelId, mirHash: key.mirHash,
+                             dataHash: key.dataHash, seed: key.seed };
       if (o.modelState && o.modelState.disposed)
         slot.pendingReleaseId = modelId;
       return { ...msg, modelId, mir: key.mir, dataJson: key.dataJson };
@@ -424,8 +451,8 @@ export function createRuntime(opts) {
         } else {
           slot.model = {
             id: inflight.id,
-            mir: inflight.mir,
-            dataJson: inflight.dataJson,
+            mirHash: inflight.mirHash,
+            dataHash: inflight.dataHash,
             seed: m.done.tdRng ? inflight.seed : null,
           };
         }
@@ -541,7 +568,7 @@ export function createRuntime(opts) {
     });
   }
 
-  function runOnPool(mir, dataJson, seed, runOpts, stancMs) {
+  function runOnPool(mir, dataJson, seed, runOpts, stancMs, hashes) {
     const sampler = runOpts.sampler === "walnuts" ||
         runOpts.sampler === "pathfinder" ? runOpts.sampler : "nuts";
     const pathfinderInit = pathfinderInitOptions(runOpts.pathfinderInit);
@@ -551,7 +578,9 @@ export function createRuntime(opts) {
     if (pathfinderInit && sampler !== "nuts")
       throw new RangeError("pathfinderInit is available only with NUTS");
     const seedU32 = seed >>> 0;
-    const modelKey = { mir, dataJson, seed: seedU32 };
+    const mirHash = hashes ? hashes.mirHash : digestString(mir);
+    const dataHash = hashes ? hashes.dataHash : digestString(dataJson);
+    const modelKey = { mir, dataJson, mirHash, dataHash, seed: seedU32 };
     return samplingPool.request({
       cmd: "run",
       live: !!runOpts.onLive,
@@ -586,7 +615,16 @@ export function createRuntime(opts) {
     const modelState = { disposed: false };
     const defaultSeedU32 = seed >>> 0;
     const ownedSeeds = new Set([defaultSeedU32]);
-    return {
+    const hashes = { mirHash: digestString(mir),
+                     dataHash: digestString(dataJson) };
+    const release = () => {
+      if (modelState.disposed) return;
+      modelState.disposed = true;
+      releaseMatchingModels((m) =>
+        m.mirHash === hashes.mirHash && m.dataHash === hashes.dataHash &&
+        (m.seed === null || ownedSeeds.has(m.seed)));
+    };
+    const handle = {
       get mir() { return mir; },
       get dataJson() { return dataJson; },
       get seed() { return seed; },
@@ -601,16 +639,15 @@ export function createRuntime(opts) {
         nonNegIntOption("samples", s.samples, 1000);
         chainIdOption(s.chainId);
         ownedSeeds.add(runSeed);
-        return runOnPool(mir, dataJson, runSeed, { ...s, modelState }, 0);
+        return runOnPool(mir, dataJson, runSeed, { ...s, modelState }, 0,
+                         hashes);
       },
-      dispose() {
-        if (modelState.disposed) return;
-        modelState.disposed = true;
-        releaseMatchingModels((m) =>
-          m.mir === mir && m.dataJson === dataJson &&
-          (m.seed === null || ownedSeeds.has(m.seed)));
-      },
+      free: release,
+      dispose: release,
     };
+    if (typeof Symbol !== "undefined" && typeof Symbol.dispose === "symbol")
+      handle[Symbol.dispose] = release;
+    return handle;
   }
 
   function prepare(prepOpts) {
@@ -714,6 +751,10 @@ export function createRuntime(opts) {
     return { maxWorkers: limit() };
   }
 
+  function clearModels() {
+    releaseMatchingModels(() => true);
+  }
+
   function dispose(reason) {
     const err = reason === undefined
         ? new Error("stanli: the worker pool was disposed") : reason;
@@ -730,7 +771,7 @@ export function createRuntime(opts) {
   if (opts && "maxWorkers" in opts) configure({ maxWorkers: opts.maxWorkers });
 
   return { compile, prepare, sample, diagnose, diagnoseReport, preload,
-           configure, dispose };
+           configure, clearModels, dispose };
 }
 
 let defaultRuntime = null;
@@ -754,6 +795,12 @@ export function preload(opts) {
  * @returns {{maxWorkers: number}} */
 export function configure(opts) {
   return runtime().configure(opts);
+}
+
+/** Free every cached model instance held by sampling workers without
+ * terminating the warmed workers or clearing the compile cache. */
+export function clearModels() {
+  return runtime().clearModels();
 }
 
 /** Terminate the compiler worker and every sampling worker in the pool, and

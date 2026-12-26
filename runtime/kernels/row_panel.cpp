@@ -5,8 +5,8 @@
 #include <stanli/dense_blas.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/row_panel.hpp>
+#include "categorical_impl.hpp"
 #include <stan/math/prim/fun/Eigen.hpp>
-#include <stan/math/prim/fun/log_sum_exp.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -154,7 +154,6 @@ void rp_slice_bwd(KernelCtx& ctx) {
 // in[0] = y (rows), in[1] = V (rows x K, column-major).
 // out = scalar sum of row log-pmfs accumulated in ascending row order.
 void rp_cat_logit_fwd(KernelCtx& ctx) {
-  static constexpr const char* kFn = "categorical_logit_lpmf";
   const auto* d = static_cast<const RowPanelCatLogitDesc*>(ctx.udata);
   const int64_t rows = d->rows;
   const int64_t K = d->K;
@@ -168,17 +167,16 @@ void rp_cat_logit_fwd(KernelCtx& ctx) {
     heap_buf.resize(static_cast<size_t>(K));
     buf_ptr = heap_buf.data();
   }
-  Eigen::Map<Eigen::VectorXd> row_buf(buf_ptr, static_cast<Eigen::Index>(K));
+  const Eigen::Map<const Eigen::VectorXd> row_view(
+      buf_ptr, static_cast<Eigen::Index>(K));
   double total = 0.0;
   for (int64_t r = 0; r < rows; ++r) {
-    const int outcome = static_cast<int>(y[r]);
-    for (int64_t k = 0; k < K; ++k) row_buf[k] = V[r + k * rows];
-    stanli::checks::check_bounded(kFn, "categorical outcome out of support",
-                                  outcome, 1, K);
-    stanli::checks::check_finite(kFn, "log odds parameter", row_buf);
-    const double normalizer = stan::math::log_sum_exp(row_buf);
+    const int outcome = cat_detail::categorical_outcome(y[r]);
+    for (int64_t k = 0; k < K; ++k) buf_ptr[k] = V[r + k * rows];
+    double normalizer = 0.0;
+    const double term = cat_detail::categorical_logit_row_value(
+        outcome, row_view, vo ? nullptr : &normalizer);
     if (!vo) ctx.scratch[r] = normalizer;
-    const double term = row_buf.coeff(outcome - 1) - normalizer;
     total = (r == 0) ? term : total + term;
   }
   ctx.out.data[0] = total;
@@ -194,15 +192,9 @@ void rp_cat_logit_bwd(KernelCtx& ctx) {
   double* dV = ctx.in_adj[1].data;
   const double out_adj = ctx.out_adj;
   for (int64_t r = 0; r < rows; ++r) {
-    const int outcome = static_cast<int>(y[r]);
-    const double normalizer = ctx.scratch[r];
-    dV[r + static_cast<int64_t>(outcome - 1) * rows] += out_adj;
-    double normalizer_adj = 0.0;
-    normalizer_adj -= out_adj;
-    for (int64_t k = 0; k < K; ++k) {
-      dV[r + k * rows] +=
-          normalizer_adj * std::exp(V[r + k * rows] - normalizer);
-    }
+    cat_detail::categorical_logit_row_adjoint(
+        cat_detail::categorical_outcome(y[r]), K, V + r, rows, ctx.scratch[r],
+        dV + r, out_adj);
   }
 }
 

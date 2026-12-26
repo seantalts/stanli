@@ -8,6 +8,7 @@
 #include <stanli/kernel_call.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
+#include <stanli/row_panel.hpp>
 
 #include <stan/math.hpp>
 #include <algorithm>
@@ -925,6 +926,135 @@ static void test_categorical_rows() {
               throws(bad, kCategoricalLogit, outcomes[1]));
 }
 
+// Differential parity between the column-major row-panel categorical_logit
+// kernel and OP_CATEGORICAL (both stack K <= 32 and heap K > 32 buffers, plus
+// malformed outcome rejection).
+static void test_rp_cat_logit_parity() {
+  using namespace stanli;
+  const Kernel* kernel = find_kernel(OP_CATEGORICAL);
+  const auto same_bits = [](double a, double b) {
+    return (std::isnan(a) && std::isnan(b)) ||
+           std::memcmp(&a, &b, sizeof(double)) == 0;
+  };
+  for (int k : {4, 35}) {
+    const int rows = 5;
+    std::vector<double> y(rows);
+    for (int r = 0; r < rows; ++r) y[r] = (double)(((r * 3 + 1) % k) + 1);
+    std::vector<double> rm((size_t)rows * (size_t)k);
+    std::vector<double> cm((size_t)rows * (size_t)k);
+    std::vector<double> seed_rm((size_t)rows * (size_t)k);
+    std::vector<double> seed_cm((size_t)rows * (size_t)k);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < k; ++c) {
+        const double v = 0.17 * (double)(c - k / 2) - 0.31 * (double)r +
+                         ((r + c) % 3 == 0 ? 1.5 : -0.75);
+        const double s = ((r + c) % 2 == 0) ? -0.0 : 0.25;
+        rm[(size_t)r * (size_t)k + (size_t)c] = v;
+        cm[(size_t)c * (size_t)rows + (size_t)r] = v;
+        seed_rm[(size_t)r * (size_t)k + (size_t)c] = s;
+        seed_cm[(size_t)c * (size_t)rows + (size_t)r] = s;
+      }
+    }
+    const double weight = -1.25;
+    double out_ref = 0.0, out_rp = 0.0;
+    std::vector<double> adj_ref = seed_rm, adj_rp = seed_cm;
+    std::vector<double> scratch_ref(rows, 0.0), scratch_rp(rows, 0.0);
+    {
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{y.data(), rows};
+      ctx.in[1] = Desc{rm.data(), rows * k};
+      ctx.in_adj[1] = Desc{adj_ref.data(), rows * k};
+      ctx.out = Desc{&out_ref, 1};
+      ctx.out_adj = weight;
+      ctx.variant = kCategoricalRows | kCategoricalScalarOutcome |
+                    kCategoricalArgAutodiff | kCategoricalLogit;
+      ctx.scratch = scratch_ref.data();
+      kernel->forward(ctx);
+      kernel->backward(ctx);
+    }
+    {
+      ir::RowPanelCatLogitDesc desc{rows, k};
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{y.data(), rows};
+      ctx.in[1] = Desc{cm.data(), rows * k};
+      ctx.in_adj[1] = Desc{adj_rp.data(), rows * k};
+      ctx.out = Desc{&out_rp, 1};
+      ctx.out_adj = weight;
+      ctx.udata = &desc;
+      ctx.scratch = scratch_rp.data();
+      ir::rp_cat_logit_fwd(ctx);
+      ir::rp_cat_logit_bwd(ctx);
+    }
+    const std::string tag = "rp_cat_logit parity K=" + std::to_string(k);
+    expect_true(tag + " value bitwise", same_bits(out_rp, out_ref));
+    int bad_g = 0;
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < k; ++c) {
+        if (!same_bits(adj_rp[(size_t)c * (size_t)rows + (size_t)r],
+                       adj_ref[(size_t)r * (size_t)k + (size_t)c]))
+          ++bad_g;
+      }
+    }
+    expect_true(tag + " adjoint bitwise", bad_g == 0);
+  }
+  for (double bad_y : {1.5, std::numeric_limits<double>::quiet_NaN()}) {
+    double y[2] = {1.0, bad_y};
+    double cm[8] = {};
+    double out = 0.0, scratch[2] = {};
+    ir::RowPanelCatLogitDesc desc{2, 4};
+    KernelCtx ctx{};
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{y, 2};
+    ctx.in[1] = Desc{cm, 8};
+    ctx.out = Desc{&out, 1};
+    ctx.udata = &desc;
+    ctx.scratch = scratch;
+    bool rejected = false;
+    try {
+      ir::rp_cat_logit_fwd(ctx);
+    } catch (const std::logic_error&) {
+      rejected = true;
+    }
+    expect_true("rp_cat_logit rejects malformed outcome", rejected);
+  }
+  // Data-only propto calls (without kCategoricalArgAutodiff) must still
+  // validate outcome bounds and finite logits before returning 0.0.
+  {
+    const auto run_propto = [&](double outcome, double* arg, int len) {
+      double out = -1.0;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&outcome, 1};
+      ctx.in[1] = Desc{arg, len};
+      ctx.out = Desc{&out, 1};
+      ctx.variant =
+          kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalPropto;
+      kernel->forward(ctx);
+      return out;
+    };
+    double valid_logits[2] = {0.25, -0.5};
+    double inf_logits[2] = {0.25, std::numeric_limits<double>::infinity()};
+    expect_eq("categorical logit propto valid returns 0",
+              run_propto(2.0, valid_logits, 2), 0.0);
+    bool threw_oob = false, threw_inf = false;
+    try {
+      (void)run_propto(3.0, valid_logits, 2);
+    } catch (const std::domain_error&) {
+      threw_oob = true;
+    }
+    try {
+      (void)run_propto(1.0, inf_logits, 2);
+    } catch (const std::domain_error&) {
+      threw_inf = true;
+    }
+    expect_true("categorical logit propto rejects out-of-support outcome",
+                threw_oob);
+    expect_true("categorical logit propto rejects non-finite logit", threw_inf);
+  }
+}
+
 // The batched logit form must give each row the bits that a separate
 // Stan Math call would give it, over widths, extreme scales, signed-zero and
 // infinite seeds, prefilled adjoints and both propto settings.
@@ -1734,6 +1864,7 @@ int main() {
   test_categorical_native_kernel_edges();
   test_categorical_logit_scalar_bits();
   test_categorical_rows();
+  test_rp_cat_logit_parity();
   test_categorical_logit_rows_bits();
   test_categorical_glm_long_sum();
   test_categorical_glm_common_shift();

@@ -71,16 +71,8 @@ let render pp value =
   Format.fprintf ppf "%a@?" pp value;
   Buffer.contents buffer
 
-let missing_include_of_error ~code = function
-  | Frontend.Errors.Syntax_error err ->
-      let diag = Frontend.Syntax_error.to_grace ~code err in
-      let msg =
-        String.chop_suffix_if_exists ~suffix:"\n"
-          (render (fun ppf m -> m ppf) diag.message) in
-      Option.bind
-        (String.chop_prefix ~prefix:"Could not find include file '" msg)
-        ~f:(String.chop_suffix ~suffix:"'.")
-      |> Option.bind ~f:(fun name -> if String.is_empty name then None else Some name)
+let missing_include_of_error = function
+  | Frontend.Errors.Syntax_error err -> Frontend.Syntax_error.missing_include err
   | _ -> None
 
 (* The filename to print in messages, or None if the argument is undefined or
@@ -118,54 +110,12 @@ let js_error ?printed_filename ?code ?missing_include ~warnings message :
       [@@optdef]
   end
 
-(* Pre-scan includes with stanc3's own lexer/preprocessor so that a callback
-   resolver fills the in-memory include map in a single pass instead of
-   re-parsing the program once per missing include. *)
-let collect_includes code resolve =
-  Frontend.Input_warnings.init ();
-  let lexbuf = Lexing.from_string code in
-  Frontend.Preprocessor.init lexbuf "string";
-  let cache = ref String.Map.empty in
-  Frontend.Include_files.include_provider :=
-    Frontend.Include_files.InMemory !cache;
-  let rec drain () =
-    match
-      Frontend.Syntax_error.try_with (fun () ->
-          Frontend.Lexer.token (Frontend.Preprocessor.current_buffer ()))
-    with
-    | Ok Frontend.Parser.EOF -> ()
-    | Ok _ -> drain ()
-    | Error err -> (
-        match
-          missing_include_of_error ~code (Frontend.Errors.Syntax_error err)
-        with
-        | Some fname when not (String.Map.mem fname !cache) -> (
-            match resolve fname with
-            | Some source -> (
-                cache := String.Map.add !cache ~key:fname ~data:source;
-                Frontend.Include_files.include_provider :=
-                  Frontend.Include_files.InMemory !cache;
-                (* Push the resolved buffer onto include_stack and continue
-                   lexing; recursive include errors stop the pre-scan so the
-                   real compilation reports them. *)
-                match
-                  Frontend.Syntax_error.try_with (fun () ->
-                      Frontend.Preprocessor.try_get_new_lexbuf fname)
-                with
-                | Ok _ -> drain ()
-                | Error _ -> ())
-            | None -> ())
-        | _ -> ()) in
-  drain ();
-  !cache
-
 let compile_with_includes ~model_only ~model_name code include_input =
-  let includes =
+  let include_source =
     match include_input with
-    | Static includes -> includes
-    | Resolver resolve -> collect_includes code resolve in
-  Stanli_pipeline.compile_portable ~model_only ~model_name code
-    ~include_source:(Frontend.Include_files.InMemory includes)
+    | Static includes -> Frontend.Include_files.InMemory includes
+    | Resolver resolve -> Frontend.Include_files.Resolver resolve in
+  Stanli_pipeline.compile_portable ~model_only ~model_name code ~include_source
 
 let compile_portable ~model_only name code includes filename : stancReturn Js.t
     =
@@ -188,7 +138,7 @@ let compile_portable ~model_only name code includes filename : stancReturn Js.t
           end
       | Error (Stanli_pipeline.Frontend_error error) ->
           js_error ?printed_filename ~code
-            ?missing_include:(missing_include_of_error ~code error)
+            ?missing_include:(missing_include_of_error error)
             ~warnings
             (render (Frontend.Errors.pp ?printed_filename ~code) error)
       | Error (Internal_error message | Unsupported message) ->

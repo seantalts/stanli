@@ -38,7 +38,7 @@ namespace detail {
 
 struct PathfinderHooks {
   std::function<double(const Eigen::VectorXd& q)> log_prob_elbo;
-  std::function<double(const Eigen::VectorXd& q)> log_prob_opt;
+  std::function<double(const Eigen::VectorXd& q)> log_prob_value;
   std::function<void(const Eigen::VectorXd& q, double& lp,
                      Eigen::VectorXd& grad)>
       value_and_grad;
@@ -253,67 +253,6 @@ inline std::pair<ElboEst, TaylorApprox> eval_approx(
   }
 }
 
-class HooksAdaptor {
- public:
-  HooksAdaptor(const PathfinderHooks& hooks, std::ostream* msgs)
-      : hooks_(&hooks), msgs_(msgs) {}
-
-  size_t fevals() const { return fevals_; }
-
-  int operator()(const Eigen::VectorXd& x, double& f) {
-    try {
-      f = -hooks_->log_prob_opt(x);
-    } catch (const std::domain_error& e) {
-      if (msgs_) (*msgs_) << e.what() << std::endl;
-      return 1;
-    }
-    if (std::isfinite(f)) return 0;
-    if (msgs_)
-      *msgs_ << "Error evaluating model log probability: "
-                "Non-finite function evaluation."
-             << std::endl;
-    return 2;
-  }
-
-  int operator()(const Eigen::VectorXd& x, double& f, Eigen::VectorXd& g) {
-    ++fevals_;
-    try {
-      double lp = 0.0;
-      hooks_->value_and_grad(x, lp, g);
-      f = -lp;
-    } catch (const std::domain_error& e) {
-      if (msgs_) (*msgs_) << e.what() << std::endl;
-      return 1;
-    }
-    for (Eigen::Index i = 0; i < g.size(); ++i) {
-      if (!std::isfinite(g[i])) {
-        if (msgs_)
-          *msgs_ << "Error evaluating model log probability: "
-                    "Non-finite gradient."
-                 << std::endl;
-        return 3;
-      }
-      g[i] = -g[i];
-    }
-    if (std::isfinite(f)) return 0;
-    if (msgs_)
-      *msgs_ << "Error evaluating model log probability: "
-                "Non-finite function evaluation."
-             << std::endl;
-    return 2;
-  }
-
-  int df(const Eigen::VectorXd& x, Eigen::VectorXd& g) {
-    double f;
-    return (*this)(x, f, g);
-  }
-
- private:
-  const PathfinderHooks* hooks_;
-  std::ostream* msgs_;
-  size_t fevals_ = 0;
-};
-
 }  // namespace pathfinder_impl
 
 inline int run_pathfinder_single(
@@ -348,9 +287,10 @@ inline int run_pathfinder_single(
   using lbfgs_update_t =
       stan::optimization::LBFGSUpdate<double, Eigen::Dynamic>;
   lbfgs_update_t lbfgs_update((size_t)max_history_size);
-  pure_opt::BFGSMinimizer<pathfinder_impl::HooksAdaptor, lbfgs_update_t> lbfgs(
-      pathfinder_impl::HooksAdaptor(hooks, &lbfgs_ss), ls_opts, conv_opts,
-      std::move(lbfgs_update));
+  pure_opt::BFGSMinimizer<pure_opt::ExecutorAdaptor<const PathfinderHooks>,
+                          lbfgs_update_t>
+      lbfgs(pure_opt::ExecutorAdaptor<const PathfinderHooks>(hooks, &lbfgs_ss),
+            ls_opts, conv_opts, std::move(lbfgs_update));
   lbfgs.initialize(cont_vector);
   if (refresh > 0) {
     logger.info(path_num + "Initial log joint density = " +

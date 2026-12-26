@@ -135,15 +135,14 @@ VECLIFT_MATH_INLINE void exp_tab_parts_dd(Ops& o, typename Ops::F hi,
   const auto z = o.unfused_madd(sum, o.f(mt::kExpInvLn2N), shift);
   const auto kd = o.sub(z, shift);
   const auto ki = o.sub_i(o.f_to_i(z), shift_bits);
-  const auto r_hi = o.sub(hi, o.mul(kd, o.f(mt::kExpTabHi)));
-  const auto r_lo = o.mul(kd, o.f(mt::kExpTabLo));
+  const auto r_hi = o.madd(kd, o.f(-mt::kExpTabHi), hi);
   typename Ops::F r;
   if constexpr (!HasLo) {
-    r = o.sub(r_hi, r_lo);
+    r = o.madd(kd, o.f(-mt::kExpTabLo), r_hi);
   } else if constexpr (AddLoToZ) {
-    r = o.add(r_hi, o.sub(lo, r_lo));
+    r = o.add(r_hi, o.madd(kd, o.f(-mt::kExpTabLo), lo));
   } else {
-    r = o.add(o.sub(r_hi, r_lo), lo);
+    r = o.add(o.madd(kd, o.f(-mt::kExpTabLo), r_hi), lo);
   }
   const auto idx = o.band(ki, o.i(127));
   typename Ops::I sbits;

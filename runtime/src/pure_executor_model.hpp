@@ -107,13 +107,6 @@ class PureExecutorModel {
     neg_grad_f = -neg_grad_f;
   }
 
-  void unconstrained_param_names(std::vector<std::string>& names,
-                                 bool /*include_tp*/ = true,
-                                 bool /*include_gq*/ = true) const {
-    for (int64_t i = 0; i < ex_->n_params(); ++i)
-      names.push_back("q." + std::to_string(i + 1));
-  }
-
  private:
   static void report_rejection_(const std::exception& e,
                                 stan::callbacks::logger& logger) {

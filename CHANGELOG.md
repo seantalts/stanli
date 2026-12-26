@@ -13,6 +13,25 @@ self-contained shareable browser demo links.
 
 ### Performance
 
+- **Generalized in-register SIMD runtime `Sum` reductions, `veclift` ARM64 FMA regalloc & CRAN Accelerate/RSS polish (#956):**
+  - Generalized runtime-bound `kForBlock | kForChunkReduce` reductions to use
+    local register accumulators across multiple runtime loops and after prior
+    `target +=` statements, while preserving exact sequential cancellation on
+    unfused value-position sums and leaving runtime reduction `Add` ops
+    uncontracted for FMA during joint reverse AD.
+  - Fixed ARM64 `veclift` `Op::Fma` / `Op::Vgather` register allocation (zero
+    spurious inner-loop `mov` copies) and fused `exp_tab_parts_dd` range
+    reduction (`gp_fit_multi_output` **-8.70%** on M3 Ultra, `0` regressions
+    `>+5%` across ARM64 and Linux x86-64 AVX2).
+  - Unified `fused_glm_gather` / `matrix_mvn` / `categorical_impl` kernels,
+    extracted shared $O(n)$-scratch streaming central finite-difference Hessian
+    (`run_laplace` saves ~244 MB peak scratch at `d = 4000`), unified
+    `ExecutorAdaptor` and `ThrottledPoll`, and eliminated `unity_ode.o` /
+    `unity_matrix_product.o` CRAN compile spikes (**-68%–75%** `unity_ode.o`
+    `.text`, Linux serial `MAKEFLAGS=-j1 R CMD INSTALL` peak RSS down from
+    `2.20 GiB` to **`1.80 GiB`**, `10m 37.2s`, `0` `stanli` warnings).
+  - Enabled Apple Silicon `-framework Accelerate` in the CRAN `configure`
+    script (`gp_fit_multi_output` **1.39x**, `brms_gp` **1.13x**).
 - **Native AVX2/AVX-512 `veclift` `Op::Vgather` & 1-gather `exp_tab`:**
   - Added first-class `Op::Vgather` in `veclift` (AVX2 `vgatherqpd`/`vpgatherqq`,
     AVX-512 EVEX gather with `EVEX.V'` VSIB index encoding, SSE/ARM64/Wasm/interp
@@ -79,13 +98,15 @@ self-contained shareable browser demo links.
     active scalar has multiple uses), cutting `dogs_log` by **-30.7%**
     (`11.7 µs` → `8.10 µs`, `3.72x` → `5.30x` vs CmdStan) and `ch16_m16_4` by
     **-7.7%** (`1.72 µs` → `1.59 µs`, `3.12x` → `3.39x`).
-  - Final `0.45.0` M3 Ultra 404-model refresh (run `76e135bb627d4724`, after
+  - Final `0.45.0` M3 Ultra 404-model refresh (run `5a40aedf1d8ab961`, after
     retiring `stanc3` O1 and landing the Bernoulli GLM gather/AVX2, allocation-free
     `pure_nuts`, bijective-permutation `Gather` / `Pow` recovery, native `veclift`
-    `Op::Vgather` + 1-gather `exp_tab`, runtime-trip density strip-mining, and
-    bounded runtime lowering unifications): **3.91x median** / **4.70x geomean**
-    faster gradients than CmdStan (**42x median** / **34x geomean** total sampling
-    proxy; **404/404** models at par or faster than CmdStan).
+    `Op::Vgather` + ARM64 FMA regalloc + fused `exp_tab` range reduction,
+    runtime-trip density strip-mining and generalized in-register SIMD `Sum`
+    reductions, and bounded runtime lowering unifications): **3.97x median** /
+    **4.75x geomean** faster gradients than CmdStan (**42x median** / **34x
+    geomean** total sampling proxy; **404/404** models at par or faster than
+    CmdStan).
   - On Bob Carpenter's Discourse #42259 hierarchical varying-intercepts
     logistic regression (8 chains, 10,000 draws, `DEBUG_SWITCHES=OFF`),
     64-bit Stanli samples in **1.82 s** (**15,152 bulk ESS/s**, **0.01 s** cold
@@ -116,6 +137,18 @@ self-contained shareable browser demo links.
 
 ### Features
 
+- **Clean `stanc3` fork resolver/FD APIs (`d87755c4c`), exposed RNGs & JS `Model` lifecycle:**
+  - Added `Include_files.Resolver` with per-compile memoization, structured
+    `Syntax_error.Include` missing-file metadata, and eager `In_channel.with_open_bin`
+    include reads in `seantalts/stanc3`, deleting `stanc.js` double-lexing /
+    English error scraping and `stanc_embed`'s `Gc.full_major()` workaround;
+    exposed `bernoulli_logit_glm_rng(real)`, `multi_normal_prec_rng`, and
+    `matrix_normal_prec_rng` with byte-identical native == JS parity.
+  - Added backwards-compatible `Model.free()`, `Model[Symbol.dispose]()`,
+    `clearModels()`, content-hashed worker cache keys (dropping raw `mir`/`dataJson`
+    string retention), and TypeScript declarations (`js/index.d.ts`).
+  - Added `docs/hill-climbing.md` documenting the multi-objective Pareto scorecard
+    and Two-Stroke optimization workflow.
 - **Unified MIR retry drivers, explicit unroll policy & bounded constructors:**
   - Consolidated MIR lowering retry loops (`RetryState`, `RefusalPlan`,
     `resolve_refusal`, `run_with_restarts{,_catching}`) and replaced ad-hoc loop

@@ -1,6 +1,7 @@
 #include <stanli/algorithms.hpp>
 #include <stanli/estimate.hpp>
 
+#include "finite_diff_hessian.hpp"
 #include "initialize.hpp"
 #include "pure_advi.hpp"
 #include "service_model.hpp"
@@ -33,45 +34,27 @@ bool refuse(AlgorithmResult& out, bool bad, const char* message) {
   return true;
 }
 
-double finite_diff_stepsize(double u) {
-  static const double cbrt_epsilon =
-      std::cbrt(std::numeric_limits<double>::epsilon());
-  return cbrt_epsilon * std::fmax(1.0, std::fabs(u));
-}
-
 void finite_diff_hessian_from_grad(const detail::ServiceModel& model,
                                    const Eigen::VectorXd& x, double& fx,
                                    Eigen::VectorXd& grad_fx,
                                    Eigen::MatrixXd& hess_fx) {
-  const int d = (int)x.size();
+  const int64_t d = x.size();
+  grad_fx.resize(d);
   hess_fx.resize(d, d);
-  model.value_and_grad(x, fx, grad_fx);
-
-  std::vector<Eigen::VectorXd> g_plus((size_t)d);
-  std::vector<Eigen::VectorXd> g_minus((size_t)d);
-  std::vector<double> epsilons((size_t)d);
-  double tmp = 0.0;
-
-  for (int i = 0; i < d; ++i) {
-    Eigen::VectorXd x_temp(x);
-    epsilons[(size_t)i] = finite_diff_stepsize(x(i));
-    x_temp(i) += epsilons[(size_t)i];
-    model.value_and_grad(x_temp, tmp, g_plus[(size_t)i]);
-  }
-  for (int i = 0; i < d; ++i) {
-    Eigen::VectorXd x_temp(x);
-    x_temp(i) -= epsilons[(size_t)i];
-    model.value_and_grad(x_temp, tmp, g_minus[(size_t)i]);
-  }
-  for (int i = 0; i < d; ++i) {
-    for (int j = i; j < d; ++j) {
-      hess_fx(j, i) = (g_plus[(size_t)j](i) - g_minus[(size_t)j](i)) /
-                          (4 * epsilons[(size_t)j]) +
-                      (g_plus[(size_t)i](j) - g_minus[(size_t)i](j)) /
-                          (4 * epsilons[(size_t)i]);
-      hess_fx(i, j) = hess_fx(j, i);
-    }
-  }
+  Eigen::VectorXd g_tmp(d);
+  fx = detail::finite_diff_hessian_from_grad(
+      d, x.data(), grad_fx.data(), hess_fx.data(),
+      [&](const double* pt, double* g) {
+        Eigen::Map<const Eigen::VectorXd> xm(pt, d);
+        double lp = 0.0;
+        if (g == grad_fx.data()) {
+          model.value_and_grad(xm, lp, grad_fx);
+        } else {
+          model.value_and_grad(xm, lp, g_tmp);
+          std::copy_n(g_tmp.data(), d, g);
+        }
+        return lp;
+      });
 }
 
 int init_for_service(Executor& ex, stan::rng_t& rng, double init_radius,

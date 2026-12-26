@@ -75,10 +75,6 @@ class BFGSMinimizer {
   const VectorT& curr_g() const noexcept { return _gk; }
   const VectorT& curr_p() const noexcept { return _pk; }
 
-  const Scalar& prev_f() const noexcept { return _fk_1; }
-  const VectorT& prev_x() const noexcept { return _xk_1; }
-  const VectorT& prev_g() const noexcept { return _gk_1; }
-  const VectorT& prev_p() const noexcept { return _pk_1; }
   Scalar prev_step_size() const { return _pk_1.norm() * _alphak_1; }
 
   Scalar rel_grad_norm() const {
@@ -238,14 +234,6 @@ class BFGSMinimizer {
     }
 
     return retCode;
-  }
-
-  int minimize(VectorT& x0) {
-    int retcode;
-    initialize(x0);
-    while (!(retcode = step())) continue;
-    x0 = _xk;
-    return retcode;
   }
 
  protected:

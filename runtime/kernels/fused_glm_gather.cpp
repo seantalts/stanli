@@ -217,9 +217,8 @@ Site site_of(const KernelCtx& ctx) {
 [[gnu::always_inline]] inline void block_eta(const Site& s, int64_t b,
                                              int64_t m, double* eta) {
   const int64_t N = s.N, K = s.K;
-// veclift emit_a64 currently emits mov+fmla+mov triplets for vector FMAs
-// (+7.6% on wide-K logistic_regression_rhs); keep AOT loop on ARM64 until
-// fixed.
+// Keep the 4x-K-unrolled, stride-1-i AOT loop on ARM64 (jit_fused's 1x k-inner
+// loop regresses wide-K logistic_regression_rhs by ~7.8%).
 #if !defined(STANLI_FGLM_NEON)
   if (!jit_fused::glm_block_eta(s.X + b, N, K, m, s.beta, eta))
 #endif

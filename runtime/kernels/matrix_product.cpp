@@ -1,6 +1,7 @@
 // quad_form, quad_form_sym, the general matrix product, crossprod and
 // multiply_lower_tri_self_transpose, split from matrix_fns.cpp; see
 // matrix_fns_impl.hpp.
+#include <stanli/eigen_instances.hpp>  // first: see the header
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/math_checks.hpp>
