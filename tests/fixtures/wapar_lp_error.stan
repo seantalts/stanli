@@ -3,7 +3,7 @@
 parameters { row_vector[2] a; row_vector[3] b; }
 model {
   int n = 2;
-  if (a[1] > 0) n = 3;
+  while (a[1] > n) n += 1;
   vector[n] c = rep_vector(a[1], n);
   target += sum(c) + sum(b);
 }
