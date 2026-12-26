@@ -1055,6 +1055,12 @@ class Lowerer {
                                    const std::vector<Val>& args,
                                    const std::vector<bool>& arg_var,
                                    bool propto, const Val* result = nullptr);
+#if defined(_MSC_VER)
+  __declspec(noinline)
+#else
+  __attribute__((noinline))
+#endif
+  void lower_body_with_seeding(const mir::FunDef& f, size_t scope_base);
   // The body of a user function that a higher-order call names (reduce_sum's
   // partial sum, map_rect's job, a solver's callback, a standalone call),
   // lowered as a direct call of it would be: a @vjp function takes its
@@ -8862,6 +8868,39 @@ std::optional<Val> Lowerer::custom_vjp_call(const mir::FunDef& f,
   return ys.front();
 }
 
+void Lowerer::lower_body_with_seeding(const mir::FunDef& f, size_t scope_base) {
+  struct OpenSnap {
+    Lowerer& L;
+    std::unique_ptr<LoopSnapshot> at;
+    ~OpenSnap() {
+      if (!at) return;
+      L.release_scopes();
+      if (--L.open_snapshots_ == 0) L.value_set_log_.clear();
+    }
+  } snap{*this, std::make_unique<LoopSnapshot>(take_snapshot())};
+  ++open_snapshots_;
+  std::vector<std::optional<Val>> seeded(f.results.size());
+  while (true) {
+    for (size_t k = 0; k < seeded.size(); ++k)
+      if (seeded[k]) bind(result_key(k), filler(*seeded[k]), false);
+    try {
+      stmts(f.body);
+      break;
+    } catch (const SeedResult& sr) {
+      if (!snap.at || sr.scope_base != scope_base) throw;
+      bool progressed = false;
+      for (const auto& [slot, shape] : sr.seeds) {
+        if (slot >= seeded.size() || seeded[slot].has_value())
+          refuse("could not determine return shape of " + f.name);
+        seeded[slot] = shape;
+        progressed = true;
+      }
+      if (!progressed) refuse("could not determine return shape of " + f.name);
+      restore_snapshot(*snap.at);
+    }
+  }
+}
+
 std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
                                           const std::vector<Val>& args,
                                           const std::vector<bool>& arg_var,
@@ -8899,39 +8938,10 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
   bool need_seed_snap = false;
   for (size_t k = 0; k < f.results.size(); ++k)
     if (!find_local(result_key(k))) need_seed_snap = true;
-  struct OpenSnap {
-    Lowerer& L;
-    std::optional<LoopSnapshot> at;
-    ~OpenSnap() {
-      if (!at) return;
-      L.release_scopes();
-      if (--L.open_snapshots_ == 0) L.value_set_log_.clear();
-    }
-  } snap{*this, std::nullopt};
-  if (need_seed_snap) {
-    snap.at.emplace(take_snapshot());
-    ++open_snapshots_;
-  }
-  std::vector<std::optional<Val>> seeded(f.results.size());
-  while (true) {
-    for (size_t k = 0; k < seeded.size(); ++k)
-      if (seeded[k]) bind(result_key(k), filler(*seeded[k]), false);
-    try {
-      stmts(f.body);
-      break;
-    } catch (const SeedResult& sr) {
-      if (!snap.at || sr.scope_base != fr.scope_base) throw;
-      bool progressed = false;
-      for (const auto& [slot, shape] : sr.seeds) {
-        if (slot >= seeded.size() || seeded[slot].has_value())
-          refuse("could not determine return shape of " + f.name);
-        seeded[slot] = shape;
-        progressed = true;
-      }
-      if (!progressed) refuse("could not determine return shape of " + f.name);
-      restore_snapshot(*snap.at);
-    }
-  }
+  if (!need_seed_snap)
+    stmts(f.body);
+  else
+    lower_body_with_seeding(f, fr.scope_base);
   std::optional<Val> out;
   if (const Binding* r = find_local(kResult)) out = r->val;
   results_.clear();
