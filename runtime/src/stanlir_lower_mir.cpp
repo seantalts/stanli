@@ -10837,6 +10837,8 @@ bool Lowerer::try_bounded_assign(const mir::Stmt& s, Binding* target,
     target->val = updated;
     return true;
   }
+  if (base.is_bounded())
+    refuse("unsupported indexed assignment on bounded container " + s.lhs);
   return false;
 }
 
@@ -10858,15 +10860,49 @@ std::optional<Val> Lowerer::try_bounded_shape_query(const mir::Expr&,
       set_int_bounds(&r, 0, v.kind == ViewKind::Matrix ? v.cols : v.len);
       return r;
     case BuiltinShapeQueryKind::Size:
-      r.v = active_rows(v);
-      set_int_bounds(&r, 0, v.kind == ViewKind::Matrix ? v.rows : v.len);
+      if (v.kind == ViewKind::Array) {
+        r.v = active_rows(v);
+        set_int_bounds(&r, 0, v.dims.empty() ? v.len : v.dims.front());
+      } else {
+        r.v = active_len(v);
+        set_int_bounds(&r, 0, v.len);
+      }
       return r;
     case BuiltinShapeQueryKind::NumElements:
       r.v = active_len(v);
       set_int_bounds(&r, 0, v.len);
       return r;
+    case BuiltinShapeQueryKind::Dims: {
+      // Match Stan Math's dims(): vector -> {n, 1}, row_vector -> {1, n},
+      // matrix -> {r, c}, 1D array -> {n}.
+      std::vector<ValueId> ds;
+      if (v.kind == ViewKind::Matrix) {
+        ds = {active_rows(v), active_cols(v)};
+      } else if (v.kind == ViewKind::Vector) {
+        ds = {active_len(v), b_.constant_i32(1)};
+      } else if (v.kind == ViewKind::RowVector) {
+        ds = {b_.constant_i32(1), active_len(v)};
+      } else if (v.kind == ViewKind::Array && v.array_depth() == 1 &&
+                 v.leaf == ViewKind::Flat) {
+        ds = {active_len(v)};
+      } else {
+        refuse("dims: unsupported bounded container shape");
+      }
+      Val out;
+      out.kind = ViewKind::Array;
+      out.leaf = ViewKind::Flat;
+      out.is_int = true;
+      out.len = (int64_t)ds.size();
+      out.dims = {out.len};
+      std::vector<ValueId> fds;
+      fds.reserve(ds.size());
+      for (ValueId d : ds) fds.push_back(b_.cast(CastOp::ToF64, d));
+      out.v =
+          fds.size() == 1 ? b_.broadcast(fds[0], Type::vec(1)) : b_.concat(fds);
+      return out;
+    }
     default:
-      return std::nullopt;
+      refuse("unsupported shape query on bounded container");
   }
 }
 

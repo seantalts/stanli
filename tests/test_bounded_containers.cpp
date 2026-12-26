@@ -896,6 +896,71 @@ void test_bounded_r2_regressions() {
       /*check_fd=*/false);
 }
 
+void test_bounded_r3_regressions() {
+  // 1. Unsupported bounded slice assignment refuses instead of silently
+  // validating against static capacity.
+  const std::string slice_assign_src = R"(
+    parameters { real x; }
+    model {
+      int k = 1;
+      if (x > 0) k = 3;
+      vector[k] v;
+      v[2:3] = [4, 5]';
+      target += sum(v);
+    }
+  )";
+  bool assign_refused = false;
+  try {
+    (void)compile_source("bounded_slice_assign_refuse", slice_assign_src, "{}");
+  } catch (const std::exception&) {
+    assign_refused = true;
+  }
+  expect_true("bounded slice assign refuses", assign_refused);
+  ++g_cases;
+
+  // 2. size() on bounded matrix returns active rt_rows * rt_cols (arrays keep
+  // outer length).
+  const std::string size_dims_src = R"(
+    parameters { real fk; }
+    model {
+      int r = 1;
+      int c = 2;
+      if (fk > 0.5) { r = 2; c = 3; }
+      matrix[r, c] M;
+      vector[r] v;
+      row_vector[c] rv;
+      array[r] real a;
+      array[2] int dm = dims(M);
+      array[2] int dv = dims(v);
+      array[2] int drv = dims(rv);
+      array[1] int da = dims(a);
+      target += size(M) + 10.0 * size(a)
+              + 100.0 * (dm[1] + 2 * dm[2])
+              + 1000.0 * (dv[1] + 2 * dv[2])
+              + 10000.0 * (drv[1] + 2 * drv[2])
+              + 100000.0 * da[1];
+    }
+  )";
+  // fk=0 => r=1, c=2:
+  // size(M)=2, 10*size(a)=10, 100*(1+4)=500, 1000*(1+2)=3000,
+  // 10000*(1+4)=50000, 100000*1=100000 => 153512
+  check_eval(
+      "bounded_size_dims_1x2", size_dims_src, "{}", {0.0},
+      [](const Eval& e) {
+        check_close("bounded_size_dims_1x2 lp", e.lp, 153512.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // fk=1 => r=2, c=3:
+  // size(M)=6, 10*size(a)=20, 100*(2+6)=800, 1000*(2+2)=4000,
+  // 10000*(1+6)=70000, 100000*2=200000 => 274826
+  check_eval(
+      "bounded_size_dims_2x3", size_dims_src, "{}", {1.0},
+      [](const Eval& e) {
+        check_close("bounded_size_dims_2x3 lp", e.lp, 274826.0, 1e-12);
+      },
+      /*check_fd=*/false);
+}
+
 }  // namespace
 
 int main() {
@@ -905,6 +970,7 @@ int main() {
   test_bounded_linalg_and_mvn();
   test_bounded_r1_regressions();
   test_bounded_r2_regressions();
+  test_bounded_r3_regressions();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }
