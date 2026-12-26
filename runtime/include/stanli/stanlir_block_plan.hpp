@@ -95,16 +95,19 @@ struct BlockLoopPlanEntry {
 //  - kSum: sum = sum + term (one rounding per trip);
 //  - kOr: b = b | term (an I1 value);
 //  - kMap: v = Insert(v, iv, term), a vector that gets one element per trip
-//    at the trip's own index.
+//    at the trip's own index;
+//  - kFmaSum: sum = fma(term, term_b, sum) with kFmaContracted (a contracted
+//    sum += a * b).
 // A block loop computes `term` per lane and adds it to a scalar cell (a
 // shadow write); committed lane by lane in trip order, a TwoSum pair adds
 // what the scalar loop adds (fold_add is the same TwoSum). A kMap term is
 // added at the trip's index into a vector cell that holds -0.0, which gives
 // the term's own bits.
 struct ReduceCarry {
-  enum Kind : uint8_t { kTwoSumSum, kTwoSumComp, kSum, kOr, kMap };
+  enum Kind : uint8_t { kTwoSumSum, kTwoSumComp, kSum, kOr, kMap, kFmaSum };
   Kind kind = kSum;
   ValueId term;
+  ValueId term_b;  // second factor when kind == kFmaSum
 };
 struct ReduceLoopShape {
   std::vector<ReduceCarry> carries;  // one per carried value

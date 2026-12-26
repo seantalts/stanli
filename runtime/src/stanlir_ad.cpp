@@ -3196,6 +3196,13 @@ void ReverseAd::plan_reduce_loops() {
     if (trips >= 0 && trips < 48) continue;
     ReduceLoopShape shape;
     if (!match_reduce_loop(m_, oi, &shape, &info_.def_op)) continue;
+    // Keep static-bound FMA-contracted loops untouched.
+    if (trips >= 0) {
+      bool has_fma = false;
+      for (const ReduceCarry& c : shape.carries)
+        if (c.kind == ReduceCarry::kFmaSum) has_fma = true;
+      if (has_fma) continue;
+    }
     const RegionId body = op.region_id(0);
     const Region br = m_.region(body);  // a copy: regions grow below
     const int nc = op.n_out;
@@ -3215,7 +3222,8 @@ void ReverseAd::plan_reduce_loops() {
       ok = const_value(m_.in(op, 2 + k), &x) && x == 0.0 && !std::signbit(x);
       if (c.kind == ReduceCarry::kOr) {
         ok = ok && !active(m_, c.term);
-      } else if (c.kind != ReduceCarry::kSum) {
+      } else if (c.kind != ReduceCarry::kSum &&
+                 c.kind != ReduceCarry::kFmaSum) {
         // The pair's sum and compensation meet in one addition and nowhere
         // else, so both have that addition's adjoint.
         ok = ok && info_.users[o.v].size() == 1;
@@ -3271,8 +3279,11 @@ void ReverseAd::plan_reduce_loops() {
                 {rl.acc[(size_t)k], c.term, br.args[0]}, {}, 0, 0, kEffect);
         continue;
       }
-      const ValueId t =
-          c.kind == ReduceCarry::kOr ? b_.cast(CastOp::ToF64, c.term) : c.term;
+      ValueId t = c.term;
+      if (c.kind == ReduceCarry::kOr)
+        t = b_.cast(CastOp::ToF64, c.term);
+      else if (c.kind == ReduceCarry::kFmaSum)
+        t = b_.binary(BinaryOp::Mul, c.term, c.term_b);
       b_.emit(
           OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {rl.acc[(size_t)k], t},
           {}, 0, 0,
@@ -3322,7 +3333,16 @@ void ReverseAd::plan_reduce_loops() {
         if (c.kind == ReduceCarry::kMap) fuse = false;
         if (c.kind == ReduceCarry::kOr || !active(m_, o)) continue;
         fuse = fuse && unit_[o.v];
-        if (c.kind != ReduceCarry::kTwoSumComp && active(m_, c.term)) {
+        if (c.kind == ReduceCarry::kFmaSum) {
+          if (active(m_, c.term)) {
+            seeded = true;
+            fuse = fuse && inside(info_.def_region[c.term.v], body);
+          }
+          if (active(m_, c.term_b)) {
+            seeded = true;
+            fuse = fuse && inside(info_.def_region[c.term_b.v], body);
+          }
+        } else if (c.kind != ReduceCarry::kTwoSumComp && active(m_, c.term)) {
           seeded = true;
           fuse = fuse && inside(info_.def_region[c.term.v], body);
         }
@@ -3343,9 +3363,15 @@ void ReverseAd::plan_reduce_loops() {
         rl.fused = true;
         for (ValueId v : outer) fused_outer_[v.v] = 1;
         // AdjMode::Lp adds the seed to a cell.
-        for (const ReduceCarry& c : shape.carries)
-          if (c.kind != ReduceCarry::kOr && c.kind != ReduceCarry::kTwoSumComp)
+        for (const ReduceCarry& c : shape.carries) {
+          if (c.kind == ReduceCarry::kFmaSum) {
+            if (active(m_, c.term)) va_[c.term.v] = 0;
+            if (active(m_, c.term_b)) va_[c.term_b.v] = 0;
+          } else if (c.kind != ReduceCarry::kOr &&
+                     c.kind != ReduceCarry::kTwoSumComp) {
             va_[c.term.v] = 0;
+          }
+        }
       }
     }
 
@@ -3438,11 +3464,13 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
   }
   const RegionId rr{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
+  const bool is_runtime_for = static_trips(m_, info_.def_op, op) < 0;
   if (!rl.fused) {
     clone_into(rl.tmpl, rr);
     b_.set_region(dst);
-    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0,
-            1, rr);
+    const OpId fwd_oi = b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)},
+                                {}, 0, kForBlock, 0, 1, rr);
+    if (is_runtime_for) bwd_chunk_candidates_.push_back(fwd_oi);
   } else {
     // Each trip adds its term to the sums, then pulls the term back with
     // the seed, as gen_reduce_for's reverse loop would with the sums'
@@ -3471,11 +3499,20 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     for (ValueId v : owned_[body.v])
       if (!skip_cells.count(cell_class(v)))
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
-    for (size_t k = 0; k < cs.size(); ++k)
-      if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
-           cs[k].kind == ReduceCarry::kSum) &&
-          active(m_, m_.out(op, (int)k)) && active(m_, cs[k].term))
+    for (size_t k = 0; k < cs.size(); ++k) {
+      if (cs[k].kind == ReduceCarry::kFmaSum) {
+        if (active(m_, m_.out(op, (int)k))) {
+          if (active(m_, cs[k].term))
+            accum(AdjMode::Whole, {cs[k].term, cs[k].term_b});
+          if (active(m_, cs[k].term_b))
+            accum(AdjMode::Whole, {cs[k].term_b, cs[k].term});
+        }
+      } else if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+                  cs[k].kind == ReduceCarry::kSum) &&
+                 active(m_, m_.out(op, (int)k)) && active(m_, cs[k].term)) {
         accum(AdjMode::Lp, {cs[k].term});
+      }
+    }
     ValueMap none;
     for (size_t k = ops.size(); k-- > 0;) {
       if (red[ops[k].v]) continue;
@@ -3488,8 +3525,11 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     const OpenLoop folds = loops_.back();
     loops_.pop_back();
     b_.set_region(dst);
-    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0,
-            block_safe_fused_body(m_, rr) ? kForBlock : 0, 0, 1, rr);
+    const uint8_t law = block_safe_fused_body(m_, rr) ? kForBlock : 0;
+    const OpId fwd_oi = b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)},
+                                {}, 0, law, 0, 1, rr);
+    if (is_runtime_for && (law & kForBlock) != 0)
+      bwd_chunk_candidates_.push_back(fwd_oi);
     for (uint32_t c : folds.flush) {
       const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
       b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
@@ -3519,6 +3559,7 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
         b_.emit(OpKind::Copy, 0, {m_.in(op, 2 + (int)k)}, {out});
         break;
       case ReduceCarry::kSum:
+      case ReduceCarry::kFmaSum:
       case ReduceCarry::kMap:
         b_.emit(OpKind::AdjRead, 0, {acc}, {out});
         break;
@@ -3546,16 +3587,22 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   struct Seed {
     ValueId term, adj;
     bool map;
+    ValueId term_b{};  // valid for kFmaSum
   };
   std::vector<Seed> seeds;
   for (size_t k = 0; k < cs.size(); ++k) {
     const ValueId o = m_.out(op, (int)k);
     if (!active(m_, o)) continue;
-    if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
-         cs[k].kind == ReduceCarry::kSum || cs[k].kind == ReduceCarry::kMap) &&
-        active(m_, cs[k].term))
+    if (cs[k].kind == ReduceCarry::kFmaSum) {
+      if (active(m_, cs[k].term) || active(m_, cs[k].term_b))
+        seeds.push_back({cs[k].term, adj_read(o), false, cs[k].term_b});
+    } else if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+                cs[k].kind == ReduceCarry::kSum ||
+                cs[k].kind == ReduceCarry::kMap) &&
+               active(m_, cs[k].term)) {
       seeds.push_back(
           {cs[k].term, adj_read(o), cs[k].kind == ReduceCarry::kMap});
+    }
     release(o);
   }
   if (seeds.empty()) return;
@@ -3608,6 +3655,19 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
     if (!skip_cells.count(cell_class(v)))
       b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   for (const Seed& sd : seeds) {
+    if (sd.term_b.valid()) {
+      auto emit_side = [&](ValueId dst, ValueId other) {
+        if (!active(m_, dst)) return;
+        const ValueId g = b_.binary(BinaryOp::Mul, pv(bm, other), sd.adj);
+        if (va(dst))
+          contribute(dst, g);
+        else
+          accum(AdjMode::Whole, {dst, g});
+      };
+      emit_side(sd.term, sd.term_b);
+      emit_side(sd.term_b, sd.term);
+      continue;
+    }
     const ValueId t = sd.term;
     const ValueId g = sd.map ? b_.extract(sd.adj, {iv}) : sd.adj;
     if (va(t))
