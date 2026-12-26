@@ -19,8 +19,9 @@ Description: Compile and sample 'Stan' models without a C++ toolchain.
     Carpenter et al. (2017) <doi:10.18637/jss.v076.i01>, the No-U-Turn
     sampler of Hoffman and Gelman (2014)
     <doi:10.48550/arXiv.1111.4246>, and 'Pathfinder' of Zhang et al.
-    (2022) <doi:10.48550/arXiv.2108.03782>. The runtime library is
-    downloaded on first use rather than bundled; see stanli_install(). The bundled
+    (2022) <doi:10.48550/arXiv.2108.03782>. Prebuilt binaries and the CRAN
+    source package compile the runtime into the package; see
+    stanli_runtime_info(). The bundled
     'inst/js/stanc.js' is the 'stanc3' compiler, built from its 'OCaml'
     source with 'js_of_ocaml'; inst/js/stanc.js.src records the 'stanc3'
     source revision and the toolchain that built it.

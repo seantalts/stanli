@@ -177,7 +177,7 @@ jobs:
   # both arms) using a rotating nightly seed.
   stanlir-diff-fuzz:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -243,12 +243,12 @@ jobs:
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
 
-      - name: Build test_stanlir_fuzzer, stanli_check, and MIR fixtures
+      - name: Build test_stanlir_fuzzer, stanli_check, stanli_shared, and MIR fixtures
         run: |
           cmake -S . -B build-diff-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DSTANLI_DEBUG_SWITCHES=ON -DSTANLI_ENABLE_JIT=ON
           cmake --build build-diff-fuzz -j4 \
-            --target test_stanlir_fuzzer stanli_check stanli_mir_fixtures
+            --target test_stanlir_fuzzer stanli_check stanli_shared stanli_mir_fixtures
 
       - name: Run differential JIT fuzzer (synthetic + 4-way corpus mutations)
         env:
@@ -273,11 +273,38 @@ jobs:
             >> fuzz-out/stanlir-diff/log.txt 2>&1
           tail -n 60 fuzz-out/stanlir-diff/log.txt
 
-      - name: Upload differential fuzzer log
+      - name: Run structural Stan-source mutation fuzzer (4-way + FD)
+        env:
+          STANLI_VERIFY_IR: "1"
+          STANLI_CPP_JIT_VERIFY: "1"
+          STANLI_POISON_SCRATCH: "1"
+        run: |
+          mkdir -p fuzz-out/stan-mutations
+          seed=$(( ( $(date -u +%Y%m%d) * 100 + ${GITHUB_RUN_NUMBER:-0} % 100 ) & 0x7fffffff ))
+          [ "$seed" -gt 0 ] || seed=1
+          rc=0
+          python3 tools/fuzz_stan_mutations.py \
+            --stanli-check build-diff-fuzz/stanli_check \
+            --fuzzer build-diff-fuzz/test_stanlir_fuzzer \
+            --lib build-diff-fuzz/libstanli.so \
+            --include-fixtures \
+            --seed "$seed" \
+            --target-valid 250 \
+            --max-seconds 600 \
+            --jobs 4 \
+            --out-dir fuzz-out/stan-mutations \
+            > fuzz-out/stan-mutations/log.txt 2>&1 || rc=$?
+          tail -n 60 fuzz-out/stan-mutations/log.txt
+          exit "$rc"
+
+      - name: Upload differential fuzzer log and mutation reproducers
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: stanlir-diff-fuzz-log
-          path: fuzz-out/stanlir-diff/log.txt
+          path: |
+            fuzz-out/stanlir-diff/log.txt
+            fuzz-out/stan-mutations/log.txt
+            fuzz-out/stan-mutations/repros/**
           if-no-files-found: ignore
           retention-days: 30

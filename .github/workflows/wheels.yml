@@ -989,8 +989,7 @@ jobs:
       # The same _bin/ the wheel ships, packaged separately for the small R
       # bridge. Whatever build_wheel.sh put there rides along, so the Windows
       # tarball carries both compiler executables next to the DLL the way that
-      # wheel does. Naming matches runtime_asset() in r/R/install.R -- os and
-      # architecture as R spells them, normalized.
+      # wheel does. Naming uses normalized os and architecture as R spells them.
       - name: Runtime tarball
         env:
           # BSD tar otherwise writes an AppleDouble ._ entry beside every
@@ -3041,9 +3040,9 @@ jobs:
         with:
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
 
-  # The webR runtime: libstanli.so as an Emscripten side module, the
-  # artifact stanli_install() downloads on emscripten-wasm32 (webR under
-  # r-universe). The emsdk here is pinned to the version the CURRENT webR
+  # The webR runtime: libstanli.so as an Emscripten side module, bundled by
+  # r/configure on emscripten-wasm32 (webR under r-universe). The emsdk here
+  # is pinned to the version the CURRENT webR
   # release builds with, NOT the browser build's pin: side modules are
   # not binary compatible across webR's Emscripten bumps, so when webR
   # updates Emscripten this pin must follow and a release must be cut, or
@@ -3794,9 +3793,8 @@ jobs:
           cd js && npm publish
 
   # The R package's runtime distribution channel. The small R bridge is built
-  # by the package repository; the runtime it dlopens comes from here, the same
-  # split torch uses for libtorch. This job is what makes stanli_install()
-  # resolve to anything at all.
+  # by the package repository; external runtime tarballs are published here
+  # for STANLI_RUNTIME and webR builds.
   #
   # Tag-gated with the same reasoning as PyPI, and it uploads the R source
   # tarball too, so GitHub installs and the release record use the same package
@@ -3839,17 +3837,12 @@ jobs:
           run-id: ${{ needs.release-source.outputs.run_id }}
           github-token: ${{ github.token }}
 
-      # The R package pins the release it was built against rather than
-      # tracking "latest", so the two have to be bumped together. Caught
-      # here, that is a failed tag build; missed, it is every user's
-      # stanli_install() downloading a 404 until someone cuts another
-      # release.
-      - name: The R package pins this release
+      # The R package version must match this release tag.
+      - name: The R package matches this release
         run: |
-          pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' \
-                r/R/install.R)
-          echo "tag $GITHUB_REF_NAME, r/R/install.R pins ${pin:-<none>}"
-          [ "$pin" = "$GITHUB_REF_NAME" ]
+          version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
+          echo "tag $GITHUB_REF_NAME, r/DESCRIPTION ${version:-<none>}"
+          [ "v$version" = "$GITHUB_REF_NAME" ]
 
       - uses: r-lib/actions/setup-r@v2
         with:
@@ -3921,16 +3914,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: The tag matches the R package and its runtime pin
+      - name: The tag matches the R package version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="${GITHUB_REF_NAME#r-v}"
           version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
-          pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' \
-                r/R/install.R)
-          echo "tag $GITHUB_REF_NAME, r/DESCRIPTION ${version:-<none>}," \
-               "r/R/install.R pins ${pin:-<none>}"
+          echo "tag $GITHUB_REF_NAME, r/DESCRIPTION ${version:-<none>}"
           if [ "$tag" != "$version" ]; then
             echo "The tag names $tag but r/DESCRIPTION says $version."
             exit 1
@@ -3941,10 +3931,6 @@ jobs:
             exit 1
           fi
           runtime="v${BASH_REMATCH[1]}"
-          if [ "$pin" != "$runtime" ]; then
-            echo "r/R/install.R pins $pin, but version $version needs the $runtime runtime."
-            exit 1
-          fi
           state=$(gh release view "$runtime" --json isDraft,isPrerelease \
                     --jq '"\(.isDraft) \(.isPrerelease)"') || {
             echo "There is no GitHub release $runtime for the package to install."
@@ -3977,22 +3963,27 @@ jobs:
           R CMD INSTALL --install-tests --library="$RUNNER_TEMP/r-library" \
             stanli_*.tar.gz
 
-      # From the release that install.R pins, as a user gets it, not a
-      # fresh build.
-      - name: Install the pinned runtime
+      # Download the matching runtime release asset and pass it via
+      # STANLI_RUNTIME to test the R package against the released runtime.
+      - name: Install the matching runtime
         env:
-          R_USER_CACHE_DIR: ${{ runner.temp }}/r-cache
+          GH_TOKEN: ${{ github.token }}
         run: |
-          export R_LIBS_USER="$RUNNER_TEMP/r-library${R_LIBS_USER:+:$R_LIBS_USER}"
-          Rscript -e 'stanli::stanli_install()'
+          version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
+          runtime="v$(echo "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          mkdir -p "$RUNNER_TEMP/r-runtime"
+          gh release download "$runtime" --dir "$RUNNER_TEMP/r-runtime" \
+            --pattern 'stanli-runtime-linux-x86_64.tar.gz'
+          tar xzf "$RUNNER_TEMP/r-runtime/stanli-runtime-linux-x86_64.tar.gz" \
+            -C "$RUNNER_TEMP/r-runtime"
+          echo "STANLI_RUNTIME=$RUNNER_TEMP/r-runtime/libstanli.so" >> "$GITHUB_ENV"
 
-      # An R package that needs a newer runtime than its pin fails here
+      # An R package that needs a newer runtime than its release fails here
       # instead of shipping. STANLI_REQUIRE_RUNTIME=1 makes a missing
       # runtime a failure. A few tests skip: the CSV oracle needs
       # STANLI_RUN, and the brms tests need packages not installed here.
       - name: Run the installed tests against that runtime
         env:
-          R_USER_CACHE_DIR: ${{ runner.temp }}/r-cache
           STANLI_REQUIRE_RUNTIME: '1'
         run: |
           export R_LIBS_USER="$RUNNER_TEMP/r-library${R_LIBS_USER:+:$R_LIBS_USER}"
@@ -4022,10 +4013,10 @@ jobs:
           fi
           # This release becomes the latest, and install.sh and the Windows
           # line in docs/cli.md download the command line from the latest
-          # release. Copy its archives and SHA256SUMS from the runtime
-          # release that the package pins, so that those links still work.
-          pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' \
-                r/R/install.R)
+          # release. Copy its archives and SHA256SUMS from the matching runtime
+          # release, so that those links still work.
+          version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
+          pin="v$(echo "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
           # Query the pinned release's asset list first so a transient API or
           # download failure aborts publication instead of treating an error as
           # a pre-CLI release and publishing an immutable latest without CLI

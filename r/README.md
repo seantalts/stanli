@@ -22,26 +22,13 @@ other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 
 Re-run the same `install.packages(...)` command above.
 
-### Optional standalone runtime
+### Optional external runtime
 
-`stanli::stanli_install()` is optional for R-universe and CRAN installs. It
-downloads the standalone prebuilt runtime (7.2–8.8 MB compressed, ~17.1–22.4 MB
-unpacked; see [install size](https://github.com/seantalts/stanli/blob/main/docs/install-size.md))
-into `tools::R_user_dir("stanli", "cache")`, which embeds the native `stanc3`
-compiler, uses Apple Accelerate BLAS on Apple silicon Macs, and provides a
-shared library for BridgeStan clients (`bridgestan_data()`).
-`stanli_runtime_info()` reports which runtime a session is using, and
-`STANLI_RUNTIME` points at a locally built library.
-
-To track unreleased changes from `main`, install the prebuilt binary from
-R-universe (`https://seantalts.r-universe.dev`) using the `install.packages(...)`
-command above. To install a release from GitHub without compiling C++:
-
-```r
-# Latest release from GitHub
-remotes::install_github("seantalts/stanli@*release", subdir = "r")
-stanli::stanli_install()
-```
+`stanli_runtime_info()` reports which runtime a session is using. To override
+the built-in runtime with a locally built library (or a standalone release
+archive that embeds the native `stanc3` compiler and, on Apple silicon Macs,
+uses Apple Accelerate BLAS), set the `STANLI_RUNTIME` environment variable to
+the path of that shared library before loading `stanli`.
 
 ## Highlights
 
@@ -287,7 +274,7 @@ arbitrary-precision reference if an extreme tail value disagrees — see
 ## API reference
 
 ```r
-stanli_install(); stanli_available(); stanli_runtime_info()
+stanli_available(); stanli_runtime_info()
 
 m <- stanli_model(file = NULL, code = NULL, data = NULL, mir = NULL,
                   seed = NULL, threads_per_chain = 1, include_paths = NULL,

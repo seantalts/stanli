@@ -1,15 +1,14 @@
 /* R <-> stanli C ABI.
  *
  * The package comes in two builds. The R package in r/ does not contain the
- * runtime: it is dlopen'd at runtime from wherever stanli_install() put it,
- * and every entry point is resolved by name. That is the same split torch
- * uses for libtorch, and it is why this file has no stan-math in it and
- * compiles in seconds. The CRAN source package compiles the runtime into this
- * library as well (with the JIT on ARM64 and x86-64) and defines
- * STANLI_BUILTIN_RUNTIME; then the entry points can also be bound directly to
- * it, so the package works with nothing downloaded. A runtime that
- * stanli_install() downloaded, or one that STANLI_RUNTIME names, still takes
- * precedence there; R/install.R decides.
+ * runtime: it is dlopen'd at runtime from STANLI_RUNTIME or a bundled
+ * inst/runtime/ directory, and every entry point is resolved by name. That is
+ * why this file has no stan-math in it and compiles in seconds. The CRAN source
+ * package compiles the runtime into this library as well (with the JIT on ARM64
+ * and x86-64) and defines STANLI_BUILTIN_RUNTIME; then the entry points can
+ * also be bound directly to it, so the package works offline out of the box. A
+ * runtime that STANLI_RUNTIME names still takes precedence there; R/install.R
+ * decides.
  *
  * Nothing here is callable until stanli_bridge_load() or
  * stanli_bridge_load_builtin() has succeeded, so every wrapper checks and
@@ -73,10 +72,8 @@ static const char* dl_error(void) {
 }
 #endif
 
-/* stanli_install() can only fetch the runtime of the release this package
- * pins, so reinstalling it never fixes a runtime older than the package.
- * That happens when the package comes from a commit newer than the release
- * (#570). */
+/* An external runtime library may be older than the package when the package
+ * comes from a commit newer than the runtime (#570). */
 #define OLDER_RUNTIME_ADVICE                                                 \
   "This happens when the R package is installed from a GitHub commit newer " \
   "than the latest stanli release. Install the released package with "       \
@@ -91,9 +88,9 @@ static char* g_lib_path = NULL;
 
 /* Which runtime the p_* pointers call. The CRAN package compiles the runtime
  * into this library (STANLI_BUILTIN_RUNTIME) and calls it directly; the
- * other builds, and a runtime that stanli_install() downloaded, go through
- * dlopen. The choice is made once per session: a model made by one runtime
- * must be freed by the same one. */
+ * other builds, and a runtime named by STANLI_RUNTIME, go through dlopen. The
+ * choice is made once per session: a model made by one runtime must be freed by
+ * the same one. */
 enum { RUNTIME_NONE, RUNTIME_BUILTIN, RUNTIME_EXTERNAL };
 static int g_mode = RUNTIME_NONE;
 
@@ -514,8 +511,9 @@ SEXP stanli_bridge_info(void) {
 static void require_loaded(void) {
   if (g_mode == RUNTIME_NONE)
     error(
-        "the stanli runtime is not loaded; call stanli_install() once, "
-        "then restart or call stanli:::load_runtime()");
+        "the stanli runtime is not loaded; set STANLI_RUNTIME to a locally "
+        "built library (or install from CRAN or R-universe), then restart or "
+        "call stanli:::load_runtime()");
 }
 
 /* The model handle is an external pointer with a finalizer, so a model

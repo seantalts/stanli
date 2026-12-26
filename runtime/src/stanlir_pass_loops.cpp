@@ -3117,6 +3117,760 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
   walk(m.functions[fn_idx].body);
   return done;
 }
+void clone_region(Module& m, RegionId src, RegionId dst,
+                  std::unordered_map<uint32_t, ValueId>& vmap);
+
+// Fixed-width tile size for strip-mining eligible runtime-trip For loops.
+// Must be a power of 2 >= kUnaryKernelMinLen and >= kPairwiseBlock.
+constexpr int64_t kRuntimeStripTile = 64;
+static_assert((kRuntimeStripTile & (kRuntimeStripTile - 1)) == 0 &&
+              kRuntimeStripTile >= 8);
+
+// Strip-mine eligible dependency-free runtime-trip For(k = lo..hi) loops into
+// a fixed-width B-lane vectorized tile loop plus scalar epilogue, guarded by
+// overflow-free int32 and container bounds checks. Static-bound For loops are
+// left completely untouched.
+int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
+                            bool block_loops) {
+  (void)block_loops;
+  const bool kernels = m.functions[fn_idx].role != FunctionRole::Callback;
+  const bool allow_target_add =
+      m.functions[fn_idx].role == FunctionRole::LogProb;
+  const FnInfo I = analyze(m, fn_idx);
+  const int64_t B = kRuntimeStripTile;
+  std::unordered_map<uint32_t, vector<OpId>> replace;
+  Remap rm;
+  int n_loops = 0;
+
+  for (OpId li : I.ops) {
+    const Op loop = m.op(li);
+    if (loop.kind != OpKind::For || loop.n_regions != 1 ||
+        loop.n_in != 2 + loop.n_out ||
+        (loop.law & (kForReverse | kForBlock | kForChunkReduce)))
+      continue;
+    // Never touch static-bound loops (handled by vectorize_loops).
+    int64_t static_lo = 0, static_hi = 0;
+    if (for_bounds(m, I, loop, &static_lo, &static_hi)) continue;
+    const ValueId lo = m.in(loop, 0), hi = m.in(loop, 1);
+    if (m.type(lo).elem != Elem::I32 || m.type(hi).elem != Elem::I32 ||
+        len(m, lo) != 1 || len(m, hi) != 1)
+      continue;
+
+    const RegionId body_r = loop.region_id(0);
+    const vector<OpId> body_ops = m.region(loop, 0).ops;
+    const vector<ValueId> body_args = m.region(loop, 0).args;
+    const std::optional<Op> y0 = yield_of(m, m.region(loop, 0));
+    if (!y0 || body_args.size() != (size_t)loop.n_out + 1 ||
+        y0->n_in != loop.n_out || body_ops.size() < 2)
+      continue;
+    const OpId yield_op = body_ops.back();
+    const ValueId iv = body_args[0];
+
+    // Skip loops containing nested control flow or side effects; require no
+    // value defined inside the loop to escape outside it.
+    bool escapes = false;
+    bool has_target_add = false;
+    for (OpId oi : body_ops) {
+      if (oi == yield_op) continue;
+      const Op op = m.op(oi);
+      if (op.n_regions > 0 || op.kind == OpKind::Print ||
+          op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
+          op.kind == OpKind::Reject || op.kind == OpKind::CheckIndex ||
+          op.kind == OpKind::Insert || op.kind == OpKind::ScatterAdd ||
+          op.kind == OpKind::Gather || op.kind == OpKind::Copy ||
+          op.kind == OpKind::DotRun || op.kind == OpKind::CustomVjp ||
+          (op.kind == OpKind::CallKernel && stateful_kernel(m, op))) {
+        escapes = true;
+        break;
+      }
+      if (op.kind == OpKind::TargetAdd) has_target_add = true;
+      for (int j = 0; !escapes && j < op.n_out; ++j)
+        for (const auto& u : I.users[m.out(op, j).v])
+          if (I.op_region[u.first.v] != body_r) escapes = true;
+      if (escapes) break;
+    }
+    for (const auto& u : I.users[iv.v])
+      if (I.op_region[u.first.v] != body_r) escapes = true;
+    if (escapes) continue;
+    if (loop.n_out == 0 && (!allow_target_add || !has_target_add)) continue;
+
+    auto outside = [&](ValueId v) {
+      const OpId d = I.def(v);
+      return !d.valid() || !I.within(I.op_region[d.v], body_r);
+    };
+
+    // Classify carried slots as scalar F64 associative Sum reductions.
+    // Product reductions are declined: computing tile products independently
+    // of the incoming accumulator can overflow even when the sequential
+    // product stays finite.
+    struct RedSlot {
+      OpId op_id;
+      ValueId lane;
+      uint8_t law;
+    };
+    vector<RedSlot> reds((size_t)loop.n_out);
+    std::unordered_set<uint32_t> red_ops;
+    std::unordered_set<uint32_t> acc_vals;
+    bool reds_ok = true;
+    for (int k = 0; k < loop.n_out && reds_ok; ++k) {
+      const ValueId acc = body_args[(size_t)k + 1];
+      const ValueId init_v = m.in(loop, k + 2);
+      const ValueId y_in = m.in(*y0, k);
+      if (!f64(m, acc) || len(m, acc) != 1 || !f64(m, init_v) ||
+          len(m, init_v) != 1) {
+        reds_ok = false;
+        break;
+      }
+      const OpId rop_id = I.def(y_in);
+      if (!rop_id.valid() || I.op_region[rop_id.v] != body_r) {
+        reds_ok = false;
+        break;
+      }
+      const Op rop = m.op(rop_id);
+      if (rop.kind != OpKind::Binary || rop.n_in != 2 || rop.n_out != 1) {
+        reds_ok = false;
+        break;
+      }
+      const BinaryOp bo = (BinaryOp)rop.sub;
+      if (bo != BinaryOp::Add) {
+        reds_ok = false;
+        break;
+      }
+      const ValueId lhs = m.in(rop, 0), rhs = m.in(rop, 1);
+      ValueId lane;
+      if (lhs == acc && rhs != acc)
+        lane = rhs;
+      else if (rhs == acc && lhs != acc)
+        lane = lhs;
+      else {
+        reds_ok = false;
+        break;
+      }
+      if (I.users[acc.v].size() != 1 || I.users[acc.v][0].first != rop_id) {
+        reds_ok = false;
+        break;
+      }
+      if (outside(lane) || !f64(m, lane) || len(m, lane) != 1) {
+        reds_ok = false;
+        break;
+      }
+      reds[(size_t)k] = {rop_id, lane, rop.law};
+      red_ops.insert(rop_id.v);
+      acc_vals.insert(acc.v);
+    }
+    if (!reds_ok) continue;
+
+    // Match stride-1 affine index expressions: iv, iv + b, b + iv, iv - c
+    // where b / c are loop-invariant scalar i32 values.
+    struct AffineBase {
+      bool is_const = true;
+      int64_t c = 0;
+      ValueId v{};
+    };
+    auto match_affine_iv = [&](ValueId idx, AffineBase* out) -> bool {
+      if (m.type(idx).elem != Elem::I32 || len(m, idx) != 1) return false;
+      if (idx == iv) {
+        *out = {true, 0, ValueId{}};
+        return true;
+      }
+      const OpId d = I.def(idx);
+      if (!d.valid() || I.op_region[d.v] != body_r) return false;
+      const Op op = m.op(d);
+      if (op.kind != OpKind::Binary || op.n_in != 2 || op.n_out != 1)
+        return false;
+      const BinaryOp bo = (BinaryOp)op.sub;
+      const ValueId a = m.in(op, 0), b = m.in(op, 1);
+      if (bo == BinaryOp::IAdd) {
+        ValueId other;
+        if (a == iv && outside(b))
+          other = b;
+        else if (b == iv && outside(a))
+          other = a;
+        else
+          return false;
+        if (m.type(other).elem != Elem::I32 || len(m, other) != 1) return false;
+        if (const double* p = const_data(m, I, other)) {
+          *out = {true, (int64_t)p[0], ValueId{}};
+          return true;
+        }
+        *out = {false, 0, other};
+        return true;
+      }
+      if (bo == BinaryOp::ISub && a == iv && outside(b)) {
+        if (m.type(b).elem != Elem::I32 || len(m, b) != 1) return false;
+        if (const double* p = const_data(m, I, b)) {
+          const int64_t c = (int64_t)p[0];
+          if (c == INT32_MIN) return false;
+          *out = {true, -c, ValueId{}};
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Pass 1: validate all Extracts and collect pure affine index ops.
+    std::unordered_set<uint32_t> index_only_ops;
+    struct ExtractInfo {
+      ValueId container;
+      AffineBase base;
+      int64_t clen = 0;
+    };
+    std::unordered_map<uint32_t, ExtractInfo> extracts;
+    bool body_ok = true;
+    for (OpId oi : body_ops) {
+      if (oi == yield_op || red_ops.count(oi.v)) continue;
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::Extract) continue;
+      if (op.n_in != 2 || op.n_out != 1) {
+        body_ok = false;
+        break;
+      }
+      const ValueId cont = m.in(op, 0), idx = m.in(op, 1), out0 = m.out(op, 0);
+      const Type ct = m.type(cont);
+      if (!outside(cont) || ct.elem != Elem::F64 || ct.rank != 1 ||
+          ct.size() < B || ct.size() > INT32_MAX || !f64(m, out0) ||
+          len(m, out0) != 1) {
+        body_ok = false;
+        break;
+      }
+      AffineBase ab;
+      if (!match_affine_iv(idx, &ab)) {
+        body_ok = false;
+        break;
+      }
+      if (ab.is_const) {
+        if (ab.c > ct.size() - B || ab.c <= INT32_MIN) {
+          body_ok = false;
+          break;
+        }
+        const int64_t hi_cap = (ct.size() - 1) - ab.c;
+        if (hi_cap < 0 || hi_cap > INT32_MAX) {
+          body_ok = false;
+          break;
+        }
+      }
+      extracts[oi.v] = {cont, ab, ct.size()};
+      if (idx != iv) {
+        const OpId id = I.def(idx);
+        if (id.valid() && I.op_region[id.v] == body_r) {
+          bool all_extract = true;
+          for (const auto& u : I.users[idx.v])
+            if (m.op(u.first).kind != OpKind::Extract || u.second != 1)
+              all_extract = false;
+          if (!all_extract) {
+            body_ok = false;
+            break;
+          }
+          index_only_ops.insert(id.v);
+        }
+      }
+    }
+    if (!body_ok || extracts.empty()) continue;
+
+    // Pass 2: validate all remaining body ops.
+    int non_extract_throwers = 0;
+    bool has_density_kernel = false;
+    for (OpId oi : body_ops) {
+      if (oi == yield_op || red_ops.count(oi.v) || extracts.count(oi.v) ||
+          index_only_ops.count(oi.v))
+        continue;
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::TargetAdd) {
+        if (loop.n_out != 0 || op.n_in != 1) {
+          body_ok = false;
+          break;
+        }
+        continue;
+      }
+      if (op.kind == OpKind::CallKernel) {
+        if (!kernels || op.n_out != 1 || !f64(m, m.out(op, 0)) ||
+            len(m, m.out(op, 0)) != 1) {
+          body_ok = false;
+          break;
+        }
+        const KernelSite& site = m.sites[op.aux];
+        const bool is_idata_dens =
+            has_op_trait(site.opcode, op_trait::kMergeableIdataDensity);
+        if (!has_op_trait(site.opcode, op_trait::kMergeableAnyDensity) ||
+            !site.idata.empty() || is_idata_dens || site.udata != nullptr ||
+            (site.variant & DensityMode::kElementwiseBit)) {
+          body_ok = false;
+          break;
+        }
+        for (int k = 0; k < op.n_in; ++k)
+          if (!f64(m, m.in(op, k))) body_ok = false;
+        if (op.flags & kMayThrow) ++non_extract_throwers;
+        has_density_kernel = true;
+        continue;
+      }
+      if (op.kind == OpKind::Unary || op.kind == OpKind::Binary ||
+          op.kind == OpKind::Ternary || op.kind == OpKind::Cast) {
+        const ValueId out0 = m.out(op, 0);
+        const bool vectorizable_checked_unary =
+            op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::InvLogit &&
+            (op.flags & kEffect) == 0;
+        if (op.n_out != 1 || !f64(m, out0) || len(m, out0) != 1 ||
+            (op_is_pinned(op) && !vectorizable_checked_unary) ||
+            (op.kind == OpKind::Binary &&
+             ((BinaryOp)op.sub == BinaryOp::TripCount ||
+              (BinaryOp)op.sub == BinaryOp::IDiv ||
+              (BinaryOp)op.sub == BinaryOp::IMod)) ||
+            (op.kind == OpKind::Cast && (CastOp)op.sub == CastOp::ToI32)) {
+          body_ok = false;
+          break;
+        }
+        if (op.flags & kMayThrow) ++non_extract_throwers;
+        continue;
+      }
+      body_ok = false;
+      break;
+    }
+    // Empirical gate: only strip-mine runtime loops containing a mergeable
+    // density kernel (1.11x-3.16x faster on normal/gamma/student_t at N=2000).
+    // Pure elementwise Sum loops stay on their zero-buffer scalar loop, which
+    // beats Gather+Reduce temp buffers on ARM64 NEON.
+    if (!body_ok || !has_density_kernel || non_extract_throwers > 1) continue;
+    for (OpId oi : body_ops) {
+      if (oi == yield_op || red_ops.count(oi.v) || index_only_ops.count(oi.v))
+        continue;
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId v = m.in(op, k);
+        if (acc_vals.count(v.v) ||
+            (v == iv && !(op.kind == OpKind::Extract && k == 1))) {
+          body_ok = false;
+          break;
+        }
+      }
+      if (!body_ok) break;
+    }
+    if (!body_ok) continue;
+
+    // Rollback snapshot if emitting any op fails (e.g. rebind returns false).
+    const size_t n_types = m.types.size(), n_ops = m.num_ops(),
+                 n_operands = m.operands.size(), n_pool = m.pool.size(),
+                 n_sites = m.sites.size(), n_regions = m.regions.size();
+    const auto rollback = [&] {
+      m.types.resize(n_types);
+      m.truncate_ops(n_ops);
+      m.operands.resize(n_operands);
+      m.pool.resize(n_pool);
+      m.sites.resize(n_sites);
+      m.regions.resize(n_regions);
+    };
+
+    vector<OpId> pre_ops;
+    auto mk_i32 = [&](int64_t val) {
+      const double d = (double)val;
+      const auto c = new_const(m, Type::scalar(Elem::I32), &d);
+      pre_ops.push_back(c.first);
+      return c.second;
+    };
+    const ValueId c0_i = mk_i32(0);
+    const ValueId c1_i = mk_i32(1);
+    const ValueId c_b = mk_i32(B);
+    const ValueId c_bm1 = mk_i32(B - 1);
+
+    // Build overflow-free runtime guard `can_tile`.
+    auto and_cond = [&](ValueId acc, ValueId next) {
+      if (!acc.valid()) return next;
+      const ValueId out = add_value(m, Type::scalar(Elem::I32));
+      pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
+                               {acc, next}, {out}));
+      return out;
+    };
+    auto cmp_i = [&](CmpOp op, ValueId a, ValueId b) {
+      const ValueId out = add_value(m, Type::scalar(Elem::I32));
+      pre_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)op, {a, b}, {out}));
+      return out;
+    };
+    // lo >= 0 && lo <= hi && hi >= (B - 1) && lo <= hi - (B - 1)
+    const ValueId hi_m_bm1 = add_value(m, Type::scalar(Elem::I32));
+    pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                             {hi, c_bm1}, {hi_m_bm1}));
+    ValueId can_tile = cmp_i(CmpOp::Ge, lo, c0_i);
+    can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, lo, hi));
+    can_tile = and_cond(can_tile, cmp_i(CmpOp::Ge, hi, c_bm1));
+    can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, lo, hi_m_bm1));
+
+    // Prove every Gather(kGatherRun) inside the tiled loop is strictly in
+    // bounds with zero int32 overflow (deduplicated per unique base/len).
+    struct GuardKey {
+      bool is_const;
+      int64_t c;
+      uint32_t v;
+      int64_t clen;
+      bool operator<(const GuardKey& o) const {
+        if (is_const != o.is_const) return is_const < o.is_const;
+        if (c != o.c) return c < o.c;
+        if (v != o.v) return v < o.v;
+        return clen < o.clen;
+      }
+    };
+    std::set<GuardKey> guarded;
+    for (const auto& [_, ex] : extracts) {
+      const GuardKey gk{ex.base.is_const, ex.base.c, ex.base.v.v, ex.clen};
+      if (!guarded.insert(gk).second) continue;
+      if (ex.base.is_const) {
+        if (ex.base.c < 0)
+          can_tile =
+              and_cond(can_tile, cmp_i(CmpOp::Ge, lo, mk_i32(-ex.base.c)));
+        const int64_t hi_cap = (ex.clen - 1) - ex.base.c;
+        can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, hi, mk_i32(hi_cap)));
+      } else {
+        const ValueId bv = ex.base.v;
+        const ValueId max_b = mk_i32(ex.clen - B);
+        const ValueId lm1 = mk_i32(ex.clen - 1);
+        const ValueId hi_cap = add_value(m, Type::scalar(Elem::I32));
+        pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                                 {lm1, bv}, {hi_cap}));
+        can_tile = and_cond(can_tile, cmp_i(CmpOp::Ge, bv, c0_i));
+        can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, bv, max_b));
+        can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, hi, hi_cap));
+      }
+    }
+
+    // Build `then` region: tiled B-lane For(t = 0..q) + overflow-free epilogue.
+    vector<OpId> then_ops;
+    // span_m_b = (hi - (B - 1)) - lo, guaranteed in [0, INT32_MAX - (B - 1)].
+    const ValueId span_m_b = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                              {hi_m_bm1, lo}, {span_m_b}));
+    const ValueId q_val = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IDiv,
+                              {span_m_b, c_b}, {q_val}));
+
+    // Tile loop body (t = 0 .. q inclusive).
+    const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
+    vector<ValueId> tile_body_args = {tile_iv};
+    vector<ValueId> tile_inits;
+    vector<ValueId> tile_outs;
+    for (int k = 0; k < loop.n_out; ++k) {
+      const ValueId init_v = m.in(loop, k + 2);
+      Type st = Type::scalar(Elem::F64);
+      st.flags = (uint8_t)(m.type(init_v).flags & kStaticVar);
+      tile_body_args.push_back(add_value(m, st));
+      tile_inits.push_back(init_v);
+      Type ot = Type::scalar(Elem::F64);
+      ot.flags = (uint8_t)(m.type(m.out(loop, k)).flags & kStaticVar);
+      tile_outs.push_back(add_value(m, ot));
+    }
+    vector<OpId> tile_ops;
+    const ValueId t_off = add_value(m, Type::scalar(Elem::I32));
+    tile_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                              {tile_iv, c_b}, {t_off}));
+    const ValueId k0 = add_value(m, Type::scalar(Elem::I32));
+    tile_ops.push_back(
+        add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd, {lo, t_off}, {k0}));
+
+    // Cache Gather(kGatherRun) per (container, base) and scalar broadcasts.
+    struct GatherKey {
+      uint32_t cont;
+      bool is_const;
+      int64_t c;
+      uint32_t v;
+      bool operator<(const GatherKey& o) const {
+        if (cont != o.cont) return cont < o.cont;
+        if (is_const != o.is_const) return is_const < o.is_const;
+        if (c != o.c) return c < o.c;
+        return v < o.v;
+      }
+    };
+    std::map<GatherKey, ValueId> gather_cache;
+    std::unordered_map<uint32_t, ValueId> vec;
+    std::unordered_map<uint32_t, ValueId> spread;
+    ValueId zero_index{};
+    auto lane_type = [&](Elem e, uint8_t flags) {
+      Type t = Type::vec((int32_t)B, e);
+      t.flags = (uint8_t)(flags & kStaticVar);
+      return t;
+    };
+    auto operand = [&](ValueId v, ValueId* out, bool lane_op) -> bool {
+      const auto it = vec.find(v.v);
+      if (it != vec.end()) {
+        *out = it->second;
+        return true;
+      }
+      if (!outside(v) || len(m, v) != 1) return false;
+      if (lane_op && I.act(v)) {
+        ValueId& g = spread[v.v];
+        if (!g.valid()) {
+          if (!zero_index.valid()) {
+            const vector<double> zeros((size_t)B, 0.0);
+            const auto c =
+                new_const(m, Type::vec((int32_t)B, Elem::I32), zeros.data());
+            pre_ops.push_back(c.first);
+            zero_index = c.second;
+          }
+          g = add_value(m, lane_type(m.type(v).elem, m.type(v).flags));
+          tile_ops.push_back(
+              add_op(m, OpKind::Gather, 0, {v, zero_index}, {g}));
+        }
+        *out = g;
+        return true;
+      }
+      *out = v;
+      return true;
+    };
+
+    bool emit_ok = true;
+    for (OpId oi : body_ops) {
+      if (oi == yield_op || red_ops.count(oi.v) || index_only_ops.count(oi.v))
+        continue;
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Extract) {
+        const ExtractInfo& ex = extracts.at(oi.v);
+        const GatherKey gk{ex.container.v, ex.base.is_const, ex.base.c,
+                           ex.base.v.v};
+        ValueId& g = gather_cache[gk];
+        if (!g.valid()) {
+          ValueId start = k0;
+          if (ex.base.is_const && ex.base.c != 0) {
+            start = add_value(m, Type::scalar(Elem::I32));
+            tile_ops.push_back(add_op(m, OpKind::Binary,
+                                      (uint16_t)BinaryOp::IAdd,
+                                      {k0, mk_i32(ex.base.c)}, {start}));
+          } else if (!ex.base.is_const) {
+            start = add_value(m, Type::scalar(Elem::I32));
+            tile_ops.push_back(add_op(m, OpKind::Binary,
+                                      (uint16_t)BinaryOp::IAdd, {k0, ex.base.v},
+                                      {start}));
+          }
+          g = add_value(m, lane_type(Elem::F64, m.type(ex.container).flags));
+          // Proven in-bounds by `can_tile`; clear kMayThrow.
+          tile_ops.push_back(add_op(m, OpKind::Gather, 0, {ex.container, start},
+                                    {g}, 0, kGatherRun, 0));
+        }
+        vec[m.out(op, 0).v] = g;
+        continue;
+      }
+      if (op.kind == OpKind::TargetAdd) {
+        ValueId v;
+        if (!operand(m.in(op, 0), &v, false) || len(m, v) != B) {
+          emit_ok = false;
+          break;
+        }
+        tile_ops.push_back(add_op(m, OpKind::TargetAdd, 0, {v}, {}, 0, op.law));
+        continue;
+      }
+      if (op.kind == OpKind::CallKernel) {
+        const KernelSite orig_site = m.sites[op.aux];
+        vector<ValueId> ins;
+        vector<int64_t> lens;
+        bool any_lane = false;
+        for (int k = 0; k < op.n_in; ++k) {
+          ValueId v;
+          if (!operand(m.in(op, k), &v, false)) {
+            emit_ok = false;
+            break;
+          }
+          any_lane = any_lane || len(m, v) != 1;
+          ins.push_back(v);
+          lens.push_back(len(m, v));
+        }
+        if (!emit_ok || !any_lane) {
+          emit_ok = false;
+          break;
+        }
+        KernelSite s;
+        const uint8_t ev =
+            (uint8_t)(orig_site.variant | DensityMode::kElementwiseBit);
+        if (!rebind(orig_site, orig_site.opcode, ev, lens, B, &s)) {
+          emit_ok = false;
+          break;
+        }
+        m.sites.push_back(std::move(s));
+        const ValueId w =
+            add_value(m, lane_type(Elem::F64, m.type(m.out(op, 0)).flags));
+        tile_ops.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {w},
+                                  (uint32_t)m.sites.size() - 1, op.law,
+                                  op.flags));
+        vec[m.out(op, 0).v] = w;
+        continue;
+      }
+      // Unary / Binary / Ternary / Cast
+      const ValueId out0 = m.out(op, 0);
+      const bool keep_unspread = op.kind == OpKind::Binary && kernels &&
+                                 B > kPairwiseBlock && op.law == 0 &&
+                                 ((BinaryOp)op.sub == BinaryOp::Add ||
+                                  (BinaryOp)op.sub == BinaryOp::Sub ||
+                                  (BinaryOp)op.sub == BinaryOp::Mul);
+      vector<ValueId> ins;
+      bool any_lane = false;
+      for (int k = 0; k < op.n_in; ++k) {
+        ValueId v;
+        if (!operand(m.in(op, k), &v, !keep_unspread)) {
+          emit_ok = false;
+          break;
+        }
+        any_lane = any_lane || (len(m, v) != 1 && !spread.count(v.v));
+        if (keep_unspread) any_lane = any_lane || len(m, v) != 1;
+        ins.push_back(v);
+      }
+      if (!emit_ok || !any_lane) {
+        emit_ok = false;
+        break;
+      }
+      const ValueId w =
+          add_value(m, lane_type(m.type(out0).elem, m.type(out0).flags));
+      const uint8_t flags =
+          keep_unspread ? (uint8_t)(op.flags & ~kMayThrow) : op.flags;
+      tile_ops.push_back(
+          add_op(m, op.kind, op.sub, ins, {w}, op.aux, op.law, flags));
+      vec[out0.v] = w;
+    }
+
+    vector<ValueId> tile_yields;
+    for (int k = 0; k < loop.n_out && emit_ok; ++k) {
+      const RedSlot& rs = reds[(size_t)k];
+      const auto it = vec.find(rs.lane.v);
+      if (it == vec.end() || len(m, it->second) != B) {
+        emit_ok = false;
+        break;
+      }
+      const ValueId lane_v = it->second;
+      Type red_t = Type::scalar(Elem::F64);
+      red_t.flags = (uint8_t)(m.type(lane_v).flags & kStaticVar);
+      const ValueId tile_red = add_value(m, red_t);
+      // Reassociates acc + sum(tile), matching the associative-sum contract
+      // used by static density merging (merge_density_chains) in this file.
+      tile_ops.push_back(add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
+                                {lane_v}, {tile_red}, 0,
+                                (uint8_t)SumGrouping::Pairwise, 0));
+      Type acc_t = Type::scalar(Elem::F64);
+      acc_t.flags = (uint8_t)(m.type(m.out(loop, k)).flags & kStaticVar);
+      const ValueId next_acc = add_value(m, acc_t);
+      tile_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                                {tile_body_args[(size_t)k + 1], tile_red},
+                                {next_acc}, 0, rs.law));
+      tile_yields.push_back(next_acc);
+    }
+
+    if (!emit_ok) {
+      rollback();
+      continue;
+    }
+
+    tile_ops.push_back(add_op(m, OpKind::Yield, 0, tile_yields, {}));
+    const RegionId tile_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    m.region(tile_r).args = std::move(tile_body_args);
+    m.region(tile_r).ops = std::move(tile_ops);
+
+    vector<ValueId> tile_for_ins = {c0_i, q_val};
+    tile_for_ins.insert(tile_for_ins.end(), tile_inits.begin(),
+                        tile_inits.end());
+    const OpId tile_for =
+        add_op(m, OpKind::For, 0, tile_for_ins, tile_outs, 0, 0, 0);
+    m.set_op_region(tile_for, tile_r, 1);
+    then_ops.push_back(tile_for);
+
+    // Overflow-free epilogue:
+    //   done_last = lo + q * B + (B - 1)   (<= hi <= INT32_MAX)
+    //   if (done_last < hi) run scalar For(done_last + 1 .. hi, tile_outs)
+    const ValueId qb = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                              {q_val, c_b}, {qb}));
+    const ValueId rem_base = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                              {lo, qb}, {rem_base}));
+    const ValueId done_last = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                              {rem_base, c_bm1}, {done_last}));
+    const ValueId has_rem = add_value(m, Type::scalar(Elem::I32));
+    then_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Lt,
+                              {done_last, hi}, {has_rem}));
+
+    // Epilogue `then`: scalar For(rem_lo..hi) carrying tile_outs.
+    vector<OpId> epi_then_ops;
+    const ValueId rem_lo = add_value(m, Type::scalar(Elem::I32));
+    epi_then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                                  {done_last, c1_i}, {rem_lo}));
+    std::unordered_map<uint32_t, ValueId> epi_vmap;
+    const RegionId epi_for_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    clone_region(m, body_r, epi_for_r, epi_vmap);
+    vector<ValueId> epi_for_ins = {rem_lo, hi};
+    epi_for_ins.insert(epi_for_ins.end(), tile_outs.begin(), tile_outs.end());
+    vector<ValueId> epi_for_outs, epi_if_outs;
+    for (int k = 0; k < loop.n_out; ++k) {
+      epi_for_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+      epi_if_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+    }
+    const OpId epi_for =
+        add_op(m, OpKind::For, 0, epi_for_ins, epi_for_outs, 0, 0, loop.flags);
+    m.set_op_region(epi_for, epi_for_r, 1);
+    epi_then_ops.push_back(epi_for);
+    epi_then_ops.push_back(add_op(m, OpKind::Yield, 0, epi_for_outs, {}));
+
+    const RegionId epi_then_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    m.region(epi_then_r).ops = std::move(epi_then_ops);
+    const RegionId epi_else_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    m.region(epi_else_r)
+        .ops.push_back(add_op(m, OpKind::Yield, 0, tile_outs, {}));
+    const OpId epi_if = add_op(m, OpKind::If, 0, {has_rem}, epi_if_outs);
+    m.set_op_region(epi_if, epi_then_r, 2);
+    then_ops.push_back(epi_if);
+    then_ops.push_back(add_op(m, OpKind::Yield, 0, epi_if_outs, {}));
+
+    const RegionId then_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    const RegionId else_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    m.region(then_r).ops = std::move(then_ops);
+
+    // Outer `else`: cloned original scalar For(lo..hi) untouched.
+    std::unordered_map<uint32_t, ValueId> else_vmap;
+    const RegionId else_for_r{(uint32_t)m.regions.size()};
+    m.regions.emplace_back();
+    clone_region(m, body_r, else_for_r, else_vmap);
+    vector<ValueId> else_for_ins = {lo, hi};
+    for (int k = 0; k < loop.n_out; ++k)
+      else_for_ins.push_back(m.in(loop, k + 2));
+    vector<ValueId> else_for_outs, outer_if_outs;
+    for (int k = 0; k < loop.n_out; ++k) {
+      else_for_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+      outer_if_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+    }
+    const OpId else_for = add_op(m, OpKind::For, 0, else_for_ins, else_for_outs,
+                                 0, loop.law, loop.flags);
+    m.set_op_region(else_for, else_for_r, 1);
+    m.region(else_r).ops = {else_for,
+                            add_op(m, OpKind::Yield, 0, else_for_outs, {})};
+
+    const OpId outer_if = add_op(m, OpKind::If, 0, {can_tile}, outer_if_outs);
+    m.set_op_region(outer_if, then_r, 2);
+    pre_ops.push_back(outer_if);
+
+    for (int k = 0; k < loop.n_out; ++k)
+      rm.set(m.out(loop, k), outer_if_outs[(size_t)k]);
+    replace[li.v] = std::move(pre_ops);
+    ++n_loops;
+  }
+
+  if (!n_loops) return 0;
+  vector<RegionId> regions;
+  walk_regions(m, m.functions[fn_idx].body,
+               [&](RegionId r) { regions.push_back(r); });
+  for (RegionId r : regions) {
+    vector<OpId> ops;
+    for (OpId oi : m.region(r).ops) {
+      const auto it = replace.find(oi.v);
+      if (it == replace.end())
+        ops.push_back(oi);
+      else
+        ops.insert(ops.end(), it->second.begin(), it->second.end());
+    }
+    m.region(r).ops = std::move(ops);
+  }
+  apply_remap(m, fn_idx, rm);
+  dead_code(m, fn_idx);
+  if (stats) stats->loops_vectorized += n_loops;
+  return n_loops;
+}
+
 }  // namespace
 namespace pass_detail {
 // Marks kForBlock on each For loop whose trips the interpreter may run in
@@ -3200,6 +3954,14 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     pass_dce_and_cleanup(m, fn_idx, stats);
   }
   distinct_data_operands(m, fn_idx);
+  if (!no_vectorize) {
+    const int sm = stripmine_runtime_loops(m, fn_idx, stats, block_loops);
+    if (sm > 0) {
+      PassOptions o;
+      pass_const_fold_and_licm(m, fn_idx, o, stats);
+      pass_dce_and_cleanup(m, fn_idx, stats);
+    }
+  }
   mark_block_loops(m, fn_idx);
 }
 }  // namespace pass_detail

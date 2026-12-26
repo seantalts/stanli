@@ -313,9 +313,10 @@ class Asm {
   //   vvvv: 0..31 (pass 0 when unused; emits vvvv=1111, V'=1).
   //   aaa: opmask k0..k7 (0 = unmasked); z: zeroing-masking.
   //   evex_scale: disp8*N scaling (< 0 derives from instruction tuple rules).
+  //   vsib: when true, EVEX.V' encodes bit 4 of m->index (AVX-512 gather).
   void evexop(int pp, int map, bool w, int ll, uint8_t op, int reg, int vvvv,
               int rm, const Mem* m, int tail, int aaa = 0, bool z = false,
-              int evex_scale = -1) {
+              int evex_scale = -1, bool vsib = false) {
     const int v = vvvv < 0 ? 0 : vvvv;
     // For register operands, EVEX encodes bit 4 of ModRM.rm in inverted P0.X.
     const int x_bit =
@@ -324,7 +325,8 @@ class Asm {
         m ? (m->base >= 0 ? (m->base >> 3) & 1 : 0) : (rm >> 3) & 1;
     const int r_bit = (reg >> 3) & 1;
     const int r4_bit = (reg >> 4) & 1;
-    const int vp_bit = (v >> 4) & 1;
+    const int vp_bit =
+        (vsib && m && m->index >= 0) ? ((m->index >> 4) & 1) : ((v >> 4) & 1);
     b8(0x62);
     b8((uint8_t)((r_bit ? 0 : 0x80) | (x_bit ? 0 : 0x40) | (b_bit ? 0 : 0x20) |
                  (r4_bit ? 0 : 0x10) | (map & 7)));

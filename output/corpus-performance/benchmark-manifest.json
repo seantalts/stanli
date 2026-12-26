@@ -1,23 +1,23 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-u/wt-final-int/build-rel/bench_grad",
+      "bench": "/Users/xitrium/claud/stanli-b/wt-int-b/build-rel/bench_grad",
       "build_timeout": 900,
-      "cmdstan": "/Users/xitrium/claud/stanli-u/wt-final-int/deps/cmdstan",
+      "cmdstan": "/Users/xitrium/claud/stanli-b/wt-int-b/deps/cmdstan",
       "corpus": "all",
       "filter": "",
       "gradient_timeout": 60,
       "measure_ms": 40,
-      "pdb": "/Users/xitrium/claud/stanli-u/wt-final-int/deps/posteriordb",
+      "pdb": "/Users/xitrium/claud/stanli-b/wt-int-b/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-u/wt-final-int/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-b/wt-int-b/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-u/wt-final-int/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-b/wt-int-b/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "48668feefee3a07533947bbcbecea635653749d1840f2c35610ee629aaf9f99b",
+      "bench": "eb62f798225094466a0d6b2546187cd3957668032310cbfc428f9c5de9a5c1da",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
       "stanli_compile": "50bfd72b95411ef267f90afd56fc43d477ca43a74f2afc53c0f155587a28727a"
     },
@@ -3687,7 +3687,7 @@
       "tools/verify_refs.py": "5613b3e379955c68a5346b8439fd5fe684607a8843f7f4f07551b03f7cf655af"
     },
     "stanli_source": {
-      "head": "5cc1e5302160dba70473cf1127470d81ea04620c",
+      "head": "d8914953b69a5c6673922eb401af38e680a1d994",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -3743,6 +3743,6 @@
       }
     }
   },
-  "run_id": "7a6bb2acd5e8e3fb",
-  "started_utc": "2026-12-26T02:27:41Z"
+  "run_id": "76e135bb627d4724",
+  "started_utc": "2026-12-26T12:24:25Z"
 }

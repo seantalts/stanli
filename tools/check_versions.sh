@@ -4,7 +4,7 @@
 # and this checks that it agrees with the Python package's version.
 #
 # The R package has the same version, or that version plus ".N" for an
-# R-only release, and it pins the runtime of that same release.
+# R-only release.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,11 +13,10 @@ runtime=$(sed -n 's/^#define STANLI_VERSION "\([^"]*\)"$/\1/p' \
           runtime/src/version.hpp)
 js=$(python3 -c 'import json; print(json.load(open("js/package.json"))["version"])' 2>/dev/null || true)
 r=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
-pin=$(sed -n 's/^stanli_runtime_release <- "\(.*\)"$/\1/p' r/R/install.R)
 echo "python/stanli/__init__.py ${python:-<none>}," \
      "runtime/src/version.hpp ${runtime:-<none>}," \
      "js/package.json ${js:-<none>}," \
-     "r/DESCRIPTION ${r:-<none>}, r/R/install.R pins ${pin:-<none>}"
+     "r/DESCRIPTION ${r:-<none>}"
 [ -n "$python" ]
 [ "$python" = "$runtime" ]
 [ "$python" = "$js" ]
@@ -27,4 +26,3 @@ case "$r" in
   "$python".[1-9]*) ;;
   *) exit 1 ;;
 esac
-[ "$pin" = "v$python" ]

@@ -199,6 +199,17 @@ void x64_emit_scratch_mask(const Function& fn, const Target& t,
         case Op::Vselect:
           if (!t.vex) mask[1] |= 0b111;
           break;
+        case Op::Vgather:
+          if (t.avx512) {
+            mask[0] |= 0b001;
+            mask[1] |= 0b010;
+          } else if (t.avx2) {
+            mask[1] |= 0b110;
+          } else {
+            mask[0] |= 0b011;
+            mask[1] |= 0b110;
+          }
+          break;
         default:
           break;
       }
@@ -477,6 +488,19 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
           need_op(in.b, 1, 1);
           need_op(in.c, 1, 2);
           if (!t.vex) mask[1] |= 0b111;
+          break;
+        case Op::Vgather:
+          need_op(in.a, 0, t.avx512 ? 1 : 0);
+          need_op(in.b, 1, 1);
+          if (t.avx512) {
+            mask[0] |= 0b001;
+            mask[1] |= 0b010;
+          } else if (t.avx2) {
+            mask[1] |= 0b110;
+          } else {
+            mask[0] |= 0b011;
+            mask[1] |= 0b110;
+          }
           break;
         case Op::Bitcast:
           need_op(in.a, reg_class(fn.insts[in.a].type), 0);

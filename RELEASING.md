@@ -16,11 +16,9 @@ schools from a clean installed environment.
 ## Cutting a release
 
 Bump the version in `python/stanli/__init__.py`, `js/package.json`,
-`r/DESCRIPTION`, `r/R/install.R` and `runtime/src/version.hpp` in one
-commit (`stanli_runtime_release` in `install.R` pins the runtime the R
-package downloads, and `version.hpp` names the release in the build id of a
-runtime built without CMake), add a `CHANGELOG.md` entry, merge to `main`,
-then tag. Pull requests do not touch `CHANGELOG.md`; write the entry from the
+`r/DESCRIPTION` and `runtime/src/version.hpp` in one commit (`version.hpp` names
+the release in the build id of a runtime built without CMake), add a
+`CHANGELOG.md` entry, merge to `main`, then tag. Pull requests do not touch `CHANGELOG.md`; write the entry from the
 pull requests merged since the previous tag (`gh pr list --state merged --search "merged:>DATE"`), grouped as
 Performance, Features, Fixes, then Docs and Internal:
 
@@ -66,8 +64,8 @@ or `--skip-js` to skip the JavaScript compiler rebuild.
 ## R
 
 The `runtime-release` job attaches six runtime tarballs
-(`stanli-runtime-<os>-<arch>.tar.gz`, what `stanli_install()` downloads,
-including `emscripten-wasm32` for webR), the R source package, and the
+(`stanli-runtime-<os>-<arch>.tar.gz`, used by `STANLI_RUNTIME` and webR
+builds, including `emscripten-wasm32`), the R source package, and the
 portable compiler `stanli-compiler.js` with its `.stamp` provenance file
 to the GitHub Release. The compiler is the js_of_ocaml build of the pinned
 stanc3 fork; it turns `.stan` source into the portable MIR that this
@@ -76,11 +74,12 @@ release's runtime accepts. The same bytes are committed as
 because a published release is immutable. R-universe's registry
 tracks `*release`, so a new release advances the package automatically,
 after R-universe's own platform builds finish.
-`remotes::install_github("seantalts/stanli", subdir = "r")` builds the
-bridge from any commit. Both routes call `stanli_install()` to fetch the
-pinned runtime. A commit that bumped the ABI since the last release has no
-released runtime to pin, so the bridge refuses to load (#570) until the next
-release; the R README points GitHub installs at `@*release` for this reason.
+Prebuilt R-universe binaries and the CRAN source package compile the runtime
+directly into the package; `remotes::install_github("seantalts/stanli", subdir = "r")`
+builds the lightweight bridge alone, which expects `STANLI_RUNTIME` to point
+at a matching runtime library. A commit that bumped the ABI since the last
+release has no released runtime matching it, so the bridge refuses to load
+(#570) until the next release.
 
 The R package builds from `r/` alone, so it carries a copy of
 `runtime/include/stanli/capi.h` in `r/src/stanli_capi.h`. Copy the header
@@ -96,12 +95,11 @@ without a runtime.
 ### R-only releases
 
 Use an R-only release when a fix changes only `r/` and the package still
-works with the runtime that it pins. It publishes the R source package and
-nothing else.
+works with the matching `vX.Y.Z` runtime. It publishes the R source package
+and nothing else.
 
-Version it X.Y.Z.N, where vX.Y.Z is the pinned runtime and N starts at 1.
-Bump `Version` in `r/DESCRIPTION` only; `stanli_runtime_release` in
-`r/R/install.R` keeps pinning vX.Y.Z. Add a `CHANGELOG.md` entry headed for
+Version it X.Y.Z.N, where vX.Y.Z is the matching runtime and N starts at 1.
+Bump `Version` in `r/DESCRIPTION` only. Add a `CHANGELOG.md` entry headed for
 the R package, merge to `main`, wait for the `wheels.yml` run on `main` to
 finish, then tag:
 
@@ -111,10 +109,10 @@ git tag -a r-v0.33.0.1 -m "stanli R 0.33.0.1" && git push origin r-v0.33.0.1
 
 The `r-release` job runs only after `release-source` finds the R jobs green
 on `main` for the tagged commit. It then checks that the tag equals the
-`r/DESCRIPTION` version, that the version has the X.Y.Z.N form, that
-`install.R` pins vX.Y.Z, and that vX.Y.Z is a published release. It builds
-and installs the package, downloads the pinned runtime with
-`stanli_install()` as a user would, and runs the installed tests against it.
+`r/DESCRIPTION` version, that the version has the X.Y.Z.N form, and that
+`vX.Y.Z` is a published release. It builds and installs the package, downloads
+the matching `vX.Y.Z` runtime asset, and runs the installed tests against it
+via `STANLI_RUNTIME`.
 A package that needs a newer runtime fails here. Last, it publishes the
 release with the source package and marks it latest, which moves R-universe
 and `@*release` installs.

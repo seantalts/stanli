@@ -961,6 +961,248 @@ void test_bounded_r3_regressions() {
       /*check_fd=*/false);
 }
 
+void test_bounded_rep_and_fill_constructors() {
+  // (1) rep_vector, rep_row_vector, rep_matrix (scalar & vector/row_vector),
+  //     rep_array (real & int), zeros_vector, ones_vector, zeros_row_vector,
+  //     ones_row_vector, zeros_array, ones_array with active scalar x and
+  //     runtime bounded extents including k = 0, mid, and max.
+  const std::string rep_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = 4;
+      if (fk < -0.5) k = 0;
+      else if (fk > 0.5) k = 2;
+      int c = 3;
+      if (fk < -0.5) c = 0;
+      else if (fk > 0.5) c = 3;
+
+      vector[k] v = rep_vector(x, k);
+      row_vector[k] rv = rep_row_vector(x + 1.0, k);
+      matrix[k, c] m = rep_matrix(2.0 * x, k, c);
+      matrix[k, c] mv = rep_matrix(v, c);
+      matrix[k, c] mrv = rep_matrix(rep_row_vector(x, c), k);
+      array[k] real ar = rep_array(x - 0.5, k);
+      array[k] int ai = rep_array(3, k);
+      vector[k] zv = zeros_vector(k);
+      vector[k] ov = ones_vector(k);
+      row_vector[k] zrv = zeros_row_vector(k);
+      row_vector[k] orv = ones_row_vector(k);
+      array[k] real za = zeros_array(k);
+      array[k] real oa = ones_array(k);
+
+      target += sum(v) + sum(rv) + sum(m) + sum(mv) + sum(mrv)
+              + sum(ar) + sum(ai) + sum(zv) + sum(ov)
+              + sum(zrv) + sum(orv) + sum(za) + sum(oa);
+    }
+  )";
+  auto check_rep = [&](const char* label, double x, double fk, int k, int c) {
+    const double want = k * x + k * (x + 1.0) + (k * c) * (2.0 * x) +
+                        (k * c) * x + (k * c) * x + k * (x - 0.5) + k * 3.0 +
+                        0.0 + k + 0.0 + k + 0.0 + k;
+    const double want_dx = k + k + 2.0 * k * c + k * c + k * c + k;
+    check_eval(
+        label, rep_src, "{}", {x, fk},
+        [&](const Eval& e) {
+          check_close(std::string(label) + " lp", e.lp, want, 1e-12);
+          check_close(std::string(label) + " dx", e.grad[0], want_dx, 1e-12);
+        },
+        /*check_fd=*/true);
+  };
+  check_rep("bounded_rep_k0_c0", 1.25, -1.0, 0, 0);
+  check_rep("bounded_rep_k2_c3", 1.25, 1.0, 2, 3);
+  check_rep("bounded_rep_k4_c3", -0.75, 0.0, 4, 3);
+
+  // (2) rep_vector(0.0, k) inside a runtime while loop (matching mutation
+  //     fuzzer pattern).
+  const std::string while_src = R"(
+    parameters { real x; real p; }
+    model {
+      int k = 4;
+      int step = 0;
+      while (step < 1) {
+        if (p > 0.0) k = 3;
+        vector[k] v = rep_vector(x, k);
+        target += dot_self(v);
+        step += 1;
+      }
+    }
+  )";
+  check_eval("bounded_rep_while_k3", while_src, "{}", {1.5, 1.0},
+             [](const Eval& e) {
+               check_close("bounded_rep_while_k3 lp", e.lp, 3.0 * 2.25, 1e-12);
+               check_close("bounded_rep_while_k3 dx", e.grad[0], 9.0, 1e-12);
+             });
+  check_eval("bounded_rep_while_k4", while_src, "{}", {1.5, -1.0},
+             [](const Eval& e) {
+               check_close("bounded_rep_while_k4 lp", e.lp, 4.0 * 2.25, 1e-12);
+               check_close("bounded_rep_while_k4 dx", e.grad[0], 12.0, 1e-12);
+             });
+
+  // (3) Negative runtime extent rejects with a domain error in both Interp and
+  //     JIT.
+  const std::string neg_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = 3;
+      if (fk > 0.0) k = -1;
+      vector[3] tmp = rep_vector(0.0, 3);
+      target += sum(rep_vector(x, k)) + sum(tmp);
+    }
+  )";
+  check_throws("bounded_rep_negative_n", neg_src, "{}", {1.0, 1.0});
+
+  // (4) rep_matrix(bounded_vector/row_vector, constant_count) handles bounded
+  //     source dimensions even when the replication count is static.
+  const std::string rep_mat_bounded_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = fk > 0.0 ? 4 : 2;
+      vector[k] v = rep_vector(x, k);
+      row_vector[k] rv = rep_row_vector(x + 1.0, k);
+      matrix[k, 3] mv = rep_matrix(v, 3);
+      matrix[3, k] mrv = rep_matrix(rv, 3);
+      target += sum(mv) + sum(mrv);
+    }
+  )";
+  for (auto [fk, k] :
+       std::vector<std::pair<double, int>>{{-1.0, 2}, {1.0, 4}}) {
+    const double x = 1.25;
+    const double want = 3.0 * k * x + 3.0 * k * (x + 1.0);
+    const double want_dx = 6.0 * k;
+    const std::string label = "bounded_rep_matrix_const_k" + std::to_string(k);
+    check_eval(label, rep_mat_bounded_src, "{}", {x, fk}, [&](const Eval& e) {
+      check_close(label + " lp", e.lp, want, 1e-12);
+      check_close(label + " dx", e.grad[0], want_dx, 1e-12);
+    });
+  }
+
+  // (5) Negative zero fill preserves signbit (-0.0 -> 1.0 / v[1] == -inf).
+  const std::string neg_zero_src = R"(
+    parameters { real fk; }
+    model {
+      int k = fk > 0.0 ? 4 : 2;
+      vector[k] v = rep_vector(-0.0, k);
+      target += 1.0 / v[1];
+    }
+  )";
+  for (const auto& [label, fk] : std::vector<std::pair<std::string, double>>{
+           {"bounded_rep_neg_zero_k2", 0.0},
+           {"bounded_rep_neg_zero_k4", 1.0}}) {
+    const CompiledModel cm = compile_source(label, neg_zero_src, "{}");
+    const Eval ie = eval_interp(*cm.program.program, {fk});
+    expect_true(label + " interp == -inf",
+                std::isinf(ie.lp) && std::signbit(ie.lp));
+    if (ir::jit_available()) {
+      const Eval je = eval_jit(*cm.program.program, {fk}, label);
+      expect_true(label + " jit == -inf",
+                  std::isinf(je.lp) && std::signbit(je.lp));
+    }
+    ++g_cases;
+  }
+
+  // (6) Data-only non-folded extent expressions (e.g. to_int(sum(n))) still
+  //     evaluate concretely for rep_vector and ones_vector.
+  const std::string data_ext_src = R"(
+    data { vector[2] n; }
+    parameters { real x; }
+    model {
+      target += sum(rep_vector(x, to_int(sum(n))))
+              + sum(ones_vector(to_int(sum(n))));
+    }
+  )";
+  check_eval("bounded_rep_data_expr_extent", data_ext_src, R"({"n": [1, 2]})",
+             {1.5}, [](const Eval& e) {
+               check_close("bounded_rep_data_expr_extent lp", e.lp, 7.5, 1e-12);
+               check_close("bounded_rep_data_expr_extent dx", e.grad[0], 3.0,
+                           1e-12);
+             });
+
+  // (7) Inline bounded constructor calls passed directly into reductions and
+  //     densities without an intermediate local variable.
+  const std::string inline_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = fk > 0.0 ? 3 : 2;
+      target += normal_lpdf(mean(rep_row_vector(0.25 * x, k)) | 0.0, 3.0)
+              + sd(rep_vector(x, k))
+              + normal_lpdf(rep_vector(x, k) | 0.0, 1.0);
+    }
+  )";
+  for (auto [fk, k] :
+       std::vector<std::pair<double, int>>{{-1.0, 2}, {1.0, 3}}) {
+    const double x = 1.2;
+    const double mu = 0.25 * x;
+    const double c_norm = -0.5 * std::log(2.0 * M_PI);
+    const double want =
+        (c_norm - std::log(3.0) - 0.5 * (mu / 3.0) * (mu / 3.0)) + 0.0 +
+        k * (c_norm - 0.5 * x * x);
+    const double want_dx = -(mu / 9.0) * 0.25 - k * x;
+    const std::string label = "bounded_rep_inline_k" + std::to_string(k);
+    check_eval(label, inline_src, "{}", {x, fk}, [&](const Eval& e) {
+      check_close(label + " lp", e.lp, want, 1e-12);
+      check_close(label + " dx", e.grad[0], want_dx, 1e-12);
+    });
+  }
+
+  // (8) Static data-only extent constructor passed directly to mean() stays
+  //     valid via conservative fallback.
+  const std::string static_inline_src = R"(
+    data { vector[2] n; }
+    parameters { real x; }
+    model {
+      target += mean(rep_row_vector(x, to_int(sum(n))));
+    }
+  )";
+  check_eval(
+      "bounded_rep_inline_static_mean", static_inline_src, R"({"n": [1, 2]})",
+      {2.25}, [](const Eval& e) {
+        check_close("bounded_rep_inline_static_mean lp", e.lp, 2.25, 1e-12);
+        check_close("bounded_rep_inline_static_mean dx", e.grad[0], 1.0, 1e-12);
+      });
+
+  // (9) Conservatively flagged static extents inside elementwise, linalg, and
+  //     reduction wrappers evaluate effectful _lp arguments exactly ONCE.
+  const std::string single_eval_src = R"(
+    functions {
+      real noisy_lp(real x) {
+        target += x;
+        return x;
+      }
+    }
+    data { vector[2] n; vector[2] v; }
+    parameters { real x; }
+    model {
+      target += sum(exp(rep_vector(noisy_lp(x), to_int(sum(n)))))
+              + sum(rep_matrix(noisy_lp(x), to_int(sum(n)), 2) * v);
+    }
+  )";
+  check_eval(
+      "bounded_rep_single_eval_lp", single_eval_src,
+      R"({"n": [1, 2], "v": [1.0, 2.0]})", {0.1}, [](const Eval& e) {
+        const double want_lp =
+            0.1 + 3.0 * std::exp(0.1) + 0.1 + 3.0 * 3.0 * 0.1;
+        const double want_dx = 1.0 + 3.0 * std::exp(0.1) + 1.0 + 9.0;
+        check_close("bounded_rep_single_eval_lp lp", e.lp, want_lp, 1e-12);
+        check_close("bounded_rep_single_eval_lp dx", e.grad[0], want_dx, 1e-12);
+      });
+
+  // (10) Conservatively flagged static data-only mean() preserves compensated
+  //      summation ([1e16, 1, -1e16] -> 1/3, not naive 0).
+  const std::string comp_mean_src = R"(
+    data { vector[2] n; vector[2] y; }
+    model {
+      target += mean(append_row(rep_vector(1e16, to_int(sum(n))), y));
+    }
+  )";
+  check_eval(
+      "bounded_rep_compensated_mean", comp_mean_src,
+      R"({"n": [1, 0], "y": [1.0, -1e16]})", {},
+      [](const Eval& e) {
+        check_close("bounded_rep_compensated_mean lp", e.lp, 1.0 / 3.0, 1e-12);
+      },
+      /*check_fd=*/false);
+}
+
 }  // namespace
 
 int main() {
@@ -971,6 +1213,7 @@ int main() {
   test_bounded_r1_regressions();
   test_bounded_r2_regressions();
   test_bounded_r3_regressions();
+  test_bounded_rep_and_fill_constructors();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }

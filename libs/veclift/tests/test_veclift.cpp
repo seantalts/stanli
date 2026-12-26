@@ -5334,6 +5334,319 @@ void test_interp_mem_tags() {
   }
 }
 
+void test_vgather() {
+  // Scales 0..3, F64V and I64V, disp = 0 / +8 / -8 / +1024, duplicates,
+  // reversed indices, and negative indices with positive disp.
+  for (int W : {2, 4}) {
+    check(
+        "vgather f64v/i64v scales and disps W=" + std::to_string(W),
+        [W](Builder& b) {
+          Value base_ptr = b.add(b.arg(0), b.ci64(8 * 32));
+          Value idx_pos = b.splat(b.ci64(0));
+          Value idx_dup = b.splat(b.ci64(0));
+          Value idx_neg = b.splat(b.ci64(0));
+          for (int l = 0; l < W; ++l) {
+            idx_pos = b.insert(idx_pos, b.ci64((W - 1 - l) * 2), l);
+            idx_dup = b.insert(idx_dup, b.ci64(l % 2 == 0 ? 3 : 3), l);
+            idx_neg = b.insert(idx_neg, b.ci64(-(l + 1)), l);
+          }
+          // Runtime add hides constant indices from constant folding.
+          Value z = b.band(ld(b, Type::I64, 0), b.ci64(0));
+          idx_pos = b.add(idx_pos, b.splat(z));
+          idx_dup = b.add(idx_dup, b.splat(z));
+          idx_neg = b.add(idx_neg, b.splat(z));
+          MemTag ro{1, true, false};
+          // F64V scale 3 disp 0, disp +8, disp -8, negative idx + disp 64
+          Value f0 = b.vgather(Type::F64V, base_ptr, idx_pos, 3, 0, ro);
+          Value f1 = b.vgather(Type::F64V, base_ptr, idx_pos, 3, 8, ro);
+          Value f2 = b.vgather(Type::F64V, base_ptr, idx_dup, 3, -8, ro);
+          Value f3 = b.vgather(Type::F64V, base_ptr, idx_neg, 3, 64, ro);
+          // I64V scale 3 disp 0 and scale 3 disp 16 (AoS stride-2/3 pattern)
+          Value i0 = b.vgather(Type::I64V, base_ptr, idx_pos, 3, 0, ro);
+          Value i1 = b.vgather(Type::I64V, base_ptr, idx_pos, 3, 16, ro);
+          // Scale 0, 1, 2 (byte offsets shifted by 0, 1, 2)
+          Value idx_b = b.shl(idx_pos, b.ci64(3));
+          Value s0 = b.vgather(Type::F64V, base_ptr, idx_b, 0, 0, ro);
+          Value s1 = b.vgather(Type::I64V, base_ptr, b.shl(idx_pos, b.ci64(2)),
+                               1, 0, ro);
+          Value s2 = b.vgather(Type::F64V, base_ptr, b.shl(idx_pos, b.ci64(1)),
+                               2, 0, ro);
+          // Store lane sums / elements into output slots.
+          for (int l = 0; l < W; ++l) {
+            st(b, b.extract(f0, l), l);
+            st(b, b.extract(f1, l), 4 + l);
+            st(b, b.extract(f2, l), 8 + l);
+            st(b, b.extract(f3, l), 12 + l);
+            st(b, b.extract(i0, l), 16 + l);
+            st(b, b.extract(i1, l), 20 + l);
+            st(b, b.extract(s0, l), 24 + l);
+            st(b, b.extract(s1, l), 28 + l);
+            st(b, b.extract(s2, l), 32 + l);
+          }
+          b.ret();
+        },
+        Type::Void, W);
+
+    // High register pressure (forces spills + dst/idx/mask separation) and
+    // back-to-back gathers verifying mask refill after hardware zeroes it.
+    check(
+        "vgather pressure and back-to-back W=" + std::to_string(W),
+        [W](Builder& b) {
+          Value base_ptr = b.add(b.arg(0), b.ci64(8 * 32));
+          Value z = b.band(ld(b, Type::I64, 0), b.ci64(0));
+          std::vector<Value> live;
+          for (int k = 0; k < 18; ++k) {
+            Value v = b.splat(b.ci64(0));
+            for (int l = 0; l < W; ++l)
+              v = b.insert(v, b.add(b.ci64((k + l) % 6), z), l);
+            live.push_back(v);
+          }
+          MemTag ro{1, true, false};
+          std::vector<Value> accs;
+          for (int k = 0; k < 18; ++k) {
+            // Back-to-back F64V and I64V gathers reading live indices.
+            Value fv = b.vgather(Type::F64V, base_ptr, live[k], 3, 0, ro);
+            Value iv = b.vgather(Type::I64V, base_ptr, live[k], 3, 8, ro);
+            accs.push_back(b.add(fv, b.bitcast(iv, Type::F64V)));
+          }
+          Value sum = accs[0];
+          for (size_t k = 1; k < accs.size(); ++k) sum = b.add(sum, accs[k]);
+          for (int l = 0; l < W; ++l) st(b, b.extract(sum, l), l);
+          // Also consume live[0] last so earlier dst cannot clobber it cheaply.
+          Value last = b.vgather(Type::I64V, base_ptr, live[0], 3, 0, ro);
+          st(b, b.extract(last, 0), 8);
+          b.ret();
+        },
+        Type::Void, W);
+  }
+
+  // Verify direct AVX2/AVX-512 emission of vgatherqpd (0x93) / vpgatherqq
+  // (0x91).
+  auto build_gather_fn = [](int W, Type vt) {
+    Function fn;
+    Sig sig{Type::Void, {Type::I64, Type::I64}, 0b11};
+    Builder b(fn, W, sig);
+    Value idx = b.load(Type::I64V, b.arg(0), 0, MemTag{1, true, false});
+    Value got = b.vgather(vt, b.arg(0), idx, 3, 8, MemTag{2, true, false});
+    b.store(got, b.arg(1), 0, MemTag{3, false, false});
+    b.ret();
+    return fn;
+  };
+  for (Type vt : {Type::F64V, Type::I64V}) {
+    const uint8_t op = (vt == Type::F64V) ? 0x93 : 0x91;
+    Function fn2 = build_gather_fn(4, vt);
+    Code c2;
+    std::string err;
+    expect(compile(fn2, Target::x64_avx2(Abi::SysV), c2, &err),
+           "vgather avx2 compile: " + err);
+    bool found_vex = false;
+    for (size_t i = 0; i + 3 < c2.bytes.size(); ++i)
+      if (c2.bytes[i] == 0xC4 && (c2.bytes[i + 1] & 0x1F) == 2 &&
+          (c2.bytes[i + 2] & 0x87) == 0x85 && c2.bytes[i + 3] == op)
+        found_vex = true;
+    expect(found_vex,
+           "vgather avx2 emits VEX.256.66.0F38.W1 " + std::to_string(op));
+    Function fn5 = build_gather_fn(8, vt);
+    Code c5;
+    expect(compile(fn5, Target::x64_avx512(Abi::SysV), c5, &err),
+           "vgather avx512 compile: " + err);
+    bool found_evex = false;
+    for (size_t i = 0; i + 4 < c5.bytes.size(); ++i)
+      if (c5.bytes[i] == 0x62 && (c5.bytes[i + 1] & 7) == 2 &&
+          c5.bytes[i + 4] == op)
+        found_evex = true;
+    expect(found_evex, "vgather avx512 emits EVEX gather opcode");
+  }
+
+  // Verify EVEX.V' encodes bit 4 of VSIB index registers (zmm16..zmm31).
+  {
+    Function fn_hi;
+    Sig sig{Type::Void, {Type::I64, Type::I64}, 0b11};
+    Builder b(fn_hi, 8, sig);
+    // Create > 29 live I64V values so early indices spill and reload into
+    // scratch(1,1) = zmm30 (bit 4 = 1, bit 3 = 1, bits 2:0 = 6) or alloc in
+    // zmm16..zmm28 (bit 4 = 1).
+    std::vector<Value> live;
+    for (int k = 0; k < 34; ++k) {
+      live.push_back(
+          b.load(Type::I64V, b.arg(0), k * 64, MemTag{1, true, false}));
+    }
+    Value acc = b.splat(b.ci64(0));
+    for (int k = 0; k < 34; ++k) {
+      Value g = b.vgather(Type::I64V, b.arg(0), live[k], 3, 0,
+                          MemTag{2, true, false});
+      acc = b.add(acc, g);
+    }
+    // Keep all early live indices alive past the loop.
+    for (int k = 0; k < 34; ++k) acc = b.add(acc, live[k]);
+    b.store(acc, b.arg(1), 0, MemTag{3, false, false});
+    b.ret();
+    Code c_hi;
+    std::string err;
+    expect(compile(fn_hi, Target::x64_avx512(Abi::SysV), c_hi, &err),
+           "vgather avx512 high-reg compile: " + err);
+    bool saw_high_idx = false;
+    bool saw_zmm30_vprime_zero = false;
+    for (size_t i = 0; i + 6 < c_hi.bytes.size(); ++i) {
+      if (c_hi.bytes[i] == 0x62 && (c_hi.bytes[i + 1] & 7) == 2 &&
+          c_hi.bytes[i + 4] == 0x91) {
+        const uint8_t p0 = c_hi.bytes[i + 1];
+        const uint8_t p2 = c_hi.bytes[i + 3];
+        const uint8_t modrm = c_hi.bytes[i + 5];
+        const uint8_t sib = c_hi.bytes[i + 6];
+        const int idx_lo = (sib >> 3) & 7;
+        const int idx_b3 = (p0 & 0x40) ? 0 : 1;
+        const int idx_b4 = (p2 & 0x08) ? 0 : 1;
+        const int idx_reg = (idx_b4 << 4) | (idx_b3 << 3) | idx_lo;
+        if ((modrm & 7) == 4 && idx_reg >= 16) saw_high_idx = true;
+        if ((modrm & 7) == 4 && idx_reg == 30) saw_zmm30_vprime_zero = true;
+      }
+    }
+    expect(saw_high_idx, "vgather avx512 encodes zmm16..zmm31 via EVEX.V'");
+    expect(saw_zmm30_vprime_zero,
+           "vgather avx512 spilled index encodes zmm30 (V'=0, X=0, idx=6)");
+  }
+
+  // Memory optimization regression 1: non-readonly vgather must prevent DSE of
+  // an earlier potentially aliasing store.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value p = b.arg(0);
+    MemTag rw{1, false, false};
+    b.store(b.ci64(42), p, 0, rw);
+    Value zeros = b.splat(b.ci64(0));
+    Value got = b.vgather(Type::I64V, p, zeros, 3, 0, rw);
+    b.store(b.ci64(99), p, 0, rw);
+    b.ret(b.extract(got, 0));
+    std::string err;
+    expect(verify(fn, &err), "vgather DSE test verify: " + err);
+    uint64_t buf[4] = {7, 7, 7, 7};
+    uint64_t args1[1] = {(uint64_t)(uintptr_t)buf};
+    uint64_t ret1 = 0;
+    expect(interp(fn, 2, args1, &ret1, &err) && ret1 == 42,
+           "vgather DSE pre-opt reads 42: " + err);
+    optimize(fn);
+    expect(verify(fn, &err), "vgather DSE post-opt verify: " + err);
+    uint64_t buf2[4] = {7, 7, 7, 7};
+    uint64_t args2[1] = {(uint64_t)(uintptr_t)buf2};
+    uint64_t ret2 = 0;
+    expect(interp(fn, 2, args2, &ret2, &err) && ret2 == 42 && buf2[0] == 99,
+           "vgather DSE post-opt preserves store(42) before gather: " + err);
+  }
+
+  // Memory optimization regression 2: non-readonly vgather inside a loop must
+  // block scalar promotion of an aliasing store/load word.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64, Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value p = b.arg(0);
+    Value n = b.arg(1);
+    MemTag rw_mv{1, false, true};
+    Block hdr = b.block({Type::I64, Type::I64});
+    Block body = b.block();
+    Block done = b.block({Type::I64});
+    b.br(hdr, {b.ci64(0), b.ci64(0)});
+    b.set_block(hdr);
+    Value i = b.param(hdr, 0);
+    Value sum = b.param(hdr, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {sum});
+    b.set_block(body);
+    Value cur = b.load(Type::I64, p, 0, rw_mv);
+    Value next = b.add(cur, b.ci64(1));
+    b.store(next, p, 0, rw_mv);
+    Value got = b.vgather(Type::I64V, p, b.splat(b.ci64(0)), 3, 0, rw_mv);
+    b.br(hdr, {b.add(i, b.ci64(1)), b.add(sum, b.extract(got, 0))});
+    b.set_block(done);
+    b.ret(b.param(done, 0));
+    std::string err;
+    expect(verify(fn, &err), "vgather loop-promote test verify: " + err);
+    uint64_t slot1[2] = {0, 0};
+    uint64_t args1[2] = {(uint64_t)(uintptr_t)slot1, 5};
+    uint64_t ret1 = 0;
+    expect(interp(fn, 2, args1, &ret1, &err) && ret1 == 15,
+           "vgather loop-promote pre-opt == 15: " + err);
+    optimize(fn);
+    expect(verify(fn, &err), "vgather loop-promote post-opt verify: " + err);
+    uint64_t slot2[2] = {0, 0};
+    uint64_t args2[2] = {(uint64_t)(uintptr_t)slot2, 5};
+    uint64_t ret2 = 0;
+    expect(interp(fn, 2, args2, &ret2, &err) && ret2 == 15 && slot2[0] == 5,
+           "vgather loop-promote post-opt == 15 and writes back 5: " + err);
+  }
+
+  // Wasm/cross-target regression 1: wrapped displacement addition
+  // (base = p - 8, idx = 0, disp = +8 must wrap modulo 2^32 to p).
+  check(
+      "vgather wrapped positive disp W=2",
+      [](Builder& b) {
+        Value p = b.add(b.arg(0), b.ci64(-8));
+        Value got = b.vgather(Type::I64V, p, b.splat(b.ci64(0)), 3, 8,
+                              MemTag{1, true, false});
+        st(b, b.extract(got, 0), 0);
+        b.ret();
+      },
+      Type::Void, 2);
+
+  // Wasm regression 2: unused gather must still emit its loads and drop the
+  // vector result (0x1A) rather than returning early and suppressing traps.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value unused = b.vgather(Type::I64V, b.arg(0), b.splat(b.ci64(0)), 3, 0,
+                             MemTag{1, false, false});
+    (void)unused;
+    b.ret(b.ci64(42));
+    WasmOptions opt;
+    opt.optimize = false;
+    WasmModule m;
+    std::string err;
+    expect(compile_wasm({{&fn, "f"}}, opt, m, &err),
+           "vgather wasm unused compile: " + err);
+    bool has_load = false, has_drop = false;
+    for (uint8_t byte : m.bytes) {
+      if (byte == 0x29) has_load = true;
+      if (byte == 0x1A) has_drop = true;
+    }
+    expect(has_load && has_drop,
+           "vgather wasm unused emits i64.load and drop (0x1A)");
+  }
+
+  // Negative verifier checks.
+  auto bad_verify = [](const char* name, auto build) {
+    Function fn;
+    Sig sig{Type::Void, {Type::I64}, 0b1};
+    Builder b(fn, 4, sig);
+    build(b);
+    std::string err;
+    expect(!verify(fn, &err), std::string("vgather verify rejects ") + name);
+  };
+  bad_verify("f64 base", [](Builder& b) {
+    Value idx = b.splat(b.ci64(0));
+    b.vgather(Type::F64V, b.cf64(0.0), idx, 3, 0);
+    b.ret();
+  });
+  bad_verify("f64v index", [](Builder& b) {
+    Value idx = b.splat(b.cf64(0.0));
+    b.vgather(Type::F64V, b.arg(0), idx, 3, 0);
+    b.ret();
+  });
+  bad_verify("scale 4", [](Builder& b) {
+    Value idx = b.splat(b.ci64(0));
+    b.vgather(Type::F64V, b.arg(0), idx, 4, 0);
+    b.ret();
+  });
+  bad_verify("kMemIndexed", [](Builder& b) {
+    Value idx = b.splat(b.ci64(0));
+    Value v = b.vgather(Type::F64V, b.arg(0), idx, 3, 0);
+    b.fn().insts[v.id].aux2 |= kMemIndexed;
+    b.ret();
+  });
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -5390,6 +5703,7 @@ int main() {
   test_x64_mem_encodings();
   test_narrow_memory();
   test_vmovemask();
+  test_vgather();
   test_addr_fold_clears_movable();
   test_verify_each_compile();
   test_verify_allocation();

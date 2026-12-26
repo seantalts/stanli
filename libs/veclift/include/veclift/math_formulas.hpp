@@ -122,7 +122,8 @@ VECLIFT_MATH_INLINE typename Ops::F exp_normal(Ops& o,
 // index rounding and pairs (hi - kd * kExpTabHi) + (lo - kd * kExpTabLo)
 // (matching exp_tab_dd); when `HasLo` is true and `AddLoToZ` is false, reduces
 // `hi` and adds `lo` afterward.
-template <bool AddLoToZ = false, bool HasLo = true, typename Ops>
+template <bool AddLoToZ = false, bool HasLo = true, bool UseTail = true,
+          typename Ops>
 VECLIFT_MATH_INLINE void exp_tab_parts_dd(Ops& o, typename Ops::F hi,
                                           typename Ops::F lo, int bias,
                                           typename Ops::F& out_s,
@@ -145,17 +146,22 @@ VECLIFT_MATH_INLINE void exp_tab_parts_dd(Ops& o, typename Ops::F hi,
     r = o.add(o.sub(r_hi, r_lo), lo);
   }
   const auto idx = o.band(ki, o.i(127));
-  typename Ops::F tail;
   typename Ops::I sbits;
-  o.exp_tab_lookup(idx, tail, sbits);
-  auto sb = o.add_i(sbits, o.shl(ki, 45));
-  if (bias != 0) sb = o.add_i(sb, o.i(static_cast<int64_t>(bias) << 52));
-  out_s = o.i_to_f(sb);
   const auto r2 = o.mul(r, r);
   const auto c23 = o.madd(r, o.f(mt::kExpC3), o.f(mt::kExpC2));
   const auto c45 = o.madd(r, o.f(mt::kExpC5), o.f(mt::kExpC4));
-  out_p =
-      o.add(o.add(o.add(tail, r), o.mul(r2, c23)), o.mul(o.mul(r2, r2), c45));
+  if constexpr (UseTail) {
+    typename Ops::F tail;
+    o.exp_tab_lookup(idx, tail, sbits);
+    out_p =
+        o.add(o.add(o.add(tail, r), o.mul(r2, c23)), o.mul(o.mul(r2, r2), c45));
+  } else {
+    o.exp_tab_lookup_sbits(idx, sbits);
+    out_p = o.add(r, o.madd(r2, c23, o.mul(o.mul(r2, r2), c45)));
+  }
+  auto sb = o.add_i(sbits, o.shl(ki, 45));
+  if (bias != 0) sb = o.add_i(sb, o.i(static_cast<int64_t>(bias) << 52));
+  out_s = o.i_to_f(sb);
 }
 
 // Single-input specialization of exp_tab_parts_dd (no lo term, bias == 0).
@@ -163,7 +169,7 @@ template <typename Ops>
 VECLIFT_MATH_INLINE void exp_tab_parts(Ops& o, typename Ops::F x,
                                        typename Ops::F& out_s,
                                        typename Ops::F& out_p) noexcept {
-  math_formulas::exp_tab_parts_dd<false, false>(o, x, x, 0, out_s, out_p);
+  math_formulas::exp_tab_parts_dd<false, false, true>(o, x, x, 0, out_s, out_p);
 }
 
 template <typename Ops>
@@ -171,6 +177,15 @@ VECLIFT_MATH_INLINE typename Ops::F exp_tab(Ops& o,
                                             typename Ops::F x) noexcept {
   typename Ops::F s, p;
   math_formulas::exp_tab_parts(o, x, s, p);
+  return o.madd(s, p, s);
+}
+
+// Single-lookup exp(x) for |x| <= 700 (reads kExpTab::sbits only, <= 1 ULP).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F exp_tab_no_tail(
+    Ops& o, typename Ops::F x) noexcept {
+  typename Ops::F s, p;
+  math_formulas::exp_tab_parts_dd<false, false, false>(o, x, x, 0, s, p);
   return o.madd(s, p, s);
 }
 

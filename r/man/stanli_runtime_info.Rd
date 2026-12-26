@@ -24,12 +24,12 @@ runtime.
 }
 }
 \description{
-The CRAN build of stanli compiles a runtime into the package, which needs
-nothing downloaded. On ARM64 and x86-64 its JIT compiler turns models into
-machine code; on other CPUs it runs them on stanli's portable interpreter.
-\code{\link[=stanli_install]{stanli_install()}} downloads the prebuilt runtime; when it is installed, or
-when \code{STANLI_RUNTIME} names a runtime file, a new R session loads that file
-instead. Other builds have no built-in runtime and always load a file.
+Prebuilt R-universe binaries and the CRAN build of stanli compile a runtime
+into the package, which needs nothing downloaded. On ARM64 and x86-64 its
+JIT compiler turns models into machine code; on other CPUs it runs them on
+stanli's portable interpreter. When \code{STANLI_RUNTIME} names a runtime file,
+or when a build packages a library under \verb{inst/runtime/}, a new R session
+loads that file instead.
 }
 \details{
 The runtime is chosen once per session, when the package loads.

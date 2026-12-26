@@ -195,9 +195,10 @@ DESCRIPTION_REWRITES = [
      "x86-64 the compiler turns the model into native machine code in the "
      "background, and chains switch to it mid-run with identical finite "
      "results; on other CPUs the IR walker runs every model."),
-    ("The runtime library is downloaded on first use rather than bundled; see "
-     "stanli_install().",
-     "Nothing is downloaded unless the user asks; see stanli_runtime_info()."),
+    ("Prebuilt binaries and the CRAN source package compile the runtime into "
+     "the package; see stanli_runtime_info().",
+     "The runtime is compiled into the package with no downloads; see "
+     "stanli_runtime_info()."),
 ]
 
 # Constructs that need GNU make. The package does not declare GNU make, so

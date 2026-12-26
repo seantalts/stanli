@@ -1,9 +1,9 @@
 {
-  "runtime_base": "5cc1e5302160dba70473cf1127470d81ea04620c",
+  "runtime_base": "d8914953b69a5c6673922eb401af38e680a1d994",
   "files": {
-    "build-rel/CMakeCache.txt": "4c7784c82b21d772aff5dd7f5af6aa76b94486652c107ce34fbae079b709496a",
-    "build-rel/bench_grad": "48668feefee3a07533947bbcbecea635653749d1840f2c35610ee629aaf9f99b",
-    "build-rel/stanli_check": "f515df1887268f0ef3e94251c01a56a0854b57524e4231c33ad1cedb5fa05366",
+    "build-rel/CMakeCache.txt": "cd09472c4837fd46d46f77b4454dfd39a69c790f991afe52373f85754678516e",
+    "build-rel/bench_grad": "eb62f798225094466a0d6b2546187cd3957668032310cbfc428f9c5de9a5c1da",
+    "build-rel/stanli_check": "458b0fd53194fd73b654f77a641a342495b1d503517fa2d898762444e1b4b0d8",
     "deps/stanc3/embed/0bde2a99b068f2ad/stanc_embed.o": "c15997ad189f59e07294f0d5b41a92e0125cbf08f6f71d9ac516c77f6c1e6df7",
     "deps/stanc3/embed/0bde2a99b068f2ad/stanc_embed.o.stamp": "35b099fde5aed5feba612a05d325a1373bd642cf520bb4bdba51f28763af6c3a",
     "deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile": "50bfd72b95411ef267f90afd56fc43d477ca43a74f2afc53c0f155587a28727a",
@@ -28,7 +28,7 @@
     "STANLI_PORTABLE_COMPILER:FILEPATH=",
     "STANLI_SANITIZE:STRING=",
     "STANLI_SHARED_TEST_RUNTIME:BOOL=ON",
-    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-u/wt-final-int/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
+    "STANLI_STANC_EXECUTABLE:FILEPATH=/Users/xitrium/claud/stanli-b/wt-int-b/deps/stanc3/embed/0bde2a99b068f2ad/stanli-compile",
     "STANLI_THREADS:BOOL=ON",
     "STANLI_WASM_SIDE:BOOL=OFF",
     "CMAKE_CXX_FLAGS-ADVANCED:INTERNAL=1",
