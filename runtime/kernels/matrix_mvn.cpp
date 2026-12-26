@@ -163,10 +163,6 @@ double mn_single_fwd(KernelCtx& ctx) {
   stanli::checks::check_finite(function, "Location parameter", mu);
   stanli::checks::check_not_nan(function, "Random variable", y);
   stanli::checks::check_symmetric(function, "Covariance matrix", sigma);
-  if (mask == 0 && propto) {
-    if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
-    return 0.0;
-  }
 
   ScratchMark mark(ctx_scratch(ctx));
   MapM L(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
@@ -224,6 +220,10 @@ double mn_single_fwd(KernelCtx& ctx) {
   double log_det_half = 0.0;
   if (dense_blas::portable::potrf_lower(n, L.data(), n) == 0 &&
       mn_check_llt_diag(L, sigma, n, &log_det_half)) {
+    if (mask == 0 && propto) {
+      if (record) std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
+      return 0.0;
+    }
     Eigen::Map<VecD> diff(mark.alloc<double>(static_cast<size_t>(n)), n);
     Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
     diff = y - mu;

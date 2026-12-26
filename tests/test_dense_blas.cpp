@@ -416,6 +416,19 @@ void thresholds_dispatch_blas() {
                 run_mn(y, mu, sigma, 0x86).calls == 3);
     expect_true("multi_normal with data covariance makes no BLAS call",
                 run_mn(y, mu, sigma, 0x82).calls == 0);
+    // Data-only propto (variant 0x80) must still validate PD before returning
+    // 0.0.
+    Mat bad = Mat::Zero(2, 2);
+    bad(0, 0) = 1.0;
+    bad(1, 1) = -1.0;
+    const MnRun bad0 = run_mn(Vec::Zero(2), Vec::Zero(2), bad, 0x80);
+    expect_true("multi_normal propto mask=0 rejects non-PD covariance",
+                bad0.calls == 0 && bad0.error.find("not positive definite") !=
+                                       std::string::npos);
+    const MnRun ok0 =
+        run_mn(Vec::Zero(2), Vec::Zero(2), Mat::Identity(2, 2), 0x80);
+    expect_true("multi_normal propto mask=0 accepts PD covariance",
+                ok0.calls == 0 && ok0.error.empty() && ok0.lp == 0.0);
   }
   {
     const int64_t gr = t.glm_min_rows, gc = t.glm_min_cols;
