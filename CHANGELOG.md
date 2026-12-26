@@ -13,6 +13,27 @@ self-contained shareable browser demo links.
 
 ### Performance
 
+- **Native AVX2/AVX-512 `veclift` `Op::Vgather` & 1-gather `exp_tab`:**
+  - Added first-class `Op::Vgather` in `veclift` (AVX2 `vgatherqpd`/`vpgatherqq`,
+    AVX-512 EVEX gather with `EVEX.V'` VSIB index encoding, SSE/ARM64/Wasm/interp
+    fallbacks, DSE/loop-promotion read tracking, and modulo-`2^32` Wasm
+    displacement wrapping), wired `MathEmitter` `exp_tab_lookup`/`log_tab_lookup`
+    to `Op::Vgather`, and added a canonical single-source 1-gather `exp_tab` path
+    (`math_formulas::exp_tab_no_tail`) in x86-64 AVX2 `bernoulli_logit_block`.
+  - Quiet Linux i9-13900K 404-model ABBA: **-0.037% median**, **-0.316% geomean**
+    (`0` real `>+5%` regressions), led by `irt_2pl` (**-15.99%**), `ldaK2`
+    (**-13.21%**), `brms_pois_re` (**-10.39%**), `brms_pois_re2` (**-8.87%**),
+    `brms_discrete_weibull` (**-8.85%**), and `brms_poisson` (**-8.67%**).
+- **Fixed-width `B=64` strip-mining for runtime-trip density loops:**
+  - Strip-mines eligible dependency-free runtime-trip `For(k = lo..hi)` loops
+    containing a mergeable non-idata, non-`udata` density kernel (carried `Sum`
+    reductions and `TargetAdd`-only loops) into `B=64` vectorized tiles using
+    `Gather(kGatherRun)` with overflow-free `int32`/container bounds guards and
+    a scalar epilogue, leaving static-bound loops untouched.
+  - At `N = 2000` on M3 Ultra (`DEBUG_SWITCHES=OFF`): `student_t_lpdf`
+    **3.16–3.46x** faster, `normal_lpdf` **1.51–1.66x**, and `gamma_lpdf`
+    **1.06–1.11x** (pure elementwise runtime `Sum` loops remain on their faster
+    zero-buffer scalar loop; carried `Prod` reductions are declined).
 - **Predicated Block SIMD, unified block-loop JIT, row-panel tiling & zero-heap kernels (#938, #939, #943, #945, #946, #948):**
   - Unified `FOR_BLOCK` SIMD codegen with masked/predicated execution, single-source
     Tier-1 `veclift` block math formulas and `ok`-masks across scalar and block
@@ -58,22 +79,29 @@ self-contained shareable browser demo links.
     active scalar has multiple uses), cutting `dogs_log` by **-30.7%**
     (`11.7 µs` → `8.10 µs`, `3.72x` → `5.30x` vs CmdStan) and `ch16_m16_4` by
     **-7.7%** (`1.72 µs` → `1.59 µs`, `3.12x` → `3.39x`).
-  - Final `0.45.0` M3 Ultra 404-model refresh (run `7a6bb2acd5e8e3fb`, after
-    retiring `stanc3` O1, landing the Bernoulli GLM gather/AVX2, allocation-free
-    `pure_nuts`, bijective-permutation `Gather` / `Pow` recovery, and bounded
-    runtime lowering unifications): **3.88x median** / **4.69x geomean** faster
-    gradients than CmdStan (**42x median** / **34x geomean** total sampling
+  - Final `0.45.0` M3 Ultra 404-model refresh (run `76e135bb627d4724`, after
+    retiring `stanc3` O1 and landing the Bernoulli GLM gather/AVX2, allocation-free
+    `pure_nuts`, bijective-permutation `Gather` / `Pow` recovery, native `veclift`
+    `Op::Vgather` + 1-gather `exp_tab`, runtime-trip density strip-mining, and
+    bounded runtime lowering unifications): **3.91x median** / **4.70x geomean**
+    faster gradients than CmdStan (**42x median** / **34x geomean** total sampling
     proxy; **404/404** models at par or faster than CmdStan).
   - On Bob Carpenter's Discourse #42259 hierarchical varying-intercepts
     logistic regression (8 chains, 10,000 draws, `DEBUG_SWITCHES=OFF`),
-    64-bit Stanli samples in **1.83 s** (**15,049 bulk ESS/s**, **0.02 s** cold
-    compile) on M3 Ultra (**2.36x** faster than CmdStan, **2.15x** NumPyro x64,
-    **1.94x** BlackJAX x64) and **2.66 s** (**10,362 bulk ESS/s**, **0.02 s**
+    64-bit Stanli samples in **1.82 s** (**15,152 bulk ESS/s**, **0.01 s** cold
+    compile) on M3 Ultra (**2.36x** faster than CmdStan, **2.13x** NumPyro x64,
+    **2.06x** BlackJAX x64) and **2.66 s** (**10,362 bulk ESS/s**, **0.02 s**
     cold compile) on Intel i9-13900K (**2.28x** CmdStan, **1.67x** NumPyro x64,
     **1.45x** BlackJAX x64).
 
 ### Breaking Changes
 
+- **Retired `stanli_install()` from the R package:** Prebuilt R-universe
+  binaries and the CRAN source package already compile the full StanLIR runtime
+  (including the native `veclift` JIT on ARM64 and x86-64) directly into the
+  package, so the package now ships zero runtime download code. Use
+  `STANLI_RUNTIME` to override with a locally built or standalone runtime
+  library, and `stanli_runtime_info()` to inspect which runtime is active.
 - **C ABI 10 (#945, #952):**
   - Cut ABI 9 (#945) and bumped to **ABI 10** (#952): removed `stanli_run_pathfinder`,
     extended `stanli_pathfinder` with nullable summary metadata (`khat`, `selected_iter`,
@@ -87,6 +115,21 @@ self-contained shareable browser demo links.
     retired pass names now return an error.
 
 ### Features
+
+- **Unified MIR retry drivers, explicit unroll policy & bounded constructors:**
+  - Consolidated MIR lowering retry loops (`RetryState`, `RefusalPlan`,
+    `resolve_refusal`, `run_with_restarts{,_catching}`) and replaced ad-hoc loop
+    unrolling checks with an explicit `UnrollContext` / `UnrollSite` /
+    `should_prefer_unroll(...)` policy.
+  - Added bounded runtime extents for `rep_vector`, `rep_row_vector`,
+    `rep_matrix`, `rep_array` (1D scalar), and `zeros_*`/`ones_*` (preserving
+    `-0.0` signbits, concrete data-derived extent folding, inline constructor
+    detection in `may_contain_bounded()`, and single-evaluation / compensated
+    `mean` parity on conservatively flagged static operands).
+- **Structural Stan-source mutation fuzzer:**
+  - Added a nightly structural Stan-source mutation fuzzer (`tools/fuzz_stan_mutations.py`)
+    exercising bounded containers, inline constructors, runtime-trip density
+    loops, control-flow mutations, and 4-way + finite-difference verification.
 
 - **Shareable browser demo links with auto-run & plot focus (#928, #930):**
   - Added self-contained URL links embedding Stan model code and JSON data directly

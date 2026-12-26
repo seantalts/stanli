@@ -714,6 +714,38 @@ void A64Emitter::inst(uint32_t id) {
       as_.umov(d, a, in.aux);
       return W(id, d);
     }
+    case Op::Vgather: {
+      const int base = G(in.a, 0);
+      int idx = F(in.b, 1);
+      const int dst = D(id, 1);
+      const int32_t disp = (int32_t)in.c;
+      if (dst == idx) {
+        const int tmp = scratch(1, 1);
+        as_.vmov(tmp, idx);
+        idx = tmp;
+      }
+      const int gtmp = scratch(0, 1);
+      const int gdisp = scratch(0, 2);
+      const int ftmp = scratch(1, 2);
+      for (int l = 0; l < t_.lanes; ++l) {
+        as_.umov(gtmp, idx, l);
+        as_.add_lsl(gtmp, base, gtmp, in.aux);
+        if (t == Type::F64V) {
+          if (!as_.mem_imm(Asm::D8, true, ftmp, gtmp, disp)) {
+            as_.mov_imm(gdisp, (uint64_t)(int64_t)disp);
+            as_.mem_reg(Asm::D8, true, ftmp, gtmp, gdisp, false);
+          }
+          as_.ins_elem(dst, l, ftmp, 0);
+        } else {
+          if (!as_.mem_imm(Asm::X8, true, gtmp, gtmp, disp)) {
+            as_.mov_imm(gdisp, (uint64_t)(int64_t)disp);
+            as_.mem_reg(Asm::X8, true, gtmp, gtmp, gdisp, false);
+          }
+          as_.ins_x(dst, l, gtmp);
+        }
+      }
+      return W(id, dst);
+    }
     case Op::Vinsert: {
       const int v = F(in.a, 0), d = D(id, 1);
       if (t == Type::F64V) {

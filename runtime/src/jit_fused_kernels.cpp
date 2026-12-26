@@ -142,7 +142,8 @@ inline mj::Value emit_madd(mj::Builder& b, bool use_fma, mj::Value a,
 }
 
 // Exact vector form of block_math::exp_tab(x) for |x| <= 700.
-// Delegates to canonical veclift::math::MathEmitter.
+// Delegates to canonical veclift::math::MathEmitter (bit-exact; uses native
+// AVX2 vgatherqpd/vpgatherqq on x86-64).
 mj::Value emit_exp_tab(mj::Builder& b, const mj::Target& target, mj::Value x,
                        mj::Value tab_ptr, mj::MemTag tag_tab, bool use_fma) {
   return mj::math::MathEmitter::vec(b, target.f64_lanes(), use_fma)
@@ -701,11 +702,22 @@ bool build_glm_eta(const mj::Target& target, mj::Code& code, std::string* err) {
 // hoisted out of the vector loops. Returns any_outside at end of e_done.
 mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
                              mj::Value yt, mj::Value d, mj::Value m,
-                             mj::MemTag tag_yt, mj::MemTag tag_d) {
+                             mj::MemTag tag_yt, mj::MemTag tag_d,
+                             bool use_exp_tab = false) {
   constexpr double kCutoff = 20.0;
   const mj::Value cut_v = b.splat(b.cf64(kCutoff));
   const mj::Value all_ones_mv = b.bitcast(b.splat(b.ci64(-1)), mj::Type::MV);
   const mj::Value zero_mv = b.bitcast(b.splat(b.ci64(0)), mj::Type::MV);
+  const mj::Value tab_ptr =
+      use_exp_tab ? b.ci64(static_cast<int64_t>(
+                        reinterpret_cast<uintptr_t>(mj::math_tables::kExpTab)))
+                  : mj::Value{};
+  const mj::MemTag tag_tab{15, true, true};
+  auto emit_exp = [&](mj::Value x) {
+    return use_exp_tab ? mj::math::MathEmitter::vec(b, lanes, use_fma)
+                             .exp_tab_no_tail(x, tab_ptr, tag_tab)
+                       : emit_exp_normal(b, x, use_fma);
+  };
 
   const mj::Block e_v2hdr = b.block({mj::Type::I64, mj::Type::MV});
   const mj::Block e_v2body = b.block();
@@ -734,8 +746,8 @@ mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
   const mj::Value in1 = b.cmp(mj::Cond::Le, av1, cut_v);
   const mj::Value ac0 = b.vselect(in0, av0, cut_v);
   const mj::Value ac1 = b.vselect(in1, av1, cut_v);
-  const mj::Value uv0 = emit_exp_normal(b, b.neg(ac0), use_fma);
-  const mj::Value uv1 = emit_exp_normal(b, b.neg(ac1), use_fma);
+  const mj::Value uv0 = emit_exp(b.neg(ac0));
+  const mj::Value uv1 = emit_exp(b.neg(ac1));
   b.store(uv0, b.add(d, e2off), 0, tag_d);
   b.store(uv1, b.add(d, e2off), lanes * 8, tag_d);
   const mj::Value both_out = b.bxor(b.band(in0, in1), all_ones_mv);
@@ -753,7 +765,7 @@ mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
       b.abs(b.load(mj::Type::F64V, b.add(yt, eoff), 0, tag_yt));
   const mj::Value in = b.cmp(mj::Cond::Le, av, cut_v);  // false for NaN
   const mj::Value ac = b.vselect(in, av, cut_v);
-  b.store(emit_exp_normal(b, b.neg(ac), use_fma), b.add(d, eoff), 0, tag_d);
+  b.store(emit_exp(b.neg(ac)), b.add(d, eoff), 0, tag_d);
   b.br(e_vhdr,
        {b.add(ei, b.ci64(lanes)), b.bor(eout, b.bxor(in, all_ones_mv))});
 
@@ -769,7 +781,7 @@ mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
   const mj::Value as = b.abs(b.load_idx(mj::Type::F64, yt, eti, 3, tag_yt));
   const mj::Value ins = b.cmp(mj::Cond::Le, as, b.cf64(kCutoff));
   const mj::Value acs = b.select(ins, as, b.cf64(kCutoff));
-  const mj::Value us = emit_exp_normal(b, b.splat(b.neg(acs)), use_fma);
+  const mj::Value us = emit_exp(b.splat(b.neg(acs)));
   b.store_idx(b.extract(us, 0), d, eti, 3, tag_d);
   b.br(e_thdr, {b.add(eti, b.ci64(1)), b.bor(etout, b.bxor(ins, b.ci32(1)))});
 
@@ -887,8 +899,8 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   for (int c = 0; c < n_cols; ++c)
     x_ptr[c] = b.load(mj::Type::I64, x_cols, c * 8, tag_x);
 
-  const mj::Value any_outside =
-      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d);
+  const mj::Value any_outside = emit_bern_exp_pass(b, lanes, use_fma, yt, d, m,
+                                                   tag_yt, tag_d, target.avx2);
 
   // --- Loop 2: branch to fused-sums path or plain lp_d path ---
   const mj::Value can_sum = b.band(b.cmp(mj::Cond::Ne, do_sums, b.ci32(0)),
@@ -1221,8 +1233,8 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::MemTag tag_x{5, true, false};
   const mj::MemTag tag_sum{7, false, false};
 
-  const mj::Value any_out =
-      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d);
+  const mj::Value any_out = emit_bern_exp_pass(b, lanes, use_fma, yt, d, m,
+                                               tag_yt, tag_d, target.avx2);
 
   const mj::Value can_sum = b.band(b.cmp(mj::Cond::Ne, do_sums, b.ci32(0)),
                                    b.cmp(mj::Cond::Eq, any_out, b.ci32(0)));

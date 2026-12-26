@@ -120,6 +120,7 @@ const char* type_name(Type t);
   X(Vextract)          \
   X(Vinsert)           \
   X(Vselect)           \
+  X(Vgather)           \
   X(Vhadd)             \
   X(Vany)              \
   X(Vall)              \
@@ -184,6 +185,10 @@ struct Block {
 //   unary      a;  binary a, b;  Fma a, b, c (aux = FmaKind)
 //   Cmp        a, b (aux = Cond)        Select   a = cond (i32), b, c
 //   Vselect    a = mask, b, c           Vextract a (aux = lane)
+//   Vgather    a = base (i64), b = idx (i64v), c = int32 disp,
+//              aux = log2_scale (0..3), aux2 = MemTag bits (never
+//              kMemIndexed); lane l reads 8 bytes at
+//              base + (idx[l] << aux) + (int32_t)c into F64V or I64V
 //   Vinsert    a = vector, b = scalar (aux = lane)
 //   Vmovemask  a = mask (mv); result i32 with bit k = bit 63 (sign bit) of
 //              lane k (upper bits 0), even for non-canonical masks.
@@ -358,6 +363,10 @@ void for_each_operand_impl(Fn& fn, In& in, F&& f) {
       f(in.a);
       if (in.aux2 & kMemIndexed) f(in.b);
       return;
+    case Op::Vgather:
+      f(in.a);
+      f(in.b);
+      return;
     case Op::Store:
     case Op::Store8:
     case Op::Store16:
@@ -424,8 +433,9 @@ inline bool is_terminator(Op op) {
 }
 // Ops without side effects, which GVN may merge and DCE may delete.
 inline bool is_pure(Op op) {
-  return !(is_mem_op(op) || op == Op::Call || op == Op::Alloca ||
-           op == Op::Param || op == Op::TrapIf || is_terminator(op));
+  return !(is_mem_op(op) || op == Op::Vgather || op == Op::Call ||
+           op == Op::Alloca || op == Op::Param || op == Op::TrapIf ||
+           is_terminator(op));
 }
 
 // Whether `op` with result type `t` (and, where it differs, operand type
@@ -517,6 +527,8 @@ class Builder {
   Value extract(Value v, int lane);
   Value insert(Value v, Value s, int lane);
   Value vselect(Value mask, Value a, Value b);
+  Value vgather(Type t, Value base, Value idx, int log2_scale = 3,
+                int32_t disp = 0, MemTag tag = MemTag{});
   Value hadd(Value v);
   Value any(Value m);
   Value all(Value m);

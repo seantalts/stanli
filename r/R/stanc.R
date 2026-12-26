@@ -354,7 +354,7 @@ js_stack_overflow_error <- function(engine) {
     if (!is.null(limit)) sprintf(" (limit %.1f MB)", limit / 2^20),
     ". This happens when statements or expressions nest very deeply, such ",
     "as a long chain of else-if branches. Compile it with a stanli runtime ",
-    "that embeds the compiler (see stanli_install()), or reduce the nesting, ",
+    "that embeds the compiler (via STANLI_RUNTIME), or reduce the nesting, ",
     "for example by splitting the chain into separate if statements.")
 }
 

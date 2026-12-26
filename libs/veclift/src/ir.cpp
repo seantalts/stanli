@@ -113,6 +113,8 @@ bool op_legal(Op op, Type t, Type src) {
       return t == T::F64V || t == T::I64V;
     case Op::Vselect:
       return in({T::F64V, T::I64V, T::MV});
+    case Op::Vgather:
+      return t == T::F64V || t == T::I64V;
     case Op::Vhadd:
       return t == T::F64 && src == T::F64V;
     case Op::Vany:
@@ -453,6 +455,18 @@ Value Builder::vselect(Value mask, Value a, Value b) {
   in.c = b.id;
   return emit(in);
 }
+Value Builder::vgather(Type t, Value base, Value idx, int log2_scale,
+                       int32_t disp, MemTag tag) {
+  Inst in;
+  in.op = Op::Vgather;
+  in.type = t;
+  in.aux = (uint8_t)log2_scale;
+  in.aux2 = mem_tag_bits(tag);
+  in.a = base.id;
+  in.b = idx.id;
+  in.c = (uint32_t)disp;
+  return emit(in);
+}
 Value Builder::hadd(Value v) { return conv(Op::Vhadd, v, Type::F64); }
 Value Builder::any(Value m) { return conv(Op::Vany, m, Type::I32); }
 Value Builder::all(Value m) { return conv(Op::Vall, m, Type::I32); }
@@ -645,6 +659,7 @@ int op_arity(Op op) {
     case Op::Load:
     case Op::Load8Z:
     case Op::Load16Z:
+    case Op::Vgather:
     case Op::Store:
     case Op::Store8:
     case Op::Store16:
@@ -897,6 +912,14 @@ bool verify(const Function& fn, std::string* err) {
           if (is_store(in.op) && T(in.c) != in.type)
             return fail(at() + "stored type");
           break;
+        case Op::Vgather:
+          if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
+          if (T(in.b) != Type::I64V)
+            return fail(at() + "gather index must be i64v");
+          if (in.aux > 3) return fail(at() + "gather scale must be 1/2/4/8");
+          if (in.aux2 & kMemIndexed)
+            return fail(at() + "gather must not set kMemIndexed");
+          break;
         case Op::Call: {
           if (in.c >= fn.sigs.size()) return fail(at() + "bad signature");
           const Sig& s = fn.sigs[in.c];
@@ -1002,6 +1025,18 @@ std::string dump(const Function& fn) {
           std::snprintf(buf, sizeof buf, " %.17g (0x%016" PRIx64 ")",
                         fn.const_f(v), fn.const_bits(v));
           s += buf;
+          break;
+        case Op::Vgather:
+          s += " [";
+          val(in.a);
+          s += " + ";
+          val(in.b);
+          s += " << " + std::to_string(in.aux);
+          if ((int32_t)in.c != 0) s += " + " + std::to_string((int32_t)in.c);
+          s += "]";
+          if (alias_class(in)) s += " alias" + std::to_string(alias_class(in));
+          if (in.aux2 & kMemReadonly) s += " readonly";
+          if (in.aux2 & kMemMovable) s += " movable";
           break;
         case Op::Load:
         case Op::Load8Z:

@@ -4131,6 +4131,291 @@ void test_vectorize_pow_unspread() {
   }
 }
 
+int count_gather_run(const Prog& p) {
+  int n = 0;
+  pass_detail::walk_region(
+      p.m, p.m.functions[p.fn].body, [&](OpId oi, RegionId) {
+        const Op op = p.m.op(oi);
+        if (op.kind == OpKind::Gather && (op.law & kGatherRun)) ++n;
+      });
+  return n;
+}
+
+void test_stripmine_runtime_density() {
+  constexpr int N = 200;
+  // Runtime-trip carried Sum reduction over normal_lpdf with runtime lo, hi,
+  // and non-zero runtime base offset.
+  auto make_sum_prog = [](bool with_base) {
+    return build([&](Builder& b) {
+      const ValueId y = b.param(Type::vec(N), false, false);
+      const ValueId mu = b.param(Type::vec(N));
+      const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+      const ValueId bounds = b.param(Type::vec(with_base ? 3 : 2), true, false);
+      const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+      const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+      const ValueId base =
+          with_base ? b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 2)}))
+                    : i32(b, 0);
+      KernelSite site;
+      if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                            {1, 1, 1}, 1, {}, nullptr, &site))
+        throw std::logic_error("no OP_NORMAL_LPDF kernel");
+      site.adjoint_mask = 0x7;
+      const uint32_t at = b.add_site(site);
+      const ValueId lp = b.for_loop(
+          lo, hi, {b.constant(0.0)},
+          [&](ValueId k, const std::vector<ValueId>& carried) {
+            const ValueId idx =
+                with_base ? b.binary(BinaryOp::IAdd, base, k) : k;
+            const ValueId yk = b.extract(y, {idx});
+            const ValueId mk = b.extract(mu, {idx});
+            const ValueId d =
+                b.call_kernel(at, {yk, mk, sigma}, {Type::scalar()})[0];
+            return std::vector<ValueId>{b.binary(BinaryOp::Add, carried[0], d)};
+          })[0];
+      b.target_add(lp);
+    });
+  };
+  auto run_opt = [](const Prog& before, const char* tag) {
+    Prog after = before;
+    PassOptions opt;
+    opt.block_loops = true;
+    pass_vectorize_for_interp(after.m, after.fn, nullptr, opt.block_loops);
+    assert_module_valid(after.m, IrStage::High, tag);
+    return after;
+  };
+  auto make_pt = [&](double lo, double hi, double sigma, double base,
+                     bool with_base, bool inject_nan = false,
+                     bool inject_inf = false) {
+    std::vector<double> pt;
+    for (int i = 0; i < N; ++i) pt.push_back(0.05 * (i % 13) - 0.3);
+    for (int i = 0; i < N; ++i) pt.push_back(0.03 * (i % 17) - 0.25);
+    if (inject_nan) pt[70] = std::numeric_limits<double>::quiet_NaN();
+    if (inject_inf) pt[71] = std::numeric_limits<double>::infinity();
+    pt.push_back(sigma);
+    pt.push_back(lo);
+    pt.push_back(hi);
+    if (with_base) pt.push_back(base);
+    return pt;
+  };
+
+  for (bool with_base : {false, true}) {
+    const Prog before = make_sum_prog(with_base);
+    const Prog after = run_opt(before, "stripmine_rt_density_sum");
+    expect_true("stripmine sum emits outer If", count(after, OpKind::If) >= 1);
+    expect_true("stripmine sum emits kGatherRun", count_gather_run(after) >= 2);
+    expect_true("stripmine sum emits Reduce",
+                count(after, OpKind::Reduce) >= 1);
+    const double imax = (double)std::numeric_limits<int32_t>::max();
+    std::vector<std::vector<double>> pts = {
+        make_pt(10, 5, 1.2, 0, with_base),            // empty
+        make_pt(0, 0, 1.2, 0, with_base),             // 1 trip
+        make_pt(0, 62, 1.2, 0, with_base),            // 63 (< B)
+        make_pt(0, 63, 1.2, 0, with_base),            // 64 (== B)
+        make_pt(0, 64, 1.2, 0, with_base),            // 65 (B + 1)
+        make_pt(0, 127, 1.2, 0, with_base),           // 128 (2 * B)
+        make_pt(0, 129, 1.2, 0, with_base),           // 130 (2 * B + 2)
+        make_pt(0, 199, 1.2, 0, with_base),           // 200 (full)
+        make_pt(-1, 5, 1.2, 0, with_base),            // negative lo -> fallback
+        make_pt(0, 200, 1.2, 0, with_base),           // OOB hi -> fallback
+        make_pt(imax - 63, imax, 1.2, 0, with_base),  // int32 max boundary
+        make_pt(0, 130, -0.5, 0, with_base),          // sigma <= 0 domain error
+        make_pt(0, 129, 1.2, 0, with_base, true),     // NaN inside tile
+        make_pt(0, 129, 1.2, 0, with_base, false, true),  // Inf inside tile
+    };
+    if (with_base) {
+      pts.push_back(make_pt(0, 64, 1.2, 5, true));    // non-zero runtime base
+      pts.push_back(make_pt(0, 135, 1.2, 5, true));   // base + 2*B + 8
+      pts.push_back(make_pt(0, 195, 1.2, 10, true));  // base + hi OOB
+    }
+    const std::string tag = with_base ? "stripmine sum base" : "stripmine sum";
+    check_parity(tag + " interp", before, after, pts, 1e-11, false);
+    if (jit_available())
+      check_parity(tag + " native", before, after, pts, 1e-11, true);
+  }
+
+  // TargetAdd-only (n_out == 0) runtime-trip density loop.
+  const Prog ta_before = build([&](Builder& b) {
+    const ValueId y = b.param(Type::vec(N), false, false);
+    const ValueId mu = b.param(Type::vec(N));
+    const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    site.adjoint_mask = 0x7;
+    const uint32_t at = b.add_site(site);
+    b.for_loop(lo, hi, {}, [&](ValueId k, const std::vector<ValueId>&) {
+      const ValueId d =
+          b.call_kernel(at, {b.extract(y, {k}), b.extract(mu, {k}), sigma},
+                        {Type::scalar()})[0];
+      b.target_add(d);
+      return std::vector<ValueId>{};
+    });
+  });
+  const Prog ta_after = run_opt(ta_before, "stripmine_rt_density_ta");
+  expect_true("stripmine target_add emits outer If",
+              count(ta_after, OpKind::If) >= 1);
+  expect_true("stripmine target_add emits kGatherRun",
+              count_gather_run(ta_after) >= 2);
+  const std::vector<std::vector<double>> ta_pts = {
+      make_pt(5, 2, 1.1, 0, false),    make_pt(0, 62, 1.1, 0, false),
+      make_pt(0, 63, 1.1, 0, false),   make_pt(0, 64, 1.1, 0, false),
+      make_pt(0, 129, 1.1, 0, false),  make_pt(0, 200, 1.1, 0, false),
+      make_pt(0, 129, -1.0, 0, false),
+  };
+  check_parity("stripmine target_add interp", ta_before, ta_after, ta_pts,
+               1e-11, false);
+  if (jit_available())
+    check_parity("stripmine target_add native", ta_before, ta_after, ta_pts,
+                 1e-11, true);
+}
+
+void test_stripmine_runtime_skips() {
+  constexpr int N = 128;
+  // Static-bound density loop is handled by vectorize_loops, never wrapped in
+  // stripmine_runtime_loops's outer If.
+  const Prog st = build([&](Builder& b) {
+    const ValueId y = b.param(Type::vec(N), false, false);
+    const ValueId mu = b.param(Type::vec(N));
+    const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    site.adjoint_mask = 0x7;
+    const uint32_t at = b.add_site(site);
+    const ValueId lp = b.for_loop(
+        i32(b, 0), i32(b, N - 1), {b.constant(0.0)},
+        [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId d =
+              b.call_kernel(at, {b.extract(y, {k}), b.extract(mu, {k}), sigma},
+                            {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], d)};
+        })[0];
+    b.target_add(lp);
+  });
+  Prog st_opt = st;
+  pass_vectorize_for_interp(st_opt.m, st_opt.fn, nullptr, true);
+  assert_module_valid(st_opt.m, IrStage::High, "stripmine_skip_static");
+  expect_count("static density loop has no stripmine If",
+               count(st_opt, OpKind::If), 0);
+  expect_count("static density loop has no kGatherRun",
+               count_gather_run(st_opt), 0);
+
+  // Pure elementwise runtime-trip Sum loop (no density kernel) stays on its
+  // faster zero-buffer scalar loop.
+  const Prog pure_sum = build([&](Builder& b) {
+    const ValueId a = b.param(Type::vec(N), false, false);
+    const ValueId x = b.param(Type::vec(N));
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    const ValueId s = b.for_loop(
+        lo, hi, {b.constant(0.0)},
+        [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId term =
+              b.binary(BinaryOp::Mul, b.extract(a, {k}),
+                       b.unary(UnaryOp::Exp, b.extract(x, {k})));
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], term)};
+        })[0];
+    b.target_add(s);
+  });
+  Prog pure_opt = pure_sum;
+  pass_vectorize_for_interp(pure_opt.m, pure_opt.fn, nullptr, true);
+  assert_module_valid(pure_opt.m, IrStage::High, "stripmine_skip_pure_sum");
+  expect_count("pure runtime Sum has no stripmine If",
+               count(pure_opt, OpKind::If), 0);
+  expect_count("pure runtime Sum has no kGatherRun", count_gather_run(pure_opt),
+               0);
+
+  // Runtime density loop with a loop-invariant scalar TargetAdd must not be
+  // strip-mined (otherwise the invariant term would be added once per tile).
+  const Prog inv_ta = build([&](Builder& b) {
+    const ValueId y = b.param(Type::vec(N), false, false);
+    const ValueId mu = b.param(Type::vec(N));
+    const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    site.adjoint_mask = 0x7;
+    const uint32_t at = b.add_site(site);
+    b.for_loop(lo, hi, {}, [&](ValueId k, const std::vector<ValueId>&) {
+      b.target_add(b.call_kernel(at,
+                                 {b.extract(y, {k}), b.extract(mu, {k}), sigma},
+                                 {Type::scalar()})[0]);
+      b.target_add(sigma);
+      return std::vector<ValueId>{};
+    });
+  });
+  Prog inv_ta_opt = inv_ta;
+  pass_vectorize_for_interp(inv_ta_opt.m, inv_ta_opt.fn, nullptr, true);
+  assert_module_valid(inv_ta_opt.m, IrStage::High, "stripmine_skip_inv_ta");
+  expect_count("invariant TargetAdd loop has no stripmine If",
+               count(inv_ta_opt, OpKind::If), 0);
+  expect_count("invariant TargetAdd loop has no kGatherRun",
+               count_gather_run(inv_ta_opt), 0);
+
+  // Runtime-trip carried Prod reduction over a density kernel must NOT be
+  // strip-mined: preserves exact gradients and avoids tile-product overflow
+  // when the accumulator starts tiny (e.g. 1e-300).
+  const Prog prod_loop = build([&](Builder& b) {
+    const ValueId y = b.param(Type::vec(N), false, false);
+    const ValueId mu = b.param(Type::vec(N));
+    const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+    const ValueId init =
+        b.extract(b.param(Type::vec(1), true, false), {i32(b, 0)});
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    site.adjoint_mask = 0x7;
+    const uint32_t at = b.add_site(site);
+    const ValueId p = b.for_loop(
+        lo, hi, {init}, [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId d =
+              b.call_kernel(at, {b.extract(y, {k}), b.extract(mu, {k}), sigma},
+                            {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, c[0], d)};
+        })[0];
+    b.target_add(p);
+  });
+  Prog prod_opt = prod_loop;
+  pass_vectorize_for_interp(prod_opt.m, prod_opt.fn, nullptr, true);
+  assert_module_valid(prod_opt.m, IrStage::High, "stripmine_skip_prod");
+  expect_count("runtime Prod loop has no stripmine If",
+               count(prod_opt, OpKind::If), 0);
+  expect_count("runtime Prod loop has no kGatherRun",
+               count_gather_run(prod_opt), 0);
+  std::vector<double> prod_y(N, 447.2), prod_mu(N, 0.0);
+  const std::vector<std::vector<double>> prod_pts = {
+      [&] {
+        std::vector<double> v = prod_y;
+        v.insert(v.end(), prod_mu.begin(), prod_mu.end());
+        v.push_back(1.0);
+        v.push_back(1e-300);
+        v.push_back(0.0);
+        v.push_back(63.0);
+        return v;
+      }(),
+  };
+  check_parity("stripmine skip prod interp", prod_loop, prod_opt, prod_pts,
+               1e-11, false);
+  if (jit_available())
+    check_parity("stripmine skip prod native", prod_loop, prod_opt, prod_pts,
+                 1e-11, true);
+}
+
 }  // namespace
 
 int main() {
@@ -4174,5 +4459,7 @@ int main() {
            test_binomial_inv_logit_post_vectorize},
           {"vectorize_perm_insert", test_vectorize_perm_insert},
           {"vectorize_pow_unspread", test_vectorize_pow_unspread},
+          {"stripmine_runtime_density", test_stripmine_runtime_density},
+          {"stripmine_runtime_skips", test_stripmine_runtime_skips},
       });
 }

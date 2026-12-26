@@ -176,6 +176,19 @@ functions {
     }
     return {value, z[2]};
   }
+  array[] real f_runtime_for_unbounded_shape(real t, array[] real z,
+                                             array[] real theta,
+                                             array[] real x_r,
+                                             array[] int x_i) {
+    int trips = 2;
+    while (t > trips) trips += 1;
+    real value = z[1];
+    for (i in 1:trips) {
+      vector[i] scratch = rep_vector(z[1], i);
+      value += sum(scratch);
+    }
+    return {value, z[2]};
+  }
   array[] real f_runtime_for_in_while(real t, array[] real z, array[] real theta,
                                       array[] real x_r, array[] int x_i) {
     int trips = t > 0.5 ? 3 : 0;

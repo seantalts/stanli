@@ -521,6 +521,19 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
     } else if (in.op == Op::TrapIf) {
       // The exit may hand memory to the caller: every store so far counts.
       keep_private(pending, [](const auto& pe) { return pe.first.base; });
+    } else if (in.op == Op::Vgather) {
+      // A non-readonly gather may read any offset within its alias class:
+      // pending stores that could alias it cannot be dead-store eliminated.
+      const MemTag tag = mem_tag(in);
+      if (!tag.readonly) {
+        size_t k = 0;
+        for (auto& pe : pending) {
+          const bool may_alias = tag.alias == 0 || pe.first.alias == 0 ||
+                                 tag.alias == pe.first.alias;
+          if (!may_alias) pending[k++] = pe;
+        }
+        pending.resize(k);
+      }
     } else if (is_mem_op(in.op)) {
       const MemTag tag = mem_tag(in);
       Entry probe{in.a,
@@ -1054,6 +1067,7 @@ bool Opt::loop_licm(uint32_t li) {
   };
   bool any_call = false, hot_call = false, inner_call = false;
   std::vector<uint32_t> stores, mems;
+  std::vector<uint8_t> gather_aliases;
   for (uint32_t b : ls[li].blocks)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
@@ -1066,6 +1080,8 @@ bool Opt::loop_licm(uint32_t li) {
       }
       if ((is_load(in.op) && !(in.aux2 & kMemReadonly)) || is_store(in.op))
         mems.push_back(id);
+      if (in.op == Op::Vgather && !(in.aux2 & kMemReadonly))
+        gather_aliases.push_back(alias_class(in));
     }
   // Operands as an inner loop's promotion left them.
   for (uint32_t b : ls[li].blocks)
@@ -1133,6 +1149,10 @@ bool Opt::loop_licm(uint32_t li) {
                ((in.aux2 & kMemReadonly) ||
                 (!any_call &&
                  !aliases_any(st_ix, in, [](uint32_t) { return false; })));
+        } else if (in.op == Op::Vgather) {
+          ok = (in.aux2 & kMemMovable) && addr_invariant(in.a) &&
+               addr_invariant(in.b) &&
+               ((in.aux2 & kMemReadonly) || (!any_call && stores.empty()));
         } else if (fn_.is_const(id)) {
           ok = true;  // moves only with code that reads it (below)
         } else {
@@ -1149,8 +1169,8 @@ bool Opt::loop_licm(uint32_t li) {
     for (size_t i = cand.size(); i-- > 0;) {
       const uint32_t id = cand[i];
       const Inst& in = fn_.insts[id];
-      bool always =
-          is_load(in.op) || (reg_class(in.type) == 1 && !fn_.is_const(id));
+      bool always = is_load(in.op) || in.op == Op::Vgather ||
+                    (reg_class(in.type) == 1 && !fn_.is_const(id));
       switch (in.op) {
         case Op::Div:
         case Op::Sext:
@@ -1203,8 +1223,9 @@ bool Opt::loop_licm(uint32_t li) {
       for (const BlockData& bd : fn_.blocks)
         for (uint32_t id : bd.insts) {
           Inst& in = fn_.insts[id];
-          if (is_mem_op(in.op) &&
-              (mark_[in.a] || (is_indexed(in) && mark_[in.b])))
+          if ((is_mem_op(in.op) &&
+               (mark_[in.a] || (is_indexed(in) && mark_[in.b]))) ||
+              (in.op == Op::Vgather && (mark_[in.a] || mark_[in.b])))
             in.aux2 &= (uint8_t)~kMemMovable;
         }
       for (uint32_t id : moved) mark_[id] = 0;
@@ -1275,8 +1296,17 @@ bool Opt::loop_licm(uint32_t li) {
     probe.a = c.base;
     probe.b = c.disp;
     probe.aux2 = c.bits;
-    if (!aliases_any(mem_ix, probe,
-                     [&](uint32_t m) { return exact(fn_.insts[m], c); }))
+    const uint8_t c_alias = (uint8_t)(c.bits >> kAliasShift);
+    bool gather_may_alias = false;
+    for (uint8_t ga : gather_aliases) {
+      if (ga == 0 || c_alias == 0 || ga == c_alias) {
+        gather_may_alias = true;
+        break;
+      }
+    }
+    if (!gather_may_alias && !aliases_any(mem_ix, probe, [&](uint32_t m) {
+          return exact(fn_.insts[m], c);
+        }))
       ok.push_back(k);
   }
   // The most used words of each class, within its budget, in the order
@@ -1760,7 +1790,8 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
         // dominating one serves (it has run, so this adds no fault).
-        if (is_pure(in.op) || (is_load(in.op) && (in.aux2 & kMemReadonly))) {
+        if (is_pure(in.op) || ((is_load(in.op) || in.op == Op::Vgather) &&
+                               (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,

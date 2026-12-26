@@ -279,6 +279,12 @@ std::vector<double> reference_ode_rhs(const std::string& name, double t,
     for (int i = 1; i <= trips; ++i) pos = i;
     return {z[(size_t)(pos - 1)], z[1]};
   }
+  if (name == "f_runtime_for_shape") {
+    int trips = t > 0.5 ? 3 : 0;
+    double value = z[0];
+    for (int i = 1; i <= trips; ++i) value += static_cast<double>(i) * z[0];
+    return {value, z[1]};
+  }
   if (name == "f_runtime_for_integer_overflow") {
     int trips = t > 0.5 ? 2 : 1;
     uint32_t count = 2147483647u;
@@ -831,7 +837,8 @@ int main() {
       {"f_runtime_for_shift", 2, 4, true},
       {"f_runtime_for_int_data", 2, 4, true},
       {"f_no_loop_integer_overflow", 2, 4, true},
-      {"f_runtime_for_shape", 2, 4, false, "integer"},
+      {"f_runtime_for_shape", 2, 4, true},
+      {"f_runtime_for_unbounded_shape", 2, 4, false, "integer"},
       {"f_runtime_for_integer_overflow", 2, 4, true},
       {"f_runtime_for_int_array", 2, 4, true},
       {"f_runtime_for_mutates_bound", 2, 4, true},
