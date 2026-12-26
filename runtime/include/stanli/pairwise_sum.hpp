@@ -39,28 +39,24 @@ inline constexpr int64_t kPlainSumMax = 32;
 // of the Blocks blocks then has m or m + 1 terms. The blocks are added side
 // by side rather than one after another, so that the processor can overlap
 // their additions, and no call separates them.
-// Shared non-inlined implementation of pairwise_blocks for arbitrary Term
-// functors. Parameterizing Blocks as a runtime value (2, 4, or 8) avoids
-// instantiating and inlining the Term lambda 16 times per caller while keeping
-// exact bit-for-bit halving order with the unrolled array specialization.
-template <typename Term>
-[[gnu::noinline]] double pairwise_blocks_dyn(int blocks, int64_t begin,
-                                             int64_t end, const Term& term) {
-  int64_t start[9];
+template <int Blocks, typename Term>
+[[gnu::always_inline]] inline double pairwise_blocks(int64_t begin, int64_t end,
+                                                     const Term& term) {
+  int64_t start[Blocks + 1];
   start[0] = begin;
-  start[blocks] = end;
-  for (int step = blocks; step > 1; step /= 2) {
-    for (int j = 0; j < blocks; j += step)
+  start[Blocks] = end;
+  for (int step = Blocks; step > 1; step /= 2) {
+    for (int j = 0; j < Blocks; j += step)
       start[j + step / 2] = start[j] + (start[j + step] - start[j]) / 2;
   }
-  const int64_t m = (end - begin) / blocks;
-  double sum[8] = {};
+  const int64_t m = (end - begin) / Blocks;
+  double sum[Blocks] = {};
   for (int64_t t = 0; t < m; ++t) {
-    for (int j = 0; j < blocks; ++j) sum[j] += term(start[j] + t);
+    for (int j = 0; j < Blocks; ++j) sum[j] += term(start[j] + t);
   }
-  for (int j = 0; j < blocks; ++j)
+  for (int j = 0; j < Blocks; ++j)
     if (start[j] + m < start[j + 1]) sum[j] += term(start[j] + m);
-  for (int width = blocks; width > 1; width /= 2) {
+  for (int width = Blocks; width > 1; width /= 2) {
     for (int j = 0; j < width / 2; ++j) sum[j] = sum[2 * j] + sum[2 * j + 1];
   }
   return sum[0];
@@ -78,18 +74,19 @@ double pairwise_sum(int64_t begin, int64_t end, const Term& term) {
   }
   // The halving reaches its blocks at one level for every n up to
   // 8 * kPairwiseBlock except 17 and 33 to 35, which the recursion handles.
-  if (n <= 2 * kPairwiseBlock) return pairwise_blocks_dyn(2, begin, end, term);
+  if (n <= 2 * kPairwiseBlock) return pairwise_blocks<2>(begin, end, term);
   if (n <= 4 * kPairwiseBlock && n / 2 > kPairwiseBlock)
-    return pairwise_blocks_dyn(4, begin, end, term);
+    return pairwise_blocks<4>(begin, end, term);
   if (n <= 8 * kPairwiseBlock && n / 4 > kPairwiseBlock)
-    return pairwise_blocks_dyn(8, begin, end, term);
+    return pairwise_blocks<8>(begin, end, term);
   const int64_t mid = begin + n / 2;
   return pairwise_sum(begin, mid, term) + pairwise_sum(mid, end, term);
 }
 
-// Out-of-line contiguous-array specialization (defined in block_math.cpp) so
-// plain array callers share a single unrolled implementation.
+// Out-of-line contiguous-array and dot-product specializations (defined in
+// block_math.cpp) so plain array and dot callers share one unrolled copy.
 double pairwise_sum(const double* x, int64_t n);
+double pairwise_dot(const double* a, const double* b, int64_t n);
 
 // Reuse canonical Knuth TwoSum primitives from block_math_prim.hpp.
 using block_math::two_sum_error;
@@ -188,6 +185,14 @@ inline void add_sum(double& acc, int64_t n, const double* x) {
     return;
   }
   acc += pairwise_sum(x, n);
+}
+
+inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t i = 0; i < n; ++i) acc += a[i] * b[i];
+    return;
+  }
+  acc += pairwise_dot(a, b, n);
 }
 
 // acc += term(0) + ... + term(n - 1). A short sum goes into acc one term at a

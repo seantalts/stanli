@@ -84,6 +84,10 @@ double pairwise_sum(const double* x, int64_t n) {
   return pairwise_sum_array_range(x, 0, n);
 }
 
+double pairwise_dot(const double* a, const double* b, int64_t n) {
+  return pairwise_sum(0, n, [a, b](int64_t i) { return a[i] * b[i]; });
+}
+
 namespace block_math {
 
 static_assert(::stanli::kTwoOverSqrtPi == kTwoOverSqrtPi,

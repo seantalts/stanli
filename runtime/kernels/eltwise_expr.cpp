@@ -211,8 +211,7 @@ void mul_bwd_vector(KernelCtx& ctx) {
       if (ow) ctx.in_adj[0].data[0] = 0.0;
       const double* __restrict dout = ctx.out_adj_vec.data;
       const double* __restrict x1 = ctx.in[1].data;
-      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
-              [dout, x1](int64_t i) { return dout[i] * x1[i]; });
+      add_dot(ctx.in_adj[0].data[0], ctx.out.len, dout, x1);
     } else if (s1) {
       if (ow)
         dx_a(ctx, 0) = dout_a(ctx) * ctx.in[1].data[0];
@@ -229,8 +228,7 @@ void mul_bwd_vector(KernelCtx& ctx) {
       if (ow) ctx.in_adj[1].data[0] = 0.0;
       const double* __restrict dout = ctx.out_adj_vec.data;
       const double* __restrict x0 = ctx.in[0].data;
-      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
-              [dout, x0](int64_t i) { return dout[i] * x0[i]; });
+      add_dot(ctx.in_adj[1].data[0], ctx.out.len, dout, x0);
     } else if (s0) {
       if (ow)
         dx_a(ctx, 1) = dout_a(ctx) * ctx.in[0].data[0];
