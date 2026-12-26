@@ -2218,7 +2218,7 @@ void test_rolled_loop_slice_fast_paths() {
                   for (int i = 0; i < 5; ++i) {
                     double acc = 0.0;
                     for (int k = 0; k < E[i]; ++k) acc += d[k];
-                    lp += stan::math::normal_lpdf(acc, 0.0, 1.0);
+                    lp += normal_lp(acc, 0.0, 1.0, nullptr, nullptr);
                   }
                   check_close("var_slice_unroll lp", e.lp, lp, 1e-12);
                 });
@@ -2273,13 +2273,14 @@ void test_rolled_loop_slice_fast_paths() {
                   const int K[3] = {1, 2, 3};
                   double lp = 0.0;
                   for (int i = 0; i < 3; ++i) {
-                    Eigen::VectorXd s(K[i]);
-                    double p = 1.0;
+                    double m = v[0], p = 1.0;
                     for (int j = 0; j < K[i]; ++j) {
-                      s[j] = v[j];
+                      if (v[j] > m) m = v[j];
                       p *= v[j];
                     }
-                    lp += stan::math::log_sum_exp(s) + p;
+                    double se = 0.0;
+                    for (int j = 0; j < K[i]; ++j) se += std::exp(v[j] - m);
+                    lp += m + std::log(se) + p;
                   }
                   check_close("lse_prod_rolled lp", e.lp, lp, 1e-12);
                 });
@@ -2308,8 +2309,11 @@ void test_rolled_loop_slice_fast_paths() {
                 {0.2, -0.3, 0.5, 0.1}, [](const Eval& e) {
                   const std::vector<double> x = {0.2, -0.3, 0.5, 0.1};
                   double lp = 0.0;
-                  for (int i = 1; i < 4; ++i)
-                    lp += stan::math::log_sum_exp(x[i - 1], x[i]);
+                  for (int i = 1; i < 4; ++i) {
+                    const double m = std::max(x[i - 1], x[i]);
+                    lp += m +
+                          std::log(std::exp(x[i - 1] - m) + std::exp(x[i] - m));
+                  }
                   check_close("lse_affine_rolled lp", e.lp, lp, 1e-12);
                 });
   ++g_cells_run;
