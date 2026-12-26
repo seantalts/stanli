@@ -109,6 +109,57 @@ def compute_deltas(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]
   }
 
 
+def _is_finite_num(v: Any) -> bool:
+  return isinstance(v, (int, float)) and not isinstance(v, bool) and (v == v) and abs(v) != float("inf")
+
+
+def _validate_heldout(
+    heldout: dict[str, Any] | None,
+    *,
+    max_regression_pct: float,
+    heldout_max_geomean_pct: float,
+    require_heldout: bool,
+) -> list[str]:
+  if heldout is None:
+    return ["heldout_veto:missing_evidence"] if require_heldout else []
+  if not isinstance(heldout, dict) or not heldout:
+    return ["heldout_veto:empty_or_invalid"]
+  errs: list[str] = []
+  if heldout.get("pass") is not True:
+    errs.append("heldout_veto:failed_or_missing_pass")
+  n_ok = heldout.get("n_ok")
+  if not isinstance(n_ok, int) or isinstance(n_ok, bool) or n_ok < 1:
+    errs.append("heldout_veto:missing_or_zero_n_ok")
+  n_fail = heldout.get("n_fail")
+  n_failed = heldout.get("n_failed")
+  if n_fail is None and n_failed is None:
+    errs.append("heldout_veto:missing_n_fail")
+  if (n_fail or 0) > 0 or (n_failed or 0) > 0:
+    errs.append(f"heldout_veto:failures={(n_fail or 0) + (n_failed or 0)}")
+  if (heldout.get("n_value_mismatch") or 0) > 0:
+    errs.append(f"heldout_veto:value_mismatch={heldout['n_value_mismatch']}")
+  hg = heldout.get("geomean")
+  if hg is None:
+    hg = heldout.get("geomean_pct")
+  if not _is_finite_num(hg):
+    errs.append("heldout_veto:missing_or_nonfinite_geomean")
+  elif hg > heldout_max_geomean_pct:
+    errs.append(f"heldout_veto:geomean={hg:+.2f}%")
+  hw = heldout.get("worst_delta")
+  if hw is None:
+    hw = heldout.get("worst_delta_pct")
+  if not _is_finite_num(hw):
+    errs.append("heldout_veto:missing_or_nonfinite_worst_delta")
+  elif hw > max_regression_pct:
+    errs.append(f"heldout_veto:worst_delta={hw:+.2f}%")
+  ng5 = heldout.get("n_gt_5pct")
+  if ng5 is None:
+    errs.append("heldout_veto:missing_n_gt_5pct")
+  elif ng5 > 0:
+    errs.append(f"heldout_veto:n_gt_5pct={ng5}")
+  return errs
+
+
 def classify(
     base: dict[str, Any],
     cand: dict[str, Any],
@@ -119,23 +170,47 @@ def classify(
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
     heldout_max_geomean_pct: float = 0.5,
+    require_heldout: bool = True,
+    allow_partial: bool = False,
 ) -> dict[str, Any]:
   """Classify candidate relative to baseline under Pareto + hard ratchets."""
   deltas = compute_deltas(base, cand)
   reasons: list[str] = []
   hard_fail = False
+  provisional = False
 
-  # 1. Correctness invariant.
-  if _get(cand, "correctness", "ok") is False:
+  # 1. Correctness invariant (fail closed unless allow_partial explicitly set).
+  corr_ok = _get(cand, "correctness", "ok")
+  if corr_ok is False:
     hard_fail = True
     reasons.append("correctness_failed")
+  elif corr_ok is not True:
+    if allow_partial:
+      provisional = True
+      reasons.append("provisional:missing_correctness_evidence")
+    else:
+      hard_fail = True
+      reasons.append("missing_correctness_evidence")
 
+  has_perf_evidence = False
   for arch in ("arm64", "x86_64"):
+    entry = _get(cand, "performance", arch)
+    if isinstance(entry, dict):
+      n_ok = entry.get("n_ok")
+      if n_ok is None or (isinstance(n_ok, int) and n_ok > 0):
+        has_perf_evidence = True
     b_fail = _get(base, "performance", arch, "n_fail")
     c_fail = _get(cand, "performance", arch, "n_fail")
     if c_fail is not None and b_fail is not None and c_fail > b_fail:
       hard_fail = True
       reasons.append(f"{arch}_new_failures:{c_fail - b_fail}")
+  if not has_perf_evidence:
+    if allow_partial:
+      provisional = True
+      reasons.append("provisional:missing_performance_evidence")
+    else:
+      hard_fail = True
+      reasons.append("missing_performance_evidence")
 
   # 2. Zero non-alignment regression > +5% invariant.
   for arch in ("arm64", "x86_64"):
@@ -150,26 +225,19 @@ def classify(
       hard_fail = True
       reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
 
-  # 3. Blind held-out aggregate veto.
-  if heldout is not None:
-    if heldout.get("pass") is False:
-      hard_fail = True
-      reasons.append("heldout_veto:failed")
-    hg = heldout.get("geomean")
-    if hg is None:
-      hg = heldout.get("geomean_pct")
-    if hg is not None and hg > heldout_max_geomean_pct:
-      hard_fail = True
-      reasons.append(f"heldout_veto:geomean={hg:+.2f}%")
-    hw = heldout.get("worst_delta")
-    if hw is None:
-      hw = heldout.get("worst_delta_pct")
-    if hw is not None and hw > max_regression_pct:
-      hard_fail = True
-      reasons.append(f"heldout_veto:worst_delta={hw:+.2f}%")
-    if heldout.get("n_gt_5pct", 0) > 0:
-      hard_fail = True
-      reasons.append(f"heldout_veto:n_gt_5pct={heldout['n_gt_5pct']}")
+  # 3. Blind held-out aggregate veto (fail closed unless explicitly waived).
+  ho_errs = _validate_heldout(
+      heldout,
+      max_regression_pct=max_regression_pct,
+      heldout_max_geomean_pct=heldout_max_geomean_pct,
+      require_heldout=require_heldout and not allow_partial,
+  )
+  if ho_errs:
+    hard_fail = True
+    reasons.extend(ho_errs)
+  elif heldout is None and allow_partial:
+    provisional = True
+    reasons.append("provisional:missing_heldout_evidence")
 
   gen = cand.get("generalization") or {}
   net_concepts = gen.get("net_concepts_delta")
@@ -183,6 +251,7 @@ def classify(
   if hard_fail:
     return {
         "verdict": REJECT,
+        "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
@@ -204,20 +273,28 @@ def classify(
       idioms_d is not None and idioms_d <= -layer_lower_win_pct
   )
 
-  # Evaluate simplicity / build / unity deltas.
+  # Strict Pareto non-regression across every measured compression axis.
   unity_d = deltas["unity"]
-  reduced_axes: list[str] = []
-  if deltas["text_bytes"] is not None and deltas["text_bytes"] < 0:
-    reduced_axes.append(f"text_bytes:{deltas['text_bytes']}")
-  if deltas["loc_total"] is not None and deltas["loc_total"] < 0:
-    reduced_axes.append(f"loc:{deltas['loc_total']}")
-  if deltas["peak_tu_rss_mib"] is not None and deltas["peak_tu_rss_mib"] < -1.0:
-    reduced_axes.append(f"peak_tu_rss_mib:{deltas['peak_tu_rss_mib']:+.1f}")
-  if deltas["serial_build_sec"] is not None and deltas["serial_build_sec"] < -1.0:
-    reduced_axes.append(f"serial_build_sec:{deltas['serial_build_sec']:+.1f}")
+  axis_checks: list[tuple[str, float | int | None, float]] = [
+      ("text_bytes", deltas["text_bytes"], 0.0),
+      ("loc", deltas["loc_total"], 0.0),
+      ("max_function_loc", deltas["max_function_loc"], 0.0),
+      ("peak_tu_rss_mib", deltas["peak_tu_rss_mib"], 0.0),
+      ("serial_build_sec", deltas["serial_build_sec"], 0.0),
+      ("tarball_bytes", deltas["tarball_bytes"], 0.0),
+  ]
   for k in UNITY_KEYS:
-    if unity_d.get(k) is not None and unity_d[k] < 0:
-      reduced_axes.append(f"unity.{k}:{unity_d[k]}")
+    axis_checks.append((f"unity.{k}", unity_d.get(k), 0.0))
+
+  reduced_axes: list[str] = []
+  regressed_axes: list[str] = []
+  for label, val, tol in axis_checks:
+    if val is None:
+      continue
+    if val < -tol:
+      reduced_axes.append(f"{label}:{val:+}")
+    elif val > tol:
+      regressed_axes.append(f"{label}:{val:+}")
 
   higher_layer_reduced = any(
       unity_d.get(k) is not None and unity_d[k] < 0 for k in HIGHER_LAYER_KEYS
@@ -225,14 +302,11 @@ def classify(
   loc_added = deltas["loc_total"] or 0
   unlocked_loc = gen.get("unlocked_deletions_loc") or 0
 
-  # Check whether candidate grew significantly without compensating reduction.
-  grew_badly = loc_added > 0 and deltas["text_bytes"] is not None and deltas["text_bytes"] > 0
-  no_unity_bloat = all(v is None or v <= 0 for v in unity_d.values())
-
-  if speed_flat_or_faster and reduced_axes and not grew_badly and no_unity_bloat:
+  if speed_flat_or_faster and reduced_axes and not regressed_axes:
     reasons.append("pareto_compression:" + ",".join(reduced_axes))
     return {
         "verdict": COMPRESS,
+        "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
@@ -249,6 +323,7 @@ def classify(
       reasons.append(f"unlocked_deletions_loc:{unlocked_loc}")
     return {
         "verdict": LAYER_LOWER,
+        "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
@@ -258,15 +333,13 @@ def classify(
     reasons.append(f"loc_growth_exceeds_cap:{loc_added}>{max_layer_lower_loc}")
   if not speed_flat_or_faster:
     reasons.append("speed_regression_beyond_tolerance")
+  if regressed_axes:
+    reasons.append("compression_axis_regressed:" + ",".join(regressed_axes))
   if not reduced_axes and not has_speed_win and not higher_layer_reduced:
     reasons.append("no_pareto_or_layer_lowering_gain")
-  if grew_badly:
-    reasons.append("both_loc_and_text_increased")
-  if not no_unity_bloat:
-    bloated = [k for k, v in unity_d.items() if v is not None and v > 0]
-    reasons.append("unity_count_increased:" + ",".join(bloated))
   return {
       "verdict": REJECT,
+      "provisional": provisional,
       "reasons": reasons or ["no_qualifying_improvement"],
       "generalization_ratio": gen_ratio,
       "deltas": deltas,
@@ -338,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--ledger", type=pathlib.Path, default=None)
   ap.add_argument("--max-regression-pct", type=float, default=5.0)
   ap.add_argument("--max-layer-lower-loc", type=int, default=400)
+  ap.add_argument("--allow-partial", action="store_true")
+  ap.add_argument("--allow-missing-heldout", action="store_true")
   ap.add_argument("--markdown", action="store_true")
   args = ap.parse_args(argv)
 
@@ -354,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
       heldout=heldout,
       max_regression_pct=args.max_regression_pct,
       max_layer_lower_loc=args.max_layer_lower_loc,
+      require_heldout=not args.allow_missing_heldout,
+      allow_partial=args.allow_partial,
   )
   if args.ledger:
     append_ledger(

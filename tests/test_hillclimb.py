@@ -51,6 +51,7 @@ def _make_card(
               "geomean_pct": arm64_geomean,
               "n_gt_5pct": arm64_gt5,
               "worst_delta_pct": arm64_worst,
+              "n_ok": 100,
               "n_fail": arm64_fail,
           },
           "x86_64": {
@@ -58,6 +59,7 @@ def _make_card(
               "geomean_pct": x64_geomean,
               "n_gt_5pct": x64_gt5,
               "worst_delta_pct": x64_worst,
+              "n_ok": 100,
               "n_fail": 0,
           },
           "idioms": {"geomean_delta_pct": idioms_delta} if idioms_delta is not None else None,
@@ -131,30 +133,83 @@ class ScorecardTests(unittest.TestCase):
           "m1\tOK\t-2.0\n"
           "m2\tOK\t0.0\n"
           "m3\tOK\t+6.0\n"
-          "m4\tFAIL\t0.0\n",
+          "m4\tFAIL\t0.0\n"
+          "m5\tOK\tnan\n"
+          "m6\tOK\n",
           encoding="utf-8",
       )
       summary = scorecard.parse_abba_summary(tsv)
       self.assertEqual(summary["n_ok"], 3)
-      self.assertEqual(summary["n_fail"], 1)
+      self.assertEqual(summary["n_fail"], 3)
       self.assertEqual(summary["n_gt_5pct"], 1)
       self.assertEqual(summary["median_pct"], 0.0)
       self.assertEqual(summary["worst_delta_pct"], 6.0)
+
+  def test_parse_abba_jsonl_producer_format(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      jl = pathlib.Path(tmp) / "results.jsonl"
+      jl.write_text(
+          json.dumps({"model": "m1", "status": "ok", "samples": {"base": [100, 100], "new": [90, 92]}}) + "\n"
+          + json.dumps({"model": "m2", "status": "ok", "samples": {"base": [200, 200], "new": [200, 200]}}) + "\n"
+          + json.dumps({"model": "m3", "status": "failed", "samples": {"base": [], "new": []}}) + "\n"
+          + "{bad json\n",
+          encoding="utf-8",
+      )
+      summary = scorecard.parse_abba_summary(jl)
+      self.assertEqual(summary["n_ok"], 2)
+      self.assertEqual(summary["n_fail"], 2)
+      self.assertAlmostEqual(summary["worst_delta_pct"], 0.0, places=3)
+
+  def test_max_function_loc_ignores_literal_braces(self) -> None:
+    src = """
+    void has_braces(int x) {
+      const char* s = "}}}}}}";
+      int y = x + 1;
+    }
+    """
+    best = scorecard.scan_max_function_in_file(pathlib.Path("f.cpp"), "f.cpp", src)
+    self.assertEqual(best["name"], "has_braces")
+    self.assertEqual(best["loc"], 4)
+
+
+def _good_heldout() -> dict:
+  return {
+      "pass": True,
+      "n_ok": 59,
+      "n_failed": 0,
+      "n_value_mismatch": 0,
+      "geomean": -0.2,
+      "worst_delta": 1.5,
+      "n_gt_5pct": 0,
+  }
 
 
 class CompareScorecardTests(unittest.TestCase):
   def test_compress_verdict(self) -> None:
     base = _make_card(text_bytes=1000, loc_total=1000, mirrors=2)
     cand = _make_card(text_bytes=920, loc_total=950, mirrors=1, arm64_geomean=-0.3)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     self.assertEqual(res["verdict"], compare_scorecard.COMPRESS)
     self.assertEqual(res["deltas"]["text_bytes"], -80)
     self.assertEqual(res["deltas"]["unity"]["aot_jit_mirrors"], -1)
 
+  def test_compress_rejects_mixed_loc_regression(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000, peak_rss=1800.0)
+    cand = _make_card(text_bytes=999, loc_total=1600, peak_rss=1800.0)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+
+  def test_compress_rejects_rss_regression(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000, peak_rss=1800.0)
+    cand = _make_card(text_bytes=900, loc_total=950, peak_rss=1950.0)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("compression_axis_regressed" in r for r in res["reasons"]))
+
   def test_layer_lower_verdict_on_idiom_win(self) -> None:
     base = _make_card(loc_total=1000, op_kinds=30)
     cand = _make_card(loc_total=1120, op_kinds=31, idioms_delta=-12.5)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     self.assertEqual(res["verdict"], compare_scorecard.LAYER_LOWER)
     self.assertIn("general_speed_win", res["reasons"])
     self.assertEqual(res["generalization_ratio"], 3.0)
@@ -162,21 +217,45 @@ class CompareScorecardTests(unittest.TestCase):
   def test_reject_on_correctness_failure(self) -> None:
     base = _make_card()
     cand = _make_card(loc_total=800, correctness_ok=False)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     self.assertEqual(res["verdict"], compare_scorecard.REJECT)
     self.assertIn("correctness_failed", res["reasons"])
+
+  def test_reject_on_missing_correctness_or_perf(self) -> None:
+    base = _make_card()
+    cand = _make_card(loc_total=800, correctness_ok=None)
+    cand["performance"]["arm64"] = None
+    cand["performance"]["x86_64"] = None
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertIn("missing_correctness_evidence", res["reasons"])
+    self.assertIn("missing_performance_evidence", res["reasons"])
+    prov = compare_scorecard.classify(base, cand, allow_partial=True)
+    self.assertTrue(prov["provisional"])
+
+  def test_reject_on_missing_empty_or_failing_heldout(self) -> None:
+    base = _make_card()
+    cand = _make_card(loc_total=950, text_bytes=950)
+    for bad in (
+        None,
+        {},
+        {"pass": True, "n_ok": 10, "n_fail": 1, "geomean": -0.1, "worst_delta": 1.0, "n_gt_5pct": 0},
+    ):
+      res = compare_scorecard.classify(base, cand, heldout=bad)
+      self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+      self.assertTrue(any("heldout_veto" in r for r in res["reasons"]))
 
   def test_reject_on_gt_5pct_regression(self) -> None:
     base = _make_card()
     cand = _make_card(loc_total=900, x64_gt5=1, x64_worst=7.2)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     self.assertEqual(res["verdict"], compare_scorecard.REJECT)
     self.assertTrue(any("x86_64_regressions" in r for r in res["reasons"]))
 
   def test_reject_on_heldout_veto(self) -> None:
     base = _make_card()
     cand = _make_card(arm64_geomean=-3.0, loc_total=950)
-    heldout = {"pass": True, "geomean": 1.2, "worst_delta": 2.0, "n_gt_5pct": 0}
+    heldout = _good_heldout() | {"geomean": 1.2, "worst_delta": 2.0}
     res = compare_scorecard.classify(base, cand, heldout=heldout)
     self.assertEqual(res["verdict"], compare_scorecard.REJECT)
     self.assertTrue(any("heldout_veto" in r for r in res["reasons"]))
@@ -184,13 +263,13 @@ class CompareScorecardTests(unittest.TestCase):
   def test_reject_on_bloat_without_gain(self) -> None:
     base = _make_card(loc_total=1000, text_bytes=1000)
     cand = _make_card(loc_total=1150, text_bytes=1200, arm64_geomean=-0.1)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     self.assertEqual(res["verdict"], compare_scorecard.REJECT)
 
   def test_append_ledger_and_markdown(self) -> None:
     base = _make_card(sha="111")
     cand = _make_card(sha="222", text_bytes=900, loc_total=980)
-    res = compare_scorecard.classify(base, cand)
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
     md = compare_scorecard.format_markdown(res, "drop mirror")
     self.assertIn("COMPRESS", md)
     with tempfile.TemporaryDirectory() as tmp:
@@ -242,16 +321,53 @@ class ProbeStructureTests(unittest.TestCase):
     rows = [
         (120, "stan::math::foo<Eigen::Matrix<double, -1, 1>>(int)"),
         (80, "stan::math::foo<Eigen::Matrix<float, 2, 2>>(double)"),
+        (60, "stanli::(anonymous namespace)::alpha<int>(int)"),
+        (50, "stanli::(anonymous namespace)::beta<double>(double)"),
         (40, "plain_symbol"),
     ]
     fams = probe_structure.scan_template_families(rows)
-    self.assertEqual(len(fams), 1)
-    self.assertEqual(fams[0]["family"], "stan::math::foo<*>")
-    self.assertEqual(fams[0]["instantiations"], 2)
-    self.assertEqual(fams[0]["bytes"], 200)
+    by_name = {f["family"]: f for f in fams}
+    self.assertEqual(len(by_name), 3)
+    self.assertEqual(by_name["stan::math::foo<*>"]["instantiations"], 2)
+    self.assertEqual(by_name["stan::math::foo<*>"]["bytes"], 200)
+    self.assertIn("stanli::(anonymous namespace)::alpha<*>", by_name)
+    self.assertIn("stanli::(anonymous namespace)::beta<*>", by_name)
+
+  def test_nested_switches_and_preserved_line_numbers(self) -> None:
+    src = (
+        "\n"
+        "// comment line 2\n"
+        "// comment line 3\n"
+        "void outer(int a, int b) {\n"
+        "  switch (a) {\n"
+        "    case OP_A: break;\n"
+        "    case OP_B:\n"
+        "      switch (b) {\n"
+        "        case OP_X: break;\n"
+        "        case OP_Y: break;\n"
+        "      }\n"
+        "      break;\n"
+        "  }\n"
+        "}\n"
+    )
+    sws = probe_structure.extract_opcode_switches(src, "x.cpp", min_ops=2)
+    self.assertEqual(len(sws), 2)
+    self.assertEqual(sws[0]["line"], 5)
+    self.assertEqual(sws[0]["ops"], ["OP_A", "OP_B"])
+    self.assertEqual(sws[1]["line"], 8)
+    self.assertEqual(sws[1]["ops"], ["OP_X", "OP_Y"])
 
 
 class ResidualAblationTests(unittest.TestCase):
+  def test_parse_perf_stat_comma_grouped_and_csv(self) -> None:
+    human = "   1,234 instructions\n   1,234,567 cycles\n"
+    c1 = residual_ablation.parse_perf_stat(human)
+    self.assertEqual(c1["instructions"], 1234.0)
+    self.assertEqual(c1["cycles"], 1234567.0)
+    csv_txt = "9876,,branch-misses,123,100.00,,\n"
+    c2 = residual_ablation.parse_perf_stat(csv_txt)
+    self.assertEqual(c2["branch-misses"], 9876.0)
+
   def test_delete_now_within_threshold(self) -> None:
     res = residual_ablation.diagnose(name="mirror_x", delta_pct=0.4)
     self.assertEqual(res["verdict"], residual_ablation.VERDICT_DELETE_NOW)

@@ -217,6 +217,34 @@ def iter_source_files(root: pathlib.Path, subdirs: tuple[str, ...]) -> list[path
   return files
 
 
+def mask_c_literals(line: str) -> str:
+  """Blank out string and character literal contents so braces are ignored."""
+  out: list[str] = []
+  i = 0
+  n = len(line)
+  in_str: str | None = None
+  while i < n:
+    ch = line[i]
+    if in_str is not None:
+      if ch == "\\" and i + 1 < n:
+        out.append("  ")
+        i += 2
+        continue
+      if ch == in_str:
+        in_str = None
+      out.append(" ")
+      i += 1
+      continue
+    if ch in ('"', "'"):
+      in_str = ch
+      out.append(" ")
+      i += 1
+      continue
+    out.append(ch)
+    i += 1
+  return "".join(out)
+
+
 def scan_max_function_in_file(path: pathlib.Path, rel: str, text: str) -> dict[str, Any]:
   """Estimate the longest function body (non-blank, non-comment lines)."""
   lines = strip_c_comments_preserve_lines(text)
@@ -225,15 +253,17 @@ def scan_max_function_in_file(path: pathlib.Path, rel: str, text: str) -> dict[s
   total = len(lines)
   while i < total:
     line = lines[i]
-    m = RE_FUNC_SIG.match(line)
-    if m and not RE_CONTROL_KW.search(line.split("(")[0]):
+    masked = mask_c_literals(line)
+    m = RE_FUNC_SIG.match(masked)
+    if m and not RE_CONTROL_KW.search(masked.split("(")[0]):
       name = m.group(1)
-      depth = line.count("{") - line.count("}")
+      depth = masked.count("{") - masked.count("}")
       j = i + 1
       code_lines = 1 if line.strip() else 0
       while j < total and depth > 0:
         cur = lines[j]
-        depth += cur.count("{") - cur.count("}")
+        cur_m = mask_c_literals(cur)
+        depth += cur_m.count("{") - cur_m.count("}")
         if cur.strip():
           code_lines += 1
         j += 1
@@ -440,11 +470,109 @@ def measure_library(lib: pathlib.Path | None) -> dict[str, Any]:
   }
 
 
-def parse_abba_summary(path: pathlib.Path) -> dict[str, Any]:
-  """Parse either JSON or TSV output from harnesses/ab_bench_corpus.py."""
+def _median(vals: list[float]) -> float:
+  s = sorted(vals)
+  mid = len(s) // 2
+  return s[mid] if len(s) % 2 else 0.5 * (s[mid - 1] + s[mid])
+
+
+def _summarize_deltas(deltas: list[float], n_fail: int, path: pathlib.Path) -> dict[str, Any]:
+  if not deltas:
+    raise ValueError(f"no valid numeric delta rows found in {path} (n_fail={n_fail})")
+  median = _median(deltas)
+  ratios = [max(1e-9, 1.0 + d / 100.0) for d in deltas]
+  geomean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1.0) * 100.0
+  return {
+      "median_pct": round(median, 4),
+      "geomean_pct": round(geomean, 4),
+      "worst10_vs_cmdstan": None,
+      "n_ok": len(deltas),
+      "n_fail": n_fail,
+      "n_gt_5pct": sum(1 for d in deltas if d > 5.0),
+      "worst_delta_pct": round(max(deltas), 4),
+      "source": str(path),
+  }
+
+
+def parse_abba_summary(
+    path: pathlib.Path,
+    *,
+    base_arm: str | None = None,
+    cand_arm: str | None = None,
+) -> dict[str, Any]:
+  """Parse JSON summary, ab_bench_corpus.py JSONL records, or TSV deltas."""
   raw = path.read_text(encoding="utf-8", errors="replace").strip()
   if not raw:
     raise ValueError(f"empty ABBA input: {path}")
+  non_empty = [ln for ln in raw.splitlines() if ln.strip() and not ln.startswith("#")]
+
+  # Single JSON summary object (vs multi-line JSONL records).
+  if raw.startswith("{") and len(non_empty) == 1:
+    try:
+      data = json.loads(raw)
+      if "samples" not in data:
+        return {
+            "median_pct": data.get("median_pct"),
+            "geomean_pct": data.get("geomean_pct"),
+            "worst10_vs_cmdstan": data.get("worst10_vs_cmdstan"),
+            "n_ok": data.get("n_ok"),
+            "n_fail": data.get("n_fail", 0),
+            "n_gt_5pct": data.get("n_gt_5pct", 0),
+            "worst_delta_pct": data.get("worst_delta_pct"),
+            "source": str(path),
+        }
+    except json.JSONDecodeError:
+      pass
+
+  # Per-model JSONL emitted by harnesses/ab_bench_corpus.py (results.jsonl).
+  if all(ln.lstrip().startswith("{") for ln in non_empty):
+    deltas: list[float] = []
+    n_fail = 0
+    for ln in non_empty:
+      try:
+        rec = json.loads(ln)
+      except json.JSONDecodeError:
+        n_fail += 1
+        continue
+      if not isinstance(rec, dict):
+        n_fail += 1
+        continue
+      status = str(rec.get("status", "")).lower()
+      if status not in ("ok", "pass"):
+        n_fail += 1
+        continue
+      samples = rec.get("samples")
+      if not isinstance(samples, dict) or len(samples) < 2:
+        n_fail += 1
+        continue
+      arms = list(samples.keys())
+      a_key = base_arm or ("base" if "base" in samples else arms[0])
+      b_key = cand_arm or (
+          "cand"
+          if "cand" in samples
+          else ("new" if "new" in samples else next((k for k in arms if k != a_key), arms[1]))
+      )
+      sa = samples.get(a_key)
+      sb = samples.get(b_key)
+      if not isinstance(sa, list) or not isinstance(sb, list) or not sa or not sb:
+        n_fail += 1
+        continue
+      try:
+        fa = [float(x) for x in sa]
+        fb = [float(x) for x in sb]
+      except (TypeError, ValueError):
+        n_fail += 1
+        continue
+      if not all(math.isfinite(x) and x > 0 for x in fa) or not all(
+          math.isfinite(x) and x > 0 for x in fb
+      ):
+        n_fail += 1
+        continue
+      ma, mb = _median(fa), _median(fb)
+      deltas.append((mb / ma - 1.0) * 100.0)
+    return _summarize_deltas(deltas, n_fail, path)
+
+  # Single multi-line pretty-printed JSON summary object.
   if raw.startswith("{"):
     data = json.loads(raw)
     return {
@@ -458,9 +586,8 @@ def parse_abba_summary(path: pathlib.Path) -> dict[str, Any]:
         "source": str(path),
     }
 
-  # Parse TSV rows: expect header with model/delta/pct columns.
-  lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.startswith("#")]
-  header = lines[0].split("\t")
+  # Parse TSV rows: expect header with delta percentage column.
+  header = non_empty[0].split("\t")
   col = {name.strip().lower(): i for i, name in enumerate(header)}
   pct_col = None
   for candidate in ("delta_pct", "pct", "change_pct", "ratio_pct"):
@@ -469,38 +596,28 @@ def parse_abba_summary(path: pathlib.Path) -> dict[str, Any]:
       break
   if pct_col is None:
     raise ValueError(f"cannot find delta percentage column in {path}: {header}")
-  deltas: list[float] = []
+  deltas = []
   n_fail = 0
   status_col = col.get("status")
-  for ln in lines[1:]:
+  for ln in non_empty[1:]:
     parts = ln.split("\t")
-    if status_col is not None and status_col < len(parts):
-      if parts[status_col].strip().upper() not in ("OK", "PASS", ""):
+    if status_col is not None:
+      if status_col >= len(parts) or parts[status_col].strip().upper() not in ("OK", "PASS"):
         n_fail += 1
         continue
     if pct_col >= len(parts):
+      n_fail += 1
       continue
     try:
-      deltas.append(float(parts[pct_col].strip().rstrip("%")))
+      val = float(parts[pct_col].strip().rstrip("%"))
     except ValueError:
+      n_fail += 1
       continue
-  if not deltas:
-    raise ValueError(f"no numeric delta rows found in {path}")
-  deltas.sort()
-  mid = len(deltas) // 2
-  median = deltas[mid] if len(deltas) % 2 else 0.5 * (deltas[mid - 1] + deltas[mid])
-  ratios = [max(1e-9, 1.0 + d / 100.0) for d in deltas]
-  geomean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1.0) * 100.0
-  return {
-      "median_pct": round(median, 4),
-      "geomean_pct": round(geomean, 4),
-      "worst10_vs_cmdstan": None,
-      "n_ok": len(deltas),
-      "n_fail": n_fail,
-      "n_gt_5pct": sum(1 for d in deltas if d > 5.0),
-      "worst_delta_pct": round(max(deltas), 4),
-      "source": str(path),
-  }
+    if not math.isfinite(val):
+      n_fail += 1
+      continue
+    deltas.append(val)
+  return _summarize_deltas(deltas, n_fail, path)
 
 
 def load_json_optional(path: pathlib.Path | None) -> dict[str, Any] | None:

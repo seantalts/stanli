@@ -24,7 +24,11 @@ if str(TOOLS_DIR) not in sys.path:
   sys.path.insert(0, str(TOOLS_DIR))
 
 import binary_size  # noqa: E402
-from hillclimb.scorecard import iter_source_files, strip_c_comments  # noqa: E402
+from hillclimb.scorecard import (  # noqa: E402
+    iter_source_files,
+    mask_c_literals,
+    strip_c_comments_preserve_lines,
+)
 
 RE_CASE_OP = re.compile(r"\bcase\s+(OP_[A-Z0-9_]+)\s*:")
 RE_FUNC_DEF = re.compile(
@@ -53,39 +57,54 @@ SKIP_HELPER_NAMES = {
 }
 
 
-def extract_opcode_switches(text: str, rel: str, min_ops: int = 5) -> list[dict[str, Any]]:
-  """Extract switch blocks containing at least min_ops distinct OP_* cases."""
+def extract_opcode_switches(
+    text: str,
+    rel: str,
+    min_ops: int = 5,
+) -> list[dict[str, Any]]:
+  """Extract switch blocks attributing each case OP_* to its owning switch."""
   lines = text.splitlines()
   switches: list[dict[str, Any]] = []
-  i = 0
-  n = len(lines)
-  while i < n:
-    if re.search(r"\bswitch\s*\(", lines[i]):
-      start = i
-      depth = lines[i].count("{") - lines[i].count("}")
-      seen_open = "{" in lines[i]
-      ops: set[str] = set()
-      j = i + 1
-      while j < n and (not seen_open or depth > 0):
-        cur = lines[j]
-        if "{" in cur:
-          seen_open = True
-        depth += cur.count("{") - cur.count("}")
-        for m in RE_CASE_OP.finditer(cur):
-          ops.add(m.group(1))
-        j += 1
-      if len(ops) >= min_ops:
-        switches.append(
-            {
-                "file": rel,
-                "line": start + 1,
-                "op_count": len(ops),
-                "ops": sorted(ops),
-            }
-        )
-      i = max(i + 1, j)
-      continue
-    i += 1
+  # Stack of dicts: {line, open_depth, seen_open, ops}.
+  stack: list[dict[str, Any]] = []
+  pending_switch_line: int | None = None
+  depth = 0
+  for idx, raw_line in enumerate(lines):
+    line = mask_c_literals(raw_line)
+    # Match switch headers; support multi-line `switch (...)` before `{`.
+    if re.search(r"\bswitch\s*\(", line):
+      pending_switch_line = idx + 1
+    for ch in line:
+      if ch == "{":
+        depth += 1
+        if pending_switch_line is not None:
+          stack.append(
+              {
+                  "file": rel,
+                  "line": pending_switch_line,
+                  "open_depth": depth,
+                  "ops": set(),
+              }
+          )
+          pending_switch_line = None
+      elif ch == "}":
+        while stack and stack[-1]["open_depth"] == depth:
+          closed = stack.pop()
+          if len(closed["ops"]) >= min_ops:
+            switches.append(
+                {
+                    "file": closed["file"],
+                    "line": closed["line"],
+                    "op_count": len(closed["ops"]),
+                    "ops": sorted(closed["ops"]),
+                }
+            )
+        if depth > 0:
+          depth -= 1
+    if stack:
+      for m in RE_CASE_OP.finditer(line):
+        stack[-1]["ops"].add(m.group(1))
+  switches.sort(key=lambda s: (s["file"], s["line"]))
   return switches
 
 
@@ -120,11 +139,31 @@ def find_overlapping_switches(
   return pairs
 
 
+def _strip_trailing_params(name: str) -> str:
+  """Drop a trailing function parameter list while preserving (anonymous namespace)."""
+  s = name.rstrip()
+  # Strip optional trailing cv/ref qualifiers after ')'.
+  m = re.match(r"^(.*\))(?:\s*(?:const|volatile|noexcept|&&?|override|final))*$", s)
+  if not m:
+    return s
+  s = m.group(1)
+  depth = 0
+  for i in range(len(s) - 1, -1, -1):
+    if s[i] == ")":
+      depth += 1
+    elif s[i] == "(":
+      depth -= 1
+      if depth == 0:
+        # Preserve `(anonymous namespace)` if it is the entire parenthesized group.
+        if s[i:] == "(anonymous namespace)":
+          return name
+        return s[:i].rstrip()
+  return s
+
+
 def normalize_template_family(name: str) -> str:
   """Collapse nested C++ template argument lists to '<*>'."""
-  # Drop function parameter list so overloads group cleanly when identical.
-  paren = name.find("(")
-  base = name[:paren] if paren > 0 else name
+  base = _strip_trailing_params(name)
   out: list[str] = []
   depth = 0
   for i, ch in enumerate(base):
@@ -185,7 +224,7 @@ def probe_repo(
   for path in iter_source_files(repo, ("runtime", "libs/veclift")):
     rel = path.relative_to(repo).as_posix()
     text = path.read_text(encoding="utf-8", errors="replace")
-    code = "\n".join(strip_c_comments(text))
+    code = "\n".join(strip_c_comments_preserve_lines(text))
     switches.extend(extract_opcode_switches(code, rel, min_ops=min_switch_ops))
     for m in RE_FUNC_DEF.finditer(code):
       name = m.group(1)

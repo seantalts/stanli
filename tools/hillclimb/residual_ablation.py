@@ -30,7 +30,10 @@ BUCKET_DOMAIN_SPEC = "domain_specialization"
 VERDICT_DELETE_NOW = "DELETE_NOW"
 VERDICT_PROPOSAL = "STROKE_1_PROPOSAL"
 
-RE_PERF_ROW = re.compile(r"^\s*([0-9][0-9,\.]*)\s+([A-Za-z0-9_:\-/\.]+)")
+RE_PERF_TEXT_ROW = re.compile(
+    r"^\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s+([A-Za-z_][A-Za-z0-9_:\-/\.]+)"
+)
+RE_PERF_CSV_NUM = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 RE_ASM_OP = {
     "mov": re.compile(r"\b(?:v?mov\w*)\b"),
     "stack_spill": re.compile(r"(?:\[sp\b|\(%rsp\)|\(%rbp\)|-?\d+\(%rbp\))"),
@@ -41,28 +44,30 @@ RE_ASM_OP = {
 
 
 def parse_perf_stat(text: str) -> dict[str, float]:
-  """Parse standard `perf stat` text or comma-separated output."""
+  """Parse standard `perf stat` human text or `perf stat -x,` CSV output."""
   counters: dict[str, float] = {}
   for line in text.splitlines():
     s = line.strip()
     if not s or s.startswith("#"):
       continue
-    if "," in s and not s[0].isalpha():
-      parts = [p.strip() for p in s.split(",")]
-      if len(parts) >= 3:
-        try:
-          val = float(parts[0])
-          counters[parts[2]] = val
-        except ValueError:
-          continue
-      continue
-    m = RE_PERF_ROW.match(s)
+    # Match human-readable rows first so comma-grouped thousands like
+    # `1,234,567 instructions` are never misread as CSV.
+    m = RE_PERF_TEXT_ROW.match(s)
     if m:
       num_s = m.group(1).replace(",", "")
       try:
         counters[m.group(2)] = float(num_s)
       except ValueError:
         continue
+      continue
+    # True `perf stat -x,` CSV: `<plain_number>,<unit>,<event>,...`.
+    if "," in s:
+      parts = [p.strip() for p in s.split(",")]
+      if len(parts) >= 3 and RE_PERF_CSV_NUM.match(parts[0]) and parts[2]:
+        try:
+          counters[parts[2]] = float(parts[0])
+        except ValueError:
+          continue
   return counters
 
 
