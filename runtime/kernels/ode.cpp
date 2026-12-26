@@ -333,15 +333,14 @@ class DirectRkDerivative {
   }
 
   template <bool ThetaAutodiff>
-  void evaluate(double t, const double* y, const double* theta,
-                const double* x_r) {
+  void evaluate_slow(double t, const double* y, const double* theta,
+                     const double* x_r) {
     const ir::CallbackLayout& L = program_.callback;
     const size_t n_y = (size_t)L.n_y;
     const size_t n_th = (size_t)L.n_theta;
     if (workspace_.f.size() != n_y) workspace_.f.resize(n_y);
     if (workspace_.J_y.size() != n_y * n_y) workspace_.J_y.resize(n_y * n_y);
     if constexpr (ThetaAutodiff) {
-      // Columns past n_th stay zero: no call writes them.
       if (workspace_.J_theta.size() != n_y * theta_source_)
         workspace_.J_theta.assign(n_y * theta_source_, 0.0);
     }
@@ -359,9 +358,6 @@ class DirectRkDerivative {
           });
       return;
     }
-    // The inputs are t, y, theta (when n_th > 0) and x_r (when present),
-    // read in place. The rows go straight into J_y and J_theta; t and x_r
-    // take none.
     const double* inputs[4] = {&t, y, nullptr, nullptr};
     size_t n_inputs = 2;
     if (n_th) inputs[n_inputs++] = theta;
@@ -372,10 +368,36 @@ class DirectRkDerivative {
       if (n_th) cols[2] = workspace_.J_theta.data();
     }
     const ir::JacobianIo io{inputs, workspace_.f.data(), cols, stride};
-    if (fast_cb_.has_jac())
+    workspace_.callback.jacobian(io);
+  }
+
+  template <bool ThetaAutodiff>
+  void evaluate(double t, const double* y, const double* theta,
+                const double* x_r) {
+    if (exact_ && fast_cb_.has_jac()) {
+      const ir::CallbackLayout& L = program_.callback;
+      const size_t n_y = (size_t)L.n_y;
+      const size_t n_th = (size_t)L.n_theta;
+      if (workspace_.f.size() != n_y) workspace_.f.resize(n_y);
+      if (workspace_.J_y.size() != n_y * n_y) workspace_.J_y.resize(n_y * n_y);
+      if constexpr (ThetaAutodiff) {
+        if (workspace_.J_theta.size() != n_y * theta_source_)
+          workspace_.J_theta.assign(n_y * theta_source_, 0.0);
+      }
+      const double* inputs[4] = {&t, y, nullptr, nullptr};
+      size_t n_inputs = 2;
+      if (n_th) inputs[n_inputs++] = theta;
+      if (L.n_xr) inputs[n_inputs++] = x_r;
+      double* cols[4] = {nullptr, workspace_.J_y.data(), nullptr, nullptr};
+      const int64_t stride[4] = {0, (int64_t)n_y, (int64_t)theta_source_, 0};
+      if constexpr (ThetaAutodiff) {
+        if (n_th) cols[2] = workspace_.J_theta.data();
+      }
+      const ir::JacobianIo io{inputs, workspace_.f.data(), cols, stride};
       CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
-    else
-      workspace_.callback.jacobian(io);
+      return;
+    }
+    evaluate_slow<ThetaAutodiff>(t, y, theta, x_r);
   }
 
  private:
@@ -408,6 +430,7 @@ class DirectRkSystem {
                  const ir::FastCallbackFn& fast_cb)
       : derivative_(spec, theta_source, workspace, fast_cb),
         layout_(spec.prog->callback),
+        exact_(spec.direct_rk_enabled && spec.direct_rk != nullptr),
         states_(states),
         theta_source_(theta_source),
         theta_(theta),
@@ -441,12 +464,88 @@ class DirectRkSystem {
       return;
     }
 
-    derivative_.template evaluate<ThetaAutodiff>(t, z, theta_, x_r_);
     const size_t states = states_;
     const size_t theta_source = theta_source_;
-    const double* f = workspace_.f.data();
-    const double* jy = workspace_.J_y.data();
-    const double* jth = ThetaAutodiff ? workspace_.J_theta.data() : nullptr;
+    double f_s[4];
+    double jy_s[16];
+    double jth_s[24];
+    const double* f = nullptr;
+    const double* jy = nullptr;
+    const double* jth = nullptr;
+    if (exact_ && fast_cb_.has_jac() && states <= 4 &&
+        (!ThetaAutodiff || theta_source <= 6)) {
+      const size_t n_th = static_cast<size_t>(layout_.n_theta);
+      if constexpr (ThetaAutodiff) {
+        if (n_th < theta_source) std::fill_n(jth_s, states * theta_source, 0.0);
+      }
+      const double* inputs[4] = {&t, z, nullptr, nullptr};
+      size_t n_inputs = 2;
+      if (n_th) inputs[n_inputs++] = theta_;
+      if (layout_.n_xr) inputs[n_inputs++] = x_r_;
+      double* cols[4] = {nullptr, jy_s, nullptr, nullptr};
+      const int64_t stride[4] = {0, (int64_t)states, (int64_t)theta_source, 0};
+      if constexpr (ThetaAutodiff) {
+        if (n_th) cols[2] = jth_s;
+      }
+      const ir::JacobianIo io{inputs, f_s, cols, stride};
+      CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
+      f = f_s;
+      jy = jy_s;
+      jth = jth_s;
+    } else {
+      derivative_.template evaluate<ThetaAutodiff>(t, z, theta_, x_r_);
+      f = workspace_.f.data();
+      jy = workspace_.J_y.data();
+      jth = ThetaAutodiff ? workspace_.J_theta.data() : nullptr;
+    }
+    auto emit_fixed_states = [&](auto s_tag) {
+      constexpr size_t S = decltype(s_tag)::value;
+      double jy_r[S * S];
+      for (size_t i = 0; i < S; ++i) dz[i] = f[i];
+      for (size_t i = 0; i < S * S; ++i) jy_r[i] = jy[i];
+      if constexpr (YAutodiff) {
+        for (size_t lane = 0; lane < S; ++lane) {
+          const size_t off = S + S * lane;
+          const double* s_in = z + off;
+          double* s_out = dz + off;
+          for (size_t out = 0; out < S; ++out) {
+            double d = 0.0;
+            for (size_t in = 0; in < S; ++in)
+              d += s_in[in] * jy_r[out * S + in];
+            s_out[out] = d;
+          }
+        }
+      }
+      if constexpr (ThetaAutodiff) {
+        for (size_t lane = 0; lane < theta_source; ++lane) {
+          const size_t off = S + S * (y_lanes + lane);
+          const double* s_in = z + off;
+          double* s_out = dz + off;
+          for (size_t out = 0; out < S; ++out) {
+            double d = jth[out * theta_source + lane];
+            for (size_t in = 0; in < S; ++in)
+              d += s_in[in] * jy_r[out * S + in];
+            s_out[out] = d;
+          }
+        }
+      }
+    };
+    switch (states) {
+      case 1:
+        emit_fixed_states(std::integral_constant<size_t, 1>{});
+        return;
+      case 2:
+        emit_fixed_states(std::integral_constant<size_t, 2>{});
+        return;
+      case 3:
+        emit_fixed_states(std::integral_constant<size_t, 3>{});
+        return;
+      case 4:
+        emit_fixed_states(std::integral_constant<size_t, 4>{});
+        return;
+      default:
+        break;
+    }
     for (size_t output = 0; output < states; ++output) {
       dz[output] = f[output];
       const double* jy_row = jy + output * states;
@@ -469,6 +568,7 @@ class DirectRkSystem {
  private:
   mutable DirectRkDerivative derivative_;
   ir::CallbackLayout layout_;
+  bool exact_;
   size_t states_;
   size_t theta_source_;
   const double* theta_;
@@ -585,21 +685,24 @@ DirectSolveSetup prepare_direct_solve(KernelCtx& ctx, const OdeSpec& spec,
 // bit-for-bit without instantiating a per-(S, P, K) Boost.Odeint template
 // grid. Uses stack storage for small coupled systems (K <= 24) and reuses
 // workspace.dopri5_buf for larger ones.
-template <class Rhs, class ObserveRaw>
-void integrate_dopri5_direct(size_t n, const double* y0,
-                             const std::vector<double>& times, double atol,
-                             double rtol, int64_t max_steps,
-                             std::vector<double>& heap_buf, Rhs& rhs,
-                             ObserveRaw& observe_raw) {
+template <size_t FixedN, class Rhs, class ObserveRaw>
+void integrate_dopri5_impl(size_t n_arg, const double* y0,
+                           const std::vector<double>& times, double atol,
+                           double rtol, int64_t max_steps,
+                           std::vector<double>& heap_buf, Rhs& rhs,
+                           ObserveRaw& observe_raw) {
+  const size_t n = FixedN ? FixedN : n_arg;
   using boost::numeric::odeint::no_progress_error;
   using boost::numeric::odeint::step_adjustment_error;
   using boost::numeric::odeint::detail::less_eq_with_sign;
 
   constexpr size_t kNumBufs = 10;
-  constexpr size_t kStackMaxN = 24;
+  constexpr size_t kStackMaxN = FixedN ? FixedN : 24;
   double stack_buf[kNumBufs * kStackMaxN];
   double* base = nullptr;
-  if (n <= kStackMaxN) {
+  if constexpr (FixedN != 0) {
+    base = stack_buf;
+  } else if (n <= kStackMaxN) {
     base = stack_buf;
   } else {
     const size_t need = kNumBufs * n;
@@ -857,9 +960,34 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
   const size_t coupled_size = workspace.state.size();
   try {
     if (spec.solver == OdeSpec::RK45) {
-      integrate_dopri5_direct(coupled_size, workspace.state.data(),
-                              workspace.times, atol, rtol, max_steps,
-                              workspace.dopri5_buf, system, observe_raw);
+      if constexpr (YAutodiff || ThetaAutodiff) {
+        switch (coupled_size) {
+          case 2:
+            integrate_dopri5_impl<2>(coupled_size, workspace.state.data(),
+                                     workspace.times, atol, rtol, max_steps,
+                                     workspace.dopri5_buf, system, observe_raw);
+            break;
+          case 3:
+            integrate_dopri5_impl<3>(coupled_size, workspace.state.data(),
+                                     workspace.times, atol, rtol, max_steps,
+                                     workspace.dopri5_buf, system, observe_raw);
+            break;
+          case 4:
+            integrate_dopri5_impl<4>(coupled_size, workspace.state.data(),
+                                     workspace.times, atol, rtol, max_steps,
+                                     workspace.dopri5_buf, system, observe_raw);
+            break;
+          default:
+            integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
+                                     workspace.times, atol, rtol, max_steps,
+                                     workspace.dopri5_buf, system, observe_raw);
+            break;
+        }
+      } else {
+        integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
+                                 workspace.times, atol, rtol, max_steps,
+                                 workspace.dopri5_buf, system, observe_raw);
+      }
     } else {
       if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
         workspace.ckrk.emplace(DirectRkErrorChecker{&workspace.tol});
